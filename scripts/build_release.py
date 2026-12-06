@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Build clean, separate release ZIPs for Dirt Town Native Mod Loader and Dirt Town DLSS & DLAA."""
+"""Build clean, separate v0.2.0 release ZIPs for Dirt Town Native Mod Loader and Dirt Town DLSS & DLAA.
+
+Compiles the freestanding Win64 runtime plugin host (version.dll) and the standalone
+DLSS/DLAA runtime plugin (dlss.dll) directly from clean-room sources — zero stock game
+files required.
+"""
 
 from __future__ import annotations
 
@@ -13,13 +18,23 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
+sys.path.insert(0, str(ROOT / "host"))
 sys.path.insert(0, str(ROOT / "mods/dlss"))
 
-from build import build_dlss_exe, compile_motion_shaders  # noqa: E402
-from patcher import BUILD_ID, DLSS_MAGIC, apply_payload, build_payload, inspect_payload  # noqa: E402
+from verify import BUILD_ID, verify_win64_dll  # noqa: E402
+from build import build_dlss_dll, compile_motion_shaders  # noqa: E402
+import importlib.util  # noqa: E402
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+
+
+def _load_host_builder():
+    spec = importlib.util.spec_from_file_location("dt_host_build", ROOT / "host/build.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -48,12 +63,15 @@ def read_entry(path: Path, crlf: bool = False) -> tuple[bytes, int]:
     return data, mode
 
 
-def build_loader_zip(out_dir: Path) -> Path:
+def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
+    verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
-    for name in ("main.py", "core.py", "patcher.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
+    for name in ("main.py", "core.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
-    # Root launcher scripts delegate cleanly into loader/main.py.
+    entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
+    entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
+
     sh_data = b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
     cmd_data = (
         "@echo off\r\n"
@@ -70,7 +88,7 @@ def build_loader_zip(out_dir: Path) -> Path:
         "    exit /b %errorlevel%\r\n"
         ")\r\n"
         "echo Dirt Town Native Mod Loader requires Python 3.10 or later.\r\n"
-        "echo Download Python from https://www.python.org/downloads/ (include tcl/tk for the GUI).\r\n"
+        "echo Or download the Windows Portable ZIP which needs no Python installation.\r\n"
         "pause\r\n"
         "exit /b 1\r\n"
     ).encode("utf-8")
@@ -84,13 +102,15 @@ def build_loader_zip(out_dir: Path) -> Path:
     return dest
 
 
-def build_dlss_zip(out_dir: Path, patch_bytes: bytes) -> Path:
+def build_dlss_zip(out_dir: Path, dlss_dll: Path) -> Path:
+    verify_win64_dll(dlss_dll)
     mod_dir = ROOT / "mods/dlss"
     entries: dict[str, tuple[bytes, int]] = {
         "mod.json": read_entry(mod_dir / "mod.json"),
-        "dlss.patch": (patch_bytes, 0o644),
+        "dlss.dll": (dlss_dll.read_bytes(), 0o644),
         "install.py": read_entry(mod_dir / "install.py"),
         "build.py": read_entry(mod_dir / "build.py"),
+        "sdk/dt_mod_api.h": read_entry(ROOT / "sdk/dt_mod_api.h"),
         "README.md": read_entry(mod_dir / "README.md"),
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
@@ -106,11 +126,10 @@ def build_dlss_zip(out_dir: Path, patch_bytes: bytes) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stock-exe", type=Path, required=True, help="Local stock Dirt Town build 27140130 dirttown.exe")
-    parser.add_argument("--dxc", type=Path, help="Path to Linux DXC v1.10.2611 binary")
+    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary")
     parser.add_argument("--shader-dir", type=Path, help="Directory containing precompiled motion DXIL shaders")
+    parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for release ZIPs and SHA256SUMS")
-    parser.add_argument("--raw-bss", action="store_true", help="Disable PE virtual BSS optimization")
     args = parser.parse_args()
 
     if not args.dxc and not args.shader_dir:
@@ -118,10 +137,15 @@ def main() -> int:
 
     out_dir = args.out.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    stock_exe = args.stock_exe.expanduser().resolve()
 
     with tempfile.TemporaryDirectory(prefix="dt-release-") as td:
         work = Path(td)
+        if args.host_dll:
+            host_dll = args.host_dll.expanduser().resolve()
+        else:
+            host_builder = _load_host_builder()
+            host_dll = host_builder.build_host_dll(work / "version.dll")
+
         if args.dxc:
             shaders = compile_motion_shaders(args.dxc.expanduser().resolve(), work, ROOT / "mods/dlss/src")
         else:
@@ -132,37 +156,21 @@ def main() -> int:
                 "rigid_ps": sd / "rigid-ps.dxil",
                 "skin_vs": sd / "skin-motion.dxil",
             }
-        stock_bytes, patched_bytes = build_dlss_exe(
-            stock_exe,
-            work / "dirttown-dlss.exe",
-            shaders["camera"],
-            shaders["rigid_vs"],
-            shaders["rigid_ps"],
-            shaders["skin_vs"],
-            virtual_bss=not args.raw_bss,
-        )
-        patch_bytes = build_payload(stock_bytes, patched_bytes, DLSS_MAGIC)
-        # Round-trip verification before packaging.
-        reconstructed = apply_payload(stock_bytes, patch_bytes)
-        if bytes(reconstructed) != patched_bytes:
-            raise RuntimeError("dlss.patch round-trip mismatch")
-        meta = inspect_payload(patch_bytes)
+        dlss_dll = build_dlss_dll(work / "dlss.dll", shaders)
 
-    loader_zip = build_loader_zip(out_dir)
-    dlss_zip = build_dlss_zip(out_dir, patch_bytes)
-    patch_out = out_dir / "dlss.patch"
-    patch_out.write_bytes(patch_bytes)
+        loader_zip = build_loader_zip(out_dir, host_dll)
+        dlss_zip = build_dlss_zip(out_dir, dlss_dll)
+
+        # Also copy built DLLs into a sidecar scratch path if callers want them, without polluting ZIP list.
+        print(f"Built version.dll: {host_dll.stat().st_size} bytes (SHA-256 {sha256_bytes(host_dll.read_bytes())[:16]}...)")
+        print(f"Built dlss.dll   : {dlss_dll.stat().st_size} bytes (SHA-256 {sha256_bytes(dlss_dll.read_bytes())[:16]}...)")
 
     sums_lines = []
-    for artifact in (loader_zip, dlss_zip):
+    for artifact in sorted(out_dir.glob("*.zip")):
         digest = sha256_bytes(artifact.read_bytes())
         sums_lines.append(f"{digest}  {artifact.name}\n")
     (out_dir / "SHA256SUMS").write_text("".join(sums_lines), encoding="utf-8")
 
-    print(
-        f"Built dlss.patch: {len(patch_bytes)} bytes "
-        f"(edits={meta['edit_count']} / {meta['edit_bytes']} B, appended={meta['appended_bytes']} B)"
-    )
     print(f"Built {loader_zip.name}: {loader_zip.stat().st_size} bytes")
     print(f"Built {dlss_zip.name}: {dlss_zip.stat().st_size} bytes")
     return 0

@@ -1,0 +1,23 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateFileW
+    DisableThreadLibraryCalls
+    FindClose
+    FindFirstFileExW
+    FindNextFileW
+    FlushInstructionCache
+    GetCurrentProcess
+    GetFileAttributesW
+    GetModuleFileNameW
+    GetModuleHandleW
+    GetProcAddress
+    GetSystemDirectoryW
+    LoadLibraryExW
+    LoadLibraryW
+    OutputDebugStringA
+    ReadFile
+    VirtualAlloc
+    VirtualProtect
+    VirtualQuery
+    WriteFile

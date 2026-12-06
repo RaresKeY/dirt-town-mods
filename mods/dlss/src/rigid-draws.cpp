@@ -222,8 +222,8 @@ void assign_group_segment(DrawHistory& history, uintptr_t address, uint16_t grou
 } // namespace
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) DrawHistory dt_rigid_history;
-extern __attribute__((visibility("hidden"))) TowRanges dt_tow_ranges;
+extern DT_HIDDEN DrawHistory dt_rigid_history;
+extern DT_HIDDEN TowRanges dt_tow_ranges;
 GAME_ABI void dt_stock_mesh_draw(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
                                  uint64_t, uint64_t, uint64_t);
 

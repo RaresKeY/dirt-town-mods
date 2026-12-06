@@ -1,26 +1,32 @@
 #!/usr/bin/env python3
-"""Build a self-contained portable Windows x64 ZIP of Dirt Town Native Mod Loader.
+"""Build a self-contained portable Windows x64 ZIP of Dirt Town Native Mod Loader (v0.2.0).
 
 Bundles a hash-verified standalone Windows CPython + tkinter runtime (unpacked Lib/,
-zero nested archives, zero LGPLv3 libraries) so Windows users require no Python install.
+zero nested archives, zero LGPLv3 libraries) and the version.dll runtime plugin host
+so Windows users require no Python install and never modify dirttown.exe on disk.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path, PurePosixPath
 import stat
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "loader"))
+
+from verify import BUILD_ID, verify_win64_dll  # noqa: E402
+
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.1.0"
-BUILD_ID = "27140130"
+VERSION = "0.2.0"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 
@@ -73,6 +79,20 @@ def ensure_input_tarball(lock: dict, input_path: Path | None, cache_dir: Path | 
     return tarball
 
 
+def resolve_host_dll(host_dll: Path | None, work_dir: Path) -> Path:
+    if host_dll is not None:
+        resolved = host_dll.expanduser().resolve()
+        verify_win64_dll(resolved)
+        return resolved
+    spec = importlib.util.spec_from_file_location("dt_host_build", ROOT / "host/build.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    built = mod.build_host_dll(work_dir / "version.dll")
+    verify_win64_dll(built)
+    return built
+
+
 def should_include_runtime_member(name: str, lock: dict) -> bool:
     rel = PurePosixPath(name)
     if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "python":
@@ -116,24 +136,27 @@ def portable_cmd_launcher() -> bytes:
 
 def portable_readme() -> bytes:
     lines = [
-        "Dirt Town Native Mod Loader (Windows x64 Portable)",
-        "==================================================",
+        "Dirt Town Native Mod Loader v0.2.0 (Windows x64 Portable)",
+        "=========================================================",
         "",
-        "No Python installation required.",
+        "No Python installation required. Never modifies dirttown.exe on disk.",
         "",
         "1. Extract this ENTIRE ZIP to a folder outside your Steam library",
         "   (for example: C:\\Tools\\DirtTownModLoader).",
         "2. Double-click Start Loader.cmd.",
-        "3. Click 'Import Mod ZIP...' and select a compatible mod archive",
-        "   (such as dirt-town-dlss-dlaa-0.1.0-b27140130.zip).",
-        "4. Confirm your Steam Dirt Town folder (Build 27140130), provide any",
-        "   required local vendor DLL (e.g. nvngx_dlss.dll), and click",
-        "   'Install to Steam'.",
+        "3. Click 'Import Mod ZIP...' and select one or more compatible plugin archives",
+        "   (such as dirt-town-dlss-dlaa-0.2.0-b27140130.zip).",
+        "4. Check every mod you want active simultaneously, confirm your Steam Dirt Town",
+        "   folder (Build 27140130), provide any required local vendor DLL",
+        "   (e.g. nvngx_dlss.dll for DLSS), and click 'Apply Mods to Steam'.",
+        "   - Installs runtime\\version.dll + enabled mods\\<id>\\ + dt_mods.toml.",
+        "   - Stock dirttown.exe stays 100% untouched on disk.",
+        "   - Click 'Uninstall Host' at any time for clean vanilla.",
         "",
         "Diagnostics / CLI:",
         '  Open a terminal in this folder and run: "Start Loader.cmd" --help',
         "",
-        "Backups and imported mods are stored under:",
+        "Imported mods and settings are stored under:",
         "  %LOCALAPPDATA%\\DirtTownNativeModLoader",
         "",
         "Bundled Python / Tcl-Tk / OpenSSL notices: LICENSES\\PYTHON-LICENSE.txt",
@@ -143,7 +166,8 @@ def portable_readme() -> bytes:
     return "\r\n".join(lines).encode("utf-8")
 
 
-def build_portable_zip(tarball: Path, lock: dict, out_dir: Path) -> Path:
+def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path) -> Path:
+    verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
     python_license: bytes | None = None
 
@@ -181,12 +205,12 @@ def build_portable_zip(tarball: Path, lock: dict, out_dir: Path) -> Path:
     if python_license is None:
         raise ValueError("Missing python/LICENSE.txt in runtime archive")
 
-    # Loader Python files (omit PySide6-only modules not needed in tkinter-only bundle? Keep all
-    # loader source files so the package stays transparent and matches the repository).
     loader_dir = ROOT / "loader"
-    for fname in ("main.py", "core.py", "patcher.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
+    for fname in ("main.py", "core.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
 
+    entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
+    entries["sdk/dt_mod_api.h"] = ((ROOT / "sdk/dt_mod_api.h").read_bytes(), 0o644)
     entries["Start Loader.cmd"] = (portable_cmd_launcher(), 0o644)
     entries["README.txt"] = (portable_readme(), 0o644)
     entries["PROVENANCE.md"] = ((ROOT / "PROVENANCE.md").read_bytes(), 0o644)
@@ -213,13 +237,16 @@ def main() -> int:
     parser.add_argument("--input", type=Path, help="Path to pre-downloaded pinned CPython .tar.gz")
     parser.add_argument("--cache-dir", type=Path, help="Cache folder for pinned runtime archive")
     parser.add_argument("--fetch", action="store_true", help="Download missing runtime archive and verify SHA-256")
+    parser.add_argument("--host-dll", type=Path, help="Path to prebuilt runtime/version.dll (otherwise compiled via host/build.py)")
     parser.add_argument("--out", type=Path, required=True, help="Output folder for Windows portable ZIP")
     args = parser.parse_args()
 
     lock = load_lock()
     tarball = ensure_input_tarball(lock, args.input, args.cache_dir, args.fetch)
     out_dir = args.out.expanduser().resolve()
-    dest = build_portable_zip(tarball, lock, out_dir)
+    with tempfile.TemporaryDirectory(prefix="dt-win-portable-") as td:
+        host_dll = resolve_host_dll(args.host_dll, Path(td))
+        dest = build_portable_zip(tarball, host_dll, lock, out_dir)
     digest = sha256_file(dest)
     size_mib = dest.stat().st_size / (1024 * 1024)
     print(f"Built {dest.name}: {size_mib:.2f} MiB ({dest.stat().st_size} bytes)")

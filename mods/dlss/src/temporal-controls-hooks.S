@@ -19,5 +19,3 @@ dt_temporal_write_settings_hook:
     /* The stock machine-settings writer keeps the open FILE in R12. */
     movq %r12, %rdx
     jmp dt_temporal_write_settings
-
-.section .note.GNU-stack,"",@progbits

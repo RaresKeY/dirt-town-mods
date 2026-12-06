@@ -110,8 +110,8 @@ bool changes_pose(const SkinDraw& current, const SkinDraw& previous) {
 } // namespace
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) SkinHistory dt_skin_history;
-extern __attribute__((visibility("hidden"))) SkinStats dt_skin_stats;
+extern DT_HIDDEN SkinHistory dt_skin_history;
+extern DT_HIDDEN SkinStats dt_skin_stats;
 }
 
 void begin_skin_capture(const void* scene, void* command, void* renderer, uint64_t sequence) {

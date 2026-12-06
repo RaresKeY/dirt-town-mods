@@ -65,8 +65,8 @@ bool camera_cut(const CameraHistory& frame, const float* delta) {
 } // namespace
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) const unsigned char dt_motion_dxil[];
-extern __attribute__((visibility("hidden"))) const uint32_t dt_motion_dxil_length;
+extern DT_HIDDEN const unsigned char dt_motion_dxil[];
+extern DT_HIDDEN const uint32_t dt_motion_dxil_length;
 
 GAME_ABI void* dt_create_compute_pipeline(void*, const PipelineInfo*);
 GAME_ABI void* dt_begin_compute(void*, const StorageTexture*, uint32_t, const void*, uint32_t);

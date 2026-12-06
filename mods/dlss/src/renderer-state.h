@@ -3,7 +3,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef _WIN32
+#define GAME_ABI
+#define DT_HIDDEN
+#else
 #define GAME_ABI __attribute__((ms_abi, visibility("hidden")))
+#define DT_HIDDEN __attribute__((visibility("hidden")))
+#endif
 
 struct CameraHistory {
     uint64_t sequence;
@@ -42,8 +48,8 @@ struct TextureInfo {
 static_assert(sizeof(TextureInfo) == 36);
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) CameraHistory dt_view_history;
-extern __attribute__((visibility("hidden"))) MotionState dt_motion_state;
+extern DT_HIDDEN CameraHistory dt_view_history;
+extern DT_HIDDEN MotionState dt_motion_state;
 GAME_ABI void* dt_create_texture(void*, const TextureInfo*);
 GAME_ABI void dt_release_texture(void*, void*);
 GAME_ABI bool dt_wait_gpu(void*);

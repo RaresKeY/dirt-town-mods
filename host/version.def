@@ -1,0 +1,19 @@
+LIBRARY version.dll
+EXPORTS
+    GetFileVersionInfoA=dt_proxy_0 @1
+    GetFileVersionInfoByHandle=dt_proxy_1 @2
+    GetFileVersionInfoExA=dt_proxy_2 @3
+    GetFileVersionInfoExW=dt_proxy_3 @4
+    GetFileVersionInfoSizeA=dt_proxy_4 @5
+    GetFileVersionInfoSizeExA=dt_proxy_5 @6
+    GetFileVersionInfoSizeExW=dt_proxy_6 @7
+    GetFileVersionInfoSizeW=dt_proxy_7 @8
+    GetFileVersionInfoW=dt_proxy_8 @9
+    VerFindFileA=dt_proxy_9 @10
+    VerFindFileW=dt_proxy_10 @11
+    VerInstallFileA=dt_proxy_11 @12
+    VerInstallFileW=dt_proxy_12 @13
+    VerLanguageNameA=dt_proxy_13 @14
+    VerLanguageNameW=dt_proxy_14 @15
+    VerQueryValueA=dt_proxy_15 @16
+    VerQueryValueW=dt_proxy_16 @17

@@ -1,11 +1,11 @@
-"""Cross-platform unit tests for Dirt Town Native Mod Loader and standalone DLSS installer."""
+"""Cross-platform unit tests for Dirt Town Native Mod Loader (v0.2.0 runtime plugin host)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,46 +17,67 @@ LOADER_DIR = ROOT / "loader"
 sys.path.insert(0, str(LOADER_DIR))
 
 import core  # noqa: E402
-from patcher import DLSS_MAGIC, build_payload, sha256_bytes, sha256_file  # noqa: E402
 import steam  # noqa: E402
+from verify import sha256_bytes, sha256_file  # noqa: E402
 
 
-def make_synthetic_mod_zip(dest: Path, stock_bytes: bytes, dll_bytes: bytes, nested: bool = False) -> tuple[bytes, bytes]:
-    patched = bytearray(stock_bytes)
-    patched[32:37] = b"\xe9\x01\x02\x03\x04"
-    patched.extend(b"\x90" * 512)
-    patch_bytes = build_payload(stock_bytes, bytes(patched), DLSS_MAGIC)
+def make_synthetic_win64_dll(tag: bytes) -> bytes:
+    buf = bytearray(0x200)
+    buf[0:2] = b"MZ"
+    pe_off = 0x80
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off:pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 0, 0, 0, 0, 0xF0, 0x2022)
+    struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+    buf[0x1C0:0x1C0 + len(tag)] = tag
+    return bytes(buf)
+
+
+def make_synthetic_plugin_zip(
+    dest: Path,
+    mod_id: str,
+    name: str,
+    dll_name: str,
+    stock_sha: str,
+    priority: int = 50,
+    provider_bytes: bytes | None = None,
+    nested: bool = False,
+) -> bytes:
+    plugin_bytes = make_synthetic_win64_dll(mod_id.encode("ascii")[:32])
+    providers = []
+    if provider_bytes is not None:
+        providers.append({
+            "id": "ngx",
+            "filename": "nvngx_dlss.dll",
+            "label": "Test NVIDIA DLSS",
+            "sha256": sha256_bytes(provider_bytes),
+            "required": True,
+            "source_url": "https://example.invalid/dlss",
+        })
     manifest = {
-        "schema": 1,
-        "id": "dlss",
-        "name": "Dirt Town DLSS & DLAA",
-        "version": "0.1.0",
-        "summary": "Synthetic DLSS test package",
+        "schema": 2,
+        "id": mod_id,
+        "name": name,
+        "version": "0.2.0",
+        "summary": f"Synthetic plugin {mod_id}",
         "steam_app_id": "5275590",
         "steam_build_id": "27140130",
-        "stock_exe_sha256": sha256_bytes(stock_bytes),
-        "patch": {"file": "dlss.patch", "magic": "DTDLS001", "target": "dirttown.exe"},
-        "providers": [
-            {
-                "id": "ngx",
-                "filename": "nvngx_dlss.dll",
-                "label": "Test NVIDIA DLSS",
-                "sha256": sha256_bytes(dll_bytes),
-                "required": True,
-                "source_url": "https://example.invalid/dlss",
-            }
-        ],
+        "stock_exe_sha256": stock_sha,
+        "plugin": {"dll": dll_name, "abi_version": 1, "priority": priority},
+        "providers": providers,
     }
-    manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
-    files = {"mod.json": manifest_bytes, "dlss.patch": patch_bytes}
+    files = {
+        "mod.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+        dll_name: plugin_bytes,
+    }
     if nested:
         files["sneaky.dat"] = b"PK\x03\x04nested_zip_header"
     sums = "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(files.items())).encode("utf-8")
     files["SHA256SUMS"] = sums
     with zipfile.ZipFile(dest, "w") as zf:
-        for name, data in files.items():
-            zf.writestr(name, data)
-    return bytes(patched), patch_bytes
+        for fname, data in files.items():
+            zf.writestr(fname, data)
+    return plugin_bytes
 
 
 class TestLoader(unittest.TestCase):
@@ -89,7 +110,7 @@ class TestLoader(unittest.TestCase):
                 f"{good}  /abs/path\n",
                 f"{good}  win\\path\n",
                 f"{good}  C:drive\n",
-                f"deadbeef  short\n",
+                "deadbeef  short\n",
                 f"{good}  dup\n{good}  dup\n",
             ):
                 p.write_text(bad, encoding="utf-8")
@@ -98,88 +119,116 @@ class TestLoader(unittest.TestCase):
             p.write_text(f"{good}  sub/ok.txt\n", encoding="utf-8")
             self.assertEqual(core.read_checksums(p), {"sub/ok.txt": good})
 
-    def test_import_install_restore_and_stage_flow(self):
+    def test_multi_mod_import_deploy_toggle_and_uninstall(self):
         stock_bytes = b"SYNTH_STOCK_EXE_" + bytes(range(256)) * 4
-        dll_bytes = b"SYNTH_NVNGX_DLL_" + b"\x11" * 64
+        stock_sha = sha256_bytes(stock_bytes)
+        provider_bytes = b"SYNTH_NVNGX_DLL_" + b"\x11" * 64
+        host_bytes = make_synthetic_win64_dll(b"VERSION_HOST_V2")
 
         old_stock_hash = core.STOCK_EXE_SHA256
-        core.STOCK_EXE_SHA256 = sha256_bytes(stock_bytes)
+        core.STOCK_EXE_SHA256 = stock_sha
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
+                kit_dir = root / "kit"
+                (kit_dir / "runtime").mkdir(parents=True)
+                (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+
                 game_dir = root / "Dirt Town"
                 data_dir = root / "loader-data"
                 game_dir.mkdir()
                 (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+                # Manual third-party plugin folder that loader must preserve across deploy & uninstall.
+                manual_mod = game_dir / "mods/third-party-mod"
+                manual_mod.mkdir(parents=True)
+                (manual_mod / "custom.txt").write_text("keep me", encoding="utf-8")
+
                 dll_src = root / "nvngx_dlss.dll"
-                dll_src.write_bytes(dll_bytes)
+                dll_src.write_bytes(provider_bytes)
 
                 # Reject nested archives on import.
                 nested_zip = root / "nested.zip"
-                make_synthetic_mod_zip(nested_zip, stock_bytes, dll_bytes, nested=True)
+                make_synthetic_plugin_zip(nested_zip, "bad", "Bad", "bad.dll", stock_sha, nested=True)
                 with self.assertRaises(ValueError):
                     core.import_mod_zip(nested_zip, data_dir)
 
-                # Valid import.
-                mod_zip = root / "dlss.zip"
-                expected_patched, _ = make_synthetic_mod_zip(mod_zip, stock_bytes, dll_bytes)
-                pkg = core.import_mod_zip(mod_zip, data_dir)
-                self.assertEqual(pkg.id, "dlss")
-                self.assertEqual([m.id for m in core.discover_mods(root / "empty-kit", data_dir)], ["dlss"])
-
-                # Missing required DLL rejected before mutating game dir.
-                with self.assertRaises(ValueError):
-                    core.install_to_steam(game_dir, pkg, data_dir, LOADER_DIR, verify_depot=False)
-                self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_bytes)
-
-                # Install with verified DLL.
-                state = core.install_to_steam(
-                    game_dir, pkg, data_dir, LOADER_DIR,
-                    provider_paths={"ngx": dll_src}, verify_depot=False,
+                # Import two independent plugin ZIPs.
+                zip_a = root / "dlss.zip"
+                zip_b = root / "outlines.zip"
+                dll_a = make_synthetic_plugin_zip(
+                    zip_a, "dlss", "Dirt Town DLSS", "dlss.dll", stock_sha, priority=60, provider_bytes=provider_bytes
                 )
-                self.assertEqual((game_dir / "dirttown.exe").read_bytes(), expected_patched)
-                self.assertEqual((game_dir / "nvngx_dlss.dll").read_bytes(), dll_bytes)
-                self.assertEqual(state["mod_id"], "dlss")
+                dll_b = make_synthetic_plugin_zip(
+                    zip_b, "extra-ui", "Extra UI Mod", "extra_ui.dll", stock_sha, priority=40
+                )
+                pkg_a = core.import_mod_zip(zip_a, data_dir)
+                pkg_b = core.import_mod_zip(zip_b, data_dir)
+                discovered = core.discover_mods(kit_dir, data_dir)
+                self.assertEqual([m.id for m in discovered], ["dlss", "extra-ui"])
 
-                # Inspect reports modded + verified backup.
-                st = core.inspect_game(game_dir, data_dir, LOADER_DIR)
-                self.assertEqual(st.state, "modded")
-                self.assertTrue(st.backup_verified)
-                self.assertEqual(st.active_mod_id, "dlss")
-
-                # Reinstall idempotently from verified backup (reusing existing game DLL).
-                core.install_to_steam(game_dir, pkg, data_dir, LOADER_DIR, verify_depot=False)
-                self.assertEqual((game_dir / "dirttown.exe").read_bytes(), expected_patched)
-
-                # Stage separate copy without modifying game dir.
-                staged = core.stage_copy(game_dir, root / "staged", pkg, data_dir)
-                self.assertEqual((staged / "dirttown.exe").read_bytes(), expected_patched)
-                self.assertEqual((staged / "nvngx_dlss.dll").read_bytes(), dll_bytes)
-
-                # One-click restore returns exact stock bytes and cleans managed files.
-                core.restore_steam(game_dir, data_dir)
+                # Missing required provider fails BEFORE touching game dir.
+                with self.assertRaises(ValueError):
+                    core.deploy_to_steam(game_dir, [pkg_a, pkg_b], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertFalse((game_dir / "version.dll").exists())
                 self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_bytes)
+
+                # Deploy BOTH mods simultaneously.
+                state = core.deploy_to_steam(
+                    game_dir,
+                    [pkg_a, pkg_b],
+                    kit_dir,
+                    data_dir,
+                    LOADER_DIR,
+                    provider_paths={"ngx": dll_src},
+                    verify_depot=False,
+                )
+                self.assertEqual(state["enabled_mods"], ["dlss", "extra-ui"])
+                # Stock dirttown.exe MUST remain 100% untouched on disk.
+                self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_bytes)
+                self.assertEqual((game_dir / "version.dll").read_bytes(), host_bytes)
+                self.assertEqual((game_dir / "mods/dlss/dlss.dll").read_bytes(), dll_a)
+                self.assertEqual((game_dir / "mods/extra-ui/extra_ui.dll").read_bytes(), dll_b)
+                self.assertEqual((game_dir / "nvngx_dlss.dll").read_bytes(), provider_bytes)
+                toml_text = (game_dir / "dt_mods.toml").read_text(encoding="utf-8")
+                self.assertIn('"dlss" = true', toml_text)
+                self.assertIn('"extra-ui" = true', toml_text)
+                self.assertTrue((manual_mod / "custom.txt").is_file())
+
+                st = core.inspect_game(game_dir, kit_dir, LOADER_DIR)
+                self.assertTrue(st.exe_is_stock)
+                self.assertTrue(st.host_installed)
+                self.assertTrue(st.host_up_to_date)
+                self.assertEqual(st.active_mods, ("dlss", "extra-ui"))
+
+                # Uncheck dlss and keep only extra-ui: dlss + stale provider removed cleanly.
+                core.deploy_to_steam(game_dir, [pkg_b], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertFalse((game_dir / "mods/dlss").exists())
                 self.assertFalse((game_dir / "nvngx_dlss.dll").exists())
-                self.assertFalse((game_dir / core.STATE_FILENAME).exists())
-                st_after = core.inspect_game(game_dir, data_dir, LOADER_DIR)
-                self.assertEqual(st_after.state, "stock")
-                self.assertTrue(st_after.backup_verified)
+                self.assertTrue((game_dir / "mods/extra-ui/extra_ui.dll").is_file())
+                self.assertTrue((manual_mod / "custom.txt").is_file())
+
+                # Uninstall removes host + managed mods while preserving stock exe & manual third-party mod.
+                core.uninstall_from_steam(game_dir, data_dir)
+                self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_bytes)
+                self.assertFalse((game_dir / "version.dll").exists())
+                self.assertFalse((game_dir / "dt_mods.toml").exists())
+                self.assertFalse((game_dir / "mods/extra-ui").exists())
+                self.assertTrue((manual_mod / "custom.txt").is_file())
         finally:
             core.STOCK_EXE_SHA256 = old_stock_hash
 
-    def test_rejects_unknown_exe_without_backup(self):
+    def test_rejects_unknown_exe(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
             game_dir = root / "Dirt Town"
             data_dir = root / "loader-data"
             game_dir.mkdir()
             (game_dir / "dirttown.exe").write_bytes(b"DIFFERENT_STEAM_BUILD")
-            stock_bytes = b"SYNTH_STOCK_" + b"\x00" * 256
-            mod_zip = root / "dlss.zip"
-            make_synthetic_mod_zip(mod_zip, stock_bytes, b"DLL")
-            pkg = core.import_mod_zip(mod_zip, data_dir)
             with self.assertRaises(ValueError):
-                core.install_to_steam(game_dir, pkg, data_dir, LOADER_DIR, verify_depot=False)
+                core.deploy_to_steam(game_dir, [], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
 
     def test_qt_offscreen_smoke(self):
         try:
@@ -206,7 +255,6 @@ class TestLoader(unittest.TestCase):
         entries = core.load_stock_manifest(LOADER_DIR)
         self.assertEqual(len(entries), 136)
         self.assertEqual(entries["dirttown.exe"], core.STOCK_EXE_SHA256)
-        self.assertEqual(hashlib.sha256(b"").hexdigest().__len__(), 64)
         self.assertTrue(sha256_file(LOADER_DIR / core.STOCK_MANIFEST))
 
 

@@ -30,7 +30,7 @@ dt_stock_destroy_device:
 .macro stock name
 .globl dt_stock_\name
 dt_stock_\name:
-    jmp *dt_slot_\name(%rip)
+    jmp *dt_ptr_stock_\name(%rip)
 .endm
 
 stock begin_render
@@ -100,5 +100,3 @@ dt_end_tow_range:
     popq %r10
     movabsq $0x34f72c234f72c235, %r8
     jmp dt_tow_end_continue
-
-.section .note.GNU-stack,"",@progbits

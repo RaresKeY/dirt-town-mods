@@ -149,8 +149,8 @@ void close();
 }
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) TemporalPresent dt_temporal_present;
-extern __attribute__((visibility("hidden"))) TemporalMeta dt_temporal_meta;
+extern DT_HIDDEN TemporalPresent dt_temporal_present;
+extern DT_HIDDEN TemporalMeta dt_temporal_meta;
 GAME_ABI void* dt_load_library(const char16_t* name, void* file, uint32_t flags);
 GAME_ABI void* dt_get_proc(void*, const char*);
 GAME_ABI int32_t dt_free_library(void*);

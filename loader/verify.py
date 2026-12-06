@@ -1,0 +1,54 @@
+"""Zero-dependency SHA-256 and PE verification helpers for Dirt Town Native Mod Loader."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import struct
+
+
+APP_ID = "5275590"
+BUILD_ID = "27140130"
+STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+
+
+def sha256_bytes(data: bytes | bytearray) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_win64_dll(path: Path) -> None:
+    """Confirm that a file is a valid x86-64 PE32+ DLL (without executing it)."""
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Plugin DLL not found: {path}")
+    data = path.read_bytes()
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        raise ValueError(f"Not a valid PE binary: {path.name}")
+    pe_off, = struct.unpack_from("<I", data, 0x3C)
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+        raise ValueError(f"Corrupt PE header: {path.name}")
+    machine, _, _, _, _, opt_sz, chars = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    if machine != 0x8664:
+        raise ValueError(f"Expected x86-64 DLL (machine 0x8664), got {machine:#x}: {path.name}")
+    if (chars & 0x2000) == 0:
+        raise ValueError(f"Expected a DLL image (IMAGE_FILE_DLL): {path.name}")
+    if opt_sz < 2 or struct.unpack_from("<H", data, pe_off + 24)[0] != 0x20B:
+        raise ValueError(f"Expected PE32+ header: {path.name}")
+
+
+def read_verified_provider(dll_path: Path, expected_name: str, expected_sha256: str, label: str) -> tuple[str, bytes]:
+    """Read a user-supplied vendor DLL and verify its exact SHA-256 digest."""
+    if not dll_path.is_file():
+        raise ValueError(f"Provider DLL not found: {dll_path}")
+    data = dll_path.read_bytes()
+    actual = sha256_bytes(data)
+    if actual != expected_sha256:
+        raise ValueError(
+            f"Expected {label} ({expected_name}, SHA-256 {expected_sha256[:16]}...), "
+            f"got {actual[:16]}... at {dll_path}"
+        )
+    return expected_name, data

@@ -1,9 +1,11 @@
-"""Verify all DLSS C++20/x86-64 hook sources compile freestanding with zero CRT or relocations."""
+"""Verify DLSS runtime plugin (dlss.dll) compiles & links freestanding Win64 COFF cleanly."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,58 +13,68 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 DLSS_DIR = ROOT / "mods/dlss"
-SRC_DIR = DLSS_DIR / "src"
 sys.path.insert(0, str(DLSS_DIR))
+sys.path.insert(0, str(ROOT / "loader"))
 
 import build as dlss_build  # noqa: E402
+import verify  # noqa: E402
+
+
+def make_stub_dxil(stage: int) -> bytes:
+    """Minimal syntactically valid DXBC/DXIL 6.2 container for freestanding link verification."""
+    part = b"DXIL" + struct.pack("<I", 4) + bytes((0x62, 0, stage, 0))
+    total_size = 32 + 4 + len(part)
+    header = b"DXBC" + (b"\x00" * 16) + struct.pack("<III", 1, total_size, 1) + struct.pack("<I", 36)
+    return header + part
 
 
 class TestDlssFreestanding(unittest.TestCase):
-    def test_freestanding_compile_and_zero_relocations(self):
-        if sys.platform != "linux" or not shutil.which("clang++") or not shutil.which("as") or not shutil.which("readelf"):
-            self.skipTest("Linux clang++/binutils toolchain required for freestanding hook check")
-
-        cxx_flags = [
-            "clang++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-ffreestanding", "-fno-exceptions", "-fno-unwind-tables",
-            "-fno-asynchronous-unwind-tables", "-fno-stack-protector",
-            "-DDT_PROBE_NGX", "-DDT_PRESENT_NGX", "-DDT_PRESENT_TEMPORAL",
-            "-DDT_DLSS_PRESET=13u",
-            "-DDT_TRACK_RIGID", "-DDT_REPLAY_RIGID", "-DDT_REPLAY_SKIN",
-        ]
-        asm_defs = [
-            "--defsym", "DT_JITTER=1",
-            "--defsym", "DT_COMPUTE=1",
-            "--defsym", "DT_PRESENT_TEMPORAL=1",
-            "--defsym", "DT_TRACK_RIGID=1",
-            "--defsym", "DT_REPLAY_RIGID=1",
-            "--defsym", "DT_REPLAY_SKIN=1",
-        ]
+    def test_win64_freestanding_dll_compile_and_link(self):
+        tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump")
+        if any(shutil.which(t) is None for t in tools):
+            self.skipTest("Clang/LLD cross-toolchain required for Win64 freestanding plugin check")
 
         with tempfile.TemporaryDirectory(prefix="dt-dlss-check-") as td:
             work = Path(td)
-            for asm_name in dlss_build.ASM_SOURCES:
-                obj = work / f"{asm_name}.o"
-                r = subprocess.run(
-                    ["as", "--64", *asm_defs, "-o", str(obj), str(SRC_DIR / asm_name)],
-                    capture_output=True, text=True, timeout=30,
-                )
-                self.assertEqual(r.returncode, 0, f"{asm_name} assembly failed:\n{r.stderr}")
+            shaders = {
+                "camera": work / "camera-motion.dxil",
+                "rigid_vs": work / "rigid-vs.dxil",
+                "rigid_ps": work / "rigid-ps.dxil",
+                "skin_vs": work / "skin-motion.dxil",
+            }
+            shaders["camera"].write_bytes(make_stub_dxil(5))
+            shaders["rigid_vs"].write_bytes(make_stub_dxil(1))
+            shaders["rigid_ps"].write_bytes(make_stub_dxil(0))
+            shaders["skin_vs"].write_bytes(make_stub_dxil(1))
 
-            for cpp_name in dlss_build.CPP_SOURCES:
-                obj = work / f"{cpp_name}.o"
-                r = subprocess.run(
-                    [*cxx_flags, "-c", str(SRC_DIR / cpp_name), "-o", str(obj)],
-                    capture_output=True, text=True, timeout=30,
-                )
-                self.assertEqual(r.returncode, 0, f"{cpp_name} compile failed:\n{r.stderr}")
+            out_dll = work / "dlss.dll"
+            dlss_build.build_dlss_dll(out_dll, shaders, dlss_preset="m")
+            verify.verify_win64_dll(out_dll)
 
-                sec = subprocess.run(["readelf", "-S", str(obj)], check=True, capture_output=True, text=True)
-                bad_secs = [
-                    line.strip() for line in sec.stdout.splitlines()
-                    if any(tok in line for tok in (" .data", " .bss", " .got"))
-                ]
-                self.assertEqual(bad_secs, [], f"{cpp_name} emitted unrelocated sections: {bad_secs}")
+            dump = subprocess.run(
+                ["llvm-objdump", "-p", str(out_dll)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            imports = {m.lower() for m in re.findall(r"DLL Name:\s*(\S+)", dump)}
+            self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected dlss.dll imports: {imports}")
+
+            exports: set[str] = set()
+            in_exp = False
+            for line in dump.splitlines():
+                if "Export Table:" in line:
+                    in_exp = True
+                    continue
+                if in_exp:
+                    if line.strip() == "" and exports:
+                        break
+                    m = re.match(r"^\s*\d+\s+0x[0-9a-fA-F]+\s+(\S+)\s*$", line)
+                    if m:
+                        exports.add(m.group(1))
+            self.assertEqual(exports, {"dt_mod_init"}, f"Unexpected dlss.dll exports: {exports}")
+            # Confirm 2.7 MiB history buffers stay virtual (.bss), keeping raw DLL compact (< 256 KiB).
+            self.assertLess(out_dll.stat().st_size, 256 * 1024)
 
 
 if __name__ == "__main__":

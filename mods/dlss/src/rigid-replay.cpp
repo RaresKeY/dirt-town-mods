@@ -76,8 +76,8 @@ constexpr uint32_t float3_attribute = 11, equal = 3;
 } // namespace
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) const unsigned char dt_rigid_vertex[], dt_rigid_pixel[];
-extern __attribute__((visibility("hidden"))) const uint32_t dt_rigid_vertex_length, dt_rigid_pixel_length;
+extern DT_HIDDEN const unsigned char dt_rigid_vertex[], dt_rigid_pixel[];
+extern DT_HIDDEN const uint32_t dt_rigid_vertex_length, dt_rigid_pixel_length;
 GAME_ABI void* dt_create_gpu_shader(void*, const ShaderInfo*);
 GAME_ABI void* dt_create_graphics_pipeline(void*, const GraphicsPipelineInfo*);
 GAME_ABI void dt_release_gpu_shader(void*, void*);
@@ -112,8 +112,8 @@ void* create_rigid_pipeline(void* device) {
 
 #ifdef DT_REPLAY_SKIN
 extern "C" {
-extern __attribute__((visibility("hidden"))) const unsigned char dt_skin_vertex[];
-extern __attribute__((visibility("hidden"))) const uint32_t dt_skin_vertex_length;
+extern DT_HIDDEN const unsigned char dt_skin_vertex[];
+extern DT_HIDDEN const uint32_t dt_skin_vertex_length;
 }
 
 void* create_skin_pipeline(void* device) {

@@ -78,7 +78,7 @@ bool temporal_input_matches(void* texture, const CameraHistory& frame) {
 
 extern "C" {
 extern constinit const JitterSequence dt_temporal_jitter_points = make_jitter_sequence();
-extern __attribute__((visibility("hidden"))) TemporalRuntime dt_temporal_runtime;
+extern DT_HIDDEN TemporalRuntime dt_temporal_runtime;
 GAME_ABI void dt_stock_blit(void*, const BlitInfo*);
 GAME_ABI void dt_stock_destroy_device(void*);
 GAME_ABI bool dt_stock_swapchain_params(void*, void*, uint32_t, uint32_t);

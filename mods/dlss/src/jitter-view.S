@@ -97,4 +97,3 @@ dt_jitter_view:
     .float 0.375, 0.0555555556
     .float -0.4375, 0.3888888889
     .endif
-.section .note.GNU-stack,"",@progbits

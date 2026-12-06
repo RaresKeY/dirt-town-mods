@@ -83,4 +83,3 @@ dt_capture_view:
     .else
         jmp dt_stock_post
     .endif
-.section .note.GNU-stack,"",@progbits

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point.
+"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.2.0).
 
-CLI commands require only the Python 3.10+ standard library.
-Desktop GUI prefers PySide6 when installed and automatically falls back to
-Python's built-in tkinter GUI (standard on Windows Python installers).
+Manages the version.dll runtime plugin host and multiple independent native mods
+under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
 """
 
 from __future__ import annotations
@@ -18,13 +17,12 @@ if str(LOADER_DIR) not in sys.path:
 
 from core import (  # noqa: E402
     default_data_dir,
+    deploy_to_steam,
     discover_mods,
     import_mod_zip,
     inspect_game,
-    install_to_steam,
     load_stock_manifest,
-    restore_steam,
-    stage_copy,
+    uninstall_from_steam,
 )
 import steam  # noqa: E402
 
@@ -39,28 +37,16 @@ def parse_provider_args(items: list[str] | None) -> dict[str, Path]:
     return result
 
 
-def select_mod(mods, mod_id: str):
-    for mod in mods:
-        if mod.id == mod_id:
-            return mod
-    available = ", ".join(m.id for m in mods) or "(none imported)"
-    raise ValueError(f"Unknown mod {mod_id!r}. Available: {available}")
-
-
-def run_gui(kit_dir: Path, data_dir: Path, backend: str) -> int:
-    if backend in ("auto", "qt"):
-        try:
-            from ui import run as run_qt
-
-            return run_qt(kit_dir, data_dir, LOADER_DIR)
-        except ImportError:
-            if backend == "qt":
-                raise
-    if backend in ("auto", "tk"):
-        from ui_tk import run as run_tk
-
-        return run_tk(kit_dir, data_dir, LOADER_DIR)
-    raise ValueError(f"Unsupported UI backend: {backend}")
+def select_mods(mods, mod_ids: list[str]):
+    by_id = {m.id: m for m in mods}
+    chosen = []
+    for mid in mod_ids:
+        if mid not in by_id:
+            avail = ", ".join(sorted(by_id)) or "(none imported)"
+            raise ValueError(f"Unknown mod {mid!r}. Available: {avail}")
+        if by_id[mid] not in chosen:
+            chosen.append(by_id[mid])
+    return chosen
 
 
 def run_smoke_test(kit_dir: Path, data_dir: Path, backend: str) -> int:
@@ -89,40 +75,49 @@ def run_smoke_test(kit_dir: Path, data_dir: Path, backend: str) -> int:
     raise ValueError(f"Unsupported UI backend: {backend}")
 
 
+def run_gui(kit_dir: Path, data_dir: Path, backend: str) -> int:
+    if backend in ("auto", "qt"):
+        try:
+            from ui import run as run_qt
+
+            return run_qt(kit_dir, data_dir, LOADER_DIR)
+        except ImportError:
+            if backend == "qt":
+                raise
+    if backend in ("auto", "tk"):
+        from ui_tk import run as run_tk
+
+        return run_tk(kit_dir, data_dir, LOADER_DIR)
+    raise ValueError(f"Unsupported UI backend: {backend}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kit", type=Path, default=LOADER_DIR.parent, help="Loader root folder")
-    parser.add_argument("--data", type=Path, default=default_data_dir(), help="Backups and imported mods folder")
+    parser.add_argument("--data", type=Path, default=default_data_dir(), help="Imported mods and settings folder")
     parser.add_argument("--ui", choices=("auto", "qt", "tk"), default="auto", help="GUI toolkit preference")
     parser.add_argument("--smoke-test", action="store_true", help="Verify runtime, manifest, and GUI startup then exit")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("discover", help="Find Dirt Town Steam installations")
-    sub.add_parser("list", help="List available / imported mods")
+    sub.add_parser("list", help="List available / imported plugin mods")
 
-    p_imp = sub.add_parser("import", help="Import a standalone mod ZIP archive")
+    p_imp = sub.add_parser("import", help="Import a standalone Dirt Town plugin ZIP archive")
     p_imp.add_argument("zip_path", type=Path, help="Path to a Dirt Town mod ZIP")
 
-    p_stat = sub.add_parser("status", help="Inspect Steam game mod and backup status")
+    p_stat = sub.add_parser("status", help="Inspect Steam game runtime host and active plugin status")
     p_stat.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_stat.add_argument("--full-verify", action="store_true", help="Verify all 136 stock depot files")
 
-    p_inst = sub.add_parser("install", help="Back up stock dirttown.exe and install a mod into Steam")
+    p_inst = sub.add_parser("apply", aliases=["install"], help="Deploy version.dll host and selected plugins to Steam")
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
-    p_inst.add_argument("--mod", required=True, help="Mod ID (see 'list')")
+    p_inst.add_argument("--mod", action="append", default=[], help="Mod ID to enable (repeatable for multiple mods)")
     p_inst.add_argument("--ngx", type=Path, help="Shortcut for --provider ngx=PATH (nvngx_dlss.dll)")
     p_inst.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
 
-    p_rest = sub.add_parser("restore", help="Restore verified stock dirttown.exe and remove managed mod files")
-    p_rest.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
-
-    p_stage = sub.add_parser("stage", help="Stage patched files to a separate folder without modifying Steam")
-    p_stage.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
-    p_stage.add_argument("--output", type=Path, required=True, help="New staging folder")
-    p_stage.add_argument("--mod", required=True, help="Mod ID (see 'list')")
-    p_stage.add_argument("--ngx", type=Path, help="Shortcut for --provider ngx=PATH (nvngx_dlss.dll)")
-    p_stage.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH")
+    p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove version.dll host and managed mods (vanilla)")
+    p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
 
     args = parser.parse_args()
     kit_dir = args.kit.expanduser().resolve()
@@ -143,45 +138,36 @@ def main() -> int:
             if not mods:
                 print("No mods imported yet. Use 'import path/to/mod.zip' to add a mod.")
             for mod in mods:
-                print(f"{mod.id}\t{mod.name}\tv{mod.version}\tbuild {mod.steam_build_id}")
+                print(f"{mod.id}\t{mod.name}\tv{mod.version}\t{mod.plugin_dll_name}\tbuild {mod.steam_build_id}")
         elif args.command == "import":
             pkg = import_mod_zip(args.zip_path, data_dir)
             print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) into {pkg.root_dir}")
         elif args.command == "status":
-            st = inspect_game(args.game, data_dir, LOADER_DIR, check_all_files=args.full_verify)
+            st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=args.full_verify)
             print(f"Game folder : {st.game_dir}")
-            if st.state == "modded":
-                print(f"Status      : modded ({st.active_mod_name or st.active_mod_id} v{st.active_mod_version or '?'})")
-            else:
-                print(f"Status      : {st.state}")
-            print(f"dirttown.exe: {st.exe_sha256[:16]}...")
-            print(f"Stock backup: {'verified' if st.backup_verified else 'none'} ({st.backup_path})")
+            print(f"dirttown.exe: {'stock (build 27140130)' if st.exe_is_stock else 'modified/other build'} ({st.exe_sha256[:16]}...)")
+            host_txt = "installed (current)" if st.host_up_to_date else ("installed (update available)" if st.host_installed else "not installed")
+            print(f"Runtime host: {host_txt}")
+            print(f"Active mods : {', '.join(st.active_mods) if st.active_mods else 'none'}")
             if st.missing_stock_files:
                 print(f"Depot diffs : {len(st.missing_stock_files)} file(s)")
-        elif args.command == "install":
+        elif args.command in ("apply", "install"):
             mods = discover_mods(kit_dir, data_dir)
-            mod = select_mod(mods, args.mod)
+            chosen = select_mods(mods, args.mod) if args.mod else mods
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx
-            state = install_to_steam(
-                args.game, mod, data_dir, LOADER_DIR,
+            state = deploy_to_steam(
+                args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                 provider_paths=providers, verify_depot=not args.skip_depot_verify,
             )
-            print(f"Installed {state['mod_name']} v{state['mod_version']} into {args.game.expanduser().resolve()}")
-            print(f"Stock backup preserved at {state['backup_path']}")
-        elif args.command == "restore":
-            restored = restore_steam(args.game, data_dir)
-            print(f"Restored verified stock {restored}")
-        elif args.command == "stage":
-            mods = discover_mods(kit_dir, data_dir)
-            mod = select_mod(mods, args.mod)
-            providers = parse_provider_args(args.provider)
-            if args.ngx:
-                providers["ngx"] = args.ngx
-            out = stage_copy(args.game, args.output, mod, data_dir, provider_paths=providers)
-            print(f"Staged {mod.name} files in {out}")
-            print("Note: Dirt Town uses SteamAPI_RestartAppIfNecessary; launch via Steam or use 'install'.")
+            print(f"Deployed version.dll host + {len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")
+            print(f"Active mods: {', '.join(state['enabled_mods']) or '(host only)'}")
+            if sys.platform.startswith("linux"):
+                print('Linux/Proton Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
+        elif args.command in ("uninstall", "restore"):
+            uninstall_from_steam(args.game, data_dir)
+            print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")
         else:
             return run_gui(kit_dir, data_dir, args.ui)
     except ImportError as error:

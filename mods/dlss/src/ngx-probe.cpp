@@ -40,7 +40,7 @@ using d3d12::release;
 using d3d12::same_device;
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) ProbeResult dt_ngx_status;
+extern DT_HIDDEN ProbeResult dt_ngx_status;
 GAME_ABI void* dt_load_library(const char16_t* name, void* file, uint32_t flags);
 GAME_ABI void* dt_get_proc(void* module, const char* name);
 GAME_ABI int32_t dt_free_library(void* module);

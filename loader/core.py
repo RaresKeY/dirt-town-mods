@@ -1,7 +1,7 @@
-"""Core operations for the Dirt Town Native Mod Loader.
+"""Core operations for the Dirt Town Native Mod Loader (v0.2.0 runtime plugin host).
 
-Supports Windows and Linux Steam installations with verified stock backups,
-one-click restore, standalone mod ZIP import, and separate-copy staging.
+Manages the version.dll runtime plugin host and multiple simultaneous standalone
+plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
 """
 
 from __future__ import annotations
@@ -17,24 +17,25 @@ import sys
 import tempfile
 import zipfile
 
-from patcher import (
+import steam
+from verify import (
     BUILD_ID,
     STOCK_EXE_SHA256,
-    SUPPORTED_MAGICS,
-    apply_payload,
-    inspect_payload,
     read_verified_provider,
-    sha256_bytes,
     sha256_file,
+    verify_win64_dll,
 )
-import steam
 
 
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
+CONFIG_FILENAME = "dt_mods.toml"
+HOST_DLL_NAME = "version.dll"
+LOG_FILENAME = "dt_mod_loader.log"
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 MAX_IMPORT_BYTES = 64 * 1024 * 1024
 MAX_IMPORT_FILES = 128
+HOST_ABI_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -56,8 +57,10 @@ class ModPackage:
     steam_app_id: str
     steam_build_id: str
     stock_exe_sha256: str
-    patch_file: Path
-    patch_magic: str
+    plugin_dll: Path
+    plugin_dll_name: str
+    abi_version: int
+    default_priority: int
     providers: tuple[ProviderSpec, ...]
     root_dir: Path
 
@@ -66,12 +69,11 @@ class ModPackage:
 class GameStatus:
     game_dir: Path
     exe_sha256: str
-    state: str  # "stock", "modded", "modified"
-    active_mod_id: str | None
-    active_mod_name: str | None
-    active_mod_version: str | None
-    backup_verified: bool
-    backup_path: Path
+    exe_is_stock: bool
+    host_installed: bool
+    host_up_to_date: bool
+    active_mods: tuple[str, ...]
+    has_log: bool
     missing_stock_files: tuple[str, ...]
 
 
@@ -81,8 +83,16 @@ def default_data_dir() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "dirt-town-native-mod-loader"
 
 
-def backup_exe_path(data_dir: Path, build_id: str = BUILD_ID) -> Path:
-    return data_dir / "backups" / build_id / "dirttown.exe"
+def find_host_dll(kit_dir: Path, loader_dir: Path) -> Path | None:
+    """Locate the bundled version.dll runtime host binary."""
+    for candidate in (
+        kit_dir / "runtime" / HOST_DLL_NAME,
+        loader_dir / "runtime" / HOST_DLL_NAME,
+        kit_dir / ".local/build" / HOST_DLL_NAME,
+    ):
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate.resolve()
+    return None
 
 
 def read_checksums(receipt: Path) -> dict[str, str]:
@@ -160,24 +170,28 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise ValueError(f"Missing mod.json in {mod_dir}")
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if raw.get("schema") != 1:
-        raise ValueError(f"Unsupported mod.json schema in {manifest_path}")
+    if raw.get("schema") != 2:
+        raise ValueError(f"Unsupported mod.json schema {raw.get('schema')!r} (expected 2) in {manifest_path}")
     mod_id = raw.get("id", "")
     if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
         raise ValueError(f"Invalid mod id {mod_id!r}")
-    patch_cfg = raw.get("patch")
-    if not isinstance(patch_cfg, dict):
-        raise ValueError(f"Missing patch configuration in {manifest_path}")
-    patch_rel = _safe_relpath(patch_cfg.get("file", ""))
-    patch_path = (mod_dir / patch_rel).resolve()
-    if not patch_path.is_relative_to(mod_dir.resolve()) or not patch_path.is_file():
-        raise ValueError(f"Missing patch payload {patch_rel} for mod {mod_id}")
-    magic = patch_cfg.get("magic", "")
-    if magic.encode("ascii", errors="ignore") not in SUPPORTED_MAGICS:
-        raise ValueError(f"Unsupported patch magic {magic!r} in {manifest_path}")
-    info = inspect_payload(patch_path.read_bytes())
-    if info["magic"] != magic:
-        raise ValueError(f"Patch magic mismatch in {patch_path.name}: expected {magic}, got {info['magic']}")
+
+    plugin_cfg = raw.get("plugin")
+    if not isinstance(plugin_cfg, dict):
+        raise ValueError(f"Missing plugin section in {manifest_path}")
+    dll_name = plugin_cfg.get("dll", "")
+    dll_rel = _safe_relpath(dll_name)
+    if len(dll_rel.parts) != 1 or not dll_name.lower().endswith(".dll"):
+        raise ValueError(f"Plugin dll must be a top-level .dll filename: {dll_name!r}")
+    dll_path = (mod_dir / dll_rel).resolve()
+    if not dll_path.is_relative_to(mod_dir.resolve()):
+        raise ValueError(f"Unsafe plugin path for {mod_id}")
+    verify_win64_dll(dll_path)
+
+    abi_ver = int(plugin_cfg.get("abi_version", 1))
+    if abi_ver != HOST_ABI_VERSION:
+        raise ValueError(f"Plugin {mod_id} targets ABI v{abi_ver}; this host supports ABI v{HOST_ABI_VERSION}")
+    default_prio = int(plugin_cfg.get("priority", 50))
 
     providers: list[ProviderSpec] = []
     for item in raw.get("providers", []):
@@ -205,36 +219,34 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         steam_app_id=str(raw.get("steam_app_id", steam.APP_ID)),
         steam_build_id=str(raw.get("steam_build_id", BUILD_ID)),
         stock_exe_sha256=str(raw.get("stock_exe_sha256", STOCK_EXE_SHA256)),
-        patch_file=patch_path,
-        patch_magic=magic,
+        plugin_dll=dll_path,
+        plugin_dll_name=dll_name,
+        abi_version=abi_ver,
+        default_priority=default_prio,
         providers=tuple(providers),
         root_dir=mod_dir.resolve(),
     )
 
 
 def discover_mods(kit_dir: Path, data_dir: Path) -> list[ModPackage]:
-    """Discover valid mod packages from imported data/mods and optional local kit/mods."""
+    """Discover valid runtime plugin packages from data_dir/mods and optional kit_dir/mods."""
     found: dict[str, ModPackage] = {}
-    search_roots = [kit_dir / "mods", data_dir / "mods"]
-    for root in search_roots:
+    for root in (kit_dir / "mods", data_dir / "mods"):
         if not root.is_dir() or root.is_symlink():
             continue
         for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.is_symlink():
-                continue
-            if not (child / "mod.json").is_file():
+            if not child.is_dir() or child.is_symlink() or not (child / "mod.json").is_file():
                 continue
             try:
                 pkg = load_mod_manifest(child)
             except (OSError, ValueError, KeyError, json.JSONDecodeError):
                 continue
-            # Imported mods under data_dir override bundled copies with the same id.
             found[pkg.id] = pkg
-    return sorted(found.values(), key=lambda m: (m.name.lower(), m.id))
+    return sorted(found.values(), key=lambda m: (-m.default_priority, m.name.lower(), m.id))
 
 
 def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
-    """Safely validate and import a standalone Dirt Town mod ZIP into data_dir/mods/<id>."""
+    """Safely validate and import a standalone Dirt Town plugin ZIP into data_dir/mods/<id>."""
     zip_path = zip_path.expanduser().resolve()
     if not zip_path.is_file():
         raise ValueError(f"Mod archive not found: {zip_path}")
@@ -243,22 +255,19 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
         members = [info for info in archive.infolist() if not info.is_dir()]
         if not members or len(members) > MAX_IMPORT_FILES:
             raise ValueError("Archive file count is invalid or too large")
-        total_bytes = sum(info.file_size for info in members)
-        if total_bytes > MAX_IMPORT_BYTES:
+        if sum(info.file_size for info in members) > MAX_IMPORT_BYTES:
             raise ValueError("Archive exceeds maximum uncompressed size limit")
 
-        # Support either flat archives (mod.json at root) or single top-level folder archives.
         normalized: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
         for info in members:
-            rel = _safe_relpath(info.filename)
-            normalized.append((info, rel))
+            normalized.append((info, _safe_relpath(info.filename)))
         top_dirs = {rel.parts[0] for _, rel in normalized if len(rel.parts) > 1}
-        has_root_manifest = any(rel == PurePosixPath("mod.json") for _, rel in normalized)
+        has_root = any(rel == PurePosixPath("mod.json") for _, rel in normalized)
         strip_prefix = None
-        if not has_root_manifest and len(top_dirs) == 1:
-            candidate = next(iter(top_dirs))
-            if any(rel == PurePosixPath(candidate, "mod.json") for _, rel in normalized):
-                strip_prefix = candidate
+        if not has_root and len(top_dirs) == 1:
+            cand = next(iter(top_dirs))
+            if any(rel == PurePosixPath(cand, "mod.json") for _, rel in normalized):
+                strip_prefix = cand
 
         mods_root = data_dir / "mods"
         mods_root.mkdir(parents=True, exist_ok=True)
@@ -271,7 +280,6 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
                     if not out_rel.parts:
                         continue
                     data = archive.read(info)
-                    # Reject nested archives inside mod ZIPs.
                     if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or data[:6] == b"7z\xbc\xaf\x27\x1c":
                         raise ValueError(f"Nested archive rejected: {out_rel.as_posix()}")
                     dest = staged / out_rel
@@ -280,9 +288,9 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
 
                 if (staged / "SHA256SUMS").is_file():
                     sums = read_checksums(staged / "SHA256SUMS")
-                    for rel_name, expected_digest in sums.items():
+                    for rel_name, expected in sums.items():
                         target = staged / rel_name
-                        if not target.is_file() or sha256_file(target) != expected_digest:
+                        if not target.is_file() or sha256_file(target) != expected:
                             raise ValueError(f"Archive checksum mismatch for {rel_name}")
 
                 pkg = load_mod_manifest(staged)
@@ -295,236 +303,217 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
                 return load_mod_manifest(dest_dir)
 
 
-def _check_non_exe_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]:
-    problems: list[str] = []
+def _check_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]:
+    bad: list[str] = []
     for name, digest in stock_files.items():
-        if name == "dirttown.exe":
-            continue
         target = game_dir / name
         if not target.is_file() or target.is_symlink() or sha256_file(target) != digest:
-            problems.append(name)
-    return problems
+            bad.append(name)
+    return bad
 
 
-def inspect_game(game_dir: Path, data_dir: Path, loader_dir: Path, check_all_files: bool = False) -> GameStatus:
-    """Inspect a Steam Dirt Town installation and its backup/mod status."""
+def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_files: bool = False) -> GameStatus:
+    """Inspect a Dirt Town Steam installation and runtime host/plugin deployment."""
     game_dir = game_dir.expanduser().resolve()
     exe = game_dir / "dirttown.exe"
     if not exe.is_file() or exe.is_symlink():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     exe_hash = sha256_file(exe)
-    bpath = backup_exe_path(data_dir)
-    backup_ok = bpath.is_file() and not bpath.is_symlink() and sha256_file(bpath) == STOCK_EXE_SHA256
+    is_stock = exe_hash == STOCK_EXE_SHA256
 
+    installed_host = game_dir / HOST_DLL_NAME
+    host_installed = installed_host.is_file() and not installed_host.is_symlink()
+    bundled_host = find_host_dll(kit_dir, loader_dir)
+    host_current = host_installed and (
+        bundled_host is None or sha256_file(installed_host) == sha256_file(bundled_host)
+    )
+
+    active: list[str] = []
     state_path = game_dir / STATE_FILENAME
-    active_id = active_name = active_version = None
-    if exe_hash == STOCK_EXE_SHA256:
-        status = "stock"
-    elif state_path.is_file() and not state_path.is_symlink():
+    if state_path.is_file() and not state_path.is_symlink():
         try:
             meta = json.loads(state_path.read_text(encoding="utf-8"))
+            active = list(meta.get("enabled_mods", []))
         except (OSError, json.JSONDecodeError):
-            meta = {}
-        if meta.get("patched_sha256") == exe_hash:
-            status = "modded"
-            active_id = meta.get("mod_id")
-            active_name = meta.get("mod_name")
-            active_version = meta.get("mod_version")
-        else:
-            status = "modified"
-    else:
-        status = "modified"
+            pass
 
     missing: list[str] = []
     if check_all_files:
-        stock_files = load_stock_manifest(loader_dir)
-        missing = _check_non_exe_stock_files(game_dir, stock_files)
+        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir))
 
     return GameStatus(
         game_dir=game_dir,
         exe_sha256=exe_hash,
-        state=status,
-        active_mod_id=active_id,
-        active_mod_name=active_name,
-        active_mod_version=active_version,
-        backup_verified=backup_ok,
-        backup_path=bpath,
+        exe_is_stock=is_stock,
+        host_installed=host_installed,
+        host_up_to_date=host_current,
+        active_mods=tuple(active),
+        has_log=(game_dir / LOG_FILENAME).is_file(),
         missing_stock_files=tuple(missing),
     )
 
 
-def _resolve_verified_stock_bytes(game_dir: Path, data_dir: Path, expected_sha256: str) -> tuple[bytes, bool]:
-    """Return verified stock dirttown.exe bytes and whether game_dir currently holds stock."""
-    exe = game_dir / "dirttown.exe"
-    if not exe.is_file() or exe.is_symlink():
-        raise ValueError(f"dirttown.exe not found in {game_dir}")
-    current = exe.read_bytes()
-    if sha256_bytes(current) == expected_sha256:
-        return current, True
-    bpath = backup_exe_path(data_dir)
-    if bpath.is_file() and not bpath.is_symlink():
-        backup = bpath.read_bytes()
-        if sha256_bytes(backup) == expected_sha256:
-            return backup, False
-    raise ValueError(
-        f"dirttown.exe does not match stock Dirt Town Steam build {BUILD_ID} and no verified backup exists. "
-        "Run Steam 'Verify integrity of game files' before installing."
-    )
+def _format_dt_mods_toml(enabled_mods: list[ModPackage], priorities: dict[str, int]) -> str:
+    lines = ["# Dirt Town Native Mod Loader plugin configuration", "", "[enabled]"]
+    for mod in enabled_mods:
+        lines.append(f'"{mod.id}" = true')
+    lines.extend(["", "[priority]"])
+    for mod in enabled_mods:
+        lines.append(f'"{mod.id}" = {priorities.get(mod.id, mod.default_priority)}')
+    lines.append("")
+    return "\n".join(lines)
 
 
-def _collect_providers(mod: ModPackage, provider_paths: dict[str, Path | None], game_dir: Path | None) -> dict[str, bytes]:
-    staged: dict[str, bytes] = {}
-    for spec in mod.providers:
-        supplied = provider_paths.get(spec.id)
-        if supplied is not None:
-            name, data = read_verified_provider(supplied.expanduser().resolve(), spec.filename, spec.sha256, spec.label)
-            staged[name] = data
-            continue
-        # Reuse an already-verified DLL sitting in the game directory if present.
-        if game_dir is not None:
-            existing = game_dir / spec.filename
-            if existing.is_file() and not existing.is_symlink() and sha256_file(existing) == spec.sha256:
-                staged[spec.filename] = existing.read_bytes()
-                continue
-        if spec.required:
-            raise ValueError(
-                f"{mod.name} requires {spec.label} ({spec.filename}). "
-                f"Download it locally from {spec.source_url or 'the vendor release'} and select it."
-            )
-    return staged
-
-
-def install_to_steam(
+def deploy_to_steam(
     game_dir: Path,
-    mod: ModPackage,
+    enabled_mods: list[ModPackage],
+    kit_dir: Path,
     data_dir: Path,
     loader_dir: Path,
     provider_paths: dict[str, Path | None] | None = None,
+    priorities: dict[str, int] | None = None,
     verify_depot: bool = True,
 ) -> dict:
-    """Back up stock dirttown.exe, apply mod patch atomically into Steam, and copy verified DLLs."""
+    """Install version.dll host + all selected plugin DLLs without modifying dirttown.exe."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     provider_paths = provider_paths or {}
+    priorities = priorities or {}
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
 
+    host_dll = find_host_dll(kit_dir, loader_dir)
+    if host_dll is None:
+        raise ValueError(
+            f"Runtime host {HOST_DLL_NAME} not found under {kit_dir / 'runtime'}. "
+            "Build it with 'python3 host/build.py --out runtime/version.dll' or use a release ZIP."
+        )
+    verify_win64_dll(host_dll)
+
     with operation_lock(data_dir):
+        exe = game_dir / "dirttown.exe"
+        if not exe.is_file() or exe.is_symlink():
+            raise ValueError(f"dirttown.exe not found in {game_dir}")
         if verify_depot:
-            stock_files = load_stock_manifest(loader_dir)
-            bad = _check_non_exe_stock_files(game_dir, stock_files)
+            bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir))
             if bad:
                 preview = ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else "")
                 raise ValueError(
-                    f"Stock build {BUILD_ID} verification failed for {len(bad)} game file(s): {preview}"
+                    f"Stock build {BUILD_ID} verification failed for {len(bad)} file(s): {preview}"
                 )
+        elif sha256_file(exe) != STOCK_EXE_SHA256:
+            raise ValueError(f"Expected untouched stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
 
-        stock_bytes, _ = _resolve_verified_stock_bytes(game_dir, data_dir, mod.stock_exe_sha256)
-        bpath = backup_exe_path(data_dir, mod.steam_build_id)
-        if not (bpath.is_file() and sha256_file(bpath) == mod.stock_exe_sha256):
-            atomic_write(bpath, stock_bytes)
-            if sha256_file(bpath) != mod.stock_exe_sha256:
-                raise ValueError("Stock backup verification failed; aborted without modifying Steam")
+        # Validate all required provider DLLs before touching the game directory.
+        providers: dict[str, bytes] = {}
+        for mod in enabled_mods:
+            for spec in mod.providers:
+                supplied = provider_paths.get(spec.id)
+                if supplied is not None:
+                    name, content = read_verified_provider(
+                        supplied.expanduser().resolve(), spec.filename, spec.sha256, spec.label
+                    )
+                    providers[name] = content
+                    continue
+                existing = game_dir / spec.filename
+                if existing.is_file() and not existing.is_symlink() and sha256_file(existing) == spec.sha256:
+                    providers[spec.filename] = existing.read_bytes()
+                    continue
+                if spec.required:
+                    raise ValueError(
+                        f"{mod.name} requires {spec.label} ({spec.filename}). "
+                        f"Download it locally from {spec.source_url or 'the vendor release'} and select it."
+                    )
 
-        payload_bytes = mod.patch_file.read_bytes()
-        patched_bytes = apply_payload(stock_bytes, payload_bytes)
-        providers = _collect_providers(mod, provider_paths, game_dir)
-
-        # Clean previously managed provider files from an earlier mod if switching mods.
-        prev_state = game_dir / STATE_FILENAME
-        prev_managed: set[str] = set()
-        if prev_state.is_file() and not prev_state.is_symlink():
-            try:
-                prev_managed = set(json.loads(prev_state.read_text(encoding="utf-8")).get("managed_files", []))
-            except (OSError, json.JSONDecodeError):
-                prev_managed = set()
-
-        for old_rel in prev_managed - set(providers):
-            old_path = game_dir / old_rel
-            if old_path.is_file() and not old_path.is_symlink():
-                old_path.unlink()
-
-        for fname, content in providers.items():
-            atomic_write(game_dir / fname, content)
-        atomic_write(game_dir / "dirttown.exe", patched_bytes)
-
-        patched_hash = sha256_bytes(patched_bytes)
-        if sha256_file(game_dir / "dirttown.exe") != patched_hash:
-            raise ValueError("Post-install verification failed for dirttown.exe")
-
-        state = {
-            "schema": 1,
-            "installer": "dirt-town-native-mod-loader",
-            "mod_id": mod.id,
-            "mod_name": mod.name,
-            "mod_version": mod.version,
-            "build_id": mod.steam_build_id,
-            "stock_sha256": mod.stock_exe_sha256,
-            "patched_sha256": patched_hash,
-            "backup_path": str(bpath),
-            "managed_files": sorted(providers),
-        }
-        atomic_write(game_dir / STATE_FILENAME, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
-        return state
-
-
-def restore_steam(game_dir: Path, data_dir: Path) -> Path:
-    """Restore verified stock dirttown.exe and remove managed mod files."""
-    game_dir = game_dir.expanduser().resolve()
-    data_dir = data_dir.expanduser().resolve()
-    with operation_lock(data_dir):
-        bpath = backup_exe_path(data_dir)
-        if not bpath.is_file() or bpath.is_symlink():
-            raise ValueError(
-                f"No verified stock backup found at {bpath}. "
-                "Use Steam 'Verify integrity of game files' to restore stock files."
-            )
-        stock_bytes = bpath.read_bytes()
-        if sha256_bytes(stock_bytes) != STOCK_EXE_SHA256:
-            raise ValueError(f"Stock backup checksum mismatch at {bpath}")
-
-        atomic_write(game_dir / "dirttown.exe", stock_bytes)
-        if sha256_file(game_dir / "dirttown.exe") != STOCK_EXE_SHA256:
-            raise ValueError("Post-restore verification failed for dirttown.exe")
-
+        # Read previous deployment state so removed mods/providers are cleaned cleanly.
+        prev_mods: set[str] = set()
+        prev_providers: set[str] = set()
         state_path = game_dir / STATE_FILENAME
         if state_path.is_file() and not state_path.is_symlink():
             try:
-                meta = json.loads(state_path.read_text(encoding="utf-8"))
-                for rel in meta.get("managed_files", []):
-                    _safe_relpath(rel)
-                    target = game_dir / rel
-                    if target.is_file() and not target.is_symlink():
-                        target.unlink()
-            finally:
-                state_path.unlink(missing_ok=True)
-        return game_dir / "dirttown.exe"
+                old = json.loads(state_path.read_text(encoding="utf-8"))
+                prev_mods = set(old.get("managed_mods", []))
+                prev_providers = set(old.get("managed_providers", []))
+            except (OSError, json.JSONDecodeError):
+                pass
 
+        # 1. Deploy version.dll runtime host.
+        host_bytes = host_dll.read_bytes()
+        atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
 
-def stage_copy(
-    game_dir: Path,
-    output_dir: Path,
-    mod: ModPackage,
-    data_dir: Path,
-    provider_paths: dict[str, Path | None] | None = None,
-) -> Path:
-    """Write patched dirttown.exe and verified provider DLLs to a fresh folder without modifying Steam."""
-    game_dir = game_dir.expanduser().resolve()
-    output_dir = output_dir.expanduser().resolve()
-    data_dir = data_dir.expanduser().resolve()
-    provider_paths = provider_paths or {}
-    if output_dir.exists() or output_dir.is_symlink():
-        raise ValueError(f"Choose a new output folder that does not exist yet: {output_dir}")
-    if output_dir.is_relative_to(game_dir) or game_dir.is_relative_to(output_dir):
-        raise ValueError("Choose a staging folder outside the Steam game directory")
+        # 2. Deploy enabled plugin folders under <game_dir>/mods/<id>/ (preserving untouched third-party folders).
+        mods_dst = game_dir / "mods"
+        mods_dst.mkdir(exist_ok=True)
+        enabled_ids = {m.id for m in enabled_mods}
+        for stale_id in prev_mods - enabled_ids:
+            stale_dir = mods_dst / stale_id
+            if stale_dir.is_dir() and not stale_dir.is_symlink():
+                shutil.rmtree(stale_dir)
 
-    with operation_lock(data_dir):
-        stock_bytes, _ = _resolve_verified_stock_bytes(game_dir, data_dir, mod.stock_exe_sha256)
-        patched_bytes = apply_payload(stock_bytes, mod.patch_file.read_bytes())
-        providers = _collect_providers(mod, provider_paths, game_dir)
-        output_dir.mkdir(parents=True)
-        (output_dir / "dirttown.exe").write_bytes(patched_bytes)
+        for mod in enabled_mods:
+            dst = mods_dst / mod.id
+            if dst.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink: {dst}")
+            dst.mkdir(parents=True, exist_ok=True)
+            atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
+            atomic_write(dst / mod.plugin_dll_name, mod.plugin_dll.read_bytes())
+
+        # 3. Deploy verified provider DLLs and remove unused previously managed providers.
+        for stale_prov in prev_providers - set(providers):
+            p = game_dir / stale_prov
+            if p.is_file() and not p.is_symlink():
+                p.unlink()
         for fname, content in providers.items():
-            (output_dir / fname).write_bytes(content)
-        return output_dir
+            atomic_write(game_dir / fname, content)
+
+        # 4. Write dt_mods.toml and loader state receipt.
+        ordered = sorted(enabled_mods, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
+        atomic_write(game_dir / CONFIG_FILENAME, _format_dt_mods_toml(ordered, priorities).encode("utf-8"))
+
+        state = {
+            "schema": 2,
+            "installer": "dirt-town-native-mod-loader",
+            "host_dll": HOST_DLL_NAME,
+            "host_sha256": sha256_file(game_dir / HOST_DLL_NAME),
+            "build_id": BUILD_ID,
+            "enabled_mods": [m.id for m in ordered],
+            "managed_mods": sorted(enabled_ids),
+            "managed_providers": sorted(providers),
+        }
+        atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
+        return state
+
+
+def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
+    """Remove version.dll runtime host, dt_mods.toml, and loader-managed mod/provider files."""
+    game_dir = game_dir.expanduser().resolve()
+    data_dir = data_dir.expanduser().resolve()
+    with operation_lock(data_dir):
+        state_path = game_dir / STATE_FILENAME
+        managed_mods: list[str] = []
+        managed_providers: list[str] = []
+        if state_path.is_file() and not state_path.is_symlink():
+            try:
+                meta = json.loads(state_path.read_text(encoding="utf-8"))
+                managed_mods = list(meta.get("managed_mods", []))
+                managed_providers = list(meta.get("managed_providers", []))
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        for fname in (HOST_DLL_NAME, CONFIG_FILENAME, LOG_FILENAME, STATE_FILENAME, *managed_providers):
+            target = game_dir / fname
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+
+        mods_dir = game_dir / "mods"
+        for mod_id in managed_mods:
+            if ID_PATTERN.fullmatch(mod_id):
+                mdir = mods_dir / mod_id
+                if mdir.is_dir() and not mdir.is_symlink():
+                    shutil.rmtree(mdir)
+        if mods_dir.is_dir() and not mods_dir.is_symlink():
+            try:
+                mods_dir.rmdir()  # Only removes if empty (preserves any third-party mods).
+            except OSError:
+                pass

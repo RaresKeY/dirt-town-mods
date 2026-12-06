@@ -1,0 +1,113 @@
+#pragma once
+/* Dirt Town Native Mod Loader — Runtime Plugin Host ABI v1
+ *
+ * Clean-room C ABI shared between the mod loader runtime host (version.dll)
+ * and independent native plugin DLLs loaded from <game_dir>/mods/<id>/.
+ *
+ * Every plugin exports:
+ *   extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api);
+ * Return 0 (DT_MOD_OK) on success, or a non-zero error code if skipped/failed.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DT_HOST_API_VERSION 1u
+
+enum DtModResult : uint32_t {
+    DT_MOD_OK = 0u,
+    DT_MOD_ERR_INVALID_ARG = 1u,
+    DT_MOD_ERR_UNSUPPORTED_BUILD = 2u,
+    DT_MOD_ERR_BYTES_MISMATCH = 3u,
+    DT_MOD_ERR_CONFLICT = 4u,
+    DT_MOD_ERR_NO_TRAMPOLINE_SPACE = 5u,
+    DT_MOD_ERR_PROTECT_FAILED = 6u,
+    DT_MOD_ERR_LIMIT_REACHED = 7u,
+};
+
+enum DtLogLevel : uint32_t {
+    DT_LOG_INFO = 0u,
+    DT_LOG_WARN = 1u,
+    DT_LOG_ERROR = 2u,
+};
+
+typedef void (*DtGraphicsRowFn)(void* settings_ptr, float row_height, void* user_data);
+
+typedef struct DtHostApi {
+    uint32_t api_version;
+    uint32_t struct_size;
+
+    /* Runtime base address of dirttown.exe (ASLR-safe) and ImageSize in bytes. */
+    uintptr_t exe_base;
+    uint32_t exe_image_size;
+    uint32_t reserved0;
+
+    /* Null-terminated ASCII hex SHA-256 of the running dirttown.exe on disk, and build tag if known. */
+    const char* exe_sha256;
+    const char* build_id;
+
+    /* UTF-8 game directory (folder containing dirttown.exe) and this plugin's directory (mods/<id>). */
+    const char* game_dir;
+    const char* mod_dir;
+
+    /* Log a formatted message to dt_mod_loader.log and OutputDebugStringA. */
+    void (*log)(uint32_t level, const char* tag, const char* message);
+
+    /* Convert an RVA (offset from exe_base, e.g. VA - 0x140000000) to a live runtime address. */
+    void* (*resolve_rva)(uint32_t rva);
+
+    /* Patch a small verified byte sequence at exe_base + rva.
+     * Idempotent if another plugin already wrote identical replacement bytes. */
+    uint32_t (*patch_bytes)(
+        uint32_t rva,
+        const uint8_t* expected,
+        const uint8_t* replacement,
+        size_t length
+    );
+
+    /* Chainably hook a 5-byte relative CALL (E8 rel32) at exe_base + rva.
+     * On first hook, verifies stock target == exe_base + expected_target_rva.
+     * On subsequent hooks at the same site, chains in front of the previous hook
+     * and writes the previous target into *out_orig_target so plugins call through cleanly. */
+    uint32_t (*hook_call)(
+        uint32_t call_site_rva,
+        uint32_t expected_target_rva,
+        void* replacement_fn,
+        void** out_orig_target
+    );
+
+    /* Chainably hook a 7-byte indirect JMP thunk (48 FF 25 rel32 -> iat_slot_rva)
+     * such as SDL_GPU dynapi thunks in dirttown.exe.
+     * On first hook, captures *slot as original; subsequent hooks chain cleanly. */
+    uint32_t (*hook_sdl_thunk)(
+        uint32_t thunk_rva,
+        uint32_t slot_rva,
+        void* replacement_fn,
+        void** out_orig_fn
+    );
+
+    /* Hook a mid-function instruction block (length >= 5) with a 5-byte relative JMP
+     * (NOP-padded to length). Writes exe_base + rva + length to *out_continue_addr.
+     * Non-chainable: returns DT_MOD_ERR_CONFLICT if another plugin already hooked rva. */
+    uint32_t (*hook_jump)(
+        uint32_t site_rva,
+        const uint8_t* expected,
+        size_t length,
+        void* replacement_fn,
+        void** out_continue_addr
+    );
+
+    /* Register a composable UI callback rendered at the bottom of Settings -> Graphics.
+     * Multiple plugins can register rows without colliding on Graphics UI offsets. */
+    uint32_t (*register_graphics_row)(DtGraphicsRowFn callback, void* user_data);
+} DtHostApi;
+
+typedef uint32_t (*DtModInitFn)(const DtHostApi* api);
+
+#ifdef __cplusplus
+}
+#endif

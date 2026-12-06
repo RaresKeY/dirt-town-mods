@@ -16,27 +16,41 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install native toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang binutils
-      - name: Run unit tests, freestanding DLSS compile check, and hygiene audit
+      - name: Install Clang/LLD cross-toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+      - name: Run unit tests, freestanding host & DLSS Win64 DLL builds, and hygiene audit
         run: python3 -m unittest discover -s tests -v
+      - name: Build runtime plugin host (version.dll)
+        run: python3 host/build.py --out dist/version.dll
       - name: Run standalone public hygiene audit
         run: python3 scripts/audit_public_tree.py
+      - name: Upload built version.dll for Windows packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-host-version-dll
+          path: dist/version.dll
+          retention-days: 7
 
   windows:
+    needs: linux
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run cross-platform loader, patcher, and hygiene tests on Windows
+      - name: Download built version.dll runtime host
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-host-version-dll
+          path: build-host
+      - name: Run cross-platform loader, verify, and hygiene tests on Windows
         run: python -m unittest discover -s tests -v
       - name: Verify lightweight Start Loader.cmd CLI invocation on Windows
         shell: cmd
         run: '"loader\Start Loader.cmd" --help'
-      - name: Build hash-verified portable Windows x64 Mod Loader ZIP
-        run: python scripts/build_windows_portable.py --cache-dir .local/win-cache --fetch --out dist
+      - name: Build hash-verified portable Windows x64 Mod Loader ZIP (with version.dll)
+        run: python scripts/build_windows_portable.py --host-dll build-host/version.dll --cache-dir .local/win-cache --fetch --out dist
       - name: Audit portable Windows ZIP (zero nested archives, zero leaks)
         run: python scripts/audit_public_tree.py --dist dist
       - name: Smoke-test portable Windows ZIP in path with spaces and NO host Python on PATH
@@ -47,6 +61,9 @@ jobs:
           $dest = Join-Path $env:RUNNER_TEMP "Dirt Town Portable Test"
           $data = Join-Path $env:RUNNER_TEMP "Dirt Town Portable Data"
           Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
+          if (-not (Test-Path (Join-Path $dest "runtime\version.dll"))) {
+            throw "Bundled runtime\version.dll missing from portable Windows ZIP"
+          }
           # Strip host Python directories from PATH to prove zero dependency on host Python.
           $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Python') }) -join ';'
           $env:PATH = $cleanPath

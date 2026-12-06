@@ -1,10 +1,11 @@
-"""PySide6 desktop GUI for the Dirt Town Native Mod Loader."""
+"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.2.0)."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
-from PySide6.QtCore import QSettings, QUrl
+from PySide6.QtCore import QSettings, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
@@ -23,13 +25,14 @@ from PySide6.QtWidgets import (
 )
 
 from core import (
+    LOG_FILENAME,
     ModPackage,
+    ProviderSpec,
+    deploy_to_steam,
     discover_mods,
     import_mod_zip,
     inspect_game,
-    install_to_steam,
-    restore_steam,
-    stage_copy,
+    uninstall_from_steam,
 )
 import steam
 from theme import STYLE
@@ -46,8 +49,8 @@ class Window(QMainWindow):
         self.provider_inputs: dict[str, QLineEdit] = {}
 
         self.setWindowTitle("Dirt Town Native Mod Loader")
-        self.resize(860, 560)
-        self.setMinimumSize(640, 440)
+        self.resize(880, 580)
+        self.setMinimumSize(660, 460)
         self.setStyleSheet(STYLE + """
             QListWidget::item { padding: 7px 10px; }
             QListWidget::item:selected { background: #353535; }
@@ -63,17 +66,18 @@ class Window(QMainWindow):
         hl = QHBoxLayout(header)
         hl.addWidget(QLabel("Dirt Town Native Mod Loader", objectName="title"))
         hl.addStretch()
-        hl.addWidget(QLabel(f"Steam build {steam.BUILD}", objectName="muted"))
+        hl.addWidget(QLabel(f"Runtime Host ABI v1 · Build {steam.BUILD}", objectName="muted"))
         frame.addWidget(header)
 
         body = QHBoxLayout()
         body.setSpacing(0)
 
         sidebar = QWidget()
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(245)
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(8, 8, 8, 8)
         sl.setSpacing(6)
+        sl.addWidget(QLabel("Mods (check to enable)", objectName="muted"))
         self.mod_list = QListWidget()
         self.mod_list.setAccessibleName("Imported mods")
         sl.addWidget(self.mod_list, 1)
@@ -85,7 +89,7 @@ class Window(QMainWindow):
         pane = QFrame(objectName="details")
         fields = QVBoxLayout(pane)
         fields.setContentsMargins(16, 14, 16, 12)
-        self.summary = QLabel("Import a Dirt Town mod ZIP (e.g. Dirt Town DLSS & DLAA) to get started.")
+        self.summary = QLabel("Import one or more Dirt Town mod ZIPs, check the ones you want, and click Apply to Steam.")
         self.summary.setWordWrap(True)
         fields.addWidget(self.summary)
 
@@ -106,7 +110,13 @@ class Window(QMainWindow):
         self.form.addRow("Steam game", game_row)
 
         self.game_badge = QLabel("Not checked", objectName="muted")
-        self.form.addRow("Game status", self.game_badge)
+        self.form.addRow("Status", self.game_badge)
+
+        if sys.platform.startswith("linux"):
+            proton_hint = QLineEdit('WINEDLLOVERRIDES="version=n,b" %command%')
+            proton_hint.setReadOnly(True)
+            proton_hint.setToolTip("Set this in Steam -> Dirt Town -> Properties -> Launch Options on Linux/Steam Deck")
+            self.form.addRow("Proton option", proton_hint)
 
         self.provider_box = QWidget()
         self.provider_form = QFormLayout(self.provider_box)
@@ -116,7 +126,7 @@ class Window(QMainWindow):
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(200)
-        self.log.setPlaceholderText("Installation and verification log appears here.")
+        self.log.setPlaceholderText("Deployment log appears here. Stock dirttown.exe is never modified on disk.")
         fields.addWidget(self.log, 1)
         body.addWidget(pane, 1)
         frame.addLayout(body, 1)
@@ -125,19 +135,19 @@ class Window(QMainWindow):
         actions = QHBoxLayout(footer)
         self.open_game_btn = QPushButton("Open folder")
         self.open_game_btn.clicked.connect(self.on_open_game)
-        self.restore_btn = QPushButton("Restore Stock")
-        self.restore_btn.clicked.connect(self.on_restore)
-        self.stage_btn = QPushButton("Stage Copy…")
-        self.stage_btn.clicked.connect(self.on_stage)
-        self.install_btn = QPushButton("Install to Steam", objectName="launch")
-        self.install_btn.clicked.connect(self.on_install)
+        self.open_log_btn = QPushButton("Open runtime log")
+        self.open_log_btn.clicked.connect(self.on_open_log)
+        self.uninstall_btn = QPushButton("Uninstall (Vanilla)")
+        self.uninstall_btn.clicked.connect(self.on_uninstall)
+        self.apply_btn = QPushButton("Apply to Steam", objectName="launch")
+        self.apply_btn.clicked.connect(self.on_apply)
         self.launch_btn = QPushButton("Launch via Steam")
         self.launch_btn.clicked.connect(self.on_launch)
         actions.addWidget(self.open_game_btn)
-        actions.addWidget(self.restore_btn)
+        actions.addWidget(self.open_log_btn)
+        actions.addWidget(self.uninstall_btn)
         actions.addStretch()
-        actions.addWidget(self.stage_btn)
-        actions.addWidget(self.install_btn)
+        actions.addWidget(self.apply_btn)
         actions.addWidget(self.launch_btn)
         frame.addWidget(footer)
 
@@ -147,6 +157,7 @@ class Window(QMainWindow):
         self.setCentralWidget(root)
 
         self.mod_list.currentRowChanged.connect(self.on_select_mod)
+        self.mod_list.itemChanged.connect(self.on_checks_changed)
         self.game_edit.textChanged.connect(self.refresh_state)
         self.reload_mods()
         self.refresh_state()
@@ -154,17 +165,26 @@ class Window(QMainWindow):
     def append_log(self, text: str) -> None:
         self.log.appendPlainText(text)
 
-    def current_mod(self) -> ModPackage | None:
-        row = self.mod_list.currentRow()
-        if 0 <= row < len(self.mods):
-            return self.mods[row]
-        return None
+    def enabled_mods(self) -> list[ModPackage]:
+        out: list[ModPackage] = []
+        for i, mod in enumerate(self.mods):
+            item = self.mod_list.item(i)
+            if item and item.checkState() == Qt.CheckState.Checked:
+                out.append(mod)
+        return out
 
     def reload_mods(self, select_id: str | None = None) -> None:
         self.mods = discover_mods(self.kit_dir, self.data_dir)
+        self.mod_list.blockSignals(True)
         self.mod_list.clear()
         for mod in self.mods:
-            self.mod_list.addItem(f"{mod.name} (v{mod.version})")
+            item = QListWidgetItem(f"{mod.name} (v{mod.version})")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            saved_en = self.prefs.value(f"enabled/{mod.id}", True)
+            checked = saved_en in (True, "true", "True", 1, "1")
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.mod_list.addItem(item)
+        self.mod_list.blockSignals(False)
         if self.mods:
             idx = 0
             if select_id:
@@ -175,36 +195,47 @@ class Window(QMainWindow):
             self.mod_list.setCurrentRow(idx)
         else:
             self.on_select_mod(-1)
+        self.rebuild_providers()
 
-    def _clear_provider_rows(self) -> None:
+    def on_select_mod(self, row: int) -> None:
+        if 0 <= row < len(self.mods):
+            mod = self.mods[row]
+            self.summary.setText(f"{mod.summary}\nPlugin: mods/{mod.id}/{mod.plugin_dll_name} · Target build {mod.steam_build_id}.")
+        else:
+            self.summary.setText("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town plugins.")
+
+    def on_checks_changed(self, _item: QListWidgetItem) -> None:
+        for i, mod in enumerate(self.mods):
+            it = self.mod_list.item(i)
+            if it:
+                self.prefs.setValue(f"enabled/{mod.id}", it.checkState() == Qt.CheckState.Checked)
+        self.rebuild_providers()
+
+    def rebuild_providers(self) -> None:
         while self.provider_form.rowCount():
             self.provider_form.removeRow(0)
         self.provider_inputs.clear()
 
-    def on_select_mod(self, _row: int) -> None:
-        self._clear_provider_rows()
-        mod = self.current_mod()
-        if mod is None:
-            self.summary.setText("No mod packages imported yet. Click 'Import Mod ZIP…' to add a mod.")
-            self.refresh_state()
-            return
-        self.summary.setText(f"{mod.summary}\nTarget: Steam App {mod.steam_app_id}, Build {mod.steam_build_id}.")
-        for spec in mod.providers:
+        seen: dict[str, ProviderSpec] = {}
+        for mod in self.enabled_mods():
+            for spec in mod.providers:
+                seen[spec.id] = spec
+        for spec in seen.values():
             saved = str(self.prefs.value(f"provider/{spec.id}", ""))
             entry = QLineEdit(saved)
-            entry.setPlaceholderText(f"Select {spec.filename} ({spec.label})")
+            entry.setPlaceholderText(f"Select local {spec.filename} ({spec.label})")
             entry.setToolTip(f"Expected SHA-256: {spec.sha256}\nOfficial source: {spec.source_url}")
             pick = QPushButton("Browse")
 
-            def make_picker(target_entry: QLineEdit, title: str):
+            def make_picker(target_entry: QLineEdit, pid: str, title: str):
                 def _pick():
                     sel, _ = QFileDialog.getOpenFileName(self, title, target_entry.text(), "DLL files (*.dll)")
                     if sel:
                         target_entry.setText(sel)
-                        self.prefs.setValue(f"provider/{spec.id}", sel)
+                        self.prefs.setValue(f"provider/{pid}", sel)
                 return _pick
 
-            pick.clicked.connect(make_picker(entry, f"Select {spec.filename}"))
+            pick.clicked.connect(make_picker(entry, spec.id, f"Select {spec.filename}"))
             row = QWidget()
             rl = QHBoxLayout(row)
             rl.setContentsMargins(0, 0, 0, 0)
@@ -223,27 +254,27 @@ class Window(QMainWindow):
         raw = self.game_edit.text().strip()
         self.prefs.setValue("game", raw)
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
-        has_mod = self.current_mod() is not None
         self.open_game_btn.setEnabled(has_game)
-        self.install_btn.setEnabled(has_game and has_mod)
-        self.stage_btn.setEnabled(has_game and has_mod)
+        self.apply_btn.setEnabled(has_game)
         if not has_game:
             self.game_badge.setText("Select folder containing dirttown.exe")
-            self.restore_btn.setEnabled(False)
+            self.uninstall_btn.setEnabled(False)
+            self.open_log_btn.setEnabled(False)
             return
         try:
-            st = inspect_game(Path(raw), self.data_dir, self.loader_dir)
-            backup_txt = "verified backup ready" if st.backup_verified else "no backup yet"
-            if st.state == "stock":
-                self.game_badge.setText(f"Stock build {steam.BUILD} ({backup_txt})")
-            elif st.state == "modded":
-                self.game_badge.setText(f"Modded: {st.active_mod_name or st.active_mod_id} ({backup_txt})")
+            st = inspect_game(Path(raw), self.kit_dir, self.loader_dir)
+            exe_txt = f"Stock build {steam.BUILD}" if st.exe_is_stock else "Different/modified exe"
+            if st.host_installed:
+                mods_txt = ", ".join(st.active_mods) if st.active_mods else "host only"
+                self.game_badge.setText(f"{exe_txt} · Host active ({mods_txt})")
             else:
-                self.game_badge.setText(f"Modified / different build ({backup_txt})")
-            self.restore_btn.setEnabled(st.backup_verified)
+                self.game_badge.setText(f"{exe_txt} · Vanilla (host not installed)")
+            self.uninstall_btn.setEnabled(st.host_installed or bool(st.active_mods))
+            self.open_log_btn.setEnabled(st.has_log)
         except Exception as err:
             self.game_badge.setText(str(err))
-            self.restore_btn.setEnabled(False)
+            self.uninstall_btn.setEnabled(False)
+            self.open_log_btn.setEnabled(False)
 
     def _provider_map(self) -> dict[str, Path | None]:
         out: dict[str, Path | None] = {}
@@ -259,6 +290,7 @@ class Window(QMainWindow):
             return
         try:
             pkg = import_mod_zip(Path(chosen), self.data_dir)
+            self.prefs.setValue(f"enabled/{pkg.id}", True)
             self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}).")
             self.status.setText(f"Imported {pkg.name} v{pkg.version}.")
             self.reload_mods(select_id=pkg.id)
@@ -266,55 +298,46 @@ class Window(QMainWindow):
             self.append_log(f"Import failed: {err}")
             self.status.setText(f"Import failed: {err}")
 
-    def on_install(self) -> None:
-        mod = self.current_mod()
-        if mod is None:
-            return
+    def on_apply(self) -> None:
         try:
             game = Path(self.game_edit.text().strip())
-            state = install_to_steam(game, mod, self.data_dir, self.loader_dir, provider_paths=self._provider_map())
-            self.append_log(
-                f"Installed {state['mod_name']} v{state['mod_version']} into {game}.\n"
-                f"Verified stock backup preserved at {state['backup_path']}.\n"
-                "Launch Dirt Town through Steam to play."
+            selected = self.enabled_mods()
+            state = deploy_to_steam(
+                game, selected, self.kit_dir, self.data_dir, self.loader_dir,
+                provider_paths=self._provider_map(),
             )
-            self.status.setText(f"Installed {state['mod_name']}. Launch via Steam.")
+            names = ", ".join(state["enabled_mods"]) or "none (host only)"
+            self.append_log(f"Applied runtime host (version.dll) + mods [{names}] to {game}. Stock dirttown.exe untouched.")
+            if sys.platform.startswith("linux"):
+                self.append_log('Linux/Proton reminder: set Steam Launch Option -> WINEDLLOVERRIDES="version=n,b" %command%')
+            self.status.setText(f"Applied ({len(state['enabled_mods'])} mod(s) active). Launch via Steam.")
         except Exception as err:
-            self.append_log(f"Install failed: {err}")
-            self.status.setText(f"Install failed: {err}")
+            self.append_log(f"Apply failed: {err}")
+            self.status.setText(f"Apply failed: {err}")
         self.refresh_state()
 
-    def on_restore(self) -> None:
+    def on_uninstall(self) -> None:
         try:
             game = Path(self.game_edit.text().strip())
-            restored = restore_steam(game, self.data_dir)
-            self.append_log(f"Restored verified stock {restored} and removed managed mod files.")
-            self.status.setText("Restored stock Dirt Town executable.")
+            uninstall_from_steam(game, self.data_dir)
+            self.append_log("Removed version.dll host and managed mods. Game is pure vanilla.")
+            self.status.setText("Uninstalled mods (vanilla).")
         except Exception as err:
-            self.append_log(f"Restore failed: {err}")
-            self.status.setText(f"Restore failed: {err}")
+            self.append_log(f"Uninstall failed: {err}")
+            self.status.setText(f"Uninstall failed: {err}")
         self.refresh_state()
-
-    def on_stage(self) -> None:
-        mod = self.current_mod()
-        if mod is None:
-            return
-        parent = QFileDialog.getExistingDirectory(self, "Choose Parent Folder for Staged Copy")
-        if not parent:
-            return
-        target = Path(parent) / f"dirt-town-{mod.id}-staged"
-        try:
-            out = stage_copy(Path(self.game_edit.text().strip()), target, mod, self.data_dir, self._provider_map())
-            self.append_log(f"Staged patched files to {out}.")
-            self.status.setText(f"Staged copy at {out}.")
-        except Exception as err:
-            self.append_log(f"Stage failed: {err}")
-            self.status.setText(f"Stage failed: {err}")
 
     def on_open_game(self) -> None:
         raw = self.game_edit.text().strip()
         if raw:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(raw).expanduser().resolve())))
+
+    def on_open_log(self) -> None:
+        raw = self.game_edit.text().strip()
+        if raw:
+            log = Path(raw).expanduser().resolve() / LOG_FILENAME
+            if log.is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(log)))
 
     def on_launch(self) -> None:
         try:

@@ -2,9 +2,13 @@
 
 ## Authorship and AI Disclosure
 
-This repository contains clean-room native hooks, HLSL motion shaders, build scripts, and desktop/CLI loader tooling written specifically for Dirt Town Steam build `27140130`.
+This repository contains clean-room native runtime plugin host code (`host/`, `sdk/`), DLSS plugin hook code and HLSL motion shaders (`mods/dlss/`), build scripts, and desktop/CLI loader tooling (`loader/`) written specifically for Dirt Town Steam build `27140130`.
 
-Substantial portions of the Python loader, C++20/x86-64 hook code, HLSL shaders, tests, and documentation were authored with AI coding assistants (Codex and Gemini) under human direction, review, and verification. No AI-generated textures or game art are shipped in v0.1.0.
+Substantial portions of the Python loader, C++20/x86-64 host and plugin code, HLSL shaders, tests, and documentation were authored with AI coding assistants (Codex and Gemini) under human direction, review, and verification. No AI-generated textures or game art are shipped in v0.2.0.
+
+## Offline-Only Guarantee
+
+Neither Dirt Town Native Mod Loader, `version.dll`, nor `dlss.dll` contains networking code or downloads external files. Players supply their own Steam copy of Dirt Town and any optional vendor DLLs (`nvngx_dlss.dll`) locally; hashes are verified strictly offline.
 
 ## Reuse
 

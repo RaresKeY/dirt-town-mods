@@ -19,14 +19,14 @@ FORBIDDEN_PATTERNS = (
     (r"C:\\Users\\[a-zA-Z0-9._-]+", "hardcoded Windows user path"),
     (r"loginusers\.vdf|WantsOfflineMode", "Steam account file modification"),
     (r"\bFUN_14[0-9a-fA-F]+\b|\bDAT_14[0-9a-fA-F]+\b", "Ghidra auto-generated symbol"),
-    (r"FidelityFX|amd_fidelityfx_upscaler", "unshipped FSR reference in v0.1.0 DLSS-only repo"),
-    (r"ImageGen|bake_atlas|surface-detail\.hlsl", "unshipped ImageGen/material reference in v0.1.0"),
-    (r"outline-toggle|outlines\.patch", "unshipped outline-toggle reference in v0.1.0"),
+    (r"FidelityFX|amd_fidelityfx_upscaler", "unshipped FSR reference in DLSS-only release"),
+    (r"ImageGen|bake_atlas|surface-detail\.hlsl", "unshipped ImageGen/material reference"),
+    (r"outline-toggle|outlines\.patch", "unshipped outline-toggle reference"),
 )
 
 FORBIDDEN_TRACKED_EXTENSIONS = {
     ".exe", ".dll", ".dxil", ".pack", ".patch", ".zip", ".7z", ".rar",
-    ".so", ".lib", ".o", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
+    ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
 }
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
@@ -36,10 +36,13 @@ SELF_PATH = Path(__file__).resolve()
 
 
 def tracked_files(repo: Path) -> list[Path]:
-    res = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], check=True, capture_output=True)
+    res = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        check=True,
+        capture_output=True,
+    )
     rels = [p for p in res.stdout.decode("utf-8").split("\0") if p]
     if not rels:
-        # Fallback before initial commit: walk excluding .git and .local/dist/build/__pycache__.
         out: list[Path] = []
         skip_dirs = {".git", ".local", "dist", "build", "__pycache__"}
         for path in sorted(repo.rglob("*")):
@@ -80,13 +83,26 @@ def audit_tree(repo: Path) -> list[str]:
     return findings
 
 
+def _is_allowed_release_binary(zip_name: str, member_name: str) -> bool:
+    is_loader_zip = zip_name.startswith("dirt-town-native-mod-loader-")
+    is_windows_portable = is_loader_zip and zip_name.endswith("-windows-x64.zip")
+    is_dlss_zip = zip_name.startswith("dirt-town-dlss-dlaa-")
+
+    if is_loader_zip and member_name == "runtime/version.dll":
+        return True
+    if is_dlss_zip and member_name == "dlss.dll":
+        return True
+    if is_windows_portable and member_name.startswith("python/"):
+        return Path(member_name).suffix.lower() in {".exe", ".dll", ".pyd"}
+    return False
+
+
 def audit_dist(dist_dir: Path) -> list[str]:
     findings: list[str] = []
     zips = sorted(dist_dir.glob("*.zip"))
     if not zips:
         return [f"{dist_dir}: no release .zip files found"]
     for zpath in zips:
-        is_windows_portable = zpath.name.endswith("-windows-x64.zip")
         with zipfile.ZipFile(zpath, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir():
@@ -96,21 +112,18 @@ def audit_dist(dist_dir: Path) -> list[str]:
                 for magic in NESTED_ARCHIVE_MAGICS:
                     if data.startswith(magic):
                         findings.append(f"{zpath.name}:{name}: nested archive rejected ({magic!r})")
-                allowed_portable_bin = (
-                    is_windows_portable
-                    and name.startswith("python/")
-                    and Path(name).suffix.lower() in {".exe", ".dll", ".pyd"}
-                )
-                if not allowed_portable_bin:
-                    for magic in FORBIDDEN_BINARY_MAGICS:
-                        if data.startswith(magic):
-                            findings.append(f"{zpath.name}:{name}: forbidden native executable/DLL ({magic!r})")
-                    if Path(name).suffix.lower() in {".exe", ".dll", ".dxil", ".pack", ".pyc", ".png"}:
-                        findings.append(f"{zpath.name}:{name}: forbidden packaged file type")
                 lower_base = Path(name).name.lower()
                 if lower_base in {"dirttown.exe", "data.pack", "steam_api64.dll", "nvngx_dlss.dll"}:
                     findings.append(f"{zpath.name}:{name}: forbidden game or vendor file")
-                if not name.endswith(".patch") and not allowed_portable_bin and not name.startswith("python/"):
+                    continue
+                allowed_bin = _is_allowed_release_binary(zpath.name, name)
+                if not allowed_bin:
+                    for magic in FORBIDDEN_BINARY_MAGICS:
+                        if data.startswith(magic):
+                            findings.append(f"{zpath.name}:{name}: forbidden native executable/DLL ({magic!r})")
+                    if Path(name).suffix.lower() in {".exe", ".dll", ".dxil", ".pack", ".patch", ".pyc", ".png"}:
+                        findings.append(f"{zpath.name}:{name}: forbidden packaged file type")
+                if not allowed_bin and not name.startswith("python/"):
                     findings.extend(scan_text(f"{zpath.name}:{name}", data.decode("utf-8", errors="ignore")))
     return findings
 

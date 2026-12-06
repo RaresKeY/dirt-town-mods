@@ -17,7 +17,7 @@ struct Point {
 };
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) TemporalControls dt_temporal_controls;
+extern DT_HIDDEN TemporalControls dt_temporal_controls;
 GAME_ABI const void* dt_stock_toml_find(const void* table, const TomlKey* key);
 GAME_ABI bool dt_stock_toml_bool(const void* value, const bool* fallback);
 GAME_ABI uint64_t dt_stock_toml_integer(const void* value);

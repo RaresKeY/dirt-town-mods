@@ -28,7 +28,7 @@ constexpr uint32_t ngx_success = 1;
 } // namespace
 
 extern "C" {
-extern __attribute__((visibility("hidden"))) NgxSession dt_ngx_session;
+extern DT_HIDDEN NgxSession dt_ngx_session;
 GAME_ABI void dt_probe_ngx(void*, void*, void*, void*, void*, const float*);
 }
 

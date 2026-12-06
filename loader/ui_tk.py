@@ -1,4 +1,4 @@
-"""Zero-dependency tkinter desktop GUI for portable Windows and standard Python installs."""
+"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from tkinter import filedialog, messagebox
 
 from core import (
     ModPackage,
+    ProviderSpec,
+    deploy_to_steam,
     discover_mods,
     import_mod_zip,
     inspect_game,
-    install_to_steam,
-    restore_steam,
-    stage_copy,
+    uninstall_from_steam,
 )
 import steam
 
@@ -58,6 +58,7 @@ class TkLoaderApp:
         self.prefs_path = data_dir / "loader-prefs.json"
         self.prefs = self._load_prefs()
         self.mods: list[ModPackage] = []
+        self.mod_check_vars: dict[str, tk.BooleanVar] = {}
         self.provider_vars: dict[str, tk.StringVar] = {}
 
         root.title("Dirt Town Native Mod Loader")
@@ -68,22 +69,17 @@ class TkLoaderApp:
         header = tk.Frame(root, bg=SURFACE, padx=16, pady=12, highlightbackground=BORDER, highlightthickness=1)
         header.pack(fill="x")
         tk.Label(header, text="Dirt Town Native Mod Loader", bg=SURFACE, fg=FG, font=(UI_FONT, 12, "bold")).pack(side="left")
-        tk.Label(header, text=f"Steam build {steam.BUILD}", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(side="right")
+        tk.Label(header, text=f"Runtime Host ABI v1 · Build {steam.BUILD}", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(side="right")
 
         body = tk.Frame(root, bg=BG)
         body.pack(fill="both", expand=True, padx=12, pady=12)
 
-        left = tk.Frame(body, bg=BG, width=220)
+        left = tk.Frame(body, bg=BG, width=235)
         left.pack(side="left", fill="y", padx=(0, 12))
         left.pack_propagate(False)
-        tk.Label(left, text="Imported Mods", bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
-        self.mod_list = tk.Listbox(
-            left, bg=FIELD, fg=FG, selectbackground="#353535", selectforeground=FG,
-            font=(UI_FONT, 10), borderwidth=0, highlightbackground=BORDER, highlightthickness=1,
-            relief="flat", activestyle="none",
-        )
-        self.mod_list.pack(fill="both", expand=True)
-        self.mod_list.bind("<<ListboxSelect>>", lambda _e: self.on_select_mod())
+        tk.Label(left, text="Mods (check to enable)", bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
+        self.mods_box = tk.Frame(left, bg=FIELD, highlightbackground=BORDER, highlightthickness=1, padx=6, pady=6)
+        self.mods_box.pack(fill="both", expand=True)
         tk.Button(
             left, text="Import Mod ZIP…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", padx=10, pady=6, cursor="hand2", command=self.on_import,
@@ -92,9 +88,11 @@ class TkLoaderApp:
         right = tk.Frame(body, bg=SURFACE, padx=16, pady=14, highlightbackground=BORDER, highlightthickness=1)
         right.pack(side="left", fill="both", expand=True)
 
-        self.summary_var = tk.StringVar(value="Import a Dirt Town mod ZIP to get started.")
+        self.summary_var = tk.StringVar(
+            value="Import one or more Dirt Town mod ZIPs, check the ones you want, and click Apply to Steam."
+        )
         tk.Label(right, textvariable=self.summary_var, bg=SURFACE, fg=FG, font=(UI_FONT, 10),
-                 justify="left", anchor="w", wraplength=580).pack(fill="x")
+                 justify="left", anchor="w", wraplength=560).pack(fill="x")
 
         games = steam.discover()
         default_game = self.prefs.get("game") or (str(games[0]) if games else "")
@@ -116,40 +114,36 @@ class TkLoaderApp:
         self.badge_var = tk.StringVar(value="Not checked")
         badge_row = tk.Frame(right, bg=SURFACE)
         badge_row.pack(fill="x", pady=(0, 8))
-        tk.Label(badge_row, text="Game status", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        tk.Label(badge_row, text="Status", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
         tk.Label(badge_row, textvariable=self.badge_var, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), anchor="w").pack(side="left")
 
         self.provider_frame = tk.Frame(right, bg=SURFACE)
         self.provider_frame.pack(fill="x", pady=(2, 8))
 
         self.log = tk.Text(
-            right, bg=FIELD, fg=FG, insertbackground=FG, height=10, font=("Consolas" if sys.platform == "win32" else "TkFixedFont", 9),
+            right, bg=FIELD, fg=FG, insertbackground=FG, height=10,
+            font=("Consolas" if sys.platform == "win32" else "TkFixedFont", 9),
             highlightbackground=BORDER, highlightthickness=1, relief="flat", state="disabled", padx=8, pady=6,
         )
         self.log.pack(fill="both", expand=True, pady=(4, 0))
 
         footer = tk.Frame(root, bg=SURFACE, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
         footer.pack(fill="x")
-        self.restore_btn = tk.Button(
-            footer, text="Restore Stock", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_restore,
+        self.uninstall_btn = tk.Button(
+            footer, text="Uninstall (Vanilla)", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_uninstall,
         )
-        self.restore_btn.pack(side="left")
+        self.uninstall_btn.pack(side="left")
         self.launch_btn = tk.Button(
             footer, text="Launch via Steam", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_launch,
         )
         self.launch_btn.pack(side="right", padx=(8, 0))
-        self.install_btn = tk.Button(
-            footer, text="Install to Steam", bg=ACCENT, fg="#ffffff", activebackground=ACCENT_ACTIVE, activeforeground="#ffffff",
-            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=6, cursor="hand2", command=self.on_install,
+        self.apply_btn = tk.Button(
+            footer, text="Apply to Steam", bg=ACCENT, fg="#ffffff", activebackground=ACCENT_ACTIVE, activeforeground="#ffffff",
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=6, cursor="hand2", command=self.on_apply,
         )
-        self.install_btn.pack(side="right", padx=(8, 0))
-        self.stage_btn = tk.Button(
-            footer, text="Stage Copy…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_stage,
-        )
-        self.stage_btn.pack(side="right")
+        self.apply_btn.pack(side="right")
 
         self.status_var = tk.StringVar(value="Ready.")
         tk.Label(root, textvariable=self.status_var, bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w", padx=14, pady=6).pack(fill="x")
@@ -175,38 +169,53 @@ class TkLoaderApp:
         self.log.see("end")
         self.log.configure(state="disabled")
 
-    def current_mod(self) -> ModPackage | None:
-        sel = self.mod_list.curselection()
-        if sel and 0 <= sel[0] < len(self.mods):
-            return self.mods[sel[0]]
-        return None
+    def enabled_mods(self) -> list[ModPackage]:
+        return [m for m in self.mods if self.mod_check_vars.get(m.id) and self.mod_check_vars[m.id].get()]
 
-    def reload_mods(self, select_id: str | None = None) -> None:
+    def reload_mods(self) -> None:
         self.mods = discover_mods(self.kit_dir, self.data_dir)
-        self.mod_list.delete(0, "end")
-        for mod in self.mods:
-            self.mod_list.insert("end", f"{mod.name} (v{mod.version})")
-        if self.mods:
-            idx = 0
-            if select_id:
-                for i, m in enumerate(self.mods):
-                    if m.id == select_id:
-                        idx = i
-                        break
-            self.mod_list.selection_set(idx)
-        self.on_select_mod()
+        for child in self.mods_box.winfo_children():
+            child.destroy()
+        self.mod_check_vars.clear()
 
-    def on_select_mod(self) -> None:
+        if not self.mods:
+            tk.Label(
+                self.mods_box, text="No mods imported yet.\nClick 'Import Mod ZIP…'.",
+                bg=FIELD, fg=MUTED, font=(UI_FONT, 9), justify="left", anchor="w",
+            ).pack(fill="x", pady=4)
+        else:
+            for mod in self.mods:
+                var = tk.BooleanVar(value=bool(self.prefs.get(f"enabled:{mod.id}", True)))
+                self.mod_check_vars[mod.id] = var
+
+                def make_toggle(m: ModPackage, v: tk.BooleanVar):
+                    def _t():
+                        self.prefs[f"enabled:{m.id}"] = bool(v.get())
+                        self._save_prefs()
+                        self.summary_var.set(f"{m.summary}\nPlugin: mods/{m.id}/{m.plugin_dll_name} · Target build {m.steam_build_id}.")
+                        self.rebuild_providers()
+                    return _t
+
+                cb = tk.Checkbutton(
+                    self.mods_box, text=f"{mod.name} (v{mod.version})", variable=var,
+                    bg=FIELD, fg=FG, selectcolor=BTN, activebackground=FIELD, activeforeground=FG,
+                    font=(UI_FONT, 9), anchor="w", command=make_toggle(mod, var),
+                )
+                cb.pack(fill="x", pady=2)
+            first = self.mods[0]
+            self.summary_var.set(f"{first.summary}\nPlugin: mods/{first.id}/{first.plugin_dll_name} · Target build {first.steam_build_id}.")
+        self.rebuild_providers()
+
+    def rebuild_providers(self) -> None:
         for child in self.provider_frame.winfo_children():
             child.destroy()
         self.provider_vars.clear()
-        mod = self.current_mod()
-        if mod is None:
-            self.summary_var.set("No mod packages imported yet. Click 'Import Mod ZIP…' to add a mod.")
-            self.refresh_state()
-            return
-        self.summary_var.set(f"{mod.summary}\nTarget: Steam App {mod.steam_app_id}, Build {mod.steam_build_id}.")
-        for spec in mod.providers:
+
+        seen: dict[str, ProviderSpec] = {}
+        for mod in self.enabled_mods():
+            for spec in mod.providers:
+                seen[spec.id] = spec
+        for spec in seen.values():
             var = tk.StringVar(value=self.prefs.get(f"provider:{spec.id}", ""))
             row = tk.Frame(self.provider_frame, bg=SURFACE)
             row.pack(fill="x", pady=3)
@@ -243,26 +252,23 @@ class TkLoaderApp:
         self.prefs["game"] = raw
         self._save_prefs()
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
-        has_mod = self.current_mod() is not None
-        self.install_btn.configure(state="normal" if (has_game and has_mod) else "disabled")
-        self.stage_btn.configure(state="normal" if (has_game and has_mod) else "disabled")
+        self.apply_btn.configure(state="normal" if has_game else "disabled")
         if not has_game:
             self.badge_var.set("Select folder containing dirttown.exe")
-            self.restore_btn.configure(state="disabled")
+            self.uninstall_btn.configure(state="disabled")
             return
         try:
-            st = inspect_game(Path(raw), self.data_dir, self.loader_dir)
-            btxt = "verified backup ready" if st.backup_verified else "no backup yet"
-            if st.state == "stock":
-                self.badge_var.set(f"Stock build {steam.BUILD} ({btxt})")
-            elif st.state == "modded":
-                self.badge_var.set(f"Modded: {st.active_mod_name or st.active_mod_id} ({btxt})")
+            st = inspect_game(Path(raw), self.kit_dir, self.loader_dir)
+            exe_txt = f"Stock build {steam.BUILD}" if st.exe_is_stock else "Different/modified exe"
+            if st.host_installed:
+                mods_txt = ", ".join(st.active_mods) if st.active_mods else "host only"
+                self.badge_var.set(f"{exe_txt} · Host active ({mods_txt})")
             else:
-                self.badge_var.set(f"Modified / different build ({btxt})")
-            self.restore_btn.configure(state="normal" if st.backup_verified else "disabled")
+                self.badge_var.set(f"{exe_txt} · Vanilla (host not installed)")
+            self.uninstall_btn.configure(state="normal" if (st.host_installed or st.active_mods) else "disabled")
         except Exception as err:
             self.badge_var.set(str(err))
-            self.restore_btn.configure(state="disabled")
+            self.uninstall_btn.configure(state="disabled")
 
     def _provider_map(self) -> dict[str, Path | None]:
         out: dict[str, Path | None] = {}
@@ -279,56 +285,40 @@ class TkLoaderApp:
             return
         try:
             pkg = import_mod_zip(Path(chosen), self.data_dir)
+            self.prefs[f"enabled:{pkg.id}"] = True
+            self._save_prefs()
             self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}).")
             self.status_var.set(f"Imported {pkg.name} v{pkg.version}.")
-            self.reload_mods(select_id=pkg.id)
+            self.reload_mods()
         except Exception as err:
             self.append_log(f"Import failed: {err}")
             messagebox.showerror("Import Failed", str(err))
 
-    def on_install(self) -> None:
-        mod = self.current_mod()
-        if mod is None:
-            return
+    def on_apply(self) -> None:
         try:
             game = Path(self.game_var.get().strip())
-            state = install_to_steam(game, mod, self.data_dir, self.loader_dir, provider_paths=self._provider_map())
-            self.append_log(
-                f"Installed {state['mod_name']} v{state['mod_version']} into {game}.\n"
-                f"Verified stock backup saved at {state['backup_path']}.\n"
-                "Launch Dirt Town through Steam to play."
+            selected = self.enabled_mods()
+            state = deploy_to_steam(
+                game, selected, self.kit_dir, self.data_dir, self.loader_dir,
+                provider_paths=self._provider_map(),
             )
-            self.status_var.set(f"Installed {state['mod_name']}. Launch via Steam.")
+            names = ", ".join(state["enabled_mods"]) or "none (host only)"
+            self.append_log(f"Applied version.dll host + mods [{names}] to {game}. Stock dirttown.exe untouched.")
+            self.status_var.set(f"Applied ({len(state['enabled_mods'])} mod(s) active). Launch via Steam.")
         except Exception as err:
-            self.append_log(f"Install failed: {err}")
-            messagebox.showerror("Install Failed", str(err))
+            self.append_log(f"Apply failed: {err}")
+            messagebox.showerror("Apply Failed", str(err))
         self.refresh_state()
 
-    def on_restore(self) -> None:
+    def on_uninstall(self) -> None:
         try:
-            restored = restore_steam(Path(self.game_var.get().strip()), self.data_dir)
-            self.append_log(f"Restored verified stock {restored}.")
-            self.status_var.set("Restored stock Dirt Town executable.")
+            uninstall_from_steam(Path(self.game_var.get().strip()), self.data_dir)
+            self.append_log("Removed version.dll host and managed mods. Game is pure vanilla.")
+            self.status_var.set("Uninstalled mods (vanilla).")
         except Exception as err:
-            self.append_log(f"Restore failed: {err}")
-            messagebox.showerror("Restore Failed", str(err))
+            self.append_log(f"Uninstall failed: {err}")
+            messagebox.showerror("Uninstall Failed", str(err))
         self.refresh_state()
-
-    def on_stage(self) -> None:
-        mod = self.current_mod()
-        if mod is None:
-            return
-        parent = filedialog.askdirectory(title="Choose Parent Folder for Staged Copy")
-        if not parent:
-            return
-        target = Path(parent) / f"dirt-town-{mod.id}-staged"
-        try:
-            out = stage_copy(Path(self.game_var.get().strip()), target, mod, self.data_dir, self._provider_map())
-            self.append_log(f"Staged patched files to {out}.")
-            self.status_var.set(f"Staged copy at {out}.")
-        except Exception as err:
-            self.append_log(f"Stage failed: {err}")
-            messagebox.showerror("Stage Failed", str(err))
 
     def on_launch(self) -> None:
         try:

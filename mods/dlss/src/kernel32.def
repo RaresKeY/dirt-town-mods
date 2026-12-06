@@ -1,0 +1,11 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DisableThreadLibraryCalls
+    FreeLibrary
+    GetEnvironmentVariableA
+    GetModuleFileNameW
+    GetProcAddress
+    LoadLibraryExW
+    OutputDebugStringA
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
