@@ -13,17 +13,20 @@ Each mod lives in its own independent directory under `mods/` and ships as a sep
 
 ## Quick Install (Players)
 
-> **Requirements**: Stock **Dirt Town** Steam Build `27140130`, **Python 3.10+** (standard Windows Python installer includes `tkinter` — no `pip install` needed), and for DLSS/DLAA your own local `nvngx_dlss.dll` (`310.9.16`, Windows x64 — see [Third-Party Notices](vendored/THIRD_PARTY_NOTICES.md)).
+> **Requirements**: Stock **Dirt Town** Steam Build `27140130`, and for DLSS/DLAA your own local `nvngx_dlss.dll` (`310.9.16`, Windows x64 — see [Third-Party Notices](vendored/THIRD_PARTY_NOTICES.md)). **Windows players do not need Python installed** when using the Portable Windows ZIP.
 
-### Using the Native Mod Loader (Recommended)
-1. Download `dirt-town-native-mod-loader-0.1.0-b27140130.zip` and `dirt-town-dlss-dlaa-0.1.0-b27140130.zip` from Releases (or Nexus Mods).
-2. Extract the Mod Loader to any folder outside your Steam library.
-3. Run `Start Loader.cmd` (Windows) or `bash 'Start Loader.sh'` (Linux).
+### Windows Portable (Recommended — No Python Needed)
+1. Download `dirt-town-native-mod-loader-0.1.0-b27140130-windows-x64.zip` and `dirt-town-dlss-dlaa-0.1.0-b27140130.zip` from Releases (or Nexus Mods).
+2. Extract the portable Mod Loader to any folder **outside** your Steam library.
+3. Double-click `Start Loader.cmd` (uses its bundled isolated Python + `tkinter` runtime).
 4. Click **Import Mod ZIP…** and select `dirt-town-dlss-dlaa-0.1.0-b27140130.zip`.
 5. Confirm your Steam `Dirt Town` folder, select your local `nvngx_dlss.dll`, and click **Install to Steam**.
    - The loader verifies your stock game, saves an immutable verified backup of `dirttown.exe`, applies the patch atomically, and copies `nvngx_dlss.dll`.
    - Click **Launch via Steam** (or play normally from Steam).
    - Click **Restore Stock** at any time to revert cleanly.
+
+### Linux / Lightweight ZIP (Requires Python 3.10+)
+Download `dirt-town-native-mod-loader-0.1.0-b27140130.zip` (~32 KiB), extract outside Steam, and run `bash 'Start Loader.sh'` (uses `PySide6` if installed or falls back to `tkinter`).
 
 ### CLI Usage (Zero External Dependencies)
 ```bash
@@ -48,7 +51,10 @@ DLSS & DLAA also includes a standalone `install.py` inside its archive if you pr
 # Run unit tests, freestanding C++20 compilation checks, and public-tree hygiene audit
 python3 -m unittest discover -s tests -v
 
-# Reproducibly build dlss.patch and release ZIPs (requires Linux clang++, GNU binutils, DXC v1.10.2611, and local stock dirttown.exe)
+# Build portable Windows x64 Mod Loader ZIP (hash-verified against vendored/windows-runtime.lock.json)
+python3 scripts/build_windows_portable.py --cache-dir .local/win-inputs --fetch --out dist/
+
+# Reproducibly build dlss.patch and lightweight release ZIPs (requires Linux clang++, GNU binutils, DXC v1.10.2611, and local stock dirttown.exe)
 python3 scripts/build_release.py --stock-exe "/path/to/Dirt Town/dirttown.exe" --dxc "/path/to/dxc" --out dist/
 ```
 

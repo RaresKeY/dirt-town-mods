@@ -29,10 +29,12 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - Rejects path traversal (`..`, absolute paths, backslashes, drive prefixes), nested archives (ZIP/7z magic), excessive file counts (>128), and archives exceeding 64 MiB uncompressed.
 - Verifies embedded `SHA256SUMS` when present and validates patch payload framing (`patcher.inspect_payload`) before activating into `<data_dir>/mods/<id>/`.
 
-### 5. UI & CLI Fallbacks
-- CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `install`, `restore`, `stage`).
-- Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py)) so Windows users with a standard Python installer need zero `pip` packages.
+### 5. UI, Portable Windows Bundle & CLI Fallbacks
+- CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `install`, `restore`, `stage`, `--smoke-test`).
+- Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness).
+- `scripts/build_windows_portable.py` bundles hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`) with unpacked `Lib/` (zero nested archives, zero LGPLv3 libraries) and `Start Loader.cmd` running `python\pythonw.exe -I` for GUI / `python\python.exe -I` for CLI args.
 
 ## Qualification Limits
-- Unit tests cover discovery, backup/install/restore, corruption rejection, ZIP import safety, and offscreen Qt initialization on Linux.
-- Native Windows host execution and Bottles smoke testing remain open in [TODO.md](../TODO.md).
+- Linux CI covers unit tests, freestanding DLSS compile checks, and hygiene audit.
+- Windows CI builds the portable Windows x64 ZIP, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
+- Live Windows NVIDIA D3D12 game execution (Bottles or physical Windows GPU host) remains open in [TODO.md](../TODO.md).

@@ -19,10 +19,11 @@ This repository is strictly **source-only** on `main`; compiled `.patch` payload
 
 ## Release Artifacts
 
-`scripts/build_release.py` produces two separate, flat `.zip` archives (zero nested archives) and `SHA256SUMS`:
+`scripts/build_release.py` and `scripts/build_windows_portable.py` produce separate, flat `.zip` archives (zero nested archives) and `SHA256SUMS`:
 
-1. `dirt-town-native-mod-loader-<version>-b27140130.zip` — desktop/CLI loader (`loader/` contents + `README.md`, `PROVENANCE.md`, `vendored/THIRD_PARTY_NOTICES.md`, `SHA256SUMS`).
-2. `dirt-town-dlss-dlaa-<version>-b27140130.zip` — standalone DLSS mod (`mod.json`, `dlss.patch`, `install.py`, `README.md`, `PROVENANCE.md`, `vendored/THIRD_PARTY_NOTICES.md`, `SHA256SUMS`, plus `src/` and `build.py` for auditability).
+1. `dirt-town-native-mod-loader-<version>-b27140130-windows-x64.zip` — portable Windows x64 loader bundling hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`, unpacked `Lib/`, zero nested archives, zero LGPLv3 libraries) so Windows users need no Python install.
+2. `dirt-town-native-mod-loader-<version>-b27140130.zip` — lightweight cross-platform / Linux loader (`loader/` contents + `README.md`, `PROVENANCE.md`, `vendored/THIRD_PARTY_NOTICES.md`, `SHA256SUMS`).
+3. `dirt-town-dlss-dlaa-<version>-b27140130.zip` — standalone DLSS mod (`mod.json`, `dlss.patch`, `install.py`, `README.md`, `PROVENANCE.md`, `vendored/THIRD_PARTY_NOTICES.md`, `SHA256SUMS`, plus `src/` and `build.py` for auditability).
 
 ## Verification
 

@@ -10,12 +10,11 @@
 
 ## Pre-Public / Pre-Nexus Verification
 
-- [ ] **Windows verification (Bottles / native Windows 11)**:
-  - Verify `Start Loader.cmd` launch with stock Windows Python (`tkinter` fallback) and with `PySide6`.
-  - Verify Windows Steam registry discovery (`HKCU\Software\Valve\Steam` + `libraryfolders.vdf`), backup/install/restore round-trip, and `steam://rungameid/5275590` launch.
-  - Verify patched `dirttown.exe` (with virtual `.dtview` BSS section) boots and activates DLSS/DLAA on native Windows NVIDIA D3D12.
-- [ ] **Optional standalone Windows EXE build**:
-  - Consider a GitHub Actions Windows build (matching the Moon Sweepers loader CI pattern) for players who prefer not to install Python.
+- [ ] **Windows live game verification (Bottles / native Windows 11)**:
+  - Portable Windows ZIP (`dirt-town-native-mod-loader-*-windows-x64.zip`, bundled Python 3.12 + `tkinter`) is built and smoke-tested on GitHub Actions `windows-latest` with no host Python on `PATH`.
+  - Still verify live Steam registry discovery (`HKCU\Software\Valve\Steam`), backup/install/restore, and patched `dirttown.exe` (virtual `.dtview` BSS) DLSS/DLAA rendering on a real Windows / Bottles NVIDIA D3D12 GPU host.
+- [ ] **Optional PySide6 Qt portable variant or signed launcher EXE**:
+  - Current portable Windows build uses ComfyUI-style `Start Loader.cmd` + bundled CPython `tkinter` (zero LGPLv3, zero unsigned custom EXE). Evaluate a PySide6 or code-signed EXE launcher later only if needed.
 - [ ] **License selection**: Choose and commit an explicit `LICENSE` before making the repository public.
 - [ ] **Nexus branding & screenshots**: Capture clean in-game DLSS/DLAA comparison screenshots (free of personal paths, Steam IDs, or extracted game icons) and create distinct icons/banners for the Nexus pages.
 

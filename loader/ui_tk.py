@@ -1,9 +1,10 @@
-"""Zero-dependency tkinter desktop GUI fallback for Windows and minimal Python installs."""
+"""Zero-dependency tkinter desktop GUI for portable Windows and standard Python installs."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -26,7 +27,26 @@ BORDER = "#2e2e2e"
 FG = "#e8e8e8"
 MUTED = "#a3a3a3"
 ACCENT = "#43937e"
+ACCENT_ACTIVE = "#3a816e"
 BTN = "#242424"
+BTN_ACTIVE = "#303030"
+UI_FONT = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
+
+
+def _enable_windows_dpi() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # type: ignore[attr-defined]
+    except Exception:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
 
 class TkLoaderApp:
@@ -41,35 +61,40 @@ class TkLoaderApp:
         self.provider_vars: dict[str, tk.StringVar] = {}
 
         root.title("Dirt Town Native Mod Loader")
-        root.geometry("860x560")
-        root.minsize(640, 440)
+        root.geometry("880x580")
+        root.minsize(660, 460)
         root.configure(bg=BG)
 
-        header = tk.Frame(root, bg=SURFACE, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        header = tk.Frame(root, bg=SURFACE, padx=16, pady=12, highlightbackground=BORDER, highlightthickness=1)
         header.pack(fill="x")
-        tk.Label(header, text="Dirt Town Native Mod Loader", bg=SURFACE, fg=FG, font=("TkDefaultFont", 12, "bold")).pack(side="left")
-        tk.Label(header, text=f"Steam build {steam.BUILD}", bg=SURFACE, fg=MUTED).pack(side="right")
+        tk.Label(header, text="Dirt Town Native Mod Loader", bg=SURFACE, fg=FG, font=(UI_FONT, 12, "bold")).pack(side="left")
+        tk.Label(header, text=f"Steam build {steam.BUILD}", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9)).pack(side="right")
 
         body = tk.Frame(root, bg=BG)
-        body.pack(fill="both", expand=True, padx=10, pady=10)
+        body.pack(fill="both", expand=True, padx=12, pady=12)
 
-        left = tk.Frame(body, bg=BG, width=210)
-        left.pack(side="left", fill="y", padx=(0, 10))
+        left = tk.Frame(body, bg=BG, width=220)
+        left.pack(side="left", fill="y", padx=(0, 12))
         left.pack_propagate(False)
+        tk.Label(left, text="Imported Mods", bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
         self.mod_list = tk.Listbox(
             left, bg=FIELD, fg=FG, selectbackground="#353535", selectforeground=FG,
-            highlightbackground=BORDER, highlightthickness=1, relief="flat", activestyle="none",
+            font=(UI_FONT, 10), borderwidth=0, highlightbackground=BORDER, highlightthickness=1,
+            relief="flat", activestyle="none",
         )
         self.mod_list.pack(fill="both", expand=True)
         self.mod_list.bind("<<ListboxSelect>>", lambda _e: self.on_select_mod())
-        tk.Button(left, text="Import Mod ZIP…", bg=BTN, fg=FG, relief="flat", padx=8, pady=5,
-                  command=self.on_import).pack(fill="x", pady=(6, 0))
+        tk.Button(
+            left, text="Import Mod ZIP…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=10, pady=6, cursor="hand2", command=self.on_import,
+        ).pack(fill="x", pady=(8, 0))
 
-        right = tk.Frame(body, bg=SURFACE, padx=14, pady=12, highlightbackground=BORDER, highlightthickness=1)
+        right = tk.Frame(body, bg=SURFACE, padx=16, pady=14, highlightbackground=BORDER, highlightthickness=1)
         right.pack(side="left", fill="both", expand=True)
 
         self.summary_var = tk.StringVar(value="Import a Dirt Town mod ZIP to get started.")
-        tk.Label(right, textvariable=self.summary_var, bg=SURFACE, fg=FG, justify="left", wraplength=560).pack(anchor="w")
+        tk.Label(right, textvariable=self.summary_var, bg=SURFACE, fg=FG, font=(UI_FONT, 10),
+                 justify="left", anchor="w", wraplength=580).pack(fill="x")
 
         games = steam.discover()
         default_game = self.prefs.get("game") or (str(games[0]) if games else "")
@@ -77,40 +102,57 @@ class TkLoaderApp:
         self.game_var.trace_add("write", lambda *_: self.refresh_state())
 
         game_row = tk.Frame(right, bg=SURFACE)
-        game_row.pack(fill="x", pady=(10, 4))
-        tk.Label(game_row, text="Steam game:", bg=SURFACE, fg=MUTED, width=14, anchor="w").pack(side="left")
-        tk.Entry(game_row, textvariable=self.game_var, bg=FIELD, fg=FG, insertbackground=FG,
-                 highlightbackground=BORDER, highlightthickness=1, relief="flat").pack(side="left", fill="x", expand=True, padx=(0, 6))
-        tk.Button(game_row, text="Browse", bg=BTN, fg=FG, relief="flat", padx=10, command=self.browse_game).pack(side="left")
+        game_row.pack(fill="x", pady=(12, 4))
+        tk.Label(game_row, text="Steam game", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        tk.Entry(
+            game_row, textvariable=self.game_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
+            highlightbackground=BORDER, highlightthickness=1, relief="flat",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
+        tk.Button(
+            game_row, text="Browse", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=10, pady=3, cursor="hand2", command=self.browse_game,
+        ).pack(side="left")
 
         self.badge_var = tk.StringVar(value="Not checked")
         badge_row = tk.Frame(right, bg=SURFACE)
-        badge_row.pack(fill="x", pady=(0, 6))
-        tk.Label(badge_row, text="Game status:", bg=SURFACE, fg=MUTED, width=14, anchor="w").pack(side="left")
-        tk.Label(badge_row, textvariable=self.badge_var, bg=SURFACE, fg=MUTED, anchor="w").pack(side="left")
+        badge_row.pack(fill="x", pady=(0, 8))
+        tk.Label(badge_row, text="Game status", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        tk.Label(badge_row, textvariable=self.badge_var, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), anchor="w").pack(side="left")
 
         self.provider_frame = tk.Frame(right, bg=SURFACE)
-        self.provider_frame.pack(fill="x", pady=(2, 6))
+        self.provider_frame.pack(fill="x", pady=(2, 8))
 
         self.log = tk.Text(
-            right, bg=FIELD, fg=FG, insertbackground=FG, height=10,
-            highlightbackground=BORDER, highlightthickness=1, relief="flat", state="disabled",
+            right, bg=FIELD, fg=FG, insertbackground=FG, height=10, font=("Consolas" if sys.platform == "win32" else "TkFixedFont", 9),
+            highlightbackground=BORDER, highlightthickness=1, relief="flat", state="disabled", padx=8, pady=6,
         )
         self.log.pack(fill="both", expand=True, pady=(4, 0))
 
-        footer = tk.Frame(root, bg=SURFACE, padx=12, pady=8, highlightbackground=BORDER, highlightthickness=1)
+        footer = tk.Frame(root, bg=SURFACE, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
         footer.pack(fill="x")
-        self.restore_btn = tk.Button(footer, text="Restore Stock", bg=BTN, fg=FG, relief="flat", padx=10, pady=5, command=self.on_restore)
+        self.restore_btn = tk.Button(
+            footer, text="Restore Stock", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_restore,
+        )
         self.restore_btn.pack(side="left")
-        self.launch_btn = tk.Button(footer, text="Launch via Steam", bg=BTN, fg=FG, relief="flat", padx=10, pady=5, command=self.on_launch)
-        self.launch_btn.pack(side="right", padx=(6, 0))
-        self.install_btn = tk.Button(footer, text="Install to Steam", bg=ACCENT, fg="#ffffff", relief="flat", padx=12, pady=5, command=self.on_install)
-        self.install_btn.pack(side="right", padx=(6, 0))
-        self.stage_btn = tk.Button(footer, text="Stage Copy…", bg=BTN, fg=FG, relief="flat", padx=10, pady=5, command=self.on_stage)
+        self.launch_btn = tk.Button(
+            footer, text="Launch via Steam", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_launch,
+        )
+        self.launch_btn.pack(side="right", padx=(8, 0))
+        self.install_btn = tk.Button(
+            footer, text="Install to Steam", bg=ACCENT, fg="#ffffff", activebackground=ACCENT_ACTIVE, activeforeground="#ffffff",
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=6, cursor="hand2", command=self.on_install,
+        )
+        self.install_btn.pack(side="right", padx=(8, 0))
+        self.stage_btn = tk.Button(
+            footer, text="Stage Copy…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=12, pady=6, cursor="hand2", command=self.on_stage,
+        )
         self.stage_btn.pack(side="right")
 
         self.status_var = tk.StringVar(value="Ready.")
-        tk.Label(root, textvariable=self.status_var, bg=BG, fg=MUTED, anchor="w", padx=12, pady=5).pack(fill="x")
+        tk.Label(root, textvariable=self.status_var, bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w", padx=14, pady=6).pack(fill="x")
 
         self.reload_mods()
         self.refresh_state()
@@ -167,10 +209,12 @@ class TkLoaderApp:
         for spec in mod.providers:
             var = tk.StringVar(value=self.prefs.get(f"provider:{spec.id}", ""))
             row = tk.Frame(self.provider_frame, bg=SURFACE)
-            row.pack(fill="x", pady=2)
-            tk.Label(row, text=f"{spec.filename}:", bg=SURFACE, fg=MUTED, width=14, anchor="w").pack(side="left")
-            tk.Entry(row, textvariable=var, bg=FIELD, fg=FG, insertbackground=FG,
-                     highlightbackground=BORDER, highlightthickness=1, relief="flat").pack(side="left", fill="x", expand=True, padx=(0, 6))
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=spec.filename, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+            tk.Entry(
+                row, textvariable=var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
+                highlightbackground=BORDER, highlightthickness=1, relief="flat",
+            ).pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
 
             def make_pick(target_var: tk.StringVar, pid: str, fname: str):
                 def _pick():
@@ -181,8 +225,11 @@ class TkLoaderApp:
                         self._save_prefs()
                 return _pick
 
-            tk.Button(row, text="Browse", bg=BTN, fg=FG, relief="flat", padx=10,
-                      command=make_pick(var, spec.id, spec.filename)).pack(side="left")
+            tk.Button(
+                row, text="Browse", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+                font=(UI_FONT, 9), relief="flat", padx=10, pady=3, cursor="hand2",
+                command=make_pick(var, spec.id, spec.filename),
+            ).pack(side="left")
             self.provider_vars[spec.id] = var
         self.refresh_state()
 
@@ -293,7 +340,20 @@ class TkLoaderApp:
             messagebox.showerror("Launch Failed", str(err))
 
 
+def smoke_test(kit_dir: Path, data_dir: Path, loader_dir: Path) -> int:
+    """Create and destroy the tkinter window cleanly without blocking (for CI & packaging checks)."""
+    _enable_windows_dpi()
+    root = tk.Tk()
+    root.withdraw()
+    app = TkLoaderApp(root, kit_dir, data_dir, loader_dir)
+    root.update_idletasks()
+    assert app.status_var.get() == "Ready."
+    root.destroy()
+    return 0
+
+
 def run(kit_dir: Path, data_dir: Path, loader_dir: Path) -> int:
+    _enable_windows_dpi()
     root = tk.Tk()
     TkLoaderApp(root, kit_dir, data_dir, loader_dir)
     root.mainloop()

@@ -15,8 +15,14 @@ This repository distributes only original project source code, clean-room build 
 
 NVIDIA's DLSS SDK license prohibits standalone redistribution of `nvngx_dlss.dll`. The loader and standalone installer verify the player's locally obtained copy by SHA-256 before copying it into the game directory.
 
+## Bundled Portable Windows Runtime (Windows x64 Portable ZIP Only)
+
+The portable Windows x64 archive (`dirt-town-native-mod-loader-*-windows-x64.zip`) bundles a trimmed, hash-verified standalone Windows CPython runtime (no LGPLv3 libraries and no nested archives) pinned in [windows-runtime.lock.json](windows-runtime.lock.json):
+
+- **CPython 3.12.16 (`python-build-standalone`, release `20261201`)** — Python Software Foundation License v2 (`PSF-2.0`), Tcl/Tk License (bundled `tkinter` GUI), OpenSSL / Apache-2.0 (`libcrypto-3-x64.dll`), zlib License, and Microsoft Visual C++ Runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`). Full upstream license text is shipped in `LICENSES/PYTHON-LICENSE.txt` inside the Windows portable ZIP.
+
 ## Build & Optional UI Tools (Not Redistributed)
 
 - **Microsoft DirectX Shader Compiler (DXC) v1.10.2611** ([GitHub releases](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)) — used when rebuilding motion-vector DXIL shaders from `mods/dlss/src/*.hlsl`.
 - **Clang / LLVM & GNU binutils** — used when rebuilding freestanding Win64 hook code from `mods/dlss/src/*.{cpp,S}`.
-- **Python 3.10+ (`tkinter` stdlib) and optional PySide6 (LGPL-3.0)** — used locally by the player to run the desktop loader GUI; CLI commands require only the Python standard library.
+- **Python 3.10+ (`tkinter` stdlib) and optional PySide6 (LGPL-3.0)** — used locally when running from source or the lightweight Linux/cross-platform archive.

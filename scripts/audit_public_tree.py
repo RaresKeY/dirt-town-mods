@@ -86,6 +86,7 @@ def audit_dist(dist_dir: Path) -> list[str]:
     if not zips:
         return [f"{dist_dir}: no release .zip files found"]
     for zpath in zips:
+        is_windows_portable = zpath.name.endswith("-windows-x64.zip")
         with zipfile.ZipFile(zpath, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir():
@@ -95,12 +96,21 @@ def audit_dist(dist_dir: Path) -> list[str]:
                 for magic in NESTED_ARCHIVE_MAGICS:
                     if data.startswith(magic):
                         findings.append(f"{zpath.name}:{name}: nested archive rejected ({magic!r})")
-                for magic in FORBIDDEN_BINARY_MAGICS:
-                    if data.startswith(magic):
-                        findings.append(f"{zpath.name}:{name}: forbidden native executable/DLL ({magic!r})")
-                if Path(name).suffix.lower() in {".exe", ".dll", ".dxil", ".pack", ".pyc", ".png"}:
-                    findings.append(f"{zpath.name}:{name}: forbidden packaged file type")
-                if not name.endswith(".patch"):
+                allowed_portable_bin = (
+                    is_windows_portable
+                    and name.startswith("python/")
+                    and Path(name).suffix.lower() in {".exe", ".dll", ".pyd"}
+                )
+                if not allowed_portable_bin:
+                    for magic in FORBIDDEN_BINARY_MAGICS:
+                        if data.startswith(magic):
+                            findings.append(f"{zpath.name}:{name}: forbidden native executable/DLL ({magic!r})")
+                    if Path(name).suffix.lower() in {".exe", ".dll", ".dxil", ".pack", ".pyc", ".png"}:
+                        findings.append(f"{zpath.name}:{name}: forbidden packaged file type")
+                lower_base = Path(name).name.lower()
+                if lower_base in {"dirttown.exe", "data.pack", "steam_api64.dll", "nvngx_dlss.dll"}:
+                    findings.append(f"{zpath.name}:{name}: forbidden game or vendor file")
+                if not name.endswith(".patch") and not allowed_portable_bin and not name.startswith("python/"):
                     findings.extend(scan_text(f"{zpath.name}:{name}", data.decode("utf-8", errors="ignore")))
     return findings
 
