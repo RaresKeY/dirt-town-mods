@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "dlss",
+  "name": "Dirt Town DLSS & DLAA",
+  "version": "0.1.0",
+  "summary": "Native D3D12 NVIDIA DLSS and DLAA with camera, rigid mesh, and avatar motion vectors, Halton jitter fix, swapchain latency fix, and persistent Graphics settings.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "patch": {
+    "file": "dlss.patch",
+    "magic": "DTDLS001",
+    "target": "dirttown.exe"
+  },
+  "providers": [
+    {
+      "id": "ngx",
+      "filename": "nvngx_dlss.dll",
+      "label": "NVIDIA DLSS 310.9.16 Windows x64",
+      "sha256": "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e",
+      "required": true,
+      "source_url": "https://github.com/NVIDIA/DLSS/tree/9981c6350dc5/lib/Windows_x86_64/rel"
+    }
+  ]
+}

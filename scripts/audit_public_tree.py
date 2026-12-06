@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Static public-tree and release-archive hygiene audit for dirt-town-mods."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import sys
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Patterns that must never appear in public tracked text files or packaged docs/code.
+FORBIDDEN_PATTERNS = (
+    (r"/home/[a-zA-Z0-9._-]+", "hardcoded Linux home path"),
+    (r"C:\\Users\\[a-zA-Z0-9._-]+", "hardcoded Windows user path"),
+    (r"loginusers\.vdf|WantsOfflineMode", "Steam account file modification"),
+    (r"\bFUN_14[0-9a-fA-F]+\b|\bDAT_14[0-9a-fA-F]+\b", "Ghidra auto-generated symbol"),
+    (r"FidelityFX|amd_fidelityfx_upscaler", "unshipped FSR reference in v0.1.0 DLSS-only repo"),
+    (r"ImageGen|bake_atlas|surface-detail\.hlsl", "unshipped ImageGen/material reference in v0.1.0"),
+    (r"outline-toggle|outlines\.patch", "unshipped outline-toggle reference in v0.1.0"),
+)
+
+FORBIDDEN_TRACKED_EXTENSIONS = {
+    ".exe", ".dll", ".dxil", ".pack", ".patch", ".zip", ".7z", ".rar",
+    ".so", ".lib", ".o", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
+}
+
+NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
+FORBIDDEN_BINARY_MAGICS = (b"MZ", b"\x7fELF")
+
+SELF_PATH = Path(__file__).resolve()
+
+
+def tracked_files(repo: Path) -> list[Path]:
+    res = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], check=True, capture_output=True)
+    rels = [p for p in res.stdout.decode("utf-8").split("\0") if p]
+    if not rels:
+        # Fallback before initial commit: walk excluding .git and .local/dist/build/__pycache__.
+        out: list[Path] = []
+        skip_dirs = {".git", ".local", "dist", "build", "__pycache__"}
+        for path in sorted(repo.rglob("*")):
+            if any(part in skip_dirs for part in path.relative_to(repo).parts):
+                continue
+            if path.is_file():
+                out.append(path)
+        return out
+    return [repo / rel for rel in rels]
+
+
+def scan_text(label: str, text: str) -> list[str]:
+    findings: list[str] = []
+    for pattern, reason in FORBIDDEN_PATTERNS:
+        m = re.search(pattern, text)
+        if m:
+            findings.append(f"{label}: {reason} (matched {m.group(0)!r})")
+    return findings
+
+
+def audit_tree(repo: Path) -> list[str]:
+    findings: list[str] = []
+    for path in tracked_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        if path.resolve() == SELF_PATH:
+            continue
+        if path.suffix.lower() in FORBIDDEN_TRACKED_EXTENSIONS:
+            findings.append(f"{rel}: forbidden tracked binary/media extension {path.suffix}")
+            continue
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if raw[:2] == b"MZ" or raw[:4] == b"\x7fELF" or raw[:4] == b"DXBC":
+            findings.append(f"{rel}: forbidden binary header {raw[:4]!r}")
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        findings.extend(scan_text(rel, text))
+    return findings
+
+
+def audit_dist(dist_dir: Path) -> list[str]:
+    findings: list[str] = []
+    zips = sorted(dist_dir.glob("*.zip"))
+    if not zips:
+        return [f"{dist_dir}: no release .zip files found"]
+    for zpath in zips:
+        with zipfile.ZipFile(zpath, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                data = zf.read(info)
+                for magic in NESTED_ARCHIVE_MAGICS:
+                    if data.startswith(magic):
+                        findings.append(f"{zpath.name}:{name}: nested archive rejected ({magic!r})")
+                for magic in FORBIDDEN_BINARY_MAGICS:
+                    if data.startswith(magic):
+                        findings.append(f"{zpath.name}:{name}: forbidden native executable/DLL ({magic!r})")
+                if Path(name).suffix.lower() in {".exe", ".dll", ".dxil", ".pack", ".pyc", ".png"}:
+                    findings.append(f"{zpath.name}:{name}: forbidden packaged file type")
+                if not name.endswith(".patch"):
+                    findings.extend(scan_text(f"{zpath.name}:{name}", data.decode("utf-8", errors="ignore")))
+    return findings
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dist", type=Path, help="Optional directory containing built release ZIPs to audit")
+    args = parser.parse_args()
+
+    findings = audit_tree(ROOT)
+    if args.dist:
+        findings.extend(audit_dist(args.dist.expanduser().resolve()))
+
+    if findings:
+        print("AUDIT FAILED:", file=sys.stderr)
+        for item in findings:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+    checked_scope = "source tree + release archives" if args.dist else "source tree"
+    print(f"Public hygiene audit passed ({checked_scope}).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

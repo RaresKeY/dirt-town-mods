@@ -1,0 +1,16 @@
+# Local author artifacts, release staging, and build intermediates
+.local/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.o
+*.elf
+*.bin
+*.dxil
+*.patch
+*.zip
+*.exe
+*.dll
+*.bak
+.DS_Store

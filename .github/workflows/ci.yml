@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install native toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang binutils
+      - name: Run unit tests, freestanding DLSS compile check, and hygiene audit
+        run: python3 -m unittest discover -s tests -v
+      - name: Run standalone public hygiene audit
+        run: python3 scripts/audit_public_tree.py
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run cross-platform loader, patcher, and hygiene tests on Windows
+        run: python -m unittest discover -s tests -v
+      - name: Verify Start Loader.cmd CLI invocation on Windows
+        shell: cmd
+        run: '"loader\Start Loader.cmd" --help'
+      - name: Verify tkinter stdlib fallback import on Windows
+        run: python -c "import sys; sys.path.insert(0, 'loader'); import ui_tk; print('ui_tk OK')"
