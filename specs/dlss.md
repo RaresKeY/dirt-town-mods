@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.2.0`
+- **Version**: `0.3.0`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27140130`.
 - **Owning sources**: [mods/dlss/mod.json](../mods/dlss/mod.json), [mods/dlss/build.py](../mods/dlss/build.py), [mods/dlss/install.py](../mods/dlss/install.py), `mods/dlss/src/*`.
 - **Strict isolation**: Contains **only** NVIDIA DLSS/DLAA, motion-vector generation/replay, jitter alignment, swapchain latency fix, and persistent Graphics upscaler controls. Excludes AMD FSR, outline toggle, resolution picker, tow optimization, materials, and unrelated mod features.
@@ -29,6 +29,6 @@
 - Requires locally supplied `nvngx_dlss.dll` from NVIDIA DLSS `310.9.16` (Windows x64, SHA-256 `d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e`). Never bundled and never downloaded by the mod or loader.
 
 ## Verification & Limits
-- `tests/test_dlss_freestanding.py` compiles and links all Win64 COFF sources into `dlss.dll` in CI and verifies `kernel32.dll`-only imports, `dt_mod_init`-only export, and compact virtual `.bss` size (< 256 KiB).
+- `tests/test_plugins_freestanding.py` compiles and links all Win64 COFF sources into `dlss.dll` in CI and verifies `kernel32.dll`-only imports, `dt_mod_init`-only export, and compact virtual `.bss` size (< 256 KiB).
 - Verified live on Linux + Steam Proton (NVIDIA RTX 2080 Ti) against 100% untouched stock `dirttown.exe` alongside a second chained plugin (`Host bootstrap complete: 2 plugin(s) active.` + `NvAPI_D3D12_LaunchCubinShader: OK`).
 - Native Windows host execution and online co-op remain unverified (tracked in [TODO.md](../TODO.md)).

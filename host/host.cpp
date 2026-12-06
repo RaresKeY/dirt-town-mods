@@ -153,6 +153,7 @@ constexpr size_t kMaxPath = 512;
 
 struct CallHookRecord {
     uint32_t site_rva;
+    uint8_t opcode;
     void* current_target;
 };
 
@@ -518,13 +519,16 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
     }
 
     void* prev_target = nullptr;
+    uint8_t opcode = 0xE8u;
     if (existing) {
         prev_target = existing->current_target;
+        opcode = existing->opcode;
     } else {
         if (g_call_hook_count >= kMaxHooks)
             return DT_MOD_ERR_LIMIT_REACHED;
-        if (site[0] != 0xE8u)
+        if (site[0] != 0xE8u && site[0] != 0xE9u)
             return DT_MOD_ERR_BYTES_MISMATCH;
+        opcode = site[0];
         int32_t cur_rel = 0;
         memcpy(&cur_rel, site + 1, 4);
         const uintptr_t cur_target = static_cast<uintptr_t>(static_cast<int64_t>(site_va + 5) + cur_rel);
@@ -542,7 +546,7 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
 
     uint8_t patch[5];
-    patch[0] = 0xE8u;
+    patch[0] = opcode;
     memcpy(patch + 1, &rel, 4);
     if (!write_protected(site, patch, 5))
         return DT_MOD_ERR_PROTECT_FAILED;
@@ -552,7 +556,7 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
     if (existing) {
         existing->current_target = replacement;
     } else {
-        g_call_hooks[g_call_hook_count++] = {call_rva, replacement};
+        g_call_hooks[g_call_hook_count++] = {call_rva, opcode, replacement};
     }
     return DT_MOD_OK;
 }
@@ -928,7 +932,7 @@ void dt_host_bootstrap() {
     utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
     g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
 
-    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.2.0 (ABI v1) starting");
+    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.3.0 (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip plugins.
     if (compute_exe_sha256(exe_path_w, g_exe_sha256)) {

@@ -69,8 +69,8 @@ typedef struct DtHostApi {
         size_t length
     );
 
-    /* Chainably hook a 5-byte relative CALL (E8 rel32) at exe_base + rva.
-     * On first hook, verifies stock target == exe_base + expected_target_rva.
+    /* Chainably hook a 5-byte relative CALL (E8 rel32) or tail-JMP (E9 rel32) at exe_base + rva.
+     * On first hook, verifies stock target == exe_base + expected_target_rva and preserves opcode.
      * On subsequent hooks at the same site, chains in front of the previous hook
      * and writes the previous target into *out_orig_target so plugins call through cleanly. */
     uint32_t (*hook_call)(

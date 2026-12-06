@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Build clean, separate v0.2.0 release ZIPs for Dirt Town Native Mod Loader and Dirt Town DLSS & DLAA.
+"""Build clean, separate v0.3.0 release ZIPs for Dirt Town Native Mod Loader and all plugins.
 
-Compiles the freestanding Win64 runtime plugin host (version.dll) and the standalone
-DLSS/DLAA runtime plugin (dlss.dll) directly from clean-room sources — zero stock game
-files required.
+Compiles the freestanding Win64 runtime plugin host (version.dll) and every standalone plugin
+under mods/<slug>/ directly from clean-room sources — zero stock game files required.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
+import importlib.util
+import json
 from pathlib import Path
 import stat
 import sys
@@ -18,19 +20,31 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
-sys.path.insert(0, str(ROOT / "host"))
-sys.path.insert(0, str(ROOT / "mods/dlss"))
 
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
-from build import build_dlss_dll, compile_motion_shaders  # noqa: E402
-import importlib.util  # noqa: E402
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
-def _load_host_builder():
-    spec = importlib.util.spec_from_file_location("dt_host_build", ROOT / "host/build.py")
+@dataclass(frozen=True)
+class PluginReleaseSpec:
+    slug: str
+    zip_stem: str
+    needs_dxc: bool = False
+
+
+PLUGINS: tuple[PluginReleaseSpec, ...] = (
+    PluginReleaseSpec("dlss", "dirt-town-dlss-dlaa", needs_dxc=True),
+    PluginReleaseSpec("fsr", "dirt-town-fsr", needs_dxc=True),
+    PluginReleaseSpec("outlines", "dirt-town-outlines", needs_dxc=False),
+    PluginReleaseSpec("resolution-picker", "dirt-town-resolution-picker", needs_dxc=False),
+    PluginReleaseSpec("tow-optimization", "dirt-town-tow-optimization", needs_dxc=False),
+)
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -48,19 +62,15 @@ def write_zip(dest: Path, entries: dict[str, tuple[bytes, int]]) -> str:
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name, (data, mode) in sorted(all_entries.items()):
-            info = zipfile.ZipInfo(name, date_time=(2026, 12, 6, 0, 0, 0))
+            info = zipfile.ZipInfo(name, date_time=(2026, 12, 7, 0, 0, 0))
             info.create_system = 3
             info.external_attr = (stat.S_IFREG | mode) << 16
             zf.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     return sha256_bytes(dest.read_bytes())
 
 
-def read_entry(path: Path, crlf: bool = False) -> tuple[bytes, int]:
-    data = path.read_bytes()
-    if crlf:
-        data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    return data, mode
+def read_entry(path: Path) -> tuple[bytes, int]:
+    return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
 def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
@@ -102,12 +112,31 @@ def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
     return dest
 
 
-def build_dlss_zip(out_dir: Path, dlss_dll: Path) -> Path:
-    verify_win64_dll(dlss_dll)
-    mod_dir = ROOT / "mods/dlss"
+def build_plugin_zip(
+    spec: PluginReleaseSpec,
+    out_dir: Path,
+    work_dir: Path,
+    shaders: dict[str, Path] | None,
+) -> Path:
+    mod_dir = ROOT / "mods" / spec.slug
+    manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+    dll_name = manifest["plugin"]["dll"]
+    builder = _load_module(f"dt_build_{spec.slug.replace('-', '_')}", mod_dir / "build.py")
+
+    built_dll = work_dir / spec.slug / dll_name
+    if spec.needs_dxc:
+        assert shaders is not None
+        if hasattr(builder, "build_dlss_dll"):
+            builder.build_dlss_dll(built_dll, shaders)
+        else:
+            builder.build_fsr_dll(built_dll, shaders)
+    else:
+        builder.build_plugin_dll(built_dll)
+    verify_win64_dll(built_dll)
+
     entries: dict[str, tuple[bytes, int]] = {
         "mod.json": read_entry(mod_dir / "mod.json"),
-        "dlss.dll": (dlss_dll.read_bytes(), 0o644),
+        dll_name: (built_dll.read_bytes(), 0o644),
         "install.py": read_entry(mod_dir / "install.py"),
         "build.py": read_entry(mod_dir / "build.py"),
         "sdk/dt_mod_api.h": read_entry(ROOT / "sdk/dt_mod_api.h"),
@@ -119,21 +148,24 @@ def build_dlss_zip(out_dir: Path, dlss_dll: Path) -> Path:
         if src_file.is_file():
             entries[f"src/{src_file.name}"] = read_entry(src_file)
 
-    dest = out_dir / f"dirt-town-dlss-dlaa-{VERSION}-b{BUILD_ID}.zip"
+    dest = out_dir / f"{spec.zip_stem}-{VERSION}-b{BUILD_ID}.zip"
     write_zip(dest, entries)
+    print(f"Built {dll_name:22s}: {built_dll.stat().st_size:6d} B -> {dest.name} ({dest.stat().st_size} B)")
     return dest
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary")
+    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary (required for DLSS/FSR plugins)")
     parser.add_argument("--shader-dir", type=Path, help="Directory containing precompiled motion DXIL shaders")
     parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
+    parser.add_argument("--only", action="append", help="Optional plugin slug filter (repeatable)")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for release ZIPs and SHA256SUMS")
     args = parser.parse_args()
 
-    if not args.dxc and not args.shader_dir:
-        parser.error("Provide --dxc or --shader-dir")
+    selected = PLUGINS if not args.only else tuple(p for p in PLUGINS if p.slug in set(args.only))
+    if any(p.needs_dxc for p in selected) and not args.dxc and not args.shader_dir:
+        parser.error("Provide --dxc or --shader-dir when building DLSS/FSR plugins")
 
     out_dir = args.out.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -143,36 +175,39 @@ def main() -> int:
         if args.host_dll:
             host_dll = args.host_dll.expanduser().resolve()
         else:
-            host_builder = _load_host_builder()
+            host_builder = _load_module("dt_host_build", ROOT / "host/build.py")
             host_dll = host_builder.build_host_dll(work / "version.dll")
-
-        if args.dxc:
-            shaders = compile_motion_shaders(args.dxc.expanduser().resolve(), work, ROOT / "mods/dlss/src")
-        else:
-            sd = args.shader_dir.expanduser().resolve()
-            shaders = {
-                "camera": sd / "camera-motion.dxil",
-                "rigid_vs": sd / "rigid-vs.dxil",
-                "rigid_ps": sd / "rigid-ps.dxil",
-                "skin_vs": sd / "skin-motion.dxil",
-            }
-        dlss_dll = build_dlss_dll(work / "dlss.dll", shaders)
+        print(f"Built {'version.dll':22s}: {host_dll.stat().st_size:6d} B")
 
         loader_zip = build_loader_zip(out_dir, host_dll)
-        dlss_zip = build_dlss_zip(out_dir, dlss_dll)
+        print(f"Built {loader_zip.name} ({loader_zip.stat().st_size} B)")
 
-        # Also copy built DLLs into a sidecar scratch path if callers want them, without polluting ZIP list.
-        print(f"Built version.dll: {host_dll.stat().st_size} bytes (SHA-256 {sha256_bytes(host_dll.read_bytes())[:16]}...)")
-        print(f"Built dlss.dll   : {dlss_dll.stat().st_size} bytes (SHA-256 {sha256_bytes(dlss_dll.read_bytes())[:16]}...)")
+        shaders: dict[str, Path] | None = None
+        if any(p.needs_dxc for p in selected):
+            if args.dxc:
+                dlss_mod = _load_module("dt_dlss_shaders", ROOT / "mods/dlss/build.py")
+                shader_dir = work / "shaders"
+                shader_dir.mkdir()
+                shaders = dlss_mod.compile_motion_shaders(
+                    args.dxc.expanduser().resolve(), shader_dir, ROOT / "mods/dlss/src"
+                )
+            else:
+                sd = args.shader_dir.expanduser().resolve()
+                shaders = {
+                    "camera": sd / "camera-motion.dxil",
+                    "rigid_vs": sd / "rigid-vs.dxil",
+                    "rigid_ps": sd / "rigid-ps.dxil",
+                    "skin_vs": sd / "skin-motion.dxil",
+                }
+
+        for spec in selected:
+            build_plugin_zip(spec, out_dir, work, shaders)
 
     sums_lines = []
     for artifact in sorted(out_dir.glob("*.zip")):
         digest = sha256_bytes(artifact.read_bytes())
         sums_lines.append(f"{digest}  {artifact.name}\n")
     (out_dir / "SHA256SUMS").write_text("".join(sums_lines), encoding="utf-8")
-
-    print(f"Built {loader_zip.name}: {loader_zip.stat().st_size} bytes")
-    print(f"Built {dlss_zip.name}: {dlss_zip.stat().st_size} bytes")
     return 0
 
 

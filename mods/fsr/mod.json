@@ -1,0 +1,28 @@
+{
+  "schema": 2,
+  "id": "fsr",
+  "name": "Dirt Town Temporal FSR",
+  "version": "0.3.0",
+  "summary": "Standalone native D3D12 AMD FidelityFX FSR runtime plugin with camera, rigid mesh, and avatar motion vectors, Halton jitter fix, swapchain latency fix, and persistent Graphics settings.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "plugin": {
+    "dll": "fsr.dll",
+    "abi_version": 1,
+    "priority": 50
+  },
+  "conflicts": [
+    "dlss"
+  ],
+  "providers": [
+    {
+      "id": "fsr",
+      "filename": "amd_fidelityfx_upscaler_dx12.dll",
+      "label": "AMD FidelityFX FSR SDK 2.4.0 Windows x64",
+      "sha256": "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace",
+      "required": true,
+      "source_url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7"
+    }
+  ]
+}

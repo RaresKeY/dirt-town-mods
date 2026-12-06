@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 
@@ -136,7 +136,7 @@ def portable_cmd_launcher() -> bytes:
 
 def portable_readme() -> bytes:
     lines = [
-        "Dirt Town Native Mod Loader v0.2.0 (Windows x64 Portable)",
+        "Dirt Town Native Mod Loader v0.3.0 (Windows x64 Portable)",
         "=========================================================",
         "",
         "No Python installation required. Never modifies dirttown.exe on disk.",
@@ -145,10 +145,11 @@ def portable_readme() -> bytes:
         "   (for example: C:\\Tools\\DirtTownModLoader).",
         "2. Double-click Start Loader.cmd.",
         "3. Click 'Import Mod ZIP...' and select one or more compatible plugin archives",
-        "   (such as dirt-town-dlss-dlaa-0.2.0-b27140130.zip).",
+        "   (DLSS, FSR, Outlines, Resolution Picker, Tow-Chain Optimization, etc.).",
         "4. Check every mod you want active simultaneously, confirm your Steam Dirt Town",
         "   folder (Build 27140130), provide any required local vendor DLL",
-        "   (e.g. nvngx_dlss.dll for DLSS), and click 'Apply Mods to Steam'.",
+        "   (e.g. nvngx_dlss.dll for DLSS or amd_fidelityfx_upscaler_dx12.dll for FSR),",
+        "   and click 'Apply to Steam'.",
         "   - Installs runtime\\version.dll + enabled mods\\<id>\\ + dt_mods.toml.",
         "   - Stock dirttown.exe stays 100% untouched on disk.",
         "   - Click 'Uninstall Host' at any time for clean vanilla.",

@@ -1,0 +1,17 @@
+{
+  "schema": 2,
+  "id": "tow-optimization",
+  "name": "Dirt Town Tow-Chain Optimization",
+  "version": "0.3.0",
+  "summary": "Native AVX2+FMA tow-chain physics optimization: prefix-chunked Schur + 4x3 SYRK linear solver, analytic/Kelley/gift-wrapping tangent solver, Voronoi+GJK contact cache, zero-alloc sort, adaptive gate, and scratch reuse.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "plugin": {
+    "dll": "tow_optimization.dll",
+    "abi_version": 1,
+    "priority": 30
+  },
+  "conflicts": [],
+  "providers": []
+}

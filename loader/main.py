@@ -113,6 +113,7 @@ def main() -> int:
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_inst.add_argument("--mod", action="append", default=[], help="Mod ID to enable (repeatable for multiple mods)")
     p_inst.add_argument("--ngx", type=Path, help="Shortcut for --provider ngx=PATH (nvngx_dlss.dll)")
+    p_inst.add_argument("--fsr", type=Path, help="Shortcut for --provider fsr=PATH (amd_fidelityfx_upscaler_dx12.dll)")
     p_inst.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
 
@@ -157,6 +158,8 @@ def main() -> int:
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx
+            if args.fsr:
+                providers["fsr"] = args.fsr
             state = deploy_to_steam(
                 args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                 provider_paths=providers, verify_depot=not args.skip_depot_verify,

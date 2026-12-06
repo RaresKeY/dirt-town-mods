@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.2.0` (`DT_HOST_API_VERSION = 1`)
+- **Version**: `0.3.0` (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk and any number of independent native plugins (`mods/<id>/*.dll`) can load and compose cleanly at startup.
 
@@ -36,7 +36,7 @@ Key `DtHostApi` capabilities:
 - `log(level, tag, message)`
 - `resolve_rva(rva)` — ASLR-safe live address lookup
 - `patch_bytes(rva, expected, replacement, length)` — verified small byte patch (idempotent if another plugin wrote identical bytes)
-- `hook_call(call_site_rva, expected_target_rva, replacement_fn, out_orig_target)` — chainable 5-byte `E8 rel32` call hook; multiple plugins hooking the same call site chain cleanly
+- `hook_call(call_site_rva, expected_target_rva, replacement_fn, out_orig_target)` — chainable 5-byte `E8 rel32` CALL or `E9 rel32` tail-JMP hook (preserving the original instruction opcode); multiple plugins hooking the same site chain cleanly
 - `hook_sdl_thunk(thunk_rva, slot_rva, replacement_fn, out_orig_fn)` — chainable 7-byte indirect `48 FF 25 rel32` SDL3 dynapi thunk hook; emits a live-slot original trampoline (`mov rax, slot_addr; jmp [rax]`) that remains safe across `SDL_InitDynamicAPI` lazy table replacement
 - `hook_jump(site_rva, expected, length, replacement_fn, out_continue_addr)` — mid-function 5-byte relative jump hook with explicit conflict detection (`DT_MOD_ERR_CONFLICT`)
 - `register_graphics_row(callback, user_data)` — composable UI registration slot rendered at the bottom of **Settings → Graphics** so multiple mods can add Graphics controls without colliding on UI hook sites

@@ -1,0 +1,17 @@
+{
+  "schema": 2,
+  "id": "outlines",
+  "name": "Dirt Town Outline Toggle",
+  "version": "0.3.0",
+  "summary": "Live Settings -> Graphics -> Outlines (On/Off) toggle persisted to settings.outlines.toml; removes black world ink outlines while preserving interactive hover rings and 3D aim dot.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "plugin": {
+    "dll": "outlines.dll",
+    "abi_version": 1,
+    "priority": 40
+  },
+  "conflicts": [],
+  "providers": []
+}

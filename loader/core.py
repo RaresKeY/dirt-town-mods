@@ -61,6 +61,7 @@ class ModPackage:
     plugin_dll_name: str
     abi_version: int
     default_priority: int
+    conflicts: tuple[str, ...]
     providers: tuple[ProviderSpec, ...]
     root_dir: Path
 
@@ -193,6 +194,13 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         raise ValueError(f"Plugin {mod_id} targets ABI v{abi_ver}; this host supports ABI v{HOST_ABI_VERSION}")
     default_prio = int(plugin_cfg.get("priority", 50))
 
+    conflicts: list[str] = []
+    for cid in raw.get("conflicts", []):
+        if not isinstance(cid, str) or not ID_PATTERN.fullmatch(cid):
+            raise ValueError(f"Invalid conflict mod id {cid!r} in {manifest_path}")
+        if cid != mod_id and cid not in conflicts:
+            conflicts.append(cid)
+
     providers: list[ProviderSpec] = []
     for item in raw.get("providers", []):
         fname = item.get("filename", "")
@@ -223,6 +231,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         plugin_dll_name=dll_name,
         abi_version=abi_ver,
         default_priority=default_prio,
+        conflicts=tuple(conflicts),
         providers=tuple(providers),
         root_dir=mod_dir.resolve(),
     )
@@ -364,6 +373,17 @@ def _format_dt_mods_toml(enabled_mods: list[ModPackage], priorities: dict[str, i
     return "\n".join(lines)
 
 
+def check_mod_conflicts(enabled_mods: list[ModPackage]) -> None:
+    """Reject enabling mutually exclusive plugins simultaneously (e.g. dlss + fsr)."""
+    for idx, mod in enumerate(enabled_mods):
+        for other in enabled_mods[idx + 1:]:
+            if other.id in mod.conflicts or mod.id in other.conflicts:
+                raise ValueError(
+                    f"{mod.name} ({mod.id}) and {other.name} ({other.id}) cannot be enabled "
+                    "at the same time. Uncheck one before applying."
+                )
+
+
 def deploy_to_steam(
     game_dir: Path,
     enabled_mods: list[ModPackage],
@@ -382,6 +402,8 @@ def deploy_to_steam(
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
+
+    check_mod_conflicts(enabled_mods)
 
     host_dll = find_host_dll(kit_dir, loader_dir)
     if host_dll is None:

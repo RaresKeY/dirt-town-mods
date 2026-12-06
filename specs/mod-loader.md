@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.2.0`
+- **Version**: `0.3.0`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
 - **Owning sources**: [loader/core.py](../loader/core.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/ui.py](../loader/ui.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/stock-files.sha256](../loader/stock-files.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
 
@@ -21,7 +21,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - Acquires a non-blocking exclusive lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) under `<data_dir>/loader.lock`.
 - Verifies all 136 stock depot files in `stock-files.sha256` (optional `--skip-depot-verify` checks only `dirttown.exe`) before deploying.
 - **Never modifies `dirttown.exe` on disk** (no EXE patching and no EXE backup mutation required).
-- `deploy_to_steam()` validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
+- `deploy_to_steam()` enforces symmetric `conflicts` checks from `mod.json` (e.g. preventing `dlss` and `fsr` from being enabled simultaneously), validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
   1. `<game_dir>/version.dll`
   2. `<game_dir>/mods/<id>/{mod.json, <plugin>.dll}` for every checked mod (removing previously loader-managed unchecked mods while preserving any manual third-party folders in `mods/`)
   3. Verified provider DLLs beside `dirttown.exe` (cleaning stale previously managed providers)
@@ -34,7 +34,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 
 ### 5. UI, Portable Windows Bundle & CLI Fallbacks
 - CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `apply`/`install` with repeatable `--mod`, `uninstall`/`restore`, `--smoke-test`).
-- Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation.
+- Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation and automatically uncheck mutually exclusive conflicting mods.
 - `scripts/build_windows_portable.py` bundles hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`) with unpacked `Lib/` (zero nested archives, zero LGPLv3 libraries), `runtime/version.dll`, `sdk/dt_mod_api.h`, and `Start Loader.cmd` (`python\pythonw.exe -I` for GUI / `python\python.exe -I` for CLI args).
 
 ## Qualification Limits

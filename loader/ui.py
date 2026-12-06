@@ -177,11 +177,17 @@ class Window(QMainWindow):
         self.mods = discover_mods(self.kit_dir, self.data_dir)
         self.mod_list.blockSignals(True)
         self.mod_list.clear()
+        enabled_so_far: list[ModPackage] = []
         for mod in self.mods:
             item = QListWidgetItem(f"{mod.name} (v{mod.version})")
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             saved_en = self.prefs.value(f"enabled/{mod.id}", True)
             checked = saved_en in (True, "true", "True", 1, "1")
+            if checked and any(mod.id in m.conflicts or m.id in mod.conflicts for m in enabled_so_far):
+                checked = False
+                self.prefs.setValue(f"enabled/{mod.id}", False)
+            if checked:
+                enabled_so_far.append(mod)
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.mod_list.addItem(item)
         self.mod_list.blockSignals(False)
@@ -200,11 +206,25 @@ class Window(QMainWindow):
     def on_select_mod(self, row: int) -> None:
         if 0 <= row < len(self.mods):
             mod = self.mods[row]
-            self.summary.setText(f"{mod.summary}\nPlugin: mods/{mod.id}/{mod.plugin_dll_name} · Target build {mod.steam_build_id}.")
+            conflict_txt = f" · Exclusive with: {', '.join(mod.conflicts)}" if mod.conflicts else ""
+            self.summary.setText(
+                f"{mod.summary}\nPlugin: mods/{mod.id}/{mod.plugin_dll_name} · Target build {mod.steam_build_id}{conflict_txt}."
+            )
         else:
             self.summary.setText("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town plugins.")
 
-    def on_checks_changed(self, _item: QListWidgetItem) -> None:
+    def on_checks_changed(self, changed_item: QListWidgetItem) -> None:
+        changed_row = self.mod_list.row(changed_item)
+        if 0 <= changed_row < len(self.mods) and changed_item.checkState() == Qt.CheckState.Checked:
+            chosen = self.mods[changed_row]
+            self.mod_list.blockSignals(True)
+            for i, other in enumerate(self.mods):
+                if i != changed_row and (other.id in chosen.conflicts or chosen.id in other.conflicts):
+                    it = self.mod_list.item(i)
+                    if it and it.checkState() == Qt.CheckState.Checked:
+                        it.setCheckState(Qt.CheckState.Unchecked)
+                        self.append_log(f"Unchecked {other.name} (conflicts with {chosen.name}).")
+            self.mod_list.blockSignals(False)
         for i, mod in enumerate(self.mods):
             it = self.mod_list.item(i)
             if it:

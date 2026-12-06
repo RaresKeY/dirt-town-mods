@@ -41,6 +41,7 @@ def make_synthetic_plugin_zip(
     stock_sha: str,
     priority: int = 50,
     provider_bytes: bytes | None = None,
+    conflicts: list[str] | None = None,
     nested: bool = False,
 ) -> bytes:
     plugin_bytes = make_synthetic_win64_dll(mod_id.encode("ascii")[:32])
@@ -64,6 +65,7 @@ def make_synthetic_plugin_zip(
         "steam_build_id": "27140130",
         "stock_exe_sha256": stock_sha,
         "plugin": {"dll": dll_name, "abi_version": 1, "priority": priority},
+        "conflicts": conflicts or [],
         "providers": providers,
     }
     files = {
@@ -246,10 +248,44 @@ class TestLoader(unittest.TestCase):
             res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=20)
             self.assertEqual(res.returncode, 0, res.stderr)
 
-    def test_cli_help_and_standalone_dlss_installer_help(self):
-        for script in (LOADER_DIR / "main.py", ROOT / "mods/dlss/install.py"):
+    def test_conflict_guard_rejects_mutually_exclusive_mods(self):
+        stock_bytes = b"SYNTH_STOCK_EXE_" + bytes(range(256)) * 4
+        stock_sha = sha256_bytes(stock_bytes)
+        host_bytes = make_synthetic_win64_dll(b"VERSION_HOST_V3")
+
+        old_stock_hash = core.STOCK_EXE_SHA256
+        core.STOCK_EXE_SHA256 = stock_sha
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                kit_dir = root / "kit"
+                (kit_dir / "runtime").mkdir(parents=True)
+                (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+                game_dir = root / "Dirt Town"
+                data_dir = root / "loader-data"
+                game_dir.mkdir()
+                (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+
+                z_dlss = root / "dlss.zip"
+                z_fsr = root / "fsr.zip"
+                make_synthetic_plugin_zip(z_dlss, "dlss", "DLSS", "dlss.dll", stock_sha, conflicts=["fsr"])
+                make_synthetic_plugin_zip(z_fsr, "fsr", "FSR", "fsr.dll", stock_sha, conflicts=["dlss"])
+                p_dlss = core.import_mod_zip(z_dlss, data_dir)
+                p_fsr = core.import_mod_zip(z_fsr, data_dir)
+
+                with self.assertRaises(ValueError) as ctx:
+                    core.deploy_to_steam(game_dir, [p_dlss, p_fsr], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertIn("cannot be enabled at the same time", str(ctx.exception))
+                self.assertFalse((game_dir / "version.dll").exists())
+        finally:
+            core.STOCK_EXE_SHA256 = old_stock_hash
+
+    def test_cli_help_and_standalone_plugin_installers_help(self):
+        scripts = [LOADER_DIR / "main.py", *sorted((ROOT / "mods").glob("*/install.py"))]
+        self.assertGreaterEqual(len(scripts), 6)
+        for script in scripts:
             res = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=15)
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
 
     def test_stock_manifest_well_formed(self):
         entries = core.load_stock_manifest(LOADER_DIR)

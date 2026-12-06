@@ -2,7 +2,7 @@
 
 Standalone native D3D12 NVIDIA DLSS and DLAA runtime plugin (`dlss.dll`) for **Dirt Town** (Steam App `5275590`, Build `27140130`).
 
-Never modifies `dirttown.exe` on disk and runs alongside any other Dirt Town Native Mod Loader plugins simultaneously.
+Never modifies `dirttown.exe` on disk and runs alongside Outline Toggle, Resolution Picker, Tow-Chain Optimization, and other Dirt Town Native Mod Loader plugins simultaneously. *(Mutually exclusive with Dirt Town Temporal FSR — enable either DLSS or FSR.)*
 
 ## Features
 
@@ -30,7 +30,7 @@ Never modifies `dirttown.exe` on disk and runs alongside any other Dirt Town Nat
 ## Install
 
 ### Option A — Via Dirt Town Native Mod Loader (Recommended)
-Import `dirt-town-dlss-dlaa-0.2.0-b27140130.zip` in the Native Mod Loader, check **Dirt Town DLSS & DLAA** (alongside any other plugins you want), pick your local `nvngx_dlss.dll`, and click **Apply Mods to Steam**.
+Import `dirt-town-dlss-dlaa-0.3.0-b27140130.zip` in the Native Mod Loader, check **Dirt Town DLSS & DLAA** (alongside any other compatible plugins you want), pick your local `nvngx_dlss.dll`, and click **Apply to Steam**.
 
 ### Option B — Standalone CLI (Python 3.10+, zero external dependencies)
 Requires `version.dll` from Dirt Town Native Mod Loader in the game directory:

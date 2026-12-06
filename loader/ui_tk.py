@@ -184,15 +184,33 @@ class TkLoaderApp:
                 bg=FIELD, fg=MUTED, font=(UI_FONT, 9), justify="left", anchor="w",
             ).pack(fill="x", pady=4)
         else:
+            enabled_so_far: list[ModPackage] = []
             for mod in self.mods:
-                var = tk.BooleanVar(value=bool(self.prefs.get(f"enabled:{mod.id}", True)))
+                checked = bool(self.prefs.get(f"enabled:{mod.id}", True))
+                if checked and any(mod.id in m.conflicts or m.id in mod.conflicts for m in enabled_so_far):
+                    checked = False
+                    self.prefs[f"enabled:{mod.id}"] = False
+                if checked:
+                    enabled_so_far.append(mod)
+                var = tk.BooleanVar(value=checked)
                 self.mod_check_vars[mod.id] = var
 
                 def make_toggle(m: ModPackage, v: tk.BooleanVar):
                     def _t():
+                        if v.get():
+                            for other in self.mods:
+                                if other.id != m.id and (other.id in m.conflicts or m.id in other.conflicts):
+                                    ov = self.mod_check_vars.get(other.id)
+                                    if ov and ov.get():
+                                        ov.set(False)
+                                        self.prefs[f"enabled:{other.id}"] = False
+                                        self.append_log(f"Unchecked {other.name} (conflicts with {m.name}).")
                         self.prefs[f"enabled:{m.id}"] = bool(v.get())
                         self._save_prefs()
-                        self.summary_var.set(f"{m.summary}\nPlugin: mods/{m.id}/{m.plugin_dll_name} · Target build {m.steam_build_id}.")
+                        conflict_txt = f" · Exclusive with: {', '.join(m.conflicts)}" if m.conflicts else ""
+                        self.summary_var.set(
+                            f"{m.summary}\nPlugin: mods/{m.id}/{m.plugin_dll_name} · Target build {m.steam_build_id}{conflict_txt}."
+                        )
                         self.rebuild_providers()
                     return _t
 
@@ -219,7 +237,10 @@ class TkLoaderApp:
             var = tk.StringVar(value=self.prefs.get(f"provider:{spec.id}", ""))
             row = tk.Frame(self.provider_frame, bg=SURFACE)
             row.pack(fill="x", pady=3)
-            tk.Label(row, text=spec.filename, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+            tk.Label(
+                row, text=spec.filename, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9),
+                width=max(16, len(spec.filename) + 1), anchor="w",
+            ).pack(side="left")
             tk.Entry(
                 row, textvariable=var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
                 highlightbackground=BORDER, highlightthickness=1, relief="flat",

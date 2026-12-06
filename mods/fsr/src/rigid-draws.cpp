@@ -1,0 +1,562 @@
+#include "rigid-draws.h"
+#ifdef DT_REPLAY_SKIN
+#include "skin-draws.h"
+#endif
+
+namespace {
+
+constexpr unsigned max_draws = 4096;
+constexpr unsigned slot_count = 2 * max_draws;
+constexpr uintptr_t record_bytes = 0x120;
+constexpr unsigned opaque_mesh_pipelines[]{0xbd8, 0xd40, 0xd58, 0xd60};
+constexpr unsigned mesh_pipeline_count = sizeof(opaque_mesh_pipelines) / sizeof(unsigned);
+
+struct TowRange {
+    uintptr_t begin, end;
+    uint32_t line, source;
+};
+struct TowDrawRange {
+    uintptr_t begin, links_begin, links_end, end;
+    uint32_t line, source;
+};
+struct TowRanges {
+    const void* scene;
+    uintptr_t begin;
+    uint32_t line, type, count, tick;
+    TowRange ranges[64];
+    uint64_t matched_frame;
+    uint32_t draws, matches, replayed, tow_only;
+    uintptr_t render_scene;
+    uint32_t render_tick, active, uniforms, bent, rejected_draws, rejected_pipelines;
+    uintptr_t consumed_scene, render_records, stock_begin, stock_end, stock_count;
+    uint32_t consumed_count, consumed_tick;
+    uint32_t fitting_matches, fitting_replays;
+};
+static_assert(sizeof(TowRange) == 24 && offsetof(TowRanges, ranges) == 32);
+static_assert(offsetof(TowRanges, matched_frame) == 1568 && sizeof(TowRanges) <= 2048);
+static_assert(offsetof(TowRanges, fitting_matches) == 1672 && sizeof(TowRanges) == 1680);
+
+struct DrawFrame {
+    uint64_t sequence;
+    const void* scene;
+    void* renderer;
+    void* depth;
+    uint32_t width, height;
+    float jitter[2];
+    uint32_t count;
+    uint16_t slots[slot_count];
+    RigidDraw draws[max_draws];
+};
+
+struct RenderPass {
+    void* command;
+    void* pass;
+    void* depth;
+    void* pipeline;
+    BufferBinding vertex, index;
+    uint32_t index_size;
+};
+
+struct Candidate {
+    uint32_t mesh, part, owner, segment, segment_count, source_type;
+    bool ready;
+    TowRole tow;
+    RigidTransform transform;
+    double anchor[3];
+};
+
+struct DrawHistory {
+    RigidDrawStats stats;
+    uintptr_t render_thread;
+    RenderPass bound;
+    uint64_t last_sequence;
+    unsigned frame_index;
+    void* mesh_pass;
+    TowDrawRange tow_ranges[64];
+    unsigned tow_count;
+    void* mesh_pipelines[mesh_pipeline_count];
+    uintptr_t first_record, end_record;
+    uintptr_t group_begin, group_end;
+    Candidate candidate;
+    void* replay_device;
+    void* replay_pipeline;
+    DrawFrame frames[2];
+};
+static_assert(sizeof(DrawHistory) <= 2 * 1024 * 1024);
+static_assert(offsetof(DrawHistory, render_thread) == 64);
+
+bool on_render_thread(uintptr_t expected) {
+    uintptr_t current;
+    asm("movq %%gs:0x48, %0" : "=r"(current));
+    return current == expected;
+}
+
+unsigned hash(const RigidDrawKey& key) {
+    uint64_t value = reinterpret_cast<uintptr_t>(key.vertex_buffer) >> 4;
+    value = value * 37 + (reinterpret_cast<uintptr_t>(key.index_buffer) >> 4);
+    value = value * 37 + key.vertex_offset;
+    value = value * 37 + key.index_offset;
+    value = value * 37 + key.count;
+    value = value * 37 + key.first;
+    value = value * 37 + static_cast<uint32_t>(key.base_vertex);
+    value = value * 37 + key.mesh;
+    value = value * 37 + key.part;
+    value = value * 37 + key.owner;
+    value = value * 37 + key.segment;
+    value = value * 37 + key.segment_count;
+    value = value * 37 + key.source_type;
+    value = value * 37 + key.tow;
+    return static_cast<unsigned>((value ^ (value >> 31)) * 0x9e3779b97f4a7c15ull >> 32) & (slot_count - 1);
+}
+
+uint16_t* find_slot(DrawFrame& frame, const RigidDrawKey& key) {
+    unsigned offset = hash(key);
+    while (frame.slots[offset] && !(frame.draws[frame.slots[offset] - 1].key == key))
+        offset = (offset + 1) & (slot_count - 1);
+    return &frame.slots[offset];
+}
+
+bool translated(const RigidDraw& current, const RigidDraw& previous) {
+    double distance_squared = 0;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const double change = current.anchor[axis] - previous.anchor[axis];
+        distance_squared += change * change;
+    }
+    return distance_squared > 1e-10;
+}
+
+#ifdef DT_REPLAY_RIGID
+bool changes_shape(const RigidDraw& current, const RigidDraw& previous) {
+    for (unsigned i = 0; i < 12; ++i)
+        if (__builtin_fabsf(current.transform.model_basis[i] - previous.transform.model_basis[i]) > 1e-6f)
+            return true;
+    return current.transform.bevel[0] != previous.transform.bevel[0];
+}
+#endif
+
+unsigned copy_tow_ranges(TowDrawRange* result, TowRanges& ranges, const void* scene, uintptr_t record_count) {
+    ranges.consumed_scene = reinterpret_cast<uintptr_t>(ranges.scene);
+    ranges.render_records = record_count;
+    ranges.consumed_count = ranges.count;
+    ranges.consumed_tick = ranges.tick;
+    ranges.stock_begin = ranges.stock_end = ranges.stock_count = 0;
+    if (ranges.scene != scene || ranges.count > 64)
+        return 0;
+    struct StockRange { uintptr_t begin, end; };
+    const auto* state = static_cast<const unsigned char*>(scene);
+    unsigned count = 0;
+    for (unsigned i = 0; i < ranges.count; ++i) {
+        const auto& range = ranges.ranges[i];
+        const bool straight = range.source >> 31;
+        const unsigned ordinal = (range.source & 0x7fffffff) >> 8;
+        const auto* const* stock = reinterpret_cast<const StockRange* const*>(state + (straight ? 0x16158 : 0x16170));
+        if (!stock[0] || stock[1] < stock[0] || ordinal >= static_cast<uintptr_t>(stock[1] - stock[0]))
+            continue;
+        const auto& actual = stock[0][ordinal];
+        if (i == 0) {
+            ranges.stock_begin = actual.begin;
+            ranges.stock_end = actual.end;
+            ranges.stock_count = stock[1] - stock[0];
+        }
+        if (actual.begin > actual.end || actual.end > record_count)
+            continue;
+        const auto first = actual.begin * record_bytes;
+        const auto last = actual.end * record_bytes;
+        if (range.begin > first || first - range.begin > 2 * record_bytes
+            || range.end < last || range.end - last > record_bytes
+            || range.end / record_bytes > record_count
+            || range.begin % record_bytes || range.end % record_bytes)
+            continue;
+        // The curved producer emits start then end fittings as a pair. The
+        // straight producer can append one eye after the link picking bounds.
+        const bool curved_fittings = !straight && first - range.begin == 2 * record_bytes && range.end == last;
+        const bool straight_eye = straight && range.begin == first && range.end - last == record_bytes;
+        const auto begin = curved_fittings ? range.begin : first;
+        const auto end = straight_eye ? range.end : last;
+        if (begin < end && (!count || result[count - 1].end <= begin))
+            result[count++] = {begin, first, last, end, range.line, range.source};
+    }
+    return count;
+}
+
+const TowDrawRange* find_tow_range(const TowDrawRange* ranges, unsigned count, uintptr_t offset) {
+    unsigned first = 0, last = count;
+    while (first < last) {
+        const unsigned middle = first + (last - first) / 2;
+        const auto& range = ranges[middle];
+        if (offset >= range.end)
+            first = middle + 1;
+        else if (offset < range.begin)
+            last = middle;
+        else
+            return &range;
+    }
+    return nullptr;
+}
+
+TowRole tow_role(const TowDrawRange& tow, uintptr_t offset) {
+    if (offset < tow.links_begin)
+        return offset == tow.begin ? tow_start_fitting : tow_end_fitting;
+    return offset < tow.links_end ? tow_link : tow_extra_eye;
+}
+
+uint16_t draw_group(uintptr_t record) {
+    return *reinterpret_cast<const uint16_t*>(record + 0x98);
+}
+
+void assign_group_segment(DrawHistory& history, uintptr_t address, uint16_t group) {
+    if (address < history.group_begin || address >= history.group_end) {
+        uintptr_t begin = address;
+        uintptr_t end = address + record_bytes;
+        while (begin > history.first_record && draw_group(begin - record_bytes) == group)
+            begin -= record_bytes;
+        while (end < history.end_record && draw_group(end) == group)
+            end += record_bytes;
+        history.group_begin = begin;
+        history.group_end = end;
+    }
+    history.candidate.segment = (address - history.group_begin) / record_bytes;
+    history.candidate.segment_count = (history.group_end - history.group_begin) / record_bytes;
+}
+
+} // namespace
+
+extern "C" {
+extern DT_HIDDEN DrawHistory dt_rigid_history;
+extern DT_HIDDEN TowRanges dt_tow_ranges;
+GAME_ABI void dt_stock_mesh_draw(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
+                                 uint64_t, uint64_t, uint64_t);
+
+GAME_ABI void* dt_track_render(void* command, const void* target, uint32_t count, const DepthTarget* depth) {
+    void* pass = dt_stock_begin_render(command, target, count, depth);
+    if (on_render_thread(dt_rigid_history.render_thread))
+        dt_rigid_history.bound = {command, pass, depth ? depth->texture : nullptr, nullptr, {}, {}, 0};
+    return pass;
+}
+
+GAME_ABI void dt_track_pipeline(void* pass, void* pipeline) {
+    auto& bound = dt_rigid_history.bound;
+    if (on_render_thread(dt_rigid_history.render_thread) && pass == bound.pass)
+        bound.pipeline = pipeline;
+    dt_stock_bind_graphics(pass, pipeline);
+}
+
+GAME_ABI void dt_track_vertices(void* pass, uint32_t first, const BufferBinding* bindings, uint32_t count) {
+    auto& bound = dt_rigid_history.bound;
+    if (on_render_thread(dt_rigid_history.render_thread) && pass == bound.pass && first == 0 && count)
+        bound.vertex = bindings[0];
+    dt_stock_bind_vertex(pass, first, bindings, count);
+}
+
+GAME_ABI void dt_track_indices(void* pass, const BufferBinding* binding, uint32_t size) {
+    auto& bound = dt_rigid_history.bound;
+    if (on_render_thread(dt_rigid_history.render_thread) && pass == bound.pass) {
+        bound.index = *binding;
+        bound.index_size = size;
+    }
+    dt_stock_bind_index(pass, binding, size);
+}
+
+GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const void* scene,
+                            uint64_t view, uint64_t origin, uint64_t draw_flags, uint64_t flags,
+                            uint64_t statistics, uint64_t extra) {
+    auto& history = dt_rigid_history;
+    if (!on_render_thread(history.render_thread)) {
+        dt_stock_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
+        return;
+    }
+    const auto* render = static_cast<const unsigned char*>(renderer);
+    const bool main_depth = pass == history.bound.pass && command == history.bound.command
+                            && history.bound.depth && history.bound.depth == *reinterpret_cast<void* const*>(render + 0xb30);
+    if (main_depth) {
+        const uint64_t sequence = dt_view_history.sequence + 2;
+        if (sequence != history.last_sequence) {
+            history.last_sequence = sequence;
+            history.frame_index ^= 1;
+            auto& current = history.frames[history.frame_index];
+            current.sequence = sequence;
+            current.scene = scene;
+            current.renderer = renderer;
+            current.depth = history.bound.depth;
+            current.count = 0;
+            for (auto& slot : current.slots)
+                slot = 0;
+            const uint64_t views = history.stats.views + 1;
+            history.stats = {};
+            history.stats.views = views;
+            dt_tow_ranges.matched_frame = 0;
+            dt_tow_ranges.draws = dt_tow_ranges.matches = dt_tow_ranges.replayed = 0;
+            dt_tow_ranges.fitting_matches = dt_tow_ranges.fitting_replays = 0;
+            dt_tow_ranges.uniforms = dt_tow_ranges.bent = 0;
+            dt_tow_ranges.rejected_draws = dt_tow_ranges.rejected_pipelines = 0;
+        }
+        const auto* state = static_cast<const unsigned char*>(scene);
+        history.mesh_pass = pass;
+        for (unsigned i = 0; i < mesh_pipeline_count; ++i)
+            history.mesh_pipelines[i] = *reinterpret_cast<void* const*>(render + opaque_mesh_pipelines[i]);
+        history.first_record = *reinterpret_cast<const uintptr_t*>(state + 0x15df8);
+        history.end_record = *reinterpret_cast<const uintptr_t*>(state + 0x15e00);
+        history.group_begin = history.group_end = 0;
+        const uint32_t tick = *reinterpret_cast<const uint32_t*>(state + 0x164d8);
+        history.tow_count = history.end_record >= history.first_record
+            ? copy_tow_ranges(history.tow_ranges, dt_tow_ranges, scene,
+                              (history.end_record - history.first_record) / record_bytes)
+            : 0;
+        dt_tow_ranges.render_scene = reinterpret_cast<uintptr_t>(scene);
+        dt_tow_ranges.render_tick = tick;
+        dt_tow_ranges.active = history.tow_count;
+#ifdef DT_REPLAY_SKIN
+        begin_skin_capture(scene, command, renderer, sequence);
+#endif
+        ++history.stats.depth_passes;
+    }
+    history.candidate.ready = false;
+    dt_stock_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
+#ifdef DT_REPLAY_SKIN
+    if (main_depth)
+        end_skin_capture();
+#endif
+    history.mesh_pass = nullptr;
+    history.candidate.ready = false;
+}
+
+// Called only at the regular 240-byte rigid uniform uploads. The leaf
+// stubs put the owning draw record in the fifth Windows x64 argument.
+GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* values, uint32_t size,
+                                    const unsigned char* record) {
+    auto& history = dt_rigid_history;
+    if (!on_render_thread(history.render_thread)) {
+        dt_stock_vertex_uniform(command, slot, values, size);
+        return;
+    }
+    auto& candidate = history.candidate;
+    candidate.ready = false;
+    const auto address = reinterpret_cast<uintptr_t>(record);
+    if (history.mesh_pass && history.bound.command == command && slot == 0 && size == 240
+        && address >= history.first_record && address < history.end_record
+        && (address - history.first_record) % record_bytes == 0) {
+        ++history.stats.eligible_uniforms;
+        const uint16_t group = draw_group(address);
+        const auto offset = address - history.first_record;
+        const auto* tow = find_tow_range(history.tow_ranges, history.tow_count, offset);
+        // The bending branch in mesh_vs uses an extra per-draw heightfield.
+        const bool bends = values[59] > 0 && (values[48] != 0 || values[49] != 0 || values[50] != 0);
+        dt_tow_ranges.uniforms += tow != nullptr;
+        dt_tow_ranges.bent += tow && bends;
+        if ((group || tow) && !bends) {
+            candidate.tow = tow ? tow_role(*tow, offset) : no_tow;
+            candidate.owner = tow ? tow->line : group;
+            if (candidate.tow == tow_link) {
+                candidate.segment = (offset - tow->links_begin) / record_bytes;
+                candidate.segment_count = (tow->links_end - tow->links_begin) / record_bytes;
+            } else if (tow) {
+                // Fixed roles retain their identity when the line length changes.
+                candidate.segment = candidate.segment_count = 0;
+            } else {
+                // Parts that reuse one submesh still have an authored order in the
+                // scene's group. Ignore the old frame when the group's size changes.
+                assign_group_segment(history, address, group);
+            }
+            candidate.source_type = tow ? (tow->source & 0x800000ff) : 0;
+            candidate.mesh = *reinterpret_cast<const uint32_t*>(record + 0x78);
+            candidate.part = *reinterpret_cast<const uint32_t*>(record + 0x7c);
+            for (unsigned i = 0; i < 16; ++i)
+                candidate.transform.mvp[i] = values[i];
+            for (unsigned i = 0; i < 12; ++i)
+                candidate.transform.model_basis[i] = values[16 + i];
+            candidate.transform.bevel[0] = values[36];
+            for (unsigned i = 0; i < 3; ++i)
+                candidate.anchor[i] = reinterpret_cast<const double*>(record + 0x40)[i];
+            candidate.ready = true;
+        }
+    }
+    dt_stock_vertex_uniform(command, slot, values, size);
+}
+
+static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t first,
+                        int32_t base_vertex, uint32_t first_instance, bool indexed) {
+    auto& history = dt_rigid_history;
+    auto& candidate = history.candidate;
+    if (on_render_thread(history.render_thread) && history.mesh_pass && pass == history.mesh_pass) {
+        ++history.stats.draw_calls;
+#ifdef DT_REPLAY_SKIN
+        const auto& bindings = history.bound;
+        capture_skin_draw(bindings.pipeline, bindings.vertex, bindings.index, bindings.index_size,
+                          count, instances, first, base_vertex, first_instance, indexed);
+#endif
+        if (candidate.ready && count && instances == 1 && first_instance == 0) {
+            const auto& bound = history.bound;
+            bool matches_layout = false;
+            for (auto* pipeline : history.mesh_pipelines)
+                matches_layout |= pipeline && pipeline == bound.pipeline;
+            if (!matches_layout) {
+                ++history.stats.mismatched_pipeline;
+                dt_tow_ranges.rejected_pipelines += candidate.tow != no_tow;
+            } else if (!bound.vertex.buffer || (indexed && !bound.index.buffer)) {
+                ++history.stats.missing_bindings;
+            } else {
+                auto& frame = history.frames[history.frame_index];
+                const BufferBinding index = indexed ? bound.index : BufferBinding{};
+                const RigidDrawKey key{bound.vertex.buffer, index.buffer, bound.vertex.offset, index.offset,
+                    count, first, base_vertex, indexed ? bound.index_size : 0,
+                    candidate.mesh, candidate.part, candidate.owner, candidate.segment, candidate.segment_count, candidate.source_type,
+                    candidate.tow};
+                uint16_t& slot = *find_slot(frame, key);
+                if (slot) {
+                    frame.draws[slot - 1].duplicate = true;
+                    ++history.stats.duplicate_keys;
+                } else if (frame.count < max_draws) {
+                    auto& draw = frame.draws[frame.count++];
+                    slot = static_cast<uint16_t>(frame.count);
+                    draw.key = key;
+                    draw.transform = candidate.transform;
+                    for (unsigned i = 0; i < 3; ++i)
+                        draw.anchor[i] = candidate.anchor[i];
+                    draw.duplicate = false;
+                    dt_tow_ranges.draws += key.tow != no_tow;
+                } else {
+                    ++history.stats.full_table;
+                }
+            }
+        } else if (candidate.ready && candidate.tow) {
+            ++dt_tow_ranges.rejected_draws;
+        }
+        candidate.ready = false;
+    }
+}
+
+GAME_ABI void dt_track_indexed(void* pass, uint32_t count, uint32_t instances, uint32_t first,
+                               int32_t base_vertex, uint32_t first_instance) {
+    track_draw(pass, count, instances, first, base_vertex, first_instance, true);
+    dt_stock_draw_indexed(pass, count, instances, first, base_vertex, first_instance);
+}
+
+GAME_ABI void dt_track_primitives(void* pass, uint32_t count, uint32_t instances,
+                                  uint32_t first, uint32_t first_instance) {
+    track_draw(pass, count, instances, first, 0, first_instance, false);
+    dt_stock_draw_primitives(pass, count, instances, first, first_instance);
+}
+}
+
+void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* motion, void* depth, bool reset) {
+    auto& history = dt_rigid_history;
+    auto& current = history.frames[history.frame_index];
+    auto& previous = history.frames[history.frame_index ^ 1];
+    const auto& camera = dt_view_history;
+    if (current.sequence != camera.sequence || current.renderer != camera.renderer || current.depth != depth)
+        return;
+#if defined(DT_VERIFY_TOW_FITTINGS)
+    dt_tow_ranges.tow_only = 2;
+#elif defined(DT_VERIFY_TOW)
+    dt_tow_ranges.tow_only = 1;
+#endif
+    current.width = camera.width;
+    current.height = camera.height;
+    current.jitter[0] = camera.jitter[0];
+    current.jitter[1] = camera.jitter[1];
+    history.stats.draws = current.count;
+    if (!reset && current.scene == previous.scene && previous.sequence + 2 == current.sequence
+        && current.width == previous.width && current.height == previous.height) {
+#ifdef DT_REPLAY_RIGID
+        void* pass = nullptr;
+        if (history.replay_device != dt_motion_state.device) {
+            history.replay_device = dt_motion_state.device;
+            history.replay_pipeline = create_rigid_pipeline(history.replay_device);
+        }
+        history.stats.pipeline_status = history.replay_pipeline ? 2 : 1;
+#endif
+#ifdef DT_VERIFY_RIGID
+        const bool compare = begin_rigid_readback(command, motion);
+#endif
+        for (unsigned i = 0; i < current.count; ++i) {
+            const auto& draw = current.draws[i];
+            const unsigned last = *find_slot(previous, draw.key);
+            if (last && !draw.duplicate && !previous.draws[last - 1].duplicate) {
+                const auto& prior = previous.draws[last - 1];
+                const bool moved = translated(draw, prior);
+                ++history.stats.historical;
+                history.stats.translated += moved;
+                const bool is_tow = draw.key.tow != no_tow;
+                const bool is_fitting = is_tow && draw.key.tow != tow_link;
+                dt_tow_ranges.matches += is_tow;
+                dt_tow_ranges.fitting_matches += is_fitting;
+#ifdef DT_REPLAY_RIGID
+#if defined(DT_VERIFY_SKIN)
+                continue;
+#elif defined(DT_VERIFY_TOW_FITTINGS)
+                if (!is_fitting)
+                    continue;
+#elif defined(DT_VERIFY_TOW)
+                if (!is_tow)
+                    continue;
+#endif
+                // Camera reprojection already covers objects whose own pose did not change.
+                if (!moved && !changes_shape(draw, prior))
+                    continue;
+                if (!pass && history.stats.pipeline_status == 2) {
+                    pass = begin_rigid_replay(command, history.replay_pipeline, motion, depth);
+                    history.stats.pipeline_status = pass ? 4 : 3;
+                }
+                if (pass) {
+                    replay_rigid_draw(command, pass, draw, prior, current.width, current.height,
+                                      current.jitter, previous.jitter);
+                    ++history.stats.replayed;
+                    dt_tow_ranges.replayed += is_tow;
+                    dt_tow_ranges.fitting_replays += is_fitting;
+                }
+#endif
+            }
+        }
+#ifdef DT_REPLAY_RIGID
+        if (pass)
+            end_rigid_replay(pass);
+#endif
+#ifdef DT_REPLAY_SKIN
+#if !defined(DT_VERIFY_TOW) && !defined(DT_VERIFY_TOW_FITTINGS)
+        finish_skin_frame(command, motion, depth, previous.jitter);
+#endif
+#endif
+#ifdef DT_VERIFY_RIGID
+        if (compare)
+            end_rigid_readback(command, motion);
+#endif
+    }
+    history.stats.sequence = current.sequence;
+    dt_tow_ranges.matched_frame = current.sequence;
+#ifdef DT_REPLAY_SKIN
+    publish_skin_frame(current.sequence);
+#endif
+}
+
+#ifdef DT_REPLAY_SKIN
+bool on_rigid_render_thread() {
+    return on_render_thread(dt_rigid_history.render_thread);
+}
+#endif
+
+#ifdef DT_REPLAY_RIGID
+void clear_rigid_device(void* device) {
+    auto& history = dt_rigid_history;
+    if (history.replay_device == device) {
+        history.replay_device = nullptr;
+        history.replay_pipeline = nullptr;
+    }
+#ifdef DT_REPLAY_SKIN
+    clear_skin_device(device);
+#endif
+#ifdef DT_VERIFY_RIGID
+    clear_rigid_readback(device);
+#endif
+}
+
+#ifndef DT_PRESENT_TEMPORAL
+extern "C" GAME_ABI void dt_stock_destroy_device(void*);
+
+extern "C" GAME_ABI void dt_replay_destroy_device(void* device) {
+    clear_rigid_device(device);
+    if (dt_motion_state.device == device)
+        dt_motion_state = {};
+    dt_stock_destroy_device(device);
+}
+#endif
+#endif
