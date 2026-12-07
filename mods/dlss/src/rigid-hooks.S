@@ -1,19 +1,35 @@
 .text
-.globl dt_upload_rigid
+.globl dt_upload_rigid, dt_upload_rigid_27184849
 dt_upload_rigid:
-    # RDI is the draw record at these callsites. Preserve all stock arguments.
+    # Build 27140130: RDI is the draw record at these callsites.
     subq $40, %rsp
     movq %rdi, 32(%rsp)
     call dt_track_mesh_uniform
     addq $40, %rsp
     ret
 
+dt_upload_rigid_27184849:
+    # Build 27184849: RBP is the draw record at these callsites.
+    subq $40, %rsp
+    movq %rbp, 32(%rsp)
+    call dt_track_mesh_uniform
+    addq $40, %rsp
+    ret
+
 .ifdef DT_REPLAY_SKIN
-.globl dt_upload_skin
+.globl dt_upload_skin, dt_upload_skin_27184849
 dt_upload_skin:
-    # Both avatar uniform calls keep the corresponding draw record in RDI.
+    # Build 27140130: Both avatar uniform calls keep the draw record in RDI.
     subq $40, %rsp
     movq %rdi, 32(%rsp)
+    call dt_track_skin_uniform
+    addq $40, %rsp
+    ret
+
+dt_upload_skin_27184849:
+    # Build 27184849: Both avatar uniform calls keep the draw record in RBP.
+    subq $40, %rsp
+    movq %rbp, 32(%rsp)
     call dt_track_skin_uniform
     addq $40, %rsp
     ret
@@ -40,53 +56,54 @@ stock bind_index
 stock draw_indexed
 stock draw_primitives
 
-.globl dt_begin_tow_range
-dt_begin_tow_range:
+.macro DT_TOW_RANGE_VARIANTS suf, world_reg, idx_rsp, idx_pushed, off_tick, off_draw_beg, off_draw_end
+.globl dt_begin_tow_range\suf
+dt_begin_tow_range\suf:
     # This stock loop walks scene tow records. The draw vector may relocate
     # while building a line, so keep byte offsets relative to its live base.
-    imulq $0x3a0, 0x88(%rsp), %rax
+    imulq $0x3a0, \idx_rsp(%rsp), %rax
     addq %rdx, %rax
     pushq %r10
     pushq %r11
     leaq dt_tow_ranges(%rip), %r10
-    cmpq $0, 0x98(%rsp)
-    jne .Ltow_start
-    movq %r15, (%r10)
+    cmpq $0, \idx_pushed(%rsp)
+    jne .Ltow_start\suf
+    movq \world_reg, (%r10)
     movl $0, 24(%r10)
-    movl 0x164d8(%r15), %r11d
+    movl \off_tick(\world_reg), %r11d
     movl %r11d, 28(%r10)
-.Ltow_start:
-    movq 0x15e00(%r15), %r11
-    subq 0x15df8(%r15), %r11
+.Ltow_start\suf:
+    movq \off_draw_end(\world_reg), %r11
+    subq \off_draw_beg(\world_reg), %r11
     movq %r11, 8(%r10)
     movl 0xd0(%rax), %r11d
     movl %r11d, 16(%r10)
-    movl 0x98(%rsp), %r11d
+    movl \idx_pushed(%rsp), %r11d
     shll $8, %r11d
     movb (%rax), %r11b
     cmpb $2, (%rax)
-    jne .Ltow_store_source
+    jne .Ltow_store_source\suf
     cmpb $4, 8(%rax)
-    jne .Ltow_store_source
+    jne .Ltow_store_source\suf
     orl $0x80000000, %r11d
-.Ltow_store_source:
+.Ltow_store_source\suf:
     movl %r11d, 20(%r10)
     popq %r11
     popq %r10
     jmp dt_tow_begin_continue
 
-.globl dt_end_tow_range
-dt_end_tow_range:
+.globl dt_end_tow_range\suf
+dt_end_tow_range\suf:
     pushq %r10
     pushq %r11
     leaq dt_tow_ranges(%rip), %r10
     movl 24(%r10), %r11d
     cmpl $64, %r11d
-    jae .Ltow_continue
-    movq 0x15e00(%r15), %r8
-    subq 0x15df8(%r15), %r8
+    jae .Ltow_continue\suf
+    movq \off_draw_end(\world_reg), %r8
+    subq \off_draw_beg(\world_reg), %r8
     cmpq 8(%r10), %r8
-    jbe .Ltow_continue
+    jbe .Ltow_continue\suf
     leaq (%r11,%r11,2), %r11
     leaq 32(%r10,%r11,8), %r11
     movq %r8, 8(%r11)
@@ -95,8 +112,12 @@ dt_end_tow_range:
     movq 16(%r10), %r8
     movq %r8, 16(%r11)
     incl 24(%r10)
-.Ltow_continue:
+.Ltow_continue\suf:
     popq %r11
     popq %r10
     movabsq $0x34f72c234f72c235, %r8
     jmp dt_tow_end_continue
+.endm
+
+DT_TOW_RANGE_VARIANTS , %r15, 0x88, 0x98, 0x164d8, 0x15df8, 0x15e00
+DT_TOW_RANGE_VARIANTS _27184849, %r12, 0x80, 0x90, 0x16a58, 0x16380, 0x16388

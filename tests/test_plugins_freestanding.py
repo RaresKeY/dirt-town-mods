@@ -64,9 +64,9 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         mods_root = ROOT / "mods"
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
         self.assertEqual(found, [
-            "core-mp-optimizations", "dlss", "fsr", "ingame-control",
-            "material-runtime", "materials-combined", "outlines",
-            "qh400-helicopter", "resolution-picker", "sixteen-player-coop",
+            "core-optimizations", "dlss", "fsr", "ingame-control",
+            "material-runtime", "materials-combined", "multiplayer-optimizations",
+            "outlines", "qh400-helicopter", "resolution-picker",
             "surface-shaders", "textures-atlas", "tow-optimization",
         ])
         for slug in found:
@@ -82,8 +82,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             else:
                 self.assertEqual(meta["plugin"]["abi_version"], 1)
                 self.assertTrue(meta["plugin"]["dll"].endswith(".dll"))
-            if slug == "sixteen-player-coop":
-                self.assertIn("core-mp-optimizations", meta.get("requires", []))
+            if slug == "multiplayer-optimizations":
+                self.assertIn("core-optimizations", meta.get("requires", []))
                 self.assertIn("tow-optimization", meta.get("recommended", []))
 
     def test_all_plugins_compile_and_link_win64_freestanding(self):
@@ -114,14 +114,14 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             qh_shaders["ps_transparent"].write_bytes(make_stub_dxil(0))
 
             checks = (
-                ("core-mp-optimizations", "core_mp_optimizations.dll", "none", 64 * 1024),
+                ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
+                ("multiplayer-optimizations", "multiplayer_optimizations.dll", "none", 128 * 1024),
                 ("outlines", "outlines.dll", "none", 64 * 1024),
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
-                ("sixteen-player-coop", "sixteen_player_coop.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
@@ -154,6 +154,50 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", str(src), "-o", str(exe)], check=True)
             res = subprocess.run([str(exe)], cwd=str(ROOT / "mods/qh400-helicopter"), check=True, capture_output=True, text=True)
             self.assertIn("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED!", res.stdout)
+
+    def test_core_and_multiplayer_optimizations_host_suites(self):
+        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        if cxx is None:
+            self.skipTest("Host C++20 compiler required for core/MP optimization unit tests")
+        suites = (
+            (
+                "grain_gpu_opt",
+                ROOT / "mods/core-optimizations/src",
+                ROOT / "mods/core-optimizations/tests/test_grain_gpu_opt.cpp",
+                ["-mavx2", "-DDT_CORE_OPT_HOST_TEST"],
+            ),
+            (
+                "cpu_sim_opt",
+                ROOT / "mods/core-optimizations/src",
+                ROOT / "mods/core-optimizations/tests/test_cpu_sim_opt.cpp",
+                ["-DDT_CORE_OPT_HOST_TEST"],
+            ),
+            (
+                "mp_terrain_opt",
+                ROOT / "mods/multiplayer-optimizations/src",
+                ROOT / "mods/multiplayer-optimizations/tests/test_mp_terrain_opt.cpp",
+                ["-DDT_MP_OPT_HOST_TEST"],
+            ),
+            (
+                "mp_cap_and_ghost",
+                ROOT / "mods/multiplayer-optimizations/src",
+                ROOT / "mods/multiplayer-optimizations/tests/test_mp_cap_and_ghost.cpp",
+                ["-mf16c", "-DDT_MP_OPT_HOST_TEST"],
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:
+            for name, inc_dir, src, extra in suites:
+                with self.subTest(suite=name):
+                    exe = Path(td) / f"test_{name}"
+                    subprocess.run(
+                        [
+                            cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", *extra,
+                            f"-I{inc_dir}", str(src), "-lpthread", "-o", str(exe),
+                        ],
+                        check=True,
+                    )
+                    subprocess.run([str(exe)], check=True, capture_output=True, text=True)
 
 
 if __name__ == "__main__":

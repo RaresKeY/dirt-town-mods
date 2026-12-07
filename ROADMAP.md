@@ -12,12 +12,49 @@
 - **More detail on machines and scenery.** Add a separate texture pack for
   materials such as painted metal, tires, and vegetation, with an in-game
   switch. Both graphics packs are planned as installs through the Mod Loader.
-- **Co-op tow-chain networking audit (TODO).** Investigate tow-chain behavior,
-  ownership handoffs, and multi-peer sync overhead in co-op sessions (kept
-  separate while tow-chain solver optimizations proceed independently).
+- **Co-op tow-chain networking hysteresis (TODO).** Audit completed: tight 0.5 s
+  (30-tick) soft-take lease reclaim triggers machine interp resets, chain shape
+  buffer wipes, and `"first node off the fairlead"` rejections. Add lease
+  hysteresis / dwell for towed vehicles in a follow-up phase (kept separate from
+  the local tow-chain solver in `tow-optimization`).
 - **16-player co-op live multi-peer testing.** Verify live 9–16 player Steam
-  co-op joins, full-session rejection, reconnect slot reuse, avatar sync, and
-  bed/terrain updates with `core-mp-optimizations` and `tow-optimization`.
-- **Unified optimizations mod evaluation (TODO).** Later evaluate combining
-  `core-mp-optimizations` and `tow-optimization` into one combined optimizations
-  mod once both optimization tracks stabilize.
+  co-op joins, full-session rejection, reconnect slot reuse, `0xF1` 16-bit P2P
+  mesh sync, `0xF2` slot 8–15 bed deposits, and crew-wide digging with
+  `core-optimizations`, `multiplayer-optimizations`, and `tow-optimization`.
+- **Unified core + tow optimizations mod evaluation (TODO).** Later evaluate
+  combining `core-optimizations` and `tow-optimization` into one combined
+  optimizations mod once both optimization tracks stabilize.
+
+## Backwards & Forwards Compatibility (TODO)
+
+Release `v0.4.0` adds **backwards compatibility** across Steam builds `27184849`
+and `27140130` (multi-build `supported_exe_sha256` / `supported_steam_builds`
+manifests, dual-build RVA & struct-offset tables in all 10 native plugins,
+archived `stock-files-27140130.sha256` alongside `stock-files.sha256`, and
+per-build `.dxilpatch` selection with SHA-256 fallback for unchanged shaders)
+plus **fail-closed forwards compatibility** in `version.dll` (`allow_unknown_build`
+opt-in and a unique `.rdata`/`.text` signature scanner for the **Settings → Graphics**
+tail hook).
+
+Deeper forwards compatibility across arbitrary future Dirt Town updates was
+intentionally kept fail-closed rather than heuristic, because the `27140130 → 27184849`
+update shifted multiple internal structs and mid-function register allocations
+(`Settings`, `Renderer +0x48`, `ChainLine +0x10`, `World +0x20..+0x580`,
+`Net +0x20..+0x48`, `jitter_view` `R15 → R14`, `mesh_draw` `RDI → RBP`,
+`SteamIdClear` `RSI/RAX → R12/RBX`, `BedDepositApply` `R13 → R12`, and
+`LookupSteamIdBySlot` control flow). Planned next steps:
+
+- **Shared AOB/symbol resolver in `DtHostApi` v2 (TODO).** Expose a verified,
+  unique-match signature & string-xref resolver in `version.dll` for stable
+  SDL3 dynapi thunks/slots, ImGui/miniz helpers, and simple call-site hooks so
+  UI and runtime-override plugins (`outlines`, `ingame-control`, `material-runtime`)
+  can safely opt into `allow_unknown_build` across minor patches.
+- **Automated offline struct-offset & register verifier (TODO).** Turn the
+  offline PE verification pipeline into a checked-in developer tool that audits
+  every `hook_call`, `hook_jump`, `hook_sdl_thunk`, `patch_bytes`, struct field
+  offset, and trampoline register contract whenever a new `dirttown.exe` ships.
+- **Install-time DXIL IR detail re-injection (TODO).** For future updates where
+  stock shader hashes change while DXIL input/output signatures stay stable
+  (as occurred for 6 of 25 shaders on `27184849`), evaluate shipping clean-room
+  HLSL detail modules + local DXIL IR composition so shader packs can adapt
+  without waiting for a new `.dxilpatch` delta release.

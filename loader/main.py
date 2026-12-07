@@ -52,8 +52,8 @@ def select_mods(mods, mod_ids: list[str]):
 
 def run_smoke_test(kit_dir: Path, data_dir: Path, backend: str) -> int:
     entries = load_stock_manifest(LOADER_DIR)
-    if len(entries) != 136:
-        raise ValueError(f"Expected 136 stock manifest entries, got {len(entries)}")
+    if len(entries) != 138:
+        raise ValueError(f"Expected 138 stock manifest entries, got {len(entries)}")
     if backend in ("auto", "qt"):
         try:
             from PySide6.QtWidgets import QApplication
@@ -62,7 +62,7 @@ def run_smoke_test(kit_dir: Path, data_dir: Path, backend: str) -> int:
             app = QApplication([])
             win = Window(kit_dir, data_dir, LOADER_DIR)
             win.close()
-            print("Smoke test passed (PySide6 GUI + 136-file stock manifest).")
+            print("Smoke test passed (PySide6 GUI + 138-file stock manifest).")
             return 0
         except ImportError:
             if backend == "qt":
@@ -71,7 +71,7 @@ def run_smoke_test(kit_dir: Path, data_dir: Path, backend: str) -> int:
         from ui_tk import smoke_test as tk_smoke
 
         rc = tk_smoke(kit_dir, data_dir, LOADER_DIR)
-        print("Smoke test passed (tkinter GUI + 136-file stock manifest).")
+        print("Smoke test passed (tkinter GUI + 138-file stock manifest).")
         return rc
     raise ValueError(f"Unsupported UI backend: {backend}")
 
@@ -108,7 +108,7 @@ def main() -> int:
 
     p_stat = sub.add_parser("status", help="Inspect Steam game runtime host and active plugin status")
     p_stat.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
-    p_stat.add_argument("--full-verify", action="store_true", help="Verify all 136 stock depot files")
+    p_stat.add_argument("--full-verify", action="store_true", help="Verify all stock depot files for the installed build")
 
     p_inst = sub.add_parser("apply", aliases=["install"], help="Deploy version.dll host and selected plugins to Steam")
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
@@ -148,7 +148,7 @@ def main() -> int:
         elif args.command == "status":
             st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=args.full_verify)
             print(f"Game folder : {st.game_dir}")
-            print(f"dirttown.exe: {'stock (build 27140130)' if st.exe_is_stock else 'modified/other build'} ({st.exe_sha256[:16]}...)")
+            print(f"dirttown.exe: {'stock (build ' + st.build_id + ')' if st.exe_is_stock else 'modified/other build'} ({st.exe_sha256[:16]}...)")
             host_txt = "installed (current)" if st.host_up_to_date else ("installed (update available)" if st.host_installed else "not installed")
             print(f"Runtime host: {host_txt}")
             print(f"Active mods : {', '.join(st.active_mods) if st.active_mods else 'none'}")
@@ -169,7 +169,10 @@ def main() -> int:
             print(f"Deployed version.dll host + {len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")
             print(f"Active mods: {', '.join(state['enabled_mods']) or '(host only)'}")
             if sys.platform.startswith("linux"):
-                print('Linux/Proton Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
+                if state.get("proton_override"):
+                    print("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
+                else:
+                    print('Proton prefix not found yet; launch Dirt Town once and re-apply, or set Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
         elif args.command in ("uninstall", "restore"):
             uninstall_from_steam(args.game, data_dir)
             print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")

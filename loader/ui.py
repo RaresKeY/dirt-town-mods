@@ -25,12 +25,14 @@ from PySide6.QtWidgets import (
 )
 
 from core import (
+    HOST_DLL_NAME,
     LOG_FILENAME,
     INGAME_CONTROL_ID,
     ModPackage,
     ProviderSpec,
     deploy_to_steam,
     discover_mods,
+    ensure_proton_dll_override,
     import_mod_zip,
     inspect_game,
     saved_ingame_choices,
@@ -118,7 +120,10 @@ class Window(QMainWindow):
             proton_hint = QLineEdit('WINEDLLOVERRIDES="version=n,b" %command%')
             proton_hint.setReadOnly(True)
             proton_hint.setCursorPosition(0)
-            proton_hint.setToolTip("Set this in Steam -> Dirt Town -> Properties -> Launch Options on Linux/Steam Deck")
+            proton_hint.setToolTip(
+                "Configured automatically in Dirt Town's Proton prefix on Apply/Launch. "
+                "Only needed in Steam -> Dirt Town -> Properties -> Launch Options as a manual fallback."
+            )
             self.form.addRow("Proton option", proton_hint)
 
         status_row = QHBoxLayout()
@@ -231,8 +236,10 @@ class Window(QMainWindow):
                 kind_txt = f"Shader pack: mods/{mod.id}/ ({len(mod.shader_pack.patch_files)} shaders{atlas_txt})"
             else:
                 kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
+            builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
+            build_lbl = "Target builds" if len(mod.supported_builds) > 1 else "Target build"
             self.summary.setText(
-                f"{mod.summary}\n{kind_txt} · Target build {mod.steam_build_id}{req_txt}{conflict_txt}."
+                f"{mod.summary}\n{kind_txt} · {build_lbl} {builds_txt}{req_txt}{conflict_txt}."
             )
         else:
             self.summary.setText("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town plugins.")
@@ -318,7 +325,7 @@ class Window(QMainWindow):
             return
         try:
             st = inspect_game(Path(raw), self.kit_dir, self.loader_dir)
-            exe_txt = f"Stock build {steam.BUILD}" if st.exe_is_stock else "Different/modified exe"
+            exe_txt = f"Stock build {st.build_id}" if st.exe_is_stock else "Different/modified exe"
             if st.host_installed:
                 mods_txt = ", ".join(st.active_mods) if st.active_mods else "host only"
                 self.game_badge.setText(f"{exe_txt} · Host active ({mods_txt})")
@@ -365,7 +372,10 @@ class Window(QMainWindow):
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             self.append_log(f"Applied runtime host (version.dll) + mods [{names}] to {game}. Stock dirttown.exe untouched.")
             if sys.platform.startswith("linux"):
-                self.append_log('Linux/Proton reminder: set Steam Launch Option -> WINEDLLOVERRIDES="version=n,b" %command%')
+                if state.get("proton_override"):
+                    self.append_log("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
+                else:
+                    self.append_log('Proton prefix not found yet: launch Dirt Town once and re-apply, or set Steam Launch Option -> WINEDLLOVERRIDES="version=n,b" %command%')
             self.status.setText(f"Applied ({len(state['enabled_mods'])} mod(s) active). Launch via Steam.")
         except Exception as err:
             self.append_log(f"Apply failed: {err}")
@@ -397,6 +407,15 @@ class Window(QMainWindow):
 
     def on_launch(self) -> None:
         try:
+            raw = self.game_edit.text().strip()
+            if sys.platform.startswith("linux") and raw:
+                game = Path(raw).expanduser()
+                if (game / HOST_DLL_NAME).is_file():
+                    try:
+                        if ensure_proton_dll_override(game):
+                            self.append_log("Verified Proton DLL override (version=native,builtin) for Steam launch.")
+                    except (OSError, ValueError):
+                        pass
             steam.launch_via_steam()
             self.append_log(f"Requested Steam launch (steam://rungameid/{steam.APP_ID}).")
             self.status.setText("Launched Dirt Town via Steam.")

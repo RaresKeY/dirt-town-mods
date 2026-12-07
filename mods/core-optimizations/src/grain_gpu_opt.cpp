@@ -1,0 +1,596 @@
+/* Core GPU & Grain Pipeline Optimizations — Runtime Hooks
+ *
+ * Implements dt_core_opt::init_grain_gpu_opt() for Steam builds 27184849 & 27140130:
+ *   1. Per-command-buffer GPU timestamp scope coalescing (grain & ground).
+ *   2. Exact grain high-water tail-shrink + descending free-stack maintenance.
+ *   3. Scratch-pooled grain hull-plane deduplication with pre-reserved table.
+ *   4. Branchless AVX2 (with scalar fallback) 9,860-block ground flag packing.
+ */
+
+#include "core_opt_common.h"
+#include "grain_gpu_opt.h"
+
+namespace dt_core_opt {
+
+namespace {
+
+// Verified Steam builds 27184849 & 27140130 RVAs.
+struct GrainGpuProfile {
+    uint32_t call_grain_tick;
+    uint32_t grain_tick;
+    uint32_t call_ground_dispatch;
+    uint32_t ground_dispatch;
+    uint32_t gpu_ts_begin;
+    uint32_t gpu_ts_end;
+    uint32_t get_d3d12_cmd_list;
+    uint32_t call_submit_grain;
+    uint32_t call_submit_ground;
+    uint32_t submit_with_fence;
+    uint32_t ts_enabled_ptr;
+    uint32_t ts_in_scope;
+    uint32_t ts_disabled;
+    uint32_t ts_overflow;
+    uint32_t ts_cur_slot;
+    uint32_t ts_read_idx;
+    uint32_t ts_write_idx;
+    uint32_t ts_bucket_table;
+    uint32_t ts_queue_head;
+    uint32_t ts_queue_tail;
+    uint32_t ts_query_heap;
+    uint32_t call_wait_readback_a;
+    uint32_t call_wait_readback_b;
+    uint32_t wait_readback;
+    uint32_t call_grain_hull_dedup;
+    uint32_t grain_hull_dedup;
+    uint32_t operator_new;
+    uint32_t operator_delete_sized;
+    uint32_t ground_flag_pack_site;
+    uint32_t ground_flag_pack_continue;
+    uint8_t exp_gpu_ts_begin[12];
+};
+
+constexpr GrainGpuProfile kGrainGpu27184849 = {
+    0x1152FB8u, 0x1367CF0u, 0x11525EDu, 0xC55EB0u,
+    0x13586E0u, 0x13587F0u, 0x1528130u,
+    0x136B884u, 0xC581AFu, 0x1356270u,
+    0x27A0100u, 0x279E060u, 0x279E061u, 0x279E062u, 0x279E064u,
+    0x279E078u, 0x279E080u, 0x279E0A0u, 0x27A00B0u, 0x27A00D0u, 0x27A0118u,
+    0xE948E6u, 0xBC8742u, 0x1366CE0u,
+    0x136890Fu, 0x1364370u, 0x1B43C40u, 0x1B43BE0u,
+    0xC574C1u, 0xC57578u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0x14u, 0x7Au, 0x44u, 0x01u, 0x00u},
+};
+
+constexpr GrainGpuProfile kGrainGpu27140130 = {
+    0x10F4BEBu, 0x12F4CB0u, 0x10F420Au, 0xC0EF30u,
+    0x12E56E0u, 0x12E57F0u, 0x14B4DC0u,
+    0x12F879Au, 0xC1122Fu, 0x12E2FA0u,
+    0x27148E0u, 0x2712840u, 0x2712841u, 0x2712842u, 0x2712844u,
+    0x2712858u, 0x2712860u, 0x2712880u, 0x2714890u, 0x27148B0u, 0x27148F8u,
+    0xE3EB26u, 0xB82B8Au, 0x12F3CA0u,
+    0x12F58FAu, 0x12F1330u, 0x1ACC5C0u, 0x1ACC560u,
+    0xC10541u, 0xC105F8u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0xF4u, 0xF1u, 0x42u, 0x01u, 0x00u},
+};
+
+const GrainGpuProfile* g_gpu_prof = &kGrainGpu27184849;
+
+constexpr size_t kD3D12EndQueryVtblIndex = 0x1A8u / sizeof(void*);
+constexpr uint32_t kD3D12QueryTypeTimestamp = 2u;
+constexpr uint64_t kTsRingCapacity = 0x4000ull;
+constexpr uint32_t kTsSlotMask = 0x3FFFu;
+
+// GrainSystem struct offsets (verified identical on builds 27184849 & 27140130).
+constexpr size_t kGsInFlightFence = 0x228u;
+constexpr size_t kGsBytesDl = 0x238u;
+constexpr size_t kGsFreeStackBegin = 0x2F8u;
+constexpr size_t kGsFreeStackEnd = 0x300u;
+constexpr size_t kGsPendingBondedBegin = 0x328u;
+constexpr size_t kGsPendingBondedEnd = 0x330u;
+constexpr size_t kGsMemberMapBegin = 0x388u;
+constexpr size_t kGsMemberMapEnd = 0x390u;
+constexpr size_t kGsBondMapBegin = 0x448u;
+constexpr size_t kGsBondMapEnd = 0x450u;
+constexpr size_t kGsPendingRemBegin = 0x498u;
+constexpr size_t kGsPendingRemEnd = 0x4A0u;
+constexpr size_t kGsCpuGrainsBegin = 0x4C8u;
+constexpr size_t kGsCpuGrainsEnd = 0x4D0u;
+constexpr size_t kGsHighWaterMark = 0xC60u;
+constexpr size_t kGsMirrorEnabled = 0xC65u;
+
+constexpr size_t kGsHullsBegin = 0x4F8u;
+constexpr size_t kGsHullsEnd = 0x500u;
+constexpr size_t kGsHullMeshesBegin = 0x578u;
+constexpr size_t kGsHullMeshesEnd = 0x580u;
+constexpr size_t kGsHullPlanesVec = 0x590u;
+constexpr size_t kGsHullRefsVec = 0x5A8u;
+constexpr size_t kGsHullFullLogged = 0x5C0u;
+
+constexpr size_t kHullPlanesPreReserveBytes = kMaxHullPlanes * kHullPlaneBytes;
+constexpr size_t kHullRefsMinReserveCount = 256u;
+
+// Ground flag packing struct offsets (verified identical on builds 27184849 & 27140130).
+constexpr size_t kGroundBaseFlagsPtr = 0x790u;
+constexpr size_t kGroundFlagBPtr = 0x490u;
+constexpr size_t kGroundFlagCPtr = 0x4C0u;
+constexpr size_t kGroundFlagDPtr = 0x4F0u;
+
+// Expected stock bytes at ground_flag_pack_site (32 bytes: 4 pointer loads + lea r8, [r14+rdx]).
+constexpr uint8_t kExpectedGroundFlagPack[32] = {
+    0x49u, 0x8Bu, 0xBFu, 0x90u, 0x07u, 0x00u, 0x00u,
+    0x49u, 0x8Bu, 0xB7u, 0x90u, 0x04u, 0x00u, 0x00u,
+    0x4Du, 0x8Bu, 0x9Fu, 0xC0u, 0x04u, 0x00u, 0x00u,
+    0x4Du, 0x8Bu, 0xAFu, 0xF0u, 0x04u, 0x00u, 0x00u,
+    0x4Du, 0x8Du, 0x04u, 0x16u,
+};
+
+struct StdVecRaw {
+    uint8_t* begin;
+    uint8_t* end;
+    uint8_t* cap;
+};
+
+using GrainTickFn = void (DT_WIN_ABI*)(void* gs, float dt);
+using GroundDispatchFn = void (DT_WIN_ABI*)(void* ground, uint32_t step_soil);
+using SubmitWithFenceFn = void* (DT_WIN_ABI*)(void* gpu_ctx, void* cmd);
+using GpuTsEndFn = void (DT_WIN_ABI*)(void* cmd);
+using GetD3D12CmdListFn = void* (DT_WIN_ABI*)(void* cmd);
+using D3D12EndQueryFn = void (DT_WIN_ABI*)(void* cmd_list, void* heap, uint32_t query_type, uint32_t slot);
+using GrainWaitReadbackFn = void (DT_WIN_ABI*)(void* gs);
+using GrainHullDedupFn = void (DT_WIN_ABI*)(void* gs, int32_t base_plane_offset);
+using GameNewFn = void* (DT_WIN_ABI*)(size_t bytes);
+using GameDeleteSizedFn = void (DT_WIN_ABI*)(void* ptr, size_t bytes);
+
+GrainTickFn g_orig_grain_tick = nullptr;
+GroundDispatchFn g_orig_ground_dispatch = nullptr;
+SubmitWithFenceFn g_orig_submit_grain = nullptr;
+SubmitWithFenceFn g_orig_submit_ground = nullptr;
+GpuTsEndFn g_stock_gpu_ts_end = nullptr;
+GetD3D12CmdListFn g_get_d3d12_cmd_list = nullptr;
+
+GrainWaitReadbackFn g_orig_wait_readback_a = nullptr;
+GrainWaitReadbackFn g_orig_wait_readback_b = nullptr;
+
+GrainHullDedupFn g_orig_grain_hull_dedup = nullptr;
+GameNewFn g_game_new = nullptr;
+GameDeleteSizedFn g_game_delete_sized = nullptr;
+
+TsCoalesceState g_ts_state{};
+HullPlaneSpan g_hull_seen_scratch[kMaxHullPlanes]{};
+bool g_ground_pack_use_avx2 = false;
+
+// ============================================================================
+// 1. GPU Timestamp Scope Coalescing Hooks
+// ============================================================================
+
+void call_stock_gpu_ts_end(void* cmd) {
+    if (g_stock_gpu_ts_end)
+        g_stock_gpu_ts_end(cmd);
+}
+
+// Clean reimplementation of stock gpu_ts_begin so hook_jump at gpu_ts_begin
+// never relocates the RIP-relative prologue instruction.
+uint32_t call_stock_gpu_ts_begin(void* cmd, uint8_t bucket) {
+    const GrainGpuProfile& p = *g_gpu_prof;
+    if (*reinterpret_cast<const uint64_t*>(game_va(p.ts_enabled_ptr)) == 0ull)
+        return 0u;
+
+    auto* const in_scope = reinterpret_cast<uint8_t*>(game_va(p.ts_in_scope));
+    if (*in_scope != 0u)
+        return 0u;
+
+    auto* const overflow = reinterpret_cast<uint8_t*>(game_va(p.ts_overflow));
+    if (*overflow != 0u)
+        return 0u;
+
+    if (*reinterpret_cast<const uint8_t*>(game_va(p.ts_disabled)) != 0u)
+        return 0u;
+
+    const uintptr_t head = *reinterpret_cast<const uintptr_t*>(game_va(p.ts_queue_head));
+    const uintptr_t tail = *reinterpret_cast<const uintptr_t*>(game_va(p.ts_queue_tail));
+    const uint64_t base_idx =
+        (head != tail) ? *reinterpret_cast<const uint64_t*>(head + 8u)
+                       : *reinterpret_cast<const uint64_t*>(game_va(p.ts_read_idx));
+
+    auto* const write_idx_ptr = reinterpret_cast<uint64_t*>(game_va(p.ts_write_idx));
+    const uint64_t write_idx = *write_idx_ptr;
+    if ((write_idx + 2ull) - base_idx > kTsRingCapacity) {
+        *overflow = 1u;
+        return 0u;
+    }
+
+    void* const cmd_list = g_get_d3d12_cmd_list(cmd);
+    if (!cmd_list)
+        return 0u;
+
+    const uint32_t slot = static_cast<uint32_t>(write_idx) & kTsSlotMask;
+    *reinterpret_cast<uint32_t*>(game_va(p.ts_cur_slot)) = slot;
+    reinterpret_cast<uint8_t*>(game_va(p.ts_bucket_table))[slot >> 1u] = bucket;
+
+    void* const query_heap = *reinterpret_cast<void* const*>(game_va(p.ts_query_heap));
+    auto* const vtbl = *reinterpret_cast<void* const* const*>(cmd_list);
+    const auto end_query = reinterpret_cast<D3D12EndQueryFn>(vtbl[kD3D12EndQueryVtblIndex]);
+    end_query(cmd_list, query_heap, kD3D12QueryTypeTimestamp, slot);
+
+    *write_idx_ptr = write_idx + 2ull;
+    *in_scope = 1u;
+    return 1u;
+}
+
+uint32_t DT_WIN_ABI hook_gpu_ts_begin(void* cmd, uint8_t bucket) {
+    return ts_coalesce_begin(
+        g_ts_state,
+        cmd,
+        bucket,
+        call_stock_gpu_ts_begin,
+        call_stock_gpu_ts_end
+    );
+}
+
+void DT_WIN_ABI hook_grain_tick(void* gs, float dt) {
+    const TsScopeToken tok = ts_coalesce_enter(g_ts_state, kTsBucketGrain, call_stock_gpu_ts_end);
+    g_orig_grain_tick(gs, dt);
+    ts_coalesce_leave(g_ts_state, tok, call_stock_gpu_ts_end);
+}
+
+void DT_WIN_ABI hook_ground_dispatch(void* ground, uint32_t step_soil) {
+    const TsScopeToken tok = ts_coalesce_enter(g_ts_state, kTsBucketGround, call_stock_gpu_ts_end);
+    g_orig_ground_dispatch(ground, step_soil);
+    ts_coalesce_leave(g_ts_state, tok, call_stock_gpu_ts_end);
+}
+
+void* DT_WIN_ABI hook_submit_grain(void* gpu_ctx, void* cmd) {
+    ts_coalesce_on_submit(g_ts_state, cmd, call_stock_gpu_ts_end);
+    return g_orig_submit_grain(gpu_ctx, cmd);
+}
+
+void* DT_WIN_ABI hook_submit_ground(void* gpu_ctx, void* cmd) {
+    ts_coalesce_on_submit(g_ts_state, cmd, call_stock_gpu_ts_end);
+    return g_orig_submit_ground(gpu_ctx, cmd);
+}
+
+// ============================================================================
+// 2. Grain High-Water Tail-Shrink + Descending Free-Stack Hooks
+// ============================================================================
+
+void run_grain_wait_readback_with_shrink(void* gs, GrainWaitReadbackFn orig) {
+    auto* const base = static_cast<uint8_t*>(gs);
+    const bool had_in_flight =
+        (base != nullptr) && (*reinterpret_cast<const uint64_t*>(base + kGsInFlightFence) != 0ull);
+    orig(gs);
+    if (!had_in_flight)
+        return;
+    if (*reinterpret_cast<const uint64_t*>(base + kGsInFlightFence) != 0ull)
+        return;
+
+    auto* const free_begin = *reinterpret_cast<uint32_t**>(base + kGsFreeStackBegin);
+    auto* const free_end = *reinterpret_cast<uint32_t**>(base + kGsFreeStackEnd);
+    auto* const cpu_begin = *reinterpret_cast<uint8_t**>(base + kGsCpuGrainsBegin);
+    auto* const cpu_end = *reinterpret_cast<uint8_t**>(base + kGsCpuGrainsEnd);
+    const auto* const rem_begin = *reinterpret_cast<const GrainPendingRemoval* const*>(base + kGsPendingRemBegin);
+    const auto* const rem_end = *reinterpret_cast<const GrainPendingRemoval* const*>(base + kGsPendingRemEnd);
+    const uintptr_t bonded_begin = *reinterpret_cast<const uintptr_t*>(base + kGsPendingBondedBegin);
+    const uintptr_t bonded_end = *reinterpret_cast<const uintptr_t*>(base + kGsPendingBondedEnd);
+    const auto* const bond_begin = *reinterpret_cast<const uint32_t* const*>(base + kGsBondMapBegin);
+    const auto* const bond_end = *reinterpret_cast<const uint32_t* const*>(base + kGsBondMapEnd);
+    const auto* const member_begin = *reinterpret_cast<const uint32_t* const*>(base + kGsMemberMapBegin);
+    const auto* const member_end = *reinterpret_cast<const uint32_t* const*>(base + kGsMemberMapEnd);
+
+    GrainTailShrinkView view{};
+    view.free_stack = free_begin;
+    view.free_len = (free_begin && free_end >= free_begin)
+        ? static_cast<size_t>(free_end - free_begin)
+        : 0u;
+    view.hwm = *reinterpret_cast<const uint32_t*>(base + kGsHighWaterMark);
+    view.mirror_enabled = (*reinterpret_cast<const uint8_t*>(base + kGsMirrorEnabled) != 0u);
+    view.bytes_dl = *reinterpret_cast<const uint32_t*>(base + kGsBytesDl);
+    view.cpu_grains = cpu_begin;
+    view.cpu_grains_count = (cpu_begin && cpu_end >= cpu_begin)
+        ? static_cast<size_t>(cpu_end - cpu_begin) / kGrainRecordStride
+        : 0u;
+    view.pending_removals = rem_begin;
+    view.pending_removal_count = (rem_begin && rem_end >= rem_begin)
+        ? static_cast<size_t>(rem_end - rem_begin)
+        : 0u;
+    view.pending_bonded_empty = (bonded_begin == bonded_end);
+    view.bond_map = bond_begin;
+    view.bond_map_len = (bond_begin && bond_end >= bond_begin)
+        ? static_cast<size_t>(bond_end - bond_begin)
+        : 0u;
+    view.member_map = member_begin;
+    view.member_map_len = (member_begin && member_end >= member_begin)
+        ? static_cast<size_t>(member_end - member_begin)
+        : 0u;
+
+    const GrainTailShrinkResult res = grain_maintain_and_tail_shrink(view);
+    if (res.new_hwm < res.old_hwm) {
+        *reinterpret_cast<uint32_t*>(base + kGsHighWaterMark) = res.new_hwm;
+        if (cpu_begin && view.cpu_grains_count > res.new_hwm) {
+            *reinterpret_cast<uint8_t**>(base + kGsCpuGrainsEnd) =
+                cpu_begin + static_cast<size_t>(res.new_hwm) * kGrainRecordStride;
+        }
+    }
+}
+
+void DT_WIN_ABI hook_grain_wait_readback_a(void* gs) {
+    run_grain_wait_readback_with_shrink(gs, g_orig_wait_readback_a);
+}
+
+void DT_WIN_ABI hook_grain_wait_readback_b(void* gs) {
+    run_grain_wait_readback_with_shrink(gs, g_orig_wait_readback_b);
+}
+
+// ============================================================================
+// 3. Scratch-Pooled Grain Hull-Plane Deduplication Hook
+// ============================================================================
+
+bool reserve_vector_discard(StdVecRaw& vec, size_t min_bytes) {
+    const size_t cur_cap = (vec.begin && vec.cap >= vec.begin)
+        ? static_cast<size_t>(vec.cap - vec.begin)
+        : 0u;
+    if (cur_cap >= min_bytes) {
+        vec.end = vec.begin;
+        return true;
+    }
+    auto* const fresh = static_cast<uint8_t*>(g_game_new(min_bytes));
+    if (!fresh)
+        return false;
+    uint8_t* const old_begin = vec.begin;
+    vec.begin = fresh;
+    vec.end = fresh;
+    vec.cap = fresh + min_bytes;
+    if (old_begin)
+        g_game_delete_sized(old_begin, cur_cap);
+    return true;
+}
+
+void DT_WIN_ABI hook_grain_hull_dedup(void* gs, int32_t base_plane_offset) {
+    auto* const base = static_cast<uint8_t*>(gs);
+    auto& planes_vec = *reinterpret_cast<StdVecRaw*>(base + kGsHullPlanesVec);
+    auto& refs_vec = *reinterpret_cast<StdVecRaw*>(base + kGsHullRefsVec);
+
+    const auto* const hulls_begin = *reinterpret_cast<const uint8_t* const*>(base + kGsHullsBegin);
+    const auto* const hulls_end = *reinterpret_cast<const uint8_t* const*>(base + kGsHullsEnd);
+    const size_t hull_bytes = (hulls_begin && hulls_end >= hulls_begin)
+        ? static_cast<size_t>(hulls_end - hulls_begin)
+        : 0u;
+    const size_t hull_count = hull_bytes / kGrainHullStride;
+
+    const auto* const meshes_begin = *reinterpret_cast<const uint8_t* const*>(base + kGsHullMeshesBegin);
+    const auto* const meshes_end = *reinterpret_cast<const uint8_t* const*>(base + kGsHullMeshesEnd);
+    const size_t mesh_count = (meshes_begin && meshes_end >= meshes_begin)
+        ? (static_cast<size_t>(meshes_end - meshes_begin) >> 4u)
+        : 0u;
+
+    // Pre-reserve plane table to its 4096-plane ceiling once so neither path ever
+    // performs intermediate growth reallocations.
+    if (!reserve_vector_discard(planes_vec, kHullPlanesPreReserveBytes)) {
+        g_orig_grain_hull_dedup(gs, base_plane_offset);
+        return;
+    }
+
+    if (mesh_count > kMaxHullPlanes) {
+        g_orig_grain_hull_dedup(gs, base_plane_offset);
+        return;
+    }
+
+    const size_t ref_bytes = hull_count * sizeof(HullPlaneSpan);
+    if (hull_count > 0u) {
+        const size_t reserve_count =
+            (hull_count > kHullRefsMinReserveCount) ? hull_count : kHullRefsMinReserveCount;
+        if (!reserve_vector_discard(refs_vec, reserve_count * sizeof(HullPlaneSpan))) {
+            g_orig_grain_hull_dedup(gs, base_plane_offset);
+            return;
+        }
+        refs_vec.end = refs_vec.begin + ref_bytes;
+    } else {
+        refs_vec.end = refs_vec.begin;
+        return;
+    }
+
+    auto* const refs_ptr = reinterpret_cast<HullPlaneSpan*>(refs_vec.begin);
+    const HullDedupResult res = grain_dedup_hull_planes_into(
+        hulls_begin,
+        hull_count,
+        mesh_count,
+        base_plane_offset,
+        g_hull_seen_scratch,
+        planes_vec.begin,
+        refs_ptr,
+        [meshes_begin](size_t mesh_idx) -> HullMeshPlaneView {
+            const auto* const pv =
+                *reinterpret_cast<const StdVecRaw* const*>(meshes_begin + mesh_idx * 16u);
+            if (!pv)
+                return {nullptr, nullptr};
+            return {pv->begin, pv->end};
+        }
+    );
+
+    if (res.overflowed && *reinterpret_cast<const uint8_t*>(base + kGsHullFullLogged) == 0u) {
+        // Delegate on first-ever table overflow so stock emits its one-time diagnostic.
+        g_orig_grain_hull_dedup(gs, base_plane_offset);
+        return;
+    }
+
+    planes_vec.end = planes_vec.begin + res.plane_count * kHullPlaneBytes;
+}
+
+} // namespace
+
+// ============================================================================
+// 4. Branchless AVX2 / Scalar Ground Flag Packing Trampoline
+// ============================================================================
+
+extern "C" __attribute__((used)) void* dt_ground_flag_pack_continue = nullptr;
+
+extern "C" __attribute__((used)) void DT_WIN_ABI dt_ground_flag_pack_dispatch(
+    const void* ground,
+    uint8_t* dst,
+    uint32_t count
+) {
+    if (!ground || !dst || count == 0u)
+        return;
+    const auto* const g = static_cast<const uint8_t*>(ground);
+    const auto* const src_base = *reinterpret_cast<const uint8_t* const*>(g + kGroundBaseFlagsPtr);
+    const auto* const flag_b = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagBPtr);
+    const auto* const flag_c = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagCPtr);
+    const auto* const flag_d = *reinterpret_cast<const uint8_t* const*>(g + kGroundFlagDPtr);
+    if (g_ground_pack_use_avx2) {
+        pack_ground_flags_avx2(dst, src_base, flag_b, flag_c, flag_d, static_cast<size_t>(count));
+    } else {
+        pack_ground_flags_scalar(dst, src_base, flag_b, flag_c, flag_d, static_cast<size_t>(count));
+    }
+}
+
+// Entered via hook_jump at kRvaGroundFlagPackSite (0xC10541):
+//   rsp is 16-byte aligned (matching adjacent Win64 call sites in caller).
+//   Live inputs: r15 = ground*, r14 = staging_base, rdx = zero-extended dst_offset, r9d = count.
+//   Win64 callee preserves rbx/rbp/rdi/rsi/r12-r15 and xmm6-xmm15; 0xC105F8 immediately calls memcpy.
+extern "C" __attribute__((naked)) void dt_ground_flag_pack_trampoline() {
+    __asm__ __volatile__(
+        "subq $0x20, %rsp\n\t"
+        "movq %r15, %rcx\n\t"
+        "leaq (%r14, %rdx, 1), %rdx\n\t"
+        "movl %r9d, %r8d\n\t"
+        "call dt_ground_flag_pack_dispatch\n\t"
+        "addq $0x20, %rsp\n\t"
+        "jmpq *dt_ground_flag_pack_continue(%rip)\n\t"
+    );
+}
+
+// ============================================================================
+// Module Initialization Entry Point
+// ============================================================================
+
+uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
+    if (!api || !api->hook_call || !api->hook_jump)
+        return DT_MOD_ERR_INVALID_ARG;
+
+    g_gpu_prof = g_core_ctx.is_27184849 ? &kGrainGpu27184849 : &kGrainGpu27140130;
+    const GrainGpuProfile& p = *g_gpu_prof;
+
+    g_stock_gpu_ts_end = reinterpret_cast<GpuTsEndFn>(game_va(p.gpu_ts_end));
+    g_get_d3d12_cmd_list = reinterpret_cast<GetD3D12CmdListFn>(game_va(p.get_d3d12_cmd_list));
+    g_game_new = reinterpret_cast<GameNewFn>(game_va(p.operator_new));
+    g_game_delete_sized = reinterpret_cast<GameDeleteSizedFn>(game_va(p.operator_delete_sized));
+    g_ground_pack_use_avx2 = cpu.has_avx2;
+    dt_ground_flag_pack_continue = reinterpret_cast<void*>(game_va(p.ground_flag_pack_continue));
+
+    uint32_t rc = DT_MOD_OK;
+
+    // 1. Per-command-buffer GPU timestamp scope coalescing.
+    rc = api->hook_call(
+        p.call_submit_grain,
+        p.submit_with_fence,
+        reinterpret_cast<void*>(&hook_submit_grain),
+        reinterpret_cast<void**>(&g_orig_submit_grain)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook grain submit_with_fence.");
+        return rc;
+    }
+
+    rc = api->hook_call(
+        p.call_submit_ground,
+        p.submit_with_fence,
+        reinterpret_cast<void*>(&hook_submit_ground),
+        reinterpret_cast<void**>(&g_orig_submit_ground)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook ground submit_with_fence.");
+        return rc;
+    }
+
+    rc = api->hook_call(
+        p.call_grain_tick,
+        p.grain_tick,
+        reinterpret_cast<void*>(&hook_grain_tick),
+        reinterpret_cast<void**>(&g_orig_grain_tick)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook grain_tick.");
+        return rc;
+    }
+
+    rc = api->hook_call(
+        p.call_ground_dispatch,
+        p.ground_dispatch,
+        reinterpret_cast<void*>(&hook_ground_dispatch),
+        reinterpret_cast<void**>(&g_orig_ground_dispatch)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook ground_dispatch.");
+        return rc;
+    }
+
+    rc = api->hook_jump(
+        p.gpu_ts_begin,
+        p.exp_gpu_ts_begin,
+        sizeof(p.exp_gpu_ts_begin),
+        reinterpret_cast<void*>(&hook_gpu_ts_begin),
+        nullptr
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook gpu_ts_begin.");
+        return rc;
+    }
+
+    // 2. Grain high-water tail-shrink + descending free-stack maintenance.
+    rc = api->hook_call(
+        p.call_wait_readback_a,
+        p.wait_readback,
+        reinterpret_cast<void*>(&hook_grain_wait_readback_a),
+        reinterpret_cast<void**>(&g_orig_wait_readback_a)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook grain_wait_readback site A.");
+        return rc;
+    }
+
+    rc = api->hook_call(
+        p.call_wait_readback_b,
+        p.wait_readback,
+        reinterpret_cast<void*>(&hook_grain_wait_readback_b),
+        reinterpret_cast<void**>(&g_orig_wait_readback_b)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook grain_wait_readback site B.");
+        return rc;
+    }
+
+    // 3. Scratch-pooled grain hull-plane deduplication.
+    rc = api->hook_call(
+        p.call_grain_hull_dedup,
+        p.grain_hull_dedup,
+        reinterpret_cast<void*>(&hook_grain_hull_dedup),
+        reinterpret_cast<void**>(&g_orig_grain_hull_dedup)
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook grain hull-plane dedup.");
+        return rc;
+    }
+
+    // 4. Branchless AVX2 / scalar ground flag packing.
+    rc = api->hook_jump(
+        p.ground_flag_pack_site,
+        kExpectedGroundFlagPack,
+        sizeof(kExpectedGroundFlagPack),
+        reinterpret_cast<void*>(&dt_ground_flag_pack_trampoline),
+        nullptr
+    );
+    if (rc != DT_MOD_OK) {
+        core_warn("grain_gpu_opt: failed to hook ground flag pack loop.");
+        return rc;
+    }
+
+    if (g_core_ctx.verbose) {
+        core_log(
+            g_ground_pack_use_avx2
+                ? "grain_gpu_opt: installed 9 hooks (ts coalesce, grain tail-shrink, hull scratch dedup, AVX2 ground flag pack)."
+                : "grain_gpu_opt: installed 9 hooks (ts coalesce, grain tail-shrink, hull scratch dedup, scalar ground flag pack)."
+        );
+    }
+    return DT_MOD_OK;
+}
+
+} // namespace dt_core_opt

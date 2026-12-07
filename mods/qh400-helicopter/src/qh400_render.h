@@ -190,15 +190,19 @@ struct PartVS {
 static_assert(sizeof(PartVS) == 192);
 
 struct LightPS {
-    float sun_dir_int[4];
-    float sun_color[4];
-    float amb_sky[4];
-    float amb_ground[4];
-    float sky_horizon[4];
-    float sky_zenith[4];
+    float sun_dir_int[4];  // View::light_0  (+0x120)
+    float band_param[4];   // View::band_0   (+0x130)
+    float sun_color[4];    // View::sun_0    (+0x170) + night
+    float amb_sky[4];      // View::ambSky_0 (+0x220)
+    float amb_ground[4];   // View::ambGround_0 (+0x230) + fog density (ground_0.x)
+    float sky_horizon[4];  // View::skyLow_0 (+0x150) + fxMode
+    float sky_zenith[4];   // View::skyHigh_0(+0x160) + rotorPhase
+    float mach_param[4];   // View::mach_0   (+0x280) xy + emissiveScale z + alphaScale w
+    float warm_tint[4];    // View::warm_0   (+0x290) rgb + outlineNormalScale w
+    float air_tint[4];     // View::air_0    (+0x210) rgb + cabFillBoost w
     float dome_light_pos[4];
 };
-static_assert(sizeof(LightPS) == 112);
+static_assert(sizeof(LightPS) == 176);
 
 // SDL3 GPU function pointers resolved from dirttown.exe thunks
 struct SdlGpuApi {
@@ -284,6 +288,7 @@ struct HeliRenderer {
 
     void* device = nullptr;
     uint32_t depth_format = 0;
+    uint32_t renderer_tail_delta = 0x48u; // 0x48 on build 27184849, 0x0 on build 27140130
     void* vb = nullptr;
     void* ib = nullptr;
     void* pipe_opaque = nullptr;
@@ -340,28 +345,29 @@ struct HeliRenderer {
         return true;
     }
 
-    void draw_frame(void* renderer, void* cmd, const void* view_ptr, const qh::HeliState& heli) {
+    void draw_frame(void* renderer, void* cmd, const void* view_ptr, const qh::HeliState& heli, bool hover_highlight = false) {
         if (!heli.spawned || !mesh.loaded || !renderer || !cmd || !view_ptr) return;
 
         const auto* r = static_cast<const uint8_t*>(renderer);
-        const auto* owner = *reinterpret_cast<const uint8_t* const*>(r + 0xb28);
+        const size_t rd = renderer_tail_delta;
+        const auto* owner = *reinterpret_cast<const uint8_t* const*>(r + 0xb28 + rd);
         if (!owner) return;
         void* dev = *reinterpret_cast<void* const*>(owner + 0x00);
         uint32_t shader_fmt = *reinterpret_cast<const uint32_t*>(owner + 0x30);
         if (!dev || (shader_fmt & kFormatDxil) == 0u) return;
 
-        void* depth_tex = *reinterpret_cast<void* const*>(r + 0xb30);
-        void* scene_tex = *reinterpret_cast<void* const*>(r + 0xb38);
-        void* nrm_tex = *reinterpret_cast<void* const*>(r + 0xb40);
+        void* depth_tex = *reinterpret_cast<void* const*>(r + 0xb30 + rd);
+        void* scene_tex = *reinterpret_cast<void* const*>(r + 0xb38 + rd);
+        void* nrm_tex = *reinterpret_cast<void* const*>(r + 0xb40 + rd);
         uint32_t width = *reinterpret_cast<const uint32_t*>(r + 0x140);
         uint32_t height = *reinterpret_cast<const uint32_t*>(r + 0x144);
-        uint32_t cur_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb0);
+        uint32_t cur_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb0 + rd);
         if (cur_depth_fmt == 0u) cur_depth_fmt = kTexD32F;
         if (!depth_tex || !scene_tex || !nrm_tex || width == 0u || height == 0u) return;
 
         if (!ensure_ready(dev, cmd, cur_depth_fmt)) return;
 
-        // Read Dirt Town's live camera-relative view matrices and atmosphere lighting
+        // Read Dirt Town's live View_0 camera matrices & stylized vehicle shading uniforms!
         const auto* v = static_cast<const uint8_t*>(view_ptr);
         qh::Mat4 view_proj{};
         qh::Mat4 view_mat{};
@@ -371,11 +377,16 @@ struct HeliRenderer {
         }
         const float* cam_world = reinterpret_cast<const float*>(v + 0x100);
         const float* sun_dir = reinterpret_cast<const float*>(v + 0x120);
+        const float* band_0 = reinterpret_cast<const float*>(v + 0x130);
+        const float* ground_0 = reinterpret_cast<const float*>(v + 0x140);
         const float* sky_low = reinterpret_cast<const float*>(v + 0x150);
         const float* sky_high = reinterpret_cast<const float*>(v + 0x160);
         const float* sun_col = reinterpret_cast<const float*>(v + 0x170);
+        const float* air_0 = reinterpret_cast<const float*>(v + 0x210);
         const float* amb_sky = reinterpret_cast<const float*>(v + 0x220);
         const float* amb_gnd = reinterpret_cast<const float*>(v + 0x230);
+        const float* mach_0 = reinterpret_cast<const float*>(v + 0x280);
+        const float* warm_0 = reinterpret_cast<const float*>(v + 0x290);
         float night = *reinterpret_cast<const float*>(v + 0x52c);
 
         // Distance cull beyond 1600m to stay fast
@@ -386,13 +397,30 @@ struct HeliRenderer {
         };
         if (qh::dot(heli_rel, heli_rel) > 1600.0f * 1600.0f) return;
 
-        // Solve all 30 articulated part transforms in helicopter-local space (stored in .bss scratch)
+        // Solve all articulated part transforms in helicopter-local space (stored in .bss scratch)
         heli.compute_part_matrices(mesh.parts, mesh.part_count, scratch_part_rot, scratch_part_pos);
 
         // Precompute camera-relative world model + MVP for each part
         for (uint32_t i = 0; i < mesh.part_count; ++i) {
-            qh::Mat3 wr = heli.basis.mul(scratch_part_rot[i]);
-            qh::Vec3 wp = heli_rel + heli.basis.mul(scratch_part_pos[i]);
+            qh::Mat3 wr{};
+            qh::Vec3 wp{};
+            if (i == qh_mesh::PART_GROUND_SHADOW) {
+                // Keep ground contact shadow flat on the terrain surface directly under the helicopter!
+                float scale = 1.0f + qh::clampf(heli.altitude_agl * 0.045f, 0.0f, 0.65f);
+                qh::Mat3 yr = qh::Mat3::rot_y(heli.heading_rad);
+                wr.c0 = yr.c0 * scale;
+                wr.c1 = yr.c1;
+                wr.c2 = yr.c2 * scale;
+                double ground_y = heli.pos.y - static_cast<double>(qh::maxf(0.0f, heli.altitude_agl));
+                wp = {
+                    static_cast<float>(heli.pos.x - static_cast<double>(cam_world[0])),
+                    static_cast<float>(ground_y + 0.048 - static_cast<double>(cam_world[1])),
+                    static_cast<float>(heli.pos.z - static_cast<double>(cam_world[2])),
+                };
+            } else {
+                wr = heli.basis.mul(scratch_part_rot[i]);
+                wp = heli_rel + heli.basis.mul(scratch_part_pos[i]);
+            }
             qh::Mat4 model = qh::Mat4::from_rt(wr, wp);
             qh::Mat4 mvp = qh::Mat4::mul(view_proj.m, model.m);
             for (int k = 0; k < 16; ++k) {
@@ -402,7 +430,7 @@ struct HeliRenderer {
             }
         }
 
-        // Base lighting cbuffer synced to Dirt Town's live time-of-day sky & sun
+        // Base lighting cbuffer synced to Dirt Town's live View_0 vehicle shading parameters
         LightPS base_light{};
         qh::Vec3 ldir{sun_dir[0], sun_dir[1], sun_dir[2]};
         if (qh::length(ldir) < 0.05f) ldir = qh::normalize({0.45f, 0.82f, 0.35f});
@@ -411,28 +439,53 @@ struct HeliRenderer {
         base_light.sun_dir_int[1] = ldir.y;
         base_light.sun_dir_int[2] = ldir.z;
         base_light.sun_dir_int[3] = qh::clampf(sun_dir[3], 0.12f, 3.0f);
+
+        base_light.band_param[0] = band_0[0];
+        base_light.band_param[1] = band_0[1];
+        base_light.band_param[2] = band_0[2];
+        base_light.band_param[3] = band_0[3];
+
         base_light.sun_color[0] = sun_col[0];
         base_light.sun_color[1] = sun_col[1];
         base_light.sun_color[2] = sun_col[2];
         base_light.sun_color[3] = qh::clampf(night, 0.0f, 1.0f);
+
         base_light.amb_sky[0] = amb_sky[0];
         base_light.amb_sky[1] = amb_sky[1];
         base_light.amb_sky[2] = amb_sky[2];
-        base_light.amb_sky[3] = 0.0f; // emissiveScale per draw
+        base_light.amb_sky[3] = amb_sky[3];
+
         base_light.amb_ground[0] = amb_gnd[0];
         base_light.amb_ground[1] = amb_gnd[1];
         base_light.amb_ground[2] = amb_gnd[2];
-        base_light.amb_ground[3] = 1.0f; // alphaScale per draw
+        base_light.amb_ground[3] = qh::clampf(ground_0[0], 0.0f, 0.02f); // fog density
+
         base_light.sky_horizon[0] = sky_low[0];
         base_light.sky_horizon[1] = sky_low[1];
         base_light.sky_horizon[2] = sky_low[2];
-        base_light.sky_horizon[3] = 0.0f; // fxMode
+        base_light.sky_horizon[3] = 0.0f; // fxMode per draw
+
         base_light.sky_zenith[0] = sky_high[0];
         base_light.sky_zenith[1] = sky_high[1];
         base_light.sky_zenith[2] = sky_high[2];
-        base_light.sky_zenith[3] = 0.0f; // rotorPhase
+        base_light.sky_zenith[3] = 0.0f; // rotorPhase per draw
 
-        qh::Vec3 dome_local{0.0f, 2.02f, -0.32f};
+        base_light.mach_param[0] = mach_0[0];
+        base_light.mach_param[1] = mach_0[1];
+        base_light.mach_param[2] = 0.0f; // emissiveScale per draw
+        base_light.mach_param[3] = 1.0f; // alphaScale per draw
+
+        base_light.warm_tint[0] = warm_0[0];
+        base_light.warm_tint[1] = warm_0[1];
+        base_light.warm_tint[2] = warm_0[2];
+        base_light.warm_tint[3] = hover_highlight ? 1.5f : 1.0f; // 1.5 triggers native white vehicle hover outline!
+
+        base_light.air_tint[0] = air_0[0];
+        base_light.air_tint[1] = air_0[1];
+        base_light.air_tint[2] = air_0[2];
+        base_light.air_tint[3] = (heli.occupied && heli.cab_camera) ? 1.0f : 0.45f; // cab interior readability boost
+
+        qh::Vec3 dome_local{0.0f, 2.02f, -0.42f};
         if (mesh.part_count > qh_mesh::PART_LAMP_DOME_LIGHT) {
             dome_local = scratch_part_pos[qh_mesh::PART_LAMP_DOME_LIGHT];
         }
@@ -440,8 +493,8 @@ struct HeliRenderer {
         base_light.dome_light_pos[0] = dome_rel.x;
         base_light.dome_light_pos[1] = dome_rel.y;
         base_light.dome_light_pos[2] = dome_rel.z;
-        float cab_boost = (heli.occupied && heli.cab_camera) ? 1.15f : 0.0f;
-        base_light.dome_light_pos[3] = qh::maxf(heli.dome_level * qh::lerpf(0.65f, 1.45f, qh::clampf(night, 0.0f, 1.0f)), cab_boost);
+        float cab_boost = (heli.occupied && heli.cab_camera) ? 0.85f : 0.0f;
+        base_light.dome_light_pos[3] = qh::maxf(heli.dome_level * qh::lerpf(0.45f, 1.25f, qh::clampf(night, 0.0f, 1.0f)), cab_boost);
 
         const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         const Rect scissor{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
@@ -480,7 +533,7 @@ struct HeliRenderer {
 
                     LightPS lp = base_light;
                     if (ch.bucket == qh_mesh::BUCKET_LAMP) {
-                        lp.amb_sky[3] = lamp_emissive_scale(ch.part_id, heli);
+                        lp.mach_param[2] = lamp_emissive_scale(ch.part_id, heli);
                     }
                     gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
                     gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
@@ -523,11 +576,12 @@ struct HeliRenderer {
                     LightPS lp = base_light;
                     if (ch.bucket == qh_mesh::BUCKET_GLASS) {
                         lp.sky_horizon[3] = 0.0f;
-                        lp.amb_ground[3] = (heli.occupied && heli.cab_camera) ? 0.36f : 0.95f;
+                        lp.mach_param[3] = (heli.occupied && heli.cab_camera) ? 0.14f : 0.96f;
                     } else if (ch.bucket == qh_mesh::BUCKET_ROTOR_BLUR) {
                         if (blur_alpha < 0.02f) continue;
                         lp.sky_horizon[3] = 1.0f;
-                        lp.amb_ground[3] = blur_alpha * 0.92f;
+                        float cab_disc_scale = (heli.occupied && heli.cab_camera) ? 0.42f : 1.0f;
+                        lp.mach_param[3] = blur_alpha * 0.86f * cab_disc_scale;
                         lp.sky_zenith[3] = (ch.part_id == qh_mesh::PART_SWEPT_MAIN_DISC)
                                                ? heli.main_rotor_phase
                                                : heli.tail_rotor_phase;
@@ -535,21 +589,28 @@ struct HeliRenderer {
                         lp.sky_horizon[3] = 2.0f;
                         if (ch.part_id == qh_mesh::PART_BEAM_CONE_L || ch.part_id == qh_mesh::PART_BEAM_CONE_R) {
                             if (!heli.landing_lights) continue;
-                            lp.amb_ground[3] = qh::lerpf(0.28f, 0.78f, n_fac);
-                            lp.amb_sky[3] = qh::lerpf(1.45f, 3.20f, n_fac);
+                            lp.mach_param[3] = qh::lerpf(0.28f, 0.78f, n_fac);
+                            lp.mach_param[2] = qh::lerpf(1.45f, 3.20f, n_fac);
                         } else if (ch.part_id == qh_mesh::PART_HALO_TOP_BEACON) {
                             float p = heli.beacon_pulse();
                             if (p < 0.04f) continue;
-                            lp.amb_ground[3] = p * qh::lerpf(0.45f, 0.92f, n_fac);
-                            lp.amb_sky[3] = 2.6f;
+                            lp.mach_param[3] = p * qh::lerpf(0.45f, 0.92f, n_fac);
+                            lp.mach_param[2] = 2.4f;
                         } else if (ch.part_id == qh_mesh::PART_HALO_BELLY_STROBE) {
                             float p = heli.strobe_flash();
                             if (p < 0.04f) continue;
-                            lp.amb_ground[3] = p * qh::lerpf(0.55f, 1.0f, n_fac);
-                            lp.amb_sky[3] = 3.8f;
+                            lp.mach_param[3] = p * qh::lerpf(0.55f, 1.0f, n_fac);
+                            lp.mach_param[2] = 3.2f;
                         } else {
                             continue;
                         }
+                    } else if (ch.bucket == qh_mesh::BUCKET_SHADOW) {
+                        float sh_fade = 1.0f - qh::smoothstep(1.0f, 18.0f, heli.altitude_agl);
+                        if (sh_fade < 0.02f) continue;
+                        lp.sky_horizon[3] = 3.0f;
+                        lp.mach_param[3] = sh_fade * qh::lerpf(1.0f, 0.35f, n_fac);
+                    } else {
+                        continue;
                     }
 
                     gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
@@ -578,6 +639,14 @@ private:
                 return heli.strobe_flash() * 3.0f;
             case qh_mesh::PART_LAMP_DOME_LIGHT:
                 return heli.dome_level * 1.15f;
+            case qh_mesh::PART_DASH_LAMP_ENG:
+                return heli.turbine_running ? (heli.rotor_nr >= 0.88f ? 1.4f : 0.65f) : 0.0f;
+            case qh_mesh::PART_DASH_LAMP_WARN:
+                return (heli.low_rpm_warning || heli.crashed) ? (0.4f + 1.4f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 12.0f))) : 0.0f;
+            case qh_mesh::PART_DASH_LAMP_HOVER:
+                return heli.hover_trim_active ? 1.35f : 0.0f;
+            case qh_mesh::PART_DASH_LAMP_LIGHTS:
+                return heli.landing_lights ? 1.25f : 0.0f;
             default:
                 return 0.0f;
         }

@@ -84,13 +84,16 @@ GAME_ABI void dt_check_motion(void* device, void* command, void* surface,
 GAME_ABI void dt_probe_ngx(void*, void*, void*, void*, void*, const float*);
 #endif
 
+extern "C" uint32_t dt_off_renderer_tail;
+
 GAME_ABI void dt_emit_motion(void* renderer, void* command, void* view) {
     const auto* render = static_cast<const unsigned char*>(renderer);
     auto& motion = dt_motion_state;
     const auto& frame = dt_view_history;
-    const auto* owner = *reinterpret_cast<const unsigned char* const*>(render + 0xb28);
-    void* depth = *reinterpret_cast<void* const*>(render + 0xb30);
-    void* sampler = *reinterpret_cast<void* const*>(render + 0xb88);
+    const size_t rd = dt_off_renderer_tail;
+    const auto* owner = *reinterpret_cast<const unsigned char* const*>(render + 0xb28 + rd);
+    void* depth = *reinterpret_cast<void* const*>(render + 0xb30 + rd);
+    void* sampler = *reinterpret_cast<void* const*>(render + 0xb88 + rd);
     motion.last_command = nullptr;
 
 #if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)

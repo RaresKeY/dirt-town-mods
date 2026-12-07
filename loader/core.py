@@ -22,6 +22,7 @@ import steam
 import dxilpatch
 from verify import (
     BUILD_ID,
+    KNOWN_STOCK_BUILDS,
     STOCK_EXE_SHA256,
     read_verified_provider,
     sha256_bytes,
@@ -39,7 +40,12 @@ INGAME_CONTROL_ID = "ingame-control"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 LOG_FILENAME = "dt_mod_loader.log"
+PROTON_DLL_OVERRIDES_RE = re.compile(r"^\[Software\\\\Wine\\\\DllOverrides\](?:\s+\d+)?\s*$", re.IGNORECASE)
+PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNORECASE)
+PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
+PROTON_VERSION_OVERRIDE_LINE = f'"version"="{PROTON_VERSION_OVERRIDE_VALUE}"'
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+PATCH_STEM_PATTERN = re.compile(r"^([a-z0-9][a-z0-9_-]{0,47})(?:\.([0-9]{5,12}))?$")
 MAX_IMPORT_BYTES = 512 * 1024 * 1024
 MAX_IMPORT_FILES = 256
 HOST_ABI_VERSION = 1
@@ -89,10 +95,18 @@ class ModPackage:
     recommended: tuple[str, ...] = ()
     assets: tuple[str, ...] = ()
     shader_pack: ShaderPackSpec | None = None
+    supported_exe_sha256: tuple[str, ...] = ()
+    supported_builds: tuple[str, ...] = ()
+    allow_unknown_build: bool = False
 
     @property
     def is_shader_pack(self) -> bool:
         return self.shader_pack is not None
+
+    def supports_exe(self, exe_sha: str) -> bool:
+        if self.allow_unknown_build:
+            return True
+        return exe_sha == self.stock_exe_sha256 or exe_sha in self.supported_exe_sha256
 
 
 @dataclass(frozen=True)
@@ -105,6 +119,7 @@ class GameStatus:
     active_mods: tuple[str, ...]
     has_log: bool
     missing_stock_files: tuple[str, ...]
+    build_id: str = "unknown"
 
 
 def default_data_dir() -> Path:
@@ -140,8 +155,21 @@ def read_checksums(receipt: Path) -> dict[str, str]:
     return entries
 
 
-def load_stock_manifest(loader_dir: Path) -> dict[str, str]:
-    manifest = loader_dir / STOCK_MANIFEST
+def detect_stock_build(exe_sha: str, loader_dir: Path | None = None) -> tuple[str | None, str | None]:
+    """Identify a known stock Dirt Town executable digest and its depot manifest filename."""
+    if exe_sha == STOCK_EXE_SHA256:
+        return BUILD_ID, STOCK_MANIFEST
+    known = KNOWN_STOCK_BUILDS.get(exe_sha)
+    if known is not None:
+        bid, manifest_name = known
+        if loader_dir is None or (loader_dir / manifest_name).is_file():
+            return bid, manifest_name
+        return bid, None
+    return None, None
+
+
+def load_stock_manifest(loader_dir: Path, manifest_name: str = STOCK_MANIFEST) -> dict[str, str]:
+    manifest = loader_dir / manifest_name
     if not manifest.is_file():
         raise ValueError(f"Missing stock file checksum manifest: {manifest}")
     return read_checksums(manifest)
@@ -193,6 +221,111 @@ def _safe_relpath(name: str) -> PurePosixPath:
             or any(ch in name for ch in ("\\", ":"))):
         raise ValueError(f"Unsafe relative path: {name}")
     return rel
+
+
+def find_proton_user_reg(game_dir: Path, *, search_steam_roots: bool = True) -> Path | None:
+    """Locate Dirt Town's Proton prefix user.reg for a Steam installation, if present."""
+    resolved = game_dir.expanduser().resolve()
+    if resolved.parent.name != "common" or resolved.parent.parent.name != "steamapps":
+        return None
+    sibling = resolved.parent.parent / "compatdata" / steam.APP_ID / "pfx" / "user.reg"
+    if sibling.is_file() and not sibling.is_symlink():
+        return sibling
+    if search_steam_roots and resolved in steam.discover():
+        for root in steam.steam_roots():
+            cand = root / "steamapps" / "compatdata" / steam.APP_ID / "pfx" / "user.reg"
+            if cand.is_file() and not cand.is_symlink():
+                return cand.resolve()
+    return None
+
+
+def _update_wine_user_reg_text(text: str, enabled: bool) -> tuple[str, bool]:
+    """Add or remove the Wine native,builtin override for version.dll in user.reg text."""
+    if not text.startswith("WINE REGISTRY Version 2"):
+        raise ValueError("Unexpected Wine registry header in user.reg")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+
+    sec_start: int | None = None
+    for idx, line in enumerate(lines):
+        if PROTON_DLL_OVERRIDES_RE.match(line):
+            sec_start = idx
+            break
+
+    if sec_start is not None:
+        sec_end = len(lines)
+        for idx in range(sec_start + 1, len(lines)):
+            if lines[idx].startswith("["):
+                sec_end = idx
+                break
+
+        existing_idx: int | None = None
+        existing_val: str | None = None
+        for idx in range(sec_start + 1, sec_end):
+            match = PROTON_VERSION_KEY_RE.match(lines[idx].strip())
+            if match:
+                existing_idx = idx
+                existing_val = match.group(1)
+                break
+
+        if enabled:
+            if existing_idx is not None:
+                if (existing_val or "").lower() == PROTON_VERSION_OVERRIDE_VALUE:
+                    return text, False
+                lines[existing_idx] = PROTON_VERSION_OVERRIDE_LINE
+                return newline.join(lines) + newline, True
+            insert_at = sec_start + 1
+            for idx in range(sec_start + 1, sec_end):
+                if lines[idx].strip():
+                    insert_at = idx + 1
+            lines.insert(insert_at, PROTON_VERSION_OVERRIDE_LINE)
+            return newline.join(lines) + newline, True
+
+        if existing_idx is not None and (existing_val or "").lower() == PROTON_VERSION_OVERRIDE_VALUE:
+            del lines[existing_idx]
+            return newline.join(lines) + newline, True
+        return text, False
+
+    if not enabled:
+        return text, False
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines.extend(["", r"[Software\\Wine\\DllOverrides]", PROTON_VERSION_OVERRIDE_LINE])
+    return newline.join(lines) + newline, True
+
+
+def set_proton_version_override(user_reg: Path, enabled: bool) -> bool:
+    """Atomically set or remove version=native,builtin in a Proton prefix user.reg."""
+    if user_reg.is_symlink() or not user_reg.is_file():
+        raise ValueError(f"Refusing to modify missing or symlinked Proton registry: {user_reg}")
+    raw = user_reg.read_bytes()
+    text = raw.decode("utf-8", errors="surrogateescape")
+    updated, changed = _update_wine_user_reg_text(text, enabled=enabled)
+    if changed:
+        atomic_write(user_reg, updated.encode("utf-8", errors="surrogateescape"))
+    return changed
+
+
+def ensure_proton_dll_override(game_dir: Path, *, search_steam_roots: bool = True) -> Path | None:
+    """Ensure Dirt Town's Proton prefix loads local version.dll without manual Launch Options."""
+    if not sys.platform.startswith("linux"):
+        return None
+    user_reg = find_proton_user_reg(game_dir, search_steam_roots=search_steam_roots)
+    if user_reg is None:
+        return None
+    set_proton_version_override(user_reg, enabled=True)
+    return user_reg
+
+
+def remove_proton_dll_override(game_dir: Path, *, search_steam_roots: bool = True) -> Path | None:
+    """Remove the loader's version=native,builtin entry from Dirt Town's Proton prefix on uninstall."""
+    if not sys.platform.startswith("linux"):
+        return None
+    user_reg = find_proton_user_reg(game_dir, search_steam_roots=search_steam_roots)
+    if user_reg is None:
+        return None
+    set_proton_version_override(user_reg, enabled=False)
+    return user_reg
 
 
 def atomic_copy_file(src: Path, dst: Path) -> None:
@@ -278,7 +411,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             if not candidate.is_file() or candidate.is_symlink() or candidate.suffix.lower() != ".dxilpatch":
                 continue
             stem = candidate.stem
-            if not ID_PATTERN.fullmatch(stem):
+            if not PATCH_STEM_PATTERN.fullmatch(stem):
                 raise ValueError(f"Invalid shader patch stem {stem!r} in {manifest_path}")
             dxilpatch.inspect_dxil_patch(candidate.read_bytes())
             patch_files.append((patches_rel / candidate.name).as_posix())
@@ -363,14 +496,30 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         if rel_str not in assets:
             assets.append(rel_str)
 
+    primary_build = str(raw.get("steam_build_id", BUILD_ID))
+    primary_sha = str(raw.get("stock_exe_sha256", STOCK_EXE_SHA256))
+    supported_shas: list[str] = [primary_sha]
+    for sha in raw.get("supported_exe_sha256", []):
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError(f"Invalid supported_exe_sha256 entry in {manifest_path}")
+        if sha not in supported_shas:
+            supported_shas.append(sha)
+    supported_builds: list[str] = [primary_build]
+    for bid in raw.get("supported_steam_builds", []):
+        if not isinstance(bid, str) or not re.fullmatch(r"[0-9]{5,12}", bid):
+            raise ValueError(f"Invalid supported_steam_builds entry in {manifest_path}")
+        if bid not in supported_builds:
+            supported_builds.append(bid)
+    allow_unknown = bool(raw.get("allow_unknown_build", False))
+
     return ModPackage(
         id=mod_id,
         name=str(raw.get("name", mod_id)),
         version=str(raw.get("version", "0.0.0")),
         summary=str(raw.get("summary", "")),
         steam_app_id=str(raw.get("steam_app_id", steam.APP_ID)),
-        steam_build_id=str(raw.get("steam_build_id", BUILD_ID)),
-        stock_exe_sha256=str(raw.get("stock_exe_sha256", STOCK_EXE_SHA256)),
+        steam_build_id=primary_build,
+        stock_exe_sha256=primary_sha,
         plugin_dll=dll_path,
         plugin_dll_name=dll_name,
         abi_version=abi_ver,
@@ -382,6 +531,9 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         recommended=tuple(recommended),
         assets=tuple(assets),
         shader_pack=shader_pack,
+        supported_exe_sha256=tuple(supported_shas),
+        supported_builds=tuple(supported_builds),
+        allow_unknown_build=allow_unknown,
     )
 
 
@@ -498,7 +650,9 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
     if not exe.is_file() or exe.is_symlink():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     exe_hash = sha256_file(exe)
-    is_stock = exe_hash == STOCK_EXE_SHA256
+    detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
+    is_stock = detected_build is not None
+    build_id = detected_build or "unknown"
 
     installed_host = game_dir / HOST_DLL_NAME
     host_installed = installed_host.is_file() and not installed_host.is_symlink()
@@ -525,7 +679,7 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
 
     missing: list[str] = []
     if check_all_files:
-        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir))
+        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_name or STOCK_MANIFEST))
 
     return GameStatus(
         game_dir=game_dir,
@@ -536,6 +690,7 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
         active_mods=tuple(active),
         has_log=(game_dir / LOG_FILENAME).is_file(),
         missing_stock_files=tuple(missing),
+        build_id=build_id,
     )
 
 
@@ -565,17 +720,49 @@ def _format_dt_materials_toml(packs: list[ModPackage], enabled_ids: set[str], pr
     return "\n".join(lines)
 
 
-def _deploy_shader_pack(mod: ModPackage, game_dir: Path, dst: Path) -> None:
+def _select_shader_patches(mod: ModPackage, game_dir: Path, build_id: str | None) -> dict[str, Path]:
+    """Select the matching .dxilpatch per shader stem for the target game build (with hash fallback)."""
+    assert mod.shader_pack is not None
+    grouped: dict[str, dict[str | None, Path]] = {}
+    for rel_patch in mod.shader_pack.patch_files:
+        patch_path = mod.root_dir / PurePosixPath(rel_patch)
+        m = PATCH_STEM_PATTERN.fullmatch(patch_path.stem)
+        if not m:
+            raise ValueError(f"Invalid shader patch filename {patch_path.name} in {mod.name}")
+        stem, patch_build = m.group(1), m.group(2)
+        grouped.setdefault(stem, {})[patch_build] = patch_path
+
+    stock_shaders_dir = game_dir / "shaders"
+    selected: dict[str, Path] = {}
+    for stem, variants in sorted(grouped.items()):
+        stock_shader = stock_shaders_dir / f"{stem}.dxil"
+        if not stock_shader.is_file() or stock_shader.is_symlink():
+            raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
+        chosen = variants.get(build_id) if build_id else None
+        if chosen is None:
+            chosen = variants.get(None)
+        if chosen is None:
+            chosen = next(iter(variants.values()))
+        # If multiple build deltas exist, prefer any variant whose stock SHA-256 matches the local shader.
+        if len(variants) > 1:
+            stock_digest = sha256_file(stock_shader)
+            chosen_meta = dxilpatch.inspect_dxil_patch(chosen.read_bytes())
+            if chosen_meta["stock_sha256"] != stock_digest:
+                for cand in variants.values():
+                    if dxilpatch.inspect_dxil_patch(cand.read_bytes())["stock_sha256"] == stock_digest:
+                        chosen = cand
+                        break
+        selected[stem] = chosen
+    return selected
+
+
+def _deploy_shader_pack(mod: ModPackage, game_dir: Path, dst: Path, build_id: str | None = None) -> None:
     assert mod.shader_pack is not None
     sp = mod.shader_pack
     stock_shaders_dir = game_dir / "shaders"
     reconstructed: dict[str, bytes] = {}
-    for rel_patch in sp.patch_files:
-        patch_path = mod.root_dir / PurePosixPath(rel_patch)
-        stem = patch_path.stem
+    for stem, patch_path in _select_shader_patches(mod, game_dir, build_id).items():
         stock_shader = stock_shaders_dir / f"{stem}.dxil"
-        if not stock_shader.is_file() or stock_shader.is_symlink():
-            raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
         reconstructed[f"{stem}.dxil"] = dxilpatch.apply_dxil_patch(
             stock_shader.read_bytes(), patch_path.read_bytes()
         )
@@ -679,15 +866,28 @@ def deploy_to_steam(
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
             raise ValueError(f"dirttown.exe not found in {game_dir}")
+        exe_hash = sha256_file(exe)
+        detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
         if verify_depot:
-            bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir))
+            manifest_to_use = manifest_name or STOCK_MANIFEST
+            bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_to_use))
             if bad:
                 preview = ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else "")
                 raise ValueError(
-                    f"Stock build {BUILD_ID} verification failed for {len(bad)} file(s): {preview}"
+                    f"Stock build {detected_build or BUILD_ID} verification failed for {len(bad)} file(s): {preview}"
                 )
-        elif sha256_file(exe) != STOCK_EXE_SHA256:
+            active_build = detected_build or BUILD_ID
+        elif detected_build is None:
             raise ValueError(f"Expected untouched stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+        else:
+            active_build = detected_build
+
+        for mod in enabled_mods:
+            if not mod.supports_exe(exe_hash):
+                raise ValueError(
+                    f"{mod.name} ({mod.id}) targets Dirt Town build {mod.steam_build_id} "
+                    f"and does not support the installed build ({active_build})."
+                )
 
         # Install eligible unchecked mods as disabled when the in-game menu is selected.
         # A mod with a missing required vendor DLL still needs desktop setup first.
@@ -701,7 +901,7 @@ def deploy_to_steam(
             for mod in discover_mods(kit_dir, data_dir):
                 if mod.id in enabled_ids or mod.is_shader_pack:
                     continue
-                if mod.steam_build_id != BUILD_ID or mod.stock_exe_sha256 != STOCK_EXE_SHA256:
+                if not mod.supports_exe(exe_hash):
                     continue
                 try:
                     extra = _verified_providers(mod, game_dir, provider_paths)
@@ -716,11 +916,7 @@ def deploy_to_steam(
         # Validate shader packs against local stock shaders before mutating game_dir.
         for mod in installed:
             if mod.shader_pack is not None:
-                for rel_patch in mod.shader_pack.patch_files:
-                    stem = PurePosixPath(rel_patch).stem
-                    stock_shader = game_dir / "shaders" / f"{stem}.dxil"
-                    if not stock_shader.is_file() or stock_shader.is_symlink():
-                        raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
+                _select_shader_patches(mod, game_dir, active_build)
 
         # Read previous deployment state so removed mods/providers are cleaned cleanly.
         prev_mods: set[str] = set()
@@ -752,7 +948,7 @@ def deploy_to_steam(
                 raise ValueError(f"Refusing to overwrite symlink: {dst}")
             dst.mkdir(parents=True, exist_ok=True)
             if mod.is_shader_pack:
-                _deploy_shader_pack(mod, game_dir, dst)
+                _deploy_shader_pack(mod, game_dir, dst, build_id=active_build)
             else:
                 assert mod.plugin_dll is not None
                 atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
@@ -790,12 +986,21 @@ def deploy_to_steam(
             "installer": "dirt-town-native-mod-loader",
             "host_dll": HOST_DLL_NAME,
             "host_sha256": sha256_file(game_dir / HOST_DLL_NAME),
-            "build_id": BUILD_ID,
+            "build_id": active_build,
             "enabled_mods": [m.id for m in ordered if m.id in enabled_ids],
             "managed_mods": sorted(installed_ids),
             "managed_providers": sorted(providers),
         }
         atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
+
+        # 5. On Linux/Proton, configure Dirt Town's prefix DllOverrides so Steam loads local version.dll automatically.
+        proton_reg: Path | None = None
+        if sys.platform.startswith("linux"):
+            try:
+                proton_reg = ensure_proton_dll_override(game_dir)
+            except (OSError, ValueError):
+                proton_reg = None
+        state["proton_override"] = proton_reg is not None
         return state
 
 
@@ -832,4 +1037,9 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
             try:
                 mods_dir.rmdir()  # Only removes if empty (preserves any third-party mods).
             except OSError:
+                pass
+        if sys.platform.startswith("linux"):
+            try:
+                remove_proton_dll_override(game_dir)
+            except (OSError, ValueError):
                 pass

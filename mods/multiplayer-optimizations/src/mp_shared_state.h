@@ -1,0 +1,130 @@
+/* Shared in-process state and clean-room contracts for Dirt Town Multiplayer
+ * Optimizations & 16-Player Co-op (multiplayer_optimizations.dll).
+ *
+ * All three networking modules (16p cap + wire extensions, terrain sync rework,
+ * ghost/machine-state/transport rework) live in one DLL and coordinate directly
+ * through zero-overhead `.bss` state.
+ */
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef DT_MP_OPT_HOST_TEST
+#include "dt_mod_api.h"
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define DT_WIN_ABI __attribute__((ms_abi))
+#else
+#define DT_WIN_ABI
+#endif
+
+namespace dt_mp_opt {
+
+constexpr char kBuild27184849Sha[] =
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] =
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kTargetExeSha256[] =
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+
+constexpr uint32_t kMaxPlayers = 16u;
+constexpr uint32_t kStockMaxPlayers = 8u;
+constexpr uint32_t kMaxExtBeds = 256u;
+
+// Stock-safe out-of-band extension opcodes (>= 0xE0: silently ignored by stock
+// NetRecvDispatch > 0x31 guard and replay reader with zero OOB writes or logs).
+constexpr uint8_t kExtOpP2pMask16 = 0xF1u;
+constexpr uint8_t kExtOpBedSeq16 = 0xF2u;
+constexpr uint8_t kExtProtoVersion = 1u;
+constexpr uint16_t kExtProtoMagic = 0x5444u; // "DT"
+
+#pragma pack(push, 1)
+struct ExtP2pMaskPacket {
+    uint8_t op;       // kExtOpP2pMask16 (0xF1)
+    uint8_t ver;      // kExtProtoVersion (1)
+    uint16_t magic;   // kExtProtoMagic (0x5444)
+    uint16_t mask16;  // full 16-bit direct-P2P connectivity bitmask
+    uint16_t reserved;
+};
+
+struct ExtBedSeqHeader {
+    uint8_t op;       // kExtOpBedSeq16 (0xF2)
+    uint8_t ver;      // kExtProtoVersion (1)
+    uint16_t magic;   // kExtProtoMagic (0x5444)
+    uint16_t count;   // number of trailing ExtBedSeqEntry records
+    uint16_t reserved;
+};
+
+struct ExtBedSeqEntry {
+    uint32_t bed_index;
+    uint32_t seq_hi[8]; // deposit_seq for player slots 8..15
+};
+#pragma pack(pop)
+
+static_assert(sizeof(ExtP2pMaskPacket) == 8, "ExtP2pMaskPacket must be 8 bytes");
+static_assert(sizeof(ExtBedSeqHeader) == 8, "ExtBedSeqHeader must be 8 bytes");
+static_assert(sizeof(ExtBedSeqEntry) == 36, "ExtBedSeqEntry must be 36 bytes");
+
+struct MpSharedState {
+    uint32_t active_peer_count;
+    uint32_t effective_send_rate_kbs;
+    uint16_t local_p2p_mask16;
+    uint16_t last_sent_p2p_mask16;
+    uint16_t peer_p2p_mask16[kMaxPlayers];
+    uint8_t peer_ext_p2p_capable[kMaxPlayers];
+    // Cached outbound queued bytes per peer slot (populated by 1 Hz conninfo hook).
+    uint32_t peer_queued_bytes[kMaxPlayers];
+    uint32_t peer_reliable_queued_bytes[kMaxPlayers];
+    // Extended bed deposit_seq for slots 8..15 (slot - 8) across up to 256 beds.
+    uint32_t ext_bed_seq[kMaxExtBeds][8];
+    uint32_t ext_bed_count;
+};
+
+#ifndef DT_MP_OPT_HOST_TEST
+struct MpNetOffsets {
+    size_t enabled_mask = 0x80u;
+    size_t peers_begin = 0x1440u;
+    size_t peers_end = 0x1448u;
+    size_t tick_div = 0x1598u;
+    size_t last_status_tick = 0x15F8u;
+    size_t stat_slot_base = 0x1748u;
+    size_t is_host = 0x1B6Cu;
+};
+
+struct MpRuntimeContext {
+    const DtHostApi* api = nullptr;
+    uintptr_t game_base = 0;
+    uint32_t image_size = 0;
+    bool has_avx2 = false;
+    bool has_f16c = false;
+    bool verbose = false;
+    bool is_27184849 = true;
+    MpNetOffsets net_off{};
+};
+
+extern MpRuntimeContext g_mp_ctx;
+extern MpSharedState g_mp_state;
+
+inline uintptr_t game_va(uint32_t rva) {
+    return g_mp_ctx.game_base + static_cast<uintptr_t>(rva);
+}
+
+inline void mp_log(const char* msg) {
+    if (g_mp_ctx.api && g_mp_ctx.api->log)
+        g_mp_ctx.api->log(DT_LOG_INFO, "multiplayer-optimizations", msg);
+}
+
+inline void mp_warn(const char* msg) {
+    if (g_mp_ctx.api && g_mp_ctx.api->log)
+        g_mp_ctx.api->log(DT_LOG_WARN, "multiplayer-optimizations", msg);
+}
+
+// Module registration entry points implemented in disjoint compilation units.
+uint32_t init_mp_cap_16p(const DtHostApi* api);
+uint32_t init_mp_terrain_opt(const DtHostApi* api);
+uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c);
+#endif
+
+} // namespace dt_mp_opt

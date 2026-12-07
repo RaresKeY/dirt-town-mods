@@ -213,6 +213,79 @@ class TestMaterialsPipeline(unittest.TestCase):
             self.assertFalse((game_dir / "mods/materials-combined").exists())
             self.assertEqual((game_dir / "shaders/terrain_fs.dxil").read_bytes(), stock_terrain)
 
+    def test_shader_pack_multi_build_patch_selection(self):
+        exe_new = b"SYNTH_EXE_NEW_" + bytes(range(32))
+        exe_old = b"SYNTH_EXE_OLD_" + bytes(range(32))
+        sha_new, sha_old = sha256_bytes(exe_new), sha256_bytes(exe_old)
+
+        stock_same = b"DXBC" + bytes((i * 13 + 5) & 0xFF for i in range(256))
+        target_same = b"DXBC" + b"MOD_SAME_" + stock_same[13:]
+        stock_changed_new = b"DXBC" + bytes((i * 29 + 1) & 0xFF for i in range(256))
+        target_changed_new = b"DXBC" + b"MOD_NEW__" + stock_changed_new[13:]
+        stock_changed_old = b"DXBC" + bytes((i * 37 + 9) & 0xFF for i in range(256))
+        target_changed_old = b"DXBC" + b"MOD_OLD__" + stock_changed_old[13:]
+
+        patches = {
+            "terrain_fs": dxilpatch.build_dxil_patch(stock_same, target_same),
+            "mesh_fs": dxilpatch.build_dxil_patch(stock_changed_new, target_changed_new),
+            "mesh_fs.27140130": dxilpatch.build_dxil_patch(stock_changed_old, target_changed_old),
+        }
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", sha_new), patch.dict(
+            core.KNOWN_STOCK_BUILDS,
+            {
+                sha_new: ("27184849", "stock-files.sha256"),
+                sha_old: ("27140130", "stock-files-27140130.sha256"),
+            },
+            clear=True,
+        ):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(_make_win64_dll(b"HOST"))
+            data_dir = root / "data"
+
+            rt_zip = root / "rt.zip"
+            with zipfile.ZipFile(rt_zip, "w") as zf:
+                zf.writestr("mod.json", json.dumps({
+                    "schema": 2, "id": "material-runtime", "name": "Runtime", "version": "0.2.0",
+                    "summary": "RT", "steam_app_id": "5275590", "steam_build_id": "27184849",
+                    "stock_exe_sha256": sha_new, "supported_exe_sha256": [sha_new, sha_old],
+                    "plugin": {"dll": "material_runtime.dll", "abi_version": 1, "priority": 60},
+                    "conflicts": [], "providers": [],
+                }))
+                zf.writestr("material_runtime.dll", _make_win64_dll(b"MAT_RT"))
+            pkg_rt = core.import_mod_zip(rt_zip, data_dir)
+
+            pack_zip = root / "pack.zip"
+            _make_shader_pack_zip(pack_zip, "surface-shaders", "Surface Shaders", sha_new, patches, priority=40)
+            # Patch manifest in zip to declare both builds.
+            with zipfile.ZipFile(pack_zip, "r") as zin:
+                items = {n: zin.read(n) for n in zin.namelist() if n != "SHA256SUMS"}
+            man = json.loads(items["mod.json"].decode("utf-8"))
+            man["steam_build_id"] = "27184849"
+            man["supported_steam_builds"] = ["27184849", "27140130"]
+            man["supported_exe_sha256"] = [sha_new, sha_old]
+            items["mod.json"] = (json.dumps(man, indent=2) + "\n").encode("utf-8")
+            items["SHA256SUMS"] = "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(items.items())).encode("utf-8")
+            with zipfile.ZipFile(pack_zip, "w") as zout:
+                for k, v in items.items():
+                    zout.writestr(k, v)
+            pkg_pack = core.import_mod_zip(pack_zip, data_dir)
+
+            for tag, exe_b, mesh_stock, mesh_target in (
+                ("new", exe_new, stock_changed_new, target_changed_new),
+                ("old", exe_old, stock_changed_old, target_changed_old),
+            ):
+                gdir = root / f"game_{tag}"
+                (gdir / "shaders").mkdir(parents=True)
+                (gdir / "dirttown.exe").write_bytes(exe_b)
+                (gdir / "shaders/terrain_fs.dxil").write_bytes(stock_same)
+                (gdir / "shaders/mesh_fs.dxil").write_bytes(mesh_stock)
+                core.deploy_to_steam(gdir, [pkg_rt, pkg_pack], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertEqual((gdir / "mods/surface-shaders/shaders/terrain_fs.dxil").read_bytes(), target_same)
+                self.assertEqual((gdir / "mods/surface-shaders/shaders/mesh_fs.dxil").read_bytes(), mesh_target)
+
     def test_material_runtime_dll_builds_freestanding_and_clean(self):
         with tempfile.TemporaryDirectory() as td:
             out_dll = Path(td) / "material_runtime.dll"

@@ -1,0 +1,26 @@
+{
+  "schema": 2,
+  "id": "core-optimizations",
+  "name": "Dirt Town Core Optimizations",
+  "version": "0.2.0",
+  "summary": "Core GPU and CPU simulation pipeline optimizations: per-command-buffer GPU timestamp coalescing, dynamic grain high-water tail-shrink with lowest-slot-first free-stack maintenance, scratch-pooled hull-plane deduplication, branchless AVX2 ground flag packing, Ground fastdiv + O(1) shadow edit index, epoch-keyed soil-stencil caching, cached model part-name lookup, and pre-reserved save serialization. Pair with Tow-Chain Optimization as the second optimization.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27184849",
+  "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+  "supported_steam_builds": ["27184849", "27140130"],
+  "supported_exe_sha256": [
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+  ],
+  "plugin": {
+    "dll": "core_optimizations.dll",
+    "abi_version": 1,
+    "priority": 60
+  },
+  "requires": [],
+  "recommended": [
+    "tow-optimization"
+  ],
+  "conflicts": [],
+  "providers": []
+}

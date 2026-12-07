@@ -75,9 +75,11 @@ def checksum_text(members: dict[str, bytes]) -> bytes:
 
 def render_readme(manifest: dict, runtime_version: str, source_url: str) -> bytes:
     mod_id = manifest["id"]
+    builds = manifest.get("supported_steam_builds") or [BUILD_ID]
+    builds_txt = " or ".join(f"`{b}`" for b in builds)
     lines = [
         f"# {manifest['name']}", "", manifest["summary"], "",
-        f"Requires Dirt Town Steam build `{BUILD_ID}` and Dirt Town Runtime Only `{runtime_version}`.", "",
+        f"Requires Dirt Town Steam build {builds_txt} and Dirt Town Runtime Only `{runtime_version}`.", "",
         "1. Close the game. In Steam, use **Manage → Browse local files** to open Dirt Town.",
         "2. From Runtime Only, copy `runtime/version.dll` beside `dirttown.exe` once.",
         f"3. Copy the `mods/{mod_id}/` folder in this ZIP into the game's `mods/` folder.",

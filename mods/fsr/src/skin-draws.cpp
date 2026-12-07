@@ -54,17 +54,23 @@ struct SkinStats {
 };
 static_assert(sizeof(SkinStats) == 32);
 
+extern "C" {
+extern uint32_t dt_off_renderer_tail;
+extern uint32_t dt_off_world_draws;
+extern uint32_t dt_off_world_skin_draws;
+}
+
 const AvatarDraw* avatar_for_record(const void* scene, const unsigned char* draw) {
     const auto* state = static_cast<const unsigned char*>(scene);
     const auto record = reinterpret_cast<uintptr_t>(draw);
-    const auto base = *reinterpret_cast<const uintptr_t*>(state + 0x15df8);
-    const auto end = *reinterpret_cast<const uintptr_t*>(state + 0x15e00);
+    const auto base = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws);
+    const auto end = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws + 8u);
     if (!base || record < base || record >= end || (record - base) % draw_record_bytes)
         return nullptr;
     const auto index = (record - base) / draw_record_bytes;
     const auto palette = *reinterpret_cast<const uint32_t*>(draw + 0x74);
-    const auto begin = *reinterpret_cast<const uintptr_t*>(state + 0x161e0);
-    const auto finish = *reinterpret_cast<const uintptr_t*>(state + 0x161e8);
+    const auto begin = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_skin_draws);
+    const auto finish = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_skin_draws + 8u);
     if (!begin || finish < begin || (finish - begin) % sizeof(AvatarDraw)
         || finish - begin > 256 * sizeof(AvatarDraw))
         return nullptr;
@@ -129,8 +135,9 @@ void begin_skin_capture(const void* scene, void* command, void* renderer, uint64
     skin.command = command;
     skin.record = nullptr;
     const auto* render = static_cast<const unsigned char*>(renderer);
+    const size_t rd = dt_off_renderer_tail;
     for (unsigned i = 0; i < sizeof(skin_pipeline_offsets) / sizeof(unsigned); ++i)
-        skin.pipelines[i] = *reinterpret_cast<void* const*>(render + skin_pipeline_offsets[i]);
+        skin.pipelines[i] = *reinterpret_cast<void* const*>(render + skin_pipeline_offsets[i] + rd);
 }
 
 void end_skin_capture() {

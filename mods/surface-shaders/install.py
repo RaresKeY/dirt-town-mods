@@ -12,11 +12,17 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+BUILD_ID = "27184849"
+STOCK_EXE_SHA256 = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140"
+KNOWN_BUILDS = {
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": "27184849",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": "27140130",
+}
+PATCH_STEM_RE = re.compile(r"^([A-Za-z0-9_]+)(?:\.([0-9]+))?$")
 MOD_ID = "surface-shaders"
 HERE = Path(__file__).resolve().parent
 
@@ -44,26 +50,54 @@ def atomic_write(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _select_patches(dxilpatch, patches_dir: Path, game_dir: Path, build_id: str | None) -> dict[str, Path]:
+    grouped: dict[str, dict[str | None, Path]] = {}
+    for pfile in sorted(patches_dir.glob("*.dxilpatch")):
+        m = PATCH_STEM_RE.fullmatch(pfile.stem)
+        if not m:
+            continue
+        grouped.setdefault(m.group(1), {})[m.group(2)] = pfile
+    if not grouped:
+        raise ValueError(f"No .dxilpatch files found under {patches_dir}")
+    selected: dict[str, Path] = {}
+    for stem, variants in sorted(grouped.items()):
+        stock_shader = game_dir / "shaders" / f"{stem}.dxil"
+        if not stock_shader.is_file():
+            raise ValueError(f"Missing local stock shader: {stock_shader}")
+        chosen = variants.get(build_id) if build_id else None
+        if chosen is None:
+            chosen = variants.get(None) or next(iter(variants.values()))
+        if len(variants) > 1:
+            stock_digest = sha256_file(stock_shader)
+            if dxilpatch.inspect_dxil_patch(chosen.read_bytes())["stock_sha256"] != stock_digest:
+                for cand in variants.values():
+                    if dxilpatch.inspect_dxil_patch(cand.read_bytes())["stock_sha256"] == stock_digest:
+                        chosen = cand
+                        break
+        selected[stem] = chosen
+    return selected
+
+
 def cmd_install(game_dir: Path) -> None:
     dxilpatch = _load_dxilpatch()
     game_dir = game_dir.expanduser().resolve()
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    if sha256_file(exe) != STOCK_EXE_SHA256:
-        raise ValueError(f"Expected stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+    exe_sha = sha256_file(exe)
+    build_id = KNOWN_BUILDS.get(exe_sha)
+    if build_id is None:
+        supported = ", ".join(KNOWN_BUILDS.values())
+        raise ValueError(f"Expected stock Dirt Town Steam build ({supported}) dirttown.exe")
 
     patches_dir = HERE / "patches"
-    patch_files = sorted(patches_dir.glob("*.dxilpatch")) if patches_dir.is_dir() else []
-    if not patch_files:
+    if not patches_dir.is_dir():
         raise ValueError(f"No .dxilpatch files found under {patches_dir}")
 
     reconstructed: dict[str, bytes] = {}
-    for pfile in patch_files:
-        stock_shader = game_dir / "shaders" / f"{pfile.stem}.dxil"
-        if not stock_shader.is_file():
-            raise ValueError(f"Missing local stock shader: {stock_shader}")
-        reconstructed[f"{pfile.stem}.dxil"] = dxilpatch.apply_dxil_patch(
+    for stem, pfile in _select_patches(dxilpatch, patches_dir, game_dir, build_id).items():
+        stock_shader = game_dir / "shaders" / f"{stem}.dxil"
+        reconstructed[f"{stem}.dxil"] = dxilpatch.apply_dxil_patch(
             stock_shader.read_bytes(), pfile.read_bytes()
         )
 
@@ -94,8 +128,9 @@ def cmd_status(game_dir: Path) -> None:
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     shaders = list((game_dir / "mods" / MOD_ID / "shaders").glob("*.dxil")) if (game_dir / "mods" / MOD_ID / "shaders").is_dir() else []
+    detected_build = KNOWN_BUILDS.get(sha256_file(exe))
     print(f"Game folder     : {game_dir}")
-    print(f"dirttown.exe    : {'stock build ' + BUILD_ID if sha256_file(exe) == STOCK_EXE_SHA256 else 'other build'}")
+    print(f"dirttown.exe    : {'stock build ' + detected_build if detected_build else 'other build'}")
     print(f"Material runtime: {'installed' if (game_dir / 'mods/material-runtime/material_runtime.dll').is_file() else 'missing'}")
     print(f"Surface shaders : {len(shaders)} reconstructed .dxil shader(s)")
 

@@ -1,5 +1,5 @@
 id = "surface-shaders"
-name = "Procedural Surface Shaders"
+name = "Procedural Shaders"
 category = "shaders"
 priority = 40
 enabled = true

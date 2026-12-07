@@ -67,7 +67,42 @@ using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
 using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
 using SdlFreeFn = void (WIN_ABI *)(void*);
 
-constexpr char kTargetExeSha256[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+struct OutlineBuildTable {
+    uint32_t settings_dir;
+    uint32_t translate;
+    uint32_t ui_cursor;
+    uint32_t ui_set_cursor;
+    uint32_t ui_available;
+    uint32_t ui_draw_label;
+    uint32_t ui_set_item_width;
+    uint32_t ui_begin_combo;
+    uint32_t ui_end_combo;
+    uint32_t ui_selectable;
+    uint32_t ui_default_focus;
+    uint32_t slot_sdl_load_file;
+    uint32_t slot_sdl_save_file;
+    uint32_t slot_sdl_rename_path;
+    uint32_t slot_sdl_free;
+    uint32_t outline_call_site;
+    uint32_t outline_call_target;
+};
+
+constexpr OutlineBuildTable kBuild27184849 = {
+    0x647610u, 0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
+    0x17E2070u, 0x1873960u, 0x1873FC0u, 0x1882E50u, 0x17E32A0u,
+    0x1B5E398u, 0x1B5F538u, 0x1B5E710u, 0x1B5F0A0u,
+    0xC11602u, 0xC112A0u,
+};
+
+constexpr OutlineBuildTable kBuild27140130 = {
+    0x617550u, 0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
+    0x176ED30u, 0x1800620u, 0x1800C80u, 0x180FB10u, 0x176FF60u,
+    0x1AE62B8u, 0x1AE7458u, 0x1AE6630u, 0x1AE6FC0u,
+    0xBCBD16u, 0xBCB9C0u,
+};
 constexpr int kComboHeightRegular = 1 << 2;
 constexpr int kSelectableDisabled = 1 << 3;
 constexpr char kConfigFile[] = "/settings.outlines.toml";
@@ -249,31 +284,36 @@ void on_graphics_row(void*, float row_height, void*) {
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
-    if (!api->exe_sha256 || !str_eq(api->exe_sha256, kTargetExeSha256)) {
-        api->log(DT_LOG_WARN, "outlines", "Unsupported Dirt Town build (requires Steam build 27140130); skipping");
+    const OutlineBuildTable* tbl = nullptr;
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+        tbl = &kBuild27184849;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
+        tbl = &kBuild27140130;
+    } else {
+        api->log(DT_LOG_WARN, "outlines", "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
-    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(0x617550u));
-    g_translate = reinterpret_cast<TranslateFn>(api->resolve_rva(0x12DA670u));
-    g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(0x176EA90u));
-    g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(0x176EAB0u));
-    g_ui_available = reinterpret_cast<UiAvailableFn>(api->resolve_rva(0x176F5F0u));
-    g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(0x126B6E0u));
-    g_ui_set_item_width = reinterpret_cast<UiSetItemWidthFn>(api->resolve_rva(0x176ED30u));
-    g_ui_begin_combo = reinterpret_cast<UiBeginComboFn>(api->resolve_rva(0x1800620u));
-    g_ui_end_combo = reinterpret_cast<UiEndComboFn>(api->resolve_rva(0x1800C80u));
-    g_ui_selectable = reinterpret_cast<UiSelectableFn>(api->resolve_rva(0x180FB10u));
-    g_ui_default_focus = reinterpret_cast<UiDefaultFocusFn>(api->resolve_rva(0x176FF60u));
+    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(tbl->settings_dir));
+    g_translate = reinterpret_cast<TranslateFn>(api->resolve_rva(tbl->translate));
+    g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(tbl->ui_cursor));
+    g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(tbl->ui_set_cursor));
+    g_ui_available = reinterpret_cast<UiAvailableFn>(api->resolve_rva(tbl->ui_available));
+    g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(tbl->ui_draw_label));
+    g_ui_set_item_width = reinterpret_cast<UiSetItemWidthFn>(api->resolve_rva(tbl->ui_set_item_width));
+    g_ui_begin_combo = reinterpret_cast<UiBeginComboFn>(api->resolve_rva(tbl->ui_begin_combo));
+    g_ui_end_combo = reinterpret_cast<UiEndComboFn>(api->resolve_rva(tbl->ui_end_combo));
+    g_ui_selectable = reinterpret_cast<UiSelectableFn>(api->resolve_rva(tbl->ui_selectable));
+    g_ui_default_focus = reinterpret_cast<UiDefaultFocusFn>(api->resolve_rva(tbl->ui_default_focus));
 
-    g_slot_sdl_load_file = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u));
-    g_slot_sdl_save_file = static_cast<void* const*>(api->resolve_rva(0x1AE7458u));
-    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u));
-    g_slot_sdl_free = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u));
+    g_slot_sdl_load_file = static_cast<void* const*>(api->resolve_rva(tbl->slot_sdl_load_file));
+    g_slot_sdl_save_file = static_cast<void* const*>(api->resolve_rva(tbl->slot_sdl_save_file));
+    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(tbl->slot_sdl_rename_path));
+    g_slot_sdl_free = static_cast<void* const*>(api->resolve_rva(tbl->slot_sdl_free));
 
     uint32_t rc = api->hook_call(
-        0xBCBD16u,
-        0xBCB9C0u,
+        tbl->outline_call_site,
+        tbl->outline_call_target,
         reinterpret_cast<void*>(&outline_pass_hook),
         &g_stock_outline
     );

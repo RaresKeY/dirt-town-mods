@@ -134,6 +134,14 @@ bool changes_shape(const RigidDraw& current, const RigidDraw& previous) {
 }
 #endif
 
+extern "C" {
+extern uint32_t dt_off_renderer_tail;
+extern uint32_t dt_off_world_draws;
+extern uint32_t dt_off_world_tow_straight;
+extern uint32_t dt_off_world_tow_curved;
+extern uint32_t dt_off_world_sim_tick;
+}
+
 unsigned copy_tow_ranges(TowDrawRange* result, TowRanges& ranges, const void* scene, uintptr_t record_count) {
     ranges.consumed_scene = reinterpret_cast<uintptr_t>(ranges.scene);
     ranges.render_records = record_count;
@@ -149,7 +157,8 @@ unsigned copy_tow_ranges(TowDrawRange* result, TowRanges& ranges, const void* sc
         const auto& range = ranges.ranges[i];
         const bool straight = range.source >> 31;
         const unsigned ordinal = (range.source & 0x7fffffff) >> 8;
-        const auto* const* stock = reinterpret_cast<const StockRange* const*>(state + (straight ? 0x16158 : 0x16170));
+        const auto* const* stock = reinterpret_cast<const StockRange* const*>(
+            state + (straight ? dt_off_world_tow_straight : dt_off_world_tow_curved));
         if (!stock[0] || stock[1] < stock[0] || ordinal >= static_cast<uintptr_t>(stock[1] - stock[0]))
             continue;
         const auto& actual = stock[0][ordinal];
@@ -266,8 +275,9 @@ GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const voi
         return;
     }
     const auto* render = static_cast<const unsigned char*>(renderer);
+    const size_t rd = dt_off_renderer_tail;
     const bool main_depth = pass == history.bound.pass && command == history.bound.command
-                            && history.bound.depth && history.bound.depth == *reinterpret_cast<void* const*>(render + 0xb30);
+                            && history.bound.depth && history.bound.depth == *reinterpret_cast<void* const*>(render + 0xb30 + rd);
     if (main_depth) {
         const uint64_t sequence = dt_view_history.sequence + 2;
         if (sequence != history.last_sequence) {
@@ -293,11 +303,11 @@ GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const voi
         const auto* state = static_cast<const unsigned char*>(scene);
         history.mesh_pass = pass;
         for (unsigned i = 0; i < mesh_pipeline_count; ++i)
-            history.mesh_pipelines[i] = *reinterpret_cast<void* const*>(render + opaque_mesh_pipelines[i]);
-        history.first_record = *reinterpret_cast<const uintptr_t*>(state + 0x15df8);
-        history.end_record = *reinterpret_cast<const uintptr_t*>(state + 0x15e00);
+            history.mesh_pipelines[i] = *reinterpret_cast<void* const*>(render + opaque_mesh_pipelines[i] + rd);
+        history.first_record = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws);
+        history.end_record = *reinterpret_cast<const uintptr_t*>(state + dt_off_world_draws + 8u);
         history.group_begin = history.group_end = 0;
-        const uint32_t tick = *reinterpret_cast<const uint32_t*>(state + 0x164d8);
+        const uint32_t tick = *reinterpret_cast<const uint32_t*>(state + dt_off_world_sim_tick);
         history.tow_count = history.end_record >= history.first_record
             ? copy_tow_ranges(history.tow_ranges, dt_tow_ranges, scene,
                               (history.end_record - history.first_record) / record_bytes)

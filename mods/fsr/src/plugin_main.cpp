@@ -150,9 +150,19 @@ void* dt_ptr_dt_ui_end_combo = nullptr;
 void* dt_ptr_dt_ui_selectable = nullptr;
 void* dt_ptr_dt_ui_default_focus = nullptr;
 
+/* Build-selected Renderer/World offsets consumed by motion-pass/rigid-draws/skin-draws/temporal-present. */
+uint32_t dt_off_renderer_tail = 0x48u;
+uint32_t dt_off_world_draws = 0x16380u;
+uint32_t dt_off_world_tow_straight = 0x166D8u;
+uint32_t dt_off_world_tow_curved = 0x166F0u;
+uint32_t dt_off_world_skin_draws = 0x16760u;
+uint32_t dt_off_world_sim_tick = 0x16A58u;
+
 /* Hook entry points implemented in our other translation units (.S / .cpp). */
 void dt_capture_view();
+void dt_capture_view_27184849();
 void dt_jitter_view();
+void dt_jitter_view_27184849();
 void dt_present_blit();
 void dt_present_destroy_device();
 void dt_present_swapchain_params();
@@ -160,9 +170,12 @@ void dt_present_submit();
 void dt_present_wait_acquire();
 void dt_present_wait_swapchain();
 void dt_temporal_graphics_hook();
+void dt_temporal_graphics_hook_27184849();
 void dt_temporal_read_settings_hook();
+void dt_temporal_read_settings_hook_27184849();
 void dt_temporal_settings_equal();
 void dt_temporal_write_settings_hook();
+void dt_temporal_write_settings_hook_27184849();
 void dt_temporal_render_size();
 void dt_track_mesh();
 void dt_track_render();
@@ -172,9 +185,13 @@ void dt_track_vertices();
 void dt_track_indexed();
 void dt_track_primitives();
 void dt_upload_rigid();
+void dt_upload_rigid_27184849();
 void dt_upload_skin();
+void dt_upload_skin_27184849();
 void dt_begin_tow_range();
+void dt_begin_tow_range_27184849();
 void dt_end_tow_range();
+void dt_end_tow_range_27184849();
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -186,7 +203,105 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
 
 namespace {
 
-constexpr char kTargetExeSha256[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+struct TemporalBuildTable {
+    bool is_27184849;
+    uint32_t sdl_thunk_delta;
+    uint32_t sdl_slot_delta;
+    uint32_t imgui_delta;
+    uint32_t mesh_draw;
+    uint32_t toml_find;
+    uint32_t toml_bool;
+    uint32_t toml_integer;
+    uint32_t settings_equal;
+    uint32_t stream_init;
+    uint32_t fprintf_fn;
+    uint32_t render_size;
+    uint32_t translate;
+    uint32_t ui_draw_label;
+    uint32_t graphics_continue;
+    uint32_t read_continue;
+    uint32_t depth_usage_rva;
+    uint32_t depth_store_rva;
+    uint32_t rigid_jitter_rva;
+    uint8_t rigid_jitter_exp[8];
+    uint8_t rigid_jitter_new[8];
+    uint32_t scene_post_site;
+    uint32_t scene_post_target;
+    uint32_t jitter_site;
+    uint8_t jitter_exp[7];
+    uint32_t wait_swapchain_0;
+    uint32_t wait_swapchain_1;
+    uint32_t wait_swapchain_target;
+    uint32_t graphics_ui_site;
+    uint8_t graphics_ui_exp[6];
+    uint32_t read_settings_site;
+    uint8_t read_settings_exp[5];
+    uint32_t settings_equal_site;
+    uint32_t write_settings_site;
+    uint32_t render_size_sites[4];
+    uint32_t draw_site_0;
+    uint32_t draw_site_1;
+    uint32_t rigid_u_sites[3];
+    uint32_t skin_u_sites[2];
+    uint32_t tow_begin_site;
+    uint8_t tow_begin_exp[15];
+    uint32_t tow_end_site;
+    uint32_t off_renderer_tail;
+    uint32_t off_world_draws;
+    uint32_t off_world_tow_straight;
+    uint32_t off_world_tow_curved;
+    uint32_t off_world_skin_draws;
+    uint32_t off_world_sim_tick;
+};
+
+constexpr TemporalBuildTable kBuild27184849 = {
+    true, 0x73200u, 0x780E0u, 0x73340u,
+    0xC02D70u, 0x1A52DF0u, 0x19FC560u, 0x19FBF50u,
+    0xA1BDF0u, 0x1B1E400u, 0x18C3C20u, 0xBEB370u,
+    0x134D3B0u, 0x12DDBA0u, 0x12D99E7u, 0xA21597u,
+    0xBEB301u, 0xC0B044u, 0xC2A7C4u,
+    {0x48, 0x8d, 0x84, 0x24, 0x20, 0x04, 0x00, 0x00},
+    {0x48, 0x8b, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00},
+    0xC2B051u, 0xC11570u,
+    0xC283ECu, {0x4c, 0x8b, 0x83, 0x80, 0x8f, 0x00, 0x00},
+    0x84186Du, 0x7C8D41u, 0x1356050u,
+    0x12D975Au, {0x8b, 0x46, 0x2c, 0x83, 0xf8, 0x4b},
+    0xA21540u, {0xe8, 0xab, 0x18, 0x03, 0x01},
+    0xA24081u, 0xA1D3F6u,
+    {0x7941EDu, 0x796DADu, 0x796E9Du, 0x7ED6C5u},
+    0xC2A0EBu, 0xC2A7F5u,
+    {0xC05088u, 0xC06A58u, 0xC06CA6u},
+    {0xC03B87u, 0xC03BA2u},
+    0xDA4D20u, {0x48, 0x69, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
+    0xDA5522u,
+    0x48u, 0x16380u, 0x166D8u, 0x166F0u, 0x16760u, 0x16A58u,
+};
+
+constexpr TemporalBuildTable kBuild27140130 = {
+    false, 0x0u, 0x0u, 0x0u,
+    0xBBD230u, 0x19DD8B0u, 0x1986FC0u, 0x1986A50u,
+    0x9E0290u, 0x1AA6E00u, 0x18508A0u, 0xBA57E0u,
+    0x12DA670u, 0x126B6E0u, 0x12675AEu, 0x9E5929u,
+    0xBA5771u, 0xBC57C4u, 0xBE3EA4u,
+    {0x48, 0x8d, 0x84, 0x24, 0x00, 0x04, 0x00, 0x00},
+    {0x4c, 0x89, 0xf8, 0x0f, 0x1f, 0x44, 0x00, 0x00},
+    0xBE46F7u, 0xBCBC90u,
+    0xBE1B6Eu, {0x4c, 0x8b, 0xa3, 0x20, 0x8f, 0x00, 0x00},
+    0x8079B1u, 0x797BF2u, 0x12E3490u,
+    0x12673B0u, {0x8b, 0x46, 0x24, 0x83, 0xf8, 0x4b},
+    0x9E58D2u, {0xe8, 0xd9, 0x7f, 0xff, 0x00},
+    0x9E8045u, 0x9E17F3u,
+    {0x7630CDu, 0x76599Du, 0x765A8Du, 0x7B9CEDu},
+    0xBE376Au, 0xBE3ED5u,
+    {0xBBEB97u, 0xBBFDD0u, 0xBBFFC3u},
+    {0xBC208Cu, 0xBC20A9u},
+    0xD66F80u, {0x48, 0x69, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
+    0xD6775Eu,
+    0x0u, 0x15DF8u, 0x16158u, 0x16170u, 0x161E0u, 0x164D8u,
+};
 
 bool str_eq(const char* a, const char* b) {
     if (!a || !b)
@@ -206,50 +321,66 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (!api->exe_sha256 || !str_eq(api->exe_sha256, kTargetExeSha256)) {
-        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27140130); skipping FSR");
+    const TemporalBuildTable* tbl = nullptr;
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+        tbl = &kBuild27184849;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
+        tbl = &kBuild27140130;
+    } else {
+        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping FSR");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
+    dt_off_renderer_tail = tbl->off_renderer_tail;
+    dt_off_world_draws = tbl->off_world_draws;
+    dt_off_world_tow_straight = tbl->off_world_tow_straight;
+    dt_off_world_tow_curved = tbl->off_world_tow_curved;
+    dt_off_world_skin_draws = tbl->off_world_skin_draws;
+    dt_off_world_sim_tick = tbl->off_world_sim_tick;
+
+    const uint32_t td = tbl->sdl_thunk_delta;
+    const uint32_t sd = tbl->sdl_slot_delta;
+    const uint32_t id = tbl->imgui_delta;
+
     // 1. Resolve all read-only game/SDL/UI RVAs relative to live ASLR exe_base.
-    dt_ptr_sdl_allowed_frames_slot = api->resolve_rva(0x1AE74E8u);
-    dt_ptr_dt_create_compute_pipeline = api->resolve_rva(0x135C180u);
-    dt_ptr_dt_create_texture = api->resolve_rva(0x135C1E0u);
-    dt_ptr_dt_release_texture = api->resolve_rva(0x135E940u);
-    dt_ptr_dt_begin_compute = api->resolve_rva(0x135BD60u);
-    dt_ptr_dt_bind_compute = api->resolve_rva(0x135BDB0u);
-    dt_ptr_dt_bind_compute_samplers = api->resolve_rva(0x135BDC0u);
-    dt_ptr_dt_push_compute_constants = api->resolve_rva(0x135E6F0u);
-    dt_ptr_dt_dispatch_compute = api->resolve_rva(0x135C510u);
-    dt_ptr_dt_end_compute = api->resolve_rva(0x135C600u);
-    dt_ptr_dt_wait_gpu = api->resolve_rva(0x135F9A0u);
-    dt_ptr_dt_create_gpu_shader = api->resolve_rva(0x135C1D0u);
-    dt_ptr_dt_create_graphics_pipeline = api->resolve_rva(0x135C1B0u);
-    dt_ptr_dt_release_gpu_shader = api->resolve_rva(0x135E930u);
-    dt_ptr_dt_end_render = api->resolve_rva(0x135C620u);
+    dt_ptr_sdl_allowed_frames_slot = api->resolve_rva(0x1AE74E8u + sd);
+    dt_ptr_dt_create_compute_pipeline = api->resolve_rva(0x135C180u + td);
+    dt_ptr_dt_create_texture = api->resolve_rva(0x135C1E0u + td);
+    dt_ptr_dt_release_texture = api->resolve_rva(0x135E940u + td);
+    dt_ptr_dt_begin_compute = api->resolve_rva(0x135BD60u + td);
+    dt_ptr_dt_bind_compute = api->resolve_rva(0x135BDB0u + td);
+    dt_ptr_dt_bind_compute_samplers = api->resolve_rva(0x135BDC0u + td);
+    dt_ptr_dt_push_compute_constants = api->resolve_rva(0x135E6F0u + td);
+    dt_ptr_dt_dispatch_compute = api->resolve_rva(0x135C510u + td);
+    dt_ptr_dt_end_compute = api->resolve_rva(0x135C600u + td);
+    dt_ptr_dt_wait_gpu = api->resolve_rva(0x135F9A0u + td);
+    dt_ptr_dt_create_gpu_shader = api->resolve_rva(0x135C1D0u + td);
+    dt_ptr_dt_create_graphics_pipeline = api->resolve_rva(0x135C1B0u + td);
+    dt_ptr_dt_release_gpu_shader = api->resolve_rva(0x135E930u + td);
+    dt_ptr_dt_end_render = api->resolve_rva(0x135C620u + td);
 
-    dt_ptr_dt_stock_mesh_draw = api->resolve_rva(0xBBD230u);
-    dt_ptr_dt_stock_vertex_uniform = api->resolve_rva(0x135E720u);
-    dt_ptr_dt_stock_toml_find = api->resolve_rva(0x19DD8B0u);
-    dt_ptr_dt_stock_toml_bool = api->resolve_rva(0x1986FC0u);
-    dt_ptr_dt_stock_toml_integer = api->resolve_rva(0x1986A50u);
-    dt_ptr_dt_stock_settings_equal = api->resolve_rva(0x9E0290u);
-    dt_ptr_dt_stock_stream_init = api->resolve_rva(0x1AA6E00u);
-    dt_ptr_dt_stock_fprintf = api->resolve_rva(0x18508A0u);
-    dt_ptr_dt_stock_render_size = api->resolve_rva(0xBA57E0u);
-    dt_ptr_dt_translate = api->resolve_rva(0x12DA670u);
-    dt_ptr_dt_ui_cursor = api->resolve_rva(0x176EA90u);
-    dt_ptr_dt_ui_set_cursor = api->resolve_rva(0x176EAB0u);
-    dt_ptr_dt_ui_available = api->resolve_rva(0x176F5F0u);
-    dt_ptr_dt_ui_draw_label = api->resolve_rva(0x126B6E0u);
-    dt_ptr_dt_ui_set_item_width = api->resolve_rva(0x176ED30u);
-    dt_ptr_dt_ui_begin_combo = api->resolve_rva(0x1800620u);
-    dt_ptr_dt_ui_end_combo = api->resolve_rva(0x1800C80u);
-    dt_ptr_dt_ui_selectable = api->resolve_rva(0x180FB10u);
-    dt_ptr_dt_ui_default_focus = api->resolve_rva(0x176FF60u);
+    dt_ptr_dt_stock_mesh_draw = api->resolve_rva(tbl->mesh_draw);
+    dt_ptr_dt_stock_vertex_uniform = api->resolve_rva(0x135E720u + td);
+    dt_ptr_dt_stock_toml_find = api->resolve_rva(tbl->toml_find);
+    dt_ptr_dt_stock_toml_bool = api->resolve_rva(tbl->toml_bool);
+    dt_ptr_dt_stock_toml_integer = api->resolve_rva(tbl->toml_integer);
+    dt_ptr_dt_stock_settings_equal = api->resolve_rva(tbl->settings_equal);
+    dt_ptr_dt_stock_stream_init = api->resolve_rva(tbl->stream_init);
+    dt_ptr_dt_stock_fprintf = api->resolve_rva(tbl->fprintf_fn);
+    dt_ptr_dt_stock_render_size = api->resolve_rva(tbl->render_size);
+    dt_ptr_dt_translate = api->resolve_rva(tbl->translate);
+    dt_ptr_dt_ui_cursor = api->resolve_rva(0x176EA90u + id);
+    dt_ptr_dt_ui_set_cursor = api->resolve_rva(0x176EAB0u + id);
+    dt_ptr_dt_ui_available = api->resolve_rva(0x176F5F0u + id);
+    dt_ptr_dt_ui_draw_label = api->resolve_rva(tbl->ui_draw_label);
+    dt_ptr_dt_ui_set_item_width = api->resolve_rva(0x176ED30u + id);
+    dt_ptr_dt_ui_begin_combo = api->resolve_rva(0x1800620u + id);
+    dt_ptr_dt_ui_end_combo = api->resolve_rva(0x1800C80u + id);
+    dt_ptr_dt_ui_selectable = api->resolve_rva(0x180FB10u + id);
+    dt_ptr_dt_ui_default_focus = api->resolve_rva(0x176FF60u + id);
 
-    dt_ptr_dt_temporal_graphics_continue = api->resolve_rva(0x12675AEu);
-    dt_ptr_dt_temporal_read_continue = api->resolve_rva(0x9E5929u);
+    dt_ptr_dt_temporal_graphics_continue = api->resolve_rva(tbl->graphics_continue);
+    dt_ptr_dt_temporal_read_continue = api->resolve_rva(tbl->read_continue);
 
 #define CHECK_OK(expr, label) do { \
     const uint32_t _rc = (expr); \
@@ -263,64 +394,64 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     {
         const uint8_t d0_exp = 4u, d0_new = 5u;
         const uint8_t d1_exp = 1u, d1_new = 0u;
-        const uint8_t rv_exp[8] = {0x48, 0x8d, 0x84, 0x24, 0x00, 0x04, 0x00, 0x00};
-        const uint8_t rv_new[8] = {0x4c, 0x89, 0xf8, 0x0f, 0x1f, 0x44, 0x00, 0x00};
-        CHECK_OK(api->patch_bytes(0xBA5771u, &d0_exp, &d0_new, 1), "depth usage");
-        CHECK_OK(api->patch_bytes(0xBC57C4u, &d1_exp, &d1_new, 1), "depth store");
-        CHECK_OK(api->patch_bytes(0xBE3EA4u, rv_exp, rv_new, 8), "rigid jitter view");
+        CHECK_OK(api->patch_bytes(tbl->depth_usage_rva, &d0_exp, &d0_new, 1), "depth usage");
+        CHECK_OK(api->patch_bytes(tbl->depth_store_rva, &d1_exp, &d1_new, 1), "depth store");
+        CHECK_OK(api->patch_bytes(tbl->rigid_jitter_rva, tbl->rigid_jitter_exp, tbl->rigid_jitter_new, 8), "rigid jitter view");
     }
 
     // 3. Camera capture + Halton jitter entry.
-    CHECK_OK(api->hook_call(0xBE46F7u, 0xBCBC90u, reinterpret_cast<void*>(&dt_capture_view), &dt_ptr_dt_stock_post), "capture_view");
-    {
-        const uint8_t jit_exp[7] = {0x4c, 0x8b, 0xa3, 0x20, 0x8f, 0x00, 0x00};
-        CHECK_OK(api->hook_jump(0xBE1B6Eu, jit_exp, 7, reinterpret_cast<void*>(&dt_jitter_view), &dt_ptr_dt_jitter_continue), "jitter_view");
-    }
+    void* fn_capture = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_capture_view_27184849) : reinterpret_cast<void*>(&dt_capture_view);
+    void* fn_jitter = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_jitter_view_27184849) : reinterpret_cast<void*>(&dt_jitter_view);
+    CHECK_OK(api->hook_call(tbl->scene_post_site, tbl->scene_post_target, fn_capture, &dt_ptr_dt_stock_post), "capture_view");
+    CHECK_OK(api->hook_jump(tbl->jitter_site, tbl->jitter_exp, 7, fn_jitter, &dt_ptr_dt_jitter_continue), "jitter_view");
 
     // 4. Chainable SDL present / swapchain hooks.
-    CHECK_OK(api->hook_sdl_thunk(0x135BE80u, 0x1AE50E0u, reinterpret_cast<void*>(&dt_present_blit), &dt_ptr_dt_stock_blit), "present_blit");
-    CHECK_OK(api->hook_sdl_thunk(0x135C410u, 0x1AE53A8u, reinterpret_cast<void*>(&dt_present_destroy_device), &dt_ptr_dt_stock_destroy_device), "present_destroy");
-    CHECK_OK(api->hook_sdl_thunk(0x135EEE0u, 0x1AE68A8u, reinterpret_cast<void*>(&dt_present_swapchain_params), &dt_ptr_dt_stock_swapchain_params), "swapchain_params");
-    CHECK_OK(api->hook_sdl_thunk(0x135F640u, 0x1AE6C28u, reinterpret_cast<void*>(&dt_present_submit), &dt_ptr_dt_stock_submit), "present_submit");
-    CHECK_OK(api->hook_sdl_thunk(0x1360810u, 0x1AE7500u, reinterpret_cast<void*>(&dt_present_wait_acquire), &dt_ptr_dt_stock_wait_acquire), "wait_acquire");
-    CHECK_OK(api->hook_call(0x8079B1u, 0x12E3490u, reinterpret_cast<void*>(&dt_present_wait_swapchain), &dt_ptr_dt_stock_wait_swapchain), "wait_swapchain_0");
-    CHECK_OK(api->hook_call(0x797BF2u, 0x12E3490u, reinterpret_cast<void*>(&dt_present_wait_swapchain), nullptr), "wait_swapchain_1");
+    CHECK_OK(api->hook_sdl_thunk(0x135BE80u + td, 0x1AE50E0u + sd, reinterpret_cast<void*>(&dt_present_blit), &dt_ptr_dt_stock_blit), "present_blit");
+    CHECK_OK(api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd, reinterpret_cast<void*>(&dt_present_destroy_device), &dt_ptr_dt_stock_destroy_device), "present_destroy");
+    CHECK_OK(api->hook_sdl_thunk(0x135EEE0u + td, 0x1AE68A8u + sd, reinterpret_cast<void*>(&dt_present_swapchain_params), &dt_ptr_dt_stock_swapchain_params), "swapchain_params");
+    CHECK_OK(api->hook_sdl_thunk(0x135F640u + td, 0x1AE6C28u + sd, reinterpret_cast<void*>(&dt_present_submit), &dt_ptr_dt_stock_submit), "present_submit");
+    CHECK_OK(api->hook_sdl_thunk(0x1360810u + td, 0x1AE7500u + sd, reinterpret_cast<void*>(&dt_present_wait_acquire), &dt_ptr_dt_stock_wait_acquire), "wait_acquire");
+    CHECK_OK(api->hook_call(tbl->wait_swapchain_0, tbl->wait_swapchain_target, reinterpret_cast<void*>(&dt_present_wait_swapchain), &dt_ptr_dt_stock_wait_swapchain), "wait_swapchain_0");
+    CHECK_OK(api->hook_call(tbl->wait_swapchain_1, tbl->wait_swapchain_target, reinterpret_cast<void*>(&dt_present_wait_swapchain), nullptr), "wait_swapchain_1");
 
     // 5. Settings -> Graphics Upscaler/Preset UI & TOML persistence hooks.
-    {
-        const uint8_t gfx_exp[6] = {0x8b, 0x46, 0x24, 0x83, 0xf8, 0x4b};
-        const uint8_t rd_exp[5] = {0xe8, 0xd9, 0x7f, 0xff, 0x00};
-        CHECK_OK(api->hook_jump(0x12673B0u, gfx_exp, 6, reinterpret_cast<void*>(&dt_temporal_graphics_hook), nullptr), "graphics_ui");
-        CHECK_OK(api->hook_jump(0x9E58D2u, rd_exp, 5, reinterpret_cast<void*>(&dt_temporal_read_settings_hook), nullptr), "read_settings");
-    }
-    CHECK_OK(api->hook_call(0x9E8045u, 0x9E0290u, reinterpret_cast<void*>(&dt_temporal_settings_equal), &dt_ptr_dt_stock_settings_equal), "settings_equal");
-    CHECK_OK(api->hook_call(0x9E17F3u, 0x1AA6E00u, reinterpret_cast<void*>(&dt_temporal_write_settings_hook), &dt_ptr_dt_stock_stream_init), "write_settings");
-    CHECK_OK(api->hook_call(0x7630CDu, 0xBA57E0u, reinterpret_cast<void*>(&dt_temporal_render_size), &dt_ptr_dt_stock_render_size), "render_size_0");
-    CHECK_OK(api->hook_call(0x76599Du, 0xBA57E0u, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_1");
-    CHECK_OK(api->hook_call(0x765A8Du, 0xBA57E0u, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_2");
-    CHECK_OK(api->hook_call(0x7B9CEDu, 0xBA57E0u, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_3");
+    void* fn_gfx = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_temporal_graphics_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_graphics_hook);
+    void* fn_read = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_temporal_read_settings_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_read_settings_hook);
+    void* fn_write = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_temporal_write_settings_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_write_settings_hook);
+    CHECK_OK(api->hook_jump(tbl->graphics_ui_site, tbl->graphics_ui_exp, 6, fn_gfx, nullptr), "graphics_ui");
+    CHECK_OK(api->hook_jump(tbl->read_settings_site, tbl->read_settings_exp, 5, fn_read, nullptr), "read_settings");
+    CHECK_OK(api->hook_call(tbl->settings_equal_site, tbl->settings_equal, reinterpret_cast<void*>(&dt_temporal_settings_equal), &dt_ptr_dt_stock_settings_equal), "settings_equal");
+    CHECK_OK(api->hook_call(tbl->write_settings_site, tbl->stream_init, fn_write, &dt_ptr_dt_stock_stream_init), "write_settings");
+    CHECK_OK(api->hook_call(tbl->render_size_sites[0], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), &dt_ptr_dt_stock_render_size), "render_size_0");
+    CHECK_OK(api->hook_call(tbl->render_size_sites[1], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_1");
+    CHECK_OK(api->hook_call(tbl->render_size_sites[2], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_2");
+    CHECK_OK(api->hook_call(tbl->render_size_sites[3], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_3");
 
     // 6. Rigid & skinned mesh draw capture for motion replay.
-    CHECK_OK(api->hook_call(0xBE376Au, 0xBBD230u, reinterpret_cast<void*>(&dt_track_mesh), &dt_ptr_dt_stock_mesh_draw), "draw_site_0");
-    CHECK_OK(api->hook_call(0xBE3ED5u, 0xBBD230u, reinterpret_cast<void*>(&dt_track_mesh), nullptr), "draw_site_1");
-    CHECK_OK(api->hook_sdl_thunk(0x135BD80u, 0x1AE5060u, reinterpret_cast<void*>(&dt_track_render), &dt_ptr_stock_begin_render), "track_render");
-    CHECK_OK(api->hook_sdl_thunk(0x135BE20u, 0x1AE50B0u, reinterpret_cast<void*>(&dt_track_pipeline), &dt_ptr_stock_bind_graphics), "track_pipeline");
-    CHECK_OK(api->hook_sdl_thunk(0x135BE30u, 0x1AE50B8u, reinterpret_cast<void*>(&dt_track_indices), &dt_ptr_stock_bind_index), "track_indices");
-    CHECK_OK(api->hook_sdl_thunk(0x135BE40u, 0x1AE50C0u, reinterpret_cast<void*>(&dt_track_vertices), &dt_ptr_stock_bind_vertex), "track_vertices");
-    CHECK_OK(api->hook_sdl_thunk(0x135C550u, 0x1AE5448u, reinterpret_cast<void*>(&dt_track_indexed), &dt_ptr_stock_draw_indexed), "track_indexed");
-    CHECK_OK(api->hook_sdl_thunk(0x135C570u, 0x1AE5458u, reinterpret_cast<void*>(&dt_track_primitives), &dt_ptr_stock_draw_primitives), "track_primitives");
+    CHECK_OK(api->hook_call(tbl->draw_site_0, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh), &dt_ptr_dt_stock_mesh_draw), "draw_site_0");
+    CHECK_OK(api->hook_call(tbl->draw_site_1, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh), nullptr), "draw_site_1");
+    CHECK_OK(api->hook_sdl_thunk(0x135BD80u + td, 0x1AE5060u + sd, reinterpret_cast<void*>(&dt_track_render), &dt_ptr_stock_begin_render), "track_render");
+    CHECK_OK(api->hook_sdl_thunk(0x135BE20u + td, 0x1AE50B0u + sd, reinterpret_cast<void*>(&dt_track_pipeline), &dt_ptr_stock_bind_graphics), "track_pipeline");
+    CHECK_OK(api->hook_sdl_thunk(0x135BE30u + td, 0x1AE50B8u + sd, reinterpret_cast<void*>(&dt_track_indices), &dt_ptr_stock_bind_index), "track_indices");
+    CHECK_OK(api->hook_sdl_thunk(0x135BE40u + td, 0x1AE50C0u + sd, reinterpret_cast<void*>(&dt_track_vertices), &dt_ptr_stock_bind_vertex), "track_vertices");
+    CHECK_OK(api->hook_sdl_thunk(0x135C550u + td, 0x1AE5448u + sd, reinterpret_cast<void*>(&dt_track_indexed), &dt_ptr_stock_draw_indexed), "track_indexed");
+    CHECK_OK(api->hook_sdl_thunk(0x135C570u + td, 0x1AE5458u + sd, reinterpret_cast<void*>(&dt_track_primitives), &dt_ptr_stock_draw_primitives), "track_primitives");
 
-    CHECK_OK(api->hook_call(0xBBEB97u, 0x135E720u, reinterpret_cast<void*>(&dt_upload_rigid), &dt_ptr_dt_stock_vertex_uniform), "rigid_u_0");
-    CHECK_OK(api->hook_call(0xBBFDD0u, 0x135E720u, reinterpret_cast<void*>(&dt_upload_rigid), nullptr), "rigid_u_1");
-    CHECK_OK(api->hook_call(0xBBFFC3u, 0x135E720u, reinterpret_cast<void*>(&dt_upload_rigid), nullptr), "rigid_u_2");
-    CHECK_OK(api->hook_call(0xBC208Cu, 0x135E720u, reinterpret_cast<void*>(&dt_upload_skin), nullptr), "skin_u_0");
-    CHECK_OK(api->hook_call(0xBC20A9u, 0x135E720u, reinterpret_cast<void*>(&dt_upload_skin), nullptr), "skin_u_1");
+    void* fn_rigid = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_upload_rigid_27184849) : reinterpret_cast<void*>(&dt_upload_rigid);
+    void* fn_skin = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_upload_skin_27184849) : reinterpret_cast<void*>(&dt_upload_skin);
+    const uint32_t vuni = 0x135E720u + td;
+    CHECK_OK(api->hook_call(tbl->rigid_u_sites[0], vuni, fn_rigid, &dt_ptr_dt_stock_vertex_uniform), "rigid_u_0");
+    CHECK_OK(api->hook_call(tbl->rigid_u_sites[1], vuni, fn_rigid, nullptr), "rigid_u_1");
+    CHECK_OK(api->hook_call(tbl->rigid_u_sites[2], vuni, fn_rigid, nullptr), "rigid_u_2");
+    CHECK_OK(api->hook_call(tbl->skin_u_sites[0], vuni, fn_skin, nullptr), "skin_u_0");
+    CHECK_OK(api->hook_call(tbl->skin_u_sites[1], vuni, fn_skin, nullptr), "skin_u_1");
 
     {
-        const uint8_t tb_exp[15] = {0x48, 0x69, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0};
         const uint8_t te_exp[10] = {0x49, 0xb8, 0x35, 0xc2, 0x72, 0x4f, 0x23, 0x2c, 0xf7, 0x34};
-        CHECK_OK(api->hook_jump(0xD66F80u, tb_exp, 15, reinterpret_cast<void*>(&dt_begin_tow_range), &dt_ptr_dt_tow_begin_continue), "tow_begin");
-        CHECK_OK(api->hook_jump(0xD6775Eu, te_exp, 10, reinterpret_cast<void*>(&dt_end_tow_range), &dt_ptr_dt_tow_end_continue), "tow_end");
+        void* fn_tb = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_begin_tow_range_27184849) : reinterpret_cast<void*>(&dt_begin_tow_range);
+        void* fn_te = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_end_tow_range_27184849) : reinterpret_cast<void*>(&dt_end_tow_range);
+        CHECK_OK(api->hook_jump(tbl->tow_begin_site, tbl->tow_begin_exp, 15, fn_tb, &dt_ptr_dt_tow_begin_continue), "tow_begin");
+        CHECK_OK(api->hook_jump(tbl->tow_end_site, te_exp, 10, fn_te, &dt_ptr_dt_tow_end_continue), "tow_end");
     }
 
 #undef CHECK_OK

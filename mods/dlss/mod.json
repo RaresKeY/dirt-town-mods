@@ -2,11 +2,16 @@
   "schema": 2,
   "id": "dlss",
   "name": "Dirt Town DLSS & DLAA",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "summary": "Standalone native D3D12 NVIDIA DLSS and DLAA runtime plugin with camera, rigid mesh, and avatar motion vectors, Halton jitter fix, swapchain latency fix, and persistent Graphics settings.",
   "steam_app_id": "5275590",
-  "steam_build_id": "27140130",
-  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "steam_build_id": "27184849",
+  "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+  "supported_steam_builds": ["27184849", "27140130"],
+  "supported_exe_sha256": [
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+  ],
   "plugin": {
     "dll": "dlss.dll",
     "abi_version": 1,

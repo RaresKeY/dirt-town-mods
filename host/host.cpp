@@ -142,9 +142,16 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
-constexpr uint32_t kGraphicsTailCallRva = 0x12675AEu;
-constexpr uint32_t kGraphicsTailTargetRva = 0x1297860u;
+
+constexpr uint32_t kGraphicsTailCall27184849Rva = 0x12D99E7u;
+constexpr uint32_t kGraphicsTailTarget27184849Rva = 0x130A2A0u;
+constexpr uint32_t kGraphicsRowHeightOff27184849 = 0xC4u;
+
+constexpr uint32_t kGraphicsTailCall27140130Rva = 0x12675AEu;
+constexpr uint32_t kGraphicsTailTarget27140130Rva = 0x1297860u;
+constexpr uint32_t kGraphicsRowHeightOff27140130 = 0x50u;
 
 constexpr size_t kTrampolineCapacity = 64 * 1024;
 constexpr size_t kMaxHooks = 128;
@@ -179,10 +186,12 @@ struct DiscoveredPlugin {
     char dll_rel[128];
     char req_build[32];
     char req_sha[65];
+    char supported_shas[512];
     char conflicts[2304];
     char requires_list[1024];
     int32_t priority;
     bool enabled;
+    bool allow_unknown_build;
 };
 
 HMODULE g_real_version = nullptr;
@@ -212,6 +221,8 @@ size_t g_jump_hook_count = 0;
 GraphicsRowRecord g_graphics_rows[kMaxGraphicsRows]{};
 size_t g_graphics_row_count = 0;
 bool g_graphics_tail_hooked = false;
+uint32_t g_graphics_row_height_off = kGraphicsRowHeightOff27184849;
+bool g_graphics_row_height_indirect = false;
 
 DiscoveredPlugin g_plugins[kMaxMods]{};
 size_t g_plugin_count = 0;
@@ -677,15 +688,154 @@ uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, v
 extern "C" void dt_host_graphics_row_trampoline();
 extern "C" void* dt_host_stock_graphics_tail = nullptr;
 
+bool find_pe_section(const char* sec_name, uint32_t& out_va, uint32_t& out_size) {
+    out_va = 0;
+    out_size = 0;
+    const auto* base = reinterpret_cast<const uint8_t*>(g_exe_base);
+    if (!base || g_exe_image_size < 0x200u)
+        return false;
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, base + 0x3C, 4);
+    if (pe_off + 24u > g_exe_image_size)
+        return false;
+    uint16_t num_sections = 0;
+    uint16_t opt_size = 0;
+    memcpy(&num_sections, base + pe_off + 6u, 2);
+    memcpy(&opt_size, base + pe_off + 20u, 2);
+    const size_t sec_table = static_cast<size_t>(pe_off) + 24u + opt_size;
+    if (sec_table + static_cast<size_t>(num_sections) * 40u > g_exe_image_size)
+        return false;
+    const size_t want_len = cstr_len(sec_name);
+    for (uint16_t i = 0; i < num_sections; ++i) {
+        const uint8_t* sh = base + sec_table + static_cast<size_t>(i) * 40u;
+        bool match = true;
+        for (size_t k = 0; k < 8u; ++k) {
+            const char c = (k < want_len) ? sec_name[k] : '\0';
+            if (static_cast<char>(sh[k]) != c) {
+                match = false;
+                break;
+            }
+        }
+        if (!match)
+            continue;
+        uint32_t vsize = 0, vaddr = 0;
+        memcpy(&vsize, sh + 8u, 4);
+        memcpy(&vaddr, sh + 12u, 4);
+        if (vaddr >= g_exe_image_size)
+            return false;
+        if (vsize > g_exe_image_size - vaddr)
+            vsize = g_exe_image_size - vaddr;
+        out_va = vaddr;
+        out_size = vsize;
+        return true;
+    }
+    return false;
+}
+
+/* Forwards-compatible fail-closed scanner for the Settings -> Graphics tail call on unknown builds.
+ * Anchors on unique "\0Mirrors\0" in .rdata and unique "E8 rel32; 48 8D 0D disp32" referencing it. */
+bool scan_graphics_tail_hook(uint32_t& out_call_rva, uint32_t& out_target_rva,
+                             uint32_t& out_row_off, bool& out_indirect) {
+    uint32_t text_va = 0, text_sz = 0, rdata_va = 0, rdata_sz = 0;
+    if (!find_pe_section(".text", text_va, text_sz) || !find_pe_section(".rdata", rdata_va, rdata_sz))
+        return false;
+    const auto* base = reinterpret_cast<const uint8_t*>(g_exe_base);
+
+    static constexpr char kMirrorsPat[] = "\0Mirrors";
+    uint32_t mirrors_rva = 0;
+    uint32_t mirrors_hits = 0;
+    for (uint32_t off = 0; off + 9u <= rdata_sz; ++off) {
+        const uint8_t* p = base + rdata_va + off;
+        if (p[0] == 0u && bytes_equal(reinterpret_cast<const char*>(p + 1), kMirrorsPat + 1, 7u) && p[8] == 0u) {
+            mirrors_rva = rdata_va + off + 1u;
+            ++mirrors_hits;
+        }
+    }
+    if (mirrors_hits != 1u)
+        return false;
+
+    uint32_t call_rva = 0;
+    uint32_t target_rva = 0;
+    uint32_t call_hits = 0;
+    for (uint32_t off = 5u; off + 7u <= text_sz; ++off) {
+        const uint32_t lea_rva = text_va + off;
+        const uint8_t* p = base + lea_rva;
+        if (p[0] != 0x48u || p[1] != 0x8Du || p[2] != 0x0Du)
+            continue;
+        int32_t disp = 0;
+        memcpy(&disp, p + 3, 4);
+        const int64_t ref = static_cast<int64_t>(lea_rva + 7u) + disp;
+        if (ref != static_cast<int64_t>(mirrors_rva))
+            continue;
+        if (base[lea_rva - 5u] != 0xE8u)
+            continue;
+        int32_t rel = 0;
+        memcpy(&rel, base + lea_rva - 4u, 4);
+        const int64_t tgt = static_cast<int64_t>(lea_rva) + rel;
+        if (tgt < static_cast<int64_t>(text_va) || tgt >= static_cast<int64_t>(text_va + text_sz))
+            continue;
+        call_rva = lea_rva - 5u;
+        target_rva = static_cast<uint32_t>(tgt);
+        ++call_hits;
+    }
+    if (call_hits != 1u)
+        return false;
+
+    // Look within 96 bytes after lea rcx, ["Mirrors"] for:
+    //   48 8B 84 24 <u32 ptr_slot>  (mov rax, [rsp+ptr_slot])
+    //   C4 E3 79 21 00 10           (vinsertps $0x10, (%rax), %xmm0, %xmm0)
+    const uint32_t scan_start = call_rva + 12u;
+    const uint32_t scan_end = (scan_start + 96u <= text_va + text_sz) ? (scan_start + 96u) : (text_va + text_sz);
+    for (uint32_t r = scan_start; r + 14u <= scan_end; ++r) {
+        const uint8_t* q = base + r;
+        if (q[0] == 0x48u && q[1] == 0x8Bu && q[2] == 0x84u && q[3] == 0x24u
+            && q[8] == 0xC4u && q[9] == 0xE3u && q[10] == 0x79u && q[11] == 0x21u
+            && q[12] == 0x00u && q[13] == 0x10u) {
+            uint32_t slot_off = 0;
+            memcpy(&slot_off, q + 4, 4);
+            if (slot_off < 0x1000u) {
+                out_call_rva = call_rva;
+                out_target_rva = target_rva;
+                out_row_off = slot_off;
+                out_indirect = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
     if (!cb)
         return DT_MOD_ERR_INVALID_ARG;
     if (g_graphics_row_count >= kMaxGraphicsRows)
         return DT_MOD_ERR_LIMIT_REACHED;
     if (!g_graphics_tail_hooked) {
+        uint32_t call_rva = 0;
+        uint32_t target_rva = 0;
+        uint32_t row_off = 0;
+        bool indirect = false;
+        if (cstr_eq(g_build_id, "27184849")) {
+            call_rva = kGraphicsTailCall27184849Rva;
+            target_rva = kGraphicsTailTarget27184849Rva;
+            row_off = kGraphicsRowHeightOff27184849;
+            indirect = false;
+        } else if (cstr_eq(g_build_id, "27140130")) {
+            call_rva = kGraphicsTailCall27140130Rva;
+            target_rva = kGraphicsTailTarget27140130Rva;
+            row_off = kGraphicsRowHeightOff27140130;
+            indirect = false;
+        } else if (scan_graphics_tail_hook(call_rva, target_rva, row_off, indirect)) {
+            host_log(DT_LOG_INFO, "host", "Resolved Settings -> Graphics tail hook via signature fallback on unknown build");
+        } else {
+            host_log(DT_LOG_WARN, "host", "Unsupported build for register_graphics_row (signature scan did not uniquely match)");
+            return DT_MOD_ERR_UNSUPPORTED_BUILD;
+        }
+        g_graphics_row_height_off = row_off;
+        g_graphics_row_height_indirect = indirect;
         const uint32_t rc = api_hook_call(
-            kGraphicsTailCallRva,
-            kGraphicsTailTargetRva,
+            call_rva,
+            target_rva,
             reinterpret_cast<void*>(&dt_host_graphics_row_trampoline),
             &dt_host_stock_graphics_tail
         );
@@ -793,6 +943,48 @@ void extract_conflicts(const char* text, DiscoveredPlugin& plugin) {
 
 void extract_requires(const char* text, DiscoveredPlugin& plugin) {
     extract_json_array_raw(text, "requires", plugin.requires_list, sizeof(plugin.requires_list));
+}
+
+void extract_supported_shas(const char* text, DiscoveredPlugin& plugin) {
+    extract_json_array_raw(text, "supported_exe_sha256", plugin.supported_shas, sizeof(plugin.supported_shas));
+}
+
+bool extract_json_bool(const char* text, const char* key) {
+    const char* value = find_json_value(text, key);
+    if (!value)
+        return false;
+    return bytes_equal(value, "true", 4u);
+}
+
+bool json_array_contains_string(const char* raw_array, const char* needle) {
+    const size_t nlen = cstr_len(needle);
+    if (!nlen || !raw_array)
+        return false;
+    const char* cursor = raw_array;
+    while (*cursor) {
+        if (*cursor++ != '"')
+            continue;
+        const char* start = cursor;
+        while (*cursor && *cursor != '"')
+            ++cursor;
+        if (static_cast<size_t>(cursor - start) == nlen && bytes_equal(start, needle, nlen))
+            return true;
+        if (*cursor)
+            ++cursor;
+    }
+    return false;
+}
+
+bool plugin_supports_running_exe(const DiscoveredPlugin& p) {
+    if (!g_exe_sha256[0])
+        return p.allow_unknown_build;
+    if (!p.req_sha[0] && !p.supported_shas[0])
+        return true;
+    if (p.req_sha[0] && cstr_eq(p.req_sha, g_exe_sha256))
+        return true;
+    if (p.supported_shas[0] && json_array_contains_string(p.supported_shas, g_exe_sha256))
+        return true;
+    return p.allow_unknown_build;
 }
 
 bool requires_satisfied(const DiscoveredPlugin& plugin, const uint8_t* enabled, char* missing_out, size_t missing_cap) {
@@ -1096,7 +1288,18 @@ void* dt_resolve_version_export(uint32_t idx) {
     return fn;
 }
 
-void dt_host_dispatch_graphics_rows(void* settings_ptr, float row_height) {
+void dt_host_dispatch_graphics_rows(void* settings_ptr, const uint8_t* caller_rsp) {
+    float row_height = 0.0f;
+    if (caller_rsp) {
+        if (g_graphics_row_height_indirect) {
+            const float* ptr = nullptr;
+            memcpy(&ptr, caller_rsp + g_graphics_row_height_off, sizeof(ptr));
+            if (ptr)
+                row_height = *ptr;
+        } else {
+            memcpy(&row_height, caller_rsp + g_graphics_row_height_off, sizeof(float));
+        }
+    }
     for (size_t i = 0; i < g_graphics_row_count; ++i)
         g_graphics_rows[i].fn(settings_ptr, row_height, g_graphics_rows[i].user_data);
 }
@@ -1136,11 +1339,13 @@ void dt_host_bootstrap() {
     utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
     g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
 
-    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.3.0 (ABI v1) starting");
+    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.4.0 (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip plugins.
     if (compute_exe_sha256(exe_path_w, g_exe_sha256)) {
-        if (cstr_eq(g_exe_sha256, kStockBuild27140130Sha))
+        if (cstr_eq(g_exe_sha256, kStockBuild27184849Sha))
+            cstr_copy(g_build_id, sizeof(g_build_id), "27184849");
+        else if (cstr_eq(g_exe_sha256, kStockBuild27140130Sha))
             cstr_copy(g_build_id, sizeof(g_build_id), "27140130");
         else
             cstr_copy(g_build_id, sizeof(g_build_id), "unknown");
@@ -1204,6 +1409,8 @@ void dt_host_bootstrap() {
             cstr_copy(p.dll_rel, sizeof(p.dll_rel), dll_rel);
             extract_json_string(json_buf, "steam_build_id", p.req_build, sizeof(p.req_build));
             extract_json_string(json_buf, "stock_exe_sha256", p.req_sha, sizeof(p.req_sha));
+            extract_supported_shas(json_buf, p);
+            p.allow_unknown_build = extract_json_bool(json_buf, "allow_unknown_build");
             extract_conflicts(json_buf, p);
             extract_requires(json_buf, p);
             p.priority = 50;
@@ -1260,7 +1467,7 @@ void dt_host_bootstrap() {
             host_log(DT_LOG_INFO, "host", msg);
             continue;
         }
-        if (p.req_sha[0] && g_exe_sha256[0] && !cstr_eq(p.req_sha, g_exe_sha256)) {
+        if (!plugin_supports_running_exe(p)) {
             char msg[220];
             cstr_copy(msg, sizeof(msg), "Skipping plugin '");
             cstr_append(msg, sizeof(msg), p.id);

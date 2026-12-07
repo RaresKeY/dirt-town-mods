@@ -99,7 +99,7 @@ struct HeliState {
     bool hover_lock_toggle = false;   // J toggles persistent Hold Grade / Hover Lock
     bool hover_trim_active = false;   // Space held OR J active in air
     bool cab_camera = false;          // C toggles Chase <-> Cab cockpit
-    bool help_open = true;            // H toggles compact controls card
+    bool help_open = false;           // H toggles compact controls card (hidden by default like vanilla cars!)
     bool landing_lights = false;      // L toggles twin chin searchlights
     bool doors_open = false;          // O toggles crew doors
     bool wipers_on = false;           // P toggles curved-glass wipers
@@ -156,7 +156,7 @@ struct HeliState {
     float chase_pitch_rad = 0.30f;    // ~17 deg chase elevation
     float chase_distance = 13.4f;     // Matches Dirt Town chase.drive.distance = 13.4!
     float cab_look_yaw = 0.0f;
-    float cab_look_pitch = -0.06f;
+    float cab_look_pitch = -0.10f;
     Vec3d cam_pos{0.0, 2.0, 12.0};
     bool cam_initialized = false;
 
@@ -241,13 +241,13 @@ struct HeliState {
             if (in.trig_camera) {
                 cab_camera = !cab_camera;
                 cab_look_yaw = 0.0f;
-                cab_look_pitch = -0.06f;
+                cab_look_pitch = -0.10f;
             }
             if (in.trig_snap_behind) {
                 chase_yaw_offset = 0.0f;
                 chase_pitch_rad = 0.28f;
                 cab_look_yaw = 0.0f;
-                cab_look_pitch = -0.06f;
+                cab_look_pitch = -0.10f;
             }
             if (in.trig_lights) landing_lights = !landing_lights;
             if (in.trig_doors) {
@@ -438,8 +438,9 @@ struct HeliState {
     void compute_camera(float dt, GroundQueryFn ground_fn, void* user,
                         double out_pos[3], float& out_yaw, float& out_pitch, float& out_roll, float& out_fov) {
         if (cab_camera) {
-            // Pilot eye right inside cockpit (-0.44, 1.82, -0.68) with smooth mouse freelook!
-            Vec3d eye = local_to_world({-0.44f, 1.82f, -0.68f});
+            // Pilot eye cleanly seated inside the CRS Quartz QH-400 cockpit (-0.44, 1.84, -0.64),
+            // looking at the 6-pack & center stack cleanly clear of seat backrest (-0.29) and top visor!
+            Vec3d eye = local_to_world({-0.44f, 1.84f, -0.64f});
             Mat3 look_local = Mat3::rot_y(cab_look_yaw).mul(Mat3::rot_x(cab_look_pitch));
             Mat3 look_world = basis.mul(look_local);
             Vec3 fwd = -look_world.c2;
@@ -450,7 +451,7 @@ struct HeliState {
             out_yaw = atan2f_fast(fwd.x, -fwd.z);
             out_pitch = asinf_fast(clampf(fwd.y, -0.995f, 0.995f));
             out_roll = -asinf_fast(clampf(right.y, -0.65f, 0.65f)) * 0.65f;
-            out_fov = 76.0f; // Wide aviation cockpit FOV (Dirt Town cab.fov_deg = 80)
+            out_fov = 78.0f; // Panoramic cab FOV matching Dirt Town cab.fov_deg = 80
             cam_pos = eye;
             cam_initialized = true;
             return;
@@ -502,7 +503,7 @@ struct HeliState {
         out_fov = 60.0f;
     }
 
-    // Build all 30 part local-to-helicopter transforms (used directly by the SDL3 GPU renderer!)
+    // Build all articulated part local-to-helicopter transforms (including live 3D cockpit gauges!)
     void compute_part_matrices(const qh_mesh::PartDesc* parts, uint32_t part_count,
                                Mat3 out_rot[qh_mesh::kMaxParts], Vec3 out_pos[qh_mesh::kMaxParts]) const {
         using namespace qh_mesh;
@@ -512,8 +513,19 @@ struct HeliState {
         float wiper_ang = wiper_sweep * 48.0f * kDegToRad;
         Vec3 wiper_ax_l = normalize({-0.14f, 0.71f, -0.69f});
         Vec3 wiper_ax_r = normalize({0.14f, 0.71f, -0.69f});
+        // Exact CRS Near_Body_Detail pilot 6-pack bezel slope (11.48 deg)
+        constexpr float kSinDash = 0.19901f;
+        constexpr float kCosDash = 0.98000f;
+        const Vec3 dash_nrm{0.0f, kSinDash, kCosDash};
+        const Vec3 dash_up{0.0f, kCosDash, -kSinDash};
+
         Mat3 cyc_r = Mat3::rot_x(cyclic_pitch * 0.24f).mul(Mat3::rot_z(-cyclic_roll * 0.24f));
         Mat3 col_r = Mat3::rot_x(clampf(collective, 0.0f, 1.0f) * 0.50f);
+
+        // Live 3D gauge needle angles around dash_nrm (+angle = CCW left, -angle = CW right)
+        float rpm_ang = (135.0f - clampf(rotor_nr, 0.0f, 1.12f) * 225.0f) * kDegToRad;
+        float spd_ang = (135.0f - clampf((airspeed * 3.6f) / 180.0f, 0.0f, 1.0f) * 270.0f) * kDegToRad;
+        float alt_ang = (135.0f - clampf(altitude_agl / 100.0f, 0.0f, 1.0f) * 270.0f) * kDegToRad;
 
         for (uint32_t i = 0; i < part_count && i < kMaxParts; ++i) {
             Vec3 orig{parts[i].origin[0], parts[i].origin[1], parts[i].origin[2]};
@@ -535,9 +547,16 @@ struct HeliState {
                 case PART_COPEDAL_LEFT: lo = {0.0f, 0.0f, pedal_cmd * 0.045f}; break;
                 case PART_PEDAL_RIGHT:
                 case PART_COPEDAL_RIGHT: lo = {0.0f, 0.0f, -pedal_cmd * 0.045f}; break;
-                case PART_SWEPT_MAIN_DISC: {
-                    // Tilt disc slightly with cyclic flapping!
+                case PART_SWEPT_MAIN_DISC:
                     lr = Mat3::rot_x(disc_pitch * 0.45f).mul(Mat3::rot_z(-disc_roll * 0.45f));
+                    break;
+                case PART_NEEDLE_RPM: lr = Mat3::rot_axis(dash_nrm, rpm_ang); break;
+                case PART_NEEDLE_SPEED: lr = Mat3::rot_axis(dash_nrm, spd_ang); break;
+                case PART_NEEDLE_ALT: lr = Mat3::rot_axis(dash_nrm, alt_ang); break;
+                case PART_ATTITUDE_BALL: {
+                    lr = Mat3::rot_axis(dash_nrm, clampf(bank_rad, -1.2f, 1.2f));
+                    float pitch_shift = clampf(-pitch_rad * 0.032f, -0.020f, 0.020f);
+                    lo = dash_up * pitch_shift;
                     break;
                 }
                 default: break;

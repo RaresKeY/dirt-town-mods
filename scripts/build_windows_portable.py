@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 
@@ -147,7 +147,7 @@ def portable_readme() -> bytes:
         "3. Click 'Import Mod ZIP...' and select one or more compatible plugin archives",
         "   (DLSS, FSR, Outlines, Resolution Picker, Tow-Chain Optimization, etc.).",
         "4. Check every mod you want active simultaneously, confirm your Steam Dirt Town",
-        "   folder (Build 27140130), provide any required local vendor DLL",
+        "   folder (Build 27184849 or 27140130), provide any required local vendor DLL",
         "   (e.g. nvngx_dlss.dll for DLSS or amd_fidelityfx_upscaler_dx12.dll for FSR),",
         "   and click 'Apply to Steam'.",
         "   - Installs runtime\\version.dll + enabled mods\\<id>\\ + dt_mods.toml.",
@@ -198,7 +198,10 @@ def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path)
         raise ValueError("Missing python/LICENSE.txt in runtime archive")
 
     loader_dir = ROOT / "loader"
-    for fname in ("main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
+    for fname in (
+        "main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
+    ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
 
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)

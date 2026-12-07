@@ -24,7 +24,8 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
+REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 
 @dataclass(frozen=True)
@@ -35,7 +36,7 @@ class PluginReleaseSpec:
 
 
 PLUGINS: tuple[PluginReleaseSpec, ...] = (
-    PluginReleaseSpec("core-mp-optimizations", "dirt-town-core-mp-optimizations", needs_dxc=False),
+    PluginReleaseSpec("core-optimizations", "dirt-town-core-optimizations", needs_dxc=False),
     PluginReleaseSpec("dlss", "dirt-town-dlss-dlaa", needs_dxc=True),
     PluginReleaseSpec("fsr", "dirt-town-fsr", needs_dxc=True),
     PluginReleaseSpec("ingame-control", "dirt-town-ingame-control"),
@@ -43,7 +44,7 @@ PLUGINS: tuple[PluginReleaseSpec, ...] = (
     PluginReleaseSpec("outlines", "dirt-town-outlines", needs_dxc=False),
     PluginReleaseSpec("qh400-helicopter", "dirt-town-qh400-helicopter", needs_dxc=True),
     PluginReleaseSpec("resolution-picker", "dirt-town-resolution-picker", needs_dxc=False),
-    PluginReleaseSpec("sixteen-player-coop", "dirt-town-sixteen-player-coop", needs_dxc=False),
+    PluginReleaseSpec("multiplayer-optimizations", "dirt-town-multiplayer-optimizations", needs_dxc=False),
     PluginReleaseSpec("tow-optimization", "dirt-town-tow-optimization", needs_dxc=False),
 )
 
@@ -140,7 +141,10 @@ def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
-    for name in ("main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
+    for name in (
+        "main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
+    ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
@@ -171,6 +175,38 @@ def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
         entries[doc] = read_entry(ROOT / doc)
 
     dest = out_dir / f"dirt-town-native-mod-loader-{VERSION}-b{BUILD_ID}.zip"
+    write_zip(dest, entries)
+    return dest
+
+
+def build_runtime_only_zip(out_dir: Path, host_dll: Path, source_revision: str | None = None) -> Path:
+    """Build the minimal 3-file Runtime Only ZIP (runtime/version.dll, README.md, SHA256SUMS)."""
+    verify_win64_dll(host_dll)
+    rev = source_revision or "main"
+    readme = (
+        f"# Dirt Town Native Mod Runtime {VERSION}\n\n"
+        f"Runtime Only for Steam build {BUILD_ID} (with backwards compatibility for build 27140130). "
+        "This is the host required by In-game Mod Control and other compatible Dirt Town plugins. "
+        "It hooks the game in memory to load plugins, checks the stock game build, and leaves the game executable unchanged on disk. "
+        "It works offline.\n\n"
+        "1. Close Dirt Town. In Steam, use **Manage → Browse local files**.\n"
+        "2. Extract this ZIP and copy `runtime/version.dll` beside `dirttown.exe`. "
+        "If that name is already in use, identify the existing loader before replacing its file.\n"
+        "3. Copy each compatible plugin's `mod.json` and DLL into `mods/<id>/` in that game folder, "
+        "using the manifest's `id` as the folder name. To add **MODS / F6**, install In-game Mod Control separately in `mods/ingame-control/`.\n"
+        '4. On Linux or Steam Deck using Proton, set the game\'s Steam launch option to `WINEDLLOVERRIDES="version=n,b" %command%`.\n'
+        "5. Launch Dirt Town. Use **Apply** in the mod menu and restart the game for checkbox changes to take effect.\n\n"
+        "To remove this runtime, close the game and remove the `version.dll` you copied from this ZIP. "
+        "Remove individual plugins by moving their folders out of `mods/`.\n\n"
+        f"[Runtime source]({REPO_URL}/tree/{rev}/host) · "
+        f"[Authorship and AI disclosure]({REPO_URL}/tree/{rev}/PROVENANCE.md)\n\n"
+        "Build with Clang and LLD from the linked source checkout using `python3 host/build.py --out version.dll`.\n"
+    ).encode("utf-8")
+    entries: dict[str, tuple[bytes, int]] = {
+        "runtime/version.dll": (host_dll.read_bytes(), 0o644),
+        "README.md": (readme, 0o644),
+    }
+    dest = out_dir / f"dirt-town-native-mod-loader-runtime-{VERSION}-b{BUILD_ID}.zip"
     write_zip(dest, entries)
     return dest
 
@@ -253,6 +289,7 @@ def build_shader_pack_zip(
     materials_build_dir: Path,
     out_dir: Path,
     work_dir: Path,
+    legacy_builds: list[tuple[str, Path, Path]] | None = None,
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
     manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
@@ -277,8 +314,27 @@ def build_shader_pack_zip(
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
+    primary_by_stem: dict[str, bytes] = {}
     for pfile in patch_files:
-        entries[f"patches/{pfile.name}"] = (pfile.read_bytes(), 0o644)
+        data = pfile.read_bytes()
+        entries[f"patches/{pfile.name}"] = (data, 0o644)
+        primary_by_stem[pfile.stem] = data
+
+    # Include build-specific .dxilpatch deltas only for shaders whose stock bytecode differs on legacy builds.
+    legacy_added = 0
+    for legacy_bid, legacy_stock_dir, legacy_mat_dir in (legacy_builds or []):
+        legacy_stage = work_dir / f"{spec.slug}-{legacy_bid}"
+        legacy_stage.mkdir(parents=True, exist_ok=True)
+        legacy_pack = legacy_mat_dir / spec.source_subdir
+        if spec.has_atlas:
+            legacy_patches, _ = builder.build_shader_pack(legacy_stock_dir, legacy_pack, legacy_stage)
+        else:
+            legacy_patches = builder.build_shader_pack(legacy_stock_dir, legacy_pack / "shaders", legacy_stage)
+        for pfile in legacy_patches:
+            data = pfile.read_bytes()
+            if primary_by_stem.get(pfile.stem) != data:
+                entries[f"patches/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
+                legacy_added += 1
 
     file_entries: dict[str, tuple[Path, int]] = {}
     if atlas_path is not None:
@@ -286,7 +342,8 @@ def build_shader_pack_zip(
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip_with_files(dest, entries, file_entries)
-    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches -> {dest.name} ({dest.stat().st_size} B)")
+    extra = f" (+{legacy_added} legacy)" if legacy_added else ""
+    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches{extra} -> {dest.name} ({dest.stat().st_size} B)")
     return dest
 
 
@@ -296,6 +353,11 @@ def main() -> int:
     parser.add_argument("--shader-dir", type=Path, help="Directory containing precompiled motion DXIL shaders")
     parser.add_argument("--stock-shaders", type=Path, help="Local stock Dirt Town shaders/ dir (for shader-pack deltas)")
     parser.add_argument("--materials-build", type=Path, help="Built shader/atlas packs dir containing shaders-v2, textures-v2, combined-v2")
+    parser.add_argument(
+        "--legacy-materials", nargs=3, action="append", metavar=("BUILD_ID", "STOCK_SHADERS", "MATERIALS_BUILD"),
+        help="Optional legacy build stock shaders + materials build for backwards-compatible .dxilpatch deltas",
+    )
+    parser.add_argument("--source-revision", help="Optional git commit hash linked in Runtime Only README.md")
     parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
     parser.add_argument("--only", action="append", help="Optional plugin or shader-pack slug filter (repeatable)")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for release ZIPs and SHA256SUMS")
@@ -326,6 +388,8 @@ def main() -> int:
 
         loader_zip = build_loader_zip(out_dir, host_dll)
         print(f"Built {loader_zip.name} ({loader_zip.stat().st_size} B)")
+        runtime_zip = build_runtime_only_zip(out_dir, host_dll, source_revision=args.source_revision)
+        print(f"Built {runtime_zip.name} ({runtime_zip.stat().st_size} B)")
 
         needs_motion_shaders = any(p.slug in {"dlss", "fsr"} for p in selected)
         dxc_resolved = args.dxc.expanduser().resolve() if args.dxc else None
@@ -353,6 +417,10 @@ def main() -> int:
         for spec in selected:
             build_plugin_zip(spec, out_dir, work, shaders, dxc_resolved)
 
+        legacy_builds = [
+            (bid, Path(stock_dir).expanduser().resolve(), Path(mat_dir).expanduser().resolve())
+            for bid, stock_dir, mat_dir in (args.legacy_materials or [])
+        ]
         for sp_spec in selected_packs:
             build_shader_pack_zip(
                 sp_spec,
@@ -360,6 +428,7 @@ def main() -> int:
                 args.materials_build.expanduser().resolve(),
                 out_dir,
                 work,
+                legacy_builds=legacy_builds,
             )
 
     sums_lines = []

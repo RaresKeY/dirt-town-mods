@@ -64,7 +64,55 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
-constexpr char kTargetExeSha256[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+struct Qh400BuildTable {
+    uint32_t depth_store_rva;
+    uint32_t query_terrain;
+    uint32_t query_water;
+    uint32_t jolt_set_active;
+    uint32_t avatar_seat_sync;
+    uint32_t settings_dir;
+    uint32_t menu_open_flag;
+    uint32_t sdl_thunk_delta;
+    uint32_t sdl_slot_delta;
+    uint32_t imgui_delta;
+    uint32_t ui_draw_label;
+    uint32_t ui_translate;
+    uint32_t update_camera_site;
+    uint32_t update_camera_target;
+    uint32_t scene_post_site;
+    uint32_t scene_post_target;
+    uint32_t imgui_render_site;
+    uint32_t imgui_render_target;
+    uint32_t off_world_physics;
+    uint32_t off_world_first_walker;
+    uint32_t off_world_machines;
+    uint32_t off_world_local_slot;
+    uint32_t off_avatar_jolt_body;
+    uint32_t off_avatar_pos;
+    uint32_t off_avatar_riding;
+    uint32_t renderer_tail_delta;
+};
+
+constexpr Qh400BuildTable kBuild27184849 = {
+    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x44CE70u, 0x647610u, 0x1B6AFF0u,
+    0x73200u, 0x780E0u, 0x73340u, 0x12DDBA0u, 0x134D3B0u,
+    0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u, 0x7CB05Au, 0x18152F0u,
+    0x48C0u, 0x14E10u, 0x14EE0u, 0x153B4u,
+    0xDA0u, 0xE80u, 0xF40u, 0x48u,
+};
+
+constexpr Qh400BuildTable kBuild27140130 = {
+    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x42A9B0u, 0x617550u, 0x1AF2E90u,
+    0x0u, 0x0u, 0x0u, 0x126B6E0u, 0x12DA670u,
+    0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u, 0x798BDAu, 0x17A1FB0u,
+    0x4890u, 0x14B90u, 0x14C60u, 0x15134u,
+    0xD80u, 0xE60u, 0xF20u, 0x0u,
+};
+
+const Qh400BuildTable* g_build = &kBuild27184849;
 constexpr char kLogTag[] = "qh400";
 constexpr char kConfigFile[] = "/settings.qh400.toml";
 
@@ -418,10 +466,10 @@ qh::GroundSample query_ground_cb(double x, double z, float ref_y, void* user) {
 void* find_local_avatar(void* world) {
     if (!world) return nullptr;
     const auto* w = static_cast<const uint8_t*>(world);
-    size_t first_walker = *reinterpret_cast<const size_t*>(w + 0x14b90);
-    auto* m_begin = *reinterpret_cast<void* const* const*>(w + 0x14c60);
-    auto* m_end = *reinterpret_cast<void* const* const*>(w + 0x14c68);
-    int32_t slot = *reinterpret_cast<const int32_t*>(w + 0x15134);
+    size_t first_walker = *reinterpret_cast<const size_t*>(w + g_build->off_world_first_walker);
+    auto* m_begin = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines);
+    auto* m_end = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines + 8u);
+    int32_t slot = *reinterpret_cast<const int32_t*>(w + g_build->off_world_local_slot);
     if (!m_begin || !m_end || m_end <= m_begin || slot < 0) return nullptr;
     size_t count = static_cast<size_t>(m_end - m_begin);
     size_t idx = first_walker + static_cast<size_t>(slot);
@@ -609,7 +657,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     if (!world || !camera) return;
 
     void* avatar = find_local_avatar(world);
-    void* physics = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(world) + 0x4890);
+    void* physics = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(world) + g_build->off_world_physics);
 
     double player_x = camera->pos_x;
     double player_y = camera->pos_y;
@@ -619,9 +667,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     if (avatar) {
         const auto* av = static_cast<const uint8_t*>(avatar);
-        jolt_body_id = *reinterpret_cast<const uint32_t*>(av + 0xd80);
-        const auto* av_pos = reinterpret_cast<const double*>(av + 0xe60);
-        int32_t riding = *reinterpret_cast<const int32_t*>(av + 0xf20);
+        jolt_body_id = *reinterpret_cast<const uint32_t*>(av + g_build->off_avatar_jolt_body);
+        const auto* av_pos = reinterpret_cast<const double*>(av + g_build->off_avatar_pos);
+        int32_t riding = *reinterpret_cast<const int32_t*>(av + g_build->off_avatar_riding);
         g_player_on_foot = (riding < 0);
         if (av_pos[0] == av_pos[0] && av_pos[1] == av_pos[1]) {
             player_x = av_pos[0];
@@ -757,7 +805,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     if (g_heli.occupied) {
         if (avatar && physics) {
-            qh::Vec3d seat_p = g_heli.local_to_world({-0.44f, 1.05f, -0.68f});
+            qh::Vec3d seat_p = g_heli.local_to_world({-0.44f, 1.04f, -0.52f});
             sync_avatar_to_world_pos(avatar, physics, dt, seat_p.x, seat_p.y, seat_p.z, -g_heli.heading_rad);
         }
         double cpos[3]{};
@@ -776,7 +824,8 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
     if (g_in_gameplay && g_heli.spawned) {
-        g_renderer.draw_frame(renderer, cmd, view, g_heli);
+        bool hover_outline = (!g_heli.occupied && g_player_on_foot && g_dist_to_player < 7.5f);
+        g_renderer.draw_frame(renderer, cmd, view, g_heli, hover_outline);
         if (!g_logged_first_render && g_renderer.frames_drawn > 0) {
             g_logged_first_render = true;
             host_log(DT_LOG_INFO, "First live QH-400 D3D12 frame rendered into HDR scene + normal_depth + depth");
@@ -852,86 +901,95 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (!api->exe_sha256 || !str_eq(api->exe_sha256, kTargetExeSha256)) {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27140130); skipping QH-400");
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+        g_build = &kBuild27184849;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
+        g_build = &kBuild27140130;
+    } else {
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping QH-400");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
     g_host_api = *api;
+    g_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
 
     // Preserve scene depth buffer (STORE=0) even when dlss.dll is not installed.
     {
-        auto* depth_store_byte = static_cast<const uint8_t*>(api->resolve_rva(0xBC57C4u));
+        auto* depth_store_byte = static_cast<const uint8_t*>(api->resolve_rva(g_build->depth_store_rva));
         if (depth_store_byte && *depth_store_byte == 1u) {
             const uint8_t exp = 1u, rep = 0u;
-            api->patch_bytes(0xBC57C4u, &exp, &rep, 1);
+            api->patch_bytes(g_build->depth_store_rva, &exp, &rep, 1);
         }
     }
 
-    g_query_terrain = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(0xC4E680u));
-    g_query_water = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(0xC4F530u));
-    g_jolt_set_active = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(0x2E2A20u));
-    g_avatar_seat_sync = reinterpret_cast<AvatarSeatSyncFn>(api->resolve_rva(0x42A9B0u));
-    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(0x617550u));
-    g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(0x1AF2E90u));
+    const uint32_t td = g_build->sdl_thunk_delta;
+    const uint32_t sd = g_build->sdl_slot_delta;
+    const uint32_t id = g_build->imgui_delta;
+
+    g_query_terrain = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
+    g_query_water = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
+    g_jolt_set_active = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
+    g_avatar_seat_sync = reinterpret_cast<AvatarSeatSyncFn>(api->resolve_rva(g_build->avatar_seat_sync));
+    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
+    g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
 
     auto& gpu = g_renderer.gpu;
-    gpu.create_buffer    = reinterpret_cast<decltype(gpu.create_buffer)>(api->resolve_rva(0x135C170u));
-    gpu.release_buffer   = reinterpret_cast<decltype(gpu.release_buffer)>(api->resolve_rva(0x135E8E0u));
-    gpu.create_xfer      = reinterpret_cast<decltype(gpu.create_xfer)>(api->resolve_rva(0x135C1F0u));
-    gpu.release_xfer     = reinterpret_cast<decltype(gpu.release_xfer)>(api->resolve_rva(0x135E950u));
-    gpu.map_xfer         = reinterpret_cast<decltype(gpu.map_xfer)>(api->resolve_rva(0x135E3B0u));
-    gpu.unmap_xfer       = reinterpret_cast<decltype(gpu.unmap_xfer)>(api->resolve_rva(0x135F800u));
-    gpu.begin_copy       = reinterpret_cast<decltype(gpu.begin_copy)>(api->resolve_rva(0x135BD70u));
-    gpu.upload_buf       = reinterpret_cast<decltype(gpu.upload_buf)>(api->resolve_rva(0x135F8C0u));
-    gpu.end_copy         = reinterpret_cast<decltype(gpu.end_copy)>(api->resolve_rva(0x135C610u));
-    gpu.create_shader    = reinterpret_cast<decltype(gpu.create_shader)>(api->resolve_rva(0x135C1D0u));
-    gpu.release_shader   = reinterpret_cast<decltype(gpu.release_shader)>(api->resolve_rva(0x135E930u));
-    gpu.create_pipeline  = reinterpret_cast<decltype(gpu.create_pipeline)>(api->resolve_rva(0x135C1B0u));
-    gpu.release_pipeline = reinterpret_cast<decltype(gpu.release_pipeline)>(api->resolve_rva(0x135E910u));
-    gpu.begin_render     = reinterpret_cast<decltype(gpu.begin_render)>(api->resolve_rva(0x135BD80u));
-    gpu.end_render       = reinterpret_cast<decltype(gpu.end_render)>(api->resolve_rva(0x135C620u));
-    gpu.bind_pipeline    = reinterpret_cast<decltype(gpu.bind_pipeline)>(api->resolve_rva(0x135BE20u));
-    gpu.bind_vertex      = reinterpret_cast<decltype(gpu.bind_vertex)>(api->resolve_rva(0x135BE40u));
-    gpu.bind_index       = reinterpret_cast<decltype(gpu.bind_index)>(api->resolve_rva(0x135BE30u));
-    gpu.set_viewport     = reinterpret_cast<decltype(gpu.set_viewport)>(api->resolve_rva(0x135EF00u));
-    gpu.set_scissor      = reinterpret_cast<decltype(gpu.set_scissor)>(api->resolve_rva(0x135EEC0u));
-    gpu.push_vs_uniform  = reinterpret_cast<decltype(gpu.push_vs_uniform)>(api->resolve_rva(0x135E720u));
-    gpu.push_ps_uniform  = reinterpret_cast<decltype(gpu.push_ps_uniform)>(api->resolve_rva(0x135E710u));
-    gpu.draw_indexed     = reinterpret_cast<decltype(gpu.draw_indexed)>(api->resolve_rva(0x135C550u));
+    gpu.create_buffer    = reinterpret_cast<decltype(gpu.create_buffer)>(api->resolve_rva(0x135C170u + td));
+    gpu.release_buffer   = reinterpret_cast<decltype(gpu.release_buffer)>(api->resolve_rva(0x135E8E0u + td));
+    gpu.create_xfer      = reinterpret_cast<decltype(gpu.create_xfer)>(api->resolve_rva(0x135C1F0u + td));
+    gpu.release_xfer     = reinterpret_cast<decltype(gpu.release_xfer)>(api->resolve_rva(0x135E950u + td));
+    gpu.map_xfer         = reinterpret_cast<decltype(gpu.map_xfer)>(api->resolve_rva(0x135E3B0u + td));
+    gpu.unmap_xfer       = reinterpret_cast<decltype(gpu.unmap_xfer)>(api->resolve_rva(0x135F800u + td));
+    gpu.begin_copy       = reinterpret_cast<decltype(gpu.begin_copy)>(api->resolve_rva(0x135BD70u + td));
+    gpu.upload_buf       = reinterpret_cast<decltype(gpu.upload_buf)>(api->resolve_rva(0x135F8C0u + td));
+    gpu.end_copy         = reinterpret_cast<decltype(gpu.end_copy)>(api->resolve_rva(0x135C610u + td));
+    gpu.create_shader    = reinterpret_cast<decltype(gpu.create_shader)>(api->resolve_rva(0x135C1D0u + td));
+    gpu.release_shader   = reinterpret_cast<decltype(gpu.release_shader)>(api->resolve_rva(0x135E930u + td));
+    gpu.create_pipeline  = reinterpret_cast<decltype(gpu.create_pipeline)>(api->resolve_rva(0x135C1B0u + td));
+    gpu.release_pipeline = reinterpret_cast<decltype(gpu.release_pipeline)>(api->resolve_rva(0x135E910u + td));
+    gpu.begin_render     = reinterpret_cast<decltype(gpu.begin_render)>(api->resolve_rva(0x135BD80u + td));
+    gpu.end_render       = reinterpret_cast<decltype(gpu.end_render)>(api->resolve_rva(0x135C620u + td));
+    gpu.bind_pipeline    = reinterpret_cast<decltype(gpu.bind_pipeline)>(api->resolve_rva(0x135BE20u + td));
+    gpu.bind_vertex      = reinterpret_cast<decltype(gpu.bind_vertex)>(api->resolve_rva(0x135BE40u + td));
+    gpu.bind_index       = reinterpret_cast<decltype(gpu.bind_index)>(api->resolve_rva(0x135BE30u + td));
+    gpu.set_viewport     = reinterpret_cast<decltype(gpu.set_viewport)>(api->resolve_rva(0x135EF00u + td));
+    gpu.set_scissor      = reinterpret_cast<decltype(gpu.set_scissor)>(api->resolve_rva(0x135EEC0u + td));
+    gpu.push_vs_uniform  = reinterpret_cast<decltype(gpu.push_vs_uniform)>(api->resolve_rva(0x135E720u + td));
+    gpu.push_ps_uniform  = reinterpret_cast<decltype(gpu.push_ps_uniform)>(api->resolve_rva(0x135E710u + td));
+    gpu.draw_indexed     = reinterpret_cast<decltype(gpu.draw_indexed)>(api->resolve_rva(0x135C550u + td));
 
-    g_sdl_get_gamepads     = reinterpret_cast<SdlGetGamepadsFn>(api->resolve_rva(0x135D180u));
-    g_sdl_open_gamepad     = reinterpret_cast<SdlOpenGamepadFn>(api->resolve_rva(0x135E580u));
-    g_sdl_get_gp_axis      = reinterpret_cast<SdlGetGamepadAxisFn>(api->resolve_rva(0x135CEB0u));
-    g_sdl_get_gp_btn       = reinterpret_cast<SdlGetGamepadBtnFn>(api->resolve_rva(0x135CEE0u));
-    g_sdl_open_audio       = reinterpret_cast<SdlOpenAudioStreamFn>(api->resolve_rva(0x135E550u));
-    g_sdl_put_audio        = reinterpret_cast<SdlPutAudioDataFn>(api->resolve_rva(0x135E730u));
-    g_sdl_resume_audio     = reinterpret_cast<SdlResumeAudioFn>(api->resolve_rva(0x135EBE0u));
-    g_sdl_get_audio_queued = reinterpret_cast<SdlGetAudioQueuedFn>(api->resolve_rva(0x135CB00u));
-    g_sdl_destroy_audio    = reinterpret_cast<SdlDestroyAudioFn>(api->resolve_rva(0x135C3D0u));
+    g_sdl_get_gamepads     = reinterpret_cast<SdlGetGamepadsFn>(api->resolve_rva(0x135D180u + td));
+    g_sdl_open_gamepad     = reinterpret_cast<SdlOpenGamepadFn>(api->resolve_rva(0x135E580u + td));
+    g_sdl_get_gp_axis      = reinterpret_cast<SdlGetGamepadAxisFn>(api->resolve_rva(0x135CEB0u + td));
+    g_sdl_get_gp_btn       = reinterpret_cast<SdlGetGamepadBtnFn>(api->resolve_rva(0x135CEE0u + td));
+    g_sdl_open_audio       = reinterpret_cast<SdlOpenAudioStreamFn>(api->resolve_rva(0x135E550u + td));
+    g_sdl_put_audio        = reinterpret_cast<SdlPutAudioDataFn>(api->resolve_rva(0x135E730u + td));
+    g_sdl_resume_audio     = reinterpret_cast<SdlResumeAudioFn>(api->resolve_rva(0x135EBE0u + td));
+    g_sdl_get_audio_queued = reinterpret_cast<SdlGetAudioQueuedFn>(api->resolve_rva(0x135CB00u + td));
+    g_sdl_destroy_audio    = reinterpret_cast<SdlDestroyAudioFn>(api->resolve_rva(0x135C3D0u + td));
 
-    g_slot_sdl_load_file   = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u));
-    g_slot_sdl_save_file   = static_cast<void* const*>(api->resolve_rva(0x1AE7458u));
-    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u));
-    g_slot_sdl_free        = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u));
+    g_slot_sdl_load_file   = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u + sd));
+    g_slot_sdl_save_file   = static_cast<void* const*>(api->resolve_rva(0x1AE7458u + sd));
+    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u + sd));
+    g_slot_sdl_free        = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u + sd));
 
-    g_ui.get_io            = reinterpret_cast<decltype(g_ui.get_io)>(api->resolve_rva(0x17659E0u));
-    g_ui.get_main_viewport = reinterpret_cast<decltype(g_ui.get_main_viewport)>(api->resolve_rva(0x1775BD0u));
-    g_ui.get_fg_drawlist   = reinterpret_cast<decltype(g_ui.get_fg_drawlist)>(api->resolve_rva(0x1765C20u));
-    g_ui.add_line          = reinterpret_cast<decltype(g_ui.add_line)>(api->resolve_rva(0x17C88D0u));
-    g_ui.add_rect          = reinterpret_cast<decltype(g_ui.add_rect)>(api->resolve_rva(0x17C89D0u));
-    g_ui.add_rect_filled   = reinterpret_cast<decltype(g_ui.add_rect_filled)>(api->resolve_rva(0x17C8AE0u));
-    g_ui.add_text          = reinterpret_cast<decltype(g_ui.add_text)>(api->resolve_rva(0x17DE300u));
-    g_ui.cursor            = reinterpret_cast<decltype(g_ui.cursor)>(api->resolve_rva(0x176EA90u));
-    g_ui.set_cursor        = reinterpret_cast<decltype(g_ui.set_cursor)>(api->resolve_rva(0x176EAB0u));
-    g_ui.available         = reinterpret_cast<decltype(g_ui.available)>(api->resolve_rva(0x176F5F0u));
-    g_ui.draw_label        = reinterpret_cast<decltype(g_ui.draw_label)>(api->resolve_rva(0x126B6E0u));
-    g_ui.set_item_width    = reinterpret_cast<decltype(g_ui.set_item_width)>(api->resolve_rva(0x176ED30u));
-    g_ui.begin_combo       = reinterpret_cast<decltype(g_ui.begin_combo)>(api->resolve_rva(0x1800620u));
-    g_ui.end_combo         = reinterpret_cast<decltype(g_ui.end_combo)>(api->resolve_rva(0x1800C80u));
-    g_ui.selectable        = reinterpret_cast<decltype(g_ui.selectable)>(api->resolve_rva(0x180FB10u));
-    g_ui.default_focus     = reinterpret_cast<decltype(g_ui.default_focus)>(api->resolve_rva(0x176FF60u));
-    g_ui.translate         = reinterpret_cast<decltype(g_ui.translate)>(api->resolve_rva(0x12DA670u));
+    g_ui.get_io            = reinterpret_cast<decltype(g_ui.get_io)>(api->resolve_rva(0x17659E0u + id));
+    g_ui.get_main_viewport = reinterpret_cast<decltype(g_ui.get_main_viewport)>(api->resolve_rva(0x1775BD0u + id));
+    g_ui.get_fg_drawlist   = reinterpret_cast<decltype(g_ui.get_fg_drawlist)>(api->resolve_rva(0x1765C20u + id));
+    g_ui.add_line          = reinterpret_cast<decltype(g_ui.add_line)>(api->resolve_rva(0x17C88D0u + id));
+    g_ui.add_rect          = reinterpret_cast<decltype(g_ui.add_rect)>(api->resolve_rva(0x17C89D0u + id));
+    g_ui.add_rect_filled   = reinterpret_cast<decltype(g_ui.add_rect_filled)>(api->resolve_rva(0x17C8AE0u + id));
+    g_ui.add_text          = reinterpret_cast<decltype(g_ui.add_text)>(api->resolve_rva(0x17DE300u + id));
+    g_ui.cursor            = reinterpret_cast<decltype(g_ui.cursor)>(api->resolve_rva(0x176EA90u + id));
+    g_ui.set_cursor        = reinterpret_cast<decltype(g_ui.set_cursor)>(api->resolve_rva(0x176EAB0u + id));
+    g_ui.available         = reinterpret_cast<decltype(g_ui.available)>(api->resolve_rva(0x176F5F0u + id));
+    g_ui.draw_label        = reinterpret_cast<decltype(g_ui.draw_label)>(api->resolve_rva(g_build->ui_draw_label));
+    g_ui.set_item_width    = reinterpret_cast<decltype(g_ui.set_item_width)>(api->resolve_rva(0x176ED30u + id));
+    g_ui.begin_combo       = reinterpret_cast<decltype(g_ui.begin_combo)>(api->resolve_rva(0x1800620u + id));
+    g_ui.end_combo         = reinterpret_cast<decltype(g_ui.end_combo)>(api->resolve_rva(0x1800C80u + id));
+    g_ui.selectable        = reinterpret_cast<decltype(g_ui.selectable)>(api->resolve_rva(0x180FB10u + id));
+    g_ui.default_focus     = reinterpret_cast<decltype(g_ui.default_focus)>(api->resolve_rva(0x176FF60u + id));
+    g_ui.translate         = reinterpret_cast<decltype(g_ui.translate)>(api->resolve_rva(g_build->ui_translate));
 
 #define CHECK_OK(expr, label) do { \
     const uint32_t _rc = (expr); \
@@ -941,18 +999,18 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } \
 } while (0)
 
-    CHECK_OK(api->hook_call(0x797EE4u, 0x7726A0u, reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera), "update_camera");
-    CHECK_OK(api->hook_call(0xBE46F7u, 0xBCBC90u, reinterpret_cast<void*>(&hook_scene_post), &g_orig_scene_post), "scene_post");
-    CHECK_OK(api->hook_call(0x798BDAu, 0x17A1FB0u, reinterpret_cast<void*>(&hook_imgui_render), &g_orig_imgui_render), "imgui_render");
-    CHECK_OK(api->hook_sdl_thunk(0x135C410u, 0x1AE53A8u, reinterpret_cast<void*>(&hook_destroy_device), &g_orig_destroy_device), "destroy_device");
-    CHECK_OK(api->hook_sdl_thunk(0x135E690u, 0x1AE6488u, reinterpret_cast<void*>(&hook_sdl_poll_event), &g_orig_poll_event), "poll_event");
-    CHECK_OK(api->hook_sdl_thunk(0x135D500u, 0x1AE5BE8u, reinterpret_cast<void*>(&hook_sdl_get_kbd_state), &g_orig_get_kbd_state), "get_kbd_state");
+    CHECK_OK(api->hook_call(g_build->update_camera_site, g_build->update_camera_target, reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera), "update_camera");
+    CHECK_OK(api->hook_call(g_build->scene_post_site, g_build->scene_post_target, reinterpret_cast<void*>(&hook_scene_post), &g_orig_scene_post), "scene_post");
+    CHECK_OK(api->hook_call(g_build->imgui_render_site, g_build->imgui_render_target, reinterpret_cast<void*>(&hook_imgui_render), &g_orig_imgui_render), "imgui_render");
+    CHECK_OK(api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd, reinterpret_cast<void*>(&hook_destroy_device), &g_orig_destroy_device), "destroy_device");
+    CHECK_OK(api->hook_sdl_thunk(0x135E690u + td, 0x1AE6488u + sd, reinterpret_cast<void*>(&hook_sdl_poll_event), &g_orig_poll_event), "poll_event");
+    CHECK_OK(api->hook_sdl_thunk(0x135D500u + td, 0x1AE5BE8u + sd, reinterpret_cast<void*>(&hook_sdl_get_kbd_state), &g_orig_get_kbd_state), "get_kbd_state");
 
     api->register_graphics_row(&on_graphics_row, nullptr);
 
 #undef CHECK_OK
 
-    api->log(DT_LOG_INFO, kLogTag, "Quartz QH-400 Utility Helicopter plugin initialized (v0.1.0)");
+    api->log(DT_LOG_INFO, kLogTag, "Quartz QH-400 Utility Helicopter plugin initialized (v0.2.0)");
     return DT_MOD_OK;
 }
 

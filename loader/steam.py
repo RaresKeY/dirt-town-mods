@@ -10,7 +10,7 @@ import sys
 
 
 APP_ID = "5275590"
-BUILD = "27140130"
+BUILD = "27184849"
 
 
 def vdf(text: str) -> dict:

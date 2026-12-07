@@ -82,7 +82,57 @@ void dt_chain_node_sort_hook();
 
 namespace {
 
-constexpr char kTargetExeSha256[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+struct TowBuildTable {
+    uint32_t chain_alloc;
+    uint32_t chain_free;
+    uint32_t proxy_get_support;
+    uint32_t tow_delta;        // +0x73200 for almost all tow functions on 27184849
+    uint32_t closest_point;
+    uint32_t scratch_0;
+    uint32_t scratch_1;
+    uint32_t scratch_2;
+    uint8_t e1_exp[24];
+    uint8_t e2_exp[23];
+    uint32_t solve_vel_site;
+    uint32_t line_tail_delta;
+};
+
+constexpr TowBuildTable kBuild27184849 = {
+    0x1B43C40u, 0x1B43BC0u, 0x1A08780u, 0x73200u, 0x137FEF0u,
+    0x1374B7Bu, 0x1374B9Eu, 0x1375230u,
+    {
+        0x4c, 0x89, 0xf9, 0xe8, 0x9a, 0xf0, 0x7c, 0x00,
+        0x4d, 0x89, 0xf8, 0x31, 0xd2, 0x48, 0x89, 0xc1,
+        0xe8, 0x1d, 0xd8, 0x55, 0x00, 0x49, 0x89, 0xc1,
+    },
+    {
+        0x4d, 0x85, 0xc9, 0x0f, 0x84, 0x37, 0x02, 0x00,
+        0x00, 0x4c, 0x89, 0xfa, 0x4c, 0x89, 0xc9, 0xc5,
+        0xf8, 0x77, 0xe8, 0x99, 0xe9, 0x7c, 0x00,
+    },
+    0x1918289u,
+    0x10u,
+};
+
+constexpr TowBuildTable kBuild27140130 = {
+    0x1ACC5C0u, 0x1ACC540u, 0x1993260u, 0x0u, 0x130CCC0u,
+    0x1301AAAu, 0x1301ACDu, 0x130211Fu,
+    {
+        0x4c, 0x89, 0xf9, 0xe8, 0xeb, 0xaa, 0x7c, 0x00,
+        0x4d, 0x89, 0xf8, 0x31, 0xd2, 0x48, 0x89, 0xc1,
+        0xe8, 0x6e, 0xd5, 0x55, 0x00, 0x49, 0x89, 0xc1,
+    },
+    {
+        0x4d, 0x85, 0xc9, 0x0f, 0x84, 0x38, 0x02, 0x00,
+        0x00, 0x4c, 0x89, 0xfa, 0x4c, 0x89, 0xc9, 0xc5,
+        0xf8, 0x77, 0xe8, 0x2a, 0xa4, 0x7c, 0x00,
+    },
+    0x18A39A9u,
+    0x0u,
+};
 
 bool str_eq(const char* a, const char* b) {
     if (!a || !b)
@@ -125,8 +175,13 @@ bool cpu_supports_avx2_fma() {
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
-    if (!api->exe_sha256 || !str_eq(api->exe_sha256, kTargetExeSha256)) {
-        api->log(DT_LOG_WARN, "tow-optimization", "Unsupported Dirt Town build (requires Steam build 27140130); skipping");
+    const TowBuildTable* tbl = nullptr;
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+        tbl = &kBuild27184849;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
+        tbl = &kBuild27140130;
+    } else {
+        api->log(DT_LOG_WARN, "tow-optimization", "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
     if (!cpu_supports_avx2_fma()) {
@@ -134,14 +189,17 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
-    dt_ptr_dt_chain_alloc = api->resolve_rva(0x1ACC5C0u);
-    dt_ptr_dt_chain_free = api->resolve_rva(0x1ACC540u);
-    dt_ptr_dt_stock_proxy_get_support = api->resolve_rva(0x1993260u);
-    dt_ptr_dt_stock_build_base = api->resolve_rva(0x132C320u);
-    dt_ptr_dt_stock_closest_point = api->resolve_rva(0x130CCC0u);
-    dt_ptr_dt_stock_build_and_solve = api->resolve_rva(0x130DFB0u);
-    dt_ptr_dt_stock_solve_velocity_constraint = api->resolve_rva(0x1312330u);
-    dt_ptr_stock_node_sort_continue = api->resolve_rva(0x13187F1u);
+    const uint32_t d = tbl->tow_delta;
+    dt_chain_state.line_tail_delta = tbl->line_tail_delta;
+
+    dt_ptr_dt_chain_alloc = api->resolve_rva(tbl->chain_alloc);
+    dt_ptr_dt_chain_free = api->resolve_rva(tbl->chain_free);
+    dt_ptr_dt_stock_proxy_get_support = api->resolve_rva(tbl->proxy_get_support);
+    dt_ptr_dt_stock_build_base = api->resolve_rva(0x132C320u + d);
+    dt_ptr_dt_stock_closest_point = api->resolve_rva(tbl->closest_point);
+    dt_ptr_dt_stock_build_and_solve = api->resolve_rva(0x130DFB0u + d);
+    dt_ptr_dt_stock_solve_velocity_constraint = api->resolve_rva(0x1312330u + d);
+    dt_ptr_stock_node_sort_continue = api->resolve_rva(0x13187F1u + d);
 
 #define CHECK_OK(expr, label) do { \
     const uint32_t _rc = (expr); \
@@ -155,59 +213,49 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     {
         const uint8_t e0_exp[8] = {0x4c, 0x8d, 0x3c, 0xc5, 0x00, 0x00, 0x00, 0x00};
         const uint8_t e0_new[8] = {0x49, 0x89, 0xc7, 0x49, 0xc1, 0xe7, 0x04, 0x90};
-        const uint8_t e1_exp[24] = {
-            0x4c, 0x89, 0xf9, 0xe8, 0xeb, 0xaa, 0x7c, 0x00,
-            0x4d, 0x89, 0xf8, 0x31, 0xd2, 0x48, 0x89, 0xc1,
-            0xe8, 0x6e, 0xd5, 0x55, 0x00, 0x49, 0x89, 0xc1,
-        };
         const uint8_t e1_new[24] = {
             0x4d, 0x89, 0xf9, 0x49, 0xd1, 0xe9, 0x49, 0x01,
             0xf1, 0xeb, 0x0d, 0x90, 0x90, 0x90, 0x90, 0x90,
             0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
-        };
-        const uint8_t e2_exp[23] = {
-            0x4d, 0x85, 0xc9, 0x0f, 0x84, 0x38, 0x02, 0x00,
-            0x00, 0x4c, 0x89, 0xfa, 0x4c, 0x89, 0xc9, 0xc5,
-            0xf8, 0x77, 0xe8, 0x2a, 0xa4, 0x7c, 0x00,
         };
         const uint8_t e2_new[23] = {
             0xc5, 0xf8, 0x77, 0xeb, 0x12, 0x90, 0x90, 0x90,
             0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
             0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         };
-        CHECK_OK(api->patch_bytes(0x1301AAAu, e0_exp, e0_new, sizeof(e0_exp)), "scratch_0");
-        CHECK_OK(api->patch_bytes(0x1301ACDu, e1_exp, e1_new, sizeof(e1_exp)), "scratch_1");
-        CHECK_OK(api->patch_bytes(0x130211Fu, e2_exp, e2_new, sizeof(e2_exp)), "scratch_2");
+        CHECK_OK(api->patch_bytes(tbl->scratch_0, e0_exp, e0_new, sizeof(e0_exp)), "scratch_0");
+        CHECK_OK(api->patch_bytes(tbl->scratch_1, tbl->e1_exp, e1_new, sizeof(e1_new)), "scratch_1");
+        CHECK_OK(api->patch_bytes(tbl->scratch_2, tbl->e2_exp, e2_new, sizeof(e2_new)), "scratch_2");
     }
 
     // 2. All 22 call/tail-jump solver, wrap geometry, contact & multi-chain pipeline hooks.
-    CHECK_OK(api->hook_call(0x1311A2Au, 0x132C320u, reinterpret_cast<void*>(&dt_chain_build_base), &dt_ptr_dt_stock_build_base), "build_base");
-    CHECK_OK(api->hook_call(0x1331E79u, 0x132F740u, reinterpret_cast<void*>(&dt_chain_factor_active), nullptr), "factor_active");
-    CHECK_OK(api->hook_call(0x133500Bu, 0x1331DA0u, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_0");
-    CHECK_OK(api->hook_call(0x1335A2Au, 0x1331DA0u, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_1");
-    CHECK_OK(api->hook_call(0x1333AE9u, 0x1331DA0u, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_tail");
-    CHECK_OK(api->hook_call(0x1334EF7u, 0x1333B00u, reinterpret_cast<void*>(&dt_chain_eval_residuals), nullptr), "residuals_0");
-    CHECK_OK(api->hook_call(0x133503Du, 0x1333B00u, reinterpret_cast<void*>(&dt_chain_eval_residuals), nullptr), "residuals_1");
-    CHECK_OK(api->hook_call(0x1335EAAu, 0x1333B00u, reinterpret_cast<void*>(&dt_chain_eval_residuals), nullptr), "residuals_2");
-    CHECK_OK(api->hook_call(0x1334F08u, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_0");
-    CHECK_OK(api->hook_call(0x1335145u, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_1");
-    CHECK_OK(api->hook_call(0x13355CBu, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_2");
-    CHECK_OK(api->hook_call(0x1335EBFu, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_3");
-    CHECK_OK(api->hook_call(0x130E284u, 0x1334C60u, reinterpret_cast<void*>(&dt_chain_solve_active_set), nullptr), "solve_active_set");
-    CHECK_OK(api->hook_call(0x130F390u, 0x1339650u, reinterpret_cast<void*>(&dt_chain_solve_wrap_tangents), nullptr), "wrap_tangents");
-    CHECK_OK(api->hook_call(0x131AE31u, 0x1339550u, reinterpret_cast<void*>(&dt_chain_eval_wrap_plane_height), nullptr), "wrap_height");
-    CHECK_OK(api->hook_call(0x1310ABEu, 0x1338F00u, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_0");
-    CHECK_OK(api->hook_call(0x131AD60u, 0x1338F00u, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_1");
-    CHECK_OK(api->hook_call(0x1310754u, 0x130CCC0u, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), &dt_ptr_dt_stock_closest_point), "contact_0");
-    CHECK_OK(api->hook_call(0x1311B5Du, 0x130CCC0u, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), nullptr), "contact_1");
-    CHECK_OK(api->hook_call(0x1312735u, 0x130DFB0u, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), &dt_ptr_dt_stock_build_and_solve), "gate_0");
-    CHECK_OK(api->hook_call(0x1326323u, 0x130DFB0u, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), nullptr), "gate_1");
-    CHECK_OK(api->hook_call(0x18A39A9u, 0x1312330u, reinterpret_cast<void*>(&dt_chain_solve_velocity_constraint), &dt_ptr_dt_stock_solve_velocity_constraint), "solve_vel_constraint");
+    CHECK_OK(api->hook_call(0x1311A2Au + d, 0x132C320u + d, reinterpret_cast<void*>(&dt_chain_build_base), &dt_ptr_dt_stock_build_base), "build_base");
+    CHECK_OK(api->hook_call(0x1331E79u + d, 0x132F740u + d, reinterpret_cast<void*>(&dt_chain_factor_active), nullptr), "factor_active");
+    CHECK_OK(api->hook_call(0x133500Bu + d, 0x1331DA0u + d, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_0");
+    CHECK_OK(api->hook_call(0x1335A2Au + d, 0x1331DA0u + d, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_1");
+    CHECK_OK(api->hook_call(0x1333AE9u + d, 0x1331DA0u + d, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_tail");
+    CHECK_OK(api->hook_call(0x1334EF7u + d, 0x1333B00u + d, reinterpret_cast<void*>(&dt_chain_eval_residuals), nullptr), "residuals_0");
+    CHECK_OK(api->hook_call(0x133503Du + d, 0x1333B00u + d, reinterpret_cast<void*>(&dt_chain_eval_residuals), nullptr), "residuals_1");
+    CHECK_OK(api->hook_call(0x1335EAAu + d, 0x1333B00u + d, reinterpret_cast<void*>(&dt_chain_eval_residuals), nullptr), "residuals_2");
+    CHECK_OK(api->hook_call(0x1334F08u + d, 0x1333E30u + d, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_0");
+    CHECK_OK(api->hook_call(0x1335145u + d, 0x1333E30u + d, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_1");
+    CHECK_OK(api->hook_call(0x13355CBu + d, 0x1333E30u + d, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_2");
+    CHECK_OK(api->hook_call(0x1335EBFu + d, 0x1333E30u + d, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_3");
+    CHECK_OK(api->hook_call(0x130E284u + d, 0x1334C60u + d, reinterpret_cast<void*>(&dt_chain_solve_active_set), nullptr), "solve_active_set");
+    CHECK_OK(api->hook_call(0x130F390u + d, 0x1339650u + d, reinterpret_cast<void*>(&dt_chain_solve_wrap_tangents), nullptr), "wrap_tangents");
+    CHECK_OK(api->hook_call(0x131AE31u + d, 0x1339550u + d, reinterpret_cast<void*>(&dt_chain_eval_wrap_plane_height), nullptr), "wrap_height");
+    CHECK_OK(api->hook_call(0x1310ABEu + d, 0x1338F00u + d, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_0");
+    CHECK_OK(api->hook_call(0x131AD60u + d, 0x1338F00u + d, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_1");
+    CHECK_OK(api->hook_call(0x1310754u + d, tbl->closest_point, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), &dt_ptr_dt_stock_closest_point), "contact_0");
+    CHECK_OK(api->hook_call(0x1311B5Du + d, tbl->closest_point, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), nullptr), "contact_1");
+    CHECK_OK(api->hook_call(0x1312735u + d, 0x130DFB0u + d, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), &dt_ptr_dt_stock_build_and_solve), "gate_0");
+    CHECK_OK(api->hook_call(0x1326323u + d, 0x130DFB0u + d, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), nullptr), "gate_1");
+    CHECK_OK(api->hook_call(tbl->solve_vel_site, 0x1312330u + d, reinterpret_cast<void*>(&dt_chain_solve_velocity_constraint), &dt_ptr_dt_stock_solve_velocity_constraint), "solve_vel_constraint");
 
     // 3. Inline zero-alloc NodeContact stable sort hook.
     {
         const uint8_t sort_exp[10] = {0x48, 0xb8, 0xef, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee};
-        CHECK_OK(api->hook_jump(0x131844Du, sort_exp, sizeof(sort_exp), reinterpret_cast<void*>(&dt_chain_node_sort_hook), nullptr), "node_sort");
+        CHECK_OK(api->hook_jump(0x131844Du + d, sort_exp, sizeof(sort_exp), reinterpret_cast<void*>(&dt_chain_node_sort_hook), nullptr), "node_sort");
     }
 
 #undef CHECK_OK

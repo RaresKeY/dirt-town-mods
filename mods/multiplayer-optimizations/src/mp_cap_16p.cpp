@@ -1,0 +1,1541 @@
+/* Dirt Town 16-Player Co-op & Stock-Safe Wire Extensions (mp_cap_16p.cpp)
+ *
+ * Part of multiplayer_optimizations.dll. Expands multiplayer from 4 (stock) /
+ * 8 (internal fixed-array ceiling) to 16 players on Steam builds 27184849 & 27140130, and
+ * adds two stock-safe out-of-band wire extensions (>= 0xE0):
+ *   - 0xF1 (ExtP2pMaskPacket): full 16-bit direct-P2P connectivity bitmask sync
+ *     (including high-byte-only changes for slots 8..15 and periodic status resync)
+ *   - 0xF2 (ExtBedSeqHeader): authoritative bed deposit_seq[8..15] broadcast
+ *     before pkt 0x08, plus 16-slot BedDepositApply & BedReconcile hooks
+ */
+
+#include "mp_cap_16p.h"
+
+namespace {
+
+// Verified Steam builds 27184849 & 27140130 RVAs & expected bytes.
+struct MpCapProfile {
+    uint32_t admission_cmp;
+    uint32_t admission_host_log_arg;
+    uint32_t admission_refuse_arg;
+    uint32_t remote_right_hand_cmp;
+    uint32_t avatar_loop_check;
+    uint32_t avatar_loop_exit;
+    uint32_t call_set_avatar_name;
+    uint32_t set_machine_name;
+    size_t avatar_reset_off;
+    uint32_t steam_id_write;
+    uint32_t steam_id_dup_check;
+    uint32_t steam_id_clear;
+    uint32_t steam_id_read1;
+    uint32_t steam_id_read2_guard;
+    uint32_t steam_id_read2;
+    uint32_t steam_id_lookup_guard;
+    uint32_t steam_id_lookup_cont;
+    uint32_t rebuild_roster_trees;
+    uint32_t call_rebuild_roster_a;
+    uint32_t call_rebuild_roster_b;
+    uint32_t destroy_rbtree_nodes;
+    uint32_t clone_rbtree;
+    uint32_t roster_slot_cmp;
+    uint32_t roster_select_tree;
+    uint32_t hold_write_guard;
+    uint32_t hold_write_store;
+    uint32_t clear_player_hold_pairs;
+    uint32_t call_clear_hold[4];
+    uint32_t replay_window_accept;
+    uint32_t check_replay_ch2_guard;
+    uint32_t replay_ch0_check;
+    uint32_t replay_ch0_accept;
+    uint32_t replay_ch0_reject;
+    uint32_t replay_ch0_dup;
+    uint32_t replay_ch1_check;
+    uint32_t replay_ch1_accept;
+    uint32_t replay_ch1_reject;
+    uint32_t replay_ch2_check;
+    uint32_t replay_ch2_accept;
+    uint32_t replay_ch2_reject;
+    uint32_t replay_ch3_check;
+    uint32_t replay_ch3_accept;
+    uint32_t replay_ch3_reject;
+    uint32_t remote_grain_guard;
+    uint32_t remote_grain_store;
+    uint32_t sum_bed_grain_mass;
+    uint32_t call_sum_bed_grain[7];
+    uint32_t p2p_relayable_table;
+    uint32_t compute_p2p_mask;
+    uint32_t call_compute_p2p[4];
+    uint32_t should_accept_p2p;
+    uint32_t send_status_pkt6;
+    uint32_t net_recv_dispatch;
+    uint32_t bed_deposit_apply_guard;
+    uint32_t bed_deposit_apply_accept_cont;
+    uint32_t bed_deposit_apply_reject;
+    uint32_t bed_reconcile_guard;
+    uint32_t bed_reconcile_stock_lo;
+    uint32_t bed_reconcile_cont_hi;
+    size_t off_world_local_slot;
+    uint8_t exp_avatar_loop[10];
+    uint8_t exp_sid_write[8];
+    uint8_t exp_sid_dup[8];
+    uint8_t exp_sid_clear[12];
+    uint8_t exp_sid_read1[8];
+    uint8_t exp_sid_read2[8];
+    uint8_t exp_sid_lookup[9];
+    uint32_t exp_sid_lookup_len;
+    uint8_t exp_roster_select[12];
+    uint8_t exp_hold_store[14];
+    uint8_t exp_rep1[9];
+    uint8_t exp_rep2[9];
+    uint8_t exp_rep3[9];
+    uint8_t exp_grain_store[24];
+    uint8_t exp_net_recv_dispatch[19];
+    uint8_t exp_bed_deposit_guard[9];
+};
+
+constexpr MpCapProfile kMpCap27184849 = {
+    0xB9487Au, 0xB97050u, 0xB97070u,
+    0xD8C1A6u,
+    0xF2FC8Bu, 0xF3028Du, 0xF2FC5Fu, 0xEA0010u, 0x11DB0u,
+    0xB94941u, 0xB969DFu, 0xB89C4Du,
+    0xCC45BBu, 0xCC589Du, 0xCC5998u,
+    0x1029F3Bu, 0x1029F44u,
+    0xB6D1D0u, 0xB871BDu, 0xB923A3u,
+    0xB53C10u, 0xB6CB90u, 0xCCCBE4u, 0xCCC55Au,
+    0xB97B84u, 0xB97BC5u, 0x1219010u,
+    {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au},
+    0xB4E420u, 0xCA940Du,
+    0xB98CB5u, 0xB98CF5u, 0xB98B81u, 0xB98DFFu,
+    0xB998DAu, 0xB99918u, 0xB9A358u,
+    0xB99277u, 0xB992B5u, 0xB9943Eu,
+    0xB978D3u, 0xB9790Du, 0xB97995u,
+    0xB999BAu, 0xB99E17u, 0x116E070u,
+    {0xC7CAE8u, 0xCAC210u, 0x11491AAu, 0x114991Fu, 0x1149CFFu, 0x114A0DFu, 0x114C738u},
+    0x1C55860u, 0xB5E3C0u, {0xB5E4CBu, 0xB5E853u, 0xB66739u, 0xB8DD5Au}, 0xB5E480u,
+    0xB5E530u, 0xB91780u,
+    0x118F7BFu, 0x118F81Du, 0x118FF10u,
+    0x1191755u, 0x1191778u, 0x1191782u,
+    0x153B4u,
+    {0x48u, 0x83u, 0xFBu, 0x08u, 0x0Fu, 0x84u, 0xF8u, 0x05u, 0x00u, 0x00u},
+    {0x48u, 0x89u, 0xB4u, 0xC5u, 0xB0u, 0x56u, 0x01u, 0x00u},
+    {0x4Au, 0x3Bu, 0xB4u, 0xC5u, 0xB0u, 0x56u, 0x01u, 0x00u},
+    {0x49u, 0xC7u, 0x84u, 0xDCu, 0xB0u, 0x56u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u},
+    {0x48u, 0x8Bu, 0x9Cu, 0xC1u, 0xB0u, 0x56u, 0x01u, 0x00u},
+    {0x4Eu, 0x8Bu, 0xACu, 0xE3u, 0xB0u, 0x56u, 0x01u, 0x00u},
+    {0x83u, 0xFEu, 0x07u, 0x0Fu, 0x86u, 0x8Cu, 0x00u, 0x00u, 0x00u},
+    9u,
+    {0x49u, 0x8Du, 0x94u, 0x12u, 0xF0u, 0x56u, 0x01u, 0x00u, 0x48u, 0x0Fu, 0x45u, 0xC2u},
+    {0x89u, 0x94u, 0xC5u, 0xD0u, 0x0Fu, 0x01u, 0x00u, 0x89u, 0x8Cu, 0xC5u, 0xD4u, 0x0Fu, 0x01u, 0x00u},
+    {0x83u, 0xFEu, 0x07u, 0x0Fu, 0x87u, 0x75u, 0x0Au, 0x00u, 0x00u},
+    {0x83u, 0xFAu, 0x07u, 0x0Fu, 0x87u, 0xBEu, 0x01u, 0x00u, 0x00u},
+    {0x83u, 0xFEu, 0x07u, 0x0Fu, 0x87u, 0xB9u, 0x00u, 0x00u, 0x00u},
+    {0x48u, 0x69u, 0xC0u, 0x60u, 0x03u, 0x00u, 0x00u, 0x48u, 0x03u, 0x85u, 0xE0u, 0x5Du, 0x01u, 0x00u,
+     0xC4u, 0xA1u, 0x7Au, 0x11u, 0x84u, 0x88u, 0x28u, 0x03u, 0x00u, 0x00u},
+    {0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+     0x55u, 0x57u, 0x56u, 0x53u, 0x48u, 0x81u, 0xECu, 0x68u, 0x08u, 0x00u, 0x00u},
+    {0x83u, 0xFBu, 0x07u, 0x0Fu, 0x87u, 0x48u, 0x07u, 0x00u, 0x00u},
+};
+
+constexpr MpCapProfile kMpCap27140130 = {
+    0xB53D8Bu, 0xB55A82u, 0xB55A9Fu,
+    0xD418A6u,
+    0xED73D3u, 0xED793Cu, 0xED73A7u, 0xE4A250u, 0x11B70u,
+    0xB53E4Fu, 0xB55CFEu, 0xB4AD44u,
+    0xC7A45Bu, 0xC7B75Du, 0xC7B858u,
+    0xFC2A2Fu, 0xFC2A40u,
+    0xB2CFE0u, 0xB4753Du, 0xB518FBu,
+    0xB147F0u, 0xB2C9A0u, 0xC82A64u, 0xC823DAu,
+    0xB58044u, 0xB5807Du, 0x11B0010u,
+    {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu},
+    0xB0EEE0u, 0xC60EBBu,
+    0xB5AFBAu, 0xB5AFFAu, 0xB5AE86u, 0xB5B103u,
+    0xB578F7u, 0xB57935u, 0xB57F02u,
+    0xB56DDEu, 0xB56E1Cu, 0xB5879Fu,
+    0xB58564u, 0xB5859Eu, 0xB58626u,
+    0xB579D4u, 0xB57CFAu, 0x110F7F0u,
+    {0xC353B8u, 0xC63A30u, 0x10EAFAAu, 0x10EB71Du, 0x10EBAFDu, 0x10EBEDDu, 0x10EE58Du},
+    0x1BD5E80u, 0xB1E6F0u, {0xB1E80Bu, 0xB1EB83u, 0xB268F9u, 0xB4D3DAu}, 0xB1E7C0u,
+    0xB1E870u, 0xB50DB0u,
+    0x1130D3Fu, 0x1130D9Cu, 0x11314A0u,
+    0x1132CB5u, 0x1132CD8u, 0x1132CE2u,
+    0x15134u,
+    {0x48u, 0x83u, 0xFBu, 0x08u, 0x0Fu, 0x84u, 0x5Fu, 0x05u, 0x00u, 0x00u},
+    {0x48u, 0x89u, 0xB4u, 0xC5u, 0x30u, 0x54u, 0x01u, 0x00u},
+    {0x48u, 0x39u, 0xB4u, 0xCDu, 0x30u, 0x54u, 0x01u, 0x00u},
+    {0x48u, 0xC7u, 0x84u, 0xC6u, 0x30u, 0x54u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u},
+    {0x48u, 0x8Bu, 0x9Cu, 0xC1u, 0x30u, 0x54u, 0x01u, 0x00u},
+    {0x4Eu, 0x8Bu, 0xACu, 0xE3u, 0x30u, 0x54u, 0x01u, 0x00u},
+    {0x41u, 0x83u, 0xF8u, 0x07u, 0x77u, 0x0Bu, 0x00u, 0x00u, 0x00u},
+    6u,
+    {0x49u, 0x8Du, 0x94u, 0x12u, 0x70u, 0x54u, 0x01u, 0x00u, 0x48u, 0x0Fu, 0x45u, 0xC2u},
+    {0x89u, 0x94u, 0xC5u, 0x10u, 0x0Eu, 0x01u, 0x00u, 0x89u, 0x8Cu, 0xC5u, 0x14u, 0x0Eu, 0x01u, 0x00u},
+    {0x83u, 0xFEu, 0x07u, 0x0Fu, 0x87u, 0x02u, 0x06u, 0x00u, 0x00u},
+    {0x83u, 0xFAu, 0x07u, 0x0Fu, 0x87u, 0xB8u, 0x19u, 0x00u, 0x00u},
+    {0x83u, 0xFFu, 0x07u, 0x0Fu, 0x87u, 0xB9u, 0x00u, 0x00u, 0x00u},
+    {0x48u, 0x69u, 0xC0u, 0x60u, 0x03u, 0x00u, 0x00u, 0x48u, 0x03u, 0x85u, 0x40u, 0x5Au, 0x01u, 0x00u,
+     0xC4u, 0xA1u, 0x7Au, 0x11u, 0x84u, 0x88u, 0x28u, 0x03u, 0x00u, 0x00u},
+    {0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+     0x55u, 0x57u, 0x56u, 0x53u, 0x48u, 0x81u, 0xECu, 0x88u, 0x08u, 0x00u, 0x00u},
+    {0x83u, 0xFBu, 0x07u, 0x0Fu, 0x87u, 0x58u, 0x07u, 0x00u, 0x00u},
+};
+
+size_t g_off_world_local_slot = kMpCap27184849.off_world_local_slot;
+
+struct StdString {
+    char* data;
+    size_t length;
+    char sso_buf[16];
+};
+
+struct StdVecU8 {
+    uint8_t* begin;
+    uint8_t* end;
+    uint8_t* cap;
+};
+
+struct RecycleState {
+    void* root;
+    void* cursor;
+    void* tree;
+};
+
+using SetMachineNameFn = void (DT_WIN_ABI *)(void*, StdString*);
+using RebuildRosterFn = void (DT_WIN_ABI *)(uint8_t*, const void*);
+using DestroyRbTreeFn = void (DT_WIN_ABI *)(void*);
+using CloneRbTreeFn = void* (DT_WIN_ABI *)(void*, void*, RecycleState*);
+using ClearHoldPairsFn = void (DT_WIN_ABI *)(void*, int32_t);
+using ReplayAcceptFn = uint8_t (DT_WIN_ABI *)(dt_mp_opt::ReplayWindow*, uint32_t);
+using SumBedGrainFn = float (DT_WIN_ABI *)(void*, int32_t);
+using ConnIsConnectedFn = uint8_t (DT_WIN_ABI *)(void*);
+using ConnSendFn = void (DT_WIN_ABI *)(void*, uint8_t, const uint8_t*, size_t);
+using NetRecvDispatchFn = void (DT_WIN_ABI *)(uint8_t*, uint8_t*, uint8_t*, const StdVecU8*);
+
+SetMachineNameFn g_stock_set_machine_name = nullptr;
+RebuildRosterFn g_stock_rebuild_roster = nullptr;
+DestroyRbTreeFn g_destroy_rbtree = nullptr;
+CloneRbTreeFn g_clone_rbtree = nullptr;
+ClearHoldPairsFn g_stock_clear_hold = nullptr;
+ReplayAcceptFn g_stock_replay_accept = nullptr;
+SumBedGrainFn g_stock_sum_bed_grain = nullptr;
+NetRecvDispatchFn g_net_recv_dispatch_orig = nullptr;
+const uint8_t* g_p2p_relayable_table = nullptr;
+
+dt_mp_opt::ReplayWindow g_ext_replay[dt_mp_opt::kReplayChannels][dt_mp_opt::kExtSlots] = {};
+bool g_in_send_status_pkt6 = false;
+
+// .bss scratch buffer for 0xF2 transmission (zero stack pressure on Win64 without chkstk).
+constexpr size_t kExtBedSeqTxBufCap =
+    sizeof(dt_mp_opt::ExtBedSeqHeader) + dt_mp_opt::kMaxExtBeds * sizeof(dt_mp_opt::ExtBedSeqEntry);
+uint8_t g_ext_bed_seq_tx_buf[kExtBedSeqTxBufCap] = {};
+
+} // namespace
+
+// Symbols shared with inline assembly trampolines.
+extern "C" {
+uint64_t dt_cap_ext_steam_ids[dt_mp_opt::kExtSlots] = {};
+dt_mp_opt::RbTreeHeader dt_cap_ext_roster[dt_mp_opt::kExtSlots] = {};
+dt_mp_opt::HoldPair dt_cap_ext_hold_pairs[dt_mp_opt::kExtSlots] = {};
+float dt_cap_ext_grain_mass[dt_mp_opt::kMaxGrainBeds * dt_mp_opt::kExtSlots] = {};
+uint32_t* dt_cap_ext_bed_seq_ptr = nullptr;
+
+void* dt_cap_avatar_loop_next = nullptr;
+void* dt_cap_avatar_loop_exit = nullptr;
+uint64_t dt_cap_avatar_reset_off = 0x11DB0u;
+
+void* dt_cap_steamid_write_cont = nullptr;
+void* dt_cap_steamid_dup_cont = nullptr;
+void* dt_cap_steamid_clear_cont = nullptr;
+void* dt_cap_steamid_read1_cont = nullptr;
+void* dt_cap_steamid_read2_cont = nullptr;
+void* dt_cap_steamid_lookup_cont = nullptr;
+
+void* dt_cap_roster_get_cont = nullptr;
+void* dt_cap_hold_write_cont = nullptr;
+void* dt_cap_grain_store_cont = nullptr;
+
+void* dt_cap_replay_ch0_stock = nullptr;
+void* dt_cap_replay_ch0_accept = nullptr;
+void* dt_cap_replay_ch0_reject = nullptr;
+void* dt_cap_replay_ch0_dup = nullptr;
+
+void* dt_cap_replay_ch1_stock = nullptr;
+void* dt_cap_replay_ch1_accept = nullptr;
+void* dt_cap_replay_ch1_reject = nullptr;
+
+void* dt_cap_replay_ch2_stock = nullptr;
+void* dt_cap_replay_ch2_accept = nullptr;
+void* dt_cap_replay_ch2_reject = nullptr;
+
+void* dt_cap_replay_ch3_stock = nullptr;
+void* dt_cap_replay_ch3_accept = nullptr;
+void* dt_cap_replay_ch3_reject = nullptr;
+
+void* dt_cap_send_status_pkt6_cont = nullptr;
+void* dt_cap_net_recv_dispatch_cont = nullptr;
+
+void* dt_cap_bed_deposit_stock = nullptr;
+void* dt_cap_bed_deposit_accept_cont = nullptr;
+void* dt_cap_bed_deposit_reject = nullptr;
+
+void* dt_cap_bed_reconcile_ret = nullptr;
+void* dt_cap_bed_reconcile_stock_lo = nullptr;
+void* dt_cap_bed_reconcile_cont_hi = nullptr;
+
+// Trampoline to execute stolen 19-byte prologue of SendStatusPkt6 (0xB1E870).
+__attribute__((naked)) void DT_WIN_ABI dt_cap_send_status_pkt6_orig(
+    uint8_t* /*net*/,
+    void* /*world*/,
+    uint32_t /*tick*/,
+    uint8_t* /*target_peer*/,
+    uint8_t /*throttle_flag*/
+) {
+    __asm__ __volatile__(
+        "pushq %%r15\n\t"
+        "pushq %%r14\n\t"
+        "pushq %%r13\n\t"
+        "pushq %%r12\n\t"
+        "pushq %%rbp\n\t"
+        "pushq %%rdi\n\t"
+        "pushq %%rsi\n\t"
+        "pushq %%rbx\n\t"
+        "subq $0xb8, %%rsp\n\t"
+        "jmp *dt_cap_send_status_pkt6_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// Trampoline to execute stolen 19-byte prologue of NetRecvDispatch (build 27184849: sub 0x868).
+__attribute__((naked)) void DT_WIN_ABI dt_cap_net_recv_dispatch_orig_27184849(
+    uint8_t* /*net*/,
+    uint8_t* /*world*/,
+    uint8_t* /*peer*/,
+    const StdVecU8* /*pkt*/
+) {
+    __asm__ __volatile__(
+        "pushq %%r15\n\t"
+        "pushq %%r14\n\t"
+        "pushq %%r13\n\t"
+        "pushq %%r12\n\t"
+        "pushq %%rbp\n\t"
+        "pushq %%rdi\n\t"
+        "pushq %%rsi\n\t"
+        "pushq %%rbx\n\t"
+        "subq $0x868, %%rsp\n\t"
+        "jmp *dt_cap_net_recv_dispatch_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// Trampoline to execute stolen 19-byte prologue of NetRecvDispatch (build 27140130: sub 0x888).
+__attribute__((naked)) void DT_WIN_ABI dt_cap_net_recv_dispatch_orig_27140130(
+    uint8_t* /*net*/,
+    uint8_t* /*world*/,
+    uint8_t* /*peer*/,
+    const StdVecU8* /*pkt*/
+) {
+    __asm__ __volatile__(
+        "pushq %%r15\n\t"
+        "pushq %%r14\n\t"
+        "pushq %%r13\n\t"
+        "pushq %%r12\n\t"
+        "pushq %%rbp\n\t"
+        "pushq %%rdi\n\t"
+        "pushq %%rsi\n\t"
+        "pushq %%rbx\n\t"
+        "subq $0x888, %%rsp\n\t"
+        "jmp *dt_cap_net_recv_dispatch_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+uint8_t DT_WIN_ABI dt_cap_replay_accept_ext(uint32_t channel, uint32_t slot, uint32_t seq) {
+    if (channel >= dt_mp_opt::kReplayChannels)
+        return 0u;
+    const dt_mp_opt::BankRoute r = dt_mp_opt::route_slot(slot);
+    if (r.kind != dt_mp_opt::BankKind::Extended)
+        return 0u;
+    dt_mp_opt::ReplayWindow& w = g_ext_replay[channel][r.index];
+    if (w.active == 0u) {
+        dt_mp_opt::init_replay_window(w, seq);
+        return 1u;
+    }
+    return g_stock_replay_accept ? g_stock_replay_accept(&w, seq) : 0u;
+}
+
+uint8_t DT_WIN_ABI dt_cap_bed_deposit_check_ext(uint32_t bed_idx, uint32_t slot, const uint8_t* pkt) {
+    if (!pkt)
+        return 0u;
+    const uint32_t pkt_seq = *reinterpret_cast<const uint32_t*>(pkt);
+    const bool allow_jump = (pkt[4] != 0u);
+    return dt_mp_opt::ext_bed_deposit_accept(dt_mp_opt::g_mp_state, bed_idx, slot, pkt_seq, allow_jump) ? 1u : 0u;
+}
+
+// 1. Avatar spawn loop continuation (10 bytes; resets rdi = r14 + dt_cap_avatar_reset_off before +0x268).
+__attribute__((naked)) void dt_cap_avatar_loop_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rbx\n\t"
+        "jb 1f\n\t"
+        "cmpq $16, %%rbx\n\t"
+        "jae 2f\n\t"
+        "movq dt_cap_avatar_reset_off(%%rip), %%rdi\n\t"
+        "addq %%r14, %%rdi\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_avatar_loop_next(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_avatar_loop_exit(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 2. SteamID write on join (build 27184849: 0x156B0; build 27140130: 0x15430).
+__attribute__((naked)) void dt_cap_steamid_write_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rax\n\t"
+        "jae 1f\n\t"
+        "movq %%rsi, 0x156B0(%%rbp,%%rax,8)\n\t"
+        "jmp *dt_cap_steamid_write_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rax\n\t"
+        "jae 2f\n\t"
+        "pushq %%rcx\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rcx\n\t"
+        "movq %%rsi, -64(%%rcx,%%rax,8)\n\t"
+        "popq %%rcx\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_steamid_write_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_steamid_write_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rax\n\t"
+        "jae 1f\n\t"
+        "movq %%rsi, 0x15430(%%rbp,%%rax,8)\n\t"
+        "jmp *dt_cap_steamid_write_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rax\n\t"
+        "jae 2f\n\t"
+        "pushq %%rcx\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rcx\n\t"
+        "movq %%rsi, -64(%%rcx,%%rax,8)\n\t"
+        "popq %%rcx\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_steamid_write_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 3. SteamID duplicate check (27184849: r8 + 0x156B0; 27140130: rcx + 0x15430).
+// Preserves ZF for the immediately following jne (popq does not touch EFLAGS).
+__attribute__((naked)) void dt_cap_steamid_dup_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%r8\n\t"
+        "jae 1f\n\t"
+        "cmpq 0x156B0(%%rbp,%%r8,8), %%rsi\n\t"
+        "jmp *dt_cap_steamid_dup_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%r8\n\t"
+        "jae 2f\n\t"
+        "pushq %%rcx\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rcx\n\t"
+        "cmpq -64(%%rcx,%%r8,8), %%rsi\n\t"
+        "popq %%rcx\n\t"
+        "jmp *dt_cap_steamid_dup_cont(%%rip)\n\t"
+        "2:\n\t"
+        "testq %%rsp, %%rsp\n\t"
+        "jmp *dt_cap_steamid_dup_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_steamid_dup_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rcx\n\t"
+        "jae 1f\n\t"
+        "cmpq %%rsi, 0x15430(%%rbp,%%rcx,8)\n\t"
+        "jmp *dt_cap_steamid_dup_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rcx\n\t"
+        "jae 2f\n\t"
+        "pushq %%rax\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rax\n\t"
+        "cmpq %%rsi, -64(%%rax,%%rcx,8)\n\t"
+        "popq %%rax\n\t"
+        "jmp *dt_cap_steamid_dup_cont(%%rip)\n\t"
+        "2:\n\t"
+        "testq %%rsp, %%rsp\n\t"
+        "jmp *dt_cap_steamid_dup_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 4. SteamID clear on disconnect (27184849: r12/rbx/0x156B0; 27140130: rsi/rax/0x15430).
+__attribute__((naked)) void dt_cap_steamid_clear_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rbx\n\t"
+        "jae 1f\n\t"
+        "movq $0, 0x156B0(%%r12,%%rbx,8)\n\t"
+        "jmp *dt_cap_steamid_clear_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rbx\n\t"
+        "jae 2f\n\t"
+        "pushq %%rax\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rax\n\t"
+        "movq $0, -64(%%rax,%%rbx,8)\n\t"
+        "popq %%rax\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_steamid_clear_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_steamid_clear_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rax\n\t"
+        "jae 1f\n\t"
+        "movq $0, 0x15430(%%rsi,%%rax,8)\n\t"
+        "jmp *dt_cap_steamid_clear_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rax\n\t"
+        "jae 2f\n\t"
+        "pushq %%rcx\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rcx\n\t"
+        "movq $0, -64(%%rcx,%%rax,8)\n\t"
+        "popq %%rcx\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_steamid_clear_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 5. SteamID read site 1 (27184849: 0x156B0; 27140130: 0x15430).
+__attribute__((naked)) void dt_cap_steamid_read1_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rax\n\t"
+        "jae 1f\n\t"
+        "movq 0x156B0(%%rcx,%%rax,8), %%rbx\n\t"
+        "jmp *dt_cap_steamid_read1_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rax\n\t"
+        "jae 2f\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rbx\n\t"
+        "movq -64(%%rbx,%%rax,8), %%rbx\n\t"
+        "jmp *dt_cap_steamid_read1_cont(%%rip)\n\t"
+        "2:\n\t"
+        "xorl %%ebx, %%ebx\n\t"
+        "jmp *dt_cap_steamid_read1_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_steamid_read1_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%rax\n\t"
+        "jae 1f\n\t"
+        "movq 0x15430(%%rcx,%%rax,8), %%rbx\n\t"
+        "jmp *dt_cap_steamid_read1_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%rax\n\t"
+        "jae 2f\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rbx\n\t"
+        "movq -64(%%rbx,%%rax,8), %%rbx\n\t"
+        "jmp *dt_cap_steamid_read1_cont(%%rip)\n\t"
+        "2:\n\t"
+        "xorl %%ebx, %%ebx\n\t"
+        "jmp *dt_cap_steamid_read1_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 6. SteamID read site 2 (27184849: 0x156B0; 27140130: 0x15430).
+__attribute__((naked)) void dt_cap_steamid_read2_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%r12\n\t"
+        "jae 1f\n\t"
+        "movq 0x156B0(%%rbx,%%r12,8), %%r13\n\t"
+        "jmp *dt_cap_steamid_read2_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%r12\n\t"
+        "jae 2f\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%r13\n\t"
+        "movq -64(%%r13,%%r12,8), %%r13\n\t"
+        "jmp *dt_cap_steamid_read2_cont(%%rip)\n\t"
+        "2:\n\t"
+        "xorl %%r13d, %%r13d\n\t"
+        "jmp *dt_cap_steamid_read2_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_steamid_read2_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%r12\n\t"
+        "jae 1f\n\t"
+        "movq 0x15430(%%rbx,%%r12,8), %%r13\n\t"
+        "jmp *dt_cap_steamid_read2_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%r12\n\t"
+        "jae 2f\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%r13\n\t"
+        "movq -64(%%r13,%%r12,8), %%r13\n\t"
+        "jmp *dt_cap_steamid_read2_cont(%%rip)\n\t"
+        "2:\n\t"
+        "xorl %%r13d, %%r13d\n\t"
+        "jmp *dt_cap_steamid_read2_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 7. LookupSteamIdBySlot guard+load (27184849: esi=slot, rbx=world, out->r10; 27140130: r8d=slot, rcx=world, out->rdi).
+__attribute__((naked)) void dt_cap_steamid_lookup_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%esi\n\t"
+        "jae 1f\n\t"
+        "movl %%esi, %%eax\n\t"
+        "movq 0x156B0(%%rbx,%%rax,8), %%r10\n\t"
+        "jmp *dt_cap_steamid_lookup_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpl $16, %%esi\n\t"
+        "jae 2f\n\t"
+        "movl %%esi, %%eax\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%r10\n\t"
+        "movq -64(%%r10,%%rax,8), %%r10\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_steamid_lookup_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_steamid_lookup_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%r8d\n\t"
+        "jae 1f\n\t"
+        "movl %%r8d, %%eax\n\t"
+        "movq 0x15430(%%rcx,%%rax,8), %%rdi\n\t"
+        "jmp *dt_cap_steamid_lookup_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpl $16, %%r8d\n\t"
+        "jae 2f\n\t"
+        "movl %%r8d, %%eax\n\t"
+        "leaq dt_cap_ext_steam_ids(%%rip), %%rdi\n\t"
+        "movq -64(%%rdi,%%rax,8), %%rdi\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_steamid_lookup_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 8. Roster RB-tree slot selection (27184849: 0x156F0; 27140130: 0x15470).
+__attribute__((naked)) void dt_cap_roster_get_27184849_asm() {
+    __asm__ __volatile__(
+        "je 1f\n\t"
+        "cmpl $8, %%ecx\n\t"
+        "jae 2f\n\t"
+        "leaq 0x156F0(%%r10,%%rdx), %%rax\n\t"
+        "jmp *dt_cap_roster_get_cont(%%rip)\n\t"
+        "2:\n\t"
+        "cmpl $16, %%ecx\n\t"
+        "jae 1f\n\t"
+        "leaq dt_cap_ext_roster(%%rip), %%rax\n\t"
+        "leaq -0x180(%%rax,%%rdx), %%rax\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_roster_get_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_roster_get_27140130_asm() {
+    __asm__ __volatile__(
+        "je 1f\n\t"
+        "cmpl $8, %%ecx\n\t"
+        "jae 2f\n\t"
+        "leaq 0x15470(%%r10,%%rdx), %%rax\n\t"
+        "jmp *dt_cap_roster_get_cont(%%rip)\n\t"
+        "2:\n\t"
+        "cmpl $16, %%ecx\n\t"
+        "jae 1f\n\t"
+        "leaq dt_cap_ext_roster(%%rip), %%rax\n\t"
+        "leaq -0x180(%%rax,%%rdx), %%rax\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_roster_get_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 9. Hold pair write (27184849: 0x10FD0/0x10FD4; 27140130: 0x10E10/0x10E14).
+__attribute__((naked)) void dt_cap_hold_write_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%eax\n\t"
+        "jae 1f\n\t"
+        "movl %%edx, 0x10FD0(%%rbp,%%rax,8)\n\t"
+        "movl %%ecx, 0x10FD4(%%rbp,%%rax,8)\n\t"
+        "jmp *dt_cap_hold_write_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpl $16, %%eax\n\t"
+        "jae 2f\n\t"
+        "pushq %%r8\n\t"
+        "leaq dt_cap_ext_hold_pairs(%%rip), %%r8\n\t"
+        "movl %%edx, -64(%%r8,%%rax,8)\n\t"
+        "movl %%ecx, -60(%%r8,%%rax,8)\n\t"
+        "popq %%r8\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_hold_write_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_hold_write_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%eax\n\t"
+        "jae 1f\n\t"
+        "movl %%edx, 0x10E10(%%rbp,%%rax,8)\n\t"
+        "movl %%ecx, 0x10E14(%%rbp,%%rax,8)\n\t"
+        "jmp *dt_cap_hold_write_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpl $16, %%eax\n\t"
+        "jae 2f\n\t"
+        "pushq %%r8\n\t"
+        "leaq dt_cap_ext_hold_pairs(%%rip), %%r8\n\t"
+        "movl %%edx, -64(%%r8,%%rax,8)\n\t"
+        "movl %%ecx, -60(%%r8,%%rax,8)\n\t"
+        "popq %%r8\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_hold_write_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 10. Remote bed grain mass store (27184849: 0x15DE0; 27140130: 0x15A40).
+__attribute__((naked)) void dt_cap_grain_store_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%r9\n\t"
+        "jae 1f\n\t"
+        "imulq $0x360, %%rax, %%rax\n\t"
+        "addq 0x15DE0(%%rbp), %%rax\n\t"
+        "vmovss %%xmm0, 0x328(%%rax,%%r9,4)\n\t"
+        "jmp *dt_cap_grain_store_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%r9\n\t"
+        "jae 2f\n\t"
+        "cmpq $512, %%rax\n\t"
+        "jae 2f\n\t"
+        "pushq %%r10\n\t"
+        "leaq dt_cap_ext_grain_mass(%%rip), %%r10\n\t"
+        "shlq $3, %%rax\n\t"
+        "addq %%r9, %%rax\n\t"
+        "vmovss %%xmm0, -32(%%r10,%%rax,4)\n\t"
+        "popq %%r10\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_grain_store_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_grain_store_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpq $8, %%r9\n\t"
+        "jae 1f\n\t"
+        "imulq $0x360, %%rax, %%rax\n\t"
+        "addq 0x15A40(%%rbp), %%rax\n\t"
+        "vmovss %%xmm0, 0x328(%%rax,%%r9,4)\n\t"
+        "jmp *dt_cap_grain_store_cont(%%rip)\n\t"
+        "1:\n\t"
+        "cmpq $16, %%r9\n\t"
+        "jae 2f\n\t"
+        "cmpq $512, %%rax\n\t"
+        "jae 2f\n\t"
+        "pushq %%r10\n\t"
+        "leaq dt_cap_ext_grain_mass(%%rip), %%r10\n\t"
+        "shlq $3, %%rax\n\t"
+        "addq %%r9, %%rax\n\t"
+        "vmovss %%xmm0, -32(%%r10,%%rax,4)\n\t"
+        "popq %%r10\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_grain_store_cont(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 11a. Replay window channel 0 (0xB5AFBA, 9 bytes: slot in eax, seq at [rsp+0x294]).
+__attribute__((naked)) void dt_cap_replay_ch0_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%eax\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%eax\n\t"
+        "jae 2f\n\t"
+        "movl $0, %%ecx\n\t"
+        "movl %%eax, %%edx\n\t"
+        "movl 0x294(%%rsp), %%r8d\n\t"
+        "call dt_cap_replay_accept_ext\n\t"
+        "testb %%al, %%al\n\t"
+        "je 3f\n\t"
+        "jmp *dt_cap_replay_ch0_accept(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_replay_ch0_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_replay_ch0_reject(%%rip)\n\t"
+        "3:\n\t"
+        "jmp *dt_cap_replay_ch0_dup(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 11b. Replay window channel 1 (0xB578F7, 9 bytes: slot in esi, seq at [rsp+0x514]).
+__attribute__((naked)) void dt_cap_replay_ch1_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%esi\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%esi\n\t"
+        "jae 2f\n\t"
+        "movl $1, %%ecx\n\t"
+        "movl %%esi, %%edx\n\t"
+        "movl 0x514(%%rsp), %%r8d\n\t"
+        "call dt_cap_replay_accept_ext\n\t"
+        "testb %%al, %%al\n\t"
+        "je 2f\n\t"
+        "jmp *dt_cap_replay_ch1_accept(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_replay_ch1_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_replay_ch1_reject(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 11c. Replay window channel 2 (0xB56DDE, 9 bytes: slot in edx, seq at [rsp+0x514]).
+__attribute__((naked)) void dt_cap_replay_ch2_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%edx\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%edx\n\t"
+        "jae 2f\n\t"
+        "movl $2, %%ecx\n\t"
+        "movl 0x514(%%rsp), %%r8d\n\t"
+        "call dt_cap_replay_accept_ext\n\t"
+        "testb %%al, %%al\n\t"
+        "je 2f\n\t"
+        "jmp *dt_cap_replay_ch2_accept(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_replay_ch2_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_replay_ch2_reject(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 11d. Replay window channel 3 (27184849: slot in esi; 27140130: slot in edi; seq at [rsp+0x514]).
+__attribute__((naked)) void dt_cap_replay_ch3_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%esi\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%esi\n\t"
+        "jae 2f\n\t"
+        "movl $3, %%ecx\n\t"
+        "movl %%esi, %%edx\n\t"
+        "movl 0x514(%%rsp), %%r8d\n\t"
+        "call dt_cap_replay_accept_ext\n\t"
+        "testb %%al, %%al\n\t"
+        "je 2f\n\t"
+        "jmp *dt_cap_replay_ch3_accept(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_replay_ch3_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_replay_ch3_reject(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_replay_ch3_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%edi\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%edi\n\t"
+        "jae 2f\n\t"
+        "movl $3, %%ecx\n\t"
+        "movl %%edi, %%edx\n\t"
+        "movl 0x514(%%rsp), %%r8d\n\t"
+        "call dt_cap_replay_accept_ext\n\t"
+        "testb %%al, %%al\n\t"
+        "je 2f\n\t"
+        "jmp *dt_cap_replay_ch3_accept(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_replay_ch3_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_replay_ch3_reject(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 12. BedDepositApply slot guard (27184849: r12=bed_ptr, 0x15DE0; 27140130: r13=bed_ptr, 0x15A40).
+__attribute__((naked)) void dt_cap_bed_deposit_apply_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%ebx\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%ebx\n\t"
+        "jae 2f\n\t"
+        "subq $0x20, %%rsp\n\t"
+        "movl %%edi, %%ecx\n\t"
+        "movl %%ebx, %%edx\n\t"
+        "movq %%rsi, %%r8\n\t"
+        "call dt_cap_bed_deposit_check_ext\n\t"
+        "addq $0x20, %%rsp\n\t"
+        "testb %%al, %%al\n\t"
+        "je 2f\n\t"
+        "imulq $0x360, %%rdi, %%r12\n\t"
+        "addq 0x15de0(%%r15), %%r12\n\t"
+        "leaq 0x108(%%r12), %%rdi\n\t"
+        "movq 0x10(%%rsi), %%rax\n\t"
+        "movq 0x8(%%rsi), %%r14\n\t"
+        "jmp *dt_cap_bed_deposit_accept_cont(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_bed_deposit_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_bed_deposit_reject(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_bed_deposit_apply_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpl $8, %%ebx\n\t"
+        "jb 1f\n\t"
+        "cmpl $16, %%ebx\n\t"
+        "jae 2f\n\t"
+        "subq $0x20, %%rsp\n\t"
+        "movl %%edi, %%ecx\n\t"
+        "movl %%ebx, %%edx\n\t"
+        "movq %%rsi, %%r8\n\t"
+        "call dt_cap_bed_deposit_check_ext\n\t"
+        "addq $0x20, %%rsp\n\t"
+        "testb %%al, %%al\n\t"
+        "je 2f\n\t"
+        "imulq $0x360, %%rdi, %%r13\n\t"
+        "addq 0x15a40(%%r15), %%r13\n\t"
+        "leaq 0x108(%%r13), %%rdi\n\t"
+        "movq 0x10(%%rsi), %%rax\n\t"
+        "movq 0x8(%%rsi), %%r14\n\t"
+        "jmp *dt_cap_bed_deposit_accept_cont(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_bed_deposit_stock(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_bed_deposit_reject(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+// 13. BedReconcile local-slot guard (27184849: world->tick at 0x16A58; 27140130: 0x164D8).
+__attribute__((naked)) void dt_cap_bed_reconcile_27184849_asm() {
+    __asm__ __volatile__(
+        "cmpl $7, %%eax\n\t"
+        "jbe 1f\n\t"
+        "cmpl $16, %%eax\n\t"
+        "jae 2f\n\t"
+        "movl 0x16a58(%%rcx), %%edi\n\t"
+        "xorl %%ebp, %%ebp\n\t"
+        "cmpl $256, %%edx\n\t"
+        "jae 3f\n\t"
+        "subl $8, %%eax\n\t"
+        "shll $3, %%edx\n\t"
+        "addl %%eax, %%edx\n\t"
+        "movq dt_cap_ext_bed_seq_ptr(%%rip), %%rax\n\t"
+        "movl (%%rax,%%rdx,4), %%ebp\n\t"
+        "3:\n\t"
+        "jmp *dt_cap_bed_reconcile_cont_hi(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_bed_reconcile_stock_lo(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_bed_reconcile_ret(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+__attribute__((naked)) void dt_cap_bed_reconcile_27140130_asm() {
+    __asm__ __volatile__(
+        "cmpl $7, %%eax\n\t"
+        "jbe 1f\n\t"
+        "cmpl $16, %%eax\n\t"
+        "jae 2f\n\t"
+        "movl 0x164d8(%%rcx), %%edi\n\t"
+        "xorl %%ebp, %%ebp\n\t"
+        "cmpl $256, %%edx\n\t"
+        "jae 3f\n\t"
+        "subl $8, %%eax\n\t"
+        "shll $3, %%edx\n\t"
+        "addl %%eax, %%edx\n\t"
+        "movq dt_cap_ext_bed_seq_ptr(%%rip), %%rax\n\t"
+        "movl (%%rax,%%rdx,4), %%ebp\n\t"
+        "3:\n\t"
+        "jmp *dt_cap_bed_reconcile_cont_hi(%%rip)\n\t"
+        "1:\n\t"
+        "jmp *dt_cap_bed_reconcile_stock_lo(%%rip)\n\t"
+        "2:\n\t"
+        "jmp *dt_cap_bed_reconcile_ret(%%rip)\n\t"
+        ::: "memory"
+    );
+}
+
+} // extern "C"
+
+namespace {
+
+void init_all_side_tables() {
+    for (uint32_t i = 0; i < dt_mp_opt::kExtSlots; ++i) {
+        dt_cap_ext_steam_ids[i] = 0u;
+        dt_cap_ext_hold_pairs[i] = {-1, -1};
+        dt_mp_opt::init_empty_rbtree(dt_cap_ext_roster[i]);
+        for (uint32_t ch = 0; ch < dt_mp_opt::kReplayChannels; ++ch)
+            dt_mp_opt::reset_replay_window(g_ext_replay[ch][i]);
+    }
+    for (size_t i = 0; i < dt_mp_opt::kMaxGrainBeds * dt_mp_opt::kExtSlots; ++i)
+        dt_cap_ext_grain_mass[i] = 0.0f;
+}
+
+void clear_ext_roster_trees() {
+    for (uint32_t i = 0; i < dt_mp_opt::kExtSlots; ++i) {
+        if (dt_cap_ext_roster[i].parent != nullptr && g_destroy_rbtree != nullptr)
+            g_destroy_rbtree(dt_cap_ext_roster[i].parent);
+        dt_mp_opt::init_empty_rbtree(dt_cap_ext_roster[i]);
+    }
+}
+
+void send_ext_p2p_mask_to_peer(uint8_t* peer, uint16_t mask16) {
+    if (!peer)
+        return;
+    if (*reinterpret_cast<const int32_t*>(peer + 0x08u) < 0)
+        return;
+    void* conn = *reinterpret_cast<void**>(peer);
+    if (!conn)
+        return;
+    auto* const* vtable = *reinterpret_cast<void* const* const*>(conn);
+    if (!vtable)
+        return;
+    auto send_fn = reinterpret_cast<ConnSendFn>(vtable[0x10u / 8u]);
+    if (!send_fn)
+        return;
+    const dt_mp_opt::ExtP2pMaskPacket pkt = dt_mp_opt::make_ext_p2p_mask_packet(mask16);
+    send_fn(conn, 0u, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt));
+}
+
+bool send_ext_p2p_mask_to_host(const uint8_t* net, uint8_t* target_peer, uint16_t mask16) {
+    if (!net)
+        return false;
+    if (target_peer != nullptr) {
+        const uint32_t slot = *reinterpret_cast<const uint32_t*>(target_peer + 0x08u);
+        if (target_peer[0x0Cu] != 0u || slot == 0u) {
+            send_ext_p2p_mask_to_peer(target_peer, mask16);
+            dt_mp_opt::g_mp_state.last_sent_p2p_mask16 = mask16;
+            return true;
+        }
+        return false;
+    }
+
+    const auto& no = dt_mp_opt::g_mp_ctx.net_off;
+    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
+    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    bool sent = false;
+    for (auto* const* it = beg; it != end; ++it) {
+        uint8_t* peer = *it;
+        if (!peer)
+            continue;
+        const int32_t slot_s = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (slot_s < 0)
+            continue;
+        if (peer[0x0Cu] != 0u || slot_s == 0) {
+            send_ext_p2p_mask_to_peer(peer, mask16);
+            sent = true;
+        }
+    }
+    if (sent)
+        dt_mp_opt::g_mp_state.last_sent_p2p_mask16 = mask16;
+    return sent;
+}
+
+// Fix "avatar :".."avatar @" to "avatar 10".."avatar 16" in SSO buffer before SetMachineName.
+void DT_WIN_ABI hook_set_avatar_name(void* dst_str, StdString* src_str) {
+    if (src_str && src_str->data == src_str->sso_buf)
+        dt_mp_opt::fix_avatar_name_sso(src_str->data, src_str->length);
+    g_stock_set_machine_name(dst_str, src_str);
+}
+
+// Rebuild owned-machine roster RB-trees for slots 0..7 (stock) and 8..15 (dt_cap_ext_roster).
+void DT_WIN_ABI hook_rebuild_roster_trees(uint8_t* world, const void* roster_vec_ptr) {
+    g_stock_rebuild_roster(world, roster_vec_ptr);
+    clear_ext_roster_trees();
+
+    if (!world || !roster_vec_ptr || !g_clone_rbtree)
+        return;
+
+    const auto* vec = static_cast<const uintptr_t*>(roster_vec_ptr);
+    const uintptr_t beg = vec[0];
+    const uintptr_t end = vec[1];
+    if (end <= beg)
+        return;
+
+    const uint32_t local_slot = *reinterpret_cast<const uint32_t*>(world + g_off_world_local_slot);
+    constexpr size_t kEntryStride = 0x78u;
+
+    for (uintptr_t cur = beg; cur + kEntryStride <= end; cur += kEntryStride) {
+        const auto* entry = reinterpret_cast<const uint8_t*>(cur);
+        const uint32_t slot = *reinterpret_cast<const uint32_t*>(entry);
+        if (slot == local_slot)
+            continue;
+        const dt_mp_opt::BankRoute r = dt_mp_opt::route_slot(slot);
+        if (r.kind != dt_mp_opt::BankKind::Extended)
+            continue;
+
+        void* src_root = *reinterpret_cast<void* const*>(entry + 0x58u);
+        if (!src_root)
+            continue;
+
+        dt_mp_opt::RbTreeHeader& dst = dt_cap_ext_roster[r.index];
+        RecycleState recycle{nullptr, nullptr, &dst};
+        void* new_root = g_clone_rbtree(src_root, &dst.color, &recycle);
+        if (!new_root)
+            continue;
+
+        void* leftmost = new_root;
+        while (*reinterpret_cast<void**>(static_cast<uint8_t*>(leftmost) + 0x10u) != nullptr)
+            leftmost = *reinterpret_cast<void**>(static_cast<uint8_t*>(leftmost) + 0x10u);
+
+        void* rightmost = new_root;
+        while (*reinterpret_cast<void**>(static_cast<uint8_t*>(rightmost) + 0x18u) != nullptr)
+            rightmost = *reinterpret_cast<void**>(static_cast<uint8_t*>(rightmost) + 0x18u);
+
+        dst.parent = new_root;
+        dst.left = leftmost;
+        dst.right = rightmost;
+        dst.node_count = *reinterpret_cast<const uint64_t*>(entry + 0x70u);
+    }
+}
+
+// Clear side tables & shared extension state alongside stock ClearPlayerHoldPairs(world, slot_or_neg1).
+void DT_WIN_ABI hook_clear_player_hold_pairs(void* world, int32_t slot) {
+    g_stock_clear_hold(world, slot);
+    dt_mp_opt::clear_shared_state_for_slot(dt_mp_opt::g_mp_state, slot);
+
+    if (slot < 0) {
+        for (uint32_t i = 0; i < dt_mp_opt::kExtSlots; ++i) {
+            dt_cap_ext_steam_ids[i] = 0u;
+            dt_cap_ext_hold_pairs[i] = {-1, -1};
+            for (uint32_t ch = 0; ch < dt_mp_opt::kReplayChannels; ++ch)
+                dt_mp_opt::reset_replay_window(g_ext_replay[ch][i]);
+        }
+        for (size_t i = 0; i < dt_mp_opt::kMaxGrainBeds * dt_mp_opt::kExtSlots; ++i)
+            dt_cap_ext_grain_mass[i] = 0.0f;
+        clear_ext_roster_trees();
+        return;
+    }
+
+    const dt_mp_opt::BankRoute r = dt_mp_opt::route_slot(static_cast<uint32_t>(slot));
+    if (r.kind == dt_mp_opt::BankKind::Extended) {
+        dt_cap_ext_steam_ids[r.index] = 0u;
+        dt_cap_ext_hold_pairs[r.index] = {-1, -1};
+        for (uint32_t ch = 0; ch < dt_mp_opt::kReplayChannels; ++ch)
+            dt_mp_opt::reset_replay_window(g_ext_replay[ch][r.index]);
+        for (size_t b = 0; b < dt_mp_opt::kMaxGrainBeds; ++b)
+            dt_cap_ext_grain_mass[b * dt_mp_opt::kExtSlots + r.index] = 0.0f;
+    }
+}
+
+// Add slots 8..15 remote bed grain mass onto stock SumBedGrainMass(world, bed_idx).
+float DT_WIN_ABI hook_sum_bed_grain_mass(void* world, int32_t bed_idx) {
+    float total = g_stock_sum_bed_grain(world, bed_idx);
+    if (bed_idx >= 0 && static_cast<size_t>(bed_idx) < dt_mp_opt::kMaxGrainBeds) {
+        const size_t base = static_cast<size_t>(bed_idx) * dt_mp_opt::kExtSlots;
+        for (uint32_t i = 0; i < dt_mp_opt::kExtSlots; ++i)
+            total += dt_cap_ext_grain_mass[base + i];
+    }
+    return total;
+}
+
+// Compute full 16-bit direct-P2P mask across slots 0..15, update g_mp_state directly,
+// and emit 0xF1 whenever mask16 != last_sent_p2p_mask16 (fixing high-byte-only changes).
+uint16_t compute_p2p_mask_16(const uint8_t* net, bool allow_tx) {
+    if (!net)
+        return 0u;
+    const auto& no = dt_mp_opt::g_mp_ctx.net_off;
+    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
+    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    uint16_t mask = 0u;
+    uint32_t active = 0u;
+
+    for (auto* const* it = beg; it != end; ++it) {
+        const uint8_t* peer = *it;
+        if (!peer)
+            continue;
+        const int32_t slot_s = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (slot_s >= 0)
+            ++active;
+        const uint32_t slot = static_cast<uint32_t>(slot_s);
+        if (slot < dt_mp_opt::kMaxPlayers && dt_mp_opt::g_mp_state.peer_ext_p2p_capable[slot] == 0u) {
+            // Preserve low-8-bit peer-reported P2P mask for non-extended peers.
+            dt_mp_opt::g_mp_state.peer_p2p_mask16[slot] = static_cast<uint16_t>(peer[0x69u]);
+        }
+        if (peer[0x0Cu] != 0u || slot >= dt_mp_opt::kMaxPlayers)
+            continue;
+        if (*reinterpret_cast<const int32_t*>(peer + 0x90u) < 0)
+            continue;
+        if (peer[0x68u] == 0u)
+            continue;
+        void* conn = *reinterpret_cast<void* const*>(peer);
+        if (!conn)
+            continue;
+        auto* const* vtable = *reinterpret_cast<void* const* const*>(conn);
+        auto is_connected = reinterpret_cast<ConnIsConnectedFn>(vtable[0x30u / 8u]);
+        if (is_connected && is_connected(conn) != 0u)
+            mask = static_cast<uint16_t>(mask | (1u << slot));
+    }
+
+    dt_mp_opt::g_mp_state.active_peer_count = active;
+    dt_mp_opt::g_mp_state.local_p2p_mask16 = mask;
+
+    if (allow_tx && !g_in_send_status_pkt6 && net[no.is_host] == 0u &&
+        dt_mp_opt::should_trigger_p2p_mask_sync(mask, dt_mp_opt::g_mp_state.last_sent_p2p_mask16)) {
+        send_ext_p2p_mask_to_host(net, nullptr, mask);
+    }
+    return mask;
+}
+
+uint32_t DT_WIN_ABI hook_compute_p2p_mask(const uint8_t* net) {
+    return static_cast<uint32_t>(compute_p2p_mask_16(net, true) & 0xFFu);
+}
+
+// Replaces ShouldAcceptP2P with full 16-bit direct-P2P receive deduplication.
+uint8_t DT_WIN_ABI hook_should_accept_p2p(const uint64_t* ctx, uint32_t src_slot) {
+    if (!ctx)
+        return 0u;
+    auto* peer = reinterpret_cast<uint8_t*>(ctx[0]);
+    const auto* net = reinterpret_cast<const uint8_t*>(ctx[1]);
+    const auto* pkt = reinterpret_cast<const uint8_t*>(ctx[2]);
+    if (!peer || !net || !pkt)
+        return 0u;
+
+    const uint8_t is_host = net[dt_mp_opt::g_mp_ctx.net_off.is_host];
+    const uint8_t pkt_type = pkt[0];
+    const uint8_t shifted = static_cast<uint8_t>(pkt_type - 1u);
+    const bool relayable = (shifted < 0x31u && g_p2p_relayable_table && g_p2p_relayable_table[shifted] == 1u);
+
+    if (*reinterpret_cast<const uint32_t*>(peer + 0x08u) == src_slot) {
+        if (is_host == 0u && peer[0x0Cu] == 0u) {
+            if (relayable)
+                peer[0x68u] = 1u;
+            return 1u;
+        }
+        return is_host != 0u ? 1u : (peer[0x0Cu] != 0u ? 1u : 0u);
+    }
+
+    if (is_host != 0u)
+        return 0u;
+
+    if (peer[0x0Cu] != 0u && relayable) {
+        const uint16_t mask16 = compute_p2p_mask_16(net, true);
+        return dt_mp_opt::client_should_accept_relayed_16(true, mask16, src_slot) ? 1u : 0u;
+    }
+    return 0u;
+}
+
+// Wraps SendStatusPkt6 to send 0xF1 alongside status sends to host (resync after reconnect).
+void DT_WIN_ABI hook_send_status_pkt6(
+    uint8_t* net,
+    void* world,
+    uint32_t tick,
+    uint8_t* target_peer,
+    uint8_t throttle_flag
+) {
+    const auto& no = dt_mp_opt::g_mp_ctx.net_off;
+    const int32_t prev_sent_tick = net ? *reinterpret_cast<const int32_t*>(net + no.last_status_tick) : -1;
+    g_in_send_status_pkt6 = true;
+    dt_cap_send_status_pkt6_orig(net, world, tick, target_peer, throttle_flag);
+    g_in_send_status_pkt6 = false;
+
+    if (!net || net[no.is_host] != 0u)
+        return;
+
+    const uint16_t mask16 = compute_p2p_mask_16(net, false);
+    const int32_t cur_sent_tick = *reinterpret_cast<const int32_t*>(net + no.last_status_tick);
+    const bool did_send = (throttle_flag == 0u) || (target_peer != nullptr) || (cur_sent_tick != prev_sent_tick);
+    if (did_send || dt_mp_opt::should_trigger_p2p_mask_sync(mask16, dt_mp_opt::g_mp_state.last_sent_p2p_mask16)) {
+        send_ext_p2p_mask_to_host(net, target_peer, mask16);
+    }
+}
+
+// Wraps NetRecvDispatch to intercept 0xF1, 0xF2, and mirror stock 0x06 P2P masks.
+void DT_WIN_ABI hook_net_recv_dispatch(
+    uint8_t* net,
+    uint8_t* world,
+    uint8_t* peer,
+    const StdVecU8* pkt
+) {
+    if (peer && pkt && pkt->begin && pkt->end > pkt->begin) {
+        const uint8_t* data = pkt->begin;
+        const size_t len = static_cast<size_t>(pkt->end - pkt->begin);
+        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+
+        if (dt_mp_opt::apply_incoming_p2p_packet(dt_mp_opt::g_mp_state, slot, peer + 0x69u, data, len))
+            return;
+
+        const bool from_host = (net != nullptr && net[dt_mp_opt::g_mp_ctx.net_off.is_host] == 0u &&
+            (peer[0x0Cu] != 0u || slot == 0));
+        if (dt_mp_opt::decode_and_apply_ext_bed_seq_packet(dt_mp_opt::g_mp_state, data, len, from_host))
+            return;
+    }
+    g_net_recv_dispatch_orig(net, world, peer, pkt);
+}
+
+} // namespace
+
+namespace dt_mp_opt {
+
+// Emit 0xF2 on channel 0 reliable ordered immediately before host pkt 0x08 broadcasts.
+void emit_ext_bed_seq_f2(uint8_t* net) {
+    const auto& no = g_mp_ctx.net_off;
+    if (!net || net[no.is_host] == 0u || g_mp_state.ext_bed_count == 0u)
+        return;
+    const size_t encoded = encode_ext_bed_seq_packet(g_mp_state, g_ext_bed_seq_tx_buf, kExtBedSeqTxBufCap);
+    if (encoded == 0u)
+        return;
+
+    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
+    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
+    for (auto* const* it = beg; it != end; ++it) {
+        uint8_t* peer = *it;
+        if (!peer)
+            continue;
+        if (*reinterpret_cast<const int32_t*>(peer + 0x08u) < 0)
+            continue;
+        void* conn = *reinterpret_cast<void**>(peer);
+        if (!conn)
+            continue;
+        auto* const* vtable = *reinterpret_cast<void* const* const*>(conn);
+        if (!vtable)
+            continue;
+        auto send_fn = reinterpret_cast<ConnSendFn>(vtable[0x10u / 8u]);
+        if (send_fn)
+            send_fn(conn, 0u, g_ext_bed_seq_tx_buf, encoded);
+    }
+}
+
+#define DT_CAP_CHECK_OK(expr, label)                                                  \
+    do {                                                                              \
+        const uint32_t _rc = (expr);                                                  \
+        if (_rc != DT_MOD_OK) {                                                       \
+            if (api && api->log)                                                      \
+                api->log(DT_LOG_ERROR, "mp-cap-16p", "Patch/hook failed: " label);    \
+            return _rc;                                                               \
+        }                                                                             \
+    } while (0)
+
+uint32_t init_mp_cap_16p(const DtHostApi* api) {
+    if (!api)
+        return DT_MOD_ERR_INVALID_ARG;
+
+    const bool is_new = g_mp_ctx.is_27184849;
+    const MpCapProfile& p = is_new ? kMpCap27184849 : kMpCap27140130;
+    g_off_world_local_slot = p.off_world_local_slot;
+    dt_cap_avatar_reset_off = static_cast<uint64_t>(p.avatar_reset_off);
+    g_net_recv_dispatch_orig = is_new
+        ? &dt_cap_net_recv_dispatch_orig_27184849
+        : &dt_cap_net_recv_dispatch_orig_27140130;
+
+    init_all_side_tables();
+    clear_shared_state_for_slot(g_mp_state, -1);
+    dt_cap_ext_bed_seq_ptr = &g_mp_state.ext_bed_seq[0][0];
+
+    g_destroy_rbtree = reinterpret_cast<DestroyRbTreeFn>(api->resolve_rva(p.destroy_rbtree_nodes));
+    g_clone_rbtree = reinterpret_cast<CloneRbTreeFn>(api->resolve_rva(p.clone_rbtree));
+    g_stock_replay_accept = reinterpret_cast<ReplayAcceptFn>(api->resolve_rva(p.replay_window_accept));
+    g_p2p_relayable_table = static_cast<const uint8_t*>(api->resolve_rva(p.p2p_relayable_table));
+
+    dt_cap_avatar_loop_exit = api->resolve_rva(p.avatar_loop_exit);
+    dt_cap_steamid_lookup_cont = api->resolve_rva(p.steam_id_lookup_cont);
+    dt_cap_replay_ch0_accept = api->resolve_rva(p.replay_ch0_accept);
+    dt_cap_replay_ch0_reject = api->resolve_rva(p.replay_ch0_reject);
+    dt_cap_replay_ch0_dup = api->resolve_rva(p.replay_ch0_dup);
+    dt_cap_replay_ch1_accept = api->resolve_rva(p.replay_ch1_accept);
+    dt_cap_replay_ch1_reject = api->resolve_rva(p.replay_ch1_reject);
+    dt_cap_replay_ch2_accept = api->resolve_rva(p.replay_ch2_accept);
+    dt_cap_replay_ch2_reject = api->resolve_rva(p.replay_ch2_reject);
+    dt_cap_replay_ch3_accept = api->resolve_rva(p.replay_ch3_accept);
+    dt_cap_replay_ch3_reject = api->resolve_rva(p.replay_ch3_reject);
+
+    dt_cap_bed_deposit_accept_cont = api->resolve_rva(p.bed_deposit_apply_accept_cont);
+    dt_cap_bed_deposit_reject = api->resolve_rva(p.bed_deposit_apply_reject);
+    dt_cap_bed_reconcile_stock_lo = api->resolve_rva(p.bed_reconcile_stock_lo);
+    dt_cap_bed_reconcile_cont_hi = api->resolve_rva(p.bed_reconcile_cont_hi);
+
+    // 1. Host admission cap (4 -> 16) and full-session log/refusal strings.
+    static constexpr uint8_t kExpAdmCmp[4] = {0x41u, 0x83u, 0xF8u, 0x03u};
+    static constexpr uint8_t kNewAdmCmp[4] = {0x41u, 0x83u, 0xF8u, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.admission_cmp, kExpAdmCmp, kNewAdmCmp, sizeof(kExpAdmCmp)), "admission_cmp");
+
+    static constexpr uint8_t kExpImm4[5] = {0xBAu, 0x04u, 0x00u, 0x00u, 0x00u};
+    static constexpr uint8_t kNewImm16[5] = {0xBAu, 0x10u, 0x00u, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.admission_host_log_arg, kExpImm4, kNewImm16, sizeof(kExpImm4)), "admission_host_log");
+    DT_CAP_CHECK_OK(api->patch_bytes(p.admission_refuse_arg, kExpImm4, kNewImm16, sizeof(kExpImm4)), "admission_refuse_msg");
+
+    // 2. Avatars (8 -> 16) + Remote RightHand slot guard.
+    static constexpr uint8_t kExpHandCmp[4] = {0x41u, 0x83u, 0xF8u, 0x07u};
+    static constexpr uint8_t kNewHandCmp[4] = {0x41u, 0x83u, 0xF8u, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.remote_right_hand_cmp, kExpHandCmp, kNewHandCmp, sizeof(kExpHandCmp)), "remote_right_hand");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.avatar_loop_check, p.exp_avatar_loop, sizeof(p.exp_avatar_loop),
+        reinterpret_cast<void*>(&dt_cap_avatar_loop_asm), &dt_cap_avatar_loop_next), "avatar_loop");
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_set_avatar_name, p.set_machine_name,
+        reinterpret_cast<void*>(&hook_set_avatar_name),
+        reinterpret_cast<void**>(&g_stock_set_machine_name)), "avatar_name_sso");
+
+    // 3. SteamID table (all 6 sites).
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.steam_id_write, p.exp_sid_write, sizeof(p.exp_sid_write),
+        reinterpret_cast<void*>(is_new ? &dt_cap_steamid_write_27184849_asm : &dt_cap_steamid_write_27140130_asm),
+        &dt_cap_steamid_write_cont), "steamid_write");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.steam_id_dup_check, p.exp_sid_dup, sizeof(p.exp_sid_dup),
+        reinterpret_cast<void*>(is_new ? &dt_cap_steamid_dup_27184849_asm : &dt_cap_steamid_dup_27140130_asm),
+        &dt_cap_steamid_dup_cont), "steamid_dup");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.steam_id_clear, p.exp_sid_clear, sizeof(p.exp_sid_clear),
+        reinterpret_cast<void*>(is_new ? &dt_cap_steamid_clear_27184849_asm : &dt_cap_steamid_clear_27140130_asm),
+        &dt_cap_steamid_clear_cont), "steamid_clear");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.steam_id_read1, p.exp_sid_read1, sizeof(p.exp_sid_read1),
+        reinterpret_cast<void*>(is_new ? &dt_cap_steamid_read1_27184849_asm : &dt_cap_steamid_read1_27140130_asm),
+        &dt_cap_steamid_read1_cont), "steamid_read1");
+
+    static constexpr uint8_t kExpSidRead2Guard[4] = {0x41u, 0x83u, 0xFCu, 0x07u};
+    static constexpr uint8_t kNewSidRead2Guard[4] = {0x41u, 0x83u, 0xFCu, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.steam_id_read2_guard, kExpSidRead2Guard, kNewSidRead2Guard, sizeof(kExpSidRead2Guard)), "steamid_read2_guard");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.steam_id_read2, p.exp_sid_read2, sizeof(p.exp_sid_read2),
+        reinterpret_cast<void*>(is_new ? &dt_cap_steamid_read2_27184849_asm : &dt_cap_steamid_read2_27140130_asm),
+        &dt_cap_steamid_read2_cont), "steamid_read2");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.steam_id_lookup_guard, p.exp_sid_lookup, p.exp_sid_lookup_len,
+        reinterpret_cast<void*>(is_new ? &dt_cap_steamid_lookup_27184849_asm : &dt_cap_steamid_lookup_27140130_asm),
+        nullptr), "steamid_lookup");
+
+    // 4. Owned-machine roster RB-trees.
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_rebuild_roster_a, p.rebuild_roster_trees,
+        reinterpret_cast<void*>(&hook_rebuild_roster_trees),
+        reinterpret_cast<void**>(&g_stock_rebuild_roster)), "rebuild_roster_a");
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_rebuild_roster_b, p.rebuild_roster_trees,
+        reinterpret_cast<void*>(&hook_rebuild_roster_trees), nullptr), "rebuild_roster_b");
+
+    static constexpr uint8_t kExpRosterCmp[3] = {0x80u, 0xFAu, 0x07u};
+    static constexpr uint8_t kNewRosterCmp[3] = {0x80u, 0xFAu, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.roster_slot_cmp, kExpRosterCmp, kNewRosterCmp, sizeof(kExpRosterCmp)), "roster_slot_cmp");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.roster_select_tree, p.exp_roster_select, sizeof(p.exp_roster_select),
+        reinterpret_cast<void*>(is_new ? &dt_cap_roster_get_27184849_asm : &dt_cap_roster_get_27140130_asm),
+        &dt_cap_roster_get_cont), "roster_select");
+
+    // 5. Hold pairs + unified leave/reset cleanup.
+    static constexpr uint8_t kExpHoldGuard[3] = {0x83u, 0xF8u, 0x07u};
+    static constexpr uint8_t kNewHoldGuard[3] = {0x83u, 0xF8u, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.hold_write_guard, kExpHoldGuard, kNewHoldGuard, sizeof(kExpHoldGuard)), "hold_guard");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.hold_write_store, p.exp_hold_store, sizeof(p.exp_hold_store),
+        reinterpret_cast<void*>(is_new ? &dt_cap_hold_write_27184849_asm : &dt_cap_hold_write_27140130_asm),
+        &dt_cap_hold_write_cont), "hold_store");
+
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_clear_hold[0], p.clear_player_hold_pairs,
+        reinterpret_cast<void*>(&hook_clear_player_hold_pairs),
+        reinterpret_cast<void**>(&g_stock_clear_hold)), "clear_hold_a");
+    DT_CAP_CHECK_OK(api->hook_call(p.call_clear_hold[1], p.clear_player_hold_pairs, reinterpret_cast<void*>(&hook_clear_player_hold_pairs), nullptr), "clear_hold_b");
+    DT_CAP_CHECK_OK(api->hook_call(p.call_clear_hold[2], p.clear_player_hold_pairs, reinterpret_cast<void*>(&hook_clear_player_hold_pairs), nullptr), "clear_hold_c");
+    DT_CAP_CHECK_OK(api->hook_call(p.call_clear_hold[3], p.clear_player_hold_pairs, reinterpret_cast<void*>(&hook_clear_player_hold_pairs), nullptr), "clear_hold_d");
+
+    // 6. Replay windows (4 channels + channel-2 slot guard).
+    static constexpr uint8_t kExpCh2Guard[3] = {0x83u, 0xFAu, 0x07u};
+    static constexpr uint8_t kNewCh2Guard[3] = {0x83u, 0xFAu, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.check_replay_ch2_guard, kExpCh2Guard, kNewCh2Guard, sizeof(kExpCh2Guard)), "replay_ch2_fn_guard");
+
+    static constexpr uint8_t kExpRep0[9] = {0x83u, 0xF8u, 0x07u, 0x0Fu, 0x87u, 0xC3u, 0xFEu, 0xFFu, 0xFFu};
+    DT_CAP_CHECK_OK(api->hook_jump(p.replay_ch0_check, kExpRep0, sizeof(kExpRep0), reinterpret_cast<void*>(&dt_cap_replay_ch0_asm), &dt_cap_replay_ch0_stock), "replay_ch0");
+
+    DT_CAP_CHECK_OK(api->hook_jump(p.replay_ch1_check, p.exp_rep1, sizeof(p.exp_rep1), reinterpret_cast<void*>(&dt_cap_replay_ch1_asm), &dt_cap_replay_ch1_stock), "replay_ch1");
+
+    DT_CAP_CHECK_OK(api->hook_jump(p.replay_ch2_check, p.exp_rep2, sizeof(p.exp_rep2), reinterpret_cast<void*>(&dt_cap_replay_ch2_asm), &dt_cap_replay_ch2_stock), "replay_ch2");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.replay_ch3_check, p.exp_rep3, sizeof(p.exp_rep3),
+        reinterpret_cast<void*>(is_new ? &dt_cap_replay_ch3_27184849_asm : &dt_cap_replay_ch3_27140130_asm),
+        &dt_cap_replay_ch3_stock), "replay_ch3");
+
+    // 7. Remote bed grain mass (receive + 7 summation call sites).
+    static constexpr uint8_t kExpGrainGuard[8] = {0x83u, 0xBCu, 0x24u, 0x10u, 0x05u, 0x00u, 0x00u, 0x07u};
+    static constexpr uint8_t kNewGrainGuard[8] = {0x83u, 0xBCu, 0x24u, 0x10u, 0x05u, 0x00u, 0x00u, 0x0Fu};
+    DT_CAP_CHECK_OK(api->patch_bytes(p.remote_grain_guard, kExpGrainGuard, kNewGrainGuard, sizeof(kExpGrainGuard)), "grain_guard");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.remote_grain_store, p.exp_grain_store, sizeof(p.exp_grain_store),
+        reinterpret_cast<void*>(is_new ? &dt_cap_grain_store_27184849_asm : &dt_cap_grain_store_27140130_asm),
+        &dt_cap_grain_store_cont), "grain_store");
+
+    for (size_t i = 0; i < 7u; ++i) {
+        DT_CAP_CHECK_OK(api->hook_call(
+            p.call_sum_bed_grain[i], p.sum_bed_grain_mass,
+            reinterpret_cast<void*>(&hook_sum_bed_grain_mass),
+            i == 0u ? reinterpret_cast<void**>(&g_stock_sum_bed_grain) : nullptr), "sum_bed_grain");
+    }
+
+    // 8. 16-bit direct-P2P mask (ComputeP2PMask + ShouldAcceptP2P + SendStatusPkt6 + NetRecvDispatch).
+    for (size_t i = 0; i < 4u; ++i) {
+        DT_CAP_CHECK_OK(api->hook_call(
+            p.call_compute_p2p[i], p.compute_p2p_mask,
+            reinterpret_cast<void*>(&hook_compute_p2p_mask), nullptr), "compute_p2p_mask");
+    }
+
+    static constexpr uint8_t kExpAcceptP2p[11] = {
+        0x48u, 0x83u, 0xECu, 0x28u, 0x4Cu, 0x8Bu, 0x49u, 0x08u, 0x4Cu, 0x8Bu, 0x01u
+    };
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.should_accept_p2p, kExpAcceptP2p, sizeof(kExpAcceptP2p),
+        reinterpret_cast<void*>(&hook_should_accept_p2p), nullptr), "should_accept_p2p");
+
+    static constexpr uint8_t kExpSendStatusPkt6[19] = {
+        0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+        0x55u, 0x57u, 0x56u, 0x53u, 0x48u, 0x81u, 0xECu, 0xB8u, 0x00u, 0x00u, 0x00u
+    };
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.send_status_pkt6, kExpSendStatusPkt6, sizeof(kExpSendStatusPkt6),
+        reinterpret_cast<void*>(&hook_send_status_pkt6), &dt_cap_send_status_pkt6_cont), "send_status_pkt6");
+
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.net_recv_dispatch, p.exp_net_recv_dispatch, sizeof(p.exp_net_recv_dispatch),
+        reinterpret_cast<void*>(&hook_net_recv_dispatch), &dt_cap_net_recv_dispatch_cont), "net_recv_dispatch");
+
+    // 9. 16-slot bed deposit_seq (BedDepositApply + BedReconcile).
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.bed_deposit_apply_guard, p.exp_bed_deposit_guard, sizeof(p.exp_bed_deposit_guard),
+        reinterpret_cast<void*>(is_new ? &dt_cap_bed_deposit_apply_27184849_asm : &dt_cap_bed_deposit_apply_27140130_asm),
+        &dt_cap_bed_deposit_stock), "bed_deposit_apply");
+
+    static constexpr uint8_t kExpBedReconcileGuard[5] = {
+        0x83u, 0xF8u, 0x07u, 0x76u, 0x1Eu
+    };
+    DT_CAP_CHECK_OK(api->hook_jump(
+        p.bed_reconcile_guard, kExpBedReconcileGuard, sizeof(kExpBedReconcileGuard),
+        reinterpret_cast<void*>(is_new ? &dt_cap_bed_reconcile_27184849_asm : &dt_cap_bed_reconcile_27140130_asm),
+        &dt_cap_bed_reconcile_ret), "bed_reconcile");
+
+    mp_log("mp_cap_16p initialized (16-player tables, 0xF1 P2P mask sync, 0xF2 bed deposit_seq[8..15])");
+    return DT_MOD_OK;
+}
+
+#undef DT_CAP_CHECK_OK
+
+} // namespace dt_mp_opt

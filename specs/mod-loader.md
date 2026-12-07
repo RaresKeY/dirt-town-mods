@@ -2,9 +2,9 @@
 
 ## Status & Scope
 
-- **Version**: `0.3.1`
-- **Target game**: Dirt Town Steam App `5275590`, Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
-- **Owning sources**: [loader/core.py](../loader/core.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/ui.py](../loader/ui.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/stock-files.sha256](../loader/stock-files.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
+- **Version**: `0.4.0`
+- **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with backwards compatibility for Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
+- **Owning sources**: [loader/core.py](../loader/core.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/ui.py](../loader/ui.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/stock-files.sha256](../loader/stock-files.sha256), [loader/stock-files-27140130.sha256](../loader/stock-files-27140130.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
 
 ## Contracts
 
@@ -15,13 +15,14 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - **Windows**: Reads `HKCU\Software\Valve\Steam` (`SteamPath`), `HKLM\SOFTWARE\WOW6432Node\Valve\Steam` / `HKLM\SOFTWARE\Valve\Steam` (`InstallPath`), default `Program Files` paths, and `steamapps/libraryfolders.vdf` to locate `appmanifest_5275590.acf`.
 - **Linux**: Checks `~/.steam/steam`, `~/.local/share/Steam`, `$XDG_DATA_HOME/Steam`, and Flatpak `~/.var/app/com.valvesoftware.Steam/.local/share/Steam`.
 - **Launch**: Uses the standard `steam://rungameid/5275590` URI (`os.startfile` on Windows, `xdg-open` on Linux). Never modifies Steam account configuration files.
-- **Linux/Proton reminder**: Displays the one-time Steam Launch Option (`WINEDLLOVERRIDES="version=n,b" %command%`) required for Wine/Proton to load the local `version.dll` proxy.
+- **Linux/Proton automatic DLL override**: On Linux, `deploy_to_steam()` (and GUI **Launch via Steam** when `version.dll` is installed) automatically writes `"version"="native,builtin"` under `[Software\\Wine\\DllOverrides]` inside Dirt Town's own Proton prefix (`steamapps/compatdata/5275590/pfx/user.reg`) atomically so Proton loads `version.dll` without requiring manual Steam Launch Options; `uninstall_from_steam()` removes that entry cleanly. The loader still shows `WINEDLLOVERRIDES="version=n,b" %command%` as a manual fallback if the prefix has not been created yet.
 
 ### 3. Non-Destructive Multi-Mod Deployment & Clean Uninstall
 - Acquires a non-blocking exclusive lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) under `<data_dir>/loader.lock`.
-- Verifies all 136 stock depot files in `stock-files.sha256` (optional `--skip-depot-verify` checks only `dirttown.exe`) before deploying. If verification fails in either mode, the game files and any existing deployment stay intact.
+- Verifies all 138 stock depot files in `stock-files.sha256` for Build `27184849` (or all 136 files in `stock-files-27140130.sha256` for Build `27140130`; optional `--skip-depot-verify` checks only `dirttown.exe`) before deploying. If verification fails in either mode, the game files and any existing deployment stay intact.
+- Matches per-mod `supported_exe_sha256` / `supported_steam_builds` / `allow_unknown_build` manifest rules, and selects per-build shader deltas (`<stem>.<build_id>.dxilpatch`, falling back to `<stem>.dxilpatch` with stock SHA-256 verification) when reconstructing shader packs locally.
 - **Never modifies `dirttown.exe` on disk** (no EXE patching and no EXE backup mutation required).
-- `deploy_to_steam()` enforces symmetric `conflicts` checks (e.g. preventing `dlss` and `fsr` from being enabled simultaneously) and `requires` dependency checks from `mod.json` (e.g. requiring `core-mp-optimizations` whenever `sixteen-player-coop` is enabled; enforced again at runtime by `version.dll` for both startup loading and in-game toggling), validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
+- `deploy_to_steam()` enforces symmetric `conflicts` checks (e.g. preventing `dlss` and `fsr` from being enabled simultaneously) and `requires` dependency checks from `mod.json` (e.g. requiring `core-optimizations` whenever `multiplayer-optimizations` is enabled; enforced again at runtime by `version.dll` for both startup loading and in-game toggling), validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
   1. `<game_dir>/version.dll`
   2. `<game_dir>/mods/<id>/{mod.json, <plugin>.dll}` plus any validated non-executable runtime files declared in `mod.json`'s optional `"assets"` array (e.g. `assets/qh400_mesh.qh4m`, `assets/audio/*.wav`) for every checked mod. When In-game Mod Control is checked, the loader also installs unchecked compatible imports that have all required vendor DLLs and marks them disabled. It preserves manual third-party folders in `mods/`.
   3. Verified provider DLLs beside `dirttown.exe` (cleaning stale previously managed providers)

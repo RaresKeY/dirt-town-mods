@@ -8,8 +8,16 @@ import struct
 
 
 APP_ID = "5275590"
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+BUILD_ID = "27184849"
+STOCK_EXE_SHA256 = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140"
+PREV_BUILD_27140130 = "27140130"
+STOCK_EXE_27140130_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+
+# Maps known untouched Steam dirttown.exe SHA-256 digests to (build_id, manifest_filename).
+KNOWN_STOCK_BUILDS: dict[str, tuple[str, str]] = {
+    STOCK_EXE_SHA256: (BUILD_ID, "stock-files.sha256"),
+    STOCK_EXE_27140130_SHA256: (PREV_BUILD_27140130, "stock-files-27140130.sha256"),
+}
 
 
 def sha256_bytes(data: bytes | bytearray) -> str:

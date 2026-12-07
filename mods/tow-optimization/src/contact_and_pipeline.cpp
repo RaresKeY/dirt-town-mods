@@ -538,10 +538,11 @@ DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw
 // routing remaining velocity iterations to stock's fast RHS-only solve path.
 DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
     auto* line = static_cast<uint8_t*>(line_raw);
-    auto* lambda_converged = line + 0x799;
-    auto* fully_converged = line + 0x79a;
-    const int32_t build_count_before = *reinterpret_cast<const int32_t*>(line + 0xbb0);
-    const int32_t non_conv_before = *reinterpret_cast<const int32_t*>(line + 0xba8);
+    const size_t ld = dt_chain_state.line_tail_delta;
+    auto* lambda_converged = line + 0x799 + ld;
+    auto* fully_converged = line + 0x79a + ld;
+    const int32_t build_count_before = *reinterpret_cast<const int32_t*>(line + 0xbb0 + ld);
+    const int32_t non_conv_before = *reinterpret_cast<const int32_t*>(line + 0xba8 + ld);
 
     // Hard cap at 4 full builds per tick (even when multi-chain vehicle coupling perturbs impulses).
     if (*lambda_converged == 0 && build_count_before >= 4) {
@@ -556,7 +557,7 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
     size_t snap_m = 0;
     const bool track_delta = (*lambda_converged == 0 && build_count_before >= 1);
     if (track_delta) {
-        const auto* lam_cur = reinterpret_cast<const RawVec<double>*>(line + 0x9b0);
+        const auto* lam_cur = reinterpret_cast<const RawVec<double>*>(line + 0x9b0 + ld);
         const size_t m = lam_cur->size();
         if (m > 0 && m <= kMaxLamSnap) {
             snap_m = m;
@@ -570,12 +571,12 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
     const uint8_t ret = dt_stock_build_and_solve(tow, line_raw);
 
     if (track_delta && *lambda_converged == 0) {
-        const int32_t build_count_after = *reinterpret_cast<const int32_t*>(line + 0xbb0);
-        const int32_t non_conv_after = *reinterpret_cast<const int32_t*>(line + 0xba8);
+        const int32_t build_count_after = *reinterpret_cast<const int32_t*>(line + 0xbb0 + ld);
+        const int32_t non_conv_after = *reinterpret_cast<const int32_t*>(line + 0xba8 + ld);
         bool gate_next = (build_count_after >= 4);
         bool promote_full = false;
         if (!gate_next && build_count_after >= 2 && snap_m > 0) {
-            const auto* lam_cur = reinterpret_cast<const RawVec<double>*>(line + 0x9b0);
+            const auto* lam_cur = reinterpret_cast<const RawVec<double>*>(line + 0x9b0 + ld);
             if (lam_cur->size() == snap_m) {
                 const double* c = lam_cur->begin;
                 const __m256d sign_mask = _mm256_set1_pd(-0.0);
@@ -629,13 +630,14 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
 // skip redundant Jolt iterations 2..9 and let Jolt's island solver converge early!
 DT_MS_ABI uint8_t dt_chain_solve_velocity_constraint(void* tow, void* line_raw) {
     auto* line = static_cast<uint8_t*>(line_raw);
-    if (line[0x79b] != 0) {
+    const size_t ld = dt_chain_state.line_tail_delta;
+    if (line[0x79b + ld] != 0) {
         return 0;  // solver_failed
     }
 
-    const int32_t solve_calls = *reinterpret_cast<const int32_t*>(line + 0xba4);
-    const uint8_t lambda_conv = line[0x799];
-    const uint8_t fully_conv = line[0x79a];
+    const int32_t solve_calls = *reinterpret_cast<const int32_t*>(line + 0xba4 + ld);
+    const uint8_t lambda_conv = line[0x799 + ld];
+    const uint8_t fully_conv = line[0x79a + ld];
 
     double skip_tol = 0.0;
     if (solve_calls >= 2 && fully_conv != 0) {
@@ -649,12 +651,12 @@ DT_MS_ABI uint8_t dt_chain_solve_velocity_constraint(void* tow, void* line_raw) 
     }
 
     if (skip_tol > 0.0) {
-        const auto* cb_begin = *reinterpret_cast<const uint8_t* const*>(line + 0x8f0);
-        const auto* cb_end = *reinterpret_cast<const uint8_t* const*>(line + 0x8f8);
+        const auto* cb_begin = *reinterpret_cast<const uint8_t* const*>(line + 0x8f0 + ld);
+        const auto* cb_end = *reinterpret_cast<const uint8_t* const*>(line + 0x8f8 + ld);
         const size_t cb_bytes = static_cast<size_t>(cb_end - cb_begin);
         const size_t num_bodies = cb_bytes / 0xe0u;
 
-        const auto* v_prev_vec = reinterpret_cast<const RawVec<double>*>(line + 0x9f8);
+        const auto* v_prev_vec = reinterpret_cast<const RawVec<double>*>(line + 0x9f8 + ld);
         if (num_bodies == 0 || v_prev_vec->size() == num_bodies * 6u) {
             const double* v_prev = v_prev_vec->begin;
             double max_point_dv = 0.0;
@@ -720,7 +722,7 @@ DT_MS_ABI uint8_t dt_chain_solve_velocity_constraint(void* tow, void* line_raw) 
             }
 
             if (valid && max_point_dv < skip_tol) {
-                *reinterpret_cast<int32_t*>(line + 0xbbc) += 1;  // skip_count
+                *reinterpret_cast<int32_t*>(line + 0xbbc + ld) += 1;  // skip_count
                 __atomic_fetch_add(&dt_chain_state.vel_step_skips, 1u, __ATOMIC_RELAXED);
                 return 0;
             }

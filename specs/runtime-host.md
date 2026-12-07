@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.3.1` (`DT_HOST_API_VERSION = 1`)
+- **Version**: `0.4.0` (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk and any number of independent native plugins (`mods/<id>/*.dll`) can load and compose cleanly at startup.
 
@@ -19,9 +19,10 @@
    - Immediately restores the original 14 bytes of `AddressOfEntryPoint` and flushes the instruction cache.
    - Pre-warms all 17 `System32\version.dll` function pointers.
    - Opens `<game_dir>/dt_mod_loader.log` (and mirrors entries to `OutputDebugStringA`).
-   - Computes the SHA-256 of `dirttown.exe` on disk (matching `2c00bcf7...` -> `build_id = "27140130"`).
+   - Computes the SHA-256 of `dirttown.exe` on disk (matching `7de2c857...` -> `build_id = "27184849"`, `2c00bcf7...` -> `build_id = "27140130"`, or `"unknown"` on newer builds).
    - Allocates a W^X near-exe trampoline slab within ±2 GiB of `exe_base` so 5-byte relative `CALL`/`JMP` patches reach any plugin DLL regardless of ASLR placement.
-   - Discovers every `<game_dir>/mods/<id>/mod.json`, parses optional `<game_dir>/dt_mods.toml` (`[enabled]` and `[priority]`), sorts plugins by descending priority then lexicographical `id`, merges a matching in-game checkbox selection, checks per-mod `steam_build_id` / `stock_exe_sha256` guards, loads each enabled plugin DLL with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)`, and invokes `dt_mod_init(&api)`.
+   - Discovers every `<game_dir>/mods/<id>/mod.json`, parses optional `<game_dir>/dt_mods.toml` (`[enabled]` and `[priority]`), sorts plugins by descending priority then lexicographical `id`, merges a matching in-game checkbox selection, checks per-mod `stock_exe_sha256` / `supported_exe_sha256` / `allow_unknown_build` guards, loads each enabled plugin DLL with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)`, and invokes `dt_mod_init(&api)`.
+   - Selects the **Settings → Graphics** tail hook per known build (`27184849`: `0x12D99E7 -> 0x130A2A0`, `row_height` at `caller_rsp + 0xC4`; `27140130`: `0x12675AE -> 0x1297860`, `row_height` at `caller_rsp + 0x50`) and falls back on unknown builds to a fail-closed `.rdata`/`.text` signature scan (`\0Mirrors\0` + unique `E8 rel32; 48 8D 0D disp32` + indirect `row_height` pointer slot) only if a plugin registers a Graphics row.
    - Jumps cleanly back to the restored `dirttown.exe` entry point.
 
 ## Plugin ABI v1 ([sdk/dt_mod_api.h](../sdk/dt_mod_api.h))

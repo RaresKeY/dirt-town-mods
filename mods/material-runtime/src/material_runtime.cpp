@@ -164,7 +164,55 @@ struct SdlGpuTextureSamplerBinding {
 };
 static_assert(sizeof(SdlGpuTextureSamplerBinding) == 16);
 
-constexpr char kTargetExeSha256[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+struct MaterialBuildTable {
+    uint32_t reload_scene_shaders;
+    uint32_t sdl_thunk_delta;
+    uint32_t sdl_slot_delta;
+    uint32_t settings_dir;
+    uint32_t translate;
+    uint32_t ui_cursor;
+    uint32_t ui_set_cursor;
+    uint32_t ui_available;
+    uint32_t ui_draw_label;
+    uint32_t ui_set_item_width;
+    uint32_t ui_begin_combo;
+    uint32_t ui_end_combo;
+    uint32_t ui_selectable;
+    uint32_t ui_default_focus;
+    uint32_t read_shader_0;
+    uint32_t read_shader_1;
+    uint32_t read_shader_target;
+    uint32_t scene_post_call;
+    uint32_t scene_post_target;
+    uint32_t imgui_render_sites[4];
+    uint32_t imgui_render_target;
+    uint32_t renderer_gpu_ctx_off;
+};
+
+constexpr MaterialBuildTable kBuild27184849 = {
+    0xC19E80u, 0x73200u, 0x780E0u,
+    0x647610u, 0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
+    0x17E2070u, 0x1873960u, 0x1873FC0u, 0x1882E50u, 0x17E32A0u,
+    0x1358117u, 0x135824Du, 0x13577C0u,
+    0xC2B051u, 0xC11570u,
+    {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
+    0xB70u,
+};
+
+constexpr MaterialBuildTable kBuild27140130 = {
+    0xBD4040u, 0x0u, 0x0u,
+    0x617550u, 0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
+    0x176ED30u, 0x1800620u, 0x1800C80u, 0x180FB10u, 0x176FF60u,
+    0x12E5137u, 0x12E525Du, 0x12E47E0u,
+    0xBE46F7u, 0xBCBC90u,
+    {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
+    0xB28u,
+};
+
+uint32_t g_renderer_gpu_ctx_off = 0xB70u;
 constexpr char kTag[] = "material-runtime";
 constexpr uint32_t kMaxAtlasShaders = 128u;
 constexpr uint32_t kMaxAtlasPipelines = 256u;
@@ -993,7 +1041,7 @@ void perform_safe_frame_boundary_reload(RuntimeState& rt) {
 
     void* device = rt.atlas.device;
     if (!device) {
-        auto** gpu_ctx = *reinterpret_cast<void***>(static_cast<unsigned char*>(renderer) + 0xb28);
+        auto** gpu_ctx = *reinterpret_cast<void***>(static_cast<unsigned char*>(renderer) + g_renderer_gpu_ctx_off);
         if (gpu_ctx)
             device = *gpu_ctx;
     }
@@ -1175,11 +1223,12 @@ void on_graphics_row(void*, float row_height, void*) {
     if (g_rt.core.pack_count > 0) {
         origin.y += row_height;
         g_ui_set_cursor(origin);
+        const float pack_combo_width = width * 0.62f;
         const int32_t cur = active_pack_index(g_rt.core);
         const char* pack_preview = (cur >= 0) ? g_rt.core.packs[cur].name : "Off (Stock)";
         g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Materials", 0, 0);
-        g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
-        g_ui_set_item_width(combo_width);
+        g_ui_set_cursor({origin.x + width - pack_combo_width, origin.y + row_height * 0.09f});
+        g_ui_set_item_width(pack_combo_width);
         if (g_ui_begin_combo("##DirtTownMaterials", pack_preview, kComboHeightRegular)) {
             if (g_rt.core.env_pack_forced) {
                 g_ui_selectable("Locked by DT_MATERIAL_PACK", false, kSelectableDisabled, {});
@@ -1215,48 +1264,56 @@ void on_graphics_row(void*, float row_height, void*) {
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
-    if (!api->exe_sha256 || !str_eq(api->exe_sha256, kTargetExeSha256)) {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27140130); skipping");
+    const MaterialBuildTable* tbl = nullptr;
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+        tbl = &kBuild27184849;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
+        tbl = &kBuild27140130;
+    } else {
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
+    g_renderer_gpu_ctx_off = tbl->renderer_gpu_ctx_off;
 
     g_host_log = api->log;
     if (api->game_dir && api->game_dir[0] != '\0')
         str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
 
-    g_reload_scene_shaders = reinterpret_cast<ReloadShadersFn>(api->resolve_rva(0xBD4040u));
-    g_sdl_acquire_cmdbuf = reinterpret_cast<AcquireCmdBufFn>(api->resolve_rva(0x135BC80u));
-    g_slot_sdl_submit = static_cast<void* const*>(api->resolve_rva(0x1AE6C28u));
-    g_sdl_create_texture = reinterpret_cast<CreateTextureFn>(api->resolve_rva(0x135C1E0u));
-    g_sdl_release_texture = reinterpret_cast<ReleaseTextureFn>(api->resolve_rva(0x135E940u));
-    g_sdl_create_sampler = reinterpret_cast<CreateSamplerFn>(api->resolve_rva(0x135C1C0u));
-    g_sdl_release_sampler = reinterpret_cast<ReleaseSamplerFn>(api->resolve_rva(0x135E920u));
-    g_sdl_create_transfer = reinterpret_cast<CreateTransferFn>(api->resolve_rva(0x135C1F0u));
-    g_sdl_map_transfer = reinterpret_cast<MapTransferFn>(api->resolve_rva(0x135E3B0u));
-    g_sdl_unmap_transfer = reinterpret_cast<UnmapTransferFn>(api->resolve_rva(0x135F800u));
-    g_sdl_release_transfer = reinterpret_cast<ReleaseTransferFn>(api->resolve_rva(0x135E950u));
-    g_sdl_begin_copy = reinterpret_cast<BeginCopyFn>(api->resolve_rva(0x135BD70u));
-    g_sdl_upload_texture = reinterpret_cast<UploadTextureFn>(api->resolve_rva(0x135F8D0u));
-    g_sdl_end_copy = reinterpret_cast<EndCopyFn>(api->resolve_rva(0x135C610u));
-    g_sdl_wait_gpu = reinterpret_cast<WaitGpuFn>(api->resolve_rva(0x135F9A0u));
-    g_sdl_bind_fragment_samplers = reinterpret_cast<BindFragSamplersFn>(api->resolve_rva(0x135BDF0u));
+    const uint32_t td = tbl->sdl_thunk_delta;
+    const uint32_t sd = tbl->sdl_slot_delta;
+    g_reload_scene_shaders = reinterpret_cast<ReloadShadersFn>(api->resolve_rva(tbl->reload_scene_shaders));
+    g_sdl_acquire_cmdbuf = reinterpret_cast<AcquireCmdBufFn>(api->resolve_rva(0x135BC80u + td));
+    g_slot_sdl_submit = static_cast<void* const*>(api->resolve_rva(0x1AE6C28u + sd));
+    g_sdl_create_texture = reinterpret_cast<CreateTextureFn>(api->resolve_rva(0x135C1E0u + td));
+    g_sdl_release_texture = reinterpret_cast<ReleaseTextureFn>(api->resolve_rva(0x135E940u + td));
+    g_sdl_create_sampler = reinterpret_cast<CreateSamplerFn>(api->resolve_rva(0x135C1C0u + td));
+    g_sdl_release_sampler = reinterpret_cast<ReleaseSamplerFn>(api->resolve_rva(0x135E920u + td));
+    g_sdl_create_transfer = reinterpret_cast<CreateTransferFn>(api->resolve_rva(0x135C1F0u + td));
+    g_sdl_map_transfer = reinterpret_cast<MapTransferFn>(api->resolve_rva(0x135E3B0u + td));
+    g_sdl_unmap_transfer = reinterpret_cast<UnmapTransferFn>(api->resolve_rva(0x135F800u + td));
+    g_sdl_release_transfer = reinterpret_cast<ReleaseTransferFn>(api->resolve_rva(0x135E950u + td));
+    g_sdl_begin_copy = reinterpret_cast<BeginCopyFn>(api->resolve_rva(0x135BD70u + td));
+    g_sdl_upload_texture = reinterpret_cast<UploadTextureFn>(api->resolve_rva(0x135F8D0u + td));
+    g_sdl_end_copy = reinterpret_cast<EndCopyFn>(api->resolve_rva(0x135C610u + td));
+    g_sdl_wait_gpu = reinterpret_cast<WaitGpuFn>(api->resolve_rva(0x135F9A0u + td));
+    g_sdl_bind_fragment_samplers = reinterpret_cast<BindFragSamplersFn>(api->resolve_rva(0x135BDF0u + td));
 
-    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(0x617550u));
-    g_translate = reinterpret_cast<TranslateFn>(api->resolve_rva(0x12DA670u));
-    g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(0x176EA90u));
-    g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(0x176EAB0u));
-    g_ui_available = reinterpret_cast<UiAvailableFn>(api->resolve_rva(0x176F5F0u));
-    g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(0x126B6E0u));
-    g_ui_set_item_width = reinterpret_cast<UiSetItemWidthFn>(api->resolve_rva(0x176ED30u));
-    g_ui_begin_combo = reinterpret_cast<UiBeginComboFn>(api->resolve_rva(0x1800620u));
-    g_ui_end_combo = reinterpret_cast<UiEndComboFn>(api->resolve_rva(0x1800C80u));
-    g_ui_selectable = reinterpret_cast<UiSelectableFn>(api->resolve_rva(0x180FB10u));
-    g_ui_default_focus = reinterpret_cast<UiDefaultFocusFn>(api->resolve_rva(0x176FF60u));
+    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(tbl->settings_dir));
+    g_translate = reinterpret_cast<TranslateFn>(api->resolve_rva(tbl->translate));
+    g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(tbl->ui_cursor));
+    g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(tbl->ui_set_cursor));
+    g_ui_available = reinterpret_cast<UiAvailableFn>(api->resolve_rva(tbl->ui_available));
+    g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(tbl->ui_draw_label));
+    g_ui_set_item_width = reinterpret_cast<UiSetItemWidthFn>(api->resolve_rva(tbl->ui_set_item_width));
+    g_ui_begin_combo = reinterpret_cast<UiBeginComboFn>(api->resolve_rva(tbl->ui_begin_combo));
+    g_ui_end_combo = reinterpret_cast<UiEndComboFn>(api->resolve_rva(tbl->ui_end_combo));
+    g_ui_selectable = reinterpret_cast<UiSelectableFn>(api->resolve_rva(tbl->ui_selectable));
+    g_ui_default_focus = reinterpret_cast<UiDefaultFocusFn>(api->resolve_rva(tbl->ui_default_focus));
 
-    g_slot_sdl_load_file = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u));
-    g_slot_sdl_save_file = static_cast<void* const*>(api->resolve_rva(0x1AE7458u));
-    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u));
-    g_slot_sdl_free = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u));
+    g_slot_sdl_load_file = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u + sd));
+    g_slot_sdl_save_file = static_cast<void* const*>(api->resolve_rva(0x1AE7458u + sd));
+    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u + sd));
+    g_slot_sdl_free = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u + sd));
 
 #define CHECK_OK(expr, label) do { \
     const uint32_t _rc = (expr); \
@@ -1267,36 +1324,35 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 } while (0)
 
     // 1. Shader file read redirection (two stock shader-load call sites).
-    CHECK_OK(api->hook_call(0x12E5137u, 0x12E47E0u, reinterpret_cast<void*>(&read_shader_hook<0>),
+    CHECK_OK(api->hook_call(tbl->read_shader_0, tbl->read_shader_target, reinterpret_cast<void*>(&read_shader_hook<0>),
                             reinterpret_cast<void**>(&g_orig_read_shader[0])), "read_shader_0");
-    CHECK_OK(api->hook_call(0x12E525Du, 0x12E47E0u, reinterpret_cast<void*>(&read_shader_hook<1>),
+    CHECK_OK(api->hook_call(tbl->read_shader_1, tbl->read_shader_target, reinterpret_cast<void*>(&read_shader_hook<1>),
                             reinterpret_cast<void**>(&g_orig_read_shader[1])), "read_shader_1");
 
     // 2. Chainable renderer pointer capture for live shader hot-reloading.
-    CHECK_OK(api->hook_call(0xBE46F7u, 0xBCBC90u, reinterpret_cast<void*>(&dt_mat_capture_renderer),
+    CHECK_OK(api->hook_call(tbl->scene_post_call, tbl->scene_post_target, reinterpret_cast<void*>(&dt_mat_capture_renderer),
                             &g_mat_stock_post), "capture_renderer");
 
     // 3. Chainable SDL3 GPU shader/pipeline/device hooks for 1K atlas streaming & binding.
-    CHECK_OK(api->hook_sdl_thunk(0x135C1D0u, 0x1AE5288u, reinterpret_cast<void*>(&create_shader_hook),
+    CHECK_OK(api->hook_sdl_thunk(0x135C1D0u + td, 0x1AE5288u + sd, reinterpret_cast<void*>(&create_shader_hook),
                                  reinterpret_cast<void**>(&g_orig_create_shader)), "create_shader");
-    CHECK_OK(api->hook_sdl_thunk(0x135E930u, 0x1AE65D8u, reinterpret_cast<void*>(&release_shader_hook),
+    CHECK_OK(api->hook_sdl_thunk(0x135E930u + td, 0x1AE65D8u + sd, reinterpret_cast<void*>(&release_shader_hook),
                                  reinterpret_cast<void**>(&g_orig_release_shader)), "release_shader");
-    CHECK_OK(api->hook_sdl_thunk(0x135C1B0u, 0x1AE5278u, reinterpret_cast<void*>(&create_pipeline_hook),
+    CHECK_OK(api->hook_sdl_thunk(0x135C1B0u + td, 0x1AE5278u + sd, reinterpret_cast<void*>(&create_pipeline_hook),
                                  reinterpret_cast<void**>(&g_orig_create_pipeline)), "create_pipeline");
-    CHECK_OK(api->hook_sdl_thunk(0x135E910u, 0x1AE65C8u, reinterpret_cast<void*>(&release_pipeline_hook),
+    CHECK_OK(api->hook_sdl_thunk(0x135E910u + td, 0x1AE65C8u + sd, reinterpret_cast<void*>(&release_pipeline_hook),
                                  reinterpret_cast<void**>(&g_orig_release_pipeline)), "release_pipeline");
-    CHECK_OK(api->hook_sdl_thunk(0x135BE20u, 0x1AE50B0u, reinterpret_cast<void*>(&bind_pipeline_hook),
+    CHECK_OK(api->hook_sdl_thunk(0x135BE20u + td, 0x1AE50B0u + sd, reinterpret_cast<void*>(&bind_pipeline_hook),
                                  reinterpret_cast<void**>(&g_orig_bind_pipeline)), "bind_pipeline");
-    CHECK_OK(api->hook_sdl_thunk(0x135C410u, 0x1AE53A8u, reinterpret_cast<void*>(&destroy_device_hook),
+    CHECK_OK(api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd, reinterpret_cast<void*>(&destroy_device_hook),
                                  reinterpret_cast<void**>(&g_orig_destroy_device)), "destroy_device");
 
     // 4. Chainable ImGui::Render frame-boundary hooks for live pack hot-reload.
-    constexpr uint32_t kRenderSites[4] = {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u};
     constexpr ImGuiRenderFn kRenderHooks[4] = {
         imgui_render_hook<0>, imgui_render_hook<1>, imgui_render_hook<2>, imgui_render_hook<3>
     };
     for (size_t i = 0; i < 4; ++i) {
-        CHECK_OK(api->hook_call(kRenderSites[i], 0x17A1FB0u, reinterpret_cast<void*>(kRenderHooks[i]),
+        CHECK_OK(api->hook_call(tbl->imgui_render_sites[i], tbl->imgui_render_target, reinterpret_cast<void*>(kRenderHooks[i]),
                                 reinterpret_cast<void**>(&g_orig_imgui_render[i])), "imgui_render");
     }
 

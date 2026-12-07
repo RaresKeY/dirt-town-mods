@@ -316,7 +316,8 @@ struct alignas(64) ChainRuntimeState {
     uint64_t wrap_cache_misses;
     uint64_t analytic_cp_calls;
     uint64_t vel_step_skips;
-    uint64_t reserved;
+    uint32_t line_tail_delta;  // 0x0 on build 27140130, 0x10 on build 27184849 (ChainLine fields >= 0x799)
+    uint32_t reserved_pad;
     SchurCacheSlot schur_slots[kSchurSlots];
     ContactCacheBank contact_banks[kContactCacheSlots];
     WrapCacheBank wrap_banks[kWrapCacheSlots];

@@ -420,28 +420,28 @@ class TestLoader(unittest.TestCase):
                 game_dir.mkdir()
                 (game_dir / "dirttown.exe").write_bytes(stock_bytes)
 
-                z_opt = root / "core-mp-optimizations.zip"
-                z_16p = root / "sixteen-player-coop.zip"
+                z_opt = root / "core-optimizations.zip"
+                z_mp = root / "multiplayer-optimizations.zip"
                 make_synthetic_plugin_zip(
-                    z_opt, "core-mp-optimizations", "Core & MP Opt",
-                    "core_mp_optimizations.dll", stock_sha, priority=60,
+                    z_opt, "core-optimizations", "Core Optimizations",
+                    "core_optimizations.dll", stock_sha, priority=60,
                 )
                 make_synthetic_plugin_zip(
-                    z_16p, "sixteen-player-coop", "16-Player Co-op",
-                    "sixteen_player_coop.dll", stock_sha, priority=55,
-                    requires=["core-mp-optimizations"],
+                    z_mp, "multiplayer-optimizations", "Multiplayer Optimizations & 16-Player Co-op",
+                    "multiplayer_optimizations.dll", stock_sha, priority=55,
+                    requires=["core-optimizations"],
                 )
                 p_opt = core.import_mod_zip(z_opt, data_dir)
-                p_16p = core.import_mod_zip(z_16p, data_dir)
-                self.assertEqual(p_16p.requires, ("core-mp-optimizations",))
+                p_mp = core.import_mod_zip(z_mp, data_dir)
+                self.assertEqual(p_mp.requires, ("core-optimizations",))
 
                 with self.assertRaises(ValueError) as ctx:
-                    core.deploy_to_steam(game_dir, [p_16p], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
-                self.assertIn("requires core-mp-optimizations", str(ctx.exception))
+                    core.deploy_to_steam(game_dir, [p_mp], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertIn("requires core-optimizations", str(ctx.exception))
                 self.assertFalse((game_dir / "version.dll").exists())
 
-                state = core.deploy_to_steam(game_dir, [p_opt, p_16p], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
-                self.assertEqual(state["enabled_mods"], ["core-mp-optimizations", "sixteen-player-coop"])
+                state = core.deploy_to_steam(game_dir, [p_opt, p_mp], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertEqual(state["enabled_mods"], ["core-optimizations", "multiplayer-optimizations"])
         finally:
             core.STOCK_EXE_SHA256 = old_stock_hash
 
@@ -507,6 +507,77 @@ class TestLoader(unittest.TestCase):
         finally:
             core.STOCK_EXE_SHA256 = old_stock_hash
 
+    def test_proton_user_reg_override_lifecycle(self):
+        stock_bytes = b"SYNTH_STOCK_EXE_PROTON_" + bytes(range(256)) * 4
+        stock_sha = sha256_bytes(stock_bytes)
+        host_bytes = make_synthetic_win64_dll(b"VERSION_HOST_PROTON")
+        initial_reg = (
+            "WINE REGISTRY Version 2\n"
+            "#arch=win64\n\n"
+            "[Software\\\\Wine\\\\DllOverrides] 1795610932\n"
+            "#time=1dd7cdb531059f2\n"
+            '"vcruntime140"="native,builtin"\n\n'
+            "[Software\\\\Wine\\\\Drivers] 1796410791\n"
+            '"Audio"="pulse"\n'
+        )
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            game_dir = root / "steamapps/common/Dirt Town"
+            game_dir.mkdir(parents=True)
+            (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+            data_dir = root / "loader-data"
+
+            user_reg = root / f"steamapps/compatdata/{steam.APP_ID}/pfx/user.reg"
+            user_reg.parent.mkdir(parents=True)
+            user_reg.write_text(initial_reg, encoding="utf-8")
+
+            # Non-steamapps directory must never touch host Steam prefixes.
+            non_steam = root / "standalone/Dirt Town"
+            non_steam.mkdir(parents=True)
+            self.assertIsNone(core.find_proton_user_reg(non_steam))
+            self.assertEqual(core.find_proton_user_reg(game_dir), user_reg.resolve())
+
+            with patch.object(core.sys, "platform", "linux"):
+                state = core.deploy_to_steam(game_dir, [], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertTrue(state["proton_override"])
+                after_apply = user_reg.read_text(encoding="utf-8")
+                self.assertIn('"vcruntime140"="native,builtin"\n"version"="native,builtin"\n\n[Software\\\\Wine\\\\Drivers]', after_apply)
+                # Idempotent re-apply makes no duplicate lines.
+                self.assertFalse(core.set_proton_version_override(user_reg, enabled=True))
+
+                # Updating a conflicting override replaces it cleanly.
+                user_reg.write_text(after_apply.replace('"version"="native,builtin"', '"version"="builtin"'), encoding="utf-8")
+                self.assertTrue(core.set_proton_version_override(user_reg, enabled=True))
+                self.assertIn('"version"="native,builtin"', user_reg.read_text(encoding="utf-8"))
+
+                # Uninstall removes only the loader's version=native,builtin line.
+                core.uninstall_from_steam(game_dir, data_dir)
+                self.assertEqual(user_reg.read_text(encoding="utf-8"), initial_reg)
+
+                # Missing DllOverrides section is appended cleanly when enabled.
+                minimal_reg = "WINE REGISTRY Version 2\n#arch=win64\n"
+                user_reg.write_text(minimal_reg, encoding="utf-8")
+                self.assertFalse(core.set_proton_version_override(user_reg, enabled=False))
+                self.assertTrue(core.set_proton_version_override(user_reg, enabled=True))
+                self.assertEqual(
+                    user_reg.read_text(encoding="utf-8"),
+                    'WINE REGISTRY Version 2\n#arch=win64\n\n[Software\\\\Wine\\\\DllOverrides]\n"version"="native,builtin"\n',
+                )
+
+                # Symlinked user.reg is ignored safely without failing deployment.
+                target_file = root / "outside.reg"
+                target_file.write_text(initial_reg, encoding="utf-8")
+                user_reg.unlink()
+                user_reg.symlink_to(target_file)
+                self.assertIsNone(core.find_proton_user_reg(game_dir, search_steam_roots=False))
+                with self.assertRaises(ValueError):
+                    core.set_proton_version_override(user_reg, enabled=True)
+                self.assertEqual(target_file.read_text(encoding="utf-8"), initial_reg)
+
     def test_cli_help_and_standalone_plugin_installers_help(self):
         scripts = [LOADER_DIR / "main.py", *sorted((ROOT / "mods").glob("*/install.py"))]
         self.assertGreaterEqual(len(scripts), 6)
@@ -516,9 +587,86 @@ class TestLoader(unittest.TestCase):
 
     def test_stock_manifest_well_formed(self):
         entries = core.load_stock_manifest(LOADER_DIR)
-        self.assertEqual(len(entries), 136)
+        self.assertEqual(len(entries), 138)
         self.assertEqual(entries["dirttown.exe"], core.STOCK_EXE_SHA256)
         self.assertTrue(sha256_file(LOADER_DIR / core.STOCK_MANIFEST))
+
+        legacy_entries = core.load_stock_manifest(LOADER_DIR, "stock-files-27140130.sha256")
+        self.assertEqual(len(legacy_entries), 136)
+        self.assertEqual(
+            core.KNOWN_STOCK_BUILDS[legacy_entries["dirttown.exe"]],
+            ("27140130", "stock-files-27140130.sha256"),
+        )
+
+    def test_multi_build_and_allow_unknown_build_support(self):
+        exe_new = b"SYNTH_NEW_BUILD_EXE_" + bytes(range(64))
+        exe_old = b"SYNTH_OLD_BUILD_EXE_" + bytes(range(64))
+        exe_future = b"SYNTH_FUTURE_BUILD_EXE_" + bytes(range(64))
+        sha_new = sha256_bytes(exe_new)
+        sha_old = sha256_bytes(exe_old)
+        sha_future = sha256_bytes(exe_future)
+        host_bytes = make_synthetic_win64_dll(b"HOST_MULTI")
+        dll_bytes = make_synthetic_win64_dll(b"PLUGIN_MULTI")
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", sha_new), patch.dict(
+            core.KNOWN_STOCK_BUILDS,
+            {
+                sha_new: ("27184849", "stock-files.sha256"),
+                sha_old: ("27140130", "stock-files-27140130.sha256"),
+            },
+            clear=True,
+        ):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            data_dir = root / "data"
+
+            manifest = {
+                "schema": 2,
+                "id": "dual-mod",
+                "name": "Dual Build Mod",
+                "version": "0.4.0",
+                "summary": "Supports both builds",
+                "steam_app_id": "5275590",
+                "steam_build_id": "27184849",
+                "stock_exe_sha256": sha_new,
+                "supported_steam_builds": ["27184849", "27140130"],
+                "supported_exe_sha256": [sha_new, sha_old],
+                "plugin": {"dll": "dual_mod.dll", "abi_version": 1, "priority": 50},
+                "conflicts": [],
+                "providers": [],
+            }
+            zpath = root / "dual.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("mod.json", json.dumps(manifest))
+                zf.writestr("dual_mod.dll", dll_bytes)
+            pkg = core.import_mod_zip(zpath, data_dir)
+            self.assertEqual(pkg.supported_exe_sha256, (sha_new, sha_old))
+            self.assertTrue(pkg.supports_exe(sha_new))
+            self.assertTrue(pkg.supports_exe(sha_old))
+            self.assertFalse(pkg.supports_exe(sha_future))
+
+            fwd_manifest = dict(manifest, id="fwd-mod", name="Forward Compat Mod", allow_unknown_build=True)
+            fwd_zpath = root / "fwd.zip"
+            with zipfile.ZipFile(fwd_zpath, "w") as zf:
+                zf.writestr("mod.json", json.dumps(fwd_manifest))
+                zf.writestr("dual_mod.dll", dll_bytes)
+            pkg_fwd = core.import_mod_zip(fwd_zpath, data_dir)
+            self.assertTrue(pkg_fwd.allow_unknown_build)
+            self.assertTrue(pkg_fwd.supports_exe(sha_future))
+
+            for label, exe_bytes, exe_sha, expected_build, expected_manifest in (
+                ("new", exe_new, sha_new, "27184849", "stock-files.sha256"),
+                ("old", exe_old, sha_old, "27140130", "stock-files-27140130.sha256"),
+            ):
+                gdir = root / f"game_{label}"
+                gdir.mkdir()
+                (gdir / "dirttown.exe").write_bytes(exe_bytes)
+                self.assertEqual(core.detect_stock_build(exe_sha, LOADER_DIR), (expected_build, expected_manifest))
+                state = core.deploy_to_steam(gdir, [pkg], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertEqual(state["build_id"], expected_build)
+                self.assertEqual((gdir / "mods/dual-mod/dual_mod.dll").read_bytes(), dll_bytes)
 
 
 if __name__ == "__main__":

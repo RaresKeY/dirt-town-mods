@@ -1,9 +1,12 @@
-/* Probe entry immediately after building the main View block. RBX is the renderer
- * and R15 is View. The continuation overwrites RAX, R10, R12 and flags.
+/* Probe entry immediately after building the main View block.
+ * Build 27140130: RBX is Renderer, R15 is View, continuation reloads R12 from 0x8f20(%rbx).
+ * Build 27184849: RBX is Renderer, R14 is View, continuation reloads R8 from 0x8f80(%rbx).
  */
 .text
-.globl dt_jitter_view
-dt_jitter_view:
+
+.macro DT_JITTER_VIEW_VARIANT sym, view_reg, scratch_q, scratch_d, reload_off
+.globl \sym
+\sym:
     .ifdef DT_TRACK_RIGID
         # The Windows x64 TEB identifies the thread owning this render command.
         movq %gs:0x48, %rax
@@ -12,23 +15,23 @@ dt_jitter_view:
     leaq dt_view_history(%rip), %r10
     .ifdef DT_PRESENT_TEMPORAL
         cmpl $0, dt_temporal_present+8(%rip)
-        je .Lcopy_unjittered
+        je .Lcopy_unjittered_\sym
         movq 0x140(%rbx), %rax
         # A render-size change gets an unjittered first frame before the new provider starts.
         cmpq dt_temporal_present+72(%rip), %rax
-        jne .Lcopy_unjittered
+        jne .Lcopy_unjittered_\sym
     .endif
     movq 360(%r10), %rax
     .ifdef DT_PRESENT_TEMPORAL
-        movl dt_temporal_present+120(%rip), %r12d
-        cmpq %r12, %rax
-        jb .Lphase_ready
+        movl dt_temporal_present+120(%rip), \scratch_d
+        cmpq \scratch_q, %rax
+        jb .Lphase_ready_\sym
         xorl %eax, %eax
-.Lphase_ready:
-        movq %rax, %r12
+.Lphase_ready_\sym:
+        movq %rax, \scratch_q
     .else
-        movq %rax, %r12
-        andl $7, %r12d
+        movq %rax, \scratch_q
+        andl $7, \scratch_d
     .endif
     leaq 1(%rax), %rax
     movq %rax, 360(%r10)
@@ -37,7 +40,7 @@ dt_jitter_view:
     .else
         leaq .Lhalton(%rip), %rax
     .endif
-    movq (%rax,%r12,8), %xmm4
+    movq (%rax,\scratch_q,8), %xmm4
     movq %xmm4, 352(%r10)
     movq 0x140(%rbx), %xmm5
     cvtdq2ps %xmm5, %xmm5
@@ -46,19 +49,19 @@ dt_jitter_view:
     mulps .Lclip_scale(%rip), %xmm4
 
     .irp column,0,16,32,48
-        movups \column(%r15), %xmm0
+        movups \column(\view_reg), %xmm0
         movups %xmm0, 288+\column(%r10)
         movaps %xmm0, %xmm1
         shufps $0xff, %xmm1, %xmm1
         mulps %xmm4, %xmm1
         addps %xmm1, %xmm0
-        movups %xmm0, \column(%r15)
+        movups %xmm0, \column(\view_reg)
     .endr
 
     // Applying inverse clip jitter changes only the inverse matrix's last column.
-    movups 64(%r15), %xmm0
-    movups 80(%r15), %xmm1
-    movups 112(%r15), %xmm2
+    movups 64(\view_reg), %xmm0
+    movups 80(\view_reg), %xmm1
+    movups 112(\view_reg), %xmm2
     movaps %xmm4, %xmm3
     shufps $0x00, %xmm3, %xmm3
     shufps $0x55, %xmm4, %xmm4
@@ -66,20 +69,25 @@ dt_jitter_view:
     mulps %xmm4, %xmm1
     subps %xmm0, %xmm2
     subps %xmm1, %xmm2
-    movups %xmm2, 112(%r15)
-    movq 0x8f20(%rbx), %r12
+    movups %xmm2, 112(\view_reg)
+    movq \reload_off(%rbx), \scratch_q
     jmp dt_jitter_continue
     .ifdef DT_PRESENT_TEMPORAL
-.Lcopy_unjittered:
+.Lcopy_unjittered_\sym:
     movq $0, 352(%r10)
     movq $0, 360(%r10)
     .irp column,0,16,32,48
-        movups \column(%r15), %xmm0
+        movups \column(\view_reg), %xmm0
         movups %xmm0, 288+\column(%r10)
     .endr
-    movq 0x8f20(%rbx), %r12
+    movq \reload_off(%rbx), \scratch_q
     jmp dt_jitter_continue
     .endif
+.endm
+
+DT_JITTER_VIEW_VARIANT dt_jitter_view, %r15, %r12, %r12d, 0x8f20
+DT_JITTER_VIEW_VARIANT dt_jitter_view_27184849, %r14, %r8, %r8d, 0x8f80
+
 .balign 16
 .Lones:
     .float 1.0, 1.0

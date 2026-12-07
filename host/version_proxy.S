@@ -78,9 +78,9 @@ dt_host_ep_trampoline:
     popq %rbp
     jmp *dt_ep_address(%rip)
 
-/* Shared Settings -> Graphics tail hook (0x12675AE -> 0x1297860).
+/* Shared Settings -> Graphics tail hook (27184849: 0x12D99E7 -> 0x130A2A0; 27140130: 0x12675AE -> 0x1297860).
  * Preserves all arguments for the stock tail call, invokes registered plugin UI rows
- * with (RSI = settings_ptr, [RSP+0x50] = row_height), then tail-calls stock.
+ * with (RSI = settings_ptr, caller_rsp), then tail-calls stock.
  */
 .globl dt_host_graphics_row_trampoline
 dt_host_graphics_row_trampoline:
@@ -89,10 +89,9 @@ dt_host_graphics_row_trampoline:
     pushq %r8
     pushq %r9
     subq $40, %rsp
-    /* Original caller's stack frame sits 72 bytes above current RSP (4 pushes + 40).
-     * Inside Settings -> Graphics, row_height is stored at caller_rsp + 0x50. */
+    /* Original caller's stack frame sits 80 (0x50) bytes above current RSP (retaddr + 4 pushes + 40). */
     movq %rsi, %rcx
-    vmovss 0x98(%rsp), %xmm1
+    leaq 0x50(%rsp), %rdx
     call dt_host_dispatch_graphics_rows
     addq $40, %rsp
     popq %r9

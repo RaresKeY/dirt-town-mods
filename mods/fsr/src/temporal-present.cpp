@@ -55,6 +55,8 @@ constexpr JitterSequence make_jitter_sequence() {
 }
 
 constexpr uint32_t rgba16_float = 29, rgba8_unorm = 4;
+extern "C" uint32_t dt_off_renderer_tail;
+
 constexpr uint32_t storage_write_and_sample = 0x21;
 using SetHeaps = void(__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
 
@@ -492,8 +494,9 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
             present.status = 4;
         } else if (mode != mode_stock && frame.sequence == motion.last_sequence && command == motion.last_command) {
             const auto* renderer = static_cast<const unsigned char*>(frame.renderer);
-            void* color = *reinterpret_cast<void* const*>(renderer + 0xb50);
-            void* depth = *reinterpret_cast<void* const*>(renderer + 0xb30);
+            const size_t rd = dt_off_renderer_tail;
+            void* color = *reinterpret_cast<void* const*>(renderer + 0xb50 + rd);
+            void* depth = *reinterpret_cast<void* const*>(renderer + 0xb30 + rd);
             present.status = 2;
             if (temporal_input_matches(color, frame) && temporal_input_matches(depth, frame)
                 && temporal_input_matches(motion.surface, frame)

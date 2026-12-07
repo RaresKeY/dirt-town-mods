@@ -77,6 +77,7 @@ int main() {
     check(h.pitch_rad < -0.10f && h.horizontal_speed > 9.0f, "Up arrow pitches nose down & flies forward");
 
     // 7) Layout cycling (DualHand -> FarmSimMouse -> ClassicWasd -> DualHand) + Doors/Wipers/Lights
+    check(!h.help_open, "Controls help card starts hidden by default (vanilla clean HUD)");
     qh::ControlSnapshot sys{};
     sys.trig_layout_cycle = true;
     sys.trig_doors = true;
@@ -87,6 +88,23 @@ int main() {
     check(h.doors_open && h.wipers_on && h.landing_lights, "O/P/L toggles work");
     for (int i = 0; i < 45; ++i) h.step(1.0f / 60.0f, idle, flat_terrain, nullptr);
     check(h.door_frac > 0.7f && h.wiper_sweep > 0.1f, "Doors and wipers animate smoothly");
+
+    // 7b) Verify Dirt Town QH4M v2 mesh header & live 3D cockpit gauge transforms
+    {
+        std::ifstream mf("assets/qh400_mesh.qh4m", std::ios::binary);
+        if (!mf.is_open()) mf.open("mods/qh400-helicopter/assets/qh400_mesh.qh4m", std::ios::binary);
+        std::vector<uint8_t> mbytes((std::istreambuf_iterator<char>(mf)), {});
+        check(mbytes.size() > sizeof(qh_mesh::FileHeader), "qh400_mesh.qh4m present");
+        const auto* hdr = reinterpret_cast<const qh_mesh::FileHeader*>(mbytes.data());
+        check(hdr->magic == qh_mesh::kMagic && hdr->version == qh_mesh::kVersion, "QH4M v2 magic/version");
+        check(hdr->part_count == qh_mesh::PART_COUNT, "All 39 parts (incl. 3D dash gauges + shadow) present");
+        const auto* parts = reinterpret_cast<const qh_mesh::PartDesc*>(mbytes.data() + sizeof(qh_mesh::FileHeader));
+        qh::Mat3 rots[qh_mesh::kMaxParts]{};
+        qh::Vec3 poss[qh_mesh::kMaxParts]{};
+        h.compute_part_matrices(parts, hdr->part_count, rots, poss);
+        check(qh::length(rots[qh_mesh::PART_NEEDLE_RPM].c0) > 0.99f, "RPM needle rotation orthonormal");
+        check(qh::length(rots[qh_mesh::PART_ATTITUDE_BALL].c1) > 0.99f, "Attitude ball rotation orthonormal");
+    }
 
     // 8) Verify WAV parser + real-time audio mixer against our exported WAV file
     std::ifstream wf("assets/audio/rotor_thump_ext.wav", std::ios::binary);

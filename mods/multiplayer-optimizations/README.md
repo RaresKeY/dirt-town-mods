@@ -1,0 +1,35 @@
+# Dirt Town Multiplayer Optimizations & 16-Player Co-op (`multiplayer_optimizations.dll`)
+
+Standalone networking rework and 16-player co-op expansion plugin for Dirt Town (Steam build `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
+
+- **Requires**: `core-optimizations` (enforced by both the loader and `version.dll`)
+- **Recommended**: `tow-optimization` (second optimization for co-op tow chains)
+
+## What It Changes
+
+### 16-Player Co-op Cap & Stock-Safe Wire Extensions (`src/mp_cap_16p.{h,cpp}`)
+1. **All 7 Fixed 8-Slot Tables Expanded to 16 Players**: Raises host admission (`4 → 16`), pre-spawns avatars `9..16` (reusing slot 0's live descriptor with safe SSO naming) + remote `RightHand`, and routes slots `8..15` through disjoint side tables across SteamIDs, owned-machine roster RB-trees, active hold pairs, four 1024-bit sliding replay windows, per-bed remote grain mass, and 16-bit P2P masks.
+2. **Stock-Safe 16-Bit Direct-P2P Link Sync (`0xF1`)**: Fixes the missing high-byte trigger for slots `8..15` and advertises full `uint16_t` direct-P2P connectivity using out-of-band opcode `0xF1` (silently ignored past stock's `0x31` guard with zero OOB writes or logs), eliminating `O(N²)` host relay traffic for slots `8..15` while preserving stock 8-bit peer fallback.
+3. **Stock-Safe 16-Slot Bed `deposit_seq` Sync (`0xF2`)**: Fixes the stock `slot > 7` deposit drop (`BedDepositApply`) and client speculative-deque leak (`BedReconcile`) for slots `8..15` using out-of-band opcode `0xF2` sent on reliable channel 0 immediately ahead of packet `0x08`.
+
+### Terrain Sync & Deflate Pipeline Rework (`src/mp_terrain_opt.{h,cpp}`)
+4. **Raised Peer Dirty-Block Cap (`32 → 256`)**: Prevents crew-wide digging across 8–16 sites from triggering whole-block eviction spirals (`107,220 → 0` evictions in 16-player 600-tick excavation stress sims).
+5. **Pooled 320 KiB Deflate Compressor**: Eliminates per-packet 312 KiB compressor `malloc`/`free` churn (`~47 MiB/s → 0 B/s` at 15 peers × 10 Hz) while emitting bit-exact RFC-1950 zlib streams.
+6. **Zero-Alloc Pre-Reserved Packet `0x07`/`0x0C`/`0x14` Serializers + Cohort Cache**: Uses `.bss` scratch transpose buffers, O(N) stable radix sort, and a 4-slot exact-match cohort wire cache so caught-up peers share one deflate pass instead of redoing it per peer.
+7. **Smooth Adaptive Terrain-Diff Backpressure & O(1) Whole-Block Dedup**: Replaces stock's `64 KiB` / `200 ms` cliff-stall and `8 KiB` cap with smooth `4..32 KiB/tick` pacing (pausing only at `>= 256 KiB` or `>= 500 ms`), lifts steady-state whole-block cap `32 → 128 KiB`, and replaces the `O(Q)` whole-block linear scan with a lazy-resynced O(1) flat bitset (`94.3×` faster at `Q=2048`).
+
+### Ghost, Machine-State & Transport Rework (`src/mp_ghost_state_opt.{h,cpp}`)
+8. **Zero-Alloc Stack-SoA Ghost Serializer (`0x0B`) + Adaptive Throttling & Shedding**: Eliminates 10 heap reallocs/packet (`7.53×` faster), scales ghost backoff floor (`1..4`, ceil `8`) and packet cap (`32/16/12/8`) by peer count, and sheds visual-only `0x0B` ghosts under `>= 48 KiB` outbound queue pressure while never shedding critical terrain, machine-state, bed, or tow packets.
+9. **Single-Pass Cached-F16 Machine-State Serializer (`0x05`)**: Eliminates double software f32→f16 conversion and intermediate resizes using stack staging + hardware F16C (with bit-exact software fallback; `1.77×` faster, exhaustive 65,536-value parity).
+10. **Steam Transport Scaling & 1 Hz `GetConnectionInfo` Cache**: Lifts Steam send rate `1,024 → 4,096..16,384 KB/s` + `4 MiB` send buffer, cuts redundant Steam IPC polling ~98% while caching per-peer outbound queue bytes, hoists broadcast/relay dispatch with true 16-bit P2P suppression, and pre-reserves packets `0x04`/`0x06`/`0x08`/`0x0E`/`0x30`.
+
+## Build & Verify
+```bash
+python3 mods/multiplayer-optimizations/build.py
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DDT_MP_OPT_HOST_TEST -Imods/multiplayer-optimizations/src \
+  mods/multiplayer-optimizations/tests/test_mp_terrain_opt.cpp -o /tmp/test_mp_terrain_opt && /tmp/test_mp_terrain_opt
+clang++ -std=c++20 -O2 -mf16c -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DDT_MP_OPT_HOST_TEST -Imods/multiplayer-optimizations/src \
+  mods/multiplayer-optimizations/tests/test_mp_cap_and_ghost.cpp -o /tmp/test_mp_cap_and_ghost && /tmp/test_mp_cap_and_ghost
+```

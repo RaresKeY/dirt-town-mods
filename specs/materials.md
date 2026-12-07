@@ -2,7 +2,7 @@
 
 ## Scope
 
-Clean-room shader-override runtime (`mods/material-runtime/` -> `material_runtime.dll`), bit-shifted DXIL delta patcher (`loader/dxilpatch.py`), and three separate visual shader/material packs (`mods/surface-shaders/`, `mods/textures-atlas/`, `mods/materials-combined/`) targeting Dirt Town Steam Build `27140130`.
+Clean-room shader-override runtime (`mods/material-runtime/` -> `material_runtime.dll`), bit-shifted DXIL delta patcher (`loader/dxilpatch.py`), and three separate visual shader/material packs (`mods/surface-shaders/`, `mods/textures-atlas/`, `mods/materials-combined/`) targeting Dirt Town Steam Build `27184849` with backwards compatibility for Build `27140130` (via per-build `<stem>.27140130.dxilpatch` deltas for the 6 shaders that changed between `27140130` and `27184849`, and shared `<stem>.dxilpatch` deltas for the 19 unchanged shaders).
 
 ## Clean-Room Distribution Boundary
 
@@ -11,7 +11,7 @@ Clean-room shader-override runtime (`mods/material-runtime/` -> `material_runtim
 - **Zero-AI vs AI-Media separation**:
   - `surface-shaders` (7 ground/terrain shaders, no atlas) is 100% hand-authored HLSL math with zero AI-generated media.
   - `textures-atlas` (15 vehicle/foliage/particle shaders + 1K×20 `materials.dtmat`) and `materials-combined` (25 shaders including single-pass sharp height-interlocked hex anti-tiled terrain with per-vertex variant routing + motion-locked particle VS + 1K×20 `materials.dtmat` with mip-safe normal survival) explicitly disclose AI-assisted 1K PBR tile generation in their READMEs.
-- **Automated Visual-Quality & Anti-Tiling Laws**: Upstream `dirt-town-analysis/tools/materials/test_material_laws.py` enforces 6 regression laws across every release (zero 2×2 tile repeats & distinct variants, mip-64 albedo contrast floors, `>=55%` mip-64 normal survival with zero 1-px noise collapse, single-pass hex sharpness `>=92%` + periodic grid autocorrelation drop `>=65%`, static HLSL ban on double-hex variant blur, and live D3D12 Flower Hill parity vs `v3-1k`).
+- **Automated Visual-Quality & Anti-Tiling Laws**: Offline visual-quality and anti-tiling regression checks enforce 6 laws across every release (zero 2×2 tile repeats & distinct variants, mip-64 albedo contrast floors, `>=55%` mip-64 normal survival with zero 1-px noise collapse, single-pass hex sharpness `>=92%` + periodic grid autocorrelation drop `>=65%`, static HLSL ban on double-hex variant blur, and live D3D12 Flower Hill parity vs `v3-1k`).
 
 ## Material & Shader Runtime (`mods/material-runtime/` -> `material_runtime.dll`)
 

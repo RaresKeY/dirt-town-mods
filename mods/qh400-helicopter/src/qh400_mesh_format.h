@@ -1,14 +1,14 @@
 #pragma once
-// Binary mesh container ABI shared between tools/export_qh400_mesh.py and src/heli_render.h.
+// Binary mesh container ABI shared between tools/build_mesh.py and src/qh400_render.h.
 
 #include <stdint.h>
 
 namespace qh_mesh {
 
 static constexpr uint32_t kMagic = 0x4D344851u; // "QH4M"
-static constexpr uint32_t kVersion = 1u;
-static constexpr uint32_t kMaxParts = 32u;
-static constexpr uint32_t kMaxChunks = 64u;
+static constexpr uint32_t kVersion = 2u;
+static constexpr uint32_t kMaxParts = 40u;
+static constexpr uint32_t kMaxChunks = 96u;
 
 enum PartId : uint32_t {
     PART_BODY = 0,
@@ -41,7 +41,17 @@ enum PartId : uint32_t {
     PART_BEAM_CONE_R = 27,
     PART_HALO_TOP_BEACON = 28,
     PART_HALO_BELLY_STROBE = 29,
-    PART_COUNT = 30
+    // Live 3D First-Person Cockpit Gauges & Annunciators + Ground Contact Shadow (v2)
+    PART_NEEDLE_RPM = 30,
+    PART_NEEDLE_SPEED = 31,
+    PART_NEEDLE_ALT = 32,
+    PART_ATTITUDE_BALL = 33,
+    PART_DASH_LAMP_ENG = 34,
+    PART_DASH_LAMP_WARN = 35,
+    PART_DASH_LAMP_HOVER = 36,
+    PART_DASH_LAMP_LIGHTS = 37,
+    PART_GROUND_SHADOW = 38,
+    PART_COUNT = 39
 };
 
 enum DrawBucket : uint32_t {
@@ -50,6 +60,7 @@ enum DrawBucket : uint32_t {
     BUCKET_GLASS = 2,
     BUCKET_ROTOR_BLUR = 3,
     BUCKET_LIGHT_FX = 4,
+    BUCKET_SHADOW = 5,
 };
 
 struct FileHeader {
@@ -81,6 +92,7 @@ struct Vertex32 {
     float pos[3];
     float normal[3];
     uint8_t rgba[4];
+    // pbr: [0]=baked AO, [1]=specGlossMask, [2]=interiorFlag(0=ext,255=cab), [3]=emissive
     uint8_t pbr[4];
 };
 static_assert(sizeof(Vertex32) == 32);

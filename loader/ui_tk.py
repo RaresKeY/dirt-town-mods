@@ -9,11 +9,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from core import (
+    HOST_DLL_NAME,
     INGAME_CONTROL_ID,
     ModPackage,
     ProviderSpec,
     deploy_to_steam,
     discover_mods,
+    ensure_proton_dll_override,
     import_mod_zip,
     inspect_game,
     saved_ingame_choices,
@@ -226,8 +228,10 @@ class TkLoaderApp:
                             kind_txt = f"Shader pack: mods/{m.id}/ ({len(m.shader_pack.patch_files)} shaders{atlas_txt})"
                         else:
                             kind_txt = f"Plugin: mods/{m.id}/{m.plugin_dll_name}"
+                        builds_txt = ", ".join(m.supported_builds) if m.supported_builds else m.steam_build_id
+                        build_lbl = "Target builds" if len(m.supported_builds) > 1 else "Target build"
                         self.summary_var.set(
-                            f"{m.summary}\n{kind_txt} · Target build {m.steam_build_id}{req_txt}{conflict_txt}."
+                            f"{m.summary}\n{kind_txt} · {build_lbl} {builds_txt}{req_txt}{conflict_txt}."
                         )
                         self.rebuild_providers()
                     return _t
@@ -243,7 +247,9 @@ class TkLoaderApp:
                 f"Shader pack: mods/{first.id}/ ({len(first.shader_pack.patch_files)} shaders)"
                 if first.shader_pack else f"Plugin: mods/{first.id}/{first.plugin_dll_name}"
             )
-            self.summary_var.set(f"{first.summary}\n{first_kind} · Target build {first.steam_build_id}.")
+            first_builds = ", ".join(first.supported_builds) if first.supported_builds else first.steam_build_id
+            first_lbl = "Target builds" if len(first.supported_builds) > 1 else "Target build"
+            self.summary_var.set(f"{first.summary}\n{first_kind} · {first_lbl} {first_builds}.")
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:
@@ -302,7 +308,7 @@ class TkLoaderApp:
             return
         try:
             st = inspect_game(Path(raw), self.kit_dir, self.loader_dir)
-            exe_txt = f"Stock build {steam.BUILD}" if st.exe_is_stock else "Different/modified exe"
+            exe_txt = f"Stock build {st.build_id}" if st.exe_is_stock else "Different/modified exe"
             if st.host_installed:
                 mods_txt = ", ".join(st.active_mods) if st.active_mods else "host only"
                 self.badge_var.set(f"{exe_txt} · Host active ({mods_txt})")
@@ -348,6 +354,11 @@ class TkLoaderApp:
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             self.append_log(f"Applied version.dll host + mods [{names}] to {game}. Stock dirttown.exe untouched.")
+            if sys.platform.startswith("linux"):
+                if state.get("proton_override"):
+                    self.append_log("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
+                else:
+                    self.append_log('Proton prefix not found yet: launch Dirt Town once and re-apply, or set Steam Launch Option -> WINEDLLOVERRIDES="version=n,b" %command%')
             self.status_var.set(f"Applied ({len(state['enabled_mods'])} mod(s) active). Launch via Steam.")
         except Exception as err:
             self.append_log(f"Apply failed: {err}")
@@ -366,6 +377,15 @@ class TkLoaderApp:
 
     def on_launch(self) -> None:
         try:
+            raw = self.game_var.get().strip()
+            if sys.platform.startswith("linux") and raw:
+                game = Path(raw).expanduser()
+                if (game / HOST_DLL_NAME).is_file():
+                    try:
+                        if ensure_proton_dll_override(game):
+                            self.append_log("Verified Proton DLL override (version=native,builtin) for Steam launch.")
+                    except (OSError, ValueError):
+                        pass
             steam.launch_via_steam()
             self.append_log(f"Requested Steam launch (steam://rungameid/{steam.APP_ID}).")
             self.status_var.set("Launched Dirt Town via Steam.")

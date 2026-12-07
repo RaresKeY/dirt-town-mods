@@ -1,6 +1,7 @@
 #pragma once
-// Quartz QH-400 Utility Helicopter — Native ImGui HUD, Boarding Prompt & Settings Row
-// Sized cleanly for Dirt Town's 100%-150% UI scale without overlapping stock HUD elements.
+// Dirt Town Utility Helicopter — Minimal Vanilla-Style Paper/Ink HUD
+// Matches Dirt Town's cream parchment & charcoal ink cards (Balance / Jobs clipboard),
+// leaving the entire center viewport and 1st-person 3D dashboard completely unobstructed.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -24,7 +25,7 @@ struct ImGuiApi {
     void* (QH_HUD_ABI *get_main_viewport)();
     void* (QH_HUD_ABI *get_fg_drawlist)(void* viewport);
     void  (QH_HUD_ABI *add_line)(void* dl, const Vec2& p1, const Vec2& p2, uint32_t col, float thickness);
-    // CRITICAL Dirt Town ImGui ABI order: (dl, p_min, p_max, col, rounding, thickness, flags)
+    // Dirt Town ImGui ABI order: (dl, p_min, p_max, col, rounding, thickness, flags)
     void  (QH_HUD_ABI *add_rect)(void* dl, const Vec2& p_min, const Vec2& p_max, uint32_t col, float rounding, float thickness, int flags);
     void  (QH_HUD_ABI *add_rect_filled)(void* dl, const Vec2& p_min, const Vec2& p_max, uint32_t col, float rounding, int flags);
     void  (QH_HUD_ABI *add_text)(void* dl, const Vec2& pos, uint32_t col, const char* text_begin, const char* text_end);
@@ -52,27 +53,25 @@ inline int cstr_len(const char* s) {
 }
 
 struct StrBuf {
-    char data[256];
+    char data[192];
     int len = 0;
 
     void clear() { len = 0; data[0] = '\0'; }
     void put(char c) {
-        if (len < 254) {
+        if (len < 190) {
             data[len++] = c;
             data[len] = '\0';
         }
     }
     void puts(const char* s) {
         if (!s) return;
-        while (*s && len < 254) data[len++] = *s++;
+        while (*s && len < 190) data[len++] = *s++;
         data[len] = '\0';
     }
-    void put_int(int32_t v, bool plus_sign = false) {
+    void put_int(int32_t v) {
         if (v < 0) {
             put('-');
             v = -v;
-        } else if (plus_sign) {
-            put('+');
         }
         char tmp[16];
         int n = 0;
@@ -83,28 +82,18 @@ struct StrBuf {
         }
         while (n > 0) put(tmp[--n]);
     }
-    void put_fixed1(float f, bool plus_sign = false) {
-        if (f < 0.0f) {
-            put('-');
-            f = -f;
-        } else if (plus_sign) {
-            put('+');
-        }
-        int32_t scaled = static_cast<int32_t>(f * 10.0f + 0.5f);
-        put_int(scaled / 10, false);
-        put('.');
-        put(static_cast<char>('0' + (scaled % 10)));
-    }
 };
 
-// Draws a cleanly auto-sized status pill and advances x past it
-inline void draw_pill(const ImGuiApi& ui, void* dl, float& x, float y, float h,
-                      uint32_t bg, uint32_t border, uint32_t fg, const char* text) {
-    float w = static_cast<float>(cstr_len(text)) * 11.8f + 22.0f;
-    ui.add_rect_filled(dl, {x, y}, {x + w, y + h}, bg, 5.0f, 0);
-    ui.add_rect(dl, {x, y}, {x + w, y + h}, border, 5.0f, 1.2f, 0);
-    ui.add_text(dl, {x + 11.0f, y + 3.0f}, fg, text, nullptr);
-    x += w + 8.0f;
+// Vanilla Dirt Town cream-paper card with subtle drop shadow & crisp dark-ink border
+inline void draw_paper_card(const ImGuiApi& ui, void* dl, float x, float y, float w, float h, uint32_t border_col) {
+    constexpr uint32_t kShadow = abgr(18, 16, 12, 68);
+    constexpr uint32_t kPaper  = abgr(238, 229, 198, 248);
+    constexpr uint32_t kPaperHi = abgr(248, 242, 220, 180);
+
+    ui.add_rect_filled(dl, {x + 3.0f, y + 4.0f}, {x + w + 3.0f, y + h + 4.0f}, kShadow, 2.0f, 0);
+    ui.add_rect_filled(dl, {x, y}, {x + w, y + h}, kPaper, 2.0f, 0);
+    ui.add_line(dl, {x + 1.0f, y + 1.0f}, {x + w - 1.0f, y + 1.0f}, kPaperHi, 1.0f);
+    ui.add_rect(dl, {x, y}, {x + w, y + h}, border_col, 2.0f, 1.5f, 0);
 }
 
 inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, float dist_to_player) {
@@ -122,171 +111,116 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, float dist_t
     void* dl = ui.get_fg_drawlist(vp);
     if (!dl) return;
 
-    constexpr uint32_t kBg = abgr(18, 22, 27, 222);
-    constexpr uint32_t kBgDark = abgr(12, 15, 19, 236);
-    constexpr uint32_t kBorder = abgr(82, 96, 114, 230);
-    constexpr uint32_t kAmber = abgr(246, 184, 56, 255);
-    constexpr uint32_t kGreen = abgr(92, 224, 134, 255);
-    constexpr uint32_t kCyan = abgr(98, 212, 246, 255);
-    constexpr uint32_t kRed = abgr(248, 82, 70, 255);
-    constexpr uint32_t kWhite = abgr(240, 244, 248, 255);
-    constexpr uint32_t kMuted = abgr(178, 190, 204, 255);
+    constexpr uint32_t kInk      = abgr(34, 30, 24, 255);
+    constexpr uint32_t kInkMuted = abgr(104, 94, 78, 255);
+    constexpr uint32_t kBorder   = abgr(48, 42, 34, 230);
+    constexpr uint32_t kRedPen   = abgr(212, 62, 34, 255);
+    constexpr uint32_t kRule     = abgr(74, 66, 54, 190);
 
-    // 1) On-foot boarding / summon prompt (positioned cleanly ABOVE Dirt Town's bottom hotbar!)
+    // 1) On-foot interaction prompt — single compact Dirt Town paper tag above the tool hotbar
     if (!heli.occupied) {
         if (dist_to_player < 7.5f) {
-            const float bw = 640.0f;
-            const float bh = 42.0f;
+            const char* label = "F  Enter Helicopter";
+            const float bw = static_cast<float>(cstr_len(label)) * 11.2f + 34.0f;
+            const float bh = 38.0f;
             const float bx = (sw - bw) * 0.5f;
-            const float by = sh - 148.0f;
-            ui.add_rect_filled(dl, {bx, by}, {bx + bw, by + bh}, kBg, 7.0f, 0);
-            ui.add_rect(dl, {bx, by}, {bx + bw, by + bh}, kAmber, 7.0f, 1.6f, 0);
-            ui.add_text(dl, {bx + 18.0f, by + 11.0f}, kWhite,
-                        "[F] Board Quartz QH-400   |   [O] Doors   |   [F7] Summon", nullptr);
+            const float by = sh - 138.0f;
+            draw_paper_card(ui, dl, bx, by, bw, bh, kBorder);
+            // Small crisp keycap box around 'F'
+            ui.add_rect(dl, {bx + 11.0f, by + 7.0f}, {bx + 33.0f, by + bh - 7.0f}, kBorder, 2.0f, 1.3f, 0);
+            ui.add_text(dl, {bx + 17.0f, by + 9.0f}, kInk, "F", nullptr);
+            ui.add_text(dl, {bx + 42.0f, by + 9.0f}, kInk, "Enter Helicopter", nullptr);
         }
         return;
     }
 
-    // 2) Active flight deck bottom strip (centered cleanly clear of bottom-right Balance box!)
-    const float bar_w = 970.0f;
-    const float bar_h = 104.0f;
-    const float bx = (sw - bar_w) * 0.5f;
-    const float by = sh - bar_h - 18.0f;
-
-    ui.add_rect_filled(dl, {bx, by}, {bx + bar_w, by + bar_h}, kBg, 9.0f, 0);
-    ui.add_rect(dl, {bx, by}, {bx + bar_w, by + bar_h}, heli.low_rpm_warning ? kRed : kBorder, 9.0f, 1.6f, 0);
-
-    // Left: Virtual Cyclic Stick Box
-    const float sc = 72.0f;
-    const float sx = bx + 16.0f;
-    const float sy = by + 16.0f;
-    ui.add_rect_filled(dl, {sx, sy}, {sx + sc, sy + sc}, kBgDark, 5.0f, 0);
-    ui.add_rect(dl, {sx, sy}, {sx + sc, sy + sc}, kBorder, 5.0f, 1.2f, 0);
-    const float cx = sx + sc * 0.5f;
-    const float cy = sy + sc * 0.5f;
-    ui.add_line(dl, {sx + 5.0f, cy}, {sx + sc - 5.0f, cy}, abgr(64, 74, 86, 150), 1.0f);
-    ui.add_line(dl, {cx, sy + 5.0f}, {cx, sy + sc - 5.0f}, abgr(64, 74, 86, 150), 1.0f);
-    const float px = cx + heli.cyclic_roll * (sc * 0.42f);
-    const float py = cy + heli.cyclic_pitch * (sc * 0.42f);
-    ui.add_line(dl, {cx, cy}, {px, py}, kAmber, 1.8f);
-    ui.add_rect_filled(dl, {px - 4.0f, py - 4.0f}, {px + 4.0f, py + 4.0f}, kAmber, 2.0f, 0);
-
-    // Collective vertical gauge bar right next to cyclic
-    const float col_x = sx + sc + 12.0f;
-    const float col_w = 14.0f;
-    ui.add_rect_filled(dl, {col_x, sy}, {col_x + col_w, sy + sc}, kBgDark, 3.0f, 0);
-    float col_h = sc * qh::clampf(heli.collective, 0.0f, 1.0f);
-    if (col_h > 2.0f) {
-        ui.add_rect_filled(dl, {col_x + 2.0f, sy + sc - col_h}, {col_x + col_w - 2.0f, sy + sc - 2.0f}, kCyan, 2.0f, 0);
-    }
-    ui.add_rect(dl, {col_x, sy}, {col_x + col_w, sy + sc}, kBorder, 3.0f, 1.2f, 0);
-
-    const float text_x = col_x + col_w + 18.0f;
-
-    // Row 1: Primary flight telemetry tape
+    // 2) Minimal bottom-left paper tag (mirrors Dirt Town's bottom-right "Balance" tag;
+    //    leaves the entire center viewport and 1st-person 3D dashboard completely clean!)
     StrBuf sb{};
     sb.clear();
-    sb.puts("NR ");
-    sb.put_int(static_cast<int32_t>(heli.rotor_nr * 100.0f + 0.5f));
-    sb.puts("%   COL ");
-    sb.put_int(static_cast<int32_t>(heli.collective * 100.0f + 0.5f));
-    sb.puts("%   IAS ");
-    sb.put_int(static_cast<int32_t>(heli.airspeed * 3.6f + 0.5f));
-    sb.puts(" km/h   AGL ");
-    sb.put_fixed1(qh::maxf(0.0f, heli.altitude_agl));
-    sb.puts(" m   V/S ");
-    sb.put_fixed1(heli.climb_rate, true);
-    sb.puts(" m/s   TRQ ");
-    sb.put_int(static_cast<int32_t>(heli.torque_pct + 0.5f));
-    sb.puts("%");
+    bool show_red_accent = false;
+    float spool_frac = -1.0f;
 
-    uint32_t tape_col = heli.low_rpm_warning ? kRed : (heli.rotor_nr >= 0.90f ? kGreen : kAmber);
-    ui.add_text(dl, {text_x, by + 13.0f}, tape_col, sb.data, nullptr);
-
-    // Row 2: Auto-spaced status pills (zero overlap at any UI scale!)
-    float pill_x = text_x;
-    float pill_y = by + 40.0f;
-    const float ph = 25.0f;
-
-    draw_pill(ui, dl, pill_x, pill_y, ph, abgr(34, 48, 66, 240), kCyan, kCyan, qh::layout_name(heli.layout));
-    draw_pill(ui, dl, pill_x, pill_y, ph,
-              heli.sas_enabled ? abgr(24, 54, 38, 240) : abgr(68, 42, 20, 240),
-              heli.sas_enabled ? kGreen : kAmber,
-              heli.sas_enabled ? kGreen : kAmber,
-              heli.sas_enabled ? "SAS" : "FLOAT");
-    if (heli.hover_trim_active) {
-        draw_pill(ui, dl, pill_x, pill_y, ph, abgr(22, 58, 72, 244), kCyan, kCyan, "HOVER");
-    }
-    if (heli.landing_lights) {
-        draw_pill(ui, dl, pill_x, pill_y, ph, abgr(68, 56, 20, 240), kAmber, kAmber, "LAMPS");
-    }
-    if (heli.doors_open) {
-        draw_pill(ui, dl, pill_x, pill_y, ph, abgr(58, 42, 24, 240), kAmber, kAmber, "DOORS");
-    }
-    if (heli.wipers_on) {
-        draw_pill(ui, dl, pill_x, pill_y, ph, abgr(32, 46, 56, 240), kWhite, kWhite, "WIPER");
-    }
-    if (heli.rotor_brake) {
-        draw_pill(ui, dl, pill_x, pill_y, ph, abgr(72, 24, 24, 244), kRed, kRed, "BRAKE");
-    }
-    draw_pill(ui, dl, pill_x, pill_y, ph, kBgDark, kBorder, kMuted, heli.cab_camera ? "CAB" : "CHASE");
-
-    // Row 3: Compact contextual hint (guaranteed to fit comfortably inside bar_w)
-    const char* hint = nullptr;
     if (heli.crashed) {
-        hint = heli.crash_reason ? heli.crash_reason : "CRASHED — Press [Backspace] to recover QH-400";
+        sb.puts("Crashed  -  Backspace to recover");
+        show_red_accent = true;
     } else if (!heli.turbine_running && heli.rotor_nr < 0.08f) {
-        hint = "[I] Ignite Turbines (or hold [W])  |  [Tab] Layout  |  [H] Controls  |  [F] Exit";
-    } else if (heli.rotor_nr < 0.85f) {
-        hint = "Spooling 4-blade rotor... Wait for NR > 88% to lift  |  [C] Cab  |  [H] Controls";
+        sb.puts("Hold W to start   |   H Controls");
+    } else if (heli.rotor_nr < 0.86f) {
+        sb.puts("Rotor ");
+        sb.put_int(static_cast<int32_t>(heli.rotor_nr * 100.0f + 0.5f));
+        sb.puts("%   |   Spooling");
+        spool_frac = qh::clampf(heli.rotor_nr / 0.88f, 0.0f, 1.0f);
     } else {
-        hint = "[Space/J] Hover Lock  |  [N] SAS/Float  |  [C] Cab  |  [L] Lamps  |  [Tab] Layout  |  [H] Help";
+        sb.put_int(static_cast<int32_t>(heli.airspeed * 3.6f + 0.5f));
+        sb.puts(" km/h   |   ");
+        sb.put_int(static_cast<int32_t>(qh::maxf(0.0f, heli.altitude_agl) + 0.5f));
+        sb.puts(" m");
+        if (heli.low_rpm_warning) {
+            sb.puts("   |   LOW RPM");
+            show_red_accent = true;
+        } else if (heli.hover_trim_active) {
+            sb.puts("   |   HOVER");
+            show_red_accent = true;
+        } else {
+            sb.puts("   |   H Help");
+        }
     }
-    ui.add_text(dl, {text_x, by + 73.0f}, heli.crashed ? kRed : kMuted, hint, nullptr);
 
-    // 3) Toggleable [H] Dirt Town Controls Reference Card — TOP-LEFT below "Debug dump F8"
-    //    (completely clear of Dirt Town's top-right mission clipboard!)
+    const float tag_w = qh::maxf(240.0f, static_cast<float>(sb.len) * 10.6f + 34.0f);
+    const float tag_h = 38.0f;
+    const float tx = 24.0f;
+    const float ty = sh - tag_h - 18.0f;
+    draw_paper_card(ui, dl, tx, ty, tag_w, tag_h, show_red_accent ? kRedPen : kBorder);
+    ui.add_text(dl, {tx + 16.0f, ty + 9.0f}, show_red_accent ? kRedPen : kInk, sb.data, nullptr);
+
+    // Signature Dirt Town red-pen underline accent (matches "$16 211" underline on Balance card!)
+    if (spool_frac >= 0.0f) {
+        float bar_x0 = tx + 14.0f;
+        float bar_x1 = tx + tag_w - 14.0f;
+        float bar_y = ty + tag_h - 5.0f;
+        ui.add_line(dl, {bar_x0, bar_y}, {bar_x1, bar_y}, abgr(188, 178, 152, 220), 2.2f);
+        ui.add_line(dl, {bar_x0, bar_y}, {bar_x0 + (bar_x1 - bar_x0) * spool_frac, bar_y}, kRedPen, 2.4f);
+    } else if (show_red_accent) {
+        ui.add_line(dl, {tx + 14.0f, ty + tag_h - 5.0f}, {tx + tag_w - 14.0f, ty + tag_h - 5.0f}, kRedPen, 2.2f);
+    }
+
+    // 3) Optional [H] Controls Clipboard Note (HIDDEN by default — crisp Dirt Town paper card!)
     if (heli.help_open) {
-        const float cw = 648.0f;
-        const float ch = 312.0f;
+        const float cw = 420.0f;
+        const float ch = 224.0f;
         const float cx0 = 24.0f;
         const float cy0 = 76.0f;
-        ui.add_rect_filled(dl, {cx0, cy0}, {cx0 + cw, cy0 + ch}, kBgDark, 8.0f, 0);
-        ui.add_rect(dl, {cx0, cy0}, {cx0 + cw, cy0 + ch}, kAmber, 8.0f, 1.6f, 0);
+        draw_paper_card(ui, dl, cx0, cy0, cw, ch, kBorder);
 
-        float ty = cy0 + 14.0f;
-        auto line = [&](uint32_t col, const char* txt) {
-            ui.add_text(dl, {cx0 + 16.0f, ty}, col, txt, nullptr);
-            ty += 22.0f;
+        ui.add_text(dl, {cx0 + 16.0f, cy0 + 11.0f}, kInk, "Helicopter Controls", nullptr);
+        ui.add_text(dl, {cx0 + cw - 92.0f, cy0 + 11.0f}, kInkMuted, "[H] Hide", nullptr);
+        ui.add_line(dl, {cx0 + 14.0f, cy0 + 36.0f}, {cx0 + cw - 14.0f, cy0 + 36.0f}, kRule, 1.4f);
+
+        float ly = cy0 + 44.0f;
+        auto row = [&](const char* key, const char* desc) {
+            ui.add_text(dl, {cx0 + 16.0f, ly}, kInk, key, nullptr);
+            ui.add_text(dl, {cx0 + 148.0f, ly}, kInkMuted, desc, nullptr);
+            ly += 22.0f;
         };
-        line(kAmber, "QUARTZ QH-400 UTILITY HELICOPTER   [H] Hide");
-        ty += 4.0f;
-        if (heli.layout == qh::ControlLayout::DualHand) {
-            line(kCyan,  "Layout: Dirt Town Dual-Hand (Excavator Mode-2)  [Tab]");
-            line(kWhite, "  W / S          Collective Up / Down (Lift)");
-            line(kWhite, "  A / D          Anti-Torque Yaw Slew Left / Right");
-            line(kWhite, "  Arrow Keys     Cyclic Pitch & Roll (or LMB + Mouse)");
-            line(kWhite, "  Mouse / Wheel  Orbit Camera / Chase Zoom");
+
+        if (heli.layout == qh::ControlLayout::ClassicWasd) {
+            row("W S A D",     "Tilt & fly");
+            row("Shift / Ctrl","Lift up / down");
+            row("Q / E",       "Turn left / right");
         } else if (heli.layout == qh::ControlLayout::FarmSimMouse) {
-            line(kCyan,  "Layout: Farm-Sim Mouse-Cyclic  [Tab]");
-            line(kWhite, "  W / S          Collective Up / Down (Lift)");
-            line(kWhite, "  A / D          Anti-Torque Yaw Slew Left / Right");
-            line(kWhite, "  Mouse          Virtual Cyclic Stick (RMB = Orbit)");
-            line(kWhite, "  Wheel / V      Chase Zoom / Snap Camera Behind");
+            row("W / S",       "Lift up / down");
+            row("A / D",       "Turn left / right");
+            row("Mouse",       "Tilt & fly (RMB look)");
         } else {
-            line(kCyan,  "Layout: Classic WASD Flight  [Tab]");
-            line(kWhite, "  W / S / A / D  Cyclic Pitch & Roll");
-            line(kWhite, "  Shift / Ctrl   Collective Up / Down (or Up / Down)");
-            line(kWhite, "  Q / E          Yaw Pedals Left / Right");
-            line(kWhite, "  Mouse / Wheel  Orbit Camera / Chase Zoom");
+            row("W / S",       "Lift up / down");
+            row("A / D",       "Turn left / right");
+            row("Arrows / LMB","Tilt & fly");
         }
-        ty += 6.0f;
-        line(kMuted, "Universal Dirt Town Flight Controls:");
-        line(kWhite, "  F  Board / Exit      I  Turbine Ignition   B  Brake");
-        line(kWhite, "  Space / J  Hold Grade Hover Lock           N  SAS/Float");
-        line(kWhite, "  C  Chase / Pilot Cab   V  Snap Behind      L  Searchlights");
-        line(kWhite, "  O  Crew Doors        P  Wipers             F7 Summon");
-        line(kMuted, "  Gamepad: Mode-2 Sticks + RT/LT Lift + D-Pad Orbit");
+        row("Space / J",   "Hover hold");
+        row("C / V",       "Cab view / center cam");
+        row("L / O / F",   "Lights / doors / exit");
+        row("Tab / F7",    "Control mode / summon");
     }
 }
 
