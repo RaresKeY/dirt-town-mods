@@ -10,7 +10,8 @@ Clean-room shader-override runtime (`mods/material-runtime/` -> `material_runtim
 - **Local reconstruction (`DTDP0001`)**: `loader/dxilpatch.py` encodes modified shaders as LSB-first bit-shifted copy/literal zlib deltas against verified stock `shaders/*.dxil` (verified by both stock input SHA-256 and exact target output SHA-256). During `deploy_to_steam()` (or standalone `install.py`), the loader reconstructs `<game_dir>/mods/<pack>/shaders/*.dxil` locally from the player's own Steam installation while leaving stock `shaders/*.dxil` untouched on disk.
 - **Zero-AI vs AI-Media separation**:
   - `surface-shaders` (7 ground/terrain shaders, no atlas) is 100% hand-authored HLSL math with zero AI-generated media.
-  - `textures-atlas` (15 vehicle/foliage/particle shaders + 1K×20 `materials.dtmat`) and `materials-combined` (25 shaders including hex anti-tiled terrain + motion-locked particle VS + 1K×20 `materials.dtmat`) explicitly disclose AI-assisted 1K PBR tile generation in their READMEs.
+  - `textures-atlas` (15 vehicle/foliage/particle shaders + 1K×20 `materials.dtmat`) and `materials-combined` (25 shaders including single-pass sharp height-interlocked hex anti-tiled terrain with per-vertex variant routing + motion-locked particle VS + 1K×20 `materials.dtmat` with mip-safe normal survival) explicitly disclose AI-assisted 1K PBR tile generation in their READMEs.
+- **Automated Visual-Quality & Anti-Tiling Laws**: Upstream `dirt-town-analysis/tools/materials/test_material_laws.py` enforces 6 regression laws across every release (zero 2×2 tile repeats & distinct variants, mip-64 albedo contrast floors, `>=55%` mip-64 normal survival with zero 1-px noise collapse, single-pass hex sharpness `>=92%` + periodic grid autocorrelation drop `>=65%`, static HLSL ban on double-hex variant blur, and live D3D12 Flower Hill parity vs `v3-1k`).
 
 ## Material & Shader Runtime (`mods/material-runtime/` -> `material_runtime.dll`)
 
