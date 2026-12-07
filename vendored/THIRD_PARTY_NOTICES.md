@@ -31,7 +31,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 The portable Windows x64 archive (`dirt-town-native-mod-loader-*-windows-x64.zip`) bundles a trimmed, hash-verified standalone Windows CPython runtime (no LGPLv3 libraries and no nested archives) pinned in [windows-runtime.lock.json](windows-runtime.lock.json):
 
-- **CPython 3.12.16 (`python-build-standalone`, release `20261201`)** — Python Software Foundation License v2 (`PSF-2.0`), Tcl/Tk License (bundled `tkinter` GUI), OpenSSL / Apache-2.0 (`libcrypto-3-x64.dll`), zlib License, and Microsoft Visual C++ Runtime DLLs (`vcruntime140.dll`, `vcruntime140_1.dll`). Full upstream license text is shipped in `LICENSES/PYTHON-LICENSE.txt` inside the Windows portable ZIP.
+- **CPython 3.12.16 (`python-build-standalone`, release `20261201`)** — Python Software Foundation License v2 (`PSF-2.0`), Tcl/Tk License (bundled `tkinter` GUI), zlib License, and Microsoft Visual C++ Runtime (`vcruntime140.dll`). Full upstream license text is shipped in `LICENSES/PYTHON-LICENSE.txt` inside the Windows portable ZIP.
 
 ## Build & Optional UI Tools (Not Redistributed)
 

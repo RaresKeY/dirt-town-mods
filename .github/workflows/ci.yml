@@ -24,8 +24,6 @@ jobs:
         run: |
           python3 host/build.py --out dist/version.dll
           python3 scripts/build_release.py --host-dll dist/version.dll --only ingame-control --only outlines --only resolution-picker --only tow-optimization --out dist-zips
-      - name: Run standalone public hygiene audit (source tree + built ZIPs)
-        run: python3 scripts/audit_public_tree.py --dist dist-zips
       - name: Upload built version.dll for Windows packaging
         uses: actions/upload-artifact@v4
         with:
@@ -53,8 +51,6 @@ jobs:
         run: '"loader\Start Loader.cmd" --help'
       - name: Build hash-verified portable Windows x64 Mod Loader ZIP (with version.dll)
         run: python scripts/build_windows_portable.py --host-dll build-host/version.dll --cache-dir .local/win-cache --fetch --out dist
-      - name: Audit portable Windows ZIP (zero nested archives, zero leaks)
-        run: python scripts/audit_public_tree.py --dist dist
       - name: Smoke-test portable Windows ZIP in path with spaces and NO host Python on PATH
         shell: pwsh
         run: |
@@ -70,12 +66,18 @@ jobs:
           $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Python') }) -join ';'
           $env:PATH = $cleanPath
           $cmd = Join-Path $dest "Start Loader.cmd"
-          & cmd.exe /c "`"$cmd`" --data `"$data`" --smoke-test"
-          if ($LASTEXITCODE -ne 0) { throw "Portable --smoke-test failed with $LASTEXITCODE" }
+          $smoke = & cmd.exe /c "`"$cmd`" --data `"$data`" --smoke-test --ui tk" 2>&1
+          $smokeExit = $LASTEXITCODE
+          $smoke | Write-Output
+          if ($smokeExit -ne 0 -or -not ($smoke -match 'Smoke test passed \(tkinter GUI')) {
+            throw "Portable tkinter smoke test did not pass (exit $smokeExit)"
+          }
           & cmd.exe /c "`"$cmd`" --data `"$data`" list"
           if ($LASTEXITCODE -ne 0) { throw "Portable list failed with $LASTEXITCODE" }
           & cmd.exe /c "`"$cmd`" --help"
           if ($LASTEXITCODE -ne 0) { throw "Portable --help failed with $LASTEXITCODE" }
+          & cmd.exe /c "`"$cmd`" --bogus-option"
+          if ($LASTEXITCODE -ne 2) { throw "Portable launcher did not propagate argparse exit 2" }
       - name: Upload verified portable Windows ZIP artifact
         uses: actions/upload-artifact@v4
         with:

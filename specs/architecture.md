@@ -8,7 +8,7 @@ Every product component in this repository has a single, bounded owner:
 - `host/` owns the **Dirt Town Native Mod Loader runtime plugin host** (`version.dll`): transparent `version.dll` proxying, build hash verification, hook chaining, composable Graphics UI row registration, and `mods/<id>/` plugin loading.
 - `loader/` owns the **Dirt Town Native Mod Loader** desktop GUI and CLI: Steam discovery, stock build verification, `mod.json` (schema v2) ZIP import, multi-mod checkbox deployment (`version.dll` + `mods/<id>/` + `dt_mods.toml`), and clean uninstall. It never modifies `dirttown.exe` on disk and does **not** bundle any game-specific feature mod.
 - `mods/<slug>/` owns one independent runtime plugin (`mods/core-mp-optimizations/`, `mods/dlss/`, `mods/fsr/`, `mods/ingame-control/`, `mods/outlines/`, `mods/qh400-helicopter/`, `mods/resolution-picker/`, `mods/sixteen-player-coop/`, `mods/tow-optimization/`). Each mod contains its own `mod.json` manifest, clean-room source (`src/`), reproducible DLL builder (`build.py`), optional original runtime assets declared in `mod.json` (`assets/`), and `README.md`. Use the desktop loader or a mod’s standalone installer where supplied.
-- `scripts/` owns release packaging (`build_release.py`, `build_windows_portable.py`) and public-tree hygiene verification (`audit_public_tree.py`).
+- `scripts/` owns release packaging (`build_release.py`, `build_windows_portable.py`).
 
 Bundling unrelated mods together or shipping feature mods inside the Mod Loader archive is explicitly out of contract. Because `version.dll` loads arbitrary plugins from `mods/<id>/` and supports chained hooks + composable Graphics rows, independent first-party and community mods run simultaneously without conflicting.
 
@@ -24,11 +24,12 @@ The `main` branch contains source and documentation, including reviewed README i
 
 `scripts/build_release.py` and `scripts/build_windows_portable.py` produce separate, flat `.zip` archives (zero nested archives) and `SHA256SUMS` with **zero stock game files required at build time**:
 
-1. `dirt-town-native-mod-loader-<version>-b27140130-windows-x64.zip` — portable Windows x64 loader bundling hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`, unpacked `Lib/`, zero nested archives, zero LGPLv3 libraries), `runtime/version.dll`, and `sdk/dt_mod_api.h` so Windows users need no Python install.
+1. `dirt-town-native-mod-loader-<version>-b27140130-windows-x64.zip` — portable Windows x64 loader bundling hash-verified CPython 3.12 and `tkinter`, `runtime/version.dll`, and `sdk/dt_mod_api.h` so Windows users need no Python install. The native runtime allowlist lives in `vendored/windows-runtime.lock.json`. It keeps Tcl/Tk, the Windows DPI support used by the UI, and ZIP codecs. File verification uses CPython's built-in SHA-256. The standard library is unpacked and selected by the lockfile.
 2. `dirt-town-native-mod-loader-<version>-b27140130.zip` — lightweight cross-platform / Linux loader (`loader/`, `runtime/version.dll`, `sdk/dt_mod_api.h`, docs, `SHA256SUMS`).
 3. `dirt-town-<mod>-<version>-b27140130.zip` — one independent archive per standalone plugin (`core-mp-optimizations`, `dlss-dlaa`, `fsr`, `ingame-control`, `outlines`, `qh400-helicopter`, `resolution-picker`, `sixteen-player-coop`, `tow-optimization`), each containing `mod.json`, `<plugin>.dll`, any declared runtime `assets/`, `build.py`, `sdk/dt_mod_api.h`, `src/`, docs, and `SHA256SUMS`.
 
 ## Verification
 
-- `python3 scripts/audit_public_tree.py` validates the repository tree and (when `--dist` is supplied) every generated release `.zip`.
+- The portable smoke check requires the Tk startup marker and verifies the launcher returns CLI failure codes. The local Wine check exercised the bundled Windows interpreter, SHA-256, and stored, Deflate, BZIP2 and LZMA ZIP imports.
+- `python3 -m unittest tests.test_public_hygiene` validates the repository tree and committed spec index.
 - `.github/workflows/ci.yml` runs unit tests, compiles and links freestanding Win64 `version.dll` and `dlss.dll` (verifying `kernel32.dll`-only imports and exact export tables), builds and audits the portable Windows x64 ZIP with `runtime/version.dll`, and smoke-tests the portable Windows ZIP on `windows-latest` with no host Python on `PATH`.

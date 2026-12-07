@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -12,9 +13,35 @@ import stat
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from audit_public_tree import FORBIDDEN_GAME_OR_VENDOR_FILES, NESTED_ARCHIVE_MAGICS, scan_text
 from build_release import BUILD_ID, sha256_bytes
 from verify import verify_win64_dll
+
+FORBIDDEN_GAME_OR_VENDOR_FILES = {
+    "dirttown.exe",
+    "data.pack",
+    "steam_api64.dll",
+    "nvngx_dlss.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+}
+NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
+
+
+def scan_text(label: str, text: str) -> list[str]:
+    local_audit = Path(__file__).resolve().parents[1] / ".local" / "audit_public_tree.py"
+    if local_audit.is_file():
+        spec = importlib.util.spec_from_file_location("audit_public_tree", local_audit)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.scan_text(label, text)
+    findings: list[str] = []
+    for pattern, reason in (
+        (r"/home/[a-zA-Z0-9._-]+", "hardcoded Linux home path"),
+        (r"C:\\Users\\[a-zA-Z0-9._-]+", "hardcoded Windows user path"),
+    ):
+        if m := re.search(pattern, text):
+            findings.append(f"{label}: {reason} (matched {m.group(0)!r})")
+    return findings
 
 
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"

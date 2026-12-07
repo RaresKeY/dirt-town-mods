@@ -98,13 +98,13 @@ def should_include_runtime_member(name: str, lock: dict) -> bool:
     if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != "python":
         return False
     posix = rel.as_posix()
+    if rel.suffix.lower() in {".dll", ".exe", ".pyd"}:
+        return posix in lock["native_members"]
     if "/__pycache__/" in posix or posix.endswith("/__pycache__"):
         return False
     for prefix in lock["exclude_prefixes"]:
         if posix.startswith(prefix):
             return False
-    if posix in lock["exclude_files"]:
-        return False
     if rel.suffix.lower() in lock["exclude_extensions"]:
         return False
     return True
@@ -122,10 +122,10 @@ def portable_cmd_launcher() -> bytes:
         "        exit /b 0",
         "    )",
         ")",
-        'if exist "%~dp0python\\python.exe" (',
-        '    "%~dp0python\\python.exe" -I "%~dp0loader\\main.py" %*',
-        "    exit /b %errorlevel%",
-        ")",
+        'if not exist "%~dp0python\\python.exe" goto missing',
+        '"%~dp0python\\python.exe" -I "%~dp0loader\\main.py" %*',
+        "exit /b %errorlevel%",
+        ":missing",
         "echo Bundled portable Python runtime was not found. Extract the entire ZIP before running.",
         "pause",
         "exit /b 1",
@@ -160,7 +160,7 @@ def portable_readme() -> bytes:
         "Imported mods and settings are stored under:",
         "  %LOCALAPPDATA%\\DirtTownNativeModLoader",
         "",
-        "Bundled Python / Tcl-Tk / OpenSSL notices: LICENSES\\PYTHON-LICENSE.txt",
+        "Bundled Python and Tcl/Tk notices: LICENSES\\PYTHON-LICENSE.txt",
         "and vendored\\THIRD_PARTY_NOTICES.md.",
         "",
     ]
@@ -190,16 +190,7 @@ def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path)
             if name == "python/LICENSE.txt":
                 python_license = data
 
-    required_runtime = (
-        "python/python.exe",
-        "python/pythonw.exe",
-        "python/python312.dll",
-        "python/vcruntime140.dll",
-        "python/DLLs/_tkinter.pyd",
-        "python/DLLs/tcl86t.dll",
-        "python/DLLs/tk86t.dll",
-        "python/Lib/tkinter/__init__.py",
-    )
+    required_runtime = (*lock["native_members"], "python/Lib/tkinter/__init__.py")
     missing = [req for req in required_runtime if req not in entries]
     if missing:
         raise ValueError(f"Portable runtime is missing required files: {', '.join(missing)}")
@@ -207,7 +198,7 @@ def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path)
         raise ValueError("Missing python/LICENSE.txt in runtime archive")
 
     loader_dir = ROOT / "loader"
-    for fname in ("main.py", "core.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
+    for fname in ("main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
 
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)

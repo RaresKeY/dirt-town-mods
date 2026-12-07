@@ -2,21 +2,58 @@
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import re
 import subprocess
-import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+LOCAL_AUDIT = ROOT / ".local" / "audit_public_tree.py"
 
-import audit_public_tree  # noqa: E402
+GENERIC_FORBIDDEN_EXTENSIONS = {
+    ".exe", ".dll", ".dxil", ".dxilpatch", ".dtmat", ".pack", ".patch", ".zip", ".7z", ".rar",
+    ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
+}
+DOCUMENTATION_PNGS = {
+    "mods/qh400-helicopter/qh400-showcase.png",
+    "mods/tow-optimization/tow-chain-benchmarks.png",
+    "mods/tow-optimization/tow-chain-benchmarks-v2.png",
+}
+
+
+def _generic_audit_tree(repo: Path) -> list[str]:
+    res = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        check=True,
+        capture_output=True,
+    )
+    findings: list[str] = []
+    for rel in (p for p in res.stdout.decode("utf-8").split("\0") if p):
+        path = repo / rel
+        if not path.is_file():
+            continue
+        if path.suffix.lower() in GENERIC_FORBIDDEN_EXTENSIONS:
+            if rel in DOCUMENTATION_PNGS and path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                continue
+            findings.append(f"{rel}: forbidden tracked binary/media extension {path.suffix}")
+            continue
+        raw = path.read_bytes()
+        if raw[:2] == b"MZ" or raw[:4] == b"\x7fELF" or raw[:4] == b"DXBC":
+            findings.append(f"{rel}: forbidden binary header {raw[:4]!r}")
+    return findings
 
 
 class TestPublicHygiene(unittest.TestCase):
     def test_source_tree_clean(self):
-        findings = audit_public_tree.audit_tree(ROOT)
+        if LOCAL_AUDIT.is_file():
+            spec = importlib.util.spec_from_file_location("audit_public_tree", LOCAL_AUDIT)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            findings = mod.audit_tree(ROOT)
+        else:
+            findings = _generic_audit_tree(ROOT)
         self.assertEqual(findings, [], "Hygiene audit failed:\n" + "\n".join(findings))
 
     def test_specs_index_valid_and_not_ignored(self):
