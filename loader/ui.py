@@ -30,6 +30,7 @@ from core import (
     INGAME_CONTROL_ID,
     ModPackage,
     ProviderSpec,
+    default_enabled_for_mod,
     deploy_to_steam,
     discover_mods,
     ensure_proton_dll_override,
@@ -202,7 +203,8 @@ class Window(QMainWindow):
             item = QListWidgetItem(mod.name)
             item.setToolTip(mod.name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", mod.id != INGAME_CONTROL_ID))
+            default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far)
+            saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", default_en))
             checked = saved_en in (True, "true", "True", 1, "1")
             if checked and any(mod.id in m.conflicts or m.id in mod.conflicts for m in enabled_so_far):
                 checked = False

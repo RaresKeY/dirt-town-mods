@@ -26,10 +26,16 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 
 ## Quick Install (Players)
 
-> **Requirements**: Stock **Dirt Town** Steam Build `27184849` (backwards-compatible with Build `27140130`), plus your own local vendor DLL only if enabling DLSS (`nvngx_dlss.dll`) or FSR (`amd_fidelityfx_upscaler_dx12.dll`) — see [Third-Party Notices](vendored/THIRD_PARTY_NOTICES.md). **Windows players do not need Python installed** when using the Portable Windows ZIP.
+> **Requirements**: Stock **Dirt Town** Steam Build `27184849` (backwards-compatible with Build `27140130`), plus your own local vendor DLL only if enabling DLSS (`nvngx_dlss.dll`) or FSR (`amd_fidelityfx_upscaler_dx12.dll`) — see [Third-Party Notices](vendored/THIRD_PARTY_NOTICES.md). **Windows players do not need Python installed** when using either Windows Portable ZIP.
 
-### Windows Portable (Recommended — No Python Needed)
-1. Download `dirt-town-native-mod-loader-0.4.0-b27184849-windows-x64.zip` and whichever standalone plugin ZIPs you want from Releases (or Nexus Mods).
+### All-in-One Bundle (Fastest — Loader + All Current Mods)
+1. Download `dirt-town-all-mods-bundle-0.4.2-b27184849-windows-x64.zip` (Windows, no Python needed) or `dirt-town-all-mods-bundle-0.4.2-b27184849.zip` (Linux / Steam Deck, Python 3.10+) from [Releases](https://github.com/RaresKeY/dirt-town-mods/releases).
+2. Extract the entire archive to a folder **outside** your Steam library (for example `C:\Tools\DirtTownMods`).
+3. Run `Start Loader.cmd` (Windows) or `bash 'Start Loader.sh'` (Linux / Steam Deck). Every mod is already pre-loaded under `mods/` — no manual ZIP imports needed.
+4. Pick the mods you want active. Conflicting or vendor-DLL mods (`DLSS` vs `FSR`) start unchecked so you can choose one and point to your local vendor DLL if needed, then confirm your Steam `Dirt Town` folder and click **Apply to Steam**.
+
+### Windows Portable (Loader Only — Pick Individual Mod ZIPs)
+1. Download `dirt-town-native-mod-loader-0.4.2-b27184849-windows-x64.zip` and whichever standalone plugin ZIPs you want from Releases (or Nexus Mods).
 2. Extract the portable Mod Loader to any folder **outside** your Steam library (for example `C:\Tools\DirtTownModLoader`).
 3. Double-click `Start Loader.cmd` (uses its bundled isolated Python + `tkinter` runtime).
 4. Click **Import Mod ZIP…** for each plugin you want (for example DLSS + Outlines + Resolution Picker + Tow-Chain Optimization).
@@ -39,7 +45,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
    - Click **Uninstall (Vanilla)** at any time for clean vanilla.
 
 ### Linux / Steam Deck (Proton — Requires Python 3.10+)
-1. Download `dirt-town-native-mod-loader-0.4.0-b27184849.zip` (~56 KiB), extract outside Steam, and run `bash 'Start Loader.sh'` (uses `PySide6` if installed or falls back to `tkinter`).
+1. Download `dirt-town-all-mods-bundle-0.4.2-b27184849.zip` (all mods included) or `dirt-town-native-mod-loader-0.4.2-b27184849.zip` (loader only, ~79 KiB), extract outside Steam, and run `bash 'Start Loader.sh'` (uses `PySide6` if installed or falls back to `tkinter`).
 2. Import and apply your selected mods, then click **Launch via Steam**. On Linux, the loader automatically writes `"version"="native,builtin"` to Dirt Town's Proton prefix (`compatdata/5275590/pfx/user.reg`) so no manual Steam Launch Options are required (and cleans it up on **Uninstall (Vanilla)**).
 3. Only if you have never launched Dirt Town once yet or use a custom Proton prefix path, either launch Dirt Town once and re-apply or set Steam → **Dirt Town → Properties → Launch Options**:
    ```text

@@ -668,6 +668,107 @@ class TestLoader(unittest.TestCase):
                 self.assertEqual(state["build_id"], expected_build)
                 self.assertEqual((gdir / "mods/dual-mod/dual_mod.dll").read_bytes(), dll_bytes)
 
+    def test_release_auto_discovery_and_all_mods_bundle(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("dt_build_release", ROOT / "scripts/build_release.py")
+        assert spec and spec.loader
+        br = importlib.util.module_from_spec(spec)
+        sys.modules["dt_build_release"] = br
+        spec.loader.exec_module(br)
+
+        plugins, shader_packs = br.discover_release_specs(ROOT)
+        plugin_slugs = {p.slug for p in plugins}
+        shader_slugs = {s.slug for s in shader_packs}
+        self.assertTrue({"core-optimizations", "multiplayer-optimizations", "tow-optimization", "dlss", "fsr"} <= plugin_slugs)
+        self.assertEqual(shader_slugs, {"materials-combined", "surface-shaders", "textures-atlas"})
+
+        host_bytes = make_synthetic_win64_dll(b"HOST_BUNDLE")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Auto-discovery picks up a newly added mod under mods/<slug>/ without editing scripts.
+            syn_root = root / "syn-repo"
+            (syn_root / "mods/new-cool-mod").mkdir(parents=True)
+            (syn_root / "mods/new-cool-mod/mod.json").write_text(
+                json.dumps({"schema": 2, "id": "new-cool-mod", "plugin": {"dll": "new_cool.dll", "abi_version": 1}}),
+                encoding="utf-8",
+            )
+            (syn_root / "mods/new-cool-mod/build.py").write_text("def build_plugin_dll(out): pass\n", encoding="utf-8")
+            syn_plugins, syn_packs = br.discover_release_specs(syn_root)
+            self.assertEqual([p.slug for p in syn_plugins], ["new-cool-mod"])
+            self.assertEqual(syn_plugins[0].zip_stem, "dirt-town-new-cool-mod")
+            self.assertFalse(syn_plugins[0].needs_dxc)
+            self.assertEqual(syn_packs, ())
+
+            # Build synthetic standalone mod ZIPs (ordinary mod + mutually exclusive vendor-DLL dlss & fsr).
+            def make_mod_zip(mid: str, dll_name: str, conflicts: list[str], providers: list[dict]) -> Path:
+                m = {
+                    "schema": 2,
+                    "id": mid,
+                    "name": mid.upper(),
+                    "version": "0.4.2",
+                    "summary": f"Synthetic {mid}",
+                    "steam_app_id": "5275590",
+                    "steam_build_id": core.BUILD_ID,
+                    "stock_exe_sha256": core.STOCK_EXE_SHA256,
+                    "plugin": {"dll": dll_name, "abi_version": 1, "priority": 50},
+                    "conflicts": conflicts,
+                    "providers": providers,
+                }
+                zpath = root / f"{mid}.zip"
+                br.write_zip(zpath, {
+                    "mod.json": (json.dumps(m).encode("utf-8"), 0o644),
+                    dll_name: (make_synthetic_win64_dll(mid.encode("ascii")), 0o644),
+                })
+                return zpath
+
+            z_core = make_mod_zip("core-opt", "core_opt.dll", [], [])
+            z_dlss = make_mod_zip(
+                "dlss",
+                "dlss.dll",
+                ["fsr"],
+                [{"id": "ngx", "filename": "nvngx_dlss.dll", "label": "DLSS", "sha256": "a" * 64, "required": True}],
+            )
+            z_fsr = make_mod_zip(
+                "fsr",
+                "fsr.dll",
+                ["dlss"],
+                [{"id": "fsr", "filename": "amd_fidelityfx_upscaler_dx12.dll", "label": "FSR", "sha256": "b" * 64, "required": True}],
+            )
+
+            host_dll = root / "version.dll"
+            host_dll.write_bytes(host_bytes)
+            out_dir = root / "out"
+            bundle_zip, _, _, bundled_mods = br.build_all_mods_bundle_zip(
+                out_dir, host_dll, [z_core, z_dlss, z_fsr], root / "work", version="0.4.2"
+            )
+            self.assertEqual(len(bundled_mods), 3)
+
+            # Verify extracted bundle discovers all 3 mods from kit_dir/mods and keeps dlss & fsr unchecked/selectable.
+            extracted = root / "extracted-bundle"
+            with zipfile.ZipFile(bundle_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("runtime/version.dll", names)
+                self.assertIn("mods/core-opt/core_opt.dll", names)
+                self.assertIn("mods/dlss/dlss.dll", names)
+                self.assertIn("mods/fsr/fsr.dll", names)
+                self.assertFalse(any(n.lower().endswith(("nvngx_dlss.dll", "amd_fidelityfx_upscaler_dx12.dll", "dirttown.exe")) for n in names))
+                zf.extractall(extracted)
+
+            discovered = core.discover_mods(extracted, root / "empty-data")
+            self.assertEqual({m.id for m in discovered}, {"core-opt", "dlss", "fsr"})
+            defaults = {m.id: core.default_enabled_for_mod(m, extracted) for m in discovered}
+            self.assertEqual(defaults, {"core-opt": True, "dlss": False, "fsr": False})
+
+            # Forbidden vendor DLL inside a candidate mod ZIP is rejected by bundle staging.
+            bad_zip = root / "bad.zip"
+            br.write_zip(bad_zip, {
+                "mod.json": (json.dumps({"id": "bad"}).encode("utf-8"), 0o644),
+                "nvngx_dlss.dll": (b"MZfake", 0o644),
+            })
+            with self.assertRaises(ValueError):
+                br.stage_mod_zips_for_bundle([bad_zip], root / "bad-stage")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

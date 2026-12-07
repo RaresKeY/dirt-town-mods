@@ -24,6 +24,14 @@
 - **Unified core + tow optimizations mod evaluation (TODO).** Later evaluate
   combining `core-optimizations` and `tow-optimization` into one combined
   optimizations mod once both optimization tracks stabilize.
+- **GitHub Releases all-in-one loader + all-mods bundle ZIP (Implemented).**
+  `scripts/build_release.py` now auto-discovers every plugin and shader pack
+  under `mods/*/mod.json` (so newly added mods are packaged automatically) and
+  builds optional all-in-one bundle ZIPs (`dirt-town-all-mods-bundle-*-windows-x64.zip`
+  and cross-platform `dirt-town-all-mods-bundle-*.zip`) alongside standalone
+  archives, pre-staging every mod under `mods/<id>/` while excluding vendor
+  DLLs and stock game files and keeping conflicting or vendor-DLL mods such as
+  `dlss` vs `fsr` unchecked and selectable by default.
 
 ## Backwards & Forwards Compatibility (TODO)
 

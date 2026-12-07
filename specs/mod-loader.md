@@ -43,6 +43,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
   The loader uses saved in-game choices when the desktop app opens. A new desktop
   deployment takes precedence over previous in-game changes.
 - `scripts/build_windows_portable.py` bundles hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`) with unpacked `Lib/` (zero nested archives, zero LGPLv3 libraries), `runtime/version.dll`, `sdk/dt_mod_api.h`, and `Start Loader.cmd` (`python\pythonw.exe -I` for GUI / `python\python.exe -I` for CLI args).
+- `scripts/build_release.py` auto-discovers every plugin and shader pack under `mods/*/mod.json` and optionally packages all-in-one bundle ZIPs (`dirt-town-all-mods-bundle-*-windows-x64.zip` and cross-platform `dirt-town-all-mods-bundle-*.zip`) with every mod pre-staged under `mods/<id>/` (strictly rejecting nested archives, stock game files, and vendor DLLs). `default_enabled_for_mod()` keeps pre-bundled conflicting or vendor-DLL mods (`dlss`, `fsr`) unchecked and selectable by default in both GUIs and default CLI `apply`.
 
 ## Qualification Limits
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.

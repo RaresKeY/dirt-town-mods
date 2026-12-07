@@ -26,9 +26,16 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.4.0"
+VERSION = "0.4.2"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
+FORBIDDEN_BUNDLE_BASENAMES = frozenset({
+    "dirttown.exe",
+    "nvngx_dlss.dll",
+    "_nvngx.dll",
+    "nvngx.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+})
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -134,9 +141,47 @@ def portable_cmd_launcher() -> bytes:
     return "\r\n".join(lines).encode("utf-8")
 
 
-def portable_readme() -> bytes:
+def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] | None = None) -> bytes:
+    if bundled_mods:
+        header = f"Dirt Town All-in-One Mod Bundle v{version} (Windows x64 Portable)"
+        mod_lines = [f"  - {name} ({mid})" for mid, name in bundled_mods]
+        lines = [
+            header,
+            "=" * len(header),
+            "",
+            "Includes the portable Dirt Town Native Mod Loader (no Python required)",
+            "and all current standalone mods pre-staged under mods\\<id>\\.",
+            "Never modifies dirttown.exe on disk. Excludes third-party vendor DLLs",
+            "and stock game files.",
+            "",
+            "1. Extract this ENTIRE ZIP to a folder outside your Steam library",
+            "   (for example: C:\\Tools\\DirtTownMods).",
+            "2. Double-click Start Loader.cmd.",
+            "3. Check every mod you want active simultaneously. Conflicting or",
+            "   vendor-DLL mods (such as DLSS vs FSR) start unchecked so you can",
+            "   choose one cleanly:",
+            "   - NVIDIA DLSS / DLAA: supply local nvngx_dlss.dll (see THIRD_PARTY_NOTICES.md)",
+            "   - AMD Temporal FSR: supply local amd_fidelityfx_upscaler_dx12.dll",
+            "4. Confirm your Steam Dirt Town folder (Build 27184849 or 27140130)",
+            "   and click 'Apply to Steam'.",
+            "   - Installs runtime\\version.dll + enabled mods\\<id>\\ + dt_mods.toml.",
+            "   - Stock dirttown.exe stays 100% untouched on disk.",
+            "   - Click 'Uninstall Host' at any time for clean vanilla.",
+            "",
+            "Included mods:",
+            *mod_lines,
+            "",
+            "Diagnostics / CLI:",
+            '  Open a terminal in this folder and run: "Start Loader.cmd" --help',
+            "",
+            "Bundled Python and Tcl/Tk notices: LICENSES\\PYTHON-LICENSE.txt",
+            "and vendored\\THIRD_PARTY_NOTICES.md.",
+            "",
+        ]
+        return "\r\n".join(lines).encode("utf-8")
+
     lines = [
-        f"Dirt Town Native Mod Loader v{VERSION} (Windows x64 Portable)",
+        f"Dirt Town Native Mod Loader v{version} (Windows x64 Portable)",
         "=========================================================",
         "",
         "No Python installation required. Never modifies dirttown.exe on disk.",
@@ -167,9 +212,32 @@ def portable_readme() -> bytes:
     return "\r\n".join(lines).encode("utf-8")
 
 
-def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path) -> Path:
+def _validate_bundle_member(name: str, head: bytes) -> None:
+    rel = PurePosixPath(name)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise ValueError(f"Unsafe archive member path: {name}")
+    if rel.name.lower() in FORBIDDEN_BUNDLE_BASENAMES:
+        raise ValueError(f"Forbidden vendor or stock binary in bundle: {name}")
+    for magic in NESTED_ARCHIVE_MAGICS:
+        if head.startswith(magic):
+            raise ValueError(f"Nested archive leaked into portable bundle: {name}")
+
+
+def build_portable_zip(
+    tarball: Path,
+    host_dll: Path,
+    lock: dict,
+    out_dir: Path,
+    *,
+    extra_entries: dict[str, tuple[bytes, int]] | None = None,
+    extra_file_entries: dict[str, tuple[Path, int]] | None = None,
+    dest_name: str | None = None,
+    readme_bytes: bytes | None = None,
+    version: str = VERSION,
+) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
+    file_entries: dict[str, tuple[Path, int]] = {}
     python_license: bytes | None = None
 
     with tarfile.open(tarball, "r:gz") as tf:
@@ -183,9 +251,7 @@ def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path)
             if extracted is None:
                 continue
             data = extracted.read()
-            for magic in NESTED_ARCHIVE_MAGICS:
-                if data.startswith(magic):
-                    raise ValueError(f"Nested archive leaked into portable bundle: {name}")
+            _validate_bundle_member(name, data[:8])
             entries[name] = (data, 0o644)
             if name == "python/LICENSE.txt":
                 python_license = data
@@ -207,23 +273,54 @@ def build_portable_zip(tarball: Path, host_dll: Path, lock: dict, out_dir: Path)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries["sdk/dt_mod_api.h"] = ((ROOT / "sdk/dt_mod_api.h").read_bytes(), 0o644)
     entries["Start Loader.cmd"] = (portable_cmd_launcher(), 0o644)
-    entries["README.txt"] = (portable_readme(), 0o644)
+    entries["README.txt"] = (readme_bytes if readme_bytes is not None else portable_readme(version), 0o644)
     entries["PROVENANCE.md"] = ((ROOT / "PROVENANCE.md").read_bytes(), 0o644)
     entries["vendored/THIRD_PARTY_NOTICES.md"] = ((ROOT / "vendored/THIRD_PARTY_NOTICES.md").read_bytes(), 0o644)
     entries["LICENSES/PYTHON-LICENSE.txt"] = (python_license, 0o644)
     entries["LICENSES/windows-runtime.lock.json"] = (LOCK_PATH.read_bytes(), 0o644)
 
-    sums = "".join(f"{sha256_bytes(data)}  {name}\n" for name, (data, _) in sorted(entries.items())).encode("utf-8")
+    for name, (data, mode) in (extra_entries or {}).items():
+        _validate_bundle_member(name, data[:8])
+        if name in entries or name in file_entries:
+            raise ValueError(f"Duplicate bundle member: {name}")
+        entries[name] = (data, mode)
+    for name, (fpath, mode) in (extra_file_entries or {}).items():
+        with fpath.open("rb") as fh:
+            head = fh.read(8)
+        _validate_bundle_member(name, head)
+        if name in entries or name in file_entries:
+            raise ValueError(f"Duplicate bundle member: {name}")
+        file_entries[name] = (fpath, mode)
+
+    digests: dict[str, str] = {name: sha256_bytes(data) for name, (data, _) in entries.items()}
+    for name, (fpath, _) in file_entries.items():
+        digests[name] = sha256_file(fpath)
+    sums = "".join(f"{digests[name]}  {name}\n" for name in sorted(digests)).encode("utf-8")
     entries["SHA256SUMS"] = (sums, 0o644)
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"dirt-town-native-mod-loader-{VERSION}-b{BUILD_ID}-windows-x64.zip"
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for name, (data, mode) in sorted(entries.items()):
-            info = zipfile.ZipInfo(name, date_time=(2026, 12, 6, 0, 0, 0))
-            info.create_system = 3
-            info.external_attr = (stat.S_IFREG | mode) << 16
-            zf.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    dest = out_dir / (dest_name or f"dirt-town-native-mod-loader-{version}-b{BUILD_ID}-windows-x64.zip")
+    all_names = sorted(set(entries) | set(file_entries))
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for name in all_names:
+            if name in entries:
+                data, mode = entries[name]
+                info = zipfile.ZipInfo(name, date_time=(2026, 12, 7, 0, 0, 0))
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                zf.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            else:
+                fpath, mode = file_entries[name]
+                info = zipfile.ZipInfo(name, date_time=(2026, 12, 7, 0, 0, 0))
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with zf.open(info, "w") as out_stream, fpath.open("rb") as in_stream:
+                    while True:
+                        chunk = in_stream.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        out_stream.write(chunk)
     return dest
 
 

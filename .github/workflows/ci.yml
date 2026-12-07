@@ -20,10 +20,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang lld llvm
       - name: Run unit tests, freestanding host & all Win64 plugin builds, and hygiene audit
         run: python3 -m unittest discover -s tests -v
-      - name: Build runtime plugin host (version.dll) and non-DXC plugin release ZIPs
+      - name: Build runtime plugin host (version.dll), non-DXC plugin ZIPs, and sample bundle
         run: |
           python3 host/build.py --out dist/version.dll
-          python3 scripts/build_release.py --host-dll dist/version.dll --only ingame-control --only outlines --only resolution-picker --only tow-optimization --out dist-zips
+          python3 scripts/build_release.py --host-dll dist/version.dll --only core-optimizations --only multiplayer-optimizations --only ingame-control --only outlines --only resolution-picker --only tow-optimization --bundle --out dist-zips
       - name: Upload built version.dll for Windows packaging
         uses: actions/upload-artifact@v4
         with:

@@ -12,7 +12,8 @@ from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import stat
 import sys
 import tempfile
@@ -20,12 +21,40 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
+from core import load_mod_manifest, read_checksums  # noqa: E402
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.4.0"
+VERSION = "0.4.2"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
+
+KNOWN_ZIP_STEMS: dict[str, str] = {
+    "dlss": "dirt-town-dlss-dlaa",
+}
+KNOWN_SHADER_SUBDIRS: dict[str, str] = {
+    "surface-shaders": "shaders-v2",
+    "textures-atlas": "textures-v2",
+    "materials-combined": "combined-v2",
+}
+NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
+FORBIDDEN_BUNDLE_BASENAMES = frozenset({
+    "dirttown.exe",
+    "nvngx_dlss.dll",
+    "_nvngx.dll",
+    "nvngx.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+})
+BUNDLE_SKIP_TOP_LEVEL = frozenset({
+    "SHA256SUMS",
+    "PROVENANCE.md",
+    "vendored",
+    "src",
+    "sdk",
+    "build.py",
+    "install.py",
+})
 
 
 @dataclass(frozen=True)
@@ -33,20 +62,6 @@ class PluginReleaseSpec:
     slug: str
     zip_stem: str
     needs_dxc: bool = False
-
-
-PLUGINS: tuple[PluginReleaseSpec, ...] = (
-    PluginReleaseSpec("core-optimizations", "dirt-town-core-optimizations", needs_dxc=False),
-    PluginReleaseSpec("dlss", "dirt-town-dlss-dlaa", needs_dxc=True),
-    PluginReleaseSpec("fsr", "dirt-town-fsr", needs_dxc=True),
-    PluginReleaseSpec("ingame-control", "dirt-town-ingame-control"),
-    PluginReleaseSpec("material-runtime", "dirt-town-material-runtime", needs_dxc=False),
-    PluginReleaseSpec("outlines", "dirt-town-outlines", needs_dxc=False),
-    PluginReleaseSpec("qh400-helicopter", "dirt-town-qh400-helicopter", needs_dxc=True),
-    PluginReleaseSpec("resolution-picker", "dirt-town-resolution-picker", needs_dxc=False),
-    PluginReleaseSpec("multiplayer-optimizations", "dirt-town-multiplayer-optimizations", needs_dxc=False),
-    PluginReleaseSpec("tow-optimization", "dirt-town-tow-optimization", needs_dxc=False),
-)
 
 
 @dataclass(frozen=True)
@@ -57,11 +72,53 @@ class ShaderPackReleaseSpec:
     has_atlas: bool
 
 
-SHADER_PACKS: tuple[ShaderPackReleaseSpec, ...] = (
-    ShaderPackReleaseSpec("surface-shaders", "dirt-town-surface-shaders", "shaders-v2", has_atlas=False),
-    ShaderPackReleaseSpec("textures-atlas", "dirt-town-textures-atlas", "textures-v2", has_atlas=True),
-    ShaderPackReleaseSpec("materials-combined", "dirt-town-materials-combined", "combined-v2", has_atlas=True),
-)
+def _plugin_needs_dxc(mod_dir: Path) -> bool:
+    build_py = mod_dir / "build.py"
+    if not build_py.is_file():
+        return False
+    text = build_py.read_text(encoding="utf-8")
+    return any(
+        token in text
+        for token in ("compile_motion_shaders", "compile_qh400_shaders", "build_dlss_dll", "build_fsr_dll", "build_qh400_dll")
+    )
+
+
+def discover_release_specs(root: Path = ROOT) -> tuple[tuple[PluginReleaseSpec, ...], tuple[ShaderPackReleaseSpec, ...]]:
+    """Auto-discover every plugin and shader pack under mods/*/mod.json so new mods are packaged automatically."""
+    plugins: list[PluginReleaseSpec] = []
+    shader_packs: list[ShaderPackReleaseSpec] = []
+    mods_root = root / "mods"
+    if not mods_root.is_dir():
+        return (), ()
+    for child in sorted(mods_root.iterdir()):
+        manifest_path = child / "mod.json"
+        if not child.is_dir() or child.is_symlink() or not manifest_path.is_file():
+            continue
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        slug = child.name
+        zip_stem = KNOWN_ZIP_STEMS.get(slug, f"dirt-town-{slug}")
+        if raw.get("shader_pack") is not None:
+            sp = raw["shader_pack"]
+            shader_packs.append(
+                ShaderPackReleaseSpec(
+                    slug=slug,
+                    zip_stem=zip_stem,
+                    source_subdir=KNOWN_SHADER_SUBDIRS.get(slug, slug),
+                    has_atlas=bool(sp.get("atlas")),
+                )
+            )
+        else:
+            plugins.append(
+                PluginReleaseSpec(
+                    slug=slug,
+                    zip_stem=zip_stem,
+                    needs_dxc=_plugin_needs_dxc(child),
+                )
+            )
+    return tuple(plugins), tuple(shader_packs)
+
+
+PLUGINS, SHADER_PACKS = discover_release_specs(ROOT)
 
 
 def _load_module(name: str, path: Path):
@@ -137,7 +194,7 @@ def read_entry(path: Path) -> tuple[bytes, int]:
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
-def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
+def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
@@ -174,17 +231,23 @@ def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
     for doc in ("README.md", "PROVENANCE.md", "vendored/THIRD_PARTY_NOTICES.md"):
         entries[doc] = read_entry(ROOT / doc)
 
-    dest = out_dir / f"dirt-town-native-mod-loader-{VERSION}-b{BUILD_ID}.zip"
+    dest = out_dir / f"dirt-town-native-mod-loader-{version}-b{BUILD_ID}.zip"
     write_zip(dest, entries)
     return dest
 
 
-def build_runtime_only_zip(out_dir: Path, host_dll: Path, source_revision: str | None = None) -> Path:
+def build_runtime_only_zip(
+    out_dir: Path,
+    host_dll: Path,
+    source_revision: str | None = None,
+    *,
+    version: str = VERSION,
+) -> Path:
     """Build the minimal 3-file Runtime Only ZIP (runtime/version.dll, README.md, SHA256SUMS)."""
     verify_win64_dll(host_dll)
     rev = source_revision or "main"
     readme = (
-        f"# Dirt Town Native Mod Runtime {VERSION}\n\n"
+        f"# Dirt Town Native Mod Runtime {version}\n\n"
         f"Runtime Only for Steam build {BUILD_ID} (with backwards compatibility for build 27140130). "
         "This is the host required by In-game Mod Control and other compatible Dirt Town plugins. "
         "It hooks the game in memory to load plugins, checks the stock game build, and leaves the game executable unchanged on disk. "
@@ -206,7 +269,7 @@ def build_runtime_only_zip(out_dir: Path, host_dll: Path, source_revision: str |
         "runtime/version.dll": (host_dll.read_bytes(), 0o644),
         "README.md": (readme, 0o644),
     }
-    dest = out_dir / f"dirt-town-native-mod-loader-runtime-{VERSION}-b{BUILD_ID}.zip"
+    dest = out_dir / f"dirt-town-native-mod-loader-runtime-{version}-b{BUILD_ID}.zip"
     write_zip(dest, entries)
     return dest
 
@@ -347,35 +410,203 @@ def build_shader_pack_zip(
     return dest
 
 
+def copy_verified_prebuilt_shader_pack(spec: ShaderPackReleaseSpec, prebuilt_dir: Path, out_dir: Path) -> Path:
+    """Verify SHA256SUMS and manifest of a prebuilt shader-pack ZIP and copy it into out_dir."""
+    manifest = json.loads((ROOT / "mods" / spec.slug / "mod.json").read_text(encoding="utf-8"))
+    expected_name = f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
+    src_zip = prebuilt_dir / expected_name
+    if not src_zip.is_file():
+        raise FileNotFoundError(f"Prebuilt shader-pack ZIP not found: {src_zip}")
+    with zipfile.ZipFile(src_zip, "r") as zf:
+        if "SHA256SUMS" not in zf.namelist() or "mod.json" not in zf.namelist():
+            raise ValueError(f"Prebuilt shader-pack ZIP missing SHA256SUMS or mod.json: {src_zip}")
+        pkg_manifest = json.loads(zf.read("mod.json").decode("utf-8"))
+        if pkg_manifest.get("id") != spec.slug or pkg_manifest.get("version") != manifest["version"]:
+            raise ValueError(f"Prebuilt shader-pack ZIP manifest mismatch in {src_zip}")
+        sums: dict[str, str] = {}
+        for line in zf.read("SHA256SUMS").decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            digest, rel = line.split("  ", 1)
+            sums[rel] = digest
+        for rel, expected in sums.items():
+            h = hashlib.sha256()
+            with zf.open(rel, "r") as stream:
+                while True:
+                    chunk = stream.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            if h.hexdigest() != expected:
+                raise ValueError(f"Prebuilt shader-pack checksum mismatch for {rel} in {src_zip}")
+    dest = out_dir / expected_name
+    if src_zip.resolve() != dest.resolve():
+        shutil.copy2(src_zip, dest)
+    print(f"Verified prebuilt {spec.slug:22s} -> {dest.name} ({dest.stat().st_size} B)")
+    return dest
+
+
+def stage_mod_zips_for_bundle(
+    mod_zips: list[Path],
+    stage_root: Path,
+) -> tuple[dict[str, tuple[bytes, int]], dict[str, tuple[Path, int]], list[tuple[str, str]]]:
+    """Validate and unpack standalone mod ZIPs into clean mods/<id>/ bundle entries."""
+    mem_entries: dict[str, tuple[bytes, int]] = {}
+    file_entries: dict[str, tuple[Path, int]] = {}
+    bundled_mods: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+
+    for zip_path in mod_zips:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = [info.filename for info in zf.infolist() if not info.is_dir()]
+            if "mod.json" not in names:
+                raise ValueError(f"Mod ZIP missing mod.json: {zip_path}")
+            raw_manifest = json.loads(zf.read("mod.json").decode("utf-8"))
+            mod_id = str(raw_manifest["id"])
+            mod_name = str(raw_manifest.get("name", mod_id))
+            if mod_id in seen_ids:
+                raise ValueError(f"Duplicate mod id in bundle: {mod_id}")
+            seen_ids.add(mod_id)
+
+            mod_stage = stage_root / mod_id
+            mod_stage.mkdir(parents=True, exist_ok=True)
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = PurePosixPath(info.filename)
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                    raise ValueError(f"Unsafe member path {info.filename!r} in {zip_path}")
+                if rel.name.lower() in FORBIDDEN_BUNDLE_BASENAMES:
+                    raise ValueError(f"Forbidden vendor or stock binary in {zip_path}: {info.filename}")
+                out_path = mod_stage / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, out_path.open("wb") as dst:
+                    first = src.read(8)
+                    if any(first.startswith(magic) for magic in NESTED_ARCHIVE_MAGICS):
+                        raise ValueError(f"Nested archive rejected in bundle: {zip_path}:{info.filename}")
+                    dst.write(first)
+                    shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+
+            if (mod_stage / "SHA256SUMS").is_file():
+                sums = read_checksums(mod_stage / "SHA256SUMS")
+                for rel_name, expected in sums.items():
+                    target = mod_stage / rel_name
+                    if not target.is_file() or sha256_file_stream(target) != expected:
+                        raise ValueError(f"Checksum mismatch for {rel_name} in {zip_path}")
+
+            # Validate manifest, Win64 DLL / assets / shader pack structure via the real loader.
+            load_mod_manifest(mod_stage)
+
+            for path in sorted(mod_stage.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = PurePosixPath(path.relative_to(mod_stage).as_posix())
+                if rel.parts[0] in BUNDLE_SKIP_TOP_LEVEL:
+                    continue
+                bundle_name = f"mods/{mod_id}/{rel.as_posix()}"
+                mode = 0o644
+                if path.stat().st_size > 4 * 1024 * 1024:
+                    file_entries[bundle_name] = (path, mode)
+                else:
+                    mem_entries[bundle_name] = (path.read_bytes(), mode)
+
+            bundled_mods.append((mod_id, mod_name))
+
+    bundled_mods.sort(key=lambda item: (item[1].lower(), item[0]))
+    return mem_entries, file_entries, bundled_mods
+
+
+def build_all_mods_bundle_zip(
+    out_dir: Path,
+    host_dll: Path,
+    mod_zips: list[Path],
+    work_dir: Path,
+    *,
+    version: str = VERSION,
+) -> tuple[Path, dict[str, tuple[bytes, int]], dict[str, tuple[Path, int]], list[tuple[str, str]]]:
+    """Build cross-platform all-in-one loader + all-mods ZIP (mods pre-staged in mods/<id>/)."""
+    verify_win64_dll(host_dll)
+    mod_mem, mod_files, bundled_mods = stage_mod_zips_for_bundle(mod_zips, work_dir / "bundle_stage")
+
+    entries: dict[str, tuple[bytes, int]] = {}
+    loader_dir = ROOT / "loader"
+    for name in (
+        "main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
+    ):
+        entries[f"loader/{name}"] = read_entry(loader_dir / name)
+    entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
+    entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
+
+    sh_data = b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
+    cmd_data = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        'cd /d "%~dp0"\r\n'
+        "where py >nul 2>nul\r\n"
+        "if %errorlevel%==0 (\r\n"
+        "    py -3 loader\\main.py %*\r\n"
+        "    exit /b %errorlevel%\r\n"
+        ")\r\n"
+        "where python >nul 2>nul\r\n"
+        "if %errorlevel%==0 (\r\n"
+        "    python loader\\main.py %*\r\n"
+        "    exit /b %errorlevel%\r\n"
+        ")\r\n"
+        "echo Dirt Town Native Mod Loader requires Python 3.10 or later.\r\n"
+        "echo Or download the Windows Portable All-in-One Bundle ZIP which needs no Python installation.\r\n"
+        "pause\r\n"
+        "exit /b 1\r\n"
+    ).encode("utf-8")
+    entries["Start Loader.sh"] = (sh_data, 0o755)
+    entries["Start Loader.cmd"] = (cmd_data, 0o644)
+    for doc in ("README.md", "PROVENANCE.md", "vendored/THIRD_PARTY_NOTICES.md"):
+        entries[doc] = read_entry(ROOT / doc)
+    entries.update(mod_mem)
+
+    dest = out_dir / f"dirt-town-all-mods-bundle-{version}-b{BUILD_ID}.zip"
+    write_zip_with_files(dest, entries, mod_files)
+    print(f"Built {dest.name} ({dest.stat().st_size} B, {len(bundled_mods)} bundled mods)")
+    return dest, mod_mem, mod_files, bundled_mods
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary (required for DLSS/FSR plugins)")
+    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary (required for DLSS/FSR/QH-400 plugins)")
     parser.add_argument("--shader-dir", type=Path, help="Directory containing precompiled motion DXIL shaders")
     parser.add_argument("--stock-shaders", type=Path, help="Local stock Dirt Town shaders/ dir (for shader-pack deltas)")
     parser.add_argument("--materials-build", type=Path, help="Built shader/atlas packs dir containing shaders-v2, textures-v2, combined-v2")
+    parser.add_argument("--prebuilt-shader-packs", type=Path, help="Directory of already-built verified dual-build shader-pack ZIPs")
     parser.add_argument(
         "--legacy-materials", nargs=3, action="append", metavar=("BUILD_ID", "STOCK_SHADERS", "MATERIALS_BUILD"),
         help="Optional legacy build stock shaders + materials build for backwards-compatible .dxilpatch deltas",
     )
     parser.add_argument("--source-revision", help="Optional git commit hash linked in Runtime Only README.md")
+    parser.add_argument("--release-version", default=VERSION, help=f"Release version label (default {VERSION})")
     parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
     parser.add_argument("--only", action="append", help="Optional plugin or shader-pack slug filter (repeatable)")
+    parser.add_argument("--bundle", action="store_true", help="Also build optional all-in-one loader + all-mods bundle ZIP(s)")
+    parser.add_argument("--windows-runtime-input", type=Path, help="Pinned Windows CPython tarball for Windows portable loader/bundle ZIPs")
+    parser.add_argument("--windows-runtime-cache", type=Path, help="Cache dir for pinned Windows CPython tarball")
+    parser.add_argument("--fetch-windows-runtime", action="store_true", help="Download pinned Windows CPython tarball if missing from cache")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for release ZIPs and SHA256SUMS")
     args = parser.parse_args()
 
+    plugins, shader_packs = discover_release_specs(ROOT)
     only_set = set(args.only) if args.only else None
-    selected = PLUGINS if not only_set else tuple(p for p in PLUGINS if p.slug in only_set)
+    selected = plugins if not only_set else tuple(p for p in plugins if p.slug in only_set)
     selected_packs: tuple[ShaderPackReleaseSpec, ...] = ()
-    if args.materials_build or (only_set and any(sp.slug in only_set for sp in SHADER_PACKS)):
-        if not args.stock_shaders or not args.materials_build:
-            parser.error("Provide both --stock-shaders and --materials-build to package shader packs")
-        selected_packs = SHADER_PACKS if not only_set else tuple(sp for sp in SHADER_PACKS if sp.slug in only_set)
+    if args.materials_build or args.prebuilt_shader_packs or (only_set and any(sp.slug in only_set for sp in shader_packs)):
+        if not args.prebuilt_shader_packs and (not args.stock_shaders or not args.materials_build):
+            parser.error("Provide --prebuilt-shader-packs or both --stock-shaders and --materials-build for shader packs")
+        selected_packs = shader_packs if not only_set else tuple(sp for sp in shader_packs if sp.slug in only_set)
 
     if any(p.needs_dxc for p in selected) and not args.dxc and not args.shader_dir:
-        parser.error("Provide --dxc or --shader-dir when building DLSS/FSR plugins")
+        parser.error("Provide --dxc or --shader-dir when building DLSS/FSR/QH-400 plugins")
 
     out_dir = args.out.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    rel_ver = args.release_version
 
     with tempfile.TemporaryDirectory(prefix="dt-release-") as td:
         work = Path(td)
@@ -386,9 +617,9 @@ def main() -> int:
             host_dll = host_builder.build_host_dll(work / "version.dll")
         print(f"Built {'version.dll':22s}: {host_dll.stat().st_size:6d} B")
 
-        loader_zip = build_loader_zip(out_dir, host_dll)
+        loader_zip = build_loader_zip(out_dir, host_dll, version=rel_ver)
         print(f"Built {loader_zip.name} ({loader_zip.stat().st_size} B)")
-        runtime_zip = build_runtime_only_zip(out_dir, host_dll, source_revision=args.source_revision)
+        runtime_zip = build_runtime_only_zip(out_dir, host_dll, source_revision=args.source_revision, version=rel_ver)
         print(f"Built {runtime_zip.name} ({runtime_zip.stat().st_size} B)")
 
         needs_motion_shaders = any(p.slug in {"dlss", "fsr"} for p in selected)
@@ -414,22 +645,63 @@ def main() -> int:
                     "skin_vs": sd / "skin-motion.dxil",
                 }
 
+        built_mod_zips: list[Path] = []
         for spec in selected:
-            build_plugin_zip(spec, out_dir, work, shaders, dxc_resolved)
+            built_mod_zips.append(build_plugin_zip(spec, out_dir, work, shaders, dxc_resolved))
 
         legacy_builds = [
             (bid, Path(stock_dir).expanduser().resolve(), Path(mat_dir).expanduser().resolve())
             for bid, stock_dir, mat_dir in (args.legacy_materials or [])
         ]
         for sp_spec in selected_packs:
-            build_shader_pack_zip(
-                sp_spec,
-                args.stock_shaders.expanduser().resolve(),
-                args.materials_build.expanduser().resolve(),
-                out_dir,
-                work,
-                legacy_builds=legacy_builds,
+            if args.prebuilt_shader_packs:
+                built_mod_zips.append(
+                    copy_verified_prebuilt_shader_pack(sp_spec, args.prebuilt_shader_packs.expanduser().resolve(), out_dir)
+                )
+            else:
+                built_mod_zips.append(
+                    build_shader_pack_zip(
+                        sp_spec,
+                        args.stock_shaders.expanduser().resolve(),
+                        args.materials_build.expanduser().resolve(),
+                        out_dir,
+                        work,
+                        legacy_builds=legacy_builds,
+                    )
+                )
+
+        win_tarball: Path | None = None
+        win_portable_mod = None
+        win_lock = None
+        if args.windows_runtime_input or args.windows_runtime_cache:
+            import build_windows_portable as win_portable_mod  # noqa: E402
+            win_lock = win_portable_mod.load_lock()
+            win_tarball = win_portable_mod.ensure_input_tarball(
+                win_lock,
+                args.windows_runtime_input,
+                args.windows_runtime_cache,
+                args.fetch_windows_runtime,
             )
+            win_loader = win_portable_mod.build_portable_zip(win_tarball, host_dll, win_lock, out_dir, version=rel_ver)
+            print(f"Built {win_loader.name} ({win_loader.stat().st_size} B)")
+
+        if args.bundle:
+            _, mod_mem, mod_files, bundled_mods = build_all_mods_bundle_zip(
+                out_dir, host_dll, built_mod_zips, work, version=rel_ver
+            )
+            if win_tarball is not None and win_portable_mod is not None and win_lock is not None:
+                win_bundle = win_portable_mod.build_portable_zip(
+                    win_tarball,
+                    host_dll,
+                    win_lock,
+                    out_dir,
+                    extra_entries=mod_mem,
+                    extra_file_entries=mod_files,
+                    dest_name=f"dirt-town-all-mods-bundle-{rel_ver}-b{BUILD_ID}-windows-x64.zip",
+                    readme_bytes=win_portable_mod.portable_readme(rel_ver, bundled_mods=bundled_mods),
+                    version=rel_ver,
+                )
+                print(f"Built {win_bundle.name} ({win_bundle.stat().st_size} B, {len(bundled_mods)} bundled mods)")
 
     sums_lines = []
     for artifact in sorted(out_dir.glob("*.zip")):

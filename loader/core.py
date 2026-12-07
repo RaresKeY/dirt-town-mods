@@ -554,6 +554,30 @@ def discover_mods(kit_dir: Path, data_dir: Path) -> list[ModPackage]:
     return sorted(found.values(), key=lambda m: (-m.default_priority, m.name.lower(), m.id))
 
 
+def default_enabled_for_mod(
+    mod: ModPackage,
+    kit_dir: Path,
+    enabled_so_far: list[ModPackage] | None = None,
+) -> bool:
+    """Choose a safe initial enabled state for newly discovered mods.
+
+    Bundled all-in-one kit mods that declare mutual conflicts (e.g. DLSS vs FSR)
+    or require a user-supplied vendor DLL start unchecked so players explicitly
+    pick one and Apply works out of the box without missing vendor DLLs.
+    """
+    if mod.id == INGAME_CONTROL_ID:
+        return False
+    if enabled_so_far and any(mod.id in other.conflicts or other.id in mod.conflicts for other in enabled_so_far):
+        return False
+    try:
+        bundled_in_kit = mod.root_dir.resolve().is_relative_to((kit_dir / "mods").resolve())
+    except OSError:
+        bundled_in_kit = False
+    if bundled_in_kit and (mod.conflicts or mod.providers):
+        return False
+    return True
+
+
 def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
     """Safely validate and import a standalone Dirt Town plugin ZIP into data_dir/mods/<id>."""
     zip_path = zip_path.expanduser().resolve()
