@@ -3,7 +3,7 @@
   "id": "qh400-helicopter",
   "name": "Dirt Town Quartz QH-400 Utility Helicopter",
   "version": "0.2.0",
-  "summary": "Flyable Dirt Town utility helicopter with 6-DOF rotor aerodynamics, Dirt Town-inspired Dual-Hand/Farm-Sim Mouse/Classic WASD/Gamepad controls, 39 articulated parts (live 3D cockpit gauges & contact shadow), Dirt Town 3-band vehicle shading, minimal paper HUD, and 48 kHz audio.",
+  "summary": "Flyable Quartz QH-400 twin-turbine utility helicopter with 6-DOF rotor aerodynamics, Dirt Town-inspired Dual-Hand/Farm-Sim Mouse/Classic WASD/Gamepad controls, 39 articulated CAD/PBR parts (live 3D cockpit gauges & contact shadow), Dirt Town 3-band vehicle shading, vanilla paper HUD, and 48 kHz audio.",
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
