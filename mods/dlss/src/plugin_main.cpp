@@ -52,6 +52,9 @@ __declspec(dllimport) void __stdcall OutputDebugStringA(const char*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceCounter(int64_t*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceFrequency(int64_t*);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
+__declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableW(const char16_t*, char16_t*, uint32_t);
+
+static void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
 
 void* dt_load_library(const char16_t* name, void* file, uint32_t flags) {
     return LoadLibraryExW(name, file, flags);
@@ -68,6 +71,12 @@ uint32_t dt_module_filename(void* mod, char16_t* buf, uint32_t cap) {
 void dt_debug_string(const char* text) {
     OutputDebugStringA(text);
 }
+void dt_dlss_log(uint32_t level, const char* text) {
+    if (g_host_log)
+        g_host_log(level, "dlss", text);
+    else if (text)
+        OutputDebugStringA(text);
+}
 int32_t dt_performance_counter(int64_t* out) {
     return QueryPerformanceCounter(out);
 }
@@ -76,6 +85,9 @@ int32_t dt_performance_frequency(int64_t* out) {
 }
 uint32_t dt_get_env(const char* name, char* buf, uint32_t cap) {
     return GetEnvironmentVariableA(name, buf, cap);
+}
+uint32_t dt_get_env_w(const char16_t* name, char16_t* buf, uint32_t cap) {
+    return GetEnvironmentVariableW(name, buf, cap);
 }
 
 /* Zero-initialized .bss state blocks owned directly by dlss.dll (zero disk footprint). */
@@ -320,6 +332,7 @@ bool str_eq(const char* a, const char* b) {
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
+    g_host_log = api->log;
 
     const TemporalBuildTable* tbl = nullptr;
     if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {

@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.4.0`
+- **Version**: `0.4.1`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (backwards-compatible with Build `27140130`).
 - **Owning sources**: [mods/dlss/mod.json](../mods/dlss/mod.json), [mods/dlss/build.py](../mods/dlss/build.py), [mods/dlss/install.py](../mods/dlss/install.py), `mods/dlss/src/*`.
 - **Strict isolation**: Contains **only** NVIDIA DLSS/DLAA, motion-vector generation/replay, jitter alignment, swapchain latency fix, and persistent Graphics upscaler controls. Excludes AMD FSR, outline toggle, resolution picker, tow optimization, materials, and unrelated mod features.
@@ -18,7 +18,7 @@
    - Installs chainable hooks (`api->hook_call`, `api->hook_sdl_thunk`) and mid-function capture hooks (`api->hook_jump`) using ASLR-safe RVAs.
    - Applies phase-matched Halton sub-pixel jitter to main camera projection and aligns opaque rigid/skinned mesh draws (`rva 0xC2A7C4` on `27184849`, `0xBE3EA4` on `27140130`) to the same jittered view, adapting automatically to `Renderer +0x48` tail offsets and build-specific trampoline registers.
    - Dispatches `camera-motion` compute pass, then replays dynamic rigid and skinned avatar draws into the RG32 motion buffer.
-   - Loads `nvngx_dlss.dll` dynamically via NVIDIA driver NGX exports (`_nvngx.dll` / `nvngx.dll` restricted to System32, feature DLL discovered beside `dirttown.exe`) and evaluates DLSS/DLAA before HUD blit.
+   - Loads `_nvngx.dll` / `nvngx.dll` dynamically from Windows DCH/legacy NGXCore registry paths (`HKLM\System\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore\NGXPath`, `...\nvlddmkm\NGXCore\NGXPath`, `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore\FullPath`) via dynamically loaded `advapi32.dll`, falling back to per-adapter WDDM D3DKMT DriverStore queries (`gdi32.dll`: `KMTQAITYPE_QUERYREGISTRY` / `KMTQAITYPE_UMDRIVERNAME`), `System32` (Proton/Wine), and the game directory — while keeping `dlss.dll`'s static import table strictly `kernel32.dll`-only. Feature DLL `nvngx_dlss.dll` is discovered beside `dirttown.exe`, NGX init falls back to `%TEMP%` if the game directory is not writable, and NGX probe/feature diagnostics are written to `dt_mod_loader.log`.
    - Switches swapchain presentation to triple-buffered `MAILBOX` (3 frames in flight) to avoid DXGI latency stalls (overrideable via `DT_SWAPCHAIN_MODE`).
 3. **Composable Settings & Controls**:
    - Registers **Upscaler** (`On`/`Off`) and **Preset** (`DLAA 100%`, `Ultra Quality 75%`, `Quality 66.7%`, `Balanced 58%`, `Performance 50%`, `Ultra Performance 33.3%`) under **Settings → Graphics** via `api->register_graphics_row()`, composing cleanly with any other mod that adds Graphics rows.

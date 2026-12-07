@@ -1,5 +1,6 @@
 #include "ngx-present.h"
 #include "d3d12-device.h"
+#include "dt_mod_api.h"
 
 namespace {
 
@@ -30,6 +31,23 @@ constexpr uint32_t ngx_success = 1;
 extern "C" {
 extern DT_HIDDEN NgxSession dt_ngx_session;
 GAME_ABI void dt_probe_ngx(void*, void*, void*, void*, void*, const float*);
+GAME_ABI void dt_dlss_log(uint32_t level, const char* text);
+}
+
+static void log_ngx_rc(const char* prefix, uint32_t rc) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    char buf[96];
+    size_t n = 0;
+    while (prefix[n] && n + 14 < sizeof(buf)) {
+        buf[n] = prefix[n];
+        ++n;
+    }
+    buf[n++] = '0';
+    buf[n++] = 'x';
+    for (int i = 0; i < 8; ++i)
+        buf[n++] = hex[(rc >> (28 - 4 * i)) & 0xFu];
+    buf[n] = '\0';
+    dt_dlss_log(DT_LOG_ERROR, buf);
 }
 
 bool take_ngx_session(void* native_device, void* module, void* params,
@@ -107,7 +125,11 @@ bool create(void* native) {
     set_uint(sdk.params, "DLSS.Hint.Render.Preset.UltraQuality", preset);
     constexpr uint32_t super_resolution = 1;
     present.latest_create = sdk.create(native, super_resolution, sdk.params, &sdk.feature);
-    return present.latest_create == ngx_success && sdk.feature;
+    if (present.latest_create != ngx_success || !sdk.feature) {
+        log_ngx_rc("NVSDK_NGX_D3D12_CreateFeature failed: ", present.latest_create);
+        return false;
+    }
+    return true;
 }
 
 bool evaluate(const TemporalInputs& input, bool reset) {
@@ -137,7 +159,11 @@ bool evaluate(const TemporalInputs& input, bool reset) {
     temporal_output_state(input.native_command, d3d12_sampled, d3d12_uav);
     present.latest_evaluate = sdk.evaluate(input.native_command, sdk.feature, sdk.params, nullptr);
     temporal_output_state(input.native_command, d3d12_uav, d3d12_sampled);
-    return present.latest_evaluate == ngx_success;
+    if (present.latest_evaluate != ngx_success) {
+        log_ngx_rc("NVSDK_NGX_D3D12_EvaluateFeature failed: ", present.latest_evaluate);
+        return false;
+    }
+    return true;
 }
 
 void destroy() {

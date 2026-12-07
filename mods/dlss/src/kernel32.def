@@ -3,6 +3,7 @@ EXPORTS
     DisableThreadLibraryCalls
     FreeLibrary
     GetEnvironmentVariableA
+    GetEnvironmentVariableW
     GetModuleFileNameW
     GetProcAddress
     LoadLibraryExW
