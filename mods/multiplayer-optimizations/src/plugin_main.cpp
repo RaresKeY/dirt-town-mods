@@ -165,10 +165,15 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (rc != DT_MOD_OK)
         return rc;
 
+    rc = dt_mp_opt::init_mp_chain_net_opt(api);
+    if (rc != DT_MOD_OK)
+        return rc;
+
     dt_mp_opt::mp_log(
         "active (16-player co-op + 0xF1 P2P16 + 0xF2 BedSeq16, "
         "terrain dirty cap 256 + pooled deflate + smooth diff backpressure, "
-        "stack-SoA ghosts + adaptive shedding, cached-F16 machine state, 4-16 MB/s Steam transport)."
+        "stack-SoA ghosts + adaptive shedding, cached-F16 machine state, "
+        "4-16 MB/s Steam transport, co-op tow-chain lease hysteresis)."
     );
     return DT_MOD_OK;
 }

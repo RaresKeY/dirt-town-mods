@@ -60,6 +60,7 @@ def build_plugin_dll(out_dll: Path) -> Path:
         "mp_cap_16p.cpp",
         "mp_terrain_opt.cpp",
         "mp_ghost_state_opt.cpp",
+        "mp_chain_net_opt.cpp",
     )
     objs: list[Path] = []
     for src_name in units:

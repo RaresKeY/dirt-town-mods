@@ -125,6 +125,7 @@ inline void mp_warn(const char* msg) {
 uint32_t init_mp_cap_16p(const DtHostApi* api);
 uint32_t init_mp_terrain_opt(const DtHostApi* api);
 uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c);
+uint32_t init_mp_chain_net_opt(const DtHostApi* api);
 #endif
 
 } // namespace dt_mp_opt

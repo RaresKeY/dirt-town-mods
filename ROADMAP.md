@@ -12,11 +12,11 @@
 - **More detail on machines and scenery.** Add a separate texture pack for
   materials such as painted metal, tires, and vegetation, with an in-game
   switch. Both graphics packs are planned as installs through the Mod Loader.
-- **Co-op tow-chain networking hysteresis (TODO).** Audit completed: tight 0.5 s
-  (30-tick) soft-take lease reclaim triggers machine interp resets, chain shape
-  buffer wipes, and `"first node off the fairlead"` rejections. Add lease
-  hysteresis / dwell for towed vehicles in a follow-up phase (kept separate from
-  the local tow-chain solver in `tow-optimization`).
+- **Co-op tow-chain networking hysteresis (Implemented in `multiplayer-optimizations`; live session test pending).**
+  Added dual-build (`27184849` + `27140130`) soft-take lease hysteresis (`0.5 s → 3.0 s`
+  for tow/winch-attached machines, preserving immediate host-seat priority) and bounded
+  15-tick `0x31` `line_pull` handoff carryover in `mods/multiplayer-optimizations/src/mp_chain_net_opt.{h,cpp}`
+  (strictly separate from the local tow-chain solver in `tow-optimization`).
 - **16-player co-op live multi-peer testing.** Verify live 9–16 player Steam
   co-op joins, full-session rejection, reconnect slot reuse, `0xF1` 16-bit P2P
   mesh sync, `0xF2` slot 8–15 bed deposits, and crew-wide digging with
@@ -49,10 +49,14 @@ update shifted multiple internal structs and mid-function register allocations
   SDL3 dynapi thunks/slots, ImGui/miniz helpers, and simple call-site hooks so
   UI and runtime-override plugins (`outlines`, `ingame-control`, `material-runtime`)
   can safely opt into `allow_unknown_build` across minor patches.
-- **Automated offline struct-offset & register verifier (TODO).** Turn the
-  offline PE verification pipeline into a checked-in developer tool that audits
-  every `hook_call`, `hook_jump`, `hook_sdl_thunk`, `patch_bytes`, struct field
-  offset, and trampoline register contract whenever a new `dirttown.exe` ships.
+- **Automated offline struct-offset & register verifier (Implemented: `scripts/verify_plugin_offsets.py`).**
+  Checked-in developer tool (plus CI `--self-test` in `tests/test_plugins_freestanding.py`)
+  that parses dual-build `27184849` + `27140130` C++ profile structs, audits every
+  `hook_call`, `hook_jump`, and `patch_bytes` site, checks zero overlaps/cross-plugin
+  collisions and host hook limits, and verifies critical disassembly struct-offset
+  contracts (`Pkt0C`, `Ground::terrain_revision`, `World`, `GrainSystem`, `ChainEntry`,
+  `Peer`, `Net`) against any local `dirttown.exe`. Extend to cover all 10 plugins'
+  trampoline register contracts in a future pass.
 - **Install-time DXIL IR detail re-injection (TODO).** For future updates where
   stock shader hashes change while DXIL input/output signatures stay stable
   (as occurred for 6 of 25 shaders on `27184849`), evaluate shipping clean-room

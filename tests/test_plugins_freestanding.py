@@ -203,6 +203,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ROOT / "mods/multiplayer-optimizations/tests/test_mp_cap_and_ghost.cpp",
                 ["-mf16c", "-DDT_MP_OPT_HOST_TEST"],
             ),
+            (
+                "mp_chain_net_opt",
+                ROOT / "mods/multiplayer-optimizations/src",
+                ROOT / "mods/multiplayer-optimizations/tests/test_mp_chain_net_opt.cpp",
+                ["-DDT_MP_OPT_HOST_TEST"],
+            ),
         )
         with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:
             for name, inc_dir, src, extra in suites:
@@ -217,6 +223,18 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         check=True,
                     )
                     subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
+    def test_offline_plugin_offset_verifier_self_test(self):
+        script = ROOT / "scripts" / "verify_plugin_offsets.py"
+        self.assertTrue(script.is_file())
+        proc = subprocess.run(
+            [sys.executable, str(script), "--self-test"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"verify_plugin_offsets --self-test failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("self-test build 27184849", proc.stdout)
+        self.assertIn("self-test build 27140130", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -820,6 +820,45 @@ void test_whole_block_dedup_oracle_and_bench() {
     );
 }
 
+void test_pkt0c_dual_build_wire_headers() {
+    using namespace dt_mp_opt;
+    const Pkt0CWireLayout l_new = pkt0c_wire_layout(true);
+    const Pkt0CWireLayout l_old = pkt0c_wire_layout(false);
+
+    assert(l_new.hdr_bytes == 17u && l_new.off_cells == 0x18u && l_new.off_floats == 0x30u &&
+           l_new.off_subvecs == 0x48u && l_new.off_trailing == 0x60u);
+    assert(l_old.hdr_bytes == 13u && l_old.off_cells == 0x10u && l_old.off_floats == 0x28u &&
+           l_old.off_subvecs == 0x40u && l_old.off_trailing == 0x58u);
+    assert(l_new.off_cells >= l_new.hdr_bytes && l_old.off_cells >= l_old.hdr_bytes);
+
+    uint8_t msg[0x78]{};
+    const uint32_t block_id = 0x11223344u;
+    const uint32_t field_a = 0x55667788u;
+    const uint32_t field_b = 0x99AABBCCu;
+    const uint32_t field_c = 0xDDEEFF01u;
+    std::memcpy(msg + 0x00u, &block_id, 4);
+    msg[0x04u] = 0x03u;
+    std::memcpy(msg + 0x08u, &field_a, 4);
+    std::memcpy(msg + 0x0Cu, &field_b, 4);
+    std::memcpy(msg + 0x10u, &field_c, 4);
+
+    uint8_t hdr_new[32]{};
+    const size_t n_new = write_pkt0c_wire_header(msg, l_new, hdr_new);
+    assert(n_new == 17u);
+    assert(std::memcmp(hdr_new + 0, &block_id, 4) == 0);
+    assert(hdr_new[4] == 0x03u);
+    assert(std::memcmp(hdr_new + 5, &field_a, 4) == 0);
+    assert(std::memcmp(hdr_new + 9, &field_b, 4) == 0);
+    assert(std::memcmp(hdr_new + 13, &field_c, 4) == 0);
+
+    uint8_t hdr_old[32]{};
+    const size_t n_old = write_pkt0c_wire_header(msg, l_old, hdr_old);
+    assert(n_old == 13u);
+    assert(std::memcmp(hdr_old, hdr_new, 13u) == 0);
+    assert(hdr_old[13] == 0u);
+    std::printf("[PASS] test_pkt0c_dual_build_wire_headers (27184849=17B, 27140130=13B)\n");
+}
+
 } // namespace
 
 int main() {
@@ -828,6 +867,7 @@ int main() {
     test_pkt07_oracle_and_bench();
     test_pooled_deflate_slot();
     test_whole_block_dedup_oracle_and_bench();
+    test_pkt0c_dual_build_wire_headers();
     std::printf("ALL mp_terrain_opt host tests PASSED.\n");
     return 0;
 }

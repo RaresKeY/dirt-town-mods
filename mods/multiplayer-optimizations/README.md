@@ -1,6 +1,6 @@
 # Dirt Town Multiplayer Optimizations & 16-Player Co-op (`multiplayer_optimizations.dll`)
 
-Standalone networking rework and 16-player co-op expansion plugin for Dirt Town (Steam build `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
+Standalone networking rework and 16-player co-op expansion plugin for Dirt Town (Steam builds `27184849` & `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
 
 - **Requires**: `core-optimizations` (enforced by both the loader and `version.dll`)
 - **Recommended**: `tow-optimization` (second optimization for co-op tow chains)
@@ -23,6 +23,10 @@ Standalone networking rework and 16-player co-op expansion plugin for Dirt Town 
 9. **Single-Pass Cached-F16 Machine-State Serializer (`0x05`)**: Eliminates double software f32→f16 conversion and intermediate resizes using stack staging + hardware F16C (with bit-exact software fallback; `1.77×` faster, exhaustive 65,536-value parity).
 10. **Steam Transport Scaling & 1 Hz `GetConnectionInfo` Cache**: Lifts Steam send rate `1,024 → 4,096..16,384 KB/s` + `4 MiB` send buffer, cuts redundant Steam IPC polling ~98% while caching per-peer outbound queue bytes, hoists broadcast/relay dispatch with true 16-bit P2P suppression, and pre-reserves packets `0x04`/`0x06`/`0x08`/`0x0E`/`0x30`.
 
+### Co-op Tow-Chain Networking Hysteresis (`src/mp_chain_net_opt.{h,cpp}`)
+11. **Tow-Attached Soft-Take Lease Hysteresis**: Extends host soft-take lease timeout from `0.5 s` (`30` ticks) to `3.0 s` (`180` ticks, hard-capped at `300` ticks) specifically for machines attached to an active tow/winch chain, eliminating bump/jitter ownership ping-pong (`10 → 0` handoff flips in 20 s co-op stress sims) while preserving immediate host-seat priority reclaim and stock `0.5 s` behavior on unattached props.
+12. **Bounded `0x31` `line_pull` Handoff Carryover**: Preserves exact stock 90-tick expiry when `sender_slot == cur_owner`, and allows a bounded 15-tick (`250 ms`) carryover across valid 16-player slots during ownership transitions (still gated by stock's endpoint geometry check) to prevent transient slack-snap jerks without touching local solver physics.
+
 ## Build & Verify
 ```bash
 python3 mods/multiplayer-optimizations/build.py
@@ -32,4 +36,7 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
 clang++ -std=c++20 -O2 -mf16c -Wall -Wextra -Werror -fsanitize=address,undefined \
   -DDT_MP_OPT_HOST_TEST -Imods/multiplayer-optimizations/src \
   mods/multiplayer-optimizations/tests/test_mp_cap_and_ghost.cpp -o /tmp/test_mp_cap_and_ghost && /tmp/test_mp_cap_and_ghost
+clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -DDT_MP_OPT_HOST_TEST -Imods/multiplayer-optimizations/src \
+  mods/multiplayer-optimizations/tests/test_mp_chain_net_opt.cpp -o /tmp/test_mp_chain_net_opt && /tmp/test_mp_chain_net_opt
 ```

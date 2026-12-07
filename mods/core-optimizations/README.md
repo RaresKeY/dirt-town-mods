@@ -1,6 +1,6 @@
 # Dirt Town Core Optimizations (`core_optimizations.dll`)
 
-Standalone runtime optimization plugin for Dirt Town (Steam build `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
+Standalone runtime optimization plugin for Dirt Town (Steam builds `27184849` & `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
 
 Targets non-chain GPU and CPU simulation pipeline bottlenecks while leaving tow-chain physics hooks completely separate (pair with **Tow-Chain Optimization** `tow-optimization` as the second optimization).
 

@@ -816,4 +816,34 @@ struct WholeBlockDedupCache {
     }
 };
 
+// Dual-build Packet 0x0C BlockSyncEntry wire & struct layout (matches Bend law Mp.pkt0c_*).
+struct Pkt0CWireLayout {
+    size_t hdr_bytes;
+    size_t off_cells;
+    size_t off_floats;
+    size_t off_subvecs;
+    size_t off_trailing;
+};
+
+constexpr Pkt0CWireLayout pkt0c_wire_layout(bool is_27184849) {
+    return is_27184849
+        ? Pkt0CWireLayout{17u, 0x18u, 0x30u, 0x48u, 0x60u}
+        : Pkt0CWireLayout{13u, 0x10u, 0x28u, 0x40u, 0x58u};
+}
+
+inline size_t write_pkt0c_wire_header(const uint8_t* msg, const Pkt0CWireLayout& layout, uint8_t* out_hdr) {
+    for (size_t i = 0; i < 4u; ++i)
+        out_hdr[i] = msg[i];
+    out_hdr[4] = msg[0x04u];
+    for (size_t i = 0; i < 4u; ++i)
+        out_hdr[5u + i] = msg[0x08u + i];
+    for (size_t i = 0; i < 4u; ++i)
+        out_hdr[9u + i] = msg[0x0Cu + i];
+    if (layout.hdr_bytes == 17u) {
+        for (size_t i = 0; i < 4u; ++i)
+            out_hdr[13u + i] = msg[0x10u + i];
+    }
+    return layout.hdr_bytes;
+}
+
 } // namespace dt_mp_opt
