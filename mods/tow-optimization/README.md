@@ -4,6 +4,10 @@ Standalone native AVX2+FMA tow-chain physics optimization plugin (`tow_optimizat
 
 Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, Outline Toggle, Resolution Picker, and community plugins.
 
+## Benchmarks
+
+![Stock and optimized tow-chain timings, matched-input solver benchmarks, and example gameplay captures](tow-chain-benchmarks.png)
+
 ## Features
 
 - **Structured Linear Solver (`structured_solver.cpp`)**: Caches reciprocal diagonal pivots, fuses 4-DOF AVX2+FMA forward transforms, uses a lock-free 8-slot checkpointed prefix-chunked Schur cache with a 4×3 AVX2+FMA register-blocked SYRK microkernel, and vectorizes residual/energy passes.

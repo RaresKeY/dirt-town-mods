@@ -14,7 +14,7 @@ Bundling unrelated mods together or shipping feature mods inside the Mod Loader 
 
 ## Clean-Room & IP Boundary
 
-This repository is strictly **source-only** on `main`; compiled DLLs (`version.dll`, `dlss.dll`) and player `.zip` archives are published exclusively via release artifacts and ignored by Git.
+The `main` branch contains source and documentation, including reviewed README images. Compiled DLLs (`version.dll`, `dlss.dll`) and player `.zip` archives are published as release artifacts and ignored by Git.
 
 - **Allowed**: Clean-room C++20/x86-64/HLSL/Python source, RVAs and struct offsets required for interoperability, SHA-256 checksum manifests, compiled clean-room `version.dll` / `dlss.dll` binaries in release ZIPs, and user-owned screenshots.
 - **Prohibited**: Decompiled game pseudocode/disassembly/symbol dumps, stock or modified `dirttown.exe`, `data.pack`, `steam_api64.dll`, stock or stock-derived DXIL shaders, extracted game icons/resources, third-party vendor binaries (`nvngx_dlss.dll`, `amd_fidelityfx_upscaler_dx12.dll`), nested archives inside release ZIPs, workstation paths, credentials, and author-only Nexus checklists.

@@ -29,6 +29,9 @@ FORBIDDEN_TRACKED_EXTENSIONS = {
     ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
 }
 
+DOCUMENTATION_PNGS = {"mods/tow-optimization/tow-chain-benchmarks.png"}
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
 FORBIDDEN_GAME_OR_VENDOR_FILES = {
     "dirttown.exe",
     "data.pack",
@@ -78,6 +81,8 @@ def audit_tree(repo: Path) -> list[str]:
         if path.resolve() == SELF_PATH:
             continue
         if path.suffix.lower() in FORBIDDEN_TRACKED_EXTENSIONS:
+            if rel in DOCUMENTATION_PNGS and path.is_file() and path.read_bytes().startswith(PNG_MAGIC):
+                continue
             findings.append(f"{rel}: forbidden tracked binary/media extension {path.suffix}")
             continue
         if not path.is_file():

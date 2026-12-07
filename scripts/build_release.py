@@ -144,6 +144,17 @@ def build_plugin_zip(
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
+    if spec.slug == "tow-optimization":
+        # The release README points to the full-resolution image kept in the repository.
+        readme, mode = entries["README.md"]
+        entries["README.md"] = (
+            readme.replace(
+                b"](tow-chain-benchmarks.png)",
+                b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+                b"mods/tow-optimization/tow-chain-benchmarks.png)",
+            ),
+            mode,
+        )
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):
