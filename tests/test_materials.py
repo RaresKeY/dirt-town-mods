@@ -342,8 +342,21 @@ int main() {
     assert(!extract_shader_stem("shaders/..evil.dxil", resolved, sizeof(resolved)));
 
     // Exclusive pack switch & config roundtrip.
+    assert(first_atlas_pack_index(st) == 0);
     assert(select_active_pack(st, "surface-shaders"));
     assert(active_pack_index(st) == 1);
+    assert(first_atlas_pack_index(st) == 0);
+    // Verify first_atlas_pack_index skips higher-priority non-atlas packs and handles none.
+    MaterialState st_no_atlas{};
+    reset_state(st_no_atlas);
+    assert(add_discovered_pack(st_no_atlas, p1));
+    assert(first_atlas_pack_index(st_no_atlas) == -1);
+    PackEntry p3 = p2;
+    p3.priority = 10;
+    assert(add_discovered_pack(st_no_atlas, p3));
+    sort_packs_by_priority(st_no_atlas);
+    assert(str_eq(st_no_atlas.packs[0].id, "surface-shaders"));
+    assert(first_atlas_pack_index(st_no_atlas) == 1);
     char toml[1024];
     size_t n = serialize_materials_config(st, toml, sizeof(toml));
     assert(n > 0);

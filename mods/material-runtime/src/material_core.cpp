@@ -583,6 +583,14 @@ int32_t active_pack_index(const MaterialState& state) {
     return -1;
 }
 
+int32_t first_atlas_pack_index(const MaterialState& state) {
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        if (state.packs[i].has_atlas)
+            return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
 uint32_t count_enabled_packs(const MaterialState& state) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < state.pack_count; ++i) {

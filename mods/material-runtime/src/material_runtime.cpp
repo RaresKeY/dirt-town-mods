@@ -214,8 +214,8 @@ constexpr MaterialBuildTable kBuild27140130 = {
 
 uint32_t g_renderer_gpu_ctx_off = 0xB70u;
 constexpr char kTag[] = "material-runtime";
-constexpr uint32_t kMaxAtlasShaders = 128u;
-constexpr uint32_t kMaxAtlasPipelines = 256u;
+constexpr uint32_t kMaxAtlasShaders = 256u;
+constexpr uint32_t kMaxAtlasPipelines = 512u;
 constexpr uint32_t kSdlTexType2DArray = 1u;
 constexpr uint32_t kSdlTexFmtRgba8Unorm = 4u;
 constexpr uint32_t kSdlTexFmtRgba8Srgb = 52u;
@@ -270,8 +270,8 @@ struct RuntimeState {
     uint8_t textures_env_forced;
     uint8_t textures_save_failed;
     uint8_t logged_first_override;
-    uint8_t logged_first_bind;
-    uint8_t pad0;
+    uint8_t last_bind_mode; // 0 = unlogged, 1 = 1K atlas, 2 = bypass
+    uint8_t logged_table_overflow;
     GpuAtlasRuntime atlas;
 };
 
@@ -553,6 +553,9 @@ void register_handle_slot(AtlasHandleSlot* table, uint32_t cap, void* handle, ui
         table[empty].handle = handle;
         table[empty].first_slot = first_slot;
         table[empty].active = 1u;
+    } else if (!g_rt.logged_table_overflow) {
+        g_rt.logged_table_overflow = 1u;
+        log_msg(DT_LOG_WARN, "Atlas handle table full; some hot-reloaded pipelines may not bind textures");
     }
 }
 
@@ -1082,9 +1085,12 @@ void bind_atlas_if_needed(void* pass, void* pipeline) {
     bindings[1].sampler = atlas.sampler;
     g_sdl_bind_fragment_samplers(pass, first_slot, bindings, 2u);
     atlas.bind_hits++;
-    if (!g_rt.logged_first_bind) {
-        g_rt.logged_first_bind = 1u;
-        log_msg(DT_LOG_INFO, use_bypass ? "Bound bypass texture (Textures=Off)" : "Bound 1K GPU material atlas to active scene pipeline");
+    const uint8_t bind_mode = use_bypass ? 2u : 1u;
+    if (g_rt.last_bind_mode != bind_mode) {
+        g_rt.last_bind_mode = bind_mode;
+        log_msg(DT_LOG_INFO, use_bypass
+            ? "Bound bypass texture (Textures=Off)"
+            : "Bound 1K GPU material atlas to active scene pipeline (Textures=On)");
     }
 }
 
@@ -1189,9 +1195,17 @@ void on_graphics_row(void*, float row_height, void*) {
     const char* off = g_translate("Off");
 
     // Row 1: Instant Textures (On/Off) toggle persisted to settings.textures.toml.
+    // Synchronizes with Materials so turning Textures On activates an atlas pack when needed,
+    // and picking an atlas pack in Materials automatically turns Textures back On.
+    const int32_t cur_pack = active_pack_index(g_rt.core);
+    const int32_t best_atlas = first_atlas_pack_index(g_rt.core);
+    const bool cur_has_atlas = (g_rt.core.pack_count == 0)
+        || (cur_pack >= 0 && g_rt.core.packs[cur_pack].has_atlas != 0);
+    const bool effective_tex_on = (g_rt.textures_disabled == 0) && cur_has_atlas;
+
     const char* tex_preview = g_rt.textures_env_forced
         ? g_translate(g_rt.textures_disabled ? "Off (launch override)" : "On (launch override)")
-        : (g_rt.textures_disabled ? off : on);
+        : (effective_tex_on ? on : (g_rt.textures_disabled ? off : "Off (no atlas)"));
 
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, g_translate("Textures"), 0, 0);
     g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
@@ -1200,18 +1214,27 @@ void on_graphics_row(void*, float row_height, void*) {
         if (g_rt.textures_env_forced) {
             g_ui_selectable(tex_preview, false, kSelectableDisabled, {});
         } else {
-            const bool is_on = g_rt.textures_disabled == 0;
-            if (g_ui_selectable(on, is_on, 0, {}) && !is_on) {
-                g_rt.textures_disabled = 0;
-                g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
+            if (g_ui_selectable(on, effective_tex_on, 0, {}) && !effective_tex_on) {
+                if (g_rt.textures_disabled != 0) {
+                    g_rt.textures_disabled = 0;
+                    g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
+                    log_msg(DT_LOG_INFO, "Textures set to On");
+                }
+                if (!cur_has_atlas && best_atlas >= 0 && !g_rt.core.env_pack_forced) {
+                    select_active_pack(g_rt.core, g_rt.core.packs[best_atlas].id);
+                    save_materials_config_now(g_rt.core);
+                    g_rt.core.pending_reload = 1u;
+                    log_msg(DT_LOG_INFO, "Auto-selected 1K atlas pack for Textures=On");
+                }
             }
-            if (is_on)
+            if (effective_tex_on)
                 g_ui_default_focus();
-            if (g_ui_selectable(off, !is_on, 0, {}) && is_on) {
+            if (g_ui_selectable(off, !effective_tex_on, 0, {}) && g_rt.textures_disabled == 0) {
                 g_rt.textures_disabled = 1;
                 g_rt.textures_save_failed = save_textures_config(true) ? 0u : 1u;
+                log_msg(DT_LOG_INFO, "Textures set to Off");
             }
-            if (!is_on)
+            if (!effective_tex_on)
                 g_ui_default_focus();
             if (g_rt.textures_save_failed)
                 g_ui_selectable(g_translate("Could not save texture setting"), false, kSelectableDisabled, {});
@@ -1225,7 +1248,17 @@ void on_graphics_row(void*, float row_height, void*) {
         g_ui_set_cursor(origin);
         const float pack_combo_width = width * 0.62f;
         const int32_t cur = active_pack_index(g_rt.core);
-        const char* pack_preview = (cur >= 0) ? g_rt.core.packs[cur].name : "Off (Stock)";
+        char pack_preview_buf[kMaxNameLen + 16];
+        const char* pack_preview = "Off (Stock)";
+        if (cur >= 0) {
+            if (g_rt.core.packs[cur].has_atlas && g_rt.textures_disabled != 0) {
+                str_copy(pack_preview_buf, sizeof(pack_preview_buf), g_rt.core.packs[cur].name);
+                str_append(pack_preview_buf, sizeof(pack_preview_buf), " (Off)");
+                pack_preview = pack_preview_buf;
+            } else {
+                pack_preview = g_rt.core.packs[cur].name;
+            }
+        }
         g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Materials", 0, 0);
         g_ui_set_cursor({origin.x + width - pack_combo_width, origin.y + row_height * 0.09f});
         g_ui_set_item_width(pack_combo_width);
@@ -1235,10 +1268,18 @@ void on_graphics_row(void*, float row_height, void*) {
             } else {
                 for (uint32_t i = 0; i < g_rt.core.pack_count; ++i) {
                     const bool selected = (cur == static_cast<int32_t>(i));
-                    if (g_ui_selectable(g_rt.core.packs[i].name, selected, 0, {}) && !selected) {
-                        select_active_pack(g_rt.core, g_rt.core.packs[i].id);
-                        save_materials_config_now(g_rt.core);
-                        g_rt.core.pending_reload = 1u;
+                    if (g_ui_selectable(g_rt.core.packs[i].name, selected, 0, {})) {
+                        if (!selected) {
+                            select_active_pack(g_rt.core, g_rt.core.packs[i].id);
+                            save_materials_config_now(g_rt.core);
+                            g_rt.core.pending_reload = 1u;
+                        }
+                        // Picking any 1K atlas pack guarantees textures are not silently bypassed.
+                        if (g_rt.core.packs[i].has_atlas && g_rt.textures_disabled != 0 && !g_rt.textures_env_forced) {
+                            g_rt.textures_disabled = 0;
+                            g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
+                            log_msg(DT_LOG_INFO, "Auto-enabled Textures=On for selected atlas pack");
+                        }
                     }
                     if (selected)
                         g_ui_default_focus();

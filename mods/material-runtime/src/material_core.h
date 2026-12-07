@@ -96,6 +96,8 @@ size_t serialize_materials_config(const MaterialState& state, char* out, size_t 
 bool select_active_pack(MaterialState& state, const char* pack_id);
 // Return index of highest-priority enabled pack, or -1 if none enabled (stock).
 int32_t active_pack_index(const MaterialState& state);
+// Return index of highest-priority discovered pack with a materials.dtmat atlas, or -1 if none.
+int32_t first_atlas_pack_index(const MaterialState& state);
 uint32_t count_enabled_packs(const MaterialState& state);
 
 bool extract_shader_stem(const char* stock_path, char* out_stem, size_t out_cap);
