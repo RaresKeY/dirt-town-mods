@@ -31,4 +31,4 @@
 ## Verification & Limits
 - `tests/test_plugins_freestanding.py` compiles and links all Win64 COFF sources into `dlss.dll` in CI and verifies `kernel32.dll`-only imports, `dt_mod_init`-only export, and compact virtual `.bss` size (< 256 KiB).
 - Verified live on Linux + Steam Proton (NVIDIA RTX 2080 Ti) against 100% untouched stock `dirttown.exe` alongside a second chained plugin (`Host bootstrap complete: 2 plugin(s) active.` + `NvAPI_D3D12_LaunchCubinShader: OK`).
-- Native Windows host execution and online co-op remain unverified (tracked in [TODO.md](../TODO.md)).
+- Native Windows host execution and online co-op remain unverified. [Roadmap](../ROADMAP.md)

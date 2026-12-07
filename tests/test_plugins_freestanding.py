@@ -63,7 +63,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
     def test_all_mod_manifests_valid_schema_v2(self):
         mods_root = ROOT / "mods"
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
-        self.assertEqual(found, ["dlss", "fsr", "outlines", "resolution-picker", "tow-optimization"])
+        self.assertEqual(found, ["dlss", "fsr", "ingame-control", "outlines", "resolution-picker", "tow-optimization"])
         for slug in found:
             meta = json.loads((mods_root / slug / "mod.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["schema"], 2)
@@ -92,6 +92,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             checks = (
                 ("dlss", "dlss.dll", True, 256 * 1024),
                 ("fsr", "fsr.dll", True, 256 * 1024),
+                ("ingame-control", "ingame_control.dll", False, 64 * 1024),
                 ("outlines", "outlines.dll", False, 64 * 1024),
                 ("resolution-picker", "resolution_picker.dll", False, 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", False, 256 * 1024),
@@ -109,7 +110,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         builder.build_plugin_dll(out_dll)
                     verify.verify_win64_dll(out_dll)
                     imports, exports = inspect_pe(out_dll)
-                    self.assertEqual(imports, {"kernel32.dll"}, f"{slug}: unexpected imports {imports}")
+                    expected_imports = set() if slug == "ingame-control" else {"kernel32.dll"}
+                    self.assertEqual(imports, expected_imports, f"{slug}: unexpected imports {imports}")
                     self.assertEqual(exports, {"dt_mod_init"}, f"{slug}: unexpected exports {exports}")
                     self.assertLess(out_dll.stat().st_size, max_bytes, f"{slug}: unexpectedly large DLL")
 

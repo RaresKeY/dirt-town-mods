@@ -7,7 +7,7 @@ Every product component in this repository has a single, bounded owner:
 - `sdk/` owns the clean-room C plugin ABI ([dt_mod_api.h](../sdk/dt_mod_api.h)).
 - `host/` owns the **Dirt Town Native Mod Loader runtime plugin host** (`version.dll`): transparent `version.dll` proxying, build hash verification, hook chaining, composable Graphics UI row registration, and `mods/<id>/` plugin loading.
 - `loader/` owns the **Dirt Town Native Mod Loader** desktop GUI and CLI: Steam discovery, stock build verification, `mod.json` (schema v2) ZIP import, multi-mod checkbox deployment (`version.dll` + `mods/<id>/` + `dt_mods.toml`), and clean uninstall. It never modifies `dirttown.exe` on disk and does **not** bundle any game-specific feature mod.
-- `mods/<slug>/` owns one independent runtime plugin (`mods/dlss/`, `mods/fsr/`, `mods/outlines/`, `mods/resolution-picker/`, `mods/tow-optimization/` in `v0.3.0`). Each mod contains its own `mod.json` manifest, clean-room source (`src/`), reproducible DLL builder (`build.py`), standalone CLI installer (`install.py`), and `README.md`.
+- `mods/<slug>/` owns one independent runtime plugin (`mods/dlss/`, `mods/fsr/`, `mods/outlines/`, `mods/resolution-picker/`, `mods/tow-optimization/`, `mods/ingame-control/`). Each mod contains its own `mod.json` manifest, clean-room source (`src/`), reproducible DLL builder (`build.py`), and `README.md`. Use the desktop loader or a mod’s standalone installer where supplied.
 - `scripts/` owns release packaging (`build_release.py`, `build_windows_portable.py`) and public-tree hygiene verification (`audit_public_tree.py`).
 
 Bundling unrelated mods together or shipping feature mods inside the Mod Loader archive is explicitly out of contract. Because `version.dll` loads arbitrary plugins from `mods/<id>/` and supports chained hooks + composable Graphics rows, independent first-party and community mods run simultaneously without conflicting.
@@ -26,7 +26,7 @@ This repository is strictly **source-only** on `main`; compiled DLLs (`version.d
 
 1. `dirt-town-native-mod-loader-<version>-b27140130-windows-x64.zip` — portable Windows x64 loader bundling hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`, unpacked `Lib/`, zero nested archives, zero LGPLv3 libraries), `runtime/version.dll`, and `sdk/dt_mod_api.h` so Windows users need no Python install.
 2. `dirt-town-native-mod-loader-<version>-b27140130.zip` — lightweight cross-platform / Linux loader (`loader/`, `runtime/version.dll`, `sdk/dt_mod_api.h`, docs, `SHA256SUMS`).
-3. `dirt-town-<mod>-<version>-b27140130.zip` — one independent archive per standalone plugin (`dlss-dlaa`, `fsr`, `outlines`, `resolution-picker`, `tow-optimization`), each containing `mod.json`, `<plugin>.dll`, `install.py`, `build.py`, `sdk/dt_mod_api.h`, `src/`, docs, and `SHA256SUMS`.
+3. `dirt-town-<mod>-<version>-b27140130.zip` — one independent archive per standalone plugin (`dlss-dlaa`, `fsr`, `outlines`, `resolution-picker`, `tow-optimization`, `ingame-control`), each containing `mod.json`, `<plugin>.dll`, `build.py`, `sdk/dt_mod_api.h`, `src/`, docs, and `SHA256SUMS`.
 
 ## Verification
 

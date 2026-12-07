@@ -15,6 +15,7 @@ EXPORTS
     GetSystemDirectoryW
     LoadLibraryExW
     LoadLibraryW
+    MoveFileExW
     OutputDebugStringA
     ReadFile
     VirtualAlloc

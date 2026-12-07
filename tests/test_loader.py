@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +220,49 @@ class TestLoader(unittest.TestCase):
         finally:
             core.STOCK_EXE_SHA256 = old_stock_hash
 
+    def test_ingame_choices_stage_disabled_mods_and_expire_on_desktop_apply(self):
+        stock_bytes = b"synthetic stock game"
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit = root / "kit"
+            (kit / "runtime").mkdir(parents=True)
+            (kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game = root / "Dirt Town"
+            game.mkdir()
+            (game / "dirttown.exe").write_bytes(stock_bytes)
+            data = root / "data"
+
+            for mod_id, vendor in (("ingame-control", None), ("outlines", None), ("dlss", b"vendor")):
+                archive = root / f"{mod_id}.zip"
+                make_synthetic_plugin_zip(archive, mod_id, mod_id, f"{mod_id}.dll", stock_sha,
+                                          provider_bytes=vendor)
+                core.import_mod_zip(archive, data)
+            packages = {mod.id: mod for mod in core.discover_mods(kit, data)}
+            menu = packages["ingame-control"]
+
+            state = core.deploy_to_steam(game, [menu], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertEqual(state["managed_mods"], ["ingame-control", "outlines"])
+            self.assertEqual(state["enabled_mods"], ["ingame-control"])
+            self.assertTrue((game / "mods/outlines/outlines.dll").is_file())
+            self.assertFalse((game / "mods/dlss").exists())
+            base_config = game / core.CONFIG_FILENAME
+            self.assertIn('"outlines" = false', base_config.read_text(encoding="utf-8"))
+
+            overlay = game / core.INGAME_CONFIG_FILENAME
+            overlay.write_text(f'{core.INGAME_HEADER}{sha256_file(base_config)}\n[enabled]\n'
+                               '"ingame-control" = false\n"outlines" = true\n', encoding="utf-8")
+            self.assertEqual(core.inspect_game(game, kit, LOADER_DIR).active_mods, ("outlines",))
+
+            core.deploy_to_steam(game, [menu], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertEqual(core.saved_ingame_choices(game), {})
+            self.assertEqual(core.inspect_game(game, kit, LOADER_DIR).active_mods, ("ingame-control",))
+
+            core.uninstall_from_steam(game, data)
+            self.assertFalse(overlay.exists())
+            self.assertFalse((game / "mods/outlines").exists())
+            self.assertEqual((game / "dirttown.exe").read_bytes(), stock_bytes)
+
     def test_rejects_unknown_exe(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -238,10 +282,21 @@ class TestLoader(unittest.TestCase):
         except ImportError:
             self.skipTest("PySide6 not installed in this environment")
         with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for mod_id, vendor in (("ingame-control", None), ("dlss", b"vendor")):
+                archive = root / f"{mod_id}.zip"
+                make_synthetic_plugin_zip(archive, mod_id, mod_id, f"{mod_id}.dll",
+                                          core.STOCK_EXE_SHA256, provider_bytes=vendor)
+                core.import_mod_zip(archive, root)
             code = (
                 f"import sys; from pathlib import Path; sys.path.insert(0, {str(LOADER_DIR)!r}); "
-                "from PySide6.QtWidgets import QApplication; from ui import Window; "
+                "from PySide6.QtCore import Qt; from PySide6.QtWidgets import QApplication; from ui import Window; "
                 f"app=QApplication([]); w=Window(Path({str(ROOT)!r}), Path({td!r}), Path({str(LOADER_DIR)!r})); "
+                "assert w.mod_list.count() == 2 and 'ngx' in w.provider_inputs; "
+                "idx = next(i for i, mod in enumerate(w.mods) if mod.id == 'ingame-control'); "
+                "assert w.mod_list.item(idx).checkState() == Qt.CheckState.Unchecked; "
+                "w.mod_list.item(idx).setCheckState(Qt.CheckState.Checked); "
+                "assert {mod.id for mod in w.enabled_mods()} == {'dlss', 'ingame-control'}; "
                 "w.close()"
             )
             env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}

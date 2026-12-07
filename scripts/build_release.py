@@ -37,6 +37,7 @@ class PluginReleaseSpec:
 PLUGINS: tuple[PluginReleaseSpec, ...] = (
     PluginReleaseSpec("dlss", "dirt-town-dlss-dlaa", needs_dxc=True),
     PluginReleaseSpec("fsr", "dirt-town-fsr", needs_dxc=True),
+    PluginReleaseSpec("ingame-control", "dirt-town-ingame-control"),
     PluginReleaseSpec("outlines", "dirt-town-outlines", needs_dxc=False),
     PluginReleaseSpec("resolution-picker", "dirt-town-resolution-picker", needs_dxc=False),
     PluginReleaseSpec("tow-optimization", "dirt-town-tow-optimization", needs_dxc=False),
@@ -137,13 +138,14 @@ def build_plugin_zip(
     entries: dict[str, tuple[bytes, int]] = {
         "mod.json": read_entry(mod_dir / "mod.json"),
         dll_name: (built_dll.read_bytes(), 0o644),
-        "install.py": read_entry(mod_dir / "install.py"),
         "build.py": read_entry(mod_dir / "build.py"),
         "sdk/dt_mod_api.h": read_entry(ROOT / "sdk/dt_mod_api.h"),
         "README.md": read_entry(mod_dir / "README.md"),
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
+    if (mod_dir / "install.py").is_file():
+        entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):
         if src_file.is_file():
             entries[f"src/{src_file.name}"] = read_entry(src_file)

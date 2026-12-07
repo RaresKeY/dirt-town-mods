@@ -12,6 +12,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 | **Dirt Town Native Mod Loader** | [loader/](loader/) | Cross-platform desktop GUI (PySide6 or bundled Python `tkinter`) and stdlib CLI for Windows & Linux Steam installations: imports standalone mod ZIPs, verifies stock build `27140130`, lets you enable multiple mods simultaneously with checkboxes (plus mutual-exclusion conflict guards), deploys `version.dll` + `mods/<id>/` + `dt_mods.toml` without touching `dirttown.exe`, and uninstalls cleanly to vanilla. |
 | **Dirt Town DLSS & DLAA** | [mods/dlss/](mods/dlss/) | Standalone native D3D12 NVIDIA DLSS & DLAA plugin (`dlss.dll`, ~58 KiB) with camera, rigid mesh, and avatar motion vectors, rigid Halton jitter fix, `MAILBOX + 3` swapchain fix, and persistent Graphics controls. *(Exclusive with FSR; requires local `nvngx_dlss.dll`.)* |
 | **Dirt Town Temporal FSR** | [mods/fsr/](mods/fsr/) | Standalone native D3D12 AMD FidelityFX FSR plugin (`fsr.dll`, ~56 KiB) with the same motion-vector pipeline, Halton jitter fix, swapchain fix, and Graphics controls for AMD, Intel, and NVIDIA GPUs. *(Exclusive with DLSS; requires local `amd_fidelityfx_upscaler_dx12.dll`.)* |
+| **In-game Mod Control** | [mods/ingame-control/](mods/ingame-control/) | Optional standalone plugin. The title-screen **MODS** button and **F6** open a list of installed mods with a checkbox for each. Apply changes before restarting Dirt Town. |
 | **Dirt Town Outline Toggle** | [mods/outlines/](mods/outlines/) | Standalone plugin (`outlines.dll`, ~8 KiB) adding a live **Settings → Graphics → Outlines** (`On`/`Off`) toggle persisted to `settings.outlines.toml` while preserving hover rings & 3D aim dot. |
 | **Dirt Town Resolution Picker** | [mods/resolution-picker/](mods/resolution-picker/) | Standalone plugin (`resolution_picker.dll`, ~12 KiB) adding a **Settings → Graphics → Resolution** dropdown supporting fullscreen display modes (`settings.fullscreen.dat`) and centered windowed presets. |
 | **Dirt Town Tow-Chain Optimization** | [mods/tow-optimization/](mods/tow-optimization/) | Standalone AVX2+FMA physics optimization plugin (`tow_optimization.dll`, ~89 KiB): prefix-chunked Schur + 4×3 SYRK linear solver, analytic/Kelley/gift-wrap tangent solver, Voronoi+GJK contact cache, zero-alloc sort, adaptive gate, and scratch reuse (auto-skips safely on pre-AVX2 CPUs). |
@@ -38,6 +39,13 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
    WINEDLLOVERRIDES="version=n,b" %command%
    ```
 
+### In-game Mod Control
+
+Import the separate **In-game Mod Control** ZIP, check its box, and apply from the desktop.
+Use **MODS** or **F6** to change the selection in Dirt Town, then click **Apply**.
+Changes take effect when Dirt Town restarts. Mods that still need a local vendor DLL
+require desktop setup before they can appear in the in-game list.
+
 ### CLI Usage (Zero External Dependencies)
 ```bash
 python3 loader/main.py discover
@@ -54,13 +62,13 @@ python3 loader/main.py uninstall --game "/path/to/Dirt Town"
 ## Compatibility & Known Limits
 
 - **Pinned Steam build**: Targets Dirt Town Steam build **27140130** (`dirttown.exe` SHA-256 `2c00bcf7...`). On a future game update, `version.dll` safely detects the changed hash and skips incompatible plugins instead of crashing.
-- **Platform verification**: Multi-plugin simultaneous execution (`version.dll` + `dlss` + `outlines` + `resolution-picker` + `tow-optimization`) is verified live on Linux + Steam Proton (NVIDIA RTX 2080 Ti) against 100% untouched stock `dirttown.exe`. **Native Windows live D3D12 execution is pending Windows GPU host testing** (the portable Windows Mod Loader ZIP is built and GUI smoke-tested on GitHub Actions `windows-latest`; live GPU verification is tracked in [TODO.md](TODO.md)).
+- **Platform verification**: Multiple plug-ins have been tested together on Linux with Steam Proton and an NVIDIA RTX 2080 Ti using stock `dirttown.exe`. The portable loader passes a Windows GUI smoke test in CI. Live D3D12 testing on native Windows is planned. [Roadmap](ROADMAP.md)
 - **Co-op / online**: Tested in single-player; online co-op behavior with native hooks is unverified.
 
 ## Building & Verification (Zero Game Files Needed)
 
 ```bash
-# Run unit tests, freestanding Win64 builds for version.dll + all 5 plugins, and hygiene audit
+# Run unit tests, freestanding Win64 builds for version.dll + all plugins, and hygiene audit
 python3 -m unittest discover -s tests -v
 
 # Build the runtime plugin host (version.dll) directly from clean-room source (requires Clang + LLD + llvm-dlltool)
@@ -69,7 +77,7 @@ python3 host/build.py --out dist/version.dll
 # Build portable Windows x64 Mod Loader ZIP (hash-verified against vendored/windows-runtime.lock.json)
 python3 scripts/build_windows_portable.py --host-dll dist/version.dll --cache-dir .local/win-inputs --fetch --out dist/
 
-# Reproducibly build lightweight Mod Loader ZIP and all 5 plugin ZIPs (requires Clang + LLD + DXC v1.10.2611)
+# Reproducibly build lightweight Mod Loader ZIP and all plugin ZIPs (requires Clang + LLD + DXC v1.10.2611)
 python3 scripts/build_release.py --host-dll dist/version.dll --dxc "/path/to/dxc" --out dist/
 ```
 
@@ -80,6 +88,6 @@ Third-party and future first-party native plugins simply include [sdk/dt_mod_api
 ## Documentation
 
 - [Specs Index](specs/_readme.md) — architecture, runtime plugin host ABI, loader contract, DLSS & standalone plugin specs
-- [Roadmap & Future Mods](TODO.md) — upcoming mods (8-player co-op, in-game `[MODS]`/F6 + GPU material atlas runtime, surface shaders, 16-surface material pack)
+- [Player roadmap](ROADMAP.md)
 - [Provenance & AI Disclosure](PROVENANCE.md)
 - [Third-Party Notices](vendored/THIRD_PARTY_NOTICES.md)

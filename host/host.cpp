@@ -116,6 +116,7 @@ K32_IMPORT HANDLE __stdcall CreateFileW(const char16_t*, DWORD, DWORD, void*, DW
 K32_IMPORT BOOL __stdcall ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
 K32_IMPORT BOOL __stdcall WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 K32_IMPORT BOOL __stdcall CloseHandle(HANDLE);
+K32_IMPORT BOOL __stdcall MoveFileExW(const char16_t*, const char16_t*, DWORD);
 K32_IMPORT HANDLE __stdcall FindFirstFileExW(const char16_t*, DWORD, void*, DWORD, void*, DWORD);
 K32_IMPORT BOOL __stdcall FindNextFileW(HANDLE, void*);
 K32_IMPORT BOOL __stdcall FindClose(HANDLE);
@@ -178,6 +179,7 @@ struct DiscoveredPlugin {
     char dll_rel[128];
     char req_build[32];
     char req_sha[65];
+    char conflicts[2304];
     int32_t priority;
     bool enabled;
 };
@@ -210,6 +212,13 @@ GraphicsRowRecord g_graphics_rows[kMaxGraphicsRows]{};
 size_t g_graphics_row_count = 0;
 bool g_graphics_tail_hooked = false;
 
+DiscoveredPlugin g_plugins[kMaxMods]{};
+size_t g_plugin_count = 0;
+constexpr size_t kConfigCapacity = 8192;
+constexpr char kChoiceHeader[] = "# Base SHA-256: ";
+char g_base_config_hash[65]{};
+char g_config_buffer[kConfigCapacity]{};
+
 size_t cstr_len(const char* s) {
     size_t n = 0;
     while (s && s[n])
@@ -227,6 +236,14 @@ bool cstr_eq(const char* a, const char* b) {
         ++i;
     }
     return a[i] == b[i];
+}
+
+bool bytes_equal(const char* left, const char* right, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        if (left[i] != right[i])
+            return false;
+    }
+    return true;
 }
 
 int cstr_cmp(const char* a, const char* b) {
@@ -716,9 +733,8 @@ bool compute_exe_sha256(const char16_t* exe_path, char out_hex[65]) {
     return true;
 }
 
-/* Minimal JSON string field extractor for flat/one-level mod.json manifests. */
-bool extract_json_string(const char* text, const char* key, char* out, size_t cap) {
-    out[0] = '\0';
+/* Minimal field lookup for flat/one-level mod.json manifests. */
+const char* find_json_value(const char* text, const char* key) {
     const size_t klen = cstr_len(key);
     for (size_t i = 0; text[i]; ++i) {
         if (text[i] != '"')
@@ -736,19 +752,52 @@ bool extract_json_string(const char* text, const char* key, char* out, size_t ca
         ++p;
         while (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')
             ++p;
-        if (text[p] != '"')
+        return text + p;
+    }
+    return nullptr;
+}
+
+bool extract_json_string(const char* text, const char* key, char* out, size_t cap) {
+    out[0] = '\0';
+    const char* value = find_json_value(text, key);
+    if (!value || *value++ != '"')
+        return false;
+    size_t length = 0;
+    while (*value && *value != '"') {
+        if (*value == '\\' && value[1])
+            ++value;
+        if (length + 1 < cap)
+            out[length++] = *value;
+        ++value;
+    }
+    out[length] = '\0';
+    return *value == '"';
+}
+
+void extract_conflicts(const char* text, DiscoveredPlugin& plugin) {
+    const char* value = find_json_value(text, "conflicts");
+    if (!value || *value++ != '[')
+        return;
+    size_t length = 0;
+    while (value[length] && value[length] != ']' && length + 1 < sizeof(plugin.conflicts))
+        ++length;
+    memcpy(plugin.conflicts, value, length);
+    plugin.conflicts[length] = '\0';
+}
+
+bool conflicts_with(const DiscoveredPlugin& plugin, const char* id) {
+    const size_t id_len = cstr_len(id);
+    const char* cursor = plugin.conflicts;
+    while (*cursor) {
+        if (*cursor++ != '"')
             continue;
-        ++p;
-        size_t o = 0;
-        while (text[p] && text[p] != '"') {
-            if (text[p] == '\\' && text[p + 1])
-                ++p;
-            if (o + 1 < cap)
-                out[o++] = text[p];
-            ++p;
-        }
-        out[o] = '\0';
-        return text[p] == '"';
+        const char* start = cursor;
+        while (*cursor && *cursor != '"')
+            ++cursor;
+        if (static_cast<size_t>(cursor - start) == id_len && bytes_equal(start, id, id_len))
+            return true;
+        if (*cursor)
+            ++cursor;
     }
     return false;
 }
@@ -843,6 +892,114 @@ void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t count) 
             }
         }
     }
+}
+
+void config_path(const char* filename, char16_t (&path)[kMaxPath]) {
+    char full[kMaxPath];
+    cstr_copy(full, sizeof(full), g_game_dir);
+    cstr_append(full, sizeof(full), filename);
+    utf8_to_wide(full, path, kMaxPath);
+}
+
+bool read_base_config(char (&digest)[65]) {
+    char16_t path[kMaxPath];
+    config_path("\\dt_mods.toml", path);
+    size_t size = 0;
+    if (!read_file_text_w(path, g_config_buffer, sizeof(g_config_buffer), size)
+        && GetFileAttributesW(path) != 0xffffffffu)
+        return false;
+    if (size == sizeof(g_config_buffer) - 1)
+        return false;
+    dt_sha256::State hash;
+    dt_sha256::init(hash);
+    dt_sha256::update(hash, reinterpret_cast<const uint8_t*>(g_config_buffer), size);
+    dt_sha256::final_hex(hash, digest);
+    return true;
+}
+
+bool valid_choices(const uint8_t* enabled) {
+    for (size_t i = 0; i < g_plugin_count; ++i) {
+        if (!enabled[i])
+            continue;
+        for (size_t j = 0; j < i; ++j) {
+            if (enabled[j] && (conflicts_with(g_plugins[i], g_plugins[j].id)
+                            || conflicts_with(g_plugins[j], g_plugins[i].id)))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool read_mod_choice(size_t index, DtModChoice* choice) {
+    if (index >= g_plugin_count || !choice)
+        return false;
+    const auto& plugin = g_plugins[index];
+    *choice = {plugin.id, plugin.name, static_cast<uint8_t>(plugin.enabled)};
+    return true;
+}
+
+uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
+    if (!enabled || count != g_plugin_count)
+        return DT_MOD_ERR_INVALID_ARG;
+    if (!valid_choices(enabled))
+        return DT_MOD_ERR_CONFLICT;
+
+    char current_hash[65];
+    if (!read_base_config(current_hash) || !cstr_eq(current_hash, g_base_config_hash))
+        return DT_MOD_ERR_STALE_CONFIGURATION;
+
+    // Keep desktop priorities and manual configuration intact. The hash binds
+    // these choices to the desktop deployment from which the menu was opened.
+    cstr_copy(g_config_buffer, sizeof(g_config_buffer), kChoiceHeader);
+    cstr_append(g_config_buffer, sizeof(g_config_buffer), current_hash);
+    cstr_append(g_config_buffer, sizeof(g_config_buffer), "\n[enabled]\n");
+    for (size_t i = 0; i < count; ++i) {
+        cstr_append(g_config_buffer, sizeof(g_config_buffer), "\"");
+        cstr_append(g_config_buffer, sizeof(g_config_buffer), g_plugins[i].id);
+        cstr_append(g_config_buffer, sizeof(g_config_buffer), enabled[i] ? "\" = true\n" : "\" = false\n");
+    }
+
+    char16_t path[kMaxPath], temp[kMaxPath];
+    config_path("\\dt_mods.ingame.toml", path);
+    config_path("\\dt_mods.ingame.toml.tmp", temp);
+    HANDLE file = CreateFileW(temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    if (file == invalid_handle() || !file)
+        return DT_MOD_ERR_PROTECT_FAILED;
+    const auto size = static_cast<DWORD>(cstr_len(g_config_buffer));
+    DWORD written = 0;
+    const bool ok = WriteFile(file, g_config_buffer, size, &written, nullptr) && written == size;
+    CloseHandle(file);
+    if (!ok || !MoveFileExW(temp, path, 0x9u)) // Replace existing, write through.
+        return DT_MOD_ERR_PROTECT_FAILED;
+    return DT_MOD_OK;
+}
+
+void apply_ingame_choices() {
+    static DiscoveredPlugin choices[kMaxMods];
+    char16_t path[kMaxPath];
+    config_path("\\dt_mods.ingame.toml", path);
+    size_t size = 0;
+    if (!read_file_text_w(path, g_config_buffer, sizeof(g_config_buffer), size)
+        || size <= sizeof(kChoiceHeader) + 64 || size == sizeof(g_config_buffer) - 1)
+        return;
+    char header[sizeof(kChoiceHeader) + 65];
+    cstr_copy(header, sizeof(header), kChoiceHeader);
+    cstr_append(header, sizeof(header), g_base_config_hash);
+    const size_t header_len = cstr_len(header);
+    if (!bytes_equal(g_config_buffer, header, header_len) || g_config_buffer[header_len] != '\n')
+        return;
+
+    memcpy(choices, g_plugins, g_plugin_count * sizeof(DiscoveredPlugin));
+    parse_dt_mods_toml(g_config_buffer + header_len + 1, choices, g_plugin_count);
+    uint8_t enabled[kMaxMods];
+    for (size_t i = 0; i < g_plugin_count; ++i)
+        enabled[i] = choices[i].enabled;
+    if (!valid_choices(enabled)) {
+        host_log(DT_LOG_WARN, "host", "Ignoring conflicting in-game mod choices.");
+        return;
+    }
+    for (size_t i = 0; i < g_plugin_count; ++i)
+        g_plugins[i].enabled = enabled[i];
 }
 
 void load_real_version_dll() {
@@ -958,9 +1115,6 @@ void dt_host_bootstrap() {
     }
 
     // 5. Discover mods/<id>/mod.json packages.
-    static DiscoveredPlugin plugins[kMaxMods];
-    size_t plugin_count = 0;
-
     char pat_u8[kMaxPath];
     cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
     cstr_append(pat_u8, sizeof(pat_u8), "\\mods\\*");
@@ -972,7 +1126,7 @@ void dt_host_bootstrap() {
     if (find != invalid_handle() && find) {
         static char json_buf[8192];
         do {
-            if ((fd.attributes & kFileAttrDir) == 0 || plugin_count >= kMaxMods)
+            if ((fd.attributes & kFileAttrDir) == 0 || g_plugin_count >= kMaxMods)
                 continue;
             char dir_id[64];
             wide_to_utf8(fd.file_name, dir_id, sizeof(dir_id));
@@ -995,7 +1149,7 @@ void dt_host_bootstrap() {
             if (!extract_json_string(json_buf, "dll", dll_rel, sizeof(dll_rel)) || !is_safe_segment(dll_rel))
                 continue;
 
-            auto& p = plugins[plugin_count++];
+            auto& p = g_plugins[g_plugin_count++];
             memset(&p, 0, sizeof(p));
             cstr_copy(p.id, sizeof(p.id), dir_id);
             if (!extract_json_string(json_buf, "name", p.name, sizeof(p.name)) || !p.name[0])
@@ -1003,6 +1157,7 @@ void dt_host_bootstrap() {
             cstr_copy(p.dll_rel, sizeof(p.dll_rel), dll_rel);
             extract_json_string(json_buf, "steam_build_id", p.req_build, sizeof(p.req_build));
             extract_json_string(json_buf, "stock_exe_sha256", p.req_sha, sizeof(p.req_sha));
+            extract_conflicts(json_buf, p);
             p.priority = 50;
             p.enabled = true;
         } while (FindNextFileW(find, &fd));
@@ -1010,26 +1165,21 @@ void dt_host_bootstrap() {
     }
 
     // 6. Apply dt_mods.toml enabled/priority overrides if present.
-    char cfg_u8[kMaxPath];
-    cstr_copy(cfg_u8, sizeof(cfg_u8), g_game_dir);
-    cstr_append(cfg_u8, sizeof(cfg_u8), "\\dt_mods.toml");
-    char16_t cfg_w[kMaxPath];
-    utf8_to_wide(cfg_u8, cfg_w, kMaxPath);
-    static char cfg_buf[8192];
-    size_t cfg_len = 0;
-    if (read_file_text_w(cfg_w, cfg_buf, sizeof(cfg_buf), cfg_len) && cfg_len > 0)
-        parse_dt_mods_toml(cfg_buf, plugins, plugin_count);
+    if (read_base_config(g_base_config_hash)) {
+        parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count);
+        apply_ingame_choices();
+    }
 
     // Insertion sort by descending priority, then lexicographical id.
-    for (size_t i = 1; i < plugin_count; ++i) {
-        DiscoveredPlugin key = plugins[i];
+    for (size_t i = 1; i < g_plugin_count; ++i) {
+        DiscoveredPlugin key = g_plugins[i];
         size_t j = i;
-        while (j > 0 && (plugins[j - 1].priority < key.priority
-                         || (plugins[j - 1].priority == key.priority && cstr_cmp(plugins[j - 1].id, key.id) > 0))) {
-            plugins[j] = plugins[j - 1];
+        while (j > 0 && (g_plugins[j - 1].priority < key.priority
+                         || (g_plugins[j - 1].priority == key.priority && cstr_cmp(g_plugins[j - 1].id, key.id) > 0))) {
+            g_plugins[j] = g_plugins[j - 1];
             --j;
         }
-        plugins[j] = key;
+        g_plugins[j] = key;
     }
 
     // 7. Load each enabled plugin DLL and call dt_mod_init(&api).
@@ -1049,10 +1199,12 @@ void dt_host_bootstrap() {
     api.hook_sdl_thunk = api_hook_sdl_thunk;
     api.hook_jump = api_hook_jump;
     api.register_graphics_row = api_register_graphics_row;
+    api.read_mod_choice = read_mod_choice;
+    api.save_mod_choices = save_mod_choices;
 
     uint32_t loaded_ok = 0;
-    for (size_t i = 0; i < plugin_count; ++i) {
-        const auto& p = plugins[i];
+    for (size_t i = 0; i < g_plugin_count; ++i) {
+        const auto& p = g_plugins[i];
         if (!p.enabled) {
             char msg[160];
             cstr_copy(msg, sizeof(msg), "Skipping disabled plugin: ");

@@ -26,12 +26,14 @@ from PySide6.QtWidgets import (
 
 from core import (
     LOG_FILENAME,
+    INGAME_CONTROL_ID,
     ModPackage,
     ProviderSpec,
     deploy_to_steam,
     discover_mods,
     import_mod_zip,
     inspect_game,
+    saved_ingame_choices,
     uninstall_from_steam,
 )
 import steam
@@ -54,6 +56,7 @@ class Window(QMainWindow):
         self.setStyleSheet(STYLE + """
             QListWidget::item { padding: 7px 10px; }
             QListWidget::item:selected { background: #353535; }
+            QPushButton#launch { padding-left: 12px; padding-right: 12px; }
             QLabel#message { padding: 7px 12px; }
         """)
 
@@ -73,13 +76,15 @@ class Window(QMainWindow):
         body.setSpacing(0)
 
         sidebar = QWidget()
-        sidebar.setFixedWidth(245)
+        sidebar.setFixedWidth(260)
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(8, 8, 8, 8)
         sl.setSpacing(6)
         sl.addWidget(QLabel("Mods (check to enable)", objectName="muted"))
         self.mod_list = QListWidget()
         self.mod_list.setAccessibleName("Imported mods")
+        self.mod_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.mod_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         sl.addWidget(self.mod_list, 1)
         self.import_btn = QPushButton("Import Mod ZIP…")
         self.import_btn.clicked.connect(self.on_import)
@@ -110,11 +115,13 @@ class Window(QMainWindow):
         self.form.addRow("Steam game", game_row)
 
         self.game_badge = QLabel("Not checked", objectName="muted")
+        self.game_badge.setWordWrap(True)
         self.form.addRow("Status", self.game_badge)
 
         if sys.platform.startswith("linux"):
             proton_hint = QLineEdit('WINEDLLOVERRIDES="version=n,b" %command%')
             proton_hint.setReadOnly(True)
+            proton_hint.setCursorPosition(0)
             proton_hint.setToolTip("Set this in Steam -> Dirt Town -> Properties -> Launch Options on Linux/Steam Deck")
             self.form.addRow("Proton option", proton_hint)
 
@@ -159,7 +166,7 @@ class Window(QMainWindow):
         self.mod_list.currentRowChanged.connect(self.on_select_mod)
         self.mod_list.itemChanged.connect(self.on_checks_changed)
         self.game_edit.textChanged.connect(self.refresh_state)
-        self.reload_mods()
+        self.reload_mods(restore_ingame=True)
         self.refresh_state()
 
     def append_log(self, text: str) -> None:
@@ -173,19 +180,24 @@ class Window(QMainWindow):
                 out.append(mod)
         return out
 
-    def reload_mods(self, select_id: str | None = None) -> None:
+    def reload_mods(self, select_id: str | None = None, restore_ingame: bool = False) -> None:
+        game = self.game_edit.text().strip()
+        saved = saved_ingame_choices(Path(game).expanduser()) if restore_ingame and game else {}
         self.mods = discover_mods(self.kit_dir, self.data_dir)
         self.mod_list.blockSignals(True)
         self.mod_list.clear()
         enabled_so_far: list[ModPackage] = []
         for mod in self.mods:
-            item = QListWidgetItem(f"{mod.name} (v{mod.version})")
+            item = QListWidgetItem(mod.name)
+            item.setToolTip(mod.name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            saved_en = self.prefs.value(f"enabled/{mod.id}", True)
+            saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", mod.id != INGAME_CONTROL_ID))
             checked = saved_en in (True, "true", "True", 1, "1")
             if checked and any(mod.id in m.conflicts or m.id in mod.conflicts for m in enabled_so_far):
                 checked = False
                 self.prefs.setValue(f"enabled/{mod.id}", False)
+            if mod.id in saved:
+                self.prefs.setValue(f"enabled/{mod.id}", checked)
             if checked:
                 enabled_so_far.append(mod)
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
@@ -232,6 +244,8 @@ class Window(QMainWindow):
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:
+        for provider_id, field in self.provider_inputs.items():
+            self.prefs.setValue(f"provider/{provider_id}", field.text())
         while self.provider_form.rowCount():
             self.provider_form.removeRow(0)
         self.provider_inputs.clear()
@@ -247,15 +261,9 @@ class Window(QMainWindow):
             entry.setToolTip(f"Expected SHA-256: {spec.sha256}\nOfficial source: {spec.source_url}")
             pick = QPushButton("Browse")
 
-            def make_picker(target_entry: QLineEdit, pid: str, title: str):
-                def _pick():
-                    sel, _ = QFileDialog.getOpenFileName(self, title, target_entry.text(), "DLL files (*.dll)")
-                    if sel:
-                        target_entry.setText(sel)
-                        self.prefs.setValue(f"provider/{pid}", sel)
-                return _pick
-
-            pick.clicked.connect(make_picker(entry, spec.id, f"Select {spec.filename}"))
+            pick.setProperty("providerId", spec.id)
+            pick.setProperty("providerFile", spec.filename)
+            pick.clicked.connect(self.browse_provider)
             row = QWidget()
             rl = QHBoxLayout(row)
             rl.setContentsMargins(0, 0, 0, 0)
@@ -264,6 +272,16 @@ class Window(QMainWindow):
             self.provider_form.addRow(spec.filename, row)
             self.provider_inputs[spec.id] = entry
         self.refresh_state()
+
+    def browse_provider(self) -> None:
+        button = self.sender()
+        provider_id = button.property("providerId")
+        field = self.provider_inputs[provider_id]
+        filename = button.property("providerFile")
+        chosen, _ = QFileDialog.getOpenFileName(self, f"Select {filename}", field.text(), "DLL files (*.dll)")
+        if chosen:
+            field.setText(chosen)
+            self.prefs.setValue(f"provider/{provider_id}", chosen)
 
     def browse_game(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Steam Dirt Town Folder", self.game_edit.text())
@@ -310,7 +328,8 @@ class Window(QMainWindow):
             return
         try:
             pkg = import_mod_zip(Path(chosen), self.data_dir)
-            self.prefs.setValue(f"enabled/{pkg.id}", True)
+            if pkg.id != INGAME_CONTROL_ID:
+                self.prefs.setValue(f"enabled/{pkg.id}", True)
             self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}).")
             self.status.setText(f"Imported {pkg.name} v{pkg.version}.")
             self.reload_mods(select_id=pkg.id)

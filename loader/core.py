@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from verify import (
     BUILD_ID,
     STOCK_EXE_SHA256,
     read_verified_provider,
+    sha256_bytes,
     sha256_file,
     verify_win64_dll,
 )
@@ -30,6 +32,9 @@ from verify import (
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 CONFIG_FILENAME = "dt_mods.toml"
+INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
+INGAME_CONTROL_ID = "ingame-control"
+INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 LOG_FILENAME = "dt_mod_loader.log"
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -321,6 +326,28 @@ def _check_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]
     return bad
 
 
+def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
+    """Read the choices for this deployment, ignoring a previous game's stale overlay."""
+    config = game_dir / CONFIG_FILENAME
+    overlay = game_dir / INGAME_CONFIG_FILENAME
+    try:
+        if config.is_symlink() or overlay.is_symlink() or overlay.stat().st_size >= 8191:
+            return {}
+        digest = sha256_file(config) if config.is_file() else sha256_bytes(b"")
+        header, section, *choices = overlay.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    if header != INGAME_HEADER + digest or section != "[enabled]":
+        return {}
+    enabled = {}
+    for line in choices:
+        match = re.fullmatch(r'"([a-z0-9][a-z0-9_-]{0,47})" = (true|false)', line)
+        if not match:
+            return {}
+        enabled[match[1]] = match[2] == "true"
+    return enabled
+
+
 def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_files: bool = False) -> GameStatus:
     """Inspect a Dirt Town Steam installation and runtime host/plugin deployment."""
     game_dir = game_dir.expanduser().resolve()
@@ -343,6 +370,13 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
         try:
             meta = json.loads(state_path.read_text(encoding="utf-8"))
             active = list(meta.get("enabled_mods", []))
+            overrides = saved_ingame_choices(game_dir)
+            if overrides:
+                baseline = set(active)
+                active = [
+                    mod_id for mod_id in meta.get("managed_mods", active)
+                    if overrides.get(mod_id, mod_id in baseline)
+                ]
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -362,15 +396,40 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
     )
 
 
-def _format_dt_mods_toml(enabled_mods: list[ModPackage], priorities: dict[str, int]) -> str:
-    lines = ["# Dirt Town Native Mod Loader plugin configuration", "", "[enabled]"]
-    for mod in enabled_mods:
-        lines.append(f'"{mod.id}" = true')
+def _format_dt_mods_toml(mods: list[ModPackage], enabled_ids: set[str], priorities: dict[str, int]) -> str:
+    # Invalidate choices made from a game session that predates this deployment.
+    lines = ["# Dirt Town Native Mod Loader plugin configuration",
+             f"# Deployment: {secrets.token_hex(16)}", "", "[enabled]"]
+    for mod in mods:
+        checked = "true" if mod.id in enabled_ids else "false"
+        lines.append(f'"{mod.id}" = {checked}')
     lines.extend(["", "[priority]"])
-    for mod in enabled_mods:
+    for mod in mods:
         lines.append(f'"{mod.id}" = {priorities.get(mod.id, mod.default_priority)}')
     lines.append("")
     return "\n".join(lines)
+
+
+def _verified_providers(mod: ModPackage, game_dir: Path, provider_paths: dict[str, Path | None]) -> dict[str, bytes]:
+    providers = {}
+    for spec in mod.providers:
+        supplied = provider_paths.get(spec.id)
+        if supplied is not None:
+            name, content = read_verified_provider(
+                supplied.expanduser().resolve(), spec.filename, spec.sha256, spec.label
+            )
+            providers[name] = content
+            continue
+        existing = game_dir / spec.filename
+        if existing.is_file() and not existing.is_symlink() and sha256_file(existing) == spec.sha256:
+            providers[spec.filename] = existing.read_bytes()
+            continue
+        if spec.required:
+            raise ValueError(
+                f"{mod.name} requires {spec.label} ({spec.filename}). "
+                f"Download it locally from {spec.source_url or 'the vendor release'} and select it."
+            )
+    return providers
 
 
 def check_mod_conflicts(enabled_mods: list[ModPackage]) -> None:
@@ -427,26 +486,29 @@ def deploy_to_steam(
         elif sha256_file(exe) != STOCK_EXE_SHA256:
             raise ValueError(f"Expected untouched stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
 
-        # Validate all required provider DLLs before touching the game directory.
+        # Install eligible unchecked mods as disabled when the in-game menu is selected.
+        # A mod with a missing required vendor DLL still needs desktop setup first.
+        enabled_ids = {mod.id for mod in enabled_mods}
         providers: dict[str, bytes] = {}
         for mod in enabled_mods:
-            for spec in mod.providers:
-                supplied = provider_paths.get(spec.id)
-                if supplied is not None:
-                    name, content = read_verified_provider(
-                        supplied.expanduser().resolve(), spec.filename, spec.sha256, spec.label
-                    )
-                    providers[name] = content
+            providers.update(_verified_providers(mod, game_dir, provider_paths))
+
+        installed = list(enabled_mods)
+        if INGAME_CONTROL_ID in enabled_ids:
+            for mod in discover_mods(kit_dir, data_dir):
+                if mod.id in enabled_ids:
                     continue
-                existing = game_dir / spec.filename
-                if existing.is_file() and not existing.is_symlink() and sha256_file(existing) == spec.sha256:
-                    providers[spec.filename] = existing.read_bytes()
+                if mod.steam_build_id != BUILD_ID or mod.stock_exe_sha256 != STOCK_EXE_SHA256:
                     continue
-                if spec.required:
-                    raise ValueError(
-                        f"{mod.name} requires {spec.label} ({spec.filename}). "
-                        f"Download it locally from {spec.source_url or 'the vendor release'} and select it."
-                    )
+                try:
+                    extra = _verified_providers(mod, game_dir, provider_paths)
+                except (OSError, ValueError):
+                    continue
+                if any(name in providers and providers[name] != content for name, content in extra.items()):
+                    continue
+                installed.append(mod)
+                providers.update(extra)
+        installed_ids = {mod.id for mod in installed}
 
         # Read previous deployment state so removed mods/providers are cleaned cleanly.
         prev_mods: set[str] = set()
@@ -464,16 +526,15 @@ def deploy_to_steam(
         host_bytes = host_dll.read_bytes()
         atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
 
-        # 2. Deploy enabled plugin folders under <game_dir>/mods/<id>/ (preserving untouched third-party folders).
+        # 2. Deploy plugin folders under <game_dir>/mods/<id>/, preserving third-party folders.
         mods_dst = game_dir / "mods"
         mods_dst.mkdir(exist_ok=True)
-        enabled_ids = {m.id for m in enabled_mods}
-        for stale_id in prev_mods - enabled_ids:
+        for stale_id in prev_mods - installed_ids:
             stale_dir = mods_dst / stale_id
             if stale_dir.is_dir() and not stale_dir.is_symlink():
                 shutil.rmtree(stale_dir)
 
-        for mod in enabled_mods:
+        for mod in installed:
             dst = mods_dst / mod.id
             if dst.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink: {dst}")
@@ -490,8 +551,8 @@ def deploy_to_steam(
             atomic_write(game_dir / fname, content)
 
         # 4. Write dt_mods.toml and loader state receipt.
-        ordered = sorted(enabled_mods, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
-        atomic_write(game_dir / CONFIG_FILENAME, _format_dt_mods_toml(ordered, priorities).encode("utf-8"))
+        ordered = sorted(installed, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
+        atomic_write(game_dir / CONFIG_FILENAME, _format_dt_mods_toml(ordered, enabled_ids, priorities).encode("utf-8"))
 
         state = {
             "schema": 2,
@@ -499,8 +560,8 @@ def deploy_to_steam(
             "host_dll": HOST_DLL_NAME,
             "host_sha256": sha256_file(game_dir / HOST_DLL_NAME),
             "build_id": BUILD_ID,
-            "enabled_mods": [m.id for m in ordered],
-            "managed_mods": sorted(enabled_ids),
+            "enabled_mods": [m.id for m in ordered if m.id in enabled_ids],
+            "managed_mods": sorted(installed_ids),
             "managed_providers": sorted(providers),
         }
         atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
@@ -523,7 +584,8 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
             except (OSError, json.JSONDecodeError):
                 pass
 
-        for fname in (HOST_DLL_NAME, CONFIG_FILENAME, LOG_FILENAME, STATE_FILENAME, *managed_providers):
+        for fname in (HOST_DLL_NAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME,
+                      INGAME_CONFIG_FILENAME + ".tmp", LOG_FILENAME, STATE_FILENAME, *managed_providers):
             target = game_dir / fname
             if target.is_file() and not target.is_symlink():
                 target.unlink()

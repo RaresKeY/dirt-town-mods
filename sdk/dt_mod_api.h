@@ -27,6 +27,7 @@ enum DtModResult : uint32_t {
     DT_MOD_ERR_NO_TRAMPOLINE_SPACE = 5u,
     DT_MOD_ERR_PROTECT_FAILED = 6u,
     DT_MOD_ERR_LIMIT_REACHED = 7u,
+    DT_MOD_ERR_STALE_CONFIGURATION = 8u,
 };
 
 enum DtLogLevel : uint32_t {
@@ -36,6 +37,12 @@ enum DtLogLevel : uint32_t {
 };
 
 typedef void (*DtGraphicsRowFn)(void* settings_ptr, float row_height, void* user_data);
+
+typedef struct DtModChoice {
+    const char* id;
+    const char* name;
+    uint8_t enabled;
+} DtModChoice;
 
 typedef struct DtHostApi {
     uint32_t api_version;
@@ -104,6 +111,11 @@ typedef struct DtHostApi {
     /* Register a composable UI callback rendered at the bottom of Settings -> Graphics.
      * Multiple plugins can register rows without colliding on Graphics UI offsets. */
     uint32_t (*register_graphics_row)(DtGraphicsRowFn callback, void* user_data);
+    /* Optional ABI v1 tail. Check struct_size before using it.
+     * Enumerate installed plugins in stable order until the call returns false.
+     * Save an enabled flag for every row in that same order for the next launch. */
+    bool (*read_mod_choice)(size_t index, DtModChoice* choice);
+    uint32_t (*save_mod_choices)(const uint8_t* enabled, size_t count);
 } DtHostApi;
 
 typedef uint32_t (*DtModInitFn)(const DtHostApi* api);

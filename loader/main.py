@@ -16,6 +16,7 @@ if str(LOADER_DIR) not in sys.path:
     sys.path.insert(0, str(LOADER_DIR))
 
 from core import (  # noqa: E402
+    INGAME_CONTROL_ID,
     default_data_dir,
     deploy_to_steam,
     discover_mods,
@@ -154,7 +155,7 @@ def main() -> int:
                 print(f"Depot diffs : {len(st.missing_stock_files)} file(s)")
         elif args.command in ("apply", "install"):
             mods = discover_mods(kit_dir, data_dir)
-            chosen = select_mods(mods, args.mod) if args.mod else mods
+            chosen = select_mods(mods, args.mod) if args.mod else [m for m in mods if m.id != INGAME_CONTROL_ID]
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx

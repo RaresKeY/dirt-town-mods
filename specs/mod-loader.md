@@ -23,10 +23,10 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - **Never modifies `dirttown.exe` on disk** (no EXE patching and no EXE backup mutation required).
 - `deploy_to_steam()` enforces symmetric `conflicts` checks from `mod.json` (e.g. preventing `dlss` and `fsr` from being enabled simultaneously), validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
   1. `<game_dir>/version.dll`
-  2. `<game_dir>/mods/<id>/{mod.json, <plugin>.dll}` for every checked mod (removing previously loader-managed unchecked mods while preserving any manual third-party folders in `mods/`)
+  2. `<game_dir>/mods/<id>/{mod.json, <plugin>.dll}` for every checked mod. When In-game Mod Control is checked, the loader also installs unchecked compatible imports that have all required vendor DLLs and marks them disabled. It preserves manual third-party folders in `mods/`.
   3. Verified provider DLLs beside `dirttown.exe` (cleaning stale previously managed providers)
   4. `<game_dir>/dt_mods.toml` (`[enabled]` and `[priority]`) and `<game_dir>/.dt-mod-state.json`
-- `uninstall_from_steam()` removes `version.dll`, `dt_mods.toml`, `dt_mod_loader.log`, `.dt-mod-state.json`, loader-managed `mods/<id>/` directories, and loader-managed provider DLLs (leaving stock `dirttown.exe` and any third-party manual folders untouched).
+- `uninstall_from_steam()` removes `version.dll`, `dt_mods.toml`, `dt_mods.ingame.toml`, `dt_mod_loader.log`, `.dt-mod-state.json`, loader-managed `mods/<id>/` directories, and loader-managed provider DLLs (leaving stock `dirttown.exe` and any third-party manual folders untouched).
 
 ### 4. Mod Archive Import (`mod.json` schema v2)
 - Rejects path traversal (`..`, absolute paths, backslashes, drive prefixes), nested archives (ZIP/7z magic), excessive file counts (>128), and archives exceeding 64 MiB uncompressed.
@@ -35,9 +35,14 @@ The loader makes zero network requests, performs no auto-updates, and never down
 ### 5. UI, Portable Windows Bundle & CLI Fallbacks
 - CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `apply`/`install` with repeatable `--mod`, `uninstall`/`restore`, `--smoke-test`).
 - Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation and automatically uncheck mutually exclusive conflicting mods.
+- **In-game Mod Control** is a separate import and starts unchecked. The graphics
+  settings remain with their owning mods. This plugin adds a title-screen **MODS**
+  button and F6 menu with a checkbox per installed mod and an Apply action.
+  The loader uses saved in-game choices when the desktop app opens. A new desktop
+  deployment takes precedence over previous in-game changes.
 - `scripts/build_windows_portable.py` bundles hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`) with unpacked `Lib/` (zero nested archives, zero LGPLv3 libraries), `runtime/version.dll`, `sdk/dt_mod_api.h`, and `Start Loader.cmd` (`python\pythonw.exe -I` for GUI / `python\python.exe -I` for CLI args).
 
 ## Qualification Limits
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.
 - Windows CI builds the portable Windows x64 ZIP with `runtime/version.dll`, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
-- Live Windows NVIDIA D3D12 game execution (Bottles or physical Windows GPU host) remains open in [TODO.md](../TODO.md).
+- Live NVIDIA D3D12 gameplay testing on native Windows is planned. [Roadmap](../ROADMAP.md)

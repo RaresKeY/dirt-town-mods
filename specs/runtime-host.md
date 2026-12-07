@@ -21,7 +21,7 @@
    - Opens `<game_dir>/dt_mod_loader.log` (and mirrors entries to `OutputDebugStringA`).
    - Computes the SHA-256 of `dirttown.exe` on disk (matching `2c00bcf7...` -> `build_id = "27140130"`).
    - Allocates a W^X near-exe trampoline slab within ±2 GiB of `exe_base` so 5-byte relative `CALL`/`JMP` patches reach any plugin DLL regardless of ASLR placement.
-   - Discovers every `<game_dir>/mods/<id>/mod.json`, parses optional `<game_dir>/dt_mods.toml` (`[enabled]` and `[priority]`), sorts plugins by descending priority then lexicographical `id`, checks per-mod `steam_build_id` / `stock_exe_sha256` guards, loads each enabled plugin DLL with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)`, and invokes `dt_mod_init(&api)`.
+   - Discovers every `<game_dir>/mods/<id>/mod.json`, parses optional `<game_dir>/dt_mods.toml` (`[enabled]` and `[priority]`), sorts plugins by descending priority then lexicographical `id`, merges a matching in-game checkbox selection, checks per-mod `steam_build_id` / `stock_exe_sha256` guards, loads each enabled plugin DLL with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)`, and invokes `dt_mod_init(&api)`.
    - Jumps cleanly back to the restored `dirttown.exe` entry point.
 
 ## Plugin ABI v1 ([sdk/dt_mod_api.h](../sdk/dt_mod_api.h))
@@ -41,6 +41,15 @@ Key `DtHostApi` capabilities:
 - `hook_jump(site_rva, expected, length, replacement_fn, out_continue_addr)` — mid-function 5-byte relative jump hook with explicit conflict detection (`DT_MOD_ERR_CONFLICT`)
 - `register_graphics_row(callback, user_data)` — composable UI registration slot rendered at the bottom of **Settings → Graphics** so multiple mods can add Graphics controls without colliding on UI hook sites
 
+The ABI v1 optional tail exposes `read_mod_choice(index, out)` and
+`save_mod_choices(enabled, count)`. Check `struct_size` before using these callbacks.
+The host owns the installed mod list and validates the complete checkbox selection
+against manifest conflicts. The saved selection lives in `dt_mods.ingame.toml` and
+is linked to the SHA-256 of the desktop configuration. This keeps priorities and
+manual configuration intact and prevents an older running game from replacing
+choices from a newer desktop deployment. Native hooks are installed during game
+startup, so saved checkbox changes take effect on the next launch.
+
 ## Platform Notes
 
 - **Windows**: `version.dll` beside `dirttown.exe` loads automatically via standard Windows DLL search order.
@@ -54,3 +63,8 @@ Key `DtHostApi` capabilities:
 
 - `tests/test_host_and_verify.py` builds `version.dll` from source via `host/build.py` and asserts `kernel32.dll`-only imports and all 17 `version.dll` exports.
 - Live Steam Proton RTX verification confirmed `version.dll` running unmodified stock `dirttown.exe` with `mods/dlss/dlss.dll` AND a second simultaneous plugin chaining `SDL_DestroyGPUDevice` and registering a shared Graphics row (`Host bootstrap complete: 2 plugin(s) active.` + `NvAPI_D3D12_LaunchCubinShader: OK`).
+- On Steam Proton with an RTX 2080 Ti, the optional plugin opened the checkbox panel
+  from the title-screen MODS button and F6. Applying choices enabled Resolution
+  Picker and disabled Outline Toggle on restart. Disabling the menu plugin removed
+  the MODS button and F6 panel on the following launch. The Steam executable
+  matched its pinned SHA-256 throughout.

@@ -9,12 +9,14 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from core import (
+    INGAME_CONTROL_ID,
     ModPackage,
     ProviderSpec,
     deploy_to_steam,
     discover_mods,
     import_mod_zip,
     inspect_game,
+    saved_ingame_choices,
     uninstall_from_steam,
 )
 import steam
@@ -74,7 +76,7 @@ class TkLoaderApp:
         body = tk.Frame(root, bg=BG)
         body.pack(fill="both", expand=True, padx=12, pady=12)
 
-        left = tk.Frame(body, bg=BG, width=235)
+        left = tk.Frame(body, bg=BG, width=260)
         left.pack(side="left", fill="y", padx=(0, 12))
         left.pack_propagate(False)
         tk.Label(left, text="Mods (check to enable)", bg=BG, fg=MUTED, font=(UI_FONT, 9, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
@@ -148,7 +150,7 @@ class TkLoaderApp:
         self.status_var = tk.StringVar(value="Ready.")
         tk.Label(root, textvariable=self.status_var, bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w", padx=14, pady=6).pack(fill="x")
 
-        self.reload_mods()
+        self.reload_mods(restore_ingame=True)
         self.refresh_state()
 
     def _load_prefs(self) -> dict:
@@ -172,7 +174,9 @@ class TkLoaderApp:
     def enabled_mods(self) -> list[ModPackage]:
         return [m for m in self.mods if self.mod_check_vars.get(m.id) and self.mod_check_vars[m.id].get()]
 
-    def reload_mods(self) -> None:
+    def reload_mods(self, restore_ingame: bool = False) -> None:
+        game = self.game_var.get().strip()
+        saved = saved_ingame_choices(Path(game).expanduser()) if restore_ingame and game else {}
         self.mods = discover_mods(self.kit_dir, self.data_dir)
         for child in self.mods_box.winfo_children():
             child.destroy()
@@ -186,10 +190,12 @@ class TkLoaderApp:
         else:
             enabled_so_far: list[ModPackage] = []
             for mod in self.mods:
-                checked = bool(self.prefs.get(f"enabled:{mod.id}", True))
+                checked = saved.get(mod.id, bool(self.prefs.get(f"enabled:{mod.id}", mod.id != INGAME_CONTROL_ID)))
                 if checked and any(mod.id in m.conflicts or m.id in mod.conflicts for m in enabled_so_far):
                     checked = False
                     self.prefs[f"enabled:{mod.id}"] = False
+                if mod.id in saved:
+                    self.prefs[f"enabled:{mod.id}"] = checked
                 if checked:
                     enabled_so_far.append(mod)
                 var = tk.BooleanVar(value=checked)
@@ -215,7 +221,7 @@ class TkLoaderApp:
                     return _t
 
                 cb = tk.Checkbutton(
-                    self.mods_box, text=f"{mod.name} (v{mod.version})", variable=var,
+                    self.mods_box, text=mod.name, variable=var,
                     bg=FIELD, fg=FG, selectcolor=BTN, activebackground=FIELD, activeforeground=FG,
                     font=(UI_FONT, 9), anchor="w", command=make_toggle(mod, var),
                 )
@@ -306,7 +312,8 @@ class TkLoaderApp:
             return
         try:
             pkg = import_mod_zip(Path(chosen), self.data_dir)
-            self.prefs[f"enabled:{pkg.id}"] = True
+            if pkg.id != INGAME_CONTROL_ID:
+                self.prefs[f"enabled:{pkg.id}"] = True
             self._save_prefs()
             self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}).")
             self.status_var.set(f"Imported {pkg.name} v{pkg.version}.")

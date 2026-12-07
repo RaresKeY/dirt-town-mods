@@ -18,12 +18,12 @@ jobs:
           python-version: "3.12"
       - name: Install Clang/LLD cross-toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld llvm
-      - name: Run unit tests, freestanding host & all 5 Win64 plugin builds, and hygiene audit
+      - name: Run unit tests, freestanding host & all Win64 plugin builds, and hygiene audit
         run: python3 -m unittest discover -s tests -v
       - name: Build runtime plugin host (version.dll) and non-DXC plugin release ZIPs
         run: |
           python3 host/build.py --out dist/version.dll
-          python3 scripts/build_release.py --host-dll dist/version.dll --only outlines --only resolution-picker --only tow-optimization --out dist-zips
+          python3 scripts/build_release.py --host-dll dist/version.dll --only ingame-control --only outlines --only resolution-picker --only tow-optimization --out dist-zips
       - name: Run standalone public hygiene audit (source tree + built ZIPs)
         run: python3 scripts/audit_public_tree.py --dist dist-zips
       - name: Upload built version.dll for Windows packaging
