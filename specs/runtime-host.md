@@ -2,14 +2,14 @@
 
 ## Status & Scope
 
-- **Version**: `0.3.0` (`DT_HOST_API_VERSION = 1`)
+- **Version**: `0.3.1` (`DT_HOST_API_VERSION = 1`)
 - **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk and any number of independent native plugins (`mods/<id>/*.dll`) can load and compose cleanly at startup.
 
 ## Why `version.dll`
 
 - `dirttown.exe` imports `VERSION.dll` directly (`GetFileVersionInfoA`, `GetFileVersionInfoSizeA`, `VerQueryValueA`), and `version.dll` is not a Windows `KnownDLL`.
-- The compiled `version.dll` (~31 KiB) is freestanding Win64 C++20/x86-64 with **zero CRT** and **zero network imports** (`kernel32.dll` is its sole import DLL).
+- The compiled `version.dll` (~35 KiB) is freestanding Win64 C++20/x86-64 with **zero CRT** and **zero network imports** (`kernel32.dll` is its sole import DLL).
 - All 17 standard Windows `version.dll` exports are transparently forwarded to `%SystemRoot%\System32\version.dll` via tail-jump stubs in [host/version_proxy.S](../host/version_proxy.S).
 
 ## Loader-Lock-Safe Bootstrap Flow
@@ -68,3 +68,8 @@ startup, so saved checkbox changes take effect on the next launch.
   Picker and disabled Outline Toggle on restart. Disabling the menu plugin removed
   the MODS button and F6 panel on the following launch. The Steam executable
   matched its pinned SHA-256 throughout.
+- A separate manual-install test on Steam Proton copied the runtime and files
+  for three plugins into a stock build `27140130` fixture without a desktop
+  deployment or `dt_mods.toml`. F6 saved a disabled Outline Toggle choice. On
+  restart the runtime skipped Outline Toggle and kept In-game Mod Control and
+  Resolution Picker active. All stock file checksums matched after the test.
