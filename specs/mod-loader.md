@@ -19,11 +19,11 @@ The loader makes zero network requests, performs no auto-updates, and never down
 
 ### 3. Non-Destructive Multi-Mod Deployment & Clean Uninstall
 - Acquires a non-blocking exclusive lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) under `<data_dir>/loader.lock`.
-- Verifies all 136 stock depot files in `stock-files.sha256` (optional `--skip-depot-verify` checks only `dirttown.exe`) before deploying.
+- Verifies all 136 stock depot files in `stock-files.sha256` (optional `--skip-depot-verify` checks only `dirttown.exe`) before deploying. If verification fails in either mode, the game files and any existing deployment stay intact.
 - **Never modifies `dirttown.exe` on disk** (no EXE patching and no EXE backup mutation required).
-- `deploy_to_steam()` enforces symmetric `conflicts` checks from `mod.json` (e.g. preventing `dlss` and `fsr` from being enabled simultaneously), validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
+- `deploy_to_steam()` enforces symmetric `conflicts` checks (e.g. preventing `dlss` and `fsr` from being enabled simultaneously) and `requires` dependency checks from `mod.json` (e.g. requiring `core-mp-optimizations` whenever `sixteen-player-coop` is enabled; enforced again at runtime by `version.dll` for both startup loading and in-game toggling), validates `runtime/version.dll` (Win64 PE32+ DLL) and all required user-supplied provider DLL SHA-256 digests before writing anything to `<game_dir>`, then atomically (`*.dt-tmp` + `os.replace()`) deploys:
   1. `<game_dir>/version.dll`
-  2. `<game_dir>/mods/<id>/{mod.json, <plugin>.dll}` for every checked mod. When In-game Mod Control is checked, the loader also installs unchecked compatible imports that have all required vendor DLLs and marks them disabled. It preserves manual third-party folders in `mods/`.
+  2. `<game_dir>/mods/<id>/{mod.json, <plugin>.dll}` plus any validated non-executable runtime files declared in `mod.json`'s optional `"assets"` array (e.g. `assets/qh400_mesh.qh4m`, `assets/audio/*.wav`) for every checked mod. When In-game Mod Control is checked, the loader also installs unchecked compatible imports that have all required vendor DLLs and marks them disabled. It preserves manual third-party folders in `mods/`.
   3. Verified provider DLLs beside `dirttown.exe` (cleaning stale previously managed providers)
   4. `<game_dir>/dt_mods.toml` (`[enabled]` and `[priority]`) and `<game_dir>/.dt-mod-state.json`
 - `uninstall_from_steam()` removes `version.dll`, `dt_mods.toml`, `dt_mods.ingame.toml`, `dt_mod_loader.log`, `.dt-mod-state.json`, loader-managed `mods/<id>/` directories, and loader-managed provider DLLs (leaving stock `dirttown.exe` and any third-party manual folders untouched).

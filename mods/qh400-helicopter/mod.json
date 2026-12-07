@@ -1,0 +1,30 @@
+{
+  "schema": 2,
+  "id": "qh400-helicopter",
+  "name": "Dirt Town Quartz QH-400 Utility Helicopter",
+  "version": "0.1.0",
+  "summary": "Flyable Quartz QH-400 twin-turbine utility helicopter with 6-DOF rotor aerodynamics, Dirt Town-inspired Dual-Hand/Farm-Sim Mouse/Classic WASD/Gamepad controls, 30 articulated parts, dynamic aviation lamps, and 48 kHz spatialized audio.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "plugin": {
+    "dll": "qh400_heli.dll",
+    "abi_version": 1,
+    "priority": 20
+  },
+  "assets": [
+    "assets/qh400_mesh.qh4m",
+    "assets/audio/rotor_slap_cab.wav",
+    "assets/audio/rotor_slap_ext.wav",
+    "assets/audio/rotor_thump_cab.wav",
+    "assets/audio/rotor_thump_ext.wav",
+    "assets/audio/skid_touchdown.wav",
+    "assets/audio/tail_rotor_ext.wav",
+    "assets/audio/turbine_cab.wav",
+    "assets/audio/turbine_ext.wav",
+    "assets/audio/turbine_start.wav",
+    "assets/audio/turbine_stop.wav"
+  ],
+  "conflicts": [],
+  "providers": []
+}

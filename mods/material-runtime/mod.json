@@ -1,0 +1,17 @@
+{
+  "schema": 2,
+  "id": "material-runtime",
+  "name": "Dirt Town Material & Shader Runtime",
+  "version": "0.1.0",
+  "summary": "Core SDL3 GPU shader-override and 1K material-atlas runtime plugin. Required by Dirt Town procedural surface shader and 1K PBR texture packs; adds live Settings -> Graphics -> Textures (On/Off) and live Material Pack switching.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "plugin": {
+    "dll": "material_runtime.dll",
+    "abi_version": 1,
+    "priority": 60
+  },
+  "conflicts": [],
+  "providers": []
+}

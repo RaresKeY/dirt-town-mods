@@ -25,15 +25,21 @@ FORBIDDEN_PATTERNS = (
 )
 
 FORBIDDEN_TRACKED_EXTENSIONS = {
-    ".exe", ".dll", ".dxil", ".pack", ".patch", ".zip", ".7z", ".rar",
+    ".exe", ".dll", ".dxil", ".dxilpatch", ".dtmat", ".pack", ".patch", ".zip", ".7z", ".rar",
     ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
 }
 
 DOCUMENTATION_PNGS = {
+    "mods/qh400-helicopter/qh400-showcase.png",
     "mods/tow-optimization/tow-chain-benchmarks.png",
     "mods/tow-optimization/tow-chain-benchmarks-v2.png",
 }
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+QH4M_MAGIC = b"QH4M"
+DTDP_MAGIC = b"DTDP0001"
+DTMAT_MAGIC = b"DTMT\x01\x00\x00\x00"
+ALLOWED_MOD_ASSET_EXTENSIONS = {".qh4m", ".wav"}
+ALLOWED_SHADER_PACK_EXTENSIONS = {".dxilpatch", ".dtmat"}
 
 FORBIDDEN_GAME_OR_VENDOR_FILES = {
     "dirttown.exe",
@@ -94,6 +100,13 @@ def audit_tree(repo: Path) -> list[str]:
         if raw[:2] == b"MZ" or raw[:4] == b"\x7fELF" or raw[:4] == b"DXBC":
             findings.append(f"{rel}: forbidden binary header {raw[:4]!r}")
             continue
+        ext = path.suffix.lower()
+        if ext in ALLOWED_MOD_ASSET_EXTENSIONS:
+            if ext == ".qh4m" and raw[:4] != QH4M_MAGIC:
+                findings.append(f"{rel}: invalid .qh4m mesh header {raw[:4]!r}")
+            elif ext == ".wav" and not (raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"):
+                findings.append(f"{rel}: invalid .wav header {raw[:12]!r}")
+            continue
         text = raw.decode("utf-8", errors="ignore")
         findings.extend(scan_text(rel, text))
     return findings
@@ -111,6 +124,16 @@ def _declared_plugin_dll(zf: zipfile.ZipFile) -> str | None:
         if isinstance(dll, str) and "/" not in dll and dll.lower().endswith(".dll"):
             return dll
     return None
+
+
+def _declared_shader_pack(zf: zipfile.ZipFile) -> bool:
+    if "mod.json" not in zf.namelist():
+        return False
+    try:
+        meta = json.loads(zf.read("mod.json").decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return meta.get("schema") == 2 and isinstance(meta.get("shader_pack"), dict)
 
 
 def _is_allowed_release_binary(zip_name: str, member_name: str, declared_plugin_dll: str | None) -> bool:
@@ -134,10 +157,19 @@ def audit_dist(dist_dir: Path) -> list[str]:
     for zpath in zips:
         with zipfile.ZipFile(zpath, "r") as zf:
             declared_dll = _declared_plugin_dll(zf)
+            is_shader_pack = _declared_shader_pack(zf)
             for info in zf.infolist():
                 if info.is_dir():
                     continue
                 name = info.filename
+                ext = Path(name).suffix.lower()
+                # Read only header for large .dtmat GPU texture atlases to avoid buffering 214 MiB per audit.
+                if is_shader_pack and ext == ".dtmat":
+                    with zf.open(info, "r") as stream:
+                        hdr = stream.read(16)
+                    if not hdr.startswith(DTMAT_MAGIC):
+                        findings.append(f"{zpath.name}:{name}: invalid .dtmat GPU atlas header")
+                    continue
                 data = zf.read(info)
                 for magic in NESTED_ARCHIVE_MAGICS:
                     if data.startswith(magic):
@@ -151,9 +183,23 @@ def audit_dist(dist_dir: Path) -> list[str]:
                     for magic in FORBIDDEN_BINARY_MAGICS:
                         if data.startswith(magic):
                             findings.append(f"{zpath.name}:{name}: forbidden native executable/DLL ({magic!r})")
-                    if Path(name).suffix.lower() in {".exe", ".dll", ".dxil", ".pack", ".patch", ".pyc", ".png"}:
+                    if ext in {".exe", ".dll", ".dxil", ".pack", ".patch", ".pyc", ".png"}:
                         findings.append(f"{zpath.name}:{name}: forbidden packaged file type")
-                if not allowed_bin and not name.startswith("python/"):
+                    if ext == ".dxilpatch":
+                        if not is_shader_pack or not data.startswith(DTDP_MAGIC):
+                            findings.append(f"{zpath.name}:{name}: invalid or undeclared .dxilpatch")
+                    if ext == ".dtmat":
+                        findings.append(f"{zpath.name}:{name}: undeclared .dtmat outside shader_pack")
+                    if ext == ".qh4m" and data[:4] != QH4M_MAGIC:
+                        findings.append(f"{zpath.name}:{name}: invalid .qh4m mesh header")
+                    if ext == ".wav" and not (data[:4] == b"RIFF" and data[8:12] == b"WAVE"):
+                        findings.append(f"{zpath.name}:{name}: invalid .wav header")
+                if (
+                    not allowed_bin
+                    and not name.startswith("python/")
+                    and ext not in ALLOWED_MOD_ASSET_EXTENSIONS
+                    and ext not in ALLOWED_SHADER_PACK_EXTENSIONS
+                ):
                     findings.extend(scan_text(f"{zpath.name}:{name}", data.decode("utf-8", errors="ignore")))
     return findings
 

@@ -225,8 +225,14 @@ class Window(QMainWindow):
         if 0 <= row < len(self.mods):
             mod = self.mods[row]
             conflict_txt = f" · Exclusive with: {', '.join(mod.conflicts)}" if mod.conflicts else ""
+            req_txt = f" · Requires: {', '.join(mod.requires)}" if mod.requires else ""
+            if mod.shader_pack:
+                atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
+                kind_txt = f"Shader pack: mods/{mod.id}/ ({len(mod.shader_pack.patch_files)} shaders{atlas_txt})"
+            else:
+                kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
             self.summary.setText(
-                f"{mod.summary}\nPlugin: mods/{mod.id}/{mod.plugin_dll_name} · Target build {mod.steam_build_id}{conflict_txt}."
+                f"{mod.summary}\n{kind_txt} · Target build {mod.steam_build_id}{req_txt}{conflict_txt}."
             )
         else:
             self.summary.setText("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town plugins.")
@@ -242,6 +248,11 @@ class Window(QMainWindow):
                     if it and it.checkState() == Qt.CheckState.Checked:
                         it.setCheckState(Qt.CheckState.Unchecked)
                         self.append_log(f"Unchecked {other.name} (conflicts with {chosen.name}).")
+                if other.id in chosen.requires:
+                    it = self.mod_list.item(i)
+                    if it and it.checkState() != Qt.CheckState.Checked:
+                        it.setCheckState(Qt.CheckState.Checked)
+                        self.append_log(f"Auto-enabled {other.name} (required by {chosen.name}).")
             self.mod_list.blockSignals(False)
         for i, mod in enumerate(self.mods):
             it = self.mod_list.item(i)

@@ -211,11 +211,23 @@ class TkLoaderApp:
                                         ov.set(False)
                                         self.prefs[f"enabled:{other.id}"] = False
                                         self.append_log(f"Unchecked {other.name} (conflicts with {m.name}).")
+                                if other.id in m.requires:
+                                    ov = self.mod_check_vars.get(other.id)
+                                    if ov and not ov.get():
+                                        ov.set(True)
+                                        self.prefs[f"enabled:{other.id}"] = True
+                                        self.append_log(f"Auto-enabled {other.name} (required by {m.name}).")
                         self.prefs[f"enabled:{m.id}"] = bool(v.get())
                         self._save_prefs()
                         conflict_txt = f" · Exclusive with: {', '.join(m.conflicts)}" if m.conflicts else ""
+                        req_txt = f" · Requires: {', '.join(m.requires)}" if m.requires else ""
+                        if m.shader_pack:
+                            atlas_txt = " + 1K GPU atlas" if m.shader_pack.atlas else ""
+                            kind_txt = f"Shader pack: mods/{m.id}/ ({len(m.shader_pack.patch_files)} shaders{atlas_txt})"
+                        else:
+                            kind_txt = f"Plugin: mods/{m.id}/{m.plugin_dll_name}"
                         self.summary_var.set(
-                            f"{m.summary}\nPlugin: mods/{m.id}/{m.plugin_dll_name} · Target build {m.steam_build_id}{conflict_txt}."
+                            f"{m.summary}\n{kind_txt} · Target build {m.steam_build_id}{req_txt}{conflict_txt}."
                         )
                         self.rebuild_providers()
                     return _t
@@ -227,7 +239,11 @@ class TkLoaderApp:
                 )
                 cb.pack(fill="x", pady=2)
             first = self.mods[0]
-            self.summary_var.set(f"{first.summary}\nPlugin: mods/{first.id}/{first.plugin_dll_name} · Target build {first.steam_build_id}.")
+            first_kind = (
+                f"Shader pack: mods/{first.id}/ ({len(first.shader_pack.patch_files)} shaders)"
+                if first.shader_pack else f"Plugin: mods/{first.id}/{first.plugin_dll_name}"
+            )
+            self.summary_var.set(f"{first.summary}\n{first_kind} · Target build {first.steam_build_id}.")
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:

@@ -1,0 +1,6 @@
+id = "materials-combined"
+name = "1K Combined PBR Materials"
+category = "materials"
+priority = 100
+enabled = true
+description = "20 1K PBR surfaces with hex anti-tiling, 1K vehicles/foliage, and motion-locked particles across 25 shaders."

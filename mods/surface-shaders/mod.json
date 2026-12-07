@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "id": "surface-shaders",
+  "name": "Dirt Town Procedural Surface Shaders",
+  "version": "0.1.0",
+  "summary": "7 pure-HLSL procedural ground and terrain shaders adding soil grain, micro-relief, rock strata, and wet/dry earth contrast with zero texture atlas overhead and zero AI-generated assets.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "shader_pack": {
+    "patches_dir": "patches",
+    "mod_toml": "mod.toml",
+    "atlas": null,
+    "priority": 40
+  },
+  "requires": ["material-runtime"],
+  "conflicts": [],
+  "providers": []
+}

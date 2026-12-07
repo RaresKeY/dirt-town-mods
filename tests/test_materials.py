@@ -1,0 +1,318 @@
+"""Unit tests for DXIL delta patching, Material & Shader Runtime, and shader-pack loader flows."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+LOADER_DIR = ROOT / "loader"
+sys.path.insert(0, str(LOADER_DIR))
+
+import core  # noqa: E402
+import dxilpatch  # noqa: E402
+from verify import sha256_bytes, verify_win64_dll  # noqa: E402
+
+
+def _make_win64_dll(tag: bytes) -> bytes:
+    buf = bytearray(0x200)
+    buf[0:2] = b"MZ"
+    pe_off = 0x80
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off:pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 0, 0, 0, 0, 0xF0, 0x2022)
+    struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+    buf[0x1C0:0x1C0 + len(tag)] = tag
+    return bytes(buf)
+
+
+def _make_synthetic_dtmat(width: int = 16, layers: int = 16) -> bytes:
+    mips = width.bit_length()
+    one_layer = sum((width >> m) * (width >> m) * 4 for m in range(mips))
+    one_array = one_layer * layers
+    total = one_array * 2
+    hdr = struct.pack("<4s7I", b"DTMT", 1, width, width, layers, mips, 2, total)
+    return hdr + (b"\x80" * total)
+
+
+def _make_shader_pack_zip(
+    dest: Path,
+    pack_id: str,
+    name: str,
+    stock_exe_sha: str,
+    patches: dict[str, bytes],
+    atlas: bytes | None = None,
+    priority: int = 50,
+    include_raw_dxil: bool = False,
+) -> None:
+    manifest = {
+        "schema": 2,
+        "id": pack_id,
+        "name": name,
+        "version": "0.1.0",
+        "summary": f"Synthetic shader pack {pack_id}",
+        "steam_app_id": "5275590",
+        "steam_build_id": "27140130",
+        "stock_exe_sha256": stock_exe_sha,
+        "shader_pack": {
+            "patches_dir": "patches",
+            "mod_toml": "mod.toml",
+            "atlas": "materials.dtmat" if atlas is not None else None,
+            "priority": priority,
+        },
+        "requires": ["material-runtime"],
+        "conflicts": [],
+        "providers": [],
+    }
+    mod_toml = (
+        f'id = "{pack_id}"\n'
+        f'name = "{name}"\n'
+        'category = "materials"\n'
+        f"priority = {priority}\n"
+        "enabled = true\n"
+    ).encode("utf-8")
+    files: dict[str, bytes] = {
+        "mod.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+        "mod.toml": mod_toml,
+    }
+    for stem, patch_bytes in patches.items():
+        files[f"patches/{stem}.dxilpatch"] = patch_bytes
+    if include_raw_dxil:
+        files["patches/illegal.dxil"] = b"DXBC" + b"\x00" * 60
+    if atlas is not None:
+        files["materials.dtmat"] = atlas
+    sums = "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(files.items())).encode("utf-8")
+    files["SHA256SUMS"] = sums
+    with zipfile.ZipFile(dest, "w") as zf:
+        for fname, data in files.items():
+            zf.writestr(fname, data)
+
+
+class TestMaterialsPipeline(unittest.TestCase):
+    def test_dxilpatch_bit_shifted_roundtrip_and_tamper_guards(self):
+        stock = bytes((i * 73 + 19) & 0xFF for i in range(4096))
+        # Simulate LLVM bitcode LSB-first bit-shift by 3 bits after inserting an HLSL block.
+        shifted_tail = ((int.from_bytes(stock[256:], "little") << 3) & ((1 << (len(stock[256:]) * 8)) - 1)).to_bytes(
+            len(stock) - 256, "little"
+        )
+        target = stock[:256] + b"NEW_HLSL_BLOCK_1234567890" + shifted_tail
+
+        patch = dxilpatch.build_dxil_patch(stock, target)
+        meta = dxilpatch.inspect_dxil_patch(patch)
+        self.assertEqual(meta["target_size"], len(target))
+        self.assertLess(len(patch), len(target) // 2)
+        self.assertEqual(dxilpatch.apply_dxil_patch(stock, patch), target)
+
+        # Wrong stock file must be rejected cleanly.
+        wrong_stock = bytes([stock[0] ^ 1]) + stock[1:]
+        with self.assertRaisesRegex(ValueError, "Stock DXIL SHA-256 mismatch"):
+            dxilpatch.apply_dxil_patch(wrong_stock, patch)
+
+        # Corrupted target SHA-256 in header must be rejected.
+        bad_hash = bytearray(patch)
+        bad_hash[40] ^= 0xFF
+        with self.assertRaisesRegex(ValueError, "Reconstructed DXIL SHA-256 mismatch"):
+            dxilpatch.apply_dxil_patch(stock, bytes(bad_hash))
+
+        # Bad magic rejected.
+        with self.assertRaisesRegex(ValueError, "Unsupported DXIL patch magic"):
+            dxilpatch.inspect_dxil_patch(b"BADMAGIC" + patch[8:])
+
+    def test_shader_pack_import_reconstruct_deploy_and_uninstall(self):
+        stock_exe = b"SYNTH_STOCK_EXE_MAT_" + bytes(range(64))
+        stock_exe_sha = sha256_bytes(stock_exe)
+        stock_terrain = b"DXBC" + bytes((i * 31 + 7) & 0xFF for i in range(512))
+        target_terrain = b"DXBC" + b"MODIFIED_TERRAIN_" + stock_terrain[21:]
+        terrain_patch = dxilpatch.build_dxil_patch(stock_terrain, target_terrain)
+        atlas_bytes = _make_synthetic_dtmat(width=16, layers=16)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_exe_sha):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(_make_win64_dll(b"HOST"))
+            game_dir = root / "Dirt Town"
+            (game_dir / "shaders").mkdir(parents=True)
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (game_dir / "shaders/terrain_fs.dxil").write_bytes(stock_terrain)
+            data_dir = root / "data"
+
+            # Reject shader packs carrying raw .dxil bytecode.
+            bad_zip = root / "bad_pack.zip"
+            _make_shader_pack_zip(
+                bad_zip, "bad-pack", "Bad Pack", stock_exe_sha,
+                {"terrain_fs": terrain_patch}, include_raw_dxil=True,
+            )
+            with self.assertRaisesRegex(ValueError, "Raw .dxil"):
+                core.import_mod_zip(bad_zip, data_dir)
+
+            # Import material-runtime plugin + combined shader pack.
+            rt_zip = root / "material-runtime.zip"
+            rt_manifest = {
+                "schema": 2,
+                "id": "material-runtime",
+                "name": "Dirt Town Material & Shader Runtime",
+                "version": "0.1.0",
+                "summary": "Runtime",
+                "steam_app_id": "5275590",
+                "steam_build_id": "27140130",
+                "stock_exe_sha256": stock_exe_sha,
+                "plugin": {"dll": "material_runtime.dll", "abi_version": 1, "priority": 60},
+                "conflicts": [],
+                "providers": [],
+            }
+            rt_dll = _make_win64_dll(b"MAT_RUNTIME")
+            with zipfile.ZipFile(rt_zip, "w") as zf:
+                zf.writestr("mod.json", json.dumps(rt_manifest))
+                zf.writestr("material_runtime.dll", rt_dll)
+            pkg_rt = core.import_mod_zip(rt_zip, data_dir)
+
+            pack_zip = root / "materials-combined.zip"
+            _make_shader_pack_zip(
+                pack_zip, "materials-combined", "1K Combined PBR Materials", stock_exe_sha,
+                {"terrain_fs": terrain_patch}, atlas=atlas_bytes, priority=100,
+            )
+            pkg_pack = core.import_mod_zip(pack_zip, data_dir)
+            self.assertTrue(pkg_pack.is_shader_pack)
+
+            # Enabling shader pack without material-runtime must fail cleanly.
+            with self.assertRaisesRegex(ValueError, "requires material-runtime"):
+                core.deploy_to_steam(game_dir, [pkg_pack], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+
+            # Deploying both reconstructs exact target DXIL locally and writes dt_materials.toml.
+            state = core.deploy_to_steam(
+                game_dir, [pkg_rt, pkg_pack], kit_dir, data_dir, LOADER_DIR, verify_depot=False
+            )
+            self.assertEqual(state["enabled_mods"], ["materials-combined", "material-runtime"])
+            # Stock game shaders & exe remain 100% untouched.
+            self.assertEqual((game_dir / "shaders/terrain_fs.dxil").read_bytes(), stock_terrain)
+            self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_exe)
+            # Reconstructed shader & GPU atlas deployed cleanly under mods/materials-combined/.
+            self.assertEqual(
+                (game_dir / "mods/materials-combined/shaders/terrain_fs.dxil").read_bytes(),
+                target_terrain,
+            )
+            self.assertEqual(
+                (game_dir / "mods/materials-combined/materials.dtmat").read_bytes(),
+                atlas_bytes,
+            )
+            self.assertIn('"material-runtime" = true', (game_dir / "dt_mods.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("materials-combined", (game_dir / "dt_mods.toml").read_text(encoding="utf-8"))
+            self.assertIn('"materials-combined" = true', (game_dir / "dt_materials.toml").read_text(encoding="utf-8"))
+
+            # Uninstall cleans dt_materials.toml and managed shader packs while keeping stock files untouched.
+            core.uninstall_from_steam(game_dir, data_dir)
+            self.assertFalse((game_dir / "dt_materials.toml").exists())
+            self.assertFalse((game_dir / "mods/materials-combined").exists())
+            self.assertEqual((game_dir / "shaders/terrain_fs.dxil").read_bytes(), stock_terrain)
+
+    def test_material_runtime_dll_builds_freestanding_and_clean(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dll = Path(td) / "material_runtime.dll"
+            subprocess.run(
+                [sys.executable, str(ROOT / "mods/material-runtime/build.py"), "--out", str(out_dll)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            verify_win64_dll(out_dll)
+            dump = subprocess.run(
+                ["llvm-objdump", "-p", str(out_dll)],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            dll_names = [line.split("DLL Name:", 1)[1].strip().lower() for line in dump.splitlines() if "DLL Name:" in line]
+            self.assertEqual(dll_names, ["kernel32.dll"])
+            self.assertIn("dt_mod_init", dump)
+
+    def test_material_core_native_unit_checks(self):
+        harness = r"""
+#include "material_core.h"
+#include <assert.h>
+#include <string.h>
+
+static bool always_exists(const char*, void*) { return true; }
+
+int main() {
+    using namespace dt_mat;
+    MaterialState st{};
+    reset_state(st);
+    str_copy(st.game_dir, sizeof(st.game_dir), "C:/Games/Dirt Town");
+
+    PackEntry p1{}, p2{};
+    const char* m1 = "id = \"surface-shaders\"\nname = \"Procedural\"\npriority = 40\nenabled = true\n";
+    const char* m2 = "id = \"materials-combined\"\nname = \"Combined 1K\"\npriority = 100\nenabled = true\n";
+    assert(parse_pack_manifest(m1, strlen(m1), "surface-shaders", p1));
+    assert(parse_pack_manifest(m2, strlen(m2), "materials-combined", p2));
+    p1.has_shaders = 1; p1.shader_count = 7;
+    p2.has_shaders = 1; p2.shader_count = 25; p2.has_atlas = 1;
+    assert(add_discovered_pack(st, p1));
+    assert(add_discovered_pack(st, p2));
+    sort_packs_by_priority(st);
+    assert(str_eq(st.packs[0].id, "materials-combined"));
+    assert(str_eq(st.packs[1].id, "surface-shaders"));
+
+    char resolved[kMaxPathLen];
+    assert(resolve_shader_override(st, "shaders/terrain_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials-combined/shaders/terrain_fs.dxil"));
+
+    // Path traversal stems must be rejected.
+    assert(!extract_shader_stem("shaders/..evil.dxil", resolved, sizeof(resolved)));
+
+    // Exclusive pack switch & config roundtrip.
+    assert(select_active_pack(st, "surface-shaders"));
+    assert(active_pack_index(st) == 1);
+    char toml[1024];
+    size_t n = serialize_materials_config(st, toml, sizeof(toml));
+    assert(n > 0);
+    MaterialState st2 = st;
+    select_active_pack(st2, "materials-combined");
+    assert(parse_materials_config(toml, n, st2));
+    assert(active_pack_index(st2) == 1);
+
+    // Valid & invalid .dtmat header checks.
+    DtMatHeader hdr{kDtMatMagic, kDtMatVersion, 1024, 1024, 20, 11, 2, 223696160u};
+    uint32_t arr_bytes = 0;
+    assert(validate_dtmat_header(hdr, arr_bytes));
+    assert(arr_bytes == 111848080u);
+    hdr.layers = 64;
+    assert(!validate_dtmat_header(hdr, arr_bytes));
+
+    // Textures config & env checks.
+    bool disabled = false;
+    assert(parse_textures_env("off", 3, disabled) && disabled);
+    assert(parse_textures_env("on", 2, disabled) && !disabled);
+    char tcfg[64];
+    size_t tn = serialize_textures_config(true, tcfg, sizeof(tcfg));
+    assert(parse_textures_config(tcfg, tn, disabled) && disabled);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "test_core.cpp"
+            exe = Path(td) / "test_core"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [
+                    "clang++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-I{ROOT / 'mods/material-runtime/src'}",
+                    str(src), str(ROOT / "mods/material-runtime/src/material_core.cpp"),
+                    "-o", str(exe),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

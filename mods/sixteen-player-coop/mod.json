@@ -1,0 +1,23 @@
+{
+  "schema": 2,
+  "id": "sixteen-player-coop",
+  "name": "Dirt Town 16-Player Co-op",
+  "version": "0.1.0",
+  "summary": "Expands Dirt Town co-op from 4 (stock) / 8 (host-limit ceiling) up to 16 players by lifting host admission and routing slots 8..15 cleanly through side tables across avatars, SteamIDs, roster RB-trees, hold pairs, replay windows, remote bed grain mass, and 16-bit P2P masks. Requires Core & Multiplayer Optimizations (core-mp-optimizations); pair with Tow-Chain Optimization (tow-optimization) as the second optimization for co-op tow chains.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27140130",
+  "stock_exe_sha256": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+  "plugin": {
+    "dll": "sixteen_player_coop.dll",
+    "abi_version": 1,
+    "priority": 55
+  },
+  "requires": [
+    "core-mp-optimizations"
+  ],
+  "recommended": [
+    "tow-optimization"
+  ],
+  "conflicts": [],
+  "providers": []
+}

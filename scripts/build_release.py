@@ -35,12 +35,31 @@ class PluginReleaseSpec:
 
 
 PLUGINS: tuple[PluginReleaseSpec, ...] = (
+    PluginReleaseSpec("core-mp-optimizations", "dirt-town-core-mp-optimizations", needs_dxc=False),
     PluginReleaseSpec("dlss", "dirt-town-dlss-dlaa", needs_dxc=True),
     PluginReleaseSpec("fsr", "dirt-town-fsr", needs_dxc=True),
     PluginReleaseSpec("ingame-control", "dirt-town-ingame-control"),
+    PluginReleaseSpec("material-runtime", "dirt-town-material-runtime", needs_dxc=False),
     PluginReleaseSpec("outlines", "dirt-town-outlines", needs_dxc=False),
+    PluginReleaseSpec("qh400-helicopter", "dirt-town-qh400-helicopter", needs_dxc=True),
     PluginReleaseSpec("resolution-picker", "dirt-town-resolution-picker", needs_dxc=False),
+    PluginReleaseSpec("sixteen-player-coop", "dirt-town-sixteen-player-coop", needs_dxc=False),
     PluginReleaseSpec("tow-optimization", "dirt-town-tow-optimization", needs_dxc=False),
+)
+
+
+@dataclass(frozen=True)
+class ShaderPackReleaseSpec:
+    slug: str
+    zip_stem: str
+    source_subdir: str
+    has_atlas: bool
+
+
+SHADER_PACKS: tuple[ShaderPackReleaseSpec, ...] = (
+    ShaderPackReleaseSpec("surface-shaders", "dirt-town-surface-shaders", "shaders-v2", has_atlas=False),
+    ShaderPackReleaseSpec("textures-atlas", "dirt-town-textures-atlas", "textures-v2", has_atlas=True),
+    ShaderPackReleaseSpec("materials-combined", "dirt-town-materials-combined", "combined-v2", has_atlas=True),
 )
 
 
@@ -54,6 +73,49 @@ def _load_module(name: str, path: Path):
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file_stream(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_zip_with_files(
+    dest: Path,
+    entries: dict[str, tuple[bytes, int]],
+    file_entries: dict[str, tuple[Path, int]] | None = None,
+) -> str:
+    """Write a deterministic flat ZIP supporting both in-memory bytes and large streamed files."""
+    file_entries = file_entries or {}
+    digests: dict[str, str] = {name: sha256_bytes(data) for name, (data, _) in entries.items()}
+    for name, (fpath, _) in file_entries.items():
+        digests[name] = sha256_file_stream(fpath)
+    sums = "".join(f"{digests[name]}  {name}\n" for name in sorted(digests)).encode("utf-8")
+    all_mem = {**entries, "SHA256SUMS": (sums, 0o644)}
+    all_names = sorted(set(all_mem) | set(file_entries))
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for name in all_names:
+            if name in all_mem:
+                data, mode = all_mem[name]
+                info = zipfile.ZipInfo(name, date_time=(2026, 12, 7, 0, 0, 0))
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                zf.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            else:
+                fpath, mode = file_entries[name]
+                info = zipfile.ZipInfo(name, date_time=(2026, 12, 7, 0, 0, 0))
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with zf.open(info, "w") as out_stream, fpath.open("rb") as in_stream:
+                    while True:
+                        chunk = in_stream.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        out_stream.write(chunk)
+    return sha256_file_stream(dest)
 
 
 def write_zip(dest: Path, entries: dict[str, tuple[bytes, int]]) -> str:
@@ -78,7 +140,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
-    for name in ("main.py", "core.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
+    for name in ("main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py", "ui.py", "ui_tk.py", "stock-files.sha256"):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
@@ -118,6 +180,7 @@ def build_plugin_zip(
     out_dir: Path,
     work_dir: Path,
     shaders: dict[str, Path] | None,
+    dxc_path: Path | None = None,
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
     manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
@@ -126,11 +189,18 @@ def build_plugin_zip(
 
     built_dll = work_dir / spec.slug / dll_name
     if spec.needs_dxc:
-        assert shaders is not None
-        if hasattr(builder, "build_dlss_dll"):
-            builder.build_dlss_dll(built_dll, shaders)
+        if hasattr(builder, "build_qh400_dll"):
+            assert dxc_path is not None, "DXC binary is required to compile qh400-helicopter HLSL shaders"
+            qh_shader_dir = work_dir / "qh400_shaders"
+            qh_shader_dir.mkdir(exist_ok=True)
+            qh_shaders = builder.compile_qh400_shaders(dxc_path, qh_shader_dir, mod_dir / "src")
+            builder.build_qh400_dll(built_dll, qh_shaders)
         else:
-            builder.build_fsr_dll(built_dll, shaders)
+            assert shaders is not None
+            if hasattr(builder, "build_dlss_dll"):
+                builder.build_dlss_dll(built_dll, shaders)
+            else:
+                builder.build_fsr_dll(built_dll, shaders)
     else:
         builder.build_plugin_dll(built_dll)
     verify_win64_dll(built_dll)
@@ -154,11 +224,22 @@ def build_plugin_zip(
                 b"mods/tow-optimization/" + png_name + b")",
             )
         entries["README.md"] = (readme, mode)
+    if spec.slug == "qh400-helicopter":
+        readme, mode = entries["README.md"]
+        readme = readme.replace(
+            b"](qh400-showcase.png)",
+            b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+            b"mods/qh400-helicopter/qh400-showcase.png)",
+        )
+        entries["README.md"] = (readme, mode)
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):
         if src_file.is_file():
             entries[f"src/{src_file.name}"] = read_entry(src_file)
+    for rel_asset in manifest.get("assets", []):
+        asset_path = mod_dir / rel_asset
+        entries[rel_asset] = read_entry(asset_path)
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip(dest, entries)
@@ -166,16 +247,68 @@ def build_plugin_zip(
     return dest
 
 
+def build_shader_pack_zip(
+    spec: ShaderPackReleaseSpec,
+    stock_shaders_dir: Path,
+    materials_build_dir: Path,
+    out_dir: Path,
+    work_dir: Path,
+) -> Path:
+    mod_dir = ROOT / "mods" / spec.slug
+    manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+    builder = _load_module(f"dt_build_{spec.slug.replace('-', '_')}", mod_dir / "build.py")
+    stage = work_dir / spec.slug
+    stage.mkdir(parents=True, exist_ok=True)
+
+    src_pack = materials_build_dir / spec.source_subdir
+    if spec.has_atlas:
+        patch_files, atlas_path = builder.build_shader_pack(stock_shaders_dir, src_pack, stage)
+    else:
+        patch_files = builder.build_shader_pack(stock_shaders_dir, src_pack / "shaders", stage)
+        atlas_path = None
+
+    entries: dict[str, tuple[bytes, int]] = {
+        "mod.json": read_entry(mod_dir / "mod.json"),
+        "mod.toml": read_entry(mod_dir / "mod.toml"),
+        "dxilpatch.py": read_entry(ROOT / "loader/dxilpatch.py"),
+        "build.py": read_entry(mod_dir / "build.py"),
+        "install.py": read_entry(mod_dir / "install.py"),
+        "README.md": read_entry(mod_dir / "README.md"),
+        "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
+        "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
+    }
+    for pfile in patch_files:
+        entries[f"patches/{pfile.name}"] = (pfile.read_bytes(), 0o644)
+
+    file_entries: dict[str, tuple[Path, int]] = {}
+    if atlas_path is not None:
+        file_entries["materials.dtmat"] = (atlas_path, 0o644)
+
+    dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
+    write_zip_with_files(dest, entries, file_entries)
+    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches -> {dest.name} ({dest.stat().st_size} B)")
+    return dest
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary (required for DLSS/FSR plugins)")
     parser.add_argument("--shader-dir", type=Path, help="Directory containing precompiled motion DXIL shaders")
+    parser.add_argument("--stock-shaders", type=Path, help="Local stock Dirt Town shaders/ dir (for shader-pack deltas)")
+    parser.add_argument("--materials-build", type=Path, help="Built shader/atlas packs dir containing shaders-v2, textures-v2, combined-v2")
     parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
-    parser.add_argument("--only", action="append", help="Optional plugin slug filter (repeatable)")
+    parser.add_argument("--only", action="append", help="Optional plugin or shader-pack slug filter (repeatable)")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for release ZIPs and SHA256SUMS")
     args = parser.parse_args()
 
-    selected = PLUGINS if not args.only else tuple(p for p in PLUGINS if p.slug in set(args.only))
+    only_set = set(args.only) if args.only else None
+    selected = PLUGINS if not only_set else tuple(p for p in PLUGINS if p.slug in only_set)
+    selected_packs: tuple[ShaderPackReleaseSpec, ...] = ()
+    if args.materials_build or (only_set and any(sp.slug in only_set for sp in SHADER_PACKS)):
+        if not args.stock_shaders or not args.materials_build:
+            parser.error("Provide both --stock-shaders and --materials-build to package shader packs")
+        selected_packs = SHADER_PACKS if not only_set else tuple(sp for sp in SHADER_PACKS if sp.slug in only_set)
+
     if any(p.needs_dxc for p in selected) and not args.dxc and not args.shader_dir:
         parser.error("Provide --dxc or --shader-dir when building DLSS/FSR plugins")
 
@@ -194,14 +327,19 @@ def main() -> int:
         loader_zip = build_loader_zip(out_dir, host_dll)
         print(f"Built {loader_zip.name} ({loader_zip.stat().st_size} B)")
 
+        needs_motion_shaders = any(p.slug in {"dlss", "fsr"} for p in selected)
+        dxc_resolved = args.dxc.expanduser().resolve() if args.dxc else None
+        if any(p.slug == "qh400-helicopter" for p in selected) and dxc_resolved is None:
+            parser.error("Provide --dxc when building qh400-helicopter plugin")
+
         shaders: dict[str, Path] | None = None
-        if any(p.needs_dxc for p in selected):
-            if args.dxc:
+        if needs_motion_shaders:
+            if dxc_resolved:
                 dlss_mod = _load_module("dt_dlss_shaders", ROOT / "mods/dlss/build.py")
                 shader_dir = work / "shaders"
                 shader_dir.mkdir()
                 shaders = dlss_mod.compile_motion_shaders(
-                    args.dxc.expanduser().resolve(), shader_dir, ROOT / "mods/dlss/src"
+                    dxc_resolved, shader_dir, ROOT / "mods/dlss/src"
                 )
             else:
                 sd = args.shader_dir.expanduser().resolve()
@@ -213,11 +351,20 @@ def main() -> int:
                 }
 
         for spec in selected:
-            build_plugin_zip(spec, out_dir, work, shaders)
+            build_plugin_zip(spec, out_dir, work, shaders, dxc_resolved)
+
+        for sp_spec in selected_packs:
+            build_shader_pack_zip(
+                sp_spec,
+                args.stock_shaders.expanduser().resolve(),
+                args.materials_build.expanduser().resolve(),
+                out_dir,
+                work,
+            )
 
     sums_lines = []
     for artifact in sorted(out_dir.glob("*.zip")):
-        digest = sha256_bytes(artifact.read_bytes())
+        digest = sha256_file_stream(artifact)
         sums_lines.append(f"{digest}  {artifact.name}\n")
     (out_dir / "SHA256SUMS").write_text("".join(sums_lines), encoding="utf-8")
     return 0

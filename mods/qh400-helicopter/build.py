@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Reproducible builder for Dirt Town Quartz QH-400 Utility Helicopter (qh400_heli.dll).
+
+Compiles clean-room freestanding Win64 C++20 sources and embeds the three DXIL 6.2
+shaders compiled from src/qh400.hlsl into qh400_heli.dll loaded by version.dll via DtHostApi v1.
+Requires zero game files and zero Windows SDK — only Clang, LLD, llvm-dlltool, and DXC.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+MOD_DIR = Path(__file__).resolve().parent
+SRC_DIR = MOD_DIR / "src"
+
+
+def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
+    if len(shader) < 32 or shader[:4] != b"DXBC":
+        raise ValueError("Expected a DXIL container")
+    size, count = struct.unpack_from("<2I", shader, 24)
+    if size != len(shader) or 32 + 4 * count > size:
+        raise ValueError("Invalid DXIL directory")
+    parts: dict[bytes, bytes] = {}
+    for (offset,) in struct.iter_unpack("<I", shader[32:32 + 4 * count]):
+        if not 32 + 4 * count <= offset <= size - 8:
+            raise ValueError("Invalid DXIL part location")
+        name, length = struct.unpack_from("<4sI", shader, offset)
+        if name in parts or offset + 8 + length > size:
+            raise ValueError("Invalid DXIL part bounds")
+        parts[name] = shader[offset + 8:offset + 8 + length]
+    return parts
+
+
+def compile_qh400_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dict[str, Path]:
+    """Compile the three clean-room QH-400 HLSL shaders to DXIL 6.2 using DXC."""
+    jobs = (
+        ("vs_main", "vs_6_2", "vs_main", "qh400.hlsl", "qh400_vs.dxil"),
+        ("ps_opaque", "ps_6_2", "ps_opaque", "qh400.hlsl", "qh400_ps_opaque.dxil"),
+        ("ps_transparent", "ps_6_2", "ps_transparent", "qh400.hlsl", "qh400_ps_transparent.dxil"),
+    )
+    outputs: dict[str, Path] = {}
+    for key, target, entry, source, dest_name in jobs:
+        dest = out_dir / dest_name
+        subprocess.run(
+            [str(dxc), "-T", target, "-E", entry, "-O3", "-Fo", str(dest), str(src_dir / source)],
+            check=True,
+        )
+        outputs[key] = dest
+    return outputs
+
+
+def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
+    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
+    specs = (
+        (shaders["vs_main"], "vs_main_dxil", 1),
+        (shaders["ps_opaque"], "ps_opaque_dxil", 0),
+        (shaders["ps_transparent"], "ps_transparent_dxil", 0),
+    )
+    lines = [
+        "#pragma once",
+        "#include <stdint.h>",
+        "namespace qh400_shaders {",
+    ]
+    for path, sym, stage in specs:
+        blob = path.read_bytes()
+        if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path}")
+        lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
+        lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
+        for off in range(0, len(blob), 16):
+            chunk = ", ".join(f"0x{b:02x}" for b in blob[off:off + 16])
+            lines.append(f"    {chunk},")
+        lines.append("};")
+    lines.append("} // namespace qh400_shaders")
+    out_header.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_qh400_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
+    output_dll = output_dll.expanduser().resolve()
+    output_dll.parent.mkdir(parents=True, exist_ok=True)
+    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
+
+    with tempfile.TemporaryDirectory(prefix="dt-qh400-dll-") as td:
+        work = Path(td)
+        k32_lib = work / "kernel32.lib"
+        obj = work / "plugin_main.obj"
+
+        emit_embedded_shaders_header(shaders, work / "qh400_shaders.h")
+        subprocess.run(
+            ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+                "-Wall", "-Wextra", "-Werror",
+                f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
+                "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/machine:x64", "/timestamp:0",
+                f"/out:{output_dll}",
+                str(obj), str(k32_lib),
+            ],
+            check=True,
+        )
+    return output_dll
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dxc", type=Path, required=True, help="Path to DXC v1.10.2611 binary")
+    parser.add_argument("--out", type=Path, required=True, help="Output path for qh400_heli.dll")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="dt-qh400-shaders-") as td:
+        shaders = compile_qh400_shaders(args.dxc.expanduser().resolve(), Path(td))
+        built = build_qh400_dll(args.out, shaders)
+    print(f"Built {built} ({built.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,720 @@
+#pragma once
+// Quartz QH-400 Utility Helicopter — Direct SDL3 GPU / D3D12 Renderer for Dirt Town
+// Draws into Dirt Town's HDR scene (R16G16B16A16_FLOAT) + normal_depth + reversed-Z D32_FLOAT
+// right before stock post-process (outlines, bloom, tonemap, FXAA, DLSS/FSR).
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "qh400_math.h"
+#include "qh400_mesh_format.h"
+#include "qh400_shaders.h"
+#include "qh400_sim.h"
+
+namespace qh_gpu {
+
+#ifdef _WIN32
+#define QH_WIN_ABI
+#else
+#define QH_WIN_ABI __attribute__((ms_abi))
+#endif
+
+// Exact SDL3 3.4.16 ABI structs (verified against /usr/include/SDL3/SDL_gpu.h & dlss rigid-replay.cpp)
+struct ShaderInfo {
+    size_t size;
+    const unsigned char* code;
+    const char* entry;
+    uint32_t format;
+    uint32_t stage;
+    uint32_t samplers;
+    uint32_t storage_textures;
+    uint32_t storage_buffers;
+    uint32_t uniforms;
+    uint32_t properties;
+};
+static_assert(sizeof(ShaderInfo) == 56);
+
+struct VertexBufferLayout {
+    uint32_t slot, stride, input_rate, step_rate;
+};
+struct VertexAttribute {
+    uint32_t location, slot, format, offset;
+};
+struct VertexInput {
+    const VertexBufferLayout* buffers;
+    uint32_t buffer_count;
+    const VertexAttribute* attributes;
+    uint32_t attribute_count;
+};
+struct Rasterizer {
+    uint32_t fill, cull, front_face;
+    float bias, bias_clamp, bias_slope;
+    bool enable_bias, enable_clip;
+};
+struct Multisample {
+    uint32_t samples, mask;
+    bool enable_mask, alpha_to_coverage;
+};
+struct Stencil {
+    uint32_t fail, depth_fail, pass, compare;
+};
+struct DepthState {
+    uint32_t compare;
+    Stencil back, front;
+    uint8_t compare_mask, write_mask;
+    bool test, write, stencil_test;
+    uint8_t padding[3];
+};
+struct ColorBlend {
+    uint32_t src_rgb, dst_rgb, rgb, src_alpha, dst_alpha, alpha;
+    uint8_t write_mask;
+    bool blend, use_mask;
+    uint8_t padding[5];
+};
+static_assert(sizeof(ColorBlend) == 32);
+struct ColorFormat {
+    uint32_t format;
+    ColorBlend blend;
+};
+static_assert(sizeof(ColorFormat) == 36);
+struct PipelineTargets {
+    const ColorFormat* colors;
+    uint32_t count;
+    uint32_t depth_format;
+    bool has_depth;
+};
+struct GraphicsPipelineInfo {
+    void* vertex_shader;
+    void* pixel_shader;
+    VertexInput input;
+    uint32_t topology;
+    Rasterizer raster;
+    Multisample multisample;
+    DepthState depth;
+    PipelineTargets targets;
+    uint32_t properties;
+};
+static_assert(offsetof(GraphicsPipelineInfo, topology) == 48);
+static_assert(offsetof(GraphicsPipelineInfo, targets) == 136);
+static_assert(sizeof(GraphicsPipelineInfo) == 168);
+
+struct ColorTarget {
+    void* texture;
+    uint32_t mip, layer;
+    float clear[4];
+    uint32_t load, store;
+    void* resolve;
+    uint32_t resolve_mip, resolve_layer;
+    bool cycle, resolve_cycle;
+};
+static_assert(sizeof(ColorTarget) == 64);
+
+struct DepthTarget {
+    void* texture;
+    float clear;
+    uint32_t load, store, stencil_load, stencil_store;
+    uint8_t cycle, clear_stencil, mip, layer;
+};
+static_assert(sizeof(DepthTarget) == 32);
+
+struct BufferBinding {
+    void* buffer;
+    uint32_t offset;
+};
+static_assert(sizeof(BufferBinding) == 16);
+
+struct BufferCreateInfo {
+    uint32_t usage;
+    uint32_t size;
+    uint32_t props;
+};
+static_assert(sizeof(BufferCreateInfo) == 12);
+
+struct TransferBufferCreateInfo {
+    uint32_t usage;
+    uint32_t size;
+    uint32_t props;
+};
+static_assert(sizeof(TransferBufferCreateInfo) == 12);
+
+struct TransferBufferLocation {
+    void* transfer_buffer;
+    uint32_t offset;
+};
+static_assert(sizeof(TransferBufferLocation) == 16);
+
+struct BufferRegion {
+    void* buffer;
+    uint32_t offset;
+    uint32_t size;
+};
+static_assert(sizeof(BufferRegion) == 16);
+
+struct Viewport {
+    float x, y, w, h, min_depth, max_depth;
+};
+static_assert(sizeof(Viewport) == 24);
+
+struct Rect {
+    int32_t x, y, w, h;
+};
+static_assert(sizeof(Rect) == 16);
+
+// SDL3 3.4.16 constants (verified directly from SDL_gpu.h)
+static constexpr uint32_t kFormatDxil = 8u;
+static constexpr uint32_t kTexRgba16F = 29u;
+static constexpr uint32_t kTexD32F = 60u;
+static constexpr uint32_t kVfFloat3 = 11u;
+static constexpr uint32_t kVfUbyte4Norm = 20u;
+static constexpr uint32_t kCompareGeq = 7u;       // Reversed-Z!
+static constexpr uint32_t kLoadOpLoad = 0u;
+static constexpr uint32_t kLoadOpDontCare = 2u;
+static constexpr uint32_t kStoreOpStore = 0u;
+static constexpr uint32_t kStoreOpDontCare = 1u;
+static constexpr uint32_t kBlendZero = 1u;
+static constexpr uint32_t kBlendOne = 2u;
+static constexpr uint32_t kBlendSrcAlpha = 7u;
+static constexpr uint32_t kBlendOneMinusSrcAlpha = 8u;
+static constexpr uint32_t kBlendOpAdd = 1u;
+static constexpr uint32_t kIndex32Bit = 1u;
+static constexpr uint32_t kBufUsageVertex = 1u;
+static constexpr uint32_t kBufUsageIndex = 2u;
+static constexpr uint32_t kXferUpload = 0u;
+
+// Shader cbuffers matching shaders/qh400.hlsl (16-byte aligned)
+struct PartVS {
+    float mvp[16];
+    float model[16];
+    float view_rot[16];
+};
+static_assert(sizeof(PartVS) == 192);
+
+struct LightPS {
+    float sun_dir_int[4];
+    float sun_color[4];
+    float amb_sky[4];
+    float amb_ground[4];
+    float sky_horizon[4];
+    float sky_zenith[4];
+    float dome_light_pos[4];
+};
+static_assert(sizeof(LightPS) == 112);
+
+// SDL3 GPU function pointers resolved from dirttown.exe thunks
+struct SdlGpuApi {
+    void* (QH_WIN_ABI *create_buffer)(void* dev, const BufferCreateInfo*);
+    void  (QH_WIN_ABI *release_buffer)(void* dev, void* buf);
+    void* (QH_WIN_ABI *create_xfer)(void* dev, const TransferBufferCreateInfo*);
+    void  (QH_WIN_ABI *release_xfer)(void* dev, void* xfer);
+    void* (QH_WIN_ABI *map_xfer)(void* dev, void* xfer, bool cycle);
+    void  (QH_WIN_ABI *unmap_xfer)(void* dev, void* xfer);
+    void* (QH_WIN_ABI *begin_copy)(void* cmd);
+    void  (QH_WIN_ABI *upload_buf)(void* copy_pass, const TransferBufferLocation*, const BufferRegion*, bool cycle);
+    void  (QH_WIN_ABI *end_copy)(void* copy_pass);
+    void* (QH_WIN_ABI *create_shader)(void* dev, const ShaderInfo*);
+    void  (QH_WIN_ABI *release_shader)(void* dev, void* shader);
+    void* (QH_WIN_ABI *create_pipeline)(void* dev, const GraphicsPipelineInfo*);
+    void  (QH_WIN_ABI *release_pipeline)(void* dev, void* pipe);
+    void* (QH_WIN_ABI *begin_render)(void* cmd, const ColorTarget*, uint32_t num_color, const DepthTarget*);
+    void  (QH_WIN_ABI *end_render)(void* pass);
+    void  (QH_WIN_ABI *bind_pipeline)(void* pass, void* pipe);
+    void  (QH_WIN_ABI *bind_vertex)(void* pass, uint32_t first_slot, const BufferBinding*, uint32_t count);
+    void  (QH_WIN_ABI *bind_index)(void* pass, const BufferBinding*, uint32_t index_size);
+    void  (QH_WIN_ABI *set_viewport)(void* pass, const Viewport*);
+    void  (QH_WIN_ABI *set_scissor)(void* pass, const Rect*);
+    void  (QH_WIN_ABI *push_vs_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
+    void  (QH_WIN_ABI *push_ps_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
+    void  (QH_WIN_ABI *draw_indexed)(void* pass, uint32_t num_idx, uint32_t num_inst, uint32_t first_idx, int32_t v_off, uint32_t first_inst);
+};
+
+struct MeshCpuData {
+    uint32_t part_count = 0;
+    uint32_t chunk_count = 0;
+    uint32_t vertex_count = 0;
+    uint32_t index_count = 0;
+    qh_mesh::PartDesc parts[qh_mesh::kMaxParts]{};
+    qh_mesh::ChunkDesc chunks[qh_mesh::kMaxChunks]{};
+    const qh_mesh::Vertex32* vertices = nullptr;
+    const uint32_t* indices = nullptr;
+    void* raw_alloc = nullptr;
+    size_t raw_size = 0;
+    bool loaded = false;
+
+    bool parse_buffer(void* data, size_t size) {
+        if (!data || size < sizeof(qh_mesh::FileHeader)) return false;
+        const auto* hdr = static_cast<const qh_mesh::FileHeader*>(data);
+        if (hdr->magic != qh_mesh::kMagic || hdr->version != qh_mesh::kVersion) return false;
+        if (hdr->part_count == 0 || hdr->part_count > qh_mesh::kMaxParts) return false;
+        if (hdr->chunk_count == 0 || hdr->chunk_count > qh_mesh::kMaxChunks) return false;
+
+        size_t off = sizeof(qh_mesh::FileHeader);
+        size_t parts_sz = size_t(hdr->part_count) * sizeof(qh_mesh::PartDesc);
+        size_t chunks_sz = size_t(hdr->chunk_count) * sizeof(qh_mesh::ChunkDesc);
+        size_t verts_sz = size_t(hdr->vertex_count) * sizeof(qh_mesh::Vertex32);
+        size_t idxs_sz = size_t(hdr->index_count) * sizeof(uint32_t);
+        if (off + parts_sz + chunks_sz + verts_sz + idxs_sz > size) return false;
+
+        const auto* base = static_cast<const uint8_t*>(data);
+        part_count = hdr->part_count;
+        chunk_count = hdr->chunk_count;
+        vertex_count = hdr->vertex_count;
+        index_count = hdr->index_count;
+
+        for (uint32_t i = 0; i < part_count; ++i) {
+            parts[i] = reinterpret_cast<const qh_mesh::PartDesc*>(base + off)[i];
+        }
+        off += parts_sz;
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            chunks[i] = reinterpret_cast<const qh_mesh::ChunkDesc*>(base + off)[i];
+        }
+        off += chunks_sz;
+        vertices = reinterpret_cast<const qh_mesh::Vertex32*>(base + off);
+        off += verts_sz;
+        indices = reinterpret_cast<const uint32_t*>(base + off);
+        raw_alloc = data;
+        raw_size = size;
+        loaded = true;
+        return true;
+    }
+};
+
+struct HeliRenderer {
+    SdlGpuApi gpu{};
+    MeshCpuData mesh{};
+
+    void* device = nullptr;
+    uint32_t depth_format = 0;
+    void* vb = nullptr;
+    void* ib = nullptr;
+    void* pipe_opaque = nullptr;
+    void* pipe_transparent = nullptr;
+    bool buffers_uploaded = false;
+    bool init_failed = false;
+    uint64_t frames_drawn = 0;
+
+    // Pre-allocated scratch in .bss (avoids >4KB stack frame under -mno-stack-arg-probe on Win64!)
+    qh::Mat3 scratch_part_rot[qh_mesh::kMaxParts]{};
+    qh::Vec3 scratch_part_pos[qh_mesh::kMaxParts]{};
+    PartVS scratch_part_vs[qh_mesh::kMaxParts]{};
+
+    void release_gpu_resources(void* dev) {
+        if (!dev || dev != device) return;
+        if (pipe_opaque && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque);
+        if (pipe_transparent && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_transparent);
+        if (vb && gpu.release_buffer) gpu.release_buffer(dev, vb);
+        if (ib && gpu.release_buffer) gpu.release_buffer(dev, ib);
+        pipe_opaque = nullptr;
+        pipe_transparent = nullptr;
+        vb = nullptr;
+        ib = nullptr;
+        buffers_uploaded = false;
+        device = nullptr;
+        depth_format = 0;
+        init_failed = false;
+    }
+
+    bool ensure_ready(void* dev, void* cmd, uint32_t cur_depth_fmt) {
+        if (!mesh.loaded || !dev || !cmd) return false;
+        if (init_failed && dev == device) return false;
+        if (device != dev || depth_format != cur_depth_fmt) {
+            if (device) release_gpu_resources(device);
+            device = dev;
+            depth_format = cur_depth_fmt;
+            init_failed = false;
+        }
+
+        if (!pipe_opaque || !pipe_transparent) {
+            if (!create_pipelines(dev, cur_depth_fmt)) {
+                init_failed = true;
+                return false;
+            }
+        }
+
+        if (!buffers_uploaded) {
+            if (!upload_mesh(dev, cmd)) {
+                init_failed = true;
+                return false;
+            }
+            buffers_uploaded = true;
+        }
+        return true;
+    }
+
+    void draw_frame(void* renderer, void* cmd, const void* view_ptr, const qh::HeliState& heli) {
+        if (!heli.spawned || !mesh.loaded || !renderer || !cmd || !view_ptr) return;
+
+        const auto* r = static_cast<const uint8_t*>(renderer);
+        const auto* owner = *reinterpret_cast<const uint8_t* const*>(r + 0xb28);
+        if (!owner) return;
+        void* dev = *reinterpret_cast<void* const*>(owner + 0x00);
+        uint32_t shader_fmt = *reinterpret_cast<const uint32_t*>(owner + 0x30);
+        if (!dev || (shader_fmt & kFormatDxil) == 0u) return;
+
+        void* depth_tex = *reinterpret_cast<void* const*>(r + 0xb30);
+        void* scene_tex = *reinterpret_cast<void* const*>(r + 0xb38);
+        void* nrm_tex = *reinterpret_cast<void* const*>(r + 0xb40);
+        uint32_t width = *reinterpret_cast<const uint32_t*>(r + 0x140);
+        uint32_t height = *reinterpret_cast<const uint32_t*>(r + 0x144);
+        uint32_t cur_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb0);
+        if (cur_depth_fmt == 0u) cur_depth_fmt = kTexD32F;
+        if (!depth_tex || !scene_tex || !nrm_tex || width == 0u || height == 0u) return;
+
+        if (!ensure_ready(dev, cmd, cur_depth_fmt)) return;
+
+        // Read Dirt Town's live camera-relative view matrices and atmosphere lighting
+        const auto* v = static_cast<const uint8_t*>(view_ptr);
+        qh::Mat4 view_proj{};
+        qh::Mat4 view_mat{};
+        for (int i = 0; i < 16; ++i) {
+            view_proj.m[i] = reinterpret_cast<const float*>(v + 0x000)[i];
+            view_mat.m[i] = reinterpret_cast<const float*>(v + 0x0c0)[i];
+        }
+        const float* cam_world = reinterpret_cast<const float*>(v + 0x100);
+        const float* sun_dir = reinterpret_cast<const float*>(v + 0x120);
+        const float* sky_low = reinterpret_cast<const float*>(v + 0x150);
+        const float* sky_high = reinterpret_cast<const float*>(v + 0x160);
+        const float* sun_col = reinterpret_cast<const float*>(v + 0x170);
+        const float* amb_sky = reinterpret_cast<const float*>(v + 0x220);
+        const float* amb_gnd = reinterpret_cast<const float*>(v + 0x230);
+        float night = *reinterpret_cast<const float*>(v + 0x52c);
+
+        // Distance cull beyond 1600m to stay fast
+        qh::Vec3 heli_rel{
+            static_cast<float>(heli.pos.x - static_cast<double>(cam_world[0])),
+            static_cast<float>(heli.pos.y - static_cast<double>(cam_world[1])),
+            static_cast<float>(heli.pos.z - static_cast<double>(cam_world[2])),
+        };
+        if (qh::dot(heli_rel, heli_rel) > 1600.0f * 1600.0f) return;
+
+        // Solve all 30 articulated part transforms in helicopter-local space (stored in .bss scratch)
+        heli.compute_part_matrices(mesh.parts, mesh.part_count, scratch_part_rot, scratch_part_pos);
+
+        // Precompute camera-relative world model + MVP for each part
+        for (uint32_t i = 0; i < mesh.part_count; ++i) {
+            qh::Mat3 wr = heli.basis.mul(scratch_part_rot[i]);
+            qh::Vec3 wp = heli_rel + heli.basis.mul(scratch_part_pos[i]);
+            qh::Mat4 model = qh::Mat4::from_rt(wr, wp);
+            qh::Mat4 mvp = qh::Mat4::mul(view_proj.m, model.m);
+            for (int k = 0; k < 16; ++k) {
+                scratch_part_vs[i].mvp[k] = mvp.m[k];
+                scratch_part_vs[i].model[k] = model.m[k];
+                scratch_part_vs[i].view_rot[k] = view_mat.m[k];
+            }
+        }
+
+        // Base lighting cbuffer synced to Dirt Town's live time-of-day sky & sun
+        LightPS base_light{};
+        qh::Vec3 ldir{sun_dir[0], sun_dir[1], sun_dir[2]};
+        if (qh::length(ldir) < 0.05f) ldir = qh::normalize({0.45f, 0.82f, 0.35f});
+        else ldir = qh::normalize(ldir);
+        base_light.sun_dir_int[0] = ldir.x;
+        base_light.sun_dir_int[1] = ldir.y;
+        base_light.sun_dir_int[2] = ldir.z;
+        base_light.sun_dir_int[3] = qh::clampf(sun_dir[3], 0.12f, 3.0f);
+        base_light.sun_color[0] = sun_col[0];
+        base_light.sun_color[1] = sun_col[1];
+        base_light.sun_color[2] = sun_col[2];
+        base_light.sun_color[3] = qh::clampf(night, 0.0f, 1.0f);
+        base_light.amb_sky[0] = amb_sky[0];
+        base_light.amb_sky[1] = amb_sky[1];
+        base_light.amb_sky[2] = amb_sky[2];
+        base_light.amb_sky[3] = 0.0f; // emissiveScale per draw
+        base_light.amb_ground[0] = amb_gnd[0];
+        base_light.amb_ground[1] = amb_gnd[1];
+        base_light.amb_ground[2] = amb_gnd[2];
+        base_light.amb_ground[3] = 1.0f; // alphaScale per draw
+        base_light.sky_horizon[0] = sky_low[0];
+        base_light.sky_horizon[1] = sky_low[1];
+        base_light.sky_horizon[2] = sky_low[2];
+        base_light.sky_horizon[3] = 0.0f; // fxMode
+        base_light.sky_zenith[0] = sky_high[0];
+        base_light.sky_zenith[1] = sky_high[1];
+        base_light.sky_zenith[2] = sky_high[2];
+        base_light.sky_zenith[3] = 0.0f; // rotorPhase
+
+        qh::Vec3 dome_local{0.0f, 2.02f, -0.32f};
+        if (mesh.part_count > qh_mesh::PART_LAMP_DOME_LIGHT) {
+            dome_local = scratch_part_pos[qh_mesh::PART_LAMP_DOME_LIGHT];
+        }
+        qh::Vec3 dome_rel = heli_rel + heli.basis.mul(dome_local);
+        base_light.dome_light_pos[0] = dome_rel.x;
+        base_light.dome_light_pos[1] = dome_rel.y;
+        base_light.dome_light_pos[2] = dome_rel.z;
+        float cab_boost = (heli.occupied && heli.cab_camera) ? 1.15f : 0.0f;
+        base_light.dome_light_pos[3] = qh::maxf(heli.dome_level * qh::lerpf(0.65f, 1.45f, qh::clampf(night, 0.0f, 1.0f)), cab_boost);
+
+        const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        const Rect scissor{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+        const BufferBinding vb_bind{vb, 0u};
+        const BufferBinding ib_bind{ib, 0u};
+
+        // 1) OPAQUE + EMISSIVE LAMP PASS (dual MRT: scene + normal_depth, depth test & write)
+        {
+            ColorTarget targets[2]{};
+            targets[0].texture = scene_tex;
+            targets[0].load = kLoadOpLoad;
+            targets[0].store = kStoreOpStore;
+            targets[1].texture = nrm_tex;
+            targets[1].load = kLoadOpLoad;
+            targets[1].store = kStoreOpStore;
+
+            DepthTarget dt{};
+            dt.texture = depth_tex;
+            dt.load = kLoadOpLoad;
+            dt.store = kStoreOpStore;
+            dt.stencil_load = kLoadOpDontCare;
+            dt.stencil_store = kStoreOpDontCare;
+
+            void* pass = gpu.begin_render(cmd, targets, 2u, &dt);
+            if (pass) {
+                gpu.bind_pipeline(pass, pipe_opaque);
+                gpu.set_viewport(pass, &vp);
+                gpu.set_scissor(pass, &scissor);
+                gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+                gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+
+                for (uint32_t ci = 0; ci < mesh.chunk_count; ++ci) {
+                    const auto& ch = mesh.chunks[ci];
+                    if (ch.bucket != qh_mesh::BUCKET_OPAQUE && ch.bucket != qh_mesh::BUCKET_LAMP) continue;
+                    if (ch.part_id >= mesh.part_count || ch.index_count == 0u) continue;
+
+                    LightPS lp = base_light;
+                    if (ch.bucket == qh_mesh::BUCKET_LAMP) {
+                        lp.amb_sky[3] = lamp_emissive_scale(ch.part_id, heli);
+                    }
+                    gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+                    gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                    gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+                }
+                gpu.end_render(pass);
+            }
+        }
+
+        // 2) TRANSPARENT PASS (glass, swept rotor blur discs, volumetric landing beams & halos)
+        {
+            ColorTarget target{};
+            target.texture = scene_tex;
+            target.load = kLoadOpLoad;
+            target.store = kStoreOpStore;
+
+            DepthTarget dt{};
+            dt.texture = depth_tex;
+            dt.load = kLoadOpLoad;
+            dt.store = kStoreOpStore;
+            dt.stencil_load = kLoadOpDontCare;
+            dt.stencil_store = kStoreOpDontCare;
+
+            void* pass = gpu.begin_render(cmd, &target, 1u, &dt);
+            if (pass) {
+                gpu.bind_pipeline(pass, pipe_transparent);
+                gpu.set_viewport(pass, &vp);
+                gpu.set_scissor(pass, &scissor);
+                gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+                gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+
+                float n_fac = qh::clampf(night, 0.0f, 1.0f);
+                float blur_alpha = qh::smoothstep(0.45f, 0.90f, heli.rotor_nr);
+
+                for (uint32_t ci = 0; ci < mesh.chunk_count; ++ci) {
+                    const auto& ch = mesh.chunks[ci];
+                    if (ch.bucket == qh_mesh::BUCKET_OPAQUE || ch.bucket == qh_mesh::BUCKET_LAMP) continue;
+                    if (ch.part_id >= mesh.part_count || ch.index_count == 0u) continue;
+
+                    LightPS lp = base_light;
+                    if (ch.bucket == qh_mesh::BUCKET_GLASS) {
+                        lp.sky_horizon[3] = 0.0f;
+                        lp.amb_ground[3] = (heli.occupied && heli.cab_camera) ? 0.36f : 0.95f;
+                    } else if (ch.bucket == qh_mesh::BUCKET_ROTOR_BLUR) {
+                        if (blur_alpha < 0.02f) continue;
+                        lp.sky_horizon[3] = 1.0f;
+                        lp.amb_ground[3] = blur_alpha * 0.92f;
+                        lp.sky_zenith[3] = (ch.part_id == qh_mesh::PART_SWEPT_MAIN_DISC)
+                                               ? heli.main_rotor_phase
+                                               : heli.tail_rotor_phase;
+                    } else if (ch.bucket == qh_mesh::BUCKET_LIGHT_FX) {
+                        lp.sky_horizon[3] = 2.0f;
+                        if (ch.part_id == qh_mesh::PART_BEAM_CONE_L || ch.part_id == qh_mesh::PART_BEAM_CONE_R) {
+                            if (!heli.landing_lights) continue;
+                            lp.amb_ground[3] = qh::lerpf(0.28f, 0.78f, n_fac);
+                            lp.amb_sky[3] = qh::lerpf(1.45f, 3.20f, n_fac);
+                        } else if (ch.part_id == qh_mesh::PART_HALO_TOP_BEACON) {
+                            float p = heli.beacon_pulse();
+                            if (p < 0.04f) continue;
+                            lp.amb_ground[3] = p * qh::lerpf(0.45f, 0.92f, n_fac);
+                            lp.amb_sky[3] = 2.6f;
+                        } else if (ch.part_id == qh_mesh::PART_HALO_BELLY_STROBE) {
+                            float p = heli.strobe_flash();
+                            if (p < 0.04f) continue;
+                            lp.amb_ground[3] = p * qh::lerpf(0.55f, 1.0f, n_fac);
+                            lp.amb_sky[3] = 3.8f;
+                        } else {
+                            continue;
+                        }
+                    }
+
+                    gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+                    gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                    gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+                }
+                gpu.end_render(pass);
+            }
+        }
+        ++frames_drawn;
+    }
+
+private:
+    static float lamp_emissive_scale(uint32_t part_id, const qh::HeliState& heli) {
+        switch (part_id) {
+            case qh_mesh::PART_LAMP_LANDING_L:
+            case qh_mesh::PART_LAMP_LANDING_R:
+                return heli.landing_lights ? 2.4f : 0.0f;
+            case qh_mesh::PART_LAMP_NAV_RED:
+            case qh_mesh::PART_LAMP_NAV_GREEN:
+            case qh_mesh::PART_LAMP_TAIL_NAV:
+                return heli.nav_lights_on() ? 1.35f : 0.0f;
+            case qh_mesh::PART_LAMP_TOP_BEACON:
+                return heli.beacon_pulse() * 2.2f;
+            case qh_mesh::PART_LAMP_BELLY_STROBE:
+                return heli.strobe_flash() * 3.0f;
+            case qh_mesh::PART_LAMP_DOME_LIGHT:
+                return heli.dome_level * 1.15f;
+            default:
+                return 0.0f;
+        }
+    }
+
+    bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {
+        const ShaderInfo vs_info{
+            qh400_shaders::vs_main_dxil_len, qh400_shaders::vs_main_dxil, "vs_main",
+            kFormatDxil, 0u, 0u, 0u, 0u, 1u, 0u
+        };
+        const ShaderInfo ps_opq_info{
+            qh400_shaders::ps_opaque_dxil_len, qh400_shaders::ps_opaque_dxil, "ps_opaque",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+        const ShaderInfo ps_trn_info{
+            qh400_shaders::ps_transparent_dxil_len, qh400_shaders::ps_transparent_dxil, "ps_transparent",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+
+        void* vs = gpu.create_shader(dev, &vs_info);
+        void* ps_opq = vs ? gpu.create_shader(dev, &ps_opq_info) : nullptr;
+        void* ps_trn = ps_opq ? gpu.create_shader(dev, &ps_trn_info) : nullptr;
+        if (!vs || !ps_opq || !ps_trn) {
+            if (ps_trn) gpu.release_shader(dev, ps_trn);
+            if (ps_opq) gpu.release_shader(dev, ps_opq);
+            if (vs) gpu.release_shader(dev, vs);
+            return false;
+        }
+
+        const VertexBufferLayout vlayout{0u, sizeof(qh_mesh::Vertex32), 0u, 0u};
+        const VertexAttribute vattrs[4]{
+            {0u, 0u, kVfFloat3, 0u},
+            {1u, 0u, kVfFloat3, 12u},
+            {2u, 0u, kVfUbyte4Norm, 24u},
+            {3u, 0u, kVfUbyte4Norm, 28u},
+        };
+
+        // Opaque dual-MRT pipeline (scene + normal_depth, reversed-Z depth test + write)
+        {
+            ColorBlend opq_blend{};
+            opq_blend.write_mask = 0xFu;
+            opq_blend.blend = false;
+            opq_blend.use_mask = true;
+            const ColorFormat colors[2]{
+                {kTexRgba16F, opq_blend},
+                {kTexRgba16F, opq_blend},
+            };
+            GraphicsPipelineInfo info{};
+            info.vertex_shader = vs;
+            info.pixel_shader = ps_opq;
+            info.input = {&vlayout, 1u, vattrs, 4u};
+            info.topology = 0u; // TRIANGLELIST
+            info.raster.cull = 0u; // NONE (safe for double-sided thin blades/doors/trim)
+            info.depth.compare = kCompareGeq;
+            info.depth.test = true;
+            info.depth.write = true;
+            info.targets = {colors, 2u, cur_depth_fmt, true};
+            pipe_opaque = gpu.create_pipeline(dev, &info);
+        }
+
+        // Transparent alpha-blended pipeline (scene only, reversed-Z depth test, no depth write)
+        {
+            ColorBlend blend{};
+            blend.src_rgb = kBlendSrcAlpha;
+            blend.dst_rgb = kBlendOneMinusSrcAlpha;
+            blend.rgb = kBlendOpAdd;
+            blend.src_alpha = kBlendOne;
+            blend.dst_alpha = kBlendOneMinusSrcAlpha;
+            blend.alpha = kBlendOpAdd;
+            blend.write_mask = 0xFu;
+            blend.blend = true;
+            blend.use_mask = true;
+
+            const ColorFormat colors[1]{{kTexRgba16F, blend}};
+            GraphicsPipelineInfo info{};
+            info.vertex_shader = vs;
+            info.pixel_shader = ps_trn;
+            info.input = {&vlayout, 1u, vattrs, 4u};
+            info.topology = 0u;
+            info.raster.cull = 0u;
+            info.depth.compare = kCompareGeq;
+            info.depth.test = true;
+            info.depth.write = false;
+            info.targets = {colors, 1u, cur_depth_fmt, true};
+            pipe_transparent = gpu.create_pipeline(dev, &info);
+        }
+
+        gpu.release_shader(dev, ps_trn);
+        gpu.release_shader(dev, ps_opq);
+        gpu.release_shader(dev, vs);
+        return (pipe_opaque != nullptr) && (pipe_transparent != nullptr);
+    }
+
+    bool upload_mesh(void* dev, void* cmd) {
+        uint32_t vb_bytes = mesh.vertex_count * sizeof(qh_mesh::Vertex32);
+        uint32_t ib_bytes = mesh.index_count * sizeof(uint32_t);
+        if (vb_bytes == 0u || ib_bytes == 0u) return false;
+
+        BufferCreateInfo vb_ci{kBufUsageVertex, vb_bytes, 0u};
+        BufferCreateInfo ib_ci{kBufUsageIndex, ib_bytes, 0u};
+        vb = gpu.create_buffer(dev, &vb_ci);
+        ib = gpu.create_buffer(dev, &ib_ci);
+        if (!vb || !ib) return false;
+
+        uint32_t total = vb_bytes + ib_bytes;
+        TransferBufferCreateInfo xfer_ci{kXferUpload, total, 0u};
+        void* xfer = gpu.create_xfer(dev, &xfer_ci);
+        if (!xfer) return false;
+
+        void* mapped = gpu.map_xfer(dev, xfer, false);
+        if (!mapped) {
+            gpu.release_xfer(dev, xfer);
+            return false;
+        }
+        auto* dst = static_cast<uint8_t*>(mapped);
+        const auto* vsrc = reinterpret_cast<const uint8_t*>(mesh.vertices);
+        const auto* isrc = reinterpret_cast<const uint8_t*>(mesh.indices);
+        for (uint32_t i = 0; i < vb_bytes; ++i) dst[i] = vsrc[i];
+        for (uint32_t i = 0; i < ib_bytes; ++i) dst[vb_bytes + i] = isrc[i];
+        gpu.unmap_xfer(dev, xfer);
+
+        void* cpass = gpu.begin_copy(cmd);
+        if (!cpass) {
+            gpu.release_xfer(dev, xfer);
+            return false;
+        }
+        TransferBufferLocation vloc{xfer, 0u};
+        BufferRegion vreg{vb, 0u, vb_bytes};
+        gpu.upload_buf(cpass, &vloc, &vreg, false);
+
+        TransferBufferLocation iloc{xfer, vb_bytes};
+        BufferRegion ireg{ib, 0u, ib_bytes};
+        gpu.upload_buf(cpass, &iloc, &ireg, false);
+        gpu.end_copy(cpass);
+        gpu.release_xfer(dev, xfer);
+        return true;
+    }
+};
+
+} // namespace qh_gpu

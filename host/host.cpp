@@ -180,6 +180,7 @@ struct DiscoveredPlugin {
     char req_build[32];
     char req_sha[65];
     char conflicts[2304];
+    char requires_list[1024];
     int32_t priority;
     bool enabled;
 };
@@ -774,15 +775,59 @@ bool extract_json_string(const char* text, const char* key, char* out, size_t ca
     return *value == '"';
 }
 
-void extract_conflicts(const char* text, DiscoveredPlugin& plugin) {
-    const char* value = find_json_value(text, "conflicts");
+void extract_json_array_raw(const char* text, const char* key, char* out, size_t cap) {
+    out[0] = '\0';
+    const char* value = find_json_value(text, key);
     if (!value || *value++ != '[')
         return;
     size_t length = 0;
-    while (value[length] && value[length] != ']' && length + 1 < sizeof(plugin.conflicts))
+    while (value[length] && value[length] != ']' && length + 1 < cap)
         ++length;
-    memcpy(plugin.conflicts, value, length);
-    plugin.conflicts[length] = '\0';
+    memcpy(out, value, length);
+    out[length] = '\0';
+}
+
+void extract_conflicts(const char* text, DiscoveredPlugin& plugin) {
+    extract_json_array_raw(text, "conflicts", plugin.conflicts, sizeof(plugin.conflicts));
+}
+
+void extract_requires(const char* text, DiscoveredPlugin& plugin) {
+    extract_json_array_raw(text, "requires", plugin.requires_list, sizeof(plugin.requires_list));
+}
+
+bool requires_satisfied(const DiscoveredPlugin& plugin, const uint8_t* enabled, char* missing_out, size_t missing_cap) {
+    if (missing_out && missing_cap)
+        missing_out[0] = '\0';
+    const char* cursor = plugin.requires_list;
+    while (*cursor) {
+        if (*cursor++ != '"')
+            continue;
+        const char* start = cursor;
+        while (*cursor && *cursor != '"')
+            ++cursor;
+        const size_t len = static_cast<size_t>(cursor - start);
+        if (len > 0 && len < 64) {
+            char dep[64];
+            memcpy(dep, start, len);
+            dep[len] = '\0';
+            bool found = false;
+            for (size_t k = 0; k < g_plugin_count; ++k) {
+                const bool is_en = enabled ? (enabled[k] != 0) : g_plugins[k].enabled;
+                if (is_en && cstr_eq(g_plugins[k].id, dep)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (missing_out && missing_cap)
+                    cstr_copy(missing_out, missing_cap, dep);
+                return false;
+            }
+        }
+        if (*cursor)
+            ++cursor;
+    }
+    return true;
 }
 
 bool conflicts_with(const DiscoveredPlugin& plugin, const char* id) {
@@ -926,6 +971,8 @@ bool valid_choices(const uint8_t* enabled) {
                             || conflicts_with(g_plugins[j], g_plugins[i].id)))
                 return false;
         }
+        if (!requires_satisfied(g_plugins[i], enabled, nullptr, 0))
+            return false;
     }
     return true;
 }
@@ -1158,6 +1205,7 @@ void dt_host_bootstrap() {
             extract_json_string(json_buf, "steam_build_id", p.req_build, sizeof(p.req_build));
             extract_json_string(json_buf, "stock_exe_sha256", p.req_sha, sizeof(p.req_sha));
             extract_conflicts(json_buf, p);
+            extract_requires(json_buf, p);
             p.priority = 50;
             p.enabled = true;
         } while (FindNextFileW(find, &fd));
@@ -1204,7 +1252,7 @@ void dt_host_bootstrap() {
 
     uint32_t loaded_ok = 0;
     for (size_t i = 0; i < g_plugin_count; ++i) {
-        const auto& p = g_plugins[i];
+        auto& p = g_plugins[i];
         if (!p.enabled) {
             char msg[160];
             cstr_copy(msg, sizeof(msg), "Skipping disabled plugin: ");
@@ -1220,6 +1268,20 @@ void dt_host_bootstrap() {
             cstr_append(msg, sizeof(msg), p.req_build[0] ? p.req_build : "other");
             cstr_append(msg, sizeof(msg), " (running game hash differs)");
             host_log(DT_LOG_WARN, "host", msg);
+            p.enabled = false;
+            continue;
+        }
+
+        char missing_dep[64];
+        if (!requires_satisfied(p, nullptr, missing_dep, sizeof(missing_dep))) {
+            char msg[240];
+            cstr_copy(msg, sizeof(msg), "Skipping plugin '");
+            cstr_append(msg, sizeof(msg), p.id);
+            cstr_append(msg, sizeof(msg), "': required mod '");
+            cstr_append(msg, sizeof(msg), missing_dep);
+            cstr_append(msg, sizeof(msg), "' is not enabled");
+            host_log(DT_LOG_ERROR, "host", msg);
+            p.enabled = false;
             continue;
         }
 

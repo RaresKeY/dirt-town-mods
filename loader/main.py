@@ -140,7 +140,8 @@ def main() -> int:
             if not mods:
                 print("No mods imported yet. Use 'import path/to/mod.zip' to add a mod.")
             for mod in mods:
-                print(f"{mod.id}\t{mod.name}\tv{mod.version}\t{mod.plugin_dll_name}\tbuild {mod.steam_build_id}")
+                artifact = f"shader-pack ({len(mod.shader_pack.patch_files)})" if mod.shader_pack else mod.plugin_dll_name
+                print(f"{mod.id}\t{mod.name}\tv{mod.version}\t{artifact}\tbuild {mod.steam_build_id}")
         elif args.command == "import":
             pkg = import_mod_zip(args.zip_path, data_dir)
             print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) into {pkg.root_dir}")

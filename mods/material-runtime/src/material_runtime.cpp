@@ -1,0 +1,1311 @@
+/* Dirt Town Material & Shader Runtime — Standalone Runtime Plugin (material_runtime.dll)
+ *
+ * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
+ * Provides:
+ *   1. Priority-ordered DXIL shader override redirection from <game_dir>/mods/<pack>/shaders/
+ *   2. 1K GPU Texture2DArray atlas (materials.dtmat) streaming & automatic fragment-sampler binding
+ *   3. Settings -> Graphics -> Textures (On/Off) instant toggle + live Materials pack hot-reload
+ *
+ * Cleanly chains with dlss.dll, fsr.dll, outlines.dll, resolution-picker, and ingame-control.
+ */
+
+#include "dt_mod_api.h"
+#include "material_core.h"
+
+extern "C" {
+int _fltused = 0;
+
+void* memcpy(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i)
+        d[i] = s[i];
+    return dst;
+}
+
+void* memset(void* dst, int ch, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i)
+        d[i] = static_cast<uint8_t>(ch);
+    return dst;
+}
+
+__declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+__declspec(dllimport) uint32_t __stdcall GetModuleFileNameA(void*, char*, uint32_t);
+__declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
+__declspec(dllimport) void* __stdcall CreateFileA(const char*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+__declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
+__declspec(dllimport) int32_t __stdcall WriteFile(void*, const void*, uint32_t, uint32_t*, void*);
+__declspec(dllimport) int32_t __stdcall CloseHandle(void*);
+__declspec(dllimport) void* __stdcall FindFirstFileExW(const char16_t*, uint32_t, void*, uint32_t, void*, uint32_t);
+__declspec(dllimport) int32_t __stdcall FindNextFileW(void*, void*);
+__declspec(dllimport) int32_t __stdcall FindClose(void*);
+__declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const char16_t*);
+__declspec(dllimport) int32_t __stdcall MoveFileExW(const char16_t*, const char16_t*, uint32_t);
+
+// Shared with capture-renderer.S (leaf x64 tail-chain hook).
+void* g_mat_renderer = nullptr;
+void* g_mat_stock_post = nullptr;
+void dt_mat_capture_renderer();
+
+int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
+    if (reason == 1u)
+        DisableThreadLibraryCalls(mod);
+    return 1;
+}
+} // extern "C"
+
+namespace {
+
+using namespace dt_mat;
+
+#define WIN_ABI __attribute__((ms_abi))
+
+struct Point {
+    float x, y;
+};
+
+struct StockStdString {
+    const char* data;
+    size_t length;
+    char inline_buf[16];
+};
+
+struct StockPath {
+    const char* data;
+    size_t length;
+};
+
+struct Win32FindDataW {
+    uint32_t attributes;
+    uint32_t creation_time[2];
+    uint32_t last_access_time[2];
+    uint32_t last_write_time[2];
+    uint32_t size_high;
+    uint32_t size_low;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    char16_t file_name[260];
+    char16_t alternate_name[14];
+};
+static_assert(offsetof(Win32FindDataW, file_name) == 44 && sizeof(Win32FindDataW) == 592);
+
+struct TextureInfo {
+    uint32_t type, format, usage, width, height, layers, levels, samples, properties;
+};
+static_assert(sizeof(TextureInfo) == 36);
+
+struct SdlGpuShaderCreateInfo {
+    size_t code_size;
+    const uint8_t* code;
+    const char* entrypoint;
+    uint32_t format;
+    uint32_t stage;
+    uint32_t num_samplers;
+    uint32_t num_storage_textures;
+    uint32_t num_storage_buffers;
+    uint32_t num_uniform_buffers;
+    uint32_t props;
+};
+static_assert(sizeof(SdlGpuShaderCreateInfo) == 56 && offsetof(SdlGpuShaderCreateInfo, num_samplers) == 32);
+
+struct SdlGpuGraphicsPipelineHead {
+    void* vertex_shader;
+    void* fragment_shader;
+};
+
+struct SdlGpuSamplerCreateInfo {
+    uint32_t min_filter;
+    uint32_t mag_filter;
+    uint32_t mipmap_mode;
+    uint32_t address_mode_u;
+    uint32_t address_mode_v;
+    uint32_t address_mode_w;
+    float mip_lod_bias;
+    float max_anisotropy;
+    uint32_t compare_op;
+    float min_lod;
+    float max_lod;
+    uint8_t enable_anisotropy;
+    uint8_t enable_compare;
+    uint8_t padding1;
+    uint8_t padding2;
+    uint32_t props;
+};
+static_assert(sizeof(SdlGpuSamplerCreateInfo) == 52 && offsetof(SdlGpuSamplerCreateInfo, props) == 48);
+
+struct SdlGpuTransferBufferCreateInfo {
+    uint32_t usage;
+    uint32_t size;
+    uint32_t props;
+};
+static_assert(sizeof(SdlGpuTransferBufferCreateInfo) == 12);
+
+struct SdlGpuTextureTransferInfo {
+    void* transfer_buffer;
+    uint32_t offset;
+    uint32_t pixels_per_row;
+    uint32_t rows_per_layer;
+};
+static_assert(sizeof(SdlGpuTextureTransferInfo) == 24 && offsetof(SdlGpuTextureTransferInfo, offset) == 8);
+
+struct SdlGpuTextureRegion {
+    void* texture;
+    uint32_t mip_level;
+    uint32_t layer;
+    uint32_t x, y, z;
+    uint32_t w, h, d;
+};
+static_assert(sizeof(SdlGpuTextureRegion) == 40 && offsetof(SdlGpuTextureRegion, w) == 28);
+
+struct SdlGpuTextureSamplerBinding {
+    void* texture;
+    void* sampler;
+};
+static_assert(sizeof(SdlGpuTextureSamplerBinding) == 16);
+
+constexpr char kTargetExeSha256[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kTag[] = "material-runtime";
+constexpr uint32_t kMaxAtlasShaders = 128u;
+constexpr uint32_t kMaxAtlasPipelines = 256u;
+constexpr uint32_t kSdlTexType2DArray = 1u;
+constexpr uint32_t kSdlTexFmtRgba8Unorm = 4u;
+constexpr uint32_t kSdlTexFmtRgba8Srgb = 52u;
+constexpr uint32_t kSdlTexUsageSampler = 1u;
+constexpr uint32_t kSdlFilterLinear = 1u;
+constexpr uint32_t kSdlMipLinear = 1u;
+constexpr uint32_t kSdlAddrRepeat = 0u;
+constexpr uint32_t kSdlAddrClamp = 2u;
+constexpr uint32_t kSdlShaderFmtDxil = 8u;
+constexpr uint32_t kSdlShaderStageFragment = 1u;
+constexpr int kComboHeightRegular = 1 << 2;
+constexpr int kSelectableDisabled = 1 << 3;
+
+constexpr uint32_t kGenericRead = 0x80000000u;
+constexpr uint32_t kGenericWrite = 0x40000000u;
+constexpr uint32_t kFileShareRead = 1u;
+constexpr uint32_t kOpenExisting = 3u;
+constexpr uint32_t kCreateAlways = 2u;
+constexpr uint32_t kFileAttrNormal = 0x80u;
+constexpr uint32_t kFileAttrDir = 0x10u;
+constexpr uint32_t kInvalidFileAttrs = 0xFFFFFFFFu;
+constexpr uint32_t kMoveReplaceExisting = 1u;
+
+struct AtlasHandleSlot {
+    void* handle;
+    uint32_t first_slot;
+    uint32_t active;
+};
+
+struct GpuAtlasRuntime {
+    void* device;
+    void* albedo_tex;
+    void* normal_tex;
+    void* bypass_tex;
+    void* sampler;
+    uint32_t loaded_real;
+    uint32_t width;
+    uint32_t layers;
+    uint32_t mip_levels;
+    uint32_t bind_hits;
+    uint32_t upload_count;
+    char loaded_path[kMaxPathLen];
+    AtlasHandleSlot shaders[kMaxAtlasShaders];
+    AtlasHandleSlot pipelines[kMaxAtlasPipelines];
+};
+
+struct RuntimeState {
+    MaterialState core;
+    uint8_t textures_env_checked;
+    uint8_t textures_config_loaded;
+    uint8_t textures_disabled;
+    uint8_t textures_env_forced;
+    uint8_t textures_save_failed;
+    uint8_t logged_first_override;
+    uint8_t logged_first_bind;
+    uint8_t pad0;
+    GpuAtlasRuntime atlas;
+};
+
+RuntimeState g_rt{};
+void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
+char g_host_game_dir[kMaxPathLen]{};
+
+// Function pointer types for hooked / resolved Dirt Town and SDL3 GPU symbols.
+using ReadShaderFn = void (WIN_ABI *)(void* out_bytes, const StockStdString* path);
+using ReloadShadersFn = uint8_t (WIN_ABI *)(void* renderer);
+using ImGuiRenderFn = void (WIN_ABI *)();
+using CreateShaderFn = void* (WIN_ABI *)(void* device, const SdlGpuShaderCreateInfo* info);
+using ReleaseShaderFn = void (WIN_ABI *)(void* device, void* shader);
+using CreatePipelineFn = void* (WIN_ABI *)(void* device, const SdlGpuGraphicsPipelineHead* info);
+using ReleasePipelineFn = void (WIN_ABI *)(void* device, void* pipeline);
+using BindPipelineFn = void (WIN_ABI *)(void* pass, void* pipeline);
+using DestroyDeviceFn = void (WIN_ABI *)(void* device);
+
+using AcquireCmdBufFn = void* (WIN_ABI *)(void* device);
+using SubmitCmdBufFn = bool (WIN_ABI *)(void* cmd);
+using CreateTextureFn = void* (WIN_ABI *)(void* device, const TextureInfo* info);
+using ReleaseTextureFn = void (WIN_ABI *)(void* device, void* tex);
+using CreateSamplerFn = void* (WIN_ABI *)(void* device, const SdlGpuSamplerCreateInfo* info);
+using ReleaseSamplerFn = void (WIN_ABI *)(void* device, void* sampler);
+using CreateTransferFn = void* (WIN_ABI *)(void* device, const SdlGpuTransferBufferCreateInfo* info);
+using MapTransferFn = void* (WIN_ABI *)(void* device, void* transfer, bool cycle);
+using UnmapTransferFn = void (WIN_ABI *)(void* device, void* transfer);
+using ReleaseTransferFn = void (WIN_ABI *)(void* device, void* transfer);
+using BeginCopyFn = void* (WIN_ABI *)(void* cmd);
+using UploadTextureFn = void (WIN_ABI *)(void* copy_pass, const SdlGpuTextureTransferInfo* src,
+                                         const SdlGpuTextureRegion* dst, bool cycle);
+using EndCopyFn = void (WIN_ABI *)(void* copy_pass);
+using WaitGpuFn = bool (WIN_ABI *)(void* device);
+using BindFragSamplersFn = void (WIN_ABI *)(void* pass, uint32_t first_slot,
+                                            const SdlGpuTextureSamplerBinding* bindings, uint32_t count);
+
+using SettingsDirFn = const StockPath* (WIN_ABI *)();
+using TranslateFn = const char* (WIN_ABI *)(const char*);
+using UiCursorFn = Point (WIN_ABI *)();
+using UiSetCursorFn = void (WIN_ABI *)(const Point&);
+using UiAvailableFn = Point (WIN_ABI *)();
+using UiDrawLabelFn = void (WIN_ABI *)(int, Point, const char*, float, int);
+using UiSetItemWidthFn = void (WIN_ABI *)(float);
+using UiBeginComboFn = bool (WIN_ABI *)(const char*, const char*, int);
+using UiEndComboFn = void (WIN_ABI *)();
+using UiSelectableFn = bool (WIN_ABI *)(const char*, bool, int, const Point&);
+using UiDefaultFocusFn = void (WIN_ABI *)();
+
+using SdlLoadFileFn = void* (WIN_ABI *)(const char*, size_t*);
+using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
+using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
+using SdlFreeFn = void (WIN_ABI *)(void*);
+
+ReadShaderFn g_orig_read_shader[2]{};
+ImGuiRenderFn g_orig_imgui_render[4]{};
+CreateShaderFn g_orig_create_shader = nullptr;
+ReleaseShaderFn g_orig_release_shader = nullptr;
+CreatePipelineFn g_orig_create_pipeline = nullptr;
+ReleasePipelineFn g_orig_release_pipeline = nullptr;
+BindPipelineFn g_orig_bind_pipeline = nullptr;
+DestroyDeviceFn g_orig_destroy_device = nullptr;
+
+ReloadShadersFn g_reload_scene_shaders = nullptr;
+AcquireCmdBufFn g_sdl_acquire_cmdbuf = nullptr;
+void* const* g_slot_sdl_submit = nullptr;
+CreateTextureFn g_sdl_create_texture = nullptr;
+ReleaseTextureFn g_sdl_release_texture = nullptr;
+CreateSamplerFn g_sdl_create_sampler = nullptr;
+ReleaseSamplerFn g_sdl_release_sampler = nullptr;
+CreateTransferFn g_sdl_create_transfer = nullptr;
+MapTransferFn g_sdl_map_transfer = nullptr;
+UnmapTransferFn g_sdl_unmap_transfer = nullptr;
+ReleaseTransferFn g_sdl_release_transfer = nullptr;
+BeginCopyFn g_sdl_begin_copy = nullptr;
+UploadTextureFn g_sdl_upload_texture = nullptr;
+EndCopyFn g_sdl_end_copy = nullptr;
+WaitGpuFn g_sdl_wait_gpu = nullptr;
+BindFragSamplersFn g_sdl_bind_fragment_samplers = nullptr;
+
+SettingsDirFn g_settings_dir = nullptr;
+TranslateFn g_translate = nullptr;
+UiCursorFn g_ui_cursor = nullptr;
+UiSetCursorFn g_ui_set_cursor = nullptr;
+UiAvailableFn g_ui_available = nullptr;
+UiDrawLabelFn g_ui_draw_label = nullptr;
+UiSetItemWidthFn g_ui_set_item_width = nullptr;
+UiBeginComboFn g_ui_begin_combo = nullptr;
+UiEndComboFn g_ui_end_combo = nullptr;
+UiSelectableFn g_ui_selectable = nullptr;
+UiDefaultFocusFn g_ui_default_focus = nullptr;
+
+void* const* g_slot_sdl_load_file = nullptr;
+void* const* g_slot_sdl_save_file = nullptr;
+void* const* g_slot_sdl_rename_path = nullptr;
+void* const* g_slot_sdl_free = nullptr;
+
+inline void* invalid_handle() {
+    return reinterpret_cast<void*>(~uintptr_t{0});
+}
+
+void log_msg(uint32_t level, const char* msg) {
+    if (g_host_log && msg)
+        g_host_log(level, kTag, msg);
+}
+
+bool sdl_submit_raw(void* cmd) {
+    auto fn = g_slot_sdl_submit ? reinterpret_cast<SubmitCmdBufFn>(*g_slot_sdl_submit) : nullptr;
+    return fn ? fn(cmd) : false;
+}
+
+void* sdl_load_file(const char* path, size_t* bytes) {
+    auto fn = g_slot_sdl_load_file ? reinterpret_cast<SdlLoadFileFn>(*g_slot_sdl_load_file) : nullptr;
+    return fn ? fn(path, bytes) : nullptr;
+}
+
+bool sdl_save_file(const char* path, const void* data, size_t bytes) {
+    auto fn = g_slot_sdl_save_file ? reinterpret_cast<SdlSaveFileFn>(*g_slot_sdl_save_file) : nullptr;
+    return fn ? fn(path, data, bytes) : false;
+}
+
+bool sdl_rename_path(const char* old_path, const char* new_path) {
+    auto fn = g_slot_sdl_rename_path ? reinterpret_cast<SdlRenamePathFn>(*g_slot_sdl_rename_path) : nullptr;
+    return fn ? fn(old_path, new_path) : false;
+}
+
+void sdl_free(void* ptr) {
+    auto fn = g_slot_sdl_free ? reinterpret_cast<SdlFreeFn>(*g_slot_sdl_free) : nullptr;
+    if (fn && ptr)
+        fn(ptr);
+}
+
+void ascii_to_wide(const char* src, char16_t* dst, size_t cap) {
+    if (cap == 0)
+        return;
+    size_t i = 0;
+    while (i + 1 < cap && src[i] != '\0') {
+        dst[i] = static_cast<char16_t>(static_cast<unsigned char>(src[i]));
+        ++i;
+    }
+    dst[i] = 0;
+}
+
+bool wide_to_ascii(const char16_t* src, char* dst, size_t cap) {
+    if (cap == 0)
+        return false;
+    size_t i = 0;
+    while (src[i] != 0) {
+        if (i + 1 >= cap || src[i] > 0x7Fu) {
+            dst[0] = '\0';
+            return false;
+        }
+        dst[i] = static_cast<char>(src[i]);
+        ++i;
+    }
+    dst[i] = '\0';
+    return true;
+}
+
+bool win_file_exists(const char* path, void*) {
+    char16_t wpath[kMaxPathLen];
+    ascii_to_wide(path, wpath, kMaxPathLen);
+    const uint32_t attrs = GetFileAttributesW(wpath);
+    return attrs != kInvalidFileAttrs && (attrs & kFileAttrDir) == 0;
+}
+
+bool win_read_exact(void* handle, void* dst, uint32_t byte_count) {
+    auto* out = static_cast<uint8_t*>(dst);
+    uint32_t total = 0;
+    while (total < byte_count) {
+        uint32_t chunk = 0;
+        uint32_t want = byte_count - total;
+        if (want > (4u * 1024u * 1024u))
+            want = 4u * 1024u * 1024u;
+        if (!ReadFile(handle, out + total, want, &chunk, nullptr) || chunk == 0)
+            return false;
+        total += chunk;
+    }
+    return true;
+}
+
+bool win_read_text_file(const char* path, char* buf, size_t cap, size_t& out_len) {
+    out_len = 0;
+    if (cap < 2)
+        return false;
+    void* handle = CreateFileA(path, kGenericRead, kFileShareRead, nullptr,
+                               kOpenExisting, kFileAttrNormal, nullptr);
+    if (handle == invalid_handle() || !handle)
+        return false;
+    uint32_t total = 0;
+    while (total + 1 < cap) {
+        uint32_t chunk = 0;
+        const uint32_t want = static_cast<uint32_t>(cap - 1 - total);
+        if (!ReadFile(handle, buf + total, want, &chunk, nullptr) || chunk == 0)
+            break;
+        total += chunk;
+    }
+    CloseHandle(handle);
+    buf[total] = '\0';
+    out_len = total;
+    return true;
+}
+
+bool win_save_file_atomic(const char* path, const char* data, size_t len) {
+    char tmp_path[kMaxPathLen];
+    str_copy(tmp_path, sizeof(tmp_path), path);
+    if (!str_append(tmp_path, sizeof(tmp_path), ".tmp"))
+        return false;
+    void* handle = CreateFileA(tmp_path, kGenericWrite, 0, nullptr,
+                               kCreateAlways, kFileAttrNormal, nullptr);
+    if (handle == invalid_handle() || !handle)
+        return false;
+    uint32_t written = 0;
+    const bool write_ok = WriteFile(handle, data, static_cast<uint32_t>(len), &written, nullptr) != 0
+        && written == len;
+    CloseHandle(handle);
+    if (!write_ok)
+        return false;
+    char16_t wtmp[kMaxPathLen];
+    char16_t wdst[kMaxPathLen];
+    ascii_to_wide(tmp_path, wtmp, kMaxPathLen);
+    ascii_to_wide(path, wdst, kMaxPathLen);
+    return MoveFileExW(wtmp, wdst, kMoveReplaceExisting) != 0;
+}
+
+uint32_t win_count_dxil_shaders(const char* shaders_dir) {
+    char pattern[kMaxPathLen];
+    str_copy(pattern, sizeof(pattern), shaders_dir);
+    if (!str_append(pattern, sizeof(pattern), "\\*.dxil"))
+        return 0;
+    char16_t wpat[kMaxPathLen];
+    ascii_to_wide(pattern, wpat, kMaxPathLen);
+    Win32FindDataW fd;
+    zero_bytes(&fd, sizeof(fd));
+    void* find = FindFirstFileExW(wpat, 1u, &fd, 0u, nullptr, 0u);
+    if (find == invalid_handle() || !find)
+        return 0;
+    uint32_t count = 0;
+    do {
+        if ((fd.attributes & kFileAttrDir) == 0)
+            ++count;
+    } while (FindNextFileW(find, &fd) != 0);
+    FindClose(find);
+    return count;
+}
+
+void detect_game_dir(char* out, size_t cap) {
+    if (g_host_game_dir[0] != '\0') {
+        str_copy(out, cap, g_host_game_dir);
+        return;
+    }
+    out[0] = '\0';
+    char exe_path[kMaxPathLen];
+    const uint32_t len = GetModuleFileNameA(nullptr, exe_path, sizeof(exe_path) - 1);
+    if (len == 0 || len >= sizeof(exe_path))
+        return;
+    exe_path[len] = '\0';
+    size_t last_sep = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (exe_path[i] == '\\' || exe_path[i] == '/')
+            last_sep = i;
+    }
+    if (last_sep > 0)
+        str_copy_n(out, cap, exe_path, last_sep);
+}
+
+void register_handle_slot(AtlasHandleSlot* table, uint32_t cap, void* handle, uint32_t first_slot) {
+    if (!handle)
+        return;
+    int32_t empty = -1;
+    for (uint32_t i = 0; i < cap; ++i) {
+        if (table[i].active && table[i].handle == handle) {
+            table[i].first_slot = first_slot;
+            return;
+        }
+        if (!table[i].active && empty < 0)
+            empty = static_cast<int32_t>(i);
+    }
+    if (empty >= 0) {
+        table[empty].handle = handle;
+        table[empty].first_slot = first_slot;
+        table[empty].active = 1u;
+    }
+}
+
+void remove_handle_slot(AtlasHandleSlot* table, uint32_t cap, void* handle) {
+    if (!handle)
+        return;
+    for (uint32_t i = 0; i < cap; ++i) {
+        if (table[i].active && table[i].handle == handle) {
+            table[i].handle = nullptr;
+            table[i].first_slot = 0;
+            table[i].active = 0;
+            return;
+        }
+    }
+}
+
+bool lookup_handle_slot(const AtlasHandleSlot* table, uint32_t cap, void* handle, uint32_t& out_slot) {
+    if (!handle)
+        return false;
+    for (uint32_t i = 0; i < cap; ++i) {
+        if (table[i].active && table[i].handle == handle) {
+            out_slot = table[i].first_slot;
+            return true;
+        }
+    }
+    return false;
+}
+
+void release_atlas_gpu_resources(GpuAtlasRuntime& atlas, bool release_bypass = false) {
+    if (atlas.device) {
+        if (atlas.albedo_tex)
+            g_sdl_release_texture(atlas.device, atlas.albedo_tex);
+        if (atlas.normal_tex)
+            g_sdl_release_texture(atlas.device, atlas.normal_tex);
+        if (release_bypass && atlas.bypass_tex)
+            g_sdl_release_texture(atlas.device, atlas.bypass_tex);
+        if (atlas.sampler)
+            g_sdl_release_sampler(atlas.device, atlas.sampler);
+    }
+    atlas.albedo_tex = nullptr;
+    atlas.normal_tex = nullptr;
+    if (release_bypass)
+        atlas.bypass_tex = nullptr;
+    atlas.sampler = nullptr;
+    atlas.loaded_real = 0;
+    atlas.width = 0;
+    atlas.layers = 0;
+    atlas.mip_levels = 0;
+    atlas.loaded_path[0] = '\0';
+}
+
+// 1x1x32 all-zero Texture2DArray for instant zero-reload Settings -> Graphics -> Textures Off.
+void ensure_bypass_texture(void* device, GpuAtlasRuntime& atlas) {
+    if (!device || (atlas.bypass_tex && atlas.device == device))
+        return;
+    TextureInfo tex_info;
+    zero_bytes(&tex_info, sizeof(tex_info));
+    tex_info.type = kSdlTexType2DArray;
+    tex_info.format = kSdlTexFmtRgba8Unorm;
+    tex_info.usage = kSdlTexUsageSampler;
+    tex_info.width = 1u;
+    tex_info.height = 1u;
+    tex_info.layers = kDtMatMaxLayers;
+    tex_info.levels = 1u;
+    void* tex = g_sdl_create_texture(device, &tex_info);
+    if (!tex)
+        return;
+
+    SdlGpuTransferBufferCreateInfo tb_info{0u, kDtMatMaxLayers * 4u, 0u};
+    void* transfer = g_sdl_create_transfer(device, &tb_info);
+    if (!transfer) {
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    void* mapped = g_sdl_map_transfer(device, transfer, false);
+    if (!mapped) {
+        g_sdl_release_transfer(device, transfer);
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    zero_bytes(mapped, kDtMatMaxLayers * 4u);
+    g_sdl_unmap_transfer(device, transfer);
+
+    void* cmd = g_sdl_acquire_cmdbuf(device);
+    if (!cmd) {
+        g_sdl_release_transfer(device, transfer);
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    void* copy = g_sdl_begin_copy(cmd);
+    if (!copy) {
+        sdl_submit_raw(cmd);
+        g_sdl_release_transfer(device, transfer);
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    for (uint32_t layer = 0; layer < kDtMatMaxLayers; ++layer) {
+        SdlGpuTextureTransferInfo src{transfer, layer * 4u, 1u, 1u};
+        SdlGpuTextureRegion dst{tex, 0u, layer, 0u, 0u, 0u, 1u, 1u, 1u};
+        g_sdl_upload_texture(copy, &src, &dst, false);
+    }
+    g_sdl_end_copy(copy);
+    sdl_submit_raw(cmd);
+    g_sdl_wait_gpu(device);
+    g_sdl_release_transfer(device, transfer);
+    atlas.bypass_tex = tex;
+}
+
+bool upload_atlas_textures(void* device, const DtMatHeader& hdr, uint32_t array_bytes,
+                           void* transfer_buf, GpuAtlasRuntime& atlas) {
+    TextureInfo tex_info;
+    zero_bytes(&tex_info, sizeof(tex_info));
+    tex_info.type = kSdlTexType2DArray;
+    tex_info.usage = kSdlTexUsageSampler;
+    tex_info.width = hdr.width;
+    tex_info.height = hdr.height;
+    tex_info.layers = hdr.layers;
+    tex_info.levels = hdr.mip_levels;
+
+    tex_info.format = kSdlTexFmtRgba8Srgb;
+    void* albedo_tex = g_sdl_create_texture(device, &tex_info);
+    tex_info.format = kSdlTexFmtRgba8Unorm;
+    void* normal_tex = g_sdl_create_texture(device, &tex_info);
+
+    SdlGpuSamplerCreateInfo smp_info;
+    zero_bytes(&smp_info, sizeof(smp_info));
+    smp_info.min_filter = kSdlFilterLinear;
+    smp_info.mag_filter = kSdlFilterLinear;
+    smp_info.mipmap_mode = kSdlMipLinear;
+    smp_info.address_mode_u = kSdlAddrRepeat;
+    smp_info.address_mode_v = kSdlAddrRepeat;
+    smp_info.address_mode_w = kSdlAddrClamp;
+    smp_info.max_anisotropy = 8.0f;
+    smp_info.max_lod = 1000.0f;
+    smp_info.enable_anisotropy = 1u;
+    void* sampler = g_sdl_create_sampler(device, &smp_info);
+
+    if (!albedo_tex || !normal_tex || !sampler) {
+        if (albedo_tex) g_sdl_release_texture(device, albedo_tex);
+        if (normal_tex) g_sdl_release_texture(device, normal_tex);
+        if (sampler) g_sdl_release_sampler(device, sampler);
+        return false;
+    }
+
+    void* cmd = g_sdl_acquire_cmdbuf(device);
+    if (!cmd) {
+        g_sdl_release_texture(device, albedo_tex);
+        g_sdl_release_texture(device, normal_tex);
+        g_sdl_release_sampler(device, sampler);
+        return false;
+    }
+
+    void* copy = g_sdl_begin_copy(cmd);
+    if (!copy) {
+        sdl_submit_raw(cmd);
+        g_sdl_release_texture(device, albedo_tex);
+        g_sdl_release_texture(device, normal_tex);
+        g_sdl_release_sampler(device, sampler);
+        return false;
+    }
+
+    void* targets[2] = {albedo_tex, normal_tex};
+    for (uint32_t arr = 0; arr < 2u; ++arr) {
+        uint32_t offset = arr * array_bytes;
+        for (uint32_t layer = 0; layer < hdr.layers; ++layer) {
+            uint32_t dim = hdr.width;
+            for (uint32_t mip = 0; mip < hdr.mip_levels; ++mip) {
+                SdlGpuTextureTransferInfo src{transfer_buf, offset, dim, dim};
+                SdlGpuTextureRegion dst{targets[arr], mip, layer, 0u, 0u, 0u, dim, dim, 1u};
+                g_sdl_upload_texture(copy, &src, &dst, false);
+                offset += dim * dim * 4u;
+                if (dim > 1u)
+                    dim >>= 1;
+            }
+        }
+    }
+
+    g_sdl_end_copy(copy);
+    sdl_submit_raw(cmd);
+    g_sdl_wait_gpu(device);
+
+    atlas.device = device;
+    atlas.albedo_tex = albedo_tex;
+    atlas.normal_tex = normal_tex;
+    atlas.sampler = sampler;
+    atlas.width = hdr.width;
+    atlas.layers = hdr.layers;
+    atlas.mip_levels = hdr.mip_levels;
+    atlas.upload_count++;
+    return true;
+}
+
+bool upload_fallback_atlas(void* device, GpuAtlasRuntime& atlas) {
+    DtMatHeader hdr{kDtMatMagic, kDtMatVersion, 1u, 1u, kDtMatMaxLayers, 1u, 2u, kDtMatMaxLayers * 8u};
+    const uint32_t array_bytes = kDtMatMaxLayers * 4u;
+
+    SdlGpuTransferBufferCreateInfo tb_info{0u, hdr.data_bytes, 0u};
+    void* transfer = g_sdl_create_transfer(device, &tb_info);
+    if (!transfer)
+        return false;
+    auto* mapped = static_cast<uint8_t*>(g_sdl_map_transfer(device, transfer, false));
+    if (!mapped) {
+        g_sdl_release_transfer(device, transfer);
+        return false;
+    }
+    for (uint32_t i = 0; i < kDtMatMaxLayers; ++i) {
+        mapped[i * 4u + 0u] = 128u;
+        mapped[i * 4u + 1u] = 128u;
+        mapped[i * 4u + 2u] = 128u;
+        mapped[i * 4u + 3u] = 128u;
+        mapped[array_bytes + i * 4u + 0u] = 128u;
+        mapped[array_bytes + i * 4u + 1u] = 128u;
+        mapped[array_bytes + i * 4u + 2u] = 204u;
+        mapped[array_bytes + i * 4u + 3u] = 0u;
+    }
+    g_sdl_unmap_transfer(device, transfer);
+    const bool ok = upload_atlas_textures(device, hdr, array_bytes, transfer, atlas);
+    g_sdl_release_transfer(device, transfer);
+    if (ok) {
+        atlas.loaded_real = 0;
+        atlas.loaded_path[0] = '\0';
+        log_msg(DT_LOG_WARN, "No materials.dtmat found for active pack; bound 1x1x32 neutral fallback");
+    }
+    return ok;
+}
+
+bool load_dtmat_file_to_gpu(void* device, const char* path, GpuAtlasRuntime& atlas) {
+    void* handle = CreateFileA(path, kGenericRead, kFileShareRead, nullptr,
+                               kOpenExisting, kFileAttrNormal, nullptr);
+    if (handle == invalid_handle() || !handle)
+        return false;
+
+    DtMatHeader hdr;
+    zero_bytes(&hdr, sizeof(hdr));
+    uint32_t array_bytes = 0;
+    if (!win_read_exact(handle, &hdr, sizeof(hdr)) || !validate_dtmat_header(hdr, array_bytes)) {
+        CloseHandle(handle);
+        log_msg(DT_LOG_ERROR, "Invalid materials.dtmat header; falling back");
+        return false;
+    }
+
+    SdlGpuTransferBufferCreateInfo tb_info{0u, hdr.data_bytes, 0u};
+    void* transfer = g_sdl_create_transfer(device, &tb_info);
+    if (!transfer) {
+        CloseHandle(handle);
+        return false;
+    }
+    void* mapped = g_sdl_map_transfer(device, transfer, false);
+    if (!mapped) {
+        g_sdl_release_transfer(device, transfer);
+        CloseHandle(handle);
+        return false;
+    }
+    const bool read_ok = win_read_exact(handle, mapped, hdr.data_bytes);
+    g_sdl_unmap_transfer(device, transfer);
+    CloseHandle(handle);
+    if (!read_ok) {
+        g_sdl_release_transfer(device, transfer);
+        return false;
+    }
+
+    const bool ok = upload_atlas_textures(device, hdr, array_bytes, transfer, atlas);
+    g_sdl_release_transfer(device, transfer);
+    if (ok) {
+        atlas.loaded_real = 1u;
+        str_copy(atlas.loaded_path, sizeof(atlas.loaded_path), path);
+        char msg[256];
+        str_copy(msg, sizeof(msg), "Uploaded GPU material atlas (");
+        str_append_uint(msg, sizeof(msg), hdr.width);
+        str_append(msg, sizeof(msg), "x");
+        str_append_uint(msg, sizeof(msg), hdr.height);
+        str_append(msg, sizeof(msg), " x ");
+        str_append_uint(msg, sizeof(msg), hdr.layers);
+        str_append(msg, sizeof(msg), " layers, ");
+        str_append_uint(msg, sizeof(msg), hdr.mip_levels);
+        str_append(msg, sizeof(msg), " mips)");
+        log_msg(DT_LOG_INFO, msg);
+    }
+    return ok;
+}
+
+void ensure_gpu_atlas_loaded(RuntimeState& rt, void* device, bool allow_reload_existing) {
+    if (!device)
+        return;
+    auto& atlas = rt.atlas;
+    if (atlas.device && atlas.device != device)
+        release_atlas_gpu_resources(atlas, true);
+
+    ensure_bypass_texture(device, atlas);
+
+    char desired_path[kMaxPathLen];
+    const bool found_file = resolve_pack_atlas_path(rt.core, desired_path, sizeof(desired_path),
+                                                    win_file_exists, nullptr);
+
+    if (atlas.albedo_tex && atlas.normal_tex && atlas.sampler && atlas.device == device) {
+        if (!allow_reload_existing)
+            return;
+        if (found_file && atlas.loaded_real && str_eq(atlas.loaded_path, desired_path))
+            return;
+        if (!found_file && !atlas.loaded_real)
+            return;
+        release_atlas_gpu_resources(atlas, false);
+    }
+
+    if (found_file && load_dtmat_file_to_gpu(device, desired_path, atlas))
+        return;
+    upload_fallback_atlas(device, atlas);
+}
+
+bool build_textures_config_path(char (&path)[1024], bool temporary = false) {
+    constexpr char kFile[] = "/settings.textures.toml";
+    constexpr char kTmp[] = ".tmp";
+    const StockPath* dir = g_settings_dir ? g_settings_dir() : nullptr;
+    if (!dir || !dir->data || !dir->length
+        || dir->length > sizeof(path) - sizeof(kFile) - sizeof(kTmp)) {
+        return false;
+    }
+    char* end = path;
+    for (size_t i = 0; i < dir->length; ++i)
+        *end++ = dir->data[i];
+    for (char ch : kFile)
+        *end++ = ch;
+    if (temporary) {
+        --end;
+        for (char ch : kTmp)
+            *end++ = ch;
+    }
+    return true;
+}
+
+void ensure_textures_toggle_loaded(RuntimeState& rt) {
+    if (!rt.textures_env_checked) {
+        rt.textures_env_checked = 1;
+        char env[24];
+        zero_bytes(env, sizeof(env));
+        const uint32_t len = GetEnvironmentVariableA("DT_TEXTURES", env, sizeof(env));
+        if (len > 0 && len < sizeof(env)) {
+            bool forced_disabled = false;
+            if (parse_textures_env(env, len, forced_disabled)) {
+                rt.textures_disabled = forced_disabled ? 1u : 0u;
+                rt.textures_env_forced = 1u;
+                rt.textures_config_loaded = 1u;
+                return;
+            }
+        }
+    }
+    if (rt.textures_env_forced || rt.textures_config_loaded)
+        return;
+    char path[1024];
+    if (!build_textures_config_path(path))
+        return;
+    rt.textures_config_loaded = 1;
+    size_t bytes = 0;
+    if (auto* raw = static_cast<char*>(sdl_load_file(path, &bytes))) {
+        bool parsed_disabled = false;
+        if (parse_textures_config(raw, bytes, parsed_disabled))
+            rt.textures_disabled = parsed_disabled ? 1u : 0u;
+        sdl_free(raw);
+    }
+}
+
+bool save_textures_config(bool disabled) {
+    char path[1024], tmp[1024], content[32];
+    const size_t len = serialize_textures_config(disabled, content, sizeof(content));
+    return len > 0 && build_textures_config_path(path) && build_textures_config_path(tmp, true)
+        && sdl_save_file(tmp, content, len)
+        && sdl_rename_path(tmp, path);
+}
+
+bool save_materials_config_now(const MaterialState& state) {
+    if (state.game_dir[0] == '\0')
+        return false;
+    char cfg_path[kMaxPathLen];
+    str_copy(cfg_path, sizeof(cfg_path), state.game_dir);
+    if (!str_append(cfg_path, sizeof(cfg_path), "\\dt_materials.toml"))
+        return false;
+    char out[4096];
+    const size_t n = serialize_materials_config(state, out, sizeof(out));
+    if (n == 0)
+        return false;
+    return win_save_file_atomic(cfg_path, out, n);
+}
+
+void scan_packs_and_load_config(RuntimeState& rt) {
+    reset_state(rt.core);
+    detect_game_dir(rt.core.game_dir, sizeof(rt.core.game_dir));
+
+    if (rt.core.game_dir[0] != '\0') {
+        char pattern[kMaxPathLen];
+        str_copy(pattern, sizeof(pattern), rt.core.game_dir);
+        if (str_append(pattern, sizeof(pattern), "\\mods\\*")) {
+            char16_t wpat[kMaxPathLen];
+            ascii_to_wide(pattern, wpat, kMaxPathLen);
+            Win32FindDataW fd;
+            zero_bytes(&fd, sizeof(fd));
+            void* find = FindFirstFileExW(wpat, 1u, &fd, 0u, nullptr, 0u);
+            if (find != invalid_handle() && find) {
+                do {
+                    if ((fd.attributes & kFileAttrDir) == 0)
+                        continue;
+                    char dir_id[kMaxIdLen];
+                    if (!wide_to_ascii(fd.file_name, dir_id, sizeof(dir_id)) || !is_safe_id(dir_id))
+                        continue;
+
+                    char shaders_dir[kMaxPathLen];
+                    str_copy(shaders_dir, sizeof(shaders_dir), rt.core.game_dir);
+                    const bool has_sdir = str_append(shaders_dir, sizeof(shaders_dir), "\\mods\\")
+                        && str_append(shaders_dir, sizeof(shaders_dir), dir_id)
+                        && str_append(shaders_dir, sizeof(shaders_dir), "\\shaders");
+                    const uint32_t shader_count = has_sdir ? win_count_dxil_shaders(shaders_dir) : 0;
+
+                    char atlas_path[kMaxPathLen];
+                    const bool has_atlas = build_pack_atlas_path(rt.core.game_dir, dir_id, atlas_path, sizeof(atlas_path))
+                        && win_file_exists(atlas_path, nullptr);
+
+                    if (shader_count == 0 && !has_atlas)
+                        continue;
+
+                    char manifest_path[kMaxPathLen];
+                    str_copy(manifest_path, sizeof(manifest_path), rt.core.game_dir);
+                    char manifest_buf[2048];
+                    size_t manifest_len = 0;
+                    const bool has_manifest = str_append(manifest_path, sizeof(manifest_path), "\\mods\\")
+                        && str_append(manifest_path, sizeof(manifest_path), dir_id)
+                        && str_append(manifest_path, sizeof(manifest_path), "\\mod.toml")
+                        && win_read_text_file(manifest_path, manifest_buf, sizeof(manifest_buf), manifest_len);
+
+                    PackEntry entry;
+                    if (!parse_pack_manifest(has_manifest ? manifest_buf : nullptr, manifest_len, dir_id, entry))
+                        continue;
+                    entry.shader_count = shader_count;
+                    entry.has_shaders = shader_count > 0 ? 1u : 0u;
+                    entry.has_atlas = has_atlas ? 1u : 0u;
+                    add_discovered_pack(rt.core, entry);
+                } while (FindNextFileW(find, &fd) != 0);
+                FindClose(find);
+            }
+        }
+        sort_packs_by_priority(rt.core);
+
+        char cfg_path[kMaxPathLen];
+        str_copy(cfg_path, sizeof(cfg_path), rt.core.game_dir);
+        if (str_append(cfg_path, sizeof(cfg_path), "\\dt_materials.toml")) {
+            char cfg_buf[4096];
+            size_t cfg_len = 0;
+            if (win_read_text_file(cfg_path, cfg_buf, sizeof(cfg_buf), cfg_len))
+                parse_materials_config(cfg_buf, cfg_len, rt.core);
+        }
+    }
+
+    char env_pack[64];
+    zero_bytes(env_pack, sizeof(env_pack));
+    const uint32_t env_len = GetEnvironmentVariableA("DT_MATERIAL_PACK", env_pack, sizeof(env_pack));
+    if (env_len > 0 && env_len < sizeof(env_pack)) {
+        if (select_active_pack(rt.core, env_pack))
+            rt.core.env_pack_forced = 1u;
+    }
+
+    rt.core.initialized = 1u;
+
+    char msg[256];
+    str_copy(msg, sizeof(msg), "Discovered ");
+    str_append_uint(msg, sizeof(msg), rt.core.pack_count);
+    str_append(msg, sizeof(msg), " material/shader pack(s); ");
+    str_append_uint(msg, sizeof(msg), count_enabled_packs(rt.core));
+    str_append(msg, sizeof(msg), " enabled");
+    const int32_t active_idx = active_pack_index(rt.core);
+    if (active_idx >= 0) {
+        str_append(msg, sizeof(msg), " (primary: ");
+        str_append(msg, sizeof(msg), rt.core.packs[active_idx].id);
+        str_append(msg, sizeof(msg), ")");
+    }
+    log_msg(DT_LOG_INFO, msg);
+}
+
+void ensure_initialized() {
+    if (g_rt.core.magic == kStateMagic && g_rt.core.initialized)
+        return;
+    scan_packs_and_load_config(g_rt);
+}
+
+void perform_safe_frame_boundary_reload(RuntimeState& rt) {
+    void* renderer = g_mat_renderer;
+    if (!renderer || !g_reload_scene_shaders)
+        return;
+
+    void* device = rt.atlas.device;
+    if (!device) {
+        auto** gpu_ctx = *reinterpret_cast<void***>(static_cast<unsigned char*>(renderer) + 0xb28);
+        if (gpu_ctx)
+            device = *gpu_ctx;
+    }
+    if (device) {
+        g_sdl_wait_gpu(device);
+        ensure_gpu_atlas_loaded(rt, device, true);
+    }
+
+    rt.core.override_hits = 0;
+    const bool ok = g_reload_scene_shaders(renderer) != 0;
+    rt.core.pending_reload = 0;
+    if (ok) {
+        rt.core.reload_count++;
+        rt.core.last_reload_overrides = rt.core.override_hits;
+        char msg[160];
+        str_copy(msg, sizeof(msg), "Hot-reloaded scene shaders (");
+        str_append_uint(msg, sizeof(msg), rt.core.last_reload_overrides);
+        str_append(msg, sizeof(msg), " overrides applied)");
+        log_msg(DT_LOG_INFO, msg);
+    } else {
+        log_msg(DT_LOG_ERROR, "Scene shader hot-reload returned false");
+    }
+}
+
+void bind_atlas_if_needed(void* pass, void* pipeline) {
+    auto& atlas = g_rt.atlas;
+    if (!pass || !pipeline || !atlas.albedo_tex || !atlas.normal_tex || !atlas.sampler)
+        return;
+    uint32_t first_slot = 0;
+    if (!lookup_handle_slot(atlas.pipelines, kMaxAtlasPipelines, pipeline, first_slot))
+        return;
+    ensure_textures_toggle_loaded(g_rt);
+    const bool use_bypass = (g_rt.textures_disabled != 0) && (atlas.bypass_tex != nullptr);
+    SdlGpuTextureSamplerBinding bindings[2];
+    bindings[0].texture = use_bypass ? atlas.bypass_tex : atlas.albedo_tex;
+    bindings[0].sampler = atlas.sampler;
+    bindings[1].texture = use_bypass ? atlas.bypass_tex : atlas.normal_tex;
+    bindings[1].sampler = atlas.sampler;
+    g_sdl_bind_fragment_samplers(pass, first_slot, bindings, 2u);
+    atlas.bind_hits++;
+    if (!g_rt.logged_first_bind) {
+        g_rt.logged_first_bind = 1u;
+        log_msg(DT_LOG_INFO, use_bypass ? "Bound bypass texture (Textures=Off)" : "Bound 1K GPU material atlas to active scene pipeline");
+    }
+}
+
+template <size_t Site>
+void WIN_ABI read_shader_hook(void* out_bytes, const StockStdString* stock_path) {
+    ensure_initialized();
+    auto& state = g_rt.core;
+    if (stock_path && stock_path->data) {
+        char override_path[kMaxPathLen];
+        if (resolve_shader_override(state, stock_path->data, override_path, sizeof(override_path),
+                                    win_file_exists, nullptr)) {
+            StockStdString fake;
+            fake.data = override_path;
+            fake.length = str_len(override_path);
+            zero_bytes(fake.inline_buf, sizeof(fake.inline_buf));
+            state.override_hits++;
+            if (!g_rt.logged_first_override) {
+                g_rt.logged_first_override = 1u;
+                char msg[256];
+                str_copy(msg, sizeof(msg), "Shader override active (first hit: ");
+                str_append(msg, sizeof(msg), stock_path->data);
+                str_append(msg, sizeof(msg), ")");
+                log_msg(DT_LOG_INFO, msg);
+            }
+            g_orig_read_shader[Site](out_bytes, &fake);
+            return;
+        }
+    }
+    g_orig_read_shader[Site](out_bytes, stock_path);
+}
+
+void* WIN_ABI create_shader_hook(void* device, const SdlGpuShaderCreateInfo* info) {
+    ensure_initialized();
+    if (device && info && info->code && info->code_size >= 32u
+        && info->format == kSdlShaderFmtDxil && info->stage == kSdlShaderStageFragment) {
+        uint32_t dxil_samplers = 0;
+        if (parse_dxil_space2_samplers(info->code, info->code_size, dxil_samplers)
+            && dxil_samplers == info->num_samplers + 2u && dxil_samplers <= 16u) {
+            ensure_gpu_atlas_loaded(g_rt, device, false);
+            SdlGpuShaderCreateInfo mod_info = *info;
+            mod_info.num_samplers = dxil_samplers;
+            void* shader = g_orig_create_shader(device, &mod_info);
+            if (shader)
+                register_handle_slot(g_rt.atlas.shaders, kMaxAtlasShaders, shader, info->num_samplers);
+            return shader;
+        }
+    }
+    return g_orig_create_shader(device, info);
+}
+
+void WIN_ABI release_shader_hook(void* device, void* shader) {
+    remove_handle_slot(g_rt.atlas.shaders, kMaxAtlasShaders, shader);
+    g_orig_release_shader(device, shader);
+}
+
+void* WIN_ABI create_pipeline_hook(void* device, const SdlGpuGraphicsPipelineHead* info) {
+    void* pipeline = g_orig_create_pipeline(device, info);
+    if (pipeline && info && info->fragment_shader) {
+        uint32_t first_slot = 0;
+        if (lookup_handle_slot(g_rt.atlas.shaders, kMaxAtlasShaders, info->fragment_shader, first_slot))
+            register_handle_slot(g_rt.atlas.pipelines, kMaxAtlasPipelines, pipeline, first_slot);
+    }
+    return pipeline;
+}
+
+void WIN_ABI release_pipeline_hook(void* device, void* pipeline) {
+    remove_handle_slot(g_rt.atlas.pipelines, kMaxAtlasPipelines, pipeline);
+    g_orig_release_pipeline(device, pipeline);
+}
+
+void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
+    g_orig_bind_pipeline(pass, pipeline);
+    bind_atlas_if_needed(pass, pipeline);
+}
+
+void WIN_ABI destroy_device_hook(void* device) {
+    auto& atlas = g_rt.atlas;
+    if (atlas.device && atlas.device == device)
+        release_atlas_gpu_resources(atlas, true);
+    zero_bytes(atlas.shaders, sizeof(atlas.shaders));
+    zero_bytes(atlas.pipelines, sizeof(atlas.pipelines));
+    if (atlas.device == device)
+        atlas.device = nullptr;
+    g_orig_destroy_device(device);
+}
+
+template <size_t Site>
+void WIN_ABI imgui_render_hook() {
+    if (g_rt.core.pending_reload)
+        perform_safe_frame_boundary_reload(g_rt);
+    g_orig_imgui_render[Site]();
+}
+
+void on_graphics_row(void*, float row_height, void*) {
+    ensure_initialized();
+    ensure_textures_toggle_loaded(g_rt);
+
+    Point origin = g_ui_cursor();
+    const float width = g_ui_available().x;
+    const float combo_width = width * 0.47f;
+    const char* on = g_translate("On");
+    const char* off = g_translate("Off");
+
+    // Row 1: Instant Textures (On/Off) toggle persisted to settings.textures.toml.
+    const char* tex_preview = g_rt.textures_env_forced
+        ? g_translate(g_rt.textures_disabled ? "Off (launch override)" : "On (launch override)")
+        : (g_rt.textures_disabled ? off : on);
+
+    g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, g_translate("Textures"), 0, 0);
+    g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
+    g_ui_set_item_width(combo_width);
+    if (g_ui_begin_combo("##DirtTownTextures", tex_preview, kComboHeightRegular)) {
+        if (g_rt.textures_env_forced) {
+            g_ui_selectable(tex_preview, false, kSelectableDisabled, {});
+        } else {
+            const bool is_on = g_rt.textures_disabled == 0;
+            if (g_ui_selectable(on, is_on, 0, {}) && !is_on) {
+                g_rt.textures_disabled = 0;
+                g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
+            }
+            if (is_on)
+                g_ui_default_focus();
+            if (g_ui_selectable(off, !is_on, 0, {}) && is_on) {
+                g_rt.textures_disabled = 1;
+                g_rt.textures_save_failed = save_textures_config(true) ? 0u : 1u;
+            }
+            if (!is_on)
+                g_ui_default_focus();
+            if (g_rt.textures_save_failed)
+                g_ui_selectable(g_translate("Could not save texture setting"), false, kSelectableDisabled, {});
+        }
+        g_ui_end_combo();
+    }
+
+    // Row 2: Live Material Pack selector (hot-reloads shaders + atlas at frame boundary).
+    if (g_rt.core.pack_count > 0) {
+        origin.y += row_height;
+        g_ui_set_cursor(origin);
+        const int32_t cur = active_pack_index(g_rt.core);
+        const char* pack_preview = (cur >= 0) ? g_rt.core.packs[cur].name : "Off (Stock)";
+        g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Materials", 0, 0);
+        g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
+        g_ui_set_item_width(combo_width);
+        if (g_ui_begin_combo("##DirtTownMaterials", pack_preview, kComboHeightRegular)) {
+            if (g_rt.core.env_pack_forced) {
+                g_ui_selectable("Locked by DT_MATERIAL_PACK", false, kSelectableDisabled, {});
+            } else {
+                for (uint32_t i = 0; i < g_rt.core.pack_count; ++i) {
+                    const bool selected = (cur == static_cast<int32_t>(i));
+                    if (g_ui_selectable(g_rt.core.packs[i].name, selected, 0, {}) && !selected) {
+                        select_active_pack(g_rt.core, g_rt.core.packs[i].id);
+                        save_materials_config_now(g_rt.core);
+                        g_rt.core.pending_reload = 1u;
+                    }
+                    if (selected)
+                        g_ui_default_focus();
+                }
+                const bool is_stock = (cur < 0);
+                if (g_ui_selectable("Off (Stock)", is_stock, 0, {}) && !is_stock) {
+                    select_active_pack(g_rt.core, "off");
+                    save_materials_config_now(g_rt.core);
+                    g_rt.core.pending_reload = 1u;
+                }
+                if (is_stock)
+                    g_ui_default_focus();
+            }
+            g_ui_end_combo();
+        }
+    }
+
+    g_ui_set_cursor({origin.x, origin.y + row_height});
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
+    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
+        return DT_MOD_ERR_INVALID_ARG;
+    if (!api->exe_sha256 || !str_eq(api->exe_sha256, kTargetExeSha256)) {
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27140130); skipping");
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    }
+
+    g_host_log = api->log;
+    if (api->game_dir && api->game_dir[0] != '\0')
+        str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
+
+    g_reload_scene_shaders = reinterpret_cast<ReloadShadersFn>(api->resolve_rva(0xBD4040u));
+    g_sdl_acquire_cmdbuf = reinterpret_cast<AcquireCmdBufFn>(api->resolve_rva(0x135BC80u));
+    g_slot_sdl_submit = static_cast<void* const*>(api->resolve_rva(0x1AE6C28u));
+    g_sdl_create_texture = reinterpret_cast<CreateTextureFn>(api->resolve_rva(0x135C1E0u));
+    g_sdl_release_texture = reinterpret_cast<ReleaseTextureFn>(api->resolve_rva(0x135E940u));
+    g_sdl_create_sampler = reinterpret_cast<CreateSamplerFn>(api->resolve_rva(0x135C1C0u));
+    g_sdl_release_sampler = reinterpret_cast<ReleaseSamplerFn>(api->resolve_rva(0x135E920u));
+    g_sdl_create_transfer = reinterpret_cast<CreateTransferFn>(api->resolve_rva(0x135C1F0u));
+    g_sdl_map_transfer = reinterpret_cast<MapTransferFn>(api->resolve_rva(0x135E3B0u));
+    g_sdl_unmap_transfer = reinterpret_cast<UnmapTransferFn>(api->resolve_rva(0x135F800u));
+    g_sdl_release_transfer = reinterpret_cast<ReleaseTransferFn>(api->resolve_rva(0x135E950u));
+    g_sdl_begin_copy = reinterpret_cast<BeginCopyFn>(api->resolve_rva(0x135BD70u));
+    g_sdl_upload_texture = reinterpret_cast<UploadTextureFn>(api->resolve_rva(0x135F8D0u));
+    g_sdl_end_copy = reinterpret_cast<EndCopyFn>(api->resolve_rva(0x135C610u));
+    g_sdl_wait_gpu = reinterpret_cast<WaitGpuFn>(api->resolve_rva(0x135F9A0u));
+    g_sdl_bind_fragment_samplers = reinterpret_cast<BindFragSamplersFn>(api->resolve_rva(0x135BDF0u));
+
+    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(0x617550u));
+    g_translate = reinterpret_cast<TranslateFn>(api->resolve_rva(0x12DA670u));
+    g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(0x176EA90u));
+    g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(0x176EAB0u));
+    g_ui_available = reinterpret_cast<UiAvailableFn>(api->resolve_rva(0x176F5F0u));
+    g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(0x126B6E0u));
+    g_ui_set_item_width = reinterpret_cast<UiSetItemWidthFn>(api->resolve_rva(0x176ED30u));
+    g_ui_begin_combo = reinterpret_cast<UiBeginComboFn>(api->resolve_rva(0x1800620u));
+    g_ui_end_combo = reinterpret_cast<UiEndComboFn>(api->resolve_rva(0x1800C80u));
+    g_ui_selectable = reinterpret_cast<UiSelectableFn>(api->resolve_rva(0x180FB10u));
+    g_ui_default_focus = reinterpret_cast<UiDefaultFocusFn>(api->resolve_rva(0x176FF60u));
+
+    g_slot_sdl_load_file = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u));
+    g_slot_sdl_save_file = static_cast<void* const*>(api->resolve_rva(0x1AE7458u));
+    g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(0x1AE6630u));
+    g_slot_sdl_free = static_cast<void* const*>(api->resolve_rva(0x1AE6FC0u));
+
+#define CHECK_OK(expr, label) do { \
+    const uint32_t _rc = (expr); \
+    if (_rc != DT_MOD_OK) { \
+        api->log(DT_LOG_ERROR, kTag, "Hook failed: " label); \
+        return _rc; \
+    } \
+} while (0)
+
+    // 1. Shader file read redirection (two stock shader-load call sites).
+    CHECK_OK(api->hook_call(0x12E5137u, 0x12E47E0u, reinterpret_cast<void*>(&read_shader_hook<0>),
+                            reinterpret_cast<void**>(&g_orig_read_shader[0])), "read_shader_0");
+    CHECK_OK(api->hook_call(0x12E525Du, 0x12E47E0u, reinterpret_cast<void*>(&read_shader_hook<1>),
+                            reinterpret_cast<void**>(&g_orig_read_shader[1])), "read_shader_1");
+
+    // 2. Chainable renderer pointer capture for live shader hot-reloading.
+    CHECK_OK(api->hook_call(0xBE46F7u, 0xBCBC90u, reinterpret_cast<void*>(&dt_mat_capture_renderer),
+                            &g_mat_stock_post), "capture_renderer");
+
+    // 3. Chainable SDL3 GPU shader/pipeline/device hooks for 1K atlas streaming & binding.
+    CHECK_OK(api->hook_sdl_thunk(0x135C1D0u, 0x1AE5288u, reinterpret_cast<void*>(&create_shader_hook),
+                                 reinterpret_cast<void**>(&g_orig_create_shader)), "create_shader");
+    CHECK_OK(api->hook_sdl_thunk(0x135E930u, 0x1AE65D8u, reinterpret_cast<void*>(&release_shader_hook),
+                                 reinterpret_cast<void**>(&g_orig_release_shader)), "release_shader");
+    CHECK_OK(api->hook_sdl_thunk(0x135C1B0u, 0x1AE5278u, reinterpret_cast<void*>(&create_pipeline_hook),
+                                 reinterpret_cast<void**>(&g_orig_create_pipeline)), "create_pipeline");
+    CHECK_OK(api->hook_sdl_thunk(0x135E910u, 0x1AE65C8u, reinterpret_cast<void*>(&release_pipeline_hook),
+                                 reinterpret_cast<void**>(&g_orig_release_pipeline)), "release_pipeline");
+    CHECK_OK(api->hook_sdl_thunk(0x135BE20u, 0x1AE50B0u, reinterpret_cast<void*>(&bind_pipeline_hook),
+                                 reinterpret_cast<void**>(&g_orig_bind_pipeline)), "bind_pipeline");
+    CHECK_OK(api->hook_sdl_thunk(0x135C410u, 0x1AE53A8u, reinterpret_cast<void*>(&destroy_device_hook),
+                                 reinterpret_cast<void**>(&g_orig_destroy_device)), "destroy_device");
+
+    // 4. Chainable ImGui::Render frame-boundary hooks for live pack hot-reload.
+    constexpr uint32_t kRenderSites[4] = {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u};
+    constexpr ImGuiRenderFn kRenderHooks[4] = {
+        imgui_render_hook<0>, imgui_render_hook<1>, imgui_render_hook<2>, imgui_render_hook<3>
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK_OK(api->hook_call(kRenderSites[i], 0x17A1FB0u, reinterpret_cast<void*>(kRenderHooks[i]),
+                                reinterpret_cast<void**>(&g_orig_imgui_render[i])), "imgui_render");
+    }
+
+    // 5. Register Settings -> Graphics -> Textures + Materials composable UI rows.
+    CHECK_OK(api->register_graphics_row(&on_graphics_row, nullptr), "graphics_row");
+
+#undef CHECK_OK
+
+    ensure_initialized();
+    api->log(DT_LOG_INFO, kTag, "Dirt Town Material & Shader Runtime plugin initialized");
+    return DT_MOD_OK;
+}

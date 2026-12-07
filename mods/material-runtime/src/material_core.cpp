@@ -1,0 +1,893 @@
+#include "material_core.h"
+
+namespace dt_mat {
+
+namespace {
+
+inline char to_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline bool is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline bool is_id_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+}
+
+struct Slice {
+    const char* data;
+    size_t len;
+};
+
+Slice trim_slice(const char* data, size_t len) {
+    size_t start = 0;
+    while (start < len && is_space(data[start]))
+        ++start;
+    size_t end = len;
+    while (end > start && is_space(data[end - 1]))
+        --end;
+    return {data + start, end - start};
+}
+
+Slice strip_comment(const char* data, size_t len) {
+    bool in_quotes = false;
+    bool escaped = false;
+    for (size_t i = 0; i < len; ++i) {
+        const char c = data[i];
+        if (in_quotes) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_quotes = false;
+            }
+        } else if (c == '"') {
+            in_quotes = true;
+        } else if (c == '#') {
+            return trim_slice(data, i);
+        }
+    }
+    return trim_slice(data, len);
+}
+
+bool slice_eq(Slice s, const char* lit) {
+    size_t i = 0;
+    while (i < s.len && lit[i] != '\0') {
+        if (s.data[i] != lit[i])
+            return false;
+        ++i;
+    }
+    return i == s.len && lit[i] == '\0';
+}
+
+bool slice_eq_ci(Slice s, const char* lit) {
+    size_t i = 0;
+    while (i < s.len && lit[i] != '\0') {
+        if (to_lower(s.data[i]) != to_lower(lit[i]))
+            return false;
+        ++i;
+    }
+    return i == s.len && lit[i] == '\0';
+}
+
+bool parse_quoted_string(Slice val, char* out, size_t cap) {
+    if (cap == 0 || val.len < 2 || val.data[0] != '"' || val.data[val.len - 1] != '"')
+        return false;
+    size_t pos = 0;
+    bool escaped = false;
+    for (size_t i = 1; i + 1 < val.len; ++i) {
+        char c = val.data[i];
+        if (escaped) {
+            if (c == 'n' || c == 't')
+                c = ' ';
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (pos + 1 < cap)
+            out[pos++] = c;
+    }
+    out[pos] = '\0';
+    return !escaped;
+}
+
+bool parse_bool_val(Slice val, bool& out) {
+    if (slice_eq_ci(val, "true")) {
+        out = true;
+        return true;
+    }
+    if (slice_eq_ci(val, "false")) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_int_val(Slice val, int32_t& out) {
+    if (val.len == 0)
+        return false;
+    size_t i = 0;
+    bool neg = false;
+    if (val.data[0] == '-') {
+        neg = true;
+        i = 1;
+    } else if (val.data[0] == '+') {
+        i = 1;
+    }
+    if (i >= val.len)
+        return false;
+    int64_t acc = 0;
+    for (; i < val.len; ++i) {
+        const char c = val.data[i];
+        if (c < '0' || c > '9')
+            return false;
+        acc = acc * 10 + (c - '0');
+        if (acc > 1000000)
+            return false;
+    }
+    out = static_cast<int32_t>(neg ? -acc : acc);
+    return true;
+}
+
+int32_t find_pack_index(const MaterialState& state, const char* id) {
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        if (str_eq(state.packs[i].id, id))
+            return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
+bool append_escaped_toml_str(char* out, size_t cap, const char* s) {
+    if (!str_append(out, cap, "\""))
+        return false;
+    size_t len = str_len(out);
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        const char c = s[i];
+        if (c == '"' || c == '\\') {
+            if (len + 2 >= cap)
+                return false;
+            out[len++] = '\\';
+            out[len++] = c;
+        } else if (c >= 0x20 && c <= 0x7E) {
+            if (len + 1 >= cap)
+                return false;
+            out[len++] = c;
+        }
+    }
+    if (len + 1 >= cap)
+        return false;
+    out[len++] = '"';
+    out[len] = '\0';
+    return true;
+}
+
+bool append_int(char* out, size_t cap, int32_t value) {
+    if (value < 0) {
+        if (!str_append(out, cap, "-"))
+            return false;
+        const uint32_t mag = static_cast<uint32_t>(-static_cast<int64_t>(value));
+        return str_append_uint(out, cap, mag);
+    }
+    return str_append_uint(out, cap, static_cast<uint32_t>(value));
+}
+
+bool pack_comes_before(const PackEntry& a, const PackEntry& b) {
+    if (a.priority != b.priority)
+        return a.priority > b.priority;
+    return str_cmp(a.id, b.id) < 0;
+}
+
+void copy_entry(PackEntry& dst, const PackEntry& src) {
+    str_copy(dst.id, sizeof(dst.id), src.id);
+    str_copy(dst.name, sizeof(dst.name), src.name);
+    str_copy(dst.description, sizeof(dst.description), src.description);
+    dst.category = src.category;
+    dst.priority = src.priority;
+    dst.shader_count = src.shader_count;
+    dst.enabled = src.enabled;
+    dst.default_enabled = src.default_enabled;
+    dst.has_shaders = src.has_shaders;
+    dst.has_atlas = src.has_atlas;
+}
+
+inline uint32_t read_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0])
+        | (static_cast<uint32_t>(p[1]) << 8)
+        | (static_cast<uint32_t>(p[2]) << 16)
+        | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+} // namespace
+
+void zero_bytes(void* dst, size_t n) {
+    auto* p = static_cast<volatile uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i)
+        p[i] = 0;
+}
+
+size_t str_len(const char* s) {
+    if (!s)
+        return 0;
+    size_t n = 0;
+    while (s[n] != '\0')
+        ++n;
+    return n;
+}
+
+bool str_eq(const char* a, const char* b) {
+    if (!a || !b)
+        return false;
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+bool str_eq_ci(const char* a, const char* b) {
+    if (!a || !b)
+        return false;
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (to_lower(a[i]) != to_lower(b[i]))
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+int str_cmp(const char* a, const char* b) {
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i])
+            return static_cast<unsigned char>(a[i]) < static_cast<unsigned char>(b[i]) ? -1 : 1;
+        ++i;
+    }
+    if (a[i] == b[i])
+        return 0;
+    return a[i] == '\0' ? -1 : 1;
+}
+
+void str_copy(char* dst, size_t cap, const char* src) {
+    if (cap == 0)
+        return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (i + 1 < cap && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+void str_copy_n(char* dst, size_t cap, const char* src, size_t n) {
+    if (cap == 0)
+        return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (i + 1 < cap && i < n && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+bool str_append(char* dst, size_t cap, const char* src) {
+    if (!dst || !src || cap == 0)
+        return false;
+    size_t pos = str_len(dst);
+    for (size_t i = 0; src[i] != '\0'; ++i) {
+        if (pos + 1 >= cap) {
+            dst[pos] = '\0';
+            return false;
+        }
+        dst[pos++] = src[i];
+    }
+    dst[pos] = '\0';
+    return true;
+}
+
+bool str_append_uint(char* dst, size_t cap, uint32_t value) {
+    char digits[16];
+    size_t count = 0;
+    if (value == 0) {
+        digits[count++] = '0';
+    } else {
+        while (value > 0 && count < sizeof(digits)) {
+            digits[count++] = static_cast<char>('0' + (value % 10));
+            value /= 10;
+        }
+    }
+    char reversed[16];
+    for (size_t i = 0; i < count; ++i)
+        reversed[i] = digits[count - 1 - i];
+    reversed[count] = '\0';
+    return str_append(dst, cap, reversed);
+}
+
+bool is_safe_id(const char* s) {
+    if (!s || s[0] == '\0')
+        return false;
+    size_t len = 0;
+    bool prev_dot = false;
+    for (; s[len] != '\0'; ++len) {
+        if (len + 1 >= kMaxIdLen)
+            return false;
+        const char c = s[len];
+        if (!is_id_char(c))
+            return false;
+        if (c == '.' && prev_dot)
+            return false;
+        prev_dot = (c == '.');
+    }
+    if (len == 1 && s[0] == '.')
+        return false;
+    if (s[0] == '.' || s[len - 1] == '.')
+        return false;
+    return true;
+}
+
+bool is_safe_shader_stem(const char* s) {
+    return is_safe_id(s);
+}
+
+PackCategory parse_category(const char* s) {
+    if (!s)
+        return cat_other;
+    if (str_eq_ci(s, "materials") || str_eq_ci(s, "combined"))
+        return cat_materials;
+    if (str_eq_ci(s, "shaders") || str_eq_ci(s, "shader"))
+        return cat_shaders;
+    if (str_eq_ci(s, "textures") || str_eq_ci(s, "texture"))
+        return cat_textures;
+    return cat_other;
+}
+
+void reset_state(MaterialState& state) {
+    zero_bytes(&state, sizeof(state));
+    state.magic = kStateMagic;
+}
+
+bool parse_pack_manifest(const char* text, size_t len, const char* dir_id, PackEntry& out) {
+    zero_bytes(&out, sizeof(out));
+    if (!is_safe_id(dir_id))
+        return false;
+    str_copy(out.id, sizeof(out.id), dir_id);
+    str_copy(out.name, sizeof(out.name), dir_id);
+    out.category = cat_other;
+    out.priority = 50;
+    out.enabled = 1;
+    out.default_enabled = 1;
+
+    if (!text || len == 0)
+        return true;
+
+    size_t pos = 0;
+    bool in_root = true;
+    while (pos < len) {
+        size_t eol = pos;
+        while (eol < len && text[eol] != '\n')
+            ++eol;
+        const Slice line = strip_comment(text + pos, eol - pos);
+        pos = (eol < len) ? eol + 1 : len;
+        if (line.len == 0)
+            continue;
+        if (line.data[0] == '[') {
+            in_root = false;
+            continue;
+        }
+        if (!in_root)
+            continue;
+        size_t eq = 0;
+        while (eq < line.len && line.data[eq] != '=')
+            ++eq;
+        if (eq == 0 || eq >= line.len)
+            continue;
+        const Slice key = trim_slice(line.data, eq);
+        const Slice val = trim_slice(line.data + eq + 1, line.len - eq - 1);
+
+        if (slice_eq(key, "id")) {
+            char parsed_id[kMaxIdLen];
+            if (!parse_quoted_string(val, parsed_id, sizeof(parsed_id)))
+                return false;
+            if (!is_safe_id(parsed_id) || !str_eq(parsed_id, dir_id))
+                return false;
+        } else if (slice_eq(key, "name")) {
+            char parsed_name[kMaxNameLen];
+            if (parse_quoted_string(val, parsed_name, sizeof(parsed_name)) && parsed_name[0] != '\0')
+                str_copy(out.name, sizeof(out.name), parsed_name);
+        } else if (slice_eq(key, "description")) {
+            char parsed_desc[kMaxDescLen];
+            if (parse_quoted_string(val, parsed_desc, sizeof(parsed_desc)))
+                str_copy(out.description, sizeof(out.description), parsed_desc);
+        } else if (slice_eq(key, "category")) {
+            char parsed_cat[32];
+            if (parse_quoted_string(val, parsed_cat, sizeof(parsed_cat)))
+                out.category = parse_category(parsed_cat);
+        } else if (slice_eq(key, "priority")) {
+            int32_t prio = 0;
+            if (parse_int_val(val, prio))
+                out.priority = prio;
+        } else if (slice_eq(key, "enabled")) {
+            bool en = false;
+            if (parse_bool_val(val, en)) {
+                out.enabled = en ? 1 : 0;
+                out.default_enabled = out.enabled;
+            }
+        }
+    }
+    return true;
+}
+
+bool add_discovered_pack(MaterialState& state, const PackEntry& entry) {
+    if (!is_safe_id(entry.id))
+        return false;
+    if (find_pack_index(state, entry.id) >= 0)
+        return false;
+    if (state.pack_count >= kMaxPacks)
+        return false;
+    auto& dst = state.packs[state.pack_count++];
+    zero_bytes(&dst, sizeof(dst));
+    copy_entry(dst, entry);
+    return true;
+}
+
+void sort_packs_by_priority(MaterialState& state) {
+    for (uint32_t i = 1; i < state.pack_count; ++i) {
+        PackEntry key;
+        copy_entry(key, state.packs[i]);
+        uint32_t j = i;
+        while (j > 0 && pack_comes_before(key, state.packs[j - 1])) {
+            copy_entry(state.packs[j], state.packs[j - 1]);
+            --j;
+        }
+        copy_entry(state.packs[j], key);
+    }
+}
+
+bool parse_materials_config(const char* text, size_t len, MaterialState& state) {
+    if (!text || len == 0)
+        return false;
+
+    enum Section { sec_root, sec_enabled, sec_priority, sec_other };
+    Section section = sec_root;
+    bool parsed_any = false;
+
+    size_t pos = 0;
+    while (pos < len) {
+        size_t eol = pos;
+        while (eol < len && text[eol] != '\n')
+            ++eol;
+        const Slice line = strip_comment(text + pos, eol - pos);
+        pos = (eol < len) ? eol + 1 : len;
+        if (line.len == 0)
+            continue;
+
+        if (line.data[0] == '[' && line.data[line.len - 1] == ']') {
+            const Slice sec = trim_slice(line.data + 1, line.len - 2);
+            if (slice_eq(sec, "enabled"))
+                section = sec_enabled;
+            else if (slice_eq(sec, "priority"))
+                section = sec_priority;
+            else
+                section = sec_other;
+            continue;
+        }
+
+        if (section != sec_enabled && section != sec_priority)
+            continue;
+
+        size_t eq = 0;
+        while (eq < line.len && line.data[eq] != '=')
+            ++eq;
+        if (eq == 0 || eq >= line.len)
+            continue;
+        const Slice key = trim_slice(line.data, eq);
+        const Slice val = trim_slice(line.data + eq + 1, line.len - eq - 1);
+
+        char pack_id[kMaxIdLen];
+        if (key.len >= 2 && key.data[0] == '"' && key.data[key.len - 1] == '"') {
+            if (!parse_quoted_string(key, pack_id, sizeof(pack_id)))
+                continue;
+        } else {
+            str_copy_n(pack_id, sizeof(pack_id), key.data, key.len);
+        }
+        if (!is_safe_id(pack_id))
+            continue;
+        const int32_t idx = find_pack_index(state, pack_id);
+        if (idx < 0)
+            continue;
+        if (section == sec_enabled) {
+            bool en = false;
+            if (parse_bool_val(val, en)) {
+                state.packs[idx].enabled = en ? 1 : 0;
+                parsed_any = true;
+            }
+        } else {
+            int32_t prio = 0;
+            if (parse_int_val(val, prio)) {
+                state.packs[idx].priority = prio;
+                parsed_any = true;
+            }
+        }
+    }
+
+    if (!parsed_any)
+        return false;
+    sort_packs_by_priority(state);
+    state.config_loaded = 1;
+    return true;
+}
+
+size_t serialize_materials_config(const MaterialState& state, char* out, size_t cap) {
+    if (!out || cap == 0)
+        return 0;
+    out[0] = '\0';
+    if (!str_append(out, cap, "# Dirt Town Material & Shader Runtime configuration\n\n[enabled]\n"))
+        return 0;
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        const auto& p = state.packs[i];
+        if (!append_escaped_toml_str(out, cap, p.id)
+            || !str_append(out, cap, p.enabled ? " = true\n" : " = false\n"))
+            return 0;
+    }
+    if (!str_append(out, cap, "\n[priority]\n"))
+        return 0;
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        const auto& p = state.packs[i];
+        if (!append_escaped_toml_str(out, cap, p.id)
+            || !str_append(out, cap, " = ")
+            || !append_int(out, cap, p.priority)
+            || !str_append(out, cap, "\n"))
+            return 0;
+    }
+    return str_len(out);
+}
+
+bool select_active_pack(MaterialState& state, const char* pack_id) {
+    const bool turn_off = (!pack_id || pack_id[0] == '\0'
+                           || str_eq_ci(pack_id, "off")
+                           || str_eq_ci(pack_id, "stock")
+                           || str_eq_ci(pack_id, "vanilla"));
+    if (turn_off) {
+        for (uint32_t i = 0; i < state.pack_count; ++i)
+            state.packs[i].enabled = 0;
+        return true;
+    }
+    const int32_t target = find_pack_index(state, pack_id);
+    if (target < 0)
+        return false;
+    for (uint32_t i = 0; i < state.pack_count; ++i)
+        state.packs[i].enabled = (static_cast<int32_t>(i) == target) ? 1u : 0u;
+    return true;
+}
+
+int32_t active_pack_index(const MaterialState& state) {
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        if (state.packs[i].enabled)
+            return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
+uint32_t count_enabled_packs(const MaterialState& state) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        if (state.packs[i].enabled)
+            ++n;
+    }
+    return n;
+}
+
+bool extract_shader_stem(const char* stock_path, char* out_stem, size_t out_cap) {
+    if (!stock_path || !out_stem || out_cap == 0)
+        return false;
+    out_stem[0] = '\0';
+    const size_t len = str_len(stock_path);
+    if (len < 6)
+        return false;
+    constexpr char ext[] = ".dxil";
+    for (size_t i = 0; i < 5; ++i) {
+        if (to_lower(stock_path[len - 5 + i]) != ext[i])
+            return false;
+    }
+    size_t sep = len;
+    for (size_t i = len; i > 0; --i) {
+        const char c = stock_path[i - 1];
+        if (c == '/' || c == '\\') {
+            sep = i - 1;
+            break;
+        }
+    }
+    const size_t start = (sep == len) ? 0 : sep + 1;
+    const size_t stem_len = (len - 5) - start;
+    if (stem_len == 0 || stem_len + 1 > out_cap)
+        return false;
+    str_copy_n(out_stem, out_cap, stock_path + start, stem_len);
+    if (!is_safe_shader_stem(out_stem)) {
+        out_stem[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool build_pack_shader_path(const char* game_dir, const char* pack_id, const char* stem,
+                            char* out_path, size_t out_cap) {
+    if (!game_dir || game_dir[0] == '\0' || !out_path || out_cap == 0)
+        return false;
+    if (!is_safe_id(pack_id) || !is_safe_shader_stem(stem))
+        return false;
+    out_path[0] = '\0';
+    if (!str_append(out_path, out_cap, game_dir))
+        return false;
+    const size_t g_len = str_len(out_path);
+    if (g_len > 0 && out_path[g_len - 1] != '/' && out_path[g_len - 1] != '\\') {
+        if (!str_append(out_path, out_cap, "/"))
+            return false;
+    }
+    if (!str_append(out_path, out_cap, "mods/")
+        || !str_append(out_path, out_cap, pack_id)
+        || !str_append(out_path, out_cap, "/shaders/")
+        || !str_append(out_path, out_cap, stem)
+        || !str_append(out_path, out_cap, ".dxil")) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool resolve_shader_override(const MaterialState& state, const char* stock_path,
+                             char* out_path, size_t out_cap,
+                             FileExistsFn file_exists, void* ctx) {
+    if (!file_exists || !stock_path || !out_path || out_cap == 0)
+        return false;
+    out_path[0] = '\0';
+    if (state.game_dir[0] == '\0' || state.pack_count == 0)
+        return false;
+    char stem[kMaxIdLen];
+    if (!extract_shader_stem(stock_path, stem, sizeof(stem)))
+        return false;
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        const auto& pack = state.packs[i];
+        if (!pack.enabled || !pack.has_shaders)
+            continue;
+        if (!build_pack_shader_path(state.game_dir, pack.id, stem, out_path, out_cap))
+            continue;
+        if (file_exists(out_path, ctx))
+            return true;
+    }
+    out_path[0] = '\0';
+    return false;
+}
+
+bool build_pack_atlas_path(const char* game_dir, const char* pack_id,
+                           char* out_path, size_t out_cap) {
+    if (!game_dir || game_dir[0] == '\0' || !out_path || out_cap == 0)
+        return false;
+    out_path[0] = '\0';
+    if (!str_append(out_path, out_cap, game_dir))
+        return false;
+    const size_t g_len = str_len(out_path);
+    if (g_len > 0 && out_path[g_len - 1] != '/' && out_path[g_len - 1] != '\\') {
+        if (!str_append(out_path, out_cap, "/"))
+            return false;
+    }
+    if (pack_id && pack_id[0] != '\0') {
+        if (!is_safe_id(pack_id)) {
+            out_path[0] = '\0';
+            return false;
+        }
+        if (!str_append(out_path, out_cap, "mods/")
+            || !str_append(out_path, out_cap, pack_id)
+            || !str_append(out_path, out_cap, "/materials.dtmat")) {
+            out_path[0] = '\0';
+            return false;
+        }
+        return true;
+    }
+    if (!str_append(out_path, out_cap, "materials.dtmat")) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool resolve_pack_atlas_path(const MaterialState& state,
+                             char* out_path, size_t out_cap,
+                             FileExistsFn file_exists, void* ctx) {
+    if (!file_exists || !out_path || out_cap == 0)
+        return false;
+    out_path[0] = '\0';
+    if (state.game_dir[0] == '\0')
+        return false;
+    for (uint32_t i = 0; i < state.pack_count; ++i) {
+        const auto& pack = state.packs[i];
+        if (!pack.enabled)
+            continue;
+        if (!build_pack_atlas_path(state.game_dir, pack.id, out_path, out_cap))
+            continue;
+        if (file_exists(out_path, ctx))
+            return true;
+    }
+    if (build_pack_atlas_path(state.game_dir, nullptr, out_path, out_cap)
+        && file_exists(out_path, ctx))
+        return true;
+    out_path[0] = '\0';
+    return false;
+}
+
+bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_samplers) {
+    out_samplers = 0;
+    if (!data || size < 32u)
+        return false;
+    if (read_u32_le(data) != 0x43425844u) // "DXBC"
+        return false;
+    const uint32_t part_count = read_u32_le(data + 28u);
+    if (part_count == 0u || part_count > 64u)
+        return false;
+    if (32u + static_cast<size_t>(part_count) * 4u > size)
+        return false;
+
+    for (uint32_t i = 0; i < part_count; ++i) {
+        const uint32_t part_off = read_u32_le(data + 32u + static_cast<size_t>(i) * 4u);
+        if (part_off > size || size - part_off < 8u)
+            return false;
+        const uint32_t fcc = read_u32_le(data + part_off);
+        const uint32_t psize = read_u32_le(data + part_off + 4u);
+        if (psize > size - (part_off + 8u))
+            return false;
+        if (fcc != 0x30565350u) // "PSV0"
+            continue;
+
+        const uint8_t* psv = data + part_off + 8u;
+        if (psize < 12u)
+            return false;
+        const uint32_t info_size = read_u32_le(psv);
+        if (info_size > psize || psize - info_size < 12u)
+            return false;
+        const uint32_t res_count = read_u32_le(psv + 4u + info_size);
+        const uint32_t res_entry_size = read_u32_le(psv + 8u + info_size);
+        if (res_count == 0u)
+            return true;
+        if (res_entry_size < 16u || res_entry_size > 256u || res_count > 256u)
+            return false;
+        const size_t table_off = 12u + static_cast<size_t>(info_size);
+        if (static_cast<size_t>(res_count) * static_cast<size_t>(res_entry_size) > psize - table_off)
+            return false;
+
+        uint32_t sampler_count = 0;
+        for (uint32_t r = 0; r < res_count; ++r) {
+            const uint8_t* entry = psv + table_off + static_cast<size_t>(r) * res_entry_size;
+            const uint32_t rtype = read_u32_le(entry + 0u);
+            const uint32_t space = read_u32_le(entry + 4u);
+            const uint32_t lo = read_u32_le(entry + 8u);
+            const uint32_t hi = read_u32_le(entry + 12u);
+            if (rtype == 1u && space == 2u && hi >= lo && hi < 64u) {
+                const uint32_t end_slot = hi + 1u;
+                if (end_slot > sampler_count)
+                    sampler_count = end_slot;
+            }
+        }
+        out_samplers = sampler_count;
+        return true;
+    }
+    return false;
+}
+
+bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes) {
+    out_array_bytes = 0;
+    if (hdr.magic != kDtMatMagic || hdr.version != kDtMatVersion)
+        return false;
+    if (hdr.width < 16u || hdr.width > 2048u || hdr.width != hdr.height)
+        return false;
+    if ((hdr.width & (hdr.width - 1u)) != 0u)
+        return false;
+    if (hdr.layers < kDtMatMinLayers || hdr.layers > kDtMatMaxLayers || hdr.array_count != 2u)
+        return false;
+
+    uint32_t expected_mips = 1u;
+    uint32_t dim = hdr.width;
+    uint64_t one_layer_bytes = 0;
+    while (true) {
+        one_layer_bytes += static_cast<uint64_t>(dim) * static_cast<uint64_t>(dim) * 4u;
+        if (dim == 1u)
+            break;
+        dim >>= 1;
+        ++expected_mips;
+    }
+    if (hdr.mip_levels != expected_mips)
+        return false;
+    const uint64_t one_array_bytes = one_layer_bytes * static_cast<uint64_t>(hdr.layers);
+    const uint64_t total_bytes = one_array_bytes * static_cast<uint64_t>(hdr.array_count);
+    if (total_bytes > (384ull * 1024ull * 1024ull) || total_bytes != hdr.data_bytes)
+        return false;
+    out_array_bytes = static_cast<uint32_t>(one_array_bytes);
+    return true;
+}
+
+bool parse_textures_env(const char* value, size_t len, bool& out_disabled) {
+    if (!value || len == 0)
+        return false;
+    const Slice tok = trim_slice(value, len);
+    if (tok.len == 0)
+        return false;
+    char buf[16];
+    if (tok.len >= sizeof(buf))
+        return false;
+    str_copy_n(buf, sizeof(buf), tok.data, tok.len);
+    if (str_eq_ci(buf, "0") || str_eq_ci(buf, "off")
+        || str_eq_ci(buf, "false") || str_eq_ci(buf, "no")) {
+        out_disabled = true;
+        return true;
+    }
+    if (str_eq_ci(buf, "1") || str_eq_ci(buf, "on")
+        || str_eq_ci(buf, "true") || str_eq_ci(buf, "yes")) {
+        out_disabled = false;
+        return true;
+    }
+    return false;
+}
+
+bool parse_textures_config(const char* text, size_t len, bool& out_disabled) {
+    if (!text || len == 0)
+        return false;
+    size_t pos = 0;
+    while (pos < len) {
+        size_t eol = pos;
+        while (eol < len && text[eol] != '\n' && text[eol] != '\r')
+            ++eol;
+        const Slice line = strip_comment(text + pos, eol - pos);
+        pos = eol;
+        while (pos < len && (text[pos] == '\n' || text[pos] == '\r'))
+            ++pos;
+        if (line.len == 0)
+            continue;
+        size_t eq = 0;
+        while (eq < line.len && line.data[eq] != '=')
+            ++eq;
+        if (eq == 0 || eq >= line.len)
+            continue;
+        const Slice key = trim_slice(line.data, eq);
+        const Slice val = trim_slice(line.data + eq + 1, line.len - eq - 1);
+        char kbuf[32];
+        if (key.len == 0 || key.len >= sizeof(kbuf))
+            continue;
+        str_copy_n(kbuf, sizeof(kbuf), key.data, key.len);
+        if (str_eq_ci(kbuf, "textures") || str_eq_ci(kbuf, "dt_textures_enabled")) {
+            bool parsed = false;
+            if (parse_textures_env(val.data, val.len, parsed)) {
+                out_disabled = parsed;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+size_t serialize_textures_config(bool disabled, char* out, size_t cap) {
+    constexpr char kOn[] = "textures = true\n";
+    constexpr char kOff[] = "textures = false\n";
+    const char* src = disabled ? kOff : kOn;
+    const size_t len = disabled ? (sizeof(kOff) - 1u) : (sizeof(kOn) - 1u);
+    if (!out || cap < len + 1u)
+        return 0;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = src[i];
+    out[len] = '\0';
+    return len;
+}
+
+} // namespace dt_mat

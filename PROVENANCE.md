@@ -2,9 +2,9 @@
 
 ## Authorship and AI Disclosure
 
-This repository contains clean-room native runtime plugin host code (`host/`, `sdk/`), independent native runtime plugins (`mods/dlss/`, `mods/fsr/`, `mods/outlines/`, `mods/resolution-picker/`, `mods/tow-optimization/`), HLSL motion shaders, build scripts, and desktop/CLI loader tooling (`loader/`) written specifically for Dirt Town Steam build `27140130`.
+This repository contains clean-room native runtime plugin host code (`host/`, `sdk/`), independent native runtime plugins (`mods/core-mp-optimizations/`, `mods/dlss/`, `mods/fsr/`, `mods/ingame-control/`, `mods/outlines/`, `mods/qh400-helicopter/`, `mods/resolution-picker/`, `mods/sixteen-player-coop/`, `mods/tow-optimization/`), HLSL shaders, build scripts, original CAD-authored helicopter geometry and procedural 48 kHz WAV audio (`mods/qh400-helicopter/assets/`), and desktop/CLI loader tooling (`loader/`) written specifically for Dirt Town Steam build `27140130`.
 
-Substantial portions of the Python loader, C++20/x86-64 host and plugin code, HLSL shaders, tests, and documentation were authored with AI coding assistants (Codex and Gemini) under human direction, review, and verification. No AI-generated textures or game art are shipped in v0.3.0.
+Substantial portions of the Python loader, C++20/x86-64 host and plugin code, HLSL shaders, original parametric CAD helicopter model, procedural helicopter DSP audio, tests, and documentation were authored with AI coding assistants (Codex and Gemini) under human direction, review, and verification. No stock Dirt Town assets or copyrighted third-party game art are redistributed here.
 
 ## Offline-Only Guarantee
 

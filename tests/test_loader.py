@@ -43,6 +43,7 @@ def make_synthetic_plugin_zip(
     priority: int = 50,
     provider_bytes: bytes | None = None,
     conflicts: list[str] | None = None,
+    requires: list[str] | None = None,
     nested: bool = False,
 ) -> bytes:
     plugin_bytes = make_synthetic_win64_dll(mod_id.encode("ascii")[:32])
@@ -67,6 +68,7 @@ def make_synthetic_plugin_zip(
         "stock_exe_sha256": stock_sha,
         "plugin": {"dll": dll_name, "abi_version": 1, "priority": priority},
         "conflicts": conflicts or [],
+        "requires": requires or [],
         "providers": providers,
     }
     files = {
@@ -263,8 +265,10 @@ class TestLoader(unittest.TestCase):
             self.assertFalse((game / "mods/outlines").exists())
             self.assertEqual((game / "dirttown.exe").read_bytes(), stock_bytes)
 
-    def test_rejects_unknown_exe(self):
-        with tempfile.TemporaryDirectory() as td:
+    def test_game_update_rejects_reapply_without_touching_existing_deployment(self):
+        stock_bytes = b"synthetic public executable"
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
             root = Path(td)
             kit_dir = root / "kit"
             (kit_dir / "runtime").mkdir(parents=True)
@@ -272,9 +276,61 @@ class TestLoader(unittest.TestCase):
             game_dir = root / "Dirt Town"
             data_dir = root / "loader-data"
             game_dir.mkdir()
-            (game_dir / "dirttown.exe").write_bytes(b"DIFFERENT_STEAM_BUILD")
-            with self.assertRaises(ValueError):
-                core.deploy_to_steam(game_dir, [], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+            exe = game_dir / "dirttown.exe"
+            exe.write_bytes(stock_bytes)
+            (kit_dir / core.STOCK_MANIFEST).write_text(f"{stock_sha}  dirttown.exe\n", encoding="utf-8")
+            archive = root / "outlines.zip"
+            make_synthetic_plugin_zip(archive, "outlines", "Outlines", "outlines.dll", stock_sha)
+            mod = core.import_mod_zip(archive, data_dir)
+            core.deploy_to_steam(game_dir, [mod], kit_dir, data_dir, kit_dir)
+
+            exe.write_bytes(b"synthetic updated executable")
+            self.assertFalse(core.inspect_game(game_dir, kit_dir, kit_dir).exe_is_stock)
+            before = {path.relative_to(game_dir): path.read_bytes()
+                      for path in game_dir.rglob("*") if path.is_file()}
+            checks = ((True, "verification failed.*dirttown.exe"),
+                      (False, "Expected untouched stock.*dirttown.exe"))
+            for verify_depot, message in checks:
+                with self.subTest(verify_depot=verify_depot):
+                    with self.assertRaisesRegex(ValueError, message):
+                        core.deploy_to_steam(game_dir, [], kit_dir, data_dir, kit_dir, verify_depot=verify_depot)
+                    self.assertEqual(
+                        {path.relative_to(game_dir): path.read_bytes()
+                         for path in game_dir.rglob("*") if path.is_file()},
+                        before,
+                    )
+
+            exe.write_bytes(stock_bytes)
+            state = core.deploy_to_steam(game_dir, [mod], kit_dir, data_dir, kit_dir)
+            self.assertEqual(state["enabled_mods"], ["outlines"])
+
+    def test_full_depot_verification_rejects_mixed_build_shaders(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game_dir = root / "Dirt Town"
+            (game_dir / "shaders").mkdir(parents=True)
+            stock = {
+                "dirttown.exe": b"synthetic public executable",
+                "shaders/terrain_culvert_fs.dxil": b"synthetic public shader",
+            }
+            for name, contents in stock.items():
+                (game_dir / name).write_bytes(contents)
+            (kit_dir / core.STOCK_MANIFEST).write_text(
+                "".join(f"{sha256_bytes(contents)}  {name}\n" for name, contents in stock.items()),
+                encoding="utf-8",
+            )
+            shader = "shaders/terrain_culvert_fs.dxil"
+            (game_dir / shader).write_bytes(b"synthetic updated shader")
+            data_dir = root / "loader-data"
+
+            with self.assertRaisesRegex(ValueError, "verification failed.*terrain_culvert_fs"):
+                core.deploy_to_steam(game_dir, [], kit_dir, data_dir, kit_dir)
+            self.assertFalse((game_dir / core.HOST_DLL_NAME).exists())
+            self.assertFalse((game_dir / core.STATE_FILENAME).exists())
+            self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock["dirttown.exe"])
 
     def test_qt_offscreen_smoke(self):
         try:
@@ -343,6 +399,111 @@ class TestLoader(unittest.TestCase):
                     core.deploy_to_steam(game_dir, [p_dlss, p_fsr], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
                 self.assertIn("cannot be enabled at the same time", str(ctx.exception))
                 self.assertFalse((game_dir / "version.dll").exists())
+        finally:
+            core.STOCK_EXE_SHA256 = old_stock_hash
+
+    def test_requires_guard_enforces_required_mod(self):
+        stock_bytes = b"SYNTH_STOCK_EXE_REQ_" + bytes(range(256)) * 4
+        stock_sha = sha256_bytes(stock_bytes)
+        host_bytes = make_synthetic_win64_dll(b"VERSION_HOST_V3")
+
+        old_stock_hash = core.STOCK_EXE_SHA256
+        core.STOCK_EXE_SHA256 = stock_sha
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                kit_dir = root / "kit"
+                (kit_dir / "runtime").mkdir(parents=True)
+                (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+                game_dir = root / "Dirt Town"
+                data_dir = root / "loader-data"
+                game_dir.mkdir()
+                (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+
+                z_opt = root / "core-mp-optimizations.zip"
+                z_16p = root / "sixteen-player-coop.zip"
+                make_synthetic_plugin_zip(
+                    z_opt, "core-mp-optimizations", "Core & MP Opt",
+                    "core_mp_optimizations.dll", stock_sha, priority=60,
+                )
+                make_synthetic_plugin_zip(
+                    z_16p, "sixteen-player-coop", "16-Player Co-op",
+                    "sixteen_player_coop.dll", stock_sha, priority=55,
+                    requires=["core-mp-optimizations"],
+                )
+                p_opt = core.import_mod_zip(z_opt, data_dir)
+                p_16p = core.import_mod_zip(z_16p, data_dir)
+                self.assertEqual(p_16p.requires, ("core-mp-optimizations",))
+
+                with self.assertRaises(ValueError) as ctx:
+                    core.deploy_to_steam(game_dir, [p_16p], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertIn("requires core-mp-optimizations", str(ctx.exception))
+                self.assertFalse((game_dir / "version.dll").exists())
+
+                state = core.deploy_to_steam(game_dir, [p_opt, p_16p], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertEqual(state["enabled_mods"], ["core-mp-optimizations", "sixteen-player-coop"])
+        finally:
+            core.STOCK_EXE_SHA256 = old_stock_hash
+
+    def test_declared_runtime_assets_import_deploy_and_uninstall(self):
+        stock_bytes = b"SYNTH_STOCK_EXE_ASSETS_" + bytes(range(256)) * 4
+        stock_sha = sha256_bytes(stock_bytes)
+        host_bytes = make_synthetic_win64_dll(b"VERSION_HOST_ASSETS")
+        dll_bytes = make_synthetic_win64_dll(b"QH400_PLUGIN")
+        mesh_bytes = b"QH4M" + b"\x01\x00\x00\x00" + b"\x00" * 32
+        wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 28
+
+        old_stock_hash = core.STOCK_EXE_SHA256
+        core.STOCK_EXE_SHA256 = stock_sha
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                kit_dir = root / "kit"
+                (kit_dir / "runtime").mkdir(parents=True)
+                (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+                game_dir = root / "Dirt Town"
+                data_dir = root / "loader-data"
+                game_dir.mkdir()
+                (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+
+                manifest = {
+                    "schema": 2,
+                    "id": "qh400-helicopter",
+                    "name": "QH-400 Helicopter",
+                    "version": "0.1.0",
+                    "summary": "Synthetic helicopter asset deploy test",
+                    "steam_app_id": "5275590",
+                    "steam_build_id": core.BUILD_ID,
+                    "stock_exe_sha256": stock_sha,
+                    "plugin": {"dll": "qh400_heli.dll", "abi_version": 1, "priority": 20},
+                    "assets": ["assets/qh400_mesh.qh4m", "assets/audio/rotor.wav"],
+                    "conflicts": [],
+                    "providers": [],
+                }
+                zpath = root / "qh400.zip"
+                manifest_raw = json.dumps(manifest).encode("utf-8")
+                files = {
+                    "mod.json": manifest_raw,
+                    "qh400_heli.dll": dll_bytes,
+                    "assets/qh400_mesh.qh4m": mesh_bytes,
+                    "assets/audio/rotor.wav": wav_bytes,
+                }
+                sums = "".join(f"{sha256_bytes(b)}  {k}\n" for k, b in sorted(files.items())).encode("utf-8")
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    for k, b in files.items():
+                        zf.writestr(k, b)
+                    zf.writestr("SHA256SUMS", sums)
+
+                pkg = core.import_mod_zip(zpath, data_dir)
+                self.assertEqual(pkg.assets, ("assets/qh400_mesh.qh4m", "assets/audio/rotor.wav"))
+
+                core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+                self.assertEqual((game_dir / "mods/qh400-helicopter/qh400_heli.dll").read_bytes(), dll_bytes)
+                self.assertEqual((game_dir / "mods/qh400-helicopter/assets/qh400_mesh.qh4m").read_bytes(), mesh_bytes)
+                self.assertEqual((game_dir / "mods/qh400-helicopter/assets/audio/rotor.wav").read_bytes(), wav_bytes)
+
+                core.uninstall_from_steam(game_dir, data_dir)
+                self.assertFalse((game_dir / "mods/qh400-helicopter").exists())
         finally:
             core.STOCK_EXE_SHA256 = old_stock_hash
 

@@ -19,6 +19,7 @@ import tempfile
 import zipfile
 
 import steam
+import dxilpatch
 from verify import (
     BUILD_ID,
     STOCK_EXE_SHA256,
@@ -32,15 +33,21 @@ from verify import (
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 CONFIG_FILENAME = "dt_mods.toml"
+MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
 INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
 INGAME_CONTROL_ID = "ingame-control"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 LOG_FILENAME = "dt_mod_loader.log"
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
-MAX_IMPORT_BYTES = 64 * 1024 * 1024
-MAX_IMPORT_FILES = 128
+MAX_IMPORT_BYTES = 512 * 1024 * 1024
+MAX_IMPORT_FILES = 256
 HOST_ABI_VERSION = 1
+DTMAT_MAGIC = b"DTMT"
+FORBIDDEN_ASSET_EXTENSIONS = {
+    ".exe", ".dll", ".pyd", ".so", ".dylib", ".bat", ".cmd", ".ps1",
+    ".sh", ".vbs", ".msi", ".scr", ".com", ".zip", ".7z", ".rar", ".dxil",
+}
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,15 @@ class ProviderSpec:
 
 
 @dataclass(frozen=True)
+class ShaderPackSpec:
+    patches_dir: str
+    mod_toml: str
+    atlas: str | None
+    patch_files: tuple[str, ...]
+    priority: int
+
+
+@dataclass(frozen=True)
 class ModPackage:
     id: str
     name: str
@@ -62,13 +78,21 @@ class ModPackage:
     steam_app_id: str
     steam_build_id: str
     stock_exe_sha256: str
-    plugin_dll: Path
+    plugin_dll: Path | None
     plugin_dll_name: str
     abi_version: int
     default_priority: int
     conflicts: tuple[str, ...]
     providers: tuple[ProviderSpec, ...]
     root_dir: Path
+    requires: tuple[str, ...] = ()
+    recommended: tuple[str, ...] = ()
+    assets: tuple[str, ...] = ()
+    shader_pack: ShaderPackSpec | None = None
+
+    @property
+    def is_shader_pack(self) -> bool:
+        return self.shader_pack is not None
 
 
 @dataclass(frozen=True)
@@ -171,6 +195,38 @@ def _safe_relpath(name: str) -> PurePosixPath:
     return rel
 
 
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    """Stream-copy a large file (e.g. 214 MiB materials.dtmat) atomically, skipping if already identical."""
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {dst}")
+    src_size = src.stat().st_size
+    if dst.is_file() and dst.stat().st_size == src_size and sha256_file(dst) == sha256_file(src):
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".dt-tmp")
+    with src.open("rb") as fin, tmp.open("wb") as fout:
+        shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
+    os.replace(tmp, dst)
+
+
+def _validate_dtmat_file(path: Path) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing or invalid GPU material atlas: {path}")
+    size = path.stat().st_size
+    if size < 32:
+        raise ValueError(f"GPU material atlas is truncated: {path}")
+    with path.open("rb") as stream:
+        hdr = stream.read(32)
+    if hdr[:4] != DTMAT_MAGIC:
+        raise ValueError(f"Invalid GPU material atlas magic in {path.name}")
+    import struct
+    _, version, width, height, layers, mips, arrays, data_bytes = struct.unpack("<8I", hdr)
+    if version != 1 or width != height or width < 16 or width > 2048 or (width & (width - 1)) != 0:
+        raise ValueError(f"Invalid GPU material atlas dimensions in {path.name}")
+    if not (16 <= layers <= 32) or arrays != 2 or data_bytes + 32 != size:
+        raise ValueError(f"Corrupt GPU material atlas header in {path.name}")
+
+
 def load_mod_manifest(mod_dir: Path) -> ModPackage:
     manifest_path = mod_dir / "mod.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
@@ -182,22 +238,75 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
     if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
         raise ValueError(f"Invalid mod id {mod_id!r}")
 
+    mod_root_resolved = mod_dir.resolve()
     plugin_cfg = raw.get("plugin")
-    if not isinstance(plugin_cfg, dict):
-        raise ValueError(f"Missing plugin section in {manifest_path}")
-    dll_name = plugin_cfg.get("dll", "")
-    dll_rel = _safe_relpath(dll_name)
-    if len(dll_rel.parts) != 1 or not dll_name.lower().endswith(".dll"):
-        raise ValueError(f"Plugin dll must be a top-level .dll filename: {dll_name!r}")
-    dll_path = (mod_dir / dll_rel).resolve()
-    if not dll_path.is_relative_to(mod_dir.resolve()):
-        raise ValueError(f"Unsafe plugin path for {mod_id}")
-    verify_win64_dll(dll_path)
+    sp_cfg = raw.get("shader_pack")
+    if isinstance(plugin_cfg, dict) and isinstance(sp_cfg, dict):
+        raise ValueError(f"Manifest cannot declare both plugin and shader_pack in {manifest_path}")
+    if not isinstance(plugin_cfg, dict) and not isinstance(sp_cfg, dict):
+        raise ValueError(f"Missing plugin or shader_pack section in {manifest_path}")
 
-    abi_ver = int(plugin_cfg.get("abi_version", 1))
-    if abi_ver != HOST_ABI_VERSION:
-        raise ValueError(f"Plugin {mod_id} targets ABI v{abi_ver}; this host supports ABI v{HOST_ABI_VERSION}")
-    default_prio = int(plugin_cfg.get("priority", 50))
+    dll_path: Path | None = None
+    dll_name = ""
+    abi_ver = HOST_ABI_VERSION
+    shader_pack: ShaderPackSpec | None = None
+
+    if isinstance(plugin_cfg, dict):
+        dll_name = plugin_cfg.get("dll", "")
+        dll_rel = _safe_relpath(dll_name)
+        if len(dll_rel.parts) != 1 or not dll_name.lower().endswith(".dll"):
+            raise ValueError(f"Plugin dll must be a top-level .dll filename: {dll_name!r}")
+        dll_path = (mod_dir / dll_rel).resolve()
+        if not dll_path.is_relative_to(mod_root_resolved):
+            raise ValueError(f"Unsafe plugin path for {mod_id}")
+        verify_win64_dll(dll_path)
+
+        abi_ver = int(plugin_cfg.get("abi_version", 1))
+        if abi_ver != HOST_ABI_VERSION:
+            raise ValueError(f"Plugin {mod_id} targets ABI v{abi_ver}; this host supports ABI v{HOST_ABI_VERSION}")
+        default_prio = int(plugin_cfg.get("priority", 50))
+    else:
+        assert isinstance(sp_cfg, dict)
+        patches_rel = _safe_relpath(str(sp_cfg.get("patches_dir", "patches")))
+        patches_dir = (mod_dir / patches_rel).resolve()
+        if patches_dir.is_symlink() or not patches_dir.is_dir() or not patches_dir.is_relative_to(mod_root_resolved):
+            raise ValueError(f"Missing or invalid shader patches directory in {manifest_path}")
+        if any(p.suffix.lower() == ".dxil" for p in patches_dir.iterdir() if p.is_file()):
+            raise ValueError(f"Raw .dxil shader files are forbidden in shader packs ({manifest_path}); use .dxilpatch")
+        patch_files: list[str] = []
+        for candidate in sorted(patches_dir.iterdir()):
+            if not candidate.is_file() or candidate.is_symlink() or candidate.suffix.lower() != ".dxilpatch":
+                continue
+            stem = candidate.stem
+            if not ID_PATTERN.fullmatch(stem):
+                raise ValueError(f"Invalid shader patch stem {stem!r} in {manifest_path}")
+            dxilpatch.inspect_dxil_patch(candidate.read_bytes())
+            patch_files.append((patches_rel / candidate.name).as_posix())
+        if not patch_files:
+            raise ValueError(f"Shader pack declares no valid .dxilpatch files in {manifest_path}")
+
+        mod_toml_rel = _safe_relpath(str(sp_cfg.get("mod_toml", "mod.toml")))
+        mod_toml_path = (mod_dir / mod_toml_rel).resolve()
+        if mod_toml_path.is_symlink() or not mod_toml_path.is_file() or not mod_toml_path.is_relative_to(mod_root_resolved):
+            raise ValueError(f"Missing or invalid mod.toml in {manifest_path}")
+
+        atlas_rel_str: str | None = None
+        if sp_cfg.get("atlas"):
+            atlas_rel = _safe_relpath(str(sp_cfg["atlas"]))
+            atlas_path = (mod_dir / atlas_rel).resolve()
+            if not atlas_path.is_relative_to(mod_root_resolved):
+                raise ValueError(f"Unsafe atlas path in {manifest_path}")
+            _validate_dtmat_file(atlas_path)
+            atlas_rel_str = atlas_rel.as_posix()
+
+        default_prio = int(sp_cfg.get("priority", 50))
+        shader_pack = ShaderPackSpec(
+            patches_dir=patches_rel.as_posix(),
+            mod_toml=mod_toml_rel.as_posix(),
+            atlas=atlas_rel_str,
+            patch_files=tuple(patch_files),
+            priority=default_prio,
+        )
 
     conflicts: list[str] = []
     for cid in raw.get("conflicts", []):
@@ -205,6 +314,20 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             raise ValueError(f"Invalid conflict mod id {cid!r} in {manifest_path}")
         if cid != mod_id and cid not in conflicts:
             conflicts.append(cid)
+
+    requires: list[str] = []
+    for rid in raw.get("requires", []):
+        if not isinstance(rid, str) or not ID_PATTERN.fullmatch(rid):
+            raise ValueError(f"Invalid required mod id {rid!r} in {manifest_path}")
+        if rid != mod_id and rid not in requires:
+            requires.append(rid)
+
+    recommended: list[str] = []
+    for recid in raw.get("recommended", []):
+        if not isinstance(recid, str) or not ID_PATTERN.fullmatch(recid):
+            raise ValueError(f"Invalid recommended mod id {recid!r} in {manifest_path}")
+        if recid != mod_id and recid not in recommended:
+            recommended.append(recid)
 
     providers: list[ProviderSpec] = []
     for item in raw.get("providers", []):
@@ -224,6 +347,22 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             source_url=str(item.get("source_url", "")),
         ))
 
+    assets: list[str] = []
+    for asset_entry in raw.get("assets", []):
+        if not isinstance(asset_entry, str):
+            raise ValueError(f"Invalid asset entry {asset_entry!r} in {manifest_path}")
+        asset_rel = _safe_relpath(asset_entry)
+        if asset_rel.suffix.lower() in FORBIDDEN_ASSET_EXTENSIONS:
+            raise ValueError(f"Forbidden runtime asset extension in {manifest_path}: {asset_entry!r}")
+        asset_path = mod_dir / asset_rel
+        if asset_path.is_symlink() or not asset_path.is_file():
+            raise ValueError(f"Missing or invalid declared asset in {manifest_path}: {asset_entry!r}")
+        if not asset_path.resolve().is_relative_to(mod_root_resolved):
+            raise ValueError(f"Asset path escapes mod directory in {manifest_path}: {asset_entry!r}")
+        rel_str = asset_rel.as_posix()
+        if rel_str not in assets:
+            assets.append(rel_str)
+
     return ModPackage(
         id=mod_id,
         name=str(raw.get("name", mod_id)),
@@ -238,7 +377,11 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         default_priority=default_prio,
         conflicts=tuple(conflicts),
         providers=tuple(providers),
-        root_dir=mod_dir.resolve(),
+        root_dir=mod_root_resolved,
+        requires=tuple(requires),
+        recommended=tuple(recommended),
+        assets=tuple(assets),
+        shader_pack=shader_pack,
     )
 
 
@@ -410,6 +553,52 @@ def _format_dt_mods_toml(mods: list[ModPackage], enabled_ids: set[str], prioriti
     return "\n".join(lines)
 
 
+def _format_dt_materials_toml(packs: list[ModPackage], enabled_ids: set[str], priorities: dict[str, int]) -> str:
+    lines = ["# Dirt Town Material & Shader Runtime configuration", "", "[enabled]"]
+    for pack in packs:
+        checked = "true" if pack.id in enabled_ids else "false"
+        lines.append(f'"{pack.id}" = {checked}')
+    lines.extend(["", "[priority]"])
+    for pack in packs:
+        lines.append(f'"{pack.id}" = {priorities.get(pack.id, pack.default_priority)}')
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _deploy_shader_pack(mod: ModPackage, game_dir: Path, dst: Path) -> None:
+    assert mod.shader_pack is not None
+    sp = mod.shader_pack
+    stock_shaders_dir = game_dir / "shaders"
+    reconstructed: dict[str, bytes] = {}
+    for rel_patch in sp.patch_files:
+        patch_path = mod.root_dir / PurePosixPath(rel_patch)
+        stem = patch_path.stem
+        stock_shader = stock_shaders_dir / f"{stem}.dxil"
+        if not stock_shader.is_file() or stock_shader.is_symlink():
+            raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
+        reconstructed[f"{stem}.dxil"] = dxilpatch.apply_dxil_patch(
+            stock_shader.read_bytes(), patch_path.read_bytes()
+        )
+
+    atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
+    atomic_write(dst / "mod.toml", (mod.root_dir / PurePosixPath(sp.mod_toml)).read_bytes())
+
+    shaders_dst = dst / "shaders"
+    shaders_dst.mkdir(parents=True, exist_ok=True)
+    # Remove any stale reconstructed shaders from an older version of this pack.
+    for existing in list(shaders_dst.glob("*.dxil")):
+        if existing.name not in reconstructed and not existing.is_symlink():
+            existing.unlink()
+    for fname, dxil_bytes in reconstructed.items():
+        atomic_write(shaders_dst / fname, dxil_bytes)
+
+    atlas_dst = dst / "materials.dtmat"
+    if sp.atlas:
+        atomic_copy_file(mod.root_dir / PurePosixPath(sp.atlas), atlas_dst)
+    elif atlas_dst.is_file() and not atlas_dst.is_symlink():
+        atlas_dst.unlink()
+
+
 def _verified_providers(mod: ModPackage, game_dir: Path, provider_paths: dict[str, Path | None]) -> dict[str, bytes]:
     providers = {}
     for spec in mod.providers:
@@ -443,6 +632,19 @@ def check_mod_conflicts(enabled_mods: list[ModPackage]) -> None:
                 )
 
 
+def check_mod_requirements(enabled_mods: list[ModPackage]) -> None:
+    """Reject enabling a plugin when any mod listed in its manifest 'requires' is not enabled."""
+    enabled_ids = {mod.id for mod in enabled_mods}
+    for mod in enabled_mods:
+        missing = [dep for dep in mod.requires if dep not in enabled_ids]
+        if missing:
+            needed = ", ".join(missing)
+            raise ValueError(
+                f"{mod.name} ({mod.id}) requires {needed} to be enabled at the same time. "
+                "Install and check the required mod before applying."
+            )
+
+
 def deploy_to_steam(
     game_dir: Path,
     enabled_mods: list[ModPackage],
@@ -463,6 +665,7 @@ def deploy_to_steam(
         raise ValueError("Choose loader storage outside the Steam game directory")
 
     check_mod_conflicts(enabled_mods)
+    check_mod_requirements(enabled_mods)
 
     host_dll = find_host_dll(kit_dir, loader_dir)
     if host_dll is None:
@@ -496,7 +699,7 @@ def deploy_to_steam(
         installed = list(enabled_mods)
         if INGAME_CONTROL_ID in enabled_ids:
             for mod in discover_mods(kit_dir, data_dir):
-                if mod.id in enabled_ids:
+                if mod.id in enabled_ids or mod.is_shader_pack:
                     continue
                 if mod.steam_build_id != BUILD_ID or mod.stock_exe_sha256 != STOCK_EXE_SHA256:
                     continue
@@ -509,6 +712,15 @@ def deploy_to_steam(
                 installed.append(mod)
                 providers.update(extra)
         installed_ids = {mod.id for mod in installed}
+
+        # Validate shader packs against local stock shaders before mutating game_dir.
+        for mod in installed:
+            if mod.shader_pack is not None:
+                for rel_patch in mod.shader_pack.patch_files:
+                    stem = PurePosixPath(rel_patch).stem
+                    stock_shader = game_dir / "shaders" / f"{stem}.dxil"
+                    if not stock_shader.is_file() or stock_shader.is_symlink():
+                        raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
 
         # Read previous deployment state so removed mods/providers are cleaned cleanly.
         prev_mods: set[str] = set()
@@ -526,7 +738,7 @@ def deploy_to_steam(
         host_bytes = host_dll.read_bytes()
         atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
 
-        # 2. Deploy plugin folders under <game_dir>/mods/<id>/, preserving third-party folders.
+        # 2. Deploy plugin & shader-pack folders under <game_dir>/mods/<id>/, preserving third-party folders.
         mods_dst = game_dir / "mods"
         mods_dst.mkdir(exist_ok=True)
         for stale_id in prev_mods - installed_ids:
@@ -539,8 +751,17 @@ def deploy_to_steam(
             if dst.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink: {dst}")
             dst.mkdir(parents=True, exist_ok=True)
-            atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
-            atomic_write(dst / mod.plugin_dll_name, mod.plugin_dll.read_bytes())
+            if mod.is_shader_pack:
+                _deploy_shader_pack(mod, game_dir, dst)
+            else:
+                assert mod.plugin_dll is not None
+                atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
+                atomic_write(dst / mod.plugin_dll_name, mod.plugin_dll.read_bytes())
+                for rel_asset in mod.assets:
+                    asset_dst = dst / PurePosixPath(rel_asset)
+                    if asset_dst.is_symlink():
+                        raise ValueError(f"Refusing to overwrite symlink: {asset_dst}")
+                    atomic_write(asset_dst, (mod.root_dir / PurePosixPath(rel_asset)).read_bytes())
 
         # 3. Deploy verified provider DLLs and remove unused previously managed providers.
         for stale_prov in prev_providers - set(providers):
@@ -550,9 +771,19 @@ def deploy_to_steam(
         for fname, content in providers.items():
             atomic_write(game_dir / fname, content)
 
-        # 4. Write dt_mods.toml and loader state receipt.
+        # 4. Write dt_mods.toml (native plugins), dt_materials.toml (shader packs), and loader state receipt.
         ordered = sorted(installed, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
-        atomic_write(game_dir / CONFIG_FILENAME, _format_dt_mods_toml(ordered, enabled_ids, priorities).encode("utf-8"))
+        native_plugins = [m for m in ordered if not m.is_shader_pack]
+        shader_packs = [m for m in ordered if m.is_shader_pack]
+        atomic_write(
+            game_dir / CONFIG_FILENAME,
+            _format_dt_mods_toml(native_plugins, enabled_ids, priorities).encode("utf-8"),
+        )
+        mat_cfg = game_dir / MATERIALS_CONFIG_FILENAME
+        if shader_packs:
+            atomic_write(mat_cfg, _format_dt_materials_toml(shader_packs, enabled_ids, priorities).encode("utf-8"))
+        elif mat_cfg.is_file() and not mat_cfg.is_symlink():
+            mat_cfg.unlink()
 
         state = {
             "schema": 2,
@@ -584,7 +815,8 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
             except (OSError, json.JSONDecodeError):
                 pass
 
-        for fname in (HOST_DLL_NAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME,
+        for fname in (HOST_DLL_NAME, CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
+                      MATERIALS_CONFIG_FILENAME + ".tmp", INGAME_CONFIG_FILENAME,
                       INGAME_CONFIG_FILENAME + ".tmp", LOG_FILENAME, STATE_FILENAME, *managed_providers):
             target = game_dir / fname
             if target.is_file() and not target.is_symlink():

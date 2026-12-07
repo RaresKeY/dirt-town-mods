@@ -1,0 +1,6 @@
+id = "textures-atlas"
+name = "1K Vehicles, Foliage & Particles"
+category = "textures"
+priority = 60
+enabled = true
+description = "15 textured vehicle, foliage, bark, grass, and dust shaders with 1K GPU PBR material atlas."

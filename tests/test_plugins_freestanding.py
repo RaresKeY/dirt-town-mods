@@ -63,13 +63,28 @@ class TestAllPluginsFreestanding(unittest.TestCase):
     def test_all_mod_manifests_valid_schema_v2(self):
         mods_root = ROOT / "mods"
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
-        self.assertEqual(found, ["dlss", "fsr", "ingame-control", "outlines", "resolution-picker", "tow-optimization"])
+        self.assertEqual(found, [
+            "core-mp-optimizations", "dlss", "fsr", "ingame-control",
+            "material-runtime", "materials-combined", "outlines",
+            "qh400-helicopter", "resolution-picker", "sixteen-player-coop",
+            "surface-shaders", "textures-atlas", "tow-optimization",
+        ])
         for slug in found:
             meta = json.loads((mods_root / slug / "mod.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["schema"], 2)
             self.assertEqual(meta["id"], slug)
-            self.assertEqual(meta["plugin"]["abi_version"], 1)
-            self.assertTrue(meta["plugin"]["dll"].endswith(".dll"))
+            if "shader_pack" in meta:
+                sp = meta["shader_pack"]
+                self.assertEqual(sp["patches_dir"], "patches")
+                self.assertEqual(sp["mod_toml"], "mod.toml")
+                self.assertIn("material-runtime", meta.get("requires", []))
+                self.assertTrue((mods_root / slug / sp["mod_toml"]).is_file())
+            else:
+                self.assertEqual(meta["plugin"]["abi_version"], 1)
+                self.assertTrue(meta["plugin"]["dll"].endswith(".dll"))
+            if slug == "sixteen-player-coop":
+                self.assertIn("core-mp-optimizations", meta.get("requires", []))
+                self.assertIn("tow-optimization", meta.get("recommended", []))
 
     def test_all_plugins_compile_and_link_win64_freestanding(self):
         tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump")
@@ -89,23 +104,37 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             shaders["rigid_ps"].write_bytes(make_stub_dxil(0))
             shaders["skin_vs"].write_bytes(make_stub_dxil(1))
 
+            qh_shaders = {
+                "vs_main": work / "qh400_vs.dxil",
+                "ps_opaque": work / "qh400_ps_opaque.dxil",
+                "ps_transparent": work / "qh400_ps_transparent.dxil",
+            }
+            qh_shaders["vs_main"].write_bytes(make_stub_dxil(1))
+            qh_shaders["ps_opaque"].write_bytes(make_stub_dxil(0))
+            qh_shaders["ps_transparent"].write_bytes(make_stub_dxil(0))
+
             checks = (
-                ("dlss", "dlss.dll", True, 256 * 1024),
-                ("fsr", "fsr.dll", True, 256 * 1024),
-                ("ingame-control", "ingame_control.dll", False, 64 * 1024),
-                ("outlines", "outlines.dll", False, 64 * 1024),
-                ("resolution-picker", "resolution_picker.dll", False, 64 * 1024),
-                ("tow-optimization", "tow_optimization.dll", False, 256 * 1024),
+                ("core-mp-optimizations", "core_mp_optimizations.dll", "none", 64 * 1024),
+                ("dlss", "dlss.dll", "motion", 256 * 1024),
+                ("fsr", "fsr.dll", "motion", 256 * 1024),
+                ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
+                ("outlines", "outlines.dll", "none", 64 * 1024),
+                ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),
+                ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
+                ("sixteen-player-coop", "sixteen_player_coop.dll", "none", 64 * 1024),
+                ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
             )
-            for slug, dll_name, needs_shaders, max_bytes in checks:
+            for slug, dll_name, shader_kind, max_bytes in checks:
                 with self.subTest(plugin=slug):
                     builder = load_builder(slug)
                     out_dll = work / slug / dll_name
-                    if needs_shaders:
+                    if shader_kind == "motion":
                         if hasattr(builder, "build_dlss_dll"):
                             builder.build_dlss_dll(out_dll, shaders, dlss_preset="m")
                         else:
                             builder.build_fsr_dll(out_dll, shaders)
+                    elif shader_kind == "qh400":
+                        builder.build_qh400_dll(out_dll, qh_shaders)
                     else:
                         builder.build_plugin_dll(out_dll)
                     verify.verify_win64_dll(out_dll)
@@ -114,6 +143,17 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                     self.assertEqual(imports, expected_imports, f"{slug}: unexpected imports {imports}")
                     self.assertEqual(exports, {"dt_mod_init"}, f"{slug}: unexpected exports {exports}")
                     self.assertLess(out_dll.stat().st_size, max_bytes, f"{slug}: unexpectedly large DLL")
+
+    def test_qh400_helicopter_host_sim_and_audio(self):
+        cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        if cxx is None:
+            self.skipTest("Host C++20 compiler required for QH-400 sim unit test")
+        with tempfile.TemporaryDirectory(prefix="dt-qh400-sim-test-") as td:
+            exe = Path(td) / "test_heli_sim"
+            src = ROOT / "mods/qh400-helicopter/tests/test_heli_sim.cpp"
+            subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", str(src), "-o", str(exe)], check=True)
+            res = subprocess.run([str(exe)], cwd=str(ROOT / "mods/qh400-helicopter"), check=True, capture_output=True, text=True)
+            self.assertIn("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED!", res.stdout)
 
 
 if __name__ == "__main__":
