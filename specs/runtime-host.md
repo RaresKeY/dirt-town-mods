@@ -59,6 +59,29 @@ startup, so saved checkbox changes take effect on the next launch.
   ```
   so Wine/Proton prefers the local `version.dll` proxy over its builtin stub.
 
+## Nexus manual distribution
+
+The GitHub release supplies the desktop manager and its importable packages.
+Nexus uses one Runtime Only download and one manual-install ZIP per plugin.
+Players put the runtime DLL next to `dirttown.exe` once, then copy the included
+`mods/<id>/` folders into the game. Plugins are enabled by default unless a
+saved selection disables them. In-game Mod Control provides the MODS/F6 menu
+for changing the selection on the next launch.
+
+`scripts/build_nexus_release.py` takes the checked Runtime Only ZIP, plus an
+input ZIP and full source commit for each plugin. It copies the runtime ZIP
+byte-for-byte and preserves each mod's manifest, native binary and declared
+assets under its own `mods/<id>/` folder. Review `listings.json` and
+`SHA256SUMS` before upload. One release batch uses one Nexus page per plugin
+and lists Runtime Only as a requirement. The desktop ZIP remains an option
+for players using GitHub Releases.
+
+DLSS and FSR each declare the other as a conflict. Install only one of them
+for a manual setup. The menu rejects conflicting checkbox selections when
+saving changes. A fresh manual installation starts enabled, so the page and
+ZIP instructions tell players to remove the previous upscaler before
+launching with a replacement. Vendor DLLs are supplied locally.
+
 ## Verification
 
 - `tests/test_host_and_verify.py` builds `version.dll` from source via `host/build.py` and asserts `kernel32.dll`-only imports and all 17 `version.dll` exports.
@@ -73,3 +96,5 @@ startup, so saved checkbox changes take effect on the next launch.
   deployment or `dt_mods.toml`. F6 saved a disabled Outline Toggle choice. On
   restart the runtime skipped Outline Toggle and kept In-game Mod Control and
   Resolution Picker active. All stock file checksums matched after the test.
+- The six Nexus layouts extracted to independent mod folders, kept the tested
+  DLLs and manifests byte-identical, and reproduced the same archive hashes.
