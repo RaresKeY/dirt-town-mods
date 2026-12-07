@@ -4,6 +4,10 @@ Standalone runtime optimization plugin for Dirt Town (Steam builds `27184849` & 
 
 Targets non-chain GPU and CPU simulation pipeline bottlenecks while leaving tow-chain physics hooks completely separate (pair with **Tow-Chain Optimization** `tow-optimization` as the second optimization).
 
+## Benchmarks
+
+![Stock vs Core Optimizations GPU and CPU pipeline timings, kernel gains, and proof gates](core-optimizations-benchmarks.png)
+
 ## What It Optimizes
 
 ### GPU & Grain Pipeline (`src/grain_gpu_opt.{h,cpp}`)

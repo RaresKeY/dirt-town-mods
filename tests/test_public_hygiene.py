@@ -16,6 +16,8 @@ GENERIC_FORBIDDEN_EXTENSIONS = {
     ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
 }
 DOCUMENTATION_PNGS = {
+    "mods/core-optimizations/core-optimizations-benchmarks.png",
+    "mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png",
     "mods/qh400-helicopter/qh400-showcase.png",
     "mods/tow-optimization/tow-chain-benchmarks.png",
     "mods/tow-optimization/tow-chain-benchmarks-v2.png",

@@ -5,6 +5,10 @@ Standalone networking rework and 16-player co-op expansion plugin for Dirt Town 
 - **Requires**: `core-optimizations` (enforced by both the loader and `version.dll`)
 - **Recommended**: `tow-optimization` (second optimization for co-op tow chains)
 
+## Benchmarks
+
+![Stock vs 16-player Multiplayer Optimizations network load, hotpath gains, and tow-handoff hysteresis](multiplayer-optimizations-benchmarks.png)
+
 ## What It Changes
 
 ### 16-Player Co-op Cap & Stock-Safe Wire Extensions (`src/mp_cap_16p.{h,cpp}`)

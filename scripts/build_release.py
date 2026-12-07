@@ -331,6 +331,22 @@ def build_plugin_zip(
             b"mods/qh400-helicopter/qh400-showcase.png)",
         )
         entries["README.md"] = (readme, mode)
+    if spec.slug == "core-optimizations":
+        readme, mode = entries["README.md"]
+        readme = readme.replace(
+            b"](core-optimizations-benchmarks.png)",
+            b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+            b"mods/core-optimizations/core-optimizations-benchmarks.png)",
+        )
+        entries["README.md"] = (readme, mode)
+    if spec.slug == "multiplayer-optimizations":
+        readme, mode = entries["README.md"]
+        readme = readme.replace(
+            b"](multiplayer-optimizations-benchmarks.png)",
+            b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+            b"mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png)",
+        )
+        entries["README.md"] = (readme, mode)
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):
