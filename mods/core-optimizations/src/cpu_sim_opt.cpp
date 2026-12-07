@@ -44,6 +44,7 @@ struct CpuSimProfile {
     uint32_t world_ridge_factor;
     size_t off_world_ground;
     size_t off_world_floor_heights;
+    size_t off_ground_terrain_revision;
 };
 
 constexpr CpuSimProfile kCpuSim27184849 = {
@@ -53,7 +54,7 @@ constexpr CpuSimProfile kCpuSim27184849 = {
     0x00750230u, 0x00760210u, 0x00760360u, 0x00760AD0u,
     0x0075D730u, 0x00763480u, 0x00765500u, 0x00766470u, 0x00768DA0u, 0x0076C860u,
     0x00E81810u, 0x01086520u, 0x010865E0u, 0x01086A30u,
-    0x3850u, 0x253C8u,
+    0x3850u, 0x253C8u, 0x940u,
 };
 
 constexpr CpuSimProfile kCpuSim27140130 = {
@@ -63,11 +64,12 @@ constexpr CpuSimProfile kCpuSim27140130 = {
     0x0071F470u, 0x0072F490u, 0x0072F5E0u, 0x0072FD50u,
     0x0072C9E0u, 0x007325E0u, 0x00734640u, 0x007355B0u, 0x00737EE0u, 0x0073B960u,
     0x00E2BB10u, 0x01029660u, 0x01029720u, 0x01029B70u,
-    0x3830u, 0x24D48u,
+    0x3830u, 0x24D48u, 0x928u,
 };
 
 size_t g_off_world_ground = kCpuSim27184849.off_world_ground;
 size_t g_off_world_floor_heights = kCpuSim27184849.off_world_floor_heights;
+size_t g_off_ground_terrain_revision = kCpuSim27184849.off_ground_terrain_revision;
 
 // ============================================================================
 // Verified structure field offsets
@@ -90,7 +92,7 @@ constexpr size_t kOffGroundBlockWaterEditCount = 0x720u;
 constexpr size_t kOffGroundBlockCpuGen = 0x818u;
 constexpr size_t kOffGroundBlockGpuGen = 0x830u;
 constexpr size_t kOffGroundBlockStaleFlags = 0x878u;
-constexpr size_t kOffGroundTerrainRevision = 0x928u;
+// Ground::terrain_revision selected per build via g_off_ground_terrain_revision (0x940 on 27184849, 0x928 on 27140130).
 
 // World (selected per build via g_off_world_ground / g_off_world_floor_heights)
 
@@ -499,7 +501,7 @@ float DT_WIN_ABI hook_world_neighbor_wall_height(uint8_t* world, uint32_t cell, 
     uint32_t y_key = 0u;
     if (use_cache) {
         const uint64_t t_epoch = __atomic_load_n(&g_terrain_epoch, __ATOMIC_ACQUIRE);
-        const uint64_t g_rev = rd_u64(ground + kOffGroundTerrainRevision);
+        const uint64_t g_rev = rd_u64(ground + g_off_ground_terrain_revision);
         epoch = g_stencil_cache.sync_epoch(world, t_epoch, g_rev);
         has_sheets = g_stencil_cache.check_local_sheets_cached(
             epoch, any_sheets, block_sheets, blocks_x, blocks_y, bx, by);
@@ -565,7 +567,7 @@ float DT_WIN_ABI hook_world_ridge_factor(
     uint32_t y_key = 0u;
     if (use_cache) {
         const uint64_t t_epoch = __atomic_load_n(&g_terrain_epoch, __ATOMIC_ACQUIRE);
-        const uint64_t g_rev = rd_u64(ground + kOffGroundTerrainRevision);
+        const uint64_t g_rev = rd_u64(ground + g_off_ground_terrain_revision);
         epoch = g_stencil_cache.sync_epoch(world, t_epoch, g_rev);
         has_sheets = g_stencil_cache.check_local_sheets_cached(
             epoch, any_sheets, block_sheets, blocks_x, blocks_y, bx, by);
@@ -949,6 +951,7 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     const CpuSimProfile& p = g_core_ctx.is_27184849 ? kCpuSim27184849 : kCpuSim27140130;
     g_off_world_ground = p.off_world_ground;
     g_off_world_floor_heights = p.off_world_floor_heights;
+    g_off_ground_terrain_revision = p.off_ground_terrain_revision;
 
     const uintptr_t base = (g_core_ctx.game_base != 0u) ? g_core_ctx.game_base : api->exe_base;
     const uint32_t img_size = (g_core_ctx.image_size != 0u) ? g_core_ctx.image_size : api->exe_image_size;

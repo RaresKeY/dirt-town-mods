@@ -29,7 +29,7 @@
 static std::atomic<uint64_t> g_heap_alloc_count{0};
 static thread_local bool g_count_allocs = false;
 
-void* operator new(std::size_t sz) {
+__attribute__((noinline)) void* operator new(std::size_t sz) {
     if (g_count_allocs)
         g_heap_alloc_count.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz == 0 ? 1 : sz);
@@ -38,13 +38,13 @@ void* operator new(std::size_t sz) {
     return p;
 }
 
-void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
+__attribute__((noinline)) void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
     if (g_count_allocs)
         g_heap_alloc_count.fetch_add(1, std::memory_order_relaxed);
     return std::malloc(sz == 0 ? 1 : sz);
 }
 
-void* operator new[](std::size_t sz) {
+__attribute__((noinline)) void* operator new[](std::size_t sz) {
     if (g_count_allocs)
         g_heap_alloc_count.fetch_add(1, std::memory_order_relaxed);
     void* p = std::malloc(sz == 0 ? 1 : sz);
@@ -53,33 +53,33 @@ void* operator new[](std::size_t sz) {
     return p;
 }
 
-void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
+__attribute__((noinline)) void* operator new[](std::size_t sz, const std::nothrow_t&) noexcept {
     if (g_count_allocs)
         g_heap_alloc_count.fetch_add(1, std::memory_order_relaxed);
     return std::malloc(sz == 0 ? 1 : sz);
 }
 
-void operator delete(void* p) noexcept {
+__attribute__((noinline)) void operator delete(void* p) noexcept {
     std::free(p);
 }
 
-void operator delete(void* p, std::size_t) noexcept {
+__attribute__((noinline)) void operator delete(void* p, std::size_t) noexcept {
     std::free(p);
 }
 
-void operator delete(void* p, const std::nothrow_t&) noexcept {
+__attribute__((noinline)) void operator delete(void* p, const std::nothrow_t&) noexcept {
     std::free(p);
 }
 
-void operator delete[](void* p) noexcept {
+__attribute__((noinline)) void operator delete[](void* p) noexcept {
     std::free(p);
 }
 
-void operator delete[](void* p, std::size_t) noexcept {
+__attribute__((noinline)) void operator delete[](void* p, std::size_t) noexcept {
     std::free(p);
 }
 
-void operator delete[](void* p, const std::nothrow_t&) noexcept {
+__attribute__((noinline)) void operator delete[](void* p, const std::nothrow_t&) noexcept {
     std::free(p);
 }
 

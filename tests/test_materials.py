@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -369,13 +370,20 @@ int main() {
     return 0;
 }
 """
+        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        if cxx is None:
+            self.skipTest("Host C++20 compiler required for material_core native unit checks")
+        is_win = sys.platform == "win32"
+        is_clang = "clang" in Path(cxx).name.lower()
+        win_flags = ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-D_CRT_SECURE_NO_WARNINGS"] if (is_win and is_clang) else []
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "test_core.cpp"
-            exe = Path(td) / "test_core"
+            exe = Path(td) / ("test_core.exe" if is_win else "test_core")
             src.write_text(harness, encoding="utf-8")
             subprocess.run(
                 [
-                    "clang++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    *win_flags,
                     f"-I{ROOT / 'mods/material-runtime/src'}",
                     str(src), str(ROOT / "mods/material-runtime/src/material_core.cpp"),
                     "-o", str(exe),

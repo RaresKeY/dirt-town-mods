@@ -555,17 +555,17 @@ void test_model_part_cache() {
 
     // Non-immutable mutable stack string overwritten in place at the exact same address!
     char stack_buf[32]{};
-    std::strcpy(stack_buf, "boom");
+    std::snprintf(stack_buf, sizeof(stack_buf), "%s", "boom");
     CHECK(cache.lookup(&fake_model, beg1, end1, stack_buf) == 1);
     // Repeat unchanged -> verified hint hit!
     const uint64_t vh_before = cache.verified_hint_hits;
     CHECK(cache.lookup(&fake_model, beg1, end1, stack_buf) == 1);
     CHECK(cache.verified_hint_hits == vh_before + 1u);
     // Mutate same stack address to another valid part -> MUST NOT return stale index 1!
-    std::strcpy(stack_buf, "bucket");
+    std::snprintf(stack_buf, sizeof(stack_buf), "%s", "bucket");
     CHECK(cache.lookup(&fake_model, beg1, end1, stack_buf) == 3);
     // Mutate same stack address to missing part -> MUST return -1!
-    std::strcpy(stack_buf, "not_here");
+    std::snprintf(stack_buf, sizeof(stack_buf), "%s", "not_here");
     CHECK(cache.lookup(&fake_model, beg1, end1, stack_buf) == -1);
     // Mutate to empty string -> matches index 5!
     stack_buf[0] = '\0';

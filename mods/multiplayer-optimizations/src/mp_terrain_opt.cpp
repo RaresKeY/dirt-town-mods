@@ -117,6 +117,12 @@ struct MpTerrainProfile {
     uint32_t whole_block_lag_limit_imm;
     size_t off_world_terrain_enq;
     size_t off_world_water_enq;
+    // Packet 0x0C BlockSyncEntry layout (build 27184849 inserted a u32 at +0x10, shifting trailing vecs by +0x08).
+    size_t pkt0c_hdr_bytes;
+    size_t off_pkt0c_cells;
+    size_t off_pkt0c_floats;
+    size_t off_pkt0c_subvecs;
+    size_t off_pkt0c_trailing;
 };
 
 constexpr MpTerrainProfile kMpTerrain27184849 = {
@@ -133,6 +139,7 @@ constexpr MpTerrainProfile kMpTerrain27184849 = {
     0xB795F0u, 0xB79DD3u, 0xB79F2Cu,
     0xB80C1Bu, 0xB80D1Fu,
     0x10388u, 0x1038Cu,
+    17u, 0x18u, 0x30u, 0x48u, 0x60u,
 };
 
 constexpr MpTerrainProfile kMpTerrain27140130 = {
@@ -149,8 +156,10 @@ constexpr MpTerrainProfile kMpTerrain27140130 = {
     0xB39AF0u, 0xB3A2D3u, 0xB3A42Cu,
     0xB4110Fu, 0xB4120Fu,
     0x101D0u, 0x101D4u,
+    13u, 0x10u, 0x28u, 0x40u, 0x58u,
 };
 
+const MpTerrainProfile* g_terrain_prof = &kMpTerrain27184849;
 size_t g_off_world_terrain_enq = kMpTerrain27184849.off_world_terrain_enq;
 size_t g_off_world_water_enq = kMpTerrain27184849.off_world_water_enq;
 
@@ -607,20 +616,21 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
         return;
     }
 
-    const auto* cells_beg = *reinterpret_cast<const uint8_t* const*>(msg + 0x10u);
-    const auto* cells_end = *reinterpret_cast<const uint8_t* const*>(msg + 0x18u);
+    const MpTerrainProfile& tp = *g_terrain_prof;
+    const auto* cells_beg = *reinterpret_cast<const uint8_t* const*>(msg + tp.off_pkt0c_cells);
+    const auto* cells_end = *reinterpret_cast<const uint8_t* const*>(msg + tp.off_pkt0c_cells + 8u);
     const size_t cells_bytes = (cells_beg && cells_end >= cells_beg)
         ? static_cast<size_t>(cells_end - cells_beg)
         : 0u;
 
-    const auto* floats_beg = *reinterpret_cast<const uint32_t* const*>(msg + 0x28u);
-    const auto* floats_end = *reinterpret_cast<const uint32_t* const*>(msg + 0x30u);
+    const auto* floats_beg = *reinterpret_cast<const uint32_t* const*>(msg + tp.off_pkt0c_floats);
+    const auto* floats_end = *reinterpret_cast<const uint32_t* const*>(msg + tp.off_pkt0c_floats + 8u);
     const size_t floats_avail = (floats_beg && floats_end >= floats_beg)
         ? static_cast<size_t>(floats_end - floats_beg)
         : 0u;
 
-    const auto* subvecs_beg = *reinterpret_cast<const StdVecU8* const*>(msg + 0x40u);
-    const auto* subvecs_end = *reinterpret_cast<const StdVecU8* const*>(msg + 0x48u);
+    const auto* subvecs_beg = *reinterpret_cast<const StdVecU8* const*>(msg + tp.off_pkt0c_subvecs);
+    const auto* subvecs_end = *reinterpret_cast<const StdVecU8* const*>(msg + tp.off_pkt0c_subvecs + 8u);
     const size_t subvec_count = (subvecs_beg && subvecs_end >= subvecs_beg)
         ? static_cast<size_t>(subvecs_end - subvecs_beg)
         : 0u;
@@ -679,7 +689,7 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
 
     const size_t raw_len = static_cast<size_t>(g_pkt0c_raw_scratch.end - g_pkt0c_raw_scratch.begin);
     const size_t bound = static_cast<size_t>(g_mz_compress_bound(static_cast<uint32_t>(raw_len)));
-    size_t reserve_total = cur_out_len + 13u + kPkt07DeflateHeaderBytes + bound;
+    size_t reserve_total = cur_out_len + tp.pkt0c_hdr_bytes + kPkt07DeflateHeaderBytes + bound;
     if (reserve_total < cur_out_len + kPkt0CReserveMinBytes)
         reserve_total = cur_out_len + kPkt0CReserveMinBytes;
 
@@ -695,7 +705,9 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     hdr[4] = flags;
     write_le32(hdr + 5u, *reinterpret_cast<const uint32_t*>(msg + 0x08u));
     write_le32(hdr + 9u, *reinterpret_cast<const uint32_t*>(msg + 0x0Cu));
-    out->end = hdr + 13u;
+    if (tp.pkt0c_hdr_bytes == 17u)
+        write_le32(hdr + 13u, *reinterpret_cast<const uint32_t*>(msg + 0x10u));
+    out->end = hdr + tp.pkt0c_hdr_bytes;
 
     const bool ok = append_deflated_payload_fast(out, g_pkt0c_raw_scratch.begin, raw_len);
     __atomic_store_n(&g_pkt0c_scratch_in_use, 0u, __ATOMIC_RELEASE);
@@ -708,7 +720,7 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     }
 
     if ((msg[0x04u] & 2u) != 0u && g_serialize_pkt0c_trailing) {
-        g_serialize_pkt0c_trailing(msg + 0x58u, out);
+        g_serialize_pkt0c_trailing(msg + tp.off_pkt0c_trailing, out);
     }
 }
 
@@ -901,6 +913,7 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
 
     const MpTerrainProfile& p = g_mp_ctx.is_27184849 ? kMpTerrain27184849 : kMpTerrain27140130;
+    g_terrain_prof = &p;
     g_off_world_terrain_enq = p.off_world_terrain_enq;
     g_off_world_water_enq = p.off_world_water_enq;
 

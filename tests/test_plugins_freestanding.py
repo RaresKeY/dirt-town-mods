@@ -148,10 +148,13 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
         if cxx is None:
             self.skipTest("Host C++20 compiler required for QH-400 sim unit test")
+        is_win = sys.platform == "win32"
+        is_clang = "clang" in Path(cxx).name.lower()
+        win_flags = ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-D_CRT_SECURE_NO_WARNINGS"] if (is_win and is_clang) else []
         with tempfile.TemporaryDirectory(prefix="dt-qh400-sim-test-") as td:
-            exe = Path(td) / "test_heli_sim"
+            exe = Path(td) / ("test_heli_sim.exe" if is_win else "test_heli_sim")
             src = ROOT / "mods/qh400-helicopter/tests/test_heli_sim.cpp"
-            subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", str(src), "-o", str(exe)], check=True)
+            subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", *win_flags, str(src), "-o", str(exe)], check=True)
             res = subprocess.run([str(exe)], cwd=str(ROOT / "mods/qh400-helicopter"), check=True, capture_output=True, text=True)
             self.assertIn("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED!", res.stdout)
 
@@ -159,6 +162,22 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
         if cxx is None:
             self.skipTest("Host C++20 compiler required for core/MP optimization unit tests")
+        is_win = sys.platform == "win32"
+        is_clang = "clang" in Path(cxx).name.lower()
+        platform_flags: list[str] = []
+        link_flags: list[str] = []
+        if is_win:
+            if is_clang:
+                platform_flags.extend([
+                    "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                    "-D_CRT_SECURE_NO_WARNINGS",
+                ])
+            else:
+                platform_flags.append("-pthread")
+                link_flags.append("-pthread")
+        else:
+            platform_flags.append("-fsanitize=address,undefined")
+            link_flags.append("-lpthread")
         suites = (
             (
                 "grain_gpu_opt",
@@ -188,12 +207,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:
             for name, inc_dir, src, extra in suites:
                 with self.subTest(suite=name):
-                    exe = Path(td) / f"test_{name}"
+                    exe = Path(td) / (f"test_{name}.exe" if is_win else f"test_{name}")
                     subprocess.run(
                         [
                             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                            "-fsanitize=address,undefined", *extra,
-                            f"-I{inc_dir}", str(src), "-lpthread", "-o", str(exe),
+                            *platform_flags, *extra,
+                            f"-I{inc_dir}", str(src), *link_flags, "-o", str(exe),
                         ],
                         check=True,
                     )

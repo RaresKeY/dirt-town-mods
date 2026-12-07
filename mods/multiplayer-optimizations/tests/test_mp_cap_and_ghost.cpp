@@ -26,7 +26,7 @@ using namespace dt_mp_opt;
 // Global allocation counter to assert 0 heap allocations in hot zero-alloc paths.
 static std::atomic<uint64_t> g_heap_alloc_count{0u};
 
-void* operator new(size_t sz) {
+__attribute__((noinline)) void* operator new(size_t sz) {
     g_heap_alloc_count.fetch_add(1u, std::memory_order_relaxed);
     void* p = std::malloc(sz ? sz : 1u);
     if (!p)
@@ -34,11 +34,11 @@ void* operator new(size_t sz) {
     return p;
 }
 
-void operator delete(void* p) noexcept {
+__attribute__((noinline)) void operator delete(void* p) noexcept {
     std::free(p);
 }
 
-void operator delete(void* p, size_t) noexcept {
+__attribute__((noinline)) void operator delete(void* p, size_t) noexcept {
     std::free(p);
 }
 

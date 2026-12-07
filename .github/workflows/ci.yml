@@ -76,8 +76,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Portable list failed with $LASTEXITCODE" }
           & cmd.exe /c "`"$cmd`" --help"
           if ($LASTEXITCODE -ne 0) { throw "Portable --help failed with $LASTEXITCODE" }
+          $prevEAP = $ErrorActionPreference
+          $prevNativeEAP = $PSNativeCommandUseErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           & cmd.exe /c "`"$cmd`" --bogus-option"
-          if ($LASTEXITCODE -ne 2) { throw "Portable launcher did not propagate argparse exit 2" }
+          $bogusExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEAP
+          $PSNativeCommandUseErrorActionPreference = $prevNativeEAP
+          $global:LASTEXITCODE = 0
+          if ($bogusExit -ne 2) { throw "Portable launcher did not propagate argparse exit 2 (got $bogusExit)" }
       - name: Upload verified portable Windows ZIP artifact
         uses: actions/upload-artifact@v4
         with:
