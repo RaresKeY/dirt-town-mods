@@ -57,3 +57,4 @@ CHAIN_THUNK dt_stock_proxy_get_support
 CHAIN_THUNK dt_stock_build_base
 CHAIN_THUNK dt_stock_closest_point
 CHAIN_THUNK dt_stock_build_and_solve
+CHAIN_THUNK dt_stock_solve_velocity_constraint

@@ -29,7 +29,10 @@ FORBIDDEN_TRACKED_EXTENSIONS = {
     ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
 }
 
-DOCUMENTATION_PNGS = {"mods/tow-optimization/tow-chain-benchmarks.png"}
+DOCUMENTATION_PNGS = {
+    "mods/tow-optimization/tow-chain-benchmarks.png",
+    "mods/tow-optimization/tow-chain-benchmarks-v2.png",
+}
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 FORBIDDEN_GAME_OR_VENDOR_FILES = {

@@ -66,7 +66,19 @@ inline int32_t find_first_nz_node_avx(const double* row, int32_t N, int32_t dof_
     return N;
 }
 
-// Scatter one active row's body coupling into B_active (for nodes >= start_node) and/or C_active.
+inline void zero_ints_avx(int32_t* __restrict dst, int32_t n) noexcept {
+    const __m256i z = _mm256_setzero_si256();
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), z);
+    }
+    for (; i < n; ++i) {
+        dst[i] = 0;
+    }
+}
+
+// Scatter one active row's body coupling into B_out (for nodes >= start_node) and/or C_out.
+// Uses AVX2 3-wide / 4+2 FMA vectorization instead of stock's scalar AddRowToNormalEqs (0x14132b3e0).
 inline void scatter_row_bc(const StructuredSystem* sys,
                            int32_t r,
                            int32_t start_node,
@@ -87,21 +99,24 @@ inline void scatter_row_bc(const StructuredSystem* sys,
     if (B_out != nullptr) {
         const int32_t i = sys->desc.row_node.begin[r];
         const double* nmass = sys->node_mass.begin;
-        if (i >= start_node && nmass[i] > 0.0) {
+        if (i >= start_node && i < N && nmass[i] > 0.0) {
             const double* j0 = sys->desc.row_J0.begin + static_cast<size_t>(r) * 3;
             const double j0x = j0[0];
             const double j0y = j0[1];
             const double j0z = j0[2];
-            const size_t col = static_cast<size_t>(i) * 3;
-            for (int32_t p = p0; p < p1; ++p) {
-                const int32_t base_k = b_idx[p] * 6;
-                const double* jb = b_jac + static_cast<size_t>(p) * 6;
-                for (int32_t a = 0; a < 6; ++a) {
-                    const double s = w * jb[a];
-                    double* dst = B_out + static_cast<size_t>(base_k + a) * dof_n + col;
-                    dst[0] += s * j0x;
-                    dst[1] += s * j0y;
-                    dst[2] += s * j0z;
+            if (j0x != 0.0 || j0y != 0.0 || j0z != 0.0) {
+                const size_t col = static_cast<size_t>(i) * 3;
+                const __m128d vj01 = _mm_set_pd(j0y, j0x);
+                for (int32_t p = p0; p < p1; ++p) {
+                    const int32_t base_k = b_idx[p] * 6;
+                    const double* jb = b_jac + static_cast<size_t>(p) * 6;
+                    for (int32_t a = 0; a < 6; ++a) {
+                        const double s = w * jb[a];
+                        if (s == 0.0) continue;
+                        double* dst = B_out + static_cast<size_t>(base_k + a) * dof_n + col;
+                        _mm_storeu_pd(dst, _mm_fmadd_pd(_mm_set1_pd(s), vj01, _mm_loadu_pd(dst)));
+                        dst[2] += s * j0z;
+                    }
                 }
             }
         }
@@ -111,16 +126,19 @@ inline void scatter_row_bc(const StructuredSystem* sys,
             const double j1x = j1[0];
             const double j1y = j1[1];
             const double j1z = j1[2];
-            const size_t col = static_cast<size_t>(i1) * 3;
-            for (int32_t p = p0; p < p1; ++p) {
-                const int32_t base_k = b_idx[p] * 6;
-                const double* jb = b_jac + static_cast<size_t>(p) * 6;
-                for (int32_t a = 0; a < 6; ++a) {
-                    const double s = w * jb[a];
-                    double* dst = B_out + static_cast<size_t>(base_k + a) * dof_n + col;
-                    dst[0] += s * j1x;
-                    dst[1] += s * j1y;
-                    dst[2] += s * j1z;
+            if (j1x != 0.0 || j1y != 0.0 || j1z != 0.0) {
+                const size_t col = static_cast<size_t>(i1) * 3;
+                const __m128d vj01 = _mm_set_pd(j1y, j1x);
+                for (int32_t p = p0; p < p1; ++p) {
+                    const int32_t base_k = b_idx[p] * 6;
+                    const double* jb = b_jac + static_cast<size_t>(p) * 6;
+                    for (int32_t a = 0; a < 6; ++a) {
+                        const double s = w * jb[a];
+                        if (s == 0.0) continue;
+                        double* dst = B_out + static_cast<size_t>(base_k + a) * dof_n + col;
+                        _mm_storeu_pd(dst, _mm_fmadd_pd(_mm_set1_pd(s), vj01, _mm_loadu_pd(dst)));
+                        dst[2] += s * j1z;
+                    }
                 }
             }
         }
@@ -137,6 +155,7 @@ inline void scatter_row_bc(const StructuredSystem* sys,
                 const __m128d jv45 = _mm_loadu_pd(jv + 4);
                 for (int32_t a = 0; a < 6; ++a) {
                     const double s = w * ju[a];
+                    if (s == 0.0) continue;
                     double* row = C_out + static_cast<size_t>(bu + a) * dof_b + bv;
                     const __m256d vs4 = _mm256_set1_pd(s);
                     _mm256_storeu_pd(row, _mm256_fmadd_pd(vs4, jv03, _mm256_loadu_pd(row)));
@@ -655,10 +674,244 @@ inline void back_solve_nodes(const StructuredSystem* sys, double* __restrict x) 
 
 extern "C" {
 
-// Wrapper around stock BuildBase (0x14132c320): invalidates prefix Schur cache for sys.
+// Full native AVX2+FMA replacement for StructuredSystem::BuildBase (0x14132c320).
+// Eliminates ~70% redundant memset bandwidth (~350-850 KB/call), vectorizes reciprocals,
+// skips zero-Jacobian dummy rows, and preserves caller ProblemDesc vector capacities via swap.
 DT_MS_ABI void dt_chain_build_base(StructuredSystem* sys, ProblemDesc* desc) {
+    __atomic_fetch_add(&dt_chain_state.build_base_calls, 1u, __ATOMIC_RELAXED);
     invalidate_schur_slot(sys);
-    dt_stock_build_base(sys, desc);
+
+    // 1. Exact pointer-swap of ProblemDesc (matches stock 0x14132c395..0x14132c830).
+    {
+        const int32_t tmp_n = sys->desc.num_nodes;
+        sys->desc.num_nodes = desc->num_nodes;
+        desc->num_nodes = tmp_n;
+        const int32_t tmp_b = sys->desc.num_bodies;
+        sys->desc.num_bodies = desc->num_bodies;
+        desc->num_bodies = tmp_b;
+        swap_raw_vec(sys->desc.node_inv_mass, desc->node_inv_mass);
+        swap_raw_vec(sys->desc.body_inv_inertia_6x6, desc->body_inv_inertia_6x6);
+        swap_raw_vec(sys->desc.row_node, desc->row_node);
+        swap_raw_vec(sys->desc.row_J0, desc->row_J0);
+        swap_raw_vec(sys->desc.row_J1, desc->row_J1);
+        swap_raw_vec(sys->desc.row_compliance, desc->row_compliance);
+        swap_raw_vec(sys->desc.row_is_unilateral, desc->row_is_unilateral);
+        swap_raw_vec(sys->desc.row_body_ptr, desc->row_body_ptr);
+        swap_raw_vec(sys->desc.row_body_idx, desc->row_body_idx);
+        swap_raw_vec(sys->desc.row_body_jac, desc->row_body_jac);
+    }
+
+    const int32_t N = sys->desc.num_nodes;
+    const int32_t M = static_cast<int32_t>(sys->desc.row_node.size());
+    const int32_t dof_n = N * 3;
+    const int32_t dof_b = sys->desc.num_bodies * 6;
+    sys->N = N;
+    sys->M = M;
+    sys->dof_n = dof_n;
+    sys->dof_b = dof_b;
+    sys->has_bad_compliance = 0;
+    sys->is_factored = 0;
+
+    // 2. AVX2 node_mass[i] = (inv_mass[i] > 0) ? 1.0 / inv_mass[i] : 0.0.
+    vec_reserve_uninit(sys->node_mass, static_cast<size_t>(N));
+    if (N > 0) {
+        const double* inv_m = sys->desc.node_inv_mass.begin;
+        double* nmass = sys->node_mass.begin;
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vone = _mm256_set1_pd(1.0);
+        int32_t i = 0;
+        for (; i + 4 <= N; i += 4) {
+            const __m256d im = _mm256_loadu_pd(inv_m + i);
+            const __m256d pos = _mm256_cmp_pd(im, vzero, _CMP_GT_OQ);
+            // Avoid dividing by zero/negative lanes by blending to 1.0 before vdivpd.
+            const __m256d safe_im = _mm256_blendv_pd(vone, im, pos);
+            const __m256d mass = _mm256_and_pd(pos, _mm256_div_pd(vone, safe_im));
+            _mm256_storeu_pd(nmass + i, mass);
+        }
+        for (; i < N; ++i) {
+            const double im = inv_m[i];
+            nmass[i] = (im > 0.0) ? (1.0 / im) : 0.0;
+        }
+    }
+
+    // 3. AVX2 row_weight[r] = 1.0 / compliance[r] + bad-compliance check.
+    vec_reserve_uninit(sys->row_weight, static_cast<size_t>(M));
+    if (M > 0) {
+        const double* comp = sys->desc.row_compliance.begin;
+        double* w_out = sys->row_weight.begin;
+        const __m256d vzero = _mm256_setzero_pd();
+        const __m256d vone = _mm256_set1_pd(1.0);
+        const __m256d vmax = _mm256_set1_pd(kDblMax);
+        uint8_t bad = 0;
+        int32_t r = 0;
+        for (; r + 4 <= M; r += 4) {
+            const __m256d vc = _mm256_loadu_pd(comp + r);
+            const __m256d ok = _mm256_and_pd(_mm256_cmp_pd(vc, vzero, _CMP_GT_OQ),
+                                             _mm256_cmp_pd(vc, vmax, _CMP_LE_OQ));
+            if (_mm256_movemask_pd(ok) != 0xF) {
+                bad = 1;
+            }
+            _mm256_storeu_pd(w_out + r, _mm256_div_pd(vone, vc));
+        }
+        for (; r < M; ++r) {
+            const double c = comp[r];
+            if (!is_valid_pos(c)) {
+                bad = 1;
+            }
+            w_out[r] = 1.0 / c;
+        }
+        sys->has_bad_compliance = bad;
+    }
+
+    // 4. Build CSR of unilateral rows per node (node_ineq_ptr, node_ineq_rows).
+    vec_reserve_uninit(sys->node_ineq_ptr, static_cast<size_t>(N + 1));
+    int32_t* ptr = sys->node_ineq_ptr.begin;
+    zero_ints_avx(ptr, N + 1);
+    const uint8_t* is_uni = sys->desc.row_is_unilateral.begin;
+    const int32_t* r_node = sys->desc.row_node.begin;
+    for (int32_t r = 0; r < M; ++r) {
+        if (is_uni[r] != 0) {
+            const int32_t rn = r_node[r];
+            if (rn >= 0 && rn < N) {
+                ptr[rn + 1] += 1;
+            }
+        }
+    }
+    for (int32_t i = 0; i < N; ++i) {
+        ptr[i + 1] += ptr[i];
+    }
+    const int32_t total_ineq = ptr[N];
+    vec_reserve_uninit(sys->node_ineq_rows, static_cast<size_t>(total_ineq));
+    vec_reserve_uninit(sys->csr_cursor, static_cast<size_t>(N));
+    int32_t* cursor = sys->csr_cursor.begin;
+    for (int32_t i = 0; i < N; ++i) {
+        cursor[i] = ptr[i];
+    }
+    int32_t* ineq_rows = sys->node_ineq_rows.begin;
+    for (int32_t r = 0; r < M; ++r) {
+        if (is_uni[r] != 0) {
+            const int32_t rn = r_node[r];
+            if (rn >= 0 && rn < N) {
+                ineq_rows[cursor[rn]++] = r;
+            }
+        }
+    }
+
+    // 5. Zero ONLY the 4 base normal-equation matrices (D_base, L_base, B_base, C_base).
+    const size_t nn9 = static_cast<size_t>(N) * 9;
+    const size_t bn = static_cast<size_t>(dof_b) * static_cast<size_t>(dof_n);
+    const size_t bb = static_cast<size_t>(dof_b) * static_cast<size_t>(dof_b);
+
+    vec_reserve_uninit(sys->D_base, nn9);
+    vec_reserve_uninit(sys->L_base, nn9);
+    vec_reserve_uninit(sys->B_base, bn);
+    vec_reserve_uninit(sys->C_base, bb);
+
+    double* D_base = sys->D_base.begin;
+    double* L_base = sys->L_base.begin;
+    double* B_base = sys->B_base.begin;
+    double* C_base = sys->C_base.begin;
+
+    if (nn9 > 0) {
+        zero_doubles_avx(D_base, static_cast<int32_t>(nn9));
+        zero_doubles_avx(L_base, static_cast<int32_t>(nn9));
+        const double* nmass = sys->node_mass.begin;
+        for (int32_t i = 0; i < N; ++i) {
+            const double diag = (nmass[i] > 0.0) ? nmass[i] : 1.0;
+            double* db = D_base + static_cast<size_t>(i) * 9;
+            db[0] = diag;
+            db[4] = diag;
+            db[8] = diag;
+        }
+    }
+    if (bn > 0) {
+        zero_doubles_avx(B_base, static_cast<int32_t>(bn));
+    }
+    if (bb > 0) {
+        zero_doubles_avx(C_base, static_cast<int32_t>(bb));
+    }
+
+    // 6. Scatter bilateral rows into D_base, L_base, B_base, C_base (skipping dummy zero rows!).
+    if (M > 0) {
+        const double* nmass = sys->node_mass.begin;
+        const double* w_ptr = sys->row_weight.begin;
+        const double* J0 = sys->desc.row_J0.begin;
+        const double* J1 = sys->desc.row_J1.begin;
+        const int32_t* b_ptr = sys->desc.row_body_ptr.begin;
+
+        for (int32_t r = 0; r < M; ++r) {
+            if (is_uni[r] != 0) {
+                continue;
+            }
+            const double* j0 = J0 + static_cast<size_t>(r) * 3;
+            const double* j1 = J1 + static_cast<size_t>(r) * 3;
+            const double j0x = j0[0], j0y = j0[1], j0z = j0[2];
+            const double j1x = j1[0], j1y = j1[1], j1z = j1[2];
+            const bool nz0 = (j0x != 0.0 || j0y != 0.0 || j0z != 0.0);
+            const bool nz1 = (j1x != 0.0 || j1y != 0.0 || j1z != 0.0);
+            const bool has_body = (dof_b > 0 && b_ptr[r] < b_ptr[r + 1]);
+            if (!nz0 && !nz1 && !has_body) {
+                continue;  // Zero-Jacobian dummy row (inactive wrap/lateral slot)!
+            }
+
+            const double w = w_ptr[r];
+            const int32_t i = r_node[r];
+            const bool free0 = (i >= 0 && i < N && nmass[i] > 0.0);
+            const bool free1 = (i + 1 >= 0 && i + 1 < N && nmass[i + 1] > 0.0);
+
+            if (free0 && nz0) {
+                double* db = D_base + static_cast<size_t>(i) * 9;
+                const double wx = w * j0x, wy = w * j0y, wz = w * j0z;
+                const double d01 = wx * j0y, d02 = wx * j0z, d12 = wy * j0z;
+                db[0] += wx * j0x;
+                db[1] += d01; db[3] += d01;
+                db[2] += d02; db[6] += d02;
+                db[4] += wy * j0y;
+                db[5] += d12; db[7] += d12;
+                db[8] += wz * j0z;
+            }
+            if (free1 && nz1) {
+                double* db = D_base + static_cast<size_t>(i + 1) * 9;
+                const double wx = w * j1x, wy = w * j1y, wz = w * j1z;
+                const double d01 = wx * j1y, d02 = wx * j1z, d12 = wy * j1z;
+                db[0] += wx * j1x;
+                db[1] += d01; db[3] += d01;
+                db[2] += d02; db[6] += d02;
+                db[4] += wy * j1y;
+                db[5] += d12; db[7] += d12;
+                db[8] += wz * j1z;
+            }
+            if (free0 && free1 && nz0 && nz1) {
+                double* lb = L_base + static_cast<size_t>(i) * 9;
+                const double w0 = w * j1x, w1 = w * j1y, w2 = w * j1z;
+                lb[0] += w0 * j0x; lb[1] += w0 * j0y; lb[2] += w0 * j0z;
+                lb[3] += w1 * j0x; lb[4] += w1 * j0y; lb[5] += w1 * j0z;
+                lb[6] += w2 * j0x; lb[7] += w2 * j0y; lb[8] += w2 * j0z;
+            }
+            if (has_body) {
+                scatter_row_bc(sys, r, 0, B_base, C_base);
+            }
+        }
+    }
+
+    // 7. Reserve factor/scratch buffers WITHOUT redundant memset (FactorActive/SolveActiveSet overwrite them!).
+    const size_t dof_tot = static_cast<size_t>(dof_n + dof_b);
+    vec_reserve_uninit(sys->L_diag, nn9);
+    vec_reserve_uninit(sys->L_sub, nn9);
+    vec_reserve_uninit(sys->B_active, bn);
+    vec_reserve_uninit(sys->C_active, bb);
+    vec_reserve_uninit(sys->S_schur, bb);
+    vec_reserve_uninit(sys->W_trans, bn);
+    vec_reserve_uninit(sys->A_body_lu, bb);
+    vec_reserve_uninit(sys->first_nz_node, static_cast<size_t>(dof_b));
+    vec_reserve_uninit(sys->body_lu_piv, static_cast<size_t>(dof_b));
+    vec_reserve_uninit(sys->cached_active, static_cast<size_t>(M));
+    vec_reserve_uninit(sys->cur_active, static_cast<size_t>(M));
+    vec_reserve_uninit(sys->next_active, static_cast<size_t>(M));
+    vec_reserve_uninit(sys->trial_x, dof_tot);
+    vec_reserve_uninit(sys->trial_body_imp, static_cast<size_t>(dof_b));
+    vec_reserve_uninit(sys->cur_g, static_cast<size_t>(M));
+    vec_reserve_uninit(sys->trial_g, static_cast<size_t>(M));
 }
 
 // Reworked replacement for StructuredSystem::FactorActive (0x14132f740).
@@ -1089,7 +1342,7 @@ DT_MS_ABI uint8_t dt_chain_solve_active_linear(StructuredSystem* sys,
 
     // 1. Ensure factorization matches active set (incremental from earliest changed node).
     if (sys->is_factored == 0) {
-        if (N > 0) {
+        if (N > 0 || dof_b > 0) {
             if (refactor_count_io != nullptr) {
                 *refactor_count_io += 1;
             }
@@ -1487,6 +1740,603 @@ DT_MS_ABI double dt_chain_eval_energy(const StructuredSystem* sys,
     }
 
     return 0.5 * (e_kin + e_con);
+}
+
+}  // extern "C"
+
+namespace {
+
+inline double clamp_d(double v, double lo, double hi) noexcept {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+inline void sort_bp_insertion(Breakpoint* bp, int32_t lo, int32_t hi) noexcept {
+    for (int32_t i = lo + 1; i < hi; ++i) {
+        const Breakpoint cur = bp[i];
+        int32_t j = i;
+        while (j > lo && (cur.alpha < bp[j - 1].alpha ||
+                          (cur.alpha == bp[j - 1].alpha && cur.row < bp[j - 1].row))) {
+            bp[j] = bp[j - 1];
+            --j;
+        }
+        bp[j] = cur;
+    }
+}
+
+inline void bp_delta(const double* __restrict g_cur,
+                     const double* __restrict g_trial,
+                     const double* __restrict w_ptr,
+                     int32_t r,
+                     double& dA,
+                     double& dB,
+                     double& dAbs) noexcept {
+    const double gc = g_cur[r];
+    const double dg = g_trial[r] - gc;
+    const double w = w_ptr[r];
+    const double a = w * dg * dg;
+    const double b = w * gc * dg;
+    // Entering active set (g_cur > 0 -> dg < 0) adds (+a, +b); leaving (g_cur < 0 -> dg > 0) subtracts (-a, -b).
+    if (dg < 0.0) {
+        dA += a;
+        dB += b;
+    } else {
+        dA -= a;
+        dB -= b;
+    }
+    dAbs += a;
+}
+
+// Reworked AVX2 + O(K) Quickselect median-breakpoint exact 1D piecewise-quadratic line search.
+// Replaces stock ExactLineSearch1D (0x141334250):
+//   - Vectorizes kinetic & row Pass 1,
+//   - Replaces O(K log K) std::sort with O(K) Quickselect partitioning when K > 24,
+//   - Skips redundant Pass 2 full-M re-summation whenever incremental A has zero cancellation!
+inline double exact_line_search_1d(StructuredSystem* sys,
+                                   const RawVec<double>* x_cur,
+                                   const RawVec<double>* imp_cur,
+                                   const RawVec<double>* g_cur,
+                                   const RawVec<double>* x_trial,
+                                   const RawVec<double>* imp_trial,
+                                   const RawVec<double>* g_trial) noexcept {
+    __atomic_fetch_add(&dt_chain_state.line_search_calls, 1u, __ATOMIC_RELAXED);
+
+    const int32_t N = sys->N;
+    const int32_t M = sys->M;
+    const int32_t dof_n = sys->dof_n;
+    const int32_t dof_b = sys->dof_b;
+
+    const double* xc = x_cur->begin;
+    const double* xt = x_trial->begin;
+    const double* nmass = sys->node_mass.begin;
+
+    // 1. Node kinetic (A0, B0): A0 = sum m_i ||dx_i||^2, B0 = sum m_i (x_i . dx_i).
+    __m256d va0 = _mm256_setzero_pd();
+    __m256d vb0 = _mm256_setzero_pd();
+    int32_t i = 0;
+    for (; i + 4 <= N; i += 4) {
+        const double* c0 = xc + static_cast<size_t>(i) * 3;
+        const double* t0 = xt + static_cast<size_t>(i) * 3;
+        const __m256d vm = _mm256_loadu_pd(nmass + i);
+        double d2[4], xd[4];
+        for (int k = 0; k < 4; ++k) {
+            const double dx0 = t0[k * 3 + 0] - c0[k * 3 + 0];
+            const double dx1 = t0[k * 3 + 1] - c0[k * 3 + 1];
+            const double dx2 = t0[k * 3 + 2] - c0[k * 3 + 2];
+            d2[k] = dx0 * dx0 + dx1 * dx1 + dx2 * dx2;
+            xd[k] = c0[k * 3 + 0] * dx0 + c0[k * 3 + 1] * dx1 + c0[k * 3 + 2] * dx2;
+        }
+        va0 = _mm256_fmadd_pd(vm, _mm256_loadu_pd(d2), va0);
+        vb0 = _mm256_fmadd_pd(vm, _mm256_loadu_pd(xd), vb0);
+    }
+    double A_base = hsum256(va0);
+    double B_base = hsum256(vb0);
+    for (; i < N; ++i) {
+        const double* c0 = xc + static_cast<size_t>(i) * 3;
+        const double* t0 = xt + static_cast<size_t>(i) * 3;
+        const double dx0 = t0[0] - c0[0], dx1 = t0[1] - c0[1], dx2 = t0[2] - c0[2];
+        const double m = nmass[i];
+        A_base += m * (dx0 * dx0 + dx1 * dx1 + dx2 * dx2);
+        B_base += m * (c0[0] * dx0 + c0[1] * dx1 + c0[2] * dx2);
+    }
+
+    // 2. Body kinetic (A0, B0).
+    if (dof_b > 0) {
+        const double* xbc = xc + dof_n;
+        const double* xbt = xt + dof_n;
+        const double* ic = imp_cur->begin;
+        const double* it = imp_trial->begin;
+        __m256d vba = _mm256_setzero_pd();
+        __m256d vbb = _mm256_setzero_pd();
+        int32_t k = 0;
+        for (; k + 4 <= dof_b; k += 4) {
+            const __m256d vx = _mm256_loadu_pd(xbc + k);
+            const __m256d vdx = _mm256_sub_pd(_mm256_loadu_pd(xbt + k), vx);
+            const __m256d vi = _mm256_loadu_pd(ic + k);
+            const __m256d vdi = _mm256_sub_pd(_mm256_loadu_pd(it + k), vi);
+            vba = _mm256_fmadd_pd(vdi, vdx, vba);
+            vbb = _mm256_fmadd_pd(vi, vdx, _mm256_fmadd_pd(vx, vdi, vbb));
+        }
+        double ba = hsum256(vba);
+        double bb = hsum256(vbb);
+        for (; k < dof_b; ++k) {
+            const double dx = xbt[k] - xbc[k];
+            const double di = it[k] - ic[k];
+            ba += di * dx;
+            bb += ic[k] * dx + xbc[k] * di;
+        }
+        A_base += ba;
+        B_base += 0.5 * bb;
+    }
+
+    // 3. Pass 1 over all M rows: compute initial (A, B) at alpha=0+ and collect interior breakpoints.
+    vec_reserve_uninit(sys->line_search_bp, static_cast<size_t>(M));
+    Breakpoint* bp = sys->line_search_bp.begin;
+    int32_t K = 0;
+
+    const double* gc_ptr = g_cur->begin;
+    const double* gt_ptr = g_trial->begin;
+    const double* w_ptr = sys->row_weight.begin;
+    const uint8_t* uni = sys->desc.row_is_unilateral.begin;
+
+    double A_cur = A_base;
+    double B_cur = B_base;
+    double A_abs = fabs_d(A_base);
+
+    for (int32_t r = 0; r < M; ++r) {
+        const double gc = gc_ptr[r];
+        const double dg = gt_ptr[r] - gc;
+        const uint8_t u = uni[r];
+        if (u == 0 || gc < 0.0 || (gc == 0.0 && dg < 0.0)) {
+            const double w = w_ptr[r];
+            const double a = w * dg * dg;
+            A_cur += a;
+            B_cur += w * gc * dg;
+            A_abs += a;
+        }
+        if (u != 0 && dg != 0.0) {
+            const double t = -gc / dg;
+            if (t > 0.0 && t < 1.0) {
+                bp[K].alpha = t;
+                bp[K].row = r;
+                bp[K].pad = 0;
+                ++K;
+            }
+        }
+    }
+    sys->line_search_bp.end = bp + K;
+
+    // E'(0+) = B_cur >= 0 -> minimum is at alpha = 0 (strictly monotone convex 1D function).
+    if (B_cur >= 0.0) {
+        return 0.0;
+    }
+
+    // Fast path: zero interior breakpoints -> smooth quadratic on [0, 1].
+    if (K == 0) {
+        if (A_cur + B_cur <= 0.0) {
+            return 1.0;
+        }
+        return (A_cur > 0.0) ? clamp_d(-B_cur / A_cur, 0.0, 1.0) : 1.0;
+    }
+
+    // 4. Locate exact optimal interval [alpha_lo, alpha_hi] in O(K) via Quickselect median-breakpoint search!
+    double alpha_lo = 0.0;
+    double alpha_hi = 1.0;
+    int32_t lo = 0;
+    int32_t hi = K;
+
+    while (hi - lo > 24) {
+        // Median-of-3 pivot on alpha for guaranteed O(K) expected time even on sorted/adversarial inputs.
+        const int32_t mid = lo + ((hi - lo) >> 1);
+        double a0 = bp[lo].alpha, a1 = bp[mid].alpha, a2 = bp[hi - 1].alpha;
+        double piv = a1;
+        if ((a0 <= a1 && a1 <= a2) || (a2 <= a1 && a1 <= a0)) piv = a1;
+        else if ((a1 <= a0 && a0 <= a2) || (a2 <= a0 && a0 <= a1)) piv = a0;
+        else piv = a2;
+
+        // 3-way Dutch National Flag partition around piv: [lo, lt) < piv, [lt, gt) == piv, [gt, hi) > piv.
+        int32_t lt = lo;
+        int32_t idx = lo;
+        int32_t gt = hi;
+        while (idx < gt) {
+            if (bp[idx].alpha < piv) {
+                const Breakpoint tmp = bp[lt];
+                bp[lt] = bp[idx];
+                bp[idx] = tmp;
+                ++lt;
+                ++idx;
+            } else if (bp[idx].alpha > piv) {
+                --gt;
+                const Breakpoint tmp = bp[idx];
+                bp[idx] = bp[gt];
+                bp[gt] = tmp;
+            } else {
+                ++idx;
+            }
+        }
+
+        // Accumulate left partition (< piv) and test E'(piv) = (A_cur + dA_lt)*piv + (B_cur + dB_lt).
+        double dA_lt = 0.0, dB_lt = 0.0, dAbs_lt = 0.0;
+        for (int32_t k = lo; k < lt; ++k) {
+            bp_delta(gc_ptr, gt_ptr, w_ptr, bp[k].row, dA_lt, dB_lt, dAbs_lt);
+        }
+        const double A_at_piv = A_cur + dA_lt;
+        const double B_at_piv = B_cur + dB_lt;
+        if (A_at_piv * piv + B_at_piv >= 0.0) {
+            // Root lies in [alpha_lo, piv]! Discard [lt, hi).
+            alpha_hi = piv;
+            hi = lt;
+        } else {
+            // Root lies in [piv, alpha_hi]! Fold [lo, gt) into running prefix and discard it.
+            double dA_eq = 0.0, dB_eq = 0.0, dAbs_eq = 0.0;
+            for (int32_t k = lt; k < gt; ++k) {
+                bp_delta(gc_ptr, gt_ptr, w_ptr, bp[k].row, dA_eq, dB_eq, dAbs_eq);
+            }
+            A_cur = A_at_piv + dA_eq;
+            B_cur = B_at_piv + dB_eq;
+            A_abs += dAbs_lt + dAbs_eq;
+            alpha_lo = piv;
+            lo = gt;
+        }
+    }
+
+    // Finish small remainder [lo, hi) (<= 24 breakpoints) with insertion sort + exact linear walk.
+    if (lo < hi) {
+        sort_bp_insertion(bp, lo, hi);
+        bool bracketed = false;
+        for (int32_t k = lo; k < hi; ++k) {
+            const double t = bp[k].alpha;
+            if (A_cur * t + B_cur >= 0.0) {
+                alpha_hi = t;
+                bracketed = true;
+                break;
+            }
+            alpha_lo = t;
+            // Toggle all breakpoints at this exact alpha together.
+            bp_delta(gc_ptr, gt_ptr, w_ptr, bp[k].row, A_cur, B_cur, A_abs);
+            while (k + 1 < hi && bp[k + 1].alpha == t) {
+                ++k;
+                bp_delta(gc_ptr, gt_ptr, w_ptr, bp[k].row, A_cur, B_cur, A_abs);
+            }
+        }
+        if (!bracketed) {
+            if (A_cur * alpha_hi + B_cur < 0.0) {
+                return alpha_hi;
+            }
+        }
+    } else {
+        if (A_cur * alpha_hi + B_cur < 0.0) {
+            return alpha_hi;
+        }
+    }
+
+    // 5. Cancellation-guarded Pass 2: skip full-M re-summation whenever incremental A is well-conditioned!
+    if (A_cur > 0.0 && A_abs <= 16.0 * A_cur) {
+        __atomic_fetch_add(&dt_chain_state.line_search_pass2_skipped, 1u, __ATOMIC_RELAXED);
+        return clamp_d(-B_cur / A_cur, alpha_lo, alpha_hi);
+    }
+
+    // Fallback exact Pass 2 re-summation over M rows at alpha_mid (eliminates any rare cancellation).
+    const double alpha_mid = 0.5 * (alpha_lo + alpha_hi);
+    double A_ex = A_base;
+    double B_ex = B_base;
+    for (int32_t r = 0; r < M; ++r) {
+        const double gc = gc_ptr[r];
+        const double dg = gt_ptr[r] - gc;
+        if (uni[r] == 0 || gc + alpha_mid * dg < 0.0) {
+            const double w = w_ptr[r];
+            A_ex += w * dg * dg;
+            B_ex += w * gc * dg;
+        }
+    }
+    return (A_ex > 0.0) ? clamp_d(-B_ex / A_ex, alpha_lo, alpha_hi) : alpha_hi;
+}
+
+inline void avx_lerp_inplace(double* __restrict cur,
+                             const double* __restrict trial,
+                             int32_t n,
+                             double alpha) noexcept {
+    const __m256d va = _mm256_set1_pd(alpha);
+    int32_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m256d vc = _mm256_loadu_pd(cur + i);
+        const __m256d vt = _mm256_loadu_pd(trial + i);
+        _mm256_storeu_pd(cur + i, _mm256_fmadd_pd(va, _mm256_sub_pd(vt, vc), vc));
+    }
+    for (; i < n; ++i) {
+        cur[i] += alpha * (trial[i] - cur[i]);
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+// Full native replacement for StructuredSystem::SolveActiveSet (0x141334c60, caller 0x14130e284).
+// Fixes:
+//   1. Post-line-search active-set overshoot (derives next active set from cur_g(alpha*) instead of trial_g(1)).
+//   2. Asymmetric active-row tolerance (adds conservative min(1e-6, 0.01*tol_abs) floor to kill 1e-8 chatter).
+//   3. Fused AVX2 + O(K) Quickselect exact_line_search_1d with cancellation-guarded Pass 2 skip.
+DT_MS_ABI ActiveSetResult* dt_chain_solve_active_set(ActiveSetResult* out,
+                                                     StructuredSystem* sys,
+                                                     const RawVec<double>* c_eff,
+                                                     RawVec<double>* x_io,
+                                                     RawVec<double>* body_imp_io,
+                                                     RawVec<uint8_t>* inactive_io,
+                                                     RawVec<double>* lambda_out,
+                                                     double tol_abs,
+                                                     int32_t max_iters) {
+    __atomic_fetch_add(&dt_chain_state.active_set_calls, 1u, __ATOMIC_RELAXED);
+
+    out->linear_solves = 0;
+    out->refactor_count = 0;
+    out->converged = 0;
+    out->failed = 0;
+    out->pad[0] = 0;
+    out->pad[1] = 0;
+
+    const int32_t M = sys->M;
+    const int32_t dof_n = sys->dof_n;
+    const int32_t dof_b = sys->dof_b;
+    const int32_t dof_tot = dof_n + dof_b;
+
+    // 1. Compute max_c = max_r |c_eff[r]| via AVX2 and set tolerances.
+    double max_c = 0.0;
+    if (M > 0) {
+        const double* cp = c_eff->begin;
+        const __m256d sign_mask = _mm256_set1_pd(-0.0);
+        __m256d vmax = _mm256_setzero_pd();
+        int32_t r = 0;
+        for (; r + 4 <= M; r += 4) {
+            vmax = _mm256_max_pd(vmax, _mm256_andnot_pd(sign_mask, _mm256_loadu_pd(cp + r)));
+        }
+        __m128d lo = _mm256_castpd256_pd128(vmax);
+        __m128d hi = _mm256_extractf128_pd(vmax, 1);
+        __m128d m2 = _mm_max_pd(lo, hi);
+        max_c = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));
+        for (; r < M; ++r) {
+            const double a = fabs_d(cp[r]);
+            if (a > max_c) max_c = a;
+        }
+    }
+    const double rel_tol = 1.0e-9 * max_c;
+    sys->rel_tol = rel_tol;
+    sys->abs_tol = tol_abs;
+
+    // Conservative active-row floor kills 1e-8 boundary chatter while remaining 100x tighter than tol_abs.
+    const double active_floor = (tol_abs * 0.01 < 1.0e-6) ? (tol_abs * 0.01) : 1.0e-6;
+    const double active_tol = rel_tol + active_floor;
+    const double inactive_tol = rel_tol + tol_abs;
+
+    if (sys->has_bad_compliance != 0) {
+        out->failed = 1;
+        return out;
+    }
+
+    // 2. Zero initial primal state and evaluate baseline residuals & energy.
+    vec_assign_zero(*x_io, static_cast<size_t>(dof_tot));
+    vec_assign_zero(*body_imp_io, static_cast<size_t>(dof_b));
+    dt_chain_eval_residuals(sys, x_io, c_eff, &sys->cur_g);
+    double E_cur = dt_chain_eval_energy(sys, x_io, body_imp_io, &sys->cur_g);
+
+    const uint8_t* is_uni = sys->desc.row_is_unilateral.begin;
+    const int32_t* ineq_begin = sys->node_ineq_rows.begin;
+    const int32_t* ineq_end = sys->node_ineq_rows.end;
+
+    auto count_violations = [&](const uint8_t* act,
+                                const double* g,
+                                int32_t& out_cnt,
+                                double& out_max) noexcept {
+        int32_t cnt = 0;
+        double mv = 0.0;
+        for (const int32_t* p = ineq_begin; p != ineq_end; ++p) {
+            const int32_t r = *p;
+            const double gr = g[r];
+            if (act[r] != 0) {
+                if (gr > active_tol) {
+                    ++cnt;
+                    if (gr > mv) mv = gr;
+                }
+            } else {
+                if (gr < -inactive_tol) {
+                    ++cnt;
+                    const double v = -gr;
+                    if (v > mv) mv = v;
+                }
+            }
+        }
+        out_cnt = cnt;
+        out_max = mv;
+    };
+
+    auto build_active_from_g = [&](RawVec<uint8_t>& dst, const double* g) noexcept {
+        vec_reserve_uninit(dst, static_cast<size_t>(M));
+        uint8_t* out_a = dst.begin;
+        for (int32_t r = 0; r < M; ++r) {
+            out_a[r] = (is_uni[r] != 0 && g[r] < 0.0) ? 1u : 0u;
+        }
+    };
+
+    vec_reserve_uninit(sys->cur_active, static_cast<size_t>(M));
+    vec_reserve_uninit(sys->next_active, static_cast<size_t>(M));
+
+    // 3. Warm-start from previous inactive_io mask when size matches M.
+    bool done = false;
+    if (inactive_io->size() == static_cast<size_t>(M) && max_iters > 0) {
+        const uint8_t* inact = inactive_io->begin;
+        uint8_t* ca = sys->cur_active.begin;
+        for (int32_t r = 0; r < M; ++r) {
+            ca[r] = (is_uni[r] != 0 && inact[r] == 0) ? 1u : 0u;
+        }
+        const uint8_t ok = dt_chain_solve_active_linear(
+            sys, &sys->cur_active, c_eff, &sys->trial_x, &sys->trial_body_imp, &out->refactor_count);
+        out->linear_solves += 1;
+        __atomic_fetch_add(&dt_chain_state.active_set_iters, 1u, __ATOMIC_RELAXED);
+        if (ok == 0) {
+            out->failed = 1;
+            return out;
+        }
+        dt_chain_eval_residuals(sys, &sys->trial_x, c_eff, &sys->trial_g);
+        const double E_trial = dt_chain_eval_energy(sys, &sys->trial_x, &sys->trial_body_imp, &sys->trial_g);
+        if (E_trial < E_cur) {
+            swap_raw_vec(*x_io, sys->trial_x);
+            swap_raw_vec(*body_imp_io, sys->trial_body_imp);
+            swap_raw_vec(sys->cur_g, sys->trial_g);
+            E_cur = E_trial;
+            int32_t vcnt = 0;
+            double vmax = 0.0;
+            count_violations(sys->cur_active.begin, sys->cur_g.begin, vcnt, vmax);
+            if (vcnt == 0) {
+                out->converged = 1;
+                done = true;
+            }
+        }
+    }
+
+    // 4. Globalized PDAS (semismooth Newton + exact 1D line search).
+    if (!done) {
+        build_active_from_g(sys->cur_active, sys->cur_g.begin);
+        bool need_ls = true;
+        int32_t prev_viol_cnt = 0x7fffffff;
+        double prev_max_viol = __builtin_inf();
+        double prev_ls_E = __builtin_inf();
+
+        while (out->linear_solves < max_iters) {
+            if (sys->has_bad_compliance != 0) {
+                out->failed = 1;
+                return out;
+            }
+            const uint8_t ok = dt_chain_solve_active_linear(
+                sys, &sys->cur_active, c_eff, &sys->trial_x, &sys->trial_body_imp, &out->refactor_count);
+            out->linear_solves += 1;
+            __atomic_fetch_add(&dt_chain_state.active_set_iters, 1u, __ATOMIC_RELAXED);
+            if (ok == 0) {
+                out->failed = 1;
+                return out;
+            }
+
+            dt_chain_eval_residuals(sys, &sys->trial_x, c_eff, &sys->trial_g);
+
+            int32_t viol_cnt = 0;
+            double max_viol = 0.0;
+            count_violations(sys->cur_active.begin, sys->trial_g.begin, viol_cnt, max_viol);
+            if (viol_cnt == 0) {
+                swap_raw_vec(*x_io, sys->trial_x);
+                swap_raw_vec(*body_imp_io, sys->trial_body_imp);
+                swap_raw_vec(sys->cur_g, sys->trial_g);
+                out->converged = 1;
+                break;
+            }
+
+            build_active_from_g(sys->next_active, sys->trial_g.begin);
+            const bool improved = (viol_cnt < prev_viol_cnt) ||
+                                  (viol_cnt == prev_viol_cnt && max_viol < prev_max_viol);
+
+            if (!need_ls) {
+                const double E_trial = dt_chain_eval_energy(
+                    sys, &sys->trial_x, &sys->trial_body_imp, &sys->trial_g);
+                if (E_trial < E_cur) {
+                    swap_raw_vec(*x_io, sys->trial_x);
+                    swap_raw_vec(*body_imp_io, sys->trial_body_imp);
+                    swap_raw_vec(sys->cur_g, sys->trial_g);
+                    E_cur = E_trial;
+                    if (improved) {
+                        swap_raw_vec(sys->cur_active, sys->next_active);
+                        prev_viol_cnt = viol_cnt;
+                        prev_max_viol = max_viol;
+                    } else {
+                        build_active_from_g(sys->cur_active, sys->cur_g.begin);
+                        need_ls = true;
+                        prev_viol_cnt = 0x7fffffff;
+                        prev_max_viol = __builtin_inf();
+                    }
+                    continue;
+                }
+            }
+
+            // Line-search globalization (need_ls == true OR full Newton step failed to decrease E).
+            const double alpha = exact_line_search_1d(
+                sys, x_io, body_imp_io, &sys->cur_g,
+                &sys->trial_x, &sys->trial_body_imp, &sys->trial_g);
+
+            if (alpha <= 0.0) {
+                if (E_cur < prev_ls_E) {
+                    prev_ls_E = E_cur;
+                    build_active_from_g(sys->cur_active, sys->cur_g.begin);
+                    need_ls = true;
+                    prev_viol_cnt = 0x7fffffff;
+                    prev_max_viol = __builtin_inf();
+                    continue;
+                }
+                break;  // Line-search stall: return strictly monotone best iterate.
+            }
+
+            if (alpha >= 1.0 - 1.0e-12) {
+                swap_raw_vec(*x_io, sys->trial_x);
+                swap_raw_vec(*body_imp_io, sys->trial_body_imp);
+                swap_raw_vec(sys->cur_g, sys->trial_g);
+                E_cur = dt_chain_eval_energy(sys, x_io, body_imp_io, &sys->cur_g);
+                prev_ls_E = E_cur;
+                swap_raw_vec(sys->cur_active, sys->next_active);
+            } else {
+                avx_lerp_inplace(x_io->begin, sys->trial_x.begin, dof_tot, alpha);
+                if (dof_b > 0) {
+                    avx_lerp_inplace(body_imp_io->begin, sys->trial_body_imp.begin, dof_b, alpha);
+                }
+                avx_lerp_inplace(sys->cur_g.begin, sys->trial_g.begin, M, alpha);
+                E_cur = dt_chain_eval_energy(sys, x_io, body_imp_io, &sys->cur_g);
+                prev_ls_E = E_cur;
+
+                // Derive next active set at the ACTUAL accepted point alpha*+ (fixes stock's stale trial_g(1) overshoot!).
+                uint8_t* ca = sys->cur_active.begin;
+                const double* cg = sys->cur_g.begin;
+                const double* tg = sys->trial_g.begin;
+                int32_t changed = 0;
+                for (int32_t r = 0; r < M; ++r) {
+                    if (is_uni[r] == 0) {
+                        ca[r] = 0;
+                        continue;
+                    }
+                    const double gr = cg[r];
+                    const uint8_t a_new = (gr < 0.0 || (gr <= 1.0e-12 && tg[r] < gr)) ? 1u : 0u;
+                    if (a_new != ca[r]) {
+                        ++changed;
+                        ca[r] = a_new;
+                    }
+                }
+                if (changed == 0) {
+                    swap_raw_vec(sys->cur_active, sys->next_active);
+                }
+            }
+
+            need_ls = false;
+            prev_viol_cnt = viol_cnt;
+            prev_max_viol = max_viol;
+        }
+    }
+
+    // 5. Recover exact multipliers & inactive_io mask (matches stock 0x141335180..0x141335274).
+    vec_reserve_uninit(*lambda_out, static_cast<size_t>(M));
+    vec_reserve_uninit(*inactive_io, static_cast<size_t>(M));
+    if (M > 0) {
+        const double* cg = sys->cur_g.begin;
+        const double* w_ptr = sys->row_weight.begin;
+        double* lam = lambda_out->begin;
+        uint8_t* inact = inactive_io->begin;
+        for (int32_t r = 0; r < M; ++r) {
+            const double gr = cg[r];
+            if (is_uni[r] == 0 || gr < 0.0) {
+                lam[r] = -gr * w_ptr[r];
+                inact[r] = 0u;
+            } else {
+                lam[r] = 0.0;
+                inact[r] = 1u;
+            }
+        }
+    }
+
+    return out;
 }
 
 }  // extern "C"

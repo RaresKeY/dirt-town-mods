@@ -50,7 +50,7 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     return 1;
 }
 
-/* Zero-initialized 970,624-byte .bss runtime state (0 raw bytes on disk). */
+/* Zero-initialized 1,183,936-byte .bss runtime state (0 raw bytes on disk). */
 alignas(64) dt_chain::ChainRuntimeState dt_chain_state;
 
 /* Resolved game function pointers consumed by chain_hooks.S. */
@@ -60,6 +60,7 @@ void* dt_ptr_dt_stock_proxy_get_support = nullptr;
 void* dt_ptr_dt_stock_build_base = nullptr;
 void* dt_ptr_dt_stock_closest_point = nullptr;
 void* dt_ptr_dt_stock_build_and_solve = nullptr;
+void* dt_ptr_dt_stock_solve_velocity_constraint = nullptr;
 void* dt_ptr_stock_node_sort_continue = nullptr;
 
 /* Hook targets exported by structured_solver.cpp, wrap_solver.cpp, contact_and_pipeline.cpp, chain_hooks.S. */
@@ -68,11 +69,13 @@ void dt_chain_factor_active();
 void dt_chain_solve_active_linear();
 void dt_chain_eval_residuals();
 void dt_chain_eval_energy();
+void dt_chain_solve_active_set();
 void dt_chain_solve_wrap_tangents();
 void dt_chain_eval_wrap_plane_height();
 void dt_chain_pick_initial_wrap_dir();
 void dt_chain_closest_point_to_contact();
 void dt_chain_build_and_solve_gate();
+void dt_chain_solve_velocity_constraint();
 void dt_chain_node_sort_hook();
 
 } // extern "C"
@@ -137,6 +140,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_stock_build_base = api->resolve_rva(0x132C320u);
     dt_ptr_dt_stock_closest_point = api->resolve_rva(0x130CCC0u);
     dt_ptr_dt_stock_build_and_solve = api->resolve_rva(0x130DFB0u);
+    dt_ptr_dt_stock_solve_velocity_constraint = api->resolve_rva(0x1312330u);
     dt_ptr_stock_node_sort_continue = api->resolve_rva(0x13187F1u);
 
 #define CHECK_OK(expr, label) do { \
@@ -176,7 +180,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         CHECK_OK(api->patch_bytes(0x130211Fu, e2_exp, e2_new, sizeof(e2_exp)), "scratch_2");
     }
 
-    // 2. All 20 call/tail-jump solver, wrap geometry, contact & adaptive-gate hooks.
+    // 2. All 22 call/tail-jump solver, wrap geometry, contact & multi-chain pipeline hooks.
     CHECK_OK(api->hook_call(0x1311A2Au, 0x132C320u, reinterpret_cast<void*>(&dt_chain_build_base), &dt_ptr_dt_stock_build_base), "build_base");
     CHECK_OK(api->hook_call(0x1331E79u, 0x132F740u, reinterpret_cast<void*>(&dt_chain_factor_active), nullptr), "factor_active");
     CHECK_OK(api->hook_call(0x133500Bu, 0x1331DA0u, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_0");
@@ -189,6 +193,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(0x1335145u, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_1");
     CHECK_OK(api->hook_call(0x13355CBu, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_2");
     CHECK_OK(api->hook_call(0x1335EBFu, 0x1333E30u, reinterpret_cast<void*>(&dt_chain_eval_energy), nullptr), "energy_3");
+    CHECK_OK(api->hook_call(0x130E284u, 0x1334C60u, reinterpret_cast<void*>(&dt_chain_solve_active_set), nullptr), "solve_active_set");
     CHECK_OK(api->hook_call(0x130F390u, 0x1339650u, reinterpret_cast<void*>(&dt_chain_solve_wrap_tangents), nullptr), "wrap_tangents");
     CHECK_OK(api->hook_call(0x131AE31u, 0x1339550u, reinterpret_cast<void*>(&dt_chain_eval_wrap_plane_height), nullptr), "wrap_height");
     CHECK_OK(api->hook_call(0x1310ABEu, 0x1338F00u, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_0");
@@ -197,6 +202,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(0x1311B5Du, 0x130CCC0u, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), nullptr), "contact_1");
     CHECK_OK(api->hook_call(0x1312735u, 0x130DFB0u, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), &dt_ptr_dt_stock_build_and_solve), "gate_0");
     CHECK_OK(api->hook_call(0x1326323u, 0x130DFB0u, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), nullptr), "gate_1");
+    CHECK_OK(api->hook_call(0x18A39A9u, 0x1312330u, reinterpret_cast<void*>(&dt_chain_solve_velocity_constraint), &dt_ptr_dt_stock_solve_velocity_constraint), "solve_vel_constraint");
 
     // 3. Inline zero-alloc NodeContact stable sort hook.
     {

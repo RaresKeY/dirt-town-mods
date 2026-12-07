@@ -15,7 +15,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 | **In-game Mod Control** | [mods/ingame-control/](mods/ingame-control/) | Optional standalone plugin. The title-screen **MODS** button and **F6** open a list of installed mods with a checkbox for each. Apply changes before restarting Dirt Town. |
 | **Dirt Town Outline Toggle** | [mods/outlines/](mods/outlines/) | Standalone plugin (`outlines.dll`, ~8 KiB) adding a live **Settings → Graphics → Outlines** (`On`/`Off`) toggle persisted to `settings.outlines.toml` while preserving hover rings & 3D aim dot. |
 | **Dirt Town Resolution Picker** | [mods/resolution-picker/](mods/resolution-picker/) | Standalone plugin (`resolution_picker.dll`, ~12 KiB) adding a **Settings → Graphics → Resolution** dropdown supporting fullscreen display modes (`settings.fullscreen.dat`) and centered windowed presets. |
-| **Dirt Town Tow-Chain Optimization** | [mods/tow-optimization/](mods/tow-optimization/) | Standalone AVX2+FMA physics optimization plugin (`tow_optimization.dll`, ~89 KiB): prefix-chunked Schur + 4×3 SYRK linear solver, analytic/Kelley/gift-wrap tangent solver, Voronoi+GJK contact cache, zero-alloc sort, adaptive gate, and scratch reuse (auto-skips safely on pre-AVX2 CPUs). |
+| **Dirt Town Tow-Chain Optimization** | [mods/tow-optimization/](mods/tow-optimization/) | Standalone AVX2+FMA physics optimization plugin (`tow_optimization.dll`, ~134 KiB): native `BuildBase`/`SolveActiveSet` + prefix-chunked Schur/SYRK solver, O(1) triangle + cached wrap solver, analytic vehicle contacts + GJK cache, zero-alloc sort, adaptive build gate, and 40-step vehicle velocity early-skip (auto-skips safely on pre-AVX2 CPUs). |
 
 ## Quick Install (Players)
 

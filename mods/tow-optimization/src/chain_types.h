@@ -54,6 +54,17 @@ struct Breakpoint {
 };
 static_assert(sizeof(Breakpoint) == 16);
 
+// Exact 12-byte return struct of StructuredSystem::SolveActiveSet (0x141334c60),
+// returned via hidden sret pointer in RCX (MinGW Win64 ABI) and returned in RAX.
+struct ActiveSetResult {
+    int32_t linear_solves;
+    int32_t refactor_count;
+    uint8_t converged;
+    uint8_t failed;
+    uint8_t pad[2];
+};
+static_assert(sizeof(ActiveSetResult) == 12);
+
 // Exact layout of ProblemDesc (0x100 bytes) at StructuredSystem+0x000 and ChainLine+0xa88.
 struct ProblemDesc {
     int32_t num_nodes;                 // +0x00
@@ -182,14 +193,6 @@ static_assert(offsetof(WrapShapeProxy, hull_verts) == 0x60);
 static_assert(offsetof(WrapShapeProxy, meta) == 0x68);
 
 // Exact layout of WrapResult (0xe0 bytes = 7 x 32B) written by SolveWrapTangents (0x141339650).
-// Verified directly from 0x141339650 lines 999-1244 and 0x14130dfb0 lines 954-1010:
-//   [0] (+0x00): entry tangent unit dir t0 (from P0 toward apex)
-//   [1] (+0x20): exit tangent unit dir t1 (from P1 toward apex)
-//   [2] (+0x40): apex point (intersection of entry/exit tangent lines, relative to midpoint)
-//   [3] (+0x60): entry touch point on obstacle (relative to midpoint)
-//   [4] (+0x80): exit touch point on obstacle (relative to midpoint)
-//   [5] (+0xa0): { double L0; double L1; double extra_path_len; double apex_height; }
-//   [6] (+0xc0): { double touch_len0; double touch_len1; double pad0; double pad1; }
 struct WrapResult {
     DVec3 t0;                   // +0x00
     DVec3 t1;                   // +0x20
@@ -213,7 +216,7 @@ static_assert(offsetof(WrapResult, apex_height) == 0xb8);
 static_assert(offsetof(WrapResult, touch_len0) == 0xc0);
 static_assert(offsetof(WrapResult, touch_len1) == 0xc8);
 
-// Exact stride and sort key offset of NodeContact (0x1e0 bytes, 32-byte aligned).
+// Exact stride and sort key offset of NodeContact (0x1e0 bytes).
 struct NodeContactRaw {
     int32_t node_idx;      // +0x00
     int32_t pad0;          // +0x04
@@ -230,7 +233,9 @@ inline constexpr int32_t kMaxCachedDof = 60;  // up to B = 10 coupled dynamic bo
 inline constexpr int32_t kUpperTriDoubles = (kMaxCachedDof * (kMaxCachedDof + 1)) / 2;  // 1830
 inline constexpr int32_t kSchurSlots = 8;
 inline constexpr int32_t kContactCacheSlots = 4;
-inline constexpr int32_t kContactCacheEntries = 64;
+inline constexpr int32_t kContactCacheEntries = 256;  // 1,024 entries (spatially hashed!)
+inline constexpr int32_t kWrapCacheSlots = 4;
+inline constexpr int32_t kWrapCacheEntries = 64;      // 256 entries
 
 struct alignas(64) SchurCacheSlot {
     uintptr_t owner;       // atomic: StructuredSystem*
@@ -261,6 +266,32 @@ struct alignas(64) ContactCacheBank {
     ContactCacheEntry entries[kContactCacheEntries];
 };
 
+// Exact wrap cache entry: stores full 3-vertex triangle coords (when mode == 1),
+// hull pointer+count+hash+convex_r (when mode == 2), or analytic cylinder params (mode == 3)
+// so cache hits are strictly collision-free.
+struct alignas(64) WrapCacheEntry {
+    uintptr_t key_ptr;
+    uint64_t geom_hash;
+    double offset[3];
+    double seg_dir[3];
+    double wrap_dir[3];
+    double seg_len;
+    double margin;
+    double extra_params[9];     // mode 1: 3 tri verts (9 doubles); mode 2: convex_r; mode 3: axis[3]+p40..p60
+    WrapResult result;
+    uint32_t valid;
+    uint32_t count;
+    uint8_t mode;          // 1 = tri3, 2 = hull, 3 = analytic cyl/tapered
+    uint8_t ret;
+    uint8_t pad[6];
+};
+
+struct alignas(64) WrapCacheBank {
+    uint32_t lock;
+    uint32_t pad[15];
+    WrapCacheEntry entries[kWrapCacheEntries];
+};
+
 struct alignas(64) ChainRuntimeState {
     uint64_t factor_calls;
     uint64_t schur_chunks_reused;
@@ -275,11 +306,22 @@ struct alignas(64) ChainRuntimeState {
     uint64_t contact_gjk_cache_misses;
     uint64_t node_sort_calls;
     uint64_t build_gated_solve_only;
-    uint64_t reserved[3];
+    uint64_t build_base_calls;
+    uint64_t active_set_calls;
+    uint64_t active_set_iters;
+    uint64_t line_search_calls;
+    uint64_t line_search_pass2_skipped;
+    uint64_t tri_wrap_fast_calls;
+    uint64_t wrap_cache_hits;
+    uint64_t wrap_cache_misses;
+    uint64_t analytic_cp_calls;
+    uint64_t vel_step_skips;
+    uint64_t reserved;
     SchurCacheSlot schur_slots[kSchurSlots];
     ContactCacheBank contact_banks[kContactCacheSlots];
+    WrapCacheBank wrap_banks[kWrapCacheSlots];
 };
-static_assert(sizeof(ChainRuntimeState) == 970624);
+static_assert(sizeof(ChainRuntimeState) == 1183936);
 
 // External runtime state & game allocator/helper symbols (bound by linker in freestanding build,
 // or defined directly in host test harness).
@@ -293,6 +335,7 @@ DT_MS_ABI uint8_t dt_stock_closest_point(const void* shape, const RawVec<DVec3>*
                                               const Vec4f* rot, const Vec4f* scale,
                                               const DVec3* query_rel, DVec3* out_closest);
 DT_MS_ABI uint8_t dt_stock_build_and_solve(void* tow, void* line);
+DT_MS_ABI uint8_t dt_stock_solve_velocity_constraint(void* tow, void* line);
 }
 
 inline void copy_bytes(void* dst, const void* src, size_t n) noexcept {
@@ -301,6 +344,13 @@ inline void copy_bytes(void* dst, const void* src, size_t n) noexcept {
     for (size_t i = 0; i < n; ++i) {
         d[i] = s[i];
     }
+}
+
+template <typename T>
+inline void swap_raw_vec(RawVec<T>& a, RawVec<T>& b) noexcept {
+    const RawVec<T> tmp = a;
+    a = b;
+    b = tmp;
 }
 
 template <typename T>
@@ -316,6 +366,23 @@ inline void vec_resize_uninit(RawVec<T>& v, size_t count) noexcept {
     for (size_t i = 0; i < cur_sz; ++i) {
         mem[i] = v.begin[i];
     }
+    if (v.begin != nullptr) {
+        dt_chain_free(v.begin, cur_cap * sizeof(T));
+    }
+    v.begin = mem;
+    v.end = mem + count;
+    v.cap = mem + count;
+}
+
+template <typename T>
+inline void vec_reserve_uninit(RawVec<T>& v, size_t count) noexcept {
+    const size_t cur_cap = v.capacity();
+    if (count <= cur_cap) {
+        v.end = v.begin + count;
+        return;
+    }
+    const size_t new_bytes = count * sizeof(T);
+    auto* mem = static_cast<T*>(dt_chain_alloc(new_bytes));
     if (v.begin != nullptr) {
         dt_chain_free(v.begin, cur_cap * sizeof(T));
     }

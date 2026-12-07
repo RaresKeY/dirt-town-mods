@@ -136,6 +136,282 @@ inline double len3(const DVec3& a) noexcept {
     return sqrt_d(dot3(a, a));
 }
 
+// Compact 3-vertex triangle cross-section cache (160 B instead of 12 KB HullPlaneCache!).
+// Live profiling proved 96.0% of all SolveWrapTangents calls are 3-vertex terrain triangles.
+struct Tri3PlaneCache {
+    double R;
+    double z_min;
+    double z_max;
+    DVec3 e1;
+    DVec3 e2;
+    DVec3 n;
+    DVec3 v[3];     // offset-shifted 3D vertices
+    double a[3];    // v[k] . e1
+    double b[3];    // v[k] . e2
+    double z[3];    // v[k] . n
+};
+
+inline void init_tri3_plane_cache(Tri3PlaneCache& tc,
+                                  const WrapShapeProxy* proxy,
+                                  const DVec3& e1,
+                                  const DVec3& e2,
+                                  const DVec3& n,
+                                  double margin) noexcept {
+    tc.R = margin + (proxy->meta != nullptr ? proxy->meta->p48 : 0.0);
+    tc.e1 = e1;
+    tc.e2 = e2;
+    tc.n = n;
+    const DVec3* src = proxy->hull_verts->begin;
+    const double ox = proxy->offset.v[0], oy = proxy->offset.v[1], oz = proxy->offset.v[2];
+    double zmin = kPosInf, zmax = kNegInf;
+    for (int k = 0; k < 3; ++k) {
+        const double vx = src[k].v[0] + ox;
+        const double vy = src[k].v[1] + oy;
+        const double vz = src[k].v[2] + oz;
+        tc.v[k].v[0] = vx;
+        tc.v[k].v[1] = vy;
+        tc.v[k].v[2] = vz;
+        tc.v[k].v[3] = 0.0;
+        tc.a[k] = vx * e1.v[0] + vy * e1.v[1] + vz * e1.v[2];
+        tc.b[k] = vx * e2.v[0] + vy * e2.v[1] + vz * e2.v[2];
+        const double zk = vx * n.v[0] + vy * n.v[1] + vz * n.v[2];
+        tc.z[k] = zk;
+        if (zk < zmin) zmin = zk;
+        if (zk > zmax) zmax = zk;
+    }
+    tc.z_min = zmin;
+    tc.z_max = zmax;
+}
+
+// Closed-form O(1) exact dual support for 3-vertex triangles (zero iterations, exact to 1e-15!).
+// Global minimum of f(lam) = max_{k=0,1,2}(x_k + lam*z_k) + R*sqrt(1 + lam^2) MUST occur at one of
+// at most 3 smooth roots lam_k = -z_k/sqrt(R^2 - z_k^2) or 3 pairwise kinks lam_ij = (x_i - x_j)/(z_j - z_i).
+inline double eval_tri3_support_exact(const Tri3PlaneCache& tc,
+                                      double u_e1,
+                                      double u_e2,
+                                      const DVec3& u,
+                                      DVec3* out_pt) noexcept {
+    if (out_pt != nullptr) {
+        out_pt->v[0] = out_pt->v[1] = out_pt->v[2] = out_pt->v[3] = 0.0;
+    }
+    const double R = tc.R;
+    if (R <= tc.z_min || tc.z_max <= -R) {
+        return kNegInf;
+    }
+
+    const double x0 = u_e1 * tc.a[0] + u_e2 * tc.b[0];
+    const double x1 = u_e1 * tc.a[1] + u_e2 * tc.b[1];
+    const double x2 = u_e1 * tc.a[2] + u_e2 * tc.b[2];
+    const double z0 = tc.z[0], z1 = tc.z[1], z2 = tc.z[2];
+    const double R2 = R * R;
+
+    double best_f = kPosInf;
+    double best_lam = 0.0;
+    int best_mode = 0;  // 0 = smooth vertex, 1 = kink (i, j)
+    int best_i = 0;
+    int best_j = 0;
+
+    auto test_cand = [&](double lam, int mode, int ci, int cj) noexcept {
+        const double v0 = x0 + lam * z0;
+        const double v1 = x1 + lam * z1;
+        const double v2 = x2 + lam * z2;
+        double vmax = v0;
+        int imax = 0;
+        if (v1 > vmax || (v1 == vmax && z1 > z0)) { vmax = v1; imax = 1; }
+        const double z_cur = (imax == 0) ? z0 : z1;
+        if (v2 > vmax || (v2 == vmax && z2 > z_cur)) { vmax = v2; imax = 2; }
+        const double f = vmax + R * sqrt_d(lam * lam + 1.0);
+        if (f < best_f) {
+            best_f = f;
+            best_lam = lam;
+            best_mode = mode;
+            best_i = (mode == 0) ? imax : ci;
+            best_j = cj;
+        }
+    };
+
+    // Up to 3 smooth stationary candidates.
+    if (fabs_d(z0) < R) test_cand(-z0 / sqrt_d(R2 - z0 * z0), 0, 0, 0);
+    if (fabs_d(z1) < R) test_cand(-z1 / sqrt_d(R2 - z1 * z1), 0, 1, 1);
+    if (fabs_d(z2) < R) test_cand(-z2 / sqrt_d(R2 - z2 * z2), 0, 2, 2);
+
+    // Up to 3 pairwise kink candidates.
+    if (fabs_d(z1 - z0) > 1.0e-15) test_cand((x0 - x1) / (z1 - z0), 1, 0, 1);
+    if (fabs_d(z2 - z0) > 1.0e-15) test_cand((x0 - x2) / (z2 - z0), 1, 0, 2);
+    if (fabs_d(z2 - z1) > 1.0e-15) test_cand((x1 - x2) / (z2 - z1), 1, 1, 2);
+
+    if (!(best_f < kPosInf)) {
+        return kNegInf;
+    }
+
+    if (out_pt != nullptr) {
+        const DVec3 v = cross3(tc.n, u);
+        double qx = 0.0, qy = 0.0, qz = 0.0;
+        bool blended = false;
+        if (best_mode == 1) {
+            int iL = best_i, iR = best_j;
+            if (tc.z[iL] > tc.z[iR]) {
+                const int tmp = iL; iL = iR; iR = tmp;
+            }
+            const double dz = tc.z[iR] - tc.z[iL];
+            if (dz > 1.0e-15) {
+                const double s = (R * best_lam) / sqrt_d(best_lam * best_lam + 1.0);
+                const double gL = tc.z[iL] + s;
+                const double gR = tc.z[iR] + s;
+                if (gL <= 1.0e-12 && gR >= -1.0e-12) {
+                    const double t = clamp_d(-gL / dz, 0.0, 1.0);
+                    qx = tc.v[iL].v[0] + t * (tc.v[iR].v[0] - tc.v[iL].v[0]);
+                    qy = tc.v[iL].v[1] + t * (tc.v[iR].v[1] - tc.v[iL].v[1]);
+                    qz = tc.v[iL].v[2] + t * (tc.v[iR].v[2] - tc.v[iL].v[2]);
+                    blended = true;
+                }
+            }
+        }
+        if (!blended) {
+            const double v0 = x0 + best_lam * z0;
+            const double v1 = x1 + best_lam * z1;
+            const double v2 = x2 + best_lam * z2;
+            int imax = 0;
+            double vmax = v0;
+            if (v1 > vmax) { vmax = v1; imax = 1; }
+            if (v2 > vmax) { imax = 2; }
+            qx = tc.v[imax].v[0];
+            qy = tc.v[imax].v[1];
+            qz = tc.v[imax].v[2];
+        }
+        const double qv = qx * v.v[0] + qy * v.v[1] + qz * v.v[2];
+        out_pt->v[0] = qv * v.v[0] + best_f * u.v[0];
+        out_pt->v[1] = qv * v.v[1] + best_f * u.v[1];
+        out_pt->v[2] = qv * v.v[2] + best_f * u.v[2];
+        out_pt->v[3] = 0.0;
+    }
+    return best_f;
+}
+
+// Fast tangent solver specialized for Tri3PlaneCache (avoids 12 KB HullPlaneCache & iterative dual solves).
+inline double solve_one_tangent_side_tri3(const Tri3PlaneCache& tc,
+                                          double half_L,
+                                          double sign_e1,
+                                          double h0,
+                                          const DVec3& p0) noexcept {
+    auto eval_F = [&](double theta, DVec3* pt_out) noexcept -> double {
+        double s = 0.0, c = 0.0;
+        sincos_d(theta, s, c);
+        const double ue1 = sign_e1 * s;
+        const double ue2 = c;
+        const DVec3 u = lincomb3(ue1, tc.e1, ue2, tc.e2);
+        const double h = eval_tri3_support_exact(tc, ue1, ue2, u, pt_out);
+        return h - half_L * s;
+    };
+
+    double px = sign_e1 * dot3(p0, tc.e1);
+    double py = dot3(p0, tc.e2);
+    double theta = 0.0;
+    bool march_ok = false;
+
+    for (int it = 0; it < 14; ++it) {
+        const double dx = half_L - px;
+        const double dy = py;
+        if (dy <= 0.0 && dx <= 0.0) break;
+        const double next_theta = atan2_d(dy, dx);
+        if (!(next_theta > 0.0 && next_theta < kPi)) break;
+        if (next_theta < theta - 1e-6) break;
+        theta = next_theta;
+        DVec3 q;
+        const double f_val = eval_F(theta, &q);
+        if (f_val <= 1e-9 * (1.0 + half_L)) {
+            if (f_val < -1e-9) {
+                double lo = (it == 0) ? 0.0 : (theta - 0.05);
+                if (lo < 0.0) lo = 0.0;
+                double hi = theta;
+                if (eval_F(lo, nullptr) <= 0.0) lo = 0.0;
+                for (int b = 0; b < 24; ++b) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (eval_F(mid, nullptr) <= 0.0) hi = mid; else lo = mid;
+                    if (hi - lo <= 1e-11) break;
+                }
+                return hi;
+            }
+            march_ok = true;
+            break;
+        }
+        const double qx = sign_e1 * dot3(q, tc.e1);
+        const double qy = dot3(q, tc.e2);
+        if (qy <= 0.0 && qx >= half_L) break;
+        px = qx;
+        py = qy;
+    }
+    if (march_ok) {
+        return theta;
+    }
+
+    constexpr int kCoarse = 16;
+    const double dth = kPi / static_cast<double>(kCoarse);
+    double prev_th = 0.0, best_th = 0.0, best_f = h0;
+    bool crossed = false;
+    double lo = 0.0, hi = kPi;
+    for (int i = 1; i < kCoarse; ++i) {
+        const double th = static_cast<double>(i) * dth;
+        const double fv = eval_F(th, nullptr);
+        if (fv <= 0.0) { lo = prev_th; hi = th; crossed = true; break; }
+        if (fv < best_f) { best_f = fv; best_th = th; }
+        prev_th = th;
+    }
+    if (crossed) {
+        for (int b = 0; b < 32; ++b) {
+            const double mid = 0.5 * (lo + hi);
+            if (eval_F(mid, nullptr) <= 0.0) hi = mid; else lo = mid;
+            if (hi - lo <= 1e-11) break;
+        }
+        return hi;
+    }
+    double a = best_th - dth, b = best_th + dth;
+    if (a < 0.0) a = 0.0;
+    if (b > kPi) b = kPi;
+    constexpr double kPhi = 0.6180339887498949;
+    double x1 = b - kPhi * (b - a), x2 = a + kPhi * (b - a);
+    double f1 = eval_F(x1, nullptr), f2 = eval_F(x2, nullptr);
+    for (int it = 0; it < 26; ++it) {
+        if (f2 <= f1) {
+            a = x1; x1 = x2; f1 = f2; x2 = a + kPhi * (b - a); f2 = eval_F(x2, nullptr);
+        } else {
+            b = x2; x2 = x1; f2 = f1; x1 = b - kPhi * (b - a); f1 = eval_F(x1, nullptr);
+        }
+    }
+    const double th_min = 0.5 * (a + b);
+    if (eval_F(th_min, nullptr) <= 0.0) {
+        lo = 0.0; hi = th_min;
+        for (int bi = 0; bi < 32; ++bi) {
+            const double mid = 0.5 * (lo + hi);
+            if (eval_F(mid, nullptr) <= 0.0) hi = mid; else lo = mid;
+            if (hi - lo <= 1e-11) break;
+        }
+        return hi;
+    }
+    return th_min;
+}
+
+inline uint64_t mix64(uint64_t x) noexcept {
+    x ^= (x >> 30);
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= (x >> 27);
+    x *= 0x94d049bb133111ebULL;
+    x ^= (x >> 31);
+    return x;
+}
+
+inline int64_t quant_mm2(double v) noexcept {
+    // 2 mm spatial quantization bucket for wrap cache hashing (exact match uses 1e-4 tolerance).
+    return static_cast<int64_t>(v * 500.0);
+}
+
+inline bool vec3_close(const double a[3], const double b[3], double tol2) noexcept {
+    const double d0 = a[0] - b[0];
+    const double d1 = a[1] - b[1];
+    const double d2 = a[2] - b[2];
+    return (d0 * d0 + d1 * d1 + d2 * d2) <= tol2;
+}
+
 // Stack SOA cache for convex hull vertices projected into the 2D wrap plane basis (e1, e2, n).
 // Avoids 3D vertex reads and 3D dot products inside all tangent & arc queries.
 inline constexpr int32_t kMaxFastHullVerts = 512;
@@ -1041,15 +1317,25 @@ DT_MS_ABI double dt_chain_eval_wrap_plane_height(const WrapShapeProxy* proxy,
     __atomic_fetch_add(&dt_chain_state.wrap_height_calls, 1u, __ATOMIC_RELAXED);
     const DVec3 n = *plane_normal;
     const DVec3 u = *dir;
-    double lam_hint = 0.0;
 
-    if (proxy->hull_verts != nullptr && proxy->hull_verts->size() > 0 &&
-        proxy->hull_verts->size() <= static_cast<size_t>(kMaxFastHullVerts)) {
-        HullPlaneCache hc;
-        const DVec3 e1 = cross3(n, u);  // unused for single u query (u_e1=0, u_e2=1)
-        init_hull_plane_cache(hc, proxy, e1, u, n, margin);
-        return eval_hull_support_fast(hc, 0.0, 1.0, u, out_pt, lam_hint);
+    if (proxy->hull_verts != nullptr) {
+        const size_t sz = proxy->hull_verts->size();
+        if (sz == 3) {
+            __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
+            Tri3PlaneCache tc;
+            const DVec3 e1 = cross3(n, u);
+            init_tri3_plane_cache(tc, proxy, e1, u, n, margin);
+            return eval_tri3_support_exact(tc, 0.0, 1.0, u, out_pt);
+        }
+        if (sz > 0 && sz <= static_cast<size_t>(kMaxFastHullVerts)) {
+            double lam_hint = 0.0;
+            HullPlaneCache hc;
+            const DVec3 e1 = cross3(n, u);
+            init_hull_plane_cache(hc, proxy, e1, u, n, margin);
+            return eval_hull_support_fast(hc, 0.0, 1.0, u, out_pt, lam_hint);
+        }
     }
+    double lam_hint = 0.0;
     if (proxy->hull_verts == nullptr && proxy->meta != nullptr &&
         (proxy->meta->kind == 2 || proxy->meta->kind == 3)) {
         return eval_analytic_cylinder_support(proxy, n, u, margin, out_pt, lam_hint);
@@ -1096,6 +1382,57 @@ DT_MS_ABI DVec3* dt_chain_pick_initial_wrap_dir(DVec3* out_dir,
         b1.v[3] = 0.0;
     }
     const DVec3 b2 = cross3(axis, b1);
+
+    // Closed-form O(1) exact path for 3-vertex triangles (zero sincos, zero sweep, exact to 1e-15!).
+    // For a 2D triangle, min_{u in S^1} max_k (p_k . u) MUST occur at one of the 6 edge normals
+    // +-perp(p_j - p_i) or 3 negated vertex rays -p_k / ||p_k||.
+    if (proxy->hull_verts != nullptr && proxy->hull_verts->size() == 3) {
+        __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
+        const DVec3* verts = proxy->hull_verts->begin;
+        const double ox = proxy->offset.v[0], oy = proxy->offset.v[1], oz = proxy->offset.v[2];
+        double u1[3], u2[3];
+        for (int k = 0; k < 3; ++k) {
+            const double vx = verts[k].v[0] + ox;
+            const double vy = verts[k].v[1] + oy;
+            const double vz = verts[k].v[2] + oz;
+            u1[k] = vx * b1.v[0] + vy * b1.v[1] + vz * b1.v[2];
+            u2[k] = vx * b2.v[0] + vy * b2.v[1] + vz * b2.v[2];
+        }
+        double best_val = kPosInf;
+        double best_c = 1.0, best_s = 0.0;
+        auto try_dir = [&](double dx, double dy) noexcept {
+            const double l2 = dx * dx + dy * dy;
+            if (l2 <= 1.0e-30) return;
+            const double inv = 1.0 / sqrt_d(l2);
+            const double cs = dx * inv;
+            const double sn = dy * inv;
+            const double d0 = cs * u1[0] + sn * u2[0];
+            const double d1 = cs * u1[1] + sn * u2[1];
+            const double d2 = cs * u1[2] + sn * u2[2];
+            double mx = (d0 >= d1) ? d0 : d1;
+            if (d2 > mx) mx = d2;
+            if (mx < best_val) {
+                best_val = mx;
+                best_c = cs;
+                best_s = sn;
+            }
+        };
+        // 6 edge perpendiculars:
+        const int ei[3] = { 0, 1, 2 };
+        const int ej[3] = { 1, 2, 0 };
+        for (int e = 0; e < 3; ++e) {
+            const double ex = u1[ej[e]] - u1[ei[e]];
+            const double ey = u2[ej[e]] - u2[ei[e]];
+            try_dir(-ey, ex);
+            try_dir(ey, -ex);
+        }
+        // 3 negated vertex directions:
+        for (int k = 0; k < 3; ++k) {
+            try_dir(-u1[k], -u2[k]);
+        }
+        *out_dir = lincomb3(best_c, b1, best_s, b2);
+        return out_dir;
+    }
 
     // Fast path for convex hulls: pre-project vertices onto (b1, b2) ONCE and sweep in 2D!
     // Eliminates ALL 64 calls to GetSupport and ALL 64 calls to sincos!
@@ -1242,6 +1579,9 @@ DT_MS_ABI DVec3* dt_chain_pick_initial_wrap_dir(DVec3* out_dir,
 }
 
 // Reworked replacement for SolveWrapTangents (0x141339650, single caller 0x14130f390 in BuildAndSolveLine).
+// Adds:
+//   1. Lock-free 4-bank x 64-entry collision-free WrapResult cache (skips repeat rebuilds < 1e-4 shift).
+//   2. Closed-form O(1) 3-vertex triangle wrap path (96% of live wraps, zero 12 KB HullPlaneCache!).
 DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
                                                     const DVec3* seg_dir,
                                                     const DVec3* wrap_dir,
@@ -1250,11 +1590,313 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
                                                     WrapResult* out) {
     __atomic_fetch_add(&dt_chain_state.wrap_tangent_calls, 1u, __ATOMIC_RELAXED);
 
+    // 0. Identify cacheable geometry mode & compute collision-free cache descriptor.
+    //    Key hash uses ONLY immutable obstacle geometry (tri verts / hull ptr / cylinder meta)
+    //    and probes a 2-way set inside wrap_banks so small rebuild shifts in offset/dir NEVER
+    //    suffer quantization-boundary misses and adjacent segments on the same triangle coexist!
+    uint8_t cache_mode = 0;
+    uintptr_t key_ptr = 0;
+    uint32_t vert_cnt = 0;
+    uint64_t ghash = 0;
+    double extra_params[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    if (proxy->hull_verts != nullptr) {
+        const size_t sz = proxy->hull_verts->size();
+        if (sz == 3) {
+            cache_mode = 1;
+            vert_cnt = 3;
+            const DVec3* v = proxy->hull_verts->begin;
+            for (int k = 0; k < 3; ++k) {
+                extra_params[k * 3 + 0] = v[k].v[0];
+                extra_params[k * 3 + 1] = v[k].v[1];
+                extra_params[k * 3 + 2] = v[k].v[2];
+                ghash ^= mix64(static_cast<uint64_t>(quant_mm2(v[k].v[0])) ^
+                               (static_cast<uint64_t>(quant_mm2(v[k].v[1])) << 21) ^
+                               (static_cast<uint64_t>(quant_mm2(v[k].v[2])) << 42) ^
+                               static_cast<uint64_t>(k * 0x9e3779b9ULL));
+            }
+            const double cr = (proxy->meta != nullptr) ? proxy->meta->p48 : 0.0;
+            ghash ^= mix64(static_cast<uint64_t>(quant_mm2(cr)));
+        } else if (sz > 0 && sz <= static_cast<size_t>(kMaxFastHullVerts)) {
+            cache_mode = 2;
+            key_ptr = reinterpret_cast<uintptr_t>(proxy->hull_verts->begin);
+            vert_cnt = static_cast<uint32_t>(sz);
+            extra_params[0] = (proxy->meta != nullptr) ? proxy->meta->p48 : 0.0;
+            const DVec3* v = proxy->hull_verts->begin;
+            const size_t idxs[3] = { 0, sz >> 1, sz - 1 };
+            for (int k = 0; k < 3; ++k) {
+                const DVec3& vk = v[idxs[k]];
+                ghash ^= mix64(static_cast<uint64_t>(quant_mm2(vk.v[0])) ^
+                               (static_cast<uint64_t>(quant_mm2(vk.v[1])) << 21) ^
+                               (static_cast<uint64_t>(quant_mm2(vk.v[2])) << 42));
+            }
+            ghash ^= mix64(key_ptr ^ (static_cast<uint64_t>(vert_cnt) << 32));
+        }
+    } else if (proxy->meta != nullptr && (proxy->meta->kind == 2 || proxy->meta->kind == 3)) {
+        cache_mode = 3;
+        vert_cnt = static_cast<uint32_t>(proxy->meta->kind);
+        extra_params[0] = proxy->meta->axis.v[0];
+        extra_params[1] = proxy->meta->axis.v[1];
+        extra_params[2] = proxy->meta->axis.v[2];
+        extra_params[3] = proxy->meta->p40;
+        extra_params[4] = proxy->meta->p48;
+        extra_params[5] = proxy->meta->p50;
+        extra_params[6] = proxy->meta->p58;
+        extra_params[7] = proxy->meta->p60;
+        ghash = mix64(static_cast<uint64_t>(vert_cnt) ^
+                      (static_cast<uint64_t>(quant_mm2(extra_params[3])) << 8) ^
+                      (static_cast<uint64_t>(quant_mm2(extra_params[4])) << 28));
+    }
+
+    WrapCacheBank* cache_bank = nullptr;
+    uint32_t cache_set_base = 0;
+    if (cache_mode != 0) {
+        const uint64_t h = mix64(ghash);
+        const uint32_t bank_idx = static_cast<uint32_t>((h >> 5) & (kWrapCacheSlots - 1));
+        cache_set_base = static_cast<uint32_t>((h & ((kWrapCacheEntries / 2) - 1)) * 2);
+        cache_bank = &dt_chain_state.wrap_banks[bank_idx];
+
+        if (__atomic_exchange_n(&cache_bank->lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            for (uint32_t way = 0; way < 2; ++way) {
+                const WrapCacheEntry& e = cache_bank->entries[cache_set_base + way];
+                if (e.valid != 0 && e.mode == cache_mode && e.count == vert_cnt &&
+                    e.key_ptr == key_ptr && e.geom_hash == ghash &&
+                    fabs_d(seg_len - e.seg_len) <= 1.0e-4 &&
+                    fabs_d(margin - e.margin) <= 1.0e-5 &&
+                    vec3_close(proxy->offset.v, e.offset, 1.0e-8) &&
+                    vec3_close(seg_dir->v, e.seg_dir, 1.0e-8) &&
+                    vec3_close(wrap_dir->v, e.wrap_dir, 1.0e-8)) {
+                    bool geom_match = true;
+                    if (cache_mode == 1) {
+                        for (int k = 0; k < 9; ++k) {
+                            if (fabs_d(extra_params[k] - e.extra_params[k]) > 1.0e-5) {
+                                geom_match = false;
+                                break;
+                            }
+                        }
+                    } else if (cache_mode == 2) {
+                        geom_match = (fabs_d(extra_params[0] - e.extra_params[0]) <= 1.0e-5);
+                    } else if (cache_mode == 3) {
+                        for (int k = 0; k < 8; ++k) {
+                            if (fabs_d(extra_params[k] - e.extra_params[k]) > 1.0e-5) {
+                                geom_match = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (geom_match) {
+                        const uint8_t ret = e.ret;
+                        if (ret != 0) {
+                            *out = e.result;
+                        }
+                        __atomic_store_n(&cache_bank->lock, 0u, __ATOMIC_RELEASE);
+                        __atomic_fetch_add(&dt_chain_state.wrap_cache_hits, 1u, __ATOMIC_RELAXED);
+                        return ret;
+                    }
+                }
+            }
+            __atomic_store_n(&cache_bank->lock, 0u, __ATOMIC_RELEASE);
+        }
+        __atomic_fetch_add(&dt_chain_state.wrap_cache_misses, 1u, __ATOMIC_RELAXED);
+    }
+
+    auto store_cache = [&](uint8_t ret) noexcept {
+        if (cache_bank == nullptr) return;
+        if (__atomic_exchange_n(&cache_bank->lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            // 2-way LRU-lite: prefer empty slot, else overwrite same-offset slot, else alternate way.
+            uint32_t target = cache_set_base;
+            const WrapCacheEntry& e0 = cache_bank->entries[cache_set_base + 0];
+            const WrapCacheEntry& e1 = cache_bank->entries[cache_set_base + 1];
+            if (e0.valid == 0) {
+                target = cache_set_base + 0;
+            } else if (e1.valid == 0) {
+                target = cache_set_base + 1;
+            } else if (e0.geom_hash == ghash && vec3_close(proxy->offset.v, e0.offset, 1.0e-4)) {
+                target = cache_set_base + 0;
+            } else if (e1.geom_hash == ghash && vec3_close(proxy->offset.v, e1.offset, 1.0e-4)) {
+                target = cache_set_base + 1;
+            } else {
+                const uint32_t victim = (cache_bank->pad[0]++) & 1u;
+                target = cache_set_base + victim;
+            }
+            WrapCacheEntry& e = cache_bank->entries[target];
+            e.key_ptr = key_ptr;
+            e.geom_hash = ghash;
+            e.offset[0] = proxy->offset.v[0];
+            e.offset[1] = proxy->offset.v[1];
+            e.offset[2] = proxy->offset.v[2];
+            e.seg_dir[0] = seg_dir->v[0];
+            e.seg_dir[1] = seg_dir->v[1];
+            e.seg_dir[2] = seg_dir->v[2];
+            e.wrap_dir[0] = wrap_dir->v[0];
+            e.wrap_dir[1] = wrap_dir->v[1];
+            e.wrap_dir[2] = wrap_dir->v[2];
+            e.seg_len = seg_len;
+            e.margin = margin;
+            for (int k = 0; k < 9; ++k) e.extra_params[k] = extra_params[k];
+            if (ret != 0) {
+                e.result = *out;
+            }
+            e.count = vert_cnt;
+            e.mode = cache_mode;
+            e.ret = ret;
+            e.valid = 1u;
+            __atomic_store_n(&cache_bank->lock, 0u, __ATOMIC_RELEASE);
+        }
+    };
+
     const DVec3 e1 = *seg_dir;
     const DVec3 e2 = *wrap_dir;
     const DVec3 n = cross3(e1, e2);
     const double half_L = 0.5 * seg_len;
 
+    // 1. Ultra-fast closed-form O(1) path for 3-vertex triangles (skips 12 KB HullPlaneCache!).
+    if (cache_mode == 1) {
+        __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
+        Tri3PlaneCache tc;
+        init_tri3_plane_cache(tc, proxy, e1, e2, n, margin);
+
+        DVec3 p0;
+        const double h0 = eval_tri3_support_exact(tc, 0.0, 1.0, e2, &p0);
+        if (!(h0 > 0.0)) {
+            store_cache(0);
+            return 0;
+        }
+
+        const double th0 = solve_one_tangent_side_tri3(tc, half_L, -1.0, h0, p0);
+        const double th1 = solve_one_tangent_side_tri3(tc, half_L, +1.0, h0, p0);
+        const double total_angle = th0 + th1;
+        if (total_angle < 1.0e-4) {
+            store_cache(0);
+            return 0;
+        }
+
+        const DVec3 P0 = lincomb3(-half_L, e1, 0.0, e2);
+        const DVec3 P1 = lincomb3(+half_L, e1, 0.0, e2);
+
+        if (total_angle > (kPi - 1.0e-3)) {
+            if (fabs_d(dot3(e1, p0)) > half_L) {
+                store_cache(0);
+                return 0;
+            }
+            const DVec3 apex = lincomb3(h0, e2, 0.0, e1);
+            const DVec3 d0 = sub3(apex, P0);
+            const DVec3 d1 = sub3(apex, P1);
+            const double l0 = len3(d0);
+            const double l1 = len3(d1);
+            const double inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+            const double inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+            out->t0 = lincomb3(inv0, d0, 0.0, e1);
+            out->t1 = lincomb3(inv1, d1, 0.0, e1);
+            out->apex = apex;
+            out->touch0 = apex;
+            out->touch1 = apex;
+            out->L0 = l0;
+            out->L1 = l1;
+            out->extra_path_len = 0.0;
+            out->apex_height = h0;
+            out->touch_len0 = l0;
+            out->touch_len1 = l1;
+            store_cache(1);
+            return 1;
+        }
+
+        double s0 = 0.0, c0 = 0.0, s1 = 0.0, c1 = 0.0;
+        sincos_d(th0, s0, c0);
+        sincos_d(th1, s1, c1);
+        const DVec3 t0 = lincomb3(c0, e1, s0, e2);
+        const DVec3 t1 = lincomb3(-c1, e1, s1, e2);
+        const double sin_tot = sin_d(total_angle);
+        if (fabs_d(sin_tot) < 1e-12) {
+            store_cache(0);
+            return 0;
+        }
+        const double L0 = (seg_len * s1) / sin_tot;
+        const double L1 = (seg_len * s0) / sin_tot;
+        const DVec3 apex = lincomb3(1.0, P0, L0, t0);
+        out->t0 = t0;
+        out->t1 = t1;
+        out->apex = apex;
+        out->L0 = L0;
+        out->L1 = L1;
+        out->apex_height = s0 * L0;
+        if (fabs_d(dot3(apex, e1)) >= half_L) {
+            store_cache(0);
+            return 0;
+        }
+
+        const double eps = (total_angle * 0.25 < 1.0e-3) ? (total_angle * 0.25) : 1.0e-3;
+        const double a_start = -th0 + eps;
+        const double a_end = th1 - eps;
+        auto sample_tri_arc = [&](double ang) noexcept -> DVec3 {
+            double sa = 0.0, ca = 0.0;
+            sincos_d(ang, sa, ca);
+            const DVec3 u = lincomb3(sa, e1, ca, e2);
+            DVec3 pt;
+            eval_tri3_support_exact(tc, sa, ca, u, &pt);
+            return pt;
+        };
+
+        const double max_x = half_L + margin;
+        const DVec3 pt_start = sample_tri_arc(a_start);
+        if (fabs_d(dot3(pt_start, e1)) > max_x) {
+            store_cache(0);
+            return 0;
+        }
+        const DVec3 pt_end = sample_tri_arc(a_end);
+        if (fabs_d(dot3(pt_end, e1)) > max_x) {
+            store_cache(0);
+            return 0;
+        }
+
+        const double touch_len0 = clamp_d(dot3(sub3(pt_start, P0), t0), 0.0, L0);
+        const double touch_len1 = clamp_d(dot3(sub3(pt_end, P1), t1), 0.0, L1);
+        const DVec3 touch0 = lincomb3(1.0, P0, touch_len0, t0);
+        const DVec3 touch1 = lincomb3(1.0, P1, touch_len1, t1);
+
+        const double a_mid = 0.5 * (a_start + a_end);
+        const double a_q1 = 0.5 * (a_start + a_mid);
+        const double a_q3 = 0.5 * (a_mid + a_end);
+        const DVec3 pt_q1 = sample_tri_arc(a_q1);
+        const DVec3 pt_mid = sample_tri_arc(a_mid);
+        const DVec3 pt_q3 = sample_tri_arc(a_q3);
+
+        double arc_len = 0.0;
+        const double seg_a[5] = { a_start, a_q1, a_mid, a_q3, a_end };
+        const DVec3 seg_p[5] = { pt_start, pt_q1, pt_mid, pt_q3, pt_end };
+        for (int s = 0; s < 4; ++s) {
+            const double chord = len3(sub3(seg_p[s + 1], seg_p[s]));
+            const double span = seg_a[s + 1] - seg_a[s];
+            if (span > 0.25 && chord > 1.0e-3) {
+                const DVec3 pm = sample_tri_arc(0.5 * (seg_a[s] + seg_a[s + 1]));
+                const double c1 = len3(sub3(pm, seg_p[s]));
+                const double c2 = len3(sub3(seg_p[s + 1], pm));
+                if (c1 + c2 - chord > 2.0e-5) {
+                    const DVec3 pm1 = sample_tri_arc(0.75 * seg_a[s] + 0.25 * seg_a[s + 1]);
+                    const DVec3 pm2 = sample_tri_arc(0.25 * seg_a[s] + 0.75 * seg_a[s + 1]);
+                    arc_len += len3(sub3(pm1, seg_p[s])) + len3(sub3(pm, pm1)) +
+                               len3(sub3(pm2, pm)) + len3(sub3(seg_p[s + 1], pm2));
+                } else {
+                    arc_len += c1 + c2;
+                }
+            } else {
+                arc_len += chord;
+            }
+        }
+
+        const double path_len = touch_len0 + len3(sub3(pt_start, touch0)) +
+                                arc_len +
+                                len3(sub3(pt_end, touch1)) + touch_len1;
+        out->touch0 = touch0;
+        out->touch1 = touch1;
+        out->touch_len0 = touch_len0;
+        out->touch_len1 = touch_len1;
+        out->extra_path_len = clamp_d((L0 + L1) - path_len, 0.0, (L0 + L1) - seg_len);
+        store_cache(1);
+        return 1;
+    }
+
+    // 2. General convex hull / analytic cylinder / Kelley path.
     HullPlaneCache hc;
     init_hull_plane_cache(hc, proxy, e1, e2, n, margin);
 
@@ -1262,6 +1904,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
     DVec3 p0;
     const double h0 = eval_slice_support(proxy, hc, n, e2, 0.0, 1.0, margin, &p0, lam_hint);
     if (!(h0 > 0.0)) {
+        store_cache(0);
         return 0;
     }
 
@@ -1272,6 +1915,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
 
     const double total_angle = th0 + th1;
     if (total_angle < 1.0e-4) {
+        store_cache(0);
         return 0;
     }
 
@@ -1281,6 +1925,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
     // Exact match to stock 0x141339650 L994-1036: degenerate > pi - 1e-3 wrap collapses to peak point.
     if (total_angle > (kPi - 1.0e-3)) {
         if (fabs_d(dot3(e1, p0)) > half_L) {
+            store_cache(0);
             return 0;
         }
         const DVec3 apex = lincomb3(h0, e2, 0.0, e1);
@@ -1301,6 +1946,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
         out->apex_height = h0;
         out->touch_len0 = l0;
         out->touch_len1 = l1;
+        store_cache(1);
         return 1;
     }
 
@@ -1309,12 +1955,11 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
     sincos_d(th0, s0, c0);
     sincos_d(th1, s1, c1);
 
-    // Entry tangent t0 = cos(th0)*e1 + sin(th0)*e2, exit tangent t1 = -cos(th1)*e1 + sin(th1)*e2.
-    // Verified verbatim from 141339650.c lines 1050-1064.
     const DVec3 t0 = lincomb3(c0, e1, s0, e2);
     const DVec3 t1 = lincomb3(-c1, e1, s1, e2);
     const double sin_tot = sin_d(total_angle);
     if (fabs_d(sin_tot) < 1e-12) {
+        store_cache(0);
         return 0;
     }
     const double L0 = (seg_len * s1) / sin_tot;
@@ -1329,11 +1974,10 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
     out->apex_height = s0 * L0;
 
     if (fabs_d(dot3(apex, e1)) >= half_L) {
+        store_cache(0);
         return 0;
     }
 
-    // Compute exact arc length around the obstacle from angle -th0 to +th1!
-    // Evaluate boundary points at -th0 + eps and +th1 - eps (exact match to stock's endpoint guard).
     const double eps = (total_angle * 0.25 < 1.0e-3) ? (total_angle * 0.25) : 1.0e-3;
     const double a_start = -th0 + eps;
     const double a_end = th1 - eps;
@@ -1349,26 +1993,23 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
 
     double lam_arc = lamL;
     const DVec3 pt_start = sample_arc_pt(a_start, lam_arc);
-    // Verified at 0x141339ebe: vsubsd xmm4, xmm8 (margin), xmm15 (-half_L) => half_L + margin.
     const double max_x = half_L + margin;
     if (fabs_d(dot3(pt_start, e1)) > max_x) {
+        store_cache(0);
         return 0;
     }
     double lam_arc_end = lamR;
     const DVec3 pt_end = sample_arc_pt(a_end, lam_arc_end);
     if (fabs_d(dot3(pt_end, e1)) > max_x) {
+        store_cache(0);
         return 0;
     }
 
-    // Touch lengths projected along t0 and t1 (exact match to 141339650.c lines 1150-1205).
     const double touch_len0 = clamp_d(dot3(sub3(pt_start, P0), t0), 0.0, L0);
     const double touch_len1 = clamp_d(dot3(sub3(pt_end, P1), t1), 0.0, L1);
     const DVec3 touch0 = lincomb3(1.0, P0, touch_len0, t0);
     const DVec3 touch1 = lincomb3(1.0, P1, touch_len1, t1);
 
-    // Adaptive polyline arc length between a_start and a_end (5 initial samples, subdivides only on curvature!).
-    // For sharp boxes/hulls: 5 evals total (zero interior curvature -> instant exit!) instead of stock's 17!
-    // For smooth cylinders/capsules: refines to < 1e-5 m error in 5-9 evals!
     const double a_mid = 0.5 * (a_start + a_end);
     const double a_q1 = 0.5 * (a_start + a_mid);
     const double a_q3 = 0.5 * (a_mid + a_end);
@@ -1382,7 +2023,6 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
     const DVec3 seg_p[5] = { pt_start, pt_q1, pt_mid, pt_q3, pt_end };
     for (int s = 0; s < 4; ++s) {
         const double chord = len3(sub3(seg_p[s + 1], seg_p[s]));
-        // Only subdivide sub-arc if angle span > 0.25 rad and chord > 1 mm (curved smooth surface).
         const double span = seg_a[s + 1] - seg_a[s];
         if (span > 0.25 && chord > 1.0e-3) {
             double lh_sub = lh_mid;
@@ -1412,6 +2052,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
     out->touch_len0 = touch_len0;
     out->touch_len1 = touch_len1;
     out->extra_path_len = extra;
+    store_cache(1);
     return 1;
 }
 

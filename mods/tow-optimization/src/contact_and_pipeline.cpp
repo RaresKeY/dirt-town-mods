@@ -9,6 +9,181 @@ inline double dot3_arr(const double a[3], const double b[3]) noexcept {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+inline double sqrt_d(double x) noexcept {
+    return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+}
+
+inline double fabs_d(double x) noexcept {
+    return _mm_cvtsd_f64(_mm_andnot_pd(_mm_set_sd(-0.0), _mm_set_sd(x)));
+}
+
+inline double clamp_d(double v, double lo, double hi) noexcept {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+inline float read_f32(const void* base, size_t off) noexcept {
+    float v = 0.0f;
+    copy_bytes(&v, static_cast<const uint8_t*>(base) + off, 4);
+    return v;
+}
+
+// Hamilton quaternion rotation matching Jolt (0x14130cd8d..0x14130cde8 & 0x14130d009..0x14130d05a).
+inline void quat_rot(const double q[4], const double v[3], double out[3]) noexcept {
+    const double qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+    const double tx = 2.0 * (qy * v[2] - qz * v[1]);
+    const double ty = 2.0 * (qz * v[0] - qx * v[2]);
+    const double tz = 2.0 * (qx * v[1] - qy * v[0]);
+    out[0] = v[0] + qw * tx + (qy * tz - qz * ty);
+    out[1] = v[1] + qw * ty + (qz * tx - qx * tz);
+    out[2] = v[2] + qw * tz + (qx * ty - qy * tx);
+}
+
+// Analytic O(1) closest point for Jolt primitive ConvexShapes (Sphere=0, Box=1, Capsule=3, Cylinder=5).
+// Exact layout & convex-radius cap (0.05f) verified directly from Jolt GetSupportFunction in build 27140130:
+//   - sub_type at shape+0x19 (uint8)
+//   - Sphere (0): mRadius at +0x2c
+//   - Box (1): mHalfExtent[3] at +0x30..+0x38, mConvexRadius at +0x40 (capped by 0.05f)
+//   - Capsule (3): mRadius at +0x2c, mHalfHeightOfCylinder at +0x30
+//   - Cylinder (5): mHalfHeight at +0x2c, mRadius at +0x30, mConvexRadius at +0x34 (capped by 0.05f)
+// Returns: 1 = handled & outside core (out_closest set), 0 = handled & strictly inside core, -1 = fallback to GJK.
+inline int analytic_primitive_closest_point(const void* convex_shape,
+                                            const Vec4f* shape_rot,
+                                            const Vec4f* shape_scale,
+                                            const DVec3* query_rel,
+                                            DVec3* out_closest) noexcept {
+    const auto* raw = static_cast<const uint8_t*>(convex_shape);
+    const uint8_t sub_type = raw[0x19];
+    if (sub_type != 0 && sub_type != 1 && sub_type != 3 && sub_type != 5) {
+        return -1;
+    }
+
+    const double sx = fabs_d(static_cast<double>(shape_scale->v[0]));
+    const double sy = fabs_d(static_cast<double>(shape_scale->v[1]));
+    const double sz = fabs_d(static_cast<double>(shape_scale->v[2]));
+    double min_s = (sx < sy) ? sx : sy;
+    if (sz < min_s) min_s = sz;
+    if (!(min_s > 1.0e-6)) {
+        return -1;
+    }
+
+    const double qrel[3] = { query_rel->v[0], query_rel->v[1], query_rel->v[2] };
+
+    // Sphere (sub_type == 0): rotation-invariant, core is origin {0}, convex_radius = |sx| * mRadius.
+    if (sub_type == 0) {
+        if (fabs_d(sx - sy) > 1.0e-4 * sx || fabs_d(sx - sz) > 1.0e-4 * sx) {
+            return -1;
+        }
+        const double r = sx * static_cast<double>(read_f32(raw, 0x2c));
+        const double d2 = dot3_arr(qrel, qrel);
+        if (d2 > 1.0e-10) {
+            const double inv = r / sqrt_d(d2);
+            out_closest->v[0] = qrel[0] * inv;
+            out_closest->v[1] = qrel[1] * inv;
+            out_closest->v[2] = qrel[2] * inv;
+            out_closest->v[3] = 0.0;
+            return 1;
+        }
+        return -1;
+    }
+
+    const double q[4] = {
+        static_cast<double>(shape_rot->v[0]),
+        static_cast<double>(shape_rot->v[1]),
+        static_cast<double>(shape_rot->v[2]),
+        static_cast<double>(shape_rot->v[3]),
+    };
+    const double qinv[4] = { -q[0], -q[1], -q[2], q[3] };
+    double ql[3];
+    quat_rot(qinv, qrel, ql);
+
+    double pc[3] = { 0.0, 0.0, 0.0 };
+    double r_c = 0.0;
+    bool strictly_inside = false;
+
+    if (sub_type == 1) {
+        // Box (sub_type == 1): shrunk core half-extents = |scale| * mHalfExtent - r_c.
+        const double hx_f = sx * static_cast<double>(read_f32(raw, 0x30));
+        const double hy_f = sy * static_cast<double>(read_f32(raw, 0x34));
+        const double hz_f = sz * static_cast<double>(read_f32(raw, 0x38));
+        r_c = min_s * static_cast<double>(read_f32(raw, 0x40));
+        constexpr double kDefaultConvexRadius = 0.05000000074505806;  // 0.05f (0x141cb2fd4)
+        if (r_c > kDefaultConvexRadius) r_c = kDefaultConvexRadius;
+        const double hx = hx_f - r_c;
+        const double hy = hy_f - r_c;
+        const double hz = hz_f - r_c;
+        if (hx < 0.0 || hy < 0.0 || hz < 0.0) {
+            return -1;
+        }
+        pc[0] = clamp_d(ql[0], -hx, hx);
+        pc[1] = clamp_d(ql[1], -hy, hy);
+        pc[2] = clamp_d(ql[2], -hz, hz);
+        strictly_inside = (fabs_d(ql[0]) < hx - 1.0e-5) &&
+                          (fabs_d(ql[1]) < hy - 1.0e-5) &&
+                          (fabs_d(ql[2]) < hz - 1.0e-5);
+    } else if (sub_type == 3) {
+        // Capsule (sub_type == 3): core is Y-axis segment [-hh, +hh], rounded by r_c = |sx| * mRadius.
+        r_c = sx * static_cast<double>(read_f32(raw, 0x2c));
+        const double hh = sx * static_cast<double>(read_f32(raw, 0x30));
+        if (r_c < 0.0 || hh < 0.0) {
+            return -1;
+        }
+        pc[0] = 0.0;
+        pc[1] = clamp_d(ql[1], -hh, hh);
+        pc[2] = 0.0;
+    } else {
+        // Cylinder (sub_type == 5): Y-axis cylinder, shrunk core (hh_f - r_c, rad_f - r_c).
+        if (fabs_d(sx - sz) > 1.0e-4 * sx) {
+            return -1;
+        }
+        const double hh_f = sy * static_cast<double>(read_f32(raw, 0x2c));
+        const double rad_f = sx * static_cast<double>(read_f32(raw, 0x30));
+        r_c = min_s * static_cast<double>(read_f32(raw, 0x34));
+        constexpr double kDefaultConvexRadius = 0.05000000074505806;  // 0.05f (0x141cb3860)
+        if (r_c > kDefaultConvexRadius) r_c = kDefaultConvexRadius;
+        const double hh = hh_f - r_c;
+        const double rad = rad_f - r_c;
+        if (hh < 0.0 || rad < 0.0) {
+            return -1;
+        }
+        pc[1] = clamp_d(ql[1], -hh, hh);
+        const double rho2 = ql[0] * ql[0] + ql[2] * ql[2];
+        if (rho2 > rad * rad) {
+            const double inv_r = rad / sqrt_d(rho2);
+            pc[0] = ql[0] * inv_r;
+            pc[2] = ql[2] * inv_r;
+        } else {
+            pc[0] = ql[0];
+            pc[2] = ql[2];
+        }
+        const double r_in = rad - 1.0e-5;
+        strictly_inside = (fabs_d(ql[1]) < hh - 1.0e-5) && (r_in > 0.0) && (rho2 < r_in * r_in);
+    }
+
+    const double diff[3] = { ql[0] - pc[0], ql[1] - pc[1], ql[2] - pc[2] };
+    const double d2 = dot3_arr(diff, diff);
+    if (d2 > 1.0e-10) {
+        double pw[3];
+        quat_rot(q, pc, pw);
+        const double wd[3] = { qrel[0] - pw[0], qrel[1] - pw[1], qrel[2] - pw[2] };
+        const double wl = sqrt_d(dot3_arr(wd, wd));
+        if (!(wl > 1.0e-12)) {
+            return -1;
+        }
+        const double s = r_c / wl;
+        out_closest->v[0] = pw[0] + wd[0] * s;
+        out_closest->v[1] = pw[1] + wd[1] * s;
+        out_closest->v[2] = pw[2] + wd[2] * s;
+        out_closest->v[3] = 0.0;
+        return 1;
+    }
+    if (strictly_inside) {
+        return 0;  // Strictly inside shrunk core -> matches stock GJK return 0 (0x14130d628).
+    }
+    return -1;
+}
+
 // Exact double-precision Ericson Voronoi closest point on triangle (a, b, c) to query point p.
 // Zero sqrt, zero float32 quantization, zero external calls.
 inline void closest_point_on_triangle(const double p[3],
@@ -86,8 +261,6 @@ inline void closest_point_on_triangle(const double p[3],
 inline void copy_contact_480(NodeContactRaw* __restrict dst,
                              const NodeContactRaw* __restrict src) noexcept {
     // NodeContactRaw is 0x1e0 = 480 bytes = 15 x 32-byte AVX vectors.
-    // Verified from destructor 0x141318790: contains only plain scalars, raw JPH::Ref* pointer,
-    // and libstdc++ std::vector {begin,end,cap} — bitwise relocation is 100% safe and refcount-neutral.
     const auto* s = reinterpret_cast<const char*>(src);
     auto* d = reinterpret_cast<char*>(dst);
     for (int i = 0; i < 15; ++i) {
@@ -96,20 +269,27 @@ inline void copy_contact_480(NodeContactRaw* __restrict dst,
     }
 }
 
+// Spatially-hashed key so multiple chain nodes touching the same vehicle hull occupy distinct slots!
 inline uint32_t hash_contact_key(uintptr_t shape,
                                       const Vec4f* rot,
-                                      const Vec4f* scale) noexcept {
+                                      const Vec4f* scale,
+                                      const DVec3* query_rel) noexcept {
     auto fbits = [](float f) noexcept -> uint32_t {
         uint32_t u = 0;
         copy_bytes(&u, &f, 4);
         return u;
     };
+    // 5 cm spatial cell (20 cells/m) gives every chain link along a vehicle hull its own cache entry!
+    const auto qx = static_cast<uint64_t>(static_cast<int64_t>(query_rel->v[0] * 20.0));
+    const auto qy = static_cast<uint64_t>(static_cast<int64_t>(query_rel->v[1] * 20.0));
+    const auto qz = static_cast<uint64_t>(static_cast<int64_t>(query_rel->v[2] * 20.0));
     uint64_t h = static_cast<uint64_t>(shape) * 0x9e3779b97f4a7c15ULL;
     h ^= static_cast<uint64_t>(fbits(rot->v[0])) << 1;
     h ^= static_cast<uint64_t>(fbits(rot->v[1])) << 17;
     h ^= static_cast<uint64_t>(fbits(rot->v[2])) << 33;
     h ^= static_cast<uint64_t>(fbits(rot->v[3])) << 49;
     h ^= static_cast<uint64_t>(fbits(scale->v[0])) * 0x517cc1b727220a95ULL;
+    h ^= (qx * 0x9e3779b97f4a7c15ULL) ^ (qy * 0xbf58476d1ce4e5b9ULL) ^ (qz * 0x94d049bb133111ebULL);
     h ^= (h >> 30);
     h *= 0xbf58476d1ce4e5b9ULL;
     h ^= (h >> 27);
@@ -123,18 +303,23 @@ inline bool float4_eq_bits(const float a[4], const float b[4]) noexcept {
     return ua[0] == ub[0] && ua[1] == ub[1] && ua[2] == ub[2] && ua[3] == ub[3];
 }
 
-inline double fabs_d(double x) noexcept {
-    return _mm_cvtsd_f64(_mm_andnot_pd(_mm_set_sd(-0.0), _mm_set_sd(x)));
-}
+struct JoltAABox {
+    float min_v[4];
+    float max_v[4];
+};
+static_assert(sizeof(JoltAABox) == 32);
+
+using GetLocalBoundsFn = DT_MS_ABI void* (*)(JoltAABox* sret, const void* shape_this);
 
 }  // namespace
 
 extern "C" {
 
 // Reworked replacement for ClosestPointToContact (0x14130ccc0, callers 0x141310754 & 0x141311b5d).
-//   - Triangle list (shape == nullptr): AABB-culled double-precision Ericson Voronoi (zero sqrt, zero calls).
-//   - ConvexShape GJK (shape != nullptr): thread-safe direct-mapped 1-Lipschitz projection cache
-//     (|dq| <= 1e-5 m guarantees |proj(q1) - proj(q2)| <= 1e-5 m by non-expansiveness of convex projection).
+//   1. Triangle list (shape == nullptr): AABB-culled double-precision Ericson Voronoi (zero sqrt).
+//   2. Jolt Sphere/Box/Capsule/Cylinder (sub_type 0/1/3/5): O(1) exact analytic closest point!
+//   3. ConvexHull / TaperedCylinder / fallback: spatially-hashed 4x256 (1,024-entry) 1-Lipschitz
+//      GJK cache (|dq| <= 2.5e-4 m guarantees <= 0.25 mm projection error by convex non-expansiveness).
 DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
                                                          const RawVec<DVec3>* tri_verts,
                                                          const Vec4f* shape_rot,
@@ -207,10 +392,18 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
         return 1;
     }
 
-    // ConvexShape GJK branch: non-blocking direct-mapped 1-Lipschitz cache.
+    // Analytic O(1) primitive fast path for Sphere / Box / Capsule / Cylinder (zero GJK!).
+    const int analytic = analytic_primitive_closest_point(
+        convex_shape, shape_rot, shape_scale, query_rel, out_closest);
+    if (analytic >= 0) {
+        __atomic_fetch_add(&dt_chain_state.analytic_cp_calls, 1u, __ATOMIC_RELAXED);
+        return static_cast<uint8_t>(analytic);
+    }
+
+    // ConvexHull / TaperedCylinder branch: spatially-hashed 1,024-entry 1-Lipschitz GJK cache.
     const uintptr_t shape_key = reinterpret_cast<uintptr_t>(convex_shape);
-    const uint32_t h = hash_contact_key(shape_key, shape_rot, shape_scale);
-    const uint32_t bank_idx = (h >> 6) & (kContactCacheSlots - 1);
+    const uint32_t h = hash_contact_key(shape_key, shape_rot, shape_scale, query_rel);
+    const uint32_t bank_idx = (h >> 8) & (kContactCacheSlots - 1);
     const uint32_t slot_idx = h & (kContactCacheEntries - 1);
     ContactCacheBank& bank = dt_chain_state.contact_banks[bank_idx];
 
@@ -221,7 +414,8 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
             const double dq0 = query_rel->v[0] - e.query[0];
             const double dq1 = query_rel->v[1] - e.query[1];
             const double dq2 = query_rel->v[2] - e.query[2];
-            if (dq0 * dq0 + dq1 * dq1 + dq2 * dq2 <= 1.0e-10) {
+            // 2.5e-4 m radius (6.25e-8 m^2): 1-Lipschitz guarantees <= 0.25 mm projection error!
+            if (dq0 * dq0 + dq1 * dq1 + dq2 * dq2 <= 6.25e-8) {
                 out_closest->v[0] = e.closest[0];
                 out_closest->v[1] = e.closest[1];
                 out_closest->v[2] = e.closest[2];
@@ -258,7 +452,6 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
 }
 
 // Zero-allocation in-place stable sort of NodeContactRaw (0x1e0 B, ascending by gap at +0x08).
-// Replaces stock std::stable_sort + operator new/delete churn in FindContacts (0x14131844d..0x1413187f1).
 DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw* end) {
     __atomic_fetch_add(&dt_chain_state.node_sort_calls, 1u, __ATOMIC_RELAXED);
     if (begin == nullptr || end <= begin) {
@@ -282,7 +475,6 @@ DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw
             keys[i].idx = static_cast<uint16_t>(i);
         }
 
-        // Stable insertion sort on compact 16-byte keys.
         bool moved = false;
         for (size_t i = 1; i < n; ++i) {
             const KeyIdx cur = keys[i];
@@ -298,7 +490,6 @@ DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw
             return;
         }
 
-        // Apply permutation in-place via cycle decomposition (each 480-byte element moved at most once!).
         uint8_t done[kStackMax];
         for (size_t i = 0; i < n; ++i) {
             done[i] = 0;
@@ -325,7 +516,6 @@ DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw
         return;
     }
 
-    // Rare fallback (n > 128 contacts on a single node): in-place stable insertion sort (still zero alloc).
     NodeContactRaw tmp;
     for (size_t i = 1; i < n; ++i) {
         const double key = begin[i].gap;
@@ -343,28 +533,28 @@ DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw
 }
 
 // Adaptive linearization gate wrapping BuildAndSolveLine (0x14130dfb0, callers 0x141312735 & 0x141326323).
-// Preserves full geometry/wrap/IRLS builds for builds 0..2 (3 full builds), measures true post-solve
-// impulse delta |lam_after - lam_before| (since stock copies lam_cur -> lam_prev before returning!),
-// allows up to 5 full builds on genuine shock frames (rel delta > 4%), and routes remaining Jolt
-// velocity iterations cleanly to stock's built-in solve-only path (updating c_eff + SolveActiveSet
-// across all 10 Jolt iterations without redundant 10x GJK/wrap/BuildBase rebuilds!).
+// Runs >= 2 full geometry/wrap/BuildBase builds, measures true post-solve impulse delta |lam_after - lam_before|,
+// gates steady ticks after 2 full builds (<= 3% delta) and hard-caps high-shock ticks at 4 full builds,
+// routing remaining velocity iterations to stock's fast RHS-only solve path.
 DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
     auto* line = static_cast<uint8_t*>(line_raw);
     auto* lambda_converged = line + 0x799;
+    auto* fully_converged = line + 0x79a;
     const int32_t build_count_before = *reinterpret_cast<const int32_t*>(line + 0xbb0);
+    const int32_t non_conv_before = *reinterpret_cast<const int32_t*>(line + 0xba8);
 
-    // Hard cap at 5 full builds per tick (even if another chain perturbs this line during solve-only).
-    if (*lambda_converged == 0 && build_count_before >= 5) {
+    // Hard cap at 4 full builds per tick (even when multi-chain vehicle coupling perturbs impulses).
+    if (*lambda_converged == 0 && build_count_before >= 4) {
         *lambda_converged = 1;
         __atomic_fetch_add(&dt_chain_state.build_gated_solve_only, 1u, __ATOMIC_RELAXED);
         return dt_stock_build_and_solve(tow, line_raw);
     }
 
-    // For builds 2..4 (3rd..5th full build), snapshot lam_cur before stock overwrites lam_prev at 0x14130e500.
-    constexpr size_t kMaxLamSnap = 512;
+    // For builds 1..3 (2nd..4th full build), snapshot lam_cur before stock overwrites lam_prev at 0x14130e500.
+    constexpr size_t kMaxLamSnap = 4096;
     double lam_snap[kMaxLamSnap];
     size_t snap_m = 0;
-    const bool track_delta = (*lambda_converged == 0 && build_count_before >= 2);
+    const bool track_delta = (*lambda_converged == 0 && build_count_before >= 1);
     if (track_delta) {
         const auto* lam_cur = reinterpret_cast<const RawVec<double>*>(line + 0x9b0);
         const size_t m = lam_cur->size();
@@ -381,8 +571,10 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
 
     if (track_delta && *lambda_converged == 0) {
         const int32_t build_count_after = *reinterpret_cast<const int32_t*>(line + 0xbb0);
-        bool gate_next = (build_count_after >= 5);
-        if (!gate_next && build_count_after >= 3 && snap_m > 0) {
+        const int32_t non_conv_after = *reinterpret_cast<const int32_t*>(line + 0xba8);
+        bool gate_next = (build_count_after >= 4);
+        bool promote_full = false;
+        if (!gate_next && build_count_after >= 2 && snap_m > 0) {
             const auto* lam_cur = reinterpret_cast<const RawVec<double>*>(line + 0x9b0);
             if (lam_cur->size() == snap_m) {
                 const double* c = lam_cur->begin;
@@ -410,19 +602,132 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
                     if (al > max_l) max_l = al;
                     if (ad > max_d) max_d = ad;
                 }
-                // Converged within 4% relative impulse change after >= 3 full builds -> solve-only!
-                if (max_d <= max_l * 0.04 + 1.0e-6) {
+                if (max_d <= max_l * 0.03 + 1.0e-5) {
                     gate_next = true;
+                    if (non_conv_after == non_conv_before && max_d <= max_l * 0.02 + 1.0e-5) {
+                        promote_full = true;
+                    }
                 }
             }
         }
         if (gate_next) {
             *lambda_converged = 1;
+            if (promote_full) {
+                *fully_converged = 1;
+            }
             __atomic_fetch_add(&dt_chain_state.build_gated_solve_only, 1u, __ATOMIC_RELAXED);
         }
     }
 
     return ret;
+}
+
+// Multi-chain velocity-step early-skip wrapper for SolveVelocityConstraintImpl (0x141312330,
+// hooked at TowLineConstraint::SolveVelocityConstraint tail-jump 0x1418a39a9).
+// Fixes stock's dead-code skip gate at 0x14131249b (`solve_calls < mNumVelocitySteps [=10]`),
+// allowing settled chains and multi-chain vehicles with tiny cross-chain velocity jitter to
+// skip redundant Jolt iterations 2..9 and let Jolt's island solver converge early!
+DT_MS_ABI uint8_t dt_chain_solve_velocity_constraint(void* tow, void* line_raw) {
+    auto* line = static_cast<uint8_t*>(line_raw);
+    if (line[0x79b] != 0) {
+        return 0;  // solver_failed
+    }
+
+    const int32_t solve_calls = *reinterpret_cast<const int32_t*>(line + 0xba4);
+    const uint8_t lambda_conv = line[0x799];
+    const uint8_t fully_conv = line[0x79a];
+
+    double skip_tol = 0.0;
+    if (solve_calls >= 2 && fully_conv != 0) {
+        skip_tol = 5.0e-4;  // 0.5 mm/s
+    }
+    if (solve_calls >= 4 && lambda_conv != 0 && skip_tol < 1.5e-3) {
+        skip_tol = 1.5e-3;  // 1.5 mm/s
+    }
+    if (solve_calls >= 6 && lambda_conv != 0 && skip_tol < 4.0e-3) {
+        skip_tol = 4.0e-3;  // 4.0 mm/s (~0.06 mm/tick at 60 Hz)
+    }
+
+    if (skip_tol > 0.0) {
+        const auto* cb_begin = *reinterpret_cast<const uint8_t* const*>(line + 0x8f0);
+        const auto* cb_end = *reinterpret_cast<const uint8_t* const*>(line + 0x8f8);
+        const size_t cb_bytes = static_cast<size_t>(cb_end - cb_begin);
+        const size_t num_bodies = cb_bytes / 0xe0u;
+
+        const auto* v_prev_vec = reinterpret_cast<const RawVec<double>*>(line + 0x9f8);
+        if (num_bodies == 0 || v_prev_vec->size() == num_bodies * 6u) {
+            const double* v_prev = v_prev_vec->begin;
+            double max_point_dv = 0.0;
+            bool valid = true;
+
+            for (size_t k = 0; k < num_bodies; ++k) {
+                const uint8_t* cb = cb_begin + k * 0xe0u;
+                const auto* body = *reinterpret_cast<const uint8_t* const*>(cb + 0x08);
+                if (body == nullptr) {
+                    valid = false;
+                    break;
+                }
+                const auto* shape = *reinterpret_cast<const void* const*>(body + 0x50);
+                const auto* mp = *reinterpret_cast<const float* const*>(body + 0x58);
+                if (shape == nullptr || mp == nullptr) {
+                    valid = false;
+                    break;
+                }
+
+                // Exact v_ext_new = mp->vel - cb->dv (matches 0x141312450..0x141312491).
+                const auto* dv_lin = reinterpret_cast<const double*>(cb + 0xa0);
+                const auto* dv_ang = reinterpret_cast<const double*>(cb + 0xc0);
+                const double* vp = v_prev + k * 6u;
+
+                const double dlx = (static_cast<double>(mp[0]) - dv_lin[0]) - vp[0];
+                const double dly = (static_cast<double>(mp[1]) - dv_lin[1]) - vp[1];
+                const double dlz = (static_cast<double>(mp[2]) - dv_lin[2]) - vp[2];
+                const double dax = (static_cast<double>(mp[4]) - dv_ang[0]) - vp[3];
+                const double day = (static_cast<double>(mp[5]) - dv_ang[1]) - vp[4];
+                const double daz = (static_cast<double>(mp[6]) - dv_ang[2]) - vp[5];
+
+                const double lin_dv = sqrt_d(dlx * dlx + dly * dly + dlz * dlz);
+                if (lin_dv >= skip_tol) {
+                    max_point_dv = lin_dv;
+                    break;
+                }
+                const double ang_dv = sqrt_d(dax * dax + day * day + daz * daz);
+                double point_dv = lin_dv;
+                if (ang_dv > 0.0) {
+                    // Exact Jolt Shape::GetLocalBounds (MinGW Win64 ABI: RCX=sret, RDX=this, vtable +0x20).
+                    const auto* vt = *reinterpret_cast<const uintptr_t* const*>(shape);
+                    auto get_bounds = reinterpret_cast<GetLocalBoundsFn>(vt[4]);
+                    JoltAABox box;
+                    get_bounds(&box, shape);
+                    double ex = fabs_d(static_cast<double>(box.min_v[0]));
+                    double ey = fabs_d(static_cast<double>(box.min_v[1]));
+                    double ez = fabs_d(static_cast<double>(box.min_v[2]));
+                    const double mx = fabs_d(static_cast<double>(box.max_v[0]));
+                    const double my = fabs_d(static_cast<double>(box.max_v[1]));
+                    const double mz = fabs_d(static_cast<double>(box.max_v[2]));
+                    if (mx > ex) ex = mx;
+                    if (my > ey) ey = my;
+                    if (mz > ez) ez = mz;
+                    const double r_bbox = sqrt_d(ex * ex + ey * ey + ez * ez);
+                    point_dv += r_bbox * ang_dv;
+                }
+                if (point_dv > max_point_dv) {
+                    max_point_dv = point_dv;
+                    if (max_point_dv >= skip_tol) {
+                        break;
+                    }
+                }
+            }
+
+            if (valid && max_point_dv < skip_tol) {
+                *reinterpret_cast<int32_t*>(line + 0xbbc) += 1;  // skip_count
+                __atomic_fetch_add(&dt_chain_state.vel_step_skips, 1u, __ATOMIC_RELAXED);
+                return 0;
+            }
+        }
+    }
+
+    return dt_stock_solve_velocity_constraint(tow, line_raw);
 }
 
 }  // extern "C"

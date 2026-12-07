@@ -145,16 +145,15 @@ def build_plugin_zip(
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
     if spec.slug == "tow-optimization":
-        # The release README points to the full-resolution image kept in the repository.
+        # The release README points to the full-resolution benchmark images kept in the repository.
         readme, mode = entries["README.md"]
-        entries["README.md"] = (
-            readme.replace(
-                b"](tow-chain-benchmarks.png)",
+        for png_name in (b"tow-chain-benchmarks-v2.png", b"tow-chain-benchmarks.png"):
+            readme = readme.replace(
+                b"](" + png_name + b")",
                 b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
-                b"mods/tow-optimization/tow-chain-benchmarks.png)",
-            ),
-            mode,
-        )
+                b"mods/tow-optimization/" + png_name + b")",
+            )
+        entries["README.md"] = (readme, mode)
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):

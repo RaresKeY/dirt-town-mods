@@ -17,9 +17,9 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
 - **CPUID Safety Guard**: `plugin_main.cpp` compiles without `-mavx2`/`-mfma` and checks `CPUID` (`OSXSAVE`, `AVX`, `FMA`, `AVX2`) + `XGETBV` (`XMM|YMM`) before installing hooks; unsupported CPUs log a warning and return `DT_MOD_ERR_UNSUPPORTED_BUILD` safely.
 - **Hooks**:
   - 3 finalizer scratch-merge `patch_bytes` edits (`0x1301AAA`, `0x1301ACD`, `0x130211F`, NOP-padded to original instruction lengths).
-  - 20 chainable `hook_call` sites (19 `0xE8` CALLs + 1 `0xE9` tail-JMP at `0x1333AE9 -> 0x1331DA0`) replacing `BuildBase`, `FactorActive`, `SolveActiveLinear`, `EvalResiduals`, `EvalEnergy`, `SolveWrapTangents`, `EvalWrapPlaneHeight`, `PickInitialWrapDir`, `ClosestPointToContact`, and `BuildAndSolveLine` gate.
+  - 22 chainable `hook_call` sites (20 `0xE8` CALLs + 2 `0xE9` tail-JMPs at `0x1333AE9 -> 0x1331DA0` and `0x18A39A9 -> 0x1312330`) replacing `BuildBase`, `FactorActive`, `SolveActiveLinear`, `EvalResiduals`, `EvalEnergy`, `SolveActiveSet`, `SolveWrapTangents`, `EvalWrapPlaneHeight`, `PickInitialWrapDir`, `ClosestPointToContact`, `BuildAndSolveLine` gate, and `SolveVelocityConstraint` early-skip.
   - 1 `hook_jump` at `0x131844D` (`dt_chain_node_sort_hook`, continuing to `0x13187F1`) replacing per-node heap-allocating `std::stable_sort` with zero-alloc in-place AVX2 cycle-permuted stable sort.
-- **Memory & Stack Safety**: 970,624-byte `ChainRuntimeState` resides in zero-initialized `.bss` (0 disk bytes); `chain_hooks.S` includes a freestanding Win64 TEB guard-page `__chkstk` prober for AVX2 solver stack frames.
+- **Memory & Stack Safety**: 1,183,936-byte `ChainRuntimeState` resides in zero-initialized `.bss` (0 disk bytes); `chain_hooks.S` includes a freestanding Win64 TEB guard-page `__chkstk` prober for AVX2 solver stack frames.
 
 ## 4. Temporal FSR (`mods/fsr/` -> `fsr.dll`)
 - **Hooks**: Shares the clean-room camera/rigid/skinned motion-vector pipeline, Halton jitter alignment, triple-buffered `MAILBOX + 3` swapchain latency fix, and persistent Graphics UI controls with `mods/dlss/`, compiled with `-DDT_PRESENT_FSR` (zero NGX code).
