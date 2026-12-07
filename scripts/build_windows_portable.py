@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a self-contained portable Windows x64 ZIP of Dirt Town Native Mod Loader (v0.2.0).
+"""Build a self-contained portable Windows x64 ZIP of Dirt Town Native Mod Loader.
 
 Bundles a hash-verified standalone Windows CPython + tkinter runtime (unpacked Lib/,
 zero nested archives, zero LGPLv3 libraries) and the version.dll runtime plugin host
@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 
@@ -136,7 +136,7 @@ def portable_cmd_launcher() -> bytes:
 
 def portable_readme() -> bytes:
     lines = [
-        "Dirt Town Native Mod Loader v0.3.0 (Windows x64 Portable)",
+        f"Dirt Town Native Mod Loader v{VERSION} (Windows x64 Portable)",
         "=========================================================",
         "",
         "No Python installation required. Never modifies dirttown.exe on disk.",

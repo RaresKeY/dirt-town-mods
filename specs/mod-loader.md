@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.3.0`
+- **Version**: `0.3.1`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
 - **Owning sources**: [loader/core.py](../loader/core.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/ui.py](../loader/ui.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/stock-files.sha256](../loader/stock-files.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
 
@@ -35,6 +35,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 ### 5. UI, Portable Windows Bundle & CLI Fallbacks
 - CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `apply`/`install` with repeatable `--mod`, `uninstall`/`restore`, `--smoke-test`).
 - Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation and automatically uncheck mutually exclusive conflicting mods.
+- The Qt Status row sits below the game fields and wraps across the details pane.
 - **In-game Mod Control** is a separate import and starts unchecked. The graphics
   settings remain with their owning mods. This plugin adds a title-screen **MODS**
   button and F6 menu with a checkbox per installed mod and an Apply action.

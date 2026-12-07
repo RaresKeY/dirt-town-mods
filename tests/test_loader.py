@@ -297,6 +297,17 @@ class TestLoader(unittest.TestCase):
                 "assert w.mod_list.item(idx).checkState() == Qt.CheckState.Unchecked; "
                 "w.mod_list.item(idx).setCheckState(Qt.CheckState.Checked); "
                 "assert {mod.id for mod in w.enabled_mods()} == {'dlss', 'ingame-control'}; "
+                "w.show(); badge = w.game_badge\n"
+                "for width, height in ((880, 580), (660, 510), (880, 580)):\n"
+                "    w.resize(width, height)\n"
+                "    for status in (\n"
+                "        'Stock build 27140130 · Vanilla (host not installed)',\n"
+                "        'Stock build 27140130 · Host active (ingame-control, resolution-picker, outlines, tow-optimization)',\n"
+                "    ):\n"
+                "        badge.setText(status)\n"
+                "        app.processEvents()\n"
+                "        assert badge.height() >= badge.heightForWidth(badge.width()), status\n"
+                "        assert badge.geometry().bottom() < w.provider_box.geometry().top(), status\n"
                 "w.close()"
             )
             env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}

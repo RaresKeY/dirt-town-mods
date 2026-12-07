@@ -4,7 +4,7 @@ Clean-room native runtime plugin host, desktop mod loader, and independent nativ
 
 Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` runtime plugin host loads any number of independent `mods/<id>/*.dll` plugins simultaneously at startup, and the loader + plugins are **100% offline** (zero network requests, zero auto-downloads). No copyrighted game files, recovered assets, or third-party vendor DLLs are distributed in this repository or its release archives.
 
-## Included in v0.3.0
+## Included in v0.3.1
 
 | Component | Directory | Description |
 |---|---|---|
@@ -22,7 +22,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 > **Requirements**: Stock **Dirt Town** Steam Build `27140130`, plus your own local vendor DLL only if enabling DLSS (`nvngx_dlss.dll`) or FSR (`amd_fidelityfx_upscaler_dx12.dll`) — see [Third-Party Notices](vendored/THIRD_PARTY_NOTICES.md). **Windows players do not need Python installed** when using the Portable Windows ZIP.
 
 ### Windows Portable (Recommended — No Python Needed)
-1. Download `dirt-town-native-mod-loader-0.3.0-b27140130-windows-x64.zip` and whichever standalone plugin ZIPs you want from Releases (or Nexus Mods).
+1. Download `dirt-town-native-mod-loader-0.3.1-b27140130-windows-x64.zip` and whichever standalone plugin ZIPs you want from Releases (or Nexus Mods).
 2. Extract the portable Mod Loader to any folder **outside** your Steam library (for example `C:\Tools\DirtTownModLoader`).
 3. Double-click `Start Loader.cmd` (uses its bundled isolated Python + `tkinter` runtime).
 4. Click **Import Mod ZIP…** for each plugin you want (for example DLSS + Outlines + Resolution Picker + Tow-Chain Optimization).
@@ -32,7 +32,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
    - Click **Uninstall (Vanilla)** at any time for clean vanilla.
 
 ### Linux / Steam Deck (Proton — Requires Python 3.10+)
-1. Download `dirt-town-native-mod-loader-0.3.0-b27140130.zip` (~52 KiB), extract outside Steam, and run `bash 'Start Loader.sh'` (uses `PySide6` if installed or falls back to `tkinter`).
+1. Download `dirt-town-native-mod-loader-0.3.1-b27140130.zip` (~52 KiB), extract outside Steam, and run `bash 'Start Loader.sh'` (uses `PySide6` if installed or falls back to `tkinter`).
 2. Import and apply your selected mods.
 3. In Steam → **Dirt Town → Properties → Launch Options**, set once:
    ```text

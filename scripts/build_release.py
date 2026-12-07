@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build clean, separate v0.3.0 release ZIPs for Dirt Town Native Mod Loader and all plugins.
+"""Build separate release ZIPs for Dirt Town Native Mod Loader and all plugins.
 
 Compiles the freestanding Win64 runtime plugin host (version.dll) and every standalone plugin
 under mods/<slug>/ directly from clean-room sources — zero stock game files required.
@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 @dataclass(frozen=True)
@@ -144,13 +144,24 @@ def build_plugin_zip(
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
+    if spec.slug == "tow-optimization":
+        # The release README points to the full-resolution image kept in the repository.
+        readme, mode = entries["README.md"]
+        entries["README.md"] = (
+            readme.replace(
+                b"](tow-chain-benchmarks.png)",
+                b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+                b"mods/tow-optimization/tow-chain-benchmarks.png)",
+            ),
+            mode,
+        )
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):
         if src_file.is_file():
             entries[f"src/{src_file.name}"] = read_entry(src_file)
 
-    dest = out_dir / f"{spec.zip_stem}-{VERSION}-b{BUILD_ID}.zip"
+    dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip(dest, entries)
     print(f"Built {dll_name:22s}: {built_dll.stat().st_size:6d} B -> {dest.name} ({dest.stat().st_size} B)")
     return dest

@@ -52,7 +52,7 @@ class Window(QMainWindow):
 
         self.setWindowTitle("Dirt Town Native Mod Loader")
         self.resize(880, 580)
-        self.setMinimumSize(660, 460)
+        self.setMinimumSize(660, 510)
         self.setStyleSheet(STYLE + """
             QListWidget::item { padding: 7px 10px; }
             QListWidget::item:selected { background: #353535; }
@@ -114,16 +114,22 @@ class Window(QMainWindow):
         gl.addWidget(browse_game)
         self.form.addRow("Steam game", game_row)
 
-        self.game_badge = QLabel("Not checked", objectName="muted")
-        self.game_badge.setWordWrap(True)
-        self.form.addRow("Status", self.game_badge)
-
         if sys.platform.startswith("linux"):
             proton_hint = QLineEdit('WINEDLLOVERRIDES="version=n,b" %command%')
             proton_hint.setReadOnly(True)
             proton_hint.setCursorPosition(0)
             proton_hint.setToolTip("Set this in Steam -> Dirt Town -> Properties -> Launch Options on Linux/Steam Deck")
             self.form.addRow("Proton option", proton_hint)
+
+        status_row = QHBoxLayout()
+        status_label = QLabel("Status")
+        status_label.setAlignment(Qt.AlignmentFlag.AlignTop)
+        status_row.addWidget(status_label)
+        self.game_badge = QLabel("Not checked", objectName="muted")
+        self.game_badge.setTextFormat(Qt.TextFormat.PlainText)
+        self.game_badge.setWordWrap(True)
+        status_row.addWidget(self.game_badge, 1)
+        fields.addLayout(status_row)
 
         self.provider_box = QWidget()
         self.provider_form = QFormLayout(self.provider_box)
