@@ -126,6 +126,31 @@ class TestMaterialsPipeline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported DXIL patch magic"):
             dxilpatch.inspect_dxil_patch(b"BADMAGIC" + patch[8:])
 
+        # Oversized target_size / decompression bomb rejected cleanly.
+        import zlib
+        dummy_comp = zlib.compress(b"x" * 16)
+        bomb_hdr = struct.pack(
+            dxilpatch._HEADER_FMT,
+            dxilpatch.DXIL_PATCH_MAGIC,
+            bytes.fromhex(sha256_bytes(stock)),
+            b"\x00" * 32,
+            16 * 1024 * 1024 + 1,
+            len(dummy_comp),
+        )
+        with self.assertRaisesRegex(ValueError, "exceeds 16 MiB safety limit"):
+            dxilpatch.apply_dxil_patch(stock, bomb_hdr + dummy_comp)
+        oversized_stream = zlib.compress(b"\x00" * (2 * 1024 * 1024))
+        valid_hdr = struct.pack(
+            dxilpatch._HEADER_FMT,
+            dxilpatch.DXIL_PATCH_MAGIC,
+            bytes.fromhex(sha256_bytes(stock)),
+            bytes.fromhex(sha256_bytes(target)),
+            len(target),
+            len(oversized_stream),
+        )
+        with self.assertRaisesRegex(ValueError, "exceeds safety limit"):
+            dxilpatch.apply_dxil_patch(stock, valid_hdr + oversized_stream)
+
     def test_shader_pack_import_reconstruct_deploy_and_uninstall(self):
         stock_exe = b"SYNTH_STOCK_EXE_MAT_" + bytes(range(64))
         stock_exe_sha = sha256_bytes(stock_exe)
@@ -287,11 +312,85 @@ class TestMaterialsPipeline(unittest.TestCase):
                 self.assertEqual((gdir / "mods/surface-shaders/shaders/terrain_fs.dxil").read_bytes(), target_same)
                 self.assertEqual((gdir / "mods/surface-shaders/shaders/mesh_fs.dxil").read_bytes(), mesh_target)
 
+    def test_unified_hybrid_materials_import_deploy_and_preserve_toggles(self):
+        stock_exe = b"SYNTH_STOCK_EXE_UNI_" + bytes(range(64))
+        stock_exe_sha = sha256_bytes(stock_exe)
+        stock_terrain = b"DXBC" + bytes((i * 31 + 7) & 0xFF for i in range(512))
+        target_pbr = b"DXBC" + b"MOD_PBR_TERRAIN__" + stock_terrain[21:]
+        target_proc = b"DXBC" + b"MOD_PROC_TERRAIN_" + stock_terrain[21:]
+        pbr_patch = dxilpatch.build_dxil_patch(stock_terrain, target_pbr)
+        proc_patch = dxilpatch.build_dxil_patch(stock_terrain, target_proc)
+        atlas_bytes = _make_synthetic_dtmat(width=16, layers=16)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_exe_sha):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(_make_win64_dll(b"HOST"))
+            game_dir = root / "Dirt Town"
+            (game_dir / "shaders").mkdir(parents=True)
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (game_dir / "shaders/terrain_fs.dxil").write_bytes(stock_terrain)
+            data_dir = root / "data"
+
+            uni_zip = root / "materials.zip"
+            manifest = {
+                "schema": 2,
+                "id": "materials",
+                "name": "Dirt Town Materials & Shaders",
+                "version": "0.3.0",
+                "summary": "Unified materials mod",
+                "steam_app_id": "5275590",
+                "steam_build_id": "27140130",
+                "stock_exe_sha256": stock_exe_sha,
+                "plugin": {"dll": "materials.dll", "abi_version": 1, "priority": 60},
+                "shader_pack": {
+                    "patches_dir": "patches",
+                    "procedural_patches_dir": "patches_procedural",
+                    "atlas": "materials.dtmat",
+                    "priority": 100,
+                },
+                "conflicts": [],
+                "providers": [],
+            }
+            files = {
+                "mod.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+                "materials.dll": _make_win64_dll(b"UNIFIED_MAT"),
+                "patches/terrain_fs.dxilpatch": pbr_patch,
+                "patches_procedural/terrain_fs.dxilpatch": proc_patch,
+                "materials.dtmat": atlas_bytes,
+            }
+            files["SHA256SUMS"] = "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(files.items())).encode("utf-8")
+            with zipfile.ZipFile(uni_zip, "w") as zf:
+                for k, v in files.items():
+                    zf.writestr(k, v)
+
+            pkg = core.import_mod_zip(uni_zip, data_dir)
+            self.assertTrue(pkg.is_plugin)
+            self.assertTrue(pkg.is_shader_pack)
+
+            # Existing user dt_materials.toml toggles must be preserved across desktop Apply.
+            saved_toggles = '# Dirt Town Materials & Shaders configuration\n\n[toggles]\nterrain = "procedural"\n'
+            (game_dir / "dt_materials.toml").write_text(saved_toggles, encoding="utf-8")
+
+            state = core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+            self.assertEqual(state["enabled_mods"], ["materials"])
+            self.assertIn('"materials" = true', (game_dir / "dt_mods.toml").read_text(encoding="utf-8"))
+            self.assertEqual((game_dir / "mods/materials/shaders/terrain_fs.dxil").read_bytes(), target_pbr)
+            self.assertEqual((game_dir / "mods/materials/shaders_procedural/terrain_fs.dxil").read_bytes(), target_proc)
+            self.assertEqual((game_dir / "mods/materials/materials.dtmat").read_bytes(), atlas_bytes)
+            self.assertTrue((game_dir / "mods/materials/materials.dll").is_file())
+            self.assertEqual((game_dir / "dt_materials.toml").read_text(encoding="utf-8"), saved_toggles)
+
+            core.uninstall_from_steam(game_dir, data_dir)
+            self.assertFalse((game_dir / "mods/materials").exists())
+            self.assertFalse((game_dir / "dt_materials.toml").exists())
+
     def test_material_runtime_dll_builds_freestanding_and_clean(self):
         with tempfile.TemporaryDirectory() as td:
-            out_dll = Path(td) / "material_runtime.dll"
+            out_dll = Path(td) / "materials.dll"
             subprocess.run(
-                [sys.executable, str(ROOT / "mods/material-runtime/build.py"), "--out", str(out_dll)],
+                [sys.executable, str(ROOT / "mods/materials/build.py"), "--out", str(out_dll)],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -373,6 +472,57 @@ int main() {
     hdr.layers = 64;
     assert(!validate_dtmat_header(hdr, arr_bytes));
 
+    // Unified per-category toggles, classification, preset detection, and shader/atlas routing.
+    assert(classify_shader_stem("terrain_fs") == scat_terrain);
+    assert(classify_shader_stem("mesh_paint_fs") == scat_vehicles);
+    assert(classify_shader_stem("tree_fs") == scat_foliage);
+    assert(classify_shader_stem("clod_vs") == scat_particles);
+    assert(classify_shader_stem("sky_fs") == scat_none);
+
+    MaterialState uni{};
+    reset_state(uni);
+    str_copy(uni.game_dir, sizeof(uni.game_dir), "C:/Games/Dirt Town");
+    str_copy(uni.mod_dir, sizeof(uni.mod_dir), "C:/Games/Dirt Town/mods/materials");
+    uni.has_unified_pbr = 1;
+    uni.has_unified_procedural = 1;
+    uni.has_unified_atlas = 1;
+    assert(detect_preset(uni.toggles) == preset_combined_pbr);
+    assert(any_pbr_enabled(uni.toggles));
+    assert(resolve_shader_override(uni, "shaders/terrain_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders/terrain_fs.dxil"));
+    assert(resolve_pack_atlas_path(uni, resolved, sizeof(resolved), always_exists, nullptr));
+    assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/materials.dtmat"));
+
+    // Custom mix: procedural ground + 1K vehicles + off foliage + procedural particles.
+    uni.toggles.terrain = mode_procedural;
+    uni.toggles.vehicles = mode_pbr;
+    uni.toggles.foliage = mode_off;
+    uni.toggles.particles = mode_procedural;
+    assert(detect_preset(uni.toggles) == preset_custom);
+    assert(any_pbr_enabled(uni.toggles));
+    assert(resolve_shader_override(uni, "shaders/terrain_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders_procedural/terrain_fs.dxil"));
+    assert(resolve_shader_override(uni, "shaders/mesh_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders/mesh_fs.dxil"));
+    assert(!resolve_shader_override(uni, "shaders/tree_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+
+    // Serialize & parse [toggles] roundtrip.
+    char uni_toml[1024];
+    size_t un = serialize_materials_config(uni, uni_toml, sizeof(uni_toml));
+    assert(un > 0);
+    MaterialState uni2{};
+    reset_state(uni2);
+    assert(parse_materials_config(uni_toml, un, uni2));
+    assert(uni2.toggles.terrain == mode_procedural);
+    assert(uni2.toggles.vehicles == mode_pbr);
+    assert(uni2.toggles.foliage == mode_off);
+    assert(uni2.toggles.particles == mode_procedural);
+
+    // Pure procedural preset disables 1K atlas load.
+    apply_preset(uni.toggles, preset_procedural);
+    assert(!any_pbr_enabled(uni.toggles));
+    assert(!resolve_pack_atlas_path(uni, resolved, sizeof(resolved), always_exists, nullptr));
+
     // Textures config & env checks.
     bool disabled = false;
     assert(parse_textures_env("off", 3, disabled) && disabled);
@@ -380,6 +530,46 @@ int main() {
     char tcfg[64];
     size_t tn = serialize_textures_config(true, tcfg, sizeof(tcfg));
     assert(parse_textures_config(tcfg, tn, disabled) && disabled);
+
+    // O(1) HandleSlotMap<64> backward-shift deletion stress test vs linear reference map.
+    HandleSlotMap<64> hmap{};
+    hmap.clear();
+    uint32_t ref_vals[64]{};
+    uint32_t ref_used[64]{};
+    uint64_t rng = 0x123456789ABCDEF0ull;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
+    };
+    for (int step = 0; step < 10000; ++step) {
+        const uint32_t id = next_u32() % 48u;
+        void* const key = reinterpret_cast<void*>(0x100000u + static_cast<uintptr_t>(id) * 64u);
+        const uint32_t op = next_u32() % 3u;
+        if (op == 0u) {
+            const uint32_t val = next_u32() & 0xFFFFu;
+            assert(hmap.insert(key, val));
+            ref_vals[id] = val;
+            ref_used[id] = 1u;
+        } else if (op == 1u) {
+            uint32_t got = 0u;
+            const bool found = hmap.lookup(key, got);
+            assert(found == (ref_used[id] != 0u));
+            if (found) assert(got == ref_vals[id]);
+        } else {
+            const bool erased = hmap.remove(key);
+            assert(erased == (ref_used[id] != 0u));
+            ref_used[id] = 0u;
+        }
+    }
+    for (uint32_t id = 0; id < 48u; ++id) {
+        void* const key = reinterpret_cast<void*>(0x100000u + static_cast<uintptr_t>(id) * 64u);
+        uint32_t got = 0u;
+        const bool found = hmap.lookup(key, got);
+        assert(found == (ref_used[id] != 0u));
+        if (found) assert(got == ref_vals[id]);
+    }
     return 0;
 }
 """
@@ -397,8 +587,8 @@ int main() {
                 [
                     cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                     *win_flags,
-                    f"-I{ROOT / 'mods/material-runtime/src'}",
-                    str(src), str(ROOT / "mods/material-runtime/src/material_core.cpp"),
+                    f"-I{ROOT / 'mods/materials/src'}",
+                    str(src), str(ROOT / "mods/materials/src/material_core.cpp"),
                     "-o", str(exe),
                 ],
                 check=True,

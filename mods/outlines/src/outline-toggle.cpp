@@ -279,10 +279,15 @@ void on_graphics_row(void*, float row_height, void*) {
     g_ui_set_cursor({origin.x, origin.y + row_height});
 }
 
+void on_mod_settings_section(float row_height, void* user_data) {
+    on_graphics_row(nullptr, row_height, user_data);
+}
+
 } // namespace
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
+    if (!api || api->api_version != DT_HOST_API_VERSION
+        || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const OutlineBuildTable* tbl = nullptr;
     if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
@@ -326,6 +331,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (rc != DT_MOD_OK) {
         api->log(DT_LOG_ERROR, "outlines", "Failed to register Outlines row in Settings -> Graphics");
         return rc;
+    }
+    if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
+        && api->register_mod_settings_section) {
+        api->register_mod_settings_section("OUTLINES", &on_mod_settings_section, nullptr);
     }
 
     api->log(DT_LOG_INFO, "outlines", "Dirt Town Outline Toggle plugin initialized");

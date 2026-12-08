@@ -79,8 +79,9 @@ dt_host_ep_trampoline:
     jmp *dt_ep_address(%rip)
 
 /* Shared Settings -> Graphics tail hook (27184849: 0x12D99E7 -> 0x130A2A0; 27140130: 0x12675AE -> 0x1297860).
- * Preserves all arguments for the stock tail call, invokes registered plugin UI rows
- * with (RSI = settings_ptr, caller_rsp), then tail-calls stock.
+ * Preserves all volatile Win64 argument registers (rcx, rdx, r8, r9, xmm0..xmm5) for the
+ * stock tail call, invokes registered plugin UI rows with (RSI = settings_ptr, caller_rsp),
+ * then tail-calls stock.
  */
 .globl dt_host_graphics_row_trampoline
 dt_host_graphics_row_trampoline:
@@ -88,12 +89,25 @@ dt_host_graphics_row_trampoline:
     pushq %rdx
     pushq %r8
     pushq %r9
-    subq $40, %rsp
-    /* Original caller's stack frame sits 80 (0x50) bytes above current RSP (retaddr + 4 pushes + 40). */
+    /* Allocate 0x20 shadow + 0x60 for xmm0..xmm5 + 0x08 alignment = 0x88 (136 bytes).
+     * Original caller's stack frame sits 8 (retaddr) + 32 (4 pushes) + 136 = 176 (0xB0) bytes above RSP. */
+    subq $0x88, %rsp
+    movups %xmm0, 0x20(%rsp)
+    movups %xmm1, 0x30(%rsp)
+    movups %xmm2, 0x40(%rsp)
+    movups %xmm3, 0x50(%rsp)
+    movups %xmm4, 0x60(%rsp)
+    movups %xmm5, 0x70(%rsp)
     movq %rsi, %rcx
-    leaq 0x50(%rsp), %rdx
+    leaq 0xB0(%rsp), %rdx
     call dt_host_dispatch_graphics_rows
-    addq $40, %rsp
+    movups 0x70(%rsp), %xmm5
+    movups 0x60(%rsp), %xmm4
+    movups 0x50(%rsp), %xmm3
+    movups 0x40(%rsp), %xmm2
+    movups 0x30(%rsp), %xmm1
+    movups 0x20(%rsp), %xmm0
+    addq $0x88, %rsp
     popq %r9
     popq %r8
     popq %rdx

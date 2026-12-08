@@ -28,6 +28,7 @@ enum DtModResult : uint32_t {
     DT_MOD_ERR_PROTECT_FAILED = 6u,
     DT_MOD_ERR_LIMIT_REACHED = 7u,
     DT_MOD_ERR_STALE_CONFIGURATION = 8u,
+    DT_MOD_ERR_MISSING_REQUIREMENT = 9u,
 };
 
 enum DtLogLevel : uint32_t {
@@ -37,6 +38,7 @@ enum DtLogLevel : uint32_t {
 };
 
 typedef void (*DtGraphicsRowFn)(void* settings_ptr, float row_height, void* user_data);
+typedef void (*DtModSettingsSectionFn)(float row_height, void* user_data);
 
 typedef struct DtModChoice {
     const char* id;
@@ -116,7 +118,34 @@ typedef struct DtHostApi {
      * Save an enabled flag for every row in that same order for the next launch. */
     bool (*read_mod_choice)(size_t index, DtModChoice* choice);
     uint32_t (*save_mod_choices)(const uint8_t* enabled, size_t count);
+
+    /* Optional ABI v1 tail (after save_mod_choices). Check struct_size before using it.
+     * Register a titled section inside the native MOD SETTINGS submenu accessible from
+     * both the ESC Pause Menu and the Main Menu. */
+    uint32_t (*register_mod_settings_section)(
+        const char* title,
+        DtModSettingsSectionFn callback,
+        void* user_data
+    );
+
+    /* Optional ABI v1 tail (after register_mod_settings_section). Check struct_size before using it.
+     * Transactional inter-mod service registry: lets runtime/framework plugins publish versioned
+     * C vtables (e.g. "dt.engine_sounds", "dt.vehicle_framework") without breaking dt_mod_init-only
+     * PE export hygiene. Services registered during a failed dt_mod_init() are rolled back. */
+    uint32_t (*register_service)(
+        const char* name,
+        uint32_t version,
+        const void* service_ptr
+    );
+    const void* (*query_service)(
+        const char* name,
+        uint32_t min_version,
+        uint32_t* out_version
+    );
 } DtHostApi;
+
+#define DT_HOST_HAS_FIELD(api, field) \
+    ((api) != NULL && (api)->struct_size >= (offsetof(DtHostApi, field) + sizeof((api)->field)))
 
 typedef uint32_t (*DtModInitFn)(const DtHostApi* api);
 

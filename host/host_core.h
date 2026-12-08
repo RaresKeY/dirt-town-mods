@@ -1,0 +1,993 @@
+#pragma once
+/* Dirt Town Native Mod Loader — Freestanding Core Logic (host_core.h)
+ *
+ * Pure, zero-CRT, Win32-independent logic shared between host/host.cpp (version.dll)
+ * and native ASan+UBSan unit tests (host/tests/test_host_core.cpp):
+ *   - Depth- and string-aware JSON manifest parsing (including nested plugin.priority)
+ *   - Overflow-safe dt_mods.toml parsing
+ *   - Symmetric conflict resolution, transitive requires closure, cycle detection,
+ *     and priority-guided topological load ordering
+ *   - Distinct DT_MOD_ERR_CONFLICT vs DT_MOD_ERR_MISSING_REQUIREMENT validation
+ *   - Byte-range non-overlap verification and transactional hook/patch rollback
+ */
+
+#include "../sdk/dt_mod_api.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace dt_host {
+
+constexpr size_t kTrampolineCapacity = 128 * 1024;
+constexpr size_t kMaxHooks = 512;
+constexpr size_t kMaxGraphicsRows = 64;
+constexpr size_t kMaxModSettingsSections = 32;
+constexpr size_t kMaxServices = 32;
+constexpr size_t kMaxMods = 64;
+constexpr size_t kMaxPath = 512;
+constexpr size_t kMaxJsonBytes = 16384;
+constexpr size_t kConfigCapacity = 16384;
+constexpr size_t kMaxTxWrites = 256;
+constexpr size_t kMaxTxChainUpdates = 128;
+
+enum class SkipReason : uint8_t {
+    None = 0u,
+    Disabled = 1u,
+    UnsupportedBuild = 2u,
+    Conflict = 3u,
+    MissingRequirement = 4u,
+    Cycle = 5u,
+    InitFailed = 6u,
+};
+
+struct DiscoveredPlugin {
+    char id[64];
+    char name[96];
+    char dll_rel[128];
+    char req_build[32];
+    char req_sha[65];
+    char supported_shas[1024];
+    char conflicts[2304];
+    char requires_list[1024];
+    int32_t priority;
+    bool enabled;             // Configured choice (preserved for F6 UI)
+    bool allow_unknown_build;
+    bool runtime_active;      // True only after dt_mod_init returns DT_MOD_OK
+    SkipReason skip_reason;
+    char skip_detail[64];     // Conflicting or missing dependency id
+};
+
+inline size_t cstr_len(const char* s) {
+    size_t n = 0;
+    while (s && s[n])
+        ++n;
+    return n;
+}
+
+inline bool cstr_eq(const char* a, const char* b) {
+    if (!a || !b)
+        return false;
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+inline bool bytes_equal(const char* left, const char* right, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        if (left[i] != right[i])
+            return false;
+    }
+    return true;
+}
+
+inline int cstr_cmp(const char* a, const char* b) {
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i])
+            return static_cast<unsigned char>(a[i]) < static_cast<unsigned char>(b[i]) ? -1 : 1;
+        ++i;
+    }
+    return a[i] == b[i] ? 0 : (a[i] ? 1 : -1);
+}
+
+inline char to_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline bool cstr_eq_ci(const char* a, const char* b) {
+    if (!a || !b)
+        return false;
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (to_lower(a[i]) != to_lower(b[i]))
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+inline void cstr_copy(char* dst, size_t cap, const char* src) {
+    if (!cap)
+        return;
+    size_t i = 0;
+    if (src) {
+        while (i + 1 < cap && src[i]) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+inline bool cstr_append(char* dst, size_t cap, const char* src) {
+    size_t pos = cstr_len(dst);
+    for (size_t i = 0; src && src[i]; ++i) {
+        if (pos + 1 >= cap) {
+            dst[pos] = '\0';
+            return false;
+        }
+        dst[pos++] = src[i];
+    }
+    dst[pos] = '\0';
+    return true;
+}
+
+inline void cstr_append_u32(char* dst, size_t cap, uint32_t v) {
+    char tmp[16];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v && n < sizeof(tmp)) {
+            tmp[n++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    char rev[16];
+    for (size_t i = 0; i < n; ++i)
+        rev[i] = tmp[n - 1 - i];
+    rev[n] = '\0';
+    cstr_append(dst, cap, rev);
+}
+
+inline bool is_safe_segment(const char* s) {
+    if (!s || !s[0])
+        return false;
+    bool prev_dot = false;
+    for (size_t i = 0; s[i]; ++i) {
+        const char c = s[i];
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                     || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok)
+            return false;
+        if (c == '.' && prev_dot)
+            return false;
+        prev_dot = (c == '.');
+    }
+    return s[0] != '.';
+}
+
+inline bool is_json_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+inline bool is_json_delim(char c) {
+    return c == '\0' || is_json_ws(c) || c == ',' || c == '}' || c == ']';
+}
+
+/* Depth- and string-aware JSON object member lookup.
+ * Searches ONLY direct keys of the JSON object beginning at `obj_start` (which may have
+ * leading whitespace before '{'). Skips nested objects, arrays, and string values cleanly. */
+inline const char* find_json_member(const char* obj_start, const char* key) {
+    if (!obj_start || !key || !key[0])
+        return nullptr;
+    const size_t klen = cstr_len(key);
+    const char* p = obj_start;
+    while (is_json_ws(*p))
+        ++p;
+    if (*p != '{')
+        return nullptr;
+    ++p;
+
+    auto skip_ws = [&]() {
+        while (is_json_ws(*p))
+            ++p;
+    };
+    auto skip_string = [&]() -> bool {
+        if (*p != '"')
+            return false;
+        ++p;
+        while (*p) {
+            if (*p == '\\') {
+                ++p;
+                if (!*p)
+                    return false;
+                ++p;
+                continue;
+            }
+            if (*p == '"') {
+                ++p;
+                return true;
+            }
+            ++p;
+        }
+        return false;
+    };
+    auto skip_value = [&]() -> bool {
+        skip_ws();
+        if (*p == '"')
+            return skip_string();
+        if (*p == '{' || *p == '[') {
+            int depth = 0;
+            while (*p) {
+                if (*p == '"') {
+                    if (!skip_string())
+                        return false;
+                    continue;
+                }
+                if (*p == '{' || *p == '[')
+                    ++depth;
+                else if (*p == '}' || *p == ']') {
+                    --depth;
+                    if (depth == 0) {
+                        ++p;
+                        return true;
+                    }
+                }
+                ++p;
+            }
+            return false;
+        }
+        while (*p && !is_json_delim(*p))
+            ++p;
+        return true;
+    };
+
+    for (;;) {
+        skip_ws();
+        if (*p == '}' || *p == '\0')
+            return nullptr;
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '"')
+            return nullptr;
+        const char* kstart = p + 1;
+        if (!skip_string())
+            return nullptr;
+        const size_t actual_klen = static_cast<size_t>((p - 1) - kstart);
+        skip_ws();
+        if (*p != ':')
+            return nullptr;
+        ++p;
+        skip_ws();
+        if (actual_klen == klen && bytes_equal(kstart, key, klen))
+            return p;
+        if (!skip_value())
+            return nullptr;
+    }
+}
+
+inline bool extract_json_string_in(const char* obj_start, const char* key, char* out, size_t cap) {
+    if (!cap)
+        return false;
+    out[0] = '\0';
+    const char* value = find_json_member(obj_start, key);
+    if (!value || *value != '"')
+        return false;
+    ++value;
+    size_t length = 0;
+    while (*value && *value != '"') {
+        char ch = *value++;
+        if (ch == '\\') {
+            if (!*value) {
+                out[0] = '\0';
+                return false;
+            }
+            const char esc = *value++;
+            if (esc == 'n') ch = '\n';
+            else if (esc == 'r') ch = '\r';
+            else if (esc == 't') ch = '\t';
+            else ch = esc;
+        }
+        if (length + 1 >= cap) {
+            out[0] = '\0';
+            return false;
+        }
+        out[length++] = ch;
+    }
+    if (*value != '"') {
+        out[0] = '\0';
+        return false;
+    }
+    out[length] = '\0';
+    return true;
+}
+
+inline bool extract_json_bool_in(const char* obj_start, const char* key, bool& out_val) {
+    const char* value = find_json_member(obj_start, key);
+    if (!value)
+        return false;
+    if (bytes_equal(value, "true", 4u) && is_json_delim(value[4])) {
+        out_val = true;
+        return true;
+    }
+    if (bytes_equal(value, "false", 5u) && is_json_delim(value[5])) {
+        out_val = false;
+        return true;
+    }
+    return false;
+}
+
+inline bool parse_i32_checked(const char* s, size_t len, int32_t& out_val) {
+    if (!s || len == 0)
+        return false;
+    bool neg = false;
+    size_t p = 0;
+    if (s[0] == '-') {
+        neg = true;
+        p = 1;
+    } else if (s[0] == '+') {
+        p = 1;
+    }
+    if (p >= len)
+        return false;
+    uint64_t acc = 0;
+    const uint64_t limit = neg ? 2147483648ull : 2147483647ull;
+    for (; p < len; ++p) {
+        if (s[p] < '0' || s[p] > '9')
+            return false;
+        acc = acc * 10ull + static_cast<uint64_t>(s[p] - '0');
+        if (acc > limit)
+            return false;
+    }
+    if (neg) {
+        out_val = (acc == 2147483648ull) ? (-2147483647 - 1) : -static_cast<int32_t>(acc);
+    } else {
+        out_val = static_cast<int32_t>(acc);
+    }
+    return true;
+}
+
+inline bool extract_json_int32_in(const char* obj_start, const char* key, int32_t& out_val) {
+    const char* value = find_json_member(obj_start, key);
+    if (!value)
+        return false;
+    size_t n = 0;
+    while (value[n] && !is_json_delim(value[n]))
+        ++n;
+    return parse_i32_checked(value, n, out_val);
+}
+
+inline bool extract_json_array_raw_in(const char* obj_start, const char* key, char* out, size_t cap) {
+    if (!cap)
+        return false;
+    out[0] = '\0';
+    const char* value = find_json_member(obj_start, key);
+    if (!value || *value != '[')
+        return false;
+    ++value;
+    size_t length = 0;
+    bool in_str = false;
+    int depth = 1;
+    while (value[length]) {
+        const char c = value[length];
+        if (in_str) {
+            if (c == '\\' && value[length + 1]) {
+                length += 2;
+                continue;
+            }
+            if (c == '"')
+                in_str = false;
+        } else {
+            if (c == '"')
+                in_str = true;
+            else if (c == '[')
+                ++depth;
+            else if (c == ']') {
+                --depth;
+                if (depth == 0)
+                    break;
+            }
+        }
+        ++length;
+    }
+    if (depth != 0 || length + 1 >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    for (size_t i = 0; i < length; ++i)
+        out[i] = value[i];
+    out[length] = '\0';
+    return true;
+}
+
+inline bool json_array_contains_string(const char* raw_array, const char* needle) {
+    const size_t nlen = cstr_len(needle);
+    if (!nlen || !raw_array)
+        return false;
+    const char* cursor = raw_array;
+    while (*cursor) {
+        if (*cursor++ != '"')
+            continue;
+        const char* start = cursor;
+        while (*cursor && *cursor != '"') {
+            if (*cursor == '\\' && cursor[1])
+                cursor += 2;
+            else
+                ++cursor;
+        }
+        if (*cursor != '"')
+            return false;
+        if (static_cast<size_t>(cursor - start) == nlen && bytes_equal(start, needle, nlen))
+            return true;
+        ++cursor;
+    }
+    return false;
+}
+
+/* Parse a discovered plugin's mod.json into `out`. Returns false if not a native plugin
+ * (e.g. shader pack with no plugin.dll) or if manifest fields are invalid/truncated. */
+inline bool parse_plugin_manifest(const char* json_text, const char* dir_id, DiscoveredPlugin& out) {
+    if (!json_text || !dir_id || !is_safe_segment(dir_id))
+        return false;
+    const char* plugin_obj = find_json_member(json_text, "plugin");
+    if (!plugin_obj || *plugin_obj != '{')
+        return false;
+    char dll_rel[128];
+    if (!extract_json_string_in(plugin_obj, "dll", dll_rel, sizeof(dll_rel)) || !is_safe_segment(dll_rel))
+        return false;
+
+    for (size_t i = 0; i < sizeof(out); ++i)
+        reinterpret_cast<uint8_t*>(&out)[i] = 0u;
+
+    cstr_copy(out.id, sizeof(out.id), dir_id);
+    if (!extract_json_string_in(json_text, "name", out.name, sizeof(out.name)) || !out.name[0])
+        cstr_copy(out.name, sizeof(out.name), dir_id);
+    cstr_copy(out.dll_rel, sizeof(out.dll_rel), dll_rel);
+    extract_json_string_in(json_text, "steam_build_id", out.req_build, sizeof(out.req_build));
+    extract_json_string_in(json_text, "stock_exe_sha256", out.req_sha, sizeof(out.req_sha));
+    extract_json_array_raw_in(json_text, "supported_exe_sha256", out.supported_shas, sizeof(out.supported_shas));
+    bool allow_unk = false;
+    if (extract_json_bool_in(json_text, "allow_unknown_build", allow_unk))
+        out.allow_unknown_build = allow_unk;
+    extract_json_array_raw_in(json_text, "conflicts", out.conflicts, sizeof(out.conflicts));
+    extract_json_array_raw_in(json_text, "requires", out.requires_list, sizeof(out.requires_list));
+
+    int32_t prio = 50;
+    if (!extract_json_int32_in(plugin_obj, "priority", prio))
+        prio = 50;
+    out.priority = prio;
+    out.enabled = true;
+    out.runtime_active = false;
+    out.skip_reason = SkipReason::None;
+    return true;
+}
+
+inline bool plugin_supports_exe(const DiscoveredPlugin& p, const char* exe_sha256) {
+    if (!exe_sha256 || !exe_sha256[0])
+        return p.allow_unknown_build;
+    if (!p.req_sha[0] && !p.supported_shas[0])
+        return true;
+    if (p.req_sha[0] && cstr_eq(p.req_sha, exe_sha256))
+        return true;
+    if (p.supported_shas[0] && json_array_contains_string(p.supported_shas, exe_sha256))
+        return true;
+    return p.allow_unknown_build;
+}
+
+inline bool conflicts_with(const DiscoveredPlugin& plugin, const char* id) {
+    return json_array_contains_string(plugin.conflicts, id);
+}
+
+inline bool plugins_conflict(const DiscoveredPlugin& a, const DiscoveredPlugin& b) {
+    return conflicts_with(a, b.id) || conflicts_with(b, a.id);
+}
+
+/* Check whether all IDs in `plugin.requires_list` are present in `flags[k] != 0`.
+ * Rejects malformed or oversized (>63 byte) dependency tokens fail-closed. */
+inline bool requires_satisfied_against(
+    const DiscoveredPlugin& plugin,
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* flags,
+    char* missing_out,
+    size_t missing_cap
+) {
+    if (missing_out && missing_cap)
+        missing_out[0] = '\0';
+    const char* cursor = plugin.requires_list;
+    while (*cursor) {
+        if (*cursor++ != '"')
+            continue;
+        const char* start = cursor;
+        while (*cursor && *cursor != '"')
+            ++cursor;
+        if (*cursor != '"')
+            return false;
+        const size_t len = static_cast<size_t>(cursor - start);
+        ++cursor;
+        if (len == 0 || len >= 64) {
+            if (missing_out && missing_cap)
+                cstr_copy(missing_out, missing_cap, "<invalid>");
+            return false;
+        }
+        char dep[64];
+        for (size_t b = 0; b < len; ++b)
+            dep[b] = start[b];
+        dep[len] = '\0';
+        bool found = false;
+        for (size_t k = 0; k < count; ++k) {
+            const bool is_on = flags ? (flags[k] != 0) : mods[k].enabled;
+            if (is_on && cstr_eq(mods[k].id, dep)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (missing_out && missing_cap)
+                cstr_copy(missing_out, missing_cap, dep);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Validate a checkbox selection array (`enabled[0..count-1]`).
+ * Returns DT_MOD_OK, DT_MOD_ERR_CONFLICT, or DT_MOD_ERR_MISSING_REQUIREMENT. */
+inline uint32_t validate_mod_choices(
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* enabled,
+    char* detail_out = nullptr,
+    size_t detail_cap = 0
+) {
+    if (detail_out && detail_cap)
+        detail_out[0] = '\0';
+    for (size_t i = 0; i < count; ++i) {
+        if (!enabled[i])
+            continue;
+        for (size_t j = 0; j < i; ++j) {
+            if (enabled[j] && plugins_conflict(mods[i], mods[j])) {
+                if (detail_out && detail_cap)
+                    cstr_copy(detail_out, detail_cap, mods[j].id);
+                return DT_MOD_ERR_CONFLICT;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!enabled[i])
+            continue;
+        if (!requires_satisfied_against(mods[i], mods, count, enabled, detail_out, detail_cap))
+            return DT_MOD_ERR_MISSING_REQUIREMENT;
+    }
+    return DT_MOD_OK;
+}
+
+inline void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t count) {
+    enum Sec { sec_none, sec_enabled, sec_priority };
+    Sec sec = sec_none;
+    size_t pos = 0;
+    while (text && text[pos]) {
+        size_t eol = pos;
+        while (text[eol] && text[eol] != '\n')
+            ++eol;
+        size_t s = pos;
+        while (s < eol && (text[s] == ' ' || text[s] == '\t' || text[s] == '\r'))
+            ++s;
+        size_t e = eol;
+        bool in_quote = false;
+        for (size_t k = s; k < eol; ++k) {
+            if (text[k] == '"') {
+                in_quote = !in_quote;
+            } else if (text[k] == '#' && !in_quote) {
+                e = k;
+                break;
+            }
+        }
+        while (e > s && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r'))
+            --e;
+        pos = text[eol] ? eol + 1 : eol;
+        if (s >= e)
+            continue;
+        if (text[s] == '[' && text[e - 1] == ']') {
+            char header[32];
+            size_t hl = (e - 1) - (s + 1);
+            if (hl >= sizeof(header))
+                hl = sizeof(header) - 1;
+            for (size_t k = 0; k < hl; ++k)
+                header[k] = text[s + 1 + k];
+            header[hl] = '\0';
+            if (cstr_eq(header, "enabled"))
+                sec = sec_enabled;
+            else if (cstr_eq(header, "priority"))
+                sec = sec_priority;
+            else
+                sec = sec_none;
+            continue;
+        }
+        if (sec == sec_none)
+            continue;
+        size_t eq = s;
+        in_quote = false;
+        while (eq < e) {
+            if (text[eq] == '"')
+                in_quote = !in_quote;
+            else if (text[eq] == '=' && !in_quote)
+                break;
+            ++eq;
+        }
+        if (eq >= e)
+            continue;
+        size_t ks = s, ke = eq;
+        while (ke > ks && (text[ke - 1] == ' ' || text[ke - 1] == '\t'))
+            --ke;
+        if (ke >= ks + 2 && text[ks] == '"' && text[ke - 1] == '"') {
+            ++ks;
+            --ke;
+        }
+        size_t vs = eq + 1, ve = e;
+        while (vs < ve && (text[vs] == ' ' || text[vs] == '\t'))
+            ++vs;
+        char id[64];
+        const size_t il = ke - ks;
+        if (il == 0 || il >= sizeof(id))
+            continue;
+        for (size_t k = 0; k < il; ++k)
+            id[k] = text[ks + k];
+        id[il] = '\0';
+        char val[32];
+        const size_t vl = ve - vs;
+        if (vl == 0 || vl >= sizeof(val))
+            continue;
+        for (size_t k = 0; k < vl; ++k)
+            val[k] = text[vs + k];
+        val[vl] = '\0';
+
+        for (size_t i = 0; i < count; ++i) {
+            if (!cstr_eq(mods[i].id, id))
+                continue;
+            if (sec == sec_enabled) {
+                if (cstr_eq_ci(val, "true"))
+                    mods[i].enabled = true;
+                else if (cstr_eq_ci(val, "false"))
+                    mods[i].enabled = false;
+            } else if (sec == sec_priority) {
+                int32_t parsed = 0;
+                if (parse_i32_checked(val, vl, parsed))
+                    mods[i].priority = parsed;
+            }
+        }
+    }
+}
+
+inline bool plugin_ranks_before(const DiscoveredPlugin& a, const DiscoveredPlugin& b) {
+    if (a.priority != b.priority)
+        return a.priority > b.priority;
+    return cstr_cmp(a.id, b.id) < 0;
+}
+
+inline void sort_plugins_by_priority(DiscoveredPlugin* mods, size_t count) {
+    for (size_t i = 1; i < count; ++i) {
+        DiscoveredPlugin key = mods[i];
+        size_t j = i;
+        while (j > 0 && plugin_ranks_before(key, mods[j - 1])) {
+            mods[j] = mods[j - 1];
+            --j;
+        }
+        mods[j] = key;
+    }
+}
+
+/* Plan deterministic startup load order across all discovered plugins:
+ *  1. Sort canonical list by (-priority, id) (preserved as stable UI enumeration order).
+ *  2. Filter disabled and build-incompatible plugins.
+ *  3. Enforce symmetric conflicts (higher-priority / lexicographically earlier plugin wins).
+ *  4. Fixed-point transitive requires closure (prunes dependents of skipped/missing mods).
+ *  5. Priority-guided Kahn topological sort so every dependency initializes strictly before
+ *     its dependents; any remaining cycle members are marked SkipReason::Cycle and excluded.
+ * Writes indices into `mods[]` into `out_order[0..out_count-1]` and returns `out_count`. */
+inline size_t plan_plugin_load_order(
+    DiscoveredPlugin* mods,
+    size_t count,
+    const char* exe_sha256,
+    size_t* out_order,
+    size_t out_cap
+) {
+    sort_plugins_by_priority(mods, count);
+
+    uint8_t eligible[kMaxMods]{};
+    for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+        mods[i].runtime_active = false;
+        mods[i].skip_reason = SkipReason::None;
+        mods[i].skip_detail[0] = '\0';
+        if (!mods[i].enabled) {
+            mods[i].skip_reason = SkipReason::Disabled;
+            continue;
+        }
+        if (!plugin_supports_exe(mods[i], exe_sha256)) {
+            mods[i].skip_reason = SkipReason::UnsupportedBuild;
+            continue;
+        }
+        eligible[i] = 1u;
+    }
+
+    // Symmetric conflict elimination: since `mods` is sorted by (-priority, id),
+    // the earlier eligible plugin wins deterministically.
+    for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+        if (!eligible[i])
+            continue;
+        for (size_t j = 0; j < i; ++j) {
+            if (eligible[j] && plugins_conflict(mods[i], mods[j])) {
+                eligible[i] = 0u;
+                mods[i].skip_reason = SkipReason::Conflict;
+                cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail), mods[j].id);
+                break;
+            }
+        }
+    }
+
+    // Fixed-point transitive requires pruning.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+            if (!eligible[i])
+                continue;
+            char missing[64];
+            if (!requires_satisfied_against(mods[i], mods, count, eligible, missing, sizeof(missing))) {
+                eligible[i] = 0u;
+                mods[i].skip_reason = SkipReason::MissingRequirement;
+                cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail), missing);
+                changed = true;
+            }
+        }
+    }
+
+    // Priority-guided topological ordering: repeatedly pick the lowest-index
+    // (= highest priority, then id) eligible plugin whose dependencies are all placed.
+    uint8_t placed[kMaxMods]{};
+    size_t out_n = 0;
+    for (;;) {
+        size_t pick = kMaxMods;
+        for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+            if (!eligible[i] || placed[i])
+                continue;
+            if (requires_satisfied_against(mods[i], mods, count, placed, nullptr, 0)) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick == kMaxMods)
+            break;
+        placed[pick] = 1u;
+        if (out_order && out_n < out_cap)
+            out_order[out_n++] = pick;
+    }
+
+    // Any remaining eligible plugin participates in (or depends on) a dependency cycle.
+    for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+        if (eligible[i] && !placed[i]) {
+            mods[i].skip_reason = SkipReason::Cycle;
+            cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail), mods[i].id);
+        }
+    }
+    return out_n;
+}
+
+// ============================================================================
+// Hook Table Range / Overlap / Chaining / Transactional Rollback Core
+// ============================================================================
+
+struct CallHookRecord {
+    uint32_t site_rva;
+    uint32_t expected_target_rva;
+    uint8_t opcode;
+    void* current_target;
+};
+
+struct SdlHookRecord {
+    uint32_t thunk_rva;
+    uint32_t slot_rva;
+    void* current_target;
+};
+
+struct JumpHookRecord {
+    uint32_t site_rva;
+    uint32_t length;
+};
+
+struct PatchRecord {
+    uint32_t rva;
+    uint32_t length;
+};
+
+inline bool rva_range_valid(uint32_t rva, size_t len, uint32_t image_size) {
+    if (len == 0 || len > image_size)
+        return false;
+    return rva <= image_size - static_cast<uint32_t>(len);
+}
+
+inline bool ranges_overlap(uint32_t a_start, uint32_t a_len, uint32_t b_start, uint32_t b_len) {
+    const uint64_t a_end = static_cast<uint64_t>(a_start) + a_len;
+    const uint64_t b_end = static_cast<uint64_t>(b_start) + b_len;
+    return static_cast<uint64_t>(a_start) < b_end && static_cast<uint64_t>(b_start) < a_end;
+}
+
+struct TxByteWrite {
+    void* dst;
+    size_t len;
+    uint8_t orig_bytes[32];
+};
+
+struct TxChainUpdate {
+    uint8_t kind; // 1 = call_hook, 2 = sdl_hook
+    size_t index;
+    void* prev_target;
+};
+
+struct ServiceRecord {
+    char name[64];
+    uint32_t version;
+    const void* ptr;
+};
+
+struct ServiceRegistry {
+    ServiceRecord records[kMaxServices];
+    size_t count;
+
+    uint32_t register_service(const char* name, uint32_t version, const void* ptr) {
+        if (!name || !name[0] || !ptr || version == 0u)
+            return DT_MOD_ERR_INVALID_ARG;
+        if (cstr_len(name) >= sizeof(records[0].name))
+            return DT_MOD_ERR_INVALID_ARG;
+        for (size_t i = 0; i < count; ++i) {
+            if (cstr_eq(records[i].name, name))
+                return DT_MOD_ERR_CONFLICT;
+        }
+        if (count >= kMaxServices)
+            return DT_MOD_ERR_LIMIT_REACHED;
+        auto& rec = records[count++];
+        cstr_copy(rec.name, sizeof(rec.name), name);
+        rec.version = version;
+        rec.ptr = ptr;
+        return DT_MOD_OK;
+    }
+
+    const void* query_service(const char* name, uint32_t min_version, uint32_t* out_version) const {
+        if (out_version)
+            *out_version = 0u;
+        if (!name || !name[0])
+            return nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            if (cstr_eq(records[i].name, name)) {
+                if (records[i].version < min_version)
+                    return nullptr;
+                if (out_version)
+                    *out_version = records[i].version;
+                return records[i].ptr;
+            }
+        }
+        return nullptr;
+    }
+
+    void rollback_to(size_t saved_count) {
+        if (saved_count < count) {
+            for (size_t i = saved_count; i < count; ++i) {
+                records[i].name[0] = '\0';
+                records[i].version = 0u;
+                records[i].ptr = nullptr;
+            }
+            count = saved_count;
+        }
+    }
+};
+
+struct HookTransaction {
+    bool active;
+    bool overflowed;
+    size_t saved_call_count;
+    size_t saved_sdl_count;
+    size_t saved_jump_count;
+    size_t saved_patch_count;
+    size_t saved_graphics_row_count;
+    size_t saved_mod_settings_count;
+    size_t saved_service_count;
+    size_t saved_trampoline_used;
+    bool saved_graphics_tail_hooked;
+    bool saved_mod_settings_hooked;
+    void* saved_stock_graphics_tail;
+    size_t write_count;
+    TxByteWrite writes[kMaxTxWrites];
+    size_t chain_count;
+    TxChainUpdate chains[kMaxTxChainUpdates];
+
+    void begin(size_t call_n, size_t sdl_n, size_t jump_n, size_t patch_n,
+               size_t gfx_n, size_t tramp_used, bool gfx_hooked, void* gfx_tail,
+               size_t mod_settings_n = 0, bool mod_settings_hooked = false,
+               size_t service_n = 0) {
+        active = true;
+        overflowed = false;
+        saved_call_count = call_n;
+        saved_sdl_count = sdl_n;
+        saved_jump_count = jump_n;
+        saved_patch_count = patch_n;
+        saved_graphics_row_count = gfx_n;
+        saved_mod_settings_count = mod_settings_n;
+        saved_service_count = service_n;
+        saved_trampoline_used = tramp_used;
+        saved_graphics_tail_hooked = gfx_hooked;
+        saved_mod_settings_hooked = mod_settings_hooked;
+        saved_stock_graphics_tail = gfx_tail;
+        write_count = 0;
+        chain_count = 0;
+    }
+
+    void record_write(void* dst, const uint8_t* orig, size_t len) {
+        if (!active)
+            return;
+        if (write_count >= kMaxTxWrites || len > 32) {
+            overflowed = true;
+            return;
+        }
+        auto& w = writes[write_count++];
+        w.dst = dst;
+        w.len = len;
+        for (size_t i = 0; i < len; ++i)
+            w.orig_bytes[i] = orig[i];
+    }
+
+    void record_chain(uint8_t kind, size_t index, void* prev_target) {
+        if (!active)
+            return;
+        if (chain_count >= kMaxTxChainUpdates) {
+            overflowed = true;
+            return;
+        }
+        chains[chain_count++] = {kind, index, prev_target};
+    }
+
+    void commit() {
+        active = false;
+        overflowed = false;
+        write_count = 0;
+        chain_count = 0;
+    }
+};
+
+/* Cross-table overlap detector: returns true if [rva, rva + len) overlaps any existing hook
+ * (excluding exact-match chainable site if `allow_call_rva` or `allow_sdl_rva` is set). */
+inline bool has_hook_overlap(
+    uint32_t rva,
+    uint32_t len,
+    const CallHookRecord* calls, size_t call_n,
+    const SdlHookRecord* sdls, size_t sdl_n,
+    const JumpHookRecord* jumps, size_t jump_n,
+    uint32_t allow_call_rva = 0xFFFFFFFFu,
+    uint32_t allow_sdl_rva = 0xFFFFFFFFu
+) {
+    for (size_t i = 0; i < jump_n; ++i) {
+        if (ranges_overlap(rva, len, jumps[i].site_rva, jumps[i].length))
+            return true;
+    }
+    for (size_t i = 0; i < call_n; ++i) {
+        if (calls[i].site_rva == allow_call_rva && len == 5u)
+            continue;
+        if (ranges_overlap(rva, len, calls[i].site_rva, 5u))
+            return true;
+    }
+    for (size_t i = 0; i < sdl_n; ++i) {
+        if (sdls[i].thunk_rva == allow_sdl_rva && len == 7u)
+            continue;
+        if (ranges_overlap(rva, len, sdls[i].thunk_rva, 7u))
+            return true;
+    }
+    return false;
+}
+
+} // namespace dt_host

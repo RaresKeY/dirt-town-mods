@@ -69,10 +69,12 @@ class ProviderSpec:
 @dataclass(frozen=True)
 class ShaderPackSpec:
     patches_dir: str
-    mod_toml: str
+    mod_toml: str | None
     atlas: str | None
     patch_files: tuple[str, ...]
     priority: int
+    procedural_patches_dir: str | None = None
+    procedural_patch_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,10 @@ class ModPackage:
     supported_exe_sha256: tuple[str, ...] = ()
     supported_builds: tuple[str, ...] = ()
     allow_unknown_build: bool = False
+
+    @property
+    def is_plugin(self) -> bool:
+        return self.plugin_dll is not None
 
     @property
     def is_shader_pack(self) -> bool:
@@ -374,8 +380,6 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
     mod_root_resolved = mod_dir.resolve()
     plugin_cfg = raw.get("plugin")
     sp_cfg = raw.get("shader_pack")
-    if isinstance(plugin_cfg, dict) and isinstance(sp_cfg, dict):
-        raise ValueError(f"Manifest cannot declare both plugin and shader_pack in {manifest_path}")
     if not isinstance(plugin_cfg, dict) and not isinstance(sp_cfg, dict):
         raise ValueError(f"Missing plugin or shader_pack section in {manifest_path}")
 
@@ -383,6 +387,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
     dll_name = ""
     abi_ver = HOST_ABI_VERSION
     shader_pack: ShaderPackSpec | None = None
+    default_prio = 50
 
     if isinstance(plugin_cfg, dict):
         dll_name = plugin_cfg.get("dll", "")
@@ -398,30 +403,43 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         if abi_ver != HOST_ABI_VERSION:
             raise ValueError(f"Plugin {mod_id} targets ABI v{abi_ver}; this host supports ABI v{HOST_ABI_VERSION}")
         default_prio = int(plugin_cfg.get("priority", 50))
-    else:
-        assert isinstance(sp_cfg, dict)
-        patches_rel = _safe_relpath(str(sp_cfg.get("patches_dir", "patches")))
-        patches_dir = (mod_dir / patches_rel).resolve()
-        if patches_dir.is_symlink() or not patches_dir.is_dir() or not patches_dir.is_relative_to(mod_root_resolved):
-            raise ValueError(f"Missing or invalid shader patches directory in {manifest_path}")
-        if any(p.suffix.lower() == ".dxil" for p in patches_dir.iterdir() if p.is_file()):
-            raise ValueError(f"Raw .dxil shader files are forbidden in shader packs ({manifest_path}); use .dxilpatch")
-        patch_files: list[str] = []
-        for candidate in sorted(patches_dir.iterdir()):
-            if not candidate.is_file() or candidate.is_symlink() or candidate.suffix.lower() != ".dxilpatch":
-                continue
-            stem = candidate.stem
-            if not PATCH_STEM_PATTERN.fullmatch(stem):
-                raise ValueError(f"Invalid shader patch stem {stem!r} in {manifest_path}")
-            dxilpatch.inspect_dxil_patch(candidate.read_bytes())
-            patch_files.append((patches_rel / candidate.name).as_posix())
-        if not patch_files:
-            raise ValueError(f"Shader pack declares no valid .dxilpatch files in {manifest_path}")
 
-        mod_toml_rel = _safe_relpath(str(sp_cfg.get("mod_toml", "mod.toml")))
-        mod_toml_path = (mod_dir / mod_toml_rel).resolve()
-        if mod_toml_path.is_symlink() or not mod_toml_path.is_file() or not mod_toml_path.is_relative_to(mod_root_resolved):
-            raise ValueError(f"Missing or invalid mod.toml in {manifest_path}")
+    if isinstance(sp_cfg, dict):
+        def _load_patches_dir(rel_spec: str) -> tuple[PurePosixPath, list[str]]:
+            p_rel = _safe_relpath(rel_spec)
+            p_dir = (mod_dir / p_rel).resolve()
+            if p_dir.is_symlink() or not p_dir.is_dir() or not p_dir.is_relative_to(mod_root_resolved):
+                raise ValueError(f"Missing or invalid shader patches directory in {manifest_path}")
+            if any(p.suffix.lower() == ".dxil" for p in p_dir.iterdir() if p.is_file()):
+                raise ValueError(f"Raw .dxil shader files are forbidden in shader packs ({manifest_path}); use .dxilpatch")
+            files: list[str] = []
+            for candidate in sorted(p_dir.iterdir()):
+                if not candidate.is_file() or candidate.is_symlink() or candidate.suffix.lower() != ".dxilpatch":
+                    continue
+                stem = candidate.stem
+                if not PATCH_STEM_PATTERN.fullmatch(stem):
+                    raise ValueError(f"Invalid shader patch stem {stem!r} in {manifest_path}")
+                dxilpatch.inspect_dxil_patch(candidate.read_bytes())
+                files.append((p_rel / candidate.name).as_posix())
+            if not files:
+                raise ValueError(f"Shader pack declares no valid .dxilpatch files in {manifest_path}")
+            return p_rel, files
+
+        patches_rel, patch_files = _load_patches_dir(str(sp_cfg.get("patches_dir", "patches")))
+
+        proc_rel_str: str | None = None
+        proc_patch_files: list[str] = []
+        if sp_cfg.get("procedural_patches_dir"):
+            proc_rel, proc_patch_files = _load_patches_dir(str(sp_cfg["procedural_patches_dir"]))
+            proc_rel_str = proc_rel.as_posix()
+
+        mod_toml_str: str | None = None
+        if sp_cfg.get("mod_toml") is not None or not isinstance(plugin_cfg, dict):
+            mod_toml_rel = _safe_relpath(str(sp_cfg.get("mod_toml", "mod.toml")))
+            mod_toml_path = (mod_dir / mod_toml_rel).resolve()
+            if mod_toml_path.is_symlink() or not mod_toml_path.is_file() or not mod_toml_path.is_relative_to(mod_root_resolved):
+                raise ValueError(f"Missing or invalid mod.toml in {manifest_path}")
+            mod_toml_str = mod_toml_rel.as_posix()
 
         atlas_rel_str: str | None = None
         if sp_cfg.get("atlas"):
@@ -432,13 +450,17 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             _validate_dtmat_file(atlas_path)
             atlas_rel_str = atlas_rel.as_posix()
 
-        default_prio = int(sp_cfg.get("priority", 50))
+        sp_prio = int(sp_cfg.get("priority", default_prio))
+        if not isinstance(plugin_cfg, dict):
+            default_prio = sp_prio
         shader_pack = ShaderPackSpec(
             patches_dir=patches_rel.as_posix(),
-            mod_toml=mod_toml_rel.as_posix(),
+            mod_toml=mod_toml_str,
             atlas=atlas_rel_str,
             patch_files=tuple(patch_files),
-            priority=default_prio,
+            priority=sp_prio,
+            procedural_patches_dir=proc_rel_str,
+            procedural_patch_files=tuple(proc_patch_files),
         )
 
     conflicts: list[str] = []
@@ -552,6 +574,138 @@ def discover_mods(kit_dir: Path, data_dir: Path) -> list[ModPackage]:
                 continue
             found[pkg.id] = pkg
     return sorted(found.values(), key=lambda m: (-m.default_priority, m.name.lower(), m.id))
+
+
+def format_mod_summary(mod: ModPackage) -> str:
+    """Format a uniform multi-line mod details summary shared by Qt and Tk UIs."""
+    conflict_txt = f" · Exclusive with: {', '.join(mod.conflicts)}" if mod.conflicts else ""
+    req_txt = f" · Requires: {', '.join(mod.requires)}" if mod.requires else ""
+    if mod.is_plugin and mod.shader_pack:
+        atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
+        total_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.patch_files})
+        proc_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.procedural_patch_files})
+        extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
+        kind_txt = f"Plugin + Shaders: mods/{mod.id}/{mod.plugin_dll_name} ({total_sh} PBR{extra_proc}{atlas_txt})"
+    elif mod.shader_pack:
+        atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
+        kind_txt = f"Shader pack: mods/{mod.id}/ ({len(mod.shader_pack.patch_files)} shaders{atlas_txt})"
+    else:
+        kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
+    builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
+    build_lbl = "Target builds" if len(mod.supported_builds) > 1 else "Target build"
+    return f"{mod.summary}\n{kind_txt} · {build_lbl} {builds_txt}{req_txt}{conflict_txt}."
+
+
+def reconcile_mod_selection(
+    mods: list[ModPackage],
+    enabled_ids: set[str],
+    toggled_id: str | None = None,
+    toggled_state: bool | None = None,
+) -> tuple[set[str], list[str]]:
+    """Inductively maintain a conflict-free, transitively requires-closed mod selection.
+
+    Returns (updated_enabled_ids, log_messages).
+    - When `toggled_id` is enabled: enables its transitive `requires` closure (rejecting
+      cleanly if any required mod is missing or internally conflicts), then unchecks any
+      mod conflicting with the enabled closure and prunes orphaned dependents.
+    - When `toggled_id` is disabled: unchecks `toggled_id` and transitively unchecks every
+      enabled mod whose `requires` chain depends on it.
+    - When `toggled_id is None`: resolves conflicts in canonical `mods` priority order and
+      prunes any mod with unsatisfied `requires` (e.g. after merging `saved_ingame_choices`).
+    """
+    by_id: dict[str, ModPackage] = {m.id: m for m in mods}
+    result: set[str] = {mid for mid in enabled_ids if mid in by_id}
+    notes: list[str] = []
+
+    def conflicts(a_id: str, b_id: str) -> bool:
+        a, b = by_id[a_id], by_id[b_id]
+        return b_id in a.conflicts or a_id in b.conflicts
+
+    def prune_unsatisfied(reason_fmt: str) -> None:
+        changed = True
+        while changed:
+            changed = False
+            for m in mods:
+                if m.id not in result:
+                    continue
+                missing = [dep for dep in m.requires if dep not in result]
+                if missing:
+                    result.remove(m.id)
+                    notes.append(reason_fmt.format(mod=m.name, deps=", ".join(missing)))
+                    changed = True
+
+    if toggled_id is not None and toggled_id in by_id:
+        chosen = by_id[toggled_id]
+        if toggled_state:
+            # Compute full transitive requires closure of `chosen`.
+            closure: list[str] = []
+            seen: set[str] = set()
+            stack = [chosen.id]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                if cur not in by_id:
+                    notes.append(
+                        f"Cannot enable {chosen.name}: required mod '{cur}' is not imported."
+                    )
+                    result.discard(chosen.id)
+                    prune_unsatisfied("Unchecked {mod} (missing required {deps}).")
+                    return result, notes
+                seen.add(cur)
+                closure.append(cur)
+                for dep in by_id[cur].requires:
+                    if dep not in seen:
+                        stack.append(dep)
+
+            # Reject internally contradictory requirement chains (A requires B and A conflicts with B).
+            for idx, a_id in enumerate(closure):
+                for b_id in closure[idx + 1:]:
+                    if conflicts(a_id, b_id):
+                        notes.append(
+                            f"Cannot enable {chosen.name}: dependency {by_id[a_id].name} conflicts with {by_id[b_id].name}."
+                        )
+                        result.discard(chosen.id)
+                        prune_unsatisfied("Unchecked {mod} (missing required {deps}).")
+                        return result, notes
+
+            for cid in closure:
+                if cid not in result:
+                    result.add(cid)
+                    if cid != chosen.id:
+                        notes.append(f"Auto-enabled {by_id[cid].name} (required by {chosen.name}).")
+
+            # Symmetrically uncheck any previously enabled mod conflicting with the new closure.
+            for other in mods:
+                if other.id in seen or other.id not in result:
+                    continue
+                hit = next((cid for cid in closure if conflicts(other.id, cid)), None)
+                if hit is not None:
+                    result.remove(other.id)
+                    notes.append(f"Unchecked {other.name} (conflicts with {by_id[hit].name}).")
+
+            # Prune any mod whose dependency was unchecked by conflict resolution.
+            prune_unsatisfied("Unchecked {mod} (required {deps} was disabled).")
+            return result, notes
+
+        # Unchecking `chosen`: remove it and transitively uncheck all dependents.
+        result.discard(chosen.id)
+        prune_unsatisfied("Unchecked {mod} (requires {deps}).")
+        return result, notes
+
+    # Startup / reload reconciliation: higher-priority mods win conflicts, then prune requires.
+    kept: set[str] = set()
+    for m in mods:
+        if m.id not in result:
+            continue
+        blocker = next((k for k in kept if conflicts(m.id, k)), None)
+        if blocker is not None:
+            notes.append(f"Unchecked {m.name} (conflicts with {by_id[blocker].name}).")
+            continue
+        kept.add(m.id)
+    result = kept
+    prune_unsatisfied("Unchecked {mod} (missing required {deps}).")
+    return result, notes
 
 
 def default_enabled_for_mod(
@@ -698,6 +852,27 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
                     mod_id for mod_id in meta.get("managed_mods", active)
                     if overrides.get(mod_id, mod_id in baseline)
                 ]
+                # Cross-domain consistency: if in-game choices disabled a required plugin
+                # (e.g. material-runtime), drop dependent mods (e.g. shader packs) from active_mods.
+                mods_dir = game_dir / "mods"
+                req_map: dict[str, list[str]] = {}
+                for mid in active:
+                    mpath = mods_dir / mid / "mod.json"
+                    if mpath.is_file() and not mpath.is_symlink():
+                        try:
+                            raw_m = json.loads(mpath.read_text(encoding="utf-8"))
+                            req_map[mid] = [r for r in raw_m.get("requires", []) if isinstance(r, str)]
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                active_set = set(active)
+                changed = True
+                while changed:
+                    changed = False
+                    for mid in list(active_set):
+                        if any(dep not in active_set for dep in req_map.get(mid, ())):
+                            active_set.remove(mid)
+                            changed = True
+                active = [mid for mid in active if mid in active_set]
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -744,11 +919,12 @@ def _format_dt_materials_toml(packs: list[ModPackage], enabled_ids: set[str], pr
     return "\n".join(lines)
 
 
-def _select_shader_patches(mod: ModPackage, game_dir: Path, build_id: str | None) -> dict[str, Path]:
+def _select_shader_patches_from_list(
+    mod: ModPackage, rel_patches: tuple[str, ...], game_dir: Path, build_id: str | None
+) -> dict[str, Path]:
     """Select the matching .dxilpatch per shader stem for the target game build (with hash fallback)."""
-    assert mod.shader_pack is not None
     grouped: dict[str, dict[str | None, Path]] = {}
-    for rel_patch in mod.shader_pack.patch_files:
+    for rel_patch in rel_patches:
         patch_path = mod.root_dir / PurePosixPath(rel_patch)
         m = PATCH_STEM_PATTERN.fullmatch(patch_path.stem)
         if not m:
@@ -780,28 +956,39 @@ def _select_shader_patches(mod: ModPackage, game_dir: Path, build_id: str | None
     return selected
 
 
-def _deploy_shader_pack(mod: ModPackage, game_dir: Path, dst: Path, build_id: str | None = None) -> None:
+def _select_shader_patches(mod: ModPackage, game_dir: Path, build_id: str | None) -> dict[str, Path]:
     assert mod.shader_pack is not None
-    sp = mod.shader_pack
+    return _select_shader_patches_from_list(mod, mod.shader_pack.patch_files, game_dir, build_id)
+
+
+def _reconstruct_patch_set(
+    mod: ModPackage, rel_patches: tuple[str, ...], game_dir: Path, shaders_dst: Path, build_id: str | None
+) -> None:
     stock_shaders_dir = game_dir / "shaders"
     reconstructed: dict[str, bytes] = {}
-    for stem, patch_path in _select_shader_patches(mod, game_dir, build_id).items():
+    for stem, patch_path in _select_shader_patches_from_list(mod, rel_patches, game_dir, build_id).items():
         stock_shader = stock_shaders_dir / f"{stem}.dxil"
         reconstructed[f"{stem}.dxil"] = dxilpatch.apply_dxil_patch(
             stock_shader.read_bytes(), patch_path.read_bytes()
         )
-
-    atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
-    atomic_write(dst / "mod.toml", (mod.root_dir / PurePosixPath(sp.mod_toml)).read_bytes())
-
-    shaders_dst = dst / "shaders"
     shaders_dst.mkdir(parents=True, exist_ok=True)
-    # Remove any stale reconstructed shaders from an older version of this pack.
     for existing in list(shaders_dst.glob("*.dxil")):
         if existing.name not in reconstructed and not existing.is_symlink():
             existing.unlink()
     for fname, dxil_bytes in reconstructed.items():
         atomic_write(shaders_dst / fname, dxil_bytes)
+
+
+def _deploy_shader_pack(mod: ModPackage, game_dir: Path, dst: Path, build_id: str | None = None) -> None:
+    assert mod.shader_pack is not None
+    sp = mod.shader_pack
+    _reconstruct_patch_set(mod, sp.patch_files, game_dir, dst / "shaders", build_id)
+    if sp.procedural_patch_files:
+        _reconstruct_patch_set(mod, sp.procedural_patch_files, game_dir, dst / "shaders_procedural", build_id)
+
+    atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
+    if sp.mod_toml:
+        atomic_write(dst / "mod.toml", (mod.root_dir / PurePosixPath(sp.mod_toml)).read_bytes())
 
     atlas_dst = dst / "materials.dtmat"
     if sp.atlas:
@@ -923,7 +1110,7 @@ def deploy_to_steam(
         installed = list(enabled_mods)
         if INGAME_CONTROL_ID in enabled_ids:
             for mod in discover_mods(kit_dir, data_dir):
-                if mod.id in enabled_ids or mod.is_shader_pack:
+                if mod.id in enabled_ids or not mod.is_plugin or mod.is_shader_pack:
                     continue
                 if not mod.supports_exe(exe_hash):
                     continue
@@ -941,6 +1128,10 @@ def deploy_to_steam(
         for mod in installed:
             if mod.shader_pack is not None:
                 _select_shader_patches(mod, game_dir, active_build)
+                if mod.shader_pack.procedural_patch_files:
+                    _select_shader_patches_from_list(
+                        mod, mod.shader_pack.procedural_patch_files, game_dir, active_build
+                    )
 
         # Read previous deployment state so removed mods/providers are cleaned cleanly.
         prev_mods: set[str] = set()
@@ -973,7 +1164,7 @@ def deploy_to_steam(
             dst.mkdir(parents=True, exist_ok=True)
             if mod.is_shader_pack:
                 _deploy_shader_pack(mod, game_dir, dst, build_id=active_build)
-            else:
+            if mod.is_plugin:
                 assert mod.plugin_dll is not None
                 atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
                 atomic_write(dst / mod.plugin_dll_name, mod.plugin_dll.read_bytes())
@@ -991,19 +1182,22 @@ def deploy_to_steam(
         for fname, content in providers.items():
             atomic_write(game_dir / fname, content)
 
-        # 4. Write dt_mods.toml (native plugins), dt_materials.toml (shader packs), and loader state receipt.
+        # 4. Write dt_mods.toml (native plugins), dt_materials.toml (standalone packs), and state receipt.
         ordered = sorted(installed, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
-        native_plugins = [m for m in ordered if not m.is_shader_pack]
-        shader_packs = [m for m in ordered if m.is_shader_pack]
+        native_plugins = [m for m in ordered if m.is_plugin]
+        standalone_packs = [m for m in ordered if m.is_shader_pack and not m.is_plugin]
+        has_hybrid_materials = any(m.is_plugin and m.is_shader_pack for m in ordered)
         atomic_write(
             game_dir / CONFIG_FILENAME,
             _format_dt_mods_toml(native_plugins, enabled_ids, priorities).encode("utf-8"),
         )
         mat_cfg = game_dir / MATERIALS_CONFIG_FILENAME
-        if shader_packs:
-            atomic_write(mat_cfg, _format_dt_materials_toml(shader_packs, enabled_ids, priorities).encode("utf-8"))
+        if standalone_packs:
+            atomic_write(mat_cfg, _format_dt_materials_toml(standalone_packs, enabled_ids, priorities).encode("utf-8"))
         elif mat_cfg.is_file() and not mat_cfg.is_symlink():
-            mat_cfg.unlink()
+            keep_toggles = has_hybrid_materials and "[toggles]" in mat_cfg.read_text(encoding="utf-8", errors="replace")
+            if not keep_toggles:
+                mat_cfg.unlink()
 
         state = {
             "schema": 2,

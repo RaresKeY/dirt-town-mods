@@ -34,6 +34,7 @@ KNOWN_ZIP_STEMS: dict[str, str] = {
     "dlss": "dirt-town-dlss-dlaa",
 }
 KNOWN_SHADER_SUBDIRS: dict[str, str] = {
+    "materials": "combined-v2",
     "surface-shaders": "shaders-v2",
     "textures-atlas": "textures-v2",
     "materials-combined": "combined-v2",
@@ -70,6 +71,8 @@ class ShaderPackReleaseSpec:
     zip_stem: str
     source_subdir: str
     has_atlas: bool
+    has_plugin: bool = False
+    procedural_subdir: str | None = None
 
 
 def _plugin_needs_dxc(mod_dir: Path) -> bool:
@@ -105,6 +108,8 @@ def discover_release_specs(root: Path = ROOT) -> tuple[tuple[PluginReleaseSpec, 
                     zip_stem=zip_stem,
                     source_subdir=KNOWN_SHADER_SUBDIRS.get(slug, slug),
                     has_atlas=bool(sp.get("atlas")),
+                    has_plugin=isinstance(raw.get("plugin"), dict),
+                    procedural_subdir="shaders-v2" if sp.get("procedural_patches_dir") else None,
                 )
             )
         else:
@@ -385,19 +390,43 @@ def build_shader_pack_zip(
 
     entries: dict[str, tuple[bytes, int]] = {
         "mod.json": read_entry(mod_dir / "mod.json"),
-        "mod.toml": read_entry(mod_dir / "mod.toml"),
         "dxilpatch.py": read_entry(ROOT / "loader/dxilpatch.py"),
         "build.py": read_entry(mod_dir / "build.py"),
-        "install.py": read_entry(mod_dir / "install.py"),
         "README.md": read_entry(mod_dir / "README.md"),
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
+    if (mod_dir / "mod.toml").is_file():
+        entries["mod.toml"] = read_entry(mod_dir / "mod.toml")
+    if (mod_dir / "install.py").is_file():
+        entries["install.py"] = read_entry(mod_dir / "install.py")
+    if spec.has_plugin:
+        dll_name = manifest["plugin"]["dll"]
+        built_dll = work_dir / spec.slug / dll_name
+        builder.build_plugin_dll(built_dll)
+        verify_win64_dll(built_dll)
+        entries[dll_name] = (built_dll.read_bytes(), 0o644)
+        entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
+        for src_file in sorted((mod_dir / "src").iterdir()):
+            if src_file.is_file():
+                entries[f"src/{src_file.name}"] = read_entry(src_file)
+
     primary_by_stem: dict[str, bytes] = {}
     for pfile in patch_files:
         data = pfile.read_bytes()
         entries[f"patches/{pfile.name}"] = (data, 0o644)
         primary_by_stem[pfile.stem] = data
+
+    proc_by_stem: dict[str, bytes] = {}
+    if spec.procedural_subdir:
+        proc_stage = stage / "procedural"
+        proc_stage.mkdir(parents=True, exist_ok=True)
+        proc_src = materials_build_dir / spec.procedural_subdir / "shaders"
+        proc_files = builder.build_procedural_patches(stock_shaders_dir, proc_src, proc_stage)
+        for pfile in proc_files:
+            data = pfile.read_bytes()
+            entries[f"patches_procedural/{pfile.name}"] = (data, 0o644)
+            proc_by_stem[pfile.stem] = data
 
     # Include build-specific .dxilpatch deltas only for shaders whose stock bytecode differs on legacy builds.
     legacy_added = 0
@@ -414,6 +443,16 @@ def build_shader_pack_zip(
             if primary_by_stem.get(pfile.stem) != data:
                 entries[f"patches/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
                 legacy_added += 1
+        if spec.procedural_subdir:
+            legacy_proc_stage = legacy_stage / "procedural"
+            legacy_proc_stage.mkdir(parents=True, exist_ok=True)
+            legacy_proc_src = legacy_mat_dir / spec.procedural_subdir / "shaders"
+            legacy_proc_patches = builder.build_procedural_patches(legacy_stock_dir, legacy_proc_src, legacy_proc_stage)
+            for pfile in legacy_proc_patches:
+                data = pfile.read_bytes()
+                if proc_by_stem.get(pfile.stem) != data:
+                    entries[f"patches_procedural/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
+                    legacy_added += 1
 
     file_entries: dict[str, tuple[Path, int]] = {}
     if atlas_path is not None:
@@ -421,8 +460,9 @@ def build_shader_pack_zip(
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip_with_files(dest, entries, file_entries)
+    proc_txt = f" + {len(proc_by_stem)} procedural" if proc_by_stem else ""
     extra = f" (+{legacy_added} legacy)" if legacy_added else ""
-    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches{extra} -> {dest.name} ({dest.stat().st_size} B)")
+    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches{proc_txt}{extra} -> {dest.name} ({dest.stat().st_size} B)")
     return dest
 
 

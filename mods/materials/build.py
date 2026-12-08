@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Reproducible builder for the unified Dirt Town Materials & Shaders mod (materials.dll + .dxilpatch deltas).
+
+Compiles freestanding Win64 materials.dll using Clang + LLD with zero game files required,
+and encodes clean-room DTDP0001 bit-shifted DXIL delta patches against local stock shaders.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+MOD_DIR = Path(__file__).resolve().parent
+SRC_DIR = MOD_DIR / "src"
+REPO_ROOT = MOD_DIR.parent.parent
+if (MOD_DIR / "dxilpatch.py").is_file():
+    sys.path.insert(0, str(MOD_DIR))
+else:
+    sys.path.insert(0, str(REPO_ROOT / "loader"))
+
+import dxilpatch  # noqa: E402
+
+
+def build_plugin_dll(output_dll: Path) -> Path:
+    output_dll = output_dll.expanduser().resolve()
+    output_dll.parent.mkdir(parents=True, exist_ok=True)
+    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else REPO_ROOT / "sdk"
+
+    with tempfile.TemporaryDirectory(prefix="dt-materials-dll-") as td:
+        work = Path(td)
+        k32_lib = work / "kernel32.lib"
+        core_obj = work / "material_core.obj"
+        rt_obj = work / "material_runtime.obj"
+        cap_obj = work / "capture-renderer.obj"
+
+        subprocess.run(
+            ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
+            check=True,
+        )
+        cxx_flags = [
+            "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{sdk_dir}", f"-I{SRC_DIR}",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
+        ]
+        subprocess.run([*cxx_flags, "-c", str(SRC_DIR / "material_core.cpp"), "-o", str(core_obj)], check=True)
+        subprocess.run([*cxx_flags, "-c", str(SRC_DIR / "material_runtime.cpp"), "-o", str(rt_obj)], check=True)
+        subprocess.run(
+            [
+                "clang", "--target=x86_64-pc-windows-msvc",
+                "-c", str(SRC_DIR / "capture-renderer.S"), "-o", str(cap_obj),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/machine:x64", "/timestamp:0",
+                f"/out:{output_dll}",
+                str(core_obj), str(rt_obj), str(cap_obj), str(k32_lib),
+            ],
+            check=True,
+        )
+    return output_dll
+
+
+def _encode_shader_dir(stock_shaders_dir: Path, target_shaders_dir: Path, out_dir: Path) -> list[Path]:
+    stock_shaders_dir = stock_shaders_dir.expanduser().resolve()
+    target_shaders_dir = target_shaders_dir.expanduser().resolve()
+    out_dir = out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for target in sorted(target_shaders_dir.glob("*.dxil")):
+        stock = stock_shaders_dir / target.name
+        if not stock.is_file():
+            raise FileNotFoundError(f"Missing stock shader {stock}")
+        patch_bytes = dxilpatch.build_dxil_patch(stock.read_bytes(), target.read_bytes())
+        if dxilpatch.apply_dxil_patch(stock.read_bytes(), patch_bytes) != target.read_bytes():
+            raise RuntimeError(f"Delta round-trip failed for {target.name}")
+        dest = out_dir / f"{target.stem}.dxilpatch"
+        dest.write_bytes(patch_bytes)
+        written.append(dest)
+    if not written:
+        raise ValueError(f"No compiled .dxil shaders found in {target_shaders_dir}")
+    return written
+
+
+def build_shader_pack(stock_shaders_dir: Path, pack_dir: Path, out_dir: Path) -> tuple[list[Path], Path]:
+    pack_dir = pack_dir.expanduser().resolve()
+    atlas = pack_dir / "materials.dtmat"
+    if not atlas.is_file():
+        raise FileNotFoundError(f"Missing GPU material atlas {atlas}")
+    hdr = atlas.read_bytes()[:32]
+    magic, ver, w, h, layers, mips, arrs, data_bytes = struct.unpack("<4s7I", hdr)
+    if magic != b"DTMT" or ver != 1 or w != h or not (16 <= layers <= 32) or arrs != 2 or data_bytes + 32 != atlas.stat().st_size:
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    written = _encode_shader_dir(stock_shaders_dir, pack_dir / "shaders", out_dir)
+    return written, atlas
+
+
+def build_procedural_patches(stock_shaders_dir: Path, proc_shaders_dir: Path, out_dir: Path) -> list[Path]:
+    return _encode_shader_dir(stock_shaders_dir, proc_shaders_dir, out_dir)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, help="Output path for materials.dll")
+    parser.add_argument("--stock-shaders", type=Path, help="Stock Dirt Town shaders/ directory")
+    parser.add_argument("--target-pack", type=Path, help="Compiled PBR pack dir containing shaders/ and materials.dtmat")
+    parser.add_argument("--procedural-shaders", type=Path, help="Compiled procedural shaders/ directory")
+    parser.add_argument("--patches-out", type=Path, help="Output directory for PBR .dxilpatch files")
+    parser.add_argument("--procedural-out", type=Path, help="Output directory for procedural .dxilpatch files")
+    args = parser.parse_args()
+    if args.out:
+        built = build_plugin_dll(args.out)
+        print(f"Built {built} ({built.stat().st_size} bytes)")
+    if args.stock_shaders and args.target_pack and args.patches_out:
+        patches, atlas = build_shader_pack(args.stock_shaders, args.target_pack, args.patches_out)
+        print(f"Encoded {len(patches)} PBR .dxilpatch files (atlas={atlas.stat().st_size} bytes)")
+    if args.stock_shaders and args.procedural_shaders and args.procedural_out:
+        proc = build_procedural_patches(args.stock_shaders, args.procedural_shaders, args.procedural_out)
+        print(f"Encoded {len(proc)} procedural .dxilpatch files")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,271 @@
+#pragma once
+/* Clean-room freestanding core logic for Dirt Town Materials & Shaders.
+ *
+ * Handles per-category shader toggles (Ground & Terrain, Vehicles & Props, Foliage & Trees,
+ * Particles & Soil), presets, dt_materials.toml persistence, unified + external pack path
+ * resolution, DXBC PSV0 reflection parsing, .dtmat header validation, and
+ * settings.textures.toml persistence.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace dt_mat {
+
+inline constexpr uint32_t kStateMagic = 0x44544D52u; // "DTMR"
+inline constexpr uint32_t kDtMatMagic = 0x544D5444u; // "DTMT"
+inline constexpr uint32_t kDtMatVersion = 1u;
+inline constexpr uint32_t kDtMatMinLayers = 16u;
+inline constexpr uint32_t kDtMatMaxLayers = 32u;
+inline constexpr uint32_t kMaxPacks = 16u;
+inline constexpr uint32_t kMaxIdLen = 64u;
+inline constexpr uint32_t kMaxNameLen = 64u;
+inline constexpr uint32_t kMaxDescLen = 128u;
+inline constexpr uint32_t kMaxPathLen = 512u;
+
+enum PackCategory : uint32_t {
+    cat_materials = 0,
+    cat_shaders = 1,
+    cat_textures = 2,
+    cat_other = 3,
+};
+
+enum ShaderMode : uint8_t {
+    mode_off = 0,
+    mode_procedural = 1,
+    mode_pbr = 2,
+};
+
+enum ShaderCategory : uint8_t {
+    scat_none = 0,
+    scat_terrain = 1,   // terrain_fs, terrain_fs_sheet, terrain_culvert_fs, rock_fs, sheet_fs
+    scat_vehicles = 2,  // mesh*, part*, skin_tex*
+    scat_foliage = 3,   // tree*, log_fs, grass*
+    scat_particles = 4, // clod_vs/fs, clump_vs, grain_vs/fs, g_grain_fs, dust_fs
+};
+
+enum MaterialPreset : uint8_t {
+    preset_combined_pbr = 0,
+    preset_vehicles_foliage = 1,
+    preset_procedural = 2,
+    preset_off = 3,
+    preset_custom = 4,
+};
+
+struct MaterialToggles {
+    ShaderMode terrain;   // off | procedural | pbr
+    ShaderMode vehicles;  // off | pbr
+    ShaderMode foliage;   // off | pbr
+    ShaderMode particles; // off | procedural | pbr
+};
+
+struct PackEntry {
+    char id[kMaxIdLen];
+    char name[kMaxNameLen];
+    char description[kMaxDescLen];
+    PackCategory category;
+    int32_t priority;
+    uint32_t shader_count;
+    uint8_t enabled;
+    uint8_t default_enabled;
+    uint8_t has_shaders;
+    uint8_t has_atlas;
+};
+
+struct MaterialState {
+    uint32_t magic;
+    uint32_t initialized;
+    uint8_t config_loaded;
+    uint8_t pending_reload;
+    uint8_t env_pack_forced;
+    uint8_t has_unified_pbr;
+    uint8_t has_unified_procedural;
+    uint8_t has_unified_atlas;
+    uint8_t reserved0;
+    uint8_t reserved1;
+    MaterialToggles toggles;
+    uint32_t reload_count;
+    uint32_t override_hits;
+    uint32_t last_reload_overrides;
+    uint32_t pack_count;
+    char game_dir[kMaxPathLen];
+    char mod_dir[kMaxPathLen];
+    PackEntry packs[kMaxPacks];
+};
+
+struct DtMatHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint32_t mip_levels;
+    uint32_t array_count;
+    uint32_t data_bytes;
+};
+static_assert(sizeof(DtMatHeader) == 32);
+
+using FileExistsFn = bool (*)(const char* path, void* ctx);
+
+void zero_bytes(void* dst, size_t n);
+size_t str_len(const char* s);
+bool str_eq(const char* a, const char* b);
+bool str_eq_ci(const char* a, const char* b);
+int str_cmp(const char* a, const char* b);
+void str_copy(char* dst, size_t cap, const char* src);
+void str_copy_n(char* dst, size_t cap, const char* src, size_t n);
+bool str_append(char* dst, size_t cap, const char* src);
+bool str_append_uint(char* dst, size_t cap, uint32_t value);
+
+bool is_safe_id(const char* s);
+bool is_safe_shader_stem(const char* s);
+PackCategory parse_category(const char* s);
+
+ShaderCategory classify_shader_stem(const char* stem);
+void default_toggles(MaterialToggles& toggles);
+void apply_preset(MaterialToggles& toggles, MaterialPreset preset);
+MaterialPreset detect_preset(const MaterialToggles& toggles);
+bool any_pbr_enabled(const MaterialToggles& toggles);
+bool any_shader_enabled(const MaterialToggles& toggles);
+const char* preset_label(MaterialPreset preset);
+const char* shader_mode_name(ShaderMode mode);
+bool parse_preset_token(const char* token, MaterialPreset& out_preset);
+
+void reset_state(MaterialState& state);
+bool parse_pack_manifest(const char* text, size_t len, const char* dir_id, PackEntry& out);
+bool add_discovered_pack(MaterialState& state, const PackEntry& entry);
+void sort_packs_by_priority(MaterialState& state);
+bool parse_materials_config(const char* text, size_t len, MaterialState& state);
+size_t serialize_materials_config(const MaterialState& state, char* out, size_t cap);
+
+bool select_active_pack(MaterialState& state, const char* pack_id);
+int32_t active_pack_index(const MaterialState& state);
+int32_t first_atlas_pack_index(const MaterialState& state);
+uint32_t count_enabled_packs(const MaterialState& state);
+
+bool extract_shader_stem(const char* stock_path, char* out_stem, size_t out_cap);
+bool build_dir_shader_path(const char* base_dir, const char* subdir, const char* stem,
+                           char* out_path, size_t out_cap);
+bool build_pack_shader_path(const char* game_dir, const char* pack_id, const char* stem,
+                            char* out_path, size_t out_cap);
+bool resolve_shader_override(const MaterialState& state, const char* stock_path,
+                             char* out_path, size_t out_cap,
+                             FileExistsFn file_exists, void* ctx);
+bool build_pack_atlas_path(const char* game_dir, const char* pack_id,
+                           char* out_path, size_t out_cap);
+bool resolve_pack_atlas_path(const MaterialState& state,
+                             char* out_path, size_t out_cap,
+                             FileExistsFn file_exists, void* ctx);
+
+bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_samplers);
+bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes);
+
+bool parse_textures_env(const char* value, size_t len, bool& out_disabled);
+bool parse_textures_config(const char* text, size_t len, bool& out_disabled);
+size_t serialize_textures_config(bool disabled, char* out, size_t cap);
+
+// Fixed-capacity open-addressed hash table with backward-shift deletion (Knuth Algorithm R).
+// Eliminates O(Cap) linear scans on hot SDL_BindGPUGraphicsPipeline draw calls without tombstones.
+template <uint32_t Cap>
+struct HandleSlotMap {
+    static_assert((Cap & (Cap - 1u)) == 0u && Cap >= 4u, "HandleSlotMap capacity must be power-of-two >= 4");
+    static constexpr uint32_t kMask = Cap - 1u;
+
+    struct Entry {
+        void* handle;
+        uint32_t first_slot;
+        uint32_t active;
+    };
+
+    Entry entries[Cap];
+    uint32_t count;
+
+    static inline uint32_t hash_ptr(void* p) {
+        const uint64_t x = reinterpret_cast<uintptr_t>(p);
+        const uint64_t h = (x ^ (x >> 4)) * 11400714819323198485ull;
+        return static_cast<uint32_t>((h >> 48) ^ (h >> 32)) & kMask;
+    }
+
+    void clear() {
+        count = 0u;
+        for (uint32_t i = 0; i < Cap; ++i) {
+            entries[i].handle = nullptr;
+            entries[i].first_slot = 0u;
+            entries[i].active = 0u;
+        }
+    }
+
+    bool lookup(void* handle, uint32_t& out_slot) const {
+        if (!handle || count == 0u)
+            return false;
+        uint32_t idx = hash_ptr(handle);
+        for (uint32_t probe = 0; probe < Cap; ++probe) {
+            const Entry& e = entries[idx];
+            if (!e.active)
+                return false;
+            if (e.handle == handle) {
+                out_slot = e.first_slot;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+
+    bool insert(void* handle, uint32_t first_slot) {
+        if (!handle)
+            return false;
+        uint32_t idx = hash_ptr(handle);
+        for (uint32_t probe = 0; probe < Cap; ++probe) {
+            Entry& e = entries[idx];
+            if (!e.active) {
+                if (count + 1u >= Cap)
+                    return false;
+                e.handle = handle;
+                e.first_slot = first_slot;
+                e.active = 1u;
+                ++count;
+                return true;
+            }
+            if (e.handle == handle) {
+                e.first_slot = first_slot;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+
+    bool remove(void* handle) {
+        if (!handle || count == 0u)
+            return false;
+        uint32_t idx = hash_ptr(handle);
+        for (uint32_t probe = 0; probe < Cap; ++probe) {
+            if (!entries[idx].active)
+                return false;
+            if (entries[idx].handle == handle) {
+                uint32_t hole = idx;
+                uint32_t next = (hole + 1u) & kMask;
+                while (entries[next].active) {
+                    const uint32_t home = hash_ptr(entries[next].handle);
+                    const uint32_t dist_next = (next - home) & kMask;
+                    const uint32_t dist_hole = (hole - home) & kMask;
+                    if (dist_hole < dist_next) {
+                        entries[hole] = entries[next];
+                        hole = next;
+                    }
+                    next = (next + 1u) & kMask;
+                }
+                entries[hole].handle = nullptr;
+                entries[hole].first_slot = 0u;
+                entries[hole].active = 0u;
+                --count;
+                return true;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    }
+};
+
+} // namespace dt_mat

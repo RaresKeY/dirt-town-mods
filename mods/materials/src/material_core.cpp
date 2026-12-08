@@ -134,6 +134,31 @@ bool parse_int_val(Slice val, int32_t& out) {
     return true;
 }
 
+bool parse_mode_val(Slice val, bool allow_procedural, ShaderMode& out) {
+    char buf[32];
+    if (val.len >= 2 && val.data[0] == '"' && val.data[val.len - 1] == '"') {
+        if (!parse_quoted_string(val, buf, sizeof(buf)))
+            return false;
+    } else {
+        if (val.len == 0 || val.len >= sizeof(buf))
+            return false;
+        str_copy_n(buf, sizeof(buf), val.data, val.len);
+    }
+    if (str_eq_ci(buf, "pbr") || str_eq_ci(buf, "1k") || str_eq_ci(buf, "on") || str_eq_ci(buf, "true")) {
+        out = mode_pbr;
+        return true;
+    }
+    if (allow_procedural && (str_eq_ci(buf, "procedural") || str_eq_ci(buf, "shader") || str_eq_ci(buf, "shaders"))) {
+        out = mode_procedural;
+        return true;
+    }
+    if (str_eq_ci(buf, "off") || str_eq_ci(buf, "none") || str_eq_ci(buf, "stock") || str_eq_ci(buf, "false")) {
+        out = mode_off;
+        return true;
+    }
+    return false;
+}
+
 int32_t find_pack_index(const MaterialState& state, const char* id) {
     for (uint32_t i = 0; i < state.pack_count; ++i) {
         if (str_eq(state.packs[i].id, id))
@@ -200,6 +225,17 @@ inline uint32_t read_u32_le(const uint8_t* p) {
         | (static_cast<uint32_t>(p[1]) << 8)
         | (static_cast<uint32_t>(p[2]) << 16)
         | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+ShaderMode mode_for_category(const MaterialToggles& t, ShaderCategory cat) {
+    switch (cat) {
+    case scat_terrain:   return t.terrain;
+    case scat_vehicles:  return t.vehicles;
+    case scat_foliage:   return t.foliage;
+    case scat_particles: return t.particles;
+    case scat_none:
+    default:             return mode_off;
+    }
 }
 
 } // namespace
@@ -356,9 +392,148 @@ PackCategory parse_category(const char* s) {
     return cat_other;
 }
 
+ShaderCategory classify_shader_stem(const char* stem) {
+    if (!stem || stem[0] == '\0')
+        return scat_none;
+    if (str_eq_ci(stem, "terrain_fs") || str_eq_ci(stem, "terrain_fs_sheet")
+        || str_eq_ci(stem, "terrain_culvert_fs") || str_eq_ci(stem, "rock_fs")
+        || str_eq_ci(stem, "sheet_fs")) {
+        return scat_terrain;
+    }
+    if (str_eq_ci(stem, "mesh_fs") || str_eq_ci(stem, "mesh_fade_fs")
+        || str_eq_ci(stem, "mesh_paint_fs") || str_eq_ci(stem, "mesh_paint_fade_fs")
+        || str_eq_ci(stem, "part_fs") || str_eq_ci(stem, "part_fade_fs")
+        || str_eq_ci(stem, "skin_tex_fs") || str_eq_ci(stem, "skin_tex_fade_fs")) {
+        return scat_vehicles;
+    }
+    if (str_eq_ci(stem, "tree_fs") || str_eq_ci(stem, "tree_fade_fs")
+        || str_eq_ci(stem, "log_fs") || str_eq_ci(stem, "grass_fs")
+        || str_eq_ci(stem, "grass_tuft_fs")) {
+        return scat_foliage;
+    }
+    if (str_eq_ci(stem, "clod_vs") || str_eq_ci(stem, "clod_fs")
+        || str_eq_ci(stem, "clump_vs") || str_eq_ci(stem, "grain_vs")
+        || str_eq_ci(stem, "grain_fs") || str_eq_ci(stem, "g_grain_fs")
+        || str_eq_ci(stem, "dust_fs")) {
+        return scat_particles;
+    }
+    return scat_none;
+}
+
+void default_toggles(MaterialToggles& toggles) {
+    toggles.terrain = mode_pbr;
+    toggles.vehicles = mode_pbr;
+    toggles.foliage = mode_pbr;
+    toggles.particles = mode_pbr;
+}
+
+void apply_preset(MaterialToggles& toggles, MaterialPreset preset) {
+    switch (preset) {
+    case preset_combined_pbr:
+        toggles.terrain = mode_pbr;
+        toggles.vehicles = mode_pbr;
+        toggles.foliage = mode_pbr;
+        toggles.particles = mode_pbr;
+        break;
+    case preset_vehicles_foliage:
+        toggles.terrain = mode_off;
+        toggles.vehicles = mode_pbr;
+        toggles.foliage = mode_pbr;
+        toggles.particles = mode_pbr;
+        break;
+    case preset_procedural:
+        toggles.terrain = mode_procedural;
+        toggles.vehicles = mode_off;
+        toggles.foliage = mode_off;
+        toggles.particles = mode_procedural;
+        break;
+    case preset_off:
+        toggles.terrain = mode_off;
+        toggles.vehicles = mode_off;
+        toggles.foliage = mode_off;
+        toggles.particles = mode_off;
+        break;
+    case preset_custom:
+    default:
+        break;
+    }
+}
+
+MaterialPreset detect_preset(const MaterialToggles& t) {
+    if (t.terrain == mode_pbr && t.vehicles == mode_pbr
+        && t.foliage == mode_pbr && t.particles == mode_pbr)
+        return preset_combined_pbr;
+    if (t.terrain == mode_off && t.vehicles == mode_pbr
+        && t.foliage == mode_pbr && t.particles == mode_pbr)
+        return preset_vehicles_foliage;
+    if (t.terrain == mode_procedural && t.vehicles == mode_off
+        && t.foliage == mode_off && t.particles == mode_procedural)
+        return preset_procedural;
+    if (t.terrain == mode_off && t.vehicles == mode_off
+        && t.foliage == mode_off && t.particles == mode_off)
+        return preset_off;
+    return preset_custom;
+}
+
+bool any_pbr_enabled(const MaterialToggles& t) {
+    return t.terrain == mode_pbr || t.vehicles == mode_pbr
+        || t.foliage == mode_pbr || t.particles == mode_pbr;
+}
+
+bool any_shader_enabled(const MaterialToggles& t) {
+    return t.terrain != mode_off || t.vehicles != mode_off
+        || t.foliage != mode_off || t.particles != mode_off;
+}
+
+const char* preset_label(MaterialPreset preset) {
+    switch (preset) {
+    case preset_combined_pbr:     return "1K Combined PBR";
+    case preset_vehicles_foliage: return "1K Vehicles & Foliage";
+    case preset_procedural:       return "Procedural Shaders";
+    case preset_off:              return "Off (Stock)";
+    case preset_custom:           return "Custom";
+    default:                      return "Custom";
+    }
+}
+
+const char* shader_mode_name(ShaderMode mode) {
+    switch (mode) {
+    case mode_pbr:        return "pbr";
+    case mode_procedural: return "procedural";
+    case mode_off:
+    default:              return "off";
+    }
+}
+
+bool parse_preset_token(const char* token, MaterialPreset& out_preset) {
+    if (!token || token[0] == '\0')
+        return false;
+    if (str_eq_ci(token, "combined") || str_eq_ci(token, "materials-combined")
+        || str_eq_ci(token, "pbr") || str_eq_ci(token, "all") || str_eq_ci(token, "on")) {
+        out_preset = preset_combined_pbr;
+        return true;
+    }
+    if (str_eq_ci(token, "vehicles") || str_eq_ci(token, "textures-atlas")
+        || str_eq_ci(token, "foliage")) {
+        out_preset = preset_vehicles_foliage;
+        return true;
+    }
+    if (str_eq_ci(token, "procedural") || str_eq_ci(token, "surface-shaders")
+        || str_eq_ci(token, "shaders")) {
+        out_preset = preset_procedural;
+        return true;
+    }
+    if (str_eq_ci(token, "off") || str_eq_ci(token, "stock") || str_eq_ci(token, "vanilla")) {
+        out_preset = preset_off;
+        return true;
+    }
+    return false;
+}
+
 void reset_state(MaterialState& state) {
     zero_bytes(&state, sizeof(state));
     state.magic = kStateMagic;
+    default_toggles(state.toggles);
 }
 
 bool parse_pack_manifest(const char* text, size_t len, const char* dir_id, PackEntry& out) {
@@ -462,7 +637,7 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
     if (!text || len == 0)
         return false;
 
-    enum Section { sec_root, sec_enabled, sec_priority, sec_other };
+    enum Section { sec_root, sec_toggles, sec_enabled, sec_priority, sec_other };
     Section section = sec_root;
     bool parsed_any = false;
 
@@ -478,7 +653,9 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
 
         if (line.data[0] == '[' && line.data[line.len - 1] == ']') {
             const Slice sec = trim_slice(line.data + 1, line.len - 2);
-            if (slice_eq(sec, "enabled"))
+            if (slice_eq(sec, "toggles"))
+                section = sec_toggles;
+            else if (slice_eq(sec, "enabled"))
                 section = sec_enabled;
             else if (slice_eq(sec, "priority"))
                 section = sec_priority;
@@ -487,9 +664,6 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
             continue;
         }
 
-        if (section != sec_enabled && section != sec_priority)
-            continue;
-
         size_t eq = 0;
         while (eq < line.len && line.data[eq] != '=')
             ++eq;
@@ -497,6 +671,27 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
             continue;
         const Slice key = trim_slice(line.data, eq);
         const Slice val = trim_slice(line.data + eq + 1, line.len - eq - 1);
+
+        if (section == sec_toggles) {
+            ShaderMode m = mode_off;
+            if (slice_eq_ci(key, "terrain") && parse_mode_val(val, true, m)) {
+                state.toggles.terrain = m;
+                parsed_any = true;
+            } else if (slice_eq_ci(key, "vehicles") && parse_mode_val(val, false, m)) {
+                state.toggles.vehicles = m;
+                parsed_any = true;
+            } else if (slice_eq_ci(key, "foliage") && parse_mode_val(val, false, m)) {
+                state.toggles.foliage = m;
+                parsed_any = true;
+            } else if (slice_eq_ci(key, "particles") && parse_mode_val(val, true, m)) {
+                state.toggles.particles = m;
+                parsed_any = true;
+            }
+            continue;
+        }
+
+        if (section != sec_enabled && section != sec_priority)
+            continue;
 
         char pack_id[kMaxIdLen];
         if (key.len >= 2 && key.data[0] == '"' && key.data[key.len - 1] == '"') {
@@ -536,23 +731,33 @@ size_t serialize_materials_config(const MaterialState& state, char* out, size_t 
     if (!out || cap == 0)
         return 0;
     out[0] = '\0';
-    if (!str_append(out, cap, "# Dirt Town Material & Shader Runtime configuration\n\n[enabled]\n"))
+    if (!str_append(out, cap, "# Dirt Town Materials & Shaders configuration\n\n[toggles]\n")
+        || !str_append(out, cap, "terrain = \"") || !str_append(out, cap, shader_mode_name(state.toggles.terrain))
+        || !str_append(out, cap, "\"\nvehicles = \"") || !str_append(out, cap, shader_mode_name(state.toggles.vehicles))
+        || !str_append(out, cap, "\"\nfoliage = \"") || !str_append(out, cap, shader_mode_name(state.toggles.foliage))
+        || !str_append(out, cap, "\"\nparticles = \"") || !str_append(out, cap, shader_mode_name(state.toggles.particles))
+        || !str_append(out, cap, "\"\n")) {
         return 0;
-    for (uint32_t i = 0; i < state.pack_count; ++i) {
-        const auto& p = state.packs[i];
-        if (!append_escaped_toml_str(out, cap, p.id)
-            || !str_append(out, cap, p.enabled ? " = true\n" : " = false\n"))
-            return 0;
     }
-    if (!str_append(out, cap, "\n[priority]\n"))
-        return 0;
-    for (uint32_t i = 0; i < state.pack_count; ++i) {
-        const auto& p = state.packs[i];
-        if (!append_escaped_toml_str(out, cap, p.id)
-            || !str_append(out, cap, " = ")
-            || !append_int(out, cap, p.priority)
-            || !str_append(out, cap, "\n"))
+    if (state.pack_count > 0) {
+        if (!str_append(out, cap, "\n[enabled]\n"))
             return 0;
+        for (uint32_t i = 0; i < state.pack_count; ++i) {
+            const auto& p = state.packs[i];
+            if (!append_escaped_toml_str(out, cap, p.id)
+                || !str_append(out, cap, p.enabled ? " = true\n" : " = false\n"))
+                return 0;
+        }
+        if (!str_append(out, cap, "\n[priority]\n"))
+            return 0;
+        for (uint32_t i = 0; i < state.pack_count; ++i) {
+            const auto& p = state.packs[i];
+            if (!append_escaped_toml_str(out, cap, p.id)
+                || !str_append(out, cap, " = ")
+                || !append_int(out, cap, p.priority)
+                || !str_append(out, cap, "\n"))
+                return 0;
+        }
     }
     return str_len(out);
 }
@@ -632,6 +837,29 @@ bool extract_shader_stem(const char* stock_path, char* out_stem, size_t out_cap)
     return true;
 }
 
+bool build_dir_shader_path(const char* base_dir, const char* subdir, const char* stem,
+                           char* out_path, size_t out_cap) {
+    if (!base_dir || base_dir[0] == '\0' || !subdir || subdir[0] == '\0'
+        || !out_path || out_cap == 0 || !is_safe_shader_stem(stem))
+        return false;
+    out_path[0] = '\0';
+    if (!str_append(out_path, out_cap, base_dir))
+        return false;
+    const size_t len = str_len(out_path);
+    if (len > 0 && out_path[len - 1] != '/' && out_path[len - 1] != '\\') {
+        if (!str_append(out_path, out_cap, "/"))
+            return false;
+    }
+    if (!str_append(out_path, out_cap, subdir)
+        || !str_append(out_path, out_cap, "/")
+        || !str_append(out_path, out_cap, stem)
+        || !str_append(out_path, out_cap, ".dxil")) {
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 bool build_pack_shader_path(const char* game_dir, const char* pack_id, const char* stem,
                             char* out_path, size_t out_cap) {
     if (!game_dir || game_dir[0] == '\0' || !out_path || out_cap == 0)
@@ -663,10 +891,31 @@ bool resolve_shader_override(const MaterialState& state, const char* stock_path,
     if (!file_exists || !stock_path || !out_path || out_cap == 0)
         return false;
     out_path[0] = '\0';
-    if (state.game_dir[0] == '\0' || state.pack_count == 0)
-        return false;
     char stem[kMaxIdLen];
     if (!extract_shader_stem(stock_path, stem, sizeof(stem)))
+        return false;
+
+    // 1. Unified per-category toggle routing from this mod's own shaders/ and shaders_procedural/.
+    if (state.mod_dir[0] != '\0' && (state.has_unified_pbr || state.has_unified_procedural)) {
+        const ShaderCategory cat = classify_shader_stem(stem);
+        if (cat != scat_none) {
+            const ShaderMode mode = mode_for_category(state.toggles, cat);
+            if (mode == mode_pbr && state.has_unified_pbr) {
+                if (build_dir_shader_path(state.mod_dir, "shaders", stem, out_path, out_cap)
+                    && file_exists(out_path, ctx))
+                    return true;
+            } else if (mode == mode_procedural && state.has_unified_procedural) {
+                if (build_dir_shader_path(state.mod_dir, "shaders_procedural", stem, out_path, out_cap)
+                    && file_exists(out_path, ctx))
+                    return true;
+            }
+            out_path[0] = '\0';
+            return false;
+        }
+    }
+
+    // 2. Fallback: external third-party shader packs discovered under <game_dir>/mods/<pack>/.
+    if (state.game_dir[0] == '\0' || state.pack_count == 0)
         return false;
     for (uint32_t i = 0; i < state.pack_count; ++i) {
         const auto& pack = state.packs[i];
@@ -719,6 +968,23 @@ bool resolve_pack_atlas_path(const MaterialState& state,
     if (!file_exists || !out_path || out_cap == 0)
         return false;
     out_path[0] = '\0';
+
+    if (state.mod_dir[0] != '\0' && state.has_unified_atlas) {
+        if (!any_pbr_enabled(state.toggles))
+            return false;
+        str_copy(out_path, out_cap, state.mod_dir);
+        const size_t len = str_len(out_path);
+        if (len > 0 && out_path[len - 1] != '/' && out_path[len - 1] != '\\') {
+            if (!str_append(out_path, out_cap, "/")) {
+                out_path[0] = '\0';
+                return false;
+            }
+        }
+        if (str_append(out_path, out_cap, "materials.dtmat") && file_exists(out_path, ctx))
+            return true;
+        out_path[0] = '\0';
+    }
+
     if (state.game_dir[0] == '\0')
         return false;
     for (uint32_t i = 0; i < state.pack_count; ++i) {

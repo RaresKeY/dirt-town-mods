@@ -1,0 +1,270 @@
+/* ASan+UBSan deterministic C++20 unit test suite for host/host_core.h. */
+
+#include "../host_core.h"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+
+using namespace dt_host;
+
+static void test_json_scoped_manifest_parsing() {
+    // Nested objects & escaped strings with decoy keys MUST NOT shadow top-level or plugin fields!
+    const char* json = R"({
+      "schema": 2,
+      "id": "dlss",
+      "name": "Dirt Town DLSS & DLAA",
+      "summary": "Decoy \"priority\": 999 and \"dll\": \"evil.dll\" inside string",
+      "providers": [
+        { "id": "ngx", "name": "Decoy Provider Name", "priority": 1 }
+      ],
+      "steam_build_id": "27184849",
+      "stock_exe_sha256": "aaaa",
+      "supported_exe_sha256": ["aaaa", "bbbb"],
+      "allow_unknown_build": false,
+      "conflicts": ["fsr"],
+      "requires": ["core-optimizations"],
+      "plugin": {
+        "dll": "dlss.dll",
+        "abi_version": 1,
+        "priority": 42
+      }
+    })";
+
+    DiscoveredPlugin p{};
+    assert(parse_plugin_manifest(json, "dlss", p));
+    assert(cstr_eq(p.id, "dlss"));
+    assert(cstr_eq(p.name, "Dirt Town DLSS & DLAA"));
+    assert(cstr_eq(p.dll_rel, "dlss.dll"));
+    assert(p.priority == 42);
+    assert(!p.allow_unknown_build);
+    assert(conflicts_with(p, "fsr"));
+    assert(!conflicts_with(p, "outlines"));
+    assert(plugin_supports_exe(p, "aaaa"));
+    assert(plugin_supports_exe(p, "bbbb"));
+    assert(!plugin_supports_exe(p, "cccc"));
+
+    // Shader pack (no "plugin" object) must be skipped cleanly even if it has shader_pack.priority.
+    const char* pack_json = R"({
+      "schema": 2,
+      "id": "materials-combined",
+      "name": "1K Combined PBR",
+      "shader_pack": { "priority": 100, "patches_dir": "patches" }
+    })";
+    DiscoveredPlugin sp{};
+    assert(!parse_plugin_manifest(pack_json, "materials-combined", sp));
+
+    // Boolean token boundary check ("trueXYZ" must NOT parse as true).
+    bool b = true;
+    assert(!extract_json_bool_in(R"({"allow_unknown_build": trueXYZ})", "allow_unknown_build", b));
+    assert(extract_json_bool_in(R"({"allow_unknown_build": true})", "allow_unknown_build", b) && b == true);
+
+    std::printf("[PASS] test_json_scoped_manifest_parsing\n");
+}
+
+static void test_toml_and_int_overflow_safety() {
+    DiscoveredPlugin mods[2]{};
+    cstr_copy(mods[0].id, sizeof(mods[0].id), "alpha");
+    mods[0].priority = 60;
+    mods[0].enabled = true;
+    cstr_copy(mods[1].id, sizeof(mods[1].id), "beta");
+    mods[1].priority = 20;
+    mods[1].enabled = true;
+
+    const char* toml =
+        "[enabled]\n"
+        "\"alpha\" = false # comment\n"
+        "\"beta\" = true\n"
+        "[priority]\n"
+        "\"alpha\" = 99999999999999\n" // overflow must be ignored safely
+        "\"beta\" = -15\n";
+    parse_dt_mods_toml(toml, mods, 2);
+    assert(!mods[0].enabled);
+    assert(mods[0].priority == 60); // preserved on overflow
+    assert(mods[1].enabled);
+    assert(mods[1].priority == -15);
+    std::printf("[PASS] test_toml_and_int_overflow_safety\n");
+}
+
+static DiscoveredPlugin make_plugin(const char* id, int32_t prio, const char* reqs = "", const char* confs = "", const char* sha = "sha1") {
+    DiscoveredPlugin p{};
+    cstr_copy(p.id, sizeof(p.id), id);
+    cstr_copy(p.name, sizeof(p.name), id);
+    cstr_copy(p.dll_rel, sizeof(p.dll_rel), "p.dll");
+    cstr_copy(p.req_sha, sizeof(p.req_sha), sha);
+    cstr_copy(p.requires_list, sizeof(p.requires_list), reqs);
+    cstr_copy(p.conflicts, sizeof(p.conflicts), confs);
+    p.priority = prio;
+    p.enabled = true;
+    return p;
+}
+
+static void test_conflicts_toposort_and_cycles() {
+    // Case 1: Higher-priority mod `app` requires lower-priority `base` -> `base` MUST load before `app`.
+    // Also `dlss` (prio 50) conflicts with `fsr` (prio 50) -> lexicographically earlier `dlss` wins,
+    // `fsr` is skipped (Conflict), and `fsr_addon` requiring `fsr` is transitively pruned (MissingRequirement).
+    DiscoveredPlugin mods[5] = {
+        make_plugin("app", 90, "\"base\"", ""),
+        make_plugin("base", 10, "", ""),
+        make_plugin("fsr", 50, "", "\"dlss\""),
+        make_plugin("dlss", 50, "", "\"fsr\""),
+        make_plugin("fsr-addon", 80, "\"fsr\"", ""),
+    };
+    size_t order[kMaxMods]{};
+    const size_t n = plan_plugin_load_order(mods, 5, "sha1", order, kMaxMods);
+    assert(n == 3);
+    // Find positions of base and app in planned load order.
+    size_t pos_base = 99, pos_app = 99, pos_dlss = 99;
+    for (size_t k = 0; k < n; ++k) {
+        const char* id = mods[order[k]].id;
+        if (cstr_eq(id, "base")) pos_base = k;
+        if (cstr_eq(id, "app")) pos_app = k;
+        if (cstr_eq(id, "dlss")) pos_dlss = k;
+        assert(!cstr_eq(id, "fsr"));
+        assert(!cstr_eq(id, "fsr-addon"));
+    }
+    assert(pos_base < pos_app);
+    assert(pos_dlss < 3);
+
+    for (size_t i = 0; i < 5; ++i) {
+        if (cstr_eq(mods[i].id, "fsr")) {
+            assert(mods[i].skip_reason == SkipReason::Conflict);
+            assert(cstr_eq(mods[i].skip_detail, "dlss"));
+            assert(mods[i].enabled); // configured choice preserved
+        }
+        if (cstr_eq(mods[i].id, "fsr-addon")) {
+            assert(mods[i].skip_reason == SkipReason::MissingRequirement);
+            assert(cstr_eq(mods[i].skip_detail, "fsr"));
+        }
+    }
+
+    // Case 2: Mutual requires cycle must be rejected cleanly.
+    DiscoveredPlugin cyc[3] = {
+        make_plugin("a", 60, "\"b\"", ""),
+        make_plugin("b", 50, "\"a\"", ""),
+        make_plugin("ok", 40, "", ""),
+    };
+    const size_t cn = plan_plugin_load_order(cyc, 3, "sha1", order, kMaxMods);
+    assert(cn == 1);
+    assert(cstr_eq(cyc[order[0]].id, "ok"));
+    for (size_t i = 0; i < 3; ++i) {
+        if (cstr_eq(cyc[i].id, "a") || cstr_eq(cyc[i].id, "b"))
+            assert(cyc[i].skip_reason == SkipReason::Cycle);
+    }
+
+    std::printf("[PASS] test_conflicts_toposort_and_cycles\n");
+}
+
+static void test_distinct_choice_validation_codes() {
+    DiscoveredPlugin mods[3] = {
+        make_plugin("core", 60, "", ""),
+        make_plugin("mp", 55, "\"core\"", ""),
+        make_plugin("fsr", 50, "", "\"core\""),
+    };
+    uint8_t sel_missing_req[3] = {0, 1, 0};
+    char detail[64]{};
+    assert(validate_mod_choices(mods, 3, sel_missing_req, detail, sizeof(detail)) == DT_MOD_ERR_MISSING_REQUIREMENT);
+    assert(cstr_eq(detail, "core"));
+
+    uint8_t sel_conflict[3] = {1, 0, 1};
+    assert(validate_mod_choices(mods, 3, sel_conflict, detail, sizeof(detail)) == DT_MOD_ERR_CONFLICT);
+
+    uint8_t sel_ok[3] = {1, 1, 0};
+    assert(validate_mod_choices(mods, 3, sel_ok, detail, sizeof(detail)) == DT_MOD_OK);
+    std::printf("[PASS] test_distinct_choice_validation_codes\n");
+}
+
+static void test_hook_overlap_and_transaction_rollback() {
+    CallHookRecord calls[4] = {{0x1000u, 0x2000u, 0xE8u, reinterpret_cast<void*>(0x1111)}};
+    SdlHookRecord sdls[4] = {{0x3000u, 0x9000u, reinterpret_cast<void*>(0x2222)}};
+    JumpHookRecord jumps[4] = {{0x5000u, 12u}};
+
+    // Exact chainable call site allowed when allow_call_rva == 0x1000.
+    assert(!has_hook_overlap(0x1000u, 5u, calls, 1, sdls, 1, jumps, 1, 0x1000u));
+    // Partial overlap into call site [0x1000..0x1005) rejected.
+    assert(has_hook_overlap(0x1002u, 5u, calls, 1, sdls, 1, jumps, 1));
+    // Overlap inside jump hook NOP tail [0x5000..0x500C) rejected!
+    assert(has_hook_overlap(0x5006u, 5u, calls, 1, sdls, 1, jumps, 1));
+    // Adjacent non-overlapping range [0x500C..0x5011) allowed.
+    assert(!has_hook_overlap(0x500Cu, 5u, calls, 1, sdls, 1, jumps, 1));
+    // Integer wrap-around check.
+    assert(!rva_range_valid(0xFFFFFFFEu, 5u, 0x2000000u));
+    assert(rva_range_valid(0x1000u, 5u, 0x2000000u));
+
+    // Transactional rollback test on a mock code buffer.
+    uint8_t code[32];
+    for (uint8_t i = 0; i < 32; ++i) code[i] = static_cast<uint8_t>(0xA0u + i);
+    uint8_t snapshot[32];
+    std::memcpy(snapshot, code, 32);
+
+    HookTransaction tx{};
+    tx.begin(1, 1, 1, 0, 2, 64, true, reinterpret_cast<void*>(0x9999));
+    // Simulate 2 writes + 1 chain update during failed plugin init.
+    tx.record_write(code + 4, code + 4, 5);
+    std::memset(code + 4, 0xE9, 5);
+    tx.record_write(code + 4, code + 4, 5); // second write to same site
+    std::memset(code + 4, 0xCC, 5);
+    tx.record_chain(1u, 0, calls[0].current_target);
+    calls[0].current_target = reinterpret_cast<void*>(0xDEAD);
+
+    // Reverse unwind must restore exact snapshot and prior chain target.
+    for (size_t i = tx.write_count; i > 0; --i) {
+        const auto& w = tx.writes[i - 1];
+        std::memcpy(w.dst, w.orig_bytes, w.len);
+    }
+    for (size_t i = tx.chain_count; i > 0; --i) {
+        if (tx.chains[i - 1].kind == 1u)
+            calls[tx.chains[i - 1].index].current_target = tx.chains[i - 1].prev_target;
+    }
+    assert(std::memcmp(code, snapshot, 32) == 0);
+    assert(calls[0].current_target == reinterpret_cast<void*>(0x1111));
+    std::printf("[PASS] test_hook_overlap_and_transaction_rollback\n");
+}
+
+static void test_service_registry_and_rollback() {
+    ServiceRegistry reg{};
+    int svc_a = 10;
+    int svc_b = 20;
+    int svc_c = 30;
+
+    // Invalid args rejected
+    assert(reg.register_service(nullptr, 1u, &svc_a) == DT_MOD_ERR_INVALID_ARG);
+    assert(reg.register_service("", 1u, &svc_a) == DT_MOD_ERR_INVALID_ARG);
+    assert(reg.register_service("dt.audio", 0u, &svc_a) == DT_MOD_ERR_INVALID_ARG);
+    assert(reg.register_service("dt.audio", 1u, nullptr) == DT_MOD_ERR_INVALID_ARG);
+
+    // Register & query versioned services
+    assert(reg.register_service("dt.engine_sounds", 2u, &svc_a) == DT_MOD_OK);
+    assert(reg.register_service("dt.engine_sounds", 3u, &svc_b) == DT_MOD_ERR_CONFLICT);
+    uint32_t got_ver = 0u;
+    assert(reg.query_service("dt.engine_sounds", 1u, &got_ver) == &svc_a && got_ver == 2u);
+    assert(reg.query_service("dt.engine_sounds", 3u, &got_ver) == nullptr && got_ver == 0u);
+    assert(reg.query_service("dt.missing", 1u, &got_ver) == nullptr);
+
+    // Transactional rollback on failed plugin init leaves zero leaked services
+    HookTransaction tx{};
+    tx.begin(0, 0, 0, 0, 0, 0, false, nullptr, 0, false, reg.count);
+    assert(reg.register_service("dt.vehicle_framework", 1u, &svc_b) == DT_MOD_OK);
+    assert(reg.register_service("dt.temp_helper", 1u, &svc_c) == DT_MOD_OK);
+    assert(reg.count == 3u);
+    reg.rollback_to(tx.saved_service_count);
+    assert(reg.count == 1u);
+    assert(reg.query_service("dt.vehicle_framework", 1u, nullptr) == nullptr);
+    assert(reg.query_service("dt.temp_helper", 1u, nullptr) == nullptr);
+    assert(reg.query_service("dt.engine_sounds", 1u, nullptr) == &svc_a);
+    // Re-registering after rollback succeeds cleanly
+    assert(reg.register_service("dt.vehicle_framework", 1u, &svc_b) == DT_MOD_OK);
+    assert(reg.query_service("dt.vehicle_framework", 1u, &got_ver) == &svc_b && got_ver == 1u);
+    std::printf("[PASS] test_service_registry_and_rollback\n");
+}
+
+int main() {
+    test_json_scoped_manifest_parsing();
+    test_toml_and_int_overflow_safety();
+    test_conflicts_toposort_and_cycles();
+    test_distinct_choice_validation_codes();
+    test_hook_overlap_and_transaction_rollback();
+    test_service_registry_and_rollback();
+    std::printf("ALL HOST CORE TESTS PASSED!\n");
+    return 0;
+}

@@ -681,7 +681,7 @@ class TestLoader(unittest.TestCase):
         plugin_slugs = {p.slug for p in plugins}
         shader_slugs = {s.slug for s in shader_packs}
         self.assertTrue({"core-optimizations", "multiplayer-optimizations", "tow-optimization", "dlss", "fsr"} <= plugin_slugs)
-        self.assertEqual(shader_slugs, {"materials-combined", "surface-shaders", "textures-atlas"})
+        self.assertEqual(shader_slugs, {"materials"})
 
         host_bytes = make_synthetic_win64_dll(b"HOST_BUNDLE")
         with tempfile.TemporaryDirectory() as td:

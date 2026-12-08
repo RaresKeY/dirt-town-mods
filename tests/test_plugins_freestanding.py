@@ -65,23 +65,26 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
         self.assertEqual(found, [
             "core-optimizations", "dlss", "fsr", "ingame-control",
-            "material-runtime", "materials-combined", "multiplayer-optimizations",
+            "materials", "multiplayer-optimizations",
             "outlines", "qh400-helicopter", "resolution-picker",
-            "surface-shaders", "textures-atlas", "tow-optimization",
+            "tow-optimization",
         ])
         for slug in found:
             meta = json.loads((mods_root / slug / "mod.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["schema"], 2)
             self.assertEqual(meta["id"], slug)
+            if "plugin" in meta:
+                self.assertEqual(meta["plugin"]["abi_version"], 1)
+                self.assertTrue(meta["plugin"]["dll"].endswith(".dll"))
             if "shader_pack" in meta:
                 sp = meta["shader_pack"]
                 self.assertEqual(sp["patches_dir"], "patches")
-                self.assertEqual(sp["mod_toml"], "mod.toml")
-                self.assertIn("material-runtime", meta.get("requires", []))
-                self.assertTrue((mods_root / slug / sp["mod_toml"]).is_file())
+                if "plugin" not in meta:
+                    self.assertEqual(sp["mod_toml"], "mod.toml")
+                    self.assertIn("material-runtime", meta.get("requires", []))
+                    self.assertTrue((mods_root / slug / sp["mod_toml"]).is_file())
             else:
-                self.assertEqual(meta["plugin"]["abi_version"], 1)
-                self.assertTrue(meta["plugin"]["dll"].endswith(".dll"))
+                self.assertIn("plugin", meta)
             if slug == "multiplayer-optimizations":
                 self.assertIn("core-optimizations", meta.get("requires", []))
                 self.assertIn("tow-optimization", meta.get("recommended", []))
@@ -118,6 +121,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
+                ("materials", "materials.dll", "none", 96 * 1024),
                 ("multiplayer-optimizations", "multiplayer_optimizations.dll", "none", 128 * 1024),
                 ("outlines", "outlines.dll", "none", 64 * 1024),
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),

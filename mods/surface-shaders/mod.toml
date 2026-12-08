@@ -1,6 +1,0 @@
-id = "surface-shaders"
-name = "Procedural Shaders"
-category = "shaders"
-priority = 40
-enabled = true
-description = "7 pure-HLSL procedural ground and terrain surface shaders (no atlas required)."

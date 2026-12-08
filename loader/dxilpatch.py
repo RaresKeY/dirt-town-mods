@@ -148,7 +148,13 @@ def apply_dxil_patch(stock: bytes, patch: bytes) -> bytes:
             f"Stock DXIL SHA-256 mismatch: expected {stock_sha.hex()[:16]}..., got {actual_stock.hex()[:16]}..."
         )
 
-    stream = zlib.decompress(patch[_HEADER_SIZE:])
+    max_stream = min(32 * 1024 * 1024, max(target_size * 4 + 65536, 1024 * 1024))
+    decomp = zlib.decompressobj()
+    stream = decomp.decompress(patch[_HEADER_SIZE:], max_stream)
+    if decomp.unconsumed_tail:
+        raise ValueError("DXIL patch decompressed stream exceeds safety limit")
+    if not decomp.eof:
+        stream += decomp.flush()
     shifted_cache: dict[int, bytes] = {}
     out = bytearray()
     pos = 0

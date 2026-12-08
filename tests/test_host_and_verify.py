@@ -127,6 +127,29 @@ class TestHostAndVerify(unittest.TestCase):
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")
             self.assertEqual(exports, EXPECTED_VERSION_EXPORTS, f"Host exports mismatch: {exports}")
 
+    def test_host_core_native_asan_ubsan(self):
+        cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        if cxx is None:
+            self.skipTest("Host C++20 compiler required for host_core unit suite")
+        is_win = sys.platform == "win32"
+        san_flags = [] if is_win else ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        with tempfile.TemporaryDirectory(prefix="dt-host-core-test-") as td:
+            exe = Path(td) / ("test_host_core.exe" if is_win else "test_host_core")
+            subprocess.run(
+                [
+                    cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    *san_flags,
+                    f"-I{ROOT / 'sdk'}",
+                    f"-I{ROOT / 'host'}",
+                    str(ROOT / "host/tests/test_host_core.cpp"),
+                    "-o", str(exe),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

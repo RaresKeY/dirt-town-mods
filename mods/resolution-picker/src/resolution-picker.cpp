@@ -489,7 +489,7 @@ void on_graphics_row(void* settings_ptr, float row_height, void*) {
 
     const Point origin = g_ui_cursor();
     const float width = g_ui_available().x;
-    const float combo_width = width * 0.47f;
+    const float combo_width = width * 0.56f;
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, g_translate("Resolution"), 0, 0);
     g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
     g_ui_set_item_width(combo_width);
@@ -509,6 +509,10 @@ void on_graphics_row(void* settings_ptr, float row_height, void*) {
         g_ui_end_combo();
     }
     g_ui_set_cursor({origin.x, origin.y + row_height});
+}
+
+void on_mod_settings_section(float row_height, void* user_data) {
+    on_graphics_row(nullptr, row_height, user_data);
 }
 
 } // namespace
@@ -544,7 +548,8 @@ extern "C" Settings* WIN_ABI dt_resolution_settings(Window* window) {
 }
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
+    if (!api || api->api_version != DT_HOST_API_VERSION
+        || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const ResolutionBuildTable* tbl = nullptr;
     if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
@@ -603,6 +608,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (rc != DT_MOD_OK) {
         api->log(DT_LOG_ERROR, "resolution-picker", "Failed to register Resolution row in Settings -> Graphics");
         return rc;
+    }
+    if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
+        && api->register_mod_settings_section) {
+        api->register_mod_settings_section("DISPLAY", &on_mod_settings_section, nullptr);
     }
 
     api->log(DT_LOG_INFO, "resolution-picker", "Dirt Town Resolution Picker plugin initialized");

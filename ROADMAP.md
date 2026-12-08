@@ -55,7 +55,7 @@ update shifted multiple internal structs and mid-function register allocations
 - **Shared AOB/symbol resolver in `DtHostApi` v2 (TODO).** Expose a verified,
   unique-match signature & string-xref resolver in `version.dll` for stable
   SDL3 dynapi thunks/slots, ImGui/miniz helpers, and simple call-site hooks so
-  UI and runtime-override plugins (`outlines`, `ingame-control`, `material-runtime`)
+  UI and runtime-override plugins (`outlines`, `ingame-control`, `materials`)
   can safely opt into `allow_unknown_build` across minor patches.
 - **Automated offline struct-offset & register verifier (Implemented: `scripts/verify_plugin_offsets.py`).**
   Checked-in developer tool (plus CI `--self-test` in `tests/test_plugins_freestanding.py`)

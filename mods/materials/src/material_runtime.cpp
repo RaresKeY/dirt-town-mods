@@ -1,12 +1,12 @@
-/* Dirt Town Material & Shader Runtime — Standalone Runtime Plugin (material_runtime.dll)
+/* Dirt Town Materials & Shaders — Unified Runtime Plugin (materials.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Provides:
- *   1. Priority-ordered DXIL shader override redirection from <game_dir>/mods/<pack>/shaders/
+ * Combines 1K PBR materials (hex anti-tiled terrain, vehicles, foliage, motion-locked particles)
+ * and pure-HLSL procedural ground shaders in one mod with:
+ *   1. Live per-category shader toggles (Ground & Terrain, Vehicles & Props, Foliage & Trees,
+ *      Particles & Soil) + one-click presets + instant zero-reload Textures On/Off bypass
  *   2. 1K GPU Texture2DArray atlas (materials.dtmat) streaming & automatic fragment-sampler binding
- *   3. Settings -> Graphics -> Textures (On/Off) instant toggle + live Materials pack hot-reload
- *
- * Cleanly chains with dlss.dll, fsr.dll, outlines.dll, resolution-picker, and ingame-control.
+ *   3. Synchronized UI in BOTH Settings -> Graphics AND ESC Pause / Main Menu -> MOD SETTINGS
  */
 
 #include "dt_mod_api.h"
@@ -43,7 +43,6 @@ __declspec(dllimport) int32_t __stdcall FindClose(void*);
 __declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const char16_t*);
 __declspec(dllimport) int32_t __stdcall MoveFileExW(const char16_t*, const char16_t*, uint32_t);
 
-// Shared with capture-renderer.S (leaf x64 tail-chain hook).
 void* g_mat_renderer = nullptr;
 void* g_mat_stock_post = nullptr;
 void dt_mat_capture_renderer();
@@ -213,7 +212,7 @@ constexpr MaterialBuildTable kBuild27140130 = {
 };
 
 uint32_t g_renderer_gpu_ctx_off = 0xB70u;
-constexpr char kTag[] = "material-runtime";
+constexpr char kTag[] = "materials";
 constexpr uint32_t kMaxAtlasShaders = 256u;
 constexpr uint32_t kMaxAtlasPipelines = 512u;
 constexpr uint32_t kSdlTexType2DArray = 1u;
@@ -239,12 +238,6 @@ constexpr uint32_t kFileAttrDir = 0x10u;
 constexpr uint32_t kInvalidFileAttrs = 0xFFFFFFFFu;
 constexpr uint32_t kMoveReplaceExisting = 1u;
 
-struct AtlasHandleSlot {
-    void* handle;
-    uint32_t first_slot;
-    uint32_t active;
-};
-
 struct GpuAtlasRuntime {
     void* device;
     void* albedo_tex;
@@ -258,8 +251,8 @@ struct GpuAtlasRuntime {
     uint32_t bind_hits;
     uint32_t upload_count;
     char loaded_path[kMaxPathLen];
-    AtlasHandleSlot shaders[kMaxAtlasShaders];
-    AtlasHandleSlot pipelines[kMaxAtlasPipelines];
+    HandleSlotMap<kMaxAtlasShaders> shaders;
+    HandleSlotMap<kMaxAtlasPipelines> pipelines;
 };
 
 struct RuntimeState {
@@ -278,8 +271,8 @@ struct RuntimeState {
 RuntimeState g_rt{};
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
 char g_host_game_dir[kMaxPathLen]{};
+char g_host_mod_dir[kMaxPathLen]{};
 
-// Function pointer types for hooked / resolved Dirt Town and SDL3 GPU symbols.
 using ReadShaderFn = void (WIN_ABI *)(void* out_bytes, const StockStdString* path);
 using ReloadShadersFn = uint8_t (WIN_ABI *)(void* renderer);
 using ImGuiRenderFn = void (WIN_ABI *)();
@@ -537,51 +530,14 @@ void detect_game_dir(char* out, size_t cap) {
         str_copy_n(out, cap, exe_path, last_sep);
 }
 
-void register_handle_slot(AtlasHandleSlot* table, uint32_t cap, void* handle, uint32_t first_slot) {
+template <uint32_t Cap>
+void register_handle_slot(HandleSlotMap<Cap>& table, void* handle, uint32_t first_slot) {
     if (!handle)
         return;
-    int32_t empty = -1;
-    for (uint32_t i = 0; i < cap; ++i) {
-        if (table[i].active && table[i].handle == handle) {
-            table[i].first_slot = first_slot;
-            return;
-        }
-        if (!table[i].active && empty < 0)
-            empty = static_cast<int32_t>(i);
-    }
-    if (empty >= 0) {
-        table[empty].handle = handle;
-        table[empty].first_slot = first_slot;
-        table[empty].active = 1u;
-    } else if (!g_rt.logged_table_overflow) {
+    if (!table.insert(handle, first_slot) && !g_rt.logged_table_overflow) {
         g_rt.logged_table_overflow = 1u;
         log_msg(DT_LOG_WARN, "Atlas handle table full; some hot-reloaded pipelines may not bind textures");
     }
-}
-
-void remove_handle_slot(AtlasHandleSlot* table, uint32_t cap, void* handle) {
-    if (!handle)
-        return;
-    for (uint32_t i = 0; i < cap; ++i) {
-        if (table[i].active && table[i].handle == handle) {
-            table[i].handle = nullptr;
-            table[i].first_slot = 0;
-            table[i].active = 0;
-            return;
-        }
-    }
-}
-
-bool lookup_handle_slot(const AtlasHandleSlot* table, uint32_t cap, void* handle, uint32_t& out_slot) {
-    if (!handle)
-        return false;
-    for (uint32_t i = 0; i < cap; ++i) {
-        if (table[i].active && table[i].handle == handle) {
-            out_slot = table[i].first_slot;
-            return true;
-        }
-    }
-    return false;
 }
 
 void release_atlas_gpu_resources(GpuAtlasRuntime& atlas, bool release_bypass = false) {
@@ -607,7 +563,6 @@ void release_atlas_gpu_resources(GpuAtlasRuntime& atlas, bool release_bypass = f
     atlas.loaded_path[0] = '\0';
 }
 
-// 1x1x32 all-zero Texture2DArray for instant zero-reload Settings -> Graphics -> Textures Off.
 void ensure_bypass_texture(void* device, GpuAtlasRuntime& atlas) {
     if (!device || (atlas.bypass_tex && atlas.device == device))
         return;
@@ -777,7 +732,7 @@ bool upload_fallback_atlas(void* device, GpuAtlasRuntime& atlas) {
     if (ok) {
         atlas.loaded_real = 0;
         atlas.loaded_path[0] = '\0';
-        log_msg(DT_LOG_WARN, "No materials.dtmat found for active pack; bound 1x1x32 neutral fallback");
+        log_msg(DT_LOG_INFO, "1K atlas inactive for current mode; bound 1x1x32 neutral fallback");
     }
     return ok;
 }
@@ -846,13 +801,16 @@ void ensure_gpu_atlas_loaded(RuntimeState& rt, void* device, bool allow_reload_e
 
     ensure_bypass_texture(device, atlas);
 
+    // Fast path: atlas already uploaded on this device and caller does not request reload;
+    // skip redundant filesystem path probes during shader creation bursts.
+    if (!allow_reload_existing && atlas.albedo_tex && atlas.normal_tex && atlas.sampler && atlas.device == device)
+        return;
+
     char desired_path[kMaxPathLen];
     const bool found_file = resolve_pack_atlas_path(rt.core, desired_path, sizeof(desired_path),
                                                     win_file_exists, nullptr);
 
     if (atlas.albedo_tex && atlas.normal_tex && atlas.sampler && atlas.device == device) {
-        if (!allow_reload_existing)
-            return;
         if (found_file && atlas.loaded_real && str_eq(atlas.loaded_path, desired_path))
             return;
         if (!found_file && !atlas.loaded_real)
@@ -942,7 +900,32 @@ bool save_materials_config_now(const MaterialState& state) {
 void scan_packs_and_load_config(RuntimeState& rt) {
     reset_state(rt.core);
     detect_game_dir(rt.core.game_dir, sizeof(rt.core.game_dir));
+    str_copy(rt.core.mod_dir, sizeof(rt.core.mod_dir), g_host_mod_dir);
 
+    uint32_t unified_pbr_count = 0;
+    uint32_t unified_proc_count = 0;
+    if (rt.core.mod_dir[0] != '\0') {
+        char pbr_dir[kMaxPathLen];
+        str_copy(pbr_dir, sizeof(pbr_dir), rt.core.mod_dir);
+        if (str_append(pbr_dir, sizeof(pbr_dir), "\\shaders"))
+            unified_pbr_count = win_count_dxil_shaders(pbr_dir);
+
+        char proc_dir[kMaxPathLen];
+        str_copy(proc_dir, sizeof(proc_dir), rt.core.mod_dir);
+        if (str_append(proc_dir, sizeof(proc_dir), "\\shaders_procedural"))
+            unified_proc_count = win_count_dxil_shaders(proc_dir);
+
+        char atlas_path[kMaxPathLen];
+        str_copy(atlas_path, sizeof(atlas_path), rt.core.mod_dir);
+        const bool has_atlas = str_append(atlas_path, sizeof(atlas_path), "\\materials.dtmat")
+            && win_file_exists(atlas_path, nullptr);
+
+        rt.core.has_unified_pbr = unified_pbr_count > 0 ? 1u : 0u;
+        rt.core.has_unified_procedural = unified_proc_count > 0 ? 1u : 0u;
+        rt.core.has_unified_atlas = has_atlas ? 1u : 0u;
+    }
+
+    // Discover any optional external third-party shader packs under <game_dir>/mods/*.
     if (rt.core.game_dir[0] != '\0') {
         char pattern[kMaxPathLen];
         str_copy(pattern, sizeof(pattern), rt.core.game_dir);
@@ -958,6 +941,8 @@ void scan_packs_and_load_config(RuntimeState& rt) {
                         continue;
                     char dir_id[kMaxIdLen];
                     if (!wide_to_ascii(fd.file_name, dir_id, sizeof(dir_id)) || !is_safe_id(dir_id))
+                        continue;
+                    if (str_eq(dir_id, "materials"))
                         continue;
 
                     char shaders_dir[kMaxPathLen];
@@ -1010,24 +995,29 @@ void scan_packs_and_load_config(RuntimeState& rt) {
     zero_bytes(env_pack, sizeof(env_pack));
     const uint32_t env_len = GetEnvironmentVariableA("DT_MATERIAL_PACK", env_pack, sizeof(env_pack));
     if (env_len > 0 && env_len < sizeof(env_pack)) {
-        if (select_active_pack(rt.core, env_pack))
+        MaterialPreset env_preset = preset_combined_pbr;
+        if ((rt.core.has_unified_pbr || rt.core.has_unified_procedural)
+            && parse_preset_token(env_pack, env_preset)) {
+            apply_preset(rt.core.toggles, env_preset);
             rt.core.env_pack_forced = 1u;
+        } else if (select_active_pack(rt.core, env_pack)) {
+            rt.core.env_pack_forced = 1u;
+        }
     }
 
     rt.core.initialized = 1u;
 
     char msg[256];
-    str_copy(msg, sizeof(msg), "Discovered ");
-    str_append_uint(msg, sizeof(msg), rt.core.pack_count);
-    str_append(msg, sizeof(msg), " material/shader pack(s); ");
-    str_append_uint(msg, sizeof(msg), count_enabled_packs(rt.core));
-    str_append(msg, sizeof(msg), " enabled");
-    const int32_t active_idx = active_pack_index(rt.core);
-    if (active_idx >= 0) {
-        str_append(msg, sizeof(msg), " (primary: ");
-        str_append(msg, sizeof(msg), rt.core.packs[active_idx].id);
-        str_append(msg, sizeof(msg), ")");
-    }
+    str_copy(msg, sizeof(msg), "Unified Materials & Shaders ready (");
+    str_append_uint(msg, sizeof(msg), unified_pbr_count);
+    str_append(msg, sizeof(msg), " PBR, ");
+    str_append_uint(msg, sizeof(msg), unified_proc_count);
+    str_append(msg, sizeof(msg), " procedural");
+    if (rt.core.has_unified_atlas)
+        str_append(msg, sizeof(msg), ", 1K atlas");
+    str_append(msg, sizeof(msg), "; preset: ");
+    str_append(msg, sizeof(msg), preset_label(detect_preset(rt.core.toggles)));
+    str_append(msg, sizeof(msg), ")");
     log_msg(DT_LOG_INFO, msg);
 }
 
@@ -1074,7 +1064,7 @@ void bind_atlas_if_needed(void* pass, void* pipeline) {
     if (!pass || !pipeline || !atlas.albedo_tex || !atlas.normal_tex || !atlas.sampler)
         return;
     uint32_t first_slot = 0;
-    if (!lookup_handle_slot(atlas.pipelines, kMaxAtlasPipelines, pipeline, first_slot))
+    if (!atlas.pipelines.lookup(pipeline, first_slot))
         return;
     ensure_textures_toggle_loaded(g_rt);
     const bool use_bypass = (g_rt.textures_disabled != 0) && (atlas.bypass_tex != nullptr);
@@ -1134,7 +1124,7 @@ void* WIN_ABI create_shader_hook(void* device, const SdlGpuShaderCreateInfo* inf
             mod_info.num_samplers = dxil_samplers;
             void* shader = g_orig_create_shader(device, &mod_info);
             if (shader)
-                register_handle_slot(g_rt.atlas.shaders, kMaxAtlasShaders, shader, info->num_samplers);
+                register_handle_slot(g_rt.atlas.shaders, shader, info->num_samplers);
             return shader;
         }
     }
@@ -1142,7 +1132,7 @@ void* WIN_ABI create_shader_hook(void* device, const SdlGpuShaderCreateInfo* inf
 }
 
 void WIN_ABI release_shader_hook(void* device, void* shader) {
-    remove_handle_slot(g_rt.atlas.shaders, kMaxAtlasShaders, shader);
+    g_rt.atlas.shaders.remove(shader);
     g_orig_release_shader(device, shader);
 }
 
@@ -1150,14 +1140,14 @@ void* WIN_ABI create_pipeline_hook(void* device, const SdlGpuGraphicsPipelineHea
     void* pipeline = g_orig_create_pipeline(device, info);
     if (pipeline && info && info->fragment_shader) {
         uint32_t first_slot = 0;
-        if (lookup_handle_slot(g_rt.atlas.shaders, kMaxAtlasShaders, info->fragment_shader, first_slot))
-            register_handle_slot(g_rt.atlas.pipelines, kMaxAtlasPipelines, pipeline, first_slot);
+        if (g_rt.atlas.shaders.lookup(info->fragment_shader, first_slot))
+            register_handle_slot(g_rt.atlas.pipelines, pipeline, first_slot);
     }
     return pipeline;
 }
 
 void WIN_ABI release_pipeline_hook(void* device, void* pipeline) {
-    remove_handle_slot(g_rt.atlas.pipelines, kMaxAtlasPipelines, pipeline);
+    g_rt.atlas.pipelines.remove(pipeline);
     g_orig_release_pipeline(device, pipeline);
 }
 
@@ -1170,8 +1160,8 @@ void WIN_ABI destroy_device_hook(void* device) {
     auto& atlas = g_rt.atlas;
     if (atlas.device && atlas.device == device)
         release_atlas_gpu_resources(atlas, true);
-    zero_bytes(atlas.shaders, sizeof(atlas.shaders));
-    zero_bytes(atlas.pipelines, sizeof(atlas.pipelines));
+    atlas.shaders.clear();
+    atlas.pipelines.clear();
     if (atlas.device == device)
         atlas.device = nullptr;
     g_orig_destroy_device(device);
@@ -1184,33 +1174,108 @@ void WIN_ABI imgui_render_hook() {
     g_orig_imgui_render[Site]();
 }
 
-void on_graphics_row(void*, float row_height, void*) {
+void auto_enable_textures_if_bypassed() {
+    if (g_rt.textures_disabled != 0 && !g_rt.textures_env_forced) {
+        g_rt.textures_disabled = 0;
+        g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
+        log_msg(DT_LOG_INFO, "Auto-enabled Textures=On for selected 1K material option");
+    }
+}
+
+void make_combo_id(char (&out)[64], const char* prefix, const char* suffix) {
+    str_copy(out, sizeof(out), "##DtMat_");
+    str_append(out, sizeof(out), prefix);
+    str_append(out, sizeof(out), "_");
+    str_append(out, sizeof(out), suffix);
+}
+
+const char* mode_ui_label(ShaderMode mode, bool allow_procedural) {
+    if (mode == mode_pbr)
+        return "1K PBR";
+    if (mode == mode_procedural && allow_procedural)
+        return "Procedural";
+    return "Off";
+}
+
+void draw_category_row(Point& origin, float width, float row_height, float combo_width,
+                       const char* label, const char* id_prefix, const char* id_key,
+                       ShaderMode& target_mode, bool allow_procedural, bool allow_pbr) {
+    char combo_id[64];
+    make_combo_id(combo_id, id_prefix, id_key);
+    const char* preview = mode_ui_label(target_mode, allow_procedural);
+
+    g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, label, 0, 0);
+    g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
+    g_ui_set_item_width(combo_width);
+    if (g_ui_begin_combo(combo_id, preview, kComboHeightRegular)) {
+        if (g_rt.core.env_pack_forced) {
+            g_ui_selectable("Locked by DT_MATERIAL_PACK", false, kSelectableDisabled, {});
+        } else {
+            if (allow_pbr) {
+                const bool sel = (target_mode == mode_pbr);
+                if (g_ui_selectable("1K PBR", sel, 0, {})) {
+                    if (!sel) {
+                        target_mode = mode_pbr;
+                        save_materials_config_now(g_rt.core);
+                        g_rt.core.pending_reload = 1u;
+                    }
+                    auto_enable_textures_if_bypassed();
+                }
+                if (sel)
+                    g_ui_default_focus();
+            }
+            if (allow_procedural) {
+                const bool sel = (target_mode == mode_procedural);
+                if (g_ui_selectable("Procedural", sel, 0, {}) && !sel) {
+                    target_mode = mode_procedural;
+                    save_materials_config_now(g_rt.core);
+                    g_rt.core.pending_reload = 1u;
+                }
+                if (sel)
+                    g_ui_default_focus();
+            }
+            const bool is_off = (target_mode == mode_off);
+            if (g_ui_selectable("Off", is_off, 0, {}) && !is_off) {
+                target_mode = mode_off;
+                save_materials_config_now(g_rt.core);
+                g_rt.core.pending_reload = 1u;
+            }
+            if (is_off)
+                g_ui_default_focus();
+        }
+        g_ui_end_combo();
+    }
+    origin.y += row_height;
+    g_ui_set_cursor(origin);
+}
+
+void draw_material_controls(float row_height, const char* id_prefix) {
     ensure_initialized();
     ensure_textures_toggle_loaded(g_rt);
 
     Point origin = g_ui_cursor();
     const float width = g_ui_available().x;
-    const float combo_width = width * 0.47f;
+    const float toggle_width = width * 0.47f;
+    const float preset_width = width * 0.56f;
     const char* on = g_translate("On");
     const char* off = g_translate("Off");
 
-    // Row 1: Instant Textures (On/Off) toggle persisted to settings.textures.toml.
-    // Synchronizes with Materials so turning Textures On activates an atlas pack when needed,
-    // and picking an atlas pack in Materials automatically turns Textures back On.
-    const int32_t cur_pack = active_pack_index(g_rt.core);
-    const int32_t best_atlas = first_atlas_pack_index(g_rt.core);
-    const bool cur_has_atlas = (g_rt.core.pack_count == 0)
-        || (cur_pack >= 0 && g_rt.core.packs[cur_pack].has_atlas != 0);
-    const bool effective_tex_on = (g_rt.textures_disabled == 0) && cur_has_atlas;
+    const bool has_unified = (g_rt.core.has_unified_pbr != 0) || (g_rt.core.has_unified_procedural != 0);
+    const bool pbr_active = has_unified ? any_pbr_enabled(g_rt.core.toggles)
+        : (active_pack_index(g_rt.core) >= 0 && g_rt.core.packs[active_pack_index(g_rt.core)].has_atlas != 0);
+    const bool effective_tex_on = (g_rt.textures_disabled == 0) && pbr_active;
 
+    // Row 1: Instant Textures (On/Off) GPU bypass toggle persisted to settings.textures.toml.
     const char* tex_preview = g_rt.textures_env_forced
         ? g_translate(g_rt.textures_disabled ? "Off (launch override)" : "On (launch override)")
         : (effective_tex_on ? on : (g_rt.textures_disabled ? off : "Off (no atlas)"));
 
+    char tex_id[64];
+    make_combo_id(tex_id, id_prefix, "Textures");
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, g_translate("Textures"), 0, 0);
-    g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
-    g_ui_set_item_width(combo_width);
-    if (g_ui_begin_combo("##DirtTownTextures", tex_preview, kComboHeightRegular)) {
+    g_ui_set_cursor({origin.x + width - toggle_width, origin.y + row_height * 0.09f});
+    g_ui_set_item_width(toggle_width);
+    if (g_ui_begin_combo(tex_id, tex_preview, kComboHeightRegular)) {
         if (g_rt.textures_env_forced) {
             g_ui_selectable(tex_preview, false, kSelectableDisabled, {});
         } else {
@@ -1220,11 +1285,20 @@ void on_graphics_row(void*, float row_height, void*) {
                     g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
                     log_msg(DT_LOG_INFO, "Textures set to On");
                 }
-                if (!cur_has_atlas && best_atlas >= 0 && !g_rt.core.env_pack_forced) {
-                    select_active_pack(g_rt.core, g_rt.core.packs[best_atlas].id);
-                    save_materials_config_now(g_rt.core);
-                    g_rt.core.pending_reload = 1u;
-                    log_msg(DT_LOG_INFO, "Auto-selected 1K atlas pack for Textures=On");
+                if (!pbr_active && !g_rt.core.env_pack_forced) {
+                    if (has_unified && g_rt.core.has_unified_pbr) {
+                        apply_preset(g_rt.core.toggles, preset_combined_pbr);
+                        save_materials_config_now(g_rt.core);
+                        g_rt.core.pending_reload = 1u;
+                        log_msg(DT_LOG_INFO, "Auto-selected 1K Combined PBR for Textures=On");
+                    } else {
+                        const int32_t best = first_atlas_pack_index(g_rt.core);
+                        if (best >= 0) {
+                            select_active_pack(g_rt.core, g_rt.core.packs[best].id);
+                            save_materials_config_now(g_rt.core);
+                            g_rt.core.pending_reload = 1u;
+                        }
+                    }
                 }
             }
             if (effective_tex_on)
@@ -1241,69 +1315,122 @@ void on_graphics_row(void*, float row_height, void*) {
         }
         g_ui_end_combo();
     }
+    origin.y += row_height;
+    g_ui_set_cursor(origin);
 
-    // Row 2: Live Material Pack selector (hot-reloads shaders + atlas at frame boundary).
-    if (g_rt.core.pack_count > 0) {
-        origin.y += row_height;
-        g_ui_set_cursor(origin);
-        const float pack_combo_width = width * 0.62f;
-        const int32_t cur = active_pack_index(g_rt.core);
-        char pack_preview_buf[kMaxNameLen + 16];
-        const char* pack_preview = "Off (Stock)";
-        if (cur >= 0) {
-            if (g_rt.core.packs[cur].has_atlas && g_rt.textures_disabled != 0) {
-                str_copy(pack_preview_buf, sizeof(pack_preview_buf), g_rt.core.packs[cur].name);
-                str_append(pack_preview_buf, sizeof(pack_preview_buf), " (Off)");
-                pack_preview = pack_preview_buf;
-            } else {
-                pack_preview = g_rt.core.packs[cur].name;
-            }
+    if (has_unified) {
+        // Row 2: One-click Material Preset selector.
+        const MaterialPreset cur_preset = detect_preset(g_rt.core.toggles);
+        char preset_preview_buf[80];
+        const char* preset_preview = preset_label(cur_preset);
+        if (any_pbr_enabled(g_rt.core.toggles) && g_rt.textures_disabled != 0) {
+            str_copy(preset_preview_buf, sizeof(preset_preview_buf), preset_preview);
+            str_append(preset_preview_buf, sizeof(preset_preview_buf), " (Off)");
+            preset_preview = preset_preview_buf;
         }
+
+        char preset_id[64];
+        make_combo_id(preset_id, id_prefix, "Preset");
         g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Materials", 0, 0);
-        g_ui_set_cursor({origin.x + width - pack_combo_width, origin.y + row_height * 0.09f});
-        g_ui_set_item_width(pack_combo_width);
-        if (g_ui_begin_combo("##DirtTownMaterials", pack_preview, kComboHeightRegular)) {
+        g_ui_set_cursor({origin.x + width - preset_width, origin.y + row_height * 0.09f});
+        g_ui_set_item_width(preset_width);
+        if (g_ui_begin_combo(preset_id, preset_preview, kComboHeightRegular)) {
             if (g_rt.core.env_pack_forced) {
                 g_ui_selectable("Locked by DT_MATERIAL_PACK", false, kSelectableDisabled, {});
             } else {
-                for (uint32_t i = 0; i < g_rt.core.pack_count; ++i) {
-                    const bool selected = (cur == static_cast<int32_t>(i));
-                    if (g_ui_selectable(g_rt.core.packs[i].name, selected, 0, {})) {
+                constexpr MaterialPreset kPresets[4] = {
+                    preset_combined_pbr,
+                    preset_vehicles_foliage,
+                    preset_procedural,
+                    preset_off,
+                };
+                for (MaterialPreset p : kPresets) {
+                    if ((p == preset_combined_pbr || p == preset_vehicles_foliage) && !g_rt.core.has_unified_pbr)
+                        continue;
+                    if (p == preset_procedural && !g_rt.core.has_unified_procedural)
+                        continue;
+                    const bool selected = (cur_preset == p);
+                    if (g_ui_selectable(preset_label(p), selected, 0, {})) {
                         if (!selected) {
-                            select_active_pack(g_rt.core, g_rt.core.packs[i].id);
+                            apply_preset(g_rt.core.toggles, p);
                             save_materials_config_now(g_rt.core);
                             g_rt.core.pending_reload = 1u;
                         }
-                        // Picking any 1K atlas pack guarantees textures are not silently bypassed.
-                        if (g_rt.core.packs[i].has_atlas && g_rt.textures_disabled != 0 && !g_rt.textures_env_forced) {
-                            g_rt.textures_disabled = 0;
-                            g_rt.textures_save_failed = save_textures_config(false) ? 0u : 1u;
-                            log_msg(DT_LOG_INFO, "Auto-enabled Textures=On for selected atlas pack");
-                        }
+                        if (p == preset_combined_pbr || p == preset_vehicles_foliage)
+                            auto_enable_textures_if_bypassed();
                     }
                     if (selected)
                         g_ui_default_focus();
                 }
-                const bool is_stock = (cur < 0);
-                if (g_ui_selectable("Off (Stock)", is_stock, 0, {}) && !is_stock) {
-                    select_active_pack(g_rt.core, "off");
-                    save_materials_config_now(g_rt.core);
-                    g_rt.core.pending_reload = 1u;
-                }
-                if (is_stock)
-                    g_ui_default_focus();
             }
             g_ui_end_combo();
         }
-    }
+        origin.y += row_height;
+        g_ui_set_cursor(origin);
 
-    g_ui_set_cursor({origin.x, origin.y + row_height});
+        // Rows 3-6: Per-category live shader & material toggles.
+        const bool pbr_ok = g_rt.core.has_unified_pbr != 0;
+        const bool proc_ok = g_rt.core.has_unified_procedural != 0;
+        draw_category_row(origin, width, row_height, toggle_width, "Ground & Terrain", id_prefix, "Terrain",
+                          g_rt.core.toggles.terrain, proc_ok, pbr_ok);
+        draw_category_row(origin, width, row_height, toggle_width, "Vehicles & Props", id_prefix, "Vehicles",
+                          g_rt.core.toggles.vehicles, false, pbr_ok);
+        draw_category_row(origin, width, row_height, toggle_width, "Foliage & Trees", id_prefix, "Foliage",
+                          g_rt.core.toggles.foliage, false, pbr_ok);
+        draw_category_row(origin, width, row_height, toggle_width, "Particles & Soil", id_prefix, "Particles",
+                          g_rt.core.toggles.particles, proc_ok, pbr_ok);
+    } else if (g_rt.core.pack_count > 0) {
+        // Fallback for standalone external packs.
+        const int32_t cur = active_pack_index(g_rt.core);
+        const char* pack_preview = (cur >= 0) ? g_rt.core.packs[cur].name : "Off (Stock)";
+        char ext_id[64];
+        make_combo_id(ext_id, id_prefix, "External");
+        g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Materials", 0, 0);
+        g_ui_set_cursor({origin.x + width - preset_width, origin.y + row_height * 0.09f});
+        g_ui_set_item_width(preset_width);
+        if (g_ui_begin_combo(ext_id, pack_preview, kComboHeightRegular)) {
+            for (uint32_t i = 0; i < g_rt.core.pack_count; ++i) {
+                const bool sel = (cur == static_cast<int32_t>(i));
+                if (g_ui_selectable(g_rt.core.packs[i].name, sel, 0, {})) {
+                    if (!sel) {
+                        select_active_pack(g_rt.core, g_rt.core.packs[i].id);
+                        save_materials_config_now(g_rt.core);
+                        g_rt.core.pending_reload = 1u;
+                    }
+                    if (g_rt.core.packs[i].has_atlas)
+                        auto_enable_textures_if_bypassed();
+                }
+                if (sel)
+                    g_ui_default_focus();
+            }
+            const bool is_stock = (cur < 0);
+            if (g_ui_selectable("Off (Stock)", is_stock, 0, {}) && !is_stock) {
+                select_active_pack(g_rt.core, "off");
+                save_materials_config_now(g_rt.core);
+                g_rt.core.pending_reload = 1u;
+            }
+            if (is_stock)
+                g_ui_default_focus();
+            g_ui_end_combo();
+        }
+        origin.y += row_height;
+        g_ui_set_cursor(origin);
+    }
+}
+
+void on_graphics_row(void*, float row_height, void*) {
+    draw_material_controls(row_height, "Gfx");
+}
+
+void on_mod_settings_section(float row_height, void*) {
+    draw_material_controls(row_height, "Ms");
 }
 
 } // namespace
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
+    if (!api || api->api_version != DT_HOST_API_VERSION
+        || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const MaterialBuildTable* tbl = nullptr;
     if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
@@ -1319,6 +1446,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_host_log = api->log;
     if (api->game_dir && api->game_dir[0] != '\0')
         str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
+    if (api->mod_dir && api->mod_dir[0] != '\0')
+        str_copy(g_host_mod_dir, sizeof(g_host_mod_dir), api->mod_dir);
 
     const uint32_t td = tbl->sdl_thunk_delta;
     const uint32_t sd = tbl->sdl_slot_delta;
@@ -1388,7 +1517,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd, reinterpret_cast<void*>(&destroy_device_hook),
                                  reinterpret_cast<void**>(&g_orig_destroy_device)), "destroy_device");
 
-    // 4. Chainable ImGui::Render frame-boundary hooks for live pack hot-reload.
+    // 4. Chainable ImGui::Render frame-boundary hooks for live shader hot-reload.
     constexpr ImGuiRenderFn kRenderHooks[4] = {
         imgui_render_hook<0>, imgui_render_hook<1>, imgui_render_hook<2>, imgui_render_hook<3>
     };
@@ -1397,12 +1526,16 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                                 reinterpret_cast<void**>(&g_orig_imgui_render[i])), "imgui_render");
     }
 
-    // 5. Register Settings -> Graphics -> Textures + Materials composable UI rows.
+    // 5. Register live toggles in BOTH Settings -> Graphics AND ESC/Main Menu -> MOD SETTINGS.
     CHECK_OK(api->register_graphics_row(&on_graphics_row, nullptr), "graphics_row");
+    if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
+        && api->register_mod_settings_section) {
+        api->register_mod_settings_section("MATERIALS & SHADERS", &on_mod_settings_section, nullptr);
+    }
 
 #undef CHECK_OK
 
     ensure_initialized();
-    api->log(DT_LOG_INFO, kTag, "Dirt Town Material & Shader Runtime plugin initialized");
+    api->log(DT_LOG_INFO, kTag, "Dirt Town Materials & Shaders unified plugin initialized");
     return DT_MOD_OK;
 }

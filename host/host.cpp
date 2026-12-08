@@ -5,10 +5,12 @@
  *   2. Hooks dirttown.exe's PE AddressOfEntryPoint inside DllMain (loader-lock safe).
  *   3. Runs dt_host_bootstrap() on the main thread outside loader lock before main(),
  *      restoring the entry point, verifying dirttown.exe's SHA-256, allocating a
- *      near-exe trampoline slab, and loading all enabled mods/<id>/ plugin DLLs.
+ *      near-exe trampoline slab, resolving conflicts/requires/topological load order,
+ *      and loading all active mods/<id>/ plugin DLLs with transactional hook rollback.
  */
 
 #include "../sdk/dt_mod_api.h"
+#include "host_core.h"
 #include "sha256.h"
 
 #include <stddef.h>
@@ -47,6 +49,8 @@ void* memmove(void* dst, const void* src, size_t n) {
 }
 
 namespace {
+
+using namespace dt_host;
 
 using HANDLE = void*;
 using HMODULE = void*;
@@ -153,45 +157,70 @@ constexpr uint32_t kGraphicsTailCall27140130Rva = 0x12675AEu;
 constexpr uint32_t kGraphicsTailTarget27140130Rva = 0x1297860u;
 constexpr uint32_t kGraphicsRowHeightOff27140130 = 0x50u;
 
-constexpr size_t kTrampolineCapacity = 64 * 1024;
-constexpr size_t kMaxHooks = 128;
-constexpr size_t kMaxGraphicsRows = 32;
-constexpr size_t kMaxMods = 32;
-constexpr size_t kMaxPath = 512;
-
-struct CallHookRecord {
-    uint32_t site_rva;
-    uint8_t opcode;
-    void* current_target;
-};
-
-struct SdlHookRecord {
-    uint32_t thunk_rva;
-    uint32_t slot_rva;
-    void* current_target;
-};
-
-struct JumpHookRecord {
-    uint32_t site_rva;
-};
-
 struct GraphicsRowRecord {
     DtGraphicsRowFn fn;
     void* user_data;
 };
 
-struct DiscoveredPlugin {
-    char id[64];
-    char name[96];
-    char dll_rel[128];
-    char req_build[32];
-    char req_sha[65];
-    char supported_shas[512];
-    char conflicts[2304];
-    char requires_list[1024];
-    int32_t priority;
-    bool enabled;
-    bool allow_unknown_build;
+struct UiPoint {
+    float x;
+    float y;
+};
+
+struct ModSettingsSectionRecord {
+    char title[64];
+    DtModSettingsSectionFn fn;
+    void* user_data;
+};
+
+struct ModSettingsBuildTable {
+    uint32_t stock_render;
+    uint32_t render_sites[4];
+    uint32_t title_site;
+    uint32_t stock_same_line;
+    uint32_t pause_end_card_site;
+    uint32_t stock_end_card_body;
+    uint32_t async_key_state;
+    uint32_t cursor;
+    uint32_t set_cursor;
+    uint32_t available;
+    uint32_t font_size;
+    uint32_t draw_label;
+    uint32_t paper_button;
+    uint32_t modal_setup;
+    uint32_t begin_window;
+    uint32_t end_window;
+    uint32_t begin_card;
+    uint32_t end_card;
+    uint32_t header;
+    uint32_t close_icon;
+    uint32_t set_size_constraints;
+};
+
+constexpr ModSettingsBuildTable kModSettings27184849 = {
+    0x18152F0u,
+    {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u},
+    0x128F9CBu, 0x17E1D00u,
+    0x125CAECu, 0x1307AE0u,
+    0x27B86E8u,
+    0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x17DC9F0u,
+    0x12DDBA0u, 0x1308B90u,
+    0x12D8120u, 0x1803750u, 0x1810070u,
+    0x1306BF0u, 0x1307AC0u, 0x12DDD50u, 0x13095E0u,
+    0x17DC800u,
+};
+
+constexpr ModSettingsBuildTable kModSettings27140130 = {
+    0x17A1FB0u,
+    {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u},
+    0x121D922u, 0x176E9C0u,
+    0x11F17FCu, 0x12950A0u,
+    0x272D698u,
+    0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x17696B0u,
+    0x126B6E0u, 0x1296150u,
+    0x1266500u, 0x1790410u, 0x179CD30u,
+    0x12941B0u, 0x1295080u, 0x126B890u, 0x1296BA0u,
+    0x17694C0u,
 };
 
 HMODULE g_real_version = nullptr;
@@ -203,7 +232,6 @@ uint32_t g_exe_image_size = 0;
 char g_exe_sha256[65]{};
 char g_build_id[32]{};
 char g_game_dir[kMaxPath]{};
-char g_current_mod_dir[kMaxPath]{};
 char16_t g_game_dir_w[kMaxPath]{};
 
 HANDLE g_log_handle = nullptr;
@@ -217,6 +245,8 @@ SdlHookRecord g_sdl_hooks[kMaxHooks]{};
 size_t g_sdl_hook_count = 0;
 JumpHookRecord g_jump_hooks[kMaxHooks]{};
 size_t g_jump_hook_count = 0;
+PatchRecord g_patches[kMaxHooks]{};
+size_t g_patch_count = 0;
 
 GraphicsRowRecord g_graphics_rows[kMaxGraphicsRows]{};
 size_t g_graphics_row_count = 0;
@@ -224,109 +254,44 @@ bool g_graphics_tail_hooked = false;
 uint32_t g_graphics_row_height_off = kGraphicsRowHeightOff27184849;
 bool g_graphics_row_height_indirect = false;
 
+ModSettingsSectionRecord g_mod_settings_sections[kMaxModSettingsSections]{};
+size_t g_mod_settings_count = 0;
+bool g_mod_settings_hooked = false;
+bool g_mod_settings_open = false;
+bool g_mod_settings_esc_down = false;
+
+ServiceRegistry g_services{};
+
+void (*g_ms_render_chain[4])() = {};
+void (*g_ms_title_same_line_chain)(float, float) = nullptr;
+void (*g_ms_pause_end_card_chain)(void*) = nullptr;
+int16_t (* const* g_ms_async_key_state)(int32_t) = nullptr;
+void (*g_ms_same_line)(float, float) = nullptr;
+UiPoint (*g_ms_cursor)() = nullptr;
+void (*g_ms_set_cursor)(const UiPoint&) = nullptr;
+UiPoint (*g_ms_available)() = nullptr;
+float (*g_ms_font_size)() = nullptr;
+void (*g_ms_draw_label)(int, UiPoint, const char*, float, int) = nullptr;
+bool (*g_ms_paper_button)(const char*, uint32_t, uint8_t, float, const char*) = nullptr;
+uint32_t (*g_ms_modal_setup)() = nullptr;
+bool (*g_ms_begin_window)(const char*, bool*, uint32_t) = nullptr;
+void (*g_ms_end_window)() = nullptr;
+void (*g_ms_begin_card)(void*, uint32_t, float, uint8_t, uint8_t) = nullptr;
+void (*g_ms_end_card)(void*) = nullptr;
+void (*g_ms_header)(const char*, float, const char*, uint32_t, float, uint32_t) = nullptr;
+bool (*g_ms_close_icon)(const char*) = nullptr;
+void (*g_ms_set_size_constraints)(const UiPoint&, const UiPoint&, void*, void*) = nullptr;
+
+HookTransaction g_tx{};
+
 DiscoveredPlugin g_plugins[kMaxMods]{};
 size_t g_plugin_count = 0;
-constexpr size_t kConfigCapacity = 8192;
+DtHostApi g_plugin_apis[kMaxMods]{};
+char g_plugin_mod_dirs[kMaxMods][kMaxPath]{};
+
 constexpr char kChoiceHeader[] = "# Base SHA-256: ";
 char g_base_config_hash[65]{};
 char g_config_buffer[kConfigCapacity]{};
-
-size_t cstr_len(const char* s) {
-    size_t n = 0;
-    while (s && s[n])
-        ++n;
-    return n;
-}
-
-bool cstr_eq(const char* a, const char* b) {
-    if (!a || !b)
-        return false;
-    size_t i = 0;
-    while (a[i] && b[i]) {
-        if (a[i] != b[i])
-            return false;
-        ++i;
-    }
-    return a[i] == b[i];
-}
-
-bool bytes_equal(const char* left, const char* right, size_t length) {
-    for (size_t i = 0; i < length; ++i) {
-        if (left[i] != right[i])
-            return false;
-    }
-    return true;
-}
-
-int cstr_cmp(const char* a, const char* b) {
-    size_t i = 0;
-    while (a[i] && b[i]) {
-        if (a[i] != b[i])
-            return static_cast<unsigned char>(a[i]) < static_cast<unsigned char>(b[i]) ? -1 : 1;
-        ++i;
-    }
-    return a[i] == b[i] ? 0 : (a[i] ? 1 : -1);
-}
-
-char to_lower(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
-bool cstr_eq_ci(const char* a, const char* b) {
-    if (!a || !b)
-        return false;
-    size_t i = 0;
-    while (a[i] && b[i]) {
-        if (to_lower(a[i]) != to_lower(b[i]))
-            return false;
-        ++i;
-    }
-    return a[i] == b[i];
-}
-
-void cstr_copy(char* dst, size_t cap, const char* src) {
-    if (!cap)
-        return;
-    size_t i = 0;
-    if (src) {
-        while (i + 1 < cap && src[i]) {
-            dst[i] = src[i];
-            ++i;
-        }
-    }
-    dst[i] = '\0';
-}
-
-bool cstr_append(char* dst, size_t cap, const char* src) {
-    size_t pos = cstr_len(dst);
-    for (size_t i = 0; src && src[i]; ++i) {
-        if (pos + 1 >= cap) {
-            dst[pos] = '\0';
-            return false;
-        }
-        dst[pos++] = src[i];
-    }
-    dst[pos] = '\0';
-    return true;
-}
-
-void cstr_append_u32(char* dst, size_t cap, uint32_t v) {
-    char tmp[16];
-    size_t n = 0;
-    if (v == 0) {
-        tmp[n++] = '0';
-    } else {
-        while (v && n < sizeof(tmp)) {
-            tmp[n++] = static_cast<char>('0' + (v % 10u));
-            v /= 10u;
-        }
-    }
-    char rev[16];
-    for (size_t i = 0; i < n; ++i)
-        rev[i] = tmp[n - 1 - i];
-    rev[n] = '\0';
-    cstr_append(dst, cap, rev);
-}
 
 void wide_to_utf8(const char16_t* src, char* dst, size_t cap) {
     if (!cap)
@@ -380,23 +345,6 @@ void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
     dst[pos] = 0;
 }
 
-bool is_safe_segment(const char* s) {
-    if (!s || !s[0])
-        return false;
-    bool prev_dot = false;
-    for (size_t i = 0; s[i]; ++i) {
-        const char c = s[i];
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                     || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
-        if (!ok)
-            return false;
-        if (c == '.' && prev_dot)
-            return false;
-        prev_dot = (c == '.');
-    }
-    return s[0] != '.';
-}
-
 void host_log(uint32_t level, const char* tag, const char* msg) {
     char line[768];
     line[0] = '\0';
@@ -426,6 +374,17 @@ bool write_protected(void* dst, const void* src, size_t len) {
     DWORD unused = 0;
     VirtualProtect(dst, len, old_prot, &unused);
     FlushInstructionCache(GetCurrentProcess(), dst, len);
+    return true;
+}
+
+bool write_protected_tx(void* dst, const void* src, size_t len) {
+    uint8_t orig[32];
+    if (g_tx.active && len <= sizeof(orig))
+        memcpy(orig, dst, len);
+    if (!write_protected(dst, src, len))
+        return false;
+    if (g_tx.active)
+        g_tx.record_write(dst, orig, len);
     return true;
 }
 
@@ -515,8 +474,13 @@ bool compute_rel32(uintptr_t site_end, uintptr_t target, int32_t& out_rel) {
 }
 
 uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* replacement, size_t len) {
-    if (!expected || !replacement || len == 0 || rva + len > g_exe_image_size)
+    if (!expected || !replacement || !rva_range_valid(rva, len, g_exe_image_size) || len > 32u)
         return DT_MOD_ERR_INVALID_ARG;
+    if (has_hook_overlap(rva, static_cast<uint32_t>(len),
+                         g_call_hooks, g_call_hook_count,
+                         g_sdl_hooks, g_sdl_hook_count,
+                         g_jump_hooks, g_jump_hook_count))
+        return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(rva));
     bool matches_expected = true;
     bool matches_replacement = true;
@@ -530,19 +494,31 @@ uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* r
         return DT_MOD_OK;
     if (!matches_expected)
         return DT_MOD_ERR_BYTES_MISMATCH;
-    return write_protected(site, replacement, len) ? DT_MOD_OK : DT_MOD_ERR_PROTECT_FAILED;
+    if (!write_protected_tx(site, replacement, len))
+        return DT_MOD_ERR_PROTECT_FAILED;
+    if (g_patch_count < kMaxHooks)
+        g_patches[g_patch_count++] = {rva, static_cast<uint32_t>(len)};
+    return DT_MOD_OK;
 }
 
 uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* replacement, void** out_orig) {
-    if (!replacement || call_rva + 5 > g_exe_image_size)
+    if (!replacement || !rva_range_valid(call_rva, 5u, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
+    if (has_hook_overlap(call_rva, 5u,
+                         g_call_hooks, g_call_hook_count,
+                         g_sdl_hooks, g_sdl_hook_count,
+                         g_jump_hooks, g_jump_hook_count,
+                         call_rva))
+        return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(call_rva));
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
 
     CallHookRecord* existing = nullptr;
+    size_t existing_idx = 0;
     for (size_t i = 0; i < g_call_hook_count; ++i) {
         if (g_call_hooks[i].site_rva == call_rva) {
             existing = &g_call_hooks[i];
+            existing_idx = i;
             break;
         }
     }
@@ -550,6 +526,8 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
     void* prev_target = nullptr;
     uint8_t opcode = 0xE8u;
     if (existing) {
+        if (existing->expected_target_rva != expected_target_rva)
+            return DT_MOD_ERR_BYTES_MISMATCH;
         prev_target = existing->current_target;
         opcode = existing->opcode;
     } else {
@@ -567,44 +545,60 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
         prev_target = reinterpret_cast<void*>(exp_target);
     }
 
+    const size_t saved_tramp = g_trampoline_used;
     void* relay = emit_abs_jump(replacement);
     if (!relay)
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
     int32_t rel = 0;
-    if (!compute_rel32(site_va + 5, reinterpret_cast<uintptr_t>(relay), rel))
+    if (!compute_rel32(site_va + 5, reinterpret_cast<uintptr_t>(relay), rel)) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
+    }
 
     uint8_t patch[5];
     patch[0] = opcode;
     memcpy(patch + 1, &rel, 4);
-    if (!write_protected(site, patch, 5))
+    if (!write_protected_tx(site, patch, 5)) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_PROTECT_FAILED;
+    }
 
     if (out_orig)
         *out_orig = prev_target;
     if (existing) {
+        g_tx.record_chain(1u, existing_idx, existing->current_target);
         existing->current_target = replacement;
     } else {
-        g_call_hooks[g_call_hook_count++] = {call_rva, opcode, replacement};
+        g_call_hooks[g_call_hook_count++] = {call_rva, expected_target_rva, opcode, replacement};
     }
     return DT_MOD_OK;
 }
 
 uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replacement, void** out_orig) {
-    if (!replacement || thunk_rva + 7 > g_exe_image_size || slot_rva + 8 > g_exe_image_size)
+    if (!replacement || !rva_range_valid(thunk_rva, 7u, g_exe_image_size)
+        || !rva_range_valid(slot_rva, 8u, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
+    if (has_hook_overlap(thunk_rva, 7u,
+                         g_call_hooks, g_call_hook_count,
+                         g_sdl_hooks, g_sdl_hook_count,
+                         g_jump_hooks, g_jump_hook_count,
+                         0xFFFFFFFFu, thunk_rva))
+        return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(thunk_rva));
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
     void* slot_va = resolve_rva(slot_rva);
 
     SdlHookRecord* existing = nullptr;
+    size_t existing_idx = 0;
     for (size_t i = 0; i < g_sdl_hook_count; ++i) {
         if (g_sdl_hooks[i].thunk_rva == thunk_rva) {
             existing = &g_sdl_hooks[i];
+            existing_idx = i;
             break;
         }
     }
 
+    const size_t saved_tramp = g_trampoline_used;
     void* prev_target = nullptr;
     if (existing) {
         if (existing->slot_rva != slot_rva)
@@ -628,20 +622,27 @@ uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replace
     }
 
     void* relay = emit_abs_jump(replacement);
-    if (!relay)
+    if (!relay) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
+    }
     int32_t rel = 0;
-    if (!compute_rel32(site_va + 5, reinterpret_cast<uintptr_t>(relay), rel))
+    if (!compute_rel32(site_va + 5, reinterpret_cast<uintptr_t>(relay), rel)) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
+    }
 
     uint8_t patch[7] = {0xE9u, 0, 0, 0, 0, 0x90u, 0x90u};
     memcpy(patch + 1, &rel, 4);
-    if (!write_protected(site, patch, 7))
+    if (!write_protected_tx(site, patch, 7)) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_PROTECT_FAILED;
+    }
 
     if (out_orig)
         *out_orig = prev_target;
     if (existing) {
+        g_tx.record_chain(2u, existing_idx, existing->current_target);
         existing->current_target = replacement;
     } else {
         g_sdl_hooks[g_sdl_hook_count++] = {thunk_rva, slot_rva, replacement};
@@ -650,12 +651,13 @@ uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replace
 }
 
 uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, void* replacement, void** out_continue) {
-    if (!expected || !replacement || len < 5 || len > 32 || site_rva + len > g_exe_image_size)
+    if (!expected || !replacement || len < 5 || len > 32 || !rva_range_valid(site_rva, len, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
-    for (size_t i = 0; i < g_jump_hook_count; ++i) {
-        if (g_jump_hooks[i].site_rva == site_rva)
-            return DT_MOD_ERR_CONFLICT;
-    }
+    if (has_hook_overlap(site_rva, static_cast<uint32_t>(len),
+                         g_call_hooks, g_call_hook_count,
+                         g_sdl_hooks, g_sdl_hook_count,
+                         g_jump_hooks, g_jump_hook_count))
+        return DT_MOD_ERR_CONFLICT;
     if (g_jump_hook_count >= kMaxHooks)
         return DT_MOD_ERR_LIMIT_REACHED;
     auto* site = static_cast<uint8_t*>(resolve_rva(site_rva));
@@ -663,30 +665,64 @@ uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, v
         if (site[i] != expected[i])
             return DT_MOD_ERR_BYTES_MISMATCH;
     }
+    const size_t saved_tramp = g_trampoline_used;
     void* relay = emit_abs_jump(replacement);
     if (!relay)
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
     int32_t rel = 0;
-    if (!compute_rel32(site_va + 5, reinterpret_cast<uintptr_t>(relay), rel))
+    if (!compute_rel32(site_va + 5, reinterpret_cast<uintptr_t>(relay), rel)) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_NO_TRAMPOLINE_SPACE;
+    }
 
     uint8_t patch[32];
     patch[0] = 0xE9u;
     memcpy(patch + 1, &rel, 4);
     for (size_t i = 5; i < len; ++i)
         patch[i] = 0x90u;
-    if (!write_protected(site, patch, len))
+    if (!write_protected_tx(site, patch, len)) {
+        g_trampoline_used = saved_tramp;
         return DT_MOD_ERR_PROTECT_FAILED;
+    }
 
     if (out_continue)
         *out_continue = reinterpret_cast<void*>(site_va + len);
-    g_jump_hooks[g_jump_hook_count++] = {site_rva};
+    g_jump_hooks[g_jump_hook_count++] = {site_rva, static_cast<uint32_t>(len)};
     return DT_MOD_OK;
 }
 
 extern "C" void dt_host_graphics_row_trampoline();
 extern "C" void* dt_host_stock_graphics_tail = nullptr;
+
+void rollback_plugin_transaction() {
+    if (!g_tx.active)
+        return;
+    // Restore bytes in reverse write order so stacked writes unwind cleanly.
+    for (size_t i = g_tx.write_count; i > 0; --i) {
+        const auto& w = g_tx.writes[i - 1];
+        write_protected(w.dst, w.orig_bytes, w.len);
+    }
+    for (size_t i = g_tx.chain_count; i > 0; --i) {
+        const auto& c = g_tx.chains[i - 1];
+        if (c.kind == 1u && c.index < g_tx.saved_call_count)
+            g_call_hooks[c.index].current_target = c.prev_target;
+        else if (c.kind == 2u && c.index < g_tx.saved_sdl_count)
+            g_sdl_hooks[c.index].current_target = c.prev_target;
+    }
+    g_call_hook_count = g_tx.saved_call_count;
+    g_sdl_hook_count = g_tx.saved_sdl_count;
+    g_jump_hook_count = g_tx.saved_jump_count;
+    g_patch_count = g_tx.saved_patch_count;
+    g_graphics_row_count = g_tx.saved_graphics_row_count;
+    g_mod_settings_count = g_tx.saved_mod_settings_count;
+    g_services.rollback_to(g_tx.saved_service_count);
+    g_trampoline_used = g_tx.saved_trampoline_used;
+    g_graphics_tail_hooked = g_tx.saved_graphics_tail_hooked;
+    g_mod_settings_hooked = g_tx.saved_mod_settings_hooked;
+    dt_host_stock_graphics_tail = g_tx.saved_stock_graphics_tail;
+    g_tx.commit();
+}
 
 bool find_pe_section(const char* sec_name, uint32_t& out_va, uint32_t& out_size) {
     out_va = 0;
@@ -847,8 +883,179 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
     return DT_MOD_OK;
 }
 
+void draw_mod_settings_menu() {
+    if (!g_ms_modal_setup || !g_ms_begin_window || !g_ms_end_window
+        || !g_ms_begin_card || !g_ms_end_card || !g_ms_header
+        || !g_ms_cursor || !g_ms_set_cursor || !g_ms_available
+        || !g_ms_font_size || !g_ms_draw_label || !g_ms_paper_button) {
+        return;
+    }
+
+    const uint32_t flags = g_ms_modal_setup();
+    const float unit = g_ms_font_size();
+    if (g_ms_set_size_constraints) {
+        const float w = unit * 37.0f;
+        g_ms_set_size_constraints({w, 0.0f}, {w, unit * 46.0f}, nullptr, nullptr);
+    }
+    if (!g_ms_begin_window("dt_mod_settings", nullptr, flags)) {
+        g_ms_end_window();
+        return;
+    }
+
+    alignas(16) unsigned char card[64]{};
+    g_ms_begin_card(card, 0u, 0.6f, 1u, 0u);
+    const float width = g_ms_available().x;
+    const UiPoint top = g_ms_cursor();
+    g_ms_header("MOD SETTINGS", width, "Live settings for installed mods. Changes save automatically.", 0u, unit * 1.4f, 4u);
+    const UiPoint first_row = g_ms_cursor();
+    if (g_ms_close_icon) {
+        g_ms_set_cursor({top.x + width - unit * 1.4f, top.y});
+        if (g_ms_close_icon("##close_mod_settings"))
+            g_mod_settings_open = false;
+    }
+    g_ms_set_cursor(first_row);
+
+    const float row_height = unit * 2.1f;
+    for (size_t i = 0; i < g_mod_settings_count; ++i) {
+        const auto& sec = g_mod_settings_sections[i];
+        UiPoint cur = g_ms_cursor();
+        if (i > 0) {
+            cur.y += unit * 0.45f;
+            g_ms_set_cursor(cur);
+        }
+        if (sec.title[0] != '\0') {
+            g_ms_draw_label(1, {cur.x, cur.y + row_height * 0.12f}, sec.title, 0.0f, 0);
+            g_ms_set_cursor({cur.x, cur.y + row_height * 0.85f});
+        }
+        sec.fn(row_height, sec.user_data);
+    }
+
+    UiPoint footer = g_ms_cursor();
+    g_ms_set_cursor({footer.x, footer.y + unit * 0.35f});
+    if (g_ms_paper_button("Close", 0u, 1u, 0.9f, nullptr))
+        g_mod_settings_open = false;
+
+    g_ms_end_card(card);
+    g_ms_end_window();
+}
+
+void mod_settings_title_hook(float offset, float spacing) {
+    g_ms_title_same_line_chain(offset, spacing);
+    if (g_mod_settings_count == 0 || !g_ms_paper_button || !g_ms_same_line)
+        return;
+    if (g_ms_paper_button("MOD SETTINGS", 0u, 0u, 1.1f, nullptr))
+        g_mod_settings_open = !g_mod_settings_open;
+    g_ms_same_line(offset, spacing);
+}
+
+void mod_settings_pause_footer_hook(void* card) {
+    if (g_mod_settings_count > 0 && g_ms_same_line && g_ms_paper_button && g_ms_font_size) {
+        g_ms_same_line(0.0f, g_ms_font_size() * 0.65f);
+        if (g_ms_paper_button("MOD SETTINGS", 1u, 0u, 1.1f, nullptr))
+            g_mod_settings_open = !g_mod_settings_open;
+    }
+    g_ms_pause_end_card_chain(card);
+}
+
+template <size_t Site>
+void mod_settings_render_hook() {
+    if (g_mod_settings_count > 0) {
+        if (g_ms_async_key_state && *g_ms_async_key_state) {
+            const bool esc_down = ((*g_ms_async_key_state)(0x1B) & 0x8000) != 0; // VK_ESCAPE
+            if (esc_down && !g_mod_settings_esc_down && g_mod_settings_open)
+                g_mod_settings_open = false;
+            g_mod_settings_esc_down = esc_down;
+        }
+        if (g_mod_settings_open)
+            draw_mod_settings_menu();
+    }
+    g_ms_render_chain[Site]();
+}
+
+uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSectionFn cb, void* user_data) {
+    if (!cb)
+        return DT_MOD_ERR_INVALID_ARG;
+    if (g_mod_settings_count >= kMaxModSettingsSections)
+        return DT_MOD_ERR_LIMIT_REACHED;
+
+    if (!g_mod_settings_hooked) {
+        const ModSettingsBuildTable* tbl = nullptr;
+        if (cstr_eq(g_build_id, "27184849"))
+            tbl = &kModSettings27184849;
+        else if (cstr_eq(g_build_id, "27140130"))
+            tbl = &kModSettings27140130;
+        else
+            return DT_MOD_ERR_UNSUPPORTED_BUILD;
+
+        g_ms_async_key_state = reinterpret_cast<decltype(g_ms_async_key_state)>(resolve_rva(tbl->async_key_state));
+        g_ms_same_line = reinterpret_cast<decltype(g_ms_same_line)>(resolve_rva(tbl->stock_same_line));
+        g_ms_cursor = reinterpret_cast<decltype(g_ms_cursor)>(resolve_rva(tbl->cursor));
+        g_ms_set_cursor = reinterpret_cast<decltype(g_ms_set_cursor)>(resolve_rva(tbl->set_cursor));
+        g_ms_available = reinterpret_cast<decltype(g_ms_available)>(resolve_rva(tbl->available));
+        g_ms_font_size = reinterpret_cast<decltype(g_ms_font_size)>(resolve_rva(tbl->font_size));
+        g_ms_draw_label = reinterpret_cast<decltype(g_ms_draw_label)>(resolve_rva(tbl->draw_label));
+        g_ms_paper_button = reinterpret_cast<decltype(g_ms_paper_button)>(resolve_rva(tbl->paper_button));
+        g_ms_modal_setup = reinterpret_cast<decltype(g_ms_modal_setup)>(resolve_rva(tbl->modal_setup));
+        g_ms_begin_window = reinterpret_cast<decltype(g_ms_begin_window)>(resolve_rva(tbl->begin_window));
+        g_ms_end_window = reinterpret_cast<decltype(g_ms_end_window)>(resolve_rva(tbl->end_window));
+        g_ms_begin_card = reinterpret_cast<decltype(g_ms_begin_card)>(resolve_rva(tbl->begin_card));
+        g_ms_end_card = reinterpret_cast<decltype(g_ms_end_card)>(resolve_rva(tbl->end_card));
+        g_ms_header = reinterpret_cast<decltype(g_ms_header)>(resolve_rva(tbl->header));
+        g_ms_close_icon = reinterpret_cast<decltype(g_ms_close_icon)>(resolve_rva(tbl->close_icon));
+        g_ms_set_size_constraints = reinterpret_cast<decltype(g_ms_set_size_constraints)>(resolve_rva(tbl->set_size_constraints));
+
+        constexpr void (*kRenderHooks[4])() = {
+            mod_settings_render_hook<0>, mod_settings_render_hook<1>,
+            mod_settings_render_hook<2>, mod_settings_render_hook<3>,
+        };
+        for (size_t i = 0; i < 4; ++i) {
+            const uint32_t rc = api_hook_call(
+                tbl->render_sites[i], tbl->stock_render,
+                reinterpret_cast<void*>(kRenderHooks[i]),
+                reinterpret_cast<void**>(&g_ms_render_chain[i])
+            );
+            if (rc != DT_MOD_OK)
+                return rc;
+        }
+        uint32_t rc = api_hook_call(
+            tbl->title_site, tbl->stock_same_line,
+            reinterpret_cast<void*>(&mod_settings_title_hook),
+            reinterpret_cast<void**>(&g_ms_title_same_line_chain)
+        );
+        if (rc != DT_MOD_OK)
+            return rc;
+        rc = api_hook_call(
+            tbl->pause_end_card_site, tbl->stock_end_card_body,
+            reinterpret_cast<void*>(&mod_settings_pause_footer_hook),
+            reinterpret_cast<void**>(&g_ms_pause_end_card_chain)
+        );
+        if (rc != DT_MOD_OK)
+            return rc;
+
+        g_mod_settings_hooked = true;
+        host_log(DT_LOG_INFO, "host", "MOD SETTINGS submenu active in Main Menu and ESC Pause Menu");
+    }
+
+    auto& rec = g_mod_settings_sections[g_mod_settings_count++];
+    cstr_copy(rec.title, sizeof(rec.title), title ? title : "");
+    rec.fn = cb;
+    rec.user_data = user_data;
+    return DT_MOD_OK;
+}
+
+uint32_t api_register_service(const char* name, uint32_t version, const void* service_ptr) {
+    return g_services.register_service(name, version, service_ptr);
+}
+
+const void* api_query_service(const char* name, uint32_t min_version, uint32_t* out_version) {
+    return g_services.query_service(name, min_version, out_version);
+}
+
 bool read_file_text_w(const char16_t* path, char* out, size_t cap, size_t& out_len) {
     out_len = 0;
+    if (!cap)
+        return false;
+    out[0] = '\0';
     HANDLE h = CreateFileW(path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
     if (h == invalid_handle() || !h)
         return false;
@@ -884,253 +1091,6 @@ bool compute_exe_sha256(const char16_t* exe_path, char out_hex[65]) {
     return true;
 }
 
-/* Minimal field lookup for flat/one-level mod.json manifests. */
-const char* find_json_value(const char* text, const char* key) {
-    const size_t klen = cstr_len(key);
-    for (size_t i = 0; text[i]; ++i) {
-        if (text[i] != '"')
-            continue;
-        size_t j = 0;
-        while (j < klen && text[i + 1 + j] == key[j])
-            ++j;
-        if (j != klen || text[i + 1 + j] != '"')
-            continue;
-        size_t p = i + 2 + klen;
-        while (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')
-            ++p;
-        if (text[p] != ':')
-            continue;
-        ++p;
-        while (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')
-            ++p;
-        return text + p;
-    }
-    return nullptr;
-}
-
-bool extract_json_string(const char* text, const char* key, char* out, size_t cap) {
-    out[0] = '\0';
-    const char* value = find_json_value(text, key);
-    if (!value || *value++ != '"')
-        return false;
-    size_t length = 0;
-    while (*value && *value != '"') {
-        if (*value == '\\' && value[1])
-            ++value;
-        if (length + 1 < cap)
-            out[length++] = *value;
-        ++value;
-    }
-    out[length] = '\0';
-    return *value == '"';
-}
-
-void extract_json_array_raw(const char* text, const char* key, char* out, size_t cap) {
-    out[0] = '\0';
-    const char* value = find_json_value(text, key);
-    if (!value || *value++ != '[')
-        return;
-    size_t length = 0;
-    while (value[length] && value[length] != ']' && length + 1 < cap)
-        ++length;
-    memcpy(out, value, length);
-    out[length] = '\0';
-}
-
-void extract_conflicts(const char* text, DiscoveredPlugin& plugin) {
-    extract_json_array_raw(text, "conflicts", plugin.conflicts, sizeof(plugin.conflicts));
-}
-
-void extract_requires(const char* text, DiscoveredPlugin& plugin) {
-    extract_json_array_raw(text, "requires", plugin.requires_list, sizeof(plugin.requires_list));
-}
-
-void extract_supported_shas(const char* text, DiscoveredPlugin& plugin) {
-    extract_json_array_raw(text, "supported_exe_sha256", plugin.supported_shas, sizeof(plugin.supported_shas));
-}
-
-bool extract_json_bool(const char* text, const char* key) {
-    const char* value = find_json_value(text, key);
-    if (!value)
-        return false;
-    return bytes_equal(value, "true", 4u);
-}
-
-bool json_array_contains_string(const char* raw_array, const char* needle) {
-    const size_t nlen = cstr_len(needle);
-    if (!nlen || !raw_array)
-        return false;
-    const char* cursor = raw_array;
-    while (*cursor) {
-        if (*cursor++ != '"')
-            continue;
-        const char* start = cursor;
-        while (*cursor && *cursor != '"')
-            ++cursor;
-        if (static_cast<size_t>(cursor - start) == nlen && bytes_equal(start, needle, nlen))
-            return true;
-        if (*cursor)
-            ++cursor;
-    }
-    return false;
-}
-
-bool plugin_supports_running_exe(const DiscoveredPlugin& p) {
-    if (!g_exe_sha256[0])
-        return p.allow_unknown_build;
-    if (!p.req_sha[0] && !p.supported_shas[0])
-        return true;
-    if (p.req_sha[0] && cstr_eq(p.req_sha, g_exe_sha256))
-        return true;
-    if (p.supported_shas[0] && json_array_contains_string(p.supported_shas, g_exe_sha256))
-        return true;
-    return p.allow_unknown_build;
-}
-
-bool requires_satisfied(const DiscoveredPlugin& plugin, const uint8_t* enabled, char* missing_out, size_t missing_cap) {
-    if (missing_out && missing_cap)
-        missing_out[0] = '\0';
-    const char* cursor = plugin.requires_list;
-    while (*cursor) {
-        if (*cursor++ != '"')
-            continue;
-        const char* start = cursor;
-        while (*cursor && *cursor != '"')
-            ++cursor;
-        const size_t len = static_cast<size_t>(cursor - start);
-        if (len > 0 && len < 64) {
-            char dep[64];
-            memcpy(dep, start, len);
-            dep[len] = '\0';
-            bool found = false;
-            for (size_t k = 0; k < g_plugin_count; ++k) {
-                const bool is_en = enabled ? (enabled[k] != 0) : g_plugins[k].enabled;
-                if (is_en && cstr_eq(g_plugins[k].id, dep)) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                if (missing_out && missing_cap)
-                    cstr_copy(missing_out, missing_cap, dep);
-                return false;
-            }
-        }
-        if (*cursor)
-            ++cursor;
-    }
-    return true;
-}
-
-bool conflicts_with(const DiscoveredPlugin& plugin, const char* id) {
-    const size_t id_len = cstr_len(id);
-    const char* cursor = plugin.conflicts;
-    while (*cursor) {
-        if (*cursor++ != '"')
-            continue;
-        const char* start = cursor;
-        while (*cursor && *cursor != '"')
-            ++cursor;
-        if (static_cast<size_t>(cursor - start) == id_len && bytes_equal(start, id, id_len))
-            return true;
-        if (*cursor)
-            ++cursor;
-    }
-    return false;
-}
-
-void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t count) {
-    enum Sec { sec_none, sec_enabled, sec_priority };
-    Sec sec = sec_none;
-    size_t pos = 0;
-    while (text[pos]) {
-        size_t eol = pos;
-        while (text[eol] && text[eol] != '\n')
-            ++eol;
-        size_t s = pos;
-        while (s < eol && (text[s] == ' ' || text[s] == '\t' || text[s] == '\r'))
-            ++s;
-        size_t e = eol;
-        for (size_t k = s; k < eol; ++k) {
-            if (text[k] == '#') {
-                e = k;
-                break;
-            }
-        }
-        while (e > s && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r'))
-            --e;
-        pos = text[eol] ? eol + 1 : eol;
-        if (s >= e)
-            continue;
-        if (text[s] == '[' && text[e - 1] == ']') {
-            char header[32];
-            size_t hl = (e - 1) - (s + 1);
-            if (hl >= sizeof(header))
-                hl = sizeof(header) - 1;
-            memcpy(header, text + s + 1, hl);
-            header[hl] = '\0';
-            if (cstr_eq(header, "enabled"))
-                sec = sec_enabled;
-            else if (cstr_eq(header, "priority"))
-                sec = sec_priority;
-            else
-                sec = sec_none;
-            continue;
-        }
-        if (sec == sec_none)
-            continue;
-        size_t eq = s;
-        while (eq < e && text[eq] != '=')
-            ++eq;
-        if (eq >= e)
-            continue;
-        size_t ks = s, ke = eq;
-        while (ke > ks && (text[ke - 1] == ' ' || text[ke - 1] == '\t'))
-            --ke;
-        if (ke >= ks + 2 && text[ks] == '"' && text[ke - 1] == '"') {
-            ++ks;
-            --ke;
-        }
-        size_t vs = eq + 1, ve = e;
-        while (vs < ve && (text[vs] == ' ' || text[vs] == '\t'))
-            ++vs;
-        char id[64];
-        size_t il = ke - ks;
-        if (il == 0 || il >= sizeof(id))
-            continue;
-        memcpy(id, text + ks, il);
-        id[il] = '\0';
-        char val[32];
-        size_t vl = ve - vs;
-        if (vl == 0 || vl >= sizeof(val))
-            continue;
-        memcpy(val, text + vs, vl);
-        val[vl] = '\0';
-
-        for (size_t i = 0; i < count; ++i) {
-            if (!cstr_eq(mods[i].id, id))
-                continue;
-            if (sec == sec_enabled) {
-                if (cstr_eq_ci(val, "true"))
-                    mods[i].enabled = true;
-                else if (cstr_eq_ci(val, "false"))
-                    mods[i].enabled = false;
-            } else if (sec == sec_priority) {
-                int32_t sign = 1, acc = 0;
-                size_t p = 0;
-                if (val[0] == '-') { sign = -1; p = 1; }
-                bool ok = val[p] != '\0';
-                for (; val[p]; ++p) {
-                    if (val[p] < '0' || val[p] > '9') { ok = false; break; }
-                    acc = acc * 10 + (val[p] - '0');
-                }
-                if (ok)
-                    mods[i].priority = sign * acc;
-            }
-        }
-    }
-}
-
 void config_path(const char* filename, char16_t (&path)[kMaxPath]) {
     char full[kMaxPath];
     cstr_copy(full, sizeof(full), g_game_dir);
@@ -1154,21 +1114,6 @@ bool read_base_config(char (&digest)[65]) {
     return true;
 }
 
-bool valid_choices(const uint8_t* enabled) {
-    for (size_t i = 0; i < g_plugin_count; ++i) {
-        if (!enabled[i])
-            continue;
-        for (size_t j = 0; j < i; ++j) {
-            if (enabled[j] && (conflicts_with(g_plugins[i], g_plugins[j].id)
-                            || conflicts_with(g_plugins[j], g_plugins[i].id)))
-                return false;
-        }
-        if (!requires_satisfied(g_plugins[i], enabled, nullptr, 0))
-            return false;
-    }
-    return true;
-}
-
 bool read_mod_choice(size_t index, DtModChoice* choice) {
     if (index >= g_plugin_count || !choice)
         return false;
@@ -1180,8 +1125,9 @@ bool read_mod_choice(size_t index, DtModChoice* choice) {
 uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
     if (!enabled || count != g_plugin_count)
         return DT_MOD_ERR_INVALID_ARG;
-    if (!valid_choices(enabled))
-        return DT_MOD_ERR_CONFLICT;
+    const uint32_t val_rc = validate_mod_choices(g_plugins, g_plugin_count, enabled);
+    if (val_rc != DT_MOD_OK)
+        return val_rc;
 
     char current_hash[65];
     if (!read_base_config(current_hash) || !cstr_eq(current_hash, g_base_config_hash))
@@ -1189,14 +1135,17 @@ uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
 
     // Keep desktop priorities and manual configuration intact. The hash binds
     // these choices to the desktop deployment from which the menu was opened.
-    cstr_copy(g_config_buffer, sizeof(g_config_buffer), kChoiceHeader);
-    cstr_append(g_config_buffer, sizeof(g_config_buffer), current_hash);
-    cstr_append(g_config_buffer, sizeof(g_config_buffer), "\n[enabled]\n");
-    for (size_t i = 0; i < count; ++i) {
-        cstr_append(g_config_buffer, sizeof(g_config_buffer), "\"");
-        cstr_append(g_config_buffer, sizeof(g_config_buffer), g_plugins[i].id);
-        cstr_append(g_config_buffer, sizeof(g_config_buffer), enabled[i] ? "\" = true\n" : "\" = false\n");
+    g_config_buffer[0] = '\0';
+    bool fit = cstr_append(g_config_buffer, sizeof(g_config_buffer), kChoiceHeader)
+            && cstr_append(g_config_buffer, sizeof(g_config_buffer), current_hash)
+            && cstr_append(g_config_buffer, sizeof(g_config_buffer), "\n[enabled]\n");
+    for (size_t i = 0; i < count && fit; ++i) {
+        fit = cstr_append(g_config_buffer, sizeof(g_config_buffer), "\"")
+           && cstr_append(g_config_buffer, sizeof(g_config_buffer), g_plugins[i].id)
+           && cstr_append(g_config_buffer, sizeof(g_config_buffer), enabled[i] ? "\" = true\n" : "\" = false\n");
     }
+    if (!fit)
+        return DT_MOD_ERR_LIMIT_REACHED;
 
     char16_t path[kMaxPath], temp[kMaxPath];
     config_path("\\dt_mods.ingame.toml", path);
@@ -1232,13 +1181,17 @@ void apply_ingame_choices() {
     parse_dt_mods_toml(g_config_buffer + header_len + 1, choices, g_plugin_count);
     uint8_t enabled[kMaxMods];
     for (size_t i = 0; i < g_plugin_count; ++i)
-        enabled[i] = choices[i].enabled;
-    if (!valid_choices(enabled)) {
-        host_log(DT_LOG_WARN, "host", "Ignoring conflicting in-game mod choices.");
+        enabled[i] = choices[i].enabled ? 1u : 0u;
+    const uint32_t vrc = validate_mod_choices(g_plugins, g_plugin_count, enabled);
+    if (vrc != DT_MOD_OK) {
+        host_log(DT_LOG_WARN, "host",
+                 vrc == DT_MOD_ERR_MISSING_REQUIREMENT
+                     ? "Ignoring in-game mod choices with missing required dependency."
+                     : "Ignoring conflicting in-game mod choices.");
         return;
     }
     for (size_t i = 0; i < g_plugin_count; ++i)
-        g_plugins[i].enabled = enabled[i];
+        g_plugins[i].enabled = enabled[i] != 0;
 }
 
 void load_real_version_dll() {
@@ -1339,7 +1292,7 @@ void dt_host_bootstrap() {
     utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
     g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
 
-    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.4.0 (ABI v1) starting");
+    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.4.2 (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip plugins.
     if (compute_exe_sha256(exe_path_w, g_exe_sha256)) {
@@ -1366,7 +1319,7 @@ void dt_host_bootstrap() {
         return;
     }
 
-    // 5. Discover mods/<id>/mod.json packages.
+    // 5. Discover mods/<id>/mod.json packages (parsing plugin.priority, requires, conflicts cleanly).
     char pat_u8[kMaxPath];
     cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
     cstr_append(pat_u8, sizeof(pat_u8), "\\mods\\*");
@@ -1376,7 +1329,7 @@ void dt_host_bootstrap() {
     Win32FindDataW fd{};
     HANDLE find = FindFirstFileExW(pat_w, 1u, &fd, 0u, nullptr, 0u);
     if (find != invalid_handle() && find) {
-        static char json_buf[8192];
+        static char json_buf[kMaxJsonBytes];
         do {
             if ((fd.attributes & kFileAttrDir) == 0 || g_plugin_count >= kMaxMods)
                 continue;
@@ -1396,108 +1349,137 @@ void dt_host_bootstrap() {
             size_t jlen = 0;
             if (!read_file_text_w(mpath_w, json_buf, sizeof(json_buf), jlen) || jlen == 0)
                 continue;
-
-            char dll_rel[128];
-            if (!extract_json_string(json_buf, "dll", dll_rel, sizeof(dll_rel)) || !is_safe_segment(dll_rel))
+            if (jlen >= sizeof(json_buf) - 1) {
+                char msg[200];
+                cstr_copy(msg, sizeof(msg), "Skipping oversized mod.json (>16 KiB): ");
+                cstr_append(msg, sizeof(msg), dir_id);
+                host_log(DT_LOG_WARN, "host", msg);
                 continue;
+            }
 
-            auto& p = g_plugins[g_plugin_count++];
-            memset(&p, 0, sizeof(p));
-            cstr_copy(p.id, sizeof(p.id), dir_id);
-            if (!extract_json_string(json_buf, "name", p.name, sizeof(p.name)) || !p.name[0])
-                cstr_copy(p.name, sizeof(p.name), dir_id);
-            cstr_copy(p.dll_rel, sizeof(p.dll_rel), dll_rel);
-            extract_json_string(json_buf, "steam_build_id", p.req_build, sizeof(p.req_build));
-            extract_json_string(json_buf, "stock_exe_sha256", p.req_sha, sizeof(p.req_sha));
-            extract_supported_shas(json_buf, p);
-            p.allow_unknown_build = extract_json_bool(json_buf, "allow_unknown_build");
-            extract_conflicts(json_buf, p);
-            extract_requires(json_buf, p);
-            p.priority = 50;
-            p.enabled = true;
+            DiscoveredPlugin parsed{};
+            if (!parse_plugin_manifest(json_buf, dir_id, parsed))
+                continue;
+            g_plugins[g_plugin_count++] = parsed;
         } while (FindNextFileW(find, &fd));
         FindClose(find);
     }
 
-    // 6. Apply dt_mods.toml enabled/priority overrides if present.
+    // 6. Apply dt_mods.toml enabled/priority overrides + in-game overlay choices if present.
     if (read_base_config(g_base_config_hash)) {
         parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count);
         apply_ingame_choices();
+    } else {
+        host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults");
     }
 
-    // Insertion sort by descending priority, then lexicographical id.
-    for (size_t i = 1; i < g_plugin_count; ++i) {
-        DiscoveredPlugin key = g_plugins[i];
-        size_t j = i;
-        while (j > 0 && (g_plugins[j - 1].priority < key.priority
-                         || (g_plugins[j - 1].priority == key.priority && cstr_cmp(g_plugins[j - 1].id, key.id) > 0))) {
-            g_plugins[j] = g_plugins[j - 1];
-            --j;
-        }
-        g_plugins[j] = key;
-    }
+    // 7. Resolve conflicts, transitive requires, cycles, and topological load order.
+    size_t load_order[kMaxMods]{};
+    const size_t planned_count = plan_plugin_load_order(
+        g_plugins, g_plugin_count, g_exe_sha256, load_order, kMaxMods
+    );
 
-    // 7. Load each enabled plugin DLL and call dt_mod_init(&api).
-    DtHostApi api{};
-    api.api_version = DT_HOST_API_VERSION;
-    api.struct_size = sizeof(DtHostApi);
-    api.exe_base = g_exe_base;
-    api.exe_image_size = g_exe_image_size;
-    api.exe_sha256 = g_exe_sha256;
-    api.build_id = g_build_id;
-    api.game_dir = g_game_dir;
-    api.mod_dir = g_current_mod_dir;
-    api.log = host_log;
-    api.resolve_rva = resolve_rva;
-    api.patch_bytes = api_patch_bytes;
-    api.hook_call = api_hook_call;
-    api.hook_sdl_thunk = api_hook_sdl_thunk;
-    api.hook_jump = api_hook_jump;
-    api.register_graphics_row = api_register_graphics_row;
-    api.read_mod_choice = read_mod_choice;
-    api.save_mod_choices = save_mod_choices;
-
-    uint32_t loaded_ok = 0;
+    // Log skipped plugins cleanly without mutating their configured `enabled` bit (preserved for F6 UI).
     for (size_t i = 0; i < g_plugin_count; ++i) {
-        auto& p = g_plugins[i];
-        if (!p.enabled) {
-            char msg[160];
+        const auto& p = g_plugins[i];
+        char msg[256];
+        switch (p.skip_reason) {
+        case SkipReason::None:
+            break;
+        case SkipReason::Disabled:
             cstr_copy(msg, sizeof(msg), "Skipping disabled plugin: ");
             cstr_append(msg, sizeof(msg), p.id);
             host_log(DT_LOG_INFO, "host", msg);
-            continue;
-        }
-        if (!plugin_supports_running_exe(p)) {
-            char msg[220];
+            break;
+        case SkipReason::UnsupportedBuild:
             cstr_copy(msg, sizeof(msg), "Skipping plugin '");
             cstr_append(msg, sizeof(msg), p.id);
             cstr_append(msg, sizeof(msg), "': targets build ");
             cstr_append(msg, sizeof(msg), p.req_build[0] ? p.req_build : "other");
             cstr_append(msg, sizeof(msg), " (running game hash differs)");
             host_log(DT_LOG_WARN, "host", msg);
-            p.enabled = false;
-            continue;
-        }
-
-        char missing_dep[64];
-        if (!requires_satisfied(p, nullptr, missing_dep, sizeof(missing_dep))) {
-            char msg[240];
+            break;
+        case SkipReason::Conflict:
+            cstr_copy(msg, sizeof(msg), "Skipping conflicting plugin '");
+            cstr_append(msg, sizeof(msg), p.id);
+            cstr_append(msg, sizeof(msg), "': conflicts with higher-priority '");
+            cstr_append(msg, sizeof(msg), p.skip_detail);
+            cstr_append(msg, sizeof(msg), "'");
+            host_log(DT_LOG_ERROR, "host", msg);
+            break;
+        case SkipReason::MissingRequirement:
             cstr_copy(msg, sizeof(msg), "Skipping plugin '");
             cstr_append(msg, sizeof(msg), p.id);
             cstr_append(msg, sizeof(msg), "': required mod '");
-            cstr_append(msg, sizeof(msg), missing_dep);
-            cstr_append(msg, sizeof(msg), "' is not enabled");
+            cstr_append(msg, sizeof(msg), p.skip_detail);
+            cstr_append(msg, sizeof(msg), "' is not active");
             host_log(DT_LOG_ERROR, "host", msg);
-            p.enabled = false;
+            break;
+        case SkipReason::Cycle:
+            cstr_copy(msg, sizeof(msg), "Skipping plugin '");
+            cstr_append(msg, sizeof(msg), p.id);
+            cstr_append(msg, sizeof(msg), "': cyclic requires dependency");
+            host_log(DT_LOG_ERROR, "host", msg);
+            break;
+        case SkipReason::InitFailed:
+            break;
+        }
+    }
+
+    // 8. Load each planned plugin DLL in topological order with transactional hook rollback
+    //    and persistent per-plugin DtHostApi / mod_dir storage.
+    uint8_t runtime_active_flags[kMaxMods]{};
+    uint32_t loaded_ok = 0;
+    for (size_t step = 0; step < planned_count; ++step) {
+        const size_t idx = load_order[step];
+        auto& p = g_plugins[idx];
+
+        // Cascade-skip if any dependency failed LoadLibraryExW or dt_mod_init().
+        char failed_dep[64];
+        if (!requires_satisfied_against(p, g_plugins, g_plugin_count, runtime_active_flags,
+                                        failed_dep, sizeof(failed_dep))) {
+            p.skip_reason = SkipReason::MissingRequirement;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), failed_dep);
+            char msg[240];
+            cstr_copy(msg, sizeof(msg), "Skipping plugin '");
+            cstr_append(msg, sizeof(msg), p.id);
+            cstr_append(msg, sizeof(msg), "': required dependency '");
+            cstr_append(msg, sizeof(msg), failed_dep);
+            cstr_append(msg, sizeof(msg), "' failed to initialize");
+            host_log(DT_LOG_ERROR, "host", msg);
             continue;
         }
 
-        cstr_copy(g_current_mod_dir, sizeof(g_current_mod_dir), g_game_dir);
-        cstr_append(g_current_mod_dir, sizeof(g_current_mod_dir), "\\mods\\");
-        cstr_append(g_current_mod_dir, sizeof(g_current_mod_dir), p.id);
+        char* mod_dir = g_plugin_mod_dirs[idx];
+        cstr_copy(mod_dir, kMaxPath, g_game_dir);
+        cstr_append(mod_dir, kMaxPath, "\\mods\\");
+        cstr_append(mod_dir, kMaxPath, p.id);
+
+        auto& api = g_plugin_apis[idx];
+        memset(&api, 0, sizeof(api));
+        api.api_version = DT_HOST_API_VERSION;
+        api.struct_size = sizeof(DtHostApi);
+        api.exe_base = g_exe_base;
+        api.exe_image_size = g_exe_image_size;
+        api.exe_sha256 = g_exe_sha256;
+        api.build_id = g_build_id;
+        api.game_dir = g_game_dir;
+        api.mod_dir = mod_dir;
+        api.log = host_log;
+        api.resolve_rva = resolve_rva;
+        api.patch_bytes = api_patch_bytes;
+        api.hook_call = api_hook_call;
+        api.hook_sdl_thunk = api_hook_sdl_thunk;
+        api.hook_jump = api_hook_jump;
+        api.register_graphics_row = api_register_graphics_row;
+        api.read_mod_choice = read_mod_choice;
+        api.save_mod_choices = save_mod_choices;
+        api.register_mod_settings_section = api_register_mod_settings_section;
+        api.register_service = api_register_service;
+        api.query_service = api_query_service;
 
         char dll_u8[kMaxPath];
-        cstr_copy(dll_u8, sizeof(dll_u8), g_current_mod_dir);
+        cstr_copy(dll_u8, sizeof(dll_u8), mod_dir);
         cstr_append(dll_u8, sizeof(dll_u8), "\\");
         cstr_append(dll_u8, sizeof(dll_u8), p.dll_rel);
         char16_t dll_w[kMaxPath];
@@ -1505,6 +1487,7 @@ void dt_host_bootstrap() {
 
         HMODULE mod = LoadLibraryExW(dll_w, nullptr, kLoadWithAlteredSearchPath);
         if (!mod) {
+            p.skip_reason = SkipReason::InitFailed;
             char msg[256];
             cstr_copy(msg, sizeof(msg), "LoadLibraryExW failed for ");
             cstr_append(msg, sizeof(msg), dll_u8);
@@ -1513,23 +1496,39 @@ void dt_host_bootstrap() {
         }
         const auto init_fn = reinterpret_cast<DtModInitFn>(GetProcAddress(mod, "dt_mod_init"));
         if (!init_fn) {
+            p.skip_reason = SkipReason::InitFailed;
             char msg[200];
             cstr_copy(msg, sizeof(msg), "Plugin missing dt_mod_init export: ");
             cstr_append(msg, sizeof(msg), p.id);
             host_log(DT_LOG_ERROR, "host", msg);
             continue;
         }
+
+        g_tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
+                   g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
+                   dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
+                   g_services.count);
         const uint32_t rc = init_fn(&api);
-        char msg[200];
+        if (rc == DT_MOD_OK) {
+            g_tx.commit();
+            p.runtime_active = true;
+            runtime_active_flags[idx] = 1u;
+            ++loaded_ok;
+        } else {
+            rollback_plugin_transaction();
+            p.skip_reason = SkipReason::InitFailed;
+        }
+
+        char msg[220];
         cstr_copy(msg, sizeof(msg), "Plugin '");
         cstr_append(msg, sizeof(msg), p.name);
         cstr_append(msg, sizeof(msg), "' (");
         cstr_append(msg, sizeof(msg), p.id);
         cstr_append(msg, sizeof(msg), ") init returned ");
         cstr_append_u32(msg, sizeof(msg), rc);
+        if (rc != DT_MOD_OK)
+            cstr_append(msg, sizeof(msg), " (rolled back partial hooks)");
         host_log(rc == DT_MOD_OK ? DT_LOG_INFO : DT_LOG_ERROR, "host", msg);
-        if (rc == DT_MOD_OK)
-            ++loaded_ok;
     }
 
     // Enforce W^X on trampoline slab once all startup hooks are installed.
@@ -1537,10 +1536,22 @@ void dt_host_bootstrap() {
     VirtualProtect(g_trampoline_slab, kTrampolineCapacity, kPageExecuteRead, &old_prot);
     FlushInstructionCache(GetCurrentProcess(), g_trampoline_slab, g_trampoline_used);
 
-    char done_msg[128];
+    char done_msg[192];
     cstr_copy(done_msg, sizeof(done_msg), "Host bootstrap complete: ");
     cstr_append_u32(done_msg, sizeof(done_msg), loaded_ok);
-    cstr_append(done_msg, sizeof(done_msg), " plugin(s) active.");
+    cstr_append(done_msg, sizeof(done_msg), " plugin(s) active (call=");
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_call_hook_count));
+    cstr_append(done_msg, sizeof(done_msg), " jump=");
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_jump_hook_count));
+    cstr_append(done_msg, sizeof(done_msg), " sdl=");
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_sdl_hook_count));
+    cstr_append(done_msg, sizeof(done_msg), " gfx_rows=");
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_graphics_row_count));
+    cstr_append(done_msg, sizeof(done_msg), " mod_settings=");
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_mod_settings_count));
+    cstr_append(done_msg, sizeof(done_msg), " svc=");
+    cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_services.count));
+    cstr_append(done_msg, sizeof(done_msg), ").");
     host_log(DT_LOG_INFO, "host", done_msg);
 }
 
