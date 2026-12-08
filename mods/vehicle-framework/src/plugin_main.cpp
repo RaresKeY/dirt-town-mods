@@ -83,6 +83,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t clear_hold_target;
     uint32_t forward_station_site;      /* Optional: 0 if omitted on build */
     uint32_t forward_station_target;
+    uint32_t shop_end_site;             /* ImGui::End() inside ShopUI::draw, 0 if omitted */
     uint32_t net_recv_sites[3];         /* Optional: 0 if omitted on build */
     uint32_t net_recv_target;
     uint32_t chain_gather_site;
@@ -167,7 +168,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0x35A0DEu, 0x356CE0u,
     {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au}, 0x1219010u,
-    0x7D2C71u, 0x12F1760u,
+    0x7D2C71u, 0x12F1760u, 0x12F4ECBu,
     {0xB9CF6Eu, 0xB9D523u, 0xB9D591u}, 0xB91780u,
     0xDC516Cu, 0xDB4C30u,
     0xD89E10u, 4u, {0xDA066Eu, 0xDA07EFu, 0xDA08DDu, 0xDA1A7Du},
@@ -197,7 +198,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0x33C75Eu, 0x339360u,
     {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu}, 0x11B0010u,
-    0x0u, 0x0u,
+    0x0u, 0x0u, 0x0u,
     {0x0u, 0x0u, 0x0u}, 0x0u,
     0xD7319Cu, 0xD727D0u,
     0xD3EE50u, 3u, {0xD578BFu, 0xD579ADu, 0xD5A01Du, 0u},
@@ -342,6 +343,7 @@ void* g_orig_poll_event = nullptr;
 void* g_orig_serialize_save = nullptr;
 void* g_orig_clear_hold[4]{};
 void* g_orig_forward_station = nullptr;
+void* g_orig_shop_end = nullptr;
 void* g_orig_net_recv[3]{};
 void* g_orig_chain_gather = nullptr;
 void* g_orig_chain_endpoint_offset[4]{};
@@ -430,6 +432,8 @@ char g_ui_tmp[256]{};
 void* g_active_world = nullptr;
 uint8_t* g_active_net = nullptr;
 bool g_forward_station_open_frame = false;
+bool g_shop_injected_this_frame = false;
+void* g_shop_ui_ptr = nullptr;
 bool g_fs_drawer_open = true;
 bool g_mp_sync_requested = false;
 bool g_local_driving_vf_builtin = false;
@@ -1805,6 +1809,7 @@ int32_t find_hoverable_builtin_vehicle() {
 }
 
 void draw_forward_station_window();
+void on_mod_settings_ui(float row_height, void*);
 
 // ============================================================================
 // Core Game Hooks (All Chainable!)
@@ -1899,10 +1904,12 @@ void WIN_ABI hook_imgui_render() {
         g_local_driving_vf_builtin = false;
         __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
     }
-    if (Site == 1u && g_forward_station_open_frame && g_active_world != nullptr) {
+    if (Site == 1u && g_forward_station_open_frame && g_active_world != nullptr && !g_shop_injected_this_frame) {
         draw_forward_station_window();
     }
     g_forward_station_open_frame = false;
+    g_shop_injected_this_frame = false;
+    g_shop_ui_ptr = nullptr;
     auto orig = reinterpret_cast<ImGuiRenderFn>(g_orig_imgui_render[Site]);
     if (orig) orig();
 }
@@ -1930,9 +1937,26 @@ void WIN_ABI hook_clear_hold_pairs(void* world, int32_t slot) {
 }
 
 int32_t WIN_ABI hook_forward_station_ui(void* a, void* b, void* c, uint8_t d) {
+    g_shop_ui_ptr = a;
     g_forward_station_open_frame = true;
     auto orig = reinterpret_cast<ForwardStationFn>(g_orig_forward_station);
     return orig ? orig(a, b, c, d) : 0;
+}
+
+void WIN_ABI hook_shop_end_window() {
+    if (g_forward_station_open_frame && g_shop_ui_ptr && g_active_world != nullptr
+        && g_ui_header && g_ui_available && g_ui_font_size) {
+        const uint8_t active_tab = static_cast<const uint8_t*>(g_shop_ui_ptr)[0x81u];
+        if (active_tab == 0u /* VEHICLES tab */) {
+            const float unit = g_ui_font_size();
+            const float width = g_ui_available().x;
+            g_ui_header("CUSTOM VEHICLES", width, "Buy, spawn, equip tools, and paint mod vehicles.", 0u, unit * 1.0f, 4u);
+            on_mod_settings_ui(unit * 2.0f, nullptr);
+            g_shop_injected_this_frame = true;
+        }
+    }
+    auto orig = reinterpret_cast<UiEndWindowFn>(g_orig_shop_end);
+    if (orig) orig();
 }
 
 template <size_t Site>
@@ -2538,6 +2562,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (g_build->forward_station_site != 0u) {
         rc = api->hook_call(g_build->forward_station_site, g_build->forward_station_target,
                             reinterpret_cast<void*>(&hook_forward_station_ui), &g_orig_forward_station);
+        if (rc != DT_MOD_OK) return rc;
+    }
+    if (g_build->shop_end_site != 0u) {
+        rc = api->hook_call(g_build->shop_end_site, g_build->ui_end_window,
+                            reinterpret_cast<void*>(&hook_shop_end_window), &g_orig_shop_end);
         if (rc != DT_MOD_OK) return rc;
     }
 
