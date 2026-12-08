@@ -10,6 +10,9 @@
 #include "dt_engine_sounds_api.h"
 #include "dt_mod_api.h"
 #include "dt_vehicle_framework_api.h"
+#include "vf_render.h"
+#include "vf_sfx_bank.h"
+#include "vf_sfx_mixer.h"
 #include "vf_world.h"
 
 #include <stddef.h>
@@ -61,11 +64,15 @@ constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d
 constexpr char kLogTag[] = "vehicle-framework";
 
 struct VehicleFrameworkBuildTable {
+    uint32_t depth_store_rva;
     uint32_t query_terrain;
     uint32_t query_water;
     uint32_t settings_dir;
     uint32_t update_camera_site;
     uint32_t update_camera_target;
+    uint32_t scene_post_site;
+    uint32_t scene_post_target;
+    uint32_t renderer_tail_delta;
     uint32_t imgui_render_sites[4];
     uint32_t imgui_render_target;
     uint32_t serialize_save_site;
@@ -136,8 +143,10 @@ struct VehicleFrameworkBuildTable {
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
+    0xC0B044u,
     0xC966A0u, 0xC97550u, 0x647610u,
     0x7C9336u, 0x7A1160u,
+    0xC2B051u, 0xC11570u, 0x48u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0x35A0DEu, 0x356CE0u,
     {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au}, 0x1219010u,
@@ -161,8 +170,10 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
+    0xBC57C4u,
     0xC4E680u, 0xC4F530u, 0x617550u,
     0x797EE4u, 0x7726A0u,
+    0xBE46F7u, 0xBCBC90u, 0x0u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0x33C75Eu, 0x339360u,
     {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu}, 0x11B0010u,
@@ -222,7 +233,20 @@ struct alignas(16) DtShapeResult {
     uint8_t pad21[15];
 };
 
+struct SdlAudioSpec {
+    uint32_t format;
+    int32_t channels;
+    int32_t freq;
+};
+static_assert(sizeof(SdlAudioSpec) == 12);
+
 using UpdateCameraFn = void (WIN_ABI *)(void*, void*, DtCamera*, void*, float, void*, uint8_t);
+using ScenePostFn = void (WIN_ABI *)(void*, void*, void*);
+using SdlOpenAudioStreamFn = void* (WIN_ABI *)(uint32_t, const SdlAudioSpec*, void*, void*);
+using SdlPutAudioDataFn = bool (WIN_ABI *)(void*, const void*, int32_t);
+using SdlResumeAudioFn = bool (WIN_ABI *)(void*);
+using SdlGetAudioQueuedFn = int32_t (WIN_ABI *)(void*);
+using SdlDestroyAudioFn = void (WIN_ABI *)(void*);
 using ImGuiRenderFn = void (WIN_ABI *)();
 using DestroyGpuDevFn = void (WIN_ABI *)(void*);
 using SerializeSaveFn = void* (WIN_ABI *)(const uint8_t*, void*);
@@ -273,6 +297,7 @@ const DtHostApi* g_api = nullptr;
 const VehicleFrameworkBuildTable* g_build = &kBuild27184849;
 
 void* g_orig_update_camera = nullptr;
+void* g_orig_scene_post = nullptr;
 void* g_orig_imgui_render[4]{};
 void* g_orig_destroy_gpu = nullptr;
 void* g_orig_get_kbd_state = nullptr;
@@ -321,9 +346,20 @@ UiSetSizeConstraintsFn g_ui_set_size_constraints = nullptr;
 UiGetIoFn g_ui_get_io = nullptr;
 UiSetNextWindowPosFn g_ui_set_next_window_pos = nullptr;
 const uint8_t* g_menu_open_flag = nullptr;
+SdlOpenAudioStreamFn g_sdl_open_audio = nullptr;
+SdlPutAudioDataFn g_sdl_put_audio = nullptr;
+SdlResumeAudioFn g_sdl_resume_audio = nullptr;
+SdlGetAudioQueuedFn g_sdl_get_audio_queued = nullptr;
+SdlDestroyAudioFn g_sdl_destroy_audio = nullptr;
 
 // Large runtime state kept in .bss (Win64 stack frames must stay < 4 KiB)
 dt_vf::VehicleFrameworkWorld g_vf{};
+dt_vf_gpu::VehicleFrameworkRenderer g_vf_renderer{};
+dt_vf_audio::VehicleSfxMixer g_vf_sfx{};
+int16_t g_sfx_mix_buf[1024]{};
+void* g_sfx_audio_stream = nullptr;
+bool g_sfx_audio_attempted = false;
+bool g_logged_first_vf_render = false;
 dt_vf::VfSaveSnapshot g_save_snap{};
 uint8_t g_save_io_buf[dt_vf::kVfSaveIoBufCap]{};
 static_assert(sizeof(g_save_io_buf) >= dt_vf::kMaxVfSaveBytes, "g_save_io_buf must hold worst-case VFSV!");
@@ -332,6 +368,7 @@ bool g_masked_kbd[512]{};
 char g_path_tmp0[512]{};
 char g_path_tmp1[512]{};
 char g_path_tmp2[512]{};
+char g_asset_path_tmp[512]{};
 char g_ui_tmp[256]{};
 
 void* g_active_world = nullptr;
@@ -344,6 +381,18 @@ bool g_key_e_was_down = false;
 bool g_key_q_was_down = false;
 bool g_key_c_was_down = false;
 bool g_key_o_was_down = false;
+bool g_key_p_was_down = false;
+bool g_key_k_was_down = false;
+bool g_key_n_was_down = false;
+bool g_key_j_was_down = false;
+bool g_key_i_was_down = false;
+bool g_key_l_was_down = false;
+bool g_key_m_was_down = false;
+bool g_key_shift_was_down = false;
+bool g_key_1_was_down = false;
+bool g_key_2_was_down = false;
+bool g_key_3_was_down = false;
+bool g_key_spc_was_down = false;
 bool g_cab_door_open_target = false;
 uint32_t g_active_camera_idx = 0u;
 uint32_t g_selected_bp_ui = 1u; // Default Skidsteer / Buggy
@@ -937,8 +986,10 @@ const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
     const int copy_n = (count > 512) ? 512 : count;
     for (int i = 0; i < copy_n; ++i) g_masked_kbd[i] = raw[i];
     static constexpr int kMaskedScancodes[] = {
-        4 /*A*/, 6 /*C*/, 7 /*D*/, 9 /*F*/, 10 /*G*/, 18 /*O*/, 20 /*Q*/, 21 /*R*/, 22 /*S*/, 23 /*T*/, 26 /*W*/,
-        44 /*Space*/, 79 /*Right*/, 80 /*Left*/, 81 /*Down*/, 82 /*Up*/,
+        4 /*A*/, 6 /*C*/, 7 /*D*/, 9 /*F*/, 10 /*G*/, 12 /*I*/, 13 /*J*/, 14 /*K*/, 15 /*L*/, 16 /*M*/,
+        17 /*N*/, 18 /*O*/, 19 /*P*/, 20 /*Q*/, 21 /*R*/, 22 /*S*/, 23 /*T*/, 25 /*V*/, 26 /*W*/,
+        30 /*1*/, 31 /*2*/, 32 /*3*/, 44 /*Space*/, 54 /*Comma*/, 55 /*Period*/,
+        79 /*Right*/, 80 /*Left*/, 81 /*Down*/, 82 /*Up*/, 225 /*LShift*/,
     };
     for (int sc : kMaskedScancodes) {
         if (sc < copy_n) g_masked_kbd[sc] = false;
@@ -987,6 +1038,18 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
         g_key_q_was_down = false;
         g_key_c_was_down = false;
         g_key_o_was_down = false;
+        g_key_p_was_down = false;
+        g_key_k_was_down = false;
+        g_key_n_was_down = false;
+        g_key_j_was_down = false;
+        g_key_i_was_down = false;
+        g_key_l_was_down = false;
+        g_key_m_was_down = false;
+        g_key_shift_was_down = false;
+        g_key_1_was_down = false;
+        g_key_2_was_down = false;
+        g_key_3_was_down = false;
+        g_key_spc_was_down = false;
         if (driven_slot >= 0) {
             auto& v = g_vf.vehicles[driven_slot];
             if (v.auth.driver_slot == pslot) v.controls = dt_vf::DriveControls{};
@@ -1027,7 +1090,7 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
     const bool q_pressed = q_down && !g_key_q_was_down;
     g_key_q_was_down = q_down;
 
-    const bool c_down = sc_down(6 /* SDL_SCANCODE_C */);
+    const bool c_down = sc_down(6 /* SDL_SCANCODE_C */) || sc_down(25 /* SDL_SCANCODE_V */);
     const bool c_pressed = c_down && !g_key_c_was_down;
     g_key_c_was_down = c_down;
 
@@ -1035,35 +1098,115 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
     const bool o_pressed = o_down && !g_key_o_was_down;
     g_key_o_was_down = o_down;
 
+    const bool p_down = sc_down(19 /* SDL_SCANCODE_P */);
+    const bool p_pressed = p_down && !g_key_p_was_down;
+    g_key_p_was_down = p_down;
+
+    const bool k_down = sc_down(14 /* SDL_SCANCODE_K */);
+    const bool k_pressed = k_down && !g_key_k_was_down;
+    g_key_k_was_down = k_down;
+
+    const bool n_down = sc_down(17 /* SDL_SCANCODE_N */);
+    const bool n_pressed = n_down && !g_key_n_was_down;
+    g_key_n_was_down = n_down;
+
+    const bool j_down = sc_down(13 /* SDL_SCANCODE_J */);
+    const bool j_pressed = j_down && !g_key_j_was_down;
+    g_key_j_was_down = j_down;
+
+    const bool i_down = sc_down(12 /* SDL_SCANCODE_I */);
+    const bool i_pressed = i_down && !g_key_i_was_down;
+    g_key_i_was_down = i_down;
+
+    const bool l_down = sc_down(15 /* SDL_SCANCODE_L */);
+    const bool l_pressed = l_down && !g_key_l_was_down;
+    g_key_l_was_down = l_down;
+
+    const bool m_down = sc_down(16 /* SDL_SCANCODE_M */);
+    const bool m_pressed = m_down && !g_key_m_was_down;
+    g_key_m_was_down = m_down;
+
+    const bool sh_down = sc_down(225 /* SDL_SCANCODE_LSHIFT */);
+    const bool sh_pressed = sh_down && !g_key_shift_was_down;
+    g_key_shift_was_down = sh_down;
+
+    const bool k1_down = sc_down(30 /* 1 */);
+    const bool k1_pressed = k1_down && !g_key_1_was_down;
+    g_key_1_was_down = k1_down;
+
+    const bool k2_down = sc_down(31 /* 2 */);
+    const bool k2_pressed = k2_down && !g_key_2_was_down;
+    g_key_2_was_down = k2_down;
+
+    const bool k3_down = sc_down(32 /* 3 */);
+    const bool k3_pressed = k3_down && !g_key_3_was_down;
+    g_key_3_was_down = k3_down;
+
+    const bool spc_down = sc_down(44 /* Space */);
+    const bool spc_pressed = spc_down && !g_key_spc_was_down;
+    g_key_spc_was_down = spc_down;
+
     g_local_driving_vf_builtin = (driven_slot >= 0);
     if (driven_slot >= 0) {
         auto& v = g_vf.vehicles[driven_slot];
         const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        const bool is_skid = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
         if (c_pressed && bp.arrangement.camera_count > 1u) {
             g_active_camera_idx = (g_active_camera_idx + 1u) % bp.arrangement.camera_count;
         }
         if (o_pressed && bp.anim_rig.actuator_count > 2u) {
             g_cab_door_open_target = !g_cab_door_open_target;
+            v.op.door_open_target = g_cab_door_open_target ? 1u : 0u;
+            v.sfx_oneshot_mask |= g_cab_door_open_target ? dt_vf::kSfxEvtDoorOpen : dt_vf::kSfxEvtDoorClose;
         }
         if (v.auth.driver_slot == pslot) {
+            if (p_pressed) g_vf.cycle_tyre_pressure(v.instance_uid);
+            if (l_pressed) {
+                v.op.light_mode = static_cast<uint8_t>((v.op.light_mode + 1u) % 3u);
+                v.light_mode = v.op.light_mode;
+            }
+            if (m_pressed) v.sfx_oneshot_mask |= dt_vf::kSfxEvtHorn;
+            v.op.horn_active = m_down ? 1u : 0u;
+            if (spc_pressed) v.sfx_oneshot_mask |= dt_vf::kSfxEvtHandbrake;
+
+            if (is_skid) {
+                if (k1_pressed) g_vf.set_speed_range(v.instance_uid, 0u);
+                if (k2_pressed) g_vf.set_speed_range(v.instance_uid, 1u);
+                if (k3_pressed) g_vf.set_speed_range(v.instance_uid, 2u);
+                if (sh_pressed) g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>((v.op.speed_range_idx + 1u) % 3u));
+                if (k_pressed) {
+                    v.op.lap_bar_up_target = v.op.lap_bar_up_target ? 0u : 1u;
+                    v.sfx_oneshot_mask |= dt_vf::kSfxEvtLapBarLatch;
+                }
+                if (n_pressed) v.op.boom_float = v.op.boom_float ? 0u : 1u;
+                if (j_pressed) v.op.auto_level = v.op.auto_level ? 0u : 1u;
+                if (i_pressed) v.op.wiper_mode = static_cast<uint8_t>((v.op.wiper_mode + 1u) % 3u);
+                g_cab_door_open_target = (v.op.door_open_target != 0u);
+            }
+
             const bool w = sc_down(26 /* W */);
             const bool s = sc_down(22 /* S */);
             const bool a = sc_down(4 /* A */);
             const bool d = sc_down(7 /* D */);
-            const bool spc = sc_down(44 /* Space */);
             const bool boom_up   = sc_down(21 /* R */) || sc_down(81 /* Down */);
             const bool boom_down = sc_down(9  /* F */) || sc_down(82 /* Up */);
             const bool bkt_dump  = sc_down(23 /* T */) || sc_down(79 /* Right */);
             const bool bkt_curl  = sc_down(10 /* G */) || sc_down(80 /* Left */);
+            const bool grade_dn  = sc_down(54 /* Comma */);
+            const bool grade_up  = sc_down(55 /* Period */);
 
             v.controls.reverse_gear = (s && !w && v.current_speed_mps < 1.5f) ? 1u : 0u;
+            v.controls.low_range = (is_skid && v.op.speed_range_idx == 0u) ? 1u : 0u;
             v.controls.throttle = w ? 1.0f : (v.controls.reverse_gear ? 0.85f : 0.0f);
             v.controls.brake = (s && !v.controls.reverse_gear) ? 1.0f : 0.0f;
             // Canonical right-handed frame (+X left, +Y up, +Z forward): A = +1 (left, +Y yaw), D = -1 (right, -Y yaw)
             v.controls.steer = (a ? 1.0f : 0.0f) - (d ? 1.0f : 0.0f);
-            v.controls.handbrake = spc ? 1.0f : 0.0f;
+            v.controls.handbrake = spc_down ? 1.0f : 0.0f;
             v.controls.actuator_cmd[0] = (boom_up ? 1.0f : 0.0f) - (boom_down ? 1.0f : 0.0f);
-            v.controls.actuator_cmd[1] = (bkt_dump ? 1.0f : 0.0f) - (bkt_curl ? 1.0f : 0.0f);
+            float bkt_cmd = (bkt_dump ? 1.0f : 0.0f) - (bkt_curl ? 1.0f : 0.0f);
+            if (grade_dn) bkt_cmd += 0.45f;
+            if (grade_up) bkt_cmd -= 0.45f;
+            v.controls.actuator_cmd[1] = dt_vf::clampf(bkt_cmd, -1.0f, 1.0f);
             if (bp.anim_rig.actuator_count > 2u) {
                 const float goal = g_cab_door_open_target ? bp.anim_rig.actuators[2].max_val : bp.anim_rig.actuators[2].min_val;
                 const float err = goal - v.anim.actuator_val[2];
@@ -1097,6 +1240,144 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
             }
         }
     }
+}
+
+void* load_mod_asset_file(const char* rel_path, size_t* out_size, void*) {
+    if (!rel_path || !rel_path[0] || !g_api || !g_api->mod_dir || !g_api->mod_dir[0]) return nullptr;
+    if (!g_sdl_load_file_slot || !*g_sdl_load_file_slot) return nullptr;
+    g_asset_path_tmp[0] = '\0';
+    if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), g_api->mod_dir)) return nullptr;
+    if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), "\\")) return nullptr;
+    for (size_t i = 0; rel_path[i]; ++i) {
+        char ch[2] = {(rel_path[i] == '/') ? '\\' : rel_path[i], '\0'};
+        if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), ch)) return nullptr;
+    }
+    return (*g_sdl_load_file_slot)(g_asset_path_tmp, out_size);
+}
+
+void free_mod_asset_file(void* ptr, void*) {
+    if (ptr && g_sdl_free_slot && *g_sdl_free_slot) {
+        (*g_sdl_free_slot)(ptr);
+    }
+}
+
+void ensure_vf_sfx_stream() {
+    if (g_sfx_audio_stream || g_sfx_audio_attempted || !g_sdl_open_audio || !g_sdl_resume_audio) return;
+    g_sfx_audio_attempted = true;
+    const SdlAudioSpec spec{0x8010u /* SDL_AUDIO_S16 */, 1, 48000};
+    g_sfx_audio_stream = g_sdl_open_audio(0xFFFFFFFFu /* DEFAULT_PLAYBACK */, &spec, nullptr, nullptr);
+    if (g_sfx_audio_stream) g_sdl_resume_audio(g_sfx_audio_stream);
+}
+
+void pump_vf_sfx(bool muted) {
+    g_vf_sfx.output_muted = muted;
+    if (muted) {
+        g_vf_sfx.stop_all();
+        return;
+    }
+
+    g_vf_sfx.begin_frame_targets();
+    bool any_non_ext = false;
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue;
+
+        const bool is_skid  = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
+        const bool is_buggy = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
+        if (!is_skid && !is_buggy) continue;
+        any_non_ext = true;
+
+        const dt_vf::Vec3 dv = v.pos - g_last_cam_pos;
+        const float dist = dt_vf::length(dv);
+        const bool in_cab = (v.auth.find_player_seat(g_vf.local_player_slot) >= 0) && v.cab_camera;
+        const uint32_t ev = v.sfx_oneshot_mask;
+        v.sfx_oneshot_mask = 0u;
+
+        if (is_skid) {
+            g_vf_sfx.ensure_skid_loaded();
+            auto acc_skid = [&](dt_vf_audio::LoopChannel ch, dt_vf_audio::SkidSfxId id, float lvl, float pitch) {
+                if (lvl <= 0.01f) return;
+                const auto& desc = dt_vf::kSkidSteerSfxCues[id];
+                const float att = dt_vf_audio::sfx_distance_atten(dist, desc.min_dist_m, desc.max_dist_m, in_cab);
+                g_vf_sfx.accumulate_loop(ch, desc.gain * att * lvl, pitch);
+            };
+            const float boom_c = v.op.hydraulics_interlocked ? 0.0f : v.controls.actuator_cmd[0];
+            const float tilt_c = v.op.hydraulics_interlocked ? 0.0f : v.controls.actuator_cmd[1];
+            if (boom_c > 0.08f && !v.hyd_relief_active)  acc_skid(dt_vf_audio::LOOP_SKID_BOOM_UP, dt_vf_audio::SKID_HYD_BOOM_RAISE, dt_vf::absf(boom_c), 0.94f + 0.14f * v.anim.hydraulic_load_out);
+            if (boom_c < -0.08f && !v.hyd_relief_active) acc_skid(dt_vf_audio::LOOP_SKID_BOOM_DN, dt_vf_audio::SKID_HYD_BOOM_LOWER, dt_vf::absf(boom_c), 0.96f);
+            if (dt_vf::absf(tilt_c) > 0.08f && !v.hyd_relief_active) acc_skid(dt_vf_audio::LOOP_SKID_TILT, dt_vf_audio::SKID_HYD_BUCKET_TILT, dt_vf::absf(tilt_c), 0.95f + 0.12f * dt_vf::absf(tilt_c));
+            if (v.hyd_relief_active) acc_skid(dt_vf_audio::LOOP_SKID_RELIEF, dt_vf_audio::SKID_HYD_RELIEF_STALL, 1.0f, 1.0f);
+            if (v.last_tool_dig_load > 0.05f && v.current_speed_mps > 0.2f) {
+                acc_skid(dt_vf_audio::LOOP_SKID_SCRAPE, dt_vf_audio::SKID_BUCKET_SCRAPE_DIRT,
+                         dt_vf::clampf(v.last_tool_dig_load * dt_vf::clampf(v.current_speed_mps / 2.2f, 0.2f, 1.0f), 0.0f, 1.0f), 1.0f);
+            }
+            if (v.controls.reverse_gear && v.controls.throttle > 0.08f && !v.op.hydraulics_interlocked) {
+                acc_skid(dt_vf_audio::LOOP_SKID_BACKUP, dt_vf_audio::SKID_BACKUP_ALARM, 1.0f, 1.0f);
+            }
+            if (ev & dt_vf::kSfxEvtBucketSlam)  g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_BUCKET_SLAM_GROUND, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtBucketClonk) g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_BUCKET_CLONK_STOP, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtQaLock)      g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_QA_LOCK, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtDoorOpen)    g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_DOOR_OPEN, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtDoorClose)   g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_DOOR_CLOSE, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtLapBarLatch) g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_LAP_BAR_LATCH, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtWiperSweep)  g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_WIPER_SWEEP, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtHorn)        g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_HORN, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtTyreDeflate) g_vf_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_TYRE_DEFLATE, dist, in_cab);
+        } else if (is_buggy) {
+            g_vf_sfx.ensure_buggy_loaded();
+            auto acc_buggy = [&](dt_vf_audio::LoopChannel ch, dt_vf_audio::BuggySfxId id, float lvl, float pitch) {
+                if (lvl <= 0.01f) return;
+                const auto& desc = dt_vf::kBuggySfxCues[id];
+                const float att = dt_vf_audio::sfx_distance_atten(dist, desc.min_dist_m, desc.max_dist_m, in_cab);
+                g_vf_sfx.accumulate_loop(ch, desc.gain * att * lvl, pitch);
+            };
+            const float slip = dt_vf::clampf(v.last_gravel_scrub * (0.4f + 0.6f * dt_vf::absf(v.controls.steer)), 0.0f, 1.0f);
+            if (v.was_grounded && slip > 0.14f) {
+                acc_buggy(dt_vf_audio::LOOP_BUGGY_GRAVEL, dt_vf_audio::BUGGY_SKID_GRAVEL, slip, 0.90f + 0.25f * slip);
+                acc_buggy(dt_vf_audio::LOOP_BUGGY_DIRT, dt_vf_audio::BUGGY_SKID_DIRT, slip * 0.75f, 0.95f);
+            }
+            const float rpm_norm = dt_vf::clampf((v.current_rpm - bp.idle_rpm) / dt_vf::maxf(bp.redline_rpm - bp.idle_rpm, 500.0f), 0.0f, 1.0f);
+            if (!v.engine_flooded && rpm_norm > 0.10f) {
+                acc_buggy(dt_vf_audio::LOOP_BUGGY_FAN, dt_vf_audio::BUGGY_RADIATOR_FAN, 0.35f + 0.65f * rpm_norm, 0.85f + 0.40f * rpm_norm);
+            }
+            if (ev & dt_vf::kSfxEvtSuspCompress)  g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_SUSP_COMPRESS, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtSuspBottomOut) g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_SUSP_BOTTOM_OUT, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtSuspRebound)   g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_SUSP_REBOUND, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtTurboBov)      g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_TURBO_BOV, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtHandbrake)     g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_HANDBRAKE_CLICK, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtGearShift)     g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_GEAR_SHIFT, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtChassisImpact) g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_CHASSIS_IMPACT, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtHorn)          g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_HORN, dist, in_cab);
+            if (ev & dt_vf::kSfxEvtTyreDeflate)   g_vf_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_TYRE_DEFLATE, dist, in_cab);
+        }
+    }
+
+    if (!any_non_ext || !g_vf_sfx.has_active_output()) return;
+    if (!g_sfx_audio_stream) ensure_vf_sfx_stream();
+    if (!g_sfx_audio_stream || !g_sdl_get_audio_queued || !g_sdl_put_audio) return;
+    int32_t queued = g_sdl_get_audio_queued(g_sfx_audio_stream);
+    constexpr int32_t kTargetBytes = 4096 * 2; // ~85 ms buffer at 48 kHz mono S16
+    for (int iter = 0; iter < 4 && queued < kTargetBytes; ++iter) {
+        g_vf_sfx.render_pcm16(g_sfx_mix_buf, 1024u);
+        g_sdl_put_audio(g_sfx_audio_stream, g_sfx_mix_buf, static_cast<int32_t>(sizeof(g_sfx_mix_buf)));
+        queued += static_cast<int32_t>(sizeof(g_sfx_mix_buf));
+    }
+}
+
+int32_t find_hoverable_builtin_vehicle() {
+    if (!g_active_world || g_local_driving_vf_builtin || !is_local_avatar_on_foot(g_active_world)) return -1;
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue;
+        if (dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), g_last_cam_pos)) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    return -1;
 }
 
 void draw_forward_station_window();
@@ -1151,7 +1432,26 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         apply_live_chain_solver_forces(world);
         g_vf.step_all(dt, live_terrain_cb, live_water_cb, world);
         sync_all_jolt_bodies(world);
+        pump_vf_sfx(false);
+    } else {
+        pump_vf_sfx(true);
     }
+}
+
+void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
+    if (g_active_world) {
+        const int32_t hover_slot = find_hoverable_builtin_vehicle();
+        g_vf_renderer.draw_world_vehicles(renderer, cmd, view, g_vf, hover_slot);
+        if (!g_logged_first_vf_render && g_vf_renderer.vehicles_drawn > 0u) {
+            g_logged_first_vf_render = true;
+            if (g_api && g_api->log) {
+                g_api->log(DT_LOG_INFO, kLogTag,
+                           "First live Vehicle Framework QH4M D3D12 frame rendered (HDR scene + normal_depth + TyreU)");
+            }
+        }
+    }
+    auto orig = reinterpret_cast<ScenePostFn>(g_orig_scene_post);
+    if (orig) orig(renderer, cmd, view);
 }
 
 template <size_t Site>
@@ -1223,6 +1523,13 @@ void WIN_ABI hook_destroy_gpu_device(void* dev) {
     if (g_active_world && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
         save_sidecar_to_disk(g_active_site_hash);
     }
+    g_vf_renderer.release_gpu_resources(dev);
+    if (g_sfx_audio_stream && g_sdl_destroy_audio) {
+        g_sdl_destroy_audio(g_sfx_audio_stream);
+        g_sfx_audio_stream = nullptr;
+    }
+    g_sfx_audio_attempted = false;
+    g_vf_sfx.stop_all();
     g_vf.on_player_disconnected_or_reset(-1);
     g_active_world = nullptr;
     g_active_net = nullptr;
@@ -1324,6 +1631,17 @@ void on_mod_settings_ui(float row_height, void*) {
                 g_vf.swap_attachment(tv.instance_uid, next_grp, pslot, true);
                 if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
             }
+        }
+        g_ui_same_line(0.0f, unit * 0.35f);
+        const bool is_skid_ui = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
+        const uint8_t tp_idx = tv.op.tyre_pressure_idx < 3u ? tv.op.tyre_pressure_idx : 0u;
+        const char* tp_lbl = is_skid_ui ? dt_vf::kSkidSteerTyrePresets[tp_idx].label : dt_vf::kBuggyTyrePresets[tp_idx].label;
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Tyre: ");
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), tp_lbl);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "###vf_tyre");
+        if (g_ui_paper_button(g_ui_tmp, 0u, 0u, 0.85f, nullptr)) {
+            g_vf.cycle_tyre_pressure(tv.instance_uid);
         }
     }
 
@@ -1491,6 +1809,29 @@ void on_post_init_bind_audio(void*) {
         if (eng_svc) {
             g_vf.audio.attach_service(eng_svc);
             if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound dt.engine_sounds v1 service");
+            // Register dedicated 4-cylinder hydrostatic diesel bank for S70 Compact Skid-Steer
+            if (eng_svc->register_custom_bank && g_api->mod_dir && g_api->mod_dir[0] != '\0') {
+                static char s_skid_bank_dir[512];
+                dt_vf::cstr_copy(s_skid_bank_dir, sizeof(s_skid_bank_dir), g_api->mod_dir);
+                size_t len = 0u;
+                while (len + 1u < sizeof(s_skid_bank_dir) && s_skid_bank_dir[len] != '\0') ++len;
+                const char* suffix = "\\assets\\audio\\banks\\skidsteer_diesel_i4";
+                for (size_t i = 0u; suffix[i] != '\0' && len + 1u < sizeof(s_skid_bank_dir); ++i) {
+                    s_skid_bank_dir[len++] = suffix[i];
+                }
+                s_skid_bank_dir[len] = '\0';
+                if (eng_svc->register_custom_bank("skidsteer_diesel_i4", s_skid_bank_dir, &dt_vf::kSkidSteerDieselI4Config)) {
+                    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+                        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_skidsteer_compact")) {
+                            dt_vf::cstr_copy(g_vf.blueprints[i].engine_profile_id,
+                                             sizeof(g_vf.blueprints[i].engine_profile_id),
+                                             "skidsteer_diesel_i4");
+                            break;
+                        }
+                    }
+                    if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Registered custom S70 engine bank 'skidsteer_diesel_i4'");
+                }
+            }
         }
     }
 }
@@ -1521,7 +1862,12 @@ const DtVehicleFrameworkApi g_vf_service_vtable = {
 extern "C" {
 
 int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
-    if (reason == 1u) DisableThreadLibraryCalls(self);
+    if (reason == 1u) {
+        DisableThreadLibraryCalls(self);
+    } else if (reason == 0u) {
+        g_vf_renderer.release_cpu_meshes();
+        g_vf_sfx.release_clips();
+    }
     return 1;
 }
 
@@ -1543,6 +1889,22 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_vf.net_send_ctx = nullptr;
     g_vf.jolt_destroy_fn = &destroy_jolt_bodies_cb;
     g_vf.jolt_destroy_ctx = nullptr;
+    g_vf_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
+    g_vf_renderer.load_file_fn = &load_mod_asset_file;
+    g_vf_renderer.free_file_fn = &free_mod_asset_file;
+    g_vf_renderer.file_ctx = nullptr;
+    g_vf_sfx.load_fn = &load_mod_asset_file;
+    g_vf_sfx.free_fn = &free_mod_asset_file;
+    g_vf_sfx.file_ctx = nullptr;
+
+    // Preserve scene depth buffer (STORE=0) even when neither dlss.dll nor qh400_heli.dll is loaded.
+    {
+        auto* depth_store_byte = static_cast<const uint8_t*>(api->resolve_rva(g_build->depth_store_rva));
+        if (depth_store_byte && *depth_store_byte == 1u) {
+            const uint8_t exp = 1u, rep = 0u;
+            api->patch_bytes(g_build->depth_store_rva, &exp, &rep, 1);
+        }
+    }
 
     // Bind optional Engine Sounds Mod service ("dt.engine_sounds" v1) now AND in post-init
     on_post_init_bind_audio(nullptr);
@@ -1586,6 +1948,38 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_sdl_rename_path_slot = reinterpret_cast<SdlRenamePathFn*>(api->resolve_rva(0x1AE6630u + sd));
     g_sdl_free_slot = reinterpret_cast<SdlFreeFn*>(api->resolve_rva(0x1AE6FC0u + sd));
 
+    // Resolve SDL3 GPU & AudioStream thunks (identical verified RVAs to qh400-helicopter)
+    auto& gpu = g_vf_renderer.gpu;
+    gpu.create_buffer    = reinterpret_cast<decltype(gpu.create_buffer)>(api->resolve_rva(0x135C170u + td));
+    gpu.release_buffer   = reinterpret_cast<decltype(gpu.release_buffer)>(api->resolve_rva(0x135E8E0u + td));
+    gpu.create_xfer      = reinterpret_cast<decltype(gpu.create_xfer)>(api->resolve_rva(0x135C1F0u + td));
+    gpu.release_xfer     = reinterpret_cast<decltype(gpu.release_xfer)>(api->resolve_rva(0x135E950u + td));
+    gpu.map_xfer         = reinterpret_cast<decltype(gpu.map_xfer)>(api->resolve_rva(0x135E3B0u + td));
+    gpu.unmap_xfer       = reinterpret_cast<decltype(gpu.unmap_xfer)>(api->resolve_rva(0x135F800u + td));
+    gpu.begin_copy       = reinterpret_cast<decltype(gpu.begin_copy)>(api->resolve_rva(0x135BD70u + td));
+    gpu.upload_buf       = reinterpret_cast<decltype(gpu.upload_buf)>(api->resolve_rva(0x135F8C0u + td));
+    gpu.end_copy         = reinterpret_cast<decltype(gpu.end_copy)>(api->resolve_rva(0x135C610u + td));
+    gpu.create_shader    = reinterpret_cast<decltype(gpu.create_shader)>(api->resolve_rva(0x135C1D0u + td));
+    gpu.release_shader   = reinterpret_cast<decltype(gpu.release_shader)>(api->resolve_rva(0x135E930u + td));
+    gpu.create_pipeline  = reinterpret_cast<decltype(gpu.create_pipeline)>(api->resolve_rva(0x135C1B0u + td));
+    gpu.release_pipeline = reinterpret_cast<decltype(gpu.release_pipeline)>(api->resolve_rva(0x135E910u + td));
+    gpu.begin_render     = reinterpret_cast<decltype(gpu.begin_render)>(api->resolve_rva(0x135BD80u + td));
+    gpu.end_render       = reinterpret_cast<decltype(gpu.end_render)>(api->resolve_rva(0x135C620u + td));
+    gpu.bind_pipeline    = reinterpret_cast<decltype(gpu.bind_pipeline)>(api->resolve_rva(0x135BE20u + td));
+    gpu.bind_vertex      = reinterpret_cast<decltype(gpu.bind_vertex)>(api->resolve_rva(0x135BE40u + td));
+    gpu.bind_index       = reinterpret_cast<decltype(gpu.bind_index)>(api->resolve_rva(0x135BE30u + td));
+    gpu.set_viewport     = reinterpret_cast<decltype(gpu.set_viewport)>(api->resolve_rva(0x135EF00u + td));
+    gpu.set_scissor      = reinterpret_cast<decltype(gpu.set_scissor)>(api->resolve_rva(0x135EEC0u + td));
+    gpu.push_vs_uniform  = reinterpret_cast<decltype(gpu.push_vs_uniform)>(api->resolve_rva(0x135E720u + td));
+    gpu.push_ps_uniform  = reinterpret_cast<decltype(gpu.push_ps_uniform)>(api->resolve_rva(0x135E710u + td));
+    gpu.draw_indexed     = reinterpret_cast<decltype(gpu.draw_indexed)>(api->resolve_rva(0x135C550u + td));
+
+    g_sdl_open_audio       = reinterpret_cast<SdlOpenAudioStreamFn>(api->resolve_rva(0x135E550u + td));
+    g_sdl_put_audio        = reinterpret_cast<SdlPutAudioDataFn>(api->resolve_rva(0x135E730u + td));
+    g_sdl_resume_audio     = reinterpret_cast<SdlResumeAudioFn>(api->resolve_rva(0x135EBE0u + td));
+    g_sdl_get_audio_queued = reinterpret_cast<SdlGetAudioQueuedFn>(api->resolve_rva(0x135CB00u + td));
+    g_sdl_destroy_audio    = reinterpret_cast<SdlDestroyAudioFn>(api->resolve_rva(0x135C3D0u + td));
+
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(g_build->ui_paper_button));
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
@@ -1605,6 +1999,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     uint32_t rc = api->hook_call(g_build->update_camera_site, g_build->update_camera_target,
                                  reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->scene_post_site, g_build->scene_post_target,
+                        reinterpret_cast<void*>(&hook_scene_post), &g_orig_scene_post);
     if (rc != DT_MOD_OK) return rc;
 
     void* imgui_hooks[4] = {

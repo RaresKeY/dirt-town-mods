@@ -181,6 +181,45 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"QH-400 DXC build failed:\n{proc.stdout}\n{proc.stderr}")
             self.assertTrue(out_dll.is_file() and out_dll.stat().st_size > 100_000)
 
+            vf_dll = Path(td) / "vehicle_framework.dll"
+            proc_vf = subprocess.run(
+                [sys.executable, str(ROOT / "mods/vehicle-framework/build.py"), "--dxc", str(dxc), "--out", str(vf_dll)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(proc_vf.returncode, 0, f"Vehicle Framework DXC build failed:\n{proc_vf.stdout}\n{proc_vf.stderr}")
+            self.assertTrue(vf_dll.is_file() and vf_dll.stat().st_size > 100_000)
+
+    def test_vehicle_framework_bundled_assets_qh4m_and_wav_integrity(self):
+        """Verify all 49 bundled S70 Skid-Steer & Baja Buggy QH4M/WAV/TOML assets in vehicle-framework."""
+        import struct
+        mod_dir = ROOT / "mods" / "vehicle-framework"
+        meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+        assets = meta["assets"]
+        self.assertGreaterEqual(len(assets), 49)
+        wav_count = 0
+        qh4m_checked = {}
+        for rel in assets:
+            fpath = mod_dir / rel
+            self.assertTrue(fpath.is_file(), f"Missing declared VF asset: {rel}")
+            if fpath.suffix.lower() == ".wav":
+                wav_count += 1
+                with wave.open(str(fpath), "rb") as wf:
+                    self.assertEqual(wf.getnchannels(), 1, f"{rel}: must be mono")
+                    self.assertEqual(wf.getsampwidth(), 2, f"{rel}: must be PCM16")
+                    self.assertEqual(wf.getframerate(), 48000, f"{rel}: must be 48000 Hz")
+                    self.assertGreater(wf.getnframes(), 0, f"{rel}: empty WAV")
+            elif fpath.suffix.lower() == ".qh4m":
+                raw = fpath.read_bytes()
+                magic, ver, parts, chunks, verts, idxs = struct.unpack_from("<6I", raw, 0)
+                self.assertEqual(magic, 0x4D344851, f"{rel}: bad QH4M magic")
+                self.assertEqual(ver, 2, f"{rel}: expected QH4M v2")
+                self.assertGreater(verts, 1000)
+                self.assertGreater(idxs, 3000)
+                qh4m_checked[fpath.name] = (parts, chunks)
+        self.assertEqual(wav_count, 44)
+        self.assertEqual(qh4m_checked.get("skidsteer_compact.qh4m"), (27, 34))
+        self.assertEqual(qh4m_checked.get("buggy_1seater.qh4m"), (43, 46))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -82,7 +82,10 @@ def _plugin_needs_dxc(mod_dir: Path) -> bool:
     text = build_py.read_text(encoding="utf-8")
     return any(
         token in text
-        for token in ("compile_motion_shaders", "compile_qh400_shaders", "build_dlss_dll", "build_fsr_dll", "build_qh400_dll")
+        for token in (
+            "compile_motion_shaders", "compile_qh400_shaders", "compile_vf_shaders",
+            "build_dlss_dll", "build_fsr_dll", "build_qh400_dll", "build_vehicle_framework_dll",
+        )
     )
 
 
@@ -299,6 +302,12 @@ def build_plugin_zip(
             qh_shader_dir.mkdir(exist_ok=True)
             qh_shaders = builder.compile_qh400_shaders(dxc_path, qh_shader_dir, mod_dir / "src")
             builder.build_qh400_dll(built_dll, qh_shaders)
+        elif hasattr(builder, "build_vehicle_framework_dll"):
+            assert dxc_path is not None, "DXC binary is required to compile vehicle-framework HLSL shaders"
+            vf_shader_dir = work_dir / "vf_shaders"
+            vf_shader_dir.mkdir(exist_ok=True)
+            vf_shaders = builder.compile_vf_shaders(dxc_path, vf_shader_dir, mod_dir / "src")
+            builder.build_vehicle_framework_dll(built_dll, vf_shaders)
         else:
             assert shaders is not None
             if hasattr(builder, "build_dlss_dll"):

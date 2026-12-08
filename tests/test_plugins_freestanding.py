@@ -130,7 +130,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
-                ("vehicle-framework", "vehicle_framework.dll", "none", 192 * 1024),
+                ("vehicle-framework", "vehicle_framework.dll", "vf", 352 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
                 with self.subTest(plugin=slug):
@@ -143,6 +143,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                             builder.build_fsr_dll(out_dll, shaders)
                     elif shader_kind == "qh400":
                         builder.build_qh400_dll(out_dll, qh_shaders)
+                    elif shader_kind == "vf":
+                        builder.build_vehicle_framework_dll(out_dll, qh_shaders)
                     else:
                         builder.build_plugin_dll(out_dll)
                     verify.verify_win64_dll(out_dll)
@@ -266,7 +268,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         ],
                         check=True,
                     )
-                    run_cwd = str(src.parent.parent) if name == "engine_sounds" else None
+                    run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework") else None
                     subprocess.run([str(exe)], cwd=run_cwd, check=True, capture_output=True, text=True)
 
     def test_offline_plugin_offset_verifier_self_test(self):

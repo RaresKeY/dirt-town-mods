@@ -32,13 +32,8 @@
 - **Unified core + tow optimizations mod evaluation (TODO).** Later evaluate
   combining `core-optimizations` and `tow-optimization` into one combined
   optimizations mod once both optimization tracks stabilize.
-- **`vehicle-framework` 3D `.qh4m` runtime renderer & custom vehicle asset bundling (TODO).**
-  `vf_blueprints.h` already wires `dt_skidsteer_compact` (27-part DAG) and
-  `dt_buggy_maverick` (43-part DAG); remaining follow-ups are implementing the
-  D3D12/SDL3 GPU `.qh4m` mesh renderer + `TyreU_0` tyre-deflation vertex shader,
-  staging `skidsteer_compact.qh4m` and `buggy_1seater.qh4m` under
-  `mods/vehicle-framework/assets/` in `build.py`, wiring S70 operator controls
-  (`dirt-town-vehicles/include/skidsteer_controls.h`), and live solo/16p co-op playtesting.
+- **`vehicle-framework` 3D `.qh4m` runtime renderer, `TyreU_0` shader, S70 controls & spatial SFX (Implemented; live playtest pending).**
+  Implemented the D3D12/SDL3 GPU `.qh4m` renderer (`vf_render.h`, `vf_vehicle.hlsl` DXIL 6.2 with `TyreU_0` tyre deflation + sidewall bulge + 8-zone `PaintState`), bundled all 49 S70 Skid-Steer & Class-1 Baja Buggy assets (`skidsteer_compact.qh4m`, `buggy_1seater.qh4m`, 17-WAV `skidsteer_diesel_i4` engine bank, 27 spatial SFX WAVs), wired S70 operator controls/hydraulics (`vf_skidsteer_controls.h`) and 48 kHz spatial SFX mixer (`vf_sfx_mixer.h`). Remaining follow-up is live solo/16p co-op playtesting.
 - **GitHub Releases all-in-one loader + all-mods bundle ZIP (Implemented).**
   `scripts/build_release.py` now auto-discovers every plugin and shader pack
   under `mods/*/mod.json` (so newly added mods are packaged automatically) and

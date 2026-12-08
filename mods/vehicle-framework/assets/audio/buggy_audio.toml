@@ -1,0 +1,137 @@
+# ============================================================================
+# Dirt Town Class-1 Baja 1-Seater Buggy — Authored Off-Road SFX Routing
+# ============================================================================
+# Pairs directly with the built-in `utv_turbo_i3` engine bank in `engine-sounds`
+# (`dirt-town-mods/mods/engine-sounds/assets/audio/utv_turbo_i3/`) and supplies
+# all 12 dedicated Baja long-travel suspension, turbo flutter, gravel/dirt drift,
+# radiator fan, chassis impact, handbrake, gear-shift, horn, and tyre-air SFX.
+# ============================================================================
+
+schema = "dirt-town-vehicle-audio/v1"
+vehicle_id = "dt_buggy_1seater"
+
+[engine_bank]
+profile_id = "utv_turbo_i3"
+bank_source = "built-in (dirt-town-mods/mods/engine-sounds/assets/audio/utv_turbo_i3)"
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.58, -0.78]
+
+[[sfx]]
+id = "susp_compress_light"
+file = "sounds/sfx/buggy/buggy_susp_compress_light.wav"
+loop = false
+gain = 0.58
+min_dist_m = 2.0
+max_dist_m = 28.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.45, 0.40]
+
+[[sfx]]
+id = "susp_bottom_out"
+file = "sounds/sfx/buggy/buggy_susp_bottom_out.wav"
+loop = false
+gain = 0.92
+min_dist_m = 3.0
+max_dist_m = 55.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.35, 0.0]
+
+[[sfx]]
+id = "susp_rebound_clack"
+file = "sounds/sfx/buggy/buggy_susp_rebound_clack.wav"
+loop = false
+gain = 0.62
+min_dist_m = 2.0
+max_dist_m = 26.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.45, 0.40]
+
+[[sfx]]
+id = "skid_gravel"
+file = "sounds/sfx/buggy/buggy_skid_gravel_loop.wav"
+loop = true
+gain = 0.58
+min_dist_m = 2.5
+max_dist_m = 45.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.25, -0.60]
+
+[[sfx]]
+id = "skid_dirt"
+file = "sounds/sfx/buggy/buggy_skid_dirt_loop.wav"
+loop = true
+gain = 0.54
+min_dist_m = 2.5
+max_dist_m = 40.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.25, -0.60]
+
+[[sfx]]
+id = "turbo_flutter_bov"
+file = "sounds/sfx/buggy/buggy_turbo_flutter_bov.wav"
+loop = false
+gain = 0.78
+min_dist_m = 2.5
+max_dist_m = 48.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.62, -0.82]
+
+[[sfx]]
+id = "handbrake_click"
+file = "sounds/sfx/buggy/buggy_handbrake_click.wav"
+loop = false
+gain = 0.62
+min_dist_m = 1.0
+max_dist_m = 14.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [-0.22, 0.55, 0.10]
+
+[[sfx]]
+id = "gear_shift_clunk"
+file = "sounds/sfx/buggy/buggy_gear_shift_clunk.wav"
+loop = false
+gain = 0.68
+min_dist_m = 1.5
+max_dist_m = 18.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [-0.18, 0.52, 0.05]
+
+[[sfx]]
+id = "radiator_fan"
+file = "sounds/sfx/buggy/buggy_radiator_fan_loop.wav"
+loop = true
+gain = 0.34
+min_dist_m = 1.5
+max_dist_m = 22.0
+emitter_part = "fan_left"
+emitter_offset_m = [0.0, 0.0, 0.0]
+
+[[sfx]]
+id = "chassis_impact"
+file = "sounds/sfx/buggy/buggy_chassis_impact.wav"
+loop = false
+gain = 0.88
+min_dist_m = 3.0
+max_dist_m = 52.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.45, 0.35]
+
+[[sfx]]
+id = "buggy_horn"
+file = "sounds/sfx/buggy/buggy_horn.wav"
+loop = false
+gain = 0.82
+min_dist_m = 3.5
+max_dist_m = 65.0
+emitter_part = "tub_chassis"
+emitter_offset_m = [0.0, 0.65, 1.15]
+
+[[sfx]]
+id = "tyre_air_deflate"
+file = "sounds/sfx/buggy/buggy_tyre_air_deflate.wav"
+loop = false
+gain = 0.60
+min_dist_m = 1.5
+max_dist_m = 20.0
+emitter_part = "wheel_fl"
+emitter_offset_m = [0.0, 0.0, 0.0]

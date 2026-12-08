@@ -15,12 +15,16 @@
 //      cross-save ownership reset, pose.visible sync, NaN/duplicate-UID/non-NUL corruption atomic rejection)
 
 #include "../../engine-sounds/src/engine_voice_pool.h"
+#define VF_NO_EMBEDDED_SHADERS 1
+#include "../src/vf_render.h"
+#include "../src/vf_sfx_mixer.h"
 #include "../src/vf_world.h"
 
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -843,8 +847,135 @@ int main() {
         const dt_vf::Vec3 wfl_pos = bv.pose.point_in_vehicle_space(17u, {0.0f, 0.0f, 0.0f});
         const dt_vf::Vec3 wfr_pos = bv.pose.point_in_vehicle_space(25u, {0.0f, 0.0f, 0.0f});
         assert(std::fabs(wfl_pos.x - 0.760f) < 0.01f && std::fabs(wfr_pos.x + 0.760f) < 0.01f);
-        assert(std::fabs(wfl_pos.z - 1.140f) < 0.01f);
+        assert(std::fabs(wfl_pos.z - 1.140f) < 1e-2f);
         std::printf("[PASS] B5 reconciled S70 Skidsteer & Class-1 Baja Buggy CAD/rig, hollow bucket & +X-left kinematics\n");
+    }
+
+    // 12) QH4M v2 Runtime Mesh Readback, TyreDefVS, S70 Operator Controls/BICS/Auto-Level & 27-WAV Spatial SFX Mixer
+    {
+        auto host_load_file = +[](const char* rel_path, size_t* out_size, void*) -> void* {
+            if (!rel_path || !out_size) return nullptr;
+            std::FILE* f = std::fopen(rel_path, "rb");
+            if (!f) return nullptr;
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            if (sz <= 0) { std::fclose(f); return nullptr; }
+            std::fseek(f, 0, SEEK_SET);
+            void* buf = std::malloc(static_cast<size_t>(sz));
+            if (!buf) { std::fclose(f); return nullptr; }
+            if (std::fread(buf, 1, static_cast<size_t>(sz), f) != static_cast<size_t>(sz)) {
+                std::free(buf);
+                std::fclose(f);
+                return nullptr;
+            }
+            std::fclose(f);
+            *out_size = static_cast<size_t>(sz);
+            return buf;
+        };
+        auto host_free_file = +[](void* ptr, void*) { std::free(ptr); };
+
+        // 12a. Load & parse real bundled QH4M v2 packs and verify 1:1 blueprint part-DAG parity
+        static dt_vf_gpu::VehicleFrameworkRenderer test_ren{};
+        test_ren.load_file_fn = host_load_file;
+        test_ren.free_file_fn = host_free_file;
+        auto* skid_mesh = test_ren.get_or_load_mesh("assets/skidsteer_compact.qh4m");
+        auto* buggy_mesh = test_ren.get_or_load_mesh("assets/buggy_1seater.qh4m");
+        assert(skid_mesh != nullptr && skid_mesh->loaded);
+        assert(buggy_mesh != nullptr && buggy_mesh->loaded);
+        assert(skid_mesh->part_count == 27u && skid_mesh->chunk_count == 34u);
+        assert(buggy_mesh->part_count == 43u && buggy_mesh->chunk_count == 46u);
+        for (uint32_t p = 0u; p < skid_mesh->part_count; ++p) {
+            assert(skid_mesh->parts[p].parent_id == world.blueprints[1].arrangement.parts[p].parent_idx);
+        }
+        for (uint32_t p = 0u; p < buggy_mesh->part_count; ++p) {
+            assert(buggy_mesh->parts[p].parent_id == world.blueprints[2].arrangement.parts[p].parent_idx);
+        }
+        test_ren.release_cpu_meshes();
+
+        // 12b. TyreDefVS uniform verification: rigid rim lock, 310 -> 220 -> 140 kPa monotonic squash, spin invariance
+        const dt_vf::Mat3 wheel_rot_90 = dt_vf::quat_to_mat3(dt_vf::quat_from_axis_angle({1.0f, 0.0f, 0.0f}, dt_vf::kHalfPi));
+        const auto tu_haul = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 3.10f, 0.40f, true);
+        const auto tu_dig  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 2.20f, 0.40f, true);
+        const auto tu_mud  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 1.40f, 0.40f, true);
+        const auto tu_air  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 1.40f, 0.40f, false);
+        assert(std::fabs(tu_haul.rim_params[0] - 0.219f) < 1e-4f);
+        assert(tu_mud.rim_params[3] > tu_dig.rim_params[3] && tu_dig.rim_params[3] > tu_haul.rim_params[3]);
+        assert(tu_haul.rim_params[3] > 0.015f && tu_air.bulge_axis[3] == 0.0f && tu_air.rim_params[3] == 0.0f);
+        // Rotated +90 deg about +X => R * flat_plane.xyz MUST point straight along world +Y (0, 1, 0)!
+        const dt_vf::Vec3 up_world = wheel_rot_90.mul({tu_haul.flat_plane[0], tu_haul.flat_plane[1], tu_haul.flat_plane[2]});
+        assert(std::fabs(up_world.x) < 1e-3f && std::fabs(up_world.y - 1.0f) < 1e-3f && std::fabs(up_world.z) < 1e-3f);
+
+        // 12c. S70 operator controls: pressure cycle, speed ranges, BICS interlock, auto-level, wiper & coaxial hydraulics
+        static dt_vf::VehicleFrameworkWorld opw{};
+        opw.init_defaults();
+        MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
+        const uint32_t su = opw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+        assert(opw.enter_seat(su, 0, false));
+        auto& sv = opw.vehicles[opw.find_vehicle_slot_by_uid(su)];
+        assert(std::fabs(sv.undercarriage.tyre_pressure_bar - 3.10f) < 1e-3f);
+        assert(opw.cycle_tyre_pressure(su) && std::fabs(sv.undercarriage.tyre_pressure_bar - 2.20f) < 1e-3f);
+        assert((sv.sfx_oneshot_mask & dt_vf::kSfxEvtTyreDeflate) != 0u);
+        assert(opw.cycle_tyre_pressure(su) && std::fabs(sv.undercarriage.tyre_pressure_bar - 1.40f) < 1e-3f);
+        assert(opw.set_speed_range(su, 2u) && (sv.sfx_oneshot_mask & dt_vf::kSfxEvtGearShift) != 0u);
+
+        // Raise boom with auto-level ON -> bucket actuator_val[1] automatically compensates AND lift cylinders articulate!
+        sv.sfx_oneshot_mask = 0u;
+        sv.op.wiper_mode = static_cast<uint8_t>(dt_vf::WiperMode::Continuous);
+        sv.controls.actuator_cmd[0] = 1.0f;
+        sv.controls.actuator_cmd[1] = 0.0f;
+        uint32_t saw_wiper_evt = 0u;
+        for (int f = 0; f < 60; ++f) {
+            opw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            saw_wiper_evt |= (sv.sfx_oneshot_mask & dt_vf::kSfxEvtWiperSweep);
+            sv.sfx_oneshot_mask = 0u;
+        }
+        assert(sv.anim.actuator_val[0] > 0.35f);
+        assert(std::fabs(sv.anim.actuator_val[1] - sv.anim.actuator_val[0]) < 0.05f); // Auto-level kept bucket level!
+        assert(std::fabs(sv.pose.local_delta[10].rot.x) > 0.02f); // lift_cyl_barrel_l posed coaxially!
+        assert(std::fabs(sv.pose.local_delta[4].rot.x) > 0.02f);  // lift_cyl_rod_l posed coaxially!
+        assert(saw_wiper_evt != 0u);
+
+        // Engage BICS safety lap-bar interlock (lap_bar_up_target = 1) -> drive & boom MUST stay locked!
+        sv.op.lap_bar_up_target = 1u;
+        for (int f = 0; f < 30; ++f) opw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(sv.op.hydraulics_interlocked == 1u);
+        const float lift_locked = sv.anim.actuator_val[0];
+        sv.controls.throttle = 1.0f;
+        sv.controls.actuator_cmd[0] = -1.0f;
+        for (int f = 0; f < 20; ++f) opw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(std::fabs(sv.anim.actuator_val[0] - lift_locked) < 1e-4f);
+
+        // 12d. Real 27-WAV spatial SFX mixer verification (15 S70 + 12 Buggy bundled 48 kHz mono PCM16 WAVs)
+        static dt_vf_audio::VehicleSfxMixer test_sfx{};
+        test_sfx.load_fn = host_load_file;
+        test_sfx.free_fn = host_free_file;
+        test_sfx.ensure_skid_loaded();
+        test_sfx.ensure_buggy_loaded();
+        for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
+            assert(test_sfx.skid_clips[i].samples != nullptr && test_sfx.skid_clips[i].count > 100u);
+        }
+        for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
+            assert(test_sfx.buggy_clips[i].samples != nullptr && test_sfx.buggy_clips[i].count > 100u);
+        }
+        test_sfx.begin_frame_targets();
+        test_sfx.accumulate_loop(dt_vf_audio::LOOP_SKID_BOOM_UP, 0.50f, 1.02f);
+        test_sfx.accumulate_loop(dt_vf_audio::LOOP_BUGGY_FAN, 0.35f, 1.10f);
+        test_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_HORN, 4.0f, false, 1.0f);
+        test_sfx.trigger_buggy_oneshot(dt_vf_audio::BUGGY_TURBO_BOV, 5.0f, false, 1.0f);
+        assert(test_sfx.has_active_output());
+        int16_t pcm[1024]{};
+        test_sfx.render_pcm16(pcm, 1024u);
+        int32_t peak = 0;
+        for (int i = 0; i < 1024; ++i) {
+            int32_t a = pcm[i] < 0 ? -int32_t(pcm[i]) : int32_t(pcm[i]);
+            if (a > peak) peak = a;
+        }
+        assert(peak > 100 && peak <= 32767);
+        test_sfx.stop_all();
+        test_sfx.render_pcm16(pcm, 1024u);
+        for (int i = 0; i < 1024; ++i) assert(pcm[i] == 0);
+        test_sfx.release_clips();
+        std::printf("[PASS] QH4M v2 readback, TyreDefVS, S70 BICS/Auto-Level/Hydraulics & 27-WAV spatial SFX mixer\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

@@ -1,0 +1,953 @@
+#pragma once
+/* Dirt Town Vehicle Framework — Direct SDL3 GPU / D3D12 QH4M Renderer (vf_render.h)
+ *
+ * Renders all active built-in/custom QH4M v2 framework vehicles (S70 Compact Skid-Steer,
+ * Class-1 Baja 1-Seater Buggy, etc.) directly into Dirt Town's HDR scene
+ * (R16G16B16A16_FLOAT) + SV_Target1 normal_depth MRT + reversed-Z D32_FLOAT depth buffer,
+ * chaining cleanly alongside qh400-helicopter on scene_post_site.
+ *
+ * Features:
+ *   - Multi-blueprint QH4M v2 GPU mesh cache (lazy upload, device-reset safe)
+ *   - Direct consumption of ArrangementPose::model_space[] + visible[]
+ *   - Exact Dirt Town TyreU_0 pneumatic tyre flattening & sidewall bulge per wheel
+ *   - Live 8-zone PaintState remapping + work-light/beacon emissives + ground shadow
+ *   - Zero large stack frames (-Wframe-larger-than=3584): all per-part scratch lives in .bss
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "vf_math.h"
+#include "vf_mesh_format.h"
+#include "vf_world.h"
+#ifndef VF_NO_EMBEDDED_SHADERS
+#include "vf_shaders.h"
+#endif
+
+namespace dt_vf_gpu {
+
+#ifdef _WIN32
+#define VF_WIN_ABI
+#else
+#define VF_WIN_ABI __attribute__((ms_abi))
+#endif
+
+// Exact SDL3 3.4.16 GPU ABI structs (verified against SDL3/SDL_gpu.h & qh400_render.h)
+struct ShaderInfo {
+    size_t size;
+    const unsigned char* code;
+    const char* entry;
+    uint32_t format;
+    uint32_t stage;
+    uint32_t samplers;
+    uint32_t storage_textures;
+    uint32_t storage_buffers;
+    uint32_t uniforms;
+    uint32_t properties;
+};
+static_assert(sizeof(ShaderInfo) == 56);
+
+struct VertexBufferLayout { uint32_t slot, stride, input_rate, step_rate; };
+struct VertexAttribute { uint32_t location, slot, format, offset; };
+struct VertexInput {
+    const VertexBufferLayout* buffers;
+    uint32_t buffer_count;
+    const VertexAttribute* attributes;
+    uint32_t attribute_count;
+};
+struct Rasterizer {
+    uint32_t fill, cull, front_face;
+    float bias, bias_clamp, bias_slope;
+    bool enable_bias, enable_clip;
+};
+struct Multisample { uint32_t samples, mask; bool enable_mask, alpha_to_coverage; };
+struct Stencil { uint32_t fail, depth_fail, pass, compare; };
+struct DepthState {
+    uint32_t compare;
+    Stencil back, front;
+    uint8_t compare_mask, write_mask;
+    bool test, write, stencil_test;
+    uint8_t padding[3];
+};
+struct ColorBlend {
+    uint32_t src_rgb, dst_rgb, rgb, src_alpha, dst_alpha, alpha;
+    uint8_t write_mask;
+    bool blend, use_mask;
+    uint8_t padding[5];
+};
+static_assert(sizeof(ColorBlend) == 32);
+struct ColorFormat { uint32_t format; ColorBlend blend; };
+static_assert(sizeof(ColorFormat) == 36);
+struct PipelineTargets {
+    const ColorFormat* colors;
+    uint32_t count;
+    uint32_t depth_format;
+    bool has_depth;
+};
+struct GraphicsPipelineInfo {
+    void* vertex_shader;
+    void* pixel_shader;
+    VertexInput input;
+    uint32_t topology;
+    Rasterizer raster;
+    Multisample multisample;
+    DepthState depth;
+    PipelineTargets targets;
+    uint32_t properties;
+};
+static_assert(sizeof(GraphicsPipelineInfo) == 168);
+
+struct ColorTarget {
+    void* texture;
+    uint32_t mip, layer;
+    float clear[4];
+    uint32_t load, store;
+    void* resolve;
+    uint32_t resolve_mip, resolve_layer;
+    bool cycle, resolve_cycle;
+};
+static_assert(sizeof(ColorTarget) == 64);
+
+struct DepthTarget {
+    void* texture;
+    float clear;
+    uint32_t load, store, stencil_load, stencil_store;
+    uint8_t cycle, clear_stencil, mip, layer;
+};
+static_assert(sizeof(DepthTarget) == 32);
+
+struct BufferBinding { void* buffer; uint32_t offset; };
+struct BufferCreateInfo { uint32_t usage, size, props; };
+struct TransferBufferCreateInfo { uint32_t usage, size, props; };
+struct TransferBufferLocation { void* transfer_buffer; uint32_t offset; };
+struct BufferRegion { void* buffer; uint32_t offset, size; };
+struct Viewport { float x, y, w, h, min_depth, max_depth; };
+struct Rect { int32_t x, y, w, h; };
+
+static constexpr uint32_t kFormatDxil = 8u;
+static constexpr uint32_t kTexRgba16F = 29u;
+static constexpr uint32_t kTexD32F = 60u;
+static constexpr uint32_t kVfFloat3 = 11u;
+static constexpr uint32_t kVfUbyte4Norm = 20u;
+static constexpr uint32_t kCompareGeq = 7u;       // Reversed-Z
+static constexpr uint32_t kLoadOpLoad = 0u;
+static constexpr uint32_t kLoadOpDontCare = 2u;
+static constexpr uint32_t kStoreOpStore = 0u;
+static constexpr uint32_t kStoreOpDontCare = 1u;
+static constexpr uint32_t kBlendOne = 2u;
+static constexpr uint32_t kBlendSrcAlpha = 7u;
+static constexpr uint32_t kBlendOneMinusSrcAlpha = 8u;
+static constexpr uint32_t kBlendOpAdd = 1u;
+static constexpr uint32_t kIndex32Bit = 1u;
+static constexpr uint32_t kBufUsageVertex = 1u;
+static constexpr uint32_t kBufUsageIndex = 2u;
+static constexpr uint32_t kXferUpload = 0u;
+
+// Shader cbuffers matching vf_vehicle.hlsl (16-byte aligned)
+struct PartVS {
+    float mvp[16];
+    float model[16];
+    float view_rot[16];
+};
+static_assert(sizeof(PartVS) == 192);
+
+struct TyreDefVS {
+    float flat_plane[4]; // xyz = R_wheel^T * up_world, w = R_tyre - squash_m
+    float side_axis[4];  // xyz = axle_local / half_width_m, w = R_tyre
+    float bulge_axis[4]; // xyz = axle_local, w = max_squash_m (0 disables)
+    float rim_params[4]; // x = rim_radius_m, y = 1 / (R_tyre - rim_radius_m), z = bulge_k, w = live_squash_m
+};
+static_assert(sizeof(TyreDefVS) == 64);
+
+struct LightPS {
+    float sun_dir_int[4];
+    float band_param[4];
+    float sun_color[4];
+    float amb_sky[4];
+    float amb_ground[4];
+    float sky_horizon[4];
+    float sky_zenith[4];
+    float mach_param[4];
+    float warm_tint[4];
+    float air_tint[4];
+    float dome_light_pos[4];
+    float paint_target[4];
+    float paint_default[4];
+};
+static_assert(sizeof(LightPS) == 208);
+
+struct SdlGpuApi {
+    void* (VF_WIN_ABI *create_buffer)(void* dev, const BufferCreateInfo*);
+    void  (VF_WIN_ABI *release_buffer)(void* dev, void* buf);
+    void* (VF_WIN_ABI *create_xfer)(void* dev, const TransferBufferCreateInfo*);
+    void  (VF_WIN_ABI *release_xfer)(void* dev, void* xfer);
+    void* (VF_WIN_ABI *map_xfer)(void* dev, void* xfer, bool cycle);
+    void  (VF_WIN_ABI *unmap_xfer)(void* dev, void* xfer);
+    void* (VF_WIN_ABI *begin_copy)(void* cmd);
+    void  (VF_WIN_ABI *upload_buf)(void* copy_pass, const TransferBufferLocation*, const BufferRegion*, bool cycle);
+    void  (VF_WIN_ABI *end_copy)(void* copy_pass);
+    void* (VF_WIN_ABI *create_shader)(void* dev, const ShaderInfo*);
+    void  (VF_WIN_ABI *release_shader)(void* dev, void* shader);
+    void* (VF_WIN_ABI *create_pipeline)(void* dev, const GraphicsPipelineInfo*);
+    void  (VF_WIN_ABI *release_pipeline)(void* dev, void* pipe);
+    void* (VF_WIN_ABI *begin_render)(void* cmd, const ColorTarget*, uint32_t num_color, const DepthTarget*);
+    void  (VF_WIN_ABI *end_render)(void* pass);
+    void  (VF_WIN_ABI *bind_pipeline)(void* pass, void* pipe);
+    void  (VF_WIN_ABI *bind_vertex)(void* pass, uint32_t first_slot, const BufferBinding*, uint32_t count);
+    void  (VF_WIN_ABI *bind_index)(void* pass, const BufferBinding*, uint32_t index_size);
+    void  (VF_WIN_ABI *set_viewport)(void* pass, const Viewport*);
+    void  (VF_WIN_ABI *set_scissor)(void* pass, const Rect*);
+    void  (VF_WIN_ABI *push_vs_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
+    void  (VF_WIN_ABI *push_ps_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
+    void  (VF_WIN_ABI *draw_indexed)(void* pass, uint32_t num_idx, uint32_t num_inst, uint32_t first_idx, int32_t v_off, uint32_t first_inst);
+};
+
+// Pure-math column-major 4x4 helpers (matching Dirt Town View_0 & qh400_render.h)
+inline void build_col_major_model(const dt_vf::Mat3& r, const dt_vf::Vec3& s, const dt_vf::Vec3& t, float out[16]) {
+    out[0]  = r.m[0] * s.x; out[1]  = r.m[3] * s.x; out[2]  = r.m[6] * s.x; out[3]  = 0.0f;
+    out[4]  = r.m[1] * s.y; out[5]  = r.m[4] * s.y; out[6]  = r.m[7] * s.y; out[7]  = 0.0f;
+    out[8]  = r.m[2] * s.z; out[9]  = r.m[5] * s.z; out[10] = r.m[8] * s.z; out[11] = 0.0f;
+    out[12] = t.x;          out[13] = t.y;          out[14] = t.z;          out[15] = 1.0f;
+}
+
+inline void mul_col_major_mat4(const float a[16], const float b[16], float out[16]) {
+    for (int col = 0; col < 4; ++col) {
+        const float b0 = b[col * 4 + 0];
+        const float b1 = b[col * 4 + 1];
+        const float b2 = b[col * 4 + 2];
+        const float b3 = b[col * 4 + 3];
+        for (int row = 0; row < 4; ++row) {
+            out[col * 4 + row] = a[0 + row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3;
+        }
+    }
+}
+
+/* Compute exact Dirt Town TyreDefVS parameters for a single wheel part.
+ * Pure freestanding helper — directly unit-tested under host ASan+UBSan! */
+inline TyreDefVS compute_wheel_tyre_uniform(
+    const dt_vf::Mat3& wheel_world_rot,
+    float wheel_radius_m,
+    float wheel_width_m,
+    float tyre_pressure_bar,
+    float wheel_susp_comp,
+    bool grounded) {
+    TyreDefVS u{};
+    if (wheel_radius_m < 0.15f || wheel_width_m < 0.08f) return u;
+
+    // Derive rim radius and sidewall compliance from live tyre geometry & pressure preset:
+    //   S70 12-16.5 HD tyre (R=0.425m): rim=0.219m; 310/220/140 kPa -> sag 25/35/54mm, max 42/62/85mm
+    //   Baja 29" beadlock (R=0.365m):   rim=0.190m; 115 kPa -> sag 26mm, max 52mm
+    const float rim_r = (dt_vf::absf(wheel_radius_m - 0.425f) < 0.015f)
+        ? 0.219f
+        : dt_vf::clampf(wheel_radius_m * 0.52f, 0.12f, wheel_radius_m - 0.08f);
+    const float sidewall_h = dt_vf::maxf(wheel_radius_m - rim_r, 0.05f);
+    const float half_w = dt_vf::maxf(wheel_width_m * 0.5f, 0.05f);
+
+    float static_sag = 0.025f;
+    float max_squash = 0.042f;
+    if (tyre_pressure_bar <= 1.65f) {
+        static_sag = 0.054f;
+        max_squash = 0.085f;
+    } else if (tyre_pressure_bar <= 2.55f) {
+        static_sag = 0.035f;
+        max_squash = 0.062f;
+    }
+    // Scale proportionally for smaller/larger tyres relative to S70 0.425 m baseline
+    const float r_scale = dt_vf::clampf(wheel_radius_m / 0.425f, 0.65f, 1.35f);
+    static_sag *= r_scale;
+    max_squash *= r_scale;
+
+    float live_squash = 0.0f;
+    if (grounded) {
+        const float comp_norm = dt_vf::clampf(wheel_susp_comp, 0.0f, 1.0f);
+        live_squash = dt_vf::clampf(static_sag * (0.65f + 1.15f * comp_norm), 0.0f, max_squash);
+    }
+
+    // Transform world +Y up into wheel-local space so rolling wheel always flattens at bottom
+    const dt_vf::Vec3 up_local = dt_vf::normalize_or(wheel_world_rot.mul_transpose({0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
+    u.flat_plane[0] = up_local.x;
+    u.flat_plane[1] = up_local.y;
+    u.flat_plane[2] = up_local.z;
+    u.flat_plane[3] = wheel_radius_m - live_squash;
+
+    u.side_axis[0] = 1.0f / half_w;
+    u.side_axis[1] = 0.0f;
+    u.side_axis[2] = 0.0f;
+    u.side_axis[3] = wheel_radius_m;
+
+    u.bulge_axis[0] = 1.0f;
+    u.bulge_axis[1] = 0.0f;
+    u.bulge_axis[2] = 0.0f;
+    u.bulge_axis[3] = (live_squash > 1e-4f) ? max_squash : 0.0f;
+
+    u.rim_params[0] = rim_r;
+    u.rim_params[1] = 1.0f / sidewall_h;
+    u.rim_params[2] = 0.60f;
+    u.rim_params[3] = live_squash;
+    return u;
+}
+
+inline bool is_paint_modified(const dt_vf::PaintProfileDef& def, const dt_vf::PaintState& st, uint8_t area_idx) {
+    if (area_idx >= def.area_count || area_idx >= st.area_count || area_idx >= dt_vf::kMaxPaintAreas) return false;
+    const auto& cur = st.colors[area_idx];
+    const auto& d = def.areas[area_idx].default_rgb;
+    const float l1 = dt_vf::absf(cur.r - d.r) + dt_vf::absf(cur.g - d.g) + dt_vf::absf(cur.b - d.b);
+    return l1 >= 0.020f;
+}
+
+struct Qh4mCpuMesh {
+    uint32_t path_hash = 0u;
+    uint32_t part_count = 0u;
+    uint32_t chunk_count = 0u;
+    uint32_t vertex_count = 0u;
+    uint32_t index_count = 0u;
+    dt_vf_mesh::PartDesc parts[dt_vf_mesh::kMaxParts]{};
+    dt_vf_mesh::ChunkDesc chunks[dt_vf_mesh::kMaxChunks]{};
+    const dt_vf_mesh::Vertex32* vertices = nullptr;
+    const uint32_t* indices = nullptr;
+    void* raw_alloc = nullptr;
+    size_t raw_size = 0u;
+    void* vb = nullptr;
+    void* ib = nullptr;
+    bool loaded = false;
+    bool load_attempted = false;
+    bool uploaded = false;
+
+    bool parse_buffer(void* data, size_t size, uint32_t hash) {
+        if (!data || size < sizeof(dt_vf_mesh::FileHeader)) return false;
+        const auto* hdr = static_cast<const dt_vf_mesh::FileHeader*>(data);
+        if (hdr->magic != dt_vf_mesh::kMagic || hdr->version != dt_vf_mesh::kVersion) return false;
+        if (hdr->part_count == 0u || hdr->part_count > dt_vf_mesh::kMaxParts) return false;
+        if (hdr->chunk_count == 0u || hdr->chunk_count > dt_vf_mesh::kMaxChunks) return false;
+        if (hdr->vertex_count == 0u || hdr->index_count == 0u) return false;
+
+        const size_t parts_sz  = static_cast<size_t>(hdr->part_count) * sizeof(dt_vf_mesh::PartDesc);
+        const size_t chunks_sz = static_cast<size_t>(hdr->chunk_count) * sizeof(dt_vf_mesh::ChunkDesc);
+        const size_t verts_sz  = static_cast<size_t>(hdr->vertex_count) * sizeof(dt_vf_mesh::Vertex32);
+        const size_t idxs_sz   = static_cast<size_t>(hdr->index_count) * sizeof(uint32_t);
+        size_t off = sizeof(dt_vf_mesh::FileHeader);
+        if (off + parts_sz + chunks_sz + verts_sz + idxs_sz > size) return false;
+
+        const auto* base = static_cast<const uint8_t*>(data);
+        path_hash = hash;
+        part_count = hdr->part_count;
+        chunk_count = hdr->chunk_count;
+        vertex_count = hdr->vertex_count;
+        index_count = hdr->index_count;
+
+        for (uint32_t i = 0u; i < part_count; ++i) {
+            parts[i] = reinterpret_cast<const dt_vf_mesh::PartDesc*>(base + off)[i];
+        }
+        off += parts_sz;
+        for (uint32_t i = 0u; i < chunk_count; ++i) {
+            chunks[i] = reinterpret_cast<const dt_vf_mesh::ChunkDesc*>(base + off)[i];
+        }
+        off += chunks_sz;
+        vertices = reinterpret_cast<const dt_vf_mesh::Vertex32*>(base + off);
+        off += verts_sz;
+        indices = reinterpret_cast<const uint32_t*>(base + off);
+        raw_alloc = data;
+        raw_size = size;
+        loaded = true;
+        return true;
+    }
+};
+
+using LoadAssetFileFn = void* (*)(const char* rel_path, size_t* out_size, void* user_ctx);
+using FreeAssetFileFn = void (*)(void* ptr, void* user_ctx);
+
+struct VehicleFrameworkRenderer {
+    static constexpr uint32_t kMaxCachedMeshes = 8u;
+
+    SdlGpuApi gpu{};
+    Qh4mCpuMesh meshes[kMaxCachedMeshes]{};
+    uint32_t mesh_count = 0u;
+
+    void* device = nullptr;
+    uint32_t depth_format = 0u;
+    uint32_t renderer_tail_delta = 0u; // Set in dt_mod_init (0x48 on 27184849, 0x0 on 27140130)
+    void* pipe_opaque = nullptr;
+    void* pipe_transparent = nullptr;
+    bool init_failed = false;
+    uint64_t frames_drawn = 0u;
+    uint64_t vehicles_drawn = 0u;
+
+    LoadAssetFileFn load_file_fn = nullptr;
+    FreeAssetFileFn free_file_fn = nullptr;
+    void* file_ctx = nullptr;
+
+    // Pre-allocated .bss scratch (keeps stack frames tiny under -mno-stack-arg-probe!)
+    PartVS scratch_part_vs[dt_vf_mesh::kMaxParts]{};
+    TyreDefVS scratch_tyre_vs[dt_vf_mesh::kMaxParts]{};
+    uint8_t scratch_part_vis[dt_vf_mesh::kMaxParts]{};
+
+    void release_gpu_resources(void* dev) {
+        if (!dev || dev != device) return;
+        if (pipe_opaque && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque);
+        if (pipe_transparent && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_transparent);
+        pipe_opaque = nullptr;
+        pipe_transparent = nullptr;
+        for (uint32_t i = 0u; i < mesh_count; ++i) {
+            if (meshes[i].vb && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].vb);
+            if (meshes[i].ib && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].ib);
+            meshes[i].vb = nullptr;
+            meshes[i].ib = nullptr;
+            meshes[i].uploaded = false;
+        }
+        device = nullptr;
+        depth_format = 0u;
+        init_failed = false;
+    }
+
+    void release_cpu_meshes() {
+        for (uint32_t i = 0u; i < mesh_count; ++i) {
+            if (meshes[i].raw_alloc && free_file_fn) {
+                free_file_fn(meshes[i].raw_alloc, file_ctx);
+            }
+            meshes[i] = Qh4mCpuMesh{};
+        }
+        mesh_count = 0u;
+    }
+
+    Qh4mCpuMesh* get_or_load_mesh(const char* rel_path) {
+        if (!rel_path || !rel_path[0]) return nullptr;
+        const uint32_t h = dt_vf::fnv1a_str(rel_path);
+        for (uint32_t i = 0u; i < mesh_count; ++i) {
+            if (meshes[i].path_hash == h) {
+                return meshes[i].loaded ? &meshes[i] : nullptr;
+            }
+        }
+        if (mesh_count >= kMaxCachedMeshes || !load_file_fn) return nullptr;
+        auto& slot = meshes[mesh_count++];
+        slot = Qh4mCpuMesh{};
+        slot.path_hash = h;
+        slot.load_attempted = true;
+        size_t sz = 0u;
+        void* buf = load_file_fn(rel_path, &sz, file_ctx);
+        if (!buf) return nullptr;
+        if (!slot.parse_buffer(buf, sz, h)) {
+            if (free_file_fn) free_file_fn(buf, file_ctx);
+            return nullptr;
+        }
+        return &slot;
+    }
+
+    bool ensure_pipelines(void* dev, uint32_t cur_depth_fmt) {
+        if (!dev) return false;
+        if (init_failed && dev == device) return false;
+        if (device != dev || depth_format != cur_depth_fmt) {
+            if (device) release_gpu_resources(device);
+            device = dev;
+            depth_format = cur_depth_fmt;
+            init_failed = false;
+        }
+        if (pipe_opaque && pipe_transparent) return true;
+        if (!create_pipelines(dev, cur_depth_fmt)) {
+            init_failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    void draw_world_vehicles(void* renderer, void* cmd, const void* view_ptr,
+                             const dt_vf::VehicleFrameworkWorld& world,
+                             int32_t hover_vehicle_slot = -1) {
+        if (!renderer || !cmd || !view_ptr) return;
+
+        // Fast check: any active non-external QH4M vehicle?
+        bool any_drawable = false;
+        for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+            const auto& v = world.vehicles[vi];
+            if (!v.active || v.blueprint_idx >= world.blueprint_count) continue;
+            const auto& bp = world.blueprints[v.blueprint_idx];
+            if (!bp.is_external_plugin && bp.arrangement.mesh_asset.format == dt_vf::MeshPackFormat::Qh4mV2
+                && bp.arrangement.mesh_asset.asset_path[0] != '\0') {
+                any_drawable = true;
+                break;
+            }
+        }
+        if (!any_drawable) return;
+
+        const auto* r = static_cast<const uint8_t*>(renderer);
+        const size_t rd = renderer_tail_delta;
+        const auto* owner = *reinterpret_cast<const uint8_t* const*>(r + 0xb28 + rd);
+        if (!owner) return;
+        void* dev = *reinterpret_cast<void* const*>(owner + 0x00);
+        const uint32_t shader_fmt = *reinterpret_cast<const uint32_t*>(owner + 0x30);
+        if (!dev || (shader_fmt & kFormatDxil) == 0u) return;
+
+        void* depth_tex = *reinterpret_cast<void* const*>(r + 0xb30 + rd);
+        void* scene_tex = *reinterpret_cast<void* const*>(r + 0xb38 + rd);
+        void* nrm_tex   = *reinterpret_cast<void* const*>(r + 0xb40 + rd);
+        const uint32_t width  = *reinterpret_cast<const uint32_t*>(r + 0x140);
+        const uint32_t height = *reinterpret_cast<const uint32_t*>(r + 0x144);
+        uint32_t cur_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb0 + rd);
+        if (cur_depth_fmt == 0u) cur_depth_fmt = kTexD32F;
+        if (!depth_tex || !scene_tex || !nrm_tex || width == 0u || height == 0u) return;
+
+        if (!ensure_pipelines(dev, cur_depth_fmt)) return;
+
+        // Read Dirt Town live View_0 camera & lighting parameters
+        const auto* vp_raw = static_cast<const uint8_t*>(view_ptr);
+        float view_proj[16]{};
+        float view_mat[16]{};
+        for (int i = 0; i < 16; ++i) {
+            view_proj[i] = reinterpret_cast<const float*>(vp_raw + 0x000)[i];
+            view_mat[i]  = reinterpret_cast<const float*>(vp_raw + 0x0c0)[i];
+        }
+        const float* cam_world = reinterpret_cast<const float*>(vp_raw + 0x100);
+        const float* sun_dir   = reinterpret_cast<const float*>(vp_raw + 0x120);
+        const float* band_0    = reinterpret_cast<const float*>(vp_raw + 0x130);
+        const float* ground_0  = reinterpret_cast<const float*>(vp_raw + 0x140);
+        const float* sky_low   = reinterpret_cast<const float*>(vp_raw + 0x150);
+        const float* sky_high  = reinterpret_cast<const float*>(vp_raw + 0x160);
+        const float* sun_col   = reinterpret_cast<const float*>(vp_raw + 0x170);
+        const float* air_0     = reinterpret_cast<const float*>(vp_raw + 0x210);
+        const float* amb_sky   = reinterpret_cast<const float*>(vp_raw + 0x220);
+        const float* amb_gnd   = reinterpret_cast<const float*>(vp_raw + 0x230);
+        const float* mach_0    = reinterpret_cast<const float*>(vp_raw + 0x280);
+        const float* warm_0    = reinterpret_cast<const float*>(vp_raw + 0x290);
+        const float night      = dt_vf::clampf(*reinterpret_cast<const float*>(vp_raw + 0x52c), 0.0f, 1.0f);
+
+        LightPS base_light{};
+        dt_vf::Vec3 ldir{sun_dir[0], sun_dir[1], sun_dir[2]};
+        ldir = (dt_vf::length(ldir) < 0.05f) ? dt_vf::normalize_or({0.45f, 0.82f, 0.35f}) : dt_vf::normalize_or(ldir);
+        base_light.sun_dir_int[0] = ldir.x;
+        base_light.sun_dir_int[1] = ldir.y;
+        base_light.sun_dir_int[2] = ldir.z;
+        base_light.sun_dir_int[3] = dt_vf::clampf(sun_dir[3], 0.12f, 3.0f);
+        for (int i = 0; i < 4; ++i) {
+            base_light.band_param[i] = band_0[i];
+            base_light.amb_sky[i]    = amb_sky[i];
+        }
+        base_light.sun_color[0] = sun_col[0]; base_light.sun_color[1] = sun_col[1];
+        base_light.sun_color[2] = sun_col[2]; base_light.sun_color[3] = night;
+        base_light.amb_ground[0] = amb_gnd[0]; base_light.amb_ground[1] = amb_gnd[1];
+        base_light.amb_ground[2] = amb_gnd[2]; base_light.amb_ground[3] = dt_vf::clampf(ground_0[0], 0.0f, 0.02f);
+        base_light.sky_horizon[0] = sky_low[0]; base_light.sky_horizon[1] = sky_low[1];
+        base_light.sky_horizon[2] = sky_low[2]; base_light.sky_horizon[3] = 0.0f;
+        base_light.sky_zenith[0] = sky_high[0]; base_light.sky_zenith[1] = sky_high[1];
+        base_light.sky_zenith[2] = sky_high[2]; base_light.sky_zenith[3] = 0.0f;
+        base_light.mach_param[0] = mach_0[0]; base_light.mach_param[1] = mach_0[1];
+        base_light.mach_param[2] = 0.0f; base_light.mach_param[3] = 1.0f;
+        base_light.warm_tint[0] = warm_0[0]; base_light.warm_tint[1] = warm_0[1];
+        base_light.warm_tint[2] = warm_0[2]; base_light.warm_tint[3] = 1.0f;
+        base_light.air_tint[0] = air_0[0]; base_light.air_tint[1] = air_0[1];
+        base_light.air_tint[2] = air_0[2]; base_light.air_tint[3] = 0.50f;
+
+        // Pre-upload any needed meshes BEFORE beginning render passes (D3D12 copy pass must be outside render pass!)
+        Qh4mCpuMesh* veh_meshes[dt_vf::kMaxActiveVehicles]{};
+        bool veh_culled[dt_vf::kMaxActiveVehicles]{};
+        uint32_t visible_count = 0u;
+        for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+            veh_culled[vi] = true;
+            const auto& v = world.vehicles[vi];
+            if (!v.active || v.blueprint_idx >= world.blueprint_count) continue;
+            const auto& bp = world.blueprints[v.blueprint_idx];
+            if (bp.is_external_plugin || bp.arrangement.mesh_asset.format != dt_vf::MeshPackFormat::Qh4mV2) continue;
+
+            // Distance (650m) & reversed-Z frustum sphere culling
+            const dt_vf::Vec3 v_rel{
+                static_cast<float>(v.pos.x - static_cast<double>(cam_world[0])),
+                static_cast<float>(v.pos.y - static_cast<double>(cam_world[1])),
+                static_cast<float>(v.pos.z - static_cast<double>(cam_world[2])),
+            };
+            const float dist_sq = dt_vf::dot(v_rel, v_rel);
+            if (dist_sq > 650.0f * 650.0f) continue;
+            const bool occupied_local = (v.auth.find_player_seat(world.local_player_slot) >= 0);
+            if (!occupied_local && dist_sq > 12.0f * 12.0f) {
+                const dt_vf::Vec3 c = v_rel + dt_vf::Vec3{0.0f, 1.1f, 0.0f};
+                const float r_cull = dt_vf::maxf(bp.collision.bounding_radius_m + 1.8f, 4.5f);
+                const float r_sq = r_cull * r_cull;
+                const float* m = view_proj;
+                const float planes[6][4] = {
+                    {m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]},
+                    {m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]},
+                    {m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]},
+                    {m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]},
+                    {m[2],        m[6],        m[10],         m[14]},
+                    {m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]},
+                };
+                bool outside = false;
+                for (int p = 0; p < 6; ++p) {
+                    const float len_sq = planes[p][0] * planes[p][0] + planes[p][1] * planes[p][1] + planes[p][2] * planes[p][2];
+                    if (len_sq < 1e-12f) continue;
+                    const float sd = planes[p][0] * c.x + planes[p][1] * c.y + planes[p][2] * c.z + planes[p][3];
+                    if (sd < 0.0f && (sd * sd) > r_sq * len_sq) { outside = true; break; }
+                }
+                if (outside) continue;
+            }
+
+            Qh4mCpuMesh* mesh = get_or_load_mesh(bp.arrangement.mesh_asset.asset_path);
+            if (!mesh) continue;
+            if (!mesh->uploaded && !upload_mesh(dev, cmd, *mesh)) continue;
+            veh_meshes[vi] = mesh;
+            veh_culled[vi] = false;
+            ++visible_count;
+        }
+        if (visible_count == 0u) return;
+
+        const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        const Rect scissor{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+
+        for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+            if (veh_culled[vi] || !veh_meshes[vi]) continue;
+            const auto& v = world.vehicles[vi];
+            const auto& bp = world.blueprints[v.blueprint_idx];
+            const auto& mesh = *veh_meshes[vi];
+            const dt_vf::Mat3 veh_basis = dt_vf::quat_to_mat3(v.rot);
+            const dt_vf::Vec3 veh_rel{
+                static_cast<float>(v.pos.x - static_cast<double>(cam_world[0])),
+                static_cast<float>(v.pos.y - static_cast<double>(cam_world[1])),
+                static_cast<float>(v.pos.z - static_cast<double>(cam_world[2])),
+            };
+
+            // Precompute per-part camera-relative Model/MVP & TyreDefVS from ArrangementPose
+            uint32_t wheel_ordinal = 0u;
+            for (uint32_t p = 0u; p < mesh.part_count; ++p) {
+                const bool in_arr = (p < bp.arrangement.part_count);
+                scratch_part_vis[p] = in_arr ? v.pose.visible[p] : 1u;
+                scratch_tyre_vs[p] = TyreDefVS{};
+
+                dt_vf::Mat3 wr{};
+                dt_vf::Vec3 wp{};
+                dt_vf::Vec3 ws{1.0f, 1.0f, 1.0f};
+
+                // Detect ground_shadow part (has a BUCKET_SHADOW chunk) -> conform flat onto live terrain
+                bool is_shadow_part = false;
+                for (uint32_t ci = 0u; ci < mesh.chunk_count; ++ci) {
+                    if (mesh.chunks[ci].part_id == p && mesh.chunks[ci].bucket == dt_vf_mesh::BUCKET_SHADOW) {
+                        is_shadow_part = true;
+                        break;
+                    }
+                }
+
+                if (is_shadow_part) {
+                    const float agl = dt_vf::maxf(0.0f, static_cast<float>(v.pos.y) - v.last_ground_y);
+                    const float sh_scale = 1.0f + dt_vf::clampf(agl * 0.06f, 0.0f, 0.55f);
+                    wr = dt_vf::quat_to_mat3(dt_vf::quat_from_axis_angle({0.0f, 1.0f, 0.0f}, v.yaw));
+                    ws = {sh_scale, 1.0f, sh_scale};
+                    wp = {
+                        static_cast<float>(v.pos.x - static_cast<double>(cam_world[0])),
+                        static_cast<float>(static_cast<double>(v.last_ground_y) + 0.025 - static_cast<double>(cam_world[1])),
+                        static_cast<float>(v.pos.z - static_cast<double>(cam_world[2])),
+                    };
+                } else if (in_arr) {
+                    const auto& ms = v.pose.model_space[p];
+                    const dt_vf::Mat3 part_r = dt_vf::quat_to_mat3(ms.rot);
+                    // World rotation = veh_basis * part_r (row-major product)
+                    for (int row = 0; row < 3; ++row) {
+                        for (int col = 0; col < 3; ++col) {
+                            wr.m[row * 3 + col] =
+                                veh_basis.m[row * 3 + 0] * part_r.m[0 * 3 + col] +
+                                veh_basis.m[row * 3 + 1] * part_r.m[1 * 3 + col] +
+                                veh_basis.m[row * 3 + 2] * part_r.m[2 * 3 + col];
+                        }
+                    }
+                    ws = ms.scale;
+                    wp = veh_rel + veh_basis.mul(ms.pos);
+
+                    // Compute Dirt Town TyreU_0 deflation uniform for rubber wheel parts!
+                    if (bp.arrangement.parts[p].role == dt_vf::PartRole::Wheel) {
+                        const uint32_t widx = (wheel_ordinal < 4u) ? wheel_ordinal : 3u;
+                        ++wheel_ordinal;
+                        if (v.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
+                            scratch_tyre_vs[p] = compute_wheel_tyre_uniform(
+                                wr,
+                                v.undercarriage.wheel_radius_m,
+                                v.undercarriage.wheel_width_m,
+                                v.undercarriage.tyre_pressure_bar,
+                                v.last_wheel_comp[widx],
+                                v.was_grounded != 0u
+                            );
+                        }
+                    }
+                } else {
+                    wr = veh_basis;
+                    wp = veh_rel + veh_basis.mul({mesh.parts[p].origin[0], mesh.parts[p].origin[1], mesh.parts[p].origin[2]});
+                }
+
+                float model_m[16]{};
+                float mvp_m[16]{};
+                build_col_major_model(wr, ws, wp, model_m);
+                mul_col_major_mat4(view_proj, model_m, mvp_m);
+                for (int k = 0; k < 16; ++k) {
+                    scratch_part_vs[p].mvp[k] = mvp_m[k];
+                    scratch_part_vs[p].model[k] = model_m[k];
+                    scratch_part_vs[p].view_rot[k] = view_mat[k];
+                }
+            }
+
+            LightPS veh_light = base_light;
+            veh_light.warm_tint[3] = (static_cast<int32_t>(vi) == hover_vehicle_slot) ? 1.5f : 1.0f;
+            const bool occupied_local = (v.auth.find_player_seat(world.local_player_slot) >= 0);
+            veh_light.air_tint[3] = (occupied_local && v.cab_camera) ? 1.0f : 0.45f;
+            const dt_vf::Vec3 dome_rel = veh_rel + veh_basis.mul({0.0f, 1.65f, 0.0f});
+            veh_light.dome_light_pos[0] = dome_rel.x;
+            veh_light.dome_light_pos[1] = dome_rel.y;
+            veh_light.dome_light_pos[2] = dome_rel.z;
+            veh_light.dome_light_pos[3] = (occupied_local && v.cab_camera) ? 0.85f : (night * 0.45f);
+
+            const BufferBinding vb_bind{mesh.vb, 0u};
+            const BufferBinding ib_bind{mesh.ib, 0u};
+
+            // 1) OPAQUE + EMISSIVE LAMP PASS (dual MRT: scene + normal_depth, reversed-Z depth test+write)
+            {
+                ColorTarget targets[2]{};
+                targets[0].texture = scene_tex; targets[0].load = kLoadOpLoad; targets[0].store = kStoreOpStore;
+                targets[1].texture = nrm_tex;   targets[1].load = kLoadOpLoad; targets[1].store = kStoreOpStore;
+                DepthTarget dt{};
+                dt.texture = depth_tex; dt.load = kLoadOpLoad; dt.store = kStoreOpStore;
+                dt.stencil_load = kLoadOpDontCare; dt.stencil_store = kLoadOpDontCare;
+
+                void* pass = gpu.begin_render(cmd, targets, 2u, &dt);
+                if (pass) {
+                    gpu.bind_pipeline(pass, pipe_opaque);
+                    gpu.set_viewport(pass, &vp);
+                    gpu.set_scissor(pass, &scissor);
+                    gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+                    gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+
+                    for (uint32_t ci = 0u; ci < mesh.chunk_count; ++ci) {
+                        const auto& ch = mesh.chunks[ci];
+                        if (ch.bucket != dt_vf_mesh::BUCKET_OPAQUE && ch.bucket != dt_vf_mesh::BUCKET_LAMP) continue;
+                        if (ch.part_id >= mesh.part_count || ch.index_count == 0u || !scratch_part_vis[ch.part_id]) continue;
+
+                        LightPS lp = veh_light;
+                        if (ch.bucket == dt_vf_mesh::BUCKET_LAMP) {
+                            const bool is_beacon = (ch.part_id < bp.arrangement.part_count)
+                                && ((bp.arrangement.parts[ch.part_id].material_flags & dt_vf::kMatFlagEmissiveBeacon) != 0u);
+                            if (is_beacon) {
+                                const float pulse = 0.5f + 0.5f * dt_vf::sinf_fast(static_cast<float>(world.sim_tick) * 0.24f);
+                                lp.mach_param[2] = (v.light_mode >= 2u) ? (0.4f + 2.4f * pulse * pulse) : 0.0f;
+                            } else {
+                                lp.mach_param[2] = (v.light_mode >= 1u) ? dt_vf::lerpf(1.35f, 2.65f, night) : 0.0f;
+                            }
+                        } else {
+                            const uint8_t pa = (ch.part_id < bp.arrangement.part_count)
+                                ? bp.arrangement.parts[ch.part_id].paint_area
+                                : dt_vf_mesh::part_flags_paint_area(mesh.parts[ch.part_id].flags);
+                            if (is_paint_modified(bp.paint, v.paint, pa)) {
+                                const auto& c = v.paint.colors[pa];
+                                const auto& d = bp.paint.areas[pa].default_rgb;
+                                lp.paint_target[0] = c.r; lp.paint_target[1] = c.g; lp.paint_target[2] = c.b; lp.paint_target[3] = 1.0f;
+                                lp.paint_default[0] = d.r; lp.paint_default[1] = d.g; lp.paint_default[2] = d.b;
+                                const bool is_wheel = (ch.part_id < bp.arrangement.part_count)
+                                    && (bp.arrangement.parts[ch.part_id].role == dt_vf::PartRole::Wheel);
+                                lp.paint_default[3] = is_wheel ? 1.0f : 0.0f;
+                            }
+                        }
+                        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+                        gpu.push_vs_uniform(cmd, 1u, &scratch_tyre_vs[ch.part_id], sizeof(TyreDefVS));
+                        gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                        gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+                    }
+                    gpu.end_render(pass);
+                }
+            }
+
+            // 2) TRANSPARENT PASS (cab glass + terrain-conforming ground contact shadow)
+            {
+                ColorTarget target{};
+                target.texture = scene_tex; target.load = kLoadOpLoad; target.store = kStoreOpStore;
+                DepthTarget dt{};
+                dt.texture = depth_tex; dt.load = kLoadOpLoad; dt.store = kStoreOpStore;
+                dt.stencil_load = kLoadOpDontCare; dt.stencil_store = kLoadOpDontCare;
+
+                void* pass = gpu.begin_render(cmd, &target, 1u, &dt);
+                if (pass) {
+                    gpu.bind_pipeline(pass, pipe_transparent);
+                    gpu.set_viewport(pass, &vp);
+                    gpu.set_scissor(pass, &scissor);
+                    gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+                    gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+
+                    const float agl = dt_vf::maxf(0.0f, static_cast<float>(v.pos.y) - v.last_ground_y);
+                    for (uint32_t ci = 0u; ci < mesh.chunk_count; ++ci) {
+                        const auto& ch = mesh.chunks[ci];
+                        if (ch.bucket != dt_vf_mesh::BUCKET_GLASS && ch.bucket != dt_vf_mesh::BUCKET_SHADOW) continue;
+                        if (ch.part_id >= mesh.part_count || ch.index_count == 0u || !scratch_part_vis[ch.part_id]) continue;
+
+                        LightPS lp = veh_light;
+                        if (ch.bucket == dt_vf_mesh::BUCKET_GLASS) {
+                            lp.sky_horizon[3] = 0.0f;
+                            lp.mach_param[3] = (occupied_local && v.cab_camera) ? 0.16f : 0.94f;
+                        } else {
+                            const float sh_fade = 1.0f - dt_vf::clampf((agl - 0.5f) / 6.0f, 0.0f, 1.0f);
+                            if (sh_fade < 0.02f) continue;
+                            lp.sky_horizon[3] = 3.0f;
+                            lp.mach_param[3] = sh_fade * dt_vf::lerpf(0.95f, 0.35f, night);
+                        }
+                        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+                        gpu.push_vs_uniform(cmd, 1u, &scratch_tyre_vs[ch.part_id], sizeof(TyreDefVS));
+                        gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                        gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+                    }
+                    gpu.end_render(pass);
+                }
+            }
+            ++vehicles_drawn;
+        }
+        ++frames_drawn;
+    }
+
+private:
+    bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {
+#ifdef VF_NO_EMBEDDED_SHADERS
+        (void)dev;
+        (void)cur_depth_fmt;
+        return false;
+#else
+        if (!gpu.create_shader || !gpu.create_pipeline || !gpu.release_shader) return false;
+        const ShaderInfo vs_info{
+            vf_shaders::vs_main_dxil_len, vf_shaders::vs_main_dxil, "vs_main",
+            kFormatDxil, 0u, 0u, 0u, 0u, 2u, 0u // 2 VS uniform buffers: PartVS (b0) + TyreDefVS (b1)
+        };
+        const ShaderInfo ps_opq_info{
+            vf_shaders::ps_opaque_dxil_len, vf_shaders::ps_opaque_dxil, "ps_opaque",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+        const ShaderInfo ps_trn_info{
+            vf_shaders::ps_transparent_dxil_len, vf_shaders::ps_transparent_dxil, "ps_transparent",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+
+        void* vs = gpu.create_shader(dev, &vs_info);
+        void* ps_opq = vs ? gpu.create_shader(dev, &ps_opq_info) : nullptr;
+        void* ps_trn = ps_opq ? gpu.create_shader(dev, &ps_trn_info) : nullptr;
+        if (!vs || !ps_opq || !ps_trn) {
+            if (ps_trn) gpu.release_shader(dev, ps_trn);
+            if (ps_opq) gpu.release_shader(dev, ps_opq);
+            if (vs) gpu.release_shader(dev, vs);
+            return false;
+        }
+
+        const VertexBufferLayout vlayout{0u, sizeof(dt_vf_mesh::Vertex32), 0u, 0u};
+        const VertexAttribute vattrs[4]{
+            {0u, 0u, kVfFloat3, 0u},
+            {1u, 0u, kVfFloat3, 12u},
+            {2u, 0u, kVfUbyte4Norm, 24u},
+            {3u, 0u, kVfUbyte4Norm, 28u},
+        };
+
+        // Opaque dual-MRT pipeline (scene + normal_depth, reversed-Z depth test + write)
+        {
+            ColorBlend opq_blend{};
+            opq_blend.write_mask = 0xFu;
+            opq_blend.blend = false;
+            opq_blend.use_mask = true;
+            const ColorFormat colors[2]{
+                {kTexRgba16F, opq_blend},
+                {kTexRgba16F, opq_blend},
+            };
+            GraphicsPipelineInfo info{};
+            info.vertex_shader = vs;
+            info.pixel_shader = ps_opq;
+            info.input = {&vlayout, 1u, vattrs, 4u};
+            info.topology = 0u;
+            info.raster.cull = 0u;
+            info.depth.compare = kCompareGeq;
+            info.depth.test = true;
+            info.depth.write = true;
+            info.targets = {colors, 2u, cur_depth_fmt, true};
+            pipe_opaque = gpu.create_pipeline(dev, &info);
+        }
+
+        // Transparent alpha-blended pipeline (scene only, reversed-Z depth test, no depth write)
+        {
+            ColorBlend blend{};
+            blend.src_rgb = kBlendSrcAlpha;
+            blend.dst_rgb = kBlendOneMinusSrcAlpha;
+            blend.rgb = kBlendOpAdd;
+            blend.src_alpha = kBlendOne;
+            blend.dst_alpha = kBlendOneMinusSrcAlpha;
+            blend.alpha = kBlendOpAdd;
+            blend.write_mask = 0xFu;
+            blend.blend = true;
+            blend.use_mask = true;
+
+            const ColorFormat colors[1]{{kTexRgba16F, blend}};
+            GraphicsPipelineInfo info{};
+            info.vertex_shader = vs;
+            info.pixel_shader = ps_trn;
+            info.input = {&vlayout, 1u, vattrs, 4u};
+            info.topology = 0u;
+            info.raster.cull = 0u;
+            info.depth.compare = kCompareGeq;
+            info.depth.test = true;
+            info.depth.write = false;
+            info.targets = {colors, 1u, cur_depth_fmt, true};
+            pipe_transparent = gpu.create_pipeline(dev, &info);
+        }
+
+        gpu.release_shader(dev, ps_trn);
+        gpu.release_shader(dev, ps_opq);
+        gpu.release_shader(dev, vs);
+        return (pipe_opaque != nullptr) && (pipe_transparent != nullptr);
+#endif
+    }
+
+    bool upload_mesh(void* dev, void* cmd, Qh4mCpuMesh& mesh) {
+        if (!gpu.create_buffer || !gpu.create_xfer || !gpu.map_xfer || !gpu.unmap_xfer
+            || !gpu.begin_copy || !gpu.upload_buf || !gpu.end_copy || !gpu.release_xfer) {
+            return false;
+        }
+        const uint32_t vb_bytes = mesh.vertex_count * sizeof(dt_vf_mesh::Vertex32);
+        const uint32_t ib_bytes = mesh.index_count * sizeof(uint32_t);
+        if (vb_bytes == 0u || ib_bytes == 0u) return false;
+
+        const BufferCreateInfo vb_ci{kBufUsageVertex, vb_bytes, 0u};
+        const BufferCreateInfo ib_ci{kBufUsageIndex, ib_bytes, 0u};
+        mesh.vb = gpu.create_buffer(dev, &vb_ci);
+        mesh.ib = gpu.create_buffer(dev, &ib_ci);
+        if (!mesh.vb || !mesh.ib) {
+            if (mesh.vb && gpu.release_buffer) gpu.release_buffer(dev, mesh.vb);
+            if (mesh.ib && gpu.release_buffer) gpu.release_buffer(dev, mesh.ib);
+            mesh.vb = nullptr;
+            mesh.ib = nullptr;
+            return false;
+        }
+
+        const uint32_t total = vb_bytes + ib_bytes;
+        const TransferBufferCreateInfo xfer_ci{kXferUpload, total, 0u};
+        void* xfer = gpu.create_xfer(dev, &xfer_ci);
+        if (!xfer) return false;
+
+        void* mapped = gpu.map_xfer(dev, xfer, false);
+        if (!mapped) {
+            gpu.release_xfer(dev, xfer);
+            return false;
+        }
+        auto copy_fast = [](uint8_t* dst, const uint8_t* src, uint32_t n) {
+            uint32_t i = 0u;
+            for (; i + 8u <= n; i += 8u) {
+                uint64_t w;
+                __builtin_memcpy(&w, src + i, sizeof(w));
+                __builtin_memcpy(dst + i, &w, sizeof(w));
+            }
+            for (; i < n; ++i) dst[i] = src[i];
+        };
+        auto* dst = static_cast<uint8_t*>(mapped);
+        copy_fast(dst, reinterpret_cast<const uint8_t*>(mesh.vertices), vb_bytes);
+        copy_fast(dst + vb_bytes, reinterpret_cast<const uint8_t*>(mesh.indices), ib_bytes);
+        gpu.unmap_xfer(dev, xfer);
+
+        void* cpass = gpu.begin_copy(cmd);
+        if (!cpass) {
+            gpu.release_xfer(dev, xfer);
+            return false;
+        }
+        const TransferBufferLocation vloc{xfer, 0u};
+        const BufferRegion vreg{mesh.vb, 0u, vb_bytes};
+        gpu.upload_buf(cpass, &vloc, &vreg, false);
+        const TransferBufferLocation iloc{xfer, vb_bytes};
+        const BufferRegion ireg{mesh.ib, 0u, ib_bytes};
+        gpu.upload_buf(cpass, &iloc, &ireg, false);
+        gpu.end_copy(cpass);
+        gpu.release_xfer(dev, xfer);
+        mesh.uploaded = true;
+        return true;
+    }
+};
+
+} // namespace dt_vf_gpu

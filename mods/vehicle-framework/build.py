@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Reproducible freestanding Win64 DLL builder for Dirt Town Vehicle Framework (vehicle_framework.dll)."""
+"""Reproducible freestanding Win64 DLL builder for Dirt Town Vehicle Framework (vehicle_framework.dll).
+
+Compiles clean-room freestanding Win64 C++20 sources and embeds the three DXIL 6.2
+shaders compiled from src/vf_vehicle.hlsl (vs_main with TyreU_0 tyre deflation,
+ps_opaque with Dirt Town 3-band lighting + 8-zone PaintState, ps_transparent with
+glass Fresnel + ground shadow) into vehicle_framework.dll.
+"""
 
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -12,7 +21,95 @@ MOD_DIR = Path(__file__).resolve().parent
 SRC_DIR = MOD_DIR / "src"
 
 
-def build_plugin_dll(output_dll: Path) -> Path:
+def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
+    if len(shader) < 32 or shader[:4] != b"DXBC":
+        raise ValueError("Expected a DXIL container")
+    size, count = struct.unpack_from("<2I", shader, 24)
+    if size != len(shader) or 32 + 4 * count > size:
+        raise ValueError("Invalid DXIL directory")
+    parts: dict[bytes, bytes] = {}
+    for (offset,) in struct.iter_unpack("<I", shader[32:32 + 4 * count]):
+        if not 32 + 4 * count <= offset <= size - 8:
+            raise ValueError("Invalid DXIL part location")
+        name, length = struct.unpack_from("<4sI", shader, offset)
+        if name in parts or offset + 8 + length > size:
+            raise ValueError("Invalid DXIL part bounds")
+        parts[name] = shader[offset + 8:offset + 8 + length]
+    return parts
+
+
+def _make_stub_dxil(stage: int) -> bytes:
+    """Minimal syntactically valid DXBC/DXIL 6.2 container for DXC-less freestanding CI checks."""
+    part = b"DXIL" + struct.pack("<I", 4) + bytes((0x62, 0, stage, 0))
+    total_size = 32 + 4 + len(part)
+    header = b"DXBC" + (b"\x00" * 16) + struct.pack("<III", 1, total_size, 1) + struct.pack("<I", 36)
+    return header + part
+
+
+def _find_dxc(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit.expanduser().resolve()
+    for env_key in ("DXC", "DIRTTOWN_DXC"):
+        val = os.environ.get(env_key, "").strip()
+        if val and Path(val).is_file():
+            return Path(val).expanduser().resolve()
+    which = shutil.which("dxc")
+    if which:
+        return Path(which).resolve()
+    return None
+
+
+def compile_vf_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dict[str, Path]:
+    """Compile the three clean-room Vehicle Framework HLSL shaders to DXIL 6.2 using DXC."""
+    jobs = (
+        ("vs_main", "vs_6_2", "vs_main", "vf_vehicle.hlsl", "vf_vs.dxil"),
+        ("ps_opaque", "ps_6_2", "ps_opaque", "vf_vehicle.hlsl", "vf_ps_opaque.dxil"),
+        ("ps_transparent", "ps_6_2", "ps_transparent", "vf_vehicle.hlsl", "vf_ps_transparent.dxil"),
+    )
+    env = os.environ.copy()
+    dxc_lib = dxc.parent.parent / "lib"
+    if dxc_lib.is_dir():
+        env["LD_LIBRARY_PATH"] = f"{dxc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+    outputs: dict[str, Path] = {}
+    for key, target, entry, source, dest_name in jobs:
+        dest = out_dir / dest_name
+        subprocess.run(
+            [str(dxc), "-T", target, "-E", entry, "-O3", "-WX", "-Fo", str(dest), str(src_dir / source)],
+            env=env,
+            check=True,
+        )
+        outputs[key] = dest
+    return outputs
+
+
+def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
+    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
+    specs = (
+        (shaders["vs_main"], "vs_main_dxil", 1),
+        (shaders["ps_opaque"], "ps_opaque_dxil", 0),
+        (shaders["ps_transparent"], "ps_transparent_dxil", 0),
+    )
+    lines = [
+        "#pragma once",
+        "#include <stdint.h>",
+        "namespace vf_shaders {",
+    ]
+    for path, sym, stage in specs:
+        blob = path.read_bytes()
+        if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path}")
+        lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
+        lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
+        for off in range(0, len(blob), 16):
+            chunk = ", ".join(f"0x{b:02x}" for b in blob[off:off + 16])
+            lines.append(f"    {chunk},")
+        lines.append("};")
+    lines.append("} // namespace vf_shaders")
+    out_header.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
     sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
@@ -22,6 +119,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
         k32_lib = work / "kernel32.lib"
         obj = work / "plugin_main.obj"
 
+        emit_embedded_shaders_header(shaders, work / "vf_shaders.h")
         subprocess.run(
             ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
             check=True,
@@ -30,7 +128,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
-                f"-I{sdk_dir}", f"-I{SRC_DIR}",
+                f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
@@ -49,11 +147,31 @@ def build_plugin_dll(output_dll: Path) -> Path:
     return output_dll
 
 
+def build_plugin_dll(output_dll: Path, dxc: Path | None = None) -> Path:
+    """Convenience entry point: compiles real DXIL 6.2 shaders when DXC is available, else stub DXIL."""
+    resolved_dxc = _find_dxc(dxc)
+    with tempfile.TemporaryDirectory(prefix="dt-vf-shaders-") as td:
+        sdir = Path(td)
+        if resolved_dxc is not None:
+            shaders = compile_vf_shaders(resolved_dxc, sdir)
+        else:
+            shaders = {
+                "vs_main": sdir / "vf_vs.dxil",
+                "ps_opaque": sdir / "vf_ps_opaque.dxil",
+                "ps_transparent": sdir / "vf_ps_transparent.dxil",
+            }
+            shaders["vs_main"].write_bytes(_make_stub_dxil(1))
+            shaders["ps_opaque"].write_bytes(_make_stub_dxil(0))
+            shaders["ps_transparent"].write_bytes(_make_stub_dxil(0))
+        return build_vehicle_framework_dll(output_dll, shaders)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dxc", type=Path, default=None, help="Path to DXC v1.10.2611 binary")
     parser.add_argument("--out", type=Path, default=MOD_DIR / "vehicle_framework.dll")
     args = parser.parse_args()
-    out = build_plugin_dll(args.out)
+    out = build_plugin_dll(args.out, args.dxc)
     print(f"Built {out} ({out.stat().st_size} bytes)")
     return 0
 
