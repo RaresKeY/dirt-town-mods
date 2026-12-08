@@ -27,7 +27,7 @@ from core import load_mod_manifest, read_checksums  # noqa: E402
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -396,6 +396,36 @@ def build_plugin_zip(
     return dest
 
 
+def verify_shader_pack_multi_build_coverage(
+    manifest: dict,
+    entry_names: list[str] | tuple[str, ...] | set[str],
+    *,
+    allow_single_build_dev: bool = False,
+) -> None:
+    """Fail closed when a multi-build shader pack omits legacy .dxilpatch coverage."""
+    if allow_single_build_dev:
+        return
+    sp = manifest.get("shader_pack")
+    if not isinstance(sp, dict):
+        return
+    primary_build = str(manifest.get("steam_build_id", BUILD_ID))
+    supported = [str(b) for b in (manifest.get("supported_steam_builds") or [primary_build])]
+    legacy_builds = [b for b in supported if b != primary_build]
+    if not legacy_builds:
+        return
+    patches_dir = str(sp.get("patches_dir") or "patches").strip("/")
+    names = list(entry_names)
+    for legacy_bid in legacy_builds:
+        suffix = f".{legacy_bid}.dxilpatch"
+        prefix = f"{patches_dir}/"
+        if not any(n.startswith(prefix) and n.endswith(suffix) for n in names):
+            raise ValueError(
+                f"Shader pack {manifest.get('id')!r} declares supported_steam_builds={supported}, "
+                f"but no {suffix} deltas were packaged under {prefix} "
+                f"(pass --legacy-materials {legacy_bid} ... or --allow-single-build-dev for dev previews)"
+            )
+
+
 def build_shader_pack_zip(
     spec: ShaderPackReleaseSpec,
     stock_shaders_dir: Path,
@@ -403,6 +433,8 @@ def build_shader_pack_zip(
     out_dir: Path,
     work_dir: Path,
     legacy_builds: list[tuple[str, Path, Path]] | None = None,
+    *,
+    allow_single_build_dev: bool = False,
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
     manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
@@ -487,6 +519,12 @@ def build_shader_pack_zip(
                     entries[f"patches_procedural/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
                     legacy_added += 1
 
+    verify_shader_pack_multi_build_coverage(
+        manifest,
+        list(entries.keys()),
+        allow_single_build_dev=allow_single_build_dev,
+    )
+
     file_entries: dict[str, tuple[Path, int]] = {}
     if atlas_path is not None:
         file_entries["materials.dtmat"] = (atlas_path, 0o644)
@@ -499,8 +537,14 @@ def build_shader_pack_zip(
     return dest
 
 
-def copy_verified_prebuilt_shader_pack(spec: ShaderPackReleaseSpec, prebuilt_dir: Path, out_dir: Path) -> Path:
-    """Verify SHA256SUMS and manifest of a prebuilt shader-pack ZIP and copy it into out_dir."""
+def copy_verified_prebuilt_shader_pack(
+    spec: ShaderPackReleaseSpec,
+    prebuilt_dir: Path,
+    out_dir: Path,
+    *,
+    allow_single_build_dev: bool = False,
+) -> Path:
+    """Verify SHA256SUMS, manifest, and multi-build .dxilpatch coverage of a prebuilt shader-pack ZIP and copy it."""
     manifest = json.loads((ROOT / "mods" / spec.slug / "mod.json").read_text(encoding="utf-8"))
     expected_name = f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     src_zip = prebuilt_dir / expected_name
@@ -512,6 +556,11 @@ def copy_verified_prebuilt_shader_pack(spec: ShaderPackReleaseSpec, prebuilt_dir
         pkg_manifest = json.loads(zf.read("mod.json").decode("utf-8"))
         if pkg_manifest.get("id") != spec.slug or pkg_manifest.get("version") != manifest["version"]:
             raise ValueError(f"Prebuilt shader-pack ZIP manifest mismatch in {src_zip}")
+        verify_shader_pack_multi_build_coverage(
+            pkg_manifest,
+            zf.namelist(),
+            allow_single_build_dev=allow_single_build_dev,
+        )
         sums: dict[str, str] = {}
         for line in zf.read("SHA256SUMS").decode("utf-8").splitlines():
             if not line.strip():
@@ -670,6 +719,10 @@ def main() -> int:
         "--legacy-materials", nargs=3, action="append", metavar=("BUILD_ID", "STOCK_SHADERS", "MATERIALS_BUILD"),
         help="Optional legacy build stock shaders + materials build for backwards-compatible .dxilpatch deltas",
     )
+    parser.add_argument(
+        "--allow-single-build-dev", action="store_true",
+        help="Allow packaging a multi-build shader pack without legacy .dxilpatch coverage (dev previews only)",
+    )
     parser.add_argument("--source-revision", help="Optional git commit hash linked in Runtime Only README.md")
     parser.add_argument("--release-version", default=VERSION, help=f"Release version label (default {VERSION})")
     parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
@@ -745,7 +798,12 @@ def main() -> int:
         for sp_spec in selected_packs:
             if args.prebuilt_shader_packs:
                 built_mod_zips.append(
-                    copy_verified_prebuilt_shader_pack(sp_spec, args.prebuilt_shader_packs.expanduser().resolve(), out_dir)
+                    copy_verified_prebuilt_shader_pack(
+                        sp_spec,
+                        args.prebuilt_shader_packs.expanduser().resolve(),
+                        out_dir,
+                        allow_single_build_dev=args.allow_single_build_dev,
+                    )
                 )
             else:
                 built_mod_zips.append(
@@ -756,6 +814,7 @@ def main() -> int:
                         out_dir,
                         work,
                         legacy_builds=legacy_builds,
+                        allow_single_build_dev=args.allow_single_build_dev,
                     )
                 )
 

@@ -690,6 +690,33 @@ int main() {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_multi_build_shader_pack_lockstep_guard(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dt_build_release", ROOT / "scripts/build_release.py")
+        assert spec and spec.loader
+        br = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(br)
+
+        manifest = {
+            "id": "materials",
+            "steam_build_id": "27184849",
+            "supported_steam_builds": ["27184849", "27140130"],
+            "shader_pack": {"patches_dir": "patches"},
+        }
+        with self.assertRaises(ValueError):
+            br.verify_shader_pack_multi_build_coverage(manifest, ["mod.json", "patches/terrain_fs.dxilpatch"])
+
+        # Succeeds when legacy .27140130.dxilpatch coverage is present or dev override is explicitly passed.
+        br.verify_shader_pack_multi_build_coverage(
+            manifest,
+            ["mod.json", "patches/terrain_fs.dxilpatch", "patches/mesh_fs.27140130.dxilpatch"],
+        )
+        br.verify_shader_pack_multi_build_coverage(
+            manifest,
+            ["mod.json", "patches/terrain_fs.dxilpatch"],
+            allow_single_build_dev=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
