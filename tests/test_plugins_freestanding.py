@@ -64,9 +64,9 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         mods_root = ROOT / "mods"
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
         expected_core = {
-            "asset-overlay", "core-optimizations", "dlss", "engine-sounds", "fsr", "ingame-control",
-            "materials", "multiplayer-optimizations",
-            "outlines", "qh400-helicopter", "resolution-picker",
+            "asset-overlay", "baja-buggy", "core-optimizations", "dlss", "engine-sounds", "fsr",
+            "ingame-control", "materials", "multiplayer-optimizations",
+            "outlines", "qh400-helicopter", "resolution-picker", "s70-skidsteer",
             "tow-optimization", "vehicle-framework", "vehicle-optimization",
         }
         self.assertTrue(expected_core <= set(found), f"Missing core mods: {expected_core - set(found)}")
@@ -117,8 +117,22 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             qh_shaders["ps_opaque"].write_bytes(make_stub_dxil(0))
             qh_shaders["ps_transparent"].write_bytes(make_stub_dxil(0))
 
+            outline_shaders = {
+                "fullscreen_vs": work / "outline_fullscreen_vs.dxil",
+                "outline_off_hover_ps": work / "outline_off_hover_ps.dxil",
+                "outline_on_no_hover_ps": work / "outline_on_no_hover_ps.dxil",
+                "outline_on_no_hover_quad_ps": work / "outline_on_no_hover_quad_ps.dxil",
+                "outline_on_hover_ps": work / "outline_on_hover_ps.dxil",
+            }
+            outline_shaders["fullscreen_vs"].write_bytes(make_stub_dxil(1))
+            outline_shaders["outline_off_hover_ps"].write_bytes(make_stub_dxil(0))
+            outline_shaders["outline_on_no_hover_ps"].write_bytes(make_stub_dxil(0))
+            outline_shaders["outline_on_no_hover_quad_ps"].write_bytes(make_stub_dxil(0))
+            outline_shaders["outline_on_hover_ps"].write_bytes(make_stub_dxil(0))
+
             checks = (
                 ("asset-overlay", "asset_overlay.dll", "none", 64 * 1024),
+                ("baja-buggy", "baja_buggy.dll", "none", 64 * 1024),
                 ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
                 ("engine-sounds", "engine_sounds.dll", "none", 160 * 1024),
@@ -126,9 +140,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
                 ("materials", "materials.dll", "none", 96 * 1024),
                 ("multiplayer-optimizations", "multiplayer_optimizations.dll", "none", 128 * 1024),
-                ("outlines", "outlines.dll", "none", 64 * 1024),
+                ("outlines", "outlines.dll", "outlines", 96 * 1024),
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
+                ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
                 ("vehicle-framework", "vehicle_framework.dll", "vf", 352 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
@@ -146,6 +161,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         builder.build_qh400_dll(out_dll, qh_shaders)
                     elif shader_kind == "vf":
                         builder.build_vehicle_framework_dll(out_dll, qh_shaders)
+                    elif shader_kind == "outlines":
+                        builder.build_outlines_dll(out_dll, outline_shaders)
                     else:
                         builder.build_plugin_dll(out_dll)
                     verify.verify_win64_dll(out_dll)
@@ -233,6 +250,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ["-mavx2", "-mfma"],
             ),
             (
+                "outline_opt",
+                ROOT / "mods/outlines/src",
+                ROOT / "mods/outlines/tests/test_outline_opt.cpp",
+                [],
+            ),
+            (
                 "engine_sounds",
                 ROOT / "mods/engine-sounds/src",
                 ROOT / "mods/engine-sounds/tests/test_engine_sounds.cpp",
@@ -260,6 +283,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 "dlss_math_and_opt",
                 ROOT / "mods/dlss/src",
                 ROOT / "mods/dlss/tests/test_dlss_math_and_opt.cpp",
+                [],
+            ),
+            (
+                "outline_opt",
+                ROOT / "mods/outlines/src",
+                ROOT / "mods/outlines/tests/test_outline_opt.cpp",
                 [],
             ),
         )

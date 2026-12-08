@@ -68,6 +68,8 @@ struct VehicleFrameworkBuildTable {
     uint32_t query_terrain;
     uint32_t query_water;
     uint32_t settings_dir;
+    uint32_t get_settings;
+    uint32_t off_settings_volume;
     uint32_t update_camera_site;
     uint32_t update_camera_target;
     uint32_t scene_post_site;
@@ -144,7 +146,7 @@ struct VehicleFrameworkBuildTable {
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0xC0B044u,
-    0xC966A0u, 0xC97550u, 0x647610u,
+    0xC966A0u, 0xC97550u, 0x647610u, 0xA22CB0u, 0x14u,
     0x7C9336u, 0x7A1160u,
     0xC2B051u, 0xC11570u, 0x48u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
@@ -171,7 +173,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0xBC57C4u,
-    0xC4E680u, 0xC4F530u, 0x617550u,
+    0xC4E680u, 0xC4F530u, 0x617550u, 0x9E6C90u, 0x0Cu,
     0x797EE4u, 0x7726A0u,
     0xBE46F7u, 0xBCBC90u, 0x0u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
@@ -256,6 +258,8 @@ using NetRecvDispatchFn = void (WIN_ABI *)(uint8_t*, uint8_t*, uint8_t*, const S
 using ConnSendFn = void (WIN_ABI *)(void*, uint8_t, const uint8_t*, size_t);
 using TerrainQueryFn = float (WIN_ABI *)(const void*, float, float, float);
 using SettingsDirFn = const StockPath* (WIN_ABI *)();
+using GetSettingsFn = const void* (WIN_ABI *)();
+using SdlPollEventFn = bool (WIN_ABI *)(void*);
 using ChainGatherFn = DtRawVec<DtPickCandidate>* (WIN_ABI *)(DtRawVec<DtPickCandidate>*, void*);
 using ChainEndpointOffsetFn = uint8_t (WIN_ABI *)(void*, const DtPickCandidate*, uint32_t, double[4]);
 using ChainValidateTargetFn = uint8_t (WIN_ABI *)(void*, const uint8_t*, DtPickCandidate*, float[4]);
@@ -301,6 +305,7 @@ void* g_orig_scene_post = nullptr;
 void* g_orig_imgui_render[4]{};
 void* g_orig_destroy_gpu = nullptr;
 void* g_orig_get_kbd_state = nullptr;
+void* g_orig_poll_event = nullptr;
 void* g_orig_serialize_save = nullptr;
 void* g_orig_clear_hold[4]{};
 void* g_orig_forward_station = nullptr;
@@ -312,6 +317,7 @@ void* g_orig_chain_validate[10]{};
 TerrainQueryFn g_query_terrain = nullptr;
 TerrainQueryFn g_query_water = nullptr;
 SettingsDirFn g_settings_dir = nullptr;
+GetSettingsFn g_get_settings = nullptr;
 WorldComputeSiteSigFn g_world_compute_site_sig = nullptr;
 PhysAddBodyFn g_phys_add_body = nullptr;
 PhysDestroyBodyFn g_phys_destroy_body = nullptr;
@@ -359,6 +365,11 @@ dt_vf_audio::VehicleSfxMixer g_vf_sfx{};
 int16_t g_sfx_mix_buf[1024]{};
 void* g_sfx_audio_stream = nullptr;
 bool g_sfx_audio_attempted = false;
+bool g_sfx_cfg_loaded = false;
+uint32_t g_sfx_volume_pct = 100u;
+bool g_sfx_muted = false;
+bool g_window_minimized = false;
+char g_sfx_toml_tmp[256]{};
 bool g_logged_first_vf_render = false;
 dt_vf::VfSaveSnapshot g_save_snap{};
 uint8_t g_save_io_buf[dt_vf::kVfSaveIoBufCap]{};
@@ -369,6 +380,9 @@ char g_path_tmp0[512]{};
 char g_path_tmp1[512]{};
 char g_path_tmp2[512]{};
 char g_asset_path_tmp[512]{};
+char g_skidsteer_pack_dir[512]{};
+char g_buggy_pack_dir[512]{};
+bool g_skid_bank_registered = false;
 char g_ui_tmp[256]{};
 
 void* g_active_world = nullptr;
@@ -1242,11 +1256,21 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
     }
 }
 
-void* load_mod_asset_file(const char* rel_path, size_t* out_size, void*) {
-    if (!rel_path || !rel_path[0] || !g_api || !g_api->mod_dir || !g_api->mod_dir[0]) return nullptr;
+bool cstr_contains(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    for (size_t i = 0; haystack[i]; ++i) {
+        size_t j = 0;
+        while (needle[j] && haystack[i + j] == needle[j]) ++j;
+        if (!needle[j]) return true;
+    }
+    return false;
+}
+
+void* load_file_from_dir(const char* base_dir, const char* rel_path, size_t* out_size) {
+    if (!base_dir || !base_dir[0] || !rel_path || !rel_path[0]) return nullptr;
     if (!g_sdl_load_file_slot || !*g_sdl_load_file_slot) return nullptr;
     g_asset_path_tmp[0] = '\0';
-    if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), g_api->mod_dir)) return nullptr;
+    if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), base_dir)) return nullptr;
     if (!cstr_append(g_asset_path_tmp, sizeof(g_asset_path_tmp), "\\")) return nullptr;
     for (size_t i = 0; rel_path[i]; ++i) {
         char ch[2] = {(rel_path[i] == '/') ? '\\' : rel_path[i], '\0'};
@@ -1255,10 +1279,124 @@ void* load_mod_asset_file(const char* rel_path, size_t* out_size, void*) {
     return (*g_sdl_load_file_slot)(g_asset_path_tmp, out_size);
 }
 
+void* load_mod_asset_file(const char* rel_path, size_t* out_size, void*) {
+    if (!rel_path || !rel_path[0]) return nullptr;
+    // Resolve standalone vehicle pack assets from their owning vehicle mod directory first!
+    if (cstr_contains(rel_path, "skidsteer") && g_skidsteer_pack_dir[0] != '\0') {
+        if (void* p = load_file_from_dir(g_skidsteer_pack_dir, rel_path, out_size)) return p;
+    }
+    if (cstr_contains(rel_path, "buggy") && g_buggy_pack_dir[0] != '\0') {
+        if (void* p = load_file_from_dir(g_buggy_pack_dir, rel_path, out_size)) return p;
+    }
+    if (!g_api || !g_api->mod_dir || !g_api->mod_dir[0]) return nullptr;
+    return load_file_from_dir(g_api->mod_dir, rel_path, out_size);
+}
+
 void free_mod_asset_file(void* ptr, void*) {
     if (ptr && g_sdl_free_slot && *g_sdl_free_slot) {
         (*g_sdl_free_slot)(ptr);
     }
+}
+
+float read_game_master_volume() {
+    if (!g_get_settings) return dt_vf_audio::VehicleSfxMixer::kDefaultMasterVolume;
+    const auto* settings = static_cast<const uint8_t*>(g_get_settings());
+    if (!settings) return dt_vf_audio::VehicleSfxMixer::kDefaultMasterVolume;
+    const float vol = *reinterpret_cast<const float*>(settings + g_build->off_settings_volume);
+    if (!dt_vf::isfinite_f(vol)) return dt_vf_audio::VehicleSfxMixer::kDefaultMasterVolume;
+    return dt_vf::clampf(vol, 0.0f, 1.5f);
+}
+
+void load_sfx_config_once() {
+    if (g_sfx_cfg_loaded) return;
+    g_sfx_cfg_loaded = true;
+    if (!g_settings_dir || !g_sdl_load_file_slot || !*g_sdl_load_file_slot || !g_sdl_free_slot || !*g_sdl_free_slot) return;
+    const StockPath* sp = g_settings_dir();
+    if (!sp || !sp->data || sp->length == 0u || sp->length + 40u >= sizeof(g_path_tmp0)) return;
+    for (size_t i = 0; i < sp->length; ++i) g_path_tmp0[i] = sp->data[i];
+    g_path_tmp0[sp->length] = '\0';
+    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.vehicle_framework.toml");
+    size_t sz = 0u;
+    auto* raw = static_cast<const char*>((*g_sdl_load_file_slot)(g_path_tmp0, &sz));
+    if (!raw || sz == 0u) {
+        if (raw) (*g_sdl_free_slot)(const_cast<char*>(raw));
+        return;
+    }
+    size_t pos = 0u;
+    while (pos < sz) {
+        size_t s = pos;
+        while (pos < sz && raw[pos] != '\n' && raw[pos] != '\r') ++pos;
+        size_t e = pos;
+        while (pos < sz && (raw[pos] == '\n' || raw[pos] == '\r')) ++pos;
+        while (s < e && (raw[s] == ' ' || raw[s] == '\t')) ++s;
+        if (s >= e || raw[s] == '#') continue;
+        auto parse_u32_key = [&](const char* key, uint32_t& out_v) -> bool {
+            size_t k = 0u;
+            while (key[k] && s + k < e && raw[s + k] == key[k]) ++k;
+            if (key[k] != '\0') return false;
+            size_t p = s + k;
+            while (p < e && (raw[p] == ' ' || raw[p] == '\t')) ++p;
+            if (p >= e || raw[p] != '=') return false;
+            ++p;
+            while (p < e && (raw[p] == ' ' || raw[p] == '\t')) ++p;
+            if (p >= e || raw[p] < '0' || raw[p] > '9') return false;
+            uint32_t v = 0u;
+            while (p < e && raw[p] >= '0' && raw[p] <= '9') {
+                v = v * 10u + static_cast<uint32_t>(raw[p] - '0');
+                if (v > 1000u) v = 1000u;
+                ++p;
+            }
+            out_v = v;
+            return true;
+        };
+        uint32_t val = 0u;
+        if (parse_u32_key("sfx_volume_pct", val)) {
+            g_sfx_volume_pct = (val > 150u) ? 150u : val;
+        } else if (parse_u32_key("sfx_muted", val)) {
+            g_sfx_muted = (val != 0u);
+        }
+    }
+    (*g_sdl_free_slot)(const_cast<char*>(raw));
+}
+
+void save_sfx_config() {
+    if (!g_settings_dir || !g_sdl_save_file_slot || !*g_sdl_save_file_slot || !g_sdl_rename_path_slot || !*g_sdl_rename_path_slot) return;
+    const StockPath* sp = g_settings_dir();
+    if (!sp || !sp->data || sp->length == 0u || sp->length + 48u >= sizeof(g_path_tmp0)) return;
+    for (size_t i = 0; i < sp->length; ++i) {
+        g_path_tmp0[i] = sp->data[i];
+        g_path_tmp1[i] = sp->data[i];
+    }
+    g_path_tmp0[sp->length] = '\0';
+    g_path_tmp1[sp->length] = '\0';
+    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.vehicle_framework.toml");
+    cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "/settings.vehicle_framework.toml.tmp");
+    g_sfx_toml_tmp[0] = '\0';
+    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "# Dirt Town Vehicle Framework SFX settings\nsfx_volume_pct = ");
+    append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_sfx_volume_pct > 150u ? 150u : g_sfx_volume_pct);
+    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\nsfx_muted = ");
+    append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_sfx_muted ? 1u : 0u);
+    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\n");
+    size_t len = 0u;
+    while (g_sfx_toml_tmp[len]) ++len;
+    if ((*g_sdl_save_file_slot)(g_path_tmp1, g_sfx_toml_tmp, len)) {
+        (*g_sdl_rename_path_slot)(g_path_tmp1, g_path_tmp0);
+    }
+}
+
+bool WIN_ABI hook_sdl_poll_event(void* ev) {
+    auto orig = reinterpret_cast<SdlPollEventFn>(g_orig_poll_event);
+    if (!orig || !orig(ev)) return false;
+    if (ev) {
+        const uint32_t type = *reinterpret_cast<const uint32_t*>(ev);
+        if (type == 0x206u /* SDL_EVENT_WINDOW_MINIMIZED */) {
+            g_window_minimized = true;
+        } else if (type == 0x209u /* RESTORED */ || type == 0x208u /* MAXIMIZED */
+                || type == 0x202u /* SHOWN */ || type == 0x20Eu /* FOCUS_GAINED */) {
+            g_window_minimized = false;
+        }
+    }
+    return true;
 }
 
 void ensure_vf_sfx_stream() {
@@ -1270,8 +1408,12 @@ void ensure_vf_sfx_stream() {
 }
 
 void pump_vf_sfx(bool muted) {
-    g_vf_sfx.output_muted = muted;
-    if (muted) {
+    load_sfx_config_once();
+    const float game_vol = read_game_master_volume();
+    const uint32_t pct = (g_sfx_volume_pct > 150u) ? 150u : g_sfx_volume_pct;
+    const float user_vol = static_cast<float>(pct) * 0.01f;
+    g_vf_sfx.set_master_volume(game_vol * user_vol, muted || g_sfx_muted || g_window_minimized);
+    if (g_vf_sfx.output_muted) {
         g_vf_sfx.stop_all();
         return;
     }
@@ -1395,6 +1537,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_mp_sync_requested = false;
         g_local_driving_vf_builtin = false;
         __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
+        g_vf_sfx.stop_all();
         g_vf.on_player_disconnected_or_reset(-1);
         g_active_world = world;
         g_active_site_hash = world ? compute_world_site_hash(world) : 0u;
@@ -1427,12 +1570,13 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_last_cam_pos = {camera->pos_x, camera->pos_y, camera->pos_z};
         g_last_cam_yaw = camera->yaw;
     }
+    const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || (paused != 0u);
     if (!paused && world) {
         poll_local_vehicle_controls(world, camera);
         apply_live_chain_solver_forces(world);
         g_vf.step_all(dt, live_terrain_cb, live_water_cb, world);
         sync_all_jolt_bodies(world);
-        pump_vf_sfx(false);
+        pump_vf_sfx(menu_open);
     } else {
         pump_vf_sfx(true);
     }
@@ -1461,6 +1605,7 @@ void WIN_ABI hook_imgui_render() {
         if (g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
             save_sidecar_to_disk(g_active_site_hash);
         }
+        g_vf_sfx.stop_all();
         g_vf.on_player_disconnected_or_reset(-1);
         g_active_world = nullptr;
         g_active_net = nullptr;
@@ -1676,6 +1821,36 @@ void on_mod_settings_ui(float row_height, void*) {
     const UiVec2 row3_lbl = g_ui_cursor();
     g_ui_draw_label(0, {row3_lbl.x, row3_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
     if (g_ui_set_cursor) g_ui_set_cursor({row3_lbl.x, row3_lbl.y + line_h});
+
+    // Row 4: Spatial SFX Volume trim & Mute (synced live to Dirt Town's Settings -> Sound -> Volume)
+    load_sfx_config_once();
+    bool sfx_dirty = false;
+    if (g_ui_paper_button("SFX -10%###vf_svdn", 0u, 0u, 0.80f, nullptr)) {
+        g_sfx_volume_pct = (g_sfx_volume_pct > 10u) ? (g_sfx_volume_pct - 10u) : 0u;
+        sfx_dirty = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("SFX +10%###vf_svup", 0u, 0u, 0.80f, nullptr)) {
+        g_sfx_volume_pct = (g_sfx_volume_pct + 10u <= 150u) ? (g_sfx_volume_pct + 10u) : 150u;
+        sfx_dirty = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    const char* sfx_mute_lbl = g_sfx_muted ? "SFX: MUTED###vf_smute" : "SFX: ACTIVE###vf_smute";
+    if (g_ui_paper_button(sfx_mute_lbl, 0u, g_sfx_muted ? 1u : 0u, 0.80f, nullptr)) {
+        g_sfx_muted = !g_sfx_muted;
+        sfx_dirty = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.50f);
+    g_ui_tmp[0] = '\0';
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "SFX ");
+    append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_sfx_volume_pct > 150u ? 150u : g_sfx_volume_pct);
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "% (x Game ");
+    append_u32(g_ui_tmp, sizeof(g_ui_tmp), static_cast<uint32_t>(read_game_master_volume() * 100.0f + 0.5f));
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "%)");
+    const UiVec2 row4_lbl = g_ui_cursor();
+    g_ui_draw_label(0, {row4_lbl.x, row4_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+    if (g_ui_set_cursor) g_ui_set_cursor({row4_lbl.x, row4_lbl.y + line_h});
+    if (sfx_dirty) save_sfx_config();
 }
 
 void draw_forward_station_window() {
@@ -1800,40 +1975,70 @@ void svc_request_mp_sync() {
     g_vf.request_full_sync_from_host();
 }
 
+void try_register_skidsteer_engine_bank() {
+    if (g_skid_bank_registered || !g_vf.audio.svc || !g_vf.audio.svc->register_custom_bank) return;
+    const char* base_dir = (g_skidsteer_pack_dir[0] != '\0')
+        ? g_skidsteer_pack_dir
+        : ((g_api && g_api->mod_dir && g_api->mod_dir[0] != '\0') ? g_api->mod_dir : nullptr);
+    if (!base_dir) return;
+    static char s_skid_bank_dir[512];
+    dt_vf::cstr_copy(s_skid_bank_dir, sizeof(s_skid_bank_dir), base_dir);
+    if (!cstr_append(s_skid_bank_dir, sizeof(s_skid_bank_dir), "\\assets\\audio\\banks\\skidsteer_diesel_i4")) return;
+    if (g_vf.audio.svc->register_custom_bank("skidsteer_diesel_i4", s_skid_bank_dir, &dt_vf::kSkidSteerDieselI4Config)) {
+        g_skid_bank_registered = true;
+        for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+            if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_skidsteer_compact")) {
+                dt_vf::cstr_copy(g_vf.blueprints[i].engine_profile_id,
+                                 sizeof(g_vf.blueprints[i].engine_profile_id),
+                                 "skidsteer_diesel_i4");
+                break;
+            }
+        }
+        if (g_api && g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Registered custom S70 engine bank 'skidsteer_diesel_i4'");
+    }
+}
+
+uint8_t svc_register_vehicle_pack(const char* blueprint_id, const char* pack_mod_dir_utf8) {
+    if (!blueprint_id || !blueprint_id[0] || !pack_mod_dir_utf8 || !pack_mod_dir_utf8[0]) return 0u;
+    bool matched = false;
+    if (dt_vf::cstr_eq(blueprint_id, "dt_skidsteer_compact")) {
+        dt_vf::cstr_copy(g_skidsteer_pack_dir, sizeof(g_skidsteer_pack_dir), pack_mod_dir_utf8);
+        matched = true;
+    } else if (dt_vf::cstr_eq(blueprint_id, "dt_buggy_maverick")) {
+        dt_vf::cstr_copy(g_buggy_pack_dir, sizeof(g_buggy_pack_dir), pack_mod_dir_utf8);
+        matched = true;
+    }
+    if (!matched) return 0u;
+    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, blueprint_id)) {
+            g_vf.blueprints[i].valid = 1u;
+            break;
+        }
+    }
+    if (dt_vf::cstr_eq(blueprint_id, "dt_skidsteer_compact")) {
+        try_register_skidsteer_engine_bank();
+    }
+    if (g_api && g_api->log) {
+        g_api->log(DT_LOG_INFO, kLogTag,
+                   dt_vf::cstr_eq(blueprint_id, "dt_skidsteer_compact")
+                       ? "Registered standalone vehicle pack: s70-skidsteer (dt_skidsteer_compact)"
+                       : "Registered standalone vehicle pack: baja-buggy (dt_buggy_maverick)");
+    }
+    return 1u;
+}
+
 void on_post_init_bind_audio(void*) {
-    if (!g_api || g_vf.audio.svc != nullptr) return;
-    if (DT_HOST_HAS_FIELD(g_api, query_service) && g_api->query_service) {
+    if (!g_api) return;
+    if (g_vf.audio.svc == nullptr && DT_HOST_HAS_FIELD(g_api, query_service) && g_api->query_service) {
         uint32_t ver = 0u;
         const auto* eng_svc = static_cast<const DtEngineSoundsApi*>(
             g_api->query_service(DT_ENGINE_SOUNDS_SERVICE_NAME, DT_ENGINE_SOUNDS_API_VERSION, &ver));
         if (eng_svc) {
             g_vf.audio.attach_service(eng_svc);
             if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound dt.engine_sounds v1 service");
-            // Register dedicated 4-cylinder hydrostatic diesel bank for S70 Compact Skid-Steer
-            if (eng_svc->register_custom_bank && g_api->mod_dir && g_api->mod_dir[0] != '\0') {
-                static char s_skid_bank_dir[512];
-                dt_vf::cstr_copy(s_skid_bank_dir, sizeof(s_skid_bank_dir), g_api->mod_dir);
-                size_t len = 0u;
-                while (len + 1u < sizeof(s_skid_bank_dir) && s_skid_bank_dir[len] != '\0') ++len;
-                const char* suffix = "\\assets\\audio\\banks\\skidsteer_diesel_i4";
-                for (size_t i = 0u; suffix[i] != '\0' && len + 1u < sizeof(s_skid_bank_dir); ++i) {
-                    s_skid_bank_dir[len++] = suffix[i];
-                }
-                s_skid_bank_dir[len] = '\0';
-                if (eng_svc->register_custom_bank("skidsteer_diesel_i4", s_skid_bank_dir, &dt_vf::kSkidSteerDieselI4Config)) {
-                    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
-                        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_skidsteer_compact")) {
-                            dt_vf::cstr_copy(g_vf.blueprints[i].engine_profile_id,
-                                             sizeof(g_vf.blueprints[i].engine_profile_id),
-                                             "skidsteer_diesel_i4");
-                            break;
-                        }
-                    }
-                    if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Registered custom S70 engine bank 'skidsteer_diesel_i4'");
-                }
-            }
         }
     }
+    try_register_skidsteer_engine_bank();
 }
 
 const DtVehicleFrameworkApi g_vf_service_vtable = {
@@ -1855,6 +2060,7 @@ const DtVehicleFrameworkApi g_vf_service_vtable = {
     svc_enter_seat,
     svc_exit_seat,
     svc_request_mp_sync,
+    svc_register_vehicle_pack,
 };
 
 } // namespace
@@ -1885,6 +2091,14 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_vf.init_defaults();
+    // Gate built-in S70 & Baja Buggy blueprints on their standalone vehicle pack mods
+    // (mods/s70-skidsteer and mods/baja-buggy) calling register_vehicle_pack().
+    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_skidsteer_compact")
+            || dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_buggy_maverick")) {
+            g_vf.blueprints[i].valid = 0u;
+        }
+    }
     g_vf.net_send_fn = &send_vf_net_packet;
     g_vf.net_send_ctx = nullptr;
     g_vf.jolt_destroy_fn = &destroy_jolt_bodies_cb;
@@ -1918,6 +2132,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_query_terrain = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
     g_query_water = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
     g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
+    g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
     g_world_compute_site_sig = g_build->world_compute_site_sig
         ? reinterpret_cast<WorldComputeSiteSigFn>(api->resolve_rva(g_build->world_compute_site_sig))
         : nullptr;
@@ -2092,6 +2307,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     rc = api->hook_sdl_thunk(0x135D500u + td, 0x1AE5BE8u + sd,
                              reinterpret_cast<void*>(&hook_sdl_get_kbd_state), &g_orig_get_kbd_state);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_sdl_thunk(0x135E690u + td, 0x1AE6488u + sd,
+                             reinterpret_cast<void*>(&hook_sdl_poll_event), &g_orig_poll_event);
     if (rc != DT_MOD_OK) return rc;
 
     if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {

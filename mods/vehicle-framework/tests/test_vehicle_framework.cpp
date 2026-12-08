@@ -855,7 +855,20 @@ int main() {
     {
         auto host_load_file = +[](const char* rel_path, size_t* out_size, void*) -> void* {
             if (!rel_path || !out_size) return nullptr;
-            std::FILE* f = std::fopen(rel_path, "rb");
+            const char* prefixes[] = {
+                "",
+                "../s70-skidsteer/",
+                "../baja-buggy/",
+                "mods/s70-skidsteer/",
+                "mods/baja-buggy/",
+            };
+            std::FILE* f = nullptr;
+            char full[1024]{};
+            for (const char* pfx : prefixes) {
+                std::snprintf(full, sizeof(full), "%s%s", pfx, rel_path);
+                f = std::fopen(full, "rb");
+                if (f) break;
+            }
             if (!f) return nullptr;
             std::fseek(f, 0, SEEK_END);
             long sz = std::ftell(f);
@@ -971,6 +984,39 @@ int main() {
             if (a > peak) peak = a;
         }
         assert(peak > 100 && peak <= 32767);
+
+        // Verify live Dirt Town Settings::volume tracking & exact 0%-volume silence on VF SFX
+        test_sfx.set_master_volume(0.0f, false);
+        assert(!test_sfx.has_active_output());
+        test_sfx.render_pcm16(pcm, 1024u);
+        for (int i = 0; i < 1024; ++i) assert(pcm[i] == 0);
+
+        auto measure_sfx_rms_db = [&](float vol) -> double {
+            test_sfx.stop_all();
+            test_sfx.set_master_volume(vol, false);
+            test_sfx.begin_frame_targets();
+            test_sfx.accumulate_loop(dt_vf_audio::LOOP_SKID_BOOM_UP, 0.42f, 1.0f);
+            test_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_HORN, 3.0f, false, 1.0f);
+            int16_t tmp[1024]{};
+            // Settle 3.5 ms gain ramp
+            test_sfx.render_pcm16(tmp, 1024u);
+            double sq = 0.0;
+            for (int b = 0; b < 24; ++b) {
+                test_sfx.render_pcm16(tmp, 1024u);
+                for (int16_t s : tmp) {
+                    const double v = static_cast<double>(s) / 32768.0;
+                    sq += v * v;
+                }
+            }
+            const double rms = std::sqrt(sq / static_cast<double>(24 * 1024));
+            return (rms > 1e-9) ? 20.0 * std::log10(rms) : -180.0;
+        };
+        const double sfx_70 = measure_sfx_rms_db(0.70f);
+        const double sfx_12 = measure_sfx_rms_db(0.123f);
+        std::printf("[PASS] VF SFX calibration @70%%: RMS=%.1f dBFS | @12.3%%: RMS=%.1f dBFS\n", sfx_70, sfx_12);
+        assert(sfx_70 <= -28.0 && sfx_70 >= -40.0);
+        assert((sfx_70 - sfx_12) > 13.5 && (sfx_70 - sfx_12) < 16.5);
+
         test_sfx.stop_all();
         test_sfx.render_pcm16(pcm, 1024u);
         for (int i = 0; i < 1024; ++i) assert(pcm[i] == 0);

@@ -1,0 +1,68 @@
+{
+  "schema": 2,
+  "id": "s70-skidsteer",
+  "name": "S70 Compact Skid-Steer Loader",
+  "version": "0.1.0",
+  "summary": "Standalone S70 Compact Skid-Steer vehicle mod (27-part QH4M v2 CAD mesh, hollow bucket collision, TyreU wheel deflation, 17-WAV 2.4L I4 hydrostatic turbo-diesel bank, and 15 spatial hydraulic/bucket/cab SFX) powered by Dirt Town Vehicle Framework.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27184849",
+  "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+  "supported_steam_builds": [
+    "27184849",
+    "27140130"
+  ],
+  "supported_exe_sha256": [
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+  ],
+  "plugin": {
+    "dll": "s70_skidsteer.dll",
+    "abi_version": 1,
+    "priority": 25
+  },
+  "assets": [
+    "assets/audio/audio_manifest.json",
+    "assets/audio/banks/skidsteer_diesel_i4/cvt_belt_cab.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/cvt_belt_ext.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_high_cab.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_high_ext.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_idle_cab.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_idle_ext.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_mid_cab.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_mid_ext.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_overrun_cab.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_overrun_ext.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_start.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/engine_stop.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/rev_limiter_pop.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/tire_gravel.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/turbo_bov.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/turbo_whine_cab.wav",
+    "assets/audio/banks/skidsteer_diesel_i4/turbo_whine_ext.wav",
+    "assets/audio/sfx/skidsteer/backup_alarm_beep_loop.wav",
+    "assets/audio/sfx/skidsteer/bucket_clonk_stop.wav",
+    "assets/audio/sfx/skidsteer/bucket_quick_attach_lock.wav",
+    "assets/audio/sfx/skidsteer/bucket_scrape_dirt_loop.wav",
+    "assets/audio/sfx/skidsteer/bucket_slam_ground.wav",
+    "assets/audio/sfx/skidsteer/cab_door_close.wav",
+    "assets/audio/sfx/skidsteer/cab_door_open.wav",
+    "assets/audio/sfx/skidsteer/hyd_boom_lower_loop.wav",
+    "assets/audio/sfx/skidsteer/hyd_boom_raise_loop.wav",
+    "assets/audio/sfx/skidsteer/hyd_bucket_tilt_loop.wav",
+    "assets/audio/sfx/skidsteer/hyd_relief_stall_loop.wav",
+    "assets/audio/sfx/skidsteer/lap_bar_latch.wav",
+    "assets/audio/sfx/skidsteer/skidsteer_horn.wav",
+    "assets/audio/sfx/skidsteer/tyre_air_deflate.wav",
+    "assets/audio/sfx/skidsteer/wiper_sweep.wav",
+    "assets/audio/skidsteer_audio.toml",
+    "assets/skidsteer_compact.qh4m"
+  ],
+  "requires": [
+    "vehicle-framework"
+  ],
+  "recommended": [
+    "engine-sounds"
+  ],
+  "conflicts": [],
+  "providers": []
+}

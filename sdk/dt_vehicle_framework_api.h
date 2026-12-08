@@ -168,6 +168,11 @@ typedef struct DtVehicleFrameworkApi {
     int32_t (*enter_seat)(uint32_t instance_id, int32_t player_slot, int32_t preferred_seat);
     uint8_t (*exit_seat)(uint32_t instance_id, int32_t player_slot);
     void (*request_mp_sync)(void);
+
+    /* Optional v1.2 extension: register a standalone vehicle pack mod directory (e.g., s70-skidsteer,
+     * baja-buggy) so Vehicle Framework resolves that blueprint's QH4M mesh, SFX WAVs, and custom
+     * engine bank from the vehicle mod's own mod_dir. Returns 1 on success. */
+    uint8_t (*register_vehicle_pack)(const char* blueprint_id, const char* pack_mod_dir_utf8);
 } DtVehicleFrameworkApi;
 
 #define DT_VF_HAS_FIELD(api, field) \

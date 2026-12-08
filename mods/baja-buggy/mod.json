@@ -1,0 +1,48 @@
+{
+  "schema": 2,
+  "id": "baja-buggy",
+  "name": "Class-1 Baja 1-Seater Turbo Buggy",
+  "version": "0.1.0",
+  "summary": "Standalone Class-1 Baja 1-Seater Turbo Buggy vehicle mod (43-part QH4M v2 CAD mesh with 4-corner articulated double wishbones, coilovers, 29-inch forged beadlock tyres, front 20m winch, and 12 spatial off-road suspension/turbo-flutter/drift SFX) powered by Dirt Town Vehicle Framework.",
+  "steam_app_id": "5275590",
+  "steam_build_id": "27184849",
+  "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+  "supported_steam_builds": [
+    "27184849",
+    "27140130"
+  ],
+  "supported_exe_sha256": [
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+  ],
+  "plugin": {
+    "dll": "baja_buggy.dll",
+    "abi_version": 1,
+    "priority": 24
+  },
+  "assets": [
+    "assets/audio/audio_manifest.json",
+    "assets/audio/buggy_audio.toml",
+    "assets/audio/sfx/buggy/buggy_chassis_impact.wav",
+    "assets/audio/sfx/buggy/buggy_gear_shift_clunk.wav",
+    "assets/audio/sfx/buggy/buggy_handbrake_click.wav",
+    "assets/audio/sfx/buggy/buggy_horn.wav",
+    "assets/audio/sfx/buggy/buggy_radiator_fan_loop.wav",
+    "assets/audio/sfx/buggy/buggy_skid_dirt_loop.wav",
+    "assets/audio/sfx/buggy/buggy_skid_gravel_loop.wav",
+    "assets/audio/sfx/buggy/buggy_susp_bottom_out.wav",
+    "assets/audio/sfx/buggy/buggy_susp_compress_light.wav",
+    "assets/audio/sfx/buggy/buggy_susp_rebound_clack.wav",
+    "assets/audio/sfx/buggy/buggy_turbo_flutter_bov.wav",
+    "assets/audio/sfx/buggy/buggy_tyre_air_deflate.wav",
+    "assets/buggy_1seater.qh4m"
+  ],
+  "requires": [
+    "vehicle-framework"
+  ],
+  "recommended": [
+    "engine-sounds"
+  ],
+  "conflicts": [],
+  "providers": []
+}

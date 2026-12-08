@@ -38,14 +38,22 @@ class TestVehicleAndAudioMods(unittest.TestCase):
     def test_vehicle_framework_and_engine_sounds_priorities_and_non_conflict(self):
         eng = json.loads((ROOT / "mods/engine-sounds/mod.json").read_text(encoding="utf-8"))
         vf = json.loads((ROOT / "mods/vehicle-framework/mod.json").read_text(encoding="utf-8"))
+        skid = json.loads((ROOT / "mods/s70-skidsteer/mod.json").read_text(encoding="utf-8"))
+        baja = json.loads((ROOT / "mods/baja-buggy/mod.json").read_text(encoding="utf-8"))
         heli = json.loads((ROOT / "mods/qh400-helicopter/mod.json").read_text(encoding="utf-8"))
         mp = json.loads((ROOT / "mods/multiplayer-optimizations/mod.json").read_text(encoding="utf-8"))
 
-        # Engine Sounds (45) initializes before Vehicle Framework (35), which initializes before QH-400 (20)
+        # Engine Sounds (45) > Vehicle Framework (35) > S70 Skid-Steer (25) > Baja Buggy (24) > QH-400 (20)
         self.assertGreater(eng["plugin"]["priority"], vf["plugin"]["priority"])
-        self.assertGreater(vf["plugin"]["priority"], heli["plugin"]["priority"])
+        self.assertGreater(vf["plugin"]["priority"], skid["plugin"]["priority"])
+        self.assertGreater(skid["plugin"]["priority"], baja["plugin"]["priority"])
+        self.assertGreater(baja["plugin"]["priority"], heli["plugin"]["priority"])
+        self.assertIn("vehicle-framework", skid.get("requires", []))
+        self.assertIn("vehicle-framework", baja.get("requires", []))
         self.assertEqual(eng["conflicts"], [])
         self.assertEqual(vf["conflicts"], [])
+        self.assertEqual(skid["conflicts"], [])
+        self.assertEqual(baja["conflicts"], [])
         self.assertNotIn("engine-sounds", mp.get("conflicts", []))
         self.assertNotIn("vehicle-framework", mp.get("conflicts", []))
 
@@ -80,13 +88,17 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             data_dir.mkdir()
             game_dir.mkdir()
 
-            # Build real version.dll runtime host + engine_sounds.dll + vehicle_framework.dll
+            # Build real version.dll runtime host + engine_sounds + vehicle_framework + standalone vehicle packs
             host_dll = kit_dir / "runtime" / "version.dll"
             eng_dll = root / "engine_sounds.dll"
             vf_dll = root / "vehicle_framework.dll"
+            skid_dll = root / "s70_skidsteer.dll"
+            baja_dll = root / "baja_buggy.dll"
             subprocess.run([sys.executable, str(ROOT / "host/build.py"), "--out", str(host_dll)], check=True)
             subprocess.run([sys.executable, str(ROOT / "mods/engine-sounds/build.py"), "--out", str(eng_dll)], check=True)
             subprocess.run([sys.executable, str(ROOT / "mods/vehicle-framework/build.py"), "--out", str(vf_dll)], check=True)
+            subprocess.run([sys.executable, str(ROOT / "mods/s70-skidsteer/build.py"), "--out", str(skid_dll)], check=True)
+            subprocess.run([sys.executable, str(ROOT / "mods/baja-buggy/build.py"), "--out", str(baja_dll)], check=True)
 
             # Seed mock vanilla game directory with dirttown.exe + vanilla save/config sentinels
             from verify import sha256_bytes
@@ -101,8 +113,13 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             for name, content in vanilla_files.items():
                 (game_dir / name).write_bytes(content)
 
-            # Package both mods into flat ZIPs with SHA256SUMS and import via loader/core.py
-            for slug, dll_path in (("engine-sounds", eng_dll), ("vehicle-framework", vf_dll)):
+            # Package all 4 mods into flat ZIPs with SHA256SUMS and import via loader/core.py
+            for slug, dll_path in (
+                ("engine-sounds", eng_dll),
+                ("vehicle-framework", vf_dll),
+                ("s70-skidsteer", skid_dll),
+                ("baja-buggy", baja_dll),
+            ):
                 meta = json.loads((ROOT / "mods" / slug / "mod.json").read_text(encoding="utf-8"))
                 meta["assets"] = []  # Keep temp ZIP compact
                 meta["stock_exe_sha256"] = stock_sha
@@ -120,7 +137,10 @@ class TestVehicleAndAudioMods(unittest.TestCase):
                 self.assertEqual(imported.id, slug)
 
             installed = core.discover_mods(kit_dir, data_dir)
-            self.assertEqual({m.id for m in installed}, {"engine-sounds", "vehicle-framework"})
+            self.assertEqual(
+                {m.id for m in installed},
+                {"engine-sounds", "vehicle-framework", "s70-skidsteer", "baja-buggy"},
+            )
             core.check_mod_conflicts(installed)
             core.check_mod_requirements(installed)
 
@@ -135,6 +155,8 @@ class TestVehicleAndAudioMods(unittest.TestCase):
                 self.assertTrue((game_dir / "dt_mods.toml").is_file())
                 self.assertTrue((game_dir / "mods/engine-sounds/engine_sounds.dll").is_file())
                 self.assertTrue((game_dir / "mods/vehicle-framework/vehicle_framework.dll").is_file())
+                self.assertTrue((game_dir / "mods/s70-skidsteer/s70_skidsteer.dll").is_file())
+                self.assertTrue((game_dir / "mods/baja-buggy/baja_buggy.dll").is_file())
                 for name, content in vanilla_files.items():
                     self.assertEqual((game_dir / name).read_bytes(), content)
 
@@ -191,35 +213,51 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             self.assertTrue(vf_dll.is_file() and vf_dll.stat().st_size > 100_000)
 
     def test_vehicle_framework_bundled_assets_qh4m_and_wav_integrity(self):
-        """Verify all 49 bundled S70 Skid-Steer & Baja Buggy QH4M/WAV/TOML assets in vehicle-framework."""
+        """Verify vehicle-framework is asset-free while s70-skidsteer & baja-buggy carry all QH4M/WAV/TOML assets."""
         import struct
-        mod_dir = ROOT / "mods" / "vehicle-framework"
-        meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
-        assets = meta["assets"]
-        self.assertGreaterEqual(len(assets), 49)
-        wav_count = 0
-        qh4m_checked = {}
-        for rel in assets:
-            fpath = mod_dir / rel
-            self.assertTrue(fpath.is_file(), f"Missing declared VF asset: {rel}")
-            if fpath.suffix.lower() == ".wav":
-                wav_count += 1
-                with wave.open(str(fpath), "rb") as wf:
-                    self.assertEqual(wf.getnchannels(), 1, f"{rel}: must be mono")
-                    self.assertEqual(wf.getsampwidth(), 2, f"{rel}: must be PCM16")
-                    self.assertEqual(wf.getframerate(), 48000, f"{rel}: must be 48000 Hz")
-                    self.assertGreater(wf.getnframes(), 0, f"{rel}: empty WAV")
-            elif fpath.suffix.lower() == ".qh4m":
-                raw = fpath.read_bytes()
-                magic, ver, parts, chunks, verts, idxs = struct.unpack_from("<6I", raw, 0)
-                self.assertEqual(magic, 0x4D344851, f"{rel}: bad QH4M magic")
-                self.assertEqual(ver, 2, f"{rel}: expected QH4M v2")
-                self.assertGreater(verts, 1000)
-                self.assertGreater(idxs, 3000)
-                qh4m_checked[fpath.name] = (parts, chunks)
-        self.assertEqual(wav_count, 44)
-        self.assertEqual(qh4m_checked.get("skidsteer_compact.qh4m"), (27, 34))
-        self.assertEqual(qh4m_checked.get("buggy_1seater.qh4m"), (43, 46))
+        vf_meta = json.loads((ROOT / "mods/vehicle-framework/mod.json").read_text(encoding="utf-8"))
+        self.assertEqual(vf_meta.get("assets", []), [])
+
+        expected_packs = {
+            "s70-skidsteer": {
+                "asset_count": 35,
+                "wav_count": 32,
+                "qh4m": ("skidsteer_compact.qh4m", (27, 34)),
+            },
+            "baja-buggy": {
+                "asset_count": 15,
+                "wav_count": 12,
+                "qh4m": ("buggy_1seater.qh4m", (43, 46)),
+            },
+        }
+        for slug, spec in expected_packs.items():
+            mod_dir = ROOT / "mods" / slug
+            meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+            assets = meta["assets"]
+            self.assertEqual(len(assets), spec["asset_count"], f"{slug}: unexpected asset count")
+            wav_count = 0
+            qh4m_checked = {}
+            for rel in assets:
+                fpath = mod_dir / rel
+                self.assertTrue(fpath.is_file(), f"{slug}: missing declared asset {rel}")
+                if fpath.suffix.lower() == ".wav":
+                    wav_count += 1
+                    with wave.open(str(fpath), "rb") as wf:
+                        self.assertEqual(wf.getnchannels(), 1, f"{slug}/{rel}: must be mono")
+                        self.assertEqual(wf.getsampwidth(), 2, f"{slug}/{rel}: must be PCM16")
+                        self.assertEqual(wf.getframerate(), 48000, f"{slug}/{rel}: must be 48000 Hz")
+                        self.assertGreater(wf.getnframes(), 0, f"{slug}/{rel}: empty WAV")
+                elif fpath.suffix.lower() == ".qh4m":
+                    raw = fpath.read_bytes()
+                    magic, ver, parts, chunks, verts, idxs = struct.unpack_from("<6I", raw, 0)
+                    self.assertEqual(magic, 0x4D344851, f"{slug}/{rel}: bad QH4M magic")
+                    self.assertEqual(ver, 2, f"{slug}/{rel}: expected QH4M v2")
+                    self.assertGreater(verts, 1000)
+                    self.assertGreater(idxs, 3000)
+                    qh4m_checked[fpath.name] = (parts, chunks)
+            self.assertEqual(wav_count, spec["wav_count"], f"{slug}: unexpected WAV count")
+            qh_name, qh_shape = spec["qh4m"]
+            self.assertEqual(qh4m_checked.get(qh_name), qh_shape, f"{slug}: unexpected QH4M shape")
 
 
 if __name__ == "__main__":
