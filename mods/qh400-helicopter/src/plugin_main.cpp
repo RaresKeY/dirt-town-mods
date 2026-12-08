@@ -109,6 +109,8 @@ struct Qh400BuildTable {
     uint32_t avatar_draw_prep_target;
     uint32_t avatar_tool_draw_prep_site;
     uint32_t avatar_tool_draw_prep_target;
+    uint32_t avatar_pose_prep_site;
+    uint32_t avatar_pose_prep_target;
     uint32_t avatar_world_step_site;
     uint32_t avatar_world_step_target;
     uint32_t walker_step_site;
@@ -169,7 +171,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x73200u, 0x780E0u, 0x73340u, 0x12DDBA0u, 0x134D3B0u, 0x1308B90u, 0x12DDD50u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
-    0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u, 0x1152343u, 0xCBE030u,
+    0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u, 0x1152FF7u, 0xE06A80u, 0x1152343u, 0xCBE030u,
     0xCBE242u, 0x456370u, 0x459596u, 0x454E00u, 0xCBE28Cu,
     0x1251010u, 0x1245410u, 0x12459ABu, 0x1245A40u, 0x1245E3Au,
     0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u,
@@ -191,7 +193,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x0u, 0x0u, 0x0u, 0x126B6E0u, 0x12DA670u, 0x1296150u, 0x126B890u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
-    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x10F3F60u, 0xC74C30u,
+    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x0u, 0x0u, 0x10F3F60u, 0xC74C30u,
     0xC74E32u, 0x433EB0u, 0x4370D6u, 0x432940u, 0xC74E7Cu,
     0x11E68D0u, 0x11DAE20u, 0x11DB3BEu, 0x11DB458u, 0x11DB85Cu,
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u,
@@ -246,6 +248,39 @@ struct alignas(16) DtSeatXform {
 static_assert(offsetof(DtSeatXform, fwd) == 0x20);
 static_assert(offsetof(DtSeatXform, pos) == 0x40);
 static_assert(sizeof(DtSeatXform) == 0x60);
+
+struct alignas(16) DtIkTarget {
+    double pos[4];       // +0x00: world target {x, y, z, 1.0}
+    float dir[4];        // +0x20: pole/direction hint
+    uint8_t valid;       // +0x30: 1 when active
+    uint8_t pad_31[15];
+    float extra_q[4];    // +0x40: {0, 0, 0, 1}
+    uint8_t rest[0x90];  // +0x50..+0xDF
+};
+static_assert(sizeof(DtIkTarget) == 0xE0);
+
+struct alignas(16) DtSeatPoseOut {
+    float r0[4];            // +0x00: right axis
+    float r1[4];            // +0x10: up axis
+    float fwd[4];           // +0x20: forward axis
+    float r3[4];            // +0x30: {0, 0, 0, 1}
+    double seat_pos[4];     // +0x40: seat world pos
+    DtIkTarget left_hand;   // +0x60..+0x13F
+    DtIkTarget right_hand;  // +0x140..+0x21F
+    DtIkTarget left_foot;   // +0x220..+0x2FF
+    DtIkTarget right_foot;  // +0x300..+0x3DF
+    float spring_off[4];    // +0x3E0..+0x3EF
+    const char* seat_clip;  // +0x3F0..+0x3F7
+};
+static_assert(offsetof(DtSeatPoseOut, seat_pos) == 0x40);
+static_assert(offsetof(DtSeatPoseOut, left_hand) == 0x60);
+static_assert(offsetof(DtSeatPoseOut, right_hand) == 0x140);
+static_assert(offsetof(DtSeatPoseOut, left_foot) == 0x220);
+static_assert(offsetof(DtSeatPoseOut, right_foot) == 0x300);
+static_assert(offsetof(DtSeatPoseOut, spring_off) == 0x3E0);
+static_assert(offsetof(DtSeatPoseOut, seat_clip) == 0x3F0);
+
+using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void*, DtSeatPoseOut*);
 
 struct StockPath {
     const char* data;
@@ -402,7 +437,12 @@ void* g_orig_poll_event = nullptr;
 void* g_orig_get_kbd_state = nullptr;
 void* g_orig_avatar_draw_prep = nullptr;
 void* g_orig_avatar_tool_draw_prep = nullptr;
+void* g_orig_avatar_pose_prep = nullptr;
 void* g_orig_avatar_world_step = nullptr;
+void* g_heli_pose_machine_override = nullptr;
+MachineGetSeatPoseFn g_orig_machine_get_seat_pose = nullptr;
+void** g_heli_orig_machine_vtable = nullptr;
+void* g_heli_machine_vtable[64]{};
 void* g_orig_walker_step = nullptr;
 void* g_orig_walker_local1 = nullptr;
 void* g_orig_walker_local2 = nullptr;
@@ -1037,6 +1077,89 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     }
     if (mode_ptr) *mode_ptr = saved_mode;
     if (riding_ptr) *riding_ptr = saved_riding;
+}
+
+uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
+    if (g_heli.occupied && machine && machine == g_heli_pose_machine_override && out) {
+        auto* raw = reinterpret_cast<uint8_t*>(out);
+        for (size_t i = 0; i < 0x3F8u; ++i) raw[i] = 0u;
+
+        out->r0[0] = g_heli.basis.c0.x; out->r0[1] = g_heli.basis.c0.y; out->r0[2] = g_heli.basis.c0.z; out->r0[3] = 0.0f;
+        out->r1[0] = g_heli.basis.c1.x; out->r1[1] = g_heli.basis.c1.y; out->r1[2] = g_heli.basis.c1.z; out->r1[3] = 0.0f;
+        out->fwd[0] = -g_heli.basis.c2.x; out->fwd[1] = -g_heli.basis.c2.y; out->fwd[2] = -g_heli.basis.c2.z; out->fwd[3] = 0.0f;
+        out->r3[3] = 1.0f;
+
+        const qh::Vec3d seat_p = g_heli.local_to_world({-0.44f, 1.04f, -0.52f});
+        out->seat_pos[0] = seat_p.x;
+        out->seat_pos[1] = seat_p.y;
+        out->seat_pos[2] = seat_p.z;
+        out->seat_pos[3] = 1.0;
+
+        qh::Vec3 lh{}, rh{}, lf{}, rf{};
+        g_heli.compute_control_grips(lh, rh, lf, rf);
+
+        auto fill_ik = [&](DtIkTarget& ik, const qh::Vec3& local_pt) {
+            const qh::Vec3d wp = g_heli.local_to_world(local_pt);
+            ik.pos[0] = wp.x;
+            ik.pos[1] = wp.y;
+            ik.pos[2] = wp.z;
+            ik.pos[3] = 1.0;
+            ik.valid = 1u;
+            ik.extra_q[3] = 1.0f;
+        };
+        fill_ik(out->left_hand, lh);
+        fill_ik(out->right_hand, rh);
+        fill_ik(out->left_foot, lf);
+        fill_ik(out->right_foot, rf);
+        out->seat_clip = "seat_loader";
+        return 1u;
+    }
+    return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
+}
+
+void WIN_ABI hook_avatar_pose_prep(void* world) {
+    auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
+    void* av = (g_heli.occupied && world) ? find_local_avatar(world) : nullptr;
+    void* m0 = nullptr;
+    if (av) {
+        const auto* wbytes = static_cast<const uint8_t*>(world);
+        const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
+        const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
+        if (mbeg != 0u && mend > mbeg) {
+            m0 = *reinterpret_cast<void* const*>(mbeg);
+        }
+    }
+    if (!av || !m0) {
+        if (orig) orig(world);
+        return;
+    }
+
+    int32_t* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding);
+    int32_t* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
+    const int32_t saved_riding = *riding_ptr;
+    const int32_t saved_mode = *mode_ptr;
+    if (saved_riding < 0) *riding_ptr = 0;
+    if (saved_mode == 2) *mode_ptr = 1;
+
+    void** orig_vt = *reinterpret_cast<void***>(m0);
+    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
+    if (orig_vt && orig_vt != g_heli_machine_vtable) {
+        if (g_heli_orig_machine_vtable != orig_vt) {
+            for (size_t i = 0; i < 64u; ++i) g_heli_machine_vtable[i] = orig_vt[i];
+            g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
+            g_heli_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+            g_heli_orig_machine_vtable = orig_vt;
+        }
+        *reinterpret_cast<void***>(m0) = g_heli_machine_vtable;
+        g_heli_pose_machine_override = m0;
+    }
+
+    if (orig) orig(world);
+
+    g_heli_pose_machine_override = nullptr;
+    if (orig_vt) *reinterpret_cast<void***>(m0) = orig_vt;
+    *mode_ptr = saved_mode;
+    *riding_ptr = saved_riding;
 }
 
 void WIN_ABI hook_avatar_world_step(void* world) {
@@ -2045,38 +2168,6 @@ void WIN_ABI hook_destroy_device(void* dev) {
     if (orig) orig(dev);
 }
 
-void on_graphics_row(void*, float row_height, void*) {
-    load_config_once();
-    if (!g_ui.cursor || !g_ui.set_cursor || !g_ui.available || !g_ui.draw_label
-        || !g_ui.set_item_width || !g_ui.begin_combo || !g_ui.end_combo || !g_ui.selectable) {
-        return;
-    }
-    const qh_hud::Vec2 origin = g_ui.cursor();
-    const float width = g_ui.available().x;
-    const float combo_width = width * 0.56f;
-
-    const char* label = "QH-400 Controls";
-    const char* preview = qh::layout_name(g_heli.layout);
-
-    g_ui.draw_label(2, {origin.x, origin.y + row_height * 0.15f}, label, 0.0f, 0);
-    g_ui.set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
-    g_ui.set_item_width(combo_width);
-    if (g_ui.begin_combo("##QH400Controls", preview, kComboHeightRegular)) {
-        for (int i = 0; i < 3; ++i) {
-            auto lay = static_cast<qh::ControlLayout>(i);
-            bool selected = (g_heli.layout == lay);
-            if (g_ui.selectable(qh::layout_name(lay), selected, 0, {}) && !selected) {
-                g_heli.layout = lay;
-                g_bindings.apply_flight_preset(lay);
-                save_config();
-            }
-            if (selected && g_ui.default_focus) g_ui.default_focus();
-        }
-        g_ui.end_combo();
-    }
-    g_ui.set_cursor({origin.x, origin.y + row_height});
-}
-
 void on_mod_settings_ui(float row_height, void*) {
     load_config_once();
     if (!g_ui.draw_label || !g_ui.paper_button || !g_ui.same_line || !g_ui.cursor || !g_ui.font_size) {
@@ -2085,6 +2176,7 @@ void on_mod_settings_ui(float row_height, void*) {
 
     const float unit = g_ui.font_size();
     const float line_h = (row_height > unit * 1.4f) ? row_height : unit * 1.8f;
+    const qh_hud::Vec2 origin = g_ui.cursor();
     bool dirty = false;
 
     if (g_ui.paper_button("Vol -10%###qh_vdown", 0u, 0u, 0.85f, nullptr)) {
@@ -2114,8 +2206,34 @@ void on_mod_settings_ui(float row_height, void*) {
 
     const qh_hud::Vec2 lbl_pos = g_ui.cursor();
     g_ui.draw_label(0, {lbl_pos.x, lbl_pos.y + unit * 0.25f}, g_audio_ui_label, 0.0f, 0);
+
+    float next_y = origin.y + line_h;
+    if (g_ui.set_cursor && g_ui.available && g_ui.set_item_width && g_ui.begin_combo && g_ui.end_combo && g_ui.selectable) {
+        g_ui.set_cursor({origin.x, next_y});
+        const float width = g_ui.available().x;
+        const float combo_width = width * 0.56f;
+        const char* preview = qh::layout_name(g_heli.layout);
+        g_ui.draw_label(2, {origin.x, next_y + line_h * 0.15f}, "QH-400 Controls", 0.0f, 0);
+        g_ui.set_cursor({origin.x + width - combo_width, next_y + line_h * 0.09f});
+        g_ui.set_item_width(combo_width);
+        if (g_ui.begin_combo("##QH400Controls", preview, kComboHeightRegular)) {
+            for (int i = 0; i < 3; ++i) {
+                auto lay = static_cast<qh::ControlLayout>(i);
+                bool selected = (g_heli.layout == lay);
+                if (g_ui.selectable(qh::layout_name(lay), selected, 0, {}) && !selected) {
+                    g_heli.layout = lay;
+                    g_bindings.apply_flight_preset(lay);
+                    dirty = true;
+                }
+                if (selected && g_ui.default_focus) g_ui.default_focus();
+            }
+            g_ui.end_combo();
+        }
+        next_y += line_h;
+    }
+
     if (g_ui.set_cursor) {
-        g_ui.set_cursor({lbl_pos.x, lbl_pos.y + line_h});
+        g_ui.set_cursor({origin.x, next_y});
     }
 
     if (dirty) save_config();
@@ -2283,6 +2401,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
     CHECK_OK(api->hook_call(g_build->avatar_draw_prep_site, g_build->avatar_draw_prep_target, reinterpret_cast<void*>(&hook_avatar_draw_prep), &g_orig_avatar_draw_prep), "avatar_draw_prep");
     CHECK_OK(api->hook_call(g_build->avatar_tool_draw_prep_site, g_build->avatar_tool_draw_prep_target, reinterpret_cast<void*>(&hook_avatar_tool_draw_prep), &g_orig_avatar_tool_draw_prep), "avatar_tool_draw_prep");
+    if (g_build->avatar_pose_prep_site != 0u && g_build->avatar_pose_prep_target != 0u) {
+        CHECK_OK(api->hook_call(g_build->avatar_pose_prep_site, g_build->avatar_pose_prep_target, reinterpret_cast<void*>(&hook_avatar_pose_prep), &g_orig_avatar_pose_prep), "avatar_pose_prep");
+    }
     CHECK_OK(api->hook_call(g_build->avatar_world_step_site, g_build->avatar_world_step_target, reinterpret_cast<void*>(&hook_avatar_world_step), &g_orig_avatar_world_step), "avatar_world_step");
     CHECK_OK(api->hook_call(g_build->walker_step_site, g_build->walker_step_target, reinterpret_cast<void*>(&hook_walker_step), &g_orig_walker_step), "walker_step");
     CHECK_OK(api->hook_call(g_build->walker_local1_site, g_build->walker_step_target, reinterpret_cast<void*>(&hook_walker_local1), &g_orig_walker_local1), "walker_local1");
@@ -2329,9 +2450,6 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                  "chain_validate");
     }
 
-    if (api->register_graphics_row(&on_graphics_row, nullptr) != DT_MOD_OK) {
-        api->log(DT_LOG_WARN, kLogTag, "Failed to register QH-400 row in Graphics settings");
-    }
     if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {
         api->register_mod_settings_section("QH-400 HELICOPTER", &on_mod_settings_ui, nullptr);
     }

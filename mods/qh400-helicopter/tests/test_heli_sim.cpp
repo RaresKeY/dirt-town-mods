@@ -447,6 +447,24 @@ int main() {
         }
     }
 
+    // 14c) Verify pilot hand/foot grip IK targets track collective, cyclic, and pedals
+    {
+        qh::HeliState gh;
+        gh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        qh::Vec3 lh0{}, rh0{}, lf0{}, rf0{};
+        gh.compute_control_grips(lh0, rh0, lf0, rf0);
+
+        gh.collective = 1.0f;
+        gh.cyclic_pitch = 1.0f;
+        gh.cyclic_roll = 1.0f;
+        gh.pedal_cmd = 1.0f;
+        qh::Vec3 lh1{}, rh1{}, lf1{}, rf1{};
+        gh.compute_control_grips(lh1, rh1, lf1, rf1);
+        check(lh1.y > lh0.y + 0.10f, "Collective up raises left-hand grip target");
+        check(rh1.x > rh0.x + 0.08f && rh1.z > rh0.z + 0.08f, "Cyclic back-right moves right-hand grip target back-right");
+        check(lf1.z > lf0.z + 0.03f && rf1.z < rf0.z - 0.03f, "Right pedal shifts left/right foot targets oppositely");
+    }
+
     // 15) Verify QH-400 live g_vf_paint[5] -> LightPS cbuffer layout, default no-op, and 5-zone routing
     {
         static_assert(sizeof(qh_gpu::LightPS) == 256u, "LightPS must stay 256-byte aligned");

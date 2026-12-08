@@ -621,6 +621,17 @@ struct HeliState {
         out_fov = 60.0f;
     }
 
+    // Local-space pilot hand/foot grip targets matching the articulated cockpit controls.
+    void compute_control_grips(Vec3& out_left_hand, Vec3& out_right_hand,
+                               Vec3& out_left_foot, Vec3& out_right_foot) const {
+        Mat3 cyc_r = Mat3::rot_x(cyclic_pitch * 0.24f).mul(Mat3::rot_z(-cyclic_roll * 0.24f));
+        Mat3 col_r = Mat3::rot_x(clampf(collective, 0.0f, 1.0f) * 0.50f);
+        out_left_hand  = Vec3{-0.75f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
+        out_right_hand = Vec3{-0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
+        out_left_foot  = Vec3{-0.56f, 0.98f, -1.56f + pedal_cmd * 0.045f};
+        out_right_foot = Vec3{-0.30f, 0.98f, -1.56f - pedal_cmd * 0.045f};
+    }
+
     // Build all articulated part local-to-helicopter transforms (including live 3D cockpit gauges!)
     void compute_part_matrices(const qh_mesh::PartDesc* parts, uint32_t part_count,
                                Mat3 out_rot[qh_mesh::kMaxParts], Vec3 out_pos[qh_mesh::kMaxParts]) const {
