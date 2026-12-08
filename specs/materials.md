@@ -43,8 +43,12 @@ Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `m
 - **`.dtmat` v1 (`version=1`, backwards-compatible — uncompressed RGBA8)**:
   - Retained in `validate_dtmat_header`, `upload_atlas_textures` (`SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB` = `52` / `R8G8B8A8_UNORM` = `4`), and `mods/materials/build.py` so existing v1 packs continue to load without modification.
 
-## Release Gate Status
+## Release Gate Status & Release Rules
 
-- [x] **`.dtmat` v2 BC7 GPU Block Compression** implemented across `material_core.{h,cpp}`, `material_runtime.cpp`, `mods/materials/build.py`, `tests/test_materials.py`, and the offline BC7 packer/law suite (`53.33 MiB` raw, `43.61 MiB` full materials ZIP; 4× VRAM reduction).
-- [ ] **Integration & Live D3D12 BC7 Capture**: Update `loader/core.py:_validate_dtmat_file` during branch integration to accept `version in (1, 2)` with exact block-aligned byte checks, and capture a fresh live D3D12 Flower Hill parity check (Law 6) on the BC7 runtime DLL before final release tag.
+- [x] **`.dtmat` v2 BC7 GPU Block Compression** implemented across `material_core.{h,cpp}`, `material_runtime.cpp`, `mods/materials/build.py`, `loader/core.py` (`_validate_dtmat_file`), `tests/test_materials.py`, and offline BC7 verification (`53.33 MiB` raw, `43.61 MiB` full materials ZIP; 4× VRAM reduction).
+- [x] **Live D3D12 BC7 Flower Hill Parity (Law 6) & Turf-Harmonized Arching Grass Blades**: Verified BC7 `materials.dtmat` v2 upload and Law 6 Flower Hill parity (`gravel 1.82×`, `grass 2.10×`, `dirt 2.09×` vs stock) with full-bleed 4-strip turf-harmonized blades, 360° tuft splay, foreground curved silhouettes, and preserved understory shrubs (`scrub_vs`).
+- [ ] **Release Rule — Multi-Build `.dxilpatch` Lockstep (`27184849` + `27140130`)**: Before cutting any standalone or all-mods release ZIP after modifying shaders or `materials.dtmat` (including the remade grass shaders), regenerate `.dxilpatch` deltas for every build listed in `mods/materials/mod.json` (`supported_steam_builds`) against the exact same baked `materials.dtmat` (passing `--legacy-materials 27140130 ...` to `scripts/build_release.py` so the 6 shaders that differ between `27140130` and `27184849`—`mesh_fs`, `mesh_fade_fs`, `mesh_paint_fs`, `mesh_paint_fade_fs`, `terrain_culvert_fs`, `terrain_fs_sheet`—stay synchronized; `grass_vs`/`grass_fs`/`grass_tuft_fs` stock hashes are identical across both builds).
+- [ ] **Release Rule Automation (TODO)**: Add a fail-closed check in `scripts/build_release.py` so packaging a shader pack whose `mod.json` declares multiple `supported_steam_builds` rejects omitted legacy `.dxilpatch` coverage or mismatched `materials.dtmat` hashes unless explicitly building a single-build dev preview.
+- [ ] **Release Gate — Visual & Material Law Parity**: Require offline Material Laws 1–5, `tests/test_materials.py`, `tests/test_public_hygiene.py`, and live offscreen D3D12 Law 6 + turf color-harmony verification before replacing any blade/foliage texture sheet or shipping a materials release.
+
 
