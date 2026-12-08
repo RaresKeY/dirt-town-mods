@@ -171,6 +171,10 @@ using FreeSfxFileFn = void (*)(void* ptr, void* user_ctx);
 
 struct VehicleSfxMixer {
     static constexpr uint32_t kMaxOneShots = 10u;
+    // Calibrates the -23 LUFS authored mono SFX cues for mono-to-stereo (+3 dB) upmix
+    // before applying Dirt Town's live Settings::volume and per-mod SFX trim.
+    static constexpr float kSfxMixTrim = 0.72f;
+    static constexpr float kDefaultMasterVolume = 0.70f;
 
     WavClip skid_clips[dt_vf::kSkidSteerSfxCount]{};
     WavClip buggy_clips[dt_vf::kBuggySfxCount]{};
@@ -181,6 +185,8 @@ struct VehicleSfxMixer {
     OneShotVoice oneshots[kMaxOneShots]{};
     uint32_t next_oneshot_slot = 0u;
     bool output_muted = false;
+    float target_master_gain = kDefaultMasterVolume * kSfxMixTrim;
+    float current_master_gain = 0.0f;
 
     LoadSfxFileFn load_fn = nullptr;
     FreeSfxFileFn free_fn = nullptr;
@@ -279,6 +285,20 @@ struct VehicleSfxMixer {
         next_oneshot_slot = (next_oneshot_slot + 1u) % kMaxOneShots;
     }
 
+    void set_master_volume(float master_vol, bool muted) {
+        const float safe_vol = (master_vol == master_vol)
+            ? dt_vf::clampf(master_vol, 0.0f, 2.25f)
+            : kDefaultMasterVolume;
+        const bool eff_muted = muted || safe_vol <= 0.0001f;
+        output_muted = eff_muted;
+        if (eff_muted) {
+            target_master_gain = 0.0f;
+            current_master_gain = 0.0f;
+        } else {
+            target_master_gain = safe_vol * kSfxMixTrim;
+        }
+    }
+
     void stop_all() {
         for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
             loops[i].cur_gain = 0.0f;
@@ -288,10 +308,13 @@ struct VehicleSfxMixer {
             oneshots[i].active = 0u;
         }
         output_muted = true;
+        target_master_gain = 0.0f;
+        current_master_gain = 0.0f;
     }
 
     bool has_active_output() const {
         if (output_muted) return false;
+        if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
         for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
             if (loops[i].target_gain > 0.002f || loops[i].cur_gain > 0.002f) return true;
         }
@@ -305,12 +328,16 @@ struct VehicleSfxMixer {
         if (!out || frames == 0u) return;
         if (output_muted) {
             for (uint32_t i = 0u; i < frames; ++i) out[i] = 0;
+            current_master_gain = 0.0f;
             return;
         }
         for (uint32_t i = 0u; i < frames; ++i) {
+            // Smooth master gain transitions (~3.5 ms @ 48 kHz) to prevent clicks.
+            current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
             float mix = 0.0f;
             for (uint32_t l = 0u; l < LOOP_COUNT; ++l) mix += loops[l].step();
             for (uint32_t o = 0u; o < kMaxOneShots; ++o) mix += oneshots[o].step();
+            mix *= current_master_gain;
             // Soft tanh-like limiter preventing hard digital clipping
             mix = mix / (1.0f + dt_vf::absf(mix) * 0.35f);
             const int32_t s = static_cast<int32_t>(dt_vf::clampf(mix, -0.98f, 0.98f) * 32767.0f);

@@ -206,6 +206,11 @@ inline float stock_voice_gain_multiplier(uint32_t stock_mode, bool has_mirror_vo
 }
 
 struct EngineVoicePool {
+    // Calibrates the 48 kHz mono engine mix to Dirt Town's stock heavy equipment (audio.toml
+    // engine*vehicle gain + mono-to-stereo +3 dB) before applying live Settings::volume.
+    static constexpr float kEngineMixTrim = 0.28f;
+    static constexpr float kDefaultGameVolume = 0.70f;
+
     EngineProfileEntry profiles[kMaxEngineProfiles]{};
     uint32_t profile_count = 0u;
 
@@ -214,6 +219,9 @@ struct EngineVoicePool {
 
     float listener_pos[3] = {0.0f, 0.0f, 0.0f};
     EngineSoundSettings settings{};
+    float game_master_volume = kDefaultGameVolume;
+    float smoothed_master_gain = 0.0f;
+    bool runtime_muted = false;
 
     // Scratch buffers live in object (.bss when static) to keep Win64 stack frames < 4 KiB
     int16_t voice_pcm_scratch[1024]{};
@@ -559,15 +567,38 @@ struct EngineVoicePool {
         return n;
     }
 
+    bool has_active_output() const {
+        if (settings.muted || runtime_muted) return false;
+        const float safe_gvol = dt_eng::isfinite_f(game_master_volume)
+            ? dt_eng::clampf(game_master_volume, 0.0f, 1.5f)
+            : kDefaultGameVolume;
+        if (dt_eng::clampf(settings.master_gain, 0.0f, 1.5f) * safe_gvol * kEngineMixTrim <= 0.0001f) {
+            return false;
+        }
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (!voices[i].in_use || !voices[i].active) continue;
+            if (!mixer_has_active_output(voices[i].mixer)) continue;
+            const float eff_d = voices[i].sim.cab_camera ? 0.0f : voices[i].listener_dist_m;
+            if (eff_d <= 140.0f) return true;
+        }
+        return false;
+    }
+
     /* Select up to kMaxMixedVoices closest active voices (cab-occupied voices always win priority)
-     * and mix into 48 kHz mono PCM16 with soft limiting. */
+     * and mix into 48 kHz mono PCM16 with live game-volume sync & soft limiting. */
     void mix_pcm16(int16_t* out_pcm, uint32_t frames) {
         if (!out_pcm || frames == 0u) return;
         if (frames > 1024u) frames = 1024u;
 
-        if (settings.muted || settings.master_gain <= 0.0005f) {
+        const float safe_gvol = dt_eng::isfinite_f(game_master_volume)
+            ? dt_eng::clampf(game_master_volume, 0.0f, 1.5f)
+            : kDefaultGameVolume;
+        const float mg = dt_eng::clampf(settings.master_gain, 0.0f, 1.5f) * safe_gvol * kEngineMixTrim;
+
+        if (settings.muted || runtime_muted || mg <= 0.0001f) {
             for (uint32_t i = 0; i < kMaxEngineVoices; ++i) voices[i].active_in_mix = false;
             for (uint32_t f = 0; f < frames; ++f) out_pcm[f] = 0;
+            smoothed_master_gain = 0.0f;
             return;
         }
 
@@ -618,9 +649,10 @@ struct EngineVoicePool {
             }
         }
 
-        const float mg = dt_eng::clampf(settings.master_gain, 0.0f, 1.5f);
         for (uint32_t f = 0; f < frames; ++f) {
-            float x = mix_accum_scratch[f] * mg;
+            // Smooth master gain (~3.5 ms @ 48 kHz) to avoid clicks on volume/mute changes.
+            smoothed_master_gain += (mg - smoothed_master_gain) * 0.006f;
+            float x = mix_accum_scratch[f] * smoothed_master_gain;
             x = x / (1.0f + dt_eng::absf(x) * 0.35f);
             x = dt_eng::clampf(x, -0.98f, 0.98f);
             out_pcm[f] = static_cast<int16_t>(x * 32767.0f);

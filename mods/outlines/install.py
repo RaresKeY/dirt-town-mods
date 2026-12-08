@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone CLI installer for the Dirt Town Outline Toggle plugin (mods/outlines/).
+"""Standalone CLI installer for the Dirt Town Outline Toggle & Core Optimization plugin (mods/outlines/).
 
 Requires only the Python 3.10+ standard library. Never modifies dirttown.exe on disk.
 Requires Dirt Town Native Mod Loader's version.dll runtime host in the game folder.
@@ -14,8 +14,10 @@ from pathlib import Path
 import shutil
 import sys
 
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+SUPPORTED_BUILDS: dict[str, str] = {
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": "27184849",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": "27140130",
+}
 MOD_ID = "outlines"
 DLL_NAME = "outlines.dll"
 HERE = Path(__file__).resolve().parent
@@ -38,8 +40,10 @@ def cmd_install(game_dir: Path) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    if sha256_file(exe) != STOCK_EXE_SHA256:
-        raise ValueError(f"Expected stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+    digest = sha256_file(exe)
+    if digest not in SUPPORTED_BUILDS:
+        builds = ", ".join(SUPPORTED_BUILDS.values())
+        raise ValueError(f"Expected stock Dirt Town Steam build {builds} dirttown.exe")
     dll_src = HERE / DLL_NAME
     manifest_src = HERE / "mod.json"
     if not dll_src.is_file() or not manifest_src.is_file():
@@ -66,8 +70,9 @@ def cmd_status(game_dir: Path) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
+    bid = SUPPORTED_BUILDS.get(sha256_file(exe))
     print(f"Game folder   : {game_dir}")
-    print(f"dirttown.exe  : {'stock build ' + BUILD_ID if sha256_file(exe) == STOCK_EXE_SHA256 else 'other build'}")
+    print(f"dirttown.exe  : {'stock build ' + bid if bid else 'other build'}")
     print(f"Runtime host  : {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
     print(f"Outline plugin: {'installed' if (game_dir / 'mods' / MOD_ID / DLL_NAME).is_file() else 'not installed'}")
 

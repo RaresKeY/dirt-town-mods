@@ -1,30 +1,124 @@
 #!/usr/bin/env python3
-"""Reproducible builder for the standalone Dirt Town Outline Toggle plugin (outlines.dll).
+"""Reproducible builder for the standalone Dirt Town Outline Toggle & Core Optimization plugin (outlines.dll).
 
-Requires only Clang + LLD (clang++, llvm-dlltool, lld-link); zero game files and zero Windows SDK.
+Compiles the 4 clean-room SM 6.2 HLSL outline shaders with DXC (-O3 -WX), validates them with DXV
+when present, embeds them into a temporary C++ header, and builds freestanding Win64 outlines.dll
+using Clang + LLD with zero Windows SDK and zero stock game files required.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+import shutil
+import struct
 import subprocess
 import tempfile
 
 MOD_DIR = Path(__file__).resolve().parent
 SRC_DIR = MOD_DIR / "src"
+SHADERS_DIR = MOD_DIR / "shaders"
+REPO_ROOT = MOD_DIR.parent.parent
 
 
-def build_plugin_dll(output_dll: Path) -> Path:
+def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
+    if len(shader) < 32 or shader[:4] != b"DXBC":
+        raise ValueError("Expected a DXIL container")
+    size, count = struct.unpack_from("<2I", shader, 24)
+    if size != len(shader) or 32 + 4 * count > size:
+        raise ValueError("Invalid DXIL directory")
+    parts: dict[bytes, bytes] = {}
+    for (offset,) in struct.iter_unpack("<I", shader[32:32 + 4 * count]):
+        if not 32 + 4 * count <= offset <= size - 8:
+            raise ValueError("Invalid DXIL part location")
+        name, length = struct.unpack_from("<4sI", shader, offset)
+        if name in parts or offset + 8 + length > size:
+            raise ValueError("Invalid DXIL part bounds")
+        parts[name] = shader[offset + 8:offset + 8 + length]
+    return parts
+
+
+def find_dxc(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        p = explicit.expanduser().resolve()
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"DXC binary not found at {p}")
+    env_dxc = os.environ.get("DT_DXC_PATH") or os.environ.get("DXC")
+    if env_dxc and Path(env_dxc).is_file():
+        return Path(env_dxc).resolve()
+    which = shutil.which("dxc")
+    if which:
+        return Path(which).resolve()
+    raise FileNotFoundError("DXC v1.10.2611 not found; pass --dxc or set DT_DXC_PATH")
+
+
+def compile_outline_shaders(dxc: Path, out_dir: Path, shaders_dir: Path = SHADERS_DIR) -> dict[str, Path]:
+    """Compile all four clean-room SM 6.2 outline shaders via DXC (-O3 -WX) and validate with DXV if available."""
+    jobs = (
+        ("fullscreen_vs", "vs_6_2", "main", "fullscreen_vs.hlsl", "fullscreen_vs.dxil"),
+        ("outline_off_hover_ps", "ps_6_2", "main", "outline_off_hover_ps.hlsl", "outline_off_hover_ps.dxil"),
+        ("outline_on_no_hover_ps", "ps_6_2", "main", "outline_on_no_hover_ps.hlsl", "outline_on_no_hover_ps.dxil"),
+        ("outline_on_no_hover_quad_ps", "ps_6_2", "main", "outline_on_no_hover_quad_ps.hlsl", "outline_on_no_hover_quad_ps.dxil"),
+        ("outline_on_hover_ps", "ps_6_2", "main", "outline_on_hover_ps.hlsl", "outline_on_hover_ps.dxil"),
+    )
+    dxv = dxc.with_name("dxv.exe" if dxc.suffix.lower() == ".exe" else "dxv")
+    outputs: dict[str, Path] = {}
+    for key, target, entry, source, dest_name in jobs:
+        dest = out_dir / dest_name
+        subprocess.run(
+            [
+                str(dxc), "-T", target, "-E", entry, "-O3", "-WX",
+                "-I", str(shaders_dir), "-Fo", str(dest), str(shaders_dir / source),
+            ],
+            check=True,
+        )
+        if dxv.is_file():
+            subprocess.run([str(dxv), str(dest)], check=True, stdout=subprocess.DEVNULL)
+        outputs[key] = dest
+    return outputs
+
+
+def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
+    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
+    specs = (
+        (shaders["fullscreen_vs"], "fullscreen_vs_dxil", 1),
+        (shaders["outline_off_hover_ps"], "outline_off_hover_ps_dxil", 0),
+        (shaders["outline_on_no_hover_ps"], "outline_on_no_hover_ps_dxil", 0),
+        (shaders["outline_on_no_hover_quad_ps"], "outline_on_no_hover_quad_ps_dxil", 0),
+        (shaders["outline_on_hover_ps"], "outline_on_hover_ps_dxil", 0),
+    )
+    lines = [
+        "#pragma once",
+        "#include <stdint.h>",
+        "namespace outline_embedded {",
+    ]
+    for path, sym, stage in specs:
+        blob = path.read_bytes()
+        if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path} (expected stage={stage})")
+        lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
+        lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
+        for off in range(0, len(blob), 16):
+            chunk = ", ".join(f"0x{b:02x}" for b in blob[off:off + 16])
+            lines.append(f"    {chunk},")
+        lines.append("};")
+    lines.append("} // namespace outline_embedded")
+    out_header.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_outlines_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
-    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
+    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else REPO_ROOT / "sdk"
 
     with tempfile.TemporaryDirectory(prefix="dt-outlines-dll-") as td:
         work = Path(td)
         k32_lib = work / "kernel32.lib"
         obj = work / "outline-toggle.obj"
 
+        emit_embedded_shaders_header(shaders, work / "outline_embedded_shaders.h")
         subprocess.run(
             ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
             check=True,
@@ -32,8 +126,8 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run(
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
-                "-Wall", "-Wextra", "-Werror",
-                f"-I{sdk_dir}",
+                "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
+                f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "outline-toggle.cpp"), "-o", str(obj),
@@ -52,11 +146,19 @@ def build_plugin_dll(output_dll: Path) -> Path:
     return output_dll
 
 
+def build_plugin_dll(output_dll: Path, dxc: Path | None = None) -> Path:
+    dxc_bin = find_dxc(dxc)
+    with tempfile.TemporaryDirectory(prefix="dt-outlines-dxil-") as td:
+        shaders = compile_outline_shaders(dxc_bin, Path(td))
+        return build_outlines_dll(output_dll, shaders)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="Output path for outlines.dll")
+    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary")
     args = parser.parse_args()
-    built = build_plugin_dll(args.out)
+    built = build_plugin_dll(args.out, args.dxc)
     print(f"Built {built} ({built.stat().st_size} bytes)")
     return 0
 

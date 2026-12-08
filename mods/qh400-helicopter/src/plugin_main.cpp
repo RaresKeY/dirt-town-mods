@@ -89,6 +89,8 @@ struct Qh400BuildTable {
     uint32_t jolt_set_active;
     uint32_t avatar_seat_sync;
     uint32_t settings_dir;
+    uint32_t get_settings;
+    uint32_t off_settings_volume;
     uint32_t menu_open_flag;
     uint32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
@@ -163,7 +165,7 @@ struct Qh400BuildTable {
 };
 
 constexpr Qh400BuildTable kBuild27184849 = {
-    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x44CE70u, 0x647610u, 0x1B6AFF0u,
+    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x44CE70u, 0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
     0x73200u, 0x780E0u, 0x73340u, 0x12DDBA0u, 0x134D3B0u, 0x1308B90u, 0x12DDD50u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
@@ -185,7 +187,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
 };
 
 constexpr Qh400BuildTable kBuild27140130 = {
-    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x42A9B0u, 0x617550u, 0x1AF2E90u,
+    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x42A9B0u, 0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
     0x0u, 0x0u, 0x0u, 0x126B6E0u, 0x12DA670u, 0x1296150u, 0x126B890u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
@@ -274,6 +276,7 @@ using TerrainQueryFn = float (WIN_ABI *)(const void*, float, float, float);
 using JoltSetActiveFn = void (WIN_ABI *)(void*, uint32_t, uint8_t);
 using AvatarSeatSyncFn = void (WIN_ABI *)(void*, void*, float, const void*);
 using SettingsDirFn = const StockPath* (WIN_ABI *)();
+using GetSettingsFn = const void* (WIN_ABI *)();
 
 using SdlPollEventFn = bool (WIN_ABI *)(void*);
 using SdlGetKbdStateFn = const bool* (WIN_ABI *)(int*);
@@ -377,6 +380,7 @@ char g_mod_dir[512]{};
 char g_path_tmp0[1024]{}; // .bss scratch buffers to keep every Win64 stack frame < 1 KB
 char g_path_tmp1[1024]{};
 char g_toml_buf[8192]{};
+char g_audio_ui_label[96]{};
 int16_t g_audio_mix_buf[1024]{};
 
 void host_log(uint32_t lvl, const char* msg) {
@@ -463,6 +467,7 @@ TerrainQueryFn g_query_water = nullptr;
 JoltSetActiveFn g_jolt_set_active = nullptr;
 AvatarSeatSyncFn g_avatar_seat_sync = nullptr;
 SettingsDirFn g_settings_dir = nullptr;
+GetSettingsFn g_get_settings = nullptr;
 const uint8_t* g_menu_open_flag = nullptr;
 
 SdlGetGamepadsFn g_sdl_get_gamepads = nullptr;
@@ -485,6 +490,7 @@ constexpr float kDismountGraceSec = 0.40f;
 
 bool g_in_gameplay = false;
 bool g_last_paused = false;
+bool g_window_minimized = false;
 bool g_player_on_foot = false;
 bool g_prev_player_on_foot = false;
 float g_on_foot_cooldown = 0.0f;
@@ -697,8 +703,21 @@ void ensure_audio_stream() {
     }
 }
 
+float read_game_master_volume() {
+    if (!g_get_settings) return qh_audio::HeliAudioMixer::kDefaultMasterVolume;
+    const auto* settings = static_cast<const uint8_t*>(g_get_settings());
+    if (!settings) return qh_audio::HeliAudioMixer::kDefaultMasterVolume;
+    const float vol = *reinterpret_cast<const float*>(settings + g_build->off_settings_volume);
+    if (!(vol == vol)) return qh_audio::HeliAudioMixer::kDefaultMasterVolume;
+    return qh::clampf(vol, 0.0f, 1.5f);
+}
+
 void pump_audio(float cam_dist, bool muted) {
-    g_audio.update_params(g_heli, cam_dist, muted);
+    const float game_vol = read_game_master_volume();
+    const uint32_t pct = (g_bindings.audio_volume_pct > 150u) ? 150u : g_bindings.audio_volume_pct;
+    const float user_vol = static_cast<float>(pct) * 0.01f;
+    const bool eff_muted = muted || g_bindings.audio_muted || g_window_minimized;
+    g_audio.update_params(g_heli, cam_dist, eff_muted, game_vol * user_vol);
     if (!g_audio.has_active_output(g_heli)) return;
     // Lazy-open the 48 kHz SDL AudioStream only when helicopter audio actually starts.
     if (!g_audio_stream) ensure_audio_stream();
@@ -1535,6 +1554,19 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         const auto* bytes = static_cast<const uint8_t*>(ev);
         const uint32_t type = *reinterpret_cast<const uint32_t*>(bytes);
 
+        // Track window minimize/restore so minimizing on Windows silences background rotor audio.
+        if (type == 0x206u /*SDL_EVENT_WINDOW_MINIMIZED*/) {
+            g_window_minimized = true;
+            return true;
+        }
+        if (type == 0x209u /*SDL_EVENT_WINDOW_RESTORED*/ ||
+            type == 0x208u /*SDL_EVENT_WINDOW_MAXIMIZED*/ ||
+            type == 0x202u /*SDL_EVENT_WINDOW_SHOWN*/ ||
+            type == 0x20Eu /*SDL_EVENT_WINDOW_FOCUS_GAINED*/) {
+            g_window_minimized = false;
+            return true;
+        }
+
         // Handle gamepad hotplug/disconnect cleanly so g_gamepad never becomes a stale handle.
         if (type == 1620u /*SDL_EVENT_GAMEPAD_REMOVED*/) {
             g_gamepad = nullptr;
@@ -2045,6 +2077,50 @@ void on_graphics_row(void*, float row_height, void*) {
     g_ui.set_cursor({origin.x, origin.y + row_height});
 }
 
+void on_mod_settings_ui(float row_height, void*) {
+    load_config_once();
+    if (!g_ui.draw_label || !g_ui.paper_button || !g_ui.same_line || !g_ui.cursor || !g_ui.font_size) {
+        return;
+    }
+
+    const float unit = g_ui.font_size();
+    const float line_h = (row_height > unit * 1.4f) ? row_height : unit * 1.8f;
+    bool dirty = false;
+
+    if (g_ui.paper_button("Vol -10%###qh_vdown", 0u, 0u, 0.85f, nullptr)) {
+        g_bindings.audio_volume_pct = (g_bindings.audio_volume_pct > 10u) ? (g_bindings.audio_volume_pct - 10u) : 0u;
+        dirty = true;
+    }
+    g_ui.same_line(0.0f, unit * 0.35f);
+    if (g_ui.paper_button("Vol +10%###qh_vup", 0u, 0u, 0.85f, nullptr)) {
+        g_bindings.audio_volume_pct = (g_bindings.audio_volume_pct + 10u <= 150u) ? (g_bindings.audio_volume_pct + 10u) : 150u;
+        dirty = true;
+    }
+    g_ui.same_line(0.0f, unit * 0.45f);
+    const char* mute_txt = g_bindings.audio_muted ? "Audio: MUTED###qh_mute" : "Audio: ACTIVE###qh_mute";
+    if (g_ui.paper_button(mute_txt, 0u, g_bindings.audio_muted ? 1u : 0u, 0.85f, nullptr)) {
+        g_bindings.audio_muted = !g_bindings.audio_muted;
+        dirty = true;
+    }
+    g_ui.same_line(0.0f, unit * 0.65f);
+
+    const uint32_t game_pct = static_cast<uint32_t>(read_game_master_volume() * 100.0f + 0.5f);
+    qh::detail::StrCursor sc{g_audio_ui_label, static_cast<int>(sizeof(g_audio_ui_label))};
+    sc.puts("Heli ");
+    sc.put_u32(g_bindings.audio_volume_pct > 150u ? 150u : g_bindings.audio_volume_pct);
+    sc.puts("% (x Game ");
+    sc.put_u32(game_pct);
+    sc.puts("%)");
+
+    const qh_hud::Vec2 lbl_pos = g_ui.cursor();
+    g_ui.draw_label(0, {lbl_pos.x, lbl_pos.y + unit * 0.25f}, g_audio_ui_label, 0.0f, 0);
+    if (g_ui.set_cursor) {
+        g_ui.set_cursor({lbl_pos.x, lbl_pos.y + line_h});
+    }
+
+    if (dirty) save_config();
+}
+
 } // namespace
 
 extern "C" {
@@ -2093,6 +2169,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_jolt_set_active = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
     g_avatar_seat_sync = reinterpret_cast<AvatarSeatSyncFn>(api->resolve_rva(g_build->avatar_seat_sync));
     g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
+    g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
     g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
 
     g_phys_add_body           = reinterpret_cast<PhysAddBodyFn>(api->resolve_rva(g_build->phys_add_body));
@@ -2254,6 +2331,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     if (api->register_graphics_row(&on_graphics_row, nullptr) != DT_MOD_OK) {
         api->log(DT_LOG_WARN, kLogTag, "Failed to register QH-400 row in Graphics settings");
+    }
+    if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {
+        api->register_mod_settings_section("QH-400 HELICOPTER", &on_mod_settings_ui, nullptr);
     }
 
     // Optional Vehicle Framework v1.1 bidirectional integration: registers QH-400 with

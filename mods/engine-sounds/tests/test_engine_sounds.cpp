@@ -204,7 +204,69 @@ int main() {
     pool.mix_pcm16(dist_pcm, 1024u);
     int dist_peak = 0;
     for (int16_t s : dist_pcm) dist_peak = std::max(dist_peak, std::abs(static_cast<int>(s)));
-    assert(dist_peak > 800); // Would have been crushed < 250 under double 1/d^4 attenuation!
+    // Single-stage 1/d^2 rolloff @35m with calibrated kEngineMixTrim + default 70% game volume
+    // stays clearly audible (would have been crushed < 80 under double 1/d^4 attenuation).
+    assert(dist_peak > 250 && dist_peak < 3500);
+
+    // 8b) Verify live Dirt Town Settings::volume tracking, calibrated loudness bounds, & runtime mute
+    {
+        uint32_t h_cal = pool.acquire_voice("hauler_diesel");
+        assert(h_cal != 0u);
+        DtEngineVoiceInput ci{};
+        ci.dt = 1.0f / 60.0f; ci.throttle = 0.85f; ci.external_load = 0.75f;
+        ci.override_speed_mps = -1.0f; ci.gear_mode = 2u; ci.running_hint = 1u; ci.active = 1u;
+        for (int s = 0; s < 60; ++s) pool.update_voice(h_cal, ci);
+
+        auto measure_db = [&](float gvol, bool rmuted, double& out_rms_db, double& out_pk_db) {
+            pool.game_master_volume = gvol;
+            pool.runtime_muted = rmuted;
+            int16_t tmp[1024]{};
+            // Settle 3.5 ms gain ramp first
+            pool.mix_pcm16(tmp, 1024u);
+            double sq = 0.0, pk = 0.0;
+            constexpr int kBlocks = 24; // ~0.5 s
+            for (int b = 0; b < kBlocks; ++b) {
+                pool.mix_pcm16(tmp, 1024u);
+                for (int16_t s : tmp) {
+                    const double v = static_cast<double>(s) / 32768.0;
+                    sq += v * v;
+                    pk = std::max(pk, std::fabs(v));
+                }
+            }
+            const double rms = std::sqrt(sq / static_cast<double>(kBlocks * 1024));
+            out_rms_db = (rms > 1e-9) ? 20.0 * std::log10(rms) : -180.0;
+            out_pk_db  = (pk > 1e-9)  ? 20.0 * std::log10(pk)  : -180.0;
+        };
+
+        // 0% Dirt Town Volume or runtime mute (pause/minimize/AudioManager muted) -> exact zero silence
+        pool.game_master_volume = 0.0f;
+        pool.runtime_muted = false;
+        assert(!pool.has_active_output());
+        int16_t zbuf[1024]{};
+        pool.mix_pcm16(zbuf, 1024u);
+        for (int16_t s : zbuf) assert(s == 0);
+
+        pool.game_master_volume = 0.70f;
+        pool.runtime_muted = true;
+        assert(!pool.has_active_output());
+        pool.mix_pcm16(zbuf, 1024u);
+        for (int16_t s : zbuf) assert(s == 0);
+        assert(!pool.settings.muted); // runtime mute must not alter persisted user mute
+
+        // Calibrated loudness at default 70% matches stock Dirt Town heavy equipment (-26..-34 dBFS)
+        double rms_70 = 0.0, pk_70 = 0.0, rms_12 = 0.0, pk_12 = 0.0;
+        measure_db(0.70f, false, rms_70, pk_70);
+        measure_db(0.123f, false, rms_12, pk_12);
+        std::printf("[PASS] Engine calibration @70%%: RMS=%.1f dBFS Peak=%.1f dBFS | @12.3%%: RMS=%.1f dBFS\n",
+                    rms_70, pk_70, rms_12);
+        assert(rms_70 <= -26.0 && rms_70 >= -35.0 && pk_70 <= -15.0);
+        const double drop_db = rms_70 - rms_12;
+        assert(drop_db > 13.5 && drop_db < 16.5);
+
+        pool.game_master_volume = dt_eng_mod::EngineVoicePool::kDefaultGameVolume;
+        pool.runtime_muted = false;
+        pool.release_voice(h_cal);
+    }
 
     bi.surface_gravel = 1.0f; // Loose gravel -> gravel scrub gain MUST rise!
     for (int s = 0; s < 15; ++s) pool.update_voice(h_buggy, bi);

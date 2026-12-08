@@ -441,6 +441,8 @@ struct HeliBindings {
     ControlLayout layout = ControlLayout::DualHand;
     MouseCyclicMode mouse_cyclic = MouseCyclicMode::HoldLmb;
     bool invert_mouse_y = false;
+    uint32_t audio_volume_pct = 100u; // 0..150% user trim multiplied by Dirt Town's Settings::volume
+    bool audio_muted = false;
     ActionBind actions[ActionCount]{};
     // Cached O(1) scancode mask (index 0..511, Escape=41 always 0) + generation counter.
     alignas(8) uint8_t kbd_mask[512]{};
@@ -727,7 +729,14 @@ struct HeliBindings {
         sc.puts("\"\n");
 
         sc.puts("invert_mouse_y = ");
-        sc.puts(invert_mouse_y ? "true\n\n" : "false\n\n");
+        sc.puts(invert_mouse_y ? "true\n" : "false\n");
+
+        sc.puts("audio_volume_pct = ");
+        sc.put_u32(audio_volume_pct > 150u ? 150u : audio_volume_pct);
+        sc.puts("\n");
+
+        sc.puts("audio_muted = ");
+        sc.puts(audio_muted ? "true\n\n" : "false\n\n");
 
         char tok[32];
         for (int i = 0; i < ActionCount; ++i) {
@@ -757,6 +766,8 @@ struct HeliBindings {
     void load_from_toml(const char* buf, size_t len) {
         ControlLayout start_layout = ControlLayout::DualHand;
         reset_all(start_layout);
+        audio_volume_pct = 100u;
+        audio_muted = false;
         if (!buf || len == 0) return;
 
         int cur_act = -1;
@@ -832,6 +843,13 @@ struct HeliBindings {
                     else mouse_cyclic = MouseCyclicMode::HoldLmb;
                 } else if (detail::ieq_range(k, k_end, "invert_mouse_y")) {
                     invert_mouse_y = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
+                } else if (detail::ieq_range(k, k_end, "audio_volume_pct")) {
+                    uint16_t parsed_pct = 100u;
+                    if (detail::parse_u16(v, vn, parsed_pct)) {
+                        audio_volume_pct = (parsed_pct > 150u) ? 150u : static_cast<uint32_t>(parsed_pct);
+                    }
+                } else if (detail::ieq_range(k, k_end, "audio_muted")) {
+                    audio_muted = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
                 }
             } else {
                 bool is_kb = detail::ieq_range(k, k_end, "kb");

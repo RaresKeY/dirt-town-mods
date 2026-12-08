@@ -89,6 +89,9 @@ struct EngineSoundsBuildTable {
     uint32_t audio_mutex_lock;       /* Optional: 0 if unavailable */
     uint32_t audio_mutex_unlock;
     uint32_t settings_dir;
+    uint32_t get_settings;
+    uint32_t off_settings_volume;
+    uint32_t menu_open_flag;
     uint32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t ui_draw_label;
@@ -98,6 +101,7 @@ struct EngineSoundsBuildTable {
     uint32_t ui_set_cursor;
     uint32_t ui_available;
     uint32_t ui_font_size;
+    uint32_t off_audio_muted;
     uint32_t off_audio_mutex;
     uint32_t off_audio_voices;
     uint32_t voice_stride;
@@ -108,11 +112,11 @@ constexpr EngineSoundsBuildTable kBuild27184849 = {
     0xA9E786u, 0x13D1FC0u,
     0xA5C083u, 0xA58ED0u,
     0x18D40C0u, 0x18D42F0u,
-    0x647610u,
+    0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
     0x73200u, 0x780E0u,
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u,
     0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x17DC9F0u,
-    0x1AB8u, 0x1B40u, 0x1AE0u,
+    0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27140130 = {
@@ -120,11 +124,11 @@ constexpr EngineSoundsBuildTable kBuild27140130 = {
     0x0u, 0x0u,
     0x0u, 0x0u,
     0x0u, 0x0u,
-    0x617550u,
+    0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
     0x0u, 0x0u,
     0x126B6E0u, 0x1296150u, 0x176E9C0u,
     0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x17696B0u,
-    0x1AB8u, 0x1B40u, 0x1AE0u,
+    0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
 };
 
 struct DtCamera {
@@ -163,6 +167,8 @@ using AudioMixBlockFn = float (WIN_ABI *)(void*, int);
 using AudioMutexLockFn = int (WIN_ABI *)(void*);
 using AudioMutexUnlockFn = void (WIN_ABI *)(void*);
 using SettingsDirFn = const StockPath* (WIN_ABI *)();
+using GetSettingsFn = const void* (WIN_ABI *)();
+using SdlPollEventFn = bool (WIN_ABI *)(void*);
 using SdlOpenAudioStreamFn = void* (WIN_ABI *)(uint32_t, const SdlAudioSpec*, void*, void*);
 using SdlPutAudioDataFn = bool (WIN_ABI *)(void*, const void*, int);
 using SdlResumeAudioFn = bool (WIN_ABI *)(void*);
@@ -185,6 +191,7 @@ const EngineSoundsBuildTable* g_build = &kBuild27184849;
 
 void* g_orig_update_camera = nullptr;
 void* g_orig_destroy_gpu = nullptr;
+void* g_orig_poll_event = nullptr;
 void* g_orig_audio_set_cb = nullptr;
 void* g_orig_audio_mix_block = nullptr;
 
@@ -206,6 +213,9 @@ SdlSaveFileFn* g_sdl_save_file_slot = nullptr;
 SdlRenamePathFn* g_sdl_rename_path_slot = nullptr;
 SdlFreeFn* g_sdl_free_slot = nullptr;
 SettingsDirFn g_settings_dir = nullptr;
+GetSettingsFn g_get_settings = nullptr;
+const uint8_t* g_menu_open_flag = nullptr;
+bool g_window_minimized = false;
 UiDrawLabelFn g_ui_draw_label = nullptr;
 UiPaperButtonFn g_ui_paper_button = nullptr;
 UiSameLineFn g_ui_same_line = nullptr;
@@ -503,6 +513,37 @@ void save_config() {
     }
 }
 
+float read_game_master_volume() {
+    if (!g_get_settings) return dt_eng_mod::EngineVoicePool::kDefaultGameVolume;
+    const auto* settings = static_cast<const uint8_t*>(g_get_settings());
+    if (!settings) return dt_eng_mod::EngineVoicePool::kDefaultGameVolume;
+    const float vol = *reinterpret_cast<const float*>(settings + g_build->off_settings_volume);
+    if (!dt_eng::isfinite_f(vol)) return dt_eng_mod::EngineVoicePool::kDefaultGameVolume;
+    return dt_eng::clampf(vol, 0.0f, 1.5f);
+}
+
+bool is_stock_audio_muted() {
+    if (__atomic_load_n(&g_audio_shutting_down, __ATOMIC_ACQUIRE) != 0u) return true;
+    const auto* audio_obj = static_cast<const uint8_t*>(__atomic_load_n(&g_stock_audio_obj, __ATOMIC_ACQUIRE));
+    if (!audio_obj || g_build->off_audio_muted == 0u) return false;
+    return audio_obj[g_build->off_audio_muted] != 0u;
+}
+
+bool WIN_ABI hook_sdl_poll_event(void* ev) {
+    auto orig = reinterpret_cast<SdlPollEventFn>(g_orig_poll_event);
+    if (!orig || !orig(ev)) return false;
+    if (ev) {
+        const uint32_t type = *reinterpret_cast<const uint32_t*>(ev);
+        if (type == 0x206u /* SDL_EVENT_WINDOW_MINIMIZED */) {
+            g_window_minimized = true;
+        } else if (type == 0x209u /* RESTORED */ || type == 0x208u /* MAXIMIZED */
+                || type == 0x202u /* SHOWN */ || type == 0x20Eu /* FOCUS_GAINED */) {
+            g_window_minimized = false;
+        }
+    }
+    return true;
+}
+
 void ensure_audio_stream() {
     if (g_audio_stream || g_audio_stream_tried || !g_sdl_open_audio || !g_sdl_resume_audio) return;
     g_audio_stream_tried = true;
@@ -514,6 +555,8 @@ void ensure_audio_stream() {
 }
 
 void pump_audio_stream() {
+    if (!g_pool.has_active_output()) return;
+    if (!g_audio_stream) ensure_audio_stream();
     if (!g_audio_stream || !g_sdl_get_queued || !g_sdl_put_audio) return;
     int queued = g_sdl_get_queued(g_audio_stream);
     int chunks = 0;
@@ -767,7 +810,6 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     load_config_once();
     ensure_builtin_banks_loaded();
-    ensure_audio_stream();
 
     if (world != g_last_world) {
         g_last_world = world;
@@ -786,9 +828,16 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_pool.listener_pos[2] = static_cast<float>(camera->pos_z);
     }
 
-    if (!paused) {
+    g_pool.game_master_volume = read_game_master_volume();
+    const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || (paused != 0u);
+    const bool muted_now = menu_open || g_window_minimized || is_stock_audio_muted();
+    g_pool.runtime_muted = muted_now;
+
+    if (!muted_now) {
         sync_stock_mirror_voices(dt);
         pump_audio_stream();
+    } else {
+        g_pool.smoothed_master_gain = 0.0f;
     }
 }
 
@@ -849,7 +898,9 @@ void on_mod_settings_ui(float row_height, void*) {
     g_ui_label_buf[0] = '\0';
     cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "Gain ");
     append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), static_cast<uint32_t>(g_pool.settings.master_gain * 100.0f + 0.5f));
-    cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "% | Voices ");
+    cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "% (x Game ");
+    append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), static_cast<uint32_t>(read_game_master_volume() * 100.0f + 0.5f));
+    cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "%) | Voices ");
     append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), g_pool.count_mixed_voices());
     cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "/");
     append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), g_pool.count_in_use_voices());
@@ -972,6 +1023,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_sdl_rename_path_slot = reinterpret_cast<SdlRenamePathFn*>(api->resolve_rva(0x1AE6630u + sd));
     g_sdl_free_slot = reinterpret_cast<SdlFreeFn*>(api->resolve_rva(0x1AE6FC0u + sd));
     g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
+    g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
+    g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(g_build->ui_paper_button));
@@ -993,6 +1046,12 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     rc = api->hook_sdl_thunk(
         0x135C410u + td, 0x1AE53A8u + sd,
         reinterpret_cast<void*>(&hook_destroy_gpu_device), &g_orig_destroy_gpu
+    );
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_sdl_thunk(
+        0x135E690u + td, 0x1AE6488u + sd,
+        reinterpret_cast<void*>(&hook_sdl_poll_event), &g_orig_poll_event
     );
     if (rc != DT_MOD_OK) return rc;
 

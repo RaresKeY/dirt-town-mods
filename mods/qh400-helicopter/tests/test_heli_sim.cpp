@@ -142,6 +142,8 @@ int main() {
         b.set_pad_bind(qh::ActHoverHold, 0, qh::pad_btn(10));    // RB
         check(b.generation > gen_before, "Binding mutators bump generation");
         b.invert_mouse_y = true;
+        b.audio_volume_pct = 60u;
+        b.audio_muted = true;
         char toml_buf[4096]{};
         size_t toml_len = b.write_toml(toml_buf, sizeof(toml_buf));
         check(toml_len > 100 && toml_len < sizeof(toml_buf), "TOML export non-empty and fits buffer");
@@ -150,6 +152,19 @@ int main() {
         loaded.load_from_toml(toml_buf, toml_len);
         check(loaded.layout == qh::ControlLayout::DualHand, "Reloaded layout matches DualHand");
         check(loaded.invert_mouse_y, "Reloaded invert_mouse_y preserved");
+        check(loaded.audio_volume_pct == 60u && loaded.audio_muted, "Reloaded audio_volume_pct and audio_muted preserved");
+        // Resetting control bindings must not wipe saved audio volume/mute preferences
+        loaded.reset_all(qh::ControlLayout::DualHand);
+        check(loaded.audio_volume_pct == 60u && loaded.audio_muted, "reset_all preserves audio preferences");
+        loaded.load_from_toml(toml_buf, toml_len);
+        // Out-of-range audio_volume_pct clamps to 150%
+        {
+            qh::HeliBindings clamped;
+            const char* hi_toml = "audio_volume_pct = 999\nlayout = \"dual_hand\"\n";
+            clamped.load_from_toml(hi_toml, std::strlen(hi_toml));
+            check(clamped.audio_volume_pct == 150u && !clamped.audio_muted,
+                  "audio_volume_pct clamps to 150% and survives layout key");
+        }
         check(loaded.actions[qh::ActCollectiveUp].kb[0] == qh::key_bind(21), "Reloaded custom R collective bind");
         check(loaded.actions[qh::ActLights].kb[1] == qh::mouse_bind(4), "Reloaded Mouse4 searchlight bind");
         check(loaded.actions[qh::ActHoverHold].pad[0] == qh::pad_btn(10), "Reloaded RB hover pad bind");
@@ -182,6 +197,7 @@ int main() {
         legacy.load_from_toml(old_toml, std::strlen(old_toml));
         check(legacy.layout == qh::ControlLayout::ClassicWasd, "Legacy TOML switches to ClassicWasd preset");
         check(legacy.actions[qh::ActYawLeft].kb[0] == qh::key_bind(20), "ClassicWasd preset sets Q yaw left");
+        check(legacy.audio_volume_pct == 100u && !legacy.audio_muted, "Legacy TOML defaults audio to 100% unmuted");
 
         // Logical flight axes step simulation cleanly
         qh::HeliState hl;
@@ -246,6 +262,120 @@ int main() {
         int muted_peak = 0;
         for (int16_t s : muted_pcm) muted_peak = std::max(muted_peak, std::abs(static_cast<int>(s)));
         check(muted_peak == 0, "Muted audio mixer outputs exact silence even with active one-shot");
+
+        // 12b) Verify master volume scaling, calibrated loudness bounds, cab insulation, and distance rolloff
+        {
+            auto load_clip = [](const char* rel, std::vector<uint8_t>& storage, qh_audio::WavClip& clip) {
+                std::ifstream f(rel, std::ios::binary);
+                if (!f.is_open()) f.open(std::string("mods/qh400-helicopter/") + rel, std::ios::binary);
+                storage.assign((std::istreambuf_iterator<char>(f)), {});
+                check(qh_audio::parse_pcm16_wav(storage.data(), static_cast<uint32_t>(storage.size()), clip), rel);
+            };
+            std::vector<uint8_t> b_te, b_tc, b_se, b_sc, b_ue, b_uc, b_tl, b_st;
+            qh_audio::HeliAudioMixer cal;
+            load_clip("assets/audio/rotor_thump_ext.wav", b_te, cal.thump_ext.clip);
+            load_clip("assets/audio/rotor_thump_cab.wav", b_tc, cal.thump_cab.clip);
+            load_clip("assets/audio/rotor_slap_ext.wav",  b_se, cal.slap_ext.clip);
+            load_clip("assets/audio/rotor_slap_cab.wav",  b_sc, cal.slap_cab.clip);
+            load_clip("assets/audio/turbine_ext.wav",     b_ue, cal.turb_ext.clip);
+            load_clip("assets/audio/turbine_cab.wav",     b_uc, cal.turb_cab.clip);
+            load_clip("assets/audio/tail_rotor_ext.wav",  b_tl, cal.tail_ext.clip);
+            load_clip("assets/audio/turbine_start.wav",   b_st, cal.start_shot.clip);
+
+            auto measure_rms_peak = [&](const qh::HeliState& st, float dist, float mvol, double& out_rms_db, double& out_pk_db) {
+                cal.update_params(st, dist, false, mvol);
+                std::vector<int16_t> buf(48000);
+                // Settle gain ramp first (~40 ms), then measure 1 second of steady mix
+                cal.render_pcm16(buf.data(), 2048u);
+                cal.render_pcm16(buf.data(), static_cast<uint32_t>(buf.size()));
+                double sq = 0.0;
+                double pk = 0.0;
+                for (int16_t s : buf) {
+                    const double v = static_cast<double>(s) / 32768.0;
+                    sq += v * v;
+                    pk = std::max(pk, std::fabs(v));
+                }
+                const double rms = std::sqrt(sq / static_cast<double>(buf.size()));
+                out_rms_db = (rms > 1e-9) ? (20.0 * std::log10(rms)) : -180.0;
+                out_pk_db  = (pk > 1e-9)  ? (20.0 * std::log10(pk))  : -180.0;
+            };
+
+            qh::HeliState hover_h;
+            hover_h.spawned = true;
+            hover_h.occupied = true;
+            hover_h.cab_camera = false;
+            hover_h.turbine_running = true;
+            hover_h.turbine_n2 = 1.0f;
+            hover_h.rotor_nr = 1.0f;
+            hover_h.collective = 0.7f;
+            hover_h.blade_slap = 0.5f;
+            hover_h.torque_pct = 75.0f;
+            hover_h.pedal_cmd = 0.3f;
+            hover_h.door_frac = 0.0f;
+
+            // Game Volume = 0% must produce exact silence and report inactive output
+            cal.update_params(hover_h, 13.0f, false, 0.0f);
+            check(!cal.has_active_output(hover_h), "Zero game volume suppresses active audio output");
+            int16_t zbuf[128]{};
+            cal.render_pcm16(zbuf, 128u);
+            int zpk = 0;
+            for (int16_t s : zbuf) zpk = std::max(zpk, std::abs(static_cast<int>(s)));
+            check(zpk == 0, "Zero game volume outputs exact silence");
+
+            // Calibrated loudness at Dirt Town default Volume = 70% matches stock heavy equipment (-29..-33 dBFS)
+            double rms_70 = 0.0, pk_70 = 0.0;
+            measure_rms_peak(hover_h, 13.0f, 0.70f, rms_70, pk_70);
+            std::printf("QH-400 calibrated hover EXT @70%%: RMS=%.1f dBFS Peak=%.1f dBFS\n", rms_70, pk_70);
+            check(rms_70 <= -29.0 && rms_70 >= -36.0 && pk_70 <= -17.0,
+                  "Hover EXT loudness at 70% volume matches Dirt Town vehicle mix");
+
+            // Low game volume (12.3%) tracks Dirt Town Settings::volume proportionally (~-15 dB below 70%)
+            double rms_12 = 0.0, pk_12 = 0.0;
+            measure_rms_peak(hover_h, 13.0f, 0.123f, rms_12, pk_12);
+            const double drop_db = rms_70 - rms_12;
+            check(drop_db > 13.5 && drop_db < 16.5, "Low Settings::volume scales QH-400 output proportionally");
+
+            // Max maneuver stays bounded without blasting or harsh clipping
+            qh::HeliState max_h = hover_h;
+            max_h.collective = 1.0f;
+            max_h.blade_slap = 1.0f;
+            max_h.torque_pct = 100.0f;
+            max_h.pedal_cmd = 1.0f;
+            double rms_max = 0.0, pk_max = 0.0;
+            measure_rms_peak(max_h, 13.0f, 0.70f, rms_max, pk_max);
+            check(rms_max <= -27.0 && pk_max <= -15.0, "Max maneuver EXT stays within Dirt Town mix ceiling");
+
+            // Enclosed cab is quieter than chase exterior, and opening crew doors increases cab presence
+            qh::HeliState cab_h = hover_h;
+            cab_h.cab_camera = true;
+            cab_h.door_frac = 0.0f;
+            double rms_cab_closed = 0.0, pk_cab_closed = 0.0;
+            measure_rms_peak(cab_h, 0.0f, 0.70f, rms_cab_closed, pk_cab_closed);
+            cab_h.door_frac = 1.0f;
+            double rms_cab_open = 0.0, pk_cab_open = 0.0;
+            measure_rms_peak(cab_h, 0.0f, 0.70f, rms_cab_open, pk_cab_open);
+            check(rms_cab_closed < rms_70 - 2.0, "Closed cockpit is quieter than chase exterior");
+            check(rms_cab_open > rms_cab_closed + 1.5, "Opening crew doors increases cockpit rotor presence");
+
+            // On-foot distance attenuation rolls off cleanly between 5m and 25m
+            qh::HeliState ext_h = hover_h;
+            ext_h.occupied = false;
+            double rms_5m = 0.0, pk_5m = 0.0, rms_25m = 0.0, pk_25m = 0.0;
+            measure_rms_peak(ext_h, 5.0f, 0.70f, rms_5m, pk_5m);
+            measure_rms_peak(ext_h, 25.0f, 0.70f, rms_25m, pk_25m);
+            check(rms_5m - rms_25m > 8.0, "On-foot rotor loudness rolls off cleanly with distance");
+
+            // One-shot start audio also obeys distance and master volume
+            qh::HeliState shot_h{};
+            shot_h.spawned = true;
+            shot_h.occupied = false;
+            shot_h.trig_sound_start = true;
+            double rms_s5 = 0.0, pk_s5 = 0.0, rms_s30 = 0.0, pk_s30 = 0.0;
+            measure_rms_peak(shot_h, 5.0f, 0.70f, rms_s5, pk_s5);
+            cal.start_shot.active = false;
+            measure_rms_peak(shot_h, 30.0f, 0.70f, rms_s30, pk_s30);
+            check(rms_s5 > -45.0 && rms_s5 - rms_s30 > 10.0, "Turbine start one-shot attenuates with distance");
+        }
 
         // 13) Verify paper_button_em_pad converts target pixel widths to bounded em-padding (never raw pixels)
         qh_hud::ImGuiApi fake_ui{};

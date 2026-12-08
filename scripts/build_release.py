@@ -84,7 +84,9 @@ def _plugin_needs_dxc(mod_dir: Path) -> bool:
         token in text
         for token in (
             "compile_motion_shaders", "compile_qh400_shaders", "compile_vf_shaders",
+            "compile_outline_shaders",
             "build_dlss_dll", "build_fsr_dll", "build_qh400_dll", "build_vehicle_framework_dll",
+            "build_outlines_dll",
         )
     )
 
@@ -308,6 +310,12 @@ def build_plugin_zip(
             vf_shader_dir.mkdir(exist_ok=True)
             vf_shaders = builder.compile_vf_shaders(dxc_path, vf_shader_dir, mod_dir / "src")
             builder.build_vehicle_framework_dll(built_dll, vf_shaders)
+        elif hasattr(builder, "build_outlines_dll"):
+            assert dxc_path is not None, "DXC binary is required to compile outlines HLSL shaders"
+            out_shader_dir = work_dir / "outlines_shaders"
+            out_shader_dir.mkdir(exist_ok=True)
+            out_shaders = builder.compile_outline_shaders(dxc_path, out_shader_dir, mod_dir / "shaders")
+            builder.build_outlines_dll(built_dll, out_shaders)
         else:
             assert shaders is not None
             if hasattr(builder, "build_dlss_dll"):
@@ -361,11 +369,23 @@ def build_plugin_zip(
             b"mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png)",
         )
         entries["README.md"] = (readme, mode)
+    if spec.slug == "outlines":
+        readme, mode = entries["README.md"]
+        readme = readme.replace(
+            b"](outlines-benchmarks.png)",
+            b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+            b"mods/outlines/outlines-benchmarks.png)",
+        )
+        entries["README.md"] = (readme, mode)
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
     for src_file in sorted((mod_dir / "src").iterdir()):
         if src_file.is_file():
             entries[f"src/{src_file.name}"] = read_entry(src_file)
+    if (mod_dir / "shaders").is_dir():
+        for sh_file in sorted((mod_dir / "shaders").iterdir()):
+            if sh_file.is_file():
+                entries[f"shaders/{sh_file.name}"] = read_entry(sh_file)
     for rel_asset in manifest.get("assets", []):
         asset_path = mod_dir / rel_asset
         entries[rel_asset] = read_entry(asset_path)

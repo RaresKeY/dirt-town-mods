@@ -82,12 +82,20 @@ inline bool parse_pcm16_wav(const uint8_t* bytes, uint32_t len, WavClip& out) {
 }
 
 struct HeliAudioMixer {
+    // Internal mix trim calibrated to Dirt Town's stock heavy equipment (audio.toml engine*vehicle
+    // gain), accounting for mono-to-stereo upmix (+3 dB) before applying live Settings::volume.
+    static constexpr float kMixTrim = 0.34f;
+    static constexpr float kDefaultMasterVolume = 0.70f;
+
     LoopVoice thump_ext, thump_cab;
     LoopVoice slap_ext, slap_cab;
     LoopVoice turb_ext, turb_cab;
     LoopVoice tail_ext;
     OneShotVoice start_shot, stop_shot, touch_shot;
     bool output_muted = false;
+    float target_master_gain = 0.0f;
+    float current_master_gain = 0.0f;
+    float last_shot_atten = 1.0f;
 
     void stop_all() {
         thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
@@ -96,75 +104,113 @@ struct HeliAudioMixer {
         stop_shot.active = false;
         touch_shot.active = false;
         output_muted = true;
+        target_master_gain = 0.0f;
+        current_master_gain = 0.0f;
     }
 
     bool has_active_output(const qh::HeliState& h) const {
         if (output_muted || !h.spawned) return false;
+        if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
         return h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
             || start_shot.active || stop_shot.active || touch_shot.active;
     }
 
-    void update_params(const qh::HeliState& h, float listener_dist_m, bool muted) {
-        output_muted = muted || !h.spawned;
+    void update_params(const qh::HeliState& h, float listener_dist_m, bool muted,
+                       float master_volume = kDefaultMasterVolume) {
+        const float safe_vol = (master_volume == master_volume)
+            ? qh::clampf(master_volume, 0.0f, 2.25f)
+            : kDefaultMasterVolume;
+        const float safe_dist = (listener_dist_m == listener_dist_m && listener_dist_m > 0.0f)
+            ? listener_dist_m
+            : 0.0f;
+
+        const bool eff_muted = muted || !h.spawned || safe_vol <= 0.0001f;
+        output_muted = eff_muted;
         if (!h.spawned) {
             stop_all();
             return;
         }
-        if (h.trig_sound_start && !muted) start_shot.trigger(0.45f);
-        if (h.trig_sound_stop && !muted) stop_shot.trigger(0.42f);
-        if (h.last_touchdown_speed > 0.5f && !muted) {
-            touch_shot.trigger(qh::clampf(h.last_touchdown_speed * 0.14f, 0.18f, 0.65f));
+
+        // Real distance rolloff for both chase camera and on-foot listening; pilot cab sits inside
+        // the insulated cockpit and opens up smoothly as crew doors swing open.
+        float dist_atten = 1.0f;
+        if (h.occupied && h.cab_camera) {
+            dist_atten = 1.0f;
+        } else if (h.occupied) {
+            dist_atten = qh::clampf(1.0f / (1.0f + safe_dist * safe_dist * 0.0018f), 0.58f, 0.88f);
+        } else {
+            dist_atten = 1.0f / (1.0f + safe_dist * safe_dist * 0.0045f);
         }
 
-        if (muted) {
+        const float cab = (h.occupied && h.cab_camera) ? 1.0f : 0.0f;
+        const float door_open = qh::clampf(h.door_frac, 0.0f, 1.0f);
+        const float cab_atten = 0.54f + 0.08f * door_open;
+        const float ext = (1.0f - cab) + cab * (0.40f * door_open);
+        last_shot_atten = dist_atten * ((cab > 0.5f) ? (cab_atten + 0.18f * door_open) : 1.0f);
+
+        if (h.trig_sound_start && !eff_muted) start_shot.trigger(0.38f);
+        if (h.trig_sound_stop && !eff_muted) stop_shot.trigger(0.34f);
+        if (h.last_touchdown_speed > 0.5f && !eff_muted) {
+            touch_shot.trigger(qh::clampf(h.last_touchdown_speed * 0.11f, 0.14f, 0.48f));
+        }
+
+        if (eff_muted) {
             thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
             turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
+            target_master_gain = 0.0f;
+            current_master_gain = 0.0f;
             return;
         }
 
-        float dist_atten = h.occupied ? 1.0f : (1.0f / (1.0f + listener_dist_m * listener_dist_m * 0.0022f));
-        float cab = (h.occupied && h.cab_camera) ? 1.0f : 0.0f;
-        float ext = 1.0f - cab;
+        target_master_gain = safe_vol * kMixTrim;
 
-        float nr = qh::clampf(h.rotor_nr, 0.0f, 1.15f);
-        float n2 = qh::clampf(h.turbine_n2, 0.0f, 1.05f);
-        float rotor_env = qh::smoothstep(0.03f, 0.35f, nr);
-        float rotor_pitch = qh::clampf(0.28f + 0.72f * nr, 0.25f, 1.25f);
-        float turb_env = qh::smoothstep(0.06f, 0.45f, n2);
-        float turb_pitch = qh::clampf(0.55f + 0.48f * n2, 0.50f, 1.18f);
+        const float nr = qh::clampf(h.rotor_nr, 0.0f, 1.15f);
+        const float n2 = qh::clampf(h.turbine_n2, 0.0f, 1.05f);
+        const float coll = qh::clampf(h.collective, 0.0f, 1.0f);
+        const float slap = qh::clampf(h.blade_slap, 0.0f, 1.0f);
+        const float torque = qh::clampf(h.torque_pct * 0.01f, 0.0f, 1.25f);
+        const float rotor_env = qh::smoothstep(0.03f, 0.35f, nr);
+        const float rotor_pitch = qh::clampf(0.28f + 0.72f * nr, 0.25f, 1.25f);
+        const float turb_env = qh::smoothstep(0.06f, 0.45f, n2);
+        const float turb_pitch = qh::clampf(0.55f + 0.48f * n2, 0.50f, 1.18f);
 
-        float thump_lvl = rotor_env * (0.34f + 0.16f * h.collective) * dist_atten;
-        float slap_lvl = rotor_env * (0.08f + 0.36f * h.blade_slap + 0.12f * h.collective) * dist_atten;
-        float turb_lvl = turb_env * (0.18f + 0.08f * (h.torque_pct * 0.01f)) * dist_atten;
-        float tail_lvl = rotor_env * (0.14f + 0.14f * qh::absf(h.pedal_cmd)) * dist_atten * ext;
+        const float thump_lvl = rotor_env * (0.30f + 0.16f * coll) * dist_atten;
+        const float slap_lvl = rotor_env * (0.06f + 0.30f * slap + 0.10f * coll) * dist_atten;
+        const float turb_lvl = turb_env * (0.14f + 0.07f * torque) * dist_atten;
+        const float tail_lvl = rotor_env * (0.10f + 0.10f * qh::absf(h.pedal_cmd)) * dist_atten * ext;
 
         thump_ext.gain = thump_lvl * ext; thump_ext.pitch = rotor_pitch;
-        thump_cab.gain = thump_lvl * cab * 0.82f; thump_cab.pitch = rotor_pitch;
+        thump_cab.gain = thump_lvl * cab * cab_atten; thump_cab.pitch = rotor_pitch;
         slap_ext.gain = slap_lvl * ext; slap_ext.pitch = rotor_pitch;
-        slap_cab.gain = slap_lvl * cab * 0.75f; slap_cab.pitch = rotor_pitch;
+        slap_cab.gain = slap_lvl * cab * (cab_atten * 0.88f); slap_cab.pitch = rotor_pitch;
         turb_ext.gain = turb_lvl * ext; turb_ext.pitch = turb_pitch;
-        turb_cab.gain = turb_lvl * cab * 0.85f; turb_cab.pitch = turb_pitch;
+        turb_cab.gain = turb_lvl * cab * (cab_atten * 0.95f); turb_cab.pitch = turb_pitch;
         tail_ext.gain = tail_lvl; tail_ext.pitch = qh::clampf(0.35f + 0.65f * nr, 0.30f, 1.25f);
     }
 
     void render_pcm16(int16_t* out, uint32_t frames) {
         if (output_muted) {
             for (uint32_t i = 0; i < frames; ++i) out[i] = 0;
+            current_master_gain = 0.0f;
             return;
         }
         for (uint32_t i = 0; i < frames; ++i) {
-            float mix = 0.0f;
-            mix += thump_ext.sample_step();
-            mix += thump_cab.sample_step();
-            mix += slap_ext.sample_step();
-            mix += slap_cab.sample_step();
-            mix += turb_ext.sample_step();
-            mix += turb_cab.sample_step();
-            mix += tail_ext.sample_step();
-            mix += start_shot.sample_step();
-            mix += stop_shot.sample_step();
-            mix += touch_shot.sample_step();
-            // Soft tanh-like limiter to guarantee zero harsh clipping!
+            // Smooth master gain transitions (~5 ms @ 48 kHz) to avoid clicks on volume/camera changes.
+            current_master_gain += (target_master_gain - current_master_gain) * 0.004f;
+            float loops = 0.0f;
+            loops += thump_ext.sample_step();
+            loops += thump_cab.sample_step();
+            loops += slap_ext.sample_step();
+            loops += slap_cab.sample_step();
+            loops += turb_ext.sample_step();
+            loops += turb_cab.sample_step();
+            loops += tail_ext.sample_step();
+            float shots = 0.0f;
+            shots += start_shot.sample_step();
+            shots += stop_shot.sample_step();
+            shots += touch_shot.sample_step();
+            float mix = (loops + shots * last_shot_atten) * current_master_gain;
+            // Soft tanh-like safety limiter to guarantee zero harsh clipping.
             mix = mix / (1.0f + qh::absf(mix) * 0.35f);
             int32_t s = static_cast<int32_t>(qh::clampf(mix, -0.98f, 0.98f) * 32767.0f);
             out[i] = static_cast<int16_t>(s);

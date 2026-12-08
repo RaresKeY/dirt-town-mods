@@ -706,6 +706,64 @@ def verify_disassembly_struct_contracts(
         [("CurrentWindow +0x1620", r"0x1620\("), ("IDStack.Size +0x148", r"0x148\("), ("dec size", r"subl\s+\$0x1")],
     )
 
+    # 11a. Live Settings::volume reader across all 3 audio mods (qh400-helicopter, engine-sounds, vehicle-framework)
+    rp_prof = profiles.get(f"resolution-picker:kBuild{build_id}")
+    for mod_label, prof in (
+        ("qh400-helicopter", qh_prof),
+        ("engine-sounds", profiles.get(f"engine-sounds:kBuild{build_id}")),
+        ("vehicle-framework", profiles.get(f"vehicle-framework:kBuild{build_id}")),
+    ):
+        if not prof:
+            continue
+        gs_rva = int(prof["get_settings"])  # type: ignore[arg-type]
+        vol_off = int(prof["off_settings_volume"])  # type: ignore[arg-type]
+        if rp_prof and gs_rva != int(rp_prof["settings_call_target"]):  # type: ignore[arg-type]
+            errors.append(
+                f"{mod_label} get_settings 0x{gs_rva:X} != resolution-picker settings_call_target 0x{int(rp_prof['settings_call_target']):X}"
+            )
+        else:
+            vol_slider_rva = 0x12D9184 if build_id == "27184849" else 0x1266D60
+            expect_dis(
+                f"{mod_label} Settings::volume +0x{vol_off:X} in Sound UI slider",
+                vol_slider_rva,
+                0x68,
+                [
+                    (f"read volume +0x{vol_off:x}", rf"0x{vol_off:x}\("),
+                    ("write volume vmovss", rf"vmovss\s+%xmm\d+,\s*0x{vol_off:x}\("),
+                ],
+            )
+
+    # 11b. Outlines Renderer offsets (is_mirror_pass, lit_tex, nd_tex, outlined_tex, point_sampler)
+    out_prof = profiles.get(f"outlines:kBuild{build_id}")
+    if out_prof:
+        om = int(out_prof["off_is_mirror_pass"])  # type: ignore[arg-type]
+        ol = int(out_prof["off_lit_tex"])  # type: ignore[arg-type]
+        ond = int(out_prof["off_nd_tex"])  # type: ignore[arg-type]
+        oo = int(out_prof["off_outlined_tex"])  # type: ignore[arg-type]
+        op = int(out_prof["off_point_sampler"])  # type: ignore[arg-type]
+        expect_dis(
+            f"runFullscreenPass is_mirror_pass=+0x{om:X} render_w/h=+0x140/+0x144",
+            int(out_prof["outline_call_target"]),  # type: ignore[arg-type]
+            0x260,
+            [
+                ("render_w +0x140", r"0x140\("),
+                ("render_h +0x144", r"0x144\("),
+                (f"is_mirror_pass +0x{om:x}", rf"0x{om:x}\("),
+            ],
+        )
+        post_chain_start = 0xC11570 if build_id == "27184849" else 0xBCBC90
+        expect_dis(
+            f"PostChain lit=+0x{ol:X} nd=+0x{ond:X} outlined=+0x{oo:X} pt_smp=+0x{op:X}",
+            post_chain_start,
+            0xB0,
+            [
+                (f"lit_tex +0x{ol:x}", rf"0x{ol:x}\("),
+                (f"nd_tex +0x{ond:x}", rf"0x{ond:x}\("),
+                (f"outlined_tex +0x{oo:x}", rf"0x{oo:x}\("),
+                (f"point_sampler +0x{op:x}", rf"0x{op:x}\("),
+            ],
+        )
+
     # 12..19. Vehicle Framework & Engine Sounds binary struct, .refptr indirection, & return-ABI contracts
     vf_prof = profiles.get(f"vehicle-framework:kBuild{build_id}")
     es_prof = profiles.get(f"engine-sounds:kBuild{build_id}")
@@ -749,6 +807,7 @@ def verify_disassembly_struct_contracts(
             [(f"vmovsd balance +0x{bal_off:x}", rf"vmovsd\s+0x{bal_off:x}\(")],
         )
         mtx_off = int(es_prof["off_audio_mutex"])  # type: ignore[arg-type]
+        muted_off = int(es_prof["off_audio_muted"])  # type: ignore[arg-type]
         expect_dis(
             f"AudioManager MixBlock mutex +0x{mtx_off:X} lock/unlock & float peak return",
             0xA5C020,
@@ -760,6 +819,12 @@ def verify_disassembly_struct_contracts(
                 ("mix_block", r"callq\s+0x140a58ed0"),
                 ("float peak vmaxss", r"vmaxss\s+.*%xmm0"),
             ],
+        )
+        expect_dis(
+            f"AudioManager::MixBlock muted flag +0x{muted_off:X}",
+            0xA59000,
+            0x30,
+            [(f"muted byte +0x{muted_off:x}", rf"0x{muted_off:x}\(")],
         )
         expect_dis(
             "AudioVoice stereo gain smoothing +0x3C/+0x40/+0x44/+0x48/+0x4C/+0x50",

@@ -19,6 +19,7 @@ FORBIDDEN_LOCAL_ONLY_PATHS = ("laws/", "AGENTS.md", "CLAUDE.md")
 DOCUMENTATION_PNGS = {
     "mods/core-optimizations/core-optimizations-benchmarks.png",
     "mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png",
+    "mods/outlines/outlines-benchmarks.png",
     "mods/qh400-helicopter/qh400-showcase.png",
     "mods/tow-optimization/tow-chain-benchmarks.png",
     "mods/tow-optimization/tow-chain-benchmarks-v2.png",
