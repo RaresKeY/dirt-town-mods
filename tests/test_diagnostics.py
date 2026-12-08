@@ -1,0 +1,187 @@
+"""Unit tests for offline, privacy-scrubbed diagnostic support bundle export."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+LOADER_DIR = ROOT / "loader"
+sys.path.insert(0, str(LOADER_DIR))
+
+import diagnostics  # noqa: E402
+
+
+def _make_synthetic_dtmat(version: int = 2) -> bytes:
+    w = 16
+    layers = 20
+    mips = 5
+    arrays = 2
+    per_layer = 0
+    for m in range(mips):
+        mw = max(1, w >> m)
+        per_layer += (((mw + 3) // 4) ** 2 * 16) if version == 2 else (mw * mw * 4)
+    data_bytes = per_layer * layers * arrays
+    hdr = struct.pack("<4s7I", b"DTMT", version, w, w, layers, mips, arrays, data_bytes)
+    return hdr + (b"\x00" * data_bytes)
+
+
+class TestOfflineDiagnostics(unittest.TestCase):
+    def test_privacy_scrubber_redacts_pii_and_preserves_versions(self):
+        fake_home = "/" + "home" + "/alice"
+        fake_win_user = "C:" + "\\" + "Users" + "\\" + "JaneSmith"
+        scrubber = diagnostics.PrivacyScrubber(
+            game_dir=Path(fake_home) / "Steam/steamapps/common/Dirt Town",
+            kit_dir=Path(fake_home) / "kit",
+            data_dir=Path(fake_home) / ".local/share/dt",
+            extra_usernames=("alice", "JaneSmith"),
+            extra_hostnames=("ALICE-PC", "workstation-99"),
+            extra_homes=(Path(fake_home),),
+        )
+        raw = "\n".join([
+            f"Win path: {fake_win_user}\\AppData\\Local\\DirtTown\\dt_mod_loader.log",
+            f"Linux path: {fake_home}/Steam/steamapps/common/Dirt Town/mods/dlss/dlss.dll",
+            "Host: ALICE-PC connected from 192.168.1.42 and 203.0.113.77 (loopback 127.0.0.1 ok)",
+            "Driver version 566.36.0.1 and build v1.2.3.4 must stay intact",
+            "Steam64: 76561198123456789 userdata/987654321/config",
+            "SID: S-1-5-21-3623811015-3361044348-30300820-1013",
+            "Email: alice.dev@example.com MAC: AA:BB:CC:DD:EE:FF",
+            "IPv6: 2001:0db8:85a3:0000:0000:8a2e:0370:7334 time 05:42:19",
+            "Auth: Bearer superSecretToken1234567890 password=mySecretPass123",
+        ])
+        scrubbed = scrubber.scrub(raw)
+
+        # Verify all PII removed
+        for forbidden in (
+            "JaneSmith", "alice", "ALICE-PC", "192.168.1.42", "203.0.113.77",
+            "76561198123456789", "987654321", "S-1-5-21-", "example.com",
+            "AA:BB:CC:DD:EE:FF", "2001:0db8", "superSecretToken", "mySecretPass123",
+        ):
+            self.assertNotIn(forbidden, scrubbed, f"Failed to scrub {forbidden!r}:\n{scrubbed}")
+
+        # Verify useful non-PII diagnostic strings preserved
+        self.assertIn("<GAME_DIR>/mods/dlss/dlss.dll", scrubbed)
+        self.assertIn("127.0.0.1", scrubbed)
+        self.assertIn("Driver version 566.36.0.1", scrubbed)
+        self.assertIn("v1.2.3.4", scrubbed)
+        self.assertIn("05:42:19", scrubbed)
+        self.assertEqual(scrubber.audit_text("sample", scrubbed), [])
+        self.assertGreaterEqual(scrubber.stats.total, 10)
+
+        # Self-audit must catch an artificially injected leak
+        leaks = scrubber.audit_text("bad", "leaked 76561198123456789 and alice")
+        self.assertGreaterEqual(len(leaks), 2)
+
+    def test_export_bundle_collects_diagnoses_scrubs_and_excludes_sensitive_files(self):
+        with tempfile.TemporaryDirectory(prefix="dt-diag-test-") as td:
+            root = Path(td)
+            steamapps = root / "steamapps"
+            game_dir = steamapps / "common" / "Dirt Town"
+            compat_pfx = steamapps / "compatdata" / "5275590" / "pfx"
+            kit_dir = root / "kit"
+            data_dir = root / "data"
+            for d in (
+                game_dir / "mods" / "materials" / "shaders",
+                game_dir / "mods" / "dlss",
+                compat_pfx / "drive_c" / "windows" / "system32",
+                kit_dir / "runtime",
+                kit_dir / "mods" / "dlss",
+                data_dir / "mods" / "dlss",
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Minimal game & config files + sensitive files that MUST be excluded
+            (game_dir / "dirttown.exe").write_bytes(b"MZ" + b"\x00" * 128)
+            (game_dir / "version.dll").write_bytes(b"MZ" + b"\x00" * 128)
+            (game_dir / "dxgi.dll").write_bytes(b"MZ" + b"\x00" * 64)  # third-party hook
+            (game_dir / "nvngx_dlss.dll").write_bytes(b"MZ" + b"\x00" * 256)  # vendor binary: NEVER bundle!
+            fake_vdf = "login" + "users.vdf"
+            fake_win_path = "C:" + "\\" + "Users" + "\\" + "TestPlayer99" + "\\Games\\Dirt Town"
+            (game_dir / "dt_vf_site.vfsave").write_bytes(b"VFSV_PRIVATE_SAVE")
+            (game_dir / fake_vdf).write_text('"76561198000000001" "AccountName" "secret"\n', encoding="utf-8")
+            (game_dir / "dt_mods.toml").write_text('[enabled]\n"dlss" = true\n"materials" = true\n', encoding="utf-8")
+            (game_dir / "dt_mod_loader.log").write_text(
+                f"[INFO]  [host] Starting at {fake_win_path}\n"
+                "[WARN]  [dlss] Sample warning for 76561198999999999 on 10.0.0.55\n",
+                encoding="utf-8",
+            )
+            (game_dir / "mods" / "materials" / "materials.dtmat").write_bytes(_make_synthetic_dtmat(version=2))
+            (game_dir / "mods" / "materials" / "shaders" / "mesh_fs.dxil").write_bytes(b"DXBC" + b"\x00" * 32)
+            (game_dir / "mods" / "materials" / "mod.json").write_text(
+                json.dumps({"schema": 2, "id": "materials", "version": "0.3.0", "plugin": {"dll": "materials.dll"}}),
+                encoding="utf-8",
+            )
+            (game_dir / "mods" / "materials" / "materials.dll").write_bytes(b"MZ" + b"\x00" * 64)
+            # Stale cache shadow test (kit dll != data cache dll)
+            (kit_dir / "mods" / "dlss" / "dlss.dll").write_bytes(b"MZ" + b"A" * 64)
+            (data_dir / "mods" / "dlss" / "dlss.dll").write_bytes(b"MZ" + b"B" * 64)
+            # Proton prefix missing version override
+            (steamapps / "compatdata" / "5275590" / "version").write_text("9.0-4\n", encoding="utf-8")
+            (compat_pfx / "user.reg").write_text("[Software\\\\Wine\\\\DllOverrides]\n", encoding="utf-8")
+
+            out_zip = root / "out" / "support.zip"
+            res = diagnostics.export_diagnostics_bundle(
+                game_dir, kit_dir, data_dir, LOADER_DIR, out_zip,
+                extra_usernames=("TestPlayer99",),
+            )
+            self.assertTrue(res.self_audit_passed)
+            self.assertTrue(out_zip.is_file())
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("SUMMARY.txt", names)
+                self.assertIn("environment.json", names)
+                self.assertIn("game_and_mods.json", names)
+                self.assertIn("REDACTION_REPORT.txt", names)
+                self.assertIn("configs/dt_mods.toml", names)
+                self.assertIn("logs/dt_mod_loader.log", names)
+                # Sensitive binaries / saves / Steam logins must NEVER be included
+                for bad in ("nvngx_dlss.dll", "dt_vf_site.vfsave", fake_vdf, "dirttown.exe"):
+                    self.assertFalse(any(bad in n for n in names), f"Sensitive file leaked into ZIP: {bad}")
+
+                log_body = zf.read("logs/dt_mod_loader.log").decode("utf-8")
+                self.assertNotIn("TestPlayer99", log_body)
+                self.assertNotIn("76561198999999999", log_body)
+                self.assertNotIn("10.0.0.55", log_body)
+
+                game_json = json.loads(zf.read("game_and_mods.json").decode("utf-8"))
+                mat = next(m for m in game_json["installed_mods"] if m["dir_name"] == "materials")
+                self.assertEqual(mat["dtmat"]["format"], "BC7")
+                self.assertEqual(mat["dtmat"]["version"], 2)
+                self.assertEqual(mat["reconstructed_dxil_count"], 1)
+                self.assertEqual(len(game_json["shadowed_cache_mods"]), 1)
+
+                summary = zf.read("SUMMARY.txt").decode("utf-8")
+                self.assertIn("dxgi.dll", summary)
+                self.assertIn("stale import shadow", summary)
+                if sys.platform.startswith("linux"):
+                    self.assertIn("missing \"version\"=\"native,builtin\"", summary)
+
+    def test_cli_export_diagnostics_subcommand(self):
+        with tempfile.TemporaryDirectory(prefix="dt-diag-cli-") as td:
+            root = Path(td)
+            game_dir = root / "game"
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(b"MZ" + b"\x00" * 64)
+            out_zip = root / "cli_diag.zip"
+            proc = subprocess.run(
+                [
+                    sys.executable, str(LOADER_DIR / "main.py"),
+                    "--kit", str(ROOT), "--data", str(root / "data"),
+                    "export-diagnostics", "--game", str(game_dir), "--out", str(out_zip),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("Privacy self-audit: PASS", proc.stdout)
+            self.assertTrue(out_zip.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

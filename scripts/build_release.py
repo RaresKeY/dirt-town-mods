@@ -204,7 +204,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
     for name in (
-        "main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
         "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
@@ -587,7 +587,7 @@ def build_all_mods_bundle_zip(
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
     for name in (
-        "main.py", "core.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
         "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)

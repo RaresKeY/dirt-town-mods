@@ -27,6 +27,7 @@ from core import (
     saved_ingame_choices,
     uninstall_from_steam,
 )
+from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 import steam
 
 
@@ -206,6 +207,12 @@ class TkLoaderApp:
             padx=12, pady=5, cursor="hand2", command=self.on_uninstall,
         )
         self.uninstall_btn.pack(side="left")
+        self.diag_btn = tk.Button(
+            footer, text="Export diagnostics…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=12, pady=5, cursor="hand2", command=self.on_export_diagnostics,
+        )
+        self.diag_btn.pack(side="left", padx=(6, 0))
         self.launch_btn = tk.Button(
             footer, text="Launch via Steam", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
@@ -487,6 +494,37 @@ class TkLoaderApp:
             self.append_log(f"Uninstall failed: {err}")
             messagebox.showerror("Uninstall Failed", str(err))
         self.refresh_state()
+
+    def on_export_diagnostics(self) -> None:
+        raw = self.game_var.get().strip()
+        if not raw:
+            messagebox.showwarning("Export Diagnostics", "Select the Dirt Town game folder first.")
+            return
+        dest = filedialog.asksaveasfilename(
+            title="Save Offline Diagnostics Bundle",
+            defaultextension=".zip",
+            initialfile=default_diagnostics_filename(),
+            filetypes=[("ZIP archives", "*.zip")],
+        )
+        if not dest:
+            return
+        try:
+            res = export_diagnostics_bundle(Path(raw), self.kit_dir, self.data_dir, self.loader_dir, Path(dest))
+            self.append_log(
+                f"Exported offline diagnostics ZIP ({len(res.files_included)} files, {res.redactions_total} redactions, self-audit PASS): {res.zip_path}"
+            )
+            self.status_var.set(f"Exported offline diagnostics ({res.redactions_total} sensitive items scrubbed).")
+            findings_preview = "\n".join(f"• {f}" for f in res.findings[:6])
+            messagebox.showinfo(
+                "Offline Diagnostics Exported",
+                f"Saved scrubbed support bundle (100% offline — nothing was uploaded):\n{res.zip_path}\n\n"
+                f"Files included: {len(res.files_included)} | Sensitive items scrubbed: {res.redactions_total} (Self-audit: PASS)\n"
+                f"Never included: save files, Steam login files, screenshots, vendor DLLs.\n\n"
+                f"Quick findings:\n{findings_preview}",
+            )
+        except Exception as err:
+            self.append_log(f"Diagnostics export failed: {err}")
+            messagebox.showerror("Diagnostics Export Failed", str(err))
 
     def on_launch(self) -> None:
         try:

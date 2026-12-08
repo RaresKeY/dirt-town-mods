@@ -27,6 +27,7 @@ from core import (  # noqa: E402
     reconcile_mod_selection,
     uninstall_from_steam,
 )
+from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
 import steam  # noqa: E402
 
 
@@ -125,6 +126,14 @@ def main() -> int:
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove version.dll host and managed mods (vanilla)")
     p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
 
+    p_diag = sub.add_parser(
+        "export-diagnostics",
+        aliases=["diagnostics"],
+        help="Export a 100%% offline, privacy-scrubbed diagnostic support ZIP",
+    )
+    p_diag.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    p_diag.add_argument("--out", type=Path, help="Output ZIP file path (defaults to current folder)")
+
     args = parser.parse_args()
     kit_dir = args.kit.expanduser().resolve()
     data_dir = args.data.expanduser().resolve()
@@ -208,6 +217,14 @@ def main() -> int:
                 print(f"Removed our runtime host and managed mods from {args.game.expanduser().resolve()} and restored previous third-party version.dll.")
             else:
                 print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")
+        elif args.command in ("export-diagnostics", "diagnostics"):
+            out_path = args.out if args.out else Path.cwd() / default_diagnostics_filename()
+            res = export_diagnostics_bundle(args.game, kit_dir, data_dir, LOADER_DIR, out_path)
+            print(f"Exported offline diagnostics bundle: {res.zip_path}")
+            print(f"Files included ({len(res.files_included)}): {', '.join(res.files_included)}")
+            print(f"Privacy self-audit: PASS ({res.redactions_total} sensitive token(s) scrubbed)")
+            for finding in res.findings:
+                print(f"  {finding}")
         else:
             return run_gui(kit_dir, data_dir, args.ui)
     except ImportError as error:

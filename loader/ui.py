@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QProxyStyle,
     QPushButton,
@@ -61,6 +62,7 @@ from core import (
     saved_ingame_choices,
     uninstall_from_steam,
 )
+from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 import steam
 from theme import STYLE
 
@@ -507,6 +509,14 @@ class Window(QMainWindow):
         self.open_log_btn.setFixedHeight(30)
         self.open_log_btn.clicked.connect(self.on_open_log)
 
+        self.diag_btn = QPushButton("Export diagnostics…")
+        self.diag_btn.setFixedHeight(30)
+        self.diag_btn.setToolTip(
+            "Save a 100% offline, privacy-scrubbed diagnostic ZIP (logs, hardware/driver info, mod status). "
+            "No data is ever uploaded."
+        )
+        self.diag_btn.clicked.connect(self.on_export_diagnostics)
+
         self.uninstall_btn = QPushButton("Uninstall (Vanilla)", objectName="dangerAction")
         self.uninstall_btn.setFixedHeight(30)
         self.uninstall_btn.clicked.connect(self.on_uninstall)
@@ -521,6 +531,7 @@ class Window(QMainWindow):
 
         actions.addWidget(self.open_game_btn)
         actions.addWidget(self.open_log_btn)
+        actions.addWidget(self.diag_btn)
         actions.addWidget(self.uninstall_btn)
         actions.addStretch()
         actions.addWidget(self.apply_btn)
@@ -749,6 +760,7 @@ class Window(QMainWindow):
         self.prefs.setValue("game", raw)
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
         self.open_game_btn.setEnabled(has_game)
+        self.diag_btn.setEnabled(has_game)
         self.apply_btn.setEnabled(has_game)
         if not has_game:
             self._set_badge("Select folder containing dirttown.exe", "warn")
@@ -858,6 +870,41 @@ class Window(QMainWindow):
             log = Path(raw).expanduser().resolve() / LOG_FILENAME
             if log.is_file():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(log)))
+
+    def on_export_diagnostics(self) -> None:
+        raw = self.game_edit.text().strip()
+        if not raw:
+            self._set_status_msg("Select the Dirt Town game folder first.", "warn")
+            return
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Offline Diagnostics Bundle",
+            default_diagnostics_filename(),
+            "ZIP archives (*.zip)",
+        )
+        if not chosen:
+            return
+        try:
+            res = export_diagnostics_bundle(Path(raw), self.kit_dir, self.data_dir, self.loader_dir, Path(chosen))
+            self.append_log(
+                f"Exported offline diagnostics ZIP ({len(res.files_included)} files, "
+                f"{res.redactions_total} sensitive items scrubbed, self-audit PASS): {res.zip_path}"
+            )
+            self._set_status_msg(
+                f"Exported offline diagnostics ({res.redactions_total} sensitive items scrubbed).", "ok"
+            )
+            findings_preview = "\n".join(f"• {f}" for f in res.findings[:6])
+            QMessageBox.information(
+                self,
+                "Offline Diagnostics Exported",
+                f"Saved scrubbed support bundle (100% offline — nothing was uploaded):\n{res.zip_path}\n\n"
+                f"Files included: {len(res.files_included)} | Sensitive items scrubbed: {res.redactions_total} (Self-audit: PASS)\n"
+                f"Never included: save files, Steam login files, screenshots, vendor DLLs.\n\n"
+                f"Quick findings:\n{findings_preview}",
+            )
+        except Exception as err:
+            self.append_log(f"Diagnostics export failed: {err}")
+            self._set_status_msg(f"Diagnostics export failed: {err}", "error")
 
     def on_launch(self) -> None:
         try:

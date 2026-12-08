@@ -35,8 +35,8 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - Verifies embedded `SHA256SUMS` when present, validates schema v2 (`plugin.dll`, `plugin.abi_version == 1`), and validates the Win64 PE32+ DLL header (`verify.verify_win64_dll`) before installing into `<data_dir>/mods/<id>/`.
 
 ### 5. UI, Portable Windows Bundle & CLI Fallbacks
-- CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `apply`/`install` with repeatable `--mod`, `uninstall`/`restore`, `--smoke-test`).
-- Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation and automatically uncheck mutually exclusive conflicting mods.
+- CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `apply`/`install` with repeatable `--mod`, `uninstall`/`restore`, `export-diagnostics`, `--smoke-test`).
+- Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation, automatically uncheck mutually exclusive conflicting mods, and provide an **"Export diagnostics…"** button backed by [loader/diagnostics.py](../loader/diagnostics.py) that saves a 100% offline, privacy-scrubbed support ZIP (`SUMMARY.txt`, `environment.json`, `game_and_mods.json`, `REDACTION_REPORT.txt`, scrubbed `dt_*.toml` configs, and scrubbed runtime/crash logs) after passing a built-in PII self-audit (never bundling saves, Steam account files, screenshots, or vendor DLLs).
 - The Qt Status row sits below the game fields and wraps across the details pane.
 - **In-game Mod Control** is a separate import and starts unchecked. The graphics
   settings remain with their owning mods. This plugin adds a title-screen **MODS**
