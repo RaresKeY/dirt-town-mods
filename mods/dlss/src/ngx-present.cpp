@@ -252,8 +252,10 @@ bool create(void* native) {
     if (!mode)
         return false;
     set_int(sdk.params, "PerfQualityValue", mode->ngx_quality);
-    constexpr int32_t low_resolution_vectors = 2, reversed_z = 8;
-    set_int(sdk.params, "DLSS.Feature.Create.Flags", low_resolution_vectors | reversed_z);
+    // AutoExposure prevents dark/shadowy trailing on moving high-contrast geometry (e.g. vehicle grills)
+    // in Preset K when no explicit ExposureTexture is supplied.
+    constexpr int32_t low_resolution_vectors = 2, reversed_z = 8, auto_exposure = 64;
+    set_int(sdk.params, "DLSS.Feature.Create.Flags", low_resolution_vectors | reversed_z | auto_exposure);
     set_int(sdk.params, "DLSS.Enable.Output.Subrects", 0);
 
     // Try selected preset first; fall back to Preset K (11) -> Default (0) if drivers/DLLs reject Preset M (13) or CNN (E/F).
