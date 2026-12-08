@@ -29,6 +29,18 @@ cbuffer GtaoCB : register(b0, space2)
 static const float kPi = 3.14159265359;
 static const float kHalfPi = 1.57079632679;
 
+// Abramowitz & Stegun 4.4.45 minimax acos (max error < 7e-5 rad, pure FMA + sqrt, avoids SFU acos stalls).
+float fastAcos(float x)
+{
+    float ax = saturate(abs(x));
+    float res = -0.0187293;
+    res = res * ax + 0.0742610;
+    res = res * ax - 0.2121144;
+    res = res * ax + 1.5707288;
+    res *= sqrt(saturate(1.0 - ax));
+    return (x < 0.0) ? (kPi - res) : res;
+}
+
 float3 reconstructViewPos(float2 uv, float linearZ)
 {
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -112,7 +124,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float cosN = clamp(dot(projN, V) / max(projNLen, 1e-5), -1.0, 1.0);
         float3 tangent = cross(V, axis); // points along +omega inside the slice plane
         float nSign = (dot(projN, tangent) >= 0.0) ? 1.0 : -1.0;
-        float nAngle = nSign * acos(cosN);
+        float nAngle = nSign * fastAcos(cosN);
 
         float maxCosPos = -1.0;
         float maxCosNeg = -1.0;
@@ -182,8 +194,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         float hMaxPos = clamp(kHalfPi + nAngle, 0.0, kPi);
         float hMaxNeg = clamp(kHalfPi - nAngle, 0.0, kPi);
-        float hPos = min(acos(clamp(maxCosPos, -1.0, 1.0)), hMaxPos);
-        float hNeg = min(acos(clamp(maxCosNeg, -1.0, 1.0)), hMaxNeg);
+        float hPos = min(fastAcos(clamp(maxCosPos, -1.0, 1.0)), hMaxPos);
+        float hNeg = min(fastAcos(clamp(maxCosNeg, -1.0, 1.0)), hMaxNeg);
 
         float occSlice = gtaoHalfArc(hPos, nAngle) + gtaoHalfArc(hNeg, -nAngle);
         float maxSlice = gtaoHalfArc(hMaxPos, nAngle) + gtaoHalfArc(hMaxNeg, -nAngle);

@@ -90,6 +90,8 @@ __declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const char16_t*);
 __declspec(dllimport) int32_t __stdcall MoveFileExW(const char16_t*, const char16_t*, uint32_t);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
 __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
+__declspec(dllimport) int32_t __stdcall QueryPerformanceCounter(int64_t*);
+__declspec(dllimport) int32_t __stdcall QueryPerformanceFrequency(int64_t*);
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -527,6 +529,16 @@ struct RuntimeState {
     GpuState gpu;
 };
 
+struct BenchState {
+    uint8_t enabled;
+    uint8_t _pad[3];
+    uint32_t count;
+    int64_t freq;
+    int64_t last_qpc;
+    uint32_t samples_us[180];
+};
+BenchState g_bench{};
+
 RuntimeState g_rt{};
 SpinLock g_state_lock{0u};
 SpinLock g_init_lock{0u};
@@ -848,6 +860,15 @@ void ensure_initialized() {
     if (env_len > 0u && env_len < sizeof(env_val)) {
         if (parse_heavy_env_token(env_val, env_len, g_rt.cfg))
             g_rt.env_forced = 1u;
+    }
+
+    char bench_env[8];
+    zero_bytes(bench_env, sizeof(bench_env));
+    if (GetEnvironmentVariableA("DT_HEAVY_BENCH", bench_env, sizeof(bench_env)) > 0u && bench_env[0] == '1') {
+        QueryPerformanceFrequency(&g_bench.freq);
+        g_bench.enabled = (g_bench.freq > 0) ? 1u : 0u;
+        g_bench.count = 0u;
+        g_bench.last_qpc = 0;
     }
 
     char msg[192];
@@ -2205,6 +2226,47 @@ void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, Gtao
     }
 }
 
+void record_bench_frame() {
+    if (!g_bench.enabled || g_bench.freq <= 0)
+        return;
+    int64_t now = 0;
+    QueryPerformanceCounter(&now);
+    if (g_bench.last_qpc != 0 && now > g_bench.last_qpc) {
+        const uint64_t dt_us = static_cast<uint64_t>(now - g_bench.last_qpc) * 1000000ull
+                             / static_cast<uint64_t>(g_bench.freq);
+        if (dt_us > 100u && dt_us < 2000000u) {
+            g_bench.samples_us[g_bench.count++] = static_cast<uint32_t>(dt_us);
+            if (g_bench.count == 180u) {
+                uint64_t sum = 0u;
+                for (uint32_t i = 0; i < 180u; ++i)
+                    sum += g_bench.samples_us[i];
+                for (uint32_t i = 1; i < 180u; ++i) {
+                    const uint32_t key = g_bench.samples_us[i];
+                    uint32_t j = i;
+                    while (j > 0 && g_bench.samples_us[j - 1] > key) {
+                        g_bench.samples_us[j] = g_bench.samples_us[j - 1];
+                        --j;
+                    }
+                    g_bench.samples_us[j] = key;
+                }
+                const uint32_t mean_us = static_cast<uint32_t>(sum / 180u);
+                const uint32_t p50_us = g_bench.samples_us[90];
+                const uint32_t p95_us = g_bench.samples_us[171];
+                char msg[160];
+                str_copy(msg, sizeof(msg), "BENCH_WINDOW n=180 mean_us=");
+                str_append_uint(msg, sizeof(msg), mean_us);
+                str_append(msg, sizeof(msg), " p50_us=");
+                str_append_uint(msg, sizeof(msg), p50_us);
+                str_append(msg, sizeof(msg), " p95_us=");
+                str_append_uint(msg, sizeof(msg), p95_us);
+                log_msg(DT_LOG_INFO, msg);
+                g_bench.count = 0u;
+            }
+        }
+    }
+    g_bench.last_qpc = now;
+}
+
 void WIN_ABI scene_post_hook(void* renderer, void* cmd, const float* view_cb) {
     g_heavy_renderer = renderer;
     ensure_initialized();
@@ -2223,6 +2285,7 @@ void WIN_ABI scene_post_hook(void* renderer, void* cmd, const float* view_cb) {
     push_heavy_params_to_cmd(cmd, true);
 
     g_orig_scene_post(renderer, cmd, view_cb);
+    record_bench_frame();
 }
 
 template <size_t Site>
