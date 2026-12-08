@@ -418,7 +418,7 @@ struct HeliState {
                     cab_look_yaw = clampf(cab_look_yaw - in.mouse_dx * 0.0024f, -1.35f, 1.35f);
                     cab_look_pitch = clampf(cab_look_pitch - mdy_cam * 0.0024f, -0.85f, 0.75f);
                 } else {
-                    chase_yaw_offset = wrap_pi(chase_yaw_offset - in.mouse_dx * 0.0026f);
+                    chase_yaw_offset = wrap_pi(chase_yaw_offset + in.mouse_dx * 0.0026f);
                     chase_pitch_rad = clampf(chase_pitch_rad + mdy_cam * 0.0024f, -0.18f, 1.28f);
                 }
             }
@@ -429,7 +429,7 @@ struct HeliState {
                     cab_look_yaw = clampf(cab_look_yaw - orbit_x * dt * 1.9f, -1.35f, 1.35f);
                     cab_look_pitch = clampf(cab_look_pitch + orbit_y * dt * 1.4f, -0.85f, 0.75f);
                 } else {
-                    chase_yaw_offset = wrap_pi(chase_yaw_offset - orbit_x * dt * 1.9f);
+                    chase_yaw_offset = wrap_pi(chase_yaw_offset + orbit_x * dt * 1.9f);
                     chase_pitch_rad = clampf(chase_pitch_rad + orbit_y * dt * 1.4f, -0.18f, 1.28f);
                 }
             }
@@ -554,7 +554,7 @@ struct HeliState {
             out_pos[1] = eye.y;
             out_pos[2] = eye.z;
             // Full 360-deg airframe-locked YXZ Euler extraction matching Dirt Town's DtCamera
-            // (cam_right = right0 * cos(roll) - up0 * sin(roll)) so cockpit rotates 1:1 on barrel rolls.
+            // (cam_right = right0 * cos(roll) + up0 * sin(roll)) so cockpit rotates 1:1 on barrel rolls.
             float horiz = sqrtf_fast(fwd.x * fwd.x + fwd.z * fwd.z);
             Vec3 right0;
             if (horiz > 1e-3f) {
@@ -568,7 +568,7 @@ struct HeliState {
             }
             out_pitch = asinf_fast(clampf(fwd.y, -0.9995f, 0.9995f));
             Vec3 up0 = normalize(cross(right0, fwd));
-            out_roll = atan2f_fast(-dot(look_world.c0, up0), dot(look_world.c0, right0));
+            out_roll = atan2f_fast(dot(look_world.c0, up0), dot(look_world.c0, right0));
             out_fov = 78.0f; // Panoramic cab FOV matching Dirt Town cab.fov_deg = 80
             cam_pos = eye;
             cam_initialized = true;
