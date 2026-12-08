@@ -80,8 +80,8 @@ class TkLoaderApp:
         self.provider_vars: dict[str, tk.StringVar] = {}
 
         root.title("Dirt Town Native Mod Loader")
-        root.geometry("880x580")
-        root.minsize(660, 460)
+        root.geometry("1040x700")
+        root.minsize(780, 580)
         root.configure(bg=BG)
 
         header = tk.Frame(root, bg=HEADER, padx=14, pady=10)
@@ -306,7 +306,8 @@ class TkLoaderApp:
                             self.prefs[f"enabled:{other.id}"] = en
                         self._save_prefs()
                         self.count_var.set(f"{len(self.enabled_mods())} / {len(self.mods)} enabled")
-                        self.summary_var.set(format_mod_summary(m))
+                        enabled_ids = {mod.id for mod in self.mods if self.vars.get(mod.id) and self.vars[mod.id].get()}
+                        self.summary_var.set(format_mod_summary(m, mods=self.mods, enabled_ids=enabled_ids))
                         self.rebuild_providers()
                     return _t
 
@@ -317,7 +318,8 @@ class TkLoaderApp:
                 )
                 cb.pack(fill="x", pady=1)
             self.count_var.set(f"{len(self.enabled_mods())} / {len(self.mods)} enabled")
-            self.summary_var.set(format_mod_summary(self.mods[0]))
+            enabled_ids = {mod.id for mod in self.mods if self.vars.get(mod.id) and self.vars[mod.id].get()}
+            self.summary_var.set(format_mod_summary(self.mods[0], mods=self.mods, enabled_ids=enabled_ids))
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:

@@ -848,7 +848,10 @@ class TestLoader(unittest.TestCase):
 
         # 7. format_mod_summary exposes requires & conflicts metadata clearly.
         self.assertIn("Requires: core-optimizations", core.format_mod_summary(mods[1]))
-        self.assertIn("Exclusive with: fsr", core.format_mod_summary(mods[5]))
+        self.assertIn("Conflicts with: fsr", core.format_mod_summary(mods[5]))
+        summary_with_active = core.format_mod_summary(mods[5], mods=mods, enabled_ids={"fsr"})
+        self.assertIn("Conflicts with: fsr (fsr) [active", summary_with_active)
+        self.assertEqual([m.id for m in core.active_conflicts_for("dlss", mods, {"fsr"})], ["fsr"])
 
         # 8. inspect_game prunes dependent shader packs when F6 ingame choices disable material-runtime.
         with tempfile.TemporaryDirectory() as td:

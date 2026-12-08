@@ -49,6 +49,7 @@ from core import (
     PRESERVED_FOREIGN_HOST_NAME,
     ModPackage,
     ProviderSpec,
+    active_conflicts_for,
     default_enabled_for_mod,
     deploy_to_steam,
     discover_mods,
@@ -67,6 +68,8 @@ import steam
 from theme import STYLE
 
 LABEL_COL_WIDTH = 104
+ROLE_INCOMPATIBLE = Qt.ItemDataRole.UserRole + 1
+ROLE_CONFLICT_NAMES = Qt.ItemDataRole.UserRole + 2
 
 
 def _fixed_font(base: QFont, point_size: float = 8.8) -> QFont:
@@ -83,6 +86,11 @@ class _LoaderStyle(QProxyStyle):
 
     def __init__(self) -> None:
         super().__init__("Fusion")
+
+    def pixelMetric(self, metric, option=None, widget=None) -> int:  # noqa: N802
+        if metric in (QStyle.PixelMetric.PM_IndicatorWidth, QStyle.PixelMetric.PM_IndicatorHeight):
+            return 24
+        return super().pixelMetric(metric, option, widget)
 
     def drawPrimitive(self, element, option, painter, widget=None) -> None:
         if element == QStyle.PrimitiveElement.PE_FrameFocusRect:
@@ -212,10 +220,10 @@ class _ElidedLabel(QLabel):
 
 
 class _ModItemDelegate(QStyledItemDelegate):
-    """Draws clear high-contrast vector checkboxes, checked-state tinting, and clean focus cues."""
+    """Draws clear high-contrast vector checkboxes, conflict dimming, and clean focus cues."""
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
-        return QSize(option.rect.width(), 31)
+        return QSize(option.rect.width(), 38)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
         opt = QStyleOptionViewItem(option)
@@ -227,73 +235,109 @@ class _ModItemDelegate(QStyledItemDelegate):
         selected = bool(opt.state & QStyle.StateFlag.State_Selected)
         hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
         focused = bool(opt.state & QStyle.StateFlag.State_HasFocus)
+        incompatible = bool(index.data(ROLE_INCOMPATIBLE)) and not checked
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        row_rect = opt.rect.adjusted(2, 1, -2, -1)
+        row_rect = opt.rect.adjusted(2, 2, -2, -2)
 
         # Row background + subtle left accent bar
         bg: QColor | None = None
         accent: QColor | None = None
         if selected:
-            bg = QColor("#2a362f") if checked else QColor("#2c2c2c")
-            accent = QColor("#8fc29d") if checked else QColor("#8a8a8a")
+            if incompatible:
+                bg = QColor("#2a2222")
+                accent = QColor("#a3756c")
+            else:
+                bg = QColor("#2a362f") if checked else QColor("#2c2c2c")
+                accent = QColor("#8fc29d") if checked else QColor("#8a8a8a")
         elif hovered:
-            bg = QColor("#232d27") if checked else QColor("#222222")
+            if incompatible:
+                bg = QColor("#211c1c")
+            else:
+                bg = QColor("#232d27") if checked else QColor("#222222")
         elif checked:
             bg = QColor("#1d231f")
+        elif incompatible:
+            bg = QColor("#181616")
 
         if bg is not None:
             border_pen = QPen(QColor("#5b6b61" if checked else "#5a5a5a"), 1.0) if (selected and focused) else Qt.PenStyle.NoPen
             painter.setPen(border_pen)
             painter.setBrush(bg)
-            painter.drawRoundedRect(QRectF(row_rect), 4.0, 4.0)
+            painter.drawRoundedRect(QRectF(row_rect), 5.0, 5.0)
 
         if accent is not None:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(accent)
-            painter.drawRoundedRect(QRectF(row_rect.left() + 1.0, row_rect.top() + 5, 2.5, row_rect.height() - 10), 1.2, 1.2)
+            painter.drawRoundedRect(QRectF(row_rect.left() + 1.0, row_rect.top() + 6, 3.0, row_rect.height() - 12), 1.5, 1.5)
 
-        # Paint checkbox directly centered over Qt's native hit-test indicator rect (offset clear of accent bar)
+        # Paint 20x20 checkbox centered over Qt's 24x24 native hit-test indicator rect
         chk_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, widget)
         if not chk_rect.isValid() or chk_rect.width() < 8:
-            cx, cy = row_rect.left() + 16.0, row_rect.center().y()
+            cx, cy = row_rect.left() + 20.0, float(row_rect.center().y())
         else:
-            cx = max(float(chk_rect.center().x()), row_rect.left() + 15.0)
+            cx = max(float(chk_rect.center().x()), row_rect.left() + 19.0)
             cy = float(chk_rect.center().y())
-        box = QRectF(cx - 7.0, cy - 7.0, 14.0, 14.0)
+        box = QRectF(cx - 10.0, cy - 10.0, 20.0, 20.0)
 
         if checked:
-            painter.setPen(QPen(QColor("#8fc29d"), 1.15))
+            painter.setPen(QPen(QColor("#8fc29d"), 1.35))
             painter.setBrush(QColor("#2c4a37"))
-            painter.drawRoundedRect(box, 3.0, 3.0)
-            check_pen = QPen(QColor("#eff7f1"), 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.drawRoundedRect(box, 4.0, 4.0)
+            check_pen = QPen(QColor("#eff7f1"), 2.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             painter.setPen(check_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             path = QPainterPath()
-            path.moveTo(box.left() + 3.2, box.top() + 7.2)
-            path.lineTo(box.left() + 6.0, box.top() + 10.1)
-            path.lineTo(box.left() + 10.8, box.top() + 4.3)
+            path.moveTo(box.left() + 4.4, box.top() + 10.4)
+            path.lineTo(box.left() + 8.5, box.top() + 14.5)
+            path.lineTo(box.left() + 15.6, box.top() + 5.8)
             painter.drawPath(path)
         else:
-            border_col = QColor("#8c8c8c") if hovered else QColor("#5c5c5c")
-            painter.setPen(QPen(border_col, 1.15))
-            painter.setBrush(QColor("#141414"))
-            painter.drawRoundedRect(box, 3.0, 3.0)
+            if incompatible:
+                border_col = QColor("#574946") if hovered else QColor("#3e3838")
+                fill_col = QColor("#111010")
+            else:
+                border_col = QColor("#989898") if hovered else QColor("#646464")
+                fill_col = QColor("#141414")
+            painter.setPen(QPen(border_col, 1.25))
+            painter.setBrush(fill_col)
+            painter.drawRoundedRect(box, 4.0, 4.0)
+
+        badge_reserve = 0
+        if incompatible:
+            badge_font = QFont(opt.font)
+            badge_font.setPointSizeF(7.8)
+            badge_font.setWeight(QFont.Weight.Medium)
+            bfm = QFontMetrics(badge_font)
+            badge_text = "Conflict"
+            bw = bfm.horizontalAdvance(badge_text) + 12
+            badge_reserve = bw + 8
+            badge_rect = QRect(row_rect.right() - bw - 6, row_rect.top() + 9, bw, row_rect.height() - 18)
+            painter.setFont(badge_font)
+            painter.setPen(QColor("#a88982"))
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
 
         # Mod name text
-        text_left = int(box.right()) + 9
-        text_rect = QRect(text_left, row_rect.top(), max(16, row_rect.right() - text_left - 6), row_rect.height())
+        text_left = int(box.right()) + 10
+        text_rect = QRect(
+            text_left,
+            row_rect.top(),
+            max(16, row_rect.right() - text_left - 8 - badge_reserve),
+            row_rect.height(),
+        )
         font = QFont(opt.font)
-        font.setPointSizeF(9.3)
+        font.setPointSizeF(10.0)
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         painter.setFont(font)
-        if selected:
+        if incompatible:
+            text_col = QColor("#968885") if selected else QColor("#656161")
+        elif selected:
             text_col = QColor("#f4f4f4")
         elif checked:
-            text_col = QColor("#e4e4e4")
+            text_col = QColor("#e6e6e6")
         else:
-            text_col = QColor("#9c9c9c")
+            text_col = QColor("#a4a4a4")
         painter.setPen(text_col)
         fm = QFontMetrics(font)
         label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
@@ -321,8 +365,8 @@ class Window(QMainWindow):
         self._scroll_filters: list[_QuietScrollFilter] = []
 
         self.setWindowTitle("Dirt Town Native Mod Loader")
-        self.resize(880, 580)
-        self.setMinimumSize(660, 510)
+        self.resize(1040, 700)
+        self.setMinimumSize(780, 580)
         self.setStyleSheet(STYLE)
 
         root = QWidget(objectName="root")
@@ -345,8 +389,8 @@ class Window(QMainWindow):
         splitter = _ThinSplitter(Qt.Orientation.Horizontal)
 
         sidebar = QFrame(objectName="sidebar")
-        sidebar.setMinimumWidth(215)
-        sidebar.setMaximumWidth(340)
+        sidebar.setMinimumWidth(260)
+        sidebar.setMaximumWidth(420)
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(8, 8, 8, 8)
         sl.setSpacing(6)
@@ -492,7 +536,7 @@ class Window(QMainWindow):
         fields.addWidget(self.log, 1)
 
         splitter.addWidget(pane)
-        splitter.setSizes([270, 605])
+        splitter.setSizes([330, 705])
         frame.addWidget(splitter, 1)
 
         # Uniform-Height Footer Action Bar
@@ -580,8 +624,10 @@ class Window(QMainWindow):
             mod = self.mods[row]
             item = self.mod_list.item(row)
             checked = bool(item and item.checkState() == Qt.CheckState.Checked)
+            incompatible = bool(item and item.data(ROLE_INCOMPATIBLE)) and not checked
             self.mod_title_lbl.setText(mod.name)
-            self.mod_pill_lbl.setText(f"v{mod.version} · {'Enabled' if checked else 'Disabled'}")
+            state_txt = "Enabled" if checked else ("Conflict" if incompatible else "Disabled")
+            self.mod_pill_lbl.setText(f"v{mod.version} · {state_txt}")
             self.mod_pill_lbl.setVisible(True)
             if self.mod_pill_lbl.property("enabled") != checked:
                 self.mod_pill_lbl.setProperty("enabled", checked)
@@ -589,6 +635,25 @@ class Window(QMainWindow):
         else:
             self.mod_title_lbl.setText("No mods imported")
             self.mod_pill_lbl.setVisible(False)
+
+    def _sync_conflict_states(self) -> None:
+        enabled_ids = {m.id for m in self.enabled_mods()}
+        self.mod_list.blockSignals(True)
+        for i, mod in enumerate(self.mods):
+            item = self.mod_list.item(i)
+            if not item:
+                continue
+            conflicts = active_conflicts_for(mod.id, self.mods, enabled_ids)
+            is_incompat = bool(conflicts) and (mod.id not in enabled_ids)
+            conflict_names = ", ".join(c.name for c in conflicts)
+            item.setData(ROLE_INCOMPATIBLE, is_incompat)
+            item.setData(ROLE_CONFLICT_NAMES, conflict_names)
+            if is_incompat:
+                item.setToolTip(f"{mod.name} (v{mod.version})\nConflicts with active: {conflict_names} (check to switch)")
+            else:
+                item.setToolTip(f"{mod.name} (v{mod.version})")
+        self.mod_list.blockSignals(False)
+        self.mod_list.viewport().update()
 
     def append_log(self, text: str) -> None:
         self.log.appendPlainText(text)
@@ -632,6 +697,7 @@ class Window(QMainWindow):
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.mod_list.addItem(item)
         self.mod_list.blockSignals(False)
+        self._sync_conflict_states()
         if self.mods:
             idx = 0
             if select_id:
@@ -647,7 +713,8 @@ class Window(QMainWindow):
 
     def on_select_mod(self, row: int) -> None:
         if 0 <= row < len(self.mods):
-            self.summary.setText(format_mod_summary(self.mods[row]))
+            enabled_ids = {m.id for m in self.enabled_mods()}
+            self.summary.setText(format_mod_summary(self.mods[row], mods=self.mods, enabled_ids=enabled_ids))
         else:
             self.summary.setText("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town plugins.")
         self._update_mod_counts_and_header()
@@ -677,7 +744,8 @@ class Window(QMainWindow):
             it = self.mod_list.item(i)
             if it:
                 self.prefs.setValue(f"enabled/{mod.id}", it.checkState() == Qt.CheckState.Checked)
-        self._update_mod_counts_and_header()
+        self._sync_conflict_states()
+        self.on_select_mod(self.mod_list.currentRow())
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:

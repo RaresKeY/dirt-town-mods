@@ -713,9 +713,32 @@ def discover_mods(kit_dir: Path, data_dir: Path) -> list[ModPackage]:
     return sorted(found.values(), key=lambda m: (-m.default_priority, m.name.lower(), m.id))
 
 
-def format_mod_summary(mod: ModPackage) -> str:
+def symmetric_conflict_ids(mod_id: str, mods: list[ModPackage]) -> list[str]:
+    """Return all mod IDs that conflict with `mod_id` symmetrically in canonical `mods` order."""
+    by_id = {m.id: m for m in mods}
+    target = by_id.get(mod_id)
+    if target is None:
+        return []
+    direct = set(target.conflicts)
+    out: list[str] = []
+    for other in mods:
+        if other.id != mod_id and (other.id in direct or mod_id in other.conflicts):
+            out.append(other.id)
+    return out
+
+
+def active_conflicts_for(mod_id: str, mods: list[ModPackage], enabled_ids: set[str]) -> list[ModPackage]:
+    """Return currently enabled ModPackage entries that conflict with `mod_id`."""
+    by_id = {m.id: m for m in mods}
+    return [by_id[cid] for cid in symmetric_conflict_ids(mod_id, mods) if cid in enabled_ids and cid in by_id]
+
+
+def format_mod_summary(
+    mod: ModPackage,
+    mods: list[ModPackage] | None = None,
+    enabled_ids: set[str] | None = None,
+) -> str:
     """Format a uniform multi-line mod details summary shared by Qt and Tk UIs."""
-    conflict_txt = f" · Exclusive with: {', '.join(mod.conflicts)}" if mod.conflicts else ""
     req_txt = f" · Requires: {', '.join(mod.requires)}" if mod.requires else ""
     if mod.is_plugin and mod.shader_pack:
         atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
@@ -730,7 +753,25 @@ def format_mod_summary(mod: ModPackage) -> str:
         kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
     builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
     build_lbl = "Target builds" if len(mod.supported_builds) > 1 else "Target build"
-    return f"{mod.summary}\n{kind_txt} · {build_lbl} {builds_txt}{req_txt}{conflict_txt}."
+
+    conflict_line = ""
+    if mods is not None:
+        by_id = {m.id: m for m in mods}
+        cids = symmetric_conflict_ids(mod.id, mods)
+        if cids:
+            active_set = enabled_ids or set()
+            parts: list[str] = []
+            for cid in cids:
+                other = by_id.get(cid)
+                label = f"{other.name} ({cid})" if other else cid
+                if cid in active_set:
+                    label += " [active — enabling this turns it off]"
+                parts.append(label)
+            conflict_line = "\nConflicts with: " + ", ".join(parts)
+    elif mod.conflicts:
+        conflict_line = f"\nConflicts with: {', '.join(mod.conflicts)}"
+
+    return f"{mod.summary}\n{kind_txt} · {build_lbl} {builds_txt}{req_txt}.{conflict_line}"
 
 
 def reconcile_mod_selection(
