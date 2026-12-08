@@ -1,12 +1,18 @@
 LIBRARY kernel32.dll
 EXPORTS
+    CloseHandle
+    CreateDirectoryW
+    CreateFileW
     DisableThreadLibraryCalls
+    ExpandEnvironmentStringsW
     FreeLibrary
     GetEnvironmentVariableA
     GetEnvironmentVariableW
+    GetFileSizeEx
     GetModuleFileNameW
     GetProcAddress
     LoadLibraryExW
     OutputDebugStringA
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    ReadFile

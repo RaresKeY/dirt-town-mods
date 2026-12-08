@@ -372,6 +372,7 @@ inline GrainTailShrinkResult grain_maintain_and_tail_shrink(GrainTailShrinkView&
         const bool pending_rem = has_rem_below_hwm && (s == max_rem_below_hwm);
         const bool pending_bonded = !view.pending_bonded_empty;
         const bool has_bond = (s >= view.bond_map_len) || (view.bond_map[s] != kInvalidSlotIndex);
+        // Stock lazily grows member_map only up to the highest bonded member slot, so s >= member_map_len has no member.
         const bool has_member = (view.member_map != nullptr) &&
                                 (s < view.member_map_len) &&
                                 (view.member_map[s] != kInvalidSlotIndex);
@@ -454,11 +455,15 @@ inline HullDedupResult grain_dedup_hull_planes_into(
         if (read_f32_le(hull + kGrainHullTypeOffset) != 2.0f)
             continue;
 
-        const int32_t mesh_idx = static_cast<int32_t>(read_f32_le(hull + kGrainHullMeshIdOffset)) - 1;
-        if (mesh_idx < 0 || static_cast<size_t>(mesh_idx) >= mesh_count)
+        const float mesh_id_f = read_f32_le(hull + kGrainHullMeshIdOffset);
+        // Guard float-to-int conversion before subtracting 1 to avoid signed INT_MIN - 1 UB.
+        if (!(mesh_id_f >= 1.0f && mesh_id_f <= static_cast<float>(mesh_count)))
+            continue;
+        const size_t mesh_idx = static_cast<size_t>(static_cast<uint32_t>(mesh_id_f) - 1u);
+        if (mesh_idx >= mesh_count)
             continue;
 
-        const HullMeshPlaneView mv = mesh_lookup(static_cast<size_t>(mesh_idx));
+        const HullMeshPlaneView mv = mesh_lookup(mesh_idx);
         if (!mv.planes_begin || mv.planes_end <= mv.planes_begin)
             continue;
 
@@ -466,13 +471,14 @@ inline HullDedupResult grain_dedup_hull_planes_into(
         if (entry.count == 0) {
             const size_t add_bytes = static_cast<size_t>(mv.planes_end - mv.planes_begin);
             const size_t add_planes = add_bytes >> 4u;
-            if (add_planes == 0u)
+            const size_t copy_bytes = add_planes * kHullPlaneBytes;
+            if (add_planes == 0u || (add_bytes & (kHullPlaneBytes - 1u)) != 0u)
                 continue;
             if (cur_planes + add_planes <= kMaxHullPlanes) {
                 entry.offset = base_plane_offset + static_cast<int32_t>(cur_planes);
                 entry.count = static_cast<int32_t>(add_planes);
                 uint8_t* const dst = out_planes + cur_planes * kHullPlaneBytes;
-                for (size_t b = 0u; b < add_bytes; ++b)
+                for (size_t b = 0u; b < copy_bytes; ++b)
                     dst[b] = mv.planes_begin[b];
                 cur_planes += add_planes;
                 out_refs[i] = entry;

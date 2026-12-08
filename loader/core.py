@@ -39,7 +39,11 @@ INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
 INGAME_CONTROL_ID = "ingame-control"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
+PRESERVED_FOREIGN_HOST_NAME = "dt_chainload_version.dll"
 LOG_FILENAME = "dt_mod_loader.log"
+SOFT_STOCK_FILES = frozenset({"data.pack"})
+CHAINLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.dll$", re.IGNORECASE)
+_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 PROTON_DLL_OVERRIDES_RE = re.compile(r"^\[Software\\\\Wine\\\\DllOverrides\](?:\s+\d+)?\s*$", re.IGNORECASE)
 PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNORECASE)
 PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
@@ -126,6 +130,129 @@ class GameStatus:
     has_log: bool
     missing_stock_files: tuple[str, ...]
     build_id: str = "unknown"
+    foreign_host_dll: bool = False
+    data_pack_modified: bool = False
+    chainload_dlls: tuple[str, ...] = ()
+    third_party_items: tuple[str, ...] = ()
+    preserved_foreign_host: str | None = None
+
+
+def cached_sha256_file(path: Path) -> str:
+    """Stat-keyed SHA-256 helper so repeated UI refreshes don't re-hash 300 MiB data.pack."""
+    st = path.stat()
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = sha256_file(path)
+    if len(_HASH_CACHE) >= 256:
+        _HASH_CACHE.clear()
+    _HASH_CACHE[key] = digest
+    return digest
+
+
+def normalize_chainload_name(raw: str) -> str:
+    """Validate a top-level sibling DLL filename for [chainload] in dt_mods.toml."""
+    name = raw.strip()
+    if not name or not CHAINLOAD_FILENAME_RE.fullmatch(name) or ".." in name:
+        raise ValueError(f"Invalid chainload DLL filename (must be a top-level *.dll beside dirttown.exe): {raw!r}")
+    if name.lower() == HOST_DLL_NAME:
+        raise ValueError("Cannot chainload version.dll itself (would recurse infinitely)")
+    return name
+
+
+def parse_chainload_csv(raw: str) -> list[str]:
+    """Split a comma- or semicolon-separated GUI chainload input into deduplicated DLL filenames."""
+    out: list[str] = []
+    for part in re.split(r"[,;]", raw or ""):
+        token = part.strip()
+        if not token:
+            continue
+        norm = normalize_chainload_name(token)
+        if not any(x.lower() == norm.lower() for x in out):
+            out.append(norm)
+    return out
+
+
+def parse_chainload_toml(text: str) -> tuple[str, ...]:
+    """Read enabled sibling DLL names from a [chainload] section in dt_mods.toml."""
+    in_chain = False
+    items: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_chain = line[1:-1].strip() == "chainload"
+            continue
+        if not in_chain or "=" not in line:
+            continue
+        left, right = line.split("=", 1)
+        key = left.strip().strip('"')
+        val = right.strip().lower()
+        try:
+            norm = normalize_chainload_name(key)
+        except ValueError:
+            continue
+        if val == "true":
+            if not any(x.lower() == norm.lower() for x in items):
+                items.append(norm)
+        elif val == "false":
+            items = [x for x in items if x.lower() != norm.lower()]
+    return tuple(items)
+
+
+def detect_third_party_items(game_dir: Path, managed_mods: set[str] | None = None) -> tuple[str, ...]:
+    """Non-destructively detect coexisting third-party Dirt Town loaders/mods in game_dir."""
+    managed = managed_mods or set()
+    found: list[str] = []
+    if (game_dir / "winmm.dll").is_file() and not (game_dir / "winmm.dll").is_symlink():
+        found.append("winmm.dll")
+    if (game_dir / "modloader_dt.exe").is_file() and not (game_dir / "modloader_dt.exe").is_symlink():
+        found.append("modloader_dt.exe")
+    mods_dir = game_dir / "mods"
+    if mods_dir.is_dir() and not mods_dir.is_symlink():
+        try:
+            children = sorted(mods_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            children = []
+        for child in children:
+            if child.is_symlink():
+                continue
+            if child.is_file() and child.suffix.lower() == ".zip":
+                found.append(f"mods/{child.name}")
+            elif child.is_dir() and child.name not in managed and not (child / "mod.json").is_file():
+                if (child / "mod.toml").is_file():
+                    found.append(f"mods/{child.name} (mod.toml)")
+                elif any(child.iterdir()):
+                    found.append(f"mods/{child.name}/")
+    return tuple(found)
+
+
+def format_game_status(st: GameStatus) -> str:
+    """Format a compact compatibility-aware status summary shared by Qt and Tk GUIs."""
+    parts: list[str] = [f"Stock build {st.build_id}" if st.exe_is_stock else "Different/modified exe"]
+    if st.host_installed:
+        if not st.active_mods:
+            mods_txt = "host only"
+        elif len(st.active_mods) <= 3:
+            mods_txt = ", ".join(st.active_mods)
+        else:
+            mods_txt = f"{', '.join(st.active_mods[:3])} +{len(st.active_mods) - 3}"
+        parts.append(f"Host active ({mods_txt})")
+    elif st.foreign_host_dll:
+        parts.append("Third-party version.dll detected (auto-chainloads on Apply)")
+    else:
+        parts.append("Vanilla (host not installed)")
+    if st.chainload_dlls:
+        parts.append(f"Chainload: {', '.join(st.chainload_dlls)}")
+    if st.data_pack_modified:
+        parts.append("Modified data.pack (compatible)")
+    if st.third_party_items:
+        shown = ", ".join(st.third_party_items[:3])
+        extra = f" +{len(st.third_party_items) - 3}" if len(st.third_party_items) > 3 else ""
+        parts.append(f"Coexisting: {shown}{extra}")
+    return " · ".join(parts)
 
 
 def default_data_dir() -> Path:
@@ -360,10 +487,20 @@ def _validate_dtmat_file(path: Path) -> None:
         raise ValueError(f"Invalid GPU material atlas magic in {path.name}")
     import struct
     _, version, width, height, layers, mips, arrays, data_bytes = struct.unpack("<8I", hdr)
-    if version != 1 or width != height or width < 16 or width > 2048 or (width & (width - 1)) != 0:
+    if version not in (1, 2) or width != height or width < 16 or width > 2048 or (width & (width - 1)) != 0:
         raise ValueError(f"Invalid GPU material atlas dimensions in {path.name}")
-    if not (16 <= layers <= 32) or arrays != 2 or data_bytes + 32 != size:
+    if not (16 <= layers <= 32) or not (1 <= mips <= 12) or arrays != 2 or data_bytes + 32 != size:
         raise ValueError(f"Corrupt GPU material atlas header in {path.name}")
+    expected_per_layer = 0
+    for m in range(mips):
+        mw = max(1, width >> m)
+        mh = max(1, height >> m)
+        if version == 2:
+            expected_per_layer += ((mw + 3) // 4) * ((mh + 3) // 4) * 16
+        else:
+            expected_per_layer += mw * mh * 4
+    if expected_per_layer * layers * arrays != data_bytes:
+        raise ValueError(f"Corrupt GPU material atlas payload size in {path.name}")
 
 
 def load_mod_manifest(mod_dir: Path) -> ModPackage:
@@ -794,7 +931,7 @@ def _check_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]
     bad: list[str] = []
     for name, digest in stock_files.items():
         target = game_dir / name
-        if not target.is_file() or target.is_symlink() or sha256_file(target) != digest:
+        if not target.is_file() or target.is_symlink() or cached_sha256_file(target) != digest:
             bad.append(name)
     return bad
 
@@ -827,29 +964,32 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
     exe = game_dir / "dirttown.exe"
     if not exe.is_file() or exe.is_symlink():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    exe_hash = sha256_file(exe)
+    exe_hash = cached_sha256_file(exe)
     detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
     is_stock = detected_build is not None
     build_id = detected_build or "unknown"
 
-    installed_host = game_dir / HOST_DLL_NAME
-    host_installed = installed_host.is_file() and not installed_host.is_symlink()
-    bundled_host = find_host_dll(kit_dir, loader_dir)
-    host_current = host_installed and (
-        bundled_host is None or sha256_file(installed_host) == sha256_file(bundled_host)
-    )
-
     active: list[str] = []
+    managed_mods: list[str] = []
+    state_host_sha: str | None = None
+    state_chainloads: list[str] = []
+    preserved_foreign: str | None = None
     state_path = game_dir / STATE_FILENAME
     if state_path.is_file() and not state_path.is_symlink():
         try:
             meta = json.loads(state_path.read_text(encoding="utf-8"))
             active = list(meta.get("enabled_mods", []))
+            managed_mods = list(meta.get("managed_mods", active))
+            state_host_sha = meta.get("host_sha256")
+            state_chainloads = [c for c in meta.get("chainload_dlls", []) if isinstance(c, str)]
+            pf = meta.get("preserved_foreign_host")
+            if isinstance(pf, str) and (game_dir / pf).is_file():
+                preserved_foreign = pf
             overrides = saved_ingame_choices(game_dir)
             if overrides:
                 baseline = set(active)
                 active = [
-                    mod_id for mod_id in meta.get("managed_mods", active)
+                    mod_id for mod_id in managed_mods
                     if overrides.get(mod_id, mod_id in baseline)
                 ]
                 # Cross-domain consistency: if in-game choices disabled a required plugin
@@ -876,9 +1016,49 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
         except (OSError, json.JSONDecodeError):
             pass
 
+    installed_host = game_dir / HOST_DLL_NAME
+    host_present = installed_host.is_file() and not installed_host.is_symlink()
+    bundled_host = find_host_dll(kit_dir, loader_dir)
+    foreign_host = False
+    host_installed = False
+    host_current = False
+    if host_present:
+        installed_sha = cached_sha256_file(installed_host)
+        bundled_sha = cached_sha256_file(bundled_host) if bundled_host is not None else None
+        if bundled_sha is not None and installed_sha == bundled_sha:
+            host_installed = True
+            host_current = True
+        elif state_host_sha is not None and installed_sha == state_host_sha:
+            host_installed = True
+            host_current = bundled_sha is None
+        elif bundled_sha is None and state_host_sha is None:
+            host_installed = True
+            host_current = True
+        else:
+            foreign_host = True
+
+    chainloads: tuple[str, ...] = tuple(state_chainloads)
+    cfg_path = game_dir / CONFIG_FILENAME
+    if not chainloads and cfg_path.is_file() and not cfg_path.is_symlink():
+        try:
+            chainloads = parse_chainload_toml(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            chainloads = ()
+
+    data_pack_modified = False
     missing: list[str] = []
-    if check_all_files:
-        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_name or STOCK_MANIFEST))
+    if manifest_name is not None:
+        stock_manifest = load_stock_manifest(loader_dir, manifest_name)
+        dp_expected = stock_manifest.get("data.pack")
+        dp_path = game_dir / "data.pack"
+        if dp_expected and dp_path.is_file() and not dp_path.is_symlink():
+            data_pack_modified = cached_sha256_file(dp_path) != dp_expected
+        if check_all_files:
+            missing = _check_stock_files(game_dir, stock_manifest)
+    elif check_all_files:
+        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, STOCK_MANIFEST))
+
+    third_party = detect_third_party_items(game_dir, set(managed_mods))
 
     return GameStatus(
         game_dir=game_dir,
@@ -890,10 +1070,20 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
         has_log=(game_dir / LOG_FILENAME).is_file(),
         missing_stock_files=tuple(missing),
         build_id=build_id,
+        foreign_host_dll=foreign_host,
+        data_pack_modified=data_pack_modified,
+        chainload_dlls=chainloads,
+        third_party_items=third_party,
+        preserved_foreign_host=preserved_foreign,
     )
 
 
-def _format_dt_mods_toml(mods: list[ModPackage], enabled_ids: set[str], priorities: dict[str, int]) -> str:
+def _format_dt_mods_toml(
+    mods: list[ModPackage],
+    enabled_ids: set[str],
+    priorities: dict[str, int],
+    chainload_dlls: tuple[str, ...] | list[str] = (),
+) -> str:
     # Invalidate choices made from a game session that predates this deployment.
     lines = ["# Dirt Town Native Mod Loader plugin configuration",
              f"# Deployment: {secrets.token_hex(16)}", "", "[enabled]"]
@@ -903,6 +1093,10 @@ def _format_dt_mods_toml(mods: list[ModPackage], enabled_ids: set[str], prioriti
     lines.extend(["", "[priority]"])
     for mod in mods:
         lines.append(f'"{mod.id}" = {priorities.get(mod.id, mod.default_priority)}')
+    if chainload_dlls:
+        lines.extend(["", "[chainload]"])
+        for dll_name in chainload_dlls:
+            lines.append(f'"{dll_name}" = true')
     lines.append("")
     return "\n".join(lines)
 
@@ -1052,12 +1246,15 @@ def deploy_to_steam(
     provider_paths: dict[str, Path | None] | None = None,
     priorities: dict[str, int] | None = None,
     verify_depot: bool = True,
+    chainload_dlls: list[str] | tuple[str, ...] | None = None,
+    preserve_foreign_host: bool = True,
 ) -> dict:
     """Install version.dll host + all selected plugin DLLs without modifying dirttown.exe."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     provider_paths = provider_paths or {}
     priorities = priorities or {}
+    warnings: list[str] = []
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
@@ -1077,15 +1274,24 @@ def deploy_to_steam(
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
             raise ValueError(f"dirttown.exe not found in {game_dir}")
-        exe_hash = sha256_file(exe)
+        exe_hash = cached_sha256_file(exe)
         detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
+        data_pack_modified = False
         if verify_depot:
             manifest_to_use = manifest_name or STOCK_MANIFEST
             bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_to_use))
-            if bad:
-                preview = ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else "")
+            hard_bad = [name for name in bad if name not in SOFT_STOCK_FILES]
+            soft_bad = [name for name in bad if name in SOFT_STOCK_FILES]
+            if hard_bad:
+                preview = ", ".join(hard_bad[:5]) + (" ..." if len(hard_bad) > 5 else "")
                 raise ValueError(
-                    f"Stock build {detected_build or BUILD_ID} verification failed for {len(bad)} file(s): {preview}"
+                    f"Stock build {detected_build or BUILD_ID} verification failed for {len(hard_bad)} file(s): {preview}"
+                )
+            if soft_bad:
+                data_pack_modified = "data.pack" in soft_bad
+                warnings.append(
+                    "Modified data.pack detected (compatible — likely from another mod manager). "
+                    "Stock dirttown.exe verified."
                 )
             active_build = detected_build or BUILD_ID
         elif detected_build is None:
@@ -1133,20 +1339,59 @@ def deploy_to_steam(
                         mod, mod.shader_pack.procedural_patch_files, game_dir, active_build
                     )
 
-        # Read previous deployment state so removed mods/providers are cleaned cleanly.
+        # Read previous deployment state so removed mods/providers and preserved foreign hosts carry forward.
         prev_mods: set[str] = set()
         prev_providers: set[str] = set()
+        prev_host_sha: str | None = None
+        preserved_foreign_host: str | None = None
+        preserved_foreign_sha: str | None = None
         state_path = game_dir / STATE_FILENAME
         if state_path.is_file() and not state_path.is_symlink():
             try:
                 old = json.loads(state_path.read_text(encoding="utf-8"))
                 prev_mods = set(old.get("managed_mods", []))
                 prev_providers = set(old.get("managed_providers", []))
+                prev_host_sha = old.get("host_sha256")
+                pf = old.get("preserved_foreign_host")
+                if isinstance(pf, str) and (game_dir / pf).is_file() and not (game_dir / pf).is_symlink():
+                    preserved_foreign_host = pf
+                    preserved_foreign_sha = old.get("preserved_foreign_host_sha256")
             except (OSError, json.JSONDecodeError):
                 pass
 
-        # 1. Deploy version.dll runtime host.
+        # Validate requested chainload DLLs before mutating game_dir.
+        effective_chainloads: list[str] = []
+        if preserved_foreign_host is not None:
+            effective_chainloads.append(preserved_foreign_host)
+        for raw_dll in chainload_dlls or ():
+            norm = normalize_chainload_name(raw_dll)
+            verify_win64_dll(game_dir / norm)
+            if not any(x.lower() == norm.lower() for x in effective_chainloads):
+                effective_chainloads.append(norm)
+
+        # Preserve a foreign third-party version.dll (e.g. veilednet DirtTownModLoader) instead of clobbering it.
         host_bytes = host_dll.read_bytes()
+        host_sha = sha256_bytes(host_bytes)
+        existing_host = game_dir / HOST_DLL_NAME
+        if existing_host.is_file() and not existing_host.is_symlink():
+            existing_sha = cached_sha256_file(existing_host)
+            is_ours = existing_sha == host_sha or (prev_host_sha is not None and existing_sha == prev_host_sha)
+            if not is_ours and preserve_foreign_host:
+                verify_win64_dll(existing_host)
+                backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
+                if backup_dst.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
+                atomic_write(backup_dst, existing_host.read_bytes())
+                preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
+                preserved_foreign_sha = existing_sha
+                if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
+                    effective_chainloads.insert(0, PRESERVED_FOREIGN_HOST_NAME)
+                warnings.append(
+                    f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
+                    "and enabled [chainload] coexistence."
+                )
+
+        # 1. Deploy version.dll runtime host.
         atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
 
         # 2. Deploy plugin & shader-pack folders under <game_dir>/mods/<id>/, preserving third-party folders.
@@ -1182,14 +1427,14 @@ def deploy_to_steam(
         for fname, content in providers.items():
             atomic_write(game_dir / fname, content)
 
-        # 4. Write dt_mods.toml (native plugins), dt_materials.toml (standalone packs), and state receipt.
+        # 4. Write dt_mods.toml (native plugins + [chainload]), dt_materials.toml, and state receipt.
         ordered = sorted(installed, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
         native_plugins = [m for m in ordered if m.is_plugin]
         standalone_packs = [m for m in ordered if m.is_shader_pack and not m.is_plugin]
         has_hybrid_materials = any(m.is_plugin and m.is_shader_pack for m in ordered)
         atomic_write(
             game_dir / CONFIG_FILENAME,
-            _format_dt_mods_toml(native_plugins, enabled_ids, priorities).encode("utf-8"),
+            _format_dt_mods_toml(native_plugins, enabled_ids, priorities, effective_chainloads).encode("utf-8"),
         )
         mat_cfg = game_dir / MATERIALS_CONFIG_FILENAME
         if standalone_packs:
@@ -1203,12 +1448,19 @@ def deploy_to_steam(
             "schema": 2,
             "installer": "dirt-town-native-mod-loader",
             "host_dll": HOST_DLL_NAME,
-            "host_sha256": sha256_file(game_dir / HOST_DLL_NAME),
+            "host_sha256": host_sha,
             "build_id": active_build,
             "enabled_mods": [m.id for m in ordered if m.id in enabled_ids],
             "managed_mods": sorted(installed_ids),
             "managed_providers": sorted(providers),
+            "chainload_dlls": effective_chainloads,
+            "data_pack_modified": data_pack_modified,
+            "warnings": warnings,
         }
+        if preserved_foreign_host is not None:
+            state["preserved_foreign_host"] = preserved_foreign_host
+            if preserved_foreign_sha is not None:
+                state["preserved_foreign_host_sha256"] = preserved_foreign_sha
         atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
 
         # 5. On Linux/Proton, configure Dirt Town's prefix DllOverrides so Steam loads local version.dll automatically.
@@ -1222,19 +1474,24 @@ def deploy_to_steam(
         return state
 
 
-def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
+def uninstall_from_steam(game_dir: Path, data_dir: Path) -> dict:
     """Remove version.dll runtime host, dt_mods.toml, and loader-managed mod/provider files."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
+    restored_foreign_host = False
     with operation_lock(data_dir):
         state_path = game_dir / STATE_FILENAME
         managed_mods: list[str] = []
         managed_providers: list[str] = []
+        preserved_foreign_host: str | None = None
         if state_path.is_file() and not state_path.is_symlink():
             try:
                 meta = json.loads(state_path.read_text(encoding="utf-8"))
                 managed_mods = list(meta.get("managed_mods", []))
                 managed_providers = list(meta.get("managed_providers", []))
+                pf = meta.get("preserved_foreign_host")
+                if isinstance(pf, str):
+                    preserved_foreign_host = pf
             except (OSError, json.JSONDecodeError):
                 pass
 
@@ -1244,6 +1501,13 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
             target = game_dir / fname
             if target.is_file() and not target.is_symlink():
                 target.unlink()
+
+        # If we preserved a previous third-party version.dll, restore it cleanly on uninstall.
+        if preserved_foreign_host is not None:
+            backup = game_dir / preserved_foreign_host
+            if backup.is_file() and not backup.is_symlink():
+                os.replace(backup, game_dir / HOST_DLL_NAME)
+                restored_foreign_host = True
 
         mods_dir = game_dir / "mods"
         for mod_id in managed_mods:
@@ -1256,8 +1520,9 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path) -> None:
                 mods_dir.rmdir()  # Only removes if empty (preserves any third-party mods).
             except OSError:
                 pass
-        if sys.platform.startswith("linux"):
+        if sys.platform.startswith("linux") and not restored_foreign_host:
             try:
                 remove_proton_dll_override(game_dir)
             except (OSError, ValueError):
                 pass
+    return {"restored_foreign_host": restored_foreign_host}

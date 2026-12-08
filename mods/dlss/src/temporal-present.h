@@ -82,10 +82,17 @@ inline constexpr const TemporalPreset* temporal_preset_for_mode(TemporalMode mod
 inline constexpr uint32_t temporal_jitter_phases(const TemporalPreset& preset, TemporalProvider provider) {
     if (preset.mode == mode_ultra_quality && provider == provider_dlss)
         return 16;
-    return 8 * preset.denominator * preset.denominator / (preset.numerator * preset.numerator);
+    const uint32_t num2 = preset.numerator * preset.numerator;
+    const uint32_t den2 = preset.denominator * preset.denominator;
+    return (8u * den2 + num2 - 1u) / num2;
 }
 
 inline constexpr uint32_t max_temporal_jitter_phases = 72;
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_dlaa), provider_dlss) == 8);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_ultra_quality), provider_dlss) == 16);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_quality), provider_dlss) == 18);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_balanced), provider_dlss) == 24);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_performance), provider_dlss) == 32);
 static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_ultra_performance), provider_dlss)
               == max_temporal_jitter_phases);
 
@@ -102,6 +109,7 @@ static_assert(sizeof(TemporalMeta) == 32);
 static_assert(offsetof(TemporalMeta, active_provider) == 0 && provider_fsr == 2);
 
 struct TemporalInputs {
+    void* sdl_command;
     void* native_command;
     void* color;
     void* depth;
@@ -109,7 +117,7 @@ struct TemporalInputs {
 };
 
 inline constexpr uint32_t d3d12_sampled = 0xc0, d3d12_uav = 8;
-inline constexpr size_t temporal_session_bytes = 72;
+inline constexpr size_t temporal_session_bytes = 96;
 
 inline bool env_equals(const char* value, uint32_t length, const char* token) {
     for (uint32_t i = 0; i < length; ++i) {
@@ -137,16 +145,33 @@ bool allows_dlaa();
 bool temporal_frame_disabled();
 bool temporal_controls_off();
 void temporal_controls_set(bool off);
+uint32_t temporal_dlss_preset_choice();
 bool needs_temporal_motion(uint32_t width, uint32_t height);
 void temporal_output_state(void* native, uint32_t before, uint32_t after);
+
+#ifdef DT_PRESENT_NGX
+#include "dlss-preset-policy.h"
+const DetectedNvidiaGpu& dt_dlss_detected_gpu();
+bool dt_dlss_env_preset(uint32_t& out_ngx_preset);
+uint32_t dt_dlss_effective_preset();
+#endif
 
 namespace ngx_temporal {
 bool open(void* sdl_device, void* command, void* color, void* depth, void* motion);
 bool create(void* native);
 bool evaluate(const TemporalInputs& input, bool reset);
+bool preset_dirty();
 void destroy();
 void close();
 }
+
+void dt_mip_bias_leave_scene();
+void dt_mip_bias_sync_active(void* sdl_device, uint32_t temporal_mode,
+                             uint32_t render_width, uint32_t display_width, bool dlss_active);
+void dt_mip_bias_deactivate();
+void dt_mip_bias_destroy_device(void* sdl_device);
+void dt_fxaa_set_in_main_scene_post(bool active);
+void* dt_fxaa_fallback_color_if_skipped(void* command, uint64_t sequence, void* renderer);
 
 extern "C" {
 extern DT_HIDDEN TemporalPresent dt_temporal_present;
@@ -166,7 +191,7 @@ void trace_record_wait_swapchain(int64_t elapsed_qpc, bool ready);
 void trace_set_swapchain_config(uint32_t mode, uint32_t in_flight);
 #endif
 
-inline float jitter_sign_env(const char* name) {
+inline float parse_jitter_sign_env(const char* name) {
     char env[16]{};
     const uint32_t length = dt_get_env(name, env, sizeof(env));
     if (length > 0 && length < sizeof(env)) {
@@ -176,4 +201,17 @@ inline float jitter_sign_env(const char* name) {
             return 1.0f;
     }
     return 1.0f;
+}
+
+inline void cached_jitter_signs(float& sx, float& sy) {
+    static uint8_t initialized = 0;
+    static float cached_x = 1.0f;
+    static float cached_y = 1.0f;
+    if (!initialized) {
+        cached_x = parse_jitter_sign_env("DT_JITTER_SIGN_X");
+        cached_y = parse_jitter_sign_env("DT_JITTER_SIGN_Y");
+        initialized = 1;
+    }
+    sx = cached_x;
+    sy = cached_y;
 }

@@ -1,0 +1,652 @@
+#pragma once
+/* Dirt Town Engine Sounds Mod — Polyphonic Engine Bank & Voice Pool (engine_voice_pool.h)
+ *
+ * Pure freestanding C++20 runtime shared between engine_sounds.dll and host ASan+UBSan tests.
+ * Supports:
+ *   - 10 built-in 48 kHz engine profiles matching Dirt Town machine configs + off-road UTVs
+ *   - Up to 6 additional third-party custom WAV banks registered at runtime via DtEngineSoundsApi
+ *   - 24 concurrent voice slots (enough for 16 players + nearby world machines)
+ *   - Closest-12 distance-priority mixing with inverse-square attenuation & soft limiter
+ *   - Stock Dirt Town machine-name -> profile resolution for CustomOnly / Blend / Replace modes
+ *   - Zero dynamic allocation inside mix_pcm16()
+ */
+
+#include "../../../sdk/dt_engine_sounds_api.h"
+#include "dt_engine_audio.h"
+#include "dt_engine_math.h"
+#include "dt_engine_sim.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace dt_eng_mod {
+
+constexpr uint32_t kMaxEngineProfiles = 16u;
+constexpr uint32_t kMaxEngineVoices = 24u;
+constexpr uint32_t kMaxMixedVoices = 12u;
+constexpr uint32_t kMaxWavSlotsPerBank = 17u;
+
+struct EngineWavBank {
+    dt_audio::WavClip idle_ext;
+    dt_audio::WavClip idle_cab;
+    dt_audio::WavClip mid_ext;
+    dt_audio::WavClip mid_cab;
+    dt_audio::WavClip high_ext;
+    dt_audio::WavClip high_cab;
+    dt_audio::WavClip overrun_ext;
+    dt_audio::WavClip overrun_cab;
+    dt_audio::WavClip turbo_ext;
+    dt_audio::WavClip turbo_cab;
+    dt_audio::WavClip cvt_ext;
+    dt_audio::WavClip cvt_cab;
+    dt_audio::WavClip gravel;
+    dt_audio::WavClip start_shot;
+    dt_audio::WavClip stop_shot;
+    dt_audio::WavClip bov_shot;
+    dt_audio::WavClip limiter_shot;
+    bool loaded;
+};
+
+struct EngineProfileEntry {
+    char id[40];
+    char bank_dir[256];
+    dt_eng::EngineConfig cfg;
+    EngineWavBank bank;
+    bool valid;
+    bool is_custom;
+};
+
+struct EngineVoiceSlot {
+    bool in_use;
+    bool active;
+    bool active_in_mix;
+    bool is_stock_mirror;
+    uint32_t generation;
+    uint32_t profile_index;
+    uintptr_t stock_machine_key;
+    float world_pos[3];
+    float listener_dist_m;
+    dt_eng::EngineState sim;
+    dt_audio::EngineAudioMixer mixer;
+};
+
+inline bool str_eq(const char* a, const char* b) {
+    if (!a || !b) return false;
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+inline char to_lower_ascii(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline bool str_contains_ci(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    for (size_t i = 0; haystack[i]; ++i) {
+        size_t j = 0;
+        while (needle[j] && haystack[i + j] &&
+               to_lower_ascii(haystack[i + j]) == to_lower_ascii(needle[j])) {
+            ++j;
+        }
+        if (!needle[j]) return true;
+    }
+    return false;
+}
+
+inline void str_copy(char* dst, size_t cap, const char* src) {
+    if (!cap) return;
+    size_t i = 0;
+    if (src) {
+        while (i + 1 < cap && src[i]) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+inline dt_eng::EngineConfig make_cfg_from_c(const DtEngineVoiceConfig& c) {
+    dt_eng::EngineConfig out{};
+    out.idle_rpm = dt_eng::clampf(c.idle_rpm, 300.0f, 4000.0f);
+    out.mid_anchor_rpm = dt_eng::clampf(c.mid_anchor_rpm, out.idle_rpm + 150.0f, 12000.0f);
+    out.high_anchor_rpm = dt_eng::clampf(c.high_anchor_rpm, out.mid_anchor_rpm + 200.0f, 14000.0f);
+    out.redline_rpm = dt_eng::clampf(c.redline_rpm, out.high_anchor_rpm, 15000.0f);
+    out.crank_rpm = dt_eng::clampf(c.crank_rpm, 120.0f, 1000.0f);
+    out.cvt_engage_rpm = dt_eng::clampf(c.engage_rpm, out.idle_rpm, out.redline_rpm);
+    out.cvt_shift_rpm = dt_eng::clampf(c.shift_rpm, out.cvt_engage_rpm, out.redline_rpm);
+    out.top_speed_mps = dt_eng::clampf(c.top_speed_mps, 1.5f, 80.0f);
+    out.max_boost_psi = dt_eng::clampf(c.max_boost_psi, 0.0f, 45.0f);
+    out.turbo_spool_rate = dt_eng::clampf(c.turbo_spool_rate, 1.0f, 16.0f);
+    out.spool_up_rate = dt_eng::clampf(c.spool_up_rate, 1.5f, 25.0f);
+    out.engine_brake_rate = dt_eng::clampf(c.engine_brake_rate, 1.0f, 12.0f);
+    out.has_cvt = (c.has_cvt != 0u);
+    out.has_turbo = (c.has_turbo != 0u);
+    out.drivetrain = (c.drivetrain_kind <= 2u)
+        ? static_cast<dt_eng::DrivetrainMode>(c.drivetrain_kind)
+        : dt_eng::DrivetrainMode::Cvt;
+    int32_t ng = static_cast<int32_t>(c.num_gears);
+    if (ng < 1) ng = 1;
+    if (ng > 6) ng = 6;
+    out.num_gears = ng;
+    for (int i = 0; i < 6; ++i) {
+        out.gear_ratios[i] = (c.gear_ratios[i] > 0.25f) ? c.gear_ratios[i] : 1.0f;
+    }
+    out.shift_up_frac = dt_eng::clampf(c.shift_up_frac, 0.70f, 0.98f);
+    out.shift_cut_s = dt_eng::clampf(c.shift_cut_s, 0.05f, 0.50f);
+    out.load_rpm_surge = dt_eng::clampf(c.load_rpm_surge, 0.0f, 1500.0f);
+    return out;
+}
+
+inline void bind_bank_to_mixer(const EngineWavBank& bank, const dt_eng::EngineConfig& cfg, dt_audio::EngineAudioMixer& mixer) {
+    mixer.idle_ext.clip = bank.idle_ext;
+    mixer.idle_cab.clip = bank.idle_cab;
+    mixer.mid_ext.clip = bank.mid_ext;
+    mixer.mid_cab.clip = bank.mid_cab;
+    mixer.high_ext.clip = bank.high_ext;
+    mixer.high_cab.clip = bank.high_cab;
+    mixer.overrun_ext.clip = bank.overrun_ext;
+    mixer.overrun_cab.clip = bank.overrun_cab;
+    mixer.turbo_ext.clip = bank.turbo_ext;
+    mixer.turbo_cab.clip = bank.turbo_cab;
+    mixer.cvt_ext.clip = bank.cvt_ext;
+    mixer.cvt_cab.clip = bank.cvt_cab;
+    mixer.gravel_loop.clip = bank.gravel;
+    mixer.start_shot.clip = bank.start_shot;
+    mixer.stop_shot.clip = bank.stop_shot;
+    mixer.bov_shot.clip = bank.bov_shot;
+    mixer.limiter_shot.clip = bank.limiter_shot;
+    mixer.idle_anchor_rpm = cfg.idle_rpm;
+    mixer.mid_anchor_rpm = cfg.mid_anchor_rpm;
+    mixer.high_anchor_rpm = cfg.high_anchor_rpm;
+    mixer.overrun_anchor_rpm = 0.5f * (cfg.mid_anchor_rpm + cfg.high_anchor_rpm);
+}
+
+inline bool mixer_has_active_output(const dt_audio::EngineAudioMixer& m) {
+    auto lv = [](const dt_audio::LoopVoice& v) { return v.clip.samples != nullptr && v.gain > 0.0005f; };
+    auto os = [](const dt_audio::OneShotVoice& v) { return v.active && v.clip.samples != nullptr && v.gain > 0.0005f; };
+    return lv(m.idle_ext) || lv(m.idle_cab) || lv(m.mid_ext) || lv(m.mid_cab) ||
+           lv(m.high_ext) || lv(m.high_cab) || lv(m.overrun_ext) || lv(m.overrun_cab) ||
+           lv(m.turbo_ext) || lv(m.turbo_cab) || lv(m.cvt_ext) || lv(m.cvt_cab) ||
+           lv(m.gravel_loop) || os(m.start_shot) || os(m.stop_shot) || os(m.bov_shot) || os(m.limiter_shot);
+}
+
+struct EngineSoundSettings {
+    float master_gain = 0.90f;
+    uint32_t stock_mode = DT_ENG_STOCK_CUSTOM_ONLY;
+    bool muted = false;
+};
+
+/* Maps Dirt Town stock machine names to our 10 built-in engine sound profiles. */
+inline const char* match_stock_machine_profile(const char* stock_name) {
+    if (!stock_name || !stock_name[0]) return nullptr;
+    if (str_contains_ci(stock_name, "hauler")) return "hauler_diesel";
+    if (str_contains_ci(stock_name, "dozer")) return "dozer_diesel";
+    if (str_contains_ci(stock_name, "excavator")) return "excavator_diesel";
+    if (str_contains_ci(stock_name, "loader") || str_contains_ci(stock_name, "compactor") || str_contains_ci(stock_name, "feeder"))
+        return "medium_loader";
+    if (str_contains_ci(stock_name, "truck") || str_contains_ci(stock_name, "hooklift")) return "truck_v8";
+    if (str_contains_ci(stock_name, "bandvagn")) return "bandvagn_v6";
+    if (str_contains_ci(stock_name, "dirtbike")) return "dirtbike_2t";
+    if (str_contains_ci(stock_name, "snowmobile")) return "snowmobile_2t";
+    if (str_contains_ci(stock_name, "tractor")) return "dozer_diesel";
+    return nullptr;
+}
+
+/* Computes stock engine voice gain scale for CustomOnly / Blend / Replace modes. */
+inline float stock_voice_gain_multiplier(uint32_t stock_mode, bool has_mirror_voice) {
+    if (!has_mirror_voice) return 1.0f;
+    if (stock_mode == DT_ENG_STOCK_CUSTOM_ONLY) return 1.0f;
+    if (stock_mode == DT_ENG_STOCK_BLEND) return 0.55f;
+    if (stock_mode == DT_ENG_STOCK_REPLACE) return 0.0f;
+    return 1.0f;
+}
+
+struct EngineVoicePool {
+    EngineProfileEntry profiles[kMaxEngineProfiles]{};
+    uint32_t profile_count = 0u;
+
+    EngineVoiceSlot voices[kMaxEngineVoices]{};
+    uint32_t next_generation = 1u;
+
+    float listener_pos[3] = {0.0f, 0.0f, 0.0f};
+    EngineSoundSettings settings{};
+
+    // Scratch buffers live in object (.bss when static) to keep Win64 stack frames < 4 KiB
+    int16_t voice_pcm_scratch[1024]{};
+    float mix_accum_scratch[1024]{};
+
+    static uint32_t make_handle(uint32_t slot, uint32_t gen) {
+        return ((gen & 0xFFFFu) << 8) | ((slot + 1u) & 0xFFu);
+    }
+
+    static bool decode_handle(uint32_t handle, uint32_t& out_slot, uint32_t& out_gen) {
+        const uint32_t s = (handle & 0xFFu);
+        if (s == 0u || s > kMaxEngineVoices) return false;
+        out_slot = s - 1u;
+        out_gen = (handle >> 8) & 0xFFFFu;
+        return out_gen != 0u;
+    }
+
+    void init_builtin_profiles() {
+        profile_count = 0u;
+        for (uint32_t i = 0; i < kMaxEngineProfiles; ++i) {
+            profiles[i] = EngineProfileEntry{};
+        }
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            voices[i] = EngineVoiceSlot{};
+        }
+
+        auto add = [&](const char* id, const dt_eng::EngineConfig& cfg) {
+            if (profile_count >= kMaxEngineProfiles) return;
+            auto& e = profiles[profile_count++];
+            str_copy(e.id, sizeof(e.id), id);
+            e.cfg = cfg;
+            e.valid = true;
+            e.is_custom = false;
+        };
+
+        // 0: utv_turbo_i3 (Sport UTV / Maverick X3 vibe)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 1150.0f; c.mid_anchor_rpm = 3600.0f; c.high_anchor_rpm = 7200.0f; c.redline_rpm = 8100.0f;
+            c.crank_rpm = 430.0f; c.cvt_engage_rpm = 2150.0f; c.cvt_shift_rpm = 6800.0f; c.top_speed_mps = 35.0f;
+            c.max_boost_psi = 15.5f; c.turbo_spool_rate = 6.2f; c.spool_up_rate = 10.5f; c.engine_brake_rate = 3.4f;
+            c.has_cvt = true; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
+            add("utv_turbo_i3", c);
+        }
+        // 1: utv_vtwin
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 1100.0f; c.mid_anchor_rpm = 3200.0f; c.high_anchor_rpm = 6400.0f; c.redline_rpm = 7200.0f;
+            c.crank_rpm = 380.0f; c.cvt_engage_rpm = 1900.0f; c.cvt_shift_rpm = 5900.0f; c.top_speed_mps = 29.0f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 8.6f; c.engine_brake_rate = 3.6f;
+            c.has_cvt = true; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
+            add("utv_vtwin", c);
+        }
+        // 2: hauler_diesel (4-speed powershift matching hauler.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 680.0f; c.mid_anchor_rpm = 1380.0f; c.high_anchor_rpm = 2050.0f; c.redline_rpm = 2150.0f;
+            c.crank_rpm = 250.0f; c.cvt_engage_rpm = 1480.0f; c.cvt_shift_rpm = 2020.0f; c.top_speed_mps = 14.5f;
+            c.max_boost_psi = 26.0f; c.turbo_spool_rate = 3.4f; c.spool_up_rate = 4.8f; c.engine_brake_rate = 2.6f;
+            c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 4; c.gear_ratios[0] = 6.0f; c.gear_ratios[1] = 3.4f; c.gear_ratios[2] = 2.0f; c.gear_ratios[3] = 1.1f;
+            c.shift_up_frac = 0.91f; c.shift_cut_s = 0.24f;
+            add("hauler_diesel", c);
+        }
+        // 3: dozer_diesel (Hydrostatic load-sense +500 RPM matching dozer.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 820.0f; c.mid_anchor_rpm = 1450.0f; c.high_anchor_rpm = 2150.0f; c.redline_rpm = 2250.0f;
+            c.crank_rpm = 270.0f; c.cvt_engage_rpm = 1680.0f; c.cvt_shift_rpm = 2200.0f; c.top_speed_mps = 3.4f;
+            c.max_boost_psi = 22.0f; c.turbo_spool_rate = 4.2f; c.spool_up_rate = 5.4f; c.engine_brake_rate = 3.2f;
+            c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::HydrostaticGovernor;
+            c.num_gears = 2; c.gear_ratios[0] = 2.2f; c.gear_ratios[1] = 1.2f; c.load_rpm_surge = 500.0f;
+            add("dozer_diesel", c);
+        }
+        // 4: excavator_diesel (Hydrostatic governor +420 RPM matching excavator.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 900.0f; c.mid_anchor_rpm = 1460.0f; c.high_anchor_rpm = 1880.0f; c.redline_rpm = 1950.0f;
+            c.crank_rpm = 280.0f; c.cvt_engage_rpm = 1480.0f; c.cvt_shift_rpm = 1900.0f; c.top_speed_mps = 3.7f;
+            c.max_boost_psi = 19.0f; c.turbo_spool_rate = 4.8f; c.spool_up_rate = 6.2f; c.engine_brake_rate = 3.4f;
+            c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::HydrostaticGovernor;
+            c.num_gears = 2; c.gear_ratios[0] = 2.0f; c.gear_ratios[1] = 1.2f; c.load_rpm_surge = 420.0f;
+            add("excavator_diesel", c);
+        }
+        // 5: medium_loader (4-speed powershift matching medium_loader.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 720.0f; c.mid_anchor_rpm = 1250.0f; c.high_anchor_rpm = 1950.0f; c.redline_rpm = 2050.0f;
+            c.crank_rpm = 265.0f; c.cvt_engage_rpm = 1480.0f; c.cvt_shift_rpm = 1950.0f; c.top_speed_mps = 14.0f;
+            c.max_boost_psi = 21.0f; c.turbo_spool_rate = 5.0f; c.spool_up_rate = 5.8f; c.engine_brake_rate = 2.9f;
+            c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 4; c.gear_ratios[0] = 6.75f; c.gear_ratios[1] = 3.37f; c.gear_ratios[2] = 1.81f; c.gear_ratios[3] = 1.1f;
+            c.shift_up_frac = 0.91f; c.shift_cut_s = 0.22f;
+            add("medium_loader", c);
+        }
+        // 6: truck_v8 (3-speed V8 matching truck.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 760.0f; c.mid_anchor_rpm = 2000.0f; c.high_anchor_rpm = 4100.0f; c.redline_rpm = 4600.0f;
+            c.crank_rpm = 320.0f; c.cvt_engage_rpm = 1050.0f; c.cvt_shift_rpm = 4300.0f; c.top_speed_mps = 28.0f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 6.8f; c.engine_brake_rate = 2.9f;
+            c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 3; c.gear_ratios[0] = 4.0f; c.gear_ratios[1] = 2.4f; c.gear_ratios[2] = 1.5f;
+            c.shift_up_frac = 0.93f; c.shift_cut_s = 0.17f;
+            add("truck_v8", c);
+        }
+        // 7: bandvagn_v6 (3-speed V6 matching bandvagn.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 860.0f; c.mid_anchor_rpm = 2100.0f; c.high_anchor_rpm = 4100.0f; c.redline_rpm = 4550.0f;
+            c.crank_rpm = 340.0f; c.cvt_engage_rpm = 2150.0f; c.cvt_shift_rpm = 4200.0f; c.top_speed_mps = 21.6f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 7.4f; c.engine_brake_rate = 3.1f;
+            c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 3; c.gear_ratios[0] = 3.5f; c.gear_ratios[1] = 2.0f; c.gear_ratios[2] = 1.1f;
+            c.shift_up_frac = 0.92f; c.shift_cut_s = 0.18f;
+            add("bandvagn_v6", c);
+        }
+        // 8: dirtbike_2t (5-speed 2-stroke single matching dirtbike.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 1600.0f; c.mid_anchor_rpm = 4000.0f; c.high_anchor_rpm = 7600.0f; c.redline_rpm = 8400.0f;
+            c.crank_rpm = 520.0f; c.cvt_engage_rpm = 2100.0f; c.cvt_shift_rpm = 7800.0f; c.top_speed_mps = 32.0f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 14.5f; c.engine_brake_rate = 4.6f;
+            c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 5;
+            c.gear_ratios[0] = 3.1f; c.gear_ratios[1] = 2.25f; c.gear_ratios[2] = 1.72f;
+            c.gear_ratios[3] = 1.34f; c.gear_ratios[4] = 1.05f;
+            c.shift_up_frac = 0.92f; c.shift_cut_s = 0.10f;
+            add("dirtbike_2t", c);
+        }
+        // 9: snowmobile_2t (2-stroke twin CVT matching snowmobile.toml)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 1500.0f; c.mid_anchor_rpm = 4200.0f; c.high_anchor_rpm = 7600.0f; c.redline_rpm = 8300.0f;
+            c.crank_rpm = 500.0f; c.cvt_engage_rpm = 3200.0f; c.cvt_shift_rpm = 7400.0f; c.top_speed_mps = 34.0f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 13.5f; c.engine_brake_rate = 4.4f;
+            c.has_cvt = true; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
+            add("snowmobile_2t", c);
+        }
+    }
+
+    int32_t find_profile_index(const char* profile_id) const {
+        if (!profile_id || !profile_id[0]) return -1;
+        for (uint32_t i = 0; i < profile_count; ++i) {
+            if (profiles[i].valid && str_eq(profiles[i].id, profile_id))
+                return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
+
+    bool register_custom_profile(const char* profile_id, const char* bank_dir, const DtEngineVoiceConfig& cfg,
+                                 const EngineWavBank* preloaded_bank = nullptr) {
+        if (!profile_id || !profile_id[0] || profile_count >= kMaxEngineProfiles)
+            return false;
+        if (find_profile_index(profile_id) >= 0)
+            return false;
+        auto& e = profiles[profile_count++];
+        str_copy(e.id, sizeof(e.id), profile_id);
+        str_copy(e.bank_dir, sizeof(e.bank_dir), bank_dir ? bank_dir : "");
+        e.cfg = make_cfg_from_c(cfg);
+        if (preloaded_bank) {
+            e.bank = *preloaded_bank;
+        }
+        e.valid = true;
+        e.is_custom = true;
+        return true;
+    }
+
+    uint32_t acquire_voice(const char* profile_id, bool is_stock_mirror = false, uintptr_t stock_key = 0u) {
+        const int32_t pidx = find_profile_index(profile_id);
+        if (pidx < 0) return 0u;
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (!voices[i].in_use) {
+                auto& v = voices[i];
+                v = EngineVoiceSlot{};
+                v.in_use = true;
+                v.active = true;
+                v.is_stock_mirror = is_stock_mirror;
+                v.stock_machine_key = stock_key;
+                v.generation = next_generation++;
+                if (next_generation == 0u || next_generation > 0xFFFFu) next_generation = 1u;
+                v.profile_index = static_cast<uint32_t>(pidx);
+                v.sim.cfg = profiles[pidx].cfg;
+                v.sim.reset(true);
+                v.mixer.reset_voices();
+                bind_bank_to_mixer(profiles[pidx].bank, profiles[pidx].cfg, v.mixer);
+                return make_handle(i, v.generation);
+            }
+        }
+        return 0u;
+    }
+
+    void release_voice(uint32_t handle) {
+        uint32_t slot = 0u, gen = 0u;
+        if (!decode_handle(handle, slot, gen)) return;
+        if (voices[slot].in_use && voices[slot].generation == gen) {
+            voices[slot].mixer.reset_voices();
+            voices[slot].in_use = false;
+            voices[slot].active = false;
+            voices[slot].active_in_mix = false;
+            voices[slot].stock_machine_key = 0u;
+        }
+    }
+
+    bool set_voice_profile(uint32_t handle, const char* profile_id) {
+        uint32_t slot = 0u, gen = 0u;
+        if (!decode_handle(handle, slot, gen)) return false;
+        auto& v = voices[slot];
+        if (!v.in_use || v.generation != gen) return false;
+        const int32_t pidx = find_profile_index(profile_id);
+        if (pidx < 0) return false;
+        v.profile_index = static_cast<uint32_t>(pidx);
+        v.sim.cfg = profiles[pidx].cfg;
+        bind_bank_to_mixer(profiles[pidx].bank, profiles[pidx].cfg, v.mixer);
+        return true;
+    }
+
+    void trigger_oneshot(uint32_t handle, uint32_t shot_kind, float strength) {
+        uint32_t slot = 0u, gen = 0u;
+        if (!decode_handle(handle, slot, gen)) return;
+        auto& v = voices[slot];
+        if (!v.in_use || v.generation != gen) return;
+        const float s = dt_eng::clampf(strength, 0.1f, 1.0f);
+        switch (shot_kind) {
+        case DT_ENG_SHOT_START:
+            v.mixer.start_shot.trigger(0.88f * s, 1.0f);
+            break;
+        case DT_ENG_SHOT_STOP:
+            v.mixer.stop_shot.trigger(0.82f * s, 1.0f);
+            break;
+        case DT_ENG_SHOT_BOV:
+            v.mixer.bov_shot.trigger(0.75f * s, 0.94f + 0.12f * s);
+            break;
+        case DT_ENG_SHOT_LIMITER:
+            v.mixer.limiter_shot.trigger(0.78f * s, 1.0f);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void update_voice(uint32_t handle, const DtEngineVoiceInput& in) {
+        uint32_t slot = 0u, gen = 0u;
+        if (!decode_handle(handle, slot, gen)) return;
+        auto& v = voices[slot];
+        if (!v.in_use || v.generation != gen) return;
+
+        v.active = (in.active != 0u);
+        if (dt_eng::isfinite_f(in.world_pos[0]) && dt_eng::isfinite_f(in.world_pos[1]) && dt_eng::isfinite_f(in.world_pos[2])) {
+            v.world_pos[0] = in.world_pos[0];
+            v.world_pos[1] = in.world_pos[1];
+            v.world_pos[2] = in.world_pos[2];
+        } else {
+            v.world_pos[0] = listener_pos[0];
+            v.world_pos[1] = listener_pos[1];
+            v.world_pos[2] = listener_pos[2];
+        }
+
+        const float dx = v.world_pos[0] - listener_pos[0];
+        const float dy = v.world_pos[1] - listener_pos[1];
+        const float dz = v.world_pos[2] - listener_pos[2];
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        v.listener_dist_m = dt_eng::isfinite_f(d2) ? dt_eng::sqrtf_fast(d2) : 0.0f;
+
+        if (!v.active) return;
+
+        dt_eng::EngineControls ctrl{};
+        ctrl.throttle = dt_eng::clampf(in.throttle, 0.0f, 1.0f);
+        ctrl.brake = dt_eng::clampf(in.brake, 0.0f, 1.0f);
+        ctrl.external_load = dt_eng::clampf(in.external_load, 0.0f, 1.0f);
+        ctrl.surface_gravel = dt_eng::clampf(in.surface_gravel, 0.0f, 1.0f);
+        ctrl.gear = (in.gear_mode <= 3u) ? static_cast<dt_eng::GearMode>(in.gear_mode) : dt_eng::GearMode::High;
+        ctrl.cab_camera = (in.cab_camera != 0u);
+        ctrl.trig_ignition = (in.trig_ignition != 0u);
+        ctrl.trig_bov = (in.trig_bov != 0u);
+        ctrl.auto_start_on_throttle = (in.auto_start_on_throttle != 0u);
+
+        if (in.running_hint) {
+            if (!v.sim.running && !v.sim.cranking && !ctrl.trig_ignition) {
+                v.sim.running = true;
+                v.sim.rpm = dt_eng::maxf(v.sim.rpm, v.sim.cfg.idle_rpm);
+            }
+        } else if (!ctrl.trig_ignition && !ctrl.auto_start_on_throttle) {
+            if (v.sim.running || v.sim.cranking) {
+                v.sim.running = false;
+                v.sim.cranking = false;
+                v.sim.crank_timer = 0.0f;
+            }
+        }
+
+        const float dt = dt_eng::clampf(in.dt, 1.0f / 240.0f, 0.05f);
+        // Keep per-voice mixer unattenuated so mix_pcm16 applies uniform 1/d^2 rolloff ONCE across loops & one-shots.
+        v.sim.listener_dist_m = 0.0f;
+        v.sim.step(dt, ctrl);
+
+        if (dt_eng::isfinite_f(in.override_rpm) && in.override_rpm > 1.0f && (v.sim.running || in.running_hint)) {
+            v.sim.rpm = dt_eng::clampf(in.override_rpm, v.sim.cfg.idle_rpm * 0.6f, v.sim.cfg.redline_rpm * 1.08f);
+        }
+        if (dt_eng::isfinite_f(in.override_speed_mps) && in.override_speed_mps >= 0.0f) {
+            v.sim.speed_mps = dt_eng::clampf(in.override_speed_mps, 0.0f, 120.0f);
+        }
+
+        // Refresh bank clips if loaded asynchronously after voice acquisition
+        if (v.profile_index < profile_count && profiles[v.profile_index].bank.loaded && !v.mixer.idle_ext.clip.samples) {
+            bind_bank_to_mixer(profiles[v.profile_index].bank, profiles[v.profile_index].cfg, v.mixer);
+        }
+
+        v.mixer.layer_ctrl.master_gain = 1.0f;
+        v.mixer.update_params(v.sim, dt, settings.muted, ctrl.surface_gravel, false);
+    }
+
+    bool get_voice_telemetry(uint32_t handle, DtEngineVoiceTelemetry& out) const {
+        uint32_t slot = 0u, gen = 0u;
+        if (!decode_handle(handle, slot, gen)) return false;
+        const auto& v = voices[slot];
+        if (!v.in_use || v.generation != gen) return false;
+        out.rpm = v.sim.rpm;
+        out.speed_mps = v.sim.speed_mps;
+        out.boost_psi = v.sim.boost_psi;
+        out.engine_load = v.sim.engine_load;
+        out.cvt_ratio = v.sim.cvt_ratio;
+        out.current_gear = v.sim.current_gear;
+        out.running = v.sim.running ? 1u : 0u;
+        out.cranking = v.sim.cranking ? 1u : 0u;
+        out.shift_cutting = (v.sim.shift_cut_timer > 0.0f) ? 1u : 0u;
+        out.active_in_mix = v.active_in_mix ? 1u : 0u;
+        return true;
+    }
+
+    uint32_t count_in_use_voices() const {
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (voices[i].in_use) ++n;
+        }
+        return n;
+    }
+
+    uint32_t count_mixed_voices() const {
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (voices[i].in_use && voices[i].active_in_mix) ++n;
+        }
+        return n;
+    }
+
+    /* Select up to kMaxMixedVoices closest active voices (cab-occupied voices always win priority)
+     * and mix into 48 kHz mono PCM16 with soft limiting. */
+    void mix_pcm16(int16_t* out_pcm, uint32_t frames) {
+        if (!out_pcm || frames == 0u) return;
+        if (frames > 1024u) frames = 1024u;
+
+        if (settings.muted || settings.master_gain <= 0.0005f) {
+            for (uint32_t i = 0; i < kMaxEngineVoices; ++i) voices[i].active_in_mix = false;
+            for (uint32_t f = 0; f < frames; ++f) out_pcm[f] = 0;
+            return;
+        }
+
+        // Build candidate list sorted by effective distance (cab voice gets 0.0 priority)
+        uint32_t order[kMaxEngineVoices];
+        float score[kMaxEngineVoices];
+        uint32_t cand_n = 0u;
+
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            voices[i].active_in_mix = false;
+            if (!voices[i].in_use || !voices[i].active) continue;
+            if (!mixer_has_active_output(voices[i].mixer)) continue;
+            float eff_d = voices[i].sim.cab_camera ? 0.0f : voices[i].listener_dist_m;
+            if (eff_d > 140.0f) continue; // Beyond audible range
+            order[cand_n] = i;
+            score[cand_n] = eff_d;
+            ++cand_n;
+        }
+
+        // Insertion sort small list (<= 24 elements)
+        for (uint32_t i = 1; i < cand_n; ++i) {
+            uint32_t key_idx = order[i];
+            float key_sc = score[i];
+            uint32_t j = i;
+            while (j > 0u && score[j - 1u] > key_sc) {
+                order[j] = order[j - 1u];
+                score[j] = score[j - 1u];
+                --j;
+            }
+            order[j] = key_idx;
+            score[j] = key_sc;
+        }
+
+        for (uint32_t f = 0; f < frames; ++f) mix_accum_scratch[f] = 0.0f;
+
+        const uint32_t mix_n = (cand_n < kMaxMixedVoices) ? cand_n : kMaxMixedVoices;
+        for (uint32_t m = 0; m < mix_n; ++m) {
+            auto& v = voices[order[m]];
+            v.active_in_mix = true;
+            // Distance rolloff: cab camera = 1.0, exterior = inverse-square smooth falloff
+            const float d = v.sim.cab_camera ? 0.0f : dt_eng::maxf(0.0f, v.listener_dist_m - 3.0f);
+            const float att = 1.0f / (1.0f + d * d * 0.0032f);
+            const float scale = att * (1.0f / 32767.0f);
+
+            v.mixer.render_pcm16(voice_pcm_scratch, frames);
+            for (uint32_t f = 0; f < frames; ++f) {
+                mix_accum_scratch[f] += static_cast<float>(voice_pcm_scratch[f]) * scale;
+            }
+        }
+
+        const float mg = dt_eng::clampf(settings.master_gain, 0.0f, 1.5f);
+        for (uint32_t f = 0; f < frames; ++f) {
+            float x = mix_accum_scratch[f] * mg;
+            x = x / (1.0f + dt_eng::absf(x) * 0.35f);
+            x = dt_eng::clampf(x, -0.98f, 0.98f);
+            out_pcm[f] = static_cast<int16_t>(x * 32767.0f);
+        }
+    }
+
+    void reset_stock_mirrors() {
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (voices[i].in_use && voices[i].is_stock_mirror) {
+                voices[i].mixer.reset_voices();
+                voices[i].in_use = false;
+                voices[i].active = false;
+                voices[i].active_in_mix = false;
+                voices[i].stock_machine_key = 0u;
+            }
+        }
+    }
+
+    void stop_all_voices() {
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (voices[i].in_use) {
+                voices[i].mixer.reset_voices();
+                voices[i].active_in_mix = false;
+            }
+        }
+    }
+};
+
+} // namespace dt_eng_mod

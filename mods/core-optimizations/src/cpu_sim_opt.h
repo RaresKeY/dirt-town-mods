@@ -720,8 +720,9 @@ struct ModelPartSlot {
     const ModelPartEntry* parts_end;
     const char* name_ptr;
     int32_t index;
+    uint32_t name_len;
     uint8_t immutable_key;
-    uint8_t pad[3];
+    uint8_t pad[7];
 };
 
 struct ModelPartCache {
@@ -732,15 +733,19 @@ struct ModelPartCache {
     uint64_t misses = 0u;
     ModelPartSlot slots[kModelPartCacheSlots]{};
 
+    void clear_slots() {
+        for (size_t i = 0u; i < kModelPartCacheSlots; ++i) {
+            slots[i] = {nullptr, nullptr, nullptr, nullptr, -1, 0u, 0u, {0u, 0u, 0u, 0u, 0u, 0u, 0u}};
+        }
+    }
+
     void reset(uintptr_t ro_base = 0u, uintptr_t ro_size = 0u) {
         immutable_base = ro_base;
         immutable_size = ro_size;
         hits = 0u;
         verified_hint_hits = 0u;
         misses = 0u;
-        for (size_t i = 0u; i < kModelPartCacheSlots; ++i) {
-            slots[i] = {nullptr, nullptr, nullptr, nullptr, -1, 0u, {0u, 0u, 0u}};
-        }
+        clear_slots();
     }
 
     inline bool is_immutable_literal(const char* name) const {
@@ -786,9 +791,16 @@ struct ModelPartCache {
 
         const bool key_match = (slot.model == model) && (slot.parts_begin == parts_begin)
                             && (slot.parts_end == parts_end) && (slot.name_ptr == name);
-        if (is_imm && key_match && slot.immutable_key != 0u) {
-            ++hits;
-            return slot.index;
+        // For immutable .rdata literals, skip strlen using cached slot.name_len, but ALWAYS verify
+        // the live ModelPartEntry bytes so freed/reallocated Models at the same address cannot alias.
+        if (is_imm && key_match && slot.immutable_key != 0u && slot.index >= 0) {
+            const size_t cand = static_cast<size_t>(slot.index);
+            const size_t cached_len = static_cast<size_t>(slot.name_len);
+            if (cand < count && parts_begin[cand].name_len == cached_len
+                && (cached_len == 0u || inline_bytes_eq(parts_begin[cand].name_data, name, cached_len))) {
+                ++hits;
+                return slot.index;
+            }
         }
 
         const size_t name_len = inline_cstr_len(name);
@@ -806,12 +818,15 @@ struct ModelPartCache {
 
         ++misses;
         const int32_t found = linear_find_part(parts_begin, count, name, name_len);
-        if (is_imm || found >= 0) {
+        // Cache only positive matches (verified on read) so negative lookups can never poison
+        // a newly allocated Model reusing the same address and part-vector span.
+        if (found >= 0 && name_len <= 0xFFFFFFFFu) {
             slot.model = model;
             slot.parts_begin = parts_begin;
             slot.parts_end = parts_end;
             slot.name_ptr = name;
             slot.index = found;
+            slot.name_len = static_cast<uint32_t>(name_len);
             slot.immutable_key = is_imm ? 1u : 0u;
         }
         return found;

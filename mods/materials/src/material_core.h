@@ -14,7 +14,9 @@ namespace dt_mat {
 
 inline constexpr uint32_t kStateMagic = 0x44544D52u; // "DTMR"
 inline constexpr uint32_t kDtMatMagic = 0x544D5444u; // "DTMT"
-inline constexpr uint32_t kDtMatVersion = 1u;
+inline constexpr uint32_t kDtMatVersionRgba8 = 1u;
+inline constexpr uint32_t kDtMatVersionBc7 = 2u;
+inline constexpr uint32_t kDtMatVersion = kDtMatVersionRgba8; // legacy v1 alias
 inline constexpr uint32_t kDtMatMinLayers = 16u;
 inline constexpr uint32_t kDtMatMaxLayers = 32u;
 inline constexpr uint32_t kMaxPacks = 16u;
@@ -159,6 +161,53 @@ bool resolve_pack_atlas_path(const MaterialState& state,
 
 bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_samplers);
 bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes);
+
+inline constexpr bool is_dtmat_bc7(uint32_t version) {
+    return version == kDtMatVersionBc7;
+}
+
+inline constexpr uint32_t dtmat_mip_bytes(uint32_t width, uint32_t height, uint32_t version) {
+    if (is_dtmat_bc7(version)) {
+        const uint32_t blocks_w = (width + 3u) / 4u;
+        const uint32_t blocks_h = (height + 3u) / 4u;
+        return blocks_w * blocks_h * 16u;
+    }
+    return width * height * 4u;
+}
+
+inline constexpr uint32_t dtmat_transfer_stride_texels(uint32_t dim, uint32_t version) {
+    if (is_dtmat_bc7(version)) {
+        const uint32_t aligned = (dim + 3u) & ~3u;
+        return aligned < 4u ? 4u : aligned;
+    }
+    return dim;
+}
+
+// Pack/unpack (first_slot, extra_count) into HandleSlotMap's uint32_t value:
+//   extra_count == 2: stock 1K PBR albedo + normal atlas
+//   extra_count == 3: 1K PBR atlas + 3rd baked-bevel Texture2DArray from "dt.vehicle_opt"
+inline constexpr uint32_t pack_sampler_binding(uint32_t first_slot, uint32_t extra_count) {
+    return (first_slot & 0xFFFFu) | ((extra_count & 0xFFFFu) << 16u);
+}
+
+inline constexpr uint32_t unpack_sampler_first_slot(uint32_t packed) {
+    return packed & 0xFFFFu;
+}
+
+inline constexpr uint32_t unpack_sampler_extra_count(uint32_t packed) {
+    const uint32_t count = (packed >> 16u) & 0xFFFFu;
+    return count != 0u ? count : 2u;
+}
+
+inline constexpr bool is_supported_extra_samplers(uint32_t stock_samplers, uint32_t dxil_samplers,
+                                                  uint32_t& out_extra_count) {
+    if (dxil_samplers <= 16u && (dxil_samplers == stock_samplers + 2u || dxil_samplers == stock_samplers + 3u)) {
+        out_extra_count = dxil_samplers - stock_samplers;
+        return true;
+    }
+    out_extra_count = 0u;
+    return false;
+}
 
 bool parse_textures_env(const char* value, size_t len, bool& out_disabled);
 bool parse_textures_config(const char* text, size_t len, bool& out_disabled);

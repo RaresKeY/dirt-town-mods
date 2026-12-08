@@ -68,8 +68,9 @@ void* dt_chain_line_pull_accept = nullptr;
 void* dt_chain_line_pull_reject = nullptr;
 uint64_t dt_chain_world_tick_off = 0x16A58ull;
 
-// Pure integer helper called from dt_chain_host_lease_asm (never touches XMM/YMM).
+// Pure integer helper called from dt_chain_host_lease_asm (enforced general-regs-only).
 // Packs new_lease_tick in low 32 bits and keep_flag (0/1) in bit 32.
+__attribute__((target("general-regs-only")))
 uint64_t DT_WIN_ABI dt_chain_eval_lease_packed(
     const uint8_t* world,
     const uint8_t* machine,
@@ -100,7 +101,7 @@ uint64_t DT_WIN_ABI dt_chain_eval_lease_packed(
 
 // Replaces the 32-byte soft-take lease timeout comparison (after host_seated check).
 // Entry: %r14 = World*, %rsi = Machine*, %eax = stock_timeout_ticks, %ecx = lease_tick.
-// Preserves %r8..%r11, all callee-saved regs, and XMM/YMM; sets %ecx = new_lease_tick,
+// Preserves %r8..%r11, all callee-saved regs, and volatile XMM0..XMM5; sets %ecx = new_lease_tick,
 // %edx = keep_flag (0/1), %eax = 0xC0000000 (matching stock postconditions).
 __attribute__((naked)) void dt_chain_host_lease_asm() {
     __asm__ __volatile__(
@@ -108,13 +109,25 @@ __attribute__((naked)) void dt_chain_host_lease_asm() {
         "pushq %%r9\n\t"
         "pushq %%r10\n\t"
         "pushq %%r11\n\t"
-        "subq $0x20, %%rsp\n\t"
+        "subq $0x80, %%rsp\n\t"
+        "movups %%xmm0, 0x20(%%rsp)\n\t"
+        "movups %%xmm1, 0x30(%%rsp)\n\t"
+        "movups %%xmm2, 0x40(%%rsp)\n\t"
+        "movups %%xmm3, 0x50(%%rsp)\n\t"
+        "movups %%xmm4, 0x60(%%rsp)\n\t"
+        "movups %%xmm5, 0x70(%%rsp)\n\t"
         "movl %%ecx, %%r9d\n\t"
         "movl %%eax, %%r8d\n\t"
         "movq %%rsi, %%rdx\n\t"
         "movq %%r14, %%rcx\n\t"
         "call dt_chain_eval_lease_packed\n\t"
-        "addq $0x20, %%rsp\n\t"
+        "movups 0x70(%%rsp), %%xmm5\n\t"
+        "movups 0x60(%%rsp), %%xmm4\n\t"
+        "movups 0x50(%%rsp), %%xmm3\n\t"
+        "movups 0x40(%%rsp), %%xmm2\n\t"
+        "movups 0x30(%%rsp), %%xmm1\n\t"
+        "movups 0x20(%%rsp), %%xmm0\n\t"
+        "addq $0x80, %%rsp\n\t"
         "popq %%r11\n\t"
         "popq %%r10\n\t"
         "popq %%r9\n\t"

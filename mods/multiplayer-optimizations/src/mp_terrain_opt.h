@@ -59,7 +59,7 @@ constexpr size_t kPkt07CohortSlots = 4u;
 constexpr size_t kPkt07CohortMaxRawBytes = 64u * 1024u;
 constexpr size_t kPkt07CohortMaxWireBytes = 72u * 1024u;
 
-constexpr size_t kWholeBlockBitsetBlocks = 8192u;
+constexpr size_t kWholeBlockBitsetBlocks = 16384u;
 constexpr size_t kWholeBlockBitsetWords = kWholeBlockBitsetBlocks / 64u;
 constexpr size_t kWholeBlockDedupPeerSlots = 32u;
 
@@ -419,6 +419,10 @@ inline bool encode_pkt07_raw_planes(
         const uintptr_t sb = reinterpret_cast<uintptr_t>(entry.sub_beg);
         const uintptr_t se = reinterpret_cast<uintptr_t>(entry.sub_end);
         const size_t sub_bytes = (se > sb) ? static_cast<size_t>(se - sb) : 0u;
+        if ((sub_bytes & 31u) != 0u || (sub_bytes >> 5u) > 255u) {
+            out_raw_len = 0u;
+            return false;
+        }
         sub_count_plane[i] = static_cast<uint8_t>(sub_bytes >> 5u);
 
         if (sub_bytes != 0u) {
@@ -585,6 +589,7 @@ struct PeerWholeBlockBitset {
     const uint32_t* cached_end = nullptr;
     size_t cached_head = 0u;
     uint32_t cached_first = 0u;
+    uint32_t cached_mid = 0u;
     uint32_t cached_last = 0u;
     uint32_t active_count = 0u;
     uint32_t overflow_count = 0u;
@@ -614,6 +619,7 @@ struct WholeBlockDedupCache {
             slots[i].cached_end = nullptr;
             slots[i].cached_head = 0u;
             slots[i].cached_first = 0u;
+            slots[i].cached_mid = 0u;
             slots[i].cached_last = 0u;
             slots[i].active_count = 0u;
             slots[i].overflow_count = 0u;
@@ -651,6 +657,7 @@ struct WholeBlockDedupCache {
         s.cached_end = nullptr;
         s.cached_head = 0u;
         s.cached_first = 0u;
+        s.cached_mid = 0u;
         s.cached_last = 0u;
         s.active_count = 0u;
         s.overflow_count = 0u;
@@ -690,6 +697,7 @@ struct WholeBlockDedupCache {
         s.cached_end = end;
         s.cached_head = safe_head;
         s.cached_first = (s.active_count != 0u) ? beg[safe_head] : 0u;
+        s.cached_mid = (s.active_count != 0u) ? beg[safe_head + ((total_len - safe_head) >> 1u)] : 0u;
         s.cached_last = (s.active_count != 0u) ? beg[total_len - 1u] : 0u;
     }
 
@@ -710,17 +718,19 @@ struct WholeBlockDedupCache {
                 s.cached_end = end;
                 s.cached_head = safe_head;
                 s.cached_first = 0u;
+                s.cached_mid = 0u;
                 s.cached_last = 0u;
             }
             return;
         }
 
         const uint32_t cur_first = beg[safe_head];
+        const uint32_t cur_mid = beg[safe_head + (active_len >> 1u)];
         const uint32_t cur_last = beg[total_len - 1u];
 
-        // Exact cursor match (0 work).
+        // Exact cursor & 3-point fingerprint match (0 work).
         if (beg == s.cached_beg && end == s.cached_end && safe_head == s.cached_head &&
-            cur_first == s.cached_first && cur_last == s.cached_last) {
+            cur_first == s.cached_first && cur_mid == s.cached_mid && cur_last == s.cached_last) {
             return;
         }
 
@@ -742,6 +752,7 @@ struct WholeBlockDedupCache {
             }
             s.cached_head = safe_head;
             s.cached_first = cur_first;
+            s.cached_mid = cur_mid;
             s.active_count = static_cast<uint32_t>(active_len);
             return;
         }
@@ -812,6 +823,7 @@ struct WholeBlockDedupCache {
         s->cached_head = safe_head;
         s->active_count = static_cast<uint32_t>(active_len);
         s->cached_first = (active_len != 0u) ? new_beg[safe_head] : 0u;
+        s->cached_mid = (active_len != 0u) ? new_beg[safe_head + (active_len >> 1u)] : 0u;
         s->cached_last = (active_len != 0u) ? new_beg[total_len - 1u] : 0u;
     }
 };

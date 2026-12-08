@@ -34,6 +34,7 @@ CPP_SOURCES = (
     "ngx-present.cpp",
     "temporal-present.cpp",
     "temporal-controls.cpp",
+    "dlss-mip-fxaa.cpp",
     "rigid-draws.cpp",
     "rigid-replay.cpp",
     "skin-draws.cpp",
@@ -136,10 +137,11 @@ def build_dlss_dll(
 
         sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
         cxx_flags = [
-            "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
-            "-Wall", "-Wextra", "-Werror",
+            "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O3",
+            "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3072",
             f"-I{sdk_dir}",
             "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-fno-threadsafe-statics", "-funwind-tables",
             "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
             "-DDT_PROBE_NGX", "-DDT_PRESENT_NGX", "-DDT_PRESENT_TEMPORAL",
             f"-DDT_DLSS_PRESET={DLSS_PRESETS[dlss_preset]}u",
@@ -159,6 +161,7 @@ def build_dlss_dll(
         subprocess.run(
             [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/subsystem:windows", "/opt:ref", "/opt:icf",
                 "/machine:x64", "/timestamp:0",
                 f"/out:{output_dll}",
                 *map(str, objects),

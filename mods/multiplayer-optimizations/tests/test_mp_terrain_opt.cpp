@@ -487,6 +487,27 @@ void test_pkt07_oracle_and_bench() {
         }
     }
 
+    // Regression: reject unaligned sublayers or sublayer count > 255 (fallback to stock without u8 truncation).
+    {
+        std::vector<uint8_t> bad_align(33u, 0xABu);
+        dt_mp_opt::CellDiffEntry e{};
+        e.cell_idx = 7u;
+        e.sub_beg = bad_align.data();
+        e.sub_end = bad_align.data() + bad_align.size();
+        size_t bad_len = 999u;
+        assert(!dt_mp_opt::encode_pkt07_raw_planes(
+            &e, 1u, scratch_indices.data(), scratch_tmp.data(), scratch_raw.data(), scratch_raw.size(), bad_len));
+        assert(bad_len == 0u);
+
+        std::vector<uint8_t> too_many(256u * 32u, 0xCDu);
+        e.sub_beg = too_many.data();
+        e.sub_end = too_many.data() + too_many.size();
+        bad_len = 999u;
+        assert(!dt_mp_opt::encode_pkt07_raw_planes(
+            &e, 1u, scratch_indices.data(), scratch_tmp.data(), scratch_raw.data(), scratch_raw.size(), bad_len));
+        assert(bad_len == 0u);
+    }
+
     // Microbenchmark: N = 256 cells with 0..4 sublayers (realistic ~16 KiB terrain diff).
     constexpr size_t kBenchN = 256u;
     constexpr size_t kIters = 2000u;
@@ -776,6 +797,27 @@ void test_whole_block_dedup_oracle_and_bench() {
     }
     assert(ref_peer.queue == opt_peer.queue);
     assert_no_duplicates(opt_peer);
+
+    // Phase 4: Verify 16,384-block bitset covers all 9,860+ live map blocks (e.g. 9859 & 16383) in O(1).
+    static_assert(dt_mp_opt::kWholeBlockBitsetBlocks >= 9860u, "Bitset must cover full 9860-block map");
+    assert(dt_mp_opt::kWholeBlockBitsetBlocks == 16384u);
+    for (uint32_t hi_bid : {8192u, 9859u, 16383u}) {
+        assert(oracle_enqueue(ref_peer, hi_bid, false) == fast_enqueue(*cache, peer_key, opt_peer, hi_bid, false));
+        assert(oracle_enqueue(ref_peer, hi_bid, false) == fast_enqueue(*cache, peer_key, opt_peer, hi_bid, false));
+    }
+    assert(ref_peer.queue == opt_peer.queue);
+    assert_no_duplicates(opt_peer);
+
+    // Phase 4: Regression for in-place midpoint mutation without changing beg/end/head/first/last.
+    {
+        std::vector<uint32_t> q = {10u, 20u, 30u, 40u, 50u};
+        cache->reset();
+        assert(cache->queue_contains(0x3000u, q.data(), q.data() + q.size(), 0u, 30u));
+        assert(!cache->queue_contains(0x3000u, q.data(), q.data() + q.size(), 0u, 35u));
+        q[2] = 35u; // mutate midpoint in-place while preserving beg, end, head, first=10, last=50
+        assert(!cache->queue_contains(0x3000u, q.data(), q.data() + q.size(), 0u, 30u));
+        assert(cache->queue_contains(0x3000u, q.data(), q.data() + q.size(), 0u, 35u));
+    }
 
     // Deterministic microbenchmark: 2,048 active blocks, 200,000 membership lookups.
     std::vector<uint32_t> bench_q(2048u);

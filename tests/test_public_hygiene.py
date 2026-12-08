@@ -13,8 +13,9 @@ LOCAL_AUDIT = ROOT / ".local" / "audit_public_tree.py"
 
 GENERIC_FORBIDDEN_EXTENSIONS = {
     ".exe", ".dll", ".dxil", ".dxilpatch", ".dtmat", ".pack", ".patch", ".zip", ".7z", ".rar",
-    ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4",
+    ".so", ".lib", ".o", ".obj", ".elf", ".bin", ".pyc", ".pyo", ".png", ".jpg", ".mp4", ".bend",
 }
+FORBIDDEN_LOCAL_ONLY_PATHS = ("laws/", "AGENTS.md", "CLAUDE.md")
 DOCUMENTATION_PNGS = {
     "mods/core-optimizations/core-optimizations-benchmarks.png",
     "mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png",
@@ -34,6 +35,9 @@ def _generic_audit_tree(repo: Path) -> list[str]:
     for rel in (p for p in res.stdout.decode("utf-8").split("\0") if p):
         path = repo / rel
         if not path.is_file():
+            continue
+        if any(rel == p or rel.startswith(p) for p in FORBIDDEN_LOCAL_ONLY_PATHS):
+            findings.append(f"{rel}: local-only file must not be tracked in public repo")
             continue
         if path.suffix.lower() in GENERIC_FORBIDDEN_EXTENSIONS:
             if rel in DOCUMENTATION_PNGS and path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):

@@ -17,15 +17,33 @@ int _fltused = 0;
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t v;
+        __builtin_memcpy_inline(&v, s + i, 8);
+        __builtin_memcpy_inline(d + i, &v, 8);
+        i += 8;
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
+    }
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i)
-        d[i] = static_cast<uint8_t>(ch);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    while (i + 8 <= n) {
+        __builtin_memcpy_inline(d + i, &w, 8);
+        i += 8;
+    }
+    while (i < n) {
+        d[i] = b;
+        ++i;
+    }
     return dst;
 }
 
@@ -43,14 +61,20 @@ void* memmove(void* dst, const void* src, size_t n) {
 }
 
 /* Direct Win32 kernel32.dll imports (no hardcoded game IAT offsets needed). */
+__declspec(dllimport) int32_t __stdcall CloseHandle(void*);
+__declspec(dllimport) int32_t __stdcall CreateDirectoryW(const char16_t*, void*);
+__declspec(dllimport) void* __stdcall CreateFileW(const char16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+__declspec(dllimport) uint32_t __stdcall ExpandEnvironmentStringsW(const char16_t*, char16_t*, uint32_t);
 __declspec(dllimport) void* __stdcall LoadLibraryExW(const char16_t*, void*, uint32_t);
 __declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
 __declspec(dllimport) int32_t __stdcall FreeLibrary(void*);
+__declspec(dllimport) int32_t __stdcall GetFileSizeEx(void*, int64_t*);
 __declspec(dllimport) uint32_t __stdcall GetModuleFileNameW(void*, char16_t*, uint32_t);
 __declspec(dllimport) void __stdcall OutputDebugStringA(const char*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceCounter(int64_t*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceFrequency(int64_t*);
+__declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableW(const char16_t*, char16_t*, uint32_t);
 
@@ -89,6 +113,28 @@ uint32_t dt_get_env(const char* name, char* buf, uint32_t cap) {
 uint32_t dt_get_env_w(const char16_t* name, char16_t* buf, uint32_t cap) {
     return GetEnvironmentVariableW(name, buf, cap);
 }
+uint32_t dt_expand_env_w(const char16_t* src, char16_t* dst, uint32_t cap) {
+    return ExpandEnvironmentStringsW(src, dst, cap);
+}
+int32_t dt_create_dir_w(const char16_t* path) {
+    return CreateDirectoryW(path, nullptr);
+}
+void* dt_create_file_read_w(const char16_t* path) {
+    constexpr uint32_t kGenericRead = 0x80000000u;
+    constexpr uint32_t kFileShareRead = 0x00000001u | 0x00000002u;
+    constexpr uint32_t kOpenExisting = 3u;
+    constexpr uint32_t kAttrNormal = 0x80u;
+    return CreateFileW(path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kAttrNormal, nullptr);
+}
+int32_t dt_file_size(void* handle, int64_t* out_bytes) {
+    return GetFileSizeEx(handle, out_bytes);
+}
+int32_t dt_read_file(void* handle, void* dst, uint32_t bytes, uint32_t* read_out) {
+    return ReadFile(handle, dst, bytes, read_out, nullptr);
+}
+int32_t dt_close_handle(void* handle) {
+    return CloseHandle(handle);
+}
 
 /* Zero-initialized .bss state blocks owned directly by dlss.dll (zero disk footprint). */
 alignas(64) uint8_t dt_view_history[384];
@@ -101,7 +147,7 @@ alignas(64) uint8_t dt_temporal_runtime[32];
 alignas(64) uint8_t dt_temporal_controls[32];
 alignas(64) uint8_t dt_rigid_history[2 * 1024 * 1024];
 alignas(64) uint8_t dt_tow_ranges[2048];
-alignas(64) uint8_t dt_skin_history[704 * 1024];
+alignas(64) uint8_t dt_skin_history[1792 * 1024];
 alignas(64) uint8_t dt_skin_stats[256];
 
 /* Indirect jump target pointers consumed by game_thunks.S and rigid-hooks.S. */
@@ -119,6 +165,11 @@ void* dt_ptr_dt_stock_submit = nullptr;
 void* dt_ptr_dt_stock_wait_acquire = nullptr;
 void* dt_ptr_dt_stock_wait_swapchain = nullptr;
 void* dt_ptr_sdl_allowed_frames_slot = nullptr;
+void* dt_ptr_dt_stock_create_sampler = nullptr;
+void* dt_ptr_dt_stock_release_sampler = nullptr;
+void* dt_ptr_dt_stock_bind_fragment_samplers = nullptr;
+void* dt_ptr_dt_stock_fxaa_pass = nullptr;
+void* dt_ptr_dt_stock_screenshot = nullptr;
 
 void* dt_ptr_stock_begin_render = nullptr;
 void* dt_ptr_stock_bind_graphics = nullptr;
@@ -128,6 +179,7 @@ void* dt_ptr_stock_draw_indexed = nullptr;
 void* dt_ptr_stock_draw_primitives = nullptr;
 
 void* dt_ptr_dt_create_compute_pipeline = nullptr;
+void* dt_ptr_dt_release_compute_pipeline = nullptr;
 void* dt_ptr_dt_create_texture = nullptr;
 void* dt_ptr_dt_release_texture = nullptr;
 void* dt_ptr_dt_begin_compute = nullptr;
@@ -139,8 +191,11 @@ void* dt_ptr_dt_end_compute = nullptr;
 void* dt_ptr_dt_wait_gpu = nullptr;
 void* dt_ptr_dt_create_gpu_shader = nullptr;
 void* dt_ptr_dt_create_graphics_pipeline = nullptr;
+void* dt_ptr_dt_release_graphics_pipeline = nullptr;
 void* dt_ptr_dt_release_gpu_shader = nullptr;
 void* dt_ptr_dt_end_render = nullptr;
+void* dt_ptr_dt_acquire_cmdbuf = nullptr;
+void* dt_ptr_dt_push_fragment_uniform = nullptr;
 
 void* dt_ptr_dt_stock_mesh_draw = nullptr;
 void* dt_ptr_dt_stock_vertex_uniform = nullptr;
@@ -189,6 +244,7 @@ void dt_temporal_settings_equal();
 void dt_temporal_write_settings_hook();
 void dt_temporal_write_settings_hook_27184849();
 void dt_temporal_render_size();
+void dt_temporal_mod_settings_section(float row_height, void* user_data);
 void dt_track_mesh();
 void dt_track_render();
 void dt_track_pipeline();
@@ -204,6 +260,11 @@ void dt_begin_tow_range();
 void dt_begin_tow_range_27184849();
 void dt_end_tow_range();
 void dt_end_tow_range_27184849();
+void dt_create_sampler_hook();
+void dt_release_sampler_hook();
+void dt_bind_fragment_samplers_hook();
+void dt_fxaa_pass_hook();
+void dt_screenshot_hook();
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -267,6 +328,10 @@ struct TemporalBuildTable {
     uint32_t off_world_tow_curved;
     uint32_t off_world_skin_draws;
     uint32_t off_world_sim_tick;
+    uint32_t fxaa_pass_site;
+    uint32_t fxaa_pass_target;
+    uint32_t screenshot_target;
+    uint32_t screenshot_sites[6];
 };
 
 constexpr TemporalBuildTable kBuild27184849 = {
@@ -290,6 +355,8 @@ constexpr TemporalBuildTable kBuild27184849 = {
     0xDA4D20u, {0x48, 0x69, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
     0xDA5522u,
     0x48u, 0x16380u, 0x166D8u, 0x166F0u, 0x16760u, 0x16A58u,
+    0xC1178Au, 0xC112A0u,
+    0xC13CB0u, {0x7ED5D9u, 0x830095u, 0x844B61u, 0xA33C71u, 0xA36A6Fu, 0xB4C152u},
 };
 
 constexpr TemporalBuildTable kBuild27140130 = {
@@ -313,6 +380,8 @@ constexpr TemporalBuildTable kBuild27140130 = {
     0xD66F80u, {0x48, 0x69, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
     0xD6775Eu,
     0x0u, 0x15DF8u, 0x16158u, 0x16170u, 0x161E0u, 0x164D8u,
+    0xBCBE6Eu, 0xBCB9C0u,
+    0xBCDEC0u, {0x7B9C02u, 0x7F762Fu, 0x9F73C7u, 0x9FA0C8u, 0xB0CEE9u, 0u},
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -358,6 +427,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     // 1. Resolve all read-only game/SDL/UI RVAs relative to live ASLR exe_base.
     dt_ptr_sdl_allowed_frames_slot = api->resolve_rva(0x1AE74E8u + sd);
     dt_ptr_dt_create_compute_pipeline = api->resolve_rva(0x135C180u + td);
+    dt_ptr_dt_release_compute_pipeline = api->resolve_rva(0x135E8F0u + td);
     dt_ptr_dt_create_texture = api->resolve_rva(0x135C1E0u + td);
     dt_ptr_dt_release_texture = api->resolve_rva(0x135E940u + td);
     dt_ptr_dt_begin_compute = api->resolve_rva(0x135BD60u + td);
@@ -369,8 +439,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_wait_gpu = api->resolve_rva(0x135F9A0u + td);
     dt_ptr_dt_create_gpu_shader = api->resolve_rva(0x135C1D0u + td);
     dt_ptr_dt_create_graphics_pipeline = api->resolve_rva(0x135C1B0u + td);
+    dt_ptr_dt_release_graphics_pipeline = api->resolve_rva(0x135E910u + td);
     dt_ptr_dt_release_gpu_shader = api->resolve_rva(0x135E930u + td);
     dt_ptr_dt_end_render = api->resolve_rva(0x135C620u + td);
+    dt_ptr_dt_acquire_cmdbuf = api->resolve_rva(0x135BC80u + td);
+    dt_ptr_dt_push_fragment_uniform = api->resolve_rva(0x135E710u + td);
 
     dt_ptr_dt_stock_mesh_draw = api->resolve_rva(tbl->mesh_draw);
     dt_ptr_dt_stock_vertex_uniform = api->resolve_rva(0x135E720u + td);
@@ -467,7 +540,26 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         CHECK_OK(api->hook_jump(tbl->tow_end_site, te_exp, 10, fn_te, &dt_ptr_dt_tow_end_continue), "tow_end");
     }
 
+    // 7. DLSS negative mip LOD bias (world samplers) & unused fxaa_fs skip under steady-state DLSS.
+    CHECK_OK(api->hook_sdl_thunk(0x135C1C0u + td, 0x1AE5280u + sd, reinterpret_cast<void*>(&dt_create_sampler_hook), &dt_ptr_dt_stock_create_sampler), "create_sampler");
+    CHECK_OK(api->hook_sdl_thunk(0x135E920u + td, 0x1AE65D0u + sd, reinterpret_cast<void*>(&dt_release_sampler_hook), &dt_ptr_dt_stock_release_sampler), "release_sampler");
+    CHECK_OK(api->hook_sdl_thunk(0x135BDF0u + td, 0x1AE5098u + sd, reinterpret_cast<void*>(&dt_bind_fragment_samplers_hook), &dt_ptr_dt_stock_bind_fragment_samplers), "bind_fragment_samplers");
+    CHECK_OK(api->hook_call(tbl->fxaa_pass_site, tbl->fxaa_pass_target, reinterpret_cast<void*>(&dt_fxaa_pass_hook), &dt_ptr_dt_stock_fxaa_pass), "fxaa_pass");
+    for (uint32_t site : tbl->screenshot_sites) {
+        if (site != 0u) {
+            CHECK_OK(api->hook_call(site, tbl->screenshot_target,
+                                    reinterpret_cast<void*>(&dt_screenshot_hook),
+                                    dt_ptr_dt_stock_screenshot ? nullptr : &dt_ptr_dt_stock_screenshot),
+                     "screenshot");
+        }
+    }
+
 #undef CHECK_OK
+
+    if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
+        && api->register_mod_settings_section) {
+        api->register_mod_settings_section("DLSS & DLAA", &dt_temporal_mod_settings_section, nullptr);
+    }
 
     api->log(DT_LOG_INFO, "dlss", "Dirt Town DLSS & DLAA plugin initialized (all runtime hooks active)");
     return DT_MOD_OK;

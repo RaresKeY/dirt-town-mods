@@ -11,14 +11,20 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
+#define DT_ENUM_U32 : uint32_t
+#else
+#define DT_ENUM_U32
 #endif
 
 #define DT_HOST_API_VERSION 1u
 
-enum DtModResult : uint32_t {
+enum DtModResult DT_ENUM_U32 {
     DT_MOD_OK = 0u,
     DT_MOD_ERR_INVALID_ARG = 1u,
     DT_MOD_ERR_UNSUPPORTED_BUILD = 2u,
@@ -31,7 +37,7 @@ enum DtModResult : uint32_t {
     DT_MOD_ERR_MISSING_REQUIREMENT = 9u,
 };
 
-enum DtLogLevel : uint32_t {
+enum DtLogLevel DT_ENUM_U32 {
     DT_LOG_INFO = 0u,
     DT_LOG_WARN = 1u,
     DT_LOG_ERROR = 2u,
@@ -39,6 +45,7 @@ enum DtLogLevel : uint32_t {
 
 typedef void (*DtGraphicsRowFn)(void* settings_ptr, float row_height, void* user_data);
 typedef void (*DtModSettingsSectionFn)(float row_height, void* user_data);
+typedef void (*DtPostInitFn)(void* user_data);
 
 typedef struct DtModChoice {
     const char* id;
@@ -142,7 +149,18 @@ typedef struct DtHostApi {
         uint32_t min_version,
         uint32_t* out_version
     );
+
+    /* Optional ABI v1 tail (after query_service). Check struct_size before using it.
+     * Register a callback invoked once after every enabled plugin has finished dt_mod_init()
+     * (and W^X is locked), so service consumers can bind providers regardless of load order.
+     * Rolled back if the registering plugin returns an error from dt_mod_init(). */
+    uint32_t (*register_post_init)(
+        DtPostInitFn callback,
+        void* user_data
+    );
 } DtHostApi;
+
+#undef DT_ENUM_U32
 
 #define DT_HOST_HAS_FIELD(api, field) \
     ((api) != NULL && (api)->struct_size >= (offsetof(DtHostApi, field) + sizeof((api)->field)))

@@ -1,0 +1,16 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DisableThreadLibraryCalls
+    CreateFileW
+    GetFileSizeEx
+    ReadFile
+    CloseHandle
+    FindFirstFileExW
+    FindNextFileW
+    FindClose
+    GetFileAttributesW
+    VirtualAlloc
+    VirtualFree
+    InitializeCriticalSection
+    EnterCriticalSection
+    LeaveCriticalSection

@@ -90,15 +90,62 @@ def _encode_shader_dir(stock_shaders_dir: Path, target_shaders_dir: Path, out_di
     return written
 
 
+def dtmat_mip_bytes(width: int, height: int, version: int) -> int:
+    if version == 2:
+        return ((width + 3) // 4) * ((height + 3) // 4) * 16
+    return width * height * 4
+
+
+def dtmat_expected_data_bytes(width: int, height: int, layers: int, mips: int, arrs: int, version: int) -> int:
+    one_layer = 0
+    mw, mh = width, height
+    for _ in range(mips):
+        one_layer += dtmat_mip_bytes(mw, mh, version)
+        if mw > 1:
+            mw >>= 1
+        if mh > 1:
+            mh >>= 1
+    return one_layer * layers * arrs
+
+
+def validate_dtmat_file(atlas: Path) -> dict[str, int]:
+    if not atlas.is_file():
+        raise FileNotFoundError(f"Missing GPU material atlas {atlas}")
+    size = atlas.stat().st_size
+    if size < 32:
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    with atlas.open("rb") as f:
+        hdr = f.read(32)
+    magic, ver, w, h, layers, mips, arrs, data_bytes = struct.unpack("<4s7I", hdr)
+    if (
+        magic != b"DTMT"
+        or ver not in (1, 2)
+        or w < 16
+        or w > 2048
+        or w != h
+        or (w & (w - 1)) != 0
+        or not (16 <= layers <= 32)
+        or arrs != 2
+        or mips != w.bit_length()
+        or data_bytes != dtmat_expected_data_bytes(w, h, layers, mips, arrs, ver)
+        or data_bytes + 32 != size
+    ):
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    return {
+        "version": ver,
+        "width": w,
+        "height": h,
+        "layers": layers,
+        "mip_levels": mips,
+        "array_count": arrs,
+        "data_bytes": data_bytes,
+    }
+
+
 def build_shader_pack(stock_shaders_dir: Path, pack_dir: Path, out_dir: Path) -> tuple[list[Path], Path]:
     pack_dir = pack_dir.expanduser().resolve()
     atlas = pack_dir / "materials.dtmat"
-    if not atlas.is_file():
-        raise FileNotFoundError(f"Missing GPU material atlas {atlas}")
-    hdr = atlas.read_bytes()[:32]
-    magic, ver, w, h, layers, mips, arrs, data_bytes = struct.unpack("<4s7I", hdr)
-    if magic != b"DTMT" or ver != 1 or w != h or not (16 <= layers <= 32) or arrs != 2 or data_bytes + 32 != atlas.stat().st_size:
-        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    validate_dtmat_file(atlas)
     written = _encode_shader_dir(stock_shaders_dir, pack_dir / "shaders", out_dir)
     return written, atlas
 

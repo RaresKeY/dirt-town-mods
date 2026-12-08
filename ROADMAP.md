@@ -2,6 +2,12 @@
 
 [Current downloads and release notes](https://github.com/RaresKeY/dirt-town-mods/releases)
 
+## Recent Release Milestones
+
+- [x] **BC7 `.dtmat` v2 compression & deduplicated all-mods bundle.**
+  Migrated `materials.dtmat` from uncompressed `RGBA8` (`213.3 MiB` raw / `128.8 MiB` zipped) to GPU block-compressed **BC7** (`BC7_RGBA_UNORM_SRGB` / `BC7_RGBA_UNORM`, `53.3 MiB` raw / `43.2 MiB` zipped, 4× lower VRAM) with a single unified `mods/materials/materials.dtmat`, bringing the Linux all-mods bundle to `72.0 MiB` and the Windows portable all-mods bundle down from `275.7 MiB` to `80.2 MiB`.
+- [ ] **Optional `engine-sounds` audio footprint trim**: evaluate compressed or lower-footprint audio storage to bring the Windows portable all-mods bundle below `65 MiB`.
+
 ## Planned
 
 - **More Windows playtesting.** Test live gameplay on native Windows with DLSS

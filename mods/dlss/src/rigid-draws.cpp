@@ -2,8 +2,19 @@
 #ifdef DT_REPLAY_SKIN
 #include "skin-draws.h"
 #endif
+#if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)
+#include "temporal-present.h"
+#endif
 
 namespace {
+
+inline bool upscaler_disabled() {
+#if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)
+    return temporal_frame_disabled();
+#else
+    return false;
+#endif
+}
 
 constexpr unsigned max_draws = 4096;
 constexpr unsigned slot_count = 2 * max_draws;
@@ -114,6 +125,23 @@ uint16_t* find_slot(DrawFrame& frame, const RigidDrawKey& key) {
     while (frame.slots[offset] && !(frame.draws[frame.slots[offset] - 1].key == key))
         offset = (offset + 1) & (slot_count - 1);
     return &frame.slots[offset];
+}
+
+bool pose_bit_equal(const RigidDraw& a, const RigidDraw& b) {
+    uint64_t aa[3], ba[3];
+    __builtin_memcpy_inline(aa, a.anchor, sizeof(aa));
+    __builtin_memcpy_inline(ba, b.anchor, sizeof(ba));
+    if (((aa[0] ^ ba[0]) | (aa[1] ^ ba[1]) | (aa[2] ^ ba[2])) != 0)
+        return false;
+    uint64_t am[6], bm[6];
+    __builtin_memcpy_inline(am, a.transform.model_basis, sizeof(am));
+    __builtin_memcpy_inline(bm, b.transform.model_basis, sizeof(bm));
+    uint64_t diff = 0;
+    for (unsigned i = 0; i < 6; ++i)
+        diff |= am[i] ^ bm[i];
+    if (diff != 0)
+        return false;
+    return a.transform.bevel[0] == b.transform.bevel[0];
 }
 
 bool translated(const RigidDraw& current, const RigidDraw& previous) {
@@ -270,7 +298,7 @@ GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const voi
                             uint64_t view, uint64_t origin, uint64_t draw_flags, uint64_t flags,
                             uint64_t statistics, uint64_t extra) {
     auto& history = dt_rigid_history;
-    if (!on_render_thread(history.render_thread)) {
+    if (upscaler_disabled() || !on_render_thread(history.render_thread)) {
         dt_stock_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
         return;
     }
@@ -335,7 +363,7 @@ GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const voi
 GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* values, uint32_t size,
                                     const unsigned char* record) {
     auto& history = dt_rigid_history;
-    if (!on_render_thread(history.render_thread)) {
+    if (upscaler_disabled() || !on_render_thread(history.render_thread)) {
         dt_stock_vertex_uniform(command, slot, values, size);
         return;
     }
@@ -370,13 +398,10 @@ GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* v
             candidate.source_type = tow ? (tow->source & 0x800000ff) : 0;
             candidate.mesh = *reinterpret_cast<const uint32_t*>(record + 0x78);
             candidate.part = *reinterpret_cast<const uint32_t*>(record + 0x7c);
-            for (unsigned i = 0; i < 16; ++i)
-                candidate.transform.mvp[i] = values[i];
-            for (unsigned i = 0; i < 12; ++i)
-                candidate.transform.model_basis[i] = values[16 + i];
+            __builtin_memcpy_inline(candidate.transform.mvp, values, sizeof(candidate.transform.mvp));
+            __builtin_memcpy_inline(candidate.transform.model_basis, values + 16, sizeof(candidate.transform.model_basis));
             candidate.transform.bevel[0] = values[36];
-            for (unsigned i = 0; i < 3; ++i)
-                candidate.anchor[i] = reinterpret_cast<const double*>(record + 0x40)[i];
+            __builtin_memcpy_inline(candidate.anchor, record + 0x40, sizeof(candidate.anchor));
             candidate.ready = true;
         }
     }
@@ -390,9 +415,11 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
     if (on_render_thread(history.render_thread) && history.mesh_pass && pass == history.mesh_pass) {
         ++history.stats.draw_calls;
 #ifdef DT_REPLAY_SKIN
-        const auto& bindings = history.bound;
-        capture_skin_draw(bindings.pipeline, bindings.vertex, bindings.index, bindings.index_size,
-                          count, instances, first, base_vertex, first_instance, indexed);
+        if (dt_skin_pending) {
+            const auto& bindings = history.bound;
+            capture_skin_draw(bindings.pipeline, bindings.vertex, bindings.index, bindings.index_size,
+                              count, instances, first, base_vertex, first_instance, indexed);
+        }
 #endif
         if (candidate.ready && count && instances == 1 && first_instance == 0) {
             const auto& bound = history.bound;
@@ -419,9 +446,8 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
                     auto& draw = frame.draws[frame.count++];
                     slot = static_cast<uint16_t>(frame.count);
                     draw.key = key;
-                    draw.transform = candidate.transform;
-                    for (unsigned i = 0; i < 3; ++i)
-                        draw.anchor[i] = candidate.anchor[i];
+                    __builtin_memcpy_inline(&draw.transform, &candidate.transform, sizeof(draw.transform));
+                    __builtin_memcpy_inline(draw.anchor, candidate.anchor, sizeof(draw.anchor));
                     draw.duplicate = false;
                     dt_tow_ranges.draws += key.tow != no_tow;
                 } else {
@@ -437,13 +463,15 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
 
 GAME_ABI void dt_track_indexed(void* pass, uint32_t count, uint32_t instances, uint32_t first,
                                int32_t base_vertex, uint32_t first_instance) {
-    track_draw(pass, count, instances, first, base_vertex, first_instance, true);
+    if (dt_rigid_history.mesh_pass && pass == dt_rigid_history.mesh_pass && !upscaler_disabled())
+        track_draw(pass, count, instances, first, base_vertex, first_instance, true);
     dt_stock_draw_indexed(pass, count, instances, first, base_vertex, first_instance);
 }
 
 GAME_ABI void dt_track_primitives(void* pass, uint32_t count, uint32_t instances,
                                   uint32_t first, uint32_t first_instance) {
-    track_draw(pass, count, instances, first, 0, first_instance, false);
+    if (dt_rigid_history.mesh_pass && pass == dt_rigid_history.mesh_pass && !upscaler_disabled())
+        track_draw(pass, count, instances, first, 0, first_instance, false);
     dt_stock_draw_primitives(pass, count, instances, first, first_instance);
 }
 }
@@ -468,7 +496,7 @@ void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* m
     if (!reset && current.scene == previous.scene && previous.sequence + 2 == current.sequence
         && current.width == previous.width && current.height == previous.height) {
 #ifdef DT_REPLAY_RIGID
-        void* pass = nullptr;
+        dt_replay_pass = {};
         if (history.replay_device != dt_motion_state.device) {
             history.replay_device = dt_motion_state.device;
             history.replay_pipeline = create_rigid_pipeline(history.replay_device);
@@ -480,10 +508,13 @@ void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* m
 #endif
         for (unsigned i = 0; i < current.count; ++i) {
             const auto& draw = current.draws[i];
-            const unsigned last = *find_slot(previous, draw.key);
+            const unsigned last = (i < previous.count && previous.draws[i].key == draw.key)
+                                ? (i + 1)
+                                : *find_slot(previous, draw.key);
             if (last && !draw.duplicate && !previous.draws[last - 1].duplicate) {
                 const auto& prior = previous.draws[last - 1];
-                const bool moved = translated(draw, prior);
+                const bool identical = pose_bit_equal(draw, prior);
+                const bool moved = !identical && translated(draw, prior);
                 ++history.stats.historical;
                 history.stats.translated += moved;
                 const bool is_tow = draw.key.tow != no_tow;
@@ -501,14 +532,14 @@ void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* m
                     continue;
 #endif
                 // Camera reprojection already covers objects whose own pose did not change.
-                if (!moved && !changes_shape(draw, prior))
+                if (identical || (!moved && !changes_shape(draw, prior)))
                     continue;
-                if (!pass && history.stats.pipeline_status == 2) {
-                    pass = begin_rigid_replay(command, history.replay_pipeline, motion, depth);
+                if (!dt_replay_pass.pass && history.stats.pipeline_status == 2) {
+                    void* pass = begin_rigid_replay(command, history.replay_pipeline, motion, depth);
                     history.stats.pipeline_status = pass ? 4 : 3;
                 }
-                if (pass) {
-                    replay_rigid_draw(command, pass, draw, prior, current.width, current.height,
+                if (dt_replay_pass.pass) {
+                    replay_rigid_draw(command, dt_replay_pass.pass, draw, prior, current.width, current.height,
                                       current.jitter, previous.jitter);
                     ++history.stats.replayed;
                     dt_tow_ranges.replayed += is_tow;
@@ -517,14 +548,14 @@ void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* m
 #endif
             }
         }
-#ifdef DT_REPLAY_RIGID
-        if (pass)
-            end_rigid_replay(pass);
-#endif
 #ifdef DT_REPLAY_SKIN
 #if !defined(DT_VERIFY_TOW) && !defined(DT_VERIFY_TOW_FITTINGS)
         finish_skin_frame(command, motion, depth, previous.jitter);
 #endif
+#endif
+#ifdef DT_REPLAY_RIGID
+        if (dt_replay_pass.pass)
+            end_rigid_replay(dt_replay_pass.pass);
 #endif
 #ifdef DT_VERIFY_RIGID
         if (compare)
@@ -548,6 +579,8 @@ bool on_rigid_render_thread() {
 void clear_rigid_device(void* device) {
     auto& history = dt_rigid_history;
     if (history.replay_device == device) {
+        if (history.replay_pipeline)
+            dt_release_graphics_pipeline(device, history.replay_pipeline);
         history.replay_device = nullptr;
         history.replay_pipeline = nullptr;
     }

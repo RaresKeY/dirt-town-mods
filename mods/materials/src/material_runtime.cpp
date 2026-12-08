@@ -217,7 +217,9 @@ constexpr uint32_t kMaxAtlasShaders = 256u;
 constexpr uint32_t kMaxAtlasPipelines = 512u;
 constexpr uint32_t kSdlTexType2DArray = 1u;
 constexpr uint32_t kSdlTexFmtRgba8Unorm = 4u;
+constexpr uint32_t kSdlTexFmtBc7Unorm = 18u;
 constexpr uint32_t kSdlTexFmtRgba8Srgb = 52u;
+constexpr uint32_t kSdlTexFmtBc7Srgb = 57u;
 constexpr uint32_t kSdlTexUsageSampler = 1u;
 constexpr uint32_t kSdlFilterLinear = 1u;
 constexpr uint32_t kSdlMipLinear = 1u;
@@ -238,11 +240,17 @@ constexpr uint32_t kFileAttrDir = 0x10u;
 constexpr uint32_t kInvalidFileAttrs = 0xFFFFFFFFu;
 constexpr uint32_t kMoveReplaceExisting = 1u;
 
+struct DtVehicleOptService {
+    uint32_t abi_version;
+    uint32_t (*get_baked_binding)(void* device, void** out_tex, void** out_sampler);
+};
+
 struct GpuAtlasRuntime {
     void* device;
     void* albedo_tex;
     void* normal_tex;
     void* bypass_tex;
+    void* baked_fallback_tex;
     void* sampler;
     uint32_t loaded_real;
     uint32_t width;
@@ -270,6 +278,9 @@ struct RuntimeState {
 
 RuntimeState g_rt{};
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
+const void* (*g_host_query_service)(const char*, uint32_t, uint32_t*) = nullptr;
+const DtVehicleOptService* g_vehicle_opt_svc = nullptr;
+uint8_t g_vehicle_opt_queried = 0u;
 char g_host_game_dir[kMaxPathLen]{};
 char g_host_mod_dir[kMaxPathLen]{};
 
@@ -548,19 +559,97 @@ void release_atlas_gpu_resources(GpuAtlasRuntime& atlas, bool release_bypass = f
             g_sdl_release_texture(atlas.device, atlas.normal_tex);
         if (release_bypass && atlas.bypass_tex)
             g_sdl_release_texture(atlas.device, atlas.bypass_tex);
+        if (release_bypass && atlas.baked_fallback_tex)
+            g_sdl_release_texture(atlas.device, atlas.baked_fallback_tex);
         if (atlas.sampler)
             g_sdl_release_sampler(atlas.device, atlas.sampler);
     }
     atlas.albedo_tex = nullptr;
     atlas.normal_tex = nullptr;
-    if (release_bypass)
+    if (release_bypass) {
         atlas.bypass_tex = nullptr;
+        atlas.baked_fallback_tex = nullptr;
+    }
     atlas.sampler = nullptr;
     atlas.loaded_real = 0;
     atlas.width = 0;
     atlas.layers = 0;
     atlas.mip_levels = 0;
     atlas.loaded_path[0] = '\0';
+}
+
+void ensure_baked_fallback_texture(void* device, GpuAtlasRuntime& atlas) {
+    if (!device || (atlas.baked_fallback_tex && atlas.device == device))
+        return;
+    TextureInfo tex_info;
+    zero_bytes(&tex_info, sizeof(tex_info));
+    tex_info.type = kSdlTexType2DArray;
+    tex_info.format = kSdlTexFmtRgba8Unorm;
+    tex_info.usage = kSdlTexUsageSampler;
+    tex_info.width = 1u;
+    tex_info.height = 1u;
+    tex_info.layers = 1u;
+    tex_info.levels = 1u;
+    void* tex = g_sdl_create_texture(device, &tex_info);
+    if (!tex)
+        return;
+
+    SdlGpuTransferBufferCreateInfo tb_info{0u, 4u, 0u};
+    void* transfer = g_sdl_create_transfer(device, &tb_info);
+    if (!transfer) {
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    auto* mapped = static_cast<uint8_t*>(g_sdl_map_transfer(device, transfer, false));
+    if (!mapped) {
+        g_sdl_release_transfer(device, transfer);
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    mapped[0] = 128u;
+    mapped[1] = 128u;
+    mapped[2] = 255u;
+    mapped[3] = 0u;
+    g_sdl_unmap_transfer(device, transfer);
+
+    void* cmd = g_sdl_acquire_cmdbuf(device);
+    if (!cmd) {
+        g_sdl_release_transfer(device, transfer);
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    void* copy = g_sdl_begin_copy(cmd);
+    if (!copy) {
+        sdl_submit_raw(cmd);
+        g_sdl_release_transfer(device, transfer);
+        g_sdl_release_texture(device, tex);
+        return;
+    }
+    SdlGpuTextureTransferInfo src{transfer, 0u, 1u, 1u};
+    SdlGpuTextureRegion dst{tex, 0u, 0u, 0u, 0u, 0u, 1u, 1u, 1u};
+    g_sdl_upload_texture(copy, &src, &dst, false);
+    g_sdl_end_copy(copy);
+    sdl_submit_raw(cmd);
+    g_sdl_wait_gpu(device);
+    g_sdl_release_transfer(device, transfer);
+    atlas.baked_fallback_tex = tex;
+}
+
+void resolve_vehicle_opt_service() {
+    if (g_vehicle_opt_queried || !g_host_query_service)
+        return;
+    g_vehicle_opt_queried = 1u;
+    uint32_t ver = 0u;
+    const auto* svc = static_cast<const DtVehicleOptService*>(
+        g_host_query_service("dt.vehicle_opt", 1u, &ver));
+    if (svc && ver >= 1u && svc->abi_version >= 1u && svc->get_baked_binding) {
+        g_vehicle_opt_svc = svc;
+        log_msg(DT_LOG_INFO, "Connected to dt.vehicle_opt v1 service for +3 baked-bevel vehicle binding");
+    }
+}
+
+void on_post_init(void*) {
+    resolve_vehicle_opt_service();
 }
 
 void ensure_bypass_texture(void* device, GpuAtlasRuntime& atlas) {
@@ -630,9 +719,10 @@ bool upload_atlas_textures(void* device, const DtMatHeader& hdr, uint32_t array_
     tex_info.layers = hdr.layers;
     tex_info.levels = hdr.mip_levels;
 
-    tex_info.format = kSdlTexFmtRgba8Srgb;
+    const bool bc7 = is_dtmat_bc7(hdr.version);
+    tex_info.format = bc7 ? kSdlTexFmtBc7Srgb : kSdlTexFmtRgba8Srgb;
     void* albedo_tex = g_sdl_create_texture(device, &tex_info);
-    tex_info.format = kSdlTexFmtRgba8Unorm;
+    tex_info.format = bc7 ? kSdlTexFmtBc7Unorm : kSdlTexFmtRgba8Unorm;
     void* normal_tex = g_sdl_create_texture(device, &tex_info);
 
     SdlGpuSamplerCreateInfo smp_info;
@@ -676,14 +766,21 @@ bool upload_atlas_textures(void* device, const DtMatHeader& hdr, uint32_t array_
     for (uint32_t arr = 0; arr < 2u; ++arr) {
         uint32_t offset = arr * array_bytes;
         for (uint32_t layer = 0; layer < hdr.layers; ++layer) {
-            uint32_t dim = hdr.width;
+            uint32_t mw = hdr.width;
+            uint32_t mh = hdr.height;
             for (uint32_t mip = 0; mip < hdr.mip_levels; ++mip) {
-                SdlGpuTextureTransferInfo src{transfer_buf, offset, dim, dim};
-                SdlGpuTextureRegion dst{targets[arr], mip, layer, 0u, 0u, 0u, dim, dim, 1u};
+                // SDL3 expects pixels_per_row / rows_per_layer in texels; round BC7 2x2/1x1
+                // sub-block mips up to a full 4x4 block stride while passing logical mw x mh.
+                const uint32_t ppr = dtmat_transfer_stride_texels(mw, hdr.version);
+                const uint32_t rpl = dtmat_transfer_stride_texels(mh, hdr.version);
+                SdlGpuTextureTransferInfo src{transfer_buf, offset, ppr, rpl};
+                SdlGpuTextureRegion dst{targets[arr], mip, layer, 0u, 0u, 0u, mw, mh, 1u};
                 g_sdl_upload_texture(copy, &src, &dst, false);
-                offset += dim * dim * 4u;
-                if (dim > 1u)
-                    dim >>= 1;
+                offset += dtmat_mip_bytes(mw, mh, hdr.version);
+                if (mw > 1u)
+                    mw >>= 1;
+                if (mh > 1u)
+                    mh >>= 1;
             }
         }
     }
@@ -786,7 +883,7 @@ bool load_dtmat_file_to_gpu(void* device, const char* path, GpuAtlasRuntime& atl
         str_append_uint(msg, sizeof(msg), hdr.layers);
         str_append(msg, sizeof(msg), " layers, ");
         str_append_uint(msg, sizeof(msg), hdr.mip_levels);
-        str_append(msg, sizeof(msg), " mips)");
+        str_append(msg, sizeof(msg), is_dtmat_bc7(hdr.version) ? " mips, BC7)" : " mips, RGBA8)");
         log_msg(DT_LOG_INFO, msg);
     }
     return ok;
@@ -942,7 +1039,7 @@ void scan_packs_and_load_config(RuntimeState& rt) {
                     char dir_id[kMaxIdLen];
                     if (!wide_to_ascii(fd.file_name, dir_id, sizeof(dir_id)) || !is_safe_id(dir_id))
                         continue;
-                    if (str_eq(dir_id, "materials"))
+                    if (str_eq(dir_id, "materials") || str_eq(dir_id, "vehicle-optimization"))
                         continue;
 
                     char shaders_dir[kMaxPathLen];
@@ -1063,17 +1160,36 @@ void bind_atlas_if_needed(void* pass, void* pipeline) {
     auto& atlas = g_rt.atlas;
     if (!pass || !pipeline || !atlas.albedo_tex || !atlas.normal_tex || !atlas.sampler)
         return;
-    uint32_t first_slot = 0;
-    if (!atlas.pipelines.lookup(pipeline, first_slot))
+    uint32_t packed = 0;
+    if (!atlas.pipelines.lookup(pipeline, packed))
         return;
+    const uint32_t first_slot = unpack_sampler_first_slot(packed);
+    const uint32_t extra_count = unpack_sampler_extra_count(packed);
     ensure_textures_toggle_loaded(g_rt);
     const bool use_bypass = (g_rt.textures_disabled != 0) && (atlas.bypass_tex != nullptr);
-    SdlGpuTextureSamplerBinding bindings[2];
+    SdlGpuTextureSamplerBinding bindings[3];
     bindings[0].texture = use_bypass ? atlas.bypass_tex : atlas.albedo_tex;
     bindings[0].sampler = atlas.sampler;
     bindings[1].texture = use_bypass ? atlas.bypass_tex : atlas.normal_tex;
     bindings[1].sampler = atlas.sampler;
-    g_sdl_bind_fragment_samplers(pass, first_slot, bindings, 2u);
+    if (extra_count == 3u) {
+        // Never bypass bindings[2] when Textures=Off so optimized vehicles keep smooth baked bevels.
+        resolve_vehicle_opt_service();
+        void* baked_tex = nullptr;
+        void* baked_smp = nullptr;
+        if (g_vehicle_opt_svc && atlas.device
+            && g_vehicle_opt_svc->get_baked_binding(atlas.device, &baked_tex, &baked_smp) != 0u
+            && baked_tex && baked_smp) {
+            bindings[2].texture = baked_tex;
+            bindings[2].sampler = baked_smp;
+        } else {
+            bindings[2].texture = atlas.baked_fallback_tex ? atlas.baked_fallback_tex : atlas.bypass_tex;
+            bindings[2].sampler = atlas.sampler;
+        }
+        g_sdl_bind_fragment_samplers(pass, first_slot, bindings, 3u);
+    } else {
+        g_sdl_bind_fragment_samplers(pass, first_slot, bindings, 2u);
+    }
     atlas.bind_hits++;
     const uint8_t bind_mode = use_bypass ? 2u : 1u;
     if (g_rt.last_bind_mode != bind_mode) {
@@ -1117,14 +1233,17 @@ void* WIN_ABI create_shader_hook(void* device, const SdlGpuShaderCreateInfo* inf
     if (device && info && info->code && info->code_size >= 32u
         && info->format == kSdlShaderFmtDxil && info->stage == kSdlShaderStageFragment) {
         uint32_t dxil_samplers = 0;
+        uint32_t extra_count = 0;
         if (parse_dxil_space2_samplers(info->code, info->code_size, dxil_samplers)
-            && dxil_samplers == info->num_samplers + 2u && dxil_samplers <= 16u) {
+            && is_supported_extra_samplers(info->num_samplers, dxil_samplers, extra_count)) {
             ensure_gpu_atlas_loaded(g_rt, device, false);
+            if (extra_count == 3u)
+                ensure_baked_fallback_texture(device, g_rt.atlas);
             SdlGpuShaderCreateInfo mod_info = *info;
             mod_info.num_samplers = dxil_samplers;
             void* shader = g_orig_create_shader(device, &mod_info);
             if (shader)
-                register_handle_slot(g_rt.atlas.shaders, shader, info->num_samplers);
+                register_handle_slot(g_rt.atlas.shaders, shader, pack_sampler_binding(info->num_samplers, extra_count));
             return shader;
         }
     }
@@ -1139,9 +1258,9 @@ void WIN_ABI release_shader_hook(void* device, void* shader) {
 void* WIN_ABI create_pipeline_hook(void* device, const SdlGpuGraphicsPipelineHead* info) {
     void* pipeline = g_orig_create_pipeline(device, info);
     if (pipeline && info && info->fragment_shader) {
-        uint32_t first_slot = 0;
-        if (g_rt.atlas.shaders.lookup(info->fragment_shader, first_slot))
-            register_handle_slot(g_rt.atlas.pipelines, pipeline, first_slot);
+        uint32_t packed = 0;
+        if (g_rt.atlas.shaders.lookup(info->fragment_shader, packed))
+            register_handle_slot(g_rt.atlas.pipelines, pipeline, packed);
     }
     return pipeline;
 }
@@ -1526,11 +1645,18 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                                 reinterpret_cast<void**>(&g_orig_imgui_render[i])), "imgui_render");
     }
 
-    // 5. Register live toggles in BOTH Settings -> Graphics AND ESC/Main Menu -> MOD SETTINGS.
+    // 5. Register live toggles in BOTH Settings -> Graphics AND ESC/Main Menu -> MOD SETTINGS,
+    //    and connect to "dt.vehicle_opt" v1 after all plugins initialize.
     CHECK_OK(api->register_graphics_row(&on_graphics_row, nullptr), "graphics_row");
     if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
         && api->register_mod_settings_section) {
         api->register_mod_settings_section("MATERIALS & SHADERS", &on_mod_settings_section, nullptr);
+    }
+    if (DT_HOST_HAS_FIELD(api, query_service) && api->query_service) {
+        g_host_query_service = api->query_service;
+        if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
+            api->register_post_init(&on_post_init, nullptr);
+        }
     }
 
 #undef CHECK_OK

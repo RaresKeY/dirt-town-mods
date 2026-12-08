@@ -255,7 +255,128 @@ static void test_service_registry_and_rollback() {
     // Re-registering after rollback succeeds cleanly
     assert(reg.register_service("dt.vehicle_framework", 1u, &svc_b) == DT_MOD_OK);
     assert(reg.query_service("dt.vehicle_framework", 1u, &got_ver) == &svc_b && got_ver == 1u);
+
+    // PostInitRegistry rollback & invocation order
+    PostInitRegistry post{};
+    int calls = 0;
+    auto cb = [](void* u) { *static_cast<int*>(u) += 1; };
+    assert(post.register_callback(nullptr, &calls) == DT_MOD_ERR_INVALID_ARG);
+    assert(post.register_callback(cb, &calls) == DT_MOD_OK);
+    HookTransaction ptx{};
+    ptx.begin(0, 0, 0, 0, 0, 0, false, nullptr, 0, false, reg.count, post.count);
+    assert(post.register_callback(cb, &calls) == DT_MOD_OK);
+    assert(post.count == 2u);
+    post.rollback_to(ptx.saved_post_init_count);
+    assert(post.count == 1u);
+    for (size_t i = 0; i < post.count; ++i)
+        post.records[i].fn(post.records[i].user_data);
+    assert(calls == 1);
     std::printf("[PASS] test_service_registry_and_rollback\n");
+}
+
+static void test_soft_recommended_ordering() {
+    DiscoveredPlugin mods[3]{};
+    // Consumer has HIGHER priority (90) than provider (10), but lists provider in "recommended"
+    assert(parse_plugin_manifest(
+        R"({"name":"VF","recommended":["engine-sounds","missing-opt"],"plugin":{"dll":"vf.dll","priority":90}})",
+        "vehicle-framework", mods[0]));
+    assert(parse_plugin_manifest(
+        R"({"name":"ES","plugin":{"dll":"es.dll","priority":10}})",
+        "engine-sounds", mods[1]));
+    // Mutual soft-recommended cycle between two mods must NOT deadlock or drop either mod
+    assert(parse_plugin_manifest(
+        R"({"name":"CycleA","recommended":["vehicle-framework"],"plugin":{"dll":"a.dll","priority":95}})",
+        "cycle-a", mods[2]));
+    size_t order[3]{};
+    const size_t n = plan_plugin_load_order(mods, 3, "deadbeef", order, 3);
+    assert(n == 3u);
+    // engine-sounds MUST load before vehicle-framework despite lower priority!
+    size_t pos_es = 99, pos_vf = 99;
+    for (size_t i = 0; i < n; ++i) {
+        if (cstr_eq(mods[order[i]].id, "engine-sounds")) pos_es = i;
+        if (cstr_eq(mods[order[i]].id, "vehicle-framework")) pos_vf = i;
+    }
+    assert(pos_es < pos_vf);
+
+    // Self-edge + soft-edge to a hard-cycle member + merged recommended+after must NOT demote priority!
+    DiscoveredPlugin m2[5]{};
+    assert(parse_plugin_manifest(
+        R"({"name":"High","recommended":["high","cyc1"],"after":["base"],"plugin":{"dll":"h.dll","priority":90}})",
+        "high", m2[0]));
+    assert(parse_plugin_manifest(
+        R"({"name":"Low","plugin":{"dll":"l.dll","priority":10}})",
+        "low", m2[1]));
+    assert(parse_plugin_manifest(
+        R"({"name":"Base","plugin":{"dll":"b.dll","priority":95}})",
+        "base", m2[2]));
+    assert(parse_plugin_manifest(
+        R"({"name":"Cyc1","requires":["cyc2"],"plugin":{"dll":"c1.dll","priority":50}})",
+        "cyc1", m2[3]));
+    assert(parse_plugin_manifest(
+        R"({"name":"Cyc2","requires":["cyc1"],"plugin":{"dll":"c2.dll","priority":50}})",
+        "cyc2", m2[4]));
+    size_t ord2[5]{};
+    const size_t n2 = plan_plugin_load_order(m2, 5, "deadbeef", ord2, 5);
+    assert(n2 == 3u);
+    // "base" (prio 95, from merged "after") loads first, then "high" (prio 90) loads BEFORE "low" (prio 10)
+    // despite self-edge "high" and soft-edge to hard-cycle member "cyc1"!
+    size_t p_base = 99, p_high = 99, p_low = 99;
+    for (size_t i = 0; i < n2; ++i) {
+        if (cstr_eq(m2[ord2[i]].id, "base")) p_base = i;
+        if (cstr_eq(m2[ord2[i]].id, "high")) p_high = i;
+        if (cstr_eq(m2[ord2[i]].id, "low")) p_low = i;
+    }
+    assert(p_base < p_high);
+    assert(p_high < p_low);
+    // Verify merged "after" also pulls a lower-priority provider ahead of its higher-priority consumer
+    DiscoveredPlugin m3[2]{};
+    assert(parse_plugin_manifest(
+        R"({"name":"Consumer","recommended":["nonexistent"],"after":["provider"],"plugin":{"dll":"c.dll","priority":80}})",
+        "consumer", m3[0]));
+    assert(parse_plugin_manifest(
+        R"({"name":"Provider","plugin":{"dll":"p.dll","priority":5}})",
+        "provider", m3[1]));
+    size_t ord3[2]{};
+    assert(plan_plugin_load_order(m3, 2, "deadbeef", ord3, 2) == 2u);
+    assert(cstr_eq(m3[ord3[0]].id, "provider"));
+    assert(cstr_eq(m3[ord3[1]].id, "consumer"));
+    std::printf("[PASS] test_soft_recommended_ordering\n");
+}
+
+static void test_chainload_toml_parsing_and_safety() {
+    DiscoveredPlugin mods[1]{};
+    cstr_copy(mods[0].id, sizeof(mods[0].id), "alpha");
+    mods[0].enabled = true;
+    mods[0].priority = 50;
+
+    ChainloadList chain{};
+    const char* toml =
+        "[enabled]\n"
+        "\"alpha\" = true\n"
+        "[chainload]\n"
+        "\"dt_chainload_version.dll\" = true\n"
+        "\"trainer_hook.DLL\" = true # case-insensitive ext\n"
+        "\"version.dll\" = true # self-chain must be rejected\n"
+        "\"VERSION.DLL\" = true\n"
+        "\"../escape.dll\" = true # traversal rejected\n"
+        "\"sub/dir.dll\" = true # subdir rejected\n"
+        "\"not_a_dll.exe\" = true # non-dll rejected\n"
+        "\"dt_chainload_version.dll\" = true # dedup\n"
+        "\"trainer_hook.dll\" = false # disabled later\n"
+        "\"extra_proxy.dll\" = true\n";
+    parse_dt_mods_toml(toml, mods, 1, &chain);
+    assert(chain.count == 2u);
+    assert(cstr_eq(chain.names[0], "dt_chainload_version.dll"));
+    assert(cstr_eq(chain.names[1], "extra_proxy.dll"));
+
+    // Capacity bound (kMaxChainloads = 8)
+    for (int i = 0; i < 16; ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "dll_%d.dll", i);
+        chain.add(buf);
+    }
+    assert(chain.count == kMaxChainloads);
+    std::printf("[PASS] test_chainload_toml_parsing_and_safety\n");
 }
 
 int main() {
@@ -265,6 +386,8 @@ int main() {
     test_distinct_choice_validation_codes();
     test_hook_overlap_and_transaction_rollback();
     test_service_registry_and_rollback();
+    test_soft_recommended_ordering();
+    test_chainload_toml_parsing_and_safety();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

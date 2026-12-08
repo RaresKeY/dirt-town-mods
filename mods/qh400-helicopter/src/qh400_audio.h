@@ -87,15 +87,36 @@ struct HeliAudioMixer {
     LoopVoice turb_ext, turb_cab;
     LoopVoice tail_ext;
     OneShotVoice start_shot, stop_shot, touch_shot;
+    bool output_muted = false;
+
+    void stop_all() {
+        thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
+        turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
+        start_shot.active = false;
+        stop_shot.active = false;
+        touch_shot.active = false;
+        output_muted = true;
+    }
+
+    bool has_active_output(const qh::HeliState& h) const {
+        if (output_muted || !h.spawned) return false;
+        return h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
+            || start_shot.active || stop_shot.active || touch_shot.active;
+    }
 
     void update_params(const qh::HeliState& h, float listener_dist_m, bool muted) {
+        output_muted = muted || !h.spawned;
+        if (!h.spawned) {
+            stop_all();
+            return;
+        }
         if (h.trig_sound_start && !muted) start_shot.trigger(0.45f);
         if (h.trig_sound_stop && !muted) stop_shot.trigger(0.42f);
         if (h.last_touchdown_speed > 0.5f && !muted) {
             touch_shot.trigger(qh::clampf(h.last_touchdown_speed * 0.14f, 0.18f, 0.65f));
         }
 
-        if (muted || !h.spawned) {
+        if (muted) {
             thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
             turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
             return;
@@ -127,6 +148,10 @@ struct HeliAudioMixer {
     }
 
     void render_pcm16(int16_t* out, uint32_t frames) {
+        if (output_muted) {
+            for (uint32_t i = 0; i < frames; ++i) out[i] = 0;
+            return;
+        }
         for (uint32_t i = 0; i < frames; ++i) {
             float mix = 0.0f;
             mix += thump_ext.sample_step();

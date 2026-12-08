@@ -24,6 +24,7 @@ from core import (  # noqa: E402
     import_mod_zip,
     inspect_game,
     load_stock_manifest,
+    reconcile_mod_selection,
     uninstall_from_steam,
 )
 import steam  # noqa: E402
@@ -117,6 +118,8 @@ def main() -> int:
     p_inst.add_argument("--ngx", type=Path, help="Shortcut for --provider ngx=PATH (nvngx_dlss.dll)")
     p_inst.add_argument("--fsr", type=Path, help="Shortcut for --provider fsr=PATH (amd_fidelityfx_upscaler_dx12.dll)")
     p_inst.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH")
+    p_inst.add_argument("--chainload", action="append", default=[], help="Sibling DLL beside dirttown.exe to chainload via [chainload] (repeatable)")
+    p_inst.add_argument("--no-preserve-foreign-host", action="store_true", help="Overwrite an existing third-party version.dll instead of preserving and chainloading it")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
 
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove version.dll host and managed mods (vanilla)")
@@ -150,9 +153,20 @@ def main() -> int:
             st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=args.full_verify)
             print(f"Game folder : {st.game_dir}")
             print(f"dirttown.exe: {'stock (build ' + st.build_id + ')' if st.exe_is_stock else 'modified/other build'} ({st.exe_sha256[:16]}...)")
-            host_txt = "installed (current)" if st.host_up_to_date else ("installed (update available)" if st.host_installed else "not installed")
+            host_txt = (
+                "installed (current)" if st.host_up_to_date
+                else ("installed (update available)" if st.host_installed
+                      else ("third-party version.dll present (auto-chainloads on apply)" if st.foreign_host_dll
+                            else "not installed"))
+            )
             print(f"Runtime host: {host_txt}")
             print(f"Active mods : {', '.join(st.active_mods) if st.active_mods else 'none'}")
+            if st.chainload_dlls:
+                print(f"Chainload   : {', '.join(st.chainload_dlls)}")
+            if st.data_pack_modified:
+                print("data.pack   : modified (compatible — stock dirttown.exe verified)")
+            if st.third_party_items:
+                print(f"Coexisting  : {', '.join(st.third_party_items)}")
             if st.missing_stock_files:
                 print(f"Depot diffs : {len(st.missing_stock_files)} file(s)")
         elif args.command in ("apply", "install"):
@@ -164,6 +178,8 @@ def main() -> int:
                 for mod in mods:
                     if default_enabled_for_mod(mod, kit_dir, chosen):
                         chosen.append(mod)
+                valid_ids, _ = reconcile_mod_selection(mods, {m.id for m in chosen})
+                chosen = [m for m in mods if m.id in valid_ids]
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx
@@ -172,17 +188,26 @@ def main() -> int:
             state = deploy_to_steam(
                 args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                 provider_paths=providers, verify_depot=not args.skip_depot_verify,
+                chainload_dlls=args.chainload,
+                preserve_foreign_host=not args.no_preserve_foreign_host,
             )
             print(f"Deployed version.dll host + {len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")
             print(f"Active mods: {', '.join(state['enabled_mods']) or '(host only)'}")
+            if state.get("chainload_dlls"):
+                print(f"Chainload  : {', '.join(state['chainload_dlls'])}")
+            for note in state.get("warnings", ()):
+                print(f"Notice     : {note}")
             if sys.platform.startswith("linux"):
                 if state.get("proton_override"):
                     print("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
                 else:
                     print('Proton prefix not found yet; launch Dirt Town once and re-apply, or set Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
         elif args.command in ("uninstall", "restore"):
-            uninstall_from_steam(args.game, data_dir)
-            print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")
+            res = uninstall_from_steam(args.game, data_dir)
+            if res.get("restored_foreign_host"):
+                print(f"Removed our runtime host and managed mods from {args.game.expanduser().resolve()} and restored previous third-party version.dll.")
+            else:
+                print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")
         else:
             return run_gui(kit_dir, data_dir, args.ui)
     except ImportError as error:

@@ -509,8 +509,7 @@ void test_grain_tail_shrink() {
         const auto r = m.run_readback_shrink();
         CHECK(r.old_hwm == 16u && r.new_hwm == 16u);
     }
-    // Guard 1b: bytes_dl covers only 0..11 -> shrinks 16 -> 12, stops at 11? No, 15..12 >= dl_count!
-    // Wait: if bytes_dl covers only 0..13 (14 slots), s=15 fails s < dl_count so stops at 16!
+    // Guard 1b: bytes_dl covers only 0..13 (14 slots) -> s=15 fails s < dl_count so shrink stops at 16.
     {
         GrainSimModel m = make_shrinkable_model();
         m.bytes_dl = 14u * static_cast<uint32_t>(kGrainRecordStride);

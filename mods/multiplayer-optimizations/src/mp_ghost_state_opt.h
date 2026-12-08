@@ -23,13 +23,19 @@
 namespace dt_mp_opt {
 
 constexpr int32_t kStockSendRateKbs = 1024;
+constexpr int32_t kMinFloorSendRateKbs = 256;
+constexpr int32_t kMaxFloorSendRateKbs = 512;
 constexpr int32_t kMinScaledSendRateKbs = 4096;
 constexpr int32_t kMaxScaledSendRateKbs = 16384;
 constexpr int32_t kPerPeerSendStepKbs = 512;
 constexpr uint32_t kDefaultTargetPeers = 15u;
-constexpr int32_t kTargetSendBufferBytes = 4 * 1024 * 1024; // 4 MiB
 
-// Compute bounded Steam send rate in KB/s: >= max(requested, 4096) and <= 16384 KB/s.
+struct SteamSendRateBounds {
+    int32_t min_kbs;
+    int32_t max_kbs;
+};
+
+// Compute bounded Steam send rate ceiling in KB/s: >= max(requested, 4096) and <= 16384 KB/s.
 inline int32_t compute_scaled_send_rate_kbs(int32_t requested_kbs, uint32_t peer_count) {
     uint32_t eff_peers = peer_count;
     if (eff_peers > 48u)
@@ -42,6 +48,18 @@ inline int32_t compute_scaled_send_rate_kbs(int32_t requested_kbs, uint32_t peer
     if (scaled > kMaxScaledSendRateKbs)
         scaled = kMaxScaledSendRateKbs;
     return scaled;
+}
+
+// Compute asymmetric SendRateMin / SendRateMax bounds so Valve's TFRC congestion control stays active
+// (setting SendRateMin == SendRateMax disables TFRC and stalls residential uplinks / SDR relays).
+inline SteamSendRateBounds compute_steam_send_rate_bounds(int32_t requested_kbs, uint32_t peer_count) {
+    int32_t min_kbs = requested_kbs;
+    if (min_kbs < kMinFloorSendRateKbs)
+        min_kbs = kMinFloorSendRateKbs;
+    if (min_kbs > kMaxFloorSendRateKbs)
+        min_kbs = kMaxFloorSendRateKbs;
+    const int32_t max_kbs = compute_scaled_send_rate_kbs(requested_kbs, peer_count);
+    return {min_kbs, max_kbs};
 }
 
 // Packet channel classification hoisted outside per-peer broadcast loops.
@@ -150,7 +168,7 @@ inline bool should_suppress_relay_16(
 ) {
     if (!p2p_relayable)
         return false;
-    if (src_slot >= kMaxPlayers || dst_slot >= kMaxPlayers)
+    if (src_slot >= kMaxPlayers || dst_slot >= kMaxPlayers || src_slot == dst_slot)
         return false;
     const bool src_sees_dst = ((src_mask >> dst_slot) & 1u) != 0u;
     const bool dst_sees_src = ((dst_mask >> src_slot) & 1u) != 0u;
@@ -193,7 +211,11 @@ inline int32_t next_ghost_backoff(
     uint32_t queued_bytes
 ) {
     const int32_t floor_b = min_ghost_backoff(peer_count);
-    int32_t cur = (cur_backoff < 1) ? floor_b : cur_backoff;
+    int32_t cur = cur_backoff;
+    if (cur < 1)
+        cur = floor_b;
+    if (cur > kMaxGhostBackoff)
+        cur = kMaxGhostBackoff;
     int32_t next = cur;
     if (lag_ms >= kGhostEscalateLagMs || queued_bytes >= kGhostEscalateQueuedBytes) {
         next = cur * 2;
@@ -218,7 +240,8 @@ inline uint32_t max_ghost_pkts(uint32_t peer_count) {
     return 8u;
 }
 
-// Direct-mapped 1 Hz Steam GetConnectionInfo cadence limiter & per-handle outbound queue cache.
+// Open-addressed (linear probing + LRU eviction) 1 Hz Steam GetConnectionInfo cadence limiter
+// & per-handle outbound queue cache. Zero collisions for up to 64 active connections.
 constexpr uint32_t kConnInfoCadenceTicks = 60u;
 constexpr size_t kConnInfoCacheSize = 64u;
 
@@ -227,44 +250,75 @@ struct ConnInfoSlot {
     uint32_t phase;
     uint32_t queued_bytes;
     uint32_t reliable_queued_bytes;
+    uint64_t last_seen_seq;
     int8_t peer_slot;
     uint8_t initialized;
-    uint8_t pad[2];
+    uint8_t pad[6];
 };
 
 struct ConnInfoLimiter {
     ConnInfoSlot slots[kConnInfoCacheSize];
+    uint64_t seq_clock;
     uint64_t total_calls;
     uint64_t skipped_calls;
 
     void reset() {
         for (size_t i = 0; i < kConnInfoCacheSize; ++i)
-            slots[i] = {0u, 0u, 0u, 0u, -1, 0u, {0u, 0u}};
+            slots[i] = {0u, 0u, 0u, 0u, 0u, -1, 0u, {0u, 0u, 0u, 0u, 0u, 0u}};
+        seq_clock = 0u;
         total_calls = 0u;
         skipped_calls = 0u;
     }
 
-    static size_t slot_index(uint32_t handle) {
+    static size_t slot_hash(uint32_t handle) {
         return (handle * 2654435761u) & (kConnInfoCacheSize - 1u);
+    }
+
+    ConnInfoSlot& find_or_alloc_slot(uint32_t handle, bool& out_is_new) {
+        const size_t start = slot_hash(handle);
+        size_t empty_idx = kConnInfoCacheSize;
+        size_t lru_idx = start;
+        uint64_t oldest_seq = ~0ull;
+
+        for (size_t probe = 0u; probe < kConnInfoCacheSize; ++probe) {
+            const size_t idx = (start + probe) & (kConnInfoCacheSize - 1u);
+            ConnInfoSlot& s = slots[idx];
+            if (s.initialized != 0u && s.handle == handle) {
+                s.last_seen_seq = ++seq_clock;
+                out_is_new = false;
+                return s;
+            }
+            if (s.initialized == 0u) {
+                if (empty_idx == kConnInfoCacheSize)
+                    empty_idx = idx;
+            } else if (s.last_seen_seq < oldest_seq) {
+                oldest_seq = s.last_seen_seq;
+                lru_idx = idx;
+            }
+        }
+
+        const size_t target = (empty_idx != kConnInfoCacheSize) ? empty_idx : lru_idx;
+        ConnInfoSlot& s = slots[target];
+        s.handle = handle;
+        s.phase = 0u;
+        s.queued_bytes = 0u;
+        s.reliable_queued_bytes = 0u;
+        s.last_seen_seq = ++seq_clock;
+        s.peer_slot = -1;
+        s.initialized = 1u;
+        out_is_new = true;
+        return s;
     }
 
     void bind_handle_to_slot(uint32_t handle, uint32_t peer_slot, MpSharedState* st = nullptr) {
         if (handle == 0u || peer_slot >= kMaxPlayers)
             return;
-        ConnInfoSlot& s = slots[slot_index(handle)];
-        if (s.initialized != 0u && s.handle == handle) {
-            s.peer_slot = static_cast<int8_t>(peer_slot);
-            if (st) {
-                st->peer_queued_bytes[peer_slot] = s.queued_bytes;
-                st->peer_reliable_queued_bytes[peer_slot] = s.reliable_queued_bytes;
-            }
-        } else {
-            s.handle = handle;
-            s.phase = 0u;
-            s.queued_bytes = 0u;
-            s.reliable_queued_bytes = 0u;
-            s.peer_slot = static_cast<int8_t>(peer_slot);
-            s.initialized = 1u;
+        bool is_new = false;
+        ConnInfoSlot& s = find_or_alloc_slot(handle, is_new);
+        s.peer_slot = static_cast<int8_t>(peer_slot);
+        if (!is_new && st) {
+            st->peer_queued_bytes[peer_slot] = s.queued_bytes;
+            st->peer_reliable_queued_bytes[peer_slot] = s.reliable_queued_bytes;
         }
     }
 
@@ -276,13 +330,8 @@ struct ConnInfoLimiter {
     ) {
         if (handle == 0u)
             return;
-        ConnInfoSlot& s = slots[slot_index(handle)];
-        if (s.initialized == 0u || s.handle != handle) {
-            s.handle = handle;
-            s.phase = 0u;
-            s.peer_slot = -1;
-            s.initialized = 1u;
-        }
+        bool is_new = false;
+        ConnInfoSlot& s = find_or_alloc_slot(handle, is_new);
         s.queued_bytes = total_queued;
         s.reliable_queued_bytes = reliable_queued;
         if (st && s.peer_slot >= 0 && static_cast<uint32_t>(s.peer_slot) < kMaxPlayers) {
@@ -296,16 +345,9 @@ struct ConnInfoLimiter {
         ++total_calls;
         if (cadence <= 1u)
             return true;
-        ConnInfoSlot& slot = slots[slot_index(handle)];
-        const bool is_new = (slot.initialized == 0u) || (slot.handle != handle);
+        bool is_new = false;
+        ConnInfoSlot& slot = find_or_alloc_slot(handle, is_new);
         if (is_new || force_now) {
-            if (is_new) {
-                slot.queued_bytes = 0u;
-                slot.reliable_queued_bytes = 0u;
-                slot.peer_slot = -1;
-            }
-            slot.handle = handle;
-            slot.initialized = 1u;
             slot.phase = 1u % cadence;
             return true;
         }
@@ -319,13 +361,15 @@ struct ConnInfoLimiter {
     }
 };
 
-// Pre-reserved packet buffer capacity estimators.
+// Pre-reserved packet buffer capacity estimators (overflow-safe before multiplication).
 constexpr size_t kStatusPkt6ExactBytes = 64u;
 constexpr size_t kGhostPkt0BReserveBytes = 2048u;
 constexpr size_t kMachPkt05ReserveBytes = 768u;
 constexpr size_t kMaxPktReserveBytes = 4u * 1024u * 1024u;
 
 inline size_t estimate_bed_packet_bytes(size_t bed_count, size_t total_cells) {
+    if (bed_count >= kMaxPktReserveBytes / 128u || total_cells >= kMaxPktReserveBytes / 24u)
+        return kMaxPktReserveBytes;
     size_t est = 16u + bed_count * 128u + total_cells * 24u;
     if (est < 256u)
         est = 256u;
@@ -335,6 +379,8 @@ inline size_t estimate_bed_packet_bytes(size_t bed_count, size_t total_cells) {
 }
 
 inline size_t estimate_pkt04_bytes(size_t count) {
+    if (count >= kMaxPktReserveBytes / 4u)
+        return kMaxPktReserveBytes;
     size_t est = 5u + count * 4u;
     if (est < 64u)
         est = 64u;
@@ -344,6 +390,8 @@ inline size_t estimate_pkt04_bytes(size_t count) {
 }
 
 inline size_t estimate_pkt0e_bytes(size_t entry_count) {
+    if (entry_count >= kMaxPktReserveBytes / 160u)
+        return kMaxPktReserveBytes;
     size_t est = 16u + entry_count * 160u;
     if (est < 256u)
         est = 256u;
@@ -353,6 +401,8 @@ inline size_t estimate_pkt0e_bytes(size_t entry_count) {
 }
 
 inline size_t estimate_pkt30_bytes(size_t point_count) {
+    if (point_count >= kMaxPktReserveBytes / 6u)
+        return kMaxPktReserveBytes;
     size_t est = 64u + point_count * 6u;
     if (est < 256u)
         est = 256u;

@@ -158,7 +158,7 @@ def write_zip_with_files(
     all_names = sorted(set(all_mem) | set(file_entries))
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name in all_names:
             if name in all_mem:
                 data, mode = all_mem[name]

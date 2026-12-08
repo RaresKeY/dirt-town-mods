@@ -8,7 +8,9 @@
 
 #include "qh400_math.h"
 #include "qh400_mesh_format.h"
+#ifndef QH400_NO_EMBEDDED_SHADERS
 #include "qh400_shaders.h"
+#endif
 #include "qh400_sim.h"
 
 namespace qh_gpu {
@@ -201,8 +203,102 @@ struct LightPS {
     float warm_tint[4];    // View::warm_0   (+0x290) rgb + outlineNormalScale w
     float air_tint[4];     // View::air_0    (+0x210) rgb + cabFillBoost w
     float dome_light_pos[4];
+    float gauge_param[4];  // pitch_rad, bank_rad, slip, gaugeMode
+    float paint_primary[4]; // rgb = primary zone sRGB override, w = active weight [0..1]
+    float paint_accent[4];  // rgb = accent/secondary zone sRGB override, w = active weight [0..1]
+    float paint_detail[4];  // rgb = detail/skids-mast zone sRGB override, w = active weight [0..1]
+    float paint_mode[4];    // x = mode (0=body, 1=door, 2=mainRotor, 3=tailRotor/disc, 4=solidPart)
 };
-static_assert(sizeof(LightPS) == 176);
+static_assert(sizeof(LightPS) == 256);
+static_assert(offsetof(LightPS, paint_primary) == 192);
+
+// Per-area Vehicle Framework paint override slot (5 areas: fuselage, accent_stripe, skids_mast, rotor_tips, cargo_hook).
+struct PaintSlot {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    float active = 0.0f; // 0 = stock livery untouched, 1 = live repainted override
+};
+
+// Exact stock qh400_mesh.qh4m livery sRGB defaults (matches vf_blueprints.h QH-400 paint profile).
+static constexpr float kStockPaintDefaults[5][3] = {
+    {0.784f, 0.204f, 0.086f}, // 0: fuselage (200, 52, 22)
+    {0.925f, 0.886f, 0.808f}, // 1: accent_stripe (236, 226, 206)
+    {0.290f, 0.322f, 0.349f}, // 2: skids_mast (74, 82, 89)
+    {0.863f, 0.596f, 0.133f}, // 3: rotor_tips (220, 152, 34)
+    {0.204f, 0.227f, 0.259f}, // 4: cargo_hook (52, 58, 66)
+};
+
+// Detects unmodified stock paint (including VFSV/MP uint8 round-trip tolerance <= 0.012 L1).
+inline bool is_stock_default_paint(uint32_t area_idx, float r, float g, float b) {
+    if (area_idx >= 5u) return true;
+    const float dr = qh::absf(qh::clampf(r, 0.0f, 1.0f) - kStockPaintDefaults[area_idx][0]);
+    const float dg = qh::absf(qh::clampf(g, 0.0f, 1.0f) - kStockPaintDefaults[area_idx][1]);
+    const float db = qh::absf(qh::clampf(b, 0.0f, 1.0f) - kStockPaintDefaults[area_idx][2]);
+    return (dr + dg + db) < 0.020f;
+}
+
+// Routes the 5 Vehicle Framework paint slots into per-draw LightPS cbuffer uniforms.
+inline void apply_paint_to_light_ps(LightPS& lp, uint32_t part_id, uint32_t bucket, const PaintSlot* paint_slots) {
+    for (int i = 0; i < 4; ++i) {
+        lp.paint_primary[i] = 0.0f;
+        lp.paint_accent[i] = 0.0f;
+        lp.paint_detail[i] = 0.0f;
+        lp.paint_mode[i] = 0.0f;
+    }
+    if (!paint_slots) return;
+
+    auto set_slot = [](float dst[4], const PaintSlot& src) {
+        if (src.active <= 0.001f) return;
+        dst[0] = qh::clampf(src.r, 0.0f, 1.0f);
+        dst[1] = qh::clampf(src.g, 0.0f, 1.0f);
+        dst[2] = qh::clampf(src.b, 0.0f, 1.0f);
+        dst[3] = qh::clampf(src.active, 0.0f, 1.0f);
+    };
+
+    if (bucket == qh_mesh::BUCKET_ROTOR_BLUR) {
+        if (part_id == qh_mesh::PART_SWEPT_MAIN_DISC || part_id == qh_mesh::PART_SWEPT_TAIL_DISC) {
+            set_slot(lp.paint_primary, paint_slots[3]); // rotor_tips
+            lp.paint_mode[0] = 3.0f;
+        }
+        return;
+    }
+    if (bucket != qh_mesh::BUCKET_OPAQUE) return;
+
+    switch (part_id) {
+        case qh_mesh::PART_BODY:
+            set_slot(lp.paint_primary, paint_slots[0]); // fuselage
+            set_slot(lp.paint_accent,  paint_slots[1]); // accent_stripe
+            set_slot(lp.paint_detail,  paint_slots[2]); // skids_mast
+            lp.paint_mode[0] = 0.0f;
+            break;
+        case qh_mesh::PART_LEFT_DOOR:
+        case qh_mesh::PART_RIGHT_DOOR:
+            set_slot(lp.paint_primary, paint_slots[0]); // fuselage
+            set_slot(lp.paint_accent,  paint_slots[1]); // accent_stripe
+            lp.paint_mode[0] = 1.0f;
+            break;
+        case qh_mesh::PART_MAIN_ROTOR:
+            set_slot(lp.paint_primary, paint_slots[0]); // fuselage hub cap
+            set_slot(lp.paint_accent,  paint_slots[3]); // rotor_tips blade tips
+            lp.paint_mode[0] = 2.0f;
+            break;
+        case qh_mesh::PART_TAIL_ROTOR:
+            set_slot(lp.paint_primary, paint_slots[3]); // rotor_tips tail tips
+            lp.paint_mode[0] = 3.0f;
+            break;
+        case qh_mesh::PART_BELLY_HOOK:
+            set_slot(lp.paint_primary, paint_slots[4]); // cargo_hook
+            lp.paint_mode[0] = 4.0f;
+            break;
+        case qh_mesh::PART_SKID_EYES:
+            set_slot(lp.paint_primary, paint_slots[2]); // skids_mast
+            lp.paint_mode[0] = 4.0f;
+            break;
+        default:
+            break;
+    }
+}
 
 // SDL3 GPU function pointers resolved from dirttown.exe thunks
 struct SdlGpuApi {
@@ -345,7 +441,8 @@ struct HeliRenderer {
         return true;
     }
 
-    void draw_frame(void* renderer, void* cmd, const void* view_ptr, const qh::HeliState& heli, bool hover_highlight = false) {
+    void draw_frame(void* renderer, void* cmd, const void* view_ptr, const qh::HeliState& heli,
+                    bool hover_highlight = false, const PaintSlot* paint_slots = nullptr) {
         if (!heli.spawned || !mesh.loaded || !renderer || !cmd || !view_ptr) return;
 
         const auto* r = static_cast<const uint8_t*>(renderer);
@@ -389,13 +486,37 @@ struct HeliRenderer {
         const float* warm_0 = reinterpret_cast<const float*>(v + 0x290);
         float night = *reinterpret_cast<const float*>(v + 0x52c);
 
-        // Distance cull beyond 1600m to stay fast
+        // Distance cull beyond 1600m + view-frustum bounding-sphere cull to skip off-screen passes.
         qh::Vec3 heli_rel{
             static_cast<float>(heli.pos.x - static_cast<double>(cam_world[0])),
             static_cast<float>(heli.pos.y - static_cast<double>(cam_world[1])),
             static_cast<float>(heli.pos.z - static_cast<double>(cam_world[2])),
         };
-        if (qh::dot(heli_rel, heli_rel) > 1600.0f * 1600.0f) return;
+        const float dist_sq = qh::dot(heli_rel, heli_rel);
+        if (dist_sq > 1600.0f * 1600.0f) return;
+        if (!heli.occupied && dist_sq > 14.0f * 14.0f) {
+            const qh::Vec3 c = heli_rel + heli.basis.mul(qh::Vec3{0.0f, 1.8f, 0.8f});
+            constexpr float kCullRadiusSq = 11.5f * 11.5f;
+            const float* m = view_proj.m;
+            // Column-major Gribb-Hartmann planes for D3D12 reversed-Z clip space (0 <= z <= w):
+            // left (r3+r0), right (r3-r0), bottom (r3+r1), top (r3-r1), far (r2), near (r3-r2).
+            const float planes[6][4] = {
+                {m[3] + m[0], m[7] + m[4], m[11] + m[8],  m[15] + m[12]},
+                {m[3] - m[0], m[7] - m[4], m[11] - m[8],  m[15] - m[12]},
+                {m[3] + m[1], m[7] + m[5], m[11] + m[9],  m[15] + m[13]},
+                {m[3] - m[1], m[7] - m[5], m[11] - m[9],  m[15] - m[13]},
+                {m[2],        m[6],        m[10],         m[14]},
+                {m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]},
+            };
+            for (int p = 0; p < 6; ++p) {
+                const float len_sq = planes[p][0] * planes[p][0]
+                                   + planes[p][1] * planes[p][1]
+                                   + planes[p][2] * planes[p][2];
+                if (len_sq < 1e-12f) continue;
+                const float sd = planes[p][0] * c.x + planes[p][1] * c.y + planes[p][2] * c.z + planes[p][3];
+                if (sd < 0.0f && (sd * sd) > kCullRadiusSq * len_sq) return;
+            }
+        }
 
         // Solve all articulated part transforms in helicopter-local space (stored in .bss scratch)
         heli.compute_part_matrices(mesh.parts, mesh.part_count, scratch_part_rot, scratch_part_pos);
@@ -532,9 +653,21 @@ struct HeliRenderer {
                     if (ch.part_id >= mesh.part_count || ch.index_count == 0u) continue;
 
                     LightPS lp = base_light;
+                    if (ch.part_id == qh_mesh::PART_ATTITUDE_BALL) {
+                        lp.gauge_param[0] = heli.pitch_rad;
+                        lp.gauge_param[1] = heli.bank_rad;
+                        lp.gauge_param[2] = 0.0f;
+                        lp.gauge_param[3] = 1.0f;
+                    } else if (ch.part_id == qh_mesh::PART_TURN_COORD) {
+                        lp.gauge_param[0] = 0.0f;
+                        lp.gauge_param[1] = heli.bank_rad;
+                        lp.gauge_param[2] = qh::clampf(heli.pedal_cmd * 0.85f - heli.bank_rad * 0.22f, -1.0f, 1.0f);
+                        lp.gauge_param[3] = 2.0f;
+                    }
                     if (ch.bucket == qh_mesh::BUCKET_LAMP) {
                         lp.mach_param[2] = lamp_emissive_scale(ch.part_id, heli);
                     }
+                    apply_paint_to_light_ps(lp, ch.part_id, ch.bucket, paint_slots);
                     gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
                     gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
                     gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
@@ -613,6 +746,7 @@ struct HeliRenderer {
                         continue;
                     }
 
+                    apply_paint_to_light_ps(lp, ch.part_id, ch.bucket, paint_slots);
                     gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
                     gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
                     gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
@@ -653,6 +787,11 @@ private:
     }
 
     bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {
+#ifdef QH400_NO_EMBEDDED_SHADERS
+        (void)dev;
+        (void)cur_depth_fmt;
+        return false;
+#else
         const ShaderInfo vs_info{
             qh400_shaders::vs_main_dxil_len, qh400_shaders::vs_main_dxil, "vs_main",
             kFormatDxil, 0u, 0u, 0u, 0u, 1u, 0u
@@ -738,6 +877,7 @@ private:
         gpu.release_shader(dev, ps_opq);
         gpu.release_shader(dev, vs);
         return (pipe_opaque != nullptr) && (pipe_transparent != nullptr);
+#endif
     }
 
     bool upload_mesh(void* dev, void* cmd) {
@@ -761,11 +901,20 @@ private:
             gpu.release_xfer(dev, xfer);
             return false;
         }
+        auto copy_fast = [](uint8_t* dst, const uint8_t* src, uint32_t n) {
+            uint32_t i = 0u;
+            for (; i + 8u <= n; i += 8u) {
+                uint64_t w;
+                __builtin_memcpy(&w, src + i, sizeof(w));
+                __builtin_memcpy(dst + i, &w, sizeof(w));
+            }
+            for (; i < n; ++i) dst[i] = src[i];
+        };
         auto* dst = static_cast<uint8_t*>(mapped);
         const auto* vsrc = reinterpret_cast<const uint8_t*>(mesh.vertices);
         const auto* isrc = reinterpret_cast<const uint8_t*>(mesh.indices);
-        for (uint32_t i = 0; i < vb_bytes; ++i) dst[i] = vsrc[i];
-        for (uint32_t i = 0; i < ib_bytes; ++i) dst[vb_bytes + i] = isrc[i];
+        copy_fast(dst, vsrc, vb_bytes);
+        copy_fast(dst + vb_bytes, isrc, ib_bytes);
         gpu.unmap_xfer(dev, xfer);
 
         void* cpass = gpu.begin_copy(cmd);

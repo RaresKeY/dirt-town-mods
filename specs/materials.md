@@ -2,15 +2,15 @@
 
 ## Scope
 
-Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 25 PBR `.dxilpatch` deltas + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town Steam Build `27184849` with backwards compatibility for Build `27140130` (via per-build `<stem>.27140130.dxilpatch` deltas for shaders that changed between `27140130` and `27184849`).
+Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 26 PBR `.dxilpatch` deltas + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town Steam Build `27184849` with backwards compatibility for Build `27140130` (via per-build `<stem>.27140130.dxilpatch` deltas for shaders that changed between `27140130` and `27184849`).
 
 ## Clean-Room Distribution Boundary
 
 - **Zero stock shader redistribution**: Stock `shaders/*.dxil` bytecode is never committed to Git or bundled into release ZIPs.
-- **Local reconstruction (`DTDP0001`)**: `loader/dxilpatch.py` encodes modified shaders as LSB-first bit-shifted copy/literal zlib deltas against verified stock `shaders/*.dxil` (verified by both stock input SHA-256 and exact target output SHA-256). During `deploy_to_steam()` (or standalone `install.py`), the loader reconstructs `<game_dir>/mods/materials/shaders/*.dxil` (25 PBR shaders) and `<game_dir>/mods/materials/shaders_procedural/*.dxil` (7 procedural ground shaders) locally from the player's own Steam installation while leaving stock `shaders/*.dxil` untouched on disk.
+- **Local reconstruction (`DTDP0001`)**: `loader/dxilpatch.py` encodes modified shaders as LSB-first bit-shifted copy/literal zlib deltas against verified stock `shaders/*.dxil` (verified by both stock input SHA-256 and exact target output SHA-256). During `deploy_to_steam()` (or standalone `install.py`), the loader reconstructs `<game_dir>/mods/materials/shaders/*.dxil` (26 PBR shaders) and `<game_dir>/mods/materials/shaders_procedural/*.dxil` (7 procedural ground shaders) locally from the player's own Steam installation while leaving stock `shaders/*.dxil` untouched on disk.
 - **Zero-AI vs AI-Media separation**:
   - `patches_procedural/` (7 ground/terrain/soil shaders, no atlas) is 100% hand-authored HLSL math with zero AI-generated media; selecting the **Procedural Shaders** preset disables the 1K GPU atlas upload cleanly.
-  - `patches/` (25 PBR shaders including single-pass sharp height-interlocked hex anti-tiled terrain with per-vertex variant routing + clean 1K vehicle finishes + 1K foliage/bark/grass + motion-locked particle VS + single shared 1K×20 `materials.dtmat` with mip-safe normal survival) explicitly discloses AI-assisted 1K PBR tile generation in `mods/materials/README.md`.
+  - `patches/` (26 PBR shaders including single-pass sharp height-interlocked hex anti-tiled terrain with per-vertex variant routing + clean 1K vehicle finishes + 1K foliage/bark + non-tileable 4-blade authored grass UVs via paired `grass_vs`/`grass_fs`/`grass_tuft_fs` on layer 10 + motion-locked particle VS + single shared 1K×20 `materials.dtmat` with mip-safe normal survival) explicitly discloses AI-assisted 1K PBR tile/blade generation in `mods/materials/README.md`.
 - **Automated Visual-Quality & Anti-Tiling Laws**: Offline visual-quality and anti-tiling regression checks enforce 6 laws across every release (zero 2×2 tile repeats & distinct variants, mip-64 albedo contrast floors, `>=55%` mip-64 normal survival with zero 1-px noise collapse, single-pass hex sharpness `>=92%` + periodic grid autocorrelation drop `>=65%`, static HLSL ban on double-hex variant blur, and live D3D12 Flower Hill parity vs `v3-1k`).
 
 ## Unified Runtime (`mods/materials/` -> `materials.dll`)
@@ -21,7 +21,7 @@ Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `m
   - **Materials Preset**: `1K Combined PBR`, `1K Vehicles & Foliage`, `Procedural Shaders`, `Off (Stock)`, or `Custom` (auto-detected whenever categories are mixed); displays `<Preset> (Off)` when bypassed (`DT_MATERIAL_PACK=combined|vehicles|procedural|off`).
   - **Ground & Terrain**: `1K PBR` / `Procedural` / `Off` (`terrain_fs`, `terrain_fs_sheet`, `terrain_culvert_fs`, `rock_fs`, `sheet_fs`).
   - **Vehicles & Props**: `1K PBR` / `Off` (`mesh*`, `part*`, `skin_tex*`).
-  - **Foliage & Trees**: `1K PBR` / `Off` (`tree*`, `log_fs`, `grass*`).
+  - **Foliage & Trees**: `1K PBR` / `Off` (`tree*`, `log_fs`, `grass_vs`, `grass_fs`, `grass_tuft_fs`).
   - **Particles & Soil**: `1K PBR` / `Procedural` / `Off` (`clod_vs/fs`, `clump_vs`, `grain_vs/fs`, `g_grain_fs`, `dust_fs`; procedural mode overrides only stock-VS-compatible `clod_fs`/`grain_fs`).
   - Selecting any `1K PBR` category or preset automatically enables `Textures = On` so textures are never silently bypassed.
 - **Synchronized UI Locations**:
@@ -31,4 +31,20 @@ Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `m
   - Renderer capture: leaf x64 stub `dt_mat_capture_renderer` chained on `0xC2B051 -> 0xC11570` (`27184849`) / `0xBE46F7 -> 0xBCBC90` (`27140130`).
   - Chainable SDL3 GPU hooks (`api->hook_sdl_thunk`, shifted by `td=0x73200`/`sd=0x780E0` on `27184849`): `SDL_CreateGPUShader`, `SDL_ReleaseGPUShader`, `SDL_CreateGPUGraphicsPipeline`, `SDL_ReleaseGPUGraphicsPipeline`, `SDL_BindGPUGraphicsPipeline`, `SDL_DestroyGPUDevice` (`256` shader / `512` pipeline tracking tables + `Textures=On <-> Off` bind transition logging).
   - Frame-boundary live reload: chained `ImGui::Render` (`0x7BF612`/`0x7CB05A`/`0x82FF5E`/`0x842363 -> 0x18152F0` on `27184849`; `0x78E8F2`/`0x798BDA`/`0x7F7508`/`0x8083B3 -> 0x17A1FB0` on `27140130`) runs `SDL_WaitForGPUIdle` + atlas refresh + `dt_stock_reload_scene_shaders` (`0xC19E80` on `27184849`; `0xBD4040` on `27140130`).
+
+## GPU Atlas Container (`.dtmat` v1 & v2 BC7)
+
+- **32-byte header (`DtMatHeader`)**: `<4s7I` (`magic="DTMT"`, `version`, `width`, `height`, `layers`, `mip_levels`, `array_count=2`, `data_bytes`) followed by 2 contiguous `Texture2DArray` payloads (`array 0 = albedo.rgb + height.a`, `array 1 = normal.xy + roughness + metallic`), layer-major, mip 0..N-1.
+- **`.dtmat` v2 (`version=2`, default — BC7 GPU block compression)**:
+  - Stores `SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM_SRGB` (`57`, albedo+height) and `SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM` (`18`, normal+roughness+metallic) at 16 bytes per 4×4 block (`((max(1, mw) + 3) / 4) * ((max(1, mh) + 3) / 4) * 16`, including 16 B each for 2×2 and 1×1 sub-block mips).
+  - For 20 layers × 1024×1024 × 11 mips × 2 arrays: `55,925,152 B` (`53.33 MiB`) raw (exact 4.00× raw/VRAM reduction vs v1 `213.33 MiB`), `41.88 MiB` zipped (`43.61 MiB` full `dirt-town-materials` ZIP vs `128.83 MiB` in v1).
+  - `upload_atlas_textures` in `mods/materials/src/material_runtime.cpp` rounds `SDL_GPUTextureTransferInfo` texel strides (`pixels_per_row`, `rows_per_layer`) up to 4-texel block boundaries (`max(4, (dim + 3) & ~3)`) while passing logical `mw × mh` in `SDL_GPUTextureRegion`.
+  - Offline BC7 vs RGBA8 fidelity across all 20 layers averages `44.3 dB` PSNR (albedo+height) and `51.3 dB` PSNR (normal+roughness+metallic); all 5 offline Material Laws pass on the BC7 atlas (mip-64 normal retention `68.3%–91.7%` vs `>=55%` floor, hex anti-tiling grid drop `98.3%–99.7%` vs `>=65%` floor).
+- **`.dtmat` v1 (`version=1`, backwards-compatible — uncompressed RGBA8)**:
+  - Retained in `validate_dtmat_header`, `upload_atlas_textures` (`SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB` = `52` / `R8G8B8A8_UNORM` = `4`), and `mods/materials/build.py` so existing v1 packs continue to load without modification.
+
+## Release Gate Status
+
+- [x] **`.dtmat` v2 BC7 GPU Block Compression** implemented across `material_core.{h,cpp}`, `material_runtime.cpp`, `mods/materials/build.py`, `tests/test_materials.py`, and the offline BC7 packer/law suite (`53.33 MiB` raw, `43.61 MiB` full materials ZIP; 4× VRAM reduction).
+- [ ] **Integration & Live D3D12 BC7 Capture**: Update `loader/core.py:_validate_dtmat_file` during branch integration to accept `version in (1, 2)` with exact block-aligned byte checks, and capture a fresh live D3D12 Flower Hill parity check (Law 6) on the BC7 runtime DLL before final release tag.
 

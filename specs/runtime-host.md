@@ -25,6 +25,7 @@
    - `dt_host_graphics_row_trampoline` preserves volatile `xmm0..xmm5` around registered row callbacks.
    - Selects the **Settings → Graphics** tail hook per known build (`27184849`: `0x12D99E7 -> 0x130A2A0`, `row_height` at `caller_rsp + 0xC4`; `27140130`: `0x12675AE -> 0x1297860`, `row_height` at `caller_rsp + 0x50`) and falls back on unknown builds to a fail-closed `.rdata`/`.text` signature scan (`\0Mirrors\0` + unique `E8 rel32; 48 8D 0D disp32` + indirect `row_height` pointer slot) only if a plugin registers a Graphics row.
    - Jumps cleanly back to the restored `dirttown.exe` entry point.
+   - Optionally chainloads sibling proxy/native DLLs declared under `[chainload]` in `dt_mods.toml` (`"dt_chainload_version.dll" = true`, up to 8 validated top-level `.dll` filenames excluding `version.dll`) right after W^X locks the trampoline slab. Because `AddressOfEntryPoint` was restored in step 1 and `dt_host_ep_trampoline` ends with `jmp *dt_ep_address`, both EP-hooking third-party loaders (e.g. renamed `veilednet` `version.dll`) and `DllMain`/worker-thread DLLs initialize cleanly outside the loader lock.
 
 ## Plugin ABI v1 ([sdk/dt_mod_api.h](../sdk/dt_mod_api.h))
 
@@ -71,14 +72,7 @@ Nexus uses one Runtime Only download and one manual-install ZIP per plugin.
 Players put the runtime DLL next to `dirttown.exe` once, then copy the included
 `mods/<id>/` folders into the game. Plugins are enabled by default unless a
 saved selection disables them. In-game Mod Control provides the MODS/F6 menu
-for changing the selection on the next launch.
-
-`scripts/build_nexus_release.py` takes the checked Runtime Only ZIP, plus an
-input ZIP and full source commit for each plugin. It copies the runtime ZIP
-byte-for-byte and preserves each mod's manifest, native binary and declared
-assets under its own `mods/<id>/` folder. Review `listings.json` and
-`SHA256SUMS` before upload. One release batch uses one Nexus page per plugin
-and lists Runtime Only as a requirement. The desktop ZIP remains an option
+for changing the selection on the next launch. The desktop ZIP remains an option
 for players using GitHub Releases.
 
 DLSS and FSR each declare the other as a conflict. Install only one of them

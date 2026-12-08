@@ -3,32 +3,56 @@
 .globl dt_temporal_graphics_hook_27184849, dt_temporal_read_settings_hook_27184849, dt_temporal_write_settings_hook_27184849
 
 dt_temporal_graphics_hook:
-    /* Build 27140130: RSI points to settings (+0x24 = render_scale), 0x50(%rsp) = row_height. */
+.seh_proc dt_temporal_graphics_hook
+    /* Build 27140130: RSI points to settings (+0x24 = render_scale), 0x50(%rsp) -> 0x70(%rsp) = row_height. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
     leaq 0x24(%rsi), %rcx
-    vmovss 0x50(%rsp), %xmm1
+    vmovss 0x70(%rsp), %xmm1
     call dt_temporal_graphics
+    addq $0x20, %rsp
     jmp dt_temporal_graphics_continue
+.seh_endproc
 
 dt_temporal_graphics_hook_27184849:
-    /* Build 27184849: RSI points to settings (+0x2C = render_scale), 0xC4(%rsp) = row_height. */
+.seh_proc dt_temporal_graphics_hook_27184849
+    /* Build 27184849: RSI points to settings (+0x2C = render_scale), 0xC4(%rsp) -> 0xE4(%rsp) = row_height. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
     leaq 0x2c(%rsi), %rcx
-    vmovss 0xc4(%rsp), %xmm1
+    vmovss 0xe4(%rsp), %xmm1
     call dt_temporal_graphics
+    addq $0x20, %rsp
     jmp dt_temporal_graphics_continue
+.seh_endproc
 
 dt_temporal_read_settings_hook:
+.seh_proc dt_temporal_read_settings_hook
     /* Build 27140130: RSI = TOML end iterator, RBX + 0x24 = render_scale. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
     movq %rsi, %r8
     leaq 0x24(%rbx), %r9
     call dt_temporal_read_settings
+    addq $0x20, %rsp
     jmp dt_temporal_read_continue
+.seh_endproc
 
 dt_temporal_read_settings_hook_27184849:
+.seh_proc dt_temporal_read_settings_hook_27184849
     /* Build 27184849: RSI = TOML end iterator, RBX + 0x2C = render_scale. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
     movq %rsi, %r8
     leaq 0x2c(%rbx), %r9
     call dt_temporal_read_settings
+    addq $0x20, %rsp
     jmp dt_temporal_read_continue
+.seh_endproc
 
 dt_temporal_write_settings_hook:
     /* Build 27140130: stock machine-settings writer keeps open FILE* in R12. */

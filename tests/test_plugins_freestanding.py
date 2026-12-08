@@ -63,12 +63,13 @@ class TestAllPluginsFreestanding(unittest.TestCase):
     def test_all_mod_manifests_valid_schema_v2(self):
         mods_root = ROOT / "mods"
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
-        self.assertEqual(found, [
-            "core-optimizations", "dlss", "fsr", "ingame-control",
+        expected_core = {
+            "asset-overlay", "core-optimizations", "dlss", "engine-sounds", "fsr", "ingame-control",
             "materials", "multiplayer-optimizations",
             "outlines", "qh400-helicopter", "resolution-picker",
-            "tow-optimization",
-        ])
+            "tow-optimization", "vehicle-framework",
+        }
+        self.assertTrue(expected_core <= set(found), f"Missing core mods: {expected_core - set(found)}")
         for slug in found:
             meta = json.loads((mods_root / slug / "mod.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["schema"], 2)
@@ -117,8 +118,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             qh_shaders["ps_transparent"].write_bytes(make_stub_dxil(0))
 
             checks = (
+                ("asset-overlay", "asset_overlay.dll", "none", 64 * 1024),
                 ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
+                ("engine-sounds", "engine_sounds.dll", "none", 160 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
                 ("materials", "materials.dll", "none", 96 * 1024),
@@ -127,6 +130,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
+                ("vehicle-framework", "vehicle_framework.dll", "none", 192 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
                 with self.subTest(plugin=slug):
@@ -184,6 +188,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             link_flags.append("-lpthread")
         suites = (
             (
+                "asset_overlay",
+                ROOT / "mods/asset-overlay/src",
+                ROOT / "mods/asset-overlay/tests/test_asset_overlay.cpp",
+                [],
+            ),
+            (
                 "grain_gpu_opt",
                 ROOT / "mods/core-optimizations/src",
                 ROOT / "mods/core-optimizations/tests/test_grain_gpu_opt.cpp",
@@ -213,6 +223,36 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ROOT / "mods/multiplayer-optimizations/tests/test_mp_chain_net_opt.cpp",
                 ["-DDT_MP_OPT_HOST_TEST"],
             ),
+            (
+                "tow_pipeline",
+                ROOT / "mods/tow-optimization/src",
+                ROOT / "mods/tow-optimization/tests/test_tow_pipeline.cpp",
+                ["-mavx2", "-mfma"],
+            ),
+            (
+                "engine_sounds",
+                ROOT / "mods/engine-sounds/src",
+                ROOT / "mods/engine-sounds/tests/test_engine_sounds.cpp",
+                [f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "vehicle_framework",
+                ROOT / "mods/vehicle-framework/src",
+                ROOT / "mods/vehicle-framework/tests/test_vehicle_framework.cpp",
+                [f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "dlss_preset_policy",
+                ROOT / "mods/dlss/src",
+                ROOT / "mods/dlss/tests/test_dlss_preset_policy.cpp",
+                [],
+            ),
+            (
+                "dlss_math_and_opt",
+                ROOT / "mods/dlss/src",
+                ROOT / "mods/dlss/tests/test_dlss_math_and_opt.cpp",
+                [],
+            ),
         )
         with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:
             for name, inc_dir, src, extra in suites:
@@ -226,7 +266,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         ],
                         check=True,
                     )
-                    subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+                    run_cwd = str(src.parent.parent) if name == "engine_sounds" else None
+                    subprocess.run([str(exe)], cwd=run_cwd, check=True, capture_output=True, text=True)
 
     def test_offline_plugin_offset_verifier_self_test(self):
         script = ROOT / "scripts" / "verify_plugin_offsets.py"

@@ -400,15 +400,17 @@ ShaderCategory classify_shader_stem(const char* stem) {
         || str_eq_ci(stem, "sheet_fs")) {
         return scat_terrain;
     }
-    if (str_eq_ci(stem, "mesh_fs") || str_eq_ci(stem, "mesh_fade_fs")
+    if (str_eq_ci(stem, "mesh_vs") || str_eq_ci(stem, "part_vs")
+        || str_eq_ci(stem, "skin_vs") || str_eq_ci(stem, "tube_vs")
+        || str_eq_ci(stem, "mesh_fs") || str_eq_ci(stem, "mesh_fade_fs")
         || str_eq_ci(stem, "mesh_paint_fs") || str_eq_ci(stem, "mesh_paint_fade_fs")
         || str_eq_ci(stem, "part_fs") || str_eq_ci(stem, "part_fade_fs")
         || str_eq_ci(stem, "skin_tex_fs") || str_eq_ci(stem, "skin_tex_fade_fs")) {
         return scat_vehicles;
     }
     if (str_eq_ci(stem, "tree_fs") || str_eq_ci(stem, "tree_fade_fs")
-        || str_eq_ci(stem, "log_fs") || str_eq_ci(stem, "grass_fs")
-        || str_eq_ci(stem, "grass_tuft_fs")) {
+        || str_eq_ci(stem, "log_fs") || str_eq_ci(stem, "grass_vs")
+        || str_eq_ci(stem, "grass_fs") || str_eq_ci(stem, "grass_tuft_fs")) {
         return scat_foliage;
     }
     if (str_eq_ci(stem, "clod_vs") || str_eq_ci(stem, "clod_fs")
@@ -1063,7 +1065,8 @@ bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_
 
 bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes) {
     out_array_bytes = 0;
-    if (hdr.magic != kDtMatMagic || hdr.version != kDtMatVersion)
+    if (hdr.magic != kDtMatMagic
+        || (hdr.version != kDtMatVersionRgba8 && hdr.version != kDtMatVersionBc7))
         return false;
     if (hdr.width < 16u || hdr.width > 2048u || hdr.width != hdr.height)
         return false;
@@ -1073,13 +1076,17 @@ bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes) {
         return false;
 
     uint32_t expected_mips = 1u;
-    uint32_t dim = hdr.width;
+    uint32_t mw = hdr.width;
+    uint32_t mh = hdr.height;
     uint64_t one_layer_bytes = 0;
     while (true) {
-        one_layer_bytes += static_cast<uint64_t>(dim) * static_cast<uint64_t>(dim) * 4u;
-        if (dim == 1u)
+        one_layer_bytes += static_cast<uint64_t>(dtmat_mip_bytes(mw, mh, hdr.version));
+        if (mw == 1u && mh == 1u)
             break;
-        dim >>= 1;
+        if (mw > 1u)
+            mw >>= 1;
+        if (mh > 1u)
+            mh >>= 1;
         ++expected_mips;
     }
     if (hdr.mip_levels != expected_mips)

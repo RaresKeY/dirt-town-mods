@@ -1,0 +1,186 @@
+"""End-to-end verification framework for Engine Sounds Mod, Vehicle Framework Mod,
+WAV asset integrity, and loader vanilla-rollback isolation."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "loader"))
+import core  # noqa: E402
+
+
+class TestVehicleAndAudioMods(unittest.TestCase):
+    def test_engine_sounds_assets_are_48khz_mono_pcm16(self):
+        mod_dir = ROOT / "mods" / "engine-sounds"
+        meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+        assets = meta["assets"]
+        self.assertEqual(len(assets), 170)
+        self.assertLess((mod_dir / "mod.json").stat().st_size, 16384)
+        for rel in assets:
+            wav_path = mod_dir / rel
+            self.assertTrue(wav_path.is_file(), f"Missing declared WAV asset: {rel}")
+            with wave.open(str(wav_path), "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 1, f"{rel}: must be mono")
+                self.assertEqual(wf.getsampwidth(), 2, f"{rel}: must be PCM16")
+                self.assertEqual(wf.getframerate(), 48000, f"{rel}: must be 48000 Hz")
+                self.assertGreater(wf.getnframes(), 0, f"{rel}: empty WAV")
+
+    def test_vehicle_framework_and_engine_sounds_priorities_and_non_conflict(self):
+        eng = json.loads((ROOT / "mods/engine-sounds/mod.json").read_text(encoding="utf-8"))
+        vf = json.loads((ROOT / "mods/vehicle-framework/mod.json").read_text(encoding="utf-8"))
+        heli = json.loads((ROOT / "mods/qh400-helicopter/mod.json").read_text(encoding="utf-8"))
+        mp = json.loads((ROOT / "mods/multiplayer-optimizations/mod.json").read_text(encoding="utf-8"))
+
+        # Engine Sounds (45) initializes before Vehicle Framework (35), which initializes before QH-400 (20)
+        self.assertGreater(eng["plugin"]["priority"], vf["plugin"]["priority"])
+        self.assertGreater(vf["plugin"]["priority"], heli["plugin"]["priority"])
+        self.assertEqual(eng["conflicts"], [])
+        self.assertEqual(vf["conflicts"], [])
+        self.assertNotIn("engine-sounds", mp.get("conflicts", []))
+        self.assertNotIn("vehicle-framework", mp.get("conflicts", []))
+
+    def test_public_sdk_headers_compile_under_strict_c11(self):
+        if shutil.which("clang") is None:
+            self.skipTest("clang required for C11 header audit")
+        src = (
+            '#include "sdk/dt_mod_api.h"\n'
+            '#include "sdk/dt_engine_sounds_api.h"\n'
+            '#include "sdk/dt_vehicle_framework_api.h"\n'
+            'int check_c11(void) { return DT_HOST_API_VERSION + DT_ENGINE_SOUNDS_API_VERSION + DT_VEHICLE_FRAMEWORK_API_VERSION; }\n'
+        )
+        proc = subprocess.run(
+            ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", f"-I{ROOT}", "-x", "c", "-"],
+            input=src, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"Strict C11 SDK check failed:\n{proc.stderr}")
+
+    def test_loader_deploy_and_vanilla_rollback_cleanliness(self):
+        """Verify importing, deploying, and uninstalling engine-sounds + vehicle-framework leaves zero trace."""
+        tools = ("clang++", "lld-link", "llvm-dlltool")
+        if any(shutil.which(t) is None for t in tools):
+            self.skipTest("Clang/LLD required to build test DLLs")
+
+        with tempfile.TemporaryDirectory(prefix="dt-vf-rollback-") as td:
+            root = Path(td)
+            kit_dir = root / "kit"
+            data_dir = root / "data"
+            game_dir = root / "game"
+            (kit_dir / "runtime").mkdir(parents=True)
+            data_dir.mkdir()
+            game_dir.mkdir()
+
+            # Build real version.dll runtime host + engine_sounds.dll + vehicle_framework.dll
+            host_dll = kit_dir / "runtime" / "version.dll"
+            eng_dll = root / "engine_sounds.dll"
+            vf_dll = root / "vehicle_framework.dll"
+            subprocess.run([sys.executable, str(ROOT / "host/build.py"), "--out", str(host_dll)], check=True)
+            subprocess.run([sys.executable, str(ROOT / "mods/engine-sounds/build.py"), "--out", str(eng_dll)], check=True)
+            subprocess.run([sys.executable, str(ROOT / "mods/vehicle-framework/build.py"), "--out", str(vf_dll)], check=True)
+
+            # Seed mock vanilla game directory with dirttown.exe + vanilla save/config sentinels
+            from verify import sha256_bytes
+            stock_bytes = b"SYNTH_STOCK_EXE_VF_" + bytes(range(256)) * 4
+            stock_sha = sha256_bytes(stock_bytes)
+            vanilla_files = {
+                "dirttown.exe": stock_bytes,
+                "DIGSAVEG": b"VANILLA_WORLD_SAVE_BYTES_UNTOUCHED",
+                "owned.toml": b"[owned]\ntruck = true\n",
+                "paint.toml": b"[paint]\ntruck = [0.9, 0.4, 0.1]\n",
+            }
+            for name, content in vanilla_files.items():
+                (game_dir / name).write_bytes(content)
+
+            # Package both mods into flat ZIPs with SHA256SUMS and import via loader/core.py
+            for slug, dll_path in (("engine-sounds", eng_dll), ("vehicle-framework", vf_dll)):
+                meta = json.loads((ROOT / "mods" / slug / "mod.json").read_text(encoding="utf-8"))
+                meta["assets"] = []  # Keep temp ZIP compact
+                meta["stock_exe_sha256"] = stock_sha
+                meta["supported_exe_sha256"] = [stock_sha]
+                mod_json_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+                dll_bytes = dll_path.read_bytes()
+                dll_name = meta["plugin"]["dll"]
+                sums = f"{sha256_bytes(dll_bytes)}  {dll_name}\n{sha256_bytes(mod_json_bytes)}  mod.json\n".encode("utf-8")
+                zpath = root / f"{slug}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr("mod.json", mod_json_bytes)
+                    zf.writestr(dll_name, dll_bytes)
+                    zf.writestr("SHA256SUMS", sums)
+                imported = core.import_mod_zip(zpath, data_dir)
+                self.assertEqual(imported.id, slug)
+
+            installed = core.discover_mods(kit_dir, data_dir)
+            self.assertEqual({m.id for m in installed}, {"engine-sounds", "vehicle-framework"})
+            core.check_mod_conflicts(installed)
+            core.check_mod_requirements(installed)
+
+            # Real deploy -> verify installed files & untouched vanilla sentinels -> real uninstall -> zero trace!
+            old_stock_hash = core.STOCK_EXE_SHA256
+            core.STOCK_EXE_SHA256 = stock_sha
+            try:
+                core.deploy_to_steam(
+                    game_dir, installed, kit_dir, data_dir, ROOT / "loader", verify_depot=False
+                )
+                self.assertTrue((game_dir / "version.dll").is_file())
+                self.assertTrue((game_dir / "dt_mods.toml").is_file())
+                self.assertTrue((game_dir / "mods/engine-sounds/engine_sounds.dll").is_file())
+                self.assertTrue((game_dir / "mods/vehicle-framework/vehicle_framework.dll").is_file())
+                for name, content in vanilla_files.items():
+                    self.assertEqual((game_dir / name).read_bytes(), content)
+
+                core.uninstall_from_steam(game_dir, data_dir)
+                remaining = sorted(p.relative_to(game_dir).as_posix() for p in game_dir.rglob("*"))
+                self.assertEqual(remaining, sorted(vanilla_files.keys()))
+                for name, content in vanilla_files.items():
+                    self.assertEqual((game_dir / name).read_bytes(), content)
+            finally:
+                core.STOCK_EXE_SHA256 = old_stock_hash
+
+    def test_qh400_paint_hlsl_dxc_and_blueprint_parity(self):
+        """Verify QH-400 live g_vf_paint[5] HLSL compiles to DXIL 6.2 and blueprint defaults stay synced."""
+        hlsl_text = (ROOT / "mods/qh400-helicopter/src/qh400.hlsl").read_text(encoding="utf-8")
+        render_text = (ROOT / "mods/qh400-helicopter/src/qh400_render.h").read_text(encoding="utf-8")
+        bp_text = (ROOT / "mods/vehicle-framework/src/vf_blueprints.h").read_text(encoding="utf-8")
+
+        for sym in ("paintPrimary", "paintAccent", "paintDetail", "paintMode", "applyAirframePaint"):
+            self.assertIn(sym, hlsl_text)
+        self.assertIn("static_assert(sizeof(LightPS) == 256);", render_text)
+        self.assertIn("apply_paint_to_light_ps", render_text)
+        # Reconciled S70 Skidsteer & Class-1 Baja Buggy CAD/rig markers
+        self.assertIn("skid_hd_tires_12x16.5", bp_text)
+        self.assertIn("bucket_mouth_floor", bp_text)
+        self.assertIn("solve_skidsteer_hydraulics", bp_text)
+        self.assertIn("baja_29in_beadlock_knobby", bp_text)
+        self.assertIn("assets/buggy_1seater.qh4m", bp_text)
+
+        dxc_env = os.environ.get("DXC") or os.environ.get("DIRTTOWN_DXC") or ""
+        dxc = Path(dxc_env) if dxc_env and Path(dxc_env).is_file() else (Path(shutil.which("dxc")) if shutil.which("dxc") else None)
+        if dxc is None:
+            self.skipTest("DXC not installed on this runner")
+
+        env = os.environ.copy()
+        dxc_lib = dxc.parent.parent / "lib"
+        if dxc_lib.is_dir():
+            env["LD_LIBRARY_PATH"] = f"{dxc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+
+        with tempfile.TemporaryDirectory(prefix="dt-qh400-dxc-test-") as td:
+            out_dll = Path(td) / "qh400_heli.dll"
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "mods/qh400-helicopter/build.py"), "--dxc", str(dxc), "--out", str(out_dll)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"QH-400 DXC build failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertTrue(out_dll.is_file() and out_dll.stat().st_size > 100_000)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

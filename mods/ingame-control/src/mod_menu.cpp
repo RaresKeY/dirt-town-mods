@@ -28,6 +28,7 @@ struct MenuBuildTable {
     uint32_t header;
     uint32_t close_icon;
     uint32_t checkbox;
+    uint32_t set_size_constraints;
 };
 
 constexpr MenuBuildTable kBuild27184849 = {
@@ -35,7 +36,7 @@ constexpr MenuBuildTable kBuild27184849 = {
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u},
     0x27B86E8u, 0x17E1DD0u, 0x17E2930u, 0x17E1DF0u, 0x17DC9F0u,
     0x1308B90u, 0x12D8120u, 0x1803750u, 0x1810070u, 0x1306BF0u,
-    0x1307AC0u, 0x12DDD50u, 0x13095E0u, 0x1882560u,
+    0x1307AC0u, 0x12DDD50u, 0x13095E0u, 0x1882560u, 0x17DC800u,
 };
 
 constexpr MenuBuildTable kBuild27140130 = {
@@ -43,7 +44,7 @@ constexpr MenuBuildTable kBuild27140130 = {
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u},
     0x272D698u, 0x176EA90u, 0x176F5F0u, 0x176EAB0u, 0x17696B0u,
     0x1296150u, 0x1266500u, 0x1790410u, 0x179CD30u, 0x12941B0u,
-    0x1295080u, 0x126B890u, 0x1296BA0u, 0x180F220u,
+    0x1295080u, 0x126B890u, 0x1296BA0u, 0x180F220u, 0x17694C0u,
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -57,7 +58,7 @@ bool str_eq(const char* a, const char* b) {
     }
     return a[i] == b[i];
 }
-constexpr size_t kMaxChoices = 32;
+constexpr size_t kMaxChoices = 64;
 constexpr size_t kRowsPerPage = 8;
 
 bool (*read_choice)(size_t, DtModChoice*);
@@ -79,6 +80,7 @@ void (*end_card)(void*);
 void (*header)(const char*, float, const char*, uint32_t, float, uint32_t);
 bool (*close_icon)(const char*);
 bool (*checkbox)(const char*, bool*);
+void (*set_size_constraints)(const Point&, const Point&, void*, void*);
 
 bool open;
 bool f6_down;
@@ -94,13 +96,20 @@ T resolve(const DtHostApi* api, uint32_t rva) {
     return reinterpret_cast<T>(api->resolve_rva(rva));
 }
 
-void copy_text(char*& dst, const char* src) {
-    while (*src)
+void copy_text(char*& dst, char* end, const char* src) {
+    if (!src)
+        return;
+    while (*src && dst + 1 < end)
         *dst++ = *src++;
 }
 
 void draw_menu() {
     const uint32_t flags = modal_setup();
+    if (set_size_constraints && font_size) {
+        const float u = font_size();
+        const float w = u * 35.0f;
+        set_size_constraints({w, 0.0f}, {w, u * 44.0f}, nullptr, nullptr);
+    }
     if (!begin_window("dt_ingame_mods", nullptr, flags)) {
         end_window();
         return;
@@ -121,11 +130,12 @@ void draw_menu() {
     const size_t end = (page + 1) * kRowsPerPage;
     for (size_t i = page * kRowsPerPage; i < end && i < count; ++i) {
         // Keep different mods with the same display name independently clickable.
-        char label[164];
+        char label[192];
         char* out = label;
-        copy_text(out, choices[i].name);
-        copy_text(out, "###");
-        copy_text(out, choices[i].id);
+        char* const limit = label + sizeof(label);
+        copy_text(out, limit, choices[i].name);
+        copy_text(out, limit, "###");
+        copy_text(out, limit, choices[i].id);
         *out = '\0';
         bool enabled = draft[i] != 0;
         if (checkbox(label, &enabled)) {
@@ -151,6 +161,9 @@ void draw_menu() {
             break;
         case DT_MOD_ERR_CONFLICT:
             status = "Two checked mods conflict. Uncheck one and try again.";
+            break;
+        case DT_MOD_ERR_MISSING_REQUIREMENT:
+            status = "A checked mod requires another mod. Enable its dependency and try again.";
             break;
         case DT_MOD_ERR_STALE_CONFIGURATION:
             status = "The desktop selection changed. Restart Dirt Town.";
@@ -225,6 +238,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     header = resolve<decltype(header)>(api, tbl->header);
     close_icon = resolve<decltype(close_icon)>(api, tbl->close_icon);
     checkbox = resolve<decltype(checkbox)>(api, tbl->checkbox);
+    set_size_constraints = resolve<decltype(set_size_constraints)>(api, tbl->set_size_constraints);
 
     constexpr void (*hooks[])() = {render_hook<0>, render_hook<1>, render_hook<2>, render_hook<3>};
     for (size_t i = 0; i < 4; ++i) {

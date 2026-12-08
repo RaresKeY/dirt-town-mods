@@ -1,0 +1,1714 @@
+/* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
+ *
+ * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
+ * Targets Steam App 5275590 Builds 27184849 and 27140130.
+ *
+ * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
+ * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
+ */
+
+#include "dt_engine_sounds_api.h"
+#include "dt_mod_api.h"
+#include "dt_vehicle_framework_api.h"
+#include "vf_world.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+extern "C" {
+
+int _fltused = 0;
+
+void* memcpy(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+
+void* memset(void* dst, int ch, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    for (size_t i = 0; i < n; ++i) d[i] = b;
+    return dst;
+}
+
+void* memmove(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    if (d < s) {
+        for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+
+__declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+
+} // extern "C"
+
+namespace {
+
+#ifdef _WIN32
+#define WIN_ABI
+#else
+#define WIN_ABI __attribute__((ms_abi))
+#endif
+
+constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+constexpr char kLogTag[] = "vehicle-framework";
+
+struct VehicleFrameworkBuildTable {
+    uint32_t query_terrain;
+    uint32_t query_water;
+    uint32_t settings_dir;
+    uint32_t update_camera_site;
+    uint32_t update_camera_target;
+    uint32_t imgui_render_sites[4];
+    uint32_t imgui_render_target;
+    uint32_t serialize_save_site;
+    uint32_t serialize_save_target;
+    uint32_t clear_hold_sites[4];
+    uint32_t clear_hold_target;
+    uint32_t forward_station_site;      /* Optional: 0 if omitted on build */
+    uint32_t forward_station_target;
+    uint32_t net_recv_sites[3];         /* Optional: 0 if omitted on build */
+    uint32_t net_recv_target;
+    uint32_t chain_gather_site;
+    uint32_t chain_gather_target;
+    uint32_t chain_endpoint_offset_target;
+    uint32_t chain_endpoint_offset_count;
+    uint32_t chain_endpoint_offset_sites[4];
+    uint32_t chain_validate_target;
+    uint32_t chain_validate_sites[10];
+    uint32_t phys_add_body;
+    uint32_t phys_destroy_body;
+    uint32_t phys_set_body_xform;
+    uint32_t phys_get_chain_solver;
+    uint32_t phys_add_compound_child;
+    uint32_t jph_shape_settings_create;
+    uint32_t jph_shape_settings_sub_dtor;
+    uint32_t jph_bcs_dtor;
+    uint32_t jph_static_compound_vtable_ptr;
+    uint32_t jph_compound_base_vtable_ptr;
+    uint32_t jph_free_fn_ptr;
+    uint32_t exe_aligned_alloc;
+    uint32_t exe_aligned_free;
+    uint32_t sdl_thunk_delta;
+    uint32_t sdl_slot_delta;
+    uint32_t ui_draw_label;
+    uint32_t ui_paper_button;
+    uint32_t ui_same_line;
+    uint32_t ui_cursor;
+    uint32_t ui_set_cursor;
+    uint32_t ui_available;
+    uint32_t ui_font_size;
+    uint32_t ui_modal_setup;
+    uint32_t ui_begin_window;
+    uint32_t ui_end_window;
+    uint32_t ui_begin_card;
+    uint32_t ui_end_card;
+    uint32_t ui_header;
+    uint32_t ui_set_size_constraints;
+    uint32_t ui_get_io;
+    uint32_t ui_set_next_window_pos;
+    uint32_t menu_open_flag;
+    uint32_t world_compute_site_sig;    /* Optional: 0 if omitted on build */
+    uint32_t off_world_site_dir;        /* Optional: 0 if omitted on build */
+    uint32_t async_key_state_iat;
+    uint32_t off_world_physics;
+    uint32_t off_world_chains;
+    uint32_t off_world_local_slot;
+    uint32_t off_world_credits;
+    uint32_t off_world_walker_pool;
+    uint32_t off_world_first_walker;
+    uint32_t off_world_machines;
+    uint32_t off_world_active_machine;
+    uint32_t off_world_control_mode;
+    uint32_t off_world_slot_table;
+    uint32_t walker_stride;
+    uint32_t off_avatar_riding;
+    uint32_t off_net_peers_begin;
+    uint32_t off_net_peers_end;
+    uint32_t chain_solver_entry_stride;
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27184849 = {
+    0xC966A0u, 0xC97550u, 0x647610u,
+    0x7C9336u, 0x7A1160u,
+    {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
+    0x35A0DEu, 0x356CE0u,
+    {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au}, 0x1219010u,
+    0x7D2C71u, 0x12F1760u,
+    {0xB9CF6Eu, 0xB9D523u, 0xB9D591u}, 0xB91780u,
+    0xDC516Cu, 0xDB4C30u,
+    0xD89E10u, 4u, {0xDA066Eu, 0xDA07EFu, 0xDA08DDu, 0xDA1A7Du},
+    0xD987B0u, {0xD9942Cu, 0xD995D2u, 0xD995E9u, 0xD9C15Cu, 0xDB72A7u, 0xDB72BEu, 0xDB8B3Cu, 0xDBF5E3u, 0xDBF671u, 0xDC3968u},
+    0x2FAB00u, 0x2FC3C0u, 0x2FCF70u, 0x302580u, 0x308BC0u,
+    0x1708560u, 0x195DC90u, 0x1933B90u,
+    0x1D5DA60u, 0x1D5D990u, 0x1D5CF60u,
+    0x1B43CD0u, 0x1B43BF0u,
+    0x73200u, 0x780E0u,
+    0x12DDBA0u, 0x1308B90u, 0x17E1D00u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x17DC9F0u,
+    0x12D8120u, 0x1803750u, 0x1810070u, 0x1306BF0u, 0x1307AC0u, 0x12DDD50u, 0x17DC800u,
+    0x17D8D20u, 0x17DC790u, 0x1B6AFF0u, 0x1063CC0u, 0x5B60u,
+    0x27B86E8u,
+    0x48C0u, 0x10E70u, 0x153B4u, 0x113A8u,
+    0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B8u, 0x6F80u, 0xF40u,
+    0x1440u, 0x1448u, 0xBE0u,
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27140130 = {
+    0xC4E680u, 0xC4F530u, 0x617550u,
+    0x797EE4u, 0x7726A0u,
+    {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
+    0x33C75Eu, 0x339360u,
+    {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu}, 0x11B0010u,
+    0x0u, 0x0u,
+    {0x0u, 0x0u, 0x0u}, 0x0u,
+    0xD7319Cu, 0xD727D0u,
+    0xD3EE50u, 3u, {0xD578BFu, 0xD579ADu, 0xD5A01Du, 0u},
+    0xD4E870u, {0xD4F48Cu, 0xD4F632u, 0xD4F649u, 0xD528CCu, 0xD584E8u, 0xD5C7A4u, 0xD5C7BBu, 0xD5E1F1u, 0xD61713u, 0xD617A1u},
+    0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u,
+    0x1695220u, 0x18E9350u, 0x18BF250u,
+    0x1CDC5C0u, 0x1CDC4F0u, 0x1CDBAC0u,
+    0x1ACC650u, 0x1ACC570u,
+    0x0u, 0x0u,
+    0x126B6E0u, 0x1296150u, 0x176E9C0u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x17696B0u,
+    0x1266500u, 0x1790410u, 0x179CD30u, 0x12941B0u, 0x1295080u, 0x126B890u, 0x17694C0u,
+    0x17659E0u, 0x1769450u, 0x1AF2E90u, 0x0u, 0x0u,
+    0x272D698u,
+    0x4890u, 0x10CD0u, 0x15134u, 0x11168u,
+    0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15138u, 0x6F60u, 0xF20u,
+    0x1418u, 0x1420u, 0xBC0u,
+};
+
+struct DtCamera {
+    double pos_x, pos_y, pos_z, pad_18;
+    float yaw, pitch, fov_y_deg, roll, near_plane, far_plane;
+};
+
+struct StockPath { const char* data; size_t length; };
+struct StdVecU8 { const uint8_t* begin; const uint8_t* end; const uint8_t* cap; };
+struct UiVec2 { float x; float y; };
+
+template <typename T>
+struct DtRawVec { T* begin; T* end; T* cap; };
+
+struct alignas(32) DtPickCandidate {
+    uint32_t jolt_body_id;
+    uint32_t pad04[3];
+    uint8_t pad10[16];
+    double world_pos[4];
+    int32_t obj_idx;
+    uint8_t kind;
+    uint8_t pad45[3];
+    int32_t rec_or_prop_idx;
+    uint32_t pad4c;
+    char* name_ptr;
+    size_t name_len;
+    char name_buf[16];
+    float extra;
+    uint32_t pad74[3];
+};
+static_assert(sizeof(DtPickCandidate) == 0x80);
+
+struct alignas(16) DtShapeResult {
+    void* shape;
+    uint8_t pad08[24];
+    uint8_t state;
+    uint8_t pad21[15];
+};
+
+using UpdateCameraFn = void (WIN_ABI *)(void*, void*, DtCamera*, void*, float, void*, uint8_t);
+using ImGuiRenderFn = void (WIN_ABI *)();
+using DestroyGpuDevFn = void (WIN_ABI *)(void*);
+using SerializeSaveFn = void* (WIN_ABI *)(const uint8_t*, void*);
+using ClearHoldFn = void (WIN_ABI *)(void*, int32_t);
+using ForwardStationFn = int32_t (WIN_ABI *)(void*, void*, void*, uint8_t);
+using NetRecvDispatchFn = void (WIN_ABI *)(uint8_t*, uint8_t*, uint8_t*, const StdVecU8*);
+using ConnSendFn = void (WIN_ABI *)(void*, uint8_t, const uint8_t*, size_t);
+using TerrainQueryFn = float (WIN_ABI *)(const void*, float, float, float);
+using SettingsDirFn = const StockPath* (WIN_ABI *)();
+using ChainGatherFn = DtRawVec<DtPickCandidate>* (WIN_ABI *)(DtRawVec<DtPickCandidate>*, void*);
+using ChainEndpointOffsetFn = uint8_t (WIN_ABI *)(void*, const DtPickCandidate*, uint32_t, double[4]);
+using ChainValidateTargetFn = uint8_t (WIN_ABI *)(void*, const uint8_t*, DtPickCandidate*, float[4]);
+using PhysAddBodyFn = uint32_t (WIN_ABI *)(void*, const void*, uint32_t);
+using PhysDestroyBodyFn = void (WIN_ABI *)(void*, uint32_t);
+using PhysSetBodyXformFn = void (WIN_ABI *)(void*, uint32_t, const double[4], const float[4]);
+using PhysGetChainSolverFn = const void* (WIN_ABI *)(void*);
+using PhysAddCompoundChildFn = void (WIN_ABI *)(void*, const dt_vf::DtJoltChildShapeDesc*);
+using JphShapeCreateFn = void (WIN_ABI *)(DtShapeResult*, void*);
+using JphSubDtorFn = void (WIN_ABI *)(void*);
+using JphBcsDtorFn = void (WIN_ABI *)(void*);
+using JphFreeFn = void (WIN_ABI *)(void*);
+using ExeAlignedAllocFn = void* (WIN_ABI *)(size_t, size_t);
+using ExeAlignedFreeFn = void (WIN_ABI *)(void*, size_t, size_t);
+using SdlLoadFileFn = void* (WIN_ABI *)(const char*, size_t*);
+using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
+using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
+using SdlFreeFn = void (WIN_ABI *)(void*);
+using UiDrawLabelFn = void (WIN_ABI *)(int, UiVec2, const char*, float, int);
+using UiPaperButtonFn = bool (WIN_ABI *)(const char*, uint32_t, uint8_t, float, const char*);
+using UiSameLineFn = void (WIN_ABI *)(float, float);
+using UiCursorFn = UiVec2 (WIN_ABI *)();
+using UiSetCursorFn = void (WIN_ABI *)(const UiVec2&);
+using UiAvailableFn = UiVec2 (WIN_ABI *)();
+using UiFontSizeFn = float (WIN_ABI *)();
+using UiModalSetupFn = uint32_t (WIN_ABI *)();
+using UiBeginWindowFn = bool (WIN_ABI *)(const char*, bool*, uint32_t);
+using UiEndWindowFn = void (WIN_ABI *)();
+using UiBeginCardFn = void (WIN_ABI *)(void*, uint32_t, float, uint8_t, uint8_t);
+using UiEndCardFn = void (WIN_ABI *)(void*);
+using UiHeaderFn = void (WIN_ABI *)(const char*, float, const char*, uint32_t, float, uint32_t);
+using UiSetSizeConstraintsFn = void (WIN_ABI *)(const UiVec2&, const UiVec2&, void*, void*);
+using UiGetIoFn = const uint8_t* (WIN_ABI *)();
+using UiSetNextWindowPosFn = void (WIN_ABI *)(const UiVec2&, int32_t, const UiVec2&);
+using WorldComputeSiteSigFn = uint64_t (WIN_ABI *)(void*);
+using SdlGetKbdStateFn = const bool* (WIN_ABI *)(int*);
+
+const DtHostApi* g_api = nullptr;
+const VehicleFrameworkBuildTable* g_build = &kBuild27184849;
+
+void* g_orig_update_camera = nullptr;
+void* g_orig_imgui_render[4]{};
+void* g_orig_destroy_gpu = nullptr;
+void* g_orig_get_kbd_state = nullptr;
+void* g_orig_serialize_save = nullptr;
+void* g_orig_clear_hold[4]{};
+void* g_orig_forward_station = nullptr;
+void* g_orig_net_recv[3]{};
+void* g_orig_chain_gather = nullptr;
+void* g_orig_chain_endpoint_offset[4]{};
+void* g_orig_chain_validate[10]{};
+
+TerrainQueryFn g_query_terrain = nullptr;
+TerrainQueryFn g_query_water = nullptr;
+SettingsDirFn g_settings_dir = nullptr;
+WorldComputeSiteSigFn g_world_compute_site_sig = nullptr;
+PhysAddBodyFn g_phys_add_body = nullptr;
+PhysDestroyBodyFn g_phys_destroy_body = nullptr;
+PhysSetBodyXformFn g_phys_set_body_xform = nullptr;
+PhysGetChainSolverFn g_phys_get_chain_solver = nullptr;
+PhysAddCompoundChildFn g_phys_add_compound_child = nullptr;
+JphShapeCreateFn g_jph_shape_create = nullptr;
+JphSubDtorFn g_jph_shape_sub_dtor = nullptr;
+JphBcsDtorFn g_jph_bcs_dtor = nullptr;
+uint64_t g_jph_static_compound_vtable = 0u;
+uint64_t g_jph_compound_base_vtable = 0u;
+JphFreeFn const* g_jph_free_slot = nullptr;
+ExeAlignedAllocFn g_exe_aligned_alloc = nullptr;
+ExeAlignedFreeFn g_exe_aligned_free = nullptr;
+SdlLoadFileFn* g_sdl_load_file_slot = nullptr;
+SdlSaveFileFn* g_sdl_save_file_slot = nullptr;
+SdlRenamePathFn* g_sdl_rename_path_slot = nullptr;
+SdlFreeFn* g_sdl_free_slot = nullptr;
+UiDrawLabelFn g_ui_draw_label = nullptr;
+UiPaperButtonFn g_ui_paper_button = nullptr;
+UiSameLineFn g_ui_same_line = nullptr;
+UiCursorFn g_ui_cursor = nullptr;
+UiSetCursorFn g_ui_set_cursor = nullptr;
+UiAvailableFn g_ui_available = nullptr;
+UiFontSizeFn g_ui_font_size = nullptr;
+UiBeginWindowFn g_ui_begin_window = nullptr;
+UiEndWindowFn g_ui_end_window = nullptr;
+UiBeginCardFn g_ui_begin_card = nullptr;
+UiEndCardFn g_ui_end_card = nullptr;
+UiHeaderFn g_ui_header = nullptr;
+UiSetSizeConstraintsFn g_ui_set_size_constraints = nullptr;
+UiGetIoFn g_ui_get_io = nullptr;
+UiSetNextWindowPosFn g_ui_set_next_window_pos = nullptr;
+const uint8_t* g_menu_open_flag = nullptr;
+
+// Large runtime state kept in .bss (Win64 stack frames must stay < 4 KiB)
+dt_vf::VehicleFrameworkWorld g_vf{};
+dt_vf::VfSaveSnapshot g_save_snap{};
+uint8_t g_save_io_buf[dt_vf::kVfSaveIoBufCap]{};
+static_assert(sizeof(g_save_io_buf) >= dt_vf::kMaxVfSaveBytes, "g_save_io_buf must hold worst-case VFSV!");
+dt_vf::DtJoltChildShapeDesc g_shape_scratch[dt_vf::kMaxCollidersPerVehicle]{};
+bool g_masked_kbd[512]{};
+char g_path_tmp0[512]{};
+char g_path_tmp1[512]{};
+char g_path_tmp2[512]{};
+char g_ui_tmp[256]{};
+
+void* g_active_world = nullptr;
+uint8_t* g_active_net = nullptr;
+bool g_forward_station_open_frame = false;
+bool g_fs_drawer_open = true;
+bool g_mp_sync_requested = false;
+bool g_local_driving_vf_builtin = false;
+bool g_key_e_was_down = false;
+bool g_key_q_was_down = false;
+bool g_key_c_was_down = false;
+bool g_key_o_was_down = false;
+bool g_cab_door_open_target = false;
+uint32_t g_active_camera_idx = 0u;
+uint32_t g_selected_bp_ui = 1u; // Default Skidsteer / Buggy
+uint32_t g_selected_swatch_ui = 4u;
+uint32_t g_selected_paint_area_ui = 0u;
+dt_vf::Vec3d g_last_cam_pos{};
+float g_last_cam_yaw = 0.0f;
+uint32_t g_active_site_hash = 0u;
+uint32_t g_pending_save_hash = 0u; // Published atomically by async SerializeSave thread, drained on main thread!
+
+bool cstr_append(char* dst, size_t cap, const char* src) {
+    size_t pos = 0;
+    while (pos < cap && dst[pos]) ++pos;
+    for (size_t i = 0; src && src[i]; ++i) {
+        if (pos + 1 >= cap) {
+            if (cap) dst[cap - 1] = '\0';
+            return false;
+        }
+        dst[pos++] = src[i];
+    }
+    if (cap) dst[pos] = '\0';
+    return true;
+}
+
+void append_u32(char* dst, size_t cap, uint32_t v) {
+    char tmp[16];
+    size_t n = 0;
+    if (v == 0u) tmp[n++] = '0';
+    else while (v && n < sizeof(tmp)) { tmp[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+    char rev[16];
+    for (size_t i = 0; i < n; ++i) rev[i] = tmp[n - 1u - i];
+    rev[n] = '\0';
+    cstr_append(dst, cap, rev);
+}
+
+void append_hex32(char* dst, size_t cap, uint32_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char buf[9];
+    for (int i = 7; i >= 0; --i) {
+        buf[i] = kHex[v & 0xFu];
+        v >>= 4;
+    }
+    buf[8] = '\0';
+    cstr_append(dst, cap, buf);
+}
+
+float live_terrain_cb(double x, double z, float ref_y, void* ctx) {
+    if (!ctx || !g_query_terrain) return 0.0f;
+    return g_query_terrain(ctx, static_cast<float>(x), static_cast<float>(z), ref_y);
+}
+
+float live_water_cb(double x, double z, float ref_y, void* ctx) {
+    if (!ctx || !g_query_water) return -1000.0f;
+    return g_query_water(ctx, static_cast<float>(x), static_cast<float>(z), ref_y);
+}
+
+// Send out-of-band 0xF3..0xF7 packets directly over Peer::conn->vtable[0x10/8] (never BroadcastAll!)
+// target_slot >= 0 => unicast to that peer; target_slot < 0 => broadcast to all peers != exclude_slot.
+// reliable == true => lane 0 (reliable ordered); reliable == false => lane 1 (unreliable 30 Hz state sync).
+void send_vf_net_packet(int32_t target_slot, int32_t exclude_slot, bool reliable,
+                        const uint8_t* data, size_t len, void*) {
+    if (!g_active_net || !data || len == 0u) return;
+    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_begin);
+    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_end);
+    if (!beg || end <= beg) return;
+    const uint8_t lane = reliable ? 0u : 1u;
+    for (auto* const* it = beg; it != end; ++it) {
+        uint8_t* peer = *it;
+        if (!peer) continue;
+        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (slot < 0) continue;
+        if (target_slot >= 0) {
+            if (slot != target_slot) continue;
+        } else {
+            if (slot == exclude_slot) continue;
+        }
+        void* conn = *reinterpret_cast<void**>(peer);
+        if (!conn) continue;
+        auto* const* vtable = *reinterpret_cast<void* const* const*>(conn);
+        if (!vtable) continue;
+        auto send_fn = reinterpret_cast<ConnSendFn>(vtable[0x10u / 8u]);
+        if (send_fn) send_fn(conn, lane, data, len);
+    }
+}
+
+// Unified FNV1a-32 site identity hash shared identically by World* load AND SerializeSave!
+uint32_t hash_site_identity(const char* name_ptr, size_t name_len, uint64_t site_uid) {
+    uint32_t h = 2166136261u;
+    if (name_ptr && name_len > 0u && name_len < 256u) {
+        for (size_t i = 0; i < name_len; ++i) {
+            h ^= static_cast<uint8_t>(name_ptr[i]);
+            h *= 16777619u;
+        }
+    }
+    for (int b = 0; b < 8; ++b) {
+        h ^= static_cast<uint8_t>((site_uid >> (b * 8)) & 0xFFu);
+        h *= 16777619u;
+    }
+    return (h != 0u) ? h : 0x44545646u;
+}
+
+// Derive exact per-site hash directly from World* on world load (World+0x5B60 + World::computeSiteSignature).
+uint32_t compute_world_site_hash(void* world) {
+    if (!world) return 0u;
+    if (g_build->off_world_site_dir == 0u) return 0x44545646u;
+    const auto* w = static_cast<const uint8_t*>(world);
+    const char* name_ptr = *reinterpret_cast<const char* const*>(w + g_build->off_world_site_dir);
+    const size_t name_len = *reinterpret_cast<const size_t*>(w + g_build->off_world_site_dir + 8u);
+    const uint64_t site_uid = g_world_compute_site_sig ? g_world_compute_site_sig(world) : 0ull;
+    return hash_site_identity(name_ptr, name_len, site_uid);
+}
+
+// Derive per-site hash from Dirt Town's SaveData (+0x00 MinGW std::string site dir, +0x20 uint64 site signature)
+uint32_t extract_save_site_hash(const uint8_t* save_data) {
+    if (!save_data) return 0u;
+    const char* name_ptr = *reinterpret_cast<const char* const*>(save_data + 0x00u);
+    const size_t name_len = *reinterpret_cast<const size_t*>(save_data + 0x08u);
+    const uint64_t site_uid = *reinterpret_cast<const uint64_t*>(save_data + 0x20u);
+    return hash_site_identity(name_ptr, name_len, site_uid);
+}
+
+bool build_sidecar_paths(uint32_t site_hash, char* out_main, char* out_tmp, char* out_bak, size_t cap) {
+    if (!g_settings_dir) return false;
+    const StockPath* sp = g_settings_dir();
+    if (!sp || !sp->data || sp->length == 0u) return false;
+    size_t n = sp->length < (cap - 48u) ? sp->length : (cap - 48u);
+    for (size_t i = 0; i < n; ++i) out_main[i] = sp->data[i];
+    out_main[n] = '\0';
+    cstr_append(out_main, cap, "/dt_vf_");
+    append_hex32(out_main, cap, site_hash);
+    out_tmp[0] = '\0';
+    out_bak[0] = '\0';
+    cstr_append(out_tmp, cap, out_main);
+    cstr_append(out_bak, cap, out_main);
+    cstr_append(out_main, cap, ".vfsave");
+    cstr_append(out_tmp, cap, ".vfsave.tmp");
+    cstr_append(out_bak, cap, ".vfsave.bak");
+    return true;
+}
+
+bool save_sidecar_to_disk(uint32_t site_hash) {
+    if (site_hash == 0u) return false;
+    if (!g_sdl_save_file_slot || !*g_sdl_save_file_slot || !g_sdl_rename_path_slot || !*g_sdl_rename_path_slot)
+        return false;
+    if (!build_sidecar_paths(site_hash, g_path_tmp0, g_path_tmp1, g_path_tmp2, sizeof(g_path_tmp0)))
+        return false;
+
+    g_vf.export_save_snapshot(site_hash, g_save_snap);
+    const size_t bytes = dt_vf::serialize_vf_save(g_save_snap, g_save_io_buf, sizeof(g_save_io_buf));
+    if (bytes == 0u) return false;
+    if (!(*g_sdl_save_file_slot)(g_path_tmp1, g_save_io_buf, bytes)) return false;
+    // Rotate previous save to .bak before atomic rename over .vfsave
+    (*g_sdl_rename_path_slot)(g_path_tmp0, g_path_tmp2);
+    const bool ok = (*g_sdl_rename_path_slot)(g_path_tmp1, g_path_tmp0);
+    if (ok && g_api && g_api->log) {
+        g_api->log(DT_LOG_INFO, kLogTag, "Saved vanilla-isolated vehicle sidecar snapshot");
+    }
+    return ok;
+}
+
+bool load_sidecar_from_disk(uint32_t site_hash) {
+    if (site_hash == 0u) return false;
+    if (!g_sdl_load_file_slot || !*g_sdl_load_file_slot || !g_sdl_free_slot || !*g_sdl_free_slot)
+        return false;
+    if (!build_sidecar_paths(site_hash, g_path_tmp0, g_path_tmp1, g_path_tmp2, sizeof(g_path_tmp0)))
+        return false;
+
+    auto try_file = [&](const char* path) -> bool {
+        size_t len = 0u;
+        auto* raw = static_cast<uint8_t*>((*g_sdl_load_file_slot)(path, &len));
+        if (!raw) return false;
+        const bool ok = dt_vf::deserialize_vf_save(raw, len, site_hash, g_save_snap);
+        (*g_sdl_free_slot)(raw);
+        if (ok) {
+            g_vf.import_save_snapshot(g_save_snap, live_terrain_cb, g_active_world);
+        }
+        return ok;
+    };
+    return try_file(g_path_tmp0) || try_file(g_path_tmp2);
+}
+
+// ============================================================================
+// Jolt StaticCompoundShape Construction & Live Transform Sync (ObjectLayer 2 & 8)
+// ============================================================================
+void jph_release_shape(void* shape) {
+    if (!shape) return;
+    auto* rc = reinterpret_cast<volatile int32_t*>(static_cast<uint8_t*>(shape) + 8);
+    if (__atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == 0) {
+        auto** vtbl = *reinterpret_cast<void***>(shape);
+        reinterpret_cast<void(WIN_ABI*)(void*)>(vtbl[1])(shape);
+    }
+}
+
+void destroy_jolt_bodies_cb(uint32_t solid_id, uint32_t walk_id, void* jolt_world_ptr, void*) {
+    if (!jolt_world_ptr || jolt_world_ptr != g_active_world || !g_phys_destroy_body) return;
+    void* physics = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(jolt_world_ptr) + g_build->off_world_physics);
+    if (!physics) return;
+    if (solid_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, solid_id);
+    if (walk_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, walk_id);
+}
+
+void* create_jolt_compound_shape(const dt_vf::DtJoltChildShapeDesc* descs, uint32_t count) {
+    if (!descs || count == 0u || !g_phys_add_compound_child || !g_jph_shape_create || !g_jph_static_compound_vtable)
+        return nullptr;
+
+    struct alignas(16) CompoundBuf { uint8_t data[0x60]; } css{};
+    *reinterpret_cast<uint64_t*>(css.data + 0x00) = g_jph_static_compound_vtable;
+    for (uint32_t i = 0; i < count; ++i) {
+        g_phys_add_compound_child(css.data, &descs[i]);
+    }
+    DtShapeResult res{};
+    g_jph_shape_create(&res, css.data);
+    void* out_shape = nullptr;
+    if (res.state != 2u && res.shape) {
+        out_shape = res.shape;
+    } else if (res.state == 2u && g_jph_shape_sub_dtor) {
+        // Release Jolt error string cleanly on failed shape creation
+        g_jph_shape_sub_dtor(&res);
+    }
+
+    const uint64_t sub_cnt = *reinterpret_cast<const uint64_t*>(css.data + 0x40);
+    auto* sub_arr = *reinterpret_cast<uint8_t* const*>(css.data + 0x50);
+    if (sub_arr) {
+        for (uint64_t i = 0; i < sub_cnt; ++i) {
+            uint8_t* ss = sub_arr + i * 0x40u;
+            void* s_settings = *reinterpret_cast<void**>(ss + 0x00);
+            void* s_shape = *reinterpret_cast<void**>(ss + 0x08);
+            if (s_shape) jph_release_shape(s_shape);
+            if (s_settings) {
+                auto* rc = reinterpret_cast<volatile int32_t*>(static_cast<uint8_t*>(s_settings) + 8);
+                if (__atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == 0) {
+                    auto** vtbl = *reinterpret_cast<void***>(s_settings);
+                    reinterpret_cast<void(WIN_ABI*)(void*)>(vtbl[3])(s_settings);
+                }
+            }
+        }
+        if (g_jph_free_slot && *g_jph_free_slot) (*g_jph_free_slot)(sub_arr);
+    }
+    if (g_jph_compound_base_vtable && g_jph_shape_sub_dtor) {
+        *reinterpret_cast<uint64_t*>(css.data + 0x00) = g_jph_compound_base_vtable;
+        g_jph_shape_sub_dtor(css.data + 0x18);
+    }
+    return out_shape;
+}
+
+uint32_t spawn_jolt_kinematic_body(void* physics, void* shape, const dt_vf::Vec3d& pos,
+                                   const dt_vf::Quat& rot, uint16_t object_layer, float mass_kg) {
+    if (!physics || !shape || !g_phys_add_body) return 0xFFFFFFFFu;
+    struct alignas(16) BcsBuf { uint8_t data[0x110]; } bcs{};
+    reinterpret_cast<double*>(bcs.data + 0x00)[0] = pos.x;
+    reinterpret_cast<double*>(bcs.data + 0x00)[1] = pos.y;
+    reinterpret_cast<double*>(bcs.data + 0x00)[2] = pos.z;
+    reinterpret_cast<float*>(bcs.data + 0x20)[0] = rot.x;
+    reinterpret_cast<float*>(bcs.data + 0x20)[1] = rot.y;
+    reinterpret_cast<float*>(bcs.data + 0x20)[2] = rot.z;
+    reinterpret_cast<float*>(bcs.data + 0x20)[3] = rot.w;
+    *reinterpret_cast<uint16_t*>(bcs.data + 0x58) = object_layer; // 2=Solid+ChainRaycast, 8=WalkableDeck
+    *reinterpret_cast<uint32_t*>(bcs.data + 0x68) = 0xFFFFFFFFu;
+    *reinterpret_cast<uint32_t*>(bcs.data + 0x6C) = 0xFFFFFFFFu;
+    *reinterpret_cast<uint64_t*>(bcs.data + 0x70) = 0x0000010000003F01ull; // Kinematic
+    reinterpret_cast<float*>(bcs.data + 0x7C)[0] = 0.65f;
+    reinterpret_cast<float*>(bcs.data + 0x7C)[1] = 0.05f;
+    reinterpret_cast<float*>(bcs.data + 0x7C)[2] = 0.05f;
+    reinterpret_cast<float*>(bcs.data + 0x7C)[3] = 0.05f;
+    reinterpret_cast<float*>(bcs.data + 0x8C)[0] = 500.0f;
+    reinterpret_cast<float*>(bcs.data + 0x8C)[1] = 47.12389f;
+    *reinterpret_cast<uint64_t*>(bcs.data + 0x98) = 0x0000000800000028ull;
+    bcs.data[0xA0] = 1u;
+    *reinterpret_cast<float*>(bcs.data + 0xB0) = mass_kg;
+    *reinterpret_cast<void**>(bcs.data + 0x108) = shape;
+    __atomic_add_fetch(reinterpret_cast<volatile int32_t*>(static_cast<uint8_t*>(shape) + 8), 1, __ATOMIC_RELAXED);
+
+    const uint32_t bid = g_phys_add_body(physics, bcs.data, 0u);
+    if (g_jph_bcs_dtor) g_jph_bcs_dtor(bcs.data);
+    return bid;
+}
+
+void sync_all_jolt_bodies(void* world) {
+    void* physics = world ? *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(world) + g_build->off_world_physics) : nullptr;
+    for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
+        auto& v = g_vf.vehicles[i];
+        if (!v.active || !physics || v.blueprint_idx >= g_vf.blueprint_count) {
+            if (physics && v.jolt_world_ptr == world && g_phys_destroy_body) {
+                if (v.jolt_solid_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_solid_body_id);
+                if (v.jolt_walk_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_walk_body_id);
+            }
+            v.jolt_solid_body_id = 0xFFFFFFFFu;
+            v.jolt_walk_body_id = 0xFFFFFFFFu;
+            v.jolt_world_ptr = nullptr;
+            continue;
+        }
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue; // External plugins like QH-400 manage their own Jolt bodies
+
+        double pos_d[4] = {v.pos.x, v.pos.y, v.pos.z, 0.0};
+        float quat_f[4] = {v.rot.x, v.rot.y, v.rot.z, v.rot.w};
+
+        if (v.jolt_solid_body_id == 0xFFFFFFFFu || v.jolt_world_ptr != world || v.jolt_shapes_dirty != 0u) {
+            // Destroy previous bodies in this world cleanly before rebuilding shapes (Quick-Attach swap / world switch)
+            if (v.jolt_world_ptr == world && g_phys_destroy_body) {
+                if (v.jolt_solid_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_solid_body_id);
+                if (v.jolt_walk_body_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, v.jolt_walk_body_id);
+            }
+            v.jolt_solid_body_id = 0xFFFFFFFFu;
+            v.jolt_walk_body_id = 0xFFFFFFFFu;
+            v.jolt_world_ptr = world;
+            v.jolt_shapes_dirty = 0u;
+
+            const uint32_t sn = bp.collision.export_jolt_solid_shapes(v.pose, g_shape_scratch, dt_vf::kMaxCollidersPerVehicle);
+            void* solid_shape = create_jolt_compound_shape(g_shape_scratch, sn);
+            if (solid_shape) {
+                v.jolt_solid_body_id = spawn_jolt_kinematic_body(physics, solid_shape, v.pos, v.rot, 2u, v.undercarriage.mass_kg);
+                jph_release_shape(solid_shape); // Release creator ref so Jolt owns shape lifetime cleanly!
+            }
+            const uint32_t wn = bp.collision.export_jolt_walkable_shapes(v.pose, g_shape_scratch, dt_vf::kMaxCollidersPerVehicle);
+            if (wn > 0u) {
+                void* walk_shape = create_jolt_compound_shape(g_shape_scratch, wn);
+                if (walk_shape) {
+                    v.jolt_walk_body_id = spawn_jolt_kinematic_body(physics, walk_shape, v.pos, v.rot, 8u, v.undercarriage.mass_kg);
+                    jph_release_shape(walk_shape);
+                }
+            }
+        } else if (g_phys_set_body_xform) {
+            g_phys_set_body_xform(physics, v.jolt_solid_body_id, pos_d, quat_f);
+            if (v.jolt_walk_body_id != 0xFFFFFFFFu) {
+                g_phys_set_body_xform(physics, v.jolt_walk_body_id, pos_d, quat_f);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Chain Hooks Integration (chainable alongside stock & qh400-helicopter!)
+// ============================================================================
+void set_cand_sso_name(DtPickCandidate& c, const char* s) {
+    size_t len = 0;
+    while (s && s[len] && len < 15) { c.name_buf[len] = s[len]; ++len; }
+    c.name_buf[len] = '\0';
+    c.name_ptr = c.name_buf;
+    c.name_len = len;
+}
+
+void copy_pick_cand(DtPickCandidate& dst, const DtPickCandidate& src) {
+    dst.jolt_body_id = src.jolt_body_id;
+    for (int i = 0; i < 4; ++i) dst.world_pos[i] = src.world_pos[i];
+    dst.obj_idx = src.obj_idx;
+    dst.kind = src.kind;
+    dst.rec_or_prop_idx = src.rec_or_prop_idx;
+    dst.extra = src.extra;
+    dst.name_len = src.name_len;
+    if (src.name_ptr == src.name_buf) {
+        size_t n = src.name_len < 15 ? src.name_len + 1 : 16;
+        for (size_t i = 0; i < n; ++i) dst.name_buf[i] = src.name_buf[i];
+        dst.name_ptr = dst.name_buf;
+    } else {
+        dst.name_ptr = src.name_ptr;
+        for (int i = 0; i < 16; ++i) dst.name_buf[i] = src.name_buf[i];
+    }
+}
+
+bool vec_push_cand(DtRawVec<DtPickCandidate>* vec, const DtPickCandidate& cand) {
+    if (!vec) return false;
+    if (vec->end < vec->cap) {
+        copy_pick_cand(*vec->end, cand);
+        ++vec->end;
+        return true;
+    }
+    if (!g_exe_aligned_alloc || !g_exe_aligned_free) return false;
+    const size_t old_n = static_cast<size_t>(vec->end - vec->begin);
+    const size_t old_cap = static_cast<size_t>(vec->cap - vec->begin);
+    const size_t new_cap = old_n > 0 ? old_n * 2u : 8u;
+    auto* nb = static_cast<DtPickCandidate*>(g_exe_aligned_alloc(new_cap * sizeof(DtPickCandidate), 32u));
+    if (!nb) return false;
+    for (size_t i = 0; i < old_n; ++i) copy_pick_cand(nb[i], vec->begin[i]);
+    copy_pick_cand(nb[old_n], cand);
+    if (vec->begin) g_exe_aligned_free(vec->begin, old_cap * sizeof(DtPickCandidate), 32u);
+    vec->begin = nb;
+    vec->end = nb + old_n + 1u;
+    vec->cap = nb + new_cap;
+    return true;
+}
+
+DtRawVec<DtPickCandidate>* WIN_ABI hook_chain_gather(DtRawVec<DtPickCandidate>* out_vec, void* world) {
+    auto orig = reinterpret_cast<ChainGatherFn>(g_orig_chain_gather);
+    DtRawVec<DtPickCandidate>* res = orig ? orig(out_vec, world) : out_vec;
+    if (!res) return res;
+
+    for (uint32_t s = 0; s < dt_vf::kMaxActiveVehicles; ++s) {
+        const auto& v = g_vf.vehicles[s];
+        if (!v.active || v.jolt_solid_body_id == 0xFFFFFFFFu || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue;
+        const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+        for (uint32_t h = 0; h < bp.hooks.hook_count; ++h) {
+            dt_vf::Vec3d wp{}; dt_vf::Vec3 wn{}, vl{};
+            dt_vf::compute_hook_world_pose(bp.hooks.hooks[h], v.pose, v.pos, basis, wp, wn, vl);
+            DtPickCandidate cand{};
+            cand.jolt_body_id = v.jolt_solid_body_id;
+            cand.world_pos[0] = wp.x; cand.world_pos[1] = wp.y; cand.world_pos[2] = wp.z;
+            cand.obj_idx = dt_vf::encode_vf_hook_marker(s, h);
+            cand.kind = 1u;
+            cand.rec_or_prop_idx = static_cast<int32_t>(h);
+            set_cand_sso_name(cand, bp.hooks.hooks[h].label);
+            vec_push_cand(res, cand);
+        }
+    }
+    return res;
+}
+
+template <size_t Site>
+uint8_t WIN_ABI hook_chain_endpoint_offset(void* world, const DtPickCandidate* cand, uint32_t mode, double out_pos[4]) {
+    uint32_t slot = 0u, hook_i = 0u;
+    if (cand && out_pos && dt_vf::decode_vf_hook_marker(cand->obj_idx, slot, hook_i) && slot < dt_vf::kMaxActiveVehicles) {
+        const auto& v = g_vf.vehicles[slot];
+        if (v.active && v.blueprint_idx < g_vf.blueprint_count) {
+            const auto& bp = g_vf.blueprints[v.blueprint_idx];
+            if (hook_i < bp.hooks.hook_count) {
+                static constexpr float kModeOff[4] = {0.045f, 0.075f, 0.110f, 0.150f};
+                const float off = (mode >= 1u && mode <= 4u) ? kModeOff[mode - 1u] : 0.060f;
+                dt_vf::Vec3d wp{}; dt_vf::Vec3 wn{}, vl{};
+                dt_vf::compute_hook_world_pose(bp.hooks.hooks[hook_i], v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), wp, wn, vl);
+                out_pos[0] = wp.x + wn.x * off;
+                out_pos[1] = wp.y + wn.y * off;
+                out_pos[2] = wp.z + wn.z * off;
+                out_pos[3] = 0.0;
+                return 1u;
+            }
+        }
+    }
+    auto orig = reinterpret_cast<ChainEndpointOffsetFn>(g_orig_chain_endpoint_offset[Site]);
+    return orig ? orig(world, cand, mode, out_pos) : 0u;
+}
+
+template <size_t Site>
+uint8_t WIN_ABI hook_chain_validate(void* world, const uint8_t* tgt, DtPickCandidate* out_cand, float out_local[4]) {
+    if (tgt && tgt[0] == 1u) {
+        const int32_t obj_idx = *reinterpret_cast<const int32_t*>(tgt + 0x04);
+        uint32_t slot = 0u, hook_i = 0u;
+        if (dt_vf::decode_vf_hook_marker(obj_idx, slot, hook_i) && slot < dt_vf::kMaxActiveVehicles) {
+            const auto& v = g_vf.vehicles[slot];
+            if (v.active && v.jolt_solid_body_id != 0xFFFFFFFFu && v.blueprint_idx < g_vf.blueprint_count) {
+                const auto& bp = g_vf.blueprints[v.blueprint_idx];
+                if (hook_i < bp.hooks.hook_count) {
+                    dt_vf::Vec3d wp{}; dt_vf::Vec3 wn{}, vl{};
+                    dt_vf::compute_hook_world_pose(bp.hooks.hooks[hook_i], v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), wp, wn, vl);
+                    if (out_cand) {
+                        out_cand->jolt_body_id = v.jolt_solid_body_id;
+                        out_cand->world_pos[0] = wp.x; out_cand->world_pos[1] = wp.y; out_cand->world_pos[2] = wp.z; out_cand->world_pos[3] = 0.0;
+                        out_cand->obj_idx = obj_idx;
+                        out_cand->kind = 3u; // RigidBody binding
+                        out_cand->rec_or_prop_idx = static_cast<int32_t>(hook_i);
+                        set_cand_sso_name(*out_cand, bp.hooks.hooks[hook_i].label);
+                        out_cand->extra = 0.0f;
+                    }
+                    if (out_local) {
+                        out_local[0] = vl.x; out_local[1] = vl.y; out_local[2] = vl.z; out_local[3] = 0.0f;
+                    }
+                    return 1u;
+                }
+            }
+        }
+    }
+    auto orig = reinterpret_cast<ChainValidateTargetFn>(g_orig_chain_validate[Site]);
+    return orig ? orig(world, tgt, out_cand, out_local) : 0u;
+}
+
+void apply_live_chain_solver_forces(void* world) {
+    // Reset per-frame peak tension & ring pull direction before scanning live solver chains
+    for (uint32_t vi = 0; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+        auto& v = g_vf.vehicles[vi];
+        if (!v.active) continue;
+        if (!v.chain.winch_attached) {
+            v.chain.last_tension_n = 0.0f;
+            v.chain.sling_pull_local = {0.0f, -1.0f, 0.0f};
+        }
+    }
+    if (!world || !g_phys_get_chain_solver) return;
+    void* physics = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(world) + g_build->off_world_physics);
+    if (!physics) return;
+    const auto* solver = static_cast<const uint8_t*>(g_phys_get_chain_solver(physics));
+    if (!solver) return;
+    const auto* chains = reinterpret_cast<const DtRawVec<const uint8_t>*>(
+        static_cast<const uint8_t*>(world) + g_build->off_world_chains);
+    if (!chains->begin || chains->end <= chains->begin) return;
+    const uint8_t* entries_begin = *reinterpret_cast<const uint8_t* const*>(solver + 0xA0);
+    const uint8_t* entries_end = *reinterpret_cast<const uint8_t* const*>(solver + 0xA8);
+    if (!entries_begin || entries_end <= entries_begin) return;
+    const size_t entry_stride = g_build->chain_solver_entry_stride;
+    const size_t num_entries = static_cast<size_t>(entries_end - entries_begin) / entry_stride;
+
+    for (const uint8_t* ln = chains->begin; ln + 0x3A0u <= chains->end; ln += 0x3A0u) {
+        const int32_t solver_id = *reinterpret_cast<const int32_t*>(ln + 0xCC);
+        if (solver_id < 0 || static_cast<size_t>(solver_id) >= num_entries) continue;
+        const uint8_t* se = entries_begin + static_cast<size_t>(solver_id) * entry_stride;
+        const float rest_len = *reinterpret_cast<const float*>(se + 0x04);
+        const auto* seg_begin = *reinterpret_cast<const double* const*>(se + 0x178);
+        const auto* seg_end = *reinterpret_cast<const double* const*>(se + 0x180);
+        double cur_len = 0.0;
+        if (seg_begin && seg_end > seg_begin) {
+            for (const double* p = seg_begin; p < seg_end; ++p) cur_len += *p;
+        }
+        const float stretch = static_cast<float>(cur_len - static_cast<double>(rest_len));
+        if (stretch <= 0.002f) continue;
+        const auto* nodes = reinterpret_cast<const DtRawVec<const uint8_t>*>(se + 0x100);
+        if (!nodes->begin || nodes->end <= nodes->begin + 0x40u) continue;
+        const size_t node_count = static_cast<size_t>(nodes->end - nodes->begin) / 0x40u;
+        if (node_count < 2u) continue;
+
+        for (int e = 0; e < 2; ++e) {
+            const uint8_t* end = ln + static_cast<size_t>(e) * 0x60u;
+            if (end[0x00] != 2u || end[0x08] != 3u) continue;
+            const uint32_t body_id = *reinterpret_cast<const uint32_t*>(end + 0x30);
+            for (uint32_t vi = 0; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+                auto& v = g_vf.vehicles[vi];
+                if (!v.active || v.jolt_solid_body_id != body_id || body_id == 0xFFFFFFFFu) continue;
+                const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+                const float* lp = reinterpret_cast<const float*>(end + 0x20);
+                const dt_vf::Vec3 r_w = basis.mul({lp[0], lp[1], lp[2]});
+                const dt_vf::Vec3d anchor_w = v.pos + r_w;
+                const size_t adj_idx = (e == 0) ? 1u : (node_count - 2u);
+                const double* adj_p = reinterpret_cast<const double*>(nodes->begin + adj_idx * 0x40u);
+                const dt_vf::Vec3 seg{
+                    static_cast<float>(adj_p[0] - anchor_w.x),
+                    static_cast<float>(adj_p[1] - anchor_w.y),
+                    static_cast<float>(adj_p[2] - anchor_w.z),
+                };
+                const float seg_len = dt_vf::length(seg);
+                if (seg_len < 1e-4f) continue;
+                const dt_vf::Vec3 dir = seg * (1.0f / seg_len);
+                const dt_vf::Vec3 pt_vel = v.vel + dt_vf::cross(v.ang_vel, r_w);
+                const float rel_v = dt_vf::dot(pt_vel, dir);
+                const float tension = dt_vf::clampf(stretch * 42000.0f - rel_v * 950.0f, 0.0f, 75000.0f);
+                const dt_vf::Vec3 f = dir * tension;
+                v.chain.ext_force_world += f;
+                v.chain.ext_torque_world += dt_vf::cross(r_w, f);
+                if (tension > v.chain.last_tension_n) {
+                    v.chain.last_tension_n = tension;
+                    v.chain.sling_pull_local = basis.mul_transpose(dir);
+                }
+            }
+        }
+    }
+}
+
+bool is_local_avatar_on_foot(void* world) {
+    if (!world || g_build->off_world_walker_pool == 0u) return true;
+    const auto* w = static_cast<const uint8_t*>(world);
+    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + g_build->off_world_local_slot);
+    void* avatar = nullptr;
+    if (local_slot >= 0 && local_slot < 16) {
+        const auto* slot_tbl = reinterpret_cast<const int32_t*>(w + g_build->off_world_slot_table);
+        const int32_t idx = slot_tbl[local_slot];
+        if (idx >= 0) {
+            const auto* pool_beg = *reinterpret_cast<const uint8_t* const*>(w + g_build->off_world_walker_pool);
+            const auto* pool_end = *reinterpret_cast<const uint8_t* const*>(w + g_build->off_world_walker_pool + 8u);
+            if (pool_beg && pool_end > pool_beg) {
+                const size_t stride = g_build->walker_stride;
+                const size_t cnt = static_cast<size_t>(pool_end - pool_beg) / stride;
+                if (static_cast<size_t>(idx) < cnt) {
+                    avatar = const_cast<uint8_t*>(pool_beg + static_cast<size_t>(idx) * stride);
+                }
+            }
+        }
+    }
+    if (!avatar) {
+        avatar = *reinterpret_cast<void* const*>(w + g_build->off_world_first_walker);
+    }
+    if (!avatar) return false;
+    // Mirror qh400-helicopter's is_world_player_on_foot(): require control_mode == 2
+    // and active machine == avatar in addition to avatar->riding < 0.
+    const int32_t mode = *reinterpret_cast<const int32_t*>(w + g_build->off_world_control_mode);
+    if (mode != 2) return false;
+    const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
+    if (active_idx < 0) return false;
+    auto* const m_begin = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines);
+    auto* const m_end = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines + 8u);
+    if (!m_begin || !m_end || m_end <= m_begin) return false;
+    const size_t m_count = static_cast<size_t>(m_end - m_begin);
+    if (static_cast<size_t>(active_idx) >= m_count || m_begin[active_idx] != avatar) return false;
+    const int32_t riding = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_riding);
+    return riding < 0;
+}
+
+// Mask driving keys from stock on-foot walker while seated in a built-in VF vehicle (chainable with qh400!).
+const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
+    auto orig = reinterpret_cast<SdlGetKbdStateFn>(g_orig_get_kbd_state);
+    int count = 0;
+    const bool* raw = orig ? orig(&count) : nullptr;
+    if (numkeys) *numkeys = count;
+    if (!raw || !g_local_driving_vf_builtin || count <= 0) return raw;
+    const int copy_n = (count > 512) ? 512 : count;
+    for (int i = 0; i < copy_n; ++i) g_masked_kbd[i] = raw[i];
+    static constexpr int kMaskedScancodes[] = {
+        4 /*A*/, 6 /*C*/, 7 /*D*/, 9 /*F*/, 10 /*G*/, 18 /*O*/, 20 /*Q*/, 21 /*R*/, 22 /*S*/, 23 /*T*/, 26 /*W*/,
+        44 /*Space*/, 79 /*Right*/, 80 /*Left*/, 81 /*Down*/, 82 /*Up*/,
+    };
+    for (int sc : kMaskedScancodes) {
+        if (sc < copy_n) g_masked_kbd[sc] = false;
+    }
+    return g_masked_kbd;
+}
+
+bool ui_or_menu_captures_keyboard() {
+    if (g_menu_open_flag && *g_menu_open_flag != 0u) return true;
+    if (g_ui_get_io) {
+        const uint8_t* io = g_ui_get_io();
+        if (io && io[0xCAu] != 0u) return true; // ImGuiIO::WantCaptureKeyboard
+    }
+    return false;
+}
+
+void poll_local_vehicle_controls(void* world, DtCamera* camera) {
+    if (!world) {
+        g_local_driving_vf_builtin = false;
+        return;
+    }
+    const int32_t pslot = g_vf.local_player_slot;
+
+    // Locate any built-in framework vehicle currently occupied by local player
+    int32_t driven_slot = -1;
+    for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        if (g_vf.blueprints[v.blueprint_idx].is_external_plugin) continue;
+        if (v.auth.find_player_seat(pslot) >= 0) {
+            driven_slot = static_cast<int32_t>(i);
+            break;
+        }
+    }
+
+    auto orig_kbd = reinterpret_cast<SdlGetKbdStateFn>(g_orig_get_kbd_state);
+    int kcount = 0;
+    const bool* kbd = orig_kbd ? orig_kbd(&kcount) : nullptr;
+    auto sc_down = [&](int sc) -> bool {
+        return (kbd != nullptr && sc >= 0 && sc < kcount) ? kbd[sc] : false;
+    };
+
+    const bool suppressed = ui_or_menu_captures_keyboard() || (kbd == nullptr);
+    if (suppressed) {
+        g_key_e_was_down = false;
+        g_key_q_was_down = false;
+        g_key_c_was_down = false;
+        g_key_o_was_down = false;
+        if (driven_slot >= 0) {
+            auto& v = g_vf.vehicles[driven_slot];
+            if (v.auth.driver_slot == pslot) v.controls = dt_vf::DriveControls{};
+        }
+        g_local_driving_vf_builtin = (driven_slot >= 0);
+        return;
+    }
+
+    const bool e_down = sc_down(8 /* SDL_SCANCODE_E */);
+    const bool e_pressed = e_down && !g_key_e_was_down;
+    g_key_e_was_down = e_down;
+
+    if (e_pressed) {
+        if (driven_slot >= 0) {
+            g_vf.exit_seat(g_vf.vehicles[driven_slot].instance_uid, pslot, true);
+            driven_slot = -1;
+            g_active_camera_idx = 0u;
+        } else if (is_local_avatar_on_foot(world)) {
+            // Board nearest built-in framework vehicle whose TriggerZone encloses camera/player position
+            for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
+                const auto& v = g_vf.vehicles[i];
+                if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+                const auto& bp = g_vf.blueprints[v.blueprint_idx];
+                if (bp.is_external_plugin) continue;
+                if (dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), g_last_cam_pos)) {
+                    if (g_vf.enter_seat_ex(v.instance_uid, pslot, -1, true) >= 0) {
+                        driven_slot = static_cast<int32_t>(i);
+                        g_active_camera_idx = 0u;
+                        g_cab_door_open_target = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool q_down = sc_down(20 /* SDL_SCANCODE_Q */);
+    const bool q_pressed = q_down && !g_key_q_was_down;
+    g_key_q_was_down = q_down;
+
+    const bool c_down = sc_down(6 /* SDL_SCANCODE_C */);
+    const bool c_pressed = c_down && !g_key_c_was_down;
+    g_key_c_was_down = c_down;
+
+    const bool o_down = sc_down(18 /* SDL_SCANCODE_O */);
+    const bool o_pressed = o_down && !g_key_o_was_down;
+    g_key_o_was_down = o_down;
+
+    g_local_driving_vf_builtin = (driven_slot >= 0);
+    if (driven_slot >= 0) {
+        auto& v = g_vf.vehicles[driven_slot];
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (c_pressed && bp.arrangement.camera_count > 1u) {
+            g_active_camera_idx = (g_active_camera_idx + 1u) % bp.arrangement.camera_count;
+        }
+        if (o_pressed && bp.anim_rig.actuator_count > 2u) {
+            g_cab_door_open_target = !g_cab_door_open_target;
+        }
+        if (v.auth.driver_slot == pslot) {
+            const bool w = sc_down(26 /* W */);
+            const bool s = sc_down(22 /* S */);
+            const bool a = sc_down(4 /* A */);
+            const bool d = sc_down(7 /* D */);
+            const bool spc = sc_down(44 /* Space */);
+            const bool boom_up   = sc_down(21 /* R */) || sc_down(81 /* Down */);
+            const bool boom_down = sc_down(9  /* F */) || sc_down(82 /* Up */);
+            const bool bkt_dump  = sc_down(23 /* T */) || sc_down(79 /* Right */);
+            const bool bkt_curl  = sc_down(10 /* G */) || sc_down(80 /* Left */);
+
+            v.controls.reverse_gear = (s && !w && v.current_speed_mps < 1.5f) ? 1u : 0u;
+            v.controls.throttle = w ? 1.0f : (v.controls.reverse_gear ? 0.85f : 0.0f);
+            v.controls.brake = (s && !v.controls.reverse_gear) ? 1.0f : 0.0f;
+            // Canonical right-handed frame (+X left, +Y up, +Z forward): A = +1 (left, +Y yaw), D = -1 (right, -Y yaw)
+            v.controls.steer = (a ? 1.0f : 0.0f) - (d ? 1.0f : 0.0f);
+            v.controls.handbrake = spc ? 1.0f : 0.0f;
+            v.controls.actuator_cmd[0] = (boom_up ? 1.0f : 0.0f) - (boom_down ? 1.0f : 0.0f);
+            v.controls.actuator_cmd[1] = (bkt_dump ? 1.0f : 0.0f) - (bkt_curl ? 1.0f : 0.0f);
+            if (bp.anim_rig.actuator_count > 2u) {
+                const float goal = g_cab_door_open_target ? bp.anim_rig.actuators[2].max_val : bp.anim_rig.actuators[2].min_val;
+                const float err = goal - v.anim.actuator_val[2];
+                v.controls.actuator_cmd[2] = (dt_vf::absf(err) > 0.02f) ? (err > 0.0f ? 1.0f : -1.0f) : 0.0f;
+            }
+
+            if (q_pressed && bp.arrangement.exclusive_mask_count > 0u) {
+                const uint8_t next_grp = ((v.pose.module_mask & 0x04u) != 0u) ? 3u : 2u;
+                g_vf.swap_attachment(v.instance_uid, next_grp, pslot, true);
+            }
+        }
+        // Keep camera cleanly tracking built-in Skidsteer/Buggy (Chase / Cab / Cutting-Edge / Rear)
+        if (camera && bp.arrangement.camera_count > 0u) {
+            if (g_active_camera_idx >= bp.arrangement.camera_count) g_active_camera_idx = 0u;
+            const auto& cam_def = bp.arrangement.cameras[g_active_camera_idx];
+            v.cab_camera = (cam_def.is_cab != 0u);
+            const dt_vf::Mat3 b = dt_vf::quat_to_mat3(v.rot);
+            const bool is_chase = (!cam_def.is_cab && cam_def.chase_dist_m > 0.05f);
+            const bool is_rear  = (!cam_def.is_cab && !is_chase);
+            const dt_vf::Vec3 local_off = is_chase
+                ? dt_vf::Vec3{0.0f, cam_def.chase_height_m, -cam_def.chase_dist_m}
+                : v.pose.point_in_vehicle_space(static_cast<uint32_t>(cam_def.parent_part_idx), cam_def.local_pos);
+            const dt_vf::Vec3 world_off = b.mul(local_off);
+            camera->pos_x = v.pos.x + world_off.x;
+            camera->pos_y = v.pos.y + world_off.y;
+            camera->pos_z = v.pos.z + world_off.z;
+            const dt_vf::Vec3 look_dir = is_rear ? (b.forward() * -1.0f) : b.forward();
+            camera->yaw = dt_vf::atan2f_fast(look_dir.x, -look_dir.z);
+            if (cam_def.fov_deg >= 45.0f && cam_def.fov_deg <= 110.0f) {
+                camera->fov_y_deg = cam_def.fov_deg;
+            }
+        }
+    }
+}
+
+void draw_forward_station_window();
+
+// ============================================================================
+// Core Game Hooks (All Chainable!)
+// ============================================================================
+void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera,
+                                void* cam_rig, float dt, void* override_machine, uint8_t paused) {
+    auto orig = reinterpret_cast<UpdateCameraFn>(g_orig_update_camera);
+    if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
+
+    if (world != g_active_world) {
+        g_active_net = nullptr;
+        g_mp_sync_requested = false;
+        g_local_driving_vf_builtin = false;
+        __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
+        g_vf.on_player_disconnected_or_reset(-1);
+        g_active_world = world;
+        g_active_site_hash = world ? compute_world_site_hash(world) : 0u;
+        if (world) {
+            g_vf.local_player_slot = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
+            if (!dt_vf::is_valid_player_slot(g_vf.local_player_slot)) g_vf.local_player_slot = 0;
+            // Only Host / Single-Player loads local sidecar; MP clients request snapshot from Host via 0xF7!
+            if (g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
+                load_sidecar_from_disk(g_active_site_hash);
+            }
+        }
+    }
+
+    // Drain any async SerializeSave notification strictly on the main thread (eliminates save-worker data race!).
+    const uint32_t pending_save = __atomic_exchange_n(&g_pending_save_hash, 0u, __ATOMIC_ACQ_REL);
+    if (pending_save != 0u && world != nullptr && g_vf.local_player_slot == 0) {
+        g_active_site_hash = pending_save;
+        save_sidecar_to_disk(g_active_site_hash);
+    }
+
+    if (world) {
+        g_vf.local_player_slot = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
+        if (!dt_vf::is_valid_player_slot(g_vf.local_player_slot)) g_vf.local_player_slot = 0;
+        if (g_vf.local_player_slot != 0 && g_active_net != nullptr && !g_mp_sync_requested) {
+            g_mp_sync_requested = true;
+            g_vf.request_full_sync_from_host();
+        }
+    }
+    if (camera) {
+        g_last_cam_pos = {camera->pos_x, camera->pos_y, camera->pos_z};
+        g_last_cam_yaw = camera->yaw;
+    }
+    if (!paused && world) {
+        poll_local_vehicle_controls(world, camera);
+        apply_live_chain_solver_forces(world);
+        g_vf.step_all(dt, live_terrain_cb, live_water_cb, world);
+        sync_all_jolt_bodies(world);
+    }
+}
+
+template <size_t Site>
+void WIN_ABI hook_imgui_render() {
+    if (Site != 1u && g_active_world != nullptr) {
+        // Sites 0/2/3 run on Title/Main Menu -> clean session reset (Host/SP saves only!)
+        if (g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
+            save_sidecar_to_disk(g_active_site_hash);
+        }
+        g_vf.on_player_disconnected_or_reset(-1);
+        g_active_world = nullptr;
+        g_active_net = nullptr;
+        g_active_site_hash = 0u;
+        g_mp_sync_requested = false;
+        g_local_driving_vf_builtin = false;
+        __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
+    }
+    if (Site == 1u && g_forward_station_open_frame && g_active_world != nullptr) {
+        draw_forward_station_window();
+    }
+    g_forward_station_open_frame = false;
+    auto orig = reinterpret_cast<ImGuiRenderFn>(g_orig_imgui_render[Site]);
+    if (orig) orig();
+}
+
+void* WIN_ABI hook_serialize_save(const uint8_t* save_data, void* out_vec) {
+    // Runs on Dirt Town's async std::thread save worker: ONLY publish the derived site hash atomically;
+    // main thread drains & writes the isolated sidecar in hook_update_camera (zero data race, zero DIGSAVEG touch!).
+    const uint32_t h = extract_save_site_hash(save_data);
+    if (h != 0u) {
+        __atomic_store_n(&g_pending_save_hash, h, __ATOMIC_RELEASE);
+    }
+    auto orig = reinterpret_cast<SerializeSaveFn>(g_orig_serialize_save);
+    return orig ? orig(save_data, out_vec) : nullptr;
+}
+
+template <size_t Site>
+void WIN_ABI hook_clear_hold_pairs(void* world, int32_t slot) {
+    if (slot < 0) {
+        g_active_net = nullptr;
+        g_mp_sync_requested = false;
+    }
+    g_vf.on_player_disconnected_or_reset(slot);
+    auto orig = reinterpret_cast<ClearHoldFn>(g_orig_clear_hold[Site]);
+    if (orig) orig(world, slot);
+}
+
+int32_t WIN_ABI hook_forward_station_ui(void* a, void* b, void* c, uint8_t d) {
+    g_forward_station_open_frame = true;
+    auto orig = reinterpret_cast<ForwardStationFn>(g_orig_forward_station);
+    return orig ? orig(a, b, c, d) : 0;
+}
+
+template <size_t Site>
+void WIN_ABI hook_net_recv_dispatch_call(uint8_t* net, uint8_t* world, uint8_t* peer, const StdVecU8* pkt) {
+    g_active_net = net;
+    if (peer && pkt && pkt->begin && pkt->end > pkt->begin) {
+        const size_t len = static_cast<size_t>(pkt->end - pkt->begin);
+        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (g_vf.handle_net_packet(slot, pkt->begin, len)) {
+            return; // Consumed 0xF3..0xF7 cleanly; never touches stock or 16p mod!
+        }
+    }
+    auto orig = reinterpret_cast<NetRecvDispatchFn>(g_orig_net_recv[Site]);
+    if (orig) orig(net, world, peer, pkt);
+}
+
+void WIN_ABI hook_destroy_gpu_device(void* dev) {
+    if (g_active_world && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
+        save_sidecar_to_disk(g_active_site_hash);
+    }
+    g_vf.on_player_disconnected_or_reset(-1);
+    g_active_world = nullptr;
+    g_active_net = nullptr;
+    g_active_site_hash = 0u;
+    g_mp_sync_requested = false;
+    g_local_driving_vf_builtin = false;
+    __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
+    auto orig = reinterpret_cast<DestroyGpuDevFn>(g_orig_destroy_gpu);
+    if (orig) orig(dev);
+}
+
+// ============================================================================
+// Native MOD SETTINGS / Forward Station Custom Vehicle Buy, Spawn & Paint Panel
+// ============================================================================
+void on_mod_settings_ui(float row_height, void*) {
+    if (!g_ui_draw_label || !g_ui_paper_button || !g_ui_same_line || !g_ui_cursor || !g_ui_font_size) return;
+    if (g_vf.blueprint_count == 0u) return;
+    if (g_selected_bp_ui >= g_vf.blueprint_count) g_selected_bp_ui = 0u;
+
+    const float unit = g_ui_font_size();
+    const float line_h = (row_height > unit * 1.4f) ? row_height : unit * 1.85f;
+    const auto& bp = g_vf.blueprints[g_selected_bp_ui];
+    const int32_t pslot = g_vf.local_player_slot;
+    const bool owned = g_vf.player_owns_blueprint(pslot, g_selected_bp_ui);
+    const bool spawnable = g_vf.blueprint_is_spawnable(g_selected_bp_ui);
+
+    // Row 1: Blueprint selector + status label
+    if (g_ui_paper_button("< Prev###vf_prev", 0u, 0u, 0.85f, nullptr)) {
+        g_selected_bp_ui = (g_selected_bp_ui + g_vf.blueprint_count - 1u) % g_vf.blueprint_count;
+        g_selected_paint_area_ui = 0u;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Next >###vf_next", 0u, 0u, 0.85f, nullptr)) {
+        g_selected_bp_ui = (g_selected_bp_ui + 1u) % g_vf.blueprint_count;
+        g_selected_paint_area_ui = 0u;
+    }
+    g_ui_same_line(0.0f, unit * 0.55f);
+    g_ui_tmp[0] = '\0';
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.display_name);
+    if (!spawnable) {
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [MOD NOT LOADED]");
+    } else if (owned) {
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [OWNED]");
+    } else {
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [$");
+        append_u32(g_ui_tmp, sizeof(g_ui_tmp), bp.price_credits);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "]");
+    }
+    const UiVec2 row1_lbl = g_ui_cursor();
+    g_ui_draw_label(0, {row1_lbl.x, row1_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+    if (g_ui_set_cursor) g_ui_set_cursor({row1_lbl.x, row1_lbl.y + line_h});
+
+    // Find the player's currently spawned vehicle matching the selected blueprint (if any)
+    int32_t target_veh_slot = -1;
+    for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (v.active && v.auth.owner_slot == pslot && v.blueprint_idx == g_selected_bp_ui) {
+            target_veh_slot = static_cast<int32_t>(i);
+            break;
+        }
+    }
+
+    // Row 2: Buy / Spawn + Undercarriage toggle + Quick-Attach swap
+    if (!owned) {
+        if (g_ui_paper_button("Buy Vehicle###vf_buy", 0u, 0u, 0.90f, nullptr) && g_active_world && spawnable) {
+            auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+            if (dt_vf::isfinite_d(*credits_ptr)) {
+                const auto res = g_vf.buy_blueprint(pslot, bp.id, *credits_ptr);
+                if (res.status == dt_vf::PurchaseStatus::Ok && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        }
+    } else {
+        if (g_ui_paper_button("Spawn Near Pad###vf_spawn", 0u, 0u, 0.90f, nullptr) && g_active_world && spawnable) {
+            const uint32_t uid = g_vf.spawn_vehicle_at_safe_pad(
+                pslot, bp.id, g_last_cam_pos, g_last_cam_yaw,
+                live_terrain_cb, live_water_cb, g_active_world, true);
+            if (uid != 0u && pslot == 0) {
+                save_sidecar_to_disk(g_active_site_hash);
+            }
+        }
+    }
+    if (target_veh_slot >= 0 && !bp.is_external_plugin) {
+        auto& tv = g_vf.vehicles[target_veh_slot];
+        g_ui_same_line(0.0f, unit * 0.35f);
+        const char* uc_lbl = (tv.undercarriage.source == DT_VF_UNDER_STOCK_REUSE)
+            ? "Gear: Stock###vf_uc" : "Gear: Custom###vf_uc";
+        if (g_ui_paper_button(uc_lbl, 0u, 0u, 0.85f, nullptr)) {
+            const uint32_t next_src = (tv.undercarriage.source == DT_VF_UNDER_STOCK_REUSE)
+                ? DT_VF_UNDER_CUSTOM_MESH : DT_VF_UNDER_STOCK_REUSE;
+            g_vf.set_undercarriage_mode(tv.instance_uid, next_src, nullptr, pslot, true);
+            if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+        }
+        if (bp.arrangement.exclusive_mask_count > 0u) {
+            g_ui_same_line(0.0f, unit * 0.35f);
+            if (g_ui_paper_button("Swap Tool###vf_tool", 0u, 0u, 0.85f, nullptr)) {
+                const uint8_t next_grp = ((tv.pose.module_mask & 0x04u) != 0u) ? 3u : 2u;
+                g_vf.swap_attachment(tv.instance_uid, next_grp, pslot, true);
+                if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+            }
+        }
+    }
+
+    // Row 3: Paint Zone Picker + Paid Paint ($300) + Save Sidecar
+    const uint32_t area_cnt = (bp.paint.area_count > 0u) ? bp.paint.area_count : 1u;
+    if (g_selected_paint_area_ui >= area_cnt) g_selected_paint_area_ui = 0u;
+    if (g_ui_paper_button("Zone >###vf_zone", 0u, 0u, 0.80f, nullptr)) {
+        g_selected_paint_area_ui = (g_selected_paint_area_ui + 1u) % area_cnt;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Paint ($300)###vf_paint", 0u, 0u, 0.85f, nullptr) && g_active_world && target_veh_slot >= 0) {
+        g_selected_swatch_ui = (g_selected_swatch_ui + 1u) % dt_vf::kStockSwatchCount;
+        auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+        if (dt_vf::isfinite_d(*credits_ptr)) {
+            const uint32_t uid = g_vf.vehicles[target_veh_slot].instance_uid;
+            if (g_vf.purchase_vehicle_paint(uid, g_selected_paint_area_ui,
+                                            dt_vf::kStockSwatches[g_selected_swatch_ui].rgb,
+                                            false, pslot, *credits_ptr, true) && pslot == 0) {
+                save_sidecar_to_disk(g_active_site_hash);
+            }
+        }
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Save Sidecar###vf_save", 0u, 0u, 0.85f, nullptr)
+        && g_active_world != nullptr && g_active_site_hash != 0u && pslot == 0) {
+        save_sidecar_to_disk(g_active_site_hash);
+    }
+    g_ui_same_line(0.0f, unit * 0.50f);
+    g_ui_tmp[0] = '\0';
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Zone: ");
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.paint.areas[g_selected_paint_area_ui].name);
+    const UiVec2 row3_lbl = g_ui_cursor();
+    g_ui_draw_label(0, {row3_lbl.x, row3_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+    if (g_ui_set_cursor) g_ui_set_cursor({row3_lbl.x, row3_lbl.y + line_h});
+}
+
+void draw_forward_station_window() {
+    if (!g_ui_begin_window || !g_ui_end_window
+        || !g_ui_begin_card || !g_ui_end_card || !g_ui_header || !g_ui_available || !g_ui_font_size) {
+        return;
+    }
+    const float unit = g_ui_font_size();
+    float sw = 1920.0f;
+    if (g_ui_get_io) {
+        const uint8_t* io = g_ui_get_io();
+        if (io) {
+            const float dx = *reinterpret_cast<const float*>(io + 0x08u);
+            if (dx >= 640.0f && dx <= 16384.0f) sw = dx;
+        }
+    }
+    // Dock cleanly on the right margin (ImGuiCond_FirstUseEver = 4) and allow dragging so we NEVER cover stock Forward Station!
+    if (g_ui_set_next_window_pos) {
+        const UiVec2 dock_pos{sw - 24.0f, 72.0f};
+        const UiVec2 pivot{1.0f, 0.0f};
+        g_ui_set_next_window_pos(dock_pos, 4 /* ImGuiCond_FirstUseEver */, pivot);
+    }
+    constexpr uint32_t kDrawerFlags = 0x42u; // ImGuiWindowFlags_NoResize | ImGuiWindowFlags_AlwaysAutoResize (movable!)
+    if (!g_fs_drawer_open) {
+        if (g_ui_begin_window("Custom Vehicles##vf_fs_pill", nullptr, kDrawerFlags)) {
+            if (g_ui_paper_button("Show Custom Vehicles###vf_fs_open", 0u, 0u, 0.90f, nullptr)) {
+                g_fs_drawer_open = true;
+            }
+        }
+        g_ui_end_window();
+        return;
+    }
+    if (g_ui_set_size_constraints) {
+        const float w = unit * 34.0f;
+        g_ui_set_size_constraints({w, 0.0f}, {w, unit * 24.0f}, nullptr, nullptr);
+    }
+    if (!g_ui_begin_window("Custom Vehicles##dt_vf_forward_station", nullptr, kDrawerFlags)) {
+        g_ui_end_window();
+        return;
+    }
+    alignas(16) unsigned char card[64]{};
+    g_ui_begin_card(card, 0u, 0.6f, 1u, 0u);
+    const float width = g_ui_available().x;
+    g_ui_header("CUSTOM VEHICLES", width, "Buy, spawn, equip tools, and paint mod vehicles (16p & vanilla-safe).", 0u, unit * 1.1f, 4u);
+    on_mod_settings_ui(unit * 2.0f, nullptr);
+    if (g_ui_paper_button("Hide Panel###vf_fs_hide", 0u, 0u, 0.80f, nullptr)) {
+        g_fs_drawer_open = false;
+    }
+    g_ui_end_card(card);
+    g_ui_end_window();
+}
+
+// ============================================================================
+// Public Service VTable ("dt.vehicle_framework" v1 + v1.1 extensions)
+// ============================================================================
+uint8_t svc_register_external(const DtVfExternalRegistration* reg) {
+    return (reg && g_vf.register_external(*reg)) ? 1u : 0u;
+}
+uint32_t svc_get_blueprint_count() { return g_vf.blueprint_count; }
+const char* svc_get_blueprint_id(uint32_t idx) {
+    return (idx < g_vf.blueprint_count && g_vf.blueprints[idx].valid) ? g_vf.blueprints[idx].id : nullptr;
+}
+uint32_t svc_get_active_count() { return g_vf.count_active_vehicles(); }
+uint8_t svc_get_vehicle_summary(uint32_t idx, DtVfVehicleSummary* out) {
+    if (!out) return 0u;
+    uint32_t seen = 0u;
+    for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        if (seen++ == idx) {
+            out->instance_id = v.instance_uid;
+            dt_vf::cstr_copy(out->blueprint_id, sizeof(out->blueprint_id), g_vf.blueprints[v.blueprint_idx].id);
+            out->owner_slot = v.auth.owner_slot;
+            out->driver_slot = v.auth.driver_slot;
+            out->pos[0] = v.pos.x; out->pos[1] = v.pos.y; out->pos[2] = v.pos.z;
+            out->yaw = v.yaw;
+            out->rpm = v.current_rpm;
+            out->speed_mps = v.current_speed_mps;
+            out->active = 1u;
+            out->uses_stock_undercarriage = (v.undercarriage.source == DT_VF_UNDER_STOCK_REUSE) ? 1u : 0u;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+uint8_t svc_buy_vehicle(int32_t pslot, const char* bp_id, double* io_credits) {
+    if (!io_credits) return 0u;
+    return g_vf.buy_blueprint(pslot, bp_id, *io_credits).status == dt_vf::PurchaseStatus::Ok ? 1u : 0u;
+}
+uint32_t svc_spawn_vehicle(int32_t owner_slot, const char* bp_id, const double pos[3], float yaw) {
+    dt_vf::Vec3d p = pos ? dt_vf::Vec3d{pos[0], pos[1], pos[2]} : g_last_cam_pos;
+    return g_vf.spawn_vehicle(owner_slot, bp_id, p, yaw, false, true, 0u);
+}
+uint8_t svc_despawn_vehicle(uint32_t uid, int32_t req_slot) {
+    return g_vf.despawn_vehicle(uid, req_slot, true) ? 1u : 0u;
+}
+uint8_t svc_set_paint(uint32_t uid, uint32_t area, DtVfColorRgb rgb, int32_t req_slot) {
+    return g_vf.set_vehicle_paint(uid, area, rgb, req_slot, true) ? 1u : 0u;
+}
+uint8_t svc_save_sidecar(const char* site_key) {
+    const uint32_t h = (site_key && site_key[0]) ? dt_vf::fnv1a_str(site_key) : g_active_site_hash;
+    return save_sidecar_to_disk(h) ? 1u : 0u;
+}
+uint8_t svc_load_sidecar(const char* site_key) {
+    const uint32_t h = (site_key && site_key[0]) ? dt_vf::fnv1a_str(site_key) : g_active_site_hash;
+    return load_sidecar_from_disk(h) ? 1u : 0u;
+}
+uint8_t svc_swap_attachment(uint32_t uid, uint8_t group_id, int32_t req_slot) {
+    return g_vf.swap_attachment(uid, group_id, req_slot, true) ? 1u : 0u;
+}
+uint8_t svc_purchase_paint(uint32_t uid, uint32_t area, DtVfColorRgb rgb, uint8_t is_custom, int32_t req_slot, double* io_credits) {
+    if (!io_credits) return 0u;
+    return g_vf.purchase_vehicle_paint(uid, area, rgb, is_custom != 0u, req_slot, *io_credits, true) ? 1u : 0u;
+}
+int32_t svc_enter_seat(uint32_t uid, int32_t pslot, int32_t preferred_seat) {
+    return g_vf.enter_seat_ex(uid, pslot, preferred_seat, true);
+}
+uint8_t svc_exit_seat(uint32_t uid, int32_t pslot) {
+    return g_vf.exit_seat(uid, pslot, true) ? 1u : 0u;
+}
+void svc_request_mp_sync() {
+    g_vf.request_full_sync_from_host();
+}
+
+void on_post_init_bind_audio(void*) {
+    if (!g_api || g_vf.audio.svc != nullptr) return;
+    if (DT_HOST_HAS_FIELD(g_api, query_service) && g_api->query_service) {
+        uint32_t ver = 0u;
+        const auto* eng_svc = static_cast<const DtEngineSoundsApi*>(
+            g_api->query_service(DT_ENGINE_SOUNDS_SERVICE_NAME, DT_ENGINE_SOUNDS_API_VERSION, &ver));
+        if (eng_svc) {
+            g_vf.audio.attach_service(eng_svc);
+            if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound dt.engine_sounds v1 service");
+        }
+    }
+}
+
+const DtVehicleFrameworkApi g_vf_service_vtable = {
+    DT_VEHICLE_FRAMEWORK_API_VERSION,
+    sizeof(DtVehicleFrameworkApi),
+    svc_register_external,
+    svc_get_blueprint_count,
+    svc_get_blueprint_id,
+    svc_get_active_count,
+    svc_get_vehicle_summary,
+    svc_buy_vehicle,
+    svc_spawn_vehicle,
+    svc_despawn_vehicle,
+    svc_set_paint,
+    svc_save_sidecar,
+    svc_load_sidecar,
+    svc_swap_attachment,
+    svc_purchase_paint,
+    svc_enter_seat,
+    svc_exit_seat,
+    svc_request_mp_sync,
+};
+
+} // namespace
+
+extern "C" {
+
+int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
+    if (reason == 1u) DisableThreadLibraryCalls(self);
+    return 1;
+}
+
+__declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
+    if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
+    g_api = api;
+
+    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27184849Sha)) {
+        g_build = &kBuild27184849;
+    } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27140130Sha)) {
+        g_build = &kBuild27140130;
+    } else {
+        if (api->log) api->log(DT_LOG_WARN, kLogTag, "Unsupported dirttown.exe build; skipping vehicle-framework");
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    }
+
+    g_vf.init_defaults();
+    g_vf.net_send_fn = &send_vf_net_packet;
+    g_vf.net_send_ctx = nullptr;
+    g_vf.jolt_destroy_fn = &destroy_jolt_bodies_cb;
+    g_vf.jolt_destroy_ctx = nullptr;
+
+    // Bind optional Engine Sounds Mod service ("dt.engine_sounds" v1) now AND in post-init
+    on_post_init_bind_audio(nullptr);
+    if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
+        api->register_post_init(&on_post_init_bind_audio, nullptr);
+    }
+
+    const uint32_t td = g_build->sdl_thunk_delta;
+    const uint32_t sd = g_build->sdl_slot_delta;
+
+    g_query_terrain = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
+    g_query_water = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
+    g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
+    g_world_compute_site_sig = g_build->world_compute_site_sig
+        ? reinterpret_cast<WorldComputeSiteSigFn>(api->resolve_rva(g_build->world_compute_site_sig))
+        : nullptr;
+    g_phys_add_body = reinterpret_cast<PhysAddBodyFn>(api->resolve_rva(g_build->phys_add_body));
+    g_phys_destroy_body = reinterpret_cast<PhysDestroyBodyFn>(api->resolve_rva(g_build->phys_destroy_body));
+    g_phys_set_body_xform = reinterpret_cast<PhysSetBodyXformFn>(api->resolve_rva(g_build->phys_set_body_xform));
+    g_phys_get_chain_solver = reinterpret_cast<PhysGetChainSolverFn>(api->resolve_rva(g_build->phys_get_chain_solver));
+    g_phys_add_compound_child = reinterpret_cast<PhysAddCompoundChildFn>(api->resolve_rva(g_build->phys_add_compound_child));
+    g_jph_shape_create = reinterpret_cast<JphShapeCreateFn>(api->resolve_rva(g_build->jph_shape_settings_create));
+    g_jph_shape_sub_dtor = reinterpret_cast<JphSubDtorFn>(api->resolve_rva(g_build->jph_shape_settings_sub_dtor));
+    g_jph_bcs_dtor = reinterpret_cast<JphBcsDtorFn>(api->resolve_rva(g_build->jph_bcs_dtor));
+    // Verified .refptr indirections on Build 27184849 & 27140130:
+    //   - vtable .refptr points to Itanium vtable header; virtual slot 0 begins at *ptr + 0x10.
+    //   - JPH::Free .refptr points to .bss &JPH::Free function-pointer slot (double dereference!).
+    {
+        auto* scv = static_cast<const uint64_t*>(api->resolve_rva(g_build->jph_static_compound_vtable_ptr));
+        auto* cbv = static_cast<const uint64_t*>(api->resolve_rva(g_build->jph_compound_base_vtable_ptr));
+        g_jph_static_compound_vtable = scv ? (*scv + 0x10u) : 0u;
+        g_jph_compound_base_vtable   = cbv ? (*cbv + 0x10u) : 0u;
+        auto* const* free_ref = static_cast<JphFreeFn const* const*>(api->resolve_rva(g_build->jph_free_fn_ptr));
+        g_jph_free_slot = free_ref ? *free_ref : nullptr;
+    }
+    g_exe_aligned_alloc = reinterpret_cast<ExeAlignedAllocFn>(api->resolve_rva(g_build->exe_aligned_alloc));
+    g_exe_aligned_free = reinterpret_cast<ExeAlignedFreeFn>(api->resolve_rva(g_build->exe_aligned_free));
+
+    g_sdl_load_file_slot = reinterpret_cast<SdlLoadFileFn*>(api->resolve_rva(0x1AE62B8u + sd));
+    g_sdl_save_file_slot = reinterpret_cast<SdlSaveFileFn*>(api->resolve_rva(0x1AE7458u + sd));
+    g_sdl_rename_path_slot = reinterpret_cast<SdlRenamePathFn*>(api->resolve_rva(0x1AE6630u + sd));
+    g_sdl_free_slot = reinterpret_cast<SdlFreeFn*>(api->resolve_rva(0x1AE6FC0u + sd));
+
+    g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
+    g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(g_build->ui_paper_button));
+    g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
+    g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
+    g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));
+    g_ui_available = reinterpret_cast<UiAvailableFn>(api->resolve_rva(g_build->ui_available));
+    g_ui_font_size = reinterpret_cast<UiFontSizeFn>(api->resolve_rva(g_build->ui_font_size));
+    g_ui_begin_window = reinterpret_cast<UiBeginWindowFn>(api->resolve_rva(g_build->ui_begin_window));
+    g_ui_end_window = reinterpret_cast<UiEndWindowFn>(api->resolve_rva(g_build->ui_end_window));
+    g_ui_begin_card = reinterpret_cast<UiBeginCardFn>(api->resolve_rva(g_build->ui_begin_card));
+    g_ui_end_card = reinterpret_cast<UiEndCardFn>(api->resolve_rva(g_build->ui_end_card));
+    g_ui_header = reinterpret_cast<UiHeaderFn>(api->resolve_rva(g_build->ui_header));
+    g_ui_set_size_constraints = reinterpret_cast<UiSetSizeConstraintsFn>(api->resolve_rva(g_build->ui_set_size_constraints));
+    g_ui_get_io = reinterpret_cast<UiGetIoFn>(api->resolve_rva(g_build->ui_get_io));
+    g_ui_set_next_window_pos = reinterpret_cast<UiSetNextWindowPosFn>(api->resolve_rva(g_build->ui_set_next_window_pos));
+    g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
+
+    uint32_t rc = api->hook_call(g_build->update_camera_site, g_build->update_camera_target,
+                                 reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera);
+    if (rc != DT_MOD_OK) return rc;
+
+    void* imgui_hooks[4] = {
+        reinterpret_cast<void*>(&hook_imgui_render<0>),
+        reinterpret_cast<void*>(&hook_imgui_render<1>),
+        reinterpret_cast<void*>(&hook_imgui_render<2>),
+        reinterpret_cast<void*>(&hook_imgui_render<3>),
+    };
+    for (size_t i = 0; i < 4u; ++i) {
+        rc = api->hook_call(g_build->imgui_render_sites[i], g_build->imgui_render_target,
+                            imgui_hooks[i], &g_orig_imgui_render[i]);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    rc = api->hook_call(g_build->serialize_save_site, g_build->serialize_save_target,
+                        reinterpret_cast<void*>(&hook_serialize_save), &g_orig_serialize_save);
+    if (rc != DT_MOD_OK) return rc;
+
+    void* clear_hooks[4] = {
+        reinterpret_cast<void*>(&hook_clear_hold_pairs<0>),
+        reinterpret_cast<void*>(&hook_clear_hold_pairs<1>),
+        reinterpret_cast<void*>(&hook_clear_hold_pairs<2>),
+        reinterpret_cast<void*>(&hook_clear_hold_pairs<3>),
+    };
+    for (size_t i = 0; i < 4u; ++i) {
+        rc = api->hook_call(g_build->clear_hold_sites[i], g_build->clear_hold_target,
+                            clear_hooks[i], &g_orig_clear_hold[i]);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    if (g_build->forward_station_site != 0u) {
+        rc = api->hook_call(g_build->forward_station_site, g_build->forward_station_target,
+                            reinterpret_cast<void*>(&hook_forward_station_ui), &g_orig_forward_station);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    void* net_hooks[3] = {
+        reinterpret_cast<void*>(&hook_net_recv_dispatch_call<0>),
+        reinterpret_cast<void*>(&hook_net_recv_dispatch_call<1>),
+        reinterpret_cast<void*>(&hook_net_recv_dispatch_call<2>),
+    };
+    for (size_t i = 0; i < 3u; ++i) {
+        if (g_build->net_recv_sites[i] != 0u) {
+            rc = api->hook_call(g_build->net_recv_sites[i], g_build->net_recv_target,
+                                net_hooks[i], &g_orig_net_recv[i]);
+            if (rc != DT_MOD_OK) return rc;
+        }
+    }
+
+    rc = api->hook_call(g_build->chain_gather_site, g_build->chain_gather_target,
+                        reinterpret_cast<void*>(&hook_chain_gather), &g_orig_chain_gather);
+    if (rc != DT_MOD_OK) return rc;
+
+    void* ep_hooks[4] = {
+        reinterpret_cast<void*>(&hook_chain_endpoint_offset<0>),
+        reinterpret_cast<void*>(&hook_chain_endpoint_offset<1>),
+        reinterpret_cast<void*>(&hook_chain_endpoint_offset<2>),
+        reinterpret_cast<void*>(&hook_chain_endpoint_offset<3>),
+    };
+    for (uint32_t i = 0; i < g_build->chain_endpoint_offset_count && i < 4u; ++i) {
+        rc = api->hook_call(g_build->chain_endpoint_offset_sites[i], g_build->chain_endpoint_offset_target,
+                            ep_hooks[i], &g_orig_chain_endpoint_offset[i]);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    void* val_hooks[10] = {
+        reinterpret_cast<void*>(&hook_chain_validate<0>),
+        reinterpret_cast<void*>(&hook_chain_validate<1>),
+        reinterpret_cast<void*>(&hook_chain_validate<2>),
+        reinterpret_cast<void*>(&hook_chain_validate<3>),
+        reinterpret_cast<void*>(&hook_chain_validate<4>),
+        reinterpret_cast<void*>(&hook_chain_validate<5>),
+        reinterpret_cast<void*>(&hook_chain_validate<6>),
+        reinterpret_cast<void*>(&hook_chain_validate<7>),
+        reinterpret_cast<void*>(&hook_chain_validate<8>),
+        reinterpret_cast<void*>(&hook_chain_validate<9>),
+    };
+    for (size_t i = 0; i < 10u; ++i) {
+        rc = api->hook_call(g_build->chain_validate_sites[i], g_build->chain_validate_target,
+                            val_hooks[i], &g_orig_chain_validate[i]);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    rc = api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd,
+                             reinterpret_cast<void*>(&hook_destroy_gpu_device), &g_orig_destroy_gpu);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_sdl_thunk(0x135D500u + td, 0x1AE5BE8u + sd,
+                             reinterpret_cast<void*>(&hook_sdl_get_kbd_state), &g_orig_get_kbd_state);
+    if (rc != DT_MOD_OK) return rc;
+
+    if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {
+        api->register_mod_settings_section("VEHICLE FRAMEWORK", &on_mod_settings_ui, nullptr);
+    }
+    if (DT_HOST_HAS_FIELD(api, register_service) && api->register_service) {
+        rc = api->register_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &g_vf_service_vtable);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    if (api->log) {
+        api->log(DT_LOG_INFO, kLogTag,
+                 "Dirt Town Vehicle Framework v0.1.0 initialized (QH-400 + Skidsteer + Buggy, 16p MP, Vanilla-safe sidecar)");
+    }
+    return DT_MOD_OK;
+}
+
+} // extern "C"

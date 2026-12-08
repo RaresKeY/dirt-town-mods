@@ -23,6 +23,9 @@ constexpr size_t kMaxHooks = 512;
 constexpr size_t kMaxGraphicsRows = 64;
 constexpr size_t kMaxModSettingsSections = 32;
 constexpr size_t kMaxServices = 32;
+constexpr size_t kMaxPostInit = 32;
+constexpr size_t kMaxChainloads = 8;
+constexpr size_t kMaxChainloadName = 128;
 constexpr size_t kMaxMods = 64;
 constexpr size_t kMaxPath = 512;
 constexpr size_t kMaxJsonBytes = 16384;
@@ -49,6 +52,7 @@ struct DiscoveredPlugin {
     char supported_shas[1024];
     char conflicts[2304];
     char requires_list[1024];
+    char recommended_list[512];
     int32_t priority;
     bool enabled;             // Configured choice (preserved for F6 UI)
     bool allow_unknown_build;
@@ -458,6 +462,13 @@ inline bool parse_plugin_manifest(const char* json_text, const char* dir_id, Dis
         out.allow_unknown_build = allow_unk;
     extract_json_array_raw_in(json_text, "conflicts", out.conflicts, sizeof(out.conflicts));
     extract_json_array_raw_in(json_text, "requires", out.requires_list, sizeof(out.requires_list));
+    extract_json_array_raw_in(json_text, "recommended", out.recommended_list, sizeof(out.recommended_list));
+    char after_list[256]{};
+    if (extract_json_array_raw_in(json_text, "after", after_list, sizeof(after_list)) && after_list[0]) {
+        if (out.recommended_list[0])
+            cstr_append(out.recommended_list, sizeof(out.recommended_list), ",");
+        cstr_append(out.recommended_list, sizeof(out.recommended_list), after_list);
+    }
 
     int32_t prio = 50;
     if (!extract_json_int32_in(plugin_obj, "priority", prio))
@@ -569,8 +580,60 @@ inline uint32_t validate_mod_choices(
     return DT_MOD_OK;
 }
 
-inline void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t count) {
-    enum Sec { sec_none, sec_enabled, sec_priority };
+inline bool is_safe_chainload_dll(const char* s) {
+    if (!is_safe_segment(s))
+        return false;
+    const size_t n = cstr_len(s);
+    if (n < 5u || n >= kMaxChainloadName)
+        return false;
+    if (!cstr_eq_ci(s + (n - 4u), ".dll"))
+        return false;
+    // Refuse self-chainloading version.dll to prevent infinite recursion.
+    if (cstr_eq_ci(s, "version.dll"))
+        return false;
+    return true;
+}
+
+struct ChainloadList {
+    char names[kMaxChainloads][kMaxChainloadName];
+    size_t count;
+
+    bool add(const char* name) {
+        if (!is_safe_chainload_dll(name))
+            return false;
+        for (size_t i = 0; i < count; ++i) {
+            if (cstr_eq_ci(names[i], name))
+                return true;
+        }
+        if (count >= kMaxChainloads)
+            return false;
+        cstr_copy(names[count], sizeof(names[count]), name);
+        ++count;
+        return true;
+    }
+
+    void remove(const char* name) {
+        if (!name || !name[0])
+            return;
+        for (size_t i = 0; i < count; ++i) {
+            if (cstr_eq_ci(names[i], name)) {
+                for (size_t j = i + 1; j < count; ++j)
+                    cstr_copy(names[j - 1], sizeof(names[j - 1]), names[j]);
+                --count;
+                names[count][0] = '\0';
+                return;
+            }
+        }
+    }
+};
+
+inline void parse_dt_mods_toml(
+    const char* text,
+    DiscoveredPlugin* mods,
+    size_t count,
+    ChainloadList* chainloads = nullptr
+) {
+    enum Sec { sec_none, sec_enabled, sec_priority, sec_chainload };
     Sec sec = sec_none;
     size_t pos = 0;
     while (text && text[pos]) {
@@ -607,6 +670,8 @@ inline void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t 
                 sec = sec_enabled;
             else if (cstr_eq(header, "priority"))
                 sec = sec_priority;
+            else if (cstr_eq(header, "chainload"))
+                sec = sec_chainload;
             else
                 sec = sec_none;
             continue;
@@ -634,7 +699,7 @@ inline void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t 
         size_t vs = eq + 1, ve = e;
         while (vs < ve && (text[vs] == ' ' || text[vs] == '\t'))
             ++vs;
-        char id[64];
+        char id[kMaxChainloadName];
         const size_t il = ke - ks;
         if (il == 0 || il >= sizeof(id))
             continue;
@@ -648,6 +713,18 @@ inline void parse_dt_mods_toml(const char* text, DiscoveredPlugin* mods, size_t 
         for (size_t k = 0; k < vl; ++k)
             val[k] = text[vs + k];
         val[vl] = '\0';
+
+        if (sec == sec_chainload) {
+            if (chainloads) {
+                if (cstr_eq_ci(val, "true"))
+                    chainloads->add(id);
+                else if (cstr_eq_ci(val, "false"))
+                    chainloads->remove(id);
+            }
+            continue;
+        }
+        if (il >= 64u)
+            continue;
 
         for (size_t i = 0; i < count; ++i) {
             if (!cstr_eq(mods[i].id, id))
@@ -672,15 +749,68 @@ inline bool plugin_ranks_before(const DiscoveredPlugin& a, const DiscoveredPlugi
     return cstr_cmp(a.id, b.id) < 0;
 }
 
+/* Check whether all eligible IDs in `plugin.recommended_list` have already been placed.
+ * Soft-ordering helper: missing or ineligible recommended mods are ignored cleanly. */
+inline bool recommended_placed_against(
+    const DiscoveredPlugin& plugin,
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* eligible,
+    const uint8_t* placed
+) {
+    const char* cursor = plugin.recommended_list;
+    while (*cursor) {
+        if (*cursor++ != '"')
+            continue;
+        const char* start = cursor;
+        while (*cursor && *cursor != '"')
+            ++cursor;
+        if (*cursor != '"')
+            break;
+        const size_t len = static_cast<size_t>(cursor - start);
+        ++cursor;
+        if (len == 0 || len >= 64)
+            continue;
+        char dep[64];
+        for (size_t b = 0; b < len; ++b)
+            dep[b] = start[b];
+        dep[len] = '\0';
+        if (cstr_eq(dep, plugin.id))
+            continue;
+        for (size_t k = 0; k < count; ++k) {
+            if (eligible[k] && cstr_eq(mods[k].id, dep) && !placed[k])
+                return false;
+        }
+    }
+    return true;
+}
+
+inline void swap_plugins_small_stack(DiscoveredPlugin& a, DiscoveredPlugin& b) {
+    auto* pa = reinterpret_cast<uint8_t*>(&a);
+    auto* pb = reinterpret_cast<uint8_t*>(&b);
+    uint8_t chunk[64];
+    size_t off = 0;
+    while (off < sizeof(DiscoveredPlugin)) {
+        size_t n = sizeof(DiscoveredPlugin) - off;
+        if (n > sizeof(chunk))
+            n = sizeof(chunk);
+        for (size_t k = 0; k < n; ++k) {
+            chunk[k] = pa[off + k];
+            pa[off + k] = pb[off + k];
+            pb[off + k] = chunk[k];
+        }
+        off += n;
+    }
+}
+
 inline void sort_plugins_by_priority(DiscoveredPlugin* mods, size_t count) {
+    // Adjacent-swap insertion sort keeps Win64 stack frame << 4 KiB (no DiscoveredPlugin temporary).
     for (size_t i = 1; i < count; ++i) {
-        DiscoveredPlugin key = mods[i];
         size_t j = i;
-        while (j > 0 && plugin_ranks_before(key, mods[j - 1])) {
-            mods[j] = mods[j - 1];
+        while (j > 0 && plugin_ranks_before(mods[j], mods[j - 1])) {
+            swap_plugins_small_stack(mods[j], mods[j - 1]);
             --j;
         }
-        mods[j] = key;
     }
 }
 
@@ -699,6 +829,8 @@ inline size_t plan_plugin_load_order(
     size_t* out_order,
     size_t out_cap
 ) {
+    if (count > kMaxMods)
+        count = kMaxMods;
     sort_plugins_by_priority(mods, count);
 
     uint8_t eligible[kMaxMods]{};
@@ -749,20 +881,52 @@ inline size_t plan_plugin_load_order(
         }
     }
 
+    // Prune hard-requires cycles BEFORE soft-recommended ordering so soft edges
+    // pointing into an unplaceable cycle never demote acyclic higher-priority mods.
+    uint8_t hard_acyclic[kMaxMods]{};
+    bool prog = true;
+    while (prog) {
+        prog = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!eligible[i] || hard_acyclic[i])
+                continue;
+            if (requires_satisfied_against(mods[i], mods, count, hard_acyclic, nullptr, 0)) {
+                hard_acyclic[i] = 1u;
+                prog = true;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (eligible[i] && !hard_acyclic[i]) {
+            eligible[i] = 0u;
+            mods[i].skip_reason = SkipReason::Cycle;
+            cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail), mods[i].id);
+        }
+    }
+
     // Priority-guided topological ordering: repeatedly pick the lowest-index
-    // (= highest priority, then id) eligible plugin whose dependencies are all placed.
+    // (= highest priority, then id) eligible plugin whose hard requires AND eligible
+    // soft recommended/after providers are placed; if a soft cycle prevents progress,
+    // fall back to hard requires only so soft edges never deadlock startup.
     uint8_t placed[kMaxMods]{};
     size_t out_n = 0;
     for (;;) {
         size_t pick = kMaxMods;
-        for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+        size_t hard_only_fallback = kMaxMods;
+        for (size_t i = 0; i < count; ++i) {
             if (!eligible[i] || placed[i])
                 continue;
             if (requires_satisfied_against(mods[i], mods, count, placed, nullptr, 0)) {
-                pick = i;
-                break;
+                if (hard_only_fallback == kMaxMods)
+                    hard_only_fallback = i;
+                if (recommended_placed_against(mods[i], mods, count, eligible, placed)) {
+                    pick = i;
+                    break;
+                }
             }
         }
+        if (pick == kMaxMods)
+            pick = hard_only_fallback;
         if (pick == kMaxMods)
             break;
         placed[pick] = 1u;
@@ -770,8 +934,8 @@ inline size_t plan_plugin_load_order(
             out_order[out_n++] = pick;
     }
 
-    // Any remaining eligible plugin participates in (or depends on) a dependency cycle.
-    for (size_t i = 0; i < count && i < kMaxMods; ++i) {
+    // Defensive check in case any remaining eligible plugin was not placed.
+    for (size_t i = 0; i < count; ++i) {
         if (eligible[i] && !placed[i]) {
             mods[i].skip_reason = SkipReason::Cycle;
             cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail), mods[i].id);
@@ -888,6 +1052,35 @@ struct ServiceRegistry {
     }
 };
 
+struct PostInitRecord {
+    DtPostInitFn fn;
+    void* user_data;
+};
+
+struct PostInitRegistry {
+    PostInitRecord records[kMaxPostInit];
+    size_t count;
+
+    uint32_t register_callback(DtPostInitFn fn, void* user_data) {
+        if (!fn)
+            return DT_MOD_ERR_INVALID_ARG;
+        if (count >= kMaxPostInit)
+            return DT_MOD_ERR_LIMIT_REACHED;
+        records[count++] = {fn, user_data};
+        return DT_MOD_OK;
+    }
+
+    void rollback_to(size_t saved_count) {
+        if (saved_count < count) {
+            for (size_t i = saved_count; i < count; ++i) {
+                records[i].fn = nullptr;
+                records[i].user_data = nullptr;
+            }
+            count = saved_count;
+        }
+    }
+};
+
 struct HookTransaction {
     bool active;
     bool overflowed;
@@ -898,6 +1091,7 @@ struct HookTransaction {
     size_t saved_graphics_row_count;
     size_t saved_mod_settings_count;
     size_t saved_service_count;
+    size_t saved_post_init_count;
     size_t saved_trampoline_used;
     bool saved_graphics_tail_hooked;
     bool saved_mod_settings_hooked;
@@ -910,7 +1104,7 @@ struct HookTransaction {
     void begin(size_t call_n, size_t sdl_n, size_t jump_n, size_t patch_n,
                size_t gfx_n, size_t tramp_used, bool gfx_hooked, void* gfx_tail,
                size_t mod_settings_n = 0, bool mod_settings_hooked = false,
-               size_t service_n = 0) {
+               size_t service_n = 0, size_t post_init_n = 0) {
         active = true;
         overflowed = false;
         saved_call_count = call_n;
@@ -920,6 +1114,7 @@ struct HookTransaction {
         saved_graphics_row_count = gfx_n;
         saved_mod_settings_count = mod_settings_n;
         saved_service_count = service_n;
+        saved_post_init_count = post_init_n;
         saved_trampoline_used = tramp_used;
         saved_graphics_tail_hooked = gfx_hooked;
         saved_mod_settings_hooked = mod_settings_hooked;

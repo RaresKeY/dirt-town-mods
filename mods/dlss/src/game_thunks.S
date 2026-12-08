@@ -24,6 +24,11 @@ THUNK dt_stock_swapchain_params
 THUNK dt_stock_submit
 THUNK dt_stock_wait_acquire
 THUNK dt_stock_wait_swapchain
+THUNK dt_stock_create_sampler
+THUNK dt_stock_release_sampler
+THUNK dt_stock_bind_fragment_samplers
+THUNK dt_stock_fxaa_pass
+THUNK dt_stock_screenshot
 
 /* Live SDL dynapi slot jump (reads live *slot even after SDL_InitDynamicAPI) */
 .globl dt_stock_allowed_frames
@@ -33,6 +38,7 @@ dt_stock_allowed_frames:
 
 /* Direct SDL_GPU functions */
 THUNK dt_create_compute_pipeline
+THUNK dt_release_compute_pipeline
 THUNK dt_create_texture
 THUNK dt_release_texture
 THUNK dt_begin_compute
@@ -44,8 +50,11 @@ THUNK dt_end_compute
 THUNK dt_wait_gpu
 THUNK dt_create_gpu_shader
 THUNK dt_create_graphics_pipeline
+THUNK dt_release_graphics_pipeline
 THUNK dt_release_gpu_shader
 THUNK dt_end_render
+THUNK dt_acquire_cmdbuf
+THUNK dt_push_fragment_uniform
 
 /* Game engine, mesh, settings, and UI functions */
 THUNK dt_stock_mesh_draw

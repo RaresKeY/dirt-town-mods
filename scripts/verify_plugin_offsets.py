@@ -32,7 +32,8 @@ BUILD_SHAS: dict[str, str] = {
 }
 SHA_TO_BUILD: dict[str, str] = {v: k for k, v in BUILD_SHAS.items()}
 
-HOST_MAX_HOOKS = 128
+HOST_MAX_HOOKS = 512
+HOST_MAX_GRAPHICS_ROWS = 64
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
     "27184849": (0x12D99E7, 0x130A2A0),
@@ -40,9 +41,26 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
 }
 
 AUDITED_MODS: tuple[str, ...] = (
+    "asset-overlay",
     "core-optimizations",
     "multiplayer-optimizations",
+    "dlss",
+    "fsr",
+    "materials",
+    "ingame-control",
+    "outlines",
+    "resolution-picker",
+    "tow-optimization",
+    "engine-sounds",
+    "vehicle-framework",
+    "qh400-helicopter",
+    "vehicle-optimization",
 )
+
+NON_CONFLICTING_STACKS: dict[str, tuple[str, ...]] = {
+    "dlss-full": tuple(m for m in AUDITED_MODS if m != "fsr"),
+    "fsr-full": tuple(m for m in AUDITED_MODS if m != "dlss"),
+}
 
 
 @dataclass(frozen=True)
@@ -88,6 +106,18 @@ class PeImage:
         if off is None or off + n > len(self.raw):
             return None
         return self.raw[off : off + n]
+
+    def read_u64_rva(self, rva: int) -> int | None:
+        b = self.read_rva(rva, 8)
+        if b is None:
+            return None
+        return struct.unpack_from("<Q", b, 0)[0]
+
+    def section_for_rva(self, rva: int) -> str | None:
+        for sec in self.sections:
+            if sec.va <= rva < sec.va + max(sec.vsize, sec.rsize):
+                return sec.name
+        return None
 
 
 def _strip_comments(text: str) -> str:
@@ -135,6 +165,10 @@ def _eval_int(expr: str, scalars: dict[str, int]) -> int:
     e = expr.strip()
     if e in scalars:
         return scalars[e]
+    if e == "true":
+        return 1
+    if e == "false":
+        return 0
     if "+" in e:
         return sum(_eval_int(p, scalars) for p in e.split("+"))
     m_sizeof = re.match(r"^sizeof\s*\(\s*([\w.->]+)\s*\)$", e)
@@ -145,9 +179,9 @@ def _eval_int(expr: str, scalars: dict[str, int]) -> int:
 
 
 def _parse_profile_structs(clean: str, scalars: dict[str, int]) -> dict[str, dict[str, object]]:
-    """Parse `struct FooProfile { ... };` and `constexpr FooProfile kFoo27184849 = { ... };`."""
+    """Parse `struct Foo(Profile|BuildTable) { ... };` and matching constexpr build tables."""
     struct_fields: dict[str, list[tuple[str, str, int | None]]] = {}
-    for sm in re.finditer(r"struct\s+(\w+Profile)\s*\{", clean):
+    for sm in re.finditer(r"struct\s+(\w+(?:Profile|BuildTable))\s*\{", clean):
         sname = sm.group(1)
         body, _ = _extract_balanced(clean, sm.end() - 1, "{", "}")
         fields: list[tuple[str, str, int | None]] = []
@@ -155,14 +189,14 @@ def _parse_profile_structs(clean: str, scalars: dict[str, int]) -> dict[str, dic
             stmt = stmt.strip()
             if not stmt:
                 continue
-            fm = re.match(r"^(uint32_t|size_t|uint8_t)\s+(\w+)(?:\[(\d+)\])?$", stmt)
+            fm = re.match(r"^(uint32_t|int32_t|uint64_t|size_t|uint8_t|bool)\s+(\w+)(?:\[(\d+)\])?$", stmt)
             if fm:
                 ftype, fname, arr_n = fm.group(1), fm.group(2), fm.group(3)
                 fields.append((ftype, fname, int(arr_n) if arr_n else None))
         struct_fields[sname] = fields
 
     profiles: dict[str, dict[str, object]] = {}
-    for vm in re.finditer(r"constexpr\s+(\w+Profile)\s+(\w+)\s*=\s*\{", clean):
+    for vm in re.finditer(r"constexpr\s+(\w+(?:Profile|BuildTable))\s+(\w+)\s*=\s*\{", clean):
         sname, vname = vm.group(1), vm.group(2)
         if sname not in struct_fields:
             continue
@@ -195,9 +229,21 @@ def _parse_file_consts(clean: str, extra_scalars: dict[str, int] | None = None):
             scalars[m.group(1)] = _eval_int(m.group(2), scalars)
         except Exception:
             pass
-    for m in re.finditer(r"constexpr\s+uint8_t\s+(\w+)\s*\[[^\]]*\]\s*=\s*\{([^}]+)\}\s*;", clean):
+    for m in re.finditer(r"(?:constexpr|const)\s+uint8_t\s+(\w+)\s*\[[^\]]*\]\s*=\s*\{([^}]+)\}\s*;", clean):
         vals = [_eval_int(x, scalars) for x in m.group(2).split(",") if x.strip()]
         byte_arrays[m.group(1)] = bytes(vals)
+    # Single-byte const uint8_t declarations (e.g., `const uint8_t d0_exp = 4u, d0_new = 5u;`)
+    for m in re.finditer(r"(?:constexpr|const)\s+uint8_t\s+([^;{]+);", clean):
+        decl = m.group(1)
+        if "[" in decl or "*" in decl:
+            continue
+        for part in decl.split(","):
+            pm = re.match(r"^\s*(\w+)\s*=\s*([^,]+)$", part.strip())
+            if pm:
+                try:
+                    byte_arrays[pm.group(1)] = bytes([_eval_int(pm.group(2), scalars) & 0xFF])
+                except Exception:
+                    pass
     for m in re.finditer(r"constexpr\s+uint32_t\s+(\w+)\s*\[[^\]]*\]\s*=\s*\{([^}]+)\}\s*;", clean):
         vals = [_eval_int(x, scalars) for x in m.group(2).split(",") if x.strip()]
         u32_arrays[m.group(1)] = vals
@@ -209,42 +255,70 @@ def _parse_file_consts(clean: str, extra_scalars: dict[str, int] | None = None):
 class HookOp:
     mod: str
     file: str
-    kind: str  # patch_bytes, hook_jump, hook_call
+    kind: str  # patch_bytes, hook_jump, hook_call, hook_sdl_thunk, register_graphics_row
     rva: int
     length: int
     expected_bytes: bytes | None = None
     expected_target: int | None = None
+    replacement_bytes: bytes | None = None
     detail: str = ""
 
 
+_PROF_PREFIXES = ("p.", "g_gpu_prof->", "g_chain_net_prof->", "tbl->", "g_build->")
+
+
 def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str, object]], list[str]]:
-    """Collect every expanded hook/patch operation for `build_id` from audited plugins."""
+    """Collect every expanded hook/patch operation for `build_id` from all audited native plugins."""
     ops: list[HookOp] = []
     all_profiles: dict[str, dict[str, object]] = {}
     parse_errors: list[str] = []
 
-    shared_scalars: dict[str, int] = {}
     for mod in AUDITED_MODS:
+        mod_scalars: dict[str, int] = {}
         for hp in sorted((ROOT / "mods" / mod / "src").glob("*.h")):
-            clean = _strip_comments(hp.read_text(encoding="utf-8"))
-            sc, _, _, _ = _parse_file_consts(clean, shared_scalars)
-            shared_scalars.update(sc)
+            clean = _strip_comments(hp.read_text(encoding="utf-8", errors="ignore"))
+            sc, _, _, _ = _parse_file_consts(clean, mod_scalars)
+            mod_scalars.update(sc)
 
-    for mod in AUDITED_MODS:
         for cp in sorted((ROOT / "mods" / mod / "src").glob("*.cpp")):
             fname = cp.name
-            clean = _strip_comments(cp.read_text(encoding="utf-8"))
-            scalars, byte_arrays, u32_arrays, profiles = _parse_file_consts(clean, shared_scalars)
-            all_profiles.update(profiles)
+            clean = _strip_comments(cp.read_text(encoding="utf-8", errors="ignore"))
+            scalars, byte_arrays, u32_arrays, profiles = _parse_file_consts(clean, mod_scalars)
+            for pname, pval in profiles.items():
+                if pname.startswith("kBuild"):
+                    all_profiles[f"{mod}:{pname}"] = pval
+                else:
+                    all_profiles[pname] = pval
 
-            # Select active profile for this build (if file defines a *27184849 / *27140130 profile)
+            # Select active profile for this build (if file defines a *27184849 / *27140130 profile/table)
             active_prof: dict[str, object] = {}
             for pname, pval in profiles.items():
                 if pname.endswith(build_id):
                     active_prof = pval
                     break
 
-            # Detect local profile reference variables (`p.` or `g_gpu_prof->`)
+            def resolve_scalar(expr: str) -> int:
+                e = expr.strip()
+                if e.startswith(_PROF_PREFIXES):
+                    field = e.split(".")[-1].split("->")[-1]
+                    val = active_prof[field]
+                    assert isinstance(val, int)
+                    return val
+                if "+" in e:
+                    return sum(resolve_scalar(p) for p in e.split("+"))
+                return _eval_int(e, scalars)
+
+            # Resolve local const scalar aliases (e.g., `const uint32_t td = tbl->sdl_thunk_delta;`, `vuni = 0x135E720u + td;`)
+            for sm in re.finditer(r"const\s+(?:uint32_t|uintptr_t|size_t)\s+(\w+)\s*=\s*([^;]+);", clean):
+                vname, rhs = sm.group(1), sm.group(2).strip()
+                if vname in scalars:
+                    continue
+                try:
+                    scalars[vname] = resolve_scalar(rhs)
+                except Exception:
+                    pass
+
+            # Detect local profile reference variables (`p.`, `tbl->`, `g_build->`, etc.)
             loop_var_arrays: dict[tuple[int, int], tuple[str, list[int]]] = {}
             for lm in re.finditer(
                 r"for\s*\(\s*(?:const\s+)?uint32_t\s+(\w+)\s*:\s*([\w.>-]+)\s*\)\s*\{",
@@ -255,25 +329,18 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                 arr_vals: list[int] | None = None
                 if arr_expr in u32_arrays:
                     arr_vals = u32_arrays[arr_expr]
-                elif arr_expr.startswith(("p.", "g_gpu_prof->", "g_chain_net_prof->")):
+                elif arr_expr.startswith(_PROF_PREFIXES):
                     field = arr_expr.split(".")[-1].split("->")[-1]
                     if field in active_prof and isinstance(active_prof[field], list):
                         arr_vals = active_prof[field]  # type: ignore[assignment]
                 if arr_vals is not None:
                     loop_var_arrays[(lm.start(), end_idx)] = (var, arr_vals)
 
-            def resolve_scalar(expr: str) -> int:
-                e = expr.strip()
-                if e.startswith(("p.", "g_gpu_prof->", "g_chain_net_prof->")):
-                    field = e.split(".")[-1].split("->")[-1]
-                    val = active_prof[field]
-                    assert isinstance(val, int)
-                    return val
-                return _eval_int(e, scalars)
-
             def resolve_bytes(expr: str) -> bytes:
                 e = expr.strip()
-                if e.startswith(("p.", "g_gpu_prof->", "g_chain_net_prof->")):
+                if e.startswith("&"):
+                    e = e[1:].strip()
+                if e.startswith(_PROF_PREFIXES):
                     field = e.split(".")[-1].split("->")[-1]
                     val = active_prof[field]
                     assert isinstance(val, bytes)
@@ -282,14 +349,13 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
 
             def resolve_rvas(expr: str, pos: int) -> list[int]:
                 e = expr.strip()
-                # Handle p.arr[0] (literal index) vs p.arr[i] (loop variable)
                 idx_m = re.match(r"^([\w.>-]+)\s*\[\s*(\w+)\s*\]$", e)
                 if idx_m:
                     base, idx_tok = idx_m.group(1), idx_m.group(2)
                     arr_vals: list[int] | None = None
                     if base in u32_arrays:
                         arr_vals = u32_arrays[base]
-                    elif base.startswith(("p.", "g_gpu_prof->", "g_chain_net_prof->")):
+                    elif base.startswith(_PROF_PREFIXES):
                         field = base.split(".")[-1].split("->")[-1]
                         val = active_prof[field]
                         assert isinstance(val, list)
@@ -325,21 +391,42 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                 if (lm.start(), end_idx) not in loop_var_arrays and arr_expr in u32_arrays:
                     loop_var_arrays[(lm.start(), end_idx)] = (var, u32_arrays[arr_expr])
 
-            for m in re.finditer(r"api->(patch_bytes|hook_jump|hook_call)\s*\(", clean):
+            for m in re.finditer(
+                r"api->(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row)\s*\(",
+                clean,
+            ):
                 kind = m.group(1)
                 argstr, _ = _extract_balanced(clean, m.end() - 1, "(", ")")
                 args = _split_top_level(argstr)
                 try:
                     if kind == "patch_bytes":
-                        rva_expr, exp_expr, _rep_expr, len_expr = args
+                        rva_expr, exp_expr, rep_expr, len_expr = args
                         exp_b = resolve_bytes(exp_expr)
+                        rep_b: bytes | None = None
+                        try:
+                            rep_b = resolve_bytes(rep_expr)
+                        except Exception:
+                            rep_b = None
                         try:
                             n = resolve_scalar(len_expr)
                         except KeyError:
                             n = len(exp_b)
                         exp_b = exp_b[:n]
+                        if rep_b is not None:
+                            rep_b = rep_b[:n]
                         for rva in resolve_rvas(rva_expr, m.start()):
-                            ops.append(HookOp(mod, fname, kind, rva, len(exp_b), expected_bytes=exp_b, detail=exp_expr))
+                            ops.append(
+                                HookOp(
+                                    mod,
+                                    fname,
+                                    kind,
+                                    rva,
+                                    len(exp_b),
+                                    expected_bytes=exp_b,
+                                    replacement_bytes=rep_b,
+                                    detail=exp_expr,
+                                )
+                            )
                     elif kind == "hook_jump":
                         rva_expr, exp_expr, len_expr, _rep_expr, _cont_expr = args
                         exp_b = resolve_bytes(exp_expr)
@@ -354,15 +441,83 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         call_expr, target_expr, _rep_expr, _orig_expr = args
                         tgt = resolve_scalar(target_expr)
                         for rva in resolve_rvas(call_expr, m.start()):
+                            if rva == 0:
+                                continue  # Build-guarded optional/unused slot (e.g. site != 0u / < count)
                             ops.append(HookOp(mod, fname, kind, rva, 5, expected_target=tgt, detail=f"->0x{tgt:X}"))
+                    elif kind == "hook_sdl_thunk":
+                        thunk_expr, slot_expr, _rep_expr, _orig_expr = args
+                        slot = resolve_scalar(slot_expr)
+                        for rva in resolve_rvas(thunk_expr, m.start()):
+                            ops.append(HookOp(mod, fname, kind, rva, 7, expected_target=slot, detail=f"slot=0x{slot:X}"))
+                    elif kind == "register_graphics_row":
+                        ops.append(HookOp(mod, fname, kind, 0, 0, detail=args[0] if args else ""))
                 except Exception as exc:
                     parse_errors.append(f"{mod}/{fname} {kind}({argstr[:80]}): {exc}")
 
     return ops, all_profiles, parse_errors
 
 
+def check_stack_overlaps_and_budget(ops: list[HookOp], stack_name: str, stack_mods: tuple[str, ...]) -> tuple[list[str], dict[str, int]]:
+    """Verify zero illegal byte-range collisions & host caps across a non-conflicting mod stack."""
+    errors: list[str] = []
+    stack_set = set(stack_mods)
+    s_ops = [o for o in ops if o.mod in stack_set]
+
+    code_ops = [o for o in s_ops if o.kind != "register_graphics_row"]
+    sorted_ops = sorted(code_ops, key=lambda o: (o.rva, o.length, o.mod))
+    for i, a in enumerate(sorted_ops):
+        for b in sorted_ops[i + 1 :]:
+            if b.rva >= a.rva + a.length:
+                break
+            # Exact-RVA legal multi-mod sharing rules (matching host/host.cpp & host/host_core.h):
+            if a.rva == b.rva and a.length == b.length:
+                if a.kind == "hook_call" and b.kind == "hook_call":
+                    if a.expected_target != b.expected_target:
+                        errors.append(
+                            f"[{stack_name}] CHAIN TARGET MISMATCH @ 0x{a.rva:X}: "
+                            f"{a.mod}->0x{a.expected_target:X} vs {b.mod}->0x{b.expected_target:X}"
+                        )
+                    continue
+                if a.kind == "hook_sdl_thunk" and b.kind == "hook_sdl_thunk":
+                    if a.expected_target != b.expected_target:
+                        errors.append(
+                            f"[{stack_name}] THUNK SLOT MISMATCH @ 0x{a.rva:X}: "
+                            f"{a.mod}->0x{a.expected_target:X} vs {b.mod}->0x{b.expected_target:X}"
+                        )
+                    continue
+                if a.kind == "patch_bytes" and b.kind == "patch_bytes":
+                    if a.expected_bytes == b.expected_bytes and a.replacement_bytes == b.replacement_bytes:
+                        continue
+            errors.append(
+                f"[{stack_name}] OVERLAP {a.mod}/{a.file} {a.kind} [0x{a.rva:X}..0x{a.rva+a.length:X}) vs "
+                f"{b.mod}/{b.file} {b.kind} [0x{b.rva:X}..0x{b.rva+b.length:X})"
+            )
+
+    uniq_call = len({o.rva for o in s_ops if o.kind == "hook_call"})
+    uniq_jump = len({o.rva for o in s_ops if o.kind == "hook_jump"})
+    uniq_thunk = len({o.rva for o in s_ops if o.kind == "hook_sdl_thunk"})
+    n_patch = len({o.rva for o in s_ops if o.kind == "patch_bytes"})
+    n_gfx = sum(1 for o in s_ops if o.kind == "register_graphics_row")
+    if uniq_call + 1 > HOST_MAX_HOOKS:  # +1 for host graphics tail hook
+        errors.append(f"[{stack_name}] unique hook_call count {uniq_call + 1} exceeds host cap {HOST_MAX_HOOKS}")
+    if uniq_jump > HOST_MAX_HOOKS:
+        errors.append(f"[{stack_name}] unique hook_jump count {uniq_jump} exceeds host cap {HOST_MAX_HOOKS}")
+    if uniq_thunk > HOST_MAX_HOOKS:
+        errors.append(f"[{stack_name}] unique hook_sdl_thunk count {uniq_thunk} exceeds host cap {HOST_MAX_HOOKS}")
+    if n_gfx > HOST_MAX_GRAPHICS_ROWS:
+        errors.append(f"[{stack_name}] graphics rows {n_gfx} exceeds host cap {HOST_MAX_GRAPHICS_ROWS}")
+
+    return errors, {
+        "call": uniq_call,
+        "jump": uniq_jump,
+        "thunk": uniq_thunk,
+        "patch": n_patch,
+        "gfx_rows": n_gfx,
+    }
+
+
 def check_other_plugin_collisions(ops: list[HookOp]) -> list[str]:
-    """Ensure zero byte-range collisions with all sibling plugins under mods/."""
+    """Ensure zero byte-range collisions with any unaudited plugin directories under mods/."""
     mods_dir = ROOT / "mods"
     other_rvas: dict[str, set[int]] = {}
     for entry in sorted(mods_dir.iterdir()):
@@ -376,14 +531,22 @@ def check_other_plugin_collisions(ops: list[HookOp]) -> list[str]:
                     val = int(hm.group(1), 16)
                     if 0x1000 <= val <= 0x2000000:
                         rset.add(val)
-        other_rvas[entry.name] = rset
+        if rset:
+            other_rvas[entry.name] = rset
 
     collisions: list[str] = []
     for op in ops:
+        if op.kind == "register_graphics_row":
+            continue
         r0, r1 = op.rva, op.rva + op.length
+        chainable = op.kind in ("hook_call", "hook_sdl_thunk")
         for mod_name, rset in other_rvas.items():
             for rv in rset:
                 if r0 <= rv < r1:
+                    # Exact-site hook_call / hook_sdl_thunk sharing is chained by the host;
+                    # flag non-chainable ops (hook_jump, patch_bytes) and any mid-instruction overlap.
+                    if chainable and rv == r0:
+                        continue
                     collisions.append(
                         f"COLLISION {op.mod}/{op.file} {op.kind} [0x{r0:X}..0x{r1:X}) vs {mod_name} 0x{rv:X}"
                     )
@@ -514,6 +677,121 @@ def verify_disassembly_struct_contracts(
     else:
         passed.append("sim_hz_float==60.0f")
 
+    # 9. SteamConnection::pendingBytes devirtualization offsets (+0x138 / +0x150)
+    expect_dis(
+        "SteamConnection::pendingBytes +0x138/+0x150",
+        int(ghost["steam_pending_bytes_fn"]),  # type: ignore[arg-type]
+        0x20,
+        [("queue_a +0x138", r"0x138\("), ("queue_b +0x150", r"0x150\(")],
+    )
+
+    # 10. QH-400 Controls confirmed Reset-All site clears 0x130 immediately after reset call
+    qh_prof = profiles[f"qh400-helicopter:kBuild{build_id}"]
+    expect_dis(
+        "Controls confirmed reset-all call site",
+        int(qh_prof["controls_reset_confirm_site"]),  # type: ignore[arg-type]
+        0x20,
+        [("reset flag write +0x130", r"0x130\(")],
+    )
+
+    # 11. QH-400 ImGui::PopID RVA (0x1799CB0 + imgui_delta) must decrement IDStack.Size (+0x148), NOT PopFont!
+    qh_id = int(qh_prof["imgui_delta"])  # type: ignore[arg-type]
+    expect_dis(
+        "ImGui::PopID CurrentWindow(+0x1620)->IDStack.Size(+0x148)",
+        0x1799CB0 + qh_id,
+        0x28,
+        [("CurrentWindow +0x1620", r"0x1620\("), ("IDStack.Size +0x148", r"0x148\("), ("dec size", r"subl\s+\$0x1")],
+    )
+
+    # 12..19. Vehicle Framework & Engine Sounds binary struct, .refptr indirection, & return-ABI contracts
+    vf_prof = profiles.get(f"vehicle-framework:kBuild{build_id}")
+    es_prof = profiles.get(f"engine-sounds:kBuild{build_id}")
+    if vf_prof:
+        # Verify Jolt .refptr indirection levels for BOTH vehicle-framework and qh400-helicopter!
+        for label, field, target_sec, check_vtable_slot0 in (
+            ("JPH StaticCompoundShapeSettings vtable .refptr", "jph_static_compound_vtable_ptr", ".rdata", True),
+            ("JPH CompoundShapeSettings base vtable .refptr", "jph_compound_base_vtable_ptr", ".rdata", True),
+            ("JPH::Free .refptr -> .bss function-pointer slot", "jph_free_fn_ptr", ".bss", False),
+        ):
+            ref_rva = int(vf_prof[field])  # type: ignore[arg-type]
+            ref_sec = pe.section_for_rva(ref_rva)
+            ptr_va = pe.read_u64_rva(ref_rva)
+            if ref_sec != ".rdata" or ptr_va is None or ptr_va < pe.image_base:
+                errors.append(f"DISASM DRIFT [{label}]: expected .rdata .refptr at 0x{ref_rva:X}, got sec={ref_sec} val={ptr_va}")
+            else:
+                tgt_rva = ptr_va - pe.image_base
+                got_sec = pe.section_for_rva(tgt_rva)
+                if got_sec != target_sec:
+                    errors.append(
+                        f"DISASM DRIFT [{label}]: .refptr 0x{ref_rva:X} points to 0x{tgt_rva:X} in '{got_sec}', expected '{target_sec}'"
+                    )
+                elif check_vtable_slot0:
+                    slot0_va = pe.read_u64_rva(tgt_rva + 0x10)
+                    slot0_sec = pe.section_for_rva(slot0_va - pe.image_base) if (slot0_va and slot0_va >= pe.image_base) else None
+                    if slot0_sec != ".text":
+                        errors.append(
+                            f"DISASM DRIFT [{label}]: vtable *ptr+0x10 slot0 points to '{slot0_sec}', expected '.text'"
+                        )
+                    else:
+                        passed.append(label)
+                else:
+                    passed.append(label)
+
+    if build_id == "27184849" and vf_prof and es_prof:
+        bal_off = int(vf_prof["off_world_credits"])  # type: ignore[arg-type]
+        expect_dis(
+            f"World::balance UI +0x{bal_off:X} (not Rb_tree +0x11428)",
+            0x7CF830,
+            0x28,
+            [(f"vmovsd balance +0x{bal_off:x}", rf"vmovsd\s+0x{bal_off:x}\(")],
+        )
+        mtx_off = int(es_prof["off_audio_mutex"])  # type: ignore[arg-type]
+        expect_dis(
+            f"AudioManager MixBlock mutex +0x{mtx_off:X} lock/unlock & float peak return",
+            0xA5C020,
+            0x80,
+            [
+                (f"mutex +0x{mtx_off:x}", rf"0x{mtx_off:x}\("),
+                ("mutex_lock", r"callq\s+0x1418d40c0"),
+                ("mutex_unlock", r"callq\s+0x1418d42f0"),
+                ("mix_block", r"callq\s+0x140a58ed0"),
+                ("float peak vmaxss", r"vmaxss\s+.*%xmm0"),
+            ],
+        )
+        expect_dis(
+            "AudioVoice stereo gain smoothing +0x3C/+0x40/+0x44/+0x48/+0x4C/+0x50",
+            0xA5A2D8,
+            0x48,
+            [
+                ("cur_L +0x3c", r"0x3c\("),
+                ("aim_L +0x40", r"0x40\("),
+                ("alpha_L +0x44", r"0x44\("),
+                ("cur_R +0x48", r"0x48\("),
+                ("aim_R +0x4c", r"0x4c\("),
+                ("alpha_R +0x50", r"0x50\("),
+            ],
+        )
+        expect_dis(
+            "SerializeSave SaveData site std::string +0x00/+0x08/+0x20",
+            int(vf_prof["serialize_save_target"]) + 0xB0,  # type: ignore[operator]
+            0x60,
+            [("site_uid +0x20", r"0x20\(%rax\)"), ("site_len +0x8", r"0x8\(%rax\)")],
+        )
+        site_sig_rva = int(vf_prof["world_compute_site_sig"])  # type: ignore[arg-type]
+        site_dir_off = int(vf_prof["off_world_site_dir"])  # type: ignore[arg-type]
+        expect_dis(
+            f"World::computeSiteSignature loads World+0x{site_dir_off:X}",
+            site_sig_rva,
+            0x30,
+            [(f"site_dir +0x{site_dir_off:x}", rf"0x{site_dir_off:x}\(")],
+        )
+        expect_dis(
+            "ImGui::SetNextWindowPos takes ImVec2 by ref + cond",
+            int(vf_prof["ui_set_next_window_pos"]),  # type: ignore[arg-type]
+            0x38,
+            [("pos ref (%rcx)", r"movq\s+\(%rcx\)"), ("pivot ref (%r8)", r"movq\s+\(%r8\)")],
+        )
+
     return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
 
@@ -546,8 +824,10 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
         if got != g_tgt:
             errors.append(f"HOST graphics tail hook @ 0x{g_call:X}: expected 0x{g_tgt:X} got 0x{got:X}")
 
-    # Verify every hook/patch op against PE bytes
+    # Verify every hook/patch/SDL-thunk op across all 10 plugins against PE bytes
     for op in ops:
+        if op.kind == "register_graphics_row":
+            continue
         actual = pe.read_rva(op.rva, op.length)
         if op.kind in ("patch_bytes", "hook_jump"):
             assert op.expected_bytes is not None
@@ -570,64 +850,79 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
                         f"MISMATCH {op.mod}/{op.file} hook_call 0x{op.rva:X}: "
                         f"exp=0x{op.expected_target:X} got=0x{got_tgt:X}"
                     )
+        elif op.kind == "hook_sdl_thunk":
+            assert op.expected_target is not None
+            if actual is None or actual[:3] != b"\x48\xff\x25":
+                errors.append(
+                    f"BAD THUNK {op.mod}/{op.file} hook_sdl_thunk 0x{op.rva:X}: got={actual.hex() if actual else None}"
+                )
+            else:
+                rel = struct.unpack_from("<i", actual, 3)[0]
+                got_slot = (op.rva + 7 + rel) & 0xFFFFFFFF
+                if got_slot != op.expected_target:
+                    errors.append(
+                        f"MISMATCH {op.mod}/{op.file} hook_sdl_thunk 0x{op.rva:X}: "
+                        f"exp_slot=0x{op.expected_target:X} got_slot=0x{got_slot:X}"
+                    )
 
-    # Internal overlap check
-    sorted_ops = sorted(ops, key=lambda o: (o.rva, o.length))
-    for a, b in zip(sorted_ops, sorted_ops[1:]):
-        if a.rva + a.length > b.rva:
-            errors.append(
-                f"OVERLAP {a.mod}/{a.file} [0x{a.rva:X}..0x{a.rva+a.length:X}) vs "
-                f"{b.mod}/{b.file} [0x{b.rva:X}..0x{b.rva+b.length:X})"
-            )
+    # Multi-mod stack overlap & host-budget checks for BOTH non-conflicting full stacks
+    stack_summaries: list[str] = []
+    for sname, smods in NON_CONFLICTING_STACKS.items():
+        s_errs, counts = check_stack_overlaps_and_budget(ops, sname, smods)
+        errors.extend(s_errs)
+        stack_summaries.append(
+            f"{sname}[call={counts['call']}/{HOST_MAX_HOOKS},jump={counts['jump']}/{HOST_MAX_HOOKS},"
+            f"thunk={counts['thunk']}/{HOST_MAX_HOOKS},patch={counts['patch']},gfx={counts['gfx_rows']}/{HOST_MAX_GRAPHICS_ROWS}]"
+        )
 
-    # Cross-plugin collision check
+    # Unaudited plugin collision check
     errors.extend(check_other_plugin_collisions(ops))
-
-    # Host hook limit check
-    n_call = sum(1 for o in ops if o.kind == "hook_call")
-    n_jump = sum(1 for o in ops if o.kind == "hook_jump")
-    n_patch = sum(1 for o in ops if o.kind == "patch_bytes")
-    if n_call > HOST_MAX_HOOKS:
-        errors.append(f"hook_call count {n_call} exceeds host cap {HOST_MAX_HOOKS}")
-    if n_jump > HOST_MAX_HOOKS:
-        errors.append(f"hook_jump count {n_jump} exceeds host cap {HOST_MAX_HOOKS}")
 
     # Disassembly struct-offset contract checks
     dis_errs, dis_notes = verify_disassembly_struct_contracts(pe, build_id, profiles)
     errors.extend(dis_errs)
 
     print(
-        f"  ops={len(ops)} (hook_call={n_call}/{HOST_MAX_HOOKS}, hook_jump={n_jump}/{HOST_MAX_HOOKS}, "
-        f"patch_bytes={n_patch}) | {'; '.join(dis_notes)}"
+        f"  mods={len(AUDITED_MODS)} ops={len(ops)} | {' '.join(stack_summaries)} | {'; '.join(dis_notes)}"
     )
     if errors:
         for e in errors:
             print(f"  [ERR] {e}")
         return 1
-    print(f"  [PASS] Build {build_id}: 0 byte/target mismatches, 0 overlaps, 0 cross-mod collisions, 0 struct-offset drifts.")
+    print(f"  [PASS] Build {build_id}: all {len(AUDITED_MODS)} plugins verified — 0 byte/target/thunk mismatches, 0 illegal overlaps, 0 struct-offset drifts.")
     return 0
 
 
 def run_self_test() -> int:
-    """Offline CI self-test (no game binary required): validate profile parsing, counts, overlaps, and collisions."""
+    """Offline CI self-test (no game binary required): validate all audited plugins' profile parsing, counts, overlaps, and host budgets."""
     rc = 0
     for build_id in ("27184849", "27140130"):
         ops, profiles, parse_errors = collect_plugin_ops(build_id)
         errs = list(parse_errors)
-        sorted_ops = sorted(ops, key=lambda o: (o.rva, o.length))
-        for a, b in zip(sorted_ops, sorted_ops[1:]):
-            if a.rva + a.length > b.rva:
-                errs.append(f"OVERLAP {a.mod}/{a.file} 0x{a.rva:X} vs {b.mod}/{b.file} 0x{b.rva:X}")
+        for sname, smods in NON_CONFLICTING_STACKS.items():
+            s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods)
+            errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
-        if len(ops) < 100:
-            errs.append(f"Expected >= 100 ops for build {build_id}, got {len(ops)}")
+        if len(ops) < 200:
+            errs.append(f"Expected >= 200 ops across all 10 plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
+            f"kOverlay{build_id}",
             f"kGrainGpu{build_id}",
             f"kCpuSim{build_id}",
             f"kMpCap{build_id}",
             f"kMpTerrain{build_id}",
             f"kMpGhost{build_id}",
             f"kMpChainNet{build_id}",
+            f"dlss:kBuild{build_id}",
+            f"fsr:kBuild{build_id}",
+            f"materials:kBuild{build_id}",
+            f"ingame-control:kBuild{build_id}",
+            f"outlines:kBuild{build_id}",
+            f"resolution-picker:kBuild{build_id}",
+            f"tow-optimization:kBuild{build_id}",
+            f"engine-sounds:kBuild{build_id}",
+            f"vehicle-framework:kBuild{build_id}",
+            f"qh400-helicopter:kBuild{build_id}",
         }
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:
@@ -638,7 +933,7 @@ def run_self_test() -> int:
                 print(f"  {e}")
             rc = 1
         else:
-            print(f"[PASS] self-test build {build_id}: {len(ops)} ops parsed, 0 overlaps, 0 cross-mod collisions.")
+            print(f"[PASS] self-test build {build_id}: {len(ops)} ops across {len(AUDITED_MODS)} plugins parsed, 0 illegal overlaps.")
     return rc
 
 

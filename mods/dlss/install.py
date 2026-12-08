@@ -12,15 +12,27 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
+import time
 
 
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+KNOWN_STOCK_BUILDS = {
+    "27184849": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "27140130": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+}
 NGX_NAME = "nvngx_dlss.dll"
 NGX_SHA256 = "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e"
 NGX_LABEL = "NVIDIA DLSS 310.9.16 Windows x64"
 HERE = Path(__file__).resolve().parent
+
+
+def stock_build_for_exe(exe: Path) -> str | None:
+    digest = sha256_file(exe)
+    for build_id, expected in KNOWN_STOCK_BUILDS.items():
+        if digest == expected:
+            return build_id
+    return None
 
 
 def sha256_file(path: Path) -> str:
@@ -32,7 +44,26 @@ def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".dt-tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _handle_remove_readonly(func, path, _exc_info) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+    func(path)
 
 
 def cmd_install(game_dir: Path, ngx_path: Path | None) -> None:
@@ -40,8 +71,12 @@ def cmd_install(game_dir: Path, ngx_path: Path | None) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    if sha256_file(exe) != STOCK_EXE_SHA256:
-        raise ValueError(f"Expected stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+    if stock_build_for_exe(exe) is None:
+        raise ValueError(
+            "Expected stock Dirt Town Steam build "
+            + " or ".join(KNOWN_STOCK_BUILDS)
+            + " dirttown.exe"
+        )
 
     dll_src = HERE / "dlss.dll"
     manifest_src = HERE / "mod.json"
@@ -62,15 +97,18 @@ def cmd_install(game_dir: Path, ngx_path: Path | None) -> None:
     print(f"Installed Dirt Town DLSS & DLAA plugin into {mod_dst} (dirttown.exe untouched).")
     if not (game_dir / "version.dll").is_file():
         print("Note: Install Dirt Town Native Mod Loader (version.dll) into the game folder to activate plugins.")
-    if not (game_dir / NGX_NAME).is_file():
-        print(f"Note: Place {NGX_NAME} ({NGX_LABEL}) beside dirttown.exe to enable DLSS/DLAA.")
+    if not (game_dir / NGX_NAME).is_file() and not (mod_dst / NGX_NAME).is_file():
+        print(f"Note: Place {NGX_NAME} ({NGX_LABEL}) beside dirttown.exe or in mods/dlss/ to enable DLSS/DLAA.")
 
 
 def cmd_uninstall(game_dir: Path) -> None:
     game_dir = game_dir.expanduser().resolve()
     mod_dst = game_dir / "mods" / "dlss"
     if mod_dst.is_dir() and not mod_dst.is_symlink():
-        shutil.rmtree(mod_dst)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(mod_dst, onexc=_handle_remove_readonly)
+        else:
+            shutil.rmtree(mod_dst, onerror=_handle_remove_readonly)
     print(f"Removed {mod_dst}.")
 
 
@@ -80,11 +118,12 @@ def cmd_status(game_dir: Path) -> None:
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     print(f"Game folder : {game_dir}")
-    print(f"dirttown.exe: {'stock build ' + BUILD_ID if sha256_file(exe) == STOCK_EXE_SHA256 else 'other build'}")
+    build_id = stock_build_for_exe(exe)
+    print(f"dirttown.exe: {'stock build ' + build_id if build_id else 'other build'}")
     print(f"Runtime host: {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
     print(f"DLSS plugin : {'installed' if (game_dir / 'mods/dlss/dlss.dll').is_file() else 'not installed'}")
-    ngx = game_dir / NGX_NAME
-    print(f"NVIDIA DLL  : {'verified' if ngx.is_file() and sha256_file(ngx) == NGX_SHA256 else ('present (unverified)' if ngx.is_file() else 'missing')}")
+    ngx = next((p for p in (game_dir / NGX_NAME, game_dir / "mods" / "dlss" / NGX_NAME) if p.is_file()), None)
+    print(f"NVIDIA DLL  : {'verified' if ngx and sha256_file(ngx) == NGX_SHA256 else ('present (unverified)' if ngx else 'missing')}")
 
 
 def main() -> int:

@@ -291,6 +291,8 @@ void test_16p_tables_and_routing() {
     assert(!replay_window_accept_ref(w, 100u));
     assert(replay_window_accept_ref(w, 2000u));
     assert(!replay_window_accept_ref(w, 900u));
+    // Regression: diff == INT32_MIN (seq == high_seq ^ 0x80000000u) must reject with zero signed-negation UB.
+    assert(!replay_window_accept_ref(w, 2000u ^ 0x80000000u));
 
     // Avatar 2-digit SSO rewrite.
     const char* exp_names[7] = {
@@ -367,6 +369,8 @@ void test_f1_p2p_sync_and_16bit_relay_suppression() {
     // Zero host relay between slots 9 <-> 14!
     assert(should_suppress_relay_16(true, 9u, 14u, st.peer_p2p_mask16[9], st.peer_p2p_mask16[14]));
     assert(should_suppress_relay_16(true, 14u, 9u, st.peer_p2p_mask16[14], st.peer_p2p_mask16[9]));
+    // Self-slot suppression must always be false even if self-bit is set.
+    assert(!should_suppress_relay_16(true, 9u, 9u, 0xFFFFu, 0xFFFFu));
     // Non-relayable packet still relayed.
     assert(!should_suppress_relay_16(false, 9u, 14u, st.peer_p2p_mask16[9], st.peer_p2p_mask16[14]));
 
@@ -406,12 +410,16 @@ void test_f2_bed_deposit_reconcile_and_cleanup() {
     // With zero deposits from slots 8..15, 0xF2 encodes 0 bytes (zero wire overhead for <= 8p).
     assert(encode_ext_bed_seq_packet(host_st, wire, sizeof(wire)) == 0u);
 
-    // Reject slots < 8 (handled by stock) and slots >= 16 and bed_idx >= 256.
+    // Reject slots < 8 (handled by stock) and slots >= 16 and bed_idx >= kMaxExtBeds (512).
+    static_assert(kMaxExtBeds == kMaxGrainBeds, "ext_bed_seq must match kMaxGrainBeds (512)");
     assert(!ext_bed_deposit_accept(host_st, 0u, 0u, 1u, false));
     assert(!ext_bed_deposit_accept(host_st, 0u, 7u, 1u, false));
     assert(!ext_bed_deposit_accept(host_st, 0u, 16u, 1u, false));
     assert(!ext_bed_deposit_accept(host_st, 0u, 25u, 1u, true));
-    assert(!ext_bed_deposit_accept(host_st, 256u, 8u, 1u, false));
+    assert(!ext_bed_deposit_accept(host_st, kMaxExtBeds, 8u, 1u, false));
+    assert(ext_bed_deposit_accept(host_st, 511u, 15u, 1u, false));
+    assert(host_st.ext_bed_seq[511][7] == 1u);
+    clear_shared_state_for_slot(host_st, -1);
 
     // Accept monotonic deposits for every slot 8..15 across multiple beds.
     for (uint32_t s = 8u; s < 16u; ++s) {
@@ -459,9 +467,11 @@ void test_f2_bed_deposit_reconcile_and_cleanup() {
     // Out-of-range local slot rejected by ext_bed_reconcile_seq.
     assert(!ext_bed_reconcile_seq(client_st, 42u, 16u, auth42));
 
-    // Disconnect cleanup for slot 14 clears slot 14 across all beds & P2P/queue state, preserves slot 11!
-    host_st.peer_p2p_mask16[11] = 0x4000u;
-    host_st.peer_p2p_mask16[14] = 0x0800u;
+    // Disconnect cleanup for slot 14 clears slot 14 across all beds & P2P/queue state,
+    // strips bit 14 from other peers' P2P masks while preserving their other bits, and marks
+    // cleared beds dirty so 0xF2 transmits explicit zero resets to clients!
+    host_st.peer_p2p_mask16[11] = static_cast<uint16_t>((1u << 14) | (1u << 2));
+    host_st.peer_p2p_mask16[14] = static_cast<uint16_t>(1u << 11);
     host_st.peer_ext_p2p_capable[11] = 1u;
     host_st.peer_ext_p2p_capable[14] = 1u;
     host_st.peer_queued_bytes[14] = 64000u;
@@ -474,7 +484,20 @@ void test_f2_bed_deposit_reconcile_and_cleanup() {
     assert(((host_st.local_p2p_mask16 >> 11) & 1u) == 1u);
     assert(host_st.ext_bed_seq[3][14 - 8] == 0u && host_st.ext_bed_seq[42][14 - 8] == 0u);
     assert(host_st.ext_bed_seq[3][11 - 8] == 13u);
-    assert(host_st.peer_p2p_mask16[11] == 0x4000u);
+    assert(host_st.peer_p2p_mask16[11] == static_cast<uint16_t>(1u << 2));
+    assert(host_st.ext_bed_zero_dirty[42] == 1u);
+
+    // Bed 42 now has all-zero seq_hi[0..7], yet 0xF2 MUST still transmit it once so clients clear stale seq=7!
+    const size_t reset_len = encode_ext_bed_seq_packet(host_st, wire, sizeof(wire));
+    assert(reset_len == sizeof(ExtBedSeqHeader) + 2u * sizeof(ExtBedSeqEntry));
+    assert(decode_and_apply_ext_bed_seq_packet(client_st, wire, reset_len, true));
+    assert(ext_bed_reconcile_seq(client_st, 42u, 14u, auth42) && auth42 == 0u);
+    consume_ext_bed_zero_dirty(host_st, wire, reset_len);
+    assert(host_st.ext_bed_zero_dirty[42] == 0u);
+    assert(host_st.ext_bed_count == 4u); // trimmed trailing clean zero beds back down to bed 3 + 1!
+    // Next 0xF2 encodes ONLY bed 3 (bed 42 no longer consumes wire bandwidth).
+    const size_t post_reset_len = encode_ext_bed_seq_packet(host_st, wire, sizeof(wire));
+    assert(post_reset_len == sizeof(ExtBedSeqHeader) + 1u * sizeof(ExtBedSeqEntry));
 }
 
 void test_ghost_0b_stack_soa_differential_oracle() {
@@ -670,12 +693,20 @@ void test_mach05_single_pass_parity_and_zero_alloc() {
 }
 
 void test_transport_backoff_budget_and_shedding() {
-    // 1. Send rate scaling bounds.
+    // 1. Send rate scaling bounds + TFRC-preserving SendRateMin < SendRateMax invariants.
     assert(compute_scaled_send_rate_kbs(1024, 0u) == 4096);
     assert(compute_scaled_send_rate_kbs(1024, 8u) == 8192);
     assert(compute_scaled_send_rate_kbs(1024, 15u) == 11776);
     assert(compute_scaled_send_rate_kbs(1024, 30u) == 16384);
     assert(compute_scaled_send_rate_kbs(30000, 4u) == 16384);
+    for (int32_t req : {0, 128, 256, 512, 1024, 8192, 30000}) {
+        for (uint32_t peers : {0u, 4u, 8u, 15u, 32u}) {
+            const SteamSendRateBounds b = compute_steam_send_rate_bounds(req, peers);
+            assert(b.min_kbs >= kMinFloorSendRateKbs && b.min_kbs <= kMaxFloorSendRateKbs);
+            assert(b.max_kbs >= kMinScaledSendRateKbs && b.max_kbs <= kMaxScaledSendRateKbs);
+            assert(b.min_kbs < b.max_kbs);
+        }
+    }
 
     // 2. Packet classification (0x0B ghost batch naming fixed).
     uint8_t relay_tbl[0x31]{};
@@ -722,6 +753,11 @@ void test_transport_backoff_budget_and_shedding() {
             }
         }
     }
+    // Regression: extreme/uninitialized cur_backoff values must never trigger signed overflow UB.
+    assert(next_ghost_backoff(0, 15u, 100, 65536u) == 8);
+    assert(next_ghost_backoff(-50, 4u, 10, 0u) == 1);
+    assert(next_ghost_backoff(0x7FFFFFFF, 15u, 100, 65536u) == 8);
+    assert(next_ghost_backoff(static_cast<int32_t>(0x80000000u), 12u, 50, 0u) == 6);
 
     // 5. Priority shedding: 0% shedding of critical opcodes at ANY congestion level; 0x0B sheds at >=48 KiB or >=24 KiB reliable.
     const uint8_t critical_ops[] = {
@@ -756,13 +792,56 @@ void test_transport_backoff_budget_and_shedding() {
     assert(lim.should_poll(777u, false, 60u));
     assert(lim.skipped_calls == 59u);
 
-    // 7. Packet reserve estimators.
+    // Regression: forced hash-collision handles + full 64-connection table must suffer ZERO thrashing!
+    lim.reset();
+    clear_shared_state_for_slot(st, -1);
+    const uint32_t h_a = 100u;
+    // Find a distinct handle with the exact same hash bucket as h_a.
+    uint32_t h_b = h_a + 1u;
+    while (ConnInfoLimiter::slot_hash(h_b) != ConnInfoLimiter::slot_hash(h_a))
+        ++h_b;
+    lim.bind_handle_to_slot(h_a, 8u, &st);
+    lim.bind_handle_to_slot(h_b, 9u, &st);
+    lim.record_queue_depth(h_a, 50000u, 25000u, &st);
+    lim.record_queue_depth(h_b, 1000u, 500u, &st);
+    assert(st.peer_queued_bytes[8] == 50000u && st.peer_queued_bytes[9] == 1000u);
+    assert(lim.should_poll(h_a, false, 60u));
+    assert(lim.should_poll(h_b, false, 60u));
+    for (int t = 0; t < 59; ++t) {
+        assert(!lim.should_poll(h_a, false, 60u));
+        assert(!lim.should_poll(h_b, false, 60u));
+    }
+    assert(lim.should_poll(h_a, false, 60u));
+    assert(lim.should_poll(h_b, false, 60u));
+    // Rebinding must preserve both handles' cached queue depths (zero collision clobber).
+    st.peer_queued_bytes[8] = 0u;
+    st.peer_queued_bytes[9] = 0u;
+    lim.bind_handle_to_slot(h_a, 8u, &st);
+    lim.bind_handle_to_slot(h_b, 9u, &st);
+    assert(st.peer_queued_bytes[8] == 50000u && st.peer_queued_bytes[9] == 1000u);
+
+    // Full 64-handle capacity test: zero evictions across all 64 concurrent handles.
+    lim.reset();
+    for (uint32_t h = 1u; h <= kConnInfoCacheSize; ++h)
+        assert(lim.should_poll(h, false, 60u));
+    for (int t = 0; t < 59; ++t) {
+        for (uint32_t h = 1u; h <= kConnInfoCacheSize; ++h)
+            assert(!lim.should_poll(h, false, 60u));
+    }
+    assert(lim.skipped_calls == 59u * kConnInfoCacheSize);
+
+    // 7. Packet reserve estimators + overflow guards.
     assert(kStatusPkt6ExactBytes == 64u);
     assert(estimate_bed_packet_bytes(10u, 500u) == 16u + 1280u + 12000u);
     assert(estimate_pkt04_bytes(10u) == 64u);
     assert(estimate_pkt04_bytes(100u) == 405u);
     assert(estimate_pkt0e_bytes(16u) == 16u + 16u * 160u);
     assert(estimate_pkt30_bytes(200u) == 64u + 1200u);
+    assert(estimate_bed_packet_bytes(~static_cast<size_t>(0u), 1u) == kMaxPktReserveBytes);
+    assert(estimate_bed_packet_bytes(1u, ~static_cast<size_t>(0u)) == kMaxPktReserveBytes);
+    assert(estimate_pkt04_bytes(~static_cast<size_t>(0u)) == kMaxPktReserveBytes);
+    assert(estimate_pkt0e_bytes(~static_cast<size_t>(0u)) == kMaxPktReserveBytes);
+    assert(estimate_pkt30_bytes(~static_cast<size_t>(0u)) == kMaxPktReserveBytes);
 }
 
 void run_microbenchmarks() {

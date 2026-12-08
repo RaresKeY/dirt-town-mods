@@ -2,7 +2,9 @@
 
 namespace {
 
-constexpr unsigned max_skin_draws = 64;
+constexpr unsigned max_skin_draws = 160;
+constexpr unsigned skin_hash_slots = 512;
+constexpr unsigned skin_hash_mask = skin_hash_slots - 1;
 constexpr unsigned draw_record_bytes = 0x120;
 constexpr unsigned skin_pipeline_offsets[]{0xcb8, 0xd50, 0xce0, 0xce8};
 
@@ -32,6 +34,7 @@ struct SkinDraw {
 struct SkinFrame {
     uint64_t sequence;
     uint32_t count;
+    uint16_t slots[skin_hash_slots]; // 1-based draw index, 0 = empty
     SkinDraw draws[max_skin_draws];
 };
 struct SkinHistory {
@@ -46,7 +49,7 @@ struct SkinHistory {
     void* replay_pipeline;
     unsigned current;
 };
-static_assert(sizeof(SkinHistory) <= 704 * 1024);
+static_assert(sizeof(SkinHistory) <= 1792 * 1024);
 
 struct SkinStats {
     uint64_t sequence;
@@ -86,11 +89,47 @@ const AvatarDraw* avatar_for_record(const void* scene, const unsigned char* draw
     return match;
 }
 
+inline unsigned hash_skin_key(const SkinKey& key) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix(reinterpret_cast<uintptr_t>(key.vertex));
+    mix(reinterpret_cast<uintptr_t>(key.index));
+    mix(reinterpret_cast<uintptr_t>(key.rig));
+    mix(key.actor);
+    mix((static_cast<uint64_t>(key.mesh) << 32) | key.vertex_offset);
+    mix((static_cast<uint64_t>(key.index_offset) << 32) | key.count);
+    mix((static_cast<uint64_t>(key.first) << 32) | static_cast<uint32_t>(key.base_vertex));
+    return static_cast<unsigned>((h ^ (h >> 32)) & skin_hash_mask);
+}
+
 SkinDraw* find_skin_draw(SkinFrame& frame, const SkinKey& key) {
-    for (unsigned i = 0; i < frame.count; ++i)
-        if (frame.draws[i].key == key)
-            return &frame.draws[i];
+    if (frame.count == 0)
+        return nullptr;
+    unsigned slot = hash_skin_key(key);
+    for (unsigned probe = 0; probe < skin_hash_slots; ++probe) {
+        const uint16_t entry = frame.slots[slot];
+        if (entry == 0)
+            return nullptr;
+        auto& candidate = frame.draws[entry - 1];
+        if (candidate.key == key)
+            return &candidate;
+        slot = (slot + 1) & skin_hash_mask;
+    }
     return nullptr;
+}
+
+void insert_skin_slot(SkinFrame& frame, const SkinKey& key, uint16_t one_based_index) {
+    unsigned slot = hash_skin_key(key);
+    for (unsigned probe = 0; probe < skin_hash_slots; ++probe) {
+        if (frame.slots[slot] == 0) {
+            frame.slots[slot] = one_based_index;
+            return;
+        }
+        slot = (slot + 1) & skin_hash_mask;
+    }
 }
 
 bool changes_pose(const SkinDraw& current, const SkinDraw& previous) {
@@ -107,7 +146,20 @@ bool changes_pose(const SkinDraw& current, const SkinDraw& previous) {
     for (unsigned i = 0; i < 12; ++i)
         if (__builtin_fabsf(current.model_basis[i] - previous.model_basis[i]) > 1e-6f)
             return true;
-    for (unsigned i = 0; i < skin_palette_floats; ++i)
+    static_assert((skin_palette_floats * sizeof(float)) % sizeof(uint64_t) == 0);
+    const auto* a64 = reinterpret_cast<const uint64_t*>(current.bones);
+    const auto* b64 = reinterpret_cast<const uint64_t*>(previous.bones);
+    constexpr unsigned words = (skin_palette_floats * sizeof(float)) / sizeof(uint64_t);
+    unsigned diff_word = words;
+    for (unsigned w = 0; w < words; ++w) {
+        if (a64[w] != b64[w]) {
+            diff_word = w;
+            break;
+        }
+    }
+    if (diff_word == words)
+        return false;
+    for (unsigned i = diff_word * 2; i < skin_palette_floats; ++i)
         if (__builtin_fabsf(current.bones[i] - previous.bones[i]) > 1e-6f)
             return true;
     return false;
@@ -126,6 +178,7 @@ void begin_skin_capture(const void* scene, void* command, void* renderer, uint64
         skin.current ^= 1;
         skin.frames[skin.current].sequence = sequence;
         skin.frames[skin.current].count = 0;
+        __builtin_memset_inline(skin.frames[skin.current].slots, 0, sizeof(skin.frames[skin.current].slots));
         dt_skin_stats = {};
 #ifdef DT_VERIFY_SKIN
         dt_skin_stats.skin_only = 1;
@@ -192,9 +245,11 @@ void capture_skin_draw(void* pipeline, const BufferBinding& vertex, const Buffer
         ++dt_skin_stats.overflow;
         return;
     }
+    const uint16_t slot_id = static_cast<uint16_t>(frame.count + 1);
     auto& draw = frame.draws[frame.count++];
     draw.key = key;
     draw.duplicate = false;
+    insert_skin_slot(frame, key, slot_id);
     __builtin_memcpy_inline(draw.mvp, skin.transform, sizeof(draw.mvp));
     __builtin_memcpy_inline(draw.model_basis, skin.transform + 16, sizeof(draw.model_basis));
     __builtin_memcpy_inline(draw.bones, skin.palette, sizeof(draw.bones));
@@ -258,6 +313,8 @@ void publish_skin_frame(uint64_t sequence) {
 void clear_skin_device(void* device) {
     auto& skin = dt_skin_history;
     if (skin.pipeline_device == device) {
+        if (skin.replay_pipeline)
+            dt_release_graphics_pipeline(device, skin.replay_pipeline);
         skin.pipeline_device = nullptr;
         skin.replay_pipeline = nullptr;
     }

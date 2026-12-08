@@ -17,15 +17,33 @@ int _fltused = 0;
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t v;
+        __builtin_memcpy_inline(&v, s + i, 8);
+        __builtin_memcpy_inline(d + i, &v, 8);
+        i += 8;
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
+    }
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i)
-        d[i] = static_cast<uint8_t>(ch);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    while (i + 8 <= n) {
+        __builtin_memcpy_inline(d + i, &w, 8);
+        i += 8;
+    }
+    while (i < n) {
+        d[i] = b;
+        ++i;
+    }
     return dst;
 }
 
@@ -89,7 +107,7 @@ alignas(64) uint8_t dt_temporal_runtime[32];
 alignas(64) uint8_t dt_temporal_controls[32];
 alignas(64) uint8_t dt_rigid_history[2 * 1024 * 1024];
 alignas(64) uint8_t dt_tow_ranges[2048];
-alignas(64) uint8_t dt_skin_history[704 * 1024];
+alignas(64) uint8_t dt_skin_history[1792 * 1024];
 alignas(64) uint8_t dt_skin_stats[256];
 
 /* Indirect jump target pointers consumed by game_thunks.S and rigid-hooks.S. */
@@ -116,6 +134,7 @@ void* dt_ptr_stock_draw_indexed = nullptr;
 void* dt_ptr_stock_draw_primitives = nullptr;
 
 void* dt_ptr_dt_create_compute_pipeline = nullptr;
+void* dt_ptr_dt_release_compute_pipeline = nullptr;
 void* dt_ptr_dt_create_texture = nullptr;
 void* dt_ptr_dt_release_texture = nullptr;
 void* dt_ptr_dt_begin_compute = nullptr;
@@ -127,6 +146,7 @@ void* dt_ptr_dt_end_compute = nullptr;
 void* dt_ptr_dt_wait_gpu = nullptr;
 void* dt_ptr_dt_create_gpu_shader = nullptr;
 void* dt_ptr_dt_create_graphics_pipeline = nullptr;
+void* dt_ptr_dt_release_graphics_pipeline = nullptr;
 void* dt_ptr_dt_release_gpu_shader = nullptr;
 void* dt_ptr_dt_end_render = nullptr;
 
@@ -345,6 +365,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     // 1. Resolve all read-only game/SDL/UI RVAs relative to live ASLR exe_base.
     dt_ptr_sdl_allowed_frames_slot = api->resolve_rva(0x1AE74E8u + sd);
     dt_ptr_dt_create_compute_pipeline = api->resolve_rva(0x135C180u + td);
+    dt_ptr_dt_release_compute_pipeline = api->resolve_rva(0x135E8F0u + td);
     dt_ptr_dt_create_texture = api->resolve_rva(0x135C1E0u + td);
     dt_ptr_dt_release_texture = api->resolve_rva(0x135E940u + td);
     dt_ptr_dt_begin_compute = api->resolve_rva(0x135BD60u + td);
@@ -356,6 +377,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_wait_gpu = api->resolve_rva(0x135F9A0u + td);
     dt_ptr_dt_create_gpu_shader = api->resolve_rva(0x135C1D0u + td);
     dt_ptr_dt_create_graphics_pipeline = api->resolve_rva(0x135C1B0u + td);
+    dt_ptr_dt_release_graphics_pipeline = api->resolve_rva(0x135E910u + td);
     dt_ptr_dt_release_gpu_shader = api->resolve_rva(0x135E930u + td);
     dt_ptr_dt_end_render = api->resolve_rva(0x135C620u + td);
 

@@ -301,7 +301,7 @@ def build_portable_zip(
     out_dir.mkdir(parents=True, exist_ok=True)
     dest = out_dir / (dest_name or f"dirt-town-native-mod-loader-{version}-b{BUILD_ID}-windows-x64.zip")
     all_names = sorted(set(entries) | set(file_entries))
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name in all_names:
             if name in entries:
                 data, mode = entries[name]

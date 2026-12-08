@@ -1,0 +1,852 @@
+// Comprehensive Host-Side C++20 ASan+UBSan Test Suite for Dirt Town Vehicle Framework (Round 1 Expanded).
+// Verifies:
+//   1. Blueprint validity & cross-subsystem part index validation (QH-400, Skidsteer, Buggy)
+//   2. Animations (hydraulic lift/tilt, moving bucket hook, O(1) track spline, live wheel_radius spin, Inf/NaN guards)
+//   3. Collisions of all sorts (Box/Sphere/Capsule/Cylinder/ConvexHull/WalkableDeck/TriggerZone OBB, hidden module exclusion, dynamic damped tool scrape, water flood, AABB V2V impulse)
+//   4. Chain hooks & powered winch (namespaced markers disjoint from stock/QH-400, rated-pull break safety, slack reset)
+//   5. Stock reuse vs Custom mesh tracks & wheels switching + Quick-Attach Bucket <-> Pallet Forks XOR swap
+//   6. Live Engine Sounds Mod ("dt.engine_sounds") integration + graceful fallback RPM without engine-sounds
+//   7. Buy menu & paint shop exact credit conservation, safe spawn pad validation, 8-zone paint bounds
+//   8. Bidirectional QH-400 external plugin lifecycle (ghost spawn block, on_spawn/on_sync/on_paint/on_seat/on_despawn)
+//   9. 16-Player MP security & sync (creator-namespaced UIDs, anti-spoof 0xF3/0xF5, driver handoff tick reset,
+//      single active authority, multi-seat passengers, remote wheel/track/audio sync, late-joiner 0xF7 & Host relay,
+//      unreliable 0xF4 lane, Jolt cleanup callback)
+//  10. Vanilla <-> Modded VFSV v2 sidecar round-trip (worst-case 32-veh/512-owned sizing, elevated pad vs 25m deep pit,
+//      cross-save ownership reset, pose.visible sync, NaN/duplicate-UID/non-NUL corruption atomic rejection)
+
+#include "../../engine-sounds/src/engine_voice_pool.h"
+#include "../src/vf_world.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+struct MockTerrain {
+    float base_y = 10.0f;
+    float slope_x = 0.0f;
+    float water_y = -50.0f;
+    float origin_pit_depth = 0.0f;
+};
+
+static float mock_terrain_fn(double x, double z, float, void* ctx) {
+    const auto* t = static_cast<const MockTerrain*>(ctx);
+    float y = t->base_y + static_cast<float>(x) * t->slope_x;
+    if (t->origin_pit_depth > 0.0f && x > -5.0 && x < 5.0 && z > -5.0 && z < 5.0) {
+        y -= t->origin_pit_depth;
+    }
+    return y;
+}
+
+static float mock_water_fn(double, double, float, void* ctx) {
+    return static_cast<const MockTerrain*>(ctx)->water_y;
+}
+
+// Live in-process DtEngineSoundsApi backed by our real EngineVoicePool
+static dt_eng_mod::EngineVoicePool g_test_audio_pool{};
+static uint32_t ta_acquire(const char* id) { return g_test_audio_pool.acquire_voice(id); }
+static void ta_release(uint32_t h) { g_test_audio_pool.release_voice(h); }
+static uint8_t ta_set_prof(uint32_t h, const char* id) { return g_test_audio_pool.set_voice_profile(h, id) ? 1u : 0u; }
+static uint8_t ta_reg_bank(const char* id, const char* dir, const DtEngineVoiceConfig* c) {
+    return (id && c && g_test_audio_pool.register_custom_profile(id, dir, *c)) ? 1u : 0u;
+}
+static void ta_update(uint32_t h, const DtEngineVoiceInput* in) { if (in) g_test_audio_pool.update_voice(h, *in); }
+static void ta_shot(uint32_t h, uint32_t k, float s) { g_test_audio_pool.trigger_oneshot(h, k, s); }
+static uint8_t ta_tel(uint32_t h, DtEngineVoiceTelemetry* out) { return (out && g_test_audio_pool.get_voice_telemetry(h, *out)) ? 1u : 0u; }
+static uint32_t ta_pcount() { return g_test_audio_pool.profile_count; }
+static const char* ta_pid(uint32_t i) { return i < g_test_audio_pool.profile_count ? g_test_audio_pool.profiles[i].id : nullptr; }
+static void ta_set_gain(float g) { g_test_audio_pool.settings.master_gain = g; }
+static float ta_get_gain() { return g_test_audio_pool.settings.master_gain; }
+static void ta_set_smode(uint32_t m) { g_test_audio_pool.settings.stock_mode = m; }
+static uint32_t ta_get_smode() { return g_test_audio_pool.settings.stock_mode; }
+static uint32_t ta_vcount() { return g_test_audio_pool.count_in_use_voices(); }
+
+static const DtEngineSoundsApi g_test_eng_api = {
+    DT_ENGINE_SOUNDS_API_VERSION, sizeof(DtEngineSoundsApi),
+    ta_acquire, ta_release, ta_set_prof, ta_reg_bank,
+    ta_update, ta_shot, ta_tel, ta_pcount, ta_pid,
+    ta_set_gain, ta_get_gain, ta_set_smode, ta_get_smode, ta_vcount,
+};
+
+struct NetHub {
+    struct PeerNode {
+        int32_t slot;
+        dt_vf::VehicleFrameworkWorld* world;
+    };
+    struct Captured {
+        int32_t from_slot;
+        int32_t target_slot;
+        bool reliable;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<PeerNode> peers;
+    std::vector<Captured> log;
+    bool star_only = false; // If true, non-hosts ONLY transmit to Host (slot 0) — zero direct P2P!
+};
+
+struct HubSender {
+    NetHub* hub;
+    int32_t my_slot;
+};
+
+static void hub_send_fn(int32_t target_slot, int32_t exclude_slot, bool reliable,
+                        const uint8_t* data, size_t len, void* ctx) {
+    auto* hs = static_cast<HubSender*>(ctx);
+    hs->hub->log.push_back({hs->my_slot, target_slot, reliable, std::vector<uint8_t>(data, data + len)});
+    for (auto& p : hs->hub->peers) {
+        if (p.slot == hs->my_slot) continue;
+        if (hs->hub->star_only && hs->my_slot != 0 && p.slot != 0) continue;
+        if (target_slot >= 0) {
+            if (p.slot != target_slot) continue;
+        } else {
+            if (p.slot == exclude_slot) continue;
+        }
+        bool handled = p.world->handle_net_packet(hs->my_slot, data, len);
+        assert(handled);
+    }
+}
+
+struct ExtHeliMock {
+    int spawn_calls = 0;
+    int despawn_calls = 0;
+    int sync_calls = 0;
+    int paint_calls = 0;
+    int seat_calls = 0;
+    int remote_proxy_calls = 0;
+    DtVfColorRgb last_color{};
+    dt_vf::Vec3d pos{};
+};
+
+static uint8_t mock_heli_spawn(uint32_t, const double pos[3], float, void* ud) {
+    auto* m = static_cast<ExtHeliMock*>(ud);
+    ++m->spawn_calls;
+    m->pos = {pos[0], pos[1], pos[2]};
+    return 1u;
+}
+static void mock_heli_despawn(uint32_t, void* ud) { ++static_cast<ExtHeliMock*>(ud)->despawn_calls; }
+static void mock_heli_seat(uint32_t, uint32_t, int32_t, void* ud) { ++static_cast<ExtHeliMock*>(ud)->seat_calls; }
+static void mock_heli_sync(uint32_t, DtVfExternalSimState* st, void* ud) {
+    auto* m = static_cast<ExtHeliMock*>(ud);
+    ++m->sync_calls;
+    if (st->is_remote_proxy != 0u) {
+        ++m->remote_proxy_calls;
+        return;
+    }
+    m->pos.y += 0.05;
+    st->pos[0] = m->pos.x; st->pos[1] = m->pos.y; st->pos[2] = m->pos.z;
+    st->rpm = 420.0f;
+    st->spawned = 1u;
+}
+static void mock_heli_paint(uint32_t, uint32_t, DtVfColorRgb c, void* ud) {
+    auto* m = static_cast<ExtHeliMock*>(ud);
+    ++m->paint_calls;
+    m->last_color = c;
+}
+
+static void attach_mock_qh400(dt_vf::VehicleFrameworkWorld& w, ExtHeliMock& mock) {
+    DtVfExternalRegistration hreg{};
+    hreg.blueprint_id = "qh400_helicopter";
+    hreg.display_name = "Quartz QH-400 Utility Helicopter";
+    hreg.category = DT_VF_CAT_AVIATION;
+    hreg.price_credits = 85000u;
+    hreg.starts_unlocked = 1u;
+    hreg.seat_count = 2u;
+    hreg.paint_area_count = 5u;
+    hreg.hook_count = 5u;
+    hreg.on_sync = &mock_heli_sync;
+    hreg.on_paint = &mock_heli_paint;
+    hreg.user_data = &mock;
+    hreg.struct_size = sizeof(DtVfExternalRegistration);
+    hreg.on_spawn = &mock_heli_spawn;
+    hreg.on_despawn = &mock_heli_despawn;
+    hreg.on_seat_change = &mock_heli_seat;
+    assert(w.register_external(hreg));
+}
+
+int main() {
+    g_test_audio_pool.init_builtin_profiles();
+    static dt_vf::VehicleFrameworkWorld world{};
+    world.init_defaults();
+    world.audio.attach_service(&g_test_eng_api);
+
+    // Track Jolt cleanup callback invocations (verifies C7/H1 fix)
+    int jolt_destroyed_count = 0;
+    world.jolt_destroy_fn = +[](uint32_t sid, uint32_t wid, void*, void* ud) {
+        if (sid != 0xFFFFFFFFu || wid != 0xFFFFFFFFu) ++(*static_cast<int*>(ud));
+    };
+    world.jolt_destroy_ctx = &jolt_destroyed_count;
+
+    // 1) Blueprint validity, DAG acyclicity, & Inf/NaN math hardening (M1/M4/M6)
+    assert(world.blueprint_count == 3u);
+    for (uint32_t i = 0; i < world.blueprint_count; ++i) {
+        assert(dt_vf::VehicleFrameworkWorld::validate_blueprint(world.blueprints[i]));
+    }
+    // Uninstalled external blueprint MUST NOT ghost-spawn before plugin attaches!
+    assert(!world.blueprint_is_spawnable(0u));
+    assert(world.spawn_vehicle(0, "qh400_helicopter", {0, 10, 0}, 0.0f) == 0u);
+
+    const float inf_f = std::numeric_limits<float>::infinity();
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    assert(dt_vf::wrap_pi(inf_f) == 0.0f && dt_vf::wrap_pi(nan_f) == 0.0f);
+    assert(std::fabs(dt_vf::wrap_pi(1e7f)) <= dt_vf::kPi + 1e-4f);
+    assert(dt_vf::clampf(nan_f, 0.0f, 1.0f) == 0.0f);
+    dt_vf::Mat3 zero_m{};
+    for (int i = 0; i < 9; ++i) zero_m.m[i] = 0.0f;
+    dt_vf::Quat safe_q = dt_vf::mat3_to_quat(zero_m);
+    assert(dt_vf::isfinite_f(safe_q.x) && dt_vf::isfinite_f(safe_q.w));
+    float sz = 0.0f, sy = 0.0f, sp = 0.0f;
+    world.blueprints[1].anim_rig.track_path.sample(1e12f, sz, sy, sp);
+    assert(dt_vf::isfinite_f(sz) && dt_vf::isfinite_f(sy));
+    std::printf("[PASS] Blueprint validation, ghost-spawn guard & O(1) Inf/NaN math safety\n");
+
+    // 2) Buy menu & paint shop exact credit conservation
+    double credits = 30000.0;
+    assert(world.buy_blueprint(0, "dt_skidsteer_compact", credits).status == dt_vf::PurchaseStatus::InsufficientCredits);
+    assert(credits == 30000.0);
+    assert(world.buy_blueprint(0, "dt_buggy_maverick", credits).status == dt_vf::PurchaseStatus::Ok);
+    assert(std::fabs(credits - 3500.0) < 1e-6);
+    assert(world.buy_blueprint(0, "dt_buggy_maverick", credits).status == dt_vf::PurchaseStatus::AlreadyOwned);
+    assert(std::fabs(credits - 3500.0) < 1e-6);
+    credits = 50000.0;
+    assert(world.buy_blueprint(0, "dt_skidsteer_compact", credits).status == dt_vf::PurchaseStatus::Ok);
+    assert(std::fabs(credits - 11500.0) < 1e-6);
+    std::printf("[PASS] Buy menu exact credit conservation\n");
+
+    // 3) Safe spawn placement: rejects steep slope & submerged water, accepts flat dry ground
+    MockTerrain terrain{};
+    terrain.base_y = 10.0f;
+    terrain.slope_x = 0.50f;
+    assert(world.spawn_vehicle_at_safe_pad(0, "dt_buggy_maverick", {0, 10, 0}, 0.0f, mock_terrain_fn, mock_water_fn, &terrain) == 0u);
+    terrain.slope_x = 0.0f;
+    terrain.water_y = 12.0f;
+    assert(world.spawn_vehicle_at_safe_pad(0, "dt_buggy_maverick", {0, 10, 0}, 0.0f, mock_terrain_fn, mock_water_fn, &terrain) == 0u);
+    terrain.water_y = -50.0f;
+    const uint32_t buggy_uid = world.spawn_vehicle_at_safe_pad(0, "dt_buggy_maverick", {0, 10, 0}, 0.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    const uint32_t skid_uid = world.spawn_vehicle_at_safe_pad(0, "dt_skidsteer_compact", {0, 10, 0}, 0.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    assert(buggy_uid != 0u && skid_uid != 0u);
+    assert(dt_vf::length(world.vehicles[world.find_vehicle_slot_by_uid(buggy_uid)].pos
+                       - world.vehicles[world.find_vehicle_slot_by_uid(skid_uid)].pos) > 4.5f);
+    std::printf("[PASS] Safe spawn pad slope/water/clearance checks\n");
+
+    // 4) Skidsteer animations, Quick-Attach Bucket <-> Pallet Forks XOR swap, stock/custom undercarriage, paint purchase
+    int32_t skid_slot = world.find_vehicle_slot_by_uid(skid_uid);
+    auto& skid = world.vehicles[skid_slot];
+    const auto& skid_bp = world.blueprints[skid.blueprint_idx];
+    const int32_t p_bkt = skid_bp.arrangement.find_part("bucket");
+    const int32_t p_frk = skid_bp.arrangement.find_part("pallet_forks");
+    assert(p_bkt >= 0 && p_frk >= 0);
+    assert(skid.pose.visible[p_bkt] == 1u && skid.pose.visible[p_frk] == 0u);
+
+    // Quick-Attach swap Bucket (6 hollow panels) -> Pallet Forks (1 solid box) excludes all 6 bucket panels!
+    dt_vf::DtJoltChildShapeDesc jolt_buf[16]{};
+    const uint32_t bkt_shapes = skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, 16u);
+    assert(bkt_shapes == 12u); // 6 chassis/boom/coupler + 6 hollow bucket panels
+    assert(world.swap_attachment(skid_uid, 3u, 0, false)); // Equip Pallet Forks
+    assert(skid.pose.visible[p_bkt] == 0u && skid.pose.visible[p_frk] == 1u);
+    assert((skid.pose.module_mask & 0x0Cu) == 0x08u); // Mutually exclusive XOR!
+    assert(skid.jolt_shapes_dirty == 1u);
+    assert(skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, 16u) == 7u); // 6 base + 1 pallet_tines
+    assert(world.swap_attachment(skid_uid, 2u, 0, false)); // Back to Bucket!
+    assert(skid.pose.visible[p_bkt] == 1u && skid.pose.visible[p_frk] == 0u);
+    assert(skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, 16u) == 12u);
+
+    // Paid repainting ($300 panel, $0 if unchanged, rejected if insufficient credits)
+    double paint_credits = 500.0;
+    assert(world.purchase_vehicle_paint(skid_uid, 0u, {0.15f, 0.40f, 0.78f}, false, 0, paint_credits, false));
+    assert(std::fabs(paint_credits - 200.0) < 1e-6);
+    assert(!world.purchase_vehicle_paint(skid_uid, 0u, {0.15f, 0.40f, 0.78f}, false, 0, paint_credits, false)); // Unchanged = $0!
+    assert(std::fabs(paint_credits - 200.0) < 1e-6);
+    assert(!world.purchase_vehicle_paint(skid_uid, 1u, {0.90f, 0.10f, 0.10f}, false, 0, paint_credits, false)); // Needs $300!
+    assert(world.purchase_vehicle_paint(skid_uid, 1u, {0.90f, 0.10f, 0.10f}, true /* custom $200 */, 0, paint_credits, false));
+    assert(std::fabs(paint_credits - 0.0) < 1e-6);
+
+    // Hydraulic lift + moving bucket hook + governor RPM surge + stock<->custom undercarriage switch
+    dt_vf::Vec3d hook0_before{}; dt_vf::Vec3 hn{}, hl{};
+    dt_vf::compute_hook_world_pose(skid_bp.hooks.hooks[0], skid.pose, skid.pos, dt_vf::quat_to_mat3(skid.rot), hook0_before, hn, hl);
+    assert(world.enter_seat(skid_uid, 0));
+    skid.controls.throttle = 0.85f;
+    skid.controls.steer = 0.6f;
+    skid.controls.actuator_cmd[0] = 1.0f;
+    skid.controls.actuator_cmd[1] = 0.7f;
+    for (int f = 0; f < 90; ++f) world.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    dt_vf::Vec3d hook0_after{};
+    dt_vf::compute_hook_world_pose(skid_bp.hooks.hooks[0], skid.pose, skid.pos, dt_vf::quat_to_mat3(skid.rot), hook0_after, hn, hl);
+    assert(hook0_after.y > hook0_before.y + 0.35);
+    assert(skid.anim.hydraulic_load_out > 0.35f && skid.current_rpm > 1400.0f);
+
+    // Authored S70 defaults to custom 12-16.5 wheels (shoe_l0 hidden); switching to stock Dozer reveals track shoes!
+    const int32_t p_shoe0 = skid_bp.arrangement.find_part("shoe_l0");
+    assert(skid.undercarriage.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL);
+    assert(std::fabs(skid.undercarriage.wheel_radius_m - 0.425f) < 1e-4f);
+    assert(skid.pose.visible[p_shoe0] == 0u);
+    assert(world.set_undercarriage_mode(skid_uid, DT_VF_UNDER_STOCK_REUSE, "dozer", 0, false));
+    assert(skid.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED && skid.pose.visible[p_shoe0] == 1u);
+    assert(world.set_undercarriage_mode(skid_uid, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_12x16.5", 0, false));
+    assert(skid.undercarriage.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL && skid.pose.visible[p_shoe0] == 0u);
+    assert(world.exit_seat(skid_uid, 0));
+    std::printf("[PASS] Skidsteer Quick-Attach XOR swap, paid paint, hydraulic hooks & dual undercarriage\n");
+
+    // 5) Collision shapes (Box/Sphere/Capsule/Cylinder/ConvexHull/Walkable/Trigger OBB), winch, flood, V2V, Jolt cleanup
+    dt_vf::CollisionProfileDef col_test{};
+    col_test.add_convex_hull("hull", 0, {0, 0, 0}, {1, 1, 1});
+    col_test.add_cylinder("drum", 0, {0, 0, 0}, 0.5f, 0.3f);
+    col_test.add_trigger("rot_trig", 0, {0, 0, 0}, {0.5f, 1.0f, 2.0f}, dt_vf::quat_from_axis_angle({0, 1, 0}, dt_vf::kHalfPi));
+    dt_vf::ArrangementDef one_part{};
+    one_part.add_part("root", -1, dt_vf::PartRole::Chassis, {});
+    dt_vf::ArrangementPose one_pose{};
+    one_pose.reset(one_part);
+    const uint32_t cn = col_test.export_jolt_solid_shapes(one_pose, jolt_buf, 16u);
+    assert(cn == 2u && jolt_buf[0].hull_flag == 1.0f && jolt_buf[1].is_capsule == 0u);
+    // Rotated trigger OBB: (1.5, 0, 0) is inside rotated Z=2.0 half-extent, (0, 0, 1.5) is outside rotated X=0.5!
+    assert(dt_vf::point_in_trigger_zone(col_test, one_pose, {0, 0, 0}, dt_vf::Mat3{}, {1.5, 0.0, 0.0}));
+    assert(!dt_vf::point_in_trigger_zone(col_test, one_pose, {0, 0, 0}, dt_vf::Mat3{}, {0.0, 0.0, 1.5}));
+
+    int32_t buggy_slot = world.find_vehicle_slot_by_uid(buggy_uid);
+    auto& buggy = world.vehicles[buggy_slot];
+    const auto& buggy_bp = world.blueprints[buggy.blueprint_idx];
+    const dt_vf::Vec3d anchor = buggy.pos + dt_vf::Vec3{0.0f, 0.5f, 10.0f};
+    assert(buggy.chain.attach_winch(buggy_bp.hooks, 0u, buggy.pose, buggy.pos, dt_vf::quat_to_mat3(buggy.rot), anchor));
+    buggy.controls.winch_reel = -1.0f;
+    const double z_before_winch = buggy.pos.z;
+    for (int f = 0; f < 60; ++f) world.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    assert(buggy.pos.z > z_before_winch + 0.05);
+    buggy.chain.detach_winch();
+    assert(buggy.chain.sling_pull_local.y < -0.9f); // Reset cleanly on detach (M2)!
+    buggy.controls.winch_reel = 0.0f;
+
+    // Jolt cleanup callback fires on despawn (C7)
+    skid.jolt_solid_body_id = 42u;
+    assert(world.despawn_vehicle(skid_uid, 0));
+    assert(jolt_destroyed_count == 1);
+    std::printf("[PASS] ConvexHull/Cylinder/OBB triggers, winch reset & Jolt cleanup callback\n");
+
+    // 6) Bidirectional QH-400 External Plugin Lifecycle + Rotor Animation
+    ExtHeliMock heli_mock{};
+    attach_mock_qh400(world, heli_mock);
+    assert(world.blueprint_is_spawnable(0u));
+    const uint32_t heli_uid = world.spawn_vehicle(0, "qh400_helicopter", {30.0, 10.2, 30.0}, 0.0f);
+    assert(heli_uid != 0u && heli_mock.spawn_calls == 1);
+    assert(world.enter_seat_ex(heli_uid, 0, 0, false) == 0 && heli_mock.seat_calls == 1);
+    assert(world.set_vehicle_paint(heli_uid, 0u, {0.15f, 0.40f, 0.78f}, 0));
+    assert(heli_mock.paint_calls == 1);
+    world.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    const auto& hv = world.vehicles[world.find_vehicle_slot_by_uid(heli_uid)];
+    assert(heli_mock.sync_calls >= 1 && hv.current_rpm > 400.0f && hv.anim.spin_phase[0] != 0.0f);
+    assert(world.despawn_vehicle(heli_uid, 0) && heli_mock.despawn_calls == 1);
+    std::printf("[PASS] Bidirectional QH-400 external lifecycle & rotor animation\n");
+
+    // 7) 16-Player Multi-Peer Adversarial Security, Multi-Seat, Handoff, Remote Anim/Audio & Late-Joiner 0xF7
+    static dt_vf::VehicleFrameworkWorld host_w{}, peer3_w{}, peer5_w{}, late12_w{};
+    host_w.init_defaults(); peer3_w.init_defaults(); peer5_w.init_defaults(); late12_w.init_defaults();
+    ExtHeliMock hm0{}, hm3{}, hm5{}, hm12{};
+    attach_mock_qh400(host_w, hm0); attach_mock_qh400(peer3_w, hm3);
+    attach_mock_qh400(peer5_w, hm5); attach_mock_qh400(late12_w, hm12);
+    host_w.local_player_slot = 0; peer3_w.local_player_slot = 3;
+    peer5_w.local_player_slot = 5; late12_w.local_player_slot = 12;
+    peer3_w.audio.attach_service(&g_test_eng_api);
+    peer5_w.audio.attach_service(&g_test_eng_api);
+
+    NetHub hub{};
+    hub.peers = {{0, &host_w}, {3, &peer3_w}, {5, &peer5_w}};
+    HubSender hs0{&hub, 0}, hs3{&hub, 3}, hs5{&hub, 5}, hs12{&hub, 12};
+    host_w.net_send_fn = &hub_send_fn; host_w.net_send_ctx = &hs0;
+    peer3_w.net_send_fn = &hub_send_fn; peer3_w.net_send_ctx = &hs3;
+    peer5_w.net_send_fn = &hub_send_fn; peer5_w.net_send_ctx = &hs5;
+    late12_w.net_send_fn = &hub_send_fn; late12_w.net_send_ctx = &hs12;
+
+    // C1: Concurrent spawns by Peer 3 and Peer 5 BEFORE receiving each other's packets -> DISJOINT UIDs!
+    const uint32_t p3_uid = peer3_w.spawn_vehicle(3, "dt_buggy_maverick", {10.0, 10.2, 0.0}, 0.0f, false, false);
+    const uint32_t p5_uid = peer5_w.spawn_vehicle(5, "dt_skidsteer_compact", {25.0, 10.2, 0.0}, 0.0f, false, false);
+    assert(p3_uid != 0u && p5_uid != 0u && p3_uid != p5_uid);
+    assert(dt_vf::uid_creator_slot(p3_uid) == 3 && dt_vf::uid_creator_slot(p5_uid) == 5);
+    // Reject duplicate forced_uid
+    assert(peer3_w.spawn_vehicle(3, "dt_buggy_maverick", {0, 10, 0}, 0.0f, false, false, p3_uid) == 0u);
+    peer3_w.emit_spawn_packet(peer3_w.vehicles[peer3_w.find_vehicle_slot_by_uid(p3_uid)], true);
+    peer5_w.emit_spawn_packet(peer5_w.vehicles[peer5_w.find_vehicle_slot_by_uid(p5_uid)], true);
+    assert(host_w.count_active_vehicles() == 2u && peer3_w.count_active_vehicles() == 2u && peer5_w.count_active_vehicles() == 2u);
+
+    // C2: Anti-spoof — Peer 5 cannot spawn under Peer 3's slot, nor hijack Peer 3's vehicle via 0xF5!
+    dt_vf::VfSpawnPacket spoof_spawn{};
+    spoof_spawn.hdr = {dt_vf::kVfOpSpawnDespawn, dt_vf::kVfProtoVer, dt_vf::kVfProtoMagic};
+    spoof_spawn.instance_uid = dt_vf::make_instance_uid(5, 99u);
+    spoof_spawn.blueprint_hash = dt_vf::fnv1a_str("dt_buggy_maverick");
+    spoof_spawn.owner_slot = 3; // Spoofing Peer 3!
+    spoof_spawn.is_spawn = 1u;
+    assert(host_w.handle_net_packet(5, reinterpret_cast<const uint8_t*>(&spoof_spawn), sizeof(spoof_spawn)));
+    assert(host_w.find_vehicle_slot_by_uid(spoof_spawn.instance_uid) < 0); // Rejected!
+
+    dt_vf::VfOwnershipPacket spoof_hijack{};
+    spoof_hijack.hdr = {dt_vf::kVfOpOwnershipSeat, dt_vf::kVfProtoVer, dt_vf::kVfProtoMagic};
+    spoof_hijack.instance_uid = p3_uid;
+    spoof_hijack.epoch = 9999u;
+    spoof_hijack.owner_slot = 5;
+    spoof_hijack.origin_slot = 5;
+    spoof_hijack.flags = 0u;
+    spoof_hijack.seat_occupants[0] = 5; spoof_hijack.seat_occupants[1] = -1;
+    spoof_hijack.seat_occupants[2] = -1; spoof_hijack.seat_occupants[3] = -1;
+    assert(host_w.handle_net_packet(5, reinterpret_cast<const uint8_t*>(&spoof_hijack), sizeof(spoof_hijack)));
+    assert(host_w.vehicles[host_w.find_vehicle_slot_by_uid(p3_uid)].auth.owner_slot == 3); // Hijack blocked!
+
+    // Expansion 2: 1-seater Class-1 Baja Buggy rejects seat 1; 2-seat QH-400 hosts pilot (0) + copilot (1)
+    assert(peer3_w.enter_seat_ex(p3_uid, 3, 0, true) == 0);
+    assert(peer5_w.enter_seat_ex(p3_uid, 5, 1, true) == -1); // 1-seater cockpit has only seat 0!
+    assert(peer5_w.enter_seat_ex(p3_uid, 5, 0, true) == -1); // Cannot steal occupied seat 0!
+    assert(host_w.vehicles[host_w.find_vehicle_slot_by_uid(p3_uid)].auth.seat_occupants[0] == 3);
+    {
+        const uint32_t p3_heli = peer3_w.spawn_vehicle(3, "qh400_helicopter", {35.0, 10.2, 0.0}, 0.0f, false, true);
+        assert(p3_heli != 0u);
+        assert(peer3_w.enter_seat_ex(p3_heli, 3, 0, true) == 0);
+        assert(peer5_w.enter_seat_ex(p3_heli, 5, 1, true) == 1);
+        assert(peer5_w.enter_seat_ex(p3_heli, 5, 0, true) == -1); // Cannot steal occupied pilot seat!
+        assert(host_w.vehicles[host_w.find_vehicle_slot_by_uid(p3_heli)].auth.seat_occupants[0] == 3);
+        assert(host_w.vehicles[host_w.find_vehicle_slot_by_uid(p3_heli)].auth.seat_occupants[1] == 5);
+        assert(peer3_w.despawn_vehicle(p3_heli, 3, true));
+    }
+
+    // C3 + C5: Mismatched sim_tick driver handoff + remote wheels/steering/audio/dead-reckoning!
+    peer3_w.sim_tick = 50000u;
+    auto& p3_buggy = peer3_w.vehicles[peer3_w.find_vehicle_slot_by_uid(p3_uid)];
+    p3_buggy.controls.throttle = 0.9f;
+    p3_buggy.controls.steer = 0.5f;
+    for (int f = 0; f < 30; ++f) {
+        peer3_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+        peer5_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    }
+    const auto& remote_buggy_on_p5 = peer5_w.vehicles[peer5_w.find_vehicle_slot_by_uid(p3_uid)];
+    // Remote peer 5 MUST have live wheel speed, steering angle, RPM, AND spinning wheel phase!
+    assert(remote_buggy_on_p5.net_wheel_speed_l > 0.5f);
+    assert(std::fabs(remote_buggy_on_p5.net_steer_rad) > 0.1f);
+    assert(remote_buggy_on_p5.current_rpm > 1500.0f);
+
+    // Now Peer 3 (sim_tick > 50000) exits -> Peer 5 (sim_tick < 100) enters driver seat 0!
+    assert(peer3_w.exit_seat(p3_uid, 3, true));
+    assert(peer5_w.enter_seat_ex(p3_uid, 5, 0, true) == 0);
+    // Peer 5's low sim_tick (31..40) MUST be accepted immediately on Peer 3 (zero tick starvation!)
+    auto& p5_driven = peer5_w.vehicles[peer5_w.find_vehicle_slot_by_uid(p3_uid)];
+    p5_driven.controls.throttle = 1.0f;
+    const uint32_t before_p3_tick = peer3_w.vehicles[peer3_w.find_vehicle_slot_by_uid(p3_uid)].auth.last_sync_tick;
+    assert(before_p3_tick == 0u); // Reset cleanly on epoch bump!
+    for (int f = 0; f < 6; ++f) peer5_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    assert(peer3_w.vehicles[peer3_w.find_vehicle_slot_by_uid(p3_uid)].auth.last_sync_tick > 0u);
+
+    // C4: Single authority on unoccupied vehicle — Host does NOT emit 0xF4 for Peer 5's unoccupied skidsteer!
+    const size_t log_before_host_step = hub.log.size();
+    host_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    host_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    for (size_t i = log_before_host_step; i < hub.log.size(); ++i) {
+        assert(hub.log[i].from_slot != 0); // Host owns neither vehicle -> zero competing 0xF4!
+    }
+
+    // H4: Late-joiner Peer 12 sends 0xF7 SyncRequest -> Host unicasts full 0xF3+0xF5+0xF4 snapshot!
+    hub.peers.push_back({12, &late12_w});
+    assert(late12_w.count_active_vehicles() == 0u);
+    late12_w.request_full_sync_from_host();
+    assert(late12_w.count_active_vehicles() == 2u);
+    assert(late12_w.vehicles[late12_w.find_vehicle_slot_by_uid(p3_uid)].auth.driver_slot == 5);
+
+    // Verify all 0xF4 state packets used unreliable lane (reliable == false) while 0xF3/0xF5/0xF7 used reliable!
+    bool saw_unreliable_f4 = false;
+    for (const auto& c : hub.log) {
+        const uint8_t op = c.bytes[0];
+        assert(dt_vf::is_vf_ext_opcode(op) && op != 0xF1u && op != 0xF2u);
+        if (op == dt_vf::kVfOpStateSync && c.target_slot < 0) {
+            assert(!c.reliable);
+            saw_unreliable_f4 = true;
+        }
+    }
+    assert(saw_unreliable_f4);
+    std::printf("[PASS] 16-Player MP security, disjoint UIDs, multi-seat, handoff, remote anim/audio & 0xF7 late-join\n");
+
+    // 8) Vanilla <-> Modded VFSV v2 Persistence: Worst-Case 32-veh/512-owned Sizing, Elevated Pad vs 25m Pit, Cross-Save Leak & Malformed Rejection
+    static dt_vf::VehicleFrameworkWorld full_w{};
+    full_w.init_defaults();
+    ExtHeliMock hm_full{};
+    attach_mock_qh400(full_w, hm_full);
+    // Spawn 32 vehicles (2 per player across all 16 players 0..15!)
+    uint32_t elev_uid = 0u, pit_uid = 0u;
+    for (int p = 0; p < 16; ++p) {
+        double pc = 200000.0;
+        assert(full_w.buy_blueprint(p, "dt_skidsteer_compact", pc).status == dt_vf::PurchaseStatus::Ok);
+        assert(full_w.buy_blueprint(p, "dt_buggy_maverick", pc).status == dt_vf::PurchaseStatus::Ok);
+        const uint32_t u1 = full_w.spawn_vehicle(p, "dt_skidsteer_compact", {static_cast<double>(p) * 8.0, 10.2, 0.0}, 0.5f, true, false);
+        const uint32_t u2 = full_w.spawn_vehicle(p, "dt_buggy_maverick", {static_cast<double>(p) * 8.0, 14.0, 10.0}, 1.0f, true, false);
+        assert(u1 != 0u && u2 != 0u);
+        if (p == 0) {
+            pit_uid = u1;  // Grounded at (0, 10.2, 0) over future 25m deep vanilla quarry pit!
+            elev_uid = u2; // Parked on an elevated 4m trailer/deck at (0, 14.0, 10) -> was_grounded = false!
+            auto& ev = full_w.vehicles[full_w.find_vehicle_slot_by_uid(elev_uid)];
+            ev.was_grounded = 0u;
+            ev.last_ground_y = 10.0f;
+            assert(full_w.swap_attachment(pit_uid, 3u, 0, false)); // Pallet Forks equipped!
+        }
+    }
+    assert(full_w.count_active_vehicles() == 32u);
+
+    static dt_vf::VfSaveSnapshot snap_out{}, snap_in{};
+    static uint8_t blob[dt_vf::kVfSaveIoBufCap]{};
+    const uint32_t site_hash = dt_vf::fnv1a_str("quarry_valley");
+    full_w.export_save_snapshot(site_hash, snap_out);
+    assert(snap_out.vehicle_count == 32u);
+    const size_t nbytes = dt_vf::serialize_vf_save(snap_out, blob, sizeof(blob));
+    assert(nbytes > sizeof(dt_vf::VfSaveHeader) && nbytes <= dt_vf::kVfSaveIoBufCap);
+
+    // Reject bit-flip corruption, wrong site hash, AND NaN record atomically!
+    blob[nbytes - 1u] ^= 0x55u;
+    assert(!dt_vf::deserialize_vf_save(blob, nbytes, site_hash, snap_in));
+    blob[nbytes - 1u] ^= 0x55u;
+    assert(!dt_vf::deserialize_vf_save(blob, nbytes, site_hash ^ 1u, snap_in));
+    {
+        dt_vf::VfSaveSnapshot bad_snap = snap_out;
+        bad_snap.vehicles[0].pos[0] = std::numeric_limits<double>::quiet_NaN();
+        static uint8_t bad_blob[dt_vf::kVfSaveIoBufCap]{};
+        const size_t bn = dt_vf::serialize_vf_save(bad_snap, bad_blob, sizeof(bad_blob));
+        assert(bn > 0u);
+        assert(!dt_vf::deserialize_vf_save(bad_blob, bn, site_hash, snap_in));
+    }
+    assert(dt_vf::deserialize_vf_save(blob, nbytes, site_hash, snap_in));
+
+    // Reload after 25m deep vanilla quarry excavation at origin:
+    //   - Grounded skidsteer at (0, 10.2, 0) settles onto -14.85m pit floor (NOT left floating at +10.2m!)
+    //   - Elevated buggy on 4m trailer deck at (0, 14.0, 10) STAYS at 14.0m (NOT teleported down!)
+    //   - Restored skidsteer preserves Pallet Forks visibility in pose.visible[]!
+    terrain.origin_pit_depth = 25.0f;
+    static dt_vf::VehicleFrameworkWorld reload_w{};
+    reload_w.init_defaults();
+    ExtHeliMock hm_rel{};
+    attach_mock_qh400(reload_w, hm_rel);
+    const uint32_t restored = reload_w.import_save_snapshot(snap_in, mock_terrain_fn, &terrain);
+    assert(restored == 32u);
+    const auto& pit_v = reload_w.vehicles[reload_w.find_vehicle_slot_by_uid(pit_uid)];
+    const auto& elev_v = reload_w.vehicles[reload_w.find_vehicle_slot_by_uid(elev_uid)];
+    assert(std::fabs(pit_v.pos.y - (-14.85)) < 0.05);
+    assert(std::fabs(elev_v.pos.y - 14.0) < 0.05);
+    assert(pit_v.pose.visible[p_bkt] == 0u && pit_v.pose.visible[p_frk] == 1u);
+
+    // Cross-save ownership isolation: loading an empty save MUST NOT leak previously purchased blueprints!
+    static dt_vf::VfSaveSnapshot empty_snap{};
+    empty_snap.clear(dt_vf::fnv1a_str("fresh_quarry"));
+    reload_w.import_save_snapshot(empty_snap, mock_terrain_fn, &terrain);
+    assert(!reload_w.player_owns_blueprint(0, 1u)); // Skidsteer ownership reset cleanly!
+    assert(reload_w.player_owns_blueprint(0, 0u));  // starts_unlocked QH-400 preserved!
+
+    // Fallback RPM without engine-sounds attached keeps cooling fan & RPM gauges active (M5)
+    reload_w.audio.svc = nullptr;
+    const uint32_t fb_uid = reload_w.spawn_vehicle(0, "dt_buggy_maverick", {20.0, 10.2, 20.0}, 0.0f, false, false);
+    assert(fb_uid != 0u);
+    auto& fb_v = reload_w.vehicles[reload_w.find_vehicle_slot_by_uid(fb_uid)];
+    fb_v.controls.throttle = 0.8f;
+    for (int f = 0; f < 30; ++f) reload_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+    assert(fb_v.current_rpm > 3500.0f);
+    std::printf("[PASS] VFSV v2 32-veh sizing, 25m pit vs elevated pad, ownership isolation & fallback RPM\n");
+
+    // 9) Round-2 Protocol v3 Star-Only 16p Relay, Skewed 0xF7 Snapshot, Equal-Epoch Conflicts,
+    //    Driver Attachment Swap, Stock Donor Sync, Orphan Adoption & Remote External Dead-Reckoning!
+    {
+        terrain.origin_pit_depth = 0.0f;
+        static dt_vf::VehicleFrameworkWorld sh{}, s3{}, s5{}, s6{}, s12{};
+        sh.init_defaults(); s3.init_defaults(); s5.init_defaults(); s6.init_defaults(); s12.init_defaults();
+        ExtHeliMock shm0{}, shm3{}, shm5{}, shm6{}, shm12{};
+        attach_mock_qh400(sh, shm0); attach_mock_qh400(s3, shm3);
+        attach_mock_qh400(s5, shm5); attach_mock_qh400(s6, shm6); attach_mock_qh400(s12, shm12);
+        sh.local_player_slot = 0; s3.local_player_slot = 3; s5.local_player_slot = 5;
+        s6.local_player_slot = 6; s12.local_player_slot = 12;
+
+        NetHub star{};
+        star.star_only = true; // STRICT STAR TOPOLOGY: non-hosts ONLY talk to Host (slot 0)!
+        star.peers = {{0, &sh}, {3, &s3}, {5, &s5}, {6, &s6}};
+        HubSender st0{&star, 0}, st3{&star, 3}, st5{&star, 5}, st6{&star, 6}, st12{&star, 12};
+        sh.net_send_fn = &hub_send_fn; sh.net_send_ctx = &st0;
+        s3.net_send_fn = &hub_send_fn; s3.net_send_ctx = &st3;
+        s5.net_send_fn = &hub_send_fn; s5.net_send_ctx = &st5;
+        s6.net_send_fn = &hub_send_fn; s6.net_send_ctx = &st6;
+        s12.net_send_fn = &hub_send_fn; s12.net_send_ctx = &st12;
+
+        // 9a. Star-only Host-relayed 0xF4 state acceptance + skewed Host sim_tick 0xF7 late-join snapshot!
+        const uint32_t s5_skid = s5.spawn_vehicle(5, "dt_skidsteer_compact", {0.0, 10.2, 0.0}, 0.0f, false, true);
+        assert(s5_skid != 0u);
+        assert(sh.find_vehicle_slot_by_uid(s5_skid) >= 0 && s3.find_vehicle_slot_by_uid(s5_skid) >= 0);
+        assert(s5.enter_seat_ex(s5_skid, 5, 0, true) == 0);
+
+        sh.sim_tick = 50000u; // Host clock WAY ahead of Peer 5!
+        s5.sim_tick = 10u;
+        auto& s5v = s5.vehicles[s5.find_vehicle_slot_by_uid(s5_skid)];
+        s5v.controls.throttle = 1.0f;
+        s5v.controls.actuator_cmd[0] = 1.0f;
+        for (int f = 0; f < 24; ++f) s5.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+
+        // Peer 3 received 0xF4 ONLY via Host relay -> MUST have moved forward & lifted arms!
+        const auto& s3_skid_v = s3.vehicles[s3.find_vehicle_slot_by_uid(s5_skid)];
+        assert(s3_skid_v.auth.last_sync_tick > 10u);
+        assert(s3_skid_v.pos.z > 0.25);
+        assert(s3_skid_v.anim.actuator_val[0] > 0.1f);
+
+        // Late-joiner Peer 12 sends 0xF7 -> MUST receive vel, rpm, actuators AND accept Peer 5's next live tick!
+        star.peers.push_back({12, &s12});
+        s12.request_full_sync_from_host();
+        const int32_t s12_idx = s12.find_vehicle_slot_by_uid(s5_skid);
+        assert(s12_idx >= 0);
+        assert(s12.vehicles[s12_idx].auth.driver_slot == 5);
+        assert(s12.vehicles[s12_idx].anim.actuator_val[0] > 0.1f);
+        assert(s12.vehicles[s12_idx].vel.z > 0.5f);
+        assert(s12.vehicles[s12_idx].auth.last_sync_tick < 100u); // NOT poisoned by Host's 50000!
+        const uint32_t tick_before = s12.vehicles[s12_idx].auth.last_sync_tick;
+        for (int f = 0; f < 4; ++f) s5.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+        assert(s12.vehicles[s12_idx].auth.last_sync_tick > tick_before);
+
+        // 9b. Stock donor "dozer" MP sync (0xF3 stock_donor_id) + non-owner driver swap_attachment!
+        assert(s5.set_undercarriage_mode(s5_skid, DT_VF_UNDER_STOCK_REUSE, "dozer", 5, true));
+        assert(std::fabs(s3.vehicles[s3.find_vehicle_slot_by_uid(s5_skid)].undercarriage.wheel_radius_m - 0.34f) < 1e-4f);
+        assert(s5.exit_seat(s5_skid, 5, true));
+        assert(s3.enter_seat_ex(s5_skid, 3, 0, true) == 0);
+        // Peer 3 is driver (NOT owner 5!) -> swap_attachment MUST propagate through Host to Peer 5 & Peer 12!
+        assert(s3.swap_attachment(s5_skid, 3u, 3, true));
+        assert(s5.vehicles[s5.find_vehicle_slot_by_uid(s5_skid)].pose.visible[p_frk] == 1u);
+        assert(s12.vehicles[s12.find_vehicle_slot_by_uid(s5_skid)].pose.visible[p_frk] == 1u);
+
+        // 9c. Adversarial simultaneous equal-epoch seat conflicts (2a seat-0, 2b seat-1, 2c disjoint merge, 2d idempotent)
+        //     tested on 2-seat QH-400 (pilot seat 0 + copilot seat 1)!
+        const uint32_t race_buggy = s3.spawn_vehicle(3, "qh400_helicopter", {40.0, 10.2, 0.0}, 0.0f, false, true);
+        assert(race_buggy != 0u);
+        auto make_own_pkt = [](const dt_vf::VehicleInstance& v, int32_t origin) {
+            dt_vf::VfOwnershipPacket p{};
+            p.hdr = {dt_vf::kVfOpOwnershipSeat, dt_vf::kVfProtoVer, dt_vf::kVfProtoMagic};
+            p.instance_uid = v.instance_uid;
+            p.epoch = v.auth.epoch;
+            p.owner_slot = v.auth.owner_slot;
+            p.origin_slot = static_cast<int8_t>(origin);
+            p.flags = 0u;
+            for (uint32_t i = 0; i < dt_vf::kMaxSeatsPerVehicle; ++i)
+                p.seat_occupants[i] = static_cast<int8_t>(v.auth.seat_occupants[i]);
+            return p;
+        };
+        // (2a) Peer 5 & Peer 3 simultaneously enter seat 0 at epoch 2; capture BOTH in-flight packets, then deliver 5 BEFORE 3!
+        assert(s5.enter_seat_ex(race_buggy, 5, 0, false) == 0);
+        assert(s3.enter_seat_ex(race_buggy, 3, 0, false) == 0);
+        const auto inflight_p5 = make_own_pkt(s5.vehicles[s5.find_vehicle_slot_by_uid(race_buggy)], 5);
+        const auto inflight_p3 = make_own_pkt(s3.vehicles[s3.find_vehicle_slot_by_uid(race_buggy)], 3);
+        assert(sh.handle_net_packet(5, reinterpret_cast<const uint8_t*>(&inflight_p5), sizeof(inflight_p5)));
+        assert(sh.handle_net_packet(3, reinterpret_cast<const uint8_t*>(&inflight_p3), sizeof(inflight_p3)));
+        // Host resolved 3 < 5 and bumped epoch -> Host, Peer 3, Peer 5, Peer 12 ALL converge to driver = 3!
+        assert(sh.vehicles[sh.find_vehicle_slot_by_uid(race_buggy)].auth.driver_slot == 3);
+        assert(s3.vehicles[s3.find_vehicle_slot_by_uid(race_buggy)].auth.driver_slot == 3);
+        assert(s5.vehicles[s5.find_vehicle_slot_by_uid(race_buggy)].auth.driver_slot == 3);
+        assert(s12.vehicles[s12.find_vehicle_slot_by_uid(race_buggy)].auth.driver_slot == 3);
+
+        // (2b) Simultaneous equal-epoch passenger seat-1 entry by Peer 6 and Peer 5 (5 < 6 wins)!
+        assert(s6.enter_seat_ex(race_buggy, 6, 1, false) == 1);
+        assert(s5.enter_seat_ex(race_buggy, 5, 1, false) == 1);
+        const auto inflight_s6 = make_own_pkt(s6.vehicles[s6.find_vehicle_slot_by_uid(race_buggy)], 6);
+        const auto inflight_s5 = make_own_pkt(s5.vehicles[s5.find_vehicle_slot_by_uid(race_buggy)], 5);
+        assert(sh.handle_net_packet(6, reinterpret_cast<const uint8_t*>(&inflight_s6), sizeof(inflight_s6)));
+        assert(sh.handle_net_packet(5, reinterpret_cast<const uint8_t*>(&inflight_s5), sizeof(inflight_s5)));
+        assert(sh.vehicles[sh.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[1] == 5);
+        assert(s5.vehicles[s5.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[1] == 5);
+        assert(s6.vehicles[s6.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[1] == 5);
+
+        // (2c) Concurrent disjoint seat entry (Peer 3 seat 0 + Peer 6 seat 1 at same epoch -> merged [3, 6]!)
+        assert(s3.exit_seat(race_buggy, 3, true));
+        assert(s5.exit_seat(race_buggy, 5, true));
+        assert(s3.enter_seat_ex(race_buggy, 3, 0, false) == 0);
+        assert(s6.enter_seat_ex(race_buggy, 6, 1, false) == 1);
+        const auto inflight_d3 = make_own_pkt(s3.vehicles[s3.find_vehicle_slot_by_uid(race_buggy)], 3);
+        const auto inflight_d6 = make_own_pkt(s6.vehicles[s6.find_vehicle_slot_by_uid(race_buggy)], 6);
+        assert(sh.handle_net_packet(3, reinterpret_cast<const uint8_t*>(&inflight_d3), sizeof(inflight_d3)));
+        assert(sh.handle_net_packet(6, reinterpret_cast<const uint8_t*>(&inflight_d6), sizeof(inflight_d6)));
+        assert(sh.vehicles[sh.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[0] == 3);
+        assert(sh.vehicles[sh.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[1] == 6);
+        assert(s3.vehicles[s3.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[1] == 6);
+        assert(s6.vehicles[s6.find_vehicle_slot_by_uid(race_buggy)].auth.seat_occupants[0] == 3);
+
+        // (2d) Duplicate identical 0xF5 MUST NOT reset last_sync_tick!
+        auto& s3_rb = s3.vehicles[s3.find_vehicle_slot_by_uid(race_buggy)];
+        s3_rb.auth.last_sync_tick = 777u;
+        sh.emit_ownership_packet(sh.vehicles[sh.find_vehicle_slot_by_uid(race_buggy)], 3, 0);
+        assert(s3_rb.auth.last_sync_tick == 777u);
+
+        // 9d. Remote external QH-400 dead-reckoning (local hm3.pos MUST NOT overwrite Peer 5's synced 45m altitude!)
+        const uint32_t s5_heli = s5.spawn_vehicle(5, "qh400_helicopter", {60.0, 45.0, 60.0}, 0.0f, false, true);
+        assert(s5_heli != 0u);
+        shm5.pos = {60.0, 45.0, 60.0};
+        shm3.pos = {0.0, 10.0, 0.0}; // Deliberately divergent local mock on Peer 3!
+        for (int f = 0; f < 6; ++f) {
+            s5.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+            s3.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+        }
+        assert(s3.vehicles[s3.find_vehicle_slot_by_uid(s5_heli)].pos.y > 40.0);
+        assert(shm3.remote_proxy_calls > 0);
+
+        // 9e. Disconnected peer orphan adoption does NOT block Host's 2-vehicle personal quota + survives VFSV!
+        const uint32_t s6_v1 = s6.spawn_vehicle(6, "dt_buggy_maverick", {80.0, 10.2, 0.0}, 0.0f, false, true);
+        const uint32_t s6_v2 = s6.spawn_vehicle(6, "dt_skidsteer_compact", {90.0, 10.2, 0.0}, 0.0f, false, true);
+        assert(s6_v1 != 0u && s6_v2 != 0u);
+        sh.on_player_disconnected_or_reset(5);
+        sh.on_player_disconnected_or_reset(6);
+        assert(sh.count_player_vehicles(0) == 0u); // Adopted orphans are quota-exempt!
+        const uint32_t h_v1 = sh.spawn_vehicle(0, "dt_buggy_maverick", {100.0, 10.2, 0.0}, 0.0f, false, true);
+        const uint32_t h_v2 = sh.spawn_vehicle(0, "dt_skidsteer_compact", {110.0, 10.2, 0.0}, 0.0f, false, true);
+        assert(h_v1 != 0u && h_v2 != 0u);
+        assert(sh.count_player_vehicles(0) == 2u);
+        const uint32_t total_before_save = sh.count_active_vehicles();
+        assert(total_before_save >= 6u);
+        static dt_vf::VfSaveSnapshot orph_out{}, orph_in{};
+        static uint8_t orph_blob[dt_vf::kVfSaveIoBufCap]{};
+        sh.export_save_snapshot(0x12345678u, orph_out);
+        const size_t ob = dt_vf::serialize_vf_save(orph_out, orph_blob, sizeof(orph_blob));
+        assert(ob > 0u && dt_vf::deserialize_vf_save(orph_blob, ob, 0x12345678u, orph_in));
+        static dt_vf::VehicleFrameworkWorld orph_rel{};
+        orph_rel.init_defaults();
+        ExtHeliMock orph_hm{};
+        attach_mock_qh400(orph_rel, orph_hm);
+        assert(orph_rel.import_save_snapshot(orph_in, mock_terrain_fn, &terrain) == total_before_save);
+        std::printf("[PASS] Protocol v3 star-only relay, skewed 0xF7, equal-epoch conflicts, donor/driver sync & orphan adoption\n");
+    }
+
+    // 10) Round-2 Physics & Collision Polish: Clean Braking Stop, Slope Equilibrium, Live Wheel Radius & Non-Burying V2V
+    {
+        static dt_vf::VehicleFrameworkWorld pw{};
+        pw.init_defaults();
+        ExtHeliMock phm{};
+        attach_mock_qh400(pw, phm);
+
+        // 10a. Clean braking to zero without 30 Hz oscillation!
+        MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
+        const uint32_t bu = pw.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.45, 0.0}, 0.0f, false, false);
+        auto& bv = pw.vehicles[pw.find_vehicle_slot_by_uid(bu)];
+        bv.vel = {0.0f, 0.0f, 0.15f};
+        bv.controls.brake = 1.0f;
+        bv.controls.handbrake = 1.0f;
+        for (int f = 0; f < 30; ++f) {
+            pw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            assert(bv.vel.z >= -0.02f); // Never overshoots backward!
+        }
+        assert(std::fabs(bv.vel.z) < 0.02f);
+
+        // 10b. Parked on 6 deg slope: NEVER accelerates uphill!
+        MockTerrain slope{10.0f, 0.105f, -50.0f, 0.0f};
+        bv.pos = {0.0, 10.45, 0.0};
+        bv.vel = {};
+        bv.rot = dt_vf::quat_from_euler_yxz(dt_vf::kHalfPi, -0.10f, 0.0f); // Facing uphill (+X)
+        bv.controls = dt_vf::DriveControls{};
+        bv.controls.brake = 1.0f;
+        const double start_x = bv.pos.x;
+        for (int f = 0; f < 60; ++f) pw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &slope);
+        assert(bv.pos.x <= start_x + 0.08); // Zero phantom uphill creep!
+
+        // 10c. Atomic undercarriage donor rejection + live wheel_radius_m ride height adjustment
+        const float orig_rad = bv.undercarriage.wheel_radius_m;
+        assert(!pw.set_undercarriage_mode(bu, DT_VF_UNDER_STOCK_REUSE, "hovercraft_invalid", 0, false));
+        assert(std::fabs(bv.undercarriage.wheel_radius_m - orig_rad) < 1e-5f); // Atomic: unchanged!
+        assert(pw.set_undercarriage_mode(bu, DT_VF_UNDER_STOCK_REUSE, "hauler", 0, false));
+        assert(std::fabs(bv.undercarriage.wheel_radius_m - 0.68f) < 1e-4f);
+
+        // 10d. Kinematic QH-400 hovering 2.0m directly above grounded Skidsteer MUST NOT shove it underground!
+        assert(pw.despawn_vehicle(bu, 0, false));
+        const uint32_t su = pw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.35, 0.0}, 0.0f, false, false);
+        const uint32_t hu = pw.spawn_vehicle(1, "qh400_helicopter", {0.0, 12.2, 0.0}, 0.0f, false, false);
+        assert(su != 0u && hu != 0u);
+        phm.pos = {0.0, 12.2, 0.0};
+        for (int f = 0; f < 20; ++f) {
+            pw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            assert(pw.vehicles[pw.find_vehicle_slot_by_uid(su)].pos.y >= 9.95); // Never buried!
+        }
+        std::printf("[PASS] Clean braking, slope equilibrium, atomic wheel radius swap & non-burying V2V\n");
+    }
+
+    // 11) B5 Reconciled Authored CAD/Rig Verification (S70 Skidsteer & Class-1 Baja 1-Seater Buggy)
+    {
+        static dt_vf::VehicleFrameworkWorld bw{};
+        bw.init_defaults();
+        const auto& sk_bp = bw.blueprints[bw.find_blueprint_index("dt_skidsteer_compact")];
+        const auto& bg_bp = bw.blueprints[bw.find_blueprint_index("dt_buggy_maverick")];
+
+        // 11a. Canonical +X left, +Y up, +Z forward coordinate convention & authored S70 CAD measurements
+        assert(std::fabs(sk_bp.custom_undercarriage.wheel_radius_m - 0.425f) < 1e-4f);
+        assert(std::fabs(sk_bp.custom_undercarriage.wheel_width_m - 0.324f) < 1e-4f);
+        assert(std::fabs(sk_bp.custom_undercarriage.track_width_m - 1.570f) < 1e-4f);
+        assert(std::fabs(sk_bp.custom_undercarriage.wheelbase_m - 1.250f) < 1e-4f);
+        assert(std::fabs(sk_bp.custom_undercarriage.mass_kg - 3450.0f) < 1e-3f);
+        assert(sk_bp.arrangement.camera_count == 4u);
+        assert(sk_bp.collision.shape_count == dt_vf::kMaxCollidersPerVehicle);
+        // Verify 1:1 part indices 0..26 match skidsteer_compact.qh4m and +X is LEFT / -X is RIGHT!
+        assert(sk_bp.arrangement.find_part("wheel_fl") == 22 && sk_bp.arrangement.parts[22].rest_pos.x > 0.75f);
+        assert(sk_bp.arrangement.find_part("wheel_fr") == 23 && sk_bp.arrangement.parts[23].rest_pos.x < -0.75f);
+        assert(sk_bp.arrangement.find_part("wheel_rl") == 24 && sk_bp.arrangement.parts[24].rest_pos.x > 0.75f);
+        assert(sk_bp.arrangement.find_part("wheel_rr") == 25 && sk_bp.arrangement.parts[25].rest_pos.x < -0.75f);
+        assert(sk_bp.hooks.hooks[0].local_pos.x > 0.60f);  // Bucket Eye L (+X left)
+        assert(sk_bp.hooks.hooks[1].local_pos.x < -0.60f); // Bucket Eye R (-X right)
+        assert(sk_bp.collision.probes[0].local_pos.x > 0.75f && sk_bp.collision.probes[1].local_pos.x < -0.75f);
+
+        // 11b. Hollow 6-panel Skidsteer bucket: interior cavity MUST be open, steel walls MUST block!
+        auto point_in_bucket_steel = [&](dt_vf::Vec3 bkt_local_pt) -> bool {
+            const int32_t bkt_idx = sk_bp.arrangement.find_part("bucket");
+            for (uint32_t i = 0; i < sk_bp.collision.shape_count; ++i) {
+                const auto& s = sk_bp.collision.shapes[i];
+                if (s.parent_part_idx != bkt_idx || !s.is_dynamic_tool) continue;
+                const dt_vf::Vec3 d = dt_vf::quat_rotate(dt_vf::quat_conjugate(s.local_rot), bkt_local_pt - s.local_pos);
+                if (dt_vf::absf(d.x) <= s.half_extents.x
+                    && dt_vf::absf(d.y) <= s.half_extents.y
+                    && dt_vf::absf(d.z) <= s.half_extents.z) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        assert(!point_in_bucket_steel({0.0f, -0.20f, 0.55f}));  // Center of scoop cavity -> OPEN!
+        assert(!point_in_bucket_steel({0.60f, -0.15f, 0.60f})); // Left side of scoop cavity -> OPEN!
+        assert(!point_in_bucket_steel({-0.60f, -0.15f, 0.60f}));// Right side of scoop cavity -> OPEN!
+        assert(point_in_bucket_steel({0.0f, -0.42f, 0.65f}));   // Mouth floor steel -> HIT!
+        assert(point_in_bucket_steel({0.0f,  0.05f, 0.11f}));   // Back wall steel -> HIT!
+        assert(point_in_bucket_steel({ 0.915f, -0.10f, 0.55f}));// Left cheek steel -> HIT!
+        assert(point_in_bucket_steel({-0.915f, -0.10f, 0.55f}));// Right cheek steel -> HIT!
+
+        // 11c. Analytic coaxial hydraulic cylinder solver matches authored S70 CAD rest & raised lengths
+        const auto h0 = dt_vf::solve_skidsteer_hydraulics(0.0f, 0.0f);
+        assert(std::fabs(h0.lift_cyl_len_m - 1.1463f) < 0.002f);
+        assert(std::fabs(h0.tilt_cyl_len_m - 0.4738f) < 0.002f);
+        const auto h_up = dt_vf::solve_skidsteer_hydraulics(0.95f, 0.85f);
+        assert(h_up.lift_cyl_len_m > h0.lift_cyl_len_m + 0.10f);
+        assert(h_up.tilt_cyl_len_m > h0.tilt_cyl_len_m + 0.05f);
+
+        // 11d. Differential skid-steer left turn (steer > 0 => +Y yaw => right wheel faster than left wheel!)
+        MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
+        const uint32_t su = bw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+        assert(bw.enter_seat(su, 0, false));
+        auto& sv = bw.vehicles[bw.find_vehicle_slot_by_uid(su)];
+        sv.controls.throttle = 0.0f;
+        sv.controls.steer = 1.0f; // A key -> turn LEFT (+Y yaw)
+        for (int f = 0; f < 30; ++f) bw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(sv.net_wheel_speed_r > 0.5f && sv.net_wheel_speed_l < -0.5f);
+        assert(sv.yaw > 0.10f); // Positive yaw rotated +Z forward toward +X left!
+
+        // 11e. Reconciled Class-1 Baja 1-Seater Turbo Buggy CAD measurements, 43-part rig & flush ground-contact settle
+        assert(bg_bp.arrangement.part_count == 43u);
+        assert(bg_bp.arrangement.seat_count == 1u);
+        assert(std::fabs(bg_bp.arrangement.seats[0].local_pos.x) < 1e-5f); // Center-drive 1-seater
+        assert(bg_bp.arrangement.seats[0].exit_offset.x > 1.0f);           // +X left exit
+        assert(std::fabs(bg_bp.custom_undercarriage.wheel_radius_m - 0.365f) < 1e-4f);
+        assert(std::fabs(bg_bp.custom_undercarriage.wheel_width_m - 0.250f) < 1e-4f);
+        assert(std::fabs(bg_bp.custom_undercarriage.track_width_m - 1.520f) < 1e-4f);
+        assert(std::fabs(bg_bp.custom_undercarriage.wheelbase_m - 2.220f) < 1e-4f);
+        assert(std::fabs(bg_bp.custom_undercarriage.mass_kg - 760.0f) < 1e-3f);
+        assert(std::fabs(bg_bp.custom_undercarriage.max_steer_rad - 0.5585f) < 1e-4f);
+        assert(bg_bp.arrangement.find_part("wheel_fl") == 17 && bg_bp.arrangement.find_part("wheel_fr") == 25);
+        assert(bg_bp.arrangement.find_part("wheel_rl") == 33 && bg_bp.arrangement.find_part("wheel_rr") == 41);
+        assert(bg_bp.anim_rig.channel_count == 24u);
+
+        const uint32_t bu = bw.spawn_vehicle(0, "dt_buggy_maverick", {15.0, 10.12, 0.0}, 0.0f, false, false);
+        auto& bv = bw.vehicles[bw.find_vehicle_slot_by_uid(bu)];
+        for (int f = 0; f < 180; ++f) bw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(std::fabs(bv.pos.y - 10.0) < 0.03); // Static 1g sag settles CAD Y=0 ground contact onto terrain!
+        const dt_vf::Vec3 wfl_pos = bv.pose.point_in_vehicle_space(17u, {0.0f, 0.0f, 0.0f});
+        const dt_vf::Vec3 wfr_pos = bv.pose.point_in_vehicle_space(25u, {0.0f, 0.0f, 0.0f});
+        assert(std::fabs(wfl_pos.x - 0.760f) < 0.01f && std::fabs(wfr_pos.x + 0.760f) < 0.01f);
+        assert(std::fabs(wfl_pos.z - 1.140f) < 0.01f);
+        std::printf("[PASS] B5 reconciled S70 Skidsteer & Class-1 Baja Buggy CAD/rig, hollow bucket & +X-left kinematics\n");
+    }
+
+    std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
+    return 0;
+}

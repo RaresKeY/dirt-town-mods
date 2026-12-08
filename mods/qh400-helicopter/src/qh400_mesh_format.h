@@ -7,8 +7,8 @@ namespace qh_mesh {
 
 static constexpr uint32_t kMagic = 0x4D344851u; // "QH4M"
 static constexpr uint32_t kVersion = 2u;
-static constexpr uint32_t kMaxParts = 40u;
-static constexpr uint32_t kMaxChunks = 96u;
+static constexpr uint32_t kMaxParts = 64u;
+static constexpr uint32_t kMaxChunks = 128u;
 
 enum PartId : uint32_t {
     PART_BODY = 0,
@@ -41,17 +41,26 @@ enum PartId : uint32_t {
     PART_BEAM_CONE_R = 27,
     PART_HALO_TOP_BEACON = 28,
     PART_HALO_BELLY_STROBE = 29,
-    // Live 3D First-Person Cockpit Gauges & Annunciators + Ground Contact Shadow (v2)
-    PART_NEEDLE_RPM = 30,
-    PART_NEEDLE_SPEED = 31,
-    PART_NEEDLE_ALT = 32,
-    PART_ATTITUDE_BALL = 33,
-    PART_DASH_LAMP_ENG = 34,
-    PART_DASH_LAMP_WARN = 35,
-    PART_DASH_LAMP_HOVER = 36,
-    PART_DASH_LAMP_LIGHTS = 37,
+    // Live 3D First-Person Cockpit Gauges & Annunciators + Belly Hook + Ground Shadow (QH4M v2)
+    PART_NEEDLE_RPM = 30,      // Rotor NR 0..120% (Ctr0)
+    PART_NEEDLE_SPEED = 31,    // Airspeed IAS 0..240 km/h (Top0)
+    PART_NEEDLE_ALT = 32,      // Altimeter 10m/rev long hand (Top2)
+    PART_ATTITUDE_BALL = 33,   // Attitude Indicator shader disc (Top1)
+    PART_DASH_LAMP_ENG = 34,   // TURB annunciator
+    PART_DASH_LAMP_WARN = 35,  // LOW RPM / WARN annunciator
+    PART_DASH_LAMP_HOVER = 36, // HOVER / BRAKE annunciator
+    PART_DASH_LAMP_LIGHTS = 37,// LIGHTS / SAS annunciator
     PART_GROUND_SHADOW = 38,
-    PART_COUNT = 39
+    PART_NEEDLE_ALT100 = 39,   // Altimeter 100m/rev short broad hand (Top2)
+    PART_TURN_COORD = 40,      // Turn Coordinator + slip ball shader disc (Bot0)
+    PART_NEEDLE_HDG = 41,      // Magnetic Heading compass pointer (Bot1)
+    PART_NEEDLE_VSI = 42,      // Vertical Speed -12..+12 m/s (Bot2)
+    PART_NEEDLE_TRQ = 43,      // Gearbox Torque 0..120% (Ctr1)
+    PART_NEEDLE_FUEL = 44,     // Jet-A Fuel 0..100% (Ctr2)
+    PART_NEEDLE_ITT = 45,      // Turbine ITT 200..900 C (Ctr3)
+    PART_BELLY_HOOK = 46,      // Center belly forged cargo hook (live gimbal/pendulum)
+    PART_SKID_EYES = 47,       // 4 landing-skid wrap-around tow collars/shackles
+    PART_COUNT = 48
 };
 
 enum DrawBucket : uint32_t {

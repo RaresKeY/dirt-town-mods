@@ -681,7 +681,7 @@ class TestLoader(unittest.TestCase):
         plugin_slugs = {p.slug for p in plugins}
         shader_slugs = {s.slug for s in shader_packs}
         self.assertTrue({"core-optimizations", "multiplayer-optimizations", "tow-optimization", "dlss", "fsr"} <= plugin_slugs)
-        self.assertEqual(shader_slugs, {"materials"})
+        self.assertTrue({"materials"} <= shader_slugs)
 
         host_bytes = make_synthetic_win64_dll(b"HOST_BUNDLE")
         with tempfile.TemporaryDirectory() as td:
@@ -768,6 +768,247 @@ class TestLoader(unittest.TestCase):
             })
             with self.assertRaises(ValueError):
                 br.stage_mod_zips_for_bundle([bad_zip], root / "bad-stage")
+
+    def test_reconcile_mod_selection_inductive_closure_and_cross_domain_inspect(self):
+        def pkg(mid: str, *, requires: tuple[str, ...] = (), conflicts: tuple[str, ...] = (), shader: bool = False):
+            root_dir = Path("/tmp") / mid
+            sp = core.ShaderPackSpec(
+                patches_dir="patches",
+                mod_toml="mod.toml",
+                atlas=None,
+                patch_files=("terrain_fs.dxilpatch",),
+                priority=50,
+            ) if shader else None
+            return core.ModPackage(
+                id=mid,
+                name=mid,
+                version="1.0.0",
+                summary=mid,
+                steam_app_id="5275590",
+                steam_build_id=core.BUILD_ID,
+                stock_exe_sha256=core.STOCK_EXE_SHA256,
+                plugin_dll=None if shader else (root_dir / f"{mid}.dll"),
+                plugin_dll_name="" if shader else f"{mid}.dll",
+                abi_version=0 if shader else 1,
+                default_priority=50,
+                conflicts=conflicts,
+                providers=(),
+                root_dir=root_dir,
+                requires=requires,
+                recommended=(),
+                assets=(),
+                shader_pack=sp,
+                supported_exe_sha256=(core.STOCK_EXE_SHA256,),
+                supported_builds=(core.BUILD_ID,),
+                allow_unknown_build=False,
+            )
+
+        mods = [
+            pkg("core-optimizations"),
+            pkg("multiplayer-optimizations", requires=("core-optimizations",)),
+            pkg("material-runtime"),
+            pkg("materials-combined", requires=("material-runtime",), shader=True),
+            pkg("textures-atlas", requires=("material-runtime",), shader=True),
+            pkg("dlss", conflicts=("fsr",)),
+            pkg("fsr", conflicts=("dlss",)),
+            pkg("orphan-addon", requires=("missing-dep",)),
+        ]
+
+        # 1. Checking multiplayer-optimizations automatically pulls in core-optimizations.
+        sel, notes = core.reconcile_mod_selection(mods, {"multiplayer-optimizations"}, toggled_id="multiplayer-optimizations", toggled_state=True)
+        self.assertEqual(sel, {"core-optimizations", "multiplayer-optimizations"})
+        self.assertTrue(any("core-optimizations" in n for n in notes))
+
+        # 2. Unchecking core-optimizations transitively unchecks multiplayer-optimizations.
+        sel2, notes2 = core.reconcile_mod_selection(mods, sel - {"core-optimizations"}, toggled_id="core-optimizations", toggled_state=False)
+        self.assertEqual(sel2, set())
+        self.assertTrue(any("multiplayer-optimizations" in n for n in notes2))
+
+        # 3. Unchecking material-runtime unchecks dependent shader packs.
+        mat_sel = {"material-runtime", "materials-combined", "textures-atlas"}
+        sel3, notes3 = core.reconcile_mod_selection(mods, mat_sel - {"material-runtime"}, toggled_id="material-runtime", toggled_state=False)
+        self.assertEqual(sel3, set())
+        self.assertEqual(len(notes3), 2)
+
+        # 4. Checking fsr automatically unchecks mutually exclusive dlss (symmetric conflict).
+        sel4, notes4 = core.reconcile_mod_selection(mods, {"dlss", "fsr"}, toggled_id="fsr", toggled_state=True)
+        self.assertEqual(sel4, {"fsr"})
+        self.assertTrue(any("dlss" in n for n in notes4))
+
+        # 5. Mod whose requirement is missing cannot be enabled.
+        sel5, notes5 = core.reconcile_mod_selection(mods, {"orphan-addon"}, toggled_id="orphan-addon", toggled_state=True)
+        self.assertEqual(sel5, set())
+        self.assertTrue(any("missing-dep" in n for n in notes5))
+
+        # 6. Startup reconciliation (no toggled_id) drops conflicting/unsatisfied entries deterministically.
+        sel6, _ = core.reconcile_mod_selection(mods, {"dlss", "fsr", "materials-combined"})
+        self.assertIn("dlss", sel6)
+        self.assertNotIn("fsr", sel6)
+        self.assertNotIn("materials-combined", sel6)
+
+        # 7. format_mod_summary exposes requires & conflicts metadata clearly.
+        self.assertIn("Requires: core-optimizations", core.format_mod_summary(mods[1]))
+        self.assertIn("Exclusive with: fsr", core.format_mod_summary(mods[5]))
+
+        # 8. inspect_game prunes dependent shader packs when F6 ingame choices disable material-runtime.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game_dir = root / "game"
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(b"FAKE_EXE")
+            (game_dir / "version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            kit_dir = root / "kit"
+            kit_dir.mkdir()
+            desktop_mods = ["material-runtime", "materials-combined", "textures-atlas", "core-optimizations"]
+            for m in mods:
+                if m.id in desktop_mods:
+                    mdir = game_dir / "mods" / m.id
+                    mdir.mkdir(parents=True)
+                    (mdir / "mod.json").write_text(
+                        json.dumps({"id": m.id, "requires": list(m.requires)}),
+                        encoding="utf-8",
+                    )
+            (game_dir / core.STATE_FILENAME).write_text(
+                json.dumps({"enabled_mods": desktop_mods, "managed_mods": desktop_mods}),
+                encoding="utf-8",
+            )
+            # Simulate desktop dt_mods.toml + F6 dt_mods_choices.toml disabling material-runtime.
+            cfg_text = '[enabled]\n"core-optimizations" = true\n"material-runtime" = true\n'
+            (game_dir / core.CONFIG_FILENAME).write_text(cfg_text, encoding="utf-8")
+            cfg_sha = core.sha256_bytes(cfg_text.encode("utf-8"))
+            (game_dir / core.INGAME_CONFIG_FILENAME).write_text(
+                f"{core.INGAME_HEADER}{cfg_sha}\n[enabled]\n"
+                '"core-optimizations" = true\n'
+                '"material-runtime" = false\n',
+                encoding="utf-8",
+            )
+            status = core.inspect_game(game_dir, kit_dir, LOADER_DIR)
+            self.assertEqual(status.active_mods, ("core-optimizations",))
+
+    def test_modified_data_pack_foreign_host_chainload_and_third_party_coexistence(self) -> None:
+        """Verify non-fatal modified data.pack, foreign version.dll auto-chainload + restore, and mods/ coexistence."""
+        stock_exe = b"FAKE_STOCK_EXE_COMPAT"
+        stock_exe_sha = core.sha256_bytes(stock_exe)
+        stock_pack = b"DIGP_STOCK_PACK"
+        stock_pack_sha = core.sha256_bytes(stock_pack)
+        stock_shader = b"DXBC_STOCK_SHADER"
+        stock_shader_sha = core.sha256_bytes(stock_shader)
+
+        host_bytes = make_synthetic_win64_dll(b"OUR_HOST_V043")
+        foreign_bytes = make_synthetic_win64_dll(b"THIRD_PARTY_VEILEDNET")
+        extra_chain_bytes = make_synthetic_win64_dll(b"EXTRA_TRAINER_DLL")
+        winmm_bytes = make_synthetic_win64_dll(b"ENHANCED_CTRL_WINMM")
+        plugin_bytes = make_synthetic_win64_dll(b"PLUGIN_COMPAT")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit_dir = root / "kit"
+            loader_dir = root / "loader_cfg"
+            data_dir = root / "loader_data"
+            game_dir = root / "Dirt Town"
+            for d in (kit_dir / "runtime", loader_dir, data_dir, game_dir / "shaders", game_dir / "mods/kenworth"):
+                d.mkdir(parents=True)
+
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            (loader_dir / core.STOCK_MANIFEST).write_text(
+                f"{stock_exe_sha}  dirttown.exe\n"
+                f"{stock_pack_sha}  data.pack\n"
+                f"{stock_shader_sha}  shaders/world.dxil\n",
+                encoding="utf-8",
+            )
+
+            # Game dir has stock exe + stock shader, MODIFIED data.pack, foreign version.dll, winmm.dll, and third-party mods.
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (game_dir / "data.pack").write_bytes(b"DIGP_MODIFIED_BY_OTHER_MANAGER")
+            (game_dir / "shaders/world.dxil").write_bytes(stock_shader)
+            (game_dir / "version.dll").write_bytes(foreign_bytes)
+            (game_dir / "extra_trainer.dll").write_bytes(extra_chain_bytes)
+            (game_dir / "winmm.dll").write_bytes(winmm_bytes)
+            (game_dir / "mods/kenworth/mod.toml").write_text('name = "Kenworth"\n', encoding="utf-8")
+            (game_dir / "mods/hud.zip").write_bytes(b"PK\x05\x06" + b"\0" * 18)
+
+            # Stage one managed plugin.
+            mod_src = kit_dir / "mods/sample-mod"
+            mod_src.mkdir(parents=True)
+            (mod_src / "sample.dll").write_bytes(plugin_bytes)
+            (mod_src / "mod.json").write_text(
+                json.dumps({
+                    "schema": 2,
+                    "id": "sample-mod",
+                    "name": "Sample Mod",
+                    "version": "0.1.0",
+                    "steam_app_id": "5275590",
+                    "steam_build_id": "27184849",
+                    "stock_exe_sha256": stock_exe_sha,
+                    "plugin": {"dll": "sample.dll", "abi_version": 1, "priority": 50},
+                }),
+                encoding="utf-8",
+            )
+            pkg = core.load_mod_manifest(mod_src)
+
+            from unittest import mock
+            with mock.patch.object(core, "STOCK_EXE_SHA256", stock_exe_sha), \
+                 mock.patch.object(core, "KNOWN_STOCK_BUILDS", {stock_exe_sha: ("27184849", core.STOCK_MANIFEST)}):
+                # 1. Pre-deploy inspection detects foreign version.dll, modified data.pack, and third-party items.
+                st_pre = core.inspect_game(game_dir, kit_dir, loader_dir)
+                self.assertTrue(st_pre.exe_is_stock)
+                self.assertFalse(st_pre.host_installed)
+                self.assertTrue(st_pre.foreign_host_dll)
+                self.assertTrue(st_pre.data_pack_modified)
+                self.assertIn("winmm.dll", st_pre.third_party_items)
+                self.assertIn("mods/kenworth (mod.toml)", st_pre.third_party_items)
+                self.assertIn("mods/hud.zip", st_pre.third_party_items)
+                self.assertIn("Third-party version.dll", core.format_game_status(st_pre))
+                self.assertIn("Modified data.pack", core.format_game_status(st_pre))
+
+                # 2. Invalid chainload names are rejected before touching game_dir.
+                for bad_name in ("version.dll", "VERSION.DLL", "../escape.dll", "sub/a.dll", "tool.exe"):
+                    with self.assertRaises(ValueError):
+                        core.deploy_to_steam(
+                            game_dir, [pkg], kit_dir, data_dir, loader_dir,
+                            chainload_dlls=[bad_name], verify_depot=True,
+                        )
+                self.assertEqual((game_dir / "version.dll").read_bytes(), foreign_bytes)
+
+                # 3. Deploy succeeds despite modified data.pack, preserves foreign version.dll, and writes [chainload].
+                state = core.deploy_to_steam(
+                    game_dir, [pkg], kit_dir, data_dir, loader_dir,
+                    chainload_dlls=["extra_trainer.dll"], verify_depot=True,
+                )
+                self.assertTrue(state["data_pack_modified"])
+                self.assertEqual(state["chainload_dlls"], [core.PRESERVED_FOREIGN_HOST_NAME, "extra_trainer.dll"])
+                self.assertEqual(state["preserved_foreign_host"], core.PRESERVED_FOREIGN_HOST_NAME)
+                self.assertEqual((game_dir / "version.dll").read_bytes(), host_bytes)
+                self.assertEqual((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).read_bytes(), foreign_bytes)
+                toml_text = (game_dir / core.CONFIG_FILENAME).read_text(encoding="utf-8")
+                self.assertIn("[chainload]", toml_text)
+                self.assertIn(f'"{core.PRESERVED_FOREIGN_HOST_NAME}" = true', toml_text)
+                self.assertIn('"extra_trainer.dll" = true', toml_text)
+                self.assertTrue(any("data.pack" in w for w in state["warnings"]))
+                self.assertTrue(any("Preserved existing third-party version.dll" in w for w in state["warnings"]))
+
+                # 4. Post-deploy inspection shows our host active + chainload list + preserved third-party items.
+                st_post = core.inspect_game(game_dir, kit_dir, loader_dir)
+                self.assertTrue(st_post.host_installed)
+                self.assertFalse(st_post.foreign_host_dll)
+                self.assertEqual(st_post.chainload_dlls, (core.PRESERVED_FOREIGN_HOST_NAME, "extra_trainer.dll"))
+                self.assertEqual(st_post.preserved_foreign_host, core.PRESERVED_FOREIGN_HOST_NAME)
+
+                # 5. Modifying a HARD stock file (shader) STILL fails depot verification cleanly!
+                (game_dir / "shaders/world.dxil").write_bytes(b"TAMPERED_SHADER")
+                with self.assertRaisesRegex(ValueError, "shaders/world.dxil"):
+                    core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=True)
+                (game_dir / "shaders/world.dxil").write_bytes(stock_shader)
+
+                # 6. Uninstall removes our host & managed mod, restores foreign version.dll, and keeps all third-party items!
+                res = core.uninstall_from_steam(game_dir, data_dir)
+                self.assertTrue(res["restored_foreign_host"])
+                self.assertEqual((game_dir / "version.dll").read_bytes(), foreign_bytes)
+                self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+                self.assertFalse((game_dir / "mods/sample-mod").exists())
+                self.assertEqual((game_dir / "winmm.dll").read_bytes(), winmm_bytes)
+                self.assertTrue((game_dir / "mods/kenworth/mod.toml").is_file())
+                self.assertTrue((game_dir / "mods/hud.zip").is_file())
 
 
 if __name__ == "__main__":

@@ -135,7 +135,7 @@ inline bool replay_window_accept_ref(ReplayWindow& w, uint32_t seq) {
         w.bits[0] |= 1u;
         return true;
     }
-    const uint32_t age = static_cast<uint32_t>(-diff);
+    const uint32_t age = static_cast<uint32_t>(w.high_seq - seq);
     if (age >= 1024u)
         return false;
     const uint32_t word = age >> 5;
@@ -275,7 +275,7 @@ inline bool ext_bed_has_nonzero_seq(const MpSharedState& st, uint32_t bed_idx) {
     return acc != 0u;
 }
 
-// Encode only beds with non-zero seq_hi[0..7]. Returns 0 if nothing needs to be transmitted.
+// Encode beds with non-zero seq_hi[0..7] OR pending zero-reset dirty flags. Returns 0 if nothing to transmit.
 inline size_t encode_ext_bed_seq_packet(const MpSharedState& st, uint8_t* out_buf, size_t out_cap) {
     if (!out_buf || out_cap < sizeof(ExtBedSeqHeader))
         return 0u;
@@ -288,7 +288,7 @@ inline size_t encode_ext_bed_seq_packet(const MpSharedState& st, uint8_t* out_bu
     size_t pos = sizeof(ExtBedSeqHeader);
     uint16_t count = 0u;
     for (uint32_t b = 0; b < limit; ++b) {
-        if (!ext_bed_has_nonzero_seq(st, b))
+        if (!ext_bed_has_nonzero_seq(st, b) && st.ext_bed_zero_dirty[b] == 0u)
             continue;
         if (pos + sizeof(ExtBedSeqEntry) > out_cap)
             break;
@@ -307,6 +307,28 @@ inline size_t encode_ext_bed_seq_packet(const MpSharedState& st, uint8_t* out_bu
     write_le16(out_buf + 4u, count);
     write_le16(out_buf + 6u, 0u);
     return pos;
+}
+
+// Clear zero-reset dirty flags for every bed included in a transmitted 0xF2 packet and trim trailing clean zeros.
+inline void consume_ext_bed_zero_dirty(MpSharedState& st, const uint8_t* pkt, size_t len) {
+    if (!pkt || len < sizeof(ExtBedSeqHeader))
+        return;
+    const uint16_t count = read_le16(pkt + 4u);
+    const size_t max_entries = (len - sizeof(ExtBedSeqHeader)) / sizeof(ExtBedSeqEntry);
+    const size_t n = (static_cast<size_t>(count) <= max_entries) ? static_cast<size_t>(count) : max_entries;
+    size_t pos = sizeof(ExtBedSeqHeader);
+    for (size_t e = 0u; e < n; ++e) {
+        const uint32_t bed_idx = read_le32(pkt + pos);
+        if (bed_idx < kMaxExtBeds)
+            st.ext_bed_zero_dirty[bed_idx] = 0u;
+        pos += sizeof(ExtBedSeqEntry);
+    }
+    while (st.ext_bed_count > 0u) {
+        const uint32_t last = st.ext_bed_count - 1u;
+        if (last < kMaxExtBeds && (ext_bed_has_nonzero_seq(st, last) || st.ext_bed_zero_dirty[last] != 0u))
+            break;
+        --st.ext_bed_count;
+    }
 }
 
 // Decode incoming 0xF2 payload into st.ext_bed_seq. Returns true iff the opcode/header matched 0xF2 (consumed).
@@ -338,6 +360,7 @@ inline bool decode_and_apply_ext_bed_seq_packet(
                 st.ext_bed_seq[bed_idx][i] = v;
                 any_nz |= v;
             }
+            st.ext_bed_zero_dirty[bed_idx] = 0u;
             if (any_nz != 0u && bed_idx + 1u > st.ext_bed_count)
                 st.ext_bed_count = bed_idx + 1u;
         }
@@ -368,6 +391,7 @@ inline bool ext_bed_deposit_accept(
         return false;
 
     cur = pkt_seq;
+    st.ext_bed_zero_dirty[bed_idx] = 0u;
     if (pkt_seq != 0u && bed_idx + 1u > st.ext_bed_count)
         st.ext_bed_count = bed_idx + 1u;
     return true;
@@ -402,6 +426,7 @@ inline void clear_shared_state_for_slot(MpSharedState& st, int32_t slot) {
         for (uint32_t b = 0; b < kMaxExtBeds; ++b) {
             for (uint32_t i = 0; i < kExtSlots; ++i)
                 st.ext_bed_seq[b][i] = 0u;
+            st.ext_bed_zero_dirty[b] = 0u;
         }
         st.ext_bed_count = 0u;
         return;
@@ -409,17 +434,24 @@ inline void clear_shared_state_for_slot(MpSharedState& st, int32_t slot) {
 
     const uint32_t u_slot = static_cast<uint32_t>(slot);
     if (u_slot < kMaxPlayers) {
+        const uint16_t slot_bit = static_cast<uint16_t>(1u << u_slot);
         st.peer_p2p_mask16[u_slot] = 0u;
         st.peer_ext_p2p_capable[u_slot] = 0u;
         st.peer_queued_bytes[u_slot] = 0u;
         st.peer_reliable_queued_bytes[u_slot] = 0u;
-        st.local_p2p_mask16 = static_cast<uint16_t>(st.local_p2p_mask16 & ~(1u << u_slot));
+        st.local_p2p_mask16 = static_cast<uint16_t>(st.local_p2p_mask16 & ~slot_bit);
+        for (uint32_t other = 0u; other < kMaxPlayers; ++other)
+            st.peer_p2p_mask16[other] = static_cast<uint16_t>(st.peer_p2p_mask16[other] & ~slot_bit);
     }
     const BankRoute r = route_slot(u_slot);
     if (r.kind == BankKind::Extended) {
         const uint32_t limit = (st.ext_bed_count <= kMaxExtBeds) ? st.ext_bed_count : kMaxExtBeds;
-        for (uint32_t b = 0; b < limit; ++b)
-            st.ext_bed_seq[b][r.index] = 0u;
+        for (uint32_t b = 0; b < limit; ++b) {
+            if (st.ext_bed_seq[b][r.index] != 0u) {
+                st.ext_bed_seq[b][r.index] = 0u;
+                st.ext_bed_zero_dirty[b] = 1u;
+            }
+        }
     }
 }
 
@@ -466,7 +498,7 @@ struct ExtendedTables {
 
 #ifndef DT_MP_OPT_HOST_TEST
 // Cross-module helper invoked by broadcast path immediately before pkt 0x08 broadcasts.
-void emit_ext_bed_seq_f2(uint8_t* net);
+void emit_ext_bed_seq_f2(uint8_t* net, const uint8_t* exclude_peer = nullptr);
 #endif
 
 } // namespace dt_mp_opt

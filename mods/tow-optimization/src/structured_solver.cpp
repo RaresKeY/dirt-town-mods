@@ -606,6 +606,249 @@ inline void invalidate_schur_slot(const StructuredSystem* sys) noexcept {
     }
 }
 
+// Fast zero check for a 3x3 double block (9 doubles = 72 bytes).
+inline bool block9_is_zero(const double* p) noexcept {
+    const __m256d z0 = _mm256_or_pd(_mm256_loadu_pd(p + 0), _mm256_loadu_pd(p + 4));
+    const __m256d mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+    const __m256d nz = _mm256_and_pd(z0, mask);
+    return _mm256_testz_si256(_mm256_castpd_si256(nz), _mm256_castpd_si256(nz)) != 0 && (p[8] == 0.0);
+}
+
+// Outlined general dof_b > 6 cached Schur sum so the 14.6 KB G_sum stack frame NEVER triggers
+// __chkstk probes on the dominant B == 1 (dof_b == 6) fast path!
+__attribute__((noinline)) void compute_schur_general(StructuredSystem* sys,
+                                                     int32_t start_node) noexcept {
+    const int32_t N = sys->N;
+    const int32_t dof_n = sys->dof_n;
+    const int32_t dof_b = sys->dof_b;
+    const double* W = sys->W_trans.begin;
+    const double* C_active = sys->C_active.begin;
+    const int32_t* first_nz = sys->first_nz_node.begin;
+    double* S = sys->S_schur.begin;
+
+    SchurCacheSlot* slot = (dof_b <= kMaxCachedDof && N > 0) ? try_acquire_schur_slot(sys) : nullptr;
+    if (slot != nullptr) {
+        const int32_t chunk_nodes = (N + kSchurChunks - 1) / kSchurChunks;
+        const int32_t num_chunks = (N + chunk_nodes - 1) / chunk_nodes;
+        const int32_t tri_len = (dof_b * (dof_b + 1)) >> 1;
+
+        int32_t dirty_chunk = 0;
+        if (sys->is_factored != 0 && slot->N == N && slot->dof_b == dof_b &&
+            slot->chunk_nodes == chunk_nodes && slot->num_chunks == num_chunks &&
+            slot->valid_chunks == num_chunks && start_node > 0) {
+            dirty_chunk = start_node / chunk_nodes;
+            if (dirty_chunk > num_chunks) {
+                dirty_chunk = num_chunks;
+            }
+        } else {
+            slot->N = N;
+            slot->dof_b = dof_b;
+            slot->chunk_nodes = chunk_nodes;
+            slot->num_chunks = num_chunks;
+            slot->valid_chunks = 0;
+            dirty_chunk = 0;
+        }
+
+        if (dirty_chunk > 0) {
+            __atomic_fetch_add(&dt_chain_state.schur_chunks_reused,
+                               static_cast<uint64_t>(dirty_chunk), __ATOMIC_RELAXED);
+        }
+        const int32_t recomputed = num_chunks - dirty_chunk;
+        if (recomputed > 0) {
+            __atomic_fetch_add(&dt_chain_state.schur_chunks_computed,
+                               static_cast<uint64_t>(recomputed), __ATOMIC_RELAXED);
+        }
+
+        for (int32_t p = dirty_chunk; p < num_chunks; ++p) {
+            const int32_t col0 = p * chunk_nodes * 3;
+            int32_t col1 = (p + 1) * chunk_nodes * 3;
+            if (col1 > dof_n) col1 = dof_n;
+            compute_chunk_gram_upper(W, first_nz, dof_b, dof_n, col0, col1, slot->chunk_gram[p]);
+        }
+        slot->valid_chunks = num_chunks;
+
+        alignas(32) double G_sum[kUpperTriDoubles];
+        copy_doubles_avx(G_sum, slot->chunk_gram[0], tri_len);
+        for (int32_t p = 1; p < num_chunks; ++p) {
+            const double* gp = slot->chunk_gram[p];
+            int32_t t = 0;
+            for (; t + 4 <= tri_len; t += 4) {
+                _mm256_storeu_pd(G_sum + t,
+                                 _mm256_add_pd(_mm256_loadu_pd(G_sum + t), _mm256_loadu_pd(gp + t)));
+            }
+            for (; t < tri_len; ++t) {
+                G_sum[t] += gp[t];
+            }
+        }
+        __atomic_store_n(&slot->lock, 0u, __ATOMIC_RELEASE);
+
+        int32_t idx = 0;
+        for (int32_t r = 0; r < dof_b; ++r) {
+            const double* cr = C_active + static_cast<size_t>(r) * dof_b;
+            double* sr = S + static_cast<size_t>(r) * dof_b;
+            sr[r] = cr[r] - G_sum[idx++];
+            for (int32_t c = r + 1; c < dof_b; ++c) {
+                const double v = cr[c] - G_sum[idx++];
+                sr[c] = v;
+                S[static_cast<size_t>(c) * dof_b + r] = v;
+            }
+        }
+    } else {
+        __atomic_fetch_add(&dt_chain_state.schur_fallback_calls, 1u, __ATOMIC_RELAXED);
+        compute_schur_direct_avx(W, C_active, first_nz, dof_b, dof_n, S);
+    }
+}
+
+// Dedicated fused single-pass B == 1 (dof_b == 6) forward transform W = B L^{-T} + 6x6 Gram G = W W^T
+// with slack-segment zero-skip (zero spinlock, zero 14.6 KB stack array, 1 pass over dirty suffix!).
+inline void factor_schur_b1_fused(StructuredSystem* sys, int32_t start_node) noexcept {
+    __atomic_fetch_add(&dt_chain_state.factor_b1_fast_calls, 1u, __ATOMIC_RELAXED);
+    const int32_t N = sys->N;
+    const int32_t dof_n = sys->dof_n;
+    const double* L_diag = sys->L_diag.begin;
+    const double* L_sub = sys->L_sub.begin;
+    const int32_t* first_nz = sys->first_nz_node.begin;
+    const double* C_active = sys->C_active.begin;
+    double* W = sys->W_trans.begin;
+    double* S = sys->S_schur.begin;
+
+    int32_t min_fnz = first_nz[0];
+    for (int k = 1; k < 6; ++k) {
+        if (first_nz[k] < min_fnz) min_fnz = first_nz[k];
+    }
+
+    double* wr[6];
+    for (int k = 0; k < 6; ++k) {
+        wr[k] = W + static_cast<size_t>(k) * dof_n;
+    }
+
+    // 21 upper-triangular Gram accumulators for 6x6 symmetric W * W^T.
+    double g[6][6];
+    for (int r = 0; r < 6; ++r) {
+        for (int c = r; c < 6; ++c) {
+            g[r][c] = 0.0;
+        }
+    }
+
+    if (min_fnz < N) {
+        const int32_t ib = (start_node > min_fnz) ? start_node : min_fnz;
+
+        // 1. Prefix [min_fnz .. ib): W is already transformed; accumulate its Gram in 4-wide AVX2.
+        if (ib > min_fnz) {
+            const int32_t col0 = min_fnz * 3;
+            const int32_t col1 = ib * 3;
+            for (int r = 0; r < 6; ++r) {
+                const int32_t fr = first_nz[r] * 3;
+                if (fr >= col1) continue;
+                for (int c = r; c < 6; ++c) {
+                    const int32_t fc = first_nz[c] * 3;
+                    const int32_t k0 = (fr > fc) ? ((fr > col0) ? fr : col0) : ((fc > col0) ? fc : col0);
+                    if (k0 < col1) {
+                        g[r][c] = dot_range_avx(wr[r], wr[c], k0, col1);
+                    }
+                }
+            }
+        }
+
+        // 2. Dirty suffix [ib .. N): fused W forward transform + immediate 6x6 Gram accumulation.
+        double p0[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        double p1[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        double p2[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+        bool prev_nz = false;
+        if (ib > 0) {
+            const size_t pc = static_cast<size_t>(ib - 1) * 3;
+            for (int k = 0; k < 6; ++k) {
+                p0[k] = wr[k][pc + 0];
+                p1[k] = wr[k][pc + 1];
+                p2[k] = wr[k][pc + 2];
+                if (p0[k] != 0.0 || p1[k] != 0.0 || p2[k] != 0.0) {
+                    prev_nz = true;
+                }
+            }
+        }
+
+        uint64_t slack_skipped = 0u;
+        for (int32_t i = ib; i < N; ++i) {
+            const size_t col = static_cast<size_t>(i) * 3;
+            const bool has_sub = (i > 0) && prev_nz && !block9_is_zero(L_sub + static_cast<size_t>(i - 1) * 9);
+
+            if (!has_sub) {
+                // Check if B_active[0..5, col..col+2] (already copied into W) is all-zero -> skip node!
+                bool any_b = false;
+                for (int k = 0; k < 6; ++k) {
+                    if (wr[k][col + 0] != 0.0 || wr[k][col + 1] != 0.0 || wr[k][col + 2] != 0.0) {
+                        any_b = true;
+                        break;
+                    }
+                }
+                if (!any_b) {
+                    prev_nz = false;
+                    ++slack_skipped;
+                    continue;
+                }
+            }
+
+            const double* ld = L_diag + static_cast<size_t>(i) * 9;
+            const double inv0 = ld[1], inv1 = ld[2], inv2 = ld[5];
+            const double l10 = ld[3], l20 = ld[6], l21 = ld[7];
+            const double* ls = has_sub ? (L_sub + static_cast<size_t>(i - 1) * 9) : nullptr;
+
+            double cur0[6], cur1[6], cur2[6];
+            bool cur_nz = false;
+            for (int k = 0; k < 6; ++k) {
+                double x0 = wr[k][col + 0];
+                double x1 = wr[k][col + 1];
+                double x2 = wr[k][col + 2];
+                if (has_sub) {
+                    const double q0 = p0[k], q1 = p1[k], q2 = p2[k];
+                    x0 -= ls[0] * q0 + ls[1] * q1 + ls[2] * q2;
+                    x1 -= ls[3] * q0 + ls[4] * q1 + ls[5] * q2;
+                    x2 -= ls[6] * q0 + ls[7] * q1 + ls[8] * q2;
+                }
+                const double w0 = x0 * inv0;
+                const double w1 = (x1 - l10 * w0) * inv1;
+                const double w2 = (x2 - l20 * w0 - l21 * w1) * inv2;
+                wr[k][col + 0] = w0;
+                wr[k][col + 1] = w1;
+                wr[k][col + 2] = w2;
+                cur0[k] = w0;
+                cur1[k] = w1;
+                cur2[k] = w2;
+                p0[k] = w0;
+                p1[k] = w1;
+                p2[k] = w2;
+                if (w0 != 0.0 || w1 != 0.0 || w2 != 0.0) {
+                    cur_nz = true;
+                }
+            }
+            prev_nz = cur_nz;
+            if (cur_nz) {
+                for (int r = 0; r < 6; ++r) {
+                    const double a0 = cur0[r], a1 = cur1[r], a2 = cur2[r];
+                    for (int c = r; c < 6; ++c) {
+                        g[r][c] += a0 * cur0[c] + a1 * cur1[c] + a2 * cur2[c];
+                    }
+                }
+            }
+        }
+        if (slack_skipped > 0u) {
+            __atomic_fetch_add(&dt_chain_state.factor_slack_nodes_skipped, slack_skipped, __ATOMIC_RELAXED);
+        }
+    }
+
+    // S = C_active - G (symmetric 6x6).
+    for (int r = 0; r < 6; ++r) {
+        const double* cr = C_active + r * 6;
+        double* sr = S + r * 6;
+        sr[r] = cr[r] - g[r][r];
+        for (int c = r + 1; c < 6; ++c) {
+            const double v = cr[c] - g[r][c];
+            sr[c] = v;
+            S[c * 6 + r] = v;
+        }
+    }
+}
+
 // Forward solve L * y = y in place (zero divisions using L_diag[i][1,2,5]).
 inline void forward_solve_nodes(const StructuredSystem* sys, double* __restrict y) noexcept {
     const int32_t N = sys->N;
@@ -948,11 +1191,13 @@ DT_MS_ABI uint8_t dt_chain_factor_active(StructuredSystem* sys,
         double* C_active = sys->C_active.begin;
 
         // Scatter active unilateral rows into B_active (suffix >= start_node) and C_active (all).
+        // Fast inline b_ptr check skips 95%+ of ground/segment rows that touch zero bodies.
         const int32_t row_begin_b = (start_node > 0) ? ineq_ptr[start_node - 1] : 0;
         const int32_t total_ineq = ineq_ptr[N];
+        const int32_t* b_ptr = sys->desc.row_body_ptr.begin;
         for (int32_t idx = 0; idx < total_ineq; ++idx) {
             const int32_t r = ineq_rows[idx];
-            if (active_ptr[r] == 0) {
+            if (active_ptr[r] == 0 || b_ptr[r] == b_ptr[r + 1]) {
                 continue;
             }
             double* b_target = (idx >= row_begin_b) ? B_active : nullptr;
@@ -1030,12 +1275,14 @@ DT_MS_ABI uint8_t dt_chain_factor_active(StructuredSystem* sys,
 
             if (i > 0) {
                 const double* ls = L_sub + static_cast<size_t>(i - 1) * 9;
-                d00 -= ls[0] * ls[0] + ls[1] * ls[1] + ls[2] * ls[2];
-                d10 -= ls[3] * ls[0] + ls[4] * ls[1] + ls[5] * ls[2];
-                d11 -= ls[3] * ls[3] + ls[4] * ls[4] + ls[5] * ls[5];
-                d20 -= ls[6] * ls[0] + ls[7] * ls[1] + ls[8] * ls[2];
-                d21 -= ls[6] * ls[3] + ls[7] * ls[4] + ls[8] * ls[5];
-                d22 -= ls[6] * ls[6] + ls[7] * ls[7] + ls[8] * ls[8];
+                if (!block9_is_zero(ls)) {
+                    d00 -= ls[0] * ls[0] + ls[1] * ls[1] + ls[2] * ls[2];
+                    d10 -= ls[3] * ls[0] + ls[4] * ls[1] + ls[5] * ls[2];
+                    d11 -= ls[3] * ls[3] + ls[4] * ls[4] + ls[5] * ls[5];
+                    d20 -= ls[6] * ls[0] + ls[7] * ls[1] + ls[8] * ls[2];
+                    d21 -= ls[6] * ls[3] + ls[7] * ls[4] + ls[8] * ls[5];
+                    d22 -= ls[6] * ls[6] + ls[7] * ls[7] + ls[8] * ls[8];
+                }
             }
 
             if (!is_valid_pos(d00)) return 0;
@@ -1088,22 +1335,31 @@ DT_MS_ABI uint8_t dt_chain_factor_active(StructuredSystem* sys,
                     }
                 }
 
-                // Solve L_sub[i] = L_block * L_diag[i]^{-T} with zero divisions:
+                // Solve L_sub[i] = L_block * L_diag[i]^{-T} with zero divisions (skip if slack zero!).
                 double* ls = L_sub + static_cast<size_t>(i) * 9;
-                const double a0 = s0 * inv0;
-                const double a1 = (s1 - a0 * l10) * inv1;
-                const double a2 = (s2 - a0 * l20 - a1 * l21) * inv2;
-                ls[0] = a0; ls[1] = a1; ls[2] = a2;
+                if (s0 == 0.0 && s1 == 0.0 && s2 == 0.0 &&
+                    s3 == 0.0 && s4 == 0.0 && s5 == 0.0 &&
+                    s6 == 0.0 && s7 == 0.0 && s8 == 0.0) {
+                    const __m256d vz = _mm256_setzero_pd();
+                    _mm256_storeu_pd(ls + 0, vz);
+                    _mm256_storeu_pd(ls + 4, vz);
+                    ls[8] = 0.0;
+                } else {
+                    const double a0 = s0 * inv0;
+                    const double a1 = (s1 - a0 * l10) * inv1;
+                    const double a2 = (s2 - a0 * l20 - a1 * l21) * inv2;
+                    ls[0] = a0; ls[1] = a1; ls[2] = a2;
 
-                const double b0 = s3 * inv0;
-                const double b1 = (s4 - b0 * l10) * inv1;
-                const double b2 = (s5 - b0 * l20 - b1 * l21) * inv2;
-                ls[3] = b0; ls[4] = b1; ls[5] = b2;
+                    const double b0 = s3 * inv0;
+                    const double b1 = (s4 - b0 * l10) * inv1;
+                    const double b2 = (s5 - b0 * l20 - b1 * l21) * inv2;
+                    ls[3] = b0; ls[4] = b1; ls[5] = b2;
 
-                const double c0 = s6 * inv0;
-                const double c1 = (s7 - c0 * l10) * inv1;
-                const double c2 = (s8 - c0 * l20 - c1 * l21) * inv2;
-                ls[6] = c0; ls[7] = c1; ls[8] = c2;
+                    const double c0 = s6 * inv0;
+                    const double c1 = (s7 - c0 * l10) * inv1;
+                    const double c2 = (s8 - c0 * l20 - c1 * l21) * inv2;
+                    ls[6] = c0; ls[7] = c1; ls[8] = c2;
+                }
             }
         }
     }
@@ -1112,8 +1368,10 @@ DT_MS_ABI uint8_t dt_chain_factor_active(StructuredSystem* sys,
         return 1;
     }
 
-    // 3. Cache-friendly 4-body-DOF AVX2+FMA forward transform W = B_active * L^{-T}.
-    {
+    // 3 & 4. Forward transform W = B_active * L^{-T} and Schur complement S = C_active - W * W^T.
+    if (dof_b == 6) {
+        factor_schur_b1_fused(sys, start_node);
+    } else {
         const double* L_diag = sys->L_diag.begin;
         const double* L_sub = sys->L_sub.begin;
         const int32_t* first_nz = sys->first_nz_node.begin;
@@ -1136,88 +1394,7 @@ DT_MS_ABI uint8_t dt_chain_factor_active(StructuredSystem* sys,
                 forward_transform_1row(L_diag, L_sub, W + static_cast<size_t>(k) * dof_n, N, ib);
             }
         }
-    }
-
-    // 4. Incremental Checkpointed Prefix-Chunked Schur Complement: S = C_active - W * W^T.
-    {
-        const double* W = sys->W_trans.begin;
-        const double* C_active = sys->C_active.begin;
-        const int32_t* first_nz = sys->first_nz_node.begin;
-        double* S = sys->S_schur.begin;
-
-        SchurCacheSlot* slot = (dof_b <= kMaxCachedDof && N > 0) ? try_acquire_schur_slot(sys) : nullptr;
-        if (slot != nullptr) {
-            const int32_t chunk_nodes = (N + kSchurChunks - 1) / kSchurChunks;
-            const int32_t num_chunks = (N + chunk_nodes - 1) / chunk_nodes;
-            const int32_t tri_len = (dof_b * (dof_b + 1)) >> 1;
-
-            int32_t dirty_chunk = 0;
-            if (sys->is_factored != 0 && slot->N == N && slot->dof_b == dof_b &&
-                slot->chunk_nodes == chunk_nodes && slot->num_chunks == num_chunks &&
-                slot->valid_chunks == num_chunks && start_node > 0) {
-                dirty_chunk = start_node / chunk_nodes;
-                if (dirty_chunk > num_chunks) {
-                    dirty_chunk = num_chunks;
-                }
-            } else {
-                slot->N = N;
-                slot->dof_b = dof_b;
-                slot->chunk_nodes = chunk_nodes;
-                slot->num_chunks = num_chunks;
-                slot->valid_chunks = 0;
-                dirty_chunk = 0;
-            }
-
-            if (dirty_chunk > 0) {
-                __atomic_fetch_add(&dt_chain_state.schur_chunks_reused,
-                                   static_cast<uint64_t>(dirty_chunk), __ATOMIC_RELAXED);
-            }
-            const int32_t recomputed = num_chunks - dirty_chunk;
-            if (recomputed > 0) {
-                __atomic_fetch_add(&dt_chain_state.schur_chunks_computed,
-                                   static_cast<uint64_t>(recomputed), __ATOMIC_RELAXED);
-            }
-
-            for (int32_t p = dirty_chunk; p < num_chunks; ++p) {
-                const int32_t col0 = p * chunk_nodes * 3;
-                int32_t col1 = (p + 1) * chunk_nodes * 3;
-                if (col1 > dof_n) col1 = dof_n;
-                compute_chunk_gram_upper(W, first_nz, dof_b, dof_n, col0, col1, slot->chunk_gram[p]);
-            }
-            slot->valid_chunks = num_chunks;
-
-            // Sum positive-semidefinite chunk Gram matrices (zero subtraction -> exact precision!).
-            alignas(32) double G_sum[kUpperTriDoubles];
-            copy_doubles_avx(G_sum, slot->chunk_gram[0], tri_len);
-            for (int32_t p = 1; p < num_chunks; ++p) {
-                const double* gp = slot->chunk_gram[p];
-                int32_t t = 0;
-                for (; t + 4 <= tri_len; t += 4) {
-                    _mm256_storeu_pd(G_sum + t,
-                                     _mm256_add_pd(_mm256_loadu_pd(G_sum + t), _mm256_loadu_pd(gp + t)));
-                }
-                for (; t < tri_len; ++t) {
-                    G_sum[t] += gp[t];
-                }
-            }
-            __atomic_store_n(&slot->lock, 0u, __ATOMIC_RELEASE);
-
-            // S = C_active - G_sum (symmetric).
-            int32_t idx = 0;
-            for (int32_t r = 0; r < dof_b; ++r) {
-                const double* cr = C_active + static_cast<size_t>(r) * dof_b;
-                double* sr = S + static_cast<size_t>(r) * dof_b;
-                sr[r] = cr[r] - G_sum[idx++];
-                for (int32_t c = r + 1; c < dof_b; ++c) {
-                    const double v = cr[c] - G_sum[idx++];
-                    sr[c] = v;
-                    S[static_cast<size_t>(c) * dof_b + r] = v;
-                }
-            }
-        } else {
-            __atomic_fetch_add(&dt_chain_state.schur_fallback_calls, 1u, __ATOMIC_RELAXED);
-            compute_schur_direct_avx(W, C_active, first_nz, dof_b, dof_n, S);
-        }
+        compute_schur_general(sys, start_node);
     }
 
     // 5. Singularity-safe A_body = I + M_b^{-1} * S (AVX2+FMA) and dense LU with partial pivoting.
@@ -1360,13 +1537,12 @@ DT_MS_ABI uint8_t dt_chain_solve_active_linear(StructuredSystem* sys,
         const uint8_t* ca_ptr = sys->cached_active.begin;
         const int32_t* r_node = sys->desc.row_node.begin;
         int32_t min_node = N;
+        // node_ineq_rows is CSR-ordered by ascending node (0..N-1), so first mismatch IS min_node!
         for (const int32_t* p = ineq_begin; p != ineq_end; ++p) {
             const int32_t r = *p;
             if (a_ptr[r] != ca_ptr[r]) {
-                const int32_t rn = r_node[r];
-                if (rn < min_node) {
-                    min_node = rn;
-                }
+                min_node = r_node[r];
+                break;
             }
         }
         if (min_node < N) {
@@ -1453,7 +1629,7 @@ DT_MS_ABI uint8_t dt_chain_solve_active_linear(StructuredSystem* sys,
         return 1;
     }
 
-    // 4. Compute r_b = f_b - W * y_n (4 rows at a time in AVX2+FMA).
+    // 4. Compute r_b = f_b - W * y_n (fused 6-row single-pass for B==1; 4-row AVX2 for general B).
     vec_resize_uninit(sys->solve_r_b, static_cast<size_t>(dof_b));
     vec_resize_uninit(sys->solve_x_b, static_cast<size_t>(dof_b));
     double* r_b = sys->solve_r_b.begin;
@@ -1461,53 +1637,92 @@ DT_MS_ABI uint8_t dt_chain_solve_active_linear(StructuredSystem* sys,
     const double* W = sys->W_trans.begin;
     const int32_t* first_nz = sys->first_nz_node.begin;
 
-    int32_t k = 0;
-    for (; k + 4 <= dof_b; k += 4) {
-        int32_t min_fnz = first_nz[k];
-        if (first_nz[k + 1] < min_fnz) min_fnz = first_nz[k + 1];
-        if (first_nz[k + 2] < min_fnz) min_fnz = first_nz[k + 2];
-        if (first_nz[k + 3] < min_fnz) min_fnz = first_nz[k + 3];
+    if (dof_b == 6) {
+        int32_t min_fnz = first_nz[0];
+        for (int j = 1; j < 6; ++j) {
+            if (first_nz[j] < min_fnz) min_fnz = first_nz[j];
+        }
         const int32_t c0 = min_fnz * 3;
         if (c0 >= dof_n) {
-            r_b[k + 0] = f_b[k + 0];
-            r_b[k + 1] = f_b[k + 1];
-            r_b[k + 2] = f_b[k + 2];
-            r_b[k + 3] = f_b[k + 3];
-            continue;
+            for (int j = 0; j < 6; ++j) r_b[j] = f_b[j];
+        } else {
+            const double* w0 = W + static_cast<size_t>(0) * dof_n;
+            const double* w1 = W + static_cast<size_t>(1) * dof_n;
+            const double* w2 = W + static_cast<size_t>(2) * dof_n;
+            const double* w3 = W + static_cast<size_t>(3) * dof_n;
+            const double* w4 = W + static_cast<size_t>(4) * dof_n;
+            const double* w5 = W + static_cast<size_t>(5) * dof_n;
+            __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd(), a2 = _mm256_setzero_pd();
+            __m256d a3 = _mm256_setzero_pd(), a4 = _mm256_setzero_pd(), a5 = _mm256_setzero_pd();
+            int32_t c = c0;
+            for (; c + 4 <= dof_n; c += 4) {
+                const __m256d vy = _mm256_loadu_pd(y_n + c);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(w0 + c), vy, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(w1 + c), vy, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(w2 + c), vy, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(w3 + c), vy, a3);
+                a4 = _mm256_fmadd_pd(_mm256_loadu_pd(w4 + c), vy, a4);
+                a5 = _mm256_fmadd_pd(_mm256_loadu_pd(w5 + c), vy, a5);
+            }
+            double s0 = hsum256(a0), s1 = hsum256(a1), s2 = hsum256(a2);
+            double s3 = hsum256(a3), s4 = hsum256(a4), s5 = hsum256(a5);
+            for (; c < dof_n; ++c) {
+                const double yv = y_n[c];
+                s0 += w0[c] * yv; s1 += w1[c] * yv; s2 += w2[c] * yv;
+                s3 += w3[c] * yv; s4 += w4[c] * yv; s5 += w5[c] * yv;
+            }
+            r_b[0] = f_b[0] - s0; r_b[1] = f_b[1] - s1; r_b[2] = f_b[2] - s2;
+            r_b[3] = f_b[3] - s3; r_b[4] = f_b[4] - s4; r_b[5] = f_b[5] - s5;
         }
-        const double* w0 = W + static_cast<size_t>(k + 0) * dof_n;
-        const double* w1 = W + static_cast<size_t>(k + 1) * dof_n;
-        const double* w2 = W + static_cast<size_t>(k + 2) * dof_n;
-        const double* w3 = W + static_cast<size_t>(k + 3) * dof_n;
-        __m256d a0 = _mm256_setzero_pd();
-        __m256d a1 = _mm256_setzero_pd();
-        __m256d a2 = _mm256_setzero_pd();
-        __m256d a3 = _mm256_setzero_pd();
-        int32_t c = c0;
-        for (; c + 4 <= dof_n; c += 4) {
-            const __m256d vy = _mm256_loadu_pd(y_n + c);
-            a0 = _mm256_fmadd_pd(_mm256_loadu_pd(w0 + c), vy, a0);
-            a1 = _mm256_fmadd_pd(_mm256_loadu_pd(w1 + c), vy, a1);
-            a2 = _mm256_fmadd_pd(_mm256_loadu_pd(w2 + c), vy, a2);
-            a3 = _mm256_fmadd_pd(_mm256_loadu_pd(w3 + c), vy, a3);
+    } else {
+        int32_t k = 0;
+        for (; k + 4 <= dof_b; k += 4) {
+            int32_t min_fnz = first_nz[k];
+            if (first_nz[k + 1] < min_fnz) min_fnz = first_nz[k + 1];
+            if (first_nz[k + 2] < min_fnz) min_fnz = first_nz[k + 2];
+            if (first_nz[k + 3] < min_fnz) min_fnz = first_nz[k + 3];
+            const int32_t c0 = min_fnz * 3;
+            if (c0 >= dof_n) {
+                r_b[k + 0] = f_b[k + 0];
+                r_b[k + 1] = f_b[k + 1];
+                r_b[k + 2] = f_b[k + 2];
+                r_b[k + 3] = f_b[k + 3];
+                continue;
+            }
+            const double* w0 = W + static_cast<size_t>(k + 0) * dof_n;
+            const double* w1 = W + static_cast<size_t>(k + 1) * dof_n;
+            const double* w2 = W + static_cast<size_t>(k + 2) * dof_n;
+            const double* w3 = W + static_cast<size_t>(k + 3) * dof_n;
+            __m256d a0 = _mm256_setzero_pd();
+            __m256d a1 = _mm256_setzero_pd();
+            __m256d a2 = _mm256_setzero_pd();
+            __m256d a3 = _mm256_setzero_pd();
+            int32_t c = c0;
+            for (; c + 4 <= dof_n; c += 4) {
+                const __m256d vy = _mm256_loadu_pd(y_n + c);
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(w0 + c), vy, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(w1 + c), vy, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(w2 + c), vy, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(w3 + c), vy, a3);
+            }
+            double s0 = hsum256(a0), s1 = hsum256(a1), s2 = hsum256(a2), s3 = hsum256(a3);
+            for (; c < dof_n; ++c) {
+                const double yv = y_n[c];
+                s0 += w0[c] * yv;
+                s1 += w1[c] * yv;
+                s2 += w2[c] * yv;
+                s3 += w3[c] * yv;
+            }
+            r_b[k + 0] = f_b[k + 0] - s0;
+            r_b[k + 1] = f_b[k + 1] - s1;
+            r_b[k + 2] = f_b[k + 2] - s2;
+            r_b[k + 3] = f_b[k + 3] - s3;
         }
-        double s0 = hsum256(a0), s1 = hsum256(a1), s2 = hsum256(a2), s3 = hsum256(a3);
-        for (; c < dof_n; ++c) {
-            const double yv = y_n[c];
-            s0 += w0[c] * yv;
-            s1 += w1[c] * yv;
-            s2 += w2[c] * yv;
-            s3 += w3[c] * yv;
+        for (; k < dof_b; ++k) {
+            const int32_t c0 = first_nz[k] * 3;
+            const double d = (c0 < dof_n) ? dot_range_avx(W + static_cast<size_t>(k) * dof_n, y_n, c0, dof_n) : 0.0;
+            r_b[k] = f_b[k] - d;
         }
-        r_b[k + 0] = f_b[k + 0] - s0;
-        r_b[k + 1] = f_b[k + 1] - s1;
-        r_b[k + 2] = f_b[k + 2] - s2;
-        r_b[k + 3] = f_b[k + 3] - s3;
-    }
-    for (; k < dof_b; ++k) {
-        const int32_t c0 = first_nz[k] * 3;
-        const double d = (c0 < dof_n) ? dot_range_avx(W + static_cast<size_t>(k) * dof_n, y_n, c0, dof_n) : 0.0;
-        r_b[k] = f_b[k] - d;
     }
 
     // 5. x_b = M_b^{-1} * r_b, then pivoted LU solve A_body_lu * x_b = x_b.
@@ -1553,57 +1768,92 @@ DT_MS_ABI uint8_t dt_chain_solve_active_linear(StructuredSystem* sys,
         x_body_dst[i] = x_b[i];
     }
 
-    // Fused 4-row-at-a-time y_n -= W^T * x_b (reduces y_n memory traffic 4x).
-    int32_t r = 0;
-    for (; r + 4 <= dof_b; r += 4) {
-        const double x0 = x_b[r + 0], x1 = x_b[r + 1], x2 = x_b[r + 2], x3 = x_b[r + 3];
-        if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0) {
-            continue;
+    // Fused single-pass 6-row y_n -= W^T * x_b for B==1 (3x less y_n memory traffic than 4+1+1!).
+    if (dof_b == 6) {
+        const double x0 = x_b[0], x1 = x_b[1], x2 = x_b[2], x3 = x_b[3], x4 = x_b[4], x5 = x_b[5];
+        if (x0 != 0.0 || x1 != 0.0 || x2 != 0.0 || x3 != 0.0 || x4 != 0.0 || x5 != 0.0) {
+            int32_t min_fnz = N;
+            for (int j = 0; j < 6; ++j) {
+                if (x_b[j] != 0.0 && first_nz[j] < min_fnz) min_fnz = first_nz[j];
+            }
+            const int32_t c0 = min_fnz * 3;
+            if (c0 < dof_n) {
+                const double* w0 = W + static_cast<size_t>(0) * dof_n;
+                const double* w1 = W + static_cast<size_t>(1) * dof_n;
+                const double* w2 = W + static_cast<size_t>(2) * dof_n;
+                const double* w3 = W + static_cast<size_t>(3) * dof_n;
+                const double* w4 = W + static_cast<size_t>(4) * dof_n;
+                const double* w5 = W + static_cast<size_t>(5) * dof_n;
+                const __m256d vx0 = _mm256_set1_pd(x0), vx1 = _mm256_set1_pd(x1), vx2 = _mm256_set1_pd(x2);
+                const __m256d vx3 = _mm256_set1_pd(x3), vx4 = _mm256_set1_pd(x4), vx5 = _mm256_set1_pd(x5);
+                int32_t c = c0;
+                for (; c + 4 <= dof_n; c += 4) {
+                    __m256d vy = _mm256_loadu_pd(y_n + c);
+                    vy = _mm256_fnmadd_pd(vx0, _mm256_loadu_pd(w0 + c), vy);
+                    vy = _mm256_fnmadd_pd(vx1, _mm256_loadu_pd(w1 + c), vy);
+                    vy = _mm256_fnmadd_pd(vx2, _mm256_loadu_pd(w2 + c), vy);
+                    vy = _mm256_fnmadd_pd(vx3, _mm256_loadu_pd(w3 + c), vy);
+                    vy = _mm256_fnmadd_pd(vx4, _mm256_loadu_pd(w4 + c), vy);
+                    vy = _mm256_fnmadd_pd(vx5, _mm256_loadu_pd(w5 + c), vy);
+                    _mm256_storeu_pd(y_n + c, vy);
+                }
+                for (; c < dof_n; ++c) {
+                    y_n[c] -= x0 * w0[c] + x1 * w1[c] + x2 * w2[c] + x3 * w3[c] + x4 * w4[c] + x5 * w5[c];
+                }
+            }
         }
-        int32_t min_fnz = N;
-        if (x0 != 0.0 && first_nz[r + 0] < min_fnz) min_fnz = first_nz[r + 0];
-        if (x1 != 0.0 && first_nz[r + 1] < min_fnz) min_fnz = first_nz[r + 1];
-        if (x2 != 0.0 && first_nz[r + 2] < min_fnz) min_fnz = first_nz[r + 2];
-        if (x3 != 0.0 && first_nz[r + 3] < min_fnz) min_fnz = first_nz[r + 3];
-        const int32_t c0 = min_fnz * 3;
-        if (c0 >= dof_n) {
-            continue;
+    } else {
+        int32_t r = 0;
+        for (; r + 4 <= dof_b; r += 4) {
+            const double x0 = x_b[r + 0], x1 = x_b[r + 1], x2 = x_b[r + 2], x3 = x_b[r + 3];
+            if (x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0) {
+                continue;
+            }
+            int32_t min_fnz = N;
+            if (x0 != 0.0 && first_nz[r + 0] < min_fnz) min_fnz = first_nz[r + 0];
+            if (x1 != 0.0 && first_nz[r + 1] < min_fnz) min_fnz = first_nz[r + 1];
+            if (x2 != 0.0 && first_nz[r + 2] < min_fnz) min_fnz = first_nz[r + 2];
+            if (x3 != 0.0 && first_nz[r + 3] < min_fnz) min_fnz = first_nz[r + 3];
+            const int32_t c0 = min_fnz * 3;
+            if (c0 >= dof_n) {
+                continue;
+            }
+            const double* w0 = W + static_cast<size_t>(r + 0) * dof_n;
+            const double* w1 = W + static_cast<size_t>(r + 1) * dof_n;
+            const double* w2 = W + static_cast<size_t>(r + 2) * dof_n;
+            const double* w3 = W + static_cast<size_t>(r + 3) * dof_n;
+            const __m256d vx0 = _mm256_set1_pd(x0);
+            const __m256d vx1 = _mm256_set1_pd(x1);
+            const __m256d vx2 = _mm256_set1_pd(x2);
+            const __m256d vx3 = _mm256_set1_pd(x3);
+            int32_t c = c0;
+            for (; c + 4 <= dof_n; c += 4) {
+                __m256d vy = _mm256_loadu_pd(y_n + c);
+                vy = _mm256_fnmadd_pd(vx0, _mm256_loadu_pd(w0 + c), vy);
+                vy = _mm256_fnmadd_pd(vx1, _mm256_loadu_pd(w1 + c), vy);
+                vy = _mm256_fnmadd_pd(vx2, _mm256_loadu_pd(w2 + c), vy);
+                vy = _mm256_fnmadd_pd(vx3, _mm256_loadu_pd(w3 + c), vy);
+                _mm256_storeu_pd(y_n + c, vy);
+            }
+            for (; c < dof_n; ++c) {
+                y_n[c] -= x0 * w0[c] + x1 * w1[c] + x2 * w2[c] + x3 * w3[c];
+            }
         }
-        const double* w0 = W + static_cast<size_t>(r + 0) * dof_n;
-        const double* w1 = W + static_cast<size_t>(r + 1) * dof_n;
-        const double* w2 = W + static_cast<size_t>(r + 2) * dof_n;
-        const double* w3 = W + static_cast<size_t>(r + 3) * dof_n;
-        const __m256d vx0 = _mm256_set1_pd(x0);
-        const __m256d vx1 = _mm256_set1_pd(x1);
-        const __m256d vx2 = _mm256_set1_pd(x2);
-        const __m256d vx3 = _mm256_set1_pd(x3);
-        int32_t c = c0;
-        for (; c + 4 <= dof_n; c += 4) {
-            __m256d vy = _mm256_loadu_pd(y_n + c);
-            vy = _mm256_fnmadd_pd(vx0, _mm256_loadu_pd(w0 + c), vy);
-            vy = _mm256_fnmadd_pd(vx1, _mm256_loadu_pd(w1 + c), vy);
-            vy = _mm256_fnmadd_pd(vx2, _mm256_loadu_pd(w2 + c), vy);
-            vy = _mm256_fnmadd_pd(vx3, _mm256_loadu_pd(w3 + c), vy);
-            _mm256_storeu_pd(y_n + c, vy);
-        }
-        for (; c < dof_n; ++c) {
-            y_n[c] -= x0 * w0[c] + x1 * w1[c] + x2 * w2[c] + x3 * w3[c];
-        }
-    }
-    for (; r < dof_b; ++r) {
-        const double xr = x_b[r];
-        if (xr == 0.0) continue;
-        const int32_t c0 = first_nz[r] * 3;
-        if (c0 >= dof_n) continue;
-        const double* wr = W + static_cast<size_t>(r) * dof_n;
-        const __m256d vxr = _mm256_set1_pd(xr);
-        int32_t c = c0;
-        for (; c + 4 <= dof_n; c += 4) {
-            _mm256_storeu_pd(y_n + c,
-                             _mm256_fnmadd_pd(vxr, _mm256_loadu_pd(wr + c), _mm256_loadu_pd(y_n + c)));
-        }
-        for (; c < dof_n; ++c) {
-            y_n[c] -= xr * wr[c];
+        for (; r < dof_b; ++r) {
+            const double xr = x_b[r];
+            if (xr == 0.0) continue;
+            const int32_t c0 = first_nz[r] * 3;
+            if (c0 >= dof_n) continue;
+            const double* wr = W + static_cast<size_t>(r) * dof_n;
+            const __m256d vxr = _mm256_set1_pd(xr);
+            int32_t c = c0;
+            for (; c + 4 <= dof_n; c += 4) {
+                _mm256_storeu_pd(y_n + c,
+                                 _mm256_fnmadd_pd(vxr, _mm256_loadu_pd(wr + c), _mm256_loadu_pd(y_n + c)));
+            }
+            for (; c < dof_n; ++c) {
+                y_n[c] -= xr * wr[c];
+            }
         }
     }
 

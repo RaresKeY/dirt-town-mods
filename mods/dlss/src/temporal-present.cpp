@@ -151,19 +151,18 @@ bool provider_failed(TemporalProvider provider) {
 
 bool native_provider_unavailable(TemporalMode mode, uint32_t width, uint32_t height) {
     const auto& present = dt_temporal_present;
-    return mode == mode_dlaa && present.mode == mode && !present.output
+    return mode != mode_stock && present.mode == mode && !present.output
         && present.output_width == width && present.output_height == height && provider_failed(provider_dlss);
 }
 
 TemporalProvider temporal_open(void* sdl_device, void* command, void* color, void* depth, void* motion,
-                               TemporalMode mode) {
+                               [[maybe_unused]] TemporalMode mode) {
     const auto preferred = preferred_temporal_provider();
 #ifdef DT_PRESENT_NGX
     if ((preferred == provider_auto || preferred == provider_dlss) && !provider_failed(provider_dlss)
         && ngx_temporal::open(sdl_device, command, color, depth, motion))
         return provider_dlss;
-    if (mode == mode_dlaa)
-        dt_temporal_runtime.failed_providers |= 1u << provider_dlss;
+    dt_temporal_runtime.failed_providers |= 1u << provider_dlss;
 #endif
     return provider_none;
 }
@@ -246,9 +245,15 @@ static void* upscale(void* command, void* color, void* depth, TemporalMode mode)
     }
     present.sdl_device = motion.device;
 
+#ifdef DT_PRESENT_NGX
+    const bool preset_changed = (active == provider_dlss) && ngx_temporal::preset_dirty();
+#else
+    const bool preset_changed = false;
+#endif
     const bool changed = present.render_width != frame.width || present.render_height != frame.height
                       || present.output_width != present.display_width
-                      || present.output_height != present.display_height || present.mode != mode;
+                      || present.output_height != present.display_height || present.mode != mode
+                      || preset_changed;
     if (changed || provider_failed(active)) {
         present.status = 5;
         // A failed attempt is retired on the next frame, after SDL submits its command buffer.
@@ -316,7 +321,7 @@ static void* upscale(void* command, void* color, void* depth, TemporalMode mode)
                        || jittered != present.last_jitter || elapsed_ms > 250.0f;
     present.frame_ms = elapsed_ms > 0.0f && elapsed_ms <= 250.0f ? elapsed_ms : 1000.0f / 60.0f;
     present.latest_evaluate = UINT32_MAX;
-    const bool success = temporal_evaluate({native, color, depth, motion.surface}, reset);
+    const bool success = temporal_evaluate({command, native, color, depth, motion.surface}, reset);
     set_heaps(native, 2, saved_heaps);
     ++present.evaluated;
     if (!success) {
@@ -382,6 +387,13 @@ extern "C" GAME_ABI bool dt_present_swapchain_params(void* sdl_device, void* win
 #endif
     if (dt_stock_swapchain_params(sdl_device, window, composition, actual_mode))
         return true;
+    if (actual_mode == 2u && mode != 1u) {
+#ifdef DT_VERIFY_PRESENT
+        trace_set_swapchain_config(1u, desired_frames);
+#endif
+        if (dt_stock_swapchain_params(sdl_device, window, composition, 1u))
+            return true;
+    }
 #ifdef DT_VERIFY_PRESENT
     trace_set_swapchain_config(mode, desired_frames);
 #endif
@@ -438,6 +450,7 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
     ++present.inspected;
     if (info->source.texture == frame.output && frame.output && info->destination.texture
         && full_mip_zero(info->source) && full_mip_zero(info->destination) && info->flip == 0) {
+        dt_mip_bias_leave_scene();
         ++present.matching_blits;
 #ifdef DT_VERIFY_PRESENT
         int64_t t_enter = 0, t_after_upscale = 0, t_after_blit = 0;
@@ -451,8 +464,12 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
             BlitInfo replacement = *info;
             const bool used_present = present.output && present.last_sequence == frame.sequence
                                       && display_width == present.output_width && display_height == present.output_height;
-            if (used_present)
+            if (used_present) {
                 replacement.source = {present.output, 0, 0, 0, 0, present.output_width, present.output_height};
+                replacement.filter = 0; // SDL_GPU_FILTER_NEAREST for 1:1 upscaled output blit
+            } else if (void* fallback_color = dt_fxaa_fallback_color_if_skipped(command, frame.sequence, frame.renderer)) {
+                replacement.source.texture = fallback_color;
+            }
 #ifdef DT_VERIFY_PRESENT
             dt_performance_counter(&t_after_upscale);
 #endif
@@ -470,6 +487,7 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
         present.status = 1;
         if (native_provider_unavailable(mode, display_width, display_height)) {
             present.status = 4;
+            dt_mip_bias_deactivate();
         } else if (mode != mode_stock && frame.sequence == motion.last_sequence && command == motion.last_command) {
             const auto* renderer = static_cast<const unsigned char*>(frame.renderer);
             const size_t rd = dt_off_renderer_tail;
@@ -486,9 +504,13 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
 #endif
                     BlitInfo replacement = *info;
                     replacement.source = {output, 0, 0, 0, 0, present.output_width, present.output_height};
+                    replacement.filter = 0; // SDL_GPU_FILTER_NEAREST for 1:1 upscaled output blit
                     present.status = 3;
                     present.jitter_enabled = 1;
                     ++present.presented;
+                    dt_mip_bias_sync_active(present.sdl_device, present.mode,
+                                            present.render_width, present.output_width,
+                                            dt_temporal_meta.active_provider == provider_dlss);
                     dt_stock_blit(command, &replacement);
 #ifdef DT_VERIFY_PRESENT
                     dt_performance_counter(&t_after_blit);
@@ -498,16 +520,31 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
                     return;
                 }
             }
+            dt_mip_bias_deactivate();
         } else if (mode == mode_stock) {
             if (present.output)
                 retire(present);
             present.last_sequence = 0;
             present.last_counter = 0;
             present.mode = mode_stock;
+            dt_mip_bias_deactivate();
+        } else {
+            dt_mip_bias_deactivate();
         }
 #ifdef DT_VERIFY_PRESENT
         dt_performance_counter(&t_after_upscale);
 #endif
+        if (void* fallback_color = dt_fxaa_fallback_color_if_skipped(command, frame.sequence, frame.renderer)) {
+            BlitInfo fallback = *info;
+            fallback.source.texture = fallback_color;
+            dt_stock_blit(command, &fallback);
+#ifdef DT_VERIFY_PRESENT
+            dt_performance_counter(&t_after_blit);
+            trace_temporal_blit(fallback.source.texture, info->destination.texture, false,
+                                display_width, display_height, t_enter, t_after_upscale, t_after_blit);
+#endif
+            return;
+        }
         dt_stock_blit(command, info);
 #ifdef DT_VERIFY_PRESENT
         dt_performance_counter(&t_after_blit);
@@ -524,8 +561,14 @@ extern "C" GAME_ABI void dt_present_destroy_device(void* sdl_device) {
 #ifdef DT_REPLAY_RIGID
     clear_rigid_device(sdl_device);
 #endif
-    if (dt_motion_state.device == sdl_device)
+    dt_mip_bias_destroy_device(sdl_device);
+    if (dt_motion_state.device == sdl_device) {
+        if (dt_motion_state.pipeline)
+            dt_release_compute_pipeline(sdl_device, dt_motion_state.pipeline);
+        if (dt_motion_state.surface)
+            dt_release_texture(sdl_device, dt_motion_state.surface);
         dt_motion_state = {};
+    }
     if (present.sdl_device != sdl_device) {
         dt_stock_destroy_device(sdl_device);
         return;

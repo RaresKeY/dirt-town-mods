@@ -51,6 +51,8 @@ def build_plugin_dll(out_dll: Path) -> Path:
         "-fno-stack-protector",
         "-fno-threadsafe-statics",
         "-mno-stack-arg-probe",
+        "-funwind-tables",
+        "-Wframe-larger-than=3072",
         f"-I{SDK_DIR}",
         f"-I{SRC_DIR}",
     ]
@@ -80,7 +82,7 @@ def build_plugin_dll(out_dll: Path) -> Path:
             "/subsystem:windows",
             "/opt:ref",
             "/opt:icf",
-            "/merge:.rdata=.text",
+            "/timestamp:0",
             *[str(o) for o in objs],
             str(k32_lib),
             f"/out:{out_dll}",

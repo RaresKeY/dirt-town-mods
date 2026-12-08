@@ -292,6 +292,162 @@ struct alignas(64) WrapCacheBank {
     WrapCacheEntry entries[kWrapCacheEntries];
 };
 
+// Per-line geometry-driven build gate slot (16 slots, lock-free direct-mapped by line ptr).
+constexpr int32_t kLineGateSlots = 16;
+struct LineGateSlot {
+    uintptr_t line_ptr;
+    uint32_t needs_build2;
+    uint32_t pad;
+};
+static_assert(sizeof(LineGateSlot) == 16);
+
+// Exact binary-verified Jolt HeightField & Narrowphase structs (verified on builds 27140130 & 27184849).
+struct JoltAABox {
+    float min_v[4];
+    float max_v[4];
+};
+static_assert(sizeof(JoltAABox) == 32);
+
+struct JoltRMat44 {
+    float col0[4];    // +0x00
+    float col1[4];    // +0x10
+    float col2[4];    // +0x20
+    float pad3[4];    // +0x30 (unused alignment padding before DVec3 translation)
+    double pos[4];    // +0x40
+};
+static_assert(sizeof(JoltRMat44) == 0x60);
+static_assert(offsetof(JoltRMat44, pos) == 0x40);
+
+struct HFRangeBlock {
+    uint16_t min_h[4];  // +0x00
+    uint16_t max_h[4];  // +0x08
+};
+static_assert(sizeof(HFRangeBlock) == 16);
+
+struct JoltHeightFieldShape {
+    const void* vtable;             // +0x00
+    uint32_t ref_count;        // +0x08
+    uint32_t pad0;             // +0x0c
+    uint64_t user_data;        // +0x10
+    uint8_t type;              // +0x18
+    uint8_t sub_type;          // +0x19 (0x0d = HeightField)
+    uint8_t pad1[6];           // +0x1a
+    float offset[4];                // +0x20 (mOffset)
+    float scale[4];                 // +0x30 (mScale)
+    uint32_t sample_count;     // +0x40 (N x N vertices; cells 0..N-2)
+    uint32_t block_size;       // +0x44 (power of 2)
+    uint32_t height_bytes;     // +0x48 (mHeightSamplesSize; 0 => all no-collision)
+    uint32_t num_range_blocks; // +0x4c
+    uint32_t active_edge_bytes;// +0x50
+    uint8_t bits_per_sample;   // +0x54
+    uint8_t pad2;              // +0x55
+    uint16_t sample_mask;      // +0x56 ((1<<bits)-1, also cNoCollisionValue)
+    uint16_t min_sample;       // +0x58
+    uint16_t max_sample;       // +0x5a
+    uint32_t pad3;             // +0x5c
+    const HFRangeBlock* range_blocks;  // +0x60
+    const uint8_t* height_samples;// +0x68
+    const uint8_t* active_edges;  // +0x70
+};
+static_assert(offsetof(JoltHeightFieldShape, offset) == 0x20);
+static_assert(offsetof(JoltHeightFieldShape, scale) == 0x30);
+static_assert(offsetof(JoltHeightFieldShape, sample_count) == 0x40);
+static_assert(offsetof(JoltHeightFieldShape, block_size) == 0x44);
+static_assert(offsetof(JoltHeightFieldShape, height_bytes) == 0x48);
+static_assert(offsetof(JoltHeightFieldShape, bits_per_sample) == 0x54);
+static_assert(offsetof(JoltHeightFieldShape, sample_mask) == 0x56);
+static_assert(offsetof(JoltHeightFieldShape, range_blocks) == 0x60);
+static_assert(offsetof(JoltHeightFieldShape, height_samples) == 0x68);
+static_assert(offsetof(JoltHeightFieldShape, active_edges) == 0x70);
+
+struct HeightFieldObstacle {
+    DVec3 pos;                      // +0x00
+    Vec4f rot;                      // +0x20 (x,y,z,w)
+    const void* shape_ref;          // +0x30
+    float scale[3];                 // +0x38..+0x43
+    uint32_t body_id;          // +0x44
+    uint32_t subshape_id_val;  // +0x48
+    uint32_t subshape_bit_pos; // +0x4c
+    uint8_t pad50[16];         // +0x50
+    const JoltHeightFieldShape* hf; // +0x60
+    uint8_t pad68[8];          // +0x68
+    float world_aabb_min[4];        // +0x70
+    float world_aabb_max[4];        // +0x80
+    float origin_x;                 // +0x90
+    float step_x;                   // +0x94
+    float origin_z;                 // +0x98
+    float step_z;                   // +0x9c
+};
+static_assert(sizeof(HeightFieldObstacle) == 0xa0);
+static_assert(offsetof(HeightFieldObstacle, body_id) == 0x44);
+static_assert(offsetof(HeightFieldObstacle, subshape_id_val) == 0x48);
+static_assert(offsetof(HeightFieldObstacle, hf) == 0x60);
+static_assert(offsetof(HeightFieldObstacle, origin_x) == 0x90);
+static_assert(offsetof(HeightFieldObstacle, step_z) == 0x9c);
+
+struct HFTriMeta {
+    const HeightFieldObstacle* obs; // +0x00
+    uint64_t pad08;            // +0x08
+    float v0_rel[4];                // +0x10
+    float v1_rel[4];                // +0x20
+    float v2_rel[4];                // +0x30
+    uint8_t active_edges;      // +0x40
+    uint8_t is_under_terrain;  // +0x41
+    uint8_t pad42[14];         // +0x42
+};
+static_assert(sizeof(HFTriMeta) == 0x50);
+static_assert(offsetof(HFTriMeta, v0_rel) == 0x10);
+static_assert(offsetof(HFTriMeta, active_edges) == 0x40);
+static_assert(offsetof(HFTriMeta, is_under_terrain) == 0x41);
+
+struct CollideShapeSettings {
+    uint8_t active_edge_mode;      // +0x00 (0 = CollideOnlyWithActive)
+    uint8_t collect_faces_mode;    // +0x01 (1 = NoFaces)
+    uint8_t pad02[2];              // +0x02
+    float collision_tolerance;          // +0x04
+    float penetration_tolerance;        // +0x08
+    uint32_t pad0c;                // +0x0c
+    float active_edge_move_dir[4];      // +0x10
+    float max_separation_distance;      // +0x20
+    uint8_t back_face_mode;        // +0x24 (0 = IgnoreBackFaces)
+    uint8_t pad25[11];             // +0x25
+};
+static_assert(offsetof(CollideShapeSettings, active_edge_move_dir) == 0x10);
+static_assert(offsetof(CollideShapeSettings, max_separation_distance) == 0x20);
+static_assert(offsetof(CollideShapeSettings, back_face_mode) == 0x24);
+
+struct alignas(16) CollideShapeResult {
+    float contact1[4];          // +0x00 (relative to base_offset)
+    float contact2[4];          // +0x10 (relative to base_offset)
+    float pen_axis[4];          // +0x20 (direction shape1 -> shape2)
+    float pen_depth;            // +0x30 (>0 penetrating, <0 separated)
+    uint32_t subshape1;    // +0x34 (0xffffffff)
+    uint32_t subshape2;    // +0x38 (encoded HF tri SubShapeID)
+    uint32_t body_id2;     // +0x3c (obs->body_id)
+    uint32_t face1_size;   // +0x40 (0 when NoFaces)
+    uint8_t face1_data[0x20c]; // +0x44..+0x24f
+    uint32_t face2_size;   // +0x250 (0 when NoFaces)
+    uint8_t face2_data[0x20c]; // +0x254..+0x45f
+};
+static_assert(sizeof(CollideShapeResult) == 0x460);
+static_assert(offsetof(CollideShapeResult, pen_depth) == 0x30);
+static_assert(offsetof(CollideShapeResult, body_id2) == 0x3c);
+static_assert(offsetof(CollideShapeResult, face1_size) == 0x40);
+static_assert(offsetof(CollideShapeResult, face2_size) == 0x250);
+
+struct HitCollector {
+    const uintptr_t* vtable; // +0x00 (slot 6 at +0x30 = AddHit)
+    float early_out_fraction;     // +0x08
+    uint32_t pad0c;          // +0x0c
+    const void* context;          // +0x10 (set to obs during HF collide)
+    size_t hits_size;        // +0x18
+    size_t hits_cap;         // +0x20
+    CollideShapeResult* hits_data;// +0x28
+};
+static_assert(offsetof(HitCollector, early_out_fraction) == 0x08);
+static_assert(offsetof(HitCollector, context) == 0x10);
+static_assert(offsetof(HitCollector, hits_size) == 0x18);
+
 struct alignas(64) ChainRuntimeState {
     uint64_t factor_calls;
     uint64_t schur_chunks_reused;
@@ -316,13 +472,27 @@ struct alignas(64) ChainRuntimeState {
     uint64_t wrap_cache_misses;
     uint64_t analytic_cp_calls;
     uint64_t vel_step_skips;
-    uint32_t line_tail_delta;  // 0x0 on build 27140130, 0x10 on build 27184849 (ChainLine fields >= 0x799)
-    uint32_t reserved_pad;
+    uint32_t line_tail_delta;  // 0x0 on build 27140130, 0x10 on build 27184849
+    uint32_t cache_epoch;      // Monotonic epoch invalidating contact/wrap/bbox caches on world change
+    // Round 3 telemetry counters (offsets 0xc0..0x11f):
+    uint64_t hf_collide_calls;
+    uint64_t hf_has_edge_calls;
+    uint64_t hf_range_blocks_culled;
+    uint64_t hf_cells_culled;
+    uint64_t hf_sphere_hits;
+    uint64_t hf_capsule_hits;
+    uint64_t hf_dead_ae0_skipped;
+    uint64_t hf_under_terrain_hits;
+    uint64_t build_1build_gated;
+    uint64_t spec_contact_skipped;
+    uint64_t factor_b1_fast_calls;
+    uint64_t factor_slack_nodes_skipped;
+    LineGateSlot line_gate_slots[kLineGateSlots];
     SchurCacheSlot schur_slots[kSchurSlots];
     ContactCacheBank contact_banks[kContactCacheSlots];
     WrapCacheBank wrap_banks[kWrapCacheSlots];
 };
-static_assert(sizeof(ChainRuntimeState) == 1183936);
+static_assert(sizeof(ChainRuntimeState) == 1184320);
 
 // External runtime state & game allocator/helper symbols (bound by linker in freestanding build,
 // or defined directly in host test harness).
@@ -337,6 +507,20 @@ DT_MS_ABI uint8_t dt_stock_closest_point(const void* shape, const RawVec<DVec3>*
                                               const DVec3* query_rel, DVec3* out_closest);
 DT_MS_ABI uint8_t dt_stock_build_and_solve(void* tow, void* line);
 DT_MS_ABI uint8_t dt_stock_solve_velocity_constraint(void* tow, void* line);
+DT_MS_ABI void dt_stock_collide_shape_vs_hf(const HeightFieldObstacle* obs,
+                                            const void* shape,
+                                            const JoltRMat44* shape_xform,
+                                            const CollideShapeSettings* settings,
+                                            const DVec3* base_offset,
+                                            float max_under_terrain_depth,
+                                            HitCollector* collector,
+                                            RawVec<HFTriMeta>* out_tri_meta,
+                                            void* cell_scratch);
+DT_MS_ABI uint8_t dt_stock_has_active_hf_edge(const HeightFieldObstacle* obs,
+                                                   const void* shape,
+                                                   const JoltRMat44* shape_xform,
+                                                   const CollideShapeSettings* settings,
+                                                   const DVec3* base_offset);
 }
 
 inline void copy_bytes(void* dst, const void* src, size_t n) noexcept {
@@ -430,6 +614,27 @@ inline void vec_assign_copy(RawVec<T>& dst, const RawVec<T>& src) noexcept {
     for (size_t i = 0; i < count; ++i) {
         dst.begin[i] = src.begin[i];
     }
+}
+
+template <typename T>
+inline void vec_push_back(RawVec<T>& v, const T& elem) noexcept {
+    if (v.end == v.cap) {
+        const size_t cur_sz = v.size();
+        const size_t cur_cap = v.capacity();
+        const size_t new_cap = (cur_cap == 0) ? 16u : (cur_cap * 2u);
+        auto* mem = static_cast<T*>(dt_chain_alloc(new_cap * sizeof(T)));
+        for (size_t i = 0; i < cur_sz; ++i) {
+            mem[i] = v.begin[i];
+        }
+        if (v.begin != nullptr) {
+            dt_chain_free(v.begin, cur_cap * sizeof(T));
+        }
+        v.begin = mem;
+        v.end = mem + cur_sz;
+        v.cap = mem + new_cap;
+    }
+    *v.end = elem;
+    ++v.end;
 }
 
 }  // namespace dt_chain

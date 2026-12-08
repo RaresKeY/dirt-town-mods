@@ -538,7 +538,7 @@ void test_model_part_cache() {
     const ModelPartEntry* beg1 = parts_v1.data();
     const ModelPartEntry* end1 = parts_v1.data() + parts_v1.size();
 
-    // Immutable literal hits & negative caching
+    // Immutable literal hits (positive matches cached & verified; negatives uncached so reused Models never alias)
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitChassis) == 0);
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitBoom) == 1);
     CHECK(cache.lookup(&fake_model, beg1, end1, kLitStick) == 2);
@@ -548,10 +548,27 @@ void test_model_part_cache() {
     const uint64_t misses_after_prime = cache.misses;
     for (int i = 0; i < 10; ++i) {
         CHECK(cache.lookup(&fake_model, beg1, end1, kLitBucket) == 3);
-        CHECK(cache.lookup(&fake_model, beg1, end1, kLitMissing) == -1);
     }
     CHECK(cache.misses == misses_after_prime);
-    CHECK(cache.hits == 20u);
+    CHECK(cache.hits == 10u);
+
+    // Regression (Opus H1): freed & reallocated Model at the EXACT same model/parts addresses
+    // and same part count must neither return a stale index nor a stale -1!
+    {
+        std::vector<std::string> swapped_names = {"wheel_fl", "missing_part", "chassis", "boom", "stick", "bucket"};
+        for (size_t i = 0u; i < swapped_names.size(); ++i) {
+            parts_v1[i].name_data = swapped_names[i].c_str();
+            parts_v1[i].name_len = swapped_names[i].size();
+        }
+        CHECK(cache.lookup(&fake_model, beg1, end1, kLitBucket) == 5);
+        CHECK(cache.lookup(&fake_model, beg1, end1, kLitBoom) == 3);
+        CHECK(cache.lookup(&fake_model, beg1, end1, kLitMissing) == 1);
+        // Restore original names_v1 for subsequent tests.
+        for (size_t i = 0u; i < names_v1.size(); ++i) {
+            parts_v1[i].name_data = names_v1[i].c_str();
+            parts_v1[i].name_len = names_v1[i].size();
+        }
+    }
 
     // Non-immutable mutable stack string overwritten in place at the exact same address!
     char stack_buf[32]{};
@@ -849,6 +866,13 @@ void run_benchmarks() {
         auto t3 = std::chrono::steady_clock::now();
 
         CHECK(acc_stock == acc_fast);
+        // Verify clear_slots() drops cached pointers while keeping immutable .rdata bounds intact.
+        const uint64_t misses_before = cache.misses;
+        cache.clear_slots();
+        CHECK(cache.immutable_base == reinterpret_cast<uintptr_t>(kQueryArena));
+        CHECK(cache.immutable_size == sizeof(kQueryArena));
+        CHECK(cache.lookup(&model_tag, beg, end, queries[0]) == 39);
+        CHECK(cache.misses == misses_before + 1u);
         g_bench_sink ^= static_cast<uint64_t>(acc_fast);
         const double before = ns_per_op(t0, t1, kIters);
         const double after = ns_per_op(t2, t3, kIters);

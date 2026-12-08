@@ -33,6 +33,7 @@ dt_stock_allowed_frames:
 
 /* Direct SDL_GPU functions */
 THUNK dt_create_compute_pipeline
+THUNK dt_release_compute_pipeline
 THUNK dt_create_texture
 THUNK dt_release_texture
 THUNK dt_begin_compute
@@ -44,6 +45,7 @@ THUNK dt_end_compute
 THUNK dt_wait_gpu
 THUNK dt_create_gpu_shader
 THUNK dt_create_graphics_pipeline
+THUNK dt_release_graphics_pipeline
 THUNK dt_release_gpu_shader
 THUNK dt_end_render
 

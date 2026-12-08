@@ -20,6 +20,7 @@ AVX2_SOURCES = (
     "structured_solver.cpp",
     "wrap_solver.cpp",
     "contact_and_pipeline.cpp",
+    "heightfield_narrowphase.cpp",
 )
 
 

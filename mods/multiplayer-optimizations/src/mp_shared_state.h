@@ -31,7 +31,7 @@ constexpr char kTargetExeSha256[] =
 
 constexpr uint32_t kMaxPlayers = 16u;
 constexpr uint32_t kStockMaxPlayers = 8u;
-constexpr uint32_t kMaxExtBeds = 256u;
+constexpr uint32_t kMaxExtBeds = 512u;
 
 // Stock-safe out-of-band extension opcodes (>= 0xE0: silently ignored by stock
 // NetRecvDispatch > 0x31 guard and replay reader with zero OOB writes or logs).
@@ -77,8 +77,10 @@ struct MpSharedState {
     // Cached outbound queued bytes per peer slot (populated by 1 Hz conninfo hook).
     uint32_t peer_queued_bytes[kMaxPlayers];
     uint32_t peer_reliable_queued_bytes[kMaxPlayers];
-    // Extended bed deposit_seq for slots 8..15 (slot - 8) across up to 256 beds.
+    // Extended bed deposit_seq for slots 8..15 (slot - 8) across up to 512 beds.
     uint32_t ext_bed_seq[kMaxExtBeds][8];
+    // Per-bed dirty flag set when slot 8..15 seqs are cleared to 0 so 0xF2 broadcasts explicit resets.
+    uint8_t ext_bed_zero_dirty[kMaxExtBeds];
     uint32_t ext_bed_count;
 };
 
@@ -126,6 +128,12 @@ uint32_t init_mp_cap_16p(const DtHostApi* api);
 uint32_t init_mp_terrain_opt(const DtHostApi* api);
 uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c);
 uint32_t init_mp_chain_net_opt(const DtHostApi* api);
+
+// Session-reset helpers invoked on map/session teardown (ClearPlayerHoldPairs(world, -1))
+// and per-peer disconnect invalidation.
+void reset_mp_terrain_session_caches();
+void reset_mp_terrain_peer_dedup_cache();
+void reset_mp_ghost_session_caches();
 #endif
 
 } // namespace dt_mp_opt

@@ -34,12 +34,15 @@ def _make_win64_dll(tag: bytes) -> bytes:
     return bytes(buf)
 
 
-def _make_synthetic_dtmat(width: int = 16, layers: int = 16) -> bytes:
+def _make_synthetic_dtmat(width: int = 16, layers: int = 16, version: int = 1) -> bytes:
     mips = width.bit_length()
-    one_layer = sum((width >> m) * (width >> m) * 4 for m in range(mips))
+    if version == 2:
+        one_layer = sum(((max(1, width >> m) + 3) // 4) ** 2 * 16 for m in range(mips))
+    else:
+        one_layer = sum((width >> m) * (width >> m) * 4 for m in range(mips))
     one_array = one_layer * layers
     total = one_array * 2
-    hdr = struct.pack("<4s7I", b"DTMT", 1, width, width, layers, mips, 2, total)
+    hdr = struct.pack("<4s7I", b"DTMT", version, width, width, layers, mips, 2, total)
     return hdr + (b"\x80" * total)
 
 
@@ -386,6 +389,52 @@ class TestMaterialsPipeline(unittest.TestCase):
             self.assertFalse((game_dir / "mods/materials").exists())
             self.assertFalse((game_dir / "dt_materials.toml").exists())
 
+    def test_material_build_py_validates_dtmat_v1_and_v2_bc7(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dt_materials_build", ROOT / "mods/materials/build.py")
+        assert spec and spec.loader
+        mat_build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mat_build)
+
+        # Exact block-aligned BC7 mip sizes including 2x2 and 1x1 sub-block mips (16 bytes each).
+        self.assertEqual(mat_build.dtmat_mip_bytes(1024, 1024, 2), 1048576)
+        self.assertEqual(mat_build.dtmat_mip_bytes(4, 4, 2), 16)
+        self.assertEqual(mat_build.dtmat_mip_bytes(2, 2, 2), 16)
+        self.assertEqual(mat_build.dtmat_mip_bytes(1, 1, 2), 16)
+        self.assertEqual(mat_build.dtmat_expected_data_bytes(1024, 1024, 20, 11, 2, 1), 223696160)
+        self.assertEqual(mat_build.dtmat_expected_data_bytes(1024, 1024, 20, 11, 2, 2), 55925120)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            v1_path = root / "v1.dtmat"
+            v2_path = root / "v2.dtmat"
+            v1_path.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=1))
+            v2_path.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=2))
+            meta1 = mat_build.validate_dtmat_file(v1_path)
+            meta2 = mat_build.validate_dtmat_file(v2_path)
+            core._validate_dtmat_file(v1_path)
+            core._validate_dtmat_file(v2_path)
+            self.assertEqual(meta1["version"], 1)
+            self.assertEqual(meta2["version"], 2)
+            # 16x16 BC7 one layer: 256 + 64 + 16 + 16 + 16 = 368 B; x20 layers x2 arrays = 14720 B.
+            self.assertEqual(meta2["data_bytes"], 14720)
+
+            # Reject unsupported version 3 and mismatched v2 payload byte count.
+            bad_ver = root / "bad_ver.dtmat"
+            bad_ver.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=3))
+            with self.assertRaisesRegex(ValueError, "Invalid materials.dtmat header"):
+                mat_build.validate_dtmat_file(bad_ver)
+            with self.assertRaises(ValueError):
+                core._validate_dtmat_file(bad_ver)
+
+            bad_sz = root / "bad_sz.dtmat"
+            # v2 header with v1 RGBA8 payload size must be rejected.
+            bad_sz.write_bytes(struct.pack("<4s7I", b"DTMT", 2, 16, 16, 20, 5, 2, meta1["data_bytes"]) + b"\x00" * meta1["data_bytes"])
+            with self.assertRaisesRegex(ValueError, "Invalid materials.dtmat header"):
+                mat_build.validate_dtmat_file(bad_sz)
+            with self.assertRaises(ValueError):
+                core._validate_dtmat_file(bad_sz)
+
     def test_material_runtime_dll_builds_freestanding_and_clean(self):
         with tempfile.TemporaryDirectory() as td:
             out_dll = Path(td) / "materials.dll"
@@ -464,11 +513,49 @@ int main() {
     assert(parse_materials_config(toml, n, st2));
     assert(active_pack_index(st2) == 1);
 
-    // Valid & invalid .dtmat header checks.
-    DtMatHeader hdr{kDtMatMagic, kDtMatVersion, 1024, 1024, 20, 11, 2, 223696160u};
+    // Valid & invalid .dtmat v1 (RGBA8) and v2 (BC7) header & block-aligned mip math checks.
+    assert(!is_dtmat_bc7(kDtMatVersionRgba8));
+    assert(is_dtmat_bc7(kDtMatVersionBc7));
+    assert(dtmat_mip_bytes(1024u, 1024u, kDtMatVersionRgba8) == 4194304u);
+    assert(dtmat_mip_bytes(2u, 2u, kDtMatVersionRgba8) == 16u);
+    assert(dtmat_mip_bytes(1u, 1u, kDtMatVersionRgba8) == 4u);
+    assert(dtmat_mip_bytes(1024u, 1024u, kDtMatVersionBc7) == 1048576u);
+    assert(dtmat_mip_bytes(4u, 4u, kDtMatVersionBc7) == 16u);
+    assert(dtmat_mip_bytes(2u, 2u, kDtMatVersionBc7) == 16u);
+    assert(dtmat_mip_bytes(1u, 1u, kDtMatVersionBc7) == 16u);
+    assert(dtmat_transfer_stride_texels(1024u, kDtMatVersionBc7) == 1024u);
+    assert(dtmat_transfer_stride_texels(4u, kDtMatVersionBc7) == 4u);
+    assert(dtmat_transfer_stride_texels(2u, kDtMatVersionBc7) == 4u);
+    assert(dtmat_transfer_stride_texels(1u, kDtMatVersionBc7) == 4u);
+    assert(dtmat_transfer_stride_texels(2u, kDtMatVersionRgba8) == 2u);
+    assert(dtmat_transfer_stride_texels(1u, kDtMatVersionRgba8) == 1u);
+
+    DtMatHeader hdr{kDtMatMagic, kDtMatVersionRgba8, 1024, 1024, 20, 11, 2, 223696160u};
     uint32_t arr_bytes = 0;
     assert(validate_dtmat_header(hdr, arr_bytes));
     assert(arr_bytes == 111848080u);
+
+    // 1024x1024x20 BC7: one layer = 1,398,128 B (incl. 16 B each for 2x2 & 1x1 mips);
+    // 20 layers = 27,962,560 B per array; 2 arrays = 55,925,120 B total payload.
+    DtMatHeader hdr_bc7{kDtMatMagic, kDtMatVersionBc7, 1024, 1024, 20, 11, 2, 55925120u};
+    assert(validate_dtmat_header(hdr_bc7, arr_bytes));
+    assert(arr_bytes == 27962560u);
+
+    // 16x16x16 BC7: one layer = 256+64+16+16+16 = 368 B; 16 layers = 5,888 B/array; 2 arrays = 11,776 B.
+    DtMatHeader hdr_bc7_16{kDtMatMagic, kDtMatVersionBc7, 16, 16, 16, 5, 2, 11776u};
+    assert(validate_dtmat_header(hdr_bc7_16, arr_bytes));
+    assert(arr_bytes == 5888u);
+
+    // Reject mismatched version/size, unsupported version, and out-of-range layers.
+    DtMatHeader hdr_bad = hdr_bc7;
+    hdr_bad.data_bytes = 223696160u;
+    assert(!validate_dtmat_header(hdr_bad, arr_bytes));
+    hdr_bad = hdr_bc7;
+    hdr_bad.version = 3u;
+    assert(!validate_dtmat_header(hdr_bad, arr_bytes));
+    hdr_bad = hdr_bc7;
+    hdr_bad.version = 0u;
+    assert(!validate_dtmat_header(hdr_bad, arr_bytes));
     hdr.layers = 64;
     assert(!validate_dtmat_header(hdr, arr_bytes));
 
@@ -476,6 +563,9 @@ int main() {
     assert(classify_shader_stem("terrain_fs") == scat_terrain);
     assert(classify_shader_stem("mesh_paint_fs") == scat_vehicles);
     assert(classify_shader_stem("tree_fs") == scat_foliage);
+    assert(classify_shader_stem("grass_vs") == scat_foliage);
+    assert(classify_shader_stem("grass_fs") == scat_foliage);
+    assert(classify_shader_stem("grass_tuft_fs") == scat_foliage);
     assert(classify_shader_stem("clod_vs") == scat_particles);
     assert(classify_shader_stem("sky_fs") == scat_none);
 
@@ -490,6 +580,8 @@ int main() {
     assert(any_pbr_enabled(uni.toggles));
     assert(resolve_shader_override(uni, "shaders/terrain_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
     assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders/terrain_fs.dxil"));
+    assert(resolve_shader_override(uni, "shaders/grass_vs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders/grass_vs.dxil"));
     assert(resolve_pack_atlas_path(uni, resolved, sizeof(resolved), always_exists, nullptr));
     assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/materials.dtmat"));
 
@@ -505,6 +597,7 @@ int main() {
     assert(resolve_shader_override(uni, "shaders/mesh_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
     assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders/mesh_fs.dxil"));
     assert(!resolve_shader_override(uni, "shaders/tree_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(!resolve_shader_override(uni, "shaders/grass_vs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
 
     // Serialize & parse [toggles] roundtrip.
     char uni_toml[1024];

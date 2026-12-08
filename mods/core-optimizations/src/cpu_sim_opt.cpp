@@ -129,9 +129,18 @@ inline uint32_t current_thread_id() {
     return tid;
 }
 
+inline bool is_sim_owner_strict(uint32_t& owner_tid) {
+    const uint32_t cur = __atomic_load_n(&owner_tid, __ATOMIC_ACQUIRE);
+    return (cur != 0u) && (cur == current_thread_id());
+}
+
+inline void bind_sim_owner(uint32_t& owner_tid) {
+    __atomic_store_n(&owner_tid, current_thread_id(), __ATOMIC_RELEASE);
+}
+
 inline bool is_cache_owner(uint32_t& owner_tid) {
     const uint32_t tid = current_thread_id();
-    const uint32_t cur = __atomic_load_n(&owner_tid, __ATOMIC_RELAXED);
+    const uint32_t cur = __atomic_load_n(&owner_tid, __ATOMIC_ACQUIRE);
     if (cur == tid)
         return true;
     if (cur == 0u) {
@@ -155,8 +164,10 @@ SerializeSaveFn g_stock_serialize_save = nullptr;
 
 uint32_t g_sim_owner_tid = 0u;
 uint32_t g_draw_owner_tid = 0u;
+uint32_t g_model_part_cache_reset_req = 0u;
 
 uint32_t g_ground_div_ready_width = 0u;
+uint32_t g_ground_div_seq = 0u;
 FastDiv32 g_ground_div{};
 
 // Monotonic terrain/floor mutation epoch bumped by every Ground & floor mutator.
@@ -168,17 +179,29 @@ ModelPartCache g_model_part_cache{};
 
 __attribute__((noinline)) FastDiv32 resolve_fast_div_slow(uint32_t width) {
     const FastDiv32 fd = FastDiv32::from_divisor(width);
-    if (width != 0u && is_cache_owner(g_sim_owner_tid)) {
+    if (width != 0u && is_sim_owner_strict(g_sim_owner_tid)) {
+        // Seqlock write: odd sequence while updating g_ground_div so concurrent readers
+        // never observe a torn 24-byte FastDiv32 struct.
+        const uint32_t s = __atomic_load_n(&g_ground_div_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_ground_div_seq, s + 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
         g_ground_div = fd;
         __atomic_store_n(&g_ground_div_ready_width, width, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ground_div_seq, s + 2u, __ATOMIC_RELEASE);
     }
     return fd;
 }
 
 inline FastDiv32 resolve_fast_div(uint32_t width) {
-    if (__builtin_expect(width != 0u && __atomic_load_n(&g_ground_div_ready_width, __ATOMIC_ACQUIRE) == width, 1))
-        return g_ground_div;
+    if (__builtin_expect(width != 0u, 1)) {
+        const uint32_t s1 = __atomic_load_n(&g_ground_div_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s1 & 1u) == 0u && __atomic_load_n(&g_ground_div_ready_width, __ATOMIC_ACQUIRE) == width, 1)) {
+            const FastDiv32 copy = g_ground_div;
+            const uint32_t s2 = __atomic_load_n(&g_ground_div_seq, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(s1 == s2, 1))
+                return copy;
+        }
+    }
     return resolve_fast_div_slow(width);
 }
 
@@ -247,17 +270,21 @@ inline GroundCell* read_cell_known(
 
     const uint32_t* blk_edits = rd_ptr<const uint32_t>(ground + kOffGroundBlockEditCount);
     if (blk_edits[block] != 0u) {
-        const uint64_t edit_size = rd_u64(ground + kOffGroundEditMapSize);
-        if (g_shadow_index.can_serve(ground, edit_size)) {
-            bool has_slot = false;
-            void* edited = g_shadow_index.lookup_in_block(block, local_idx, has_slot);
-            if (has_slot) {
-                if (edited != nullptr)
-                    return static_cast<GroundCell*>(edited);
-                return rd_ptr<GroundCell>(ground + kOffGroundBaseCells) + cell;
+        // Restrict ShadowEditIndex fast path to the sim owner thread so worker threads
+        // never race with writeCell / flushBlock / Ground::init mutations.
+        if (is_sim_owner_strict(g_sim_owner_tid)) {
+            const uint64_t edit_size = rd_u64(ground + kOffGroundEditMapSize);
+            if (g_shadow_index.can_serve(ground, edit_size)) {
+                bool has_slot = false;
+                void* edited = g_shadow_index.lookup_in_block(block, local_idx, has_slot);
+                if (has_slot) {
+                    if (edited != nullptr)
+                        return static_cast<GroundCell*>(edited);
+                    return rd_ptr<GroundCell>(ground + kOffGroundBaseCells) + cell;
+                }
             }
         }
-        // Pool overflow, secondary Ground instance, or unsynced state: stock hash fallback.
+        // Worker thread, pool overflow, secondary Ground instance, or unsynced state: stock hash fallback.
         if (GroundCell* edited = find_in_stock_edit_map(ground, cell))
             return edited;
     }
@@ -494,7 +521,7 @@ float DT_WIN_ABI hook_world_neighbor_wall_height(uint8_t* world, uint32_t cell, 
     const auto* block_sheets = any_sheets
         ? rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)
         : nullptr;
-    const bool use_cache = is_cache_owner(g_sim_owner_tid);
+    const bool use_cache = is_sim_owner_strict(g_sim_owner_tid);
 
     uint64_t epoch = 0u;
     bool has_sheets = false;
@@ -560,7 +587,7 @@ float DT_WIN_ABI hook_world_ridge_factor(
     const auto* block_sheets = any_sheets
         ? rd_ptr<const BlockSheetVec>(ground + kOffGroundBlockSheetIds)
         : nullptr;
-    const bool use_cache = is_cache_owner(g_sim_owner_tid);
+    const bool use_cache = is_sim_owner_strict(g_sim_owner_tid);
 
     uint64_t epoch = 0u;
     bool has_sheets = false;
@@ -608,6 +635,11 @@ int32_t DT_WIN_ABI hook_model_find_part_by_name(const uint8_t* model, const char
     const auto* parts_begin = rd_ptr<const ModelPartEntry>(model + kOffModelPartsBegin);
     const auto* parts_end = rd_ptr<const ModelPartEntry>(model + kOffModelPartsEnd);
     const bool allow_cache = is_cache_owner(g_draw_owner_tid);
+    if (allow_cache && __atomic_load_n(&g_model_part_cache_reset_req, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_exchange_n(&g_model_part_cache_reset_req, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            g_model_part_cache.clear_slots();
+        }
+    }
     return g_model_part_cache.lookup(model, parts_begin, parts_end, name, allow_cache);
 }
 
@@ -647,6 +679,11 @@ inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t bef
     bump_terrain_epoch();
     if (!ground)
         return;
+    if (!is_sim_owner_strict(g_sim_owner_tid)) {
+        // Non-owner thread mutated Ground: mark overflowed without touching non-atomic index state.
+        __atomic_store_n(&g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     const uint64_t after_size = rd_u64(ground + kOffGroundEditMapSize);
     if (g_shadow_index.bound_ground != ground) {
         if (before_size == 0u) {
@@ -744,16 +781,28 @@ __attribute__((naked)) void DT_WIN_ABI dt_tramp_flush_block(uint8_t* ground, uin
 }
 
 void DT_WIN_ABI dt_on_ground_init_pre(uint8_t* ground) {
+    // Deterministically bind the authoritative sim owner thread on Ground::init so
+    // parallel-for worker threads can never hijack g_sim_owner_tid.
+    dt_core_opt::bind_sim_owner(dt_core_opt::g_sim_owner_tid);
     __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
     dt_core_opt::g_shadow_index.reset_for(ground);
+    dt_core_opt::g_stencil_cache.reset();
+    __atomic_store_n(&dt_core_opt::g_model_part_cache_reset_req, 1u, __ATOMIC_RELEASE);
     dt_core_opt::bump_terrain_epoch();
 }
 
 void DT_WIN_ABI dt_on_ground_dtor_pre(uint8_t* ground) {
-    if (dt_core_opt::g_shadow_index.bound_ground == ground) {
-        dt_core_opt::g_shadow_index.reset_for(nullptr);
+    if (dt_core_opt::is_sim_owner_strict(dt_core_opt::g_sim_owner_tid)) {
+        if (dt_core_opt::g_shadow_index.bound_ground == ground) {
+            dt_core_opt::g_shadow_index.reset_for(nullptr);
+            __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
+        }
+        dt_core_opt::g_stencil_cache.reset();
+    } else {
+        __atomic_store_n(&dt_core_opt::g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&dt_core_opt::g_model_part_cache_reset_req, 1u, __ATOMIC_RELEASE);
     dt_core_opt::bump_terrain_epoch();
 }
 
@@ -935,9 +984,16 @@ void DT_WIN_ABI hook_ground_flush_block(uint8_t* ground, uint32_t block) {
     if (had_edits)
         bump_terrain_epoch();
     const uint64_t after_size = rd_u64(ground + kOffGroundEditMapSize);
+    if (!is_sim_owner_strict(g_sim_owner_tid)) {
+        __atomic_store_n(&g_shadow_index.overflowed, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     if (g_shadow_index.bound_ground == ground) {
         g_shadow_index.clear_block(block);
         g_shadow_index.recover_if_empty(ground, after_size);
+    } else if (after_size == 0u) {
+        // Reclaim shadow index cleanly after a secondary Ground rebound left the primary untracked.
+        g_shadow_index.reset_for(ground);
     }
 }
 
@@ -956,13 +1012,10 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     const uintptr_t base = (g_core_ctx.game_base != 0u) ? g_core_ctx.game_base : api->exe_base;
     const uint32_t img_size = (g_core_ctx.image_size != 0u) ? g_core_ctx.image_size : api->exe_image_size;
 
-    // Bind .rdata immutable literal range for ModelPartCache (strictly non-writable).
-    const uintptr_t ro_base = (img_size >= p.rdata_begin + p.rdata_size)
-        ? (base + static_cast<uintptr_t>(p.rdata_begin))
-        : base;
-    const uintptr_t ro_size = (img_size >= p.rdata_begin + p.rdata_size)
-        ? static_cast<uintptr_t>(p.rdata_size)
-        : static_cast<uintptr_t>(img_size);
+    // Bind .rdata immutable literal range for ModelPartCache (strictly fail-closed on bounds mismatch).
+    const bool rdata_valid = (base != 0u) && (static_cast<uint64_t>(p.rdata_begin) + p.rdata_size <= img_size);
+    const uintptr_t ro_base = rdata_valid ? (base + static_cast<uintptr_t>(p.rdata_begin)) : 0u;
+    const uintptr_t ro_size = rdata_valid ? static_cast<uintptr_t>(p.rdata_size) : 0u;
 
     g_shadow_index.reset_for(nullptr);
     g_stencil_cache.reset();

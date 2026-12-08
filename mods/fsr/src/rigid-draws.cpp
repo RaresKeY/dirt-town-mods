@@ -548,6 +548,8 @@ bool on_rigid_render_thread() {
 void clear_rigid_device(void* device) {
     auto& history = dt_rigid_history;
     if (history.replay_device == device) {
+        if (history.replay_pipeline)
+            dt_release_graphics_pipeline(device, history.replay_pipeline);
         history.replay_device = nullptr;
         history.replay_pipeline = nullptr;
     }

@@ -240,8 +240,8 @@ bool evaluate(const TemporalInputs& input, bool reset) {
                              depth_target);
     dispatch.motion = surface(input.motion, r32g32_float, 0);
     dispatch.output = surface(present.output, r16g16b16a16_float, uav);
-    const float sx = jitter_sign_env("DT_JITTER_SIGN_X");
-    const float sy = jitter_sign_env("DT_JITTER_SIGN_Y");
+    float sx = 1.0f, sy = 1.0f;
+    cached_jitter_signs(sx, sy);
     dispatch.jitter = {camera.jitter[0] * sx, camera.jitter[1] * sy};
     dispatch.motion_scale = {1.0f, 1.0f};
     dispatch.render_size = {present.render_width, present.render_height};

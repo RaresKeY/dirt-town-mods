@@ -1304,6 +1304,367 @@ inline double solve_one_tangent_side(const WrapShapeProxy* proxy,
     return th_min;
 }
 
+// Outlined cold hull helper so dt_chain_eval_wrap_plane_height keeps a tiny stack frame for Tri3/analytic paths.
+__attribute__((noinline)) double eval_wrap_plane_height_hull(const WrapShapeProxy* proxy,
+                                                             const DVec3& n,
+                                                             const DVec3& u,
+                                                             double margin,
+                                                             DVec3* out_pt) noexcept {
+    double lam_hint = 0.0;
+    HullPlaneCache hc;
+    const DVec3 e1 = cross3(n, u);
+    init_hull_plane_cache(hc, proxy, e1, u, n, margin);
+    return eval_hull_support_fast(hc, 0.0, 1.0, u, out_pt, lam_hint);
+}
+
+// Outlined 8 KB hull projection helper so dt_chain_pick_initial_wrap_dir stays tiny on prev_dir & Tri3 paths.
+__attribute__((noinline)) void pick_initial_wrap_dir_hull(const WrapShapeProxy* proxy,
+                                                          const DVec3& b1,
+                                                          const DVec3& b2,
+                                                          DVec3* out_dir) noexcept {
+    const int32_t V = static_cast<int32_t>(proxy->hull_verts->size());
+    const DVec3* verts = proxy->hull_verts->begin;
+    const double ox = proxy->offset.v[0], oy = proxy->offset.v[1], oz = proxy->offset.v[2];
+    alignas(32) double u1[kMaxFastHullVerts];
+    alignas(32) double u2[kMaxFastHullVerts];
+    for (int32_t k = 0; k < V; ++k) {
+        const double vx = verts[k].v[0] + ox;
+        const double vy = verts[k].v[1] + oy;
+        const double vz = verts[k].v[2] + oz;
+        u1[k] = vx * b1.v[0] + vy * b1.v[1] + vz * b1.v[2];
+        u2[k] = vx * b2.v[0] + vy * b2.v[1] + vz * b2.v[2];
+    }
+    auto hull_h = [&](double cs, double sn) noexcept -> double {
+        const __m256d vc = _mm256_set1_pd(cs);
+        const __m256d vs = _mm256_set1_pd(sn);
+        int32_t k = 0;
+        double best = kNegInf;
+        if (V >= 4) {
+            __m256d vmax = _mm256_fmadd_pd(vs, _mm256_load_pd(u2), _mm256_mul_pd(vc, _mm256_load_pd(u1)));
+            for (k = 4; k + 4 <= V; k += 4) {
+                __m256d v = _mm256_fmadd_pd(vs, _mm256_load_pd(u2 + k), _mm256_mul_pd(vc, _mm256_load_pd(u1 + k)));
+                vmax = _mm256_max_pd(vmax, v);
+            }
+            __m128d lo = _mm256_castpd256_pd128(vmax);
+            __m128d hi = _mm256_extractf128_pd(vmax, 1);
+            __m128d m2 = _mm_max_pd(lo, hi);
+            best = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));
+        }
+        for (; k < V; ++k) {
+            const double v = cs * u1[k] + sn * u2[k];
+            if (v > best) best = v;
+        }
+        return best;
+    };
+
+    constexpr int kCoarse = 32;
+    const double dth = (2.0 * kPi) / static_cast<double>(kCoarse);
+    double step_s = 0.0, step_c = 0.0;
+    sincos_d(dth, step_s, step_c);
+    double cs = 1.0, sn = 0.0;
+    double best_val = kPosInf;
+    double best_th = 0.0;
+    for (int i = 0; i < kCoarse; ++i) {
+        const double val = hull_h(cs, sn);
+        if (val < best_val) {
+            best_val = val;
+            best_th = static_cast<double>(i) * dth;
+        }
+        const double next_c = cs * step_c - sn * step_s;
+        const double next_s = sn * step_c + cs * step_s;
+        cs = next_c;
+        sn = next_s;
+    }
+    double a = best_th - dth;
+    double b = best_th + dth;
+    constexpr double kPhi = 0.6180339887498949;
+    double x1 = b - kPhi * (b - a);
+    double x2 = a + kPhi * (b - a);
+    double s1, c1, s2, c2;
+    sincos_d(x1, s1, c1);
+    sincos_d(x2, s2, c2);
+    double f1 = hull_h(c1, s1);
+    double f2 = hull_h(c2, s2);
+    for (int it = 0; it < 20; ++it) {
+        if (f2 <= f1) {
+            a = x1; x1 = x2; f1 = f2;
+            x2 = a + kPhi * (b - a);
+            sincos_d(x2, s2, c2);
+            f2 = hull_h(c2, s2);
+        } else {
+            b = x2; x2 = x1; f2 = f1;
+            x1 = b - kPhi * (b - a);
+            sincos_d(x1, s1, c1);
+            f1 = hull_h(c1, s1);
+        }
+    }
+    const double opt = (f1 <= f2) ? ((f1 < best_val) ? x1 : best_th) : ((f2 < best_val) ? x2 : best_th);
+    double so = 0.0, co = 0.0;
+    sincos_d(opt, so, co);
+    *out_dir = lincomb3(co, b1, so, b2);
+}
+
+// Analytic cylinder / tapered cylinder initial wrap direction (zero GetSupport calls!).
+inline void pick_initial_wrap_dir_cylinder(const WrapShapeProxy* proxy,
+                                           const DVec3& b1,
+                                           const DVec3& b2,
+                                           DVec3* out_dir) noexcept {
+    const AnalyticShapeMeta* meta = proxy->meta;
+    const bool is_tapered = (meta->kind == 3);
+    const double a1 = dot3(meta->axis, b1);
+    const double a2 = dot3(meta->axis, b2);
+    const double o1 = dot3(proxy->offset, b1);
+    const double o2 = dot3(proxy->offset, b2);
+    const double y0 = meta->p40;
+    const double r0 = meta->p48;
+    const double y1 = is_tapered ? meta->p58 : -meta->p40;
+    const double r1 = is_tapered ? meta->p60 : meta->p48;
+
+    auto cyl_h = [&](double cs, double sn) noexcept -> double {
+        const double da = cs * a1 + sn * a2;
+        const double p2 = 1.0 - da * da;
+        const double perp = (p2 > 0.0) ? sqrt_d(p2) : 0.0;
+        const double h0 = da * y0 + perp * r0;
+        const double h1 = da * y1 + perp * r1;
+        return (cs * o1 + sn * o2) + ((h0 >= h1) ? h0 : h1);
+    };
+
+    constexpr int kCoarse = 32;
+    const double dth = (2.0 * kPi) / static_cast<double>(kCoarse);
+    double step_s = 0.0, step_c = 0.0;
+    sincos_d(dth, step_s, step_c);
+    double cs = 1.0, sn = 0.0;
+    double best_val = kPosInf;
+    double best_th = 0.0;
+    for (int i = 0; i < kCoarse; ++i) {
+        const double val = cyl_h(cs, sn);
+        if (val < best_val) {
+            best_val = val;
+            best_th = static_cast<double>(i) * dth;
+        }
+        const double next_c = cs * step_c - sn * step_s;
+        const double next_s = sn * step_c + cs * step_s;
+        cs = next_c;
+        sn = next_s;
+    }
+    // Also test exact +-axis projection poles AND cap-switch kinks (h0 == h1), where cyl_h has sharp V-minima!
+    const double alen = sqrt_d(a1 * a1 + a2 * a2);
+    if (alen > 1.0e-12) {
+        const double pc = a1 / alen;
+        const double ps = a2 / alen;
+        auto try_unit = [&](double ux, double uy) noexcept {
+            const double v = cyl_h(ux, uy);
+            if (v < best_val) {
+                best_val = v;
+                best_th = atan2_d(uy, ux);
+            }
+        };
+        // Axis poles (minimum for pancake cylinders hh < r):
+        try_unit(pc, ps);
+        try_unit(-pc, -ps);
+        // Cap-switch kinks da*(y0 - y1) + sqrt(1 - da^2)*(r0 - r1) == 0 (minimum for tall cylinders!):
+        const double dy = y0 - y1;
+        const double dr = r0 - r1;
+        const double dnorm = sqrt_d(dy * dy + dr * dr);
+        if (dnorm > 1.0e-12) {
+            const double da_kink = ((dy * dr >= 0.0) ? -fabs_d(dr) : fabs_d(dr)) / dnorm;
+            if (fabs_d(da_kink) <= alen) {
+                const double c_a = da_kink / alen;
+                const double s_a = sqrt_d((1.0 - c_a * c_a > 0.0) ? (1.0 - c_a * c_a) : 0.0);
+                try_unit(c_a * pc - s_a * ps, c_a * ps + s_a * pc);
+                try_unit(c_a * pc + s_a * ps, c_a * ps - s_a * pc);
+            }
+        }
+    }
+    double a = best_th - dth;
+    double b = best_th + dth;
+    constexpr double kPhi = 0.6180339887498949;
+    double x1 = b - kPhi * (b - a);
+    double x2 = a + kPhi * (b - a);
+    double s1, c1, s2, c2;
+    sincos_d(x1, s1, c1);
+    sincos_d(x2, s2, c2);
+    double f1 = cyl_h(c1, s1);
+    double f2 = cyl_h(c2, s2);
+    for (int it = 0; it < 16; ++it) {
+        if (f2 <= f1) {
+            a = x1; x1 = x2; f1 = f2;
+            x2 = a + kPhi * (b - a);
+            sincos_d(x2, s2, c2);
+            f2 = cyl_h(c2, s2);
+        } else {
+            b = x2; x2 = x1; f2 = f1;
+            x1 = b - kPhi * (b - a);
+            sincos_d(x1, s1, c1);
+            f1 = cyl_h(c1, s1);
+        }
+    }
+    const double opt = (f1 <= f2) ? ((f1 < best_val) ? x1 : best_th) : ((f2 < best_val) ? x2 : best_th);
+    double so = 0.0, co = 0.0;
+    sincos_d(opt, so, co);
+    *out_dir = lincomb3(co, b1, so, b2);
+}
+
+// Outlined 12 KB general-hull / analytic-cylinder wrap tangent solver so dt_chain_solve_wrap_tangents
+// avoids multi-page __chkstk stack probing on 43%+ wrap cache hits and 84%+ Tri3 solves.
+__attribute__((noinline)) uint8_t solve_wrap_tangents_general(const WrapShapeProxy* proxy,
+                                                                   const DVec3& e1,
+                                                                   const DVec3& e2,
+                                                                   const DVec3& n,
+                                                                   double seg_len,
+                                                                   double half_L,
+                                                                   double margin,
+                                                                   WrapResult* out) noexcept {
+    HullPlaneCache hc;
+    init_hull_plane_cache(hc, proxy, e1, e2, n, margin);
+
+    double lam_hint = 0.0;
+    DVec3 p0;
+    const double h0 = eval_slice_support(proxy, hc, n, e2, 0.0, 1.0, margin, &p0, lam_hint);
+    if (!(h0 > 0.0)) {
+        return 0;
+    }
+
+    double lamL = lam_hint;
+    double lamR = lam_hint;
+    const double th0 = solve_one_tangent_side(proxy, hc, e1, e2, n, half_L, margin, -1.0, h0, p0, lamL);
+    const double th1 = solve_one_tangent_side(proxy, hc, e1, e2, n, half_L, margin, +1.0, h0, p0, lamR);
+
+    const double total_angle = th0 + th1;
+    if (total_angle < 1.0e-4) {
+        return 0;
+    }
+
+    const DVec3 P0 = lincomb3(-half_L, e1, 0.0, e2);
+    const DVec3 P1 = lincomb3(+half_L, e1, 0.0, e2);
+
+    // Exact match to stock 0x141339650 L994-1036: degenerate > pi - 1e-3 wrap collapses to peak point.
+    if (total_angle > (kPi - 1.0e-3)) {
+        if (fabs_d(dot3(e1, p0)) > half_L) {
+            return 0;
+        }
+        const DVec3 apex = lincomb3(h0, e2, 0.0, e1);
+        const DVec3 d0 = sub3(apex, P0);
+        const DVec3 d1 = sub3(apex, P1);
+        const double l0 = len3(d0);
+        const double l1 = len3(d1);
+        const double inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
+        const double inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
+        out->t0 = lincomb3(inv0, d0, 0.0, e1);
+        out->t1 = lincomb3(inv1, d1, 0.0, e1);
+        out->apex = apex;
+        out->touch0 = apex;
+        out->touch1 = apex;
+        out->L0 = l0;
+        out->L1 = l1;
+        out->extra_path_len = 0.0;
+        out->apex_height = h0;
+        out->touch_len0 = l0;
+        out->touch_len1 = l1;
+        return 1;
+    }
+
+    double s0 = 0.0, c0 = 0.0;
+    double s1 = 0.0, c1 = 0.0;
+    sincos_d(th0, s0, c0);
+    sincos_d(th1, s1, c1);
+
+    const DVec3 t0 = lincomb3(c0, e1, s0, e2);
+    const DVec3 t1 = lincomb3(-c1, e1, s1, e2);
+    const double sin_tot = sin_d(total_angle);
+    if (fabs_d(sin_tot) < 1e-12) {
+        return 0;
+    }
+    const double L0 = (seg_len * s1) / sin_tot;
+    const double L1 = (seg_len * s0) / sin_tot;
+    const DVec3 apex = lincomb3(1.0, P0, L0, t0);
+
+    out->t0 = t0;
+    out->t1 = t1;
+    out->apex = apex;
+    out->L0 = L0;
+    out->L1 = L1;
+    out->apex_height = s0 * L0;
+
+    if (fabs_d(dot3(apex, e1)) >= half_L) {
+        return 0;
+    }
+
+    const double eps = (total_angle * 0.25 < 1.0e-3) ? (total_angle * 0.25) : 1.0e-3;
+    const double a_start = -th0 + eps;
+    const double a_end = th1 - eps;
+
+    auto sample_arc_pt = [&](double ang, double& lh) noexcept -> DVec3 {
+        double sa = 0.0, ca = 0.0;
+        sincos_d(ang, sa, ca);
+        const DVec3 u = lincomb3(sa, e1, ca, e2);
+        DVec3 pt;
+        eval_slice_support(proxy, hc, n, u, sa, ca, margin, &pt, lh);
+        return pt;
+    };
+
+    double lam_arc = lamL;
+    const DVec3 pt_start = sample_arc_pt(a_start, lam_arc);
+    const double max_x = half_L + margin;
+    if (fabs_d(dot3(pt_start, e1)) > max_x) {
+        return 0;
+    }
+    double lam_arc_end = lamR;
+    const DVec3 pt_end = sample_arc_pt(a_end, lam_arc_end);
+    if (fabs_d(dot3(pt_end, e1)) > max_x) {
+        return 0;
+    }
+
+    const double touch_len0 = clamp_d(dot3(sub3(pt_start, P0), t0), 0.0, L0);
+    const double touch_len1 = clamp_d(dot3(sub3(pt_end, P1), t1), 0.0, L1);
+    const DVec3 touch0 = lincomb3(1.0, P0, touch_len0, t0);
+    const DVec3 touch1 = lincomb3(1.0, P1, touch_len1, t1);
+
+    const double a_mid = 0.5 * (a_start + a_end);
+    const double a_q1 = 0.5 * (a_start + a_mid);
+    const double a_q3 = 0.5 * (a_mid + a_end);
+    double lh_mid = 0.5 * (lam_arc + lam_arc_end);
+    const DVec3 pt_q1 = sample_arc_pt(a_q1, lam_arc);
+    const DVec3 pt_mid = sample_arc_pt(a_mid, lh_mid);
+    const DVec3 pt_q3 = sample_arc_pt(a_q3, lam_arc_end);
+
+    double arc_len = 0.0;
+    const double seg_a[5] = { a_start, a_q1, a_mid, a_q3, a_end };
+    const DVec3 seg_p[5] = { pt_start, pt_q1, pt_mid, pt_q3, pt_end };
+    for (int s = 0; s < 4; ++s) {
+        const double chord = len3(sub3(seg_p[s + 1], seg_p[s]));
+        const double span = seg_a[s + 1] - seg_a[s];
+        if (span > 0.25 && chord > 1.0e-3) {
+            double lh_sub = lh_mid;
+            const DVec3 pm = sample_arc_pt(0.5 * (seg_a[s] + seg_a[s + 1]), lh_sub);
+            const double c1 = len3(sub3(pm, seg_p[s]));
+            const double c2 = len3(sub3(seg_p[s + 1], pm));
+            if (c1 + c2 - chord > 2.0e-5) {
+                const DVec3 pm1 = sample_arc_pt(0.75 * seg_a[s] + 0.25 * seg_a[s + 1], lh_sub);
+                const DVec3 pm2 = sample_arc_pt(0.25 * seg_a[s] + 0.75 * seg_a[s + 1], lh_sub);
+                arc_len += len3(sub3(pm1, seg_p[s])) + len3(sub3(pm, pm1)) +
+                           len3(sub3(pm2, pm)) + len3(sub3(seg_p[s + 1], pm2));
+            } else {
+                arc_len += c1 + c2;
+            }
+        } else {
+            arc_len += chord;
+        }
+    }
+
+    const double path_len = touch_len0 + len3(sub3(pt_start, touch0)) +
+                            arc_len +
+                            len3(sub3(pt_end, touch1)) + touch_len1;
+    const double extra = clamp_d((L0 + L1) - path_len, 0.0, (L0 + L1) - seg_len);
+
+    out->touch0 = touch0;
+    out->touch1 = touch1;
+    out->touch_len0 = touch_len0;
+    out->touch_len1 = touch_len1;
+    out->extra_path_len = extra;
+    return 1;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1328,11 +1689,7 @@ DT_MS_ABI double dt_chain_eval_wrap_plane_height(const WrapShapeProxy* proxy,
             return eval_tri3_support_exact(tc, 0.0, 1.0, u, out_pt);
         }
         if (sz > 0 && sz <= static_cast<size_t>(kMaxFastHullVerts)) {
-            double lam_hint = 0.0;
-            HullPlaneCache hc;
-            const DVec3 e1 = cross3(n, u);
-            init_hull_plane_cache(hc, proxy, e1, u, n, margin);
-            return eval_hull_support_fast(hc, 0.0, 1.0, u, out_pt, lam_hint);
+            return eval_wrap_plane_height_hull(proxy, n, u, margin, out_pt);
         }
     }
     double lam_hint = 0.0;
@@ -1434,90 +1791,17 @@ DT_MS_ABI DVec3* dt_chain_pick_initial_wrap_dir(DVec3* out_dir,
         return out_dir;
     }
 
-    // Fast path for convex hulls: pre-project vertices onto (b1, b2) ONCE and sweep in 2D!
-    // Eliminates ALL 64 calls to GetSupport and ALL 64 calls to sincos!
+    // Fast path for convex hulls: outlined 8 KB helper keeps Tri3 & prev_dir stack tiny.
     if (proxy->hull_verts != nullptr && proxy->hull_verts->size() > 0 &&
         proxy->hull_verts->size() <= static_cast<size_t>(kMaxFastHullVerts)) {
-        const int32_t V = static_cast<int32_t>(proxy->hull_verts->size());
-        const DVec3* verts = proxy->hull_verts->begin;
-        const double ox = proxy->offset.v[0], oy = proxy->offset.v[1], oz = proxy->offset.v[2];
-        alignas(32) double u1[kMaxFastHullVerts];
-        alignas(32) double u2[kMaxFastHullVerts];
-        for (int32_t k = 0; k < V; ++k) {
-            const double vx = verts[k].v[0] + ox;
-            const double vy = verts[k].v[1] + oy;
-            const double vz = verts[k].v[2] + oz;
-            u1[k] = vx * b1.v[0] + vy * b1.v[1] + vz * b1.v[2];
-            u2[k] = vx * b2.v[0] + vy * b2.v[1] + vz * b2.v[2];
-        }
-        auto hull_h = [&](double cs, double sn) noexcept -> double {
-            const __m256d vc = _mm256_set1_pd(cs);
-            const __m256d vs = _mm256_set1_pd(sn);
-            int32_t k = 0;
-            double best = kNegInf;
-            if (V >= 4) {
-                __m256d vmax = _mm256_fmadd_pd(vs, _mm256_load_pd(u2), _mm256_mul_pd(vc, _mm256_load_pd(u1)));
-                for (k = 4; k + 4 <= V; k += 4) {
-                    __m256d v = _mm256_fmadd_pd(vs, _mm256_load_pd(u2 + k), _mm256_mul_pd(vc, _mm256_load_pd(u1 + k)));
-                    vmax = _mm256_max_pd(vmax, v);
-                }
-                __m128d lo = _mm256_castpd256_pd128(vmax);
-                __m128d hi = _mm256_extractf128_pd(vmax, 1);
-                __m128d m2 = _mm_max_pd(lo, hi);
-                best = _mm_cvtsd_f64(_mm_max_sd(m2, _mm_unpackhi_pd(m2, m2)));
-            }
-            for (; k < V; ++k) {
-                const double v = cs * u1[k] + sn * u2[k];
-                if (v > best) best = v;
-            }
-            return best;
-        };
+        pick_initial_wrap_dir_hull(proxy, b1, b2, out_dir);
+        return out_dir;
+    }
 
-        constexpr int kCoarse = 32;
-        const double dth = (2.0 * kPi) / static_cast<double>(kCoarse);
-        double step_s = 0.0, step_c = 0.0;
-        sincos_d(dth, step_s, step_c);
-        double cs = 1.0, sn = 0.0;
-        double best_val = kPosInf;
-        double best_th = 0.0;
-        for (int i = 0; i < kCoarse; ++i) {
-            const double val = hull_h(cs, sn);
-            if (val < best_val) {
-                best_val = val;
-                best_th = static_cast<double>(i) * dth;
-            }
-            const double next_c = cs * step_c - sn * step_s;
-            const double next_s = sn * step_c + cs * step_s;
-            cs = next_c;
-            sn = next_s;
-        }
-        double a = best_th - dth;
-        double b = best_th + dth;
-        constexpr double kPhi = 0.6180339887498949;
-        double x1 = b - kPhi * (b - a);
-        double x2 = a + kPhi * (b - a);
-        double s1, c1, s2, c2;
-        sincos_d(x1, s1, c1);
-        sincos_d(x2, s2, c2);
-        double f1 = hull_h(c1, s1);
-        double f2 = hull_h(c2, s2);
-        for (int it = 0; it < 20; ++it) {
-            if (f2 <= f1) {
-                a = x1; x1 = x2; f1 = f2;
-                x2 = a + kPhi * (b - a);
-                sincos_d(x2, s2, c2);
-                f2 = hull_h(c2, s2);
-            } else {
-                b = x2; x2 = x1; f2 = f1;
-                x1 = b - kPhi * (b - a);
-                sincos_d(x1, s1, c1);
-                f1 = hull_h(c1, s1);
-            }
-        }
-        const double opt = (f1 <= f2) ? ((f1 < best_val) ? x1 : best_th) : ((f2 < best_val) ? x2 : best_th);
-        double so = 0.0, co = 0.0;
-        sincos_d(opt, so, co);
-        *out_dir = lincomb3(co, b1, so, b2);
+    // Analytic fast path for Cylinder (kind==2) & TaperedCylinder (kind==3) (zero GetSupport calls!).
+    if (proxy->hull_verts == nullptr && proxy->meta != nullptr &&
+        (proxy->meta->kind == 2 || proxy->meta->kind == 3)) {
+        pick_initial_wrap_dir_cylinder(proxy, b1, b2, out_dir);
         return out_dir;
     }
 
@@ -1650,6 +1934,8 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
 
     WrapCacheBank* cache_bank = nullptr;
     uint32_t cache_set_base = 0;
+    const uint32_t cur_epoch_raw = __atomic_load_n(&dt_chain_state.cache_epoch, __ATOMIC_RELAXED);
+    const uint32_t cur_epoch = (cur_epoch_raw == 0u) ? 1u : cur_epoch_raw;
     if (cache_mode != 0) {
         const uint64_t h = mix64(ghash);
         const uint32_t bank_idx = static_cast<uint32_t>((h >> 5) & (kWrapCacheSlots - 1));
@@ -1659,7 +1945,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
         if (__atomic_exchange_n(&cache_bank->lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
             for (uint32_t way = 0; way < 2; ++way) {
                 const WrapCacheEntry& e = cache_bank->entries[cache_set_base + way];
-                if (e.valid != 0 && e.mode == cache_mode && e.count == vert_cnt &&
+                if (e.valid == cur_epoch && e.mode == cache_mode && e.count == vert_cnt &&
                     e.key_ptr == key_ptr && e.geom_hash == ghash &&
                     fabs_d(seg_len - e.seg_len) <= 1.0e-4 &&
                     fabs_d(margin - e.margin) <= 1.0e-5 &&
@@ -1707,9 +1993,9 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
             uint32_t target = cache_set_base;
             const WrapCacheEntry& e0 = cache_bank->entries[cache_set_base + 0];
             const WrapCacheEntry& e1 = cache_bank->entries[cache_set_base + 1];
-            if (e0.valid == 0) {
+            if (e0.valid != cur_epoch) {
                 target = cache_set_base + 0;
-            } else if (e1.valid == 0) {
+            } else if (e1.valid != cur_epoch) {
                 target = cache_set_base + 1;
             } else if (e0.geom_hash == ghash && vec3_close(proxy->offset.v, e0.offset, 1.0e-4)) {
                 target = cache_set_base + 0;
@@ -1740,7 +2026,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
             e.count = vert_cnt;
             e.mode = cache_mode;
             e.ret = ret;
-            e.valid = 1u;
+            e.valid = cur_epoch;
             __atomic_store_n(&cache_bank->lock, 0u, __ATOMIC_RELEASE);
         }
     };
@@ -1896,164 +2182,11 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
         return 1;
     }
 
-    // 2. General convex hull / analytic cylinder / Kelley path.
-    HullPlaneCache hc;
-    init_hull_plane_cache(hc, proxy, e1, e2, n, margin);
-
-    double lam_hint = 0.0;
-    DVec3 p0;
-    const double h0 = eval_slice_support(proxy, hc, n, e2, 0.0, 1.0, margin, &p0, lam_hint);
-    if (!(h0 > 0.0)) {
-        store_cache(0);
-        return 0;
-    }
-
-    double lamL = lam_hint;
-    double lamR = lam_hint;
-    const double th0 = solve_one_tangent_side(proxy, hc, e1, e2, n, half_L, margin, -1.0, h0, p0, lamL);
-    const double th1 = solve_one_tangent_side(proxy, hc, e1, e2, n, half_L, margin, +1.0, h0, p0, lamR);
-
-    const double total_angle = th0 + th1;
-    if (total_angle < 1.0e-4) {
-        store_cache(0);
-        return 0;
-    }
-
-    const DVec3 P0 = lincomb3(-half_L, e1, 0.0, e2);
-    const DVec3 P1 = lincomb3(+half_L, e1, 0.0, e2);
-
-    // Exact match to stock 0x141339650 L994-1036: degenerate > pi - 1e-3 wrap collapses to peak point.
-    if (total_angle > (kPi - 1.0e-3)) {
-        if (fabs_d(dot3(e1, p0)) > half_L) {
-            store_cache(0);
-            return 0;
-        }
-        const DVec3 apex = lincomb3(h0, e2, 0.0, e1);
-        const DVec3 d0 = sub3(apex, P0);
-        const DVec3 d1 = sub3(apex, P1);
-        const double l0 = len3(d0);
-        const double l1 = len3(d1);
-        const double inv0 = (l0 > 0.0) ? (1.0 / l0) : 0.0;
-        const double inv1 = (l1 > 0.0) ? (1.0 / l1) : 0.0;
-        out->t0 = lincomb3(inv0, d0, 0.0, e1);
-        out->t1 = lincomb3(inv1, d1, 0.0, e1);
-        out->apex = apex;
-        out->touch0 = apex;
-        out->touch1 = apex;
-        out->L0 = l0;
-        out->L1 = l1;
-        out->extra_path_len = 0.0;
-        out->apex_height = h0;
-        out->touch_len0 = l0;
-        out->touch_len1 = l1;
-        store_cache(1);
-        return 1;
-    }
-
-    double s0 = 0.0, c0 = 0.0;
-    double s1 = 0.0, c1 = 0.0;
-    sincos_d(th0, s0, c0);
-    sincos_d(th1, s1, c1);
-
-    const DVec3 t0 = lincomb3(c0, e1, s0, e2);
-    const DVec3 t1 = lincomb3(-c1, e1, s1, e2);
-    const double sin_tot = sin_d(total_angle);
-    if (fabs_d(sin_tot) < 1e-12) {
-        store_cache(0);
-        return 0;
-    }
-    const double L0 = (seg_len * s1) / sin_tot;
-    const double L1 = (seg_len * s0) / sin_tot;
-    const DVec3 apex = lincomb3(1.0, P0, L0, t0);
-
-    out->t0 = t0;
-    out->t1 = t1;
-    out->apex = apex;
-    out->L0 = L0;
-    out->L1 = L1;
-    out->apex_height = s0 * L0;
-
-    if (fabs_d(dot3(apex, e1)) >= half_L) {
-        store_cache(0);
-        return 0;
-    }
-
-    const double eps = (total_angle * 0.25 < 1.0e-3) ? (total_angle * 0.25) : 1.0e-3;
-    const double a_start = -th0 + eps;
-    const double a_end = th1 - eps;
-
-    auto sample_arc_pt = [&](double ang, double& lh) noexcept -> DVec3 {
-        double sa = 0.0, ca = 0.0;
-        sincos_d(ang, sa, ca);
-        const DVec3 u = lincomb3(sa, e1, ca, e2);
-        DVec3 pt;
-        eval_slice_support(proxy, hc, n, u, sa, ca, margin, &pt, lh);
-        return pt;
-    };
-
-    double lam_arc = lamL;
-    const DVec3 pt_start = sample_arc_pt(a_start, lam_arc);
-    const double max_x = half_L + margin;
-    if (fabs_d(dot3(pt_start, e1)) > max_x) {
-        store_cache(0);
-        return 0;
-    }
-    double lam_arc_end = lamR;
-    const DVec3 pt_end = sample_arc_pt(a_end, lam_arc_end);
-    if (fabs_d(dot3(pt_end, e1)) > max_x) {
-        store_cache(0);
-        return 0;
-    }
-
-    const double touch_len0 = clamp_d(dot3(sub3(pt_start, P0), t0), 0.0, L0);
-    const double touch_len1 = clamp_d(dot3(sub3(pt_end, P1), t1), 0.0, L1);
-    const DVec3 touch0 = lincomb3(1.0, P0, touch_len0, t0);
-    const DVec3 touch1 = lincomb3(1.0, P1, touch_len1, t1);
-
-    const double a_mid = 0.5 * (a_start + a_end);
-    const double a_q1 = 0.5 * (a_start + a_mid);
-    const double a_q3 = 0.5 * (a_mid + a_end);
-    double lh_mid = 0.5 * (lam_arc + lam_arc_end);
-    const DVec3 pt_q1 = sample_arc_pt(a_q1, lam_arc);
-    const DVec3 pt_mid = sample_arc_pt(a_mid, lh_mid);
-    const DVec3 pt_q3 = sample_arc_pt(a_q3, lam_arc_end);
-
-    double arc_len = 0.0;
-    const double seg_a[5] = { a_start, a_q1, a_mid, a_q3, a_end };
-    const DVec3 seg_p[5] = { pt_start, pt_q1, pt_mid, pt_q3, pt_end };
-    for (int s = 0; s < 4; ++s) {
-        const double chord = len3(sub3(seg_p[s + 1], seg_p[s]));
-        const double span = seg_a[s + 1] - seg_a[s];
-        if (span > 0.25 && chord > 1.0e-3) {
-            double lh_sub = lh_mid;
-            const DVec3 pm = sample_arc_pt(0.5 * (seg_a[s] + seg_a[s + 1]), lh_sub);
-            const double c1 = len3(sub3(pm, seg_p[s]));
-            const double c2 = len3(sub3(seg_p[s + 1], pm));
-            if (c1 + c2 - chord > 2.0e-5) {
-                const DVec3 pm1 = sample_arc_pt(0.75 * seg_a[s] + 0.25 * seg_a[s + 1], lh_sub);
-                const DVec3 pm2 = sample_arc_pt(0.25 * seg_a[s] + 0.75 * seg_a[s + 1], lh_sub);
-                arc_len += len3(sub3(pm1, seg_p[s])) + len3(sub3(pm, pm1)) +
-                           len3(sub3(pm2, pm)) + len3(sub3(seg_p[s + 1], pm2));
-            } else {
-                arc_len += c1 + c2;
-            }
-        } else {
-            arc_len += chord;
-        }
-    }
-
-    const double path_len = touch_len0 + len3(sub3(pt_start, touch0)) +
-                            arc_len +
-                            len3(sub3(pt_end, touch1)) + touch_len1;
-    const double extra = clamp_d((L0 + L1) - path_len, 0.0, (L0 + L1) - seg_len);
-
-    out->touch0 = touch0;
-    out->touch1 = touch1;
-    out->touch_len0 = touch_len0;
-    out->touch_len1 = touch_len1;
-    out->extra_path_len = extra;
-    store_cache(1);
-    return 1;
+    // 2. General convex hull / analytic cylinder / Kelley path (outlined 12 KB stack frame).
+    const uint8_t ret = solve_wrap_tangents_general(
+        proxy, e1, e2, n, seg_len, half_L, margin, out);
+    store_cache(ret);
+    return ret;
 }
 
 }  // extern "C"

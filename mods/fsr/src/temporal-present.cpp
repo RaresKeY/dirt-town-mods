@@ -549,8 +549,13 @@ extern "C" GAME_ABI void dt_present_destroy_device(void* sdl_device) {
 #ifdef DT_REPLAY_RIGID
     clear_rigid_device(sdl_device);
 #endif
-    if (dt_motion_state.device == sdl_device)
+    if (dt_motion_state.device == sdl_device) {
+        if (dt_motion_state.pipeline)
+            dt_release_compute_pipeline(sdl_device, dt_motion_state.pipeline);
+        if (dt_motion_state.surface)
+            dt_release_texture(sdl_device, dt_motion_state.surface);
         dt_motion_state = {};
+    }
     if (present.sdl_device != sdl_device) {
         dt_stock_destroy_device(sdl_device);
         return;

@@ -28,6 +28,12 @@ The `main` branch contains source and documentation, including reviewed README i
 2. `dirt-town-native-mod-loader-<version>-b27184849.zip` — lightweight cross-platform / Linux loader (`loader/`, `runtime/version.dll`, `sdk/dt_mod_api.h`, docs, `SHA256SUMS`).
 3. `dirt-town-native-mod-loader-runtime-<version>-b27184849.zip` — minimal manual-install runtime (`version.dll`, docs, `SHA256SUMS`) for Nexus Mods and manual setups.
 4. `dirt-town-<mod>-<version>-b27184849.zip` — one independent archive per standalone plugin or unified plugin+shader mod (`core-optimizations`, `dlss-dlaa`, `fsr`, `ingame-control`, `materials`, `multiplayer-optimizations`, `outlines`, `qh400-helicopter`, `resolution-picker`, `tow-optimization`), each containing `mod.json`, `<plugin>.dll` (and/or `.dxilpatch` deltas + optional `materials.dtmat`), any declared runtime `assets/`, `build.py`/`install.py`, `sdk/dt_mod_api.h`, `src/`, docs, and `SHA256SUMS`.
+5. `dirt-town-all-mods-bundle-<version>-b27184849[-windows-x64].zip` — optional all-in-one loader + all discovered mods pre-staged under `mods/<id>/` (built with `scripts/build_release.py --bundle`).
+
+### Next Release Gate (TODO)
+
+- [x] **`.dtmat` v2 BC7 GPU block compression** (tracked in [Materials & Shaders](materials.md)): raw atlas reduced from `213.33 MiB` to `53.33 MiB` (`4.00×`), full `dirt-town-materials` ZIP reduced from `128.83 MiB` to `43.61 MiB` (`-85.23 MiB`, `41.88 MiB` atlas at deflate-6 / `40.91 MiB` at deflate-9).
+- [ ] **All-mods bundle size & deduplication gate**: Integrate `loader/core.py` `.dtmat` v2 validation and verify `dirt-town-all-mods-bundle-*-windows-x64.zip` contains zero duplicate large assets across `mods/<id>/` and stays under **80 MiB** (projected `80.59 MiB` at deflate-6 / `79.62 MiB` at deflate-9 before audio compression, down from `165.82 MiB` in `0.5.0-rc2` and `275.7 MiB` in `v0.4.2`).
 
 ## Verification
 

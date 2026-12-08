@@ -261,6 +261,8 @@ bool g_mod_settings_open = false;
 bool g_mod_settings_esc_down = false;
 
 ServiceRegistry g_services{};
+PostInitRegistry g_post_init{};
+ChainloadList g_chainloads{};
 
 void (*g_ms_render_chain[4])() = {};
 void (*g_ms_title_same_line_chain)(float, float) = nullptr;
@@ -474,6 +476,8 @@ bool compute_rel32(uintptr_t site_end, uintptr_t target, int32_t& out_rel) {
 }
 
 uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* replacement, size_t len) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     if (!expected || !replacement || !rva_range_valid(rva, len, g_exe_image_size) || len > 32u)
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(rva, static_cast<uint32_t>(len),
@@ -502,6 +506,8 @@ uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* r
 }
 
 uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* replacement, void** out_orig) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     if (!replacement || !rva_range_valid(call_rva, 5u, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(call_rva, 5u,
@@ -575,6 +581,8 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
 }
 
 uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replacement, void** out_orig) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     if (!replacement || !rva_range_valid(thunk_rva, 7u, g_exe_image_size)
         || !rva_range_valid(slot_rva, 8u, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
@@ -651,6 +659,8 @@ uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replace
 }
 
 uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, void* replacement, void** out_continue) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     if (!expected || !replacement || len < 5 || len > 32 || !rva_range_valid(site_rva, len, g_exe_image_size))
         return DT_MOD_ERR_INVALID_ARG;
     if (has_hook_overlap(site_rva, static_cast<uint32_t>(len),
@@ -698,6 +708,8 @@ extern "C" void* dt_host_stock_graphics_tail = nullptr;
 void rollback_plugin_transaction() {
     if (!g_tx.active)
         return;
+    if (g_tx.overflowed)
+        host_log(DT_LOG_WARN, "host", "Transaction write/chain buffer overflowed during rollback");
     // Restore bytes in reverse write order so stacked writes unwind cleanly.
     for (size_t i = g_tx.write_count; i > 0; --i) {
         const auto& w = g_tx.writes[i - 1];
@@ -717,6 +729,7 @@ void rollback_plugin_transaction() {
     g_graphics_row_count = g_tx.saved_graphics_row_count;
     g_mod_settings_count = g_tx.saved_mod_settings_count;
     g_services.rollback_to(g_tx.saved_service_count);
+    g_post_init.rollback_to(g_tx.saved_post_init_count);
     g_trampoline_used = g_tx.saved_trampoline_used;
     g_graphics_tail_hooked = g_tx.saved_graphics_tail_hooked;
     g_mod_settings_hooked = g_tx.saved_mod_settings_hooked;
@@ -842,6 +855,8 @@ bool scan_graphics_tail_hook(uint32_t& out_call_rva, uint32_t& out_target_rva,
 }
 
 uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     if (!cb)
         return DT_MOD_ERR_INVALID_ARG;
     if (g_graphics_row_count >= kMaxGraphicsRows)
@@ -973,6 +988,8 @@ void mod_settings_render_hook() {
 }
 
 uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSectionFn cb, void* user_data) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     if (!cb)
         return DT_MOD_ERR_INVALID_ARG;
     if (g_mod_settings_count >= kMaxModSettingsSections)
@@ -1044,11 +1061,19 @@ uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSecti
 }
 
 uint32_t api_register_service(const char* name, uint32_t version, const void* service_ptr) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
     return g_services.register_service(name, version, service_ptr);
 }
 
 const void* api_query_service(const char* name, uint32_t min_version, uint32_t* out_version) {
     return g_services.query_service(name, min_version, out_version);
+}
+
+uint32_t api_register_post_init(DtPostInitFn callback, void* user_data) {
+    if (!g_tx.active)
+        return DT_MOD_ERR_INVALID_ARG;
+    return g_post_init.register_callback(callback, user_data);
 }
 
 bool read_file_text_w(const char16_t* path, char* out, size_t cap, size_t& out_len) {
@@ -1159,6 +1184,8 @@ uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
     CloseHandle(file);
     if (!ok || !MoveFileExW(temp, path, 0x9u)) // Replace existing, write through.
         return DT_MOD_ERR_PROTECT_FAILED;
+    for (size_t i = 0; i < count; ++i)
+        g_plugins[i].enabled = (enabled[i] != 0u);
     return DT_MOD_OK;
 }
 
@@ -1270,7 +1297,9 @@ void dt_host_bootstrap() {
         dt_resolve_version_export(i);
 
     // 3. Resolve game directory and open dt_mod_loader.log.
-    char16_t exe_path_w[kMaxPath];
+    // Keep all large path/manifest scratch buffers in static .bss so dt_host_bootstrap
+    // stays well below the 4 KiB Win64 stack guard page (-mno-stack-arg-probe).
+    static char16_t exe_path_w[kMaxPath];
     const DWORD exe_len = GetModuleFileNameW(nullptr, exe_path_w, kMaxPath - 1);
     if (!exe_len || exe_len >= kMaxPath - 1)
         return;
@@ -1285,10 +1314,10 @@ void dt_host_bootstrap() {
     g_game_dir_w[sep] = 0;
     wide_to_utf8(g_game_dir_w, g_game_dir, sizeof(g_game_dir));
 
-    char log_path_u8[kMaxPath];
+    static char log_path_u8[kMaxPath];
     cstr_copy(log_path_u8, sizeof(log_path_u8), g_game_dir);
     cstr_append(log_path_u8, sizeof(log_path_u8), "\\dt_mod_loader.log");
-    char16_t log_path_w[kMaxPath];
+    static char16_t log_path_w[kMaxPath];
     utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
     g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
 
@@ -1320,16 +1349,19 @@ void dt_host_bootstrap() {
     }
 
     // 5. Discover mods/<id>/mod.json packages (parsing plugin.priority, requires, conflicts cleanly).
-    char pat_u8[kMaxPath];
+    static char pat_u8[kMaxPath];
     cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
     cstr_append(pat_u8, sizeof(pat_u8), "\\mods\\*");
-    char16_t pat_w[kMaxPath];
+    static char16_t pat_w[kMaxPath];
     utf8_to_wide(pat_u8, pat_w, kMaxPath);
 
-    Win32FindDataW fd{};
+    static Win32FindDataW fd{};
     HANDLE find = FindFirstFileExW(pat_w, 1u, &fd, 0u, nullptr, 0u);
     if (find != invalid_handle() && find) {
         static char json_buf[kMaxJsonBytes];
+        static char mpath_u8[kMaxPath];
+        static char16_t mpath_w[kMaxPath];
+        static DiscoveredPlugin parsed{};
         do {
             if ((fd.attributes & kFileAttrDir) == 0 || g_plugin_count >= kMaxMods)
                 continue;
@@ -1338,12 +1370,10 @@ void dt_host_bootstrap() {
             if (!is_safe_segment(dir_id))
                 continue;
 
-            char mpath_u8[kMaxPath];
             cstr_copy(mpath_u8, sizeof(mpath_u8), g_game_dir);
             cstr_append(mpath_u8, sizeof(mpath_u8), "\\mods\\");
             cstr_append(mpath_u8, sizeof(mpath_u8), dir_id);
             cstr_append(mpath_u8, sizeof(mpath_u8), "\\mod.json");
-            char16_t mpath_w[kMaxPath];
             utf8_to_wide(mpath_u8, mpath_w, kMaxPath);
 
             size_t jlen = 0;
@@ -1357,7 +1387,6 @@ void dt_host_bootstrap() {
                 continue;
             }
 
-            DiscoveredPlugin parsed{};
             if (!parse_plugin_manifest(json_buf, dir_id, parsed))
                 continue;
             g_plugins[g_plugin_count++] = parsed;
@@ -1365,9 +1394,10 @@ void dt_host_bootstrap() {
         FindClose(find);
     }
 
-    // 6. Apply dt_mods.toml enabled/priority overrides + in-game overlay choices if present.
+    // 6. Apply dt_mods.toml enabled/priority/chainload overrides + in-game overlay choices if present.
+    g_chainloads.count = 0;
     if (read_base_config(g_base_config_hash)) {
-        parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count);
+        parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count, &g_chainloads);
         apply_ingame_choices();
     } else {
         host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults");
@@ -1477,12 +1507,13 @@ void dt_host_bootstrap() {
         api.register_mod_settings_section = api_register_mod_settings_section;
         api.register_service = api_register_service;
         api.query_service = api_query_service;
+        api.register_post_init = api_register_post_init;
 
-        char dll_u8[kMaxPath];
+        static char dll_u8[kMaxPath];
         cstr_copy(dll_u8, sizeof(dll_u8), mod_dir);
         cstr_append(dll_u8, sizeof(dll_u8), "\\");
         cstr_append(dll_u8, sizeof(dll_u8), p.dll_rel);
-        char16_t dll_w[kMaxPath];
+        static char16_t dll_w[kMaxPath];
         utf8_to_wide(dll_u8, dll_w, kMaxPath);
 
         HMODULE mod = LoadLibraryExW(dll_w, nullptr, kLoadWithAlteredSearchPath);
@@ -1507,7 +1538,7 @@ void dt_host_bootstrap() {
         g_tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
                    g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
                    dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
-                   g_services.count);
+                   g_services.count, g_post_init.count);
         const uint32_t rc = init_fn(&api);
         if (rc == DT_MOD_OK) {
             g_tx.commit();
@@ -1536,7 +1567,40 @@ void dt_host_bootstrap() {
     VirtualProtect(g_trampoline_slab, kTrampolineCapacity, kPageExecuteRead, &old_prot);
     FlushInstructionCache(GetCurrentProcess(), g_trampoline_slab, g_trampoline_used);
 
-    char done_msg[192];
+    // Fire post-init callbacks after all active plugins have registered services
+    // and trampoline memory is locked RX.
+    for (size_t i = 0; i < g_post_init.count; ++i) {
+        if (g_post_init.records[i].fn)
+            g_post_init.records[i].fn(g_post_init.records[i].user_data);
+    }
+
+    // 9. Chainload any configured sibling proxy/native DLLs outside loader lock.
+    //    Because dirttown.exe's original PE entry point was restored in step 1 and
+    //    dt_host_ep_trampoline ends by jumping to dt_ep_address, even EP-hooking
+    //    third-party loaders execute cleanly after we return.
+    uint32_t chain_ok = 0;
+    for (size_t i = 0; i < g_chainloads.count; ++i) {
+        static char chain_u8[kMaxPath];
+        static char16_t chain_w[kMaxPath];
+        cstr_copy(chain_u8, sizeof(chain_u8), g_game_dir);
+        cstr_append(chain_u8, sizeof(chain_u8), "\\");
+        cstr_append(chain_u8, sizeof(chain_u8), g_chainloads.names[i]);
+        utf8_to_wide(chain_u8, chain_w, kMaxPath);
+        HMODULE ch = LoadLibraryExW(chain_w, nullptr, kLoadWithAlteredSearchPath);
+        char cmsg[240];
+        if (ch) {
+            ++chain_ok;
+            cstr_copy(cmsg, sizeof(cmsg), "Chainloaded sibling DLL: ");
+            cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
+            host_log(DT_LOG_INFO, "host", cmsg);
+        } else {
+            cstr_copy(cmsg, sizeof(cmsg), "Failed to chainload sibling DLL: ");
+            cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
+            host_log(DT_LOG_WARN, "host", cmsg);
+        }
+    }
+
+    char done_msg[224];
     cstr_copy(done_msg, sizeof(done_msg), "Host bootstrap complete: ");
     cstr_append_u32(done_msg, sizeof(done_msg), loaded_ok);
     cstr_append(done_msg, sizeof(done_msg), " plugin(s) active (call=");
@@ -1551,6 +1615,12 @@ void dt_host_bootstrap() {
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_mod_settings_count));
     cstr_append(done_msg, sizeof(done_msg), " svc=");
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_services.count));
+    if (g_chainloads.count > 0) {
+        cstr_append(done_msg, sizeof(done_msg), " chain=");
+        cstr_append_u32(done_msg, sizeof(done_msg), chain_ok);
+        cstr_append(done_msg, sizeof(done_msg), "/");
+        cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_chainloads.count));
+    }
     cstr_append(done_msg, sizeof(done_msg), ").");
     host_log(DT_LOG_INFO, "host", done_msg);
 }

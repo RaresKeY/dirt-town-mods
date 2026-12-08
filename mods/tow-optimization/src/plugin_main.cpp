@@ -17,15 +17,26 @@ int _fltused = 0;
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, s + i, sizeof(w));
+        __builtin_memcpy(d + i, &w, sizeof(w));
+    }
+    for (; i < n; ++i)
         d[i] = s[i];
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i)
-        d[i] = static_cast<uint8_t>(ch);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        __builtin_memcpy(d + i, &w, sizeof(w));
+    for (; i < n; ++i)
+        d[i] = b;
     return dst;
 }
 
@@ -50,7 +61,7 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     return 1;
 }
 
-/* Zero-initialized 1,183,936-byte .bss runtime state (0 raw bytes on disk). */
+/* Zero-initialized 1,184,320-byte .bss runtime state (0 raw bytes on disk). */
 alignas(64) dt_chain::ChainRuntimeState dt_chain_state;
 
 /* Resolved game function pointers consumed by chain_hooks.S. */
@@ -61,9 +72,12 @@ void* dt_ptr_dt_stock_build_base = nullptr;
 void* dt_ptr_dt_stock_closest_point = nullptr;
 void* dt_ptr_dt_stock_build_and_solve = nullptr;
 void* dt_ptr_dt_stock_solve_velocity_constraint = nullptr;
+void* dt_ptr_dt_stock_collide_shape_vs_hf = nullptr;
+void* dt_ptr_dt_stock_has_active_hf_edge = nullptr;
 void* dt_ptr_stock_node_sort_continue = nullptr;
 
-/* Hook targets exported by structured_solver.cpp, wrap_solver.cpp, contact_and_pipeline.cpp, chain_hooks.S. */
+/* Hook targets exported by structured_solver.cpp, wrap_solver.cpp, contact_and_pipeline.cpp,
+ * heightfield_narrowphase.cpp, and chain_hooks.S. */
 void dt_chain_build_base();
 void dt_chain_factor_active();
 void dt_chain_solve_active_linear();
@@ -74,8 +88,11 @@ void dt_chain_solve_wrap_tangents();
 void dt_chain_eval_wrap_plane_height();
 void dt_chain_pick_initial_wrap_dir();
 void dt_chain_closest_point_to_contact();
+void dt_chain_closest_point_contact0_hook();
 void dt_chain_build_and_solve_gate();
 void dt_chain_solve_velocity_constraint();
+void dt_chain_collide_shape_vs_hf();
+void dt_chain_has_active_hf_edge();
 void dt_chain_node_sort_hook();
 
 } // extern "C"
@@ -199,6 +216,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_stock_closest_point = api->resolve_rva(tbl->closest_point);
     dt_ptr_dt_stock_build_and_solve = api->resolve_rva(0x130DFB0u + d);
     dt_ptr_dt_stock_solve_velocity_constraint = api->resolve_rva(0x1312330u + d);
+    dt_ptr_dt_stock_collide_shape_vs_hf = api->resolve_rva(0x1327B70u + d);
+    dt_ptr_dt_stock_has_active_hf_edge = api->resolve_rva(0x132A8E0u + d);
     dt_ptr_stock_node_sort_continue = api->resolve_rva(0x13187F1u + d);
 
 #define CHECK_OK(expr, label) do { \
@@ -228,7 +247,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         CHECK_OK(api->patch_bytes(tbl->scratch_2, tbl->e2_exp, e2_new, sizeof(e2_new)), "scratch_2");
     }
 
-    // 2. All 22 call/tail-jump solver, wrap geometry, contact & multi-chain pipeline hooks.
+    // 2. All 25 call/tail-jump solver, wrap geometry, HeightField narrowphase, contact & multi-chain pipeline hooks.
     CHECK_OK(api->hook_call(0x1311A2Au + d, 0x132C320u + d, reinterpret_cast<void*>(&dt_chain_build_base), &dt_ptr_dt_stock_build_base), "build_base");
     CHECK_OK(api->hook_call(0x1331E79u + d, 0x132F740u + d, reinterpret_cast<void*>(&dt_chain_factor_active), nullptr), "factor_active");
     CHECK_OK(api->hook_call(0x133500Bu + d, 0x1331DA0u + d, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_0");
@@ -246,11 +265,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(0x131AE31u + d, 0x1339550u + d, reinterpret_cast<void*>(&dt_chain_eval_wrap_plane_height), nullptr), "wrap_height");
     CHECK_OK(api->hook_call(0x1310ABEu + d, 0x1338F00u + d, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_0");
     CHECK_OK(api->hook_call(0x131AD60u + d, 0x1338F00u + d, reinterpret_cast<void*>(&dt_chain_pick_initial_wrap_dir), nullptr), "wrap_dir_1");
-    CHECK_OK(api->hook_call(0x1310754u + d, tbl->closest_point, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), &dt_ptr_dt_stock_closest_point), "contact_0");
+    CHECK_OK(api->hook_call(0x1310754u + d, tbl->closest_point, reinterpret_cast<void*>(&dt_chain_closest_point_contact0_hook), &dt_ptr_dt_stock_closest_point), "contact_0");
     CHECK_OK(api->hook_call(0x1311B5Du + d, tbl->closest_point, reinterpret_cast<void*>(&dt_chain_closest_point_to_contact), nullptr), "contact_1");
     CHECK_OK(api->hook_call(0x1312735u + d, 0x130DFB0u + d, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), &dt_ptr_dt_stock_build_and_solve), "gate_0");
     CHECK_OK(api->hook_call(0x1326323u + d, 0x130DFB0u + d, reinterpret_cast<void*>(&dt_chain_build_and_solve_gate), nullptr), "gate_1");
     CHECK_OK(api->hook_call(tbl->solve_vel_site, 0x1312330u + d, reinterpret_cast<void*>(&dt_chain_solve_velocity_constraint), &dt_ptr_dt_stock_solve_velocity_constraint), "solve_vel_constraint");
+    CHECK_OK(api->hook_call(0x13177AAu + d, 0x1327B70u + d, reinterpret_cast<void*>(&dt_chain_collide_shape_vs_hf), &dt_ptr_dt_stock_collide_shape_vs_hf), "hf_collide_node");
+    CHECK_OK(api->hook_call(0x131A418u + d, 0x1327B70u + d, reinterpret_cast<void*>(&dt_chain_collide_shape_vs_hf), nullptr), "hf_collide_seg");
+    CHECK_OK(api->hook_call(0x131A3C7u + d, 0x132A8E0u + d, reinterpret_cast<void*>(&dt_chain_has_active_hf_edge), &dt_ptr_dt_stock_has_active_hf_edge), "hf_has_active_edge");
 
     // 3. Inline zero-alloc NodeContact stable sort hook.
     {

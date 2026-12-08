@@ -411,7 +411,9 @@ int32_t DT_WIN_ABI hook_mz_compress2_pooled(
     );
     if (status != kMzOk) {
         g_deflate_pool.release(slot);
-        return status;
+        return g_stock_mz_compress2
+            ? g_stock_mz_compress2(dst, dst_len, src, src_len, level)
+            : status;
     }
 
     status = g_mz_deflate(&stream, kMzFinish);
@@ -908,6 +910,15 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
 
 } // namespace
 
+void reset_mp_terrain_session_caches() {
+    g_pkt07_cohort_cache.reset();
+    g_whole_block_dedup.reset();
+}
+
+void reset_mp_terrain_peer_dedup_cache() {
+    g_whole_block_dedup.reset();
+}
+
 uint32_t init_mp_terrain_opt(const DtHostApi* api) {
     if (!api || !api->patch_bytes || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
@@ -932,8 +943,7 @@ uint32_t init_mp_terrain_opt(const DtHostApi* api) {
 
     // Initialize persistent zero-alloc pools & caches.
     g_deflate_pool.init(g_deflate_pool_storage, kDeflatePoolSlotBytes);
-    g_pkt07_cohort_cache.reset();
-    g_whole_block_dedup.reset();
+    reset_mp_terrain_session_caches();
     g_pkt0c_raw_scratch = {nullptr, nullptr, nullptr};
 
     // 1. Raise peer dirty-block eviction cap (peer + 0x328: 32 -> 256) at all 3 verified init sites.

@@ -52,5 +52,7 @@ extern DT_HIDDEN CameraHistory dt_view_history;
 extern DT_HIDDEN MotionState dt_motion_state;
 GAME_ABI void* dt_create_texture(void*, const TextureInfo*);
 GAME_ABI void dt_release_texture(void*, void*);
+GAME_ABI void dt_release_compute_pipeline(void*, void*);
+GAME_ABI void dt_release_graphics_pipeline(void*, void*);
 GAME_ABI bool dt_wait_gpu(void*);
 }

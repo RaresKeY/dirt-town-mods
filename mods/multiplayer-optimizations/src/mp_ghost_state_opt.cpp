@@ -99,8 +99,9 @@ constexpr MpGhostProfile kMpGhost27140130 = {
     {0xFFu, 0x15u, 0x6Du, 0x51u, 0xBAu, 0x01u},
 };
 
-// ESteamNetworkingConfigValue::k_ESteamNetworkingConfig_SendBufferSize
-constexpr int32_t kSteamCfgSendBufferSize = 9;
+// ESteamNetworkingConfigValue::k_ESteamNetworkingConfig_SendRateMin / SendRateMax
+constexpr int32_t kSteamCfgSendRateMin = 10;
+constexpr int32_t kSteamCfgSendRateMax = 11;
 
 // Stock std::vector<uint8_t> layout (MinGW libstdc++).
 struct StdVecU8 {
@@ -201,6 +202,20 @@ inline bool ensure_vec_append_capacity(StdVecU8* out, size_t add_bytes, size_t m
     return true;
 }
 
+// Devirtualized SteamConnection::pendingBytes(ch) reading the exact verified queue sums
+// at conn + 0x138 + ch*8 and conn + 0x150 + ch*8 (identical on builds 27140130 & 27184849).
+inline int64_t read_pending_bytes(void* conn, void* const* vtable, uint8_t ch) {
+    if (g_steam_pending_bytes_fn != nullptr && vtable[0x48u / 8u] == g_steam_pending_bytes_fn) {
+        const auto* raw = static_cast<const uint8_t*>(conn);
+        const size_t off = static_cast<size_t>(ch) * 8u;
+        const int64_t a = *reinterpret_cast<const int64_t*>(raw + 0x138u + off);
+        const int64_t b = *reinterpret_cast<const int64_t*>(raw + 0x150u + off);
+        return a + b;
+    }
+    auto pending_fn = reinterpret_cast<ConnPendingBytesFn>(vtable[0x48u / 8u]);
+    return pending_fn ? pending_fn(conn, ch) : 0;
+}
+
 // Refresh per-slot outbound queue cache from Steam handle binding or vtable fallback.
 inline void sync_peer_queue_cache(uint32_t peer_slot, void* conn, void* const* vtable) {
     if (peer_slot >= dt_mp_opt::kMaxPlayers || !conn || !vtable)
@@ -210,16 +225,13 @@ inline void sync_peer_queue_cache(uint32_t peer_slot, void* conn, void* const* v
         g_conn_info_limiter.bind_handle_to_slot(h_conn, peer_slot, &dt_mp_opt::g_mp_state);
         return;
     }
-    auto pending_fn = reinterpret_cast<ConnPendingBytesFn>(vtable[0x48u / 8u]);
-    if (pending_fn) {
-        const int64_t p0 = pending_fn(conn, 0u);
-        const int64_t p1 = pending_fn(conn, 1u);
-        const int64_t p2 = pending_fn(conn, 2u);
-        const uint32_t rel = static_cast<uint32_t>((p0 > 0 ? p0 : 0) + (p1 > 0 ? p1 : 0));
-        const uint32_t total = rel + static_cast<uint32_t>(p2 > 0 ? p2 : 0);
-        dt_mp_opt::g_mp_state.peer_reliable_queued_bytes[peer_slot] = rel;
-        dt_mp_opt::g_mp_state.peer_queued_bytes[peer_slot] = total;
-    }
+    const int64_t p0 = read_pending_bytes(conn, vtable, 0u);
+    const int64_t p1 = read_pending_bytes(conn, vtable, 1u);
+    const int64_t p2 = read_pending_bytes(conn, vtable, 2u);
+    const uint32_t rel = static_cast<uint32_t>((p0 > 0 ? p0 : 0) + (p1 > 0 ? p1 : 0));
+    const uint32_t total = rel + static_cast<uint32_t>(p2 > 0 ? p2 : 0);
+    dt_mp_opt::g_mp_state.peer_reliable_queued_bytes[peer_slot] = rel;
+    dt_mp_opt::g_mp_state.peer_queued_bytes[peer_slot] = total;
 }
 
 inline uint32_t count_active_peers(const uint8_t* net) {
@@ -361,8 +373,26 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
         } else {
             StdVecU8 stack_vec{buf, buf + pos, buf + sizeof(buf)};
             StdVecU8* vec_ptr = &stack_vec;
-            for (uint32_t b = 0; b < body_count; ++b)
+            for (uint32_t b = 0; b < body_count; ++b) {
+                if (stack_vec.begin != buf || static_cast<size_t>(stack_vec.cap - stack_vec.end) < 0x60u) {
+                    if (stack_vec.begin != buf && stack_vec.begin != nullptr && g_game_delete != nullptr) {
+                        g_game_delete(stack_vec.begin, static_cast<size_t>(stack_vec.cap - stack_vec.begin));
+                    }
+                    if (g_stock_serialize_mach05)
+                        g_stock_serialize_mach05(msg, out, full_precision);
+                    return;
+                }
                 g_compress_rigid_body(&vec_ptr, msg + 0x10u + static_cast<size_t>(b) * 0x40u);
+            }
+            if (stack_vec.begin != buf || stack_vec.end < buf ||
+                static_cast<size_t>(stack_vec.end - buf) > sizeof(buf) - 320u) {
+                if (stack_vec.begin != buf && stack_vec.begin != nullptr && g_game_delete != nullptr) {
+                    g_game_delete(stack_vec.begin, static_cast<size_t>(stack_vec.cap - stack_vec.begin));
+                }
+                if (g_stock_serialize_mach05)
+                    g_stock_serialize_mach05(msg, out, full_precision);
+                return;
+            }
             pos = static_cast<size_t>(stack_vec.end - buf);
         }
     }
@@ -377,26 +407,37 @@ void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_
     out->end += pos;
 }
 
-// --- Steam send-rate & SendBufferSize scaling ---
+// --- TFRC-preserving Steam send-rate scaling (asymmetric SendRateMin / SendRateMax) ---
 
 void DT_WIN_ABI hook_set_steam_send_rate(int32_t requested_kbs) {
     uint32_t target_peers = dt_mp_opt::kDefaultTargetPeers;
     if (dt_mp_opt::g_mp_state.active_peer_count > target_peers)
         target_peers = dt_mp_opt::g_mp_state.active_peer_count;
 
-    const int32_t scaled_kbs = dt_mp_opt::compute_scaled_send_rate_kbs(requested_kbs, target_peers);
-    dt_mp_opt::g_mp_state.effective_send_rate_kbs = static_cast<uint32_t>(scaled_kbs);
-    g_stock_set_send_rate(scaled_kbs);
+    const dt_mp_opt::SteamSendRateBounds bounds =
+        dt_mp_opt::compute_steam_send_rate_bounds(requested_kbs, target_peers);
+    dt_mp_opt::g_mp_state.effective_send_rate_kbs = static_cast<uint32_t>(bounds.max_kbs);
 
-    if (g_is_steam_ready && g_is_steam_ready() != 0u && g_iat_steam_utils && g_iat_set_global_cfg_int32) {
+    if (!g_is_steam_ready || g_is_steam_ready() == 0u)
+        return;
+
+    if (g_iat_steam_utils && g_iat_set_global_cfg_int32) {
         auto get_utils = reinterpret_cast<SteamNetUtilsFn>(*g_iat_steam_utils);
         auto set_cfg = reinterpret_cast<SetGlobalCfgInt32Fn>(*g_iat_set_global_cfg_int32);
         if (get_utils && set_cfg) {
             void* utils = get_utils();
-            if (utils)
-                set_cfg(utils, kSteamCfgSendBufferSize, dt_mp_opt::kTargetSendBufferBytes);
+            if (utils) {
+                // Keep SendRateMin low (256..512 KiB/s) so Valve's TFRC congestion control
+                // adapts on consumer uplinks & SDR relays while SendRateMax scales up to 16 MiB/s.
+                set_cfg(utils, kSteamCfgSendRateMin, bounds.min_kbs * 1024);
+                set_cfg(utils, kSteamCfgSendRateMax, bounds.max_kbs * 1024);
+                return;
+            }
         }
     }
+
+    if (g_stock_set_send_rate)
+        g_stock_set_send_rate(bounds.max_kbs);
 }
 
 // --- Adaptive ghost backoff & ghost packet budget ---
@@ -460,14 +501,16 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
 
     auto* const* peer_beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
     auto* const* peer_end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
-    if (peer_beg == peer_end)
+    if (peer_beg == peer_end) {
+        dt_mp_opt::g_mp_state.active_peer_count = 0u;
         return;
+    }
 
     const bool is_host = (net[no.is_host] != 0u);
 
-    // Emit 0xF2 extended bed deposit_seq[8..15] on channel 0 reliable ordered immediately BEFORE pkt 0x08.
-    if (exclude_peer == nullptr && is_host && pkt_type == 0x08u)
-        dt_mp_opt::emit_ext_bed_seq_f2(net);
+    // Emit 0xF2 extended bed deposit_seq[8..15] on channel 0 reliable ordered immediately BEFORE host pkt 0x08 sends.
+    if (is_host && pkt_type == 0x08u)
+        dt_mp_opt::emit_ext_bed_seq_f2(net, exclude_peer);
 
     const double sim_hz = g_sim_hz ? static_cast<double>(*g_sim_hz) : 60.0;
     const dt_mp_opt::PacketMeta meta =
@@ -559,8 +602,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
                 if (lane != 0u)
                     continue;
                 if (meta.is_ghost_batch) {
-                    auto pending_fn = reinterpret_cast<ConnPendingBytesFn>(vtable[0x48u / 8u]);
-                    const int64_t pending = pending_fn(conn, 1u);
+                    const int64_t pending = read_pending_bytes(conn, vtable, 1u);
                     const int32_t lag_score = *reinterpret_cast<const int32_t*>(peer + 0xA8u);
                     if (pending > 0x7FFF || lag_score > 99)
                         continue;
@@ -579,8 +621,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
                         continue;
                 }
             } else {
-                auto pending_fn = reinterpret_cast<ConnPendingBytesFn>(vtable[0x48u / 8u]);
-                const int64_t pending = pending_fn(conn, 1u);
+                const int64_t pending = read_pending_bytes(conn, vtable, 1u);
                 const int32_t lag_score = *reinterpret_cast<const int32_t*>(peer + 0xA8u);
                 if (pending > 0x7FFF || lag_score > 99)
                     continue;
@@ -588,8 +629,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
         }
 
         if (lane == 0u && meta.queue_drop_eligible) {
-            auto pending_fn = reinterpret_cast<ConnPendingBytesFn>(vtable[0x48u / 8u]);
-            const int64_t pending = pending_fn(conn, 0u);
+            const int64_t pending = read_pending_bytes(conn, vtable, 0u);
             if (pending > 0x3FFFF)
                 continue;
         }
@@ -650,11 +690,13 @@ uint8_t DT_WIN_ABI dt_gso_conn_info_gate_cpp(
     return real_fn ? real_fn(iface, h_conn, info_out) : 0u;
 }
 
-// Replaces 6-byte IAT call at 0xB88A3D (rsp is 16-byte aligned with caller shadow space; 0xA0(%rsp) = rt_status).
+// Replaces 6-byte IAT call at 0xB88A3D (allocates private 32-byte Win64 shadow space; 0xA0(%rsp) = rt_status).
 __attribute__((naked)) void dt_gso_conn_info_gate_asm() {
     __asm__ __volatile__(
         "leaq 0xa0(%%rsp), %%r9\n\t"
+        "subq $0x20, %%rsp\n\t"
         "call dt_gso_conn_info_gate_cpp\n\t"
+        "addq $0x20, %%rsp\n\t"
         "jmp *dt_gso_conn_info_continue(%%rip)\n\t"
         ::: "memory"
     );
@@ -696,6 +738,11 @@ namespace dt_mp_opt {
             return _rc;                                                               \
         }                                                                             \
     } while (0)
+
+void reset_mp_ghost_session_caches() {
+    g_conn_info_limiter.reset();
+    dt_gso_ghost_pkt_cap = 32u;
+}
 
 uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)

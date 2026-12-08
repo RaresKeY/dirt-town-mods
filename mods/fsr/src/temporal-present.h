@@ -166,7 +166,7 @@ void trace_record_wait_swapchain(int64_t elapsed_qpc, bool ready);
 void trace_set_swapchain_config(uint32_t mode, uint32_t in_flight);
 #endif
 
-inline float jitter_sign_env(const char* name) {
+inline float parse_jitter_sign_env(const char* name) {
     char env[16]{};
     const uint32_t length = dt_get_env(name, env, sizeof(env));
     if (length > 0 && length < sizeof(env)) {
@@ -176,4 +176,17 @@ inline float jitter_sign_env(const char* name) {
             return 1.0f;
     }
     return 1.0f;
+}
+
+inline void cached_jitter_signs(float& sx, float& sy) {
+    static uint8_t initialized = 0;
+    static float cached_x = 1.0f;
+    static float cached_y = 1.0f;
+    if (!initialized) {
+        cached_x = parse_jitter_sign_env("DT_JITTER_SIGN_X");
+        cached_y = parse_jitter_sign_env("DT_JITTER_SIGN_Y");
+        initialized = 1;
+    }
+    sx = cached_x;
+    sy = cached_y;
 }

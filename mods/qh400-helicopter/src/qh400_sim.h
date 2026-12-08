@@ -17,29 +17,14 @@
 //   L = Searchlights & Warning Lights | O = Crew Doors | P = Wipers | B = Rotor Brake
 //   Tab = Switch Control Layout | H = Controls Card | Backspace / F8 = Summon/Recover
 
+#include "qh400_bindings.h"
 #include "qh400_math.h"
 #include "qh400_mesh_format.h"
 
 namespace qh {
 
-enum class ControlLayout : uint32_t {
-    DualHand = 0,      // Dirt Town Excavator / Mode-2 dual-hand + LMB mouse-cyclic
-    FarmSimMouse = 1,  // Dirt Town Farm-Sim direct mouse-cyclic + RMB orbit
-    ClassicWasd = 2,   // Classic WASD cyclic + Shift/Ctrl collective + Q/E pedals
-    Count = 3,
-};
-
-inline const char* layout_name(ControlLayout l) {
-    switch (l) {
-        case ControlLayout::DualHand: return "Dirt Town Dual-Hand";
-        case ControlLayout::FarmSimMouse: return "Farm-Sim Mouse";
-        case ControlLayout::ClassicWasd: return "Classic WASD";
-        default: return "Dirt Town Dual-Hand";
-    }
-}
-
 struct ControlSnapshot {
-    // Raw keyboard state flags
+    // Raw keyboard state flags (used by standalone unit tests; runtime populates logical axes via HeliBindings)
     bool k_w{}, k_s{}, k_a{}, k_d{};
     bool k_up{}, k_down{}, k_left{}, k_right{};
     bool k_q{}, k_e{};
@@ -54,6 +39,18 @@ struct ControlSnapshot {
     float pad_lt{}, pad_rt{};
     float pad_dpad_x{}, pad_dpad_y{};
     bool pad_lb{}, pad_rb{};
+
+    // Logical rebound flight channels (when use_logical_axes == true)
+    bool use_logical_axes = false;
+    MouseCyclicMode mouse_cyclic = MouseCyclicMode::HoldLmb;
+    bool invert_mouse_y = false;
+    float act_collective = 0.0f; // [-1..1] +up/-down
+    float act_yaw = 0.0f;        // [-1..1] +right/-left
+    float act_pitch = 0.0f;      // [-1..1] +back(flare)/-fwd(nose down)
+    float act_roll = 0.0f;       // [-1..1] +right/-left
+    float pad_orbit_x = 0.0f;    // [-1..1] camera look X
+    float pad_orbit_y = 0.0f;    // [-1..1] camera look Y
+    bool act_hover_hold = false;
 
     // One-shot edge triggers consumed each frame
     bool trig_board{};
@@ -150,6 +147,7 @@ struct HeliState {
     float last_touchdown_speed = 0.0f; // > 0 on touchdown frame for audio one-shot
     bool trig_sound_start = false;
     bool trig_sound_stop = false;
+    uint32_t idle_ground_tick = 0u;
 
     // Chase / Cab camera state (Dirt Town controls.toml feel!)
     float chase_yaw_offset = 0.0f;
@@ -159,6 +157,12 @@ struct HeliState {
     float cab_look_pitch = -0.10f;
     Vec3d cam_pos{0.0, 2.0, 12.0};
     bool cam_initialized = false;
+
+    // External sling-load force/torque (world N / N*m around CG) populated each tick before step()
+    Vec3 ext_force{0.0f, 0.0f, 0.0f};
+    Vec3 ext_torque_world{0.0f, 0.0f, 0.0f};
+    Vec3 sling_pull_local{0.0f, 0.0f, 0.0f};
+    float sling_tension_n = 0.0f;
 
     void place_on_pad(double x, double z, float yaw_rad, GroundQueryFn ground_fn, void* user) {
         GroundSample g = ground_fn ? ground_fn(x, z, 1e9f, user) : GroundSample{0.0f, -1e30f};
@@ -189,9 +193,14 @@ struct HeliState {
     void extract_angles() {
         Vec3 fwd = -basis.c2;
         Vec3 right = basis.c0;
-        pitch_rad = asinf_fast(clampf(fwd.y, -0.999f, 0.999f));
-        bank_rad = -asinf_fast(clampf(right.y, -0.999f, 0.999f));
+        pitch_rad = asinf_fast(clampf(fwd.y, -0.9995f, 0.9995f));
         heading_rad = atan2f_fast(-fwd.x, -fwd.z);
+        Vec3 h_r = cross(fwd, Vec3{0.0f, 1.0f, 0.0f});
+        float hl = length(h_r);
+        Vec3 right0 = (hl > 1e-3f) ? (h_r * (1.0f / hl)) : normalize(Vec3{right.x, 0.0f, right.z});
+        if (length(right0) < 1e-4f) right0 = {1.0f, 0.0f, 0.0f};
+        Vec3 up0 = normalize(cross(right0, fwd));
+        bank_rad = atan2f_fast(-dot(right, up0), dot(right, right0));
     }
 
     Vec3d local_to_world(const Vec3& local_pt) const {
@@ -270,6 +279,24 @@ struct HeliState {
                 else
                     rotor_brake = false;
             }
+            // Allow Backspace recovery anytime while seated (matches Dirt Town's vehicle respawn key,
+            // even when wedged/stuck upright or mildly tilted).
+            if (in.trig_recover) {
+                const float saved_heading = heading_rad;
+                const bool was_occupied = occupied;
+                turbine_running = false;
+                prev_turbine_running = false;
+                turbine_n2 = 0.0f;
+                rotor_nr = 0.0f;
+                rotor_rpm = 0.0f;
+                tail_rpm = 0.0f;
+                torque_pct = 0.0f;
+                low_rpm_warning = false;
+                place_on_pad(pos.x, pos.z, saved_heading, ground_fn, user);
+                occupied = was_occupied;
+                idle_ground_tick = 0u;
+                return;
+            }
         }
 
         // Parse pilot control axes according to the active Dirt Town control layout!
@@ -281,21 +308,40 @@ struct HeliState {
         bool mouse_cyclic_active = false;
 
         if (occupied && !crashed) {
-            if (layout == ControlLayout::DualHand) {
-                // Dirt Town Excavator / Mode-2 Dual-Hand:
-                // Left hand: W/S = Collective Up/Down, A/D = Yaw Slew
-                // Right hand: Arrows = Cyclic (Up=Fwd nose-down, Down=Flare nose-up, Left/Right=Roll)
-                // Mouse: Free orbit by default; hold LMB + Mouse for instant analog Farm-Sim cyclic!
-                cmd_coll_rate = (in.k_w ? 1.0f : 0.0f) - (in.k_s ? 1.0f : 0.0f);
-                cmd_pedal = (in.k_d ? 1.0f : 0.0f) - (in.k_a ? 1.0f : 0.0f);
-                cmd_pitch = (in.k_down ? 1.0f : 0.0f) - (in.k_up ? 1.0f : 0.0f);
-                cmd_roll = (in.k_right ? 1.0f : 0.0f) - (in.k_left ? 1.0f : 0.0f);
-                if (in.k_shift) cmd_coll_rate = 1.0f;
-                if (in.k_ctrl) cmd_coll_rate = -1.0f;
-                if (in.mouse_lmb) {
-                    mouse_cyclic_active = true;
-                    virtual_stick_x = clampf(virtual_stick_x + in.mouse_dx * 0.0042f, -1.0f, 1.0f);
-                    virtual_stick_y = clampf(virtual_stick_y + in.mouse_dy * 0.0042f, -1.0f, 1.0f);
+            if (in.use_logical_axes) {
+                cmd_coll_rate = clampf(in.act_collective, -1.0f, 1.0f);
+                cmd_pedal = clampf(in.act_yaw, -1.0f, 1.0f);
+                cmd_pitch = clampf(in.act_pitch, -1.0f, 1.0f);
+                cmd_roll = clampf(in.act_roll, -1.0f, 1.0f);
+
+                float mdx = in.mouse_dx;
+                float mdy = in.invert_mouse_y ? -in.mouse_dy : in.mouse_dy;
+                if (in.mouse_cyclic == MouseCyclicMode::HoldLmb) {
+                    if (in.mouse_lmb) {
+                        mouse_cyclic_active = true;
+                        virtual_stick_x = clampf(virtual_stick_x + mdx * 0.0042f, -1.0f, 1.0f);
+                        virtual_stick_y = clampf(virtual_stick_y + mdy * 0.0042f, -1.0f, 1.0f);
+                        cmd_roll = clampf(cmd_roll + virtual_stick_x, -1.0f, 1.0f);
+                        cmd_pitch = clampf(cmd_pitch + virtual_stick_y, -1.0f, 1.0f);
+                    } else {
+                        virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 12.0f, dt);
+                        virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 12.0f, dt);
+                        orbit_mouse = true;
+                    }
+                } else if (in.mouse_cyclic == MouseCyclicMode::Always) {
+                    if (in.mouse_rmb) {
+                        orbit_mouse = true;
+                        virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 3.0f, dt);
+                        virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 3.0f, dt);
+                    } else {
+                        mouse_cyclic_active = true;
+                        virtual_stick_x = clampf(virtual_stick_x + mdx * 0.0036f, -1.0f, 1.0f);
+                        virtual_stick_y = clampf(virtual_stick_y + mdy * 0.0036f, -1.0f, 1.0f);
+                        if (sas_enabled && absf(in.mouse_dx) < 0.01f && absf(in.mouse_dy) < 0.01f) {
+                            virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 0.85f, dt);
+                            virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 0.85f, dt);
+                        }
+                    }
                     cmd_roll = clampf(cmd_roll + virtual_stick_x, -1.0f, 1.0f);
                     cmd_pitch = clampf(cmd_pitch + virtual_stick_y, -1.0f, 1.0f);
                 } else {
@@ -303,44 +349,60 @@ struct HeliState {
                     virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 12.0f, dt);
                     orbit_mouse = true;
                 }
-            } else if (layout == ControlLayout::FarmSimMouse) {
-                // Dirt Town "Farm Sim" layout: W/S collective, A/D yaw, Mouse = virtual cyclic stick (RMB orbits camera)
-                cmd_coll_rate = (in.k_w ? 1.0f : 0.0f) - (in.k_s ? 1.0f : 0.0f);
-                cmd_pedal = (in.k_d ? 1.0f : 0.0f) - (in.k_a ? 1.0f : 0.0f);
-                if (in.mouse_rmb) {
-                    orbit_mouse = true;
-                    // Gentle recenter while looking around
-                    virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 3.0f, dt);
-                    virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 3.0f, dt);
-                } else {
-                    mouse_cyclic_active = true;
-                    virtual_stick_x = clampf(virtual_stick_x + in.mouse_dx * 0.0036f, -1.0f, 1.0f);
-                    virtual_stick_y = clampf(virtual_stick_y + in.mouse_dy * 0.0036f, -1.0f, 1.0f);
-                    // Subtle centering spring in SAS mode so straight flight feels calm
-                    if (sas_enabled && absf(in.mouse_dx) < 0.01f && absf(in.mouse_dy) < 0.01f) {
-                        virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 0.85f, dt);
-                        virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 0.85f, dt);
-                    }
-                }
-                cmd_roll = clampf(virtual_stick_x + ((in.k_right ? 1.0f : 0.0f) - (in.k_left ? 1.0f : 0.0f)), -1.0f, 1.0f);
-                cmd_pitch = clampf(virtual_stick_y + ((in.k_down ? 1.0f : 0.0f) - (in.k_up ? 1.0f : 0.0f)), -1.0f, 1.0f);
             } else {
-                // Classic WASD Cyclic + Shift/Ctrl (or Up/Down) Collective + Q/E Pedals
-                cmd_pitch = (in.k_s ? 1.0f : 0.0f) - (in.k_w ? 1.0f : 0.0f);
-                cmd_roll = (in.k_d ? 1.0f : 0.0f) - (in.k_a ? 1.0f : 0.0f);
-                cmd_pedal = (in.k_e ? 1.0f : 0.0f) - (in.k_q ? 1.0f : 0.0f);
-                cmd_coll_rate = ((in.k_shift || in.k_up) ? 1.0f : 0.0f) - ((in.k_ctrl || in.k_down) ? 1.0f : 0.0f);
-                orbit_mouse = true;
-            }
+                if (layout == ControlLayout::DualHand) {
+                    cmd_coll_rate = (in.k_w ? 1.0f : 0.0f) - (in.k_s ? 1.0f : 0.0f);
+                    cmd_pedal = (in.k_d ? 1.0f : 0.0f) - (in.k_a ? 1.0f : 0.0f);
+                    cmd_pitch = (in.k_down ? 1.0f : 0.0f) - (in.k_up ? 1.0f : 0.0f);
+                    cmd_roll = (in.k_right ? 1.0f : 0.0f) - (in.k_left ? 1.0f : 0.0f);
+                    if (in.k_shift) cmd_coll_rate = 1.0f;
+                    if (in.k_ctrl) cmd_coll_rate = -1.0f;
+                    if (in.mouse_lmb) {
+                        mouse_cyclic_active = true;
+                        virtual_stick_x = clampf(virtual_stick_x + in.mouse_dx * 0.0042f, -1.0f, 1.0f);
+                        virtual_stick_y = clampf(virtual_stick_y + in.mouse_dy * 0.0042f, -1.0f, 1.0f);
+                        cmd_roll = clampf(cmd_roll + virtual_stick_x, -1.0f, 1.0f);
+                        cmd_pitch = clampf(cmd_pitch + virtual_stick_y, -1.0f, 1.0f);
+                    } else {
+                        virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 12.0f, dt);
+                        virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 12.0f, dt);
+                        orbit_mouse = true;
+                    }
+                } else if (layout == ControlLayout::FarmSimMouse) {
+                    cmd_coll_rate = (in.k_w ? 1.0f : 0.0f) - (in.k_s ? 1.0f : 0.0f);
+                    cmd_pedal = (in.k_d ? 1.0f : 0.0f) - (in.k_a ? 1.0f : 0.0f);
+                    if (in.mouse_rmb) {
+                        orbit_mouse = true;
+                        virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 3.0f, dt);
+                        virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 3.0f, dt);
+                    } else {
+                        mouse_cyclic_active = true;
+                        virtual_stick_x = clampf(virtual_stick_x + in.mouse_dx * 0.0036f, -1.0f, 1.0f);
+                        virtual_stick_y = clampf(virtual_stick_y + in.mouse_dy * 0.0036f, -1.0f, 1.0f);
+                        if (sas_enabled && absf(in.mouse_dx) < 0.01f && absf(in.mouse_dy) < 0.01f) {
+                            virtual_stick_x = exp_smooth(virtual_stick_x, 0.0f, 0.85f, dt);
+                            virtual_stick_y = exp_smooth(virtual_stick_y, 0.0f, 0.85f, dt);
+                        }
+                    }
+                    cmd_roll = clampf(virtual_stick_x + ((in.k_right ? 1.0f : 0.0f) - (in.k_left ? 1.0f : 0.0f)), -1.0f, 1.0f);
+                    cmd_pitch = clampf(virtual_stick_y + ((in.k_down ? 1.0f : 0.0f) - (in.k_up ? 1.0f : 0.0f)), -1.0f, 1.0f);
+                } else {
+                    cmd_pitch = (in.k_s ? 1.0f : 0.0f) - (in.k_w ? 1.0f : 0.0f);
+                    cmd_roll = (in.k_d ? 1.0f : 0.0f) - (in.k_a ? 1.0f : 0.0f);
+                    cmd_pedal = (in.k_e ? 1.0f : 0.0f) - (in.k_q ? 1.0f : 0.0f);
+                    cmd_coll_rate = ((in.k_shift || in.k_up) ? 1.0f : 0.0f) - ((in.k_ctrl || in.k_down) ? 1.0f : 0.0f);
+                    orbit_mouse = true;
+                }
 
-            // Blend native SDL3 Gamepad (Dirt Town Mode-2 / Classic Triggers) seamlessly!
-            float pad_coll = clampf(-in.pad_ls_y + (in.pad_rt - in.pad_lt), -1.0f, 1.0f);
-            if (absf(pad_coll) > 0.08f) cmd_coll_rate = pad_coll;
-            float pad_yaw = clampf(in.pad_ls_x + ((in.pad_rb ? 1.0f : 0.0f) - (in.pad_lb ? 1.0f : 0.0f)), -1.0f, 1.0f);
-            if (absf(pad_yaw) > 0.08f) cmd_pedal = pad_yaw;
-            if (!in.pad_lb && (absf(in.pad_rs_x) > 0.08f || absf(in.pad_rs_y) > 0.08f)) {
-                cmd_roll = clampf(cmd_roll + in.pad_rs_x, -1.0f, 1.0f);
-                cmd_pitch = clampf(cmd_pitch + in.pad_rs_y, -1.0f, 1.0f);
+                // Blend native SDL3 Gamepad (Dirt Town Mode-2 / Classic Triggers) seamlessly!
+                float pad_coll = clampf(-in.pad_ls_y + (in.pad_rt - in.pad_lt), -1.0f, 1.0f);
+                if (absf(pad_coll) > 0.08f) cmd_coll_rate = pad_coll;
+                float pad_yaw = clampf(in.pad_ls_x + ((in.pad_rb ? 1.0f : 0.0f) - (in.pad_lb ? 1.0f : 0.0f)), -1.0f, 1.0f);
+                if (absf(pad_yaw) > 0.08f) cmd_pedal = pad_yaw;
+                if (!in.pad_lb && (absf(in.pad_rs_x) > 0.08f || absf(in.pad_rs_y) > 0.08f)) {
+                    cmd_roll = clampf(cmd_roll + in.pad_rs_x, -1.0f, 1.0f);
+                    cmd_pitch = clampf(cmd_pitch + in.pad_rs_y, -1.0f, 1.0f);
+                }
             }
 
             // Friendly auto-ignition if player holds Collective Up while cold on pad!
@@ -351,17 +413,25 @@ struct HeliState {
 
             // Camera orbit & zoom (Dirt Town feel: smooth 0.14 deg/px mouse + D-pad orbit!)
             if (orbit_mouse) {
+                float mdy_cam = in.invert_mouse_y ? -in.mouse_dy : in.mouse_dy;
                 if (cab_camera) {
                     cab_look_yaw = clampf(cab_look_yaw - in.mouse_dx * 0.0024f, -1.35f, 1.35f);
-                    cab_look_pitch = clampf(cab_look_pitch - in.mouse_dy * 0.0024f, -0.85f, 0.75f);
+                    cab_look_pitch = clampf(cab_look_pitch - mdy_cam * 0.0024f, -0.85f, 0.75f);
                 } else {
                     chase_yaw_offset = wrap_pi(chase_yaw_offset - in.mouse_dx * 0.0026f);
-                    chase_pitch_rad = clampf(chase_pitch_rad + in.mouse_dy * 0.0024f, -0.18f, 1.28f);
+                    chase_pitch_rad = clampf(chase_pitch_rad + mdy_cam * 0.0024f, -0.18f, 1.28f);
                 }
             }
-            if (absf(in.pad_dpad_x) > 0.1f || absf(in.pad_dpad_y) > 0.1f) {
-                chase_yaw_offset = wrap_pi(chase_yaw_offset - in.pad_dpad_x * dt * 1.9f);
-                chase_pitch_rad = clampf(chase_pitch_rad + in.pad_dpad_y * dt * 1.4f, -0.18f, 1.28f);
+            float orbit_x = in.use_logical_axes ? in.pad_orbit_x : in.pad_dpad_x;
+            float orbit_y = in.use_logical_axes ? in.pad_orbit_y : in.pad_dpad_y;
+            if (absf(orbit_x) > 0.1f || absf(orbit_y) > 0.1f) {
+                if (cab_camera) {
+                    cab_look_yaw = clampf(cab_look_yaw - orbit_x * dt * 1.9f, -1.35f, 1.35f);
+                    cab_look_pitch = clampf(cab_look_pitch + orbit_y * dt * 1.4f, -0.85f, 0.75f);
+                } else {
+                    chase_yaw_offset = wrap_pi(chase_yaw_offset - orbit_x * dt * 1.9f);
+                    chase_pitch_rad = clampf(chase_pitch_rad + orbit_y * dt * 1.4f, -0.18f, 1.28f);
+                }
             }
             if (absf(in.mouse_wheel) > 0.01f && !cab_camera) {
                 chase_distance = clampf(chase_distance * (1.0f - in.mouse_wheel * 0.10f), 6.5f, 34.0f);
@@ -369,7 +439,8 @@ struct HeliState {
 
             // Hover Hold / Hold Grade (Space held OR J toggled while airborne!)
             bool prev_hover = hover_trim_active;
-            hover_trim_active = (in.k_space || hover_lock_toggle) && !grounded && rotor_nr > 0.72f;
+            bool hover_held = in.use_logical_axes ? in.act_hover_hold : in.k_space;
+            hover_trim_active = (hover_held || hover_lock_toggle) && !grounded && rotor_nr > 0.72f;
             if (hover_trim_active && !prev_hover) {
                 hover_hold_y = static_cast<float>(pos.y);
             }
@@ -409,11 +480,46 @@ struct HeliState {
         if (!turbine_running && prev_turbine_running) trig_sound_stop = true;
         prev_turbine_running = turbine_running;
 
-        // 1) Powertrain: slow realistic twin-turbine N2 spool & high-inertia 4-blade main rotor NR (~10.5 s!)
-        step_powertrain(dt);
+        // Fast idle early-out when parked, cold, unoccupied, and stationary on ground:
+        // avoids 12 terrain/water queries & full 6-DOF integration every frame while still
+        // waking up immediately if terrain beneath the pad is excavated.
+        const float lin_sq = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
+        const float ang_sq = ang_vel.x * ang_vel.x + ang_vel.y * ang_vel.y + ang_vel.z * ang_vel.z;
+        const bool parked_cold = !occupied && grounded && !crashed && !turbine_running
+            && !trig_sound_start && !trig_sound_stop
+            && rotor_nr < 0.001f && turbine_n2 < 0.001f
+            && collective < 0.001f && lin_sq < 1e-4f && ang_sq < 1e-4f;
+        bool skip_physics = false;
+        if (parked_cold) {
+            skip_physics = true;
+            if (ground_fn && ((idle_ground_tick++ & 15u) == 0u)) {
+                GroundSample cg = ground_fn(pos.x, pos.z, static_cast<float>(pos.y) + 3.0f, user);
+                float surf_y = cg.ground_y;
+                if (cg.water_y > surf_y && cg.water_y > -1e20f) surf_y = cg.water_y;
+                if (absf(static_cast<float>(pos.y) - surf_y) > 0.15f) {
+                    skip_physics = false;
+                }
+            }
+        } else {
+            idle_ground_tick = 0u;
+        }
 
-        // 2) 6-DOF aerodynamic forces + live 4-skid Dirt Town terrain contact physics!
-        step_physics(dt, ground_fn, user);
+        if (skip_physics) {
+            rotor_nr = 0.0f;
+            turbine_n2 = 0.0f;
+            torque_pct = exp_smooth(torque_pct, 0.0f, 6.5f, dt);
+            itt_c = exp_smooth(itt_c, 210.0f, 1.8f, dt);
+            low_rpm_warning = false;
+            airspeed = 0.0f;
+            horizontal_speed = 0.0f;
+            climb_rate = 0.0f;
+        } else {
+            // 1) Powertrain: slow realistic twin-turbine N2 spool & high-inertia 4-blade main rotor NR (~10.5 s!)
+            step_powertrain(dt);
+
+            // 2) 6-DOF aerodynamic forces + live 4-skid Dirt Town terrain contact physics!
+            step_physics(dt, ground_fn, user);
+        }
 
         // 3) Advance rotors, doors, wipers & cabin dome glow
         rotor_rpm = rotor_nr * 390.0f;
@@ -444,13 +550,25 @@ struct HeliState {
             Mat3 look_local = Mat3::rot_y(cab_look_yaw).mul(Mat3::rot_x(cab_look_pitch));
             Mat3 look_world = basis.mul(look_local);
             Vec3 fwd = -look_world.c2;
-            Vec3 right = look_world.c0;
             out_pos[0] = eye.x;
             out_pos[1] = eye.y;
             out_pos[2] = eye.z;
-            out_yaw = atan2f_fast(fwd.x, -fwd.z);
-            out_pitch = asinf_fast(clampf(fwd.y, -0.995f, 0.995f));
-            out_roll = -asinf_fast(clampf(right.y, -0.65f, 0.65f)) * 0.65f;
+            // Full 360-deg airframe-locked YXZ Euler extraction matching Dirt Town's DtCamera
+            // (cam_right = right0 * cos(roll) - up0 * sin(roll)) so cockpit rotates 1:1 on barrel rolls.
+            float horiz = sqrtf_fast(fwd.x * fwd.x + fwd.z * fwd.z);
+            Vec3 right0;
+            if (horiz > 1e-3f) {
+                out_yaw = atan2f_fast(fwd.x, -fwd.z);
+                right0 = {cosf_fast(out_yaw), 0.0f, sinf_fast(out_yaw)};
+            } else {
+                Vec3 h_right{look_world.c0.x, 0.0f, look_world.c0.z};
+                float hl = length(h_right);
+                right0 = (hl > 1e-4f) ? (h_right * (1.0f / hl)) : Vec3{1.0f, 0.0f, 0.0f};
+                out_yaw = atan2f_fast(right0.z, right0.x);
+            }
+            out_pitch = asinf_fast(clampf(fwd.y, -0.9995f, 0.9995f));
+            Vec3 up0 = normalize(cross(right0, fwd));
+            out_roll = atan2f_fast(-dot(look_world.c0, up0), dot(look_world.c0, right0));
             out_fov = 78.0f; // Panoramic cab FOV matching Dirt Town cab.fov_deg = 80
             cam_pos = eye;
             cam_initialized = true;
@@ -517,15 +635,27 @@ struct HeliState {
         constexpr float kSinDash = 0.19901f;
         constexpr float kCosDash = 0.98000f;
         const Vec3 dash_nrm{0.0f, kSinDash, kCosDash};
-        const Vec3 dash_up{0.0f, kCosDash, -kSinDash};
 
         Mat3 cyc_r = Mat3::rot_x(cyclic_pitch * 0.24f).mul(Mat3::rot_z(-cyclic_roll * 0.24f));
         Mat3 col_r = Mat3::rot_x(clampf(collective, 0.0f, 1.0f) * 0.50f);
 
-        // Live 3D gauge needle angles around dash_nrm (+angle = CCW left, -angle = CW right)
-        float rpm_ang = (135.0f - clampf(rotor_nr, 0.0f, 1.12f) * 225.0f) * kDegToRad;
-        float spd_ang = (135.0f - clampf((airspeed * 3.6f) / 180.0f, 0.0f, 1.0f) * 270.0f) * kDegToRad;
-        float alt_ang = (135.0f - clampf(altitude_agl / 100.0f, 0.0f, 1.0f) * 270.0f) * kDegToRad;
+        // Live 3D gauge needle angles around dash_nrm (+angle = CCW left, -angle = CW right),
+        // matching CRS cockpit_faces.py (-135..+135 deg CW scale on 270-deg dials; 360-deg CW on ALT & HDG!).
+        auto dial_ang = [&](float frac) -> float {
+            return (135.0f - clampf(frac, 0.0f, 1.0f) * 270.0f) * kDegToRad;
+        };
+        float ias_kmh = airspeed * 3.6f;
+        float spd_ang  = dial_ang(ias_kmh / 240.0f);
+        float alt_m    = maxf(0.0f, static_cast<float>(pos.y));
+        float alt_10m  = -(alt_m / 100.0f) * kTau;
+        float alt_100m = -(alt_m / 1000.0f) * kTau;
+        float hdg_deg  = -heading_rad / kDegToRad;
+        float hdg_ang  = -hdg_deg * kDegToRad;
+        float vsi_ang  = dial_ang((clampf(climb_rate, -12.0f, 12.0f) + 12.0f) / 24.0f);
+        float nr_ang   = dial_ang((rotor_nr * 100.0f) / 120.0f);
+        float trq_ang  = dial_ang(torque_pct / 120.0f);
+        float fuel_ang = dial_ang(fuel_pct / 100.0f);
+        float itt_ang  = dial_ang((itt_c - 200.0f) / 700.0f);
 
         for (uint32_t i = 0; i < part_count && i < kMaxParts; ++i) {
             Vec3 orig{parts[i].origin[0], parts[i].origin[1], parts[i].origin[2]};
@@ -550,13 +680,26 @@ struct HeliState {
                 case PART_SWEPT_MAIN_DISC:
                     lr = Mat3::rot_x(disc_pitch * 0.45f).mul(Mat3::rot_z(-disc_roll * 0.45f));
                     break;
-                case PART_NEEDLE_RPM: lr = Mat3::rot_axis(dash_nrm, rpm_ang); break;
-                case PART_NEEDLE_SPEED: lr = Mat3::rot_axis(dash_nrm, spd_ang); break;
-                case PART_NEEDLE_ALT: lr = Mat3::rot_axis(dash_nrm, alt_ang); break;
-                case PART_ATTITUDE_BALL: {
-                    lr = Mat3::rot_axis(dash_nrm, clampf(bank_rad, -1.2f, 1.2f));
-                    float pitch_shift = clampf(-pitch_rad * 0.032f, -0.020f, 0.020f);
-                    lo = dash_up * pitch_shift;
+                case PART_NEEDLE_RPM:    lr = Mat3::rot_axis(dash_nrm, nr_ang); break;
+                case PART_NEEDLE_SPEED:  lr = Mat3::rot_axis(dash_nrm, spd_ang); break;
+                case PART_NEEDLE_ALT:    lr = Mat3::rot_axis(dash_nrm, alt_10m); break;
+                case PART_NEEDLE_ALT100: lr = Mat3::rot_axis(dash_nrm, alt_100m); break;
+                case PART_NEEDLE_HDG:    lr = Mat3::rot_axis(dash_nrm, hdg_ang); break;
+                case PART_NEEDLE_VSI:    lr = Mat3::rot_axis(dash_nrm, vsi_ang); break;
+                case PART_NEEDLE_TRQ:    lr = Mat3::rot_axis(dash_nrm, trq_ang); break;
+                case PART_NEEDLE_FUEL:   lr = Mat3::rot_axis(dash_nrm, fuel_ang); break;
+                case PART_NEEDLE_ITT:    lr = Mat3::rot_axis(dash_nrm, itt_ang); break;
+                case PART_ATTITUDE_BALL:
+                case PART_TURN_COORD:    break; // Analytic shader instruments rendered in bezel frame
+                case PART_BELLY_HOOK: {
+                    Vec3 lv = basis.mul_transpose(vel);
+                    float sway_z = clampf(-lv.z * 0.015f, -0.22f, 0.22f);
+                    float sway_x = clampf(lv.x * 0.018f, -0.22f, 0.22f);
+                    if (sling_tension_n > 80.0f && sling_pull_local.y < -0.1f) {
+                        sway_x = clampf(atan2f_fast(sling_pull_local.x, -sling_pull_local.y), -0.65f, 0.65f);
+                        sway_z = clampf(atan2f_fast(-sling_pull_local.z, -sling_pull_local.y), -0.65f, 0.65f);
+                    }
+                    lr = Mat3::rot_z(sway_x).mul(Mat3::rot_x(sway_z));
                     break;
                 }
                 default: break;
@@ -640,8 +783,10 @@ private:
         disc_pitch = exp_smooth(disc_pitch, cyclic_pitch * (8.5f * kDegToRad), 9.5f, dt);
         disc_roll = exp_smooth(disc_roll, cyclic_roll * (8.5f * kDegToRad), 9.5f, dt);
 
-        Vec3 force{0.0f, -kWeight, 0.0f};
-        Vec3 local_torque{0.0f, 0.0f, 0.0f};
+        Vec3 force = Vec3{0.0f, -kWeight, 0.0f} + ext_force;
+        Vec3 local_torque = basis.mul_transpose(ext_torque_world);
+        ext_force = {0.0f, 0.0f, 0.0f};
+        ext_torque_world = {0.0f, 0.0f, 0.0f};
 
         float thrust_n = 0.0f;
         if (!crashed) {
@@ -695,8 +840,10 @@ private:
             if (sas_enabled) {
                 float t_pitch = cyclic_pitch * (28.0f * kDegToRad);
                 float t_bank = cyclic_roll * (42.0f * kDegToRad);
-                local_torque.x += ((t_pitch - pitch_rad) * 17500.0f - local_w.x * 7600.0f) * auth * ground_scale;
-                local_torque.z += (-(t_bank - bank_rad) * 12400.0f - local_w.z * 5400.0f) * auth * ground_scale;
+                float pitch_err = wrap_pi(t_pitch - pitch_rad);
+                float bank_err = wrap_pi(t_bank - bank_rad);
+                local_torque.x += (pitch_err * 17500.0f - local_w.x * 7600.0f) * auth * ground_scale;
+                local_torque.z += (-bank_err * 12400.0f - local_w.z * 5400.0f) * auth * ground_scale;
             } else {
                 local_torque.x += (cyclic_pitch * 7800.0f - local_w.x * 4600.0f) * auth * ground_scale;
                 local_torque.z += (-cyclic_roll * 6200.0f - local_w.z * 3200.0f) * auth * ground_scale;

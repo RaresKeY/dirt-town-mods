@@ -232,4 +232,40 @@ struct Mat4 {
     }
 };
 
+inline void mat3_to_quat(const Mat3& r, float out_q[4]) {
+    float tr = r.c0.x + r.c1.y + r.c2.z;
+    if (tr > 0.0f) {
+        float s = sqrtf_fast(tr + 1.0f) * 2.0f;
+        out_q[0] = (r.c1.z - r.c2.y) / s;
+        out_q[1] = (r.c2.x - r.c0.z) / s;
+        out_q[2] = (r.c0.y - r.c1.x) / s;
+        out_q[3] = 0.25f * s;
+    } else if (r.c0.x > r.c1.y && r.c0.x > r.c2.z) {
+        float s = sqrtf_fast(1.0f + r.c0.x - r.c1.y - r.c2.z) * 2.0f;
+        out_q[0] = 0.25f * s;
+        out_q[1] = (r.c1.x + r.c0.y) / s;
+        out_q[2] = (r.c2.x + r.c0.z) / s;
+        out_q[3] = (r.c1.z - r.c2.y) / s;
+    } else if (r.c1.y > r.c2.z) {
+        float s = sqrtf_fast(1.0f + r.c1.y - r.c0.x - r.c2.z) * 2.0f;
+        out_q[0] = (r.c1.x + r.c0.y) / s;
+        out_q[1] = 0.25f * s;
+        out_q[2] = (r.c2.y + r.c1.z) / s;
+        out_q[3] = (r.c2.x - r.c0.z) / s;
+    } else {
+        float s = sqrtf_fast(1.0f + r.c2.z - r.c0.x - r.c1.y) * 2.0f;
+        out_q[0] = (r.c2.x + r.c0.z) / s;
+        out_q[1] = (r.c2.y + r.c1.z) / s;
+        out_q[2] = 0.25f * s;
+        out_q[3] = (r.c0.y - r.c1.x) / s;
+    }
+    float len = sqrtf_fast(out_q[0]*out_q[0] + out_q[1]*out_q[1] + out_q[2]*out_q[2] + out_q[3]*out_q[3]);
+    if (len > 1e-6f) {
+        float inv = 1.0f / len;
+        out_q[0] *= inv; out_q[1] *= inv; out_q[2] *= inv; out_q[3] *= inv;
+    } else {
+        out_q[0] = 0.0f; out_q[1] = 0.0f; out_q[2] = 0.0f; out_q[3] = 1.0f;
+    }
+}
+
 } // namespace qh
