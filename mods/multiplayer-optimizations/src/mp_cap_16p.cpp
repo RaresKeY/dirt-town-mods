@@ -223,10 +223,11 @@ const uint8_t* g_p2p_relayable_table = nullptr;
 dt_mp_opt::ReplayWindow g_ext_replay[dt_mp_opt::kReplayChannels][dt_mp_opt::kExtSlots] = {};
 bool g_in_send_status_pkt6 = false;
 
-// .bss scratch buffer for 0xF2 transmission (zero stack pressure on Win64 without chkstk).
+// .bss scratch buffers for 0xF2 delta & full-snapshot transmission (zero stack pressure on Win64).
 constexpr size_t kExtBedSeqTxBufCap =
     sizeof(dt_mp_opt::ExtBedSeqHeader) + dt_mp_opt::kMaxExtBeds * sizeof(dt_mp_opt::ExtBedSeqEntry);
 uint8_t g_ext_bed_seq_tx_buf[kExtBedSeqTxBufCap] = {};
+uint8_t g_ext_bed_seq_full_tx_buf[kExtBedSeqTxBufCap] = {};
 
 } // namespace
 
@@ -1143,6 +1144,7 @@ void DT_WIN_ABI hook_clear_player_hold_pairs(void* world, int32_t slot) {
         clear_ext_roster_trees();
         dt_mp_opt::reset_mp_terrain_session_caches();
         dt_mp_opt::reset_mp_ghost_session_caches();
+        dt_mp_opt::reset_mp_chain_net_session_caches();
         return;
     }
 
@@ -1208,6 +1210,8 @@ uint16_t compute_p2p_mask_16(const uint8_t* net, bool allow_tx) {
         if (!conn)
             continue;
         auto* const* vtable = *reinterpret_cast<void* const* const*>(conn);
+        if (!vtable)
+            continue;
         auto is_connected = reinterpret_cast<ConnIsConnectedFn>(vtable[0x30u / 8u]);
         if (is_connected && is_connected(conn) != 0u)
             mask = static_cast<uint16_t>(mask | (1u << slot));
@@ -1315,13 +1319,16 @@ void DT_WIN_ABI hook_net_recv_dispatch(
 namespace dt_mp_opt {
 
 // Emit 0xF2 on channel 0 reliable ordered immediately before host pkt 0x08 broadcasts.
+// Already-synced peers receive delta-only changed/reset beds (0 bytes when idle);
+// newly joined peers receive one full non-zero snapshot and then switch to delta mode.
 void emit_ext_bed_seq_f2(uint8_t* net, const uint8_t* exclude_peer) {
     const auto& no = g_mp_ctx.net_off;
     if (!net || net[no.is_host] == 0u || g_mp_state.ext_bed_count == 0u)
         return;
-    const size_t encoded = encode_ext_bed_seq_packet(g_mp_state, g_ext_bed_seq_tx_buf, kExtBedSeqTxBufCap);
-    if (encoded == 0u)
-        return;
+
+    const size_t delta_len = encode_ext_bed_seq_delta_packet(g_mp_state, g_ext_bed_seq_tx_buf, kExtBedSeqTxBufCap);
+    size_t full_len = 0u;
+    bool full_encoded = false;
 
     auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_begin);
     auto* const* end = *reinterpret_cast<uint8_t* const* const*>(net + no.peers_end);
@@ -1329,8 +1336,14 @@ void emit_ext_bed_seq_f2(uint8_t* net, const uint8_t* exclude_peer) {
         uint8_t* peer = *it;
         if (!peer || peer == exclude_peer)
             continue;
-        if (*reinterpret_cast<const int32_t*>(peer + 0x08u) < 0)
+        const int32_t slot_s = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (slot_s < 0 || static_cast<uint32_t>(slot_s) >= kMaxPlayers)
             continue;
+        const uint32_t slot = static_cast<uint32_t>(slot_s);
+        const bool needs_full = (g_mp_state.peer_f2_synced[slot] == 0u);
+        if (!needs_full && delta_len == 0u)
+            continue;
+
         void* conn = *reinterpret_cast<void**>(peer);
         if (!conn)
             continue;
@@ -1338,10 +1351,24 @@ void emit_ext_bed_seq_f2(uint8_t* net, const uint8_t* exclude_peer) {
         if (!vtable)
             continue;
         auto send_fn = reinterpret_cast<ConnSendFn>(vtable[0x10u / 8u]);
-        if (send_fn)
-            send_fn(conn, 0u, g_ext_bed_seq_tx_buf, encoded);
+        if (!send_fn)
+            continue;
+
+        if (needs_full) {
+            if (!full_encoded) {
+                full_len = encode_ext_bed_seq_packet(g_mp_state, g_ext_bed_seq_full_tx_buf, kExtBedSeqTxBufCap);
+                full_encoded = true;
+            }
+            if (full_len != 0u)
+                send_fn(conn, 0u, g_ext_bed_seq_full_tx_buf, full_len);
+            g_mp_state.peer_f2_synced[slot] = 1u;
+        } else if (delta_len != 0u) {
+            send_fn(conn, 0u, g_ext_bed_seq_tx_buf, delta_len);
+        }
     }
-    consume_ext_bed_zero_dirty(g_mp_state, g_ext_bed_seq_tx_buf, encoded);
+
+    if (delta_len != 0u)
+        consume_ext_bed_zero_dirty(g_mp_state, g_ext_bed_seq_tx_buf, delta_len);
 }
 
 #define DT_CAP_CHECK_OK(expr, label)                                                  \

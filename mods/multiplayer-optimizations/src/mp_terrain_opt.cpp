@@ -290,13 +290,15 @@ uint32_t g_pkt07_sort_tmp[kPkt07ScratchMaxCells];
 alignas(64) uint8_t g_pkt07_raw_buf[kPkt07ScratchRawBytes];
 Pkt07CohortCache g_pkt07_cohort_cache{};
 
-// Persistent game-allocator-backed scratch buffer for Packet 0x0C raw assembly.
+// Persistent game-allocator-backed scratch buffer & 8-slot cohort cache for Packet 0x0C.
 volatile uint32_t g_pkt0c_scratch_in_use = 0u;
 StdVecU8 g_pkt0c_raw_scratch{};
+Pkt0CCohortCache g_pkt0c_cohort_cache{};
 
-// Persistent .bss 4 KiB staging buffer for Packet 0x14 (avoids large stack frames under -mno-stack-arg-probe).
+// Persistent .bss 4 KiB staging buffer & 16-slot cohort cache for Packet 0x14.
 volatile uint32_t g_pkt14_scratch_in_use = 0u;
 alignas(64) uint32_t g_pkt14_raw_buf[kPkt14WaterCells];
+Pkt14CohortCache g_pkt14_cohort_cache{};
 
 // Per-peer O(1) lazy-resynced bitset cache for whole-block queue deduplication.
 WholeBlockDedupCache g_whole_block_dedup{};
@@ -690,8 +692,27 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     }
 
     const size_t raw_len = static_cast<size_t>(g_pkt0c_raw_scratch.end - g_pkt0c_raw_scratch.begin);
-    const size_t bound = static_cast<size_t>(g_mz_compress_bound(static_cast<uint32_t>(raw_len)));
-    size_t reserve_total = cur_out_len + tp.pkt0c_hdr_bytes + kPkt07DeflateHeaderBytes + bound;
+    const uint32_t block_id = *reinterpret_cast<const uint32_t*>(msg);
+
+    size_t cached_deflated_len = 0u;
+    uint64_t hash_a = 0u;
+    uint64_t hash_b = 0u;
+    const uint8_t* cached_deflated = g_pkt0c_cohort_cache.lookup(
+        block_id,
+        g_pkt0c_raw_scratch.begin,
+        raw_len,
+        cached_deflated_len,
+        hash_a,
+        hash_b
+    );
+
+    size_t reserve_total = cur_out_len + tp.pkt0c_hdr_bytes;
+    if (cached_deflated != nullptr && cached_deflated_len != 0u) {
+        reserve_total += cached_deflated_len;
+    } else {
+        const size_t bound = static_cast<size_t>(g_mz_compress_bound(static_cast<uint32_t>(raw_len)));
+        reserve_total += kPkt07DeflateHeaderBytes + bound;
+    }
     if (reserve_total < cur_out_len + kPkt0CReserveMinBytes)
         reserve_total = cur_out_len + kPkt0CReserveMinBytes;
 
@@ -703,7 +724,7 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
     }
 
     uint8_t* hdr = out->begin + cur_out_len;
-    write_le32(hdr, *reinterpret_cast<const uint32_t*>(msg));
+    write_le32(hdr, block_id);
     hdr[4] = flags;
     write_le32(hdr + 5u, *reinterpret_cast<const uint32_t*>(msg + 0x08u));
     write_le32(hdr + 9u, *reinterpret_cast<const uint32_t*>(msg + 0x0Cu));
@@ -711,7 +732,27 @@ void DT_WIN_ABI hook_serialize_pkt0c(const uint8_t* msg, StdVecU8* out) {
         write_le32(hdr + 13u, *reinterpret_cast<const uint32_t*>(msg + 0x10u));
     out->end = hdr + tp.pkt0c_hdr_bytes;
 
-    const bool ok = append_deflated_payload_fast(out, g_pkt0c_raw_scratch.begin, raw_len);
+    bool ok = false;
+    if (cached_deflated != nullptr && cached_deflated_len != 0u) {
+        fast_copy_bytes(out->end, cached_deflated, cached_deflated_len);
+        out->end += cached_deflated_len;
+        ok = true;
+    } else {
+        const size_t deflate_off = static_cast<size_t>(out->end - out->begin);
+        ok = append_deflated_payload_fast(out, g_pkt0c_raw_scratch.begin, raw_len);
+        if (ok) {
+            const size_t deflated_len = static_cast<size_t>((out->end - out->begin) - deflate_off);
+            g_pkt0c_cohort_cache.store(
+                block_id,
+                hash_a,
+                hash_b,
+                g_pkt0c_raw_scratch.begin,
+                raw_len,
+                out->begin + deflate_off,
+                deflated_len
+            );
+        }
+    }
     __atomic_store_n(&g_pkt0c_scratch_in_use, 0u, __ATOMIC_RELEASE);
 
     if (!ok) {
@@ -766,11 +807,29 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
         );
     }
 
+    const auto* raw_bytes = reinterpret_cast<const uint8_t*>(g_pkt14_raw_buf);
+    size_t cached_deflated_len = 0u;
+    uint64_t hash_a = 0u;
+    uint64_t hash_b = 0u;
+    const uint8_t* cached_deflated = g_pkt14_cohort_cache.lookup(
+        block_id,
+        raw_bytes,
+        kPkt14RawPayloadBytes,
+        cached_deflated_len,
+        hash_a,
+        hash_b
+    );
+
     const size_t cur_len = (out->begin && out->end >= out->begin)
         ? static_cast<size_t>(out->end - out->begin)
         : 0u;
-    const size_t bound = static_cast<size_t>(g_mz_compress_bound(static_cast<uint32_t>(kPkt14RawPayloadBytes)));
-    size_t reserve_total = cur_len + 4u + kPkt07DeflateHeaderBytes + bound;
+    size_t reserve_total = cur_len + 4u;
+    if (cached_deflated != nullptr && cached_deflated_len != 0u) {
+        reserve_total += cached_deflated_len;
+    } else {
+        const size_t bound = static_cast<size_t>(g_mz_compress_bound(static_cast<uint32_t>(kPkt14RawPayloadBytes)));
+        reserve_total += kPkt07DeflateHeaderBytes + bound;
+    }
     if (reserve_total < cur_len + kPkt14ReserveMinBytes)
         reserve_total = cur_len + kPkt14ReserveMinBytes;
 
@@ -784,11 +843,27 @@ void DT_WIN_ABI hook_serialize_pkt14(const uint8_t* msg, StdVecU8* out) {
     write_le32(out->begin + cur_len, block_id);
     out->end = out->begin + cur_len + 4u;
 
-    const bool ok = append_deflated_payload_fast(
-        out,
-        reinterpret_cast<const uint8_t*>(g_pkt14_raw_buf),
-        kPkt14RawPayloadBytes
-    );
+    bool ok = false;
+    if (cached_deflated != nullptr && cached_deflated_len != 0u) {
+        fast_copy_bytes(out->end, cached_deflated, cached_deflated_len);
+        out->end += cached_deflated_len;
+        ok = true;
+    } else {
+        const size_t deflate_off = static_cast<size_t>(out->end - out->begin);
+        ok = append_deflated_payload_fast(out, raw_bytes, kPkt14RawPayloadBytes);
+        if (ok) {
+            const size_t deflated_len = static_cast<size_t>((out->end - out->begin) - deflate_off);
+            g_pkt14_cohort_cache.store(
+                block_id,
+                hash_a,
+                hash_b,
+                raw_bytes,
+                kPkt14RawPayloadBytes,
+                out->begin + deflate_off,
+                deflated_len
+            );
+        }
+    }
     __atomic_store_n(&g_pkt14_scratch_in_use, 0u, __ATOMIC_RELEASE);
 
     if (!ok) {
@@ -912,6 +987,8 @@ uint8_t DT_WIN_ABI hook_enqueue_whole_block_dedup(
 
 void reset_mp_terrain_session_caches() {
     g_pkt07_cohort_cache.reset();
+    g_pkt0c_cohort_cache.reset();
+    g_pkt14_cohort_cache.reset();
     g_whole_block_dedup.reset();
 }
 

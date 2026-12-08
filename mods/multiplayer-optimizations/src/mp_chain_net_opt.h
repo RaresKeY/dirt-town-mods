@@ -118,4 +118,70 @@ inline bool should_accept_line_pull(
            (static_cast<uint32_t>(age) <= kLinePullHandoffGraceTicks);
 }
 
+// Per-chain-end ownership transition tracker: anchors 0x31 line_pull carryover strictly to the
+// outgoing owner within 15 ticks of a real ownership change (blocks 3rd-party / indefinite pulls).
+constexpr size_t kChainOwnerHistorySlots = 64u;
+
+struct ChainOwnerSlot {
+    uintptr_t chain_end_key;
+    int32_t last_owner;
+    int32_t prev_owner;
+    int32_t handoff_tick;
+    uint8_t valid;
+    uint8_t has_handoff;
+    uint8_t pad[2];
+};
+
+struct ChainOwnerHistory {
+    ChainOwnerSlot slots[kChainOwnerHistorySlots];
+
+    void reset() {
+        for (size_t i = 0u; i < kChainOwnerHistorySlots; ++i)
+            slots[i] = {0u, -1, -1, 0, 0u, 0u, {0u, 0u}};
+    }
+
+    static size_t slot_index(uintptr_t key) {
+        return static_cast<size_t>((key >> 2u) * 2654435761ull) & (kChainOwnerHistorySlots - 1u);
+    }
+
+    // Returns true iff owner+handoff gate passes (caller still runs stock 90-tick & geometry checks).
+    bool evaluate_line_pull_gate(
+        uintptr_t chain_end_key,
+        int32_t cur_owner,
+        int32_t sender_slot,
+        int32_t world_tick,
+        int32_t pull_tick
+    ) {
+        ChainOwnerSlot& s = slots[slot_index(chain_end_key)];
+        if (s.valid == 0u || s.chain_end_key != chain_end_key) {
+            s.chain_end_key = chain_end_key;
+            s.last_owner = cur_owner;
+            s.prev_owner = -1;
+            s.handoff_tick = world_tick;
+            s.valid = 1u;
+            s.has_handoff = 0u;
+        } else if (s.last_owner != cur_owner) {
+            s.prev_owner = s.last_owner;
+            s.last_owner = cur_owner;
+            s.handoff_tick = world_tick;
+            s.has_handoff = 1u;
+        }
+
+        if (sender_slot == cur_owner)
+            return true;
+
+        if (s.has_handoff == 0u || sender_slot != s.prev_owner)
+            return false;
+        if (static_cast<uint32_t>(sender_slot) >= kLinePullMaxValidSlots)
+            return false;
+
+        const uint32_t since_handoff =
+            static_cast<uint32_t>(world_tick) - static_cast<uint32_t>(s.handoff_tick);
+        const uint32_t pull_age =
+            static_cast<uint32_t>(world_tick) - static_cast<uint32_t>(pull_tick);
+        return (since_handoff <= kLinePullHandoffGraceTicks) &&
+               (pull_age <= kLinePullHandoffGraceTicks);
+    }
+};
+
 } // namespace dt_mp_opt

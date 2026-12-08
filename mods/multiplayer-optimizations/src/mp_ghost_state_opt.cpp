@@ -571,13 +571,18 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
         sync_peer_queue_cache(peer_slot, conn, vtable);
 
         // Priority shedding: drop ONLY 0x0B ghost batches for congested peers; never drop critical packets.
-        if (peer_slot < dt_mp_opt::kMaxPlayers &&
-            dt_mp_opt::should_shed_packet(
-                pkt_type,
+        // Combines last Steam RealTimeStatus sample with intra-tick TX accumulator to prevent 1-tick overshoot.
+        if (peer_slot < dt_mp_opt::kMaxPlayers) {
+            const uint32_t eff_total = dt_mp_opt::effective_peer_queued_bytes(
                 dt_mp_opt::g_mp_state.peer_queued_bytes[peer_slot],
-                dt_mp_opt::g_mp_state.peer_reliable_queued_bytes[peer_slot]
-            )) {
-            continue;
+                dt_mp_opt::g_mp_state.peer_tick_tx_bytes[peer_slot]
+            );
+            const uint32_t eff_rel = dt_mp_opt::effective_peer_queued_bytes(
+                dt_mp_opt::g_mp_state.peer_reliable_queued_bytes[peer_slot],
+                dt_mp_opt::g_mp_state.peer_tick_tx_reliable_bytes[peer_slot]
+            );
+            if (dt_mp_opt::should_shed_packet(pkt_type, eff_total, eff_rel))
+                continue;
         }
 
         uint8_t lane = 0u;
@@ -585,7 +590,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
             lane = 1u;
         } else if (meta.lane_class == dt_mp_opt::LaneClass::DynamicDirectOrFallback) {
             auto is_direct_fn = reinterpret_cast<ConnIsDirectLaneFn>(vtable[0x40u / 8u]);
-            const bool is_direct = (is_direct_fn(conn) != 0u);
+            const bool is_direct = (is_direct_fn != nullptr && is_direct_fn(conn) != 0u);
             lane = dt_mp_opt::resolve_peer_lane(meta, is_direct);
         }
 
@@ -635,7 +640,10 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
         }
 
         auto send_fn = reinterpret_cast<ConnSendFn>(vtable[0x10u / 8u]);
+        if (!send_fn)
+            continue;
         send_fn(conn, lane, pkt_data, pkt_len);
+        dt_mp_opt::record_peer_tick_tx(dt_mp_opt::g_mp_state, peer_slot, lane, pkt_len);
         ++sent_count;
     }
 

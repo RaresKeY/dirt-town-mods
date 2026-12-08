@@ -180,6 +180,22 @@ inline bool should_suppress_relay_16(
 constexpr uint32_t kGhostShedTotalQueuedBytes = 48u * 1024u;    // 48 KiB
 constexpr uint32_t kGhostShedReliableQueuedBytes = 24u * 1024u; // 24 KiB
 
+inline uint32_t effective_peer_queued_bytes(uint32_t sampled_queued, uint32_t tick_tx_bytes) {
+    const uint64_t sum = static_cast<uint64_t>(sampled_queued) + static_cast<uint64_t>(tick_tx_bytes);
+    return (sum > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(sum);
+}
+
+inline void record_peer_tick_tx(MpSharedState& st, uint32_t peer_slot, uint8_t lane, size_t pkt_len) {
+    if (peer_slot >= kMaxPlayers || pkt_len == 0u)
+        return;
+    const uint32_t add = (pkt_len > 0xFFFFFFFFu) ? 0xFFFFFFFFu : static_cast<uint32_t>(pkt_len);
+    st.peer_tick_tx_bytes[peer_slot] = effective_peer_queued_bytes(st.peer_tick_tx_bytes[peer_slot], add);
+    if (lane != 2u) {
+        st.peer_tick_tx_reliable_bytes[peer_slot] =
+            effective_peer_queued_bytes(st.peer_tick_tx_reliable_bytes[peer_slot], add);
+    }
+}
+
 inline bool should_shed_packet(uint8_t pkt_type, uint32_t queued_bytes, uint32_t reliable_queued_bytes) {
     if (pkt_type != 0x0Bu)
         return false;
@@ -338,6 +354,8 @@ struct ConnInfoLimiter {
             const uint32_t pslot = static_cast<uint32_t>(s.peer_slot);
             st->peer_queued_bytes[pslot] = total_queued;
             st->peer_reliable_queued_bytes[pslot] = reliable_queued;
+            st->peer_tick_tx_bytes[pslot] = 0u;
+            st->peer_tick_tx_reliable_bytes[pslot] = 0u;
         }
     }
 

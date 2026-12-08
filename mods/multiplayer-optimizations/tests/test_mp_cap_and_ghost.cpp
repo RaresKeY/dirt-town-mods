@@ -498,6 +498,18 @@ void test_f2_bed_deposit_reconcile_and_cleanup() {
     // Next 0xF2 encodes ONLY bed 3 (bed 42 no longer consumes wire bandwidth).
     const size_t post_reset_len = encode_ext_bed_seq_packet(host_st, wire, sizeof(wire));
     assert(post_reset_len == sizeof(ExtBedSeqHeader) + 1u * sizeof(ExtBedSeqEntry));
+
+    // Delta-only 0xF2: after consuming dirty flags, synced peers receive 0 bytes when idle!
+    consume_ext_bed_zero_dirty(host_st, wire, post_reset_len);
+    assert(encode_ext_bed_seq_delta_packet(host_st, wire, sizeof(wire)) == 0u);
+    // Single deposit on bed 99 marks ONLY bed 99 dirty (delta = 1 record = 44 B; full snapshot = 2 records = 80 B).
+    assert(ext_bed_deposit_accept(host_st, 99u, 10u, 1u, false));
+    const size_t full_len = encode_ext_bed_seq_packet(host_st, wire, sizeof(wire));
+    assert(full_len == sizeof(ExtBedSeqHeader) + 2u * sizeof(ExtBedSeqEntry));
+    const size_t delta_len = encode_ext_bed_seq_delta_packet(host_st, wire, sizeof(wire));
+    assert(delta_len == sizeof(ExtBedSeqHeader) + 1u * sizeof(ExtBedSeqEntry));
+    consume_ext_bed_zero_dirty(host_st, wire, delta_len);
+    assert(encode_ext_bed_seq_delta_packet(host_st, wire, sizeof(wire)) == 0u);
 }
 
 void test_ghost_0b_stack_soa_differential_oracle() {
@@ -774,6 +786,43 @@ void test_transport_backoff_budget_and_shedding() {
     assert(should_shed_packet(0x0Bu, 48u * 1024u, 0u));
     assert(should_shed_packet(0x0Bu, 24u * 1024u, 24u * 1024u));
     assert(should_shed_packet(0x0Bu, 128u * 1024u, 64u * 1024u));
+
+    // 5b. Intra-tick TX queue accounting prevents 1-tick overshoot after large 0x0C bursts.
+    {
+        MpSharedState qst{};
+        clear_shared_state_for_slot(qst, -1);
+        qst.peer_queued_bytes[5] = 16u * 1024u;
+        qst.peer_reliable_queued_bytes[5] = 12u * 1024u;
+        assert(!should_shed_packet(
+            0x0Bu,
+            effective_peer_queued_bytes(qst.peer_queued_bytes[5], qst.peer_tick_tx_bytes[5]),
+            effective_peer_queued_bytes(qst.peer_reliable_queued_bytes[5], qst.peer_tick_tx_reliable_bytes[5])
+        ));
+        // Enqueue a 14 KiB reliable 0x0C block on lane 1 within the same tick -> immediate 0x0B shedding!
+        record_peer_tick_tx(qst, 5u, 1u, 14u * 1024u);
+        assert(should_shed_packet(
+            0x0Bu,
+            effective_peer_queued_bytes(qst.peer_queued_bytes[5], qst.peer_tick_tx_bytes[5]),
+            effective_peer_queued_bytes(qst.peer_reliable_queued_bytes[5], qst.peer_tick_tx_reliable_bytes[5])
+        ));
+        // Critical packets still NEVER shed even with high intra-tick TX.
+        assert(!should_shed_packet(
+            0x07u,
+            effective_peer_queued_bytes(qst.peer_queued_bytes[5], qst.peer_tick_tx_bytes[5]),
+            effective_peer_queued_bytes(qst.peer_reliable_queued_bytes[5], qst.peer_tick_tx_reliable_bytes[5])
+        ));
+        // Fresh Steam RealTimeStatus refresh resets intra-tick accumulator cleanly.
+        ConnInfoLimiter qlim{};
+        qlim.reset();
+        qlim.bind_handle_to_slot(555u, 5u, &qst);
+        qlim.record_queue_depth(555u, 8u * 1024u, 4u * 1024u, &qst);
+        assert(qst.peer_tick_tx_bytes[5] == 0u && qst.peer_tick_tx_reliable_bytes[5] == 0u);
+        assert(!should_shed_packet(
+            0x0Bu,
+            effective_peer_queued_bytes(qst.peer_queued_bytes[5], qst.peer_tick_tx_bytes[5]),
+            effective_peer_queued_bytes(qst.peer_reliable_queued_bytes[5], qst.peer_tick_tx_reliable_bytes[5])
+        ));
+    }
 
     // 6. 1 Hz ConnInfoLimiter + outbound queue caching into MpSharedState.
     ConnInfoLimiter lim{};

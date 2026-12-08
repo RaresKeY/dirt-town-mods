@@ -74,13 +74,19 @@ struct MpSharedState {
     uint16_t last_sent_p2p_mask16;
     uint16_t peer_p2p_mask16[kMaxPlayers];
     uint8_t peer_ext_p2p_capable[kMaxPlayers];
-    // Cached outbound queued bytes per peer slot (populated by 1 Hz conninfo hook).
+    // Cached outbound queued bytes per peer slot (populated by 1 Hz conninfo hook)
+    // plus intra-tick TX accumulator cleared on each Steam RealTimeStatus refresh.
     uint32_t peer_queued_bytes[kMaxPlayers];
     uint32_t peer_reliable_queued_bytes[kMaxPlayers];
+    uint32_t peer_tick_tx_bytes[kMaxPlayers];
+    uint32_t peer_tick_tx_reliable_bytes[kMaxPlayers];
+    // Per-peer flag: 1 once the peer has received an initial full 0xF2 snapshot (enables delta-only 0xF2).
+    uint8_t peer_f2_synced[kMaxPlayers];
     // Extended bed deposit_seq for slots 8..15 (slot - 8) across up to 512 beds.
     uint32_t ext_bed_seq[kMaxExtBeds][8];
-    // Per-bed dirty flag set when slot 8..15 seqs are cleared to 0 so 0xF2 broadcasts explicit resets.
+    // Per-bed dirty flags: zero_dirty forces explicit zero broadcast; delta_dirty marks changed beds.
     uint8_t ext_bed_zero_dirty[kMaxExtBeds];
+    uint8_t ext_bed_delta_dirty[kMaxExtBeds];
     uint32_t ext_bed_count;
 };
 
@@ -134,6 +140,7 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api);
 void reset_mp_terrain_session_caches();
 void reset_mp_terrain_peer_dedup_cache();
 void reset_mp_ghost_session_caches();
+void reset_mp_chain_net_session_caches();
 #endif
 
 } // namespace dt_mp_opt

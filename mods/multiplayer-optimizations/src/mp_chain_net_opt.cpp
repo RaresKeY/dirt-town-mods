@@ -58,6 +58,7 @@ constexpr MpChainNetProfile kMpChainNet27140130 = {
 };
 
 const MpChainNetProfile* g_chain_net_prof = &kMpChainNet27184849;
+dt_mp_opt::ChainOwnerHistory g_chain_owner_history{};
 
 } // namespace
 
@@ -141,24 +142,56 @@ __attribute__((naked)) void dt_chain_host_lease_asm() {
     );
 }
 
+// Pure integer helper called from dt_chain_line_pull_owner_asm (enforced general-regs-only).
+__attribute__((target("general-regs-only")))
+uint8_t DT_WIN_ABI dt_chain_eval_line_pull_gate(
+    const uint8_t* world,
+    const uint8_t* chain_end,
+    int32_t cur_owner
+) {
+    if (!world || !chain_end)
+        return 0u;
+    const int32_t sender_slot = *reinterpret_cast<const int32_t*>(chain_end + 0x294u);
+    const int32_t pull_tick = *reinterpret_cast<const int32_t*>(chain_end + 0x29Cu);
+    const int32_t world_tick = *reinterpret_cast<const int32_t*>(world + g_chain_net_prof->off_world_tick);
+    return g_chain_owner_history.evaluate_line_pull_gate(
+        reinterpret_cast<uintptr_t>(chain_end),
+        cur_owner,
+        sender_slot,
+        world_tick,
+        pull_tick
+    ) ? 1u : 0u;
+}
+
 // Replaces the 9-byte sender_slot == cur_owner gate in ChainApplyLinePull.
 // Entry: %rax = World*, %r11 = chain + end*4, %ecx = cur_owner.
-// Clobbers only %edx (overwritten at accept target, unused at reject target).
+// Preserves %rax, %rcx, %r8..%r11, all callee-saved regs, and all XMM/YMM regs; clobbers only %edx.
 __attribute__((naked)) void dt_chain_line_pull_owner_asm() {
     __asm__ __volatile__(
-        "cmpl %%ecx, 0x294(%%r11)\n\t"
-        "je 1f\n\t"
-        "cmpl $16, 0x294(%%r11)\n\t"
-        "jae 2f\n\t"
-        "movq dt_chain_world_tick_off(%%rip), %%rdx\n\t"
-        "movl (%%rax,%%rdx), %%edx\n\t"
-        "subl 0x29c(%%r11), %%edx\n\t"
-        "cmpl $15, %%edx\n\t"
-        "ja 2f\n\t"
+        "pushq %%rax\n\t"
+        "pushq %%rcx\n\t"
+        "pushq %%r8\n\t"
+        "pushq %%r9\n\t"
+        "pushq %%r10\n\t"
+        "pushq %%r11\n\t"
+        "subq $0x20, %%rsp\n\t"
+        "movl %%ecx, %%r8d\n\t"
+        "movq %%r11, %%rdx\n\t"
+        "movq %%rax, %%rcx\n\t"
+        "call dt_chain_eval_line_pull_gate\n\t"
+        "movzbl %%al, %%edx\n\t"
+        "addq $0x20, %%rsp\n\t"
+        "popq %%r11\n\t"
+        "popq %%r10\n\t"
+        "popq %%r9\n\t"
+        "popq %%r8\n\t"
+        "popq %%rcx\n\t"
+        "popq %%rax\n\t"
+        "testb %%dl, %%dl\n\t"
+        "jne 1f\n\t"
+        "jmp *dt_chain_line_pull_reject(%%rip)\n\t"
         "1:\n\t"
         "jmp *dt_chain_line_pull_accept(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_chain_line_pull_reject(%%rip)\n\t"
         ::: "memory"
     );
 }
@@ -167,9 +200,15 @@ __attribute__((naked)) void dt_chain_line_pull_owner_asm() {
 
 namespace dt_mp_opt {
 
+void reset_mp_chain_net_session_caches() {
+    g_chain_owner_history.reset();
+}
+
 uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
     if (!api || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
+
+    g_chain_owner_history.reset();
 
     const MpChainNetProfile& p = g_mp_ctx.is_27184849 ? kMpChainNet27184849 : kMpChainNet27140130;
     g_chain_net_prof = &p;

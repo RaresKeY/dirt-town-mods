@@ -59,6 +59,14 @@ constexpr size_t kPkt07CohortSlots = 4u;
 constexpr size_t kPkt07CohortMaxRawBytes = 64u * 1024u;
 constexpr size_t kPkt07CohortMaxWireBytes = 72u * 1024u;
 
+constexpr size_t kPkt0CCohortSlots = 8u;
+constexpr size_t kPkt0CCohortMaxRawBytes = 64u * 1024u;
+constexpr size_t kPkt0CCohortMaxWireBytes = 72u * 1024u;
+
+constexpr size_t kPkt14CohortSlots = 16u;
+constexpr size_t kPkt14CohortMaxRawBytes = kPkt14RawPayloadBytes;
+constexpr size_t kPkt14CohortMaxWireBytes = 4608u;
+
 constexpr size_t kWholeBlockBitsetBlocks = 16384u;
 constexpr size_t kWholeBlockBitsetWords = kWholeBlockBitsetBlocks / 64u;
 constexpr size_t kWholeBlockDedupPeerSlots = 32u;
@@ -402,7 +410,60 @@ inline bool encode_pkt07_raw_planes(
     uint8_t* tail_cursor = raw_out + count * kPkt07PlaneCount;
 
     uint32_t prev_cell_idx = 0u;
-    for (size_t i = 0u; i < count; ++i) {
+    size_t i = 0u;
+
+    // 8-wide L1-tiled AoS -> SoA transpose: replaces 32 strided single-byte stores per cell
+    // with sequential 8-byte writes per byte plane (eliminates cache-set thrashing).
+    for (; i + 8u <= count; i += 8u) {
+        const CellDiffEntry* e[8];
+        for (size_t k = 0u; k < 8u; ++k) {
+            const CellDiffEntry& entry = entries[indices[i + k]];
+            e[k] = &entry;
+            const uint32_t cur_idx = entry.cell_idx;
+            const uint32_t delta = cur_idx - prev_cell_idx;
+            prev_cell_idx = cur_idx;
+
+            plane0[i + k] = static_cast<uint8_t>(delta & 0xFFu);
+            plane1[i + k] = static_cast<uint8_t>((delta >> 8) & 0xFFu);
+            plane2[i + k] = static_cast<uint8_t>((delta >> 16) & 0xFFu);
+            plane3[i + k] = static_cast<uint8_t>((delta >> 24) & 0xFFu);
+
+            const uintptr_t sb = reinterpret_cast<uintptr_t>(entry.sub_beg);
+            const uintptr_t se = reinterpret_cast<uintptr_t>(entry.sub_end);
+            const size_t sub_bytes = (se > sb) ? static_cast<size_t>(se - sb) : 0u;
+            if ((sub_bytes & 31u) != 0u || (sub_bytes >> 5u) > 255u) {
+                out_raw_len = 0u;
+                return false;
+            }
+            sub_count_plane[i + k] = static_cast<uint8_t>(sub_bytes >> 5u);
+            if (sub_bytes != 0u) {
+                terrain_copy_bytes(tail_cursor, entry.sub_beg, sub_bytes);
+                tail_cursor += sub_bytes;
+            }
+        }
+
+        const uint8_t* p0 = e[0]->payload;
+        const uint8_t* p1 = e[1]->payload;
+        const uint8_t* p2 = e[2]->payload;
+        const uint8_t* p3 = e[3]->payload;
+        const uint8_t* p4 = e[4]->payload;
+        const uint8_t* p5 = e[5]->payload;
+        const uint8_t* p6 = e[6]->payload;
+        const uint8_t* p7 = e[7]->payload;
+        for (size_t b = 0u; b < 32u; ++b) {
+            uint8_t* dst = payload_planes + b * count + i;
+            dst[0] = p0[b];
+            dst[1] = p1[b];
+            dst[2] = p2[b];
+            dst[3] = p3[b];
+            dst[4] = p4[b];
+            dst[5] = p5[b];
+            dst[6] = p6[b];
+            dst[7] = p7[b];
+        }
+    }
+
+    for (; i < count; ++i) {
         const CellDiffEntry& entry = entries[indices[i]];
         const uint32_t cur_idx = entry.cell_idx;
         const uint32_t delta = cur_idx - prev_cell_idx;
@@ -577,6 +638,112 @@ struct Pkt07CohortCache {
             terrain_copy_bytes(s.wire_buf, wire, wire_len);
     }
 };
+
+// Generic exact-match LRU cohort wire cache for deflated Packet 0x0C & 0x14 payloads.
+// Eliminates redundant per-peer miniz deflate passes during multi-peer joins and whole-block sync.
+template <size_t kSlots, size_t kMaxRaw, size_t kMaxWire>
+struct DeflateCohortCache {
+    struct Slot {
+        bool valid = false;
+        uint64_t lru_stamp = 0u;
+        uint32_t tag = 0u;
+        uint64_t hash_a = 0u;
+        uint64_t hash_b = 0u;
+        size_t raw_len = 0u;
+        size_t wire_len = 0u;
+        uint8_t raw_buf[kMaxRaw];
+        uint8_t wire_buf[kMaxWire];
+    };
+
+    Slot slots[kSlots];
+    uint64_t clock = 0u;
+    uint64_t hits = 0u;
+    uint64_t misses = 0u;
+
+    void reset() {
+        clock = 0u;
+        hits = 0u;
+        misses = 0u;
+        for (size_t i = 0u; i < kSlots; ++i) {
+            slots[i].valid = false;
+            slots[i].lru_stamp = 0u;
+            slots[i].raw_len = 0u;
+            slots[i].wire_len = 0u;
+        }
+    }
+
+    const uint8_t* lookup(
+        uint32_t tag,
+        const uint8_t* raw,
+        size_t raw_len,
+        size_t& out_wire_len,
+        uint64_t& out_hash_a,
+        uint64_t& out_hash_b
+    ) {
+        out_wire_len = 0u;
+        if (raw_len > kMaxRaw) {
+            out_hash_a = 0u;
+            out_hash_b = 0u;
+            ++misses;
+            return nullptr;
+        }
+        hash_pkt07_key(tag, 0u, static_cast<uint32_t>(raw_len), raw, raw_len, out_hash_a, out_hash_b);
+        for (size_t i = 0u; i < kSlots; ++i) {
+            Slot& s = slots[i];
+            if (!s.valid)
+                continue;
+            if (s.tag != tag || s.raw_len != raw_len || s.hash_a != out_hash_a || s.hash_b != out_hash_b)
+                continue;
+            if (raw_len == 0u || terrain_bytes_equal(s.raw_buf, raw, raw_len)) {
+                s.lru_stamp = ++clock;
+                out_wire_len = s.wire_len;
+                ++hits;
+                return s.wire_buf;
+            }
+        }
+        ++misses;
+        return nullptr;
+    }
+
+    void store(
+        uint32_t tag,
+        uint64_t hash_a,
+        uint64_t hash_b,
+        const uint8_t* raw,
+        size_t raw_len,
+        const uint8_t* wire,
+        size_t wire_len
+    ) {
+        if (raw_len > kMaxRaw || wire_len > kMaxWire || wire_len == 0u)
+            return;
+        size_t victim = 0u;
+        uint64_t oldest = ~0ull;
+        for (size_t i = 0u; i < kSlots; ++i) {
+            if (!slots[i].valid) {
+                victim = i;
+                break;
+            }
+            if (slots[i].lru_stamp < oldest) {
+                oldest = slots[i].lru_stamp;
+                victim = i;
+            }
+        }
+        Slot& s = slots[victim];
+        s.valid = true;
+        s.lru_stamp = ++clock;
+        s.tag = tag;
+        s.hash_a = hash_a;
+        s.hash_b = hash_b;
+        s.raw_len = raw_len;
+        s.wire_len = wire_len;
+        if (raw_len != 0u)
+            terrain_copy_bytes(s.raw_buf, raw, raw_len);
+        terrain_copy_bytes(s.wire_buf, wire, wire_len);
+    }
+};
+
+using Pkt0CCohortCache = DeflateCohortCache<kPkt0CCohortSlots, kPkt0CCohortMaxRawBytes, kPkt0CCohortMaxWireBytes>;
+using Pkt14CohortCache = DeflateCohortCache<kPkt14CohortSlots, kPkt14CohortMaxRawBytes, kPkt14CohortMaxWireBytes>;
 
 // ---------------------------------------------------------------------------
 // 5. O(1) lazy-resynced per-peer bitset whole-block queue deduplicator

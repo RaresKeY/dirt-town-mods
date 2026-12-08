@@ -309,7 +309,43 @@ inline size_t encode_ext_bed_seq_packet(const MpSharedState& st, uint8_t* out_bu
     return pos;
 }
 
-// Clear zero-reset dirty flags for every bed included in a transmitted 0xF2 packet and trim trailing clean zeros.
+// Encode ONLY beds changed since the last 0xF2 broadcast (delta_dirty or zero_dirty).
+// Returns 0 when no beds changed (zero steady-state reliable channel-0 overhead).
+inline size_t encode_ext_bed_seq_delta_packet(const MpSharedState& st, uint8_t* out_buf, size_t out_cap) {
+    if (!out_buf || out_cap < sizeof(ExtBedSeqHeader))
+        return 0u;
+    uint32_t limit = st.ext_bed_count;
+    if (limit == 0u)
+        return 0u;
+    if (limit > kMaxExtBeds)
+        limit = kMaxExtBeds;
+
+    size_t pos = sizeof(ExtBedSeqHeader);
+    uint16_t count = 0u;
+    for (uint32_t b = 0; b < limit; ++b) {
+        if (st.ext_bed_delta_dirty[b] == 0u && st.ext_bed_zero_dirty[b] == 0u)
+            continue;
+        if (pos + sizeof(ExtBedSeqEntry) > out_cap)
+            break;
+        write_le32(out_buf + pos, b);
+        for (uint32_t i = 0; i < kExtSlots; ++i)
+            write_le32(out_buf + pos + 4u + i * 4u, st.ext_bed_seq[b][i]);
+        pos += sizeof(ExtBedSeqEntry);
+        ++count;
+    }
+    if (count == 0u)
+        return 0u;
+
+    out_buf[0] = kExtOpBedSeq16;
+    out_buf[1] = kExtProtoVersion;
+    write_le16(out_buf + 2u, kExtProtoMagic);
+    write_le16(out_buf + 4u, count);
+    write_le16(out_buf + 6u, 0u);
+    return pos;
+}
+
+// Clear zero-reset and delta dirty flags for every bed included in a transmitted 0xF2 packet
+// and trim trailing clean zero beds.
 inline void consume_ext_bed_zero_dirty(MpSharedState& st, const uint8_t* pkt, size_t len) {
     if (!pkt || len < sizeof(ExtBedSeqHeader))
         return;
@@ -319,14 +355,18 @@ inline void consume_ext_bed_zero_dirty(MpSharedState& st, const uint8_t* pkt, si
     size_t pos = sizeof(ExtBedSeqHeader);
     for (size_t e = 0u; e < n; ++e) {
         const uint32_t bed_idx = read_le32(pkt + pos);
-        if (bed_idx < kMaxExtBeds)
+        if (bed_idx < kMaxExtBeds) {
             st.ext_bed_zero_dirty[bed_idx] = 0u;
+            st.ext_bed_delta_dirty[bed_idx] = 0u;
+        }
         pos += sizeof(ExtBedSeqEntry);
     }
     while (st.ext_bed_count > 0u) {
         const uint32_t last = st.ext_bed_count - 1u;
-        if (last < kMaxExtBeds && (ext_bed_has_nonzero_seq(st, last) || st.ext_bed_zero_dirty[last] != 0u))
+        if (last < kMaxExtBeds &&
+            (ext_bed_has_nonzero_seq(st, last) || st.ext_bed_zero_dirty[last] != 0u || st.ext_bed_delta_dirty[last] != 0u)) {
             break;
+        }
         --st.ext_bed_count;
     }
 }
@@ -361,6 +401,7 @@ inline bool decode_and_apply_ext_bed_seq_packet(
                 any_nz |= v;
             }
             st.ext_bed_zero_dirty[bed_idx] = 0u;
+            st.ext_bed_delta_dirty[bed_idx] = 0u;
             if (any_nz != 0u && bed_idx + 1u > st.ext_bed_count)
                 st.ext_bed_count = bed_idx + 1u;
         }
@@ -392,6 +433,7 @@ inline bool ext_bed_deposit_accept(
 
     cur = pkt_seq;
     st.ext_bed_zero_dirty[bed_idx] = 0u;
+    st.ext_bed_delta_dirty[bed_idx] = 1u;
     if (pkt_seq != 0u && bed_idx + 1u > st.ext_bed_count)
         st.ext_bed_count = bed_idx + 1u;
     return true;
@@ -422,11 +464,15 @@ inline void clear_shared_state_for_slot(MpSharedState& st, int32_t slot) {
             st.peer_ext_p2p_capable[i] = 0u;
             st.peer_queued_bytes[i] = 0u;
             st.peer_reliable_queued_bytes[i] = 0u;
+            st.peer_tick_tx_bytes[i] = 0u;
+            st.peer_tick_tx_reliable_bytes[i] = 0u;
+            st.peer_f2_synced[i] = 0u;
         }
         for (uint32_t b = 0; b < kMaxExtBeds; ++b) {
             for (uint32_t i = 0; i < kExtSlots; ++i)
                 st.ext_bed_seq[b][i] = 0u;
             st.ext_bed_zero_dirty[b] = 0u;
+            st.ext_bed_delta_dirty[b] = 0u;
         }
         st.ext_bed_count = 0u;
         return;
@@ -439,6 +485,9 @@ inline void clear_shared_state_for_slot(MpSharedState& st, int32_t slot) {
         st.peer_ext_p2p_capable[u_slot] = 0u;
         st.peer_queued_bytes[u_slot] = 0u;
         st.peer_reliable_queued_bytes[u_slot] = 0u;
+        st.peer_tick_tx_bytes[u_slot] = 0u;
+        st.peer_tick_tx_reliable_bytes[u_slot] = 0u;
+        st.peer_f2_synced[u_slot] = 0u;
         st.local_p2p_mask16 = static_cast<uint16_t>(st.local_p2p_mask16 & ~slot_bit);
         for (uint32_t other = 0u; other < kMaxPlayers; ++other)
             st.peer_p2p_mask16[other] = static_cast<uint16_t>(st.peer_p2p_mask16[other] & ~slot_bit);
@@ -450,6 +499,7 @@ inline void clear_shared_state_for_slot(MpSharedState& st, int32_t slot) {
             if (st.ext_bed_seq[b][r.index] != 0u) {
                 st.ext_bed_seq[b][r.index] = 0u;
                 st.ext_bed_zero_dirty[b] = 1u;
+                st.ext_bed_delta_dirty[b] = 1u;
             }
         }
     }

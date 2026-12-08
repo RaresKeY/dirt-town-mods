@@ -159,6 +159,31 @@ void test_valley_coop_towing_pingpong_elimination() {
                 stock_flips, opt_flips, opt_detach);
 }
 
+void test_chain_owner_handoff_anchoring() {
+    using namespace dt_mp_opt;
+
+    ChainOwnerHistory hist{};
+    hist.reset();
+    const uintptr_t chain_end = 0x12345670u;
+
+    // Steady-state owner = slot 3: slot 3 accepted; 3rd-party slot 7 rejected even at age 0.
+    assert(hist.evaluate_line_pull_gate(chain_end, 3, 3, 1000, 1000));
+    assert(!hist.evaluate_line_pull_gate(chain_end, 3, 7, 1000, 1000));
+
+    // Ownership transitions slot 3 -> slot 0 at tick 1010:
+    // Outgoing owner (slot 3) gets strictly 15-tick carryover (ticks 1010..1025).
+    assert(hist.evaluate_line_pull_gate(chain_end, 0, 3, 1010, 1010));
+    assert(hist.evaluate_line_pull_gate(chain_end, 0, 3, 1025, 1010));
+    // 3rd-party slot 7 is STILL rejected even during the handoff grace window!
+    assert(!hist.evaluate_line_pull_gate(chain_end, 0, 7, 1010, 1010));
+    // At tick 1026 (16 ticks after handoff), slot 3 is rejected EVEN IF it sends a brand-new pull_tick == 1026!
+    assert(!hist.evaluate_line_pull_gate(chain_end, 0, 3, 1026, 1026));
+    // New owner slot 0 is accepted cleanly.
+    assert(hist.evaluate_line_pull_gate(chain_end, 0, 0, 1026, 1026));
+
+    std::printf("[PASS] test_chain_owner_handoff_anchoring\n");
+}
+
 } // namespace
 
 int main() {
@@ -166,6 +191,7 @@ int main() {
     test_chain_attachment_scanner();
     test_line_pull_handoff_carryover_bounds();
     test_valley_coop_towing_pingpong_elimination();
+    test_chain_owner_handoff_anchoring();
     std::printf("ALL mp_chain_net_opt tests passed.\n");
     return 0;
 }

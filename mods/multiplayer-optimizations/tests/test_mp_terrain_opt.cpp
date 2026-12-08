@@ -901,6 +901,68 @@ void test_pkt0c_dual_build_wire_headers() {
     std::printf("[PASS] test_pkt0c_dual_build_wire_headers (27184849=17B, 27140130=13B)\n");
 }
 
+void test_pkt0c_and_pkt14_cohort_caches() {
+    auto c0c = std::make_unique<dt_mp_opt::Pkt0CCohortCache>();
+    auto c14 = std::make_unique<dt_mp_opt::Pkt14CohortCache>();
+    c0c->reset();
+    c14->reset();
+
+    // 15 peers receiving 8 identical 0x0C whole blocks -> 8 misses + 112 hits (14x fewer deflates).
+    std::vector<std::vector<uint8_t>> raw0c(8u, std::vector<uint8_t>(20480u, 0u));
+    std::vector<std::vector<uint8_t>> wire0c(8u, std::vector<uint8_t>(9216u, 0u));
+    for (size_t b = 0u; b < 8u; ++b) {
+        for (size_t i = 0u; i < raw0c[b].size(); ++i)
+            raw0c[b][i] = static_cast<uint8_t>((b * 31u + i * 17u) & 0xFFu);
+        for (size_t i = 0u; i < wire0c[b].size(); ++i)
+            wire0c[b][i] = static_cast<uint8_t>((b * 53u + i) & 0xFFu);
+    }
+
+    for (uint32_t peer = 0u; peer < 15u; ++peer) {
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            size_t out_len = 0u;
+            uint64_t ha = 0u, hb = 0u;
+            const uint8_t* hit = c0c->lookup(100u + b, raw0c[b].data(), raw0c[b].size(), out_len, ha, hb);
+            if (peer == 0u) {
+                assert(hit == nullptr);
+                c0c->store(100u + b, ha, hb, raw0c[b].data(), raw0c[b].size(), wire0c[b].data(), wire0c[b].size());
+            } else {
+                assert(hit != nullptr && out_len == wire0c[b].size());
+                assert(std::memcmp(hit, wire0c[b].data(), wire0c[b].size()) == 0);
+            }
+        }
+    }
+    assert(c0c->misses == 8u && c0c->hits == 112u);
+
+    // 1-bit raw mutation MUST miss even with same block_id and length (0% false positives).
+    raw0c[3][12345] ^= 0x01u;
+    size_t out_len = 0u;
+    uint64_t ha = 0u, hb = 0u;
+    assert(c0c->lookup(103u, raw0c[3].data(), raw0c[3].size(), out_len, ha, hb) == nullptr);
+
+    // 15 peers receiving 16 identical 0x14 water blocks -> 16 misses + 224 hits.
+    std::vector<std::vector<uint8_t>> raw14(16u, std::vector<uint8_t>(dt_mp_opt::kPkt14RawPayloadBytes, 0u));
+    std::vector<std::vector<uint8_t>> wire14(16u, std::vector<uint8_t>(1024u, 0u));
+    for (size_t b = 0u; b < 16u; ++b) {
+        raw14[b][0] = static_cast<uint8_t>(b + 1u);
+        raw14[b][4095] = static_cast<uint8_t>(0xF0u - b);
+        wire14[b][0] = static_cast<uint8_t>(0x80u + b);
+    }
+    for (uint32_t peer = 0u; peer < 15u; ++peer) {
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            const uint8_t* hit = c14->lookup(200u + b, raw14[b].data(), raw14[b].size(), out_len, ha, hb);
+            if (peer == 0u) {
+                assert(hit == nullptr);
+                c14->store(200u + b, ha, hb, raw14[b].data(), raw14[b].size(), wire14[b].data(), wire14[b].size());
+            } else {
+                assert(hit != nullptr && out_len == wire14[b].size());
+                assert(std::memcmp(hit, wire14[b].data(), wire14[b].size()) == 0);
+            }
+        }
+    }
+    assert(c14->misses == 16u && c14->hits == 224u);
+    std::printf("[PASS] test_pkt0c_and_pkt14_cohort_caches (0x0C hits=112/112, 0x14 hits=224/224)\n");
+}
+
 } // namespace
 
 int main() {
@@ -910,6 +972,7 @@ int main() {
     test_pooled_deflate_slot();
     test_whole_block_dedup_oracle_and_bench();
     test_pkt0c_dual_build_wire_headers();
+    test_pkt0c_and_pkt14_cohort_caches();
     std::printf("ALL mp_terrain_opt host tests PASSED.\n");
     return 0;
 }
