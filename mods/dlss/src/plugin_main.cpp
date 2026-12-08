@@ -196,6 +196,10 @@ void* dt_ptr_dt_release_gpu_shader = nullptr;
 void* dt_ptr_dt_end_render = nullptr;
 void* dt_ptr_dt_acquire_cmdbuf = nullptr;
 void* dt_ptr_dt_push_fragment_uniform = nullptr;
+void* dt_ptr_dt_begin_copy_pass = nullptr;
+void* dt_ptr_dt_copy_texture_to_texture = nullptr;
+void* dt_ptr_dt_end_copy_pass = nullptr;
+void* dt_ptr_dt_get_window_flags = nullptr;
 
 void* dt_ptr_dt_stock_mesh_draw = nullptr;
 void* dt_ptr_dt_stock_vertex_uniform = nullptr;
@@ -444,6 +448,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_end_render = api->resolve_rva(0x135C620u + td);
     dt_ptr_dt_acquire_cmdbuf = api->resolve_rva(0x135BC80u + td);
     dt_ptr_dt_push_fragment_uniform = api->resolve_rva(0x135E710u + td);
+    dt_ptr_dt_begin_copy_pass = api->resolve_rva(0x135BD70u + td);
+    dt_ptr_dt_copy_texture_to_texture = api->resolve_rva(0x135C0E0u + td);
+    dt_ptr_dt_end_copy_pass = api->resolve_rva(0x135C610u + td);
+    dt_ptr_dt_get_window_flags = api->resolve_rva(0x135DDA0u + td);
 
     dt_ptr_dt_stock_mesh_draw = api->resolve_rva(tbl->mesh_draw);
     dt_ptr_dt_stock_vertex_uniform = api->resolve_rva(0x135E720u + td);

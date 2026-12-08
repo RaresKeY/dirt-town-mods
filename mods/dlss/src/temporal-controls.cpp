@@ -123,6 +123,12 @@ void format_dlss_preset_preview(uint32_t choice, const DetectedNvidiaGpu& gpu, b
         case dlss_choice_j:
             copy_str(out, cap, "Preset J (Legacy)");
             break;
+        case dlss_choice_e:
+            copy_str(out, cap, "Preset E (Fast CNN)");
+            break;
+        case dlss_choice_f:
+            copy_str(out, cap, "Preset F (CNN)");
+            break;
         case dlss_choice_default:
             copy_str(out, cap, "Driver Default");
             break;
@@ -170,11 +176,15 @@ void draw_dlss_preset_row(Point origin, float row_height, float fraction, const 
             const char* k_lbl = dlss_arch_prefers_k(arch)
                 ? "Preset K - Fast FP16 (Recommended)###dt_dp_k"
                 : "Preset K - Fast FP16 (Best RTX 20/30)###dt_dp_k";
+            const char* e_lbl = dlss_arch_prefers_k(arch)
+                ? "Preset E - Fast CNN (Max FPS RTX 20/30)###dt_dp_e"
+                : "Preset E - Fast CNN (Legacy)###dt_dp_e";
             const char* m_lbl = dlss_arch_prefers_m(arch)
                 ? "Preset M - Transformer v2 (Recommended)###dt_dp_m"
                 : "Preset M - Transformer v2 (Best RTX 40/50)###dt_dp_m";
             item(dlss_choice_auto, auto_lbl);
             item(dlss_choice_k, k_lbl);
+            item(dlss_choice_e, e_lbl);
             item(dlss_choice_m, m_lbl);
             item(dlss_choice_l, "Preset L - 4K Ultra Performance###dt_dp_l");
             item(dlss_choice_j, "Preset J - Legacy Transformer###dt_dp_j");

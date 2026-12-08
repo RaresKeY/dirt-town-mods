@@ -55,6 +55,10 @@ THUNK dt_release_gpu_shader
 THUNK dt_end_render
 THUNK dt_acquire_cmdbuf
 THUNK dt_push_fragment_uniform
+THUNK dt_begin_copy_pass
+THUNK dt_copy_texture_to_texture
+THUNK dt_end_copy_pass
+THUNK dt_get_window_flags
 
 /* Game engine, mesh, settings, and UI functions */
 THUNK dt_stock_mesh_draw

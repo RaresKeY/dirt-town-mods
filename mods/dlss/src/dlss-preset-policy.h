@@ -22,6 +22,8 @@ enum DlssGpuArch : uint8_t {
 enum DlssPresetChoice : uint32_t {
     dlss_choice_auto = 0u,
     dlss_choice_default = 1u,
+    dlss_choice_e = 5u,
+    dlss_choice_f = 6u,
     dlss_choice_j = 10u,
     dlss_choice_k = 11u,
     dlss_choice_l = 12u,
@@ -39,6 +41,8 @@ struct DetectedNvidiaGpu {
 inline constexpr bool is_valid_dlss_preset_choice(uint32_t choice) {
     return choice == dlss_choice_auto
         || choice == dlss_choice_default
+        || choice == dlss_choice_e
+        || choice == dlss_choice_f
         || choice == dlss_choice_j
         || choice == dlss_choice_k
         || choice == dlss_choice_l
@@ -74,7 +78,8 @@ inline constexpr bool dlss_arch_prefers_m(DlssGpuArch arch) {
 inline constexpr uint32_t choice_to_explicit_ngx_preset(uint32_t choice) {
     if (choice == dlss_choice_default)
         return 0u;
-    if (choice == dlss_choice_j || choice == dlss_choice_k
+    if (choice == dlss_choice_e || choice == dlss_choice_f
+        || choice == dlss_choice_j || choice == dlss_choice_k
         || choice == dlss_choice_l || choice == dlss_choice_m)
         return choice;
     return 0xFFFFFFFFu;
@@ -119,6 +124,14 @@ inline bool dlss_token_equals(const char* value, uint32_t length, const char* to
 inline bool parse_dlss_preset_env_token(const char* value, uint32_t length, uint32_t& out_ngx_preset) {
     if (!value || length == 0u)
         return false;
+    if (dlss_token_equals(value, length, "e") || dlss_token_equals(value, length, "5")) {
+        out_ngx_preset = 5u;
+        return true;
+    }
+    if (dlss_token_equals(value, length, "f") || dlss_token_equals(value, length, "6")) {
+        out_ngx_preset = 6u;
+        return true;
+    }
     if (dlss_token_equals(value, length, "j") || dlss_token_equals(value, length, "10")) {
         out_ngx_preset = 10u;
         return true;
@@ -144,6 +157,8 @@ inline bool parse_dlss_preset_env_token(const char* value, uint32_t length, uint
 
 inline const char* dlss_preset_short_letter(uint32_t ngx_preset) {
     switch (ngx_preset) {
+        case 5u:  return "E";
+        case 6u:  return "F";
         case 10u: return "J";
         case 11u: return "K";
         case 12u: return "L";

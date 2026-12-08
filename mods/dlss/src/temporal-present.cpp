@@ -25,11 +25,22 @@ struct Transition {
 };
 static_assert(sizeof(Transition) == 32);
 
+struct GpuTextureLocation {
+    void* texture;
+    uint32_t mip_level, layer, x, y, z;
+};
+static_assert(sizeof(GpuTextureLocation) == 32);
+
 struct TemporalRuntime {
     uint64_t attempt_sequence;
     uint32_t failed_providers;
+    uint32_t output_format;
+    uint8_t bgra8_failed;
+    uint8_t fp16_env_checked;
+    uint8_t force_fp16;
+    uint8_t reserved_pad[5];
 };
-static_assert(sizeof(TemporalRuntime) == 16);
+static_assert(sizeof(TemporalRuntime) == 24);
 
 struct JitterSequence {
     float offsets[max_temporal_jitter_phases][2];
@@ -54,7 +65,7 @@ constexpr JitterSequence make_jitter_sequence() {
     return sequence;
 }
 
-constexpr uint32_t rgba16_float = 29, rgba8_unorm = 4;
+constexpr uint32_t rgba16_float = 29, rgba8_unorm = 4, bgra8_unorm = 12;
 extern "C" uint32_t dt_off_renderer_tail;
 
 constexpr uint32_t storage_write_and_sample = 0x21;
@@ -88,6 +99,11 @@ GAME_ABI bool dt_stock_submit(void*);
 GAME_ABI bool dt_stock_wait_acquire(void*, void*, void**, uint32_t*, uint32_t*);
 GAME_ABI bool dt_stock_allowed_frames(void*, uint32_t);
 GAME_ABI bool dt_stock_wait_swapchain(void*, void*);
+GAME_ABI void* dt_begin_copy_pass(void*);
+GAME_ABI void dt_copy_texture_to_texture(void*, const GpuTextureLocation*, const GpuTextureLocation*,
+                                         uint32_t, uint32_t, uint32_t, bool);
+GAME_ABI void dt_end_copy_pass(void*);
+GAME_ABI uint64_t dt_get_window_flags(void*);
 }
 
 void temporal_output_state(void* native, uint32_t before, uint32_t after) {
@@ -224,7 +240,19 @@ static bool retire(TemporalPresent& present) {
     if (present.output)
         dt_release_texture(present.sdl_device, present.output);
     present.output = nullptr;
+    dt_temporal_runtime.output_format = 0;
     return true;
+}
+
+static bool force_fp16_output() {
+    auto& rt = dt_temporal_runtime;
+    if (!rt.fp16_env_checked) {
+        char env[8]{};
+        const uint32_t len = dt_get_env("DT_DLSS_OUTPUT_FP16", env, sizeof(env));
+        rt.force_fp16 = (len > 0 && env[0] == '1') ? 1u : 0u;
+        rt.fp16_env_checked = 1u;
+    }
+    return rt.force_fp16 != 0u;
 }
 
 static void provider_failure(uint32_t status) {
@@ -233,27 +261,33 @@ static void provider_failure(uint32_t status) {
     dt_temporal_present.last_sequence = 0;
 }
 
-static void* upscale(void* command, void* color, void* depth, TemporalMode mode) {
+static void* upscale(void* command, void* color, void* depth, TemporalMode mode, uint32_t dst_format) {
     auto& present = dt_temporal_present;
     const auto& frame = dt_view_history;
     const auto& motion = dt_motion_state;
     auto& active = dt_temporal_meta.active_provider;
-    dt_temporal_runtime.attempt_sequence = frame.sequence;
+    auto& rt = dt_temporal_runtime;
+    rt.attempt_sequence = frame.sequence;
     if (present.sdl_device && present.sdl_device != motion.device) {
         present.status = 4;
         return nullptr;
     }
     present.sdl_device = motion.device;
 
+    const uint32_t desired_format =
+        (!force_fp16_output() && !rt.bgra8_failed && dst_format == bgra8_unorm)
+            ? bgra8_unorm
+            : rgba16_float;
 #ifdef DT_PRESENT_NGX
     const bool preset_changed = (active == provider_dlss) && ngx_temporal::preset_dirty();
 #else
     const bool preset_changed = false;
 #endif
+    const bool format_changed = present.output && rt.output_format != desired_format;
     const bool changed = present.render_width != frame.width || present.render_height != frame.height
                       || present.output_width != present.display_width
                       || present.output_height != present.display_height || present.mode != mode
-                      || preset_changed;
+                      || preset_changed || format_changed;
     if (changed || provider_failed(active)) {
         present.status = 5;
         // A failed attempt is retired on the next frame, after SDL submits its command buffer.
@@ -263,7 +297,7 @@ static void* upscale(void* command, void* color, void* depth, TemporalMode mode)
         present.last_counter = 0;
     }
     if (changed) {
-        dt_temporal_runtime.failed_providers = 0;
+        rt.failed_providers = 0;
         present.render_width = frame.width;
         present.render_height = frame.height;
         present.output_width = present.display_width;
@@ -279,28 +313,45 @@ static void* upscale(void* command, void* color, void* depth, TemporalMode mode)
 
     const auto* cmd = static_cast<const unsigned char*>(command);
     void* native = *reinterpret_cast<void* const*>(cmd + 0x120);
-    void* saved_heaps[2];
-    for (unsigned index = 0; index < 2; ++index) {
-        auto* heap = *reinterpret_cast<void* const* const*>(cmd + 0x1e0 + 8 * index);
-        if (!heap)
-            return nullptr;
-        saved_heaps[index] = *heap;
-    }
-    if (!native || !saved_heaps[0] || !saved_heaps[1])
+    if (!native)
         return nullptr;
-    const auto set_heaps = native_method<SetHeaps>(native, 28);
     const bool fresh = !present.output;
     if (fresh) {
+        void* saved_heaps[2];
+        for (unsigned index = 0; index < 2; ++index) {
+            auto* heap = *reinterpret_cast<void* const* const*>(cmd + 0x1e0 + 8 * index);
+            if (!heap)
+                return nullptr;
+            saved_heaps[index] = *heap;
+        }
+        if (!saved_heaps[0] || !saved_heaps[1])
+            return nullptr;
+        const auto set_heaps = native_method<SetHeaps>(native, 28);
         present.status = 5;
         present.latest_create = UINT32_MAX;
-        const TextureInfo info{0, rgba16_float, storage_write_and_sample, present.output_width,
-                               present.output_height, 1, 1, 0, 0};
+        uint32_t chosen_format = desired_format;
+        TextureInfo info{0, chosen_format, storage_write_and_sample, present.output_width,
+                         present.output_height, 1, 1, 0, 0};
         present.output = dt_create_texture(present.sdl_device, &info);
+        if (!present.output && chosen_format == bgra8_unorm) {
+            rt.bgra8_failed = 1u;
+            chosen_format = rgba16_float;
+            info.format = rgba16_float;
+            present.output = dt_create_texture(present.sdl_device, &info);
+        }
         if (!present.output)
             return nullptr;
+        rt.output_format = chosen_format;
         if (!temporal_create(native)) {
             set_heaps(native, 2, saved_heaps);
-            provider_failure(5);
+            if (rt.output_format == bgra8_unorm) {
+                // Retry next frame with rgba16_float after SDL submits this command buffer.
+                rt.bgra8_failed = 1u;
+                present.status = 5;
+                present.last_sequence = 0;
+            } else {
+                provider_failure(5);
+            }
             return nullptr;
         }
         present.jitter_phases = temporal_jitter_phases(*temporal_preset_for_mode(mode), active);
@@ -321,17 +372,48 @@ static void* upscale(void* command, void* color, void* depth, TemporalMode mode)
                        || jittered != present.last_jitter || elapsed_ms > 250.0f;
     present.frame_ms = elapsed_ms > 0.0f && elapsed_ms <= 250.0f ? elapsed_ms : 1000.0f / 60.0f;
     present.latest_evaluate = UINT32_MAX;
+    // ngx_temporal::evaluate() unconditionally restores SDL3's descriptor heaps after sdk.evaluate().
     const bool success = temporal_evaluate({command, native, color, depth, motion.surface}, reset);
-    set_heaps(native, 2, saved_heaps);
     ++present.evaluated;
     if (!success) {
-        provider_failure(6);
+        if (rt.output_format == bgra8_unorm) {
+            rt.bgra8_failed = 1u;
+            present.status = 6;
+            present.last_sequence = 0;
+        } else {
+            provider_failure(6);
+        }
         return nullptr;
     }
     present.resets += reset;
     present.last_jitter = jittered;
     present.last_sequence = frame.sequence;
     return present.output;
+}
+
+static void present_output_to_destination(void* command, const BlitInfo* info, void* output) {
+    const auto& present = dt_temporal_present;
+    const auto* dst_info = static_cast<const TextureInfo*>(info->destination.texture);
+    if (output && dst_info && dt_temporal_runtime.output_format == dst_info->format
+        && present.output_width == info->destination.width
+        && present.output_height == info->destination.height
+        && info->destination.x == 0 && info->destination.y == 0
+        && info->destination.mip == 0 && info->destination.layer == 0
+        && info->destination.width == dst_info->width
+        && info->destination.height == dst_info->height) {
+        if (void* copy_pass = dt_begin_copy_pass(command)) {
+            const GpuTextureLocation src_loc{output, 0, 0, 0, 0, 0};
+            const GpuTextureLocation dst_loc{info->destination.texture, 0, 0, 0, 0, 0};
+            dt_copy_texture_to_texture(copy_pass, &src_loc, &dst_loc,
+                                       present.output_width, present.output_height, 1, false);
+            dt_end_copy_pass(copy_pass);
+            return;
+        }
+    }
+    BlitInfo replacement = *info;
+    replacement.source = {output, 0, 0, 0, 0, present.output_width, present.output_height};
+    replacement.filter = 0; // SDL_GPU_FILTER_NEAREST for 1:1 upscaled output blit
+    dt_stock_blit(command, &replacement);
 }
 
 static uint64_t swapchain_policy_bits() {
@@ -342,7 +424,9 @@ static uint64_t swapchain_policy_bits() {
     // stalling the main loop into 33 ms drops and 100 ms swapchain watchdog resets.
     uint32_t desired_mode = 2u;
     uint32_t desired_frames = 3u;
-    uint32_t bypass = 0u;
+    // Tri-state watchdog poll bypass: 0 = auto (enabled when active & unminimized),
+    // 1 = disabled (DT_BYPASS_WATCHDOG=0), 2 = forced (DT_BYPASS_WATCHDOG=1).
+    uint32_t bypass_mode = 0u;
     char env[24]{};
     const uint32_t len = dt_get_env("DT_SWAPCHAIN_MODE", env, sizeof(env));
     if (len > 0 && len < sizeof(env)) {
@@ -362,11 +446,15 @@ static uint64_t swapchain_policy_bits() {
     }
     char wenv[8]{};
     const uint32_t wlen = dt_get_env("DT_BYPASS_WATCHDOG", wenv, sizeof(wenv));
-    if (wlen > 0 && wenv[0] == '1')
-        bypass = 1u;
+    if (wlen > 0) {
+        if (wenv[0] == '0')
+            bypass_mode = 1u;
+        else if (wenv[0] == '1')
+            bypass_mode = 2u;
+    }
     const uint64_t bits = 1u | (static_cast<uint64_t>(desired_mode & 0xffu) << 1)
                         | (static_cast<uint64_t>(desired_frames & 0xfu) << 9)
-                        | (static_cast<uint64_t>(bypass & 1u) << 13);
+                        | (static_cast<uint64_t>(bypass_mode & 3u) << 13);
     present.reserved[0] = bits;
     return bits;
 }
@@ -429,7 +517,12 @@ extern "C" GAME_ABI bool dt_present_wait_acquire(void* command, void* window, vo
 
 extern "C" GAME_ABI bool dt_present_wait_swapchain(void* renderer, void* window) {
     const uint64_t policy = swapchain_policy_bits();
-    if ((policy >> 13) & 1u)
+    const uint32_t bypass_mode = static_cast<uint32_t>((policy >> 13) & 3u);
+    constexpr uint64_t sdl_window_minimized = 0x40u;
+    const bool minimized = !window || ((dt_get_window_flags(window) & sdl_window_minimized) != 0);
+    const bool bypass_active = !minimized
+        && (bypass_mode == 2u || (bypass_mode == 0u && !temporal_frame_disabled()));
+    if (bypass_active)
         return true;
 #ifdef DT_VERIFY_PRESENT
     int64_t t0 = 0, t1 = 0;
@@ -458,25 +551,34 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
 #endif
         const auto display_width = info->destination.width;
         const auto display_height = info->destination.height;
+        const auto dst_format = static_cast<const TextureInfo*>(info->destination.texture)->format;
         const auto mode = match_mode(frame.width, frame.height, display_width, display_height);
         if (dt_temporal_runtime.attempt_sequence == frame.sequence && command == motion.last_command) {
             // Some scenes blit the same completed image to another matching target.
-            BlitInfo replacement = *info;
             const bool used_present = present.output && present.last_sequence == frame.sequence
                                       && display_width == present.output_width && display_height == present.output_height;
-            if (used_present) {
-                replacement.source = {present.output, 0, 0, 0, 0, present.output_width, present.output_height};
-                replacement.filter = 0; // SDL_GPU_FILTER_NEAREST for 1:1 upscaled output blit
-            } else if (void* fallback_color = dt_fxaa_fallback_color_if_skipped(command, frame.sequence, frame.renderer)) {
-                replacement.source.texture = fallback_color;
-            }
 #ifdef DT_VERIFY_PRESENT
             dt_performance_counter(&t_after_upscale);
+            void* traced_src = info->source.texture;
 #endif
-            dt_stock_blit(command, &replacement);
+            if (used_present) {
+#ifdef DT_VERIFY_PRESENT
+                traced_src = present.output;
+#endif
+                present_output_to_destination(command, info, present.output);
+            } else {
+                BlitInfo replacement = *info;
+                if (void* fallback_color = dt_fxaa_fallback_color_if_skipped(command, frame.sequence, frame.renderer)) {
+                    replacement.source.texture = fallback_color;
+#ifdef DT_VERIFY_PRESENT
+                    traced_src = fallback_color;
+#endif
+                }
+                dt_stock_blit(command, &replacement);
+            }
 #ifdef DT_VERIFY_PRESENT
             dt_performance_counter(&t_after_blit);
-            trace_temporal_blit(replacement.source.texture, info->destination.texture, used_present,
+            trace_temporal_blit(traced_src, info->destination.texture, used_present,
                                 display_width, display_height, t_enter, t_after_upscale, t_after_blit);
 #endif
             return;
@@ -497,21 +599,18 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
             if (temporal_input_matches(color, frame) && temporal_input_matches(depth, frame)
                 && temporal_input_matches(motion.surface, frame)
                 && static_cast<const TextureInfo*>(color)->format == rgba8_unorm) {
-                if (void* output = upscale(command, color, depth, mode)) {
+                if (void* output = upscale(command, color, depth, mode, dst_format)) {
 #ifdef DT_VERIFY_PRESENT
                     measure_temporal_output(command);
                     dt_performance_counter(&t_after_upscale);
 #endif
-                    BlitInfo replacement = *info;
-                    replacement.source = {output, 0, 0, 0, 0, present.output_width, present.output_height};
-                    replacement.filter = 0; // SDL_GPU_FILTER_NEAREST for 1:1 upscaled output blit
                     present.status = 3;
                     present.jitter_enabled = 1;
                     ++present.presented;
                     dt_mip_bias_sync_active(present.sdl_device, present.mode,
                                             present.render_width, present.output_width,
                                             dt_temporal_meta.active_provider == provider_dlss);
-                    dt_stock_blit(command, &replacement);
+                    present_output_to_destination(command, info, output);
 #ifdef DT_VERIFY_PRESENT
                     dt_performance_counter(&t_after_blit);
                     trace_temporal_blit(output, info->destination.texture, true,

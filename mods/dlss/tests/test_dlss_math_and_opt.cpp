@@ -909,12 +909,12 @@ void test_dlss_mip_lod_bias_math_and_filter() {
     expect(dt_dlss::compute_dlss_mip_lod_bias(960, 1920, false) == 0.0f, "DLSS Off at 50% reverts to exact 0.0");
     expect(dt_dlss::compute_dlss_mip_lod_bias(0, 1920, true) == 0.0f, "zero render width -> 0.0");
     expect(dt_dlss::compute_dlss_mip_lod_bias(1920, 0, true) == 0.0f, "zero display width -> 0.0");
-    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1920, 1920, true), -1.0f), "DLAA 100% -> -1.0");
-    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1440, 1920, true), std::log2f(0.75f) - 1.0f), "Ultra Quality 75%");
-    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1280, 1920, true), std::log2f(2.0f / 3.0f) - 1.0f), "Quality 66.7%");
-    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1114, 1920, true), std::log2f(1114.0f / 1920.0f) - 1.0f), "Balanced 58%");
-    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(960, 1920, true), -2.0f), "Performance 50% -> -2.0");
-    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(640, 1920, true), std::log2f(1.0f / 3.0f) - 1.0f), "Ultra Performance 33.3%");
+    expect(dt_dlss::compute_dlss_mip_lod_bias(1920, 1920, true) == 0.0f, "DLAA 100% -> 0.0 (no over-bias)");
+    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1440, 1920, true), std::log2f(0.75f)), "Ultra Quality 75%");
+    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1280, 1920, true), std::log2f(2.0f / 3.0f)), "Quality 66.7%");
+    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(1114, 1920, true), std::log2f(1114.0f / 1920.0f)), "Balanced 58%");
+    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(960, 1920, true), -1.0f), "Performance 50% -> -1.0");
+    expect(near_f(dt_dlss::compute_dlss_mip_lod_bias(640, 1920, true), std::log2f(1.0f / 3.0f)), "Ultra Performance 33.3%");
     expect(dt_dlss::compute_dlss_mip_lod_bias(200, 3840, true) == -3.0f, "extreme low scale clamps to -3.0");
     expect(dt_dlss::compute_dlss_mip_lod_bias(4000, 1000, true) == 0.0f, "supersampling >2x clamps to 0.0");
 
@@ -1049,7 +1049,7 @@ void test_dlss_mip_bias_sampler_cache_lifecycle() {
     expect(out_buf[1].sampler != smp_world && mock.live.count(out_buf[1].sampler) == 1u, "world sampler substituted");
     expect(out_buf[2].sampler != smp_mat && mock.live.count(out_buf[2].sampler) == 1u, "materials sampler substituted");
     const float q_bias = mock.live[out_buf[1].sampler].second.mip_lod_bias;
-    expect(std::fabs(q_bias - (std::log2f(2.0f / 3.0f) - 1.0f)) < 1e-4f, "Quality clone has exact mip_lod_bias");
+    expect(std::fabs(q_bias - std::log2f(2.0f / 3.0f)) < 1e-4f, "Quality clone has exact mip_lod_bias");
 
     // Binding ONLY non-world samplers returns false (zero-copy fast path).
     dt_dlss::SdlGpuTextureSamplerBinding in_nonworld[2] = {
@@ -1066,7 +1066,7 @@ void test_dlss_mip_bias_sampler_cache_lifecycle() {
     cache.sync_active(dev_a, 2u, 960u, 1920u, true, create_fn, release_fn);
     expect(mock.live.size() == 6u, "Performance adds 3 clones (total 6)");
     expect(cache.substitute_bindings(in_mix, 3u, out_buf, 32u), "Performance substitutes");
-    expect(std::fabs(mock.live[out_buf[1].sampler].second.mip_lod_bias - (-2.0f)) < 1e-4f, "Performance clone bias == -2.0");
+    expect(std::fabs(mock.live[out_buf[1].sampler].second.mip_lod_bias - (-1.0f)) < 1e-4f, "Performance clone bias == -1.0");
 
     // Switching back to Quality reuses cached clones (0 new creations).
     const uint64_t created_before = cache.clones_created;

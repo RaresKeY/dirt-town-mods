@@ -41,11 +41,17 @@ static void test_precedence_and_valid_choices() {
     // Valid choice validation rejects corrupt TOML integers.
     assert(is_valid_dlss_preset_choice(dlss_choice_auto));
     assert(is_valid_dlss_preset_choice(dlss_choice_default));
+    assert(is_valid_dlss_preset_choice(dlss_choice_e));
+    assert(is_valid_dlss_preset_choice(dlss_choice_f));
     assert(is_valid_dlss_preset_choice(dlss_choice_j));
     assert(is_valid_dlss_preset_choice(dlss_choice_k));
     assert(is_valid_dlss_preset_choice(dlss_choice_l));
     assert(is_valid_dlss_preset_choice(dlss_choice_m));
-    assert(!is_valid_dlss_preset_choice(2u));
+    for (uint32_t bad = 2u; bad <= 4u; ++bad)
+        assert(!is_valid_dlss_preset_choice(bad));
+    for (uint32_t bad = 7u; bad <= 9u; ++bad)
+        assert(!is_valid_dlss_preset_choice(bad));
+    assert(!is_valid_dlss_preset_choice(14u));
     assert(!is_valid_dlss_preset_choice(99u));
 
     // Auto resolves to K on Turing/Ampere and M on Ada/Blackwell.
@@ -55,6 +61,10 @@ static void test_precedence_and_valid_choices() {
     assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_auto, dlss_gpu_blackwell) == 13u);
 
     // Explicit user UI choice overrides Auto recommendation.
+    assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_e, dlss_gpu_turing) == 5u);
+    assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_e, dlss_gpu_ada) == 5u);
+    assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_f, dlss_gpu_ampere) == 6u);
+    assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_f, dlss_gpu_blackwell) == 6u);
     assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_m, dlss_gpu_turing) == 13u);
     assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_k, dlss_gpu_ada) == 11u);
     assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_l, dlss_gpu_blackwell) == 12u);
@@ -62,9 +72,20 @@ static void test_precedence_and_valid_choices() {
     assert(resolve_dlss_ngx_preset(false, 0u, dlss_choice_default, dlss_gpu_turing) == 0u);
 
     // DT_DLSS_PRESET environment override always wins over user UI choice and Auto.
+    assert(resolve_dlss_ngx_preset(true, 5u, dlss_choice_k, dlss_gpu_turing) == 5u);
+    assert(resolve_dlss_ngx_preset(true, 6u, dlss_choice_auto, dlss_gpu_ada) == 6u);
     assert(resolve_dlss_ngx_preset(true, 10u, dlss_choice_m, dlss_gpu_blackwell) == 10u);
-    assert(resolve_dlss_ngx_preset(true, 0u, dlss_choice_k, dlss_gpu_turing) == 0u);
+    assert(resolve_dlss_ngx_preset(true, 0u, dlss_choice_e, dlss_gpu_turing) == 0u);
     assert(resolve_dlss_ngx_preset(true, 13u, dlss_choice_auto, dlss_gpu_turing) == 13u);
+
+    // Short letter labels for logging and UI.
+    assert(std::strcmp(dlss_preset_short_letter(5u), "E") == 0);
+    assert(std::strcmp(dlss_preset_short_letter(6u), "F") == 0);
+    assert(std::strcmp(dlss_preset_short_letter(10u), "J") == 0);
+    assert(std::strcmp(dlss_preset_short_letter(11u), "K") == 0);
+    assert(std::strcmp(dlss_preset_short_letter(12u), "L") == 0);
+    assert(std::strcmp(dlss_preset_short_letter(13u), "M") == 0);
+    assert(std::strcmp(dlss_preset_short_letter(0u), "Default") == 0);
 }
 
 static void test_live_recreate_hysteresis_and_tokens() {
@@ -73,12 +94,23 @@ static void test_live_recreate_hysteresis_and_tokens() {
     // Requested preset unchanged -> no churn (even if driver fell back internally).
     assert(!should_recreate_ngx_for_preset(true, 13u, 13u));
     assert(!should_recreate_ngx_for_preset(true, 11u, 11u));
+    assert(!should_recreate_ngx_for_preset(true, 5u, 5u));
+    assert(!should_recreate_ngx_for_preset(true, 6u, 6u));
     // User switches preset -> live recreate triggered once.
     assert(should_recreate_ngx_for_preset(true, 11u, 13u));
+    assert(should_recreate_ngx_for_preset(true, 11u, 5u));
+    assert(should_recreate_ngx_for_preset(true, 5u, 11u));
+    assert(should_recreate_ngx_for_preset(true, 5u, 6u));
     assert(should_recreate_ngx_for_preset(true, 13u, 0u));
 
     // Env token parsing (case-insensitive + numeric).
     uint32_t p = 99u;
+    assert(parse_dlss_preset_env_token("e", 1u, p) && p == 5u);
+    assert(parse_dlss_preset_env_token("E", 1u, p) && p == 5u);
+    assert(parse_dlss_preset_env_token("5", 1u, p) && p == 5u);
+    assert(parse_dlss_preset_env_token("f", 1u, p) && p == 6u);
+    assert(parse_dlss_preset_env_token("F", 1u, p) && p == 6u);
+    assert(parse_dlss_preset_env_token("6", 1u, p) && p == 6u);
     assert(parse_dlss_preset_env_token("K", 1u, p) && p == 11u);
     assert(parse_dlss_preset_env_token("m", 1u, p) && p == 13u);
     assert(parse_dlss_preset_env_token("12", 2u, p) && p == 12u);

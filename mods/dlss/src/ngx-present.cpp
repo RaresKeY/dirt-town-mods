@@ -256,7 +256,7 @@ bool create(void* native) {
     set_int(sdk.params, "DLSS.Feature.Create.Flags", low_resolution_vectors | reversed_z);
     set_int(sdk.params, "DLSS.Enable.Output.Subrects", 0);
 
-    // Try selected preset first; fall back to Preset K (11) -> Default (0) if older drivers/DLLs reject Preset M (13).
+    // Try selected preset first; fall back to Preset K (11) -> Default (0) if drivers/DLLs reject Preset M (13) or CNN (E/F).
     const uint32_t candidates[3] = {preset, 11u, 0u};
     for (unsigned i = 0; i < 3; ++i) {
         const uint32_t p = candidates[i];
