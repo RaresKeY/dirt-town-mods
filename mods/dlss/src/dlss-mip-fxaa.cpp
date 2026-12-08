@@ -38,7 +38,8 @@ dt_dlss::DlssMipBiasCache g_mip_cache{};
 dt_dlss::FxaaSkipTracker g_fxaa_tracker{};
 uint8_t g_in_main_scene_post = 0u;
 uint8_t g_mip_env_checked = 0u;
-uint8_t g_mip_env_disabled = 0u;
+uint8_t g_mip_env_override = 0xFFu; // 0xFF = unset, 0 = Balanced, 1 = Full, 2 = Off
+uint8_t g_mip_bias_active = 0u;     // Lock-free fast-path gate (1 iff active_slot > 0 && entry_count > 0)
 uint8_t g_fxaa_env_checked = 0u;
 uint8_t g_fxaa_env_disabled = 0u;
 uint8_t g_logged_mip_active = 0u;
@@ -48,15 +49,40 @@ uint8_t g_logged_fxaa_skip = 0u;
 // causing `fxaa_fs` to execute its 1-tap pass-through copy with A = 1.0f on demand.
 alignas(16) uint8_t g_fxaa_passthrough_view[kViewBlockBytes]{};
 
-bool mip_bias_feature_enabled() {
+bool env_token_eq(const char* value, uint32_t length, const char* tok) {
+    for (uint32_t i = 0u; i < length; ++i) {
+        char c = value[i];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+        if (c != tok[i])
+            return false;
+    }
+    return tok[length] == '\0';
+}
+
+uint8_t resolved_mip_bias_mode() {
     if (!g_mip_env_checked) {
         g_mip_env_checked = 1u;
         char env[16]{};
         const uint32_t len = dt_get_env("DT_DLSS_MIP_BIAS", env, sizeof(env));
-        if (len > 0u && len < sizeof(env) && dt_dlss::env_token_is_disabled(env, len))
-            g_mip_env_disabled = 1u;
+        if (len > 0u && len < sizeof(env)) {
+            if (dt_dlss::env_token_is_disabled(env, len))
+                g_mip_env_override = dt_dlss::kMipBiasOff;
+            else if (env_token_eq(env, len, "full") || env_token_eq(env, len, "1"))
+                g_mip_env_override = dt_dlss::kMipBiasFull;
+            else if (env_token_eq(env, len, "balanced") || env_token_eq(env, len, "half"))
+                g_mip_env_override = dt_dlss::kMipBiasBalanced;
+        }
     }
-    return g_mip_env_disabled == 0u;
+    if (g_mip_env_override != 0xFFu)
+        return g_mip_env_override;
+    const uint8_t ui_mode = temporal_dlss_mip_bias_mode();
+    return ui_mode <= dt_dlss::kMipBiasOff ? ui_mode : dt_dlss::kMipBiasBalanced;
+}
+
+void update_mip_bias_fast_flag() {
+    const uint8_t active = (g_mip_cache.active_slot > 0u && g_mip_cache.entry_count > 0u) ? 1u : 0u;
+    __atomic_store_n(&g_mip_bias_active, active, __ATOMIC_RELEASE);
 }
 
 bool fxaa_skip_feature_enabled() {
@@ -106,9 +132,10 @@ GAME_ABI void dt_end_render(void* pass);
 
 GAME_ABI void* dt_create_sampler_hook(void* device, const dt_dlss::SdlGpuSamplerCreateInfo* info) {
     void* base = dt_stock_create_sampler(device, info);
-    if (base && device && info && mip_bias_feature_enabled()) {
+    if (base && device && info && g_mip_env_override != dt_dlss::kMipBiasOff) {
         SamplerLockGuard lock(g_sampler_lock);
         g_mip_cache.register_sampler(device, base, *info, dt_stock_create_sampler);
+        update_mip_bias_fast_flag();
     }
     return base;
 }
@@ -117,14 +144,16 @@ GAME_ABI void dt_release_sampler_hook(void* device, void* sampler) {
     if (sampler) {
         SamplerLockGuard lock(g_sampler_lock);
         g_mip_cache.unregister_sampler(device, sampler, dt_stock_release_sampler);
+        update_mip_bias_fast_flag();
     }
     dt_stock_release_sampler(device, sampler);
 }
 
 GAME_ABI void dt_bind_fragment_samplers_hook(void* pass, uint32_t first_slot,
                                              const dt_dlss::SdlGpuTextureSamplerBinding* bindings, uint32_t count) {
-    if (!dt_mip_bias_in_scene || !bindings || count == 0u || count > dt_dlss::kMaxSubstitutedBindings
-        || !mip_bias_feature_enabled()) {
+    // Lock-free fast-path: zero atomic spinlock traffic on DLAA (bias 0.0), Off, or non-scene passes.
+    if (!dt_mip_bias_in_scene || !__atomic_load_n(&g_mip_bias_active, __ATOMIC_ACQUIRE)
+        || !bindings || count == 0u || count > dt_dlss::kMaxSubstitutedBindings) {
         dt_stock_bind_fragment_samplers(pass, first_slot, bindings, count);
         return;
     }
@@ -223,10 +252,12 @@ void dt_mip_bias_leave_scene() {
 
 void dt_mip_bias_sync_active(void* sdl_device, uint32_t temporal_mode,
                              uint32_t render_width, uint32_t display_width, bool dlss_active) {
-    const bool enable = dlss_active && mip_bias_feature_enabled();
+    const uint8_t mode = resolved_mip_bias_mode();
+    const bool enable = dlss_active && mode != dt_dlss::kMipBiasOff;
     SamplerLockGuard lock(g_sampler_lock);
     g_mip_cache.sync_active(sdl_device, temporal_mode, render_width, display_width, enable,
-                            dt_stock_create_sampler, dt_stock_release_sampler);
+                            dt_stock_create_sampler, dt_stock_release_sampler, mode);
+    update_mip_bias_fast_flag();
     if (enable && g_mip_cache.active_slot > 0u && !g_logged_mip_active) {
         g_logged_mip_active = 1u;
         dt_dlss_log(DT_LOG_INFO, "DLSS negative mip LOD bias active for world texture samplers");
@@ -237,6 +268,7 @@ void dt_mip_bias_deactivate() {
     dt_mip_bias_in_scene = 0u;
     SamplerLockGuard lock(g_sampler_lock);
     g_mip_cache.deactivate();
+    update_mip_bias_fast_flag();
 }
 
 void dt_mip_bias_destroy_device(void* sdl_device) {
@@ -244,6 +276,7 @@ void dt_mip_bias_destroy_device(void* sdl_device) {
     g_fxaa_tracker.reset();
     SamplerLockGuard lock(g_sampler_lock);
     g_mip_cache.destroy_device(sdl_device, dt_stock_release_sampler);
+    update_mip_bias_fast_flag();
 }
 
 void dt_fxaa_set_in_main_scene_post(bool active) {

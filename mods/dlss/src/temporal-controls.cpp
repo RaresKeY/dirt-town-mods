@@ -3,7 +3,8 @@
 namespace {
 
 struct TemporalControls {
-    bool off, saved_off, frame_off, pad0;
+    bool off, saved_off, frame_off;
+    uint8_t mip_bias_mode; // 0 = Balanced (0.5x log2), 1 = Full (1.0x log2), 2 = Off
     uint32_t dlss_preset_choice;
     uint32_t saved_dlss_preset_choice;
 };
@@ -214,6 +215,10 @@ uint32_t temporal_dlss_preset_choice() {
     return dt_temporal_controls.dlss_preset_choice;
 }
 
+uint8_t temporal_dlss_mip_bias_mode() {
+    return dt_temporal_controls.mip_bias_mode <= 2u ? dt_temporal_controls.mip_bias_mode : 0u;
+}
+
 extern "C" GAME_ABI void dt_temporal_read_settings(const void* table, const TomlKey* stock_key,
                                                    const void* end, uint32_t* render_scale) {
     constexpr char key[] = "dt_upscaler_enabled";
@@ -355,6 +360,21 @@ extern "C" GAME_ABI void dt_temporal_mod_settings_section(float row_height, void
     origin.y += row_height;
     dt_ui_set_cursor(origin);
     draw_dlss_preset_row(origin, row_height, 0.56f, "##DirtTownModSettingsDlssPreset");
+    origin.y += row_height;
+    dt_ui_set_cursor(origin);
+    const char* mip_preview = controls.mip_bias_mode == 2u ? "Off (Max FPS)"
+                            : (controls.mip_bias_mode == 1u ? "Full (1.0x)" : "Balanced (0.5x)");
+    if (begin_row(origin, row_height, 0.56f, "Mip Bias", "##DirtTownModSettingsMipBias", mip_preview)) {
+        const char* labels[3] = {"Balanced (0.5x - Recommended)", "Full (1.0x - Max Sharp)", "Off (Max FPS)"};
+        for (uint8_t m = 0u; m < 3u; ++m) {
+            const bool cur = controls.mip_bias_mode == m;
+            if (dt_ui_selectable(labels[m], cur, 0, {}))
+                controls.mip_bias_mode = m;
+            if (cur)
+                dt_ui_default_focus();
+        }
+        dt_ui_end_combo();
+    }
     dt_ui_set_cursor({origin.x, origin.y + row_height});
 }
 #endif
