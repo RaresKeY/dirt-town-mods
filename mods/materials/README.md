@@ -1,12 +1,12 @@
 # Dirt Town Materials & Shaders
 
-All-in-one visual overhaul plugin and shader pack (`materials.dll` + 26 1K PBR shaders + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Build `27184849`, backwards-compatible with Build `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
+All-in-one visual overhaul plugin and shader pack (`materials.dll` + 29 1K PBR shaders + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Build `27184849`, backwards-compatible with Build `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
 
 ## What's Included in One Mod
 
 - **Ground & Terrain (`1K PBR` / `Procedural` / `Off`)**: Single-pass sharp height-interlocked hex anti-tiled 1K terrain, dirt, gravel, meadow turf, rock, and culvert surfaces (zero repeating grid, mip-safe normal survival), or pure-HLSL procedural ground shading with zero atlas overhead.
 - **Vehicles & Props (`1K PBR` / `Off`)**: Clean satin/enamel paint, bare steel, rubber tires, and equipment parts with realistic micro-wear (preserves Dirt Town's dynamic dirt coat).
-- **Foliage & Trees (`1K PBR` / `Off`)**: 1K pine needles, birch/pine bark, logs, and non-tileable 4-blade authored grass blades (blade-locked triangle UVs via paired `grass_vs` + `grass_fs`/`grass_tuft_fs` with V-fold midrib/vein normal shading).
+- **Foliage & Trees (`1K PBR` / `Off`)**: 1K pine needles, birch/pine bark, logs, and world-space hex-tiled tileable grass (`grass_fs`/`grass_tuft_fs` blended with `needle-litter` macro breakup over stock `grass_vs`).
 - **Particles & Soil (`1K PBR` / `Procedural` / `Off`)**: Motion-locked textured 3D soil clods, grains, clumps, and airborne dust clouds.
 - **Instant `Textures` Toggle (`On` / `Off`)**: Zero-reload next-frame GPU bypass swap persisted to `settings.textures.toml` (`DT_TEXTURES=on|off`).
 - **One-Click Presets (`Materials`)**: Switch live between **1K Combined PBR**, **1K Vehicles & Foliage**, **Procedural Shaders**, **Custom**, and **Off (Stock)** (`DT_MATERIAL_PACK=combined|vehicles|procedural|off`).
@@ -22,7 +22,7 @@ Settings persist automatically to `<game_dir>/dt_materials.toml` and `settings.t
 ## Clean-Room & AI Media Disclosure
 
 - **Zero stock shader redistribution**: All modified DXIL shaders are distributed as verified `DTDP0001` bit-shifted delta patches (`patches/*.dxilpatch` and `patches_procedural/*.dxilpatch`) and reconstructed locally against your own Steam installation. Stock `shaders/*.dxil` files on disk are never overwritten.
-- **AI-assisted 1K texture tiles & authored grass blade sheets**: The 20-layer 1024×1024 `materials.dtmat` GPU PBR atlas uses AI-assisted seamless texture tiles and a non-tileable 4-blade authored grass sheet baked into mipmapped albedo+height and tangent-normal+roughness+metallic arrays. The 7 procedural ground/soil shaders under `patches_procedural/` are 100% hand-authored HLSL math with zero AI-generated media.
+- **AI-assisted 1K texture tiles**: The 20-layer 1024×1024 `materials.dtmat` GPU PBR atlas uses AI-assisted seamless texture tiles baked into mipmapped albedo+height and tangent-normal+roughness+metallic arrays. The 7 procedural ground/soil shaders under `patches_procedural/` are 100% hand-authored HLSL math with zero AI-generated media.
 
 ## Building From Source
 
