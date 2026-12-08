@@ -55,11 +55,14 @@ AUDITED_MODS: tuple[str, ...] = (
     "vehicle-framework",
     "qh400-helicopter",
     "vehicle-optimization",
+    "heavy-shaders",
 )
 
 NON_CONFLICTING_STACKS: dict[str, tuple[str, ...]] = {
-    "dlss-full": tuple(m for m in AUDITED_MODS if m != "fsr"),
-    "fsr-full": tuple(m for m in AUDITED_MODS if m != "dlss"),
+    "dlss-full": tuple(m for m in AUDITED_MODS if m not in ("fsr", "heavy-shaders")),
+    "fsr-full": tuple(m for m in AUDITED_MODS if m not in ("dlss", "heavy-shaders")),
+    "dlss-heavy": tuple(m for m in AUDITED_MODS if m not in ("fsr", "materials")),
+    "fsr-heavy": tuple(m for m in AUDITED_MODS if m not in ("dlss", "materials")),
 }
 
 
@@ -923,6 +926,7 @@ def run_self_test() -> int:
             f"engine-sounds:kBuild{build_id}",
             f"vehicle-framework:kBuild{build_id}",
             f"qh400-helicopter:kBuild{build_id}",
+            f"heavy-shaders:kBuild{build_id}",
         }
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:

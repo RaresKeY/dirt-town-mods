@@ -1,0 +1,16 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DisableThreadLibraryCalls
+    GetModuleFileNameA
+    GetEnvironmentVariableA
+    CreateFileA
+    ReadFile
+    WriteFile
+    CloseHandle
+    FindFirstFileExW
+    FindNextFileW
+    FindClose
+    GetFileAttributesW
+    MoveFileExW
+    VirtualAlloc
+    VirtualFree

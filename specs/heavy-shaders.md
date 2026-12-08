@@ -1,0 +1,77 @@
+# Heavy Shaders & Materials Spec (`mods/heavy-shaders/`)
+
+## 1. Scope & Clean-Room Ownership
+
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`.
+
+- **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas.
+- **Clean-room embedded screen-space passes**: all four SM 6.2 screen-space HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) are authored clean-room under `mods/heavy-shaders/shaders/`, compiled via DXC at build time, and embedded directly into `heavy_shaders.dll` (zero runtime `.dxil` files for Pass D).
+
+## 2. Shared Interface Contracts
+
+### `HeavyParams` (`cb3, space3`, 32 bytes)
+Pushed to fragment uniform slot `3` via `SDL_PushGPUFragmentUniformData` before `SDL_BeginGPURenderPass` and again right before `stock_post` (so every patched vehicle, world, and `outline_fs` shader receives live 1-frame updates):
+
+| Offset | Field | Meaning |
+|---|---|---|
+| `0` | `master_enable` | `0.0` (Off) or `1.0` (On) |
+| `4` | `wear_strength` | `0.0` (Off), `0.55` (Subtle), `1.0` (Standard), `1.45` (Heavy) |
+| `8` | `glass_strength` | `0.0` (Off) or `1.0` (On) |
+| `12` | `pbr_relight` | `0.0` (Off) or `1.0` (On) |
+| `16` | `world_strength` | `0.0` (Stock World) or `1.0` (Cohesive 1K World) |
+| `20` | `outline_interior` | `1.0` (Stock) or `0.45` (Editorial Polish) |
+| `24` | `spec_strength` | `1.0` default |
+| `28` | `reserved` | `0.0` |
+
+### DXBC `PSV0` Reflection (`parse_dxil_psv0_resources`)
+In `SDL_CreateGPUShader` for DXIL fragment shaders, parses `PSV0` for BOTH:
+- `space2` samplers (`rtype == 1`): bumps `num_samplers` for `+2` (1K PBR albedo + normal) and `+3` (1K PBR + `"dt.vehicle_opt"` v1 baked bevel array, with `1×1×1 (128,128,255,0)` fallback).
+- `space3` constant buffers (`rtype == 2`): if `space3_cbuffers > num_uniform_buffers && space3_cbuffers <= 4`, bumps `num_uniform_buffers = space3_cbuffers`.
+
+## 3. Pass A — On-the-Fly CPU Geometry Analyzer (`src/geo_bake.h`)
+
+Hooks `UploadMeshToGPU` VB (`0xBF6AEE` / `0xBB0F6E`) and IB (`0xBF6B14` / `0xBB0F94`, pre-rebased global `uint32_t[]`) to compute an 8 B/vert `GeoVert8` companion vertex buffer automatically for every uploaded mesh (`offset == 0 && byte_size >= 28 && byte_size % 28 == 0 && vert_count <= 524288`):
+
+```cpp
+struct GeoVert8 {
+    uint8_t convexity_inward; // 0..255: convex corner/ridge + 2-ring inward falloff
+    uint8_t cavity_ao;        // 0..255: 255=open, lower=deep concave crease/recess/underbody
+    uint8_t local_height;     // 0..255: normalized Y in rest-pose bounding box
+    uint8_t corner_3face;     // 0..255: 3-face sharp outer corner boost
+    int8_t  bent_nx, bent_ny, bent_nz; // -127..127: area-weighted smooth welded normal
+    int8_t  has_geo;          // 127 (~1.0) on baked meshes, 0 on dummy fallback VB
+};
+```
+
+- **Algorithm**: 0.5 mm quantized spatial welding across hard-edge splits; cyclic triangle deduplication; area-weighted smooth bent normal accumulation; undirected welded-edge dihedral analysis (`signed_bend = 0.5 * dot(n0 - n1, c1 - c0)`); distinct plane triple-product (`|dot(n0, n1 × n2)|`) 3-face outer corner detection; 2-ring inward geodesic propagation (`exp(-edge_len / 0.065)`) past ink outlines; 1-ring crevice AO bleed + welded divergence + low underbody occlusion clamped to `[0.35, 1.0]`.
+- **Pipeline Vertex Layout Extension (`detect_vs_geo_layout` / `extend_vertex_input_state_geo`)**:
+  - `mesh_vs` (`TEXCOORD5/6` FLOAT32, no `SV_InstanceID`): appends VB **slot 2** (`pitch=8`, `loc 5 = UBYTE4_NORM(20)` off 0, `loc 6 = BYTE4_NORM(18)` off 4). When `TEXCOORD3/4` are also declared and `vehicle-optimization` is absent (or skipped adding slot 1), also appends and binds zero-filled dummy **slot 1** (`loc 3 = USHORT2_NORM(27)` off 0, `loc 4 = BYTE4_NORM(18)` off 4).
+  - `part_vs` (`TEXCOORD6/7` FLOAT32 + `SV_InstanceID`): appends VB **slot 3** (`loc 6, 7`) plus optional dummy **slot 2** (`loc 4, 5`) with the same coexistence rule.
+  - Managed via `HandleMap<128, MeshGeoBinding>` + 327,680-vert zero-filled dummy VB fallback + dual-order `PassBindTracker`.
+
+## 4. Pass D — Embedded Screen-Space GTAO, Contact Shadows & Colored Bounce
+
+- Hooked at `scene_post_call` (`0xC2B051 -> 0xC11570` on `27184849`; `0xBE46F7 -> 0xBCBC90` on `27140130`), running prior to `dlss`/`fsr` and `stock_post` (`outline_fs`/bloom/FXAA).
+- Idempotent `depth_tex` preservation patches (`0xBEB301`/`0xBA5771` `4->5` `SAMPLER`; `0xC0B044`/`0xBC57C4` `1->0` `STORE`).
+- **0.00 ms bypass**: skipped completely when `Master Enable = Off` or `GTAO & Contact = Off`.
+- **Pipeline** (when active):
+  1. `gtao_main.hlsl` (`cs_6_2`, 8×8, half-res for Fast/High, full-res for Ultra): reads `nd_tex`, `scene_tex`, and deterministic 64×64 2-channel IGN blue-noise LUT; computes exact slice-normalized Jimenez GTAO (`2×4` Fast/Ultra, `3×4` High, `R = 1.30 m`, grass attenuation `0.35`), 5-step sun contact shadows (`0.05..0.45 m`), and 1-tap linear-decoded colored diffuse bounce into two `RGBA16F` UAVs.
+  2. `gtao_bilateral.hlsl` (`cs_6_2`, H + V): 5-tap cross-bilateral filter with depth (`exp(-|dz| / (0.015*z + 0.02))`) and normal (`pow(saturate(N·N0), 8)`) edge-stopping.
+  3. `SDL_CopyGPUTextureToTexture` (`scene_tex -> scene_copy_tex`) + fullscreen `fullscreen_vs.hlsl`/`heavy_post_apply.hlsl` pass into `scene_tex` (`LOADOP_DONT_CARE`, `STOREOP_STORE`): bilateral-aware 2×2 half-res upsample, gamma-2.2 → linear decode, Jimenez multi-bounce colored AO with sunlit highlight protection, contact shadow darkening, bounce lift, linear → gamma-2.2 re-encode, and bit-for-bit sky passthrough.
+
+## 5. Live UI, Presets & Dual-Build Hooks
+
+- Synchronized controls in **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS**, saved atomically to `<game_dir>/dt_heavy_shaders.toml`, overrideable via `DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off`.
+- Presets: `Full Heavy` *(default)*, `Target Look (Stock Foliage)`, `Vehicles + AO`, `Vehicles Only`, `Off (Stock)`.
+- Instant 1-frame updates via `cb3` for `Master`, `GTAO`, `Vehicle PBR`, `Edge Wear`, `Glass Polish`, and `Outline Polish`; only `World Materials` changes schedule a frame-boundary `ReloadSceneShaders` at `ImGui::Render`.
+
+| Hook / Patch | Type | Build `27184849` | Build `27140130` |
+|---|---|---|---|
+| `depth_tex` usage (`4 -> 5`) | `patch_bytes` (idempotent) | `0xBEB301` | `0xBA5771` |
+| `depth_tex` store (`1 -> 0`) | `patch_bytes` (idempotent) | `0xC0B044` | `0xBC57C4` |
+| `UploadMeshToGPU -> UploadBuffer(verts)` | `hook_call` (chained) | `0xBF6AEE -> 0x13563C0` | `0xBB0F6E -> 0x12E3580` |
+| `UploadMeshToGPU -> UploadBuffer(indices)` | `hook_call` (chained) | `0xBF6B14 -> 0x13563C0` | `0xBB0F94 -> 0x12E3580` |
+| `ReadShader` (×2) | `hook_call` (chained) | `0x1358117`, `0x135824D -> 0x13577C0` | `0x12E5137`, `0x12E525D -> 0x12E47E0` |
+| `ScenePost` (pre-post GTAO + renderer capture) | `hook_call` (chained) | `0xC2B051 -> 0xC11570` | `0xBE46F7 -> 0xBCBC90` |
+| `ImGui::Render` (×4, frame-boundary reload) | `hook_call` (chained) | `0x7BF612`, `0x7CB05A`, `0x82FF5E`, `0x842363 -> 0x18152F0` | `0x78E8F2`, `0x798BDA`, `0x7F7508`, `0x8083B3 -> 0x17A1FB0` |
+| SDL3 GPU thunks (9 chained hooks) | `hook_sdl_thunk` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |

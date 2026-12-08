@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Reproducible builder for Dirt Town Heavy Shaders & Materials (heavy_shaders.dll + .dxilpatch deltas).
+
+Compiles the four embedded clean-room SM 6.2 screen-space HLSL shaders (GTAO + contact shadows +
+colored bounce compute, separable bilateral denoise compute, fullscreen VS, and linear-decoded
+composite PS) with DXC, embeds them into a temporary C++ header, and builds freestanding Win64
+heavy_shaders.dll using Clang + LLD with zero Windows SDK and zero stock game files required.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+MOD_DIR = Path(__file__).resolve().parent
+SRC_DIR = MOD_DIR / "src"
+SHADERS_DIR = MOD_DIR / "shaders"
+REPO_ROOT = MOD_DIR.parent.parent
+if (MOD_DIR / "dxilpatch.py").is_file():
+    sys.path.insert(0, str(MOD_DIR))
+else:
+    sys.path.insert(0, str(REPO_ROOT / "loader"))
+
+import dxilpatch  # noqa: E402
+
+
+def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
+    if len(shader) < 32 or shader[:4] != b"DXBC":
+        raise ValueError("Expected a DXIL container")
+    size, count = struct.unpack_from("<2I", shader, 24)
+    if size != len(shader) or 32 + 4 * count > size:
+        raise ValueError("Invalid DXIL directory")
+    parts: dict[bytes, bytes] = {}
+    for (offset,) in struct.iter_unpack("<I", shader[32:32 + 4 * count]):
+        if not 32 + 4 * count <= offset <= size - 8:
+            raise ValueError("Invalid DXIL part location")
+        name, length = struct.unpack_from("<4sI", shader, offset)
+        if name in parts or offset + 8 + length > size:
+            raise ValueError("Invalid DXIL part bounds")
+        parts[name] = shader[offset + 8:offset + 8 + length]
+    return parts
+
+
+def compile_embedded_shaders(dxc: Path, out_dir: Path, shaders_dir: Path = SHADERS_DIR) -> dict[str, Path]:
+    """Compile all four clean-room Heavy Shaders SM 6.2 HLSL shaders via DXC."""
+    jobs = (
+        ("gtao_main", "cs_6_2", "main", "gtao_main.hlsl", "gtao_main.dxil"),
+        ("gtao_bilateral", "cs_6_2", "main", "gtao_bilateral.hlsl", "gtao_bilateral.dxil"),
+        ("fullscreen_vs", "vs_6_2", "main", "fullscreen_vs.hlsl", "fullscreen_vs.dxil"),
+        ("heavy_post_apply", "ps_6_2", "main", "heavy_post_apply.hlsl", "heavy_post_apply.dxil"),
+    )
+    outputs: dict[str, Path] = {}
+    for key, target, entry, source, dest_name in jobs:
+        dest = out_dir / dest_name
+        subprocess.run(
+            [str(dxc), "-T", target, "-E", entry, "-O3", "-WX", "-Fo", str(dest), str(shaders_dir / source)],
+            check=True,
+        )
+        outputs[key] = dest
+    return outputs
+
+
+def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
+    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
+    specs = (
+        (shaders["gtao_main"], "gtao_main_dxil", 5),
+        (shaders["gtao_bilateral"], "gtao_bilateral_dxil", 5),
+        (shaders["fullscreen_vs"], "fullscreen_vs_dxil", 1),
+        (shaders["heavy_post_apply"], "heavy_post_apply_dxil", 0),
+    )
+    lines = [
+        "#pragma once",
+        "#include <stdint.h>",
+        "namespace heavy_embedded {",
+    ]
+    for path, sym, stage in specs:
+        blob = path.read_bytes()
+        if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path} (expected stage={stage})")
+        lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
+        lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
+        for off in range(0, len(blob), 16):
+            chunk = ", ".join(f"0x{b:02x}" for b in blob[off:off + 16])
+            lines.append(f"    {chunk},")
+        lines.append("};")
+    lines.append("} // namespace heavy_embedded")
+    out_header.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_heavy_shaders_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
+    output_dll = output_dll.expanduser().resolve()
+    output_dll.parent.mkdir(parents=True, exist_ok=True)
+    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else REPO_ROOT / "sdk"
+
+    with tempfile.TemporaryDirectory(prefix="dt-heavy-shaders-dll-") as td:
+        work = Path(td)
+        k32_lib = work / "kernel32.lib"
+        core_obj = work / "heavy_core.obj"
+        rt_obj = work / "heavy_runtime.obj"
+
+        emit_embedded_shaders_header(shaders, work / "heavy_embedded_shaders.h")
+        subprocess.run(
+            ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
+            check=True,
+        )
+        cxx_flags = [
+            "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+            "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
+            "-funwind-tables",
+            f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
+        ]
+        subprocess.run([*cxx_flags, "-c", str(SRC_DIR / "heavy_core.cpp"), "-o", str(core_obj)], check=True)
+        subprocess.run([*cxx_flags, "-c", str(SRC_DIR / "heavy_runtime.cpp"), "-o", str(rt_obj)], check=True)
+        subprocess.run(
+            [
+                "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/machine:x64", "/timestamp:0",
+                f"/out:{output_dll}",
+                str(core_obj), str(rt_obj), str(k32_lib),
+            ],
+            check=True,
+        )
+    return output_dll
+
+
+def _encode_shader_dir(stock_shaders_dir: Path, target_shaders_dir: Path, out_dir: Path) -> list[Path]:
+    stock_shaders_dir = stock_shaders_dir.expanduser().resolve()
+    target_shaders_dir = target_shaders_dir.expanduser().resolve()
+    out_dir = out_dir.expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for target in sorted(target_shaders_dir.glob("*.dxil")):
+        stock = stock_shaders_dir / target.name
+        if not stock.is_file():
+            raise FileNotFoundError(f"Missing stock shader {stock}")
+        patch_bytes = dxilpatch.build_dxil_patch(stock.read_bytes(), target.read_bytes())
+        if dxilpatch.apply_dxil_patch(stock.read_bytes(), patch_bytes) != target.read_bytes():
+            raise RuntimeError(f"Delta round-trip failed for {target.name}")
+        dest = out_dir / f"{target.stem}.dxilpatch"
+        dest.write_bytes(patch_bytes)
+        written.append(dest)
+    if not written:
+        raise ValueError(f"No compiled .dxil shaders found in {target_shaders_dir}")
+    return written
+
+
+def dtmat_mip_bytes(width: int, height: int, version: int) -> int:
+    if version == 2:
+        return ((width + 3) // 4) * ((height + 3) // 4) * 16
+    return width * height * 4
+
+
+def dtmat_expected_data_bytes(width: int, height: int, layers: int, mips: int, arrs: int, version: int) -> int:
+    one_layer = 0
+    mw, mh = width, height
+    for _ in range(mips):
+        one_layer += dtmat_mip_bytes(mw, mh, version)
+        if mw > 1:
+            mw >>= 1
+        if mh > 1:
+            mh >>= 1
+    return one_layer * layers * arrs
+
+
+def validate_dtmat_file(atlas: Path) -> dict[str, int]:
+    if not atlas.is_file():
+        raise FileNotFoundError(f"Missing GPU material atlas {atlas}")
+    size = atlas.stat().st_size
+    if size < 32:
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    with atlas.open("rb") as f:
+        hdr = f.read(32)
+    magic, ver, w, h, layers, mips, arrs, data_bytes = struct.unpack("<4s7I", hdr)
+    if (
+        magic != b"DTMT"
+        or ver not in (1, 2)
+        or w < 16
+        or w > 2048
+        or w != h
+        or (w & (w - 1)) != 0
+        or not (16 <= layers <= 32)
+        or arrs != 2
+        or mips != w.bit_length()
+        or data_bytes != dtmat_expected_data_bytes(w, h, layers, mips, arrs, ver)
+        or data_bytes + 32 != size
+    ):
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    return {
+        "version": ver,
+        "width": w,
+        "height": h,
+        "layers": layers,
+        "mip_levels": mips,
+        "array_count": arrs,
+        "data_bytes": data_bytes,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, help="Output path for heavy_shaders.dll")
+    parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary")
+    parser.add_argument("--stock-shaders", type=Path, help="Stock Dirt Town shaders/ directory")
+    parser.add_argument("--target-pack", type=Path, help="Compiled Heavy Shaders pack dir (shaders/ + materials.dtmat)")
+    parser.add_argument("--patches-out", type=Path, help="Output directory for .dxilpatch files")
+    args = parser.parse_args()
+
+    if args.out:
+        if not args.dxc:
+            parser.error("--dxc is required when building heavy_shaders.dll (--out)")
+        with tempfile.TemporaryDirectory(prefix="dt-heavy-shaders-dxil-") as td:
+            shaders = compile_embedded_shaders(args.dxc.expanduser().resolve(), Path(td))
+            built = build_heavy_shaders_dll(args.out, shaders)
+        print(f"Built {built} ({built.stat().st_size} bytes)")
+
+    if args.stock_shaders and args.target_pack and args.patches_out:
+        pack_dir = args.target_pack.expanduser().resolve()
+        atlas = pack_dir / "materials.dtmat"
+        if atlas.is_file():
+            validate_dtmat_file(atlas)
+        written = _encode_shader_dir(args.stock_shaders, pack_dir / "shaders", args.patches_out)
+        print(f"Encoded {len(written)} .dxilpatch files")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
