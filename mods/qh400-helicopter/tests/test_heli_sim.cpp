@@ -399,13 +399,13 @@ int main() {
             double cpos[3]{};
             float cyaw = 0.0f, cpitch = 0.0f, croll = 0.0f, cfov = 0.0f;
             roll_h.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, cpos, cyaw, cpitch, croll, cfov);
-            // Reconstruct DtCamera cam_right = right0 * cos(roll) - up0 * sin(roll) and compare to airframe right (basis.c0)
+            // Reconstruct DtCamera cam_right = right0 * cos(roll) + up0 * sin(roll) and compare to airframe right (basis.c0)
             qh::Vec3 right0{qh::cosf_fast(cyaw), 0.0f, qh::sinf_fast(cyaw)};
             qh::Vec3 fwd{qh::sinf_fast(cyaw) * qh::cosf_fast(cpitch),
                          qh::sinf_fast(cpitch),
                          -qh::cosf_fast(cyaw) * qh::cosf_fast(cpitch)};
             qh::Vec3 up0 = qh::normalize(qh::cross(right0, fwd));
-            qh::Vec3 cam_right = right0 * qh::cosf_fast(croll) - up0 * qh::sinf_fast(croll);
+            qh::Vec3 cam_right = right0 * qh::cosf_fast(croll) + up0 * qh::sinf_fast(croll);
             check(std::fabs(cam_right.x - roll_h.basis.c0.x) < 2e-3f &&
                   std::fabs(cam_right.y - roll_h.basis.c0.y) < 2e-3f &&
                   std::fabs(cam_right.z - roll_h.basis.c0.z) < 2e-3f,
@@ -418,6 +418,51 @@ int main() {
         float cyaw = 0.0f, cpitch = 0.0f, croll = 1.0f, cfov = 0.0f;
         roll_h.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, cpos, cyaw, cpitch, croll, cfov);
         check(std::fabs(croll) < 1e-5f, "Chase camera stays horizon-stabilized (roll=0)");
+    }
+
+    // 14b) Verify horizontal camera look/orbit (mouse & gamepad) turns right on +dx and left on -dx in both cab & chase
+    {
+        for (bool is_cab : {true, false}) {
+            qh::HeliState ch;
+            ch.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+            ch.occupied = true;
+            ch.cab_camera = is_cab;
+            double cpos[3]{};
+            float yaw0 = 0.0f, yaw_r = 0.0f, yaw_l = 0.0f, cp = 0.0f, cr = 0.0f, cf = 0.0f;
+            ch.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, cpos, yaw0, cp, cr, cf);
+
+            qh::ControlSnapshot in_r{};
+            in_r.mouse_dx = 120.0f; // move mouse right
+            ch.step(1.0f / 60.0f, in_r, flat_terrain, nullptr);
+            ch.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, cpos, yaw_r, cp, cr, cf);
+            check(yaw_r > yaw0 + 0.05f, "Moving mouse right turns camera right (+yaw)");
+
+            qh::ControlSnapshot in_l{};
+            in_l.mouse_dx = -240.0f; // move mouse left past center
+            ch.step(1.0f / 60.0f, in_l, flat_terrain, nullptr);
+            for (int f = 0; f < 30; ++f) {
+                ch.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, cpos, yaw_l, cp, cr, cf);
+            }
+            check(yaw_l < yaw0 - 0.05f, "Moving mouse left turns camera left (-yaw)");
+        }
+    }
+
+    // 14c) Verify pilot hand/foot grip IK targets track collective, cyclic, and pedals
+    {
+        qh::HeliState gh;
+        gh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        qh::Vec3 lh0{}, rh0{}, lf0{}, rf0{};
+        gh.compute_control_grips(lh0, rh0, lf0, rf0);
+
+        gh.collective = 1.0f;
+        gh.cyclic_pitch = 1.0f;
+        gh.cyclic_roll = 1.0f;
+        gh.pedal_cmd = 1.0f;
+        qh::Vec3 lh1{}, rh1{}, lf1{}, rf1{};
+        gh.compute_control_grips(lh1, rh1, lf1, rf1);
+        check(lh1.y > lh0.y + 0.10f, "Collective up raises left-hand grip target");
+        check(rh1.x > rh0.x + 0.08f && rh1.z > rh0.z + 0.08f, "Cyclic back-right moves right-hand grip target back-right");
+        check(lf1.z > lf0.z + 0.03f && rf1.z < rf0.z - 0.03f, "Right pedal shifts left/right foot targets oppositely");
     }
 
     // 15) Verify QH-400 live g_vf_paint[5] -> LightPS cbuffer layout, default no-op, and 5-zone routing

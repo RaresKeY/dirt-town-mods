@@ -218,8 +218,8 @@ struct CollisionProfileDef {
                 d.is_capsule = 0u;
                 d.convex_radius = minf(s.convex_radius, minf(s.half_extents.x, s.half_extents.y) * 0.5f);
             } else if (s.kind == DT_VF_COL_SPHERE) {
-                // Approximate sphere as zero-length capsule with radius = half_extents.x
-                d.extents[0] = 0.001f;
+                // Approximate sphere as near-zero-length capsule with radius = half_extents.x
+                d.extents[0] = 0.01f;
                 d.extents[1] = s.half_extents.x;
                 d.extents[2] = s.half_extents.x;
                 d.is_capsule = 1u;
@@ -444,6 +444,56 @@ inline CollisionContactResult evaluate_terrain_and_water(
                 const float fn = clampf(pen * 42000.0f - pt_vel.y * 3800.0f, 0.0f, 65000.0f);
                 out.force_world.y += fn;
                 out.torque_world += cross(r_w, {0.0f, fn, 0.0f});
+            }
+        }
+
+        // Solid chassis / roll-cage / cab terrain contact (prevents inverted or bottomed-out vehicles from sinking)
+        for (uint32_t i = 0; i < col.shape_count; ++i) {
+            const auto& s = col.shapes[i];
+            if (s.is_dynamic_tool) continue;
+            if (s.kind == DT_VF_COL_TRIGGER_ZONE || s.kind == DT_VF_COL_WALKABLE_DECK || s.kind == DT_VF_COL_SPHERE) {
+                continue;
+            }
+            if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle
+                && pose.visible[s.parent_part_idx] == 0u) {
+                continue;
+            }
+            const Vec3 vp = (s.parent_part_idx >= 0)
+                ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
+                : s.local_pos;
+            Quat vq = s.local_rot;
+            if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle) {
+                vq = quat_normalize(quat_mul(pose.model_space[s.parent_part_idx].rot, s.local_rot));
+            }
+            const Mat3 sm = quat_to_mat3(vq);
+            const Vec3 wx = basis.mul(sm.right());
+            const Vec3 wy = basis.mul(sm.up());
+            const Vec3 wz = basis.mul(sm.forward());
+            float hx = s.half_extents.x, hy = s.half_extents.y, hz = s.half_extents.z;
+            if (s.kind == DT_VF_COL_CAPSULE) {
+                hx = s.half_extents.y;
+                hy = s.half_extents.x + s.half_extents.y;
+                hz = s.half_extents.y;
+            } else if (s.kind == DT_VF_COL_CYLINDER) {
+                hx = s.half_extents.y;
+                hy = s.half_extents.x;
+                hz = s.half_extents.y;
+            }
+            const float half_y_world = absf(wx.y) * hx + absf(wy.y) * hy + absf(wz.y) * hz;
+            const Vec3 r_w = basis.mul(vp);
+            const float gy = terrain_fn(pos.x + r_w.x, pos.z + r_w.z, static_cast<float>(pos.y + r_w.y), world_ctx);
+            if (!isfinite_f(gy)) continue;
+            const float bottom_y = static_cast<float>(pos.y + r_w.y) - half_y_world;
+            const float pen = gy - bottom_y;
+            if (pen > 0.0f) {
+                const Vec3 pt_vel = vel + cross(ang_vel, r_w);
+                const float fn = clampf(pen * 52000.0f - pt_vel.y * 4200.0f, 0.0f, 80000.0f);
+                const float fx = clampf(-pt_vel.x * 1600.0f, -fn * 0.65f, fn * 0.65f);
+                const float fz = clampf(-pt_vel.z * 1600.0f, -fn * 0.65f, fn * 0.65f);
+                const Vec3 f{fx, fn, fz};
+                out.force_world += f;
+                out.torque_world += cross(r_w, f);
+                if (-pen < out.lowest_clearance_m) out.lowest_clearance_m = -pen;
             }
         }
     }
