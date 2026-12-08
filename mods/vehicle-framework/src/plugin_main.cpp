@@ -138,10 +138,25 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_world_control_mode;
     uint32_t off_world_slot_table;
     uint32_t walker_stride;
+    uint32_t off_avatar_jolt_body;
+    uint32_t off_avatar_pos;
     uint32_t off_avatar_riding;
     uint32_t off_net_peers_begin;
     uint32_t off_net_peers_end;
     uint32_t chain_solver_entry_stride;
+    uint32_t jolt_set_active;
+    uint32_t avatar_seat_sync;
+    uint32_t avatar_draw_prep_site;
+    uint32_t avatar_draw_prep_target;
+    uint32_t avatar_tool_draw_prep_site;
+    uint32_t avatar_tool_draw_prep_target;
+    uint32_t avatar_world_step_site;
+    uint32_t avatar_world_step_target;
+    uint32_t walker_step_site;
+    uint32_t walker_local1_site;
+    uint32_t walker_local2_site;
+    uint32_t walker_step_target;
+    uint32_t avatar_jolt_active_site;
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -167,8 +182,11 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x17D8D20u, 0x17DC790u, 0x1B6AFF0u, 0x1063CC0u, 0x5B60u,
     0x27B86E8u,
     0x48C0u, 0x10E70u, 0x153B4u, 0x113A8u,
-    0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B8u, 0x6F80u, 0xF40u,
+    0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B8u, 0x6F80u, 0xDA0u, 0xE80u, 0xF40u,
     0x1440u, 0x1448u, 0xBE0u,
+    0x2FFFA0u, 0x44CE70u,
+    0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u,
+    0x1251010u, 0x1245410u, 0x12459ABu, 0x1245A40u, 0x1245E3Au, 0x124C556u, 0x1260416u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -194,8 +212,11 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x17659E0u, 0x1769450u, 0x1AF2E90u, 0x0u, 0x0u,
     0x272D698u,
     0x4890u, 0x10CD0u, 0x15134u, 0x11168u,
-    0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15138u, 0x6F60u, 0xF20u,
+    0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15138u, 0x6F60u, 0xD80u, 0xE60u, 0xF20u,
     0x1418u, 0x1420u, 0xBC0u,
+    0x2E2A20u, 0x42A9B0u,
+    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u,
+    0x11E68D0u, 0x11DAE20u, 0x11DB3BEu, 0x11DB458u, 0x11DB85Cu, 0x11E1E7Au, 0x11F3C13u,
 };
 
 struct DtCamera {
@@ -227,6 +248,14 @@ struct alignas(32) DtPickCandidate {
     uint32_t pad74[3];
 };
 static_assert(sizeof(DtPickCandidate) == 0x80);
+
+struct alignas(16) DtSeatXform {
+    float r0[4];
+    float r1[4];
+    float fwd[4];
+    double pos[4];
+};
+static_assert(sizeof(DtSeatXform) == 0x50);
 
 struct alignas(16) DtShapeResult {
     void* shape;
@@ -296,6 +325,10 @@ using UiGetIoFn = const uint8_t* (WIN_ABI *)();
 using UiSetNextWindowPosFn = void (WIN_ABI *)(const UiVec2&, int32_t, const UiVec2&);
 using WorldComputeSiteSigFn = uint64_t (WIN_ABI *)(void*);
 using SdlGetKbdStateFn = const bool* (WIN_ABI *)(int*);
+using JoltSetActiveFn = void (WIN_ABI *)(void*, uint32_t, uint8_t);
+using AvatarSeatSyncFn = void (WIN_ABI *)(void*, void*, float, const DtSeatXform*);
+using AvatarWorldFn = void (WIN_ABI *)(void*);
+using WalkerStepFn = void (WIN_ABI *)(void*, uint64_t, uint64_t, uint64_t);
 
 const DtHostApi* g_api = nullptr;
 const VehicleFrameworkBuildTable* g_build = &kBuild27184849;
@@ -313,6 +346,13 @@ void* g_orig_net_recv[3]{};
 void* g_orig_chain_gather = nullptr;
 void* g_orig_chain_endpoint_offset[4]{};
 void* g_orig_chain_validate[10]{};
+void* g_orig_avatar_draw_prep = nullptr;
+void* g_orig_avatar_tool_draw_prep = nullptr;
+void* g_orig_avatar_world_step = nullptr;
+void* g_orig_walker_step = nullptr;
+void* g_orig_walker_local1 = nullptr;
+void* g_orig_walker_local2 = nullptr;
+void* g_orig_avatar_jolt_active = nullptr;
 
 TerrainQueryFn g_query_terrain = nullptr;
 TerrainQueryFn g_query_water = nullptr;
@@ -324,6 +364,8 @@ PhysDestroyBodyFn g_phys_destroy_body = nullptr;
 PhysSetBodyXformFn g_phys_set_body_xform = nullptr;
 PhysGetChainSolverFn g_phys_get_chain_solver = nullptr;
 PhysAddCompoundChildFn g_phys_add_compound_child = nullptr;
+JoltSetActiveFn g_jolt_set_active = nullptr;
+AvatarSeatSyncFn g_avatar_seat_sync = nullptr;
 JphShapeCreateFn g_jph_shape_create = nullptr;
 JphSubDtorFn g_jph_shape_sub_dtor = nullptr;
 JphBcsDtorFn g_jph_bcs_dtor = nullptr;
@@ -391,6 +433,10 @@ bool g_forward_station_open_frame = false;
 bool g_fs_drawer_open = true;
 bool g_mp_sync_requested = false;
 bool g_local_driving_vf_builtin = false;
+void* g_current_local_avatar = nullptr;
+void* g_local_avatar_ptr = nullptr;
+uint32_t g_local_avatar_jolt_id = 0xFFFFFFFFu;
+bool g_in_local_vf_avatar_step = false;
 bool g_key_e_was_down = false;
 bool g_key_q_was_down = false;
 bool g_key_c_was_down = false;
@@ -600,9 +646,13 @@ void jph_release_shape(void* shape) {
     }
 }
 
+inline void* world_physics(void* world) {
+    return world ? (static_cast<uint8_t*>(world) + g_build->off_world_physics) : nullptr;
+}
+
 void destroy_jolt_bodies_cb(uint32_t solid_id, uint32_t walk_id, void* jolt_world_ptr, void*) {
     if (!jolt_world_ptr || jolt_world_ptr != g_active_world || !g_phys_destroy_body) return;
-    void* physics = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(jolt_world_ptr) + g_build->off_world_physics);
+    void* physics = world_physics(jolt_world_ptr);
     if (!physics) return;
     if (solid_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, solid_id);
     if (walk_id != 0xFFFFFFFFu) g_phys_destroy_body(physics, walk_id);
@@ -685,7 +735,7 @@ uint32_t spawn_jolt_kinematic_body(void* physics, void* shape, const dt_vf::Vec3
 }
 
 void sync_all_jolt_bodies(void* world) {
-    void* physics = world ? *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(world) + g_build->off_world_physics) : nullptr;
+    void* physics = world_physics(world);
     for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
         auto& v = g_vf.vehicles[i];
         if (!v.active || !physics || v.blueprint_idx >= g_vf.blueprint_count) {
@@ -884,7 +934,7 @@ void apply_live_chain_solver_forces(void* world) {
         }
     }
     if (!world || !g_phys_get_chain_solver) return;
-    void* physics = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(world) + g_build->off_world_physics);
+    void* physics = world_physics(world);
     if (!physics) return;
     const auto* solver = static_cast<const uint8_t*>(g_phys_get_chain_solver(physics));
     if (!solver) return;
@@ -951,8 +1001,8 @@ void apply_live_chain_solver_forces(void* world) {
     }
 }
 
-bool is_local_avatar_on_foot(void* world) {
-    if (!world || g_build->off_world_walker_pool == 0u) return true;
+void* find_local_avatar(void* world) {
+    if (!world || g_build->off_world_walker_pool == 0u) return nullptr;
     const auto* w = static_cast<const uint8_t*>(world);
     const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + g_build->off_world_local_slot);
     void* avatar = nullptr;
@@ -974,6 +1024,13 @@ bool is_local_avatar_on_foot(void* world) {
     if (!avatar) {
         avatar = *reinterpret_cast<void* const*>(w + g_build->off_world_first_walker);
     }
+    return avatar;
+}
+
+bool is_local_avatar_on_foot(void* world) {
+    if (!world) return true;
+    const auto* w = static_cast<const uint8_t*>(world);
+    void* avatar = find_local_avatar(world);
     if (!avatar) return false;
     // Mirror qh400-helicopter's is_world_player_on_foot(): require control_mode == 2
     // and active machine == avatar in addition to avatar->riding < 0.
@@ -988,6 +1045,121 @@ bool is_local_avatar_on_foot(void* world) {
     if (static_cast<size_t>(active_idx) >= m_count || m_begin[active_idx] != avatar) return false;
     const int32_t riding = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_riding);
     return riding < 0;
+}
+
+void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, double wy, double wz, float yaw_rad) {
+    if (!avatar || !physics || !g_avatar_seat_sync) return;
+    DtSeatXform xf{};
+    const float sy = dt_vf::sinf_fast(yaw_rad);
+    const float cy = dt_vf::cosf_fast(yaw_rad);
+    xf.r0[0] = cy;   xf.r0[2] = sy;
+    xf.r1[1] = 1.0f;
+    xf.fwd[0] = sy;  xf.fwd[2] = -cy;
+    xf.pos[0] = wx;  xf.pos[1] = wy;  xf.pos[2] = wz;  xf.pos[3] = 1.0;
+    g_avatar_seat_sync(avatar, physics, dt, &xf);
+}
+
+void suppress_local_walker_vis(void* av) {
+    if (!av) return;
+    auto* p = static_cast<uint8_t*>(av);
+    *reinterpret_cast<float*>(p + 0x1198u) = 0.0f;
+    p[0x119Cu] = 0u;
+    *reinterpret_cast<float*>(p + 0x11A0u) = 0.0f;
+    *reinterpret_cast<float*>(p + 0x11A4u) = 0.0f;
+    *reinterpret_cast<float*>(p + 0x11A8u) = 0.0f;
+    *reinterpret_cast<float*>(p + 0x11E0u) = 0.0f;
+    p[0x11E4u] = 0u;
+    *reinterpret_cast<uint16_t*>(p + 0x12FCu) = 0u;
+    *reinterpret_cast<int32_t*>(p + 0x14ECu) = 0;
+}
+
+void WIN_ABI hook_avatar_draw_prep(void* world) {
+    auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_draw_prep);
+    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
+    int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
+    int32_t* mode_ptr = (g_local_driving_vf_builtin && world)
+        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
+        : nullptr;
+    int32_t saved_riding = -1;
+    int32_t saved_mode = 2;
+    if (riding_ptr) {
+        saved_riding = *riding_ptr;
+        if (saved_riding < 0) *riding_ptr = 0;
+    }
+    if (mode_ptr) {
+        saved_mode = *mode_ptr;
+        if (saved_mode == 2) *mode_ptr = 1;
+    }
+    if (orig) orig(world);
+    if (mode_ptr) *mode_ptr = saved_mode;
+    if (riding_ptr) *riding_ptr = saved_riding;
+}
+
+void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
+    auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_tool_draw_prep);
+    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
+    int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
+    int32_t* mode_ptr = (g_local_driving_vf_builtin && world)
+        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
+        : nullptr;
+    int32_t saved_riding = -1;
+    int32_t saved_mode = 2;
+    if (riding_ptr) {
+        saved_riding = *riding_ptr;
+        if (saved_riding < 0) *riding_ptr = 0;
+    }
+    if (mode_ptr) {
+        saved_mode = *mode_ptr;
+        if (saved_mode == 2) *mode_ptr = 1;
+    }
+    if (orig) orig(world);
+    if (g_local_driving_vf_builtin && av) {
+        suppress_local_walker_vis(av);
+    }
+    if (mode_ptr) *mode_ptr = saved_mode;
+    if (riding_ptr) *riding_ptr = saved_riding;
+}
+
+void WIN_ABI hook_avatar_world_step(void* world) {
+    auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_world_step);
+    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
+    g_local_avatar_ptr = av;
+    g_local_avatar_jolt_id = av
+        ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(av) + g_build->off_avatar_jolt_body)
+        : 0xFFFFFFFFu;
+    g_in_local_vf_avatar_step = (av != nullptr && g_local_driving_vf_builtin);
+    if (orig) orig(world);
+    g_in_local_vf_avatar_step = false;
+    g_local_avatar_ptr = nullptr;
+    g_local_avatar_jolt_id = 0xFFFFFFFFu;
+}
+
+void WIN_ABI hook_walker_step(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
+    if (g_local_driving_vf_builtin && avatar && (avatar == g_current_local_avatar || (g_in_local_vf_avatar_step && avatar == g_local_avatar_ptr))) {
+        return;
+    }
+    auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_step);
+    if (orig) orig(avatar, a2, a3, a4);
+}
+
+void WIN_ABI hook_walker_local1(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
+    if (g_local_driving_vf_builtin && avatar && avatar == g_current_local_avatar) return;
+    auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_local1);
+    if (orig) orig(avatar, a2, a3, a4);
+}
+
+void WIN_ABI hook_walker_local2(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
+    if (g_local_driving_vf_builtin && avatar && avatar == g_current_local_avatar) return;
+    auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_local2);
+    if (orig) orig(avatar, a2, a3, a4);
+}
+
+void WIN_ABI hook_avatar_jolt_active(void* physics, uint32_t body_id, uint8_t active) {
+    if (g_in_local_vf_avatar_step && body_id == g_local_avatar_jolt_id && body_id != 0xFFFFFFFFu) {
+        active = 0u;
+    }
+    auto orig = reinterpret_cast<JoltSetActiveFn>(g_orig_avatar_jolt_active);
+    if (orig) orig(physics, body_id, active);
 }
 
 // Mask driving keys from stock on-foot walker while seated in a built-in VF vehicle (chainable with qh400!).
@@ -1020,12 +1192,65 @@ bool ui_or_menu_captures_keyboard() {
     return false;
 }
 
+void sync_seated_avatar_frame(void* world, float dt) {
+    if (!world) {
+        g_current_local_avatar = nullptr;
+        return;
+    }
+    void* avatar = find_local_avatar(world);
+    g_current_local_avatar = avatar;
+    if (!avatar) return;
+    const int32_t pslot = g_vf.local_player_slot;
+    for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue;
+        const int32_t seat_idx = v.auth.find_player_seat(pslot);
+        if (seat_idx < 0) continue;
+        void* physics = world_physics(world);
+        if (physics) {
+            const uint32_t av_jolt = *reinterpret_cast<const uint32_t*>(
+                static_cast<const uint8_t*>(avatar) + g_build->off_avatar_jolt_body);
+            if (av_jolt != 0xFFFFFFFFu && g_jolt_set_active) {
+                g_jolt_set_active(physics, av_jolt, 0u);
+            }
+            dt_vf::Vec3 local_seat{0.0f, 0.7f, 0.0f};
+            if (static_cast<uint32_t>(seat_idx) < bp.arrangement.seat_count) {
+                const auto& sd = bp.arrangement.seats[seat_idx];
+                local_seat = (sd.parent_part_idx >= 0)
+                    ? v.pose.point_in_vehicle_space(static_cast<uint32_t>(sd.parent_part_idx), sd.local_pos)
+                    : sd.local_pos;
+            }
+            const dt_vf::Vec3d seat_w = v.pos + dt_vf::quat_to_mat3(v.rot).mul(local_seat);
+            sync_avatar_to_world_pos(avatar, physics, dt, seat_w.x, seat_w.y, seat_w.z, -v.yaw);
+        }
+        return;
+    }
+}
+
 void poll_local_vehicle_controls(void* world, DtCamera* camera) {
     if (!world) {
         g_local_driving_vf_builtin = false;
+        g_current_local_avatar = nullptr;
         return;
     }
     const int32_t pslot = g_vf.local_player_slot;
+    void* avatar = find_local_avatar(world);
+    g_current_local_avatar = avatar;
+    void* physics = world_physics(world);
+    const uint32_t av_jolt = avatar
+        ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_jolt_body)
+        : 0xFFFFFFFFu;
+    dt_vf::Vec3d av_pos = g_last_cam_pos;
+    bool has_av_pos = false;
+    if (avatar) {
+        const auto* p = reinterpret_cast<const double*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_pos);
+        if (dt_vf::isfinite_d(p[0]) && dt_vf::isfinite_d(p[1]) && dt_vf::isfinite_d(p[2])) {
+            av_pos = {p[0], p[1], p[2]};
+            has_av_pos = true;
+        }
+    }
 
     // Locate any built-in framework vehicle currently occupied by local player
     int32_t driven_slot = -1;
@@ -1068,7 +1293,11 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
             auto& v = g_vf.vehicles[driven_slot];
             if (v.auth.driver_slot == pslot) v.controls = dt_vf::DriveControls{};
         }
-        g_local_driving_vf_builtin = (driven_slot >= 0);
+        const bool was_driving = g_local_driving_vf_builtin;
+    g_local_driving_vf_builtin = (driven_slot >= 0);
+    if (was_driving && !g_local_driving_vf_builtin && avatar && physics && av_jolt != 0xFFFFFFFFu && g_jolt_set_active) {
+        g_jolt_set_active(physics, av_jolt, 1u);
+    }
         return;
     }
 
@@ -1078,21 +1307,58 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
 
     if (e_pressed) {
         if (driven_slot >= 0) {
-            g_vf.exit_seat(g_vf.vehicles[driven_slot].instance_uid, pslot, true);
+            const auto& exiting_v = g_vf.vehicles[driven_slot];
+            const auto& exiting_bp = g_vf.blueprints[exiting_v.blueprint_idx];
+            const int32_t prev_seat = exiting_v.auth.find_player_seat(pslot);
+            dt_vf::Vec3 local_exit{1.45f, 0.15f, 0.0f};
+            if (prev_seat >= 0 && static_cast<uint32_t>(prev_seat) < exiting_bp.arrangement.seat_count) {
+                local_exit = exiting_bp.arrangement.seats[prev_seat].exit_offset;
+            }
+            dt_vf::Vec3d exit_w = exiting_v.pos + dt_vf::quat_to_mat3(exiting_v.rot).mul(local_exit);
+            const float gy = live_terrain_cb(exit_w.x, exit_w.z, static_cast<float>(exit_w.y) + 4.0f, world);
+            if (dt_vf::isfinite_f(gy) && exit_w.y < static_cast<double>(gy) + 0.15) {
+                exit_w.y = static_cast<double>(gy) + 0.15;
+            }
+            const float exit_yaw = exiting_v.yaw;
+            g_vf.exit_seat(exiting_v.instance_uid, pslot, true);
+            if (avatar && physics) {
+                sync_avatar_to_world_pos(avatar, physics, 1.0f / 60.0f, exit_w.x, exit_w.y, exit_w.z, -exit_yaw);
+                if (av_jolt != 0xFFFFFFFFu && g_jolt_set_active) {
+                    g_jolt_set_active(physics, av_jolt, 1u);
+                }
+            }
             driven_slot = -1;
             g_active_camera_idx = 0u;
         } else if (is_local_avatar_on_foot(world)) {
-            // Board nearest built-in framework vehicle whose TriggerZone encloses camera/player position
+            // Board nearest built-in framework vehicle whose TriggerZone encloses avatar or camera position
             for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
                 const auto& v = g_vf.vehicles[i];
                 if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
                 const auto& bp = g_vf.blueprints[v.blueprint_idx];
                 if (bp.is_external_plugin) continue;
-                if (dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), g_last_cam_pos)) {
-                    if (g_vf.enter_seat_ex(v.instance_uid, pslot, -1, true) >= 0) {
+                const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+                const bool in_zone = (has_av_pos && dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, basis, av_pos))
+                    || dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, basis, g_last_cam_pos);
+                if (in_zone) {
+                    const int32_t seat_idx = g_vf.enter_seat_ex(v.instance_uid, pslot, -1, true);
+                    if (seat_idx >= 0) {
                         driven_slot = static_cast<int32_t>(i);
                         g_active_camera_idx = 0u;
                         g_cab_door_open_target = false;
+                        if (avatar && physics) {
+                            if (av_jolt != 0xFFFFFFFFu && g_jolt_set_active) {
+                                g_jolt_set_active(physics, av_jolt, 0u);
+                            }
+                            dt_vf::Vec3 local_seat{0.0f, 0.7f, 0.0f};
+                            if (static_cast<uint32_t>(seat_idx) < bp.arrangement.seat_count) {
+                                const auto& sd = bp.arrangement.seats[seat_idx];
+                                local_seat = (sd.parent_part_idx >= 0)
+                                    ? v.pose.point_in_vehicle_space(static_cast<uint32_t>(sd.parent_part_idx), sd.local_pos)
+                                    : sd.local_pos;
+                            }
+                            const dt_vf::Vec3d seat_w = v.pos + basis.mul(local_seat);
+                            sync_avatar_to_world_pos(avatar, physics, 1.0f / 60.0f, seat_w.x, seat_w.y, seat_w.z, -v.yaw);
+                        }
                         break;
                     }
                 }
@@ -1160,7 +1426,11 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
     const bool spc_pressed = spc_down && !g_key_spc_was_down;
     g_key_spc_was_down = spc_down;
 
+    const bool was_driving = g_local_driving_vf_builtin;
     g_local_driving_vf_builtin = (driven_slot >= 0);
+    if (was_driving && !g_local_driving_vf_builtin && avatar && physics && av_jolt != 0xFFFFFFFFu && g_jolt_set_active) {
+        g_jolt_set_active(physics, av_jolt, 1u);
+    }
     if (driven_slot >= 0) {
         auto& v = g_vf.vehicles[driven_slot];
         const auto& bp = g_vf.blueprints[v.blueprint_idx];
@@ -1510,12 +1780,24 @@ void pump_vf_sfx(bool muted) {
 
 int32_t find_hoverable_builtin_vehicle() {
     if (!g_active_world || g_local_driving_vf_builtin || !is_local_avatar_on_foot(g_active_world)) return -1;
+    void* avatar = find_local_avatar(g_active_world);
+    dt_vf::Vec3d av_pos = g_last_cam_pos;
+    bool has_av_pos = false;
+    if (avatar) {
+        const auto* p = reinterpret_cast<const double*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_pos);
+        if (dt_vf::isfinite_d(p[0]) && dt_vf::isfinite_d(p[1]) && dt_vf::isfinite_d(p[2])) {
+            av_pos = {p[0], p[1], p[2]};
+            has_av_pos = true;
+        }
+    }
     for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
         const auto& v = g_vf.vehicles[i];
         if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
         const auto& bp = g_vf.blueprints[v.blueprint_idx];
         if (bp.is_external_plugin) continue;
-        if (dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), g_last_cam_pos)) {
+        const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+        if ((has_av_pos && dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, basis, av_pos))
+            || dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, basis, g_last_cam_pos)) {
             return static_cast<int32_t>(i);
         }
     }
@@ -1575,6 +1857,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         poll_local_vehicle_controls(world, camera);
         apply_live_chain_solver_forces(world);
         g_vf.step_all(dt, live_terrain_cb, live_water_cb, world);
+        if (g_local_driving_vf_builtin) {
+            sync_seated_avatar_frame(world, dt);
+        }
         sync_all_jolt_bodies(world);
         pump_vf_sfx(menu_open);
     } else {
@@ -2141,6 +2426,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_phys_set_body_xform = reinterpret_cast<PhysSetBodyXformFn>(api->resolve_rva(g_build->phys_set_body_xform));
     g_phys_get_chain_solver = reinterpret_cast<PhysGetChainSolverFn>(api->resolve_rva(g_build->phys_get_chain_solver));
     g_phys_add_compound_child = reinterpret_cast<PhysAddCompoundChildFn>(api->resolve_rva(g_build->phys_add_compound_child));
+    g_jolt_set_active = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
+    g_avatar_seat_sync = reinterpret_cast<AvatarSeatSyncFn>(api->resolve_rva(g_build->avatar_seat_sync));
     g_jph_shape_create = reinterpret_cast<JphShapeCreateFn>(api->resolve_rva(g_build->jph_shape_settings_create));
     g_jph_shape_sub_dtor = reinterpret_cast<JphSubDtorFn>(api->resolve_rva(g_build->jph_shape_settings_sub_dtor));
     g_jph_bcs_dtor = reinterpret_cast<JphBcsDtorFn>(api->resolve_rva(g_build->jph_bcs_dtor));
@@ -2311,6 +2598,34 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     rc = api->hook_sdl_thunk(0x135E690u + td, 0x1AE6488u + sd,
                              reinterpret_cast<void*>(&hook_sdl_poll_event), &g_orig_poll_event);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->avatar_draw_prep_site, g_build->avatar_draw_prep_target,
+                        reinterpret_cast<void*>(&hook_avatar_draw_prep), &g_orig_avatar_draw_prep);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->avatar_tool_draw_prep_site, g_build->avatar_tool_draw_prep_target,
+                        reinterpret_cast<void*>(&hook_avatar_tool_draw_prep), &g_orig_avatar_tool_draw_prep);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->avatar_world_step_site, g_build->avatar_world_step_target,
+                        reinterpret_cast<void*>(&hook_avatar_world_step), &g_orig_avatar_world_step);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->walker_step_site, g_build->walker_step_target,
+                        reinterpret_cast<void*>(&hook_walker_step), &g_orig_walker_step);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->walker_local1_site, g_build->walker_step_target,
+                        reinterpret_cast<void*>(&hook_walker_local1), &g_orig_walker_local1);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->walker_local2_site, g_build->walker_step_target,
+                        reinterpret_cast<void*>(&hook_walker_local2), &g_orig_walker_local2);
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(g_build->avatar_jolt_active_site, g_build->jolt_set_active,
+                        reinterpret_cast<void*>(&hook_avatar_jolt_active), &g_orig_avatar_jolt_active);
     if (rc != DT_MOD_OK) return rc;
 
     if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {

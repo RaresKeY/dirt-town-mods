@@ -1139,6 +1139,13 @@ struct VehicleFrameworkWorld {
                     v.sfx_oneshot_mask |= kSfxEvtWiperSweep;
                 }
                 if (local_auth) {
+                    if (bp.anim_rig.actuator_count > 2u) {
+                        const float door_goal = (v.op.door_open_target != 0u)
+                            ? bp.anim_rig.actuators[2].max_val
+                            : bp.anim_rig.actuators[2].min_val;
+                        const float door_err = door_goal - v.anim.actuator_val[2];
+                        eff_ctrl.actuator_cmd[2] = (absf(door_err) > 0.02f) ? (door_err > 0.0f ? 1.0f : -1.0f) : 0.0f;
+                    }
                     if (v.op.hydraulics_interlocked != 0u) {
                         eff_ctrl.throttle = 0.0f;
                         eff_ctrl.steer = 0.0f;
