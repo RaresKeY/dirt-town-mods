@@ -67,7 +67,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             "asset-overlay", "core-optimizations", "dlss", "engine-sounds", "fsr", "ingame-control",
             "materials", "multiplayer-optimizations",
             "outlines", "qh400-helicopter", "resolution-picker",
-            "tow-optimization", "vehicle-framework",
+            "tow-optimization", "vehicle-framework", "vehicle-optimization",
         }
         self.assertTrue(expected_core <= set(found), f"Missing core mods: {expected_core - set(found)}")
         for slug in found:
@@ -131,6 +131,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
                 ("vehicle-framework", "vehicle_framework.dll", "vf", 352 * 1024),
+                ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
                 with self.subTest(plugin=slug):
@@ -242,6 +243,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ROOT / "mods/vehicle-framework/src",
                 ROOT / "mods/vehicle-framework/tests/test_vehicle_framework.cpp",
                 [f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "vehicle_optimization",
+                ROOT / "mods/vehicle-optimization/src",
+                ROOT / "mods/vehicle-optimization/tests/test_vehicle_opt.cpp",
+                [str(ROOT / "mods/vehicle-optimization/src/vehicle_opt_core.cpp"), f"-I{ROOT / 'sdk'}"],
             ),
             (
                 "dlss_preset_policy",

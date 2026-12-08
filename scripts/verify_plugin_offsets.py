@@ -55,6 +55,7 @@ AUDITED_MODS: tuple[str, ...] = (
     "vehicle-framework",
     "qh400-helicopter",
     "heavy-shaders",
+    "vehicle-optimization",
 )
 
 NON_CONFLICTING_STACKS: dict[str, tuple[str, ...]] = {
@@ -794,6 +795,26 @@ def verify_disassembly_struct_contracts(
             [("pos ref (%rcx)", r"movq\s+\(%rcx\)"), ("pivot ref (%r8)", r"movq\s+\(%r8\)")],
         )
 
+    # 20. Vehicle Optimization MeshDraw struct-offset contract (Renderer LOD arrays + World::draws + DrawRec)
+    vopt_prof = profiles.get(f"vehicle-optimization:kBuild{build_id}")
+    if vopt_prof:
+        dbg_off = int(vopt_prof["off_renderer_debug_flags"])  # type: ignore[arg-type]
+        wd_off = int(vopt_prof["off_world_draws"])  # type: ignore[arg-type]
+        expect_dis(
+            f"MeshDraw Renderer LOD +0x614/+0x624/+0x634/+0x870/+0x{dbg_off:X} & World::draws +0x{wd_off:X}",
+            int(vopt_prof["mesh_draw_target"]),  # type: ignore[arg-type]
+            0x560,
+            [
+                ("quality_preset +0x870", r"0x870\("),
+                (f"debug_flags +0x{dbg_off:x}", rf"0x{dbg_off:x}\("),
+                ("coarse_shadow +0x634", r"0x634\("),
+                (f"World::draws.begin +0x{wd_off:x}", rf"0x{wd_off:x}\("),
+                (f"World::draws.end +0x{wd_off + 8:x}", rf"0x{wd_off + 8:x}\("),
+                ("DrawRec::group_id +0x98", r"0x98\("),
+                ("DrawRec::type +0x6c", r"0x6c\("),
+            ],
+        )
+
     return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
 
@@ -926,6 +947,7 @@ def run_self_test() -> int:
             f"vehicle-framework:kBuild{build_id}",
             f"qh400-helicopter:kBuild{build_id}",
             f"heavy-shaders:kBuild{build_id}",
+            f"vehicle-optimization:kBuild{build_id}",
         }
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:

@@ -56,7 +56,8 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             '#include "sdk/dt_mod_api.h"\n'
             '#include "sdk/dt_engine_sounds_api.h"\n'
             '#include "sdk/dt_vehicle_framework_api.h"\n'
-            'int check_c11(void) { return DT_HOST_API_VERSION + DT_ENGINE_SOUNDS_API_VERSION + DT_VEHICLE_FRAMEWORK_API_VERSION; }\n'
+            '#include "sdk/dt_vehicle_opt_api.h"\n'
+            'int check_c11(void) { return DT_HOST_API_VERSION + DT_ENGINE_SOUNDS_API_VERSION + DT_VEHICLE_FRAMEWORK_API_VERSION + DT_VEHICLE_OPT_ABI_VERSION; }\n'
         )
         proc = subprocess.run(
             ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", f"-I{ROOT}", "-x", "c", "-"],
