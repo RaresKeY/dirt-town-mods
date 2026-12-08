@@ -22,6 +22,7 @@ DOCUMENTATION_PNGS = {
     "mods/qh400-helicopter/qh400-showcase.png",
     "mods/tow-optimization/tow-chain-benchmarks.png",
     "mods/tow-optimization/tow-chain-benchmarks-v2.png",
+    "mods/tow-optimization/tow-chain-benchmarks-v3.png",
 }
 
 

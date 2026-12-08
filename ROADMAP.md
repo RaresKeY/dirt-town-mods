@@ -30,6 +30,13 @@
 - **Unified core + tow optimizations mod evaluation (TODO).** Later evaluate
   combining `core-optimizations` and `tow-optimization` into one combined
   optimizations mod once both optimization tracks stabilize.
+- **`vehicle-framework` 3D `.qh4m` runtime renderer & custom vehicle asset bundling (TODO).**
+  `vf_blueprints.h` already wires `dt_skidsteer_compact` (27-part DAG) and
+  `dt_buggy_maverick` (43-part DAG); remaining follow-ups are implementing the
+  D3D12/SDL3 GPU `.qh4m` mesh renderer + `TyreU_0` tyre-deflation vertex shader,
+  staging `skidsteer_compact.qh4m` and `buggy_1seater.qh4m` under
+  `mods/vehicle-framework/assets/` in `build.py`, wiring S70 operator controls
+  (`dirt-town-vehicles/include/skidsteer_controls.h`), and live solo/16p co-op playtesting.
 - **GitHub Releases all-in-one loader + all-mods bundle ZIP (Implemented).**
   `scripts/build_release.py` now auto-discovers every plugin and shader pack
   under `mods/*/mod.json` (so newly added mods are packaged automatically) and

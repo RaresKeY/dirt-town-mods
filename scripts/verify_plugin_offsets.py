@@ -54,7 +54,6 @@ AUDITED_MODS: tuple[str, ...] = (
     "engine-sounds",
     "vehicle-framework",
     "qh400-helicopter",
-    "vehicle-optimization",
     "heavy-shaders",
 )
 

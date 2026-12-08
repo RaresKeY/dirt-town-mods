@@ -1,4 +1,5 @@
 #include "heavy_core.h"
+#include "blue_noise_64.h"
 
 namespace dt_heavy {
 
@@ -38,15 +39,6 @@ inline float sqrt_f(float x) {
 #else
     return __builtin_sqrtf(x);
 #endif
-}
-
-inline float frac_f(float x) {
-    // Non-negative floor for IGN inputs (all >= 0).
-    const int32_t i = static_cast<int32_t>(x);
-    float f = x - static_cast<float>(i);
-    if (f < 0.0f)
-        f += 1.0f;
-    return f;
 }
 
 struct Slice {
@@ -1082,24 +1074,12 @@ GtaoCameraParams extract_view_proj_params(const float* view_cb) {
 void generate_blue_noise_64x64_rgba8(uint8_t* out_rgba, size_t out_bytes) {
     if (!out_rgba || out_bytes < 64u * 64u * 4u)
         return;
-    // Jimenez Interleaved Gradient Noise (high-pass blue-noise spectrum ideal for GTAO)
-    // paired with a spatially decorrelated second channel for step jitter.
-    for (uint32_t y = 0; y < 64u; ++y) {
-        for (uint32_t x = 0; x < 64u; ++x) {
-            const float fx = static_cast<float>(x);
-            const float fy = static_cast<float>(y);
-            const float ign0 = frac_f(52.9829189f * frac_f(0.06711056f * fx + 0.00583715f * fy));
-            const float fx1 = static_cast<float>((x + 19u) & 63u);
-            const float fy1 = static_cast<float>((y + 43u) & 63u);
-            const float ign1 = frac_f(52.9829189f * frac_f(0.06711056f * fx1 + 0.00583715f * fy1));
-            const uint32_t r = static_cast<uint32_t>(ign0 * 255.0f + 0.5f);
-            const uint32_t g = static_cast<uint32_t>(ign1 * 255.0f + 0.5f);
-            const size_t idx = (static_cast<size_t>(y) * 64u + static_cast<size_t>(x)) * 4u;
-            out_rgba[idx + 0u] = static_cast<uint8_t>(r > 255u ? 255u : r);
-            out_rgba[idx + 1u] = static_cast<uint8_t>(g > 255u ? 255u : g);
-            out_rgba[idx + 2u] = 0u;
-            out_rgba[idx + 3u] = 255u;
-        }
+    // True 64x64 2-channel toroidal void-and-cluster blue-noise LUT (Ulichney 1993, sigma=1.9).
+    for (uint32_t i = 0; i < 64u * 64u; ++i) {
+        out_rgba[i * 4u + 0u] = kBlueNoise64[i * 2u + 0u];
+        out_rgba[i * 4u + 1u] = kBlueNoise64[i * 2u + 1u];
+        out_rgba[i * 4u + 2u] = 0u;
+        out_rgba[i * 4u + 3u] = 255u;
     }
 }
 
