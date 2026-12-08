@@ -151,6 +151,8 @@ struct VehicleFrameworkBuildTable {
     uint32_t avatar_draw_prep_target;
     uint32_t avatar_tool_draw_prep_site;
     uint32_t avatar_tool_draw_prep_target;
+    uint32_t avatar_pose_prep_site;
+    uint32_t avatar_pose_prep_target;
     uint32_t avatar_world_step_site;
     uint32_t avatar_world_step_target;
     uint32_t walker_step_site;
@@ -186,7 +188,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B8u, 0x6F80u, 0xDA0u, 0xE80u, 0xF40u,
     0x1440u, 0x1448u, 0xBE0u,
     0x2FFFA0u, 0x44CE70u,
-    0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u,
+    0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u, 0x1152FF7u, 0xE06A80u,
     0x1251010u, 0x1245410u, 0x12459ABu, 0x1245A40u, 0x1245E3Au, 0x124C556u, 0x1260416u,
 };
 
@@ -216,7 +218,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15138u, 0x6F60u, 0xD80u, 0xE60u, 0xF20u,
     0x1418u, 0x1420u, 0xBC0u,
     0x2E2A20u, 0x42A9B0u,
-    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u,
+    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x0u, 0x0u,
     0x11E68D0u, 0x11DAE20u, 0x11DB3BEu, 0x11DB458u, 0x11DB85Cu, 0x11E1E7Au, 0x11F3C13u,
 };
 
@@ -257,6 +259,39 @@ struct alignas(16) DtSeatXform {
     double pos[4];
 };
 static_assert(sizeof(DtSeatXform) == 0x50);
+
+struct alignas(16) DtIkTarget {
+    double pos[4];       // +0x00: world target {x, y, z, 1.0}
+    float dir[4];        // +0x20: pole/direction hint
+    uint8_t valid;       // +0x30: 1 when active
+    uint8_t pad_31[15];
+    float extra_q[4];    // +0x40: {0, 0, 0, 1}
+    uint8_t rest[0x90];  // +0x50..+0xDF
+};
+static_assert(sizeof(DtIkTarget) == 0xE0);
+
+struct alignas(16) DtSeatPoseOut {
+    float r0[4];            // +0x00: right axis
+    float r1[4];            // +0x10: up axis
+    float fwd[4];           // +0x20: forward axis
+    float r3[4];            // +0x30: {0, 0, 0, 1}
+    double seat_pos[4];     // +0x40: seat world pos
+    DtIkTarget left_hand;   // +0x60..+0x13F
+    DtIkTarget right_hand;  // +0x140..+0x21F
+    DtIkTarget left_foot;   // +0x220..+0x2FF
+    DtIkTarget right_foot;  // +0x300..+0x3DF
+    float spring_off[4];    // +0x3E0..+0x3EF
+    const char* seat_clip;  // +0x3F0..+0x3F7
+};
+static_assert(offsetof(DtSeatPoseOut, seat_pos) == 0x40);
+static_assert(offsetof(DtSeatPoseOut, left_hand) == 0x60);
+static_assert(offsetof(DtSeatPoseOut, right_hand) == 0x140);
+static_assert(offsetof(DtSeatPoseOut, left_foot) == 0x220);
+static_assert(offsetof(DtSeatPoseOut, right_foot) == 0x300);
+static_assert(offsetof(DtSeatPoseOut, spring_off) == 0x3E0);
+static_assert(offsetof(DtSeatPoseOut, seat_clip) == 0x3F0);
+
+using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void*, DtSeatPoseOut*);
 
 struct alignas(16) DtShapeResult {
     void* shape;
@@ -350,7 +385,12 @@ void* g_orig_chain_endpoint_offset[4]{};
 void* g_orig_chain_validate[10]{};
 void* g_orig_avatar_draw_prep = nullptr;
 void* g_orig_avatar_tool_draw_prep = nullptr;
+void* g_orig_avatar_pose_prep = nullptr;
 void* g_orig_avatar_world_step = nullptr;
+void* g_vf_pose_machine_override = nullptr;
+MachineGetSeatPoseFn g_orig_machine_get_seat_pose = nullptr;
+void** g_vf_orig_machine_vtable = nullptr;
+void* g_vf_machine_vtable[64]{};
 void* g_orig_walker_step = nullptr;
 void* g_orig_walker_local1 = nullptr;
 void* g_orig_walker_local2 = nullptr;
@@ -1122,6 +1162,126 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     }
     if (mode_ptr) *mode_ptr = saved_mode;
     if (riding_ptr) *riding_ptr = saved_riding;
+}
+
+uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
+    if (g_local_driving_vf_builtin && machine && machine == g_vf_pose_machine_override && out) {
+        const int32_t pslot = g_vf.local_player_slot;
+        for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+            const auto& v = g_vf.vehicles[i];
+            if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+            const auto& bp = g_vf.blueprints[v.blueprint_idx];
+            if (bp.is_external_plugin) continue;
+            const int32_t seat_idx = v.auth.find_player_seat(pslot);
+            if (seat_idx < 0) continue;
+
+            auto* raw = reinterpret_cast<uint8_t*>(out);
+            for (size_t k = 0u; k < 0x3F8u; ++k) raw[k] = 0u;
+
+            const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+            const dt_vf::Vec3 vr = basis.right() * -1.0f; // Dirt Town right = -X in +X-left canonical frame
+            const dt_vf::Vec3 vu = basis.up();
+            const dt_vf::Vec3 vf = basis.forward();
+            out->r0[0]  = vr.x; out->r0[1]  = vr.y; out->r0[2]  = vr.z; out->r0[3]  = 0.0f;
+            out->r1[0]  = vu.x; out->r1[1]  = vu.y; out->r1[2]  = vu.z; out->r1[3]  = 0.0f;
+            out->fwd[0] = vf.x; out->fwd[1] = vf.y; out->fwd[2] = vf.z; out->fwd[3] = 0.0f;
+            out->r3[3] = 1.0f;
+
+            dt_vf::Vec3 local_seat{0.0f, 0.7f, 0.0f};
+            if (static_cast<uint32_t>(seat_idx) < bp.arrangement.seat_count) {
+                const auto& sd = bp.arrangement.seats[seat_idx];
+                local_seat = (sd.parent_part_idx >= 0)
+                    ? v.pose.point_in_vehicle_space(static_cast<uint32_t>(sd.parent_part_idx), sd.local_pos)
+                    : sd.local_pos;
+            }
+            const dt_vf::Vec3d seat_w = v.pos + basis.mul(local_seat);
+            out->seat_pos[0] = seat_w.x;
+            out->seat_pos[1] = seat_w.y;
+            out->seat_pos[2] = seat_w.z;
+            out->seat_pos[3] = 1.0;
+
+            dt_vf::Vec3 lh{ 0.30f, local_seat.y + 0.35f, local_seat.z + 0.35f};
+            dt_vf::Vec3 rh{-0.30f, local_seat.y + 0.35f, local_seat.z + 0.35f};
+            dt_vf::Vec3 lf{ 0.16f, local_seat.y - 0.25f, local_seat.z + 0.45f};
+            dt_vf::Vec3 rf{-0.16f, local_seat.y - 0.25f, local_seat.z + 0.45f};
+
+            if (dt_vf::cstr_eq(bp.id, "dt_buggy_maverick") && bp.arrangement.part_count > 3u) {
+                // Steering wheel (part 3) rotates dynamically with steer angle
+                lh = v.pose.point_in_vehicle_space(3u, { 0.165f, 0.0f, 0.0f});
+                rh = v.pose.point_in_vehicle_space(3u, {-0.165f, 0.0f, 0.0f});
+                lf = { 0.16f, 0.34f, 0.68f - dt_vf::clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f};
+                rf = {-0.16f, 0.34f, 0.68f + dt_vf::clampf(v.controls.throttle, 0.0f, 1.0f) * 0.05f};
+            } else if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact") && bp.arrangement.part_count > 20u) {
+                // Left/right joysticks (parts 16, 17) & floor pedals (parts 19, 20)
+                lh = v.pose.point_in_vehicle_space(16u, {0.0f, 0.22f, 0.0f});
+                rh = v.pose.point_in_vehicle_space(17u, {0.0f, 0.22f, 0.0f});
+                lf = v.pose.point_in_vehicle_space(19u, {0.0f, 0.04f, 0.06f});
+                rf = v.pose.point_in_vehicle_space(20u, {0.0f, 0.04f, 0.06f});
+            }
+
+            auto fill_ik = [&](DtIkTarget& ik, const dt_vf::Vec3& local_pt) {
+                const dt_vf::Vec3d wp = v.pos + basis.mul(local_pt);
+                ik.pos[0] = wp.x;
+                ik.pos[1] = wp.y;
+                ik.pos[2] = wp.z;
+                ik.pos[3] = 1.0;
+                ik.valid = 1u;
+                ik.extra_q[3] = 1.0f;
+            };
+            fill_ik(out->left_hand, lh);
+            fill_ik(out->right_hand, rh);
+            fill_ik(out->left_foot, lf);
+            fill_ik(out->right_foot, rf);
+            out->seat_clip = "seat_loader";
+            return 1u;
+        }
+    }
+    return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
+}
+
+void WIN_ABI hook_avatar_pose_prep(void* world) {
+    auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
+    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
+    void* m0 = nullptr;
+    if (av) {
+        const auto* wbytes = static_cast<const uint8_t*>(world);
+        const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
+        const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
+        if (mbeg != 0u && mend > mbeg) {
+            m0 = *reinterpret_cast<void* const*>(mbeg);
+        }
+    }
+    if (!av || !m0) {
+        if (orig) orig(world);
+        return;
+    }
+
+    int32_t* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding);
+    int32_t* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
+    const int32_t saved_riding = *riding_ptr;
+    const int32_t saved_mode = *mode_ptr;
+    if (saved_riding < 0) *riding_ptr = 0;
+    if (saved_mode == 2) *mode_ptr = 1;
+
+    void** orig_vt = *reinterpret_cast<void***>(m0);
+    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
+    if (orig_vt && orig_vt != g_vf_machine_vtable) {
+        if (g_vf_orig_machine_vtable != orig_vt) {
+            for (size_t i = 0u; i < 64u; ++i) g_vf_machine_vtable[i] = orig_vt[i];
+            g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
+            g_vf_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+            g_vf_orig_machine_vtable = orig_vt;
+        }
+        *reinterpret_cast<void***>(m0) = g_vf_machine_vtable;
+        g_vf_pose_machine_override = m0;
+    }
+
+    if (orig) orig(world);
+
+    g_vf_pose_machine_override = nullptr;
+    if (orig_vt) *reinterpret_cast<void***>(m0) = orig_vt;
+    *mode_ptr = saved_mode;
+    *riding_ptr = saved_riding;
 }
 
 void WIN_ABI hook_avatar_world_step(void* world) {
@@ -2636,6 +2796,12 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     rc = api->hook_call(g_build->avatar_tool_draw_prep_site, g_build->avatar_tool_draw_prep_target,
                         reinterpret_cast<void*>(&hook_avatar_tool_draw_prep), &g_orig_avatar_tool_draw_prep);
     if (rc != DT_MOD_OK) return rc;
+
+    if (g_build->avatar_pose_prep_site != 0u && g_build->avatar_pose_prep_target != 0u) {
+        rc = api->hook_call(g_build->avatar_pose_prep_site, g_build->avatar_pose_prep_target,
+                            reinterpret_cast<void*>(&hook_avatar_pose_prep), &g_orig_avatar_pose_prep);
+        if (rc != DT_MOD_OK) return rc;
+    }
 
     rc = api->hook_call(g_build->avatar_world_step_site, g_build->avatar_world_step_target,
                         reinterpret_cast<void*>(&hook_avatar_world_step), &g_orig_avatar_world_step);
