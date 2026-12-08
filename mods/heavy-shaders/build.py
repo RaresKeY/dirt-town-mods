@@ -10,7 +10,9 @@ heavy_shaders.dll using Clang + LLD with zero Windows SDK and zero stock game fi
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -202,6 +204,39 @@ def validate_dtmat_file(atlas: Path) -> dict[str, int]:
     }
 
 
+def find_dxc(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        p = explicit.expanduser().resolve()
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"DXC binary not found at {p}")
+    env_dxc = os.environ.get("DT_DXC_PATH") or os.environ.get("DXC")
+    if env_dxc and Path(env_dxc).is_file():
+        return Path(env_dxc).resolve()
+    which = shutil.which("dxc")
+    if which:
+        return Path(which).resolve()
+    raise FileNotFoundError("DXC v1.10.2611 not found; pass --dxc or set DT_DXC_PATH")
+
+
+def build_plugin_dll(output_dll: Path, dxc: Path | None = None) -> Path:
+    """Standard release-builder entry point: compile embedded SM 6.2 shaders + build heavy_shaders.dll."""
+    dxc_bin = find_dxc(dxc)
+    with tempfile.TemporaryDirectory(prefix="dt-heavy-shaders-dxil-") as td:
+        shaders = compile_embedded_shaders(dxc_bin, Path(td))
+        return build_heavy_shaders_dll(output_dll, shaders)
+
+
+def build_shader_pack(stock_shaders_dir: Path, target_pack_dir: Path, out_dir: Path) -> tuple[list[Path], Path]:
+    """Standard release-builder entry point: validate materials.dtmat and emit DTDP0001 .dxilpatch deltas."""
+    pack_dir = target_pack_dir.expanduser().resolve()
+    atlas = pack_dir / "materials.dtmat"
+    validate_dtmat_file(atlas)
+    shaders_dir = pack_dir / "shaders" if (pack_dir / "shaders").is_dir() else pack_dir
+    written = _encode_shader_dir(stock_shaders_dir, shaders_dir, out_dir)
+    return written, atlas
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="Output path for heavy_shaders.dll")
@@ -212,19 +247,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.out:
-        if not args.dxc:
-            parser.error("--dxc is required when building heavy_shaders.dll (--out)")
-        with tempfile.TemporaryDirectory(prefix="dt-heavy-shaders-dxil-") as td:
-            shaders = compile_embedded_shaders(args.dxc.expanduser().resolve(), Path(td))
-            built = build_heavy_shaders_dll(args.out, shaders)
+        built = build_plugin_dll(args.out, args.dxc)
         print(f"Built {built} ({built.stat().st_size} bytes)")
 
     if args.stock_shaders and args.target_pack and args.patches_out:
-        pack_dir = args.target_pack.expanduser().resolve()
-        atlas = pack_dir / "materials.dtmat"
-        if atlas.is_file():
-            validate_dtmat_file(atlas)
-        written = _encode_shader_dir(args.stock_shaders, pack_dir / "shaders", args.patches_out)
+        written, _ = build_shader_pack(args.stock_shaders, args.target_pack, args.patches_out)
         print(f"Encoded {len(written)} .dxilpatch files")
     return 0
 

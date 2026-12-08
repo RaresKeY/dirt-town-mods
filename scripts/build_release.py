@@ -419,6 +419,10 @@ def build_shader_pack_zip(
         for src_file in sorted((mod_dir / "src").iterdir()):
             if src_file.is_file():
                 entries[f"src/{src_file.name}"] = read_entry(src_file)
+        if (mod_dir / "shaders").is_dir():
+            for sh_file in sorted((mod_dir / "shaders").iterdir()):
+                if sh_file.is_file():
+                    entries[f"shaders/{sh_file.name}"] = read_entry(sh_file)
 
     primary_by_stem: dict[str, bytes] = {}
     for pfile in patch_files:

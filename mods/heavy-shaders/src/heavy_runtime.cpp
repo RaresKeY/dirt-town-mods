@@ -531,8 +531,6 @@ RuntimeState g_rt{};
 SpinLock g_state_lock{0u};
 SpinLock g_init_lock{0u};
 void* g_heavy_renderer = nullptr;
-void* g_last_params_cmd = nullptr;
-uint32_t g_last_params_seq = 0u;
 uint32_t g_renderer_tail_delta = 0x48u;
 
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
@@ -1581,21 +1579,16 @@ bool ensure_gtao_targets(void* device, uint32_t full_w, uint32_t full_h, uint32_
 }
 
 void push_heavy_params_to_cmd(void* cmd, bool force) {
+    (void)force;
     if (!cmd || !g_sdl_push_fragment_uniform)
         return;
     HeavyConfig cfg{};
-    uint32_t seq = 0u;
     {
         SpinGuard guard(g_state_lock);
         cfg = g_rt.cfg;
-        seq = g_rt.params_seq;
     }
-    if (!force && cmd == g_last_params_cmd && seq == g_last_params_seq)
-        return;
     const HeavyParams hp = build_heavy_params(cfg);
     g_sdl_push_fragment_uniform(cmd, 3u, &hp, sizeof(hp));
-    g_last_params_cmd = cmd;
-    g_last_params_seq = seq;
 }
 
 void perform_safe_frame_boundary_reload() {
@@ -2228,7 +2221,6 @@ void WIN_ABI scene_post_hook(void* renderer, void* cmd, const float* view_cb) {
     // Always ensure outline_fs (inside stock_post) receives live HeavyParams on cb3,
     // and clear last_params_cmd so next frame's pooled command buffer re-pushes fresh params.
     push_heavy_params_to_cmd(cmd, true);
-    g_last_params_cmd = nullptr;
 
     g_orig_scene_post(renderer, cmd, view_cb);
 }
