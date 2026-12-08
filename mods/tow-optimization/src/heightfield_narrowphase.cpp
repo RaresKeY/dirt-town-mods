@@ -241,6 +241,7 @@ inline void compute_hf_query_bounds(const HeightFieldObstacle* obs,
                                     const JoltRMat44* shape_xform,
                                     const CollideShapeSettings* settings,
                                     const Mat3f& R_hf,
+                                    bool is_identity_rot,
                                     const float t_in_hf[3],
                                     HFLocalQueryBounds& out,
                                     float* out_cap_axis = nullptr) noexcept {
@@ -259,7 +260,13 @@ inline void compute_hf_query_bounds(const HeightFieldObstacle* obs,
         const float ext = read_f32(raw, 0x2c) + sep;
         const float hh = read_f32(raw, 0x30);
         float rc1[3];
-        mat3_mul_t_v(R_hf, shape_xform->col1, rc1);
+        if (is_identity_rot) {
+            rc1[0] = shape_xform->col1[0];
+            rc1[1] = shape_xform->col1[1];
+            rc1[2] = shape_xform->col1[2];
+        } else {
+            mat3_mul_t_v(R_hf, shape_xform->col1, rc1);
+        }
         if (out_cap_axis != nullptr) {
             out_cap_axis[0] = rc1[0];
             out_cap_axis[1] = rc1[1];
@@ -609,6 +616,7 @@ inline float closest_seg_tri(const float p0[3], const float p1[3],
 inline void build_hf_tri_meta(HFTriMeta& meta,
                               const HeightFieldObstacle* obs,
                               const Mat3f& M_hf_to_rel,
+                              bool is_identity_rot,
                               bool is_inside_out,
                               const float v0[3],
                               const float v1[3],
@@ -617,24 +625,38 @@ inline void build_hf_tri_meta(HFTriMeta& meta,
                               uint8_t under_terrain) noexcept {
     meta.obs = obs;
     meta.pad08 = 0u;
-    mat3_mul_v(M_hf_to_rel, v0, meta.v0_rel);
-    meta.v0_rel[3] = 0.0f;
-    if (!is_inside_out) {
-        mat3_mul_v(M_hf_to_rel, v1, meta.v1_rel);
-        mat3_mul_v(M_hf_to_rel, v2, meta.v2_rel);
-        meta.active_edges = ae;
+    if (is_identity_rot) {
+        const float sx = obs->scale[0], sy = obs->scale[1], sz = obs->scale[2];
+        meta.v0_rel[0] = sx * v0[0]; meta.v0_rel[1] = sy * v0[1]; meta.v0_rel[2] = sz * v0[2];
+        if (!is_inside_out) {
+            meta.v1_rel[0] = sx * v1[0]; meta.v1_rel[1] = sy * v1[1]; meta.v1_rel[2] = sz * v1[2];
+            meta.v2_rel[0] = sx * v2[0]; meta.v2_rel[1] = sy * v2[1]; meta.v2_rel[2] = sz * v2[2];
+            meta.active_edges = ae;
+        } else {
+            meta.v1_rel[0] = sx * v2[0]; meta.v1_rel[1] = sy * v2[1]; meta.v1_rel[2] = sz * v2[2];
+            meta.v2_rel[0] = sx * v1[0]; meta.v2_rel[1] = sy * v1[1]; meta.v2_rel[2] = sz * v1[2];
+            meta.active_edges = static_cast<uint8_t>(
+                ((ae >> 2) & 1u) | (ae & 2u) | ((ae & 1u) << 2));
+        }
     } else {
-        mat3_mul_v(M_hf_to_rel, v2, meta.v1_rel);
-        mat3_mul_v(M_hf_to_rel, v1, meta.v2_rel);
-        meta.active_edges = static_cast<uint8_t>(
-            ((ae >> 2) & 1u) | (ae & 2u) | ((ae & 1u) << 2));
+        mat3_mul_v(M_hf_to_rel, v0, meta.v0_rel);
+        if (!is_inside_out) {
+            mat3_mul_v(M_hf_to_rel, v1, meta.v1_rel);
+            mat3_mul_v(M_hf_to_rel, v2, meta.v2_rel);
+            meta.active_edges = ae;
+        } else {
+            mat3_mul_v(M_hf_to_rel, v2, meta.v1_rel);
+            mat3_mul_v(M_hf_to_rel, v1, meta.v2_rel);
+            meta.active_edges = static_cast<uint8_t>(
+                ((ae >> 2) & 1u) | (ae & 2u) | ((ae & 1u) << 2));
+        }
     }
+    meta.v0_rel[3] = 0.0f;
     meta.v1_rel[3] = 0.0f;
     meta.v2_rel[3] = 0.0f;
     meta.is_under_terrain = under_terrain;
-    for (int i = 0; i < 14; ++i) {
-        meta.pad42[i] = 0u;
-    }
+    static constexpr uint8_t kZero14[14] = {};
+    copy_bytes(meta.pad42, kZero14, 14);
 }
 
 inline void emit_hf_hit(HitCollector* collector,
@@ -642,6 +664,7 @@ inline void emit_hf_hit(HitCollector* collector,
                         CollideShapeResult& res,
                         const HeightFieldObstacle* obs,
                         const Mat3f& M_hf_to_rel,
+                        bool is_identity_rot,
                         bool is_inside_out,
                         const float v0[3],
                         const float v1[3],
@@ -654,12 +677,26 @@ inline void emit_hf_hit(HitCollector* collector,
     const size_t new_sz = collector->hits_size;
     if (new_sz > prev_sz && out_tri_meta != nullptr) {
         HFTriMeta meta;
-        build_hf_tri_meta(meta, obs, M_hf_to_rel, is_inside_out, v0, v1, v2, ae, under_terrain);
+        build_hf_tri_meta(meta, obs, M_hf_to_rel, is_identity_rot, is_inside_out, v0, v1, v2, ae, under_terrain);
         for (size_t k = prev_sz; k < new_sz; ++k) {
             vec_push_back(*out_tri_meta, meta);
         }
     }
 }
+
+struct BestAe0CapHit {
+    bool has_hit;
+    float best_pen;
+    float c1_local[3];
+    float c2_local[3];
+    float axis_local[3];
+    float v0[3];
+    float v1[3];
+    float v2[3];
+    uint32_t x;
+    uint32_t z;
+    uint32_t tri_idx;
+};
 
 // Helper for Jolt ActiveEdges::FixNormal (0x1416a7d08..0x1416a7e52).
 inline void apply_active_edge_fixup(const float axis_in[3],
@@ -690,6 +727,7 @@ inline void test_sphere_triangle(const HeightFieldObstacle* obs,
                                  const CollideShapeSettings* settings,
                                  const Mat3f& R_hf,
                                  const Mat3f& M_hf_to_rel,
+                                 bool is_identity_rot,
                                  const float hf_pos_rel[3],
                                  const float c_unscaled[3],
                                  const float move_dir_local[3],
@@ -777,22 +815,33 @@ inline void test_sphere_triangle(const HeightFieldObstacle* obs,
         axis_local[0] = fixed[0]; axis_local[1] = fixed[1]; axis_local[2] = fixed[2];
     }
 
-    float c1_rel[3], c2_rel[3], ax_rel[3];
-    mat3_mul_v(R_hf, c1_local, c1_rel);
-    mat3_mul_v(R_hf, c2_local, c2_rel);
-    mat3_mul_v(R_hf, axis_local, ax_rel);
-
-    res.contact1[0] = hf_pos_rel[0] + c1_rel[0];
-    res.contact1[1] = hf_pos_rel[1] + c1_rel[1];
-    res.contact1[2] = hf_pos_rel[2] + c1_rel[2];
+    if (is_identity_rot) {
+        res.contact1[0] = hf_pos_rel[0] + c1_local[0];
+        res.contact1[1] = hf_pos_rel[1] + c1_local[1];
+        res.contact1[2] = hf_pos_rel[2] + c1_local[2];
+        res.contact2[0] = hf_pos_rel[0] + c2_local[0];
+        res.contact2[1] = hf_pos_rel[1] + c2_local[1];
+        res.contact2[2] = hf_pos_rel[2] + c2_local[2];
+        res.pen_axis[0] = axis_local[0];
+        res.pen_axis[1] = axis_local[1];
+        res.pen_axis[2] = axis_local[2];
+    } else {
+        float c1_rel[3], c2_rel[3], ax_rel[3];
+        mat3_mul_v(R_hf, c1_local, c1_rel);
+        mat3_mul_v(R_hf, c2_local, c2_rel);
+        mat3_mul_v(R_hf, axis_local, ax_rel);
+        res.contact1[0] = hf_pos_rel[0] + c1_rel[0];
+        res.contact1[1] = hf_pos_rel[1] + c1_rel[1];
+        res.contact1[2] = hf_pos_rel[2] + c1_rel[2];
+        res.contact2[0] = hf_pos_rel[0] + c2_rel[0];
+        res.contact2[1] = hf_pos_rel[1] + c2_rel[1];
+        res.contact2[2] = hf_pos_rel[2] + c2_rel[2];
+        res.pen_axis[0] = ax_rel[0];
+        res.pen_axis[1] = ax_rel[1];
+        res.pen_axis[2] = ax_rel[2];
+    }
     res.contact1[3] = 0.0f;
-    res.contact2[0] = hf_pos_rel[0] + c2_rel[0];
-    res.contact2[1] = hf_pos_rel[1] + c2_rel[1];
-    res.contact2[2] = hf_pos_rel[2] + c2_rel[2];
     res.contact2[3] = 0.0f;
-    res.pen_axis[0] = ax_rel[0];
-    res.pen_axis[1] = ax_rel[1];
-    res.pen_axis[2] = ax_rel[2];
     res.pen_axis[3] = 0.0f;
     res.pen_depth = pen;
     res.subshape1 = 0xffffffffu;
@@ -801,7 +850,7 @@ inline void test_sphere_triangle(const HeightFieldObstacle* obs,
     res.face1_size = 0u;
     res.face2_size = 0u;
 
-    emit_hf_hit(collector, out_tri_meta, res, obs, M_hf_to_rel, is_inside_out, v0, v1, v2, ae, 0u);
+    emit_hf_hit(collector, out_tri_meta, res, obs, M_hf_to_rel, is_identity_rot, is_inside_out, v0, v1, v2, ae, 0u);
     ++hit_counter;
 }
 
@@ -810,6 +859,7 @@ inline void test_capsule_triangle(const HeightFieldObstacle* obs,
                                   const CollideShapeSettings* settings,
                                   const Mat3f& R_hf,
                                   const Mat3f& M_hf_to_rel,
+                                  bool is_identity_rot,
                                   const float hf_pos_rel[3],
                                   const float cap_center[3],
                                   const float p0_unscaled[3],
@@ -827,6 +877,7 @@ inline void test_capsule_triangle(const HeightFieldObstacle* obs,
                                   HitCollector* collector,
                                   RawVec<HFTriMeta>* out_tri_meta,
                                   CollideShapeResult& res,
+                                  BestAe0CapHit& best_ae0,
                                   uint64_t& hit_counter,
                                   uint64_t& dead_ae0_counter) noexcept {
     const float sx = obs->scale[0], sy = obs->scale[1], sz = obs->scale[2];
@@ -978,22 +1029,55 @@ inline void test_capsule_triangle(const HeightFieldObstacle* obs,
         c2_local[2] = p_deep[2] + d_deep * n_out[2];
     }
 
-    float c1_rel[3], c2_rel[3], ax_rel[3];
-    mat3_mul_v(R_hf, c1_local, c1_rel);
-    mat3_mul_v(R_hf, c2_local, c2_rel);
-    mat3_mul_v(R_hf, axis_local, ax_rel);
+    if (ae == 0u) {
+        if (!best_ae0.has_hit || pen > best_ae0.best_pen) {
+            if (best_ae0.has_hit) {
+                ++dead_ae0_counter;
+            }
+            best_ae0.has_hit = true;
+            best_ae0.best_pen = pen;
+            best_ae0.c1_local[0] = c1_local[0]; best_ae0.c1_local[1] = c1_local[1]; best_ae0.c1_local[2] = c1_local[2];
+            best_ae0.c2_local[0] = c2_local[0]; best_ae0.c2_local[1] = c2_local[1]; best_ae0.c2_local[2] = c2_local[2];
+            best_ae0.axis_local[0] = axis_local[0]; best_ae0.axis_local[1] = axis_local[1]; best_ae0.axis_local[2] = axis_local[2];
+            best_ae0.v0[0] = v0[0]; best_ae0.v0[1] = v0[1]; best_ae0.v0[2] = v0[2];
+            best_ae0.v1[0] = v1[0]; best_ae0.v1[1] = v1[1]; best_ae0.v1[2] = v1[2];
+            best_ae0.v2[0] = v2[0]; best_ae0.v2[1] = v2[1]; best_ae0.v2[2] = v2[2];
+            best_ae0.x = x;
+            best_ae0.z = z;
+            best_ae0.tri_idx = tri_idx;
+        } else {
+            ++dead_ae0_counter;
+        }
+        return;
+    }
 
-    res.contact1[0] = hf_pos_rel[0] + c1_rel[0];
-    res.contact1[1] = hf_pos_rel[1] + c1_rel[1];
-    res.contact1[2] = hf_pos_rel[2] + c1_rel[2];
+    if (is_identity_rot) {
+        res.contact1[0] = hf_pos_rel[0] + c1_local[0];
+        res.contact1[1] = hf_pos_rel[1] + c1_local[1];
+        res.contact1[2] = hf_pos_rel[2] + c1_local[2];
+        res.contact2[0] = hf_pos_rel[0] + c2_local[0];
+        res.contact2[1] = hf_pos_rel[1] + c2_local[1];
+        res.contact2[2] = hf_pos_rel[2] + c2_local[2];
+        res.pen_axis[0] = axis_local[0];
+        res.pen_axis[1] = axis_local[1];
+        res.pen_axis[2] = axis_local[2];
+    } else {
+        float c1_rel[3], c2_rel[3], ax_rel[3];
+        mat3_mul_v(R_hf, c1_local, c1_rel);
+        mat3_mul_v(R_hf, c2_local, c2_rel);
+        mat3_mul_v(R_hf, axis_local, ax_rel);
+        res.contact1[0] = hf_pos_rel[0] + c1_rel[0];
+        res.contact1[1] = hf_pos_rel[1] + c1_rel[1];
+        res.contact1[2] = hf_pos_rel[2] + c1_rel[2];
+        res.contact2[0] = hf_pos_rel[0] + c2_rel[0];
+        res.contact2[1] = hf_pos_rel[1] + c2_rel[1];
+        res.contact2[2] = hf_pos_rel[2] + c2_rel[2];
+        res.pen_axis[0] = ax_rel[0];
+        res.pen_axis[1] = ax_rel[1];
+        res.pen_axis[2] = ax_rel[2];
+    }
     res.contact1[3] = 0.0f;
-    res.contact2[0] = hf_pos_rel[0] + c2_rel[0];
-    res.contact2[1] = hf_pos_rel[1] + c2_rel[1];
-    res.contact2[2] = hf_pos_rel[2] + c2_rel[2];
     res.contact2[3] = 0.0f;
-    res.pen_axis[0] = ax_rel[0];
-    res.pen_axis[1] = ax_rel[1];
-    res.pen_axis[2] = ax_rel[2];
     res.pen_axis[3] = 0.0f;
     res.pen_depth = pen;
     res.subshape1 = 0xffffffffu;
@@ -1002,7 +1086,7 @@ inline void test_capsule_triangle(const HeightFieldObstacle* obs,
     res.face1_size = 0u;
     res.face2_size = 0u;
 
-    emit_hf_hit(collector, out_tri_meta, res, obs, M_hf_to_rel, is_inside_out, v0, v1, v2, ae, 0u);
+    emit_hf_hit(collector, out_tri_meta, res, obs, M_hf_to_rel, is_identity_rot, is_inside_out, v0, v1, v2, ae, 0u);
     ++hit_counter;
 }
 
@@ -1027,8 +1111,12 @@ DT_MS_ABI uint8_t dt_chain_has_active_hf_edge(const HeightFieldObstacle* obs,
         return 0u;
     }
 
+    const bool is_identity_rot =
+        (obs->rot.v[0] == 0.0f && obs->rot.v[1] == 0.0f && obs->rot.v[2] == 0.0f);
     Mat3f R_hf;
-    quat_to_mat3(obs->rot.v, R_hf);
+    if (!is_identity_rot) {
+        quat_to_mat3(obs->rot.v, R_hf);
+    }
     const float hf_pos_rel[3] = {
         static_cast<float>(obs->pos.v[0] - base_offset->v[0]),
         static_cast<float>(obs->pos.v[1] - base_offset->v[1]),
@@ -1043,10 +1131,16 @@ DT_MS_ABI uint8_t dt_chain_has_active_hf_edge(const HeightFieldObstacle* obs,
     float delta_pos[3];
     f3_sub(shape_pos_rel, hf_pos_rel, delta_pos);
     float t_in_hf[3];
-    mat3_mul_t_v(R_hf, delta_pos, t_in_hf);
+    if (is_identity_rot) {
+        t_in_hf[0] = delta_pos[0];
+        t_in_hf[1] = delta_pos[1];
+        t_in_hf[2] = delta_pos[2];
+    } else {
+        mat3_mul_t_v(R_hf, delta_pos, t_in_hf);
+    }
 
     HFLocalQueryBounds qb;
-    compute_hf_query_bounds(obs, ctx, shape, shape_xform, settings, R_hf, t_in_hf, qb);
+    compute_hf_query_bounds(obs, ctx, shape, shape_xform, settings, R_hf, is_identity_rot, t_in_hf, qb);
     if (qb.empty) {
         return 0u;
     }
@@ -1141,13 +1235,17 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
         return;
     }
 
+    const bool is_identity_rot =
+        (obs->rot.v[0] == 0.0f && obs->rot.v[1] == 0.0f && obs->rot.v[2] == 0.0f);
     Mat3f R_hf;
-    quat_to_mat3(obs->rot.v, R_hf);
     Mat3f M_hf_to_rel;
-    for (int r = 0; r < 3; ++r) {
-        M_hf_to_rel.c0[r] = R_hf.c0[r] * obs->scale[0];
-        M_hf_to_rel.c1[r] = R_hf.c1[r] * obs->scale[1];
-        M_hf_to_rel.c2[r] = R_hf.c2[r] * obs->scale[2];
+    if (!is_identity_rot) {
+        quat_to_mat3(obs->rot.v, R_hf);
+        for (int r = 0; r < 3; ++r) {
+            M_hf_to_rel.c0[r] = R_hf.c0[r] * obs->scale[0];
+            M_hf_to_rel.c1[r] = R_hf.c1[r] * obs->scale[1];
+            M_hf_to_rel.c2[r] = R_hf.c2[r] * obs->scale[2];
+        }
     }
 
     const int neg_bits = (obs->scale[0] < 0.0f ? 1 : 0) +
@@ -1169,14 +1267,22 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
     float delta_pos[3];
     f3_sub(shape_pos_rel, hf_pos_rel, delta_pos);
     float c_unscaled[3];
-    mat3_mul_t_v(R_hf, delta_pos, c_unscaled);
-
     float move_dir_local[3];
-    mat3_mul_t_v(R_hf, settings->active_edge_move_dir, move_dir_local);
+    if (is_identity_rot) {
+        c_unscaled[0] = delta_pos[0];
+        c_unscaled[1] = delta_pos[1];
+        c_unscaled[2] = delta_pos[2];
+        move_dir_local[0] = settings->active_edge_move_dir[0];
+        move_dir_local[1] = settings->active_edge_move_dir[1];
+        move_dir_local[2] = settings->active_edge_move_dir[2];
+    } else {
+        mat3_mul_t_v(R_hf, delta_pos, c_unscaled);
+        mat3_mul_t_v(R_hf, settings->active_edge_move_dir, move_dir_local);
+    }
 
     float axis_unscaled[3] = { 0.0f, 1.0f, 0.0f };
     HFLocalQueryBounds qb;
-    compute_hf_query_bounds(obs, ctx, shape, shape_xform, settings, R_hf, c_unscaled, qb,
+    compute_hf_query_bounds(obs, ctx, shape, shape_xform, settings, R_hf, is_identity_rot, c_unscaled, qb,
                             (sub_type == 3u) ? axis_unscaled : nullptr);
 
     const float r = read_f32(raw_shape, 0x2c);
@@ -1214,6 +1320,9 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
     const void* prev_context = collector->context;
     collector->context = obs;
     CollideShapeResult res;  // Header fields initialized per emitted hit (zero 1 KB face memset).
+    BestAe0CapHit best_ae0;
+    best_ae0.has_hit = false;
+    best_ae0.best_pen = -1.0e30f;
 
     uint64_t blocks_culled = 0u;
     uint64_t cells_culled = 0u;
@@ -1280,9 +1389,30 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                     const float cz_term = has_cap_xz_line
                         ? (cap_ln_z * (obs->scale[2] * (fz0 + 0.5f * hsz)) - cap_ln_c)
                         : 0.0f;
+                    float sph_dz_sq = 0.0f;
+                    if (sub_type == 0u) {
+                        const float uz0 = obs->scale[2] * fz0;
+                        const float uz1 = obs->scale[2] * fz1;
+                        const float cz_lo = (uz0 < uz1) ? uz0 : uz1;
+                        const float cz_hi = (uz0 > uz1) ? uz0 : uz1;
+                        const float dz = (c_unscaled[2] < cz_lo) ? (cz_lo - c_unscaled[2])
+                                       : ((c_unscaled[2] > cz_hi) ? (c_unscaled[2] - cz_hi) : 0.0f);
+                        sph_dz_sq = dz * dz;
+                    }
 
                     for (uint32_t x = cx0; x <= cx1; ++x) {
-                        if (has_cap_xz_line) {
+                        if (sub_type == 0u) {
+                            const float ux0 = obs->scale[0] * (ox + hsx * static_cast<float>(x));
+                            const float ux1 = obs->scale[0] * (ox + hsx * static_cast<float>(x + 1u));
+                            const float cx_lo = (ux0 < ux1) ? ux0 : ux1;
+                            const float cx_hi = (ux0 > ux1) ? ux0 : ux1;
+                            const float dx = (c_unscaled[0] < cx_lo) ? (cx_lo - c_unscaled[0])
+                                           : ((c_unscaled[0] > cx_hi) ? (c_unscaled[0] - cx_hi) : 0.0f);
+                            if (dx * dx + sph_dz_sq > max_dist_sq + 1.0e-5f) {
+                                ++cells_culled;
+                                continue;
+                            }
+                        } else if (has_cap_xz_line) {
                             const float cx_mid = obs->scale[0] * (ox + hsx * (static_cast<float>(x) + 0.5f));
                             if (fabs_f(cap_ln_x * cx_mid + cz_term) > cap_cell_half_proj) {
                                 ++cells_culled;
@@ -1334,29 +1464,29 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                         if (ok01) {
                             const float v01[3] = { fx0, y01, fz1 };
                             if (sub_type == 0u) {
-                                test_sphere_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, hf_pos_rel,
+                                test_sphere_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, is_identity_rot, hf_pos_rel,
                                                      c_unscaled, move_dir_local, r, max_dist_sq,
                                                      is_inside_out, x, z, 0u, v00, v01, v11,
                                                      collector, out_tri_meta, res, sphere_hits);
                             } else {
-                                test_capsule_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, hf_pos_rel,
+                                test_capsule_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, is_identity_rot, hf_pos_rel,
                                                       c_unscaled, cap_p0, cap_p1, move_dir_local, r, max_dist_sq,
                                                       is_inside_out, x, z, 0u, v00, v01, v11,
-                                                      collector, out_tri_meta, res, cap_hits, dead_ae0);
+                                                      collector, out_tri_meta, res, best_ae0, cap_hits, dead_ae0);
                             }
                         }
                         if (ok10) {
                             const float v10[3] = { fx1, y10, fz0 };
                             if (sub_type == 0u) {
-                                test_sphere_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, hf_pos_rel,
+                                test_sphere_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, is_identity_rot, hf_pos_rel,
                                                      c_unscaled, move_dir_local, r, max_dist_sq,
                                                      is_inside_out, x, z, 1u, v00, v11, v10,
                                                      collector, out_tri_meta, res, sphere_hits);
                             } else {
-                                test_capsule_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, hf_pos_rel,
+                                test_capsule_triangle(obs, ctx, settings, R_hf, M_hf_to_rel, is_identity_rot, hf_pos_rel,
                                                       c_unscaled, cap_p0, cap_p1, move_dir_local, r, max_dist_sq,
                                                       is_inside_out, x, z, 1u, v00, v11, v10,
-                                                      collector, out_tri_meta, res, cap_hits, dead_ae0);
+                                                      collector, out_tri_meta, res, best_ae0, cap_hits, dead_ae0);
                             }
                         }
                     }
@@ -1364,6 +1494,46 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                 }
             }
         }
+    }
+
+    if (sub_type == 3u && best_ae0.has_hit) {
+        if (is_identity_rot) {
+            res.contact1[0] = hf_pos_rel[0] + best_ae0.c1_local[0];
+            res.contact1[1] = hf_pos_rel[1] + best_ae0.c1_local[1];
+            res.contact1[2] = hf_pos_rel[2] + best_ae0.c1_local[2];
+            res.contact2[0] = hf_pos_rel[0] + best_ae0.c2_local[0];
+            res.contact2[1] = hf_pos_rel[1] + best_ae0.c2_local[1];
+            res.contact2[2] = hf_pos_rel[2] + best_ae0.c2_local[2];
+            res.pen_axis[0] = best_ae0.axis_local[0];
+            res.pen_axis[1] = best_ae0.axis_local[1];
+            res.pen_axis[2] = best_ae0.axis_local[2];
+        } else {
+            float c1_rel[3], c2_rel[3], ax_rel[3];
+            mat3_mul_v(R_hf, best_ae0.c1_local, c1_rel);
+            mat3_mul_v(R_hf, best_ae0.c2_local, c2_rel);
+            mat3_mul_v(R_hf, best_ae0.axis_local, ax_rel);
+            res.contact1[0] = hf_pos_rel[0] + c1_rel[0];
+            res.contact1[1] = hf_pos_rel[1] + c1_rel[1];
+            res.contact1[2] = hf_pos_rel[2] + c1_rel[2];
+            res.contact2[0] = hf_pos_rel[0] + c2_rel[0];
+            res.contact2[1] = hf_pos_rel[1] + c2_rel[1];
+            res.contact2[2] = hf_pos_rel[2] + c2_rel[2];
+            res.pen_axis[0] = ax_rel[0];
+            res.pen_axis[1] = ax_rel[1];
+            res.pen_axis[2] = ax_rel[2];
+        }
+        res.contact1[3] = 0.0f;
+        res.contact2[3] = 0.0f;
+        res.pen_axis[3] = 0.0f;
+        res.pen_depth = best_ae0.best_pen;
+        res.subshape1 = 0xffffffffu;
+        res.subshape2 = encode_hf_subshape(ctx, best_ae0.x, best_ae0.z, best_ae0.tri_idx);
+        res.body_id2 = obs->body_id;
+        res.face1_size = 0u;
+        res.face2_size = 0u;
+        emit_hf_hit(collector, out_tri_meta, res, obs, M_hf_to_rel, is_identity_rot, is_inside_out,
+                    best_ae0.v0, best_ae0.v1, best_ae0.v2, 0u, 0u);
+        ++cap_hits;
     }
 
     // Exact under-terrain fallback (Sphere branch ONLY; runs unconditionally even if qb.empty!).
@@ -1411,7 +1581,7 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
             if (ok) {
                 const uint8_t ae = get_hf_active_edges(ctx, ux, uz, tri_idx);
                 HFTriMeta meta;
-                build_hf_tri_meta(meta, obs, M_hf_to_rel, is_inside_out, v0, v1, v2, ae, 1u);
+                build_hf_tri_meta(meta, obs, M_hf_to_rel, is_identity_rot, is_inside_out, v0, v1, v2, ae, 1u);
                 const float e0[3] = {
                     meta.v1_rel[0] - meta.v0_rel[0],
                     meta.v1_rel[1] - meta.v0_rel[1],

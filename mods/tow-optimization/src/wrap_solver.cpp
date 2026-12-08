@@ -1684,8 +1684,31 @@ DT_MS_ABI double dt_chain_eval_wrap_plane_height(const WrapShapeProxy* proxy,
         if (sz == 3) {
             __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
             Tri3PlaneCache tc;
-            const DVec3 e1 = cross3(n, u);
-            init_tri3_plane_cache(tc, proxy, e1, u, n, margin);
+            if (out_pt != nullptr) {
+                const DVec3 e1 = cross3(n, u);
+                init_tri3_plane_cache(tc, proxy, e1, u, n, margin);
+            } else {
+                tc.R = margin + (proxy->meta != nullptr ? proxy->meta->p48 : 0.0);
+                tc.e1 = {{0.0, 0.0, 0.0, 0.0}};
+                tc.e2 = u;
+                tc.n = n;
+                const DVec3* src = proxy->hull_verts->begin;
+                const double ox = proxy->offset.v[0], oy = proxy->offset.v[1], oz = proxy->offset.v[2];
+                double zmin = kPosInf, zmax = kNegInf;
+                for (int k = 0; k < 3; ++k) {
+                    const double vx = src[k].v[0] + ox;
+                    const double vy = src[k].v[1] + oy;
+                    const double vz = src[k].v[2] + oz;
+                    tc.a[k] = 0.0;
+                    tc.b[k] = vx * u.v[0] + vy * u.v[1] + vz * u.v[2];
+                    const double zk = vx * n.v[0] + vy * n.v[1] + vz * n.v[2];
+                    tc.z[k] = zk;
+                    if (zk < zmin) zmin = zk;
+                    if (zk > zmax) zmax = zk;
+                }
+                tc.z_min = zmin;
+                tc.z_max = zmax;
+            }
             return eval_tri3_support_exact(tc, 0.0, 1.0, u, out_pt);
         }
         if (sz > 0 && sz <= static_cast<size_t>(kMaxFastHullVerts)) {
