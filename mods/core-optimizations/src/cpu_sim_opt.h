@@ -13,6 +13,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(DT_CORE_OPT_HOST_TEST) && !defined(DT_CORE_OPT_TELEMETRY)
+#define DT_CORE_OPT_TELEMETRY 1
+#endif
+
 namespace dt_core_opt {
 
 // Exact 32-byte GroundCell layout used in Ground base_cells, edit_map values, and sheet_cells.
@@ -386,10 +390,12 @@ struct SoilStencilCache {
     uint8_t last_ring_has_sheets = 0u;
     uint8_t pad[3]{};
 
+#ifdef DT_CORE_OPT_TELEMETRY
     uint64_t wall_hits = 0u;
     uint64_t wall_misses = 0u;
     uint64_t ridge_hits = 0u;
     uint64_t ridge_misses = 0u;
+#endif
 
     WallCacheSlot wall[kSoilStencilSlots]{};
     RidgeCacheSlot ridge[kSoilStencilSlots]{};
@@ -410,10 +416,12 @@ struct SoilStencilCache {
         last_ring_epoch = 0u;
         last_ring_block = 0u;
         last_ring_has_sheets = 0u;
+#ifdef DT_CORE_OPT_TELEMETRY
         wall_hits = 0u;
         wall_misses = 0u;
         ridge_hits = 0u;
         ridge_misses = 0u;
+#endif
         clear_entries();
     }
 
@@ -473,10 +481,14 @@ struct SoilStencilCache {
         const WallCacheSlot& s = wall[spatial_slot_index(col, row, y_key)];
         if (s.epoch == epoch && s.cell == cell && s.y_key == y_key) {
             out_val = s.value;
+#ifdef DT_CORE_OPT_TELEMETRY
             ++wall_hits;
+#endif
             return true;
         }
+#ifdef DT_CORE_OPT_TELEMETRY
         ++wall_misses;
+#endif
         return false;
     }
 
@@ -507,10 +519,14 @@ struct SoilStencilCache {
         const RidgeCacheSlot& s = ridge[spatial_slot_index(col, row, y_key)];
         if (s.epoch == epoch && s.cell == cell && s.y_key == y_key && s.cell_top_bits == cell_top_bits) {
             out_val = s.value;
+#ifdef DT_CORE_OPT_TELEMETRY
             ++ridge_hits;
+#endif
             return true;
         }
+#ifdef DT_CORE_OPT_TELEMETRY
         ++ridge_misses;
+#endif
         return false;
     }
 
@@ -728,9 +744,11 @@ struct ModelPartSlot {
 struct ModelPartCache {
     uintptr_t immutable_base = 0u;
     uintptr_t immutable_size = 0u;
+#ifdef DT_CORE_OPT_TELEMETRY
     uint64_t hits = 0u;
     uint64_t verified_hint_hits = 0u;
     uint64_t misses = 0u;
+#endif
     ModelPartSlot slots[kModelPartCacheSlots]{};
 
     void clear_slots() {
@@ -742,9 +760,11 @@ struct ModelPartCache {
     void reset(uintptr_t ro_base = 0u, uintptr_t ro_size = 0u) {
         immutable_base = ro_base;
         immutable_size = ro_size;
+#ifdef DT_CORE_OPT_TELEMETRY
         hits = 0u;
         verified_hint_hits = 0u;
         misses = 0u;
+#endif
         clear_slots();
     }
 
@@ -798,7 +818,9 @@ struct ModelPartCache {
             const size_t cached_len = static_cast<size_t>(slot.name_len);
             if (cand < count && parts_begin[cand].name_len == cached_len
                 && (cached_len == 0u || inline_bytes_eq(parts_begin[cand].name_data, name, cached_len))) {
+#ifdef DT_CORE_OPT_TELEMETRY
                 ++hits;
+#endif
                 return slot.index;
             }
         }
@@ -811,12 +833,16 @@ struct ModelPartCache {
             const size_t cand = static_cast<size_t>(slot.index);
             if (cand < count && parts_begin[cand].name_len == name_len
                 && (name_len == 0u || inline_bytes_eq(parts_begin[cand].name_data, name, name_len))) {
+#ifdef DT_CORE_OPT_TELEMETRY
                 ++verified_hint_hits;
+#endif
                 return slot.index;
             }
         }
 
+#ifdef DT_CORE_OPT_TELEMETRY
         ++misses;
+#endif
         const int32_t found = linear_find_part(parts_begin, count, name, name_len);
         // Cache only positive matches (verified on read) so negative lookups can never poison
         // a newly allocated Model reusing the same address and part-vector span.

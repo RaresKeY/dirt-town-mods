@@ -2,5 +2,7 @@ LIBRARY kernel32.dll
 EXPORTS
     DisableThreadLibraryCalls
     GetEnvironmentVariableA
+    GetModuleHandleA
+    GetProcAddress
     VirtualAlloc
     VirtualFree

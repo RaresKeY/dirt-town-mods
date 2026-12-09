@@ -293,13 +293,12 @@ struct alignas(64) WrapCacheBank {
 };
 
 // Per-line geometry-driven build gate slot (16 slots, lock-free direct-mapped by line ptr).
+// Bit 0 of line_ptr encodes needs_build2.
 constexpr int32_t kLineGateSlots = 16;
 struct LineGateSlot {
     uintptr_t line_ptr;
-    uint32_t needs_build2;
-    uint32_t pad;
 };
-static_assert(sizeof(LineGateSlot) == 16);
+static_assert(sizeof(LineGateSlot) == 8);
 
 // Exact binary-verified Jolt HeightField & Narrowphase structs (verified on builds 27140130 & 27184849).
 struct JoltAABox {
@@ -448,7 +447,12 @@ static_assert(offsetof(HitCollector, early_out_fraction) == 0x08);
 static_assert(offsetof(HitCollector, context) == 0x10);
 static_assert(offsetof(HitCollector, hits_size) == 0x18);
 
+#if !defined(DT_CHAIN_FREESTANDING) && !defined(DT_TOW_TELEMETRY)
+#define DT_TOW_TELEMETRY 1
+#endif
+
 struct alignas(64) ChainRuntimeState {
+#ifdef DT_TOW_TELEMETRY
     uint64_t factor_calls;
     uint64_t schur_chunks_reused;
     uint64_t schur_chunks_computed;
@@ -472,9 +476,11 @@ struct alignas(64) ChainRuntimeState {
     uint64_t wrap_cache_misses;
     uint64_t analytic_cp_calls;
     uint64_t vel_step_skips;
+#endif
     uint32_t line_tail_delta;  // 0x0 on build 27140130, 0x10 on build 27184849
     uint32_t cache_epoch;      // Monotonic epoch invalidating contact/wrap/bbox caches on world change
-    // Round 3 telemetry counters (offsets 0xc0..0x11f):
+#ifdef DT_TOW_TELEMETRY
+    // Round 3 telemetry counters:
     uint64_t hf_collide_calls;
     uint64_t hf_has_edge_calls;
     uint64_t hf_range_blocks_culled;
@@ -487,12 +493,19 @@ struct alignas(64) ChainRuntimeState {
     uint64_t spec_contact_skipped;
     uint64_t factor_b1_fast_calls;
     uint64_t factor_slack_nodes_skipped;
+#endif
     LineGateSlot line_gate_slots[kLineGateSlots];
     SchurCacheSlot schur_slots[kSchurSlots];
     ContactCacheBank contact_banks[kContactCacheSlots];
     WrapCacheBank wrap_banks[kWrapCacheSlots];
 };
-static_assert(sizeof(ChainRuntimeState) == 1184320);
+static_assert(alignof(ChainRuntimeState) == 64);
+
+#ifdef DT_TOW_TELEMETRY
+#define DT_TOW_STAT_ADD(field, delta) __atomic_fetch_add(&dt_chain_state.field, (delta), __ATOMIC_RELAXED)
+#else
+#define DT_TOW_STAT_ADD(field, delta) ((void)0)
+#endif
 
 // External runtime state & game allocator/helper symbols (bound by linker in freestanding build,
 // or defined directly in host test harness).
@@ -501,7 +514,6 @@ extern DT_IMAGE_DATA ChainRuntimeState dt_chain_state;
 DT_MS_ABI void* dt_chain_alloc(size_t bytes);
 DT_MS_ABI void dt_chain_free(void* ptr, size_t bytes);
 DT_MS_ABI DVec3* dt_stock_proxy_get_support(DVec3* out, const WrapShapeProxy* proxy, const DVec3* dir);
-DT_MS_ABI void dt_stock_build_base(StructuredSystem* sys, ProblemDesc* desc);
 DT_MS_ABI uint8_t dt_stock_closest_point(const void* shape, const RawVec<DVec3>* tris,
                                               const Vec4f* rot, const Vec4f* scale,
                                               const DVec3* query_rel, DVec3* out_closest);
@@ -516,11 +528,6 @@ DT_MS_ABI void dt_stock_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                                             HitCollector* collector,
                                             RawVec<HFTriMeta>* out_tri_meta,
                                             void* cell_scratch);
-DT_MS_ABI uint8_t dt_stock_has_active_hf_edge(const HeightFieldObstacle* obs,
-                                                   const void* shape,
-                                                   const JoltRMat44* shape_xform,
-                                                   const CollideShapeSettings* settings,
-                                                   const DVec3* base_offset);
 }
 
 inline void copy_bytes(void* dst, const void* src, size_t n) noexcept {

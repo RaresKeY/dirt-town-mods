@@ -91,25 +91,41 @@ void test_chain_attachment_scanner() {
 void test_line_pull_handoff_carryover_bounds() {
     using namespace dt_mp_opt;
 
-    // Exact stock behavior when sender == cur_owner (90-tick expiry).
-    assert(should_accept_line_pull(3, 3, 1000, 1000));
-    assert(should_accept_line_pull(3, 3, 1090, 1000));
-    assert(!should_accept_line_pull(3, 3, 1091, 1000));
-
-    // Bounded 15-tick carryover across ownership flip for valid slots 0..15.
+    // Verify ChainOwnerHistory::evaluate_line_pull_gate across all 16 player slots,
+    // invalid sender slots, future pull ticks, and strict 15-tick handoff expiry.
     for (int32_t slot : {0, 1, 7, 8, 15}) {
+        ChainOwnerHistory hist{};
+        hist.reset();
+        const uintptr_t key = 0x20000000u + static_cast<uintptr_t>(slot) * 0x40u;
         const int32_t new_owner = (slot + 1) % 16;
-        assert(should_accept_line_pull(new_owner, slot, 2000, 2000));
-        assert(should_accept_line_pull(new_owner, slot, 2015, 2000));
-        assert(!should_accept_line_pull(new_owner, slot, 2016, 2000));
-        // Future/negative age rejected on mismatch.
-        assert(!should_accept_line_pull(new_owner, slot, 1999, 2000));
+
+        // Current owner always passes the owner gate (stock handles 90-tick expiry downstream).
+        assert(hist.evaluate_line_pull_gate(key, slot, slot, 1990, 1990));
+        // Unrelated sender rejected when no handoff has occurred.
+        assert(!hist.evaluate_line_pull_gate(key, slot, new_owner, 1995, 1995));
+
+        // Transition slot -> new_owner at tick 2000: outgoing owner gets 0..15 tick carryover.
+        assert(hist.evaluate_line_pull_gate(key, new_owner, slot, 2000, 2000));
+        assert(hist.evaluate_line_pull_gate(key, new_owner, slot, 2015, 2000));
+        assert(!hist.evaluate_line_pull_gate(key, new_owner, slot, 2016, 2000));
+        // Future/negative pull age rejected on mismatch (unsigned underflow > 15).
+        assert(!hist.evaluate_line_pull_gate(key, new_owner, slot, 2005, 2006));
+        // Invalid sender slots (<0 or >=16) rejected immediately on mismatch.
+        assert(!hist.evaluate_line_pull_gate(key, new_owner, -1, 2000, 2000));
+        assert(!hist.evaluate_line_pull_gate(key, new_owner, 16, 2000, 2000));
+        assert(!hist.evaluate_line_pull_gate(key, new_owner, 255, 2000, 2000));
     }
 
-    // Invalid sender slots (<0 or >=16) rejected immediately on mismatch.
-    assert(!should_accept_line_pull(0, -1, 2000, 2000));
-    assert(!should_accept_line_pull(0, 16, 2000, 2000));
-    assert(!should_accept_line_pull(0, 255, 2000, 2000));
+    // Even if prev_owner was somehow out-of-range (<0 or >=16), mismatch carryover stays rejected.
+    {
+        ChainOwnerHistory hist{};
+        hist.reset();
+        const uintptr_t key = 0x30000040u;
+        assert(hist.evaluate_line_pull_gate(key, -1, -1, 100, 100));
+        assert(!hist.evaluate_line_pull_gate(key, 0, -1, 101, 101));
+        assert(hist.evaluate_line_pull_gate(key, 16, 16, 200, 200));
+        assert(!hist.evaluate_line_pull_gate(key, 0, 16, 201, 201));
+    }
 
     std::printf("[PASS] test_line_pull_handoff_carryover_bounds\n");
 }

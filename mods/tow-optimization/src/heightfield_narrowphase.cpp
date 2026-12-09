@@ -1100,7 +1100,7 @@ DT_MS_ABI uint8_t dt_chain_has_active_hf_edge(const HeightFieldObstacle* obs,
                                                    const JoltRMat44* shape_xform,
                                                    const CollideShapeSettings* settings,
                                                    const DVec3* base_offset) {
-    __atomic_fetch_add(&dt_chain_state.hf_has_edge_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(hf_has_edge_calls, 1u);
     if (obs == nullptr || shape == nullptr || shape_xform == nullptr ||
         settings == nullptr || base_offset == nullptr) {
         return 0u;
@@ -1183,14 +1183,14 @@ DT_MS_ABI uint8_t dt_chain_has_active_hf_edge(const HeightFieldObstacle* obs,
                     }
                     if (ae0 != 0u && read_hf_sample(ctx, x, z + 1u) != ctx.sample_mask) {
                         if (blocks_culled > 0u) {
-                            __atomic_fetch_add(&dt_chain_state.hf_range_blocks_culled, blocks_culled, __ATOMIC_RELAXED);
+                            DT_TOW_STAT_ADD(hf_range_blocks_culled, blocks_culled);
                         }
                         return 1u;
                     }
                     const uint8_t ae1_final = (ae0 != 0u) ? get_hf_active_edges(ctx, x, z, 1u) : ae1;
                     if (ae1_final != 0u && read_hf_sample(ctx, x + 1u, z) != ctx.sample_mask) {
                         if (blocks_culled > 0u) {
-                            __atomic_fetch_add(&dt_chain_state.hf_range_blocks_culled, blocks_culled, __ATOMIC_RELAXED);
+                            DT_TOW_STAT_ADD(hf_range_blocks_culled, blocks_culled);
                         }
                         return 1u;
                     }
@@ -1199,7 +1199,7 @@ DT_MS_ABI uint8_t dt_chain_has_active_hf_edge(const HeightFieldObstacle* obs,
         }
     }
     if (blocks_culled > 0u) {
-        __atomic_fetch_add(&dt_chain_state.hf_range_blocks_culled, blocks_culled, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(hf_range_blocks_culled, blocks_culled);
     }
     return 0u;
 }
@@ -1215,7 +1215,7 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                                             HitCollector* collector,
                                             RawVec<HFTriMeta>* out_tri_meta,
                                             void* cell_scratch) {
-    __atomic_fetch_add(&dt_chain_state.hf_collide_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(hf_collide_calls, 1u);
     if (obs == nullptr || shape == nullptr || shape_xform == nullptr ||
         settings == nullptr || base_offset == nullptr || collector == nullptr) {
         return;
@@ -1633,7 +1633,7 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
                                 vec_push_back(*out_tri_meta, meta);
                             }
                         }
-                        __atomic_fetch_add(&dt_chain_state.hf_under_terrain_hits, 1u, __ATOMIC_RELAXED);
+                        DT_TOW_STAT_ADD(hf_under_terrain_hits, 1u);
                     }
                 }
             }
@@ -1642,11 +1642,19 @@ DT_MS_ABI void dt_chain_collide_shape_vs_hf(const HeightFieldObstacle* obs,
 
     collector->context = prev_context;
 
-    if (blocks_culled > 0u) __atomic_fetch_add(&dt_chain_state.hf_range_blocks_culled, blocks_culled, __ATOMIC_RELAXED);
-    if (cells_culled > 0u) __atomic_fetch_add(&dt_chain_state.hf_cells_culled, cells_culled, __ATOMIC_RELAXED);
-    if (sphere_hits > 0u) __atomic_fetch_add(&dt_chain_state.hf_sphere_hits, sphere_hits, __ATOMIC_RELAXED);
-    if (cap_hits > 0u) __atomic_fetch_add(&dt_chain_state.hf_capsule_hits, cap_hits, __ATOMIC_RELAXED);
-    if (dead_ae0 > 0u) __atomic_fetch_add(&dt_chain_state.hf_dead_ae0_skipped, dead_ae0, __ATOMIC_RELAXED);
+#ifdef DT_TOW_TELEMETRY
+    if (blocks_culled > 0u) DT_TOW_STAT_ADD(hf_range_blocks_culled, blocks_culled);
+    if (cells_culled > 0u) DT_TOW_STAT_ADD(hf_cells_culled, cells_culled);
+    if (sphere_hits > 0u) DT_TOW_STAT_ADD(hf_sphere_hits, sphere_hits);
+    if (cap_hits > 0u) DT_TOW_STAT_ADD(hf_capsule_hits, cap_hits);
+    if (dead_ae0 > 0u) DT_TOW_STAT_ADD(hf_dead_ae0_skipped, dead_ae0);
+#else
+    (void)blocks_culled;
+    (void)cells_culled;
+    (void)sphere_hits;
+    (void)cap_hits;
+    (void)dead_ae0;
+#endif
 }
 
 }  // extern "C"

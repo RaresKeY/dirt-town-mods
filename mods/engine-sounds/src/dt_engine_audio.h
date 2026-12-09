@@ -173,6 +173,7 @@ struct EngineAudioMixer {
 
     float cab_blend = 0.0f;
     float crank_env = 0.0f;
+    float doppler_pitch = 1.0f;
 
     void reset_voices() {
         idle_ext.gain = idle_cab.gain = 0.0f;
@@ -185,6 +186,7 @@ struct EngineAudioMixer {
         start_shot.active = stop_shot.active = bov_shot.active = limiter_shot.active = false;
         cab_blend = 0.0f;
         crank_env = 0.0f;
+        doppler_pitch = 1.0f;
         meters = {};
     }
 
@@ -204,21 +206,24 @@ struct EngineAudioMixer {
         }
 
         float m_gain = dt_eng::clampf(layer_ctrl.master_gain, 0.0f, 2.5f);
-        float shot_g = m_gain * dt_eng::clampf(layer_ctrl.shots_gain, 0.0f, 2.5f);
+        cab_blend = dt_eng::move_toward(cab_blend, s.cab_camera ? 1.0f : 0.0f, dt / 0.16f);
+        float ext = 1.0f - cab_blend;
+        float cab = cab_blend;
+        float cab_shot_atten = dt_eng::lerpf(1.0f, 0.78f, cab_blend);
+        float shot_g = m_gain * dt_eng::clampf(layer_ctrl.shots_gain, 0.0f, 2.5f) * cab_shot_atten;
+        float dp = s.cab_camera ? 1.0f : dt_eng::clampf(doppler_pitch, 0.88f, 1.12f);
 
-        if (s.trig_sound_start) start_shot.trigger(0.72f * shot_g, 1.0f);
-        if (s.trig_sound_stop) stop_shot.trigger(0.65f * shot_g, 1.0f);
-        if (s.trig_sound_bov) bov_shot.trigger(0.68f * s.last_bov_strength * shot_g, 0.94f + 0.14f * s.last_bov_strength);
-        if (s.trig_sound_limiter) limiter_shot.trigger(0.60f * shot_g, 0.96f + 0.08f * dt_eng::sinf_fast(s.sim_clock * 31.0f));
+        if (shot_g > 0.0005f) {
+            if (s.trig_sound_start) start_shot.trigger(0.72f * shot_g, 1.0f * dp);
+            if (s.trig_sound_stop) stop_shot.trigger(0.65f * shot_g, 1.0f * dp);
+            if (s.trig_sound_bov) bov_shot.trigger(0.68f * s.last_bov_strength * shot_g, (0.94f + 0.14f * s.last_bov_strength) * dp);
+            if (s.trig_sound_limiter) limiter_shot.trigger(0.60f * shot_g, (0.96f + 0.08f * dt_eng::sinf_fast(s.sim_clock * 31.0f)) * dp);
+        }
 
         // Distance attenuation (close 1.0 when seated in cab or when VoicePool applies master rolloff)
         float dist_atten = (!apply_dist_atten || s.cab_camera)
             ? 1.0f
             : (1.0f / (1.0f + s.listener_dist_m * s.listener_dist_m * 0.0045f));
-
-        cab_blend = dt_eng::move_toward(cab_blend, s.cab_camera ? 1.0f : 0.0f, dt / 0.16f);
-        float ext = 1.0f - cab_blend;
-        float cab = cab_blend;
 
         // Smooth handoff from starter catch flare into steady idle loop (avoid pitched-down idle bleed during cranking)
         float target_env = s.running ? 1.0f : (s.cranking ? dt_eng::smoothstep(0.62f, 0.75f, s.crank_timer) * 0.35f : 0.0f);
@@ -264,13 +269,13 @@ struct EngineAudioMixer {
         float ovr = s.overrun_amount;
         comb_base *= (1.0f - 0.35f * ovr);
 
-        idle_ext.pitch = rpm / dt_eng::maxf(idle_anchor_rpm, 300.0f);
+        idle_ext.pitch = (rpm / dt_eng::maxf(idle_anchor_rpm, 300.0f)) * dp;
         idle_cab.pitch = idle_ext.pitch;
-        mid_ext.pitch = rpm / dt_eng::maxf(mid_anchor_rpm, 300.0f);
+        mid_ext.pitch = (rpm / dt_eng::maxf(mid_anchor_rpm, 300.0f)) * dp;
         mid_cab.pitch = mid_ext.pitch;
-        high_ext.pitch = rpm / dt_eng::maxf(high_anchor_rpm, 300.0f);
+        high_ext.pitch = (rpm / dt_eng::maxf(high_anchor_rpm, 300.0f)) * dp;
         high_cab.pitch = high_ext.pitch;
-        overrun_ext.pitch = rpm / dt_eng::maxf(overrun_anchor_rpm, 300.0f);
+        overrun_ext.pitch = (rpm / dt_eng::maxf(overrun_anchor_rpm, 300.0f)) * dp;
         overrun_cab.pitch = overrun_ext.pitch;
 
         idle_ext.gain = w_idle * comb_base * ext;
@@ -288,15 +293,26 @@ struct EngineAudioMixer {
         float turbo_lvl = s.cfg.has_turbo
             ? (crank_env * dist_atten * dt_eng::smoothstep(0.08f, 0.90f, s.turbo_spool) * 0.58f * m_gain * layer_ctrl.turbo_gain)
             : 0.0f;
-        float turbo_p = dt_eng::lerpf(0.55f, 1.38f, s.turbo_spool);
+        float turbo_p = dt_eng::lerpf(0.55f, 1.38f, s.turbo_spool) * dp;
         turbo_ext.pitch = turbo_p;
         turbo_cab.pitch = turbo_p;
         turbo_ext.gain = turbo_lvl * ext;
         turbo_cab.gain = turbo_lvl * cab * 0.72f;
 
-        // CVT belt / driveline whine
+        // CVT belt / driveline / hydrostatic pump whine.
+        // For HydrostaticGovernor machines (excavators/dozers/skidsteers), blend RPM and
+        // engine load when stationary so hydraulic work whines authentically at 0 m/s.
         float cvt_lvl = crank_env * dist_atten * s.belt_load * 0.42f * m_gain * layer_ctrl.cvt_gain;
-        float cvt_p = dt_eng::lerpf(0.55f, 1.55f, dt_eng::clampf(s.speed_mps / dt_eng::maxf(s.cfg.top_speed_mps, 1.0f), 0.0f, 1.0f));
+        float cvt_drive = dt_eng::clampf(s.speed_mps / dt_eng::maxf(s.cfg.top_speed_mps, 1.0f), 0.0f, 1.0f);
+        if (s.cfg.drivetrain == dt_eng::DrivetrainMode::HydrostaticGovernor) {
+            const float rpm_norm = dt_eng::clampf(
+                (rpm - s.cfg.idle_rpm) / dt_eng::maxf(s.cfg.redline_rpm - s.cfg.idle_rpm, 100.0f),
+                0.0f, 1.0f
+            );
+            const float hyd_drive = dt_eng::clampf(0.55f * rpm_norm + 0.45f * s.engine_load, 0.0f, 1.0f);
+            cvt_drive = dt_eng::maxf(cvt_drive, hyd_drive);
+        }
+        float cvt_p = dt_eng::lerpf(0.55f, 1.55f, cvt_drive) * dp;
         cvt_ext.pitch = cvt_p;
         cvt_cab.pitch = cvt_p;
         cvt_ext.gain = cvt_lvl * ext;
@@ -305,7 +321,7 @@ struct EngineAudioMixer {
         // Knobby gravel tire scrub loop (scales linearly with surface_gravel [0..1])
         float spd_norm = dt_eng::smoothstep(0.8f, 18.0f, s.speed_mps);
         float grav_lvl = dt_eng::clampf(surface_gravel, 0.0f, 1.0f) * dist_atten * spd_norm * 0.48f * m_gain * layer_ctrl.gravel_gain;
-        gravel_loop.pitch = dt_eng::lerpf(0.65f, 1.45f, spd_norm);
+        gravel_loop.pitch = dt_eng::lerpf(0.65f, 1.45f, spd_norm) * dp;
         gravel_loop.gain = grav_lvl;
 
         meters.idle_w = w_idle * comb_base;

@@ -67,7 +67,6 @@ extern "C" {
 void* dt_chain_lease_cont = nullptr;
 void* dt_chain_line_pull_accept = nullptr;
 void* dt_chain_line_pull_reject = nullptr;
-uint64_t dt_chain_world_tick_off = 0x16A58ull;
 
 // Pure integer helper called from dt_chain_host_lease_asm (enforced general-regs-only).
 // Packs new_lease_tick in low 32 bits and keep_flag (0/1) in bit 32.
@@ -212,7 +211,6 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     const MpChainNetProfile& p = g_mp_ctx.is_27184849 ? kMpChainNet27184849 : kMpChainNet27140130;
     g_chain_net_prof = &p;
-    dt_chain_world_tick_off = static_cast<uint64_t>(p.off_world_tick);
     dt_chain_lease_cont = reinterpret_cast<void*>(game_va(p.host_lease_cont));
     dt_chain_line_pull_accept = reinterpret_cast<void*>(game_va(p.line_pull_accept));
     dt_chain_line_pull_reject = reinterpret_cast<void*>(game_va(p.line_pull_reject));

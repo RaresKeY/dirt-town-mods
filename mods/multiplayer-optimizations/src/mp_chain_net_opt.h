@@ -99,25 +99,6 @@ inline SoftLeaseDecision evaluate_soft_lease(
     return SoftLeaseDecision{kSoftLeaseExpiredSentinel, 0u};
 }
 
-// Decide whether cached 0x31 line_pull tension should pass owner+freshness gate
-// (matches Bend law Mp.line_pull_accept; caller still runs stock endpoint geometry verification).
-inline bool should_accept_line_pull(
-    int32_t cur_owner,
-    int32_t sender_slot,
-    int32_t world_tick,
-    int32_t pull_tick
-) {
-    const int32_t age = static_cast<int32_t>(
-        static_cast<uint32_t>(world_tick) - static_cast<uint32_t>(pull_tick)
-    );
-    if (sender_slot == cur_owner)
-        return age <= kLinePullStockMaxAgeTicks;
-
-    // Brief post-handoff carryover: only valid 16-player sender slots and strictly 0 <= age <= 15 ticks.
-    return (static_cast<uint32_t>(sender_slot) < kLinePullMaxValidSlots) &&
-           (static_cast<uint32_t>(age) <= kLinePullHandoffGraceTicks);
-}
-
 // Per-chain-end ownership transition tracker: anchors 0x31 line_pull carryover strictly to the
 // outgoing owner within 15 ticks of a real ownership change (blocks 3rd-party / indefinite pulls).
 constexpr size_t kChainOwnerHistorySlots = 64u;

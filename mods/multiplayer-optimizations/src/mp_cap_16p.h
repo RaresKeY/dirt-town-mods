@@ -546,6 +546,89 @@ struct ExtendedTables {
     }
 };
 
+// --- 16-slot HoldPair & SteamID read/write/hash/ban/reload helpers ---
+
+constexpr uint64_t kFnv1a64Prime = 0x100000001B3ull;
+
+// Fold hold_pairs[0..count-1] into the stock 64-bit FNV-1a world state hash using the
+// exact stock word formula: ((int64_t)(machine_idx + 1) << 6) + (int64_t)(part_idx + 1).
+inline uint64_t fold_hold_pairs_hash(uint64_t hash, const HoldPair* pairs, size_t count) {
+    if (!pairs)
+        return hash;
+    for (size_t i = 0u; i < count; ++i) {
+        const int64_t m1 = static_cast<int64_t>(pairs[i].machine_idx) + 1;
+        const int64_t p1 = static_cast<int64_t>(pairs[i].part_idx) + 1;
+        const uint64_t word = static_cast<uint64_t>((m1 << 6) + p1);
+        hash = (hash ^ word) * kFnv1a64Prime;
+    }
+    return hash;
+}
+
+inline HoldPair read_hold_pair_16(const HoldPair* base8, const HoldPair* ext8, uint32_t slot) {
+    const BankRoute r = route_slot(slot);
+    if (r.kind == BankKind::Base && base8)
+        return base8[r.index];
+    if (r.kind == BankKind::Extended && ext8)
+        return ext8[r.index];
+    return {-1, -1};
+}
+
+inline bool write_hold_pair_16(HoldPair* base8, HoldPair* ext8, uint32_t slot, HoldPair pair) {
+    const BankRoute r = route_slot(slot);
+    if (r.kind == BankKind::Base && base8) {
+        base8[r.index] = pair;
+        return true;
+    }
+    if (r.kind == BankKind::Extended && ext8) {
+        ext8[r.index] = pair;
+        return true;
+    }
+    return false;
+}
+
+// Returns true iff any remote slot != local_slot across 0..15 currently holds (machine_idx, part_idx).
+inline bool any_other_slot_holds_pair(
+    const HoldPair* base8,
+    const HoldPair* ext8,
+    int32_t local_slot,
+    int32_t machine_idx,
+    int32_t part_idx
+) {
+    for (uint32_t s = 0u; s < kMaxPlayers; ++s) {
+        if (static_cast<int32_t>(s) == local_slot)
+            continue;
+        const HoldPair hp = read_hold_pair_16(base8, ext8, s);
+        if (hp.machine_idx == machine_idx && hp.part_idx == part_idx)
+            return true;
+    }
+    return false;
+}
+
+inline uint64_t read_steam_id_16(const uint64_t* base8, const uint64_t* ext8, uint32_t slot) {
+    const BankRoute r = route_slot(slot);
+    if (r.kind == BankKind::Base && base8)
+        return base8[r.index];
+    if (r.kind == BankKind::Extended && ext8)
+        return ext8[r.index];
+    return 0ull;
+}
+
+inline bool can_ban_slot_16(const uint64_t* base8, const uint64_t* ext8, int32_t slot) {
+    if (slot < 0 || static_cast<uint32_t>(slot) >= kMaxPlayers)
+        return false;
+    return read_steam_id_16(base8, ext8, static_cast<uint32_t>(slot)) != 0ull;
+}
+
+inline void snapshot_ext_steam_ids(const uint64_t src[kExtSlots], uint64_t dst[kExtSlots]) {
+    for (uint32_t i = 0u; i < kExtSlots; ++i)
+        dst[i] = src[i];
+}
+
+inline void restore_ext_steam_ids(const uint64_t src[kExtSlots], uint64_t dst[kExtSlots]) {
+    for (uint32_t i = 0u; i < kExtSlots; ++i)
+        dst[i] = src[i];
+}
+
 #ifndef DT_MP_OPT_HOST_TEST
 // Cross-module helper invoked by broadcast path immediately before pkt 0x08 broadcasts.
 void emit_ext_bed_seq_f2(uint8_t* net, const uint8_t* exclude_peer = nullptr);

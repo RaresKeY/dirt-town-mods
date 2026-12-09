@@ -12,12 +12,16 @@
 #ifdef __cplusplus
 extern "C" {
 #define DT_ENG_ENUM_U32 : uint32_t
+#define DT_ENG_NULL_DEFAULT = nullptr
 #else
 #define DT_ENG_ENUM_U32
+#define DT_ENG_NULL_DEFAULT
 #endif
 
 #define DT_ENGINE_SOUNDS_SERVICE_NAME "dt.engine_sounds"
 #define DT_ENGINE_SOUNDS_API_VERSION 1u
+#define DT_ENG_API_HAS_FIELD(api, field) \
+    ((api) != 0 && (api)->struct_size >= (offsetof(DtEngineSoundsApi, field) + sizeof((api)->field)))
 
 enum DtEngineStockMode DT_ENG_ENUM_U32 {
     DT_ENG_STOCK_CUSTOM_ONLY = 0u,   /* Only play voices acquired via service API; stock audio untouched */
@@ -94,13 +98,23 @@ typedef struct DtEngineVoiceTelemetry {
     uint8_t active_in_mix;
 } DtEngineVoiceTelemetry;
 
+typedef struct DtEngineLayerMix {
+    float combustion_gain; /* [0..2.0], default 1.0 */
+    float overrun_gain;    /* [0..2.0], default 1.0 */
+    float turbo_gain;      /* [0..2.0], default 1.0 */
+    float cvt_gain;        /* [0..2.0], default 1.0 */
+    float gravel_gain;     /* [0..2.0], default 1.0 */
+    float shots_gain;      /* [0..2.0], default 1.0 */
+} DtEngineLayerMix;
+
 typedef struct DtEngineSoundsApi {
     uint32_t api_version;
     uint32_t struct_size;
 
-    /* Acquire a polyphonic engine voice (1..24) bound to a built-in or registered profile ID.
+    /* Acquire a polyphonic engine voice (1..40) bound to a built-in or registered profile ID.
      * Built-in profiles: utv_turbo_i3, utv_vtwin, hauler_diesel, dozer_diesel,
-     * excavator_diesel, medium_loader, truck_v8, bandvagn_v6, dirtbike_2t, snowmobile_2t.
+     * excavator_diesel, medium_loader, truck_v8, bandvagn_v6, dirtbike_2t, snowmobile_2t,
+     * tractor_diesel.
      * Returns handle > 0 on success, or 0 if pool exhausted / unknown profile. */
     uint32_t (*acquire_voice)(const char* profile_id);
     void (*release_voice)(uint32_t handle);
@@ -132,8 +146,13 @@ typedef struct DtEngineSoundsApi {
     void (*set_stock_mode)(uint32_t mode);
     uint32_t (*get_stock_mode)(void);
     uint32_t (*get_active_voice_count)(void);
+
+    /* Additive v1 tail: global per-layer mix trims (check DT_ENG_API_HAS_FIELD before calling). */
+    void (*set_layer_mix)(const DtEngineLayerMix* mix) DT_ENG_NULL_DEFAULT;
+    void (*get_layer_mix)(DtEngineLayerMix* out_mix) DT_ENG_NULL_DEFAULT;
 } DtEngineSoundsApi;
 
+#undef DT_ENG_NULL_DEFAULT
 #undef DT_ENG_ENUM_U32
 
 #ifdef __cplusplus
