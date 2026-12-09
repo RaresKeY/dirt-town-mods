@@ -327,7 +327,7 @@ struct EngineVoicePool {
     void set_listener_pose(float x, float y, float z, float yaw, float dt) {
         if (!dt_eng::isfinite_f(x) || !dt_eng::isfinite_f(y) || !dt_eng::isfinite_f(z)) return;
         const float safe_yaw = dt_eng::isfinite_f(yaw) ? yaw : listener_yaw;
-        const float safe_dt = dt_eng::clampf(dt, 1.0f / 240.0f, 0.05f);
+        const float safe_dt = dt_eng::clampf(dt, 0.0f, 0.05f);
         if (!has_prev_listener) {
             listener_pos[0] = prev_listener_pos[0] = x;
             listener_pos[1] = prev_listener_pos[1] = y;
@@ -343,7 +343,7 @@ struct EngineVoicePool {
         const float d2 = dx * dx + dy * dy + dz * dz;
         if (!dt_eng::isfinite_f(d2) || d2 > kTeleportThresholdM * kTeleportThresholdM) {
             listener_vel[0] = listener_vel[1] = listener_vel[2] = 0.0f;
-        } else {
+        } else if (safe_dt > 1e-4f) {
             const float inv_dt = 1.0f / safe_dt;
             listener_vel[0] = dt_eng::exp_smooth(listener_vel[0], dx * inv_dt, 12.0f, safe_dt);
             listener_vel[1] = dt_eng::exp_smooth(listener_vel[1], dy * inv_dt, 12.0f, safe_dt);
@@ -876,7 +876,7 @@ struct EngineVoicePool {
         if (!v.in_use || v.generation != gen) return;
 
         v.active = (in.active != 0u);
-        const float dt = dt_eng::clampf(in.dt, 1.0f / 240.0f, 0.05f);
+        const float dt = dt_eng::clampf(in.dt, 0.0f, 0.05f);
         if (dt_eng::isfinite_f(in.world_pos[0]) && dt_eng::isfinite_f(in.world_pos[1]) && dt_eng::isfinite_f(in.world_pos[2])) {
             v.world_pos[0] = in.world_pos[0];
             v.world_pos[1] = in.world_pos[1];
@@ -904,7 +904,7 @@ struct EngineVoicePool {
             if (!dt_eng::isfinite_f(md2) || md2 > kTeleportThresholdM * kTeleportThresholdM) {
                 v.voice_vel[0] = v.voice_vel[1] = v.voice_vel[2] = 0.0f;
                 v.doppler_ratio = 1.0f;
-            } else {
+            } else if (dt > 1e-4f) {
                 const float inv_dt = 1.0f / dt;
                 v.voice_vel[0] = dt_eng::exp_smooth(v.voice_vel[0], mdx * inv_dt, 12.0f, dt);
                 v.voice_vel[1] = dt_eng::exp_smooth(v.voice_vel[1], mdy * inv_dt, 12.0f, dt);

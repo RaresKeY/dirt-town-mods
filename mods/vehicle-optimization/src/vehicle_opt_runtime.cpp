@@ -2177,12 +2177,13 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
         : 0u;
     const bool advance_frame = should_advance_lod_sample(site_index, is_shadow, is_mirror_pass);
 
-    bool need_sample = advance_frame;
+    bool need_sample = false;
     bool need_capture_stock = false;
     uint32_t active_vehicles = 0u;
     {
         SpinGuard guard(g_state_lock);
-        if (g_rt.lod_ctrl.has_sampled == 0u)
+        const bool auto_lod = (g_rt.enabled != 0u && g_rt.lod_mode == DT_VOPT_LOD_AUTO);
+        if (auto_lod && (advance_frame || g_rt.lod_ctrl.has_sampled == 0u))
             need_sample = true;
         if (g_rt.lod_ctrl.stock_saved == 0u)
             need_capture_stock = true;

@@ -54,6 +54,7 @@ void* memmove(void* dst, const void* src, size_t n) {
 }
 
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+__declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -185,6 +186,27 @@ bool cpu_supports_avx2_fma() {
     return (b & kAvx2Bit) != 0;
 }
 
+bool env_flag_disabled(const char* name) {
+    char buf[16]{};
+    const uint32_t n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    if (n == 0u || n >= sizeof(buf))
+        return false;
+    auto to_lo = [](char ch) -> char {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    };
+    const char c0 = to_lo(buf[0]);
+    if (n == 1u && c0 == '0')
+        return true;
+    if (n == 2u && c0 == 'n' && to_lo(buf[1]) == 'o')
+        return true;
+    if (n == 3u && c0 == 'o' && to_lo(buf[1]) == 'f' && to_lo(buf[2]) == 'f')
+        return true;
+    if (n == 5u && c0 == 'f' && to_lo(buf[1]) == 'a' && to_lo(buf[2]) == 'l'
+        && to_lo(buf[3]) == 's' && to_lo(buf[4]) == 'e')
+        return true;
+    return false;
+}
+
 } // namespace
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
@@ -198,6 +220,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } else {
         api->log(DT_LOG_WARN, "tow-optimization", "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    }
+    if (env_flag_disabled("DT_TOW_OPT")) {
+        api->log(DT_LOG_INFO, "tow-optimization", "disabled via DT_TOW_OPT=off; no hooks installed.");
+        return DT_MOD_OK;
     }
     if (!cpu_supports_avx2_fma()) {
         api->log(DT_LOG_WARN, "tow-optimization", "CPU lacks AVX2+FMA support; skipping tow-chain optimization safely");

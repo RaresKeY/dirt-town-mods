@@ -16,6 +16,10 @@
 
 ## Planned
 
+- **Two-lane strategy toward official supported modding ([design/official-modding-strategy.md](design/official-modding-strategy.md)).**
+  As Dirt Town's official `format = 1` modding support (vehicles, attachments, custom maps, and upcoming Steam Workshop integration) evolves on `staging` and promotes to public builds, we keep two complementary lanes inside the Universal Mod Loader:
+  - **Official Supported Lane (`<profile>/mods/` & `<profile>/sites/`):** custom maps, trailers/attachments, stock-style machines, and future Official Editions of our vehicles once required official primitives (such as custom track rendering, continuous-rotation joints, custom HUDs, and stabilized MP replication) ship.
+  - **Native Mod Loader Lane (`version.dll`):** graphics/upscaling (`dlss`, `fsr`, `resolution-picker`, `outlines`), textures/shaders (`materials`, `heavy-shaders`, `visual-overhaul`, `flowing-water`), stock audio overhauls (`engine-sounds`), engine/co-op optimizations (`core-optimizations`, `tow-optimization`, `multiplayer-optimizations`), `asset-overlay`, `ingame-control`, on-foot abilities (`ridge10-glider`), and full-featured PBR/HUD/physics native editions of complex vehicles.
 - **More Windows playtesting.** Test live gameplay on native Windows with DLSS
   and several mods enabled together. The portable loader already passes a
   Windows launch check.
@@ -36,8 +40,10 @@
 - **Unified core + tow optimizations mod evaluation (TODO).** Later evaluate
   combining `core-optimizations` and `tow-optimization` into one combined
   optimizations mod once both optimization tracks stabilize.
-- **`vehicle-framework` 3D `.qh4m` runtime renderer, `TyreU_0` shader, S70 controls & spatial SFX (Implemented; live playtest pending).**
-  Implemented the D3D12/SDL3 GPU `.qh4m` renderer (`vf_render.h`, `vf_vehicle.hlsl` DXIL 6.2 with `TyreU_0` tyre deflation + sidewall bulge + 8-zone `PaintState`), bundled all 49 S70 Skid-Steer & Class-1 Baja Buggy assets (`skidsteer_compact.qh4m`, `buggy_1seater.qh4m`, 17-WAV `skidsteer_diesel_i4` engine bank, 27 spatial SFX WAVs), wired S70 operator controls/hydraulics (`vf_skidsteer_controls.h`) and 48 kHz spatial SFX mixer (`vf_sfx_mixer.h`). Remaining follow-up is live solo/16p co-op playtesting.
+- **Cross-mod & vehicle-pack consolidation pass (TODO).**
+  Consolidate all active mod tracks (`vehicle-framework`, `s70-skidsteer`, `tx240-trencher`, `ridge10-glider`, `qh400-helicopter`, `visual-overhaul`, `flowing-water`, `core-optimizations`, `engine-sounds`) into one clean, audited baseline: finish missing `tx240-trencher` mesh/media assets so full-stack strict audits pass across every mod, reconcile `README.md` / `specs/` mod counts and docs, unify vehicle spec / `.qh4m` export pipelines into a single source of truth, evaluate retiring/merging overlapping shader packs (`materials`, `heavy-shaders`, `visual-overhaul`) and optimization plugins (`core-optimizations` + `tow-optimization`), re-verify dual-build (`27184849` + `27140130`) offset contracts against both binaries, and run the full all-mods bundle release gate.
+- **`vehicle-framework` 3D `.qh4m` runtime renderer, native GPU `GrainSystem` dirt, `TyreU_0` shader, S70 controls & spatial SFX (S70 solo live-verified; 16p co-op & Baja/TX240 playtest pending).**
+  Implemented the D3D12/SDL3 GPU `.qh4m` renderer (`vf_render.h`, `vf_vehicle.hlsl` DXIL 6.2 with `TyreU_0` tyre deflation + sidewall bulge + 8-zone `PaintState`), native GPU `GrainSystem` 3D dirt bucket/soil-cutting bridge (`vf_grain_tools.h` with 1,024-tool tail reservation, 6-panel watertight bucket shell, coupled `+1.65 rad` full-lift dump, and live force readback), lockstep fixed-tick `World::step` + live engine `render_interp_alpha` motion/camera smoothing, repaired 36-part `skidsteer_compact.qh4m`, S70 operator controls/hydraulics (`vf_skidsteer_controls.h`), and 48 kHz spatial SFX mixer (`vf_sfx_mixer.h`). S70 solo digging/lifting/dumping, cameras, HUD, lights, and reverse verified live; remaining follow-up is 16p co-op plus Baja Buggy / TX240 live playtesting.
 - **GitHub Releases all-in-one loader + all-mods bundle ZIP (Implemented).**
   `scripts/build_release.py` now auto-discovers every plugin and shader pack
   under `mods/*/mod.json` (so newly added mods are packaged automatically) and

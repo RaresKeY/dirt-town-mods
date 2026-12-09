@@ -727,12 +727,12 @@ inline void sync_shadow_after_write(uint8_t* ground, uint32_t cell, uint64_t bef
 extern "C" {
 
 void* dt_cont_write_cell = nullptr;
-void* dt_cont_write_cell_quiet = nullptr;
-void* dt_cont_flush_block = nullptr;
-void* dt_cont_ground_init = nullptr;
-void* dt_cont_ground_dtor = nullptr;
-void* dt_cont_ground_readback = nullptr;
-void* dt_cont_world_rebuild_floor = nullptr;
+__attribute__((used)) void* dt_cont_write_cell_quiet = nullptr;
+__attribute__((used)) void* dt_cont_flush_block = nullptr;
+__attribute__((used)) void* dt_cont_ground_init = nullptr;
+__attribute__((used)) void* dt_cont_ground_dtor = nullptr;
+__attribute__((used)) void* dt_cont_ground_readback = nullptr;
+__attribute__((used)) void* dt_cont_world_rebuild_floor = nullptr;
 
 // Ground::writeCell (0x7355B0, 12-byte prologue: push r15..rbx)
 __attribute__((naked)) void DT_WIN_ABI dt_tramp_write_cell(
@@ -780,10 +780,12 @@ __attribute__((naked)) void DT_WIN_ABI dt_tramp_flush_block(uint8_t* ground, uin
     );
 }
 
-void DT_WIN_ABI dt_on_ground_init_pre(uint8_t* ground) {
+__attribute__((used)) void DT_WIN_ABI dt_on_ground_init_pre(uint8_t* ground) {
     // Deterministically bind the authoritative sim owner thread on Ground::init so
-    // parallel-for worker threads can never hijack g_sim_owner_tid.
+    // parallel-for worker threads can never hijack g_sim_owner_tid, and clear g_draw_owner_tid
+    // so an early setup thread cannot permanently disable ModelPartCache.
     dt_core_opt::bind_sim_owner(dt_core_opt::g_sim_owner_tid);
+    __atomic_store_n(&dt_core_opt::g_draw_owner_tid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&dt_core_opt::g_ground_div_ready_width, 0u, __ATOMIC_RELEASE);
     dt_core_opt::g_shadow_index.reset_for(ground);
     dt_core_opt::g_stencil_cache.reset();
@@ -791,7 +793,7 @@ void DT_WIN_ABI dt_on_ground_init_pre(uint8_t* ground) {
     dt_core_opt::bump_terrain_epoch();
 }
 
-void DT_WIN_ABI dt_on_ground_dtor_pre(uint8_t* ground) {
+__attribute__((used)) void DT_WIN_ABI dt_on_ground_dtor_pre(uint8_t* ground) {
     if (dt_core_opt::is_sim_owner_strict(dt_core_opt::g_sim_owner_tid)) {
         if (dt_core_opt::g_shadow_index.bound_ground == ground) {
             dt_core_opt::g_shadow_index.reset_for(nullptr);
@@ -806,153 +808,171 @@ void DT_WIN_ABI dt_on_ground_dtor_pre(uint8_t* ground) {
     dt_core_opt::bump_terrain_epoch();
 }
 
-void DT_WIN_ABI dt_on_terrain_epoch_bump_pre(uint8_t*) {
+__attribute__((used)) void DT_WIN_ABI dt_on_terrain_epoch_bump_pre(uint8_t*) {
     dt_core_opt::bump_terrain_epoch();
 }
 
-// Naked pre-hook for Ground::init (0x737EE0, 12-byte prologue: push r15..rbx).
-// Preserves all Win64 argument registers (rcx, rdx, r8, r9, r10, xmm0..xmm3) and stack args 5..12.
-__attribute__((naked)) void dt_prehook_ground_init() {
-    __asm__ __volatile__(
-        "subq $0x88, %rsp\n\t"
-        "movq %rcx, 0x20(%rsp)\n\t"
-        "movq %rdx, 0x28(%rsp)\n\t"
-        "movq %r8,  0x30(%rsp)\n\t"
-        "movq %r9,  0x38(%rsp)\n\t"
-        "movq %r10, 0x80(%rsp)\n\t"
-        "movups %xmm0, 0x40(%rsp)\n\t"
-        "movups %xmm1, 0x50(%rsp)\n\t"
-        "movups %xmm2, 0x60(%rsp)\n\t"
-        "movups %xmm3, 0x70(%rsp)\n\t"
-        "call dt_on_ground_init_pre\n\t"
-        "movups 0x70(%rsp), %xmm3\n\t"
-        "movups 0x60(%rsp), %xmm2\n\t"
-        "movups 0x50(%rsp), %xmm1\n\t"
-        "movups 0x40(%rsp), %xmm0\n\t"
-        "movq 0x80(%rsp), %r10\n\t"
-        "movq 0x38(%rsp), %r9\n\t"
-        "movq 0x30(%rsp), %r8\n\t"
-        "movq 0x28(%rsp), %rdx\n\t"
-        "movq 0x20(%rsp), %rcx\n\t"
-        "addq $0x88, %rsp\n\t"
-        "pushq %r15\n\t"
-        "pushq %r14\n\t"
-        "pushq %r13\n\t"
-        "pushq %r12\n\t"
-        "pushq %rbp\n\t"
-        "pushq %rdi\n\t"
-        "pushq %rsi\n\t"
-        "pushq %rbx\n\t"
-        "jmpq *dt_cont_ground_init(%rip)\n\t"
-    );
-}
+void dt_prehook_ground_init();
+void dt_prehook_ground_dtor();
+void dt_prehook_ground_readback();
+void dt_prehook_world_rebuild_floor();
 
-// Naked pre-hook for Ground::~Ground (0x72C9E0, 12-byte prologue: push r13..rbx; sub $0x28, rsp).
-__attribute__((naked)) void dt_prehook_ground_dtor() {
-    __asm__ __volatile__(
-        "subq $0x88, %rsp\n\t"
-        "movq %rcx, 0x20(%rsp)\n\t"
-        "movq %rdx, 0x28(%rsp)\n\t"
-        "movq %r8,  0x30(%rsp)\n\t"
-        "movq %r9,  0x38(%rsp)\n\t"
-        "movq %r10, 0x80(%rsp)\n\t"
-        "movups %xmm0, 0x40(%rsp)\n\t"
-        "movups %xmm1, 0x50(%rsp)\n\t"
-        "movups %xmm2, 0x60(%rsp)\n\t"
-        "movups %xmm3, 0x70(%rsp)\n\t"
-        "call dt_on_ground_dtor_pre\n\t"
-        "movups 0x70(%rsp), %xmm3\n\t"
-        "movups 0x60(%rsp), %xmm2\n\t"
-        "movups 0x50(%rsp), %xmm1\n\t"
-        "movups 0x40(%rsp), %xmm0\n\t"
-        "movq 0x80(%rsp), %r10\n\t"
-        "movq 0x38(%rsp), %r9\n\t"
-        "movq 0x30(%rsp), %r8\n\t"
-        "movq 0x28(%rsp), %rdx\n\t"
-        "movq 0x20(%rsp), %rcx\n\t"
-        "addq $0x88, %rsp\n\t"
-        "pushq %r13\n\t"
-        "pushq %r12\n\t"
-        "pushq %rbp\n\t"
-        "pushq %rdi\n\t"
-        "pushq %rsi\n\t"
-        "pushq %rbx\n\t"
-        "subq $0x28, %rsp\n\t"
-        "jmpq *dt_cont_ground_dtor(%rip)\n\t"
-    );
-}
+// SEH-annotated Win64 pre-hooks for Ground::init, Ground::~Ground, Ground::readbackFromGpu,
+// and World::rebuildFloorHeight. Preserves all Win64 argument registers (rcx..r10, xmm0..xmm3)
+// and stack args 5..12 while publishing exact .pdata/.xdata unwind info for the 0x88-byte frame.
+__asm__(
+    ".text\n"
+    ".globl dt_prehook_ground_init\n"
+    ".def dt_prehook_ground_init; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_prehook_ground_init\n"
+    "dt_prehook_ground_init:\n"
+    "  subq $0x88, %rsp\n"
+    "  .seh_stackalloc 0x88\n"
+    "  .seh_endprologue\n"
+    "  movq %rcx, 0x20(%rsp)\n"
+    "  movq %rdx, 0x28(%rsp)\n"
+    "  movq %r8,  0x30(%rsp)\n"
+    "  movq %r9,  0x38(%rsp)\n"
+    "  movq %r10, 0x80(%rsp)\n"
+    "  movups %xmm0, 0x40(%rsp)\n"
+    "  movups %xmm1, 0x50(%rsp)\n"
+    "  movups %xmm2, 0x60(%rsp)\n"
+    "  movups %xmm3, 0x70(%rsp)\n"
+    "  call dt_on_ground_init_pre\n"
+    "  movups 0x70(%rsp), %xmm3\n"
+    "  movups 0x60(%rsp), %xmm2\n"
+    "  movups 0x50(%rsp), %xmm1\n"
+    "  movups 0x40(%rsp), %xmm0\n"
+    "  movq 0x80(%rsp), %r10\n"
+    "  movq 0x38(%rsp), %r9\n"
+    "  movq 0x30(%rsp), %r8\n"
+    "  movq 0x28(%rsp), %rdx\n"
+    "  movq 0x20(%rsp), %rcx\n"
+    "  addq $0x88, %rsp\n"
+    "  pushq %r15\n"
+    "  pushq %r14\n"
+    "  pushq %r13\n"
+    "  pushq %r12\n"
+    "  pushq %rbp\n"
+    "  pushq %rdi\n"
+    "  pushq %rsi\n"
+    "  pushq %rbx\n"
+    "  jmpq *dt_cont_ground_init(%rip)\n"
+    ".seh_endproc\n"
 
-// Naked pre-hook for Ground::readbackFromGpu (0x7325E0, 12-byte prologue: push r15..rbx).
-__attribute__((naked)) void dt_prehook_ground_readback() {
-    __asm__ __volatile__(
-        "subq $0x88, %rsp\n\t"
-        "movq %rcx, 0x20(%rsp)\n\t"
-        "movq %rdx, 0x28(%rsp)\n\t"
-        "movq %r8,  0x30(%rsp)\n\t"
-        "movq %r9,  0x38(%rsp)\n\t"
-        "movq %r10, 0x80(%rsp)\n\t"
-        "movups %xmm0, 0x40(%rsp)\n\t"
-        "movups %xmm1, 0x50(%rsp)\n\t"
-        "movups %xmm2, 0x60(%rsp)\n\t"
-        "movups %xmm3, 0x70(%rsp)\n\t"
-        "call dt_on_terrain_epoch_bump_pre\n\t"
-        "movups 0x70(%rsp), %xmm3\n\t"
-        "movups 0x60(%rsp), %xmm2\n\t"
-        "movups 0x50(%rsp), %xmm1\n\t"
-        "movups 0x40(%rsp), %xmm0\n\t"
-        "movq 0x80(%rsp), %r10\n\t"
-        "movq 0x38(%rsp), %r9\n\t"
-        "movq 0x30(%rsp), %r8\n\t"
-        "movq 0x28(%rsp), %rdx\n\t"
-        "movq 0x20(%rsp), %rcx\n\t"
-        "addq $0x88, %rsp\n\t"
-        "pushq %r15\n\t"
-        "pushq %r14\n\t"
-        "pushq %r13\n\t"
-        "pushq %r12\n\t"
-        "pushq %rbp\n\t"
-        "pushq %rdi\n\t"
-        "pushq %rsi\n\t"
-        "pushq %rbx\n\t"
-        "jmpq *dt_cont_ground_readback(%rip)\n\t"
-    );
-}
+    ".globl dt_prehook_ground_dtor\n"
+    ".def dt_prehook_ground_dtor; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_prehook_ground_dtor\n"
+    "dt_prehook_ground_dtor:\n"
+    "  subq $0x88, %rsp\n"
+    "  .seh_stackalloc 0x88\n"
+    "  .seh_endprologue\n"
+    "  movq %rcx, 0x20(%rsp)\n"
+    "  movq %rdx, 0x28(%rsp)\n"
+    "  movq %r8,  0x30(%rsp)\n"
+    "  movq %r9,  0x38(%rsp)\n"
+    "  movq %r10, 0x80(%rsp)\n"
+    "  movups %xmm0, 0x40(%rsp)\n"
+    "  movups %xmm1, 0x50(%rsp)\n"
+    "  movups %xmm2, 0x60(%rsp)\n"
+    "  movups %xmm3, 0x70(%rsp)\n"
+    "  call dt_on_ground_dtor_pre\n"
+    "  movups 0x70(%rsp), %xmm3\n"
+    "  movups 0x60(%rsp), %xmm2\n"
+    "  movups 0x50(%rsp), %xmm1\n"
+    "  movups 0x40(%rsp), %xmm0\n"
+    "  movq 0x80(%rsp), %r10\n"
+    "  movq 0x38(%rsp), %r9\n"
+    "  movq 0x30(%rsp), %r8\n"
+    "  movq 0x28(%rsp), %rdx\n"
+    "  movq 0x20(%rsp), %rcx\n"
+    "  addq $0x88, %rsp\n"
+    "  pushq %r13\n"
+    "  pushq %r12\n"
+    "  pushq %rbp\n"
+    "  pushq %rdi\n"
+    "  pushq %rsi\n"
+    "  pushq %rbx\n"
+    "  subq $0x28, %rsp\n"
+    "  jmpq *dt_cont_ground_dtor(%rip)\n"
+    ".seh_endproc\n"
 
-// Naked pre-hook for World::rebuildFloorHeight (0xE2BB10, 12-byte prologue: push r15..rbx).
-__attribute__((naked)) void dt_prehook_world_rebuild_floor() {
-    __asm__ __volatile__(
-        "subq $0x88, %rsp\n\t"
-        "movq %rcx, 0x20(%rsp)\n\t"
-        "movq %rdx, 0x28(%rsp)\n\t"
-        "movq %r8,  0x30(%rsp)\n\t"
-        "movq %r9,  0x38(%rsp)\n\t"
-        "movq %r10, 0x80(%rsp)\n\t"
-        "movups %xmm0, 0x40(%rsp)\n\t"
-        "movups %xmm1, 0x50(%rsp)\n\t"
-        "movups %xmm2, 0x60(%rsp)\n\t"
-        "movups %xmm3, 0x70(%rsp)\n\t"
-        "call dt_on_terrain_epoch_bump_pre\n\t"
-        "movups 0x70(%rsp), %xmm3\n\t"
-        "movups 0x60(%rsp), %xmm2\n\t"
-        "movups 0x50(%rsp), %xmm1\n\t"
-        "movups 0x40(%rsp), %xmm0\n\t"
-        "movq 0x80(%rsp), %r10\n\t"
-        "movq 0x38(%rsp), %r9\n\t"
-        "movq 0x30(%rsp), %r8\n\t"
-        "movq 0x28(%rsp), %rdx\n\t"
-        "movq 0x20(%rsp), %rcx\n\t"
-        "addq $0x88, %rsp\n\t"
-        "pushq %r15\n\t"
-        "pushq %r14\n\t"
-        "pushq %r13\n\t"
-        "pushq %r12\n\t"
-        "pushq %rbp\n\t"
-        "pushq %rdi\n\t"
-        "pushq %rsi\n\t"
-        "pushq %rbx\n\t"
-        "jmpq *dt_cont_world_rebuild_floor(%rip)\n\t"
-    );
-}
+    ".globl dt_prehook_ground_readback\n"
+    ".def dt_prehook_ground_readback; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_prehook_ground_readback\n"
+    "dt_prehook_ground_readback:\n"
+    "  subq $0x88, %rsp\n"
+    "  .seh_stackalloc 0x88\n"
+    "  .seh_endprologue\n"
+    "  movq %rcx, 0x20(%rsp)\n"
+    "  movq %rdx, 0x28(%rsp)\n"
+    "  movq %r8,  0x30(%rsp)\n"
+    "  movq %r9,  0x38(%rsp)\n"
+    "  movq %r10, 0x80(%rsp)\n"
+    "  movups %xmm0, 0x40(%rsp)\n"
+    "  movups %xmm1, 0x50(%rsp)\n"
+    "  movups %xmm2, 0x60(%rsp)\n"
+    "  movups %xmm3, 0x70(%rsp)\n"
+    "  call dt_on_terrain_epoch_bump_pre\n"
+    "  movups 0x70(%rsp), %xmm3\n"
+    "  movups 0x60(%rsp), %xmm2\n"
+    "  movups 0x50(%rsp), %xmm1\n"
+    "  movups 0x40(%rsp), %xmm0\n"
+    "  movq 0x80(%rsp), %r10\n"
+    "  movq 0x38(%rsp), %r9\n"
+    "  movq 0x30(%rsp), %r8\n"
+    "  movq 0x28(%rsp), %rdx\n"
+    "  movq 0x20(%rsp), %rcx\n"
+    "  addq $0x88, %rsp\n"
+    "  pushq %r15\n"
+    "  pushq %r14\n"
+    "  pushq %r13\n"
+    "  pushq %r12\n"
+    "  pushq %rbp\n"
+    "  pushq %rdi\n"
+    "  pushq %rsi\n"
+    "  pushq %rbx\n"
+    "  jmpq *dt_cont_ground_readback(%rip)\n"
+    ".seh_endproc\n"
+
+    ".globl dt_prehook_world_rebuild_floor\n"
+    ".def dt_prehook_world_rebuild_floor; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_prehook_world_rebuild_floor\n"
+    "dt_prehook_world_rebuild_floor:\n"
+    "  subq $0x88, %rsp\n"
+    "  .seh_stackalloc 0x88\n"
+    "  .seh_endprologue\n"
+    "  movq %rcx, 0x20(%rsp)\n"
+    "  movq %rdx, 0x28(%rsp)\n"
+    "  movq %r8,  0x30(%rsp)\n"
+    "  movq %r9,  0x38(%rsp)\n"
+    "  movq %r10, 0x80(%rsp)\n"
+    "  movups %xmm0, 0x40(%rsp)\n"
+    "  movups %xmm1, 0x50(%rsp)\n"
+    "  movups %xmm2, 0x60(%rsp)\n"
+    "  movups %xmm3, 0x70(%rsp)\n"
+    "  call dt_on_terrain_epoch_bump_pre\n"
+    "  movups 0x70(%rsp), %xmm3\n"
+    "  movups 0x60(%rsp), %xmm2\n"
+    "  movups 0x50(%rsp), %xmm1\n"
+    "  movups 0x40(%rsp), %xmm0\n"
+    "  movq 0x80(%rsp), %r10\n"
+    "  movq 0x38(%rsp), %r9\n"
+    "  movq 0x30(%rsp), %r8\n"
+    "  movq 0x28(%rsp), %rdx\n"
+    "  movq 0x20(%rsp), %rcx\n"
+    "  addq $0x88, %rsp\n"
+    "  pushq %r15\n"
+    "  pushq %r14\n"
+    "  pushq %r13\n"
+    "  pushq %r12\n"
+    "  pushq %rbp\n"
+    "  pushq %rdi\n"
+    "  pushq %rsi\n"
+    "  pushq %rbx\n"
+    "  jmpq *dt_cont_world_rebuild_floor(%rip)\n"
+    ".seh_endproc\n"
+);
 
 } // extern "C"
 

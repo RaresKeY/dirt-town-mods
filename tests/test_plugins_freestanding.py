@@ -68,10 +68,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         mods_root = ROOT / "mods"
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
         expected_core = {
-            "asset-overlay", "baja-buggy", "core-optimizations", "dlss", "engine-sounds", "fsr",
+            "asset-overlay", "baja-buggy", "core-optimizations", "dlss", "engine-sounds", "flowing-water", "fsr",
             "heavy-shaders", "ingame-control", "materials", "multiplayer-optimizations",
             "outlines", "qh400-helicopter", "resolution-picker", "ridge10-glider", "s70-skidsteer",
-            "tow-optimization", "vehicle-framework", "vehicle-optimization",
+            "tow-optimization", "tx240-trencher", "vehicle-framework", "vehicle-optimization", "visual-overhaul",
         }
         self.assertTrue(expected_core <= set(found), f"Missing core mods: {expected_core - set(found)}")
         for slug in found:
@@ -166,6 +166,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
                 ("engine-sounds", "engine_sounds.dll", "none", 256 * 1024),
+                ("flowing-water", "flowing_water.dll", "none", 96 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
                 ("heavy-shaders", "heavy_shaders.dll", "heavy", 192 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
@@ -177,8 +178,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("ridge10-glider", "ridge10_glider.dll", "ridge10", 256 * 1024),
                 ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
+                ("tx240-trencher", "tx240_trencher.dll", "none", 64 * 1024),
                 ("vehicle-framework", "vehicle_framework.dll", "vf", 512 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
+                ("visual-overhaul", "visual_overhaul.dll", "visual_overhaul", 224 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
                 with self.subTest(plugin=slug):
@@ -191,6 +194,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                             builder.build_fsr_dll(out_dll, shaders)
                     elif shader_kind == "heavy":
                         builder.build_heavy_shaders_dll(out_dll, heavy_shaders)
+                    elif shader_kind == "visual_overhaul":
+                        builder.build_visual_overhaul_dll(out_dll, heavy_shaders)
                     elif shader_kind == "qh400":
                         builder.build_qh400_dll(out_dll, qh_shaders)
                     elif shader_kind == "ridge10":
@@ -237,12 +242,13 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                     "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
                     "-D_CRT_SECURE_NO_WARNINGS",
                 ])
+                link_flags.append("-Wl,/STACK:8388608")
             else:
                 platform_flags.append("-pthread")
-                link_flags.append("-pthread")
+                link_flags.extend(["-pthread", "-Wl,--stack,8388608"])
         else:
             platform_flags.append("-fsanitize=address,undefined")
-            link_flags.append("-lpthread")
+            link_flags.extend(["-lpthread", "-lm"])
         suites = (
             (
                 "asset_overlay",
@@ -353,9 +359,27 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 [str(ROOT / "mods/heavy-shaders/src/heavy_core.cpp"), f"-I{ROOT / 'sdk'}"],
             ),
             (
+                "visual_overhaul",
+                ROOT / "mods/visual-overhaul/src",
+                ROOT / "mods/visual-overhaul/tests/test_visual_overhaul.cpp",
+                [str(ROOT / "mods/visual-overhaul/src/vo_core.cpp"), f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "flowing_water",
+                ROOT / "mods/flowing-water/src",
+                ROOT / "mods/flowing-water/tests/test_flowing_water.cpp",
+                [str(ROOT / "mods/flowing-water/src/fw_core.cpp"), f"-I{ROOT / 'sdk'}"],
+            ),
+            (
                 "ridge10_glider",
                 ROOT / "mods/ridge10-glider/src",
                 ROOT / "mods/ridge10-glider/tests/test_ridge10_glider.cpp",
+                [f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "tx240_trencher",
+                ROOT / "mods/vehicle-framework/src",
+                ROOT / "mods/tx240-trencher/tests/test_tx240_trencher.cpp",
                 [f"-I{ROOT / 'sdk'}"],
             ),
         )
@@ -363,16 +387,111 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             for name, inc_dir, src, extra in suites:
                 with self.subTest(suite=name):
                     exe = Path(td) / (f"test_{name}.exe" if is_win else f"test_{name}")
-                    subprocess.run(
+                    comp = subprocess.run(
                         [
                             cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                             *platform_flags, *extra,
                             f"-I{inc_dir}", str(src), *link_flags, "-o", str(exe),
                         ],
-                        check=True,
+                        capture_output=True,
+                        text=True,
                     )
-                    run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework", "ridge10_glider") else None
-                    subprocess.run([str(exe)], cwd=run_cwd, check=True, capture_output=True, text=True)
+                    self.assertEqual(
+                        comp.returncode,
+                        0,
+                        f"{name} compile failed ({comp.returncode}):\n{comp.stdout}\n{comp.stderr}",
+                    )
+                    run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework", "ridge10_glider", "tx240_trencher") else None
+                    run_res = subprocess.run([str(exe)], cwd=run_cwd, capture_output=True, text=True)
+                    self.assertEqual(
+                        run_res.returncode,
+                        0,
+                        f"{name} test failed ({run_res.returncode}):\n{run_res.stdout}\n{run_res.stderr}",
+                    )
+
+    def test_optimization_cpu_kernel_pe_seh_and_isa_invariants(self):
+        tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump", "llvm-readobj")
+        if any(shutil.which(t) is None for t in tools):
+            self.skipTest("Clang/LLD/llvm-readobj cross-toolchain required for CPU kernel PE invariant checks")
+
+        opt_specs = (
+            ("tow-optimization", "tow_optimization.dll", 48, False),
+            ("core-optimizations", "core_optimizations.dll", 80, True),
+            ("multiplayer-optimizations", "multiplayer_optimizations.dll", 74, True),
+            ("vehicle-optimization", "vehicle_optimization.dll", 90, True),
+        )
+        with tempfile.TemporaryDirectory(prefix="dt-cpu-kernel-pe-") as td:
+            work = Path(td)
+            for slug, dll_name, min_unwind, require_no_large_sub in opt_specs:
+                with self.subTest(plugin=slug):
+                    builder = load_builder(slug)
+                    out_dll = work / slug / dll_name
+                    builder.build_plugin_dll(out_dll)
+
+                    hdr = subprocess.run(
+                        ["llvm-readobj", "--file-headers", "--coff-exports", "--unwind", str(out_dll)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                    self.assertIn("IMAGE_SUBSYSTEM_WINDOWS_GUI", hdr)
+                    self.assertIn("IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE", hdr)
+                    self.assertIn("IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA", hdr)
+                    self.assertIn("IMAGE_DLL_CHARACTERISTICS_NX_COMPAT", hdr)
+                    unwind_cnt = sum(1 for line in hdr.splitlines() if "RuntimeFunction {" in line)
+                    self.assertGreaterEqual(
+                        unwind_cnt,
+                        min_unwind,
+                        f"{slug}: expected >= {min_unwind} Win64 .pdata unwind entries, got {unwind_cnt}",
+                    )
+
+                    # Extract ImageBase, AddressOfEntryPoint (DllMain), and dt_mod_init RVA.
+                    m_base = re.search(r"ImageBase:\s*0x([0-9a-fA-F]+)", hdr)
+                    m_ep = re.search(r"AddressOfEntryPoint:\s*0x([0-9a-fA-F]+)", hdr)
+                    m_init = re.search(r"Name:\s*dt_mod_init\s*\n\s*RVA:\s*0x([0-9a-fA-F]+)", hdr)
+                    self.assertIsNotNone(m_base)
+                    self.assertIsNotNone(m_ep)
+                    self.assertIsNotNone(m_init)
+                    img_base = int(m_base.group(1), 16)
+                    ep_va = img_base + int(m_ep.group(1), 16)
+                    init_va = img_base + int(m_init.group(1), 16)
+
+                    # Inspect disassembly of DllMain and dt_mod_init to guarantee baseline x86-64
+                    # (zero VEX/AVX/FMA/F16C instructions before runtime CPUID+XGETBV guards).
+                    dis = subprocess.run(
+                        ["llvm-objdump", "-d", str(out_dll)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout
+                    lines = dis.splitlines()
+                    for label, va in (("DllMain", ep_va), ("dt_mod_init", init_va)):
+                        prefix = f"{va:x}:"
+                        start_idx = next((i for i, l in enumerate(lines) if l.strip().startswith(prefix)), None)
+                        self.assertIsNotNone(start_idx, f"{slug}: could not locate {label} at {prefix}")
+                        fn_lines: list[str] = []
+                        for l in lines[start_idx : start_idx + 220]:
+                            fn_lines.append(l)
+                            if re.search(r"\bretq?\b", l):
+                                break
+                        vex_hits = [l for l in fn_lines if re.search(r":\s+(?:c4|c5)\s+", l)]
+                        self.assertEqual(
+                            vex_hits,
+                            [],
+                            f"{slug}: VEX/AVX instruction leaked into baseline {label}:\n" + "\n".join(vex_hits),
+                        )
+
+                    if require_no_large_sub:
+                        large_subs = [
+                            int(m.group(1), 16)
+                            for m in re.finditer(r"subq\s+\$0x([0-9a-fA-F]+),\s*%rsp", dis)
+                            if int(m.group(1), 16) >= 4096
+                        ]
+                        self.assertEqual(
+                            large_subs,
+                            [],
+                            f"{slug}: unprobed stack frame >= 4096 B detected: {large_subs}",
+                        )
 
     def test_offline_plugin_offset_verifier_self_test(self):
         script = ROOT / "scripts" / "verify_plugin_offsets.py"

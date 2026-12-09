@@ -446,17 +446,24 @@ extern "C" __attribute__((used)) void DT_WIN_ABI dt_ground_flag_pack_dispatch(
 //   rsp is 16-byte aligned (matching adjacent Win64 call sites in caller).
 //   Live inputs: r15 = ground*, r14 = staging_base, rdx = zero-extended dst_offset, r9d = count.
 //   Win64 callee preserves rbx/rbp/rdi/rsi/r12-r15 and xmm6-xmm15; 0xC105F8 immediately calls memcpy.
-extern "C" __attribute__((naked)) void dt_ground_flag_pack_trampoline() {
-    __asm__ __volatile__(
-        "subq $0x20, %rsp\n\t"
-        "movq %r15, %rcx\n\t"
-        "leaq (%r14, %rdx, 1), %rdx\n\t"
-        "movl %r9d, %r8d\n\t"
-        "call dt_ground_flag_pack_dispatch\n\t"
-        "addq $0x20, %rsp\n\t"
-        "jmpq *dt_ground_flag_pack_continue(%rip)\n\t"
-    );
-}
+extern "C" void dt_ground_flag_pack_trampoline();
+__asm__(
+    ".text\n"
+    ".globl dt_ground_flag_pack_trampoline\n"
+    ".def dt_ground_flag_pack_trampoline; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_ground_flag_pack_trampoline\n"
+    "dt_ground_flag_pack_trampoline:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movq %r15, %rcx\n"
+    "  leaq (%r14, %rdx, 1), %rdx\n"
+    "  movl %r9d, %r8d\n"
+    "  call dt_ground_flag_pack_dispatch\n"
+    "  addq $0x20, %rsp\n"
+    "  jmpq *dt_ground_flag_pack_continue(%rip)\n"
+    ".seh_endproc\n"
+);
 
 // ============================================================================
 // Module Initialization Entry Point

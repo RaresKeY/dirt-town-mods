@@ -72,6 +72,22 @@ inline float cosf_fast(float x) {
     return sinf_fast(x + kHalfPi);
 }
 
+inline float atan2f_fast(float y, float x) {
+    if (!isfinite_f(x) || !isfinite_f(y)) return 0.0f;
+    if (x == 0.0f && y == 0.0f) return 0.0f;
+    const float ax = absf(x);
+    const float ay = absf(y);
+    const float mn = minf(ax, ay);
+    const float mx = maxf(ax, ay);
+    const float z = mn / (mx + 1e-12f);
+    const float z2 = z * z;
+    float a = z * (0.9998660f + z2 * (-0.3302995f + z2 * (0.1801410f + z2 * (-0.0851330f + z2 * 0.0208351f))));
+    if (ay > ax) a = kHalfPi - a;
+    if (x < 0.0f) a = kPi - a;
+    if (y < 0.0f) a = -a;
+    return a;
+}
+
 inline float expf_fast(float x) {
     x = clampf(x, -20.0f, 20.0f);
     float t = x * 1.4426950408889634f;

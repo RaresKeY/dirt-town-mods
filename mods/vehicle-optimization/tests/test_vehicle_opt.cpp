@@ -395,7 +395,24 @@ void test_dummy_vb_grow_and_paths() {
     assert(!is_heavy_shaders_path("C:\\Game\\mods\\vehicle-optimization\\shaders\\mesh_fs.dxil"));
     assert(!is_heavy_shaders_path("xmods/heavy-shaders/shaders/mesh_fs.dxil"));
 
-    // Must pass through materials.dll & heavy-shaders.dll paths WITHOUT rewriting them!
+    assert(is_visual_overhaul_path("C:\\Game\\mods\\visual-overhaul\\shaders\\mesh_fs.dxil"));
+    assert(is_visual_overhaul_path("C:\\Game\\mods\\visual-overhaul\\shaders_clean\\mesh_vs.dxil"));
+    assert(is_visual_overhaul_path("mods/visual-overhaul/shaders/part_vs.dxil"));
+    assert(is_visual_overhaul_path("D:/Games/DirtTown/MODS/VISUAL-OVERHAUL/shaders_clean/part_fs.dxil"));
+    assert(!is_visual_overhaul_path("shaders/mesh_fs.dxil"));
+    assert(!is_visual_overhaul_path("C:\\Game\\mods\\vehicle-optimization\\shaders\\mesh_fs.dxil"));
+    assert(!is_visual_overhaul_path("xmods/visual-overhaul/shaders/mesh_fs.dxil"));
+    assert(is_external_shader_mod_path("mods/visual-overhaul/shaders/mesh_vs.dxil"));
+    assert(is_external_shader_mod_path("C:\\Game\\mods\\visual-overhaul\\shaders_clean\\mesh_fs.dxil"));
+    // dt_mods/ precedence root and third-party external shader packs must also be preserved!
+    assert(is_visual_overhaul_path("C:\\Game\\dt_mods\\visual-overhaul\\shaders\\mesh_fs.dxil"));
+    assert(is_heavy_shaders_path("dt_mods/heavy-shaders/shaders/part_fs.dxil"));
+    assert(is_materials_shader_path("dt_mods/materials/shaders/mesh_fs.dxil"));
+    assert(is_external_shader_mod_path("C:\\Game\\dt_mods\\visual-overhaul\\shaders\\mesh_fs.dxil"));
+    assert(is_external_shader_mod_path("C:\\Game\\mods\\my-custom-pack\\shaders\\mesh_fs.dxil"));
+    assert(!is_external_shader_mod_path("C:\\Game\\dt_mods\\vehicle-optimization\\shaders\\mesh_fs.dxil"));
+
+    // Must pass through materials.dll, heavy-shaders.dll & visual_overhaul.dll paths WITHOUT rewriting them!
     assert(!resolve_standalone_shader_override("C:\\Game\\mods\\vehicle-optimization",
                                                "C:\\Game\\mods\\materials\\shaders\\mesh_fs.dxil",
                                                resolved, sizeof(resolved), always_exists, nullptr));
@@ -407,6 +424,12 @@ void test_dummy_vb_grow_and_paths() {
                                                resolved, sizeof(resolved), always_exists, nullptr));
     assert(!resolve_standalone_shader_override("C:\\Game\\mods\\vehicle-optimization",
                                                "mods/heavy-shaders/shaders/part_vs.dxil",
+                                               resolved, sizeof(resolved), always_exists, nullptr));
+    assert(!resolve_standalone_shader_override("C:\\Game\\mods\\vehicle-optimization",
+                                               "C:\\Game\\mods\\visual-overhaul\\shaders\\mesh_fs.dxil",
+                                               resolved, sizeof(resolved), always_exists, nullptr));
+    assert(!resolve_standalone_shader_override("C:\\Game\\mods\\vehicle-optimization",
+                                               "mods/visual-overhaul/shaders_clean/part_vs.dxil",
                                                resolved, sizeof(resolved), always_exists, nullptr));
 
     const char* sh_vs = "C:\\Game\\mods\\vehicle-optimization\\shaders\\mesh_vs.dxil";

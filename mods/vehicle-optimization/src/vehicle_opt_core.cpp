@@ -788,17 +788,43 @@ bool contains_mod_subdir_path(const char* path, const char* needle, size_t needl
 } // namespace
 
 bool is_materials_shader_path(const char* path) {
-    constexpr char kNeedle[] = "mods/materials/";
-    return contains_mod_subdir_path(path, kNeedle, sizeof(kNeedle) - 1u);
+    constexpr char kMods[] = "mods/materials/";
+    constexpr char kDtMods[] = "dt_mods/materials/";
+    return contains_mod_subdir_path(path, kMods, sizeof(kMods) - 1u)
+        || contains_mod_subdir_path(path, kDtMods, sizeof(kDtMods) - 1u);
 }
 
 bool is_heavy_shaders_path(const char* path) {
-    constexpr char kNeedle[] = "mods/heavy-shaders/";
-    return contains_mod_subdir_path(path, kNeedle, sizeof(kNeedle) - 1u);
+    constexpr char kMods[] = "mods/heavy-shaders/";
+    constexpr char kDtMods[] = "dt_mods/heavy-shaders/";
+    return contains_mod_subdir_path(path, kMods, sizeof(kMods) - 1u)
+        || contains_mod_subdir_path(path, kDtMods, sizeof(kDtMods) - 1u);
+}
+
+bool is_visual_overhaul_path(const char* path) {
+    constexpr char kMods[] = "mods/visual-overhaul/";
+    constexpr char kDtMods[] = "dt_mods/visual-overhaul/";
+    return contains_mod_subdir_path(path, kMods, sizeof(kMods) - 1u)
+        || contains_mod_subdir_path(path, kDtMods, sizeof(kDtMods) - 1u);
+}
+
+bool is_other_mod_shader_path(const char* path) {
+    constexpr char kVoptMods[] = "mods/vehicle-optimization/";
+    constexpr char kVoptDtMods[] = "dt_mods/vehicle-optimization/";
+    if (contains_mod_subdir_path(path, kVoptMods, sizeof(kVoptMods) - 1u)
+        || contains_mod_subdir_path(path, kVoptDtMods, sizeof(kVoptDtMods) - 1u))
+        return false;
+    constexpr char kMods[] = "mods/";
+    constexpr char kDtMods[] = "dt_mods/";
+    return contains_mod_subdir_path(path, kMods, sizeof(kMods) - 1u)
+        || contains_mod_subdir_path(path, kDtMods, sizeof(kDtMods) - 1u);
 }
 
 bool is_external_shader_mod_path(const char* path) {
-    return is_materials_shader_path(path) || is_heavy_shaders_path(path);
+    return is_materials_shader_path(path)
+        || is_heavy_shaders_path(path)
+        || is_visual_overhaul_path(path)
+        || is_other_mod_shader_path(path);
 }
 
 bool extract_shader_stem(const char* stock_path, char* out_stem, size_t out_cap) {

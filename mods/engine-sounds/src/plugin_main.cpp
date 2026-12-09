@@ -108,6 +108,8 @@ constexpr uint32_t kMemRelease = 0x8000u;
 struct EngineSoundsBuildTable {
     uint32_t update_camera_site;
     uint32_t update_camera_target;
+    uint32_t scene_post_site;
+    uint32_t scene_post_target;
     uint32_t audio_set_cb_site;      /* Optional: 0 if not hooked on build */
     uint32_t audio_set_cb_target;
     uint32_t audio_mix_block_site;   /* Optional: inside audio_obj+0x1AB8 mutex */
@@ -136,6 +138,7 @@ struct EngineSoundsBuildTable {
 
 constexpr EngineSoundsBuildTable kBuild27184849 = {
     0x7C9336u, 0x7A1160u,
+    0xC2B051u, 0xC11570u,
     0xA9E786u, 0x13D1FC0u,
     0xA5C083u, 0xA58ED0u,
     0xA53A40u, {0xA5A358u, 0xA5A920u, 0xA5AABBu},
@@ -149,6 +152,7 @@ constexpr EngineSoundsBuildTable kBuild27184849 = {
 
 constexpr EngineSoundsBuildTable kBuild27140130 = {
     0x797EE4u, 0x7726A0u,
+    0xBE46F7u, 0xBCBC90u,
     0xA61D06u, 0x135EDC0u,
     0xA1F6C3u, 0xA1C510u,
     0xA17080u, {0xA1D998u, 0xA1DF60u, 0xA1E0FBu},
@@ -190,6 +194,7 @@ struct UiVec2 {
 };
 
 using UpdateCameraFn = void (WIN_ABI *)(void*, void*, DtCamera*, void*, float, void*, uint8_t);
+using ScenePostFn = void (WIN_ABI *)(void*, void*, void*);
 using DestroyGpuDevFn = void (WIN_ABI *)(void*);
 using AudioSetGetCbFn = bool (WIN_ABI *)(void*, void*, void*);
 using AudioMixBlockFn = float (WIN_ABI *)(void*, int);
@@ -220,11 +225,20 @@ const DtHostApi* g_api = nullptr;
 const EngineSoundsBuildTable* g_build = &kBuild27184849;
 
 void* g_orig_update_camera = nullptr;
+void* g_orig_scene_post = nullptr;
 void* g_orig_destroy_gpu = nullptr;
 void* g_orig_poll_event = nullptr;
 void* g_orig_audio_set_cb = nullptr;
 void* g_orig_audio_mix_block = nullptr;
 void* g_orig_sample_engine = nullptr;
+
+// Deferred post-camera audio pump state so listener_pos/yaw reflect the FINAL camera
+// AFTER vehicle-framework (35), ridge10-glider (32), and qh400-helicopter (20) finish!
+bool g_pending_audio_pump = false;
+float g_pending_audio_dt = 1.0f / 60.0f;
+bool g_has_fallback_cam = false;
+float g_fallback_cam_pos[3] = {0.0f, 0.0f, 0.0f};
+float g_fallback_cam_yaw = 0.0f;
 
 // Stock audio bridge state (shared across main + SDL audio threads via atomics & stock mutex +0x1AB8)
 void* g_stock_audio_obj = nullptr;
@@ -865,10 +879,12 @@ float WIN_ABI hook_sample_engine(void* audio_obj, void* voice) {
         const auto vp = reinterpret_cast<uintptr_t>(voice);
         const auto bp = reinterpret_cast<uintptr_t>(g_mix_voices_base);
         if (vp >= bp) {
+            constexpr size_t kStockVoiceStride = 0x1AE0u;
+            const size_t stride = g_build->voice_stride;
             const size_t diff = static_cast<size_t>(vp - bp);
-            const size_t idx = diff / g_build->voice_stride;
+            const size_t idx = (stride == kStockVoiceStride) ? (diff / kStockVoiceStride) : (diff / stride);
             if (idx < g_mix_voice_count &&
-                idx * g_build->voice_stride == diff &&
+                idx * stride == diff &&
                 ((g_mix_matched_mask >> idx) & 1u) != 0u) {
                 s *= mul;
                 auto* vraw = static_cast<uint8_t*>(voice);
@@ -1118,8 +1134,27 @@ void sync_stock_mirror_voices(float dt) {
     }
 }
 
+void flush_pending_audio_with_pose(float x, float y, float z, float yaw, float dt, bool have_pose) {
+    if (have_pose) {
+        g_pool.set_listener_pose(x, y, z, yaw, dt);
+    }
+    sync_stock_mirror_voices(dt);
+    pump_audio_stream();
+}
+
 void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera,
                                 void* cam_rig, float dt, void* override_machine, uint8_t paused) {
+    // If scene_post did not run on the previous unmuted frame, flush audio using the fallback camera pose.
+    if (g_pending_audio_pump) {
+        g_pending_audio_pump = false;
+        if (!g_pool.runtime_muted && !g_pool.settings.muted) {
+            flush_pending_audio_with_pose(
+                g_fallback_cam_pos[0], g_fallback_cam_pos[1], g_fallback_cam_pos[2],
+                g_fallback_cam_yaw, g_pending_audio_dt, g_has_fallback_cam
+            );
+        }
+    }
+
     auto orig = reinterpret_cast<UpdateCameraFn>(g_orig_update_camera);
     if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
 
@@ -1134,13 +1169,13 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     ++g_frame_seq;
     if (camera) {
-        g_pool.set_listener_pose(
-            static_cast<float>(camera->pos_x),
-            static_cast<float>(camera->pos_y),
-            static_cast<float>(camera->pos_z),
-            camera->yaw,
-            dt
-        );
+        g_fallback_cam_pos[0] = static_cast<float>(camera->pos_x);
+        g_fallback_cam_pos[1] = static_cast<float>(camera->pos_y);
+        g_fallback_cam_pos[2] = static_cast<float>(camera->pos_z);
+        g_fallback_cam_yaw = camera->yaw;
+        g_has_fallback_cam = true;
+    } else {
+        g_has_fallback_cam = false;
     }
 
     g_pool.game_master_volume = read_game_master_volume();
@@ -1149,11 +1184,47 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     g_pool.runtime_muted = muted_now;
 
     if (!muted_now && !g_pool.settings.muted) {
-        sync_stock_mirror_voices(dt);
-        pump_audio_stream();
+        // Defer listener update & audio mix to hook_scene_post so we read the final overridden
+        // View_0 camera after vehicle-framework, ridge10-glider, and qh400-helicopter finish!
+        g_pending_audio_pump = true;
+        g_pending_audio_dt = dt;
     } else {
+        g_pending_audio_pump = false;
         clear_audio_stream_buffer();
     }
+}
+
+void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
+    if (g_pending_audio_pump) {
+        g_pending_audio_pump = false;
+        if (!g_pool.runtime_muted && !g_pool.settings.muted) {
+            float lx = g_fallback_cam_pos[0];
+            float ly = g_fallback_cam_pos[1];
+            float lz = g_fallback_cam_pos[2];
+            float lyaw = g_fallback_cam_yaw;
+            bool have_pose = g_has_fallback_cam;
+            if (view) {
+                const auto* vp = static_cast<const uint8_t*>(view);
+                const float* cam_world = reinterpret_cast<const float*>(vp + 0x100u);
+                const float* view_mat = reinterpret_cast<const float*>(vp + 0x0C0u);
+                if (dt_eng::isfinite_f(cam_world[0]) && dt_eng::isfinite_f(cam_world[1]) && dt_eng::isfinite_f(cam_world[2])) {
+                    lx = cam_world[0];
+                    ly = cam_world[1];
+                    lz = cam_world[2];
+                    have_pose = true;
+                }
+                // Column-major view matrix row 0 = world camera Right; horizontal XZ = (cos(yaw), sin(yaw))
+                const float rx = view_mat[0];
+                const float rz = view_mat[8];
+                if (dt_eng::isfinite_f(rx) && dt_eng::isfinite_f(rz) && (rx * rx + rz * rz) > 1e-4f) {
+                    lyaw = dt_eng::atan2f_fast(rz, rx);
+                }
+            }
+            flush_pending_audio_with_pose(lx, ly, lz, lyaw, g_pending_audio_dt, have_pose);
+        }
+    }
+    auto orig = reinterpret_cast<ScenePostFn>(g_orig_scene_post);
+    if (orig) orig(renderer, cmd, view);
 }
 
 void WIN_ABI hook_destroy_gpu_device(void* dev) {
@@ -1473,6 +1544,12 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     uint32_t rc = api->hook_call(
         g_build->update_camera_site, g_build->update_camera_target,
         reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera
+    );
+    if (rc != DT_MOD_OK) return rc;
+
+    rc = api->hook_call(
+        g_build->scene_post_site, g_build->scene_post_target,
+        reinterpret_cast<void*>(&hook_scene_post), &g_orig_scene_post
     );
     if (rc != DT_MOD_OK) return rc;
 

@@ -12,21 +12,38 @@
  *       and SDL_GPUComputePipelineCreateInfo (bytecode, entrypoint, format,
  *       all 6 resource counts, threadcount X/Y/Z, props).
  *     - Checkout/checkin semantics: concurrently live pipelines always retain
- *       strictly distinct SDL_GPU*Pipeline* handles (so outer mods' non-refcounted
- *       HandleSlotMaps like materials/heavy-shaders/vehicle-optimization never
- *       alias or prematurely remove an active pipeline), while released pipelines
- *       park in a bounded LRU cache (256 graphics + 128 compute) for <5 us reuse
- *       across Main Menu -> Site transitions and live reloads.
- *     - Fail-closed on unknown shader handles or non-zero opaque SDL_PropertiesID.
+ *       strictly distinct opaque tokens (&entries[slot]) so outer mods'
+ *       non-refcounted HandleSlotMaps (materials/heavy-shaders/vehicle-opt)
+ *       never alias or prematurely remove an active pipeline, while released
+ *       pipelines park in a bounded LRU cache (256 graphics + 128 compute) for
+ *       <5 us reuse across Main Menu -> Site transitions and live reloads.
+ *     - Fail-closed on unknown shader handles, malformed DXIL, or non-zero props.
  *
- *   Layer B — Parallel Multi-Threaded Cold Compute PSO Pre-Warm Coordination:
- *     - In-flight `Compiling` reservation slots allow background D3D12 worker
- *       threads to pre-compile the slowest stock compute shaders in parallel
- *       during audio/menu startup, depositing compiled pipelines straight into
- *       Layer A's cache (or letting the main thread join an in-flight compile
- *       without ever duplicating work).
+ *   Layer B — Speculative Cold Compute PSO Pre-Warm (Top 15 Slowest Stock):
+ *     - Starts on SDL_CreateGPUDevice (verified direct3d12 + DXIL) so the
+ *       shared worker pool pre-compiles the top 15 slowest stock compute PSOs
+ *       during audio initialization directly into Layer A's Parked cache.
  *     - Exact DXIL PSV0 resource-binding validator ensures pre-warm skips any
  *       shader modified on disk with incompatible resource counts.
+ *
+ *   Layer C — Race-Free Parallel Async Graphics & Compute PSO Compilation:
+ *     - Deep-copies SDL_GPUGraphicsPipelineCreateInfo (in-place fixed arrays,
+ *       zero heap allocs) and pins (vs, fs) in ShaderHandleTable so immediate
+ *       SDL_ReleaseGPUShader never frees shaders before compilation finishes.
+ *     - Deep-copies SDL_GPUComputePipelineCreateInfo bytecode + entrypoint.
+ *     - Dispatches all eligible D3D12 DXIL graphics and compute PSOs onto the
+ *       unified multi-threaded worker pool using Longest-Processing-Time-First
+ *       (LPT) scheduling (largest shader bytecode first), returning opaque
+ *       future tokens immediately so the main thread never stalls sequentially.
+ *     - SDL_BindGPU*Pipeline resolves tokens via a lock-free 2-instruction fast
+ *       path (range check + atomic acquire load of real_handle), falling back
+ *       to on-demand work-stealing (Queued -> compile immediately on caller) or
+ *       CV wait (Compiling) only if a pipeline is bound before completion.
+ *     - SDL_ReleaseGPU*Pipeline is non-blocking even while Queued/Compiling,
+ *       keeping background compilation running straight into Layer A's cache.
+ *     - Workers ONLY invoke disassembly-verified thread-safe D3D12 pipeline
+ *       creation; every shader/pipeline release runs exclusively on the caller
+ *       / main thread.
  */
 #pragma once
 
@@ -40,6 +57,13 @@ namespace dt_core_opt {
 // ============================================================================
 
 constexpr uint32_t kSdlShaderFmtDxil = 1u << 3; // SDL_GPU_SHADERFORMAT_DXIL = 8
+constexpr uint32_t kSdlShaderStageVertex = 0u;
+constexpr uint32_t kSdlShaderStageFragment = 1u;
+
+constexpr uint32_t kMaxPipelineVbs = 32u;
+constexpr uint32_t kMaxPipelineAttrs = 64u;
+constexpr uint32_t kMaxPipelineColorTargets = 8u;
+constexpr size_t kMaxComputeEntrypointLen = 128u;
 
 struct SdlGpuShaderCreateInfo {
     size_t code_size;
@@ -304,6 +328,223 @@ struct StreamHash128 {
     }
 };
 
+// ============================================================================
+// DXIL Container Helpers (PSV0 Compute Validator & ISG1 Vertex Input Mask)
+// ============================================================================
+
+inline uint32_t dxil_read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0])
+         | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16)
+         | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline bool dxil_cstr_eq_ci_bounded(const uint8_t* ptr, size_t max_len, const char* target) {
+    if (!ptr || !target)
+        return false;
+    size_t i = 0u;
+    while (target[i]) {
+        if (i >= max_len || ptr[i] == 0u)
+            return false;
+        char ca = static_cast<char>(ptr[i]);
+        char cb = target[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
+        if (ca != cb)
+            return false;
+        ++i;
+    }
+    return i < max_len && ptr[i] == 0u;
+}
+
+constexpr uint32_t kInvalidTexcoordMask = 0xFFFFFFFFu;
+
+/* Parse the DXBC/DXIL ISG1/ISGN input signature chunk for a vertex shader.
+ * Produces the bitmask of required TEXCOORD0..31 vertex attribute locations
+ * (ignoring system values such as SV_VertexID / SV_InstanceID).
+ * Returns false on malformed DXBC or unexpected non-TEXCOORD non-SV semantics
+ * so async dispatch fails closed to synchronous pipeline creation. */
+inline bool parse_dxil_vs_texcoord_mask(const uint8_t* data, size_t size, uint32_t& out_mask) {
+    out_mask = kInvalidTexcoordMask;
+    if (!data || size < 32u)
+        return false;
+    if (data[0] != 'D' || data[1] != 'X' || data[2] != 'B' || data[3] != 'C')
+        return false;
+    const uint32_t part_count = dxil_read_le32(data + 28u);
+    if (part_count == 0u || part_count > 64u)
+        return false;
+    if (32u + static_cast<size_t>(part_count) * 4u > size)
+        return false;
+
+    for (uint32_t i = 0u; i < part_count; ++i) {
+        const uint32_t part_off = dxil_read_le32(data + 32u + static_cast<size_t>(i) * 4u);
+        if (part_off > size || size - part_off < 8u)
+            return false;
+        const uint32_t part_sz = dxil_read_le32(data + part_off + 4u);
+        if (part_sz > size - part_off - 8u)
+            return false;
+        const bool is_isg1 = data[part_off] == 'I' && data[part_off + 1] == 'S'
+                          && data[part_off + 2] == 'G' && data[part_off + 3] == '1';
+        const bool is_isgn = data[part_off] == 'I' && data[part_off + 1] == 'S'
+                          && data[part_off + 2] == 'G' && data[part_off + 3] == 'N';
+        if (!is_isg1 && !is_isgn)
+            continue;
+
+        const uint8_t* base = data + part_off + 8u;
+        if (part_sz < 8u)
+            return false;
+        const uint32_t elem_count = dxil_read_le32(base + 0u);
+        if (elem_count > 64u)
+            return false;
+        const size_t stride = is_isg1 ? 32u : 24u;
+        if (8u + static_cast<size_t>(elem_count) * stride > part_sz)
+            return false;
+
+        uint32_t mask = 0u;
+        for (uint32_t e = 0u; e < elem_count; ++e) {
+            const uint8_t* elem = base + 8u + static_cast<size_t>(e) * stride;
+            const uint32_t name_off = dxil_read_le32(elem + (is_isg1 ? 4u : 0u));
+            const uint32_t sem_idx = dxil_read_le32(elem + (is_isg1 ? 8u : 4u));
+            const uint32_t sys_val = dxil_read_le32(elem + (is_isg1 ? 12u : 8u));
+            if (name_off >= part_sz)
+                return false;
+            const uint8_t* sptr = base + name_off;
+            const size_t smax = part_sz - name_off;
+            if (sys_val != 0u
+                || dxil_cstr_eq_ci_bounded(sptr, smax, "SV_VertexID")
+                || dxil_cstr_eq_ci_bounded(sptr, smax, "SV_InstanceID")) {
+                continue;
+            }
+            if (dxil_cstr_eq_ci_bounded(sptr, smax, "TEXCOORD") && sem_idx < 31u) {
+                mask |= (1u << sem_idx);
+            } else {
+                return false;
+            }
+        }
+        out_mask = mask;
+        return true;
+    }
+    return false;
+}
+
+/* Verify that every TEXCOORD location required by the vertex shader is declared
+ * in `vi` and binds to an existing vertex buffer slot. Fails closed if any slot
+ * is missing so outer-mod fallback retries (e.g. heavy-shaders legacy vopt
+ * coexistence) run synchronously and see any CreateGraphicsPipeline failure. */
+inline bool vs_inputs_satisfied(uint32_t required_mask, const SdlGpuVertexInputState& vi) {
+    if (required_mask == kInvalidTexcoordMask)
+        return false;
+    if (vi.num_vertex_buffers > kMaxPipelineVbs || vi.num_vertex_attributes > kMaxPipelineAttrs)
+        return false;
+    if (vi.num_vertex_buffers > 0u && !vi.vertex_buffer_descriptions)
+        return false;
+    if (vi.num_vertex_attributes > 0u && !vi.vertex_attributes)
+        return false;
+
+    uint32_t provided = 0u;
+    for (uint32_t i = 0u; i < vi.num_vertex_attributes; ++i) {
+        const auto& va = vi.vertex_attributes[i];
+        bool slot_found = false;
+        for (uint32_t b = 0u; b < vi.num_vertex_buffers; ++b) {
+            if (vi.vertex_buffer_descriptions[b].slot == va.buffer_slot) {
+                slot_found = true;
+                break;
+            }
+        }
+        if (!slot_found)
+            return false;
+        if (va.location < 31u)
+            provided |= (1u << va.location);
+    }
+    return (required_mask & ~provided) == 0u;
+}
+
+/* Parse the DXBC/DXIL PSV0 chunk and verify exact compute resource counts match
+ * `(expected_ro_buf, expected_rw_buf, expected_ubuf)` with zero samplers or textures.
+ * Fails closed if the container is malformed or modified with extra bindings. */
+inline bool verify_dxil_compute_psv0(
+    const uint8_t* data,
+    size_t size,
+    uint32_t expected_ro_buf,
+    uint32_t expected_rw_buf,
+    uint32_t expected_ubuf
+) {
+    if (!data || size < 32u)
+        return false;
+    if (data[0] != 'D' || data[1] != 'X' || data[2] != 'B' || data[3] != 'C')
+        return false;
+    const uint32_t part_count = dxil_read_le32(data + 28u);
+    if (part_count == 0u || part_count > 64u)
+        return false;
+    if (32u + static_cast<size_t>(part_count) * 4u > size)
+        return false;
+
+    for (uint32_t i = 0; i < part_count; ++i) {
+        const uint32_t part_off = dxil_read_le32(data + 32u + i * 4u);
+        if (part_off > size || size - part_off < 8u)
+            return false;
+        const uint32_t part_sz = dxil_read_le32(data + part_off + 4u);
+        if (part_sz > size - part_off - 8u)
+            return false;
+        if (data[part_off] != 'P' || data[part_off + 1] != 'S'
+            || data[part_off + 2] != 'V' || data[part_off + 3] != '0')
+            continue;
+
+        const uint8_t* base = data + part_off + 8u;
+        size_t pos = 0u;
+        if (pos + 4u > part_sz)
+            return false;
+        const uint32_t info_sz = dxil_read_le32(base + pos);
+        pos += 4u;
+        if (info_sz > part_sz - pos)
+            return false;
+        pos += info_sz;
+        if (pos + 4u > part_sz)
+            return false;
+        const uint32_t res_count = dxil_read_le32(base + pos);
+        pos += 4u;
+
+        uint32_t ro_buf = 0u;
+        uint32_t rw_buf = 0u;
+        uint32_t ubuf = 0u;
+        if (res_count > 0u) {
+            if (pos + 4u > part_sz)
+                return false;
+            const uint32_t res_sz = dxil_read_le32(base + pos);
+            pos += 4u;
+            if (res_sz < 16u || res_count > 256u)
+                return false;
+            if (static_cast<size_t>(res_count) * res_sz > part_sz - pos)
+                return false;
+            for (uint32_t r = 0; r < res_count; ++r) {
+                const uint8_t* e = base + pos + static_cast<size_t>(r) * res_sz;
+                const uint32_t rt = dxil_read_le32(e + 0u);
+                const uint32_t sp = dxil_read_le32(e + 4u);
+                const uint32_t lo = dxil_read_le32(e + 8u);
+                const uint32_t hi = dxil_read_le32(e + 12u);
+                if (hi == 0xFFFFFFFFu || hi < lo || hi >= 64u)
+                    return false;
+                const uint32_t cnt = hi + 1u;
+                if (rt == 2u && sp == 2u) {
+                    if (cnt > ubuf) ubuf = cnt;
+                } else if ((rt == 4u || rt == 5u) && sp == 0u) {
+                    if (cnt > ro_buf) ro_buf = cnt;
+                } else if ((rt == 7u || rt == 8u || rt == 9u) && sp == 1u) {
+                    if (cnt > rw_buf) rw_buf = cnt;
+                } else {
+                    return false; // Unexpected sampler/texture/space binding
+                }
+            }
+        }
+        return ro_buf == expected_ro_buf && rw_buf == expected_rw_buf && ubuf == expected_ubuf;
+    }
+    return false;
+}
+
+// ============================================================================
+// Exact Deep Hashing of Shader, Graphics PSO & Compute PSO CreateInfo
+// ============================================================================
+
 struct ShaderKey {
     Hash128 hash;
     uint32_t code_size;
@@ -313,6 +554,7 @@ struct ShaderKey {
     uint32_t num_storage_textures;
     uint32_t num_storage_buffers;
     uint32_t num_uniform_buffers;
+    uint32_t vs_texcoord_mask; // Valid bitmask for DXIL VS; kInvalidTexcoordMask if unknown/malformed
 };
 
 struct PipelineKey {
@@ -327,10 +569,6 @@ struct PipelineKey {
         return !(*this == o);
     }
 };
-
-// ============================================================================
-// Exact Deep Hashing of Shader, Graphics PSO & Compute PSO CreateInfo
-// ============================================================================
 
 inline bool hash_shader_create_info(const SdlGpuShaderCreateInfo& info, ShaderKey& out) {
     if (!info.code || info.code_size == 0u || info.code_size > (64u * 1024u * 1024u) || info.props != 0u)
@@ -355,6 +593,12 @@ inline bool hash_shader_create_info(const SdlGpuShaderCreateInfo& info, ShaderKe
     out.num_storage_textures = info.num_storage_textures;
     out.num_storage_buffers = info.num_storage_buffers;
     out.num_uniform_buffers = info.num_uniform_buffers;
+    out.vs_texcoord_mask = kInvalidTexcoordMask;
+    if (info.stage == kSdlShaderStageVertex && info.format == kSdlShaderFmtDxil) {
+        uint32_t mask = kInvalidTexcoordMask;
+        if (parse_dxil_vs_texcoord_mask(info.code, info.code_size, mask))
+            out.vs_texcoord_mask = mask;
+    }
     return true;
 }
 
@@ -368,14 +612,14 @@ inline bool hash_graphics_pipeline_create_info(
     if (!device || info.props != 0u)
         return false;
     const auto& vi = info.vertex_input_state;
-    if (vi.num_vertex_buffers > 32u || vi.num_vertex_attributes > 64u)
+    if (vi.num_vertex_buffers > kMaxPipelineVbs || vi.num_vertex_attributes > kMaxPipelineAttrs)
         return false;
     if (vi.num_vertex_buffers > 0u && !vi.vertex_buffer_descriptions)
         return false;
     if (vi.num_vertex_attributes > 0u && !vi.vertex_attributes)
         return false;
     const auto& ti = info.target_info;
-    if (ti.num_color_targets > 8u)
+    if (ti.num_color_targets > kMaxPipelineColorTargets)
         return false;
     if (ti.num_color_targets > 0u && !ti.color_target_descriptions)
         return false;
@@ -524,100 +768,7 @@ inline bool hash_compute_pipeline_create_info(
 }
 
 // ============================================================================
-// DXIL PSV0 Compute Resource Binding Validator (Pre-Warm Safety Guard)
-// ============================================================================
-
-inline uint32_t dxil_read_le32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0])
-         | (static_cast<uint32_t>(p[1]) << 8)
-         | (static_cast<uint32_t>(p[2]) << 16)
-         | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-/* Parse the DXBC/DXIL PSV0 chunk and verify exact compute resource counts match
- * `(expected_ro_buf, expected_rw_buf, expected_ubuf)` with zero samplers or textures.
- * Fails closed if the container is malformed or modified with extra bindings. */
-inline bool verify_dxil_compute_psv0(
-    const uint8_t* data,
-    size_t size,
-    uint32_t expected_ro_buf,
-    uint32_t expected_rw_buf,
-    uint32_t expected_ubuf
-) {
-    if (!data || size < 32u)
-        return false;
-    if (data[0] != 'D' || data[1] != 'X' || data[2] != 'B' || data[3] != 'C')
-        return false;
-    const uint32_t part_count = dxil_read_le32(data + 28u);
-    if (part_count == 0u || part_count > 64u)
-        return false;
-    if (32u + static_cast<size_t>(part_count) * 4u > size)
-        return false;
-
-    for (uint32_t i = 0; i < part_count; ++i) {
-        const uint32_t part_off = dxil_read_le32(data + 32u + i * 4u);
-        if (part_off > size || size - part_off < 8u)
-            return false;
-        const uint32_t part_sz = dxil_read_le32(data + part_off + 4u);
-        if (part_sz > size - part_off - 8u)
-            return false;
-        if (data[part_off] != 'P' || data[part_off + 1] != 'S'
-            || data[part_off + 2] != 'V' || data[part_off + 3] != '0')
-            continue;
-
-        const uint8_t* base = data + part_off + 8u;
-        size_t pos = 0u;
-        if (pos + 4u > part_sz)
-            return false;
-        const uint32_t info_sz = dxil_read_le32(base + pos);
-        pos += 4u;
-        if (info_sz > part_sz - pos)
-            return false;
-        pos += info_sz;
-        if (pos + 4u > part_sz)
-            return false;
-        const uint32_t res_count = dxil_read_le32(base + pos);
-        pos += 4u;
-
-        uint32_t ro_buf = 0u;
-        uint32_t rw_buf = 0u;
-        uint32_t ubuf = 0u;
-        if (res_count > 0u) {
-            if (pos + 4u > part_sz)
-                return false;
-            const uint32_t res_sz = dxil_read_le32(base + pos);
-            pos += 4u;
-            if (res_sz < 16u || res_count > 256u)
-                return false;
-            if (static_cast<size_t>(res_count) * res_sz > part_sz - pos)
-                return false;
-            for (uint32_t r = 0; r < res_count; ++r) {
-                const uint8_t* e = base + pos + static_cast<size_t>(r) * res_sz;
-                const uint32_t rt = dxil_read_le32(e + 0u);
-                const uint32_t sp = dxil_read_le32(e + 4u);
-                const uint32_t lo = dxil_read_le32(e + 8u);
-                const uint32_t hi = dxil_read_le32(e + 12u);
-                if (hi == 0xFFFFFFFFu || hi < lo || hi >= 64u)
-                    return false;
-                const uint32_t cnt = hi + 1u;
-                if (rt == 2u && sp == 2u) {
-                    if (cnt > ubuf) ubuf = cnt;
-                } else if ((rt == 4u || rt == 5u) && sp == 0u) {
-                    if (cnt > ro_buf) ro_buf = cnt;
-                } else if ((rt == 7u || rt == 8u || rt == 9u) && sp == 1u) {
-                    if (cnt > rw_buf) rw_buf = cnt;
-                } else {
-                    return false; // Unexpected sampler/texture/space binding
-                }
-            }
-        }
-        return ro_buf == expected_ro_buf && rw_buf == expected_rw_buf && ubuf == expected_ubuf;
-    }
-    return false;
-}
-
-// ============================================================================
-// Open-Addressed Shader Handle Table (Zero Allocation, Backward-Shift Delete)
+// Open-Addressed Shader Handle Table with Deferred-Release Reference Counting
 // ============================================================================
 
 template <size_t Cap>
@@ -628,7 +779,10 @@ struct ShaderHandleTable {
         void* handle;
         void* device;
         ShaderKey key;
+        uint32_t pending_refs;
         uint8_t occupied;
+        uint8_t release_deferred;
+        uint8_t pad[2];
     };
 
     Slot slots[Cap]{};
@@ -644,9 +798,7 @@ struct ShaderHandleTable {
 
     void clear() {
         for (size_t i = 0; i < Cap; ++i) {
-            slots[i].occupied = 0u;
-            slots[i].handle = nullptr;
-            slots[i].device = nullptr;
+            slots[i] = Slot{};
         }
         count = 0u;
     }
@@ -663,13 +815,16 @@ struct ShaderHandleTable {
                 s.handle = handle;
                 s.device = device;
                 s.key = key;
+                s.pending_refs = 0u;
                 s.occupied = 1u;
+                s.release_deferred = 0u;
                 ++count;
                 return true;
             }
             if (s.handle == handle) {
                 s.device = device;
                 s.key = key;
+                s.release_deferred = 0u;
                 return true;
             }
             idx = (idx + 1u) & (Cap - 1u);
@@ -685,7 +840,7 @@ struct ShaderHandleTable {
             const auto& s = slots[idx];
             if (!s.occupied)
                 return false;
-            if (s.handle == handle && s.device == device) {
+            if (s.handle == handle && s.device == device && !s.release_deferred) {
                 out_key = s.key;
                 return true;
             }
@@ -694,23 +849,39 @@ struct ShaderHandleTable {
         return false;
     }
 
+    /* Atomically (under shader lock) look up a live shader and optionally pin
+     * it so SDL_ReleaseGPUShader defers freeing it until async PSO compile ends. */
+    bool lookup_and_pin(void* handle, void* device, ShaderKey& out_key, bool pin) {
+        if (!handle || !device)
+            return false;
+        size_t idx = hash_ptr(handle);
+        for (size_t probe = 0; probe < Cap; ++probe) {
+            auto& s = slots[idx];
+            if (!s.occupied)
+                return false;
+            if (s.handle == handle && s.device == device && !s.release_deferred) {
+                out_key = s.key;
+                if (pin)
+                    ++s.pending_refs;
+                return true;
+            }
+            idx = (idx + 1u) & (Cap - 1u);
+        }
+        return false;
+    }
+
     void remove_at(size_t hole) {
-        slots[hole].occupied = 0u;
-        slots[hole].handle = nullptr;
-        slots[hole].device = nullptr;
+        slots[hole] = Slot{};
         --count;
         size_t cur = (hole + 1u) & (Cap - 1u);
         while (slots[cur].occupied) {
             const size_t natural = hash_ptr(slots[cur].handle);
-            // Move entry back if hole lies cyclically between natural and cur.
             const bool need_move = (cur > hole)
                 ? (natural <= hole || natural > cur)
                 : (natural <= hole && natural > cur);
             if (need_move) {
                 slots[hole] = slots[cur];
-                slots[cur].occupied = 0u;
-                slots[cur].handle = nullptr;
-                slots[cur].device = nullptr;
+                slots[cur] = Slot{};
                 hole = cur;
             }
             cur = (cur + 1u) & (Cap - 1u);
@@ -733,43 +904,200 @@ struct ShaderHandleTable {
         return false;
     }
 
-    void remove_device(void* device) {
+    /* Called from SDL_ReleaseGPUShader(device, handle).
+     * Returns true if caller should invoke orig_release_shader immediately
+     * (either untracked or pending_refs == 0), or false if deferred until
+     * in-flight async PSO compiles unpin this shader. */
+    bool request_release(void* handle, void* device) {
+        if (!handle)
+            return true;
+        size_t idx = hash_ptr(handle);
+        for (size_t probe = 0; probe < Cap; ++probe) {
+            auto& s = slots[idx];
+            if (!s.occupied)
+                return true;
+            if (s.handle == handle && (!device || s.device == device)) {
+                if (s.pending_refs > 0u) {
+                    s.release_deferred = 1u;
+                    return false;
+                }
+                remove_at(idx);
+                return true;
+            }
+            idx = (idx + 1u) & (Cap - 1u);
+        }
+        return true;
+    }
+
+    /* Release one async-job pin on `handle`. Returns true if this was the last
+     * pin on a deferred-release shader (slot has been removed and caller must
+     * schedule/invoke orig_release_shader(device, handle)). */
+    bool unpin_and_check_release(void* handle, void* device) {
+        if (!handle)
+            return false;
+        size_t idx = hash_ptr(handle);
+        for (size_t probe = 0; probe < Cap; ++probe) {
+            auto& s = slots[idx];
+            if (!s.occupied)
+                return false;
+            if (s.handle == handle && (!device || s.device == device)) {
+                if (s.pending_refs > 0u)
+                    --s.pending_refs;
+                if (s.pending_refs == 0u && s.release_deferred) {
+                    remove_at(idx);
+                    return true;
+                }
+                return false;
+            }
+            idx = (idx + 1u) & (Cap - 1u);
+        }
+        return false;
+    }
+
+    /* Remove all tracked shaders for `device` (called at SDL_DestroyGPUDevice
+     * AFTER workers join). Appends any still-deferred handles into `out_deferred`
+     * so caller releases them before destroying the device. */
+    size_t remove_device(void* device, void** out_deferred = nullptr, size_t max_deferred = 0u) {
         if (!device)
-            return;
+            return 0u;
+        size_t n_def = 0u;
         size_t i = 0u;
         while (i < Cap) {
-            if (slots[i].occupied && slots[i].device == device)
+            if (slots[i].occupied && slots[i].device == device) {
+                if (slots[i].release_deferred && out_deferred && n_def < max_deferred)
+                    out_deferred[n_def++] = slots[i].handle;
                 remove_at(i);
-            else
+            } else {
                 ++i;
+            }
         }
+        return n_def;
     }
 };
 
 // ============================================================================
-// Bounded LRU Pipeline Cache with Checkout/Checkin + In-Flight Pre-Warm Slots
+// Deep-Copied Async Pipeline Job Payloads (Zero Heap Allocs for Graphics)
+// ============================================================================
+
+struct AsyncGfxJob {
+    SdlGpuGraphicsPipelineCreateInfo info;
+    SdlVertexBufferDesc vbs[kMaxPipelineVbs];
+    SdlVertexAttribute attrs[kMaxPipelineAttrs];
+    SdlGpuColorTargetDesc targets[kMaxPipelineColorTargets];
+    void* pinned_vs;
+    void* pinned_fs;
+    uint8_t pins_held;
+    uint8_t pad[7];
+
+    void clear() {
+        info = SdlGpuGraphicsPipelineCreateInfo{};
+        pinned_vs = nullptr;
+        pinned_fs = nullptr;
+        pins_held = 0u;
+    }
+
+    bool populate_from(const SdlGpuGraphicsPipelineCreateInfo& src, void* vs, void* fs) {
+        const auto& vi = src.vertex_input_state;
+        const auto& ti = src.target_info;
+        if (vi.num_vertex_buffers > kMaxPipelineVbs
+            || vi.num_vertex_attributes > kMaxPipelineAttrs
+            || ti.num_color_targets > kMaxPipelineColorTargets)
+            return false;
+        if (vi.num_vertex_buffers > 0u && !vi.vertex_buffer_descriptions)
+            return false;
+        if (vi.num_vertex_attributes > 0u && !vi.vertex_attributes)
+            return false;
+        if (ti.num_color_targets > 0u && !ti.color_target_descriptions)
+            return false;
+
+        info = src;
+        for (uint32_t i = 0u; i < vi.num_vertex_buffers; ++i)
+            vbs[i] = vi.vertex_buffer_descriptions[i];
+        for (uint32_t i = 0u; i < vi.num_vertex_attributes; ++i)
+            attrs[i] = vi.vertex_attributes[i];
+        for (uint32_t i = 0u; i < ti.num_color_targets; ++i)
+            targets[i] = ti.color_target_descriptions[i];
+
+        info.vertex_input_state.vertex_buffer_descriptions = (vi.num_vertex_buffers > 0u) ? vbs : nullptr;
+        info.vertex_input_state.vertex_attributes = (vi.num_vertex_attributes > 0u) ? attrs : nullptr;
+        info.target_info.color_target_descriptions = (ti.num_color_targets > 0u) ? targets : nullptr;
+        info.vertex_shader = vs;
+        info.fragment_shader = fs;
+        pinned_vs = vs;
+        pinned_fs = fs;
+        pins_held = 1u;
+        return true;
+    }
+};
+
+struct AsyncCmpJob {
+    SdlGpuComputePipelineCreateInfo info;
+    char entrypoint[kMaxComputeEntrypointLen];
+    uint8_t* owned_code; // Caller-allocated buffer freed after compile/cancel
+
+    void clear() {
+        info = SdlGpuComputePipelineCreateInfo{};
+        entrypoint[0] = '\0';
+        owned_code = nullptr;
+    }
+
+    bool populate_from(const SdlGpuComputePipelineCreateInfo& src, uint8_t* code_copy) {
+        if (!code_copy || src.code_size == 0u || !src.entrypoint)
+            return false;
+        size_t len = 0u;
+        while (src.entrypoint[len]) {
+            if (len + 1u >= kMaxComputeEntrypointLen)
+                return false;
+            entrypoint[len] = src.entrypoint[len];
+            ++len;
+        }
+        entrypoint[len] = '\0';
+        info = src;
+        info.code = code_copy;
+        info.entrypoint = entrypoint;
+        owned_code = code_copy;
+        return true;
+    }
+};
+
+// ============================================================================
+// Unified Layer A/B/C Async + LRU Pipeline Cache
 // ============================================================================
 
 constexpr size_t kGraphicsCacheCap = 256u;
 constexpr size_t kComputeCacheCap = 128u;
 constexpr size_t kInvalidCacheSlot = ~size_t{0};
 
-enum class CacheEntryState : uint8_t {
+constexpr uint32_t kPrioPrewarm = 1u;
+constexpr uint32_t kPrioDemand = 2u;
+
+enum class CompileState : uint8_t {
     Empty = 0u,
-    Compiling = 1u,
-    Parked = 2u,
-    CheckedOut = 3u,
+    Queued = 1u,
+    Compiling = 2u,
+    Ready = 3u,
+    Failed = 4u,
 };
 
-enum class CacheLookupAction : uint8_t {
-    Hit = 0u,
-    WaitOnCompiling = 1u,
-    Miss = 2u,
+enum class OwnerState : uint8_t {
+    None = 0u,
+    Parked = 1u,
+    CheckedOut = 2u,
 };
 
-struct PipelineCacheStats {
+enum class ResolveAction : uint8_t {
+    Ready = 0u,
+    Steal = 1u,
+    Wait = 2u,
+    Failed = 3u,
+};
+
+struct AsyncPipelineCacheStats {
     uint32_t hits;
     uint32_t prewarm_hits;
+    uint32_t async_queued;
+    uint32_t steals;
+    uint32_t bind_waits;
     uint32_t misses;
     uint32_t parks;
     uint32_t evictions;
@@ -778,95 +1106,123 @@ struct PipelineCacheStats {
     uint32_t destroyed_released;
 };
 
-template <size_t Cap>
-struct PipelineCache {
-    struct Entry {
+template <size_t Cap, typename JobPayload>
+struct AsyncPipelineCache {
+    struct alignas(64) Entry {
+        void* volatile real_handle; // Lock-free acquire/release published real SDL pipeline
         PipelineKey key;
         void* device;
-        void* handle;
         uint64_t lru_tick;
-        CacheEntryState state;
-        uint8_t from_prewarm;
-        uint8_t failed;
-        uint8_t pad;
+        uint64_t group_hash; // Non-zero FS/stage dedup key preventing concurrent duplicate compiles
+        uint32_t priority;
+        uint32_t weight_bytes;
         uint32_t waiters;
+        CompileState compile;
+        OwnerState owner;
+        uint8_t from_prewarm; // Bit 0: pre-warm origin, Bit 1: counted as pre-warm hit
+        uint8_t pad;
+        JobPayload job;
     };
 
     Entry entries[Cap]{};
     uint64_t lru_clock = 0u;
     void* destroying_device = nullptr;
-    PipelineCacheStats stats{};
+    AsyncPipelineCacheStats stats{};
 
     void reset() {
         for (size_t i = 0; i < Cap; ++i) {
-            entries[i] = Entry{};
+            entries[i].real_handle = nullptr;
+            entries[i].key = PipelineKey{};
+            entries[i].device = nullptr;
+            entries[i].lru_tick = 0u;
+            entries[i].group_hash = 0u;
+            entries[i].priority = 0u;
+            entries[i].weight_bytes = 0u;
+            entries[i].waiters = 0u;
+            entries[i].compile = CompileState::Empty;
+            entries[i].owner = OwnerState::None;
+            entries[i].from_prewarm = 0u;
+            entries[i].job.clear();
         }
         lru_clock = 0u;
         destroying_device = nullptr;
-        stats = PipelineCacheStats{};
+        stats = AsyncPipelineCacheStats{};
     }
 
-    /* Step 1 of SDL_CreateGPU*Pipeline (call while holding lock):
-     *   - Hit: transitions a matching Parked entry -> CheckedOut and returns handle.
-     *   - WaitOnCompiling: matching pre-warm compile is in progress at `out_slot`.
-     *     Caller increments `entries[out_slot].waiters`, waits on CV while
-     *     `entries[out_slot].state == Compiling`, decrements `waiters`, and retries.
-     *   - Miss: caller unlocks and compiles a fresh pipeline. */
-    CacheLookupAction lookup_for_checkout(
-        void* device,
-        const PipelineKey& key,
-        size_t& out_slot,
-        void*& out_handle
-    ) {
-        out_slot = kInvalidCacheSlot;
-        out_handle = nullptr;
+    inline void* token_for_slot(size_t slot) {
+        return static_cast<void*>(&entries[slot]);
+    }
+
+    /* Lock-free O(1) range check distinguishing an opaque future token from a
+     * raw heap-allocated SDL_GPU*Pipeline* handle. */
+    inline bool slot_from_token(const void* tok, size_t& out_slot) const {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(&entries[0]);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(tok);
+        if (addr < base)
+            return false;
+        const uintptr_t off = addr - base;
+        if (off >= sizeof(entries) || (off % sizeof(Entry)) != 0u)
+            return false;
+        out_slot = static_cast<size_t>(off / sizeof(Entry));
+        return true;
+    }
+
+    /* Lock-free hot-path load for SDL_BindGPU*Pipeline. Returns non-null real
+     * SDL pipeline handle if already compiled, or nullptr if slow-path resolve
+     * is required. */
+    inline void* fast_load_real(size_t slot) const {
+        return __atomic_load_n(&entries[slot].real_handle, __ATOMIC_ACQUIRE);
+    }
+
+    /* Step 1 of SDL_CreateGPU*Pipeline (call while holding g_pipe_lock):
+     * Looks for a matching Parked entry (preferring Ready > Compiling > Queued),
+     * checks it out (Parked -> CheckedOut), boosts priority to demand, and
+     * returns its slot index (or kInvalidCacheSlot on miss). Never aliases an
+     * already CheckedOut entry. */
+    size_t lookup_parked_for_checkout(void* device, const PipelineKey& key) {
         if (!device || destroying_device == device)
-            return CacheLookupAction::Miss;
+            return kInvalidCacheSlot;
 
-        size_t compiling_slot = kInvalidCacheSlot;
+        size_t best_slot = kInvalidCacheSlot;
+        int best_rank = -1;
         for (size_t i = 0; i < Cap; ++i) {
-            auto& e = entries[i];
-            if (e.state == CacheEntryState::Empty || e.device != device || e.key != key)
+            const auto& e = entries[i];
+            if (e.owner != OwnerState::Parked || e.device != device || e.key != key)
                 continue;
-            if (e.state == CacheEntryState::Parked && e.handle != nullptr) {
-                e.state = CacheEntryState::CheckedOut;
-                e.lru_tick = ++lru_clock;
-                ++stats.hits;
-                if (e.from_prewarm) {
-                    ++stats.prewarm_hits;
-                    e.from_prewarm = 0u;
-                }
-                out_slot = i;
-                out_handle = e.handle;
-                return CacheLookupAction::Hit;
+            int rank = -1;
+            if (e.compile == CompileState::Ready && e.real_handle != nullptr)
+                rank = 3;
+            else if (e.compile == CompileState::Compiling)
+                rank = 2;
+            else if (e.compile == CompileState::Queued)
+                rank = 1;
+            if (rank > best_rank) {
+                best_rank = rank;
+                best_slot = i;
+                if (rank == 3)
+                    break;
             }
-            if (e.state == CacheEntryState::Compiling && compiling_slot == kInvalidCacheSlot)
-                compiling_slot = i;
         }
-        if (compiling_slot != kInvalidCacheSlot) {
-            out_slot = compiling_slot;
-            return CacheLookupAction::WaitOnCompiling;
+        if (best_slot == kInvalidCacheSlot)
+            return kInvalidCacheSlot;
+
+        auto& e = entries[best_slot];
+        e.owner = OwnerState::CheckedOut;
+        e.priority = kPrioDemand;
+        e.lru_tick = ++lru_clock;
+        ++stats.hits;
+        if ((e.from_prewarm & 3u) == 1u) {
+            ++stats.prewarm_hits;
+            e.from_prewarm |= 2u;
         }
-        ++stats.misses;
-        return CacheLookupAction::Miss;
+        return best_slot;
     }
 
-    /* Step 2 of SDL_CreateGPU*Pipeline on Miss (call while holding lock):
-     * Records a newly compiled `handle` as CheckedOut. If the cache is full, evicts
-     * the least-recently-used Parked entry (with waiters == 0) into `out_evicted_*`
-     * so the caller can release it OUTSIDE the lock. Returns false if `device` is
-     * destroying or all Cap entries are currently CheckedOut/Compiling. */
-    bool insert_checked_out(
-        void* device,
-        const PipelineKey& key,
-        void* handle,
-        void*& out_evicted_device,
-        void*& out_evicted_handle
-    ) {
+    /* Internal helper: find an Empty slot (waiters == 0) or evict LRU Parked+Ready
+     * slot (waiters == 0). Caller must release out_evicted_handle OUTSIDE lock. */
+    size_t acquire_slot_for_insert(void*& out_evicted_device, void*& out_evicted_handle) {
         out_evicted_device = nullptr;
         out_evicted_handle = nullptr;
-        if (!device || !handle || destroying_device == device)
-            return false;
 
         size_t free_slot = kInvalidCacheSlot;
         size_t lru_slot = kInvalidCacheSlot;
@@ -874,118 +1230,319 @@ struct PipelineCache {
 
         for (size_t i = 0; i < Cap; ++i) {
             const auto& e = entries[i];
-            if (e.state == CacheEntryState::Empty && e.waiters == 0u) {
+            if (e.compile == CompileState::Empty && e.owner == OwnerState::None && e.waiters == 0u) {
                 free_slot = i;
                 break;
             }
-            if (e.state == CacheEntryState::Parked && e.waiters == 0u && e.lru_tick < lru_best) {
+            if (e.owner == OwnerState::Parked
+                && e.compile == CompileState::Ready
+                && e.waiters == 0u
+                && e.lru_tick < lru_best) {
                 lru_best = e.lru_tick;
                 lru_slot = i;
             }
         }
 
-        size_t dst = free_slot;
-        if (dst == kInvalidCacheSlot) {
-            if (lru_slot == kInvalidCacheSlot)
-                return false; // Fully saturated with live/in-flight handles -> leave untracked
-            out_evicted_device = entries[lru_slot].device;
-            out_evicted_handle = entries[lru_slot].handle;
-            ++stats.evictions;
-            dst = lru_slot;
-        }
+        if (free_slot != kInvalidCacheSlot)
+            return free_slot;
+        if (lru_slot == kInvalidCacheSlot)
+            return kInvalidCacheSlot;
+
+        auto& ev = entries[lru_slot];
+        out_evicted_device = ev.device;
+        out_evicted_handle = __atomic_load_n(&ev.real_handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&ev.real_handle, nullptr, __ATOMIC_RELAXED);
+        ev.device = nullptr;
+        ev.group_hash = 0u;
+        ev.compile = CompileState::Empty;
+        ev.owner = OwnerState::None;
+        ev.from_prewarm = 0u;
+        ev.job.clear();
+        ++stats.evictions;
+        return lru_slot;
+    }
+
+    /* Reserve a CheckedOut + Queued slot for async worker compilation.
+     * Caller populates `entries[slot].job` right after (under lock), then unlocks
+     * and wakes worker pool. */
+    size_t reserve_async_checked_out(
+        void* device,
+        const PipelineKey& key,
+        uint32_t weight_bytes,
+        void*& out_evicted_device,
+        void*& out_evicted_handle,
+        uint64_t group_hash = 0u
+    ) {
+        out_evicted_device = nullptr;
+        out_evicted_handle = nullptr;
+        if (!device || destroying_device == device)
+            return kInvalidCacheSlot;
+
+        const size_t dst = acquire_slot_for_insert(out_evicted_device, out_evicted_handle);
+        if (dst == kInvalidCacheSlot)
+            return kInvalidCacheSlot;
+
+        auto& e = entries[dst];
+        __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELEASE);
+        e.key = key;
+        e.device = device;
+        e.lru_tick = ++lru_clock;
+        e.group_hash = group_hash;
+        e.priority = kPrioDemand;
+        e.weight_bytes = weight_bytes;
+        e.compile = CompileState::Queued;
+        e.owner = OwnerState::CheckedOut;
+        e.from_prewarm = 0u;
+        e.job.clear();
+        ++stats.misses;
+        ++stats.async_queued;
+        return dst;
+    }
+
+    /* Insert an already-compiled synchronous pipeline as CheckedOut + Ready
+     * (used when async is disabled or fallback-sync succeeded). */
+    size_t insert_sync_ready_checked_out(
+        void* device,
+        const PipelineKey& key,
+        void* real_handle,
+        void*& out_evicted_device,
+        void*& out_evicted_handle
+    ) {
+        out_evicted_device = nullptr;
+        out_evicted_handle = nullptr;
+        if (!device || !real_handle || destroying_device == device)
+            return kInvalidCacheSlot;
+
+        const size_t dst = acquire_slot_for_insert(out_evicted_device, out_evicted_handle);
+        if (dst == kInvalidCacheSlot)
+            return kInvalidCacheSlot;
 
         auto& e = entries[dst];
         e.key = key;
         e.device = device;
-        e.handle = handle;
         e.lru_tick = ++lru_clock;
-        e.state = CacheEntryState::CheckedOut;
+        e.group_hash = 0u;
+        e.priority = kPrioDemand;
+        e.weight_bytes = 0u;
+        e.compile = CompileState::Ready;
+        e.owner = OwnerState::CheckedOut;
         e.from_prewarm = 0u;
-        e.failed = 0u;
-        return true;
+        e.job.clear();
+        __atomic_store_n(&e.real_handle, real_handle, __ATOMIC_RELEASE);
+        ++stats.misses;
+        return dst;
     }
 
-    /* SDL_ReleaseGPU*Pipeline handler (call while holding lock):
-     * Returns true if `handle` was parked in cache (caller MUST NOT release it yet).
-     * Returns false if `handle` was untracked or device is destroying (caller MUST
-     * forward immediately to orig_release_*_pipeline). */
-    bool release_handle(void* device, void* handle) {
-        if (!device || !handle)
-            return false;
-        for (size_t i = 0; i < Cap; ++i) {
-            auto& e = entries[i];
-            if (e.state == CacheEntryState::CheckedOut && e.device == device && e.handle == handle) {
-                if (destroying_device == device) {
-                    e.handle = nullptr;
-                    e.device = nullptr;
-                    e.state = CacheEntryState::Empty;
-                    return false;
-                }
-                e.state = CacheEntryState::Parked;
-                e.lru_tick = ++lru_clock;
-                ++stats.parks;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /* Pre-warm worker reservation (call while holding lock):
-     * Returns a reserved Compiling slot, or kInvalidCacheSlot if the key is already
-     * present (Compiling/Parked/CheckedOut), device is destroying, or no free slot. */
-    size_t begin_prewarm(void* device, const PipelineKey& key) {
+    /* Reserve a Parked + Compiling slot for Layer B pre-warm (called by worker
+     * immediately before compiling, skipping if key already exists in any state). */
+    size_t begin_prewarm(void* device, const PipelineKey& key, uint32_t weight_bytes) {
         if (!device || destroying_device == device)
             return kInvalidCacheSlot;
+
         size_t free_slot = kInvalidCacheSlot;
         for (size_t i = 0; i < Cap; ++i) {
             const auto& e = entries[i];
-            if (e.state == CacheEntryState::Empty) {
+            if (e.compile == CompileState::Empty && e.owner == OwnerState::None) {
                 if (e.waiters == 0u && free_slot == kInvalidCacheSlot)
                     free_slot = i;
                 continue;
             }
-            if (e.device == device && e.key == key)
-                return kInvalidCacheSlot; // Already compiling, parked, or checked out!
+            if (e.device == device && e.key == key && e.compile != CompileState::Failed)
+                return kInvalidCacheSlot; // Already queued, compiling, or ready!
         }
         if (free_slot == kInvalidCacheSlot)
             return kInvalidCacheSlot;
+
         auto& e = entries[free_slot];
+        __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELEASE);
         e.key = key;
         e.device = device;
-        e.handle = nullptr;
         e.lru_tick = ++lru_clock;
-        e.state = CacheEntryState::Compiling;
+        e.group_hash = 0u;
+        e.priority = kPrioPrewarm;
+        e.weight_bytes = weight_bytes;
+        e.compile = CompileState::Compiling;
+        e.owner = OwnerState::Parked;
         e.from_prewarm = 1u;
-        e.failed = 0u;
+        e.job.clear();
         ++stats.prewarm_started;
         return free_slot;
     }
 
-    /* Pre-warm worker completion (call while holding lock):
-     * Parks compiled `handle` for instant checkout (returns true -> caller keeps it
-     * alive and wakes waiters). Returns false if `handle == nullptr` or `device` is
-     * destroying (clears slot, caller wakes waiters and releases `handle` if non-null). */
-    bool finish_prewarm(size_t slot, void* device, void* handle) {
+    bool has_compiling_group(void* device, uint64_t group_hash, size_t skip_slot = kInvalidCacheSlot) const {
+        if (!device || group_hash == 0u)
+            return false;
+        for (size_t i = 0; i < Cap; ++i) {
+            if (i == skip_slot)
+                continue;
+            const auto& e = entries[i];
+            if (e.compile == CompileState::Compiling && e.device == device && e.group_hash == group_hash)
+                return true;
+        }
+        return false;
+    }
+
+    /* Inspect best Queued entry for LPT scheduling (highest priority, then
+     * largest shader weight_bytes, then oldest lru_tick). Skips any queued
+     * entry whose non-zero `group_hash` (e.g. fragment shader) is already
+     * actively compiling on another worker so identical heavy shaders are never
+     * compiled twice in parallel before populating the driver's stage cache. */
+    size_t peek_best_queued(uint32_t& out_priority, uint32_t& out_weight) const {
+        constexpr size_t kMaxActiveTracked = 16u;
+        void* active_dev[kMaxActiveTracked]{};
+        uint64_t active_grp[kMaxActiveTracked]{};
+        size_t active_n = 0u;
+        bool active_overflow = false;
+        for (size_t i = 0; i < Cap; ++i) {
+            const auto& e = entries[i];
+            if (e.compile == CompileState::Compiling && e.group_hash != 0u && e.device) {
+                if (active_n < kMaxActiveTracked) {
+                    active_dev[active_n] = e.device;
+                    active_grp[active_n] = e.group_hash;
+                    ++active_n;
+                } else {
+                    active_overflow = true;
+                }
+            }
+        }
+
+        size_t best = kInvalidCacheSlot;
+        uint32_t best_prio = 0u;
+        uint32_t best_weight = 0u;
+        uint64_t best_tick = ~uint64_t{0};
+
+        for (size_t i = 0; i < Cap; ++i) {
+            const auto& e = entries[i];
+            if (e.compile != CompileState::Queued || !e.device || e.device == destroying_device)
+                continue;
+            if (e.group_hash != 0u && active_n > 0u) {
+                bool dup_in_flight = false;
+                for (size_t a = 0; a < active_n; ++a) {
+                    if (active_dev[a] == e.device && active_grp[a] == e.group_hash) {
+                        dup_in_flight = true;
+                        break;
+                    }
+                }
+                if (!dup_in_flight && active_overflow)
+                    dup_in_flight = has_compiling_group(e.device, e.group_hash, i);
+                if (dup_in_flight)
+                    continue;
+            }
+            const bool better = (best == kInvalidCacheSlot)
+                || (e.priority > best_prio)
+                || (e.priority == best_prio && e.weight_bytes > best_weight)
+                || (e.priority == best_prio && e.weight_bytes == best_weight && e.lru_tick < best_tick);
+            if (better) {
+                best = i;
+                best_prio = e.priority;
+                best_weight = e.weight_bytes;
+                best_tick = e.lru_tick;
+            }
+        }
+        out_priority = best_prio;
+        out_weight = best_weight;
+        return best;
+    }
+
+    bool claim_queued(size_t slot) {
         if (slot >= Cap)
             return false;
         auto& e = entries[slot];
-        if (e.state != CacheEntryState::Compiling || e.device != device)
+        if (e.compile != CompileState::Queued || !e.device || e.device == destroying_device)
             return false;
-        if (handle != nullptr && destroying_device != device) {
-            e.handle = handle;
+        e.compile = CompileState::Compiling;
+        return true;
+    }
+
+    /* Slow-path bind resolution (call while holding g_pipe_lock).
+     * - Ready: returns real_handle immediately.
+     * - Queued (distinct group_hash): transitions Queued -> Compiling so caller
+     *   steals & compiles it directly.
+     * - Queued (sibling with same group_hash is Compiling) or Compiling: returns
+     *   Wait so caller sleeps on CV until the in-flight compile completes (avoids
+     *   duplicate heavy shader compilation on the main thread!).
+     * - Failed/Empty/destroying: returns Failed (bind is safely skipped). */
+    ResolveAction begin_resolve(size_t slot, void*& out_real) {
+        out_real = nullptr;
+        if (slot >= Cap)
+            return ResolveAction::Failed;
+        auto& e = entries[slot];
+        if (e.compile == CompileState::Ready) {
+            out_real = __atomic_load_n(&e.real_handle, __ATOMIC_ACQUIRE);
+            return out_real ? ResolveAction::Ready : ResolveAction::Failed;
+        }
+        if (e.compile == CompileState::Queued) {
+            if (!e.device || e.device == destroying_device)
+                return ResolveAction::Failed;
+            if (has_compiling_group(e.device, e.group_hash, slot)) {
+                ++stats.bind_waits;
+                return ResolveAction::Wait;
+            }
+            e.compile = CompileState::Compiling;
+            ++stats.steals;
+            return ResolveAction::Steal;
+        }
+        if (e.compile == CompileState::Compiling) {
+            ++stats.bind_waits;
+            return ResolveAction::Wait;
+        }
+        return ResolveAction::Failed;
+    }
+
+    /* Complete an in-flight compile (worker, pre-warm, or main-thread steal).
+     * Always retains non-null `real_handle` inside the slot (even if device is
+     * destroying, so main-thread drain_device frees every handle on the main
+     * thread!). Caller MUST WakeAllConditionVariable afterward. */
+    void finish_compile(size_t slot, void* device, void* real_handle) {
+        if (slot >= Cap)
+            return;
+        auto& e = entries[slot];
+        if (e.compile != CompileState::Compiling || e.device != device)
+            return;
+        if (real_handle != nullptr) {
+            __atomic_store_n(&e.real_handle, real_handle, __ATOMIC_RELEASE);
+            e.compile = CompileState::Ready;
             e.lru_tick = ++lru_clock;
-            e.state = CacheEntryState::Parked;
-            e.from_prewarm = 1u;
-            e.failed = 0u;
-            ++stats.prewarm_completed;
+            if (e.from_prewarm & 1u)
+                ++stats.prewarm_completed;
+            return;
+        }
+        __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELEASE);
+        if (e.owner == OwnerState::Parked && e.waiters == 0u) {
+            e.device = nullptr;
+            e.group_hash = 0u;
+            e.compile = CompileState::Empty;
+            e.owner = OwnerState::None;
+            e.from_prewarm = 0u;
+        } else {
+            e.compile = CompileState::Failed;
+        }
+    }
+
+    /* Non-blocking SDL_ReleaseGPU*Pipeline handler for a token slot (call while
+     * holding g_pipe_lock). Always retains live/compiling/queued pipelines as
+     * Parked so background compiles finish straight into Layer A's cache. */
+    bool release_token(size_t slot, void* device) {
+        if (slot >= Cap || !device)
+            return false;
+        auto& e = entries[slot];
+        if (e.owner != OwnerState::CheckedOut || e.device != device)
+            return false;
+        if (e.compile == CompileState::Failed && e.waiters == 0u) {
+            __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELEASE);
+            e.device = nullptr;
+            e.group_hash = 0u;
+            e.compile = CompileState::Empty;
+            e.owner = OwnerState::None;
+            e.from_prewarm = 0u;
+            e.job.clear();
             return true;
         }
-        e.handle = nullptr;
-        e.device = nullptr;
-        e.state = CacheEntryState::Empty;
-        e.from_prewarm = 0u;
-        e.failed = 1u;
-        return false;
+        e.owner = OwnerState::Parked;
+        e.priority = kPrioPrewarm;
+        e.lru_tick = ++lru_clock;
+        ++stats.parks;
+        return true;
     }
 
     void begin_destroy_device(void* device) {
@@ -993,21 +1550,31 @@ struct PipelineCache {
             destroying_device = device;
     }
 
-    /* Drain all cached pipeline handles belonging to `device` AFTER all pre-warm
-     * workers have joined. Returns number of handles written to `out_handles`. */
-    size_t drain_device(void* device, void** out_handles, size_t max_handles) {
+    /* Drain all slots belonging to `device` AFTER all workers have joined.
+     * Writes every real SDL pipeline handle to `out_handles` for main-thread
+     * release, and invokes `on_cancel_job(entry.job)` for any still-Queued job
+     * so shader pins / compute buffers are cleanly released. */
+    template <typename CancelFn>
+    size_t drain_device(void* device, void** out_handles, size_t max_handles, CancelFn&& on_cancel_job) {
         size_t n = 0u;
         for (size_t i = 0; i < Cap; ++i) {
             auto& e = entries[i];
-            if (e.state != CacheEntryState::Empty && e.device == device) {
-                if (e.handle != nullptr && out_handles && n < max_handles)
-                    out_handles[n++] = e.handle;
-                e.handle = nullptr;
-                e.device = nullptr;
-                e.state = CacheEntryState::Empty;
-                e.from_prewarm = 0u;
-                e.failed = 0u;
-            }
+            if (e.compile == CompileState::Empty && e.owner == OwnerState::None)
+                continue;
+            if (e.device != device)
+                continue;
+            void* real = __atomic_load_n(&e.real_handle, __ATOMIC_RELAXED);
+            if (real != nullptr && out_handles && n < max_handles)
+                out_handles[n++] = real;
+            if (e.compile == CompileState::Queued)
+                on_cancel_job(e.job);
+            __atomic_store_n(&e.real_handle, nullptr, __ATOMIC_RELAXED);
+            e.device = nullptr;
+            e.group_hash = 0u;
+            e.compile = CompileState::Empty;
+            e.owner = OwnerState::None;
+            e.from_prewarm = 0u;
+            e.job.clear();
         }
         if (destroying_device == device)
             destroying_device = nullptr;
@@ -1015,10 +1582,19 @@ struct PipelineCache {
         return n;
     }
 
-    size_t count_state(CacheEntryState st) const {
+    size_t count_compile_state(CompileState st) const {
         size_t n = 0u;
         for (size_t i = 0; i < Cap; ++i) {
-            if (entries[i].state == st)
+            if (entries[i].compile == st)
+                ++n;
+        }
+        return n;
+    }
+
+    size_t count_owner_state(OwnerState st) const {
+        size_t n = 0u;
+        for (size_t i = 0; i < Cap; ++i) {
+            if (entries[i].owner == st)
                 ++n;
         }
         return n;
@@ -1061,13 +1637,23 @@ constexpr ComputePrewarmSpec kComputePrewarmSpecs[] = {
 };
 constexpr size_t kComputePrewarmCount = sizeof(kComputePrewarmSpecs) / sizeof(kComputePrewarmSpecs[0]);
 
-inline uint32_t choose_prewarm_worker_count(uint32_t logical_cpus) {
+constexpr uint32_t kMaxCompileWorkers = 8u;
+
+/* Select parallel D3D12 shader compiler worker count: leaves >=1 logical core
+ * responsive for main-thread loading UI / audio while saturating multi-core
+ * CPUs (including SMT on 4C/8T where DXIL->SPIR-V->SASS compilation scales
+ * cleanly up to 6 workers). */
+inline uint32_t choose_compile_worker_count(uint32_t logical_cpus) {
     if (logical_cpus <= 1u)
         return 0u;
     uint32_t n = logical_cpus - 1u;
-    if (n > 4u)
-        n = 4u;
+    if (n > 6u)
+        n = 6u;
     return n;
+}
+
+inline uint32_t choose_prewarm_worker_count(uint32_t logical_cpus) {
+    return choose_compile_worker_count(logical_cpus);
 }
 
 } // namespace dt_core_opt

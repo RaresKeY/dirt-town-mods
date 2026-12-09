@@ -2,9 +2,9 @@
 
 ## Authorship and AI Disclosure
 
-This repository contains clean-room native runtime plugin host code (`host/`, `sdk/`), independent native runtime plugins (`mods/core-optimizations/`, `mods/dlss/`, `mods/fsr/`, `mods/ingame-control/`, `mods/multiplayer-optimizations/`, `mods/outlines/`, `mods/qh400-helicopter/`, `mods/resolution-picker/`, `mods/tow-optimization/`), HLSL shaders, build scripts, original CAD-authored helicopter geometry and procedural 48 kHz WAV audio (`mods/qh400-helicopter/assets/`), and desktop/CLI loader tooling (`loader/`) written specifically for Dirt Town Steam build `27140130`.
+This repository contains clean-room native runtime plugin host code (`host/`, `sdk/`), independent native runtime plugins under `mods/` (including `asset-overlay`, `baja-buggy`, `core-optimizations`, `dlss`, `engine-sounds`, `fsr`, `heavy-shaders`, `ingame-control`, `materials`, `multiplayer-optimizations`, `outlines`, `qh400-helicopter`, `resolution-picker`, `ridge10-glider`, `s70-skidsteer`, `tow-optimization`, `vehicle-framework`, `vehicle-optimization`, and `visual-overhaul`), HLSL shaders, build scripts, original CAD-authored vehicle/aircraft meshes (`.qh4m`), procedural 48 kHz WAV audio banks, and desktop/CLI loader tooling (`loader/`) targeting Dirt Town Steam builds `27184849` and `27140130` (with update-safe survival support for newer Steam builds).
 
-Substantial portions of the Python loader, C++20/x86-64 host and plugin code, HLSL shaders, original parametric CAD helicopter model, procedural helicopter DSP audio, tests, and documentation were authored with AI coding assistants (Codex and Gemini) under human direction, review, and verification. No stock Dirt Town assets or copyrighted third-party game art are redistributed here.
+Substantial portions of the Python loader, C++20/x86-64 host and plugin code, HLSL shaders, original parametric CAD vehicle/aircraft models, procedural DSP audio, tests, and documentation were authored with AI coding assistants (Codex and Gemini) under human direction, review, and verification. No stock Dirt Town assets or copyrighted third-party game art are redistributed here.
 
 ## Offline-Only Guarantee
 

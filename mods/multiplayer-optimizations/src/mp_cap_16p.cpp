@@ -246,10 +246,10 @@ using ConnSendFn = void (DT_WIN_ABI *)(void*, uint8_t, const uint8_t*, size_t);
 using NetRecvDispatchFn = void (DT_WIN_ABI *)(uint8_t*, uint8_t*, uint8_t*, const StdVecU8*);
 
 SetMachineNameFn g_stock_set_machine_name = nullptr;
-RebuildRosterFn g_stock_rebuild_roster = nullptr;
+RebuildRosterFn g_stock_rebuild_roster[2] = {};
 DestroyRbTreeFn g_destroy_rbtree = nullptr;
 CloneRbTreeFn g_clone_rbtree = nullptr;
-ClearHoldPairsFn g_stock_clear_hold = nullptr;
+ClearHoldPairsFn g_stock_clear_hold[4] = {};
 HashRecordFn g_stock_hash_record = nullptr;
 StockFprintfFn g_stock_fprintf = nullptr;
 ReplayAcceptFn g_stock_replay_accept = nullptr;
@@ -310,29 +310,29 @@ void* dt_cap_sid4_snap_cont = nullptr;
 void* dt_cap_sid4_rest_cont = nullptr;
 void* dt_cap_grain_store_cont = nullptr;
 
-void* dt_cap_replay_ch0_stock = nullptr;
-void* dt_cap_replay_ch0_accept = nullptr;
-void* dt_cap_replay_ch0_reject = nullptr;
-void* dt_cap_replay_ch0_dup = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch0_stock = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch0_accept = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch0_reject = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch0_dup = nullptr;
 
-void* dt_cap_replay_ch1_stock = nullptr;
-void* dt_cap_replay_ch1_accept = nullptr;
-void* dt_cap_replay_ch1_reject = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch1_stock = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch1_accept = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch1_reject = nullptr;
 
-void* dt_cap_replay_ch2_stock = nullptr;
-void* dt_cap_replay_ch2_accept = nullptr;
-void* dt_cap_replay_ch2_reject = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch2_stock = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch2_accept = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch2_reject = nullptr;
 
-void* dt_cap_replay_ch3_stock = nullptr;
-void* dt_cap_replay_ch3_accept = nullptr;
-void* dt_cap_replay_ch3_reject = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch3_stock = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch3_accept = nullptr;
+__attribute__((used)) void* dt_cap_replay_ch3_reject = nullptr;
 
 void* dt_cap_send_status_pkt6_cont = nullptr;
 void* dt_cap_net_recv_dispatch_cont = nullptr;
 
-void* dt_cap_bed_deposit_stock = nullptr;
-void* dt_cap_bed_deposit_accept_cont = nullptr;
-void* dt_cap_bed_deposit_reject = nullptr;
+__attribute__((used)) void* dt_cap_bed_deposit_stock = nullptr;
+__attribute__((used)) void* dt_cap_bed_deposit_accept_cont = nullptr;
+__attribute__((used)) void* dt_cap_bed_deposit_reject = nullptr;
 
 void* dt_cap_bed_reconcile_ret = nullptr;
 void* dt_cap_bed_reconcile_stock_lo = nullptr;
@@ -405,7 +405,7 @@ __attribute__((naked)) void DT_WIN_ABI dt_cap_net_recv_dispatch_orig_27140130(
     );
 }
 
-uint8_t DT_WIN_ABI dt_cap_replay_accept_ext(uint32_t channel, uint32_t slot, uint32_t seq) {
+__attribute__((used)) uint8_t DT_WIN_ABI dt_cap_replay_accept_ext(uint32_t channel, uint32_t slot, uint32_t seq) {
     if (channel >= dt_mp_opt::kReplayChannels)
         return 0u;
     const dt_mp_opt::BankRoute r = dt_mp_opt::route_slot(slot);
@@ -419,7 +419,7 @@ uint8_t DT_WIN_ABI dt_cap_replay_accept_ext(uint32_t channel, uint32_t slot, uin
     return g_stock_replay_accept ? g_stock_replay_accept(&w, seq) : 0u;
 }
 
-__attribute__((target("general-regs-only")))
+__attribute__((used, target("general-regs-only")))
 uint8_t DT_WIN_ABI dt_cap_bed_deposit_check_ext(uint32_t bed_idx, uint32_t slot, const uint8_t* pkt) {
     if (!pkt)
         return 0u;
@@ -818,182 +818,250 @@ __attribute__((naked)) void dt_cap_grain_store_27140130_asm() {
     );
 }
 
-// 11a. Replay window channel 0 (0xB5AFBA, 9 bytes: slot in eax, seq at [rsp+0x294]).
-__attribute__((naked)) void dt_cap_replay_ch0_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%eax\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%eax\n\t"
-        "jae 2f\n\t"
-        "movl $0, %%ecx\n\t"
-        "movl %%eax, %%edx\n\t"
-        "movl 0x294(%%rsp), %%r8d\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "call dt_cap_replay_accept_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 3f\n\t"
-        "jmp *dt_cap_replay_ch0_accept(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_replay_ch0_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_replay_ch0_reject(%%rip)\n\t"
-        "3:\n\t"
-        "jmp *dt_cap_replay_ch0_dup(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+// 11a..11d & 12: Replay window channels 0..3 and BedDepositApply slot guards.
+// Leaf fast-path guards (slot < 8 or slot >= 16) incur zero stack traffic; extended slots 8..15
+// jump to paired SEH-annotated .seh_proc frames covering the 0x20-byte Win64 shadow-space call.
+void dt_cap_replay_ch0_asm();
+void dt_cap_replay_ch1_asm();
+void dt_cap_replay_ch2_asm();
+void dt_cap_replay_ch3_27184849_asm();
+void dt_cap_replay_ch3_27140130_asm();
+void dt_cap_bed_deposit_apply_27184849_asm();
+void dt_cap_bed_deposit_apply_27140130_asm();
 
-// 11b. Replay window channel 1 (0xB578F7, 9 bytes: slot in esi, seq at [rsp+0x514]).
-__attribute__((naked)) void dt_cap_replay_ch1_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%esi\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%esi\n\t"
-        "jae 2f\n\t"
-        "movl $1, %%ecx\n\t"
-        "movl %%esi, %%edx\n\t"
-        "movl 0x514(%%rsp), %%r8d\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "call dt_cap_replay_accept_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 2f\n\t"
-        "jmp *dt_cap_replay_ch1_accept(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_replay_ch1_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_replay_ch1_reject(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+__asm__(
+    ".text\n"
+    // 11a. Replay window channel 0 (0xB5AFBA, 9 bytes: slot in eax, seq at pre-sub [rsp+0x294] == post-sub [rsp+0x2B4]).
+    ".globl dt_cap_replay_ch0_asm\n"
+    ".def dt_cap_replay_ch0_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_replay_ch0_asm:\n"
+    "  cmpl $8, %eax\n"
+    "  jb 1f\n"
+    "  cmpl $16, %eax\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_replay_ch0_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_replay_ch0_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch0_reject(%rip)\n"
 
-// 11c. Replay window channel 2 (0xB56DDE, 9 bytes: slot in edx, seq at [rsp+0x514]).
-__attribute__((naked)) void dt_cap_replay_ch2_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%edx\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%edx\n\t"
-        "jae 2f\n\t"
-        "movl $2, %%ecx\n\t"
-        "movl 0x514(%%rsp), %%r8d\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "call dt_cap_replay_accept_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 2f\n\t"
-        "jmp *dt_cap_replay_ch2_accept(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_replay_ch2_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_replay_ch2_reject(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+    ".def dt_cap_replay_ch0_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_replay_ch0_ext_call\n"
+    "dt_cap_replay_ch0_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl $0, %ecx\n"
+    "  movl %eax, %edx\n"
+    "  movl 0x2b4(%rsp), %r8d\n"
+    "  call dt_cap_replay_accept_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 3f\n"
+    "  jmp *dt_cap_replay_ch0_accept(%rip)\n"
+    "3:\n"
+    "  jmp *dt_cap_replay_ch0_dup(%rip)\n"
+    ".seh_endproc\n"
 
-// 11d. Replay window channel 3 (27184849: slot in esi; 27140130: slot in edi; seq at [rsp+0x514]).
-__attribute__((naked)) void dt_cap_replay_ch3_27184849_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%esi\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%esi\n\t"
-        "jae 2f\n\t"
-        "movl $3, %%ecx\n\t"
-        "movl %%esi, %%edx\n\t"
-        "movl 0x514(%%rsp), %%r8d\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "call dt_cap_replay_accept_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 2f\n\t"
-        "jmp *dt_cap_replay_ch3_accept(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_replay_ch3_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_replay_ch3_reject(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+    // 11b. Replay window channel 1 (0xB578F7, 9 bytes: slot in esi, seq at pre-sub [rsp+0x514] == post-sub [rsp+0x534]).
+    ".globl dt_cap_replay_ch1_asm\n"
+    ".def dt_cap_replay_ch1_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_replay_ch1_asm:\n"
+    "  cmpl $8, %esi\n"
+    "  jb 1f\n"
+    "  cmpl $16, %esi\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_replay_ch1_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_replay_ch1_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch1_reject(%rip)\n"
 
-__attribute__((naked)) void dt_cap_replay_ch3_27140130_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%edi\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%edi\n\t"
-        "jae 2f\n\t"
-        "movl $3, %%ecx\n\t"
-        "movl %%edi, %%edx\n\t"
-        "movl 0x514(%%rsp), %%r8d\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "call dt_cap_replay_accept_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 2f\n\t"
-        "jmp *dt_cap_replay_ch3_accept(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_replay_ch3_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_replay_ch3_reject(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+    ".def dt_cap_replay_ch1_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_replay_ch1_ext_call\n"
+    "dt_cap_replay_ch1_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl $1, %ecx\n"
+    "  movl %esi, %edx\n"
+    "  movl 0x534(%rsp), %r8d\n"
+    "  call dt_cap_replay_accept_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 2f\n"
+    "  jmp *dt_cap_replay_ch1_accept(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch1_reject(%rip)\n"
+    ".seh_endproc\n"
 
-// 12. BedDepositApply slot guard (27184849: r12=bed_ptr, 0x15DE0; 27140130: r13=bed_ptr, 0x15A40).
-__attribute__((naked)) void dt_cap_bed_deposit_apply_27184849_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%ebx\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%ebx\n\t"
-        "jae 2f\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "movl %%edi, %%ecx\n\t"
-        "movl %%ebx, %%edx\n\t"
-        "movq %%rsi, %%r8\n\t"
-        "call dt_cap_bed_deposit_check_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 2f\n\t"
-        "imulq $0x360, %%rdi, %%r12\n\t"
-        "addq 0x15de0(%%r15), %%r12\n\t"
-        "leaq 0x108(%%r12), %%rdi\n\t"
-        "movq 0x10(%%rsi), %%rax\n\t"
-        "movq 0x8(%%rsi), %%r14\n\t"
-        "jmp *dt_cap_bed_deposit_accept_cont(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_bed_deposit_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_bed_deposit_reject(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+    // 11c. Replay window channel 2 (0xB56DDE, 9 bytes: slot in edx, seq at pre-sub [rsp+0x514] == post-sub [rsp+0x534]).
+    ".globl dt_cap_replay_ch2_asm\n"
+    ".def dt_cap_replay_ch2_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_replay_ch2_asm:\n"
+    "  cmpl $8, %edx\n"
+    "  jb 1f\n"
+    "  cmpl $16, %edx\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_replay_ch2_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_replay_ch2_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch2_reject(%rip)\n"
 
-__attribute__((naked)) void dt_cap_bed_deposit_apply_27140130_asm() {
-    __asm__ __volatile__(
-        "cmpl $8, %%ebx\n\t"
-        "jb 1f\n\t"
-        "cmpl $16, %%ebx\n\t"
-        "jae 2f\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "movl %%edi, %%ecx\n\t"
-        "movl %%ebx, %%edx\n\t"
-        "movq %%rsi, %%r8\n\t"
-        "call dt_cap_bed_deposit_check_ext\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "testb %%al, %%al\n\t"
-        "je 2f\n\t"
-        "imulq $0x360, %%rdi, %%r13\n\t"
-        "addq 0x15a40(%%r15), %%r13\n\t"
-        "leaq 0x108(%%r13), %%rdi\n\t"
-        "movq 0x10(%%rsi), %%rax\n\t"
-        "movq 0x8(%%rsi), %%r14\n\t"
-        "jmp *dt_cap_bed_deposit_accept_cont(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_cap_bed_deposit_stock(%%rip)\n\t"
-        "2:\n\t"
-        "jmp *dt_cap_bed_deposit_reject(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+    ".def dt_cap_replay_ch2_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_replay_ch2_ext_call\n"
+    "dt_cap_replay_ch2_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl $2, %ecx\n"
+    "  movl 0x534(%rsp), %r8d\n"
+    "  call dt_cap_replay_accept_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 2f\n"
+    "  jmp *dt_cap_replay_ch2_accept(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch2_reject(%rip)\n"
+    ".seh_endproc\n"
+
+    // 11d. Replay window channel 3 (27184849: slot in esi; 27140130: slot in edi; seq at pre-sub [rsp+0x514] == post-sub [rsp+0x534]).
+    ".globl dt_cap_replay_ch3_27184849_asm\n"
+    ".def dt_cap_replay_ch3_27184849_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_replay_ch3_27184849_asm:\n"
+    "  cmpl $8, %esi\n"
+    "  jb 1f\n"
+    "  cmpl $16, %esi\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_replay_ch3_27184849_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_replay_ch3_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch3_reject(%rip)\n"
+
+    ".def dt_cap_replay_ch3_27184849_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_replay_ch3_27184849_ext_call\n"
+    "dt_cap_replay_ch3_27184849_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl $3, %ecx\n"
+    "  movl %esi, %edx\n"
+    "  movl 0x534(%rsp), %r8d\n"
+    "  call dt_cap_replay_accept_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 2f\n"
+    "  jmp *dt_cap_replay_ch3_accept(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch3_reject(%rip)\n"
+    ".seh_endproc\n"
+
+    ".globl dt_cap_replay_ch3_27140130_asm\n"
+    ".def dt_cap_replay_ch3_27140130_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_replay_ch3_27140130_asm:\n"
+    "  cmpl $8, %edi\n"
+    "  jb 1f\n"
+    "  cmpl $16, %edi\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_replay_ch3_27140130_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_replay_ch3_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch3_reject(%rip)\n"
+
+    ".def dt_cap_replay_ch3_27140130_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_replay_ch3_27140130_ext_call\n"
+    "dt_cap_replay_ch3_27140130_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl $3, %ecx\n"
+    "  movl %edi, %edx\n"
+    "  movl 0x534(%rsp), %r8d\n"
+    "  call dt_cap_replay_accept_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 2f\n"
+    "  jmp *dt_cap_replay_ch3_accept(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_replay_ch3_reject(%rip)\n"
+    ".seh_endproc\n"
+
+    // 12. BedDepositApply slot guard (27184849: r12=bed_ptr, 0x15DE0; 27140130: r13=bed_ptr, 0x15A40).
+    ".globl dt_cap_bed_deposit_apply_27184849_asm\n"
+    ".def dt_cap_bed_deposit_apply_27184849_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_bed_deposit_apply_27184849_asm:\n"
+    "  cmpl $8, %ebx\n"
+    "  jb 1f\n"
+    "  cmpl $16, %ebx\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_bed_deposit_apply_27184849_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_bed_deposit_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_bed_deposit_reject(%rip)\n"
+
+    ".def dt_cap_bed_deposit_apply_27184849_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_bed_deposit_apply_27184849_ext_call\n"
+    "dt_cap_bed_deposit_apply_27184849_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl %edi, %ecx\n"
+    "  movl %ebx, %edx\n"
+    "  movq %rsi, %r8\n"
+    "  call dt_cap_bed_deposit_check_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 2f\n"
+    "  imulq $0x360, %rdi, %r12\n"
+    "  addq 0x15de0(%r15), %r12\n"
+    "  leaq 0x108(%r12), %rdi\n"
+    "  movq 0x10(%rsi), %rax\n"
+    "  movq 0x8(%rsi), %r14\n"
+    "  jmp *dt_cap_bed_deposit_accept_cont(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_bed_deposit_reject(%rip)\n"
+    ".seh_endproc\n"
+
+    ".globl dt_cap_bed_deposit_apply_27140130_asm\n"
+    ".def dt_cap_bed_deposit_apply_27140130_asm; .scl 2; .type 32; .endef\n"
+    "dt_cap_bed_deposit_apply_27140130_asm:\n"
+    "  cmpl $8, %ebx\n"
+    "  jb 1f\n"
+    "  cmpl $16, %ebx\n"
+    "  jae 2f\n"
+    "  jmp dt_cap_bed_deposit_apply_27140130_ext_call\n"
+    "1:\n"
+    "  jmp *dt_cap_bed_deposit_stock(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_bed_deposit_reject(%rip)\n"
+
+    ".def dt_cap_bed_deposit_apply_27140130_ext_call; .scl 3; .type 32; .endef\n"
+    ".seh_proc dt_cap_bed_deposit_apply_27140130_ext_call\n"
+    "dt_cap_bed_deposit_apply_27140130_ext_call:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl %edi, %ecx\n"
+    "  movl %ebx, %edx\n"
+    "  movq %rsi, %r8\n"
+    "  call dt_cap_bed_deposit_check_ext\n"
+    "  addq $0x20, %rsp\n"
+    "  testb %al, %al\n"
+    "  je 2f\n"
+    "  imulq $0x360, %rdi, %r13\n"
+    "  addq 0x15a40(%r15), %r13\n"
+    "  leaq 0x108(%r13), %rdi\n"
+    "  movq 0x10(%rsi), %rax\n"
+    "  movq 0x8(%rsi), %r14\n"
+    "  jmp *dt_cap_bed_deposit_accept_cont(%rip)\n"
+    "2:\n"
+    "  jmp *dt_cap_bed_deposit_reject(%rip)\n"
+    ".seh_endproc\n"
+);
 
 // 13. BedReconcile local-slot guard (27184849: world->tick at 0x16A58; 27140130: 0x164D8).
 __attribute__((naked)) void dt_cap_bed_reconcile_27184849_asm() {
@@ -1494,8 +1562,8 @@ void DT_WIN_ABI hook_set_avatar_name(void* dst_str, StdString* src_str) {
 }
 
 // Rebuild owned-machine roster RB-trees for slots 0..7 (stock) and 8..15 (dt_cap_ext_roster).
-void DT_WIN_ABI hook_rebuild_roster_trees(uint8_t* world, const void* roster_vec_ptr) {
-    g_stock_rebuild_roster(world, roster_vec_ptr);
+void rebuild_roster_trees_impl(RebuildRosterFn orig, uint8_t* world, const void* roster_vec_ptr) {
+    if (orig) orig(world, roster_vec_ptr);
     clear_ext_roster_trees();
 
     if (!world || !roster_vec_ptr || !g_clone_rbtree)
@@ -1544,9 +1612,14 @@ void DT_WIN_ABI hook_rebuild_roster_trees(uint8_t* world, const void* roster_vec
     }
 }
 
+template <size_t Site>
+void DT_WIN_ABI hook_rebuild_roster_trees(uint8_t* world, const void* roster_vec_ptr) {
+    rebuild_roster_trees_impl(g_stock_rebuild_roster[Site], world, roster_vec_ptr);
+}
+
 // Clear side tables & shared extension state alongside stock ClearPlayerHoldPairs(world, slot_or_neg1).
-void DT_WIN_ABI hook_clear_player_hold_pairs(void* world, int32_t slot) {
-    g_stock_clear_hold(world, slot);
+void clear_player_hold_pairs_impl(ClearHoldPairsFn orig, void* world, int32_t slot) {
+    if (orig) orig(world, slot);
     dt_mp_opt::clear_shared_state_for_slot(dt_mp_opt::g_mp_state, slot);
 
     if (slot < 0) {
@@ -1580,6 +1653,11 @@ void DT_WIN_ABI hook_clear_player_hold_pairs(void* world, int32_t slot) {
     }
     // Invalidate Peer*-keyed whole-block queue bitsets so reconnecting peers at reused addresses cannot alias.
     dt_mp_opt::reset_mp_terrain_peer_dedup_cache();
+}
+
+template <size_t Site>
+void DT_WIN_ABI hook_clear_player_hold_pairs(void* world, int32_t slot) {
+    clear_player_hold_pairs_impl(g_stock_clear_hold[Site], world, slot);
 }
 
 // Add slots 8..15 remote bed grain mass onto stock SumBedGrainMass(world, bed_idx).
@@ -1949,11 +2027,12 @@ uint32_t init_mp_cap_16p(const DtHostApi* api) {
     // 4. Owned-machine roster RB-trees.
     DT_CAP_CHECK_OK(api->hook_call(
         p.call_rebuild_roster_a, p.rebuild_roster_trees,
-        reinterpret_cast<void*>(&hook_rebuild_roster_trees),
-        reinterpret_cast<void**>(&g_stock_rebuild_roster)), "rebuild_roster_a");
+        reinterpret_cast<void*>(&hook_rebuild_roster_trees<0>),
+        reinterpret_cast<void**>(&g_stock_rebuild_roster[0])), "rebuild_roster_a");
     DT_CAP_CHECK_OK(api->hook_call(
         p.call_rebuild_roster_b, p.rebuild_roster_trees,
-        reinterpret_cast<void*>(&hook_rebuild_roster_trees), nullptr), "rebuild_roster_b");
+        reinterpret_cast<void*>(&hook_rebuild_roster_trees<1>),
+        reinterpret_cast<void**>(&g_stock_rebuild_roster[1])), "rebuild_roster_b");
 
     static constexpr uint8_t kExpRosterCmp[3] = {0x80u, 0xFAu, 0x07u};
     static constexpr uint8_t kNewRosterCmp[3] = {0x80u, 0xFAu, 0x0Fu};
@@ -1976,11 +2055,20 @@ uint32_t init_mp_cap_16p(const DtHostApi* api) {
 
     DT_CAP_CHECK_OK(api->hook_call(
         p.call_clear_hold[0], p.clear_player_hold_pairs,
-        reinterpret_cast<void*>(&hook_clear_player_hold_pairs),
-        reinterpret_cast<void**>(&g_stock_clear_hold)), "clear_hold_a");
-    DT_CAP_CHECK_OK(api->hook_call(p.call_clear_hold[1], p.clear_player_hold_pairs, reinterpret_cast<void*>(&hook_clear_player_hold_pairs), nullptr), "clear_hold_b");
-    DT_CAP_CHECK_OK(api->hook_call(p.call_clear_hold[2], p.clear_player_hold_pairs, reinterpret_cast<void*>(&hook_clear_player_hold_pairs), nullptr), "clear_hold_c");
-    DT_CAP_CHECK_OK(api->hook_call(p.call_clear_hold[3], p.clear_player_hold_pairs, reinterpret_cast<void*>(&hook_clear_player_hold_pairs), nullptr), "clear_hold_d");
+        reinterpret_cast<void*>(&hook_clear_player_hold_pairs<0>),
+        reinterpret_cast<void**>(&g_stock_clear_hold[0])), "clear_hold_a");
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_clear_hold[1], p.clear_player_hold_pairs,
+        reinterpret_cast<void*>(&hook_clear_player_hold_pairs<1>),
+        reinterpret_cast<void**>(&g_stock_clear_hold[1])), "clear_hold_b");
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_clear_hold[2], p.clear_player_hold_pairs,
+        reinterpret_cast<void*>(&hook_clear_player_hold_pairs<2>),
+        reinterpret_cast<void**>(&g_stock_clear_hold[2])), "clear_hold_c");
+    DT_CAP_CHECK_OK(api->hook_call(
+        p.call_clear_hold[3], p.clear_player_hold_pairs,
+        reinterpret_cast<void*>(&hook_clear_player_hold_pairs<3>),
+        reinterpret_cast<void**>(&g_stock_clear_hold[3])), "clear_hold_d");
 
     // 5b. All 6 hold_pairs[8..15] readers (FNV-1a state hash, remote-hold match, indexed scan,
     // two pointer-walk loops, and debug dump fprintf) on both builds.

@@ -4,6 +4,10 @@
   "name": "Dirt Town Engine Sounds",
   "version": "0.1.0",
   "summary": "48 kHz stereo 3D polyphonic physical/harmonic engine synthesizer with 13 Dirt Town, UTV, motocross & hydrostatic V8 dozer profiles (12 clean-room WAV banks + 5 shared wheeled/tracked undercarriage WAVs), equal-power panning, bounded Doppler, dual-build stock voice blend/replace with zero reverb bleed, and the dt.engine_sounds v1 inter-mod service API.",
+  "multiplayer": {
+    "scope": "client_only",
+    "note": "Client-side 3D engine sound synthesis and stock audio replacement only; safe in any lobby."
+  },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

@@ -16,11 +16,12 @@ struct WavClip {
 // 4-point cubic Hermite (Catmull-Rom) circular loop sample interpolation (~20 dB lower imaging than linear).
 inline float sample_loop_cubic(const WavClip& c, double phase) {
     const uint32_t n = c.count;
-    const uint32_t i1 = static_cast<uint32_t>(phase) % n;
+    const uint32_t ip = static_cast<uint32_t>(phase);
+    const uint32_t i1 = (ip < n) ? ip : (ip % n);
     const uint32_t i0 = (i1 == 0u) ? (n - 1u) : (i1 - 1u);
     const uint32_t i2 = (i1 + 1u < n) ? (i1 + 1u) : 0u;
     const uint32_t i3 = (i2 + 1u < n) ? (i2 + 1u) : 0u;
-    const float t = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
+    const float t = static_cast<float>(phase - static_cast<double>(ip));
     constexpr float kScale = 1.0f / 32768.0f;
     const float y0 = static_cast<float>(c.samples[i0]) * kScale;
     const float y1 = static_cast<float>(c.samples[i1]) * kScale;

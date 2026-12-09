@@ -50,10 +50,10 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run(
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
-                "-Wall", "-Wextra", "-Werror",
+                "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3072",
                 f"-I{sdk_dir}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
-                "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
+                "-fno-stack-protector", "-fno-threadsafe-statics", "-mno-stack-arg-probe", "-fno-builtin",
                 "-DDT_CHAIN_FREESTANDING",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(main_obj),
             ],
@@ -61,13 +61,13 @@ def build_plugin_dll(output_dll: Path) -> Path:
         )
         objects.append(main_obj)
 
-        # Hot solver units compile with AVX2+FMA and standard Win64 stack probing via freestanding __chkstk.
+        # Hot solver units compile with AVX2+FMA, bounded 20 KiB ceiling on outlined helpers, and freestanding __chkstk.
         avx_flags = [
             "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O3",
             "-mavx2", "-mfma",
-            "-Wall", "-Wextra", "-Werror",
+            "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=20480",
             "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
-            "-fno-stack-protector", "-fno-builtin",
+            "-fno-stack-protector", "-fno-threadsafe-statics", "-fno-builtin",
             "-DDT_CHAIN_FREESTANDING",
         ]
         for cpp_name in AVX2_SOURCES:
@@ -78,6 +78,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run(
             [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/subsystem:windows", "/opt:ref", "/opt:icf",
                 "/machine:x64", "/timestamp:0",
                 f"/out:{output_dll}",
                 *map(str, objects),

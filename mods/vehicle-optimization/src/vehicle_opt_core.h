@@ -293,6 +293,7 @@ bool resolve_baked_atlas_path(const char* mod_dir, const char* game_dir,
 
 bool is_materials_shader_path(const char* path);
 bool is_heavy_shaders_path(const char* path);
+bool is_visual_overhaul_path(const char* path);
 bool is_external_shader_mod_path(const char* path);
 bool extract_shader_stem(const char* stock_path, char* out_stem, size_t out_cap);
 bool is_vehicle_shader_stem(const char* stem);

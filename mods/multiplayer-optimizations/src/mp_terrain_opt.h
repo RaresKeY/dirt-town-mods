@@ -80,10 +80,8 @@ inline bool terrain_bytes_equal(const uint8_t* a, const uint8_t* b, size_t n) {
     while (i + 8u <= n) {
         uint64_t va = 0u;
         uint64_t vb = 0u;
-        for (size_t k = 0u; k < 8u; ++k) {
-            va |= static_cast<uint64_t>(a[i + k]) << (k * 8u);
-            vb |= static_cast<uint64_t>(b[i + k]) << (k * 8u);
-        }
+        __builtin_memcpy_inline(&va, a + i, 8u);
+        __builtin_memcpy_inline(&vb, b + i, 8u);
         if (va != vb)
             return false;
         i += 8u;
@@ -100,10 +98,8 @@ inline void terrain_copy_bytes(uint8_t* dst, const uint8_t* src, size_t n) {
     size_t i = 0u;
     while (i + 8u <= n) {
         uint64_t v = 0u;
-        for (size_t k = 0u; k < 8u; ++k)
-            v |= static_cast<uint64_t>(src[i + k]) << (k * 8u);
-        for (size_t k = 0u; k < 8u; ++k)
-            dst[i + k] = static_cast<uint8_t>((v >> (k * 8u)) & 0xFFu);
+        __builtin_memcpy_inline(&v, src + i, 8u);
+        __builtin_memcpy_inline(dst + i, &v, 8u);
         i += 8u;
     }
     while (i < n) {
@@ -113,8 +109,16 @@ inline void terrain_copy_bytes(uint8_t* dst, const uint8_t* src, size_t n) {
 }
 
 inline void terrain_zero_bytes(uint8_t* dst, size_t n) {
-    for (size_t i = 0u; i < n; ++i)
+    constexpr uint64_t kZero = 0u;
+    size_t i = 0u;
+    while (i + 8u <= n) {
+        __builtin_memcpy_inline(dst + i, &kZero, 8u);
+        i += 8u;
+    }
+    while (i < n) {
         dst[i] = 0u;
+        ++i;
+    }
 }
 
 inline void write_le32(uint8_t* dst, uint32_t v) {

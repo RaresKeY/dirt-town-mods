@@ -4,6 +4,10 @@
   "name": "Dirt Town Stock Vehicle Optimization",
   "version": "0.2.0",
   "summary": "16-player adaptive vehicle LOD scaling on stock .coarse meshes and cab-mirror Stock-LOD0 safeguard out of the box, plus optional local multi-LOD .mesh/.coarse/.dtuv streaming, BC7/RGBA8 vehicles_baked.dtbak support, and dt.vehicle_opt v2 service.",
+  "multiplayer": {
+    "scope": "client_only",
+    "note": "Client-side stock vehicle mesh LOD scaling and baked surface-detail streaming only; safe in any lobby."
+  },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
@@ -42,7 +46,7 @@
       },
       {
         "path": "media/shot-04.png",
-        "caption": "Flower Hill Live \u2014 Stock vs Auto vs 16p"
+        "caption": "Flower Hill Live — Stock vs Auto vs 16p"
       },
       {
         "path": "media/shot-05.png",

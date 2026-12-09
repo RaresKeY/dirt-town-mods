@@ -31,6 +31,10 @@ Standalone networking rework and 16-player co-op expansion plugin for Dirt Town 
 11. **Tow-Attached Soft-Take Lease Hysteresis**: Extends host soft-take lease timeout from `0.5 s` (`30` ticks) to `3.0 s` (`180` ticks, hard-capped at `300` ticks) specifically for machines attached to an active tow/winch chain, eliminating bump/jitter ownership ping-pong (`10 → 0` handoff flips in 20 s co-op stress sims) while preserving immediate host-seat priority reclaim and stock `0.5 s` behavior on unattached props.
 12. **Bounded `0x31` `line_pull` Handoff Carryover**: Preserves exact stock 90-tick expiry when `sender_slot == cur_owner`, and allows a bounded 15-tick (`250 ms`) carryover across valid 16-player slots during ownership transitions (still gated by stock's endpoint geometry check) to prevent transient slack-snap jerks without touching local solver physics.
 
+## Escape Hatches & Verification Status
+- Set `DT_MP_OPT=off` to bypass all hooks cleanly for A/B testing or troubleshooting; set `DT_MP_OPT_LOG=1` for verbose init/runtime diagnostics.
+- Verified with host ASan+UBSan parity/stress suites and single-player / offline multi-peer simulations; live 9–16 peer Steam co-op sessions remain pending live playtest.
+
 ## Build & Verify
 ```bash
 python3 mods/multiplayer-optimizations/build.py

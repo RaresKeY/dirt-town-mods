@@ -64,13 +64,13 @@ dt_mp_opt::ChainOwnerHistory g_chain_owner_history{};
 
 extern "C" {
 
-void* dt_chain_lease_cont = nullptr;
-void* dt_chain_line_pull_accept = nullptr;
-void* dt_chain_line_pull_reject = nullptr;
+__attribute__((used)) void* dt_chain_lease_cont = nullptr;
+__attribute__((used)) void* dt_chain_line_pull_accept = nullptr;
+__attribute__((used)) void* dt_chain_line_pull_reject = nullptr;
 
 // Pure integer helper called from dt_chain_host_lease_asm (enforced general-regs-only).
 // Packs new_lease_tick in low 32 bits and keep_flag (0/1) in bit 32.
-__attribute__((target("general-regs-only")))
+__attribute__((used, target("general-regs-only")))
 uint64_t DT_WIN_ABI dt_chain_eval_lease_packed(
     const uint8_t* world,
     const uint8_t* machine,
@@ -99,50 +99,8 @@ uint64_t DT_WIN_ABI dt_chain_eval_lease_packed(
            (static_cast<uint64_t>(d.keep_flag) << 32u);
 }
 
-// Replaces the 32-byte soft-take lease timeout comparison (after host_seated check).
-// Entry: %r14 = World*, %rsi = Machine*, %eax = stock_timeout_ticks, %ecx = lease_tick.
-// Preserves %r8..%r11, all callee-saved regs, and volatile XMM0..XMM5; sets %ecx = new_lease_tick,
-// %edx = keep_flag (0/1), %eax = 0xC0000000 (matching stock postconditions).
-__attribute__((naked)) void dt_chain_host_lease_asm() {
-    __asm__ __volatile__(
-        "pushq %%r8\n\t"
-        "pushq %%r9\n\t"
-        "pushq %%r10\n\t"
-        "pushq %%r11\n\t"
-        "subq $0x80, %%rsp\n\t"
-        "movups %%xmm0, 0x20(%%rsp)\n\t"
-        "movups %%xmm1, 0x30(%%rsp)\n\t"
-        "movups %%xmm2, 0x40(%%rsp)\n\t"
-        "movups %%xmm3, 0x50(%%rsp)\n\t"
-        "movups %%xmm4, 0x60(%%rsp)\n\t"
-        "movups %%xmm5, 0x70(%%rsp)\n\t"
-        "movl %%ecx, %%r9d\n\t"
-        "movl %%eax, %%r8d\n\t"
-        "movq %%rsi, %%rdx\n\t"
-        "movq %%r14, %%rcx\n\t"
-        "call dt_chain_eval_lease_packed\n\t"
-        "movups 0x70(%%rsp), %%xmm5\n\t"
-        "movups 0x60(%%rsp), %%xmm4\n\t"
-        "movups 0x50(%%rsp), %%xmm3\n\t"
-        "movups 0x40(%%rsp), %%xmm2\n\t"
-        "movups 0x30(%%rsp), %%xmm1\n\t"
-        "movups 0x20(%%rsp), %%xmm0\n\t"
-        "addq $0x80, %%rsp\n\t"
-        "popq %%r11\n\t"
-        "popq %%r10\n\t"
-        "popq %%r9\n\t"
-        "popq %%r8\n\t"
-        "movl %%eax, %%ecx\n\t"
-        "shrq $32, %%rax\n\t"
-        "movzbl %%al, %%edx\n\t"
-        "movl $0xc0000000, %%eax\n\t"
-        "jmp *dt_chain_lease_cont(%%rip)\n\t"
-        ::: "memory"
-    );
-}
-
 // Pure integer helper called from dt_chain_line_pull_owner_asm (enforced general-regs-only).
-__attribute__((target("general-regs-only")))
+__attribute__((used, target("general-regs-only")))
 uint8_t DT_WIN_ABI dt_chain_eval_line_pull_gate(
     const uint8_t* world,
     const uint8_t* chain_end,
@@ -162,38 +120,101 @@ uint8_t DT_WIN_ABI dt_chain_eval_line_pull_gate(
     ) ? 1u : 0u;
 }
 
-// Replaces the 9-byte sender_slot == cur_owner gate in ChainApplyLinePull.
-// Entry: %rax = World*, %r11 = chain + end*4, %ecx = cur_owner.
-// Preserves %rax, %rcx, %r8..%r11, all callee-saved regs, and all XMM/YMM regs; clobbers only %edx.
-__attribute__((naked)) void dt_chain_line_pull_owner_asm() {
-    __asm__ __volatile__(
-        "pushq %%rax\n\t"
-        "pushq %%rcx\n\t"
-        "pushq %%r8\n\t"
-        "pushq %%r9\n\t"
-        "pushq %%r10\n\t"
-        "pushq %%r11\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "movl %%ecx, %%r8d\n\t"
-        "movq %%r11, %%rdx\n\t"
-        "movq %%rax, %%rcx\n\t"
-        "call dt_chain_eval_line_pull_gate\n\t"
-        "movzbl %%al, %%edx\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "popq %%r11\n\t"
-        "popq %%r10\n\t"
-        "popq %%r9\n\t"
-        "popq %%r8\n\t"
-        "popq %%rcx\n\t"
-        "popq %%rax\n\t"
-        "testb %%dl, %%dl\n\t"
-        "jne 1f\n\t"
-        "jmp *dt_chain_line_pull_reject(%%rip)\n\t"
-        "1:\n\t"
-        "jmp *dt_chain_line_pull_accept(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+void dt_chain_host_lease_asm();
+void dt_chain_line_pull_owner_asm();
+
+// SEH-annotated Win64 trampolines for soft-take lease hysteresis & 0x31 line_pull carryover.
+__asm__(
+    ".text\n"
+    // Replaces the 32-byte soft-take lease timeout comparison (after host_seated check).
+    // Entry: %r14 = World*, %rsi = Machine*, %eax = stock_timeout_ticks, %ecx = lease_tick.
+    // Preserves %r8..%r11, all callee-saved regs, and volatile XMM0..XMM5; sets %ecx = new_lease_tick,
+    // %edx = keep_flag (0/1), %eax = 0xC0000000 (matching stock postconditions).
+    ".globl dt_chain_host_lease_asm\n"
+    ".def dt_chain_host_lease_asm; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_chain_host_lease_asm\n"
+    "dt_chain_host_lease_asm:\n"
+    "  pushq %r8\n"
+    "  .seh_pushreg %r8\n"
+    "  pushq %r9\n"
+    "  .seh_pushreg %r9\n"
+    "  pushq %r10\n"
+    "  .seh_pushreg %r10\n"
+    "  pushq %r11\n"
+    "  .seh_pushreg %r11\n"
+    "  subq $0x80, %rsp\n"
+    "  .seh_stackalloc 0x80\n"
+    "  .seh_endprologue\n"
+    "  movups %xmm0, 0x20(%rsp)\n"
+    "  movups %xmm1, 0x30(%rsp)\n"
+    "  movups %xmm2, 0x40(%rsp)\n"
+    "  movups %xmm3, 0x50(%rsp)\n"
+    "  movups %xmm4, 0x60(%rsp)\n"
+    "  movups %xmm5, 0x70(%rsp)\n"
+    "  movl %ecx, %r9d\n"
+    "  movl %eax, %r8d\n"
+    "  movq %rsi, %rdx\n"
+    "  movq %r14, %rcx\n"
+    "  call dt_chain_eval_lease_packed\n"
+    "  movups 0x70(%rsp), %xmm5\n"
+    "  movups 0x60(%rsp), %xmm4\n"
+    "  movups 0x50(%rsp), %xmm3\n"
+    "  movups 0x40(%rsp), %xmm2\n"
+    "  movups 0x30(%rsp), %xmm1\n"
+    "  movups 0x20(%rsp), %xmm0\n"
+    "  addq $0x80, %rsp\n"
+    "  popq %r11\n"
+    "  popq %r10\n"
+    "  popq %r9\n"
+    "  popq %r8\n"
+    "  movl %eax, %ecx\n"
+    "  shrq $32, %rax\n"
+    "  movzbl %al, %edx\n"
+    "  movl $0xc0000000, %eax\n"
+    "  jmp *dt_chain_lease_cont(%rip)\n"
+    ".seh_endproc\n"
+
+    // Replaces the 9-byte sender_slot == cur_owner gate in ChainApplyLinePull.
+    // Entry: %rax = World*, %r11 = chain + end*4, %ecx = cur_owner.
+    // Preserves %rax, %rcx, %r8..%r11, all callee-saved regs, and all XMM/YMM regs; clobbers only %edx.
+    ".globl dt_chain_line_pull_owner_asm\n"
+    ".def dt_chain_line_pull_owner_asm; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_chain_line_pull_owner_asm\n"
+    "dt_chain_line_pull_owner_asm:\n"
+    "  pushq %rax\n"
+    "  .seh_pushreg %rax\n"
+    "  pushq %rcx\n"
+    "  .seh_pushreg %rcx\n"
+    "  pushq %r8\n"
+    "  .seh_pushreg %r8\n"
+    "  pushq %r9\n"
+    "  .seh_pushreg %r9\n"
+    "  pushq %r10\n"
+    "  .seh_pushreg %r10\n"
+    "  pushq %r11\n"
+    "  .seh_pushreg %r11\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl %ecx, %r8d\n"
+    "  movq %r11, %rdx\n"
+    "  movq %rax, %rcx\n"
+    "  call dt_chain_eval_line_pull_gate\n"
+    "  movzbl %al, %edx\n"
+    "  addq $0x20, %rsp\n"
+    "  popq %r11\n"
+    "  popq %r10\n"
+    "  popq %r9\n"
+    "  popq %r8\n"
+    "  popq %rcx\n"
+    "  popq %rax\n"
+    "  testb %dl, %dl\n"
+    "  jne 1f\n"
+    "  jmp *dt_chain_line_pull_reject(%rip)\n"
+    "1:\n"
+    "  jmp *dt_chain_line_pull_accept(%rip)\n"
+    ".seh_endproc\n"
+);
 
 } // extern "C"
 

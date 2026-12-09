@@ -210,8 +210,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     dt_core_opt::core_log(
         dt_core_opt::g_core_ctx.cpu.has_avx2
-            ? "active (GPU ts coalesce, grain tail-shrink, AVX2 ground pack, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + parallel compute pre-warm)."
-            : "active (scalar fallback; GPU ts coalesce, grain tail-shrink, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + parallel compute pre-warm)."
+            ? "active (GPU ts coalesce, grain tail-shrink, AVX2 ground pack, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + parallel async gfx/cmp compiler)."
+            : "active (scalar fallback; GPU ts coalesce, grain tail-shrink, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + parallel async gfx/cmp compiler)."
     );
     return DT_MOD_OK;
 }

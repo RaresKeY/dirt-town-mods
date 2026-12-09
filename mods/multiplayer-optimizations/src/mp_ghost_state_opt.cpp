@@ -228,12 +228,17 @@ inline int64_t read_pending_bytes(void* conn, void* const* vtable, uint8_t ch) {
     return pending_fn ? pending_fn(conn, ch) : 0;
 }
 
+uint32_t g_bound_hconn[dt_mp_opt::kMaxPlayers] = {};
+
 // Refresh per-slot outbound queue cache from Steam handle binding or vtable fallback.
 inline void sync_peer_queue_cache(uint32_t peer_slot, void* conn, void* const* vtable) {
     if (peer_slot >= dt_mp_opt::kMaxPlayers || !conn || !vtable)
         return;
     if (g_steam_pending_bytes_fn != nullptr && vtable[0x48u / 8u] == g_steam_pending_bytes_fn) {
         const uint32_t h_conn = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(conn) + 0x08u);
+        if (h_conn != 0u && g_bound_hconn[peer_slot] == h_conn)
+            return;
+        g_bound_hconn[peer_slot] = h_conn;
         g_conn_info_limiter.bind_handle_to_slot(h_conn, peer_slot, &dt_mp_opt::g_mp_state);
         return;
     }
@@ -696,7 +701,7 @@ void broadcast_impl(uint8_t* net, const StdVecU8* packet, const uint8_t* exclude
 
     dt_mp_opt::g_mp_state.active_peer_count = active_peers;
 
-    if (sent_count != 0u) {
+    if (sent_count != 0u && (no.stat_slot_base + static_cast<size_t>(pkt_type) * 8u + 8u) <= no.is_host) {
         auto* stat_slot = reinterpret_cast<int64_t*>(
             net + no.stat_slot_base + static_cast<size_t>(pkt_type) * 8u
         );
@@ -714,14 +719,14 @@ void DT_WIN_ABI hook_broadcast_all(uint8_t* net, const StdVecU8* packet) {
 
 } // namespace
 
-// Naked x86-64 trampolines for GetConnectionInfo cadence gate & adaptive ghost packet cap.
+// x86-64 trampolines for GetConnectionInfo cadence gate (SEH-annotated) & adaptive ghost packet cap.
 extern "C" {
-void* dt_gso_conn_info_continue = nullptr;
+__attribute__((used)) void* dt_gso_conn_info_continue = nullptr;
 uint64_t dt_gso_ghost_pkt_cap = 32u;
 void* dt_gso_ghost_cap_loop = nullptr;
 void* dt_gso_ghost_cap_done = nullptr;
 
-uint8_t DT_WIN_ABI dt_gso_conn_info_gate_cpp(
+__attribute__((used)) uint8_t DT_WIN_ABI dt_gso_conn_info_gate_cpp(
     void* iface,
     uint32_t h_conn,
     void* info_out,
@@ -745,17 +750,24 @@ uint8_t DT_WIN_ABI dt_gso_conn_info_gate_cpp(
     return real_fn ? real_fn(iface, h_conn, info_out) : 0u;
 }
 
-// Replaces 6-byte IAT call at 0xB88A3D (allocates private 32-byte Win64 shadow space; 0xA0(%rsp) = rt_status).
-__attribute__((naked)) void dt_gso_conn_info_gate_asm() {
-    __asm__ __volatile__(
-        "leaq 0xa0(%%rsp), %%r9\n\t"
-        "subq $0x20, %%rsp\n\t"
-        "call dt_gso_conn_info_gate_cpp\n\t"
-        "addq $0x20, %%rsp\n\t"
-        "jmp *dt_gso_conn_info_continue(%%rip)\n\t"
-        ::: "memory"
-    );
-}
+void dt_gso_conn_info_gate_asm();
+
+// Replaces 6-byte IAT call at 0xB88A3D (allocates private 32-byte Win64 shadow space; 0xC0(%rsp) = pre-sub 0xA0(%rsp) = rt_status).
+__asm__(
+    ".text\n"
+    ".globl dt_gso_conn_info_gate_asm\n"
+    ".def dt_gso_conn_info_gate_asm; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_gso_conn_info_gate_asm\n"
+    "dt_gso_conn_info_gate_asm:\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  leaq 0xc0(%rsp), %r9\n"
+    "  call dt_gso_conn_info_gate_cpp\n"
+    "  addq $0x20, %rsp\n"
+    "  jmp *dt_gso_conn_info_continue(%rip)\n"
+    ".seh_endproc\n"
+);
 
 // Replaces 6-byte `cmpq $0x20, %rax; jbe 0xB34163` at 0xB341A2 inside SendLooseGrains.
 __attribute__((naked)) void dt_gso_ghost_pkt_cap_asm() {
@@ -796,6 +808,8 @@ namespace dt_mp_opt {
 
 void reset_mp_ghost_session_caches() {
     g_conn_info_limiter.reset();
+    for (uint32_t i = 0u; i < dt_mp_opt::kMaxPlayers; ++i)
+        g_bound_hconn[i] = 0u;
     dt_gso_ghost_pkt_cap = 32u;
 }
 
