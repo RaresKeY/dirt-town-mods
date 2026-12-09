@@ -4,13 +4,16 @@
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
  *   - Known builds (27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
- *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging,
- *     and single-occurrence [[site_edit]] text patching (dt_overlays/site_edits.toml).
+ *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
+ *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
+ *     [[site_edit]] patching (dt_overlays/site_edits.toml), hot-rescan support, and a compact
+ *     MOD SETTINGS -> ASSET OVERLAY telemetry + rescan section.
  *   - Unknown future builds (allow_unknown_build = true): fail-closed AOB scanner locates the
  *     unique ReadPackOrFile prologue in .text and installs a 19-byte stolen-prologue trampoline
  *     redirecting matching data-relative reads to loose disk override files without touching
  *     stock data.pack or requiring build-specific allocator RVAs.
- *   - Publishes the backwards-compatible "dt.asset_overlay" v1 C service API.
+ *   - Publishes the backwards-compatible "dt.asset_overlay" v1 C service API (with additive
+ *     struct_size-gated tail including rescan_overlays).
  */
 
 #include "dt_asset_overlay_api.h"
@@ -91,6 +94,11 @@ struct alignas(8) Win32CriticalSection {
     uint8_t opaque[40];
 };
 
+struct UiVec2 {
+    float x;
+    float y;
+};
+
 constexpr DWORD kGenericRead = 0x80000000u;
 constexpr DWORD kFileShareRead = 1u;
 constexpr DWORD kOpenExisting = 3u;
@@ -103,9 +111,15 @@ constexpr DWORD kMemRelease = 0x8000u;
 constexpr DWORD kPageReadWrite = 0x04u;
 constexpr size_t kMaxAssetFileBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxTomlMergeBytes = 4u * 1024u * 1024u;
-constexpr size_t kMaxPatchesPerFile = 32u;
-constexpr size_t kMaxSiteEditsPerFile = 32u;
-constexpr size_t kWalkQueueCap = 128u;
+constexpr size_t kMaxPatchesPerFile = 64u;
+constexpr size_t kMaxSiteEditsPerFile = 64u;
+constexpr size_t kWalkQueueCap = 256u;
+constexpr size_t kMaxModCandidates = 64u;
+constexpr size_t kMaxServiceMemFiles = 256u;
+constexpr size_t kMaxServiceMemPatches = 128u;
+constexpr size_t kMaxServiceDiskRoots = 32u;
+constexpr size_t kMaxServiceSiteEdits = 64u;
+constexpr uint32_t kMaxConflictLogsPerScan = 64u;
 
 inline HANDLE invalid_handle() {
     return reinterpret_cast<HANDLE>(~uintptr_t{0});
@@ -126,6 +140,7 @@ K32_IMPORT BOOL __stdcall VirtualFree(void*, size_t, DWORD);
 K32_IMPORT void __stdcall InitializeCriticalSection(Win32CriticalSection*);
 K32_IMPORT void __stdcall EnterCriticalSection(Win32CriticalSection*);
 K32_IMPORT void __stdcall LeaveCriticalSection(Win32CriticalSection*);
+K32_IMPORT void __stdcall DeleteCriticalSection(Win32CriticalSection*);
 
 struct AssetOverlayProfile {
     uint32_t read_entry_call;
@@ -140,6 +155,12 @@ struct AssetOverlayProfile {
     uint32_t list_dir_target;
     uint32_t op_new;
     uint32_t op_delete;
+    uint32_t ui_draw_label;
+    uint32_t ui_paper_button;
+    uint32_t ui_same_line;
+    uint32_t ui_cursor;
+    uint32_t ui_set_cursor;
+    uint32_t ui_font_size;
 };
 
 constexpr AssetOverlayProfile kOverlay27184849 = {
@@ -148,6 +169,8 @@ constexpr AssetOverlayProfile kOverlay27184849 = {
     0x1340396u, 0x13407EBu, 0x133E7B0u,
     0x13422A1u, 0x1340870u,
     0x1B43C40u, 0x1B43BE0u,
+    0x12DDBA0u, 0x1308B90u, 0x17E1D00u,
+    0x17E1DD0u, 0x17E1DF0u, 0x17DC9F0u,
 };
 
 constexpr AssetOverlayProfile kOverlay27140130 = {
@@ -156,6 +179,8 @@ constexpr AssetOverlayProfile kOverlay27140130 = {
     0x12CD676u, 0x12CDACBu, 0x12CBAB0u,
     0x12CF561u, 0x12CDB50u,
     0x1ACC5C0u, 0x1ACC540u,
+    0x126B6E0u, 0x1296150u, 0x176E9C0u,
+    0x176EA90u, 0x176EAB0u, 0x17696B0u,
 };
 
 // Unique 30-byte ReadPackOrFile prologue signature for unknown-build fail-closed AOB survival mode:
@@ -175,10 +200,51 @@ using PackFindEntryFn = const void* (*)(void* pack, const GccString* norm_key);
 using PackIsDirFn = uint8_t (*)(void* pack, const GccString* norm_key);
 using PackListDirFn = GccStringVec* (*)(GccStringVec* sret_out, void* pack, const GccString* norm_key);
 
+using UiDrawLabelFn = void (*)(int, UiVec2, const char*, float, int);
+using UiPaperButtonFn = bool (*)(const char*, uint32_t, uint8_t, float, const char*);
+using UiSameLineFn = void (*)(float, float);
+using UiCursorFn = UiVec2 (*)();
+using UiSetCursorFn = void (*)(const UiVec2&);
+using UiFontSizeFn = float (*)();
+
+struct ServiceMemFile {
+    char pack_path[kMaxPackPath];
+    uint8_t* data;
+    size_t size;
+    int32_t priority;
+};
+
+struct ServiceMemPatch {
+    char pack_path[kMaxPackPath];
+    char* data;
+    size_t size;
+    int32_t priority;
+};
+
+struct ServiceDiskRoot {
+    char dir_utf8[kMaxDiskPath];
+    int32_t priority;
+    uint8_t merge_toml;
+};
+
+struct ModOverlayCandidate {
+    char id[kMaxOverlayId];
+    char overlay_dir[kMaxDiskPath];
+    uint32_t host_rank;
+    bool has_host_rank;
+};
+
 const DtHostApi* g_api = nullptr;
 const AssetOverlayProfile* g_profile = nullptr;
 GameOpNewFn g_game_new = nullptr;
 GameOpDeleteFn g_game_delete = nullptr;
+
+UiDrawLabelFn g_ui_draw_label = nullptr;
+UiPaperButtonFn g_ui_paper_button = nullptr;
+UiSameLineFn g_ui_same_line = nullptr;
+UiCursorFn g_ui_cursor = nullptr;
+UiSetCursorFn g_ui_set_cursor = nullptr;
+UiFontSizeFn g_ui_font_size = nullptr;
 
 PackReadEntryFn g_orig_read_entry = nullptr;
 PackFindEntryFn g_orig_is_file_find = nullptr;
@@ -191,61 +257,29 @@ bool g_aob_survival_mode = false;
 uint32_t g_aob_read_rva = 0;
 
 Win32CriticalSection g_lock{};
+bool g_lock_initialized = false;
 OverlayIndex g_index{};
+
+// Single-owner service registration tables preserved across rescan_overlays() and freed on detach.
+ServiceMemFile g_svc_mem_files[kMaxServiceMemFiles]{};
+size_t g_svc_mem_file_count = 0;
+ServiceMemPatch g_svc_mem_patches[kMaxServiceMemPatches]{};
+size_t g_svc_mem_patch_count = 0;
+ServiceDiskRoot g_svc_disk_roots[kMaxServiceDiskRoots]{};
+size_t g_svc_disk_root_count = 0;
+SiteEditEntry g_svc_site_edits[kMaxServiceSiteEdits]{};
+size_t g_svc_site_edit_count = 0;
+
+// Mounted mod-subroot IDs tracked so post-init can unmount any mod whose dt_mod_init() failed.
+char g_mounted_mod_ids[kMaxModCandidates][kMaxOverlayId]{};
+size_t g_mounted_mod_count = 0;
+
+uint32_t g_scan_conflict_logs = 0;
+uint32_t g_scan_conflict_suppressed = 0;
+uint32_t g_rescan_count = 0;
 
 // Non-null sentinel returned from hooked Pack::findEntry for virtual overlay files.
 uint64_t g_virtual_entry_sentinel = 0x44544F564C415931ull;
-
-__attribute__((noinline))
-void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
-    if (!cap)
-        return;
-    size_t pos = 0;
-    size_t i = 0;
-    while (src && src[i] && pos + 1 < cap) {
-        const uint8_t c = static_cast<uint8_t>(src[i]);
-        if (c < 0x80u) {
-            dst[pos++] = c;
-            ++i;
-        } else if ((c & 0xE0u) == 0xC0u && src[i + 1]) {
-            dst[pos++] = static_cast<char16_t>(((c & 0x1Fu) << 6) | (static_cast<uint8_t>(src[i + 1]) & 0x3Fu));
-            i += 2;
-        } else if ((c & 0xF0u) == 0xE0u && src[i + 1] && src[i + 2]) {
-            dst[pos++] = static_cast<char16_t>(
-                ((c & 0x0Fu) << 12) | ((static_cast<uint8_t>(src[i + 1]) & 0x3Fu) << 6)
-                | (static_cast<uint8_t>(src[i + 2]) & 0x3Fu)
-            );
-            i += 3;
-        } else {
-            ++i;
-        }
-    }
-    dst[pos] = 0;
-}
-
-__attribute__((noinline))
-void wide_to_utf8(const char16_t* src, char* dst, size_t cap) {
-    if (!cap)
-        return;
-    size_t pos = 0;
-    for (size_t i = 0; src && src[i]; ++i) {
-        const uint32_t cp = src[i];
-        if (cp < 0x80u) {
-            if (pos + 1 >= cap) break;
-            dst[pos++] = static_cast<char>(cp);
-        } else if (cp < 0x800u) {
-            if (pos + 2 >= cap) break;
-            dst[pos++] = static_cast<char>(0xC0u | (cp >> 6));
-            dst[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        } else {
-            if (pos + 3 >= cap) break;
-            dst[pos++] = static_cast<char>(0xE0u | (cp >> 12));
-            dst[pos++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-            dst[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        }
-    }
-    dst[pos] = '\0';
-}
 
 __attribute__((noinline))
 void append_str(char* dst, size_t cap, const char* src) {
@@ -268,24 +302,41 @@ void append_rel_win_path(char* dst, size_t cap, const char* rel_slash_path) {
         dst[pos] = '\0';
 }
 
-void append_u32(char* dst, size_t cap, uint32_t v) {
-    char tmp[16];
+__attribute__((noinline))
+void append_u64(char* dst, size_t cap, uint64_t v) {
+    char tmp[24];
     size_t n = 0;
     if (v == 0) {
         tmp[n++] = '0';
     } else {
         while (v && n < sizeof(tmp)) {
-            tmp[n++] = static_cast<char>('0' + (v % 10u));
-            v /= 10u;
+            tmp[n++] = static_cast<char>('0' + (v % 10ull));
+            v /= 10ull;
         }
     }
-    char rev[16];
+    char rev[24];
     for (size_t i = 0; i < n; ++i)
         rev[i] = tmp[n - 1 - i];
     rev[n] = '\0';
     append_str(dst, cap, rev);
 }
 
+void append_u32(char* dst, size_t cap, uint32_t v) {
+    append_u64(dst, cap, v);
+}
+
+__attribute__((noinline))
+void append_i32(char* dst, size_t cap, int32_t v) {
+    if (v < 0) {
+        append_str(dst, cap, "-");
+        const uint64_t mag = static_cast<uint64_t>(-(static_cast<int64_t>(v)));
+        append_u64(dst, cap, mag);
+    } else {
+        append_u64(dst, cap, static_cast<uint64_t>(v));
+    }
+}
+
+__attribute__((noinline))
 void append_hex32(char* dst, size_t cap, uint32_t v) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     char buf[11];
@@ -302,6 +353,57 @@ void append_hex32(char* dst, size_t cap, uint32_t v) {
     }
     buf[pos] = '\0';
     append_str(dst, cap, buf);
+}
+
+void log_msg(uint32_t level, const char* msg) {
+    if (g_api && g_api->log && msg)
+        g_api->log(level, "asset-overlay", msg);
+}
+
+__attribute__((noinline))
+void log_file_override_conflict(
+    const char* pack_path,
+    const char* new_source,
+    int32_t new_prio,
+    const char* prev_source,
+    int32_t prev_prio,
+    bool replaced
+) {
+    if (!g_api || !g_api->log)
+        return;
+    if (g_scan_conflict_logs >= kMaxConflictLogsPerScan) {
+        ++g_scan_conflict_suppressed;
+        return;
+    }
+    ++g_scan_conflict_logs;
+    static char msg[512];
+    if (replaced) {
+        str_copy(msg, sizeof(msg), "Overlay override: '");
+        append_str(msg, sizeof(msg), pack_path);
+        append_str(msg, sizeof(msg), "' -> ");
+        append_str(msg, sizeof(msg), new_source);
+        append_str(msg, sizeof(msg), " (prio ");
+        append_i32(msg, sizeof(msg), new_prio);
+        append_str(msg, sizeof(msg), ") replaces ");
+        append_str(msg, sizeof(msg), prev_source);
+        append_str(msg, sizeof(msg), " (prio ");
+        append_i32(msg, sizeof(msg), prev_prio);
+        append_str(msg, sizeof(msg), ")");
+        log_msg(new_prio == prev_prio ? DT_LOG_WARN : DT_LOG_INFO, msg);
+    } else {
+        str_copy(msg, sizeof(msg), "Overlay override kept: '");
+        append_str(msg, sizeof(msg), pack_path);
+        append_str(msg, sizeof(msg), "' keeps ");
+        append_str(msg, sizeof(msg), prev_source);
+        append_str(msg, sizeof(msg), " (prio ");
+        append_i32(msg, sizeof(msg), prev_prio);
+        append_str(msg, sizeof(msg), ") over ");
+        append_str(msg, sizeof(msg), new_source);
+        append_str(msg, sizeof(msg), " (prio ");
+        append_i32(msg, sizeof(msg), new_prio);
+        append_str(msg, sizeof(msg), ")");
+        log_msg(DT_LOG_INFO, msg);
+    }
 }
 
 __attribute__((noinline))
@@ -356,7 +458,73 @@ bool file_exists_u8(const char* path_u8) {
     return attrs != kInvalidFileAttr && (attrs & kFileAttrDir) == 0;
 }
 
-/* Iterative directory walker (bounded depth <= 8, static queue in .bss to stay <3.5 KiB stack). */
+const char* skip_reason_label(uint8_t reason) {
+    switch (reason) {
+    case DT_MOD_SKIP_DISABLED: return "disabled";
+    case DT_MOD_SKIP_UNSUPPORTED_BUILD: return "unsupported build";
+    case DT_MOD_SKIP_CONFLICT: return "conflict";
+    case DT_MOD_SKIP_MISSING_REQUIREMENT: return "missing requirement";
+    case DT_MOD_SKIP_CYCLE: return "dependency cycle";
+    case DT_MOD_SKIP_INIT_FAILED: return "init failed";
+    case DT_MOD_SKIP_MISSING_PROVIDER: return "missing provider";
+    default: return "skipped";
+    }
+}
+
+/* Check host mod status / enabled choice for `<id>`.
+ * Returns false if the mod is disabled, conflicted, unsupported, missing deps, or failed.
+ * Outputs its canonical host index in `out_host_rank` (0 = highest host priority). */
+bool check_mod_overlay_allowed(
+    const char* mod_id,
+    bool& out_has_rank,
+    uint32_t& out_host_rank,
+    const char*& out_skip_reason
+) {
+    out_has_rank = false;
+    out_host_rank = 0;
+    out_skip_reason = nullptr;
+    if (!g_api || !mod_id || !mod_id[0])
+        return true;
+
+    if (DT_HOST_HAS_FIELD(g_api, read_mod_status) && g_api->read_mod_status) {
+        DtModStatus st{};
+        for (size_t i = 0; g_api->read_mod_status(i, &st); ++i) {
+            if (st.id && str_eq_ci(st.id, mod_id)) {
+                if (st.enabled == 0u) {
+                    out_skip_reason = "disabled";
+                    return false;
+                }
+                if (st.skip_reason != DT_MOD_SKIP_NONE) {
+                    out_skip_reason = skip_reason_label(st.skip_reason);
+                    return false;
+                }
+                out_has_rank = true;
+                out_host_rank = static_cast<uint32_t>(i);
+                return true;
+            }
+        }
+        return true; // Pure overlay folder without a native plugin manifest.
+    }
+
+    if (DT_HOST_HAS_FIELD(g_api, read_mod_choice) && g_api->read_mod_choice) {
+        DtModChoice ch{};
+        for (size_t i = 0; g_api->read_mod_choice(i, &ch); ++i) {
+            if (ch.id && str_eq_ci(ch.id, mod_id)) {
+                if (ch.enabled == 0u) {
+                    out_skip_reason = "disabled";
+                    return false;
+                }
+                out_has_rank = true;
+                out_host_rank = static_cast<uint32_t>(i);
+                return true;
+            }
+        }
+    }
+    return true;
+}
+
+/* Iterative directory walker with true circular BFS queue (capacity 256 active subdirs,
+ * max depth 8; static .bss buffers keep Win64 stack frames well below 3584 bytes). */
 struct WalkItem {
     char disk_dir[kMaxDiskPath];
     char pack_prefix[kMaxPackPath];
@@ -370,27 +538,35 @@ void scan_disk_root_locked(const char* root_disk_u8, int32_t priority, bool merg
 
     static WalkItem queue[kWalkQueueCap];
     static Win32FindDataW fd{};
+    static char cur_disk[kMaxDiskPath];
+    static char cur_prefix[kMaxPackPath];
     static char pat_u8[kMaxDiskPath];
     static char16_t pat_w[kMaxDiskPath];
     static char child_disk[kMaxDiskPath];
     static char child_pack[kMaxPackPath];
     static char target_toml[kMaxPackPath];
+    static char prev_disk[kMaxDiskPath];
     static char entry_name[260];
 
     size_t q_head = 0;
     size_t q_tail = 0;
+    size_t q_count = 0;
+    bool queue_warned = false;
+    bool depth_warned = false;
+
     str_copy(queue[0].disk_dir, sizeof(queue[0].disk_dir), root_disk_u8);
     queue[0].pack_prefix[0] = '\0';
     queue[0].depth = 0;
     q_tail = 1;
+    q_count = 1;
 
-    while (q_head < q_tail) {
-        const WalkItem& cur_ref = queue[q_head++];
-        static char cur_disk[kMaxDiskPath];
-        static char cur_prefix[kMaxPackPath];
+    while (q_count > 0) {
+        const WalkItem& cur_ref = queue[q_head];
         const uint8_t cur_depth = cur_ref.depth;
         str_copy(cur_disk, sizeof(cur_disk), cur_ref.disk_dir);
         str_copy(cur_prefix, sizeof(cur_prefix), cur_ref.pack_prefix);
+        q_head = (q_head + 1u) % kWalkQueueCap;
+        --q_count;
 
         str_copy(pat_u8, sizeof(pat_u8), cur_disk);
         append_str(pat_u8, sizeof(pat_u8), "\\*");
@@ -417,11 +593,24 @@ void scan_disk_root_locked(const char* root_disk_u8, int32_t priority, bool merg
             }
 
             if ((fd.attributes & kFileAttrDir) != 0) {
-                if (cur_depth < 8 && q_tail < kWalkQueueCap) {
+                if (cur_depth >= 8u) {
+                    if (!depth_warned) {
+                        depth_warned = true;
+                        ++g_index.cap_warnings;
+                        log_msg(DT_LOG_WARN, "Overlay directory walk reached max depth (8); deeper subdirectories skipped");
+                    }
+                } else if (q_count >= kWalkQueueCap) {
+                    if (!queue_warned) {
+                        queue_warned = true;
+                        ++g_index.cap_warnings;
+                        log_msg(DT_LOG_WARN, "Overlay directory walk BFS queue full (256); some subdirectories skipped");
+                    }
+                } else {
                     str_copy(queue[q_tail].disk_dir, sizeof(queue[q_tail].disk_dir), child_disk);
                     str_copy(queue[q_tail].pack_prefix, sizeof(queue[q_tail].pack_prefix), child_pack);
-                    queue[q_tail].depth = static_cast<uint8_t>(cur_depth + 1);
-                    ++q_tail;
+                    queue[q_tail].depth = static_cast<uint8_t>(cur_depth + 1u);
+                    q_tail = (q_tail + 1u) % kWalkQueueCap;
+                    ++q_count;
                 }
             } else {
                 const size_t plen = str_len(child_pack);
@@ -434,7 +623,15 @@ void scan_disk_root_locked(const char* root_disk_u8, int32_t priority, bool merg
                     // if stock data.pack does not contain this path.
                     g_index.register_disk_toml_patch(child_pack, child_disk, priority, true);
                 } else {
-                    g_index.register_disk_file(child_pack, child_disk, priority);
+                    const FileRegisterResult res = g_index.register_disk_file_ex(
+                        child_pack, child_disk, priority, prev_disk, sizeof(prev_disk)
+                    );
+                    if (res.replaced_existing || res.kept_existing) {
+                        log_file_override_conflict(
+                            child_pack, child_disk, priority,
+                            prev_disk, res.prev_priority, res.replaced_existing
+                        );
+                    }
                 }
             }
         } while (FindNextFileW(h, &fd));
@@ -482,12 +679,18 @@ void load_site_edits_locked() {
 }
 
 __attribute__((noinline))
-void scan_mod_subroot_overlays_locked(const char* subroot_name, bool skip_if_in_dt_mods) {
+void collect_mod_subroot_candidates_locked(
+    const char* subroot_name,
+    bool skip_if_duplicate,
+    ModOverlayCandidate* out_list,
+    size_t& io_count
+) {
     static char pat_u8[kMaxDiskPath];
     static char16_t pat_w[kMaxDiskPath];
     static char mod_overlay_dir[kMaxDiskPath];
     static char dt_mods_check[kMaxDiskPath];
     static char entry_name[260];
+    static char skip_msg[256];
     static Win32FindDataW fd{};
 
     str_copy(pat_u8, sizeof(pat_u8), g_api->game_dir);
@@ -506,11 +709,21 @@ void scan_mod_subroot_overlays_locked(const char* subroot_name, bool skip_if_in_
         if (str_eq(entry_name, ".") || str_eq(entry_name, ".."))
             continue;
 
-        if (skip_if_in_dt_mods) {
+        if (skip_if_duplicate) {
+            // Skip any <id> already present under dt_mods/<id>/ (even if dt_mods/<id>/ has no overlay/).
             str_copy(dt_mods_check, sizeof(dt_mods_check), g_api->game_dir);
             append_str(dt_mods_check, sizeof(dt_mods_check), "\\dt_mods\\");
             append_str(dt_mods_check, sizeof(dt_mods_check), entry_name);
             if (dir_exists_u8(dt_mods_check))
+                continue;
+            bool dup = false;
+            for (size_t k = 0; k < io_count; ++k) {
+                if (str_eq_ci(out_list[k].id, entry_name)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
                 continue;
         }
 
@@ -520,10 +733,101 @@ void scan_mod_subroot_overlays_locked(const char* subroot_name, bool skip_if_in_
         append_str(mod_overlay_dir, sizeof(mod_overlay_dir), "\\");
         append_str(mod_overlay_dir, sizeof(mod_overlay_dir), entry_name);
         append_str(mod_overlay_dir, sizeof(mod_overlay_dir), "\\overlay");
-        if (dir_exists_u8(mod_overlay_dir))
-            scan_disk_root_locked(mod_overlay_dir, 50, false);
+        if (!dir_exists_u8(mod_overlay_dir))
+            continue;
+
+        bool has_rank = false;
+        uint32_t host_rank = 0;
+        const char* skip_reason = nullptr;
+        if (!check_mod_overlay_allowed(entry_name, has_rank, host_rank, skip_reason)) {
+            str_copy(skip_msg, sizeof(skip_msg), "Skipping mod overlay '");
+            append_str(skip_msg, sizeof(skip_msg), entry_name);
+            append_str(skip_msg, sizeof(skip_msg), "' (");
+            append_str(skip_msg, sizeof(skip_msg), skip_reason ? skip_reason : "inactive");
+            append_str(skip_msg, sizeof(skip_msg), ")");
+            log_msg(DT_LOG_INFO, skip_msg);
+            continue;
+        }
+
+        if (io_count >= kMaxModCandidates) {
+            ++g_index.cap_warnings;
+            log_msg(DT_LOG_WARN, "Mod overlay discovery reached candidate cap (64); skipping extra mod overlays");
+            continue;
+        }
+        ModOverlayCandidate& cand = out_list[io_count++];
+        str_copy(cand.id, sizeof(cand.id), entry_name);
+        str_copy(cand.overlay_dir, sizeof(cand.overlay_dir), mod_overlay_dir);
+        cand.host_rank = host_rank;
+        cand.has_host_rank = has_rank;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+}
+
+bool candidate_mounts_before(const ModOverlayCandidate& a, const ModOverlayCandidate& b) {
+    // Mount lower-precedence overlays first so higher-precedence overlays mount later and win:
+    //   1. Unranked pure-overlay folders first (sorted ascending by lowercase id)
+    //   2. Ranked host mods next, sorted by DESCENDING host_rank (host index 0 is highest priority
+    //      in host_core's (-priority, id) canonical list, so index 0 mounts LAST and wins!)
+    if (a.has_host_rank != b.has_host_rank)
+        return !a.has_host_rank;
+    if (a.has_host_rank && a.host_rank != b.host_rank)
+        return a.host_rank > b.host_rank;
+    return str_cmp_ci(a.id, b.id) < 0;
+}
+
+__attribute__((noinline))
+void scan_mod_subroot_overlays_locked() {
+    static ModOverlayCandidate candidates[kMaxModCandidates];
+    static ModOverlayCandidate tmp_cand;
+    size_t count = 0;
+
+    collect_mod_subroot_candidates_locked("dt_mods", false, candidates, count);
+    collect_mod_subroot_candidates_locked("mods", true, candidates, count);
+
+    // Deterministic insertion sort by ascending mount precedence (independent of FS order).
+    for (size_t i = 1; i < count; ++i) {
+        tmp_cand = candidates[i];
+        size_t j = i;
+        while (j > 0 && candidate_mounts_before(tmp_cand, candidates[j - 1])) {
+            candidates[j] = candidates[j - 1];
+            --j;
+        }
+        candidates[j] = tmp_cand;
+    }
+
+    g_mounted_mod_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        scan_disk_root_locked(candidates[i].overlay_dir, 50, false);
+        if (g_mounted_mod_count < kMaxModCandidates)
+            str_copy(g_mounted_mod_ids[g_mounted_mod_count++], kMaxOverlayId, candidates[i].id);
+    }
+}
+
+__attribute__((noinline))
+void log_scan_cap_warnings_locked() {
+    static char msg[256];
+    if (g_scan_conflict_suppressed > 0) {
+        str_copy(msg, sizeof(msg), "Suppressed ");
+        append_u32(msg, sizeof(msg), g_scan_conflict_suppressed);
+        append_str(msg, sizeof(msg), " additional overlay override conflict log lines");
+        log_msg(DT_LOG_INFO, msg);
+    }
+    if (g_index.files_dropped > 0 || g_index.patches_dropped > 0
+        || g_index.dirs_dropped > 0 || g_index.dir_children_dropped > 0
+        || g_index.site_edits_dropped > 0) {
+        str_copy(msg, sizeof(msg), "Overlay index capacity reached (dropped files=");
+        append_u32(msg, sizeof(msg), g_index.files_dropped);
+        append_str(msg, sizeof(msg), " patches=");
+        append_u32(msg, sizeof(msg), g_index.patches_dropped);
+        append_str(msg, sizeof(msg), " dirs=");
+        append_u32(msg, sizeof(msg), g_index.dirs_dropped);
+        append_str(msg, sizeof(msg), " dir_children=");
+        append_u32(msg, sizeof(msg), g_index.dir_children_dropped);
+        append_str(msg, sizeof(msg), " site_edits=");
+        append_u32(msg, sizeof(msg), g_index.site_edits_dropped);
+        append_str(msg, sizeof(msg), ")");
+        log_msg(DT_LOG_WARN, msg);
+    }
 }
 
 __attribute__((noinline))
@@ -531,25 +835,94 @@ void auto_discover_disk_overlays_locked() {
     if (!g_api || !g_api->game_dir)
         return;
 
+    g_scan_conflict_logs = 0;
+    g_scan_conflict_suppressed = 0;
+
     // 1. Ordered overlay roots from <game_dir>/dt_overlays/order.toml (with optional merge_toml=true).
     load_ordered_roots_locked();
 
-    // 2. Discover <game_dir>/dt_mods/<id>/overlay/ folders (default priority 50).
-    scan_mod_subroot_overlays_locked("dt_mods", false);
+    // 2. Discover enabled, active <game_dir>/{dt_mods,mods}/<id>/overlay/ folders in deterministic
+    //    host-priority order (dt_mods/ wins on duplicate <id>, disabled/conflicted/skipped mods excluded).
+    scan_mod_subroot_overlays_locked();
 
-    // 3. Discover <game_dir>/mods/<id>/overlay/ folders (default priority 50), skipping any <id>
-    //    that already exists under <game_dir>/dt_mods/<id>/.
-    scan_mod_subroot_overlays_locked("mods", true);
-
-    // 4. Discover user override folder <game_dir>/overlay/ (highest default priority 100).
+    // 3. Discover user override folder <game_dir>/overlay/ (highest default priority 100).
     static char user_overlay_dir[kMaxDiskPath];
     str_copy(user_overlay_dir, sizeof(user_overlay_dir), g_api->game_dir);
     append_str(user_overlay_dir, sizeof(user_overlay_dir), "\\overlay");
     if (dir_exists_u8(user_overlay_dir))
         scan_disk_root_locked(user_overlay_dir, 100, false);
 
-    // 5. Parse optional <game_dir>/dt_overlays/site_edits.toml in-memory text edits.
+    // 4. Parse optional <game_dir>/dt_overlays/site_edits.toml in-memory text edits.
     load_site_edits_locked();
+
+    log_scan_cap_warnings_locked();
+}
+
+__attribute__((noinline))
+void replay_service_registrations_locked() {
+    static char prev_disk[kMaxDiskPath];
+    for (size_t i = 0; i < g_svc_disk_root_count; ++i) {
+        const auto& r = g_svc_disk_roots[i];
+        if (dir_exists_u8(r.dir_utf8))
+            scan_disk_root_locked(r.dir_utf8, r.priority, r.merge_toml != 0u);
+    }
+    for (size_t i = 0; i < g_svc_mem_file_count; ++i) {
+        const auto& mf = g_svc_mem_files[i];
+        const FileRegisterResult res = g_index.register_memory_file_ex(
+            mf.pack_path, mf.data, mf.size, mf.priority, prev_disk, sizeof(prev_disk)
+        );
+        if (res.replaced_existing || res.kept_existing) {
+            log_file_override_conflict(
+                mf.pack_path, "[memory]", mf.priority,
+                prev_disk, res.prev_priority, res.replaced_existing
+            );
+        }
+    }
+    for (size_t i = 0; i < g_svc_mem_patch_count; ++i) {
+        const auto& mp = g_svc_mem_patches[i];
+        g_index.register_memory_toml_patch(mp.pack_path, mp.data, mp.size, mp.priority, false);
+    }
+    for (size_t i = 0; i < g_svc_site_edit_count; ++i) {
+        const auto& se = g_svc_site_edits[i];
+        g_index.register_site_edit(
+            se.pack_path,
+            se.find, se.find_len,
+            se.replace, se.replace_len, se.has_replace != 0u,
+            se.append, se.append_len
+        );
+    }
+}
+
+__attribute__((noinline))
+void rescan_overlays_locked() {
+    g_index.reset_index_keep_telemetry();
+    auto_discover_disk_overlays_locked();
+    replay_service_registrations_locked();
+    ++g_rescan_count;
+}
+
+void on_post_init(void*) {
+    if (!g_api || !DT_HOST_HAS_FIELD(g_api, read_mod_status) || !g_api->read_mod_status)
+        return;
+
+    // If any mod whose overlay/ folder was mounted during dt_mod_init() later failed init
+    // (e.g. DT_MOD_SKIP_INIT_FAILED or cascade-skipped), rescan cleanly to unmount it.
+    bool need_rescan = false;
+    EnterCriticalSection(&g_lock);
+    for (size_t i = 0; i < g_mounted_mod_count; ++i) {
+        bool has_rank = false;
+        uint32_t rank = 0;
+        const char* skip_reason = nullptr;
+        if (!check_mod_overlay_allowed(g_mounted_mod_ids[i], has_rank, rank, skip_reason)) {
+            need_rescan = true;
+            break;
+        }
+    }
+    if (need_rescan) {
+        log_msg(DT_LOG_INFO, "Post-init detected inactive/failed mod overlay; rescanning overlays");
+        rescan_overlays_locked();
+    }
+    LeaveCriticalSection(&g_lock);
 }
 
 // ============================================================================
@@ -559,8 +932,26 @@ void auto_discover_disk_overlays_locked() {
 struct ReadScratch {
     FileOverrideEntry file_copy;
     TomlPatchEntry patch_copies[kMaxPatchesPerFile];
+    uint8_t* mem_patch_copies[kMaxPatchesPerFile];
     TomlMergeScratch merge_scratch;
+    char key_copy[kMaxPackPath];
 };
+
+struct TomlWarnCtx {
+    const char* pack_path;
+};
+
+void toml_merge_warn_cb(const char* detail, void* ctx_ptr) {
+    const auto* ctx = static_cast<const TomlWarnCtx*>(ctx_ptr);
+    char msg[320];
+    str_copy(msg, sizeof(msg), detail ? detail : "TOML merge warning");
+    if (ctx && ctx->pack_path && ctx->pack_path[0]) {
+        append_str(msg, sizeof(msg), " (file=");
+        append_str(msg, sizeof(msg), ctx->pack_path);
+        append_str(msg, sizeof(msg), ")");
+    }
+    log_msg(DT_LOG_WARN, msg);
+}
 
 uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* out) {
     if (!norm_key || !norm_key->ptr || !out)
@@ -581,25 +972,59 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
         LeaveCriticalSection(&g_lock);
         return g_orig_read_entry(pack, norm_key, out);
     }
+    str_copy_n(scratch->key_copy, sizeof(scratch->key_copy), norm_key->ptr, norm_key->size);
 
     const bool has_file = (slot->file_index != kEmptySlot);
     const bool has_patches = (slot->patch_count > 0);
     const bool has_site_edits = (slot->site_edit_count > 0);
-    if (has_file)
+    uint8_t* mem_file_copy = nullptr;
+    size_t mem_file_size = 0;
+    if (has_file) {
         scratch->file_copy = g_index.files[slot->file_index];
+        // Snapshot MemoryBuffer bytes while holding g_lock so concurrent rescan/eviction is 100% safe.
+        if (scratch->file_copy.kind == SourceKind::MemoryBuffer) {
+            mem_file_size = scratch->file_copy.mem_size;
+            if (mem_file_size > 0 && scratch->file_copy.mem_data) {
+                mem_file_copy = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, mem_file_size, kMemCommit | kMemReserve, kPageReadWrite)
+                );
+                if (mem_file_copy)
+                    memcpy(mem_file_copy, scratch->file_copy.mem_data, mem_file_size);
+            }
+        }
+    }
 
     uint32_t patch_indices[kMaxPatchesPerFile]{};
     size_t p_count = 0;
-    if (has_patches)
-        p_count = g_index.collect_patches_ordered(norm_key->ptr, norm_key->size, patch_indices, kMaxPatchesPerFile);
-    for (size_t i = 0; i < p_count; ++i)
+    bool patches_truncated = false;
+    if (has_patches) {
+        p_count = g_index.collect_patches_ordered(
+            norm_key->ptr, norm_key->size, patch_indices, kMaxPatchesPerFile, &patches_truncated
+        );
+    }
+    for (size_t i = 0; i < p_count; ++i) {
         scratch->patch_copies[i] = g_index.patches[patch_indices[i]];
+        scratch->mem_patch_copies[i] = nullptr;
+        const auto& pe = scratch->patch_copies[i];
+        if (pe.kind == SourceKind::MemoryBuffer && pe.mem_data && pe.mem_size > 0) {
+            auto* copy = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, pe.mem_size, kMemCommit | kMemReserve, kPageReadWrite)
+            );
+            if (copy) {
+                memcpy(copy, pe.mem_data, pe.mem_size);
+                scratch->mem_patch_copies[i] = copy;
+            }
+        }
+    }
 
     SiteEditEntry* se_copies = nullptr;
     size_t se_count = 0;
+    bool site_edits_truncated = false;
     if (has_site_edits) {
         uint32_t se_indices[kMaxSiteEditsPerFile]{};
-        se_count = g_index.collect_site_edits_ordered(norm_key->ptr, norm_key->size, se_indices, kMaxSiteEditsPerFile);
+        se_count = g_index.collect_site_edits_ordered(
+            norm_key->ptr, norm_key->size, se_indices, kMaxSiteEditsPerFile, &site_edits_truncated
+        );
         if (se_count > 0) {
             se_copies = static_cast<SiteEditEntry*>(
                 VirtualAlloc(nullptr, se_count * sizeof(SiteEditEntry), kMemCommit | kMemReserve, kPageReadWrite)
@@ -613,8 +1038,25 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
         }
     }
 
+    if (patches_truncated || site_edits_truncated)
+        ++g_index.cap_warnings;
     ++g_index.read_hits;
     LeaveCriticalSection(&g_lock);
+
+    if (patches_truncated) {
+        char wmsg[256];
+        str_copy(wmsg, sizeof(wmsg), "TOML patch list truncated at 64 patches for '");
+        append_str(wmsg, sizeof(wmsg), scratch->key_copy);
+        append_str(wmsg, sizeof(wmsg), "'");
+        log_msg(DT_LOG_WARN, wmsg);
+    }
+    if (site_edits_truncated) {
+        char wmsg[256];
+        str_copy(wmsg, sizeof(wmsg), "Site edit list truncated at 64 edits for '");
+        append_str(wmsg, sizeof(wmsg), scratch->key_copy);
+        append_str(wmsg, sizeof(wmsg), "'");
+        log_msg(DT_LOG_WARN, wmsg);
+    }
 
     // Step A: Populate base bytes from direct file override, stock data.pack, or (if absent
     // from stock data.pack) the lowest-priority merge_toml=true fallback .toml file.
@@ -622,7 +1064,9 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
     size_t consumed_base_patch = kPatternNotFound;
     if (has_file) {
         if (scratch->file_copy.kind == SourceKind::MemoryBuffer) {
-            ok = gcc_string_assign(out, scratch->file_copy.mem_data, scratch->file_copy.mem_size, g_game_new, g_game_delete) ? 1u : 0u;
+            if (mem_file_size == 0 || mem_file_copy != nullptr) {
+                ok = gcc_string_assign(out, mem_file_copy, mem_file_size, g_game_new, g_game_delete) ? 1u : 0u;
+            }
         } else if (scratch->file_copy.kind == SourceKind::DiskFile) {
             size_t fsz = 0;
             uint8_t* bytes = read_disk_file_alloc(scratch->file_copy.disk_path, kMaxAssetFileBytes, fsz);
@@ -641,7 +1085,8 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
                 if (!pe.allow_as_base)
                     continue;
                 if (pe.kind == SourceKind::MemoryBuffer) {
-                    if (gcc_string_assign(out, pe.mem_data, pe.mem_size, g_game_new, g_game_delete)) {
+                    if (scratch->mem_patch_copies[i]
+                        && gcc_string_assign(out, scratch->mem_patch_copies[i], pe.mem_size, g_game_new, g_game_delete)) {
                         ok = 1u;
                         consumed_base_patch = i;
                         break;
@@ -663,7 +1108,14 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
         }
     }
 
+    if (mem_file_copy)
+        VirtualFree(mem_file_copy, 0, kMemRelease);
+
     if (!ok) {
+        for (size_t i = 0; i < p_count; ++i) {
+            if (scratch->mem_patch_copies[i])
+                VirtualFree(scratch->mem_patch_copies[i], 0, kMemRelease);
+        }
         if (se_copies)
             VirtualFree(se_copies, 0, kMemRelease);
         VirtualFree(scratch, 0, kMemRelease);
@@ -671,6 +1123,7 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
     }
 
     // Step B: Apply composable key-level TOML patches in ascending (priority, sequence) order.
+    TomlWarnCtx warn_ctx{scratch->key_copy};
     for (size_t i = 0; i < p_count; ++i) {
         if (consumed_base_patch != kPatternNotFound && i <= consumed_base_patch)
             continue;
@@ -680,7 +1133,7 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
         uint8_t* disk_patch_buf = nullptr;
 
         if (pe.kind == SourceKind::MemoryBuffer) {
-            patch_text = pe.mem_data;
+            patch_text = reinterpret_cast<const char*>(scratch->mem_patch_copies[i]);
             patch_len = pe.mem_size;
         } else if (pe.kind == SourceKind::DiskFile) {
             disk_patch_buf = read_disk_file_alloc(pe.disk_path, kMaxTomlMergeBytes, patch_len);
@@ -698,10 +1151,18 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
             if (merged) {
                 size_t merged_len = 0;
                 if (merge_toml_text(out->ptr, out->size, patch_text, patch_len,
-                                    merged, merged_cap, merged_len, &scratch->merge_scratch)) {
+                                    merged, merged_cap, merged_len, &scratch->merge_scratch,
+                                    &toml_merge_warn_cb, &warn_ctx)) {
                     gcc_string_assign(out, merged, merged_len, g_game_new, g_game_delete);
                     EnterCriticalSection(&g_lock);
                     ++g_index.toml_merges;
+                    LeaveCriticalSection(&g_lock);
+                } else if (scratch->merge_scratch.ops_truncated
+                           || scratch->merge_scratch.appends_truncated
+                           || scratch->merge_scratch.norm_pool_overflow
+                           || scratch->merge_scratch.buffer_overflow) {
+                    EnterCriticalSection(&g_lock);
+                    ++g_index.cap_warnings;
                     LeaveCriticalSection(&g_lock);
                 }
                 VirtualFree(merged, 0, kMemRelease);
@@ -709,6 +1170,11 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
         }
         if (disk_patch_buf)
             VirtualFree(disk_patch_buf, 0, kMemRelease);
+    }
+
+    for (size_t i = 0; i < p_count; ++i) {
+        if (scratch->mem_patch_copies[i])
+            VirtualFree(scratch->mem_patch_copies[i], 0, kMemRelease);
     }
 
     // Step C: Apply matching in-memory [[site_edit]] records in declared order.
@@ -881,6 +1347,11 @@ uint32_t install_aob_read_hook(const DtHostApi* host, uint32_t fn_rva) {
 uint8_t svc_register_file_override(const char* pack_path, const uint8_t* data, size_t size, int32_t priority) {
     if (!pack_path || (!data && size > 0) || size > kMaxAssetFileBytes)
         return 0u;
+    char norm[kMaxPackPath];
+    size_t nlen = 0;
+    if (!normalize_pack_path(pack_path, str_len(pack_path), norm, sizeof(norm), &nlen))
+        return 0u;
+
     uint8_t* copy = nullptr;
     if (size > 0) {
         copy = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, kMemCommit | kMemReserve, kPageReadWrite));
@@ -888,33 +1359,115 @@ uint8_t svc_register_file_override(const char* pack_path, const uint8_t* data, s
             return 0u;
         memcpy(copy, data, size);
     }
+
+    uint8_t* old_to_free = nullptr;
+    bool ok = false;
+    static char prev_disk[kMaxDiskPath];
+
     EnterCriticalSection(&g_lock);
-    const bool ok = g_index.register_memory_file(pack_path, copy, size, priority);
+    // Check if service table already tracks this normalized path or has room for a new entry.
+    size_t svc_slot = kMaxServiceMemFiles;
+    for (size_t i = 0; i < g_svc_mem_file_count; ++i) {
+        if (str_eq(g_svc_mem_files[i].pack_path, norm)) {
+            svc_slot = i;
+            break;
+        }
+    }
+    const bool have_svc_room = (svc_slot < kMaxServiceMemFiles) || (g_svc_mem_file_count < kMaxServiceMemFiles);
+    if (have_svc_room) {
+        const FileRegisterResult res = g_index.register_memory_file_ex(
+            norm, copy, size, priority, prev_disk, sizeof(prev_disk)
+        );
+        ok = res.ok;
+        if (res.replaced_existing || res.kept_existing) {
+            log_file_override_conflict(
+                norm, "[memory]", priority,
+                prev_disk, res.prev_priority, res.replaced_existing
+            );
+        }
+        if (res.stored) {
+            if (svc_slot < kMaxServiceMemFiles) {
+                old_to_free = g_svc_mem_files[svc_slot].data;
+                g_svc_mem_files[svc_slot].data = copy;
+                g_svc_mem_files[svc_slot].size = size;
+                g_svc_mem_files[svc_slot].priority = priority;
+            } else {
+                auto& mf = g_svc_mem_files[g_svc_mem_file_count++];
+                str_copy(mf.pack_path, sizeof(mf.pack_path), norm);
+                mf.data = copy;
+                mf.size = size;
+                mf.priority = priority;
+            }
+            copy = nullptr; // Ownership transferred to g_svc_mem_files.
+        }
+    } else {
+        ++g_index.cap_warnings;
+        log_msg(DT_LOG_WARN, "Service memory file override cap (256) reached");
+    }
     LeaveCriticalSection(&g_lock);
-    if (!ok && copy)
+
+    if (copy)
         VirtualFree(copy, 0, kMemRelease);
+    if (old_to_free)
+        VirtualFree(old_to_free, 0, kMemRelease);
     return ok ? 1u : 0u;
 }
 
 uint8_t svc_register_toml_patch(const char* pack_path, const char* patch_toml, size_t length, int32_t priority) {
     if (!pack_path || !patch_toml || length == 0 || length > kMaxTomlMergeBytes)
         return 0u;
+    char norm[kMaxPackPath];
+    size_t nlen = 0;
+    if (!normalize_pack_path(pack_path, str_len(pack_path), norm, sizeof(norm), &nlen))
+        return 0u;
+
     auto* copy = static_cast<char*>(VirtualAlloc(nullptr, length, kMemCommit | kMemReserve, kPageReadWrite));
     if (!copy)
         return 0u;
     memcpy(copy, patch_toml, length);
+
+    bool ok = false;
     EnterCriticalSection(&g_lock);
-    const bool ok = g_index.register_memory_toml_patch(pack_path, copy, length, priority, false);
+    if (g_svc_mem_patch_count < kMaxServiceMemPatches) {
+        ok = g_index.register_memory_toml_patch(norm, copy, length, priority, false);
+        if (ok) {
+            auto& mp = g_svc_mem_patches[g_svc_mem_patch_count++];
+            str_copy(mp.pack_path, sizeof(mp.pack_path), norm);
+            mp.data = copy;
+            mp.size = length;
+            mp.priority = priority;
+            copy = nullptr; // Ownership transferred to g_svc_mem_patches.
+        }
+    } else {
+        ++g_index.cap_warnings;
+        log_msg(DT_LOG_WARN, "Service memory TOML patch cap (128) reached");
+    }
     LeaveCriticalSection(&g_lock);
-    if (!ok)
+
+    if (copy)
         VirtualFree(copy, 0, kMemRelease);
     return ok ? 1u : 0u;
 }
 
 uint8_t svc_register_disk_root_ex(const char* dir_utf8, int32_t priority, uint8_t merge_toml) {
-    if (!dir_utf8 || !dir_utf8[0] || !dir_exists_u8(dir_utf8))
+    if (!dir_utf8 || !dir_utf8[0] || str_len(dir_utf8) >= kMaxDiskPath || !dir_exists_u8(dir_utf8))
         return 0u;
     EnterCriticalSection(&g_lock);
+    bool exists = false;
+    for (size_t i = 0; i < g_svc_disk_root_count; ++i) {
+        if (str_eq_ci(g_svc_disk_roots[i].dir_utf8, dir_utf8)) {
+            g_svc_disk_roots[i].priority = priority;
+            g_svc_disk_roots[i].merge_toml = merge_toml ? 1u : 0u;
+            exists = true;
+            break;
+        }
+    }
+    if (!exists && g_svc_disk_root_count < kMaxServiceDiskRoots) {
+        auto& r = g_svc_disk_roots[g_svc_disk_root_count++];
+        str_copy(r.dir_utf8, sizeof(r.dir_utf8), dir_utf8);
+        r.priority = priority;
+        r.merge_toml = merge_toml ? 1u : 0u;
+    }
     scan_disk_root_locked(dir_utf8, priority, merge_toml != 0u);
     LeaveCriticalSection(&g_lock);
     return 1u;
@@ -940,6 +1493,9 @@ uint8_t svc_register_site_edit(
     const bool ok = g_index.register_site_edit(
         pack_path, find_text, flen, replace_text, rlen, has_replace, append_text, alen
     );
+    if (ok && g_svc_site_edit_count < kMaxServiceSiteEdits && g_index.site_edit_count > 0) {
+        g_svc_site_edits[g_svc_site_edit_count++] = g_index.site_edits[g_index.site_edit_count - 1u];
+    }
     LeaveCriticalSection(&g_lock);
     return ok ? 1u : 0u;
 }
@@ -971,6 +1527,35 @@ void svc_get_stats(DtAssetOverlayStats* out_stats) {
     LeaveCriticalSection(&g_lock);
 }
 
+uint8_t svc_rescan_overlays(void) {
+    if (!g_api || !g_lock_initialized)
+        return 0u;
+    uint32_t files = 0, patches = 0, site_edits = 0, dirs = 0, roots = 0;
+    EnterCriticalSection(&g_lock);
+    rescan_overlays_locked();
+    files = g_index.file_count;
+    patches = g_index.patch_count;
+    site_edits = g_index.site_edit_count;
+    dirs = g_index.dir_count;
+    roots = g_index.disk_root_count;
+    LeaveCriticalSection(&g_lock);
+
+    char msg[256];
+    str_copy(msg, sizeof(msg), "Rescanned overlays (files=");
+    append_u32(msg, sizeof(msg), files);
+    append_str(msg, sizeof(msg), " patches=");
+    append_u32(msg, sizeof(msg), patches);
+    append_str(msg, sizeof(msg), " site_edits=");
+    append_u32(msg, sizeof(msg), site_edits);
+    append_str(msg, sizeof(msg), " dirs=");
+    append_u32(msg, sizeof(msg), dirs);
+    append_str(msg, sizeof(msg), " roots=");
+    append_u32(msg, sizeof(msg), roots);
+    append_str(msg, sizeof(msg), ")");
+    log_msg(DT_LOG_INFO, msg);
+    return 1u;
+}
+
 const DtAssetOverlayApi g_overlay_service = {
     DT_ASSET_OVERLAY_API_VERSION,
     static_cast<uint32_t>(sizeof(DtAssetOverlayApi)),
@@ -981,15 +1566,117 @@ const DtAssetOverlayApi g_overlay_service = {
     svc_get_stats,
     svc_register_disk_root_ex,
     svc_register_site_edit,
+    svc_rescan_overlays,
 };
+
+// ============================================================================
+// Native MOD SETTINGS Section ("ASSET OVERLAY")
+// ============================================================================
+
+void on_mod_settings_ui(float row_height, void*) {
+    if (!g_ui_draw_label || !g_ui_paper_button || !g_ui_same_line || !g_ui_cursor || !g_ui_set_cursor || !g_ui_font_size)
+        return;
+
+    uint32_t files = 0, patches = 0, site_edits = 0, roots = 0, warns = 0, rescans = 0;
+    uint64_t hits = 0, misses = 0, merges = 0;
+    EnterCriticalSection(&g_lock);
+    files = g_index.file_count;
+    patches = g_index.patch_count;
+    site_edits = g_index.site_edit_count;
+    roots = g_index.disk_root_count;
+    warns = g_index.cap_warnings;
+    hits = g_index.read_hits;
+    misses = g_index.read_misses;
+    merges = g_index.toml_merges;
+    rescans = g_rescan_count;
+    LeaveCriticalSection(&g_lock);
+
+    static char line1[192];
+    static char line2[192];
+    static char rescan_lbl[64];
+
+    str_copy(line1, sizeof(line1), "Files: ");
+    append_u32(line1, sizeof(line1), files);
+    append_str(line1, sizeof(line1), "  |  Patches: ");
+    append_u32(line1, sizeof(line1), patches);
+    append_str(line1, sizeof(line1), "  |  Site Edits: ");
+    append_u32(line1, sizeof(line1), site_edits);
+    append_str(line1, sizeof(line1), "  |  Roots: ");
+    append_u32(line1, sizeof(line1), roots);
+
+    str_copy(line2, sizeof(line2), "Hits / Misses: ");
+    append_u64(line2, sizeof(line2), hits);
+    append_str(line2, sizeof(line2), " / ");
+    append_u64(line2, sizeof(line2), misses);
+    append_str(line2, sizeof(line2), "  |  TOML Merges: ");
+    append_u64(line2, sizeof(line2), merges);
+    if (warns > 0) {
+        append_str(line2, sizeof(line2), "  |  Warnings: ");
+        append_u32(line2, sizeof(line2), warns);
+    }
+
+    const float unit = g_ui_font_size();
+    const float line_h = (row_height > unit * 1.4f) ? row_height : unit * 1.8f;
+    const UiVec2 origin = g_ui_cursor();
+
+    g_ui_draw_label(0, {origin.x, origin.y + unit * 0.12f}, line1, 0.0f, 0);
+    g_ui_draw_label(0, {origin.x, origin.y + unit * 1.32f}, line2, 0.0f, 0);
+
+    const UiVec2 btn_pos = {origin.x, origin.y + unit * 2.60f};
+    g_ui_set_cursor(btn_pos);
+    if (g_ui_paper_button("Rescan Overlays###ao_rescan", 0u, 0u, 0.85f, nullptr)) {
+        svc_rescan_overlays();
+        EnterCriticalSection(&g_lock);
+        rescans = g_rescan_count;
+        LeaveCriticalSection(&g_lock);
+    }
+    if (rescans > 0) {
+        g_ui_same_line(0.0f, unit * 0.65f);
+        str_copy(rescan_lbl, sizeof(rescan_lbl), "Rescanned (#");
+        append_u32(rescan_lbl, sizeof(rescan_lbl), rescans);
+        append_str(rescan_lbl, sizeof(rescan_lbl), ")");
+        const UiVec2 lp = g_ui_cursor();
+        g_ui_draw_label(0, {lp.x, lp.y + unit * 0.25f}, rescan_lbl, 0.0f, 0);
+    }
+
+    g_ui_set_cursor({origin.x, btn_pos.y + line_h});
+}
+
+void cleanup_on_detach() {
+    for (size_t i = 0; i < g_svc_mem_file_count; ++i) {
+        if (g_svc_mem_files[i].data) {
+            VirtualFree(g_svc_mem_files[i].data, 0, kMemRelease);
+            g_svc_mem_files[i].data = nullptr;
+        }
+    }
+    g_svc_mem_file_count = 0;
+
+    for (size_t i = 0; i < g_svc_mem_patch_count; ++i) {
+        if (g_svc_mem_patches[i].data) {
+            VirtualFree(g_svc_mem_patches[i].data, 0, kMemRelease);
+            g_svc_mem_patches[i].data = nullptr;
+        }
+    }
+    g_svc_mem_patch_count = 0;
+    g_svc_disk_root_count = 0;
+    g_svc_site_edit_count = 0;
+
+    if (g_lock_initialized) {
+        DeleteCriticalSection(&g_lock);
+        g_lock_initialized = false;
+    }
+}
 
 } // namespace
 
 extern "C" {
 
 BOOL __stdcall DllMain(HMODULE self, DWORD reason, void*) {
-    if (reason == 1u)
+    if (reason == 1u) {
         DisableThreadLibraryCalls(self);
+    } else if (reason == 0u) {
+        cleanup_on_detach();
+    }
     return 1;
 }
 
@@ -1005,8 +1692,17 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     else
         g_profile = nullptr;
 
-    InitializeCriticalSection(&g_lock);
+    if (!g_lock_initialized) {
+        InitializeCriticalSection(&g_lock);
+        g_lock_initialized = true;
+    }
     g_index.reset();
+    g_svc_mem_file_count = 0;
+    g_svc_mem_patch_count = 0;
+    g_svc_disk_root_count = 0;
+    g_svc_site_edit_count = 0;
+    g_mounted_mod_count = 0;
+    g_rescan_count = 0;
     g_aob_survival_mode = false;
     g_aob_read_rva = 0;
 
@@ -1014,6 +1710,12 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         const auto& p = *g_profile;
         g_game_new = reinterpret_cast<GameOpNewFn>(api->resolve_rva(p.op_new));
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
+        g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
+        g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(p.ui_paper_button));
+        g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
+        g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
+        g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));
+        g_ui_font_size = reinterpret_cast<UiFontSizeFn>(api->resolve_rva(p.ui_font_size));
 
         uint32_t rc = api->hook_call(
             p.read_entry_call, p.read_entry_target,
@@ -1100,6 +1802,16 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         );
         if (rc != DT_MOD_OK)
             return rc;
+    }
+
+    if (g_profile != nullptr
+        && DT_HOST_HAS_FIELD(api, register_mod_settings_section)
+        && api->register_mod_settings_section) {
+        api->register_mod_settings_section("ASSET OVERLAY", &on_mod_settings_ui, nullptr);
+    }
+
+    if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
+        api->register_post_init(&on_post_init, nullptr);
     }
 
     char msg[256];

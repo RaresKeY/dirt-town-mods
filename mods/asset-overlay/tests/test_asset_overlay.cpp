@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 
 using namespace dt_overlay;
 
@@ -606,6 +607,331 @@ static void test_gcc_string_sso_and_vec_growth() {
     std::printf("[PASS] test_gcc_string_sso_and_vec_growth\n");
 }
 
+static void test_multiline_toml_arrays_and_strings() {
+    // Realistic machines/excavator.toml style multiline house_boxes array + multiline strings.
+    const char* base =
+        "# Stock excavator.toml\n"
+        "[chassis]\n"
+        "mass = 18500.0\n"
+        "house_boxes = [\n"
+        "    { center = [0.0, 1.25, -0.45], half = [1.05, 0.85, 1.40] }, # cab [keep]\n"
+        "    { center = [0.0, 1.00, -2.15], half = [1.20, 0.70, 0.95] }, # counterweight {rear}\n"
+        "]\n"
+        "notes = \"\"\"\n"
+        "Line one with [fake_section]\n"
+        "mass = 999999\n"
+        "\"\"\"\n"
+        "literal_doc = '''\n"
+        "[also_fake]\n"
+        "top_speed = 0.0\n"
+        "'''\n"
+        "top_speed = 8.5\n";
+
+    // Patch 1: replace multiline house_boxes with a new multiline array + update notes + top_speed.
+    const char* patch =
+        "[chassis]\n"
+        "house_boxes = [\n"
+        "    { center = [0.0, 1.40, -0.30], half = [1.15, 0.90, 1.50] },\n"
+        "    { center = [0.0, 1.10, -2.30], half = [1.25, 0.75, 1.00] },\n"
+        "    { center = [0.0, 0.95, 0.90], half = [0.60, 0.45, 0.55] },\n"
+        "]\n"
+        "notes = \"\"\"\n"
+        "Patched multiline\n"
+        "[not_a_header]\n"
+        "\"\"\"\n"
+        "top_speed = 12.0\n";
+
+    auto scratch = std::make_unique<TomlMergeScratch>();
+    char out[8192]{};
+    size_t out_len = 0;
+    assert(merge_toml_text(base, std::strlen(base), patch, std::strlen(patch), out, sizeof(out) - 1u, out_len, scratch.get()));
+    out[out_len] = '\0';
+
+    // Untouched keys & literal multiline doc survive.
+    assert(std::strstr(out, "# Stock excavator.toml") != nullptr);
+    assert(std::strstr(out, "mass = 18500.0") != nullptr);
+    assert(std::strstr(out, "literal_doc = '''\n[also_fake]\ntop_speed = 0.0\n'''") != nullptr);
+    // All old house_boxes continuation lines MUST be completely gone (zero orphans!).
+    assert(std::strstr(out, "1.25, -0.45") == nullptr);
+    assert(std::strstr(out, "1.00, -2.15") == nullptr);
+    assert(std::strstr(out, "counterweight") == nullptr);
+    // New multiline house_boxes present and NOT misparsed as "{ center" key!
+    assert(std::strstr(out, "1.40, -0.30") != nullptr);
+    assert(std::strstr(out, "0.95, 0.90") != nullptr);
+    // Multiline notes replaced cleanly, top_speed updated, fake header inside """ never became a section.
+    assert(std::strstr(out, "Patched multiline\n[not_a_header]") != nullptr);
+    assert(std::strstr(out, "Line one with [fake_section]") == nullptr);
+    assert(std::strstr(out, "top_speed = 12.0") != nullptr);
+    assert(std::strstr(out, "top_speed = 8.5") == nullptr);
+
+    // Patch 2: edit ONLY mass while leaving multiline house_boxes untouched -> preserved verbatim!
+    const char* mass_only = "[chassis]\nmass = 21000.0\n";
+    char out2[8192]{};
+    size_t out2_len = 0;
+    assert(merge_toml_text(base, std::strlen(base), mass_only, std::strlen(mass_only), out2, sizeof(out2) - 1u, out2_len, scratch.get()));
+    out2[out2_len] = '\0';
+    assert(std::strstr(out2, "mass = 21000.0") != nullptr);
+    assert(std::strstr(out2, "mass = 18500.0") == nullptr);
+    assert(std::strstr(out2, "1.25, -0.45") != nullptr);
+    assert(std::strstr(out2, "1.00, -2.15") != nullptr);
+    assert(std::strstr(out2, "mass = 999999") != nullptr); // Inside """...""" untouched!
+
+    std::printf("[PASS] test_multiline_toml_arrays_and_strings\n");
+}
+
+static void test_array_table_subtables_normalized_keys_and_delete() {
+    const char* base =
+        "[a.b]\n"
+        "alpha = 1\n"
+        "remove_me = [\n"
+        "    { x = 1, y = 2 },\n"
+        "    { x = 3, y = 4 },\n"
+        "]\n"
+        "beta = 2\n"
+        "\n"
+        "[\"a.b\"]\n"
+        "distinct = true\n"
+        "\n"
+        "[prices]\n"
+        "bucket = 2500\n"
+        "legacy_flag = true\n"
+        "\n"
+        "[[catalog]]\n"
+        "id = \"stock_dump\"\n"
+        "[catalog.engine]\n"
+        "power = 300\n"
+        "\n"
+        "[world]\n"
+        "gravity = 9.81\n";
+
+    // Patch exercises:
+    //  - normalized [ a . "b" ] matching [a.b] (and NOT colliding with ["a.b"]!)
+    //  - quoted key "alpha" matching bare alpha
+    //  - explicit deletion via __DT_DELETE__ for both single-line and multiline array values
+    //  - deleting a non-existent key in a brand-new section (must not emit ghost header!)
+    //  - [[catalog]] followed by [catalog.engine] and [catalog.engine.turbo] BEFORE [world]
+    const char* patch =
+        "[ a . \"b\" ]\n"
+        "\"alpha\" = 42\n"
+        "remove_me = __DT_DELETE__ # drop multiline array\n"
+        "\n"
+        "[\"prices\"]\n"
+        "'bucket' = 1999\n"
+        "legacy_flag = __DT_DELETE__\n"
+        "nonexistent = __DT_DELETE__\n"
+        "\n"
+        "[ghost_only_delete]\n"
+        "nope = __DT_DELETE__\n"
+        "\n"
+        "[[catalog]]\n"
+        "id = \"custom_hauler\"\n"
+        "price = 120000\n"
+        "[catalog.engine]\n"
+        "power = 540\n"
+        "[catalog.engine.turbo]\n"
+        "boost = 1.6\n"
+        "\n"
+        "[world]\n"
+        "gravity = 9.50\n";
+
+    auto scratch = std::make_unique<TomlMergeScratch>();
+    char out[8192]{};
+    size_t out_len = 0;
+    assert(merge_toml_text(base, std::strlen(base), patch, std::strlen(patch), out, sizeof(out) - 1u, out_len, scratch.get()));
+    out[out_len] = '\0';
+
+    // Normalized matching worked and kept ["a.b"] distinct.
+    assert(std::strstr(out, "\"alpha\" = 42") != nullptr);
+    assert(std::strstr(out, "alpha = 1") == nullptr);
+    assert(std::strstr(out, "beta = 2") != nullptr);
+    assert(std::strstr(out, "[\"a.b\"]\ndistinct = true") != nullptr);
+    // Multiline & single-line deletions completely removed values and never emitted __DT_DELETE__ or ghost sections.
+    assert(std::strstr(out, "remove_me") == nullptr);
+    assert(std::strstr(out, "{ x = 1, y = 2 }") == nullptr);
+    assert(std::strstr(out, "legacy_flag") == nullptr);
+    assert(std::strstr(out, "__DT_DELETE__") == nullptr);
+    assert(std::strstr(out, "[ghost_only_delete]") == nullptr);
+    assert(std::strstr(out, "'bucket' = 1999") != nullptr);
+    assert(std::strstr(out, "bucket = 2500") == nullptr);
+    // [world] after [[catalog]]+subtables merged cleanly into base [world].
+    assert(std::strstr(out, "gravity = 9.50") != nullptr);
+    assert(std::strstr(out, "gravity = 9.81") == nullptr);
+    // Base [[catalog]] + [catalog.engine] untouched (power = 300).
+    assert(std::strstr(out, "id = \"stock_dump\"\n[catalog.engine]\npower = 300") != nullptr);
+    // Appended [[catalog]] MUST precede its nested [catalog.engine] and [catalog.engine.turbo]!
+    const char* p_cat = std::strstr(out, "id = \"custom_hauler\"");
+    const char* p_eng = std::strstr(out, "power = 540");
+    const char* p_trb = std::strstr(out, "boost = 1.6");
+    assert(p_cat != nullptr && p_eng != nullptr && p_trb != nullptr);
+    assert(p_cat < p_eng && p_eng < p_trb);
+
+    std::printf("[PASS] test_array_table_subtables_normalized_keys_and_delete\n");
+}
+
+static void test_toml_merge_cap_warnings() {
+    auto scratch = std::make_unique<TomlMergeScratch>();
+    // Generate kMaxTomlOps + 5 keys to trigger ops cap warning cleanly.
+    std::string big_ops = "[many]\n";
+    for (size_t i = 0; i < kMaxTomlOps + 5u; ++i) {
+        char line[48];
+        std::snprintf(line, sizeof(line), "k_%zu = %zu\n", i, i);
+        big_ops += line;
+    }
+    int warn_calls = 0;
+    auto warn_cb = [](const char*, void* ctx) {
+        ++(*static_cast<int*>(ctx));
+    };
+    char out[4096]{};
+    size_t out_len = 0;
+    const bool ok_ops = merge_toml_text(
+        "[many]\nk_0 = 0\n", 15,
+        big_ops.c_str(), big_ops.size(),
+        out, sizeof(out), out_len, scratch.get(), warn_cb, &warn_calls
+    );
+    assert(!ok_ops);
+    assert(scratch->ops_truncated > 0u);
+    assert(warn_calls == 1);
+
+    // Generate kMaxTomlAppends + 3 [[item]] blocks to trigger appends cap warning.
+    std::string big_appends;
+    for (size_t i = 0; i < kMaxTomlAppends + 3u; ++i) {
+        char blk[48];
+        std::snprintf(blk, sizeof(blk), "[[item]]\nid = %zu\n", i);
+        big_appends += blk;
+    }
+    warn_calls = 0;
+    const bool ok_app = merge_toml_text(
+        "x = 1\n", 6,
+        big_appends.c_str(), big_appends.size(),
+        out, sizeof(out), out_len, scratch.get(), warn_cb, &warn_calls
+    );
+    assert(!ok_app);
+    assert(scratch->appends_truncated > 0u);
+    assert(warn_calls == 1);
+
+    // Verify collect_patches_ordered reports truncation when caller cap is smaller than patch count.
+    auto idx = std::make_unique<OverlayIndex>();
+    idx->reset();
+    for (int i = 0; i < 6; ++i)
+        assert(idx->register_memory_toml_patch("shop.toml", "x = 1\n", 6, i));
+    uint32_t small_ids[4]{};
+    bool trunc = false;
+    const size_t got = idx->collect_patches_ordered("shop.toml", 9, small_ids, 4, &trunc);
+    assert(got == 4u && trunc);
+
+    std::printf("[PASS] test_toml_merge_cap_warnings\n");
+}
+
+static void test_large_dir_listing_over_512_files() {
+    auto idx = std::make_unique<OverlayIndex>();
+    idx->reset();
+    static const uint8_t payload[4] = {'o', 'k', '\n', 0};
+    constexpr size_t kTotalFiles = 1200;
+    for (size_t i = 0; i < kTotalFiles; ++i) {
+        char path[64];
+        std::snprintf(path, sizeof(path), "machines/vehicle_%04zu.toml", i);
+        assert(idx->register_memory_file(path, payload, 3, 50));
+    }
+    assert(idx->file_count == kTotalFiles);
+    assert(idx->dir_children_dropped == 0u);
+    assert(idx->dirs_dropped == 0u);
+
+    const DirEntry* mach = idx->find_dir("machines", 8);
+    assert(mach != nullptr);
+    size_t child_count = 0;
+    uint32_t cur = mach->first_child;
+    while (cur != kEmptySlot) {
+        ++child_count;
+        cur = idx->dir_children[cur].next;
+    }
+    assert(child_count == kTotalFiles);
+    std::printf("[PASS] test_large_dir_listing_over_512_files\n");
+}
+
+static void test_memory_override_priority_eviction_no_leak() {
+    auto idx = std::make_unique<OverlayIndex>();
+    idx->reset();
+    size_t allocs = 0;
+    size_t frees = 0;
+    auto alloc_buf = [&](const char* s) -> uint8_t* {
+        const size_t n = std::strlen(s);
+        auto* p = static_cast<uint8_t*>(std::malloc(n));
+        assert(p != nullptr);
+        std::memcpy(p, s, n);
+        ++allocs;
+        return p;
+    };
+    auto free_buf = [&](const uint8_t* p) {
+        if (p) {
+            std::free(const_cast<uint8_t*>(p));
+            ++frees;
+        }
+    };
+
+    // 1. Register initial buffer at prio 50 -> stored.
+    uint8_t* b50 = alloc_buf("prio50");
+    auto r1 = idx->register_memory_file_ex("shop.toml", b50, 6, 50);
+    assert(r1.ok && r1.stored && !r1.replaced_existing && r1.evicted_mem_data == nullptr);
+
+    // 2. Register lower-priority buffer at prio 20 -> rejected (stored == false), caller frees immediately.
+    uint8_t* b20 = alloc_buf("prio20");
+    auto r2 = idx->register_memory_file_ex("shop.toml", b20, 6, 20);
+    assert(r2.ok && !r2.stored && r2.kept_existing && r2.evicted_mem_data == nullptr);
+    free_buf(b20);
+
+    // 3. Register higher-priority buffer at prio 80 -> replaces b50 and returns evicted_mem_data == b50!
+    uint8_t* b80 = alloc_buf("prio80");
+    auto r3 = idx->register_memory_file_ex("shop.toml", b80, 6, 80);
+    assert(r3.ok && r3.stored && r3.replaced_existing && r3.evicted_mem_data == b50);
+    free_buf(r3.evicted_mem_data);
+
+    // 4. Register higher-priority disk file at prio 100 -> replaces b80 and returns evicted_mem_data == b80!
+    char prev_src[64]{};
+    auto r4 = idx->register_disk_file_ex("shop.toml", "C:\\overlay\\shop.toml", 100, prev_src, sizeof(prev_src));
+    assert(r4.ok && r4.stored && r4.replaced_existing && r4.evicted_mem_data == b80);
+    assert(str_eq(prev_src, "[memory]"));
+    free_buf(r4.evicted_mem_data);
+
+    assert(allocs == 3u && frees == 3u);
+    std::printf("[PASS] test_memory_override_priority_eviction_no_leak\n");
+}
+
+static void test_utf8_wide_4byte_surrogate_pairs() {
+    // Mix of ASCII, 2-byte (U+00E9 'é'), 3-byte (U+20AC '€'), and 4-byte (U+1F69C tractor, U+1D11E clef, U+20000 CJK Ext B).
+    const char* u8 = "C:\\Mods\\caf\xC3\xA9_\xE2\x82\xAC_\xF0\x9F\x9A\x9C_\xF0\x9D\x84\x9E_\xF0\xA0\x80\x80\\shop.toml";
+    char16_t wide[128]{};
+    utf8_to_wide(u8, wide, 128);
+
+    // Verify exact UTF-16 surrogate pairs for U+1F69C (D83D DE9C), U+1D11E (D834 DD1E), U+20000 (D840 DC00).
+    bool found_tractor = false;
+    bool found_clef = false;
+    bool found_cjk = false;
+    for (size_t i = 0; wide[i] != 0 && wide[i + 1] != 0; ++i) {
+        if (wide[i] == 0xD83Du && wide[i + 1] == 0xDE9Cu) found_tractor = true;
+        if (wide[i] == 0xD834u && wide[i + 1] == 0xDD1Eu) found_clef = true;
+        if (wide[i] == 0xD840u && wide[i + 1] == 0xDC00u) found_cjk = true;
+    }
+    assert(found_tractor && found_clef && found_cjk);
+
+    // Round-trip UTF-16 -> UTF-8 must match original byte-for-byte!
+    char roundtrip[128]{};
+    wide_to_utf8(wide, roundtrip, sizeof(roundtrip));
+    assert(str_eq(roundtrip, u8));
+
+    // Boundary check: buffer with room for only 1 char16_t + NUL must NOT emit a lone high surrogate!
+    const char* only_tractor = "\xF0\x9F\x9A\x9C";
+    char16_t tiny[2]{0x5555u, 0x5555u};
+    utf8_to_wide(only_tractor, tiny, 2);
+    assert(tiny[0] == 0);
+
+    // Buffer of size 3 fits both surrogates + NUL cleanly.
+    char16_t exact3[3]{};
+    utf8_to_wide(only_tractor, exact3, 3);
+    assert(exact3[0] == 0xD83Du && exact3[1] == 0xDE9Cu && exact3[2] == 0);
+
+    std::printf("[PASS] test_utf8_wide_4byte_surrogate_pairs\n");
+}
+
 static void run_microbenchmarks() {
 #ifdef DT_OVERLAY_BENCH
     auto idx = std::make_unique<OverlayIndex>();
@@ -695,6 +1021,12 @@ int main() {
     test_site_edits_parsing_and_application();
     test_find_unique_pattern_and_pe_section();
     test_gcc_string_sso_and_vec_growth();
+    test_multiline_toml_arrays_and_strings();
+    test_array_table_subtables_normalized_keys_and_delete();
+    test_toml_merge_cap_warnings();
+    test_large_dir_listing_over_512_files();
+    test_memory_override_priority_eviction_no_leak();
+    test_utf8_wide_4byte_surrogate_pairs();
     run_microbenchmarks();
     std::printf("ALL ASSET OVERLAY TESTS PASSED!\n");
     return 0;

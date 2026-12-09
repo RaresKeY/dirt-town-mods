@@ -12,13 +12,21 @@ import subprocess
 import tempfile
 
 MOD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = MOD_DIR.parent.parent
 SRC_DIR = MOD_DIR / "src"
+
+
+def resolve_sdk_dir() -> Path:
+    local_sdk = MOD_DIR / "sdk"
+    if (local_sdk / "dt_mod_api.h").is_file():
+        return local_sdk
+    return REPO_ROOT / "sdk"
 
 
 def build_plugin_dll(output_dll: Path) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
-    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
+    sdk_dir = resolve_sdk_dir()
 
     with tempfile.TemporaryDirectory(prefix="dt-ingame-control-") as td:
         work = Path(td)
@@ -27,7 +35,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run(
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
-                "-Wall", "-Wextra", "-Werror",
+                "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
                 f"-I{sdk_dir}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",

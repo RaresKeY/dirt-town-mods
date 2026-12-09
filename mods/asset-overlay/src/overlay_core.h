@@ -24,17 +24,20 @@ constexpr size_t kMaxOverlayId = 64;
 constexpr size_t kMaxOverlayRoots = 64;
 constexpr size_t kMaxFiles = 2048;
 constexpr size_t kMaxPatches = 512;
-constexpr size_t kMaxDirs = 512;
-constexpr size_t kMaxDirChildren = 1024;
+constexpr size_t kMaxDirs = 1024;
+constexpr size_t kMaxDirChildren = 4096;
 constexpr size_t kHashSlots = 4096;    // Power of 2 >= 2 * kMaxFiles
-constexpr size_t kDirHashSlots = 1024; // Power of 2 >= 2 * kMaxDirs
+constexpr size_t kDirHashSlots = 2048; // Power of 2 >= 2 * kMaxDirs
 constexpr size_t kEmptySlot = 0xFFFFFFFFu;
-constexpr size_t kMaxTomlOps = 256;
-constexpr size_t kMaxTomlAppends = 64;
+constexpr size_t kMaxTomlOps = 512;
+constexpr size_t kMaxTomlAppends = 128;
+constexpr size_t kMaxNormKeyLen = 192;
+constexpr size_t kTomlNormPoolCap = 65536;
 constexpr size_t kMaxSiteEdits = 256;
 constexpr size_t kMaxSiteEditFind = 512;
 constexpr size_t kMaxSiteEditBody = 1536;
 constexpr size_t kPatternNotFound = ~size_t{0};
+constexpr char kTomlDeleteSentinel[] = "__DT_DELETE__";
 
 #if defined(__clang__) || defined(__GNUC__)
 #define DT_OVERLAY_NOINLINE __attribute__((noinline))
@@ -95,6 +98,34 @@ inline char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
+inline bool str_eq_ci(const char* a, const char* b) {
+    if (!a || !b)
+        return false;
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i]))
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+inline int str_cmp_ci(const char* a, const char* b) {
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    size_t i = 0;
+    while (a[i] && b[i]) {
+        const unsigned char ca = static_cast<unsigned char>(ascii_lower(a[i]));
+        const unsigned char cb = static_cast<unsigned char>(ascii_lower(b[i]));
+        if (ca != cb)
+            return ca < cb ? -1 : 1;
+        ++i;
+    }
+    if (a[i] == b[i]) return 0;
+    return a[i] ? 1 : -1;
+}
+
 inline bool str_eq_ci_n(const char* a, size_t alen, const char* b) {
     const size_t blen = str_len(b);
     if (alen != blen)
@@ -104,6 +135,106 @@ inline bool str_eq_ci_n(const char* a, size_t alen, const char* b) {
             return false;
     }
     return true;
+}
+
+/* Convert UTF-8 string to null-terminated UTF-16LE (char16_t), encoding 4-byte UTF-8
+ * supplementary codepoints (U+10000..U+10FFFF) as proper UTF-16 surrogate pairs. */
+DT_OVERLAY_NOINLINE inline void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
+    if (!cap)
+        return;
+    size_t pos = 0;
+    size_t i = 0;
+    while (src && src[i] && pos + 1 < cap) {
+        const uint8_t c0 = static_cast<uint8_t>(src[i]);
+        if (c0 < 0x80u) {
+            dst[pos++] = c0;
+            ++i;
+        } else if ((c0 & 0xE0u) == 0xC0u) {
+            const uint8_t c1 = static_cast<uint8_t>(src[i + 1]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x1Fu)) << 6) | (c1 & 0x3Fu);
+                if (cp >= 0x80u)
+                    dst[pos++] = static_cast<char16_t>(cp);
+                i += 2;
+            } else {
+                ++i;
+            }
+        } else if ((c0 & 0xF0u) == 0xE0u) {
+            const uint8_t c1 = static_cast<uint8_t>(src[i + 1]);
+            const uint8_t c2 = (c1 != 0u) ? static_cast<uint8_t>(src[i + 2]) : 0u;
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x0Fu)) << 12)
+                    | ((static_cast<uint32_t>(c1 & 0x3Fu)) << 6)
+                    | (c2 & 0x3Fu);
+                if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu))
+                    dst[pos++] = static_cast<char16_t>(cp);
+                i += 3;
+            } else {
+                ++i;
+            }
+        } else if ((c0 & 0xF8u) == 0xF0u) {
+            const uint8_t c1 = static_cast<uint8_t>(src[i + 1]);
+            const uint8_t c2 = (c1 != 0u) ? static_cast<uint8_t>(src[i + 2]) : 0u;
+            const uint8_t c3 = (c2 != 0u) ? static_cast<uint8_t>(src[i + 3]) : 0u;
+            if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+                const uint32_t cp = ((static_cast<uint32_t>(c0 & 0x07u)) << 18)
+                    | ((static_cast<uint32_t>(c1 & 0x3Fu)) << 12)
+                    | ((static_cast<uint32_t>(c2 & 0x3Fu)) << 6)
+                    | (c3 & 0x3Fu);
+                if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                    if (pos + 2 >= cap)
+                        break; // Never emit a lone high surrogate at buffer boundary.
+                    const uint32_t u = cp - 0x10000u;
+                    dst[pos++] = static_cast<char16_t>(0xD800u + (u >> 10));
+                    dst[pos++] = static_cast<char16_t>(0xDC00u + (u & 0x3FFu));
+                }
+                i += 4;
+            } else {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+    }
+    dst[pos] = 0;
+}
+
+/* Convert null-terminated UTF-16LE (char16_t) to UTF-8, decoding UTF-16 surrogate pairs
+ * back into 4-byte UTF-8 sequences cleanly. */
+DT_OVERLAY_NOINLINE inline void wide_to_utf8(const char16_t* src, char* dst, size_t cap) {
+    if (!cap)
+        return;
+    size_t pos = 0;
+    for (size_t i = 0; src && src[i]; ++i) {
+        uint32_t cp = src[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && src[i + 1] >= 0xDC00u && src[i + 1] <= 0xDFFFu) {
+            const uint32_t hi = cp - 0xD800u;
+            const uint32_t lo = static_cast<uint32_t>(src[++i]) - 0xDC00u;
+            cp = 0x10000u + ((hi << 10) | lo);
+        } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+            continue; // Skip unpaired surrogates safely.
+        }
+        if (cp < 0x80u) {
+            if (pos + 1 >= cap) break;
+            dst[pos++] = static_cast<char>(cp);
+        } else if (cp < 0x800u) {
+            if (pos + 2 >= cap) break;
+            dst[pos++] = static_cast<char>(0xC0u | (cp >> 6));
+            dst[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            if (pos + 3 >= cap) break;
+            dst[pos++] = static_cast<char>(0xE0u | (cp >> 12));
+            dst[pos++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            dst[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else {
+            if (pos + 4 >= cap) break;
+            dst[pos++] = static_cast<char>(0xF0u | (cp >> 18));
+            dst[pos++] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+            dst[pos++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            dst[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        }
+    }
+    dst[pos] = '\0';
 }
 
 inline bool str_ends_with_ci(const char* s, size_t len, const char* suffix) {
@@ -382,6 +513,16 @@ struct DirHashSlot {
     uint32_t dir_index;
 };
 
+struct FileRegisterResult {
+    bool ok;
+    bool stored;            // True iff caller's entry/buffer is now stored in the index
+    bool replaced_existing; // True iff an existing override for this path was replaced
+    bool kept_existing;     // True iff an existing higher-priority override won
+    int32_t prev_priority;
+    SourceKind prev_kind;
+    const uint8_t* evicted_mem_data; // Old MemoryBuffer ptr if overwritten, else nullptr
+};
+
 struct OverlayIndex {
     FileOverrideEntry files[kMaxFiles];
     uint32_t file_count;
@@ -402,22 +543,29 @@ struct OverlayIndex {
     DirHashSlot dir_slots[kDirHashSlots];
 
     uint32_t disk_root_count;
+    uint32_t files_dropped;
+    uint32_t patches_dropped;
+    uint32_t dirs_dropped;
+    uint32_t dir_children_dropped;
+    uint32_t site_edits_dropped;
+    uint32_t cap_warnings;
     uint64_t read_hits;
     uint64_t read_misses;
     uint64_t toml_merges;
     uint64_t site_edits_applied;
 
-    void reset() {
+    void reset_index_keep_telemetry() {
         file_count = 0;
         patch_count = 0;
         site_edit_count = 0;
         dir_count = 0;
         dir_child_count = 0;
         disk_root_count = 0;
-        read_hits = 0;
-        read_misses = 0;
-        toml_merges = 0;
-        site_edits_applied = 0;
+        files_dropped = 0;
+        patches_dropped = 0;
+        dirs_dropped = 0;
+        dir_children_dropped = 0;
+        site_edits_dropped = 0;
         for (size_t i = 0; i < kHashSlots; ++i) {
             file_slots[i].hash = 0;
             file_slots[i].file_index = kEmptySlot;
@@ -429,6 +577,15 @@ struct OverlayIndex {
             dir_slots[i].hash = 0;
             dir_slots[i].dir_index = kEmptySlot;
         }
+    }
+
+    void reset() {
+        reset_index_keep_telemetry();
+        cap_warnings = 0;
+        read_hits = 0;
+        read_misses = 0;
+        toml_merges = 0;
+        site_edits_applied = 0;
     }
 
     bool slot_matches_path(const HashSlot& s, const char* norm_path, size_t len) const {
@@ -467,7 +624,7 @@ struct OverlayIndex {
         return nullptr;
     }
 
-    HashSlot* find_or_insert_path_slot(const char* norm_path, size_t len) {
+    DT_OVERLAY_NOINLINE HashSlot* find_or_insert_path_slot(const char* norm_path, size_t len) {
         const uint64_t h = fnv1a_64(norm_path, len);
         uint32_t idx = static_cast<uint32_t>(h & (kHashSlots - 1u));
         for (size_t probe = 0; probe < kHashSlots; ++probe) {
@@ -506,7 +663,7 @@ struct OverlayIndex {
         return nullptr;
     }
 
-    uint32_t get_or_create_dir(const char* norm_dir, size_t len) {
+    DT_OVERLAY_NOINLINE uint32_t get_or_create_dir(const char* norm_dir, size_t len) {
         if (len >= kMaxPackPath)
             return kEmptySlot;
         const uint64_t h = fnv1a_64(norm_dir, len);
@@ -514,8 +671,11 @@ struct OverlayIndex {
         for (size_t probe = 0; probe < kDirHashSlots; ++probe) {
             DirHashSlot& s = dir_slots[idx];
             if (s.hash == 0) {
-                if (dir_count >= kMaxDirs)
+                if (dir_count >= kMaxDirs) {
+                    ++dirs_dropped;
+                    ++cap_warnings;
                     return kEmptySlot;
+                }
                 const uint32_t di = dir_count++;
                 DirEntry& d = dirs[di];
                 str_copy_n(d.dir_path, sizeof(d.dir_path), norm_dir, len);
@@ -532,10 +692,12 @@ struct OverlayIndex {
             }
             idx = (idx + 1u) & static_cast<uint32_t>(kDirHashSlots - 1u);
         }
+        ++dirs_dropped;
+        ++cap_warnings;
         return kEmptySlot;
     }
 
-    void add_dir_child(uint32_t dir_idx, const char* child_name, size_t child_len) {
+    DT_OVERLAY_NOINLINE void add_dir_child(uint32_t dir_idx, const char* child_name, size_t child_len) {
         if (dir_idx >= dir_count || child_len == 0 || child_len >= kMaxChildName)
             return;
         uint32_t cur = dirs[dir_idx].first_child;
@@ -545,8 +707,11 @@ struct OverlayIndex {
                 return;
             cur = dir_children[cur].next;
         }
-        if (dir_child_count >= kMaxDirChildren)
+        if (dir_child_count >= kMaxDirChildren) {
+            ++dir_children_dropped;
+            ++cap_warnings;
             return;
+        }
         const uint32_t ni = dir_child_count++;
         str_copy_n(dir_children[ni].name, sizeof(dir_children[ni].name), child_name, child_len);
         dir_children[ni].name_len = static_cast<uint16_t>(child_len);
@@ -554,7 +719,7 @@ struct OverlayIndex {
         dirs[dir_idx].first_child = ni;
     }
 
-    void register_parent_dirs(const char* norm_path, size_t len) {
+    DT_OVERLAY_NOINLINE void register_parent_dirs(const char* norm_path, size_t len) {
         // Walk every '/' split in norm_path (including root "" -> first segment).
         size_t seg_start = 0;
         for (size_t i = 0; i <= len; ++i) {
@@ -569,29 +734,57 @@ struct OverlayIndex {
         }
     }
 
-    bool register_disk_file(const char* raw_pack_path, const char* disk_path, int32_t priority) {
+    DT_OVERLAY_NOINLINE FileRegisterResult register_disk_file_ex(
+        const char* raw_pack_path,
+        const char* disk_path,
+        int32_t priority,
+        char* out_prev_disk = nullptr,
+        size_t out_prev_disk_cap = 0
+    ) {
+        FileRegisterResult res{};
+        if (out_prev_disk && out_prev_disk_cap > 0)
+            out_prev_disk[0] = '\0';
         char norm[kMaxPackPath];
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
-            return false;
+            return res;
         if (!disk_path || !disk_path[0] || str_len(disk_path) >= kMaxDiskPath)
-            return false;
+            return res;
         HashSlot* slot = find_or_insert_path_slot(norm, nlen);
-        if (!slot)
-            return false;
+        if (!slot) {
+            ++files_dropped;
+            ++cap_warnings;
+            return res;
+        }
         if (slot->file_index != kEmptySlot) {
             FileOverrideEntry& cur = files[slot->file_index];
-            if (priority < cur.priority)
-                return true; // Existing higher-priority override wins.
+            res.prev_priority = cur.priority;
+            res.prev_kind = cur.kind;
+            if (out_prev_disk && out_prev_disk_cap > 0)
+                str_copy(out_prev_disk, out_prev_disk_cap, cur.kind == SourceKind::DiskFile ? cur.disk_path : "[memory]");
+            if (priority < cur.priority) {
+                res.ok = true;
+                res.stored = false;
+                res.kept_existing = true;
+                return res; // Existing higher-priority override wins.
+            }
+            if (cur.kind == SourceKind::MemoryBuffer)
+                res.evicted_mem_data = cur.mem_data;
             cur.kind = SourceKind::DiskFile;
             cur.priority = priority;
             str_copy(cur.disk_path, sizeof(cur.disk_path), disk_path);
             cur.mem_data = nullptr;
             cur.mem_size = 0;
-            return true;
+            res.ok = true;
+            res.stored = true;
+            res.replaced_existing = true;
+            return res;
         }
-        if (file_count >= kMaxFiles)
-            return false;
+        if (file_count >= kMaxFiles) {
+            ++files_dropped;
+            ++cap_warnings;
+            return res;
+        }
         const uint32_t fi = file_count++;
         FileOverrideEntry& f = files[fi];
         str_copy_n(f.pack_path, sizeof(f.pack_path), norm, nlen);
@@ -603,32 +796,67 @@ struct OverlayIndex {
         f.mem_size = 0;
         slot->file_index = fi;
         register_parent_dirs(norm, nlen);
-        return true;
+        res.ok = true;
+        res.stored = true;
+        return res;
     }
 
-    bool register_memory_file(const char* raw_pack_path, const uint8_t* mem_data, size_t mem_size, int32_t priority) {
+    bool register_disk_file(const char* raw_pack_path, const char* disk_path, int32_t priority) {
+        return register_disk_file_ex(raw_pack_path, disk_path, priority).ok;
+    }
+
+    DT_OVERLAY_NOINLINE FileRegisterResult register_memory_file_ex(
+        const char* raw_pack_path,
+        const uint8_t* mem_data,
+        size_t mem_size,
+        int32_t priority,
+        char* out_prev_disk = nullptr,
+        size_t out_prev_disk_cap = 0
+    ) {
+        FileRegisterResult res{};
+        if (out_prev_disk && out_prev_disk_cap > 0)
+            out_prev_disk[0] = '\0';
         char norm[kMaxPackPath];
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
-            return false;
+            return res;
         if (!mem_data && mem_size > 0)
-            return false;
+            return res;
         HashSlot* slot = find_or_insert_path_slot(norm, nlen);
-        if (!slot)
-            return false;
+        if (!slot) {
+            ++files_dropped;
+            ++cap_warnings;
+            return res;
+        }
         if (slot->file_index != kEmptySlot) {
             FileOverrideEntry& cur = files[slot->file_index];
-            if (priority < cur.priority)
-                return true;
+            res.prev_priority = cur.priority;
+            res.prev_kind = cur.kind;
+            if (out_prev_disk && out_prev_disk_cap > 0)
+                str_copy(out_prev_disk, out_prev_disk_cap, cur.kind == SourceKind::DiskFile ? cur.disk_path : "[memory]");
+            if (priority < cur.priority) {
+                res.ok = true;
+                res.stored = false;
+                res.kept_existing = true;
+                return res;
+            }
+            if (cur.kind == SourceKind::MemoryBuffer)
+                res.evicted_mem_data = cur.mem_data;
             cur.kind = SourceKind::MemoryBuffer;
             cur.priority = priority;
             cur.disk_path[0] = '\0';
             cur.mem_data = mem_data;
             cur.mem_size = mem_size;
-            return true;
+            res.ok = true;
+            res.stored = true;
+            res.replaced_existing = true;
+            return res;
         }
-        if (file_count >= kMaxFiles)
-            return false;
+        if (file_count >= kMaxFiles) {
+            ++files_dropped;
+            ++cap_warnings;
+            return res;
+        }
         const uint32_t fi = file_count++;
         FileOverrideEntry& f = files[fi];
         str_copy_n(f.pack_path, sizeof(f.pack_path), norm, nlen);
@@ -640,10 +868,16 @@ struct OverlayIndex {
         f.mem_size = mem_size;
         slot->file_index = fi;
         register_parent_dirs(norm, nlen);
-        return true;
+        res.ok = true;
+        res.stored = true;
+        return res;
     }
 
-    bool register_disk_toml_patch(
+    bool register_memory_file(const char* raw_pack_path, const uint8_t* mem_data, size_t mem_size, int32_t priority) {
+        return register_memory_file_ex(raw_pack_path, mem_data, mem_size, priority).ok;
+    }
+
+    DT_OVERLAY_NOINLINE bool register_disk_toml_patch(
         const char* raw_pack_path,
         const char* disk_path,
         int32_t priority,
@@ -653,11 +887,19 @@ struct OverlayIndex {
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
             return false;
-        if (!disk_path || !disk_path[0] || str_len(disk_path) >= kMaxDiskPath || patch_count >= kMaxPatches)
+        if (!disk_path || !disk_path[0] || str_len(disk_path) >= kMaxDiskPath)
             return false;
+        if (patch_count >= kMaxPatches) {
+            ++patches_dropped;
+            ++cap_warnings;
+            return false;
+        }
         HashSlot* slot = find_or_insert_path_slot(norm, nlen);
-        if (!slot)
+        if (!slot) {
+            ++patches_dropped;
+            ++cap_warnings;
             return false;
+        }
         TomlPatchEntry& p = patches[patch_count];
         str_copy_n(p.pack_path, sizeof(p.pack_path), norm, nlen);
         p.pack_path_len = static_cast<uint16_t>(nlen);
@@ -677,7 +919,7 @@ struct OverlayIndex {
         return true;
     }
 
-    bool register_memory_toml_patch(
+    DT_OVERLAY_NOINLINE bool register_memory_toml_patch(
         const char* raw_pack_path,
         const char* mem_data,
         size_t mem_size,
@@ -688,11 +930,19 @@ struct OverlayIndex {
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
             return false;
-        if (!mem_data || mem_size == 0 || patch_count >= kMaxPatches)
+        if (!mem_data || mem_size == 0)
             return false;
+        if (patch_count >= kMaxPatches) {
+            ++patches_dropped;
+            ++cap_warnings;
+            return false;
+        }
         HashSlot* slot = find_or_insert_path_slot(norm, nlen);
-        if (!slot)
+        if (!slot) {
+            ++patches_dropped;
+            ++cap_warnings;
             return false;
+        }
         TomlPatchEntry& p = patches[patch_count];
         str_copy_n(p.pack_path, sizeof(p.pack_path), norm, nlen);
         p.pack_path_len = static_cast<uint16_t>(nlen);
@@ -712,7 +962,7 @@ struct OverlayIndex {
         return true;
     }
 
-    bool register_site_edit(
+    DT_OVERLAY_NOINLINE bool register_site_edit(
         const char* raw_pack_path,
         const char* find_text, size_t find_len,
         const char* replace_text, size_t replace_len, bool has_replace,
@@ -722,8 +972,11 @@ struct OverlayIndex {
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
             return false;
-        if (site_edit_count >= kMaxSiteEdits)
+        if (site_edit_count >= kMaxSiteEdits) {
+            ++site_edits_dropped;
+            ++cap_warnings;
             return false;
+        }
         if (find_len >= kMaxSiteEditFind || replace_len >= kMaxSiteEditBody || append_len >= kMaxSiteEditBody)
             return false;
         if ((!find_text && find_len > 0) || (!replace_text && replace_len > 0) || (!append_text && append_len > 0))
@@ -736,8 +989,11 @@ struct OverlayIndex {
             return false;
 
         HashSlot* slot = find_or_insert_path_slot(norm, nlen);
-        if (!slot)
+        if (!slot) {
+            ++site_edits_dropped;
+            ++cap_warnings;
             return false;
+        }
 
         SiteEditEntry& e = site_edits[site_edit_count];
         str_copy_n(e.pack_path, sizeof(e.pack_path), norm, nlen);
@@ -765,12 +1021,25 @@ struct OverlayIndex {
     }
 
     /* Collect all TOML patches for `norm_path`, sorted in ascending (priority, sequence)
-     * order so higher-priority patches overwrite lower-priority keys cleanly. */
-    size_t collect_patches_ordered(const char* norm_path, size_t len, uint32_t* out_indices, size_t cap) const {
+     * order so higher-priority patches overwrite lower-priority keys cleanly.
+     * Sets `*out_truncated = true` if more patches match than fit in `cap`. */
+    DT_OVERLAY_NOINLINE size_t collect_patches_ordered(
+        const char* norm_path, size_t len, uint32_t* out_indices, size_t cap,
+        bool* out_truncated = nullptr
+    ) const {
+        if (out_truncated)
+            *out_truncated = false;
         size_t n = 0;
-        for (uint32_t i = 0; i < patch_count && n < cap; ++i) {
-            if (patches[i].pack_path_len == len && mem_eq(patches[i].pack_path, norm_path, len))
-                out_indices[n++] = i;
+        for (uint32_t i = 0; i < patch_count; ++i) {
+            if (patches[i].pack_path_len == len && mem_eq(patches[i].pack_path, norm_path, len)) {
+                if (n < cap) {
+                    out_indices[n++] = i;
+                } else {
+                    if (out_truncated)
+                        *out_truncated = true;
+                    break;
+                }
+            }
         }
         // Small insertion sort (typically 1..8 patches per file).
         for (size_t i = 1; i < n; ++i) {
@@ -792,11 +1061,23 @@ struct OverlayIndex {
     }
 
     /* Collect all SiteEditEntry records targeting `norm_path` in declared order. */
-    size_t collect_site_edits_ordered(const char* norm_path, size_t len, uint32_t* out_indices, size_t cap) const {
+    size_t collect_site_edits_ordered(
+        const char* norm_path, size_t len, uint32_t* out_indices, size_t cap,
+        bool* out_truncated = nullptr
+    ) const {
+        if (out_truncated)
+            *out_truncated = false;
         size_t n = 0;
-        for (uint32_t i = 0; i < site_edit_count && n < cap; ++i) {
-            if (site_edits[i].pack_path_len == len && mem_eq(site_edits[i].pack_path, norm_path, len))
-                out_indices[n++] = i;
+        for (uint32_t i = 0; i < site_edit_count; ++i) {
+            if (site_edits[i].pack_path_len == len && mem_eq(site_edits[i].pack_path, norm_path, len)) {
+                if (n < cap) {
+                    out_indices[n++] = i;
+                } else {
+                    if (out_truncated)
+                        *out_truncated = true;
+                    break;
+                }
+            }
         }
         return n;
     }
@@ -806,13 +1087,18 @@ struct OverlayIndex {
 // Deterministic, Comment-Preserving Key-Level TOML Merger
 // ============================================================================
 
+using TomlWarnFn = void (*)(const char* msg, void* ctx);
+
 struct TomlKeyOp {
-    const char* section;
-    size_t section_len;
-    const char* key;
-    size_t key_len;
-    const char* line;
-    size_t line_len;
+    const char* raw_section;
+    size_t raw_section_len;
+    uint32_t norm_sec_off;
+    uint16_t norm_sec_len;
+    uint32_t norm_key_off;
+    uint16_t norm_key_len;
+    const char* stmt;
+    size_t stmt_len;
+    bool is_delete;
     bool applied;
 };
 
@@ -823,6 +1109,11 @@ struct TomlAppendBlock {
 
 inline bool is_ws(char c) {
     return c == ' ' || c == '\t' || c == '\r';
+}
+
+inline bool is_toml_bare_key_char(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
 inline size_t strip_toml_comment(const char* line, size_t len) {
@@ -844,7 +1135,7 @@ inline size_t strip_toml_comment(const char* line, size_t len) {
     return len;
 }
 
-inline bool parse_toml_section_header(
+DT_OVERLAY_NOINLINE inline bool parse_toml_section_header(
     const char* line, size_t len,
     const char*& out_name, size_t& out_len,
     bool& out_is_array
@@ -878,11 +1169,137 @@ inline bool parse_toml_section_header(
     return false;
 }
 
-inline bool parse_toml_key_lhs(const char* line, size_t len, const char*& out_key, size_t& out_len) {
+/* Normalize a dotted/spaced/quoted TOML section or key name into canonical '\x1F'-delimited
+ * segment bytes so `[a . b]`, `[a.b]`, `["a"."b"]`, and `['a' . b]` compare equal while
+ * `["a.b"]` (single literal segment with dot) remains distinct from `[a.b]`. */
+DT_OVERLAY_NOINLINE inline bool normalize_toml_dotted_key(
+    const char* raw, size_t raw_len,
+    char* out, size_t cap, size_t& out_len
+) {
+    out_len = 0;
+    if (!out || cap == 0)
+        return false;
+    if (!raw || raw_len == 0)
+        return true;
+
+    size_t i = 0;
+    size_t w = 0;
+    bool first_seg = true;
+    while (i < raw_len) {
+        while (i < raw_len && is_ws(raw[i])) ++i;
+        if (i >= raw_len)
+            return false; // Trailing dot with no segment.
+        if (!first_seg) {
+            if (w >= cap) return false;
+            out[w++] = '\x1F';
+        }
+        first_seg = false;
+
+        const size_t seg_start_w = w;
+        if (raw[i] == '"') {
+            ++i;
+            bool closed = false;
+            while (i < raw_len) {
+                char c = raw[i++];
+                if (c == '\\') {
+                    if (i >= raw_len) return false;
+                    const char esc = raw[i++];
+                    if (esc == 'n') c = '\n';
+                    else if (esc == 'r') c = '\r';
+                    else if (esc == 't') c = '\t';
+                    else if (esc == 'b') c = '\b';
+                    else if (esc == 'f') c = '\f';
+                    else c = esc;
+                } else if (c == '"') {
+                    closed = true;
+                    break;
+                }
+                if (w >= cap) return false;
+                out[w++] = c;
+            }
+            if (!closed) return false;
+            if (w == seg_start_w) {
+                // Distinguish quoted empty segment "" from root section (len 0).
+                if (w >= cap) return false;
+                out[w++] = '\x1E';
+            }
+        } else if (raw[i] == '\'') {
+            ++i;
+            bool closed = false;
+            while (i < raw_len) {
+                const char c = raw[i++];
+                if (c == '\'') {
+                    closed = true;
+                    break;
+                }
+                if (w >= cap) return false;
+                out[w++] = c;
+            }
+            if (!closed) return false;
+            if (w == seg_start_w) {
+                if (w >= cap) return false;
+                out[w++] = '\x1E';
+            }
+        } else {
+            size_t seg_chars = 0;
+            while (i < raw_len && is_toml_bare_key_char(raw[i])) {
+                if (w >= cap) return false;
+                out[w++] = raw[i++];
+                ++seg_chars;
+            }
+            if (seg_chars == 0) return false;
+        }
+
+        while (i < raw_len && is_ws(raw[i])) ++i;
+        if (i < raw_len) {
+            if (raw[i] != '.')
+                return false;
+            ++i;
+            if (i >= raw_len)
+                return false;
+        }
+    }
+    out_len = w;
+    return true;
+}
+
+DT_OVERLAY_NOINLINE inline void normalize_toml_key_fallback(
+    const char* raw, size_t raw_len,
+    char* out, size_t cap, size_t& out_len
+) {
+    if (normalize_toml_dotted_key(raw, raw_len, out, cap, out_len))
+        return;
+    size_t s = 0;
+    size_t e = raw_len;
+    while (s < e && is_ws(raw[s])) ++s;
+    while (e > s && is_ws(raw[e - 1])) --e;
+    const size_t n = (e - s) < cap ? (e - s) : cap;
+    for (size_t i = 0; i < n; ++i)
+        out[i] = raw[s + i];
+    out_len = n;
+}
+
+inline bool is_toml_subtable(
+    const char* sec_norm, size_t sec_len,
+    const char* parent_norm, size_t parent_len
+) {
+    return parent_len > 0 && sec_len > parent_len
+        && sec_norm[parent_len] == '\x1F'
+        && mem_eq(sec_norm, parent_norm, parent_len);
+}
+
+DT_OVERLAY_NOINLINE inline bool parse_toml_key_lhs_eq(
+    const char* line, size_t len,
+    const char*& out_key, size_t& out_len,
+    size_t& out_eq_off
+) {
     size_t s = 0;
     size_t e = strip_toml_comment(line, len);
     while (s < e && is_ws(line[s])) ++s;
-    if (s >= e || line[s] == '[')
+    if (s >= e)
+        return false;
+    // A TOML key must start with a bare-key char, '"', or '\'' (never '[', '{', ',', etc.).
+    if (!is_toml_bare_key_char(line[s]) && line[s] != '"' && line[s] != '\'')
         return false;
     bool in_dq = false;
     bool in_sq = false;
@@ -908,15 +1325,190 @@ inline bool parse_toml_key_lhs(const char* line, size_t len, const char*& out_ke
         return false;
     out_key = line + s;
     out_len = ke - s;
+    out_eq_off = eq;
     return true;
 }
 
-inline bool buf_append(char* out, size_t cap, size_t& pos, const char* src, size_t len) {
+inline bool parse_toml_key_lhs(const char* line, size_t len, const char*& out_key, size_t& out_len) {
+    size_t eq_off = 0;
+    return parse_toml_key_lhs_eq(line, len, out_key, out_len, eq_off);
+}
+
+/* Scan the RHS of a TOML key assignment starting at `text[val_start]` across continuation
+ * lines while tracking '['/']', '{'/'}', basic/literal strings, multiline """ / ''' strings,
+ * and '# comments'. Returns the end of the final line (excluding trailing '\r') in
+ * `out_stmt_raw_end` and the start of the following line in `out_next_pos`. */
+DT_OVERLAY_NOINLINE inline void scan_toml_value_end(
+    const char* text, size_t len, size_t val_start,
+    size_t& out_stmt_raw_end, size_t& out_next_pos,
+    bool& out_multiline
+) {
+    enum class ValStrState : uint8_t { None = 0, Basic, Literal, MultiBasic, MultiLiteral };
+    ValStrState sstate = ValStrState::None;
+    int bracket_depth = 0;
+    int brace_depth = 0;
+    bool in_comment = false;
+    size_t line_count = 1;
+    size_t i = val_start;
+
+    while (i < len) {
+        const char c = text[i];
+        if (c == '\n') {
+            in_comment = false;
+            if (sstate == ValStrState::Basic || sstate == ValStrState::Literal)
+                sstate = ValStrState::None;
+            if (sstate == ValStrState::None && bracket_depth == 0 && brace_depth == 0) {
+                out_stmt_raw_end = (i > val_start && text[i - 1] == '\r') ? (i - 1) : i;
+                out_next_pos = i + 1;
+                out_multiline = (line_count > 1);
+                return;
+            }
+            ++line_count;
+            ++i;
+            continue;
+        }
+        if (in_comment) {
+            ++i;
+            continue;
+        }
+
+        switch (sstate) {
+        case ValStrState::None:
+            if (c == '#') {
+                in_comment = true;
+                ++i;
+            } else if (c == '"') {
+                if (i + 2 < len && text[i + 1] == '"' && text[i + 2] == '"') {
+                    sstate = ValStrState::MultiBasic;
+                    i += 3;
+                } else {
+                    sstate = ValStrState::Basic;
+                    ++i;
+                }
+            } else if (c == '\'') {
+                if (i + 2 < len && text[i + 1] == '\'' && text[i + 2] == '\'') {
+                    sstate = ValStrState::MultiLiteral;
+                    i += 3;
+                } else {
+                    sstate = ValStrState::Literal;
+                    ++i;
+                }
+            } else if (c == '[') {
+                ++bracket_depth;
+                ++i;
+            } else if (c == ']') {
+                if (bracket_depth > 0) --bracket_depth;
+                ++i;
+            } else if (c == '{') {
+                ++brace_depth;
+                ++i;
+            } else if (c == '}') {
+                if (brace_depth > 0) --brace_depth;
+                ++i;
+            } else {
+                ++i;
+            }
+            break;
+
+        case ValStrState::Basic:
+            if (c == '\\') {
+                if (i + 1 < len && text[i + 1] != '\n')
+                    i += 2;
+                else
+                    ++i;
+            } else if (c == '"') {
+                sstate = ValStrState::None;
+                ++i;
+            } else {
+                ++i;
+            }
+            break;
+
+        case ValStrState::Literal:
+            if (c == '\'')
+                sstate = ValStrState::None;
+            ++i;
+            break;
+
+        case ValStrState::MultiBasic:
+            if (c == '\\') {
+                if (i + 1 < len) {
+                    if (text[i + 1] == '\n') {
+                        ++line_count;
+                        i += 2;
+                    } else if (text[i + 1] == '\r' && i + 2 < len && text[i + 2] == '\n') {
+                        ++line_count;
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                } else {
+                    ++i;
+                }
+            } else if (c == '"') {
+                size_t q = 0;
+                while (i + q < len && text[i + q] == '"')
+                    ++q;
+                if (q >= 3u) {
+                    i += (q <= 5u) ? q : 3u;
+                    sstate = ValStrState::None;
+                } else {
+                    i += q;
+                }
+            } else {
+                ++i;
+            }
+            break;
+
+        case ValStrState::MultiLiteral:
+            if (c == '\'') {
+                size_t q = 0;
+                while (i + q < len && text[i + q] == '\'')
+                    ++q;
+                if (q >= 3u) {
+                    i += (q <= 5u) ? q : 3u;
+                    sstate = ValStrState::None;
+                } else {
+                    i += q;
+                }
+            } else {
+                ++i;
+            }
+            break;
+        }
+    }
+
+    out_stmt_raw_end = (len > val_start && text[len - 1] == '\r') ? (len - 1) : len;
+    out_next_pos = len;
+    out_multiline = (line_count > 1);
+}
+
+inline bool is_delete_sentinel_rhs(const char* rhs, size_t rhs_len) {
+    size_t s = 0;
+    size_t e = strip_toml_comment(rhs, rhs_len);
+    while (s < e && is_ws(rhs[s])) ++s;
+    while (e > s && is_ws(rhs[e - 1])) --e;
+    const size_t slen = sizeof(kTomlDeleteSentinel) - 1u;
+    return (e - s) == slen && mem_eq(rhs + s, kTomlDeleteSentinel, slen);
+}
+
+DT_OVERLAY_NOINLINE inline bool buf_append(char* out, size_t cap, size_t& pos, const char* src, size_t len) {
     if (pos + len > cap)
         return false;
     for (size_t i = 0; i < len; ++i)
         out[pos + i] = src[i];
     pos += len;
+    return true;
+}
+
+DT_OVERLAY_NOINLINE inline bool buf_append_lf(char* out, size_t cap, size_t& pos, const char* src, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (src[i] == '\r' && i + 1 < len && src[i + 1] == '\n')
+            continue;
+        if (pos + 1 > cap)
+            return false;
+        out[pos++] = src[i];
+    }
     return true;
 }
 
@@ -930,23 +1522,53 @@ inline bool buf_append_char(char* out, size_t cap, size_t& pos, char c) {
 struct TomlMergeScratch {
     TomlKeyOp ops[kMaxTomlOps];
     TomlAppendBlock appends[kMaxTomlAppends];
+    char norm_pool[kTomlNormPoolCap];
+    size_t norm_pool_used;
+
+    // Working normalization buffers kept in scratch so merge_toml_text stack stays << 1 KiB.
+    char cur_norm_sec[kMaxNormKeyLen];
+    char arr_norm_sec[kMaxNormKeyLen];
+    char tmp_norm_sec[kMaxNormKeyLen];
+    char tmp_norm_key[kMaxNormKeyLen];
+
+    // Diagnostic counters reset on every merge_toml_text() invocation.
+    uint32_t ops_truncated;
+    uint32_t appends_truncated;
+    uint32_t norm_pool_overflow;
+    uint32_t buffer_overflow;
 };
 
 /* Apply a key-level TOML patch onto `base` into `out[0..out_cap)`.
- *  - Replaces matching `[section]` + `key = ...` lines in place
- *  - Inserts new keys for existing `[section]` blocks right before the next header
- *  - Appends brand new `[section]` blocks and all `[[array_table]]` blocks cleanly at EOF.
+ *  - Tracks nested '['/']', '{'/'}', and multiline """ / ''' strings in both base and patch
+ *  - Replaces single-line and multiline key values cleanly without leaving orphaned lines
+ *  - Supports explicit key deletion via `key = __DT_DELETE__`
+ *  - Normalizes dotted/spaced/quoted sections & keys (`[a . b]` == `[a.b]`, `["a"]` == `[a]`)
+ *  - Preserves `[array_table.subtable]` nesting inside `[[array_table]]` append blocks
+ *  - Reports cap overflows via scratch counters + optional `warn_cb` instead of silent truncation.
  * Caller passes a `TomlMergeScratch` (heap/static) so Win64 freestanding stack frames stay << 4 KiB. */
-inline bool merge_toml_text(
+DT_OVERLAY_NOINLINE inline bool merge_toml_text(
     const char* base, size_t base_len,
     const char* patch, size_t patch_len,
     char* out, size_t out_cap,
     size_t& out_len,
-    TomlMergeScratch* scratch
+    TomlMergeScratch* scratch,
+    TomlWarnFn warn_cb = nullptr,
+    void* warn_ctx = nullptr
 ) {
     out_len = 0;
     if (!out || out_cap == 0 || !scratch)
         return false;
+
+    scratch->norm_pool_used = 0;
+    scratch->ops_truncated = 0;
+    scratch->appends_truncated = 0;
+    scratch->norm_pool_overflow = 0;
+    scratch->buffer_overflow = 0;
+
+    auto emit_warn = [&](const char* msg) {
+        if (warn_cb)
+            warn_cb(msg, warn_ctx);
+    };
 
     // Strip optional UTF-8 BOM from base and patch inputs.
     if (base && base_len >= 3u
@@ -964,16 +1586,32 @@ inline bool merge_toml_text(
         patch_len -= 3;
     }
 
+    auto alloc_norm = [&](const char* src, size_t len, uint32_t& out_off) -> bool {
+        if (scratch->norm_pool_used + len > kTomlNormPoolCap) {
+            ++scratch->norm_pool_overflow;
+            emit_warn("TOML merge normalized key pool exhausted; skipping patch safely");
+            return false;
+        }
+        out_off = static_cast<uint32_t>(scratch->norm_pool_used);
+        for (size_t i = 0; i < len; ++i)
+            scratch->norm_pool[scratch->norm_pool_used++] = src[i];
+        return true;
+    };
+
     TomlKeyOp* ops = scratch->ops;
     size_t op_count = 0;
     TomlAppendBlock* appends = scratch->appends;
     size_t append_count = 0;
 
-    // 1. Parse patch into key-override operations + [[array_table]] append blocks.
-    const char* cur_sec = "";
-    size_t cur_sec_len = 0;
+    // 1. Parse patch into key-override/delete operations + [[array_table]] append blocks
+    //    (preserving nested [array_table.subtable] headers inside their parent array block).
+    const char* cur_raw_sec = "";
+    size_t cur_raw_sec_len = 0;
+    size_t cur_norm_sec_len = 0;
     bool in_array_block = false;
     size_t array_block_start = 0;
+    size_t arr_norm_sec_len = 0;
+
     size_t ppos = 0;
     while (ppos < patch_len) {
         const size_t line_start = ppos;
@@ -983,76 +1621,146 @@ inline bool merge_toml_text(
         size_t raw_len = eol - line_start;
         if (raw_len > 0 && patch[line_start + raw_len - 1] == '\r')
             --raw_len;
-        ppos = (eol < patch_len) ? (eol + 1) : eol;
+        const size_t next_line = (eol < patch_len) ? (eol + 1) : eol;
 
         const char* sec_name = nullptr;
         size_t sec_len = 0;
         bool is_arr = false;
         if (parse_toml_section_header(patch + line_start, raw_len, sec_name, sec_len, is_arr)) {
-            if (in_array_block && append_count < kMaxTomlAppends) {
-                appends[append_count++] = {patch + array_block_start, line_start - array_block_start};
+            size_t sn_len = 0;
+            normalize_toml_key_fallback(sec_name, sec_len, scratch->tmp_norm_sec, kMaxNormKeyLen, sn_len);
+
+            if (in_array_block) {
+                if (is_toml_subtable(scratch->tmp_norm_sec, sn_len, scratch->arr_norm_sec, arr_norm_sec_len)) {
+                    // Keep [array.subtable] / [[array.subtable]] nested inside its [[array]] block!
+                    ppos = next_line;
+                    continue;
+                }
+                if (append_count < kMaxTomlAppends) {
+                    appends[append_count++] = {patch + array_block_start, line_start - array_block_start};
+                } else {
+                    ++scratch->appends_truncated;
+                    emit_warn("TOML merge exceeded kMaxTomlAppends cap; skipping patch safely");
+                    return false;
+                }
+                in_array_block = false;
             }
+
             if (is_arr) {
                 in_array_block = true;
                 array_block_start = line_start;
+                for (size_t k = 0; k < sn_len; ++k)
+                    scratch->arr_norm_sec[k] = scratch->tmp_norm_sec[k];
+                arr_norm_sec_len = sn_len;
             } else {
-                in_array_block = false;
-                cur_sec = sec_name;
-                cur_sec_len = sec_len;
+                cur_raw_sec = sec_name;
+                cur_raw_sec_len = sec_len;
+                for (size_t k = 0; k < sn_len; ++k)
+                    scratch->cur_norm_sec[k] = scratch->tmp_norm_sec[k];
+                cur_norm_sec_len = sn_len;
             }
+            ppos = next_line;
             continue;
         }
-        if (in_array_block)
-            continue;
 
         const char* key_ptr = nullptr;
         size_t key_len = 0;
-        if (parse_toml_key_lhs(patch + line_start, raw_len, key_ptr, key_len)) {
-            // Trim leading/trailing spaces around patch assignment line.
+        size_t eq_off = 0;
+        if (parse_toml_key_lhs_eq(patch + line_start, raw_len, key_ptr, key_len, eq_off)) {
+            size_t stmt_raw_end = 0;
+            size_t next_pos = next_line;
+            bool is_multi = false;
+            scan_toml_value_end(patch, patch_len, line_start + eq_off + 1, stmt_raw_end, next_pos, is_multi);
+            ppos = next_pos;
+
+            if (in_array_block)
+                continue;
+
             size_t ls = 0;
-            size_t le = raw_len;
-            while (ls < le && is_ws(patch[line_start + ls])) ++ls;
-            while (le > ls && is_ws(patch[line_start + le - 1])) --le;
-            // Deduplicate if same section+key appears twice in the same patch (last wins).
+            while (line_start + ls < stmt_raw_end && is_ws(patch[line_start + ls]))
+                ++ls;
+            size_t stmt_start = line_start + ls;
+            size_t stmt_end = stmt_raw_end;
+            while (stmt_end > stmt_start && is_ws(patch[stmt_end - 1]))
+                --stmt_end;
+
+            size_t kn_len = 0;
+            normalize_toml_key_fallback(key_ptr, key_len, scratch->tmp_norm_key, kMaxNormKeyLen, kn_len);
+            const bool is_del = !is_multi
+                && is_delete_sentinel_rhs(patch + line_start + eq_off + 1, stmt_raw_end - (line_start + eq_off + 1));
+
+            // Deduplicate if same normalized section+key appears twice in the same patch (last wins).
             bool replaced = false;
             for (size_t i = 0; i < op_count; ++i) {
-                if (ops[i].section_len == cur_sec_len && ops[i].key_len == key_len
-                    && mem_eq(ops[i].section, cur_sec, cur_sec_len)
-                    && mem_eq(ops[i].key, key_ptr, key_len)) {
-                    ops[i].line = patch + line_start + ls;
-                    ops[i].line_len = le - ls;
+                if (ops[i].norm_sec_len == cur_norm_sec_len && ops[i].norm_key_len == kn_len
+                    && mem_eq(scratch->norm_pool + ops[i].norm_sec_off, scratch->cur_norm_sec, cur_norm_sec_len)
+                    && mem_eq(scratch->norm_pool + ops[i].norm_key_off, scratch->tmp_norm_key, kn_len)) {
+                    ops[i].stmt = patch + stmt_start;
+                    ops[i].stmt_len = stmt_end - stmt_start;
+                    ops[i].is_delete = is_del;
                     replaced = true;
                     break;
                 }
             }
             if (!replaced) {
-                if (op_count >= kMaxTomlOps)
+                if (op_count >= kMaxTomlOps) {
+                    ++scratch->ops_truncated;
+                    emit_warn("TOML merge exceeded kMaxTomlOps cap; skipping patch safely");
                     return false;
-                ops[op_count++] = {cur_sec, cur_sec_len, key_ptr, key_len, patch + line_start + ls, le - ls, false};
+                }
+                uint32_t sec_off = 0;
+                uint32_t key_off = 0;
+                if (!alloc_norm(scratch->cur_norm_sec, cur_norm_sec_len, sec_off)
+                    || !alloc_norm(scratch->tmp_norm_key, kn_len, key_off))
+                    return false;
+                ops[op_count++] = {
+                    cur_raw_sec, cur_raw_sec_len,
+                    sec_off, static_cast<uint16_t>(cur_norm_sec_len),
+                    key_off, static_cast<uint16_t>(kn_len),
+                    patch + stmt_start, stmt_end - stmt_start,
+                    is_del, false
+                };
             }
+            continue;
         }
-    }
-    if (in_array_block && append_count < kMaxTomlAppends) {
-        appends[append_count++] = {patch + array_block_start, patch_len - array_block_start};
+
+        ppos = next_line;
     }
 
-    // 2. Stream base TOML line-by-line, replacing matching keys and inserting new keys at section end.
-    auto flush_section_additions = [&](const char* sec, size_t slen, size_t& wpos) -> bool {
+    if (in_array_block) {
+        if (append_count < kMaxTomlAppends) {
+            appends[append_count++] = {patch + array_block_start, patch_len - array_block_start};
+        } else {
+            ++scratch->appends_truncated;
+            emit_warn("TOML merge exceeded kMaxTomlAppends cap; skipping patch safely");
+            return false;
+        }
+    }
+
+    // 2. Stream base TOML statement-by-statement, replacing or deleting single-line & multiline
+    //    keys cleanly and inserting new keys before the next section header.
+    auto flush_section_additions = [&](const char* sec_norm, size_t slen, size_t& wpos) -> bool {
         for (size_t i = 0; i < op_count; ++i) {
-            if (!ops[i].applied && ops[i].section_len == slen && mem_eq(ops[i].section, sec, slen)) {
-                if (!buf_append(out, out_cap, wpos, ops[i].line, ops[i].line_len)
-                    || !buf_append_char(out, out_cap, wpos, '\n'))
-                    return false;
+            if (!ops[i].applied && ops[i].norm_sec_len == slen
+                && mem_eq(scratch->norm_pool + ops[i].norm_sec_off, sec_norm, slen)) {
                 ops[i].applied = true;
+                if (ops[i].is_delete)
+                    continue;
+                if (!buf_append_lf(out, out_cap, wpos, ops[i].stmt, ops[i].stmt_len)
+                    || !buf_append_char(out, out_cap, wpos, '\n')) {
+                    ++scratch->buffer_overflow;
+                    emit_warn("TOML merge output buffer overflow");
+                    return false;
+                }
             }
         }
         return true;
     };
 
     size_t wpos = 0;
-    const char* bsec = "";
-    size_t bsec_len = 0;
+    size_t bsec_norm_len = 0;
     bool base_in_array = false;
+    size_t barr_norm_len = 0;
     size_t bpos = 0;
     while (bpos < base_len) {
         const size_t line_start = bpos;
@@ -1063,101 +1771,184 @@ inline bool merge_toml_text(
         size_t raw_len = eol - line_start;
         if (raw_len > 0 && base[line_start + raw_len - 1] == '\r')
             --raw_len;
-        bpos = had_nl ? (eol + 1) : eol;
+        const size_t next_line = had_nl ? (eol + 1) : eol;
 
         const char* sec_name = nullptr;
         size_t sec_len = 0;
         bool is_arr = false;
         if (parse_toml_section_header(base + line_start, raw_len, sec_name, sec_len, is_arr)) {
+            size_t sn_len = 0;
+            normalize_toml_key_fallback(sec_name, sec_len, scratch->tmp_norm_sec, kMaxNormKeyLen, sn_len);
+
+            if (base_in_array && is_toml_subtable(scratch->tmp_norm_sec, sn_len, scratch->arr_norm_sec, barr_norm_len)) {
+                if (!buf_append(out, out_cap, wpos, base + line_start, raw_len)
+                    || !buf_append_char(out, out_cap, wpos, '\n')) {
+                    ++scratch->buffer_overflow;
+                    emit_warn("TOML merge output buffer overflow");
+                    return false;
+                }
+                bpos = next_line;
+                continue;
+            }
+
             if (!base_in_array) {
-                if (!flush_section_additions(bsec, bsec_len, wpos))
+                if (!flush_section_additions(scratch->cur_norm_sec, bsec_norm_len, wpos))
                     return false;
             }
             if (!buf_append(out, out_cap, wpos, base + line_start, raw_len)
-                || !buf_append_char(out, out_cap, wpos, '\n'))
+                || !buf_append_char(out, out_cap, wpos, '\n')) {
+                ++scratch->buffer_overflow;
+                emit_warn("TOML merge output buffer overflow");
                 return false;
+            }
             base_in_array = is_arr;
-            if (!is_arr) {
-                bsec = sec_name;
-                bsec_len = sec_len;
+            if (is_arr) {
+                for (size_t k = 0; k < sn_len; ++k)
+                    scratch->arr_norm_sec[k] = scratch->tmp_norm_sec[k];
+                barr_norm_len = sn_len;
+            } else {
+                for (size_t k = 0; k < sn_len; ++k)
+                    scratch->cur_norm_sec[k] = scratch->tmp_norm_sec[k];
+                bsec_norm_len = sn_len;
+            }
+            bpos = next_line;
+            continue;
+        }
+
+        const char* key_ptr = nullptr;
+        size_t key_len = 0;
+        size_t eq_off = 0;
+        if (parse_toml_key_lhs_eq(base + line_start, raw_len, key_ptr, key_len, eq_off)) {
+            size_t stmt_raw_end = 0;
+            size_t next_pos = next_line;
+            bool is_multi = false;
+            scan_toml_value_end(base, base_len, line_start + eq_off + 1, stmt_raw_end, next_pos, is_multi);
+            const bool stmt_had_nl = (next_pos > stmt_raw_end && base[next_pos - 1] == '\n');
+            bpos = next_pos;
+
+            if (!base_in_array) {
+                size_t kn_len = 0;
+                normalize_toml_key_fallback(key_ptr, key_len, scratch->tmp_norm_key, kMaxNormKeyLen, kn_len);
+                bool matched = false;
+                for (size_t i = 0; i < op_count; ++i) {
+                    if (ops[i].norm_sec_len == bsec_norm_len && ops[i].norm_key_len == kn_len
+                        && mem_eq(scratch->norm_pool + ops[i].norm_sec_off, scratch->cur_norm_sec, bsec_norm_len)
+                        && mem_eq(scratch->norm_pool + ops[i].norm_key_off, scratch->tmp_norm_key, kn_len)) {
+                        ops[i].applied = true;
+                        matched = true;
+                        if (!ops[i].is_delete) {
+                            if (!buf_append_lf(out, out_cap, wpos, ops[i].stmt, ops[i].stmt_len)
+                                || !buf_append_char(out, out_cap, wpos, '\n')) {
+                                ++scratch->buffer_overflow;
+                                emit_warn("TOML merge output buffer overflow");
+                                return false;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (matched)
+                    continue;
+            }
+
+            if (!buf_append_lf(out, out_cap, wpos, base + line_start, stmt_raw_end - line_start)) {
+                ++scratch->buffer_overflow;
+                emit_warn("TOML merge output buffer overflow");
+                return false;
+            }
+            if (stmt_had_nl || bpos < base_len) {
+                if (!buf_append_char(out, out_cap, wpos, '\n')) {
+                    ++scratch->buffer_overflow;
+                    emit_warn("TOML merge output buffer overflow");
+                    return false;
+                }
             }
             continue;
         }
 
-        if (!base_in_array) {
-            const char* key_ptr = nullptr;
-            size_t key_len = 0;
-            if (parse_toml_key_lhs(base + line_start, raw_len, key_ptr, key_len)) {
-                bool replaced = false;
-                for (size_t i = 0; i < op_count; ++i) {
-                    if (ops[i].section_len == bsec_len && ops[i].key_len == key_len
-                        && mem_eq(ops[i].section, bsec, bsec_len)
-                        && mem_eq(ops[i].key, key_ptr, key_len)) {
-                        if (!buf_append(out, out_cap, wpos, ops[i].line, ops[i].line_len)
-                            || !buf_append_char(out, out_cap, wpos, '\n'))
-                            return false;
-                        ops[i].applied = true;
-                        replaced = true;
-                        break;
-                    }
-                }
-                if (replaced)
-                    continue;
-            }
-        }
-
-        if (!buf_append(out, out_cap, wpos, base + line_start, raw_len))
+        bpos = next_line;
+        if (!buf_append(out, out_cap, wpos, base + line_start, raw_len)) {
+            ++scratch->buffer_overflow;
+            emit_warn("TOML merge output buffer overflow");
             return false;
+        }
         if (had_nl || bpos < base_len) {
-            if (!buf_append_char(out, out_cap, wpos, '\n'))
+            if (!buf_append_char(out, out_cap, wpos, '\n')) {
+                ++scratch->buffer_overflow;
+                emit_warn("TOML merge output buffer overflow");
                 return false;
+            }
         }
     }
 
     if (wpos > 0 && out[wpos - 1] != '\n') {
-        if (!buf_append_char(out, out_cap, wpos, '\n'))
+        if (!buf_append_char(out, out_cap, wpos, '\n')) {
+            ++scratch->buffer_overflow;
+            emit_warn("TOML merge output buffer overflow");
             return false;
+        }
     }
 
     // Flush additions for the final base section.
     if (!base_in_array) {
-        if (!flush_section_additions(bsec, bsec_len, wpos))
+        if (!flush_section_additions(scratch->cur_norm_sec, bsec_norm_len, wpos))
             return false;
     }
 
-    // 3. Emit any brand-new [sections] that did not exist in `base`.
+    // 3. Emit any brand-new [sections] that did not exist in `base` (skipping delete-only ops).
     for (size_t i = 0; i < op_count; ++i) {
         if (ops[i].applied)
             continue;
-        const char* sec = ops[i].section;
-        const size_t slen = ops[i].section_len;
-        if (slen > 0) {
+        if (ops[i].is_delete) {
+            ops[i].applied = true;
+            continue;
+        }
+        const char* raw_sec = ops[i].raw_section;
+        const size_t raw_slen = ops[i].raw_section_len;
+        const char* norm_sec = scratch->norm_pool + ops[i].norm_sec_off;
+        const size_t norm_slen = ops[i].norm_sec_len;
+        if (raw_slen > 0) {
             if (wpos > 0 && out[wpos - 1] != '\n') {
-                if (!buf_append_char(out, out_cap, wpos, '\n'))
+                if (!buf_append_char(out, out_cap, wpos, '\n')) {
+                    ++scratch->buffer_overflow;
+                    emit_warn("TOML merge output buffer overflow");
                     return false;
+                }
             }
             if (!buf_append_char(out, out_cap, wpos, '\n')
                 || !buf_append_char(out, out_cap, wpos, '[')
-                || !buf_append(out, out_cap, wpos, sec, slen)
-                || !buf_append(out, out_cap, wpos, "]\n", 2))
+                || !buf_append(out, out_cap, wpos, raw_sec, raw_slen)
+                || !buf_append(out, out_cap, wpos, "]\n", 2)) {
+                ++scratch->buffer_overflow;
+                emit_warn("TOML merge output buffer overflow");
                 return false;
+            }
         }
-        if (!flush_section_additions(sec, slen, wpos))
+        if (!flush_section_additions(norm_sec, norm_slen, wpos))
             return false;
     }
 
-    // 4. Emit appended [[array_table]] blocks verbatim.
+    // 4. Emit appended [[array_table]] blocks verbatim (including nested [array_table.subtable] blocks).
     for (size_t i = 0; i < append_count; ++i) {
         if (wpos > 0 && out[wpos - 1] != '\n') {
-            if (!buf_append_char(out, out_cap, wpos, '\n'))
+            if (!buf_append_char(out, out_cap, wpos, '\n')) {
+                ++scratch->buffer_overflow;
+                emit_warn("TOML merge output buffer overflow");
                 return false;
+            }
         }
         if (!buf_append_char(out, out_cap, wpos, '\n')
-            || !buf_append(out, out_cap, wpos, appends[i].data, appends[i].len))
+            || !buf_append_lf(out, out_cap, wpos, appends[i].data, appends[i].len)) {
+            ++scratch->buffer_overflow;
+            emit_warn("TOML merge output buffer overflow");
             return false;
+        }
         if (wpos > 0 && out[wpos - 1] != '\n') {
-            if (!buf_append_char(out, out_cap, wpos, '\n'))
+            if (!buf_append_char(out, out_cap, wpos, '\n')) {
+                ++scratch->buffer_overflow;
+                emit_warn("TOML merge output buffer overflow");
                 return false;
+            }
         }
     }
 
@@ -1419,7 +2210,7 @@ struct OverlayRootSpec {
  * Safely normalizes each [[overlay]] relative path under game_dir, rejecting `..`
  * traversal, drive letters, UNC/absolute escapes, and malformed/truncated entries.
  * Returns accepted enabled entries sorted in ascending (priority, sequence) order. */
-inline size_t parse_order_toml(
+DT_OVERLAY_NOINLINE inline size_t parse_order_toml(
     const char* text,
     size_t len,
     OverlayRootSpec* out_roots,
@@ -1578,7 +2369,7 @@ inline size_t parse_order_toml(
 /* Parse <game_dir>/dt_overlays/site_edits.toml directly into `index.site_edits[]`.
  * Uses `index.site_edits[index.site_edit_count]` as staging storage so the stack frame
  * stays tiny (<< 1 KiB). Returns the number of valid [[site_edit]] entries added. */
-inline size_t parse_site_edits_toml(const char* text, size_t len, OverlayIndex& index) {
+DT_OVERLAY_NOINLINE inline size_t parse_site_edits_toml(const char* text, size_t len, OverlayIndex& index) {
     if (!text || len == 0)
         return 0;
 
@@ -1734,7 +2525,7 @@ inline size_t parse_site_edits_toml(const char* text, size_t len, OverlayIndex& 
  *  - If `edit.append_len > 0`: appends cleanly, adding a leading '\n' if the buffer is
  *    non-empty and does not already end with '\n'.
  * Returns true when an edit was produced (with `out_len` set), false if skipped or out of space. */
-inline bool apply_site_edit(
+DT_OVERLAY_NOINLINE inline bool apply_site_edit(
     const char* src, size_t src_len,
     const SiteEditEntry& edit,
     char* out, size_t out_cap,
@@ -1926,7 +2717,7 @@ inline void gcc_string_init_empty(GccString* s) {
     s->local_buf[0] = '\0';
 }
 
-inline bool gcc_string_assign(
+DT_OVERLAY_NOINLINE inline bool gcc_string_assign(
     GccString* s,
     const void* data,
     size_t len,
