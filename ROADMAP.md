@@ -95,3 +95,30 @@ next steps:
   (as occurred for 6 of 25 shaders on `27184849`), evaluate shipping clean-room
   HLSL detail modules + local DXIL IR composition so shader packs can adapt
   without waiting for a new `.dxilpatch` delta release.
+- **Third-party loader coexistence & overlay survival follow-ups (TODO).**
+  `v0.5.0`–`v0.5.1` already cover dynamic chainload forwarding (`ModLoaderApi`,
+  `ModLoaderNoticeBottom`, `ModLoaderVersion`), `dt_mods/` namespace isolation,
+  universal multi-kind archive import/deployment (`official`, `map`, `overlay`,
+  `community`, `proxy_version`, `proxy_winmm`), and `asset-overlay` v0.2.0
+  (`dt_overlays/order.toml`, full-`.toml` key-level merging, `[[site_edit]]`,
+  and fail-closed AOB `ReadPackOrFile` loose-file survival). Remaining items to
+  look into:
+  - *Chainload shared hook-site & live verification*: live-test a chainloaded
+    third-party `version.dll` plus third-party code mods alongside our full
+    plugin stack, and evaluate handling the shared Build `27184849` call sites
+    (`0x7C9336 -> 0x7A1160` camera update, `0x7D2C71 -> 0x12F1760` Forward
+    Station board) as well as unknown-build AOB `ReadPackOrFile` prologue
+    overlap.
+  - *Host diagnostics & callback resilience*: extract Dirt Town's embedded
+    12-hex commit build ID from `.rdata` in `version.dll` for unknown-build
+    logging/diagnostics, and evaluate fault-isolation guards around
+    host-dispatched third-party UI callbacks.
+  - *`asset-overlay` survival & authoring polish*: evaluate key-level `.toml`
+    merges and `[[site_edit]]` application during unknown-build AOB survival
+    mode (currently loose-file path redirects only), an optional one-time
+    `read <path>` discovery log toggle for mod authors, and optional standalone
+    `mod.toml` drop-in discovery when running without the desktop loader.
+  - *Native legacy `[[catalog]]` / third-party event-bus evaluation*: keep
+    deprioritized behind the Two-Lane Official `format = 1` modding path plus
+    `[chainload]` coexistence unless a concrete gap remains once official
+    modding promotes to `public`.
