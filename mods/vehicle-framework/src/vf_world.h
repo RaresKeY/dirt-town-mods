@@ -2157,7 +2157,8 @@ struct VehicleFrameworkWorld {
                 const bool active_backdrag = edge_engaged && !active_scoop
                     && (v_fwd_now < -0.15f) && (bkt_pitch >= -0.05f && bkt_pitch <= 0.95f);
 
-                if (active_scoop && terrain_dig_fn) {
+                const float room_m3 = maxf(0.0f, cap_m3 - v.bucket_load_m3);
+                if (active_scoop && terrain_dig_fn && room_m3 > 0.002f) {
                     if (v.last_has_cutting_edge) {
                         float total_carved = 0.0f;
                         uint32_t carved_mat = v.bucket_mat_id;
@@ -2167,26 +2168,26 @@ struct VehicleFrameworkWorld {
                             const float carved_k = terrain_dig_fn(
                                 static_cast<double>(ep.x),
                                 static_cast<double>(ep.z),
-                                ep.y, 0.24f, &carved_mat, terrain_edit_ctx);
+                                ep.y, 0.28f, &carved_mat, terrain_edit_ctx);
                             if (carved_k > 1e-5f) {
                                 v.bucket_mat_id = carved_mat;
                                 total_carved += carved_k;
                             }
                         }
                         if (total_carved > 1e-4f) {
-                            v.bucket_load_m3 += total_carved;
-                            if (v.bucket_load_m3 > cap_m3 && terrain_deposit_fn) {
-                                const float spill = v.bucket_load_m3 - cap_m3;
+                            // Fill cleanly up to rated capacity; never pump overflow into narrow spikes in front of the lip!
+                            const float new_load = v.bucket_load_m3 + total_carved;
+                            if (new_load > cap_m3 && terrain_deposit_fn) {
+                                const float spill = minf(new_load - cap_m3, 0.015f);
                                 v.bucket_load_m3 = cap_m3;
                                 const Vec3 vf = basis.forward();
-                                const float each = spill / 3.0f;
-                                for (uint32_t k = 1u; k <= 3u; ++k) {
-                                    const Vec3& ep = v.last_edge_world[k];
-                                    terrain_deposit_fn(
-                                        static_cast<double>(ep.x) + vf.x * 0.30,
-                                        static_cast<double>(ep.z) + vf.z * 0.30,
-                                        0.30f, v.bucket_mat_id, each, terrain_edit_ctx);
-                                }
+                                const Vec3& ep = v.last_edge_world[2];
+                                terrain_deposit_fn(
+                                    static_cast<double>(ep.x) + vf.x * 0.45,
+                                    static_cast<double>(ep.z) + vf.z * 0.45,
+                                    0.72f, v.bucket_mat_id, spill, terrain_edit_ctx);
+                            } else {
+                                v.bucket_load_m3 = minf(cap_m3, new_load);
                             }
                         }
                     } else {
@@ -2202,40 +2203,47 @@ struct VehicleFrameworkWorld {
                     }
                 } else if (active_backdrag && v.last_has_cutting_edge && terrain_dig_fn) {
                     uint32_t carved_mat = v.bucket_mat_id;
+                    float total_shaved = 0.0f;
                     for (uint32_t k = 0u; k < kToolEdgeSampleCount; ++k) {
                         if (v.last_edge_pen_m[k] <= 0.008f) continue;
                         const Vec3& ep = v.last_edge_world[k];
                         const float shaved = terrain_dig_fn(
                             static_cast<double>(ep.x),
                             static_cast<double>(ep.z),
-                            ep.y + 0.012f, 0.22f, &carved_mat, terrain_edit_ctx);
-                        if (shaved > 1e-4f && terrain_deposit_fn) {
+                            ep.y + 0.012f, 0.26f, &carved_mat, terrain_edit_ctx);
+                        if (shaved > 1e-4f) {
                             v.bucket_mat_id = carved_mat;
-                            const Vec3 vf = basis.forward();
-                            terrain_deposit_fn(
-                                static_cast<double>(ep.x) + vf.x * 0.22,
-                                static_cast<double>(ep.z) + vf.z * 0.22,
-                                0.28f, carved_mat, shaved * 0.85f, terrain_edit_ctx);
+                            total_shaved += shaved;
                         }
+                    }
+                    if (total_shaved > 1e-4f && terrain_deposit_fn) {
+                        const Vec3 vf = basis.forward();
+                        const Vec3& ep = v.last_edge_world[2];
+                        terrain_deposit_fn(
+                            static_cast<double>(ep.x) + vf.x * 0.35,
+                            static_cast<double>(ep.z) + vf.z * 0.35,
+                            0.68f, carved_mat, total_shaved * 0.85f, terrain_edit_ctx);
                     }
                 }
 
                 if (!active_scoop && v.bucket_load_m3 > 0.003f && bkt_pitch > 0.44f && terrain_deposit_fn) {
                     const float dump_rate = clampf((bkt_pitch - 0.44f) / 0.65f, 0.18f, 1.0f);
-                    const float pour = minf(v.bucket_load_m3, 0.014f * dump_rate);
+                    const float pour = minf(v.bucket_load_m3, 0.016f * dump_rate);
                     if (v.last_has_cutting_edge) {
-                        const float each = pour / 3.0f;
-                        for (uint32_t k = 1u; k <= 3u; ++k) {
-                            const Vec3& ep = v.last_edge_world[k];
-                            terrain_deposit_fn(static_cast<double>(ep.x), static_cast<double>(ep.z),
-                                               0.34f, v.bucket_mat_id, each, terrain_edit_ctx);
-                        }
+                        // Wide natural angle-of-repose pour across left/right bucket thirds (smooth mound, never narrow cones)
+                        const float each = pour * 0.5f;
+                        const Vec3& epL = v.last_edge_world[1];
+                        const Vec3& epR = v.last_edge_world[3];
+                        terrain_deposit_fn(static_cast<double>(epL.x), static_cast<double>(epL.z),
+                                           0.68f, v.bucket_mat_id, each, terrain_edit_ctx);
+                        terrain_deposit_fn(static_cast<double>(epR.x), static_cast<double>(epR.z),
+                                           0.68f, v.bucket_mat_id, each, terrain_edit_ctx);
                     } else {
                         const Vec3 lip_v = (bp.arrangement.part_count > 7u)
                             ? v.pose.point_in_vehicle_space(7u, {0.0f, -0.39f, 0.93f})
                             : Vec3{0.0f, 0.26f, 1.85f};
                         const Vec3 lip_w = basis.mul(lip_v);
-                        terrain_deposit_fn(v.pos.x + lip_w.x, v.pos.z + lip_w.z, 0.45f,
+                        terrain_deposit_fn(v.pos.x + lip_w.x, v.pos.z + lip_w.z, 0.72f,
                                            v.bucket_mat_id, pour, terrain_edit_ctx);
                     }
                     v.bucket_load_m3 = maxf(0.0f, v.bucket_load_m3 - pour);

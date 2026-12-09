@@ -186,8 +186,10 @@ struct HeliState {
     Vec3 sling_pull_local{0.0f, 0.0f, 0.0f};
     float sling_tension_n = 0.0f;
 
+    // Seat Hips anchor on the physical QH-400 seat pan (qh400_mesh.qh4m: Y=1.23, Z in [-0.90..-0.56])
+    // Places Drive_Truck eye at Y=1.84m (matching cab_eye_local_pos) with 0 overstretch across all controls.
     static Vec3 seat_local_pos(int32_t seat) {
-        return (seat == 1) ? Vec3{0.44f, 1.04f, -0.52f} : Vec3{-0.44f, 1.04f, -0.52f};
+        return (seat == 1) ? Vec3{0.44f, 1.24f, -0.82f} : Vec3{-0.44f, 1.24f, -0.82f};
     }
 
     static Vec3 cab_eye_local_pos(int32_t seat) {
@@ -872,16 +874,16 @@ struct HeliState {
         if (seat == 1) {
             // Co-pilot (+X seat): right hand on PART_COPILOT_CYCLIC (+0.44, 0.87, -1.16),
             // left hand on center-console collective grip (+0.13, 0.94, -0.44),
-            // feet on PART_COPEDAL_LEFT (+0.30) & PART_COPEDAL_RIGHT (+0.56).
+            // feet on PART_COPEDAL_LEFT (+0.30) & PART_COPEDAL_RIGHT (+0.56) front pads (Z=-1.50).
             out_left_hand  = Vec3{0.13f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
             out_right_hand = Vec3{0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
-            out_left_foot  = Vec3{0.30f, 0.98f, -1.56f + pedal_cmd * 0.045f};
-            out_right_foot = Vec3{0.56f, 0.98f, -1.56f - pedal_cmd * 0.045f};
+            out_left_foot  = Vec3{0.30f, 0.98f, -1.50f + pedal_cmd * 0.045f};
+            out_right_foot = Vec3{0.56f, 0.98f, -1.50f - pedal_cmd * 0.045f};
         } else {
             out_left_hand  = Vec3{-0.75f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
             out_right_hand = Vec3{-0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
-            out_left_foot  = Vec3{-0.56f, 0.98f, -1.56f + pedal_cmd * 0.045f};
-            out_right_foot = Vec3{-0.30f, 0.98f, -1.56f - pedal_cmd * 0.045f};
+            out_left_foot  = Vec3{-0.56f, 0.98f, -1.50f + pedal_cmd * 0.045f};
+            out_right_foot = Vec3{-0.30f, 0.98f, -1.50f - pedal_cmd * 0.045f};
         }
     }
 

@@ -353,30 +353,35 @@ inline void draw_dozer_style_hud(
         ops.text(ops.dl, kx0 + 6.0f, ky0 + 1.5f, kKeyText, key);
     };
 
-    const float pad = 12.0f;
-    const float row_h = fs + 7.5f;
-    const float hdr_h = fs + 12.0f;
-    const float margin = 20.0f;
+    const float res_cap = clampf(sh / 720.0f, 0.85f, 2.50f) * 1.35f;
+    const float ui_s = clampf(fs / 18.0f, 0.70f, minf(2.50f, res_cap));
+    const float pad = 12.0f * ui_s;
+    const float row_h = fs + 7.5f * ui_s;
+    const float hdr_h = fs + 12.0f * ui_s;
+    const float margin = 20.0f * ui_s;
+    const float hotbar_w = minf(sw * 0.46f, 520.0f * ui_s);
+    const float max_card_w = maxf(240.0f * ui_s, (sw - hotbar_w) * 0.5f - margin - 12.0f * ui_s);
 
     // ------------------------------------------------------------------------
     // 1. BOTTOM-LEFT MACHINE STATUS CARD (Vanilla Dozer Layout)
     // ------------------------------------------------------------------------
     {
         const bool has_alert = (vm.alert_banner[0] != '\0');
-        const float alert_h = has_alert ? (fs + 10.0f) : 0.0f;
+        const float alert_h = has_alert ? (fs + 10.0f * ui_s) : 0.0f;
         float max_lbl_w = 0.0f;
         float max_val_w = 0.0f;
         float max_key_w = 0.0f;
         for (uint32_t i = 0u; i < vm.status_count; ++i) {
             max_lbl_w = maxf(max_lbl_w, text_w(vm.status[i].label));
-            max_val_w = maxf(max_val_w, text_w(vm.status[i].value) + 14.0f);
-            if (vm.status[i].keycap[0]) max_key_w = maxf(max_key_w, text_w(vm.status[i].keycap) + 14.0f);
+            max_val_w = maxf(max_val_w, text_w(vm.status[i].value) + 14.0f * ui_s);
+            if (vm.status[i].keycap[0]) max_key_w = maxf(max_key_w, text_w(vm.status[i].keycap) + 14.0f * ui_s);
         }
-        const float hdr_need = text_w(vm.title) + 22.0f + text_w(vm.header_stat);
-        const float body_need = max_lbl_w + 16.0f + max_val_w + 14.0f + max_key_w;
-        const float alert_need = has_alert ? (text_w(vm.alert_banner) + 12.0f) : 0.0f;
-        const float cw = maxf(296.0f, maxf(hdr_need, maxf(body_need, alert_need)) + pad * 2.0f);
-        const float ch = hdr_h + alert_h + static_cast<float>(vm.status_count) * row_h + 12.0f;
+        const float hdr_need = text_w(vm.title) + 22.0f * ui_s + text_w(vm.header_stat);
+        const float body_need = max_lbl_w + 16.0f * ui_s + max_val_w + 14.0f * ui_s + max_key_w;
+        const float alert_need = has_alert ? (text_w(vm.alert_banner) + 12.0f * ui_s) : 0.0f;
+        const float raw_cw = maxf(296.0f * ui_s, maxf(hdr_need, maxf(body_need, alert_need)) + pad * 2.0f);
+        const float cw = minf(max_card_w, raw_cw);
+        const float ch = hdr_h + alert_h + static_cast<float>(vm.status_count) * row_h + 12.0f * ui_s;
         const float x0 = margin;
         const float y0 = sh - ch - margin;
         const float x1 = x0 + cw;

@@ -356,7 +356,9 @@ OpaqueOut ps_cab_display(VSOutput inp)
                 float segThr = (segIdx + 0.5) / 14.0;
                 float segBox = step(0.14, segFrac) * step(segFrac, 0.86)
                              * step(0.458, uv.y) * step(uv.y, 0.522);
-                bool litSeg = (segThr <= rpmNorm + 0.02);
+                // Match 0..2700 RPM full scale so idle (~780 RPM) lights 4 crisp green bars matching analog tachometer
+                float rpmBarFrac = saturate(rpmRaw / 2700.0);
+                bool litSeg = (segThr <= rpmBarFrac + 0.015);
                 float3 sCol = (segThr > 0.84) ? float3(1.10, 0.20, 0.14)
                             : ((segThr > 0.64) ? float3(1.05, 0.72, 0.14) : float3(0.18, 0.90, 0.48));
                 col = lerp(col, (litSeg ? sCol : float3(0.06, 0.11, 0.16)) * backlight, segBox);

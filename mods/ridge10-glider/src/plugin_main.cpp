@@ -577,9 +577,11 @@ void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, 
     DtSeatXform xf{};
     const float sy = r10::sinf_fast(yaw_rad);
     const float cy = r10::cosf_fast(yaw_rad);
-    xf.r0[0] = cy;   xf.r0[2] = sy;
+    // Right-handed homogeneous basis: r0 = up x fwd = (-cy, 0, -sy) so det([r0, r1, fwd]) == +1.
+    xf.r0[0] = -cy;  xf.r0[2] = -sy;
     xf.r1[1] = 1.0f;
     xf.fwd[0] = sy;  xf.fwd[2] = -cy;
+    xf.r3[3] = 1.0f;
     xf.pos[0] = wx;  xf.pos[1] = wy;  xf.pos[2] = wz;  xf.pos[3] = 1.0;
     g_avatar_seat_sync(avatar, physics, dt, &xf);
 }

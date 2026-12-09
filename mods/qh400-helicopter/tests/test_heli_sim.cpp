@@ -9,6 +9,7 @@
 #include "../src/qh400_math.h"
 #include "../src/qh400_mesh_format.h"
 #include "../src/qh400_pool.h"
+#include "../src/qh400_pose.h"
 #include "../src/qh400_render.h"
 #include "../src/qh400_sim.h"
 
@@ -1200,6 +1201,44 @@ int main() {
         bad = fw;
         bad.first_walker = 22u;
         check(qh_assets::safe_find_local_avatar(&bad, off) == nullptr, "Out-of-bounds first_walker rejected cleanly");
+    }
+
+    // 25) Verified PoseSeatedAvatar DtSeatPoseOut (0x3F8) + seat-local float DtIkTarget (0xE0) ABI & 81-point reach
+    {
+        auto det3 = [](const float r0[4], const float r1[4], const float f[4]) -> float {
+            return r0[0] * (r1[1] * f[2] - r1[2] * f[1])
+                 - r0[1] * (r1[0] * f[2] - r1[2] * f[0])
+                 + r0[2] * (r1[0] * f[1] - r1[1] * f[0]);
+        };
+        auto dist3 = [](const float a[4], const qh::Vec3& b) -> float {
+            const float dx = a[0] - b.x, dy = a[1] - b.y, dz = a[2] - b.z;
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+        qh::HeliState ph{};
+        ph.place_on_pad(100.0, -50.0, 0.7f, flat_terrain, nullptr);
+        for (int32_t seat = 0; seat <= 1; ++seat) {
+            for (float cp : {-1.0f, 0.0f, 1.0f}) {
+                for (float cr : {-1.0f, 0.0f, 1.0f}) {
+                    for (float col : {0.0f, 0.5f, 1.0f}) {
+                        for (float ped : {-1.0f, 0.0f, 1.0f}) {
+                            ph.cyclic_pitch = cp;
+                            ph.cyclic_roll = cr;
+                            ph.collective = col;
+                            ph.pedal_cmd = ped;
+                            qh_pose::DtSeatPoseOut out{};
+                            qh_pose::build_heli_seat_pose(ph, seat, out);
+                            check(std::fabs(det3(out.r0, out.r1, out.fwd) - 1.0f) < 1e-4f, "QH-400 seat basis det == +1");
+                            check(std::strcmp(out.seat_clip, "Drive_Truck") == 0, "QH-400 uses valid Drive_Truck clip");
+                            check(std::fabs(out.seat_pelvis_offset[1] - qh_pose::drive_truck_bones::kHips.y) < 1e-4f, "QH-400 sets seat_pelvis_offset");
+                            check(out.left_hand.bar_grip_direct_mode == 1u && out.right_hand.bar_grip_direct_mode == 1u, "QH-400 enables bar grip mode");
+                            check(out.left_foot.target_pos[0] > out.right_foot.target_pos[0], "QH-400 feet do not cross in +X left seat frame");
+                            check(dist3(out.left_hand.target_pos, qh_pose::drive_truck_bones::kLeftShoulder) < 0.46f, "QH-400 collective within left arm base reach");
+                            check(dist3(out.right_hand.target_pos, qh_pose::drive_truck_bones::kRightShoulder) < 0.545f, "QH-400 cyclic within right arm extended reach");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");

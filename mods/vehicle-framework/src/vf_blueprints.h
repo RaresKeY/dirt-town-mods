@@ -318,7 +318,7 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.arrangement.add_seat("operator", p_seat, sv(0.0f, 0.165f, 0.125f), {0.0f, 0.0f, 1.45f}, true, true);
     bp.arrangement.add_camera("chase",        p_root, sv(0.0f, 1.85f,  0.00f), 66.0f, 5.4f, 1.85f, false);
     bp.arrangement.add_camera("cab",          p_cab,  sv(0.0f, 0.66f, -0.07f), 80.0f, 0.0f, 0.0f, true);
-    bp.arrangement.add_camera("cutting_edge", p_cab,  sv(0.0f, 0.52f,  0.48f), 68.0f, 0.0f, 0.0f, true);
+    bp.arrangement.add_camera("cutting_edge", p_cab,  sv(0.0f, 1.32f,  0.54f), 74.0f, 0.0f, 0.0f, true);
     bp.arrangement.add_camera("rear_cam",     p_root, sv(0.0f, 1.55f, -1.45f), 92.0f, 0.0f, 0.0f, false);
 
     // Closed 2D track spline path (active when stock Bandvagn/Dozer track donor is mounted)

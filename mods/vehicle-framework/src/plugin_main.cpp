@@ -19,6 +19,7 @@
 #include "vf_input_map.h"
 #include "vf_png.h"
 #include "vf_render.h"
+#include "vf_seat_pose.h"
 #include "vf_sfx_bank.h"
 #include "vf_sfx_mixer.h"
 #include "vf_world.h"
@@ -338,38 +339,7 @@ struct GroundCell {
 };
 static_assert(sizeof(GroundCell) == 32);
 
-struct alignas(16) DtIkTarget {
-    double pos[4];       // +0x00: world target {x, y, z, 1.0}
-    float dir[4];        // +0x20: pole/direction hint
-    uint8_t valid;       // +0x30: 1 when active
-    uint8_t pad_31[15];
-    float extra_q[4];    // +0x40: {0, 0, 0, 1}
-    uint8_t rest[0x90];  // +0x50..+0xDF
-};
-static_assert(sizeof(DtIkTarget) == 0xE0);
-
-struct alignas(16) DtSeatPoseOut {
-    float r0[4];            // +0x00: right axis
-    float r1[4];            // +0x10: up axis
-    float fwd[4];           // +0x20: forward axis
-    float r3[4];            // +0x30: {0, 0, 0, 1}
-    double seat_pos[4];     // +0x40: seat world pos
-    DtIkTarget left_hand;   // +0x60..+0x13F
-    DtIkTarget right_hand;  // +0x140..+0x21F
-    DtIkTarget left_foot;   // +0x220..+0x2FF
-    DtIkTarget right_foot;  // +0x300..+0x3DF
-    float spring_off[4];    // +0x3E0..+0x3EF
-    const char* seat_clip;  // +0x3F0..+0x3F7
-};
-static_assert(offsetof(DtSeatPoseOut, seat_pos) == 0x40);
-static_assert(offsetof(DtSeatPoseOut, left_hand) == 0x60);
-static_assert(offsetof(DtSeatPoseOut, right_hand) == 0x140);
-static_assert(offsetof(DtSeatPoseOut, left_foot) == 0x220);
-static_assert(offsetof(DtSeatPoseOut, right_foot) == 0x300);
-static_assert(offsetof(DtSeatPoseOut, spring_off) == 0x3E0);
-static_assert(offsetof(DtSeatPoseOut, seat_clip) == 0x3F0);
-
-using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void*, DtSeatPoseOut*);
+using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void*, dt_vf::DtSeatPoseOut*);
 
 struct alignas(16) DtShapeResult {
     void* shape;
@@ -1099,7 +1069,7 @@ float live_terrain_dig_cb(double x, double z, float target_y, float radius_m,
             // Smooth flat-bottomed falloff across each cutting-edge sample (vanilla-style clean trench!)
             const float r_norm = d2 / rad_sq;
             const float falloff = 1.0f - r_norm * r_norm * 0.55f;
-            const float cut_want = dt_vf::minf((surf_y - target_y) * falloff, 0.036f);
+            const float cut_want = dt_vf::minf((surf_y - target_y) * falloff, 0.026f);
             if (cut_want <= 0.002f) continue;
 
             float rem = dt_vf::minf(cut_want, layers_sum - 0.002f);
@@ -1132,8 +1102,9 @@ float live_terrain_dig_cb(double x, double z, float target_y, float radius_m,
 void live_terrain_deposit_cb(double x, double z, float radius_m, uint32_t mat_id, float volume_m3, void*) {
     if (!g_active_world || !g_world_deposit_circle || volume_m3 <= 1e-4f) return;
     if (mat_id >= 32u) mat_id = 0u;
+    // Minimum 0.62 m radius (~19 cells on 0.25 m grid) prevents unnatural single-cell heightfield cones.
     g_world_deposit_circle(g_active_world, static_cast<float>(x), static_cast<float>(z),
-                           dt_vf::clampf(radius_m, 0.30f, 1.40f), mat_id, dt_vf::clampf(volume_m3, 0.001f, 0.20f));
+                           dt_vf::clampf(radius_m, 0.62f, 1.40f), mat_id, dt_vf::clampf(volume_m3, 0.001f, 0.16f));
 }
 
 bool live_host_economy_charge_cb(int32_t /*player_slot*/, double cost_credits, void*) {
@@ -1539,7 +1510,8 @@ void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, 
     DtSeatXform xf{};
     const float sy = dt_vf::sinf_fast(yaw_rad);
     const float cy = dt_vf::cosf_fast(yaw_rad);
-    xf.r0[0] = cy;   xf.r0[2] = sy;
+    // Right-handed homogeneous basis: r0 = up x fwd = (-cy, 0, -sy) so det([r0, r1, fwd]) == +1.
+    xf.r0[0] = -cy;  xf.r0[2] = -sy;
     xf.r1[1] = 1.0f;
     xf.fwd[0] = sy;  xf.fwd[2] = -cy;
     xf.r3[3] = 1.0f;
@@ -1635,7 +1607,7 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     if (riding_ptr) *riding_ptr = saved_riding;
 }
 
-uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
+uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, dt_vf::DtSeatPoseOut* out) {
     if (g_local_driving_vf_builtin && machine && machine == g_vf_pose_machine_override && out) {
         const int32_t pslot = g_vf.local_player_slot;
         for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
@@ -1645,65 +1617,7 @@ uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
             if (bp.is_external_plugin) continue;
             const int32_t seat_idx = v.auth.find_player_seat(pslot);
             if (seat_idx < 0) continue;
-
-            auto* raw = reinterpret_cast<uint8_t*>(out);
-            for (size_t k = 0u; k < 0x3F8u; ++k) raw[k] = 0u;
-
-            const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
-            const dt_vf::Vec3 vr = basis.right() * -1.0f; // Dirt Town right = -X in +X-left canonical frame
-            const dt_vf::Vec3 vu = basis.up();
-            const dt_vf::Vec3 vf = basis.forward();
-            out->r0[0]  = vr.x; out->r0[1]  = vr.y; out->r0[2]  = vr.z; out->r0[3]  = 0.0f;
-            out->r1[0]  = vu.x; out->r1[1]  = vu.y; out->r1[2]  = vu.z; out->r1[3]  = 0.0f;
-            out->fwd[0] = vf.x; out->fwd[1] = vf.y; out->fwd[2] = vf.z; out->fwd[3] = 0.0f;
-            out->r3[3] = 1.0f;
-
-            dt_vf::Vec3 local_seat{0.0f, 0.7f, 0.0f};
-            if (static_cast<uint32_t>(seat_idx) < bp.arrangement.seat_count) {
-                const auto& sd = bp.arrangement.seats[seat_idx];
-                local_seat = (sd.parent_part_idx >= 0)
-                    ? v.pose.point_in_vehicle_space(static_cast<uint32_t>(sd.parent_part_idx), sd.local_pos)
-                    : sd.local_pos;
-            }
-            const dt_vf::Vec3d seat_w = v.pos + basis.mul(local_seat);
-            out->seat_pos[0] = seat_w.x;
-            out->seat_pos[1] = seat_w.y;
-            out->seat_pos[2] = seat_w.z;
-            out->seat_pos[3] = 1.0;
-
-            dt_vf::Vec3 lh{ 0.30f, local_seat.y + 0.35f, local_seat.z + 0.35f};
-            dt_vf::Vec3 rh{-0.30f, local_seat.y + 0.35f, local_seat.z + 0.35f};
-            dt_vf::Vec3 lf{ 0.16f, local_seat.y - 0.25f, local_seat.z + 0.45f};
-            dt_vf::Vec3 rf{-0.16f, local_seat.y - 0.25f, local_seat.z + 0.45f};
-
-            if (dt_vf::cstr_eq(bp.id, "dt_buggy_maverick") && bp.arrangement.part_count > 3u) {
-                // Steering wheel (part 3) rotates dynamically with steer angle
-                lh = v.pose.point_in_vehicle_space(3u, { 0.165f, 0.0f, 0.0f});
-                rh = v.pose.point_in_vehicle_space(3u, {-0.165f, 0.0f, 0.0f});
-                lf = { 0.16f, 0.34f, 0.68f - dt_vf::clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f};
-                rf = {-0.16f, 0.34f, 0.68f + dt_vf::clampf(v.controls.throttle, 0.0f, 1.0f) * 0.05f};
-            } else if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact") && bp.arrangement.part_count > 20u) {
-                // Left/right joysticks (parts 16, 17) & floor pedals (parts 19, 20)
-                lh = v.pose.point_in_vehicle_space(16u, {0.0f, 0.22f, 0.0f});
-                rh = v.pose.point_in_vehicle_space(17u, {0.0f, 0.22f, 0.0f});
-                lf = v.pose.point_in_vehicle_space(19u, {0.0f, 0.04f, 0.06f});
-                rf = v.pose.point_in_vehicle_space(20u, {0.0f, 0.04f, 0.06f});
-            }
-
-            auto fill_ik = [&](DtIkTarget& ik, const dt_vf::Vec3& local_pt) {
-                const dt_vf::Vec3d wp = v.pos + basis.mul(local_pt);
-                ik.pos[0] = wp.x;
-                ik.pos[1] = wp.y;
-                ik.pos[2] = wp.z;
-                ik.pos[3] = 1.0;
-                ik.valid = 1u;
-                ik.extra_q[3] = 1.0f;
-            };
-            fill_ik(out->left_hand, lh);
-            fill_ik(out->right_hand, rh);
-            fill_ik(out->left_foot, lf);
-            fill_ik(out->right_foot, rf);
-            out->seat_clip = "seat_loader";
+            dt_vf::build_vehicle_seat_pose(v, bp, seat_idx, *out);
             return 1u;
         }
     }
@@ -1799,6 +1713,20 @@ void WIN_ABI hook_avatar_jolt_active(void* physics, uint32_t body_id, uint8_t ac
     if (orig) orig(physics, body_id, active);
 }
 
+constexpr bool is_vf_masked_scancode(uint32_t sc) {
+    switch (sc) {
+        case 4u: case 5u: case 6u: case 7u: case 8u: case 9u: case 10u: case 11u:
+        case 12u: case 13u: case 14u: case 15u: case 16u: case 17u: case 18u: case 19u:
+        case 20u: case 21u: case 22u: case 23u: case 24u: case 25u: case 26u: case 27u: case 29u:
+        case 30u: case 31u: case 32u: case 33u: case 34u: case 35u: case 36u: case 37u: // 1..8 (ranges + on-foot hotbar)
+        case 44u: case 47u: case 48u: case 54u: case 55u:
+        case 79u: case 80u: case 81u: case 82u: case 225u:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Mask driving keys from stock on-foot walker while seated in a built-in VF vehicle (chainable with qh400!).
 const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
     auto orig = reinterpret_cast<SdlGetKbdStateFn>(g_orig_get_kbd_state);
@@ -1807,15 +1735,8 @@ const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
     if (numkeys) *numkeys = count;
     if (!raw || !g_local_driving_vf_builtin || count <= 0) return raw;
     const int copy_n = (count > 512) ? 512 : count;
-    for (int i = 0; i < copy_n; ++i) g_masked_kbd[i] = raw[i];
-    static constexpr int kMaskedScancodes[] = {
-        4 /*A*/, 5 /*B*/, 6 /*C*/, 7 /*D*/, 8 /*E*/, 9 /*F*/, 10 /*G*/, 11 /*H*/, 12 /*I*/, 13 /*J*/, 14 /*K*/, 15 /*L*/, 16 /*M*/,
-        17 /*N*/, 18 /*O*/, 19 /*P*/, 20 /*Q*/, 21 /*R*/, 22 /*S*/, 23 /*T*/, 24 /*U*/, 25 /*V*/, 26 /*W*/, 27 /*X*/, 29 /*Z*/,
-        30 /*1*/, 31 /*2*/, 32 /*3*/, 44 /*Space*/, 47 /*[*/, 48 /*]*/, 54 /*Comma*/, 55 /*Period*/,
-        79 /*Right*/, 80 /*Left*/, 81 /*Down*/, 82 /*Up*/, 225 /*LShift*/,
-    };
-    for (int sc : kMaskedScancodes) {
-        if (sc < copy_n) g_masked_kbd[sc] = false;
+    for (int i = 0; i < copy_n; ++i) {
+        g_masked_kbd[i] = is_vf_masked_scancode(static_cast<uint32_t>(i)) ? false : raw[i];
     }
     return g_masked_kbd;
 }
@@ -1825,6 +1746,15 @@ bool ui_or_menu_captures_keyboard() {
     if (g_ui_get_io) {
         const uint8_t* io = g_ui_get_io();
         if (io && io[0xCAu] != 0u) return true; // ImGuiIO::WantCaptureKeyboard
+    }
+    return false;
+}
+
+bool ui_or_menu_captures_mouse() {
+    if (g_menu_open_flag && *g_menu_open_flag != 0u) return true;
+    if (g_ui_get_io) {
+        const uint8_t* io = g_ui_get_io();
+        if (io && io[0xC9u] != 0u) return true; // ImGuiIO::WantCaptureMouse
     }
     return false;
 }
@@ -2814,37 +2744,64 @@ void save_sfx_config() {
 
 bool WIN_ABI hook_sdl_poll_event(void* ev) {
     auto orig = reinterpret_cast<SdlPollEventFn>(g_orig_poll_event);
-    if (!orig || !orig(ev)) return false;
-    if (ev) {
+    if (!orig) return false;
+    while (orig(ev)) {
+        if (!ev) return true;
         const auto* raw = static_cast<const uint8_t*>(ev);
         const uint32_t type = *reinterpret_cast<const uint32_t*>(raw);
         if (type == 0x206u /* SDL_EVENT_WINDOW_MINIMIZED */) {
             g_window_minimized = true;
-        } else if (type == 0x209u /* RESTORED */ || type == 0x208u /* MAXIMIZED */
-                || type == 0x202u /* SHOWN */ || type == 0x20Eu /* FOCUS_GAINED */) {
-            g_window_minimized = false;
-        } else if (g_local_driving_vf_builtin) {
-            // SDL3 event layouts (verified against SDL3 3.4.16):
-            //   SDL_MouseMotionEvent (0x400): +0x24 float xrel, +0x28 float yrel
-            //   SDL_MouseButtonEvent (0x401/0x402): +0x18 uint8 button (1=LMB, 3=RMB)
-            //   SDL_MouseWheelEvent  (0x403): +0x1C float y
-            if (type == 0x400u) {
-                const float xrel = *reinterpret_cast<const float*>(raw + 0x24u);
-                const float yrel = *reinterpret_cast<const float*>(raw + 0x28u);
-                if (dt_vf::isfinite_f(xrel) && dt_vf::absf(xrel) < 500.0f) g_mouse_dx_accum += xrel;
-                if (dt_vf::isfinite_f(yrel) && dt_vf::absf(yrel) < 500.0f) g_mouse_dy_accum += yrel;
-            } else if (type == 0x401u || type == 0x402u) {
-                const uint8_t btn = raw[0x18u];
-                const bool down = (type == 0x401u);
-                if (btn == 1u) g_mouse_lmb_down = down;
-                else if (btn == 3u) g_mouse_rmb_down = down;
-            } else if (type == 0x403u) {
-                const float wy = *reinterpret_cast<const float*>(raw + 0x1Cu);
-                if (dt_vf::isfinite_f(wy) && dt_vf::absf(wy) < 50.0f) g_mouse_wheel_accum += wy;
-            }
+            return true;
         }
+        if (type == 0x209u /* RESTORED */ || type == 0x208u /* MAXIMIZED */
+            || type == 0x202u /* SHOWN */ || type == 0x20Eu /* FOCUS_GAINED */) {
+            g_window_minimized = false;
+            return true;
+        }
+        if (!g_local_driving_vf_builtin) return true;
+
+        // SDL3 event layouts (verified against SDL3 3.4.16):
+        //   SDL_KeyboardEvent    (0x300/0x301): +0x18 uint32 scancode
+        //   SDL_MouseMotionEvent (0x400):       +0x24 float xrel, +0x28 float yrel
+        //   SDL_MouseButtonEvent (0x401/0x402): +0x18 uint8 button (1=LMB, 3=RMB)
+        //   SDL_MouseWheelEvent  (0x403):       +0x1C float y
+        if (type == 0x300u /* SDL_EVENT_KEY_DOWN */) {
+            const uint32_t sc = *reinterpret_cast<const uint32_t*>(raw + 0x18u);
+            // Swallow driving & range/hotbar KEY_DOWN events while seated (never swallow KEY_UP, Escape, Tab, or F-keys!)
+            if (sc != 41u /*Escape*/ && !ui_or_menu_captures_keyboard() && is_vf_masked_scancode(sc)) {
+                continue;
+            }
+            return true;
+        }
+        if (type == 0x400u) {
+            const float xrel = *reinterpret_cast<const float*>(raw + 0x24u);
+            const float yrel = *reinterpret_cast<const float*>(raw + 0x28u);
+            if (dt_vf::isfinite_f(xrel) && dt_vf::absf(xrel) < 500.0f) g_mouse_dx_accum += xrel;
+            if (dt_vf::isfinite_f(yrel) && dt_vf::absf(yrel) < 500.0f) g_mouse_dy_accum += yrel;
+            return true;
+        }
+        if (type == 0x401u || type == 0x402u) {
+            const uint8_t btn = raw[0x18u];
+            const bool down = (type == 0x401u);
+            if (btn == 1u) g_mouse_lmb_down = down;
+            else if (btn == 3u) g_mouse_rmb_down = down;
+            // Swallow LMB/RMB button-down while driving (never swallow button-up or UI clicks!)
+            if (down && (btn == 1u || btn == 3u) && !ui_or_menu_captures_mouse()) {
+                continue;
+            }
+            return true;
+        }
+        if (type == 0x403u) {
+            const float wy = *reinterpret_cast<const float*>(raw + 0x1Cu);
+            if (dt_vf::isfinite_f(wy) && dt_vf::absf(wy) < 50.0f) g_mouse_wheel_accum += wy;
+            if (!ui_or_menu_captures_mouse()) {
+                continue;
+            }
+            return true;
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 void ensure_vf_sfx_stream() {

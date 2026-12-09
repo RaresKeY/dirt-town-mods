@@ -22,6 +22,7 @@
 #include "../src/vf_input_map.h"
 #include "../src/vf_png.h"
 #include "../src/vf_render.h"
+#include "../src/vf_seat_pose.h"
 #include "../src/vf_sfx_mixer.h"
 #include "../src/vf_world.h"
 
@@ -2046,6 +2047,34 @@ int main() {
         sv.controls.actuator_cmd[1] = 1.0f;
         for (int f = 0; f < 90; ++f) sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
         assert(rec.dep_calls >= 3 && rec.total_dep > 0.01f);
+
+        // Full-bucket anti-spike-pump regression: once rated capacity is full, digging stops and never pumps narrow spikes!
+        struct FullSpy { int digs = 0; int deps = 0; float min_rad = 99.0f; } fspy{};
+        sw.terrain_dig_fn = +[](double, double, float, float, uint32_t*, void* ctx) -> float {
+            ++static_cast<FullSpy*>(ctx)->digs;
+            return 0.04f;
+        };
+        sw.terrain_deposit_fn = +[](double, double, float r, uint32_t, float, void* ctx) {
+            auto* s = static_cast<FullSpy*>(ctx);
+            ++s->deps;
+            if (r < s->min_rad) s->min_rad = r;
+        };
+        sw.terrain_edit_ctx = &fspy;
+        sv.anim.actuator_val[0] = -0.10f; // Cutting edge engaged in dirt
+        sv.anim.actuator_val[1] = 0.12f;  // Level scoop posture (< 0.44 dump angle)
+        sv.bucket_load_m3 = 0.38f;
+        sv.controls.brake = 0.0f;
+        sv.controls.throttle = 0.85f;
+        sv.controls.actuator_cmd[0] = -0.5f;
+        sv.controls.actuator_cmd[1] = 0.0f;
+        for (int f = 0; f < 60; ++f) sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(fspy.digs == 0 && fspy.deps == 0); // Zero spike-pump when bucket is already at 100% capacity!
+        // Dumping must ALWAYS use smooth wide natural angle-of-repose radius (>= 0.65 m)!
+        sv.controls.throttle = 0.0f;
+        sv.controls.actuator_cmd[0] = 1.0f;
+        sv.controls.actuator_cmd[1] = 1.0f;
+        for (int f = 0; f < 60; ++f) sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(fspy.deps >= 2 && fspy.min_rad >= 0.65f);
         std::printf("[PASS] Canonical camera axes, S70 anti-flip weight/handling & 5-point cutting-edge bucket digging/dumping\n");
     }
 
@@ -2260,6 +2289,61 @@ int main() {
         assert(off_u.disp3[2] == 0.0f && off_u.disp0[1] == 0.0f);
 
         std::printf("[PASS] 120Hz fixed-step interp, smooth chase/obstacle, forward CoG grounding, Dozer controls/HUD & cab display telemetry\n");
+    }
+
+    // 29) Verified PoseSeatedAvatar DtSeatPoseOut & seat-local DtIkTarget ABI + ergonomics (S70 & Buggy)
+    {
+        auto det3 = [](const float r0[4], const float r1[4], const float f[4]) -> float {
+            return r0[0] * (r1[1] * f[2] - r1[2] * f[1])
+                 - r0[1] * (r1[0] * f[2] - r1[2] * f[0])
+                 + r0[2] * (r1[0] * f[1] - r1[1] * f[0]);
+        };
+        auto dist3 = [](const float a[4], const dt_vf::Vec3& b) -> float {
+            const float dx = a[0] - b.x, dy = a[1] - b.y, dz = a[2] - b.z;
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        };
+
+        static dt_vf::VehicleFrameworkWorld pose_w{};
+        pose_w.init_defaults();
+        const uint32_t s_uid = pose_w.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.0, 0.0}, 0.0f);
+        const uint32_t b_uid = pose_w.spawn_vehicle(0, "dt_buggy_maverick", {10.0, 10.0, 0.0}, 0.4f);
+        const int32_t s_slot = pose_w.find_vehicle_slot_by_uid(s_uid);
+        assert(s_slot >= 0);
+        const auto& sv = pose_w.vehicles[s_slot];
+        const auto& sbp = pose_w.blueprints[sv.blueprint_idx];
+        dt_vf::DtSeatPoseOut sp{};
+        dt_vf::build_vehicle_seat_pose(sv, sbp, 0, sp);
+        assert(std::fabs(det3(sp.r0, sp.r1, sp.fwd) - 1.0f) < 1e-4f);
+        assert(std::strcmp(sp.seat_clip, "Drive_Excavator") == 0);
+        assert(std::fabs(sp.seat_pelvis_offset[1] - dt_vf::kClipDriveExcavator.hips.y) < 1e-4f);
+        assert(sp.left_hand.bar_grip_direct_mode == 1u && sp.right_hand.bar_grip_direct_mode == 1u);
+        assert(sp.left_hand.ik_weight == 1.0f && sp.right_hand.ik_weight == 1.0f);
+        assert(sp.left_foot.grip_style_flag == 1u && sp.right_foot.grip_style_flag == 1u);
+        assert(sp.left_hand.target_pos[0] > 0.0f && sp.right_hand.target_pos[0] < 0.0f);
+        assert(sp.left_foot.target_pos[0] > sp.right_foot.target_pos[0]);
+        assert(dist3(sp.left_hand.target_pos, dt_vf::kClipDriveExcavator.left_shoulder) < 0.50f);
+        assert(dist3(sp.right_hand.target_pos, dt_vf::kClipDriveExcavator.right_shoulder) < 0.50f);
+
+        // Baja Buggy: Drive_Truck, right-handed det=+1, Hips-compensated origin, steering wheel & pedals reachable at extremes
+        const int32_t b_slot = pose_w.find_vehicle_slot_by_uid(b_uid);
+        assert(b_slot >= 0);
+        auto bv = pose_w.vehicles[b_slot];
+        const auto& bbp = pose_w.blueprints[bv.blueprint_idx];
+        for (float st : {-1.0f, 0.0f, 1.0f}) {
+            bv.controls.steer = st;
+            bv.controls.throttle = 1.0f;
+            bv.controls.brake = 1.0f;
+            dt_vf::DtSeatPoseOut bp_out{};
+            dt_vf::build_vehicle_seat_pose(bv, bbp, 0, bp_out);
+            assert(std::fabs(det3(bp_out.r0, bp_out.r1, bp_out.fwd) - 1.0f) < 1e-4f);
+            assert(std::strcmp(bp_out.seat_clip, "Drive_Truck") == 0);
+            assert(std::fabs(bp_out.seat_pelvis_offset[1] - dt_vf::kClipDriveTruck.hips.y) < 1e-4f);
+            assert(bp_out.left_hand.enable_bar_wrap == 1u && bp_out.right_hand.enable_bar_wrap == 1u);
+            assert(bp_out.left_foot.target_pos[0] > bp_out.right_foot.target_pos[0]);
+            assert(dist3(bp_out.left_hand.target_pos, dt_vf::kClipDriveTruck.left_shoulder) < 0.53f);
+            assert(dist3(bp_out.right_hand.target_pos, dt_vf::kClipDriveTruck.right_shoulder) < 0.54f);
+        }
+        std::printf("[PASS] PoseSeatedAvatar DtSeatPoseOut (0x3F8) + seat-local DtIkTarget (0xE0) ABI & ergonomic reachability\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

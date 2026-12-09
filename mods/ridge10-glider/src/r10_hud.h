@@ -72,12 +72,14 @@ struct StrBuf {
 };
 
 inline Vec2 measure_text(const ImGuiApi& ui, const char* s, float fs) {
-    if (ui.calc_text_size && s) {
-        return ui.calc_text_size(s, nullptr, false, -1.0f);
+    if (!s || !s[0]) return {0.0f, fs};
+    if (ui.calc_text_size) {
+        const Vec2 sz = ui.calc_text_size(s, nullptr, true, -1.0f);
+        if (sz.x > 0.0f && sz.y > 0.0f) return sz;
     }
     int n = 0;
-    while (s && s[n]) ++n;
-    return {static_cast<float>(n) * fs * 0.56f, fs};
+    while (s[n]) ++n;
+    return {static_cast<float>(n) * fs * 0.58f, fs * 1.15f};
 }
 
 inline void draw_glider_hud(const ImGuiApi& ui, const r10::GliderState& g, bool first_person) {
@@ -103,11 +105,21 @@ inline void draw_glider_hud(const ImGuiApi& ui, const r10::GliderState& g, bool 
     constexpr uint32_t kLift   = abgr(26, 128, 72, 255);
     constexpr uint32_t kWarn   = abgr(198, 42, 28, 255);
 
-    const float fs = ui.font_size ? r10::maxf(13.0f, ui.font_size()) : 18.0f;
-    const float line_h = r10::maxf(fs, measure_text(ui, "Ay", fs).y);
-    const float pad_x = 14.0f;
-    const float pad_y = 10.0f;
-    const float row_gap = 4.0f;
+    const float raw_fs = ui.font_size ? ui.font_size() : 18.0f;
+    const float fs = r10::clampf(raw_fs > 1.0f ? raw_fs : 18.0f, 12.0f, 48.0f);
+    const float res_cap = r10::clampf(sh / 720.0f, 0.85f, 2.50f) * 1.35f;
+    const float ui_s = r10::clampf(fs / 18.0f, 0.70f, r10::minf(2.50f, res_cap));
+    const float line_h = r10::maxf(fs * 1.12f, measure_text(ui, "Ay", fs).y);
+    const float pad_x = 14.0f * ui_s;
+    const float pad_y = 10.0f * ui_s;
+    const float row_gap = 4.0f * ui_s;
+    const float sep_gap = 8.0f * ui_s;
+    const float margin = 20.0f * ui_s;
+
+    // Keep bottom-left card clear of Dirt Town's bottom-center 8-slot tool hotbar at all resolutions/scales.
+    const float hotbar_w = r10::minf(sw * 0.46f, 520.0f * ui_s);
+    const float hotbar_left = (sw - hotbar_w) * 0.5f;
+    const float max_card_w = r10::maxf(200.0f * ui_s, hotbar_left - margin - 12.0f * ui_s);
 
     const char* title = "RIDGE 10";
     const char* badge = nullptr;
@@ -128,29 +140,43 @@ inline void draw_glider_hud(const ImGuiApi& ui, const r10::GliderState& g, bool 
     row2.puts("VARIO "); row2.put_signed_1dp(g.vertical_speed_mps); row2.puts(" m/s");
     const uint32_t vario_col = (g.vertical_speed_mps > 0.15f) ? kLift : ((g.vertical_speed_mps < -3.8f) ? kWarn : kInk);
 
-    const char* hint = "Move: Steer/Pitch  |  [C] Cam  |  [Jump] Stow";
+    const char* hint_full    = "Move: Steer/Pitch  |  [C] Cam  |  [Jump] Stow";
+    const char* hint_compact = "Steer/Pitch  [C] Cam  [Jump] Stow";
+    const char* hint_tiny    = "[C] Cam  [Jump] Stow";
 
     const Vec2 sz_title = measure_text(ui, title, fs);
     const Vec2 sz_badge = measure_text(ui, badge, fs);
     const Vec2 sz_r1    = measure_text(ui, row1.data, fs);
     const Vec2 sz_r2    = measure_text(ui, row2.data, fs);
-    const Vec2 sz_hint  = measure_text(ui, hint, fs);
 
-    float content_w = sz_title.x + 24.0f + sz_badge.x;
+    const float max_inner_w = r10::maxf(120.0f * ui_s, max_card_w - pad_x * 2.0f);
+    const char* hint = hint_full;
+    Vec2 sz_hint = measure_text(ui, hint, fs);
+    if (sz_hint.x > max_inner_w) {
+        hint = hint_compact;
+        sz_hint = measure_text(ui, hint, fs);
+        if (sz_hint.x > max_inner_w) {
+            hint = hint_tiny;
+            sz_hint = measure_text(ui, hint, fs);
+        }
+    }
+
+    float content_w = sz_title.x + 24.0f * ui_s + sz_badge.x;
     content_w = r10::maxf(content_w, sz_r1.x);
     content_w = r10::maxf(content_w, sz_r2.x);
     content_w = r10::maxf(content_w, sz_hint.x);
-    const float card_w = content_w + pad_x * 2.0f;
-    const float sep_gap = 8.0f;
+    const float card_w = r10::minf(sw - margin * 2.0f, content_w + pad_x * 2.0f);
     const float card_h = pad_y * 2.0f + line_h * 4.0f + row_gap * 2.0f + sep_gap;
 
     // Bottom-left paper tag (mirrors Dirt Town's bottom-right Balance tag without overlapping hotbar)
-    const float x = 22.0f;
-    const float y = sh - card_h - 22.0f;
+    const float x = margin;
+    const float y = r10::maxf(margin, sh - card_h - margin);
+    const float rnd = 4.0f * ui_s;
+    const float border_t = r10::maxf(1.25f, 1.5f * ui_s);
 
-    ui.add_rect_filled(dl, {x + 3.0f, y + 4.0f}, {x + card_w + 3.0f, y + card_h + 4.0f}, kShadow, 4.0f, 0);
-    ui.add_rect_filled(dl, {x, y}, {x + card_w, y + card_h}, kPaper, 4.0f, 0);
-    ui.add_rect(dl, {x, y}, {x + card_w, y + card_h}, (g.stall_factor > 0.45f) ? kWarn : kInk, 4.0f, 1.5f, 0);
+    ui.add_rect_filled(dl, {x + 3.0f * ui_s, y + 4.0f * ui_s}, {x + card_w + 3.0f * ui_s, y + card_h + 4.0f * ui_s}, kShadow, rnd, 0);
+    ui.add_rect_filled(dl, {x, y}, {x + card_w, y + card_h}, kPaper, rnd, 0);
+    ui.add_rect(dl, {x, y}, {x + card_w, y + card_h}, (g.stall_factor > 0.45f) ? kWarn : kInk, rnd, border_t, 0);
 
     float cy = y + pad_y;
     ui.add_text(dl, {x + pad_x, cy}, kAccent, title, nullptr);
@@ -158,7 +184,7 @@ inline void draw_glider_hud(const ImGuiApi& ui, const r10::GliderState& g, bool 
     cy += line_h + sep_gap * 0.5f;
 
     if (ui.add_line) {
-        ui.add_line(dl, {x + pad_x, cy}, {x + card_w - pad_x, cy}, abgr(38, 34, 28, 65), 1.0f);
+        ui.add_line(dl, {x + pad_x, cy}, {x + card_w - pad_x, cy}, abgr(38, 34, 28, 65), r10::maxf(1.0f, 1.0f * ui_s));
     }
     cy += sep_gap * 0.5f;
 

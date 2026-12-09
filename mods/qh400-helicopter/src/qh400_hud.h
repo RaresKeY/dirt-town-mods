@@ -153,7 +153,9 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
     const float pad_x = 14.0f * ui_s;
     const float pad_y = 8.0f * ui_s;
     const float card_h = line_h + pad_y * 2.0f;
-    const float margin = 22.0f;
+    const float margin = 22.0f * ui_s;
+    const float max_card_w = qh::maxf(240.0f * ui_s, (sw - qh::minf(sw * 0.46f, 520.0f * ui_s)) * 0.5f - margin - 12.0f * ui_s);
+    (void)max_card_w;
 
     // 1) On-foot interaction prompt — single compact Dirt Town paper tag above the tool hotbar
     if (!heli.occupied) {

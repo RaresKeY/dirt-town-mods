@@ -15,6 +15,7 @@
 #include "qh400_math.h"
 #include "qh400_mesh_format.h"
 #include "qh400_pool.h"
+#include "qh400_pose.h"
 #include "qh400_render.h"
 #include "qh400_sim.h"
 
@@ -278,38 +279,7 @@ static_assert(offsetof(DtSeatXform, fwd) == 0x20);
 static_assert(offsetof(DtSeatXform, pos) == 0x40);
 static_assert(sizeof(DtSeatXform) == 0x60);
 
-struct alignas(16) DtIkTarget {
-    double pos[4];       // +0x00: world target {x, y, z, 1.0}
-    float dir[4];        // +0x20: pole/direction hint
-    uint8_t valid;       // +0x30: 1 when active
-    uint8_t pad_31[15];
-    float extra_q[4];    // +0x40: {0, 0, 0, 1}
-    uint8_t rest[0x90];  // +0x50..+0xDF
-};
-static_assert(sizeof(DtIkTarget) == 0xE0);
-
-struct alignas(16) DtSeatPoseOut {
-    float r0[4];            // +0x00: right axis
-    float r1[4];            // +0x10: up axis
-    float fwd[4];           // +0x20: forward axis
-    float r3[4];            // +0x30: {0, 0, 0, 1}
-    double seat_pos[4];     // +0x40: seat world pos
-    DtIkTarget left_hand;   // +0x60..+0x13F
-    DtIkTarget right_hand;  // +0x140..+0x21F
-    DtIkTarget left_foot;   // +0x220..+0x2FF
-    DtIkTarget right_foot;  // +0x300..+0x3DF
-    float spring_off[4];    // +0x3E0..+0x3EF
-    const char* seat_clip;  // +0x3F0..+0x3F7
-};
-static_assert(offsetof(DtSeatPoseOut, seat_pos) == 0x40);
-static_assert(offsetof(DtSeatPoseOut, left_hand) == 0x60);
-static_assert(offsetof(DtSeatPoseOut, right_hand) == 0x140);
-static_assert(offsetof(DtSeatPoseOut, left_foot) == 0x220);
-static_assert(offsetof(DtSeatPoseOut, right_foot) == 0x300);
-static_assert(offsetof(DtSeatPoseOut, spring_off) == 0x3E0);
-static_assert(offsetof(DtSeatPoseOut, seat_clip) == 0x3F0);
-
-using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void*, DtSeatPoseOut*);
+using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void*, qh_pose::DtSeatPoseOut*);
 
 struct StockPath {
     const char* data;
@@ -1154,9 +1124,11 @@ void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, 
     DtSeatXform xf{};
     float sy = qh::sinf_fast(yaw_rad);
     float cy = qh::cosf_fast(yaw_rad);
-    xf.r0[0] = cy;   xf.r0[2] = sy;
+    // Right-handed homogeneous basis: r0 = up x fwd = (-cy, 0, -sy) so det([r0, r1, fwd]) == +1.
+    xf.r0[0] = -cy;  xf.r0[2] = -sy;
     xf.r1[1] = 1.0f;
     xf.fwd[0] = sy;  xf.fwd[2] = -cy;
+    xf.r3[3] = 1.0f;
     xf.pos[0] = wx;  xf.pos[1] = wy;  xf.pos[2] = wz;  xf.pos[3] = 1.0;
     g_avatar_seat_sync(avatar, physics, dt, &xf);
 }
@@ -1337,41 +1309,10 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     if (riding_ptr) *riding_ptr = saved_riding;
 }
 
-uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
+uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, qh_pose::DtSeatPoseOut* out) {
     qh_pool::HeliSlot* occ = g_pool.occupied();
     if (occ && machine && machine == g_heli_pose_machine_override && out) {
-        const auto& h = occ->heli;
-        auto* raw = reinterpret_cast<uint8_t*>(out);
-        for (size_t i = 0; i < 0x3F8u; ++i) raw[i] = 0u;
-
-        out->r0[0] = h.basis.c0.x; out->r0[1] = h.basis.c0.y; out->r0[2] = h.basis.c0.z; out->r0[3] = 0.0f;
-        out->r1[0] = h.basis.c1.x; out->r1[1] = h.basis.c1.y; out->r1[2] = h.basis.c1.z; out->r1[3] = 0.0f;
-        out->fwd[0] = -h.basis.c2.x; out->fwd[1] = -h.basis.c2.y; out->fwd[2] = -h.basis.c2.z; out->fwd[3] = 0.0f;
-        out->r3[3] = 1.0f;
-
-        const qh::Vec3d seat_p = h.local_to_world(qh::HeliState::seat_local_pos(h.local_seat));
-        out->seat_pos[0] = seat_p.x;
-        out->seat_pos[1] = seat_p.y;
-        out->seat_pos[2] = seat_p.z;
-        out->seat_pos[3] = 1.0;
-
-        qh::Vec3 lh{}, rh{}, lf{}, rf{};
-        h.compute_control_grips(lh, rh, lf, rf, h.local_seat);
-
-        auto fill_ik = [&](DtIkTarget& ik, const qh::Vec3& local_pt) {
-            const qh::Vec3d wp = h.local_to_world(local_pt);
-            ik.pos[0] = wp.x;
-            ik.pos[1] = wp.y;
-            ik.pos[2] = wp.z;
-            ik.pos[3] = 1.0;
-            ik.valid = 1u;
-            ik.extra_q[3] = 1.0f;
-        };
-        fill_ik(out->left_hand, lh);
-        fill_ik(out->right_hand, rh);
-        fill_ik(out->left_foot, lf);
-        fill_ik(out->right_foot, rf);
-        out->seat_clip = "seat_loader";
+        qh_pose::build_heli_seat_pose(occ->heli, occ->heli.local_seat, *out);
         return 1u;
     }
     return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
