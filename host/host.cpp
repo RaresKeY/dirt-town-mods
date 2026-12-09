@@ -135,6 +135,7 @@ constexpr DWORD kOpenExisting = 3u;
 constexpr DWORD kFileAttrDir = 0x10u;
 constexpr DWORD kFileAttrNormal = 0x80u;
 constexpr DWORD kLoadWithAlteredSearchPath = 0x00000008u;
+constexpr DWORD kErrorAlreadyExists = 183u;
 
 inline HANDLE invalid_handle() {
     return reinterpret_cast<HANDLE>(~uintptr_t{0});
@@ -153,6 +154,8 @@ K32_IMPORT void* __stdcall VirtualAlloc(void*, size_t, DWORD, DWORD);
 K32_IMPORT size_t __stdcall VirtualQuery(const void*, MemoryBasicInfo*, size_t);
 K32_IMPORT HANDLE __stdcall GetCurrentProcess(void);
 K32_IMPORT DWORD __stdcall GetCurrentProcessId(void);
+K32_IMPORT DWORD __stdcall GetLastError(void);
+K32_IMPORT HANDLE __stdcall CreateEventW(void*, BOOL, BOOL, const char16_t*);
 K32_IMPORT BOOL __stdcall FlushInstructionCache(HANDLE, const void*, size_t);
 K32_IMPORT void __stdcall OutputDebugStringA(const char*);
 K32_IMPORT HANDLE __stdcall CreateFileW(const char16_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
@@ -264,6 +267,7 @@ constexpr ModSettingsBuildTable kModSettings27140130 = {
 
 HMODULE g_self_module = nullptr;
 HMODULE g_real_version = nullptr;
+HANDLE g_single_instance_event = nullptr;
 uint8_t g_saved_ep[14]{};
 bool g_ep_hooked = false;
 
@@ -473,8 +477,13 @@ bool write_protected(void* dst, const void* src, size_t len) {
 
 bool write_protected_tx(void* dst, const void* src, size_t len) {
     uint8_t orig[32];
-    if (g_tx.active && len <= sizeof(orig))
+    if (g_tx.active) {
+        if (g_tx.write_count >= kMaxTxWrites || len > sizeof(orig)) {
+            g_tx.overflowed = true;
+            return false;
+        }
         memcpy(orig, dst, len);
+    }
     if (!write_protected(dst, src, len))
         return false;
     if (g_tx.active)
@@ -1766,6 +1775,27 @@ void discover_plugins_in_root(PluginRoot root) {
     FindClose(find);
 }
 
+bool file_has_own_host_signature_w(const char16_t* path_w) {
+    if (!path_w || !path_w[0])
+        return false;
+    HANDLE h = CreateFileW(path_w, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    if (!h || h == invalid_handle())
+        return false;
+    static uint8_t scan_buf[16384];
+    constexpr size_t kMaxScanBytes = 16u * 1024u * 1024u;
+    size_t scanned = 0u;
+    OwnHostSignatureMatcher matcher{};
+    while (scanned < kMaxScanBytes && !matcher.matched) {
+        DWORD got = 0u;
+        if (!ReadFile(h, scan_buf, sizeof(scan_buf), &got, nullptr) || got == 0u)
+            break;
+        matcher.feed(scan_buf, got);
+        scanned += got;
+    }
+    CloseHandle(h);
+    return matcher.matched;
+}
+
 } // namespace
 
 extern "C" {
@@ -1833,6 +1863,25 @@ void dt_host_bootstrap() {
     load_real_version_dll();
     for (uint32_t i = 0; i < 17u; ++i)
         dt_resolve_version_export(i);
+
+    // 2b. Guard against an older runtime host copy chainloading this DLL: if another
+    //     version.dll module is already loaded in this process and carries our host
+    //     signature, exit before opening dt_mod_loader.log or re-initializing plugins.
+    HMODULE primary_ver = GetModuleHandleW(u"version.dll");
+    if (primary_ver && primary_ver != g_self_module) {
+        static char16_t primary_path_w[kMaxPath];
+        const DWORD plen = GetModuleFileNameW(primary_ver, primary_path_w, kMaxPath - 1);
+        if (plen > 0u && plen < kMaxPath - 1) {
+            primary_path_w[plen] = 0;
+            if (file_has_own_host_signature_w(primary_path_w)) {
+                OutputDebugStringA(
+                    "[WARN]  [host] Skipping duplicate runtime host bootstrap "
+                    "(another Dirt Town Native Mod Loader version.dll is already active)\r\n"
+                );
+                return;
+            }
+        }
+    }
 
     // 3. Resolve game directory and open dt_mod_loader.log.
     // Keep all large path/manifest scratch buffers in static .bss so dt_host_bootstrap
@@ -2149,6 +2198,14 @@ void dt_host_bootstrap() {
         cstr_append(chain_u8, sizeof(chain_u8), "\\");
         cstr_append(chain_u8, sizeof(chain_u8), g_chainloads.names[i]);
         utf8_to_wide(chain_u8, chain_w, kMaxPath);
+        if (file_has_own_host_signature_w(chain_w)) {
+            __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
+            char smsg[256];
+            cstr_copy(smsg, sizeof(smsg), "Skipping self-host chainload DLL (another copy of Dirt Town Native Mod Loader runtime host): ");
+            cstr_append(smsg, sizeof(smsg), g_chainloads.names[i]);
+            host_log(DT_LOG_WARN, "host", smsg);
+            continue;
+        }
         HMODULE ch = LoadLibraryExW(chain_w, nullptr, kLoadWithAlteredSearchPath);
         char cmsg[240];
         if (ch) {
@@ -2234,7 +2291,14 @@ void dt_host_bootstrap() {
 
 extern void dt_host_ep_trampoline();
 
-BOOL __stdcall DllMain(HMODULE self, DWORD reason, void*) {
+BOOL __stdcall DllMain(HMODULE self, DWORD reason, void* reserved) {
+    if (reason == 0u) { // DLL_PROCESS_DETACH
+        if (!reserved && g_single_instance_event) {
+            CloseHandle(g_single_instance_event);
+            g_single_instance_event = nullptr;
+        }
+        return 1;
+    }
     if (reason != 1u) // DLL_PROCESS_ATTACH
         return 1;
     DisableThreadLibraryCalls(self);
@@ -2247,6 +2311,20 @@ BOOL __stdcall DllMain(HMODULE self, DWORD reason, void*) {
     exe_path[len] = 0;
     if (!ends_with_dirttown_exe(exe_path))
         return 1;
+
+    // Process-wide single-instance guard: if another copy of this runtime host is already
+    // active in dirttown.exe (e.g. via misconfigured [chainload]), do not hook EP again.
+    char16_t ev_name[64];
+    if (format_host_instance_event_name(GetCurrentProcessId(), ev_name, 64u)) {
+        HANDLE ev = CreateEventW(nullptr, 1, 0, ev_name);
+        if (ev) {
+            if (GetLastError() == kErrorAlreadyExists) {
+                CloseHandle(ev);
+                return 1;
+            }
+            g_single_instance_event = ev;
+        }
+    }
 
     auto* base = static_cast<uint8_t*>(GetModuleHandleW(nullptr));
     if (!base || base[0] != 'M' || base[1] != 'Z')

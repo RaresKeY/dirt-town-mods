@@ -878,14 +878,16 @@ class TestLoader(unittest.TestCase):
                 encoding="utf-8",
             )
             # Simulate desktop dt_mods.toml + F6 dt_mods_choices.toml disabling material-runtime.
-            cfg_text = '[enabled]\n"core-optimizations" = true\n"material-runtime" = true\n'
-            (game_dir / core.CONFIG_FILENAME).write_text(cfg_text, encoding="utf-8")
-            cfg_sha = core.sha256_bytes(cfg_text.encode("utf-8"))
+            # Write exact UTF-8 LF bytes so Windows CRLF translation never mismatches cfg_sha.
+            cfg_bytes = b'[enabled]\n"core-optimizations" = true\n"material-runtime" = true\n'
+            (game_dir / core.CONFIG_FILENAME).write_bytes(cfg_bytes)
+            cfg_sha = core.sha256_bytes(cfg_bytes)
             (game_dir / core.INGAME_CONFIG_FILENAME).write_text(
                 f"{core.INGAME_HEADER}{cfg_sha}\n[enabled]\n"
                 '"core-optimizations" = true\n'
                 '"material-runtime" = false\n',
                 encoding="utf-8",
+                newline="\n",
             )
             status = core.inspect_game(game_dir, kit_dir, LOADER_DIR)
             self.assertEqual(status.active_mods, ("core-optimizations",))
@@ -2520,6 +2522,362 @@ class TestLoader(unittest.TestCase):
             self.assertFalse((game_dir / core.STATE_FILENAME).exists())
             self.assertFalse((game_dir / "nvngx_dlss.dll").exists())
             self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_exe)
+
+    def test_release_bundle_at_top_rule_and_defaults(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("dt_build_release_top", ROOT / "scripts/build_release.py")
+        assert spec and spec.loader
+        br = importlib.util.module_from_spec(spec)
+        sys.modules["dt_build_release_top"] = br
+        spec.loader.exec_module(br)
+
+        # Full release/pre-release builds default to building All-in-One Bundles; --no-bundle opts out for dev only.
+        self.assertTrue(br.should_build_bundle(only=None, bundle=False, no_bundle=False))
+        self.assertFalse(br.should_build_bundle(only=None, bundle=False, no_bundle=True))
+        self.assertFalse(br.should_build_bundle(only=["outlines"], bundle=False, no_bundle=False))
+        self.assertTrue(br.should_build_bundle(only=["outlines"], bundle=True, no_bundle=False))
+
+        # Mutually exclusive CLI flags fail closed.
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/build_release.py"), "--bundle", "--no-bundle", "--out", "/tmp/unused"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--no-bundle", proc.stderr)
+
+        def write_release_dir(dist_dir: Path, names: list[str], *, omit_from_sums: set[str] | None = None) -> None:
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            sums = []
+            for name in sorted(names):
+                zp = dist_dir / name
+                br.write_zip(zp, {"README.md": (f"dummy {name}\n".encode("utf-8"), 0o644)})
+                if not omit_from_sums or name not in omit_from_sums:
+                    sums.append(f"{br.sha256_file_stream(zp)}  {name}\n")
+            (dist_dir / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Valid stable and pre-release sets place Windows x64 bundle #1 and cross-platform bundle #2.
+            for ver in ("0.5.1", "0.5.1-rc2"):
+                d = root / f"ok-{ver}"
+                write_release_dir(d, [
+                    f"dirt-town-all-mods-bundle-{ver}-b{core.BUILD_ID}-windows-x64.zip",
+                    f"dirt-town-all-mods-bundle-{ver}-b{core.BUILD_ID}.zip",
+                    f"dirt-town-asset-overlay-0.2.0-b{core.BUILD_ID}.zip",
+                    f"dirt-town-native-mod-loader-{ver}-b{core.BUILD_ID}-windows-x64.zip",
+                ])
+                br.verify_release_bundle_at_top(d, require_windows_bundle=True)
+
+            # 2) Missing bundles (e.g. only individual mods + loader) fails closed.
+            d_missing = root / "missing-bundles"
+            write_release_dir(d_missing, [
+                f"dirt-town-asset-overlay-0.2.0-b{core.BUILD_ID}.zip",
+                f"dirt-town-native-mod-loader-0.5.1-b{core.BUILD_ID}-windows-x64.zip",
+            ])
+            with self.assertRaisesRegex(ValueError, "All-in-One Bundle"):
+                br.verify_release_bundle_at_top(d_missing, require_windows_bundle=True)
+
+            # 3) Missing Windows x64 bundle fails closed when require_windows_bundle=True, passes when False.
+            d_linux_only = root / "linux-only"
+            write_release_dir(d_linux_only, [
+                f"dirt-town-all-mods-bundle-0.5.1-b{core.BUILD_ID}.zip",
+                f"dirt-town-asset-overlay-0.2.0-b{core.BUILD_ID}.zip",
+            ])
+            with self.assertRaisesRegex(ValueError, "Windows x64 All-in-One Bundle"):
+                br.verify_release_bundle_at_top(d_linux_only, require_windows_bundle=True)
+            br.verify_release_bundle_at_top(d_linux_only, require_windows_bundle=False)
+
+            # 4) Any release asset sorting ahead of dirt-town-all-mods-bundle-* fails closed.
+            d_hijacked = root / "hijacked-top"
+            write_release_dir(d_hijacked, [
+                f"dirt-town-aa-first-0.1.0-b{core.BUILD_ID}.zip",
+                f"dirt-town-all-mods-bundle-0.5.1-b{core.BUILD_ID}-windows-x64.zip",
+                f"dirt-town-all-mods-bundle-0.5.1-b{core.BUILD_ID}.zip",
+            ])
+            with self.assertRaisesRegex(ValueError, "must sort at the very top"):
+                br.verify_release_bundle_at_top(d_hijacked, require_windows_bundle=True)
+
+            # 5) SHA256SUMS omitting a bundle fails closed.
+            d_bad_sums = root / "bad-sums"
+            win_name = f"dirt-town-all-mods-bundle-0.5.1-b{core.BUILD_ID}-windows-x64.zip"
+            write_release_dir(
+                d_bad_sums,
+                [win_name, f"dirt-town-all-mods-bundle-0.5.1-b{core.BUILD_ID}.zip"],
+                omit_from_sums={win_name},
+            )
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS missing"):
+                br.verify_release_bundle_at_top(d_bad_sums, require_windows_bundle=True)
+
+    def test_multiplayer_compat_schema_manifests_inference_and_summary(self):
+        # 1. Every committed mods/*/mod.json declares valid multiplayer compatibility metadata.
+        mods_root = ROOT / "mods"
+        expected_scopes = {
+            "asset-overlay": "depends",
+            "baja-buggy": "all_players",
+            "core-optimizations": "client_only",
+            "dlss": "client_only",
+            "engine-sounds": "client_only",
+            "flowing-water": "client_only",
+            "fsr": "client_only",
+            "heavy-shaders": "client_only",
+            "ingame-control": "client_only",
+            "materials": "client_only",
+            "multiplayer-optimizations": "host_or_all",
+            "outlines": "client_only",
+            "qh400-helicopter": "all_players",
+            "resolution-picker": "client_only",
+            "ridge10-glider": "unsynced",
+            "s70-skidsteer": "all_players",
+            "tow-optimization": "may_desync",
+            "tx240-trencher": "all_players",
+            "vehicle-framework": "all_players",
+            "vehicle-optimization": "client_only",
+            "visual-overhaul": "client_only",
+        }
+        seen_slugs: set[str] = set()
+        for mod_dir in sorted(mods_root.iterdir()):
+            mjson = mod_dir / "mod.json"
+            if not mjson.is_file():
+                continue
+            seen_slugs.add(mod_dir.name)
+            raw = json.loads(mjson.read_text(encoding="utf-8"))
+            parsed = core._parse_multiplayer_compat(
+                raw.get("multiplayer"), kind="plugin", deploy_meta={}, context=str(mjson)
+            )
+            self.assertTrue(parsed.declared, f"{mod_dir.name} must explicitly declare multiplayer metadata")
+            self.assertIn(parsed.scope, core.MULTIPLAYER_SCOPES)
+            self.assertTrue(parsed.note, f"{mod_dir.name} should provide a clear multiplayer note")
+            if mod_dir.name in expected_scopes:
+                self.assertEqual(parsed.scope, expected_scopes[mod_dir.name], f"Unexpected scope for {mod_dir.name}")
+        self.assertTrue(set(expected_scopes).issubset(seen_slugs))
+
+        # 2. Validation accepts string shorthand and objects, and rejects invalid scopes / bad notes.
+        shorthand = core._parse_multiplayer_compat("host_only", kind="plugin", deploy_meta={}, context="test")
+        self.assertEqual(shorthand.scope, "host_only")
+        self.assertTrue(shorthand.declared)
+        self.assertIn("host", shorthand.effective_note.lower())
+
+        with self.assertRaisesRegex(ValueError, "Invalid multiplayer"):
+            core._parse_multiplayer_compat({"scope": "bogus_scope"}, kind="plugin", deploy_meta={}, context="test")
+        with self.assertRaisesRegex(ValueError, "Invalid multiplayer.note"):
+            core._parse_multiplayer_compat({"scope": "client_only", "note": 123}, kind="plugin", deploy_meta={}, context="test")
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            core._parse_multiplayer_compat(
+                {"scope": "client_only", "note": "x" * (core.MAX_MP_NOTE_CHARS + 5)},
+                kind="plugin", deploy_meta={}, context="test",
+            )
+
+        # 3. Conservative fallback inference across all package kinds.
+        self.assertEqual(core.infer_multiplayer_compat("shader_pack").scope, "client_only")
+        self.assertEqual(core.infer_multiplayer_compat("official").scope, "all_players")
+        self.assertEqual(core.infer_multiplayer_compat("map").scope, "all_players")
+        self.assertEqual(
+            core.infer_multiplayer_compat("overlay", {"site_edits": [{"file": "sites/a.toml"}]}).scope,
+            "all_players",
+        )
+        self.assertEqual(
+            core.infer_multiplayer_compat("overlay", {"overlay_files": ["textures/cab.png", "sounds/horn.wav"]}).scope,
+            "client_only",
+        )
+        self.assertEqual(
+            core.infer_multiplayer_compat("overlay", {"overlay_files": ["data/shop.toml"]}).scope,
+            "depends",
+        )
+        self.assertEqual(
+            core.infer_multiplayer_compat("community", {"has_catalog": True}).scope,
+            "all_players",
+        )
+        self.assertEqual(core.infer_multiplayer_compat("community", {"has_code_dll": True}).scope, "unknown")
+        self.assertEqual(core.infer_multiplayer_compat("proxy_version").scope, "unknown")
+        self.assertEqual(core.infer_multiplayer_compat("proxy_winmm").scope, "unknown")
+        self.assertEqual(core.infer_multiplayer_compat("plugin").scope, "unknown")
+
+        # 3b. Known first-party mod IDs fall back gracefully for older cached mod.json files, while
+        #     explicit manifest declarations always take precedence and unknown third-party IDs stay unknown.
+        legacy_tow = core._parse_multiplayer_compat(
+            None, kind="plugin", deploy_meta={}, context="legacy", mod_id="tow-optimization",
+        )
+        self.assertEqual(legacy_tow.scope, "may_desync")
+        self.assertFalse(legacy_tow.declared)
+        override_tow = core._parse_multiplayer_compat(
+            {"scope": "client_only", "note": "Custom override"},
+            kind="plugin", deploy_meta={}, context="override", mod_id="tow-optimization",
+        )
+        self.assertEqual(override_tow.scope, "client_only")
+        self.assertTrue(override_tow.declared)
+        unknown_third = core._parse_multiplayer_compat(
+            None, kind="plugin", deploy_meta={}, context="thirdparty", mod_id="random-third-party-mod",
+        )
+        self.assertEqual(unknown_third.scope, "unknown")
+
+        # 4. Filter matching, choice generation, and loadout summary logic.
+        def fake_mod(mid: str, name: str, scope: str) -> core.ModPackage:
+            return core.ModPackage(
+                id=mid, name=name, version="1.0.0", summary="", steam_app_id="5275590",
+                steam_build_id="27184849", stock_exe_sha256="", plugin_dll=None,
+                plugin_dll_name="", abi_version=1, default_priority=50,
+                conflicts=(), providers=(), root_dir=ROOT,
+                multiplayer=core.MultiplayerCompat(scope=scope, note=f"{scope} note", declared=True),
+            )
+
+        m_client = fake_mod("dlss", "DLSS", "client_only")
+        m_all = fake_mod("vehicle-framework", "Vehicle Framework", "all_players")
+        m_heli = fake_mod("qh400-helicopter", "QH-400 Helicopter", "all_players")
+        m_hyb = fake_mod("multiplayer-optimizations", "MP Opt", "host_or_all")
+        m_desync = fake_mod("tow-optimization", "Tow Opt", "may_desync")
+        m_unsynced = fake_mod("ridge10-glider", "RIDGE 10", "unsynced")
+        sample = [m_client, m_all, m_heli, m_hyb, m_desync, m_unsynced]
+
+        self.assertTrue(core.mod_matches_mp_filter(m_client, "all"))
+        self.assertTrue(core.mod_matches_mp_filter(m_client, "client_only"))
+        self.assertFalse(core.mod_matches_mp_filter(m_client, "in_between"))
+        self.assertTrue(core.mod_matches_mp_filter(m_desync, "in_between"))
+        self.assertTrue(core.mod_matches_mp_filter(m_unsynced, "unsynced"))
+
+        choices = dict(core.build_mp_filter_choices(sample))
+        self.assertIn("all", choices)
+        self.assertIn("client_only", choices)
+        self.assertIn("all_players", choices)
+        self.assertIn("in_between", choices)
+        self.assertIn("may_desync", choices)
+        self.assertIn("unsynced", choices)
+        self.assertNotIn("host_only", choices)  # Only present in-between scopes appear as sub-filters
+
+        self.assertEqual(core.summarize_selection_multiplayer([])["level"], "vanilla")
+        s_client = core.summarize_selection_multiplayer([m_client])
+        self.assertEqual(s_client["level"], "client_only")
+        self.assertIn("Client-only safe", s_client["headline"])
+
+        s_all = core.summarize_selection_multiplayer([m_client, m_all])
+        self.assertEqual(s_all["level"], "all_players")
+        self.assertIn("1 all-players", s_all["headline"])
+
+        s_heli_solo = core.summarize_selection_multiplayer([m_heli])
+        self.assertEqual(s_heli_solo["level"], "warn")
+        self.assertTrue(any("without Vehicle Framework" in n for n in s_heli_solo["notes"]))
+
+        s_unsynced = core.summarize_selection_multiplayer([m_client, m_desync, m_unsynced])
+        self.assertEqual(s_unsynced["level"], "unsynced")
+        self.assertIn("unsynced", s_unsynced["headline"])
+        self.assertIn("may desync", s_unsynced["headline"])
+        self.assertIn("RIDGE 10", s_unsynced["tooltip"])
+
+    def test_own_runtime_host_never_preserved_or_self_chainloaded_and_self_heals(self) -> None:
+        """Another build of our own version.dll (even with ModLoaderApi export string) must never
+        be preserved as dt_chainload_version.dll, imported as proxy_version, restored on uninstall,
+        or retained across re-apply; previously self-chainloaded installs must self-heal cleanly."""
+        stock_exe = b"FAKE_STOCK_EXE_SELF_HOST_GUARD"
+        stock_exe_sha = sha256_bytes(stock_exe)
+
+        own_host_old = make_synthetic_win64_dll(
+            b"ModLoaderApi\x00" + core.OWN_HOST_SIGNATURE + b" v0.5.1 (ABI v1) old-build"
+        )
+        own_host_new = make_synthetic_win64_dll(
+            b"ModLoaderApi\x00" + core.OWN_HOST_SIGNATURE + b" v0.5.1 (ABI v1) new-build"
+        )
+        self.assertNotEqual(sha256_bytes(own_host_old), sha256_bytes(own_host_new))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game_dir = root / "Dirt Town"
+            kit_dir = root / "kit"
+            data_dir = root / "data"
+            loader_dir = root / "loader"
+            (game_dir / "shaders").mkdir(parents=True)
+            (kit_dir / "runtime").mkdir(parents=True)
+            loader_dir.mkdir(parents=True)
+
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (kit_dir / "runtime/version.dll").write_bytes(own_host_new)
+
+            pkg_zip = root / "sample.zip"
+            make_synthetic_plugin_zip(pkg_zip, "sample-mod", "Sample Mod", "sample.dll", stock_exe_sha)
+            pkg = core.import_mod_zip(pkg_zip, data_dir)
+
+            # 1. Pre-existing different build of our own version.dll without .dt-mod-state.json:
+            #    inspect_game must recognize it as our own outdated host, NOT foreign_host_dll.
+            (game_dir / "version.dll").write_bytes(own_host_old)
+            with patch.object(core, "KNOWN_STOCK_BUILDS", {stock_exe_sha: ("27184849", core.STOCK_MANIFEST)}):
+                st_pre = core.inspect_game(game_dir, kit_dir, loader_dir)
+                self.assertTrue(st_pre.host_installed)
+                self.assertFalse(st_pre.host_up_to_date)
+                self.assertFalse(st_pre.foreign_host_dll)
+                self.assertIsNone(st_pre.foreign_host_kind)
+                self.assertFalse(any(i.code == "foreign_version_dll" for i in st_pre.health_issues))
+
+                # 2. Importing our own version.dll (via ZIP or from game_dir) must be rejected cleanly.
+                with self.assertRaisesRegex(ValueError, "own runtime host"):
+                    core.import_foreign_dll_from_game(game_dir, data_dir, "version.dll")
+                own_zip = root / "own_host.zip"
+                with zipfile.ZipFile(own_zip, "w") as zf:
+                    zf.writestr("version.dll", own_host_old)
+                with self.assertRaisesRegex(ValueError, "own runtime host"):
+                    core.import_mod_zip(own_zip, data_dir)
+
+                # 3. deploy_to_steam replaces our older build cleanly without creating dt_chainload_version.dll.
+                state = core.deploy_to_steam(
+                    game_dir, [pkg], kit_dir, data_dir, loader_dir, verify_depot=False,
+                )
+                self.assertEqual((game_dir / "version.dll").read_bytes(), own_host_new)
+                self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+                self.assertEqual(state["chainload_dlls"], [])
+                self.assertNotIn("preserved_foreign_host", state)
+                self.assertEqual(state["native_mods_dir"], "mods")
+                self.assertTrue((game_dir / "mods/sample-mod/mod.json").is_file())
+
+                # 4. Simulate an already-broken install (previous loader preserved our own host as
+                #    dt_chainload_version.dll, isolated mods in dt_mods/, and GUI saved chainload pref).
+                (game_dir / core.PRESERVED_FOREIGN_HOST_NAME).write_bytes(own_host_old)
+                (game_dir / "mods").rename(game_dir / "dt_mods")
+                broken_state = dict(state)
+                broken_state["native_mods_dir"] = "dt_mods"
+                broken_state["chainload_dlls"] = [core.PRESERVED_FOREIGN_HOST_NAME]
+                broken_state["preserved_foreign_host"] = core.PRESERVED_FOREIGN_HOST_NAME
+                broken_state["preserved_foreign_host_sha256"] = sha256_bytes(own_host_old)
+                (game_dir / core.STATE_FILENAME).write_text(json.dumps(broken_state, indent=2), encoding="utf-8")
+
+                # inspect_game reports the self_chainload_host health warning.
+                st_broken = core.inspect_game(game_dir, kit_dir, loader_dir)
+                self.assertTrue(any(i.code == "self_chainload_host" for i in st_broken.health_issues))
+
+                # Re-applying (even with stale chainload_dlls=[dt_chainload_version.dll] from loader.ini)
+                # removes dt_chainload_version.dll, drops [chainload], and migrates dt_mods/ -> mods/.
+                healed = core.deploy_to_steam(
+                    game_dir, [pkg], kit_dir, data_dir, loader_dir,
+                    chainload_dlls=[core.PRESERVED_FOREIGN_HOST_NAME],
+                    verify_depot=False,
+                )
+                self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+                self.assertEqual(healed["chainload_dlls"], [])
+                self.assertNotIn("preserved_foreign_host", healed)
+                self.assertEqual(healed["native_mods_dir"], "mods")
+                self.assertFalse((game_dir / "dt_mods").exists())
+                self.assertTrue((game_dir / "mods/sample-mod/mod.json").is_file())
+                self.assertTrue(any("Removed duplicate self-host chainload backup" in w for w in healed["warnings"]))
+                self.assertNotIn("[chainload]", (game_dir / core.CONFIG_FILENAME).read_text(encoding="utf-8"))
+
+                # 5. Explicitly chainloading some other filename containing our own host must fail closed.
+                (game_dir / "other_copy.dll").write_bytes(own_host_old)
+                with self.assertRaisesRegex(ValueError, "own runtime host"):
+                    core.deploy_to_steam(
+                        game_dir, [pkg], kit_dir, data_dir, loader_dir,
+                        chainload_dlls=["other_copy.dll"],
+                        verify_depot=False,
+                    )
+                (game_dir / "other_copy.dll").unlink()
+
+                # 6. uninstall_from_steam on a previously-broken install removes the self-host backup
+                #    rather than restoring it back onto version.dll.
+                (game_dir / core.PRESERVED_FOREIGN_HOST_NAME).write_bytes(own_host_old)
+                broken_state2 = json.loads((game_dir / core.STATE_FILENAME).read_text(encoding="utf-8"))
+                broken_state2["preserved_foreign_host"] = core.PRESERVED_FOREIGN_HOST_NAME
+                (game_dir / core.STATE_FILENAME).write_text(json.dumps(broken_state2, indent=2), encoding="utf-8")
+                unres = core.uninstall_from_steam(game_dir, data_dir)
+                self.assertFalse(unres["restored_foreign_host"])
+                self.assertTrue(unres["removed_self_chainload_host"])
+                self.assertFalse((game_dir / "version.dll").exists())
+                self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
 
 
 if __name__ == "__main__":

@@ -198,17 +198,19 @@ def main() -> int:
                 print("No mods imported yet. Use 'import path/to/mod.zip' to add a mod.")
             for mod in mods:
                 kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
+                mp_lbl = mod.multiplayer.short_label
                 if mod.shader_pack:
                     artifact = f"shader-pack ({len(mod.shader_pack.patch_files)})"
                 elif mod.plugin_dll_name:
                     artifact = mod.plugin_dll_name
                 else:
                     artifact = mod.source_format
-                print(f"{mod.id}\t[{kind_lbl}]\t{mod.name}\tv{mod.version}\t{artifact}\tbuild {mod.steam_build_id}")
+                print(f"{mod.id}\t[{kind_lbl}]\t[{mp_lbl}]\t{mod.name}\tv{mod.version}\t{artifact}\tbuild {mod.steam_build_id}")
         elif args.command == "import":
             pkg = import_mod_zip(args.zip_path, data_dir)
             kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
-            print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}] into {pkg.root_dir}")
+            print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}] [{pkg.multiplayer.short_label}] into {pkg.root_dir}")
+            print(f"  Co-op   : {pkg.multiplayer.label} — {pkg.multiplayer.effective_note}")
             if pkg.summary:
                 print(f"  Summary : {pkg.summary}")
             if pkg.requires:

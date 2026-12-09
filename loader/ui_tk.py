@@ -26,6 +26,7 @@ from core import (
     HOST_DLL_NAME,
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
+    MULTIPLAYER_SHORT_LABELS,
     PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
     ComparisonPair,
@@ -36,6 +37,7 @@ from core import (
     ModPackage,
     ProviderSpec,
     active_conflicts_for,
+    build_mp_filter_choices,
     cached_sha256_file,
     default_enabled_for_mod,
     delete_profile,
@@ -49,26 +51,30 @@ from core import (
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    is_our_runtime_host_dll,
     load_loader_media,
     load_overlay_order,
     load_profiles,
+    mod_matches_mp_filter,
     parse_chainload_csv,
     read_config_text,
     reconcile_mod_selection,
     save_overlay_order,
     save_profile,
     saved_ingame_choices,
+    summarize_selection_multiplayer,
     uninstall_from_steam,
     write_config_text,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 import steam
-from theme import KIND_BADGE_COLORS
+from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
 
 
 BG = "#181818"
 HEADER = "#191919"
 SURFACE = "#1e1e1e"
+INSTALL_BG = "#1b1b1b"
 FOOTER = "#1a1a1a"
 FIELD = "#141414"
 BORDER = "#2c2c2c"
@@ -734,10 +740,10 @@ class TkMediaLightbox:
 
 
 class _TkMediaShowcase(tk.Frame):
-    """Nexus-style Tk mod media panel: Cover preview, Interactive Comparison Slider, and More Images strip."""
+    """Compact integrated Tk mod media panel: 16:9 preview, Interactive Comparison Slider, and thumbnail strip."""
 
     def __init__(self, parent: tk.Misc, root_win: tk.Tk, cache: _TkImageCache) -> None:
-        super().__init__(parent, bg="#171717", highlightbackground="#2c2c2c", highlightthickness=1, padx=8, pady=7)
+        super().__init__(parent, bg=SURFACE, highlightthickness=0, bd=0)
         self._root_win = root_win
         self._cache = cache
         self._title = ""
@@ -752,68 +758,68 @@ class _TkMediaShowcase(tk.Frame):
         self._selected_cmp = 0
         self._collapsed = False
 
-        # Compact Header Bar
-        top = tk.Frame(self, bg="#171717")
-        top.pack(fill="x", pady=(0, 6))
+        # Quiet Header Bar
+        top = tk.Frame(self, bg=SURFACE)
+        top.pack(fill="x", pady=(0, 5))
         self.cover_tab_btn = tk.Button(
-            top, text="Images", bg="#2e2e2e", fg="#f4f4f4", activebackground=BTN_ACTIVE, activeforeground="#ffffff",
-            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#5e5e5e", highlightthickness=1,
-            padx=8, pady=2, cursor="hand2", command=lambda: self.set_mode("gallery"),
+            top, text="Images", bg="#2a2a2a", fg="#f2f2f2", activebackground=BTN_ACTIVE, activeforeground="#ffffff",
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#3f3f3f", highlightthickness=1,
+            padx=7, pady=1, cursor="hand2", command=lambda: self.set_mode("gallery"),
         )
-        self.cover_tab_btn.pack(side="left", padx=(0, 5))
+        self.cover_tab_btn.pack(side="left", padx=(0, 4))
 
         self.compare_tab_btn = tk.Button(
-            top, text="Compare", bg="#222222", fg="#9ecfa9", activebackground="#2b4233", activeforeground="#ffffff",
-            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#365942", highlightthickness=1,
-            padx=8, pady=2, cursor="hand2", command=lambda: self.set_mode("compare"),
+            top, text="Compare", bg=SURFACE, fg="#8fc29d", activebackground="#213027", activeforeground="#ffffff",
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightthickness=0,
+            padx=7, pady=1, cursor="hand2", command=lambda: self.set_mode("compare"),
         )
 
         self.collapse_btn = tk.Button(
-            top, text="Hide", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=7, pady=2, cursor="hand2", command=self.toggle_collapsed,
+            top, text="Hide", bg=SURFACE, fg="#b0b0b0", activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightthickness=0,
+            padx=6, pady=1, cursor="hand2", command=self.toggle_collapsed,
         )
         self.collapse_btn.pack(side="right")
 
         self.lightbox_btn = tk.Button(
-            top, text="Lightbox", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=7, pady=2, cursor="hand2", command=self.open_lightbox,
+            top, text="Lightbox", bg=SURFACE, fg="#b0b0b0", activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightthickness=0,
+            padx=6, pady=1, cursor="hand2", command=self.open_lightbox,
         )
-        self.lightbox_btn.pack(side="right", padx=(0, 5))
+        self.lightbox_btn.pack(side="right", padx=(0, 4))
 
-        self.body = tk.Frame(self, bg="#171717")
+        self.body = tk.Frame(self, bg=SURFACE)
         self.body.pack(fill="x")
 
-        self.pair_bar = tk.Frame(self.body, bg="#171717")
+        self.pair_bar = tk.Frame(self.body, bg=SURFACE)
 
-        # Main preview stage (245px height for crisp 16:9 viewing)
-        self.stage_frame = tk.Frame(self.body, bg="#111111", height=245)
+        # Compact 16:9 stage (176px height matching ~310px media column cleanly)
+        self.stage_frame = tk.Frame(self.body, bg=SURFACE, height=176)
         self.stage_frame.pack(fill="x")
         self.stage_frame.pack_propagate(False)
 
         self.hero_canvas = tk.Canvas(
-            self.stage_frame, bg="#111111", height=245, highlightthickness=1, highlightbackground="#2b2b2b",
+            self.stage_frame, bg=SURFACE, height=176, highlightthickness=1, highlightbackground="#2d2d2d",
             bd=0, cursor="hand2",
         )
         self.hero_canvas.bind("<Configure>", lambda _e: self._render_hero())
         self.hero_canvas.bind("<Button-1>", lambda _e: self.open_lightbox())
 
-        self.comparison_slider = _TkComparisonSlider(self.stage_frame, cache, height=245)
+        self.comparison_slider = _TkComparisonSlider(self.stage_frame, cache, height=176)
 
         self.caption_var = tk.StringVar(value="")
         tk.Label(
-            self.body, textvariable=self.caption_var, bg="#171717", fg=MUTED, font=(UI_FONT, 8), anchor="w",
-        ).pack(fill="x", pady=(4, 4))
+            self.body, textvariable=self.caption_var, bg=SURFACE, fg=MUTED, font=(UI_FONT, 8), anchor="w",
+        ).pack(fill="x", pady=(4, 3))
 
-        # Horizontal scrollable thumbnail strip ("More Images")
-        self.thumb_wrap = tk.Frame(self.body, bg="#171717", height=68)
-        self.thumb_canvas = tk.Canvas(self.thumb_wrap, bg="#171717", height=60, highlightthickness=0, bd=0)
+        # Horizontal scrollable thumbnail strip
+        self.thumb_wrap = tk.Frame(self.body, bg=SURFACE, height=52)
+        self.thumb_canvas = tk.Canvas(self.thumb_wrap, bg=SURFACE, height=46, highlightthickness=0, bd=0)
         self.thumb_scroll = tk.Scrollbar(
             self.thumb_wrap, orient="horizontal", command=self.thumb_canvas.xview,
-            bg="#171717", troughcolor="#171717", activebackground="#666666", width=7, relief="flat", bd=0,
+            bg=SURFACE, troughcolor=SURFACE, activebackground="#666666", width=7, relief="flat", bd=0,
         )
-        self.thumb_inner = tk.Frame(self.thumb_canvas, bg="#171717")
+        self.thumb_inner = tk.Frame(self.thumb_canvas, bg=SURFACE)
         self.thumb_canvas.create_window((0, 0), window=self.thumb_inner, anchor="nw")
         self.thumb_canvas.configure(xscrollcommand=self.thumb_scroll.set)
         self.thumb_canvas.pack(fill="x")
@@ -845,21 +851,21 @@ class _TkMediaShowcase(tk.Frame):
             return False
 
         for idx, img in enumerate(self._gallery_items):
-            ph = self._cache.get_fitted(img.path, 92, 52, cover=True)
+            ph = self._cache.get_fitted(img.path, 72, 40, cover=True)
             if ph is not None:
                 self._thumb_refs.append(ph)
             lbl = tk.Label(
                 self.thumb_inner,
                 image=ph if ph is not None else "",
                 text="" if ph is not None else img.rel_path[:10],
-                bg="#111111",
+                bg="#141414",
                 fg=MUTED,
                 highlightthickness=2,
-                highlightbackground="#303030",
+                highlightbackground="#2b2b2b",
                 bd=0,
                 cursor="hand2",
             )
-            lbl.pack(side="left", padx=(0, 6), pady=2)
+            lbl.pack(side="left", padx=(0, 5), pady=2)
             lbl.bind("<Button-1>", lambda _e, i=idx: self.select_gallery_index(i))
             lbl.bind("<Double-Button-1>", lambda _e, i=idx: (self.select_gallery_index(i), self.open_lightbox()))
             self._thumb_widgets.append(lbl)
@@ -929,10 +935,10 @@ class _TkMediaShowcase(tk.Frame):
     def _render_hero(self) -> None:
         if self._mode != "gallery" or not self._gallery_items:
             return
-        w = max(240, self.hero_canvas.winfo_width() if self.hero_canvas.winfo_width() > 20 else 560)
-        h = max(140, self.hero_canvas.winfo_height() if self.hero_canvas.winfo_height() > 20 else 245)
+        w = max(200, self.hero_canvas.winfo_width() if self.hero_canvas.winfo_width() > 20 else 312)
+        h = max(120, self.hero_canvas.winfo_height() if self.hero_canvas.winfo_height() > 20 else 176)
         img = self._gallery_items[self._selected_index]
-        self._hero_photo = self._cache.get_fitted(img.path, w - 4, h - 4)
+        self._hero_photo = self._cache.get_fitted(img.path, w - 2, h - 2)
         self.hero_canvas.delete("all")
         if self._hero_photo is not None:
             self.hero_canvas.create_image(w // 2, h // 2, anchor="center", image=self._hero_photo)
@@ -940,14 +946,14 @@ class _TkMediaShowcase(tk.Frame):
     def _sync_stage(self) -> None:
         is_cmp = self._mode == "compare" and bool(self._comparisons)
         self.cover_tab_btn.configure(
-            bg="#2e2e2e" if not is_cmp else "#222222",
-            fg="#f4f4f4" if not is_cmp else "#b8b8b8",
-            highlightbackground="#5e5e5e" if not is_cmp else "#323232",
+            bg="#2b2b2b" if not is_cmp else SURFACE,
+            fg="#f2f2f2" if not is_cmp else MUTED,
+            highlightbackground="#454545" if not is_cmp else SURFACE,
         )
         self.compare_tab_btn.configure(
-            bg="#213227" if is_cmp else "#222222",
-            fg="#dff2e4" if is_cmp else "#9ecfa9",
-            highlightbackground="#588a68" if is_cmp else "#365942",
+            bg="#1f2e24" if is_cmp else SURFACE,
+            fg="#dff2e4" if is_cmp else "#92c49e",
+            highlightbackground="#4b7559" if is_cmp else SURFACE,
         )
 
         self.pair_bar.pack_forget()
@@ -961,6 +967,9 @@ class _TkMediaShowcase(tk.Frame):
                 highlightbackground="#4f7d5e" if active else "#303030",
             )
 
+        self.thumb_wrap.pack_forget()
+        if (not is_cmp) and len(self._gallery_items) > 1:
+            self.thumb_wrap.pack(fill="x")
         for idx, tw in enumerate(self._thumb_widgets):
             active = (not is_cmp) and idx == self._selected_index
             tw.configure(highlightbackground=GOOD if active else "#303030")
@@ -971,7 +980,7 @@ class _TkMediaShowcase(tk.Frame):
             pair = self._comparisons[self._selected_cmp]
             self.comparison_slider.pack(fill="both", expand=True)
             self.comparison_slider.set_pair(pair, reset_ratio=True)
-            self.caption_var.set(f"{pair.title}  ·  Drag divider or press ← / → ({pair.before_label} vs {pair.after_label})")
+            self.caption_var.set(f"{pair.title}  ·  Drag or ← / →")
         elif self._gallery_items:
             img = self._gallery_items[self._selected_index]
             self.hero_canvas.pack(fill="both", expand=True)
@@ -1150,6 +1159,57 @@ class TkConfigEditorDialog:
             _open_folder_native(path.parent)
 
 
+class _TkTooltip:
+    """Lightweight stdlib hover tooltip for Tk labels/frames."""
+
+    def __init__(self, widget: tk.Misc, text: str = "") -> None:
+        self._widget = widget
+        self._text = text
+        self._tip: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        if self._tip is not None:
+            self._hide()
+
+    def _show(self, _event=None) -> None:
+        if not self._text or self._tip is not None:
+            return
+        try:
+            x = self._widget.winfo_rootx() + 14
+            y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
+            tip = tk.Toplevel(self._widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tip,
+                text=self._text,
+                bg="#2a2a2a",
+                fg=FG,
+                font=(UI_FONT, 8),
+                justify="left",
+                padx=7,
+                pady=5,
+                highlightbackground="#484848",
+                highlightthickness=1,
+            )
+            lbl.pack()
+            self._tip = tip
+        except tk.TclError:
+            self._tip = None
+
+    def _hide(self, _event=None) -> None:
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
+
+
 class TkLoaderApp:
     def __init__(self, root: tk.Tk, kit_dir: Path, data_dir: Path, loader_dir: Path):
         self.root = root
@@ -1166,6 +1226,11 @@ class TkLoaderApp:
         self._last_status: GameStatus | None = None
         self._selected_mod_configs: list[Path] = []
         self._row_widgets: dict[str, tuple[tk.Frame, tk.Checkbutton, tk.Label, tk.Label]] = {}
+        self._row_mp_widgets: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
+        self._mp_filter: str = "all"
+        self._mp_filter_label_to_key: dict[str, str] = {}
+        self._mp_filter_key_to_label: dict[str, str] = {}
+        self._mp_summary_tooltip_text: str = ""
         self.health_action_buttons: dict[str, tk.Button] = {}
         self._overlay_conflict_items: list[dict] = []
         self._img_cache = _TkImageCache(root)
@@ -1225,6 +1290,20 @@ class TkLoaderApp:
         )
         self.delete_profile_btn.pack(side="left")
 
+        # Compact Multiplayer Scope Filter Strip
+        mp_filter_bar = tk.Frame(left, bg=BG)
+        mp_filter_bar.pack(fill="x", pady=(0, 6))
+        self.mp_filter_var = tk.StringVar(value="Co-op: All mods (0)")
+        self.mp_filter_menu = tk.OptionMenu(
+            mp_filter_bar, self.mp_filter_var, "Co-op: All mods (0)", command=self._on_mp_filter_label_selected,
+        )
+        self.mp_filter_menu.configure(
+            bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            highlightbackground=BORDER, highlightthickness=1, relief="flat", font=(UI_FONT, 8), anchor="w", padx=6, pady=2,
+        )
+        self.mp_filter_menu["menu"].configure(bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG)
+        self.mp_filter_menu.pack(fill="x")
+
         list_wrap = tk.Frame(left, bg=BG)
         list_wrap.pack(fill="both", expand=True)
         self._mods_canvas = tk.Canvas(list_wrap, bg=BG, highlightthickness=0, bd=0)
@@ -1241,18 +1320,37 @@ class TkLoaderApp:
         self._mods_canvas.bind("<Configure>", lambda e: self._mods_canvas.itemconfigure(self._mods_window, width=e.width))
         self._bind_mods_mousewheel(self._mods_canvas, self.mods_box)
 
-        tk.Frame(left, bg=BORDER, height=1).pack(fill="x", pady=(8, 8))
-        tk.Button(
+        # Quiet Active-Selection Co-op Readiness Line (packed below _sb_rule when mods exist)
+        self._sb_rule = tk.Frame(left, bg=BORDER, height=1)
+        self._sb_rule.pack(fill="x", pady=(6, 6))
+
+        self.mp_summary_frame = tk.Frame(left, bg=BG, highlightthickness=0, padx=2, pady=2)
+        self.mp_summary_var = tk.StringVar(value="")
+        self.mp_summary_lbl = tk.Label(
+            self.mp_summary_frame, textvariable=self.mp_summary_var, bg=BG, fg=MUTED,
+            font=(UI_FONT, 8), justify="left", anchor="w", wraplength=286,
+        )
+        self.mp_summary_lbl.pack(fill="x")
+        self._mp_summary_tip = _TkTooltip(self.mp_summary_frame)
+        self._mp_summary_lbl_tip = _TkTooltip(self.mp_summary_lbl)
+
+        self._import_btn = tk.Button(
             left, text="Import Mod ZIP…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=10, pady=6, cursor="hand2", command=self.on_import,
-        ).pack(fill="x")
+            padx=10, pady=5, cursor="hand2", command=self.on_import,
+        )
+        self._import_btn.pack(fill="x")
 
         tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
 
-        # Right Details Pane inside a borderless scrollable Canvas so media never crushes form/log rows
-        right_wrap = tk.Frame(body, bg=SURFACE)
-        right_wrap.pack(side="left", fill="both", expand=True)
+        # Right Pane: Clean 2-Zone Vertical Split (Top = Mod Inspector, Bottom = Always-Visible Steam Setup & Log)
+        right_paned = tk.PanedWindow(
+            body, orient="vertical", bg=BORDER, sashwidth=4, sashpad=0, bd=0, relief="flat",
+        )
+        right_paned.pack(side="left", fill="both", expand=True)
+
+        # Top Zone: Mod Details & Media (scrollable)
+        right_wrap = tk.Frame(right_paned, bg=SURFACE)
         self._right_canvas = tk.Canvas(right_wrap, bg=SURFACE, highlightthickness=0, bd=0)
         self._right_scroll = tk.Scrollbar(
             right_wrap, orient="vertical", command=self._right_canvas.yview,
@@ -1263,32 +1361,33 @@ class TkLoaderApp:
         self._right_canvas.configure(yscrollcommand=self._right_scroll.set)
         self._right_canvas.pack(side="left", fill="both", expand=True)
         self._right_scroll.pack(side="right", fill="y")
-        self._right.bind("<Configure>", lambda _e: self._right_canvas.configure(scrollregion=self._right_canvas.bbox("all")))
-        self._right_canvas.bind("<Configure>", lambda e: self._right_canvas.itemconfigure(self._right_window, width=e.width))
+        self._right.bind("<Configure>", lambda _e: self._sync_right_scrollregion(), add="+")
+        self._right_canvas.bind(
+            "<Configure>",
+            lambda e: (self._right_canvas.itemconfigure(self._right_window, width=e.width), self._sync_right_scrollregion()),
+            add="+",
+        )
+        self._bind_right_mousewheel(self._right_canvas, self._right)
 
-        def _on_right_wheel(event) -> None:
-            if getattr(event, "num", None) == 4:
-                self._right_canvas.yview_scroll(-3, "units")
-            elif getattr(event, "num", None) == 5:
-                self._right_canvas.yview_scroll(3, "units")
-            elif getattr(event, "delta", 0):
-                self._right_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        # 2-Column Hero: Left = Banner + Title + MP + Summary, Right = Media Showcase (auto-hidden when empty)
+        self._hero_frame = tk.Frame(self._right, bg=SURFACE)
+        self._hero_frame.pack(fill="x")
+        self._info_col = tk.Frame(self._hero_frame, bg=SURFACE)
+        self._info_col.pack(side="left", fill="both", expand=True)
+        self._hero_vrule = tk.Frame(self._hero_frame, bg=BORDER, width=1)
+        self.media_showcase = _TkMediaShowcase(self._hero_frame, self.root, self._img_cache)
 
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self._right_canvas.bind(seq, _on_right_wheel)
-            self._right.bind(seq, _on_right_wheel)
-
-        # Mod / Loader Banner Canvas (packed before _mod_hdr_row when banner exists)
+        # Compact Banner Canvas inside left info column (packed before _mod_hdr_row when banner exists)
         self.banner_canvas = tk.Canvas(
-            self._right, bg="#111111", height=140, highlightthickness=1, highlightbackground="#2f2f2f",
+            self._info_col, bg=SURFACE, height=104, highlightthickness=1, highlightbackground="#2d2d2d",
             bd=0, cursor="hand2",
         )
         self.banner_canvas.bind("<Configure>", lambda _e: self._render_banner())
         self.banner_canvas.bind("<Button-1>", lambda _e: self._on_banner_clicked())
 
-        # Mod Title Header + Kind Pill + Version Pill + Edit Config Button
-        self._mod_hdr_row = tk.Frame(self._right, bg=SURFACE)
-        self._mod_hdr_row.pack(fill="x", pady=(0, 4))
+        # Mod Title Header + Edit Config (shown only when editable configs exist)
+        self._mod_hdr_row = tk.Frame(self._info_col, bg=SURFACE)
+        self._mod_hdr_row.pack(fill="x", pady=(0, 2))
         mod_hdr_row = self._mod_hdr_row
         self.mod_title_var = tk.StringVar(value="Dirt Town Native Mod Loader")
         self.mod_title_lbl = tk.Label(
@@ -1298,32 +1397,45 @@ class TkLoaderApp:
         self.mod_title_lbl.pack(side="left", fill="x", expand=True)
 
         self.edit_config_btn = tk.Button(
-            mod_hdr_row, text="Edit Config…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=8, pady=2, cursor="hand2", state="disabled", command=self.on_edit_config,
+            mod_hdr_row, text="Edit Config…", bg=SURFACE, fg="#b0b0b0", activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightthickness=0,
+            padx=6, pady=1, cursor="hand2", state="disabled", command=self.on_edit_config,
         )
-        self.edit_config_btn.pack(side="right", padx=(6, 0))
 
-        self.mod_state_pill = tk.Label(
-            mod_hdr_row, text="", bg="#252525", fg=MUTED, font=(UI_FONT, 8, "bold"), padx=6, pady=1,
-        )
+        # Quiet inline metadata row: Kind · Version · State (zero boxed pills)
+        self._meta_row = tk.Frame(self._info_col, bg=SURFACE)
+        self._meta_row.pack(fill="x", pady=(0, 5))
         self.mod_kind_pill = tk.Label(
-            mod_hdr_row, text="", bg="#232629", fg="#a6b0ba", font=(UI_FONT, 8, "bold"), padx=6, pady=1,
+            self._meta_row, text="", bg=SURFACE, fg="#8c96a0", font=(UI_FONT, 8, "bold"),
         )
+        self._meta_dot = tk.Label(self._meta_row, text="·", bg=SURFACE, fg=MUTED, font=(UI_FONT, 8))
+        self.mod_state_pill = tk.Label(
+            self._meta_row, text="", bg=SURFACE, fg=MUTED, font=(UI_FONT, 8),
+        )
+
+        # Quiet borderless Multiplayer Compatibility line (compact badge + concise note)
+        self.mp_strip = tk.Frame(self._info_col, bg=SURFACE, highlightthickness=0, pady=2)
+        self.mp_pill = tk.Label(
+            self.mp_strip, text="", bg="#232528", fg="#9ba4ae", font=(UI_FONT, 8, "bold"), padx=6, pady=1,
+        )
+        self.mp_pill.pack(side="left", anchor="n", padx=(0, 7), pady=(1, 0))
+        self.mp_note_var = tk.StringVar(value="")
+        self.mp_note_lbl = tk.Label(
+            self.mp_strip, textvariable=self.mp_note_var, bg=SURFACE, fg="#b4b4b4", font=(UI_FONT, 8),
+            justify="left", anchor="w", wraplength=340,
+        )
+        self.mp_note_lbl.pack(side="left", fill="x", expand=True)
 
         self.summary_var = tk.StringVar(
             value="Import one or more Dirt Town mod ZIPs, check the ones you want, and click Apply to Steam."
         )
         self.summary_lbl = tk.Label(
-            self._right, textvariable=self.summary_var, bg=SURFACE, fg="#cccccc", font=(UI_FONT, 9),
-            justify="left", anchor="w", wraplength=540,
+            self._info_col, textvariable=self.summary_var, bg=SURFACE, fg="#bdbdbd", font=(UI_FONT, 9),
+            justify="left", anchor="w", wraplength=380,
         )
-        self.summary_lbl.pack(fill="x")
+        self.summary_lbl.pack(fill="x", pady=(4, 0))
 
-        # Nexus-Style Media Showcase (packed before _top_rule when mod provides cover/gallery/comparisons)
-        self.media_showcase = _TkMediaShowcase(self._right, self.root, self._img_cache)
-
-        # Contextual Overlay Load Order & Conflict Frame (packed before _top_rule when visible)
+        # Contextual Overlay Load Order & Conflict Frame (packed below hero when visible)
         self.overlay_frame = tk.Frame(
             self._right, bg="#1a1a1a", highlightbackground="#2e2e2e", highlightthickness=1, padx=8, pady=6,
         )
@@ -1344,16 +1456,50 @@ class TkLoaderApp:
         self.overlay_up_btn.pack(side="right")
         self.overlay_conflicts_frame = tk.Frame(self.overlay_frame, bg="#1a1a1a")
 
-        self._top_rule = tk.Frame(self._right, bg=BORDER, height=1)
-        self._top_rule.pack(fill="x", pady=(8, 8))
+        self._top_rule = tk.Frame(self._right, bg=SURFACE, height=1)
+        self._bind_right_mousewheel(
+            self._hero_frame,
+            self._info_col,
+            self._hero_vrule,
+            self._mod_hdr_row,
+            self.mod_title_lbl,
+            self._meta_row,
+            self.mod_kind_pill,
+            self._meta_dot,
+            self.mod_state_pill,
+            self.mp_strip,
+            self.mp_pill,
+            self.mp_note_lbl,
+            self.summary_lbl,
+            self.overlay_frame,
+            self.overlay_order_row,
+            self.overlay_conflicts_frame,
+            self.media_showcase,
+        )
+
+        # Bottom Zone: Always-Visible Steam Installation, Provider DLLs & Deployment Log
+        install_wrap = tk.Frame(right_paned, bg=INSTALL_BG, padx=16, pady=10)
+        self._install_pane = install_wrap
+
+        install_hdr = tk.Frame(install_wrap, bg=INSTALL_BG)
+        install_hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(install_hdr, text="STEAM INSTALLATION", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(side="left")
+        self._advanced_expanded = bool(str(self.prefs.get("chainload", "")).strip())
+        self.advanced_toggle_btn = tk.Button(
+            install_hdr, text="▾ Advanced" if self._advanced_expanded else "▸ Advanced",
+            bg=INSTALL_BG, fg=MUTED, activebackground="#242424", activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightthickness=0, padx=4, pady=1,
+            cursor="hand2", command=self._toggle_advanced_section,
+        )
+        self.advanced_toggle_btn.pack(side="right")
 
         # Contextual Health & Migration Banner (packed before _form_frame when issues exist)
         self.health_frame = tk.Frame(
-            self._right, bg="#252119", highlightbackground="#594a2e", highlightthickness=1, padx=10, pady=7,
+            install_wrap, bg="#252119", highlightbackground="#594a2e", highlightthickness=1, padx=10, pady=7,
         )
 
         # Steam Configuration Form
-        self._form_frame = tk.Frame(self._right, bg=SURFACE)
+        self._form_frame = tk.Frame(install_wrap, bg=INSTALL_BG)
         self._form_frame.pack(fill="x")
 
         games = steam.discover()
@@ -1361,91 +1507,101 @@ class TkLoaderApp:
         self.game_var = tk.StringVar(value=default_game)
         self.game_var.trace_add("write", lambda *_: self.refresh_state())
 
-        game_row = tk.Frame(self._form_frame, bg=SURFACE)
-        game_row.pack(fill="x", pady=(0, 6))
-        tk.Label(game_row, text="Steam game", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        game_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        game_row.pack(fill="x", pady=(0, 5))
+        tk.Label(game_row, text="Steam game", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
         tk.Entry(
             game_row, textvariable=self.game_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
             highlightbackground=BORDER, highlightthickness=1, relief="flat",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=4)
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
         tk.Button(
             game_row, text="Browse", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=10, pady=3, cursor="hand2", command=self.browse_game,
+            padx=10, pady=2, cursor="hand2", command=self.browse_game,
         ).pack(side="left")
 
-        # Optional Profile Folder Row (packed before _chain_row when relevant)
+        # Optional Profile Folder Row (shown when official/map mods need it or Advanced is expanded)
         self.profile_dir_var = tk.StringVar(value=str(self.prefs.get("profile_dir", "")))
         self.profile_dir_var.trace_add("write", lambda *_: self._on_profile_dir_changed())
-        self.profile_row = tk.Frame(self._form_frame, bg=SURFACE)
-        tk.Label(self.profile_row, text="Profile folder", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        self.profile_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        tk.Label(self.profile_row, text="Profile folder", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
         tk.Entry(
             self.profile_row, textvariable=self.profile_dir_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
             highlightbackground=BORDER, highlightthickness=1, relief="flat",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=4)
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
         tk.Button(
             self.profile_row, text="Browse", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=10, pady=3, cursor="hand2", command=self.browse_profile,
-        ).pack(side="left")
-
-        self.chainload_var = tk.StringVar(value=str(self.prefs.get("chainload", "")))
-        self._chain_row = tk.Frame(self._form_frame, bg=SURFACE)
-        self._chain_row.pack(fill="x", pady=(0, 6))
-        tk.Label(self._chain_row, text="Chainload", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
-        tk.Entry(
-            self._chain_row, textvariable=self.chainload_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
-            highlightbackground=BORDER, highlightthickness=1, relief="flat",
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=4)
-        tk.Button(
-            self._chain_row, text="Add DLL", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=10, pady=3, cursor="hand2", command=self.browse_chainload,
+            padx=10, pady=2, cursor="hand2", command=self.browse_profile,
         ).pack(side="left")
 
         self.badge_var = tk.StringVar(value="Not checked")
-        badge_row = tk.Frame(self._right, bg=SURFACE)
-        badge_row.pack(fill="x", pady=(0, 8))
-        tk.Label(badge_row, text="Status", bg=SURFACE, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="nw").pack(side="left")
+        self._status_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        self._status_row.pack(fill="x", pady=(0, 5))
+        tk.Label(self._status_row, text="Status", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="nw").pack(side="left")
         self.badge_lbl = tk.Label(
-            badge_row, textvariable=self.badge_var, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9),
+            self._status_row, textvariable=self.badge_var, bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9),
             justify="left", anchor="w", wraplength=420,
         )
         self.badge_lbl.pack(side="left", fill="x", expand=True)
 
-        self.provider_frame = tk.Frame(self._right, bg=SURFACE)
-        self.provider_frame.pack(fill="x", pady=(0, 6))
+        self.provider_frame = tk.Frame(install_wrap, bg=INSTALL_BG)
+        self.provider_frame.pack(fill="x", pady=(0, 4))
 
-        tk.Label(self._right, text="DEPLOYMENT LOG", bg=SURFACE, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(fill="x", pady=(2, 4))
+        # Collapsible Chainload Row (auto-expands if populated)
+        self.chainload_var = tk.StringVar(value=str(self.prefs.get("chainload", "")))
+        self._chain_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        tk.Label(self._chain_row, text="Chainload", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        tk.Entry(
+            self._chain_row, textvariable=self.chainload_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
+            highlightbackground=BORDER, highlightthickness=1, relief="flat",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
+        tk.Button(
+            self._chain_row, text="Add DLL", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=2, cursor="hand2", command=self.browse_chainload,
+        ).pack(side="left")
+        if self._advanced_expanded:
+            self._chain_row.pack(fill="x", pady=(0, 5))
+
+        tk.Frame(install_wrap, bg=BORDER, height=1).pack(fill="x", pady=(4, 5))
+        tk.Label(install_wrap, text="DEPLOYMENT LOG", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
         self.log = tk.Text(
-            self._right, bg=FIELD, fg="#d2d2d2", insertbackground=FG, height=9,
+            install_wrap, bg=FIELD, fg="#d2d2d2", insertbackground=FG, height=5,
             font=(MONO_FONT, 9),
-            highlightbackground=BORDER, highlightthickness=1, relief="flat", state="disabled", padx=8, pady=6,
+            highlightbackground=BORDER, highlightthickness=1, relief="flat", state="disabled", padx=8, pady=5,
         )
         self.log.pack(fill="both", expand=True)
 
-        def _sync_wrap(event) -> None:
-            w = max(220, event.width - 36)
-            self.summary_lbl.configure(wraplength=w)
-            self.badge_lbl.configure(wraplength=max(160, w - 115))
+        right_paned.add(right_wrap, minsize=220, height=415)
+        right_paned.add(install_wrap, minsize=185, height=240)
 
-        self._right.bind("<Configure>", _sync_wrap)
+        def _sync_wrap(event) -> None:
+            total_w = max(240, event.width - 36)
+            has_media = bool(self.media_showcase.winfo_manager())
+            col_w = max(200, total_w - 332) if has_media else total_w
+            self.summary_lbl.configure(wraplength=col_w)
+            self.mp_note_lbl.configure(wraplength=max(140, col_w - 96))
+            self.badge_lbl.configure(wraplength=max(160, total_w - 115))
+            self._sync_right_scrollregion()
+
+        self._right.bind("<Configure>", _sync_wrap, add="+")
 
         tk.Frame(root, bg=BORDER, height=1).pack(fill="x")
-        footer = tk.Frame(root, bg=FOOTER, padx=12, pady=9)
+        footer = tk.Frame(root, bg=FOOTER, padx=12, pady=8)
         footer.pack(fill="x")
         self.uninstall_btn = tk.Button(
-            footer, text="Uninstall (Vanilla)", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=12, pady=5, cursor="hand2", command=self.on_uninstall,
+            footer, text="Uninstall (Vanilla)", bg=FOOTER, fg="#b5b5b5", activebackground="#342121", activeforeground="#f0a19c",
+            font=(UI_FONT, 9), relief="flat", highlightthickness=0,
+            padx=10, pady=5, cursor="hand2", command=self.on_uninstall,
         )
         self.uninstall_btn.pack(side="left")
         self.diag_btn = tk.Button(
-            footer, text="Export diagnostics…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=12, pady=5, cursor="hand2", command=self.on_export_diagnostics,
+            footer, text="Export diagnostics…", bg=FOOTER, fg="#b5b5b5", activebackground="#272727", activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightthickness=0,
+            padx=10, pady=5, cursor="hand2", command=self.on_export_diagnostics,
         )
-        self.diag_btn.pack(side="left", padx=(6, 0))
+        self.diag_btn.pack(side="left", padx=(4, 0))
         self.launch_btn = tk.Button(
             footer, text="Launch via Steam", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
@@ -1466,6 +1622,38 @@ class TkLoaderApp:
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
         self.refresh_state()
+
+    def _sync_right_scrollregion(self) -> None:
+        """Clamp top-right details canvas scrollregion strictly to actual content height."""
+        req_w = max(1, self._right.winfo_reqwidth(), self._right_canvas.winfo_width())
+        req_h = max(1, self._right.winfo_reqheight())
+        self._right_canvas.configure(scrollregion=(0, 0, req_w, req_h))
+        canvas_h = self._right_canvas.winfo_height()
+        if canvas_h > 1 and req_h <= canvas_h:
+            self._right_canvas.yview_moveto(0.0)
+
+    def _on_right_mousewheel(self, event) -> str:
+        top, bottom = self._right_canvas.yview()
+        if top <= 0.0 and bottom >= 1.0:
+            return "break"
+        num = getattr(event, "num", None)
+        if num == 4:
+            delta = -2
+        elif num == 5:
+            delta = 2
+        else:
+            raw = getattr(event, "delta", 0)
+            if raw == 0:
+                return "break"
+            delta = -1 if raw > 0 else 1
+        self._right_canvas.yview_scroll(delta, "units")
+        return "break"
+
+    def _bind_right_mousewheel(self, *widgets: tk.Misc) -> None:
+        for w in widgets:
+            w.bind("<MouseWheel>", self._on_right_mousewheel, add="+")
+            w.bind("<Button-4>", self._on_right_mousewheel, add="+")
+            w.bind("<Button-5>", self._on_right_mousewheel, add="+")
 
     def _on_mods_mousewheel(self, event) -> str:
         top, bottom = self._mods_canvas.yview()
@@ -1565,9 +1753,91 @@ class TkLoaderApp:
         return ordered
 
     def select_mod(self, mod_id: str | None) -> None:
+        changed = mod_id != self._selected_mod_id
         self._selected_mod_id = mod_id
         self._refresh_selected_mod_ui()
         self._refresh_row_styles()
+        if changed:
+            self._right_canvas.yview_moveto(0.0)
+
+    def _refresh_mp_filter_choices(self) -> None:
+        choices = build_mp_filter_choices(self.mods)
+        self._mp_filter_label_to_key = {lbl: key for key, lbl in choices}
+        self._mp_filter_key_to_label = {key: lbl for key, lbl in choices}
+        if self._mp_filter not in self._mp_filter_key_to_label:
+            self._mp_filter = "all"
+        menu = self.mp_filter_menu["menu"]
+        menu.delete(0, "end")
+        for key, lbl in choices:
+            menu.add_command(
+                label=lbl,
+                command=lambda k=key, text=lbl: (self.mp_filter_var.set(text), self.set_mp_filter(k)),
+            )
+        self.mp_filter_var.set(self._mp_filter_key_to_label[self._mp_filter])
+
+    def _on_mp_filter_label_selected(self, label: str) -> None:
+        key = self._mp_filter_label_to_key.get(label, "all")
+        self.set_mp_filter(key)
+
+    def set_mp_filter(self, filter_key: str) -> bool:
+        """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'in_between')."""
+        if filter_key not in self._mp_filter_key_to_label:
+            return False
+        self._mp_filter = filter_key
+        self.mp_filter_var.set(self._mp_filter_key_to_label[filter_key])
+        self._apply_mp_filter()
+        return True
+
+    def _apply_mp_filter(self) -> None:
+        visible_ids: list[str] = []
+        for mod in self.mods:
+            widgets = self._row_widgets.get(mod.id)
+            if not widgets:
+                continue
+            row = widgets[0]
+            row.pack_forget()
+            if mod_matches_mp_filter(mod, self._mp_filter):
+                row.pack(fill="x", pady=1)
+                visible_ids.append(mod.id)
+        if visible_ids and (self._selected_mod_id not in visible_ids):
+            self._selected_mod_id = visible_ids[0]
+        self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all"))
+        self._refresh_counts_and_mp_summary()
+        self._refresh_row_styles()
+        self._refresh_selected_mod_ui()
+
+    def _refresh_counts_and_mp_summary(self) -> None:
+        total = len(self.mods)
+        enabled = self.enabled_mods()
+        enabled_cnt = len(enabled)
+        visible_cnt = sum(1 for m in self.mods if mod_matches_mp_filter(m, self._mp_filter))
+        if self._mp_filter != "all" and total > 0:
+            self.count_var.set(f"{visible_cnt} shown · {enabled_cnt}/{total}")
+        else:
+            self.count_var.set(f"{enabled_cnt} / {total} enabled")
+
+        self.mp_summary_frame.pack_forget()
+        if total > 0:
+            mp_sum = summarize_selection_multiplayer(enabled)
+            _s_bg, _s_border, s_fg = MP_SUMMARY_COLORS.get(mp_sum["level"], MP_SUMMARY_COLORS["vanilla"])
+            self.mp_summary_frame.configure(bg=BG)
+            self.mp_summary_lbl.configure(bg=BG, fg=s_fg)
+            self.mp_summary_var.set(f"● {mp_sum['headline']}")
+            self._mp_summary_tooltip_text = mp_sum["tooltip"]
+            self._mp_summary_tip.set_text(mp_sum["tooltip"])
+            self._mp_summary_lbl_tip.set_text(mp_sum["tooltip"])
+            self.mp_summary_frame.pack(fill="x", pady=(0, 6), before=self._import_btn)
+        else:
+            self._mp_summary_tooltip_text = ""
+
+    def _toggle_advanced_section(self) -> None:
+        self._advanced_expanded = not self._advanced_expanded
+        self.advanced_toggle_btn.configure(text="▾ Advanced" if self._advanced_expanded else "▸ Advanced")
+        self._chain_row.pack_forget()
+        if self._advanced_expanded:
+            self._chain_row.pack(fill="x", pady=(0, 5))
+        needs_profile = any(m.kind in ("official", "map") for m in self.mods)
+        self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
     def _refresh_row_styles(self) -> None:
         enabled_ids = {m.id for m in self.enabled_mods()}
@@ -1578,15 +1848,14 @@ class TkLoaderApp:
             if not widgets:
                 continue
             row, cb, name_lbl, pill_lbl = widgets
+            mp_widgets = self._row_mp_widgets.get(mod.id)
             checked = mod.id in enabled_ids
             selected = mod.id == sel_id
             conflicts = active_conflicts_for(mod.id, self.mods, enabled_ids)
             incompatible = bool(conflicts) and not checked
 
             if selected:
-                bg = "#2a2222" if incompatible else ("#2a362f" if checked else "#2c2c2c")
-            elif checked:
-                bg = "#1d231f"
+                bg = "#292121" if incompatible else ("#242d27" if checked else "#272727")
             else:
                 bg = BG
             row.configure(bg=bg)
@@ -1597,27 +1866,50 @@ class TkLoaderApp:
             elif selected:
                 fg = "#f4f4f4"
             elif checked:
-                fg = "#e6e6e6"
+                fg = "#e4e4e4"
             else:
-                fg = "#a8a8a8"
+                fg = "#969696"
             name_lbl.configure(bg=bg, fg=fg)
 
             kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
+            mp_pill = mp_widgets[2] if mp_widgets is not None else None
+            mp_lbl = MULTIPLAYER_SHORT_LABELS.get(mod.multiplayer.scope, mod.multiplayer.scope)
             if incompatible:
-                pill_lbl.configure(text="Conflict", bg="#332222", fg="#d49791")
+                if mp_pill is not None:
+                    mp_pill.pack_forget()
+                    mp_pill.configure(text=mp_lbl, bg=bg, fg="#8d7e7c")
+                pill_lbl.configure(text="Conflict", bg=bg, fg="#cf8c85")
+                if not pill_lbl.winfo_manager():
+                    pill_lbl.pack(side="right", padx=(4, 2))
             else:
-                pbg, _pborder, pfg = KIND_BADGE_COLORS.get(mod.kind, KIND_BADGE_COLORS["plugin"])
-                pill_lbl.configure(text=kind_lbl, bg=pbg, fg=pfg)
+                _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mod.multiplayer.scope, MP_BADGE_COLORS["unknown"])
+                if mp_pill is not None:
+                    mp_pill.configure(text=mp_lbl, bg=bg, fg=mfg)
+                    if not mp_pill.winfo_manager():
+                        mp_pill.pack(side="right", padx=(4, 2))
+                pill_lbl.configure(text=kind_lbl, bg=bg, fg="#747b82")
+                if mod.kind not in ("plugin", "shader_pack"):
+                    if not pill_lbl.winfo_manager():
+                        pill_lbl.pack(side="right", padx=(4, 0))
+                else:
+                    pill_lbl.pack_forget()
 
     def _refresh_config_button(self) -> None:
         mod = self._selected_mod()
         if mod is None:
             self._selected_mod_configs = []
             self.edit_config_btn.configure(state="disabled")
+            self.edit_config_btn.pack_forget()
             return
         configs = discover_mod_config_files(mod, self._active_game_dir(), self._active_profile_dir())
         self._selected_mod_configs = configs
-        self.edit_config_btn.configure(state="normal" if configs else "disabled")
+        if configs:
+            self.edit_config_btn.configure(state="normal")
+            if not self.edit_config_btn.winfo_manager():
+                self.edit_config_btn.pack(side="right", padx=(6, 0))
+        else:
+            self.edit_config_btn.configure(state="disabled")
+            self.edit_config_btn.pack_forget()
 
     def _refresh_overlay_panel(self) -> None:
         mod = self._selected_mod()
@@ -1679,7 +1971,7 @@ class TkLoaderApp:
 
         self.overlay_frame.pack_forget()
         if is_overlay or shown:
-            self.overlay_frame.pack(fill="x", pady=(6, 0), before=self._top_rule)
+            self.overlay_frame.pack(fill="x", pady=(8, 0))
 
     def move_selected_overlay(self, delta: int) -> bool:
         mod = self._selected_mod()
@@ -1707,14 +1999,14 @@ class TkLoaderApp:
     def _render_banner(self) -> None:
         if self._active_banner_path is None:
             return
-        w = max(320, self.banner_canvas.winfo_width() if self.banner_canvas.winfo_width() > 20 else 680)
-        target_h = max(96, min(196, int(round(w * 372.0 / 1300.0))))
+        w = max(240, self.banner_canvas.winfo_width() if self.banner_canvas.winfo_width() > 20 else 380)
+        target_h = max(76, min(114, int(round(w * 372.0 / 1300.0))))
         if int(self.banner_canvas.cget("height")) != target_h:
             self.banner_canvas.configure(height=target_h)
         self._banner_photo = self._img_cache.get_fitted(self._active_banner_path, w - 2, target_h - 2, cover=False)
         self.banner_canvas.delete("all")
         if self._banner_photo is not None:
-            self.banner_canvas.create_image(w // 2, target_h // 2, anchor="center", image=self._banner_photo)
+            self.banner_canvas.create_image(1, target_h // 2, anchor="w", image=self._banner_photo)
 
     def _on_banner_clicked(self) -> None:
         if self._active_banner_path is None:
@@ -1743,18 +2035,22 @@ class TkLoaderApp:
         self._active_banner_path = banner_path
         self.banner_canvas.pack_forget()
         if banner_path is not None:
-            self.banner_canvas.pack(fill="x", pady=(0, 8), before=self._mod_hdr_row)
+            self.banner_canvas.pack(fill="x", pady=(0, 6), before=self._mod_hdr_row)
             self._render_banner()
 
+        self._hero_vrule.pack_forget()
         self.media_showcase.pack_forget()
         if self.media_showcase.set_media(title, media):
-            before_target = self.overlay_frame if self.overlay_frame.winfo_manager() else self._top_rule
-            self.media_showcase.pack(fill="x", pady=(6, 0), before=before_target)
+            self._hero_vrule.pack(side="left", fill="y", padx=(12, 12))
+            self.media_showcase.configure(width=310)
+            self.media_showcase.pack(side="left", fill="y", anchor="n")
 
     def _refresh_selected_mod_ui(self) -> None:
         mod = self._selected_mod()
         self.mod_state_pill.pack_forget()
+        self._meta_dot.pack_forget()
         self.mod_kind_pill.pack_forget()
+        self.mp_strip.pack_forget()
         if mod is None:
             self.mod_title_var.set("No mods imported")
             self.summary_var.set("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town mods.")
@@ -1764,20 +2060,29 @@ class TkLoaderApp:
             incompatible = bool(active_conflicts_for(mod.id, self.mods, enabled_ids)) and not checked
             self.mod_title_var.set(mod.name)
             kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
-            pbg, _pborder, pfg = KIND_BADGE_COLORS.get(mod.kind, KIND_BADGE_COLORS["plugin"])
-            self.mod_kind_pill.configure(text=kind_lbl, bg=pbg, fg=pfg)
+            _pbg, _pborder, pfg = KIND_BADGE_COLORS.get(mod.kind, KIND_BADGE_COLORS["plugin"])
+            self.mod_kind_pill.configure(text=kind_lbl, bg=SURFACE, fg=pfg)
             state_txt = "Enabled" if checked else ("Conflict" if incompatible else "Disabled")
             self.mod_state_pill.configure(
                 text=f"v{mod.version} · {state_txt}",
-                bg="#1f2e24" if checked else "#252525",
-                fg=GOOD if checked else MUTED,
+                bg=SURFACE,
+                fg="#d49791" if incompatible else (GOOD if checked else MUTED),
             )
-            self.mod_state_pill.pack(side="right", padx=(4, 0))
-            self.mod_kind_pill.pack(side="right", padx=(4, 0))
+            self.mod_kind_pill.pack(side="left")
+            self._meta_dot.pack(side="left", padx=(5, 5))
+            self.mod_state_pill.pack(side="left")
+
+            mp = mod.multiplayer
+            mbg, _mbd, mfg = MP_BADGE_COLORS.get(mp.scope, MP_BADGE_COLORS["unknown"])
+            self.mp_pill.configure(text=mp.short_label, bg=mbg, fg=mfg)
+            self.mp_note_var.set(mp.effective_note)
+            self.mp_strip.pack(fill="x", pady=(0, 4), before=self.summary_lbl)
+
             self.summary_var.set(format_mod_summary(mod, mods=self.mods, enabled_ids=enabled_ids))
         self._refresh_overlay_panel()
         self._refresh_media_panel()
         self._refresh_config_button()
+        self._sync_right_scrollregion()
 
     def _foreign_dll_already_imported(self, game_dir: Path, dll_name: str, kind: str) -> bool:
         target = game_dir / dll_name
@@ -1943,7 +2248,7 @@ class TkLoaderApp:
                 mv.set(en)
             self.prefs[f"enabled:{mod.id}"] = en
         self._save_prefs()
-        self.count_var.set(f"{len(self.enabled_mods())} / {len(self.mods)} enabled")
+        self._refresh_counts_and_mp_summary()
         self._refresh_row_styles()
         self._refresh_selected_mod_ui()
         self.rebuild_providers()
@@ -2016,6 +2321,7 @@ class TkLoaderApp:
             child.destroy()
         self.mod_check_vars.clear()
         self._row_widgets.clear()
+        self._row_mp_widgets.clear()
 
         if not self.mods:
             empty_lbl = tk.Label(
@@ -2024,8 +2330,9 @@ class TkLoaderApp:
             )
             empty_lbl.pack(fill="x", pady=4)
             self._bind_mods_mousewheel(empty_lbl)
-            self.count_var.set("0 / 0 enabled")
             self._selected_mod_id = None
+            self._refresh_mp_filter_choices()
+            self._refresh_counts_and_mp_summary()
         else:
             enabled_so_far: list[ModPackage] = []
             raw_enabled: set[str] = set()
@@ -2064,8 +2371,8 @@ class TkLoaderApp:
                                 ov.set(en)
                             self.prefs[f"enabled:{other.id}"] = en
                         self._save_prefs()
-                        self.count_var.set(f"{len(self.enabled_mods())} / {len(self.mods)} enabled")
                         self._selected_mod_id = m.id
+                        self._refresh_counts_and_mp_summary()
                         self._refresh_row_styles()
                         self._refresh_selected_mod_ui()
                         self.rebuild_providers()
@@ -2078,30 +2385,37 @@ class TkLoaderApp:
                     bg=BG, fg=FG, selectcolor=CHECK_BG, activebackground="#222222", activeforeground=FG,
                     highlightthickness=0, bd=0, padx=0, pady=0, command=make_toggle(mod, var),
                 )
-                cb.pack(side="left")
+                cb.pack(side="left", anchor="center")
+
+                mp_lbl = MULTIPLAYER_SHORT_LABELS.get(mod.multiplayer.scope, mod.multiplayer.scope)
+                _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mod.multiplayer.scope, MP_BADGE_COLORS["unknown"])
+                mp_pill = tk.Label(row, text=mp_lbl, bg=BG, fg=mfg, font=(UI_FONT, 7, "bold"), padx=3, pady=0)
+                mp_pill.pack(side="right", padx=(4, 2))
 
                 kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
-                pbg, _pborder, pfg = KIND_BADGE_COLORS.get(mod.kind, KIND_BADGE_COLORS["plugin"])
-                pill = tk.Label(row, text=kind_lbl, bg=pbg, fg=pfg, font=(UI_FONT, 7, "bold"), padx=5, pady=1)
-                pill.pack(side="right", padx=(4, 2))
+                pill = tk.Label(row, text=kind_lbl, bg=BG, fg="#747b82", font=(UI_FONT, 7), padx=3, pady=0)
+                if mod.kind not in ("plugin", "shader_pack"):
+                    pill.pack(side="right", padx=(4, 0))
 
                 name_lbl = tk.Label(row, text=mod.name, bg=BG, fg=FG, font=(UI_FONT, 9), anchor="w")
                 name_lbl.pack(side="left", fill="x", expand=True, padx=(4, 2))
 
-                for w in (row, name_lbl, pill):
+                for w in (row, name_lbl, mp_pill, pill):
                     w.bind("<Button-1>", lambda _e, mid=mod.id: self.select_mod(mid))
-                self._bind_mods_mousewheel(row, cb, name_lbl, pill)
+                self._bind_mods_mousewheel(row, cb, name_lbl, mp_pill, pill)
                 self._row_widgets[mod.id] = (row, cb, name_lbl, pill)
+                self._row_mp_widgets[mod.id] = (row, row, mp_pill)
 
-            self.count_var.set(f"{len(self.enabled_mods())} / {len(self.mods)} enabled")
             if select_id and any(m.id == select_id for m in self.mods):
                 self._selected_mod_id = select_id
             elif self._selected_mod_id is None or not any(m.id == self._selected_mod_id for m in self.mods):
                 self._selected_mod_id = self.mods[0].id
-            self._refresh_row_styles()
+            self._refresh_mp_filter_choices()
+            self._apply_mp_filter()
 
         self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all"))
-        self._refresh_selected_mod_ui()
+        if not self.mods:
+            self._refresh_selected_mod_ui()
         self.rebuild_providers()
 
     def rebuild_providers(self) -> None:
@@ -2115,10 +2429,10 @@ class TkLoaderApp:
                 seen[spec.id] = spec
         for spec in seen.values():
             var = tk.StringVar(value=self.prefs.get(f"provider:{spec.id}", ""))
-            row = tk.Frame(self.provider_frame, bg=SURFACE)
-            row.pack(fill="x", pady=3)
+            row = tk.Frame(self.provider_frame, bg=INSTALL_BG)
+            row.pack(fill="x", pady=2)
             tk.Label(
-                row, text=spec.filename, bg=SURFACE, fg=MUTED, font=(UI_FONT, 9),
+                row, text=spec.filename, bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9),
                 width=14, anchor="w",
             ).pack(side="left")
             tk.Entry(
@@ -2198,6 +2512,12 @@ class TkLoaderApp:
         if raw_game and dll_path.parent != Path(raw_game).expanduser().resolve():
             self._set_status_msg("Place chainload DLLs directly beside dirttown.exe first.", "warning")
             return
+        if is_our_runtime_host_dll(dll_path):
+            self._set_status_msg(
+                f"Skipping {dll_path.name}: it is Dirt Town Native Mod Loader's own runtime host.",
+                "warning",
+            )
+            return
         try:
             existing = parse_chainload_csv(self.chainload_var.get())
         except ValueError:
@@ -2212,7 +2532,7 @@ class TkLoaderApp:
     def _set_profile_row_visible(self, visible: bool) -> None:
         self.profile_row.pack_forget()
         if visible:
-            self.profile_row.pack(fill="x", pady=(0, 6), before=self._chain_row)
+            self.profile_row.pack(fill="x", pady=(0, 5), before=self._status_row)
 
     def refresh_state(self) -> None:
         raw = self.game_var.get().strip()
@@ -2256,10 +2576,12 @@ class TkLoaderApp:
 
             if st.profile_dir is not None and not self.profile_dir_var.get().strip():
                 self.profile_dir_var.set(str(st.profile_dir))
-            self._set_profile_row_visible(st.profile_dir is not None or needs_profile or bool(self.profile_dir_var.get().strip()))
+            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
             if st.chainload_dlls and not self.chainload_var.get().strip():
                 self.chainload_var.set(", ".join(st.chainload_dlls))
+                if not self._advanced_expanded:
+                    self._toggle_advanced_section()
             self._rebuild_health_banner(st)
             self.uninstall_btn.configure(
                 state="normal" if (st.host_installed or st.active_mods or st.active_non_native) else "disabled"
@@ -2380,11 +2702,13 @@ class TkLoaderApp:
                 self.append_log(f"Applied [{names}] in survival mode to {game} (without version.dll host).")
             if state.get("skipped_mods"):
                 self.append_log(f"Skipped pinned native mod(s) on this build: {', '.join(state['skipped_mods'])}")
-            if state.get("chainload_dlls"):
-                chain_str = ", ".join(state["chainload_dlls"])
+            chain_list = state.get("chainload_dlls") or []
+            chain_str = ", ".join(chain_list)
+            if chain_str != self.chainload_var.get().strip():
                 self.chainload_var.set(chain_str)
-                self.prefs["chainload"] = chain_str
-                self._save_prefs()
+            self.prefs["chainload"] = chain_str
+            self._save_prefs()
+            if chain_list:
                 self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
             for note in state.get("warnings", ()):
                 self.append_log(f"Notice: {note}")
@@ -2415,7 +2739,7 @@ class TkLoaderApp:
                 profile_dir=self._active_profile_dir(),
             )
             notes: list[str] = []
-            if res.get("restored_foreign_host"):
+            if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
                 try:
                     rem = [x for x in parse_chainload_csv(self.chainload_var.get())
                            if x.lower() != PRESERVED_FOREIGN_HOST_NAME.lower()]
@@ -2425,7 +2749,10 @@ class TkLoaderApp:
                 self.chainload_var.set(text)
                 self.prefs["chainload"] = text
                 self._save_prefs()
-                notes.append("restored previous third-party version.dll")
+                if res.get("restored_foreign_host"):
+                    notes.append("restored previous third-party version.dll")
+                if res.get("removed_self_chainload_host"):
+                    notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
             if notes:

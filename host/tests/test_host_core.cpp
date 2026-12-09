@@ -913,6 +913,57 @@ static void test_exe_hash_cache_and_pe_invalidation() {
     std::printf("[PASS] test_exe_hash_cache_and_pe_invalidation\n");
 }
 
+void test_own_host_signature_and_instance_event_name() {
+    // Exact signature in a single buffer.
+    {
+        OwnHostSignatureMatcher m{};
+        const auto* bytes = reinterpret_cast<const uint8_t*>(kOwnHostSignature);
+        m.feed(bytes, kOwnHostSignatureLen);
+        assert(m.matched);
+    }
+
+    // Embedded inside binary payload with repeated leading byte 'D' right before match,
+    // streamed 1 byte at a time across every possible chunk boundary.
+    {
+        const char payload[] = "MZ\x90\x00ModLoaderApi\0DD" "Dirt Town Native Mod Loader runtime host v0.5.1";
+        OwnHostSignatureMatcher m{};
+        for (size_t i = 0; i < sizeof(payload) - 1u; ++i)
+            m.feed(reinterpret_cast<const uint8_t*>(payload + i), 1u);
+        assert(m.matched);
+    }
+
+    // Split mid-signature across 2 chunks.
+    {
+        const char payload[] = "prefix Dirt Town Native Mod Loader runtime host suffix";
+        OwnHostSignatureMatcher m{};
+        m.feed(reinterpret_cast<const uint8_t*>(payload), 21u);
+        assert(!m.matched);
+        m.feed(reinterpret_cast<const uint8_t*>(payload + 21u), sizeof(payload) - 1u - 21u);
+        assert(m.matched);
+    }
+
+    // Third-party ModLoaderApi DLL and truncated prefixes must NOT match.
+    {
+        const char third_party[] = "MZ\x90\x00ModLoaderApi\0DT-MOD-LOADER-VERSION=2.3.0\0Dirt Town Native Mod Loader runtime hos";
+        OwnHostSignatureMatcher m{};
+        m.feed(reinterpret_cast<const uint8_t*>(third_party), sizeof(third_party) - 1u);
+        assert(!m.matched);
+    }
+
+    // Per-PID instance event name formatting and truncation guard.
+    char16_t ev[64]{};
+    assert(format_host_instance_event_name(0x1234ABCDu, ev, 64u));
+    const char expected[] = "Local\\DirtTownNativeModLoaderHost_1234abcd";
+    for (size_t i = 0; i < sizeof(expected); ++i)
+        assert(ev[i] == static_cast<char16_t>(static_cast<uint8_t>(expected[i])));
+
+    char16_t tiny[16]{};
+    assert(!format_host_instance_event_name(42u, tiny, 16u));
+    assert(tiny[0] == 0);
+
+    std::printf("[PASS] test_own_host_signature_and_instance_event_name\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -929,6 +980,7 @@ int main() {
     test_validate_mod_choices_ex_and_patch_overlap();
     test_mod_settings_pagination();
     test_exe_hash_cache_and_pe_invalidation();
+    test_own_host_signature_and_instance_event_name();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

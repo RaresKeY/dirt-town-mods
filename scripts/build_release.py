@@ -37,6 +37,8 @@ KNOWN_ZIP_STEMS: dict[str, str] = {
 KNOWN_SHADER_SUBDIRS: dict[str, str] = {
     "materials": "combined-v2",
     "heavy-shaders": "heavy-shaders",
+    "visual-overhaul": "visual-overhaul",
+    "flowing-water": "flowing-water",
     "surface-shaders": "shaders-v2",
     "textures-atlas": "textures-v2",
     "materials-combined": "combined-v2",
@@ -75,6 +77,8 @@ class ShaderPackReleaseSpec:
     has_atlas: bool
     has_plugin: bool = False
     procedural_subdir: str | None = None
+    clean_subdir: str | None = None
+    presets_dir: str | None = None
     needs_dxc: bool = False
 
 
@@ -89,7 +93,8 @@ def _plugin_needs_dxc(mod_dir: Path) -> bool:
             "compile_motion_shaders", "compile_qh400_shaders", "compile_vf_shaders",
             "compile_outline_shaders", "compile_embedded_shaders", "compile_glider_shaders",
             "build_dlss_dll", "build_fsr_dll", "build_qh400_dll", "build_vehicle_framework_dll",
-            "build_outlines_dll", "build_heavy_shaders_dll", "build_ridge10_dll",
+            "build_outlines_dll", "build_heavy_shaders_dll", "build_visual_overhaul_dll",
+            "build_ridge10_dll",
         )
     )
 
@@ -118,6 +123,8 @@ def discover_release_specs(root: Path = ROOT) -> tuple[tuple[PluginReleaseSpec, 
                     has_atlas=bool(sp.get("atlas")),
                     has_plugin=isinstance(raw.get("plugin"), dict),
                     procedural_subdir="shaders-v2" if sp.get("procedural_patches_dir") else None,
+                    clean_subdir="shaders_clean" if sp.get("clean_patches_dir") else None,
+                    presets_dir=str(sp["presets_dir"]).strip("/") if sp.get("presets_dir") else None,
                     needs_dxc=_plugin_needs_dxc(child),
                 )
             )
@@ -563,22 +570,69 @@ def build_shader_pack_zip(
         entries.update(_collect_tree_entries(mod_dir / "src", "src"))
         entries.update(_collect_tree_entries(mod_dir / "shaders", "shaders"))
 
+    sp_cfg = manifest.get("shader_pack") or {}
+    patches_rel = str(sp_cfg.get("patches_dir") or "patches").strip("/")
+    clean_rel = str(sp_cfg.get("clean_patches_dir") or "clean_patches").strip("/")
+    proc_rel = str(sp_cfg.get("procedural_patches_dir") or "patches_procedural").strip("/")
+    presets_rel = str(sp_cfg.get("presets_dir") or spec.presets_dir or "").strip("/")
+
+    def _resolve_clean_src(base_mat_dir: Path, pack_root: Path) -> Path:
+        assert spec.clean_subdir is not None
+        for cand in (
+            pack_root / "shaders_clean",
+            base_mat_dir / spec.clean_subdir / "shaders",
+            base_mat_dir / spec.clean_subdir,
+        ):
+            if cand.is_dir():
+                return cand
+        return pack_root / "shaders_clean"
+
+    def _resolve_proc_src(base_mat_dir: Path, pack_root: Path) -> Path:
+        assert spec.procedural_subdir is not None
+        for cand in (
+            pack_root / "shaders_procedural",
+            base_mat_dir / spec.procedural_subdir / "shaders",
+            base_mat_dir / spec.procedural_subdir,
+        ):
+            if cand.is_dir():
+                return cand
+        return base_mat_dir / spec.procedural_subdir / "shaders"
+
     primary_by_stem: dict[str, bytes] = {}
     for pfile in patch_files:
         data = pfile.read_bytes()
-        entries[f"patches/{pfile.name}"] = (data, 0o644)
+        entries[f"{patches_rel}/{pfile.name}"] = (data, 0o644)
         primary_by_stem[pfile.stem] = data
+
+    clean_by_stem: dict[str, bytes] = {}
+    if spec.clean_subdir:
+        clean_stage = stage / "clean"
+        clean_stage.mkdir(parents=True, exist_ok=True)
+        clean_src = _resolve_clean_src(materials_build_dir, src_pack)
+        clean_files = builder.build_clean_patches(stock_shaders_dir, clean_src, clean_stage)
+        for pfile in clean_files:
+            data = pfile.read_bytes()
+            entries[f"{clean_rel}/{pfile.name}"] = (data, 0o644)
+            clean_by_stem[pfile.stem] = data
 
     proc_by_stem: dict[str, bytes] = {}
     if spec.procedural_subdir:
         proc_stage = stage / "procedural"
         proc_stage.mkdir(parents=True, exist_ok=True)
-        proc_src = materials_build_dir / spec.procedural_subdir / "shaders"
+        proc_src = _resolve_proc_src(materials_build_dir, src_pack)
         proc_files = builder.build_procedural_patches(stock_shaders_dir, proc_src, proc_stage)
         for pfile in proc_files:
             data = pfile.read_bytes()
-            entries[f"patches_procedural/{pfile.name}"] = (data, 0o644)
+            entries[f"{proc_rel}/{pfile.name}"] = (data, 0o644)
             proc_by_stem[pfile.stem] = data
+
+    if presets_rel:
+        presets_src = mod_dir / presets_rel
+        if not presets_src.is_dir() or presets_src.is_symlink():
+            raise FileNotFoundError(f"Missing declared presets directory: {presets_src}")
+        for preset_file in sorted(presets_src.glob("*.toml")):
+            if preset_file.is_file() and not preset_file.is_symlink():
+                entries[f"{presets_rel}/{preset_file.name}"] = (preset_file.read_bytes(), 0o644)
 
     # Include build-specific .dxilpatch deltas only for shaders whose stock bytecode differs on legacy builds.
     legacy_added = 0
@@ -593,17 +647,27 @@ def build_shader_pack_zip(
         for pfile in legacy_patches:
             data = pfile.read_bytes()
             if primary_by_stem.get(pfile.stem) != data:
-                entries[f"patches/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
+                entries[f"{patches_rel}/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
                 legacy_added += 1
+        if spec.clean_subdir:
+            legacy_clean_stage = legacy_stage / "clean"
+            legacy_clean_stage.mkdir(parents=True, exist_ok=True)
+            legacy_clean_src = _resolve_clean_src(legacy_mat_dir, legacy_pack)
+            legacy_clean_patches = builder.build_clean_patches(legacy_stock_dir, legacy_clean_src, legacy_clean_stage)
+            for pfile in legacy_clean_patches:
+                data = pfile.read_bytes()
+                if clean_by_stem.get(pfile.stem) != data:
+                    entries[f"{clean_rel}/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
+                    legacy_added += 1
         if spec.procedural_subdir:
             legacy_proc_stage = legacy_stage / "procedural"
             legacy_proc_stage.mkdir(parents=True, exist_ok=True)
-            legacy_proc_src = legacy_mat_dir / spec.procedural_subdir / "shaders"
+            legacy_proc_src = _resolve_proc_src(legacy_mat_dir, legacy_pack)
             legacy_proc_patches = builder.build_procedural_patches(legacy_stock_dir, legacy_proc_src, legacy_proc_stage)
             for pfile in legacy_proc_patches:
                 data = pfile.read_bytes()
                 if proc_by_stem.get(pfile.stem) != data:
-                    entries[f"patches_procedural/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
+                    entries[f"{proc_rel}/{pfile.stem}.{legacy_bid}.dxilpatch"] = (data, 0o644)
                     legacy_added += 1
 
     verify_shader_pack_multi_build_coverage(
@@ -622,9 +686,10 @@ def build_shader_pack_zip(
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip_with_files(dest, entries, file_entries)
+    clean_txt = f" + {len(clean_by_stem)} clean" if clean_by_stem else ""
     proc_txt = f" + {len(proc_by_stem)} procedural" if proc_by_stem else ""
     extra = f" (+{legacy_added} legacy)" if legacy_added else ""
-    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches{proc_txt}{extra} -> {dest.name} ({dest.stat().st_size} B)")
+    print(f"Built {spec.slug:22s}: {len(patch_files):2d} patches{clean_txt}{proc_txt}{extra} -> {dest.name} ({dest.stat().st_size} B)")
     return dest
 
 
@@ -800,6 +865,104 @@ def build_all_mods_bundle_zip(
     return dest, mod_mem, mod_files, bundled_mods
 
 
+def should_build_bundle(*, only: list[str] | None, bundle: bool, no_bundle: bool) -> bool:
+    """Full release/pre-release builds always produce All-in-One Bundles unless --no-bundle is explicitly passed."""
+    if no_bundle:
+        return False
+    if bundle:
+        return True
+    return not only
+
+
+def check_release_bundle_at_top(
+    out_dir: Path,
+    *,
+    require_windows_bundle: bool = True,
+) -> list[str]:
+    """Verify All-in-One Bundle ZIP(s) exist, appear in SHA256SUMS, and sort first in GitHub Release downloads."""
+    findings: list[str] = []
+    release_files = [
+        p.name for p in out_dir.iterdir()
+        if p.is_file() and (p.suffix.lower() == ".zip" or p.name == "SHA256SUMS")
+    ]
+    zips = sorted(n for n in release_files if n.lower().endswith(".zip"))
+    if not zips:
+        return [f"{out_dir}: no release .zip files found"]
+
+    # GitHub Releases orders assets case-insensitively A-Z.
+    sorted_assets = sorted(release_files, key=lambda name: (name.casefold(), name))
+    win_bundles = [
+        n for n in sorted_assets
+        if n.startswith("dirt-town-all-mods-bundle-") and n.endswith("-windows-x64.zip")
+    ]
+    cross_bundles = [
+        n for n in sorted_assets
+        if n.startswith("dirt-town-all-mods-bundle-") and n.endswith(".zip") and not n.endswith("-windows-x64.zip")
+    ]
+
+    if len(cross_bundles) != 1:
+        findings.append(
+            f"{out_dir}: expected exactly 1 cross-platform All-in-One Bundle "
+            f"(dirt-town-all-mods-bundle-*-b*.zip), found {len(cross_bundles)}"
+        )
+    if require_windows_bundle:
+        if len(win_bundles) != 1:
+            findings.append(
+                f"{out_dir}: expected exactly 1 Windows x64 All-in-One Bundle "
+                f"(dirt-town-all-mods-bundle-*-b*-windows-x64.zip), found {len(win_bundles)}"
+            )
+    elif len(win_bundles) > 1:
+        findings.append(
+            f"{out_dir}: expected at most 1 Windows x64 All-in-One Bundle, found {len(win_bundles)}"
+        )
+
+    expected_top: list[str] = []
+    if len(win_bundles) == 1:
+        expected_top.append(win_bundles[0])
+    if len(cross_bundles) == 1:
+        expected_top.append(cross_bundles[0])
+
+    if expected_top and sorted_assets[: len(expected_top)] != expected_top:
+        findings.append(
+            f"{out_dir}: All-in-One Bundle(s) must sort at the very top of release downloads; "
+            f"expected top {expected_top}, actual top {sorted_assets[: max(len(expected_top), 2)]}"
+        )
+
+    sums_path = out_dir / "SHA256SUMS"
+    if not sums_path.is_file():
+        findings.append(f"{out_dir}: missing SHA256SUMS manifest")
+    else:
+        listed: set[str] = set()
+        for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split("  ", 1)
+            if len(parts) != 2 or len(parts[0]) != 64:
+                findings.append(f"{out_dir}: malformed SHA256SUMS line {raw_line!r}")
+                continue
+            listed.add(parts[1])
+        missing_in_sums = sorted(set(zips) - listed)
+        extra_in_sums = sorted(listed - set(zips))
+        if missing_in_sums:
+            findings.append(f"{out_dir}: SHA256SUMS missing release archive(s): {', '.join(missing_in_sums)}")
+        if extra_in_sums:
+            findings.append(f"{out_dir}: SHA256SUMS lists absent archive(s): {', '.join(extra_in_sums)}")
+
+    return findings
+
+
+def verify_release_bundle_at_top(
+    out_dir: Path,
+    *,
+    require_windows_bundle: bool = True,
+) -> None:
+    """Fail closed if All-in-One Bundle archives are missing or do not sort first in release downloads."""
+    findings = check_release_bundle_at_top(out_dir, require_windows_bundle=require_windows_bundle)
+    if findings:
+        raise ValueError("Release bundle-at-top rule violated:\n  - " + "\n  - ".join(findings))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dxc", type=Path, help="Path to DXC v1.10.2611 binary (required for DLSS/FSR/QH-400 plugins)")
@@ -812,6 +975,14 @@ def main() -> int:
         help="Optional legacy build stock shaders + materials build for backwards-compatible .dxilpatch deltas",
     )
     parser.add_argument(
+        "--legacy-heavy-shaders", nargs=3, action="append", metavar=("BUILD_ID", "STOCK_SHADERS", "MATERIALS_BUILD"),
+        help="Optional legacy build stock shaders + build dir override for heavy-shaders .dxilpatch deltas",
+    )
+    parser.add_argument(
+        "--legacy-visual-overhaul", nargs=3, action="append", metavar=("BUILD_ID", "STOCK_SHADERS", "MATERIALS_BUILD"),
+        help="Optional legacy build stock shaders + build dir override for visual-overhaul .dxilpatch deltas",
+    )
+    parser.add_argument(
         "--allow-single-build-dev", action="store_true",
         help="Allow packaging a multi-build shader pack without legacy .dxilpatch coverage (dev previews only)",
     )
@@ -819,12 +990,22 @@ def main() -> int:
     parser.add_argument("--release-version", default=VERSION, help=f"Release version label (default {VERSION})")
     parser.add_argument("--host-dll", type=Path, help="Optional prebuilt version.dll (otherwise built via host/build.py)")
     parser.add_argument("--only", action="append", help="Optional plugin or shader-pack slug filter (repeatable)")
-    parser.add_argument("--bundle", action="store_true", help="Also build optional all-in-one loader + all-mods bundle ZIP(s)")
+    parser.add_argument(
+        "--bundle", action="store_true",
+        help="Build all-in-one loader + all-mods bundle ZIP(s) (default ON for full release builds; use with --only for partial CI bundles)",
+    )
+    parser.add_argument(
+        "--no-bundle", action="store_true",
+        help="Skip all-in-one bundle ZIPs (non-release dev builds only; forbidden for GitHub releases and pre-releases)",
+    )
     parser.add_argument("--windows-runtime-input", type=Path, help="Pinned Windows CPython tarball for Windows portable loader/bundle ZIPs")
     parser.add_argument("--windows-runtime-cache", type=Path, help="Cache dir for pinned Windows CPython tarball")
     parser.add_argument("--fetch-windows-runtime", action="store_true", help="Download pinned Windows CPython tarball if missing from cache")
     parser.add_argument("--out", type=Path, required=True, help="Output directory for release ZIPs and SHA256SUMS")
     args = parser.parse_args()
+    if args.bundle and args.no_bundle:
+        parser.error("Cannot pass both --bundle and --no-bundle")
+    build_bundle = should_build_bundle(only=args.only, bundle=args.bundle, no_bundle=args.no_bundle)
 
     plugins, shader_packs = discover_release_specs(ROOT)
     only_set = set(args.only) if args.only else None
@@ -894,6 +1075,14 @@ def main() -> int:
             (bid, Path(stock_dir).expanduser().resolve(), Path(mat_dir).expanduser().resolve())
             for bid, stock_dir, mat_dir in (args.legacy_materials or [])
         ]
+        legacy_heavy_builds = [
+            (bid, Path(stock_dir).expanduser().resolve(), Path(mat_dir).expanduser().resolve())
+            for bid, stock_dir, mat_dir in (args.legacy_heavy_shaders or [])
+        ]
+        legacy_vo_builds = [
+            (bid, Path(stock_dir).expanduser().resolve(), Path(mat_dir).expanduser().resolve())
+            for bid, stock_dir, mat_dir in (args.legacy_visual_overhaul or [])
+        ]
         for sp_spec in selected_packs:
             if args.prebuilt_shader_packs:
                 built_mod_zips.append(
@@ -905,6 +1094,11 @@ def main() -> int:
                     )
                 )
             else:
+                pack_legacy = legacy_builds
+                if sp_spec.slug == "visual-overhaul" and legacy_vo_builds:
+                    pack_legacy = legacy_vo_builds
+                elif sp_spec.slug == "heavy-shaders" and legacy_heavy_builds:
+                    pack_legacy = legacy_heavy_builds
                 built_mod_zips.append(
                     build_shader_pack_zip(
                         sp_spec,
@@ -912,7 +1106,7 @@ def main() -> int:
                         args.materials_build.expanduser().resolve(),
                         out_dir,
                         work,
-                        legacy_builds=legacy_builds,
+                        legacy_builds=pack_legacy,
                         allow_single_build_dev=args.allow_single_build_dev,
                         dxc_path=dxc_resolved,
                     )
@@ -933,7 +1127,7 @@ def main() -> int:
             win_loader = win_portable_mod.build_portable_zip(win_tarball, host_dll, win_lock, out_dir, version=rel_ver)
             print(f"Built {win_loader.name} ({win_loader.stat().st_size} B)")
 
-        if args.bundle:
+        if build_bundle:
             _, mod_mem, mod_files, bundled_mods = build_all_mods_bundle_zip(
                 out_dir, host_dll, built_mod_zips, work, version=rel_ver
             )
@@ -956,6 +1150,8 @@ def main() -> int:
         digest = sha256_file_stream(artifact)
         sums_lines.append(f"{digest}  {artifact.name}\n")
     (out_dir / "SHA256SUMS").write_text("".join(sums_lines), encoding="utf-8")
+    if build_bundle:
+        verify_release_bundle_at_top(out_dir, require_windows_bundle=(win_tarball is not None))
     return 0
 
 

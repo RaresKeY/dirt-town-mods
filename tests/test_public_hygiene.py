@@ -6,7 +6,9 @@ import importlib.util
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL_AUDIT = ROOT / ".local" / "audit_public_tree.py"
@@ -77,6 +79,50 @@ class TestPublicHygiene(unittest.TestCase):
             self.assertTrue((index.parent / rel).is_file(), f"Broken spec link: {rel}")
         chk = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "specs/_readme.md"], capture_output=True, text=True)
         self.assertNotEqual(chk.returncode, 0, "specs/_readme.md must not be git-ignored")
+
+    def test_local_dist_audit_enforces_bundle_at_top(self):
+        if not LOCAL_AUDIT.is_file():
+            return
+        spec = importlib.util.spec_from_file_location("audit_public_tree_dist", LOCAL_AUDIT)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_dist(d: Path, names: list[str]) -> None:
+            d.mkdir(parents=True, exist_ok=True)
+            sums = []
+            for name in sorted(names):
+                zp = d / name
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("README.md", f"clean {name}\n")
+                sums.append(f"{'0' * 64}  {name}\n")
+            (d / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ok = root / "ok"
+            make_dist(ok, [
+                "dirt-town-all-mods-bundle-0.5.1-rc2-b27184849-windows-x64.zip",
+                "dirt-town-all-mods-bundle-0.5.1-rc2-b27184849.zip",
+                "dirt-town-asset-overlay-0.2.0-b27184849.zip",
+            ])
+            self.assertEqual(mod.audit_dist(ok), [])
+
+            missing = root / "missing"
+            make_dist(missing, [
+                "dirt-town-asset-overlay-0.2.0-b27184849.zip",
+                "dirt-town-native-mod-loader-0.5.1-b27184849-windows-x64.zip",
+            ])
+            self.assertTrue(any("All-in-One Bundle" in f for f in mod.audit_dist(missing)))
+            self.assertEqual(mod.audit_dist(missing, allow_partial_dev=True), [])
+
+            bad_order = root / "bad_order"
+            make_dist(bad_order, [
+                "00-top-stealer.zip",
+                "dirt-town-all-mods-bundle-0.5.1-rc2-b27184849-windows-x64.zip",
+                "dirt-town-all-mods-bundle-0.5.1-rc2-b27184849.zip",
+            ])
+            self.assertTrue(any("top of GitHub Releases" in f for f in mod.audit_dist(bad_order)))
 
 
 if __name__ == "__main__":

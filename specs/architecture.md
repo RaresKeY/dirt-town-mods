@@ -24,11 +24,20 @@ The `main` branch contains source and documentation, including reviewed README i
 
 `scripts/build_release.py` and `scripts/build_windows_portable.py` produce separate, flat `.zip` archives (zero nested archives) and `SHA256SUMS` with **zero stock game files required at build time**:
 
-1. `dirt-town-native-mod-loader-<version>-b27184849-windows-x64.zip` — portable Windows x64 loader bundling hash-verified CPython 3.12 and `tkinter`, `runtime/version.dll`, and `sdk/dt_mod_api.h` so Windows users need no Python install. The native runtime allowlist lives in `vendored/windows-runtime.lock.json`. It keeps Tcl/Tk, the Windows DPI support used by the UI, and ZIP codecs. File verification uses CPython's built-in SHA-256. The standard library is unpacked and selected by the lockfile.
-2. `dirt-town-native-mod-loader-<version>-b27184849.zip` — lightweight cross-platform / Linux loader (`loader/`, `runtime/version.dll`, `sdk/dt_mod_api.h`, docs, `SHA256SUMS`).
-3. `dirt-town-native-mod-loader-runtime-<version>-b27184849.zip` — minimal manual-install runtime (`version.dll`, docs, `SHA256SUMS`) for Nexus Mods and manual setups.
-4. `dirt-town-<mod>-<version>-b27184849.zip` — one independent archive per standalone plugin or unified plugin+shader mod (`core-optimizations`, `dlss-dlaa`, `fsr`, `ingame-control`, `materials`, `multiplayer-optimizations`, `outlines`, `qh400-helicopter`, `resolution-picker`, `tow-optimization`), each containing `mod.json`, `<plugin>.dll` (and/or `.dxilpatch` deltas + optional `materials.dtmat`), any declared runtime `assets/`, `build.py`/`install.py`, `sdk/dt_mod_api.h`, `src/`, docs, and `SHA256SUMS`.
-5. `dirt-town-all-mods-bundle-<version>-b27184849[-windows-x64].zip` — optional all-in-one loader + all discovered mods pre-staged under `mods/<id>/` (built with `scripts/build_release.py --bundle`).
+1. `dirt-town-all-mods-bundle-<version>-b27184849-windows-x64.zip` and `dirt-town-all-mods-bundle-<version>-b27184849.zip` — **mandatory** all-in-one loader + all discovered mods pre-staged under `mods/<id>/` (Windows x64 portable `#1` and cross-platform `#2` at the top of every release and pre-release download list; built by default on full `scripts/build_release.py` runs).
+2. `dirt-town-native-mod-loader-<version>-b27184849-windows-x64.zip` — portable Windows x64 loader bundling hash-verified CPython 3.12 and `tkinter`, `runtime/version.dll`, and `sdk/*.h` so Windows users need no Python install. The native runtime allowlist lives in `vendored/windows-runtime.lock.json`. It keeps Tcl/Tk, the Windows DPI support used by the UI, and ZIP codecs. File verification uses CPython's built-in SHA-256. The standard library is unpacked and selected by the lockfile.
+3. `dirt-town-native-mod-loader-<version>-b27184849.zip` — lightweight cross-platform / Linux loader (`loader/`, `runtime/version.dll`, `sdk/*.h`, docs, `SHA256SUMS`).
+4. `dirt-town-native-mod-loader-runtime-<version>-b27184849.zip` — minimal manual-install runtime (`version.dll`, docs, `SHA256SUMS`) for Nexus Mods and manual setups.
+5. `dirt-town-<mod>-<version>-b27184849.zip` — one independent archive per standalone plugin or unified plugin+shader mod under `mods/<slug>/`, each containing `mod.json`, `<plugin>.dll` (and/or `.dxilpatch` deltas + optional `materials.dtmat`), any declared runtime `assets/`, `build.py`/`install.py`, `sdk/*.h`, `src/`, docs, and `SHA256SUMS`.
+
+### Release Rule — All-in-One Bundle Always at Top of Downloads (Releases & Pre-Releases)
+
+- **Mandatory for every release and pre-release**: Every published GitHub release and pre-release (including `-rc*` tags) **must** include both All-in-One Bundle archives:
+  1. `dirt-town-all-mods-bundle-<version>-b27184849-windows-x64.zip` (**#1 top download**)
+  2. `dirt-town-all-mods-bundle-<version>-b27184849.zip` (**#2 download, directly under the Windows x64 bundle**)
+- **Top-of-downloads sort invariant**: GitHub Releases orders assets case-insensitively by filename (`A–Z`). Because `dirt-town-all-mods-bundle-*-windows-x64.zip` sorts before `dirt-town-all-mods-bundle-*.zip` (`'-' < '.'`), and both sort ahead of every individual `dirt-town-<mod>-*` ZIP, loader ZIP, and `SHA256SUMS`, no release asset filename may sort case-insensitively before `dirt-town-all-mods-bundle-`.
+- **Release notes**: Lead every release and pre-release description with the All-in-One Bundle downloads at the top before individual mod highlights.
+- **Release Rule Automation**: Full `scripts/build_release.py` builds produce the all-in-one bundle(s) by default (use `--windows-runtime-cache` or `--windows-runtime-input` so the Windows x64 bundle is always generated alongside the cross-platform bundle; `--no-bundle` is reserved for non-release dev builds only) and run `verify_release_bundle_at_top()` fail-closed to verify bundle presence, `SHA256SUMS` coverage, and `#1`/`#2` top-of-downloads ordering.
 
 ### Next Release Gate (TODO)
 

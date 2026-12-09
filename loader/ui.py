@@ -11,7 +11,7 @@ try:
 except ImportError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSettings, QSize, QUrl, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSettings, QSize, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -31,6 +31,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -65,6 +66,7 @@ from core import (
     INGAME_CONTROL_ID,
     LOG_FILENAME,
     MOD_KIND_LABELS,
+    MULTIPLAYER_SHORT_LABELS,
     PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
     ComparisonPair,
@@ -75,6 +77,7 @@ from core import (
     ModPackage,
     ProviderSpec,
     active_conflicts_for,
+    build_mp_filter_choices,
     cached_sha256_file,
     default_enabled_for_mod,
     delete_profile,
@@ -88,27 +91,31 @@ from core import (
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    is_our_runtime_host_dll,
     load_loader_media,
     load_overlay_order,
     load_profiles,
+    mod_matches_mp_filter,
     parse_chainload_csv,
     read_config_text,
     reconcile_mod_selection,
     save_overlay_order,
     save_profile,
     saved_ingame_choices,
+    summarize_selection_multiplayer,
     uninstall_from_steam,
     write_config_text,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 import steam
-from theme import KIND_BADGE_COLORS, STYLE
+from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS, STYLE
 
 LABEL_COL_WIDTH = 104
 DEFAULT_PROFILE_LABEL = "Default"
 ROLE_INCOMPATIBLE = Qt.ItemDataRole.UserRole + 1
 ROLE_CONFLICT_NAMES = Qt.ItemDataRole.UserRole + 2
 ROLE_MOD_KIND = Qt.ItemDataRole.UserRole + 3
+ROLE_MP_SCOPE = Qt.ItemDataRole.UserRole + 4
 
 
 def _fixed_font(base: QFont, point_size: float = 8.8) -> QFont:
@@ -333,10 +340,17 @@ class _ThinSplitterHandle(QSplitterHandle):
         p = QPainter(self)
         w = self.width()
         h = self.height()
-        mid = w // 2
-        p.fillRect(0, 0, mid, h, QColor("#181818"))
-        p.fillRect(mid, 0, w - mid, h, QColor("#1e1e1e"))
-        p.fillRect(mid, 0, 1, h, QColor("#585858") if self._hovered else QColor("#2c2c2c"))
+        line_col = QColor("#585858") if self._hovered else QColor("#2c2c2c")
+        if self.orientation() == Qt.Orientation.Vertical:
+            mid = h // 2
+            p.fillRect(0, 0, w, mid, QColor("#1e1e1e"))
+            p.fillRect(0, mid, w, h - mid, QColor("#1b1b1b"))
+            p.fillRect(0, mid, w, 1, line_col)
+        else:
+            mid = w // 2
+            p.fillRect(0, 0, mid, h, QColor("#181818"))
+            p.fillRect(mid, 0, w - mid, h, QColor("#1e1e1e"))
+            p.fillRect(mid, 0, 1, h, line_col)
 
 
 class _ThinSplitter(QSplitter):
@@ -385,10 +399,10 @@ class _ElidedLabel(QLabel):
 
 
 class _ModItemDelegate(QStyledItemDelegate):
-    """Draws clear high-contrast vector checkboxes, subtle category pills, conflict dimming, and clean focus cues."""
+    """Draws clean single-line mod rows with crisp checkboxes and one quiet right-aligned semantic status tag."""
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802
-        return QSize(option.rect.width(), 38)
+        return QSize(option.rect.width(), 34)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
         opt = QStyleOptionViewItem(option)
@@ -403,131 +417,133 @@ class _ModItemDelegate(QStyledItemDelegate):
         incompatible = bool(index.data(ROLE_INCOMPATIBLE)) and not checked
         mod_kind = str(index.data(ROLE_MOD_KIND) or "plugin")
         kind_label = MOD_KIND_LABELS.get(mod_kind, mod_kind)
+        mp_scope = str(index.data(ROLE_MP_SCOPE) or "unknown")
+        mp_label = MULTIPLAYER_SHORT_LABELS.get(mp_scope, mp_scope)
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        row_rect = opt.rect.adjusted(2, 2, -2, -2)
+        row_rect = opt.rect.adjusted(2, 1, -2, -1)
 
-        # Row background + subtle left accent bar
+        # Quiet row highlight: flat at rest, crisp surface only on hover/selection.
         bg: QColor | None = None
         accent: QColor | None = None
         if selected:
             if incompatible:
-                bg = QColor("#2a2222")
+                bg = QColor("#292121")
                 accent = QColor("#a3756c")
             else:
-                bg = QColor("#2a362f") if checked else QColor("#2c2c2c")
-                accent = QColor("#8fc29d") if checked else QColor("#8a8a8a")
+                bg = QColor("#242d27") if checked else QColor("#272727")
+                accent = QColor("#8fc29d") if checked else QColor("#808080")
         elif hovered:
-            if incompatible:
-                bg = QColor("#211c1c")
-            else:
-                bg = QColor("#232d27") if checked else QColor("#222222")
-        elif checked:
-            bg = QColor("#1d231f")
-        elif incompatible:
-            bg = QColor("#181616")
+            bg = QColor("#201c1c") if incompatible else QColor("#202020")
 
         if bg is not None:
-            border_pen = QPen(QColor("#5b6b61" if checked else "#5a5a5a"), 1.0) if (selected and focused) else Qt.PenStyle.NoPen
+            border_pen = QPen(QColor("#525f57" if checked else "#505050"), 1.0) if (selected and focused) else Qt.PenStyle.NoPen
             painter.setPen(border_pen)
             painter.setBrush(bg)
-            painter.drawRoundedRect(QRectF(row_rect), 5.0, 5.0)
+            painter.drawRoundedRect(QRectF(row_rect), 4.0, 4.0)
 
         if accent is not None:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(accent)
-            painter.drawRoundedRect(QRectF(row_rect.left() + 1.0, row_rect.top() + 6, 3.0, row_rect.height() - 12), 1.5, 1.5)
+            painter.drawRoundedRect(QRectF(row_rect.left() + 1.0, row_rect.top() + 6, 2.5, row_rect.height() - 12), 1.25, 1.25)
 
-        # Paint 20x20 checkbox centered over Qt's 24x24 native hit-test indicator rect
+        # Crisp 18x18 checkbox centered over Qt's native hit-test indicator rect
         chk_rect = style.subElementRect(QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, widget)
         if not chk_rect.isValid() or chk_rect.width() < 8:
-            cx, cy = row_rect.left() + 20.0, float(row_rect.center().y())
+            cx, cy = row_rect.left() + 18.0, float(row_rect.center().y())
         else:
-            cx = max(float(chk_rect.center().x()), row_rect.left() + 19.0)
-            cy = float(chk_rect.center().y())
-        box = QRectF(cx - 10.0, cy - 10.0, 20.0, 20.0)
+            cx = max(float(chk_rect.center().x()), row_rect.left() + 17.0)
+            cy = float(row_rect.center().y())
+        box = QRectF(cx - 9.0, cy - 9.0, 18.0, 18.0)
 
         if checked:
-            painter.setPen(QPen(QColor("#8fc29d"), 1.35))
-            painter.setBrush(QColor("#2c4a37"))
-            painter.drawRoundedRect(box, 4.0, 4.0)
-            check_pen = QPen(QColor("#eff7f1"), 2.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(QPen(QColor("#78ab87"), 1.2))
+            painter.setBrush(QColor("#274030"))
+            painter.drawRoundedRect(box, 3.5, 3.5)
+            check_pen = QPen(QColor("#e8f4eb"), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             painter.setPen(check_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             path = QPainterPath()
-            path.moveTo(box.left() + 4.4, box.top() + 10.4)
-            path.lineTo(box.left() + 8.5, box.top() + 14.5)
-            path.lineTo(box.left() + 15.6, box.top() + 5.8)
+            path.moveTo(box.left() + 4.0, box.top() + 9.4)
+            path.lineTo(box.left() + 7.6, box.top() + 13.0)
+            path.lineTo(box.left() + 14.0, box.top() + 5.2)
             painter.drawPath(path)
         else:
             if incompatible:
-                border_col = QColor("#574946") if hovered else QColor("#3e3838")
-                fill_col = QColor("#111010")
+                border_col = QColor("#574946") if hovered else QColor("#3a3434")
+                fill_col = QColor("#131212")
             else:
-                border_col = QColor("#989898") if hovered else QColor("#646464")
-                fill_col = QColor("#141414")
-            painter.setPen(QPen(border_col, 1.25))
+                border_col = QColor("#808080") if hovered else QColor("#525252")
+                fill_col = QColor("#151515")
+            painter.setPen(QPen(border_col, 1.15))
             painter.setBrush(fill_col)
-            painter.drawRoundedRect(box, 4.0, 4.0)
+            painter.drawRoundedRect(box, 3.5, 3.5)
 
-        text_left = int(box.right()) + 10
-        pill_font = QFont(opt.font)
-        pill_font.setPointSizeF(7.5)
-        pill_font.setWeight(QFont.Weight.DemiBold)
-        pfm = QFontMetrics(pill_font)
-        pill_h = 18
-        pill_y = row_rect.top() + (row_rect.height() - pill_h) // 2
-        right_edge = row_rect.right() - 6
+        text_left = int(box.right()) + 9
+        right_edge = row_rect.right() - 7
 
-        def draw_pill(right_x: int, text: str, bg_hex: str, border_hex: str, fg_hex: str) -> int:
-            pw = pfm.horizontalAdvance(text) + 11
-            rect = QRectF(float(right_x - pw), float(pill_y), float(pw), float(pill_h))
-            painter.setPen(QPen(QColor(border_hex), 1.0))
-            painter.setBrush(QColor(bg_hex))
-            painter.drawRoundedRect(rect, 3.0, 3.0)
-            painter.setFont(pill_font)
-            painter.setPen(QColor(fg_hex))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-            return right_x - pw - 5
-
-        kind_bg, kind_border, kind_fg = KIND_BADGE_COLORS.get(mod_kind, KIND_BADGE_COLORS["plugin"])
+        # Right-aligned quiet borderless semantic tag (MP scope, or Conflict when incompatible).
+        # Avoid repeating "Native" on every row; show non-native kind only as subtle muted prefix.
+        tag_font = QFont(opt.font)
+        tag_font.setPointSizeF(7.6)
+        tag_font.setWeight(QFont.Weight.DemiBold)
+        tfm = QFontMetrics(tag_font)
         if incompatible:
-            # Show Conflict pill and keep the kind pill as well whenever at least 84px remains for the mod name.
-            conflict_w = pfm.horizontalAdvance("Conflict") + 11
-            kind_w = pfm.horizontalAdvance(kind_label) + 11
-            if (right_edge - conflict_w - kind_w - 10) - text_left >= 84:
-                right_edge = draw_pill(right_edge, kind_label, "#201c1c", "#3a3131", "#8d7e7c")
-            right_edge = draw_pill(right_edge, "Conflict", "#332222", "#694240", "#d49791")
+            tag_text = "Conflict"
+            tag_col = QColor("#cf8c85")
         else:
-            right_edge = draw_pill(right_edge, kind_label, kind_bg, kind_border, kind_fg)
+            tag_text = mp_label
+            _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mp_scope, MP_BADGE_COLORS["unknown"])
+            tag_col = QColor(mfg)
+            if not checked and not selected:
+                tag_col.setAlpha(185)
 
-        # Mod name text
-        text_rect = QRect(
+        tag_w = tfm.horizontalAdvance(tag_text)
+        tag_rect = QRect(right_edge - tag_w, row_rect.top(), tag_w, row_rect.height())
+        painter.setFont(tag_font)
+        painter.setPen(tag_col)
+        painter.drawText(tag_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, tag_text)
+        name_right = tag_rect.left() - 8
+
+        if mod_kind not in ("plugin", "shader_pack") and not incompatible:
+            kind_font = QFont(opt.font)
+            kind_font.setPointSizeF(7.2)
+            kfm = QFontMetrics(kind_font)
+            kw = kfm.horizontalAdvance(kind_label)
+            if name_right - kw - 12 - text_left >= 88:
+                krect = QRect(name_right - kw, row_rect.top(), kw, row_rect.height())
+                painter.setFont(kind_font)
+                painter.setPen(QColor("#747b82"))
+                painter.drawText(krect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, kind_label)
+                name_right = krect.left() - 8
+
+        # Mod name
+        name_rect = QRect(
             text_left,
             row_rect.top(),
-            max(16, right_edge - text_left - 3),
+            max(16, name_right - text_left),
             row_rect.height(),
         )
         font = QFont(opt.font)
-        font.setPointSizeF(9.8)
+        font.setPointSizeF(9.3)
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         painter.setFont(font)
         if incompatible:
-            text_col = QColor("#968885") if selected else QColor("#656161")
+            text_col = QColor("#968885") if selected else QColor("#635d5c")
         elif selected:
             text_col = QColor("#f4f4f4")
         elif checked:
-            text_col = QColor("#e6e6e6")
+            text_col = QColor("#e4e4e4")
         else:
-            text_col = QColor("#a4a4a4")
+            text_col = QColor("#969696")
         painter.setPen(text_col)
         fm = QFontMetrics(font)
         label = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         painter.drawText(
-            text_rect,
+            name_rect,
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            fm.elidedText(label, Qt.TextElideMode.ElideRight, text_rect.width()),
+            fm.elidedText(label, Qt.TextElideMode.ElideRight, name_rect.width()),
         )
         painter.restore()
 
@@ -571,7 +587,7 @@ def _fit_rect(bounds: QRectF, img_w: int, img_h: int) -> QRectF:
 
 
 class _BannerHeaderWidget(QWidget):
-    """Full-width 1300:372 aspect-preserving mod banner with subtle edge fade and click-to-expand."""
+    """Aspect-true compact mod banner framed tightly around the artwork (zero black pillarboxes)."""
 
     clicked = Signal()
 
@@ -585,8 +601,8 @@ class _BannerHeaderWidget(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(0)
-        self.setMinimumHeight(92)
-        self.setMaximumHeight(196)
+        self.setMinimumHeight(76)
+        self.setMaximumHeight(114)
         self.setToolTip("Click to view banner full size")
 
     def set_banner(self, path: Path | None) -> None:
@@ -599,11 +615,23 @@ class _BannerHeaderWidget(QWidget):
         return not self._pixmap.isNull()
 
     def _sync_height(self) -> None:
-        w = max(280, self.width())
-        target = int(round(w * 372.0 / 1300.0))
-        clamped = max(92, min(196, target))
-        if self.height() != clamped or self.minimumHeight() != clamped:
+        w = max(240, self.width())
+        ratio = (
+            float(self._pixmap.height()) / float(self._pixmap.width())
+            if (not self._pixmap.isNull() and self._pixmap.width() > 0)
+            else (372.0 / 1300.0)
+        )
+        target = int(round(w * ratio))
+        clamped = max(76, min(114, target))
+        if self.height() != clamped or self.minimumHeight() != clamped or self.maximumHeight() != clamped:
             self.setFixedHeight(clamped)
+            self.updateGeometry()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(max(240, self.width()), self.minimumHeight())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self.minimumHeight())
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -631,44 +659,43 @@ class _BannerHeaderWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        target = _fit_rect(outer, self._pixmap.width(), self._pixmap.height())
+        # Left-align banner flush with the title/text column and frame tightly (zero black pillarboxes).
+        frame = QRectF(
+            outer.left(),
+            round(target.top()) + 0.5,
+            max(1.0, round(target.width()) - 1.0),
+            max(1.0, round(target.height()) - 1.0),
+        )
         clip = QPainterPath()
-        clip.addRoundedRect(rect, 5.0, 5.0)
+        clip.addRoundedRect(frame, 4.0, 4.0)
         painter.setClipPath(clip)
-        painter.fillRect(rect, QColor("#121212"))
-
-        # Preserve full 1300:372 banner composition without ever clipping baked top/bottom badges
-        target = _fit_rect(rect, self._pixmap.width(), self._pixmap.height())
-        painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
-
-        # Subtle bottom edge scrim so banner integrates smoothly into dark surface
-        grad = QLinearGradient(0.0, rect.bottom() - 26.0, 0.0, rect.bottom())
-        grad.setColorAt(0.0, QColor(20, 20, 20, 0))
-        grad.setColorAt(1.0, QColor(20, 20, 20, 95))
-        painter.fillRect(QRectF(rect.left(), rect.bottom() - 26.0, rect.width(), 26.0), grad)
+        painter.drawPixmap(frame, self._pixmap, QRectF(self._pixmap.rect()))
 
         if self._hovered:
-            badge = QRectF(rect.right() - 88.0, rect.top() + 8.0, 80.0, 22.0)
-            painter.setPen(QPen(QColor(180, 180, 180, 160), 1.0))
+            badge = QRectF(frame.right() - 72.0, frame.top() + 6.0, 66.0, 20.0)
+            painter.setPen(QPen(QColor(180, 180, 180, 150), 1.0))
             painter.setBrush(QColor(18, 18, 18, 200))
-            painter.drawRoundedRect(badge, 4.0, 4.0)
+            painter.drawRoundedRect(badge, 3.0, 3.0)
             f = QFont(self.font())
-            f.setPointSizeF(8.0)
+            f.setPointSizeF(7.8)
             f.setWeight(QFont.Weight.DemiBold)
             painter.setFont(f)
             painter.setPen(QColor("#f0f0f0"))
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "Expand")
 
         painter.setClipping(False)
-        painter.setPen(QPen(QColor("#4c4c4c" if self._hovered else "#2f2f2f"), 1.0))
+        painter.setPen(QPen(QColor("#4c4c4c" if self._hovered else "#2d2d2d"), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect, 5.0, 5.0)
+        painter.drawRoundedRect(frame, 4.0, 4.0)
 
 
 class _HeroPreviewWidget(QWidget):
     """Aspect-ratio-preserving main image preview stage; click to open full-size Lightbox."""
 
     clicked = Signal()
+    heightChanged = Signal(int)
 
     def __init__(
         self,
@@ -705,11 +732,18 @@ class _HeroPreviewWidget(QWidget):
     def _sync_height(self) -> None:
         if self._fill_available:
             return
-        w = max(340, self.width())
-        target = int(round(w * 9.0 / 16.0))
+        w = max(240, self.width())
+        ratio = (
+            float(self._pixmap.height()) / float(self._pixmap.width())
+            if (not self._pixmap.isNull() and self._pixmap.width() > 0)
+            else (9.0 / 16.0)
+        )
+        target = int(round(w * min(ratio, 0.72)))
         clamped = max(self._min_h, min(self._max_h, target))
-        if self.height() != clamped or self.minimumHeight() != clamped:
+        if self.height() != clamped or self.minimumHeight() != clamped or self.maximumHeight() != clamped:
             self.setFixedHeight(clamped)
+            self.updateGeometry()
+            self.heightChanged.emit(clamped)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -735,38 +769,51 @@ class _HeroPreviewWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, 4.0, 4.0)
-        painter.setClipPath(clip)
-        painter.fillRect(rect, QColor("#111111"))
-
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
         if not self._pixmap.isNull():
-            target = _fit_rect(rect, self._pixmap.width(), self._pixmap.height())
-            painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+            target = _fit_rect(outer, self._pixmap.width(), self._pixmap.height())
+            frame = outer if self._fill_available else QRectF(
+                round(target.left()) + 0.5,
+                round(target.top()) + 0.5,
+                max(1.0, round(target.width()) - 1.0),
+                max(1.0, round(target.height()) - 1.0),
+            )
+            clip = QPainterPath()
+            clip.addRoundedRect(frame, 4.0, 4.0)
+            painter.setClipPath(clip)
+            if self._fill_available:
+                painter.fillRect(frame, QColor("#111111"))
+                painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+            else:
+                painter.drawPixmap(frame, self._pixmap, QRectF(self._pixmap.rect()))
 
             if self._hovered and not self._fill_available:
-                badge = QRectF(rect.right() - 104.0, rect.bottom() - 30.0, 96.0, 22.0)
+                badge = QRectF(frame.right() - 88.0, frame.bottom() - 26.0, 82.0, 20.0)
                 painter.setPen(QPen(QColor(180, 180, 180, 150), 1.0))
                 painter.setBrush(QColor(16, 16, 16, 210))
-                painter.drawRoundedRect(badge, 4.0, 4.0)
+                painter.drawRoundedRect(badge, 3.0, 3.0)
                 f = QFont(self.font())
-                f.setPointSizeF(8.0)
+                f.setPointSizeF(7.8)
                 f.setWeight(QFont.Weight.DemiBold)
                 painter.setFont(f)
                 painter.setPen(QColor("#f0f0f0"))
-                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "View full size")
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "Full size")
 
-        painter.setClipping(False)
-        painter.setPen(QPen(QColor("#484848" if (self._hovered and not self._fill_available) else "#2b2b2b"), 1.0))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect, 4.0, 4.0)
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor("#484848" if (self._hovered and not self._fill_available) else "#2d2d2d"), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(frame, 4.0, 4.0)
+        else:
+            painter.setPen(QPen(QColor("#2b2b2b"), 1.0))
+            painter.setBrush(QColor("#141414"))
+            painter.drawRoundedRect(outer, 4.0, 4.0)
 
 
 class _ComparisonSliderWidget(QWidget):
     """Nexus-style interactive before/after split comparison slider (drag, click, Left/Right keys)."""
 
     ratioChanged = Signal(float)
+    heightChanged = Signal(int)
 
     def __init__(
         self,
@@ -829,11 +876,20 @@ class _ComparisonSliderWidget(QWidget):
     def _sync_height(self) -> None:
         if self._fill_available:
             return
-        w = max(340, self.width())
-        target = int(round(w * 9.0 / 16.0))
+        w = max(240, self.width())
+        pm = self._before_pm if not self._before_pm.isNull() else self._after_pm
+        ratio = (
+            float(pm.height()) / float(pm.width())
+            if (not pm.isNull() and pm.width() > 0)
+            else (9.0 / 16.0)
+        )
+        target = int(round(w * min(ratio, 0.72)))
         clamped = max(self._min_h, min(self._max_h, target))
-        if self.height() != clamped or self.minimumHeight() != clamped:
+        if self.height() != clamped or self.minimumHeight() != clamped or self.maximumHeight() != clamped:
             self.setFixedHeight(clamped)
+            self.updateGeometry()
+            self.heightChanged.emit(clamped)
+            self.heightChanged.emit(clamped)
 
     def _image_rect(self) -> QRectF:
         outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
@@ -1026,7 +1082,7 @@ class _ThumbnailButton(QWidget):
         self._pixmap = cache.get(img.path)
         self._active = False
         self._hovered = False
-        self.setFixedSize(96, 54)
+        self.setFixedSize(72, 42)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(img.caption or img.rel_path)
@@ -1258,7 +1314,9 @@ class MediaLightboxDialog(QDialog):
 
 
 class _MediaShowcaseWidget(QFrame):
-    """Nexus-style mod showcase: Cover preview, Interactive Comparison Slider, and More Images strip."""
+    """Compact integrated mod showcase: Cover preview, Interactive Comparison Slider, and thumbnail strip."""
+
+    collapsedChanged = Signal(bool)
 
     def __init__(self, cache: _PixmapCache, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1279,35 +1337,35 @@ class _MediaShowcaseWidget(QFrame):
         self._scroll_filters: list[_QuietScrollFilter] = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(9, 7, 9, 8)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(5)
 
-        # Compact Header Row: Cover / Compare tabs + Fullscreen + Collapse toggle
+        # Compact Header Row: Images / Compare tabs + Lightbox + Hide toggle
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(5)
+        top.setSpacing(4)
 
-        self.cover_tab_btn = QPushButton("Cover & Gallery", objectName="mediaTabBtn")
-        self.cover_tab_btn.setFixedHeight(24)
+        self.cover_tab_btn = QPushButton("Images", objectName="mediaTabBtn")
+        self.cover_tab_btn.setFixedHeight(22)
         self.cover_tab_btn.clicked.connect(lambda: self.set_mode("gallery"))
         top.addWidget(self.cover_tab_btn)
 
         self.compare_tab_btn = QPushButton("Compare", objectName="mediaTabBtn")
         self.compare_tab_btn.setProperty("compareAccent", True)
-        self.compare_tab_btn.setFixedHeight(24)
+        self.compare_tab_btn.setFixedHeight(22)
         self.compare_tab_btn.clicked.connect(lambda: self.set_mode("compare"))
         top.addWidget(self.compare_tab_btn)
 
         top.addStretch(1)
 
         self.lightbox_btn = QPushButton("Lightbox", objectName="compactBtn")
-        self.lightbox_btn.setFixedHeight(24)
+        self.lightbox_btn.setFixedHeight(22)
         self.lightbox_btn.setToolTip("Open current image or comparison in full-size viewer")
         self.lightbox_btn.clicked.connect(self.open_lightbox)
         top.addWidget(self.lightbox_btn)
 
         self.collapse_btn = QPushButton("Hide", objectName="compactBtn")
-        self.collapse_btn.setFixedHeight(24)
+        self.collapse_btn.setFixedHeight(22)
         self.collapse_btn.setToolTip("Collapse or expand the media gallery")
         self.collapse_btn.clicked.connect(self.toggle_collapsed)
         top.addWidget(self.collapse_btn)
@@ -1316,42 +1374,47 @@ class _MediaShowcaseWidget(QFrame):
         self.body_widget = QWidget(objectName="transparent")
         bl = QVBoxLayout(self.body_widget)
         bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(6)
+        bl.setSpacing(5)
 
         # Pair Switcher Row (shown only when mode == compare and > 1 comparison pair)
-        self.pair_bar = QScrollArea(objectName="thumbScroll")
-        self.pair_bar.setFrameShape(QFrame.Shape.NoFrame)
-        self.pair_bar.setWidgetResizable(True)
-        self.pair_bar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.pair_bar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.pair_bar = QWidget(objectName="transparent")
         self.pair_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.pair_bar.setMinimumWidth(0)
-        self.pair_bar.setFixedHeight(26)
-        self._pair_inner = QWidget(objectName="thumbStrip")
-        self.pair_layout = QHBoxLayout(self._pair_inner)
-        self.pair_layout.setContentsMargins(0, 0, 0, 2)
-        self.pair_layout.setSpacing(4)
-        self.pair_bar.setWidget(self._pair_inner)
+        self.pair_layout = QHBoxLayout(self.pair_bar)
+        self.pair_layout.setContentsMargins(0, 0, 0, 0)
+        self.pair_layout.setSpacing(0)
+        self.pair_combo = QComboBox()
+        self.pair_combo.setFixedHeight(26)
+        self.pair_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.pair_combo.setMinimumContentsLength(10)
+        self.pair_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.pair_combo.currentIndexChanged.connect(self._on_pair_combo_changed)
+        self.pair_layout.addWidget(self.pair_combo, 1)
         self.pair_bar.setVisible(False)
         bl.addWidget(self.pair_bar)
 
-        # Stage Stack: Gallery Preview or Interactive Before/After Comparison Slider
+        # Stage Stack: 16:9 Gallery Preview or Interactive Before/After Comparison Slider
         self.stage_stack = QStackedWidget()
         self.stage_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.stage_stack.setMinimumWidth(0)
-        self.hero_preview = _HeroPreviewWidget(cache, min_height=165, max_height=248)
+        self.hero_preview = _HeroPreviewWidget(cache, min_height=140, max_height=182)
         self.hero_preview.clicked.connect(self.open_lightbox)
-        self.comparison_slider = _ComparisonSliderWidget(cache, min_height=175, max_height=252)
+        self.hero_preview.heightChanged.connect(lambda _h: self._sync_stage_height())
+        self.comparison_slider = _ComparisonSliderWidget(cache, min_height=144, max_height=186)
+        self.comparison_slider.heightChanged.connect(lambda _h: self._sync_stage_height())
         self.stage_stack.addWidget(self.hero_preview)
         self.stage_stack.addWidget(self.comparison_slider)
+        self.stage_stack.setFixedHeight(176)
         bl.addWidget(self.stage_stack)
 
-        # Caption / interaction hint
+        # Caption / interaction hint (fixed height so it never expands into empty space)
         self.caption_lbl = _ElidedLabel("", objectName="mediaCaption")
         self.caption_lbl.setMinimumWidth(0)
+        self.caption_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.caption_lbl.setFixedHeight(18)
         bl.addWidget(self.caption_lbl)
 
-        # Horizontal Scrollable Thumbnail Strip ("More Images")
+        # Horizontal Scrollable Thumbnail Strip
         self.thumb_scroll = QScrollArea(objectName="thumbScroll")
         self.thumb_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.thumb_scroll.setWidgetResizable(True)
@@ -1359,18 +1422,20 @@ class _MediaShowcaseWidget(QFrame):
         self.thumb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.thumb_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.thumb_scroll.setMinimumWidth(0)
-        self.thumb_scroll.setFixedHeight(66)
+        self.thumb_scroll.setFixedHeight(50)
         self._scroll_filters.append(_QuietScrollFilter(self.thumb_scroll, self.thumb_scroll.horizontalScrollBar()))
 
         self.thumb_container = QWidget(objectName="thumbStrip")
         self.thumb_layout = QHBoxLayout(self.thumb_container)
-        self.thumb_layout.setContentsMargins(0, 2, 0, 4)
-        self.thumb_layout.setSpacing(6)
+        self.thumb_layout.setContentsMargins(0, 2, 0, 2)
+        self.thumb_layout.setSpacing(5)
         self.thumb_layout.addStretch(1)
         self.thumb_scroll.setWidget(self.thumb_container)
         bl.addWidget(self.thumb_scroll)
+        bl.addStretch(1)
 
         lay.addWidget(self.body_widget)
+        lay.addStretch(1)
 
     def _repolish(self, w: QWidget) -> None:
         w.style().unpolish(w)
@@ -1406,16 +1471,16 @@ class _MediaShowcaseWidget(QFrame):
             self._thumb_buttons.append(btn)
         self.thumb_scroll.setVisible(len(self._gallery_items) > 1)
 
-        # Rebuild comparison pair switcher buttons
+        # Rebuild comparison pair selector
         self._clear_pair_buttons()
-        for idx, pair in enumerate(self._comparisons):
-            pbtn = QPushButton(pair.title, objectName="mediaPairBtn")
-            pbtn.setFixedHeight(22)
-            pbtn.clicked.connect(lambda _chk=False, i=idx: self.select_comparison_index(i))
-            self.pair_layout.addWidget(pbtn)
-            self._pair_buttons.append(pbtn)
-        if self._pair_buttons:
-            self.pair_layout.addStretch(1)
+        self.pair_combo.blockSignals(True)
+        try:
+            for pair in self._comparisons:
+                self.pair_combo.addItem(pair.title)
+            if self._comparisons:
+                self.pair_combo.setCurrentIndex(0)
+        finally:
+            self.pair_combo.blockSignals(False)
 
         # Update tab labels & visibility
         img_cnt = len(self._gallery_items)
@@ -1438,19 +1503,22 @@ class _MediaShowcaseWidget(QFrame):
         self._thumb_buttons.clear()
 
     def _clear_pair_buttons(self) -> None:
-        while self.pair_layout.count():
-            item = self.pair_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
+        self.pair_combo.blockSignals(True)
+        try:
+            self.pair_combo.clear()
+        finally:
+            self.pair_combo.blockSignals(False)
         self._pair_buttons.clear()
+
+    def _on_pair_combo_changed(self, index: int) -> None:
+        if 0 <= index < len(self._comparisons):
+            self.select_comparison_index(index)
 
     def toggle_collapsed(self) -> None:
         self._collapsed = not self._collapsed
         self.body_widget.setVisible(not self._collapsed)
         self.collapse_btn.setText("Show" if self._collapsed else "Hide")
+        self.collapsedChanged.emit(self._collapsed)
 
     def set_mode(self, mode: str) -> None:
         if mode == "compare" and self._comparisons:
@@ -1479,6 +1547,14 @@ class _MediaShowcaseWidget(QFrame):
             self._mode = "compare"
             self._sync_stage()
 
+    def _sync_stage_height(self) -> None:
+        cur = self.stage_stack.currentWidget()
+        if cur is not None and cur.height() > 0:
+            h = cur.height()
+            if self.stage_stack.height() != h:
+                self.stage_stack.setFixedHeight(h)
+                self.stage_stack.updateGeometry()
+
     def _sync_stage(self) -> None:
         is_cmp = self._mode == "compare" and bool(self._comparisons)
         self.cover_tab_btn.setProperty("active", not is_cmp)
@@ -1487,10 +1563,14 @@ class _MediaShowcaseWidget(QFrame):
         self._repolish(self.compare_tab_btn)
 
         self.pair_bar.setVisible(is_cmp and len(self._comparisons) > 1)
-        for idx, pbtn in enumerate(self._pair_buttons):
-            pbtn.setProperty("active", idx == self._selected_cmp)
-            self._repolish(pbtn)
+        if is_cmp and 0 <= self._selected_cmp < self.pair_combo.count():
+            self.pair_combo.blockSignals(True)
+            try:
+                self.pair_combo.setCurrentIndex(self._selected_cmp)
+            finally:
+                self.pair_combo.blockSignals(False)
 
+        self.thumb_scroll.setVisible((not is_cmp) and len(self._gallery_items) > 1)
         for idx, btn in enumerate(self._thumb_buttons):
             btn.set_active((not is_cmp) and idx == self._selected_index)
 
@@ -1498,8 +1578,9 @@ class _MediaShowcaseWidget(QFrame):
             pair = self._comparisons[self._selected_cmp]
             self.stage_stack.setCurrentWidget(self.comparison_slider)
             self.comparison_slider.set_pair(pair, reset_ratio=True)
-            self.caption_lbl.setText(
-                f"{pair.title}  ·  Drag divider or press ← / → ({pair.before_label} vs {pair.after_label})"
+            self.caption_lbl.setText(f"{pair.title}  ·  Drag or ← / →")
+            self.caption_lbl.setToolTip(
+                f"{pair.title} — Drag divider or press Left / Right keys ({pair.before_label} vs {pair.after_label})"
             )
         elif self._gallery_items:
             img = self._gallery_items[self._selected_index]
@@ -1507,6 +1588,8 @@ class _MediaShowcaseWidget(QFrame):
             self.hero_preview.set_image(img.path)
             cap = img.caption or img.rel_path
             self.caption_lbl.setText(f"{cap}  ({self._selected_index + 1} / {len(self._gallery_items)})")
+            self.caption_lbl.setToolTip(cap)
+        self._sync_stage_height()
 
     def create_lightbox(self, *, start_banner: Path | None = None) -> MediaLightboxDialog | None:
         items = list(self._gallery_items)
@@ -1697,6 +1780,8 @@ class Window(QMainWindow):
         self._loader_media: ModMedia | None = load_loader_media(self.loader_dir)
         self._active_banner_path: Path | None = None
         self._active_media_key: tuple[str, int] | None = None
+        self._last_selected_mod_id: str | None = None
+        self._mp_filter: str = "all"
 
         self.setWindowTitle("Dirt Town Native Mod Loader")
         self.resize(1120, 780)
@@ -1765,6 +1850,19 @@ class Window(QMainWindow):
         pl.addWidget(self.delete_profile_btn)
         sl.addWidget(profile_bar)
 
+        # Compact Multiplayer Scope Filter Strip
+        mp_filter_bar = QWidget(objectName="mpFilterBar")
+        mfl = QHBoxLayout(mp_filter_bar)
+        mfl.setContentsMargins(2, 0, 2, 0)
+        mfl.setSpacing(4)
+        self.mp_filter_combo = _ChevronComboBox(objectName="mpFilterCombo")
+        self.mp_filter_combo.setToolTip("Filter the mod list by multiplayer compatibility (does not disable hidden mods)")
+        self.mp_filter_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.mp_filter_combo.setFixedHeight(24)
+        self.mp_filter_combo.currentIndexChanged.connect(self._on_mp_filter_index_changed)
+        mfl.addWidget(self.mp_filter_combo, 1)
+        sl.addWidget(mp_filter_bar)
+
         self.mod_list = QListWidget()
         self.mod_list.setAccessibleName("Imported mods")
         self.mod_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1774,69 +1872,144 @@ class Window(QMainWindow):
         self._scroll_filters.append(_QuietScrollFilter(self.mod_list, self.mod_list.verticalScrollBar()))
         sl.addWidget(self.mod_list, 1)
 
+        # Live Active-Selection Co-op Readiness Strip (quiet borderless line; hover for per-mod breakdown)
         sb_rule = QFrame(objectName="subRule")
         sl.addWidget(sb_rule)
 
+        self.mp_summary_frame = QFrame(objectName="mpSummaryStrip")
+        msl = QHBoxLayout(self.mp_summary_frame)
+        msl.setContentsMargins(4, 2, 4, 2)
+        msl.setSpacing(6)
+        self.mp_summary_lbl = QLabel("", objectName="mpSummaryText")
+        self.mp_summary_lbl.setWordWrap(True)
+        msl.addWidget(self.mp_summary_lbl, 1)
+        self.mp_summary_frame.setVisible(False)
+        sl.addWidget(self.mp_summary_frame)
+
         self.import_btn = QPushButton("Import Mod ZIP…")
-        self.import_btn.setMinimumHeight(32)
+        self.import_btn.setMinimumHeight(30)
         self.import_btn.setToolTip("Import one or more Dirt Town mod ZIPs (or drag & drop .zip files onto this window)")
         self.import_btn.clicked.connect(self.on_import)
         sl.addWidget(self.import_btn)
         splitter.addWidget(self.sidebar)
 
-        # Details Pane inside a borderless scroll area so stacked banners never crush form rows at min height
-        details_scroll = QScrollArea(objectName="detailsScroll")
-        details_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        details_scroll.setWidgetResizable(True)
-        details_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        details_scroll.setMinimumWidth(440)
-        self._scroll_filters.append(_QuietScrollFilter(details_scroll, details_scroll.verticalScrollBar()))
+        # Right Pane: Clean 2-Zone Vertical Split (Top = Mod Inspector, Bottom = Always-Visible Steam Setup & Log)
+        self.right_splitter = _ThinSplitter(Qt.Orientation.Vertical)
+        self.right_splitter.setMinimumWidth(440)
+
+        # Top Zone: Mod Details & Media (independently scrollable, balanced 2-column hero on wide screens)
+        self.details_scroll = QScrollArea(objectName="detailsScroll")
+        self.details_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.details_scroll.setWidgetResizable(True)
+        self.details_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_filters.append(_QuietScrollFilter(self.details_scroll, self.details_scroll.verticalScrollBar()))
 
         pane = QFrame(objectName="details")
-        fields = QVBoxLayout(pane)
-        fields.setContentsMargins(14, 10, 14, 10)
-        fields.setSpacing(7)
+        details_root = QVBoxLayout(pane)
+        details_root.setContentsMargins(16, 12, 16, 10)
+        details_root.setSpacing(8)
 
-        # Mod / Loader Banner Header (hidden automatically when a mod provides no banner)
+        # Responsive 2-Column Hero: Left = Banner + Title + MP + Summary, Right = Media Showcase.
+        # Keep vertical Preferred (not Minimum) on wrapped containers/labels so QScrollArea
+        # sizes from heightForWidth(viewport_width) instead of narrow-column sizeHint().
+        self.hero_container = QWidget(objectName="transparent")
+        self.hero_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.hero_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.hero_container)
+        self.hero_layout.setContentsMargins(0, 0, 0, 0)
+        self.hero_layout.setSpacing(14)
+
+        self.info_col = QWidget(objectName="transparent")
+        self.info_col.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        info_lay = QVBoxLayout(self.info_col)
+        info_lay.setContentsMargins(0, 0, 0, 0)
+        info_lay.setSpacing(6)
+
+        # Compact Aspect-True Banner Header (hidden automatically when a mod provides no banner)
         self.banner_widget = _BannerHeaderWidget(self._pixmap_cache)
         self.banner_widget.setVisible(False)
         self.banner_widget.clicked.connect(self._on_banner_clicked)
-        fields.addWidget(self.banner_widget)
+        info_lay.addWidget(self.banner_widget)
 
-        # Selected Mod Header + Category Pill + State Pill + Edit Config Button
+        # Mod Title + Edit Config (only shown when editable configs exist)
         mod_top = QHBoxLayout()
         mod_top.setContentsMargins(0, 0, 0, 0)
         mod_top.setSpacing(6)
         self.mod_title_lbl = _ElidedLabel("Dirt Town Native Mod Loader", objectName="modTitle")
-        self.mod_title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.mod_title_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.mod_title_lbl.setFixedHeight(22)
         mod_top.addWidget(self.mod_title_lbl, 1)
 
-        self.mod_kind_pill_lbl = QLabel("", objectName="kindPill")
-        self.mod_kind_pill_lbl.setVisible(False)
-        mod_top.addWidget(self.mod_kind_pill_lbl)
-
-        self.mod_pill_lbl = QLabel("", objectName="modPill")
-        self.mod_pill_lbl.setVisible(False)
-        mod_top.addWidget(self.mod_pill_lbl)
-
         self.edit_config_btn = QPushButton("Edit Config…", objectName="compactBtn")
-        self.edit_config_btn.setFixedHeight(24)
+        self.edit_config_btn.setFixedHeight(22)
         self.edit_config_btn.setVisible(False)
         self.edit_config_btn.setEnabled(False)
         self.edit_config_btn.clicked.connect(self.on_edit_config)
         mod_top.addWidget(self.edit_config_btn)
-        fields.addLayout(mod_top)
+        info_lay.addLayout(mod_top)
+
+        # Quiet inline metadata row: Kind · Version · State (zero heavy pills)
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        self.mod_kind_pill_lbl = QLabel("", objectName="kindPill")
+        self.mod_kind_pill_lbl.setVisible(False)
+        meta_row.addWidget(self.mod_kind_pill_lbl)
+        self._meta_dot_lbl = QLabel("·", objectName="muted")
+        self._meta_dot_lbl.setVisible(False)
+        meta_row.addWidget(self._meta_dot_lbl)
+        self.mod_pill_lbl = QLabel("", objectName="modPill")
+        self.mod_pill_lbl.setVisible(False)
+        meta_row.addWidget(self.mod_pill_lbl)
+        meta_row.addStretch(1)
+        info_lay.addLayout(meta_row)
+
+        # Clean borderless Multiplayer Compatibility line (compact badge + crisp plain-English note)
+        self.mp_strip = QFrame(objectName="mpStrip")
+        self.mp_strip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        mpl = QHBoxLayout(self.mp_strip)
+        mpl.setContentsMargins(0, 2, 0, 2)
+        mpl.setSpacing(7)
+        self.mp_pill_lbl = QLabel("", objectName="mpPill")
+        self.mp_pill_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        mpl.addWidget(self.mp_pill_lbl, 0, Qt.AlignmentFlag.AlignTop)
+        self.mp_note_lbl = QLabel("", objectName="mpNote")
+        self.mp_note_lbl.setWordWrap(True)
+        self.mp_note_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        mpl.addWidget(self.mp_note_lbl, 1)
+        self.mp_strip.setVisible(False)
+        info_lay.addWidget(self.mp_strip)
 
         self.summary = QLabel("Import or drop one or more Dirt Town mod ZIPs, check the ones you want, and click Apply to Steam.")
         self.summary.setObjectName("summaryText")
         self.summary.setWordWrap(True)
         self.summary.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        fields.addWidget(self.summary)
+        info_lay.addWidget(self.summary)
 
-        # Nexus-Style Media Showcase: Cover, Interactive Before/After Comparison Slider & More Images Strip
+        self.mod_meta_lbl = QLabel("", objectName="modMeta")
+        self.mod_meta_lbl.setWordWrap(True)
+        self.mod_meta_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.mod_meta_lbl.setVisible(False)
+        info_lay.addWidget(self.mod_meta_lbl)
+
+        self.mod_conflict_lbl = QLabel("", objectName="modConflictText")
+        self.mod_conflict_lbl.setWordWrap(True)
+        self.mod_conflict_lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.mod_conflict_lbl.setVisible(False)
+        info_lay.addWidget(self.mod_conflict_lbl)
+
+        self.hero_layout.addWidget(self.info_col, 56, Qt.AlignmentFlag.AlignTop)
+
+        self.hero_vrule = QFrame(objectName="vRule")
+        self.hero_vrule.setVisible(False)
+        self.hero_layout.addWidget(self.hero_vrule)
+
+        # Integrated Media Showcase (Right column on wide windows; stacks cleanly below on narrow viewports)
         self.media_showcase = _MediaShowcaseWidget(self._pixmap_cache)
         self.media_showcase.setVisible(False)
-        fields.addWidget(self.media_showcase)
+        self.media_showcase.collapsedChanged.connect(lambda _c: self._sync_hero_layout())
+        self.hero_layout.addWidget(self.media_showcase, 44, Qt.AlignmentFlag.AlignTop)
+
+        details_root.addWidget(self.hero_container)
 
         # Contextual Overlay Load Order & Conflict Strip (auto-hidden when unused)
         self.overlay_box = QFrame(objectName="overlayBox")
@@ -1851,12 +2024,12 @@ class Window(QMainWindow):
         self.overlay_order_lbl = QLabel("", objectName="overlayMeta")
         ool.addWidget(self.overlay_order_lbl, 1)
         self.overlay_up_btn = QPushButton("▲ Up", objectName="compactBtn")
-        self.overlay_up_btn.setFixedHeight(24)
+        self.overlay_up_btn.setFixedHeight(22)
         self.overlay_up_btn.setToolTip("Move overlay earlier in load order (lower priority)")
         self.overlay_up_btn.clicked.connect(lambda: self.move_selected_overlay(-1))
         ool.addWidget(self.overlay_up_btn)
         self.overlay_down_btn = QPushButton("▼ Down", objectName="compactBtn")
-        self.overlay_down_btn.setFixedHeight(24)
+        self.overlay_down_btn.setFixedHeight(22)
         self.overlay_down_btn.setToolTip("Move overlay later in load order (higher priority — wins overrides)")
         self.overlay_down_btn.clicked.connect(lambda: self.move_selected_overlay(1))
         ool.addWidget(self.overlay_down_btn)
@@ -1869,10 +2042,33 @@ class Window(QMainWindow):
         ov_layout.addWidget(self.overlay_conflicts_box)
 
         self.overlay_box.setVisible(False)
-        fields.addWidget(self.overlay_box)
+        details_root.addWidget(self.overlay_box)
+        details_root.addStretch(1)
 
-        top_rule = QFrame(objectName="subRule")
-        fields.addWidget(top_rule)
+        self.details_scroll.setWidget(pane)
+        self.right_splitter.addWidget(self.details_scroll)
+
+        # Bottom Zone: Always-Visible Steam Installation, Provider DLLs & Deployment Log
+        install_scroll = QScrollArea(objectName="installScroll")
+        install_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        install_scroll.setWidgetResizable(True)
+        install_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_filters.append(_QuietScrollFilter(install_scroll, install_scroll.verticalScrollBar()))
+
+        install_pane = QFrame(objectName="installPane")
+        fields = QVBoxLayout(install_pane)
+        fields.setContentsMargins(16, 10, 16, 10)
+        fields.setSpacing(6)
+
+        install_hdr = QHBoxLayout()
+        install_hdr.setContentsMargins(0, 0, 0, 0)
+        install_hdr.addWidget(QLabel("STEAM INSTALLATION", objectName="section"))
+        install_hdr.addStretch(1)
+        self.advanced_toggle_btn = QPushButton("▸ Advanced", objectName="disclosureBtn")
+        self.advanced_toggle_btn.setToolTip("Show or hide optional Chainload DLL and Linux Proton launch options")
+        self.advanced_toggle_btn.clicked.connect(self._toggle_advanced_section)
+        install_hdr.addWidget(self.advanced_toggle_btn)
+        fields.addLayout(install_hdr)
 
         # Contextual Install Health & Migration Banner (auto-hidden when clean)
         self.health_banner = QFrame(objectName="healthBanner")
@@ -1882,7 +2078,7 @@ class Window(QMainWindow):
         self.health_banner.setVisible(False)
         fields.addWidget(self.health_banner)
 
-        # Aligned Steam Configuration Form
+        # Aligned Steam Configuration Form (essential rows always visible)
         self.form = QFormLayout()
         self.form.setContentsMargins(0, 0, 0, 0)
         self.form.setHorizontalSpacing(10)
@@ -1895,14 +2091,15 @@ class Window(QMainWindow):
         self.game_edit = QLineEdit(default_game)
         self.game_edit.setPlaceholderText("Steamapps/common/Dirt Town")
         self.game_edit.setToolTip(default_game)
+        self.game_edit.setCursorPosition(0)
         game_row = QWidget(objectName="transparent")
-        game_row.setFixedHeight(28)
+        game_row.setFixedHeight(26)
         gl = QHBoxLayout(game_row)
         gl.setContentsMargins(0, 0, 0, 0)
         gl.setSpacing(6)
         gl.addWidget(self.game_edit, 1)
         browse_game = QPushButton("Browse")
-        browse_game.setFixedHeight(28)
+        browse_game.setFixedHeight(26)
         browse_game.clicked.connect(self.browse_game)
         gl.addWidget(browse_game)
         self.form.addRow(self._make_form_label("Steam game"), game_row)
@@ -1911,50 +2108,20 @@ class Window(QMainWindow):
         self.profile_edit = QLineEdit(str(self.prefs.value("profile_dir", "")))
         self.profile_edit.setPlaceholderText("Auto-detected Dirt Town profile folder (<AppData>/Dirt Town/<id>)")
         self.profile_row = QWidget(objectName="transparent")
-        self.profile_row.setFixedHeight(28)
+        self.profile_row.setFixedHeight(26)
         prl = QHBoxLayout(self.profile_row)
         prl.setContentsMargins(0, 0, 0, 0)
         prl.setSpacing(6)
         prl.addWidget(self.profile_edit, 1)
         self.browse_profile_btn = QPushButton("Browse")
-        self.browse_profile_btn.setFixedHeight(28)
+        self.browse_profile_btn.setFixedHeight(26)
         self.browse_profile_btn.clicked.connect(self.browse_profile)
         prl.addWidget(self.browse_profile_btn)
         self.profile_label = self._make_form_label("Profile folder")
         self.form.addRow(self.profile_label, self.profile_row)
         self._set_profile_row_visible(False)
 
-        if sys.platform.startswith("linux"):
-            proton_hint = QLineEdit('WINEDLLOVERRIDES="version=n,b" %command%')
-            proton_hint.setReadOnly(True)
-            proton_hint.setFixedHeight(28)
-            proton_hint.setFont(_fixed_font(self.font(), 8.6))
-            proton_hint.setCursorPosition(0)
-            proton_hint.setToolTip(
-                "Configured automatically in Dirt Town's Proton prefix on Apply/Launch. "
-                "Only needed in Steam -> Dirt Town -> Properties -> Launch Options as a manual fallback."
-            )
-            self.form.addRow(self._make_form_label("Proton option"), proton_hint)
-
-        self.chainload_edit = QLineEdit(str(self.prefs.value("chainload", "")))
-        self.chainload_edit.setPlaceholderText("Optional sibling DLLs beside dirttown.exe (e.g. dt_chainload_version.dll)")
-        self.chainload_edit.setToolTip(
-            "Optional comma-separated Win64 DLL filenames in the game folder to load via [chainload]. "
-            "An existing third-party version.dll is automatically preserved as dt_chainload_version.dll."
-        )
-        chain_row = QWidget(objectName="transparent")
-        chain_row.setFixedHeight(28)
-        cl = QHBoxLayout(chain_row)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(6)
-        cl.addWidget(self.chainload_edit, 1)
-        add_chain = QPushButton("Add DLL")
-        add_chain.setFixedHeight(28)
-        add_chain.clicked.connect(self.browse_chainload)
-        cl.addWidget(add_chain)
-        self.form.addRow(self._make_form_label("Chainload"), chain_row)
-
-        # Keep status_row directly inside `pane` so game_badge & provider_box share parent coordinates
+        # Status Row (always visible right under Steam game)
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(10)
@@ -1976,39 +2143,90 @@ class Window(QMainWindow):
         self.provider_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         fields.addWidget(self.provider_box)
 
+        # Collapsible Advanced Options (Chainload & Linux Proton fallback — auto-expands if populated)
+        self.advanced_box = QWidget(objectName="transparent")
+        adv_form = QFormLayout(self.advanced_box)
+        adv_form.setContentsMargins(0, 2, 0, 0)
+        adv_form.setHorizontalSpacing(10)
+        adv_form.setVerticalSpacing(5)
+        adv_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        if sys.platform.startswith("linux"):
+            proton_hint = QLineEdit('WINEDLLOVERRIDES="version=n,b" %command%')
+            proton_hint.setReadOnly(True)
+            proton_hint.setFixedHeight(26)
+            proton_hint.setFont(_fixed_font(self.font(), 8.6))
+            proton_hint.setCursorPosition(0)
+            proton_hint.setToolTip(
+                "Configured automatically in Dirt Town's Proton prefix on Apply/Launch. "
+                "Only needed in Steam -> Dirt Town -> Properties -> Launch Options as a manual fallback."
+            )
+            adv_form.addRow(self._make_form_label("Proton option"), proton_hint)
+
+        saved_chainload = str(self.prefs.value("chainload", ""))
+        self.chainload_edit = QLineEdit(saved_chainload)
+        self.chainload_edit.setPlaceholderText("Optional sibling DLLs beside dirttown.exe (e.g. dt_chainload_version.dll)")
+        self.chainload_edit.setToolTip(
+            "Optional comma-separated Win64 DLL filenames in the game folder to load via [chainload]. "
+            "An existing third-party version.dll is automatically preserved as dt_chainload_version.dll."
+        )
+        chain_row = QWidget(objectName="transparent")
+        chain_row.setFixedHeight(26)
+        cl = QHBoxLayout(chain_row)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(6)
+        cl.addWidget(self.chainload_edit, 1)
+        add_chain = QPushButton("Add DLL")
+        add_chain.setFixedHeight(26)
+        add_chain.clicked.connect(self.browse_chainload)
+        cl.addWidget(add_chain)
+        adv_form.addRow(self._make_form_label("Chainload"), chain_row)
+        fields.addWidget(self.advanced_box)
+        self._advanced_expanded = bool(saved_chainload.strip())
+        self._apply_advanced_visibility()
+
+        log_rule = QFrame(objectName="subRule")
+        fields.addWidget(log_rule)
+
         log_hdr = QLabel("DEPLOYMENT LOG", objectName="section")
         fields.addWidget(log_hdr)
 
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        self.log.setFont(_fixed_font(self.font(), 8.6))
-        self.log.setMinimumHeight(76)
+        self.log.setFont(_fixed_font(self.font(), 8.5))
+        self.log.setMinimumHeight(64)
         self.log.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.log.setMaximumBlockCount(250)
         self.log.setPlaceholderText("Deployment log appears here. Stock dirttown.exe is never modified on disk.")
         self._scroll_filters.append(_QuietScrollFilter(self.log, self.log.verticalScrollBar()))
         fields.addWidget(self.log, 1)
 
-        details_scroll.setWidget(pane)
-        splitter.addWidget(details_scroll)
-        splitter.setSizes([345, 710])
+        install_scroll.setWidget(install_pane)
+        self.right_splitter.addWidget(install_scroll)
+        self.right_splitter.setStretchFactor(0, 62)
+        self.right_splitter.setStretchFactor(1, 38)
+        self.right_splitter.setSizes([415, 240])
+
+        splitter.addWidget(self.right_splitter)
+        splitter.setSizes([335, 785])
+        splitter.splitterMoved.connect(lambda *_: self._sync_hero_layout())
         frame.addWidget(splitter, 1)
 
-        # Uniform-Height Footer Action Bar
+        # Quiet Footer Action Bar: borderless secondary utilities on left, crisp Apply/Launch on right
         footer = QFrame(objectName="footer")
         actions = QHBoxLayout(footer)
         actions.setContentsMargins(10, 7, 10, 7)
         actions.setSpacing(4)
 
-        self.open_game_btn = QPushButton("Open folder")
+        self.open_game_btn = QPushButton("Open folder", objectName="quietFooterBtn")
         self.open_game_btn.setFixedHeight(30)
         self.open_game_btn.clicked.connect(self.on_open_game)
 
-        self.open_log_btn = QPushButton("Open runtime log")
+        self.open_log_btn = QPushButton("Open runtime log", objectName="quietFooterBtn")
         self.open_log_btn.setFixedHeight(30)
         self.open_log_btn.clicked.connect(self.on_open_log)
 
-        self.diag_btn = QPushButton("Export diagnostics…")
+        self.diag_btn = QPushButton("Export diagnostics…", objectName="quietFooterBtn")
         self.diag_btn.setFixedHeight(30)
         self.diag_btn.setToolTip(
             "Save a 100% offline, privacy-scrubbed diagnostic ZIP (logs, hardware/driver info, mod status). "
@@ -2050,6 +2268,56 @@ class Window(QMainWindow):
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
         self.refresh_state()
+
+    def _apply_advanced_visibility(self) -> None:
+        self.advanced_box.setVisible(self._advanced_expanded)
+        self.advanced_toggle_btn.setText("▾ Advanced" if self._advanced_expanded else "▸ Advanced")
+        if hasattr(self, "profile_row"):
+            needs_profile = any(m.kind in ("official", "map") for m in self.mods)
+            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
+
+    def _toggle_advanced_section(self) -> None:
+        self._advanced_expanded = not self._advanced_expanded
+        self._apply_advanced_visibility()
+
+    def _sync_hero_layout(self) -> None:
+        """Keep Banner/Info and Media Showcase side-by-side on wide windows and cleanly stacked when narrow or collapsed."""
+        has_media = self.media_showcase.isVisible()
+        media_expanded = has_media and not self.media_showcase._collapsed
+        avail_w = self.details_scroll.viewport().width() if self.details_scroll.viewport() is not None else 0
+        side_by_side = media_expanded and avail_w >= 620
+        target_dir = QBoxLayout.Direction.LeftToRight if side_by_side else QBoxLayout.Direction.TopToBottom
+        if self.hero_layout.direction() != target_dir:
+            self.hero_layout.setDirection(target_dir)
+        self.hero_vrule.setVisible(side_by_side)
+        if side_by_side:
+            self.hero_layout.setStretch(0, 56)
+            self.hero_layout.setStretch(2, 44)
+            self.media_showcase.setMinimumWidth(280)
+            self.media_showcase.setMaximumWidth(350)
+        else:
+            self.hero_layout.setStretch(0, 0)
+            self.hero_layout.setStretch(2, 0)
+            self.media_showcase.setMinimumWidth(0)
+            self.media_showcase.setMaximumWidth(16777215)
+        self.banner_widget._sync_height()
+        self.media_showcase._sync_stage_height()
+        self.info_col.updateGeometry()
+        self.hero_container.updateGeometry()
+        w = self.details_scroll.widget()
+        if w is not None:
+            if w.layout() is not None:
+                w.layout().activate()
+            w.updateGeometry()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        QTimer.singleShot(0, self._sync_hero_layout)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_hero_layout()
+        QTimer.singleShot(0, self._sync_hero_layout)
 
     def _make_form_label(self, text: str) -> QLabel:
         lbl = _ElidedLabel(text, objectName="formLabel")
@@ -2170,14 +2438,16 @@ class Window(QMainWindow):
         profile_dir = self._active_profile_dir()
         configs = discover_mod_config_files(mod, game_dir, profile_dir)
         self._selected_mod_configs = configs
-        self.edit_config_btn.setVisible(True)
-        self.edit_config_btn.setEnabled(bool(configs))
-        if configs:
+        # Hide when no editable configs exist so non-configurable mods stay visually uncluttered.
+        has_cfg = bool(configs)
+        self.edit_config_btn.setVisible(has_cfg)
+        self.edit_config_btn.setEnabled(has_cfg)
+        if has_cfg:
             preview = ", ".join(p.name for p in configs[:4])
             extra = f" (+{len(configs) - 4} more)" if len(configs) > 4 else ""
             self.edit_config_btn.setToolTip(f"Edit mod configuration file(s): {preview}{extra}")
         else:
-            self.edit_config_btn.setToolTip("No editable .toml / .ini config files found for this mod yet")
+            self.edit_config_btn.setToolTip("")
 
     def _clear_layout(self, layout) -> None:
         while layout.count():
@@ -2383,14 +2653,77 @@ class Window(QMainWindow):
             self._set_status_msg(f"Failed to import {dll_name}: {err}", "error")
             return None
 
+    def _refresh_mp_filter_choices(self) -> None:
+        choices = build_mp_filter_choices(self.mods)
+        prev = self._mp_filter
+        self.mp_filter_combo.blockSignals(True)
+        self.mp_filter_combo.clear()
+        sel_idx = 0
+        for idx, (key, label) in enumerate(choices):
+            self.mp_filter_combo.addItem(label, key)
+            if key == prev:
+                sel_idx = idx
+        self._mp_filter = str(self.mp_filter_combo.itemData(sel_idx) or "all")
+        self.mp_filter_combo.setCurrentIndex(sel_idx)
+        self.mp_filter_combo.blockSignals(False)
+
+    def _on_mp_filter_index_changed(self, idx: int) -> None:
+        if idx < 0:
+            return
+        self._mp_filter = str(self.mp_filter_combo.itemData(idx) or "all")
+        self._apply_mp_filter()
+
+    def set_mp_filter(self, filter_key: str) -> bool:
+        """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'in_between')."""
+        for idx in range(self.mp_filter_combo.count()):
+            if str(self.mp_filter_combo.itemData(idx) or "") == filter_key:
+                self.mp_filter_combo.setCurrentIndex(idx)
+                return True
+        return False
+
+    def _apply_mp_filter(self) -> None:
+        first_visible: int | None = None
+        for i, mod in enumerate(self.mods):
+            item = self.mod_list.item(i)
+            if not item:
+                continue
+            visible = mod_matches_mp_filter(mod, self._mp_filter)
+            item.setHidden(not visible)
+            if visible and first_visible is None:
+                first_visible = i
+        cur_row = self.mod_list.currentRow()
+        cur_item = self.mod_list.item(cur_row) if 0 <= cur_row < len(self.mods) else None
+        if cur_item is not None and cur_item.isHidden() and first_visible is not None:
+            self.mod_list.setCurrentRow(first_visible)
+        self._update_mod_counts_and_header()
+
     def _update_mod_counts_and_header(self) -> None:
         total = len(self.mods)
-        enabled_cnt = len(self.enabled_mods())
-        self.mod_count_lbl.setText(f"{enabled_cnt} / {total} enabled")
+        enabled = self.enabled_mods()
+        enabled_cnt = len(enabled)
+        visible_cnt = sum(
+            1 for i in range(total)
+            if (it := self.mod_list.item(i)) is not None and not it.isHidden()
+        )
+        if self._mp_filter != "all" and total > 0:
+            self.mod_count_lbl.setText(f"{visible_cnt} shown · {enabled_cnt}/{total}")
+        else:
+            self.mod_count_lbl.setText(f"{enabled_cnt} / {total} enabled")
         is_empty = enabled_cnt == 0
         if self.mod_count_lbl.property("empty") != is_empty:
             self.mod_count_lbl.setProperty("empty", is_empty)
             self._repolish(self.mod_count_lbl)
+
+        if total > 0:
+            mp_sum = summarize_selection_multiplayer(enabled)
+            _s_bg, _s_border, s_fg = MP_SUMMARY_COLORS.get(mp_sum["level"], MP_SUMMARY_COLORS["vanilla"])
+            self.mp_summary_lbl.setStyleSheet(f"color: {s_fg}; font-size: 11px; font-weight: 500;")
+            self.mp_summary_lbl.setText(f"● {mp_sum['headline']}")
+            self.mp_summary_frame.setToolTip(mp_sum["tooltip"])
+            self.mp_summary_lbl.setToolTip(mp_sum["tooltip"])
+            self.mp_summary_frame.setVisible(True)
+        else:
+            self.mp_summary_frame.setVisible(False)
 
         row = self.mod_list.currentRow()
         if 0 <= row < total:
@@ -2400,23 +2733,44 @@ class Window(QMainWindow):
             incompatible = bool(item and item.data(ROLE_INCOMPATIBLE)) and not checked
             self.mod_title_lbl.setText(mod.name)
             kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
-            bg_hex, border_hex, fg_hex = KIND_BADGE_COLORS.get(mod.kind, KIND_BADGE_COLORS["plugin"])
+            _bg_hex, _border_hex, fg_hex = KIND_BADGE_COLORS.get(mod.kind, KIND_BADGE_COLORS["plugin"])
             self.mod_kind_pill_lbl.setText(kind_lbl)
             self.mod_kind_pill_lbl.setStyleSheet(
-                f"background: {bg_hex}; border: 1px solid {border_hex}; color: {fg_hex}; "
-                "font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 3px;"
+                f"background: transparent; border: none; color: {fg_hex}; "
+                "font-size: 11px; font-weight: 600; padding: 0px;"
             )
             self.mod_kind_pill_lbl.setVisible(True)
+            self._meta_dot_lbl.setVisible(True)
             state_txt = "Enabled" if checked else ("Conflict" if incompatible else "Disabled")
             self.mod_pill_lbl.setText(f"v{mod.version} · {state_txt}")
             self.mod_pill_lbl.setVisible(True)
+            if incompatible:
+                self.mod_pill_lbl.setStyleSheet("color: #d49791; font-size: 11.5px; font-weight: 500;")
+            elif checked:
+                self.mod_pill_lbl.setStyleSheet("color: #8fc29d; font-size: 11.5px; font-weight: 500;")
+            else:
+                self.mod_pill_lbl.setStyleSheet("color: #8c8c8c; font-size: 11.5px; font-weight: 500;")
             if self.mod_pill_lbl.property("enabled") != checked:
                 self.mod_pill_lbl.setProperty("enabled", checked)
                 self._repolish(self.mod_pill_lbl)
+
+            mp = mod.multiplayer
+            mp_bg, mp_border, mp_fg = MP_BADGE_COLORS.get(mp.scope, MP_BADGE_COLORS["unknown"])
+            self.mp_pill_lbl.setText(mp.short_label)
+            self.mp_pill_lbl.setStyleSheet(
+                f"background: {mp_bg}; border: 1px solid {mp_border}; color: {mp_fg}; "
+                "font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 3px;"
+            )
+            src_hint = "Declared in mod manifest" if mp.declared else "Inferred from package type"
+            self.mp_pill_lbl.setToolTip(f"Multiplayer: {mp.label}\n({src_hint})")
+            self.mp_note_lbl.setText(mp.effective_note)
+            self.mp_strip.setVisible(True)
         else:
             self.mod_title_lbl.setText("No mods imported")
             self.mod_kind_pill_lbl.setVisible(False)
+            self._meta_dot_lbl.setVisible(False)
             self.mod_pill_lbl.setVisible(False)
+            self.mp_strip.setVisible(False)
 
     def _sync_conflict_states(self) -> None:
         enabled_ids = {m.id for m in self.enabled_mods()}
@@ -2429,16 +2783,20 @@ class Window(QMainWindow):
             is_incompat = bool(conflicts) and (mod.id not in enabled_ids)
             conflict_names = ", ".join(c.name for c in conflicts)
             kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
+            mp = mod.multiplayer
             item.setData(ROLE_INCOMPATIBLE, is_incompat)
             item.setData(ROLE_CONFLICT_NAMES, conflict_names)
             item.setData(ROLE_MOD_KIND, mod.kind)
+            item.setData(ROLE_MP_SCOPE, mp.scope)
+            mp_tip = f"Multiplayer: {mp.label}\n{mp.effective_note}"
             if is_incompat:
                 item.setToolTip(
                     f"{mod.name} (v{mod.version}) · {kind_lbl}\n"
+                    f"{mp_tip}\n"
                     f"Conflicts with active: {conflict_names} (check to switch)"
                 )
             else:
-                item.setToolTip(f"{mod.name} (v{mod.version}) · {kind_lbl}")
+                item.setToolTip(f"{mod.name} (v{mod.version}) · {kind_lbl}\n{mp_tip}")
         self.mod_list.blockSignals(False)
         self.mod_list.viewport().update()
 
@@ -2492,6 +2850,9 @@ class Window(QMainWindow):
         chain_text = ", ".join(rec.get("chainload_dlls", ()))
         self.chainload_edit.setText(chain_text)
         self.prefs.setValue("chainload", chain_text)
+        if chain_text.strip():
+            self._advanced_expanded = True
+            self._apply_advanced_visibility()
 
         known_ids = {m.id for m in self.mods}
         requested = list(rec.get("enabled_ids", ()))
@@ -2600,7 +2961,12 @@ class Window(QMainWindow):
             item = QListWidgetItem(mod.name)
             kind_lbl = MOD_KIND_LABELS.get(mod.kind, mod.kind)
             item.setData(ROLE_MOD_KIND, mod.kind)
-            item.setToolTip(f"{mod.name} (v{mod.version}) · {kind_lbl}")
+            item.setData(ROLE_MP_SCOPE, mod.multiplayer.scope)
+            item.setToolTip(
+                f"{mod.name} (v{mod.version}) · {kind_lbl}\n"
+                f"Multiplayer: {mod.multiplayer.label}\n"
+                f"{mod.multiplayer.effective_note}"
+            )
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             checked = mod.id in valid_enabled
             if mod.id in saved or checked != (mod.id in raw_enabled):
@@ -2609,6 +2975,7 @@ class Window(QMainWindow):
             self.mod_list.addItem(item)
         self.mod_list.blockSignals(False)
         self._sync_conflict_states()
+        self._refresh_mp_filter_choices()
         if self.mods:
             idx = 0
             if select_id:
@@ -2619,7 +2986,7 @@ class Window(QMainWindow):
             self.mod_list.setCurrentRow(idx)
         else:
             self.on_select_mod(-1)
-        self._update_mod_counts_and_header()
+        self._apply_mp_filter()
         self._refresh_overlay_panel()
         self._refresh_config_button()
         self.rebuild_providers()
@@ -2653,19 +3020,40 @@ class Window(QMainWindow):
 
         has_showcase = self.media_showcase.set_media(title, media)
         self.media_showcase.setVisible(has_showcase)
+        self._sync_hero_layout()
 
     def on_select_mod(self, row: int) -> None:
         if 0 <= row < len(self.mods):
             enabled_ids = {m.id for m in self.enabled_mods()}
-            self.summary.setText(format_mod_summary(self.mods[row], mods=self.mods, enabled_ids=enabled_ids))
+            full = format_mod_summary(self.mods[row], mods=self.mods, enabled_ids=enabled_ids)
+            lines = [ln for ln in full.splitlines() if ln.strip()]
+            body = lines[0] if lines else ""
+            meta = ""
+            conflict = ""
+            for ln in lines[1:]:
+                if ln.startswith("Conflicts with:"):
+                    conflict = ln
+                else:
+                    meta = f"{meta}\n{ln}" if meta else ln
+            self.summary.setText(body)
+            self.mod_meta_lbl.setText(meta)
+            self.mod_meta_lbl.setVisible(bool(meta))
+            self.mod_conflict_lbl.setText(conflict)
+            self.mod_conflict_lbl.setVisible(bool(conflict))
         else:
             self.summary.setText(
                 "No mods imported yet. Click 'Import Mod ZIP…' or drag & drop Dirt Town mod ZIPs onto this window."
             )
+            self.mod_meta_lbl.setVisible(False)
+            self.mod_conflict_lbl.setVisible(False)
         self._update_mod_counts_and_header()
         self._refresh_media_panel()
         self._refresh_overlay_panel()
         self._refresh_config_button()
+        selected_id = self.mods[row].id if 0 <= row < len(self.mods) else None
+        if selected_id != self._last_selected_mod_id:
+            self._last_selected_mod_id = selected_id
+            self.details_scroll.verticalScrollBar().setValue(0)
 
     def on_checks_changed(self, changed_item: QListWidgetItem) -> None:
         changed_row = self.mod_list.row(changed_item)
@@ -2788,6 +3176,12 @@ class Window(QMainWindow):
         if raw_game and dll_path.parent != Path(raw_game).expanduser().resolve():
             self._set_status_msg("Place chainload DLLs directly beside dirttown.exe first.", "warning")
             return
+        if is_our_runtime_host_dll(dll_path):
+            self._set_status_msg(
+                f"Skipping {dll_path.name}: it is Dirt Town Native Mod Loader's own runtime host.",
+                "warning",
+            )
+            return
         try:
             existing = parse_chainload_csv(self.chainload_edit.text())
         except ValueError:
@@ -2842,11 +3236,15 @@ class Window(QMainWindow):
                 self.profile_edit.blockSignals(True)
                 self.profile_edit.setText(str(st.profile_dir))
                 self.profile_edit.setToolTip(str(st.profile_dir))
+                self.profile_edit.setCursorPosition(0)
                 self.profile_edit.blockSignals(False)
-            self._set_profile_row_visible(st.profile_dir is not None or needs_profile or bool(self.profile_edit.text().strip()))
+            # Only show Profile folder row when official/map mods need it or user expanded Advanced.
+            self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
             if st.chainload_dlls and not self.chainload_edit.text().strip():
                 self.chainload_edit.setText(", ".join(st.chainload_dlls))
+                self._advanced_expanded = True
+                self._apply_advanced_visibility()
             self._rebuild_health_banner(st)
             self.uninstall_btn.setEnabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
             self.open_log_btn.setEnabled(st.has_log)
@@ -2962,10 +3360,12 @@ class Window(QMainWindow):
                 self.append_log(f"Applied [{names}] in survival mode to {game} (without version.dll host).")
             if state.get("skipped_mods"):
                 self.append_log(f"Skipped pinned native mod(s) on this build: {', '.join(state['skipped_mods'])}")
-            if state.get("chainload_dlls"):
-                chain_str = ", ".join(state["chainload_dlls"])
+            chain_list = state.get("chainload_dlls") or []
+            chain_str = ", ".join(chain_list)
+            if chain_str != self.chainload_edit.text().strip():
                 self.chainload_edit.setText(chain_str)
-                self.prefs.setValue("chainload", chain_str)
+            self.prefs.setValue("chainload", chain_str)
+            if chain_list:
                 self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
             for note in state.get("warnings", ()):
                 self.append_log(f"Notice: {note}")
@@ -2992,7 +3392,7 @@ class Window(QMainWindow):
             game = Path(self.game_edit.text().strip())
             res = uninstall_from_steam(game, self.data_dir, profile_dir=self._active_profile_dir())
             notes: list[str] = []
-            if res.get("restored_foreign_host"):
+            if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
                 try:
                     rem = [x for x in parse_chainload_csv(self.chainload_edit.text())
                            if x.lower() != PRESERVED_FOREIGN_HOST_NAME.lower()]
@@ -3001,7 +3401,10 @@ class Window(QMainWindow):
                 text = ", ".join(rem)
                 self.chainload_edit.setText(text)
                 self.prefs.setValue("chainload", text)
-                notes.append("restored previous third-party version.dll")
+                if res.get("restored_foreign_host"):
+                    notes.append("restored previous third-party version.dll")
+                if res.get("removed_self_chainload_host"):
+                    notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
             if notes:

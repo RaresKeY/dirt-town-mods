@@ -953,6 +953,62 @@ inline bool is_safe_chainload_dll(const char* s) {
     return true;
 }
 
+constexpr char kOwnHostSignature[] = "Dirt Town Native Mod Loader runtime host";
+constexpr size_t kOwnHostSignatureLen = sizeof(kOwnHostSignature) - 1u;
+
+constexpr bool own_host_signature_first_byte_unique() {
+    for (size_t i = 1u; i < kOwnHostSignatureLen; ++i) {
+        if (kOwnHostSignature[i] == kOwnHostSignature[0])
+            return false;
+    }
+    return kOwnHostSignatureLen > 0u;
+}
+static_assert(own_host_signature_first_byte_unique(), "OwnHostSignatureMatcher requires unique leading byte");
+
+/* O(N), O(1)-state streaming matcher for Dirt Town Native Mod Loader's own runtime host binary.
+ * Used across chunked ReadFile buffers so a duplicate/older copy of version.dll can never be
+ * chainloaded or bootstrapped twice in the same process. */
+struct OwnHostSignatureMatcher {
+    size_t progress = 0u;
+    bool matched = false;
+
+    void feed(const uint8_t* data, size_t len) {
+        if (matched || !data || len == 0u)
+            return;
+        for (size_t i = 0u; i < len; ++i) {
+            const uint8_t b = data[i];
+            if (b == static_cast<uint8_t>(kOwnHostSignature[progress])) {
+                ++progress;
+                if (progress == kOwnHostSignatureLen) {
+                    matched = true;
+                    return;
+                }
+            } else {
+                progress = (b == static_cast<uint8_t>(kOwnHostSignature[0])) ? 1u : 0u;
+            }
+        }
+    }
+};
+
+inline bool format_host_instance_event_name(uint32_t pid, char16_t* out, size_t cap) {
+    constexpr char kPrefix[] = "Local\\DirtTownNativeModLoaderHost_";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
+    constexpr char kHex[] = "0123456789abcdef";
+    if (!out || cap < kPrefixLen + 8u + 1u) {
+        if (out && cap > 0u)
+            out[0] = 0;
+        return false;
+    }
+    for (size_t i = 0u; i < kPrefixLen; ++i)
+        out[i] = static_cast<char16_t>(static_cast<uint8_t>(kPrefix[i]));
+    for (size_t i = 0u; i < 8u; ++i) {
+        const uint32_t nib = (pid >> ((7u - i) * 4u)) & 0xFu;
+        out[kPrefixLen + i] = static_cast<char16_t>(static_cast<uint8_t>(kHex[nib]));
+    }
+    out[kPrefixLen + 8u] = 0;
+    return true;
+}
+
 struct ChainloadList {
     char names[kMaxChainloads][kMaxChainloadName];
     size_t count;

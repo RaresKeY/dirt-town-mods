@@ -56,6 +56,7 @@ def _make_native_zip(
     requires: list[str] | None = None,
     allow_unknown_build: bool = False,
     media: dict | None = None,
+    multiplayer: dict | str | None = None,
     extra_files: dict[str, bytes] | None = None,
 ) -> Path:
     dll_name = f"{mod_id.replace('-', '_')}.dll"
@@ -77,6 +78,8 @@ def _make_native_zip(
     }
     if media is not None:
         manifest["media"] = media
+    if multiplayer is not None:
+        manifest["multiplayer"] = multiplayer
     files = {
         "mod.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
         dll_name: dll_bytes,
@@ -620,6 +623,224 @@ class TestQtUI(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_multiplayer_badges_filter_detail_strip_and_coop_summary_qt(self):
+        from PySide6.QtCore import Qt
+        import ui
+
+        stock_bytes = b"SYNTH_STOCK_MP_QT" + b"\xaa" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "outlines.zip", "outlines", "Outline Toggle", stock_sha, priority=80,
+                    multiplayer={"scope": "client_only", "note": "Client-side shader toggle only."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "vf.zip", "vehicle-framework", "Vehicle Framework", stock_sha, priority=70,
+                    multiplayer={"scope": "all_players", "note": "All players must install for co-op vehicles."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "tow.zip", "tow-optimization", "Tow Optimization", stock_sha, priority=60,
+                    multiplayer={"scope": "may_desync", "note": "Non-bit-identical solver tolerances may drift if mixed."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "glider.zip", "ridge10-glider", "RIDGE 10 Glider", stock_sha, priority=50,
+                    multiplayer={"scope": "unsynced", "note": "No remote glider sync in co-op yet."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(root / "third-party.zip", "third-party", "Mystery Plugin", stock_sha, priority=40),
+                data_dir,
+            )
+
+            win = self._new_window(kit_dir, data_dir, game_dir)
+            try:
+                win.show()
+                self.app.processEvents()
+
+                # Verify ROLE_MP_SCOPE on every item and details strip content for selected mod.
+                scopes_by_id = {win.mods[i].id: win.mod_list.item(i).data(ui.ROLE_MP_SCOPE) for i in range(len(win.mods))}
+                self.assertEqual(scopes_by_id["outlines"], "client_only")
+                self.assertEqual(scopes_by_id["vehicle-framework"], "all_players")
+                self.assertEqual(scopes_by_id["tow-optimization"], "may_desync")
+                self.assertEqual(scopes_by_id["ridge10-glider"], "unsynced")
+                self.assertEqual(scopes_by_id["third-party"], "unknown")
+
+                self.assertTrue(win.mp_strip.isVisible())
+                self.assertEqual(win.mp_pill_lbl.text(), "Client Only")
+                self.assertIn("Client-side shader toggle", win.mp_note_lbl.text())
+
+                # Select an in-between mod (may_desync) and verify details callout updates.
+                tow_row = next(i for i, m in enumerate(win.mods) if m.id == "tow-optimization")
+                win.mod_list.setCurrentRow(tow_row)
+                self.app.processEvents()
+                self.assertEqual(win.mp_pill_lbl.text(), "May Desync")
+                self.assertIn("drift if mixed", win.mp_note_lbl.text())
+
+                # Live co-op summary reflects active selection and updates dynamically on checkbox toggle.
+                self.assertTrue(win.mp_summary_frame.isVisible())
+                self.assertIn("all-players", win.mp_summary_lbl.text())
+                self.assertIn("unsynced", win.mp_summary_lbl.text())
+
+                # Filter to Client Only: hides other rows WITHOUT unchecking them!
+                enabled_before = {m.id for m in win.enabled_mods()}
+                self.assertTrue(win.set_mp_filter("client_only"))
+                self.app.processEvents()
+                visible_ids = [win.mods[i].id for i in range(len(win.mods)) if not win.mod_list.item(i).isHidden()]
+                self.assertEqual(visible_ids, ["outlines"])
+                self.assertEqual({m.id for m in win.enabled_mods()}, enabled_before)
+                self.assertIn("1 shown", win.mod_count_lbl.text())
+
+                # Filter to Mixed & Caveats shows tow-optimization, ridge10-glider, third-party.
+                self.assertTrue(win.set_mp_filter("in_between"))
+                self.app.processEvents()
+                mixed_ids = {win.mods[i].id for i in range(len(win.mods)) if not win.mod_list.item(i).isHidden()}
+                self.assertEqual(mixed_ids, {"tow-optimization", "ridge10-glider", "third-party"})
+
+                # Reset filter and uncheck all non-client mods -> summary flips to Client-only safe!
+                self.assertTrue(win.set_mp_filter("all"))
+                for i, mod in enumerate(win.mods):
+                    if mod.multiplayer.scope != "client_only":
+                        win.mod_list.item(i).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                self.assertIn("Client-only safe", win.mp_summary_lbl.text())
+            finally:
+                win.close()
+
+    def test_details_scroll_matches_content_height_without_excess_emptiness(self):
+        stock_bytes = b"SYNTH_STOCK_SCROLL_QT" + b"\xcc" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            media_cfg = {
+                "banner": "media/banner.png",
+                "cover": "media/cover.png",
+                "gallery": [
+                    {"path": "media/shot-01.png", "caption": "Shot One"},
+                    {"path": "media/shot-02.png", "caption": "Shot Two"},
+                    {"path": "media/shot-03.png", "caption": "Shot Three"},
+                ],
+            }
+            media_files = {
+                "media/banner.png": _make_test_png(180, 130, 40, 130, 37),
+                "media/cover.png": _make_test_png(40, 110, 190, 64, 36),
+                "media/shot-01.png": _make_test_png(60, 160, 80, 64, 36),
+                "media/shot-02.png": _make_test_png(160, 80, 100, 64, 36),
+                "media/shot-03.png": _make_test_png(90, 120, 150, 64, 36),
+            }
+            z_overlay = _make_native_zip(
+                root / "asset-overlay.zip",
+                "asset-overlay",
+                "Dirt Town Asset & TOML Overlay",
+                stock_sha,
+                priority=90,
+                media=media_cfg,
+                multiplayer={
+                    "scope": "depends",
+                    "note": (
+                        "Depends on loaded overlays: UI, texture, or audio overrides are client-only; "
+                        "gameplay, economy, or site edits should match on all players."
+                    ),
+                },
+                extra_files=media_files,
+            )
+            z_other = _make_native_zip(
+                root / "other-mod.zip",
+                "other-mod",
+                "Secondary Utility Mod",
+                stock_sha,
+                priority=50,
+                media=media_cfg,
+                extra_files=media_files,
+            )
+            # Patch asset-overlay's summary to a realistic multi-line paragraph matching production length.
+            core.import_mod_zip(z_overlay, data_dir)
+            core.import_mod_zip(z_other, data_dir)
+            ao_manifest_path = data_dir / "mods" / "asset-overlay" / "mod.json"
+            ao_manifest = json.loads(ao_manifest_path.read_text(encoding="utf-8"))
+            ao_manifest["summary"] = (
+                "Non-destructive data.pack loose-file override, ordered overlay roots "
+                "(dt_overlays/order.toml), full-.toml key-level merger, in-memory [[site_edit]] "
+                "patching, and unknown-build AOB survival mode; exposes the dt.asset_overlay v1 "
+                "service API without touching stock data.pack on disk."
+            )
+            ao_manifest_path.write_text(json.dumps(ao_manifest, indent=2) + "\n", encoding="utf-8")
+
+            win = self._new_window(kit_dir, data_dir, game_dir)
+            try:
+                win.show()
+                for _ in range(5):
+                    self.app.processEvents()
+
+                pane = win.details_scroll.widget()
+                assert pane is not None
+                vp = win.details_scroll.viewport()
+                sb = win.details_scroll.verticalScrollBar()
+
+                # Wide side-by-side layout: content fits within top pane, so scroll range must be 0.
+                hfw_wide = pane.heightForWidth(vp.width())
+                self.assertLessEqual(hfw_wide, vp.height())
+                self.assertEqual(sb.maximum(), 0)
+                self.assertEqual(pane.height(), vp.height())
+                for lbl in (win.mp_note_lbl, win.summary, win.mod_meta_lbl):
+                    if lbl.isVisible():
+                        self.assertGreaterEqual(lbl.height(), lbl.heightForWidth(max(1, lbl.width())))
+
+                # Collapsed media (Hide) at wide width must also keep zero excess scroll height.
+                win.media_showcase.toggle_collapsed()
+                for _ in range(4):
+                    self.app.processEvents()
+                self.assertEqual(sb.maximum(), 0)
+                win.media_showcase.toggle_collapsed()
+                for _ in range(4):
+                    self.app.processEvents()
+
+                # Short top splitter pane: scroll range must match actual overflow closely (no empty void).
+                win.right_splitter.setSizes([200, 455])
+                for _ in range(5):
+                    self.app.processEvents()
+                hfw_short = pane.heightForWidth(vp.width())
+                expected_short_sb = max(0, hfw_short - vp.height())
+                self.assertGreater(expected_short_sb, 0)
+                self.assertAlmostEqual(sb.maximum(), expected_short_sb, delta=2)
+
+                # Scrolling down then switching mods resets vertical scroll cleanly to top.
+                sb.setValue(sb.maximum())
+                self.assertGreater(sb.value(), 0)
+                other_row = next(i for i, m in enumerate(win.mods) if m.id == "other-mod")
+                win.mod_list.setCurrentRow(other_row)
+                for _ in range(4):
+                    self.app.processEvents()
+                self.assertEqual(sb.value(), 0)
+
+                # Narrow stacked viewport: pane height must match heightForWidth without dead bottom space.
+                win.resize(780, 580)
+                for _ in range(5):
+                    self.app.processEvents()
+                hfw_narrow = pane.heightForWidth(vp.width())
+                expected_narrow_sb = max(0, hfw_narrow - vp.height())
+                self.assertAlmostEqual(pane.height(), max(vp.height(), hfw_narrow), delta=2)
+                self.assertAlmostEqual(sb.maximum(), expected_narrow_sb, delta=2)
+            finally:
+                win.close()
+
 
 class TestTkUI(unittest.TestCase):
     def test_tk_unified_flows_smoke_and_wiring(self):
@@ -838,6 +1059,90 @@ class TestTkUI(unittest.TestCase):
                 root_tk.update_idletasks()
                 self.assertFalse(bool(app.banner_canvas.winfo_manager()))
                 self.assertFalse(bool(app.media_showcase.winfo_manager()))
+            finally:
+                root_tk.destroy()
+
+    def test_tk_multiplayer_badges_filter_and_coop_summary(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+            root_tk.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+
+        stock_bytes = b"SYNTH_STOCK_MP_TK" + b"\xbb" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "outlines.zip", "outlines", "Outline Toggle", stock_sha, priority=80,
+                    multiplayer={"scope": "client_only", "note": "Safe client-side toggle."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "vf.zip", "vehicle-framework", "Vehicle Framework", stock_sha, priority=70,
+                    multiplayer={"scope": "all_players", "note": "Everyone needs Vehicle Framework."},
+                ),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "mp.zip", "multiplayer-optimizations", "MP Opt", stock_sha, priority=60,
+                    multiplayer={"scope": "host_or_all", "note": "Host-safe in 2-4p; all players for 5-16p."},
+                ),
+                data_dir,
+            )
+
+            with patch("steam.discover", return_value=[game_dir]):
+                app = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
+            try:
+                root_tk.update_idletasks()
+                self.assertTrue(bool(app.mp_strip.winfo_manager()))
+                self.assertEqual(app.mp_pill.cget("text"), "Client Only")
+                self.assertIn("Safe client-side", app.mp_note_var.get())
+                self.assertTrue(bool(app.mp_summary_frame.winfo_manager()))
+                self.assertIn("all-players", app.mp_summary_var.get())
+
+                # Select host_or_all mod and check details strip + sidebar badge.
+                app.select_mod("multiplayer-optimizations")
+                root_tk.update_idletasks()
+                self.assertEqual(app.mp_pill.cget("text"), "Host / All")
+                self.assertIn("5-16p", app.mp_note_var.get())
+                _tc, _br, mp_badge = app._row_mp_widgets["multiplayer-optimizations"]
+                self.assertEqual(mp_badge.cget("text"), "Host / All")
+
+                # Filter to client_only hides non-client rows without changing enabled mods.
+                enabled_before = {m.id for m in app.enabled_mods()}
+                self.assertTrue(app.set_mp_filter("client_only"))
+                root_tk.update_idletasks()
+                self.assertTrue(bool(app._row_widgets["outlines"][0].winfo_manager()))
+                self.assertFalse(bool(app._row_widgets["vehicle-framework"][0].winfo_manager()))
+                self.assertEqual({m.id for m in app.enabled_mods()}, enabled_before)
+                self.assertIn("1 shown", app.count_var.get())
+
+                # Reset to all shows every row again.
+                self.assertTrue(app.set_mp_filter("all"))
+                root_tk.update_idletasks()
+                self.assertTrue(bool(app._row_widgets["vehicle-framework"][0].winfo_manager()))
+
+                # Right details canvas keeps an updated scrollregion (not overwritten by wrap sync)
+                # and guards mousewheel scrolling when content fits.
+                sr = str(app._right_canvas.cget("scrollregion")).split()
+                self.assertEqual(len(sr), 4)
+                self.assertEqual((int(float(sr[0])), int(float(sr[1]))), (0, 0))
+                self.assertGreater(int(float(sr[3])), 0)
+                self.assertEqual(int(float(sr[3])), max(1, app._right.winfo_reqheight()))
+                self.assertTrue(bool(app.summary_lbl.bind("<MouseWheel>")))
+                ev = type("Ev", (), {"num": 5, "delta": -120})()
+                self.assertEqual(app._on_right_mousewheel(ev), "break")
             finally:
                 root_tk.destroy()
 

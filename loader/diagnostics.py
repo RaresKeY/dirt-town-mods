@@ -71,9 +71,11 @@ NOTABLE_ROOT_DLLS = {
 # Mod settings files persisted inside Dirt Town's SettingsDir() (<AppData>/Dirt Town or Proton prefix).
 SETTINGS_DIR_CONFIG_FILES = (
     "settings.engine_sounds.toml",
+    "settings.fullscreen.dat",
     "settings.textures.toml",
     "settings.outlines.toml",
     "settings.qh400.toml",
+    "settings.ridge10_glider.toml",
     "settings.vehicle_framework.toml",
 )
 
@@ -84,6 +86,8 @@ ALLOWED_CONFIG_FILES = (
     "dt_mods.ingame.toml",
     "dt_materials.toml",
     "dt_heavy_shaders.toml",
+    "dt_visual_overhaul.toml",
+    "dt_flowing_water.toml",
     "dt_vehicle_opt.toml",
     "dt_dlss.toml",
     "dt_fsr.toml",
@@ -822,6 +826,8 @@ def _collect_game_and_mods(
             "version": m.version,
             "kind": m.kind,
             "kind_label": MOD_KIND_LABELS.get(m.kind, m.kind),
+            "multiplayer_scope": m.multiplayer.scope,
+            "multiplayer_label": m.multiplayer.label,
             "source_format": m.source_format,
             "is_plugin": m.is_plugin,
             "is_shader_pack": m.is_shader_pack,

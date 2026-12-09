@@ -49,6 +49,8 @@ OVERLAY_ORDER_FILENAME = "overlay-order.json"
 CONFIG_FILENAME = "dt_mods.toml"
 MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
 HEAVY_SHADERS_CONFIG_FILENAME = "dt_heavy_shaders.toml"
+VISUAL_OVERHAUL_CONFIG_FILENAME = "dt_visual_overhaul.toml"
+FLOWING_WATER_CONFIG_FILENAME = "dt_flowing_water.toml"
 VEHICLE_OPT_CONFIG_FILENAME = "dt_vehicle_opt.toml"
 INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
 INGAME_CONFIG_MAX_BYTES = 16384
@@ -59,6 +61,7 @@ HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
 PRESERVED_FOREIGN_HOST_NAME = "dt_chainload_version.dll"
 PRESERVED_FOREIGN_WINMM_NAME = "dt_backup_winmm.dll"
+OWN_HOST_SIGNATURE = b"Dirt Town Native Mod Loader runtime host"
 NATIVE_ISOLATED_MODS_DIR = "dt_mods"
 OVERLAYS_DIR_NAME = "dt_overlays"
 LOG_FILENAME = "dt_mod_loader.log"
@@ -98,6 +101,137 @@ MOD_KIND_LABELS: dict[str, str] = {
     "proxy_version": "Chainload DLL",
     "proxy_winmm": "Proxy DLL",
 }
+MULTIPLAYER_SCOPES: tuple[str, ...] = (
+    "client_only",
+    "host_only",
+    "host_or_all",
+    "all_players",
+    "may_desync",
+    "unsynced",
+    "depends",
+    "unknown",
+)
+MULTIPLAYER_SHORT_LABELS: dict[str, str] = {
+    "client_only": "Client Only",
+    "host_only": "Host Only",
+    "host_or_all": "Host / All",
+    "all_players": "All Players",
+    "may_desync": "May Desync",
+    "unsynced": "Unsynced MP",
+    "depends": "Depends",
+    "unknown": "Unverified",
+}
+MULTIPLAYER_LABELS: dict[str, str] = {
+    "client_only": "Client Only",
+    "host_only": "Host Only",
+    "host_or_all": "Host-Safe · All for Full Co-op",
+    "all_players": "All Players Required",
+    "may_desync": "May Desync / Unstable if Mixed",
+    "unsynced": "Solo / Unsynced in Multiplayer",
+    "depends": "Depends on Content",
+    "unknown": "Unverified (Third-Party)",
+}
+MULTIPLAYER_DEFAULT_NOTES: dict[str, str] = {
+    "client_only": "Works locally on your PC alone — safe in vanilla or modded lobbies without anyone else installing it.",
+    "host_only": "Only the session host needs this mod; joining players can stay vanilla.",
+    "host_or_all": "Works host-side or alone for base features, while all players need it for full co-op features.",
+    "all_players": "Host and every joining player must install this mod so multiplayer stays synchronized.",
+    "may_desync": "May run without everyone installing it, but mismatched peers can cause physics drift, glitches, or instability — best when all players match.",
+    "unsynced": "Runs locally without multiplayer sync; works solo, but causes visual or state desync in co-op even if others install it.",
+    "depends": "Multiplayer requirement depends on the overlays or content paired with it (visual/audio changes are client-only; gameplay or map edits require all players).",
+    "unknown": "Multiplayer compatibility was not declared by this mod; check its mod page before playing co-op.",
+}
+_IN_BETWEEN_MP_SCOPES = frozenset({"host_only", "host_or_all", "may_desync", "unsynced", "depends", "unknown"})
+_CLIENT_ONLY_OVERLAY_ROOTS = frozenset({"ui", "textures", "materials", "sounds", "audio", "fonts", "locales", "shaders"})
+MAX_MP_NOTE_CHARS = 400
+# Built-in fallback metadata for known first-party Dirt Town native mods when loading older
+# already-imported mod.json copies from data_dir/mods/ that predate the "multiplayer" field.
+KNOWN_MOD_MULTIPLAYER: dict[str, tuple[str, str]] = {
+    "asset-overlay": (
+        "depends",
+        "Depends on loaded overlays: UI, texture, or audio overrides are client-only; gameplay, economy, or site edits should match on all players.",
+    ),
+    "baja-buggy": (
+        "all_players",
+        "Host and all players need this mod (plus Vehicle Framework) to see, collide with, and drive the Baja Buggy in co-op.",
+    ),
+    "core-optimizations": (
+        "client_only",
+        "Local GPU, PSO cache, and bit-exact CPU optimizations only; safe to run client-side in vanilla or modded lobbies.",
+    ),
+    "dlss": (
+        "client_only",
+        "Client-side NVIDIA DLSS/DLAA upscaling and swapchain tweaks only; safe in any vanilla or modded lobby.",
+    ),
+    "engine-sounds": (
+        "client_only",
+        "Client-side 3D engine sound synthesis and stock audio replacement only; safe in any lobby.",
+    ),
+    "flowing-water": (
+        "client_only",
+        "Client-side flowing water shader and procedural wave textures only; safe in any lobby.",
+    ),
+    "fsr": (
+        "client_only",
+        "Client-side AMD FSR upscaling and swapchain tweaks only; safe in any vanilla or modded lobby.",
+    ),
+    "heavy-shaders": (
+        "client_only",
+        "Client-side surface wear shaders, GTAO, and bounce lighting only; safe in any lobby.",
+    ),
+    "ingame-control": (
+        "client_only",
+        "Local title-screen and F6 mod toggle menu only; safe in any lobby.",
+    ),
+    "materials": (
+        "client_only",
+        "Client-side 1K PBR shaders and material atlas only; safe in any lobby.",
+    ),
+    "multiplayer-optimizations": (
+        "host_or_all",
+        "Works host-only or client-side in standard 2–4 player lobbies (stock-safe wire format); all players must install it for 5–16 player co-op (live 9–16p Steam sessions still pending full playtest).",
+    ),
+    "outlines": (
+        "client_only",
+        "Client-side outline post-process toggle and shader optimization only; safe in any lobby.",
+    ),
+    "qh400-helicopter": (
+        "all_players",
+        "All players need this mod plus Vehicle Framework for synced co-op helicopters and co-pilot seats; running standalone without Vehicle Framework is local-only and will appear unsynced to others.",
+    ),
+    "resolution-picker": (
+        "client_only",
+        "Local display resolution and refresh-rate selector only; safe in any lobby.",
+    ),
+    "ridge10-glider": (
+        "unsynced",
+        "Local-only player flight with no remote glider sync yet — works solo, but other players won't see your wing or harness in co-op even if they install it.",
+    ),
+    "s70-skidsteer": (
+        "all_players",
+        "Host and all players need this mod (plus Vehicle Framework) to see, dig with, and operate the S70 skid-steer in co-op.",
+    ),
+    "tow-optimization": (
+        "may_desync",
+        "Can run client-side, but AVX2/FMA solver tolerances are not bit-identical to stock — mismatched peers pulling the same tow chain may see minor physics drift or jitter; best when all players match.",
+    ),
+    "tx240-trencher": (
+        "all_players",
+        "Host and all players need this mod (plus Vehicle Framework) to see, collide with, and sync the TX240 rock trencher in co-op.",
+    ),
+    "vehicle-framework": (
+        "all_players",
+        "Host and all players need this mod to see, collide with, paint, and ride custom framework vehicles in co-op (uses custom sync opcodes 0xF3–0xF8).",
+    ),
+    "vehicle-optimization": (
+        "client_only",
+        "Client-side stock vehicle mesh LOD scaling and baked surface-detail streaming only; safe in any lobby.",
+    ),
+    "visual-overhaul": (
+        "client_only",
+        "Client-side PBR/clean/procedural shaders, grass modes, and GTAO presets only; safe in any lobby.",
+    ),
+}
 _NON_NATIVE_KINDS = frozenset({"official", "map", "overlay", "community", "proxy_version", "proxy_winmm"})
 _DATA_PACK_ROOT_DIRS = frozenset({
     "data", "machines", "ui", "sounds", "textures", "materials", "models",
@@ -136,6 +270,10 @@ class ShaderPackSpec:
     priority: int
     procedural_patches_dir: str | None = None
     procedural_patch_files: tuple[str, ...] = ()
+    clean_patches_dir: str | None = None
+    clean_patch_files: tuple[str, ...] = ()
+    presets_dir: str | None = None
+    preset_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -183,6 +321,25 @@ class ModMedia:
 
 
 @dataclass(frozen=True)
+class MultiplayerCompat:
+    scope: str = "unknown"
+    note: str = ""
+    declared: bool = False
+
+    @property
+    def short_label(self) -> str:
+        return MULTIPLAYER_SHORT_LABELS.get(self.scope, self.scope)
+
+    @property
+    def label(self) -> str:
+        return MULTIPLAYER_LABELS.get(self.scope, self.scope)
+
+    @property
+    def effective_note(self) -> str:
+        return self.note or MULTIPLAYER_DEFAULT_NOTES.get(self.scope, "")
+
+
+@dataclass(frozen=True)
 class ModPackage:
     id: str
     name: str
@@ -210,6 +367,7 @@ class ModPackage:
     source_format: str = "native_v2"
     deploy_meta: dict[str, Any] = field(default_factory=dict, hash=False)
     media: ModMedia | None = None
+    multiplayer: MultiplayerCompat = field(default_factory=lambda: MultiplayerCompat(scope="unknown", declared=False))
 
     @property
     def is_plugin(self) -> bool:
@@ -279,7 +437,9 @@ def cached_sha256_file(path: Path, *, now_ns: int | None = None) -> str:
         return cached
     digest = sha256_file(path)
     if len(_HASH_CACHE) >= 256:
-        _HASH_CACHE.clear()
+        # Evict oldest half (insertion-ordered dict) so hot entries stay warm.
+        for old_k in list(_HASH_CACHE)[:128]:
+            _HASH_CACHE.pop(old_k, None)
     _HASH_CACHE[key] = digest
     return digest
 
@@ -618,6 +778,19 @@ def _slugify_id(raw: str, fallback: str = "mod") -> str:
     return slug
 
 
+def is_our_runtime_host_dll(path: Path) -> bool:
+    """Return True if path is any build of Dirt Town Native Mod Loader's own runtime host DLL."""
+    try:
+        if not path.is_file() or path.is_symlink():
+            return False
+        size = path.stat().st_size
+        if size <= 0 or size > (16 << 20):
+            return False
+        return OWN_HOST_SIGNATURE in path.read_bytes()
+    except OSError:
+        return False
+
+
 def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
     """Safely inspect a Win64 version.dll binary for known community ModLoaderApi markers."""
     try:
@@ -629,6 +802,8 @@ def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
         raw = path.read_bytes()
     except OSError:
         return None, None
+    if OWN_HOST_SIGNATURE in raw:
+        return "own-runtime-host", None
     has_api = b"ModLoaderApi" in raw
     ver_marker: str | None = None
     marker = b"DT-MOD-LOADER-VERSION="
@@ -1163,6 +1338,245 @@ def load_loader_media(loader_dir: Path) -> ModMedia | None:
         return None
 
 
+def infer_multiplayer_compat(kind: str, deploy_meta: dict[str, Any] | None = None) -> MultiplayerCompat:
+    """Derive a conservative, honest multiplayer compatibility classification when a package omits explicit metadata."""
+    meta = deploy_meta or {}
+    if kind == "shader_pack":
+        return MultiplayerCompat(
+            scope="client_only",
+            note="Client-side shader and material replacement only; safe in any vanilla or modded lobby.",
+            declared=False,
+        )
+    if kind == "official":
+        return MultiplayerCompat(
+            scope="all_players",
+            note="Dirt Town 0.2.0+ hashes Official mods and refuses mismatched joins; host and all players need matching Official mods.",
+            declared=False,
+        )
+    if kind == "map":
+        return MultiplayerCompat(
+            scope="all_players",
+            note="All players need the same custom site map installed to play together on it.",
+            declared=False,
+        )
+    if kind == "overlay":
+        if meta.get("site_edits"):
+            return MultiplayerCompat(
+                scope="all_players",
+                note="Applies [[site_edit]] patches to shared site data; all players should match to avoid map desync.",
+                declared=False,
+            )
+        ov_files = [str(f).strip() for f in meta.get("overlay_files", ()) if str(f).strip()]
+        if ov_files and all(
+            "/" in f
+            and f.split("/", 1)[0].lower() in _CLIENT_ONLY_OVERLAY_ROOTS
+            and not f.lower().endswith((".toml", ".toml.patch"))
+            for f in ov_files
+        ):
+            return MultiplayerCompat(
+                scope="client_only",
+                note="Overrides only client-side presentation assets (UI, textures, audio, or shaders); likely safe client-side.",
+                declared=False,
+            )
+        return MultiplayerCompat(
+            scope="depends",
+            note="Overrides game data or TOML files — visual/UI tweaks work client-side, while gameplay, economy, or vehicle edits should match on all players.",
+            declared=False,
+        )
+    if kind == "community":
+        if meta.get("has_catalog") or meta.get("has_official_subdir") or meta.get("site_names"):
+            return MultiplayerCompat(
+                scope="all_players",
+                note="Adds shared catalog vehicles, official content, or maps; all players typically need this mod installed.",
+                declared=False,
+            )
+        return MultiplayerCompat(
+            scope="unknown",
+            note="Third-party community mod with custom code or patches; multiplayer compatibility is unverified — check its mod page.",
+            declared=False,
+        )
+    if kind in ("proxy_version", "proxy_winmm"):
+        return MultiplayerCompat(
+            scope="unknown",
+            note="Third-party proxy/chainload DLL; multiplayer compatibility depends on the DLL and any mods it loads.",
+            declared=False,
+        )
+    return MultiplayerCompat(
+        scope="unknown",
+        note="Multiplayer compatibility was not declared in this mod's manifest; check its mod page before playing co-op.",
+        declared=False,
+    )
+
+
+def _parse_multiplayer_compat(
+    raw_mp: Any,
+    *,
+    kind: str,
+    deploy_meta: dict[str, Any] | None,
+    context: str,
+    mod_id: str = "",
+) -> MultiplayerCompat:
+    """Validate optional manifest `multiplayer` metadata or fall back to built-in/kind inference."""
+    if raw_mp is None:
+        if kind in ("plugin", "shader_pack") and mod_id in KNOWN_MOD_MULTIPLAYER:
+            k_scope, k_note = KNOWN_MOD_MULTIPLAYER[mod_id]
+            return MultiplayerCompat(scope=k_scope, note=k_note, declared=False)
+        return infer_multiplayer_compat(kind, deploy_meta)
+    if isinstance(raw_mp, str):
+        scope = raw_mp.strip()
+        if scope not in MULTIPLAYER_SCOPES:
+            raise ValueError(
+                f"Invalid multiplayer scope {scope!r} in {context} (expected one of {', '.join(MULTIPLAYER_SCOPES)})"
+            )
+        return MultiplayerCompat(scope=scope, note="", declared=True)
+    if isinstance(raw_mp, dict):
+        scope = raw_mp.get("scope")
+        if not isinstance(scope, str) or scope.strip() not in MULTIPLAYER_SCOPES:
+            raise ValueError(
+                f"Invalid multiplayer.scope {scope!r} in {context} (expected one of {', '.join(MULTIPLAYER_SCOPES)})"
+            )
+        scope = scope.strip()
+        raw_note = raw_mp.get("note", "")
+        if raw_note is None:
+            raw_note = ""
+        if not isinstance(raw_note, str):
+            raise ValueError(f"Invalid multiplayer.note in {context} (expected string)")
+        note = " ".join(raw_note.split())
+        if len(note) > MAX_MP_NOTE_CHARS:
+            raise ValueError(f"multiplayer.note exceeds {MAX_MP_NOTE_CHARS} characters in {context}")
+        return MultiplayerCompat(scope=scope, note=note, declared=True)
+    raise ValueError(f"Invalid multiplayer section in {context} (expected object or scope string)")
+
+
+def mod_matches_mp_filter(mod: ModPackage, filter_key: str) -> bool:
+    """Return True when `mod` belongs to the active sidebar multiplayer filter bucket."""
+    if not filter_key or filter_key == "all":
+        return True
+    scope = mod.multiplayer.scope
+    if filter_key == "in_between":
+        return scope in _IN_BETWEEN_MP_SCOPES
+    return scope == filter_key
+
+
+def build_mp_filter_choices(mods: list[ModPackage]) -> list[tuple[str, str]]:
+    """Build ordered `(filter_key, label)` choices for Qt and Tk multiplayer filter dropdowns."""
+    total = len(mods)
+    counts: dict[str, int] = {s: 0 for s in MULTIPLAYER_SCOPES}
+    for mod in mods:
+        sc = mod.multiplayer.scope
+        counts[sc] = counts.get(sc, 0) + 1
+    in_between_cnt = sum(counts.get(s, 0) for s in _IN_BETWEEN_MP_SCOPES)
+    choices: list[tuple[str, str]] = [
+        ("all", f"Co-op: All mods ({total})"),
+        ("client_only", f"Client Only ({counts['client_only']})"),
+        ("all_players", f"All Players ({counts['all_players']})"),
+        ("in_between", f"Mixed & Caveats ({in_between_cnt})"),
+    ]
+    for scope in ("host_only", "host_or_all", "may_desync", "unsynced", "depends", "unknown"):
+        if counts.get(scope, 0) > 0:
+            choices.append((scope, f"· {MULTIPLAYER_SHORT_LABELS[scope]} ({counts[scope]})"))
+    return choices
+
+
+def summarize_selection_multiplayer(enabled_mods: list[ModPackage]) -> dict[str, Any]:
+    """Summarize multiplayer compatibility across the currently enabled mod selection."""
+    by_scope: dict[str, list[ModPackage]] = {}
+    for mod in enabled_mods:
+        by_scope.setdefault(mod.multiplayer.scope, []).append(mod)
+    counts: dict[str, int] = {scope: len(items) for scope, items in by_scope.items()}
+
+    if not enabled_mods:
+        return {
+            "level": "vanilla",
+            "headline": "Co-op: Vanilla (no mods enabled)",
+            "tooltip": "No mods are currently enabled. Safe to join any vanilla Dirt Town lobby.",
+            "counts": counts,
+            "by_scope": by_scope,
+            "notes": [],
+        }
+
+    enabled_ids = {m.id for m in enabled_mods}
+    extra_notes: list[str] = []
+    if "qh400-helicopter" in enabled_ids and "vehicle-framework" not in enabled_ids:
+        extra_notes.append(
+            "Quartz QH-400 Utility Helicopter is enabled without Vehicle Framework — it will run local-only without co-op sync."
+        )
+
+    tooltip_lines: list[str] = ["Active selection multiplayer breakdown:"]
+    display_order = (
+        "all_players",
+        "unsynced",
+        "may_desync",
+        "host_or_all",
+        "host_only",
+        "depends",
+        "unknown",
+        "client_only",
+    )
+    for scope in display_order:
+        items = by_scope.get(scope)
+        if not items:
+            continue
+        names = ", ".join(m.name for m in items[:6])
+        if len(items) > 6:
+            names += f", +{len(items) - 6} more"
+        tooltip_lines.append(f"• {MULTIPLAYER_SHORT_LABELS[scope]} ({len(items)}): {names}")
+    if extra_notes:
+        tooltip_lines.append("")
+        for note in extra_notes:
+            tooltip_lines.append(f"Note: {note}")
+
+    if len(by_scope) == 1 and "client_only" in by_scope:
+        return {
+            "level": "client_only",
+            "headline": f"Co-op: Client-only safe ({len(enabled_mods)} enabled)",
+            "tooltip": "\n".join(tooltip_lines),
+            "counts": counts,
+            "by_scope": by_scope,
+            "notes": extra_notes,
+        }
+
+    token_specs = (
+        ("all_players", "all-players"),
+        ("unsynced", "unsynced"),
+        ("may_desync", "may desync"),
+        ("host_or_all", "host/all"),
+        ("host_only", "host-only"),
+        ("depends", "depends"),
+        ("unknown", "unverified"),
+    )
+    tokens: list[str] = []
+    for scope, word in token_specs:
+        cnt = counts.get(scope, 0)
+        if cnt > 0:
+            tokens.append(f"{cnt} {word}")
+
+    if len(tokens) <= 3:
+        headline = "Co-op: " + " · ".join(tokens)
+    else:
+        headline = "Co-op: " + " · ".join(tokens[:3]) + f" +{len(tokens) - 3}"
+
+    if counts.get("unsynced", 0) > 0:
+        level = "unsynced"
+    elif counts.get("may_desync", 0) > 0 or counts.get("depends", 0) > 0 or extra_notes:
+        level = "warn"
+    elif counts.get("all_players", 0) > 0 or counts.get("host_or_all", 0) > 0:
+        level = "all_players"
+    elif counts.get("host_only", 0) > 0:
+        level = "host_only"
+    else:
+        level = "unknown"
+
+    return {
+        "level": level,
+        "headline": headline,
+        "tooltip": "\n".join(tooltip_lines),
+        "counts": counts,
+        "by_scope": by_scope,
+        "notes": extra_notes,
+    }
+
+
 def load_mod_manifest(mod_dir: Path) -> ModPackage:
     manifest_path = mod_dir / "mod.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
@@ -1224,11 +1638,32 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
 
         patches_rel, patch_files = _load_patches_dir(str(sp_cfg.get("patches_dir", "patches")))
 
+        clean_rel_str: str | None = None
+        clean_patch_files: list[str] = []
+        if sp_cfg.get("clean_patches_dir"):
+            clean_rel, clean_patch_files = _load_patches_dir(str(sp_cfg["clean_patches_dir"]))
+            clean_rel_str = clean_rel.as_posix()
+
         proc_rel_str: str | None = None
         proc_patch_files: list[str] = []
         if sp_cfg.get("procedural_patches_dir"):
             proc_rel, proc_patch_files = _load_patches_dir(str(sp_cfg["procedural_patches_dir"]))
             proc_rel_str = proc_rel.as_posix()
+
+        presets_rel_str: str | None = None
+        preset_files: list[str] = []
+        if sp_cfg.get("presets_dir"):
+            pr_rel = _safe_relpath(str(sp_cfg["presets_dir"]))
+            pr_dir = (mod_dir / pr_rel).resolve()
+            if pr_dir.is_symlink() or not pr_dir.is_dir() or not pr_dir.is_relative_to(mod_root_resolved):
+                raise ValueError(f"Missing or invalid shader presets directory in {manifest_path}")
+            for candidate in sorted(pr_dir.iterdir()):
+                if not candidate.is_file() or candidate.is_symlink() or candidate.suffix.lower() != ".toml":
+                    continue
+                if not HOST_SAFE_ID_RE.fullmatch(candidate.stem):
+                    raise ValueError(f"Invalid preset filename {candidate.name!r} in {manifest_path}")
+                preset_files.append((pr_rel / candidate.name).as_posix())
+            presets_rel_str = pr_rel.as_posix()
 
         mod_toml_str: str | None = None
         if sp_cfg.get("mod_toml") is not None or not isinstance(plugin_cfg, dict):
@@ -1258,6 +1693,10 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             priority=sp_prio,
             procedural_patches_dir=proc_rel_str,
             procedural_patch_files=tuple(proc_patch_files),
+            clean_patches_dir=clean_rel_str,
+            clean_patch_files=tuple(clean_patch_files),
+            presets_dir=presets_rel_str,
+            preset_files=tuple(preset_files),
         )
 
     conflicts: list[str] = []
@@ -1333,6 +1772,13 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
     media = _parse_mod_media(raw.get("media"), mod_dir, mod_root_resolved, str(manifest_path))
 
     pkg_kind = "plugin" if dll_path is not None else "shader_pack"
+    multiplayer = _parse_multiplayer_compat(
+        raw.get("multiplayer"),
+        kind=pkg_kind,
+        deploy_meta={},
+        context=str(manifest_path),
+        mod_id=mod_id,
+    )
 
     return ModPackage(
         id=mod_id,
@@ -1361,6 +1807,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         source_format="native_v2",
         deploy_meta={},
         media=media,
+        multiplayer=multiplayer,
     )
 
 
@@ -1414,6 +1861,12 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
             requires.append(rid)
 
     media = _parse_mod_media(raw.get("media"), mod_dir, mod_root_resolved, str(meta_path))
+    multiplayer = _parse_multiplayer_compat(
+        raw.get("multiplayer"),
+        kind=kind,
+        deploy_meta=deploy_meta,
+        context=str(meta_path),
+    )
 
     return ModPackage(
         id=mod_id,
@@ -1442,6 +1895,7 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
         source_format=str(raw.get("source_format", kind)),
         deploy_meta=dict(deploy_meta),
         media=media,
+        multiplayer=multiplayer,
     )
 
 
@@ -1504,15 +1958,19 @@ def format_mod_summary(
         if mod.is_plugin and mod.shader_pack:
             atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
             total_sh = _unique_patch_stem_count(mod.shader_pack.patch_files)
+            clean_sh = _unique_patch_stem_count(mod.shader_pack.clean_patch_files)
             proc_sh = _unique_patch_stem_count(mod.shader_pack.procedural_patch_files)
+            extra_clean = f" + {clean_sh} clean" if clean_sh else ""
             extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
-            kind_txt = f"Plugin + Shaders: mods/{mod.id}/{mod.plugin_dll_name} ({total_sh} PBR{extra_proc}{atlas_txt})"
+            kind_txt = f"Plugin + Shaders: mods/{mod.id}/{mod.plugin_dll_name} ({total_sh} PBR{extra_clean}{extra_proc}{atlas_txt})"
         elif mod.shader_pack:
             atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
             total_sh = _unique_patch_stem_count(mod.shader_pack.patch_files)
+            clean_sh = _unique_patch_stem_count(mod.shader_pack.clean_patch_files)
             proc_sh = _unique_patch_stem_count(mod.shader_pack.procedural_patch_files)
+            extra_clean = f" + {clean_sh} clean" if clean_sh else ""
             extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
-            kind_txt = f"Shader pack: mods/{mod.id}/ ({total_sh} shaders{extra_proc}{atlas_txt})"
+            kind_txt = f"Shader pack: mods/{mod.id}/ ({total_sh} shaders{extra_clean}{extra_proc}{atlas_txt})"
         else:
             kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
         builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
@@ -1902,6 +2360,11 @@ def _classify_and_normalize_staged(
         ver_path = staged / ver_rel
         verify_win64_dll(ver_path)
         foreign_kind, ver_marker = _inspect_foreign_host_dll(ver_path)
+        if foreign_kind == "own-runtime-host":
+            raise ValueError(
+                f"This {HOST_DLL_NAME} is Dirt Town Native Mod Loader's own runtime host and is deployed "
+                "automatically; do not import or chainload it as a third-party mod."
+            )
         mod_id = _slugify_id(wrapper_hint or zip_stem, fallback="proxy-version")
         name = fallback_name
         if foreign_kind == "modloader-api" and not wrapper_hint and mod_id in ("version", "proxy-version"):
@@ -2343,6 +2806,11 @@ def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str =
     if not src.is_file() or src.is_symlink():
         raise ValueError(f"Foreign DLL not found in game folder: {src}")
     verify_win64_dll(src)
+    if kind == "proxy_version" and is_our_runtime_host_dll(src):
+        raise ValueError(
+            f"{norm_name} is Dirt Town Native Mod Loader's own runtime host and is deployed automatically; "
+            "do not import or chainload it as a third-party mod."
+        )
     dll_bytes = src.read_bytes()
     dll_sha = sha256_bytes(dll_bytes)
 
@@ -2647,6 +3115,9 @@ def inspect_game(
         elif state_host_sha is not None and installed_sha == state_host_sha:
             host_installed = True
             host_current = bundled_sha is None
+        elif is_our_runtime_host_dll(installed_host):
+            host_installed = True
+            host_current = bundled_sha is None
         elif bundled_sha is None and state_host_sha is None:
             host_installed = True
             host_current = True
@@ -2732,6 +3203,31 @@ def inspect_game(
                 "to preserve and chainload it automatically alongside this host."
             ),
             action="import_foreign_version_dll",
+        ))
+
+    self_chainload_names: list[str] = []
+    for cand_name in ([preserved_foreign] if preserved_foreign else []) + list(chainloads):
+        if not cand_name:
+            continue
+        if any(x.lower() == cand_name.lower() for x in self_chainload_names):
+            continue
+        try:
+            cand_rel = _safe_relpath(cand_name)
+        except ValueError:
+            continue
+        if is_our_runtime_host_dll(game_dir / cand_rel):
+            self_chainload_names.append(cand_name)
+    if self_chainload_names:
+        joined = ", ".join(self_chainload_names)
+        health_issues.append(GameHealthIssue(
+            severity="warn",
+            code="self_chainload_host",
+            title=f"Duplicate runtime host in chainload ({joined})",
+            detail=(
+                "Another build of Dirt Town Native Mod Loader's own version.dll is configured for [chainload], "
+                "which would bootstrap plugins twice. Click Apply to remove it automatically."
+            ),
+            action="",
         ))
 
     if WINMM_DLL_NAME in third_party:
@@ -3031,6 +3527,7 @@ def _reconstruct_patch_set(
     prev_stock_fps: dict[str, Any] | None = None,
     out_stock_fps: dict[str, list[Any]] | None = None,
     now_ns: int | None = None,
+    stock_bytes_cache: dict[str, bytes] | None = None,
 ) -> None:
     stock_shaders_dir = game_dir / "shaders"
     selected = (
@@ -3096,8 +3593,15 @@ def _reconstruct_patch_set(
             skipped_fps[rel_key] = list(prev_fp)
             continue
 
+        if stock_bytes_cache is not None:
+            stock_bytes = stock_bytes_cache.get(fname)
+            if stock_bytes is None:
+                stock_bytes = stock_shader.read_bytes()
+                stock_bytes_cache[fname] = stock_bytes
+        else:
+            stock_bytes = stock_shader.read_bytes()
         reconstructed_bytes = dxilpatch.apply_dxil_patch(
-            stock_shader.read_bytes(), patch_path.read_bytes()
+            stock_bytes, patch_path.read_bytes()
         )
         to_write[fname] = (reconstructed_bytes, rel_key, patch_id, patch_st, stock_st)
 
@@ -3135,6 +3639,7 @@ def _deploy_shader_pack(
     build_id: str | None = None,
     *,
     preselected_main: dict[str, Path] | None = None,
+    preselected_clean: dict[str, Path] | None = None,
     preselected_proc: dict[str, Path] | None = None,
     prev_deployed_fps: dict[str, Any] | None = None,
     out_deployed_fps: dict[str, list[Any]] | None = None,
@@ -3143,6 +3648,7 @@ def _deploy_shader_pack(
     prev_stock_fps: dict[str, Any] | None = None,
     out_stock_fps: dict[str, list[Any]] | None = None,
     now_ns: int | None = None,
+    stock_bytes_cache: dict[str, bytes] | None = None,
 ) -> None:
     assert mod.shader_pack is not None
     sp = mod.shader_pack
@@ -3160,7 +3666,25 @@ def _deploy_shader_pack(
         prev_stock_fps=prev_stock_fps,
         out_stock_fps=out_stock_fps,
         now_ns=now_ns,
+        stock_bytes_cache=stock_bytes_cache,
     )
+    if sp.clean_patch_files:
+        _reconstruct_patch_set(
+            mod,
+            sp.clean_patch_files,
+            game_dir,
+            dst / "shaders_clean",
+            build_id,
+            preselected=preselected_clean,
+            prev_deployed_fps=prev_deployed_fps,
+            out_deployed_fps=out_deployed_fps,
+            full_verify=full_verify,
+            stock_digests=stock_digests,
+            prev_stock_fps=prev_stock_fps,
+            out_stock_fps=out_stock_fps,
+            now_ns=now_ns,
+            stock_bytes_cache=stock_bytes_cache,
+        )
     if sp.procedural_patch_files:
         _reconstruct_patch_set(
             mod,
@@ -3176,7 +3700,26 @@ def _deploy_shader_pack(
             prev_stock_fps=prev_stock_fps,
             out_stock_fps=out_stock_fps,
             now_ns=now_ns,
+            stock_bytes_cache=stock_bytes_cache,
         )
+    if sp.preset_files:
+        presets_dst = dst / "presets"
+        if presets_dst.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink directory: {presets_dst}")
+        presets_dst.mkdir(parents=True, exist_ok=True)
+        for preset_rel in sp.preset_files:
+            src_preset = mod.root_dir / PurePosixPath(preset_rel)
+            target_preset = presets_dst / PurePosixPath(preset_rel).name
+            rel_preset = target_preset.relative_to(game_dir).as_posix()
+            _copy_file_incremental(
+                src_preset,
+                target_preset,
+                rel_preset,
+                prev_deployed_fps,
+                out_deployed_fps,
+                full_verify=full_verify,
+                tag="preset",
+            )
 
     rel_mod_json = (dst / "mod.json").relative_to(game_dir).as_posix()
     _copy_file_incremental(
@@ -3574,6 +4117,11 @@ def deploy_to_steam(
             dll_rel = _safe_relpath(str(pmod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
             src_dll = pmod.root_dir / dll_rel
             verify_win64_dll(src_dll)
+            if is_our_runtime_host_dll(src_dll):
+                raise ValueError(
+                    f"Refusing to deploy {pmod.id} as a chainload proxy: {src_dll.name} is Dirt Town Native Mod Loader's "
+                    "own runtime host and would bootstrap plugins twice."
+                )
             p_sha = sha256_file(src_dll) if full_verify else cached_sha256_file(src_dll, now_ns=now_ns)
             proxy_version_payloads.append((_proxy_version_target_name(pmod.id), src_dll, p_sha))
 
@@ -3658,6 +4206,21 @@ def deploy_to_steam(
                             now_ns=now_ns,
                             full_verify=full_verify,
                         )
+                        sel_clean = (
+                            _select_shader_patches_from_list(
+                                mod,
+                                mod.shader_pack.clean_patch_files,
+                                game_dir,
+                                active_build,
+                                stock_digests=stock_digests,
+                                prev_stock_fps=prev_stock_fps,
+                                out_stock_fps=stock_fps_out,
+                                now_ns=now_ns,
+                                full_verify=full_verify,
+                            )
+                            if mod.shader_pack.clean_patch_files
+                            else None
+                        )
                         sel_proc = (
                             _select_shader_patches_from_list(
                                 mod,
@@ -3676,6 +4239,8 @@ def deploy_to_steam(
                     except (OSError, ValueError):
                         continue
                     preselected_patches[(mod.id, "main")] = sel_main
+                    if sel_clean is not None:
+                        preselected_patches[(mod.id, "clean")] = sel_clean
                     if sel_proc is not None:
                         preselected_patches[(mod.id, "procedural")] = sel_proc
                 installed_native.append(mod)
@@ -3688,6 +4253,18 @@ def deploy_to_steam(
                 if (mod.id, "main") not in preselected_patches:
                     preselected_patches[(mod.id, "main")] = _select_shader_patches(
                         mod,
+                        game_dir,
+                        active_build,
+                        stock_digests=stock_digests,
+                        prev_stock_fps=prev_stock_fps,
+                        out_stock_fps=stock_fps_out,
+                        now_ns=now_ns,
+                        full_verify=full_verify,
+                    )
+                if mod.shader_pack.clean_patch_files and (mod.id, "clean") not in preselected_patches:
+                    preselected_patches[(mod.id, "clean")] = _select_shader_patches_from_list(
+                        mod,
+                        mod.shader_pack.clean_patch_files,
                         game_dir,
                         active_build,
                         stock_digests=stock_digests,
@@ -3710,6 +4287,18 @@ def deploy_to_steam(
                     )
 
         # Validate requested explicit chainload DLLs before mutating game_dir.
+        # Self-heal any previously misclassified copy of our own runtime host in
+        # preserved_foreign_host / dt_chainload_version.dll so it is never chainloaded.
+        stale_self_hosts_to_remove: list[str] = []
+        if preserved_foreign_host is not None and is_our_runtime_host_dll(game_dir / preserved_foreign_host):
+            stale_self_hosts_to_remove.append(preserved_foreign_host)
+            warnings.append(
+                f"Removed duplicate self-host chainload backup ({preserved_foreign_host}) "
+                "so the runtime host does not bootstrap twice."
+            )
+            preserved_foreign_host = None
+            preserved_foreign_sha = None
+
         managed_proxy_shas = {sha for _, _, sha in proxy_version_payloads}
         effective_chainloads: list[str] = []
         if preserved_foreign_host is not None and (
@@ -3721,8 +4310,23 @@ def deploy_to_steam(
                 effective_chainloads.append(target_dll_name)
         for raw_dll in chainload_dlls or ():
             norm = normalize_chainload_name(raw_dll)
+            if any(x.lower() == norm.lower() for x in stale_self_hosts_to_remove):
+                continue
+            cand_path = game_dir / norm
+            if cand_path.is_file() and not cand_path.is_symlink() and is_our_runtime_host_dll(cand_path):
+                if norm.lower() == PRESERVED_FOREIGN_HOST_NAME.lower():
+                    stale_self_hosts_to_remove.append(norm)
+                    warnings.append(
+                        f"Removed duplicate self-host chainload backup ({norm}) "
+                        "so the runtime host does not bootstrap twice."
+                    )
+                    continue
+                raise ValueError(
+                    f"Refusing to chainload {norm}: it is another copy of Dirt Town Native Mod Loader's "
+                    "own runtime host (would bootstrap plugins twice)."
+                )
             if not any(x.lower() == norm.lower() for x in effective_chainloads):
-                verify_win64_dll(game_dir / norm)
+                verify_win64_dll(cand_path)
                 effective_chainloads.append(norm)
 
         # Determine whether version.dll runtime host needs to be deployed.
@@ -3773,7 +4377,11 @@ def deploy_to_steam(
                 # unless an enabled proxy_version mod already supplies the exact same binary.
                 if existing_host_st is not None:
                     existing_sha = sha256_file(existing_host) if full_verify else cached_sha256_file(existing_host, now_ns=now_ns)
-                    is_ours = existing_sha == host_sha or (prev_host_sha is not None and existing_sha == prev_host_sha)
+                    is_ours = (
+                        existing_sha == host_sha
+                        or (prev_host_sha is not None and existing_sha == prev_host_sha)
+                        or is_our_runtime_host_dll(existing_host)
+                    )
                     if not is_ours and preserve_foreign_host and existing_sha not in managed_proxy_shas:
                         verify_win64_dll(existing_host)
                         backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
@@ -3821,6 +4429,12 @@ def deploy_to_steam(
                         os.replace(bkp, game_dir / HOST_DLL_NAME)
                         preserved_foreign_host = None
                         preserved_foreign_sha = None
+
+        # 1b. Remove any stale self-host chainload backups detected during validation.
+        for stale_self in stale_self_hosts_to_remove:
+            sp = game_dir / stale_self
+            if sp.is_file() and not sp.is_symlink():
+                sp.unlink()
 
         # 2. Deploy proxy_version DLLs (`dt_chainload_<id>.dll`) and remove stale ones.
         new_proxy_version_dlls = {name for name, _, _ in proxy_version_payloads}
@@ -3927,6 +4541,7 @@ def deploy_to_steam(
             except OSError:
                 pass
 
+        stock_bytes_cache: dict[str, bytes] = {}
         for mod in installed_native:
             dst = native_dst_root / mod.id
             if dst.is_symlink():
@@ -3941,6 +4556,7 @@ def deploy_to_steam(
                     dst,
                     build_id=active_build,
                     preselected_main=preselected_patches.get((mod.id, "main")),
+                    preselected_clean=preselected_patches.get((mod.id, "clean")),
                     preselected_proc=preselected_patches.get((mod.id, "procedural")),
                     prev_deployed_fps=prev_deployed_fps,
                     out_deployed_fps=new_deployed_fps,
@@ -3949,6 +4565,7 @@ def deploy_to_steam(
                     prev_stock_fps=prev_stock_fps,
                     out_stock_fps=stock_fps_out,
                     now_ns=now_ns,
+                    stock_bytes_cache=stock_bytes_cache,
                 )
             if mod.is_plugin:
                 assert mod.plugin_dll is not None
@@ -4375,6 +4992,10 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
             MATERIALS_CONFIG_FILENAME + ".tmp",
             HEAVY_SHADERS_CONFIG_FILENAME,
             HEAVY_SHADERS_CONFIG_FILENAME + ".tmp",
+            VISUAL_OVERHAUL_CONFIG_FILENAME,
+            VISUAL_OVERHAUL_CONFIG_FILENAME + ".tmp",
+            FLOWING_WATER_CONFIG_FILENAME,
+            FLOWING_WATER_CONFIG_FILENAME + ".tmp",
             VEHICLE_OPT_CONFIG_FILENAME,
             VEHICLE_OPT_CONFIG_FILENAME + ".tmp",
             INGAME_CONFIG_FILENAME,
@@ -4411,11 +5032,25 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
                 restored_foreign_winmm = True
 
         # If we preserved a previous third-party version.dll, restore it cleanly on uninstall.
+        # Never restore a misclassified copy of our own runtime host back onto version.dll.
+        removed_self_chainload_host = False
         if preserved_foreign_host is not None:
             backup = game_dir / preserved_foreign_host
             if backup.is_file() and not backup.is_symlink():
-                os.replace(backup, game_dir / HOST_DLL_NAME)
-                restored_foreign_host = True
+                if is_our_runtime_host_dll(backup):
+                    backup.unlink()
+                    removed_self_chainload_host = True
+                else:
+                    os.replace(backup, game_dir / HOST_DLL_NAME)
+                    restored_foreign_host = True
+        fallback_self_backup = game_dir / PRESERVED_FOREIGN_HOST_NAME
+        if (
+            fallback_self_backup.is_file()
+            and not fallback_self_backup.is_symlink()
+            and is_our_runtime_host_dll(fallback_self_backup)
+        ):
+            fallback_self_backup.unlink()
+            removed_self_chainload_host = True
 
         # Clean managed native & community mod folders across both dt_mods/ and mods/.
         all_native_ids = set(managed_mods) | set(managed_native_mods)
@@ -4491,6 +5126,7 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
     return {
         "restored_foreign_host": restored_foreign_host,
         "restored_foreign_winmm": restored_foreign_winmm,
+        "removed_self_chainload_host": removed_self_chainload_host,
     }
 
 
@@ -4625,6 +5261,8 @@ def discover_mod_config_files(
     }
     if mod.id == "vehicle-optimization":
         alias_names.add("dt_vehicle_opt.toml")
+    elif mod.id == "qh400-helicopter":
+        alias_names.add("settings.qh400.toml")
     elif mod.id in ("materials", "textures"):
         alias_names.update({"dt_materials.toml", "settings.textures.toml"})
 

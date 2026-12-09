@@ -132,6 +132,7 @@ class TestHostAndVerify(unittest.TestCase):
             out_dll = Path(td) / "version.dll"
             mod.build_host_dll(out_dll)
             verify.verify_win64_dll(out_dll)
+            self.assertIn(b"Dirt Town Native Mod Loader runtime host", out_dll.read_bytes())
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")
             self.assertEqual(len(exports), 20, f"Expected 20 exports, got {len(exports)}: {exports}")
@@ -144,28 +145,52 @@ class TestHostAndVerify(unittest.TestCase):
         if cxx is None:
             self.skipTest("Host C++20 compiler required for host_core unit suite")
         is_win = sys.platform == "win32"
-        san_flags = [] if is_win else ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        is_clang = "clang" in Path(cxx).name.lower()
+        platform_flags: list[str] = []
+        link_flags: list[str] = []
+        if is_win:
+            if is_clang:
+                platform_flags.extend([
+                    "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+                    "-D_CRT_SECURE_NO_WARNINGS",
+                ])
+                link_flags.append("-Wl,/STACK:8388608")
+            else:
+                link_flags.append("-Wl,--stack,8388608")
+        else:
+            platform_flags.extend(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
         with tempfile.TemporaryDirectory(prefix="dt-host-core-test-") as td:
             exe = Path(td) / ("test_host_core.exe" if is_win else "test_host_core")
-            subprocess.run(
+            comp = subprocess.run(
                 [
                     cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                    *san_flags,
+                    *platform_flags,
                     f"-I{ROOT / 'sdk'}",
                     f"-I{ROOT / 'host'}",
                     str(ROOT / "host/tests/test_host_core.cpp"),
+                    *link_flags,
                     "-o", str(exe),
                 ],
-                check=True,
                 capture_output=True,
                 text=True,
             )
-            proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertEqual(
+                comp.returncode,
+                0,
+                f"host_core compile failed ({comp.returncode}):\n{comp.stdout}\n{comp.stderr}",
+            )
+            proc = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"host_core test failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}",
+            )
             for expected in (
                 "test_mod_status_provider_checks_and_large_manifest",
                 "test_validate_mod_choices_ex_and_patch_overlap",
                 "test_mod_settings_pagination",
                 "test_exe_hash_cache_and_pe_invalidation",
+                "test_own_host_signature_and_instance_event_name",
                 "ALL HOST CORE TESTS PASSED!",
             ):
                 self.assertIn(expected, proc.stdout)

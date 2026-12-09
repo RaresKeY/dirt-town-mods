@@ -23,7 +23,7 @@ jobs:
       - name: Build runtime plugin host (version.dll), non-DXC plugin ZIPs, and sample bundle
         run: |
           python3 host/build.py --out dist/version.dll
-          python3 scripts/build_release.py --host-dll dist/version.dll --only core-optimizations --only multiplayer-optimizations --only ingame-control --only outlines --only resolution-picker --only tow-optimization --bundle --out dist-zips
+          python3 scripts/build_release.py --host-dll dist/version.dll --only asset-overlay --only core-optimizations --only engine-sounds --only ingame-control --only multiplayer-optimizations --only resolution-picker --only tow-optimization --only vehicle-optimization --bundle --out dist-zips
       - name: Upload built version.dll for Windows packaging
         uses: actions/upload-artifact@v4
         with:
