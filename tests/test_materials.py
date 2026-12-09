@@ -394,46 +394,54 @@ class TestMaterialsPipeline(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("dt_materials_build", ROOT / "mods/materials/build.py")
         assert spec and spec.loader
         mat_build = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mat_build)
+        prev_mod = sys.modules.get(spec.name)
+        sys.modules[spec.name] = mat_build
+        try:
+            spec.loader.exec_module(mat_build)
 
-        # Exact block-aligned BC7 mip sizes including 2x2 and 1x1 sub-block mips (16 bytes each).
-        self.assertEqual(mat_build.dtmat_mip_bytes(1024, 1024, 2), 1048576)
-        self.assertEqual(mat_build.dtmat_mip_bytes(4, 4, 2), 16)
-        self.assertEqual(mat_build.dtmat_mip_bytes(2, 2, 2), 16)
-        self.assertEqual(mat_build.dtmat_mip_bytes(1, 1, 2), 16)
-        self.assertEqual(mat_build.dtmat_expected_data_bytes(1024, 1024, 20, 11, 2, 1), 223696160)
-        self.assertEqual(mat_build.dtmat_expected_data_bytes(1024, 1024, 20, 11, 2, 2), 55925120)
+            # Exact block-aligned BC7 mip sizes including 2x2 and 1x1 sub-block mips (16 bytes each).
+            self.assertEqual(mat_build.dtmat_mip_bytes(1024, 1024, 2), 1048576)
+            self.assertEqual(mat_build.dtmat_mip_bytes(4, 4, 2), 16)
+            self.assertEqual(mat_build.dtmat_mip_bytes(2, 2, 2), 16)
+            self.assertEqual(mat_build.dtmat_mip_bytes(1, 1, 2), 16)
+            self.assertEqual(mat_build.dtmat_expected_data_bytes(1024, 1024, 20, 11, 2, 1), 223696160)
+            self.assertEqual(mat_build.dtmat_expected_data_bytes(1024, 1024, 20, 11, 2, 2), 55925120)
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            v1_path = root / "v1.dtmat"
-            v2_path = root / "v2.dtmat"
-            v1_path.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=1))
-            v2_path.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=2))
-            meta1 = mat_build.validate_dtmat_file(v1_path)
-            meta2 = mat_build.validate_dtmat_file(v2_path)
-            core._validate_dtmat_file(v1_path)
-            core._validate_dtmat_file(v2_path)
-            self.assertEqual(meta1["version"], 1)
-            self.assertEqual(meta2["version"], 2)
-            # 16x16 BC7 one layer: 256 + 64 + 16 + 16 + 16 = 368 B; x20 layers x2 arrays = 14720 B.
-            self.assertEqual(meta2["data_bytes"], 14720)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                v1_path = root / "v1.dtmat"
+                v2_path = root / "v2.dtmat"
+                v1_path.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=1))
+                v2_path.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=2))
+                meta1 = mat_build.validate_dtmat_file(v1_path)
+                meta2 = mat_build.validate_dtmat_file(v2_path)
+                core._validate_dtmat_file(v1_path)
+                core._validate_dtmat_file(v2_path)
+                self.assertEqual(meta1["version"], 1)
+                self.assertEqual(meta2["version"], 2)
+                # 16x16 BC7 one layer: 256 + 64 + 16 + 16 + 16 = 368 B; x20 layers x2 arrays = 14720 B.
+                self.assertEqual(meta2["data_bytes"], 14720)
 
-            # Reject unsupported version 3 and mismatched v2 payload byte count.
-            bad_ver = root / "bad_ver.dtmat"
-            bad_ver.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=3))
-            with self.assertRaisesRegex(ValueError, "Invalid materials.dtmat header"):
-                mat_build.validate_dtmat_file(bad_ver)
-            with self.assertRaises(ValueError):
-                core._validate_dtmat_file(bad_ver)
+                # Reject unsupported version 3 and mismatched v2 payload byte count.
+                bad_ver = root / "bad_ver.dtmat"
+                bad_ver.write_bytes(_make_synthetic_dtmat(width=16, layers=20, version=3))
+                with self.assertRaisesRegex(ValueError, "Invalid materials.dtmat header"):
+                    mat_build.validate_dtmat_file(bad_ver)
+                with self.assertRaises(ValueError):
+                    core._validate_dtmat_file(bad_ver)
 
-            bad_sz = root / "bad_sz.dtmat"
-            # v2 header with v1 RGBA8 payload size must be rejected.
-            bad_sz.write_bytes(struct.pack("<4s7I", b"DTMT", 2, 16, 16, 20, 5, 2, meta1["data_bytes"]) + b"\x00" * meta1["data_bytes"])
-            with self.assertRaisesRegex(ValueError, "Invalid materials.dtmat header"):
-                mat_build.validate_dtmat_file(bad_sz)
-            with self.assertRaises(ValueError):
-                core._validate_dtmat_file(bad_sz)
+                bad_sz = root / "bad_sz.dtmat"
+                # v2 header with v1 RGBA8 payload size must be rejected.
+                bad_sz.write_bytes(struct.pack("<4s7I", b"DTMT", 2, 16, 16, 20, 5, 2, meta1["data_bytes"]) + b"\x00" * meta1["data_bytes"])
+                with self.assertRaisesRegex(ValueError, "Invalid materials.dtmat header"):
+                    mat_build.validate_dtmat_file(bad_sz)
+                with self.assertRaises(ValueError):
+                    core._validate_dtmat_file(bad_sz)
+        finally:
+            if prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev_mod
 
     def test_material_runtime_dll_builds_freestanding_and_clean(self):
         with tempfile.TemporaryDirectory() as td:
@@ -724,28 +732,35 @@ int main() {
         spec = importlib.util.spec_from_file_location("dt_build_release", ROOT / "scripts/build_release.py")
         assert spec and spec.loader
         br = importlib.util.module_from_spec(spec)
+        prev_mod = sys.modules.get(spec.name)
         sys.modules[spec.name] = br
-        spec.loader.exec_module(br)
+        try:
+            spec.loader.exec_module(br)
 
-        manifest = {
-            "id": "materials",
-            "steam_build_id": "27184849",
-            "supported_steam_builds": ["27184849", "27140130"],
-            "shader_pack": {"patches_dir": "patches"},
-        }
-        with self.assertRaises(ValueError):
-            br.verify_shader_pack_multi_build_coverage(manifest, ["mod.json", "patches/terrain_fs.dxilpatch"])
+            manifest = {
+                "id": "materials",
+                "steam_build_id": "27184849",
+                "supported_steam_builds": ["27184849", "27140130"],
+                "shader_pack": {"patches_dir": "patches"},
+            }
+            with self.assertRaises(ValueError):
+                br.verify_shader_pack_multi_build_coverage(manifest, ["mod.json", "patches/terrain_fs.dxilpatch"])
 
-        # Succeeds when legacy .27140130.dxilpatch coverage is present or dev override is explicitly passed.
-        br.verify_shader_pack_multi_build_coverage(
-            manifest,
-            ["mod.json", "patches/terrain_fs.dxilpatch", "patches/mesh_fs.27140130.dxilpatch"],
-        )
-        br.verify_shader_pack_multi_build_coverage(
-            manifest,
-            ["mod.json", "patches/terrain_fs.dxilpatch"],
-            allow_single_build_dev=True,
-        )
+            # Succeeds when legacy .27140130.dxilpatch coverage is present or dev override is explicitly passed.
+            br.verify_shader_pack_multi_build_coverage(
+                manifest,
+                ["mod.json", "patches/terrain_fs.dxilpatch", "patches/mesh_fs.27140130.dxilpatch"],
+            )
+            br.verify_shader_pack_multi_build_coverage(
+                manifest,
+                ["mod.json", "patches/terrain_fs.dxilpatch"],
+                allow_single_build_dev=True,
+            )
+        finally:
+            if prev_mod is None:
+                sys.modules.pop(spec.name, None)
+            else:
+                sys.modules[spec.name] = prev_mod
 
 
 if __name__ == "__main__":

@@ -14,8 +14,11 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
+import stat
+import struct
 import sys
 import tempfile
+import time
 from typing import Any
 import zipfile
 
@@ -59,9 +62,11 @@ PRESERVED_FOREIGN_WINMM_NAME = "dt_backup_winmm.dll"
 NATIVE_ISOLATED_MODS_DIR = "dt_mods"
 OVERLAYS_DIR_NAME = "dt_overlays"
 LOG_FILENAME = "dt_mod_loader.log"
+EXE_HASH_CACHE_FILENAME = ".dt_exe_hash.cache"
+RACILY_CLEAN_WINDOW_NS = 2_000_000_000  # Classic git/make 2s racily-clean guard for stock stat cache
 SOFT_STOCK_FILES = frozenset({"data.pack"})
 CHAINLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.dll$", re.IGNORECASE)
-_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+_HASH_CACHE: dict[tuple[str, int, int, int], str] = {}
 PROTON_DLL_OVERRIDES_RE = re.compile(r"^\[Software\\\\Wine\\\\DllOverrides\](?:\s+\d+)?\s*$", re.IGNORECASE)
 PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNORECASE)
 PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
@@ -257,10 +262,18 @@ class GameStatus:
     active_non_native: tuple[str, ...] = ()
 
 
-def cached_sha256_file(path: Path) -> str:
-    """Stat-keyed SHA-256 helper so repeated UI refreshes don't re-hash 300 MiB data.pack."""
+def _stat_is_settled(st: os.stat_result, now_ns: int) -> bool:
+    """Return True when a file's mtime is strictly outside the 2-second racily-clean window."""
+    return st.st_mtime_ns <= (now_ns - RACILY_CLEAN_WINDOW_NS)
+
+
+def cached_sha256_file(path: Path, *, now_ns: int | None = None) -> str:
+    """Stat-keyed SHA-256 helper with a racily-clean guard so repeated UI refreshes don't re-hash 300 MiB data.pack."""
     st = path.stat()
-    key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    eff_now = time.time_ns() if now_ns is None else now_ns
+    if not _stat_is_settled(st, eff_now):
+        return sha256_file(path)
+    key = (str(path.resolve()), st.st_mtime_ns, st.st_size, st.st_ino)
     cached = _HASH_CACHE.get(key)
     if cached is not None:
         return cached
@@ -268,6 +281,52 @@ def cached_sha256_file(path: Path) -> str:
     if len(_HASH_CACHE) >= 256:
         _HASH_CACHE.clear()
     _HASH_CACHE[key] = digest
+    return digest
+
+
+def _lstat_regular(path: Path) -> os.stat_result | None:
+    """Single-syscall lstat: returns stat_result for a regular non-symlink file, None if missing/non-regular, raises on symlink."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _resolve_stock_file_sha256(
+    path: Path,
+    rel_name: str,
+    prev_stock_fps: dict[str, Any] | None,
+    out_stock_fps: dict[str, list[Any]] | None,
+    *,
+    now_ns: int,
+    full_verify: bool = False,
+    st: os.stat_result | None = None,
+) -> str:
+    """Resolve a stock depot file's SHA-256 using persistent stat fingerprints when outside the racily-clean window."""
+    if st is None:
+        st = path.stat()
+    settled = _stat_is_settled(st, now_ns)
+    if not full_verify and settled and isinstance(prev_stock_fps, dict):
+        rec = prev_stock_fps.get(rel_name)
+        if (
+            isinstance(rec, list)
+            and len(rec) == 4
+            and rec[0] == st.st_size
+            and rec[1] == st.st_mtime_ns
+            and rec[2] == st.st_ino
+            and isinstance(rec[3], str)
+            and len(rec[3]) == 64
+        ):
+            digest = rec[3]
+            if out_stock_fps is not None:
+                out_stock_fps[rel_name] = [st.st_size, st.st_mtime_ns, st.st_ino, digest]
+            return digest
+    digest = sha256_file(path) if (full_verify or not settled) else cached_sha256_file(path, now_ns=now_ns)
+    if settled and out_stock_fps is not None:
+        out_stock_fps[rel_name] = [st.st_size, st.st_mtime_ns, st.st_ino, digest]
     return digest
 
 
@@ -617,7 +676,16 @@ def _remove_empty_parents(start_dir: Path, stop_at: Path) -> None:
             break
 
 
-def _sync_directory_atomic(src_dir: Path, dst_dir: Path, *, exclude_names: frozenset[str] = frozenset()) -> None:
+def _sync_directory_atomic(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    exclude_names: frozenset[str] = frozenset(),
+    prev_fps: dict[str, Any] | None = None,
+    out_fps: dict[str, list[Any]] | None = None,
+    key_prefix: str = "",
+    full_verify: bool = False,
+) -> None:
     """Atomically mirror regular files from src_dir to dst_dir without clobbering symlinks."""
     if dst_dir.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink directory: {dst_dir}")
@@ -638,7 +706,18 @@ def _sync_directory_atomic(src_dir: Path, dst_dir: Path, *, exclude_names: froze
         target = dst_dir / rel
         if target.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink: {target}")
-        atomic_copy_file(path, target)
+        if prev_fps is not None or out_fps is not None:
+            _copy_file_incremental(
+                path,
+                target,
+                f"{key_prefix}{rel.as_posix()}",
+                prev_fps,
+                out_fps,
+                full_verify=full_verify,
+                tag="sync",
+            )
+        else:
+            atomic_copy_file(path, target, force_rewrite=full_verify)
 
     # Remove stale files left from a prior version of this same managed directory.
     for existing in sorted(dst_dir.rglob("*"), reverse=True):
@@ -860,18 +939,73 @@ def remove_proton_dll_override(game_dir: Path, *, search_steam_roots: bool = Tru
     return user_reg
 
 
-def atomic_copy_file(src: Path, dst: Path) -> None:
+def atomic_copy_file(src: Path, dst: Path, *, force_rewrite: bool = False) -> None:
     """Stream-copy a large file (e.g. 214 MiB materials.dtmat) atomically, skipping if already identical."""
     if dst.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink: {dst}")
     src_size = src.stat().st_size
-    if dst.is_file() and dst.stat().st_size == src_size and sha256_file(dst) == sha256_file(src):
+    if not force_rewrite and dst.is_file() and dst.stat().st_size == src_size and sha256_file(dst) == sha256_file(src):
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".dt-tmp")
     with src.open("rb") as fin, tmp.open("wb") as fout:
         shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
     os.replace(tmp, dst)
+
+
+def _copy_file_incremental(
+    src: Path,
+    dst: Path,
+    rel_key: str,
+    prev_fps: dict[str, Any] | None,
+    out_fps: dict[str, list[Any]] | None,
+    *,
+    full_verify: bool = False,
+    tag: str = "",
+    src_id: str | None = None,
+) -> bool:
+    """Copy src -> dst atomically, skipping read/hash/write when stored stat fingerprint matches live stat.
+
+    Returns True if dst was copied/verified on disk, False if skipped via fingerprint hit.
+    """
+    dst_st = _lstat_regular(dst)
+    try:
+        src_st = os.lstat(src)
+    except OSError as exc:
+        raise ValueError(f"Missing or invalid source file: {src}") from exc
+    if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+        raise ValueError(f"Missing or invalid source file: {src}")
+    src_key = src_id if src_id is not None else str(src)
+    extra_tag = f"{tag}|{src_key}" if tag else src_key
+    if not full_verify and dst_st is not None and isinstance(prev_fps, dict):
+        prev = prev_fps.get(rel_key)
+        if (
+            isinstance(prev, list)
+            and len(prev) == 7
+            and prev[0] == src_st.st_size
+            and prev[1] == src_st.st_mtime_ns
+            and prev[2] == src_st.st_ino
+            and prev[3] == dst_st.st_size
+            and prev[4] == dst_st.st_mtime_ns
+            and prev[5] == dst_st.st_ino
+            and prev[6] == extra_tag
+        ):
+            if out_fps is not None:
+                out_fps[rel_key] = list(prev)
+            return False
+    atomic_copy_file(src, dst, force_rewrite=full_verify)
+    if out_fps is not None:
+        after_st = os.lstat(dst)
+        out_fps[rel_key] = [
+            src_st.st_size,
+            src_st.st_mtime_ns,
+            src_st.st_ino,
+            after_st.st_size,
+            after_st.st_mtime_ns,
+            after_st.st_ino,
+            extra_tag,
+        ]
+    return True
 
 
 def _validate_dtmat_file(path: Path) -> None:
@@ -884,7 +1018,6 @@ def _validate_dtmat_file(path: Path) -> None:
         hdr = stream.read(32)
     if hdr[:4] != DTMAT_MAGIC:
         raise ValueError(f"Invalid GPU material atlas magic in {path.name}")
-    import struct
     _, version, width, height, layers, mips, arrays, data_bytes = struct.unpack("<8I", hdr)
     if version not in (1, 2) or width != height or width < 16 or width > 2048 or (width & (width - 1)) != 0:
         raise ValueError(f"Invalid GPU material atlas dimensions in {path.name}")
@@ -2302,11 +2435,44 @@ def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str =
             return load_pkg_metadata(dest_dir)
 
 
-def _check_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]:
+def _check_stock_files(
+    game_dir: Path,
+    stock_files: dict[str, str],
+    *,
+    prev_stock_fps: dict[str, Any] | None = None,
+    out_stock_fps: dict[str, list[Any]] | None = None,
+    known_hashes: dict[str, str] | None = None,
+    out_digests: dict[str, str] | None = None,
+    now_ns: int | None = None,
+    full_verify: bool = False,
+) -> list[str]:
     bad: list[str] = []
+    eff_now = time.time_ns() if now_ns is None else now_ns
     for name, digest in stock_files.items():
         target = game_dir / name
-        if not target.is_file() or target.is_symlink() or cached_sha256_file(target) != digest:
+        try:
+            st = os.lstat(target)
+        except OSError:
+            bad.append(name)
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            bad.append(name)
+            continue
+        if known_hashes is not None and name in known_hashes:
+            actual = known_hashes[name]
+        else:
+            actual = _resolve_stock_file_sha256(
+                target,
+                name,
+                prev_stock_fps,
+                out_stock_fps,
+                now_ns=eff_now,
+                full_verify=full_verify,
+                st=st,
+            )
+        if out_digests is not None:
+            out_digests[name] = actual
+        if actual != digest:
             bad.append(name)
     return bad
 
@@ -2505,9 +2671,9 @@ def inspect_game(
         if dp_expected and dp_path.is_file() and not dp_path.is_symlink():
             data_pack_modified = cached_sha256_file(dp_path) != dp_expected
         if check_all_files:
-            missing = _check_stock_files(game_dir, stock_manifest)
+            missing = _check_stock_files(game_dir, stock_manifest, full_verify=True)
     elif check_all_files:
-        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, STOCK_MANIFEST))
+        missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, STOCK_MANIFEST), full_verify=True)
 
     all_managed_in_mods = set(managed_mods) | set(managed_community_mods)
     has_managed_winmm = any(f.lower() == WINMM_DLL_NAME for f in managed_winmm_files)
@@ -2744,8 +2910,39 @@ def _format_site_edits_toml(ordered_overlays: list[ModPackage]) -> str:
     return "\n".join(lines)
 
 
+def _inspect_dxil_patch_file_header(path: Path) -> dict[str, object]:
+    """Read and validate only the 80-byte DTDP0001 header from a .dxilpatch file."""
+    st_size = path.stat().st_size
+    if st_size < dxilpatch._HEADER_SIZE:
+        raise ValueError("DXIL patch is truncated")
+    with path.open("rb") as fh:
+        hdr = fh.read(dxilpatch._HEADER_SIZE)
+    magic, stock_sha, target_sha, target_size, comp_len = struct.unpack_from(dxilpatch._HEADER_FMT, hdr, 0)
+    if magic != dxilpatch.DXIL_PATCH_MAGIC:
+        raise ValueError(f"Unsupported DXIL patch magic: {magic!r}")
+    if dxilpatch._HEADER_SIZE + comp_len != st_size:
+        raise ValueError("DXIL patch length mismatch")
+    if target_size > 16 * 1024 * 1024:
+        raise ValueError("DXIL patch target size exceeds 16 MiB safety limit")
+    return {
+        "stock_sha256": stock_sha.hex(),
+        "target_sha256": target_sha.hex(),
+        "target_size": target_size,
+        "patch_bytes": st_size,
+    }
+
+
 def _select_shader_patches_from_list(
-    mod: ModPackage, rel_patches: tuple[str, ...], game_dir: Path, build_id: str | None
+    mod: ModPackage,
+    rel_patches: tuple[str, ...],
+    game_dir: Path,
+    build_id: str | None,
+    *,
+    stock_digests: dict[str, str] | None = None,
+    prev_stock_fps: dict[str, Any] | None = None,
+    out_stock_fps: dict[str, list[Any]] | None = None,
+    now_ns: int | None = None,
+    full_verify: bool = False,
 ) -> dict[str, Path]:
     """Select the matching .dxilpatch per shader stem for the target game build (with hash fallback)."""
     grouped: dict[str, dict[str | None, Path]] = {}
@@ -2758,6 +2955,7 @@ def _select_shader_patches_from_list(
         grouped.setdefault(stem, {})[patch_build] = patch_path
 
     stock_shaders_dir = game_dir / "shaders"
+    eff_now = time.time_ns() if now_ns is None else now_ns
     selected: dict[str, Path] = {}
     for stem, variants in sorted(grouped.items()):
         stock_shader = stock_shaders_dir / f"{stem}.dxil"
@@ -2770,72 +2968,357 @@ def _select_shader_patches_from_list(
             chosen = next(iter(variants.values()))
         # If multiple build deltas exist, prefer any variant whose stock SHA-256 matches the local shader.
         if len(variants) > 1:
-            stock_digest = sha256_file(stock_shader)
-            chosen_meta = dxilpatch.inspect_dxil_patch(chosen.read_bytes())
+            rel_stock = f"shaders/{stem}.dxil"
+            stock_digest = stock_digests.get(rel_stock) if stock_digests is not None else None
+            if stock_digest is None:
+                stock_digest = _resolve_stock_file_sha256(
+                    stock_shader,
+                    rel_stock,
+                    prev_stock_fps,
+                    out_stock_fps,
+                    now_ns=eff_now,
+                    full_verify=full_verify,
+                )
+                if stock_digests is not None:
+                    stock_digests[rel_stock] = stock_digest
+            chosen_meta = _inspect_dxil_patch_file_header(chosen)
             if chosen_meta["stock_sha256"] != stock_digest:
                 for cand in variants.values():
-                    if dxilpatch.inspect_dxil_patch(cand.read_bytes())["stock_sha256"] == stock_digest:
+                    if _inspect_dxil_patch_file_header(cand)["stock_sha256"] == stock_digest:
                         chosen = cand
                         break
         selected[stem] = chosen
     return selected
 
 
-def _select_shader_patches(mod: ModPackage, game_dir: Path, build_id: str | None) -> dict[str, Path]:
+def _select_shader_patches(
+    mod: ModPackage,
+    game_dir: Path,
+    build_id: str | None,
+    *,
+    stock_digests: dict[str, str] | None = None,
+    prev_stock_fps: dict[str, Any] | None = None,
+    out_stock_fps: dict[str, list[Any]] | None = None,
+    now_ns: int | None = None,
+    full_verify: bool = False,
+) -> dict[str, Path]:
     assert mod.shader_pack is not None
-    return _select_shader_patches_from_list(mod, mod.shader_pack.patch_files, game_dir, build_id)
+    return _select_shader_patches_from_list(
+        mod,
+        mod.shader_pack.patch_files,
+        game_dir,
+        build_id,
+        stock_digests=stock_digests,
+        prev_stock_fps=prev_stock_fps,
+        out_stock_fps=out_stock_fps,
+        now_ns=now_ns,
+        full_verify=full_verify,
+    )
 
 
 def _reconstruct_patch_set(
-    mod: ModPackage, rel_patches: tuple[str, ...], game_dir: Path, shaders_dst: Path, build_id: str | None
+    mod: ModPackage,
+    rel_patches: tuple[str, ...],
+    game_dir: Path,
+    shaders_dst: Path,
+    build_id: str | None,
+    *,
+    preselected: dict[str, Path] | None = None,
+    prev_deployed_fps: dict[str, Any] | None = None,
+    out_deployed_fps: dict[str, list[Any]] | None = None,
+    full_verify: bool = False,
+    stock_digests: dict[str, str] | None = None,
+    prev_stock_fps: dict[str, Any] | None = None,
+    out_stock_fps: dict[str, list[Any]] | None = None,
+    now_ns: int | None = None,
 ) -> None:
     stock_shaders_dir = game_dir / "shaders"
-    reconstructed: dict[str, bytes] = {}
-    for stem, patch_path in _select_shader_patches_from_list(mod, rel_patches, game_dir, build_id).items():
-        stock_shader = stock_shaders_dir / f"{stem}.dxil"
-        reconstructed[f"{stem}.dxil"] = dxilpatch.apply_dxil_patch(
+    selected = (
+        preselected
+        if preselected is not None
+        else _select_shader_patches_from_list(
+            mod,
+            rel_patches,
+            game_dir,
+            build_id,
+            stock_digests=stock_digests,
+            prev_stock_fps=prev_stock_fps,
+            out_stock_fps=out_stock_fps,
+            now_ns=now_ns,
+            full_verify=full_verify,
+        )
+    )
+    prev_map = prev_deployed_fps if isinstance(prev_deployed_fps, dict) else {}
+    desired_names: set[str] = set()
+    skipped_fps: dict[str, list[Any]] = {}
+    to_write: dict[str, tuple[bytes, str, str, os.stat_result, os.stat_result]] = {}
+    shaders_rel_prefix = shaders_dst.relative_to(game_dir).as_posix()
+
+    for stem, patch_path in selected.items():
+        fname = f"{stem}.dxil"
+        desired_names.add(fname)
+        stock_shader = stock_shaders_dir / fname
+        try:
+            patch_st = os.lstat(patch_path)
+        except OSError as exc:
+            raise ValueError(f"Missing or invalid shader patch {patch_path} in {mod.name}") from exc
+        if stat.S_ISLNK(patch_st.st_mode) or not stat.S_ISREG(patch_st.st_mode):
+            raise ValueError(f"Missing or invalid shader patch {patch_path} in {mod.name}")
+        try:
+            stock_st = os.lstat(stock_shader)
+        except OSError as exc:
+            raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}") from exc
+        if stat.S_ISLNK(stock_st.st_mode) or not stat.S_ISREG(stock_st.st_mode):
+            raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
+        dst_file = shaders_dst / fname
+        dst_st = _lstat_regular(dst_file)
+
+        rel_key = f"{shaders_rel_prefix}/{fname}"
+        patch_id = str(patch_path)
+        prev_fp = prev_map.get(rel_key)
+        if (
+            not full_verify
+            and dst_st is not None
+            and isinstance(prev_fp, list)
+            and len(prev_fp) == 11
+            and prev_fp[0] == "dxil"
+            and prev_fp[1] == patch_id
+            and prev_fp[2] == patch_st.st_size
+            and prev_fp[3] == patch_st.st_mtime_ns
+            and prev_fp[4] == patch_st.st_ino
+            and prev_fp[5] == stock_st.st_size
+            and prev_fp[6] == stock_st.st_mtime_ns
+            and prev_fp[7] == stock_st.st_ino
+            and prev_fp[8] == dst_st.st_size
+            and prev_fp[9] == dst_st.st_mtime_ns
+            and prev_fp[10] == dst_st.st_ino
+        ):
+            skipped_fps[rel_key] = list(prev_fp)
+            continue
+
+        reconstructed_bytes = dxilpatch.apply_dxil_patch(
             stock_shader.read_bytes(), patch_path.read_bytes()
         )
+        to_write[fname] = (reconstructed_bytes, rel_key, patch_id, patch_st, stock_st)
+
     shaders_dst.mkdir(parents=True, exist_ok=True)
-    for existing in list(shaders_dst.glob("*.dxil")):
-        if existing.name not in reconstructed and not existing.is_symlink():
-            existing.unlink()
-    for fname, dxil_bytes in reconstructed.items():
-        atomic_write(shaders_dst / fname, dxil_bytes)
+    with os.scandir(shaders_dst) as it:
+        for entry in it:
+            if entry.name.endswith(".dxil") and entry.name not in desired_names and not entry.is_symlink():
+                os.unlink(entry.path)
+    if out_deployed_fps is not None:
+        out_deployed_fps.update(skipped_fps)
+    for fname, (dxil_bytes, rel_key, patch_id, patch_st, stock_st) in to_write.items():
+        target = shaders_dst / fname
+        atomic_write(target, dxil_bytes)
+        if out_deployed_fps is not None:
+            after_st = os.lstat(target)
+            out_deployed_fps[rel_key] = [
+                "dxil",
+                patch_id,
+                patch_st.st_size,
+                patch_st.st_mtime_ns,
+                patch_st.st_ino,
+                stock_st.st_size,
+                stock_st.st_mtime_ns,
+                stock_st.st_ino,
+                after_st.st_size,
+                after_st.st_mtime_ns,
+                after_st.st_ino,
+            ]
 
 
-def _deploy_shader_pack(mod: ModPackage, game_dir: Path, dst: Path, build_id: str | None = None) -> None:
+def _deploy_shader_pack(
+    mod: ModPackage,
+    game_dir: Path,
+    dst: Path,
+    build_id: str | None = None,
+    *,
+    preselected_main: dict[str, Path] | None = None,
+    preselected_proc: dict[str, Path] | None = None,
+    prev_deployed_fps: dict[str, Any] | None = None,
+    out_deployed_fps: dict[str, list[Any]] | None = None,
+    full_verify: bool = False,
+    stock_digests: dict[str, str] | None = None,
+    prev_stock_fps: dict[str, Any] | None = None,
+    out_stock_fps: dict[str, list[Any]] | None = None,
+    now_ns: int | None = None,
+) -> None:
     assert mod.shader_pack is not None
     sp = mod.shader_pack
-    _reconstruct_patch_set(mod, sp.patch_files, game_dir, dst / "shaders", build_id)
+    _reconstruct_patch_set(
+        mod,
+        sp.patch_files,
+        game_dir,
+        dst / "shaders",
+        build_id,
+        preselected=preselected_main,
+        prev_deployed_fps=prev_deployed_fps,
+        out_deployed_fps=out_deployed_fps,
+        full_verify=full_verify,
+        stock_digests=stock_digests,
+        prev_stock_fps=prev_stock_fps,
+        out_stock_fps=out_stock_fps,
+        now_ns=now_ns,
+    )
     if sp.procedural_patch_files:
-        _reconstruct_patch_set(mod, sp.procedural_patch_files, game_dir, dst / "shaders_procedural", build_id)
+        _reconstruct_patch_set(
+            mod,
+            sp.procedural_patch_files,
+            game_dir,
+            dst / "shaders_procedural",
+            build_id,
+            preselected=preselected_proc,
+            prev_deployed_fps=prev_deployed_fps,
+            out_deployed_fps=out_deployed_fps,
+            full_verify=full_verify,
+            stock_digests=stock_digests,
+            prev_stock_fps=prev_stock_fps,
+            out_stock_fps=out_stock_fps,
+            now_ns=now_ns,
+        )
 
-    atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
+    rel_mod_json = (dst / "mod.json").relative_to(game_dir).as_posix()
+    _copy_file_incremental(
+        mod.root_dir / "mod.json",
+        dst / "mod.json",
+        rel_mod_json,
+        prev_deployed_fps,
+        out_deployed_fps,
+        full_verify=full_verify,
+        tag="manifest",
+    )
     if sp.mod_toml:
-        atomic_write(dst / "mod.toml", (mod.root_dir / PurePosixPath(sp.mod_toml)).read_bytes())
+        rel_mod_toml = (dst / "mod.toml").relative_to(game_dir).as_posix()
+        _copy_file_incremental(
+            mod.root_dir / PurePosixPath(sp.mod_toml),
+            dst / "mod.toml",
+            rel_mod_toml,
+            prev_deployed_fps,
+            out_deployed_fps,
+            full_verify=full_verify,
+            tag="mod_toml",
+        )
 
     atlas_dst = dst / "materials.dtmat"
     if sp.atlas:
-        atomic_copy_file(mod.root_dir / PurePosixPath(sp.atlas), atlas_dst)
+        rel_atlas = atlas_dst.relative_to(game_dir).as_posix()
+        _copy_file_incremental(
+            mod.root_dir / PurePosixPath(sp.atlas),
+            atlas_dst,
+            rel_atlas,
+            prev_deployed_fps,
+            out_deployed_fps,
+            full_verify=full_verify,
+            tag="atlas",
+        )
     elif atlas_dst.is_file() and not atlas_dst.is_symlink():
         atlas_dst.unlink()
 
 
-def _verified_providers(mod: ModPackage, game_dir: Path, provider_paths: dict[str, Path | None]) -> dict[str, bytes]:
-    providers = {}
+@dataclass(frozen=True)
+class _ProviderPlan:
+    filename: str
+    expected_sha256: str
+    skip_write: bool
+    content: bytes | None
+    fingerprint: list[Any]  # [src_path, src_size, src_mtime_ns, src_ino, expected_sha256, dst_size, dst_mtime_ns, dst_ino]
+
+
+def _verified_providers(
+    mod: ModPackage,
+    game_dir: Path,
+    provider_paths: dict[str, Path | None],
+    *,
+    prev_provider_fps: dict[str, Any] | None = None,
+    full_verify: bool = False,
+) -> dict[str, _ProviderPlan]:
+    providers: dict[str, _ProviderPlan] = {}
+    prev_map = prev_provider_fps if isinstance(prev_provider_fps, dict) else {}
     for spec in mod.providers:
+        dst = game_dir / spec.filename
+        if dst.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {dst}")
+        dst_st = dst.stat() if dst.is_file() else None
+        prev_rec = prev_map.get(spec.filename)
+        valid_prev = isinstance(prev_rec, list) and len(prev_rec) == 8
+
         supplied = provider_paths.get(spec.id)
         if supplied is not None:
+            resolved_src = supplied.expanduser().resolve()
+            if not resolved_src.is_file():
+                raise ValueError(f"Provider DLL not found: {resolved_src}")
+            src_st = resolved_src.stat()
+            src_str = str(resolved_src)
+            if (
+                not full_verify
+                and dst_st is not None
+                and valid_prev
+                and prev_rec[0] == src_str
+                and prev_rec[1] == src_st.st_size
+                and prev_rec[2] == src_st.st_mtime_ns
+                and prev_rec[3] == src_st.st_ino
+                and prev_rec[4] == spec.sha256
+                and prev_rec[5] == dst_st.st_size
+                and prev_rec[6] == dst_st.st_mtime_ns
+                and prev_rec[7] == dst_st.st_ino
+            ):
+                providers[spec.filename] = _ProviderPlan(
+                    filename=spec.filename,
+                    expected_sha256=spec.sha256,
+                    skip_write=True,
+                    content=None,
+                    fingerprint=list(prev_rec),
+                )
+                continue
             name, content = read_verified_provider(
-                supplied.expanduser().resolve(), spec.filename, spec.sha256, spec.label
+                resolved_src, spec.filename, spec.sha256, spec.label
             )
-            providers[name] = content
+            providers[name] = _ProviderPlan(
+                filename=name,
+                expected_sha256=spec.sha256,
+                skip_write=False,
+                content=content,
+                fingerprint=[src_str, src_st.st_size, src_st.st_mtime_ns, src_st.st_ino, spec.sha256, 0, 0, 0],
+            )
             continue
-        existing = game_dir / spec.filename
-        if existing.is_file() and not existing.is_symlink() and sha256_file(existing) == spec.sha256:
-            providers[spec.filename] = existing.read_bytes()
-            continue
+
+        if dst_st is not None:
+            if (
+                not full_verify
+                and valid_prev
+                and prev_rec[4] == spec.sha256
+                and prev_rec[5] == dst_st.st_size
+                and prev_rec[6] == dst_st.st_mtime_ns
+                and prev_rec[7] == dst_st.st_ino
+            ):
+                providers[spec.filename] = _ProviderPlan(
+                    filename=spec.filename,
+                    expected_sha256=spec.sha256,
+                    skip_write=True,
+                    content=None,
+                    fingerprint=list(prev_rec),
+                )
+                continue
+            if sha256_file(dst) == spec.sha256:
+                if full_verify:
+                    providers[spec.filename] = _ProviderPlan(
+                        filename=spec.filename,
+                        expected_sha256=spec.sha256,
+                        skip_write=False,
+                        content=dst.read_bytes(),
+                        fingerprint=["", 0, 0, 0, spec.sha256, 0, 0, 0],
+                    )
+                else:
+                    providers[spec.filename] = _ProviderPlan(
+                        filename=spec.filename,
+                        expected_sha256=spec.sha256,
+                        skip_write=True,
+                        content=None,
+                        fingerprint=["", 0, 0, 0, spec.sha256, dst_st.st_size, dst_st.st_mtime_ns, dst_st.st_ino],
+                    )
+                continue
+
         if spec.required:
             raise ValueError(
                 f"{mod.name} requires {spec.label} ({spec.filename}). "
@@ -2899,6 +3382,7 @@ def deploy_to_steam(
     overlay_order: list[str] | None = None,
     profile_dir: Path | None = None,
     allow_unknown_build_survival: bool = True,
+    full_verify: bool = False,
 ) -> dict:
     """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
     game_dir = game_dir.expanduser().resolve()
@@ -2915,10 +3399,76 @@ def deploy_to_steam(
     check_mod_requirements(enabled_mods)
 
     with operation_lock(data_dir):
+        now_ns = time.time_ns()
+
+        # Read previous deployment state up front so stock/provider/file fingerprints and stale cleanup carry forward.
+        prev_native_mods: set[str] = set()
+        prev_native_dir_name = "mods"
+        prev_providers: set[str] = set()
+        prev_proxy_version_dlls: set[str] = set()
+        prev_winmm_files: list[str] = []
+        prev_overlays: set[str] = set()
+        prev_community_mods: set[str] = set()
+        prev_official_mods: set[str] = set()
+        prev_maps: set[str] = set()
+        prev_profile_dir: Path | None = None
+        prev_host_sha: str | None = None
+        preserved_foreign_host: str | None = None
+        preserved_foreign_sha: str | None = None
+        preserved_foreign_winmm: str | None = None
+        prev_stock_fps: dict[str, Any] = {}
+        prev_provider_fps: dict[str, Any] = {}
+        prev_deployed_fps: dict[str, Any] = {}
+        state_path = game_dir / STATE_FILENAME
+        if state_path.is_file() and not state_path.is_symlink():
+            try:
+                old = json.loads(state_path.read_text(encoding="utf-8"))
+                prev_native_mods = set(old.get("managed_native_mods", old.get("managed_mods", [])))
+                nmd = old.get("native_mods_dir")
+                if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
+                    prev_native_dir_name = nmd
+                prev_providers = set(old.get("managed_providers", []))
+                prev_proxy_version_dlls = {d for d in old.get("managed_proxy_version_dlls", []) if isinstance(d, str)}
+                prev_winmm_files = [f for f in old.get("managed_winmm_files", []) if isinstance(f, str)]
+                prev_overlays = {o for o in old.get("managed_overlays", []) if isinstance(o, str)}
+                prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
+                prev_official_mods = {o for o in old.get("managed_official_mods", []) if isinstance(o, str)}
+                prev_maps = {m for m in old.get("managed_maps", []) if isinstance(m, str)}
+                if isinstance(old.get("profile_dir"), str):
+                    p_cand = Path(old["profile_dir"])
+                    if p_cand.is_dir() and not p_cand.is_symlink():
+                        prev_profile_dir = p_cand.resolve()
+                prev_host_sha = old.get("host_sha256")
+                pf = old.get("preserved_foreign_host")
+                if isinstance(pf, str) and (game_dir / pf).is_file() and not (game_dir / pf).is_symlink():
+                    preserved_foreign_host = pf
+                    preserved_foreign_sha = old.get("preserved_foreign_host_sha256")
+                pw = old.get("preserved_foreign_winmm")
+                if isinstance(pw, str) and (game_dir / pw).is_file() and not (game_dir / pw).is_symlink():
+                    preserved_foreign_winmm = pw
+                if isinstance(old.get("stock_fingerprints"), dict):
+                    prev_stock_fps = old["stock_fingerprints"]
+                if isinstance(old.get("provider_fingerprints"), dict):
+                    prev_provider_fps = old["provider_fingerprints"]
+                if isinstance(old.get("deployed_fingerprints"), dict):
+                    prev_deployed_fps = old["deployed_fingerprints"]
+            except (OSError, json.JSONDecodeError):
+                pass
+
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
             raise ValueError(f"dirttown.exe not found in {game_dir}")
-        exe_hash = cached_sha256_file(exe)
+        stock_fps_out: dict[str, list[Any]] = {}
+        stock_digests: dict[str, str] = {}
+        exe_hash = _resolve_stock_file_sha256(
+            exe,
+            "dirttown.exe",
+            prev_stock_fps,
+            stock_fps_out,
+            now_ns=now_ns,
+            full_verify=full_verify,
+        )
+        stock_digests["dirttown.exe"] = exe_hash
         detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
         _, steam_manifest_build = steam.detect_steam_branch(game_dir)
         data_pack_modified = False
@@ -2954,7 +3504,16 @@ def deploy_to_steam(
         else:
             if verify_depot:
                 manifest_to_use = manifest_name or STOCK_MANIFEST
-                bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_to_use))
+                bad = _check_stock_files(
+                    game_dir,
+                    load_stock_manifest(loader_dir, manifest_to_use),
+                    prev_stock_fps=prev_stock_fps,
+                    out_stock_fps=stock_fps_out,
+                    known_hashes={"dirttown.exe": exe_hash},
+                    out_digests=stock_digests,
+                    now_ns=now_ns,
+                    full_verify=full_verify,
+                )
                 hard_bad = [name for name in bad if name not in SOFT_STOCK_FILES]
                 soft_bad = [name for name in bad if name in SOFT_STOCK_FILES]
                 if hard_bad:
@@ -3009,67 +3568,22 @@ def deploy_to_steam(
                 "Launch Dirt Town once to create it, or specify --profile-dir."
             )
 
-        # Read previous deployment state so stale artifacts and preserved foreign hosts carry forward.
-        prev_native_mods: set[str] = set()
-        prev_native_dir_name = "mods"
-        prev_providers: set[str] = set()
-        prev_proxy_version_dlls: set[str] = set()
-        prev_winmm_files: list[str] = []
-        prev_overlays: set[str] = set()
-        prev_community_mods: set[str] = set()
-        prev_official_mods: set[str] = set()
-        prev_maps: set[str] = set()
-        prev_profile_dir: Path | None = None
-        prev_host_sha: str | None = None
-        preserved_foreign_host: str | None = None
-        preserved_foreign_sha: str | None = None
-        preserved_foreign_winmm: str | None = None
-        state_path = game_dir / STATE_FILENAME
-        if state_path.is_file() and not state_path.is_symlink():
-            try:
-                old = json.loads(state_path.read_text(encoding="utf-8"))
-                prev_native_mods = set(old.get("managed_native_mods", old.get("managed_mods", [])))
-                nmd = old.get("native_mods_dir")
-                if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
-                    prev_native_dir_name = nmd
-                prev_providers = set(old.get("managed_providers", []))
-                prev_proxy_version_dlls = {d for d in old.get("managed_proxy_version_dlls", []) if isinstance(d, str)}
-                prev_winmm_files = [f for f in old.get("managed_winmm_files", []) if isinstance(f, str)]
-                prev_overlays = {o for o in old.get("managed_overlays", []) if isinstance(o, str)}
-                prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
-                prev_official_mods = {o for o in old.get("managed_official_mods", []) if isinstance(o, str)}
-                prev_maps = {m for m in old.get("managed_maps", []) if isinstance(m, str)}
-                if isinstance(old.get("profile_dir"), str):
-                    p_cand = Path(old["profile_dir"])
-                    if p_cand.is_dir() and not p_cand.is_symlink():
-                        prev_profile_dir = p_cand.resolve()
-                prev_host_sha = old.get("host_sha256")
-                pf = old.get("preserved_foreign_host")
-                if isinstance(pf, str) and (game_dir / pf).is_file() and not (game_dir / pf).is_symlink():
-                    preserved_foreign_host = pf
-                    preserved_foreign_sha = old.get("preserved_foreign_host_sha256")
-                pw = old.get("preserved_foreign_winmm")
-                if isinstance(pw, str) and (game_dir / pw).is_file() and not (game_dir / pw).is_symlink():
-                    preserved_foreign_winmm = pw
-            except (OSError, json.JSONDecodeError):
-                pass
-
         # Pre-validate proxy DLLs, community DLLs, winmm companions, providers, and shader packs BEFORE mutating game_dir.
-        proxy_version_payloads: list[tuple[str, bytes, str]] = []  # (target_dll_name, bytes, sha256)
+        proxy_version_payloads: list[tuple[str, Path, str]] = []  # (target_dll_name, src_path, sha256)
         for pmod in proxy_version_mods:
             dll_rel = _safe_relpath(str(pmod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
             src_dll = pmod.root_dir / dll_rel
             verify_win64_dll(src_dll)
-            raw_b = src_dll.read_bytes()
-            proxy_version_payloads.append((_proxy_version_target_name(pmod.id), raw_b, sha256_bytes(raw_b)))
+            p_sha = sha256_file(src_dll) if full_verify else cached_sha256_file(src_dll, now_ns=now_ns)
+            proxy_version_payloads.append((_proxy_version_target_name(pmod.id), src_dll, p_sha))
 
-        proxy_winmm_payload: tuple[bytes, str, list[tuple[PurePosixPath, Path]]] | None = None
+        proxy_winmm_payload: tuple[Path, str, list[tuple[PurePosixPath, Path]]] | None = None
         if proxy_winmm_mods:
             wmod = proxy_winmm_mods[0]
             w_rel = _safe_relpath(str(wmod.deploy_meta.get("dll_rel", WINMM_DLL_NAME)))
             w_src = wmod.root_dir / w_rel
             verify_win64_dll(w_src)
-            w_bytes = w_src.read_bytes()
+            w_sha = sha256_file(w_src) if full_verify else cached_sha256_file(w_src, now_ns=now_ns)
             w_companions: list[tuple[PurePosixPath, Path]] = []
             for comp_str in wmod.deploy_meta.get("companion_files", []):
                 c_rel = _safe_relpath(str(comp_str))
@@ -3081,7 +3595,7 @@ def deploy_to_steam(
                 if c_rel.suffix.lower() == ".dll":
                     verify_win64_dll(c_src)
                 w_companions.append((c_rel, c_src))
-            proxy_winmm_payload = (w_bytes, sha256_bytes(w_bytes), w_companions)
+            proxy_winmm_payload = (w_src, w_sha, w_companions)
 
         for cmod in community_mods:
             for raw_dll in cmod.deploy_meta.get("code_dlls", []):
@@ -3097,10 +3611,19 @@ def deploy_to_steam(
         # Install eligible unchecked native plugins (including hybrid shader-pack plugins such as
         # materials / heavy-shaders) as disabled when the in-game menu is selected.
         enabled_native_ids = {mod.id for mod in native_enabled}
-        providers: dict[str, bytes] = {}
+        providers: dict[str, _ProviderPlan] = {}
         for mod in native_enabled:
-            providers.update(_verified_providers(mod, game_dir, provider_paths))
+            providers.update(
+                _verified_providers(
+                    mod,
+                    game_dir,
+                    provider_paths,
+                    prev_provider_fps=prev_provider_fps,
+                    full_verify=full_verify,
+                )
+            )
 
+        preselected_patches: dict[tuple[str, str], dict[str, Path]] = {}
         installed_native = list(native_enabled)
         if INGAME_CONTROL_ID in enabled_native_ids:
             for mod in discover_mods(kit_dir, data_dir):
@@ -3109,20 +3632,52 @@ def deploy_to_steam(
                 if not mod.supports_exe(exe_hash):
                     continue
                 try:
-                    extra = _verified_providers(mod, game_dir, provider_paths)
+                    extra = _verified_providers(
+                        mod,
+                        game_dir,
+                        provider_paths,
+                        prev_provider_fps=prev_provider_fps,
+                        full_verify=full_verify,
+                    )
                 except (OSError, ValueError):
                     continue
-                if any(name in providers and providers[name] != content for name, content in extra.items()):
+                if any(
+                    name in providers and providers[name].expected_sha256 != plan.expected_sha256
+                    for name, plan in extra.items()
+                ):
                     continue
                 if mod.shader_pack is not None:
                     try:
-                        _select_shader_patches(mod, game_dir, active_build)
-                        if mod.shader_pack.procedural_patch_files:
+                        sel_main = _select_shader_patches(
+                            mod,
+                            game_dir,
+                            active_build,
+                            stock_digests=stock_digests,
+                            prev_stock_fps=prev_stock_fps,
+                            out_stock_fps=stock_fps_out,
+                            now_ns=now_ns,
+                            full_verify=full_verify,
+                        )
+                        sel_proc = (
                             _select_shader_patches_from_list(
-                                mod, mod.shader_pack.procedural_patch_files, game_dir, active_build
+                                mod,
+                                mod.shader_pack.procedural_patch_files,
+                                game_dir,
+                                active_build,
+                                stock_digests=stock_digests,
+                                prev_stock_fps=prev_stock_fps,
+                                out_stock_fps=stock_fps_out,
+                                now_ns=now_ns,
+                                full_verify=full_verify,
                             )
+                            if mod.shader_pack.procedural_patch_files
+                            else None
+                        )
                     except (OSError, ValueError):
                         continue
+                    preselected_patches[(mod.id, "main")] = sel_main
+                    if sel_proc is not None:
+                        preselected_patches[(mod.id, "procedural")] = sel_proc
                 installed_native.append(mod)
                 providers.update(extra)
         installed_native_ids = {mod.id for mod in installed_native}
@@ -3130,10 +3685,28 @@ def deploy_to_steam(
         # Validate shader packs against local stock shaders before mutating game_dir.
         for mod in installed_native:
             if mod.shader_pack is not None:
-                _select_shader_patches(mod, game_dir, active_build)
-                if mod.shader_pack.procedural_patch_files:
-                    _select_shader_patches_from_list(
-                        mod, mod.shader_pack.procedural_patch_files, game_dir, active_build
+                if (mod.id, "main") not in preselected_patches:
+                    preselected_patches[(mod.id, "main")] = _select_shader_patches(
+                        mod,
+                        game_dir,
+                        active_build,
+                        stock_digests=stock_digests,
+                        prev_stock_fps=prev_stock_fps,
+                        out_stock_fps=stock_fps_out,
+                        now_ns=now_ns,
+                        full_verify=full_verify,
+                    )
+                if mod.shader_pack.procedural_patch_files and (mod.id, "procedural") not in preselected_patches:
+                    preselected_patches[(mod.id, "procedural")] = _select_shader_patches_from_list(
+                        mod,
+                        mod.shader_pack.procedural_patch_files,
+                        game_dir,
+                        active_build,
+                        stock_digests=stock_digests,
+                        prev_stock_fps=prev_stock_fps,
+                        out_stock_fps=stock_fps_out,
+                        now_ns=now_ns,
+                        full_verify=full_verify,
                     )
 
         # Validate requested explicit chainload DLLs before mutating game_dir.
@@ -3156,6 +3729,10 @@ def deploy_to_steam(
         need_host = (not survival_mode) or bool(installed_native) or bool(effective_chainloads)
         host_bytes: bytes | None = None
         host_sha: str | None = None
+        host_src_st: os.stat_result | None = None
+        host_src_resolved = ""
+        host_skip_write = False
+        prev_host_fp = prev_deployed_fps.get(HOST_DLL_NAME)
         if need_host:
             host_dll = find_host_dll(kit_dir, loader_dir)
             if host_dll is None:
@@ -3164,39 +3741,79 @@ def deploy_to_steam(
                     "Build it with 'python3 host/build.py --out runtime/version.dll' or use a release ZIP."
                 )
             verify_win64_dll(host_dll)
-            host_bytes = host_dll.read_bytes()
-            host_sha = sha256_bytes(host_bytes)
+            host_src_st = host_dll.stat()
+            host_src_resolved = str(host_dll.resolve())
 
-            # Preserve an unmanaged foreign third-party version.dll instead of clobbering it,
-            # unless an enabled proxy_version mod already supplies the exact same binary.
             existing_host = game_dir / HOST_DLL_NAME
-            if existing_host.is_file() and not existing_host.is_symlink():
-                existing_sha = cached_sha256_file(existing_host)
-                is_ours = existing_sha == host_sha or (prev_host_sha is not None and existing_sha == prev_host_sha)
-                if not is_ours and preserve_foreign_host and existing_sha not in managed_proxy_shas:
-                    verify_win64_dll(existing_host)
-                    backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
-                    if backup_dst.is_symlink():
-                        raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
-                    atomic_write(backup_dst, existing_host.read_bytes())
-                    preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
-                    preserved_foreign_sha = existing_sha
-                    if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
-                        effective_chainloads.insert(0, PRESERVED_FOREIGN_HOST_NAME)
-                    warnings.append(
-                        f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
-                        "and enabled [chainload] coexistence."
-                    )
+            if existing_host.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink: {existing_host}")
+            existing_host_st = existing_host.stat() if existing_host.is_file() else None
+            if (
+                not full_verify
+                and existing_host_st is not None
+                and isinstance(prev_host_sha, str)
+                and len(prev_host_sha) == 64
+                and isinstance(prev_host_fp, list)
+                and len(prev_host_fp) == 7
+                and prev_host_fp[0] == host_src_st.st_size
+                and prev_host_fp[1] == host_src_st.st_mtime_ns
+                and prev_host_fp[2] == host_src_st.st_ino
+                and prev_host_fp[3] == existing_host_st.st_size
+                and prev_host_fp[4] == existing_host_st.st_mtime_ns
+                and prev_host_fp[5] == existing_host_st.st_ino
+                and prev_host_fp[6] == f"host:{prev_host_sha}|{host_src_resolved}"
+            ):
+                host_sha = prev_host_sha
+                host_skip_write = True
+            else:
+                host_bytes = host_dll.read_bytes()
+                host_sha = sha256_bytes(host_bytes)
+
+                # Preserve an unmanaged foreign third-party version.dll instead of clobbering it,
+                # unless an enabled proxy_version mod already supplies the exact same binary.
+                if existing_host_st is not None:
+                    existing_sha = sha256_file(existing_host) if full_verify else cached_sha256_file(existing_host, now_ns=now_ns)
+                    is_ours = existing_sha == host_sha or (prev_host_sha is not None and existing_sha == prev_host_sha)
+                    if not is_ours and preserve_foreign_host and existing_sha not in managed_proxy_shas:
+                        verify_win64_dll(existing_host)
+                        backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
+                        if backup_dst.is_symlink():
+                            raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
+                        atomic_write(backup_dst, existing_host.read_bytes())
+                        preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
+                        preserved_foreign_sha = existing_sha
+                        if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
+                            effective_chainloads.insert(0, PRESERVED_FOREIGN_HOST_NAME)
+                        warnings.append(
+                            f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
+                            "and enabled [chainload] coexistence."
+                        )
 
         # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading is active.
         native_dir_name = NATIVE_ISOLATED_MODS_DIR if effective_chainloads else "mods"
+        new_deployed_fps: dict[str, list[Any]] = {}
 
         # 1. Deploy (or clean in survival-without-host mode) version.dll runtime host.
-        if need_host and host_bytes is not None:
-            atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
+        if need_host:
+            if host_skip_write and isinstance(prev_host_fp, list):
+                new_deployed_fps[HOST_DLL_NAME] = list(prev_host_fp)
+            else:
+                assert host_bytes is not None and host_src_st is not None and host_sha is not None
+                host_dst = game_dir / HOST_DLL_NAME
+                atomic_write(host_dst, host_bytes)
+                after_host_st = host_dst.stat()
+                new_deployed_fps[HOST_DLL_NAME] = [
+                    host_src_st.st_size,
+                    host_src_st.st_mtime_ns,
+                    host_src_st.st_ino,
+                    after_host_st.st_size,
+                    after_host_st.st_mtime_ns,
+                    after_host_st.st_ino,
+                    f"host:{host_sha}|{host_src_resolved}",
+                ]
         elif prev_host_sha is not None:
             cur_host = game_dir / HOST_DLL_NAME
-            if cur_host.is_file() and not cur_host.is_symlink() and cached_sha256_file(cur_host) == prev_host_sha:
+            if cur_host.is_file() and not cur_host.is_symlink() and cached_sha256_file(cur_host, now_ns=now_ns) == prev_host_sha:
                 cur_host.unlink()
                 if preserved_foreign_host is not None:
                     bkp = game_dir / preserved_foreign_host
@@ -3213,23 +3830,29 @@ def deploy_to_steam(
             sp = game_dir / stale_dll
             if sp.is_file() and not sp.is_symlink():
                 sp.unlink()
-        for target_dll_name, raw_b, _ in proxy_version_payloads:
+        for target_dll_name, src_dll, _ in proxy_version_payloads:
             dst_dll = game_dir / target_dll_name
-            if dst_dll.is_symlink():
-                raise ValueError(f"Refusing to overwrite symlink: {dst_dll}")
-            atomic_write(dst_dll, raw_b)
+            _copy_file_incremental(
+                src_dll,
+                dst_dll,
+                target_dll_name,
+                prev_deployed_fps,
+                new_deployed_fps,
+                full_verify=full_verify,
+                tag="proxy_version",
+            )
 
         # 3. Deploy proxy_winmm DLL + tracked companion files and clean stale ones.
         new_winmm_files: list[str] = []
         if proxy_winmm_payload is not None:
-            w_bytes, w_sha, w_companions = proxy_winmm_payload
+            w_src, w_sha, w_companions = proxy_winmm_payload
             existing_winmm = game_dir / WINMM_DLL_NAME
             prev_managed_winmm = any(f.lower() == WINMM_DLL_NAME for f in prev_winmm_files)
             if (
                 existing_winmm.is_file()
                 and not existing_winmm.is_symlink()
                 and not prev_managed_winmm
-                and cached_sha256_file(existing_winmm) != w_sha
+                and cached_sha256_file(existing_winmm, now_ns=now_ns) != w_sha
                 and preserved_foreign_winmm is None
             ):
                 bkp_w = game_dir / PRESERVED_FOREIGN_WINMM_NAME
@@ -3238,13 +3861,27 @@ def deploy_to_steam(
                 atomic_write(bkp_w, existing_winmm.read_bytes())
                 preserved_foreign_winmm = PRESERVED_FOREIGN_WINMM_NAME
 
-            atomic_write(game_dir / WINMM_DLL_NAME, w_bytes)
+            _copy_file_incremental(
+                w_src,
+                game_dir / WINMM_DLL_NAME,
+                WINMM_DLL_NAME,
+                prev_deployed_fps,
+                new_deployed_fps,
+                full_verify=full_verify,
+                tag="proxy_winmm",
+            )
             new_winmm_files.append(WINMM_DLL_NAME)
             for c_rel, c_src in w_companions:
                 c_dst = game_dir / c_rel
-                if c_dst.is_symlink():
-                    raise ValueError(f"Refusing to overwrite symlink: {c_dst}")
-                atomic_copy_file(c_src, c_dst)
+                _copy_file_incremental(
+                    c_src,
+                    c_dst,
+                    c_rel.as_posix(),
+                    prev_deployed_fps,
+                    new_deployed_fps,
+                    full_verify=full_verify,
+                    tag="winmm_companion",
+                )
                 new_winmm_files.append(c_rel.as_posix())
 
         new_winmm_set = set(new_winmm_files)
@@ -3295,38 +3932,89 @@ def deploy_to_steam(
             if dst.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink: {dst}")
             dst.mkdir(parents=True, exist_ok=True)
+            mod_rel_prefix = f"{native_dir_name}/{mod.id}"
+            mod_root_str = str(mod.root_dir)
             if mod.is_shader_pack:
-                _deploy_shader_pack(mod, game_dir, dst, build_id=active_build)
+                _deploy_shader_pack(
+                    mod,
+                    game_dir,
+                    dst,
+                    build_id=active_build,
+                    preselected_main=preselected_patches.get((mod.id, "main")),
+                    preselected_proc=preselected_patches.get((mod.id, "procedural")),
+                    prev_deployed_fps=prev_deployed_fps,
+                    out_deployed_fps=new_deployed_fps,
+                    full_verify=full_verify,
+                    stock_digests=stock_digests,
+                    prev_stock_fps=prev_stock_fps,
+                    out_stock_fps=stock_fps_out,
+                    now_ns=now_ns,
+                )
             if mod.is_plugin:
                 assert mod.plugin_dll is not None
-                atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
-                atomic_write(dst / mod.plugin_dll_name, mod.plugin_dll.read_bytes())
+                if not mod.is_shader_pack:
+                    _copy_file_incremental(
+                        mod.root_dir / "mod.json",
+                        dst / "mod.json",
+                        f"{mod_rel_prefix}/mod.json",
+                        prev_deployed_fps,
+                        new_deployed_fps,
+                        full_verify=full_verify,
+                        tag="manifest",
+                        src_id=f"{mod_root_str}/mod.json",
+                    )
+                _copy_file_incremental(
+                    mod.plugin_dll,
+                    dst / mod.plugin_dll_name,
+                    f"{mod_rel_prefix}/{mod.plugin_dll_name}",
+                    prev_deployed_fps,
+                    new_deployed_fps,
+                    full_verify=full_verify,
+                    tag="plugin_dll",
+                    src_id=str(mod.plugin_dll),
+                )
 
             # Stream declared runtime assets atomically for both plugins and shader packs,
             # and prune stale removed files inside retained <mod>/assets/ on re-deploy.
-            desired_assets: set[PurePosixPath] = set()
+            desired_asset_strs: set[str] = set()
+            has_assets_sub = False
             for rel_asset in mod.assets:
                 rel_p = _safe_relpath(rel_asset)
-                desired_assets.add(rel_p)
+                rel_posix = rel_p.as_posix()
+                desired_asset_strs.add(rel_posix)
+                if rel_p.parts and rel_p.parts[0] == "assets":
+                    has_assets_sub = True
                 asset_src = mod.root_dir / rel_p
                 asset_dst = dst / rel_p
-                if asset_dst.is_symlink():
-                    raise ValueError(f"Refusing to overwrite symlink: {asset_dst}")
-                atomic_copy_file(asset_src, asset_dst)
+                _copy_file_incremental(
+                    asset_src,
+                    asset_dst,
+                    f"{mod_rel_prefix}/{rel_posix}",
+                    prev_deployed_fps,
+                    new_deployed_fps,
+                    full_verify=full_verify,
+                    tag="asset",
+                    src_id=f"{mod_root_str}/{rel_posix}",
+                )
             assets_dir = dst / "assets"
             if assets_dir.is_dir() and not assets_dir.is_symlink():
-                for existing in sorted(assets_dir.rglob("*"), reverse=True):
-                    if existing.is_symlink():
-                        continue
-                    rel_existing = PurePosixPath(existing.relative_to(dst).as_posix())
-                    if existing.is_file() and rel_existing not in desired_assets:
-                        existing.unlink()
-                    elif existing.is_dir():
-                        try:
-                            existing.rmdir()
-                        except OSError:
-                            pass
-                if not any(rel.parts and rel.parts[0] == "assets" for rel in desired_assets):
+                dst_str = str(dst)
+                for cur_root, dirs, files in os.walk(assets_dir, topdown=False, followlinks=False):
+                    rel_dir = os.path.relpath(cur_root, dst_str).replace(os.sep, "/")
+                    for fname in files:
+                        fpath = os.path.join(cur_root, fname)
+                        if os.path.islink(fpath):
+                            continue
+                        if f"{rel_dir}/{fname}" not in desired_asset_strs:
+                            os.unlink(fpath)
+                    for dname in dirs:
+                        dpath = os.path.join(cur_root, dname)
+                        if not os.path.islink(dpath):
+                            try:
+                                os.rmdir(dpath)
+                            except OSError:
+                                pass
+                if not has_assets_sub:
                     try:
                         assets_dir.rmdir()
                     except OSError:
@@ -3337,8 +4025,22 @@ def deploy_to_steam(
             p = game_dir / stale_prov
             if p.is_file() and not p.is_symlink():
                 p.unlink()
-        for fname, content in providers.items():
-            atomic_write(game_dir / fname, content)
+        new_provider_fps: dict[str, list[Any]] = {}
+        for fname, plan in providers.items():
+            dst_prov = game_dir / fname
+            if dst_prov.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink: {dst_prov}")
+            if plan.skip_write:
+                new_provider_fps[fname] = list(plan.fingerprint)
+            else:
+                assert plan.content is not None
+                atomic_write(dst_prov, plan.content)
+                after_prov_st = dst_prov.stat()
+                fp = list(plan.fingerprint)
+                fp[5] = after_prov_st.st_size
+                fp[6] = after_prov_st.st_mtime_ns
+                fp[7] = after_prov_st.st_ino
+                new_provider_fps[fname] = fp
 
         # 6. Deploy non-destructive overlay mods into <game_dir>/dt_overlays/<id>/ + order.toml + site_edits.toml.
         overlays_root = game_dir / OVERLAYS_DIR_NAME
@@ -3362,9 +4064,16 @@ def deploy_to_steam(
                     desired_ov.add(rel_p)
                     src_p = _overlay_source_path(omod, rel_p.as_posix())
                     dst_p = odst / rel_p
-                    if dst_p.is_symlink():
-                        raise ValueError(f"Refusing to overwrite symlink: {dst_p}")
-                    atomic_copy_file(src_p, dst_p)
+                    rel_ov_key = dst_p.relative_to(game_dir).as_posix()
+                    _copy_file_incremental(
+                        src_p,
+                        dst_p,
+                        rel_ov_key,
+                        prev_deployed_fps,
+                        new_deployed_fps,
+                        full_verify=full_verify,
+                        tag="overlay",
+                    )
                 for existing in sorted(odst.rglob("*"), reverse=True):
                     if existing.is_symlink():
                         continue
@@ -3406,7 +4115,15 @@ def deploy_to_steam(
         hybrid_official_syncs: list[tuple[str, Path]] = []
         for cmod in community_mods:
             cdst = community_root / cmod.id
-            _sync_directory_atomic(cmod.root_dir, cdst, exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}))
+            _sync_directory_atomic(
+                cmod.root_dir,
+                cdst,
+                exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                prev_fps=prev_deployed_fps,
+                out_fps=new_deployed_fps,
+                key_prefix=f"mods/{cmod.id}/",
+                full_verify=full_verify,
+            )
             synced_official = False
             if cmod.deploy_meta.get("has_official_subdir") and detected_build is None and effective_profile_dir is not None:
                 for subid in cmod.deploy_meta.get("official_subdirs", []):
@@ -3433,10 +4150,26 @@ def deploy_to_steam(
                     raise ValueError(f"Invalid official mod directory name: {off_id!r}")
                 src_sub = str(omod.deploy_meta.get("official_source_subdir", "") or "")
                 src_dir = (omod.root_dir / PurePosixPath(src_sub)) if src_sub else omod.root_dir
-                _sync_directory_atomic(src_dir, prof_mods_root / off_id, exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}))
+                _sync_directory_atomic(
+                    src_dir,
+                    prof_mods_root / off_id,
+                    exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                    prev_fps=prev_deployed_fps,
+                    out_fps=new_deployed_fps,
+                    key_prefix=f"profile:{effective_profile_dir}/mods/{off_id}/",
+                    full_verify=full_verify,
+                )
                 new_official_ids.add(off_id)
             for subid, sub_src in hybrid_official_syncs:
-                _sync_directory_atomic(sub_src, prof_mods_root / subid, exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}))
+                _sync_directory_atomic(
+                    sub_src,
+                    prof_mods_root / subid,
+                    exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                    prev_fps=prev_deployed_fps,
+                    out_fps=new_deployed_fps,
+                    key_prefix=f"profile:{effective_profile_dir}/mods/{subid}/",
+                    full_verify=full_verify,
+                )
                 new_official_ids.add(subid)
 
             prof_sites_root = effective_profile_dir / "sites"
@@ -3454,6 +4187,10 @@ def deploy_to_steam(
                         site_src,
                         prof_sites_root / sname,
                         exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                        prev_fps=prev_deployed_fps,
+                        out_fps=new_deployed_fps,
+                        key_prefix=f"profile:{effective_profile_dir}/sites/{sname}/",
+                        full_verify=full_verify,
                     )
                     new_map_names.add(sname)
 
@@ -3561,6 +4298,9 @@ def deploy_to_steam(
             "chainload_dlls": effective_chainloads,
             "data_pack_modified": data_pack_modified,
             "warnings": warnings,
+            "stock_fingerprints": stock_fps_out,
+            "provider_fingerprints": new_provider_fps,
+            "deployed_fingerprints": new_deployed_fps,
         }
         if effective_profile_dir is not None and (new_official_ids or new_map_names):
             state["profile_dir"] = str(effective_profile_dir)
@@ -3640,6 +4380,8 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
             INGAME_CONFIG_FILENAME,
             INGAME_CONFIG_FILENAME + ".tmp",
             LOG_FILENAME,
+            EXE_HASH_CACHE_FILENAME,
+            EXE_HASH_CACHE_FILENAME + ".tmp",
             STATE_FILENAME,
             *managed_providers,
             *managed_proxy_version_dlls,
