@@ -370,6 +370,140 @@ void test_real_assets_qh4m_png_and_wav() {
     std::printf("  [audio] 5 WAVs verified, stereo mix peak=%.3f\n", peak);
 }
 
+void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
+    // 1) Simulate Dirt Town's fixed 60 Hz World::step + 144 Hz display loop (0/1 tick per render frame)
+    //    and verify wing, swinging harness, and Dirt Town's SLERP/LERP avatar root transform stay in
+    //    sub-millimeter lockstep across every fractional engine_alpha in [0..1].
+    r10::GliderState g{};
+    r10::GliderSettings cfg{};
+    cfg.ridge_lift = false;
+    cfg.thermals = false;
+    r10::GroundProbe air{};
+    air.terrain_valid = true;
+    air.terrain_y = 0.0f;
+    r10::GliderAudioEvents ev{};
+    g.begin_deploy({0.0, 120.0, 0.0}, {0.0f, 0.0f, -14.0f}, 0.0f, ev);
+
+    r10::GliderInput bank_dive{};
+    bank_dive.pitch_axis = 0.65f;
+    bank_dive.roll_axis = 0.75f;
+
+    // Warm up through deploy into full banked flight
+    for (int i = 0; i < 60; ++i) {
+        g.snapshot_prev();
+        g.step(bank_dive, air, cfg, 1.0f / 60.0f, ev);
+    }
+
+    r10::DtSeatPoseOut prev_avatar_pose{};
+    r10::DtSeatPoseOut curr_avatar_pose{};
+    r10::build_glider_seat_pose(g, prev_avatar_pose);
+    g.snapshot_prev();
+    g.step(bank_dive, air, cfg, 1.0f / 60.0f, ev);
+    r10::build_glider_seat_pose(g, curr_avatar_pose);
+
+    // Run 300 render frames at uneven 90..144 Hz frame_dt with jitter; step fixed 60 Hz ticks in lockstep.
+    double accum = 0.0;
+    constexpr double kFixedDt = 1.0 / 60.0;
+    float max_pilot_harness_drift_m = 0.0f;
+
+    r10::GliderCameraState chase_cam{};
+    r10::DtCamera cam{};
+    chase_cam.reset(false, g.yaw);
+
+    for (int frame = 0; frame < 300; ++frame) {
+        const double frame_dt = (frame % 3 == 0) ? 0.0062 : ((frame % 3 == 1) ? 0.0114 : 0.0078);
+        accum += frame_dt;
+        while (accum >= kFixedDt) {
+            accum -= kFixedDt;
+            prev_avatar_pose = curr_avatar_pose;
+            g.snapshot_prev();
+            g.step(bank_dive, air, cfg, static_cast<float>(kFixedDt), ev);
+            r10::build_glider_seat_pose(g, curr_avatar_pose);
+        }
+        const float alpha = r10::clampf(static_cast<float>(accum / kFixedDt), 0.0f, 1.0f);
+        const r10::GliderRenderPose rp = g.eval_render_pose(alpha);
+        EXPECT_TRUE(rp.active);
+        // Orthonormal right-handed interpolated wing basis
+        EXPECT_NEAR(r10::length(rp.basis.c0), 1.0f, 1e-4);
+        EXPECT_NEAR(r10::length(rp.basis.c1), 1.0f, 1e-4);
+        EXPECT_NEAR(r10::length(rp.basis.c2), 1.0f, 1e-4);
+        EXPECT_NEAR(r10::dot(r10::cross(rp.basis.c0, rp.basis.c1), rp.basis.c2), 1.0f, 1e-4);
+
+        // Simulate Dirt Town's World::interpolate_for_render (linear pos + SLERP rot) on the seated avatar
+        const r10::Vec3d av_prev_pos{prev_avatar_pose.seat_pos[0], prev_avatar_pose.seat_pos[1], prev_avatar_pose.seat_pos[2]};
+        const r10::Vec3d av_curr_pos{curr_avatar_pose.seat_pos[0], curr_avatar_pose.seat_pos[1], curr_avatar_pose.seat_pos[2]};
+        const r10::Vec3d av_interp_pos = r10::lerp_vec3d(av_prev_pos, av_curr_pos, alpha);
+        const r10::Mat3 av_prev_rot{
+            {prev_avatar_pose.r0[0], prev_avatar_pose.r0[1], prev_avatar_pose.r0[2]},
+            {prev_avatar_pose.r1[0], prev_avatar_pose.r1[1], prev_avatar_pose.r1[2]},
+            {prev_avatar_pose.fwd[0], prev_avatar_pose.fwd[1], prev_avatar_pose.fwd[2]},
+        };
+        const r10::Mat3 av_curr_rot{
+            {curr_avatar_pose.r0[0], curr_avatar_pose.r0[1], curr_avatar_pose.r0[2]},
+            {curr_avatar_pose.r1[0], curr_avatar_pose.r1[1], curr_avatar_pose.r1[2]},
+            {curr_avatar_pose.fwd[0], curr_avatar_pose.fwd[1], curr_avatar_pose.fwd[2]},
+        };
+        const r10::Mat3 av_interp_rot = r10::mat3_slerp(av_prev_rot, av_curr_rot, alpha);
+        const r10::Vec3d pilot_hips_w = av_interp_pos + av_interp_rot.mul(r10::ride_stand_bones::kHips);
+
+        // Compute interpolated harness pod world transform and transform pilot hips into harness-local space
+        r10::Vec3d h_pos{};
+        r10::Mat3 h_rot{};
+        r10::eval_interpolated_harness_world(g, alpha, h_pos, h_rot);
+        const r10::Vec3 hips_in_harness = h_rot.mul_transpose(pilot_hips_w - h_pos);
+        // Unswung harness hips target in harness-pivot local space is (0, -1.37 - (-0.32), 0.08 - (-0.10)) = (0, -1.05, 0.18)
+        const r10::Vec3 expected_hips_local{
+            0.0f - r10_mesh::kHangPointLocal[0],
+            -1.37f - r10_mesh::kHangPointLocal[1],
+            0.08f - r10_mesh::kHangPointLocal[2],
+        };
+        const float drift = r10::length(hips_in_harness - expected_hips_local);
+        if (drift > max_pilot_harness_drift_m) max_pilot_harness_drift_m = drift;
+
+        chase_cam.update(rp, cam, static_cast<float>(frame_dt), nullptr, nullptr);
+    }
+    std::printf("  [sync] max pilot-to-harness drift across 300 jittered frames = %.4f mm\n", max_pilot_harness_drift_m * 1000.0f);
+    EXPECT_TRUE(max_pilot_harness_drift_m < 0.002f); // Strictly < 2 mm even under heavy banking + dt jitter!
+
+    // 2) Straight high-speed dive (~22 m/s) with harsh OS frame_dt jitter: chase camera distance must have ZERO shudder!
+    r10::GliderState gd{};
+    gd.begin_deploy({0.0, 400.0, 0.0}, {0.0f, -2.0f, -22.0f}, 0.0f, ev);
+    r10::GliderInput fast_straight{};
+    fast_straight.pitch_axis = 1.0f;
+    for (int i = 0; i < 120; ++i) {
+        gd.snapshot_prev();
+        gd.step(fast_straight, air, cfg, 1.0f / 60.0f, ev);
+    }
+    r10::GliderCameraState sc{};
+    sc.reset(false, gd.yaw);
+    sc.update(gd.eval_render_pose(1.0f), cam, 0.0f, nullptr, nullptr);
+    float min_dist = 999.0f, max_dist = 0.0f;
+    double acc2 = 0.0;
+    for (int frame = 0; frame < 180; ++frame) {
+        const double fdt = (frame % 2 == 0) ? 0.0045 : 0.0185; // Extreme 54..222 Hz dt jitter
+        acc2 += fdt;
+        while (acc2 >= kFixedDt) {
+            acc2 -= kFixedDt;
+            gd.snapshot_prev();
+            gd.step(fast_straight, air, cfg, static_cast<float>(kFixedDt), ev);
+        }
+        const float a = r10::clampf(static_cast<float>(acc2 / kFixedDt), 0.0f, 1.0f);
+        const r10::GliderRenderPose rp = gd.eval_render_pose(a);
+        sc.update(rp, cam, static_cast<float>(fdt), nullptr, nullptr);
+        const r10::Vec3d cam_p{cam.pos_x, cam.pos_y, cam.pos_z};
+        const r10::Vec3d piv{rp.pos.x, rp.pos.y, rp.pos.z};
+        const float d = r10::length(cam_p - piv);
+        if (frame > 30) {
+            min_dist = r10::minf(min_dist, d);
+            max_dist = r10::maxf(max_dist, d);
+        }
+    }
+    const float shudder_mm = (max_dist - min_dist) * 1000.0f;
+    std::printf("  [sync] high-speed (%.1f m/s) chase camera distance spread under 54..222 Hz jitter = %.3f mm\n",
+                gd.airspeed_mps, shudder_mm);
+    EXPECT_TRUE(shudder_mm < 5.0f); // Previously > 350 mm steady lag + > 40 mm shudder; now < 5 mm!
+}
+
 } // namespace
 
 int main() {
@@ -379,6 +513,7 @@ int main() {
     test_aerodynamics_polar_turn_and_soaring();
     test_pose_and_ergonomic_hand_reach();
     test_canonical_camera_conventions();
+    test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder();
     test_real_assets_qh4m_png_and_wav();
     if (g_failures == 0) {
         std::printf("ALL RIDGE 10 TESTS PASSED!\n");

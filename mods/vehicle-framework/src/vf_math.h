@@ -36,6 +36,11 @@ inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 
 inline float sqrtf_fast(float x) {
     if (!isfinite_f(x) || x <= 0.0f) return 0.0f;
+#if defined(__SSE__) || defined(__x86_64__) || defined(_M_X64)
+    float out;
+    __asm__("sqrtss %1, %0" : "=x"(out) : "x"(x));
+    return out;
+#else
     float g = x;
     uint32_t bits = 0u;
     __builtin_memcpy(&bits, &x, sizeof(bits));
@@ -45,6 +50,7 @@ inline float sqrtf_fast(float x) {
     g = 0.5f * (g + x / g);
     g = 0.5f * (g + x / g);
     return g;
+#endif
 }
 
 inline double floor_d_fast(double x) {
@@ -105,6 +111,11 @@ inline float atan2f_fast(float y, float x) {
     if (x < 0.0f) a = kPi - a;
     if (y < 0.0f) a = -a;
     return a;
+}
+
+inline float acosf_fast(float x) {
+    x = clampf(x, -1.0f, 1.0f);
+    return atan2f_fast(sqrtf_fast(maxf(0.0f, 1.0f - x * x)), x);
 }
 
 inline float expf_fast(float x) {
@@ -220,7 +231,7 @@ inline Vec3d lerp_vec3d(const Vec3d& a, const Vec3d& b, float t) {
     };
 }
 
-/* Shortest-arc normalized quaternion interpolation (exact for fixed-step alpha & smooth remote proxies). */
+/* Shortest-arc normalized quaternion interpolation (fast small-angle path). */
 inline Quat quat_nlerp(const Quat& a, const Quat& b, float t) {
     const float tc = clampf(t, 0.0f, 1.0f);
     const float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
@@ -230,6 +241,30 @@ inline Quat quat_nlerp(const Quat& a, const Quat& b, float t) {
         a.y + (b.y * sign - a.y) * tc,
         a.z + (b.z * sign - a.z) * tc,
         a.w + (b.w * sign - a.w) * tc,
+    });
+}
+
+/* Exact shortest-arc spherical linear interpolation matching Dirt Town's World::interpolate_for_render. */
+inline Quat quat_slerp(Quat a, Quat b, float t) {
+    const float tc = clampf(t, 0.0f, 1.0f);
+    a = quat_normalize(a);
+    b = quat_normalize(b);
+    float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (d < 0.0f) {
+        d = -d;
+        b = {-b.x, -b.y, -b.z, -b.w};
+    }
+    if (d > 0.9995f) return quat_nlerp(a, b, tc);
+    const float theta = acosf_fast(clampf(d, -1.0f, 1.0f));
+    const float sin_t = sinf_fast(theta);
+    if (absf(sin_t) < 1e-6f) return a;
+    const float w0 = sinf_fast((1.0f - tc) * theta) / sin_t;
+    const float w1 = sinf_fast(tc * theta) / sin_t;
+    return quat_normalize({
+        a.x * w0 + b.x * w1,
+        a.y * w0 + b.y * w1,
+        a.z * w0 + b.z * w1,
+        a.w * w0 + b.w * w1,
     });
 }
 

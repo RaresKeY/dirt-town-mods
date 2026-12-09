@@ -200,7 +200,7 @@ int main() {
     world.jolt_destroy_ctx = &jolt_destroyed_count;
 
     // 1) Blueprint validity, DAG acyclicity, & Inf/NaN math hardening (M1/M4/M6)
-    assert(world.blueprint_count == 3u);
+    assert(world.blueprint_count == 4u);
     for (uint32_t i = 0; i < world.blueprint_count; ++i) {
         assert(dt_vf::VehicleFrameworkWorld::validate_blueprint(world.blueprints[i]));
     }
@@ -263,18 +263,18 @@ int main() {
     assert(p_bkt >= 0 && p_frk >= 0);
     assert(skid.pose.visible[p_bkt] == 1u && skid.pose.visible[p_frk] == 0u);
 
-    // Quick-Attach swap Bucket (6 hollow panels) -> Pallet Forks (1 solid box) excludes all 6 bucket panels!
-    dt_vf::DtJoltChildShapeDesc jolt_buf[16]{};
-    const uint32_t bkt_shapes = skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, 16u);
-    assert(bkt_shapes == 12u); // 6 chassis/boom/coupler + 6 hollow bucket panels
+    // Quick-Attach swap Bucket (6 hollow panels) -> Pallet Forks (tines + backrest) excludes all 6 bucket panels!
+    dt_vf::DtJoltChildShapeDesc jolt_buf[dt_vf::kMaxCollidersPerVehicle]{};
+    const uint32_t bkt_shapes = skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, dt_vf::kMaxCollidersPerVehicle);
+    assert(bkt_shapes == 16u); // 6 chassis/boom/coupler + 4 wheels + 6 hollow bucket panels
     assert(world.swap_attachment(skid_uid, 3u, 0, false)); // Equip Pallet Forks
     assert(skid.pose.visible[p_bkt] == 0u && skid.pose.visible[p_frk] == 1u);
     assert((skid.pose.module_mask & 0x0Cu) == 0x08u); // Mutually exclusive XOR!
     assert(skid.jolt_shapes_dirty == 1u);
-    assert(skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, 16u) == 7u); // 6 base + 1 pallet_tines
+    assert(skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, dt_vf::kMaxCollidersPerVehicle) == 12u); // 6 base + 4 wheels + 2 forks/backrest
     assert(world.swap_attachment(skid_uid, 2u, 0, false)); // Back to Bucket!
     assert(skid.pose.visible[p_bkt] == 1u && skid.pose.visible[p_frk] == 0u);
-    assert(skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, 16u) == 12u);
+    assert(skid_bp.collision.export_jolt_solid_shapes(skid.pose, jolt_buf, dt_vf::kMaxCollidersPerVehicle) == 16u);
 
     // Paid repainting ($300 panel, $0 if unchanged, rejected if insufficient credits)
     double paint_credits = 500.0;
@@ -799,7 +799,8 @@ int main() {
         assert(std::fabs(sk_bp.custom_undercarriage.wheelbase_m - 1.0750f) < 1e-3f);
         assert(std::fabs(sk_bp.custom_undercarriage.mass_kg - 2950.0f) < 1e-2f);
         assert(sk_bp.arrangement.camera_count == 4u);
-        assert(sk_bp.collision.shape_count == dt_vf::kMaxCollidersPerVehicle);
+        assert(sk_bp.collision.shape_count == 23u); // 21 base + 2 group-4 track_frame_l/r guards
+        assert(sk_bp.collision.shape_count <= dt_vf::kMaxCollidersPerVehicle);
         // Verify 1:1 part indices 0..26 match skidsteer_compact.qh4m and +X is LEFT / -X is RIGHT!
         assert(sk_bp.arrangement.find_part("wheel_fl") == 22 && sk_bp.arrangement.parts[22].rest_pos.x > 0.65f);
         assert(sk_bp.arrangement.find_part("wheel_fr") == 23 && sk_bp.arrangement.parts[23].rest_pos.x < -0.65f);
@@ -1212,7 +1213,8 @@ int main() {
             assert(su_v.pose.visible[22] == 1u && su_v.pose.visible[28] == 0u);
             assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_STOCK_REUSE, "dozer", 0, false));
             assert(su_v.pose.visible[22] == 0u && su_v.pose.visible[25] == 0u); // Custom wheels hidden!
-            assert(su_v.pose.visible[28] == 1u && su_v.pose.visible[35] == 1u); // All 8 track shoes revealed!
+            assert(su_v.pose.visible[28] == 1u && su_v.pose.visible[29] == 1u); // Left & right 22-link SplineLoopDef templates revealed!
+            assert(su_v.pose.visible[35] == 0u); // Legacy sparse duplicate shoe slots stay hidden!
             assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_10x16.5", 0, false));
             assert(su_v.pose.visible[22] == 1u && su_v.pose.visible[28] == 0u);
 
@@ -1431,9 +1433,10 @@ int main() {
             assert(dt_vf::cstr_eq(buggy_cfg.engine_profile_id, "utv_turbo_i3"));
             assert(buggy_cfg.sfx_count >= 10u);
 
-            // Stereo 3D spatialization: in +X-left / +Z-forward at yaw=0, (+6,0,4) is LEFT and (-6,0,4) is RIGHT!
-            const float pan_left = dt_vf_audio::sfx_stereo_pan({6.0, 0.0, 4.0}, {0.0, 0.0, 0.0}, 0.0f, false);
-            const float pan_right = dt_vf_audio::sfx_stereo_pan({-6.0, 0.0, 4.0}, {0.0, 0.0, 0.0}, 0.0f, false);
+            // Stereo 3D spatialization: in Dirt Town DtCamera (forward=(+sin,0,-cos), right=(+cos,0,+sin)),
+            // at yaw=0 looking along -Z, (-6,0,-4) is LEFT (pan < 0) and (+6,0,-4) is RIGHT (pan > 0)!
+            const float pan_left = dt_vf_audio::sfx_stereo_pan({-6.0, 0.0, -4.0}, {0.0, 0.0, 0.0}, 0.0f, false);
+            const float pan_right = dt_vf_audio::sfx_stereo_pan({6.0, 0.0, -4.0}, {0.0, 0.0, 0.0}, 0.0f, false);
             assert(pan_left < -0.5f && pan_right > 0.5f);
             static dt_vf_audio::VehicleSfxMixer stereo_sfx{};
             stereo_sfx.load_fn = host_load_file;
@@ -2344,6 +2347,540 @@ int main() {
             assert(dist3(bp_out.right_hand.target_pos, dt_vf::kClipDriveTruck.right_shoulder) < 0.54f);
         }
         std::printf("[PASS] PoseSeatedAvatar DtSeatPoseOut (0x3F8) + seat-local DtIkTarget (0xE0) ABI & ergonomic reachability\n");
+    }
+
+    // 30) Regression: Dead-world session reset (Leave Site -> Main Menu / GPU device teardown)
+    //     must NEVER invoke jolt_destroy_fn on an already-torn-down World/PhysicsSystem!
+    {
+        struct JoltDestroyCounter {
+            int calls = 0;
+            uint32_t last_solid = 0xFFFFFFFFu;
+            uint32_t last_walk = 0xFFFFFFFFu;
+            void* last_world = nullptr;
+        };
+        JoltDestroyCounter jc{};
+        static dt_vf::VehicleFrameworkWorld rw{};
+        rw.init_defaults();
+        rw.jolt_destroy_fn = +[](uint32_t solid_id, uint32_t walk_id, void* wp, void* ctx) {
+            auto* c = static_cast<JoltDestroyCounter*>(ctx);
+            ++c->calls;
+            c->last_solid = solid_id;
+            c->last_walk = walk_id;
+            c->last_world = wp;
+        };
+        rw.jolt_destroy_ctx = &jc;
+
+        int fake_world_a = 1;
+        const uint32_t u1 = rw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.0, 0.0}, 0.0f);
+        const int32_t s1 = rw.find_vehicle_slot_by_uid(u1);
+        assert(s1 >= 0);
+        rw.vehicles[s1].jolt_solid_body_id = 0x101u;
+        rw.vehicles[s1].jolt_walk_body_id = 0x102u;
+        rw.vehicles[s1].jolt_world_ptr = &fake_world_a;
+
+        // Dead-world teardown (Leave Site -> Main Menu / Quit): must skip jolt_destroy_fn and clear body IDs!
+        rw.on_player_disconnected_or_reset(-1, /*destroy_live_jolt=*/false);
+        assert(jc.calls == 0);
+        assert(rw.count_active_vehicles() == 0u);
+        assert(rw.vehicles[s1].jolt_solid_body_id == 0xFFFFFFFFu);
+        assert(rw.vehicles[s1].jolt_walk_body_id == 0xFFFFFFFFu);
+        assert(rw.vehicles[s1].jolt_world_ptr == nullptr);
+
+        // Live-world reset (default destroy_live_jolt=true): must destroy Jolt bodies cleanly!
+        int fake_world_b = 2;
+        const uint32_t u2 = rw.spawn_vehicle(0, "dt_buggy_maverick", {5.0, 10.0, 0.0}, 0.0f);
+        const int32_t s2 = rw.find_vehicle_slot_by_uid(u2);
+        assert(s2 >= 0);
+        rw.vehicles[s2].jolt_solid_body_id = 0x201u;
+        rw.vehicles[s2].jolt_walk_body_id = 0x202u;
+        rw.vehicles[s2].jolt_world_ptr = &fake_world_b;
+
+        rw.on_player_disconnected_or_reset(-1, /*destroy_live_jolt=*/true);
+        assert(jc.calls == 1);
+        assert(jc.last_solid == 0x201u && jc.last_walk == 0x202u && jc.last_world == &fake_world_b);
+        assert(rw.count_active_vehicles() == 0u);
+        assert(rw.vehicles[s2].jolt_solid_body_id == 0xFFFFFFFFu);
+        assert(rw.vehicles[s2].jolt_walk_body_id == 0xFFFFFFFFu);
+        assert(rw.vehicles[s2].jolt_world_ptr == nullptr);
+        std::printf("[PASS] Dead-world vs live-world session reset Jolt teardown regression guard\n");
+    }
+
+    // 31) Stock fixed-tick World::step + engine render_interp_alpha lockstep & zero high-speed chase camera shudder
+    {
+        static dt_vf::VehicleFrameworkWorld lw{};
+        lw.init_defaults();
+        MockTerrain flat_sync{};
+        flat_sync.base_y = 10.0f;
+        const uint32_t bug_uid = lw.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.8, 0.0}, 0.0f);
+        const int32_t bs = lw.find_vehicle_slot_by_uid(bug_uid);
+        assert(bs >= 0);
+        assert(lw.enter_seat(bug_uid, 0, false));
+        auto& v = lw.vehicles[bs];
+        const auto& bp = lw.blueprints[v.blueprint_idx];
+        v.controls.throttle = 1.0f;
+        v.controls.steer = 0.25f;
+
+        // Warm up to brisk turning speed using fixed 60 Hz ticks
+        constexpr double kFixedDt = 1.0 / 60.0;
+        for (int t = 0; t < 180; ++t) {
+            lw.step_fixed_tick(static_cast<float>(kFixedDt), mock_terrain_fn, mock_water_fn, &flat_sync);
+        }
+        assert(v.current_speed_mps > 12.0f);
+
+        dt_vf::DtSeatPoseOut prev_av{}, curr_av{};
+        dt_vf::build_vehicle_seat_pose(v, bp, 0, prev_av);
+        lw.step_fixed_tick(static_cast<float>(kFixedDt), mock_terrain_fn, mock_water_fn, &flat_sync);
+        dt_vf::build_vehicle_seat_pose(v, bp, 0, curr_av);
+
+        double accum = 0.0;
+        float max_seat_drift_m = 0.0f;
+        for (int frame = 0; frame < 240; ++frame) {
+            const double fdt = (frame % 3 == 0) ? 0.0055 : ((frame % 3 == 1) ? 0.0145 : 0.0082);
+            accum += fdt;
+            while (accum >= kFixedDt) {
+                accum -= kFixedDt;
+                prev_av = curr_av;
+                lw.step_fixed_tick(static_cast<float>(kFixedDt), mock_terrain_fn, mock_water_fn, &flat_sync);
+                dt_vf::build_vehicle_seat_pose(v, bp, 0, curr_av);
+            }
+            const float alpha = dt_vf::clampf(static_cast<float>(accum / kFixedDt), 0.0f, 1.0f);
+            lw.update_render_poses(alpha, static_cast<float>(fdt));
+
+            // Simulate Dirt Town's World::interpolate_for_render (linear pos + SLERP rot) on seated driver
+            const dt_vf::Vec3d av_p0{prev_av.seat_pos[0], prev_av.seat_pos[1], prev_av.seat_pos[2]};
+            const dt_vf::Vec3d av_p1{curr_av.seat_pos[0], curr_av.seat_pos[1], curr_av.seat_pos[2]};
+            const dt_vf::Vec3d av_pi = dt_vf::lerp_vec3d(av_p0, av_p1, alpha);
+            dt_vf::Mat3 m0{}, m1{};
+            m0.m[0] = prev_av.r0[0]; m0.m[1] = prev_av.r1[0]; m0.m[2] = prev_av.fwd[0];
+            m0.m[3] = prev_av.r0[1]; m0.m[4] = prev_av.r1[1]; m0.m[5] = prev_av.fwd[1];
+            m0.m[6] = prev_av.r0[2]; m0.m[7] = prev_av.r1[2]; m0.m[8] = prev_av.fwd[2];
+            m1.m[0] = curr_av.r0[0]; m1.m[1] = curr_av.r1[0]; m1.m[2] = curr_av.fwd[0];
+            m1.m[3] = curr_av.r0[1]; m1.m[4] = curr_av.r1[1]; m1.m[5] = curr_av.fwd[1];
+            m1.m[6] = curr_av.r0[2]; m1.m[7] = curr_av.r1[2]; m1.m[8] = curr_av.fwd[2];
+            const dt_vf::Mat3 av_ri = dt_vf::quat_to_mat3(dt_vf::quat_slerp(dt_vf::mat3_to_quat(m0), dt_vf::mat3_to_quat(m1), alpha));
+            const dt_vf::Vec3d driver_hips_w = av_pi + av_ri.mul(dt_vf::kClipDriveTruck.hips);
+
+            const dt_vf::Mat3 veh_ri = dt_vf::quat_to_mat3(v.display_rot());
+            const dt_vf::Vec3d veh_seat_w = v.display_pos() + veh_ri.mul(bp.arrangement.seats[0].local_pos);
+            const float drift = dt_vf::length(driver_hips_w - veh_seat_w);
+            if (drift > max_seat_drift_m) max_seat_drift_m = drift;
+        }
+        assert(max_seat_drift_m < 0.002f); // Sub-2mm lockstep across jittered 0/1-tick render frames!
+
+        // High-speed straight chase camera velocity feed-forward: zero steady-state lag / dt shudder
+        dt_vf::VehicleCameraRigState crig{};
+        crig.reset_for_boarding();
+        dt_vf::Mat3 id_b{};
+        dt_vf::Vec3d car_p{0.0, 10.0, 0.0};
+        const dt_vf::Vec3 car_v{0.0f, 0.0f, 26.0f};
+        dt_vf::solve_chase_camera_pose_smooth(car_p, id_b, 5.4f, 1.25f, 66.0f, crig, 1.0f / 60.0f, 10.0f, true, car_v);
+        float min_d = 999.0f, max_d = 0.0f;
+        for (int f = 0; f < 160; ++f) {
+            const float fdt = (f % 2 == 0) ? 0.0045f : 0.0185f;
+            car_p.z += static_cast<double>(car_v.z * fdt);
+            const auto cp = dt_vf::solve_chase_camera_pose_smooth(car_p, id_b, 5.4f, 1.25f, 66.0f, crig, fdt, 10.0f, true, car_v);
+            const dt_vf::Vec3d cam_w{cp.pos_x, cp.pos_y, cp.pos_z};
+            const dt_vf::Vec3d aim_w{car_p.x, car_p.y + 1.25, car_p.z};
+            const float d = dt_vf::length(cam_w - aim_w);
+            if (f > 20) {
+                min_d = dt_vf::minf(min_d, d);
+                max_d = dt_vf::maxf(max_d, d);
+            }
+        }
+        assert((max_d - min_d) < 0.005f); // < 5 mm distance spread at 26 m/s under 54..222 Hz dt jitter!
+        std::printf("[PASS] Fixed-tick World::step + engine alpha lockstep (max_drift=%.4f mm, chase_spread=%.4f mm)\n",
+                    max_seat_drift_m * 1000.0f, (max_d - min_d) * 1000.0f);
+    }
+
+    // 31. Native GPU GrainSystem Tools, Full-Lift Bucket Dump Limits, Coupled Tyre Clearance,
+    //     Bandvagn Tracked Height, 15 deg Slope Suspension & Horizon-Stabilized Cab Camera
+    {
+        dt_vf::VehicleFrameworkWorld gw{};
+        gw.init_defaults();
+        const uint32_t s_uid = gw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.0, 0.0}, 0.0f, false);
+        assert(s_uid != 0u);
+        const int32_t s_slot = gw.find_vehicle_slot_by_uid(s_uid);
+        assert(s_slot >= 0);
+        auto* sv = &gw.vehicles[s_slot];
+        const auto& sbp = gw.blueprints[sv->blueprint_idx];
+
+        // 31a. Watertight DtGrainTool emission: 6 bucket shell OBBs (half >= 0.042m), 4 wheel cyls, 0 flags,
+        //      plus tail-slot reservation inside Dirt Town's 1024-tool GPU buffer on saturated maps (Flower Hill).
+        dt_vf::DtGrainTool tools[dt_vf::kMaxGrainTools]{};
+        uint8_t flags[dt_vf::kMaxGrainTools]{};
+        sv->vel = {0.0f, 0.0f, 2.0f};
+        sv->last_actuator_vel[0] = 0.5f;
+        assert(gw.count_all_grain_tools() == 16u);
+        const uint32_t reserved_start = dt_vf::kMaxGrainTools - gw.count_all_grain_tools();
+        const uint32_t sat_total = gw.emit_all_grain_tools(tools, flags, reserved_start, dt_vf::kMaxGrainTools);
+        assert(sat_total == dt_vf::kMaxGrainTools && sv->bucket_grain_start == reserved_start);
+        assert(sv->bucket_grain_end - sv->bucket_grain_start == 6u);
+        const uint32_t n_tools = gw.emit_all_grain_tools(tools, flags, 0u, dt_vf::kMaxGrainTools);
+        assert(n_tools == 16u);
+        assert(sv->bucket_grain_end - sv->bucket_grain_start == 6u);
+        uint32_t cyl_count = 0u;
+        for (uint32_t t = 0u; t < n_tools; ++t) {
+            assert(flags[t] == 0u);
+            if (tools[t].shape_type == 1.0f) ++cyl_count;
+        }
+        assert(cyl_count == 4u);
+        for (uint32_t t = sv->bucket_grain_start; t < sv->bucket_grain_end; ++t) {
+            assert(tools[t].half_extents[0] >= dt_vf::kMinGrainWallHalfM - 1e-4f);
+            assert(tools[t].half_extents[1] >= dt_vf::kMinGrainWallHalfM - 1e-4f);
+            assert(tools[t].half_extents[2] >= dt_vf::kMinGrainWallHalfM - 1e-4f);
+            // Raising boom (+0.5 rad/s -> Rx(-0.5)) lifts forward bucket panels upward (+Y velocity > 0)
+            assert(tools[t].lin_vel[1] > 0.2f);
+        }
+
+        // 31b. Real GPU grain force readback -> live payload mass & instant clear on swap to Pallet Forks
+        dt_vf::DtGrainToolForce forces[32]{};
+        forces[sv->bucket_grain_start].fy = -350.0f * 9.81f;
+        for (int s = 0; s < 60; ++s) gw.consume_all_grain_forces(forces, n_tools, 1.0f / 60.0f);
+        assert(sv->bucket_load_kg > 300.0f && sv->bucket_load_kg < 400.0f);
+        assert(sv->bucket_load_m3 > 0.15f);
+        assert(gw.swap_attachment(s_uid, 3u, 0, false));
+        assert(sv->bucket_load_kg == 0.0f && sv->bucket_load_m3 == 0.0f);
+        assert(gw.swap_attachment(s_uid, 2u, 0, false));
+
+        // 31c. 7-point soil cutting -> spawns 3D grains strictly inside hollow cavity; refuses rock
+        struct CutCtx { uint32_t spawns = 0u; float min_y = 999.0f; uint32_t mat = 1u; } cctx{};
+        gw.terrain_dig_fn = [](double, double, float, float, uint32_t* out_mat, void* ctx) -> float {
+            if (out_mat) *out_mat = static_cast<CutCtx*>(ctx)->mat;
+            return 0.008f;
+        };
+        gw.terrain_edit_ctx = &cctx;
+        sv->pos = {0.0, 0.0, 0.0};
+        sv->vel = {0.0f, 0.0f, 1.4f};
+        sv->anim.actuator_val[0] = -0.14f;
+        sv->anim.actuator_val[1] = 0.05f;
+        dt_vf::apply_skidsteer_articulation_pose(sbp.arrangement, sv->anim.actuator_val[0], sv->anim.actuator_val[1], sv->op, sv->pose);
+        auto flat_y = [](double, double, float, void*) -> float { return 0.15f; };
+        auto spawn_cb = [](void* ctx, const float p[3], const float[3], uint32_t) -> bool {
+            auto* c = static_cast<CutCtx*>(ctx);
+            ++c->spawns;
+            if (p[1] < c->min_y) c->min_y = p[1];
+            return true;
+        };
+        const uint32_t spawned_dirt = gw.step_all_soil_cutting_grains(flat_y, &cctx, spawn_cb, &cctx);
+        assert(spawned_dirt > 10u && cctx.spawns == spawned_dirt && cctx.min_y > 0.10f);
+        // Verify Dirt Town's full 16-material palette diggability (duff=9, topsoil=10, moraine=11, dirt=12 diggable;
+        // asphalt=3, ice=4, rock=6, concrete=8, quartz=13 refused!)
+        const uint32_t diggable_mats[] = {0u, 1u, 2u, 5u, 7u, 9u, 10u, 11u, 12u, 14u, 15u};
+        for (uint32_t dm : diggable_mats) assert(dt_vf::soil_cut_rate_scale(dm) > 0.30f);
+        const uint32_t hard_mats[] = {3u, 4u, 6u, 8u, 13u};
+        for (uint32_t hm : hard_mats) assert(dt_vf::soil_cut_rate_scale(hm) == 0.0f);
+
+        // Rock material query refusal: 0 spawns!
+        cctx.spawns = 0u;
+        auto rock_q = [](double, double, uint32_t* m, float* pa, void*) -> bool {
+            if (m) *m = 6u;
+            if (pa) *pa = 5000000.0f;
+            return true;
+        };
+        assert(gw.step_all_soil_cutting_grains(flat_y, &cctx, spawn_cb, &cctx, nullptr, 0u, rock_q, nullptr) == 0u);
+        // Topsoil (ID 10, Flower Hill grass/meadow!) must carve & spawn 3D grains cleanly with default table!
+        cctx.spawns = 0u;
+        cctx.mat = 10u;
+        auto topsoil_q = [](double, double, uint32_t* m, float* pa, void*) -> bool {
+            if (m) *m = 10u;
+            if (pa) *pa = -1.0f;
+            return true;
+        };
+        assert(gw.step_all_soil_cutting_grains(flat_y, &cctx, spawn_cb, &cctx, nullptr, 0u, topsoil_q, nullptr) > 10u);
+
+        // 31d. Full-lift bucket dump reaches >= +35 deg world pitch; low-lift dump clears front tyres
+        float cmin = 0.0f, cmax = 0.0f;
+        dt_vf::VehicleFrameworkWorld::compute_coupled_bucket_tilt_limits(sbp, 1.01f, cmin, cmax);
+        assert(cmax >= 1.60f);
+        assert((cmax - 1.01f) >= 0.60f); // >= +34.4 deg world dump pitch at FULL lift!
+        float low_min = 0.0f, low_max = 0.0f;
+        dt_vf::VehicleFrameworkWorld::compute_coupled_bucket_tilt_limits(sbp, 0.0f, low_min, low_max);
+        assert(low_max <= 0.80f); // Low-lift front-tyre clearance guard!
+
+        // 31e. Bandvagn tracked mode preserves wheel_radius_m=0.3655 -> zero 8.55 cm ground sink
+        assert(gw.set_undercarriage_mode(s_uid, true, 0, false));
+        assert(std::fabs(sv->undercarriage.wheel_radius_m - 0.3655f) < 1e-4f);
+        sv->pos = {0.0, 0.05, 0.0};
+        sv->vel = {};
+        auto flat_zero = [](double, double, float, void*) -> float { return 0.0f; };
+        for (int f = 0; f < 90; ++f) gw.step_fixed_tick(1.0f / 60.0f, flat_zero, nullptr, nullptr);
+        assert(sv->pos.y > -0.025 && sv->pos.y < 0.035);
+
+        // 31f. Chase recenter 1.6 s cooldown & horizon-stabilized cab camera + cutting_edge -0.48 pitch
+        dt_vf::VehicleCameraRigState cam_st{};
+        cam_st.reset_for_boarding();
+        dt_vf::step_chase_orbit_input(cam_st, 0.50f, 0.0f, 0.0f, 3.0f, false, 1.0f / 60.0f, true);
+        assert(cam_st.chase_recenter_cooldown_s > 1.4f);
+        const float yaw_after_pan = cam_st.chase_yaw_offset;
+        dt_vf::step_chase_orbit_input(cam_st, 0.0f, 0.0f, 0.0f, 3.0f, false, 0.5f, false);
+        assert(std::fabs(cam_st.chase_yaw_offset - yaw_after_pan) < 1e-5f); // Still in cooldown!
+        const float ce_pitch = sbp.camera_default_pitch(2u, dt_vf::kAutoMountedPitch);
+        assert(std::fabs(ce_pitch - (-0.48f)) < 1e-4f);
+        assert(sbp.arrangement.cameras[2].is_cab == 0u);
+
+        std::printf("[PASS] Native GPU GrainSystem tools, full-lift dump, Bandvagn height, recenter cooldown & cutting-edge cam\n");
+    }
+
+    // 32. Vehicle Framework 2.0: True Jolt Dynamic Rigid-Body Physics, Ackermann, S70 22-Link Tracks & Bridges
+    {
+        // Mini 6-DOF Jolt-equivalent dynamic rigid-body harness (matches Jolt Dynamic + OffsetCenterOfMassShape 1:1)
+        struct MockJoltBody {
+            uint32_t id = 0xFFFFFFFFu;
+            dt_vf::Vec3d pos{};
+            dt_vf::Quat rot{0.0f, 0.0f, 0.0f, 1.0f};
+            dt_vf::Vec3 vel{};
+            dt_vf::Vec3 ang_vel{};
+            dt_vf::Vec3 com_local{};
+            float mass = 1000.0f;
+            dt_vf::Vec3 I_local{1000.0f, 1000.0f, 1000.0f};
+            uint32_t impulse_count = 0u;
+        };
+        struct MockJoltSim {
+            MockJoltBody bodies[4]{};
+            uint32_t count = 0u;
+            MockJoltBody* find(uint32_t id) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    if (bodies[i].id == id) return &bodies[i];
+                }
+                return nullptr;
+            }
+            void add_impulse_at_pt(uint32_t id, const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt) {
+                MockJoltBody* b = find(id);
+                if (!b) return;
+                ++b->impulse_count;
+                b->vel += imp * (1.0f / b->mass);
+                const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(b->rot);
+                const dt_vf::Vec3 com_w = basis.mul(b->com_local);
+                const dt_vf::Vec3d com_world = b->pos + com_w;
+                const dt_vf::Vec3 r{
+                    static_cast<float>(pt.x - com_world.x),
+                    static_cast<float>(pt.y - com_world.y),
+                    static_cast<float>(pt.z - com_world.z),
+                };
+                const dt_vf::Vec3 ang_imp = dt_vf::cross(r, imp);
+                add_ang_impulse(id, ang_imp);
+            }
+            void add_ang_impulse(uint32_t id, const dt_vf::Vec3& ang_imp) {
+                MockJoltBody* b = find(id);
+                if (!b) return;
+                const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(b->rot);
+                const dt_vf::Vec3 imp_l = basis.mul_transpose(ang_imp);
+                const dt_vf::Vec3 dw_l{
+                    imp_l.x / b->I_local.x,
+                    imp_l.y / b->I_local.y,
+                    imp_l.z / b->I_local.z,
+                };
+                b->ang_vel += basis.mul(dw_l);
+            }
+            void step(float dt) {
+                for (uint32_t i = 0u; i < count; ++i) {
+                    auto& b = bodies[i];
+                    b.vel.y -= 9.81f * dt;
+                    b.vel = b.vel * (1.0f - 0.05f * dt);
+                    b.ang_vel = b.ang_vel * (1.0f - 0.25f * dt);
+                    const dt_vf::Mat3 old_basis = dt_vf::quat_to_mat3(b.rot);
+                    const dt_vf::Vec3d old_com = b.pos + old_basis.mul(b.com_local);
+                    const dt_vf::Vec3d new_com{
+                        old_com.x + static_cast<double>(b.vel.x * dt),
+                        old_com.y + static_cast<double>(b.vel.y * dt),
+                        old_com.z + static_cast<double>(b.vel.z * dt),
+                    };
+                    const float w_len = dt_vf::length(b.ang_vel);
+                    if (w_len > 1e-6f) {
+                        const dt_vf::Quat dq = dt_vf::quat_from_axis_angle(b.ang_vel * (1.0f / w_len), w_len * dt);
+                        b.rot = dt_vf::quat_normalize(dt_vf::quat_mul(dq, b.rot));
+                    }
+                    const dt_vf::Mat3 new_basis = dt_vf::quat_to_mat3(b.rot);
+                    const dt_vf::Vec3 new_com_off = new_basis.mul(b.com_local);
+                    b.pos = {
+                        new_com.x - static_cast<double>(new_com_off.x),
+                        new_com.y - static_cast<double>(new_com_off.y),
+                        new_com.z - static_cast<double>(new_com_off.z),
+                    };
+                }
+            }
+        } jsim{};
+
+        auto attach_mock_body = [&](dt_vf::VehicleInstance& v, uint32_t bid) {
+            MockJoltBody& b = jsim.bodies[jsim.count++];
+            b.id = bid;
+            b.pos = v.pos;
+            b.rot = v.rot;
+            b.vel = v.vel;
+            b.ang_vel = v.ang_vel;
+            b.com_local = v.undercarriage.com_local;
+            b.mass = v.undercarriage.mass_kg;
+            b.I_local = {
+                b.mass * v.undercarriage.inertia_radius_m.x * v.undercarriage.inertia_radius_m.x,
+                b.mass * v.undercarriage.inertia_radius_m.y * v.undercarriage.inertia_radius_m.y,
+                b.mass * v.undercarriage.inertia_radius_m.z * v.undercarriage.inertia_radius_m.z,
+            };
+            v.jolt_solid_body_id = bid;
+            v.jolt_dynamic_active = 1u;
+            v.jolt_com_local = b.com_local;
+        };
+
+        auto dw_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+        auto& dw = *dw_ptr;
+        dw.init_defaults();
+        dw.jolt_impulse_sink.add_impulse_at_point = [](uint32_t bid, const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt, void* ctx) {
+            static_cast<MockJoltSim*>(ctx)->add_impulse_at_pt(bid, imp, pt);
+        };
+        dw.jolt_impulse_sink.add_angular_impulse = [](uint32_t bid, const dt_vf::Vec3& aimp, void* ctx) {
+            static_cast<MockJoltSim*>(ctx)->add_ang_impulse(bid, aimp);
+        };
+        dw.jolt_impulse_sink.ctx = &jsim;
+
+        auto flat_zero = [](double, double, float, void*) -> float { return 0.0f; };
+        auto step_jolt_world = [&](int ticks, dt_vf::TerrainHeightFn tf, void* tctx) {
+            constexpr float kDt = 1.0f / 60.0f;
+            for (int t = 0; t < ticks; ++t) {
+                for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+                    auto& v = dw.vehicles[i];
+                    if (!v.active || v.jolt_dynamic_active == 0u) continue;
+                    MockJoltBody* b = jsim.find(v.jolt_solid_body_id);
+                    if (!b) continue;
+                    v.pos = b->pos;
+                    v.rot = b->rot;
+                    v.vel = b->vel;
+                    v.ang_vel = b->ang_vel;
+                    v.jolt_pre_vel_y = b->vel.y;
+                }
+                dw.step_fixed_tick(kDt, tf, nullptr, tctx);
+                jsim.step(kDt);
+                for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+                    auto& v = dw.vehicles[i];
+                    if (!v.active || v.jolt_dynamic_active == 0u) continue;
+                    MockJoltBody* b = jsim.find(v.jolt_solid_body_id);
+                    if (!b) continue;
+                    dw.apply_jolt_dynamic_post_step(i, b->pos, b->rot, b->vel, b->ang_vel, kDt);
+                }
+            }
+        };
+
+        // 32a. S70 Skidsteer: exact 1g flat settling, 20-deg slope hold, smooth drive + counter-rotate pivot,
+        //      and 22-link closed stadium SplineLoopDef tracked belt + 8 road-wheel station expansion!
+        const uint32_t s70_uid = dw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.04, 0.0}, 0.0f, false, false);
+        assert(s70_uid != 0u);
+        const int32_t s70_slot = dw.find_vehicle_slot_by_uid(s70_uid);
+        assert(s70_slot >= 0);
+        auto* s70 = &dw.vehicles[s70_slot];
+        attach_mock_body(*s70, 101u);
+
+        step_jolt_world(120, flat_zero, nullptr);
+        assert(jsim.bodies[0].impulse_count > 100u);
+        assert(s70->pos.y > -0.025 && s70->pos.y < 0.025); // Flush tyres at Y = 0.000 m, zero hover or sink!
+        assert(dt_vf::length(s70->vel) < 0.05f);
+
+        // Verify smooth forward drive & counter-rotating pivot turn (+steer -> +Y yaw) with zero teleport jump
+        s70->controls.throttle = 0.85f;
+        s70->controls.steer = 0.0f;
+        float max_step_disp = 0.0f;
+        for (int t = 0; t < 90; ++t) {
+            const dt_vf::Vec3d prev = s70->pos;
+            step_jolt_world(1, flat_zero, nullptr);
+            max_step_disp = std::max(max_step_disp, dt_vf::length(s70->pos - prev));
+        }
+        assert(s70->pos.z > 2.5); // Drove cleanly forward!
+        assert(max_step_disp < 0.14f); // Zero teleport spikes!
+
+        // Counter-rotating pivot turn (A / +steer -> +Y yaw!)
+        s70->controls.throttle = 0.0f;
+        s70->controls.steer = 1.0f;
+        const float yaw_before = s70->yaw;
+        step_jolt_world(60, flat_zero, nullptr);
+        assert(s70->yaw > yaw_before + 0.35f); // Smooth counter-rotation in canonical +Y direction!
+        assert(std::fabs(s70->pos.y) < 0.04); // Rock-solid vertical stability during pivot!
+
+        // Slope hold on 20 deg incline (zero creep!)
+        auto slope_20 = [](double, double z, float, void*) -> float { return static_cast<float>(z * 0.364); };
+        s70->controls = dt_vf::DriveControls{};
+        jsim.bodies[0].pos = {0.0, 0.02, 0.0};
+        jsim.bodies[0].rot = dt_vf::quat_from_euler_yxz(0.0f, -0.349f, 0.0f);
+        jsim.bodies[0].vel = {};
+        jsim.bodies[0].ang_vel = {};
+        step_jolt_world(60, slope_20, nullptr);
+        const dt_vf::Vec3d hold_start = s70->pos;
+        step_jolt_world(120, slope_20, nullptr);
+        assert(dt_vf::length(s70->pos - hold_start) < 0.08f); // Zero downhill creep on 20-deg slope!
+
+        // Tracked mode: verify 2 closed 12-point stadium SplineLoopDef belts (22 links/side) + 8 road-wheel stations!
+        assert(dw.set_undercarriage_mode(s70_uid, DT_VF_UNDER_STOCK_REUSE, "bandvagn", 0, false));
+        assert(s70->undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED);
+        const auto& s70_bp = dw.blueprints[s70->blueprint_idx];
+        assert(s70_bp.anim_rig.spline_loop_count == 2u);
+        assert(s70_bp.anim_rig.spline_loops[0].instance_count == 22u);
+        assert(s70_bp.anim_rig.spline_loops[1].instance_count == 22u);
+        assert(s70_bp.arrangement.parts[s70_bp.anim_rig.spline_loops[0].template_part_idx].modular_group == 4u);
+        assert(s70_bp.anim_rig.spline_loops[0].instance_scale.z < 0.40f);
+        dt_vf::WheelTrackStation s70_stations[dt_vf::kMaxGroundProbes]{};
+        const uint32_t s70_trk_n = dt_vf::build_active_ground_stations(
+            s70_bp.collision, s70->undercarriage, s70->jolt_com_local, s70_stations);
+        assert(s70_trk_n == 8u); // Dynamically expanded from 4 corner probes to 8 tracked road-wheel stations!
+
+        // 32b. TX240 Rock Trencher (24t dynamic crawler + cutting-mode boom shape exclusion)
+        const uint32_t tx_uid = dw.spawn_vehicle(0, "dt_trencher_tx240", {12.0, 0.05, 0.0}, 0.0f, false, false);
+        assert(tx_uid != 0u);
+        const int32_t tx_slot = dw.find_vehicle_slot_by_uid(tx_uid);
+        assert(tx_slot >= 0);
+        auto* tx = &dw.vehicles[tx_slot];
+        attach_mock_body(*tx, 102u);
+        step_jolt_world(120, flat_zero, nullptr);
+        assert(tx->pos.y > -0.025 && tx->pos.y < 0.025); // 24t crawler sits dead-flush at Y = 0.000 m!
+        tx->controls.throttle = 0.7f;
+        step_jolt_world(60, flat_zero, nullptr);
+        assert(tx->pos.z > 0.6); // Smooth heavy crawler propulsion
+        // Verify boom cutting-mode shape exclusion
+        const auto& tx_bp = dw.blueprints[tx->blueprint_idx];
+        dt_vf::DtJoltChildShapeDesc sh_normal[dt_vf::kMaxCollidersPerVehicle]{};
+        dt_vf::DtJoltChildShapeDesc sh_cut[dt_vf::kMaxCollidersPerVehicle]{};
+        const uint32_t n_norm = tx_bp.collision.export_jolt_solid_shapes(tx->pose, sh_normal, dt_vf::kMaxCollidersPerVehicle, true, false);
+        const uint32_t n_cut  = tx_bp.collision.export_jolt_solid_shapes(tx->pose, sh_cut, dt_vf::kMaxCollidersPerVehicle, true, true);
+        assert(n_norm > n_cut && n_cut >= 3u); // Excludes boom_col cleanly while keeping chassis/track frames!
+
+        // 32c. Baja Buggy: True Ackermann steering + driving on elevated Jolt bridge deck (+1.20 m over 0 m terrain)!
+        float ack_l = 0.0f, ack_r = 0.0f;
+        dt_vf::compute_ackermann_angles(0.45f, 2.38f, 1.80f, ack_l, ack_r);
+        assert(ack_l > ack_r && ack_r > 0.30f); // Left turn (+steer): inner Left wheel turns sharper than outer Right!
+        dt_vf::compute_ackermann_angles(-0.45f, 2.38f, 1.80f, ack_l, ack_r);
+        assert(ack_r < ack_l && ack_l < -0.30f); // Right turn (-steer): inner Right wheel turns sharper than outer Left!
+
+        assert(dw.despawn_vehicle(s70_uid, 0, false));
+        const uint32_t bg_uid = dw.spawn_vehicle(0, "dt_buggy_maverick", {24.0, 1.24, 0.0}, 0.0f, false, false);
+        assert(bg_uid != 0u);
+        const int32_t bg_slot = dw.find_vehicle_slot_by_uid(bg_uid);
+        assert(bg_slot >= 0);
+        auto* bg = &dw.vehicles[bg_slot];
+        attach_mock_body(*bg, 103u);
+        // Simulate an elevated +1.20 m concrete bridge deck visible ONLY via Jolt WorldSurfaceProbeFn (heightfield = 0 m!)
+        dw.surface_probe_fn = [](const dt_vf::Vec3d& org, const dt_vf::Vec3& dir, float max_d,
+                                 uint32_t, uint32_t, dt_vf::SurfaceContactHit& hit, void*) -> bool {
+            if (org.x > 20.0 && org.x < 28.0 && dir.y < -0.2f) {
+                const float d = static_cast<float>(org.y - 1.20) / (-dir.y);
+                if (d >= 0.0f && d <= max_d) {
+                    hit.hit = true;
+                    hit.dist_m = d;
+                    hit.hit_pos = {static_cast<float>(org.x), 1.20f, static_cast<float>(org.z)};
+                    hit.hit_normal = {0.0f, 1.0f, 0.0f};
+                    hit.hit_body_id = 999u;
+                    return true;
+                }
+            }
+            return false;
+        };
+        bg->controls.throttle = 0.5f;
+        bg->controls.steer = 0.40f;
+        step_jolt_world(90, flat_zero, nullptr);
+        assert(bg->pos.y > 1.15 && bg->pos.y < 1.30); // Rides smoothly ON TOP of the +1.20 m bridge!
+        assert(bg->last_wheel_steer_l_rad > bg->last_wheel_steer_r_rad); // Live Ackermann propagated!
+
+        // 32d. Wrapped high-Hz spline loop interpolation (lerp_wrap across loop seam)
+        const float w_fwd = dt_vf::lerp_wrap(9.8f, 0.2f, 0.5f, 10.0f);
+        assert(w_fwd < 0.05f || w_fwd > 9.95f); // Midpoint between 9.8 and 0.2 wraps cleanly through 0.0!
+        const float w_rev = dt_vf::lerp_wrap(0.2f, 9.8f, 0.5f, 10.0f);
+        assert(w_rev < 0.05f || w_rev > 9.95f);
+
+        std::printf("[PASS] Vehicle Framework 2.0 Jolt Dynamic Chassis, Ackermann, S70 22-Link Tracks, Bridge & Spline Interp\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

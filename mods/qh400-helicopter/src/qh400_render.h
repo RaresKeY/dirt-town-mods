@@ -518,16 +518,22 @@ struct HeliRenderer {
         const float* warm_0 = reinterpret_cast<const float*>(v + 0x290);
         float night = *reinterpret_cast<const float*>(v + 0x52c);
 
+        // Use engine-alpha interpolated pose (lockstepped with Dirt Town's World::interpolate_for_render!)
+        const qh::Vec3d draw_pos = heli.display_pos();
+        const qh::Mat3 draw_basis = heli.display_basis();
+        const float draw_heading = heli.display_heading_rad();
+        const float draw_agl = heli.display_altitude_agl();
+
         // Distance cull beyond 1600m + view-frustum bounding-sphere cull to skip off-screen passes.
         qh::Vec3 heli_rel{
-            static_cast<float>(heli.pos.x - static_cast<double>(cam_world[0])),
-            static_cast<float>(heli.pos.y - static_cast<double>(cam_world[1])),
-            static_cast<float>(heli.pos.z - static_cast<double>(cam_world[2])),
+            static_cast<float>(draw_pos.x - static_cast<double>(cam_world[0])),
+            static_cast<float>(draw_pos.y - static_cast<double>(cam_world[1])),
+            static_cast<float>(draw_pos.z - static_cast<double>(cam_world[2])),
         };
         const float dist_sq = qh::dot(heli_rel, heli_rel);
         if (dist_sq > 1600.0f * 1600.0f) return;
         if (!heli.occupied && dist_sq > 14.0f * 14.0f) {
-            const qh::Vec3 c = heli_rel + heli.basis.mul(qh::Vec3{0.0f, 1.8f, 0.8f});
+            const qh::Vec3 c = heli_rel + draw_basis.mul(qh::Vec3{0.0f, 1.8f, 0.8f});
             constexpr float kCullRadiusSq = 11.5f * 11.5f;
             const float* m = view_proj.m;
             // Column-major Gribb-Hartmann planes for D3D12 reversed-Z clip space (0 <= z <= w):
@@ -559,27 +565,27 @@ struct HeliRenderer {
             qh::Vec3 wp{};
             if (i == qh_mesh::PART_GROUND_SHADOW) {
                 // Keep ground contact shadow flat on the terrain surface directly under the helicopter!
-                float scale = 1.0f + qh::clampf(heli.altitude_agl * 0.045f, 0.0f, 0.65f);
-                qh::Mat3 yr = qh::Mat3::rot_y(heli.heading_rad);
+                float scale = 1.0f + qh::clampf(draw_agl * 0.045f, 0.0f, 0.65f);
+                qh::Mat3 yr = qh::Mat3::rot_y(draw_heading);
                 wr.c0 = yr.c0 * scale;
                 wr.c1 = yr.c1;
                 wr.c2 = yr.c2 * scale;
-                double ground_y = heli.pos.y - static_cast<double>(qh::maxf(0.0f, heli.altitude_agl));
+                double ground_y = draw_pos.y - static_cast<double>(qh::maxf(0.0f, draw_agl));
                 wp = {
-                    static_cast<float>(heli.pos.x - static_cast<double>(cam_world[0])),
+                    static_cast<float>(draw_pos.x - static_cast<double>(cam_world[0])),
                     static_cast<float>(ground_y + 0.048 - static_cast<double>(cam_world[1])),
-                    static_cast<float>(heli.pos.z - static_cast<double>(cam_world[2])),
+                    static_cast<float>(draw_pos.z - static_cast<double>(cam_world[2])),
                 };
-                scratch_part_anchor[i][0] = heli.pos.x;
+                scratch_part_anchor[i][0] = draw_pos.x;
                 scratch_part_anchor[i][1] = ground_y + 0.048;
-                scratch_part_anchor[i][2] = heli.pos.z;
+                scratch_part_anchor[i][2] = draw_pos.z;
             } else {
-                wr = heli.basis.mul(scratch_part_rot[i]);
-                const qh::Vec3 part_world_off = heli.basis.mul(scratch_part_pos[i]);
+                wr = draw_basis.mul(scratch_part_rot[i]);
+                const qh::Vec3 part_world_off = draw_basis.mul(scratch_part_pos[i]);
                 wp = heli_rel + part_world_off;
-                scratch_part_anchor[i][0] = heli.pos.x + static_cast<double>(part_world_off.x);
-                scratch_part_anchor[i][1] = heli.pos.y + static_cast<double>(part_world_off.y);
-                scratch_part_anchor[i][2] = heli.pos.z + static_cast<double>(part_world_off.z);
+                scratch_part_anchor[i][0] = draw_pos.x + static_cast<double>(part_world_off.x);
+                scratch_part_anchor[i][1] = draw_pos.y + static_cast<double>(part_world_off.y);
+                scratch_part_anchor[i][2] = draw_pos.z + static_cast<double>(part_world_off.z);
             }
             qh::Mat4 model = qh::Mat4::from_rt(wr, wp);
             qh::Mat4 mvp = qh::Mat4::mul(view_proj.m, model.m);
@@ -649,7 +655,7 @@ struct HeliRenderer {
         if (mesh.part_count > qh_mesh::PART_LAMP_DOME_LIGHT) {
             dome_local = scratch_part_pos[qh_mesh::PART_LAMP_DOME_LIGHT];
         }
-        qh::Vec3 dome_rel = heli_rel + heli.basis.mul(dome_local);
+        qh::Vec3 dome_rel = heli_rel + draw_basis.mul(dome_local);
         base_light.dome_light_pos[0] = dome_rel.x;
         base_light.dome_light_pos[1] = dome_rel.y;
         base_light.dome_light_pos[2] = dome_rel.z;
@@ -699,14 +705,15 @@ struct HeliRenderer {
 
                     LightPS lp = base_light;
                     if (ch.part_id == qh_mesh::PART_ATTITUDE_BALL) {
-                        lp.gauge_param[0] = heli.pitch_rad;
-                        lp.gauge_param[1] = heli.bank_rad;
+                        lp.gauge_param[0] = heli.display_pitch_rad();
+                        lp.gauge_param[1] = heli.display_bank_rad();
                         lp.gauge_param[2] = 0.0f;
                         lp.gauge_param[3] = 1.0f;
                     } else if (ch.part_id == qh_mesh::PART_TURN_COORD) {
+                        const float rb = heli.display_bank_rad();
                         lp.gauge_param[0] = 0.0f;
-                        lp.gauge_param[1] = heli.bank_rad;
-                        lp.gauge_param[2] = qh::clampf(heli.pedal_cmd * 0.85f - heli.bank_rad * 0.22f, -1.0f, 1.0f);
+                        lp.gauge_param[1] = rb;
+                        lp.gauge_param[2] = qh::clampf(heli.display_pedal_cmd() * 0.85f - rb * 0.22f, -1.0f, 1.0f);
                         lp.gauge_param[3] = 2.0f;
                     }
                     if (ch.bucket == qh_mesh::BUCKET_LAMP) {
@@ -766,8 +773,8 @@ struct HeliRenderer {
                         float cab_disc_scale = (heli.occupied && heli.cab_camera) ? 0.42f : 1.0f;
                         lp.mach_param[3] = blur_alpha * 0.86f * cab_disc_scale;
                         lp.sky_zenith[3] = (ch.part_id == qh_mesh::PART_SWEPT_MAIN_DISC)
-                                               ? heli.main_rotor_phase
-                                               : heli.tail_rotor_phase;
+                                               ? heli.display_main_rotor_phase()
+                                               : heli.display_tail_rotor_phase();
                     } else if (ch.bucket == qh_mesh::BUCKET_LIGHT_FX) {
                         lp.sky_horizon[3] = 2.0f;
                         if (ch.part_id == qh_mesh::PART_BEAM_CONE_L || ch.part_id == qh_mesh::PART_BEAM_CONE_R) {
@@ -788,7 +795,7 @@ struct HeliRenderer {
                             continue;
                         }
                     } else if (ch.bucket == qh_mesh::BUCKET_SHADOW) {
-                        float sh_fade = 1.0f - qh::smoothstep(1.0f, 18.0f, heli.altitude_agl);
+                        float sh_fade = 1.0f - qh::smoothstep(1.0f, 18.0f, draw_agl);
                         if (sh_fade < 0.02f) continue;
                         lp.sky_horizon[3] = 3.0f;
                         lp.mach_param[3] = sh_fade * qh::lerpf(1.0f, 0.35f, n_fac);

@@ -283,4 +283,37 @@ inline void build_glider_seat_pose(const GliderState& g, DtSeatPoseOut& out) {
     out.seat_clip = "Ride_Stand";
 }
 
+// Evaluate world-space harness pod transform using exact LERP + SLERP between prev tick (T-1) and curr tick (T),
+// matching Dirt Town's World::interpolate_for_render on the seated pilot's root transform to sub-millimeter precision.
+inline void eval_interpolated_harness_world(const GliderState& g, float engine_alpha, Vec3d& out_pos, Mat3& out_rot) {
+    const Mat3 curr_w = g.world_basis();
+    const Vec3 curr_s = g.wing_deploy_scale();
+    const HarnessPose curr_hp = compute_harness_pose(g.weight_pitch, g.weight_roll, g.deploy_t);
+    const Mat3 curr_hrot = curr_w.mul_mat(curr_hp.harness_in_glider);
+    const Vec3d curr_hpos = g.pos + curr_w.mul({
+        curr_hp.hang_pivot_glider.x * curr_s.x,
+        curr_hp.hang_pivot_glider.y * curr_s.y,
+        curr_hp.hang_pivot_glider.z * curr_s.z,
+    });
+
+    const float a = clampf(engine_alpha, 0.0f, 1.0f);
+    if (!g.has_prev_pose || a >= 1.0f || length_sq(g.pos - g.prev_pos) > 9.0f) {
+        out_pos = curr_hpos;
+        out_rot = curr_hrot;
+        return;
+    }
+
+    const Vec3 prev_s = GliderState::wing_deploy_scale_for(g.prev_deploy_t);
+    const HarnessPose prev_hp = compute_harness_pose(g.prev_weight_pitch, g.prev_weight_roll, g.prev_deploy_t);
+    const Mat3 prev_hrot = g.prev_basis.mul_mat(prev_hp.harness_in_glider);
+    const Vec3d prev_hpos = g.prev_pos + g.prev_basis.mul({
+        prev_hp.hang_pivot_glider.x * prev_s.x,
+        prev_hp.hang_pivot_glider.y * prev_s.y,
+        prev_hp.hang_pivot_glider.z * prev_s.z,
+    });
+
+    out_pos = lerp_vec3d(prev_hpos, curr_hpos, a);
+    out_rot = mat3_slerp(prev_hrot, curr_hrot, a);
+}
+
 } // namespace r10

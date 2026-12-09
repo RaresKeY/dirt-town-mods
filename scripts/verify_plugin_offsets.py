@@ -34,6 +34,10 @@ SHA_TO_BUILD: dict[str, str] = {v: k for k, v in BUILD_SHAS.items()}
 
 HOST_MAX_HOOKS = 512
 HOST_MAX_GRAPHICS_ROWS = 64
+HOST_MAX_MOD_SETTINGS = 32
+HOST_MAX_SERVICES = 32
+HOST_MAX_POST_INIT = 32
+HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
     "27184849": (0x12D99E7, 0x130A2A0),
@@ -72,19 +76,24 @@ AUDITED_MODS: tuple[str, ...] = (
     "resolution-picker",
     "s70-skidsteer",
     "tow-optimization",
+    "tx240-trencher",
     "engine-sounds",
     "vehicle-framework",
     "qh400-helicopter",
     "heavy-shaders",
+    "visual-overhaul",
+    "flowing-water",
     "vehicle-optimization",
     "ridge10-glider",
 )
 
 NON_CONFLICTING_STACKS: dict[str, tuple[str, ...]] = {
-    "dlss-full": tuple(m for m in AUDITED_MODS if m not in ("fsr", "heavy-shaders")),
-    "fsr-full": tuple(m for m in AUDITED_MODS if m not in ("dlss", "heavy-shaders")),
-    "dlss-heavy": tuple(m for m in AUDITED_MODS if m not in ("fsr", "materials")),
-    "fsr-heavy": tuple(m for m in AUDITED_MODS if m not in ("dlss", "materials")),
+    "dlss-full": tuple(m for m in AUDITED_MODS if m not in ("fsr", "heavy-shaders", "visual-overhaul")),
+    "fsr-full": tuple(m for m in AUDITED_MODS if m not in ("dlss", "heavy-shaders", "visual-overhaul")),
+    "dlss-heavy": tuple(m for m in AUDITED_MODS if m not in ("fsr", "materials", "visual-overhaul")),
+    "fsr-heavy": tuple(m for m in AUDITED_MODS if m not in ("dlss", "materials", "visual-overhaul")),
+    "dlss-visual": tuple(m for m in AUDITED_MODS if m not in ("fsr", "materials", "heavy-shaders")),
+    "fsr-visual": tuple(m for m in AUDITED_MODS if m not in ("dlss", "materials", "heavy-shaders")),
 }
 
 
@@ -417,7 +426,8 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     loop_var_arrays[(lm.start(), end_idx)] = (var, u32_arrays[arr_expr])
 
             for m in re.finditer(
-                r"api->(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row)\s*\(",
+                r"api->(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row"
+                r"|register_mod_settings_section|register_service|register_post_init)\s*\(",
                 clean,
             ):
                 kind = m.group(1)
@@ -474,21 +484,64 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         slot = resolve_scalar(slot_expr)
                         for rva in resolve_rvas(thunk_expr, m.start()):
                             ops.append(HookOp(mod, fname, kind, rva, 7, expected_target=slot, detail=f"slot=0x{slot:X}"))
-                    elif kind == "register_graphics_row":
+                    elif kind in ("register_graphics_row", "register_mod_settings_section", "register_service", "register_post_init"):
                         ops.append(HookOp(mod, fname, kind, 0, 0, detail=args[0] if args else ""))
                 except Exception as exc:
                     parse_errors.append(f"{mod}/{fname} {kind}({argstr[:80]}): {exc}")
 
+            # Also parse build-27184849 helper wrapper `install_jump_27184849(api, rva, exp, len, ...)`
+            # (used in multiplayer-optimizations/src/mp_cap_16p.cpp for 5 build-specific SteamID jumps).
+            if build_id == "27184849":
+                for m in re.finditer(r"\binstall_jump_27184849\s*\(", clean):
+                    argstr, _ = _extract_balanced(clean, m.end() - 1, "(", ")")
+                    args = _split_top_level(argstr)
+                    if len(args) < 4 or args[0].strip() != "api":
+                        continue  # Skip helper function definition
+                    try:
+                        _api_expr, rva_expr, exp_expr, len_expr = args[:4]
+                        exp_b = resolve_bytes(exp_expr)
+                        try:
+                            n = resolve_scalar(len_expr)
+                        except KeyError:
+                            n = len(exp_b)
+                        exp_b = exp_b[:n]
+                        for rva in resolve_rvas(rva_expr, m.start()):
+                            ops.append(HookOp(mod, fname, "hook_jump", rva, len(exp_b), expected_bytes=exp_b, detail=exp_expr))
+                    except Exception as exc:
+                        parse_errors.append(f"{mod}/{fname} install_jump_27184849({argstr[:80]}): {exc}")
+
     return ops, all_profiles, parse_errors
 
 
-def check_stack_overlaps_and_budget(ops: list[HookOp], stack_name: str, stack_mods: tuple[str, ...]) -> tuple[list[str], dict[str, int]]:
+_NON_CODE_OP_KINDS = frozenset({
+    "register_graphics_row",
+    "register_mod_settings_section",
+    "register_service",
+    "register_post_init",
+})
+
+
+def check_stack_overlaps_and_budget(
+    ops: list[HookOp],
+    stack_name: str,
+    stack_mods: tuple[str, ...],
+    build_id: str | None = None,
+) -> tuple[list[str], dict[str, int]]:
     """Verify zero illegal byte-range collisions & host caps across a non-conflicting mod stack."""
     errors: list[str] = []
     stack_set = set(stack_mods)
     s_ops = [o for o in ops if o.mod in stack_set]
 
-    code_ops = [o for o in s_ops if o.kind != "register_graphics_row"]
+    code_ops = [o for o in s_ops if o.kind not in _NON_CODE_OP_KINDS]
+    # Include host-owned graphics-tail & MOD SETTINGS call hooks so plugin overlaps or target
+    # mismatches against host.cpp are caught statically too!
+    if build_id in HOST_GRAPHICS_HOOKS:
+        g_call, g_tgt = HOST_GRAPHICS_HOOKS[build_id]
+        code_ops.append(HookOp("<host>", "host.cpp", "hook_call", g_call, 5, expected_target=g_tgt, detail="graphics_tail"))
+    if build_id in HOST_MOD_SETTINGS_HOOKS:
+        for lbl, h_call, h_tgt in HOST_MOD_SETTINGS_HOOKS[build_id]:
+            code_ops.append(HookOp("<host>", "host.cpp", "hook_call", h_call, 5, expected_target=h_tgt, detail=lbl))
+
     sorted_ops = sorted(code_ops, key=lambda o: (o.rva, o.length, o.mod))
     for i, a in enumerate(sorted_ops):
         for b in sorted_ops[i + 1 :]:
@@ -518,19 +571,41 @@ def check_stack_overlaps_and_budget(ops: list[HookOp], stack_name: str, stack_mo
                 f"{b.mod}/{b.file} {b.kind} [0x{b.rva:X}..0x{b.rva+b.length:X})"
             )
 
-    uniq_call = len({o.rva for o in s_ops if o.kind == "hook_call"})
+    uniq_call = len({o.rva for o in code_ops if o.kind == "hook_call"})
     uniq_jump = len({o.rva for o in s_ops if o.kind == "hook_jump"})
     uniq_thunk = len({o.rva for o in s_ops if o.kind == "hook_sdl_thunk"})
     n_patch = len({o.rva for o in s_ops if o.kind == "patch_bytes"})
     n_gfx = sum(1 for o in s_ops if o.kind == "register_graphics_row")
-    if uniq_call + 1 > HOST_MAX_HOOKS:  # +1 for host graphics tail hook
-        errors.append(f"[{stack_name}] unique hook_call count {uniq_call + 1} exceeds host cap {HOST_MAX_HOOKS}")
+    n_mod_settings = sum(1 for o in s_ops if o.kind == "register_mod_settings_section")
+    n_services = sum(1 for o in s_ops if o.kind == "register_service")
+    n_post_init = sum(1 for o in s_ops if o.kind == "register_post_init")
+    if uniq_call > HOST_MAX_HOOKS:
+        errors.append(f"[{stack_name}] unique hook_call count {uniq_call} exceeds host cap {HOST_MAX_HOOKS}")
     if uniq_jump > HOST_MAX_HOOKS:
         errors.append(f"[{stack_name}] unique hook_jump count {uniq_jump} exceeds host cap {HOST_MAX_HOOKS}")
     if uniq_thunk > HOST_MAX_HOOKS:
         errors.append(f"[{stack_name}] unique hook_sdl_thunk count {uniq_thunk} exceeds host cap {HOST_MAX_HOOKS}")
+    if n_patch > HOST_MAX_HOOKS:
+        errors.append(f"[{stack_name}] unique patch_bytes count {n_patch} exceeds host cap {HOST_MAX_HOOKS}")
     if n_gfx > HOST_MAX_GRAPHICS_ROWS:
         errors.append(f"[{stack_name}] graphics rows {n_gfx} exceeds host cap {HOST_MAX_GRAPHICS_ROWS}")
+    if n_mod_settings > HOST_MAX_MOD_SETTINGS:
+        errors.append(f"[{stack_name}] mod settings sections {n_mod_settings} exceeds host cap {HOST_MAX_MOD_SETTINGS}")
+    if n_services > HOST_MAX_SERVICES:
+        errors.append(f"[{stack_name}] services {n_services} exceeds host cap {HOST_MAX_SERVICES}")
+    if n_post_init > HOST_MAX_POST_INIT:
+        errors.append(f"[{stack_name}] post_init callbacks {n_post_init} exceeds host cap {HOST_MAX_POST_INIT}")
+
+    # Per-plugin transaction write budget check (host/host_core.h kMaxTxWrites = 256)
+    per_mod_writes: dict[str, int] = {}
+    for o in s_ops:
+        if o.kind not in _NON_CODE_OP_KINDS:
+            per_mod_writes[o.mod] = per_mod_writes.get(o.mod, 0) + 1
+    for mname, wcnt in sorted(per_mod_writes.items()):
+        if wcnt > HOST_MAX_TX_WRITES_PER_PLUGIN:
+            errors.append(
+                f"[{stack_name}] plugin '{mname}' performs {wcnt} code writes, exceeding host tx cap {HOST_MAX_TX_WRITES_PER_PLUGIN}"
+            )
 
     return errors, {
         "call": uniq_call,
@@ -538,6 +613,9 @@ def check_stack_overlaps_and_budget(ops: list[HookOp], stack_name: str, stack_mo
         "thunk": uniq_thunk,
         "patch": n_patch,
         "gfx_rows": n_gfx,
+        "mod_settings": n_mod_settings,
+        "services": n_services,
+        "post_init": n_post_init,
     }
 
 
@@ -561,7 +639,7 @@ def check_other_plugin_collisions(ops: list[HookOp]) -> list[str]:
 
     collisions: list[str] = []
     for op in ops:
-        if op.kind == "register_graphics_row":
+        if op.kind in _NON_CODE_OP_KINDS:
             continue
         r0, r1 = op.rva, op.rva + op.length
         chainable = op.kind in ("hook_call", "hook_sdl_thunk")
@@ -903,6 +981,204 @@ def verify_disassembly_struct_contracts(
             ],
         )
 
+    # 21. Rideable mods stock World::step fixed-tick & live engine render_interp_alpha contracts
+    r10_prof = profiles.get(f"ridge10-glider:kBuild{build_id}")
+    rideable_profs = (
+        ("ridge10-glider", r10_prof),
+        ("vehicle-framework", vf_prof),
+        ("qh400-helicopter", qh_prof),
+    )
+    alpha_rvas: set[int] = set()
+    fdt_rvas: set[int] = set()
+    for mod_label, prof in rideable_profs:
+        if not prof:
+            continue
+        a_rva = int(prof["render_interp_alpha"])  # type: ignore[arg-type]
+        fdt_rva = int(prof["fixed_dt"])  # type: ignore[arg-type]
+        anim_off = int(prof["off_avatar_anim_timer"])  # type: ignore[arg-type]
+        alpha_rvas.add(a_rva)
+        fdt_rvas.add(fdt_rva)
+
+        a_sec = pe.section_for_rva(a_rva)
+        if a_sec != ".data":
+            errors.append(f"{mod_label} render_interp_alpha 0x{a_rva:X} in '{a_sec}', expected '.data'")
+        else:
+            passed.append(f"{mod_label} render_interp_alpha (.data)")
+
+        fdt_bytes = pe.read_rva(fdt_rva, 4)
+        fdt_val = struct.unpack("<f", fdt_bytes)[0] if fdt_bytes is not None else -1.0
+        if abs(fdt_val - (1.0 / 60.0)) > 1e-6:
+            errors.append(f"{mod_label} fixed_dt @ 0x{fdt_rva:X} == {fdt_val!r} != 1/60")
+        else:
+            passed.append(f"{mod_label} fixed_dt==1/60")
+
+        aws_target = int(prof["avatar_world_step_target"])  # type: ignore[arg-type]
+        aws_checks = [
+            (f"anim_timer vaddss +0x{anim_off:x}", rf"vaddss\s+0x{anim_off:x}\("),
+            (f"anim_timer vmovss +0x{anim_off:x}", rf"vmovss\s+%xmm\d+,\s*0x{anim_off:x}\("),
+        ]
+        if "jolt_get_body_interface" in prof and "jolt_body_is_active" in prof:
+            bi_fn = pe.image_base + int(prof["jolt_get_body_interface"])  # type: ignore[arg-type]
+            act_fn = pe.image_base + int(prof["jolt_body_is_active"])  # type: ignore[arg-type]
+            aws_checks.extend([
+                (f"jolt_get_body_interface 0x{bi_fn:x}", rf"callq\s+0x{bi_fn:x}\b"),
+                ("BodyInterface +0xf8", r"addq\s+\$0xf8,"),
+                (f"jolt_body_is_active 0x{act_fn:x}", rf"callq\s+0x{act_fn:x}\b"),
+            ])
+        expect_dis(
+            f"{mod_label} avatar_world_step anim_timer=+0x{anim_off:X}",
+            aws_target,
+            0x320,
+            aws_checks,
+        )
+
+    if len(alpha_rvas) != 1:
+        errors.append(f"Rideable mods disagree on render_interp_alpha RVA: {[hex(x) for x in sorted(alpha_rvas)]}")
+    elif build_id == "27184849":
+        ref_va = pe.read_u64_rva(0x1D5D0B0)
+        exp_va = pe.image_base + next(iter(alpha_rvas))
+        if ref_va != exp_va:
+            errors.append(f"render_interp_alpha .refptr @ 0x1D5D0B0 == {hex(ref_va) if ref_va else None}, expected {hex(exp_va)}")
+        else:
+            passed.append("render_interp_alpha .refptr 0x1D5D0B0")
+    if len(fdt_rvas) != 1:
+        errors.append(f"Rideable mods disagree on fixed_dt RVA: {[hex(x) for x in sorted(fdt_rvas)]}")
+
+    # 22. Vehicle Framework GrainSystem dual-build contracts (setTools, spawnDedup, spawnRaw, World offsets)
+    if vf_prof and "grain_set_tools_site" in vf_prof:
+        gs_off = int(vf_prof["off_world_grains"])  # type: ignore[arg-type]
+        tf_off = int(vf_prof["off_world_tool_forces"])  # type: ignore[arg-type]
+        to_off = int(vf_prof["off_world_tool_owners"])  # type: ignore[arg-type]
+        dedup_rva = int(vf_prof["grain_spawn_dedup"])  # type: ignore[arg-type]
+        raw_rva = int(vf_prof["grain_spawn_raw"])  # type: ignore[arg-type]
+        set_tools_site = int(vf_prof["grain_set_tools_site"])  # type: ignore[arg-type]
+        expect_dis(
+            f"World::step loads World::grains +0x{gs_off:X} before GrainSystem::setTools",
+            set_tools_site - 0x1B,
+            0x24,
+            [(f"leaq grains +0x{gs_off:x}", rf"0x{gs_off:x}\(")],
+        )
+        expect_dis(
+            "GrainSystem::spawnGrainDedup dedup table +0x2C8/+0x2D0",
+            dedup_rva,
+            0x40,
+            [("dedup_end +0x2d0", r"0x2d0\("), ("dedup_begin +0x2c8", r"0x2c8\(")],
+        )
+        expect_dis(
+            "GrainSystem::spawnGrainRaw pending_spawns +0x310/+0x318 & free_stack +0x300",
+            raw_rva,
+            0x48,
+            [("spawns_end +0x318", r"0x318\("), ("spawns_begin +0x310", r"0x310\("), ("free_end +0x300", r"0x300\(")],
+        )
+        core_prof = profiles.get(f"core-optimizations:kGrainGpu{build_id}")
+        if core_prof and "call_wait_readback_a" in core_prof:
+            harv_rva = int(core_prof["call_wait_readback_a"]) - 0x76  # type: ignore[operator]
+            expect_dis(
+                f"World::harvestGrains loads World::grains +0x{gs_off:X}, tool_forces_out +0x{tf_off:X} & tool_owners +0x{to_off:X}",
+                harv_rva,
+                0xC0,
+                [
+                    (f"grains +0x{gs_off:x}", rf"0x{gs_off:x}\("),
+                    (f"tool_forces +0x{tf_off:x}", rf"0x{tf_off:x}\("),
+                    (f"tool_owners +0x{to_off:x}", rf"0x{to_off:x}\("),
+                ],
+            )
+        # Verify all direct-call function RVAs in VehicleFrameworkBuildTable reside in .text
+        for fn_field in (
+            "query_terrain", "query_water", "phys_add_body", "phys_destroy_body",
+            "phys_set_body_xform", "phys_npq_cast_ray", "phys_raycast",
+            "ground_read_cell", "ground_write_cell", "world_on_ground_modified",
+            "world_deposit_circle", "grain_spawn_dedup", "grain_spawn_raw",
+            "jph_bi_activate", "jph_bi_set_shape", "jph_bi_get_position",
+            "jph_bi_get_rotation", "jph_bi_set_lin_ang_vel", "jph_bi_get_lin_ang_vel",
+            "jph_bi_add_impulse_pt", "jph_bi_add_ang_impulse", "jph_offset_com_create",
+        ):
+            rva_val = int(vf_prof.get(fn_field, 0))  # type: ignore[arg-type]
+            if rva_val != 0:
+                sec = pe.section_for_rva(rva_val)
+                if sec != ".text":
+                    errors.append(f"VF direct-call RVA {fn_field}=0x{rva_val:X} in '{sec}', expected '.text'")
+        passed.append("VF direct-call RVAs in .text")
+
+    # 23. Vehicle Framework 2.0 Jolt Dynamic BodyInterface & OffsetCenterOfMassShapeSettings ABI contracts
+    if vf_prof and "jph_offset_com_create" in vf_prof:
+        expect_dis(
+            "JPH::OffsetCenterOfMassShapeSettings::Create ABI",
+            int(vf_prof["jph_offset_com_create"]),  # type: ignore[arg-type]
+            0x90,
+            [
+                ("cached state +0x38", r"movzbl\s+0x38\(%rdx\)"),
+                ("OffsetCenterOfMass subtype 0xb", r"movl\s+\$0xb,\s*%edx"),
+                ("mOffset +0x50", r"vmovdqu\s+0x50\(%rbx\)"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::SetShape ABI",
+            int(vf_prof["jph_bi_set_shape"]),  # type: ignore[arg-type]
+            0x130,
+            [
+                ("BodyID invalid check", r"cmpl\s+\$-0x1,\s*%eax"),
+                ("BodyID index mask 0x7fffff", r"0x7fffff"),
+                ("Body::mShape +0x50", r"0x50\(%rbx\)"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::GetPosition sret ABI",
+            int(vf_prof["jph_bi_get_position"]),  # type: ignore[arg-type]
+            0xD0,
+            [
+                ("BodyID in (%r8) (rcx=sret)", r"movl\s+\(%r8\),\s*%eax"),
+                ("BodyID index mask 0x7fffff", r"0x7fffff"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::GetRotation sret ABI",
+            int(vf_prof["jph_bi_get_rotation"]),  # type: ignore[arg-type]
+            0xD0,
+            [
+                ("BodyID in (%r8) (rcx=sret)", r"movl\s+\(%r8\),\s*%edx"),
+                ("BodyID index mask 0x7fffff", r"0x7fffff"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::AddImpulse(pt) ABI",
+            int(vf_prof["jph_bi_add_impulse_pt"]),  # type: ignore[arg-type]
+            0xB0,
+            [
+                ("BodyID in (%rdx)", r"movl\s+\(%rdx\),\s*%eax"),
+                ("impulse Vec3 in (%r8)", r"movq\s+\(%r8\)"),
+                ("BodyID index mask 0x7fffff", r"0x7fffff"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::AddAngularImpulse ABI",
+            int(vf_prof["jph_bi_add_ang_impulse"]),  # type: ignore[arg-type]
+            0x50,
+            [
+                ("BodyID in (%rdx)", r"movl\s+\(%rdx\),\s*%eax"),
+                ("ang_impulse Vec3 in (%r8)", r"vmovdqu\s+\(%r8\)"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::SetLinearAndAngularVelocity ABI",
+            int(vf_prof["jph_bi_set_lin_ang_vel"]),  # type: ignore[arg-type]
+            0x40,
+            [
+                ("BodyID in (%rdx)", r"movl\s+\(%rdx\),\s*%eax"),
+                ("lin Vec3 in (%r8)", r"movq\s+\(%r8\)"),
+                ("ang Vec3 in (%r9)", r"movq\s+\(%r9\)"),
+            ],
+        )
+        expect_dis(
+            "JPH::BodyInterface::GetLinearAndAngularVelocity ABI",
+            int(vf_prof["jph_bi_get_lin_ang_vel"]),  # type: ignore[arg-type]
+            0x50,
+            [
+                ("BodyID in (%rdx)", r"movl\s+\(%rdx\),\s*%eax"),
+                ("BodyID invalid check", r"cmpl\s+\$-0x1,\s*%eax"),
+            ],
+        )
+
     return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
 
@@ -939,7 +1215,7 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
 
     # Verify every hook/patch/SDL-thunk op across all audited plugins against PE bytes
     for op in ops:
-        if op.kind == "register_graphics_row":
+        if op.kind in _NON_CODE_OP_KINDS:
             continue
         actual = pe.read_rva(op.rva, op.length)
         if op.kind in ("patch_bytes", "hook_jump"):
@@ -978,14 +1254,16 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
                         f"exp_slot=0x{op.expected_target:X} got_slot=0x{got_slot:X}"
                     )
 
-    # Multi-mod stack overlap & host-budget checks for BOTH non-conflicting full stacks
+    # Multi-mod stack overlap & host-budget checks across all non-conflicting full stacks
     stack_summaries: list[str] = []
     for sname, smods in NON_CONFLICTING_STACKS.items():
-        s_errs, counts = check_stack_overlaps_and_budget(ops, sname, smods)
+        s_errs, counts = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
         errors.extend(s_errs)
         stack_summaries.append(
             f"{sname}[call={counts['call']}/{HOST_MAX_HOOKS},jump={counts['jump']}/{HOST_MAX_HOOKS},"
-            f"thunk={counts['thunk']}/{HOST_MAX_HOOKS},patch={counts['patch']},gfx={counts['gfx_rows']}/{HOST_MAX_GRAPHICS_ROWS}]"
+            f"thunk={counts['thunk']}/{HOST_MAX_HOOKS},patch={counts['patch']}/{HOST_MAX_HOOKS},"
+            f"gfx={counts['gfx_rows']}/{HOST_MAX_GRAPHICS_ROWS},ui={counts['mod_settings']}/{HOST_MAX_MOD_SETTINGS},"
+            f"svc={counts['services']}/{HOST_MAX_SERVICES}]"
         )
 
     # Unaudited plugin collision check
@@ -1013,7 +1291,7 @@ def run_self_test() -> int:
         ops, profiles, parse_errors = collect_plugin_ops(build_id)
         errs = list(parse_errors)
         for sname, smods in NON_CONFLICTING_STACKS.items():
-            s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods)
+            s_errs, _ = check_stack_overlaps_and_budget(ops, sname, smods, build_id=build_id)
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
         if len(ops) < 200:
@@ -1037,6 +1315,8 @@ def run_self_test() -> int:
             f"vehicle-framework:kBuild{build_id}",
             f"qh400-helicopter:kBuild{build_id}",
             f"heavy-shaders:kBuild{build_id}",
+            f"visual-overhaul:kBuild{build_id}",
+            f"flowing-water:kBuild{build_id}",
             f"vehicle-optimization:kBuild{build_id}",
             f"ridge10-glider:kBuild{build_id}",
         }

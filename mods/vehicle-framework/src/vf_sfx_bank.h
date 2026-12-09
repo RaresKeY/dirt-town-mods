@@ -4,6 +4,7 @@
  * Freestanding Win64-safe descriptors (no STL headers) for:
  *   - S70 Compact Skid-Steer: custom 17-WAV `skidsteer_diesel_i4` engine bank + 15 spatial SFX
  *   - Class-1 Baja 1-Seater Buggy: built-in `utv_turbo_i3` engine bank + 12 spatial off-road SFX
+ *   - STRATA TX240 Tracked Rock Trencher: custom 17-WAV `tx240_diesel_i6` engine bank + 14 spatial SFX
  */
 
 #include "dt_engine_sounds_api.h"
@@ -17,7 +18,7 @@ inline constexpr DtEngineVoiceConfig kSkidSteerDieselI4Config = {
     950.0f,   /* idle_rpm */
     1750.0f,  /* mid_anchor_rpm */
     2550.0f,  /* high_anchor_rpm */
-    2750.0f,  /* redline_rpm */
+    2600.0f,  /* redline_rpm (unified with S70 blueprint & cab tachometer) */
     230.0f,   /* crank_rpm */
     1250.0f,  /* engage_rpm */
     2500.0f,  /* shift_rpm */
@@ -38,6 +39,31 @@ inline constexpr DtEngineVoiceConfig kSkidSteerDieselI4Config = {
     0u,
 };
 
+inline constexpr DtEngineVoiceConfig kTx240DieselI6Config = {
+    850.0f,   /* idle_rpm */
+    1480.0f,  /* mid_anchor_rpm */
+    2120.0f,  /* high_anchor_rpm */
+    2200.0f,  /* redline_rpm (unified with TX240 blueprint & cab tachometer) */
+    240.0f,   /* crank_rpm */
+    1780.0f,  /* engage_rpm (throaty 1,780..2,200 RPM working diesel governor!) */
+    2150.0f,  /* shift_rpm */
+    2.85f,    /* top_speed_mps (TX240 v2 crawler Travel range max speed) */
+    22.0f,    /* max_boost_psi */
+    4.2f,     /* turbo_spool_rate */
+    5.2f,     /* spool_up_rate */
+    3.6f,     /* engine_brake_rate */
+    DT_ENG_DT_HYDROSTATIC,
+    3u,
+    {2.85f, 1.47f, 1.00f, 0.0f, 0.0f, 0.0f},
+    0.92f,    /* shift_up_frac */
+    0.04f,    /* shift_cut_s */
+    440.0f,   /* load_rpm_surge (pushes working diesel to full 2,200 RPM roar under cut/hyd load) */
+    1u,       /* has_cvt -> twin-pump hydrostatic whine layer (cvt_belt_ext/cab.wav) */
+    1u,       /* has_turbo */
+    DT_ENG_CONTACT_STEEL_TRACKS,
+    0u,
+};
+
 struct VfSfxCueDesc {
     const char* id;
     const char* rel_path;
@@ -49,23 +75,24 @@ struct VfSfxCueDesc {
     uint8_t loop;
 };
 
+// Emitter offsets scaled by kS70Scale (0.86x) so every 3D SFX source sits inside the scaled S70 chassis.
 inline constexpr uint32_t kSkidSteerSfxCount = 15u;
 inline constexpr VfSfxCueDesc kSkidSteerSfxCues[kSkidSteerSfxCount] = {
-    {"hyd_boom_raise",           "assets/audio/sfx/skidsteer/hyd_boom_raise_loop.wav",      "lift_arms",       { 0.00f, -0.30f,  0.35f}, 0.42f, 2.0f, 28.0f, 1u},
-    {"hyd_boom_lower",           "assets/audio/sfx/skidsteer/hyd_boom_lower_loop.wav",      "lift_arms",       { 0.00f, -0.30f,  0.35f}, 0.36f, 2.0f, 24.0f, 1u},
-    {"hyd_bucket_tilt",          "assets/audio/sfx/skidsteer/hyd_bucket_tilt_loop.wav",     "tilt_cyl_barrel", { 0.00f,  0.00f,  0.15f}, 0.40f, 2.0f, 24.0f, 1u},
-    {"hyd_relief_stall",         "assets/audio/sfx/skidsteer/hyd_relief_stall_loop.wav",    "chassis",         { 0.00f,  0.85f, -0.60f}, 0.48f, 2.0f, 30.0f, 1u},
-    {"bucket_scrape_dirt",       "assets/audio/sfx/skidsteer/bucket_scrape_dirt_loop.wav",  "bucket",          { 0.00f, -0.40f,  0.85f}, 0.56f, 2.5f, 36.0f, 1u},
-    {"bucket_slam_ground",       "assets/audio/sfx/skidsteer/bucket_slam_ground.wav",       "bucket",          { 0.00f, -0.40f,  0.70f}, 0.88f, 3.0f, 55.0f, 0u},
-    {"bucket_clonk_stop",        "assets/audio/sfx/skidsteer/bucket_clonk_stop.wav",        "quick_attach",    { 0.00f,  0.00f,  0.05f}, 0.78f, 2.5f, 42.0f, 0u},
-    {"bucket_quick_attach_lock", "assets/audio/sfx/skidsteer/bucket_quick_attach_lock.wav", "quick_attach",    { 0.00f,  0.00f,  0.05f}, 0.74f, 2.0f, 32.0f, 0u},
-    {"cab_door_open",            "assets/audio/sfx/skidsteer/cab_door_open.wav",            "cab_door",        {-0.50f,  0.00f,  0.00f}, 0.65f, 1.5f, 18.0f, 0u},
-    {"cab_door_close",           "assets/audio/sfx/skidsteer/cab_door_close.wav",           "cab_door",        {-0.50f,  0.00f,  0.00f}, 0.72f, 1.5f, 20.0f, 0u},
-    {"lap_bar_latch",            "assets/audio/sfx/skidsteer/lap_bar_latch.wav",            "lap_bar",         { 0.00f,  0.00f,  0.45f}, 0.58f, 1.0f, 12.0f, 0u},
-    {"wiper_sweep",              "assets/audio/sfx/skidsteer/wiper_sweep.wav",              "wiper_arm",       { 0.00f, -0.25f,  0.00f}, 0.45f, 1.0f, 12.0f, 0u},
-    {"backup_alarm_beep",        "assets/audio/sfx/skidsteer/backup_alarm_beep_loop.wav",   "chassis",         { 0.00f,  1.35f, -1.42f}, 0.52f, 3.0f, 52.0f, 1u},
-    {"skidsteer_horn",           "assets/audio/sfx/skidsteer/skidsteer_horn.wav",           "chassis",         { 0.00f,  0.90f,  0.95f}, 0.82f, 3.5f, 65.0f, 0u},
-    {"tyre_air_deflate",         "assets/audio/sfx/skidsteer/tyre_air_deflate.wav",         "wheel_fl",        { 0.00f,  0.00f,  0.00f}, 0.62f, 1.5f, 20.0f, 0u},
+    {"hyd_boom_raise",           "assets/audio/sfx/skidsteer/hyd_boom_raise_loop.wav",      "lift_arms",       { 0.000f, -0.258f,  0.301f}, 0.42f, 2.0f, 28.0f, 1u},
+    {"hyd_boom_lower",           "assets/audio/sfx/skidsteer/hyd_boom_lower_loop.wav",      "lift_arms",       { 0.000f, -0.258f,  0.301f}, 0.36f, 2.0f, 24.0f, 1u},
+    {"hyd_bucket_tilt",          "assets/audio/sfx/skidsteer/hyd_bucket_tilt_loop.wav",     "tilt_cyl_barrel", { 0.000f,  0.000f,  0.129f}, 0.40f, 2.0f, 24.0f, 1u},
+    {"hyd_relief_stall",         "assets/audio/sfx/skidsteer/hyd_relief_stall_loop.wav",    "chassis",         { 0.000f,  0.731f, -0.516f}, 0.48f, 2.0f, 30.0f, 1u},
+    {"bucket_scrape_dirt",       "assets/audio/sfx/skidsteer/bucket_scrape_dirt_loop.wav",  "bucket",          { 0.000f, -0.344f,  0.731f}, 0.56f, 2.5f, 36.0f, 1u},
+    {"bucket_slam_ground",       "assets/audio/sfx/skidsteer/bucket_slam_ground.wav",       "bucket",          { 0.000f, -0.344f,  0.602f}, 0.88f, 3.0f, 55.0f, 0u},
+    {"bucket_clonk_stop",        "assets/audio/sfx/skidsteer/bucket_clonk_stop.wav",        "quick_attach",    { 0.000f,  0.000f,  0.043f}, 0.78f, 2.5f, 42.0f, 0u},
+    {"bucket_quick_attach_lock", "assets/audio/sfx/skidsteer/bucket_quick_attach_lock.wav", "quick_attach",    { 0.000f,  0.000f,  0.043f}, 0.74f, 2.0f, 32.0f, 0u},
+    {"cab_door_open",            "assets/audio/sfx/skidsteer/cab_door_open.wav",            "cab_door",        {-0.430f,  0.000f,  0.000f}, 0.65f, 1.5f, 18.0f, 0u},
+    {"cab_door_close",           "assets/audio/sfx/skidsteer/cab_door_close.wav",           "cab_door",        {-0.430f,  0.000f,  0.000f}, 0.72f, 1.5f, 20.0f, 0u},
+    {"lap_bar_latch",            "assets/audio/sfx/skidsteer/lap_bar_latch.wav",            "lap_bar",         { 0.000f,  0.000f,  0.387f}, 0.58f, 1.0f, 12.0f, 0u},
+    {"wiper_sweep",              "assets/audio/sfx/skidsteer/wiper_sweep.wav",              "wiper_arm",       { 0.000f, -0.215f,  0.000f}, 0.45f, 1.0f, 12.0f, 0u},
+    {"backup_alarm_beep",        "assets/audio/sfx/skidsteer/backup_alarm_beep_loop.wav",   "chassis",         { 0.000f,  1.161f, -1.221f}, 0.52f, 3.0f, 52.0f, 1u},
+    {"skidsteer_horn",           "assets/audio/sfx/skidsteer/skidsteer_horn.wav",           "chassis",         { 0.000f,  0.774f,  0.817f}, 0.82f, 3.5f, 65.0f, 0u},
+    {"tyre_air_deflate",         "assets/audio/sfx/skidsteer/tyre_air_deflate.wav",         "wheel_fl",        { 0.000f,  0.000f,  0.000f}, 0.62f, 1.5f, 20.0f, 0u},
 };
 
 inline constexpr uint32_t kBuggySfxCount = 12u;
@@ -82,6 +109,24 @@ inline constexpr VfSfxCueDesc kBuggySfxCues[kBuggySfxCount] = {
     {"chassis_impact",      "assets/audio/sfx/buggy/buggy_chassis_impact.wav",      "tub_chassis", { 0.00f, 0.45f,  0.35f}, 0.88f, 3.0f, 52.0f, 0u},
     {"buggy_horn",          "assets/audio/sfx/buggy/buggy_horn.wav",                "tub_chassis", { 0.00f, 0.65f,  1.15f}, 0.82f, 3.5f, 65.0f, 0u},
     {"tyre_air_deflate",    "assets/audio/sfx/buggy/buggy_tyre_air_deflate.wav",    "wheel_fl",    { 0.00f, 0.00f,  0.00f}, 0.60f, 1.5f, 20.0f, 0u},
+};
+
+inline constexpr uint32_t kTx240SfxCount = 14u;
+inline constexpr VfSfxCueDesc kTx240SfxCues[kTx240SfxCount] = {
+    {"chain_spin_idle",     "assets/audio/sfx/tx240/chain_spin_idle_loop.wav",     "boom_assembly",      { 0.000f, -0.350f, -1.800f}, 0.44f, 2.5f, 42.0f, 1u},
+    {"chain_dig_earth",     "assets/audio/sfx/tx240/chain_dig_earth_loop.wav",     "boom_assembly",      { 0.000f, -0.580f, -2.950f}, 0.58f, 3.0f, 56.0f, 1u},
+    {"chain_clutch_engage", "assets/audio/sfx/tx240/chain_clutch_engage.wav",      "boom_head_sprocket", { 0.000f,  0.000f,  0.000f}, 0.80f, 2.5f, 42.0f, 0u},
+    {"conveyor_belt",       "assets/audio/sfx/tx240/conveyor_belt_loop.wav",       "conveyor_frame",     { 0.000f,  0.120f,  0.000f}, 0.42f, 2.5f, 38.0f, 1u},
+    {"hyd_boom_raise",      "assets/audio/sfx/tx240/hyd_boom_raise_loop.wav",      "lift_cyl_barrel_l",  { 0.000f, -0.120f, -0.550f}, 0.42f, 2.0f, 30.0f, 1u},
+    {"hyd_boom_lower",      "assets/audio/sfx/tx240/hyd_boom_lower_loop.wav",      "lift_cyl_barrel_l",  { 0.000f, -0.120f, -0.550f}, 0.36f, 2.0f, 26.0f, 1u},
+    {"hyd_relief_stall",    "assets/audio/sfx/tx240/hyd_relief_stall_loop.wav",    "chassis",            {-0.620f,  1.920f, -1.290f}, 0.48f, 2.5f, 34.0f, 1u},
+    {"boom_ground_thud",    "assets/audio/sfx/tx240/boom_ground_thud.wav",         "boom_assembly",      { 0.000f, -0.650f, -3.400f}, 0.88f, 3.5f, 62.0f, 0u},
+    {"cab_door_open",       "assets/audio/sfx/tx240/cab_door_open.wav",            "cab_door",           { 0.000f,  0.000f, -0.550f}, 0.65f, 1.5f, 18.0f, 0u},
+    {"cab_door_close",      "assets/audio/sfx/tx240/cab_door_close.wav",           "cab_door",           { 0.000f,  0.000f, -0.550f}, 0.72f, 1.5f, 20.0f, 0u},
+    {"safety_lock_latch",   "assets/audio/sfx/tx240/safety_lock_latch.wav",        "safety_lock_bar",    { 0.000f,  0.000f,  0.200f}, 0.58f, 1.0f, 12.0f, 0u},
+    {"wiper_sweep",         "assets/audio/sfx/tx240/wiper_sweep.wav",              "wiper_front",        {-0.200f,  0.250f,  0.000f}, 0.45f, 1.0f, 12.0f, 0u},
+    {"backup_alarm_beep",   "assets/audio/sfx/tx240/backup_alarm_beep_loop.wav",   "chassis",            { 0.000f,  1.750f, -2.050f}, 0.52f, 3.5f, 58.0f, 1u},
+    {"tx240_horn",          "assets/audio/sfx/tx240/tx240_horn.wav",               "rops_cab",           { 0.000f,  1.550f,  0.650f}, 0.85f, 4.0f, 75.0f, 0u},
 };
 
 // Runtime TOML audio configuration parsed from pack assets/audio/<pack>_audio.toml (zero CRT/STL).
@@ -242,6 +287,9 @@ inline bool parse_pack_audio_toml(const char* text, size_t len, VfPackAudioConfi
                     if (sec == SecRoot) {
                         if (detail_toml::key_eq(p, ke, "vehicle_id")) {
                             detail_toml::parse_quoted_str(vb, e, out.vehicle_id, sizeof(out.vehicle_id));
+                            if (cstr_eq(out.vehicle_id, "dt_trencher_tx240")) {
+                                out.engine_cfg = kTx240DieselI6Config;
+                            }
                         }
                     } else if (sec == SecEngine) {
                         float fv = 0.0f;

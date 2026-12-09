@@ -4,6 +4,10 @@
   "name": "RIDGE 10 Hang Glider",
   "version": "0.1.0",
   "summary": "Standalone non-vehicle player hang glider mod featuring the 10.1 m RIDGE 10 wing with PBR Dacron sail, aluminum frame, and prone harness. Press Jump mid-air on any control scheme to deploy and glide with full hands-on-control-bar IK posing, weight-shift aerodynamics, ridge lift, and flare landings.",
+  "multiplayer": {
+    "scope": "unsynced",
+    "note": "Local-only player flight with no remote glider sync yet — works solo, but other players won't see your wing or harness in co-op even if they install it."
+  },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

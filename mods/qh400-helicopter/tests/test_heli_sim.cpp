@@ -1241,6 +1241,114 @@ int main() {
         }
     }
 
+    // 26) Stock fixed-tick World::step + engine render_interp_alpha lockstep & zero high-speed chase camera shudder
+    {
+        qh::HeliState lh{};
+        lh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        lh.occupied = true;
+        lh.turbine_running = true;
+        lh.turbine_n2 = 1.0f;
+        lh.rotor_nr = 1.0f;
+        lh.collective = 0.68f;
+        lh.pos.y = 80.0;
+        lh.grounded = false;
+        lh.was_grounded = false;
+
+        qh::ControlSnapshot cruise_in{};
+        cruise_in.k_up = true;    // Pitch nose forward to build fast forward airspeed
+        cruise_in.k_right = true; // Bank right into coordinated turn
+
+        constexpr double kFixedDt = 1.0 / 60.0;
+        for (int t = 0; t < 180; ++t) {
+            lh.snapshot_prev();
+            lh.step(static_cast<float>(kFixedDt), cruise_in, flat_terrain, nullptr);
+        }
+        check(lh.horizontal_speed > 10.0f, "QH-400 reaches brisk cruise speed for lockstep test");
+
+        qh_pose::DtSeatPoseOut prev_av{}, curr_av{};
+        qh_pose::build_heli_seat_pose(lh, 0, prev_av);
+        lh.snapshot_prev();
+        lh.step(static_cast<float>(kFixedDt), cruise_in, flat_terrain, nullptr);
+        qh_pose::build_heli_seat_pose(lh, 0, curr_av);
+
+        double accum = 0.0;
+        float max_pilot_drift_m = 0.0f;
+        for (int frame = 0; frame < 240; ++frame) {
+            const double fdt = (frame % 3 == 0) ? 0.0055 : ((frame % 3 == 1) ? 0.0145 : 0.0082);
+            accum += fdt;
+            while (accum >= kFixedDt) {
+                accum -= kFixedDt;
+                prev_av = curr_av;
+                lh.snapshot_prev();
+                lh.step(static_cast<float>(kFixedDt), cruise_in, flat_terrain, nullptr);
+                qh_pose::build_heli_seat_pose(lh, 0, curr_av);
+            }
+            const float alpha = qh::clampf(static_cast<float>(accum / kFixedDt), 0.0f, 1.0f);
+            lh.update_render_pose(alpha);
+
+            // Simulate Dirt Town's World::interpolate_for_render (linear pos + SLERP rot) on seated pilot
+            const qh::Vec3d av_p0{prev_av.seat_pos[0], prev_av.seat_pos[1], prev_av.seat_pos[2]};
+            const qh::Vec3d av_p1{curr_av.seat_pos[0], curr_av.seat_pos[1], curr_av.seat_pos[2]};
+            const qh::Vec3d av_pi = qh::lerp_vec3d(av_p0, av_p1, alpha);
+            const qh::Mat3 m0{
+                {prev_av.r0[0], prev_av.r0[1], prev_av.r0[2]},
+                {prev_av.r1[0], prev_av.r1[1], prev_av.r1[2]},
+                {prev_av.fwd[0], prev_av.fwd[1], prev_av.fwd[2]},
+            };
+            const qh::Mat3 m1{
+                {curr_av.r0[0], curr_av.r0[1], curr_av.r0[2]},
+                {curr_av.r1[0], curr_av.r1[1], curr_av.r1[2]},
+                {curr_av.fwd[0], curr_av.fwd[1], curr_av.fwd[2]},
+            };
+            const qh::Mat3 av_ri = qh::mat3_slerp(m0, m1, alpha);
+            const qh::Vec3 hips_off = av_ri.mul(qh_pose::drive_truck_bones::kHips);
+            const qh::Vec3d pilot_hips_w{av_pi.x + hips_off.x, av_pi.y + hips_off.y, av_pi.z + hips_off.z};
+
+            const qh::Vec3d seat_w = lh.display_local_to_world(qh::HeliState::seat_local_pos(0));
+            const qh::Vec3 diff{
+                static_cast<float>(pilot_hips_w.x - seat_w.x),
+                static_cast<float>(pilot_hips_w.y - seat_w.y),
+                static_cast<float>(pilot_hips_w.z - seat_w.z),
+            };
+            const float drift = qh::length(diff);
+            if (drift > max_pilot_drift_m) max_pilot_drift_m = drift;
+        }
+        check(max_pilot_drift_m < 0.002f, "QH-400 fixed-tick + engine alpha keeps pilot within <2mm across jittered FPS");
+
+        // High-speed straight cruise chase camera velocity feed-forward: zero steady-state lag/shudder
+        qh::HeliState ch{};
+        ch.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        ch.occupied = true;
+        ch.pos = {0.0, 120.0, 0.0};
+        ch.vel = {0.0f, 0.0f, -35.0f};
+        ch.horizontal_speed = 35.0f;
+        ch.snap_render_pose();
+        double cpos[3]{};
+        float cy = 0.0f, cp = 0.0f, cr = 0.0f, cf = 0.0f;
+        ch.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, cpos, cy, cp, cr, cf);
+        float min_d = 999.0f, max_d = 0.0f;
+        for (int f = 0; f < 160; ++f) {
+            const float fdt = (f % 2 == 0) ? 0.0045f : 0.0185f;
+            ch.pos.z += static_cast<double>(ch.vel.z * fdt);
+            ch.snap_render_pose();
+            ch.compute_camera(fdt, flat_terrain, nullptr, cpos, cy, cp, cr, cf);
+            const qh::Vec3d aim = ch.display_local_to_world({0.0f, 1.85f, 0.25f});
+            const qh::Vec3 dv{
+                static_cast<float>(cpos[0] - aim.x),
+                static_cast<float>(cpos[1] - aim.y),
+                static_cast<float>(cpos[2] - aim.z),
+            };
+            const float d = qh::length(dv);
+            if (f > 20) {
+                min_d = qh::minf(min_d, d);
+                max_d = qh::maxf(max_d, d);
+            }
+        }
+        check((max_d - min_d) < 0.005f, "QH-400 velocity-compensated chase camera has <5mm spread at 35 m/s under dt jitter");
+        std::printf("  [sync] QH-400 pilot-to-seat drift=%.4f mm, 35 m/s chase spread=%.4f mm\n",
+                    max_pilot_drift_m * 1000.0f, (max_d - min_d) * 1000.0f);
+    }
+
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
     std::printf("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED! (audio peak=%d)\n", peak);
     return 0;

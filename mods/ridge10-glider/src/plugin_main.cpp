@@ -117,8 +117,12 @@ struct GliderBuildTable {
     uint32_t query_terrain;
     uint32_t query_water;
     uint32_t jolt_set_active;
+    uint32_t jolt_get_body_interface;
+    uint32_t jolt_body_is_active;
     uint32_t avatar_seat_sync;
     uint32_t phys_raycast_world;
+    uint32_t render_interp_alpha;
+    uint32_t fixed_dt;
     uint32_t settings_dir;
     uint32_t get_settings;
     uint32_t off_settings_volume;
@@ -165,6 +169,7 @@ struct GliderBuildTable {
     uint32_t off_avatar_vel;
     uint32_t off_avatar_yaw;
     uint32_t off_avatar_riding;
+    uint32_t off_avatar_anim_timer;
     uint32_t off_avatar_in_water;
     uint32_t off_avatar_climb_state;
     uint32_t off_avatar_ragdoll;
@@ -172,7 +177,8 @@ struct GliderBuildTable {
 };
 
 constexpr GliderBuildTable kBuild27184849 = {
-    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x44CE70u, 0x3040D0u,
+    0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x3005C0u, 0x1692B20u, 0x44CE70u, 0x3040D0u,
+    0x1B596A0u, 0x1B6B050u,
     0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
     0x73200u, 0x780E0u, 0x73340u, 0x12DDBA0u, 0x1308B90u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
@@ -181,12 +187,13 @@ constexpr GliderBuildTable kBuild27184849 = {
     0x1152FF7u, 0xE06A80u, 0x1152343u, 0xCBE030u,
     0xCBE242u, 0x456370u, 0x459596u, 0x454E00u, 0xCBE28Cu,
     0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x15108u, 0x152ECu, 0x152F0u, 0x15300u, 0x153B4u, 0x153B8u, 0x15508u,
-    0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x15E0u, 0x1600u, 0x6C4Du,
+    0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x1518u, 0x15E0u, 0x1600u, 0x6C4Du,
     0x48u,
 };
 
 constexpr GliderBuildTable kBuild27140130 = {
-    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x42A9B0u, 0x2E6B50u,
+    0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x2E3040u, 0x161F7E0u, 0x42A9B0u, 0x2E6B50u,
+    0x1AE1680u, 0x1AF2EF0u,
     0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
     0x0u, 0x0u, 0x0u, 0x126B6E0u, 0x1296150u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
@@ -195,7 +202,7 @@ constexpr GliderBuildTable kBuild27140130 = {
     0x10F4C2Au, 0xDB3E00u, 0x10F3F60u, 0xC74C30u,
     0xC74E32u, 0x433EB0u, 0x4370D6u, 0x432940u, 0xC74E7Cu,
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x14E88u, 0x1506Cu, 0x15070u, 0x15080u, 0x15134u, 0x15138u, 0x15288u,
-    0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x15C0u, 0x15E0u, 0x6C2Du,
+    0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x14F8u, 0x15C0u, 0x15E0u, 0x6C2Du,
     0x0u,
 };
 
@@ -232,6 +239,8 @@ struct DtRawVec {
 
 using TerrainQueryFn     = float (WIN_ABI *)(const void* world, float x, float z, float hint_y);
 using JoltSetActiveFn    = void (WIN_ABI *)(void* physics, uint32_t body_id, uint8_t active);
+using JoltGetBiFn        = void* (WIN_ABI *)(void* physics);
+using JoltBodyIsActiveFn = uint8_t (WIN_ABI *)(void* body_iface, const uint32_t* body_id);
 using AvatarSeatSyncFn   = void (WIN_ABI *)(void* avatar, void* physics, float dt, const DtSeatXform* xf);
 using PhysRaycastWorldFn = uint8_t (WIN_ABI *)(void* physics, const double origin[4], const float dir[4], float max_dist,
                                                const DtRawVec<uint32_t>* ignore_list, uint32_t ignore_body);
@@ -255,6 +264,7 @@ using SdlOpenAudioStreamFn = void* (WIN_ABI *)(uint32_t dev_id, const SdlAudioSp
 using SdlPutAudioDataFn  = bool (WIN_ABI *)(void* stream, const void* buf, int len);
 using SdlResumeAudioFn   = bool (WIN_ABI *)(void* stream);
 using SdlGetAudioQueuedFn= int (WIN_ABI *)(void* stream);
+using SdlClearAudioFn    = bool (WIN_ABI *)(void* stream);
 using SdlDestroyAudioFn  = void (WIN_ABI *)(void* stream);
 using SdlSaveFileFn      = bool (WIN_ABI *)(const char* path, const void* data, size_t len);
 using SdlLoadFileFn      = void* (WIN_ABI *)(const char* path, size_t* out_size);
@@ -267,8 +277,12 @@ void* g_hmodule = nullptr;
 TerrainQueryFn g_query_terrain = nullptr;
 TerrainQueryFn g_query_water = nullptr;
 JoltSetActiveFn g_jolt_set_active = nullptr;
+JoltGetBiFn g_jolt_get_bi = nullptr;
+JoltBodyIsActiveFn g_jolt_body_is_active = nullptr;
 AvatarSeatSyncFn g_avatar_seat_sync = nullptr;
 PhysRaycastWorldFn g_phys_raycast_world = nullptr;
+const float* g_render_interp_alpha = nullptr;
+const float* g_fixed_dt = nullptr;
 SettingsDirFn g_settings_dir = nullptr;
 GetSettingsFn g_get_settings = nullptr;
 const uint8_t* g_menu_open_flag = nullptr;
@@ -281,6 +295,7 @@ SdlOpenAudioStreamFn g_sdl_open_audio = nullptr;
 SdlPutAudioDataFn g_sdl_put_audio = nullptr;
 SdlResumeAudioFn g_sdl_resume_audio = nullptr;
 SdlGetAudioQueuedFn g_sdl_get_audio_queued = nullptr;
+SdlClearAudioFn g_sdl_clear_audio = nullptr;
 SdlDestroyAudioFn g_sdl_destroy_audio = nullptr;
 void* const* g_slot_sdl_load_file = nullptr;
 void* const* g_slot_sdl_save_file = nullptr;
@@ -331,20 +346,20 @@ bool g_last_paused = false;
 bool g_window_minimized = false;
 bool g_config_loaded = false;
 
-// Tracks recent non-zero Walker Jolt velocity so custom vehicle mods (which zero av_vel via avatar_seat_sync) never trigger deploy
-uint32_t g_last_walker_vel_frame = 0u;
-uint32_t g_frame_counter = 0u;
-
-// Input accumulators
+// Input & fixed-tick -> render-frame audio/shadow handoff
 bool g_prev_native_jump = false;
-float g_prev_cam_yaw = 0.0f;
-bool g_have_prev_cam_yaw = false;
+float g_last_cam_yaw = 0.0f;
+bool g_have_cam_yaw = false;
 float g_acc_mouse_dx = 0.0f;
 float g_acc_mouse_dy = 0.0f;
 float g_acc_mouse_wheel = 0.0f;
 bool g_edge_cam_toggle = false;
 
-// Last queried terrain height under glider for ground shadow rendering
+// Fixed-tick audio event accumulator (populated in World::step, consumed & pumped in update_camera)
+r10::GliderAudioEvents g_step_audio_ev{};
+
+// Previous & current fixed-tick terrain elevation under glider (interpolated at engine alpha for shadow)
+float g_prev_ground_y = 0.0f;
 float g_last_ground_y = 0.0f;
 bool g_last_ground_valid = false;
 
@@ -494,8 +509,13 @@ void request_assets_async() {
 
 // Dirt Town world/avatar helpers (bounds-checked libstdc++ std::deque<Walker> + slot_table)
 void* world_physics(void* world) {
-    if (!r10::is_aligned_user_ptr(world)) return nullptr;
-    return static_cast<uint8_t*>(world) + g_build->off_world_physics;
+    if (!g_build || !r10::is_aligned_user_ptr(world)) return nullptr;
+    uint8_t* physics = static_cast<uint8_t*>(world) + g_build->off_world_physics;
+    const auto* phys_inner = *reinterpret_cast<const uint8_t* const*>(physics + 0x28u);
+    if (!r10::is_aligned_user_ptr(phys_inner)) return nullptr;
+    const auto* jph_sys = *reinterpret_cast<const uint8_t* const*>(phys_inner + 0x38u);
+    if (!r10::is_aligned_user_ptr(jph_sys)) return nullptr;
+    return physics;
 }
 
 void* find_local_avatar(void* world) {
@@ -586,6 +606,31 @@ void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, 
     g_avatar_seat_sync(avatar, physics, dt, &xf);
 }
 
+float read_engine_interp_alpha() {
+    if (!g_render_interp_alpha) return 1.0f;
+    const float a = *g_render_interp_alpha;
+    return r10::isfinite_f(a) ? r10::clampf(a, 0.0f, 1.0f) : 1.0f;
+}
+
+float read_engine_fixed_dt() {
+    if (!g_fixed_dt) return 1.0f / 60.0f;
+    const float dt = *g_fixed_dt;
+    return (r10::isfinite_f(dt) && dt > 0.001f && dt < 0.1f) ? dt : (1.0f / 60.0f);
+}
+
+// Live Jolt capsule active check (exact match to stock avatar_world_step):
+// returns true ONLY when the player walker's Jolt body is active (on foot); returns false whenever
+// seated in a stock vehicle, Vehicle Framework vehicle, QH-400 helicopter, or any custom rideable mod.
+bool is_avatar_jolt_body_active(void* physics, const void* av) {
+    if (!physics || !r10::is_aligned_user_ptr(av) || !g_jolt_get_bi || !g_jolt_body_is_active) return false;
+    void* bi_owner = g_jolt_get_bi(physics);
+    if (!r10::is_aligned_user_ptr(bi_owner)) return false;
+    void* body_iface = static_cast<uint8_t*>(bi_owner) + 0xF8u;
+    const auto* body_id = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(av) + g_build->off_avatar_jolt_body);
+    if (*body_id == 0xFFFFFFFFu) return false;
+    return g_jolt_body_is_active(body_iface, body_id) != 0u;
+}
+
 bool io_want_capture_keyboard() {
     if (!g_ui.get_io) return false;
     const auto* io = static_cast<const uint8_t*>(g_ui.get_io());
@@ -595,7 +640,7 @@ bool io_want_capture_keyboard() {
 bool io_want_capture_mouse() {
     if (!g_ui.get_io) return false;
     const auto* io = static_cast<const uint8_t*>(g_ui.get_io());
-    return io && io[0xC9u] != 0u;
+    return io && io[0xC8u] != 0u;
 }
 
 float read_game_master_volume() {
@@ -798,8 +843,13 @@ void poll_gamepad_camera(float dt, float& out_dx_rad, float& out_dy_rad) {
 }
 
 void pump_glider_audio(const r10::GliderAudioEvents& ev, bool paused) {
+    const bool eff_muted = paused || g_window_minimized;
     const float vol = g_window_minimized ? 0.0f : (read_game_master_volume() * g_cfg.audio_volume);
-    g_audio.set_targets(ev, vol, paused || g_window_minimized);
+    g_audio.set_targets(ev, vol, eff_muted);
+    if (eff_muted && g_audio_stream && g_sdl_clear_audio
+        && (!g_sdl_get_audio_queued || g_sdl_get_audio_queued(g_audio_stream) > 0)) {
+        g_sdl_clear_audio(g_audio_stream);
+    }
     if (!g_audio.clips_loaded || !g_sdl_open_audio || !g_sdl_put_audio || !g_sdl_get_audio_queued) return;
 
     if (!g_audio.any_audible()) return;
@@ -946,19 +996,230 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     if (riding_ptr) *riding_ptr = saved_riding;
 }
 
+void reset_glider_for_world(void* world) {
+    g_glider.reset_stowed();
+    g_cam.initialized = false;
+    g_renderer.reset_motion_history();
+    g_last_world = world;
+    g_prev_native_jump = false;
+    g_have_cam_yaw = false;
+    g_step_audio_ev = {};
+    g_prev_ground_y = 0.0f;
+    g_last_ground_y = 0.0f;
+    g_last_ground_valid = false;
+}
+
 void WIN_ABI hook_avatar_world_step(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_world_step);
-    const bool gliding = g_glider.is_active();
-    void* av = (gliding && r10::is_aligned_user_ptr(world)) ? find_local_avatar(world) : nullptr;
-    g_step_local_avatar = av;
-    g_step_avatar_jolt_id = r10::is_aligned_user_ptr(av)
-        ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(av) + g_build->off_avatar_jolt_body)
-        : 0xFFFFFFFFu;
-    g_in_glider_avatar_step = (av != nullptr && gliding);
-    if (orig) orig(world);
+    if (!r10::is_aligned_user_ptr(world)) {
+        if (orig) orig(world);
+        return;
+    }
+    if (world != g_last_world) {
+        reset_glider_for_world(world);
+    }
+
+    g_in_gameplay = true;
+    const float fixed_dt = read_engine_fixed_dt();
+    void* av = find_local_avatar(world);
+    g_current_local_avatar = av;
+    void* physics = world_physics(world);
+    const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || g_last_paused;
+
+    if (!r10::is_aligned_user_ptr(av)) {
+        if (g_glider.is_active()) {
+            g_glider.reset_stowed();
+            g_step_audio_ev.active = false;
+        }
+        if (orig) orig(world);
+        return;
+    }
+
+    auto* avb = static_cast<uint8_t*>(av);
+    const int32_t ctrl_mode = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_control_mode);
+    const int32_t riding    = *reinterpret_cast<const int32_t*>(avb + g_build->off_avatar_riding);
+    const uint8_t in_water  = avb[g_build->off_avatar_in_water];
+    const int32_t climb     = *reinterpret_cast<const int32_t*>(avb + g_build->off_avatar_climb_state);
+    const uint8_t ragdoll   = avb[g_build->off_avatar_ragdoll];
+    const uint32_t jolt_id  = *reinterpret_cast<const uint32_t*>(avb + g_build->off_avatar_jolt_body);
+    auto* av_pos = reinterpret_cast<double*>(avb + g_build->off_avatar_pos);
+    auto* av_vel = reinterpret_cast<float*>(avb + g_build->off_avatar_vel);
+    const float av_yaw_now = *reinterpret_cast<const float*>(avb + g_build->off_avatar_yaw);
+    const float ref_yaw = g_have_cam_yaw ? g_last_cam_yaw : av_yaw_now;
+
+    // 1) If already gliding at tick start: step fixed-timestep physics and move avatar via stock
+    //    avatar_seat_sync inside World::step (exact 1:1 tick lockstep with stock avatar_pose_prep!).
+    if (g_glider.is_active()) {
+        if (ctrl_mode != 2 || riding >= 0 || ragdoll != 0u || climb != 0) {
+            g_glider.reset_stowed();
+            g_step_audio_ev.active = false;
+            if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
+                g_jolt_set_active(physics, jolt_id, 1u);
+            }
+            if (orig) orig(world);
+            return;
+        }
+
+        if (!menu_open) {
+            const r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
+
+            // Snapshot tick-(T-1) pose before advancing to tick-T so engine render_interp_alpha
+            // interpolates wing, harness, and seated avatar across the exact same (T-1 -> T) interval.
+            g_glider.snapshot_prev();
+            g_prev_ground_y = g_last_ground_y;
+
+            r10::GroundProbe probe{};
+            if (g_query_terrain) {
+                const float gx = static_cast<float>(g_glider.pos.x);
+                const float gz = static_cast<float>(g_glider.pos.z);
+                const float hint = static_cast<float>(g_glider.pos.y) + 8.0f;
+                const float h0 = g_query_terrain(world, gx, gz, hint);
+                if (r10::isfinite_f(h0)) {
+                    probe.terrain_y = h0;
+                    probe.terrain_valid = true;
+                    if (!g_last_ground_valid) g_prev_ground_y = h0;
+                    g_last_ground_y = h0;
+                    g_last_ground_valid = true;
+                    constexpr float kSpanSample = 4.5f;
+                    const float hx = g_query_terrain(world, gx + kSpanSample, gz, h0 + 8.0f);
+                    const float hz = g_query_terrain(world, gx, gz + kSpanSample, h0 + 8.0f);
+                    if (r10::isfinite_f(hx) && r10::isfinite_f(hz)) {
+                        const float dhdx = (hx - h0) / kSpanSample;
+                        const float dhdz = (hz - h0) / kSpanSample;
+                        probe.terrain_normal = r10::normalize_or({-dhdx, 1.0f, -dhdz}, {0.0f, 1.0f, 0.0f});
+                    }
+                }
+            }
+            if (g_query_water) {
+                const float wy = g_query_water(world, static_cast<float>(g_glider.pos.x), static_cast<float>(g_glider.pos.z), static_cast<float>(g_glider.pos.y));
+                if (r10::isfinite_f(wy) && wy > -500.0f) {
+                    probe.water_y = wy;
+                    probe.water_valid = true;
+                }
+            }
+            if (g_phys_raycast_world && physics) {
+                static const DtRawVec<uint32_t> kEmptyBodies{nullptr, nullptr, nullptr};
+                const r10::Vec3 vdir = r10::normalize_or(g_glider.vel, {r10::sinf_fast(g_glider.yaw), 0.0f, -r10::cosf_fast(g_glider.yaw)});
+                alignas(16) const double ray_orig[4] = {g_glider.pos.x, g_glider.pos.y - 0.65, g_glider.pos.z, 0.0};
+                alignas(16) const float ray_dir[4] = {vdir.x, vdir.y, vdir.z, 0.0f};
+                if (g_phys_raycast_world(physics, ray_orig, ray_dir, 4.5f, &kEmptyBodies, jolt_id) != 0u) {
+                    const bool inner = g_phys_raycast_world(physics, ray_orig, ray_dir, 2.2f, &kEmptyBodies, jolt_id) != 0u;
+                    probe.forward_blocked = true;
+                    probe.forward_hit_dist_m = inner ? 1.5f : 3.5f;
+                    probe.forward_hit_normal = -vdir;
+                }
+            }
+
+            r10::GliderAudioEvents step_ev{};
+            g_glider.step(g_in, probe, g_cfg, fixed_dt, step_ev);
+            if (step_ev.trigger_deploy) g_step_audio_ev.trigger_deploy = true;
+            if (step_ev.trigger_touchdown) g_step_audio_ev.trigger_touchdown = true;
+            g_step_audio_ev.airspeed_mps = step_ev.airspeed_mps;
+            g_step_audio_ev.dive_factor = step_ev.dive_factor;
+            g_step_audio_ev.stall_factor = step_ev.stall_factor;
+            g_step_audio_ev.active = step_ev.active;
+
+            if (g_glider.is_active()) {
+                // Move seated character WITH glider at fixed_dt inside World::step (matches stock avatar_world_step)
+                if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
+                    g_jolt_set_active(physics, jolt_id, 0u);
+                }
+                const r10::Mat3 basis = g_glider.world_basis();
+                const r10::HarnessPose hp = r10::compute_harness_pose(g_glider.weight_pitch, g_glider.weight_roll, g_glider.deploy_t);
+                const r10::Vec3d hips_w = g_glider.pos + basis.mul(hp.pilot_hips_glider);
+                sync_avatar_to_world_pos(av, physics, fixed_dt, hips_w.x, hips_w.y, hips_w.z, g_glider.yaw);
+                *reinterpret_cast<float*>(avb + g_build->off_avatar_anim_timer) += fixed_dt;
+            } else if (g_glider.just_stowed) {
+                const double exit_y = probe.terrain_valid && g_glider.landed_soft
+                    ? static_cast<double>(probe.terrain_y + 0.08f)
+                    : (g_glider.pos.y - static_cast<double>(r10::GliderState::kPilotFootDropM));
+                sync_avatar_to_world_pos(av, physics, fixed_dt, g_glider.pos.x, exit_y, g_glider.pos.z, g_glider.yaw);
+                av_vel[0] = g_glider.stow_exit_vel.x;
+                av_vel[1] = g_glider.stow_exit_vel.y;
+                av_vel[2] = g_glider.stow_exit_vel.z;
+                *reinterpret_cast<float*>(avb + g_build->off_avatar_yaw) = g_glider.yaw;
+                if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
+                    g_jolt_set_active(physics, jolt_id, 1u);
+                }
+                g_renderer.reset_motion_history();
+                host_log(DT_LOG_INFO, g_glider.landed_soft ? "RIDGE 10 Hang Glider landed" : "RIDGE 10 Hang Glider stowed");
+            }
+        }
+
+        const bool still_gliding = g_glider.is_active();
+        g_step_local_avatar = still_gliding ? av : nullptr;
+        g_step_avatar_jolt_id = still_gliding ? jolt_id : 0xFFFFFFFFu;
+        g_in_glider_avatar_step = still_gliding;
+        if (orig) orig(world);
+        g_in_glider_avatar_step = false;
+        g_step_local_avatar = nullptr;
+        g_step_avatar_jolt_id = 0xFFFFFFFFu;
+        return;
+    }
+
+    // 2) Stowed at tick start: run stock on-foot avatar_world_step first, then check mid-air Jump deploy!
     g_in_glider_avatar_step = false;
     g_step_local_avatar = nullptr;
     g_step_avatar_jolt_id = 0xFFFFFFFFu;
+    if (orig) orig(world);
+
+    if (menu_open) return;
+
+    const r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
+    const uint8_t* gptr = *reinterpret_cast<const uint8_t* const*>(avb + g_build->off_avatar_ground_ptr);
+    const bool on_ground = r10::is_aligned_user_ptr(gptr, 1u) && (gptr[0] != 0u);
+    // Fast-path: when grounded or glider disabled, skip Jolt body-interface lookup and terrain query completely.
+    if (on_ground || !g_cfg.enabled) {
+        g_glider.update_on_foot_can_deploy(false, true, 0.0f, av_vel[1], g_in, g_cfg, fixed_dt);
+        return;
+    }
+
+    const auto* wb = static_cast<const uint8_t*>(world);
+    const int32_t active_idx = *reinterpret_cast<const int32_t*>(wb + g_build->off_world_active_machine);
+    const size_t first_walker = *reinterpret_cast<const size_t*>(wb + g_build->off_world_first_walker);
+    const bool is_walker_active_machine = (active_idx >= 0) && (static_cast<size_t>(active_idx) >= first_walker);
+    // Live Jolt capsule active check guarantees clean coexistence with Vehicle Framework, QH-400, and stock vehicles
+    // even though custom vehicles now move the seated avatar with real vehicle velocity via avatar_seat_sync!
+    const bool stock_eligible = (ctrl_mode == 2) && is_walker_active_machine && (riding < 0)
+        && (in_water == 0u) && (climb == 0) && (ragdoll == 0u);
+    const bool eligible = stock_eligible && is_avatar_jolt_body_active(physics, av);
+    if (!eligible) {
+        g_glider.update_on_foot_can_deploy(false, false, 0.0f, av_vel[1], g_in, g_cfg, fixed_dt);
+        return;
+    }
+    const float ty = g_query_terrain
+        ? g_query_terrain(world, static_cast<float>(av_pos[0]), static_cast<float>(av_pos[2]), static_cast<float>(av_pos[1]) + 2.0f)
+        : 0.0f;
+    const float feet_agl = r10::isfinite_f(ty) ? r10::maxf(0.0f, static_cast<float>(av_pos[1]) - ty) : 0.0f;
+
+    if (g_glider.update_on_foot_can_deploy(eligible, on_ground, feet_agl, av_vel[1], g_in, g_cfg, fixed_dt)) {
+        const r10::Vec3d feet{av_pos[0], av_pos[1], av_pos[2]};
+        const r10::Vec3 v{av_vel[0], av_vel[1], av_vel[2]};
+        r10::GliderAudioEvents deploy_ev{};
+        g_glider.begin_deploy(feet, v, ref_yaw, deploy_ev);
+        if (deploy_ev.trigger_deploy) g_step_audio_ev.trigger_deploy = true;
+        g_step_audio_ev.active = true;
+        g_step_audio_ev.airspeed_mps = g_glider.airspeed_mps;
+        if (r10::isfinite_f(ty)) {
+            g_prev_ground_y = ty;
+            g_last_ground_y = ty;
+            g_last_ground_valid = true;
+        }
+        g_cam.reset(g_cfg.default_first_person, g_glider.yaw);
+        g_renderer.reset_motion_history();
+        g_edge_cam_toggle = false;
+        g_acc_mouse_dx = 0.0f;
+        g_acc_mouse_dy = 0.0f;
+        g_acc_mouse_wheel = 0.0f;
+        if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
+            g_jolt_set_active(physics, jolt_id, 0u);
+        }
+        const r10::Mat3 basis = g_glider.world_basis();
+        const r10::HarnessPose hp = r10::compute_harness_pose(g_glider.weight_pitch, g_glider.weight_roll, g_glider.deploy_t);
+        const r10::Vec3d hips_w = g_glider.pos + basis.mul(hp.pilot_hips_glider);
+        sync_avatar_to_world_pos(av, physics, fixed_dt, hips_w.x, hips_w.y, hips_w.z, g_glider.yaw);
+        host_log(DT_LOG_INFO, "RIDGE 10 Hang Glider deployed");
+    }
 }
 
 void WIN_ABI hook_walker_step(void* avatar, float dt, uint8_t flag) {
@@ -992,19 +1253,12 @@ void WIN_ABI hook_avatar_jolt_active(void* physics, uint32_t body_id, uint8_t ac
 void WIN_ABI hook_update_camera(void* world, void* input_state, r10::DtCamera* camera,
                                 void* cam_rig, float dt, void* override_machine, uint8_t paused) {
     if (world && world != g_last_world) {
-        g_glider.reset_stowed();
-        g_cam.initialized = false;
-        g_renderer.reset_motion_history();
-        g_last_world = world;
-        g_prev_native_jump = false;
-        g_have_prev_cam_yaw = false;
-        g_last_walker_vel_frame = 0u;
+        reset_glider_for_world(world);
     }
 
     auto orig = reinterpret_cast<UpdateCameraFn>(g_orig_update_camera);
     if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
 
-    ++g_frame_counter;
     g_in_gameplay = true;
     g_last_paused = (paused != 0u);
     load_config_once();
@@ -1012,200 +1266,80 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, r10::DtCamera* c
 
     if (!r10::is_aligned_user_ptr(world) || !camera) return;
 
-    const float step_dt = (dt > 0.0f && dt < 0.1f) ? dt : (1.0f / 60.0f);
-    void* av = find_local_avatar(world);
-    g_current_local_avatar = av;
-    void* physics = world_physics(world);
-
+    // Render-frame hook ONLY: evaluate smooth glider pose at Dirt Town's live engine render_interp_alpha,
+    // apply full-refresh-rate mouse/gamepad camera look, and pump spatial audio.
+    // All physics stepping and avatar_seat_sync run at fixed_dt inside hook_avatar_world_step (World::step).
+    const float render_dt = (dt > 0.0f && dt < 0.1f) ? dt : (1.0f / 60.0f);
     const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || (paused != 0u);
+    const float engine_alpha = read_engine_interp_alpha();
+
     if (menu_open) {
         g_acc_mouse_dx = 0.0f;
         g_acc_mouse_dy = 0.0f;
         g_acc_mouse_wheel = 0.0f;
         g_edge_cam_toggle = false;
         if (g_glider.is_active()) {
-            g_cam.update(g_glider, *camera, 0.0f, &query_terrain_cb, world);
+            g_glider.update_render_pose(engine_alpha);
+            g_cam.update(g_glider.render_pose, *camera, 0.0f, &query_terrain_cb, world);
         }
         r10::GliderAudioEvents silent{};
         pump_glider_audio(silent, true);
+        g_last_cam_yaw = camera->yaw;
+        g_have_cam_yaw = true;
         return;
-    }
-
-    const float ref_yaw = g_have_prev_cam_yaw ? g_prev_cam_yaw : camera->yaw;
-    r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
-    r10::GliderAudioEvents audio_ev{};
-
-    if (!r10::is_aligned_user_ptr(av)) {
-        if (g_glider.is_active()) g_glider.reset_stowed();
-        pump_glider_audio(audio_ev, false);
-        g_prev_cam_yaw = camera->yaw;
-        g_have_prev_cam_yaw = true;
-        return;
-    }
-
-    auto* avb = static_cast<uint8_t*>(av);
-    const int32_t ctrl_mode = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_control_mode);
-    const int32_t riding    = *reinterpret_cast<const int32_t*>(avb + g_build->off_avatar_riding);
-    const uint8_t in_water  = avb[g_build->off_avatar_in_water];
-    const int32_t climb     = *reinterpret_cast<const int32_t*>(avb + g_build->off_avatar_climb_state);
-    const uint8_t ragdoll   = avb[g_build->off_avatar_ragdoll];
-    const uint32_t jolt_id  = *reinterpret_cast<const uint32_t*>(avb + g_build->off_avatar_jolt_body);
-    auto* av_pos = reinterpret_cast<double*>(avb + g_build->off_avatar_pos);
-    auto* av_vel = reinterpret_cast<float*>(avb + g_build->off_avatar_vel);
-
-    // If player entered a stock machine, died/ragdolled, or climbed, stow immediately
-    if (g_glider.is_active() && (ctrl_mode != 2 || riding >= 0 || ragdoll != 0u || climb != 0)) {
-        g_glider.reset_stowed();
-        if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
-            g_jolt_set_active(physics, jolt_id, 1u);
-        }
-        pump_glider_audio(audio_ev, false);
-        g_prev_cam_yaw = camera->yaw;
-        g_have_prev_cam_yaw = true;
-        return;
-    }
-
-    if (!g_glider.is_active()) {
-        // Canonical on-foot check (control_mode == 2, active_machine is a walker, not riding/swimming/climbing/ragdolled)
-        // plus recent non-zero Walker velocity so custom vehicle mods (which freeze av_vel) never trigger mid-air deploy.
-        const auto* wb = static_cast<const uint8_t*>(world);
-        const int32_t active_idx = *reinterpret_cast<const int32_t*>(wb + g_build->off_world_active_machine);
-        const size_t first_walker = *reinterpret_cast<const size_t*>(wb + g_build->off_world_first_walker);
-        const bool is_walker_active_machine = (active_idx >= 0) && (static_cast<size_t>(active_idx) >= first_walker);
-        const float vel_mag = r10::absf(av_vel[0]) + r10::absf(av_vel[1]) + r10::absf(av_vel[2]);
-        if (r10::isfinite_f(vel_mag) && vel_mag > 0.15f) {
-            g_last_walker_vel_frame = g_frame_counter;
-        }
-        const bool walker_physics_live = (g_frame_counter - g_last_walker_vel_frame) <= 12u;
-        const bool eligible = (ctrl_mode == 2) && is_walker_active_machine && (riding < 0)
-            && (in_water == 0u) && (climb == 0) && (ragdoll == 0u) && walker_physics_live;
-        const uint8_t* gptr = *reinterpret_cast<const uint8_t* const*>(avb + g_build->off_avatar_ground_ptr);
-        const bool on_ground = r10::is_aligned_user_ptr(gptr, 1u) && (gptr[0] != 0u);
-        const float ty = g_query_terrain
-            ? g_query_terrain(world, static_cast<float>(av_pos[0]), static_cast<float>(av_pos[2]), static_cast<float>(av_pos[1]) + 2.0f)
-            : 0.0f;
-        const float feet_agl = r10::isfinite_f(ty) ? r10::maxf(0.0f, static_cast<float>(av_pos[1]) - ty) : 0.0f;
-
-        if (g_glider.update_on_foot_can_deploy(eligible, on_ground, feet_agl, av_vel[1], g_in, g_cfg, step_dt)) {
-            const r10::Vec3d feet{av_pos[0], av_pos[1], av_pos[2]};
-            const r10::Vec3 v{av_vel[0], av_vel[1], av_vel[2]};
-            g_glider.begin_deploy(feet, v, camera->yaw, audio_ev);
-            g_cam.reset(g_cfg.default_first_person, g_glider.yaw);
-            g_renderer.reset_motion_history();
-            g_edge_cam_toggle = false;
-            g_acc_mouse_dx = 0.0f;
-            g_acc_mouse_dy = 0.0f;
-            g_acc_mouse_wheel = 0.0f;
-            if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                g_jolt_set_active(physics, jolt_id, 0u);
-            }
-            host_log(DT_LOG_INFO, "RIDGE 10 Hang Glider deployed");
-        }
     }
 
     if (g_glider.is_active()) {
-        // Sample terrain elevation + slope normal for ridge lift, ground effect, and flare landing
-        r10::GroundProbe probe{};
-        if (g_query_terrain) {
-            const float gx = static_cast<float>(g_glider.pos.x);
-            const float gz = static_cast<float>(g_glider.pos.z);
-            const float hint = static_cast<float>(g_glider.pos.y) + 8.0f;
-            const float h0 = g_query_terrain(world, gx, gz, hint);
-            if (r10::isfinite_f(h0)) {
-                probe.terrain_y = h0;
-                probe.terrain_valid = true;
-                g_last_ground_y = h0;
-                g_last_ground_valid = true;
-                constexpr float kSpanSample = 4.5f;
-                const float hx = g_query_terrain(world, gx + kSpanSample, gz, h0 + 8.0f);
-                const float hz = g_query_terrain(world, gx, gz + kSpanSample, h0 + 8.0f);
-                if (r10::isfinite_f(hx) && r10::isfinite_f(hz)) {
-                    const float dhdx = (hx - h0) / kSpanSample;
-                    const float dhdz = (hz - h0) / kSpanSample;
-                    probe.terrain_normal = r10::normalize_or({-dhdx, 1.0f, -dhdz}, {0.0f, 1.0f, 0.0f});
-                }
-            }
-        }
-        if (g_query_water) {
-            const float wy = g_query_water(world, static_cast<float>(g_glider.pos.x), static_cast<float>(g_glider.pos.z), static_cast<float>(g_glider.pos.y));
-            if (r10::isfinite_f(wy) && wy > -500.0f) {
-                probe.water_y = wy;
-                probe.water_valid = true;
-            }
-        }
-        // Forward obstacle probe (buildings, cliff faces, trees) via Jolt narrow-phase raycast
-        if (g_phys_raycast_world && physics) {
-            static const DtRawVec<uint32_t> kEmptyBodies{nullptr, nullptr, nullptr};
-            const r10::Vec3 vdir = r10::normalize_or(g_glider.vel, {r10::sinf_fast(g_glider.yaw), 0.0f, -r10::cosf_fast(g_glider.yaw)});
-            alignas(16) const double ray_orig[4] = {g_glider.pos.x, g_glider.pos.y - 0.65, g_glider.pos.z, 0.0};
-            alignas(16) const float ray_dir[4] = {vdir.x, vdir.y, vdir.z, 0.0f};
-            if (g_phys_raycast_world(physics, ray_orig, ray_dir, 4.5f, &kEmptyBodies, jolt_id) != 0u) {
-                const bool inner = g_phys_raycast_world(physics, ray_orig, ray_dir, 2.2f, &kEmptyBodies, jolt_id) != 0u;
-                probe.forward_blocked = true;
-                probe.forward_hit_dist_m = inner ? 1.5f : 3.5f;
-                probe.forward_hit_normal = -vdir;
-            }
-        }
+        g_glider.update_render_pose(engine_alpha);
 
-        // Step hang glider physics!
-        r10::GliderAudioEvents step_ev{};
-        g_glider.step(g_in, probe, g_cfg, step_dt, step_ev);
-        if (step_ev.trigger_deploy) audio_ev.trigger_deploy = true;
-        if (step_ev.trigger_touchdown) audio_ev.trigger_touchdown = true;
-        audio_ev.airspeed_mps = step_ev.airspeed_mps;
-        audio_ev.dive_factor = step_ev.dive_factor;
-        audio_ev.stall_factor = step_ev.stall_factor;
-        audio_ev.active = step_ev.active;
-
-        if (g_glider.is_active()) {
-            // Keep Walker capsule suspended & world-synced to pilot's prone hips for streaming, audio & terrain
-            if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                g_jolt_set_active(physics, jolt_id, 0u);
-            }
-            const r10::Mat3 basis = g_glider.world_basis();
-            const r10::HarnessPose hp = r10::compute_harness_pose(g_glider.weight_pitch, g_glider.weight_roll, g_glider.deploy_t);
-            const r10::Vec3d hips_w = g_glider.pos + basis.mul(hp.pilot_hips_glider);
-            sync_avatar_to_world_pos(av, physics, step_dt, hips_w.x, hips_w.y, hips_w.z, g_glider.yaw);
-
-            // Camera controls (mouse + gamepad right-stick + [C]/RS view toggle)
-            float gp_dx = 0.0f, gp_dy = 0.0f;
-            poll_gamepad_camera(step_dt, gp_dx, gp_dy);
-            if (g_edge_cam_toggle) {
-                g_cam.toggle_view();
-                g_edge_cam_toggle = false;
-            }
-            constexpr float kMouseSens = 0.0026f;
-            g_cam.apply_look(g_acc_mouse_dx * kMouseSens + gp_dx, g_acc_mouse_dy * kMouseSens + gp_dy, g_acc_mouse_wheel, false);
-            g_acc_mouse_dx = 0.0f;
-            g_acc_mouse_dy = 0.0f;
-            g_acc_mouse_wheel = 0.0f;
-            g_cam.update(g_glider, *camera, step_dt, &query_terrain_cb, world);
-        } else if (g_glider.just_stowed) {
-            // Smooth handoff back to on-foot Walker physics!
-            const double exit_y = probe.terrain_valid && g_glider.landed_soft
-                ? static_cast<double>(probe.terrain_y + 0.08f)
-                : (g_glider.pos.y - static_cast<double>(r10::GliderState::kPilotFootDropM));
-            sync_avatar_to_world_pos(av, physics, step_dt, g_glider.pos.x, exit_y, g_glider.pos.z, g_glider.yaw);
-            av_vel[0] = g_glider.stow_exit_vel.x;
-            av_vel[1] = g_glider.stow_exit_vel.y;
-            av_vel[2] = g_glider.stow_exit_vel.z;
-            *reinterpret_cast<float*>(avb + g_build->off_avatar_yaw) = g_glider.yaw;
-            if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                g_jolt_set_active(physics, jolt_id, 1u);
-            }
-            g_renderer.reset_motion_history();
-            host_log(DT_LOG_INFO, g_glider.landed_soft ? "RIDGE 10 Hang Glider landed" : "RIDGE 10 Hang Glider stowed");
+        // Camera controls at full monitor refresh rate (mouse + gamepad right-stick + [C]/RS view toggle)
+        float gp_dx = 0.0f, gp_dy = 0.0f;
+        poll_gamepad_camera(render_dt, gp_dx, gp_dy);
+        if (g_edge_cam_toggle) {
+            g_cam.toggle_view();
+            g_edge_cam_toggle = false;
         }
+        constexpr float kMouseSens = 0.0026f;
+        g_cam.apply_look(g_acc_mouse_dx * kMouseSens + gp_dx, g_acc_mouse_dy * kMouseSens + gp_dy, g_acc_mouse_wheel, false);
+        g_acc_mouse_dx = 0.0f;
+        g_acc_mouse_dy = 0.0f;
+        g_acc_mouse_wheel = 0.0f;
+        g_cam.update(g_glider.render_pose, *camera, render_dt, &query_terrain_cb, world);
     }
 
+    r10::GliderAudioEvents audio_ev = g_step_audio_ev;
+    g_step_audio_ev.trigger_deploy = false;
+    g_step_audio_ev.trigger_touchdown = false;
+    if (!g_glider.is_active()) {
+        audio_ev.active = false;
+    }
     pump_glider_audio(audio_ev, false);
-    g_prev_cam_yaw = camera->yaw;
-    g_have_prev_cam_yaw = true;
+    g_last_cam_yaw = camera->yaw;
+    g_have_cam_yaw = true;
+}
+
+void reset_world_session() {
+    g_in_gameplay = false;
+    g_last_paused = false;
+    g_current_local_avatar = nullptr;
+    g_step_local_avatar = nullptr;
+    g_step_avatar_jolt_id = 0xFFFFFFFFu;
+    g_in_glider_avatar_step = false;
+    reset_glider_for_world(nullptr);
+    g_acc_mouse_dx = 0.0f;
+    g_acc_mouse_dy = 0.0f;
+    g_acc_mouse_wheel = 0.0f;
+    g_edge_cam_toggle = false;
+    if (g_audio_stream && g_sdl_clear_audio) {
+        g_sdl_clear_audio(g_audio_stream);
+    }
 }
 
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
-    if (g_glider.is_active() && __atomic_load_n(&g_asset_state, __ATOMIC_ACQUIRE) == kAssetsReady) {
-        g_renderer.draw_glider(renderer, cmd, view, g_glider, g_last_ground_y, g_last_ground_valid, g_cpu_mesh, &vm_free);
+    if (g_in_gameplay && g_glider.is_active() && __atomic_load_n(&g_asset_state, __ATOMIC_ACQUIRE) == kAssetsReady) {
+        const float engine_alpha = read_engine_interp_alpha();
+        const float interp_ground_y = r10::lerpf(g_prev_ground_y, g_last_ground_y, engine_alpha);
+        g_renderer.draw_glider(renderer, cmd, view, g_glider, engine_alpha, interp_ground_y, g_last_ground_valid, g_cpu_mesh, &vm_free);
         static bool s_logged_first_draw = false;
         if (!s_logged_first_draw && g_renderer.gpu_uploaded && g_renderer.pipe_opaque) {
             s_logged_first_draw = true;
@@ -1218,7 +1352,11 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
 
 template <int SiteIdx>
 void WIN_ABI hook_imgui_render_site() {
-    if (g_in_gameplay && !g_last_paused && g_cfg.show_hud && g_glider.is_active()) {
+    if constexpr (SiteIdx != 1) {
+        if (g_in_gameplay || g_last_world != nullptr) {
+            reset_world_session();
+        }
+    } else if (g_in_gameplay && !g_last_paused && g_cfg.show_hud && g_glider.is_active()) {
         if (!g_menu_open_flag || *g_menu_open_flag == 0u) {
             r10_hud::draw_glider_hud(g_ui, g_glider, g_cam.first_person);
         }
@@ -1269,6 +1407,7 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
 }
 
 void WIN_ABI hook_destroy_device(void* dev) {
+    reset_world_session();
     if (g_asset_thread) {
         WaitForSingleObject(g_asset_thread, 5000u);
         CloseHandle(g_asset_thread);
@@ -1393,14 +1532,18 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const uint32_t sd = g_build->sdl_slot_delta;
     const uint32_t id = g_build->imgui_delta;
 
-    g_query_terrain      = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
-    g_query_water        = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
-    g_jolt_set_active    = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
-    g_avatar_seat_sync   = reinterpret_cast<AvatarSeatSyncFn>(api->resolve_rva(g_build->avatar_seat_sync));
-    g_phys_raycast_world = reinterpret_cast<PhysRaycastWorldFn>(api->resolve_rva(g_build->phys_raycast_world));
-    g_settings_dir       = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
-    g_get_settings       = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
-    g_menu_open_flag     = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
+    g_query_terrain       = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_terrain));
+    g_query_water         = reinterpret_cast<TerrainQueryFn>(api->resolve_rva(g_build->query_water));
+    g_jolt_set_active     = reinterpret_cast<JoltSetActiveFn>(api->resolve_rva(g_build->jolt_set_active));
+    g_jolt_get_bi         = reinterpret_cast<JoltGetBiFn>(api->resolve_rva(g_build->jolt_get_body_interface));
+    g_jolt_body_is_active = reinterpret_cast<JoltBodyIsActiveFn>(api->resolve_rva(g_build->jolt_body_is_active));
+    g_avatar_seat_sync    = reinterpret_cast<AvatarSeatSyncFn>(api->resolve_rva(g_build->avatar_seat_sync));
+    g_phys_raycast_world  = reinterpret_cast<PhysRaycastWorldFn>(api->resolve_rva(g_build->phys_raycast_world));
+    g_render_interp_alpha = static_cast<const float*>(api->resolve_rva(g_build->render_interp_alpha));
+    g_fixed_dt            = static_cast<const float*>(api->resolve_rva(g_build->fixed_dt));
+    g_settings_dir        = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
+    g_get_settings        = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
+    g_menu_open_flag      = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
 
     auto& gpu = g_renderer.gpu;
     gpu.create_buffer      = reinterpret_cast<decltype(gpu.create_buffer)>(api->resolve_rva(0x135C170u + td));
@@ -1442,6 +1585,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_sdl_put_audio        = reinterpret_cast<SdlPutAudioDataFn>(api->resolve_rva(0x135E730u + td));
     g_sdl_resume_audio     = reinterpret_cast<SdlResumeAudioFn>(api->resolve_rva(0x135EBE0u + td));
     g_sdl_get_audio_queued = reinterpret_cast<SdlGetAudioQueuedFn>(api->resolve_rva(0x135CB00u + td));
+    g_sdl_clear_audio      = reinterpret_cast<SdlClearAudioFn>(api->resolve_rva(0x135BF40u + td));
     g_sdl_destroy_audio    = reinterpret_cast<SdlDestroyAudioFn>(api->resolve_rva(0x135C3D0u + td));
 
     g_slot_sdl_load_file   = static_cast<void* const*>(api->resolve_rva(0x1AE62B8u + sd));

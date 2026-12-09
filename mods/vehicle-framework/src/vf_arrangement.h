@@ -84,7 +84,8 @@ struct SeatDef {
     Vec3 exit_offset;
     uint8_t is_driver;
     uint8_t hide_avatar_in_cab;
-    uint8_t pad[2];
+    uint8_t hide_head_only_in_cab;
+    uint8_t pad;
 };
 
 struct CameraRigDef {
@@ -149,7 +150,8 @@ struct ArrangementDef {
         return -1;
     }
 
-    bool add_seat(const char* name, int32_t parent_part, Vec3 pos, Vec3 exit_off, bool is_driver, bool hide_cab = true) {
+    bool add_seat(const char* name, int32_t parent_part, Vec3 pos, Vec3 exit_off, bool is_driver,
+                  bool hide_cab = true, bool hide_head_only = false) {
         if (seat_count >= kMaxSeatsPerVehicle) return false;
         if (parent_part < 0 || static_cast<uint32_t>(parent_part) >= part_count) return false;
         auto& s = seats[seat_count++];
@@ -159,6 +161,8 @@ struct ArrangementDef {
         s.exit_offset = exit_off;
         s.is_driver = is_driver ? 1u : 0u;
         s.hide_avatar_in_cab = hide_cab ? 1u : 0u;
+        s.hide_head_only_in_cab = hide_head_only ? 1u : 0u;
+        s.pad = 0u;
         return true;
     }
 

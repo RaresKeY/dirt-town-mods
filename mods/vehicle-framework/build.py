@@ -132,7 +132,8 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
         )
         subprocess.run(
             [
-                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-Os",
+                "-ffunction-sections", "-fdata-sections",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
                 f"-I{work}", *inc_flags, f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
@@ -144,7 +145,7 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
         subprocess.run(
             [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
-                "/machine:x64", "/timestamp:0",
+                "/machine:x64", "/timestamp:0", "/opt:ref", "/opt:icf",
                 f"/out:{output_dll}",
                 str(obj), str(k32_lib),
             ],

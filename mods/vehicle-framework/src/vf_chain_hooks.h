@@ -163,7 +163,7 @@ struct WinchAndChainState {
                     const Vec3d& veh_pos, const Mat3& basis, const Vec3& vel, const Vec3& ang_vel,
                     float reel_cmd, float dt) {
         if (!winch_attached || winch_hook_idx >= prof.hook_count) return;
-        dt = clampf(dt, 1.0f / 240.0f, 0.05f);
+        dt = clampf(dt, 0.0f, 0.05f);
         reel_cmd = clampf(reel_cmd, -1.0f, 1.0f);
         const auto& h = prof.hooks[winch_hook_idx];
         winch_cable_len_m = clampf(winch_cable_len_m + reel_cmd * h.winch_rate_mps * dt, 0.4f, h.winch_max_len_m);

@@ -4,13 +4,16 @@
  * Freestanding Win64-safe real-time 48 kHz mono PCM16 spatial SFX mixer backed by
  * Dirt Town's SDL3 AudioStream (zero extra hooks, zero STL, zero CRT).
  *
- * Loads and plays all 27 bundled 48 kHz mono PCM16 WAVs declared in vf_sfx_bank.h:
+ * Loads and plays all 41 bundled 48 kHz mono PCM16 WAVs declared in vf_sfx_bank.h:
  *   - S70 Compact Skid-Steer (15 cues): hydraulics raise/lower/tilt/relief, bucket
  *     scrape/slam/clonk/QA-lock, cab door open/close, lap-bar latch, wiper sweep,
  *     reverse backup alarm, horn, tyre air deflate.
  *   - Class-1 Baja Buggy (12 cues): suspension compress/bottom-out/rebound, gravel &
  *     dirt skid loops, turbo BOV flutter, handbrake click, gear shift clunk, radiator
  *     fan loop, chassis impact, horn, tyre air deflate.
+ *   - STRATA TX240 Tracked Rock Trencher (14 cues): rock-chain spin/dig/clutch,
+ *     cross-conveyor belt, boom hydraulics/relief/thud, cab door/safety-lock/wiper,
+ *     OSHA backup alarm, heavy air horn.
  */
 
 #include "vf_math.h"
@@ -85,7 +88,25 @@ enum BuggySfxId : uint32_t {
     BUGGY_TYRE_DEFLATE = 11u,
 };
 
-// Continuous loop channels (9 total across Skid-Steer + Buggy)
+// STRATA TX240 Trencher cue indices (1:1 with dt_vf::kTx240SfxCues[0..13])
+enum Tx240SfxId : uint32_t {
+    TX240_CHAIN_SPIN_IDLE = 0u,
+    TX240_CHAIN_DIG_EARTH = 1u,
+    TX240_CHAIN_CLUTCH_ENGAGE = 2u,
+    TX240_CONVEYOR_BELT = 3u,
+    TX240_HYD_BOOM_RAISE = 4u,
+    TX240_HYD_BOOM_LOWER = 5u,
+    TX240_HYD_RELIEF_STALL = 6u,
+    TX240_BOOM_GROUND_THUD = 7u,
+    TX240_DOOR_OPEN = 8u,
+    TX240_DOOR_CLOSE = 9u,
+    TX240_SAFETY_LOCK_LATCH = 10u,
+    TX240_WIPER_SWEEP = 11u,
+    TX240_BACKUP_ALARM = 12u,
+    TX240_HORN = 13u,
+};
+
+// Continuous loop channels (16 total across Skid-Steer + Buggy + TX240)
 enum LoopChannel : uint32_t {
     LOOP_SKID_BOOM_UP = 0u,
     LOOP_SKID_BOOM_DN = 1u,
@@ -96,16 +117,24 @@ enum LoopChannel : uint32_t {
     LOOP_BUGGY_GRAVEL = 6u,
     LOOP_BUGGY_DIRT = 7u,
     LOOP_BUGGY_FAN = 8u,
-    LOOP_COUNT = 9u,
+    LOOP_TX240_CHAIN_IDLE = 9u,
+    LOOP_TX240_CHAIN_DIG = 10u,
+    LOOP_TX240_CONVEYOR = 11u,
+    LOOP_TX240_BOOM_UP = 12u,
+    LOOP_TX240_BOOM_DN = 13u,
+    LOOP_TX240_RELIEF = 14u,
+    LOOP_TX240_BACKUP = 15u,
+    LOOP_COUNT = 16u,
 };
 
 inline float sample_loop_cubic_vf(const WavClip& c, double phase) {
     const uint32_t n = c.count;
-    const uint32_t i1 = static_cast<uint32_t>(phase) % n;
+    const uint32_t ip = static_cast<uint32_t>(phase);
+    const uint32_t i1 = (ip < n) ? ip : (ip % n);
     const uint32_t i0 = (i1 == 0u) ? (n - 1u) : (i1 - 1u);
     const uint32_t i2 = (i1 + 1u < n) ? (i1 + 1u) : 0u;
     const uint32_t i3 = (i2 + 1u < n) ? (i2 + 1u) : 0u;
-    const float t = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
+    const float t = static_cast<float>(phase - static_cast<double>(ip));
     constexpr float kScale = 1.0f / 32768.0f;
     const float y0 = static_cast<float>(c.samples[i0]) * kScale;
     const float y1 = static_cast<float>(c.samples[i1]) * kScale;
@@ -127,15 +156,35 @@ struct LoopVoice {
     float cur_pitch = 1.0f;
     float cur_pan = 0.0f;    // [-1 = left, +1 = right]
     float target_pan = 0.0f;
+    float cur_pan_l = 0.70710678f;
+    float cur_pan_r = 0.70710678f;
+    float target_pan_l = 0.70710678f;
+    float target_pan_r = 0.70710678f;
+
+    void prepare_block() {
+        const float clamped_pan = dt_vf::clampf(target_pan, -1.0f, 1.0f);
+        const float a = (clamped_pan + 1.0f) * (dt_vf::kHalfPi * 0.5f);
+        target_pan_l = dt_vf::cosf_fast(a);
+        target_pan_r = dt_vf::sinf_fast(a);
+        if (cur_gain <= 0.00005f && target_gain > 0.00005f) {
+            cur_pan = clamped_pan;
+            cur_pan_l = target_pan_l;
+            cur_pan_r = target_pan_r;
+        }
+    }
 
     void step_stereo(float& out_l, float& out_r) {
         const float tgt_p = dt_vf::clampf(pitch, 0.45f, 1.85f);
         if (cur_gain <= 0.00005f && target_gain > 0.00005f) {
             cur_pitch = tgt_p;
             cur_pan = target_pan;
+            cur_pan_l = target_pan_l;
+            cur_pan_r = target_pan_r;
         } else {
             cur_pitch += (tgt_p - cur_pitch) * 0.008f; // ~2.6 ms pitch smoothing eliminates block pitch zipper
             cur_pan   += (target_pan - cur_pan) * 0.0045f;
+            cur_pan_l += (target_pan_l - cur_pan_l) * 0.0045f;
+            cur_pan_r += (target_pan_r - cur_pan_r) * 0.0045f;
         }
         cur_gain += (target_gain - cur_gain) * 0.0045f; // ~4.6 ms zipper-free smoothing at 48 kHz
         if (cur_gain < 0.00002f && target_gain <= 0.00005f) {
@@ -149,10 +198,8 @@ struct LoopVoice {
             phase -= static_cast<double>(clip.count);
         }
         const float sample = raw_s * cur_gain;
-        // Equal-power stereo pan law (pan in [-1..+1])
-        const float a = (dt_vf::clampf(cur_pan, -1.0f, 1.0f) + 1.0f) * (dt_vf::kHalfPi * 0.5f);
-        out_l += sample * dt_vf::cosf_fast(a);
-        out_r += sample * dt_vf::sinf_fast(a);
+        out_l += sample * cur_pan_l;
+        out_r += sample * cur_pan_r;
     }
 };
 
@@ -250,16 +297,15 @@ inline float sfx_distance_atten(float dist_m, float min_dist_m, float max_dist_m
 }
 
 /* Compute equal-power 3D stereo pan [-1=left, +1=right] from camera world position & yaw.
- * Dirt Town camera yaw: forward = (-sin(yaw), 0, -cos(yaw)) or (+sin, +cos); right = (+cos(yaw), 0, -sin(yaw)). */
+ * Canonical Dirt Town DtCamera basis: forward(yaw) = (+sin(yaw), 0, -cos(yaw)), right(yaw) = (+cos(yaw), 0, +sin(yaw)). */
 inline float sfx_stereo_pan(const dt_vf::Vec3d& emitter_w, const dt_vf::Vec3d& cam_w,
                             float cam_yaw_rad, bool in_cab) {
     const float dx = static_cast<float>(emitter_w.x - cam_w.x);
     const float dz = static_cast<float>(emitter_w.z - cam_w.z);
     const float dist_xz = dt_vf::sqrtf_fast(dx * dx + dz * dz);
     if (dist_xz < 0.15f) return 0.0f;
-    // Canonical Dirt Town camera right vector in XZ plane: (cos(yaw), -sin(yaw)) when forward = (-sin, -cos)
-    // Note: in right-handed +X left / +Y up / +Z forward, audio RIGHT ear is -X at yaw=0 -> (-cos(yaw), +sin(yaw)).
-    const float right_x = -dt_vf::cosf_fast(cam_yaw_rad);
+    // Matches DtCamera::right(yaw) = (+cos(yaw), 0, +sin(yaw)) across all camera headings.
+    const float right_x = +dt_vf::cosf_fast(cam_yaw_rad);
     const float right_z =  dt_vf::sinf_fast(cam_yaw_rad);
     float pan = (dx * right_x + dz * right_z) / dist_xz;
     // Soften extreme panning inside cab or within 1 m so audio stays natural
@@ -287,23 +333,32 @@ struct VehicleSfxMixer {
 
     WavClip skid_clips[dt_vf::kSkidSteerSfxCount]{};
     WavClip buggy_clips[dt_vf::kBuggySfxCount]{};
+    WavClip tx240_clips[dt_vf::kTx240SfxCount]{};
     // Staging clips populated exclusively by background worker thread before release publication.
     WavClip skid_staging[dt_vf::kSkidSteerSfxCount]{};
     WavClip buggy_staging[dt_vf::kBuggySfxCount]{};
+    WavClip tx240_staging[dt_vf::kTx240SfxCount]{};
     uint32_t skid_async_state = kSfxUnloaded;
     uint32_t buggy_async_state = kSfxUnloaded;
+    uint32_t tx240_async_state = kSfxUnloaded;
     bool async_sfx_loading = false;
     void (*on_sfx_queued_fn)(bool is_skid, void* ctx) = nullptr;
     void* on_sfx_queued_ctx = nullptr;
+    void (*on_tx240_sfx_queued_fn)(void* ctx) = nullptr;
+    void* on_tx240_sfx_queued_ctx = nullptr;
     float skid_gain_ovr[dt_vf::kSkidSteerSfxCount]{};
     float skid_min_d_ovr[dt_vf::kSkidSteerSfxCount]{};
     float skid_max_d_ovr[dt_vf::kSkidSteerSfxCount]{};
     float buggy_gain_ovr[dt_vf::kBuggySfxCount]{};
     float buggy_min_d_ovr[dt_vf::kBuggySfxCount]{};
     float buggy_max_d_ovr[dt_vf::kBuggySfxCount]{};
+    float tx240_gain_ovr[dt_vf::kTx240SfxCount]{};
+    float tx240_min_d_ovr[dt_vf::kTx240SfxCount]{};
+    float tx240_max_d_ovr[dt_vf::kTx240SfxCount]{};
     bool cue_ovr_init = false;
     bool skid_loaded = false;
     bool buggy_loaded = false;
+    bool tx240_loaded = false;
 
     void ensure_cue_defaults() {
         if (cue_ovr_init) return;
@@ -317,6 +372,27 @@ struct VehicleSfxMixer {
             buggy_gain_ovr[i]  = dt_vf::kBuggySfxCues[i].gain;
             buggy_min_d_ovr[i] = dt_vf::kBuggySfxCues[i].min_dist_m;
             buggy_max_d_ovr[i] = dt_vf::kBuggySfxCues[i].max_dist_m;
+        }
+        for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
+            tx240_gain_ovr[i]  = dt_vf::kTx240SfxCues[i].gain;
+            tx240_min_d_ovr[i] = dt_vf::kTx240SfxCues[i].min_dist_m;
+            tx240_max_d_ovr[i] = dt_vf::kTx240SfxCues[i].max_dist_m;
+        }
+    }
+
+    /* Apply runtime gain & distance attenuation overrides parsed from tx240_audio.toml. */
+    void apply_tx240_toml_config(const dt_vf::VfPackAudioConfig& cfg) {
+        ensure_cue_defaults();
+        for (uint32_t oi = 0u; oi < cfg.sfx_count && oi < dt_vf::VfPackAudioConfig::kMaxSfxOverrides; ++oi) {
+            const auto& ov = cfg.sfx[oi];
+            for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
+                if (dt_vf::cstr_eq(ov.id, dt_vf::kTx240SfxCues[i].id)) {
+                    if (ov.has_gain) tx240_gain_ovr[i] = ov.gain;
+                    if (ov.has_min_dist) tx240_min_d_ovr[i] = ov.min_dist_m;
+                    if (ov.has_max_dist) tx240_max_d_ovr[i] = ov.max_dist_m;
+                    break;
+                }
+            }
         }
     }
 
@@ -410,6 +486,39 @@ struct VehicleSfxMixer {
         }
     }
 
+    /* Main thread: request async background loading of TX240 SFX WAVs (zero disk I/O). */
+    bool request_tx240_sfx_async() {
+        if (tx240_loaded) return false;
+        uint32_t expected = kSfxUnloaded;
+        if (!__atomic_compare_exchange_n(&tx240_async_state, &expected, kSfxLoading, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        if (on_tx240_sfx_queued_fn) on_tx240_sfx_queued_fn(on_tx240_sfx_queued_ctx);
+        return true;
+    }
+
+    /* Worker thread: load all 14 TX240 WAVs into staging clips and publish via release barrier. */
+    void worker_load_tx240_sfx_bank(LoadSfxFileFn worker_load, void* worker_ctx) {
+        if (!worker_load) {
+            __atomic_store_n(&tx240_async_state, kSfxFailed, __ATOMIC_RELEASE);
+            return;
+        }
+        for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
+            tx240_staging[i] = WavClip{};
+            size_t sz = 0u;
+            void* buf = worker_load(dt_vf::kTx240SfxCues[i].rel_path, &sz, worker_ctx);
+            if (buf) {
+                if (parse_pcm16_wav(static_cast<const uint8_t*>(buf), sz, tx240_staging[i])) {
+                    tx240_staging[i].raw_alloc = buf;
+                } else if (free_fn) {
+                    free_fn(buf, file_ctx);
+                }
+            }
+        }
+        __atomic_store_n(&tx240_async_state, kSfxReady, __ATOMIC_RELEASE);
+    }
+
     /* Main thread: adopt completed async staging clips with zero hitch (idempotent). */
     void poll_async_sfx_ready() {
         if (!skid_loaded && __atomic_load_n(&skid_async_state, __ATOMIC_ACQUIRE) == kSfxReady) {
@@ -434,6 +543,20 @@ struct VehicleSfxMixer {
             loops[LOOP_BUGGY_DIRT].clip   = buggy_clips[BUGGY_SKID_DIRT];
             loops[LOOP_BUGGY_FAN].clip    = buggy_clips[BUGGY_RADIATOR_FAN];
             buggy_loaded = true;
+        }
+        if (!tx240_loaded && __atomic_load_n(&tx240_async_state, __ATOMIC_ACQUIRE) == kSfxReady) {
+            for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
+                tx240_clips[i] = tx240_staging[i];
+                tx240_staging[i] = WavClip{};
+            }
+            loops[LOOP_TX240_CHAIN_IDLE].clip = tx240_clips[TX240_CHAIN_SPIN_IDLE];
+            loops[LOOP_TX240_CHAIN_DIG].clip  = tx240_clips[TX240_CHAIN_DIG_EARTH];
+            loops[LOOP_TX240_CONVEYOR].clip   = tx240_clips[TX240_CONVEYOR_BELT];
+            loops[LOOP_TX240_BOOM_UP].clip    = tx240_clips[TX240_HYD_BOOM_RAISE];
+            loops[LOOP_TX240_BOOM_DN].clip    = tx240_clips[TX240_HYD_BOOM_LOWER];
+            loops[LOOP_TX240_RELIEF].clip     = tx240_clips[TX240_HYD_RELIEF_STALL];
+            loops[LOOP_TX240_BACKUP].clip     = tx240_clips[TX240_BACKUP_ALARM];
+            tx240_loaded = true;
         }
     }
 
@@ -494,6 +617,37 @@ struct VehicleSfxMixer {
         __atomic_store_n(&buggy_async_state, kSfxReady, __ATOMIC_RELEASE);
     }
 
+    void ensure_tx240_loaded() {
+        if (tx240_loaded) return;
+        poll_async_sfx_ready();
+        if (tx240_loaded) return;
+        if (async_sfx_loading) {
+            request_tx240_sfx_async();
+            return;
+        }
+        if (!load_fn) return;
+        tx240_loaded = true;
+        for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
+            size_t sz = 0u;
+            void* buf = load_fn(dt_vf::kTx240SfxCues[i].rel_path, &sz, file_ctx);
+            if (buf) {
+                if (parse_pcm16_wav(static_cast<const uint8_t*>(buf), sz, tx240_clips[i])) {
+                    tx240_clips[i].raw_alloc = buf;
+                } else if (free_fn) {
+                    free_fn(buf, file_ctx);
+                }
+            }
+        }
+        loops[LOOP_TX240_CHAIN_IDLE].clip = tx240_clips[TX240_CHAIN_SPIN_IDLE];
+        loops[LOOP_TX240_CHAIN_DIG].clip  = tx240_clips[TX240_CHAIN_DIG_EARTH];
+        loops[LOOP_TX240_CONVEYOR].clip   = tx240_clips[TX240_CONVEYOR_BELT];
+        loops[LOOP_TX240_BOOM_UP].clip    = tx240_clips[TX240_HYD_BOOM_RAISE];
+        loops[LOOP_TX240_BOOM_DN].clip    = tx240_clips[TX240_HYD_BOOM_LOWER];
+        loops[LOOP_TX240_RELIEF].clip     = tx240_clips[TX240_HYD_RELIEF_STALL];
+        loops[LOOP_TX240_BACKUP].clip     = tx240_clips[TX240_BACKUP_ALARM];
+        __atomic_store_n(&tx240_async_state, kSfxReady, __ATOMIC_RELEASE);
+    }
+
     void release_clips() {
         for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
             if (skid_clips[i].raw_alloc && free_fn) free_fn(skid_clips[i].raw_alloc, file_ctx);
@@ -507,12 +661,20 @@ struct VehicleSfxMixer {
             buggy_clips[i] = WavClip{};
             buggy_staging[i] = WavClip{};
         }
+        for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
+            if (tx240_clips[i].raw_alloc && free_fn) free_fn(tx240_clips[i].raw_alloc, file_ctx);
+            if (tx240_staging[i].raw_alloc && free_fn) free_fn(tx240_staging[i].raw_alloc, file_ctx);
+            tx240_clips[i] = WavClip{};
+            tx240_staging[i] = WavClip{};
+        }
         for (uint32_t i = 0u; i < LOOP_COUNT; ++i) loops[i] = LoopVoice{};
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) oneshots[i] = OneShotVoice{};
         skid_loaded = false;
         buggy_loaded = false;
+        tx240_loaded = false;
         __atomic_store_n(&skid_async_state, kSfxUnloaded, __ATOMIC_RELAXED);
         __atomic_store_n(&buggy_async_state, kSfxUnloaded, __ATOMIC_RELAXED);
+        __atomic_store_n(&tx240_async_state, kSfxUnloaded, __ATOMIC_RELAXED);
     }
 
     void begin_frame_targets() {
@@ -569,6 +731,17 @@ struct VehicleSfxMixer {
         oneshots[pick_oneshot_slot()].start(buggy_clips[id], g, pitch, pan);
     }
 
+    void trigger_tx240_oneshot(Tx240SfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
+                               float pitch = 1.0f, float pan = 0.0f) {
+        if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kTx240SfxCount) return;
+        ensure_cue_defaults();
+        ensure_tx240_loaded();
+        const float atten = sfx_distance_atten(dist_m, tx240_min_d_ovr[id], tx240_max_d_ovr[id], in_cab);
+        const float g = tx240_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
+        if (g <= 0.005f) return;
+        oneshots[pick_oneshot_slot()].start(tx240_clips[id], g, pitch, pan);
+    }
+
     void set_master_volume(float master_vol, bool muted) {
         const float safe_vol = (master_vol == master_vol)
             ? dt_vf::clampf(master_vol, 0.0f, 2.25f)
@@ -619,6 +792,7 @@ struct VehicleSfxMixer {
             last_out_r = 0;
             return;
         }
+        for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].prepare_block();
         for (uint32_t i = 0u; i < frames; ++i) {
             // Smooth master gain transitions (~3.5 ms @ 48 kHz) to prevent clicks.
             current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
@@ -645,6 +819,7 @@ struct VehicleSfxMixer {
             current_master_gain = 0.0f;
             return;
         }
+        for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].prepare_block();
         for (uint32_t i = 0u; i < frames; ++i) {
             current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
             float mix_l = 0.0f;

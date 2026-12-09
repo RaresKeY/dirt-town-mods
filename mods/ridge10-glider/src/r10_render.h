@@ -642,11 +642,14 @@ struct GliderRenderer {
         void* cmd,
         const void* view_ptr,
         const r10::GliderState& g,
+        float engine_alpha,
         float ground_y,
         bool ground_valid,
         CpuMeshBundle& cpu,
         CpuMeshBundle::FreeFn free_fn) {
         if (!g.is_active() || !renderer_ptr || !cmd || !view_ptr || !cpu.parsed) return;
+        const r10::GliderRenderPose rp = g.eval_render_pose(engine_alpha);
+        if (!rp.active) return;
 
         // Read Dirt Town Renderer live render targets & View_0 lighting (verified across 27184849 & 27140130)
         const auto* rb = static_cast<const uint8_t*>(renderer_ptr);
@@ -688,17 +691,13 @@ struct GliderRenderer {
         const float night      = *reinterpret_cast<const float*>(v0 + 0x52Cu);
 
         const r10::Vec3d cam_pos{static_cast<double>(cam_w[0]), static_cast<double>(cam_w[1]), static_cast<double>(cam_w[2])};
-        const r10::Mat3 wing_rot = g.world_basis();
-        const r10::Vec3 wing_scale = g.wing_deploy_scale();
-        const r10::Vec3d wing_pos = g.pos;
+        const r10::Mat3 wing_rot = rp.basis;
+        const r10::Vec3 wing_scale = rp.wing_scale;
+        const r10::Vec3d wing_pos = rp.pos;
 
-        const r10::HarnessPose hp = r10::compute_harness_pose(g.weight_pitch, g.weight_roll, g.deploy_t);
-        const r10::Mat3 harness_rot = wing_rot.mul_mat(hp.harness_in_glider);
-        const r10::Vec3d harness_pos = wing_pos + wing_rot.mul({
-            hp.hang_pivot_glider.x * wing_scale.x,
-            hp.hang_pivot_glider.y * wing_scale.y,
-            hp.hang_pivot_glider.z * wing_scale.z,
-        });
+        r10::Vec3d harness_pos{};
+        r10::Mat3 harness_rot{};
+        r10::eval_interpolated_harness_world(g, engine_alpha, harness_pos, harness_rot);
 
         // Build base LightPS from live Dirt Town View_0
         LightPS lp{};
@@ -716,7 +715,7 @@ struct GliderRenderer {
         }
         lp.sun_color[3]  = r10::clampf(night, 0.0f, 1.0f);
         lp.amb_ground[3] = r10::clampf(ground_0[0], 0.0f, 0.02f); // Fog density
-        lp.warm_tint[3]  = g.deploy_t;
+        lp.warm_tint[3]  = rp.deploy_t;
 
         const Viewport vp = {0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
         const Rect sc = {0, 0, static_cast<int32_t>(rw), static_cast<int32_t>(rh)};
@@ -754,9 +753,9 @@ struct GliderRenderer {
                         const r10::Vec3 rel = wing_pos - cam_pos;
                         build_col_major_model(wing_rot, wing_scale, rel, pvs.model);
                         // Gentle upward wingtip bend proportional to G-load & airspeed + stall luffing flutter
-                        pvs.aero_flex[0] = r10::clampf((g.lift_g - 0.6f) * 0.14f, -0.05f, 0.24f) * g.deploy_t;
-                        pvs.aero_flex[1] = (0.005f + 0.032f * g.stall_factor) * g.deploy_t;
-                        pvs.aero_flex[2] = g.sail_billow_phase;
+                        pvs.aero_flex[0] = r10::clampf((rp.lift_g - 0.6f) * 0.14f, -0.05f, 0.24f) * rp.deploy_t;
+                        pvs.aero_flex[1] = (0.005f + 0.032f * rp.stall_factor) * rp.deploy_t;
+                        pvs.aero_flex[2] = rp.sail_billow_phase;
                         pvs.aero_flex[3] = 1.0f;
                     }
                     mul_col_major_mat4(view_proj, pvs.model, pvs.mvp);
@@ -793,8 +792,8 @@ struct GliderRenderer {
         }
 
         // 2) Soft delta-wing ground shadow quad (when within 38 m of terrain for clean landing height cues)
-        if (ground_valid && g.agl_m < 38.0f) {
-            const float sh_alpha = (1.0f - r10::smoothstep(1.5f, 36.0f, g.agl_m)) * 0.44f * g.deploy_t;
+        if (ground_valid && rp.agl_m < 38.0f) {
+            const float sh_alpha = (1.0f - r10::smoothstep(1.5f, 36.0f, rp.agl_m)) * 0.44f * rp.deploy_t;
             if (sh_alpha > 0.01f) {
                 ColorTarget ct{};
                 ct.texture = hdr_tex; ct.load = kLoadOpLoad; ct.store = kStoreOpStore;
@@ -811,9 +810,9 @@ struct GliderRenderer {
                     gpu.bind_index(pass, &ib_bind, kIndex32Bit);
 
                     // Project shadow slightly along sun direction onto terrain surface
-                    const float sh_scale = r10::lerpf(0.95f, 1.55f, r10::smoothstep(0.0f, 28.0f, g.agl_m));
-                    const r10::Mat3 flat_yaw = r10::basis_from_ypb(g.yaw, 0.0f, 0.0f);
-                    const r10::Vec3d sh_pos{g.pos.x, static_cast<double>(ground_y) + 0.08, g.pos.z};
+                    const float sh_scale = r10::lerpf(0.95f, 1.55f, r10::smoothstep(0.0f, 28.0f, rp.agl_m));
+                    const r10::Mat3 flat_yaw = r10::basis_from_ypb(rp.yaw, 0.0f, 0.0f);
+                    const r10::Vec3d sh_pos{rp.pos.x, static_cast<double>(ground_y) + 0.08, rp.pos.z};
                     const r10::Vec3 rel = sh_pos - cam_pos;
 
                     PartVS pvs{};

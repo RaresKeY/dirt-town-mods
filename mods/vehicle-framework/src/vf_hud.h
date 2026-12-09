@@ -34,8 +34,8 @@ struct VfHudStatusRow {
 };
 
 struct VfHudControlRow {
-    char action[22];
-    char keycap[18];
+    char action[24];
+    char keycap[24];
 };
 
 struct VfHudViewModel {
@@ -103,8 +103,9 @@ inline void build_vehicle_hud_model(
     VfHudViewModel& out
 ) {
     __builtin_memset(&out, 0, sizeof(out));
-    const bool is_skid  = cstr_eq(bp.id, "dt_skidsteer_compact");
-    const bool is_buggy = cstr_eq(bp.id, "dt_buggy_maverick");
+    const bool is_skid     = cstr_eq(bp.id, "dt_skidsteer_compact");
+    const bool is_buggy    = cstr_eq(bp.id, "dt_buggy_maverick");
+    const bool is_trencher = cstr_eq(bp.id, "dt_trencher_tx240");
 
     auto add_status = [&](const char* lbl, const char* val, const char* key, VfHudBadgeTone tone) {
         if (out.status_count >= 8u) return;
@@ -125,6 +126,8 @@ inline void build_vehicle_hud_model(
         cstr_copy(out.title, sizeof(out.title), "S70 SKID-STEER");
     } else if (is_buggy) {
         cstr_copy(out.title, sizeof(out.title), "BAJA BUGGY");
+    } else if (is_trencher) {
+        cstr_copy(out.title, sizeof(out.title), "STRATA TX240");
     } else {
         cstr_copy(out.title, sizeof(out.title), bp.display_name);
     }
@@ -140,6 +143,8 @@ inline void build_vehicle_hud_model(
         cstr_copy(out.alert_banner, sizeof(out.alert_banner), "ENGINE FLOODED - RECOVERY NEEDED");
     } else if (is_skid && v.op.hydraulics_interlocked != 0u) {
         cstr_copy(out.alert_banner, sizeof(out.alert_banner), "BICS LOCKED - PRESS [K] TO LOWER LAP BAR");
+    } else if (is_trencher && v.op.hydraulics_interlocked != 0u) {
+        cstr_copy(out.alert_banner, sizeof(out.alert_banner), "HYD LOCKED - PRESS [K] TO LOWER LOCK BAR");
     }
 
     static constexpr const char* kLightLbl[3] = {"off", "WORK", "BEACON"};
@@ -209,11 +214,11 @@ inline void build_vehicle_hud_model(
             if (v.op.layout == SkidControlLayout::DualStickIso) {
                 add_ctrl("Drive / Steer",  "LS");
                 add_ctrl("Boom / Bucket",  "RS");
-                add_ctrl("Look Camera",    "LB + RS");
+                add_ctrl("Look / Aux",     "LB+RS / RT LT");
             } else if (v.op.layout == SkidControlLayout::TrackLevers) {
                 add_ctrl("Left / R Track", "LS / RS");
-                add_ctrl("Look Camera",    "LB + RS");
-                add_ctrl("Boom / Bucket",  "Up Dn / L R");
+                add_ctrl("Boom / Bucket",  "LB + RS");
+                add_ctrl("Aux Hydraulics", "LB + D-U/D");
             } else {
                 add_ctrl("Drive / Steer",  "LS / RT LT");
                 add_ctrl("Look Camera",    "RS");
@@ -225,14 +230,111 @@ inline void build_vehicle_hud_model(
             add_ctrl("Cam / Recenter", "RS / LS Clk");
             add_ctrl("Lights / Tool",  "RB  /  X");
         } else {
-            add_ctrl("Drive / Steer",  "W S  /  A D");
-            add_ctrl("Boom Lift",      "Up Dn / R E");
-            add_ctrl("Bucket Curl",    "L R / LMB RMB");
-            add_ctrl("Range / Brake",  "1 2 3 / Space");
-            add_ctrl("Float / Level",  "N  /  J");
-            add_ctrl("Camera / Exit",  "C  /  F");
-            add_ctrl("Door / BICS",    "O  /  K");
-            add_ctrl("Tool / Wiper",   "Q  /  I");
+            if (v.op.layout == SkidControlLayout::TrackLevers) {
+                add_ctrl("Left / R Track", "W S / E D");
+                add_ctrl("Boom Lift",      "R / U");
+                add_ctrl("Bucket Tilt",    "T G / L R");
+            } else if (v.op.layout == SkidControlLayout::FarmSimMouse) {
+                add_ctrl("Drive / Steer",  "W S / A D");
+                add_ctrl("Boom / Bucket",  "LMB Drag / R E");
+                add_ctrl("Bucket Keys",    "T G / L R");
+            } else {
+                add_ctrl("Drive / Steer",  "W S / A D");
+                add_ctrl("Boom Lift",      "Up Dn / R E");
+                add_ctrl("Bucket Tilt",    "T G / L R / LMB RMB");
+            }
+            add_ctrl("Grade Nudge",       ", / .");
+            add_ctrl("Range / Brake",     "1 2 3 / Space");
+            add_ctrl("Float / Level",     "N / J");
+            add_ctrl("Door / BICS / Wpr", "O / K / I");
+            add_ctrl("Tool / Cam / Exit", "Q / C / F");
+        }
+    } else if (is_trencher) {
+        // STRATA TX240 v2 Streamlined Vanilla-Style 5-Row Status Card (RANGE, DEPTH, CHAIN, CONV, LOAD + CAB UP / LOCKED)
+        char range_val[28]{};
+        if (v.controls.reverse_gear != 0u) {
+            cstr_copy(range_val, sizeof(range_val), "REV");
+        } else {
+            static constexpr const char* kTxRange[3] = {"1  CREEP", "2  WORK", "3  TRAVEL"};
+            cstr_copy(range_val, sizeof(range_val), kTxRange[v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u]);
+        }
+        add_status("RANGE", range_val, use_gamepad_prompts ? "D-U/D" : "1 2 3",
+                   v.controls.reverse_gear ? VfHudBadgeTone::Warn : VfHudBadgeTone::Normal);
+
+        char depth_val[28]{};
+        if (v.trencher.live_trench_depth_m > 0.02f) {
+            hud_append_f2(depth_val, sizeof(depth_val), v.trencher.live_trench_depth_m);
+            hud_append(depth_val, sizeof(depth_val), " m");
+        } else {
+            cstr_copy(depth_val, sizeof(depth_val), "CLEAR");
+        }
+        if (v.trencher.depth_hold_enabled != 0u) hud_append(depth_val, sizeof(depth_val), " HOLD");
+        add_status("DEPTH", depth_val, use_gamepad_prompts ? "B" : "N",
+                   v.trencher.depth_hold_enabled ? VfHudBadgeTone::Good
+                   : (v.trencher.live_trench_depth_m > 0.05f ? VfHudBadgeTone::Active : VfHudBadgeTone::Muted));
+
+        const char* chn_val = "OFF";
+        VfHudBadgeTone chn_tone = VfHudBadgeTone::Muted;
+        if (v.op.hydraulics_interlocked != 0u) {
+            chn_val = "LOCKED";
+            chn_tone = VfHudBadgeTone::Warn;
+        } else if (v.trencher.chain_mode == static_cast<uint8_t>(TrencherChainMode::Cut)) {
+            chn_val = v.trencher.sawing_rock ? "ROCK SAW" : "CUT 100%";
+            chn_tone = v.trencher.sawing_rock ? VfHudBadgeTone::Warn : VfHudBadgeTone::Active;
+        } else if (v.trencher.chain_mode == static_cast<uint8_t>(TrencherChainMode::Reverse)) {
+            chn_val = "REV UNCLOG";
+            chn_tone = VfHudBadgeTone::Warn;
+        }
+        add_status("CHAIN", chn_val, use_gamepad_prompts ? "RB" : "Q", chn_tone);
+
+        const char* conv_val = (v.trencher.conveyor_dir > 0) ? "LEFT (+X)"
+                             : ((v.trencher.conveyor_dir < 0) ? "RIGHT (-X)" : "PAUSED");
+        add_status("CONV", conv_val, use_gamepad_prompts ? "D-L/R" : "G",
+                   (v.trencher.conveyor_dir != 0 && absf(v.trencher.conveyor_speed_mps) > 0.15f)
+                       ? VfHudBadgeTone::Good : VfHudBadgeTone::Muted);
+
+        char load_val[28]{};
+        const uint32_t load_pct = static_cast<uint32_t>(clampf(v.trencher.cut_load_norm, 0.0f, 1.0f) * 100.0f + 0.5f);
+        const bool cab_up = (v.trencher.cab_elev_target != 0u) || (v.trencher.cab_elev_m > 0.10f);
+        VfHudBadgeTone load_tone = (load_pct >= 80u) ? VfHudBadgeTone::Warn
+                                 : ((load_pct >= 25u) ? VfHudBadgeTone::Active : VfHudBadgeTone::Normal);
+        const char* load_key = use_gamepad_prompts ? "" : "T";
+        if (v.op.hydraulics_interlocked != 0u) {
+            cstr_copy(load_val, sizeof(load_val), "LOCKED");
+            load_tone = VfHudBadgeTone::Warn;
+            load_key = "K";
+        } else {
+            hud_append_u32(load_val, sizeof(load_val), load_pct);
+            hud_append(load_val, sizeof(load_val), "%");
+            if (cab_up) {
+                hud_append(load_val, sizeof(load_val), "  CAB UP");
+                if (load_tone == VfHudBadgeTone::Normal) load_tone = VfHudBadgeTone::Good;
+            } else if (v.trencher.spoil_transit_m3 > 0.005f) {
+                hud_append(load_val, sizeof(load_val), "  SPOIL");
+            }
+        }
+        add_status("LOAD", load_val, load_key, load_tone);
+
+        cstr_copy(out.controls_title, sizeof(out.controls_title),
+                  use_gamepad_prompts ? "CONTROLS  [PAD]" : "CONTROLS  [KB+M]");
+        if (use_gamepad_prompts) {
+            add_ctrl("Drive / Steer",  "LS / RT LT");
+            add_ctrl("Look Camera",    "RS");
+            add_ctrl("Boom / Shift",   "LB + RS");
+            add_ctrl("Chain Clutch",   "RB");
+            add_ctrl("Conveyor L/R",   "D-L / D-R");
+            add_ctrl("Speed Range",    "D-Up / D-Dn");
+            add_ctrl("Depth / Brake",  "B  /  A");
+            add_ctrl("Cam / Lights",   "RS Clk / X");
+        } else {
+            add_ctrl("Drive / Steer",  "W S / A D");
+            add_ctrl("Boom Depth",     "R E / Up Dn");
+            add_ctrl("Cab / Crumber",  "T / B");
+            add_ctrl("Chain / Conv",   "Q / G");
+            add_ctrl("Conv. Shift",    "Left / Right");
+            add_ctrl("Range / Hold",   "1 2 3 / N");
+            add_ctrl("Brake / Lock",   "Space / K");
+            add_ctrl("Cam / Door",     "C / O / F");
         }
     } else {
         // Baja Buggy & generic framework vehicles
@@ -342,25 +444,68 @@ inline void draw_dozer_style_hud(
         return static_cast<float>(n) * fs * 0.56f;
     };
 
-    auto draw_keycap = [&](float rx_right, float row_y, float row_h, const char* key) {
-        if (!key || !key[0]) return;
-        const float kw = text_w(key) + 12.0f;
-        const float kh = fs + 3.0f;
-        const float kx0 = rx_right - kw;
-        const float ky0 = row_y + (row_h - kh) * 0.5f;
-        ops.rect_filled(ops.dl, kx0, ky0, rx_right, ky0 + kh, kKeyBg, 3.0f);
-        ops.rect(ops.dl, kx0, ky0, rx_right, ky0 + kh, kKeyBorder, 3.0f, 1.15f);
-        ops.text(ops.dl, kx0 + 6.0f, ky0 + 1.5f, kKeyText, key);
-    };
-
     const float res_cap = clampf(sh / 720.0f, 0.85f, 2.50f) * 1.35f;
     const float ui_s = clampf(fs / 18.0f, 0.70f, minf(2.50f, res_cap));
     const float pad = 12.0f * ui_s;
     const float row_h = fs + 7.5f * ui_s;
     const float hdr_h = fs + 12.0f * ui_s;
     const float margin = 20.0f * ui_s;
+    const float shadow_off = 3.0f * ui_s;
+    const float card_rnd = 5.0f * ui_s;
+    const float hdr_notch = 4.0f * ui_s;
+    const float border_t = maxf(1.0f, 1.5f * ui_s);
+    const float div_t = maxf(1.0f, 1.0f * ui_s);
+    const float key_pad_x = 6.0f * ui_s;
+    const float key_h = fs + 3.0f * ui_s;
+    const float key_rnd = 3.0f * ui_s;
+    const float key_border_t = maxf(1.0f, 1.15f * ui_s);
+    const float pill_pad_x = 6.0f * ui_s;
+    const float pill_h = fs + 3.0f * ui_s;
+    const float pill_rnd = 3.0f * ui_s;
+    const float pill_inset = 2.0f * ui_s;
+    const float body_pad_y = 6.0f * ui_s;
+
+    // Strictly respect Dirt Town's bottom-center hotbar exclusion rect on both sides!
     const float hotbar_w = minf(sw * 0.46f, 520.0f * ui_s);
-    const float max_card_w = maxf(240.0f * ui_s, (sw - hotbar_w) * 0.5f - margin - 12.0f * ui_s);
+    const float hotbar_x0 = (sw - hotbar_w) * 0.5f;
+    const float max_card_w = maxf(120.0f, hotbar_x0 - margin - 12.0f * ui_s);
+
+    char fit_buf[64]{};
+    auto fit_text = [&](const char* src, float max_w) -> const char* {
+        if (!src || !src[0]) {
+            fit_buf[0] = '\0';
+            return fit_buf;
+        }
+        cstr_copy(fit_buf, sizeof(fit_buf), src);
+        if (max_w <= 0.0f || text_w(fit_buf) <= max_w) return fit_buf;
+        size_t len = 0u;
+        while (fit_buf[len]) ++len;
+        while (len > 1u) {
+            --len;
+            if (len >= 2u) {
+                fit_buf[len - 1u] = '.';
+                fit_buf[len] = '.';
+                fit_buf[len + 1u] = '\0';
+            } else {
+                fit_buf[len] = '\0';
+            }
+            if (text_w(fit_buf) <= max_w) break;
+        }
+        return fit_buf;
+    };
+
+    auto draw_keycap = [&](float rx_right, float row_y, float cur_row_h, const char* key, float max_kw) -> float {
+        if (!key || !key[0]) return 0.0f;
+        const char* fitted = (max_kw > key_pad_x * 2.0f) ? fit_text(key, max_kw - key_pad_x * 2.0f) : key;
+        const float kw = text_w(fitted) + key_pad_x * 2.0f;
+        const float kh = minf(key_h, maxf(fs + 1.0f * ui_s, cur_row_h - 2.0f * ui_s));
+        const float kx0 = rx_right - kw;
+        const float ky0 = row_y + (cur_row_h - kh) * 0.5f;
+        ops.rect_filled(ops.dl, kx0, ky0, rx_right, ky0 + kh, kKeyBg, key_rnd);
+        ops.rect(ops.dl, kx0, ky0, rx_right, ky0 + kh, kKeyBorder, key_rnd, key_border_t);
+        ops.text(ops.dl, kx0 + key_pad_x, ky0 + (kh - fs) * 0.5f, kKeyText, fitted);
+        return kw;
+    };
 
     // ------------------------------------------------------------------------
     // 1. BOTTOM-LEFT MACHINE STATUS CARD (Vanilla Dozer Layout)
@@ -373,63 +518,101 @@ inline void draw_dozer_style_hud(
         float max_key_w = 0.0f;
         for (uint32_t i = 0u; i < vm.status_count; ++i) {
             max_lbl_w = maxf(max_lbl_w, text_w(vm.status[i].label));
-            max_val_w = maxf(max_val_w, text_w(vm.status[i].value) + 14.0f * ui_s);
-            if (vm.status[i].keycap[0]) max_key_w = maxf(max_key_w, text_w(vm.status[i].keycap) + 14.0f * ui_s);
+            max_val_w = maxf(max_val_w, text_w(vm.status[i].value) + (pill_pad_x * 2.0f + 2.0f * ui_s));
+            if (vm.status[i].keycap[0]) {
+                max_key_w = maxf(max_key_w, text_w(vm.status[i].keycap) + (key_pad_x * 2.0f + 2.0f * ui_s));
+            }
         }
         const float hdr_need = text_w(vm.title) + 22.0f * ui_s + text_w(vm.header_stat);
         const float body_need = max_lbl_w + 16.0f * ui_s + max_val_w + 14.0f * ui_s + max_key_w;
         const float alert_need = has_alert ? (text_w(vm.alert_banner) + 12.0f * ui_s) : 0.0f;
         const float raw_cw = maxf(296.0f * ui_s, maxf(hdr_need, maxf(body_need, alert_need)) + pad * 2.0f);
         const float cw = minf(max_card_w, raw_cw);
-        const float ch = hdr_h + alert_h + static_cast<float>(vm.status_count) * row_h + 12.0f * ui_s;
+
+        const float avail_h = maxf(hdr_h + alert_h + 24.0f * ui_s, sh - 2.0f * margin);
+        float bl_row_h = row_h;
+        if (vm.status_count > 0u) {
+            const float need_h = hdr_h + alert_h + static_cast<float>(vm.status_count) * bl_row_h + body_pad_y * 2.0f;
+            if (need_h > avail_h) {
+                bl_row_h = maxf(fs + 2.0f * ui_s,
+                    (avail_h - hdr_h - alert_h - body_pad_y * 2.0f) / static_cast<float>(vm.status_count));
+            }
+        }
+        const float ch = hdr_h + alert_h + static_cast<float>(vm.status_count) * bl_row_h + body_pad_y * 2.0f;
         const float x0 = margin;
-        const float y0 = sh - ch - margin;
+        const float y0 = maxf(margin, sh - ch - margin);
         const float x1 = x0 + cw;
         const float y1 = y0 + ch;
 
         // Drop shadow + paper body + charcoal header
-        ops.rect_filled(ops.dl, x0 + 3.0f, y0 + 3.0f, x1 + 3.0f, y1 + 3.0f, kShadowCol, 5.0f);
-        ops.rect_filled(ops.dl, x0, y0, x1, y1, kPaperBg, 5.0f);
-        ops.rect_filled(ops.dl, x0, y0, x1, y0 + hdr_h, kHeaderBg, 5.0f);
-        ops.rect_filled(ops.dl, x0, y0 + hdr_h - 4.0f, x1, y0 + hdr_h, kHeaderBg, 0.0f);
-        ops.rect(ops.dl, x0, y0, x1, y1, kInkBorder, 5.0f, 1.5f);
+        ops.rect_filled(ops.dl, x0 + shadow_off, y0 + shadow_off, x1 + shadow_off, y1 + shadow_off, kShadowCol, card_rnd);
+        ops.rect_filled(ops.dl, x0, y0, x1, y1, kPaperBg, card_rnd);
+        ops.rect_filled(ops.dl, x0, y0, x1, y0 + hdr_h, kHeaderBg, card_rnd);
+        ops.rect_filled(ops.dl, x0, y0 + hdr_h - hdr_notch, x1, y0 + hdr_h, kHeaderBg, 0.0f);
+        ops.rect(ops.dl, x0, y0, x1, y1, kInkBorder, card_rnd, border_t);
 
-        // Header text: machine title on left, live speed/RPM on right
-        ops.text(ops.dl, x0 + pad, y0 + 6.0f, kHeaderText, vm.title);
-        const float stat_w = text_w(vm.header_stat);
-        ops.text(ops.dl, x1 - pad - stat_w, y0 + 6.0f, kHeaderSub, vm.header_stat);
+        // Header text: machine title on left, live speed/RPM on right (collision-guarded when tight)
+        const float hdr_ty = y0 + (hdr_h - fs) * 0.5f;
+        const float hdr_inner_w = maxf(24.0f * ui_s, cw - pad * 2.0f);
+        const float hdr_gap = 10.0f * ui_s;
+        const char* stat_str = fit_text(vm.header_stat, hdr_inner_w * 0.58f);
+        const float stat_w = text_w(stat_str);
+        const float stat_x = maxf(x0 + pad, x1 - pad - stat_w);
+        ops.text(ops.dl, stat_x, hdr_ty, kHeaderSub, stat_str);
+        const float title_max_w = stat_x - (x0 + pad) - hdr_gap;
+        if (title_max_w > fs * 1.5f) {
+            const char* title_str = fit_text(vm.title, title_max_w);
+            ops.text(ops.dl, x0 + pad, hdr_ty, kHeaderText, title_str);
+        }
 
         float cy = y0 + hdr_h;
         if (has_alert) {
-            ops.rect_filled(ops.dl, x0 + 1.0f, cy, x1 - 1.0f, cy + alert_h, kWarnBg, 0.0f);
-            ops.text(ops.dl, x0 + pad, cy + 5.0f, kPillText, vm.alert_banner);
+            const float alert_inset = maxf(1.0f, 1.0f * ui_s);
+            ops.rect_filled(ops.dl, x0 + alert_inset, cy, x1 - alert_inset, cy + alert_h, kWarnBg, 0.0f);
+            const char* alert_str = fit_text(vm.alert_banner, hdr_inner_w);
+            ops.text(ops.dl, x0 + pad, cy + (alert_h - fs) * 0.5f, kPillText, alert_str);
             cy += alert_h;
         }
-        cy += 6.0f;
+        cy += body_pad_y;
 
-        const float val_x = x0 + pad + max_lbl_w + 16.0f;
+        const float lbl_gap = 14.0f * ui_s;
+        const float val_gap = 8.0f * ui_s;
+        const float max_val_x = maxf(x0 + pad + 44.0f * ui_s, x1 - pad - max_key_w - 64.0f * ui_s);
+        const float val_x = minf(x0 + pad + max_lbl_w + lbl_gap, max_val_x);
+        const float lbl_max_w = maxf(24.0f * ui_s, val_x - (x0 + pad) - 6.0f * ui_s);
         for (uint32_t i = 0u; i < vm.status_count; ++i) {
             const auto& r = vm.status[i];
             if (i > 0u && ops.line) {
-                ops.line(ops.dl, x0 + pad, cy, x1 - pad, cy, kDivider, 1.0f);
+                ops.line(ops.dl, x0 + pad, cy, x1 - pad, cy, kDivider, div_t);
             }
-            const float ty = cy + (row_h - fs) * 0.5f;
-            ops.text(ops.dl, x0 + pad, ty, kInkLabel, r.label);
+            const float ty = cy + (bl_row_h - fs) * 0.5f;
+            const float kw = draw_keycap(x1 - pad, cy, bl_row_h, r.keycap, maxf(48.0f * ui_s, hdr_inner_w * 0.34f));
+            const float val_right_lim = x1 - pad - (kw > 0.0f ? (kw + val_gap) : 0.0f);
+
+            const char* lbl_str = fit_text(r.label, lbl_max_w);
+            ops.text(ops.dl, x0 + pad, ty, kInkLabel, lbl_str);
 
             if (r.tone == VfHudBadgeTone::Active || r.tone == VfHudBadgeTone::Good || r.tone == VfHudBadgeTone::Warn) {
                 const uint32_t pbg = (r.tone == VfHudBadgeTone::Active) ? kActiveBg
                                    : ((r.tone == VfHudBadgeTone::Good) ? kGoodBg : kWarnBg);
-                const float pw = text_w(r.value) + 12.0f;
-                const float ph = fs + 3.0f;
-                const float py = cy + (row_h - ph) * 0.5f;
-                ops.rect_filled(ops.dl, val_x - 2.0f, py, val_x - 2.0f + pw, py + ph, pbg, 3.0f);
-                ops.text(ops.dl, val_x + 4.0f, py + 1.5f, kPillText, r.value);
+                const float max_pill_txt_w = maxf(16.0f * ui_s, (val_right_lim - (val_x - pill_inset)) - pill_pad_x * 2.0f);
+                const char* val_str = fit_text(r.value, max_pill_txt_w);
+                const float pw = text_w(val_str) + pill_pad_x * 2.0f;
+                const float ph = minf(pill_h, maxf(fs + 1.0f * ui_s, bl_row_h - 2.0f * ui_s));
+                const float py = cy + (bl_row_h - ph) * 0.5f;
+                const float px0 = val_x - pill_inset;
+                const float px1 = minf(val_right_lim, px0 + pw);
+                if (px1 > px0 + 4.0f * ui_s) {
+                    ops.rect_filled(ops.dl, px0, py, px1, py + ph, pbg, pill_rnd);
+                    ops.text(ops.dl, px0 + pill_pad_x, py + (ph - fs) * 0.5f, kPillText, val_str);
+                }
             } else {
                 const uint32_t vcol = (r.tone == VfHudBadgeTone::Muted) ? kInkMuted : kInkValue;
-                ops.text(ops.dl, val_x, ty, vcol, r.value);
+                const float max_val_txt_w = maxf(16.0f * ui_s, val_right_lim - val_x);
+                const char* val_str = fit_text(r.value, max_val_txt_w);
+                ops.text(ops.dl, val_x, ty, vcol, val_str);
             }
-            draw_keycap(x1 - pad, cy, row_h, r.keycap);
-            cy += row_h;
+            cy += bl_row_h;
         }
     }
 
@@ -441,39 +624,60 @@ inline void draw_dozer_style_hud(
         float max_key_w = 0.0f;
         for (uint32_t i = 0u; i < vm.control_count; ++i) {
             max_act_w = maxf(max_act_w, text_w(vm.controls[i].action));
-            max_key_w = maxf(max_key_w, text_w(vm.controls[i].keycap) + 14.0f);
+            max_key_w = maxf(max_key_w, text_w(vm.controls[i].keycap) + (key_pad_x * 2.0f + 2.0f * ui_s));
         }
         const char* hide_hint = "[H]";
-        const float hdr_need = text_w(vm.controls_title) + 16.0f + text_w(hide_hint);
-        const float body_need = max_act_w + 18.0f + max_key_w;
-        const float cw = maxf(268.0f, maxf(hdr_need, body_need) + pad * 2.0f);
-        const float ch = hdr_h + static_cast<float>(vm.control_count) * row_h + 12.0f;
-        // Leave clear vertical clearance above vanilla bottom-right Balance chip (~76-92 px)
-        const float bottom_clearance = maxf(84.0f, fs * 4.6f);
+        const float hdr_need = text_w(vm.controls_title) + 16.0f * ui_s + text_w(hide_hint);
+        const float body_need = max_act_w + 18.0f * ui_s + max_key_w;
+        const float raw_cw = maxf(268.0f * ui_s, maxf(hdr_need, body_need) + pad * 2.0f);
+        const float cw = minf(max_card_w, raw_cw);
+
+        // Leave clear vertical clearance above vanilla bottom-right Balance chip (~76-92 px scaled)
+        const float bottom_clearance = maxf(84.0f * ui_s, fs * 4.6f);
+        const float avail_h = maxf(hdr_h + 24.0f * ui_s, (sh - bottom_clearance) - margin);
+        float br_row_h = row_h;
+        const float need_h = hdr_h + static_cast<float>(vm.control_count) * br_row_h + body_pad_y * 2.0f;
+        if (need_h > avail_h) {
+            br_row_h = maxf(fs + 2.0f * ui_s,
+                (avail_h - hdr_h - body_pad_y * 2.0f) / static_cast<float>(vm.control_count));
+        }
+        const float ch = hdr_h + static_cast<float>(vm.control_count) * br_row_h + body_pad_y * 2.0f;
         const float x1 = sw - margin;
         const float x0 = x1 - cw;
-        const float y1 = sh - bottom_clearance;
-        const float y0 = y1 - ch;
+        const float y1_target = sh - bottom_clearance;
+        const float y0 = maxf(margin, y1_target - ch);
+        const float y1 = y0 + ch;
 
-        ops.rect_filled(ops.dl, x0 + 3.0f, y0 + 3.0f, x1 + 3.0f, y1 + 3.0f, kShadowCol, 5.0f);
-        ops.rect_filled(ops.dl, x0, y0, x1, y1, kPaperBg, 5.0f);
-        ops.rect_filled(ops.dl, x0, y0, x1, y0 + hdr_h, kHeaderBg, 5.0f);
-        ops.rect_filled(ops.dl, x0, y0 + hdr_h - 4.0f, x1, y0 + hdr_h, kHeaderBg, 0.0f);
-        ops.rect(ops.dl, x0, y0, x1, y1, kInkBorder, 5.0f, 1.5f);
+        ops.rect_filled(ops.dl, x0 + shadow_off, y0 + shadow_off, x1 + shadow_off, y1 + shadow_off, kShadowCol, card_rnd);
+        ops.rect_filled(ops.dl, x0, y0, x1, y1, kPaperBg, card_rnd);
+        ops.rect_filled(ops.dl, x0, y0, x1, y0 + hdr_h, kHeaderBg, card_rnd);
+        ops.rect_filled(ops.dl, x0, y0 + hdr_h - hdr_notch, x1, y0 + hdr_h, kHeaderBg, 0.0f);
+        ops.rect(ops.dl, x0, y0, x1, y1, kInkBorder, card_rnd, border_t);
 
-        ops.text(ops.dl, x0 + pad, y0 + 6.0f, kHeaderText, vm.controls_title);
-        ops.text(ops.dl, x1 - pad - text_w(hide_hint), y0 + 6.0f, kHeaderSub, hide_hint);
+        const float hdr_ty = y0 + (hdr_h - fs) * 0.5f;
+        const float hdr_inner_w = maxf(24.0f * ui_s, cw - pad * 2.0f);
+        const float hint_w = text_w(hide_hint);
+        const float hint_x = maxf(x0 + pad, x1 - pad - hint_w);
+        ops.text(ops.dl, hint_x, hdr_ty, kHeaderSub, hide_hint);
+        const float ctitle_max_w = hint_x - (x0 + pad) - 10.0f * ui_s;
+        if (ctitle_max_w > fs * 1.5f) {
+            const char* ctitle_str = fit_text(vm.controls_title, ctitle_max_w);
+            ops.text(ops.dl, x0 + pad, hdr_ty, kHeaderText, ctitle_str);
+        }
 
-        float cy = y0 + hdr_h + 6.0f;
+        float cy = y0 + hdr_h + body_pad_y;
+        const float key_max_w = maxf(64.0f * ui_s, hdr_inner_w * 0.56f);
         for (uint32_t i = 0u; i < vm.control_count; ++i) {
             const auto& c = vm.controls[i];
             if (i > 0u && ops.line) {
-                ops.line(ops.dl, x0 + pad, cy, x1 - pad, cy, kDivider, 1.0f);
+                ops.line(ops.dl, x0 + pad, cy, x1 - pad, cy, kDivider, div_t);
             }
-            const float ty = cy + (row_h - fs) * 0.5f;
-            ops.text(ops.dl, x0 + pad, ty, kInkValue, c.action);
-            draw_keycap(x1 - pad, cy, row_h, c.keycap);
-            cy += row_h;
+            const float ty = cy + (br_row_h - fs) * 0.5f;
+            const float kw = draw_keycap(x1 - pad, cy, br_row_h, c.keycap, key_max_w);
+            const float act_max_w = maxf(24.0f * ui_s, (x1 - pad - kw - 10.0f * ui_s) - (x0 + pad));
+            const char* act_str = fit_text(c.action, act_max_w);
+            ops.text(ops.dl, x0 + pad, ty, kInkValue, act_str);
+            cy += br_row_h;
         }
     }
 }

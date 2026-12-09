@@ -89,6 +89,15 @@ inline float asinf_fast(float x) {
     return atan2f_fast(x, sqrtf_fast(maxf(0.0f, 1.0f - x * x)));
 }
 
+inline float acosf_fast(float x) {
+    x = clampf(x, -1.0f, 1.0f);
+    return atan2f_fast(sqrtf_fast(maxf(0.0f, 1.0f - x * x)), x);
+}
+
+inline float lerp_angle(float a, float b, float t) {
+    return wrap_pi(a + wrap_pi(b - a) * t);
+}
+
 inline float expf_fast(float x) {
     x = clampf(x, -20.0f, 20.0f);
     // 2^(x / ln2) via range reduction
@@ -144,6 +153,47 @@ inline Vec3 normalize_or(const Vec3& v, const Vec3& fallback) {
 }
 inline Vec3 lerpv(const Vec3& a, const Vec3& b, float t) {
     return {lerpf(a.x, b.x, t), lerpf(a.y, b.y, t), lerpf(a.z, b.z, t)};
+}
+inline Vec3d lerp_vec3d(const Vec3d& a, const Vec3d& b, float t) {
+    const double td = static_cast<double>(clampf(t, 0.0f, 1.0f));
+    return {a.x + (b.x - a.x) * td, a.y + (b.y - a.y) * td, a.z + (b.z - a.z) * td};
+}
+
+inline Quat quat_normalize(Quat q) {
+    const float n = sqrtf_fast(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (n <= 1e-6f) return {0.0f, 0.0f, 0.0f, 1.0f};
+    const float inv = 1.0f / n;
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+inline Quat quat_slerp(Quat a, Quat b, float t) {
+    t = clampf(t, 0.0f, 1.0f);
+    a = quat_normalize(a);
+    b = quat_normalize(b);
+    float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (d < 0.0f) {
+        d = -d;
+        b = {-b.x, -b.y, -b.z, -b.w};
+    }
+    if (d > 0.9995f) {
+        return quat_normalize({
+            lerpf(a.x, b.x, t),
+            lerpf(a.y, b.y, t),
+            lerpf(a.z, b.z, t),
+            lerpf(a.w, b.w, t),
+        });
+    }
+    const float theta = acosf_fast(clampf(d, -1.0f, 1.0f));
+    const float sin_t = sinf_fast(theta);
+    if (absf(sin_t) < 1e-6f) return a;
+    const float w0 = sinf_fast((1.0f - t) * theta) / sin_t;
+    const float w1 = sinf_fast(t * theta) / sin_t;
+    return quat_normalize({
+        a.x * w0 + b.x * w1,
+        a.y * w0 + b.y * w1,
+        a.z * w0 + b.z * w1,
+        a.w * w0 + b.w * w1,
+    });
 }
 
 // Column-basis 3x3 rotation matrix:
@@ -205,6 +255,49 @@ inline Mat3 rot_z(float a) {
     const float c = cosf_fast(a);
     const float s = sinf_fast(a);
     return {{c, s, 0.0f}, {-s, c, 0.0f}, {0.0f, 0.0f, 1.0f}};
+}
+
+// Convert orthonormal right-handed column-basis Mat3 to unit quaternion (Shepperd's method).
+inline Quat quat_from_mat3(const Mat3& m) {
+    const float m00 = m.c0.x, m01 = m.c1.x, m02 = m.c2.x;
+    const float m10 = m.c0.y, m11 = m.c1.y, m12 = m.c2.y;
+    const float m20 = m.c0.z, m21 = m.c1.z, m22 = m.c2.z;
+    const float tr = m00 + m11 + m22;
+    Quat q{};
+    if (tr > 0.0f) {
+        const float s = sqrtf_fast(tr + 1.0f) * 2.0f;
+        const float inv = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        q = {(m21 - m12) * inv, (m02 - m20) * inv, (m10 - m01) * inv, 0.25f * s};
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = sqrtf_fast(maxf(0.0f, 1.0f + m00 - m11 - m22)) * 2.0f;
+        const float inv = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        q = {0.25f * s, (m01 + m10) * inv, (m02 + m20) * inv, (m21 - m12) * inv};
+    } else if (m11 > m22) {
+        const float s = sqrtf_fast(maxf(0.0f, 1.0f + m11 - m00 - m22)) * 2.0f;
+        const float inv = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        q = {(m01 + m10) * inv, 0.25f * s, (m12 + m21) * inv, (m02 - m20) * inv};
+    } else {
+        const float s = sqrtf_fast(maxf(0.0f, 1.0f + m22 - m00 - m11)) * 2.0f;
+        const float inv = (s > 1e-6f) ? (1.0f / s) : 0.0f;
+        q = {(m02 + m20) * inv, (m12 + m21) * inv, 0.25f * s, (m10 - m01) * inv};
+    }
+    return quat_normalize(q);
+}
+
+inline Mat3 mat3_from_quat(Quat q) {
+    q = quat_normalize(q);
+    const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    return {
+        {1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),        2.0f * (xz - wy)},
+        {2.0f * (xy - wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx)},
+        {2.0f * (xz + wy),        2.0f * (yz - wx),        1.0f - 2.0f * (xx + yy)},
+    };
+}
+
+inline Mat3 mat3_slerp(const Mat3& a, const Mat3& b, float t) {
+    return mat3_from_quat(quat_slerp(quat_from_mat3(a), quat_from_mat3(b), t));
 }
 
 inline float damp_factor(float rate_hz, float dt) {

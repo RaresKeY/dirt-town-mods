@@ -36,6 +36,7 @@ struct GamepadRawState {
 struct VehicleKbMouseRaw {
     bool w = false, s = false, a = false, d = false;
     bool up = false, down = false, left = false, right = false;
+    bool kp8 = false, kp2 = false;
     bool r = false, e = false, t = false, g = false;
     bool z = false, x = false, u = false;
     bool comma = false, period = false;
@@ -81,7 +82,8 @@ inline MappedVehicleInputs map_vehicle_controls(
     bool is_skidsteer,
     SkidControlLayout layout,
     const VehicleKbMouseRaw& kb,
-    const GamepadRawState& pad
+    const GamepadRawState& pad,
+    bool is_trencher = false
 ) {
     MappedVehicleInputs out{};
     float drive_cmd = (kb.w ? 1.0f : 0.0f) - (kb.s ? 1.0f : 0.0f);
@@ -145,12 +147,15 @@ inline MappedVehicleInputs map_vehicle_controls(
                     rs_controls_camera = false;
                     boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
                     bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
+                    if (pad.dpad_up) aux_cmd = 1.0f;
+                    else if (pad.dpad_down) aux_cmd = -1.0f;
                 }
             }
             break;
 
         case SkidControlLayout::TrackLevers: {
-            // Independent Left Track (W/S or LS) & Right Track (Up/Down or E/D or RS)
+            // Independent Left Track (W/S or LS) & Right Track (Up/Down or E/D or RS).
+            // On gamepad, hold LB + RS to operate Boom (-RS y) & Bucket (+RS x) cleanly (matching PadHoldLb).
             const float left_t  = (kb.w ? 1.0f : 0.0f) - (kb.s ? 1.0f : 0.0f);
             const float right_t = ((kb.e || kb.up) ? 1.0f : 0.0f) - ((kb.d || kb.down) ? 1.0f : 0.0f);
             drive_cmd = clampf((left_t + right_t) * 0.5f, -1.0f, 1.0f);
@@ -158,11 +163,16 @@ inline MappedVehicleInputs map_vehicle_controls(
             boom_cmd  = (kb.r ? 1.0f : 0.0f) - (kb.u ? 1.0f : 0.0f);
             bkt_cmd   = ((kb.t || kb.right) ? 1.0f : 0.0f) - ((kb.g || kb.left) ? 1.0f : 0.0f);
             if (pad.connected) {
+                rs_controls_camera = false;
                 if (pad.lb) {
-                    // Hold LB in TrackLevers lets RS look around camera!
-                    rs_controls_camera = true;
+                    // Hold LB + RS operates Boom (-RS y = Raise) & Bucket (+RS x = Dump); LS creeps smoothly.
+                    drive_cmd = clampf(drive_cmd - ly, -1.0f, 1.0f);
+                    steer_cmd = clampf(steer_cmd - lx, -1.0f, 1.0f);
+                    boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
+                    bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
+                    if (pad.dpad_up) aux_cmd = 1.0f;
+                    else if (pad.dpad_down) aux_cmd = -1.0f;
                 } else {
-                    rs_controls_camera = false;
                     const float pl = -ly;
                     const float pr = -ry;
                     drive_cmd = clampf(drive_cmd + (pl + pr) * 0.5f, -1.0f, 1.0f);
@@ -177,14 +187,17 @@ inline MappedVehicleInputs map_vehicle_controls(
                 drive_cmd = clampf(drive_cmd - ly, -1.0f, 1.0f);
                 steer_cmd = clampf(steer_cmd - lx, -1.0f, 1.0f);
                 if (pad.lb) {
-                    // Hold LB in DualStickIso switches RS to camera look!
+                    // Hold LB in DualStickIso switches RS to camera look and D-Pad Up/Down to aux hydraulics.
                     rs_controls_camera = true;
+                    if (pad.dpad_up) aux_cmd = 1.0f;
+                    else if (pad.dpad_down) aux_cmd = -1.0f;
                 } else {
                     rs_controls_camera = false;
                     boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
                     bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
                 }
-                aux_cmd = clampf(aux_cmd + (pad.rb ? 1.0f : 0.0f), -1.0f, 1.0f);
+                // Analog triggers RT / LT drive bi-directional aux flow (keeps RB strictly for lights!)
+                aux_cmd = clampf(aux_cmd + (pad.rt - pad.lt), -1.0f, 1.0f);
             }
             break;
         }
@@ -194,6 +207,93 @@ inline MappedVehicleInputs map_vehicle_controls(
 
         // Vanilla Dozer brake: Space on KB, D-Pad Left on Gamepad (B toggles Boom Float!)
         out.handbrake = (kb.space || (pad.connected && pad.dpad_left)) ? 1.0f : 0.0f;
+    } else if (is_trencher) {
+        // STRATA TX240 Tracked Rock Trencher controls (v2 one-handed KB+M + Gamepad):
+        //   W/S Drive, A/D Differential Steer, R/E or Up/Down or Numpad 8/2 Boom Pitch,
+        //   Left/Right Conveyor Lateral Shift (G = conveyor discharge dir, T = +0.72 m cab lift, B = crumber fold),
+        //   Space / Gamepad A = Brake, RS = Camera Orbit, LB + RS = Boom & Conveyor Shift.
+        const float kb_boom  = ((kb.up || kb.kp8 || kb.r) ? 1.0f : 0.0f)
+                             - ((kb.down || kb.kp2 || kb.e) ? 1.0f : 0.0f);
+        const float kb_shift = (kb.right ? 1.0f : 0.0f) - (kb.left ? 1.0f : 0.0f);
+        boom_cmd = kb_boom;
+        bkt_cmd  = kb_shift;
+
+        switch (layout) {
+        case SkidControlLayout::ClassicKb:
+        case SkidControlLayout::PadHoldLb:
+            if (pad.connected) {
+                const float trig_drive = pad.rt - pad.lt;
+                const float stick_drive = -ly;
+                const float pad_drive = (absf(stick_drive) >= absf(trig_drive)) ? stick_drive : trig_drive;
+                drive_cmd = clampf(drive_cmd + pad_drive, -1.0f, 1.0f);
+                steer_cmd = clampf(steer_cmd - lx, -1.0f, 1.0f);
+                if (pad.lb) {
+                    rs_controls_camera = false;
+                    boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
+                    bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
+                }
+            }
+            break;
+
+        case SkidControlLayout::FarmSimMouse:
+            if (kb.lmb && !kb.ui_wants_mouse) {
+                boom_cmd = clampf(boom_cmd - kb.mouse_dy * 0.045f, -1.0f, 1.0f);
+                bkt_cmd  = clampf(bkt_cmd  + kb.mouse_dx * 0.045f, -1.0f, 1.0f);
+            }
+            if (pad.connected) {
+                const float trig_drive = pad.rt - pad.lt;
+                const float pad_drive = (absf(-ly) >= absf(trig_drive)) ? -ly : trig_drive;
+                drive_cmd = clampf(drive_cmd + pad_drive, -1.0f, 1.0f);
+                steer_cmd = clampf(steer_cmd - lx, -1.0f, 1.0f);
+                if (pad.lb) {
+                    rs_controls_camera = false;
+                    boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
+                    bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
+                }
+            }
+            break;
+
+        case SkidControlLayout::TrackLevers: {
+            const float left_t  = (kb.w ? 1.0f : 0.0f) - (kb.s ? 1.0f : 0.0f);
+            const float right_t = ((kb.e || kb.up) ? 1.0f : 0.0f) - ((kb.d || kb.down) ? 1.0f : 0.0f);
+            drive_cmd = clampf((left_t + right_t) * 0.5f, -1.0f, 1.0f);
+            steer_cmd = clampf((right_t - left_t) * 0.75f, -1.0f, 1.0f);
+            boom_cmd  = ((kb.r || kb.kp8) ? 1.0f : 0.0f) - ((kb.u || kb.kp2) ? 1.0f : 0.0f);
+            bkt_cmd   = (kb.right ? 1.0f : 0.0f) - (kb.left ? 1.0f : 0.0f);
+            if (pad.connected) {
+                rs_controls_camera = false;
+                if (pad.lb) {
+                    drive_cmd = clampf(drive_cmd - ly, -1.0f, 1.0f);
+                    steer_cmd = clampf(steer_cmd - lx, -1.0f, 1.0f);
+                    boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
+                    bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
+                } else {
+                    const float pl = -ly;
+                    const float pr = -ry;
+                    drive_cmd = clampf(drive_cmd + (pl + pr) * 0.5f, -1.0f, 1.0f);
+                    steer_cmd = clampf(steer_cmd + (pr - pl) * 0.75f, -1.0f, 1.0f);
+                }
+            }
+            break;
+        }
+
+        case SkidControlLayout::DualStickIso:
+            if (pad.connected) {
+                drive_cmd = clampf(drive_cmd - ly, -1.0f, 1.0f);
+                steer_cmd = clampf(steer_cmd - lx, -1.0f, 1.0f);
+                if (pad.lb) {
+                    rs_controls_camera = true;
+                } else {
+                    rs_controls_camera = false;
+                    boom_cmd = clampf(boom_cmd - ry, -1.0f, 1.0f);
+                    bkt_cmd  = clampf(bkt_cmd + rx, -1.0f, 1.0f);
+                }
+            }
+            break;
+        }
+
+        // Keep D-Pad Left/Right free for Conveyor Discharge L/R on TX240 gamepad!
+        out.handbrake = (kb.space || (pad.connected && pad.btn_a)) ? 1.0f : 0.0f;
     } else {
         // Non-skidsteer vehicles (Baja Buggy, trucks, utility vehicles): RT/LT or LS drives, LS steers, RS always moves camera!
         if (pad.connected) {

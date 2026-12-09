@@ -17,11 +17,12 @@ struct WavClip {
 
 inline float sample_loop_cubic_qh(const WavClip& clip, double phase) {
     const uint32_t n = clip.count;
-    const uint32_t i1 = static_cast<uint32_t>(phase) % n;
+    const uint32_t ip = static_cast<uint32_t>(phase);
+    const uint32_t i1 = (ip < n) ? ip : (ip % n);
     const uint32_t i0 = (i1 == 0u) ? (n - 1u) : (i1 - 1u);
-    const uint32_t i2 = (i1 + 1u) % n;
-    const uint32_t i3 = (i2 + 1u) % n;
-    const float t = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
+    const uint32_t i2 = (i1 + 1u < n) ? (i1 + 1u) : 0u;
+    const uint32_t i3 = (i2 + 1u < n) ? (i2 + 1u) : 0u;
+    const float t = static_cast<float>(phase - static_cast<double>(ip));
     constexpr float kInv = 1.0f / 32768.0f;
     const float y0 = static_cast<float>(clip.samples[i0]) * kInv;
     const float y1 = static_cast<float>(clip.samples[i1]) * kInv;

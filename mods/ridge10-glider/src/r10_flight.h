@@ -53,6 +53,28 @@ struct GliderAudioEvents {
     bool active = false;
 };
 
+// Render-frame interpolated pose evaluated from (prev tick T-1, curr tick T, engine_alpha).
+// Uses exact double-precision LERP + unit-quaternion SLERP matching Dirt Town's World::interpolate_for_render
+// so the wing, swinging harness, chase/FP camera, and seated pilot move in zero-lag lockstep at any FPS.
+struct GliderRenderPose {
+    Vec3d pos{0.0, 0.0, 0.0};
+    Mat3 basis{};
+    Vec3 wing_scale{1.0f, 1.0f, 1.0f};
+    Vec3 vel{0.0f, 0.0f, 0.0f};
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float bank = 0.0f;
+    float weight_pitch = 0.0f;
+    float weight_roll = 0.0f;
+    float deploy_t = 0.0f;
+    float airspeed_mps = 0.0f;
+    float agl_m = 0.0f;
+    float lift_g = 1.0f;
+    float stall_factor = 0.0f;
+    float sail_billow_phase = 0.0f;
+    bool active = false;
+};
+
 struct GliderState {
     // Physical RIDGE 10 wing constants (10.1 m span, 17.7 m^2 Dacron sail, 105 kg all-up mass)
     static constexpr float kWingspanM = 10.1f;
@@ -104,7 +126,50 @@ struct GliderState {
     bool just_stowed = false;
     bool landed_soft = false;
 
+    // Previous fixed-tick (T-1) snapshot for engine-alpha render interpolation (matches World::interpolate_for_render)
+    Vec3d prev_pos{0.0, 0.0, 0.0};
+    Mat3 prev_basis{};
+    Vec3 prev_vel{0.0f, 0.0f, 0.0f};
+    float prev_yaw = 0.0f;
+    float prev_pitch = 0.0f;
+    float prev_bank = 0.0f;
+    float prev_weight_pitch = 0.0f;
+    float prev_weight_roll = 0.0f;
+    float prev_deploy_t = 0.0f;
+    float prev_airspeed_mps = 0.0f;
+    float prev_agl_m = 0.0f;
+    float prev_lift_g = 1.0f;
+    float prev_stall_factor = 0.0f;
+    float prev_sail_billow_phase = 0.0f;
+    bool has_prev_pose = false;
+
+    // Live interpolated render pose (updated once per render frame from Dirt Town's live render_interp_alpha)
+    GliderRenderPose render_pose{};
+
     bool is_active() const { return phase != GliderPhase::Stowed; }
+
+    void snapshot_prev() {
+        prev_pos = pos;
+        prev_basis = world_basis();
+        prev_vel = vel;
+        prev_yaw = yaw;
+        prev_pitch = pitch;
+        prev_bank = bank;
+        prev_weight_pitch = weight_pitch;
+        prev_weight_roll = weight_roll;
+        prev_deploy_t = deploy_t;
+        prev_airspeed_mps = airspeed_mps;
+        prev_agl_m = agl_m;
+        prev_lift_g = lift_g;
+        prev_stall_factor = stall_factor;
+        prev_sail_billow_phase = sail_billow_phase;
+        has_prev_pose = true;
+    }
+
+    void snap_prev_to_curr() {
+        snapshot_prev();
+        render_pose = eval_render_pose(1.0f);
+    }
 
     void reset_stowed() {
         phase = GliderPhase::Stowed;
@@ -131,6 +196,8 @@ struct GliderState {
         ground_clearance_m = 0.0f;
         just_stowed = false;
         landed_soft = false;
+        has_prev_pose = false;
+        render_pose = {};
     }
 
     // Update on-foot airborne detector; returns true if player can deploy right now on jump_pressed.
@@ -207,6 +274,7 @@ struct GliderState {
         lift_g = 1.0f;
         stall_factor = 0.0f;
         flare_factor = 0.0f;
+        snap_prev_to_curr();
         ev.trigger_deploy = true;
     }
 
@@ -478,14 +546,73 @@ struct GliderState {
         return basis_from_ypb(yaw, pitch, bank);
     }
 
-    // Smooth wing unfold scale during deploy (0.22 -> 1.0 along span X, 0.72 -> 1.0 along Z).
-    Vec3 wing_deploy_scale() const {
-        const float u = smoothstep(0.0f, 1.0f, deploy_t);
+    // Smooth wing unfold scale for an arbitrary deploy_t in [0..1] (0.20 -> 1.0 along span X, 0.70 -> 1.0 along Z).
+    static Vec3 wing_deploy_scale_for(float t) {
+        const float u = smoothstep(0.0f, 1.0f, t);
         // Overshoot-free crisp pneumatic unfold
         const float sx = lerpf(0.20f, 1.0f, u);
         const float sy = lerpf(0.68f, 1.0f, u);
         const float sz = lerpf(0.70f, 1.0f, u);
         return {sx, sy, sz};
+    }
+
+    Vec3 wing_deploy_scale() const {
+        return wing_deploy_scale_for(deploy_t);
+    }
+
+    // Evaluate smooth render pose at Dirt Town's live engine interpolation alpha in [0..1].
+    // Mirrors Dirt Town's 3.0 m/tick (d2 > 9.0) snap guard so large teleports never streak across frames.
+    GliderRenderPose eval_render_pose(float engine_alpha) const {
+        GliderRenderPose rp{};
+        rp.active = is_active();
+        if (!rp.active) return rp;
+
+        const Mat3 curr_basis = world_basis();
+        const float a = clampf(engine_alpha, 0.0f, 1.0f);
+        const Vec3 delta = pos - prev_pos;
+        const bool snap = (!has_prev_pose) || (a >= 1.0f) || (length_sq(delta) > 9.0f);
+        if (snap) {
+            rp.pos = pos;
+            rp.basis = curr_basis;
+            rp.vel = vel;
+            rp.yaw = yaw;
+            rp.pitch = pitch;
+            rp.bank = bank;
+            rp.weight_pitch = weight_pitch;
+            rp.weight_roll = weight_roll;
+            rp.deploy_t = deploy_t;
+            rp.wing_scale = wing_deploy_scale_for(deploy_t);
+            rp.airspeed_mps = airspeed_mps;
+            rp.agl_m = agl_m;
+            rp.lift_g = lift_g;
+            rp.stall_factor = stall_factor;
+            rp.sail_billow_phase = sail_billow_phase;
+            return rp;
+        }
+
+        rp.pos = lerp_vec3d(prev_pos, pos, a);
+        rp.basis = mat3_slerp(prev_basis, curr_basis, a);
+        rp.vel = lerpv(prev_vel, vel, a);
+        rp.yaw = lerp_angle(prev_yaw, yaw, a);
+        rp.pitch = lerpf(prev_pitch, pitch, a);
+        rp.bank = lerpf(prev_bank, bank, a);
+        rp.weight_pitch = lerpf(prev_weight_pitch, weight_pitch, a);
+        rp.weight_roll = lerpf(prev_weight_roll, weight_roll, a);
+        rp.deploy_t = lerpf(prev_deploy_t, deploy_t, a);
+        rp.wing_scale = wing_deploy_scale_for(rp.deploy_t);
+        rp.airspeed_mps = lerpf(prev_airspeed_mps, airspeed_mps, a);
+        rp.agl_m = lerpf(prev_agl_m, agl_m, a);
+        rp.lift_g = lerpf(prev_lift_g, lift_g, a);
+        rp.stall_factor = lerpf(prev_stall_factor, stall_factor, a);
+        float target_phase = sail_billow_phase;
+        if (target_phase < prev_sail_billow_phase) target_phase += 1000.0f;
+        rp.sail_billow_phase = lerpf(prev_sail_billow_phase, target_phase, a);
+        if (rp.sail_billow_phase >= 1000.0f) rp.sail_billow_phase -= 1000.0f;
+        return rp;
+    }
+
+    void update_render_pose(float engine_alpha) {
+        render_pose = eval_render_pose(engine_alpha);
     }
 };
 

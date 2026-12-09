@@ -67,6 +67,12 @@ struct VehicleBlueprint {
     CollisionProfileDef collision;
     ChainHookProfileDef hooks;
     PaintProfileDef paint;
+    float camera_default_pitch_rad[kMaxCamerasPerVehicle]; /* Per-camera default pitch (0 => solver default) */
+
+    float camera_default_pitch(uint32_t cam_idx, float fallback_rad = 0.0f) const {
+        if (cam_idx >= kMaxCamerasPerVehicle) return fallback_rad;
+        return (absf(camera_default_pitch_rad[cam_idx]) > 1e-4f) ? camera_default_pitch_rad[cam_idx] : fallback_rad;
+    }
 
     // Optional external simulation & lifecycle bridge (e.g. qh400-helicopter)
     DtVfExternalSyncFn ext_sync;
@@ -163,7 +169,7 @@ inline void init_qh400_helicopter_blueprint(VehicleBlueprint& bp) {
 }
 
 /* Canonical 1:1 compact skid-steer scale factor matching real Bobcat S510 / Cat 226D3 / S70 cab height
- * (1.63 m wide over 10-16.5 tyres, 1.62 m / 64" bucket, 1.81 m cab roof, 3.30 m overall length, 2,680 kg)
+ * (1.63 m wide over 10-16.5 tyres, 1.62 m / 64" bucket, 1.81 m cab roof, 3.30 m overall length, 2,950 kg)
  * against Dirt Town's 1.70 m avatar and 1:1 metric stock fleet. */
 constexpr float kS70Scale = 0.86f;
 
@@ -214,8 +220,8 @@ inline SkidsteerHydraulicPose solve_skidsteer_hydraulics(float lift_up_rad, floa
 }
 
 /* 2. S70 Compact Skid-Steer Loader Blueprint (1:1 real-world compact scale 0.86x:
- *    1.63 m wide over 10-16.5 tyres, 1.62 m 64" bucket, 1.81 m cab roof, 3.30 m length, 2,680 kg;
- *    rear-heavy counterweight CoG, 41 kW hydrostatic rimpull curve, precision 5-point cutting edge). */
+ *    1.63 m wide over 10-16.5 tyres, 1.62 m 64" bucket, 1.81 m cab roof, 3.30 m length, 2,950 kg;
+ *    low forward-balanced CoG, 44 kW hydrostatic rimpull curve, precision 7-point grain cutting edge). */
 inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks = false) {
     clear_blueprint(bp);
     cstr_copy(bp.id, sizeof(bp.id), "dt_skidsteer_compact");
@@ -252,6 +258,8 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     };
     fill_base(bp.stock_undercarriage);
     apply_stock_undercarriage_donor(bp.stock_undercarriage, "bandvagn");
+    // Preserve S70 ride-height wheel/sprocket radius so switching to tracks never drops the chassis 8.55 cm!
+    bp.stock_undercarriage.wheel_radius_m = 0.425f * S;
     bp.stock_undercarriage.pivot_turn_rate_rad = 1.45f;
     cstr_copy(bp.stock_undercarriage.custom_mesh_tag, sizeof(bp.stock_undercarriage.custom_mesh_tag), "stock_bandvagn_track");
 
@@ -271,125 +279,156 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.arrangement.mesh_asset.format = MeshPackFormat::Qh4mV2;
     cstr_copy(bp.arrangement.mesh_asset.asset_path, sizeof(bp.arrangement.mesh_asset.asset_path), "assets/skidsteer_compact.qh4m");
 
-    // Exact 27-part S70 articulated DAG scaled by kS70Scale (indices 0..26 match skidsteer_compact.qh4m 1:1)
-    int32_t p_root = bp.arrangement.add_part("chassis",           -1,     PartRole::Chassis,     sv( 0.000f, -0.00023f, 0.000f), quat_identity(), 0u, 0u, 1u, kMatFlagPaintable);
-    int32_t p_fan  = bp.arrangement.add_part("cooling_fan",       p_root, PartRole::Custom,      sv( 0.000f,  1.140f, -1.350f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("exhaust_stack",                      p_root, PartRole::Exhaust,     sv(-0.420f,  1.450f, -0.910f), quat_identity(), 4u, 0u, 1u, kMatFlagPaintable);
-    int32_t p_arms = bp.arrangement.add_part("lift_arms",         p_root, PartRole::Boom,        sv( 0.000f,  1.665f, -1.075f), quat_identity(), 2u, 0u, 1u, kMatFlagPaintable);
-    bp.arrangement.add_part("lift_cyl_rod_l",                     p_arms, PartRole::Custom,      sv( 0.650f, -0.105f,  0.225f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("lift_cyl_rod_r",                     p_arms, PartRole::Custom,      sv(-0.650f, -0.105f,  0.225f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    int32_t p_qa   = bp.arrangement.add_part("quick_attach",      p_arms, PartRole::QuickAttach, sv( 0.000f, -1.049f,  2.225f), quat_identity(), 3u, 0u, 1u, kMatFlagPaintable);
-    int32_t p_bkt  = bp.arrangement.add_part("bucket",            p_qa,   PartRole::Bucket,      sv( 0.000f, -0.096f,  0.090f), quat_identity(), 3u, 2u, 1u, kMatFlagPaintable);
-    bp.arrangement.add_part("tilt_cyl_rod",                       p_qa,   PartRole::Custom,      sv( 0.000f,  0.104f,  0.070f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("tilt_cyl_barrel",                    p_arms, PartRole::Custom,      sv( 0.000f, -0.615f,  1.955f), quat_identity(), 2u, 0u, 1u, kMatFlagPaintable);
-    bp.arrangement.add_part("lift_cyl_barrel_l",                  p_root, PartRole::Custom,      sv( 0.650f,  0.720f, -0.070f), quat_identity(), 2u, 0u, 1u, kMatFlagPaintable);
-    bp.arrangement.add_part("lift_cyl_barrel_r",                  p_root, PartRole::Custom,      sv(-0.650f,  0.720f, -0.070f), quat_identity(), 2u, 0u, 1u, kMatFlagPaintable);
-    int32_t p_cab  = bp.arrangement.add_part("rops_cab",          p_root, PartRole::Cabin,       sv( 0.000f,  0.850f,  0.000f), quat_identity(), 1u, 0u, 1u, kMatFlagPaintable | kMatFlagGlass);
-    int32_t p_door = bp.arrangement.add_part("cab_door",          p_cab,  PartRole::Door,        sv( 0.510f,  0.565f,  0.6603f), quat_identity(), 1u, 1u, 1u, kMatFlagPaintable | kMatFlagGlass);
-    bp.arrangement.add_part("wiper_arm",                          p_door, PartRole::Custom,      sv(-0.280f,  0.475f, -0.1456f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    int32_t p_seat = bp.arrangement.add_part("cab_seat",          p_cab,  PartRole::Custom,      sv( 0.000f,  0.085f, -0.205f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("joystick_l",                         p_cab,  PartRole::Custom,      sv( 0.361f,  0.380f,  0.086f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("joystick_r",                         p_cab,  PartRole::Custom,      sv(-0.361f,  0.380f,  0.086f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("lap_bar",                            p_cab,  PartRole::Custom,      sv( 0.000f,  0.509f, -0.360f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("pedal_l",                            p_cab,  PartRole::Custom,      sv( 0.180f, -0.010f,  0.320f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    bp.arrangement.add_part("pedal_r",                            p_cab,  PartRole::Custom,      sv(-0.180f, -0.010f,  0.320f), quat_identity(), 4u, 0u, 1u, kMatFlagNone);
-    int32_t p_bcn  = bp.arrangement.add_part("warning_beacon",    p_cab,  PartRole::Light,       sv( 0.440f,  1.231f, -0.600f), quat_identity(), 4u, 0u, 1u, kMatFlagEmissiveBeacon);
+    // Exact 36-part S70 articulated DAG scaled by kS70Scale (indices 0..35 match skidsteer_compact.qh4m 1:1).
+    // Paint Zone 4 ("undercarriage") is strictly reserved for wheels (p22..25) and track shoes (p28..35);
+    // hardware, chrome rods, interior cab controls, fan, exhaust, and beacon remain unpaintable (0xFF).
+    int32_t p_root = bp.arrangement.add_part("chassis",           -1,     PartRole::Chassis,     sv( 0.000f, -0.00023f, 0.000f), quat_identity(), 0u,    0u, 1u, kMatFlagPaintable);
+    int32_t p_fan  = bp.arrangement.add_part("cooling_fan",       p_root, PartRole::Custom,      sv( 0.000f,  1.140f, -1.350f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("exhaust_stack",                      p_root, PartRole::Exhaust,     sv(-0.420f,  1.450f, -0.910f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    int32_t p_arms = bp.arrangement.add_part("lift_arms",         p_root, PartRole::Boom,        sv( 0.000f,  1.665f, -1.075f), quat_identity(), 2u,    0u, 1u, kMatFlagPaintable);
+    bp.arrangement.add_part("lift_cyl_rod_l",                     p_arms, PartRole::Custom,      sv( 0.650f, -0.105f,  0.225f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("lift_cyl_rod_r",                     p_arms, PartRole::Custom,      sv(-0.650f, -0.105f,  0.225f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    int32_t p_qa   = bp.arrangement.add_part("quick_attach",      p_arms, PartRole::QuickAttach, sv( 0.000f, -1.049f,  2.225f), quat_identity(), 3u,    0u, 1u, kMatFlagPaintable);
+    int32_t p_bkt  = bp.arrangement.add_part("bucket",            p_qa,   PartRole::Bucket,      sv( 0.000f, -0.096f,  0.090f), quat_identity(), 3u,    2u, 1u, kMatFlagPaintable);
+    bp.arrangement.add_part("tilt_cyl_rod",                       p_qa,   PartRole::Custom,      sv( 0.000f,  0.104f,  0.070f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("tilt_cyl_barrel",                    p_arms, PartRole::Custom,      sv( 0.000f, -0.615f,  1.955f), quat_identity(), 2u,    0u, 1u, kMatFlagPaintable);
+    bp.arrangement.add_part("lift_cyl_barrel_l",                  p_root, PartRole::Custom,      sv( 0.650f,  0.720f, -0.070f), quat_identity(), 2u,    0u, 1u, kMatFlagPaintable);
+    bp.arrangement.add_part("lift_cyl_barrel_r",                  p_root, PartRole::Custom,      sv(-0.650f,  0.720f, -0.070f), quat_identity(), 2u,    0u, 1u, kMatFlagPaintable);
+    int32_t p_cab  = bp.arrangement.add_part("rops_cab",          p_root, PartRole::Cabin,       sv( 0.000f,  0.850f,  0.000f), quat_identity(), 1u,    0u, 1u, kMatFlagPaintable | kMatFlagGlass);
+    int32_t p_door = bp.arrangement.add_part("cab_door",          p_cab,  PartRole::Door,        sv( 0.510f,  0.565f,  0.6603f), quat_identity(), 1u,   1u, 1u, kMatFlagPaintable | kMatFlagGlass);
+    bp.arrangement.add_part("wiper_arm",                          p_door, PartRole::Custom,      sv(-0.280f,  0.475f, -0.1456f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    int32_t p_seat = bp.arrangement.add_part("cab_seat",          p_cab,  PartRole::Custom,      sv( 0.000f,  0.085f, -0.205f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("joystick_l",                         p_cab,  PartRole::Custom,      sv( 0.361f,  0.380f,  0.086f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("joystick_r",                         p_cab,  PartRole::Custom,      sv(-0.361f,  0.380f,  0.086f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("lap_bar",                            p_cab,  PartRole::Custom,      sv( 0.000f,  0.509f, -0.360f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("pedal_l",                            p_cab,  PartRole::Custom,      sv( 0.180f, -0.010f,  0.320f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("pedal_r",                            p_cab,  PartRole::Custom,      sv(-0.180f, -0.010f,  0.320f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
+    bp.arrangement.add_part("warning_beacon",                     p_cab,  PartRole::Light,       sv( 0.440f,  1.231f, -0.600f), quat_identity(), 0xFFu, 0u, 1u, kMatFlagEmissiveBeacon);
     int32_t p_wfl  = bp.arrangement.add_part("wheel_fl",          p_root, PartRole::Wheel,       sv( 0.785f,  0.425f,  0.625f), quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
     int32_t p_wfr  = bp.arrangement.add_part("wheel_fr",          p_root, PartRole::Wheel,       sv(-0.785f,  0.425f,  0.625f), quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
     int32_t p_wrl  = bp.arrangement.add_part("wheel_rl",          p_root, PartRole::Wheel,       sv( 0.785f,  0.425f, -0.625f), quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
     int32_t p_wrr  = bp.arrangement.add_part("wheel_rr",          p_root, PartRole::Wheel,       sv(-0.785f,  0.425f, -0.625f), quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
     bp.arrangement.add_part("ground_shadow",                      p_root, PartRole::Custom,      { 0.000f,  0.000f,  0.000f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
 
-    // Modular Quick-Attach alternate tool (group 3 XOR bucket group 2) + optional stock-track donor shoes (group 4 XOR wheels group 5)
+    // Modular Quick-Attach alternate tool (group 3 XOR bucket group 2) + optional stock-track donor belts (group 4 XOR wheels group 5).
+    // shoe_l0 / shoe_r0 serve as SplineLoopDef templates rendering 22 tightly articulated track links/side around a smooth 12-pt stadium;
+    // shoe_l1..3 / shoe_r1..3 stay indexed for 1:1 QH4M part-table compatibility (hidden so there is zero overlap).
     int32_t p_frk  = bp.arrangement.add_part("pallet_forks",      p_qa,   PartRole::Custom,      sv( 0.000f, -0.096f,  0.140f), quat_identity(), 3u, 3u, 0u, kMatFlagPaintable);
     int32_t shoe_l[4]{}, shoe_r[4]{};
     const char* sl_names[4] = {"shoe_l0", "shoe_l1", "shoe_l2", "shoe_l3"};
     const char* sr_names[4] = {"shoe_r0", "shoe_r1", "shoe_r2", "shoe_r3"};
     for (int i = 0; i < 4; ++i) {
-        shoe_l[i] = bp.arrangement.add_part(sl_names[i], p_root, PartRole::TrackShoe, sv( 0.785f, 0.0f, 0.0f), quat_identity(), 4u, 4u, use_stock_tracks ? 1u : 0u, kMatFlagTrackSteel);
-        shoe_r[i] = bp.arrangement.add_part(sr_names[i], p_root, PartRole::TrackShoe, sv(-0.785f, 0.0f, 0.0f), quat_identity(), 4u, 4u, use_stock_tracks ? 1u : 0u, kMatFlagTrackSteel);
+        const uint8_t grp = (i == 0) ? 4u : 0u;
+        const uint8_t vis = (i == 0 && use_stock_tracks) ? 1u : 0u;
+        shoe_l[i] = bp.arrangement.add_part(sl_names[i], p_root, PartRole::TrackShoe, sv( 0.785f, 0.0f, 0.0f), quat_identity(), 4u, grp, vis, kMatFlagTrackSteel);
+        shoe_r[i] = bp.arrangement.add_part(sr_names[i], p_root, PartRole::TrackShoe, sv(-0.785f, 0.0f, 0.0f), quat_identity(), 4u, grp, vis, kMatFlagTrackSteel);
     }
     // Group 2 (Bucket = 0x04) XOR Group 3 (Pallet Forks = 0x08); Group 4 (Tracks = 0x10) XOR Group 5 (Custom Wheels = 0x20).
     bp.arrangement.add_exclusive_module_set(0x0Cu);
     bp.arrangement.add_exclusive_module_set(0x30u);
     bp.arrangement.default_module_mask = use_stock_tracks ? 0x16u : 0x26u; // Door(0x02) + Bucket(0x04) + (Tracks 0x10 or Wheels 0x20)
 
-    // Operator seat & 4 authored cameras (Chase, Cab, Cutting-Edge, Rear)
-    bp.arrangement.add_seat("operator", p_seat, sv(0.0f, 0.165f, 0.125f), {0.0f, 0.0f, 1.45f}, true, true);
+    // Operator seat (61.6 mm static / 33.6 mm peak-heave cab roof clearance) & 4 authored cameras
+    bp.arrangement.add_seat("operator", p_seat, sv(0.0f, 0.115f, 0.125f), {0.0f, 0.0f, 1.45f}, true, true);
     bp.arrangement.add_camera("chase",        p_root, sv(0.0f, 1.85f,  0.00f), 66.0f, 5.4f, 1.85f, false);
     bp.arrangement.add_camera("cab",          p_cab,  sv(0.0f, 0.66f, -0.07f), 80.0f, 0.0f, 0.0f, true);
-    bp.arrangement.add_camera("cutting_edge", p_cab,  sv(0.0f, 1.32f,  0.54f), 74.0f, 0.0f, 0.0f, true);
-    bp.arrangement.add_camera("rear_cam",     p_root, sv(0.0f, 1.55f, -1.45f), 92.0f, 0.0f, 0.0f, false);
+    bp.arrangement.add_camera("cutting_edge", p_cab,  sv(0.0f, 1.32f,  0.54f), 74.0f, 0.0f, 0.0f, false);
+    bp.arrangement.add_camera("rear_cam",     p_root, sv(0.0f, 1.62f, -1.56f), 92.0f, 0.0f, 0.0f, false);
+    bp.camera_default_pitch_rad[2] = -0.48f; // Cutting-edge brow cam pitched down onto bucket lip
+    bp.camera_default_pitch_rad[3] = -0.18f; // Rear cam clear of rear tailgate
 
-    // Closed 2D track spline path (active when stock Bandvagn/Dozer track donor is mounted)
-    bp.anim_rig.track_path.point_count = 6u;
-    const float pz[6] = { 0.780f * S,  0.625f * S, -0.625f * S, -0.780f * S, -0.625f * S,  0.625f * S};
-    const float py[6] = { 0.425f * S,  0.040f * S,  0.040f * S,  0.425f * S,  0.720f * S,  0.720f * S};
-    for (int i = 0; i < 6; ++i) { bp.anim_rig.track_path.z[i] = pz[i]; bp.anim_rig.track_path.y[i] = py[i]; }
+    // Smooth 12-point closed stadium track belt (active when stock Bandvagn/Dozer track donor is mounted):
+    //   hub_y = 0.325 m, radius = 0.265 m -> bottom pitch y = 0.060 m (grouser tips kiss Y = 0.000 m),
+    //   top pitch y = 0.590 m (clears wheel-arch fenders cleanly). 22 overlapping links/side via SplineLoopDef!
+    float s70_trk_u[12]{}, s70_trk_v[12]{};
+    build_stadium_loop_12(-0.625f * S, 0.325f, 0.625f * S, 0.325f, 0.265f, s70_trk_u, s70_trk_v);
+    bp.anim_rig.track_path.point_count = 12u;
+    for (int i = 0; i < 12; ++i) {
+        bp.anim_rig.track_path.z[i] = s70_trk_u[i];
+        bp.anim_rig.track_path.y[i] = s70_trk_v[i];
+    }
     bp.anim_rig.track_path.finalize();
+    bp.anim_rig.add_spline_loop(static_cast<uint32_t>(p_root), static_cast<uint32_t>(shoe_l[0]),
+                                22u, SplineLoopAxisMode::YZ_PitchX, SplineLoopPhaseSignal::TrackDistL,
+                                 0.785f * S, s70_trk_u, s70_trk_v, 12u, 0.0f, 0.0f, {1.0f, 1.0f, 0.32f});
+    bp.anim_rig.add_spline_loop(static_cast<uint32_t>(p_root), static_cast<uint32_t>(shoe_r[0]),
+                                22u, SplineLoopAxisMode::YZ_PitchX, SplineLoopPhaseSignal::TrackDistR,
+                                -0.785f * S, s70_trk_u, s70_trk_v, 12u, 0.0f, 0.0f, {1.0f, 1.0f, 0.32f});
 
-    // Actuators matched to scaled S70 (rest_val = +0.06 rad gives ~16 cm travel carry clearance until lowered to dig!)
-    bp.anim_rig.add_actuator("lift_arms",   -0.16f, 1.01f, 0.06f, 0.48f, 0.72f); // -9.2 deg .. +58 deg
-    bp.anim_rig.add_actuator("bucket_tilt", -0.79f, 1.13f, 0.00f, 1.10f, 0.58f); // -45 deg curl .. +65 deg dump
+    // Actuators matched to scaled S70:
+    //   lift_arms   [-0.16..+1.01] rad (-9.2..+57.9 deg), default +0.06 rad (~16 cm carry clearance)
+    //   bucket_tilt [-0.79..+1.65] rad (-45.3..+94.5 deg -> +38 deg world dump at full lift, +21 mm cyl overlap)
+    bp.anim_rig.add_actuator("lift_arms",   -0.16f, 1.01f, 0.06f, 0.58f, 0.72f);
+    bp.anim_rig.add_actuator("bucket_tilt", -0.79f, 1.65f, 0.00f, 0.92f, 0.58f);
     bp.anim_rig.add_actuator("cab_door",     0.00f, 1.36f, 0.00f, 1.60f, 0.05f); // 0 .. +78 deg outward
     bp.anim_rig.add_actuator("aux_flow",    -1.00f, 1.00f, 0.00f, 3.00f, 0.80f);
 
     const float inv_r = 1.0f / maxf(0.15f, bp.undercarriage.wheel_radius_m);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_arms), AnimKind::HingeActuator, AnimSignal::Actuator0, {1.0f, 0.0f, 0.0f}, -1.0f, 0.0f, -1.01f, 0.16f);
-    bp.anim_rig.add_channel(static_cast<uint32_t>(p_qa),   AnimKind::HingeActuator, AnimSignal::Actuator1, {1.0f, 0.0f, 0.0f},  1.0f, 0.0f, -0.79f, 1.13f);
+    bp.anim_rig.add_channel(static_cast<uint32_t>(p_qa),   AnimKind::HingeActuator, AnimSignal::Actuator1, {1.0f, 0.0f, 0.0f},  1.0f, 0.0f, -0.79f, 1.65f);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_door), AnimKind::HingeActuator, AnimSignal::Actuator2, {0.0f, 0.96476f, -0.26312f}, 1.0f, 0.0f, 0.0f, 1.36f);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_wfl),  AnimKind::TrackRoller, AnimSignal::WheelSpeedL, {1.0f, 0.0f, 0.0f}, inv_r, 0.0f, -100.0f, 100.0f, -1);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_wrl),  AnimKind::TrackRoller, AnimSignal::WheelSpeedL, {1.0f, 0.0f, 0.0f}, inv_r, 0.0f, -100.0f, 100.0f, -1);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_wfr),  AnimKind::TrackRoller, AnimSignal::WheelSpeedR, {1.0f, 0.0f, 0.0f}, inv_r, 0.0f, -100.0f, 100.0f,  1);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_wrr),  AnimKind::TrackRoller, AnimSignal::WheelSpeedR, {1.0f, 0.0f, 0.0f}, inv_r, 0.0f, -100.0f, 100.0f,  1);
-    for (int i = 0; i < 4; ++i) {
-        const float phase = bp.anim_rig.track_path.total_length * (static_cast<float>(i) / 4.0f);
-        bp.anim_rig.add_channel(static_cast<uint32_t>(shoe_l[i]), AnimKind::TrackShoe, AnimSignal::WheelSpeedL, {1.0f, 0.0f, 0.0f}, 1.0f, phase, -100.0f, 100.0f, -1);
-        bp.anim_rig.add_channel(static_cast<uint32_t>(shoe_r[i]), AnimKind::TrackShoe, AnimSignal::WheelSpeedR, {1.0f, 0.0f, 0.0f}, 1.0f, phase, -100.0f, 100.0f,  1);
-    }
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_fan), AnimKind::Spin, AnimSignal::EngineRpmNorm, {0.0f, 0.0f, 1.0f}, 24.0f);
-    bp.anim_rig.add_channel(static_cast<uint32_t>(p_bcn), AnimKind::Spin, AnimSignal::EngineRpmNorm, {0.0f, 1.0f, 0.0f},  7.5f);
+    // Note: warning_beacon (p21) rotation is gated strictly on light_mode >= 2u in apply_skidsteer_articulation_pose().
 
-    // Scaled 16-shape collision profile (6 chassis/boom/coupler + 6-panel hollow bucket
-    // + pallet_tines XOR tool + 2 walkable decks + boarding trigger = kMaxCollidersPerVehicle = 16)
+    // Scaled 21-shape collision & GPU grain profile (6 chassis/boom/coupler + 4 solid wheel cylinders
+    // + 6-panel watertight hollow bucket + pallet_tines + pallet_backrest + 2 walkable decks + boarding trigger)
+    const float wr_s = 0.425f * S;        // 0.3655 m
     auto rx_deg = [](float deg) { return quat_from_axis_angle({1.0f, 0.0f, 0.0f}, deg * kDegToRad); };
     bp.collision.bounding_radius_m = 2.20f * S;
     bp.collision.add_box("lower_tub",          p_root, sv( 0.000f,  0.480f, -0.040f), sv(0.560f, 0.250f, 1.280f));
-    bp.collision.add_box("rear_engine",        p_root, sv( 0.000f,  0.960f, -1.100f), sv(0.640f, 0.490f, 0.340f));
-    bp.collision.add_box("rops_cage",          p_cab,  sv( 0.000f,  0.590f, -0.060f), sv(0.575f, 0.650f, 0.720f));
-    bp.collision.add_box("lift_boom_l",        p_arms, sv( 0.735f, -0.340f,  0.920f), sv(0.085f, 0.125f, 1.060f), rx_deg(19.5f));
-    bp.collision.add_box("lift_boom_r",        p_arms, sv(-0.735f, -0.340f,  0.920f), sv(0.085f, 0.125f, 1.060f), rx_deg(19.5f));
+    bp.collision.add_box("rear_engine",        p_root, { 0.000f,  0.980f, -0.985f}, {0.580f, 0.520f, 0.320f});
+    bp.collision.add_box("rops_cage",          p_cab,  { 0.000f,  0.538f, -0.010f}, {0.515f, 0.538f, 0.690f});
+    bp.collision.add_box("lift_boom_l",        p_arms, { 0.660f, -0.370f,  0.960f}, {0.080f, 0.125f, 1.050f}, rx_deg(21.0f));
+    bp.collision.add_box("lift_boom_r",        p_arms, {-0.660f, -0.370f,  0.960f}, {0.080f, 0.125f, 1.050f}, rx_deg(21.0f));
     bp.collision.add_box("qa_coupler",         p_qa,   sv( 0.000f, -0.096f,  0.040f), sv(0.710f, 0.220f, 0.045f), rx_deg(8.6f));
-    // 6-panel hollow bucket (interior cavity 100% open; Jolt solid + explicit cutting-edge terrain contact below)
-    bp.collision.add_box("bucket_mouth_floor", p_bkt,  sv( 0.000f, -0.42177f, 0.6575f), sv(0.942f, 0.42762f, 0.024f), rx_deg(-88.660f), true);
-    bp.collision.add_box("bucket_heel_curve",  p_bkt,  sv( 0.000f, -0.31477f, 0.1880f), sv(0.905f, 0.24500f, 0.024f), rx_deg(-45.000f), true);
-    bp.collision.add_box("bucket_back_wall",   p_bkt,  sv( 0.000f,  0.05523f, 0.1125f), sv(0.905f, 0.15010f, 0.024f), rx_deg(  2.100f), true);
-    bp.collision.add_box("bucket_spill_guard", p_bkt,  sv( 0.000f,  0.21173f, 0.1235f), sv(0.915f, 0.03866f, 0.038f), rx_deg( 84.806f), true);
-    bp.collision.add_box("bucket_cheek_l",     p_bkt,  sv( 0.915f, -0.10177f, 0.5550f), sv(0.024f, 0.34200f, 0.505f), quat_identity(),  true);
-    bp.collision.add_box("bucket_cheek_r",     p_bkt,  sv(-0.915f, -0.10177f, 0.5550f), sv(0.024f, 0.34200f, 0.505f), quat_identity(),  true);
-    bp.collision.add_box("pallet_tines",       p_frk,  sv( 0.000f, -0.360f,   0.5200f), sv(0.580f, 0.045f,   0.540f));
+    // 4 solid wheel cylinders (hidden automatically with modular_group 5 when tracks are mounted)
+    bp.collision.add_cylinder("wheel_fl",      p_wfl,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
+    bp.collision.add_cylinder("wheel_fr",      p_wfr,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
+    bp.collision.add_cylinder("wheel_rl",      p_wrl,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
+    bp.collision.add_cylinder("wheel_rr",      p_wrr,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
+    // 2 tracked undercarriage side-guards (modular_group 4 via shoe_l0/shoe_r0; active in Jolt & GrainSystem when tracks are mounted)
+    bp.collision.add_box("track_frame_l",      shoe_l[0], {0.0f, 0.340f, 0.0f}, {0.160f, 0.240f, 0.780f}, quat_identity(), false, kGrainToolObbBody);
+    bp.collision.add_box("track_frame_r",      shoe_r[0], {0.0f, 0.340f, 0.0f}, {0.160f, 0.240f, 0.780f}, quat_identity(), false, kGrainToolObbBody);
+    // 6-panel watertight hollow bucket (interior cavity 100% open; heel raised +0.042 m to match mesh bottom -0.3904)
+    bp.collision.add_box("bucket_mouth_floor", p_bkt,  sv( 0.000f, -0.42177f, 0.6575f), sv(0.942f, 0.42762f, 0.024f), rx_deg(-88.660f), true, kGrainToolBucketShell);
+    bp.collision.add_box("bucket_heel_curve",  p_bkt,  {0.000f, -0.31477f * S + 0.042f, 0.1880f * S}, sv(0.905f, 0.24500f, 0.024f), rx_deg(-45.000f), true, kGrainToolBucketShell);
+    bp.collision.add_box("bucket_back_wall",   p_bkt,  sv( 0.000f,  0.05523f, 0.1125f), sv(0.905f, 0.16500f, 0.024f), rx_deg(  2.100f), true, kGrainToolBucketShell);
+    bp.collision.add_box("bucket_spill_guard", p_bkt,  sv( 0.000f,  0.21173f, 0.1235f), sv(0.915f, 0.03866f, 0.038f), rx_deg( 84.806f), true, kGrainToolBucketShell);
+    bp.collision.add_box("bucket_cheek_l",     p_bkt,  sv( 0.915f, -0.10177f, 0.5300f), sv(0.024f, 0.34200f, 0.530f), quat_identity(),  true, kGrainToolBucketShell);
+    bp.collision.add_box("bucket_cheek_r",     p_bkt,  sv(-0.915f, -0.10177f, 0.5300f), sv(0.024f, 0.34200f, 0.530f), quat_identity(),  true, kGrainToolBucketShell);
+    // Quick-Attach pallet forks (tines + 1.08 m vertical backrest guard; modular_group 3)
+    bp.collision.add_box("pallet_tines",       p_frk,  sv( 0.000f, -0.405f,   0.5650f), sv(0.660f, 0.045f,   0.640f), quat_identity(),  true, kGrainToolObbBody);
+    bp.collision.add_box("pallet_backrest",    p_frk,  { 0.000f,  0.148f,  -0.0070f}, {0.568f, 0.540f,   0.092f}, quat_identity(),  true, kGrainToolObbBody);
     bp.collision.add_walkable_deck("rear_engine_deck", p_root, sv(0.000f, 1.465f, -1.070f), sv(0.590f, 0.045f, 0.310f), rx_deg(3.4f));
     bp.collision.add_walkable_deck("front_step_deck",  p_root, sv(0.000f, 0.825f,  1.010f), sv(0.420f, 0.025f, 0.115f));
     bp.collision.add_trigger("board_zone",             p_root, {0.0f, 0.90f, 0.0f},         {1.750f, 1.250f, 2.250f});
 
-    // Precision 5-point cutting edge across the scaled 1.62 m (64") bucket lip + 2-point rear heel support
+    // Precision cutting edge across the scaled 1.62 m (64") bucket lip + coupled world-pitch / tyre-clearance envelope
     bp.collision.cutting_edge.parent_part_idx = p_bkt;
     bp.collision.cutting_edge.lip_center_local = {0.0f, -0.390f, 0.933f};
-    bp.collision.cutting_edge.heel_center_local = {0.0f, -0.375f, 0.160f};
+    bp.collision.cutting_edge.heel_center_local = {0.0f, -0.390f, 0.160f};
     bp.collision.cutting_edge.half_width_m = 0.78f;
     bp.collision.cutting_edge.bucket_capacity_m3 = 0.38f;
     bp.collision.cutting_edge.soil_density_kg_m3 = 1650.0f;
+    bp.collision.cutting_edge.world_pitch_min_rad = -0.80f;
+    bp.collision.cutting_edge.world_pitch_max_rad =  0.96f;
+    bp.collision.cutting_edge.pitch_zero_offset_rad = 0.02f;
+    bp.collision.cutting_edge.required_module_bit = 0x04u;
+    bp.collision.cutting_edge.low_lift_dump_guard = 1u;
     bp.collision.cutting_edge.enabled = true;
 
     // 4 Ground suspension/tyre probes calibrated to forward-balanced low CoG (+0.06 m) & 2,950 kg:
-    //   55.6% front / 44.4% rear -> exact 0.050 m static sag at rest_len = 0.110 m -> dead-level Y = 0.000 m,
-    //   zero pitch tilt, critically-to-overdamped (zeta = 0.92 comp / 1.24 rebound) so tyres stay glued to dirt!
-    const float wr_s = 0.425f * S;        // 0.3655 m
-    const float probe_y = wr_s + 0.060f;  // 0.4255 m (rest_len 0.110 - sag 0.050 = 0.060 clearance)
-    bp.collision.add_probe({ 0.785f * S, probe_y,  0.625f * S}, 0.110f, 161000.0f, 21200.0f, wr_s, 0);
-    bp.collision.add_probe({-0.785f * S, probe_y,  0.625f * S}, 0.110f, 161000.0f, 21200.0f, wr_s, 1);
-    bp.collision.add_probe({ 0.785f * S, probe_y, -0.625f * S}, 0.110f, 128500.0f, 16900.0f, wr_s, 2);
-    bp.collision.add_probe({-0.785f * S, probe_y, -0.625f * S}, 0.110f, 128500.0f, 16900.0f, wr_s, 3);
+    //   55.6% front / 44.4% rear -> exact 0.055 m static sag at rest_len = 0.135 m -> dead-level Y = 0.000 m,
+    //   zeta_comp ~0.85 / zeta_rebound ~1.08, keeping all 4 wheels planted on rough dirt & 15 deg slopes!
+    const float probe_y = wr_s + 0.080f;  // 0.4455 m (rest_len 0.135 - sag 0.055 = 0.080 clearance)
+    bp.collision.add_probe({ 0.785f * S, probe_y,  0.625f * S}, 0.135f, 146200.0f, 18600.0f, wr_s, 0);
+    bp.collision.add_probe({-0.785f * S, probe_y,  0.625f * S}, 0.135f, 146200.0f, 18600.0f, wr_s, 1);
+    bp.collision.add_probe({ 0.785f * S, probe_y, -0.625f * S}, 0.135f, 116900.0f, 14900.0f, wr_s, 2);
+    bp.collision.add_probe({-0.785f * S, probe_y, -0.625f * S}, 0.135f, 116900.0f, 14900.0f, wr_s, 3);
     bp.collision.flood_box = {sv(0.0f, 1.22f, -1.07f), sv(0.38f, 0.22f, 0.30f), true};
 
     // 4 Chain hooks scaled cleanly with kS70Scale
@@ -519,10 +558,10 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     bp.arrangement.add_camera("chase",  p_tub, {0.0f, 1.45f,  0.00f}, 70.0f, 5.6f, 1.85f, false);
     bp.arrangement.add_camera("cockpit", p_tub, {0.0f, 1.06f, -0.08f}, 78.0f, 0.0f, 0.00f, true);
 
-    // 24 Animation channels matching buggy_dirt_town_rig.json
+    // 24 Animation channels matching buggy_dirt_town_rig.json (with per-side Ackermann steer geometry!)
     const float inv_r = 1.0f / maxf(0.20f, bp.undercarriage.wheel_radius_m);
-    bp.anim_rig.add_channel(static_cast<uint32_t>(kn_fl), AnimKind::Steer, AnimSignal::SteerAngle, {0.0f, 1.0f, 0.0f}, 1.0f, 0.0f, -0.56f, 0.56f);
-    bp.anim_rig.add_channel(static_cast<uint32_t>(kn_fr), AnimKind::Steer, AnimSignal::SteerAngle, {0.0f, 1.0f, 0.0f}, 1.0f, 0.0f, -0.56f, 0.56f);
+    bp.anim_rig.add_channel(static_cast<uint32_t>(kn_fl), AnimKind::Steer, AnimSignal::SteerAngle, {0.0f, 1.0f, 0.0f}, 1.0f, 0.0f, -0.72f, 0.72f, -1);
+    bp.anim_rig.add_channel(static_cast<uint32_t>(kn_fr), AnimKind::Steer, AnimSignal::SteerAngle, {0.0f, 1.0f, 0.0f}, 1.0f, 0.0f, -0.72f, 0.72f,  1);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_sw),  AnimKind::Steer, AnimSignal::SteerAngle, {0.0f, -0.379f, -0.925f}, -2.8f, 0.0f, -2.5f, 2.5f);
 
     // Hub vertical travel (at static 1g sag comp ~0.41, delta = 0.00m so tires sit flush at Y=0.0m)

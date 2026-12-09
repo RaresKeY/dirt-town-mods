@@ -17,6 +17,7 @@ cbuffer PartVS : register(b0, space1)
     float4 mvp[4];      // Column-major camera-relative MVP
     float4 model[4];    // Column-major camera-relative Model (col 3 = part origin - camWorld)
     float4 viewRot[4];  // Dirt Town View::view (camera-relative view rotation + translation)
+    float4 vehParams;   // x = veh_origin_y - camWorld.y, y = wheel_rim_radius_m (0 for non-wheels)
 };
 
 cbuffer TyreDefVS : register(b1, space1)
@@ -67,6 +68,7 @@ struct VSOutput
     float4 pbr       : TEXCOORD5;
     float3 localPos  : TEXCOORD6;
     float3 localNrm  : TEXCOORD7;
+    float2 partMeta  : TEXCOORD8; // x = world_y - veh_origin_y, y = wheel_rim_radius_m (0 if non-wheel)
 };
 
 static const float kPi = 3.14159265;
@@ -237,7 +239,7 @@ float3 deformTyreNormal(float3 p_local, float3 n_local)
 }
 
 // Live Vehicle Framework zone paint remapping (zero-op when paintTarget.w == 0).
-float3 applyVehiclePaint(float3 srgbCol, float rough, float metal, float isCab, float emissiveRaw)
+float3 applyVehiclePaint(float3 srgbCol, float rough, float metal, float isCab, float emissiveRaw, float wheelRadFrac)
 {
     if (paintTarget.w <= 0.001) return srgbCol;
     if (isCab > 0.5 || emissiveRaw > 0.01) return srgbCol;
@@ -248,13 +250,19 @@ float3 applyVehiclePaint(float3 srgbCol, float rough, float metal, float isCab, 
     float sat  = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
 
     // Preserve dark matte rubber tyres, hoses, seals & unpainted charcoal hardware
-    float isRubber = smoothstep(0.68, 0.80, rough) * (1.0 - smoothstep(0.14, 0.24, luma)) * (1.0 - smoothstep(0.12, 0.25, metal));
+    float isRubber = smoothstep(0.62, 0.78, rough) * (1.0 - smoothstep(0.16, 0.28, luma)) * (1.0 - smoothstep(0.14, 0.28, metal));
     float mask = 1.0 - isRubber;
 
     // Mode 1 (Wheel parts): paint only the metallic/coloured rim & beadlock ring, never the rubber tyre!
     if (paintDefault.w > 0.5)
     {
-        float isRim = saturate(smoothstep(0.20, 0.45, metal) + smoothstep(0.18, 0.34, sat) + (1.0 - smoothstep(0.42, 0.62, rough)));
+        float nonMatte = 1.0 - smoothstep(0.58, 0.72, rough);
+        float isRim = saturate(smoothstep(0.22, 0.45, metal) + smoothstep(0.18, 0.34, sat) * nonMatte + (1.0 - smoothstep(0.38, 0.56, rough))) * nonMatte;
+        // Strict radial guard: everything beyond rim_radius_m is rubber sidewall/tread and is never repainted.
+        if (wheelRadFrac > 0.01)
+        {
+            isRim *= (1.0 - smoothstep(0.98, 1.06, wheelRadFrac));
+        }
         mask *= isRim;
     }
     else
@@ -294,6 +302,7 @@ VSOutput vs_main(VSInput inp)
     o.pbr = inp.pbr;
     o.localPos = p_def;
     o.localNrm = n_def;
+    o.partMeta = float2(rel.y - vehParams.x, vehParams.y);
     return o;
 }
 
@@ -321,7 +330,8 @@ OpaqueOut ps_opaque(VSOutput inp)
     float rough = clamp(inp.pbr.y, 0.08, 0.95);
     float metal = saturate(inp.pbr.z);
 
-    float3 paintedSrgb = applyVehiclePaint(inp.rgba.rgb, rough, metal, isCab, emissiveRaw);
+    float wheelRadFrac = (inp.partMeta.y > 0.01) ? (length(inp.localPos.yz) / inp.partMeta.y) : 0.0;
+    float3 paintedSrgb = applyVehiclePaint(inp.rgba.rgb, rough, metal, isCab, emissiveRaw, wheelRadFrac);
     float lumaS = dot(paintedSrgb, float3(0.299, 0.587, 0.114));
     float maxC  = max(paintedSrgb.r, max(paintedSrgb.g, paintedSrgb.b));
     float minC  = min(paintedSrgb.r, min(paintedSrgb.g, paintedSrgb.b));
@@ -378,8 +388,9 @@ OpaqueOut ps_opaque(VSOutput inp)
                      * lerp(0.85, 1.20, modBoost) * detailFade;
     float  albedoMod = 1.0 + grainCentered * albedoAmp + macroCentered * (0.045 * detailFade);
 
-    // Tasteful light work-site dust along very bottom chassis/tyre edges (keeps upper bodywork crisp factory paint)
-    float lowerBand = (1.0 - smoothstep(0.05, 0.44, lp.y)) * smoothstep(-0.35, 0.75, N.y) * (1.0 - isCab) * (1.0 - isChrome);
+    // Tasteful light work-site dust along lower chassis/tyre height (vehicle vertical space, never part-local lp.y!)
+    float vehHeight = inp.partMeta.x;
+    float lowerBand = (1.0 - smoothstep(0.05, 0.44, vehHeight)) * smoothstep(-0.35, 0.75, N.y) * (1.0 - isCab) * (1.0 - isChrome);
     float dustMask  = lowerBand * smoothstep(0.36, 0.74, macroVar) * (0.10 * isEnamel + 0.14 * isPowder + 0.18 * isRubber + 0.08 * isSteel);
 
     // Rich calibrated shadow floors (prevents ROPS cab roofs, buckets, booms & tyres from crushing to flat black!)
@@ -390,22 +401,22 @@ OpaqueOut ps_opaque(VSOutput inp)
     base = max(base, float3(darkFloor, darkFloor * 1.04, darkFloor * 1.10));
     base = lerp(base, float3(0.24, 0.20, 0.14) * (0.85 + 0.30 * fineGrain), dustMask);
 
-    // Screen-space subtle convex edge sheen (catches crisp highlights on ROPS roof ribs, bucket lips & bevels)
+    // Screen-space subtle convex edge wear (dark-steel wear on powder-coat avoids bright seam flashing on buckets)
     float3 dN_x = ddx_fine(N_geo);
     float3 dN_y = ddy_fine(N_geo);
     float  dP_l = sqrt(max(dot(w_dpx, w_dpx) + dot(w_dpy, w_dpy), 1e-8));
     float  curv = (dot(dN_x, w_dpx) + dot(dN_y, w_dpy)) / max(dP_l, 1e-4);
     float  convexEdge = smoothstep(0.05, 0.28, curv) * (1.0 - isRubber) * detailFade;
-    float  edgeBurnish = convexEdge * (0.16 * isPowder + 0.20 * isSteel + 0.06 * isEnamel) * smoothstep(0.25, 0.72, fineGrain);
-    base = lerp(base, lerp(float3(0.28, 0.30, 0.33), float3(0.48, 0.50, 0.52), isSteel), edgeBurnish * lerp(0.65, 1.0, modBoost));
+    float  edgeBurnish = convexEdge * (0.09 * isPowder + 0.18 * isSteel + 0.05 * isEnamel) * smoothstep(0.25, 0.72, fineGrain);
+    base = lerp(base, lerp(float3(0.11, 0.12, 0.14), float3(0.42, 0.44, 0.46), isSteel), edgeBurnish * lerp(0.55, 0.90, modBoost));
 
     // Per-role calibrated effective roughness & metalness
     float surfRough = clamp(
         rough + grainCentered * (0.04 * isEnamel + 0.08 * isPowder + 0.07 * isRubber + 0.09 * isSteel) * detailFade
-        + dustMask * 0.25 - edgeBurnish * 0.18,
+        + dustMask * 0.25 - edgeBurnish * 0.12,
         0.09, 0.94);
     float surfMetal = clamp(
-        metal + edgeBurnish * 0.35 - dustMask * 0.35,
+        metal + edgeBurnish * 0.22 - dustMask * 0.35,
         0.0, 0.96);
 
     float3 H = normalize(L + V);

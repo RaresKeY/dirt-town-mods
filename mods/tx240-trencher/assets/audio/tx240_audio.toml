@@ -1,0 +1,179 @@
+# ============================================================================
+# STRATA TX240 Tracked Rock Trencher — Authored Audio Bank & Spatial SFX
+# ============================================================================
+# All WAVs are 48 kHz mono signed 16-bit PCM synthesized clean-room via
+# physical/procedural DSP and mastered to -23.0 LUFS reference, -3.0 dB
+# oversampled true-peak ceiling (0.2 dB guard), neutral 25 Hz subsonic HPF,
+# and single-pass seeded TPDF dither.
+# 6.8L 6-cylinder turbo-diesel bank & spatial SFX calibrated to real tracked
+# trencher spectra (T1155, MT4500, T755 cabin; 100% original procedural DSP).
+# Continuous beds use conservative mix gains to preserve headroom for
+# rock-chain load changes, impacts, and OSHA warning cues.
+# ============================================================================
+
+schema = "dirt-town-vehicle-audio/v1"
+vehicle_id = "dt_trencher_tx240"
+
+[engine_bank]
+profile_id = "tx240_diesel_i6"
+contact_kind = "steel_tracks"
+bank_dir = "assets/audio/banks/tx240_diesel_i6"
+registration = "dt.engine_sounds::register_custom_bank"
+drivetrain_kind = "DT_ENG_DT_HYDROSTATIC"
+idle_rpm = 850.0
+mid_anchor_rpm = 1480.0
+high_anchor_rpm = 2120.0
+redline_rpm = 2200.0
+crank_rpm = 240.0
+engage_rpm = 1780.0
+shift_rpm = 2150.0
+top_speed_mps = 2.85
+max_boost_psi = 22.0
+turbo_spool_rate = 4.2
+spool_up_rate = 5.2
+engine_brake_rate = 3.6
+load_rpm_surge = 440.0
+has_cvt = true          # Drives twin-pump hydrostatic whine layer (cvt_belt_ext/cab.wav)
+has_turbo = true
+emitter_part = "chassis"
+emitter_offset_m = [0.0, 1.850, 1.350]
+
+[[sfx]]
+id = "chain_spin_idle"
+file = "assets/audio/sfx/tx240/chain_spin_idle_loop.wav"
+loop = true
+gain = 0.44
+min_dist_m = 2.5
+max_dist_m = 42.0
+emitter_part = "boom_assembly"
+emitter_offset_m = [0.0, 0.000, -1.950]
+
+[[sfx]]
+id = "chain_dig_earth"
+file = "assets/audio/sfx/tx240/chain_dig_earth_loop.wav"
+loop = true
+gain = 0.58
+min_dist_m = 3.0
+max_dist_m = 56.0
+emitter_part = "boom_assembly"
+emitter_offset_m = [0.0, -0.100, -3.100]
+
+[[sfx]]
+id = "chain_clutch_engage"
+file = "assets/audio/sfx/tx240/chain_clutch_engage.wav"
+loop = false
+gain = 0.80
+min_dist_m = 2.5
+max_dist_m = 42.0
+emitter_part = "boom_head_sprocket"
+emitter_offset_m = [0.0, 0.0, 0.0]
+
+[[sfx]]
+id = "conveyor_belt"
+file = "assets/audio/sfx/tx240/conveyor_belt_loop.wav"
+loop = true
+gain = 0.42
+min_dist_m = 2.5
+max_dist_m = 38.0
+emitter_part = "conveyor_frame"
+emitter_offset_m = [0.0, 0.340, 0.0]
+
+[[sfx]]
+id = "hyd_boom_raise"
+file = "assets/audio/sfx/tx240/hyd_boom_raise_loop.wav"
+loop = true
+gain = 0.42
+min_dist_m = 2.0
+max_dist_m = 30.0
+emitter_part = "lift_cyl_barrel_l"
+emitter_offset_m = [0.0, -0.150, -0.550]
+
+[[sfx]]
+id = "hyd_boom_lower"
+file = "assets/audio/sfx/tx240/hyd_boom_lower_loop.wav"
+loop = true
+gain = 0.36
+min_dist_m = 2.0
+max_dist_m = 26.0
+emitter_part = "lift_cyl_barrel_l"
+emitter_offset_m = [0.0, -0.150, -0.550]
+
+[[sfx]]
+id = "hyd_relief_stall"
+file = "assets/audio/sfx/tx240/hyd_relief_stall_loop.wav"
+loop = true
+gain = 0.48
+min_dist_m = 2.5
+max_dist_m = 34.0
+emitter_part = "chassis"
+emitter_offset_m = [-0.620, 1.920, -1.290]
+
+[[sfx]]
+id = "boom_ground_thud"
+file = "assets/audio/sfx/tx240/boom_ground_thud.wav"
+loop = false
+gain = 0.88
+min_dist_m = 3.5
+max_dist_m = 62.0
+emitter_part = "boom_assembly"
+emitter_offset_m = [0.0, -0.150, -3.650]
+
+[[sfx]]
+id = "cab_door_open"
+file = "assets/audio/sfx/tx240/cab_door_open.wav"
+loop = false
+gain = 0.65
+min_dist_m = 1.5
+max_dist_m = 18.0
+emitter_part = "cab_door"
+emitter_offset_m = [0.0, 0.0, -0.550]
+
+[[sfx]]
+id = "cab_door_close"
+file = "assets/audio/sfx/tx240/cab_door_close.wav"
+loop = false
+gain = 0.72
+min_dist_m = 1.5
+max_dist_m = 20.0
+emitter_part = "cab_door"
+emitter_offset_m = [0.0, 0.0, -0.550]
+
+[[sfx]]
+id = "safety_lock_latch"
+file = "assets/audio/sfx/tx240/safety_lock_latch.wav"
+loop = false
+gain = 0.58
+min_dist_m = 1.0
+max_dist_m = 12.0
+emitter_part = "safety_lock_bar"
+emitter_offset_m = [0.0, 0.0, 0.200]
+
+[[sfx]]
+id = "wiper_sweep"
+file = "assets/audio/sfx/tx240/wiper_sweep.wav"
+loop = false
+gain = 0.45
+min_dist_m = 1.0
+max_dist_m = 12.0
+emitter_part = "wiper_front"
+emitter_offset_m = [-0.200, 0.250, 0.0]
+
+[[sfx]]
+id = "backup_alarm_beep"
+file = "assets/audio/sfx/tx240/backup_alarm_beep_loop.wav"
+loop = true
+gain = 0.52
+min_dist_m = 3.5
+max_dist_m = 58.0
+emitter_part = "chassis"
+emitter_offset_m = [0.0, 1.750, -2.050]
+
+[[sfx]]
+id = "tx240_horn"
+file = "assets/audio/sfx/tx240/tx240_horn.wav"
+loop = false
+gain = 0.85
+min_dist_m = 4.0
+max_dist_m = 75.0
+emitter_part = "rops_cab"
+emitter_offset_m = [0.0, 1.550, 0.650]

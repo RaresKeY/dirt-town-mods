@@ -39,9 +39,10 @@ inline bool parse_pcm16_wav(const uint8_t* data, size_t size, WavClip& out) {
 inline float sample_loop_linear(const WavClip& c, double phase) {
     if (!c.samples || c.count < 2u) return 0.0f;
     const uint32_t n = c.count;
-    const uint32_t i0 = static_cast<uint32_t>(phase) % n;
-    const uint32_t i1 = (i0 + 1u) % n;
-    const float t = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
+    const uint32_t ip = static_cast<uint32_t>(phase);
+    const uint32_t i0 = (ip < n) ? ip : (ip % n);
+    const uint32_t i1 = (i0 + 1u < n) ? (i0 + 1u) : 0u;
+    const float t = static_cast<float>(phase - static_cast<double>(ip));
     constexpr float kInv = 1.0f / 32768.0f;
     return (static_cast<float>(c.samples[i0]) * (1.0f - t) + static_cast<float>(c.samples[i1]) * t) * kInv;
 }

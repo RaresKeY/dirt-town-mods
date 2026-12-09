@@ -25,6 +25,18 @@ enum class SkidControlLayout : uint8_t {
     DualStickIso = 4u,
 };
 
+inline const char* skid_layout_name(SkidControlLayout l) {
+    static constexpr const char* kNames[5] = {
+        "Layout: DirtTown Dozer",
+        "Layout: FarmSim Mouse",
+        "Layout: Track Levers",
+        "Layout: Pad Hold LB",
+        "Layout: Dual-Stick ISO",
+    };
+    const uint8_t idx = static_cast<uint8_t>(l);
+    return kNames[idx < 5u ? idx : 0u];
+}
+
 enum class WiperMode : uint8_t {
     Off = 0u,
     Intermittent = 1u,
@@ -76,7 +88,6 @@ struct VehicleOperatorState {
     uint8_t lap_bar_up_target = 0u;
     uint8_t hydraulics_interlocked = 0u;
     uint8_t horn_active = 0u;
-    uint8_t pad_work_latched = 0u;
     uint8_t roof_lightbar_on = 1u;
 
     float lap_bar_rad = 0.0f;          // 0 = down (unlocked), +1.15 rad = raised (BICS locked!)
@@ -90,9 +101,14 @@ struct VehicleOperatorState {
     float pedal_l_rad = 0.0f;
     float pedal_r_rad = 0.0f;
     float prev_lift_rad = 0.0f;
-    // Air-ride operator seat suspension (matches Dirt Town dozer.toml: seat_hz=1.6, seat_damping=0.35, travel=0.025m)
+    // Time-based warning beacon clock & rotor phase (decoupled from render-FPS sim_tick, gated on light_mode >= 2)
+    float beacon_clock_s = 0.0f;
+    float beacon_phase_rad = 0.0f;
+    // Air-ride operator seat suspension (stepped at fixed 120 Hz and interpolated for display)
     float seat_heave_m = 0.0f;
+    float prev_seat_heave_m = 0.0f;
     float seat_heave_vel = 0.0f;
+    float filtered_chassis_accel_y = 0.0f;
 
     void reset_defaults() {
         layout = SkidControlLayout::ClassicKb;
@@ -106,7 +122,6 @@ struct VehicleOperatorState {
         lap_bar_up_target = 0u;
         hydraulics_interlocked = 0u;
         horn_active = 0u;
-        pad_work_latched = 0u;
         roof_lightbar_on = 1u;
         lap_bar_rad = 0.0f;
         wiper_angle_rad = 0.0f;
@@ -115,17 +130,25 @@ struct VehicleOperatorState {
         joy_l_pitch = joy_l_roll = joy_r_pitch = joy_r_roll = 0.0f;
         pedal_l_rad = pedal_r_rad = 0.0f;
         prev_lift_rad = 0.0f;
+        beacon_clock_s = 0.0f;
+        beacon_phase_rad = 0.0f;
         seat_heave_m = 0.0f;
+        prev_seat_heave_m = 0.0f;
         seat_heave_vel = 0.0f;
+        filtered_chassis_accel_y = 0.0f;
     }
 
-    /* Step air-ride seat suspension spring-damper from chassis vertical acceleration. */
+    /* Step air-ride seat suspension spring-damper at fixed substep dt from low-pass filtered vertical accel. */
     void step_seat_suspension(float chassis_accel_y, float dt) {
-        const float sdt = clampf(dt, 1.0f / 240.0f, 0.05f);
+        if (!isfinite_f(dt) || dt <= 0.0f) return;
+        const float sdt = clampf(dt, 1e-5f, 0.05f);
+        prev_seat_heave_m = seat_heave_m;
         constexpr float kOmega = kTwoPi * 1.6f; // 1.6 Hz natural seat frequency
         constexpr float kZeta  = 0.42f;         // Cushioned industrial air-ride damping
         constexpr float kMaxTravel = 0.025f;    // +/- 2.5 cm vertical travel
-        const float drive_a = clampf(-chassis_accel_y * 0.45f, -6.0f, 6.0f);
+        const float raw_ay = isfinite_f(chassis_accel_y) ? clampf(chassis_accel_y, -25.0f, 25.0f) : 0.0f;
+        filtered_chassis_accel_y = exp_smooth(filtered_chassis_accel_y, raw_ay, 18.0f, sdt);
+        const float drive_a = clampf(-filtered_chassis_accel_y * 0.45f, -6.0f, 6.0f);
         const float a = drive_a - (kOmega * kOmega) * seat_heave_m - (2.0f * kZeta * kOmega) * seat_heave_vel;
         seat_heave_vel += a * sdt;
         seat_heave_m += seat_heave_vel * sdt;
@@ -145,26 +168,37 @@ struct VehicleOperatorState {
      * Returns true on wiper stroke reversal (triggers wiper_sweep SFX). */
     bool step_cab_mechanisms(float drive_cmd, float steer_cmd,
                              float boom_cmd, float bucket_cmd, float brake_cmd, float dt) {
+        if (!isfinite_f(dt) || dt <= 0.0f) return false;
+        dt = clampf(dt, 1e-5f, 0.05f);
+
         const float lap_goal = (lap_bar_up_target != 0u) ? (66.0f * kDegToRad) : 0.0f;
         lap_bar_rad = ramp_towards(lap_bar_rad, lap_goal, dt, 0.40f, 0.35f);
         hydraulics_interlocked = (lap_bar_rad > 0.18f) ? 1u : 0u;
 
-        // Smooth joystick & pedal visualization in cab
+        // Time-based beacon clock & rotor spin (strictly gated on light_mode >= 2)
+        beacon_clock_s = wrap_mod(beacon_clock_s + dt, 3600.0f);
+        if (light_mode >= 2u) {
+            beacon_phase_rad = wrap_pi(beacon_phase_rad + 7.5f * dt);
+        }
+
+        // Smooth joystick & pedal visualization in cab (+X left, +Y up, +Z forward):
+        //   steer > 0 (left) -> Rz(-roll) tilts top toward +X left
+        //   boom  > 0 (raise)-> Rx(-pitch) tilts top back toward -Z operator
         const float eff_drive  = hydraulics_interlocked ? 0.0f : drive_cmd;
         const float eff_steer  = hydraulics_interlocked ? 0.0f : steer_cmd;
         const float eff_boom   = hydraulics_interlocked ? 0.0f : boom_cmd;
         const float eff_bucket = hydraulics_interlocked ? 0.0f : bucket_cmd;
-        joy_l_pitch = exp_smooth(joy_l_pitch, clampf(eff_drive, -1.0f, 1.0f) * 0.28f, 14.0f, dt);
-        joy_l_roll  = exp_smooth(joy_l_roll,  clampf(eff_steer, -1.0f, 1.0f) * 0.24f, 14.0f, dt);
-        joy_r_pitch = exp_smooth(joy_r_pitch, clampf(eff_boom, -1.0f, 1.0f) * 0.28f, 14.0f, dt);
-        joy_r_roll  = exp_smooth(joy_r_roll,  clampf(eff_bucket, -1.0f, 1.0f) * 0.24f, 14.0f, dt);
-        pedal_l_rad = exp_smooth(pedal_l_rad, clampf(brake_cmd, 0.0f, 1.0f) * 0.32f, 16.0f, dt);
-        pedal_r_rad = exp_smooth(pedal_r_rad, absf(eff_drive) * 0.30f, 16.0f, dt);
+        joy_l_pitch = exp_smooth(joy_l_pitch,  clampf(eff_drive,  -1.0f, 1.0f) * 0.28f, 14.0f, dt);
+        joy_l_roll  = exp_smooth(joy_l_roll,  -clampf(eff_steer,  -1.0f, 1.0f) * 0.24f, 14.0f, dt);
+        joy_r_pitch = exp_smooth(joy_r_pitch, -clampf(eff_boom,   -1.0f, 1.0f) * 0.28f, 14.0f, dt);
+        joy_r_roll  = exp_smooth(joy_r_roll,   clampf(eff_bucket, -1.0f, 1.0f) * 0.24f, 14.0f, dt);
+        pedal_l_rad = exp_smooth(pedal_l_rad,  clampf(brake_cmd,   0.0f, 1.0f) * 0.32f, 16.0f, dt);
+        pedal_r_rad = exp_smooth(pedal_r_rad,  absf(eff_drive) * 0.30f, 16.0f, dt);
 
-        // Windshield wiper sweep (Off / Intermittent 3.5s / Continuous 1.15s)
+        // Windshield wiper sweep bounded to [0.0 .. 0.66] rad so blade stays strictly inside front glass
         bool wiper_stroke_event = false;
         if (wiper_mode == static_cast<uint8_t>(WiperMode::Off)) {
-            wiper_angle_rad = ramp_towards(wiper_angle_rad, 0.0f, dt, 0.45f, 0.45f);
+            wiper_angle_rad = clampf(ramp_towards(wiper_angle_rad, 0.0f, dt, 0.45f, 0.45f), 0.0f, 0.66f);
             wiper_dir_prev = 0;
         } else {
             wiper_clock_s += dt;
@@ -175,14 +209,14 @@ struct VehicleOperatorState {
             int8_t cur_dir = 0;
             if (phase < sweep_dur) {
                 const float u = phase / sweep_dur; // 0..1 out and back
-                goal_w = (0.5f - 0.5f * cosf_fast(u * kTwoPi)) * (72.0f * kDegToRad);
+                goal_w = (0.5f - 0.5f * cosf_fast(u * kTwoPi)) * 0.66f;
                 cur_dir = (u < 0.5f) ? 1 : -1;
             }
             if (cur_dir != 0 && cur_dir != wiper_dir_prev) {
                 wiper_stroke_event = true;
             }
             wiper_dir_prev = cur_dir;
-            wiper_angle_rad = exp_smooth(wiper_angle_rad, goal_w, 22.0f, dt);
+            wiper_angle_rad = clampf(exp_smooth(wiper_angle_rad, goal_w, 22.0f, dt), 0.0f, 0.66f);
         }
         return wiper_stroke_event;
     }
@@ -196,15 +230,17 @@ inline void apply_skidsteer_articulation_pose(
     float lift_up_rad,
     float bucket_dump_rad,
     const VehicleOperatorState& op,
-    ArrangementPose& pose) {
+    ArrangementPose& pose,
+    const float* seat_heave_override_m = nullptr) {
     // Part indices from init_skidsteer_blueprint() (verified 1:1 with skidsteer_compact.qh4m):
     //   4=lift_cyl_rod_l, 5=lift_cyl_rod_r, 8=tilt_cyl_rod, 9=tilt_cyl_barrel,
-    //   10=lift_cyl_barrel_l, 11=lift_cyl_barrel_r, 14=wiper_arm,
-    //   16=joystick_l, 17=joystick_r, 18=lap_bar, 19=pedal_l, 20=pedal_r
+    //   10=lift_cyl_barrel_l, 11=lift_cyl_barrel_r, 14=wiper_arm, 15=cab_seat,
+    //   16=joystick_l, 17=joystick_r, 18=lap_bar, 19=pedal_l, 20=pedal_r, 21=warning_beacon
     if (def.part_count < 26u) return;
 
     const SkidsteerHydraulicPose hyd = solve_skidsteer_hydraulics(lift_up_rad, bucket_dump_rad);
     const Vec3 ax_x{1.0f, 0.0f, 0.0f};
+    const Vec3 ax_y{0.0f, 1.0f, 0.0f};
     const Vec3 ax_z{0.0f, 0.0f, 1.0f};
 
     pose.local_delta[10].rot = quat_from_axis_angle(ax_x, hyd.lift_barrel_rx_rad);
@@ -214,14 +250,16 @@ inline void apply_skidsteer_articulation_pose(
     pose.local_delta[9].rot  = quat_from_axis_angle(ax_x, hyd.tilt_barrel_local_rx_rad);
     pose.local_delta[8].rot  = quat_from_axis_angle(ax_x, hyd.tilt_rod_local_rx_rad);
 
-    // Cab controls, air-ride seat heave (part 15), & wiper (coaxial windshield normal from skidsteer_compact.qh4m)
-    pose.local_delta[14].rot = quat_from_axis_angle({0.0f, 0.26312f, 0.96476f}, op.wiper_angle_rad);
-    pose.local_delta[15].pos = {0.0f, op.seat_heave_m, 0.0f};
+    // Cab controls, interpolated air-ride seat heave (part 15), wiper (part 14, parked flush along left A-pillar at +0.74 rad), & gated beacon (part 21)
+    const float heave_y = seat_heave_override_m ? *seat_heave_override_m : op.seat_heave_m;
+    pose.local_delta[14].rot = quat_from_axis_angle({0.0f, 0.26312f, 0.96476f}, 0.74f - op.wiper_angle_rad);
+    pose.local_delta[15].pos = {0.0f, heave_y, 0.0f};
     pose.local_delta[16].rot = quat_mul(quat_from_axis_angle(ax_x, op.joy_l_pitch), quat_from_axis_angle(ax_z, op.joy_l_roll));
     pose.local_delta[17].rot = quat_mul(quat_from_axis_angle(ax_x, op.joy_r_pitch), quat_from_axis_angle(ax_z, op.joy_r_roll));
     pose.local_delta[18].rot = quat_from_axis_angle(ax_x, -op.lap_bar_rad);
     pose.local_delta[19].rot = quat_from_axis_angle(ax_x, op.pedal_l_rad);
     pose.local_delta[20].rot = quat_from_axis_angle(ax_x, op.pedal_r_rad);
+    pose.local_delta[21].rot = quat_from_axis_angle(ax_y, op.beacon_phase_rad);
 
     pose.evaluate(def);
 }

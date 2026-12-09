@@ -116,6 +116,15 @@ static constexpr ClipSeatAnchors kClipDriveExcavator = {
     {-0.0416f,-0.0477f,  0.5224f },
 };
 
+static constexpr ClipSeatAnchors kClipDriveDozer = {
+    "Drive_Dozer",
+    { 0.0000f, 0.3437f, -0.1135f },
+    { 0.1745f, 0.7045f, -0.1741f },
+    {-0.1746f, 0.7045f, -0.1741f },
+    { 0.0136f,-0.0691f,  0.5286f },
+    {-0.1736f,-0.0832f,  0.5580f },
+};
+
 static constexpr ClipSeatAnchors kClipDriveDefault = {
     "Drive",
     { 0.0000f, 0.5473f, -0.0823f },
@@ -196,6 +205,8 @@ inline void build_vehicle_seat_pose(
     for (size_t k = 0u; k < 0x3F8u; ++k) raw[k] = 0u;
 
     // Canonical vehicle frame is already right-handed (+X left, +Y up, +Z forward) == avatar seat frame!
+    // avatar_pose_prep executes inside World::step at fixed tick T; Dirt Town's World::interpolate_for_render
+    // SLERP/LERPs the resulting seat pose from T-1 to T via *g_render_interp_alpha, matching display_pos()/rot() 1:1.
     const Mat3 basis = quat_to_mat3(v.rot);
     const Vec3 vl = basis.right();   // +X = avatar left
     const Vec3 vu = basis.up();      // +Y = avatar up
@@ -205,10 +216,12 @@ inline void build_vehicle_seat_pose(
     out.fwd[0] = vf.x; out.fwd[1] = vf.y; out.fwd[2] = vf.z; out.fwd[3] = 0.0f;
     out.r3[3]  = 1.0f;
 
-    const bool is_buggy = cstr_eq(bp.id, "dt_buggy_maverick");
-    const bool is_skid  = cstr_eq(bp.id, "dt_skidsteer_compact");
+    const bool is_buggy    = cstr_eq(bp.id, "dt_buggy_maverick");
+    const bool is_skid     = cstr_eq(bp.id, "dt_skidsteer_compact");
+    const bool is_trencher = cstr_eq(bp.id, "dt_trencher_tx240");
     const ClipSeatAnchors& clip = is_buggy ? kClipDriveTruck
-                                : (is_skid ? kClipDriveExcavator : kClipDriveDefault);
+                                : (is_skid ? kClipDriveExcavator
+                                : (is_trencher ? kClipDriveDozer : kClipDriveDefault));
 
     // Desired Hips position in vehicle space (tracks air-ride cab_seat heave on S70 automatically).
     Vec3 desired_hips_v{0.0f, 0.70f, 0.0f};
@@ -270,6 +283,20 @@ inline void build_vehicle_seat_pose(
         grip_rad = 0.019f;
         lf_v = v.pose.point_in_vehicle_space(19u, {0.0f, 0.055f, 0.105f});
         rf_v = v.pose.point_in_vehicle_space(20u, {0.0f, 0.055f, 0.105f});
+    } else if (is_trencher && bp.arrangement.part_count >= tx240_cfg::kPartCount) {
+        // STRATA TX240 Tracked Rock Trencher: solved ergonomic ISO joysticks (parts 37, 38)
+        // and floor pedals (parts 40, 41) verified by dt-mod-tools solve-ergonomics (Drive_Dozer).
+        lh_v = v.pose.point_in_vehicle_space(tx240_cfg::kPartJoystickL, tx240_cfg::kJoystickLGripLocal);
+        rh_v = v.pose.point_in_vehicle_space(tx240_cfg::kPartJoystickR, tx240_cfg::kJoystickRGripLocal);
+        bar_ax_l = normalize_or(v.pose.dir_in_vehicle_space(tx240_cfg::kPartJoystickL, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
+        bar_ax_r = normalize_or(v.pose.dir_in_vehicle_space(tx240_cfg::kPartJoystickR, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
+        back_l = { 0.8500f, 0.0000f, -0.5268f};
+        back_r = {-0.8500f, 0.0000f, -0.5268f};
+        pole_l = { 0.6515f, -0.5513f, -0.5212f};
+        pole_r = {-0.6515f, -0.5513f, -0.5212f};
+        grip_rad = 0.020f;
+        lf_v = v.pose.point_in_vehicle_space(tx240_cfg::kPartPedalL, tx240_cfg::kPedalPadLocal);
+        rf_v = v.pose.point_in_vehicle_space(tx240_cfg::kPartPedalR, tx240_cfg::kPedalPadLocal);
     }
 
     fill_hand_grip_ik(out.left_hand,  lh_v - seat_origin_v, bar_ax_l, back_l, pole_l, grip_rad, 1.0f);

@@ -180,6 +180,175 @@ struct HeliState {
     Vec3d cam_pos{0.0, 2.0, 12.0};
     bool cam_initialized = false;
 
+    // Previous fixed-tick (T-1) snapshot & engine-alpha interpolated render pose (matches Dirt Town World::interpolate_for_render)
+    Vec3d prev_pos{0.0, 0.0, 0.0};
+    Mat3 prev_basis = Mat3::identity();
+    float prev_heading_rad = 0.0f;
+    float prev_pitch_rad = 0.0f;
+    float prev_bank_rad = 0.0f;
+    float prev_altitude_agl = 0.0f;
+    float prev_main_rotor_phase = 0.0f;
+    float prev_tail_rotor_phase = 0.0f;
+    float prev_disc_pitch = 0.0f;
+    float prev_disc_roll = 0.0f;
+    float prev_door_frac = 0.0f;
+    float prev_door_handle_frac = 0.0f;
+    float prev_wiper_sweep = 0.0f;
+    float prev_cyclic_pitch = 0.0f;
+    float prev_cyclic_roll = 0.0f;
+    float prev_collective = 0.0f;
+    float prev_pedal_cmd = 0.0f;
+    bool has_prev_pose = false;
+
+    Vec3d render_pos{0.0, 0.0, 0.0};
+    Mat3 render_basis = Mat3::identity();
+    float render_heading_rad = 0.0f;
+    float render_pitch_rad = 0.0f;
+    float render_bank_rad = 0.0f;
+    float render_altitude_agl = 0.0f;
+    float render_main_rotor_phase = 0.0f;
+    float render_tail_rotor_phase = 0.0f;
+    float render_disc_pitch = 0.0f;
+    float render_disc_roll = 0.0f;
+    float render_door_frac = 0.0f;
+    float render_door_handle_frac = 0.0f;
+    float render_wiper_sweep = 0.0f;
+    float render_cyclic_pitch = 0.0f;
+    float render_cyclic_roll = 0.0f;
+    float render_collective = 0.0f;
+    float render_pedal_cmd = 0.0f;
+    bool has_render_pose = false;
+
+    void snapshot_prev() {
+        prev_pos = pos;
+        prev_basis = basis;
+        prev_heading_rad = heading_rad;
+        prev_pitch_rad = pitch_rad;
+        prev_bank_rad = bank_rad;
+        prev_altitude_agl = altitude_agl;
+        prev_main_rotor_phase = main_rotor_phase;
+        prev_tail_rotor_phase = tail_rotor_phase;
+        prev_disc_pitch = disc_pitch;
+        prev_disc_roll = disc_roll;
+        prev_door_frac = door_frac;
+        prev_door_handle_frac = door_handle_frac;
+        prev_wiper_sweep = wiper_sweep;
+        prev_cyclic_pitch = cyclic_pitch;
+        prev_cyclic_roll = cyclic_roll;
+        prev_collective = collective;
+        prev_pedal_cmd = pedal_cmd;
+        has_prev_pose = true;
+    }
+
+    void snap_render_pose() {
+        snapshot_prev();
+        has_render_pose = false;
+    }
+
+    static float interp_rotor_phase(float prev_p, float curr_p, float a) {
+        float target = curr_p;
+        if (target < prev_p) target += kTau;
+        return fposmod(lerpf(prev_p, target, a), kTau);
+    }
+
+    // Evaluate smooth render pose at Dirt Town's live engine render_interp_alpha in [0..1].
+    // Mirrors Dirt Town's 3.0 m/tick (d2 > 9.0) snap guard so pad summons / teleports never streak.
+    void update_render_pose(float engine_alpha) {
+        if (!spawned) { has_render_pose = false; return; }
+        const float a = clampf(engine_alpha, 0.0f, 1.0f);
+        const Vec3 dp{
+            static_cast<float>(pos.x - prev_pos.x),
+            static_cast<float>(pos.y - prev_pos.y),
+            static_cast<float>(pos.z - prev_pos.z),
+        };
+        const bool snap = !has_prev_pose || a >= 1.0f || dot(dp, dp) > 9.0f;
+        if (snap) {
+            render_pos = pos;
+            render_basis = basis;
+            render_heading_rad = heading_rad;
+            render_pitch_rad = pitch_rad;
+            render_bank_rad = bank_rad;
+            render_altitude_agl = altitude_agl;
+            render_main_rotor_phase = main_rotor_phase;
+            render_tail_rotor_phase = tail_rotor_phase;
+            render_disc_pitch = disc_pitch;
+            render_disc_roll = disc_roll;
+            render_door_frac = door_frac;
+            render_door_handle_frac = door_handle_frac;
+            render_wiper_sweep = wiper_sweep;
+            render_cyclic_pitch = cyclic_pitch;
+            render_cyclic_roll = cyclic_roll;
+            render_collective = collective;
+            render_pedal_cmd = pedal_cmd;
+            has_render_pose = true;
+            return;
+        }
+        render_pos = lerp_vec3d(prev_pos, pos, a);
+        render_basis = mat3_slerp(prev_basis, basis, a);
+        render_heading_rad = lerp_angle(prev_heading_rad, heading_rad, a);
+        render_pitch_rad = lerpf(prev_pitch_rad, pitch_rad, a);
+        render_bank_rad = lerpf(prev_bank_rad, bank_rad, a);
+        render_altitude_agl = lerpf(prev_altitude_agl, altitude_agl, a);
+        render_main_rotor_phase = interp_rotor_phase(prev_main_rotor_phase, main_rotor_phase, a);
+        render_tail_rotor_phase = interp_rotor_phase(prev_tail_rotor_phase, tail_rotor_phase, a);
+        render_disc_pitch = lerpf(prev_disc_pitch, disc_pitch, a);
+        render_disc_roll = lerpf(prev_disc_roll, disc_roll, a);
+        render_door_frac = lerpf(prev_door_frac, door_frac, a);
+        render_door_handle_frac = lerpf(prev_door_handle_frac, door_handle_frac, a);
+        render_wiper_sweep = lerpf(prev_wiper_sweep, wiper_sweep, a);
+        render_cyclic_pitch = lerpf(prev_cyclic_pitch, cyclic_pitch, a);
+        render_cyclic_roll = lerpf(prev_cyclic_roll, cyclic_roll, a);
+        render_collective = lerpf(prev_collective, collective, a);
+        render_pedal_cmd = lerpf(prev_pedal_cmd, pedal_cmd, a);
+        has_render_pose = true;
+    }
+
+    Vec3d display_pos() const { return has_render_pose ? render_pos : pos; }
+    Mat3 display_basis() const { return has_render_pose ? render_basis : basis; }
+    float display_heading_rad() const { return has_render_pose ? render_heading_rad : heading_rad; }
+    float display_pitch_rad() const { return has_render_pose ? render_pitch_rad : pitch_rad; }
+    float display_bank_rad() const { return has_render_pose ? render_bank_rad : bank_rad; }
+    float display_altitude_agl() const { return has_render_pose ? render_altitude_agl : altitude_agl; }
+    float display_main_rotor_phase() const { return has_render_pose ? render_main_rotor_phase : main_rotor_phase; }
+    float display_tail_rotor_phase() const { return has_render_pose ? render_tail_rotor_phase : tail_rotor_phase; }
+    float display_pedal_cmd() const { return has_render_pose ? render_pedal_cmd : pedal_cmd; }
+
+    Vec3d display_local_to_world(const Vec3& local_pt) const {
+        const Vec3d dp = display_pos();
+        const Vec3 w = display_basis().mul(local_pt);
+        return {dp.x + w.x, dp.y + w.y, dp.z + w.z};
+    }
+
+    // Apply full-refresh-rate camera orbit & zoom in hook_update_camera (decoupled from 60 Hz physics tick!).
+    void apply_render_camera_look(float mouse_dx, float mouse_dy, float mouse_wheel,
+                                  float orbit_x, float orbit_y, bool allow_mouse_orbit,
+                                  bool invert_mouse_y, float dt) {
+        if (!occupied) return;
+        const float rdt = clampf(dt, 0.0f, 0.05f);
+        if (allow_mouse_orbit) {
+            const float mdy_cam = invert_mouse_y ? -mouse_dy : mouse_dy;
+            if (cab_camera) {
+                cab_look_yaw = clampf(cab_look_yaw - mouse_dx * 0.0024f, -1.35f, 1.35f);
+                cab_look_pitch = clampf(cab_look_pitch - mdy_cam * 0.0024f, -0.85f, 0.75f);
+            } else {
+                chase_yaw_offset = wrap_pi(chase_yaw_offset + mouse_dx * 0.0026f);
+                chase_pitch_rad = clampf(chase_pitch_rad + mdy_cam * 0.0024f, -0.18f, 1.28f);
+            }
+        }
+        if (absf(orbit_x) > 0.05f || absf(orbit_y) > 0.05f) {
+            if (cab_camera) {
+                cab_look_yaw = clampf(cab_look_yaw - orbit_x * 1.9f * rdt, -1.35f, 1.35f);
+                cab_look_pitch = clampf(cab_look_pitch + orbit_y * 1.5f * rdt, -0.85f, 0.75f);
+            } else {
+                chase_yaw_offset = wrap_pi(chase_yaw_offset + orbit_x * 2.1f * rdt);
+                chase_pitch_rad = clampf(chase_pitch_rad - orbit_y * 1.4f * rdt, -0.18f, 1.28f);
+            }
+        }
+        if (!cab_camera && absf(mouse_wheel) > 0.01f) {
+            chase_distance = clampf(chase_distance * (1.0f - mouse_wheel * 0.10f), 6.5f, 34.0f);
+        }
+    }
+
     // External sling-load force/torque (world N / N*m around CG) populated each tick before step()
     Vec3 ext_force{0.0f, 0.0f, 0.0f};
     Vec3 ext_torque_world{0.0f, 0.0f, 0.0f};
@@ -247,6 +416,7 @@ struct HeliState {
         spawned = true;
         cam_initialized = false;
         extract_angles();
+        snap_render_pose();
     }
 
     // Restore an exact saved 3D pose (preserving elevated altitude and non-level pitch/roll).
@@ -285,6 +455,7 @@ struct HeliState {
         spawned = true;
         cam_initialized = false;
         extract_angles();
+        snap_render_pose();
     }
 
     void extract_angles() {
@@ -333,6 +504,7 @@ struct HeliState {
     void step(float dt, const ControlSnapshot& in, GroundQueryFn ground_fn, void* user,
               ObstacleRayFn obstacle_fn = nullptr, void* obstacle_user = nullptr) {
         dt = clampf(dt, 0.001f, 0.05f);
+        has_render_pose = false;
         sim_clock += dt;
         last_touchdown_speed = 0.0f;
         last_strike_intensity = 0.0f;
@@ -706,6 +878,7 @@ struct HeliState {
     // Advance visual & audio telemetry for remote MP proxy helicopters driven by replicated state.
     void step_remote_proxy(float dt, bool remote_occupied, GroundQueryFn ground_fn, void* user) {
         dt = clampf(dt, 0.001f, 0.05f);
+        has_render_pose = false;
         sim_clock += dt;
         last_touchdown_speed = 0.0f;
         last_strike_intensity = 0.0f;
@@ -786,14 +959,18 @@ struct HeliState {
     }
 
     // Compute smooth Chase or Pilot Cab camera pose matching Dirt Town's Camera struct!
+    // Uses engine-alpha interpolated pose + velocity feed-forward chase tracking (zero high-speed shudder!).
     void compute_camera(float dt, GroundQueryFn ground_fn, void* user,
                         double out_pos[3], float& out_yaw, float& out_pitch, float& out_roll, float& out_fov) {
+        const Mat3 r_basis = display_basis();
+        const float r_heading = display_heading_rad();
+
         if (cab_camera) {
             // Pilot (-0.44) or Co-Pilot (+0.44) eye seated cleanly inside the CRS Quartz QH-400 cockpit,
             // looking at the 6-pack & center stack cleanly clear of seat backrest (-0.29) and top visor!
-            Vec3d eye = local_to_world(cab_eye_local_pos(local_seat));
+            Vec3d eye = display_local_to_world(cab_eye_local_pos(local_seat));
             Mat3 look_local = Mat3::rot_y(cab_look_yaw).mul(Mat3::rot_x(cab_look_pitch));
-            Mat3 look_world = basis.mul(look_local);
+            Mat3 look_world = r_basis.mul(look_local);
             Vec3 fwd = -look_world.c2;
             out_pos[0] = eye.x;
             out_pos[1] = eye.y;
@@ -820,13 +997,13 @@ struct HeliState {
             return;
         }
 
-        // Smooth Dirt Town orbital Chase camera!
-        // Auto-follow helicopter heading gently in forward cruise unless user is actively orbiting.
+        // Smooth Dirt Town orbital Chase camera with velocity feed-forward (zero high-speed lag/shudder!).
+        const float sdt = clampf(dt, 0.0f, 0.05f);
         float speed_follow = smoothstep(5.0f, 18.0f, horizontal_speed);
-        chase_yaw_offset = exp_smooth(chase_yaw_offset, 0.0f, 0.45f * speed_follow, dt);
+        chase_yaw_offset = exp_smooth(chase_yaw_offset, 0.0f, 0.45f * speed_follow, sdt);
 
-        float cam_yaw = wrap_pi(-heading_rad + chase_yaw_offset);
-        Vec3d aim = local_to_world({0.0f, 1.85f, 0.25f});
+        float cam_yaw = wrap_pi(-r_heading + chase_yaw_offset);
+        Vec3d aim = display_local_to_world({0.0f, 1.85f, 0.25f});
         float cp = cosf_fast(chase_pitch_rad);
         float sp = sinf_fast(chase_pitch_rad);
         // Dirt Town Camera fwd = (sin(yaw)*cos(p), sin(p), -cos(yaw)*cos(p)) -> back vector is (-sin(yaw)*cp, +sp, +cos(yaw)*cp)
@@ -842,11 +1019,21 @@ struct HeliState {
             if (cg.water_y > cg.ground_y && cg.water_y > -1e20f) floor_y = cg.water_y + 1.5f;
             if (desired.y < static_cast<double>(floor_y)) desired.y = static_cast<double>(floor_y);
         }
-        if (!cam_initialized) {
+        const Vec3 cam_jump{
+            static_cast<float>(desired.x - cam_pos.x),
+            static_cast<float>(desired.y - cam_pos.y),
+            static_cast<float>(desired.z - cam_pos.z),
+        };
+        if (!cam_initialized || dot(cam_jump, cam_jump) > 2500.0f) {
             cam_pos = desired;
             cam_initialized = true;
         } else {
-            float alpha = 1.0f - expf_fast(-11.0f * dt);
+            // Velocity feed-forward cancels high-speed steady lag & frame-dt shudder completely,
+            // while residual damping preserves gentle orbital chase ease during turns and flares!
+            cam_pos.x += static_cast<double>(vel.x * sdt);
+            cam_pos.y += static_cast<double>(vel.y * sdt);
+            cam_pos.z += static_cast<double>(vel.z * sdt);
+            float alpha = 1.0f - expf_fast(-14.0f * sdt);
             cam_pos.x += (desired.x - cam_pos.x) * alpha;
             cam_pos.y += (desired.y - cam_pos.y) * alpha;
             cam_pos.z += (desired.z - cam_pos.z) * alpha;
@@ -891,10 +1078,24 @@ struct HeliState {
     void compute_part_matrices(const qh_mesh::PartDesc* parts, uint32_t part_count,
                                Mat3 out_rot[qh_mesh::kMaxParts], Vec3 out_pos[qh_mesh::kMaxParts]) const {
         using namespace qh_mesh;
-        float door_s = door_frac * door_frac * (3.0f - 2.0f * door_frac);
+        const float use_door    = has_render_pose ? render_door_frac : door_frac;
+        const float use_handle  = has_render_pose ? render_door_handle_frac : door_handle_frac;
+        const float use_wiper   = has_render_pose ? render_wiper_sweep : wiper_sweep;
+        const float use_cyc_p   = has_render_pose ? render_cyclic_pitch : cyclic_pitch;
+        const float use_cyc_r   = has_render_pose ? render_cyclic_roll : cyclic_roll;
+        const float use_coll    = has_render_pose ? render_collective : collective;
+        const float use_pedal   = has_render_pose ? render_pedal_cmd : pedal_cmd;
+        const float use_mrotor  = has_render_pose ? render_main_rotor_phase : main_rotor_phase;
+        const float use_trotor  = has_render_pose ? render_tail_rotor_phase : tail_rotor_phase;
+        const float use_dpitch  = has_render_pose ? render_disc_pitch : disc_pitch;
+        const float use_droll   = has_render_pose ? render_disc_roll : disc_roll;
+        const Vec3d use_pos     = display_pos();
+        const float use_heading = display_heading_rad();
+
+        float door_s = use_door * use_door * (3.0f - 2.0f * use_door);
         float door_ang = door_s * 58.0f * kDegToRad;
-        float handle_ang = door_handle_frac * 18.0f * kDegToRad;
-        float wiper_ang = wiper_sweep * 48.0f * kDegToRad;
+        float handle_ang = use_handle * 18.0f * kDegToRad;
+        float wiper_ang = use_wiper * 48.0f * kDegToRad;
         Vec3 wiper_ax_l = normalize({-0.14f, 0.71f, -0.69f});
         Vec3 wiper_ax_r = normalize({0.14f, 0.71f, -0.69f});
         // Exact CRS Near_Body_Detail pilot 6-pack bezel slope (11.48 deg)
@@ -902,8 +1103,8 @@ struct HeliState {
         constexpr float kCosDash = 0.98000f;
         const Vec3 dash_nrm{0.0f, kSinDash, kCosDash};
 
-        Mat3 cyc_r = Mat3::rot_x(cyclic_pitch * 0.24f).mul(Mat3::rot_z(-cyclic_roll * 0.24f));
-        Mat3 col_r = Mat3::rot_x(clampf(collective, 0.0f, 1.0f) * 0.50f);
+        Mat3 cyc_r = Mat3::rot_x(use_cyc_p * 0.24f).mul(Mat3::rot_z(-use_cyc_r * 0.24f));
+        Mat3 col_r = Mat3::rot_x(clampf(use_coll, 0.0f, 1.0f) * 0.50f);
 
         // Live 3D gauge needle angles around dash_nrm (+angle = CCW left, -angle = CW right),
         // matching CRS cockpit_faces.py (-135..+135 deg CW scale on 270-deg dials; 360-deg CW on ALT & HDG!).
@@ -912,10 +1113,10 @@ struct HeliState {
         };
         float ias_kmh = airspeed * 3.6f;
         float spd_ang  = dial_ang(ias_kmh / 240.0f);
-        float alt_m    = maxf(0.0f, static_cast<float>(pos.y));
+        float alt_m    = maxf(0.0f, static_cast<float>(use_pos.y));
         float alt_10m  = -(alt_m / 100.0f) * kTau;
         float alt_100m = -(alt_m / 1000.0f) * kTau;
-        float hdg_deg  = -heading_rad / kDegToRad;
+        float hdg_deg  = -use_heading / kDegToRad;
         float hdg_ang  = -hdg_deg * kDegToRad;
         float vsi_ang  = dial_ang((clampf(climb_rate, -12.0f, 12.0f) + 12.0f) / 24.0f);
         float nr_ang   = dial_ang((rotor_nr * 100.0f) / 120.0f);
@@ -928,8 +1129,8 @@ struct HeliState {
             Mat3 lr = Mat3::identity();
             Vec3 lo{0.0f, 0.0f, 0.0f};
             switch (i) {
-                case PART_MAIN_ROTOR: lr = Mat3::rot_y(main_rotor_phase); break;
-                case PART_TAIL_ROTOR: lr = Mat3::rot_x(tail_rotor_phase); break;
+                case PART_MAIN_ROTOR: lr = Mat3::rot_y(use_mrotor); break;
+                case PART_TAIL_ROTOR: lr = Mat3::rot_x(use_trotor); break;
                 case PART_LEFT_DOOR: lr = Mat3::rot_y(-door_ang); break;
                 case PART_RIGHT_DOOR: lr = Mat3::rot_y(door_ang); break;
                 case PART_LEFT_DOOR_HANDLE: lr = Mat3::rot_y(-handle_ang); break;
@@ -940,11 +1141,11 @@ struct HeliState {
                 case PART_COPILOT_CYCLIC: lr = cyc_r; break;
                 case PART_PILOT_COLLECTIVE: lr = col_r; break;
                 case PART_PEDAL_LEFT:
-                case PART_COPEDAL_LEFT: lo = {0.0f, 0.0f, pedal_cmd * 0.045f}; break;
+                case PART_COPEDAL_LEFT: lo = {0.0f, 0.0f, use_pedal * 0.045f}; break;
                 case PART_PEDAL_RIGHT:
-                case PART_COPEDAL_RIGHT: lo = {0.0f, 0.0f, -pedal_cmd * 0.045f}; break;
+                case PART_COPEDAL_RIGHT: lo = {0.0f, 0.0f, -use_pedal * 0.045f}; break;
                 case PART_SWEPT_MAIN_DISC:
-                    lr = Mat3::rot_x(disc_pitch * 0.45f).mul(Mat3::rot_z(-disc_roll * 0.45f));
+                    lr = Mat3::rot_x(use_dpitch * 0.45f).mul(Mat3::rot_z(-use_droll * 0.45f));
                     break;
                 case PART_NEEDLE_RPM:    lr = Mat3::rot_axis(dash_nrm, nr_ang); break;
                 case PART_NEEDLE_SPEED:  lr = Mat3::rot_axis(dash_nrm, spd_ang); break;

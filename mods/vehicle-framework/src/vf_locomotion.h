@@ -135,14 +135,17 @@ inline bool apply_stock_undercarriage_donor(UndercarriageSpec& spec, const char*
 }
 
 struct DriveControls {
-    float throttle = 0.0f;    /* [0..1] */
-    float brake = 0.0f;       /* [0..1] (or reverse when stopped) */
-    float steer = 0.0f;       /* [-1..+1] left/right */
-    float handbrake = 0.0f;   /* [0..1] */
-    float actuator_cmd[4] = {}; /* Lift arm, bucket tilt, aux, blade/door */
-    float winch_reel = 0.0f;  /* [-1..+1] */
+    float throttle = 0.0f;      /* [0..1] */
+    float brake = 0.0f;         /* [0..1] (or reverse when stopped) */
+    float steer = 0.0f;         /* [-1..+1] left/right */
+    float handbrake = 0.0f;     /* [0..1] */
+    float actuator_cmd[6] = {}; /* Lift/boom, bucket/chain, door, conveyor/aux, shift, safety lock */
+    float winch_reel = 0.0f;    /* [-1..+1] */
+    float signed_drive = 0.0f;  /* [-1..+1] continuous signed drive command when use_signed_drive != 0 */
     uint8_t reverse_gear = 0u;
     uint8_t low_range = 0u;
+    uint8_t use_signed_drive = 0u;
+    uint8_t skip_low_range_speed_scale = 0u; /* 1 when caller already applied speed_range_idx scaling */
 };
 
 inline bool cstr_contains_ci(const char* haystack, const char* needle) {
@@ -262,10 +265,12 @@ inline LocomotionStepOut step_ground_locomotion(
     Vec3& io_vel,
     Vec3& io_ang_vel,
     float tyre_spring_scale = 1.0f,
-    float payload_mass_kg = 0.0f
+    float payload_mass_kg = 0.0f,
+    const Vec3& support_normal_w = {0.0f, 1.0f, 0.0f}
 ) {
     LocomotionStepOut out{};
-    dt = clampf(dt, 1.0f / 240.0f, 0.05f);
+    if (!isfinite_f(dt) || dt <= 0.0f) return out;
+    dt = clampf(dt, 1e-5f, 0.05f);
     const float base_mass = maxf(250.0f, spec.mass_kg);
     const float mass = base_mass + maxf(0.0f, payload_mass_kg);
     const float inv_mass = 1.0f / mass;
@@ -282,12 +287,26 @@ inline LocomotionStepOut step_ground_locomotion(
     const float v_fwd = dot(io_vel, fwd);
     const float v_lat = dot(io_vel, right);
 
-    const float thr = engine_flooded ? 0.0f : clampf(ctrl.throttle, 0.0f, 1.0f);
+    float thr = 0.0f;
+    float dir_sign = 1.0f;
+    bool driving_rev = false;
+    if (ctrl.use_signed_drive != 0u) {
+        const float drv = engine_flooded ? 0.0f : clampf(ctrl.signed_drive, -1.0f, 1.0f);
+        thr = absf(drv);
+        dir_sign = (drv < -1e-4f) ? -1.0f : 1.0f;
+        driving_rev = (drv < -1e-4f) || (thr <= 1e-4f && ctrl.reverse_gear != 0u);
+    } else {
+        thr = engine_flooded ? 0.0f : clampf(ctrl.throttle, 0.0f, 1.0f);
+        dir_sign = ctrl.reverse_gear ? -1.0f : 1.0f;
+        driving_rev = (ctrl.reverse_gear != 0u);
+    }
     const float brk = clampf(ctrl.brake, 0.0f, 1.0f);
     const float str = clampf(ctrl.steer, -1.0f, 1.0f);
     const float hbrk = clampf(ctrl.handbrake, 0.0f, 1.0f);
-    const float dir_sign = ctrl.reverse_gear ? -1.0f : 1.0f;
-    const float max_spd = ctrl.reverse_gear ? spec.max_reverse_mps : (ctrl.low_range ? spec.max_speed_mps * 0.55f : spec.max_speed_mps);
+    const bool apply_low_scale = (ctrl.low_range != 0u) && (ctrl.skip_low_range_speed_scale == 0u);
+    const float max_spd = driving_rev
+        ? spec.max_reverse_mps
+        : (apply_low_scale ? spec.max_speed_mps * 0.55f : spec.max_speed_mps);
 
     Vec3 total_force = contact_force_w + chain_force_w;
     total_force.y -= mass * 9.81f; // Gravity (base vehicle + carried payload)
@@ -307,35 +326,48 @@ inline LocomotionStepOut step_ground_locomotion(
         //   High low-speed pushing torque up to corner speed, smoothly tapered by P / v and top-speed governor.
         const float spd_in_dir = v_fwd * dir_sign;
         const float spd_ratio = (spd_in_dir > 0.0f)
-            ? clampf(spd_in_dir / maxf(max_spd, 0.8f), 0.0f, 1.25f)
+            ? clampf(spd_in_dir / maxf(max_spd, 0.15f), 0.0f, 1.25f)
             : 0.0f;
         const float gov_curve = maxf(0.0f, 1.0f - 0.90f * spd_ratio * spd_ratio);
         float avail_force = spec.drive_force_n;
         if (spec.power_kw > 1.0f) {
             const float p_watts = spec.power_kw * 1000.0f;
-            const float eff_v = maxf(absf(v_fwd), 1.45f);
+            const float v_floor = (spec.locomotion_kind == DT_VF_LOCO_TRACKED) ? 0.65f : 1.45f;
+            const float eff_v = maxf(absf(v_fwd), v_floor);
             avail_force = minf(avail_force, p_watts / eff_v);
         }
         const float drive_n = dir_sign * thr * avail_force * traction_mult * gov_curve * (1.0f - 0.42f * tool_dig_load);
         total_force += fwd * drive_n;
         net_long_drive_n += drive_n;
 
-        // Braking, rolling resistance, and static slope-hold when stopped with brake/handbrake.
-        // Clamp longitudinal stop force to (|v_fwd| * mass / dt) so braking never overshoots through 0.
+        // Continuous braking, rolling resistance, and smooth low-speed slope-hold (zero 0.04 m/s deadzone gap!).
+        // Kinetic stop force is impulse-clamped to (|v_fwd| * mass / dt) so braking never overshoots through 0.
         const float brake_n = (brk + hbrk) * spec.brake_force_n;
         const float eff_rolling = spec.rolling_drag * drag_mult;
-        if (absf(v_fwd) > 0.04f) {
+        const float abs_vf = absf(v_fwd);
+        if (abs_vf > 1e-5f) {
             const float sign_v = (v_fwd > 0.0f) ? 1.0f : -1.0f;
-            const float raw_resist = brake_n + eff_rolling * mass * 0.65f + absf(v_fwd) * mass * 0.24f;
-            const float max_stop_force = (absf(v_fwd) * mass) / dt;
+            const float raw_resist = brake_n + eff_rolling * mass * 0.65f + abs_vf * mass * 0.24f;
+            const float max_stop_force = (abs_vf * mass) / dt;
             const float applied = minf(raw_resist, max_stop_force);
             total_force -= fwd * (sign_v * applied);
             net_long_drive_n -= sign_v * applied;
-        } else if (thr < 0.05f) {
-            io_vel -= fwd * (v_fwd * clampf(10.0f * dt, 0.0f, 1.0f));
+        }
+        // Smooth Stribeck transition into static slope-hold across [0 .. 0.12 m/s] when off-throttle
+        const float hold_blend = clampf(1.0f - abs_vf / 0.12f, 0.0f, 1.0f)
+                               * clampf(1.0f - thr / 0.12f, 0.0f, 1.0f);
+        if (hold_blend > 0.001f) {
+            const float hold_cap = (brake_n + eff_rolling * mass * 0.85f) * hold_blend;
             const float net_fwd = dot(total_force, fwd);
-            const float hold_cap = brake_n + eff_rolling * mass * 0.70f;
-            total_force -= fwd * clampf(net_fwd, -hold_cap, hold_cap);
+            const float hold_f = clampf(net_fwd, -hold_cap, hold_cap);
+            total_force -= fwd * hold_f;
+            // Gentle creep arrest within remaining hold envelope
+            if (abs_vf > 1e-5f) {
+                const float creep_f = clampf(v_fwd * mass * 12.0f * hold_blend, -hold_cap, hold_cap);
+                const float max_creep = (abs_vf * mass) / dt;
+                const float applied_c = clampf(creep_f, -max_creep, max_creep);
+                total_force -= fwd * applied_c;
+            }
         }
 
         // Subtle, bounded pitch weight-transfer (squat on accel, mild dip on brake — capped so it NEVER flips!)
@@ -354,7 +386,8 @@ inline LocomotionStepOut step_ground_locomotion(
             const float target_yaw_rate = str * spec.pivot_turn_rate_rad * load_turn_damp
                                         * (0.50f + 0.50f * maxf(thr, absf(str)));
             const float yaw_err = target_yaw_rate - body_yaw_rate;
-            total_torque += up * (yaw_err * I_yaw * 4.2f);
+            const float yaw_gain = (spec.locomotion_kind == DT_VF_LOCO_TRACKED) ? 6.2f : 4.2f;
+            total_torque += up * (yaw_err * I_yaw * yaw_gain);
             const float half_track = maxf(0.45f, spec.track_width_m * 0.5f);
             // Canonical right-handed frame (+X left, +Y up, +Z forward):
             // Positive +Y yaw rate turns LEFT -> left (+X) side slows/reverses, right (-X) side speeds up.
@@ -373,9 +406,11 @@ inline LocomotionStepOut step_ground_locomotion(
             out.wheel_speed_r = v_fwd;
         }
 
-        // Heavy-vehicle pitch/roll damping + upright stabilization around principal axes
+        // Heavy-vehicle pitch/roll damping + slope-aligned stabilization around principal axes
+        // Aligns to grounded support plane normal (clamped <= 35 deg) so stabilization never fights hills!
         const Vec3 ang_local = basis.mul_transpose(io_ang_vel);
-        const Vec3 upright_axis_w = cross(up, {0.0f, 1.0f, 0.0f});
+        const Vec3 target_up = normalize_or(support_normal_w, {0.0f, 1.0f, 0.0f});
+        const Vec3 upright_axis_w = cross(up, target_up);
         const Vec3 upright_local = basis.mul_transpose(upright_axis_w);
         const Vec3 stab_local{
             upright_local.x * (I_pitch * 5.4f) - ang_local.x * (I_pitch * 5.2f),

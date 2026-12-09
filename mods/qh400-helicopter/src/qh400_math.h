@@ -104,6 +104,15 @@ inline float asinf_fast(float x) {
     return atan2f_fast(x, d);
 }
 
+inline float acosf_fast(float x) {
+    x = clampf(x, -1.0f, 1.0f);
+    return atan2f_fast(sqrtf_fast(maxf(0.0f, 1.0f - x * x)), x);
+}
+
+inline float lerp_angle(float a, float b, float t) {
+    return wrap_pi(a + wrap_pi(b - a) * clampf(t, 0.0f, 1.0f));
+}
+
 inline float expf_fast(float x) {
     x = clampf(x, -20.0f, 20.0f);
     // e^x = 2^(x / ln2)
@@ -138,6 +147,11 @@ struct Vec3d {
     Vec3d operator+(const Vec3d& o) const { return {x + o.x, y + o.y, z + o.z}; }
     Vec3d operator-(const Vec3d& o) const { return {x - o.x, y - o.y, z - o.z}; }
 };
+
+inline Vec3d lerp_vec3d(const Vec3d& a, const Vec3d& b, float t) {
+    const double td = static_cast<double>(clampf(t, 0.0f, 1.0f));
+    return {a.x + (b.x - a.x) * td, a.y + (b.y - a.y) * td, a.z + (b.z - a.z) * td};
+}
 
 inline float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline Vec3 cross(const Vec3& a, const Vec3& b) {
@@ -283,6 +297,49 @@ inline Mat3 quat_to_mat3(const float q_in[4]) {
     };
     r.orthonormalize();
     return r;
+}
+
+// Shortest-arc quaternion SLERP matching Dirt Town's World::interpolate_for_render.
+inline void quat_slerp(const float a[4], const float b[4], float t, float out[4]) {
+    float tc = clampf(t, 0.0f, 1.0f);
+    float b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+    float d = a[0] * b0 + a[1] * b1 + a[2] * b2 + a[3] * b3;
+    if (d < 0.0f) {
+        d = -d;
+        b0 = -b0; b1 = -b1; b2 = -b2; b3 = -b3;
+    }
+    if (d > 0.9995f) {
+        out[0] = lerpf(a[0], b0, tc);
+        out[1] = lerpf(a[1], b1, tc);
+        out[2] = lerpf(a[2], b2, tc);
+        out[3] = lerpf(a[3], b3, tc);
+    } else {
+        float theta = acosf_fast(clampf(d, -1.0f, 1.0f));
+        float st = sinf_fast(theta);
+        if (absf(st) < 1e-6f) {
+            out[0] = a[0]; out[1] = a[1]; out[2] = a[2]; out[3] = a[3];
+            return;
+        }
+        float w0 = sinf_fast((1.0f - tc) * theta) / st;
+        float w1 = sinf_fast(tc * theta) / st;
+        out[0] = a[0] * w0 + b0 * w1;
+        out[1] = a[1] * w0 + b1 * w1;
+        out[2] = a[2] * w0 + b2 * w1;
+        out[3] = a[3] * w0 + b3 * w1;
+    }
+    float len = sqrtf_fast(out[0]*out[0] + out[1]*out[1] + out[2]*out[2] + out[3]*out[3]);
+    if (len > 1e-6f) {
+        float inv = 1.0f / len;
+        out[0] *= inv; out[1] *= inv; out[2] *= inv; out[3] *= inv;
+    }
+}
+
+inline Mat3 mat3_slerp(const Mat3& a, const Mat3& b, float t) {
+    float qa[4]{}, qb[4]{}, qo[4]{};
+    mat3_to_quat(a, qa);
+    mat3_to_quat(b, qb);
+    quat_slerp(qa, qb, t, qo);
+    return quat_to_mat3(qo);
 }
 
 } // namespace qh

@@ -18,8 +18,15 @@
 
 namespace dt_vf {
 
-constexpr uint32_t kMaxCollidersPerVehicle = 16u;
-constexpr uint32_t kMaxGroundProbes = 8u;
+constexpr uint32_t kMaxCollidersPerVehicle = 24u;
+constexpr uint32_t kMaxGroundProbes = 10u;
+
+enum GrainToolMode : uint8_t {
+    kGrainToolNone        = 0u, /* Excluded from GPU grain solver (triggers, walkable decks) */
+    kGrainToolObbBody     = 1u, /* Solid chassis, boom, coupler, fork OBB */
+    kGrainToolBucketShell = 2u, /* Hollow bucket/blade shell panel (min thickness + payload force readback) */
+    kGrainToolWheelCyl    = 3u, /* Cylinder aligned with local +X axle (shape_type = 1.0f) */
+};
 
 /* Exact 64-byte Jolt compound child layout verified on Dirt Town builds 27184849 & 27140130. */
 struct alignas(16) DtJoltChildShapeDesc {
@@ -44,7 +51,8 @@ struct ColliderShapeDef {
     Vec3 half_extents;        /* Box/Hull/Trigger half-XYZ; Sphere: x=radius; Capsule/Cyl: x=half_len, y=radius */
     float convex_radius;
     uint8_t is_dynamic_tool;  /* 1 = bucket/blade tool that scrapes terrain and reports dig load */
-    uint8_t pad[3];
+    uint8_t grain_tool_mode;  /* GrainToolMode: 0=none, 1=obb_body, 2=bucket_shell, 3=wheel_cyl */
+    uint8_t pad[2];
 };
 
 struct GroundProbeDef {
@@ -71,6 +79,11 @@ struct ToolCuttingEdgeDef {
     float half_width_m = 0.0f;  /* Half cutting width across local X */
     float bucket_capacity_m3 = 0.38f;
     float soil_density_kg_m3 = 1650.0f;
+    float world_pitch_min_rad = -0.80f;  /* Coupled min world pitch (prevents high-lift back-spill over cab) */
+    float world_pitch_max_rad =  0.96f;  /* Coupled max world pitch (prevents deep downward tuck) */
+    float pitch_zero_offset_rad = 0.02f; /* Rest floor pitch offset at lift=0, tilt=0 */
+    uint8_t required_module_bit = 0x04u; /* ArrangementPose::module_mask bit required (0 = always active) */
+    uint8_t low_lift_dump_guard = 0u;    /* 1 = cap max dump tilt at low boom lift to clear front tyres */
     bool enabled = false;
 };
 
@@ -84,7 +97,8 @@ struct CollisionProfileDef {
     float bounding_radius_m;
 
     bool add_box(const char* name, int32_t part, Vec3 pos, Vec3 half_ext,
-                 Quat rot = quat_identity(), bool dynamic_tool = false) {
+                 Quat rot = quat_identity(), bool dynamic_tool = false,
+                 uint8_t grain_mode = 0xFFu) {
         if (shape_count >= kMaxCollidersPerVehicle) return false;
         auto& s = shapes[shape_count++];
         cstr_copy(s.name, sizeof(s.name), name);
@@ -95,6 +109,9 @@ struct CollisionProfileDef {
         s.half_extents = half_ext;
         s.convex_radius = 0.03f;
         s.is_dynamic_tool = dynamic_tool ? 1u : 0u;
+        s.grain_tool_mode = (grain_mode != 0xFFu)
+            ? grain_mode
+            : static_cast<uint8_t>(dynamic_tool ? kGrainToolBucketShell : kGrainToolObbBody);
         return true;
     }
 
@@ -108,6 +125,7 @@ struct CollisionProfileDef {
         s.local_rot = quat_normalize(rot);
         s.half_extents = {half_len, radius, radius};
         s.convex_radius = 0.0f;
+        s.grain_tool_mode = kGrainToolObbBody;
         return true;
     }
 
@@ -121,10 +139,12 @@ struct CollisionProfileDef {
         s.local_rot = quat_identity();
         s.half_extents = {radius, radius, radius};
         s.convex_radius = radius;
+        s.grain_tool_mode = kGrainToolObbBody;
         return true;
     }
 
-    bool add_cylinder(const char* name, int32_t part, Vec3 pos, float half_height, float radius, Quat rot = quat_identity()) {
+    bool add_cylinder(const char* name, int32_t part, Vec3 pos, float half_height, float radius,
+                      Quat rot = quat_identity(), uint8_t grain_mode = kGrainToolWheelCyl) {
         if (shape_count >= kMaxCollidersPerVehicle) return false;
         auto& s = shapes[shape_count++];
         cstr_copy(s.name, sizeof(s.name), name);
@@ -134,6 +154,7 @@ struct CollisionProfileDef {
         s.local_rot = quat_normalize(rot);
         s.half_extents = {half_height, radius, radius};
         s.convex_radius = minf(radius * 0.25f, 0.04f);
+        s.grain_tool_mode = grain_mode;
         return true;
     }
 
@@ -148,6 +169,7 @@ struct CollisionProfileDef {
         s.local_rot = quat_normalize(rot);
         s.half_extents = half_ext;
         s.convex_radius = maxf(0.01f, conv_radius);
+        s.grain_tool_mode = kGrainToolObbBody;
         return true;
     }
 
@@ -160,6 +182,7 @@ struct CollisionProfileDef {
         s.local_pos = pos;
         s.local_rot = quat_normalize(rot);
         s.half_extents = half_ext;
+        s.grain_tool_mode = kGrainToolNone;
         return true;
     }
 
@@ -172,6 +195,7 @@ struct CollisionProfileDef {
         s.local_pos = pos;
         s.local_rot = quat_normalize(rot);
         s.half_extents = half_ext;
+        s.grain_tool_mode = kGrainToolNone;
         return true;
     }
 
@@ -196,36 +220,63 @@ struct CollisionProfileDef {
         return true;
     }
 
-    /* Export all solid (ObjectLayer 2) shapes into Jolt compound descriptors.
-     * Excludes hidden modular parts, TriggerZones (non-solid), and WalkableDecks (ObjectLayer 8). */
-    uint32_t export_jolt_solid_shapes(const ArrangementPose& pose, DtJoltChildShapeDesc* out_buf, uint32_t cap) const {
+    /* Export all solid (ObjectLayer 1 dynamic / ObjectLayer 2 kinematic) shapes into Jolt compound descriptors.
+     * Excludes hidden modular parts, TriggerZones (non-solid), and WalkableDecks (ObjectLayer 8).
+     * When `for_dynamic_hull` is true (live Jolt Dynamic rigid bodies driven by Wheel/Track stations):
+     *   - Skips wheel cylinders & wheel spheres (handled by multi-ray suspension/traction; retained for GrainSystem)
+     *   - Optionally skips submerging cutting tools (`exclude_submerging_tool`, e.g. spinning TX240 rock boom)
+     *   - Enforces a clean 0.18 m underbody bump-stop clearance on root chassis/track frames so hull boxes
+     *     never double-bounce or snag against ground facets while suspension stations carry the machine. */
+    uint32_t export_jolt_solid_shapes(
+        const ArrangementPose& pose,
+        DtJoltChildShapeDesc* out_buf,
+        uint32_t cap,
+        bool for_dynamic_hull = false,
+        bool exclude_submerging_tool = false
+    ) const {
         uint32_t n = 0u;
         for (uint32_t i = 0; i < shape_count && n < cap; ++i) {
             const auto& s = shapes[i];
             if (s.kind == DT_VF_COL_TRIGGER_ZONE || s.kind == DT_VF_COL_WALKABLE_DECK) continue;
+            if (for_dynamic_hull) {
+                if (s.grain_tool_mode == kGrainToolWheelCyl || s.kind == DT_VF_COL_SPHERE) continue;
+                if (exclude_submerging_tool && s.is_dynamic_tool != 0u) continue;
+            }
             if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle
                 && pose.visible[s.parent_part_idx] == 0u) {
                 continue;
             }
-            const Vec3 vp = (s.parent_part_idx >= 0)
+            Vec3 vp = (s.parent_part_idx >= 0)
                 ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
                 : s.local_pos;
             Quat vq = s.local_rot;
             if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle) {
                 vq = quat_normalize(quat_mul(pose.model_space[s.parent_part_idx].rot, s.local_rot));
             }
+            Vec3 ext = s.half_extents;
+            if (for_dynamic_hull && s.kind == DT_VF_COL_BOX && s.is_dynamic_tool == 0u) {
+                // Keep all non-tool structural chassis & track-frame hulls >= 0.20 m clear of static ground plane
+                // so wheels/tracks ride purely on our critically-damped suspension probes (hull acts as bump-stop).
+                const float bottom_y = vp.y - ext.y;
+                constexpr float kMinHullBottomY = 0.20f;
+                if (bottom_y < kMinHullBottomY && ext.y > 0.14f) {
+                    const float trim = minf(kMinHullBottomY - bottom_y, ext.y - 0.10f);
+                    ext.y -= trim * 0.5f;
+                    vp.y  += trim * 0.5f;
+                }
+            }
             DtJoltChildShapeDesc d{};
             d.pos[0] = vp.x; d.pos[1] = vp.y; d.pos[2] = vp.z; d.pos[3] = 0.0f;
             d.quat[0] = vq.x; d.quat[1] = vq.y; d.quat[2] = vq.z; d.quat[3] = vq.w;
             if (s.kind == DT_VF_COL_CAPSULE) {
-                d.extents[0] = s.half_extents.x;
-                d.extents[1] = s.half_extents.y;
-                d.extents[2] = s.half_extents.y;
+                d.extents[0] = ext.x;
+                d.extents[1] = ext.y;
+                d.extents[2] = ext.y;
                 d.is_capsule = 1u;
             } else if (s.kind == DT_VF_COL_CYLINDER) {
                 // Export cylinder as rounded capsule approximation matching radius and axial length
-                const float r = maxf(0.02f, s.half_extents.y);
-                const float half_len = maxf(0.01f, s.half_extents.x - r * 0.25f);
+                const float r = maxf(0.02f, ext.y);
+                const float half_len = maxf(0.01f, ext.x - r * 0.25f);
                 d.extents[0] = half_len;
                 d.extents[1] = r;
                 d.extents[2] = r;
@@ -233,23 +284,23 @@ struct CollisionProfileDef {
                 d.convex_radius = minf(s.convex_radius, r * 0.25f);
             } else if (s.kind == DT_VF_COL_SPHERE) {
                 // Export sphere as zero-axis capsule with true radius = half_extents.x
-                const float r = maxf(0.02f, s.half_extents.x);
+                const float r = maxf(0.02f, ext.x);
                 d.extents[0] = 0.005f;
                 d.extents[1] = r;
                 d.extents[2] = r;
                 d.is_capsule = 1u;
                 d.convex_radius = r;
             } else if (s.kind == DT_VF_COL_CONVEX_HULL) {
-                d.extents[0] = s.half_extents.x;
-                d.extents[1] = s.half_extents.y;
-                d.extents[2] = s.half_extents.z;
+                d.extents[0] = ext.x;
+                d.extents[1] = ext.y;
+                d.extents[2] = ext.z;
                 d.is_capsule = 0u;
                 d.convex_radius = s.convex_radius;
                 d.hull_flag = 1.0f;
             } else {
-                d.extents[0] = s.half_extents.x;
-                d.extents[1] = s.half_extents.y;
-                d.extents[2] = s.half_extents.z;
+                d.extents[0] = ext.x;
+                d.extents[1] = ext.y;
+                d.extents[2] = ext.z;
                 d.is_capsule = 0u;
                 d.convex_radius = s.convex_radius;
             }
@@ -294,7 +345,8 @@ constexpr uint32_t kToolEdgeSampleCount = 5u;
 struct CollisionContactResult {
     Vec3 force_world{};
     Vec3 torque_world{};
-    float wheel_comp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 support_normal_world{0.0f, 1.0f, 0.0f}; /* Average grounded slope normal (clamped <= 35 deg tilt) */
+    float wheel_comp[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t grounded_probes = 0u;
     float tool_dig_load = 0.0f; /* Dynamic blade/bucket ground contact resistance [0..1] */
     bool engine_flooded = false;
@@ -409,7 +461,8 @@ inline CollisionContactResult evaluate_terrain_and_water(
     float live_wheel_radius_m = 0.0f,
     float spring_scale = 1.0f,
     Vec3 com_local = {0.0f, 0.55f, 0.0f},
-    float vehicle_mass_kg = 2680.0f
+    float vehicle_mass_kg = 2680.0f,
+    bool allow_dynamic_tool_submerge = false
 ) {
     CollisionContactResult out{};
     const float k_scale = clampf(spring_scale, 0.35f, 1.75f);
@@ -418,6 +471,11 @@ inline CollisionContactResult evaluate_terrain_and_water(
     const float veh_weight_n = maxf(250.0f, vehicle_mass_kg) * 9.81f;
 
     if (terrain_fn) {
+        const Vec3 veh_up = basis.up();
+        Vec3 support_nrm_acc{};
+        constexpr double kPatchStepM = 0.16;
+        constexpr float kInvTwoPatch = 1.0f / static_cast<float>(2.0 * kPatchStepM);
+
         for (uint32_t i = 0; i < col.probe_count && i < kMaxGroundProbes; ++i) {
             const auto& pr = col.probes[i];
             const Vec3 r_w = basis.mul(pr.local_pos);
@@ -425,32 +483,77 @@ inline CollisionContactResult evaluate_terrain_and_water(
             const double px = pos.x + r_w.x;
             const double py = pos.y + r_w.y;
             const double pz = pos.z + r_w.z;
-            const float gy = terrain_fn(px, pz, static_cast<float>(py), world_ctx);
-            if (!isfinite_f(gy)) continue;
+            const float ref_y = static_cast<float>(py);
+            const float hc = terrain_fn(px, pz, ref_y, world_ctx);
+            if (!isfinite_f(hc)) continue;
+
+            // 5-point tyre contact-patch filter suppresses sharp 0.25 m heightfield facet kinks
+            // while recovering the true local terrain surface normal for slope-aligned suspension.
+            float gy = hc;
+            Vec3 ground_nrm{0.0f, 1.0f, 0.0f};
+            if (pr.wheel_slot >= 0) {
+                float hpx = terrain_fn(px + kPatchStepM, pz, ref_y, world_ctx);
+                float hmx = terrain_fn(px - kPatchStepM, pz, ref_y, world_ctx);
+                float hpz = terrain_fn(px, pz + kPatchStepM, ref_y, world_ctx);
+                float hmz = terrain_fn(px, pz - kPatchStepM, ref_y, world_ctx);
+                if (!isfinite_f(hpx)) hpx = hc;
+                if (!isfinite_f(hmx)) hmx = hc;
+                if (!isfinite_f(hpz)) hpz = hc;
+                if (!isfinite_f(hmz)) hmz = hc;
+                gy = 0.40f * hc + 0.15f * (hpx + hmx + hpz + hmz);
+                const float dhdx = (hpx - hmx) * kInvTwoPatch;
+                const float dhdz = (hpz - hmz) * kInvTwoPatch;
+                ground_nrm = normalize_or({-dhdx, 1.0f, -dhdz}, {0.0f, 1.0f, 0.0f});
+            }
+
+            const Vec3 support_axis = normalize_or({
+                lerpf(veh_up.x, ground_nrm.x, 0.55f),
+                lerpf(veh_up.y, ground_nrm.y, 0.55f),
+                lerpf(veh_up.z, ground_nrm.z, 0.55f),
+            }, {0.0f, 1.0f, 0.0f});
+            const float cos_slope = clampf(support_axis.y, 0.72f, 1.0f);
             const float eff_rad = (pr.wheel_slot >= 0 && live_wheel_radius_m > 0.05f) ? live_wheel_radius_m : pr.radius_m;
-            const float clearance = static_cast<float>(py) - eff_rad - gy;
+            const float clearance = (ref_y - gy) * cos_slope - eff_rad;
             if (clearance < out.lowest_clearance_m) out.lowest_clearance_m = clearance;
 
             const float comp = pr.rest_length_m - clearance;
             if (comp > 0.0f) {
                 ++out.grounded_probes;
+                support_nrm_acc += ground_nrm;
                 const float comp_norm = clampf(comp / maxf(pr.rest_length_m, 0.05f), 0.0f, 1.0f);
-                if (pr.wheel_slot >= 0 && pr.wheel_slot < 4) {
+                if (pr.wheel_slot >= 0 && pr.wheel_slot < 8) {
                     out.wheel_comp[pr.wheel_slot] = comp_norm;
                 }
                 const Vec3 pt_vel = vel + cross(ang_vel, r_com);
-                if (comp_norm > 0.85f && -pt_vel.y > out.max_impact_speed_mps) {
-                    out.max_impact_speed_mps = -pt_vel.y;
+                const float v_along_n = dot(pt_vel, support_axis);
+                if (comp_norm > 0.85f && -v_along_n > out.max_impact_speed_mps) {
+                    out.max_impact_speed_mps = -v_along_n;
                 }
                 const float eff_k = (pr.wheel_slot >= 0) ? (pr.spring_k * k_scale) : pr.spring_k;
                 const float base_c = (pr.wheel_slot >= 0) ? (pr.damper_c * c_scale) : pr.damper_c;
-                // Asymmetric rebound damping (1.35x on upward wheel extension) keeps heavy tyres planted instead of hopping!
-                const float eff_c = (pr.wheel_slot >= 0 && pt_vel.y > 0.0f) ? (base_c * 1.35f) : base_c;
-                const float fn = clampf(comp * eff_k - pt_vel.y * eff_c, 0.0f, veh_weight_n * 1.85f);
-                const Vec3 f{0.0f, fn, 0.0f};
+                // Asymmetric rebound damping (1.27x on upward extension -> zeta_comp ~0.85, zeta_rebound ~1.08)
+                const float eff_c = (pr.wheel_slot >= 0 && v_along_n > 0.0f) ? (base_c * 1.27f) : base_c;
+                const float fn = clampf(comp * eff_k - v_along_n * eff_c, 0.0f, veh_weight_n * 1.85f);
+                const Vec3 f = support_axis * fn;
                 out.force_world += f;
                 out.torque_world += cross(r_com, f);
             }
+        }
+
+        if (out.grounded_probes > 0u) {
+            Vec3 avg_n = normalize_or(support_nrm_acc, {0.0f, 1.0f, 0.0f});
+            // Clamp support normal to max 35 deg from vertical so rollover stabilization stays safe on cliffs
+            constexpr float kCos35 = 0.819152f;
+            constexpr float kSin35 = 0.573576f;
+            if (avg_n.y < kCos35) {
+                const float horiz = sqrtf_fast(avg_n.x * avg_n.x + avg_n.z * avg_n.z);
+                if (horiz > 1e-5f) {
+                    avg_n = {avg_n.x * (kSin35 / horiz), kCos35, avg_n.z * (kSin35 / horiz)};
+                } else {
+                    avg_n = {0.0f, 1.0f, 0.0f};
+                }
+            }
+            out.support_normal_world = avg_n;
         }
 
         // Precision multi-point bucket/blade cutting-edge + heel terrain contact (prevents 6-panel force stacking & flipping!)
@@ -605,10 +708,12 @@ inline CollisionContactResult evaluate_terrain_and_water(
                             static_cast<float>(pos.z + r_w.z),
                         };
                     }
-                    const float fn = clampf(pen * 18000.0f - pt_vel.y * 2200.0f, 0.0f, veh_weight_n * 0.45f);
-                    sum_dyn_fn += fn;
-                    dyn_force.y += fn;
-                    dyn_torque += cross(r_com * 0.65f, {0.0f, fn, 0.0f});
+                    if (!allow_dynamic_tool_submerge) {
+                        const float fn = clampf(pen * 18000.0f - pt_vel.y * 2200.0f, 0.0f, veh_weight_n * 0.45f);
+                        sum_dyn_fn += fn;
+                        dyn_force.y += fn;
+                        dyn_torque += cross(r_com * 0.65f, {0.0f, fn, 0.0f});
+                    }
                 }
             }
             const float max_dyn_fn = veh_weight_n * 0.90f;
@@ -625,7 +730,8 @@ inline CollisionContactResult evaluate_terrain_and_water(
         for (uint32_t i = 0; i < col.shape_count; ++i) {
             const auto& s = col.shapes[i];
             if (s.is_dynamic_tool) continue;
-            if (s.kind == DT_VF_COL_TRIGGER_ZONE || s.kind == DT_VF_COL_WALKABLE_DECK || s.kind == DT_VF_COL_SPHERE) {
+            if (s.kind == DT_VF_COL_TRIGGER_ZONE || s.kind == DT_VF_COL_WALKABLE_DECK
+                || s.kind == DT_VF_COL_SPHERE || s.grain_tool_mode == kGrainToolWheelCyl) {
                 continue;
             }
             if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle
@@ -652,8 +758,8 @@ inline CollisionContactResult evaluate_terrain_and_water(
                 hy = s.half_extents.x + s.half_extents.y;
                 hz = s.half_extents.y;
             } else if (s.kind == DT_VF_COL_CYLINDER) {
-                hx = s.half_extents.y;
-                hy = s.half_extents.x;
+                hx = s.half_extents.x;
+                hy = s.half_extents.y;
                 hz = s.half_extents.y;
             }
             const float half_y_world = absf(wx.y) * hx + absf(wy.y) * hy + absf(wz.y) * hz;
