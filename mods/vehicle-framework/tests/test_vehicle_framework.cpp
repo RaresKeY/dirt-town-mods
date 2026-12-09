@@ -206,18 +206,21 @@ int main() {
     assert(dt_vf::isfinite_f(sz) && dt_vf::isfinite_f(sy));
     std::printf("[PASS] Blueprint validation, ghost-spawn guard & O(1) Inf/NaN math safety\n");
 
-    // 2) Buy menu & paint shop exact credit conservation
-    double credits = 30000.0;
-    assert(world.buy_blueprint(0, "dt_skidsteer_compact", credits).status == dt_vf::PurchaseStatus::InsufficientCredits);
-    assert(credits == 30000.0);
-    assert(world.buy_blueprint(0, "dt_buggy_maverick", credits).status == dt_vf::PurchaseStatus::Ok);
-    assert(std::fabs(credits - 3500.0) < 1e-6);
-    assert(world.buy_blueprint(0, "dt_buggy_maverick", credits).status == dt_vf::PurchaseStatus::AlreadyOwned);
-    assert(std::fabs(credits - 3500.0) < 1e-6);
-    credits = 50000.0;
-    assert(world.buy_blueprint(0, "dt_skidsteer_compact", credits).status == dt_vf::PurchaseStatus::Ok);
-    assert(std::fabs(credits - 11500.0) < 1e-6);
-    std::printf("[PASS] Buy menu exact credit conservation\n");
+    // 2) Normal Spawn Vehicle defaults vs Buy Attachments & optional Shop-Locked Machine credit conservation
+    assert(world.player_owns_blueprint(0, 1u)); // S70 Skid-Steer starts unlocked for normal trailer Spawn Vehicle
+    assert(world.player_owns_blueprint(0, 2u)); // Baja Buggy starts unlocked for normal trailer Spawn Vehicle
+    assert(world.blueprint_shows_in_trailer_vehicles(0, 1u) && !world.blueprint_shows_in_shop_machines(1u));
+    assert(world.blueprint_shows_in_trailer_vehicles(0, 2u) && !world.blueprint_shows_in_shop_machines(2u));
+    // Verify exact credit conservation on attachment shop (S70 Pallet Forks = $3,500)
+    double credits = 2000.0;
+    assert(world.buy_attachment(0, "s70_pallet_forks", credits).status == dt_vf::PurchaseStatus::InsufficientCredits);
+    assert(credits == 2000.0);
+    credits = 5000.0;
+    assert(world.buy_attachment(0, "s70_pallet_forks", credits).status == dt_vf::PurchaseStatus::Ok);
+    assert(std::fabs(credits - 1500.0) < 1e-6);
+    assert(world.buy_attachment(0, "s70_pallet_forks", credits).status == dt_vf::PurchaseStatus::AlreadyOwned);
+    assert(std::fabs(credits - 1500.0) < 1e-6);
+    std::printf("[PASS] Trailer Spawn Vehicle defaults & Buy Attachment exact credit conservation\n");
 
     // 3) Safe spawn placement: rejects steep slope & submerged water, accepts flat dry ground
     MockTerrain terrain{};
@@ -469,12 +472,12 @@ int main() {
     full_w.init_defaults();
     ExtHeliMock hm_full{};
     attach_mock_qh400(full_w, hm_full);
-    // Spawn 32 vehicles (2 per player across all 16 players 0..15!)
+    // Spawn 32 vehicles (2 per player across all 16 players 0..15!) & buy S70 Pallet Forks for every player
     uint32_t elev_uid = 0u, pit_uid = 0u;
     for (int p = 0; p < 16; ++p) {
         double pc = 200000.0;
-        assert(full_w.buy_blueprint(p, "dt_skidsteer_compact", pc).status == dt_vf::PurchaseStatus::Ok);
-        assert(full_w.buy_blueprint(p, "dt_buggy_maverick", pc).status == dt_vf::PurchaseStatus::Ok);
+        assert(full_w.buy_attachment(p, "s70_pallet_forks", pc).status == dt_vf::PurchaseStatus::Ok);
+        assert(std::fabs(pc - 196500.0) < 1e-6);
         const uint32_t u1 = full_w.spawn_vehicle(p, "dt_skidsteer_compact", {static_cast<double>(p) * 8.0, 10.2, 0.0}, 0.5f, true, false);
         const uint32_t u2 = full_w.spawn_vehicle(p, "dt_buggy_maverick", {static_cast<double>(p) * 8.0, 14.0, 10.0}, 1.0f, true, false);
         assert(u1 != 0u && u2 != 0u);
@@ -529,12 +532,18 @@ int main() {
     assert(std::fabs(elev_v.pos.y - 14.0) < 0.05);
     assert(pit_v.pose.visible[p_bkt] == 0u && pit_v.pose.visible[p_frk] == 1u);
 
-    // Cross-save ownership isolation: loading an empty save MUST NOT leak previously purchased blueprints!
+    // Cross-save ownership isolation: loading an empty save MUST NOT leak previously purchased attachments!
+    const int32_t frk_att_idx = reload_w.find_attachment_index("s70_pallet_forks");
+    const int32_t bkt_att_idx = reload_w.find_attachment_index("s70_gp_bucket");
+    assert(frk_att_idx >= 0 && bkt_att_idx >= 0);
+    assert(reload_w.player_owns_attachment(0, static_cast<uint32_t>(frk_att_idx))); // Survived VFSV v2 save!
     static dt_vf::VfSaveSnapshot empty_snap{};
     empty_snap.clear(dt_vf::fnv1a_str("fresh_quarry"));
     reload_w.import_save_snapshot(empty_snap, mock_terrain_fn, &terrain);
-    assert(!reload_w.player_owns_blueprint(0, 1u)); // Skidsteer ownership reset cleanly!
+    assert(!reload_w.player_owns_attachment(0, static_cast<uint32_t>(frk_att_idx))); // Purchased attachment reset cleanly!
+    assert(reload_w.player_owns_attachment(0, static_cast<uint32_t>(bkt_att_idx)));  // Included standard bucket preserved!
     assert(reload_w.player_owns_blueprint(0, 0u));  // starts_unlocked QH-400 preserved!
+    assert(reload_w.player_owns_blueprint(0, 1u));  // starts_unlocked S70 preserved!
 
     // Fallback RPM without engine-sounds attached keeps cooling fan & RPM gauges active (M5)
     reload_w.audio.svc = nullptr;
@@ -1022,6 +1031,164 @@ int main() {
         for (int i = 0; i < 1024; ++i) assert(pcm[i] == 0);
         test_sfx.release_clips();
         std::printf("[PASS] QH4M v2 readback, TyreDefVS, S70 BICS/Auto-Level/Hydraulics & 27-WAV spatial SFX mixer\n");
+    }
+
+    // 13) Forward Station Trailer Catalog Separation (Normal Spawn Vehicle vs Buy Attachments),
+    //     Attachment Ownership/Equip/Cycle, Respawn Preservation, & Third-Party Mod Registration
+    {
+        static dt_vf::VehicleFrameworkWorld tw{};
+        tw.init_defaults();
+        ExtHeliMock thm{};
+        attach_mock_qh400(tw, thm);
+        MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
+
+        // 13a. All three standard custom vehicles appear under DISPATCH -> VEHICLES, NOT SHOP -> MACHINES!
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            assert(tw.blueprint_shows_in_trailer_vehicles(0, i));
+            assert(!tw.blueprint_shows_in_shop_machines(i));
+        }
+
+        // 13b. Built-in S70 attachments cleanly split between DISPATCH -> ATTACHMENTS vs SHOP -> ATTACHMENTS
+        const int32_t bkt_i = tw.find_attachment_index("s70_gp_bucket");
+        const int32_t frk_i = tw.find_attachment_index("s70_pallet_forks");
+        assert(bkt_i >= 0 && frk_i >= 0);
+        assert(tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(bkt_i)));
+        assert(!tw.attachment_shows_in_shop_attachments(static_cast<uint32_t>(bkt_i)));
+        assert(!tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(frk_i)));
+        assert(tw.attachment_shows_in_shop_attachments(static_cast<uint32_t>(frk_i)));
+
+        // Gated pack check: when S70 pack is NOT loaded (valid == 0), neither S70 nor its attachments clutter the trailer!
+        tw.blueprints[1].valid = 0u;
+        assert(!tw.blueprint_shows_in_trailer_vehicles(0, 1u));
+        assert(!tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(bkt_i)));
+        assert(!tw.attachment_shows_in_shop_attachments(static_cast<uint32_t>(frk_i)));
+        assert(tw.activate_vehicle_pack("dt_skidsteer_compact"));
+        assert(tw.blueprint_shows_in_trailer_vehicles(0, 1u));
+        assert(tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(bkt_i)));
+        assert(tw.attachment_shows_in_shop_attachments(static_cast<uint32_t>(frk_i)));
+
+        // 13c. Spawn S70 directly from trailer VEHICLES; unbought Pallet Forks cannot be equipped or Q-cycled!
+        const uint32_t su = tw.spawn_vehicle_at_safe_pad(0, "dt_skidsteer_compact", {0.0, 10.0, 0.0}, 0.0f, mock_terrain_fn, mock_water_fn, &flat, true);
+        assert(su != 0u);
+        assert(!tw.equip_attachment(0, su, "s70_pallet_forks", true, false));
+        assert(!tw.cycle_owned_attachment(su, 0, false));
+
+        // Buy Pallet Forks in SHOP -> ATTACHMENTS with exact credit conservation -> unlocks on DISPATCH -> ATTACHMENTS & Q-cycle!
+        double bal = 4000.0;
+        assert(tw.buy_attachment(0, "s70_pallet_forks", bal).status == dt_vf::PurchaseStatus::Ok);
+        assert(std::fabs(bal - 500.0) < 1e-6);
+        assert(tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(frk_i)));
+        assert(tw.equip_attachment(0, su, "s70_pallet_forks", true, false));
+        const auto& sv = tw.vehicles[tw.find_vehicle_slot_by_uid(su)];
+        assert((sv.pose.module_mask & 0x0Cu) == 0x08u); // Pallet Forks fitted
+        assert(tw.cycle_owned_attachment(su, 0, false));
+        assert((sv.pose.module_mask & 0x0Cu) == 0x04u); // Cycled back to Bucket
+        assert(tw.cycle_owned_attachment(su, 0, false));
+        assert((sv.pose.module_mask & 0x0Cu) == 0x08u); // Cycled back to Pallet Forks
+
+        // 13d. Respawn at safe pad preserves UID, paint, Pallet Forks, and refuses occupied vehicles!
+        assert(tw.set_vehicle_paint(su, 0u, {0.10f, 0.55f, 0.85f}, 0, false));
+        assert(tw.enter_seat(su, 0, false));
+        assert(!tw.respawn_vehicle_at_safe_pad(su, 0, {40.0, 10.0, 0.0}, 1.0f, mock_terrain_fn, mock_water_fn, &flat, false));
+        assert(tw.exit_seat(su, 0, false));
+        assert(tw.respawn_vehicle_at_safe_pad(su, 0, {40.0, 10.0, 0.0}, 1.0f, mock_terrain_fn, mock_water_fn, &flat, false));
+        assert(tw.count_player_vehicles(0) == 1u);
+        assert(sv.pos.x > 30.0);
+        assert((sv.pose.module_mask & 0x0Cu) == 0x08u);
+        assert(std::fabs(sv.paint.colors[0].b - 0.85f) < 1e-3f);
+
+        // 13e. Third-party external vehicle + purchasable bucket attachment + optional shop-locked vehicle
+        int ext_equip_calls = 0;
+        auto on_ext_equip = +[](uint32_t, const char*, uint8_t, void* ud) -> uint8_t {
+            ++(*static_cast<int*>(ud));
+            return 1u;
+        };
+        DtVfExternalRegistration mod_v{};
+        mod_v.struct_size = sizeof(DtVfExternalRegistration);
+        mod_v.blueprint_id = "mod_track_dumper";
+        mod_v.display_name = "Modded Track Dumper";
+        mod_v.category = DT_VF_CAT_EARTHMOVING;
+        mod_v.price_credits = 0u;
+        mod_v.starts_unlocked = 1u;
+        mod_v.seat_count = 1u;
+        mod_v.paint_area_count = 2u;
+        mod_v.on_sync = &mock_heli_sync;
+        mod_v.on_spawn = &mock_heli_spawn;
+        mod_v.on_despawn = &mock_heli_despawn;
+        mod_v.user_data = &thm;
+        assert(tw.register_external(mod_v));
+        const int32_t mv_idx = tw.find_blueprint_index("mod_track_dumper");
+        assert(mv_idx >= 0);
+        assert(tw.blueprint_shows_in_trailer_vehicles(0, static_cast<uint32_t>(mv_idx)));
+        assert(!tw.blueprint_shows_in_shop_machines(static_cast<uint32_t>(mv_idx)));
+
+        DtVfExternalRegistration paid_v = mod_v;
+        paid_v.blueprint_id = "mod_heavy_grader";
+        paid_v.display_name = "Modded Heavy Grader";
+        paid_v.price_credits = 42000u;
+        paid_v.starts_unlocked = 0u;
+        assert(tw.register_external(paid_v));
+        const int32_t pv_idx = tw.find_blueprint_index("mod_heavy_grader");
+        assert(pv_idx >= 0);
+        assert(!tw.blueprint_shows_in_trailer_vehicles(0, static_cast<uint32_t>(pv_idx)));
+        assert(tw.blueprint_shows_in_shop_machines(static_cast<uint32_t>(pv_idx)));
+        double mbal = 50000.0;
+        assert(tw.buy_blueprint(0, "mod_heavy_grader", mbal).status == dt_vf::PurchaseStatus::Ok);
+        assert(std::fabs(mbal - 8000.0) < 1e-6);
+        assert(tw.blueprint_shows_in_trailer_vehicles(0, static_cast<uint32_t>(pv_idx)));
+
+        // Reject attachment ID colliding with vehicle blueprint hash
+        DtVfAttachmentRegistration bad_att{};
+        bad_att.struct_size = sizeof(DtVfAttachmentRegistration);
+        bad_att.attachment_id = "dt_skidsteer_compact";
+        bad_att.carrier_blueprint_id = "mod_track_dumper";
+        bad_att.modular_group = 0u;
+        bad_att.on_equip = on_ext_equip;
+        bad_att.user_data = &ext_equip_calls;
+        assert(!tw.register_attachment(bad_att));
+
+        // Register third-party purchasable bucket attachment for QH-400 Helicopter ("heli_bambi_bucket", $6,500)
+        DtVfAttachmentRegistration bambi{};
+        bambi.struct_size = sizeof(DtVfAttachmentRegistration);
+        bambi.attachment_id = "heli_bambi_bucket";
+        bambi.display_name = "QH-400 Bambi Water Bucket";
+        bambi.carrier_blueprint_id = "qh400_helicopter";
+        bambi.tagline = "Sling-mounted water bucket for firefighting and dust suppression.";
+        bambi.kind = DT_VF_ATT_BUCKET;
+        bambi.price_credits = 6500u;
+        bambi.modular_group = 0u;
+        bambi.starts_unlocked = 0u;
+        bambi.on_equip = on_ext_equip;
+        bambi.user_data = &ext_equip_calls;
+        assert(tw.register_attachment(bambi));
+        const int32_t bmb_i = tw.find_attachment_index("heli_bambi_bucket");
+        assert(bmb_i >= 0);
+        assert(tw.attachment_shows_in_shop_attachments(static_cast<uint32_t>(bmb_i)));
+        assert(!tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(bmb_i)));
+
+        const uint32_t hu = tw.spawn_vehicle(0, "qh400_helicopter", {10.0, 10.2, 20.0}, 0.0f, true, false);
+        assert(hu != 0u);
+        assert(!tw.equip_attachment(0, hu, "heli_bambi_bucket", true, false)); // Not yet bought!
+        assert(!tw.equip_attachment(0, su, "heli_bambi_bucket", false, false)); // Wrong carrier vehicle!
+        assert(tw.buy_attachment(0, "heli_bambi_bucket", mbal).status == dt_vf::PurchaseStatus::Ok);
+        assert(std::fabs(mbal - 1500.0) < 1e-6);
+        assert(tw.attachment_shows_in_trailer_board(0, static_cast<uint32_t>(bmb_i)));
+        assert(tw.equip_attachment(0, hu, "heli_bambi_bucket", true, false));
+        assert(ext_equip_calls == 1);
+
+        // VFSV v2 persistence round-trip for third-party vehicle & attachment ownership
+        static dt_vf::VfSaveSnapshot ts_out{}, ts_in{};
+        static uint8_t ts_blob[dt_vf::kVfSaveIoBufCap]{};
+        tw.export_save_snapshot(0x77771111u, ts_out);
+        const size_t tsz = dt_vf::serialize_vf_save(ts_out, ts_blob, sizeof(ts_blob));
+        assert(tsz > 0u && dt_vf::deserialize_vf_save(ts_blob, tsz, 0x77771111u, ts_in));
+        tw.on_player_disconnected_or_reset(-1);
+        assert(!tw.player_owns_attachment(0, static_cast<uint32_t>(bmb_i)));
+        assert(!tw.player_owns_blueprint(0, static_cast<uint32_t>(pv_idx)));
+        tw.import_save_snapshot(ts_in, mock_terrain_fn, &flat);
+        assert(tw.player_owns_attachment(0, static_cast<uint32_t>(bmb_i)));
+        assert(tw.player_owns_blueprint(0, static_cast<uint32_t>(pv_idx)));
+        std::printf("[PASS] Trailer Spawn Vehicle vs Buy Attachments separation, respawn preservation & third-party registration\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

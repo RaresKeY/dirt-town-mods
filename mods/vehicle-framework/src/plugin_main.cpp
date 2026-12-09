@@ -81,9 +81,9 @@ struct VehicleFrameworkBuildTable {
     uint32_t serialize_save_target;
     uint32_t clear_hold_sites[4];
     uint32_t clear_hold_target;
-    uint32_t forward_station_site;      /* Optional: 0 if omitted on build */
-    uint32_t forward_station_target;
-    uint32_t shop_end_site;             /* ImGui::End() inside ShopUI::draw, 0 if omitted */
+    uint32_t forward_station_site;      /* ShopUI::draw call site, 0 if omitted on build */
+    uint32_t forward_station_target;    /* ShopUI::draw(ui_res, world, shop_state, just_opened) */
+    uint32_t shop_end_child_site;       /* ImGui::EndChild() closing "magnets" board inside ShopUI::draw */
     uint32_t net_recv_sites[3];         /* Optional: 0 if omitted on build */
     uint32_t net_recv_target;
     uint32_t chain_gather_site;
@@ -118,6 +118,8 @@ struct VehicleFrameworkBuildTable {
     uint32_t ui_modal_setup;
     uint32_t ui_begin_window;
     uint32_t ui_end_window;
+    uint32_t ui_end_child;
+    uint32_t ui_dummy;
     uint32_t ui_begin_card;
     uint32_t ui_end_card;
     uint32_t ui_header;
@@ -170,7 +172,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0x35A0DEu, 0x356CE0u,
     {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au}, 0x1219010u,
-    0x7D2C71u, 0x12F1760u, 0x12F4ECBu,
+    0x7D2C71u, 0x12F1760u, 0x12F616Bu,
     {0xB9CF6Eu, 0xB9D523u, 0xB9D591u}, 0xB91780u,
     0xDC516Cu, 0xDB4C30u,
     0xD89E10u, 4u, {0xDA066Eu, 0xDA07EFu, 0xDA08DDu, 0xDA1A7Du},
@@ -181,7 +183,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x1B43CD0u, 0x1B43BF0u,
     0x73200u, 0x780E0u,
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x17DC9F0u,
-    0x12D8120u, 0x1803750u, 0x1810070u, 0x1306BF0u, 0x1307AC0u, 0x12DDD50u, 0x17DC800u,
+    0x12D8120u, 0x1803750u, 0x1810070u, 0x1810500u, 0x18720D0u, 0x1306BF0u, 0x1307AC0u, 0x12DDD50u, 0x17DC800u,
     0x17D8D20u, 0x17DC790u, 0x1B6AFF0u, 0x1063CC0u, 0x5B60u,
     0x27B86E8u,
     0x48C0u, 0x10E70u, 0x153B4u, 0x113A8u,
@@ -200,7 +202,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0x33C75Eu, 0x339360u,
     {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu}, 0x11B0010u,
-    0x0u, 0x0u, 0x0u,
+    0x7A2220u, 0x127EB80u, 0x1284454u,
     {0x0u, 0x0u, 0x0u}, 0x0u,
     0xD7319Cu, 0xD727D0u,
     0xD3EE50u, 3u, {0xD578BFu, 0xD579ADu, 0xD5A01Du, 0u},
@@ -211,7 +213,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x1ACC650u, 0x1ACC570u,
     0x0u, 0x0u,
     0x126B6E0u, 0x1296150u, 0x176E9C0u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x17696B0u,
-    0x1266500u, 0x1790410u, 0x179CD30u, 0x12941B0u, 0x1295080u, 0x126B890u, 0x17694C0u,
+    0x1266500u, 0x1790410u, 0x179CD30u, 0x179D1C0u, 0x17FED90u, 0x12941B0u, 0x1295080u, 0x126B890u, 0x17694C0u,
     0x17659E0u, 0x1769450u, 0x1AF2E90u, 0x0u, 0x0u,
     0x272D698u,
     0x4890u, 0x10CD0u, 0x15134u, 0x11168u,
@@ -353,6 +355,8 @@ using UiFontSizeFn = float (WIN_ABI *)();
 using UiModalSetupFn = uint32_t (WIN_ABI *)();
 using UiBeginWindowFn = bool (WIN_ABI *)(const char*, bool*, uint32_t);
 using UiEndWindowFn = void (WIN_ABI *)();
+using UiEndChildFn = void (WIN_ABI *)();
+using UiDummyFn = void (WIN_ABI *)(const UiVec2&);
 using UiBeginCardFn = void (WIN_ABI *)(void*, uint32_t, float, uint8_t, uint8_t);
 using UiEndCardFn = void (WIN_ABI *)(void*);
 using UiHeaderFn = void (WIN_ABI *)(const char*, float, const char*, uint32_t, float, uint32_t);
@@ -378,7 +382,7 @@ void* g_orig_poll_event = nullptr;
 void* g_orig_serialize_save = nullptr;
 void* g_orig_clear_hold[4]{};
 void* g_orig_forward_station = nullptr;
-void* g_orig_shop_end = nullptr;
+void* g_orig_shop_end_child = nullptr;
 void* g_orig_net_recv[3]{};
 void* g_orig_chain_gather = nullptr;
 void* g_orig_chain_endpoint_offset[4]{};
@@ -429,6 +433,7 @@ UiAvailableFn g_ui_available = nullptr;
 UiFontSizeFn g_ui_font_size = nullptr;
 UiBeginWindowFn g_ui_begin_window = nullptr;
 UiEndWindowFn g_ui_end_window = nullptr;
+UiDummyFn g_ui_dummy = nullptr;
 UiBeginCardFn g_ui_begin_card = nullptr;
 UiEndCardFn g_ui_end_card = nullptr;
 UiHeaderFn g_ui_header = nullptr;
@@ -468,12 +473,13 @@ char g_skidsteer_pack_dir[512]{};
 char g_buggy_pack_dir[512]{};
 bool g_skid_bank_registered = false;
 char g_ui_tmp[256]{};
+char g_ui_btn[96]{};
 
 void* g_active_world = nullptr;
 uint8_t* g_active_net = nullptr;
 bool g_forward_station_open_frame = false;
 bool g_shop_injected_this_frame = false;
-void* g_shop_ui_ptr = nullptr;
+void* g_shop_state_ptr = nullptr;
 bool g_fs_drawer_open = true;
 bool g_mp_sync_requested = false;
 bool g_local_driving_vf_builtin = false;
@@ -530,6 +536,25 @@ void append_u32(char* dst, size_t cap, uint32_t v) {
     for (size_t i = 0; i < n; ++i) rev[i] = tmp[n - 1u - i];
     rev[n] = '\0';
     cstr_append(dst, cap, rev);
+}
+
+void append_credits_u32(char* dst, size_t cap, uint32_t v) {
+    cstr_append(dst, cap, "$");
+    char raw[16];
+    size_t n = 0;
+    if (v == 0u) raw[n++] = '0';
+    else while (v && n < sizeof(raw)) { raw[n++] = static_cast<char>('0' + (v % 10u)); v /= 10u; }
+    char fmt[24];
+    size_t out = 0;
+    for (size_t i = 0; i < n && out + 1u < sizeof(fmt); ++i) {
+        const size_t rem = n - i;
+        if (i > 0u && (rem % 3u) == 0u && out + 1u < sizeof(fmt)) {
+            fmt[out++] = ',';
+        }
+        fmt[out++] = raw[n - 1u - i];
+    }
+    fmt[out] = '\0';
+    cstr_append(dst, cap, fmt);
 }
 
 void append_hex32(char* dst, size_t cap, uint32_t v) {
@@ -1662,8 +1687,7 @@ void poll_local_vehicle_controls(void* world, DtCamera* camera) {
             }
 
             if (q_pressed && bp.arrangement.exclusive_mask_count > 0u) {
-                const uint8_t next_grp = ((v.pose.module_mask & 0x04u) != 0u) ? 3u : 2u;
-                g_vf.swap_attachment(v.instance_uid, next_grp, pslot, true);
+                g_vf.cycle_owned_attachment(v.instance_uid, pslot, true);
             }
         }
         // Keep camera cleanly tracking built-in Skidsteer/Buggy (Chase / Cab / Cutting-Edge / Rear)
@@ -1969,6 +1993,10 @@ int32_t find_hoverable_builtin_vehicle() {
 }
 
 void draw_forward_station_window();
+void draw_trailer_vehicles_section(float width, float unit);
+void draw_trailer_owned_attachments_section(float width, float unit);
+void draw_trailer_shop_attachments_section(float width, float unit);
+void draw_trailer_shop_machines_section(float width, float unit);
 void on_mod_settings_ui(float row_height, void*);
 
 // ============================================================================
@@ -2064,12 +2092,13 @@ void WIN_ABI hook_imgui_render() {
         g_local_driving_vf_builtin = false;
         __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
     }
-    if (Site == 1u && g_forward_station_open_frame && g_active_world != nullptr && !g_shop_injected_this_frame) {
+    if (Site == 1u && g_forward_station_open_frame && g_active_world != nullptr
+        && !g_shop_injected_this_frame && g_build->shop_end_child_site == 0u) {
         draw_forward_station_window();
     }
     g_forward_station_open_frame = false;
     g_shop_injected_this_frame = false;
-    g_shop_ui_ptr = nullptr;
+    g_shop_state_ptr = nullptr;
     auto orig = reinterpret_cast<ImGuiRenderFn>(g_orig_imgui_render[Site]);
     if (orig) orig();
 }
@@ -2096,26 +2125,51 @@ void WIN_ABI hook_clear_hold_pairs(void* world, int32_t slot) {
     if (orig) orig(world, slot);
 }
 
-int32_t WIN_ABI hook_forward_station_ui(void* a, void* b, void* c, uint8_t d) {
-    g_shop_ui_ptr = a;
+int32_t WIN_ABI hook_forward_station_ui(void* ui_res, void* world, void* shop_state, uint8_t just_opened) {
+    // Verified on Builds 27184849 (0x12F1760) & 27140130 (0x127EB80):
+    //   arg 1 (rcx) = ui_resources, arg 2 (rdx) = World*, arg 3 (r8) = ShopUiState*, arg 4 (r9b) = just_opened.
+    g_shop_state_ptr = shop_state;
     g_forward_station_open_frame = true;
     auto orig = reinterpret_cast<ForwardStationFn>(g_orig_forward_station);
-    return orig ? orig(a, b, c, d) : 0;
+    return orig ? orig(ui_res, world, shop_state, just_opened) : 0;
 }
 
-void WIN_ABI hook_shop_end_window() {
-    if (g_forward_station_open_frame && g_shop_ui_ptr && g_active_world != nullptr
-        && g_ui_header && g_ui_available && g_ui_font_size) {
-        const uint8_t active_tab = static_cast<const uint8_t*>(g_shop_ui_ptr)[0x81u];
-        if (active_tab == 0u /* VEHICLES tab */) {
+void WIN_ABI hook_shop_end_child() {
+    // Runs right after stock ImGui::Dummy inside the scrollable "magnets" child window of ShopUI::draw.
+    // Verified ShopUiState offsets (identical on Builds 27184849 & 27140130):
+    //   +0x04 = board_tab (0=VEHICLES, 1=ATTACHMENTS, 2=TRAILERS)
+    //   +0x80 = in_shop   (0=DISPATCH BOARD, 1=SHOP)
+    //   +0x81 = shop_tab  (0=ATTACHMENTS, 1=MACHINES, 2=MATERIALS)
+    //   +0xD0 = in_paint  (0=normal, 1=PAINT mode)
+    if (g_forward_station_open_frame && g_shop_state_ptr && g_active_world != nullptr
+        && g_ui_header && g_ui_available && g_ui_font_size
+        && g_ui_draw_label && g_ui_paper_button && g_ui_same_line && g_ui_cursor && g_ui_set_cursor) {
+        const auto* st = static_cast<const uint8_t*>(g_shop_state_ptr);
+        const uint8_t board_tab = st[0x04u];
+        const uint8_t in_shop = st[0x80u];
+        const uint8_t shop_tab = st[0x81u];
+        const uint8_t in_paint = st[0xD0u];
+        g_shop_injected_this_frame = true;
+
+        if (in_paint == 0u) {
             const float unit = g_ui_font_size();
             const float width = g_ui_available().x;
-            g_ui_header("CUSTOM VEHICLES", width, "Buy, spawn, equip tools, and paint mod vehicles.", 0u, unit * 1.0f, 4u);
-            on_mod_settings_ui(unit * 2.0f, nullptr);
-            g_shop_injected_this_frame = true;
+            if (in_shop == 0u) {
+                if (board_tab == 0u) {
+                    draw_trailer_vehicles_section(width, unit);
+                } else if (board_tab == 1u) {
+                    draw_trailer_owned_attachments_section(width, unit);
+                }
+            } else {
+                if (shop_tab == 0u) {
+                    draw_trailer_shop_attachments_section(width, unit);
+                } else if (shop_tab == 1u) {
+                    draw_trailer_shop_machines_section(width, unit);
+                }
+            }
         }
     }
-    auto orig = reinterpret_cast<UiEndWindowFn>(g_orig_shop_end);
+    auto orig = reinterpret_cast<UiEndChildFn>(g_orig_shop_end_child);
     if (orig) orig();
 }
 
@@ -2156,7 +2210,268 @@ void WIN_ABI hook_destroy_gpu_device(void* dev) {
 }
 
 // ============================================================================
-// Native MOD SETTINGS / Forward Station Custom Vehicle Buy, Spawn & Paint Panel
+// Native Forward Station Trailer Board & Shop Sections (Inside "magnets" Child)
+// ============================================================================
+void draw_trailer_vehicles_section(float width, float unit) {
+    const int32_t pslot = g_vf.local_player_slot;
+    uint32_t shown = 0u;
+    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+        if (g_vf.blueprint_shows_in_trailer_vehicles(pslot, i)) ++shown;
+    }
+    if (shown == 0u) return;
+
+    const float row_h = unit * 2.05f;
+    g_ui_header("CUSTOM VEHICLES", width, "Spawn or recall custom vehicles at the forward station.", 0u, unit * 0.9f, 4u);
+
+    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+        if (!g_vf.blueprint_shows_in_trailer_vehicles(pslot, i)) continue;
+        const auto& bp = g_vf.blueprints[i];
+        const int32_t active_slot = g_vf.find_player_active_vehicle_for_blueprint(pslot, i);
+        const UiVec2 row_origin = g_ui_cursor();
+
+        if (active_slot < 0) {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Spawn###vf_tv_sp_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), i);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.88f, nullptr)) {
+                const uint32_t uid = g_vf.spawn_vehicle_at_safe_pad(
+                    pslot, bp.id, g_last_cam_pos, g_last_cam_yaw,
+                    live_terrain_cb, live_water_cb, g_active_world, true);
+                if (uid != 0u && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        } else {
+            const uint32_t uid = g_vf.vehicles[active_slot].instance_uid;
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Respawn###vf_tv_rsp_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), i);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, nullptr)) {
+                if (g_vf.respawn_vehicle_at_safe_pad(
+                        uid, pslot, g_last_cam_pos, g_last_cam_yaw,
+                        live_terrain_cb, live_water_cb, g_active_world, true)
+                    && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+            g_ui_same_line(0.0f, unit * 0.35f);
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Despawn###vf_tv_dsp_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), i);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, nullptr)) {
+                if (g_vf.despawn_vehicle(uid, pslot, true) && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        }
+
+        g_ui_same_line(0.0f, unit * 0.55f);
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.display_name);
+        if (active_slot >= 0) {
+            bool in_use = false;
+            for (uint32_t s = 0u; s < dt_vf::kMaxSeatsPerVehicle; ++s) {
+                if (g_vf.vehicles[active_slot].auth.seat_occupants[s] >= 0) { in_use = true; break; }
+            }
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), in_use ? "  (in use)" : "  (on the site)");
+        } else {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  (at the depot)");
+        }
+        const UiVec2 lbl = g_ui_cursor();
+        g_ui_draw_label(0, {lbl.x, lbl.y + unit * 0.22f}, g_ui_tmp, 0.0f, 0);
+        g_ui_set_cursor({row_origin.x, row_origin.y + row_h});
+    }
+    if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.6f});
+}
+
+void draw_trailer_owned_attachments_section(float width, float unit) {
+    const int32_t pslot = g_vf.local_player_slot;
+    uint32_t shown = 0u;
+    for (uint32_t a = 0u; a < g_vf.attachment_count; ++a) {
+        if (g_vf.attachment_shows_in_trailer_board(pslot, a)) ++shown;
+    }
+    if (shown == 0u) return;
+
+    const float row_h = unit * 2.05f;
+    g_ui_header("CUSTOM ATTACHMENTS", width, "Fit owned buckets, forks, and tools onto your custom vehicles.", 0u, unit * 0.9f, 4u);
+
+    for (uint32_t a = 0u; a < g_vf.attachment_count; ++a) {
+        if (!g_vf.attachment_shows_in_trailer_board(pslot, a)) continue;
+        const auto& att = g_vf.attachments[a];
+        const int32_t carrier_bp = g_vf.find_blueprint_by_hash(att.carrier_blueprint_hash);
+        if (carrier_bp < 0) continue;
+        const int32_t carrier_slot = g_vf.find_player_active_vehicle_for_blueprint(pslot, static_cast<uint32_t>(carrier_bp));
+        const bool fitted = (carrier_slot >= 0 && att.modular_group >= 1u && att.modular_group <= 7u
+            && (g_vf.vehicles[carrier_slot].pose.module_mask & static_cast<uint8_t>(1u << att.modular_group)) != 0u);
+        const UiVec2 row_origin = g_ui_cursor();
+
+        if (fitted) {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Fitted###vf_ta_fit_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), a);
+            g_ui_paper_button(g_ui_btn, 0u, 1u, 0.85f, nullptr);
+        } else if (carrier_slot >= 0) {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Equip###vf_ta_eq_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), a);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, att.tagline[0] ? att.tagline : nullptr)) {
+                const uint32_t uid = g_vf.vehicles[carrier_slot].instance_uid;
+                if (g_vf.equip_attachment(pslot, uid, att.id, true, true) && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        } else {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "At Depot###vf_ta_dep_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), a);
+            g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, "Spawn the carrier vehicle under VEHICLES first.");
+        }
+
+        g_ui_same_line(0.0f, unit * 0.55f);
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), att.display_name);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  -  Fits: ");
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), g_vf.blueprints[carrier_bp].display_name);
+        if (carrier_slot < 0) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  (spawn vehicle first)");
+        } else if (fitted) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  (fitted)");
+        }
+        const UiVec2 lbl = g_ui_cursor();
+        g_ui_draw_label(0, {lbl.x, lbl.y + unit * 0.22f}, g_ui_tmp, 0.0f, 0);
+        g_ui_set_cursor({row_origin.x, row_origin.y + row_h});
+    }
+    if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.6f});
+}
+
+void draw_trailer_shop_attachments_section(float width, float unit) {
+    const int32_t pslot = g_vf.local_player_slot;
+    uint32_t shown = 0u;
+    for (uint32_t a = 0u; a < g_vf.attachment_count; ++a) {
+        if (g_vf.attachment_shows_in_shop_attachments(a)) ++shown;
+    }
+    if (shown == 0u) return;
+
+    const float row_h = unit * 2.05f;
+    g_ui_header("CUSTOM ATTACHMENTS", width, "Buy custom buckets, forks, and tools once; equip them from Attachments.", 0u, unit * 0.9f, 4u);
+
+    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+    const double cur_credits = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
+
+    for (uint32_t a = 0u; a < g_vf.attachment_count; ++a) {
+        if (!g_vf.attachment_shows_in_shop_attachments(a)) continue;
+        const auto& att = g_vf.attachments[a];
+        const int32_t carrier_bp = g_vf.find_blueprint_by_hash(att.carrier_blueprint_hash);
+        if (carrier_bp < 0) continue;
+        const bool owned = g_vf.player_owns_attachment(pslot, a);
+        const int32_t carrier_slot = g_vf.find_player_active_vehicle_for_blueprint(pslot, static_cast<uint32_t>(carrier_bp));
+        const bool fitted = (carrier_slot >= 0 && att.modular_group >= 1u && att.modular_group <= 7u
+            && (g_vf.vehicles[carrier_slot].pose.module_mask & static_cast<uint8_t>(1u << att.modular_group)) != 0u);
+        const UiVec2 row_origin = g_ui_cursor();
+
+        if (!owned) {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Buy (");
+            append_credits_u32(g_ui_btn, sizeof(g_ui_btn), att.price_credits);
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), ")###vf_sa_buy_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), a);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, att.tagline[0] ? att.tagline : nullptr)
+                && dt_vf::isfinite_d(*credits_ptr)) {
+                const auto res = g_vf.buy_attachment(pslot, att.id, *credits_ptr);
+                if (res.status == dt_vf::PurchaseStatus::Ok && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        } else if (carrier_slot >= 0 && !fitted) {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Equip###vf_sa_eq_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), a);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, att.tagline[0] ? att.tagline : nullptr)) {
+                const uint32_t uid = g_vf.vehicles[carrier_slot].instance_uid;
+                if (g_vf.equip_attachment(pslot, uid, att.id, true, true) && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        } else {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), fitted ? "Fitted###vf_sa_fit_" : "Yours###vf_sa_own_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), a);
+            g_ui_paper_button(g_ui_btn, 0u, 1u, 0.85f, att.tagline[0] ? att.tagline : nullptr);
+        }
+
+        g_ui_same_line(0.0f, unit * 0.55f);
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), att.display_name);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  -  Fits: ");
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), g_vf.blueprints[carrier_bp].display_name);
+        if (owned) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  [YOURS]");
+        } else if (cur_credits < static_cast<double>(att.price_credits)) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  (not enough money)");
+        }
+        const UiVec2 lbl = g_ui_cursor();
+        g_ui_draw_label(0, {lbl.x, lbl.y + unit * 0.22f}, g_ui_tmp, 0.0f, 0);
+        g_ui_set_cursor({row_origin.x, row_origin.y + row_h});
+    }
+    if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.6f});
+}
+
+void draw_trailer_shop_machines_section(float width, float unit) {
+    const int32_t pslot = g_vf.local_player_slot;
+    uint32_t shown = 0u;
+    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+        if (g_vf.blueprint_shows_in_shop_machines(i)) ++shown;
+    }
+    if (shown == 0u) return;
+
+    const float row_h = unit * 2.05f;
+    g_ui_header("CUSTOM MACHINES", width, "Buy shop-locked custom vehicles once; spawn them from Vehicles.", 0u, unit * 0.9f, 4u);
+
+    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+    const double cur_credits = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
+
+    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
+        if (!g_vf.blueprint_shows_in_shop_machines(i)) continue;
+        const auto& bp = g_vf.blueprints[i];
+        const bool owned = g_vf.player_owns_blueprint(pslot, i);
+        const UiVec2 row_origin = g_ui_cursor();
+
+        if (!owned) {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Buy (");
+            append_credits_u32(g_ui_btn, sizeof(g_ui_btn), bp.price_credits);
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), ")###vf_sm_buy_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), i);
+            if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, nullptr) && dt_vf::isfinite_d(*credits_ptr)) {
+                const auto res = g_vf.buy_blueprint(pslot, bp.id, *credits_ptr);
+                if (res.status == dt_vf::PurchaseStatus::Ok && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
+            }
+        } else {
+            g_ui_btn[0] = '\0';
+            cstr_append(g_ui_btn, sizeof(g_ui_btn), "Yours###vf_sm_own_");
+            append_u32(g_ui_btn, sizeof(g_ui_btn), i);
+            g_ui_paper_button(g_ui_btn, 0u, 1u, 0.85f, nullptr);
+        }
+
+        g_ui_same_line(0.0f, unit * 0.55f);
+        g_ui_tmp[0] = '\0';
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.display_name);
+        if (owned) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  [YOURS]");
+        } else if (cur_credits < static_cast<double>(bp.price_credits)) {
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  (not enough money)");
+        }
+        const UiVec2 lbl = g_ui_cursor();
+        g_ui_draw_label(0, {lbl.x, lbl.y + unit * 0.22f}, g_ui_tmp, 0.0f, 0);
+        g_ui_set_cursor({row_origin.x, row_origin.y + row_h});
+    }
+    if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.6f});
+}
+
+// ============================================================================
+// Native MOD SETTINGS -> VEHICLE FRAMEWORK Utility, Tuning, Paint & SFX Panel
 // ============================================================================
 void on_mod_settings_ui(float row_height, void*) {
     if (!g_ui_draw_label || !g_ui_paper_button || !g_ui_same_line || !g_ui_cursor || !g_ui_font_size) return;
@@ -2171,6 +2486,7 @@ void on_mod_settings_ui(float row_height, void*) {
     const bool spawnable = g_vf.blueprint_is_spawnable(g_selected_bp_ui);
 
     // Row 1: Blueprint selector + status label
+    const UiVec2 row1_origin = g_ui_cursor();
     if (g_ui_paper_button("< Prev###vf_prev", 0u, 0u, 0.85f, nullptr)) {
         g_selected_bp_ui = (g_selected_bp_ui + g_vf.blueprint_count - 1u) % g_vf.blueprint_count;
         g_selected_paint_area_ui = 0u;
@@ -2186,27 +2502,21 @@ void on_mod_settings_ui(float row_height, void*) {
     if (!spawnable) {
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [MOD NOT LOADED]");
     } else if (owned) {
-        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [OWNED]");
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [READY]");
     } else {
-        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [$");
-        append_u32(g_ui_tmp, sizeof(g_ui_tmp), bp.price_credits);
+        cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " [");
+        append_credits_u32(g_ui_tmp, sizeof(g_ui_tmp), bp.price_credits);
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "]");
     }
     const UiVec2 row1_lbl = g_ui_cursor();
     g_ui_draw_label(0, {row1_lbl.x, row1_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row1_lbl.x, row1_lbl.y + line_h});
+    if (g_ui_set_cursor) g_ui_set_cursor({row1_origin.x, row1_origin.y + line_h});
 
     // Find the player's currently spawned vehicle matching the selected blueprint (if any)
-    int32_t target_veh_slot = -1;
-    for (uint32_t i = 0; i < dt_vf::kMaxActiveVehicles; ++i) {
-        const auto& v = g_vf.vehicles[i];
-        if (v.active && v.auth.owner_slot == pslot && v.blueprint_idx == g_selected_bp_ui) {
-            target_veh_slot = static_cast<int32_t>(i);
-            break;
-        }
-    }
+    const int32_t target_veh_slot = g_vf.find_player_active_vehicle_for_blueprint(pslot, g_selected_bp_ui);
 
-    // Row 2: Buy / Spawn + Undercarriage toggle + Quick-Attach swap
+    // Row 2: Buy / Spawn + Undercarriage toggle + Quick-Attach swap + Tyre Pressure
+    const UiVec2 row2_origin = g_ui_cursor();
     if (!owned) {
         if (g_ui_paper_button("Buy Vehicle###vf_buy", 0u, 0u, 0.90f, nullptr) && g_active_world && spawnable) {
             auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
@@ -2217,12 +2527,28 @@ void on_mod_settings_ui(float row_height, void*) {
                 }
             }
         }
-    } else {
+    } else if (target_veh_slot < 0) {
         if (g_ui_paper_button("Spawn Near Pad###vf_spawn", 0u, 0u, 0.90f, nullptr) && g_active_world && spawnable) {
             const uint32_t uid = g_vf.spawn_vehicle_at_safe_pad(
                 pslot, bp.id, g_last_cam_pos, g_last_cam_yaw,
                 live_terrain_cb, live_water_cb, g_active_world, true);
             if (uid != 0u && pslot == 0) {
+                save_sidecar_to_disk(g_active_site_hash);
+            }
+        }
+    } else {
+        const uint32_t uid = g_vf.vehicles[target_veh_slot].instance_uid;
+        if (g_ui_paper_button("Respawn###vf_respawn", 0u, 0u, 0.85f, nullptr) && g_active_world) {
+            if (g_vf.respawn_vehicle_at_safe_pad(
+                    uid, pslot, g_last_cam_pos, g_last_cam_yaw,
+                    live_terrain_cb, live_water_cb, g_active_world, true)
+                && pslot == 0) {
+                save_sidecar_to_disk(g_active_site_hash);
+            }
+        }
+        g_ui_same_line(0.0f, unit * 0.35f);
+        if (g_ui_paper_button("Despawn###vf_despawn", 0u, 0u, 0.85f, nullptr) && g_active_world) {
+            if (g_vf.despawn_vehicle(uid, pslot, true) && pslot == 0) {
                 save_sidecar_to_disk(g_active_site_hash);
             }
         }
@@ -2240,10 +2566,10 @@ void on_mod_settings_ui(float row_height, void*) {
         }
         if (bp.arrangement.exclusive_mask_count > 0u) {
             g_ui_same_line(0.0f, unit * 0.35f);
-            if (g_ui_paper_button("Swap Tool###vf_tool", 0u, 0u, 0.85f, nullptr)) {
-                const uint8_t next_grp = ((tv.pose.module_mask & 0x04u) != 0u) ? 3u : 2u;
-                g_vf.swap_attachment(tv.instance_uid, next_grp, pslot, true);
-                if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+            if (g_ui_paper_button("Swap Tool###vf_tool", 0u, 0u, 0.85f, "Cycles owned attachments bought in Trailer -> SHOP -> ATTACHMENTS.")) {
+                if (g_vf.cycle_owned_attachment(tv.instance_uid, pslot, true) && pslot == 0) {
+                    save_sidecar_to_disk(g_active_site_hash);
+                }
             }
         }
         g_ui_same_line(0.0f, unit * 0.35f);
@@ -2258,8 +2584,10 @@ void on_mod_settings_ui(float row_height, void*) {
             g_vf.cycle_tyre_pressure(tv.instance_uid);
         }
     }
+    if (g_ui_set_cursor) g_ui_set_cursor({row2_origin.x, row2_origin.y + line_h});
 
     // Row 3: Paint Zone Picker + Paid Paint ($300) + Save Sidecar
+    const UiVec2 row3_origin = g_ui_cursor();
     const uint32_t area_cnt = (bp.paint.area_count > 0u) ? bp.paint.area_count : 1u;
     if (g_selected_paint_area_ui >= area_cnt) g_selected_paint_area_ui = 0u;
     if (g_ui_paper_button("Zone >###vf_zone", 0u, 0u, 0.80f, nullptr)) {
@@ -2289,9 +2617,10 @@ void on_mod_settings_ui(float row_height, void*) {
     cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.paint.areas[g_selected_paint_area_ui].name);
     const UiVec2 row3_lbl = g_ui_cursor();
     g_ui_draw_label(0, {row3_lbl.x, row3_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row3_lbl.x, row3_lbl.y + line_h});
+    if (g_ui_set_cursor) g_ui_set_cursor({row3_origin.x, row3_origin.y + line_h});
 
     // Row 4: Spatial SFX Volume trim & Mute (synced live to Dirt Town's Settings -> Sound -> Volume)
+    const UiVec2 row4_origin = g_ui_cursor();
     load_sfx_config_once();
     bool sfx_dirty = false;
     if (g_ui_paper_button("SFX -10%###vf_svdn", 0u, 0u, 0.80f, nullptr)) {
@@ -2318,7 +2647,8 @@ void on_mod_settings_ui(float row_height, void*) {
     cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "%)");
     const UiVec2 row4_lbl = g_ui_cursor();
     g_ui_draw_label(0, {row4_lbl.x, row4_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row4_lbl.x, row4_lbl.y + line_h});
+    if (g_ui_set_cursor) g_ui_set_cursor({row4_origin.x, row4_origin.y + line_h});
+    if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.25f});
     if (sfx_dirty) save_sfx_config();
 }
 
@@ -2478,12 +2808,7 @@ uint8_t svc_register_vehicle_pack(const char* blueprint_id, const char* pack_mod
         matched = true;
     }
     if (!matched) return 0u;
-    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
-        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, blueprint_id)) {
-            g_vf.blueprints[i].valid = 1u;
-            break;
-        }
-    }
+    g_vf.activate_vehicle_pack(blueprint_id);
     if (dt_vf::cstr_eq(blueprint_id, "dt_skidsteer_compact")) {
         try_register_skidsteer_engine_bank();
     }
@@ -2494,6 +2819,33 @@ uint8_t svc_register_vehicle_pack(const char* blueprint_id, const char* pack_mod
                        : "Registered standalone vehicle pack: baja-buggy (dt_buggy_maverick)");
     }
     return 1u;
+}
+
+uint8_t svc_register_attachment(const DtVfAttachmentRegistration* reg) {
+    return (reg && g_vf.register_attachment(*reg)) ? 1u : 0u;
+}
+uint32_t svc_get_attachment_count() { return g_vf.attachment_count; }
+uint8_t svc_get_attachment_summary(uint32_t idx, int32_t player_slot, DtVfAttachmentSummary* out) {
+    if (!out || idx >= g_vf.attachment_count || !g_vf.attachments[idx].valid) return 0u;
+    const auto& att = g_vf.attachments[idx];
+    dt_vf::cstr_copy(out->attachment_id, sizeof(out->attachment_id), att.id);
+    dt_vf::cstr_copy(out->display_name, sizeof(out->display_name), att.display_name);
+    dt_vf::cstr_copy(out->carrier_blueprint_id, sizeof(out->carrier_blueprint_id), att.carrier_blueprint_id);
+    out->kind = att.kind;
+    out->price_credits = att.price_credits;
+    out->modular_group = att.modular_group;
+    out->starts_unlocked = att.starts_unlocked;
+    const int32_t slot = dt_vf::is_valid_player_slot(player_slot) ? player_slot : g_vf.local_player_slot;
+    out->owned_by_player = g_vf.player_owns_attachment(slot, idx) ? 1u : 0u;
+    out->carrier_spawnable = g_vf.attachment_carrier_is_spawnable(idx) ? 1u : 0u;
+    return 1u;
+}
+uint8_t svc_buy_attachment(int32_t pslot, const char* att_id, double* io_credits) {
+    if (!io_credits) return 0u;
+    return g_vf.buy_attachment(pslot, att_id, *io_credits).status == dt_vf::PurchaseStatus::Ok ? 1u : 0u;
+}
+uint8_t svc_equip_attachment(int32_t pslot, uint32_t veh_uid, const char* att_id) {
+    return g_vf.equip_attachment(pslot, veh_uid, att_id, true, true) ? 1u : 0u;
 }
 
 void on_post_init_bind_audio(void*) {
@@ -2530,6 +2882,11 @@ const DtVehicleFrameworkApi g_vf_service_vtable = {
     svc_exit_seat,
     svc_request_mp_sync,
     svc_register_vehicle_pack,
+    svc_register_attachment,
+    svc_get_attachment_count,
+    svc_get_attachment_summary,
+    svc_buy_attachment,
+    svc_equip_attachment,
 };
 
 } // namespace
@@ -2675,6 +3032,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui_font_size = reinterpret_cast<UiFontSizeFn>(api->resolve_rva(g_build->ui_font_size));
     g_ui_begin_window = reinterpret_cast<UiBeginWindowFn>(api->resolve_rva(g_build->ui_begin_window));
     g_ui_end_window = reinterpret_cast<UiEndWindowFn>(api->resolve_rva(g_build->ui_end_window));
+    g_ui_dummy = reinterpret_cast<UiDummyFn>(api->resolve_rva(g_build->ui_dummy));
     g_ui_begin_card = reinterpret_cast<UiBeginCardFn>(api->resolve_rva(g_build->ui_begin_card));
     g_ui_end_card = reinterpret_cast<UiEndCardFn>(api->resolve_rva(g_build->ui_end_card));
     g_ui_header = reinterpret_cast<UiHeaderFn>(api->resolve_rva(g_build->ui_header));
@@ -2724,9 +3082,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                             reinterpret_cast<void*>(&hook_forward_station_ui), &g_orig_forward_station);
         if (rc != DT_MOD_OK) return rc;
     }
-    if (g_build->shop_end_site != 0u) {
-        rc = api->hook_call(g_build->shop_end_site, g_build->ui_end_window,
-                            reinterpret_cast<void*>(&hook_shop_end_window), &g_orig_shop_end);
+    if (g_build->shop_end_child_site != 0u) {
+        rc = api->hook_call(g_build->shop_end_child_site, g_build->ui_end_child,
+                            reinterpret_cast<void*>(&hook_shop_end_child), &g_orig_shop_end_child);
         if (rc != DT_MOD_OK) return rc;
     }
 
