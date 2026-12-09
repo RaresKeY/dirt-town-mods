@@ -52,7 +52,7 @@ struct VfSavedVehicleRecord {
     uint8_t paint_count;
     uint8_t was_grounded;
     uint8_t adopted_from_disconnect;
-    uint8_t pad[2];
+    uint16_t op_packed_bits; /* Packed VehicleOperatorState + winch state (kVfOpPackedValid bit15; 0 in legacy saves) */
     char stock_donor_class[24];
     char custom_mesh_tag[32];
     double pos[3];

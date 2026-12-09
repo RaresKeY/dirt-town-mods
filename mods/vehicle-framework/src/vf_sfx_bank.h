@@ -6,7 +6,9 @@
  *   - Class-1 Baja 1-Seater Buggy: built-in `utv_turbo_i3` engine bank + 12 spatial off-road SFX
  */
 
-#include "../../../sdk/dt_engine_sounds_api.h"
+#include "dt_engine_sounds_api.h"
+#include "vf_math.h"
+#include <stddef.h>
 #include <stdint.h>
 
 namespace dt_vf {
@@ -80,5 +82,229 @@ inline constexpr VfSfxCueDesc kBuggySfxCues[kBuggySfxCount] = {
     {"buggy_horn",          "assets/audio/sfx/buggy/buggy_horn.wav",                "tub_chassis", { 0.00f, 0.65f,  1.15f}, 0.82f, 3.5f, 65.0f, 0u},
     {"tyre_air_deflate",    "assets/audio/sfx/buggy/buggy_tyre_air_deflate.wav",    "wheel_fl",    { 0.00f, 0.00f,  0.00f}, 0.60f, 1.5f, 20.0f, 0u},
 };
+
+// Runtime TOML audio configuration parsed from pack assets/audio/<pack>_audio.toml (zero CRT/STL).
+struct VfSfxCueOverride {
+    char id[32];
+    char emitter_part[32];
+    float emitter_offset_m[3];
+    float gain;
+    float min_dist_m;
+    float max_dist_m;
+    uint8_t has_gain;
+    uint8_t has_min_dist;
+    uint8_t has_max_dist;
+    uint8_t has_emitter_part;
+    uint8_t has_emitter_offset;
+};
+
+struct VfPackAudioConfig {
+    static constexpr uint32_t kMaxSfxOverrides = 24u;
+    char vehicle_id[32];
+    char engine_profile_id[32];
+    char engine_bank_dir[128];
+    DtEngineVoiceConfig engine_cfg;
+    uint8_t has_engine_cfg;
+    uint32_t sfx_count;
+    VfSfxCueOverride sfx[kMaxSfxOverrides];
+};
+
+namespace detail_toml {
+
+inline bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+
+inline const char* skip_ws(const char* p, const char* end) {
+    while (p < end && is_ws(*p)) ++p;
+    return p;
+}
+
+inline bool parse_float_lit(const char* p, const char* end, float& out) {
+    p = skip_ws(p, end);
+    if (p >= end) return false;
+    bool neg = false;
+    if (*p == '-') { neg = true; ++p; }
+    else if (*p == '+') { ++p; }
+    if (p >= end || (*p < '0' || *p > '9')) return false;
+    double val = 0.0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        val = val * 10.0 + static_cast<double>(*p - '0');
+        ++p;
+    }
+    if (p < end && *p == '.') {
+        ++p;
+        double frac = 0.1;
+        while (p < end && *p >= '0' && *p <= '9') {
+            val += static_cast<double>(*p - '0') * frac;
+            frac *= 0.1;
+            ++p;
+        }
+    }
+    out = static_cast<float>(neg ? -val : val);
+    return true;
+}
+
+inline bool parse_quoted_str(const char* p, const char* end, char* out, size_t cap) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '"' || !out || cap == 0u) return false;
+    ++p;
+    size_t n = 0u;
+    while (p < end && *p != '"') {
+        if (n + 1u < cap) out[n++] = *p;
+        ++p;
+    }
+    out[n] = '\0';
+    return (p < end && *p == '"');
+}
+
+inline bool parse_vec3_lit(const char* p, const char* end, float out[3]) {
+    p = skip_ws(p, end);
+    if (p >= end || *p != '[') return false;
+    ++p;
+    for (int i = 0; i < 3; ++i) {
+        if (!parse_float_lit(p, end, out[i])) return false;
+        while (p < end && *p != ',' && *p != ']') ++p;
+        if (i < 2) {
+            if (p >= end || *p != ',') return false;
+            ++p;
+        }
+    }
+    return true;
+}
+
+inline bool key_eq(const char* kb, const char* ke, const char* lit) {
+    size_t i = 0u;
+    while (kb + i < ke && lit[i] != '\0') {
+        if (kb[i] != lit[i]) return false;
+        ++i;
+    }
+    return (kb + i == ke) && (lit[i] == '\0');
+}
+
+} // namespace detail_toml
+
+/* Parse a pack's *_audio.toml into VfPackAudioConfig (used at runtime for engine profile & SFX overrides). */
+inline bool parse_pack_audio_toml(const char* text, size_t len, VfPackAudioConfig& out) {
+    out = VfPackAudioConfig{};
+    out.engine_cfg = kSkidSteerDieselI4Config;
+    if (!text || len == 0u) return false;
+
+    enum Section : uint8_t { SecRoot = 0u, SecEngine = 1u, SecSfx = 2u };
+    Section sec = SecRoot;
+    int32_t cur_sfx = -1;
+
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t line_end = pos;
+        while (line_end < len && text[line_end] != '\n') ++line_end;
+        const char* p = detail_toml::skip_ws(text + pos, text + line_end);
+        const char* e = text + line_end;
+        // Strip inline comments outside quotes
+        bool in_q = false;
+        for (const char* q = p; q < e; ++q) {
+            if (*q == '"') in_q = !in_q;
+            else if (*q == '#' && !in_q) { e = q; break; }
+        }
+        while (e > p && detail_toml::is_ws(*(e - 1))) --e;
+
+        if (p < e) {
+            if (*p == '[') {
+                if (p + 1 < e && p[1] == '[') {
+                    // [[sfx]]
+                    if (e - p >= 7 && p[2] == 's' && p[3] == 'f' && p[4] == 'x') {
+                        sec = SecSfx;
+                        if (out.sfx_count < VfPackAudioConfig::kMaxSfxOverrides) {
+                            cur_sfx = static_cast<int32_t>(out.sfx_count++);
+                        } else {
+                            cur_sfx = -1;
+                        }
+                    } else {
+                        sec = SecRoot;
+                        cur_sfx = -1;
+                    }
+                } else {
+                    if (e - p >= 13 && p[1] == 'e' && p[2] == 'n' && p[3] == 'g' && p[4] == 'i'
+                        && p[5] == 'n' && p[6] == 'e' && p[7] == '_') {
+                        sec = SecEngine;
+                    } else {
+                        sec = SecRoot;
+                    }
+                    cur_sfx = -1;
+                }
+            } else {
+                const char* eq = p;
+                while (eq < e && *eq != '=') ++eq;
+                if (eq < e) {
+                    const char* ke = eq;
+                    while (ke > p && detail_toml::is_ws(*(ke - 1))) --ke;
+                    const char* vb = detail_toml::skip_ws(eq + 1, e);
+                    if (sec == SecRoot) {
+                        if (detail_toml::key_eq(p, ke, "vehicle_id")) {
+                            detail_toml::parse_quoted_str(vb, e, out.vehicle_id, sizeof(out.vehicle_id));
+                        }
+                    } else if (sec == SecEngine) {
+                        float fv = 0.0f;
+                        if (detail_toml::key_eq(p, ke, "profile_id")) {
+                            detail_toml::parse_quoted_str(vb, e, out.engine_profile_id, sizeof(out.engine_profile_id));
+                        } else if (detail_toml::key_eq(p, ke, "bank_dir")) {
+                            detail_toml::parse_quoted_str(vb, e, out.engine_bank_dir, sizeof(out.engine_bank_dir));
+                        } else if (detail_toml::key_eq(p, ke, "idle_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.idle_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "mid_anchor_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.mid_anchor_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "high_anchor_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.high_anchor_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "redline_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.redline_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "crank_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.crank_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "engage_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.engage_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "shift_rpm") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.shift_rpm = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "top_speed_mps") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.top_speed_mps = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "max_boost_psi") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.max_boost_psi = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "turbo_spool_rate") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.turbo_spool_rate = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "spool_up_rate") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.spool_up_rate = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "engine_brake_rate") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.engine_brake_rate = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "load_rpm_surge") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            out.engine_cfg.load_rpm_surge = fv; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "has_cvt")) {
+                            out.engine_cfg.has_cvt = (vb < e && *vb == 't') ? 1u : 0u; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "has_turbo")) {
+                            out.engine_cfg.has_turbo = (vb < e && *vb == 't') ? 1u : 0u; out.has_engine_cfg = 1u;
+                        }
+                    } else if (sec == SecSfx && cur_sfx >= 0) {
+                        auto& ov = out.sfx[cur_sfx];
+                        float fv = 0.0f;
+                        if (detail_toml::key_eq(p, ke, "id")) {
+                            detail_toml::parse_quoted_str(vb, e, ov.id, sizeof(ov.id));
+                        } else if (detail_toml::key_eq(p, ke, "gain") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            ov.gain = clampf(fv, 0.0f, 2.0f); ov.has_gain = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "min_dist_m") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            ov.min_dist_m = clampf(fv, 0.25f, 100.0f); ov.has_min_dist = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "max_dist_m") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            ov.max_dist_m = clampf(fv, 1.0f, 250.0f); ov.has_max_dist = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "emitter_part")) {
+                            if (detail_toml::parse_quoted_str(vb, e, ov.emitter_part, sizeof(ov.emitter_part))) {
+                                ov.has_emitter_part = 1u;
+                            }
+                        } else if (detail_toml::key_eq(p, ke, "emitter_offset_m")) {
+                            if (detail_toml::parse_vec3_lit(vb, e, ov.emitter_offset_m)) {
+                                ov.has_emitter_offset = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = (line_end < len) ? (line_end + 1u) : len;
+    }
+    return out.vehicle_id[0] != '\0' || out.engine_profile_id[0] != '\0' || out.sfx_count > 0u;
+}
 
 } // namespace dt_vf

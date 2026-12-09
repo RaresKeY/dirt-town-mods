@@ -112,7 +112,11 @@ def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> 
 def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
-    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
+    inc_flags: list[str] = []
+    if (MOD_DIR / "sdk").is_dir():
+        inc_flags.append(f"-I{MOD_DIR / 'sdk'}")
+    if (MOD_DIR.parent.parent / "sdk").is_dir():
+        inc_flags.append(f"-I{MOD_DIR.parent.parent / 'sdk'}")
 
     with tempfile.TemporaryDirectory(prefix="dt-vehicle-framework-dll-") as td:
         work = Path(td)
@@ -128,7 +132,7 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
-                f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
+                f"-I{work}", *inc_flags, f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
@@ -147,9 +151,17 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
     return output_dll
 
 
-def build_plugin_dll(output_dll: Path, dxc: Path | None = None) -> Path:
-    """Convenience entry point: compiles real DXIL 6.2 shaders when DXC is available, else stub DXIL."""
+def build_plugin_dll(output_dll: Path, dxc: Path | None = None, allow_stub_shaders: bool = False) -> Path:
+    """Build vehicle_framework.dll with DXC-compiled DXIL 6.2 shaders.
+
+    Fails cleanly if DXC is not available unless ``allow_stub_shaders=True`` is explicitly requested.
+    """
     resolved_dxc = _find_dxc(dxc)
+    if resolved_dxc is None and not allow_stub_shaders:
+        raise RuntimeError(
+            "DXC compiler not found (set DXC/DIRTTOWN_DXC, add dxc to PATH, pass --dxc <path>, "
+            "or pass --allow-stub-shaders explicitly for offline CI checks)."
+        )
     with tempfile.TemporaryDirectory(prefix="dt-vf-shaders-") as td:
         sdir = Path(td)
         if resolved_dxc is not None:
@@ -170,8 +182,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dxc", type=Path, default=None, help="Path to DXC v1.10.2611 binary")
     parser.add_argument("--out", type=Path, default=MOD_DIR / "vehicle_framework.dll")
+    parser.add_argument(
+        "--allow-stub-shaders",
+        action="store_true",
+        help="Explicitly allow minimal stub DXIL when DXC is unavailable (CI/compile-only checks)",
+    )
     args = parser.parse_args()
-    out = build_plugin_dll(args.out, args.dxc)
+    try:
+        out = build_plugin_dll(args.out, args.dxc, allow_stub_shaders=args.allow_stub_shaders)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        return 1
     print(f"Built {out} ({out.stat().st_size} bytes)")
     return 0
 

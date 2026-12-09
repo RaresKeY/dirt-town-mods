@@ -7,7 +7,7 @@
  * vanilla player/paint.toml.
  */
 
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_math.h"
 #include <stdint.h>
 

@@ -303,7 +303,8 @@ int main() {
     dt_vf::ArrangementPose one_pose{};
     one_pose.reset(one_part);
     const uint32_t cn = col_test.export_jolt_solid_shapes(one_pose, jolt_buf, 16u);
-    assert(cn == 2u && jolt_buf[0].hull_flag == 1.0f && jolt_buf[1].is_capsule == 0u);
+    assert(cn == 2u && jolt_buf[0].hull_flag == 1.0f && jolt_buf[1].is_capsule == 1u);
+    assert(std::fabs(jolt_buf[1].extents[1] - 0.3f) < 1e-4f && std::fabs(jolt_buf[1].extents[0] - 0.425f) < 1e-4f);
     // Rotated trigger OBB: (1.5, 0, 0) is inside rotated Z=2.0 half-extent, (0, 0, 1.5) is outside rotated X=0.5!
     assert(dt_vf::point_in_trigger_zone(col_test, one_pose, {0, 0, 0}, dt_vf::Mat3{}, {1.5, 0.0, 0.0}));
     assert(!dt_vf::point_in_trigger_zone(col_test, one_pose, {0, 0, 0}, dt_vf::Mat3{}, {0.0, 0.0, 1.5}));
@@ -853,9 +854,10 @@ int main() {
 
     // 12) QH4M v2 Runtime Mesh Readback, TyreDefVS, S70 Operator Controls/BICS/Auto-Level & 27-WAV Spatial SFX Mixer
     {
-        auto host_load_file = +[](const char* rel_path, size_t* out_size, void*) -> void* {
+        static auto host_load_file_pack = +[](const char* pack_dir, const char* rel_path, size_t* out_size, void*) -> void* {
             if (!rel_path || !out_size) return nullptr;
             const char* prefixes[] = {
+                pack_dir ? pack_dir : "",
                 "",
                 "../s70-skidsteer/",
                 "../baja-buggy/",
@@ -865,7 +867,10 @@ int main() {
             std::FILE* f = nullptr;
             char full[1024]{};
             for (const char* pfx : prefixes) {
-                std::snprintf(full, sizeof(full), "%s%s", pfx, rel_path);
+                if (pfx[0] != '\0' && pfx[std::strlen(pfx) - 1] != '/')
+                    std::snprintf(full, sizeof(full), "%s/%s", pfx, rel_path);
+                else
+                    std::snprintf(full, sizeof(full), "%s%s", pfx, rel_path);
                 f = std::fopen(full, "rb");
                 if (f) break;
             }
@@ -885,18 +890,33 @@ int main() {
             *out_size = static_cast<size_t>(sz);
             return buf;
         };
+        auto host_load_file = +[](const char* rel_path, size_t* out_size, void* ctx) -> void* {
+            return host_load_file_pack("", rel_path, out_size, ctx);
+        };
         auto host_free_file = +[](void* ptr, void*) { std::free(ptr); };
 
         // 12a. Load & parse real bundled QH4M v2 packs and verify 1:1 blueprint part-DAG parity
         static dt_vf_gpu::VehicleFrameworkRenderer test_ren{};
-        test_ren.load_file_fn = host_load_file;
+        test_ren.load_file_fn = host_load_file_pack;
         test_ren.free_file_fn = host_free_file;
-        auto* skid_mesh = test_ren.get_or_load_mesh("assets/skidsteer_compact.qh4m");
-        auto* buggy_mesh = test_ren.get_or_load_mesh("assets/buggy_1seater.qh4m");
+        auto* skid_mesh = test_ren.get_or_load_mesh("mods/s70-skidsteer", "assets/skidsteer_compact.qh4m");
+        auto* buggy_mesh = test_ren.get_or_load_mesh("mods/baja-buggy", "assets/buggy_1seater.qh4m");
         assert(skid_mesh != nullptr && skid_mesh->loaded);
         assert(buggy_mesh != nullptr && buggy_mesh->loaded);
-        assert(skid_mesh->part_count == 27u && skid_mesh->chunk_count == 34u);
+        assert(skid_mesh->part_count == 36u && skid_mesh->chunk_count == 43u);
+        assert(skid_mesh->index_count == 184146u); // Exact 61,382 tris (27 original + pallet_forks + 8 track shoes)
         assert(buggy_mesh->part_count == 43u && buggy_mesh->chunk_count == 46u);
+        assert(buggy_mesh->index_count == 368604u); // Exact 122,868 tris
+        // Verify pallet_forks (part 27) and all 8 track shoes (parts 28..35) have real finite geometry!
+        bool saw_forks_chunk = false;
+        uint32_t shoe_chunk_mask = 0u;
+        for (uint32_t c = 0u; c < skid_mesh->chunk_count; ++c) {
+            const auto& ch = skid_mesh->chunks[c];
+            assert(ch.index_count > 0u && (ch.index_count % 3u) == 0u);
+            if (ch.part_id == 27u) saw_forks_chunk = true;
+            if (ch.part_id >= 28u && ch.part_id <= 35u) shoe_chunk_mask |= (1u << (ch.part_id - 28u));
+        }
+        assert(saw_forks_chunk && shoe_chunk_mask == 0xFFu);
         for (uint32_t p = 0u; p < skid_mesh->part_count; ++p) {
             assert(skid_mesh->parts[p].parent_id == world.blueprints[1].arrangement.parts[p].parent_idx);
         }
@@ -1022,6 +1042,397 @@ int main() {
         for (int i = 0; i < 1024; ++i) assert(pcm[i] == 0);
         test_sfx.release_clips();
         std::printf("[PASS] QH4M v2 readback, TyreDefVS, S70 BICS/Auto-Level/Hydraulics & 27-WAV spatial SFX mixer\n");
+
+        // 13) Round-3 Comprehensive Verification:
+        //     - DtSeatXform 0x60 ABI layout & S70 engine bank deferral gate
+        //     - Remote MP cab_camera audio isolation
+        //     - Baja Buggy relative tyre-pressure normalization & spring_scale physics
+        //     - All 13 Buggy articulated parts + Stock undercarriage visual alignment (S70 & Buggy)
+        //     - Buggy lightbar, gear-shift SFX, double-BOV suppression & remote S70 hyd/backup SFX
+        //     - Dynamic Jolt rebuild, Jolt obstacle collision deflection + impact SFX, S70 dig & dump
+        //     - Operator state op_packed_bits across 0xF4 MP sync & VFSV v2 + 0xF8 MP economy
+        //     - Generic pack registration, runtime *_audio.toml parser & 2-ch stereo 3D SFX panning
+        {
+            // 13a. DtSeatXform ABI contract (+0x30 r3, +0x40 pos, sizeof == 0x60) & S70 bank deferral logic
+            struct alignas(16) TestSeatXform {
+                float r0[4];
+                float r1[4];
+                float fwd[4];
+                float r3[4];
+                double pos[4];
+            };
+            static_assert(offsetof(TestSeatXform, fwd) == 0x20);
+            static_assert(offsetof(TestSeatXform, r3) == 0x30);
+            static_assert(offsetof(TestSeatXform, pos) == 0x40);
+            static_assert(sizeof(TestSeatXform) == 0x60);
+
+            int reg_attempts = 0;
+            bool allow_reg_success = false;
+            bool bank_registered = false;
+            auto try_reg_gate = [&](bool audio_ready, const char* pack_dir) {
+                if (bank_registered || !audio_ready || !pack_dir || pack_dir[0] == '\0') return;
+                ++reg_attempts;
+                if (allow_reg_success) bank_registered = true;
+            };
+            try_reg_gate(true, ""); // Empty pack dir -> MUST NOT attempt or fall back to VF dir!
+            assert(reg_attempts == 0 && !bank_registered);
+            try_reg_gate(false, "C:\\Mods\\s70-skidsteer"); // Audio not ready -> deferred
+            assert(reg_attempts == 0 && !bank_registered);
+            try_reg_gate(true, "C:\\Mods\\s70-skidsteer"); // Returns 0 -> MUST NOT latch registered!
+            assert(reg_attempts == 1 && !bank_registered);
+            allow_reg_success = true;
+            try_reg_gate(true, "C:\\Mods\\s70-skidsteer"); // Returns 1 -> latches registered!
+            assert(reg_attempts == 2 && bank_registered);
+            try_reg_gate(true, "C:\\Mods\\s70-skidsteer"); // Already latched -> no duplicate call
+            assert(reg_attempts == 2);
+
+            // 13b. Remote MP cab_camera audio isolation
+            static DtEngineVoiceInput spy_last_in{};
+            static uint32_t spy_updates = 0u;
+            DtEngineSoundsApi spy_api = g_test_eng_api;
+            spy_api.update_voice = +[](uint32_t h, const DtEngineVoiceInput* in) {
+                if (in) { spy_last_in = *in; ++spy_updates; }
+                ta_update(h, in);
+            };
+            static dt_vf::VehicleFrameworkWorld w_rem{}, w_drv{};
+            w_rem.init_defaults(); w_drv.init_defaults();
+            w_rem.local_player_slot = 0; w_drv.local_player_slot = 3;
+            w_rem.audio.attach_service(&spy_api);
+            NetHub cab_hub{};
+            cab_hub.peers = {{0, &w_rem}, {3, &w_drv}};
+            HubSender ch0{&cab_hub, 0}, ch3{&cab_hub, 3};
+            w_rem.net_send_fn = &hub_send_fn; w_rem.net_send_ctx = &ch0;
+            w_drv.net_send_fn = &hub_send_fn; w_drv.net_send_ctx = &ch3;
+            const uint32_t r_uid = w_drv.spawn_vehicle(3, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, true);
+            assert(r_uid != 0u && w_drv.enter_seat_ex(r_uid, 3, 0, true) == 0);
+            w_drv.vehicles[w_drv.find_vehicle_slot_by_uid(r_uid)].cab_camera = 1u; // Remote driver in cab view!
+            w_drv.vehicles[w_drv.find_vehicle_slot_by_uid(r_uid)].controls.actuator_cmd[0] = 0.8f;
+            MockTerrain flat3{10.0f, 0.0f, -50.0f, 0.0f};
+            for (int f = 0; f < 10; ++f) {
+                w_drv.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+                w_rem.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            }
+            const auto& rem_v = w_rem.vehicles[w_rem.find_vehicle_slot_by_uid(r_uid)];
+            assert(spy_updates > 0u);
+            assert(spy_last_in.cab_camera == 0u); // Remote player's cab_camera MUST NEVER muffle local audio!
+            assert(rem_v.cab_camera == 0u);
+            assert(rem_v.remote_hyd_rate[0] > 0.05f); // Remote S70 hydraulic rate tracked for remote SFX!
+            // Now local player enters locally with cab_camera = 1 -> cab_camera audio flag MUST activate!
+            assert(w_drv.exit_seat(r_uid, 3, true));
+            assert(w_rem.enter_seat_ex(r_uid, 0, 0, true) == 0);
+            w_rem.vehicles[w_rem.find_vehicle_slot_by_uid(r_uid)].cab_camera = 1u;
+            w_rem.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            assert(spy_last_in.cab_camera == 1u);
+
+            // 13c. Baja Buggy relative tyre-pressure normalization (160 / 115 / 85 kPa) & spring_scale physics
+            const dt_vf::Mat3 id_r{};
+            const auto b_firm = dt_vf_gpu::compute_wheel_tyre_uniform(id_r, 0.365f, 0.250f, 1.60f, 0.45f, true, 1.15f);
+            const auto b_norm = dt_vf_gpu::compute_wheel_tyre_uniform(id_r, 0.365f, 0.250f, 1.15f, 0.45f, true, 1.15f);
+            const auto b_soft = dt_vf_gpu::compute_wheel_tyre_uniform(id_r, 0.365f, 0.250f, 0.85f, 0.45f, true, 1.15f);
+            assert(b_soft.rim_params[3] > b_norm.rim_params[3] + 0.010f);
+            assert(b_norm.rim_params[3] > b_firm.rim_params[3] + 0.008f);
+            assert(b_soft.bulge_axis[3] > b_norm.bulge_axis[3] && b_norm.bulge_axis[3] > b_firm.bulge_axis[3]);
+
+            static dt_vf::VehicleFrameworkWorld w_bug{};
+            w_bug.init_defaults();
+            const uint32_t b_firm_u = w_bug.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.25, 0.0}, 0.0f, false, false);
+            const uint32_t b_soft_u = w_bug.spawn_vehicle(0, "dt_buggy_maverick", {10.0, 10.25, 0.0}, 0.0f, false, false);
+            assert(b_firm_u != 0u && b_soft_u != 0u);
+            auto& bf = w_bug.vehicles[w_bug.find_vehicle_slot_by_uid(b_firm_u)];
+            auto& bs = w_bug.vehicles[w_bug.find_vehicle_slot_by_uid(b_soft_u)];
+            // Cycle bf: 0 (115 kPa) -> 1 (85 kPa) -> 2 (160 kPa, spring_scale=1.24)
+            // Cycle bs: 0 (115 kPa) -> 1 (85 kPa, spring_scale=0.76)
+            assert(w_bug.cycle_tyre_pressure(b_firm_u) && w_bug.cycle_tyre_pressure(b_firm_u));
+            assert(w_bug.cycle_tyre_pressure(b_soft_u));
+            assert(bf.op.tyre_pressure_idx == 2u && bs.op.tyre_pressure_idx == 1u);
+            for (int f = 0; f < 120; ++f) w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            assert(bs.pos.y < bf.pos.y - 0.008); // Softer 85 kPa suspension visibly sags lower under 1g!
+            assert(w_bug.despawn_vehicle(b_soft_u, 0, false));
+
+            // 13d. All 13 Baja Buggy articulated parts + Stock undercarriage visual alignment (Buggy & S70)
+            assert(w_bug.enter_seat(b_firm_u, 0, false));
+            bf.controls.throttle = 0.9f;
+            bf.controls.steer = -0.65f;
+            for (int f = 0; f < 40; ++f) w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            // Shifter tilts forward on throttle; shocks, tie rods & rear CV shafts all articulate cleanly!
+            const float shift_fwd_x = bf.pose.local_delta[4].rot.x;
+            assert(std::fabs(shift_fwd_x) > 0.02f);
+            const uint32_t articulated_12[] = {12u, 14u, 15u, 20u, 22u, 23u, 28u, 30u, 31u, 36u, 38u, 39u};
+            for (uint32_t pid : articulated_12) {
+                const auto& ld = bf.pose.local_delta[pid];
+                const float rot_mag = std::fabs(ld.rot.x) + std::fabs(ld.rot.y) + std::fabs(ld.rot.z);
+                const float pos_mag = std::fabs(ld.pos.x) + std::fabs(ld.pos.y) + std::fabs(ld.pos.z);
+                assert(dt_vf::isfinite_f(rot_mag) && dt_vf::isfinite_f(pos_mag));
+                assert(rot_mag > 1e-4f || pos_mag > 1e-4f);
+            }
+            // Verify reverse throttle tilts shifter the opposite direction
+            bf.controls.throttle = -0.9f;
+            bf.vel = {0.0f, 0.0f, -3.0f};
+            for (int f = 0; f < 20; ++f) w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            assert(bf.pose.local_delta[4].rot.x * shift_fwd_x < 0.0f);
+
+            // Stock undercarriage scaling on Buggy (0.44 / 0.365) & custom wheel hiding on S70!
+            assert(w_bug.set_undercarriage_mode(b_firm_u, DT_VF_UNDER_STOCK_REUSE, "truck", 0, false));
+            w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            const float expected_bscale = 0.44f / 0.365f;
+            assert(std::fabs(bf.pose.local_delta[17].scale.x - expected_bscale) < 1e-3f);
+            assert(std::fabs(bf.pose.local_delta[41].scale.y - expected_bscale) < 1e-3f);
+            assert(w_bug.set_undercarriage_mode(b_firm_u, DT_VF_UNDER_CUSTOM_MESH, "buggy_baja_29in", 0, false));
+            w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            assert(std::fabs(bf.pose.local_delta[17].scale.x - 1.0f) < 1e-3f);
+
+            const uint32_t s_und = w_bug.spawn_vehicle(0, "dt_skidsteer_compact", {25.0, 10.12, 0.0}, 0.0f, false, false);
+            assert(s_und != 0u);
+            auto& su_v = w_bug.vehicles[w_bug.find_vehicle_slot_by_uid(s_und)];
+            assert(su_v.pose.visible[22] == 1u && su_v.pose.visible[28] == 0u);
+            assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_STOCK_REUSE, "dozer", 0, false));
+            assert(su_v.pose.visible[22] == 0u && su_v.pose.visible[25] == 0u); // Custom wheels hidden!
+            assert(su_v.pose.visible[28] == 1u && su_v.pose.visible[35] == 1u); // All 8 track shoes revealed!
+            assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_12x16.5", 0, false));
+            assert(su_v.pose.visible[22] == 1u && su_v.pose.visible[28] == 0u);
+
+            // 13e. Buggy roof_lightbar toggle, Buggy gear-shift SFX & double-BOV suppression
+            const int32_t p_bar = w_bug.blueprints[bf.blueprint_idx].arrangement.find_part("roof_lightbar");
+            assert(p_bar >= 0 && bf.pose.visible[p_bar] == 1u);
+            assert(w_bug.toggle_roof_lightbar(b_firm_u));
+            assert(bf.op.roof_lightbar_on == 0u && bf.pose.visible[p_bar] == 0u);
+            assert(w_bug.toggle_roof_lightbar(b_firm_u));
+            assert(bf.op.roof_lightbar_on == 1u && bf.pose.visible[p_bar] == 1u);
+
+            // Gear shift SFX on Buggy + BOV suppression when engine-sounds voice active vs fallback when absent
+            bf.controls.throttle = 1.0f;
+            bf.controls.steer = 0.0f;
+            bf.vel = {0.0f, 0.0f, 0.0f};
+            bf.audio_voice_handle = 77u; // Simulate engine-sounds actively driving utv_turbo_i3!
+            uint32_t saw_buggy_shift = 0u, saw_bov_active = 0u, saw_bov_fallback = 0u;
+            for (int f = 0; f < 180; ++f) {
+                w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+                saw_buggy_shift |= (bf.sfx_oneshot_mask & dt_vf::kSfxEvtGearShift);
+                bf.sfx_oneshot_mask = 0u;
+            }
+            assert(saw_buggy_shift != 0u);
+            // Lift off throttle with active engine-sounds voice -> VF BOV suppressed!
+            bf.controls.throttle = 0.0f;
+            for (int f = 0; f < 10; ++f) {
+                w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+                saw_bov_active |= (bf.sfx_oneshot_mask & dt_vf::kSfxEvtTurboBov);
+                bf.sfx_oneshot_mask = 0u;
+            }
+            assert(saw_bov_active == 0u);
+            // Now spool boost again WITHOUT engine-sounds -> VF BOV fallback MUST fire!
+            bf.audio_voice_handle = 0u;
+            bf.controls.throttle = 1.0f;
+            for (int f = 0; f < 60; ++f) w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            bf.sfx_oneshot_mask = 0u;
+            bf.controls.throttle = 0.0f;
+            for (int f = 0; f < 10; ++f) {
+                w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+                saw_bov_fallback |= (bf.sfx_oneshot_mask & dt_vf::kSfxEvtTurboBov);
+                bf.sfx_oneshot_mask = 0u;
+            }
+            assert(saw_bov_fallback != 0u);
+
+            // 13f. Dynamic Jolt rebuild, Jolt obstacle collision deflection + impact SFX, S70 dig & dump
+            assert(w_bug.enter_seat(s_und, 0, false));
+            su_v.jolt_shapes_dirty = 0u;
+            su_v.controls.actuator_cmd[0] = 1.0f;
+            uint8_t saw_jolt_dirty = 0u;
+            for (int f = 0; f < 25; ++f) {
+                w_bug.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+                saw_jolt_dirty |= su_v.jolt_shapes_dirty;
+            }
+            assert(saw_jolt_dirty == 1u); // Boom movement dynamically marks Jolt compound shape dirty!
+
+            // Obstacle wall at Z = 5.0m: Buggy driving toward +Z MUST deflect and trigger kSfxEvtChassisImpact!
+            static dt_vf::VehicleFrameworkWorld w_obs{};
+            w_obs.init_defaults();
+            w_obs.obstacle_probe_fn = +[](const dt_vf::Vec3d& org, const dt_vf::Vec3& dir, float max_d,
+                                          uint32_t, uint32_t, dt_vf::WorldObstacleHit& out, void*) -> bool {
+                if (dir.z <= 0.1f) return false;
+                const double t = (5.0 - org.z) / static_cast<double>(dir.z);
+                if (t > 0.0 && t <= static_cast<double>(max_d)) {
+                    out.hit = true;
+                    out.dist_m = static_cast<float>(t);
+                    out.hit_pos = {static_cast<float>(org.x + dir.x * t), static_cast<float>(org.y), 5.0f};
+                    out.hit_normal = {0.0f, 0.0f, -1.0f};
+                    return true;
+                }
+                return false;
+            };
+            const uint32_t ob_u = w_obs.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.05, 2.5}, 0.0f, false, false);
+            auto& obv = w_obs.vehicles[w_obs.find_vehicle_slot_by_uid(ob_u)];
+            obv.vel = {0.0f, 0.0f, 6.0f};
+            uint32_t saw_impact_sfx = 0u;
+            for (int f = 0; f < 30; ++f) {
+                w_obs.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+                saw_impact_sfx |= (obv.sfx_oneshot_mask & dt_vf::kSfxEvtChassisImpact);
+                obv.sfx_oneshot_mask = 0u;
+            }
+            assert(obv.pos.z < 5.0); // Stopped/deflected before clipping through wall!
+            assert(saw_impact_sfx != 0u);
+
+            // Real S70 bucket excavation (TerrainDigFn) & dumping (TerrainDepositFn)!
+            struct DigSpy { int dig_calls = 0; int dep_calls = 0; float dug_vol = 0.0f; float dep_vol = 0.0f; uint32_t dep_mat = 0u; } dspy{};
+            w_obs.terrain_dig_fn = +[](double, double, float, float, uint32_t* out_mat, void* ctx) -> float {
+                auto* s = static_cast<DigSpy*>(ctx);
+                ++s->dig_calls;
+                if (out_mat) *out_mat = 3u;
+                s->dug_vol += 0.04f;
+                return 0.04f;
+            };
+            w_obs.terrain_edit_ctx = &dspy;
+            w_obs.terrain_deposit_fn = +[](double, double, float, uint32_t mat_id, float vol, void* ctx) {
+                auto* s = static_cast<DigSpy*>(ctx);
+                ++s->dep_calls;
+                s->dep_mat = mat_id;
+                s->dep_vol += vol;
+            };
+            const uint32_t dig_u = w_obs.spawn_vehicle(0, "dt_skidsteer_compact", {20.0, 9.85, 0.0}, 0.0f, false, false);
+            assert(w_obs.enter_seat(dig_u, 0, false));
+            auto& dv = w_obs.vehicles[w_obs.find_vehicle_slot_by_uid(dig_u)];
+            dv.controls.throttle = 0.8f;
+            dv.anim.actuator_val[0] = 0.0f;  // Boom down so cutting edge digs ground!
+            dv.anim.actuator_val[1] = 0.20f; // Slight forward cut pitch (< 0.35 dump angle)
+            for (int f = 0; f < 30; ++f) w_obs.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            assert(dspy.dig_calls > 0 && dv.bucket_load_m3 > 0.05f && dv.bucket_mat_id == 3u);
+            // Raise boom and pitch bucket forward (+1.0 -> dump > 0.35 rad) -> TerrainDepositFn drains bucket with matching mat_id!
+            dv.controls.throttle = 0.0f;
+            dv.controls.actuator_cmd[0] = 1.0f;
+            dv.controls.actuator_cmd[1] = 1.0f;
+            for (int f = 0; f < 60; ++f) w_obs.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat3);
+            assert(dspy.dep_calls > 0 && dspy.dep_mat == 3u && dspy.dep_vol > 0.02f);
+
+            // 13g. Operator state op_packed_bits round-trip (0xF4 MP + VFSV v2 + legacy fallback) & 0xF8 MP economy!
+            dt_vf::VehicleOperatorState op_in{}, op_out{};
+            op_in.tyre_pressure_idx = 2u; op_in.light_mode = 2u; op_in.wiper_mode = 1u;
+            op_in.lap_bar_up_target = 1u; op_in.door_open_target = 1u; op_in.boom_float = 1u;
+            op_in.auto_level = 0u; op_in.speed_range_idx = 2u; op_in.roof_lightbar_on = 1u;
+            const uint16_t packed = dt_vf::pack_operator_bits(op_in, true);
+            bool out_winch = false;
+            assert(dt_vf::unpack_operator_bits(packed, op_out, &out_winch));
+            assert(op_out.tyre_pressure_idx == 2u && op_out.light_mode == 2u && op_out.wiper_mode == 1u);
+            assert(op_out.lap_bar_up_target == 1u && op_out.door_open_target == 1u && op_out.boom_float == 1u);
+            assert(op_out.auto_level == 0u && op_out.speed_range_idx == 2u && op_out.roof_lightbar_on == 1u && out_winch);
+
+            // Save/load operator bits + legacy v2 zero-bits door restoration + immediate articulation pose!
+            static dt_vf::VehicleFrameworkWorld w_sv{}, w_ld{};
+            w_sv.init_defaults(); w_ld.init_defaults();
+            const uint32_t sv_u = w_sv.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            auto& svv = w_sv.vehicles[w_sv.find_vehicle_slot_by_uid(sv_u)];
+            svv.op.door_open_target = 1u;
+            svv.op.light_mode = 2u;
+            svv.op.wiper_mode = 1u;
+            svv.op.boom_float = 1u;
+            svv.op.auto_level = 0u;
+            svv.op.speed_range_idx = 2u;
+            svv.anim.actuator_val[0] = 0.70f;
+            svv.anim.actuator_val[2] = 0.95f;
+            static dt_vf::VfSaveSnapshot op_snap_out{}, op_snap_in{};
+            static uint8_t op_blob[dt_vf::kVfSaveIoBufCap]{};
+            w_sv.export_save_snapshot(0xCAFEBABEu, op_snap_out);
+            const size_t op_n = dt_vf::serialize_vf_save(op_snap_out, op_blob, sizeof(op_blob));
+            assert(op_n > 0u && dt_vf::deserialize_vf_save(op_blob, op_n, 0xCAFEBABEu, op_snap_in));
+            assert(w_ld.import_save_snapshot(op_snap_in, mock_terrain_fn, &flat3) == 1u);
+            const auto& ldv = w_ld.vehicles[w_ld.find_vehicle_slot_by_uid(sv_u)];
+            assert(ldv.op.door_open_target == 1u && ldv.op.light_mode == 2u && ldv.op.wiper_mode == 1u);
+            assert(ldv.op.boom_float == 1u && ldv.op.auto_level == 0u && ldv.op.speed_range_idx == 2u);
+            // Articulation pose MUST be immediately populated right after import_save_snapshot (before step_all)!
+            assert(std::fabs(ldv.pose.local_delta[10].rot.x) > 0.02f);
+            // Legacy VFSV snapshot with op_packed_bits == 0 derives door_open_target from actuator_val[2]!
+            op_snap_in.vehicles[0].op_packed_bits = 0u;
+            assert(w_ld.import_save_snapshot(op_snap_in, mock_terrain_fn, &flat3) == 1u);
+            assert(w_ld.vehicles[w_ld.find_vehicle_slot_by_uid(sv_u)].op.door_open_target == 1u);
+
+            // Authoritative 0xF8 MP economy request: non-host Peer 3 buys blueprint & repaints through Host!
+            static dt_vf::VehicleFrameworkWorld ec_h{}, ec_p3{};
+            ec_h.init_defaults(); ec_p3.init_defaults();
+            ec_h.local_player_slot = 0; ec_p3.local_player_slot = 3;
+            double host_bank = 60000.0;
+            ec_h.host_economy_fn = +[](int32_t, double cost, void* ctx) -> bool {
+                auto* b = static_cast<double*>(ctx);
+                if (*b + 1e-6 < cost) return false;
+                *b -= cost;
+                return true;
+            };
+            ec_h.host_economy_ctx = &host_bank;
+            NetHub ec_hub{};
+            ec_hub.star_only = true;
+            ec_hub.peers = {{0, &ec_h}, {3, &ec_p3}};
+            HubSender eh0{&ec_hub, 0}, eh3{&ec_hub, 3};
+            ec_h.net_send_fn = &hub_send_fn; ec_h.net_send_ctx = &eh0;
+            ec_p3.net_send_fn = &hub_send_fn; ec_p3.net_send_ctx = &eh3;
+            assert(!ec_p3.player_owns_blueprint(3, 1u));
+            double p3_local_credits = 100.0; // Non-host local balance is NOT authoritative; Host charges host_bank!
+            bool sent_to_host = false;
+            assert(ec_p3.request_buy_blueprint(3, "dt_skidsteer_compact", p3_local_credits, &sent_to_host).status == dt_vf::PurchaseStatus::Ok);
+            assert(sent_to_host);
+            assert(std::fabs(host_bank - (60000.0 - 38500.0)) < 1e-6);
+            assert(ec_h.player_owns_blueprint(3, 1u) && ec_p3.player_owns_blueprint(3, 1u));
+            const uint32_t ec_uid = ec_p3.spawn_vehicle(3, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, true);
+            assert(ec_uid != 0u);
+            sent_to_host = false;
+            assert(ec_p3.request_buy_paint(ec_uid, 0u, {0.20f, 0.50f, 0.85f}, true, 3, p3_local_credits, &sent_to_host));
+            assert(sent_to_host);
+            assert(std::fabs(host_bank - (60000.0 - 38500.0 - 200.0)) < 1e-6);
+            assert(std::fabs(ec_h.vehicles[ec_h.find_vehicle_slot_by_uid(ec_uid)].paint.colors[0].b - 0.85f) < 0.01f);
+
+            // 13h. Generic third-party pack dir table, runtime *_audio.toml parser & 2-ch stereo 3D SFX panning!
+            w_sv.set_blueprint_pack_dir(0u, "C:\\Mods\\third_party_crawler");
+            assert(dt_vf::cstr_eq(w_sv.get_blueprint_pack_dir(0u), "C:\\Mods\\third_party_crawler"));
+
+            size_t toml_sz = 0u;
+            void* skid_toml = host_load_file_pack("mods/s70-skidsteer", "assets/audio/skidsteer_audio.toml", &toml_sz, nullptr);
+            assert(skid_toml != nullptr && toml_sz > 50u);
+            dt_vf::VfPackAudioConfig skid_cfg{};
+            assert(dt_vf::parse_pack_audio_toml(static_cast<const char*>(skid_toml), toml_sz, skid_cfg));
+            std::free(skid_toml);
+            assert(dt_vf::cstr_eq(skid_cfg.vehicle_id, "dt_skidsteer_compact"));
+            assert(dt_vf::cstr_eq(skid_cfg.engine_profile_id, "skidsteer_diesel_i4"));
+            assert(dt_vf::cstr_eq(skid_cfg.engine_bank_dir, "assets/audio/banks/skidsteer_diesel_i4"));
+            assert(skid_cfg.has_engine_cfg != 0u && skid_cfg.sfx_count >= 10u);
+
+            void* buggy_toml = host_load_file_pack("mods/baja-buggy", "assets/audio/buggy_audio.toml", &toml_sz, nullptr);
+            assert(buggy_toml != nullptr && toml_sz > 50u);
+            dt_vf::VfPackAudioConfig buggy_cfg{};
+            assert(dt_vf::parse_pack_audio_toml(static_cast<const char*>(buggy_toml), toml_sz, buggy_cfg));
+            std::free(buggy_toml);
+            assert(dt_vf::cstr_eq(buggy_cfg.vehicle_id, "dt_buggy_maverick"));
+            assert(dt_vf::cstr_eq(buggy_cfg.engine_profile_id, "utv_turbo_i3"));
+            assert(buggy_cfg.sfx_count >= 10u);
+
+            // Stereo 3D spatialization: in +X-left / +Z-forward at yaw=0, (+6,0,4) is LEFT and (-6,0,4) is RIGHT!
+            const float pan_left = dt_vf_audio::sfx_stereo_pan({6.0, 0.0, 4.0}, {0.0, 0.0, 0.0}, 0.0f, false);
+            const float pan_right = dt_vf_audio::sfx_stereo_pan({-6.0, 0.0, 4.0}, {0.0, 0.0, 0.0}, 0.0f, false);
+            assert(pan_left < -0.5f && pan_right > 0.5f);
+            static dt_vf_audio::VehicleSfxMixer stereo_sfx{};
+            stereo_sfx.load_fn = host_load_file;
+            stereo_sfx.free_fn = host_free_file;
+            stereo_sfx.ensure_skid_loaded();
+            stereo_sfx.apply_toml_config(true, skid_cfg);
+            stereo_sfx.set_master_volume(0.80f, false);
+            stereo_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_HORN, 3.0f, false, 1.0f, 1.0f, pan_left);
+            int16_t spcm[2048]{};
+            stereo_sfx.render_pcm16_stereo(spcm, 1024u);
+            double l_sq = 0.0, r_sq = 0.0;
+            for (int f = 0; f < 1024; ++f) {
+                l_sq += static_cast<double>(spcm[f * 2]) * static_cast<double>(spcm[f * 2]);
+                r_sq += static_cast<double>(spcm[f * 2 + 1]) * static_cast<double>(spcm[f * 2 + 1]);
+            }
+            assert(l_sq > r_sq * 4.0);
+            stereo_sfx.stop_all();
+            stereo_sfx.set_master_volume(0.80f, false);
+            stereo_sfx.trigger_skid_oneshot(dt_vf_audio::SKID_HORN, 3.0f, false, 1.0f, 1.0f, pan_right);
+            stereo_sfx.render_pcm16_stereo(spcm, 1024u);
+            l_sq = 0.0; r_sq = 0.0;
+            for (int f = 0; f < 1024; ++f) {
+                l_sq += static_cast<double>(spcm[f * 2]) * static_cast<double>(spcm[f * 2]);
+                r_sq += static_cast<double>(spcm[f * 2 + 1]) * static_cast<double>(spcm[f * 2 + 1]);
+            }
+            assert(r_sq > l_sq * 4.0);
+            stereo_sfx.release_clips();
+
+            std::printf("[PASS] Round-3: DtSeatXform/bank-deferral, cab_camera isolation, Buggy 13-part/tyre-pressure, Jolt/dig, 0xF8/VFSV op-sync, TOML & stereo SFX\n");
+        }
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

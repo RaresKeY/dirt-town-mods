@@ -77,6 +77,7 @@ struct VehicleOperatorState {
     uint8_t hydraulics_interlocked = 0u;
     uint8_t horn_active = 0u;
     uint8_t pad_work_latched = 0u;
+    uint8_t roof_lightbar_on = 1u;
 
     float lap_bar_rad = 0.0f;          // 0 = down (unlocked), +1.15 rad = raised (BICS locked!)
     float wiper_angle_rad = 0.0f;
@@ -103,6 +104,7 @@ struct VehicleOperatorState {
         hydraulics_interlocked = 0u;
         horn_active = 0u;
         pad_work_latched = 0u;
+        roof_lightbar_on = 1u;
         lap_bar_rad = 0.0f;
         wiper_angle_rad = 0.0f;
         wiper_clock_s = 0.0f;
@@ -204,24 +206,148 @@ inline void apply_skidsteer_articulation_pose(
     pose.evaluate(def);
 }
 
-/* Apply Baja Buggy coilover spring compression & shock articulation on top of AnimationState. */
+/* Shortest-arc rotation aligning non-zero vector `from_v` onto `to_v`. */
+inline Quat quat_from_two_vecs(Vec3 from_v, Vec3 to_v) {
+    const Vec3 u = normalize_or(from_v, {0.0f, 1.0f, 0.0f});
+    const Vec3 v = normalize_or(to_v, {0.0f, 1.0f, 0.0f});
+    const float d = clampf(dot(u, v), -1.0f, 1.0f);
+    if (d > 0.99995f) return quat_identity();
+    if (d < -0.99995f) {
+        Vec3 ortho = cross(u, {0.0f, 0.0f, 1.0f});
+        if (length_sq(ortho) < 1e-4f) ortho = cross(u, {1.0f, 0.0f, 0.0f});
+        return quat_from_axis_angle(normalize_or(ortho, {1.0f, 0.0f, 0.0f}), kPi);
+    }
+    const Vec3 c = cross(u, v);
+    return quat_normalize({c.x, c.y, c.z, 1.0f + d});
+}
+
+/* Apply Baja Buggy full 4-corner kinematics (all 13 moving suspension/steering/drivetrain/cab parts):
+ *   - part 4: shifter_lever (pitch/gate from gear/reverse/throttle)
+ *   - parts 12/20/28/36: shock_upper_* aimed from tower mount toward live lower A-arm shock mount
+ *   - parts 13/21/29/37: shock_spring_* compressed to exact live length / rest length
+ *   - parts 14/22/30/38: shock_lower_* seated on live lower A-arm mount and aimed back into upper shock
+ *   - parts 15/23: tie_rod_fl / tie_rod_fr locked between steering rack and live steered front knuckles
+ *   - parts 31/39: cv_shaft_rl / cv_shaft_rr locked between rear differential and live rear uprights
+ *   - parts 17/25/33/41: wheel visual radius scale when StockReuse truck tyres are mounted */
 inline void apply_buggy_suspension_pose(
     const ArrangementDef& def,
     const float wheel_comp[4],
-    ArrangementPose& pose) {
+    ArrangementPose& pose,
+    float steer_rad = 0.0f,
+    float speed_norm = 0.0f,
+    float throttle = 0.0f,
+    uint8_t reverse_gear = 0u,
+    uint8_t low_range = 0u,
+    float wheel_visual_scale = 1.0f) {
     // Part indices from init_buggy_blueprint() (verified 1:1 with buggy_1seater.qh4m):
-    //   FL: shock_upper=12, shock_spring=13
-    //   FR: shock_upper=20, shock_spring=21
-    //   RL: shock_upper=28, shock_spring=29
-    //   RR: shock_upper=36, shock_spring=37
+    //   shifter=4
+    //   FL: arm_lower=10, shock_upper=12, shock_spring=13, shock_lower=14, tie_rod=15, knuckle=16, wheel=17
+    //   FR: arm_lower=18, shock_upper=20, shock_spring=21, shock_lower=22, tie_rod=23, knuckle=24, wheel=25
+    //   RL: arm_lower=26, shock_upper=28, shock_spring=29, shock_lower=30, cv_shaft=31, upright=32, wheel=33
+    //   RR: arm_lower=34, shock_upper=36, shock_spring=37, shock_lower=38, cv_shaft=39, upright=40, wheel=41
     if (def.part_count < 43u) return;
-    static constexpr uint32_t kSpringIdx[4] = {13u, 21u, 29u, 37u};
-    for (int w = 0; w < 4; ++w) {
-        const float c = clampf(wheel_comp[w], 0.0f, 1.0f);
-        // Compress coilover spring visually along Y around static 1g sag (0.41 -> 1.0x)
-        const float sy = clampf(1.0f - (c - 0.41f) * 0.46f, 0.66f, 1.24f);
-        pose.local_delta[kSpringIdx[w]].scale = {1.0f, sy, 1.0f};
+
+    // Evaluate A-arms, knuckles, and uprights first so model_space holds live wheel-end coordinates.
+    pose.evaluate(def);
+
+    // 1. Cockpit shifter lever (part 4)
+    {
+        const float sn = clampf(speed_norm, 0.0f, 1.0f);
+        const float thr = clampf(throttle, 0.0f, 1.0f);
+        float sh_pitch = 0.0f;
+        float sh_roll = 0.0f;
+        if (reverse_gear != 0u || throttle < -0.05f) {
+            sh_pitch = -0.24f;
+            sh_roll = -0.10f;
+        } else if (sn > 0.02f || thr > 0.05f) {
+            const float gear_step = (sn < 0.25f) ? 0.08f : ((sn < 0.55f) ? 0.16f : 0.24f);
+            sh_pitch = gear_step + thr * 0.04f;
+            sh_roll = (low_range != 0u) ? -0.05f : 0.07f;
+        }
+        pose.local_delta[4].rot = quat_normalize(quat_mul(
+            quat_from_axis_angle({1.0f, 0.0f, 0.0f}, sh_pitch),
+            quat_from_axis_angle({0.0f, 0.0f, 1.0f}, sh_roll)));
     }
+
+    // 2. 4-corner coilover shocks (shock_upper + telescoping shock_lower + compressed shock_spring)
+    static constexpr uint32_t kArmLowerIdx[4]  = {10u, 18u, 26u, 34u};
+    static constexpr uint32_t kShockUpperIdx[4]= {12u, 20u, 28u, 36u};
+    static constexpr uint32_t kSpringIdx[4]    = {13u, 21u, 29u, 37u};
+    static constexpr uint32_t kShockLowerIdx[4]= {14u, 22u, 30u, 38u};
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t arm_l = kArmLowerIdx[w];
+        const uint32_t shk_u = kShockUpperIdx[w];
+        const uint32_t spr   = kSpringIdx[w];
+        const uint32_t shk_l = kShockLowerIdx[w];
+
+        const Vec3 u_pos = def.parts[shk_u].rest_pos;
+        const Vec3 l0_pos = def.parts[shk_l].rest_pos;
+        const Vec3 arm_mount_local = l0_pos - def.parts[arm_l].rest_pos;
+        const Vec3 l_live = pose.point_in_vehicle_space(arm_l, arm_mount_local);
+
+        const Vec3 v0 = l0_pos - u_pos;
+        const Vec3 v_live = l_live - u_pos;
+        const float len0 = maxf(0.05f, length(v0));
+        const float len_live = maxf(0.05f, length(v_live));
+        const Quat q_aim = quat_from_two_vecs(v0, v_live);
+
+        pose.local_delta[shk_u].rot = q_aim;
+        pose.local_delta[shk_l].pos = l_live - l0_pos;
+        pose.local_delta[shk_l].rot = q_aim;
+
+        const float sy_geom = clampf(len_live / len0, 0.58f, 1.32f);
+        const float c = clampf(wheel_comp[w], 0.0f, 1.0f);
+        const float sy_blend = lerpf(sy_geom, clampf(1.0f - (c - 0.41f) * 0.46f, 0.62f, 1.28f), 0.25f);
+        pose.local_delta[spr].scale = {1.0f, sy_blend, 1.0f};
+    }
+
+    // 3. Front steering tie rods (parts 15 = FL, 23 = FR): locked from sliding rack to moving knuckle arm
+    static constexpr uint32_t kTieRodIdx[2] = {15u, 23u};
+    static constexpr uint32_t kKnuckleIdx[2] = {16u, 24u};
+    // Exact outer tie-rod ball-joint offsets verified from buggy_1seater.qh4m part 15/23 vertex bounds
+    static constexpr float kTieTipSign[2] = {+1.0f, -1.0f};
+    const float rack_dx = clampf(-0.053f * sinf_fast(steer_rad), -0.045f, 0.045f);
+    for (int f = 0; f < 2; ++f) {
+        const uint32_t tr = kTieRodIdx[f];
+        const uint32_t kn = kKnuckleIdx[f];
+        const Vec3 r0 = def.parts[tr].rest_pos;
+        const Vec3 r_live{r0.x + rack_dx, r0.y, r0.z};
+        const Vec3 k0{kTieTipSign[f] * 0.6272f, 0.3650f, 1.0874f};
+        const Vec3 kn_local = k0 - def.parts[kn].rest_pos;
+        const Vec3 k_live = pose.point_in_vehicle_space(kn, kn_local);
+
+        const Vec3 v0 = k0 - r0;
+        const Vec3 v_live = k_live - r_live;
+        const float sx = clampf(length(v_live) / maxf(0.05f, length(v0)), 0.80f, 1.22f);
+        pose.local_delta[tr].pos = r_live - r0;
+        pose.local_delta[tr].rot = quat_from_two_vecs(v0, v_live);
+        pose.local_delta[tr].scale = {sx, 1.0f, 1.0f};
+    }
+
+    // 4. Rear CV half-shafts (parts 31 = RL, 39 = RR): locked between rear diff and moving uprights
+    static constexpr uint32_t kCvShaftIdx[2] = {31u, 39u};
+    static constexpr uint32_t kUprightIdx[2] = {32u, 40u};
+    for (int r = 0; r < 2; ++r) {
+        const uint32_t cv = kCvShaftIdx[r];
+        const uint32_t up = kUprightIdx[r];
+        const Vec3 d0 = def.parts[cv].rest_pos;
+        const Vec3 u0 = def.parts[up].rest_pos;
+        const Vec3 u_live = pose.point_in_vehicle_space(up, {0.0f, 0.0f, 0.0f});
+
+        const Vec3 v0 = u0 - d0;
+        const Vec3 v_live = u_live - d0;
+        const float sx = clampf(length(v_live) / maxf(0.05f, length(v0)), 0.82f, 1.24f);
+        pose.local_delta[cv].rot = quat_from_two_vecs(v0, v_live);
+        pose.local_delta[cv].scale = {sx, 1.0f, 1.0f};
+    }
+
+    // 5. Stock undercarriage wheel visual scale (e.g. 0.44 / 0.365 so stock truck tyres sit flush on ground)
+    const float ws = clampf(wheel_visual_scale, 0.60f, 1.80f);
+    static constexpr uint32_t kWheelIdx[4] = {17u, 25u, 33u, 41u};
+    for (int w = 0; w < 4; ++w) {
+        pose.local_delta[kWheelIdx[w]].scale = {ws, ws, ws};
+    }
+
     pose.evaluate(def);
 }
 

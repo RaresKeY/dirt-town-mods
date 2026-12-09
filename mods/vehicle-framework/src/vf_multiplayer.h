@@ -13,10 +13,11 @@
  *       * Received by chainably hooking NetRecvDispatch CALL sites (zero hook_jump conflict!)
  */
 
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_arrangement.h"
 #include "vf_math.h"
 #include "vf_paint.h"
+#include "vf_skidsteer_controls.h"
 #include <stdint.h>
 
 namespace dt_vf {
@@ -31,6 +32,7 @@ constexpr uint8_t kVfOpStateSync = 0xF4u;
 constexpr uint8_t kVfOpOwnershipSeat = 0xF5u;
 constexpr uint8_t kVfOpPaintConfig = 0xF6u;
 constexpr uint8_t kVfOpSyncRequest = 0xF7u; /* Late-joiner full-state snapshot request */
+constexpr uint8_t kVfOpEconomyReq = 0xF8u;  /* Non-host -> Host authoritative buy/paint request & unlock ack */
 constexpr uint8_t kVfProtoVer = 3u;
 constexpr uint16_t kVfProtoMagic = 0x5444u; /* "DT" */
 
@@ -40,6 +42,49 @@ constexpr uint8_t kVfStateFlagFlooded = 0x04u;
 constexpr uint8_t kVfStateFlagSnapshot = 0x80u; /* Host-authored late-join initial state snapshot */
 
 constexpr uint8_t kVfOwnFlagHostAuthoritative = 0x01u;
+
+/* Compact 16-bit operator state bitfield shared by VfStateSyncPacket (0xF4) & VfSavedVehicleRecord (VFSV v2). */
+constexpr uint16_t kVfOpPackedValid = 0x8000u;
+
+inline uint16_t pack_operator_bits(const VehicleOperatorState& op, bool winch_attached) {
+    uint16_t bits = kVfOpPackedValid;
+    bits |= static_cast<uint16_t>((op.tyre_pressure_idx & 0x3u) << 0u);
+    bits |= static_cast<uint16_t>((op.light_mode & 0x3u) << 2u);
+    bits |= static_cast<uint16_t>((op.wiper_mode & 0x3u) << 4u);
+    bits |= static_cast<uint16_t>((op.lap_bar_up_target ? 1u : 0u) << 6u);
+    bits |= static_cast<uint16_t>((op.door_open_target ? 1u : 0u) << 7u);
+    bits |= static_cast<uint16_t>((op.boom_float ? 1u : 0u) << 8u);
+    bits |= static_cast<uint16_t>((op.auto_level ? 1u : 0u) << 9u);
+    bits |= static_cast<uint16_t>((op.speed_range_idx & 0x3u) << 10u);
+    bits |= static_cast<uint16_t>((winch_attached ? 1u : 0u) << 12u);
+    bits |= static_cast<uint16_t>((op.roof_lightbar_on ? 1u : 0u) << 13u);
+    return bits;
+}
+
+inline bool unpack_operator_bits(uint16_t bits, VehicleOperatorState& op, bool* out_winch_attached = nullptr) {
+    if ((bits & kVfOpPackedValid) == 0u) return false;
+    const uint8_t tp = static_cast<uint8_t>((bits >> 0u) & 0x3u);
+    const uint8_t lm = static_cast<uint8_t>((bits >> 2u) & 0x3u);
+    const uint8_t wm = static_cast<uint8_t>((bits >> 4u) & 0x3u);
+    const uint8_t sr = static_cast<uint8_t>((bits >> 10u) & 0x3u);
+    op.tyre_pressure_idx = (tp < 3u) ? tp : 0u;
+    op.light_mode        = (lm < 3u) ? lm : 1u;
+    op.wiper_mode        = (wm < 3u) ? wm : 0u;
+    op.lap_bar_up_target = ((bits >> 6u) & 1u) ? 1u : 0u;
+    op.door_open_target  = ((bits >> 7u) & 1u) ? 1u : 0u;
+    op.boom_float        = ((bits >> 8u) & 1u) ? 1u : 0u;
+    op.auto_level        = ((bits >> 9u) & 1u) ? 1u : 0u;
+    op.speed_range_idx   = (sr < 3u) ? sr : 1u;
+    op.roof_lightbar_on  = ((bits >> 13u) & 1u) ? 1u : 0u;
+    if (out_winch_attached) *out_winch_attached = (((bits >> 12u) & 1u) != 0u);
+    return true;
+}
+
+enum VfEconomyAction : uint8_t {
+    kVfEconBuyBlueprint = 1u,
+    kVfEconBuyPaint = 2u,
+    kVfEconAckUnlock = 3u, /* Host -> client confirmation of unlocked blueprint ownership */
+};
 
 enum class OwnershipApplyResult : uint8_t {
     Rejected = 0u,
@@ -52,7 +97,7 @@ inline bool is_valid_player_slot(int32_t slot) {
 }
 
 inline bool is_vf_ext_opcode(uint8_t op) {
-    return op >= kVfOpSpawnDespawn && op <= kVfOpSyncRequest;
+    return op >= kVfOpSpawnDespawn && op <= kVfOpEconomyReq;
 }
 
 /* Creator-namespaced instance UID: top 4 bits = creator_slot (0..15), bottom 28 bits = seq >= 1.
@@ -362,7 +407,7 @@ struct VfStateSyncPacket {
     float actuators[4];
     uint8_t gear;
     uint8_t flags; /* bit0=running, bit1=cab_cam, bit2=flooded, bit7=Host snapshot */
-    uint8_t pad[2];
+    uint16_t op_packed_bits; /* Packed VehicleOperatorState + winch state (kVfOpPackedValid bit15) */
 };
 
 struct VfOwnershipPacket {
@@ -391,6 +436,17 @@ struct VfSyncRequestPacket {
     int32_t requester_slot;
 };
 
+struct VfEconomyReqPacket {
+    VfPacketHeader hdr;
+    uint8_t action;          /* VfEconomyAction */
+    uint8_t area_idx;        /* Paint area index (kVfEconBuyPaint) */
+    uint8_t rgb8[3];         /* Paint target RGB8 (kVfEconBuyPaint) */
+    uint8_t is_custom_color; /* 1=custom RGB (200 cr), 0=swatch (300 cr) */
+    uint16_t pad;
+    int32_t player_slot;     /* Requester/owner player slot 0..15 */
+    uint32_t target_id;      /* blueprint_hash (BuyBlueprint/AckUnlock) or instance_uid (BuyPaint) */
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(VfPacketHeader) == 4);
@@ -399,6 +455,7 @@ static_assert(sizeof(VfStateSyncPacket) <= 128);
 static_assert(sizeof(VfOwnershipPacket) == 24);
 static_assert(sizeof(VfPaintPacket) == 16);
 static_assert(sizeof(VfSyncRequestPacket) == 8);
+static_assert(sizeof(VfEconomyReqPacket) == 20);
 
 inline bool validate_vf_header(const uint8_t* data, size_t len, uint8_t expected_op, size_t expected_size) {
     if (!data || len != expected_size) return false;

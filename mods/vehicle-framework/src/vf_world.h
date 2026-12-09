@@ -8,8 +8,8 @@
  * directly into persistent member storage (zero large stack temporaries).
  */
 
-#include "../../../sdk/dt_engine_sounds_api.h"
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_engine_sounds_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_animation.h"
 #include "vf_arrangement.h"
 #include "vf_audio_bridge.h"
@@ -87,14 +87,24 @@ struct VehicleInstance {
     float current_speed_mps;
     bool cab_camera;
     bool engine_flooded;
-    uint8_t dirty_net_sync;
     uint8_t adopted_from_disconnect; /* 1 = quota-exempt orphan adopted by Host on peer disconnect */
     uint16_t config_seq;             /* Monotonic config sequence for 0xF3 ordering */
     uint8_t light_mode;              /* 0=Off, 1=WorkLights, 2=WorkLights+Beacon */
     uint8_t hyd_relief_active;       /* 1 when operator stalls boom/bucket against end-stop */
+    uint8_t prev_rev_gear;
+    uint8_t prev_low_range;
+    uint8_t prev_buggy_vgear;
     VehicleOperatorState op;
     float last_wheel_comp[4];
     float prev_wheel_comp[4];
+    float last_jolt_actuators[kMaxActuators];
+    float last_jolt_wheel_comp[4];
+    uint32_t last_jolt_rebuild_tick;
+    float prev_net_actuators[kMaxActuators];
+    float remote_hyd_rate[2];        /* Remote MP actuator slew rates (boom, bucket) for spatial SFX */
+    float bucket_load_m3;            /* Live excavated dirt volume carried in S70 bucket */
+    uint32_t bucket_mat_id;          /* Material index of excavated dirt for dumping */
+    float impact_sfx_cooldown_s;
     float last_tool_dig_load;
     float last_gravel_scrub;
     float last_boost_norm;
@@ -117,8 +127,24 @@ using SendNetPacketFn = void (*)(int32_t target_slot, int32_t exclude_slot, bool
                                  const uint8_t* data, size_t len, void* user_ctx);
 using DestroyJoltBodyFn = void (*)(uint32_t solid_id, uint32_t walk_id, void* jolt_world_ptr, void* user_ctx);
 
+struct WorldObstacleHit {
+    bool hit = false;
+    float dist_m = 0.0f;
+    Vec3 hit_pos{};
+    Vec3 hit_normal{};
+};
+using WorldObstacleProbeFn = bool (*)(const Vec3d& origin, const Vec3& dir, float max_dist,
+                                      uint32_t ignore_body_a, uint32_t ignore_body_b,
+                                      WorldObstacleHit& out_hit, void* user_ctx);
+using TerrainDigFn = float (*)(double x, double z, float target_y, float radius_m,
+                               uint32_t* out_mat_id, void* user_ctx);
+using TerrainDepositFn = void (*)(double x, double z, float radius_m, uint32_t mat_id,
+                                  float volume_m3, void* user_ctx);
+using HostEconomyChargeFn = bool (*)(int32_t player_slot, double cost_credits, void* user_ctx);
+
 struct VehicleFrameworkWorld {
     VehicleBlueprint blueprints[kMaxBlueprints]{};
+    char blueprint_pack_dirs[kMaxBlueprints][260]{};
     uint32_t blueprint_count = 0u;
 
     VehicleInstance vehicles[kMaxActiveVehicles]{};
@@ -133,7 +159,71 @@ struct VehicleFrameworkWorld {
     void* net_send_ctx = nullptr;
     DestroyJoltBodyFn jolt_destroy_fn = nullptr;
     void* jolt_destroy_ctx = nullptr;
+    WorldObstacleProbeFn obstacle_probe_fn = nullptr;
+    void* obstacle_probe_ctx = nullptr;
+    TerrainDigFn terrain_dig_fn = nullptr;
+    TerrainDepositFn terrain_deposit_fn = nullptr;
+    void* terrain_edit_ctx = nullptr;
+    HostEconomyChargeFn host_economy_fn = nullptr;
+    void* host_economy_ctx = nullptr;
+    bool economy_dirty_for_save = false;
     int32_t local_player_slot = 0;
+
+    bool set_blueprint_pack_dir(uint32_t bp_idx, const char* dir) {
+        if (bp_idx >= kMaxBlueprints || !dir) return false;
+        cstr_copy(blueprint_pack_dirs[bp_idx], sizeof(blueprint_pack_dirs[bp_idx]), dir);
+        return true;
+    }
+
+    const char* get_blueprint_pack_dir(uint32_t bp_idx) const {
+        if (bp_idx >= kMaxBlueprints) return "";
+        return blueprint_pack_dirs[bp_idx];
+    }
+
+    static float vehicle_tyre_spring_scale(const VehicleInstance& v, const VehicleBlueprint& bp) {
+        if (v.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED) return 1.0f;
+        const uint8_t idx = (v.op.tyre_pressure_idx < 3u) ? v.op.tyre_pressure_idx : 0u;
+        if (cstr_eq(bp.id, "dt_skidsteer_compact")) return kSkidSteerTyrePresets[idx].spring_scale;
+        if (cstr_eq(bp.id, "dt_buggy_maverick")) return kBuggyTyrePresets[idx].spring_scale;
+        return 1.0f;
+    }
+
+    static float vehicle_wheel_visual_scale(const VehicleInstance& v, const VehicleBlueprint& bp) {
+        if (v.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED) return 1.0f;
+        if (bp.custom_undercarriage.wheel_radius_m <= 0.10f) return 1.0f;
+        return clampf(v.undercarriage.wheel_radius_m / bp.custom_undercarriage.wheel_radius_m, 0.65f, 1.75f);
+    }
+
+    static void apply_undercarriage_visuals(VehicleInstance& v, const VehicleBlueprint& bp) {
+        const bool tracked = (v.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED);
+        const bool is_skidsteer = cstr_eq(bp.id, "dt_skidsteer_compact");
+        const bool is_buggy = cstr_eq(bp.id, "dt_buggy_maverick");
+        if (is_skidsteer) {
+            // Group 4 (stock Bandvagn tracks) XOR Group 5 (custom rubber wheels) so sync_visibility stays consistent!
+            v.pose.set_module_group_visible(bp.arrangement, 4u, tracked);
+            v.pose.set_module_group_visible(bp.arrangement, 5u, !tracked);
+        } else if (is_buggy) {
+            v.pose.set_module_group_visible(bp.arrangement, 2u, v.op.roof_lightbar_on != 0u);
+        }
+    }
+
+    static void apply_operator_bits_to_vehicle(VehicleInstance& v, const VehicleBlueprint& bp, uint16_t bits) {
+        bool winch_flag = false;
+        if (!unpack_operator_bits(bits, v.op, &winch_flag)) return;
+        v.light_mode = v.op.light_mode;
+        if (cstr_eq(bp.id, "dt_skidsteer_compact")) {
+            v.undercarriage.tyre_pressure_bar = kSkidSteerTyrePresets[v.op.tyre_pressure_idx].bar;
+        } else if (cstr_eq(bp.id, "dt_buggy_maverick")) {
+            v.undercarriage.tyre_pressure_bar = kBuggyTyrePresets[v.op.tyre_pressure_idx].bar;
+            v.pose.set_module_group_visible(bp.arrangement, 2u, v.op.roof_lightbar_on != 0u);
+        }
+        if (v.auth.active_controller() != 0 || !winch_flag) {
+            // Remote proxy flag reflects whether winch is attached (authoritative target stays on owner/driver)
+            if (!winch_flag && v.chain.winch_attached && v.auth.active_controller() != v.auth.owner_slot) {
+                v.chain.detach_winch();
+            }
+        }
+    }
 
     static bool validate_blueprint(const VehicleBlueprint& bp) {
         if (!bp.valid || !bp.id[0]) return false;
@@ -179,7 +269,10 @@ struct VehicleFrameworkWorld {
         blueprint_count = 0u;
         next_uid_seq = 1u;
         sim_tick = 0u;
-        for (uint32_t i = 0; i < kMaxBlueprints; ++i) clear_blueprint(blueprints[i]);
+        for (uint32_t i = 0; i < kMaxBlueprints; ++i) {
+            clear_blueprint(blueprints[i]);
+            blueprint_pack_dirs[i][0] = '\0';
+        }
         for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) vehicles[i].reset_empty();
         for (uint32_t p = 0; p < kMaxPlayers16; ++p) player_owned_mask[p] = 0u;
 
@@ -321,8 +414,72 @@ struct VehicleFrameworkWorld {
         EconomyResult res = try_purchase_blueprint(owned, blueprints[bp_idx].price_credits, io_credits);
         if (res.status == PurchaseStatus::Ok) {
             player_owned_mask[player_slot] |= (1u << static_cast<uint32_t>(bp_idx));
+            economy_dirty_for_save = true;
         }
         return res;
+    }
+
+    /* MP-safe blueprint purchase: Host/SP processes immediately; non-host sends 0xF8 request to Host!
+     * Returns true if unlocked immediately or request dispatched to Host. */
+    EconomyResult request_buy_blueprint(int32_t player_slot, const char* blueprint_id, double& io_credits,
+                                        bool* out_sent_to_host = nullptr) {
+        if (out_sent_to_host) *out_sent_to_host = false;
+        if (!is_valid_player_slot(player_slot)) return {PurchaseStatus::InvalidPlayer, 0u};
+        const int32_t bp_idx = find_blueprint_index(blueprint_id);
+        if (bp_idx < 0) return {PurchaseStatus::UnknownBlueprint, 0u};
+        if (player_owns_blueprint(player_slot, static_cast<uint32_t>(bp_idx))) {
+            return {PurchaseStatus::AlreadyOwned, 0u};
+        }
+        if (local_player_slot != 0 && net_send_fn) {
+            VfEconomyReqPacket pkt{};
+            pkt.hdr = {kVfOpEconomyReq, kVfProtoVer, kVfProtoMagic};
+            pkt.action = kVfEconBuyBlueprint;
+            pkt.player_slot = player_slot;
+            pkt.target_id = blueprints[bp_idx].id_hash;
+            net_send_fn(0 /* Host */, local_player_slot, true,
+                        reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), net_send_ctx);
+            if (out_sent_to_host) *out_sent_to_host = true;
+            return {PurchaseStatus::Ok, blueprints[bp_idx].price_credits};
+        }
+        EconomyResult res = buy_blueprint(player_slot, blueprint_id, io_credits);
+        if (res.status == PurchaseStatus::Ok && local_player_slot == 0 && net_send_fn && player_slot != 0) {
+            VfEconomyReqPacket ack{};
+            ack.hdr = {kVfOpEconomyReq, kVfProtoVer, kVfProtoMagic};
+            ack.action = kVfEconAckUnlock;
+            ack.player_slot = player_slot;
+            ack.target_id = blueprints[bp_idx].id_hash;
+            net_send_fn(player_slot, 0, true, reinterpret_cast<const uint8_t*>(&ack), sizeof(ack), net_send_ctx);
+        }
+        return res;
+    }
+
+    /* MP-safe paid paint request: Host/SP applies immediately; non-host sends 0xF8 request to Host! */
+    bool request_buy_paint(uint32_t uid, uint32_t area_idx, DtVfColorRgb rgb, bool is_custom_color,
+                           int32_t requester_slot, double& io_credits, bool* out_sent_to_host = nullptr) {
+        if (out_sent_to_host) *out_sent_to_host = false;
+        if (!is_valid_player_slot(requester_slot) || area_idx >= kMaxPaintAreas) return false;
+        const int32_t slot = find_vehicle_slot_by_uid(uid);
+        if (slot < 0) return false;
+        if (requester_slot != 0 && requester_slot != vehicles[slot].auth.owner_slot) return false;
+        if (local_player_slot != 0 && net_send_fn) {
+            VfEconomyReqPacket pkt{};
+            pkt.hdr = {kVfOpEconomyReq, kVfProtoVer, kVfProtoMagic};
+            pkt.action = kVfEconBuyPaint;
+            pkt.area_idx = static_cast<uint8_t>(area_idx);
+            pkt.rgb8[0] = float_to_u8_color(rgb.r);
+            pkt.rgb8[1] = float_to_u8_color(rgb.g);
+            pkt.rgb8[2] = float_to_u8_color(rgb.b);
+            pkt.is_custom_color = is_custom_color ? 1u : 0u;
+            pkt.player_slot = requester_slot;
+            pkt.target_id = uid;
+            net_send_fn(0 /* Host */, local_player_slot, true,
+                        reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), net_send_ctx);
+            if (out_sent_to_host) *out_sent_to_host = true;
+            return true;
+        }
+        const bool ok = purchase_vehicle_paint(uid, area_idx, rgb, is_custom_color, requester_slot, io_credits, true);
+        if (ok) economy_dirty_for_save = true;
+        return ok;
     }
 
     uint32_t count_player_vehicles(int32_t player_slot) const {
@@ -429,6 +586,7 @@ struct VehicleFrameworkWorld {
         pkt.flags = (v.cab_camera ? kVfStateFlagCabCam : 0u)
                   | (v.engine_flooded ? kVfStateFlagFlooded : kVfStateFlagRunning)
                   | (is_snapshot ? kVfStateFlagSnapshot : 0u);
+        pkt.op_packed_bits = pack_operator_bits(v.op, v.chain.winch_attached != 0u);
         const int32_t ex = (exclude_slot == -2) ? local_player_slot : exclude_slot;
         net_send_fn(target_slot, ex, reliable, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), net_send_ctx);
     }
@@ -442,9 +600,20 @@ struct VehicleFrameworkWorld {
         net_send_fn(0 /* Host */, local_player_slot, true, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), net_send_ctx);
     }
 
-    /* Unicast complete active world state (0xF3 + 0xF5 + 0xF4 snapshot) to a late-joining peer. */
+    /* Unicast complete active world state (ownership unlocks + 0xF3 + 0xF5 + 0xF4 snapshot) to a late-joining peer. */
     void send_full_snapshot_to_peer(int32_t target_slot) {
         if (!net_send_fn || !is_valid_player_slot(target_slot) || target_slot == local_player_slot) return;
+        for (uint32_t b = 0u; b < blueprint_count; ++b) {
+            if (blueprints[b].valid && player_owns_blueprint(target_slot, b)) {
+                VfEconomyReqPacket ack{};
+                ack.hdr = {kVfOpEconomyReq, kVfProtoVer, kVfProtoMagic};
+                ack.action = kVfEconAckUnlock;
+                ack.player_slot = target_slot;
+                ack.target_id = blueprints[b].id_hash;
+                net_send_fn(target_slot, local_player_slot, true,
+                            reinterpret_cast<const uint8_t*>(&ack), sizeof(ack), net_send_ctx);
+            }
+        }
         for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
             const auto& v = vehicles[i];
             if (!v.active || v.blueprint_idx >= blueprint_count) continue;
@@ -509,6 +678,7 @@ struct VehicleFrameworkWorld {
         v.chain.reset();
         v.op.reset_defaults();
         v.light_mode = v.op.light_mode;
+        apply_undercarriage_visuals(v, bp);
         v.jolt_shapes_dirty = 1u;
 
         if (bp.ext_spawn) {
@@ -667,9 +837,32 @@ struct VehicleFrameworkWorld {
             return false;
         }
         v.undercarriage = next_uc;
-        v.pose.set_module_group_visible(bp.arrangement, 4u, v.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED);
+        apply_undercarriage_visuals(v, bp);
         v.pose.evaluate(bp.arrangement);
+        if (cstr_eq(bp.id, "dt_skidsteer_compact")) {
+            apply_skidsteer_articulation_pose(bp.arrangement, v.anim.actuator_val[0], v.anim.actuator_val[1], v.op, v.pose);
+        } else if (cstr_eq(bp.id, "dt_buggy_maverick")) {
+            apply_buggy_suspension_pose(bp.arrangement, v.last_wheel_comp, v.pose, v.net_steer_rad, 0.0f, 0.0f,
+                                        v.controls.reverse_gear, v.controls.low_range, vehicle_wheel_visual_scale(v, bp));
+        }
         v.jolt_shapes_dirty = 1u;
+        ++v.config_seq;
+        if (broadcast_net) emit_spawn_packet(v, true);
+        return true;
+    }
+
+    /* Toggle Baja Buggy roof LED lightbar modular group (group 2) and sync over MP. */
+    bool toggle_roof_lightbar(uint32_t uid, int32_t requester_slot = 0, bool broadcast_net = true) {
+        if (!is_valid_player_slot(requester_slot)) return false;
+        const int32_t slot = find_vehicle_slot_by_uid(uid);
+        if (slot < 0) return false;
+        auto& v = vehicles[slot];
+        if (requester_slot != 0 && requester_slot != v.auth.owner_slot && requester_slot != v.auth.driver_slot)
+            return false;
+        const auto& bp = blueprints[v.blueprint_idx];
+        v.op.roof_lightbar_on = v.op.roof_lightbar_on ? 0u : 1u;
+        v.pose.set_module_group_visible(bp.arrangement, 2u, v.op.roof_lightbar_on != 0u);
+        v.pose.evaluate(bp.arrangement);
         ++v.config_seq;
         if (broadcast_net) emit_spawn_packet(v, true);
         return true;
@@ -894,6 +1087,7 @@ struct VehicleFrameworkWorld {
                 // Non-owner driver update (Quick-Attach swap_attachment): ONLY module_mask may change!
                 v.pose.apply_module_mask(bp.arrangement, pkt.module_mask);
             }
+            apply_undercarriage_visuals(v, bp);
             v.pose.evaluate(bp.arrangement);
             if (v.pose.module_mask != prev_mask || v.undercarriage.source != prev_uc_src
                 || stock_donor_id_from_name(v.undercarriage.stock_donor_class) != prev_donor_id) {
@@ -945,7 +1139,10 @@ struct VehicleFrameworkWorld {
             v.net_wheel_speed_r = clampf(pkt.wheel_speed_r, -65.0f, 65.0f);
             v.net_gear = (pkt.gear <= 3u) ? pkt.gear : 2u;
             v.net_flags = static_cast<uint8_t>(pkt.flags & ~kVfStateFlagSnapshot);
-            v.cab_camera = (pkt.flags & kVfStateFlagCabCam) != 0u;
+            // NEVER overwrite local player's cab_camera flag from a remote player's state packet!
+            if (v.auth.find_player_seat(local_player_slot) < 0) {
+                v.cab_camera = false;
+            }
             v.engine_flooded = (pkt.flags & kVfStateFlagFlooded) != 0u;
             for (uint32_t a = 0; a < kMaxActuators; ++a) {
                 if (a < bp.anim_rig.actuator_count) {
@@ -954,6 +1151,9 @@ struct VehicleFrameworkWorld {
                 } else {
                     v.anim.actuator_val[a] = 0.0f;
                 }
+            }
+            if ((pkt.op_packed_bits & kVfOpPackedValid) != 0u) {
+                apply_operator_bits_to_vehicle(v, bp, pkt.op_packed_bits);
             }
 
             if (local_player_slot == 0 && sender_slot != 0 && net_send_fn) {
@@ -1011,6 +1211,70 @@ struct VehicleFrameworkWorld {
                 if (local_player_slot == 0 && sender_slot != 0 && net_send_fn) {
                     net_send_fn(-1, sender_slot, true, data, len, net_send_ctx);
                 }
+            }
+            return true;
+        }
+
+        if (op == kVfOpEconomyReq && validate_vf_header(data, len, kVfOpEconomyReq, sizeof(VfEconomyReqPacket))) {
+            VfEconomyReqPacket pkt{};
+            __builtin_memcpy(&pkt, data, sizeof(pkt));
+            if (pkt.action == kVfEconAckUnlock) {
+                // Only Host (slot 0) may grant blueprint unlocks to clients.
+                if (sender_slot == 0 && is_valid_player_slot(pkt.player_slot)) {
+                    const int32_t bp_idx = find_blueprint_by_hash(pkt.target_id);
+                    if (bp_idx >= 0) {
+                        player_owned_mask[pkt.player_slot] |= (1u << static_cast<uint32_t>(bp_idx));
+                    }
+                }
+                return true;
+            }
+            if (local_player_slot != 0) return true; // Only Host executes economy mutations!
+            // Prevent player-slot spoofing: non-host requester must match transport sender_slot.
+            const int32_t actor = (sender_slot != 0) ? sender_slot : pkt.player_slot;
+            if (!is_valid_player_slot(actor)) return true;
+
+            if (pkt.action == kVfEconBuyBlueprint) {
+                const int32_t bp_idx = find_blueprint_by_hash(pkt.target_id);
+                if (bp_idx < 0 || !blueprint_is_spawnable(static_cast<uint32_t>(bp_idx))) return true;
+                if (!player_owns_blueprint(actor, static_cast<uint32_t>(bp_idx))) {
+                    const double cost = static_cast<double>(blueprints[bp_idx].price_credits);
+                    if (host_economy_fn && !host_economy_fn(actor, cost, host_economy_ctx)) {
+                        return true; // Insufficient credits on Host!
+                    }
+                    player_owned_mask[actor] |= (1u << static_cast<uint32_t>(bp_idx));
+                    economy_dirty_for_save = true;
+                }
+                if (net_send_fn && actor != 0) {
+                    VfEconomyReqPacket ack{};
+                    ack.hdr = {kVfOpEconomyReq, kVfProtoVer, kVfProtoMagic};
+                    ack.action = kVfEconAckUnlock;
+                    ack.player_slot = actor;
+                    ack.target_id = pkt.target_id;
+                    net_send_fn(actor, 0, true, reinterpret_cast<const uint8_t*>(&ack), sizeof(ack), net_send_ctx);
+                }
+                return true;
+            }
+
+            if (pkt.action == kVfEconBuyPaint) {
+                const int32_t slot = find_vehicle_slot_by_uid(pkt.target_id);
+                if (slot < 0 || pkt.area_idx >= kMaxPaintAreas) return true;
+                auto& v = vehicles[slot];
+                if (actor != 0 && actor != v.auth.owner_slot) return true;
+                const double cost = pkt.is_custom_color
+                    ? static_cast<double>(kDefaultPaintColorPrice)
+                    : static_cast<double>(kDefaultPaintPanelPrice);
+                if (host_economy_fn && !host_economy_fn(actor, cost, host_economy_ctx)) {
+                    return true;
+                }
+                const DtVfColorRgb rgb{
+                    u8_to_float_color(pkt.rgb8[0]),
+                    u8_to_float_color(pkt.rgb8[1]),
+                    u8_to_float_color(pkt.rgb8[2]),
+                };
+                if (set_vehicle_paint(pkt.target_id, pkt.area_idx, rgb, 0 /* Host auth */, true)) {
+                    economy_dirty_for_save = true;
+                }
+                return true;
             }
             return true;
         }
@@ -1127,6 +1391,25 @@ struct VehicleFrameworkWorld {
             const bool is_skidsteer = cstr_eq(bp.id, "dt_skidsteer_compact");
             const bool is_buggy = cstr_eq(bp.id, "dt_buggy_maverick");
             v.light_mode = v.op.light_mode;
+            if (v.impact_sfx_cooldown_s > 0.0f) v.impact_sfx_cooldown_s = maxf(0.0f, v.impact_sfx_cooldown_s - dt);
+            const float tyre_k_scale = vehicle_tyre_spring_scale(v, bp);
+
+            // Detect reverse / low-range / virtual-gear shifts for Buggy gear_shift_clunk SFX!
+            if (is_buggy && local_auth) {
+                if (v.controls.reverse_gear != v.prev_rev_gear || v.controls.low_range != v.prev_low_range) {
+                    v.sfx_oneshot_mask |= kSfxEvtGearShift;
+                }
+                v.prev_rev_gear = v.controls.reverse_gear;
+                v.prev_low_range = v.controls.low_range;
+                const uint8_t cur_vgear = (v.controls.reverse_gear != 0u) ? 0u
+                    : ((v.current_speed_mps < 6.5f) ? 1u
+                    : ((v.current_speed_mps < 14.0f) ? 2u
+                    : ((v.current_speed_mps < 22.0f) ? 3u : 4u)));
+                if (cur_vgear != v.prev_buggy_vgear && v.controls.throttle > 0.12f && cur_vgear > 0u && v.prev_buggy_vgear > 0u) {
+                    v.sfx_oneshot_mask |= kSfxEvtGearShift;
+                }
+                v.prev_buggy_vgear = cur_vgear;
+            }
 
             // S70 cab mechanisms, BICS lap-bar safety interlock, hydrostatic speed-range cap & boom float
             DriveControls eff_ctrl = v.controls;
@@ -1152,6 +1435,7 @@ struct VehicleFrameworkWorld {
                         eff_ctrl.brake = 1.0f;
                         eff_ctrl.actuator_cmd[0] = 0.0f;
                         eff_ctrl.actuator_cmd[1] = 0.0f;
+                        eff_ctrl.actuator_cmd[3] = 0.0f;
                     } else {
                         // Hydrostatic ranges cap top ground speed while preserving full digging rimpull torque!
                         const float rscale = kSpeedRangeScale[v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u];
@@ -1171,21 +1455,66 @@ struct VehicleFrameworkWorld {
                 v.chain.step_winch(bp.hooks, v.pose, v.pos, basis, v.vel, v.ang_vel, eff_ctrl.winch_reel, dt);
             }
 
-            // Terrain/water/tool collision (honors live undercarriage wheel_radius_m on donor swaps!)
+            // Terrain/water/tool collision (honors live undercarriage wheel_radius_m & tyre pressure spring_scale!)
             const float prev_dig_load = v.last_tool_dig_load;
             const CollisionContactResult col = evaluate_terrain_and_water(
                 bp.collision, v.pose, v.pos, basis, v.vel, v.ang_vel, terrain_fn, water_fn, world_ctx,
-                v.undercarriage.wheel_radius_m
+                v.undercarriage.wheel_radius_m, tyre_k_scale
             );
             v.last_tool_dig_load = col.tool_dig_load;
             for (int w = 0; w < 4; ++w) {
                 v.prev_wheel_comp[w] = v.last_wheel_comp[w];
                 v.last_wheel_comp[w] = col.wheel_comp[w];
             }
+            if (local_auth && col.max_impact_speed_mps > 2.6f && v.impact_sfx_cooldown_s <= 0.0f) {
+                v.sfx_oneshot_mask |= kSfxEvtChassisImpact;
+                v.impact_sfx_cooldown_s = 0.28f;
+            }
             if (is_skidsteer && local_auth && col.tool_dig_load > 0.35f && prev_dig_load <= 0.05f
                 && (eff_ctrl.actuator_cmd[0] < -0.1f || v.vel.y < -0.8f)) {
                 v.sfx_oneshot_mask |= kSfxEvtBucketSlam;
             }
+
+            // Real S70 bucket terrain digging & dumping via binary-verified Ground edit callbacks (20 Hz)
+            if (is_skidsteer && local_auth && ((v.pose.module_mask & 0x04u) != 0u) && ((sim_tick + i) % 3u == 0u)) {
+                const bool cutting_in = (col.tool_contact_pen_m > 0.012f)
+                    && (col.tool_contact_speed_mps > 0.20f || absf(eff_ctrl.actuator_cmd[1]) > 0.15f);
+                if (cutting_in && terrain_dig_fn) {
+                    uint32_t carved_mat = v.bucket_mat_id;
+                    const float target_y = col.tool_contact_world.y - 0.02f;
+                    const float carved_m3 = terrain_dig_fn(
+                        static_cast<double>(col.tool_contact_world.x),
+                        static_cast<double>(col.tool_contact_world.z),
+                        target_y, 0.72f, &carved_mat, terrain_edit_ctx);
+                    if (carved_m3 > 1e-4f) {
+                        v.bucket_mat_id = carved_mat;
+                        v.bucket_load_m3 += carved_m3;
+                        constexpr float kBucketCapM3 = 0.55f;
+                        if (v.bucket_load_m3 > kBucketCapM3 && terrain_deposit_fn) {
+                            const float spill = v.bucket_load_m3 - kBucketCapM3;
+                            v.bucket_load_m3 = kBucketCapM3;
+                            const Vec3 vf = basis.forward();
+                            terrain_deposit_fn(
+                                static_cast<double>(col.tool_contact_world.x) + vf.x * 0.55,
+                                static_cast<double>(col.tool_contact_world.z) + vf.z * 0.55,
+                                0.50f, v.bucket_mat_id, spill, terrain_edit_ctx);
+                        }
+                    }
+                }
+                // Dumping: when bucket pitches forward past +0.35 rad (and not actively digging), pour dirt onto terrain!
+                if (!cutting_in && v.bucket_load_m3 > 0.004f && v.anim.actuator_val[1] > 0.35f && terrain_deposit_fn) {
+                    const float dump_rate = clampf((v.anim.actuator_val[1] - 0.35f) / 0.65f, 0.25f, 1.0f);
+                    const float pour = minf(v.bucket_load_m3, 0.075f * dump_rate);
+                    const Vec3 lip_v = (bp.arrangement.part_count > 7u)
+                        ? v.pose.point_in_vehicle_space(7u, {0.0f, -0.35f, 0.95f})
+                        : Vec3{0.0f, 0.30f, 2.15f};
+                    const Vec3 lip_w = basis.mul(lip_v);
+                    terrain_deposit_fn(v.pos.x + lip_w.x, v.pos.z + lip_w.z, 0.55f,
+                                       v.bucket_mat_id, pour, terrain_edit_ctx);
+                    v.bucket_load_m3 = maxf(0.0f, v.bucket_load_m3 - pour);
+                }
+            }
+
             if (is_buggy && local_auth) {
                 float max_comp_rate = 0.0f;
                 float max_comp_val = 0.0f;
@@ -1221,8 +1550,70 @@ struct VehicleFrameworkWorld {
                     col.force_world, col.torque_world,
                     v.chain.ext_force_world, v.chain.ext_torque_world,
                     col.grounded_probes, col.tool_dig_load, col.engine_flooded, dt,
-                    v.pos, v.rot, v.vel, v.ang_vel
+                    v.pos, v.rot, v.vel, v.ang_vel, tyre_k_scale
                 );
+                // Chassis perimeter bumper probes against stock Jolt world objects (buildings, trees, rocks, stock machines)
+                if (obstacle_probe_fn) {
+                    const Mat3 post_b = quat_to_mat3(v.rot);
+                    const float half_l = clampf(bp.collision.bounding_radius_m * 0.72f, 1.05f, 2.20f);
+                    const float half_w = clampf(v.undercarriage.track_width_m * 0.56f, 0.72f, 1.35f);
+                    const Vec3d ctr{
+                        v.pos.x + post_b.up().x * 0.78,
+                        v.pos.y + post_b.up().y * 0.78,
+                        v.pos.z + post_b.up().z * 0.78,
+                    };
+                    const Vec3 probe_dirs[8] = {
+                        post_b.forward(),
+                        post_b.forward() * -1.0f,
+                        post_b.right(),
+                        post_b.right() * -1.0f,
+                        normalize_or(post_b.forward() + post_b.right(), post_b.forward()),
+                        normalize_or(post_b.forward() - post_b.right(), post_b.forward()),
+                        normalize_or(post_b.forward() * -1.0f + post_b.right(), post_b.right()),
+                        normalize_or(post_b.forward() * -1.0f - post_b.right(), post_b.right()),
+                    };
+                    const float probe_lens[8] = {
+                        half_l, half_l, half_w, half_w,
+                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
+                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
+                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
+                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
+                    };
+                    float hardest_impact = 0.0f;
+                    for (int pi = 0; pi < 8; ++pi) {
+                        WorldObstacleHit hit{};
+                        if (!obstacle_probe_fn(ctr, probe_dirs[pi], probe_lens[pi],
+                                               v.jolt_solid_body_id, v.jolt_walk_body_id,
+                                               hit, obstacle_probe_ctx) || !hit.hit) {
+                            continue;
+                        }
+                        const float pen = probe_lens[pi] - hit.dist_m;
+                        if (pen <= 0.005f) continue;
+                        Vec3 nrm = hit.hit_normal;
+                        if (length_sq(nrm) < 0.05f) nrm = probe_dirs[pi] * -1.0f;
+                        // Keep obstacle deflection predominantly horizontal so vehicles slide cleanly off walls/trees
+                        nrm.y = clampf(nrm.y, -0.15f, 0.35f);
+                        nrm = normalize_or(nrm, probe_dirs[pi] * -1.0f);
+                        if (dot(nrm, probe_dirs[pi]) > 0.0f) nrm = nrm * -1.0f;
+
+                        const float push = minf(pen, 0.35f);
+                        v.pos.x += static_cast<double>(nrm.x * push);
+                        v.pos.z += static_cast<double>(nrm.z * push);
+                        const float vn = dot(v.vel, nrm);
+                        if (vn < 0.0f) {
+                            if (-vn > hardest_impact) hardest_impact = -vn;
+                            v.vel -= nrm * (vn * 1.18f); // Stop + slight elastic bounce
+                            // Glancing yaw deflection torque
+                            const Vec3 arm = probe_dirs[pi] * hit.dist_m;
+                            const Vec3 imp = nrm * (-vn * 0.45f);
+                            v.ang_vel.y += clampf(cross(arm, imp).y * 0.35f, -1.8f, 1.8f);
+                        }
+                    }
+                    if (hardest_impact > 1.35f && v.impact_sfx_cooldown_s <= 0.0f) {
+                        v.sfx_oneshot_mask |= kSfxEvtChassisImpact;
+                        v.impact_sfx_cooldown_s = 0.25f;
+                    }
+                }
                 v.net_steer_rad = loco.steer_rad;
                 v.net_wheel_speed_l = loco.wheel_speed_l;
                 v.net_wheel_speed_r = loco.wheel_speed_r;
@@ -1237,6 +1628,16 @@ struct VehicleFrameworkWorld {
                 loco.wheel_speed_r = v.net_wheel_speed_r;
                 loco.effective_load = v.controls.throttle * 0.55f;
                 loco.gravel_scrub = clampf(length(v.vel) / 14.0f, 0.0f, 1.0f);
+                // Remote S70 hydraulic actuator rates for spatial hydraulic loop playback
+                for (int ha = 0; ha < 2; ++ha) {
+                    const float inst_rate = (v.anim.actuator_val[ha] - v.prev_net_actuators[ha]) / dt;
+                    v.prev_net_actuators[ha] = v.anim.actuator_val[ha];
+                    if (absf(inst_rate) > 0.02f) {
+                        v.remote_hyd_rate[ha] = clampf(inst_rate, -2.5f, 2.5f);
+                    } else {
+                        v.remote_hyd_rate[ha] = exp_smooth(v.remote_hyd_rate[ha], 0.0f, 9.0f, dt);
+                    }
+                }
             }
             v.last_gravel_scrub = loco.gravel_scrub;
             v.current_speed_mps = length(v.vel);
@@ -1275,7 +1676,9 @@ struct VehicleFrameworkWorld {
                 ein.gear_mode = local_auth
                     ? (eff_ctrl.reverse_gear ? 3u : (eff_ctrl.low_range ? 1u : 2u))
                     : static_cast<uint32_t>(v.net_gear <= 3u ? v.net_gear : 2u);
-                ein.cab_camera = v.cab_camera ? 1u : 0u;
+                // Only muffle engine audio as cab_camera when the LOCAL player is seated inside THIS vehicle!
+                const bool local_player_seated = (v.auth.find_player_seat(local_player_slot) >= 0);
+                ein.cab_camera = (local_player_seated && v.cab_camera) ? 1u : 0u;
                 ein.running_hint = local_auth ? (v.engine_flooded ? 0u : 1u) : ((v.net_flags & 1u) ? 1u : 0u);
                 ein.active = 1u;
                 audio.update(v.audio_voice_handle, ein);
@@ -1300,7 +1703,10 @@ struct VehicleFrameworkWorld {
                 asig.boost_norm = clampf(eff_ctrl.throttle * asig.engine_rpm_norm, 0.0f, 1.0f);
             }
             v.last_boost_norm = asig.boost_norm;
-            if (is_buggy && local_auth && prev_boost > 0.35f && eff_ctrl.throttle < 0.08f && asig.boost_norm < prev_boost - 0.04f) {
+            // Suppress duplicate VF BOV when engine-sounds is actively driving utv_turbo_i3 (which has built-in BOV);
+            // retain VF buggy_turbo_flutter_bov.wav cleanly as fallback when engine-sounds is absent.
+            if (is_buggy && local_auth && v.audio_voice_handle == 0u
+                && prev_boost > 0.35f && eff_ctrl.throttle < 0.08f && asig.boost_norm < prev_boost - 0.04f) {
                 v.sfx_oneshot_mask |= kSfxEvtTurboBov;
             }
 
@@ -1339,8 +1745,40 @@ struct VehicleFrameworkWorld {
                 }
                 v.op.prev_lift_rad = v.anim.actuator_val[0];
                 apply_skidsteer_articulation_pose(bp.arrangement, v.anim.actuator_val[0], v.anim.actuator_val[1], v.op, v.pose);
+                apply_undercarriage_visuals(v, bp);
             } else if (is_buggy) {
-                apply_buggy_suspension_pose(bp.arrangement, v.last_wheel_comp, v.pose);
+                apply_buggy_suspension_pose(
+                    bp.arrangement, v.last_wheel_comp, v.pose,
+                    loco.steer_rad, asig.speed_norm, eff_ctrl.throttle,
+                    local_auth ? eff_ctrl.reverse_gear : (v.net_gear == 3u ? 1u : 0u),
+                    local_auth ? eff_ctrl.low_range : (v.net_gear == 1u ? 1u : 0u),
+                    vehicle_wheel_visual_scale(v, bp));
+                apply_undercarriage_visuals(v, bp);
+            }
+
+            // Dynamic Jolt StaticCompoundShape rebuild detection (rate-limited ~20 Hz while articulated parts move)
+            {
+                bool moved = false;
+                for (uint32_t a = 0u; a < bp.anim_rig.actuator_count && a < 3u; ++a) {
+                    if (absf(v.anim.actuator_val[a] - v.last_jolt_actuators[a]) > 0.035f) {
+                        moved = true;
+                        break;
+                    }
+                }
+                if (!moved) {
+                    for (int w = 0; w < 4; ++w) {
+                        if (absf(v.last_wheel_comp[w] - v.last_jolt_wheel_comp[w]) > 0.14f) {
+                            moved = true;
+                            break;
+                        }
+                    }
+                }
+                if (moved && (sim_tick - v.last_jolt_rebuild_tick) >= 3u) {
+                    v.jolt_shapes_dirty = 1u;
+                    v.last_jolt_rebuild_tick = sim_tick;
+                    for (uint32_t a = 0u; a < kMaxActuators; ++a) v.last_jolt_actuators[a] = v.anim.actuator_val[a];
+                    for (int w = 0; w < 4; ++w) v.last_jolt_wheel_comp[w] = v.last_wheel_comp[w];
+                }
             }
 
             // Reset frame chain accumulators after consumption
@@ -1451,6 +1889,7 @@ struct VehicleFrameworkWorld {
             rec.paint_count = static_cast<uint8_t>(v.paint.area_count);
             rec.was_grounded = v.was_grounded ? 1u : 0u;
             rec.adopted_from_disconnect = v.adopted_from_disconnect ? 1u : 0u;
+            rec.op_packed_bits = pack_operator_bits(v.op, v.chain.winch_attached != 0u);
             cstr_copy(rec.stock_donor_class, sizeof(rec.stock_donor_class), v.undercarriage.stock_donor_class);
             cstr_copy(rec.custom_mesh_tag, sizeof(rec.custom_mesh_tag), v.undercarriage.custom_mesh_tag);
             rec.pos[0] = v.pos.x; rec.pos[1] = v.pos.y; rec.pos[2] = v.pos.z;
@@ -1535,10 +1974,27 @@ struct VehicleFrameworkWorld {
                     v.anim.actuator_val[a] = 0.0f;
                 }
             }
-            // Re-evaluate articulated rig & forward kinematics immediately so Jolt shapes & hooks match restored pose!
+            // Restore persisted operator states (or legacy door_open_target from actuator_val[2])!
+            if ((rec.op_packed_bits & kVfOpPackedValid) != 0u) {
+                apply_operator_bits_to_vehicle(v, bp, rec.op_packed_bits);
+            } else if (cstr_eq(bp.id, "dt_skidsteer_compact")) {
+                v.op.door_open_target = (v.anim.actuator_val[2] > 0.35f) ? 1u : 0u;
+            }
+            // Re-evaluate articulated rig & specialized kinematics immediately so Jolt shapes, coaxial rods & hooks match!
             AnimInputSignals rest_sig{};
             rest_sig.live_wheel_radius_m = v.undercarriage.wheel_radius_m;
             v.anim.step_and_apply(bp.anim_rig, bp.arrangement, rest_sig, 1.0f / 60.0f, v.pose);
+            if (cstr_eq(bp.id, "dt_skidsteer_compact")) {
+                apply_skidsteer_articulation_pose(bp.arrangement, v.anim.actuator_val[0], v.anim.actuator_val[1], v.op, v.pose);
+            } else if (cstr_eq(bp.id, "dt_buggy_maverick")) {
+                apply_buggy_suspension_pose(bp.arrangement, v.last_wheel_comp, v.pose, 0.0f, 0.0f, 0.0f, 0u, 0u,
+                                            vehicle_wheel_visual_scale(v, bp));
+            }
+            apply_undercarriage_visuals(v, bp);
+            for (uint32_t a = 0u; a < kMaxActuators; ++a) {
+                v.last_jolt_actuators[a] = v.anim.actuator_val[a];
+                v.prev_net_actuators[a] = v.anim.actuator_val[a];
+            }
             v.jolt_shapes_dirty = 1u;
 
             for (uint32_t c = 0; c < rec.paint_count && c < kMaxPaintAreas; ++c) {

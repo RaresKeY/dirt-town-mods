@@ -14,7 +14,7 @@
  *   4. DT_VF_LOCO_EXTERNAL        (External physics plugin — Quartz QH-400 Helicopter)
  */
 
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_math.h"
 #include <stdint.h>
 
@@ -159,12 +159,17 @@ inline LocomotionStepOut step_ground_locomotion(
     Vec3d& io_pos,
     Quat& io_rot,
     Vec3& io_vel,
-    Vec3& io_ang_vel
+    Vec3& io_ang_vel,
+    float tyre_spring_scale = 1.0f
 ) {
     LocomotionStepOut out{};
     dt = clampf(dt, 1.0f / 240.0f, 0.05f);
     const float mass = maxf(250.0f, spec.mass_kg);
     const float inv_mass = 1.0f / mass;
+    // Lower tyre pressure (spring_scale < 1.0) enlarges contact patch: +traction, slight +rolling drag.
+    const float p_scale = clampf(tyre_spring_scale, 0.35f, 1.75f);
+    const float traction_mult = clampf(1.0f + (1.0f - p_scale) * 0.38f, 0.88f, 1.26f);
+    const float drag_mult = clampf(1.0f + (1.0f - p_scale) * 0.24f, 0.88f, 1.18f);
 
     const Mat3 basis = quat_to_mat3(io_rot);
     const Vec3 fwd = basis.forward();
@@ -192,27 +197,28 @@ inline LocomotionStepOut step_ground_locomotion(
             ? clampf(spd_in_dir / maxf(max_spd, 1.0f), 0.0f, 1.2f)
             : 0.0f;
         const float torque_avail = maxf(0.0f, 1.0f - 0.85f * spd_ratio * spd_ratio);
-        const float drive_n = dir_sign * thr * spec.drive_force_n * torque_avail * (1.0f - 0.55f * tool_dig_load);
+        const float drive_n = dir_sign * thr * spec.drive_force_n * traction_mult * torque_avail * (1.0f - 0.55f * tool_dig_load);
         total_force += fwd * drive_n;
 
         // Braking, rolling resistance, and static slope-hold when stopped with brake/handbrake.
         // Clamp longitudinal stop force to (|v_fwd| * mass / dt) so braking never overshoots through 0,
         // and cancel ACTUAL net longitudinal force (dot(total_force, fwd)) so slopes never creep uphill.
         const float brake_n = (brk + hbrk) * spec.brake_force_n;
+        const float eff_rolling = spec.rolling_drag * drag_mult;
         if (absf(v_fwd) > 0.05f) {
             const float sign_v = (v_fwd > 0.0f) ? 1.0f : -1.0f;
-            const float raw_resist = brake_n + spec.rolling_drag * mass * 0.6f + absf(v_fwd) * mass * 0.22f;
+            const float raw_resist = brake_n + eff_rolling * mass * 0.6f + absf(v_fwd) * mass * 0.22f;
             const float max_stop_force = (absf(v_fwd) * mass) / dt;
             total_force -= fwd * (sign_v * minf(raw_resist, max_stop_force));
         } else if (thr < 0.05f) {
             io_vel -= fwd * (v_fwd * clampf(10.0f * dt, 0.0f, 1.0f));
             const float net_fwd = dot(total_force, fwd);
-            const float hold_cap = brake_n + spec.rolling_drag * mass * 0.6f;
+            const float hold_cap = brake_n + eff_rolling * mass * 0.6f;
             total_force -= fwd * clampf(net_fwd, -hold_cap, hold_cap);
         }
 
         // Lateral tyre/track grip prevents sliding sideways
-        const float lat_damp = -v_lat * spec.lateral_grip * mass * (1.0f - 0.45f * hbrk);
+        const float lat_damp = -v_lat * (spec.lateral_grip * traction_mult) * mass * (1.0f - 0.45f * hbrk);
         total_force += right * lat_damp;
 
         // Steering yaw dynamics using body-up angular velocity (remains sign-correct on steep slopes/rolls)
