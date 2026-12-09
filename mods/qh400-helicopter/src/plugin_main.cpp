@@ -1,10 +1,11 @@
 /* Dirt Town Quartz QH-400 Utility Helicopter — Standalone Runtime Plugin (qh400_heli.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Build 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
 #include "dt_mod_api.h"
+#include "dt_temporal_mv_api.h"
 #include "dt_vehicle_framework_api.h"
 #include "qh400_audio.h"
 #include "qh400_bindings.h"
@@ -12,6 +13,7 @@
 #include "qh400_hud.h"
 #include "qh400_math.h"
 #include "qh400_mesh_format.h"
+#include "qh400_pool.h"
 #include "qh400_render.h"
 #include "qh400_sim.h"
 
@@ -105,6 +107,10 @@ struct Qh400BuildTable {
     uint32_t scene_post_target;
     uint32_t imgui_render_sites[4];
     uint32_t imgui_render_target;
+    uint32_t serialize_save_site;
+    uint32_t serialize_save_target;
+    uint32_t world_compute_site_sig;
+    uint32_t off_world_site_dir;
     uint32_t avatar_draw_prep_site;
     uint32_t avatar_draw_prep_target;
     uint32_t avatar_tool_draw_prep_site;
@@ -149,6 +155,7 @@ struct Qh400BuildTable {
     uint32_t phys_set_body_xform;
     uint32_t phys_get_chain_solver;
     uint32_t phys_add_compound_child;
+    uint32_t phys_raycast_world;
     uint32_t jph_shape_settings_create;
     uint32_t jph_shape_settings_sub_dtor;
     uint32_t jph_bcs_dtor;
@@ -171,6 +178,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x73200u, 0x780E0u, 0x73340u, 0x12DDBA0u, 0x134D3B0u, 0x1308B90u, 0x12DDD50u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
+    0x35A0DEu, 0x356CE0u, 0x1063CC0u, 0x5B60u,
     0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u, 0x1152FF7u, 0xE06A80u, 0x1152343u, 0xCBE030u,
     0xCBE242u, 0x456370u, 0x459596u, 0x454E00u, 0xCBE28Cu,
     0x1251010u, 0x1245410u, 0x12459ABu, 0x1245A40u, 0x1245E3Au,
@@ -179,7 +187,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B4u, 0x153B8u, 0x6F80u,
     0xDA0u, 0xE80u, 0xF40u, 0x48u,
     0x10E70u, 0xBE0u,
-    0x2FAB00u, 0x2FC3C0u, 0x2FCF70u, 0x302580u, 0x308BC0u,
+    0x2FAB00u, 0x2FC3C0u, 0x2FCF70u, 0x302580u, 0x308BC0u, 0x3040D0u,
     0x1708560u, 0x195DC90u, 0x1933B90u,
     0x1D5DA60u, 0x1D5D990u, 0x1D5CF60u,
     0x1B43CD0u, 0x1B43BF0u,
@@ -193,7 +201,8 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x0u, 0x0u, 0x0u, 0x126B6E0u, 0x12DA670u, 0x1296150u, 0x126B890u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
-    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x0u, 0x0u, 0x10F3F60u, 0xC74C30u,
+    0x33C75Eu, 0x339360u, 0x0u, 0x0u,
+    0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x10F4C2Au, 0xDB3E00u, 0x10F3F60u, 0xC74C30u,
     0xC74E32u, 0x433EB0u, 0x4370D6u, 0x432940u, 0xC74E7Cu,
     0x11E68D0u, 0x11DAE20u, 0x11DB3BEu, 0x11DB458u, 0x11DB85Cu,
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u,
@@ -201,7 +210,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15134u, 0x15138u, 0x6F60u,
     0xD80u, 0xE60u, 0xF20u, 0x0u,
     0x10CD0u, 0xBC0u,
-    0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u,
+    0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u, 0x2E6B50u,
     0x1695220u, 0x18E9350u, 0x18BF250u,
     0x1CDC5C0u, 0x1CDC4F0u, 0x1CDBAC0u,
     0x1ACC650u, 0x1ACC570u,
@@ -297,6 +306,8 @@ static_assert(sizeof(SdlAudioSpec) == 12);
 using UpdateCameraFn = void (WIN_ABI *)(void*, void*, DtCamera*, void*, float, void*, uint8_t);
 using ScenePostFn = void (WIN_ABI *)(void*, void*, void*);
 using ImGuiRenderFn = void (WIN_ABI *)();
+using SerializeSaveFn = void* (WIN_ABI *)(const uint8_t*, void*);
+using WorldComputeSiteSigFn = uint64_t (WIN_ABI *)(void*);
 using DestroyGpuDevFn = void (WIN_ABI *)(void*);
 using AvatarWorldFn = void (WIN_ABI *)(void*);
 using WalkerStepFn = void (WIN_ABI *)(void*, uint64_t, uint64_t, uint64_t);
@@ -386,6 +397,7 @@ struct DtHeliAttachSpec {
     const char* label;
 };
 
+// Base marker for up to kMaxHelis (16) simultaneous helicopters: 0x40514800..0x4051480F
 constexpr int32_t kHeliObjMarker = 0x40514800;
 constexpr DtHeliAttachSpec kHeliAttach[5] = {
     {{ 0.000f, 0.255f,  0.000f}, { 0.0f, -1.0f,  0.0f}, "QH-400 Belly"},
@@ -400,6 +412,7 @@ using PhysDestroyBodyFn = uint8_t (WIN_ABI *)(void*, uint32_t);
 using PhysSetBodyXformFn = void (WIN_ABI *)(void*, uint32_t, const double[4], const float[4]);
 using PhysGetChainSolverFn = void* (WIN_ABI *)(void*);
 using PhysAddCompoundChildFn = void (WIN_ABI *)(void*, const DtChildShapeDesc*);
+using PhysRaycastWorldFn = uint8_t (WIN_ABI *)(void*, const double[4], const float[4], float, const DtRawVec<uint32_t>*, uint32_t);
 using JphShapeSettingsCreateFn = void (WIN_ABI *)(DtShapeResult*, const void*);
 using JphSubDtorFn = void (WIN_ABI *)(void*);
 using JphFreeFn = void (WIN_ABI *)(void*);
@@ -414,15 +427,18 @@ DtHostApi g_host_api{};   // Copied by value in dt_mod_init (host's DtHostApi li
 char g_mod_dir[512]{};
 char g_path_tmp0[1024]{}; // .bss scratch buffers to keep every Win64 stack frame < 1 KB
 char g_path_tmp1[1024]{};
+char g_path_tmp2[1024]{};
 char g_toml_buf[8192]{};
+uint8_t g_save_io_buf[256]{};
 char g_audio_ui_label[96]{};
-int16_t g_audio_mix_buf[1024]{};
+char g_refuel_ui_label[64]{};
+int16_t g_audio_mix_buf[2048]{}; // 1024 stereo frames * 2 channels (L/R interleaved)
 
 void host_log(uint32_t lvl, const char* msg) {
     if (g_host_api.log) g_host_api.log(lvl, kLogTag, msg);
 }
 
-qh::HeliState g_heli{};
+qh_pool::HeliPool g_pool{};
 qh::HeliBindings g_bindings{};
 qh_ui::ControlsUiContext g_ctrl_ui{};
 qh_gpu::HeliRenderer g_renderer{};
@@ -432,6 +448,7 @@ qh_hud::ImGuiApi g_ui{};
 void* g_orig_update_camera = nullptr;
 void* g_orig_scene_post = nullptr;
 void* g_orig_imgui_render[4]{};
+void* g_orig_serialize_save = nullptr;
 void* g_orig_destroy_device = nullptr;
 void* g_orig_poll_event = nullptr;
 void* g_orig_get_kbd_state = nullptr;
@@ -463,6 +480,8 @@ PhysDestroyBodyFn g_phys_destroy_body = nullptr;
 PhysSetBodyXformFn g_phys_set_body_xform = nullptr;
 PhysGetChainSolverFn g_phys_get_chain_solver = nullptr;
 PhysAddCompoundChildFn g_phys_add_compound_child = nullptr;
+PhysRaycastWorldFn g_phys_raycast_world = nullptr;
+WorldComputeSiteSigFn g_world_compute_site_sig = nullptr;
 JphShapeSettingsCreateFn g_jph_shape_create = nullptr;
 JphSubDtorFn g_jph_shape_sub_dtor = nullptr;
 JphSubDtorFn g_jph_bcs_dtor = nullptr;
@@ -472,32 +491,25 @@ JphFreeFn const* g_jph_free_slot = nullptr;
 ExeAlignedAllocFn g_exe_aligned_alloc = nullptr;
 ExeAlignedFreeFn g_exe_aligned_free = nullptr;
 
-void* g_heli_jolt_shape = nullptr;
-uint32_t g_heli_jolt_body = 0xFFFFFFFFu;
-void* g_heli_jolt_world = nullptr;
+// Shared permanent Jolt shapes (refcount = 1 for plugin lifetime)
+void* g_heli_jolt_shape = nullptr; // Layer 2 solid compound (4 skids + belly + cabin)
+void* g_heli_walk_shape = nullptr; // Layer 8 walkable deck (skid_step_l)
 
-// Bidirectional Vehicle Framework v1.1 bridge state (zero impact when vehicle-framework is absent)
+// Inter-mod service bindings (optional; zero impact when absent)
 const DtVehicleFrameworkApi* g_vf_api = nullptr;
-uint32_t g_heli_vf_uid = 0u;
-bool g_heli_user_despawned = false;
-bool g_in_vf_spawn_cb = false;
-bool g_heli_is_remote_proxy = false;
-qh::Vec3 g_vf_ext_force_pending{0.0f, 0.0f, 0.0f};
-qh::Vec3 g_vf_ext_torque_pending{0.0f, 0.0f, 0.0f};
-DtVfColorRgb g_vf_paint[5]{};
-bool g_vf_paint_active[5]{};
+const DtTemporalMvApi* g_temporal_mv_api = nullptr;
 
-void clear_vf_paint_overrides() {
-    for (uint32_t i = 0; i < 5u; ++i) {
-        g_vf_paint[i] = {};
-        g_vf_paint_active[i] = false;
-    }
-}
+// Standalone sidecar persistence state (used only when vehicle-framework is absent)
+uint32_t g_active_site_hash = 0u;
+volatile uint32_t g_pending_standalone_save_hash = 0u;
+bool g_standalone_sidecar_loaded = false;
 
+// Local avatar tracking: keep persistent cached Jolt body ID reliably outside hook_avatar_world_step!
 bool g_in_local_heli_avatar_step = false;
 void* g_local_avatar_ptr = nullptr;
 void* g_current_local_avatar = nullptr;
-uint32_t g_local_avatar_jolt_id = 0xFFFFFFFFu;
+uint32_t g_step_avatar_jolt_id = 0xFFFFFFFFu;
+uint32_t g_cached_local_avatar_jolt_id = 0xFFFFFFFFu;
 float g_live_pad_axes[6]{};
 uint32_t g_live_pad_buttons = 0u;
 uint32_t g_live_mouse_mask = 0u;
@@ -534,7 +546,7 @@ bool g_window_minimized = false;
 bool g_player_on_foot = false;
 bool g_prev_player_on_foot = false;
 float g_on_foot_cooldown = 0.0f;
-float g_dist_to_player = 999.0f;
+int32_t g_board_seat_hint = 0;
 void* g_last_world = nullptr;
 uint64_t g_ui_frame_seq = 0u;
 uint64_t g_controls_panel_frame = 0u;
@@ -549,6 +561,9 @@ bool g_logged_first_render = false;
 void* g_owned_allocs[16]{};
 size_t g_owned_alloc_count = 0u;
 
+qh::Vec3d g_prev_listener_pos{0.0, 0.0, 0.0};
+bool g_have_prev_listener_pos = false;
+
 bool g_masked_kbd[512]{};
 float g_acc_mouse_dx = 0.0f;
 float g_acc_mouse_dy = 0.0f;
@@ -561,6 +576,10 @@ struct EdgeLatches {
 };
 EdgeLatches g_edges{};
 
+bool local_in_heli() {
+    return g_pool.occupied() != nullptr;
+}
+
 bool str_eq(const char* a, const char* b) {
     if (!a || !b) return false;
     size_t i = 0;
@@ -569,6 +588,25 @@ bool str_eq(const char* a, const char* b) {
         ++i;
     }
     return a[i] == b[i];
+}
+
+void cstr_append(char* dst, size_t cap, const char* src) {
+    if (!dst || !src || cap == 0u) return;
+    size_t n = 0;
+    while (n < cap && dst[n]) ++n;
+    size_t r = 0;
+    while (src[r] && n + 1u < cap) dst[n++] = src[r++];
+    if (n < cap) dst[n] = '\0';
+}
+
+void append_hex32(char* dst, size_t cap, uint32_t val) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char tmp[9];
+    for (int i = 0; i < 8; ++i) {
+        tmp[i] = kHex[(val >> ((7 - i) * 4)) & 0xFu];
+    }
+    tmp[8] = '\0';
+    cstr_append(dst, cap, tmp);
 }
 
 void join_path(char* dst, size_t cap, const char* dir, const char* rel) {
@@ -651,7 +689,7 @@ void load_config_once() {
             sdl_free(raw);
         }
     }
-    g_heli.layout = g_bindings.layout;
+    g_pool.set_all_layouts(g_bindings.layout);
 }
 
 void save_config() {
@@ -660,6 +698,84 @@ void save_config() {
     if (len > 0 && sdl_save_file(g_path_tmp1, g_toml_buf, len)) {
         sdl_rename_path(g_path_tmp1, g_path_tmp0);
     }
+}
+
+uint32_t compute_world_site_hash(void* world) {
+    if (!world) return 0u;
+    if (g_build->off_world_site_dir == 0u) return qh_pool::kDefaultSiteHash;
+    const auto* w = static_cast<const uint8_t*>(world);
+    const char* name_ptr = *reinterpret_cast<const char* const*>(w + g_build->off_world_site_dir);
+    const size_t name_len = *reinterpret_cast<const size_t*>(w + g_build->off_world_site_dir + 8u);
+    const uint64_t site_uid = g_world_compute_site_sig ? g_world_compute_site_sig(world) : 0ull;
+    return qh_pool::hash_site_identity(name_ptr, name_len, site_uid);
+}
+
+uint32_t extract_save_site_hash(const uint8_t* save_data) {
+    if (!save_data) return 0u;
+    if (g_build->off_world_site_dir == 0u) return qh_pool::kDefaultSiteHash;
+    const char* name_ptr = *reinterpret_cast<const char* const*>(save_data + 0x00u);
+    const size_t name_len = *reinterpret_cast<const size_t*>(save_data + 0x08u);
+    const uint64_t site_uid = *reinterpret_cast<const uint64_t*>(save_data + 0x20u);
+    return qh_pool::hash_site_identity(name_ptr, name_len, site_uid);
+}
+
+bool build_standalone_sidecar_paths(uint32_t site_hash, char* out_main, char* out_tmp, char* out_bak, size_t cap) {
+    if (!g_settings_dir || site_hash == 0u) return false;
+    const StockPath* sp = g_settings_dir();
+    if (!sp || !sp->data || sp->length == 0u) return false;
+    size_t n = sp->length < (cap - 48u) ? sp->length : (cap - 48u);
+    for (size_t i = 0; i < n; ++i) out_main[i] = sp->data[i];
+    out_main[n] = '\0';
+    cstr_append(out_main, cap, "/dt_qh400_");
+    append_hex32(out_main, cap, site_hash);
+    out_tmp[0] = '\0';
+    out_bak[0] = '\0';
+    cstr_append(out_tmp, cap, out_main);
+    cstr_append(out_bak, cap, out_main);
+    cstr_append(out_main, cap, ".qhsave");
+    cstr_append(out_tmp, cap, ".qhsave.tmp");
+    cstr_append(out_bak, cap, ".qhsave.bak");
+    return true;
+}
+
+qh::GroundSample query_ground_cb(double x, double z, float ref_y, void* user);
+
+bool save_standalone_sidecar_to_disk(uint32_t site_hash) {
+    if (g_vf_api != nullptr || site_hash == 0u) return false;
+    if (!g_pool.slots[0].active || !g_pool.slots[0].heli.spawned) return false;
+    if (!build_standalone_sidecar_paths(site_hash, g_path_tmp0, g_path_tmp1, g_path_tmp2, sizeof(g_path_tmp0))) {
+        return false;
+    }
+    const size_t bytes = qh_pool::serialize_standalone_save(site_hash, g_pool.slots[0], g_save_io_buf, sizeof(g_save_io_buf));
+    if (bytes == 0u) return false;
+    if (!sdl_save_file(g_path_tmp1, g_save_io_buf, bytes)) return false;
+    sdl_rename_path(g_path_tmp0, g_path_tmp2);
+    const bool ok = sdl_rename_path(g_path_tmp1, g_path_tmp0);
+    if (ok) {
+        host_log(DT_LOG_INFO, "Saved standalone QH-400 sidecar state");
+    }
+    return ok;
+}
+
+bool load_standalone_sidecar_from_disk(uint32_t site_hash, void* world) {
+    if (g_vf_api != nullptr || site_hash == 0u) return false;
+    if (!build_standalone_sidecar_paths(site_hash, g_path_tmp0, g_path_tmp1, g_path_tmp2, sizeof(g_path_tmp0))) {
+        return false;
+    }
+    auto try_file = [&](const char* path) -> bool {
+        size_t len = 0u;
+        auto* raw = static_cast<uint8_t*>(sdl_load_file(path, &len));
+        if (!raw) return false;
+        const bool ok = qh_pool::deserialize_standalone_save(
+            raw, len, site_hash, g_pool.slots[0], g_bindings.layout, &query_ground_cb, world);
+        sdl_free(raw);
+        return ok;
+    };
+    const bool loaded = try_file(g_path_tmp0) || try_file(g_path_tmp2);
+    if (loaded) {
+        host_log(DT_LOG_INFO, "Restored standalone QH-400 sidecar state");
+    }
+    return loaded;
 }
 
 void track_owned_alloc(void* ptr) {
@@ -727,8 +843,9 @@ void load_assets_once() {
     loaded_wavs += load_wav_into("assets\\audio\\turbine_start.wav",   g_audio.start_shot.clip)? 1 : 0;
     loaded_wavs += load_wav_into("assets\\audio\\turbine_stop.wav",    g_audio.stop_shot.clip) ? 1 : 0;
     loaded_wavs += load_wav_into("assets\\audio\\skid_touchdown.wav",  g_audio.touch_shot.clip)? 1 : 0;
+    g_audio.sync_aux_clips();
     if (loaded_wavs > 0) {
-        host_log(DT_LOG_INFO, "Loaded QH-400 48kHz audio bank");
+        host_log(DT_LOG_INFO, "Loaded QH-400 48kHz stereo spatial audio bank");
     }
 }
 
@@ -736,7 +853,7 @@ void ensure_audio_stream() {
     if (g_audio_attempted) return;
     g_audio_attempted = true;
     if (!g_sdl_open_audio || !g_sdl_resume_audio) return;
-    SdlAudioSpec spec{0x8010u /*SDL_AUDIO_S16*/, 1, 48000};
+    SdlAudioSpec spec{0x8010u /*SDL_AUDIO_S16*/, 2 /*Stereo*/, 48000};
     g_audio_stream = g_sdl_open_audio(0xFFFFFFFFu, &spec, nullptr, nullptr);
     if (g_audio_stream) {
         g_sdl_resume_audio(g_audio_stream);
@@ -752,25 +869,53 @@ float read_game_master_volume() {
     return qh::clampf(vol, 0.0f, 1.5f);
 }
 
-void pump_audio(float cam_dist, bool muted) {
+void pump_pool_audio(const qh_audio::Listener3D& listener, bool muted) {
     const float game_vol = read_game_master_volume();
     const uint32_t pct = (g_bindings.audio_volume_pct > 150u) ? 150u : g_bindings.audio_volume_pct;
     const float user_vol = static_cast<float>(pct) * 0.01f;
     const bool eff_muted = muted || g_bindings.audio_muted || g_window_minimized;
-    g_audio.update_params(g_heli, cam_dist, eff_muted, game_vol * user_vol);
-    if (!g_audio.has_active_output(g_heli)) return;
-    // Lazy-open the 48 kHz SDL AudioStream only when helicopter audio actually starts.
+
+    qh_audio::PoolAudioSource sources[qh_pool::kMaxHelis]{};
+    uint32_t src_n = 0u;
+    for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+        const auto& s = g_pool.slots[i];
+        if (s.active && s.heli.spawned) {
+            sources[src_n++] = {&s.heli, s.temporal_owner_id(i)};
+        }
+    }
+
+    g_audio.update_pool(sources, src_n, listener, eff_muted, game_vol * user_vol);
+    if (!g_audio.has_any_pool_output()) return;
+    // Lazy-open the 48 kHz stereo SDL AudioStream only when helicopter audio actually starts.
     if (!g_audio_stream) ensure_audio_stream();
     if (!g_audio_stream || !g_sdl_get_audio_queued || !g_sdl_put_audio) return;
     int queued = g_sdl_get_audio_queued(g_audio_stream);
     if (queued < 0) return;
     int chunks = 0;
-    while (queued < 8192 && chunks < 3) { // ~85 ms buffer (48kHz mono PCM16 = 96KB/s)
-        g_audio.render_pcm16(g_audio_mix_buf, 1024u);
+    while (queued < 16384 && chunks < 3) { // ~85 ms buffer (48kHz stereo PCM16 = 192KB/s)
+        g_audio.render_pcm16_stereo(g_audio_mix_buf, 1024u);
         g_sdl_put_audio(g_audio_stream, g_audio_mix_buf, static_cast<int>(sizeof(g_audio_mix_buf)));
         queued += static_cast<int>(sizeof(g_audio_mix_buf));
         ++chunks;
     }
+}
+
+inline void* world_physics(void* world) {
+    return world ? (static_cast<uint8_t*>(world) + g_build->off_world_physics) : nullptr;
+}
+
+void destroy_slot_jolt_bodies(qh_pool::HeliSlot& s, void* world_hint) {
+    void* w = (s.jolt_world != nullptr) ? s.jolt_world : world_hint;
+    if (w && w == g_last_world && g_phys_destroy_body) {
+        void* physics = world_physics(w);
+        if (physics) {
+            if (s.jolt_solid_body != 0xFFFFFFFFu) g_phys_destroy_body(physics, s.jolt_solid_body);
+            if (s.jolt_walk_body != 0xFFFFFFFFu) g_phys_destroy_body(physics, s.jolt_walk_body);
+        }
+    }
+    s.jolt_solid_body = 0xFFFFFFFFu;
+    s.jolt_walk_body = 0xFFFFFFFFu;
+    s.jolt_world = nullptr;
 }
 
 // Clear world-bound runtime state when returning to the main menu or switching worlds/saves.
@@ -778,21 +923,19 @@ void reset_world_session() {
     g_in_gameplay = false;
     g_last_paused = false;
     g_last_world = nullptr;
-    g_heli_jolt_body = 0xFFFFFFFFu;
-    g_heli_jolt_world = nullptr;
-    g_heli_vf_uid = 0u;
-    g_heli_user_despawned = false;
-    g_heli_is_remote_proxy = false;
-    g_vf_ext_force_pending = {0.0f, 0.0f, 0.0f};
-    g_vf_ext_torque_pending = {0.0f, 0.0f, 0.0f};
+    g_active_site_hash = 0u;
+    __atomic_store_n(&g_pending_standalone_save_hash, 0u, __ATOMIC_RELEASE);
+    g_standalone_sidecar_loaded = false;
     g_current_local_avatar = nullptr;
     g_local_avatar_ptr = nullptr;
-    g_local_avatar_jolt_id = 0xFFFFFFFFu;
+    g_step_avatar_jolt_id = 0xFFFFFFFFu;
+    g_cached_local_avatar_jolt_id = 0xFFFFFFFFu;
     g_in_local_heli_avatar_step = false;
     g_player_on_foot = false;
     g_prev_player_on_foot = false;
     g_on_foot_cooldown = 0.0f;
-    g_dist_to_player = 999.0f;
+    g_board_seat_hint = 0;
+    g_have_prev_listener_pos = false;
     g_acc_mouse_dx = 0.0f;
     g_acc_mouse_dy = 0.0f;
     g_acc_mouse_wheel = 0.0f;
@@ -800,9 +943,7 @@ void reset_world_session() {
     g_mouse_rmb = false;
     g_live_mouse_mask = 0u;
     g_edges = {};
-    const qh::ControlLayout saved_layout = g_bindings.layout;
-    g_heli = qh::HeliState{};
-    g_heli.layout = saved_layout;
+    g_pool.reset_all(g_bindings.layout);
     g_audio.stop_all();
 }
 
@@ -828,6 +969,62 @@ qh::GroundSample query_ground_cb(double x, double z, float ref_y, void* user) {
         gs.water_y = g_query_water(user, static_cast<float>(x), static_cast<float>(z), ref_y);
     }
     return gs;
+}
+
+struct ObstacleProbeCtx {
+    void* physics;
+    uint32_t self_slot;
+    uint32_t self_jolt_body;
+};
+
+qh::ObstacleHit query_world_obstacle_cb(const qh::Vec3d& origin, const qh::Vec3& dir, float max_dist, void* user) {
+    qh::ObstacleHit out{};
+    if (!user || max_dist <= 0.01f) return out;
+    const auto* ctx = static_cast<const ObstacleProbeCtx*>(user);
+    const qh::Vec3 ndir = qh::normalize(dir);
+
+    // 1) Jolt narrow-phase raycast against static buildings/trees/rocks/walls & stock vehicles (excludes terrain heightfield & self!)
+    if (ctx->physics && g_phys_raycast_world) {
+        static const DtRawVec<uint32_t> kEmptyBodies{nullptr, nullptr, nullptr};
+        const double orig_d4[4] = {origin.x, origin.y, origin.z, 0.0};
+        const float dir_f4[4] = {ndir.x, ndir.y, ndir.z, 0.0f};
+        if (g_phys_raycast_world(ctx->physics, orig_d4, dir_f4, max_dist, &kEmptyBodies, ctx->self_jolt_body) != 0u) {
+            // Single refinement probe distinguishes deep inner-disc strikes from outer grazes
+            const bool inner = g_phys_raycast_world(
+                ctx->physics, orig_d4, dir_f4, max_dist * 0.62f, &kEmptyBodies, ctx->self_jolt_body) != 0u;
+            out.hit = true;
+            out.fraction = inner ? 0.35f : 0.78f;
+            out.normal = -ndir;
+        }
+    }
+
+    // 2) Airframe-to-airframe separation against other active helicopters in the 16-slot co-op pool
+    constexpr float kOtherHeliRadius = 2.85f;
+    for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+        if (i == ctx->self_slot) continue;
+        const auto& other = g_pool.slots[i];
+        if (!other.active || !other.heli.spawned) continue;
+        const qh::Vec3 oc{
+            static_cast<float>(origin.x - other.heli.pos.x),
+            static_cast<float>(origin.y - (other.heli.pos.y + 1.55)),
+            static_cast<float>(origin.z - other.heli.pos.z),
+        };
+        const float b = qh::dot(oc, ndir);
+        const float c = qh::dot(oc, oc) - kOtherHeliRadius * kOtherHeliRadius;
+        const float disc = b * b - c;
+        if (disc < 0.0f) continue;
+        const float t = -b - qh::sqrtf_fast(disc);
+        if (t >= 0.0f && t <= max_dist) {
+            const float frac = t / max_dist;
+            if (!out.hit || frac < out.fraction) {
+                const qh::Vec3 hit_rel = oc + ndir * t;
+                out.hit = true;
+                out.fraction = frac;
+                out.normal = qh::normalize(hit_rel);
+            }
+        }
+    }
+    return out;
 }
 
 void* find_local_avatar(void* world) {
@@ -865,10 +1062,30 @@ void* find_local_avatar(void* world) {
             const size_t node_off = start_off + i;
             void* walker = (node_off == 0u) ? reinterpret_cast<void*>(s_cur) : s_node[node_off];
             g_current_local_avatar = walker;
+            if (walker) {
+                const uint32_t jid = *reinterpret_cast<const uint32_t*>(
+                    static_cast<const uint8_t*>(walker) + g_build->off_avatar_jolt_body);
+                if (jid != 0xFFFFFFFFu) g_cached_local_avatar_jolt_id = jid;
+            }
             return walker;
         }
     }
     return nullptr;
+}
+
+uint32_t resolve_local_avatar_jolt_id(void* world) {
+    if (g_cached_local_avatar_jolt_id != 0xFFFFFFFFu) return g_cached_local_avatar_jolt_id;
+    if (world) {
+        find_local_avatar(world);
+    }
+    return g_cached_local_avatar_jolt_id;
+}
+
+int32_t read_local_player_slot(void* world) {
+    if (!world) return 0;
+    int32_t lslot = *reinterpret_cast<const int32_t*>(
+        static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
+    return (lslot >= 0 && lslot < 16) ? lslot : 0;
 }
 
 // Mirrors Dirt Town's canonical on-foot check (World::is_local_player_on_foot):
@@ -890,8 +1107,11 @@ bool is_world_player_on_foot(const void* world, const void* avatar) {
 }
 
 bool can_board_heli_now() {
-    return g_heli.spawned && !g_heli.occupied && g_player_on_foot
-        && g_on_foot_cooldown <= 0.0f && g_dist_to_player < kHeliBoardRadiusM;
+    if (local_in_heli() || !g_player_on_foot || g_on_foot_cooldown > 0.0f) return false;
+    if (g_pool.nearest_slot < 0 || g_pool.nearest_dist >= kHeliBoardRadiusM) return false;
+    const auto& s = g_pool.slots[g_pool.nearest_slot];
+    if (!s.active || !s.heli.spawned) return false;
+    return (s.seat_occupants[0] < 0) || (s.seat_occupants[1] < 0);
 }
 
 void sync_avatar_to_world_pos(void* avatar, void* physics, float dt, double wx, double wy, double wz, float yaw_rad) {
@@ -997,18 +1217,19 @@ void poll_gamepad_triggers() {
     g_prev_gp_buttons = g_live_pad_buttons;
 
     if (pressed == 0u) return;
+    const bool in_heli = local_in_heli();
     if (g_bindings.action_matches_pad_btn(qh::ActBoardExit, pressed)
-        && (g_heli.occupied || can_board_heli_now())) {
+        && (in_heli || can_board_heli_now())) {
         g_edges.act[qh::ActBoardExit] = true;
     }
     if (g_bindings.action_matches_pad_btn(qh::ActDoors, pressed)
-        && (g_heli.occupied || can_board_heli_now())) {
+        && (in_heli || can_board_heli_now())) {
         g_edges.act[qh::ActDoors] = true;
     }
     if (g_bindings.action_matches_pad_btn(qh::ActSummon, pressed)) {
         g_edges.act[qh::ActSummon] = true;
     }
-    if (!g_heli.occupied) return;
+    if (!in_heli) return;
     for (int a = 0; a < qh::ActionCount; ++a) {
         if (!qh::kActionDefs[a].edge_action) continue;
         if (a == qh::ActBoardExit || a == qh::ActDoors || a == qh::ActSummon) continue;
@@ -1034,9 +1255,10 @@ void suppress_local_walker_vis(void* av) {
 
 void WIN_ABI hook_avatar_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_draw_prep);
-    void* av = (g_heli.occupied && world) ? find_local_avatar(world) : nullptr;
+    const bool in_heli = local_in_heli();
+    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
     int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (g_heli.occupied && world)
+    int32_t* mode_ptr = (in_heli && world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
     int32_t saved_riding = -1;
@@ -1056,9 +1278,10 @@ void WIN_ABI hook_avatar_draw_prep(void* world) {
 
 void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_tool_draw_prep);
-    void* av = (g_heli.occupied && world) ? find_local_avatar(world) : nullptr;
+    const bool in_heli = local_in_heli();
+    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
     int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (g_heli.occupied && world)
+    int32_t* mode_ptr = (in_heli && world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
     int32_t saved_riding = -1;
@@ -1072,7 +1295,7 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
         if (saved_mode == 2) *mode_ptr = 1;
     }
     if (orig) orig(world);
-    if (g_heli.occupied && av) {
+    if (in_heli && av) {
         suppress_local_walker_vis(av);
     }
     if (mode_ptr) *mode_ptr = saved_mode;
@@ -1080,26 +1303,28 @@ void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
 }
 
 uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
-    if (g_heli.occupied && machine && machine == g_heli_pose_machine_override && out) {
+    qh_pool::HeliSlot* occ = g_pool.occupied();
+    if (occ && machine && machine == g_heli_pose_machine_override && out) {
+        const auto& h = occ->heli;
         auto* raw = reinterpret_cast<uint8_t*>(out);
         for (size_t i = 0; i < 0x3F8u; ++i) raw[i] = 0u;
 
-        out->r0[0] = g_heli.basis.c0.x; out->r0[1] = g_heli.basis.c0.y; out->r0[2] = g_heli.basis.c0.z; out->r0[3] = 0.0f;
-        out->r1[0] = g_heli.basis.c1.x; out->r1[1] = g_heli.basis.c1.y; out->r1[2] = g_heli.basis.c1.z; out->r1[3] = 0.0f;
-        out->fwd[0] = -g_heli.basis.c2.x; out->fwd[1] = -g_heli.basis.c2.y; out->fwd[2] = -g_heli.basis.c2.z; out->fwd[3] = 0.0f;
+        out->r0[0] = h.basis.c0.x; out->r0[1] = h.basis.c0.y; out->r0[2] = h.basis.c0.z; out->r0[3] = 0.0f;
+        out->r1[0] = h.basis.c1.x; out->r1[1] = h.basis.c1.y; out->r1[2] = h.basis.c1.z; out->r1[3] = 0.0f;
+        out->fwd[0] = -h.basis.c2.x; out->fwd[1] = -h.basis.c2.y; out->fwd[2] = -h.basis.c2.z; out->fwd[3] = 0.0f;
         out->r3[3] = 1.0f;
 
-        const qh::Vec3d seat_p = g_heli.local_to_world({-0.44f, 1.04f, -0.52f});
+        const qh::Vec3d seat_p = h.local_to_world(qh::HeliState::seat_local_pos(h.local_seat));
         out->seat_pos[0] = seat_p.x;
         out->seat_pos[1] = seat_p.y;
         out->seat_pos[2] = seat_p.z;
         out->seat_pos[3] = 1.0;
 
         qh::Vec3 lh{}, rh{}, lf{}, rf{};
-        g_heli.compute_control_grips(lh, rh, lf, rf);
+        h.compute_control_grips(lh, rh, lf, rf, h.local_seat);
 
         auto fill_ik = [&](DtIkTarget& ik, const qh::Vec3& local_pt) {
-            const qh::Vec3d wp = g_heli.local_to_world(local_pt);
+            const qh::Vec3d wp = h.local_to_world(local_pt);
             ik.pos[0] = wp.x;
             ik.pos[1] = wp.y;
             ik.pos[2] = wp.z;
@@ -1119,7 +1344,8 @@ uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
 
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
-    void* av = (g_heli.occupied && world) ? find_local_avatar(world) : nullptr;
+    const bool in_heli = local_in_heli();
+    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
     void* m0 = nullptr;
     if (av) {
         const auto* wbytes = static_cast<const uint8_t*>(world);
@@ -1164,20 +1390,24 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
 
 void WIN_ABI hook_avatar_world_step(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_world_step);
-    void* av = (g_heli.occupied && world) ? find_local_avatar(world) : nullptr;
+    const bool in_heli = local_in_heli();
+    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
     g_local_avatar_ptr = av;
-    g_local_avatar_jolt_id = av
+    g_step_avatar_jolt_id = av
         ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(av) + g_build->off_avatar_jolt_body)
         : 0xFFFFFFFFu;
-    g_in_local_heli_avatar_step = (av != nullptr && g_heli.occupied);
+    if (g_step_avatar_jolt_id != 0xFFFFFFFFu) {
+        g_cached_local_avatar_jolt_id = g_step_avatar_jolt_id;
+    }
+    g_in_local_heli_avatar_step = (av != nullptr && in_heli);
     if (orig) orig(world);
     g_in_local_heli_avatar_step = false;
     g_local_avatar_ptr = nullptr;
-    g_local_avatar_jolt_id = 0xFFFFFFFFu;
+    g_step_avatar_jolt_id = 0xFFFFFFFFu;
 }
 
 void WIN_ABI hook_walker_step(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
-    if (g_heli.occupied && avatar && (avatar == g_current_local_avatar || (g_in_local_heli_avatar_step && avatar == g_local_avatar_ptr))) {
+    if (local_in_heli() && avatar && (avatar == g_current_local_avatar || (g_in_local_heli_avatar_step && avatar == g_local_avatar_ptr))) {
         return;
     }
     auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_step);
@@ -1185,19 +1415,19 @@ void WIN_ABI hook_walker_step(void* avatar, uint64_t a2, uint64_t a3, uint64_t a
 }
 
 void WIN_ABI hook_walker_local1(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
-    if (g_heli.occupied && avatar && avatar == g_current_local_avatar) return;
+    if (local_in_heli() && avatar && avatar == g_current_local_avatar) return;
     auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_local1);
     if (orig) orig(avatar, a2, a3, a4);
 }
 
 void WIN_ABI hook_walker_local2(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
-    if (g_heli.occupied && avatar && avatar == g_current_local_avatar) return;
+    if (local_in_heli() && avatar && avatar == g_current_local_avatar) return;
     auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_local2);
     if (orig) orig(avatar, a2, a3, a4);
 }
 
 void WIN_ABI hook_avatar_jolt_active(void* physics, uint32_t body_id, uint8_t active) {
-    if (g_in_local_heli_avatar_step && body_id == g_local_avatar_jolt_id && body_id != 0xFFFFFFFFu) {
+    if (g_in_local_heli_avatar_step && body_id == g_step_avatar_jolt_id && body_id != 0xFFFFFFFFu) {
         active = 0u;
     }
     auto orig = reinterpret_cast<JoltSetActiveFn>(g_orig_avatar_jolt_active);
@@ -1259,50 +1489,26 @@ bool vec_push_back_cand(DtRawVec<DtPickCandidate>* vec, const DtPickCandidate& c
     return true;
 }
 
-void* ensure_heli_jolt_shape() {
-    if (g_heli_jolt_shape) return g_heli_jolt_shape;
-    if (!g_phys_add_compound_child || !g_jph_shape_create || !g_jph_static_compound_vtable) return nullptr;
-
+void* build_jolt_static_compound(const DtChildShapeDesc* parts, uint32_t part_count) {
+    if (!parts || part_count == 0u || !g_phys_add_compound_child || !g_jph_shape_create || !g_jph_static_compound_vtable) {
+        return nullptr;
+    }
     struct alignas(16) CompoundSettingsBuf {
         uint8_t data[0x60];
     } css{};
     *reinterpret_cast<uint64_t*>(css.data + 0x00) = g_jph_static_compound_vtable;
 
-    constexpr float kSqHalf = 0.70710678f;
-    DtChildShapeDesc parts[6]{};
-    // 0: Left skid tube along Z (capsule input is X-axis; rot_y(90 deg) -> Z-axis)
-    parts[0].pos[0] = -1.120f; parts[0].pos[1] = 0.064f; parts[0].pos[2] = -0.050f;
-    parts[0].quat[1] = kSqHalf; parts[0].quat[3] = kSqHalf;
-    parts[0].extents[0] = 1.480f; parts[0].extents[1] = 0.048f; parts[0].is_capsule = 1u;
-    // 1: Right skid tube along Z
-    parts[1].pos[0] =  1.120f; parts[1].pos[1] = 0.064f; parts[1].pos[2] = -0.050f;
-    parts[1].quat[1] = kSqHalf; parts[1].quat[3] = kSqHalf;
-    parts[1].extents[0] = 1.480f; parts[1].extents[1] = 0.048f; parts[1].is_capsule = 1u;
-    // 2: Front cross-tube along X
-    parts[2].pos[0] = 0.0f; parts[2].pos[1] = 0.490f; parts[2].pos[2] = -0.960f;
-    parts[2].quat[3] = 1.0f;
-    parts[2].extents[0] = 0.880f; parts[2].extents[1] = 0.042f; parts[2].is_capsule = 1u;
-    // 3: Rear cross-tube along X
-    parts[3].pos[0] = 0.0f; parts[3].pos[1] = 0.490f; parts[3].pos[2] = 0.780f;
-    parts[3].quat[3] = 1.0f;
-    parts[3].extents[0] = 0.880f; parts[3].extents[1] = 0.042f; parts[3].is_capsule = 1u;
-    // 4: Belly cargo hook mount block aligned under CG
-    parts[4].pos[0] = 0.0f; parts[4].pos[1] = 0.340f; parts[4].pos[2] = 0.000f;
-    parts[4].quat[3] = 1.0f;
-    parts[4].extents[0] = 0.100f; parts[4].extents[1] = 0.080f; parts[4].extents[2] = 0.100f;
-    // 5: Lower fuselage cabin hull box
-    parts[5].pos[0] = 0.0f; parts[5].pos[1] = 1.150f; parts[5].pos[2] = -0.100f;
-    parts[5].quat[3] = 1.0f;
-    parts[5].extents[0] = 0.740f; parts[5].extents[1] = 0.560f; parts[5].extents[2] = 1.500f;
-
-    for (const auto& d : parts) {
-        g_phys_add_compound_child(css.data, &d);
+    for (uint32_t i = 0; i < part_count; ++i) {
+        g_phys_add_compound_child(css.data, &parts[i]);
     }
 
     DtShapeResult res{};
     g_jph_shape_create(&res, css.data);
+    void* out_shape = nullptr;
     if (res.state != 2u && res.shape) {
-        g_heli_jolt_shape = res.shape; // Keep permanent refcount = 1 for plugin lifetime
+        out_shape = res.shape; // Keep permanent refcount = 1 for plugin lifetime
+    } else if (res.state == 2u && g_jph_shape_sub_dtor) {
+        g_jph_shape_sub_dtor(&res);
     }
 
     // Release SubShapeSettings temporary Shape/ShapeSettings refs & free mSubShapes
@@ -1336,75 +1542,138 @@ void* ensure_heli_jolt_shape() {
         *reinterpret_cast<uint64_t*>(css.data + 0x00) = g_jph_compound_base_vtable;
         g_jph_shape_sub_dtor(css.data + 0x18);
     }
+    return out_shape;
+}
+
+void* ensure_heli_jolt_shape() {
+    if (g_heli_jolt_shape) return g_heli_jolt_shape;
+    constexpr float kSqHalf = 0.70710678f;
+    DtChildShapeDesc parts[6]{};
+    // 0: Left skid tube along Z (capsule input is X-axis; rot_y(90 deg) -> Z-axis)
+    parts[0].pos[0] = -1.120f; parts[0].pos[1] = 0.064f; parts[0].pos[2] = -0.050f;
+    parts[0].quat[1] = kSqHalf; parts[0].quat[3] = kSqHalf;
+    parts[0].extents[0] = 1.480f; parts[0].extents[1] = 0.048f; parts[0].is_capsule = 1u;
+    // 1: Right skid tube along Z
+    parts[1].pos[0] =  1.120f; parts[1].pos[1] = 0.064f; parts[1].pos[2] = -0.050f;
+    parts[1].quat[1] = kSqHalf; parts[1].quat[3] = kSqHalf;
+    parts[1].extents[0] = 1.480f; parts[1].extents[1] = 0.048f; parts[1].is_capsule = 1u;
+    // 2: Front cross-tube along X
+    parts[2].pos[0] = 0.0f; parts[2].pos[1] = 0.490f; parts[2].pos[2] = -0.960f;
+    parts[2].quat[3] = 1.0f;
+    parts[2].extents[0] = 0.880f; parts[2].extents[1] = 0.042f; parts[2].is_capsule = 1u;
+    // 3: Rear cross-tube along X
+    parts[3].pos[0] = 0.0f; parts[3].pos[1] = 0.490f; parts[3].pos[2] = 0.780f;
+    parts[3].quat[3] = 1.0f;
+    parts[3].extents[0] = 0.880f; parts[3].extents[1] = 0.042f; parts[3].is_capsule = 1u;
+    // 4: Belly cargo hook mount block aligned under CG
+    parts[4].pos[0] = 0.0f; parts[4].pos[1] = 0.340f; parts[4].pos[2] = 0.000f;
+    parts[4].quat[3] = 1.0f;
+    parts[4].extents[0] = 0.100f; parts[4].extents[1] = 0.080f; parts[4].extents[2] = 0.100f;
+    // 5: Lower fuselage cabin hull box
+    parts[5].pos[0] = 0.0f; parts[5].pos[1] = 1.150f; parts[5].pos[2] = -0.100f;
+    parts[5].quat[3] = 1.0f;
+    parts[5].extents[0] = 0.740f; parts[5].extents[1] = 0.560f; parts[5].extents[2] = 1.500f;
+
+    g_heli_jolt_shape = build_jolt_static_compound(parts, 6u);
     return g_heli_jolt_shape;
 }
 
-inline void* world_physics(void* world) {
-    return world ? (static_cast<uint8_t*>(world) + g_build->off_world_physics) : nullptr;
+// Walkable skid_step_l deck collision box (ObjectLayer 8, matching vf_blueprints.h:124).
+void* ensure_heli_walk_shape() {
+    if (g_heli_walk_shape) return g_heli_walk_shape;
+    DtChildShapeDesc deck{};
+    deck.pos[0] = -1.120f; deck.pos[1] = 0.100f; deck.pos[2] = -0.100f;
+    deck.quat[3] = 1.0f;
+    deck.extents[0] = 0.140f; deck.extents[1] = 0.040f; deck.extents[2] = 1.300f;
+    deck.is_capsule = 0u;
+    g_heli_walk_shape = build_jolt_static_compound(&deck, 1u);
+    return g_heli_walk_shape;
 }
 
-void sync_heli_jolt_body(void* world) {
+uint32_t spawn_kinematic_jolt_body(void* physics, void* shape, const double pos_d[4], const float quat_f[4], uint16_t object_layer) {
+    if (!physics || !shape || !g_phys_add_body) return 0xFFFFFFFFu;
+    struct alignas(16) BcsBuf {
+        uint8_t data[0x110];
+    } bcs{};
+    for (int i = 0; i < 4; ++i) {
+        reinterpret_cast<double*>(bcs.data + 0x00)[i] = pos_d[i];
+        reinterpret_cast<float*>(bcs.data + 0x20)[i] = quat_f[i];
+    }
+    *reinterpret_cast<uint16_t*>(bcs.data + 0x58) = object_layer; // 2=Solid+ChainRaycast, 8=WalkableDeck
+    *reinterpret_cast<uint32_t*>(bcs.data + 0x68) = 0xFFFFFFFFu;
+    *reinterpret_cast<uint32_t*>(bcs.data + 0x6C) = 0xFFFFFFFFu;
+    *reinterpret_cast<uint64_t*>(bcs.data + 0x70) = 0x0000010000003F01ull; // mMotionType = 1 (Kinematic)
+    reinterpret_cast<float*>(bcs.data + 0x7C)[0] = 0.6f;
+    reinterpret_cast<float*>(bcs.data + 0x7C)[1] = 0.05f;
+    reinterpret_cast<float*>(bcs.data + 0x7C)[2] = 0.05f;
+    reinterpret_cast<float*>(bcs.data + 0x7C)[3] = 0.05f;
+    reinterpret_cast<float*>(bcs.data + 0x8C)[0] = 500.0f;
+    reinterpret_cast<float*>(bcs.data + 0x8C)[1] = 47.12389f;
+    *reinterpret_cast<float*>(bcs.data + 0x94) = 0.0f;
+    *reinterpret_cast<uint64_t*>(bcs.data + 0x98) = 0x0000000800000028ull;
+    bcs.data[0xA0] = 1u;
+    *reinterpret_cast<float*>(bcs.data + 0xA4) = 0.0f;
+    *reinterpret_cast<float*>(bcs.data + 0xB0) = 1350.0f;
+    *reinterpret_cast<void**>(bcs.data + 0x108) = shape;
+    __atomic_add_fetch(reinterpret_cast<volatile int32_t*>(static_cast<uint8_t*>(shape) + 8), 1, __ATOMIC_RELAXED);
+
+    const uint32_t bid = g_phys_add_body(physics, bcs.data, 0u /* Activate */);
+    if (g_jph_bcs_dtor) g_jph_bcs_dtor(bcs.data);
+    return bid;
+}
+
+void sync_slot_jolt_bodies(void* world, qh_pool::HeliSlot& s) {
     void* physics = world_physics(world);
-    if (!physics || !g_heli.spawned) {
-        if (physics && g_heli_jolt_body != 0xFFFFFFFFu && g_heli_jolt_world == world && g_phys_destroy_body) {
-            g_phys_destroy_body(physics, g_heli_jolt_body);
-        }
-        g_heli_jolt_body = 0xFFFFFFFFu;
-        g_heli_jolt_world = nullptr;
+    if (!physics || !s.active || !s.heli.spawned) {
+        destroy_slot_jolt_bodies(s, world);
         return;
     }
 
-    double pos_d[4] = {g_heli.pos.x, g_heli.pos.y, g_heli.pos.z, 0.0};
+    double pos_d[4] = {s.heli.pos.x, s.heli.pos.y, s.heli.pos.z, 0.0};
     float quat_f[4]{};
-    qh::mat3_to_quat(g_heli.basis, quat_f);
+    qh::mat3_to_quat(s.heli.basis, quat_f);
 
-    if (g_heli_jolt_body == 0xFFFFFFFFu || g_heli_jolt_world != world) {
-        g_heli_jolt_body = 0xFFFFFFFFu;
-        g_heli_jolt_world = nullptr;
-        void* shape = ensure_heli_jolt_shape();
-        if (!shape || !g_phys_add_body) return;
-
-        struct alignas(16) BcsBuf {
-            uint8_t data[0x110];
-        } bcs{};
-        for (int i = 0; i < 4; ++i) {
-            reinterpret_cast<double*>(bcs.data + 0x00)[i] = pos_d[i];
-            reinterpret_cast<float*>(bcs.data + 0x20)[i] = quat_f[i];
+    if (s.jolt_world != world || s.jolt_solid_body == 0xFFFFFFFFu) {
+        destroy_slot_jolt_bodies(s, world);
+        void* solid_shape = ensure_heli_jolt_shape();
+        if (solid_shape) {
+            s.jolt_solid_body = spawn_kinematic_jolt_body(physics, solid_shape, pos_d, quat_f, 2u);
         }
-        *reinterpret_cast<uint16_t*>(bcs.data + 0x58) = 2u; // ObjectLayer 2 (collidable & chain-raycastable)
-        *reinterpret_cast<uint32_t*>(bcs.data + 0x68) = 0xFFFFFFFFu;
-        *reinterpret_cast<uint32_t*>(bcs.data + 0x6C) = 0xFFFFFFFFu;
-        *reinterpret_cast<uint64_t*>(bcs.data + 0x70) = 0x0000010000003F01ull; // mMotionType = 1 (Kinematic)
-        reinterpret_cast<float*>(bcs.data + 0x7C)[0] = 0.6f;
-        reinterpret_cast<float*>(bcs.data + 0x7C)[1] = 0.05f;
-        reinterpret_cast<float*>(bcs.data + 0x7C)[2] = 0.05f;
-        reinterpret_cast<float*>(bcs.data + 0x7C)[3] = 0.05f;
-        reinterpret_cast<float*>(bcs.data + 0x8C)[0] = 500.0f;
-        reinterpret_cast<float*>(bcs.data + 0x8C)[1] = 47.12389f;
-        *reinterpret_cast<float*>(bcs.data + 0x94) = 0.0f;
-        *reinterpret_cast<uint64_t*>(bcs.data + 0x98) = 0x0000000800000028ull;
-        bcs.data[0xA0] = 1u;
-        *reinterpret_cast<float*>(bcs.data + 0xA4) = 0.0f;
-        *reinterpret_cast<float*>(bcs.data + 0xB0) = 1350.0f;
-        *reinterpret_cast<void**>(bcs.data + 0x108) = shape;
-        __atomic_add_fetch(reinterpret_cast<volatile int32_t*>(static_cast<uint8_t*>(shape) + 8), 1, __ATOMIC_RELAXED);
-
-        g_heli_jolt_body = g_phys_add_body(physics, bcs.data, 0u /* Activate */);
-        g_heli_jolt_world = (g_heli_jolt_body != 0xFFFFFFFFu) ? world : nullptr;
-        if (g_jph_bcs_dtor) g_jph_bcs_dtor(bcs.data);
+        void* walk_shape = ensure_heli_walk_shape();
+        if (walk_shape) {
+            s.jolt_walk_body = spawn_kinematic_jolt_body(physics, walk_shape, pos_d, quat_f, 8u);
+        }
+        s.jolt_world = (s.jolt_solid_body != 0xFFFFFFFFu || s.jolt_walk_body != 0xFFFFFFFFu) ? world : nullptr;
     } else if (g_phys_set_body_xform) {
-        g_phys_set_body_xform(physics, g_heli_jolt_body, pos_d, quat_f);
+        if (s.jolt_solid_body != 0xFFFFFFFFu) {
+            g_phys_set_body_xform(physics, s.jolt_solid_body, pos_d, quat_f);
+        }
+        if (s.jolt_walk_body != 0xFFFFFFFFu) {
+            g_phys_set_body_xform(physics, s.jolt_walk_body, pos_d, quat_f);
+        }
     }
 }
 
-void apply_sling_load_physics(void* world, float /*dt*/) {
-    g_heli.ext_force = g_vf_ext_force_pending;
-    g_heli.ext_torque_world = g_vf_ext_torque_pending;
-    g_vf_ext_force_pending = {0.0f, 0.0f, 0.0f};
-    g_vf_ext_torque_pending = {0.0f, 0.0f, 0.0f};
-    g_heli.sling_pull_local = {0.0f, 0.0f, 0.0f};
-    g_heli.sling_tension_n = 0.0f;
-    if (!world || !g_heli.spawned || g_heli_jolt_body == 0xFFFFFFFFu || !g_phys_get_chain_solver) return;
+void sync_all_jolt_bodies(void* world) {
+    for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+        sync_slot_jolt_bodies(world, g_pool.slots[i]);
+    }
+}
+
+void apply_sling_load_physics_all(void* world, float /*dt*/) {
+    // Seed each active slot with staged VF forces and reset sling telemetry
+    bool any_jolt = false;
+    for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+        auto& s = g_pool.slots[i];
+        s.heli.ext_force = s.vf_ext_force_pending;
+        s.heli.ext_torque_world = s.vf_ext_torque_pending;
+        s.vf_ext_force_pending = {0.0f, 0.0f, 0.0f};
+        s.vf_ext_torque_pending = {0.0f, 0.0f, 0.0f};
+        s.heli.sling_pull_local = {0.0f, 0.0f, 0.0f};
+        s.heli.sling_tension_n = 0.0f;
+        if (s.active && s.heli.spawned && s.jolt_solid_body != 0xFFFFFFFFu) any_jolt = true;
+    }
+    if (!world || !any_jolt || !g_phys_get_chain_solver) return;
 
     void* physics = world_physics(world);
     if (!physics) return;
@@ -1421,7 +1690,6 @@ void apply_sling_load_physics(void* world, float /*dt*/) {
 
     const size_t entry_stride = g_build->chain_solver_entry_stride;
     const size_t num_entries = static_cast<size_t>(entries_end - entries_begin) / entry_stride;
-    const qh::Vec3 cg_world = g_heli.basis.mul(qh::Vec3{0.0f, 1.45f, 0.0f});
 
     for (const uint8_t* ln = chains->begin; ln + 0x3A0u <= chains->end; ln += 0x3A0u) {
         int32_t solver_id = *reinterpret_cast<const int32_t*>(ln + 0xCC);
@@ -1446,34 +1714,42 @@ void apply_sling_load_physics(void* world, float /*dt*/) {
         for (int e = 0; e < 2; ++e) {
             const uint8_t* end = ln + static_cast<size_t>(e) * 0x60u;
             if (end[0x00] != 2u || end[0x08] != 3u) continue;
-            if (*reinterpret_cast<const uint32_t*>(end + 0x30) != g_heli_jolt_body) continue;
+            const uint32_t body_id = *reinterpret_cast<const uint32_t*>(end + 0x30);
+            if (body_id == 0xFFFFFFFFu) continue;
 
-            const float* lp_f = reinterpret_cast<const float*>(end + 0x20);
-            qh::Vec3 local_pt{lp_f[0], lp_f[1], lp_f[2]};
-            qh::Vec3 r_world = g_heli.basis.mul(local_pt);
-            qh::Vec3d anchor_w{g_heli.pos.x + r_world.x, g_heli.pos.y + r_world.y, g_heli.pos.z + r_world.z};
+            for (uint32_t si = 0; si < qh_pool::kMaxHelis; ++si) {
+                auto& s = g_pool.slots[si];
+                if (!s.active || !s.heli.spawned || s.jolt_solid_body != body_id) continue;
+                auto& h = s.heli;
+                const qh::Vec3 cg_world = h.basis.mul(qh::Vec3{0.0f, 1.45f, 0.0f});
+                const float* lp_f = reinterpret_cast<const float*>(end + 0x20);
+                qh::Vec3 local_pt{lp_f[0], lp_f[1], lp_f[2]};
+                qh::Vec3 r_world = h.basis.mul(local_pt);
+                qh::Vec3d anchor_w{h.pos.x + r_world.x, h.pos.y + r_world.y, h.pos.z + r_world.z};
 
-            size_t adj_idx = (e == 0) ? 1u : (node_count - 2u);
-            const double* adj_p = reinterpret_cast<const double*>(nodes->begin + adj_idx * 0x40u);
-            qh::Vec3 seg{
-                static_cast<float>(adj_p[0] - anchor_w.x),
-                static_cast<float>(adj_p[1] - anchor_w.y),
-                static_cast<float>(adj_p[2] - anchor_w.z),
-            };
-            float seg_len = qh::length(seg);
-            if (seg_len < 1e-4f) continue;
-            qh::Vec3 dir = seg * (1.0f / seg_len);
+                size_t adj_idx = (e == 0) ? 1u : (node_count - 2u);
+                const double* adj_p = reinterpret_cast<const double*>(nodes->begin + adj_idx * 0x40u);
+                qh::Vec3 seg{
+                    static_cast<float>(adj_p[0] - anchor_w.x),
+                    static_cast<float>(adj_p[1] - anchor_w.y),
+                    static_cast<float>(adj_p[2] - anchor_w.z),
+                };
+                float seg_len = qh::length(seg);
+                if (seg_len < 1e-4f) break;
+                qh::Vec3 dir = seg * (1.0f / seg_len);
 
-            qh::Vec3 pt_vel = g_heli.vel + qh::cross(g_heli.ang_vel, r_world);
-            float rel_speed = qh::dot(pt_vel, dir);
-            float tension = qh::clampf(stretch * 36000.0f - rel_speed * 850.0f, 0.0f, 18500.0f);
-            qh::Vec3 f = dir * tension;
-            g_heli.ext_force += f;
-            g_heli.ext_torque_world += qh::cross(r_world - cg_world, f);
+                qh::Vec3 pt_vel = h.vel + qh::cross(h.ang_vel, r_world);
+                float rel_speed = qh::dot(pt_vel, dir);
+                float tension = qh::clampf(stretch * 36000.0f - rel_speed * 850.0f, 0.0f, 18500.0f);
+                qh::Vec3 f = dir * tension;
+                h.ext_force += f;
+                h.ext_torque_world += qh::cross(r_world - cg_world, f);
 
-            if (qh::absf(local_pt.x) < 0.25f && qh::absf(local_pt.z) < 0.25f && tension > g_heli.sling_tension_n) {
-                g_heli.sling_tension_n = tension;
-                g_heli.sling_pull_local = g_heli.basis.mul_transpose(dir);
+                if (qh::absf(local_pt.x) < 0.25f && qh::absf(local_pt.z) < 0.25f && tension > h.sling_tension_n) {
+                    h.sling_tension_n = tension;
+                    h.sling_pull_local = h.basis.mul_transpose(dir);
+                }
+                break;
             }
         }
     }
@@ -1482,37 +1758,46 @@ void apply_sling_load_physics(void* world, float /*dt*/) {
 DtRawVec<DtPickCandidate>* WIN_ABI hook_chain_gather_candidates(DtRawVec<DtPickCandidate>* out_vec, void* world) {
     auto orig = reinterpret_cast<ChainGatherFn>(g_orig_chain_gather);
     DtRawVec<DtPickCandidate>* res = orig ? orig(out_vec, world) : out_vec;
-    if (!res || !g_heli.spawned || g_heli_jolt_body == 0xFFFFFFFFu) return res;
+    if (!res) return res;
 
-    for (int i = 0; i < 5; ++i) {
-        qh::Vec3d wp = g_heli.local_to_world(kHeliAttach[i].local_pos);
-        DtPickCandidate cand{};
-        cand.jolt_body_id = g_heli_jolt_body;
-        cand.world_pos[0] = wp.x;
-        cand.world_pos[1] = wp.y;
-        cand.world_pos[2] = wp.z;
-        cand.obj_idx = kHeliObjMarker;
-        cand.kind = 1u; // Kept as 1 until ActionTarget -> ValidateTarget elevates to RigidBody (kind 3)
-        cand.rec_or_prop_idx = i;
-        set_cand_sso_name(cand, kHeliAttach[i].label);
-        vec_push_back_cand(res, cand);
+    for (uint32_t si = 0; si < qh_pool::kMaxHelis; ++si) {
+        const auto& s = g_pool.slots[si];
+        if (!s.active || !s.heli.spawned || s.jolt_solid_body == 0xFFFFFFFFu) continue;
+        for (int i = 0; i < 5; ++i) {
+            qh::Vec3d wp = s.heli.local_to_world(kHeliAttach[i].local_pos);
+            DtPickCandidate cand{};
+            cand.jolt_body_id = s.jolt_solid_body;
+            cand.world_pos[0] = wp.x;
+            cand.world_pos[1] = wp.y;
+            cand.world_pos[2] = wp.z;
+            cand.obj_idx = kHeliObjMarker + static_cast<int32_t>(si);
+            cand.kind = 1u; // Elevated to RigidBody (kind 3) by ValidateTarget
+            cand.rec_or_prop_idx = i;
+            set_cand_sso_name(cand, kHeliAttach[i].label);
+            vec_push_back_cand(res, cand);
+        }
     }
     return res;
 }
 
 template <size_t Site>
 uint8_t WIN_ABI hook_chain_endpoint_offset(void* world, const DtPickCandidate* cand, uint32_t mode, double out_pos[4]) {
-    if (g_heli.spawned && cand && cand->obj_idx == kHeliObjMarker && out_pos) {
-        int idx = cand->rec_or_prop_idx;
-        if (idx < 0 || idx > 4) idx = 0;
-        static constexpr float kModeOffsets[4] = {0.045f, 0.075f, 0.110f, 0.150f};
-        float off = (mode >= 1u && mode <= 4u) ? kModeOffsets[mode - 1u] : 0.060f;
-        qh::Vec3d wp = g_heli.local_to_world(kHeliAttach[idx].local_pos + kHeliAttach[idx].local_nrm * off);
-        out_pos[0] = wp.x;
-        out_pos[1] = wp.y;
-        out_pos[2] = wp.z;
-        out_pos[3] = 0.0;
-        return 1u;
+    if (cand && out_pos && cand->obj_idx >= kHeliObjMarker
+        && cand->obj_idx < kHeliObjMarker + static_cast<int32_t>(qh_pool::kMaxHelis)) {
+        const uint32_t si = static_cast<uint32_t>(cand->obj_idx - kHeliObjMarker);
+        const auto& s = g_pool.slots[si];
+        if (s.active && s.heli.spawned) {
+            int idx = cand->rec_or_prop_idx;
+            if (idx < 0 || idx > 4) idx = 0;
+            static constexpr float kModeOffsets[4] = {0.045f, 0.075f, 0.110f, 0.150f};
+            float off = (mode >= 1u && mode <= 4u) ? kModeOffsets[mode - 1u] : 0.060f;
+            qh::Vec3d wp = s.heli.local_to_world(kHeliAttach[idx].local_pos + kHeliAttach[idx].local_nrm * off);
+            out_pos[0] = wp.x;
+            out_pos[1] = wp.y;
+            out_pos[2] = wp.z;
+            out_pos[3] = 0.0;
+            return 1u;
+        }
     }
     auto orig = reinterpret_cast<ChainEndpointOffsetFn>(g_orig_chain_endpoint_offset[Site]);
     return orig ? orig(world, cand, mode, out_pos) : 0u;
@@ -1520,31 +1805,35 @@ uint8_t WIN_ABI hook_chain_endpoint_offset(void* world, const DtPickCandidate* c
 
 template <size_t Site>
 uint8_t WIN_ABI hook_chain_validate_target(void* world, const uint8_t* tgt, DtPickCandidate* out_cand, float out_local[4]) {
-    if (g_heli.spawned && g_heli_jolt_body != 0xFFFFFFFFu && tgt && tgt[0] == 1u) {
+    if (tgt && tgt[0] == 1u) {
         int32_t obj_idx = *reinterpret_cast<const int32_t*>(tgt + 0x04);
-        if (obj_idx == kHeliObjMarker) {
-            int32_t sub_idx = *reinterpret_cast<const int32_t*>(tgt + 0x08);
-            if (sub_idx < 0 || sub_idx > 4) sub_idx = 0;
-            qh::Vec3d wp = g_heli.local_to_world(kHeliAttach[sub_idx].local_pos);
-            if (out_cand) {
-                out_cand->jolt_body_id = g_heli_jolt_body;
-                out_cand->world_pos[0] = wp.x;
-                out_cand->world_pos[1] = wp.y;
-                out_cand->world_pos[2] = wp.z;
-                out_cand->world_pos[3] = 0.0;
-                out_cand->obj_idx = kHeliObjMarker;
-                out_cand->kind = 3u; // RigidBody so ChainLine & ChainSolver bind straight to g_heli_jolt_body
-                out_cand->rec_or_prop_idx = sub_idx;
-                set_cand_sso_name(*out_cand, kHeliAttach[sub_idx].label);
-                out_cand->extra = 0.0f;
+        if (obj_idx >= kHeliObjMarker && obj_idx < kHeliObjMarker + static_cast<int32_t>(qh_pool::kMaxHelis)) {
+            const uint32_t si = static_cast<uint32_t>(obj_idx - kHeliObjMarker);
+            const auto& s = g_pool.slots[si];
+            if (s.active && s.heli.spawned && s.jolt_solid_body != 0xFFFFFFFFu) {
+                int32_t sub_idx = *reinterpret_cast<const int32_t*>(tgt + 0x08);
+                if (sub_idx < 0 || sub_idx > 4) sub_idx = 0;
+                qh::Vec3d wp = s.heli.local_to_world(kHeliAttach[sub_idx].local_pos);
+                if (out_cand) {
+                    out_cand->jolt_body_id = s.jolt_solid_body;
+                    out_cand->world_pos[0] = wp.x;
+                    out_cand->world_pos[1] = wp.y;
+                    out_cand->world_pos[2] = wp.z;
+                    out_cand->world_pos[3] = 0.0;
+                    out_cand->obj_idx = obj_idx;
+                    out_cand->kind = 3u; // RigidBody so ChainLine & ChainSolver bind straight to slot.jolt_solid_body
+                    out_cand->rec_or_prop_idx = sub_idx;
+                    set_cand_sso_name(*out_cand, kHeliAttach[sub_idx].label);
+                    out_cand->extra = 0.0f;
+                }
+                if (out_local) {
+                    out_local[0] = kHeliAttach[sub_idx].local_pos.x;
+                    out_local[1] = kHeliAttach[sub_idx].local_pos.y;
+                    out_local[2] = kHeliAttach[sub_idx].local_pos.z;
+                    out_local[3] = 0.0f;
+                }
+                return 1u;
             }
-            if (out_local) {
-                out_local[0] = kHeliAttach[sub_idx].local_pos.x;
-                out_local[1] = kHeliAttach[sub_idx].local_pos.y;
-                out_local[2] = kHeliAttach[sub_idx].local_pos.z;
-                out_local[3] = 0.0f;
-            }
-            return 1u;
         }
     }
     auto orig = reinterpret_cast<ChainValidateTargetFn>(g_orig_chain_validate[Site]);
@@ -1633,7 +1922,7 @@ void WIN_ABI hook_controls_reset_confirm(void* bindings_mgr) {
     auto orig = reinterpret_cast<ControlsResetConfirmFn>(g_orig_controls_reset_confirm);
     if (orig) orig(bindings_mgr);
     g_bindings.reset_all(qh::ControlLayout::DualHand);
-    g_heli.layout = g_bindings.layout;
+    g_pool.set_all_layouts(g_bindings.layout);
     g_ctrl_ui.capture.active = false;
     save_config();
 }
@@ -1646,7 +1935,9 @@ void WIN_ABI hook_controls_scroll_end(void* text_str) {
     }
     int32_t showing = showing_ptr ? *showing_ptr : -1;
     if (g_ctrl_ui.heli_filter_only || showing == -1) {
-        if (qh_ui::draw_helicopter_controls_sections(g_ui, g_ctrl_ui, g_bindings, g_heli.layout)) {
+        qh::ControlLayout cur_lay = g_bindings.layout;
+        if (qh_ui::draw_helicopter_controls_sections(g_ui, g_ctrl_ui, g_bindings, cur_lay)) {
+            g_pool.set_all_layouts(g_bindings.layout);
             save_config();
         }
     }
@@ -1657,7 +1948,7 @@ void WIN_ABI hook_controls_scroll_end(void* text_str) {
 int32_t WIN_ABI hook_controls_auto_showing(void* world) {
     auto orig = reinterpret_cast<ControlsAutoShowingFn>(g_orig_controls_auto_showing);
     int32_t res = orig ? orig(world) : 0;
-    if (g_heli.occupied) {
+    if (local_in_heli()) {
         g_ctrl_ui.heli_filter_only = true;
         for (int s = 0; s < qh::SecCount; ++s) g_ctrl_ui.sec_open[s] = true;
         return -1;
@@ -1732,6 +2023,8 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0) || g_last_paused;
         if (menu_open) return true;
 
+        const bool in_heli = local_in_heli();
+
         if (type == 768u /*KEY_DOWN*/ || type == 769u /*KEY_UP*/) {
             const uint32_t sc = *reinterpret_cast<const uint32_t*>(bytes + 24);
             const bool repeat = bytes[37] != 0;
@@ -1743,7 +2036,7 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
 
             if (!repeat) {
                 if (g_bindings.action_matches_key(qh::ActBoardExit, sc)
-                    && (g_heli.occupied || can_board_heli_now())) {
+                    && (in_heli || can_board_heli_now())) {
                     g_edges.act[qh::ActBoardExit] = true;
                     continue;
                 }
@@ -1752,11 +2045,11 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
                     continue;
                 }
                 if (g_bindings.action_matches_key(qh::ActDoors, sc)
-                    && (g_heli.occupied || can_board_heli_now())) {
+                    && (in_heli || can_board_heli_now())) {
                     g_edges.act[qh::ActDoors] = true;
                     continue;
                 }
-                if (g_heli.occupied) {
+                if (in_heli) {
                     for (int a = 0; a < qh::ActionCount; ++a) {
                         if (!qh::kActionDefs[a].edge_action) continue;
                         if (a == qh::ActBoardExit || a == qh::ActDoors || a == qh::ActSummon) continue;
@@ -1766,7 +2059,7 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
                     }
                 }
             }
-            if (g_heli.occupied && sc != 41u /*ESCAPE*/ && is_flight_scancode(sc)) {
+            if (in_heli && sc != 41u /*ESCAPE*/ && is_flight_scancode(sc)) {
                 continue;
             }
             return true;
@@ -1782,11 +2075,11 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             if (btn == 1u) g_mouse_lmb = dn;
             if (btn == 3u) g_mouse_rmb = dn;
 
-            // Never swallow MOUSE_UP, and yield mouse clicks whenever ImGui (e.g. F6 Mod Control) wants mouse.
+            // Never swallow MOUSE_UP, and yield mouse clicks whenever ImGui wants mouse.
             if (!dn || io_want_capture_mouse()) return true;
 
             if (g_bindings.action_matches_mouse(qh::ActBoardExit, btn)
-                && (g_heli.occupied || can_board_heli_now())) {
+                && (in_heli || can_board_heli_now())) {
                 g_edges.act[qh::ActBoardExit] = true;
                 continue;
             }
@@ -1795,11 +2088,11 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
                 continue;
             }
             if (g_bindings.action_matches_mouse(qh::ActDoors, btn)
-                && (g_heli.occupied || can_board_heli_now())) {
+                && (in_heli || can_board_heli_now())) {
                 g_edges.act[qh::ActDoors] = true;
                 continue;
             }
-            if (g_heli.occupied) {
+            if (in_heli) {
                 for (int a = 0; a < qh::ActionCount; ++a) {
                     if (!qh::kActionDefs[a].edge_action) continue;
                     if (a == qh::ActBoardExit || a == qh::ActDoors || a == qh::ActSummon) continue;
@@ -1812,10 +2105,8 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             return true;
         }
 
-        if (g_heli.occupied) {
+        if (in_heli) {
             if (type == 1024u /*MOUSE_MOTION*/) {
-                // Always let MOUSE_MOTION reach ImGui so overlays like F6 Mod Control receive cursor tracking;
-                // only accumulate flight/orbit delta when ImGui is not capturing mouse.
                 if (!io_want_capture_mouse()) {
                     uint32_t st = *reinterpret_cast<const uint32_t*>(bytes + 24);
                     g_live_mouse_mask = st & 0xFFu;
@@ -1844,22 +2135,42 @@ const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
     const bool* raw = orig(&count);
     if (numkeys) *numkeys = count;
     bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0) || g_last_paused || io_want_capture_keyboard();
-    if (!raw || !g_heli.occupied || !g_in_gameplay || menu_open) return raw;
+    if (!raw || !local_in_heli() || !g_in_gameplay || menu_open) return raw;
 
     int copy_n = (count > 512) ? 512 : count;
     g_bindings.apply_kbd_mask(raw, g_masked_kbd, copy_n);
     return g_masked_kbd;
 }
 
+void* WIN_ABI hook_serialize_save(const uint8_t* save_data, void* out_vec) {
+    // Runs on Dirt Town's async std::thread save worker: ONLY publish the derived site hash atomically;
+    // main thread drains & writes the isolated standalone sidecar in hook_update_camera.
+    if (!g_vf_api) {
+        const uint32_t h = extract_save_site_hash(save_data);
+        if (h != 0u) {
+            __atomic_store_n(&g_pending_standalone_save_hash, h, __ATOMIC_RELEASE);
+        }
+    }
+    auto orig = reinterpret_cast<SerializeSaveFn>(g_orig_serialize_save);
+    return orig ? orig(save_data, out_vec) : nullptr;
+}
+
 void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera,
                                 void* cam_rig, float dt, void* override_machine, uint8_t paused) {
-    auto orig = reinterpret_cast<UpdateCameraFn>(g_orig_update_camera);
-    if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
-
+    // CRITICAL ORDERING: detect world change and reset session BEFORE calling g_orig_update_camera(),
+    // which may invoke vehicle-framework's sidecar reload -> on_vf_spawn / on_vf_paint!
     if (world && world != g_last_world) {
+        if (g_last_world && !g_vf_api && g_active_site_hash != 0u) {
+            save_standalone_sidecar_to_disk(g_active_site_hash);
+        }
         reset_world_session();
         g_last_world = world;
+        g_active_site_hash = compute_world_site_hash(world);
+        g_standalone_sidecar_loaded = false;
     }
+
+    auto orig = reinterpret_cast<UpdateCameraFn>(g_orig_update_camera);
+    if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
 
     g_in_gameplay = true;
     g_last_paused = (paused != 0);
@@ -1868,32 +2179,55 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     if (!world || !camera) return;
 
+    // Drain any async SerializeSave notification strictly on the main thread (standalone mode only)
+    const uint32_t pending_save = __atomic_exchange_n(&g_pending_standalone_save_hash, 0u, __ATOMIC_ACQ_REL);
+    if (pending_save != 0u && !g_vf_api && read_local_player_slot(world) == 0) {
+        g_active_site_hash = pending_save;
+        save_standalone_sidecar_to_disk(g_active_site_hash);
+    }
+
+    // Standalone sidecar reload once per world when vehicle-framework is absent
+    if (!g_vf_api && !g_standalone_sidecar_loaded) {
+        g_standalone_sidecar_loaded = true;
+        if (g_active_site_hash != 0u && read_local_player_slot(world) == 0) {
+            load_standalone_sidecar_from_disk(g_active_site_hash, world);
+        }
+    }
+
     void* avatar = find_local_avatar(world);
     void* physics = world_physics(world);
+    const int32_t lslot = read_local_player_slot(world);
 
     double player_x = camera->pos_x;
     double player_y = camera->pos_y;
     double player_z = camera->pos_z;
-    uint32_t jolt_body_id = 0xFFFFFFFFu;
+    uint32_t jolt_body_id = resolve_local_avatar_jolt_id(world);
     bool now_on_foot = false;
 
     if (avatar) {
         const auto* av = static_cast<const uint8_t*>(avatar);
         jolt_body_id = *reinterpret_cast<const uint32_t*>(av + g_build->off_avatar_jolt_body);
+        if (jolt_body_id != 0xFFFFFFFFu) g_cached_local_avatar_jolt_id = jolt_body_id;
         const auto* av_pos = reinterpret_cast<const double*>(av + g_build->off_avatar_pos);
         const int32_t riding = *reinterpret_cast<const int32_t*>(av + g_build->off_avatar_riding);
         const bool world_on_foot = is_world_player_on_foot(world, avatar);
         now_on_foot = world_on_foot && (riding < 0);
-        // Never remain simultaneously seated in a stock machine/bike and the QH-400.
-        if (!now_on_foot && g_heli.occupied) {
-            g_heli.occupied = false;
-            g_heli.hover_lock_toggle = false;
-            g_heli.cam_initialized = false;
-            if (g_vf_api && g_heli_vf_uid != 0u && DT_VF_HAS_FIELD(g_vf_api, exit_seat) && g_vf_api->exit_seat) {
-                int32_t lslot = *reinterpret_cast<const int32_t*>(
-                    static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
-                if (lslot < 0 || lslot >= 16) lslot = 0;
-                g_vf_api->exit_seat(g_heli_vf_uid, lslot);
+        // Never remain simultaneously seated in a stock machine/bike and a QH-400.
+        qh_pool::HeliSlot* occ = g_pool.occupied();
+        if (!now_on_foot && occ) {
+            const uint32_t uid = occ->vf_uid;
+            occ->heli.occupied = false;
+            occ->heli.controls_locked_passenger = false;
+            occ->heli.hover_lock_toggle = false;
+            occ->heli.cam_initialized = false;
+            if (occ->heli.local_seat >= 0 && occ->heli.local_seat < 2) {
+                if (occ->seat_occupants[occ->heli.local_seat] == lslot) {
+                    occ->seat_occupants[occ->heli.local_seat] = -1;
+                }
+            }
+            g_pool.occupied_slot = -1;
+            if (g_vf_api && uid != 0u && DT_VF_HAS_FIELD(g_vf_api, exit_seat) && g_vf_api->exit_seat) {
+                g_vf_api->exit_seat(uid, lslot);
             }
             if (physics && jolt_body_id != 0xFFFFFFFFu && g_jolt_set_active) {
                 g_jolt_set_active(physics, jolt_body_id, 1u);
@@ -1906,7 +2240,6 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         }
     }
     if (!g_prev_player_on_foot && now_on_foot) {
-        // Short grace window after dismounting a bike/vehicle so F doesn't immediately yank into the heli.
         g_on_foot_cooldown = kDismountGraceSec;
     } else if (g_on_foot_cooldown > 0.0f) {
         const float step_dt = (dt > 0.0f && dt < 0.25f) ? dt : (1.0f / 60.0f);
@@ -1915,32 +2248,48 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     g_prev_player_on_foot = now_on_foot;
     g_player_on_foot = now_on_foot;
 
-    // Auto-spawn parked Quartz QH-400 cleanly in front-right of player on first live frame!
-    if (!g_heli.spawned && !g_heli_user_despawned) {
+    // Auto-spawn parked Quartz QH-400 ONLY in standalone mode (when vehicle-framework is absent).
+    // When vehicle-framework is active, dealership / sidecar / MP host owns spawning cleanly!
+    if (g_pool.should_auto_spawn_standalone(g_vf_api != nullptr)) {
         float sy = qh::sinf_fast(camera->yaw);
         float cy = qh::cosf_fast(camera->yaw);
         double sx = player_x + static_cast<double>(sy * 9.5f + cy * 2.0f);
         double sz = player_z + static_cast<double>(-cy * 9.5f + sy * 2.0f);
-        g_heli.place_on_pad(sx, sz, -camera->yaw + 1.10f, &query_ground_cb, world);
-        if (g_vf_api && g_vf_api->spawn_vehicle && g_heli_vf_uid == 0u && !g_in_vf_spawn_cb) {
-            const int32_t lslot = *reinterpret_cast<const int32_t*>(
-                static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
-            if (lslot == 0) {
-                const double sp[3] = {g_heli.pos.x, g_heli.pos.y, g_heli.pos.z};
-                g_in_vf_spawn_cb = true;
-                g_heli_vf_uid = g_vf_api->spawn_vehicle(0, "qh400_helicopter", sp, g_heli.heading_rad);
-                g_in_vf_spawn_cb = false;
-            }
-        }
-        host_log(DT_LOG_INFO, "Spawned Quartz QH-400 Utility Helicopter in live world");
+        auto& s0 = g_pool.slots[0];
+        s0.reset(g_bindings.layout);
+        s0.active = true;
+        s0.heli.place_on_pad(sx, sz, -camera->yaw + 1.10f, &query_ground_cb, world);
+        host_log(DT_LOG_INFO, "Spawned standalone Quartz QH-400 Utility Helicopter in live world");
     }
 
-    {
-        double dx = player_x - g_heli.pos.x;
-        double dy = player_y - g_heli.pos.y;
-        double dz = player_z - g_heli.pos.z;
-        g_dist_to_player = qh::sqrtf_fast(static_cast<float>(dx * dx + dy * dy + dz * dz));
+    g_pool.update_nearest(player_x, player_y, player_z);
+    if (g_pool.nearest_slot >= 0) {
+        const auto& ns = g_pool.slots[g_pool.nearest_slot];
+        const bool pilot_taken = (ns.seat_occupants[0] >= 0 && ns.seat_occupants[0] != lslot);
+        g_board_seat_hint = ns.heli.pick_board_seat({player_x, player_y, player_z}, pilot_taken);
+    } else {
+        g_board_seat_hint = 0;
     }
+
+    auto make_listener = [&](float step_dt) -> qh_audio::Listener3D {
+        qh_audio::Listener3D lst{};
+        lst.pos = {camera->pos_x, camera->pos_y, camera->pos_z};
+        lst.cam_yaw = camera->yaw;
+        qh_pool::HeliSlot* occ = g_pool.occupied();
+        if (occ) {
+            lst.vel = occ->heli.vel;
+        } else if (g_have_prev_listener_pos && step_dt > 0.001f) {
+            const float inv_dt = 1.0f / step_dt;
+            lst.vel = {
+                qh::clampf(static_cast<float>(lst.pos.x - g_prev_listener_pos.x) * inv_dt, -80.0f, 80.0f),
+                qh::clampf(static_cast<float>(lst.pos.y - g_prev_listener_pos.y) * inv_dt, -80.0f, 80.0f),
+                qh::clampf(static_cast<float>(lst.pos.z - g_prev_listener_pos.z) * inv_dt, -80.0f, 80.0f),
+            };
+        }
+        g_prev_listener_pos = lst.pos;
+        g_have_prev_listener_pos = true;
+        return lst;
+    };
 
     bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0) || (paused != 0);
     if (menu_open) {
@@ -1948,12 +2297,12 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_acc_mouse_dy = 0.0f;
         g_acc_mouse_wheel = 0.0f;
         g_edges = {};
-        if (g_heli.occupied) {
+        if (auto* occ = g_pool.occupied()) {
             double cpos[3]{};
-            g_heli.compute_camera(0.0f, &query_ground_cb, world, cpos, camera->yaw, camera->pitch, camera->roll, camera->fov_y_deg);
+            occ->heli.compute_camera(0.0f, &query_ground_cb, world, cpos, camera->yaw, camera->pitch, camera->roll, camera->fov_y_deg);
             camera->pos_x = cpos[0]; camera->pos_y = cpos[1]; camera->pos_z = cpos[2];
         }
-        pump_audio(g_dist_to_player, true);
+        pump_pool_audio(make_listener(0.0f), true);
         return;
     }
 
@@ -1967,7 +2316,10 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     const bool* kbd = orig_kbd ? orig_kbd(&kcount) : nullptr;
     poll_gamepad_triggers();
 
-    if (g_heli.occupied) {
+    const bool refuel_held = g_bindings.eval_action_held(
+        qh::ActRefuel, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
+
+    if (local_in_heli()) {
         auto axis_pair = [&](qh::ActionId pos, qh::ActionId neg) -> float {
             float vp = g_bindings.eval_action_analog(pos, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
             float vn = g_bindings.eval_action_analog(neg, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
@@ -1980,6 +2332,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         in.pad_orbit_x    = axis_pair(qh::ActOrbitRight, qh::ActOrbitLeft);
         in.pad_orbit_y    = axis_pair(qh::ActOrbitUp, qh::ActOrbitDown);
         in.act_hover_hold = g_bindings.eval_action_held(qh::ActHoverHold, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
+        in.act_refuel     = refuel_held;
         in.mouse_dx = g_acc_mouse_dx;
         in.mouse_dy = g_acc_mouse_dy;
         in.mouse_wheel = g_acc_mouse_wheel;
@@ -2006,72 +2359,114 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     in.trig_recover      = g_edges.act[qh::ActRecover];
     g_edges = {};
 
-    // Allow opening/closing crew doors even while standing right next to the helicopter on foot!
-    if (!g_heli.occupied && in.trig_doors) {
-        g_heli.doors_open = !g_heli.doors_open;
-        g_heli.door_handle_frac = 1.0f;
+    // Allow opening/closing crew doors while standing next to the nearest helicopter on foot
+    if (!local_in_heli() && in.trig_doors && g_pool.nearest_slot >= 0 && g_pool.nearest_dist < kHeliBoardRadiusM) {
+        auto& ns = g_pool.slots[g_pool.nearest_slot];
+        ns.heli.doors_open = !ns.heli.doors_open;
+        ns.heli.door_handle_frac = 1.0f;
         in.trig_doors = false;
     }
 
-    // Summon [F7]: park cleanly 6.8m ahead & slightly left (clear of nearby vehicles, instant board!)
-    if (do_summon && !g_heli.occupied) {
-        g_heli_user_despawned = false;
-        g_heli_is_remote_proxy = false;
+    // Summon [F7]: relocate existing owned/unoccupied helicopter, or spawn cleanly if none exist
+    if (do_summon && !local_in_heli()) {
+        g_pool.standalone_user_despawned = false;
         float sy = qh::sinf_fast(camera->yaw);
         float cy = qh::cosf_fast(camera->yaw);
         double sx = player_x + static_cast<double>(sy * 6.8f - cy * 1.6f);
         double sz = player_z + static_cast<double>(-cy * 6.8f - sy * 1.6f);
-        g_heli.place_on_pad(sx, sz, -camera->yaw + 1.15f, &query_ground_cb, world);
-        if (g_vf_api && g_vf_api->spawn_vehicle && g_heli_vf_uid == 0u && !g_in_vf_spawn_cb) {
-            int32_t lslot = *reinterpret_cast<const int32_t*>(
-                static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
-            if (lslot < 0 || lslot >= 16) lslot = 0;
-            const double sp[3] = {g_heli.pos.x, g_heli.pos.y, g_heli.pos.z};
-            g_in_vf_spawn_cb = true;
-            g_heli_vf_uid = g_vf_api->spawn_vehicle(lslot, "qh400_helicopter", sp, g_heli.heading_rad);
-            g_in_vf_spawn_cb = false;
+        const float spawn_yaw = -camera->yaw + 1.15f;
+
+        const int32_t existing = g_pool.find_local_summon_slot();
+        if (existing >= 0) {
+            auto& s = g_pool.slots[existing];
+            s.is_remote_proxy = false;
+            s.awaiting_first_vf_sync = false;
+            s.heli.place_on_pad(sx, sz, spawn_yaw, &query_ground_cb, world);
+        } else if (g_vf_api && g_vf_api->spawn_vehicle) {
+            const qh::GroundSample gs = query_ground_cb(sx, sz, 1e9f, world);
+            float gy = gs.ground_y;
+            if (gs.water_y > gy && gs.water_y > -1e20f) gy = gs.water_y + 0.25f;
+            const double sp[3] = {sx, static_cast<double>(gy) + 0.02, sz};
+            g_vf_api->spawn_vehicle(lslot, "qh400_helicopter", sp, spawn_yaw);
+        } else {
+            auto& s0 = g_pool.slots[0];
+            s0.reset(g_bindings.layout);
+            s0.active = true;
+            s0.heli.place_on_pad(sx, sz, spawn_yaw, &query_ground_cb, world);
         }
+        g_pool.update_nearest(player_x, player_y, player_z);
     }
 
-    // Board / Exit
+    // Board / Exit (supports both Pilot seat 0 and Co-Pilot seat 1!)
     if (do_board_exit) {
-        int32_t lslot = *reinterpret_cast<const int32_t*>(
-            static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
-        if (lslot < 0 || lslot >= 16) lslot = 0;
-        if (!g_heli.occupied) {
+        qh_pool::HeliSlot* occ = g_pool.occupied();
+        if (!occ) {
             if (can_board_heli_now()) {
-                g_heli.occupied = true;
-                g_heli_is_remote_proxy = false;
-                g_heli.doors_open = false;
-                g_heli.door_handle_frac = 1.0f;
-                g_heli.cam_initialized = false;
-                g_heli.chase_yaw_offset = 0.0f;
-                if (g_vf_api && g_heli_vf_uid != 0u && DT_VF_HAS_FIELD(g_vf_api, enter_seat) && g_vf_api->enter_seat) {
-                    g_vf_api->enter_seat(g_heli_vf_uid, lslot, 0);
-                }
-                if (avatar && physics) {
-                    if (jolt_body_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                        g_jolt_set_active(physics, jolt_body_id, 0u);
+                const int32_t idx = g_pool.nearest_slot;
+                auto& s = g_pool.slots[idx];
+                const bool pilot_taken = (s.seat_occupants[0] >= 0 && s.seat_occupants[0] != lslot);
+                const int32_t pref_seat = s.heli.pick_board_seat({player_x, player_y, player_z}, pilot_taken);
+                int32_t assigned = -1;
+
+                if (g_vf_api && s.vf_uid != 0u && DT_VF_HAS_FIELD(g_vf_api, enter_seat) && g_vf_api->enter_seat) {
+                    assigned = g_vf_api->enter_seat(s.vf_uid, lslot, pref_seat);
+                } else {
+                    if (s.seat_occupants[pref_seat] < 0) assigned = pref_seat;
+                    else if (s.seat_occupants[0] < 0) assigned = 0;
+                    else if (s.seat_occupants[1] < 0) assigned = 1;
+                    if (assigned >= 0) {
+                        s.seat_occupants[assigned] = lslot;
+                        g_pool.occupied_slot = idx;
+                        s.heli.occupied = true;
+                        s.heli.local_seat = assigned;
+                        s.heli.controls_locked_passenger = (assigned == 1 && s.seat_occupants[0] >= 0 && s.seat_occupants[0] != lslot);
+                        if (assigned == 0) s.is_remote_proxy = false;
                     }
-                    qh::Vec3d seat_p = g_heli.local_to_world({-0.44f, 1.04f, -0.52f});
-                    sync_avatar_to_world_pos(avatar, physics, dt, seat_p.x, seat_p.y, seat_p.z, -g_heli.heading_rad);
+                }
+
+                if (assigned >= 0) {
+                    s.heli.occupied = true;
+                    s.heli.local_seat = assigned;
+                    g_pool.occupied_slot = idx;
+                    s.heli.doors_open = false;
+                    s.heli.door_handle_frac = 1.0f;
+                    s.heli.cam_initialized = false;
+                    s.heli.chase_yaw_offset = 0.0f;
+                    if (avatar && physics) {
+                        if (jolt_body_id != 0xFFFFFFFFu && g_jolt_set_active) {
+                            g_jolt_set_active(physics, jolt_body_id, 0u);
+                        }
+                        qh::Vec3d seat_p = s.heli.local_to_world(qh::HeliState::seat_local_pos(assigned));
+                        sync_avatar_to_world_pos(avatar, physics, dt, seat_p.x, seat_p.y, seat_p.z, -s.heli.heading_rad);
+                    }
                 }
             }
         } else {
-            g_heli.occupied = false;
-            g_heli.doors_open = true;
-            g_heli.door_handle_frac = 1.0f;
-            g_heli.hover_lock_toggle = false;
-            if (g_vf_api && g_heli_vf_uid != 0u && DT_VF_HAS_FIELD(g_vf_api, exit_seat) && g_vf_api->exit_seat) {
-                g_vf_api->exit_seat(g_heli_vf_uid, lslot);
+            const int32_t prev_seat = occ->heli.local_seat;
+            const uint32_t uid = occ->vf_uid;
+            qh::Vec3d exit_p = occ->heli.local_to_world(qh::HeliState::exit_local_pos(prev_seat));
+            const float exit_yaw = -occ->heli.heading_rad;
+
+            occ->heli.occupied = false;
+            occ->heli.controls_locked_passenger = false;
+            occ->heli.doors_open = true;
+            occ->heli.door_handle_frac = 1.0f;
+            occ->heli.hover_lock_toggle = false;
+            if (prev_seat >= 0 && prev_seat < 2 && occ->seat_occupants[prev_seat] == lslot) {
+                occ->seat_occupants[prev_seat] = -1;
             }
-            qh::Vec3d exit_p = g_heli.local_to_world({-2.7f, 0.2f, -0.45f});
+            g_pool.occupied_slot = -1;
+
+            if (g_vf_api && uid != 0u && DT_VF_HAS_FIELD(g_vf_api, exit_seat) && g_vf_api->exit_seat) {
+                g_vf_api->exit_seat(uid, lslot);
+            }
+
             qh::GroundSample gs = query_ground_cb(exit_p.x, exit_p.z, static_cast<float>(exit_p.y) + 8.0f, world);
             if (exit_p.y < static_cast<double>(gs.ground_y) + 0.15) {
                 exit_p.y = static_cast<double>(gs.ground_y) + 0.15;
             }
             if (avatar && physics) {
-                sync_avatar_to_world_pos(avatar, physics, dt, exit_p.x, exit_p.y, exit_p.z, -g_heli.heading_rad);
+                sync_avatar_to_world_pos(avatar, physics, dt, exit_p.x, exit_p.y, exit_p.z, exit_yaw);
                 if (jolt_body_id != 0xFFFFFFFFu && g_jolt_set_active) {
                     g_jolt_set_active(physics, jolt_body_id, 1u);
                 }
@@ -2079,46 +2474,98 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         }
     }
 
-    qh::ControlLayout prev_lay = g_heli.layout;
-    apply_sling_load_physics(world, dt);
-    if (!g_heli_is_remote_proxy) {
-        g_heli.step(dt, in, &query_ground_cb, world);
+    // Apply live tow/sling forces across all active helicopters and step each slot
+    apply_sling_load_physics_all(world, dt);
+
+    const qh::ControlLayout prev_lay = g_bindings.layout;
+    qh::ControlLayout new_lay = prev_lay;
+
+    for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+        auto& s = g_pool.slots[i];
+        if (!s.active || !s.heli.spawned) continue;
+
+        if (s.is_remote_proxy) {
+            // Remote MP proxy: still handle local co-pilot camera/view inputs if seated in seat 1!
+            if (s.heli.occupied && static_cast<int32_t>(i) == g_pool.occupied_slot) {
+                if (in.trig_help) s.heli.help_open = !s.heli.help_open;
+                if (in.trig_camera) {
+                    s.heli.cab_camera = !s.heli.cab_camera;
+                    s.heli.cab_look_yaw = 0.0f;
+                    s.heli.cab_look_pitch = -0.10f;
+                }
+                if (in.trig_snap_behind) {
+                    s.heli.chase_yaw_offset = 0.0f;
+                    s.heli.chase_pitch_rad = 0.28f;
+                    s.heli.cab_look_yaw = 0.0f;
+                    s.heli.cab_look_pitch = -0.10f;
+                }
+                float mdy_cam = in.invert_mouse_y ? -in.mouse_dy : in.mouse_dy;
+                if (s.heli.cab_camera) {
+                    s.heli.cab_look_yaw = qh::clampf(s.heli.cab_look_yaw - in.mouse_dx * 0.0024f, -1.35f, 1.35f);
+                    s.heli.cab_look_pitch = qh::clampf(s.heli.cab_look_pitch - mdy_cam * 0.0024f, -0.85f, 0.75f);
+                } else {
+                    s.heli.chase_yaw_offset = qh::wrap_pi(s.heli.chase_yaw_offset + in.mouse_dx * 0.0026f);
+                    s.heli.chase_pitch_rad = qh::clampf(s.heli.chase_pitch_rad + mdy_cam * 0.0024f, -0.18f, 1.28f);
+                    if (qh::absf(in.mouse_wheel) > 0.01f) {
+                        s.heli.chase_distance = qh::clampf(s.heli.chase_distance * (1.0f - in.mouse_wheel * 0.10f), 6.5f, 34.0f);
+                    }
+                }
+            }
+            s.heli.step_remote_proxy(dt, s.remote_occupied, &query_ground_cb, world);
+        } else {
+            ObstacleProbeCtx probe_ctx{physics, i, s.jolt_solid_body};
+            if (s.heli.occupied && static_cast<int32_t>(i) == g_pool.occupied_slot) {
+                s.heli.step(dt, in, &query_ground_cb, world, &query_world_obstacle_cb, &probe_ctx);
+                if (s.heli.layout != prev_lay) new_lay = s.heli.layout;
+            } else {
+                qh::ControlSnapshot idle_in{};
+                // Allow on-foot refueling while holding ActRefuel next to a grounded cold/idle helicopter!
+                if (!local_in_heli() && refuel_held && g_player_on_foot
+                    && static_cast<int32_t>(i) == g_pool.nearest_slot && g_pool.nearest_dist < kHeliBoardRadiusM) {
+                    idle_in.act_refuel = true;
+                }
+                s.heli.step(dt, idle_in, &query_ground_cb, world, &query_world_obstacle_cb, &probe_ctx);
+            }
+        }
     }
-    sync_heli_jolt_body(world);
-    if (g_heli.layout != prev_lay) {
-        g_bindings.apply_flight_preset(g_heli.layout);
+
+    sync_all_jolt_bodies(world);
+
+    if (new_lay != prev_lay) {
+        g_bindings.apply_flight_preset(new_lay);
+        g_pool.set_all_layouts(new_lay);
         save_config();
     }
 
-    if (g_heli.occupied) {
+    if (auto* occ = g_pool.occupied()) {
         if (avatar && physics) {
-            qh::Vec3d seat_p = g_heli.local_to_world({-0.44f, 1.04f, -0.52f});
-            sync_avatar_to_world_pos(avatar, physics, dt, seat_p.x, seat_p.y, seat_p.z, -g_heli.heading_rad);
+            qh::Vec3d seat_p = occ->heli.local_to_world(qh::HeliState::seat_local_pos(occ->heli.local_seat));
+            sync_avatar_to_world_pos(avatar, physics, dt, seat_p.x, seat_p.y, seat_p.z, -occ->heli.heading_rad);
         }
         double cpos[3]{};
-        g_heli.compute_camera(dt, &query_ground_cb, world, cpos, camera->yaw, camera->pitch, camera->roll, camera->fov_y_deg);
+        occ->heli.compute_camera(dt, &query_ground_cb, world, cpos, camera->yaw, camera->pitch, camera->roll, camera->fov_y_deg);
         camera->pos_x = cpos[0];
         camera->pos_y = cpos[1];
         camera->pos_z = cpos[2];
     }
 
-    double cdx = camera->pos_x - g_heli.pos.x;
-    double cdy = camera->pos_y - g_heli.pos.y;
-    double cdz = camera->pos_z - g_heli.pos.z;
-    float cam_dist = qh::sqrtf_fast(static_cast<float>(cdx * cdx + cdy * cdy + cdz * cdz));
-    pump_audio(cam_dist, false);
+    const float audio_dt = (dt > 0.001f && dt < 0.25f) ? dt : (1.0f / 60.0f);
+    pump_pool_audio(make_listener(audio_dt), false);
 }
 
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
-    if (g_in_gameplay && g_heli.spawned) {
-        bool hover_outline = can_board_heli_now();
-        qh_gpu::PaintSlot paint_slots[5]{};
-        for (uint32_t i = 0; i < 5u; ++i) {
-            if (g_vf_paint_active[i]) {
-                paint_slots[i] = {g_vf_paint[i].r, g_vf_paint[i].g, g_vf_paint[i].b, 1.0f};
-            }
+    if (g_in_gameplay) {
+        const bool boardable = can_board_heli_now();
+        for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+            const auto& s = g_pool.slots[i];
+            if (!s.active || !s.heli.spawned) continue;
+            const bool hover_outline = boardable && (static_cast<int32_t>(i) == g_pool.nearest_slot);
+            qh_gpu::PaintSlot paint_slots[5]{};
+            s.fill_render_paint(paint_slots);
+            g_renderer.draw_frame(
+                renderer, cmd, view, s.heli, hover_outline, paint_slots,
+                g_temporal_mv_api, s.temporal_owner_id(i));
         }
-        g_renderer.draw_frame(renderer, cmd, view, g_heli, hover_outline, paint_slots);
         if (!g_logged_first_render && g_renderer.frames_drawn > 0) {
             g_logged_first_render = true;
             host_log(DT_LOG_INFO, "First live QH-400 D3D12 frame rendered into HDR scene + normal_depth + depth");
@@ -2140,17 +2587,23 @@ void WIN_ABI hook_imgui_render_site() {
         process_gamepad_capture();
     }
     // Non-gameplay render sites (Main Menu = Site 3, loading/transitions = Sites 0/2):
-    // clean up gameplay session state so the helicopter never lingers on the Main Menu backdrop.
+    // persist standalone sidecar and clean up gameplay session state so no helicopter lingers on Main Menu.
     if constexpr (Site != 1u) {
         if (g_in_gameplay) {
+            if (!g_vf_api && g_active_site_hash != 0u) {
+                save_standalone_sidecar_to_disk(g_active_site_hash);
+            }
             reset_world_session();
-            clear_vf_paint_overrides();
         }
     } else {
         bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0) || g_last_paused;
-        if (g_in_gameplay && !menu_open && g_heli.spawned) {
-            const float hud_dist = (g_heli.occupied || can_board_heli_now()) ? g_dist_to_player : 999.0f;
-            qh_hud::draw_hud(g_ui, g_heli, g_bindings, hud_dist);
+        if (g_in_gameplay && !menu_open) {
+            if (const auto* occ = g_pool.occupied()) {
+                qh_hud::draw_hud(g_ui, occ->heli, g_bindings, 0.0f, occ->heli.local_seat);
+            } else if (g_pool.nearest_slot >= 0 && can_board_heli_now()) {
+                const auto& ns = g_pool.slots[g_pool.nearest_slot];
+                qh_hud::draw_hud(g_ui, ns.heli, g_bindings, g_pool.nearest_dist, g_board_seat_hint);
+            }
         }
     }
     auto orig = reinterpret_cast<ImGuiRenderFn>(g_orig_imgui_render[Site]);
@@ -2212,23 +2665,51 @@ void on_mod_settings_ui(float row_height, void*) {
         g_ui.set_cursor({origin.x, next_y});
         const float width = g_ui.available().x;
         const float combo_width = width * 0.56f;
-        const char* preview = qh::layout_name(g_heli.layout);
+        const char* preview = qh::layout_name(g_bindings.layout);
         g_ui.draw_label(2, {origin.x, next_y + line_h * 0.15f}, "QH-400 Controls", 0.0f, 0);
         g_ui.set_cursor({origin.x + width - combo_width, next_y + line_h * 0.09f});
         g_ui.set_item_width(combo_width);
         if (g_ui.begin_combo("##QH400Controls", preview, kComboHeightRegular)) {
             for (int i = 0; i < 3; ++i) {
                 auto lay = static_cast<qh::ControlLayout>(i);
-                bool selected = (g_heli.layout == lay);
+                bool selected = (g_bindings.layout == lay);
                 if (g_ui.selectable(qh::layout_name(lay), selected, 0, {}) && !selected) {
-                    g_heli.layout = lay;
                     g_bindings.apply_flight_preset(lay);
+                    g_pool.set_all_layouts(lay);
                     dirty = true;
                 }
                 if (selected && g_ui.default_focus) g_ui.default_focus();
             }
             g_ui.end_combo();
         }
+        next_y += line_h;
+    }
+
+    // Live Ground Refuel button for the active/nearest QH-400
+    qh_pool::HeliSlot* target_slot = g_pool.occupied();
+    if (!target_slot && g_pool.nearest_slot >= 0 && g_pool.slots[g_pool.nearest_slot].active) {
+        target_slot = &g_pool.slots[g_pool.nearest_slot];
+    }
+    if (g_in_gameplay && target_slot && target_slot->heli.spawned && g_ui.set_cursor) {
+        g_ui.set_cursor({origin.x, next_y});
+        const uint32_t fpct = static_cast<uint32_t>(qh::clampf(target_slot->heli.fuel_pct, 0.0f, 100.0f) + 0.5f);
+        qh::detail::StrCursor rsc{g_refuel_ui_label, static_cast<int>(sizeof(g_refuel_ui_label))};
+        rsc.puts("Refuel QH-400 (");
+        rsc.put_u32(fpct);
+        rsc.puts("%)###qh_refuel");
+        const bool can_ref = target_slot->heli.can_refuel_now();
+        if (g_ui.paper_button(g_refuel_ui_label, 0u, can_ref ? 1u : 0u, 0.85f, nullptr)) {
+            if (can_ref) {
+                target_slot->heli.fuel_pct = 100.0f;
+                target_slot->heli.fuel_exhausted = false;
+                target_slot->heli.refuel_latch = false;
+                target_slot->heli.refueling = false;
+            }
+        }
+        g_ui.same_line(0.0f, unit * 0.55f);
+        const qh_hud::Vec2 rpos = g_ui.cursor();
+        const char* hint = can_ref ? "Ready on ground (idle/off)" : (fpct >= 100u ? "Tank full" : "Land & cut turbine to refuel");
+        g_ui.draw_label(0, {rpos.x, rpos.y + unit * 0.25f}, hint, 0.0f, 0);
         next_y += line_h;
     }
 
@@ -2267,6 +2748,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_host_api = *api;
+    g_pool.reset_all(qh::ControlLayout::DualHand);
     g_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
 
     // Preserve scene depth buffer (STORE=0) even when dlss.dll is not installed.
@@ -2289,12 +2771,18 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_settings_dir = reinterpret_cast<SettingsDirFn>(api->resolve_rva(g_build->settings_dir));
     g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(g_build->get_settings));
     g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
+    g_world_compute_site_sig = (g_build->world_compute_site_sig != 0u)
+        ? reinterpret_cast<WorldComputeSiteSigFn>(api->resolve_rva(g_build->world_compute_site_sig))
+        : nullptr;
 
     g_phys_add_body           = reinterpret_cast<PhysAddBodyFn>(api->resolve_rva(g_build->phys_add_body));
     g_phys_destroy_body       = reinterpret_cast<PhysDestroyBodyFn>(api->resolve_rva(g_build->phys_destroy_body));
     g_phys_set_body_xform     = reinterpret_cast<PhysSetBodyXformFn>(api->resolve_rva(g_build->phys_set_body_xform));
     g_phys_get_chain_solver   = reinterpret_cast<PhysGetChainSolverFn>(api->resolve_rva(g_build->phys_get_chain_solver));
     g_phys_add_compound_child = reinterpret_cast<PhysAddCompoundChildFn>(api->resolve_rva(g_build->phys_add_compound_child));
+    g_phys_raycast_world      = (g_build->phys_raycast_world != 0u)
+        ? reinterpret_cast<PhysRaycastWorldFn>(api->resolve_rva(g_build->phys_raycast_world))
+        : nullptr;
     g_jph_shape_create        = reinterpret_cast<JphShapeSettingsCreateFn>(api->resolve_rva(g_build->jph_shape_settings_create));
     g_jph_shape_sub_dtor      = reinterpret_cast<JphSubDtorFn>(api->resolve_rva(g_build->jph_shape_settings_sub_dtor));
     g_jph_bcs_dtor            = reinterpret_cast<JphSubDtorFn>(api->resolve_rva(g_build->jph_bcs_dtor));
@@ -2399,6 +2887,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                                 reinterpret_cast<void*>(kImGuiRenderHooks[i]), &g_orig_imgui_render[i]),
                  "imgui_render");
     }
+    CHECK_OK(api->hook_call(g_build->serialize_save_site, g_build->serialize_save_target, reinterpret_cast<void*>(&hook_serialize_save), &g_orig_serialize_save), "serialize_save");
     CHECK_OK(api->hook_call(g_build->avatar_draw_prep_site, g_build->avatar_draw_prep_target, reinterpret_cast<void*>(&hook_avatar_draw_prep), &g_orig_avatar_draw_prep), "avatar_draw_prep");
     CHECK_OK(api->hook_call(g_build->avatar_tool_draw_prep_site, g_build->avatar_tool_draw_prep_target, reinterpret_cast<void*>(&hook_avatar_tool_draw_prep), &g_orig_avatar_tool_draw_prep), "avatar_tool_draw_prep");
     if (g_build->avatar_pose_prep_site != 0u && g_build->avatar_pose_prep_target != 0u) {
@@ -2454,109 +2943,53 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         api->register_mod_settings_section("QH-400 HELICOPTER", &on_mod_settings_ui, nullptr);
     }
 
-    // Optional Vehicle Framework v1.1 bidirectional integration: registers QH-400 with
-    // dt.vehicle_framework when active, while staying 100% functional standalone when absent.
-    auto bind_vf_adapter = +[](void* user) {
-        static bool s_vf_registered = false;
-        if (s_vf_registered) return;
+    // Bind optional inter-mod services ("dt.vehicle_framework" v1.1 and "dt.temporal_mv" v1)
+    // using g_host_api (persists past dt_mod_init!) so load order never matters.
+    auto bind_services = +[](void* user) {
         const auto* host = static_cast<const DtHostApi*>(user);
         if (!host || !DT_HOST_HAS_FIELD(host, query_service) || !host->query_service) return;
+
+        // 1) Temporal motion vector replay service (dlss.dll / fsr.dll)
+        if (!g_temporal_mv_api) {
+            uint32_t mv_ver = 0u;
+            const auto* mv = static_cast<const DtTemporalMvApi*>(
+                host->query_service(DT_TEMPORAL_MV_SERVICE_NAME, DT_TEMPORAL_MV_API_VERSION, &mv_ver));
+            if (mv && DT_TEMPORAL_MV_HAS_FIELD(mv, submit_rigid_draw) && mv->is_active && mv->submit_rigid_draw) {
+                g_temporal_mv_api = mv;
+                host->log(DT_LOG_INFO, kLogTag, "Bound dt.temporal_mv v1 for per-pixel rigid motion vector replay");
+            }
+        }
+
+        // 2) Bidirectional Vehicle Framework v1.1 external vehicle registration
+        static bool s_vf_registered = false;
+        if (s_vf_registered) return;
         uint32_t vf_ver = 0u;
         const auto* vf = static_cast<const DtVehicleFrameworkApi*>(
             host->query_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &vf_ver));
         if (!vf || !vf->register_external_vehicle) return;
 
         auto on_vf_sync = +[](uint32_t uid, DtVfExternalSimState* io_state, void*) {
-            if (!io_state) return;
-            if (g_heli_vf_uid == 0u) g_heli_vf_uid = uid;
-            if (uid != g_heli_vf_uid) return;
-            if (io_state->is_remote_proxy != 0u) {
-                // Remote MP peer owns physics: mirror synced pose for local Jolt + rendering!
-                g_heli_is_remote_proxy = true;
-                g_heli.spawned = true;
-                g_heli.pos = {io_state->pos[0], io_state->pos[1], io_state->pos[2]};
-                g_heli.basis.c0 = {io_state->basis[0], io_state->basis[3], io_state->basis[6]};
-                g_heli.basis.c1 = {io_state->basis[1], io_state->basis[4], io_state->basis[7]};
-                g_heli.basis.c2 = {io_state->basis[2], io_state->basis[5], io_state->basis[8]};
-                g_heli.vel = {io_state->vel[0], io_state->vel[1], io_state->vel[2]};
-                g_heli.rotor_rpm = io_state->rpm;
-                return;
-            }
-            g_heli_is_remote_proxy = false;
-            // Stage VF chain/winch forces so apply_sling_load_physics() adds them AFTER zeroing!
-            g_vf_ext_force_pending.x += io_state->ext_force_in[0];
-            g_vf_ext_force_pending.y += io_state->ext_force_in[1];
-            g_vf_ext_force_pending.z += io_state->ext_force_in[2];
-            g_vf_ext_torque_pending.x += io_state->ext_torque_in[0];
-            g_vf_ext_torque_pending.y += io_state->ext_torque_in[1];
-            g_vf_ext_torque_pending.z += io_state->ext_torque_in[2];
-
-            io_state->pos[0] = g_heli.pos.x;
-            io_state->pos[1] = g_heli.pos.y;
-            io_state->pos[2] = g_heli.pos.z;
-            io_state->basis[0] = g_heli.basis.c0.x; io_state->basis[1] = g_heli.basis.c1.x; io_state->basis[2] = g_heli.basis.c2.x;
-            io_state->basis[3] = g_heli.basis.c0.y; io_state->basis[4] = g_heli.basis.c1.y; io_state->basis[5] = g_heli.basis.c2.y;
-            io_state->basis[6] = g_heli.basis.c0.z; io_state->basis[7] = g_heli.basis.c1.z; io_state->basis[8] = g_heli.basis.c2.z;
-            io_state->vel[0] = g_heli.vel.x;
-            io_state->vel[1] = g_heli.vel.y;
-            io_state->vel[2] = g_heli.vel.z;
-            io_state->ang_vel[0] = g_heli.ang_vel.x;
-            io_state->ang_vel[1] = g_heli.ang_vel.y;
-            io_state->ang_vel[2] = g_heli.ang_vel.z;
-            io_state->rpm = g_heli.rotor_rpm;
-            io_state->throttle = g_heli.collective;
-            io_state->occupied = g_heli.occupied ? 1u : 0u;
-            io_state->spawned = g_heli.spawned ? 1u : 0u;
-            io_state->cab_camera = g_heli.cab_camera ? 1u : 0u;
+            g_pool.on_vf_sync(uid, io_state, g_bindings.layout);
         };
         auto on_vf_paint = +[](uint32_t uid, uint32_t area_idx, DtVfColorRgb color, void*) {
-            if (uid != 0u && g_heli_vf_uid != 0u && uid != g_heli_vf_uid) return;
-            if (area_idx < 5u) {
-                g_vf_paint[area_idx] = color;
-                g_vf_paint_active[area_idx] = !qh_gpu::is_stock_default_paint(area_idx, color.r, color.g, color.b);
-            }
+            g_pool.on_vf_paint(uid, area_idx, color);
         };
         auto on_vf_spawn = +[](uint32_t uid, const double pos[3], float yaw, void*) -> uint8_t {
-            if (!pos) return 0u;
-            g_heli_vf_uid = uid;
-            g_heli_user_despawned = false;
-            if (!g_in_vf_spawn_cb) {
-                g_heli.place_on_pad(pos[0], pos[2], yaw, &query_ground_cb, g_last_world);
-                if (!g_last_world) g_heli.pos = {pos[0], pos[1], pos[2]};
-            }
-            return 1u;
+            return g_pool.on_vf_spawn(
+                uid, pos, yaw, g_bindings.layout, g_last_world ? &query_ground_cb : nullptr, g_last_world);
         };
         auto on_vf_despawn = +[](uint32_t uid, void*) {
-            if (uid != 0u && g_heli_vf_uid != 0u && uid != g_heli_vf_uid) return;
-            g_heli_vf_uid = 0u;
-            g_heli_user_despawned = true;
-            g_heli_is_remote_proxy = false;
-            g_heli.occupied = false;
-            g_heli.spawned = false;
-            clear_vf_paint_overrides();
+            g_pool.on_vf_despawn(uid, g_bindings.layout, &destroy_slot_jolt_bodies, g_last_world);
         };
         auto on_vf_seat = +[](uint32_t uid, uint32_t seat_idx, int32_t player_slot, void*) {
-            if (seat_idx != 0u) return;
-            if (uid != 0u && g_heli_vf_uid != 0u && uid != g_heli_vf_uid) return;
-            int32_t local_slot = 0;
-            if (g_last_world) {
-                local_slot = *reinterpret_cast<const int32_t*>(
-                    static_cast<const uint8_t*>(g_last_world) + g_build->off_world_local_slot);
-                if (local_slot < 0 || local_slot >= 16) local_slot = 0;
-            }
-            // Only toggle local pilot camera when local player boards/exits (never hijack on remote MP pilot!).
-            if (player_slot == local_slot) {
-                g_heli.occupied = true;
-                g_heli_is_remote_proxy = false;
-                if (g_last_world && g_local_avatar_jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                    void* phys = world_physics(g_last_world);
-                    if (phys) g_jolt_set_active(phys, g_local_avatar_jolt_id, 0u);
-                }
-            } else if (g_heli.occupied) {
-                g_heli.occupied = false;
-                if (g_last_world && g_local_avatar_jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
-                    void* phys = world_physics(g_last_world);
-                    if (phys) g_jolt_set_active(phys, g_local_avatar_jolt_id, 1u);
+            const int32_t local_slot = read_local_player_slot(g_last_world);
+            int8_t jolt_toggle = 0;
+            g_pool.on_vf_seat(uid, seat_idx, player_slot, local_slot, jolt_toggle);
+            if (jolt_toggle != 0 && g_last_world && g_jolt_set_active) {
+                const uint32_t jid = resolve_local_avatar_jolt_id(g_last_world);
+                void* phys = world_physics(g_last_world);
+                if (phys && jid != 0xFFFFFFFFu) {
+                    g_jolt_set_active(phys, jid, (jolt_toggle > 0) ? 1u : 0u);
                 }
             }
         };
@@ -2581,17 +3014,17 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         if (vf->register_external_vehicle(&reg)) {
             g_vf_api = vf;
             s_vf_registered = true;
-            host->log(DT_LOG_INFO, kLogTag, "Registered bidirectional Quartz QH-400 adapter with dt.vehicle_framework v1.1");
+            host->log(DT_LOG_INFO, kLogTag, "Registered multi-instance Quartz QH-400 adapter with dt.vehicle_framework v1.1");
         }
     };
-    bind_vf_adapter(const_cast<DtHostApi*>(api));
+    bind_services(&g_host_api);
     if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
-        api->register_post_init(bind_vf_adapter, const_cast<DtHostApi*>(api));
+        api->register_post_init(bind_services, &g_host_api);
     }
 
 #undef CHECK_OK
 
-    api->log(DT_LOG_INFO, kLogTag, "Quartz QH-400 Utility Helicopter plugin initialized (v0.2.1)");
+    api->log(DT_LOG_INFO, kLogTag, "Quartz QH-400 Utility Helicopter plugin initialized (v0.3.0)");
     return DT_MOD_OK;
 }
 

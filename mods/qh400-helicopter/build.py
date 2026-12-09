@@ -9,12 +9,14 @@ Requires zero game files and zero Windows SDK — only Clang, LLD, llvm-dlltool,
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 
 MOD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = MOD_DIR.parent.parent
 SRC_DIR = MOD_DIR / "src"
 
 
@@ -42,11 +44,16 @@ def compile_qh400_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> 
         ("ps_opaque", "ps_6_2", "ps_opaque", "qh400.hlsl", "qh400_ps_opaque.dxil"),
         ("ps_transparent", "ps_6_2", "ps_transparent", "qh400.hlsl", "qh400_ps_transparent.dxil"),
     )
+    env = os.environ.copy()
+    dxc_lib = dxc.parent.parent / "lib"
+    if dxc_lib.is_dir():
+        env["LD_LIBRARY_PATH"] = f"{dxc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
     outputs: dict[str, Path] = {}
     for key, target, entry, source, dest_name in jobs:
         dest = out_dir / dest_name
         subprocess.run(
             [str(dxc), "-T", target, "-E", entry, "-O3", "-Fo", str(dest), str(src_dir / source)],
+            env=env,
             check=True,
         )
         outputs[key] = dest
@@ -79,10 +86,22 @@ def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> 
     out_header.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _sdk_include_flags() -> list[str]:
+    """Resolve SDK headers from MOD_DIR/sdk with fallback to REPO_ROOT/sdk."""
+    flags: list[str] = []
+    mod_sdk = MOD_DIR / "sdk"
+    repo_sdk = REPO_ROOT / "sdk"
+    if mod_sdk.is_dir():
+        flags.append(f"-I{mod_sdk}")
+    if repo_sdk.is_dir() and repo_sdk != mod_sdk:
+        flags.append(f"-I{repo_sdk}")
+    return flags
+
+
 def build_qh400_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
-    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else MOD_DIR.parent.parent / "sdk"
+    sdk_flags = _sdk_include_flags()
 
     with tempfile.TemporaryDirectory(prefix="dt-qh400-dll-") as td:
         work = Path(td)
@@ -98,7 +117,7 @@ def build_qh400_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror",
-                f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
+                f"-I{work}", *sdk_flags, f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-Wframe-larger-than=3584",

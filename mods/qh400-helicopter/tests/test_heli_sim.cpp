@@ -1,10 +1,13 @@
 // Host-side deterministic unit tests for QH-400 math, 6-DOF flight physics,
-// all 3 Dirt Town control layouts, terrain skid contact, and audio WAV mixer.
+// multi-instance VF pool, remote MP proxies, co-pilot seats, obstacle/rotor strikes,
+// fuel flameout & refueling, standalone persistence, temporal MV descriptors,
+// all 3 Dirt Town control layouts, TOML key-order invariance, and 48 kHz stereo spatial audio.
+#define QH400_NO_EMBEDDED_SHADERS
 #include "../src/qh400_audio.h"
 #include "../src/qh400_controls_ui.h"
 #include "../src/qh400_math.h"
 #include "../src/qh400_mesh_format.h"
-#define QH400_NO_EMBEDDED_SHADERS
+#include "../src/qh400_pool.h"
 #include "../src/qh400_render.h"
 #include "../src/qh400_sim.h"
 
@@ -102,7 +105,9 @@ int main() {
         check(mbytes.size() > sizeof(qh_mesh::FileHeader), "qh400_mesh.qh4m present");
         const auto* hdr = reinterpret_cast<const qh_mesh::FileHeader*>(mbytes.data());
         check(hdr->magic == qh_mesh::kMagic && hdr->version == qh_mesh::kVersion, "QH4M v2 magic/version");
-        check(hdr->part_count == qh_mesh::PART_COUNT, "All 39 parts (incl. 3D dash gauges + shadow) present");
+        check(hdr->part_count == qh_mesh::PART_COUNT && hdr->part_count == 48u,
+              "All 48 parts (incl. co-pilot controls, 3D dash gauges + shadow) present");
+        check(hdr->index_count / 3u == 61544u, "Exact 61,544 triangle count matches qh400_mesh.qh4m");
         const auto* parts = reinterpret_cast<const qh_mesh::PartDesc*>(mbytes.data() + sizeof(qh_mesh::FileHeader));
         qh::Mat3 rots[qh_mesh::kMaxParts]{};
         qh::Vec3 poss[qh_mesh::kMaxParts]{};
@@ -531,6 +536,487 @@ int main() {
         qh_gpu::apply_paint_to_light_ps(lp, qh_mesh::PART_NEEDLE_RPM, qh_mesh::BUCKET_OPAQUE, custom);
         check(lp.paint_primary[3] == 0.0f && lp.paint_accent[3] == 0.0f && lp.paint_detail[3] == 0.0f,
               "Cockpit gauges/needles are never tinted by airframe paint");
+    }
+
+    // 16) TOML key-order invariance: overrides placed BEFORE layout=... must survive!
+    {
+        const char* reordered_toml =
+            "mouse_cyclic = \"always\"\n"
+            "invert_mouse_y = true\n"
+            "audio_volume_pct = 75\n"
+            "audio_muted = true\n"
+            "[bindings.searchlights]\n"
+            "kb = [\"key:25\", \"mouse:4\"]\n"
+            "[bindings.refuel]\n"
+            "kb = [\"key:23\", \"\"]\n"
+            "[bindings.hover_hold]\n"
+            "pad = [\"pad:RB\", \"\"]\n"
+            "layout = \"classic_wasd\"\n";
+        qh::HeliBindings b;
+        b.load_from_toml(reordered_toml, std::strlen(reordered_toml));
+        check(b.layout == qh::ControlLayout::ClassicWasd, "Two-pass TOML adopts trailing layout preset");
+        check(b.actions[qh::ActYawLeft].kb[0] == qh::key_bind(20), "ClassicWasd base yaw left (Q) applied");
+        check(b.mouse_cyclic == qh::MouseCyclicMode::Always && b.invert_mouse_y,
+              "Leading mouse_cyclic & invert_mouse_y survive trailing layout");
+        check(b.audio_volume_pct == 75u && b.audio_muted, "Leading audio settings survive trailing layout");
+        check(b.actions[qh::ActLights].kb[0] == qh::key_bind(25) && b.actions[qh::ActLights].kb[1] == qh::mouse_bind(4),
+              "Leading [bindings.lights] override survives trailing layout");
+        check(b.actions[qh::ActRefuel].kb[0] == qh::key_bind(23), "Leading [bindings.refuel] override survives trailing layout");
+        check(b.actions[qh::ActHoverHold].pad[0] == qh::pad_btn(10), "Leading [bindings.hover_hold] pad override survives trailing layout");
+
+        // Verify default ActRefuel = R (scancode 21) round-trips cleanly
+        qh::HeliBindings def;
+        def.reset_all(qh::ControlLayout::DualHand);
+        check(def.actions[qh::ActRefuel].kb[0] == qh::key_bind(21), "Default ActRefuel bind is R (scancode 21)");
+        char buf[4096]{};
+        size_t len = def.write_toml(buf, sizeof(buf));
+        qh::HeliBindings rt;
+        rt.load_from_toml(buf, len);
+        check(rt.actions[qh::ActRefuel].kb[0] == qh::key_bind(21), "ActRefuel round-trips through TOML");
+    }
+
+    // 17) Save-reload non-wipe ordering, elevated altitude & 3D attitude preservation, and no phantom VF auto-spawn
+    {
+        qh_pool::HeliPool pool;
+        pool.reset_all(qh::ControlLayout::DualHand);
+        // With VF active: MUST NOT auto-spawn a free phantom helicopter on frame 1
+        check(!pool.should_auto_spawn_standalone(true), "VF active suppresses frame-1 standalone auto-spawn");
+        check(pool.should_auto_spawn_standalone(false), "Standalone mode permits frame-1 auto-spawn when empty");
+
+        // Simulate world reload: reset_all runs BEFORE VF sidecar reload -> on_vf_spawn -> on_vf_paint -> first on_vf_sync
+        pool.reset_all(qh::ControlLayout::DualHand);
+        const uint32_t saved_uid = (0u << 24) | 42u;
+        const double elevated_pos[3] = {120.0, 85.0, -64.0};
+        check(pool.on_vf_spawn(saved_uid, elevated_pos, 0.75f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+              "VF save-restore spawns elevated helicopter");
+        check(pool.active_count() == 1u, "Exactly 1 restored helicopter (zero duplicate)");
+        int32_t sidx = pool.find_by_uid(saved_uid);
+        check(sidx >= 0, "Restored helicopter lookup by vf_uid succeeds");
+        check(std::fabs(pool.slots[sidx].heli.pos.y - 85.0) < 0.05 && !pool.slots[sidx].heli.grounded,
+              "on_vf_spawn preserves elevated save altitude instead of snapping to terrain");
+
+        // Paint restored helicopter before first sync
+        pool.on_vf_paint(saved_uid, 0u, {0.15f, 0.40f, 0.78f});
+        check(pool.slots[sidx].vf_paint_active[0], "Restored paint preserved after VF spawn");
+
+        // First VF sync carries saved non-level 3D pitch/roll attitude
+        qh::Mat3 saved_tilt = qh::Mat3::rot_y(0.75f).mul(qh::Mat3::rot_x(-0.26f)).mul(qh::Mat3::rot_z(0.32f));
+        DtVfExternalSimState st{};
+        st.pos[0] = elevated_pos[0]; st.pos[1] = elevated_pos[1]; st.pos[2] = elevated_pos[2];
+        qh_pool::basis_to_vf_row_major(saved_tilt, st.basis);
+        st.spawned = 1u;
+        st.is_remote_proxy = 0u;
+        pool.on_vf_sync(saved_uid, &st, qh::ControlLayout::DualHand);
+        check(std::fabs(pool.slots[sidx].heli.basis.c1.x - saved_tilt.c1.x) < 1e-3f &&
+              std::fabs(pool.slots[sidx].heli.basis.c1.z - saved_tilt.c1.z) < 1e-3f,
+              "First on_vf_sync adopts saved non-level pitch/roll basis");
+
+        // Fresh ground-level spawn snaps cleanly to flat terrain y=10m
+        const uint32_t pad_uid = (0u << 24) | 99u;
+        const double pad_pos[3] = {10.0, 10.05, 10.0};
+        check(pool.on_vf_spawn(pad_uid, pad_pos, 0.0f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+              "Fresh pad spawn succeeds");
+        int32_t pidx = pool.find_by_uid(pad_uid);
+        check(pidx >= 0 && pool.slots[pidx].heli.grounded && std::fabs(pool.slots[pidx].heli.pos.y - 10.0) < 0.25,
+              "Ground-level VF spawn snaps cleanly to terrain");
+    }
+
+    // 18) Multi-instance pool (kMaxHelis = 16): simultaneous spawn, isolated paint, despawn & slot reuse
+    {
+        qh_pool::HeliPool pool;
+        pool.reset_all(qh::ControlLayout::DualHand);
+        for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+            const uint32_t uid = (i << 24) | (i + 1u);
+            const double pos[3] = {static_cast<double>(i) * 20.0, 10.02, 0.0};
+            check(pool.on_vf_spawn(uid, pos, 0.1f * static_cast<float>(i), qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+                  "Spawn helicopter into 16-slot co-op pool");
+        }
+        check(pool.active_count() == qh_pool::kMaxHelis, "All 16 helicopters active simultaneously");
+        const double extra_pos[3] = {500.0, 10.02, 0.0};
+        check(pool.on_vf_spawn(0x0F0000FFu, extra_pos, 0.0f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 0u,
+              "17th spawn rejected cleanly when pool full");
+
+        // Paint only slot 3 blue; verify slot 0 and slot 7 stay untouched
+        const uint32_t uid3 = (3u << 24) | 4u;
+        const uint32_t uid7 = (7u << 24) | 8u;
+        pool.on_vf_paint(uid3, 0u, {0.12f, 0.38f, 0.84f});
+        check(pool.slots[pool.find_by_uid(uid3)].vf_paint_active[0], "Slot 3 paint active");
+        check(!pool.slots[pool.find_by_uid((0u << 24) | 1u)].vf_paint_active[0], "Slot 0 paint isolated");
+        check(!pool.slots[pool.find_by_uid(uid7)].vf_paint_active[0], "Slot 7 paint isolated");
+
+        // Nearest lookup selects closest heli
+        int32_t near_idx = pool.update_nearest(141.0, 10.0, 1.0); // nearest to i=7 (x=140)
+        check(near_idx == pool.find_by_uid(uid7), "update_nearest selects closest helicopter in pool");
+
+        // Despawn uid3 and verify slot reuse
+        pool.on_vf_despawn(uid3, qh::ControlLayout::DualHand);
+        check(pool.active_count() == qh_pool::kMaxHelis - 1u && pool.find_by_uid(uid3) < 0,
+              "on_vf_despawn frees only targeted vf_uid");
+        check(pool.on_vf_spawn(0x0A000077u, extra_pos, 0.0f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+              "Freed pool slot reused cleanly");
+        check(pool.active_count() == qh_pool::kMaxHelis, "Pool back to 16 active after slot reuse");
+    }
+
+    // 19) Remote MP proxy helicopter: spinning rotors, blur disc telemetry, flags, shadow AGL & live audio!
+    {
+        qh_pool::HeliPool pool;
+        pool.reset_all(qh::ControlLayout::DualHand);
+        const uint32_t ruid = (2u << 24) | 11u;
+        const double rpos[3] = {35.0, 26.0, -15.0};
+        check(pool.on_vf_spawn(ruid, rpos, 0.4f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+              "Spawn remote proxy helicopter");
+
+        DtVfExternalSimState rst{};
+        rst.pos[0] = 35.0; rst.pos[1] = 26.0; rst.pos[2] = -15.0;
+        qh::Mat3 tilt = qh::Mat3::rot_y(0.4f).mul(qh::Mat3::rot_x(-0.18f));
+        qh_pool::basis_to_vf_row_major(tilt, rst.basis);
+        rst.vel[0] = 0.0f; rst.vel[1] = 1.5f; rst.vel[2] = -18.0f;
+        rst.rpm = 390.0f;
+        rst.throttle = 0.68f;
+        rst.external_load = 2.0f + 7.0f; // doors=1 | lights=2 | wipers=4
+        rst.occupied = 1u;
+        rst.spawned = 1u;
+        rst.is_remote_proxy = 1u;
+        pool.on_vf_sync(ruid, &rst, qh::ControlLayout::DualHand);
+
+        auto& rs = pool.slots[pool.find_by_uid(ruid)];
+        check(rs.is_remote_proxy && rs.remote_occupied, "Slot flagged as occupied remote proxy");
+        const float phase0 = rs.heli.main_rotor_phase;
+        const float tail0 = rs.heli.tail_rotor_phase;
+        for (int f = 0; f < 30; ++f) {
+            rs.heli.step_remote_proxy(1.0f / 60.0f, rs.remote_occupied, flat_terrain, nullptr);
+        }
+        check(rs.heli.main_rotor_phase != phase0 && rs.heli.tail_rotor_phase != tail0,
+              "Remote proxy advances main & tail rotor phases continuously");
+        check(rs.heli.rotor_nr > 0.95f && rs.heli.turbine_n2 > 0.90f && rs.heli.blade_slap > 0.1f,
+              "Remote proxy updates rotor_nr, turbine_n2, and blade_slap");
+        check(rs.heli.door_frac > 0.4f && rs.heli.landing_lights && rs.heli.wipers_on && rs.heli.wiper_sweep > 0.05f,
+              "Remote proxy animates synced doors, lights, and wipers");
+        check(std::fabs(rs.heli.altitude_agl - 16.0f) < 0.5f && !rs.heli.grounded,
+              "Remote proxy updates altitude_agl for scaled contact shadow");
+        check(rs.heli.pitch_rad < -0.10f, "Remote proxy extract_angles populates pitch/roll");
+
+        // Verify remote proxy produces live non-zero spatial audio!
+        qh_audio::HeliAudioMixer rmix;
+        rmix.thump_ext.clip = mixer.thump_ext.clip;
+        rmix.sync_aux_clips();
+        qh_audio::PoolAudioSource rsrc[1] = {{&rs.heli, rs.temporal_owner_id(0u)}};
+        qh_audio::Listener3D lst{{25.0, 26.0, -15.0}, {0.0f, 0.0f, 0.0f}, 0.0f};
+        rmix.update_pool(rsrc, 1u, lst, false, 0.70f);
+        check(rmix.has_any_pool_output(), "Remote proxy triggers active spatial audio output");
+        int16_t spcm[960]{}; // 480 stereo frames
+        rmix.render_pcm16_stereo(spcm, 480u);
+        int rpk = 0;
+        for (int16_t v : spcm) rpk = std::max(rpk, std::abs(static_cast<int>(v)));
+        check(rpk > 80, "Remote proxy renders live non-zero stereo rotor audio");
+    }
+
+    // 20) Co-pilot seat (seat_idx == 1), seat selection, IK grips, passenger lock, and on_vf_seat Jolt toggle
+    {
+        qh_pool::HeliPool pool;
+        pool.reset_all(qh::ControlLayout::DualHand);
+        const uint32_t uid = 0x00000055u;
+        const double p[3] = {0.0, 10.0, 0.0};
+        pool.on_vf_spawn(uid, p, 0.0f, qh::ControlLayout::DualHand, flat_terrain, nullptr);
+        auto& s = pool.slots[pool.find_by_uid(uid)];
+
+        // Seat picker respects door side and pilot occupancy
+        check(s.heli.pick_board_seat({-2.0, 10.0, -0.5}, false) == 0, "Approaching left door picks Pilot seat 0");
+        check(s.heli.pick_board_seat({ 2.0, 10.0, -0.5}, false) == 1, "Approaching right door picks Co-Pilot seat 1");
+        check(s.heli.pick_board_seat({-2.0, 10.0, -0.5}, true)  == 1, "Occupied pilot seat forces Co-Pilot seat 1");
+
+        // Remote player (slot 2) boards Pilot seat 0 -> local (slot 0) Jolt toggle untouched (0)
+        int8_t jtog = 99;
+        pool.on_vf_seat(uid, 0u, 2, 0, jtog);
+        check(jtog == 0 && !s.heli.occupied && s.seat_occupants[0] == 2, "Remote pilot boarding does not toggle local Jolt");
+
+        // Local player (slot 0) boards Co-Pilot seat 1 -> Jolt disabled (-1), passenger flight lock active
+        pool.on_vf_seat(uid, 1u, 0, 0, jtog);
+        check(jtog == -1 && s.heli.occupied && s.heli.local_seat == 1 && s.heli.controls_locked_passenger,
+              "Local co-pilot entry disables Jolt (-1) and locks controls while pilot is present");
+
+        // Co-pilot cab camera eye is on starboard side (+0.44m) vs pilot (-0.44m)
+        const qh::Vec3 eye_p = qh::HeliState::cab_eye_local_pos(0);
+        const qh::Vec3 eye_c = qh::HeliState::cab_eye_local_pos(1);
+        check(eye_p.x < -0.3f && eye_c.x > 0.3f, "Pilot (-X) and Co-Pilot (+X) cab eye positions mirrored cleanly");
+
+        // Co-pilot IK grips target co-pilot cyclic (+0.44m) & co-pilot pedals (+X)
+        qh::Vec3 lh{}, rh{}, lf{}, rf{};
+        s.heli.compute_control_grips(lh, rh, lf, rf, 1);
+        check(rh.x > 0.35f && lf.x > 0.20f && rf.x > 0.45f,
+              "Co-pilot IK grips bind to PART_COPILOT_CYCLIC and PART_COPEDAL_LEFT/RIGHT");
+
+        // Remote pilot exits seat 0 -> local co-pilot regains dual flight controls automatically!
+        pool.on_vf_seat(uid, 0u, -1, 0, jtog);
+        check(jtog == 0 && s.heli.occupied && !s.heli.controls_locked_passenger,
+              "Pilot exit unlocks dual flight controls for seated co-pilot");
+
+        // Local co-pilot exits seat 1 -> Jolt re-enabled (+1)
+        pool.on_vf_seat(uid, 1u, -1, 0, jtog);
+        check(jtog == +1 && !s.heli.occupied && pool.occupied_slot < 0,
+              "Local co-pilot exit re-enables avatar Jolt (+1)");
+    }
+
+    // 21) Fuel exhaustion (0%) -> turbine flameout autorotation -> ground refueling & re-ignition
+    {
+        qh::HeliState fh;
+        fh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        fh.occupied = true;
+        fh.turbine_running = true;
+        fh.prev_turbine_running = true;
+        fh.turbine_n2 = 1.0f;
+        fh.rotor_nr = 1.0f;
+        fh.pos.y = 45.0; // Airborne at 35m AGL
+        fh.grounded = false;
+        fh.was_grounded = false;
+        fh.collective = 0.65f;
+        fh.fuel_pct = 0.008f; // ~0.7 seconds of fuel remaining
+
+        bool saw_stop = false;
+        int stop_triggers = 0;
+        for (int i = 0; i < 120; ++i) {
+            fh.step(1.0f / 60.0f, idle, flat_terrain, nullptr);
+            if (fh.trig_sound_stop) { saw_stop = true; ++stop_triggers; }
+        }
+        check(fh.fuel_pct == 0.0f && fh.fuel_exhausted && !fh.turbine_running,
+              "Fuel drains to exact 0.0% and triggers turbine flameout");
+        check(saw_stop && stop_triggers == 1, "Flameout fires trig_sound_stop exactly once");
+
+        // Trying to ignite with 0% fuel must stay blocked
+        qh::ControlSnapshot ign{};
+        ign.trig_ignition = true;
+        fh.step(1.0f / 60.0f, ign, flat_terrain, nullptr);
+        check(!fh.turbine_running, "Ignition blocked while fuel_pct == 0%");
+
+        // Cannot refuel mid-air
+        qh::ControlSnapshot refuel_in{};
+        refuel_in.act_refuel = true;
+        fh.step(1.0f / 60.0f, refuel_in, flat_terrain, nullptr);
+        check(!fh.refueling && fh.fuel_pct == 0.0f, "Mid-air refueling rejected");
+
+        // Landed autorotation -> settle on ground -> hold ActRefuel -> fills tank and allows re-ignition
+        fh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        fh.occupied = true;
+        fh.fuel_pct = 0.0f;
+        fh.fuel_exhausted = true;
+        fh.turbine_running = false;
+        fh.turbine_n2 = 0.0f;
+        fh.rotor_nr = 0.0f;
+        for (int i = 0; i < 120; ++i) fh.step(1.0f / 60.0f, refuel_in, flat_terrain, nullptr);
+        check(fh.refueling && fh.fuel_pct > 30.0f && !fh.fuel_exhausted,
+              "Grounded ActRefuel refills tank smoothly and clears fuel_exhausted");
+        fh.step(1.0f / 60.0f, ign, flat_terrain, nullptr);
+        check(fh.turbine_running, "Turbine re-ignites cleanly after refueling");
+    }
+
+    // 22) World obstacle & rotor-strike collision feedback (terrain cliff + Jolt obstacle raycast -> bounce, NR droop, autorotation)
+    {
+        qh::HeliState sh;
+        sh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        sh.occupied = true;
+        sh.turbine_running = true;
+        sh.prev_turbine_running = true;
+        sh.turbine_n2 = 1.0f;
+        sh.rotor_nr = 1.0f;
+        sh.pos.y = 22.0;
+        sh.grounded = false;
+        sh.was_grounded = false;
+        sh.vel = {0.0f, 0.0f, -12.0f}; // Flying forward toward a solid wall at z = -3.0
+
+        auto wall_obstacle = [](const qh::Vec3d& origin, const qh::Vec3& dir, float max_dist, void*) -> qh::ObstacleHit {
+            // Vertical wall plane at z = -3.0 with normal (0, 0, +1)
+            if (dir.z < -0.05f && origin.z > -3.0) {
+                const float t = static_cast<float>((-3.0 - origin.z) / static_cast<double>(dir.z));
+                if (t >= 0.0f && t <= max_dist) {
+                    return {true, t / max_dist, {0.0f, 0.0f, 1.0f}};
+                }
+            }
+            return {};
+        };
+
+        bool saw_strike_sound = false;
+        const float nr_before = sh.rotor_nr;
+        for (int i = 0; i < 8; ++i) {
+            sh.step(1.0f / 60.0f, idle, flat_terrain, nullptr, wall_obstacle, nullptr);
+            if (sh.trig_sound_strike) saw_strike_sound = true;
+        }
+        check(saw_strike_sound && sh.rotor_strike_timer > 0.0f,
+              "Rotor/obstacle strike triggers audio & HUD warning");
+        check(sh.rotor_nr < nr_before - 0.08f, "Rotor strike induces transient NR droop");
+        check(sh.vel.z > -10.0f, "Obstacle strike deflects velocity away from solid wall");
+
+        // Severe repeated inner-disc strike forces turbine cutoff into emergency autorotation
+        for (int i = 0; i < 60 && sh.turbine_running; ++i) {
+            sh.pos.z = -1.2; // Deep inside wall clearance
+            sh.vel.z = -14.0f;
+            sh.step(1.0f / 60.0f, idle, flat_terrain, nullptr, wall_obstacle, nullptr);
+        }
+        check(!sh.turbine_running && sh.rotor_damage >= 0.5f,
+              "Severe rotor strike cuts turbine into emergency autorotation");
+    }
+
+    // 23) Stereo 3D equal-power panning (left/right/cab centered), bounded Doppler & multi-heli pool prioritization
+    {
+        qh_audio::HeliAudioMixer smix;
+        smix.thump_ext.clip = mixer.thump_ext.clip;
+        smix.thump_cab.clip = mixer.thump_ext.clip;
+        smix.sync_aux_clips();
+
+        qh::HeliState ah;
+        ah.spawned = true;
+        ah.occupied = false;
+        ah.cab_camera = false;
+        ah.turbine_running = true;
+        ah.turbine_n2 = 1.0f;
+        ah.rotor_nr = 1.0f;
+        ah.collective = 0.65f;
+        ah.torque_pct = 70.0f;
+
+        auto measure_lr = [&](const qh::HeliState& st, const qh_audio::Listener3D& lst, double& rms_l, double& rms_r) {
+            qh_audio::PoolAudioSource src[1] = {{&st, 100u}};
+            smix.update_pool(src, 1u, lst, false, 0.70f);
+            std::vector<int16_t> buf(4800 * 2);
+            smix.render_pcm16_stereo(buf.data(), 1024u); // settle ramps
+            smix.render_pcm16_stereo(buf.data(), 4800u);
+            double sl = 0.0, sr = 0.0;
+            for (size_t i = 0; i < 4800u; ++i) {
+                double vl = static_cast<double>(buf[i * 2u]) / 32768.0;
+                double vr = static_cast<double>(buf[i * 2u + 1u]) / 32768.0;
+                sl += vl * vl;
+                sr += vr * vr;
+            }
+            rms_l = std::sqrt(sl / 4800.0);
+            rms_r = std::sqrt(sr / 4800.0);
+        };
+
+        // Listener facing -Z (cam_yaw = 0): right is +X, left is -X
+        qh_audio::Listener3D lst_origin{{0.0, 10.0, 0.0}, {0.0f, 0.0f, 0.0f}, 0.0f};
+        ah.pos = {15.0, 10.0, 0.0}; // Directly to listener's RIGHT
+        double rl = 0.0, rr = 0.0;
+        measure_lr(ah, lst_origin, rl, rr);
+        check(rr > rl * 1.6 && rr > 1e-4, "Helicopter on right pans strongly to right stereo channel");
+
+        ah.pos = {-15.0, 10.0, 0.0}; // Directly to listener's LEFT
+        measure_lr(ah, lst_origin, rl, rr);
+        check(rl > rr * 1.6 && rl > 1e-4, "Helicopter on left pans strongly to left stereo channel");
+
+        // 1st-person cab audio stays centered in both ears
+        qh::HeliState cab_st = ah;
+        cab_st.occupied = true;
+        cab_st.cab_camera = true;
+        measure_lr(cab_st, lst_origin, rl, rr);
+        check(std::fabs(rl - rr) <= 0.05 * std::max(rl, rr) && rl > 1e-4,
+              "1st-person cab audio stays centered in stereo");
+
+        // Doppler: approaching > 1.0, receding < 1.0, strictly bounded within [0.86, 1.16]
+        qh::HeliState fast_h = ah;
+        fast_h.pos = {0.0, 10.0, -40.0};
+        fast_h.vel = {0.0f, 0.0f, 30.0f}; // Approaching origin at 30 m/s
+        auto sp_app = qh_audio::compute_spatial_params(fast_h, lst_origin);
+        fast_h.vel = {0.0f, 0.0f, -30.0f}; // Receding at 30 m/s
+        auto sp_rec = qh_audio::compute_spatial_params(fast_h, lst_origin);
+        fast_h.vel = {0.0f, 0.0f, 250.0f}; // Extreme speed clamp test
+        auto sp_hi = qh_audio::compute_spatial_params(fast_h, lst_origin);
+        fast_h.vel = {0.0f, 0.0f, -250.0f};
+        auto sp_lo = qh_audio::compute_spatial_params(fast_h, lst_origin);
+        check(sp_app.doppler > 1.04f && sp_rec.doppler < 0.96f,
+              "Doppler shifts pitch up on approach and down on recede");
+        check(sp_hi.doppler <= 1.1601f && sp_lo.doppler >= 0.8599f,
+              "Doppler stays safely bounded within [0.86, 1.16]");
+
+        // Multi-heli pool mixes up to kMaxSources (4) prioritized by nearest distance
+        qh::HeliState fleet[6]{};
+        qh_audio::PoolAudioSource fleet_src[6]{};
+        const double dists[6] = {90.0, 12.0, 160.0, 8.0, 22.0, 18.0};
+        for (int i = 0; i < 6; ++i) {
+            fleet[i] = ah;
+            fleet[i].pos = {dists[i], 10.0, 0.0};
+            fleet_src[i] = {&fleet[i], static_cast<uint32_t>(10 + i)};
+        }
+        smix.update_pool(fleet_src, 6u, lst_origin, false, 0.70f);
+        uint32_t live_voices = smix.primary_active ? 1u : 0u;
+        for (uint32_t ai = 0; ai < qh_audio::HeliAudioMixer::kMaxSources - 1u; ++ai) {
+            if (smix.aux[ai].active) ++live_voices;
+        }
+        check(live_voices == qh_audio::HeliAudioMixer::kMaxSources,
+              "Pool mixer caps simultaneous voices at kMaxSources=4");
+        // Closest 4 are indices 3 (8m), 1 (12m), 5 (18m), 4 (22m) -> primary voice must be index 3 (source_id 13)
+        check(smix.primary_source_id == 13u, "Pool mixer assigns primary rich voice to closest helicopter");
+    }
+
+    // 24) Standalone sidecar persistence round-trip (pos, 3D attitude, fuel, doors/lights/wipers, paint + tamper rejection)
+    {
+        qh_pool::HeliSlot src{};
+        src.reset(qh::ControlLayout::DualHand);
+        src.active = true;
+        src.heli.restore_pose(
+            {412.5, 62.25, -188.75},
+            qh::Mat3::rot_y(1.1f).mul(qh::Mat3::rot_x(-0.22f)).mul(qh::Mat3::rot_z(0.18f)),
+            flat_terrain, nullptr);
+        src.heli.fuel_pct = 43.5f;
+        src.heli.doors_open = true;
+        src.heli.landing_lights = true;
+        src.heli.wipers_on = true;
+        src.vf_paint[0] = {0.15f, 0.45f, 0.85f};
+        src.vf_paint_active[0] = true;
+        src.vf_paint[3] = {0.92f, 0.80f, 0.10f};
+        src.vf_paint_active[3] = true;
+
+        uint8_t blob[128]{};
+        const uint32_t site_hash = 0xCAFEBABEu;
+        const size_t nbytes = qh_pool::serialize_standalone_save(site_hash, src, blob, sizeof(blob));
+        check(nbytes == sizeof(qh_pool::StandaloneSaveRecord), "Standalone save emits exact record size");
+
+        qh_pool::HeliSlot dst{};
+        dst.reset(qh::ControlLayout::DualHand);
+        check(qh_pool::deserialize_standalone_save(blob, nbytes, site_hash, dst, qh::ControlLayout::DualHand, flat_terrain, nullptr),
+              "Standalone sidecar loads cleanly with matching site hash");
+        check(dst.active && dst.heli.spawned, "Restored standalone slot active & spawned");
+        check(std::fabs(dst.heli.pos.x - 412.5) < 1e-4 &&
+              std::fabs(dst.heli.pos.y - 62.25) < 1e-4 &&
+              std::fabs(dst.heli.pos.z - (-188.75)) < 1e-4,
+              "Restored standalone position exact (incl. elevated altitude)");
+        check(std::fabs(dst.heli.basis.c1.x - src.heli.basis.c1.x) < 1e-3f &&
+              std::fabs(dst.heli.basis.c1.z - src.heli.basis.c1.z) < 1e-3f,
+              "Restored standalone 3D attitude preserved");
+        check(std::fabs(dst.heli.fuel_pct - 43.5f) < 1e-3f, "Restored standalone fuel_pct preserved");
+        check(dst.heli.doors_open && dst.heli.landing_lights && dst.heli.wipers_on,
+              "Restored standalone doors, lights & wipers preserved");
+        check(dst.vf_paint_active[0] && dst.vf_paint_active[3] && !dst.vf_paint_active[1],
+              "Restored standalone paint mask preserved");
+
+        // Wrong site_hash or corrupted byte must reject cleanly
+        qh_pool::HeliSlot bad{};
+        check(!qh_pool::deserialize_standalone_save(blob, nbytes, 0xDEADBEEFu, bad, qh::ControlLayout::DualHand, flat_terrain, nullptr),
+              "Mismatched site_hash rejected");
+        blob[nbytes - 1u] ^= 0xFFu;
+        check(!qh_pool::deserialize_standalone_save(blob, nbytes, site_hash, bad, qh::ControlLayout::DualHand, flat_terrain, nullptr),
+              "Corrupted checksum rejected");
+    }
+
+    // 25) dt.temporal_mv v1 draw submission descriptor builder verification
+    {
+        qh_mesh::ChunkDesc ch{};
+        ch.part_id = qh_mesh::PART_MAIN_ROTOR;
+        ch.bucket = qh_mesh::BUCKET_OPAQUE;
+        ch.first_index = 1200u;
+        ch.index_count = 3600u;
+        qh_gpu::PartVS vs{};
+        vs.mvp[0] = 1.5f; vs.mvp[15] = 1.0f;
+        vs.model[0] = 1.0f; vs.model[5] = 1.0f; vs.model[10] = 1.0f;
+        const double anchor[3] = {100.0, 25.0, -40.0};
+        void* fake_vb = reinterpret_cast<void*>(0x1000);
+        void* fake_ib = reinterpret_cast<void*>(0x2000);
+        DtTemporalRigidDraw td = qh_gpu::HeliRenderer::build_temporal_rigid_draw(
+            fake_vb, fake_ib, ch, 7u, 0x51480003u, vs, anchor);
+        check(td.vertex_buffer == fake_vb && td.index_buffer == fake_ib, "Temporal MV buffers match");
+        check(td.vertex_stride == 32u && td.index_size == 1u, "Temporal MV uses 32B vertex stride & 32-bit indices");
+        check(td.index_count == 3600u && td.first_index == 1200u && td.owner_id == 0x51480003u,
+              "Temporal MV chunk range & stable owner_id match");
+        check(td.part_id == ((static_cast<uint32_t>(qh_mesh::PART_MAIN_ROTOR) << 8) | 7u),
+              "Temporal MV part_id uniquely encodes part + chunk");
+        check(std::fabs(td.mvp[0] - 1.5f) < 1e-6f && std::fabs(td.anchor[1] - 25.0) < 1e-6,
+              "Temporal MV copies camera-relative MVP and double world anchor");
     }
 
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
