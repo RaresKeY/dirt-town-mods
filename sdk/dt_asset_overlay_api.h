@@ -87,6 +87,13 @@ typedef struct DtAssetOverlayApi {
         const char* replace_text,
         const char* append_text
     );
+
+    /* Optional ABI v1 tail (check DT_ASSET_OVERLAY_HAS_FIELD(api, rescan_overlays)).
+     * Re-scans dt_overlays/order.toml, active mod overlays, <game_dir>/overlay/, and
+     * dt_overlays/site_edits.toml under lock while replaying any plugin-registered
+     * service overrides, patches, disk roots, and site edits cleanly.
+     * Returns 1 on success, 0 on failure. */
+    uint8_t (*rescan_overlays)(void);
 } DtAssetOverlayApi;
 
 #define DT_ASSET_OVERLAY_HAS_FIELD(api, field) \
