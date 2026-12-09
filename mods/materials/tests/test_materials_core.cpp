@@ -48,7 +48,8 @@ void test_painted_glass_classification() {
     EXPECT_EQ(classify_shader_stem("MESH_GLASS_PAINT_FS"), scat_vehicles);
     EXPECT_EQ(classify_shader_stem("mesh_paint_fs"), scat_vehicles);
     EXPECT_EQ(classify_shader_stem("terrain_fs"), scat_terrain);
-    EXPECT_EQ(classify_shader_stem("grass_tuft_fs"), scat_foliage);
+    EXPECT_EQ(classify_shader_stem("tree_fs"), scat_foliage);
+    EXPECT_EQ(classify_shader_stem("grass_tuft_fs"), scat_grass);
     EXPECT_EQ(classify_shader_stem("clod_vs"), scat_particles);
     EXPECT_EQ(classify_shader_stem("sky_fs"), scat_none);
 }

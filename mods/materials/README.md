@@ -1,12 +1,13 @@
 # Dirt Town Materials & Shaders
 
-All-in-one visual overhaul plugin and shader pack (`materials.dll` + 29 1K PBR shaders + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Build `27184849`, backwards-compatible with Build `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
+All-in-one visual overhaul plugin and shader pack (`materials.dll` + 30 1K PBR shaders + 7 pure-HLSL procedural ground shaders + 20-layer 1K GPU PBR atlas `materials.dtmat`) for **Dirt Town** (Steam Build `27184849`, backwards-compatible with Build `27140130`). Loaded by the Dirt Town Native Mod Loader (`version.dll`, ABI v1).
 
 ## What's Included in One Mod
 
 - **Ground & Terrain (`1K PBR` / `Procedural` / `Off`)**: Single-pass sharp height-interlocked hex anti-tiled 1K terrain, dirt, gravel, meadow turf, rock, and culvert surfaces (zero repeating grid, mip-safe normal survival), or pure-HLSL procedural ground shading with zero atlas overhead.
 - **Vehicles & Props (`1K PBR` / `Off`)**: Clean satin/enamel paint, bare steel, rubber tires, and equipment parts with realistic micro-wear (preserves Dirt Town's dynamic dirt coat).
-- **Foliage & Trees (`1K PBR` / `Off`)**: 1K pine needles, birch/pine bark, logs, and world-space hex-tiled tileable grass (`grass_fs`/`grass_tuft_fs` blended with `needle-litter` macro breakup over stock `grass_vs`).
+- **Foliage & Trees (`1K PBR` / `Off`)**: 1K pine needles, deciduous canopy, birch/pine bark, and felled logs (`tree_fs`, `tree_fade_fs`, `log_fs`).
+- **Grass (`1K PBR` / `Off`, default `1K PBR`)**: Independent live toggle for v5 arching turf-harmonized 3D grass blades (`grass_vs` 360° tuft splay + gravity bow, `grass_fs` / `grass_tuft_fs` 4-blade strip sheet with Bezier arch silhouette, blade-locked root weave, sunlit tip translucency, and unclipped `scrub_vs` canopy shrubs). Set to `Off` to revert grass to stock while keeping trees, ground, and vehicles active.
 - **Particles & Soil (`1K PBR` / `Procedural` / `Off`)**: Motion-locked textured 3D soil clods, grains, clumps, and airborne dust clouds.
 - **Instant `Textures` Toggle (`On` / `Off`)**: Zero-reload next-frame GPU bypass swap persisted to `settings.textures.toml` (`DT_TEXTURES=on|off`).
 - **One-Click Presets (`Materials`)**: Switch live between **1K Combined PBR**, **1K Vehicles & Foliage**, **Procedural Shaders**, **Custom**, and **Off (Stock)** (`DT_MATERIAL_PACK=combined|vehicles|procedural|off`).
@@ -14,7 +15,7 @@ All-in-one visual overhaul plugin and shader pack (`materials.dll` + 29 1K PBR s
 ## In-Game Controls
 
 All toggles are synchronized in real time across two locations:
-1. **Settings → Graphics** — instant `Textures`, `Materials` preset, and all 4 per-category toggles (`Ground & Terrain`, `Vehicles & Props`, `Foliage & Trees`, `Particles & Soil`).
+1. **Settings → Graphics** — instant `Textures`, `Materials` preset, and all 5 per-category toggles (`Ground & Terrain`, `Vehicles & Props`, `Foliage & Trees`, `Grass`, `Particles & Soil`).
 2. **ESC Pause Menu / Main Menu → `MOD SETTINGS`** — dedicated Dirt Town paper-card submenu hosting **MATERIALS & SHADERS** alongside other mods' live settings (`Outlines`, `Display`, etc.).
 
 Settings persist automatically to `<game_dir>/dt_materials.toml` and `settings.textures.toml`. Selecting any 1K option automatically ensures `Textures = On` so textures are never silently bypassed.

@@ -2,7 +2,7 @@
 /* Clean-room freestanding core logic for Dirt Town Materials & Shaders.
  *
  * Handles per-category shader toggles (Ground & Terrain, Vehicles & Props, Foliage & Trees,
- * Particles & Soil), presets, dt_materials.toml persistence, unified + external pack path
+ * Grass, Particles & Soil), presets, dt_materials.toml persistence, unified + external pack path
  * resolution, DXBC PSV0 reflection parsing, .dtmat header validation, and
  * settings.textures.toml persistence.
  */
@@ -42,8 +42,9 @@ enum ShaderCategory : uint8_t {
     scat_none = 0,
     scat_terrain = 1,   // terrain_fs, terrain_fs_sheet, terrain_culvert_fs, rock_fs, sheet_fs
     scat_vehicles = 2,  // mesh*, part*, skin_tex*
-    scat_foliage = 3,   // tree*, log_fs, grass*
+    scat_foliage = 3,   // tree*, log_fs
     scat_particles = 4, // clod_vs/fs, clump_vs, grain_vs/fs, g_grain_fs, dust_fs
+    scat_grass = 5,     // grass_vs, grass_fs, grass_tuft_fs
 };
 
 enum MaterialPreset : uint8_t {
@@ -58,6 +59,7 @@ struct MaterialToggles {
     ShaderMode terrain;   // off | procedural | pbr
     ShaderMode vehicles;  // off | pbr
     ShaderMode foliage;   // off | pbr
+    ShaderMode grass;     // off | pbr
     ShaderMode particles; // off | procedural | pbr
 };
 

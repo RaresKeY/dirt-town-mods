@@ -526,7 +526,6 @@ void default_config(HeavyConfig& cfg) {
 }
 
 void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
-    cfg.reserved = 0u;
     switch (preset) {
     case preset_full_heavy:
         cfg.master_enable = 1u;
@@ -536,6 +535,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_fast;
         cfg.world_mode = world_cohesive_1k;
         cfg.outline_mode = outline_editorial;
+        cfg.grass_enable = 1u;
         cfg.spec_strength = 1.0f;
         cfg.ao_strength = 1.0f;
         cfg.contact_strength = 1.0f;
@@ -549,6 +549,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_fast;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_editorial;
+        cfg.grass_enable = 0u;
         cfg.spec_strength = 1.0f;
         cfg.ao_strength = 1.0f;
         cfg.contact_strength = 1.0f;
@@ -562,6 +563,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_fast;
         cfg.world_mode = world_ground_only;
         cfg.outline_mode = outline_editorial;
+        cfg.grass_enable = 0u;
         cfg.spec_strength = 1.0f;
         cfg.ao_strength = 1.0f;
         cfg.contact_strength = 1.0f;
@@ -575,6 +577,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_off;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_stock;
+        cfg.grass_enable = 0u;
         cfg.spec_strength = 1.0f;
         cfg.ao_strength = 1.0f;
         cfg.contact_strength = 1.0f;
@@ -588,6 +591,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_off;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_stock;
+        cfg.grass_enable = 0u;
         cfg.spec_strength = 1.0f;
         cfg.ao_strength = 1.0f;
         cfg.contact_strength = 1.0f;
@@ -606,22 +610,22 @@ HeavyPreset detect_preset(const HeavyConfig& c) {
         return preset_custom;
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
         && c.gtao_mode == gtao_fast && c.world_mode == world_cohesive_1k
-        && c.outline_mode == outline_editorial) {
+        && c.outline_mode == outline_editorial && c.grass_enable == 1u) {
         return preset_full_heavy;
     }
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
         && c.gtao_mode == gtao_fast && c.world_mode == world_stock
-        && c.outline_mode == outline_editorial) {
+        && c.outline_mode == outline_editorial && c.grass_enable == 0u) {
         return preset_target_look;
     }
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
         && c.gtao_mode == gtao_fast && c.world_mode == world_ground_only
-        && c.outline_mode == outline_editorial) {
+        && c.outline_mode == outline_editorial && c.grass_enable == 0u) {
         return preset_vehicles_ao;
     }
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
         && c.gtao_mode == gtao_off && c.world_mode == world_stock
-        && c.outline_mode == outline_stock) {
+        && c.outline_mode == outline_stock && c.grass_enable == 0u) {
         return preset_vehicles_only;
     }
     return preset_custom;
@@ -637,7 +641,7 @@ HeavyParams build_heavy_params(const HeavyConfig& cfg) {
         p.world_strength = 0.0f;
         p.outline_interior = 1.0f;
         p.spec_strength = 1.0f;
-        p.reserved = 0.0f;
+        p.grass_strength = 0.0f;
         return p;
     }
     p.master_enable = 1.0f;
@@ -653,7 +657,7 @@ HeavyParams build_heavy_params(const HeavyConfig& cfg) {
     p.world_strength = (cfg.world_mode == world_stock) ? 0.0f : 1.0f;
     p.outline_interior = (cfg.outline_mode == outline_editorial) ? 0.45f : 1.0f;
     p.spec_strength = clamp_strength(cfg.spec_strength);
-    p.reserved = 0.0f;
+    p.grass_strength = cfg.grass_enable ? 1.0f : 0.0f;
     return p;
 }
 
@@ -790,6 +794,8 @@ bool parse_heavy_config(const char* text, size_t len, HeavyConfig& cfg) {
     if (!text || len == 0)
         return false;
     bool parsed_any = false;
+    bool saw_world = false;
+    bool saw_grass = false;
     size_t pos = 0;
     while (pos < len) {
         size_t eol = pos;
@@ -841,12 +847,21 @@ bool parse_heavy_config(const char* text, size_t len, HeavyConfig& cfg) {
         } else if (slice_eq_ci(key, "world") || slice_eq_ci(key, "world_mode")) {
             if (str_eq_ci(vbuf, "cohesive_1k") || str_eq_ci(vbuf, "cohesive") || str_eq_ci(vbuf, "1k")) {
                 cfg.world_mode = world_cohesive_1k;
+                saw_world = true;
                 parsed_any = true;
             } else if (str_eq_ci(vbuf, "ground_only") || str_eq_ci(vbuf, "ground")) {
                 cfg.world_mode = world_ground_only;
+                saw_world = true;
                 parsed_any = true;
             } else if (str_eq_ci(vbuf, "stock") || str_eq_ci(vbuf, "off")) {
                 cfg.world_mode = world_stock;
+                saw_world = true;
+                parsed_any = true;
+            }
+        } else if (slice_eq_ci(key, "grass") || slice_eq_ci(key, "grass_enable")) {
+            if (parse_bool_token(vbuf, bval)) {
+                cfg.grass_enable = bval ? 1u : 0u;
+                saw_grass = true;
                 parsed_any = true;
             }
         } else if (slice_eq_ci(key, "outline") || slice_eq_ci(key, "outline_mode")) {
@@ -883,6 +898,9 @@ bool parse_heavy_config(const char* text, size_t len, HeavyConfig& cfg) {
             }
         }
     }
+    // Backward compatibility: older dt_heavy_shaders.toml files coupled grass to world=cohesive_1k.
+    if (saw_world && !saw_grass)
+        cfg.grass_enable = (cfg.world_mode == world_cohesive_1k) ? 1u : 0u;
     return parsed_any;
 }
 
@@ -897,6 +915,7 @@ size_t serialize_heavy_config(const HeavyConfig& cfg, char* out, size_t cap) {
         || !str_append(out, cap, "glass = ") || !str_append(out, cap, cfg.glass_enable ? "true\n" : "false\n")
         || !str_append(out, cap, "gtao = \"") || !str_append(out, cap, gtao_mode_token(cfg.gtao_mode)) || !str_append(out, cap, "\"\n")
         || !str_append(out, cap, "world = \"") || !str_append(out, cap, world_mode_token(cfg.world_mode)) || !str_append(out, cap, "\"\n")
+        || !str_append(out, cap, "grass = ") || !str_append(out, cap, cfg.grass_enable ? "true\n" : "false\n")
         || !str_append(out, cap, "outline = \"") || !str_append(out, cap, outline_mode_token(cfg.outline_mode)) || !str_append(out, cap, "\"\n")
         || !str_append(out, cap, "spec_strength = ") || !append_float_2dp(out, cap, cfg.spec_strength) || !str_append(out, cap, "\n")
         || !str_append(out, cap, "ao_strength = ") || !append_float_2dp(out, cap, cfg.ao_strength) || !str_append(out, cap, "\n")
@@ -930,9 +949,12 @@ HeavyShaderGroup classify_shader_stem(const char* stem) {
         return hgrp_ground;
     }
     if (str_eq_ci(stem, "tree_fs") || str_eq_ci(stem, "tree_fade_fs")
-        || str_eq_ci(stem, "log_fs") || str_eq_ci(stem, "grass_vs")
-        || str_eq_ci(stem, "grass_fs") || str_eq_ci(stem, "grass_tuft_fs")) {
+        || str_eq_ci(stem, "log_fs")) {
         return hgrp_foliage;
+    }
+    if (str_eq_ci(stem, "grass_vs") || str_eq_ci(stem, "grass_fs")
+        || str_eq_ci(stem, "grass_tuft_fs")) {
+        return hgrp_grass;
     }
     return hgrp_none;
 }
@@ -947,6 +969,10 @@ bool should_override_shader_stem(const HeavyConfig& cfg, const char* stem) {
         return cfg.world_mode == world_cohesive_1k || cfg.world_mode == world_ground_only;
     case hgrp_foliage:
         return cfg.world_mode == world_cohesive_1k;
+    case hgrp_grass:
+        // grass_vs alters vertex geometry (360-deg tuft splay + gravity bow) and does not read
+        // cb3 HeavyParams, so gate override on both master_enable and grass_enable and reload cleanly.
+        return cfg.master_enable != 0u && cfg.grass_enable != 0u;
     case hgrp_none:
     default:
         return false;

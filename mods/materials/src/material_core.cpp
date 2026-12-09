@@ -232,6 +232,7 @@ ShaderMode mode_for_category(const MaterialToggles& t, ShaderCategory cat) {
     case scat_terrain:   return t.terrain;
     case scat_vehicles:  return t.vehicles;
     case scat_foliage:   return t.foliage;
+    case scat_grass:     return t.grass;
     case scat_particles: return t.particles;
     case scat_none:
     default:             return mode_off;
@@ -554,9 +555,12 @@ ShaderCategory classify_shader_stem(const char* stem) {
         return scat_vehicles;
     }
     if (str_eq_ci(stem, "tree_fs") || str_eq_ci(stem, "tree_fade_fs")
-        || str_eq_ci(stem, "log_fs") || str_eq_ci(stem, "grass_vs")
-        || str_eq_ci(stem, "grass_fs") || str_eq_ci(stem, "grass_tuft_fs")) {
+        || str_eq_ci(stem, "log_fs")) {
         return scat_foliage;
+    }
+    if (str_eq_ci(stem, "grass_vs") || str_eq_ci(stem, "grass_fs")
+        || str_eq_ci(stem, "grass_tuft_fs")) {
+        return scat_grass;
     }
     if (str_eq_ci(stem, "clod_vs") || str_eq_ci(stem, "clod_fs")
         || str_eq_ci(stem, "clump_vs") || str_eq_ci(stem, "grain_vs")
@@ -571,6 +575,7 @@ void default_toggles(MaterialToggles& toggles) {
     toggles.terrain = mode_pbr;
     toggles.vehicles = mode_pbr;
     toggles.foliage = mode_pbr;
+    toggles.grass = mode_pbr;
     toggles.particles = mode_pbr;
 }
 
@@ -580,24 +585,28 @@ void apply_preset(MaterialToggles& toggles, MaterialPreset preset) {
         toggles.terrain = mode_pbr;
         toggles.vehicles = mode_pbr;
         toggles.foliage = mode_pbr;
+        toggles.grass = mode_pbr;
         toggles.particles = mode_pbr;
         break;
     case preset_vehicles_foliage:
         toggles.terrain = mode_off;
         toggles.vehicles = mode_pbr;
         toggles.foliage = mode_pbr;
+        toggles.grass = mode_pbr;
         toggles.particles = mode_pbr;
         break;
     case preset_procedural:
         toggles.terrain = mode_procedural;
         toggles.vehicles = mode_off;
         toggles.foliage = mode_off;
+        toggles.grass = mode_off;
         toggles.particles = mode_procedural;
         break;
     case preset_off:
         toggles.terrain = mode_off;
         toggles.vehicles = mode_off;
         toggles.foliage = mode_off;
+        toggles.grass = mode_off;
         toggles.particles = mode_off;
         break;
     case preset_custom:
@@ -608,28 +617,34 @@ void apply_preset(MaterialToggles& toggles, MaterialPreset preset) {
 
 MaterialPreset detect_preset(const MaterialToggles& t) {
     if (t.terrain == mode_pbr && t.vehicles == mode_pbr
-        && t.foliage == mode_pbr && t.particles == mode_pbr)
+        && t.foliage == mode_pbr && t.grass == mode_pbr
+        && t.particles == mode_pbr)
         return preset_combined_pbr;
     if (t.terrain == mode_off && t.vehicles == mode_pbr
-        && t.foliage == mode_pbr && t.particles == mode_pbr)
+        && t.foliage == mode_pbr && t.grass == mode_pbr
+        && t.particles == mode_pbr)
         return preset_vehicles_foliage;
     if (t.terrain == mode_procedural && t.vehicles == mode_off
-        && t.foliage == mode_off && t.particles == mode_procedural)
+        && t.foliage == mode_off && t.grass == mode_off
+        && t.particles == mode_procedural)
         return preset_procedural;
     if (t.terrain == mode_off && t.vehicles == mode_off
-        && t.foliage == mode_off && t.particles == mode_off)
+        && t.foliage == mode_off && t.grass == mode_off
+        && t.particles == mode_off)
         return preset_off;
     return preset_custom;
 }
 
 bool any_pbr_enabled(const MaterialToggles& t) {
     return t.terrain == mode_pbr || t.vehicles == mode_pbr
-        || t.foliage == mode_pbr || t.particles == mode_pbr;
+        || t.foliage == mode_pbr || t.grass == mode_pbr
+        || t.particles == mode_pbr;
 }
 
 bool any_shader_enabled(const MaterialToggles& t) {
     return t.terrain != mode_off || t.vehicles != mode_off
-        || t.foliage != mode_off || t.particles != mode_off;
+        || t.foliage != mode_off || t.grass != mode_off
+        || t.particles != mode_off;
 }
 
 const char* preset_label(MaterialPreset preset) {
@@ -787,6 +802,8 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
     enum Section { sec_root, sec_toggles, sec_enabled, sec_priority, sec_other };
     Section section = sec_root;
     bool parsed_any = false;
+    bool saw_foliage = false;
+    bool saw_grass = false;
 
     size_t pos = 0;
     while (pos < len) {
@@ -829,6 +846,11 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
                 parsed_any = true;
             } else if (slice_eq_ci(key, "foliage") && parse_mode_val(val, false, m)) {
                 state.toggles.foliage = m;
+                saw_foliage = true;
+                parsed_any = true;
+            } else if (slice_eq_ci(key, "grass") && parse_mode_val(val, false, m)) {
+                state.toggles.grass = m;
+                saw_grass = true;
                 parsed_any = true;
             } else if (slice_eq_ci(key, "particles") && parse_mode_val(val, true, m)) {
                 state.toggles.particles = m;
@@ -869,6 +891,10 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
 
     if (!parsed_any)
         return false;
+    // Backward compatibility: older dt_materials.toml files only stored `foliage` (which
+    // covered both trees and grass), so inherit `grass` from `foliage` when omitted.
+    if (saw_foliage && !saw_grass)
+        state.toggles.grass = state.toggles.foliage;
     sort_packs_by_priority(state);
     state.config_loaded = 1;
     return true;
@@ -882,6 +908,7 @@ size_t serialize_materials_config(const MaterialState& state, char* out, size_t 
         || !str_append(out, cap, "terrain = \"") || !str_append(out, cap, shader_mode_name(state.toggles.terrain))
         || !str_append(out, cap, "\"\nvehicles = \"") || !str_append(out, cap, shader_mode_name(state.toggles.vehicles))
         || !str_append(out, cap, "\"\nfoliage = \"") || !str_append(out, cap, shader_mode_name(state.toggles.foliage))
+        || !str_append(out, cap, "\"\ngrass = \"") || !str_append(out, cap, shader_mode_name(state.toggles.grass))
         || !str_append(out, cap, "\"\nparticles = \"") || !str_append(out, cap, shader_mode_name(state.toggles.particles))
         || !str_append(out, cap, "\"\n")) {
         return 0;

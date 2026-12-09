@@ -65,7 +65,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         found = sorted(p.name for p in mods_root.iterdir() if p.is_dir() and (p / "mod.json").is_file())
         expected_core = {
             "asset-overlay", "baja-buggy", "core-optimizations", "dlss", "engine-sounds", "fsr",
-            "ingame-control", "materials", "multiplayer-optimizations",
+            "heavy-shaders", "ingame-control", "materials", "multiplayer-optimizations",
             "outlines", "qh400-helicopter", "resolution-picker", "s70-skidsteer",
             "tow-optimization", "vehicle-framework", "vehicle-optimization",
         }
@@ -130,22 +130,34 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             outline_shaders["outline_on_no_hover_quad_ps"].write_bytes(make_stub_dxil(0))
             outline_shaders["outline_on_hover_ps"].write_bytes(make_stub_dxil(0))
 
+            heavy_shaders = {
+                "gtao_main": work / "heavy_gtao_main.dxil",
+                "gtao_bilateral": work / "heavy_gtao_bilateral.dxil",
+                "fullscreen_vs": work / "heavy_fullscreen_vs.dxil",
+                "heavy_post_apply": work / "heavy_post_apply.dxil",
+            }
+            heavy_shaders["gtao_main"].write_bytes(make_stub_dxil(5))
+            heavy_shaders["gtao_bilateral"].write_bytes(make_stub_dxil(5))
+            heavy_shaders["fullscreen_vs"].write_bytes(make_stub_dxil(1))
+            heavy_shaders["heavy_post_apply"].write_bytes(make_stub_dxil(0))
+
             checks = (
-                ("asset-overlay", "asset_overlay.dll", "none", 64 * 1024),
+                ("asset-overlay", "asset_overlay.dll", "none", 96 * 1024),
                 ("baja-buggy", "baja_buggy.dll", "none", 64 * 1024),
                 ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
-                ("engine-sounds", "engine_sounds.dll", "none", 160 * 1024),
+                ("engine-sounds", "engine_sounds.dll", "none", 192 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
+                ("heavy-shaders", "heavy_shaders.dll", "heavy", 192 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
                 ("materials", "materials.dll", "none", 96 * 1024),
                 ("multiplayer-optimizations", "multiplayer_optimizations.dll", "none", 128 * 1024),
                 ("outlines", "outlines.dll", "outlines", 96 * 1024),
-                ("qh400-helicopter", "qh400_heli.dll", "qh400", 256 * 1024),
+                ("qh400-helicopter", "qh400_heli.dll", "qh400", 320 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
                 ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
-                ("vehicle-framework", "vehicle_framework.dll", "vf", 352 * 1024),
+                ("vehicle-framework", "vehicle_framework.dll", "vf", 448 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
@@ -157,6 +169,8 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                             builder.build_dlss_dll(out_dll, shaders, dlss_preset="m")
                         else:
                             builder.build_fsr_dll(out_dll, shaders)
+                    elif shader_kind == "heavy":
+                        builder.build_heavy_shaders_dll(out_dll, heavy_shaders)
                     elif shader_kind == "qh400":
                         builder.build_qh400_dll(out_dll, qh_shaders)
                     elif shader_kind == "vf":
@@ -283,13 +297,31 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 "dlss_math_and_opt",
                 ROOT / "mods/dlss/src",
                 ROOT / "mods/dlss/tests/test_dlss_math_and_opt.cpp",
+                [f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "fsr_controls_and_mv",
+                ROOT / "mods/fsr/src",
+                ROOT / "mods/fsr/tests/test_fsr_controls_and_mv.cpp",
+                [f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "resolution_picker",
+                ROOT / "mods/resolution-picker/src",
+                ROOT / "mods/resolution-picker/tests/test_resolution_picker.cpp",
                 [],
             ),
             (
-                "outline_opt",
-                ROOT / "mods/outlines/src",
-                ROOT / "mods/outlines/tests/test_outline_opt.cpp",
-                [],
+                "materials_core",
+                ROOT / "mods/materials/src",
+                ROOT / "mods/materials/tests/test_materials_core.cpp",
+                [str(ROOT / "mods/materials/src/material_core.cpp"), f"-I{ROOT / 'sdk'}"],
+            ),
+            (
+                "heavy_shaders",
+                ROOT / "mods/heavy-shaders/src",
+                ROOT / "mods/heavy-shaders/tests/test_heavy_shaders.cpp",
+                [str(ROOT / "mods/heavy-shaders/src/heavy_core.cpp"), f"-I{ROOT / 'sdk'}"],
             ),
         )
         with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:

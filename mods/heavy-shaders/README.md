@@ -9,9 +9,10 @@ Standalone clean-room Win64 runtime plugin (`heavy_shaders.dll`, priority `38`, 
    - Welds split hard-edge vertices on a `0.5 mm` grid, deduplicates cyclic triangles, computes signed convex outer edges vs. concave inner creases, detects 3-face sharp outer corners, runs 2-ring inward geodesic propagation (`exp(-edge_len / 0.065)`) so edge wear reaches cleanly 2–10 cm past black ink outlines, computes crevice cavity AO and normalized rest-pose height, and packs smooth area-weighted bent normals into an 8 B/vert `GeoVert8` companion GPU vertex buffer.
    - Automatically extends `mesh_vs` (slot 2) and `part_vs` (slot 3) vertex layouts via DXBC `ISG1` inspection, and cooperates seamlessly with `vehicle-optimization` (`"dt.vehicle_opt"` v1) both when loaded together and in standalone mode.
 
-2. **Pass B/C — Live `HeavyParams` (`cb3`) & 1K BC7 PBR Atlas**:
+2. **Pass B/C — Live `HeavyParams` (`cb3`), 1K BC7 PBR Atlas & v5 3D Grass Blades**:
    - Reflects DXBC `PSV0` for both `space2` samplers (`+2` PBR atlas / `+3` PBR + baked bevels) and `space3` constant buffers (`cb3`).
    - Streams `.dtmat` v2 (BC7) and v1 (RGBA8) atlases with a neutral fallback and pushes the 32-byte `HeavyParams` struct to fragment uniform slot 3 every frame for instant zero-reload toggles.
+   - Defaults to **v5 arching turf-harmonized 3D grass blades** (`grass_vs`, `grass_fs`, `grass_tuft_fs` with 360° tuft splay, Bezier arch silhouette, root weave, sunlit tip glow, and unclipped shrubs) with its own independent live **`Grass` (`On` / `Off`)** toggle.
 
 3. **Pass D — Embedded Screen-Space GTAO + Sun Contact Shadows + Colored Diffuse Bounce**:
    - Four clean-room SM 6.2 shaders compiled via DXC and embedded directly into `heavy_shaders.dll`:
@@ -22,7 +23,7 @@ Standalone clean-room Win64 runtime plugin (`heavy_shaders.dll`, priority `38`, 
 
 4. **Synchronized Live UI, Tuning Strengths & Persistence**:
    - Available in both **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS** (which also exposes compact live strength tuning for `Specular Strength`, `GTAO Strength`, `Contact Shadows`, and `Color Bounce`).
-   - Presets: `Full Heavy` *(default)*, `Target Look (Stock Foliage)`, `Vehicles + AO`, `Vehicles Only`, `Off (Stock)`.
+   - Controls: `Heavy Shaders` preset (`Full Heavy` *(default)*, `Target Look (Stock Foliage)`, `Vehicles + AO`, `Vehicles Only`, `Off (Stock)`), `Master Enable`, `GTAO & Contact`, `Vehicle PBR`, `Edge Wear`, `Glass Polish`, `World Materials`, independent **`Grass`** (`On` / `Off`), and `Outline Polish`.
    - Publishes lightweight `"dt.heavy_shaders"` v1 status service so `outlines.dll` dynamically switches back to its fast optimized paths whenever Heavy Shaders is `Off` or `Outline Polish = Stock`.
    - Persisted atomically to `<game_dir>/dt_heavy_shaders.toml` and overrideable via `DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off`.
 

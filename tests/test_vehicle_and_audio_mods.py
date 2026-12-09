@@ -62,10 +62,15 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             self.skipTest("clang required for C11 header audit")
         src = (
             '#include "sdk/dt_mod_api.h"\n'
+            '#include "sdk/dt_asset_overlay_api.h"\n'
             '#include "sdk/dt_engine_sounds_api.h"\n'
+            '#include "sdk/dt_temporal_mv_api.h"\n'
             '#include "sdk/dt_vehicle_framework_api.h"\n'
             '#include "sdk/dt_vehicle_opt_api.h"\n'
-            'int check_c11(void) { return DT_HOST_API_VERSION + DT_ENGINE_SOUNDS_API_VERSION + DT_VEHICLE_FRAMEWORK_API_VERSION + DT_VEHICLE_OPT_ABI_VERSION; }\n'
+            'int check_c11(void) {\n'
+            '    return DT_HOST_API_VERSION + DT_ASSET_OVERLAY_API_VERSION + DT_ENGINE_SOUNDS_API_VERSION\n'
+            '         + DT_TEMPORAL_MV_API_VERSION + DT_VEHICLE_FRAMEWORK_API_VERSION + DT_VEHICLE_OPT_ABI_VERSION;\n'
+            '}\n'
         )
         proc = subprocess.run(
             ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", f"-I{ROOT}", "-x", "c", "-"],
@@ -96,7 +101,10 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             baja_dll = root / "baja_buggy.dll"
             subprocess.run([sys.executable, str(ROOT / "host/build.py"), "--out", str(host_dll)], check=True)
             subprocess.run([sys.executable, str(ROOT / "mods/engine-sounds/build.py"), "--out", str(eng_dll)], check=True)
-            subprocess.run([sys.executable, str(ROOT / "mods/vehicle-framework/build.py"), "--out", str(vf_dll)], check=True)
+            vf_cmd = [sys.executable, str(ROOT / "mods/vehicle-framework/build.py"), "--out", str(vf_dll)]
+            if not (shutil.which("dxc") or os.environ.get("DT_DXC_PATH")):
+                vf_cmd.append("--allow-stub-shaders")
+            subprocess.run(vf_cmd, check=True)
             subprocess.run([sys.executable, str(ROOT / "mods/s70-skidsteer/build.py"), "--out", str(skid_dll)], check=True)
             subprocess.run([sys.executable, str(ROOT / "mods/baja-buggy/build.py"), "--out", str(baja_dll)], check=True)
 
@@ -222,7 +230,7 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             "s70-skidsteer": {
                 "asset_count": 35,
                 "wav_count": 32,
-                "qh4m": ("skidsteer_compact.qh4m", (27, 34)),
+                "qh4m": ("skidsteer_compact.qh4m", (36, 43)),
             },
             "baja-buggy": {
                 "asset_count": 15,

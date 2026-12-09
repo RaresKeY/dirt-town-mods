@@ -563,9 +563,10 @@ int main() {
     assert(classify_shader_stem("terrain_fs") == scat_terrain);
     assert(classify_shader_stem("mesh_paint_fs") == scat_vehicles);
     assert(classify_shader_stem("tree_fs") == scat_foliage);
-    assert(classify_shader_stem("grass_vs") == scat_foliage);
-    assert(classify_shader_stem("grass_fs") == scat_foliage);
-    assert(classify_shader_stem("grass_tuft_fs") == scat_foliage);
+    assert(classify_shader_stem("log_fs") == scat_foliage);
+    assert(classify_shader_stem("grass_vs") == scat_grass);
+    assert(classify_shader_stem("grass_fs") == scat_grass);
+    assert(classify_shader_stem("grass_tuft_fs") == scat_grass);
     assert(classify_shader_stem("clod_vs") == scat_particles);
     assert(classify_shader_stem("sky_fs") == scat_none);
 
@@ -576,6 +577,7 @@ int main() {
     uni.has_unified_pbr = 1;
     uni.has_unified_procedural = 1;
     uni.has_unified_atlas = 1;
+    assert(uni.toggles.grass == mode_pbr);
     assert(detect_preset(uni.toggles) == preset_combined_pbr);
     assert(any_pbr_enabled(uni.toggles));
     assert(resolve_shader_override(uni, "shaders/terrain_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
@@ -585,10 +587,19 @@ int main() {
     assert(resolve_pack_atlas_path(uni, resolved, sizeof(resolved), always_exists, nullptr));
     assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/materials.dtmat"));
 
-    // Custom mix: procedural ground + 1K vehicles + off foliage + procedural particles.
+    // Independent grass toggle: disable grass while keeping foliage/trees on.
+    uni.toggles.grass = mode_off;
+    assert(detect_preset(uni.toggles) == preset_custom);
+    assert(resolve_shader_override(uni, "shaders/tree_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(!resolve_shader_override(uni, "shaders/grass_vs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(!resolve_shader_override(uni, "shaders/grass_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(!resolve_shader_override(uni, "shaders/grass_tuft_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+
+    // Custom mix: procedural ground + 1K vehicles + off foliage + 1K grass + procedural particles.
     uni.toggles.terrain = mode_procedural;
     uni.toggles.vehicles = mode_pbr;
     uni.toggles.foliage = mode_off;
+    uni.toggles.grass = mode_pbr;
     uni.toggles.particles = mode_procedural;
     assert(detect_preset(uni.toggles) == preset_custom);
     assert(any_pbr_enabled(uni.toggles));
@@ -597,9 +608,10 @@ int main() {
     assert(resolve_shader_override(uni, "shaders/mesh_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
     assert(str_eq(resolved, "C:/Games/Dirt Town/mods/materials/shaders/mesh_fs.dxil"));
     assert(!resolve_shader_override(uni, "shaders/tree_fs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
-    assert(!resolve_shader_override(uni, "shaders/grass_vs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
+    assert(resolve_shader_override(uni, "shaders/grass_vs.dxil", resolved, sizeof(resolved), always_exists, nullptr));
 
-    // Serialize & parse [toggles] roundtrip.
+    // Serialize & parse [toggles] roundtrip (with explicit grass = "off").
+    uni.toggles.grass = mode_off;
     char uni_toml[1024];
     size_t un = serialize_materials_config(uni, uni_toml, sizeof(uni_toml));
     assert(un > 0);
@@ -609,10 +621,27 @@ int main() {
     assert(uni2.toggles.terrain == mode_procedural);
     assert(uni2.toggles.vehicles == mode_pbr);
     assert(uni2.toggles.foliage == mode_off);
+    assert(uni2.toggles.grass == mode_off);
     assert(uni2.toggles.particles == mode_procedural);
+
+    // Legacy TOML without `grass` inherits `foliage` for backward compatibility.
+    const char* legacy_toml = "[toggles]\nterrain = \"pbr\"\nvehicles = \"pbr\"\nfoliage = \"off\"\nparticles = \"pbr\"\n";
+    MaterialState uni_legacy{};
+    reset_state(uni_legacy);
+    assert(parse_materials_config(legacy_toml, strlen(legacy_toml), uni_legacy));
+    assert(uni_legacy.toggles.foliage == mode_off);
+    assert(uni_legacy.toggles.grass == mode_off);
+
+    // Grass alone in 1K PBR still enables atlas loading.
+    apply_preset(uni.toggles, preset_off);
+    uni.toggles.grass = mode_pbr;
+    assert(any_pbr_enabled(uni.toggles));
+    assert(any_shader_enabled(uni.toggles));
+    assert(resolve_pack_atlas_path(uni, resolved, sizeof(resolved), always_exists, nullptr));
 
     // Pure procedural preset disables 1K atlas load.
     apply_preset(uni.toggles, preset_procedural);
+    assert(uni.toggles.grass == mode_off);
     assert(!any_pbr_enabled(uni.toggles));
     assert(!resolve_pack_atlas_path(uni, resolved, sizeof(resolved), always_exists, nullptr));
 
@@ -695,6 +724,7 @@ int main() {
         spec = importlib.util.spec_from_file_location("dt_build_release", ROOT / "scripts/build_release.py")
         assert spec and spec.loader
         br = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = br
         spec.loader.exec_module(br)
 
         manifest = {

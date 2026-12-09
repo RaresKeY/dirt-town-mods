@@ -2331,12 +2331,18 @@ void WIN_ABI imgui_render_hook() {
 
 // ---------- Synchronized Live UI (Settings -> Graphics & MOD SETTINGS -> HEAVY SHADERS) ----------
 
-void commit_config_change(const HeavyConfig& next_cfg, bool world_changed) {
+bool effective_grass_on(const HeavyConfig& c) {
+    return c.master_enable != 0u && c.grass_enable != 0u;
+}
+
+void commit_config_change(const HeavyConfig& next_cfg) {
     {
         SpinGuard guard(g_state_lock);
+        const bool reload_needed = (next_cfg.world_mode != g_rt.cfg.world_mode)
+            || (effective_grass_on(next_cfg) != effective_grass_on(g_rt.cfg));
         g_rt.cfg = next_cfg;
         g_rt.params_seq++;
-        if (world_changed)
+        if (reload_needed)
             g_rt.pending_reload = 1u;
     }
     __atomic_store_n(&g_outline_polish_active, is_outline_polish_active(next_cfg) ? 1u : 0u, __ATOMIC_RELEASE);
@@ -2381,7 +2387,7 @@ void draw_strength_row(Point& origin, float width, float row_height, float combo
                 const bool sel = (diff > -0.005f && diff < 0.005f);
                 if (g_ui_selectable(ch.label, sel, 0, {}) && !sel) {
                     field = ch.value;
-                    commit_config_change(cfg, false);
+                    commit_config_change(cfg);
                 }
                 if (sel) g_ui_default_focus();
             }
@@ -2435,8 +2441,7 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                 if (g_ui_selectable(preset_label(p), sel, 0, {}) && !sel) {
                     HeavyConfig next = cfg;
                     apply_preset(next, p);
-                    const bool world_changed = (next.world_mode != cfg.world_mode);
-                    commit_config_change(next, world_changed);
+                    commit_config_change(next);
                     cfg = next;
                 }
                 if (sel) g_ui_default_focus();
@@ -2462,17 +2467,17 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
             if (g_ui_selectable(on_lbl, is_on, 0, {}) && !is_on) {
                 HeavyConfig next = cfg;
                 next.master_enable = 1u;
-                if (next.pbr_relight == 0u && next.wear_mode == wear_off && next.gtao_mode == gtao_off)
+                if (next.pbr_relight == 0u && next.wear_mode == wear_off
+                    && next.gtao_mode == gtao_off && next.grass_enable == 0u)
                     apply_preset(next, preset_full_heavy);
-                const bool world_changed = (next.world_mode != cfg.world_mode);
-                commit_config_change(next, world_changed);
+                commit_config_change(next);
                 cfg = next;
             }
             if (is_on) g_ui_default_focus();
             if (g_ui_selectable(off_lbl, !is_on, 0, {}) && is_on) {
                 HeavyConfig next = cfg;
                 next.master_enable = 0u;
-                commit_config_change(next, false);
+                commit_config_change(next);
                 cfg = next;
             }
             if (!is_on) g_ui_default_focus();
@@ -2498,7 +2503,7 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                     HeavyConfig next = cfg;
                     next.gtao_mode = m;
                     if (m != gtao_off) next.master_enable = 1u;
-                    commit_config_change(next, false);
+                    commit_config_change(next);
                     cfg = next;
                 }
                 if (sel) g_ui_default_focus();
@@ -2523,14 +2528,14 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                 HeavyConfig next = cfg;
                 next.pbr_relight = 1u;
                 next.master_enable = 1u;
-                commit_config_change(next, false);
+                commit_config_change(next);
                 cfg = next;
             }
             if (is_on) g_ui_default_focus();
             if (g_ui_selectable(off_lbl, !is_on, 0, {}) && is_on) {
                 HeavyConfig next = cfg;
                 next.pbr_relight = 0u;
-                commit_config_change(next, false);
+                commit_config_change(next);
                 cfg = next;
             }
             if (!is_on) g_ui_default_focus();
@@ -2556,7 +2561,7 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                     HeavyConfig next = cfg;
                     next.wear_mode = w;
                     if (w != wear_off) next.master_enable = 1u;
-                    commit_config_change(next, false);
+                    commit_config_change(next);
                     cfg = next;
                 }
                 if (sel) g_ui_default_focus();
@@ -2581,14 +2586,14 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                 HeavyConfig next = cfg;
                 next.glass_enable = 1u;
                 next.master_enable = 1u;
-                commit_config_change(next, false);
+                commit_config_change(next);
                 cfg = next;
             }
             if (is_on) g_ui_default_focus();
             if (g_ui_selectable(off_lbl, !is_on, 0, {}) && is_on) {
                 HeavyConfig next = cfg;
                 next.glass_enable = 0u;
-                commit_config_change(next, false);
+                commit_config_change(next);
                 cfg = next;
             }
             if (!is_on) g_ui_default_focus();
@@ -2613,7 +2618,7 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                 if (g_ui_selectable(world_mode_label(w), sel, 0, {}) && !sel) {
                     HeavyConfig next = cfg;
                     next.world_mode = w;
-                    commit_config_change(next, true);
+                    commit_config_change(next);
                     cfg = next;
                 }
                 if (sel) g_ui_default_focus();
@@ -2624,7 +2629,38 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
     origin.y += row_height;
     g_ui_set_cursor(origin);
 
-    // Row 8: Outline Polish (instant cb3)
+    // Row 8: Grass (independent live toggle for v5 arching 3D grass blades; triggers frame-boundary reload)
+    make_combo_id(cid, id_prefix, "Grass");
+    g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Grass", 0, 0);
+    g_ui_set_cursor({origin.x + width - combo_w, origin.y + row_height * 0.09f});
+    g_ui_set_item_width(combo_w);
+    if (g_ui_begin_combo(cid, cfg.grass_enable ? on_lbl : off_lbl, kComboHeightRegular)) {
+        if (locked) {
+            g_ui_selectable("Locked by DT_HEAVY_SHADERS", false, kSelectableDisabled, {});
+        } else {
+            const bool is_on = (cfg.grass_enable != 0u);
+            if (g_ui_selectable(on_lbl, is_on, 0, {}) && !is_on) {
+                HeavyConfig next = cfg;
+                next.grass_enable = 1u;
+                next.master_enable = 1u;
+                commit_config_change(next);
+                cfg = next;
+            }
+            if (is_on) g_ui_default_focus();
+            if (g_ui_selectable(off_lbl, !is_on, 0, {}) && is_on) {
+                HeavyConfig next = cfg;
+                next.grass_enable = 0u;
+                commit_config_change(next);
+                cfg = next;
+            }
+            if (!is_on) g_ui_default_focus();
+        }
+        g_ui_end_combo();
+    }
+    origin.y += row_height;
+    g_ui_set_cursor(origin);
+
+    // Row 9: Outline Polish (instant cb3)
     make_combo_id(cid, id_prefix, "Outline");
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Outline Polish", 0, 0);
     g_ui_set_cursor({origin.x + width - combo_w, origin.y + row_height * 0.09f});
@@ -2639,7 +2675,7 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
                 if (g_ui_selectable(outline_mode_label(o), sel, 0, {}) && !sel) {
                     HeavyConfig next = cfg;
                     next.outline_mode = o;
-                    commit_config_change(next, false);
+                    commit_config_change(next);
                     cfg = next;
                 }
                 if (sel) g_ui_default_focus();

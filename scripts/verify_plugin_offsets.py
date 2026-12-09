@@ -40,8 +40,28 @@ HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
     "27140130": (0x12675AE, 0x1297860),
 }
 
+HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27184849": (
+        ("render_site_0", 0x7BF612, 0x18152F0),
+        ("render_site_1", 0x7CB05A, 0x18152F0),
+        ("render_site_2", 0x82FF5E, 0x18152F0),
+        ("render_site_3", 0x842363, 0x18152F0),
+        ("title_site", 0x128F9CB, 0x17E1D00),
+        ("pause_end_card_site", 0x125CAEC, 0x1307AE0),
+    ),
+    "27140130": (
+        ("render_site_0", 0x78E8F2, 0x17A1FB0),
+        ("render_site_1", 0x798BDA, 0x17A1FB0),
+        ("render_site_2", 0x7F7508, 0x17A1FB0),
+        ("render_site_3", 0x8083B3, 0x17A1FB0),
+        ("title_site", 0x121D922, 0x176E9C0),
+        ("pause_end_card_site", 0x11F17FC, 0x12950A0),
+    ),
+}
+
 AUDITED_MODS: tuple[str, ...] = (
     "asset-overlay",
+    "baja-buggy",
     "core-optimizations",
     "multiplayer-optimizations",
     "dlss",
@@ -50,6 +70,7 @@ AUDITED_MODS: tuple[str, ...] = (
     "ingame-control",
     "outlines",
     "resolution-picker",
+    "s70-skidsteer",
     "tow-optimization",
     "engine-sounds",
     "vehicle-framework",
@@ -901,18 +922,20 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
     ops, profiles, parse_errors = collect_plugin_ops(build_id)
     errors: list[str] = list(parse_errors)
 
-    # Check host Graphics-row tail hook
+    # Check host Graphics-row tail hook and 6 MOD SETTINGS hooks
     g_call, g_tgt = HOST_GRAPHICS_HOOKS[build_id]
-    g_bytes = pe.read_rva(g_call, 5)
-    if g_bytes is None or g_bytes[0] not in (0xE8, 0xE9):
-        errors.append(f"HOST graphics tail hook @ 0x{g_call:X}: bad opcode {g_bytes.hex() if g_bytes else None}")
-    else:
-        rel = struct.unpack_from("<i", g_bytes, 1)[0]
-        got = (g_call + 5 + rel) & 0xFFFFFFFF
-        if got != g_tgt:
-            errors.append(f"HOST graphics tail hook @ 0x{g_call:X}: expected 0x{g_tgt:X} got 0x{got:X}")
+    host_calls: list[tuple[str, int, int]] = [("graphics_tail", g_call, g_tgt), *HOST_MOD_SETTINGS_HOOKS[build_id]]
+    for label, h_call, h_tgt in host_calls:
+        h_bytes = pe.read_rva(h_call, 5)
+        if h_bytes is None or h_bytes[0] not in (0xE8, 0xE9):
+            errors.append(f"HOST {label} hook @ 0x{h_call:X}: bad opcode {h_bytes.hex() if h_bytes else None}")
+        else:
+            rel = struct.unpack_from("<i", h_bytes, 1)[0]
+            got = (h_call + 5 + rel) & 0xFFFFFFFF
+            if got != h_tgt:
+                errors.append(f"HOST {label} hook @ 0x{h_call:X}: expected 0x{h_tgt:X} got 0x{got:X}")
 
-    # Verify every hook/patch/SDL-thunk op across all 10 plugins against PE bytes
+    # Verify every hook/patch/SDL-thunk op across all audited plugins against PE bytes
     for op in ops:
         if op.kind == "register_graphics_row":
             continue
@@ -992,7 +1015,7 @@ def run_self_test() -> int:
             errs.extend(s_errs)
         errs.extend(check_other_plugin_collisions(ops))
         if len(ops) < 200:
-            errs.append(f"Expected >= 200 ops across all 10 plugins for build {build_id}, got {len(ops)}")
+            errs.append(f"Expected >= 200 ops across all {len(AUDITED_MODS)} plugins for build {build_id}, got {len(ops)}")
         expected_profiles = {
             f"kOverlay{build_id}",
             f"kGrainGpu{build_id}",

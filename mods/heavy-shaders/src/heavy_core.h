@@ -4,7 +4,7 @@
  * Shared between Win64 freestanding heavy_shaders.dll and host ASan+UBSan tests.
  * Handles:
  *   - HeavyParams (cb3, space3, 32 B) & HeavyConfig / presets / dt_heavy_shaders.toml / DT_HEAVY_SHADERS
- *   - Shader stem classification & override routing (vehicle, outline, ground, foliage)
+ *   - Shader stem classification & override routing (vehicle, outline, ground, foliage, grass)
  *   - DXBC PSV0 resource reflection (space2 samplers + space3 cbuffers)
  *   - DXBC ISG1/ISGN vertex input detection for mesh_vs (slot 2 + optional slot 1) & part_vs (slot 3 + optional slot 2)
  *   - SDL3 GPU vertex input state extension & dual-order per-pass companion VB tracking
@@ -75,7 +75,7 @@ struct HeavyParams {
     float world_strength;   // 0.0 (Off/Stock World) or 1.0 (Cohesive 1K World)
     float outline_interior; // 1.0 (Stock) or 0.45 (Editorial Polish)
     float spec_strength;    // 1.0 default
-    float reserved;         // 0.0
+    float grass_strength;   // 0.0 (Off/Stock Grass) or 1.0 (v5 3D Grass Blades)
 };
 static_assert(sizeof(HeavyParams) == 32);
 
@@ -118,7 +118,8 @@ enum HeavyShaderGroup : uint8_t {
     hgrp_vehicle = 1, // mesh*, part*, skin_tex*, skin_vs, tube_vs, glass*
     hgrp_outline = 2, // outline_fs
     hgrp_ground = 3,  // terrain*, rock_fs, sheet_fs, clod*, clump_vs, grain*, g_grain_fs, dust_fs
-    hgrp_foliage = 4, // tree*, log_fs, grass*
+    hgrp_foliage = 4, // tree*, log_fs
+    hgrp_grass = 5,   // grass_vs, grass_fs, grass_tuft_fs
 };
 
 struct HeavyConfig {
@@ -129,7 +130,7 @@ struct HeavyConfig {
     GtaoMode gtao_mode;
     WorldMode world_mode;
     OutlineMode outline_mode;
-    uint8_t reserved;
+    uint8_t grass_enable;
     float spec_strength;    // [0.0..1.5], default 1.0 -> cb3 HeavyParams.spec_strength
     float ao_strength;      // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.ao_strength
     float contact_strength; // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.contact_strength

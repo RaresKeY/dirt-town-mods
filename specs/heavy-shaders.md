@@ -21,7 +21,7 @@ Pushed to fragment uniform slot `3` via `SDL_PushGPUFragmentUniformData` on 3D s
 | `16` | `world_strength` | `0.0` (Stock World) or `1.0` (Cohesive 1K World) |
 | `20` | `outline_interior` | `1.0` (Stock) or `0.45` (Editorial Polish) |
 | `24` | `spec_strength` | User-tunable specular strength `[0.0..1.5]`, `1.0` default |
-| `28` | `reserved` | `0.0` |
+| `28` | `grass_strength` | `0.0` (Off / Stock Grass) or `1.0` (v5 3D Grass Blades) |
 
 ### `"dt.heavy_shaders"` v1 Status Service
 Registered via `DtHostApi::register_service("dt.heavy_shaders", 1, &vtable)` with `struct DtHeavyShadersService { uint32_t abi_version; uint32_t struct_size; uint8_t (*is_outline_polish_active)(void); }`. Backed by a lock-free atomic flag returning `1` iff `master_enable != 0 && outline_mode == outline_editorial`, allowing `outlines.dll` to switch live back to its fast Path 2/2Q/3 pipelines whenever Heavy Shaders is set to `Master = Off` or `Outline Polish = Stock` without restarting the game.
@@ -67,10 +67,11 @@ struct GeoVert8 {
 
 ## 5. Live UI, Presets & Dual-Build Hooks
 
-- Synchronized controls in **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS**, saved atomically to `<game_dir>/dt_heavy_shaders.toml`, overrideable via `DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off`.
-- Presets: `Full Heavy` *(default)*, `Target Look (Stock Foliage)`, `Vehicles + AO`, `Vehicles Only`, `Off (Stock)`.
+- Synchronized controls in **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS**, saved atomically to `<game_dir>/dt_heavy_shaders.toml` (including `[heavy_shaders].grass = true|false`; older TOML files without `grass` derive `grass_enable` from `world == cohesive_1k`), overrideable via `DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off`.
+- Presets: `Full Heavy` *(default, `world = cohesive_1k`, `grass = true`)*, `Target Look (Stock Foliage)` (`world = stock`, `grass = false`), `Vehicles + AO` (`world = ground_only`, `grass = false`), `Vehicles Only` (`world = stock`, `grass = false`), `Off (Stock)`.
 - Compact strength tuning controls in **MOD SETTINGS → HEAVY SHADERS** (`Specular Strength`, `GTAO Strength`, `Contact Shadows`, `Color Bounce`; `0%` / `50%` / `100%` / `150%` plus arbitrary `[0.0..1.5]` floats persisted in `dt_heavy_shaders.toml` as `spec_strength`, `ao_strength`, `contact_strength`, `bounce_strength`).
-- Instant 1-frame updates via `cb3` / `PostApplyCB` for `Master`, `GTAO`, `Vehicle PBR`, `Edge Wear`, `Glass Polish`, `Outline Polish`, and all four tuning strengths; only `World Materials` changes schedule a frame-boundary `ReloadSceneShaders` at `ImGui::Render`.
+- Instant 1-frame updates via `cb3` / `PostApplyCB` for `Master`, `GTAO`, `Vehicle PBR`, `Edge Wear`, `Glass Polish`, `Outline Polish`, and all four tuning strengths; changes to `World Materials` or effective `Grass` (`master_enable && grass_enable`, because `grass_vs.dxil` alters vertex splay/bow geometry) schedule a clean frame-boundary `ReloadSceneShaders` at `ImGui::Render`.
+- **Default v5 Arching 3D Grass Blades**: Built from `veg-grass-blades` (layer 10, `blade_sheet: true`) + `grass_vs.dxil` (360° tuft splay + gravity bow) + `grass_fs.dxil`/`grass_tuft_fs.dxil` (`DT_BLEND_MODE = 9`, `hp_extra.w` grass gate, Bezier arch silhouette, unclipped `scrub_vs` canopy layer 9, root weave layer 15, sunlit tip translucency, and world-locked macro meadow dapple). Can be toggled `On` / `Off` independently of `World Materials`.
 
 | Hook / Patch | Type | Build `27184849` | Build `27140130` |
 |---|---|---|---|

@@ -174,24 +174,29 @@ void test_config_and_presets() {
     EXPECT_NEAR(hp.world_strength, 1.0f, 1e-6);
     EXPECT_NEAR(hp.outline_interior, 0.45f, 1e-6);
     EXPECT_NEAR(hp.spec_strength, 1.0f, 1e-6);
-    EXPECT_NEAR(hp.reserved, 0.0f, 1e-6);
+    EXPECT_NEAR(hp.grass_strength, 1.0f, 1e-6);
+    EXPECT_EQ(cfg.grass_enable, 1u);
 
     apply_preset(cfg, preset_target_look);
     EXPECT_EQ(detect_preset(cfg), preset_target_look);
     EXPECT_EQ(cfg.world_mode, world_stock);
+    EXPECT_EQ(cfg.grass_enable, 0u);
     EXPECT_EQ(cfg.gtao_mode, gtao_fast);
     hp = build_heavy_params(cfg);
     EXPECT_NEAR(hp.world_strength, 0.0f, 1e-6);
+    EXPECT_NEAR(hp.grass_strength, 0.0f, 1e-6);
     EXPECT_NEAR(hp.outline_interior, 0.45f, 1e-6);
 
     apply_preset(cfg, preset_vehicles_ao);
     EXPECT_EQ(detect_preset(cfg), preset_vehicles_ao);
     EXPECT_EQ(cfg.world_mode, world_ground_only);
+    EXPECT_EQ(cfg.grass_enable, 0u);
     EXPECT_EQ(cfg.gtao_mode, gtao_fast);
 
     apply_preset(cfg, preset_vehicles_only);
     EXPECT_EQ(detect_preset(cfg), preset_vehicles_only);
     EXPECT_EQ(cfg.gtao_mode, gtao_off);
+    EXPECT_EQ(cfg.grass_enable, 0u);
     EXPECT_EQ(cfg.outline_mode, outline_stock);
     hp = build_heavy_params(cfg);
     EXPECT_NEAR(hp.outline_interior, 1.0f, 1e-6);
@@ -202,10 +207,16 @@ void test_config_and_presets() {
     EXPECT_NEAR(hp.master_enable, 0.0f, 1e-6);
     EXPECT_NEAR(hp.wear_strength, 0.0f, 1e-6);
     EXPECT_NEAR(hp.pbr_relight, 0.0f, 1e-6);
+    EXPECT_NEAR(hp.grass_strength, 0.0f, 1e-6);
     EXPECT_NEAR(hp.outline_interior, 1.0f, 1e-6);
 
-    // Custom wear levels + tuning strengths + TOML round-trip
+    // Custom wear levels + grass off + tuning strengths + TOML round-trip
     apply_preset(cfg, preset_full_heavy);
+    cfg.grass_enable = 0u;
+    EXPECT_EQ(detect_preset(cfg), preset_custom);
+    hp = build_heavy_params(cfg);
+    EXPECT_NEAR(hp.world_strength, 1.0f, 1e-6);
+    EXPECT_NEAR(hp.grass_strength, 0.0f, 1e-6);
     cfg.wear_mode = wear_heavy;
     cfg.gtao_mode = gtao_ultra;
     cfg.spec_strength = 0.75f;
@@ -270,6 +281,7 @@ void test_config_and_presets() {
     EXPECT_EQ(parsed.glass_enable, cfg.glass_enable);
     EXPECT_EQ(parsed.gtao_mode, cfg.gtao_mode);
     EXPECT_EQ(parsed.world_mode, cfg.world_mode);
+    EXPECT_EQ(parsed.grass_enable, cfg.grass_enable);
     EXPECT_EQ(parsed.outline_mode, cfg.outline_mode);
     EXPECT_NEAR(parsed.spec_strength, 0.75f, 1e-5);
     EXPECT_NEAR(parsed.ao_strength, 1.25f, 1e-5);
@@ -300,6 +312,14 @@ void test_config_and_presets() {
     cfg.master_enable = 0u;
     EXPECT_TRUE(!is_outline_polish_active(cfg));
 
+    // Backward compatibility: older TOML without `grass` derives grass_enable from world_mode
+    const char* legacy_toml = "[heavy_shaders]\nmaster = true\nworld = \"stock\"\n";
+    HeavyConfig legacy{};
+    default_config(legacy);
+    EXPECT_TRUE(parse_heavy_config(legacy_toml, std::strlen(legacy_toml), legacy));
+    EXPECT_EQ(legacy.world_mode, world_stock);
+    EXPECT_EQ(legacy.grass_enable, 0u);
+
     // Environment override tokens
     HeavyConfig env_cfg{};
     EXPECT_TRUE(parse_heavy_env_token("target", 6, env_cfg));
@@ -323,27 +343,50 @@ void test_shader_classification_and_routing() {
     EXPECT_EQ(classify_shader_stem("terrain_fs"), hgrp_ground);
     EXPECT_EQ(classify_shader_stem("grain_fs"), hgrp_ground);
     EXPECT_EQ(classify_shader_stem("tree_fs"), hgrp_foliage);
-    EXPECT_EQ(classify_shader_stem("grass_tuft_fs"), hgrp_foliage);
+    EXPECT_EQ(classify_shader_stem("log_fs"), hgrp_foliage);
+    EXPECT_EQ(classify_shader_stem("grass_vs"), hgrp_grass);
+    EXPECT_EQ(classify_shader_stem("grass_fs"), hgrp_grass);
+    EXPECT_EQ(classify_shader_stem("grass_tuft_fs"), hgrp_grass);
     EXPECT_EQ(classify_shader_stem("sky_fs"), hgrp_none);
 
     HeavyConfig cfg{};
-    apply_preset(cfg, preset_target_look); // Stock world
+    apply_preset(cfg, preset_target_look); // Stock world, Grass Off
     EXPECT_TRUE(should_override_shader_stem(cfg, "mesh_vs"));
     EXPECT_TRUE(should_override_shader_stem(cfg, "mesh_fs"));
     EXPECT_TRUE(should_override_shader_stem(cfg, "outline_fs"));
     EXPECT_TRUE(!should_override_shader_stem(cfg, "terrain_fs"));
     EXPECT_TRUE(!should_override_shader_stem(cfg, "tree_fs"));
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_vs"));
     EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_fs"));
 
-    apply_preset(cfg, preset_vehicles_ao); // Ground only
+    // Independent grass toggle: Stock world + Grass On still overrides grass shaders!
+    cfg.grass_enable = 1u;
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "terrain_fs"));
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "tree_fs"));
+    EXPECT_TRUE(should_override_shader_stem(cfg, "grass_vs"));
+    EXPECT_TRUE(should_override_shader_stem(cfg, "grass_fs"));
+    EXPECT_TRUE(should_override_shader_stem(cfg, "grass_tuft_fs"));
+    // Master Enable Off disables grass vertex/fragment override even if grass_enable=1
+    cfg.master_enable = 0u;
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_vs"));
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_fs"));
+
+    apply_preset(cfg, preset_vehicles_ao); // Ground only, Grass Off
     EXPECT_TRUE(should_override_shader_stem(cfg, "terrain_fs"));
     EXPECT_TRUE(!should_override_shader_stem(cfg, "tree_fs"));
     EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_vs"));
 
-    apply_preset(cfg, preset_full_heavy); // Cohesive 1K
+    apply_preset(cfg, preset_full_heavy); // Cohesive 1K + Grass On
     EXPECT_TRUE(should_override_shader_stem(cfg, "terrain_fs"));
     EXPECT_TRUE(should_override_shader_stem(cfg, "tree_fs"));
     EXPECT_TRUE(should_override_shader_stem(cfg, "grass_vs"));
+    // Independent grass toggle: Cohesive 1K + Grass Off keeps trees/terrain on and disables grass
+    cfg.grass_enable = 0u;
+    EXPECT_TRUE(should_override_shader_stem(cfg, "terrain_fs"));
+    EXPECT_TRUE(should_override_shader_stem(cfg, "tree_fs"));
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_vs"));
+    EXPECT_TRUE(!should_override_shader_stem(cfg, "grass_fs"));
+    cfg.grass_enable = 1u;
 
     auto always_exists = [](const char*, void*) -> bool { return true; };
     char out_path[kMaxPathLen];

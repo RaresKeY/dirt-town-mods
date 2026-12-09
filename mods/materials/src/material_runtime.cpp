@@ -4,7 +4,7 @@
  * Combines 1K PBR materials (hex anti-tiled terrain, vehicles, foliage, motion-locked particles)
  * and pure-HLSL procedural ground shaders in one mod with:
  *   1. Live per-category shader toggles (Ground & Terrain, Vehicles & Props, Foliage & Trees,
- *      Particles & Soil) + one-click presets + instant zero-reload Textures On/Off bypass
+ *      Grass, Particles & Soil) + one-click presets + instant zero-reload Textures On/Off bypass
  *   2. 1K GPU Texture2DArray atlas (materials.dtmat) streaming & automatic fragment-sampler binding
  *   3. Synchronized UI in BOTH Settings -> Graphics AND ESC Pause / Main Menu -> MOD SETTINGS
  */
@@ -1035,6 +1035,22 @@ void scan_external_packs(RuntimeState& rt) {
             continue;
 
         str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
+        size_t manifest_len = 0;
+        const bool has_manifest = str_append(probe_path, sizeof(probe_path), "\\mods\\")
+            && str_append(probe_path, sizeof(probe_path), dir_id)
+            && str_append(probe_path, sizeof(probe_path), "\\mod.toml")
+            && win_read_text_file(probe_path, g_cfg_io_buf, sizeof(g_cfg_io_buf), manifest_len);
+        if (!has_manifest) {
+            str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
+            if (str_append(probe_path, sizeof(probe_path), "\\mods\\")
+                && str_append(probe_path, sizeof(probe_path), dir_id)
+                && str_append(probe_path, sizeof(probe_path), "\\mod.json")
+                && win_file_exists(probe_path, nullptr)) {
+                continue;
+            }
+        }
+
+        str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
         const bool has_sdir = str_append(probe_path, sizeof(probe_path), "\\mods\\")
             && str_append(probe_path, sizeof(probe_path), dir_id)
             && str_append(probe_path, sizeof(probe_path), "\\shaders");
@@ -1045,13 +1061,6 @@ void scan_external_packs(RuntimeState& rt) {
 
         if (shader_count == 0 && !has_atlas)
             continue;
-
-        str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
-        size_t manifest_len = 0;
-        const bool has_manifest = str_append(probe_path, sizeof(probe_path), "\\mods\\")
-            && str_append(probe_path, sizeof(probe_path), dir_id)
-            && str_append(probe_path, sizeof(probe_path), "\\mod.toml")
-            && win_read_text_file(probe_path, g_cfg_io_buf, sizeof(g_cfg_io_buf), manifest_len);
 
         PackEntry entry;
         if (!parse_pack_manifest(has_manifest ? g_cfg_io_buf : nullptr, manifest_len, dir_id, entry))
@@ -1514,7 +1523,7 @@ void draw_material_controls(float row_height, const char* id_prefix) {
         origin.y += row_height;
         g_ui_set_cursor(origin);
 
-        // Rows 3-6: Per-category live shader & material toggles.
+        // Rows 3-7: Per-category live shader & material toggles.
         const bool pbr_ok = g_rt.core.has_unified_pbr != 0;
         const bool proc_ok = g_rt.core.has_unified_procedural != 0;
         draw_category_row(origin, width, row_height, toggle_width, "Ground & Terrain", id_prefix, "Terrain",
@@ -1523,6 +1532,8 @@ void draw_material_controls(float row_height, const char* id_prefix) {
                           g_rt.core.toggles.vehicles, false, pbr_ok);
         draw_category_row(origin, width, row_height, toggle_width, "Foliage & Trees", id_prefix, "Foliage",
                           g_rt.core.toggles.foliage, false, pbr_ok);
+        draw_category_row(origin, width, row_height, toggle_width, "Grass", id_prefix, "Grass",
+                          g_rt.core.toggles.grass, false, pbr_ok);
         draw_category_row(origin, width, row_height, toggle_width, "Particles & Soil", id_prefix, "Particles",
                           g_rt.core.toggles.particles, proc_ok, pbr_ok);
     }
