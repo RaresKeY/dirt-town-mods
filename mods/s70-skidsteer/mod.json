@@ -64,5 +64,31 @@
     "engine-sounds"
   ],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "S70 Compact Skid-Steer Front 3/4 Showcase"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Cab Interior, Glass & Protective Mesh Detail"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Coaxial Lift & Tilt Hydraulic Cylinders"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "4-Pose Boom & Bucket Articulation Proof"
+      },
+      {
+        "path": "media/shot-05.png",
+        "caption": "S70 CAD Parts, Hydraulics & Audio Specs"
+      }
+    ]
+  }
 }

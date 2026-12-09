@@ -11,7 +11,7 @@ try:
 except ImportError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
-from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSettings, QSize, QUrl, Qt
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSettings, QSize, QUrl, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -21,9 +21,13 @@ from PySide6.QtGui import (
     QFont,
     QFontDatabase,
     QFontMetrics,
+    QKeyEvent,
+    QLinearGradient,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +51,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QSplitterHandle,
+    QStackedWidget,
     QStyle,
     QStyleOption,
     QStyleOptionViewItem,
@@ -62,8 +67,11 @@ from core import (
     MOD_KIND_LABELS,
     PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
+    ComparisonPair,
+    GalleryImage,
     GameHealthIssue,
     GameStatus,
+    ModMedia,
     ModPackage,
     ProviderSpec,
     active_conflicts_for,
@@ -80,6 +88,7 @@ from core import (
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    load_loader_media,
     load_overlay_order,
     load_profiles,
     parse_chainload_csv,
@@ -356,6 +365,10 @@ class _ElidedLabel(QLabel):
         super().setText(text)
         self.update()
 
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        sh = super().minimumSizeHint()
+        return QSize(0, sh.height())
+
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         opt = QStyleOption()
@@ -519,6 +532,1010 @@ class _ModItemDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _PixmapCache:
+    """Bounded in-memory cache of loaded QPixmaps keyed by (path, mtime_ns, size)."""
+
+    def __init__(self, max_entries: int = 96) -> None:
+        self._max = max_entries
+        self._raw: dict[tuple[str, int, int], QPixmap] = {}
+
+    def get(self, path: Path | None) -> QPixmap:
+        if path is None:
+            return QPixmap()
+        try:
+            st = path.stat()
+            key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return QPixmap()
+        cached = self._raw.get(key)
+        if cached is not None:
+            return cached
+        pm = QPixmap(str(path))
+        if pm.isNull():
+            return pm
+        if len(self._raw) >= self._max:
+            self._raw.pop(next(iter(self._raw)))
+        self._raw[key] = pm
+        return pm
+
+
+def _fit_rect(bounds: QRectF, img_w: int, img_h: int) -> QRectF:
+    if img_w <= 0 or img_h <= 0 or bounds.width() <= 0 or bounds.height() <= 0:
+        return bounds
+    scale = min(bounds.width() / float(img_w), bounds.height() / float(img_h))
+    w = img_w * scale
+    h = img_h * scale
+    x = bounds.left() + (bounds.width() - w) / 2.0
+    y = bounds.top() + (bounds.height() - h) / 2.0
+    return QRectF(x, y, w, h)
+
+
+class _BannerHeaderWidget(QWidget):
+    """Full-width 1300:372 aspect-preserving mod banner with subtle edge fade and click-to-expand."""
+
+    clicked = Signal()
+
+    def __init__(self, cache: _PixmapCache, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._cache = cache
+        self._path: Path | None = None
+        self._pixmap = QPixmap()
+        self._hovered = False
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(92)
+        self.setMaximumHeight(196)
+        self.setToolTip("Click to view banner full size")
+
+    def set_banner(self, path: Path | None) -> None:
+        self._path = path
+        self._pixmap = self._cache.get(path)
+        self._sync_height()
+        self.update()
+
+    def has_banner(self) -> bool:
+        return not self._pixmap.isNull()
+
+    def _sync_height(self) -> None:
+        w = max(280, self.width())
+        target = int(round(w * 372.0 / 1300.0))
+        clamped = max(92, min(196, target))
+        if self.height() != clamped or self.minimumHeight() != clamped:
+            self.setFixedHeight(clamped)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self._pixmap.isNull():
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 5.0, 5.0)
+        painter.setClipPath(clip)
+        painter.fillRect(rect, QColor("#121212"))
+
+        # Preserve full 1300:372 banner composition without ever clipping baked top/bottom badges
+        target = _fit_rect(rect, self._pixmap.width(), self._pixmap.height())
+        painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+
+        # Subtle bottom edge scrim so banner integrates smoothly into dark surface
+        grad = QLinearGradient(0.0, rect.bottom() - 26.0, 0.0, rect.bottom())
+        grad.setColorAt(0.0, QColor(20, 20, 20, 0))
+        grad.setColorAt(1.0, QColor(20, 20, 20, 95))
+        painter.fillRect(QRectF(rect.left(), rect.bottom() - 26.0, rect.width(), 26.0), grad)
+
+        if self._hovered:
+            badge = QRectF(rect.right() - 88.0, rect.top() + 8.0, 80.0, 22.0)
+            painter.setPen(QPen(QColor(180, 180, 180, 160), 1.0))
+            painter.setBrush(QColor(18, 18, 18, 200))
+            painter.drawRoundedRect(badge, 4.0, 4.0)
+            f = QFont(self.font())
+            f.setPointSizeF(8.0)
+            f.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(f)
+            painter.setPen(QColor("#f0f0f0"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "Expand")
+
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor("#4c4c4c" if self._hovered else "#2f2f2f"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect, 5.0, 5.0)
+
+
+class _HeroPreviewWidget(QWidget):
+    """Aspect-ratio-preserving main image preview stage; click to open full-size Lightbox."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        cache: _PixmapCache,
+        *,
+        min_height: int = 190,
+        max_height: int = 310,
+        fill_available: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cache = cache
+        self._pixmap = QPixmap()
+        self._hovered = False
+        self._min_h = min_height
+        self._max_h = max_height
+        self._fill_available = fill_available
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        if not fill_available:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            self.setMinimumWidth(0)
+            self.setMinimumHeight(min_height)
+            self.setMaximumHeight(max_height)
+            self.setToolTip("Click to open full-size Lightbox viewer")
+        else:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_image(self, path: Path | None) -> None:
+        self._pixmap = self._cache.get(path)
+        self._sync_height()
+        self.update()
+
+    def _sync_height(self) -> None:
+        if self._fill_available:
+            return
+        w = max(340, self.width())
+        target = int(round(w * 9.0 / 16.0))
+        clamped = max(self._min_h, min(self._max_h, target))
+        if self.height() != clamped or self.minimumHeight() != clamped:
+            self.setFixedHeight(clamped)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if not self._fill_available and event.button() == Qt.MouseButton.LeftButton and not self._pixmap.isNull():
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 4.0, 4.0)
+        painter.setClipPath(clip)
+        painter.fillRect(rect, QColor("#111111"))
+
+        if not self._pixmap.isNull():
+            target = _fit_rect(rect, self._pixmap.width(), self._pixmap.height())
+            painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
+
+            if self._hovered and not self._fill_available:
+                badge = QRectF(rect.right() - 104.0, rect.bottom() - 30.0, 96.0, 22.0)
+                painter.setPen(QPen(QColor(180, 180, 180, 150), 1.0))
+                painter.setBrush(QColor(16, 16, 16, 210))
+                painter.drawRoundedRect(badge, 4.0, 4.0)
+                f = QFont(self.font())
+                f.setPointSizeF(8.0)
+                f.setWeight(QFont.Weight.DemiBold)
+                painter.setFont(f)
+                painter.setPen(QColor("#f0f0f0"))
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "View full size")
+
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor("#484848" if (self._hovered and not self._fill_available) else "#2b2b2b"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect, 4.0, 4.0)
+
+
+class _ComparisonSliderWidget(QWidget):
+    """Nexus-style interactive before/after split comparison slider (drag, click, Left/Right keys)."""
+
+    ratioChanged = Signal(float)
+
+    def __init__(
+        self,
+        cache: _PixmapCache,
+        *,
+        min_height: int = 210,
+        max_height: int = 330,
+        fill_available: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cache = cache
+        self._pair: ComparisonPair | None = None
+        self._before_pm = QPixmap()
+        self._after_pm = QPixmap()
+        self._ratio: float = 0.5
+        self._dragging = False
+        self._hovered = False
+        self._min_h = min_height
+        self._max_h = max_height
+        self._fill_available = fill_available
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+        self.setAccessibleName("Before and after image comparison slider")
+        self.setToolTip("Drag or click to compare Before vs After · Left/Right arrow keys adjust split")
+        if not fill_available:
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            self.setMinimumWidth(0)
+            self.setMinimumHeight(min_height)
+            self.setMaximumHeight(max_height)
+        else:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    @property
+    def ratio(self) -> float:
+        return self._ratio
+
+    def set_ratio(self, value: float) -> None:
+        clamped = max(0.0, min(1.0, float(value)))
+        if abs(clamped - self._ratio) < 1e-6:
+            return
+        self._ratio = clamped
+        self.ratioChanged.emit(self._ratio)
+        self.update()
+
+    def set_pair(self, pair: ComparisonPair | None, *, reset_ratio: bool = True) -> None:
+        self._pair = pair
+        if pair is None:
+            self._before_pm = QPixmap()
+            self._after_pm = QPixmap()
+        else:
+            self._before_pm = self._cache.get(pair.before_path)
+            self._after_pm = self._cache.get(pair.after_path)
+        if reset_ratio:
+            self._ratio = 0.5
+        self._sync_height()
+        self.update()
+
+    def _sync_height(self) -> None:
+        if self._fill_available:
+            return
+        w = max(340, self.width())
+        target = int(round(w * 9.0 / 16.0))
+        clamped = max(self._min_h, min(self._max_h, target))
+        if self.height() != clamped or self.minimumHeight() != clamped:
+            self.setFixedHeight(clamped)
+
+    def _image_rect(self) -> QRectF:
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        ref = self._after_pm if not self._after_pm.isNull() else self._before_pm
+        if ref.isNull():
+            return outer
+        return _fit_rect(outer, ref.width(), ref.height())
+
+    def _update_ratio_from_x(self, x: float) -> None:
+        img_rect = self._image_rect()
+        if img_rect.width() <= 1.0:
+            return
+        self.set_ratio((x - img_rect.left()) / img_rect.width())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self._update_ratio_from_x(event.position().x())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._dragging:
+            self._update_ratio_from_x(event.position().x())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        step = 0.01 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 0.05
+        key = event.key()
+        if key == Qt.Key.Key_Left:
+            self.set_ratio(self._ratio - step)
+            event.accept()
+        elif key == Qt.Key.Key_Right:
+            self.set_ratio(self._ratio + step)
+            event.accept()
+        elif key == Qt.Key.Key_Home:
+            self.set_ratio(0.0)
+            event.accept()
+        elif key == Qt.Key.Key_End:
+            self.set_ratio(1.0)
+            event.accept()
+        elif key == Qt.Key.Key_Space:
+            self.set_ratio(0.5)
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(outer, 4.0, 4.0)
+        painter.setClipPath(clip)
+        painter.fillRect(outer, QColor("#111111"))
+
+        if self._before_pm.isNull() or self._after_pm.isNull() or self._pair is None:
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor("#2b2b2b"), 1.0))
+            painter.drawRoundedRect(outer, 4.0, 4.0)
+            return
+
+        img_rect = self._image_rect()
+        split_x = img_rect.left() + img_rect.width() * self._ratio
+
+        # Full After image on right/base
+        painter.drawPixmap(img_rect, self._after_pm, QRectF(self._after_pm.rect()))
+
+        # Clipped Before image on left [img_rect.left(), split_x]
+        painter.save()
+        left_clip = QRectF(img_rect.left(), img_rect.top(), max(0.0, split_x - img_rect.left()), img_rect.height())
+        painter.setClipRect(left_clip, Qt.ClipOperation.IntersectClip)
+        painter.drawPixmap(img_rect, self._before_pm, QRectF(self._before_pm.rect()))
+        painter.restore()
+
+        # Crisp Before / After corner pills (auto-hide if divider crosses over them)
+        pill_font = QFont(self.font())
+        pill_font.setPointSizeF(8.0)
+        pill_font.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(pill_font)
+        pad_x = 9.0
+        pill_h = 22.0
+        pill_y = img_rect.top() + 8.0
+
+        before_txt = self._pair.before_label
+        bw = float(fm.horizontalAdvance(before_txt)) + pad_x * 2.0
+        before_pill = QRectF(img_rect.left() + 8.0, pill_y, bw, pill_h)
+        if split_x > before_pill.right() + 6.0:
+            painter.setPen(QPen(QColor(255, 255, 255, 65), 1.0))
+            painter.setBrush(QColor(16, 16, 16, 205))
+            painter.drawRoundedRect(before_pill, 4.0, 4.0)
+            painter.setFont(pill_font)
+            painter.setPen(QColor("#eaeaea"))
+            painter.drawText(before_pill, Qt.AlignmentFlag.AlignCenter, before_txt)
+
+        after_txt = self._pair.after_label
+        aw = float(fm.horizontalAdvance(after_txt)) + pad_x * 2.0 + 10.0
+        after_pill = QRectF(img_rect.right() - aw - 8.0, pill_y, aw, pill_h)
+        if split_x < after_pill.left() - 6.0:
+            painter.setPen(QPen(QColor(143, 194, 157, 130), 1.0))
+            painter.setBrush(QColor(16, 22, 18, 215))
+            painter.drawRoundedRect(after_pill, 4.0, 4.0)
+            # Subtle green indicator dot for After
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#8fc29d"))
+            painter.drawEllipse(QRectF(after_pill.left() + 7.0, after_pill.center().y() - 3.0, 6.0, 6.0))
+            painter.setFont(pill_font)
+            painter.setPen(QColor("#eef7f0"))
+            txt_rect = QRectF(after_pill.left() + 14.0, after_pill.top(), after_pill.width() - 18.0, after_pill.height())
+            painter.drawText(txt_rect, Qt.AlignmentFlag.AlignCenter, after_txt)
+
+        # Divider shadow + crisp vertical rule
+        active_col = QColor("#8fc29d") if (self._dragging or self.hasFocus()) else QColor("#f2f2f2")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 140))
+        painter.drawRect(QRectF(split_x - 2.0, img_rect.top(), 4.0, img_rect.height()))
+        painter.setBrush(active_col)
+        painter.drawRect(QRectF(split_x - 1.0, img_rect.top(), 2.0, img_rect.height()))
+
+        # Circular centered < > grab handle
+        cy = img_rect.center().y()
+        hr = 15.0
+        handle = QRectF(split_x - hr, cy - hr, hr * 2.0, hr * 2.0)
+        painter.setPen(QPen(QColor(0, 0, 0, 150), 2.5))
+        painter.setBrush(QColor(22, 22, 22, 232))
+        painter.drawEllipse(handle)
+        painter.setPen(QPen(active_col, 1.6))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(handle)
+
+        # Left & right chevrons inside handle
+        chev_pen = QPen(active_col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(chev_pen)
+        left_ch = QPainterPath()
+        left_ch.moveTo(split_x - 4.0, cy - 4.5)
+        left_ch.lineTo(split_x - 8.5, cy)
+        left_ch.lineTo(split_x - 4.0, cy + 4.5)
+        painter.drawPath(left_ch)
+        right_ch = QPainterPath()
+        right_ch.moveTo(split_x + 4.0, cy - 4.5)
+        right_ch.lineTo(split_x + 8.5, cy)
+        right_ch.lineTo(split_x + 4.0, cy + 4.5)
+        painter.drawPath(right_ch)
+
+        painter.setClipping(False)
+        border_col = QColor("#8fc29d") if self.hasFocus() else (QColor("#4a4a4a") if self._hovered else QColor("#2b2b2b"))
+        painter.setPen(QPen(border_col, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(outer, 4.0, 4.0)
+
+
+class _ThumbnailButton(QWidget):
+    """Compact 96x54 gallery thumbnail tile with active border and hover state."""
+
+    clicked = Signal(int)
+    doubleClicked = Signal(int)
+
+    def __init__(self, index: int, img: GalleryImage, cache: _PixmapCache, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.index = index
+        self.image = img
+        self._pixmap = cache.get(img.path)
+        self._active = False
+        self._hovered = False
+        self.setFixedSize(96, 54)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(img.caption or img.rel_path)
+
+    def set_active(self, active: bool) -> None:
+        if self._active != active:
+            self._active = active
+            self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.index)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit(self.index)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 3.5, 3.5)
+        painter.setClipPath(clip)
+        painter.fillRect(rect, QColor("#111111"))
+
+        if not self._pixmap.isNull():
+            scale = max(rect.width() / float(self._pixmap.width()), rect.height() / float(self._pixmap.height()))
+            dw = self._pixmap.width() * scale
+            dh = self._pixmap.height() * scale
+            dx = rect.left() + (rect.width() - dw) / 2.0
+            dy = rect.top() + (rect.height() - dh) / 2.0
+            painter.drawPixmap(QRectF(dx, dy, dw, dh), self._pixmap, QRectF(self._pixmap.rect()))
+
+        painter.setClipping(False)
+        if self._active:
+            painter.setPen(QPen(QColor("#8fc29d"), 2.0))
+        elif self._hovered:
+            painter.setPen(QPen(QColor("#787878"), 1.25))
+        else:
+            painter.setPen(QPen(QColor("#303030"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect, 3.5, 3.5)
+
+
+class MediaLightboxDialog(QDialog):
+    """Full-size dark modal viewer for gallery images (Prev/Next/Esc) and interactive comparisons."""
+
+    def __init__(
+        self,
+        title: str,
+        items: list[GalleryImage],
+        comparisons: list[ComparisonPair],
+        cache: _PixmapCache,
+        *,
+        start_mode: str = "gallery",
+        start_index: int = 0,
+        start_comparison: int = 0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("lightboxDialog")
+        self.setWindowTitle(f"{title} — Media Viewer")
+        self.setModal(True)
+        self.resize(1040, 680)
+        self.setMinimumSize(680, 460)
+        self.setStyleSheet(STYLE)
+
+        self._title = title
+        self._items = list(items)
+        self._comparisons = list(comparisons)
+        self._cache = cache
+        self._mode = "compare" if (start_mode == "compare" and self._comparisons) else "gallery"
+        self._index = max(0, min(start_index, len(self._items) - 1)) if self._items else 0
+        self._cmp_index = max(0, min(start_comparison, len(self._comparisons) - 1)) if self._comparisons else 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        bar = QFrame(objectName="lightboxBar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(14, 8, 14, 8)
+        bl.setSpacing(8)
+        self.title_lbl = _ElidedLabel(title, objectName="modTitle")
+        bl.addWidget(self.title_lbl, 1)
+
+        self.counter_lbl = QLabel("", objectName="headerMeta")
+        bl.addWidget(self.counter_lbl)
+
+        self.gallery_mode_btn = QPushButton("Images", objectName="mediaTabBtn")
+        self.gallery_mode_btn.clicked.connect(lambda: self.set_mode("gallery"))
+        self.compare_mode_btn = QPushButton("Compare", objectName="mediaTabBtn")
+        self.compare_mode_btn.setProperty("compareAccent", True)
+        self.compare_mode_btn.clicked.connect(lambda: self.set_mode("compare"))
+        if self._items and self._comparisons:
+            bl.addWidget(self.gallery_mode_btn)
+            bl.addWidget(self.compare_mode_btn)
+
+        close_btn = QPushButton("Close", objectName="compactBtn")
+        close_btn.setFixedHeight(26)
+        close_btn.clicked.connect(self.accept)
+        bl.addWidget(close_btn)
+        root.addWidget(bar)
+
+        stage_wrap = QWidget(objectName="transparent")
+        swl = QVBoxLayout(stage_wrap)
+        swl.setContentsMargins(14, 12, 14, 12)
+        swl.setSpacing(0)
+        self.stack = QStackedWidget()
+        self.image_view = _HeroPreviewWidget(cache, fill_available=True)
+        self.slider_view = _ComparisonSliderWidget(cache, fill_available=True)
+        self.stack.addWidget(self.image_view)
+        self.stack.addWidget(self.slider_view)
+        swl.addWidget(self.stack, 1)
+        root.addWidget(stage_wrap, 1)
+
+        footer = QFrame(objectName="lightboxFooter")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(14, 8, 14, 8)
+        fl.setSpacing(10)
+        self.prev_btn = QPushButton("← Prev", objectName="compactBtn")
+        self.prev_btn.setFixedHeight(28)
+        self.prev_btn.clicked.connect(self.prev_item)
+        fl.addWidget(self.prev_btn)
+
+        self.caption_lbl = _ElidedLabel("", objectName="mediaCaption")
+        self.caption_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        fl.addWidget(self.caption_lbl, 1)
+
+        self.next_btn = QPushButton("Next →", objectName="compactBtn")
+        self.next_btn.setFixedHeight(28)
+        self.next_btn.clicked.connect(self.next_item)
+        fl.addWidget(self.next_btn)
+        root.addWidget(footer)
+
+        self._sync_view()
+
+    def _repolish(self, w: QWidget) -> None:
+        w.style().unpolish(w)
+        w.style().polish(w)
+        w.update()
+
+    def set_mode(self, mode: str) -> None:
+        if mode == "compare" and self._comparisons:
+            self._mode = "compare"
+        elif self._items:
+            self._mode = "gallery"
+        self._sync_view()
+
+    def prev_item(self) -> None:
+        if self._mode == "compare" and len(self._comparisons) > 1:
+            self._cmp_index = (self._cmp_index - 1) % len(self._comparisons)
+            self._sync_view()
+        elif self._mode == "gallery" and len(self._items) > 1:
+            self._index = (self._index - 1) % len(self._items)
+            self._sync_view()
+
+    def next_item(self) -> None:
+        if self._mode == "compare" and len(self._comparisons) > 1:
+            self._cmp_index = (self._cmp_index + 1) % len(self._comparisons)
+            self._sync_view()
+        elif self._mode == "gallery" and len(self._items) > 1:
+            self._index = (self._index + 1) % len(self._items)
+            self._sync_view()
+
+    def _sync_view(self) -> None:
+        self.gallery_mode_btn.setProperty("active", self._mode == "gallery")
+        self.compare_mode_btn.setProperty("active", self._mode == "compare")
+        self._repolish(self.gallery_mode_btn)
+        self._repolish(self.compare_mode_btn)
+
+        if self._mode == "compare" and self._comparisons:
+            pair = self._comparisons[self._cmp_index]
+            self.stack.setCurrentWidget(self.slider_view)
+            self.slider_view.set_pair(pair, reset_ratio=False)
+            self.counter_lbl.setText(f"Comparison {self._cmp_index + 1} / {len(self._comparisons)}")
+            self.caption_lbl.setText(
+                f"{pair.title}  ·  Drag divider or use Left / Right keys ({pair.before_label} vs {pair.after_label})"
+            )
+            multi = len(self._comparisons) > 1
+            self.prev_btn.setEnabled(multi)
+            self.next_btn.setEnabled(multi)
+        elif self._items:
+            item = self._items[self._index]
+            self.stack.setCurrentWidget(self.image_view)
+            self.image_view.set_image(item.path)
+            self.counter_lbl.setText(f"{self._index + 1} / {len(self._items)}")
+            self.caption_lbl.setText(item.caption or item.rel_path)
+            multi = len(self._items) > 1
+            self.prev_btn.setEnabled(multi)
+            self.next_btn.setEnabled(multi)
+        else:
+            self.counter_lbl.setText("")
+            self.caption_lbl.setText("")
+            self.prev_btn.setEnabled(False)
+            self.next_btn.setEnabled(False)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.accept()
+            return
+        if self._mode == "gallery":
+            if event.key() == Qt.Key.Key_Left:
+                self.prev_item()
+                return
+            if event.key() == Qt.Key.Key_Right:
+                self.next_item()
+                return
+        super().keyPressEvent(event)
+
+
+class _MediaShowcaseWidget(QFrame):
+    """Nexus-style mod showcase: Cover preview, Interactive Comparison Slider, and More Images strip."""
+
+    def __init__(self, cache: _PixmapCache, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("mediaBox")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        self._cache = cache
+        self._title = ""
+        self._media: ModMedia | None = None
+        self._gallery_items: list[GalleryImage] = []
+        self._comparisons: list[ComparisonPair] = []
+        self._thumb_buttons: list[_ThumbnailButton] = []
+        self._pair_buttons: list[QPushButton] = []
+        self._mode = "gallery"
+        self._selected_index = 0
+        self._selected_cmp = 0
+        self._collapsed = False
+        self._scroll_filters: list[_QuietScrollFilter] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(9, 7, 9, 8)
+        lay.setSpacing(6)
+
+        # Compact Header Row: Cover / Compare tabs + Fullscreen + Collapse toggle
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(5)
+
+        self.cover_tab_btn = QPushButton("Cover & Gallery", objectName="mediaTabBtn")
+        self.cover_tab_btn.setFixedHeight(24)
+        self.cover_tab_btn.clicked.connect(lambda: self.set_mode("gallery"))
+        top.addWidget(self.cover_tab_btn)
+
+        self.compare_tab_btn = QPushButton("Compare", objectName="mediaTabBtn")
+        self.compare_tab_btn.setProperty("compareAccent", True)
+        self.compare_tab_btn.setFixedHeight(24)
+        self.compare_tab_btn.clicked.connect(lambda: self.set_mode("compare"))
+        top.addWidget(self.compare_tab_btn)
+
+        top.addStretch(1)
+
+        self.lightbox_btn = QPushButton("Lightbox", objectName="compactBtn")
+        self.lightbox_btn.setFixedHeight(24)
+        self.lightbox_btn.setToolTip("Open current image or comparison in full-size viewer")
+        self.lightbox_btn.clicked.connect(self.open_lightbox)
+        top.addWidget(self.lightbox_btn)
+
+        self.collapse_btn = QPushButton("Hide", objectName="compactBtn")
+        self.collapse_btn.setFixedHeight(24)
+        self.collapse_btn.setToolTip("Collapse or expand the media gallery")
+        self.collapse_btn.clicked.connect(self.toggle_collapsed)
+        top.addWidget(self.collapse_btn)
+        lay.addLayout(top)
+
+        self.body_widget = QWidget(objectName="transparent")
+        bl = QVBoxLayout(self.body_widget)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(6)
+
+        # Pair Switcher Row (shown only when mode == compare and > 1 comparison pair)
+        self.pair_bar = QScrollArea(objectName="thumbScroll")
+        self.pair_bar.setFrameShape(QFrame.Shape.NoFrame)
+        self.pair_bar.setWidgetResizable(True)
+        self.pair_bar.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.pair_bar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.pair_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.pair_bar.setMinimumWidth(0)
+        self.pair_bar.setFixedHeight(26)
+        self._pair_inner = QWidget(objectName="thumbStrip")
+        self.pair_layout = QHBoxLayout(self._pair_inner)
+        self.pair_layout.setContentsMargins(0, 0, 0, 2)
+        self.pair_layout.setSpacing(4)
+        self.pair_bar.setWidget(self._pair_inner)
+        self.pair_bar.setVisible(False)
+        bl.addWidget(self.pair_bar)
+
+        # Stage Stack: Gallery Preview or Interactive Before/After Comparison Slider
+        self.stage_stack = QStackedWidget()
+        self.stage_stack.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.stage_stack.setMinimumWidth(0)
+        self.hero_preview = _HeroPreviewWidget(cache, min_height=165, max_height=248)
+        self.hero_preview.clicked.connect(self.open_lightbox)
+        self.comparison_slider = _ComparisonSliderWidget(cache, min_height=175, max_height=252)
+        self.stage_stack.addWidget(self.hero_preview)
+        self.stage_stack.addWidget(self.comparison_slider)
+        bl.addWidget(self.stage_stack)
+
+        # Caption / interaction hint
+        self.caption_lbl = _ElidedLabel("", objectName="mediaCaption")
+        self.caption_lbl.setMinimumWidth(0)
+        bl.addWidget(self.caption_lbl)
+
+        # Horizontal Scrollable Thumbnail Strip ("More Images")
+        self.thumb_scroll = QScrollArea(objectName="thumbScroll")
+        self.thumb_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.thumb_scroll.setWidgetResizable(True)
+        self.thumb_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.thumb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.thumb_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.thumb_scroll.setMinimumWidth(0)
+        self.thumb_scroll.setFixedHeight(66)
+        self._scroll_filters.append(_QuietScrollFilter(self.thumb_scroll, self.thumb_scroll.horizontalScrollBar()))
+
+        self.thumb_container = QWidget(objectName="thumbStrip")
+        self.thumb_layout = QHBoxLayout(self.thumb_container)
+        self.thumb_layout.setContentsMargins(0, 2, 0, 4)
+        self.thumb_layout.setSpacing(6)
+        self.thumb_layout.addStretch(1)
+        self.thumb_scroll.setWidget(self.thumb_container)
+        bl.addWidget(self.thumb_scroll)
+
+        lay.addWidget(self.body_widget)
+
+    def _repolish(self, w: QWidget) -> None:
+        w.style().unpolish(w)
+        w.style().polish(w)
+        w.update()
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_media(self, title: str, media: ModMedia | None) -> bool:
+        """Bind a ModMedia payload; returns True if showcase has displayable content."""
+        self._title = title
+        self._media = media
+        self._gallery_items = list(media.gallery_with_cover()) if media is not None else []
+        self._comparisons = list(media.comparisons) if media is not None else []
+        self._selected_index = 0
+        self._selected_cmp = 0
+
+        has_content = bool(self._gallery_items or self._comparisons)
+        if not has_content:
+            self._clear_thumbs()
+            self._clear_pair_buttons()
+            return False
+
+        # Rebuild thumbnails
+        self._clear_thumbs()
+        for idx, img in enumerate(self._gallery_items):
+            btn = _ThumbnailButton(idx, img, self._cache, self.thumb_container)
+            btn.clicked.connect(self.select_gallery_index)
+            btn.doubleClicked.connect(self._on_thumb_double_clicked)
+            self.thumb_layout.insertWidget(self.thumb_layout.count() - 1, btn)
+            self._thumb_buttons.append(btn)
+        self.thumb_scroll.setVisible(len(self._gallery_items) > 1)
+
+        # Rebuild comparison pair switcher buttons
+        self._clear_pair_buttons()
+        for idx, pair in enumerate(self._comparisons):
+            pbtn = QPushButton(pair.title, objectName="mediaPairBtn")
+            pbtn.setFixedHeight(22)
+            pbtn.clicked.connect(lambda _chk=False, i=idx: self.select_comparison_index(i))
+            self.pair_layout.addWidget(pbtn)
+            self._pair_buttons.append(pbtn)
+        if self._pair_buttons:
+            self.pair_layout.addStretch(1)
+
+        # Update tab labels & visibility
+        img_cnt = len(self._gallery_items)
+        self.cover_tab_btn.setText(f"Images ({img_cnt})" if img_cnt > 1 else "Cover")
+        self.cover_tab_btn.setVisible(bool(self._gallery_items))
+
+        cmp_cnt = len(self._comparisons)
+        self.compare_tab_btn.setText(f"Compare ({cmp_cnt})" if cmp_cnt > 1 else "Compare")
+        self.compare_tab_btn.setVisible(cmp_cnt > 0)
+
+        self._mode = "gallery" if self._gallery_items else "compare"
+        self._sync_stage()
+        return True
+
+    def _clear_thumbs(self) -> None:
+        for btn in self._thumb_buttons:
+            btn.hide()
+            btn.setParent(None)
+            btn.deleteLater()
+        self._thumb_buttons.clear()
+
+    def _clear_pair_buttons(self) -> None:
+        while self.pair_layout.count():
+            item = self.pair_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._pair_buttons.clear()
+
+    def toggle_collapsed(self) -> None:
+        self._collapsed = not self._collapsed
+        self.body_widget.setVisible(not self._collapsed)
+        self.collapse_btn.setText("Show" if self._collapsed else "Hide")
+
+    def set_mode(self, mode: str) -> None:
+        if mode == "compare" and self._comparisons:
+            self._mode = "compare"
+        elif self._gallery_items:
+            self._mode = "gallery"
+        if self._collapsed:
+            self.toggle_collapsed()
+        self._sync_stage()
+
+    def select_gallery_index(self, index: int) -> None:
+        if 0 <= index < len(self._gallery_items):
+            self._selected_index = index
+            self._mode = "gallery"
+            if self._collapsed:
+                self.toggle_collapsed()
+            self._sync_stage()
+
+    def _on_thumb_double_clicked(self, index: int) -> None:
+        self.select_gallery_index(index)
+        self.open_lightbox()
+
+    def select_comparison_index(self, index: int) -> None:
+        if 0 <= index < len(self._comparisons):
+            self._selected_cmp = index
+            self._mode = "compare"
+            self._sync_stage()
+
+    def _sync_stage(self) -> None:
+        is_cmp = self._mode == "compare" and bool(self._comparisons)
+        self.cover_tab_btn.setProperty("active", not is_cmp)
+        self.compare_tab_btn.setProperty("active", is_cmp)
+        self._repolish(self.cover_tab_btn)
+        self._repolish(self.compare_tab_btn)
+
+        self.pair_bar.setVisible(is_cmp and len(self._comparisons) > 1)
+        for idx, pbtn in enumerate(self._pair_buttons):
+            pbtn.setProperty("active", idx == self._selected_cmp)
+            self._repolish(pbtn)
+
+        for idx, btn in enumerate(self._thumb_buttons):
+            btn.set_active((not is_cmp) and idx == self._selected_index)
+
+        if is_cmp:
+            pair = self._comparisons[self._selected_cmp]
+            self.stage_stack.setCurrentWidget(self.comparison_slider)
+            self.comparison_slider.set_pair(pair, reset_ratio=True)
+            self.caption_lbl.setText(
+                f"{pair.title}  ·  Drag divider or press ← / → ({pair.before_label} vs {pair.after_label})"
+            )
+        elif self._gallery_items:
+            img = self._gallery_items[self._selected_index]
+            self.stage_stack.setCurrentWidget(self.hero_preview)
+            self.hero_preview.set_image(img.path)
+            cap = img.caption or img.rel_path
+            self.caption_lbl.setText(f"{cap}  ({self._selected_index + 1} / {len(self._gallery_items)})")
+
+    def create_lightbox(self, *, start_banner: Path | None = None) -> MediaLightboxDialog | None:
+        items = list(self._gallery_items)
+        start_idx = self._selected_index
+        mode = self._mode
+        if start_banner is not None:
+            banner_item = GalleryImage(path=start_banner, rel_path=start_banner.name, caption=f"{self._title} — Banner")
+            items = [banner_item] + items
+            start_idx = 0
+            mode = "gallery"
+        if not items and not self._comparisons:
+            return None
+        return MediaLightboxDialog(
+            self._title or "Media Viewer",
+            items,
+            self._comparisons,
+            self._cache,
+            start_mode=mode,
+            start_index=start_idx,
+            start_comparison=self._selected_cmp,
+            parent=self.window(),
+        )
+
+    def open_lightbox(self) -> None:
+        dlg = self.create_lightbox()
+        if dlg is not None:
+            dlg.exec()
+
+
 class ConfigEditorDialog(QDialog):
     """Modal dark-themed text editor for mod .toml / .ini / .cfg files with atomic save."""
 
@@ -676,9 +1693,13 @@ class Window(QMainWindow):
         self._scroll_filters: list[_QuietScrollFilter] = []
         self.health_action_buttons: dict[str, QPushButton] = {}
         self._overlay_conflict_items: list[dict] = []
+        self._pixmap_cache = _PixmapCache()
+        self._loader_media: ModMedia | None = load_loader_media(self.loader_dir)
+        self._active_banner_path: Path | None = None
+        self._active_media_key: tuple[str, int] | None = None
 
         self.setWindowTitle("Dirt Town Native Mod Loader")
-        self.resize(1060, 720)
+        self.resize(1120, 780)
         self.setMinimumSize(780, 580)
         self.setStyleSheet(STYLE)
         self.setAcceptDrops(True)
@@ -776,6 +1797,12 @@ class Window(QMainWindow):
         fields.setContentsMargins(14, 10, 14, 10)
         fields.setSpacing(7)
 
+        # Mod / Loader Banner Header (hidden automatically when a mod provides no banner)
+        self.banner_widget = _BannerHeaderWidget(self._pixmap_cache)
+        self.banner_widget.setVisible(False)
+        self.banner_widget.clicked.connect(self._on_banner_clicked)
+        fields.addWidget(self.banner_widget)
+
         # Selected Mod Header + Category Pill + State Pill + Edit Config Button
         mod_top = QHBoxLayout()
         mod_top.setContentsMargins(0, 0, 0, 0)
@@ -805,6 +1832,11 @@ class Window(QMainWindow):
         self.summary.setWordWrap(True)
         self.summary.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         fields.addWidget(self.summary)
+
+        # Nexus-Style Media Showcase: Cover, Interactive Before/After Comparison Slider & More Images Strip
+        self.media_showcase = _MediaShowcaseWidget(self._pixmap_cache)
+        self.media_showcase.setVisible(False)
+        fields.addWidget(self.media_showcase)
 
         # Contextual Overlay Load Order & Conflict Strip (auto-hidden when unused)
         self.overlay_box = QFrame(objectName="overlayBox")
@@ -1592,6 +2624,36 @@ class Window(QMainWindow):
         self._refresh_config_button()
         self.rebuild_providers()
 
+    def _on_banner_clicked(self) -> None:
+        if self._active_banner_path is None:
+            return
+        dlg = self.media_showcase.create_lightbox(start_banner=self._active_banner_path)
+        if dlg is not None:
+            dlg.exec()
+
+    def _refresh_media_panel(self) -> None:
+        mod = self._selected_mod()
+        if mod is not None:
+            title = mod.name
+            media = mod.media
+            key = (mod.id, id(media))
+        else:
+            title = "Dirt Town Native Mod Loader"
+            media = self._loader_media
+            key = ("__loader__", id(media))
+
+        if key == self._active_media_key:
+            return
+        self._active_media_key = key
+
+        banner_path = media.banner if media is not None else None
+        self._active_banner_path = banner_path
+        self.banner_widget.set_banner(banner_path)
+        self.banner_widget.setVisible(self.banner_widget.has_banner())
+
+        has_showcase = self.media_showcase.set_media(title, media)
+        self.media_showcase.setVisible(has_showcase)
+
     def on_select_mod(self, row: int) -> None:
         if 0 <= row < len(self.mods):
             enabled_ids = {m.id for m in self.enabled_mods()}
@@ -1601,6 +2663,7 @@ class Window(QMainWindow):
                 "No mods imported yet. Click 'Import Mod ZIP…' or drag & drop Dirt Town mod ZIPs onto this window."
             )
         self._update_mod_counts_and_header()
+        self._refresh_media_panel()
         self._refresh_overlay_panel()
         self._refresh_config_button()
 

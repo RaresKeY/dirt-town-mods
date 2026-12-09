@@ -23,5 +23,31 @@
   "requires": [],
   "recommended": [],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "22 Stock Vehicles LOD & BC7 VRAM Savings"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "22-Vehicle Fleet Triangle & LOD Breakdown"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Truck 5-Tier Multi-LOD Visual Parity"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "Flower Hill Live \u2014 Stock vs Auto vs 16p"
+      },
+      {
+        "path": "media/shot-05.png",
+        "caption": "Excavator Multi-LOD Silhouette Parity"
+      }
+    ]
+  }
 }

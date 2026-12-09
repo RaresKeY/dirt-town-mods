@@ -7,7 +7,10 @@
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
-  "supported_steam_builds": ["27184849", "27140130"],
+  "supported_steam_builds": [
+    "27184849",
+    "27140130"
+  ],
   "supported_exe_sha256": [
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
@@ -31,5 +34,31 @@
     "assets/audio/turbine_stop.wav"
   ],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "4-Panel In-Game Flight & Cockpit Showcase"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Native Tow-Chain Sling-Load Attachment"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Airborne Hover Over Forward Station"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "3D Backlit Cockpit Gauges & Twin Wipers"
+      },
+      {
+        "path": "media/shot-05.png",
+        "caption": "Quartz QH-400 Controls & Architecture"
+      }
+    ]
+  }
 }

@@ -44,5 +44,31 @@
     "engine-sounds"
   ],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "Rear 3/4 \u2014 Exposed Turbo Engine & Dual Fans"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Long-Travel Front Double-Wishbone Coilovers"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Cockpit Dash, Carbon Wheel & Harness Detail"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "4-Pose Suspension Articulation Verification"
+      },
+      {
+        "path": "media/shot-05.png",
+        "caption": "Class-1 Baja Turbo Buggy Specs & Controls"
+      }
+    ]
+  }
 }

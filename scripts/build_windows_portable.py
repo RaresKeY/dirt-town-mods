@@ -269,6 +269,14 @@ def build_portable_zip(
         "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
+    loader_media_dir = loader_dir / "media"
+    if loader_media_dir.is_dir() and not loader_media_dir.is_symlink():
+        for mfile in sorted(loader_media_dir.iterdir()):
+            if mfile.is_file() and not mfile.is_symlink() and mfile.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".json"}:
+                data = mfile.read_bytes()
+                member_name = f"loader/media/{mfile.name}"
+                _validate_bundle_member(member_name, data[:8])
+                entries[member_name] = (data, 0o644)
 
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries["sdk/dt_mod_api.h"] = ((ROOT / "sdk/dt_mod_api.h").read_bytes(), 0o644)
