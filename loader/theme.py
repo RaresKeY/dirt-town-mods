@@ -1,4 +1,5 @@
 """Charcoal integrated panes adapted from the user's default UI references."""
+
 COLORS = {
     'background': '#181818',
     'surface': '#1e1e1e',
@@ -18,10 +19,23 @@ COLORS = {
     'focus': '#a8a8a8',
     'warning': '#dfba7c',
     'danger': '#ee8f89',
+    'info': '#8cb4d6',
+}
+
+# Subtle low-saturation dark pill palettes per ModPackage.kind: (bg, border, fg).
+KIND_BADGE_COLORS: dict[str, tuple[str, str, str]] = {
+    'plugin': ('#232629', '#353a40', '#a6b0ba'),
+    'shader_pack': ('#24232e', '#3a384d', '#b5b1d6'),
+    'official': ('#1e2b27', '#324d43', '#8ec7b2'),
+    'map': ('#28281e', '#444430', '#c0bd8c'),
+    'overlay': ('#2b251c', '#4c3e2b', '#dab884'),
+    'community': ('#1e262f', '#324354', '#94b6d8'),
+    'proxy_version': ('#2a222b', '#47374a', '#c8a6ce'),
+    'proxy_winmm': ('#2b2421', '#493c36', '#cca99d'),
 }
 
 STYLE = '''
-QMainWindow {
+QMainWindow, QDialog {
     background: #181818;
     color: #ececec;
 }
@@ -30,10 +44,10 @@ QWidget {
     font-family: "Noto Sans", "Segoe UI", sans-serif;
     font-size: 13px;
 }
-QWidget#root {
+QWidget#root, QDialog#configDialog {
     background: #181818;
 }
-QWidget#transparent, QWidget#providerBox {
+QWidget#transparent, QWidget#providerBox, QWidget#overlayActions, QWidget#profileBar {
     background: transparent;
 }
 QLabel {
@@ -85,6 +99,15 @@ QLabel#modPill[enabled="true"] {
     border-color: #365942;
     color: #8fc29d;
 }
+QLabel#kindPill {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: #232629;
+    border: 1px solid #353a40;
+    color: #a6b0ba;
+}
 QLabel#summaryText {
     color: #c2c2c2;
     font-size: 12px;
@@ -113,14 +136,18 @@ QLabel#message {
     padding: 6px 14px;
     border-top: 1px solid #262626;
 }
-QLabel#message[severity="ok"] {
+QLabel#message[severity="ok"], QLabel#dialogStatus[severity="ok"] {
     color: #8fc29d;
 }
-QLabel#message[severity="warning"], QLabel[severity="warning"] {
+QLabel#message[severity="warning"], QLabel#message[severity="warn"], QLabel#dialogStatus[severity="warning"], QLabel[severity="warning"] {
     color: #dfba7c;
 }
-QLabel#message[severity="error"], QLabel#launchStatusText[severity="error"], QLabel[severity="error"] {
+QLabel#message[severity="error"], QLabel#launchStatusText[severity="error"], QLabel#dialogStatus[severity="error"], QLabel[severity="error"] {
     color: #ee8f89;
+}
+QLabel#dialogStatus {
+    color: #9a9a9a;
+    font-size: 12px;
 }
 
 /* Integrated Pane Surfaces */
@@ -131,9 +158,17 @@ QFrame#header {
 }
 QFrame#sidebar {
     background: #181818;
-    border: none;
+    border: 1px solid transparent;
+}
+QFrame#sidebar[dropActive="true"] {
+    background: #1b221e;
+    border: 1px dashed #8fc29d;
 }
 QFrame#details {
+    background: #1e1e1e;
+    border: none;
+}
+QScrollArea#detailsScroll {
     background: #1e1e1e;
     border: none;
 }
@@ -141,6 +176,14 @@ QFrame#footer {
     background: #1a1a1a;
     border: none;
     border-top: 1px solid #2c2c2c;
+}
+QFrame#footer QPushButton {
+    padding: 3px 8px;
+    font-size: 12px;
+}
+QFrame#footer QPushButton#launch {
+    padding: 3px 11px;
+    font-size: 12px;
 }
 QFrame#subRule {
     background: #2b2b2b;
@@ -150,6 +193,87 @@ QFrame#subRule {
 }
 QFrame#launchStatus {
     border-top: 1px solid #2c2c2c;
+}
+
+/* Contextual Health & Migration Banner */
+QFrame#healthBanner {
+    background: #1c2227;
+    border: 1px solid #303d47;
+    border-radius: 5px;
+}
+QFrame#healthBanner[bannerSeverity="warn"] {
+    background: #252119;
+    border: 1px solid #594a2e;
+}
+QFrame#healthBanner[bannerSeverity="error"] {
+    background: #271b1b;
+    border: 1px solid #6b3b39;
+}
+QLabel#severityTag {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: #24303a;
+    border: 1px solid #394d5c;
+    color: #8cb4d6;
+}
+QLabel#severityTag[severity="warn"] {
+    background: #332a1b;
+    border-color: #6b5632;
+    color: #dfba7c;
+}
+QLabel#severityTag[severity="error"] {
+    background: #382121;
+    border-color: #7d4240;
+    color: #ee8f89;
+}
+QLabel#healthTitle {
+    font-size: 12px;
+    font-weight: 600;
+    color: #ededed;
+}
+QLabel#healthDetail {
+    font-size: 11.5px;
+    color: #b4b4b4;
+}
+QPushButton#bannerAction {
+    background: #2c2c2c;
+    border: 1px solid #525252;
+    border-radius: 4px;
+    padding: 3px 9px;
+    min-height: 18px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #f0f0f0;
+}
+QPushButton#bannerAction:hover {
+    background: #383838;
+    border-color: #707070;
+}
+QPushButton#bannerAction:disabled {
+    background: #222222;
+    border-color: #343434;
+    color: #7d9685;
+}
+
+/* Overlay Order & Conflict Strip */
+QFrame#overlayBox {
+    background: #1a1a1a;
+    border: 1px solid #2e2e2e;
+    border-radius: 5px;
+}
+QLabel#overlayMeta {
+    font-size: 11.5px;
+    color: #b5b5b5;
+}
+QLabel#overlayConflict {
+    font-size: 11.5px;
+    color: #9ec5a8;
+}
+QLabel#overlayConflict[conflictSeverity="warn"] {
+    color: #dfba7c;
 }
 
 /* Inputs */
@@ -179,7 +303,7 @@ QLineEdit[readOnly="true"]:hover {
     border-color: #383838;
 }
 
-/* Buttons */
+/* Buttons & Combos */
 QPushButton, QComboBox {
     background: #252525;
     border: 1px solid #383838;
@@ -205,10 +329,20 @@ QPushButton:checked {
     background: #353535;
     border-color: #6b6b6b;
 }
-QPushButton:disabled {
+QPushButton:disabled, QComboBox:disabled {
     color: #646464;
     background: #202020;
     border-color: #2b2b2b;
+}
+QPushButton#compactBtn {
+    padding: 2px 8px;
+    min-height: 18px;
+    font-size: 11.5px;
+}
+QComboBox#profileCombo {
+    padding: 2px 8px;
+    min-height: 20px;
+    font-size: 12px;
 }
 QPushButton#secondaryAction {
     background: #262626;
@@ -285,11 +419,19 @@ QPlainTextEdit:focus {
     border-color: #505050;
 }
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     border: none;
     width: 22px;
 }
+QComboBox::down-arrow {
+    width: 10px;
+    height: 10px;
+}
 QComboBox QAbstractItemView {
     background: #252525;
+    border: 1px solid #3c3c3c;
+    color: #ececec;
     selection-background-color: #393939;
 }
 QToolTip {

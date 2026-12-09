@@ -4,6 +4,10 @@
 
 ## Recent Release Milestones
 
+- [x] **Unified Mod Loader, Chainload API Forwarding & Non-Destructive Overlays (`v0.5.0`).**
+  - **Runtime host (`version.dll`)**: Added dynamic `ModLoaderApi`, `ModLoaderNoticeBottom`, and `ModLoaderVersion` exports forwarded to chainloaded third-party loaders (`20` exact exports, `kernel32.dll`-only static imports), dual-root `dt_mods/` + `mods/` native plugin discovery for namespace isolation, and unknown-build survival for `allow_unknown_build` plugins and `[chainload]` modules.
+  - **Asset & TOML Overlay (`asset_overlay.dll` v0.2.0)**: Added ordered overlay roots (`dt_overlays/order.toml`), priority-ordered full-`.toml` key-level merging, in-memory `[[site_edit]]` patching (`dt_overlays/site_edits.toml`), expanded index capacities, and a fail-closed AOB `ReadPackOrFile` survival fallback (`allow_unknown_build: true`).
+  - **Universal Loader Core, GUI (PySide6 + `tkinter`) & CLI**: Added universal drag-and-drop / multi-ZIP classification across **Native**, **Native Shaders**, **Official 0.2.0** (`<profile>/mods/`), **Custom Maps** (`<profile>/sites/`), **Overlay / TOML**, **Community**, **Chainload DLL** (`version.dll`), and **Proxy DLL** (`winmm.dll`) archives; contextual install-health & migration banner with 1-click foreign DLL import; Steam branch/build & `%APPDATA%` profile auto-detection with update-safe survival deploy; `▲`/`▼` overlay load ordering & key-level conflict detection; named profiles; inline `.toml`/`.ini` config editor (`Edit Config…`); and strict zero-PII diagnostics scrubbing.
 - [x] **BC7 `.dtmat` v2 compression & deduplicated all-mods bundle.**
   Migrated `materials.dtmat` from uncompressed `RGBA8` (`213.3 MiB` raw / `128.8 MiB` zipped) to GPU block-compressed **BC7** (`BC7_RGBA_UNORM_SRGB` / `BC7_RGBA_UNORM`, `53.3 MiB` raw / `43.2 MiB` zipped, 4× lower VRAM) with a single unified `mods/materials/materials.dtmat`, bringing the Linux all-mods bundle to `72.0 MiB` and the Windows portable all-mods bundle down from `275.7 MiB` to `80.2 MiB`.
 - [x] **Materials release rule — Multi-build `.dxilpatch` lockstep (`27184849` + `27140130`)**:
@@ -45,22 +49,27 @@
 
 ## Backwards & Forwards Compatibility (TODO)
 
-Release `v0.4.0` adds **backwards compatibility** across Steam builds `27184849`
+Release `v0.4.0` added **backwards compatibility** across Steam builds `27184849`
 and `27140130` (multi-build `supported_exe_sha256` / `supported_steam_builds`
-manifests, dual-build RVA & struct-offset tables in all 10 native plugins,
+manifests, dual-build RVA & struct-offset tables in native plugins,
 archived `stock-files-27140130.sha256` alongside `stock-files.sha256`, and
 per-build `.dxilpatch` selection with SHA-256 fallback for unchanged shaders)
 plus **fail-closed forwards compatibility** in `version.dll` (`allow_unknown_build`
 opt-in and a unique `.rdata`/`.text` signature scanner for the **Settings → Graphics**
-tail hook).
+tail hook). Release `v0.5.0` extends this with **update-safe survival mode** across
+the runtime host, `asset-overlay` v0.2.0 (fail-closed AOB `ReadPackOrFile` fallback),
+and universal loader deployment so Official `0.2.0` mods, custom maps, overlays,
+community packs, and chainloaded proxies keep working on newer builds such as
+Staging `0.2.0+` while pinned native DLLs wait safely for an update.
 
-Deeper forwards compatibility across arbitrary future Dirt Town updates was
-intentionally kept fail-closed rather than heuristic, because the `27140130 → 27184849`
-update shifted multiple internal structs and mid-function register allocations
-(`Settings`, `Renderer +0x48`, `ChainLine +0x10`, `World +0x20..+0x580`,
-`Net +0x20..+0x48`, `jitter_view` `R15 → R14`, `mesh_draw` `RDI → RBP`,
-`SteamIdClear` `RSI/RAX → R12/RBX`, `BedDepositApply` `R13 → R12`, and
-`LookupSteamIdBySlot` control flow). Planned next steps:
+Deeper forwards compatibility for pinned native gameplay/rendering plugins across
+arbitrary future Dirt Town updates was intentionally kept fail-closed rather than
+heuristic, because the `27140130 → 27184849` update shifted multiple internal
+structs and mid-function register allocations (`Settings`, `Renderer +0x48`,
+`ChainLine +0x10`, `World +0x20..+0x580`, `Net +0x20..+0x48`, `jitter_view`
+`R15 → R14`, `mesh_draw` `RDI → RBP`, `SteamIdClear` `RSI/RAX → R12/RBX`,
+`BedDepositApply` `R13 → R12`, and `LookupSteamIdBySlot` control flow). Planned
+next steps:
 
 - **Shared AOB/symbol resolver in `DtHostApi` v2 (TODO).** Expose a verified,
   unique-match signature & string-xref resolver in `version.dll` for stable
@@ -73,7 +82,7 @@ update shifted multiple internal structs and mid-function register allocations
   `hook_call`, `hook_jump`, and `patch_bytes` site, checks zero overlaps/cross-plugin
   collisions and host hook limits, and verifies critical disassembly struct-offset
   contracts (`Pkt0C`, `Ground::terrain_revision`, `World`, `GrainSystem`, `ChainEntry`,
-  `Peer`, `Net`) against any local `dirttown.exe`. Extend to cover all 10 plugins'
+  `Peer`, `Net`) against any local `dirttown.exe`. Extend to cover all plugins'
   trampoline register contracts in a future pass.
 - **Install-time DXIL IR detail re-injection (TODO).** For future updates where
   stock shader hashes change while DXIL input/output signatures stay stable
