@@ -1,6 +1,19 @@
 LIBRARY kernel32.dll
 EXPORTS
+    AcquireSRWLockExclusive
+    CloseHandle
+    CreateFileW
+    CreateThread
     DisableThreadLibraryCalls
     GetEnvironmentVariableA
+    GetFileSizeEx
+    GetSystemInfo
+    InitializeConditionVariable
+    InitializeSRWLock
+    ReadFile
+    ReleaseSRWLockExclusive
+    SleepConditionVariableSRW
     VirtualAlloc
     VirtualFree
+    WaitForMultipleObjects
+    WakeAllConditionVariable

@@ -26,18 +26,28 @@
 extern "C" {
 int _fltused = 0;
 
+using dt_u64_unaligned __attribute__((aligned(1), __may_alias__)) = uint64_t;
+
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u)
+        *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+    for (; i < n; ++i)
         d[i] = s[i];
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i)
-        d[i] = static_cast<uint8_t>(ch);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    const uint64_t word = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u)
+        *reinterpret_cast<dt_u64_unaligned*>(d + i) = word;
+    for (; i < n; ++i)
+        d[i] = b;
     return dst;
 }
 
@@ -259,6 +269,18 @@ uint32_t g_aob_read_rva = 0;
 Win32CriticalSection g_lock{};
 bool g_lock_initialized = false;
 OverlayIndex g_index{};
+
+// Lock-free atomic rule/dir counters enabling zero-lock early-out on hot Pack hooks
+// whenever no active overrides/patches/site_edits are mounted.
+volatile uint32_t g_active_rule_count = 0u;
+volatile uint32_t g_active_dir_count = 0u;
+volatile uint64_t g_fast_read_misses = 0ull;
+
+inline void refresh_active_counts_locked() {
+    const uint32_t rules = g_index.file_count + g_index.patch_count + g_index.site_edit_count;
+    __atomic_store_n(&g_active_rule_count, rules, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_dir_count, g_index.dir_count, __ATOMIC_RELEASE);
+}
 
 // Single-owner service registration tables preserved across rescan_overlays() and freed on detach.
 ServiceMemFile g_svc_mem_files[kMaxServiceMemFiles]{};
@@ -898,6 +920,7 @@ void rescan_overlays_locked() {
     g_index.reset_index_keep_telemetry();
     auto_discover_disk_overlays_locked();
     replay_service_registrations_locked();
+    refresh_active_counts_locked();
     ++g_rescan_count;
 }
 
@@ -956,6 +979,10 @@ void toml_merge_warn_cb(const char* detail, void* ctx_ptr) {
 uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* out) {
     if (!norm_key || !norm_key->ptr || !out)
         return g_orig_read_entry(pack, norm_key, out);
+    if (__atomic_load_n(&g_active_rule_count, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_add_fetch(&g_fast_read_misses, 1ull, __ATOMIC_RELAXED);
+        return g_orig_read_entry(pack, norm_key, out);
+    }
 
     EnterCriticalSection(&g_lock);
     const HashSlot* slot = g_index.find_path_slot(norm_key->ptr, norm_key->size);
@@ -1203,7 +1230,7 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
 }
 
 const void* hook_is_file_find(void* pack, const GccString* norm_key) {
-    if (norm_key && norm_key->ptr) {
+    if (norm_key && norm_key->ptr && __atomic_load_n(&g_active_rule_count, __ATOMIC_ACQUIRE) != 0u) {
         EnterCriticalSection(&g_lock);
         const HashSlot* slot = g_index.find_path_slot(norm_key->ptr, norm_key->size);
         const bool is_virtual = (slot != nullptr && (slot->file_index != kEmptySlot || slot->has_fallback_file != 0u));
@@ -1215,7 +1242,7 @@ const void* hook_is_file_find(void* pack, const GccString* norm_key) {
 }
 
 const void* hook_exists_find(void* pack, const GccString* norm_key) {
-    if (norm_key && norm_key->ptr) {
+    if (norm_key && norm_key->ptr && __atomic_load_n(&g_active_rule_count, __ATOMIC_ACQUIRE) != 0u) {
         EnterCriticalSection(&g_lock);
         const HashSlot* slot = g_index.find_path_slot(norm_key->ptr, norm_key->size);
         const bool is_virtual = (slot != nullptr && (slot->file_index != kEmptySlot || slot->has_fallback_file != 0u));
@@ -1227,7 +1254,7 @@ const void* hook_exists_find(void* pack, const GccString* norm_key) {
 }
 
 uint8_t hook_is_dir(void* pack, const GccString* norm_key) {
-    if (norm_key && norm_key->ptr) {
+    if (norm_key && norm_key->ptr && __atomic_load_n(&g_active_dir_count, __ATOMIC_ACQUIRE) != 0u) {
         EnterCriticalSection(&g_lock);
         const bool has_dir = (g_index.find_dir(norm_key->ptr, norm_key->size) != nullptr);
         LeaveCriticalSection(&g_lock);
@@ -1238,7 +1265,7 @@ uint8_t hook_is_dir(void* pack, const GccString* norm_key) {
 }
 
 uint8_t hook_exists_dir(void* pack, const GccString* norm_key) {
-    if (norm_key && norm_key->ptr) {
+    if (norm_key && norm_key->ptr && __atomic_load_n(&g_active_dir_count, __ATOMIC_ACQUIRE) != 0u) {
         EnterCriticalSection(&g_lock);
         const bool has_dir = (g_index.find_dir(norm_key->ptr, norm_key->size) != nullptr);
         LeaveCriticalSection(&g_lock);
@@ -1250,7 +1277,8 @@ uint8_t hook_exists_dir(void* pack, const GccString* norm_key) {
 
 GccStringVec* hook_list_dir(GccStringVec* sret_out, void* pack, const GccString* norm_key) {
     GccStringVec* res = g_orig_list_dir(sret_out, pack, norm_key);
-    if (!res || !norm_key || !norm_key->ptr)
+    if (!res || !norm_key || !norm_key->ptr
+        || __atomic_load_n(&g_active_dir_count, __ATOMIC_ACQUIRE) == 0u)
         return res;
 
     char norm_dir[kMaxPackPath];
@@ -1284,6 +1312,10 @@ uint64_t hook_aob_read_pack_or_file(
 ) {
     if (!path || !path->ptr || path->size == 0)
         return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+    if (__atomic_load_n(&g_active_rule_count, __ATOMIC_ACQUIRE) == 0u) {
+        __atomic_add_fetch(&g_fast_read_misses, 1ull, __ATOMIC_RELAXED);
+        return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+    }
 
     char norm[kMaxPackPath];
     size_t nlen = 0;
@@ -1400,6 +1432,7 @@ uint8_t svc_register_file_override(const char* pack_path, const uint8_t* data, s
             }
             copy = nullptr; // Ownership transferred to g_svc_mem_files.
         }
+        refresh_active_counts_locked();
     } else {
         ++g_index.cap_warnings;
         log_msg(DT_LOG_WARN, "Service memory file override cap (256) reached");
@@ -1437,6 +1470,7 @@ uint8_t svc_register_toml_patch(const char* pack_path, const char* patch_toml, s
             mp.size = length;
             mp.priority = priority;
             copy = nullptr; // Ownership transferred to g_svc_mem_patches.
+            refresh_active_counts_locked();
         }
     } else {
         ++g_index.cap_warnings;
@@ -1469,6 +1503,7 @@ uint8_t svc_register_disk_root_ex(const char* dir_utf8, int32_t priority, uint8_
         r.merge_toml = merge_toml ? 1u : 0u;
     }
     scan_disk_root_locked(dir_utf8, priority, merge_toml != 0u);
+    refresh_active_counts_locked();
     LeaveCriticalSection(&g_lock);
     return 1u;
 }
@@ -1496,12 +1531,14 @@ uint8_t svc_register_site_edit(
     if (ok && g_svc_site_edit_count < kMaxServiceSiteEdits && g_index.site_edit_count > 0) {
         g_svc_site_edits[g_svc_site_edit_count++] = g_index.site_edits[g_index.site_edit_count - 1u];
     }
+    if (ok)
+        refresh_active_counts_locked();
     LeaveCriticalSection(&g_lock);
     return ok ? 1u : 0u;
 }
 
 uint8_t svc_has_override(const char* pack_path) {
-    if (!pack_path)
+    if (!pack_path || __atomic_load_n(&g_active_rule_count, __ATOMIC_ACQUIRE) == 0u)
         return 0u;
     char norm[kMaxPackPath];
     size_t nlen = 0;
@@ -1522,7 +1559,7 @@ void svc_get_stats(DtAssetOverlayStats* out_stats) {
     out_stats->virtual_dirs = g_index.dir_count;
     out_stats->disk_roots = g_index.disk_root_count;
     out_stats->read_hits = g_index.read_hits;
-    out_stats->read_misses = g_index.read_misses;
+    out_stats->read_misses = g_index.read_misses + __atomic_load_n(&g_fast_read_misses, __ATOMIC_RELAXED);
     out_stats->toml_merges = g_index.toml_merges;
     LeaveCriticalSection(&g_lock);
 }
@@ -1586,7 +1623,7 @@ void on_mod_settings_ui(float row_height, void*) {
     roots = g_index.disk_root_count;
     warns = g_index.cap_warnings;
     hits = g_index.read_hits;
-    misses = g_index.read_misses;
+    misses = g_index.read_misses + __atomic_load_n(&g_fast_read_misses, __ATOMIC_RELAXED);
     merges = g_index.toml_merges;
     rescans = g_rescan_count;
     LeaveCriticalSection(&g_lock);
@@ -1660,6 +1697,8 @@ void cleanup_on_detach() {
     g_svc_mem_patch_count = 0;
     g_svc_disk_root_count = 0;
     g_svc_site_edit_count = 0;
+    __atomic_store_n(&g_active_rule_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_dir_count, 0u, __ATOMIC_RELEASE);
 
     if (g_lock_initialized) {
         DeleteCriticalSection(&g_lock);
@@ -1697,6 +1736,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_lock_initialized = true;
     }
     g_index.reset();
+    __atomic_store_n(&g_active_rule_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_active_dir_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fast_read_misses, 0ull, __ATOMIC_RELAXED);
     g_svc_mem_file_count = 0;
     g_svc_mem_patch_count = 0;
     g_svc_disk_root_count = 0;
@@ -1792,6 +1834,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     EnterCriticalSection(&g_lock);
     auto_discover_disk_overlays_locked();
+    refresh_active_counts_locked();
     LeaveCriticalSection(&g_lock);
 
     if (DT_HOST_HAS_FIELD(api, register_service) && api->register_service) {

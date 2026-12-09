@@ -57,7 +57,7 @@ def build_plugin_dll(out_dll: Path) -> Path:
         f"-I{SRC_DIR}",
     ]
 
-    units = ("plugin_main.cpp", "grain_gpu_opt.cpp", "cpu_sim_opt.cpp")
+    units = ("plugin_main.cpp", "grain_gpu_opt.cpp", "cpu_sim_opt.cpp", "shader_compile_opt.cpp")
     objs: list[Path] = []
     for src_name in units:
         obj = build_dir / (Path(src_name).stem + ".obj")

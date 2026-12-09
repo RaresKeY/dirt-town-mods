@@ -20,18 +20,28 @@
 extern "C" {
 int _fltused = 0;
 
+using dt_u64_unaligned __attribute__((aligned(1), __may_alias__)) = uint64_t;
+
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u)
+        *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+    for (; i < n; ++i)
         d[i] = s[i];
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i)
-        d[i] = static_cast<uint8_t>(ch);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    const uint64_t word = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u)
+        *reinterpret_cast<dt_u64_unaligned*>(d + i) = word;
+    for (; i < n; ++i)
+        d[i] = b;
     return dst;
 }
 
@@ -39,11 +49,21 @@ void* memmove(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
     if (d < s || d >= s + n) {
-        for (size_t i = 0; i < n; ++i)
+        size_t i = 0;
+        for (; i + 8u <= n; i += 8u)
+            *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+        for (; i < n; ++i)
             d[i] = s[i];
-    } else {
-        for (size_t i = n; i > 0; --i)
-            d[i - 1] = s[i - 1];
+    } else if (d > s) {
+        size_t i = n;
+        while (i >= 8u) {
+            i -= 8u;
+            *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+        }
+        while (i > 0u) {
+            --i;
+            d[i] = s[i];
+        }
     }
     return dst;
 }
@@ -127,6 +147,25 @@ bool env_flag_enabled(const char* name) {
     return buf[0] == '1' || buf[0] == 'y' || buf[0] == 'Y' || buf[0] == 't' || buf[0] == 'T';
 }
 
+bool env_flag_disabled(const char* name) {
+    char buf[16]{};
+    const uint32_t n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    if (n == 0u || n >= sizeof(buf))
+        return false;
+    auto to_lo = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    const char c0 = to_lo(buf[0]);
+    if (n == 1u && c0 == '0')
+        return true;
+    if (n == 2u && c0 == 'n' && to_lo(buf[1]) == 'o')
+        return true;
+    if (n == 3u && c0 == 'o' && to_lo(buf[1]) == 'f' && to_lo(buf[2]) == 'f')
+        return true;
+    if (n == 5u && c0 == 'f' && to_lo(buf[1]) == 'a' && to_lo(buf[2]) == 'l'
+        && to_lo(buf[3]) == 's' && to_lo(buf[4]) == 'e')
+        return true;
+    return false;
+}
+
 } // namespace
 
 } // namespace dt_core_opt
@@ -152,6 +191,11 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_core_opt::g_core_ctx.verbose = dt_core_opt::env_flag_enabled("DT_CORE_OPT_LOG");
     dt_core_opt::g_core_ctx.is_27184849 = is_27184849;
 
+    if (dt_core_opt::env_flag_disabled("DT_CORE_OPT")) {
+        dt_core_opt::core_log("disabled via DT_CORE_OPT=off; no hooks installed.");
+        return DT_MOD_OK;
+    }
+
     uint32_t rc = dt_core_opt::init_grain_gpu_opt(api, dt_core_opt::g_core_ctx.cpu);
     if (rc != DT_MOD_OK)
         return rc;
@@ -160,10 +204,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (rc != DT_MOD_OK)
         return rc;
 
+    rc = dt_core_opt::init_shader_compile_opt(api);
+    if (rc != DT_MOD_OK)
+        return rc;
+
     dt_core_opt::core_log(
         dt_core_opt::g_core_ctx.cpu.has_avx2
-            ? "active (GPU ts coalesce, grain tail-shrink, AVX2 ground pack, Ground shadow index, soil epoch cache, part cache, save pre-reserve)."
-            : "active (scalar fallback; GPU ts coalesce, grain tail-shrink, Ground shadow index, soil epoch cache, part cache, save pre-reserve)."
+            ? "active (GPU ts coalesce, grain tail-shrink, AVX2 ground pack, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + parallel compute pre-warm)."
+            : "active (scalar fallback; GPU ts coalesce, grain tail-shrink, Ground shadow index, soil epoch cache, part cache, save pre-reserve, shader PSO cache + parallel compute pre-warm)."
     );
     return DT_MOD_OK;
 }

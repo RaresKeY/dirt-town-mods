@@ -59,6 +59,7 @@ inline void core_warn(const char* msg) {
 // Module registration entry points implemented in disjoint compilation units.
 uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu);
 uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu);
+uint32_t init_shader_compile_opt(const DtHostApi* api);
 #endif
 
 } // namespace dt_core_opt
