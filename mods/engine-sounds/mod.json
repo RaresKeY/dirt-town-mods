@@ -2,7 +2,7 @@
   "schema": 2,
   "id": "engine-sounds",
   "name": "Dirt Town Engine Sounds",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "summary": "48 kHz stereo 3D polyphonic physical/harmonic engine synthesizer with 13 Dirt Town, UTV, motocross & hydrostatic V8 dozer profiles (12 clean-room WAV banks + 5 shared wheeled/tracked undercarriage WAVs), equal-power panning, bounded Doppler, dual-build stock voice blend/replace with zero reverb bleed, and the dt.engine_sounds v1 inter-mod service API.",
   "multiplayer": {
     "scope": "client_only",
@@ -261,7 +261,7 @@
       },
       {
         "path": "media/shot-05.png",
-        "caption": "10 Built-in 48 kHz Engine Banks & Mixer Spec"
+        "caption": "12 Built-in 48 kHz Engine Banks (209 WAVs) & Mixer Spec"
       }
     ]
   }

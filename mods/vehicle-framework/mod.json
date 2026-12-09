@@ -2,8 +2,8 @@
   "schema": 2,
   "id": "vehicle-framework",
   "name": "Dirt Town Vehicle Framework",
-  "version": "0.1.0",
-  "summary": "Modular vehicle framework with hierarchical arrangement, procedural/hydraulic animations, multi-shape collisions, chain/winch hooks, stock-or-custom tracks/wheels, dt.engine_sounds audio hookup, buy/spawn/paint, 16-player co-op sync, and vanilla-safe sidecar persistence. Ready for Quartz QH-400 Helicopter, Skidsteer, and Sport Buggy.",
+  "version": "0.2.0",
+  "summary": "Vehicle Framework 2.0 modular runtime with Jolt Dynamic rigid bodies, 64-part hierarchical DAG kinematics, closed-spline track/chain/conveyor loops, procedural/hydraulic animations, multi-shape collisions, chain/winch hooks, dt.engine_sounds audio hookup, buy/spawn/paint, 16-player co-op sync, exit-crash fix, and vanilla-safe sidecar persistence. Ready for Quartz QH-400 Helicopter, S70 Skid-Steer, STRATA TX240 Trencher, and Sport Buggy.",
   "multiplayer": {
     "scope": "all_players",
     "note": "Host and all players need this mod to see, collide with, paint, and ride custom framework vehicles in co-op (uses custom sync opcodes 0xF3–0xF8)."
