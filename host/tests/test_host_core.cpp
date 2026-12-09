@@ -1,6 +1,7 @@
 /* ASan+UBSan deterministic C++20 unit test suite for host/host_core.h. */
 
 #include "../host_core.h"
+#include "../sha256.h"
 
 #include <cassert>
 #include <cstdio>
@@ -802,6 +803,116 @@ static void test_mod_settings_pagination() {
     std::printf("[PASS] test_mod_settings_pagination\n");
 }
 
+static void test_exe_hash_cache_and_pe_invalidation() {
+    // 1. Verify FIPS 180-4 SHA-256 hash_bytes + digest_to_hex helpers.
+    uint8_t empty_dig[32]{};
+    char hex[65]{};
+    dt_sha256::hash_bytes(nullptr, 0u, empty_dig);
+    dt_sha256::digest_to_hex(empty_dig, hex);
+    assert(cstr_eq(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+    uint8_t abc_dig[32]{};
+    const uint8_t abc[3] = {'a', 'b', 'c'};
+    dt_sha256::hash_bytes(abc, 3u, abc_dig);
+    dt_sha256::digest_to_hex(abc_dig, hex);
+    assert(cstr_eq(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+
+    // 2. Verify PE TimeDateStamp + CheckSum extraction (valid + malformed inputs).
+    uint8_t pe[512]{};
+    pe[0] = 'M'; pe[1] = 'Z';
+    const uint32_t pe_off = 0x80u;
+    write_le32(pe + 0x3Cu, pe_off);
+    pe[pe_off + 0] = 'P'; pe[pe_off + 1] = 'E'; pe[pe_off + 2] = 0; pe[pe_off + 3] = 0;
+    write_le32(pe + pe_off + 8u, 0x6789ABCDu);   // COFF TimeDateStamp
+    pe[pe_off + 20u] = 0xF0u; pe[pe_off + 21u] = 0x00u; // SizeOfOptionalHeader = 0xF0
+    pe[pe_off + 24u] = 0x0Bu; pe[pe_off + 25u] = 0x02u; // PE32+ magic 0x020B
+    write_le32(pe + pe_off + 24u + 64u, 0xCAFEBABEu);   // OptionalHeader CheckSum
+
+    uint32_t ts = 0u, cs = 0u;
+    assert(extract_pe_timestamp_and_checksum(pe, sizeof(pe), ts, cs));
+    assert(ts == 0x6789ABCDu && cs == 0xCAFEBABEu);
+
+    // Reject non-MZ, truncated, OOB e_lfanew, bad PE sig, bad optional magic
+    uint8_t bad[512];
+    std::memcpy(bad, pe, sizeof(pe));
+    bad[0] = 'X';
+    assert(!extract_pe_timestamp_and_checksum(bad, sizeof(bad), ts, cs));
+    assert(!extract_pe_timestamp_and_checksum(pe, 0x30u, ts, cs));
+    std::memcpy(bad, pe, sizeof(pe));
+    write_le32(bad + 0x3Cu, 0x1F0u);
+    assert(!extract_pe_timestamp_and_checksum(bad, sizeof(bad), ts, cs));
+    std::memcpy(bad, pe, sizeof(pe));
+    bad[pe_off + 24u] = 0x99u;
+    assert(!extract_pe_timestamp_and_checksum(bad, sizeof(bad), ts, cs));
+
+    // 3. Cache serialize/deserialize round-trip and exact match.
+    ExeHashCacheRecord probe{};
+    for (size_t i = 0; i < 8u; ++i)
+        probe.magic[i] = kExeHashCacheMagic[i];
+    probe.file_size = 32428544ull;
+    probe.last_write_time = 0x01DB123456789ABCull;
+    probe.pe_timestamp = ts;
+    probe.pe_checksum = cs;
+    std::memcpy(probe.head64k_sha256, abc_dig, 32u);
+    std::memcpy(probe.tail64k_sha256, empty_dig, 32u);
+    for (uint8_t i = 0; i < 32u; ++i)
+        probe.full_exe_sha256[i] = static_cast<uint8_t>(0xA0u + i);
+
+    uint8_t disk_bytes[kExeHashCacheBytes]{};
+    serialize_exe_hash_cache(probe, disk_bytes);
+    assert(bytes_equal(reinterpret_cast<const char*>(disk_bytes), "DTHC0001", 8u));
+
+    ExeHashCacheRecord loaded{};
+    assert(deserialize_exe_hash_cache(disk_bytes, sizeof(disk_bytes), loaded));
+    assert(exe_hash_cache_matches(loaded, probe));
+    assert(std::memcmp(loaded.full_exe_sha256, probe.full_exe_sha256, 32u) == 0);
+
+    // 4. Every individual field mutation MUST invalidate the cache!
+    {
+        ExeHashCacheRecord mod = probe;
+        mod.file_size += 1ull;
+        assert(!exe_hash_cache_matches(loaded, mod));
+    }
+    {
+        ExeHashCacheRecord mod = probe;
+        mod.last_write_time ^= 1ull;
+        assert(!exe_hash_cache_matches(loaded, mod));
+    }
+    {
+        ExeHashCacheRecord mod = probe;
+        mod.pe_timestamp ^= 0x10u;
+        assert(!exe_hash_cache_matches(loaded, mod));
+    }
+    {
+        ExeHashCacheRecord mod = probe;
+        mod.pe_checksum ^= 0x20u;
+        assert(!exe_hash_cache_matches(loaded, mod));
+    }
+    {
+        ExeHashCacheRecord mod = probe;
+        mod.head64k_sha256[17] ^= 0x01u;
+        assert(!exe_hash_cache_matches(loaded, mod));
+    }
+    {
+        ExeHashCacheRecord mod = probe;
+        mod.tail64k_sha256[31] ^= 0x80u;
+        assert(!exe_hash_cache_matches(loaded, mod));
+    }
+
+    // 5. Corrupt cache files MUST fail deserialization cleanly.
+    assert(!deserialize_exe_hash_cache(disk_bytes, kExeHashCacheBytes - 1u, loaded));
+    assert(!deserialize_exe_hash_cache(disk_bytes, kExeHashCacheBytes + 1u, loaded));
+    uint8_t corrupt[kExeHashCacheBytes]{};
+    std::memcpy(corrupt, disk_bytes, sizeof(corrupt));
+    corrupt[7] = '2'; // bad magic version
+    assert(!deserialize_exe_hash_cache(corrupt, sizeof(corrupt), loaded));
+    std::memcpy(corrupt, disk_bytes, sizeof(corrupt));
+    write_le64(corrupt + 8u, 0ull); // zero file_size invalid
+    assert(!deserialize_exe_hash_cache(corrupt, sizeof(corrupt), loaded));
+
+    std::printf("[PASS] test_exe_hash_cache_and_pe_invalidation\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -817,6 +928,7 @@ int main() {
     test_mod_status_provider_checks_and_large_manifest();
     test_validate_mod_choices_ex_and_patch_overlap();
     test_mod_settings_pagination();
+    test_exe_hash_cache_and_pe_invalidation();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

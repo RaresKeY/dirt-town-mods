@@ -23,30 +23,50 @@
 extern "C" {
 int _fltused = 0;
 
+using dt_u64_unaligned __attribute__((aligned(1), __may_alias__)) = uint64_t;
+
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u)
+        *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+    for (; i < n; ++i)
         d[i] = s[i];
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < n; ++i)
-        d[i] = static_cast<uint8_t>(ch);
+    const uint8_t b = static_cast<uint8_t>(ch);
+    const uint64_t word = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u)
+        *reinterpret_cast<dt_u64_unaligned*>(d + i) = word;
+    for (; i < n; ++i)
+        d[i] = b;
     return dst;
 }
 
 void* memmove(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    if (d < s) {
-        for (size_t i = 0; i < n; ++i)
+    if (d < s || d >= s + n) {
+        size_t i = 0;
+        for (; i + 8u <= n; i += 8u)
+            *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+        for (; i < n; ++i)
             d[i] = s[i];
     } else if (d > s) {
-        for (size_t i = n; i > 0; --i)
-            d[i - 1] = s[i - 1];
+        size_t i = n;
+        while (i >= 8u) {
+            i -= 8u;
+            *reinterpret_cast<dt_u64_unaligned*>(d + i) = *reinterpret_cast<const dt_u64_unaligned*>(s + i);
+        }
+        while (i > 0u) {
+            --i;
+            d[i] = s[i];
+        }
     }
     return dst;
 }
@@ -87,6 +107,20 @@ struct Win32FindDataW {
     char16_t alternate_name[14];
 };
 static_assert(sizeof(Win32FindDataW) == 592);
+
+struct ByHandleFileInfo {
+    DWORD file_attributes;
+    DWORD creation_time[2];
+    DWORD last_access_time[2];
+    DWORD last_write_time[2];
+    DWORD volume_serial_number;
+    DWORD file_size_high;
+    DWORD file_size_low;
+    DWORD number_of_links;
+    DWORD file_index_high;
+    DWORD file_index_low;
+};
+static_assert(sizeof(ByHandleFileInfo) == 52);
 
 constexpr DWORD kPageExecuteRead = 0x20u;
 constexpr DWORD kPageExecuteReadWrite = 0x40u;
@@ -131,6 +165,8 @@ K32_IMPORT HANDLE __stdcall FindFirstFileExW(const char16_t*, DWORD, void*, DWOR
 K32_IMPORT BOOL __stdcall FindNextFileW(HANDLE, void*);
 K32_IMPORT BOOL __stdcall FindClose(HANDLE);
 K32_IMPORT DWORD __stdcall GetFileAttributesW(const char16_t*);
+K32_IMPORT BOOL __stdcall GetFileInformationByHandle(HANDLE, ByHandleFileInfo*);
+K32_IMPORT BOOL __stdcall SetFilePointerEx(HANDLE, int64_t, int64_t*, DWORD);
 
 constexpr const char* kVersionNames[17] = {
     "GetFileVersionInfoA",
@@ -239,6 +275,17 @@ char g_game_dir[kMaxPath]{};
 char16_t g_game_dir_w[kMaxPath]{};
 
 HANDLE g_log_handle = nullptr;
+constexpr size_t kBootstrapLogCap = 16384u;
+char g_log_buf[kBootstrapLogCap]{};
+size_t g_log_buf_used = 0u;
+uint32_t g_bootstrap_tid = 0u;
+uint8_t g_log_buffering = 0u;
+
+inline uint32_t current_win64_tid() {
+    uint32_t tid = 0u;
+    __asm__ __volatile__("movl %%gs:0x48, %0" : "=r"(tid));
+    return tid;
+}
 
 uint8_t* g_trampoline_slab = nullptr;
 size_t g_trampoline_used = 0;
@@ -365,6 +412,18 @@ void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
     dst[pos] = 0;
 }
 
+void flush_bootstrap_log() {
+    if (g_log_buf_used == 0u)
+        return;
+    g_log_buf[g_log_buf_used] = '\0';
+    OutputDebugStringA(g_log_buf);
+    if (g_log_handle && g_log_handle != invalid_handle()) {
+        DWORD written = 0;
+        WriteFile(g_log_handle, g_log_buf, static_cast<DWORD>(g_log_buf_used), &written, nullptr);
+    }
+    g_log_buf_used = 0u;
+}
+
 void host_log(uint32_t level, const char* tag, const char* msg) {
     char line[768];
     line[0] = '\0';
@@ -375,10 +434,25 @@ void host_log(uint32_t level, const char* tag, const char* msg) {
     cstr_append(line, sizeof(line), "] ");
     cstr_append(line, sizeof(line), msg ? msg : "");
     cstr_append(line, sizeof(line), "\r\n");
+    const size_t len = cstr_len(line);
+    if (__atomic_load_n(&g_log_buffering, __ATOMIC_ACQUIRE) != 0u
+        && current_win64_tid() == g_bootstrap_tid) {
+        if (len + 1u < kBootstrapLogCap) {
+            if (g_log_buf_used + len >= kBootstrapLogCap - 1u)
+                flush_bootstrap_log();
+            memcpy(g_log_buf + g_log_buf_used, line, len);
+            g_log_buf_used += len;
+            // Flush immediately on warnings/errors so diagnostics are never lost on crash.
+            if (level == DT_LOG_WARN || level == DT_LOG_ERROR)
+                flush_bootstrap_log();
+            return;
+        }
+        flush_bootstrap_log();
+    }
     OutputDebugStringA(line);
     if (g_log_handle && g_log_handle != invalid_handle()) {
         DWORD written = 0;
-        WriteFile(g_log_handle, line, static_cast<DWORD>(cstr_len(line)), &written, nullptr);
+        WriteFile(g_log_handle, line, static_cast<DWORD>(len), &written, nullptr);
     }
 }
 
@@ -1243,21 +1317,157 @@ bool read_file_text_w(const char16_t* path, char* out, size_t cap, size_t& out_l
     return true;
 }
 
-bool compute_exe_sha256(const char16_t* exe_path, char out_hex[65]) {
+bool read_exact_bytes(HANDLE h, uint8_t* dst, size_t want) {
+    size_t done = 0u;
+    while (done < want) {
+        DWORD got = 0u;
+        const size_t rem = want - done;
+        const DWORD chunk = rem > 0x100000u ? 0x100000u : static_cast<DWORD>(rem);
+        if (!ReadFile(h, dst + done, chunk, &got, nullptr) || got == 0u)
+            return false;
+        done += got;
+    }
+    return true;
+}
+
+bool read_exe_hash_cache_file(const char16_t* cache_path, ExeHashCacheRecord& out) {
+    HANDLE ch = CreateFileW(cache_path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    if (ch == invalid_handle() || !ch)
+        return false;
+    uint8_t raw[kExeHashCacheBytes + 1u]{};
+    DWORD got = 0u;
+    const BOOL ok = ReadFile(ch, raw, static_cast<DWORD>(sizeof(raw)), &got, nullptr);
+    CloseHandle(ch);
+    if (!ok || got != kExeHashCacheBytes)
+        return false;
+    return deserialize_exe_hash_cache(raw, got, out);
+}
+
+void write_exe_hash_cache_file(const char16_t* cache_path, const char16_t* tmp_path, const ExeHashCacheRecord& rec) {
+    uint8_t raw[kExeHashCacheBytes]{};
+    serialize_exe_hash_cache(rec, raw);
+    HANDLE fh = CreateFileW(tmp_path, kGenericWrite, 0u, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    if (fh == invalid_handle() || !fh)
+        return;
+    DWORD written = 0u;
+    const bool ok = WriteFile(fh, raw, static_cast<DWORD>(sizeof(raw)), &written, nullptr)
+                 && written == sizeof(raw);
+    CloseHandle(fh);
+    if (!ok || !MoveFileExW(tmp_path, cache_path, 0x9u))
+        DeleteFileW(tmp_path);
+}
+
+bool compute_exe_sha256_cached(const char16_t* exe_path, char out_hex[65], bool& out_cache_hit) {
+    out_cache_hit = false;
     HANDLE h = CreateFileW(exe_path, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
     if (h == invalid_handle() || !h)
         return false;
+
+    static constexpr size_t kReadChunkBytes = 1024u * 1024u; // 1 MiB bulk reads (16x fewer Wine syscalls)
+    static uint8_t io_buf[kReadChunkBytes];
+    static uint8_t tail_buf[kExeHashSampleBytes];
+    static char cache_u8[kMaxPath];
+    static char16_t cache_w[kMaxPath];
+    static char tmp_u8[kMaxPath];
+    static char16_t tmp_w[kMaxPath];
+
+    ByHandleFileInfo fi{};
+    const bool have_info = GetFileInformationByHandle(h, &fi) != 0;
+    const uint64_t file_size = have_info
+        ? ((static_cast<uint64_t>(fi.file_size_high) << 32) | static_cast<uint64_t>(fi.file_size_low))
+        : 0ull;
+    const uint64_t last_write_time = have_info
+        ? ((static_cast<uint64_t>(fi.last_write_time[1]) << 32) | static_cast<uint64_t>(fi.last_write_time[0]))
+        : 0ull;
+
+    ExeHashCacheRecord probe{};
+    for (size_t i = 0; i < 8u; ++i)
+        probe.magic[i] = kExeHashCacheMagic[i];
+    probe.file_size = file_size;
+    probe.last_write_time = last_write_time;
+
+    size_t head_len = 0u;
+    bool can_cache = false;
+    bool need_seek_back = false;
+
+    if (have_info && file_size > 0ull) {
+        head_len = (file_size < kExeHashSampleBytes) ? static_cast<size_t>(file_size) : kExeHashSampleBytes;
+        if (read_exact_bytes(h, io_buf, head_len)) {
+            if (extract_pe_timestamp_and_checksum(io_buf, head_len, probe.pe_timestamp, probe.pe_checksum)) {
+                dt_sha256::hash_bytes(io_buf, head_len, probe.head64k_sha256);
+                if (file_size <= kExeHashSampleBytes) {
+                    memcpy(probe.tail64k_sha256, probe.head64k_sha256, 32u);
+                    can_cache = true;
+                } else {
+                    const int64_t tail_off = static_cast<int64_t>(file_size - kExeHashSampleBytes);
+                    if (SetFilePointerEx(h, tail_off, nullptr, 0u)
+                        && read_exact_bytes(h, tail_buf, kExeHashSampleBytes)) {
+                        dt_sha256::hash_bytes(tail_buf, kExeHashSampleBytes, probe.tail64k_sha256);
+                        can_cache = true;
+                        need_seek_back = true;
+                    }
+                }
+            }
+        } else {
+            head_len = 0u;
+        }
+    }
+
+    if (can_cache && g_game_dir[0]) {
+        cstr_copy(cache_u8, sizeof(cache_u8), g_game_dir);
+        if (cstr_append(cache_u8, sizeof(cache_u8), "\\.dt_exe_hash.cache")) {
+            utf8_to_wide(cache_u8, cache_w, kMaxPath);
+            ExeHashCacheRecord cached{};
+            if (read_exe_hash_cache_file(cache_w, cached) && exe_hash_cache_matches(cached, probe)) {
+                CloseHandle(h);
+                dt_sha256::digest_to_hex(cached.full_exe_sha256, out_hex);
+                out_cache_hit = true;
+                return true;
+            }
+        }
+    }
+
+    // Cache miss or non-cacheable executable: stream full SHA-256 in 1 MiB chunks.
     dt_sha256::State st;
     dt_sha256::init(st);
-    static uint8_t buf[65536];
-    for (;;) {
-        DWORD got = 0;
-        if (!ReadFile(h, buf, sizeof(buf), &got, nullptr) || got == 0)
-            break;
-        dt_sha256::update(st, buf, got);
+    uint64_t total_hashed = 0ull;
+    if (head_len > 0u) {
+        dt_sha256::update(st, io_buf, head_len);
+        total_hashed = head_len;
+        if (need_seek_back) {
+            if (!SetFilePointerEx(h, static_cast<int64_t>(head_len), nullptr, 0u)) {
+                CloseHandle(h);
+                return false;
+            }
+        }
+    } else {
+        SetFilePointerEx(h, 0, nullptr, 0u);
+    }
+
+    if (!have_info || total_hashed < file_size) {
+        for (;;) {
+            DWORD got = 0u;
+            if (!ReadFile(h, io_buf, static_cast<DWORD>(sizeof(io_buf)), &got, nullptr) || got == 0u)
+                break;
+            dt_sha256::update(st, io_buf, got);
+            total_hashed += got;
+        }
     }
     CloseHandle(h);
-    dt_sha256::final_hex(st, out_hex);
+
+    dt_sha256::final_bytes(st, probe.full_exe_sha256);
+    dt_sha256::digest_to_hex(probe.full_exe_sha256, out_hex);
+
+    if (can_cache && total_hashed == file_size && g_game_dir[0]) {
+        cstr_copy(cache_u8, sizeof(cache_u8), g_game_dir);
+        cstr_copy(tmp_u8, sizeof(tmp_u8), g_game_dir);
+        if (cstr_append(cache_u8, sizeof(cache_u8), "\\.dt_exe_hash.cache")
+            && cstr_append(tmp_u8, sizeof(tmp_u8), "\\.dt_exe_hash.cache.tmp")) {
+            utf8_to_wide(cache_u8, cache_w, kMaxPath);
+            utf8_to_wide(tmp_u8, tmp_w, kMaxPath);
+            write_exe_hash_cache_file(cache_w, tmp_w, probe);
+        }
+    }
     return true;
 }
 
@@ -1648,18 +1858,24 @@ void dt_host_bootstrap() {
     static char16_t log_path_w[kMaxPath];
     utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
     g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    g_log_buf_used = 0u;
+    g_bootstrap_tid = current_win64_tid();
+    __atomic_store_n(&g_log_buffering, 1u, __ATOMIC_RELEASE);
 
     host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.5.1 (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip pinned plugins
     //    while allowing allow_unknown_build plugins, post_init callbacks, and [chainload] DLLs.
-    if (compute_exe_sha256(exe_path_w, g_exe_sha256)) {
+    bool exe_hash_cached = false;
+    if (compute_exe_sha256_cached(exe_path_w, g_exe_sha256, exe_hash_cached)) {
         cstr_copy(g_build_id, sizeof(g_build_id), resolve_known_build_id(g_exe_sha256));
-        char msg[160];
+        char msg[176];
         cstr_copy(msg, sizeof(msg), "dirttown.exe SHA-256=");
         cstr_append(msg, sizeof(msg), g_exe_sha256);
         cstr_append(msg, sizeof(msg), " build=");
         cstr_append(msg, sizeof(msg), g_build_id);
+        if (exe_hash_cached)
+            cstr_append(msg, sizeof(msg), " (cached)");
         host_log(DT_LOG_INFO, "host", msg);
         if (cstr_eq(g_build_id, "unknown")) {
             host_log(
@@ -1913,7 +2129,9 @@ void dt_host_bootstrap() {
     }
 
     // Fire post-init callbacks after all active plugins have registered services
-    // and trampoline memory is locked RX.
+    // and trampoline memory is locked RX. Flush startup logs first so plugin
+    // diagnostics are durable before post_init runs.
+    flush_bootstrap_log();
     for (size_t i = 0; i < g_post_init.count; ++i) {
         if (g_post_init.records[i].fn)
             g_post_init.records[i].fn(g_post_init.records[i].user_data);
@@ -2010,6 +2228,8 @@ void dt_host_bootstrap() {
     }
     cstr_append(done_msg, sizeof(done_msg), ").");
     host_log(DT_LOG_INFO, "host", done_msg);
+    __atomic_store_n(&g_log_buffering, 0u, __ATOMIC_RELEASE);
+    flush_bootstrap_log();
 }
 
 extern void dt_host_ep_trampoline();

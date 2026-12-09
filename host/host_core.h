@@ -1648,4 +1648,140 @@ inline ModSettingsPagination pack_mod_settings_pages(
     return out;
 }
 
+// ============================================================================
+// Verified dirttown.exe SHA-256 On-Disk Cache Core (.dt_exe_hash.cache)
+// ============================================================================
+
+constexpr char kExeHashCacheMagic[8] = {'D', 'T', 'H', 'C', '0', '0', '0', '1'};
+constexpr size_t kExeHashCacheBytes = 128u;
+constexpr size_t kExeHashSampleBytes = 65536u;
+
+struct ExeHashCacheRecord {
+    char magic[8];
+    uint64_t file_size;
+    uint64_t last_write_time;
+    uint32_t pe_timestamp;
+    uint32_t pe_checksum;
+    uint8_t head64k_sha256[32];
+    uint8_t tail64k_sha256[32];
+    uint8_t full_exe_sha256[32];
+};
+static_assert(sizeof(ExeHashCacheRecord) == kExeHashCacheBytes);
+
+inline uint16_t read_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t read_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0])
+         | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16)
+         | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t read_le64(const uint8_t* p) {
+    return static_cast<uint64_t>(read_le32(p))
+         | (static_cast<uint64_t>(read_le32(p + 4)) << 32);
+}
+
+inline void write_le32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+inline void write_le64(uint8_t* p, uint64_t v) {
+    write_le32(p, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+    write_le32(p + 4, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFull));
+}
+
+/* Extract COFF TimeDateStamp and PE OptionalHeader CheckSum from the head bytes of an executable.
+ * Returns false if the buffer is too short or does not contain a valid PE32/PE32+ header. */
+inline bool extract_pe_timestamp_and_checksum(
+    const uint8_t* head,
+    size_t head_len,
+    uint32_t& out_timestamp,
+    uint32_t& out_checksum
+) {
+    out_timestamp = 0u;
+    out_checksum = 0u;
+    if (!head || head_len < 0x40u)
+        return false;
+    if (head[0] != 'M' || head[1] != 'Z')
+        return false;
+    const uint32_t pe_off = read_le32(head + 0x3Cu);
+    if (pe_off > head_len || head_len - pe_off < 24u + 68u)
+        return false;
+    if (head[pe_off + 0] != 'P' || head[pe_off + 1] != 'E'
+        || head[pe_off + 2] != 0u || head[pe_off + 3] != 0u)
+        return false;
+    const uint16_t opt_size = read_le16(head + pe_off + 20u);
+    if (opt_size < 68u || head_len - pe_off < 24u + static_cast<size_t>(opt_size))
+        return false;
+    const uint16_t opt_magic = read_le16(head + pe_off + 24u);
+    if (opt_magic != 0x10Bu && opt_magic != 0x20Bu)
+        return false;
+    out_timestamp = read_le32(head + pe_off + 8u);
+    out_checksum = read_le32(head + pe_off + 24u + 64u);
+    return true;
+}
+
+inline void serialize_exe_hash_cache(const ExeHashCacheRecord& rec, uint8_t out[kExeHashCacheBytes]) {
+    for (size_t i = 0; i < 8u; ++i)
+        out[i] = static_cast<uint8_t>(kExeHashCacheMagic[i]);
+    write_le64(out + 8u, rec.file_size);
+    write_le64(out + 16u, rec.last_write_time);
+    write_le32(out + 24u, rec.pe_timestamp);
+    write_le32(out + 28u, rec.pe_checksum);
+    for (size_t i = 0; i < 32u; ++i)
+        out[32u + i] = rec.head64k_sha256[i];
+    for (size_t i = 0; i < 32u; ++i)
+        out[64u + i] = rec.tail64k_sha256[i];
+    for (size_t i = 0; i < 32u; ++i)
+        out[96u + i] = rec.full_exe_sha256[i];
+}
+
+inline bool deserialize_exe_hash_cache(const uint8_t* raw, size_t raw_len, ExeHashCacheRecord& out) {
+    if (!raw || raw_len != kExeHashCacheBytes)
+        return false;
+    for (size_t i = 0; i < 8u; ++i) {
+        if (static_cast<char>(raw[i]) != kExeHashCacheMagic[i])
+            return false;
+        out.magic[i] = kExeHashCacheMagic[i];
+    }
+    out.file_size = read_le64(raw + 8u);
+    out.last_write_time = read_le64(raw + 16u);
+    out.pe_timestamp = read_le32(raw + 24u);
+    out.pe_checksum = read_le32(raw + 28u);
+    for (size_t i = 0; i < 32u; ++i)
+        out.head64k_sha256[i] = raw[32u + i];
+    for (size_t i = 0; i < 32u; ++i)
+        out.tail64k_sha256[i] = raw[64u + i];
+    for (size_t i = 0; i < 32u; ++i)
+        out.full_exe_sha256[i] = raw[96u + i];
+    return out.file_size > 0u;
+}
+
+inline bool exe_hash_cache_matches(const ExeHashCacheRecord& cached, const ExeHashCacheRecord& probe) {
+    if (probe.file_size == 0u)
+        return false;
+    for (size_t i = 0; i < 8u; ++i) {
+        if (cached.magic[i] != kExeHashCacheMagic[i])
+            return false;
+    }
+    if (cached.file_size != probe.file_size
+        || cached.last_write_time != probe.last_write_time
+        || cached.pe_timestamp != probe.pe_timestamp
+        || cached.pe_checksum != probe.pe_checksum)
+        return false;
+    for (size_t i = 0; i < 32u; ++i) {
+        if (cached.head64k_sha256[i] != probe.head64k_sha256[i])
+            return false;
+        if (cached.tail64k_sha256[i] != probe.tail64k_sha256[i])
+            return false;
+    }
+    return true;
+}
+
 } // namespace dt_host

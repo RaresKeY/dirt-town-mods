@@ -165,6 +165,7 @@ class TestHostAndVerify(unittest.TestCase):
                 "test_mod_status_provider_checks_and_large_manifest",
                 "test_validate_mod_choices_ex_and_patch_overlap",
                 "test_mod_settings_pagination",
+                "test_exe_hash_cache_and_pe_invalidation",
                 "ALL HOST CORE TESTS PASSED!",
             ):
                 self.assertIn(expected, proc.stdout)

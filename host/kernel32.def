@@ -11,6 +11,7 @@ EXPORTS
     GetCurrentProcess
     GetCurrentProcessId
     GetFileAttributesW
+    GetFileInformationByHandle
     GetModuleFileNameW
     GetModuleHandleW
     GetProcAddress
@@ -20,6 +21,7 @@ EXPORTS
     MoveFileExW
     OutputDebugStringA
     ReadFile
+    SetFilePointerEx
     VirtualAlloc
     VirtualProtect
     VirtualQuery

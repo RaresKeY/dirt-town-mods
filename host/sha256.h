@@ -82,7 +82,7 @@ inline void update(State& st, const uint8_t* data, size_t len) {
         st.buf[st.buf_len++] = data[off++];
 }
 
-inline void final_hex(State& st, char out[65]) {
+inline void final_bytes(State& st, uint8_t out[32]) {
     st.buf[st.buf_len++] = 0x80u;
     if (st.buf_len > 56) {
         while (st.buf_len < 64)
@@ -95,12 +95,35 @@ inline void final_hex(State& st, char out[65]) {
     for (int i = 7; i >= 0; --i)
         st.buf[st.buf_len++] = static_cast<uint8_t>((st.total_bits >> (i * 8)) & 0xffu);
     compress(st, st.buf);
-    static constexpr char hex[] = "0123456789abcdef";
     for (int i = 0; i < 8; ++i) {
-        for (int shift = 28, j = 0; j < 8; shift -= 4, ++j)
-            out[i * 8 + j] = hex[(st.h[i] >> shift) & 0xfu];
+        out[i * 4 + 0] = static_cast<uint8_t>((st.h[i] >> 24) & 0xffu);
+        out[i * 4 + 1] = static_cast<uint8_t>((st.h[i] >> 16) & 0xffu);
+        out[i * 4 + 2] = static_cast<uint8_t>((st.h[i] >> 8) & 0xffu);
+        out[i * 4 + 3] = static_cast<uint8_t>(st.h[i] & 0xffu);
+    }
+}
+
+inline void digest_to_hex(const uint8_t digest[32], char out[65]) {
+    static constexpr char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        out[i * 2 + 0] = hex[(digest[i] >> 4) & 0xfu];
+        out[i * 2 + 1] = hex[digest[i] & 0xfu];
     }
     out[64] = '\0';
+}
+
+inline void final_hex(State& st, char out[65]) {
+    uint8_t digest[32];
+    final_bytes(st, digest);
+    digest_to_hex(digest, out);
+}
+
+inline void hash_bytes(const uint8_t* data, size_t len, uint8_t out[32]) {
+    State st;
+    init(st);
+    if (data && len > 0)
+        update(st, data, len);
+    final_bytes(st, out);
 }
 
 } // namespace dt_sha256
