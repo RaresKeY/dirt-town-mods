@@ -153,7 +153,7 @@ inline Vec3 normalize(const Vec3& v) {
 struct Mat3 {
     Vec3 c0, c1, c2;
 
-    static Mat3 identity() { return {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}; }
+    static constexpr Mat3 identity() { return {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}; }
 
     Vec3 mul(const Vec3& v) const {
         return {
@@ -266,6 +266,23 @@ inline void mat3_to_quat(const Mat3& r, float out_q[4]) {
     } else {
         out_q[0] = 0.0f; out_q[1] = 0.0f; out_q[2] = 0.0f; out_q[3] = 1.0f;
     }
+}
+
+inline Mat3 quat_to_mat3(const float q_in[4]) {
+    float len = sqrtf_fast(q_in[0]*q_in[0] + q_in[1]*q_in[1] + q_in[2]*q_in[2] + q_in[3]*q_in[3]);
+    if (len < 1e-6f) return Mat3::identity();
+    float inv = 1.0f / len;
+    float x = q_in[0] * inv, y = q_in[1] * inv, z = q_in[2] * inv, w = q_in[3] * inv;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    Mat3 r{
+        {1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz),        2.0f * (xz - wy)},
+        {2.0f * (xy - wz),        1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx)},
+        {2.0f * (xz + wy),        2.0f * (yz - wx),        1.0f - 2.0f * (xx + yy)},
+    };
+    r.orthonormalize();
+    return r;
 }
 
 } // namespace qh

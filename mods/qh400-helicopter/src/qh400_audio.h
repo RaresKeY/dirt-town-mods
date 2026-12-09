@@ -1,7 +1,8 @@
 #pragma once
-// Freestanding real-time 48 kHz helicopter audio mixer backed by Dirt Town's SDL3 AudioStream.
-// Loads the 10 mono 48 kHz PCM16 QH-400 WAV assets from <mod_dir>/audio/ and mixes
-// turbine start/stop, rotor thump, collective BVI blade slap, tail rotor buzz, and skid touchdown.
+// Freestanding real-time 48 kHz stereo 3D helicopter audio mixer backed by Dirt Town's SDL3 AudioStream.
+// Loads the 10 mono 48 kHz PCM16 QH-400 WAV assets from <mod_dir>/assets/audio/ and mixes up to 4
+// distance-prioritized helicopters with camera-yaw equal-power stereo panning (centered in 1st-person
+// cab) and subtle bounded Doppler pitch shift for flybys.
 
 #include "qh400_math.h"
 #include "qh400_sim.h"
@@ -38,12 +39,14 @@ struct OneShotVoice {
     WavClip clip;
     double phase = 0.0;
     float gain = 0.0f;
+    float pitch = 1.0f;
     bool active = false;
 
-    void trigger(float g) {
+    void trigger(float g, float p = 1.0f) {
         if (!clip.samples || clip.count < 2) return;
         phase = 0.0;
         gain = g;
+        pitch = qh::clampf(p, 0.5f, 2.0f);
         active = true;
     }
 
@@ -54,8 +57,12 @@ struct OneShotVoice {
             active = false;
             return 0.0f;
         }
-        phase += 1.0;
-        return static_cast<float>(clip.samples[idx]) * (1.0f / 32768.0f) * gain;
+        uint32_t idx1 = (idx + 1u < clip.count) ? (idx + 1u) : idx;
+        float frac = static_cast<float>(phase - static_cast<double>(idx));
+        float s0 = static_cast<float>(clip.samples[idx]) * (1.0f / 32768.0f);
+        float s1 = static_cast<float>(clip.samples[idx1]) * (1.0f / 32768.0f);
+        phase += static_cast<double>(pitch);
+        return (s0 + (s1 - s0) * frac) * gain;
     }
 };
 
@@ -81,21 +88,142 @@ inline bool parse_pcm16_wav(const uint8_t* bytes, uint32_t len, WavClip& out) {
     return false;
 }
 
-struct HeliAudioMixer {
-    // Internal mix trim calibrated to Dirt Town's stock heavy equipment (audio.toml engine*vehicle
-    // gain), accounting for mono-to-stereo upmix (+3 dB) before applying live Settings::volume.
-    static constexpr float kMixTrim = 0.34f;
-    static constexpr float kDefaultMasterVolume = 0.70f;
+struct Listener3D {
+    qh::Vec3d pos{0.0, 0.0, 0.0};
+    qh::Vec3 vel{0.0f, 0.0f, 0.0f};
+    float cam_yaw = 0.0f; // Dirt Town DtCamera::yaw -> right axis = (cos(yaw), 0, sin(yaw))
+};
 
+struct SpatialParams {
+    float dist_m = 0.0f;
+    float pan = 0.0f;     // [-1 = left .. 0 = center .. +1 = right]
+    float doppler = 1.0f; // [0.86 .. 1.16]
+};
+
+inline void equal_power_pan(float pan, float& out_l, float& out_r) {
+    const float p = qh::clampf(pan, -1.0f, 1.0f);
+    const float angle = (p * 0.5f + 0.5f) * qh::kHalfPi;
+    out_l = qh::cosf_fast(angle);
+    out_r = qh::sinf_fast(angle);
+}
+
+inline SpatialParams compute_spatial_params(const qh::HeliState& h, const Listener3D& listener) {
+    SpatialParams out{};
+    const qh::Vec3 to_src{
+        static_cast<float>(h.pos.x - listener.pos.x),
+        static_cast<float>(h.pos.y - listener.pos.y),
+        static_cast<float>(h.pos.z - listener.pos.z),
+    };
+    const float dist = qh::length(to_src);
+    out.dist_m = (dist == dist && dist > 0.0f) ? dist : 0.0f;
+
+    // 1st-person pilot/co-pilot cab sits inside the cockpit -> centered stereo, unity Doppler
+    if (h.occupied && h.cab_camera) {
+        out.pan = 0.0f;
+        out.doppler = 1.0f;
+        return out;
+    }
+
+    if (out.dist_m > 0.20f) {
+        const qh::Vec3 dir = to_src * (1.0f / out.dist_m);
+        const qh::Vec3 right{qh::cosf_fast(listener.cam_yaw), 0.0f, qh::sinf_fast(listener.cam_yaw)};
+        const float near_blend = qh::smoothstep(0.25f, 2.5f, out.dist_m);
+        out.pan = qh::clampf(qh::dot(dir, right) * near_blend * 0.90f, -0.90f, 0.90f);
+
+        // Subtle bounded Doppler pitch shift for flybys (c = 343 m/s, 0.75x perceptual softening)
+        const qh::Vec3 rel_vel = h.vel - listener.vel;
+        const float v_approach = -qh::dot(rel_vel, dir);
+        const float denom = qh::clampf(343.0f - v_approach * 0.75f, 240.0f, 460.0f);
+        out.doppler = qh::clampf(343.0f / denom, 0.86f, 1.16f);
+    } else {
+        out.pan = 0.0f;
+        out.doppler = 1.0f;
+    }
+    return out;
+}
+
+struct AuxHeliVoice {
     LoopVoice thump_ext, thump_cab;
     LoopVoice slap_ext, slap_cab;
     LoopVoice turb_ext, turb_cab;
     LoopVoice tail_ext;
     OneShotVoice start_shot, stop_shot, touch_shot;
+    uint32_t source_id = 0u;
+    bool active = false;
+    float last_shot_atten = 1.0f;
+    float target_pan_l = 0.70710678f;
+    float target_pan_r = 0.70710678f;
+    float cur_pan_l = 0.70710678f;
+    float cur_pan_r = 0.70710678f;
+    float smooth_doppler = 1.0f;
+
+    void silence() {
+        thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
+        turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
+        start_shot.active = false;
+        stop_shot.active = false;
+        touch_shot.active = false;
+        active = false;
+    }
+
+    bool has_sound() const {
+        if (!active) return false;
+        return thump_ext.gain > 0.0005f || thump_cab.gain > 0.0005f
+            || slap_ext.gain > 0.0005f || slap_cab.gain > 0.0005f
+            || turb_ext.gain > 0.0005f || turb_cab.gain > 0.0005f
+            || tail_ext.gain > 0.0005f
+            || start_shot.active || stop_shot.active || touch_shot.active;
+    }
+};
+
+struct PoolAudioSource {
+    const qh::HeliState* heli = nullptr;
+    uint32_t source_id = 0u;
+};
+
+struct HeliAudioMixer {
+    // Stereo mix trim calibrated so centered equal-power panning (0.48 * 0.7071 = 0.3394)
+    // matches Dirt Town's stock heavy equipment mix (-29..-36 dBFS @ 70% Settings::volume).
+    static constexpr float kMixTrim = 0.48f;
+    static constexpr float kDefaultMasterVolume = 0.70f;
+    static constexpr uint32_t kMaxSources = 4u;
+
+    // Channel 0 (primary / local occupied helicopter) — clip bank source of truth
+    LoopVoice thump_ext, thump_cab;
+    LoopVoice slap_ext, slap_cab;
+    LoopVoice turb_ext, turb_cab;
+    LoopVoice tail_ext;
+    OneShotVoice start_shot, stop_shot, touch_shot;
+
+    // Auxiliary distance-prioritized channels for simultaneous multi-helicopter co-op audio
+    AuxHeliVoice aux[kMaxSources - 1u]{};
+
     bool output_muted = false;
+    bool primary_active = false;
+    uint32_t primary_source_id = 0u;
     float target_master_gain = 0.0f;
     float current_master_gain = 0.0f;
     float last_shot_atten = 1.0f;
+    float target_pan_l = 0.70710678f;
+    float target_pan_r = 0.70710678f;
+    float cur_pan_l = 0.70710678f;
+    float cur_pan_r = 0.70710678f;
+    float smooth_doppler = 1.0f;
+
+    void sync_aux_clips() {
+        for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
+            aux[i].thump_ext.clip = thump_ext.clip;
+            aux[i].thump_cab.clip = thump_cab.clip;
+            aux[i].slap_ext.clip  = slap_ext.clip;
+            aux[i].slap_cab.clip  = slap_cab.clip;
+            aux[i].turb_ext.clip  = turb_ext.clip;
+            aux[i].turb_cab.clip  = turb_cab.clip;
+            aux[i].tail_ext.clip  = tail_ext.clip;
+            aux[i].start_shot.clip = start_shot.clip;
+            aux[i].stop_shot.clip  = stop_shot.clip;
+            aux[i].touch_shot.clip = touch_shot.clip;
+        }
+    }
 
     void stop_all() {
         thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
@@ -103,26 +231,67 @@ struct HeliAudioMixer {
         start_shot.active = false;
         stop_shot.active = false;
         touch_shot.active = false;
+        primary_active = false;
+        primary_source_id = 0u;
+        for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
+            aux[i].silence();
+            aux[i].source_id = 0u;
+        }
         output_muted = true;
         target_master_gain = 0.0f;
         current_master_gain = 0.0f;
+        cur_pan_l = target_pan_l = 0.70710678f;
+        cur_pan_r = target_pan_r = 0.70710678f;
+        smooth_doppler = 1.0f;
+    }
+
+    static bool state_has_sound(const qh::HeliState& h) {
+        return h.spawned && (h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
+            || h.trig_sound_start || h.trig_sound_stop || h.trig_sound_strike
+            || h.last_touchdown_speed > 0.5f);
     }
 
     bool has_active_output(const qh::HeliState& h) const {
-        if (output_muted || !h.spawned) return false;
+        if (output_muted) return false;
         if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
-        return h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
-            || start_shot.active || stop_shot.active || touch_shot.active;
+        if (h.spawned && (h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
+            || start_shot.active || stop_shot.active || touch_shot.active)) {
+            return true;
+        }
+        for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
+            if (aux[i].has_sound()) return true;
+        }
+        return false;
     }
 
+    bool has_any_pool_output() const {
+        if (output_muted) return false;
+        if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
+        if (primary_active && (thump_ext.gain > 0.0005f || thump_cab.gain > 0.0005f
+            || slap_ext.gain > 0.0005f || slap_cab.gain > 0.0005f
+            || turb_ext.gain > 0.0005f || turb_cab.gain > 0.0005f
+            || tail_ext.gain > 0.0005f
+            || start_shot.active || stop_shot.active || touch_shot.active)) {
+            return true;
+        }
+        for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
+            if (aux[i].has_sound()) return true;
+        }
+        return false;
+    }
+
+    // Single-helicopter update (supports explicit pan & Doppler or defaults to centered 1.0x)
     void update_params(const qh::HeliState& h, float listener_dist_m, bool muted,
-                       float master_volume = kDefaultMasterVolume) {
+                       float master_volume = kDefaultMasterVolume,
+                       float pan = 0.0f, float doppler = 1.0f) {
         const float safe_vol = (master_volume == master_volume)
             ? qh::clampf(master_volume, 0.0f, 2.25f)
             : kDefaultMasterVolume;
         const float safe_dist = (listener_dist_m == listener_dist_m && listener_dist_m > 0.0f)
             ? listener_dist_m
             : 0.0f;
+
+        for (uint32_t i = 0; i < kMaxSources - 1u; ++i) aux[i].silence();
 
         const bool eff_muted = muted || !h.spawned || safe_vol <= 0.0001f;
         output_muted = eff_muted;
@@ -131,8 +300,195 @@ struct HeliAudioMixer {
             return;
         }
 
-        // Real distance rolloff for both chase camera and on-foot listening; pilot cab sits inside
-        // the insulated cockpit and opens up smoothly as crew doors swing open.
+        const float eff_pan = (h.occupied && h.cab_camera) ? 0.0f : qh::clampf(pan, -1.0f, 1.0f);
+        const float eff_doppler = (h.occupied && h.cab_camera) ? 1.0f : qh::clampf(doppler, 0.86f, 1.16f);
+        equal_power_pan(eff_pan, target_pan_l, target_pan_r);
+        smooth_doppler = qh::lerpf(smooth_doppler, eff_doppler, 0.25f);
+
+        apply_voice_params(h, safe_dist, eff_muted, smooth_doppler,
+                           thump_ext, thump_cab, slap_ext, slap_cab, turb_ext, turb_cab, tail_ext,
+                           start_shot, stop_shot, touch_shot, last_shot_atten);
+        primary_active = !eff_muted;
+
+        if (eff_muted) {
+            target_master_gain = 0.0f;
+            current_master_gain = 0.0f;
+            return;
+        }
+        target_master_gain = safe_vol * kMixTrim;
+    }
+
+    // Distance-prioritized multi-helicopter 3D stereo + Doppler pool mixer (up to 4 simultaneous voices).
+    void update_pool(const PoolAudioSource* sources, uint32_t count, const Listener3D& listener,
+                     bool muted, float master_volume = kDefaultMasterVolume) {
+        const float safe_vol = (master_volume == master_volume)
+            ? qh::clampf(master_volume, 0.0f, 2.25f)
+            : kDefaultMasterVolume;
+        const bool eff_muted = muted || !sources || count == 0u || safe_vol <= 0.0001f;
+        output_muted = eff_muted;
+        if (eff_muted) {
+            stop_all();
+            return;
+        }
+
+        sync_aux_clips();
+
+        // Rank active audible helicopters: occupied helicopter always first, then closest by distance.
+        struct Ranked {
+            const qh::HeliState* heli;
+            uint32_t source_id;
+            SpatialParams sp;
+            float score;
+        };
+        Ranked picked[kMaxSources]{};
+        uint32_t picked_n = 0u;
+
+        for (uint32_t i = 0; i < count; ++i) {
+            const qh::HeliState* h = sources[i].heli;
+            if (!h || !h->spawned) continue;
+            const SpatialParams sp = compute_spatial_params(*h, listener);
+            // Skip silent distant parked helicopters beyond 180m (unless occupied or playing a one-shot)
+            if (!h->occupied && !state_has_sound(*h) && sp.dist_m > 180.0f) continue;
+            if (!h->occupied && sp.dist_m > 260.0f) continue;
+
+            // Occupied heli always wins priority slot 0; otherwise prioritize by proximity
+            const float score = h->occupied ? -1e6f : sp.dist_m;
+            if (picked_n < kMaxSources) {
+                picked[picked_n++] = {h, sources[i].source_id, sp, score};
+            } else {
+                uint32_t worst = 0u;
+                for (uint32_t j = 1u; j < kMaxSources; ++j) {
+                    if (picked[j].score > picked[worst].score) worst = j;
+                }
+                if (score < picked[worst].score) {
+                    picked[worst] = {h, sources[i].source_id, sp, score};
+                }
+            }
+        }
+
+        // Insertion sort small array (<= 4) by priority score ascending
+        for (uint32_t i = 1u; i < picked_n; ++i) {
+            Ranked key = picked[i];
+            uint32_t j = i;
+            while (j > 0u && picked[j - 1u].score > key.score) {
+                picked[j] = picked[j - 1u];
+                --j;
+            }
+            picked[j] = key;
+        }
+
+        if (picked_n == 0u) {
+            primary_active = false;
+            thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
+            turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
+            for (uint32_t i = 0; i < kMaxSources - 1u; ++i) aux[i].silence();
+            target_master_gain = 0.0f;
+            return;
+        }
+
+        target_master_gain = safe_vol * kMixTrim;
+
+        // Channel 0 = top-priority source (occupied or closest)
+        {
+            const auto& r0 = picked[0];
+            if (primary_source_id != r0.source_id) {
+                primary_source_id = r0.source_id;
+                smooth_doppler = r0.sp.doppler;
+                equal_power_pan(r0.sp.pan, cur_pan_l, cur_pan_r);
+            }
+            equal_power_pan(r0.sp.pan, target_pan_l, target_pan_r);
+            smooth_doppler = qh::lerpf(smooth_doppler, r0.sp.doppler, 0.25f);
+            apply_voice_params(*r0.heli, r0.sp.dist_m, false, smooth_doppler,
+                               thump_ext, thump_cab, slap_ext, slap_cab, turb_ext, turb_cab, tail_ext,
+                               start_shot, stop_shot, touch_shot, last_shot_atten);
+            primary_active = true;
+        }
+
+        // Auxiliary channels 1..3 matched to existing source_id where possible to keep loop phase continuous
+        bool aux_used[kMaxSources - 1u]{};
+        for (uint32_t pi = 1u; pi < picked_n; ++pi) {
+            const auto& rk = picked[pi];
+            int32_t chosen = -1;
+            for (uint32_t ai = 0; ai < kMaxSources - 1u; ++ai) {
+                if (!aux_used[ai] && aux[ai].source_id == rk.source_id && rk.source_id != 0u) {
+                    chosen = static_cast<int32_t>(ai);
+                    break;
+                }
+            }
+            if (chosen < 0) {
+                for (uint32_t ai = 0; ai < kMaxSources - 1u; ++ai) {
+                    if (!aux_used[ai]) {
+                        chosen = static_cast<int32_t>(ai);
+                        break;
+                    }
+                }
+            }
+            if (chosen < 0) continue;
+            aux_used[chosen] = true;
+            auto& ch = aux[chosen];
+            if (ch.source_id != rk.source_id) {
+                ch.source_id = rk.source_id;
+                ch.smooth_doppler = rk.sp.doppler;
+                equal_power_pan(rk.sp.pan, ch.cur_pan_l, ch.cur_pan_r);
+            }
+            equal_power_pan(rk.sp.pan, ch.target_pan_l, ch.target_pan_r);
+            ch.smooth_doppler = qh::lerpf(ch.smooth_doppler, rk.sp.doppler, 0.25f);
+            apply_voice_params(*rk.heli, rk.sp.dist_m, false, ch.smooth_doppler,
+                               ch.thump_ext, ch.thump_cab, ch.slap_ext, ch.slap_cab,
+                               ch.turb_ext, ch.turb_cab, ch.tail_ext,
+                               ch.start_shot, ch.stop_shot, ch.touch_shot, ch.last_shot_atten);
+            ch.active = true;
+        }
+        for (uint32_t ai = 0; ai < kMaxSources - 1u; ++ai) {
+            if (!aux_used[ai]) {
+                aux[ai].silence();
+                aux[ai].source_id = 0u;
+            }
+        }
+    }
+
+    // Render 2-channel interleaved stereo 48 kHz PCM16 (writes frames * 2 int16 samples: L, R, L, R...).
+    void render_pcm16_stereo(int16_t* out_lr, uint32_t frames) {
+        if (!out_lr || frames == 0u) return;
+        if (output_muted) {
+            for (uint32_t i = 0; i < frames * 2u; ++i) out_lr[i] = 0;
+            current_master_gain = 0.0f;
+            return;
+        }
+        for (uint32_t i = 0; i < frames; ++i) {
+            float l = 0.0f, r = 0.0f;
+            step_stereo_sample(l, r);
+            out_lr[i * 2u + 0u] = static_cast<int16_t>(qh::clampf(l, -0.98f, 0.98f) * 32767.0f);
+            out_lr[i * 2u + 1u] = static_cast<int16_t>(qh::clampf(r, -0.98f, 0.98f) * 32767.0f);
+        }
+    }
+
+    // Legacy mono helper (safe downmix of stereo sum into `frames` int16 samples).
+    void render_pcm16(int16_t* out, uint32_t frames) {
+        if (!out || frames == 0u) return;
+        if (output_muted) {
+            for (uint32_t i = 0; i < frames; ++i) out[i] = 0;
+            current_master_gain = 0.0f;
+            return;
+        }
+        for (uint32_t i = 0; i < frames; ++i) {
+            float l = 0.0f, r = 0.0f;
+            step_stereo_sample(l, r);
+            const float mono = (l + r) * 0.5f;
+            out[i] = static_cast<int16_t>(qh::clampf(mono, -0.98f, 0.98f) * 32767.0f);
+        }
+    }
+
+private:
+    static void apply_voice_params(
+        const qh::HeliState& h, float safe_dist, bool eff_muted, float doppler,
+        LoopVoice& v_thump_ext, LoopVoice& v_thump_cab,
+        LoopVoice& v_slap_ext, LoopVoice& v_slap_cab,
+        LoopVoice& v_turb_ext, LoopVoice& v_turb_cab,
+        LoopVoice& v_tail_ext,
+        OneShotVoice& v_start, OneShotVoice& v_stop, OneShotVoice& v_touch,
+        float& io_shot_atten)
+    {
         float dist_atten = 1.0f;
         if (h.occupied && h.cab_camera) {
             dist_atten = 1.0f;
@@ -146,23 +502,22 @@ struct HeliAudioMixer {
         const float door_open = qh::clampf(h.door_frac, 0.0f, 1.0f);
         const float cab_atten = 0.54f + 0.08f * door_open;
         const float ext = (1.0f - cab) + cab * (0.40f * door_open);
-        last_shot_atten = dist_atten * ((cab > 0.5f) ? (cab_atten + 0.18f * door_open) : 1.0f);
+        io_shot_atten = dist_atten * ((cab > 0.5f) ? (cab_atten + 0.18f * door_open) : 1.0f);
 
-        if (h.trig_sound_start && !eff_muted) start_shot.trigger(0.38f);
-        if (h.trig_sound_stop && !eff_muted) stop_shot.trigger(0.34f);
-        if (h.last_touchdown_speed > 0.5f && !eff_muted) {
-            touch_shot.trigger(qh::clampf(h.last_touchdown_speed * 0.11f, 0.14f, 0.48f));
+        if (h.trig_sound_start && !eff_muted) v_start.trigger(0.38f, doppler);
+        if (h.trig_sound_stop && !eff_muted) v_stop.trigger(0.34f, doppler);
+        if (h.trig_sound_strike && !eff_muted) {
+            v_touch.trigger(qh::clampf(0.32f + h.last_strike_intensity * 0.48f, 0.32f, 0.80f),
+                            qh::clampf(1.16f * doppler, 0.85f, 1.45f));
+        } else if (h.last_touchdown_speed > 0.5f && !eff_muted) {
+            v_touch.trigger(qh::clampf(h.last_touchdown_speed * 0.11f, 0.14f, 0.48f), doppler);
         }
 
         if (eff_muted) {
-            thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
-            turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
-            target_master_gain = 0.0f;
-            current_master_gain = 0.0f;
+            v_thump_ext.gain = v_thump_cab.gain = v_slap_ext.gain = v_slap_cab.gain = 0.0f;
+            v_turb_ext.gain = v_turb_cab.gain = v_tail_ext.gain = 0.0f;
             return;
         }
-
-        target_master_gain = safe_vol * kMixTrim;
 
         const float nr = qh::clampf(h.rotor_nr, 0.0f, 1.15f);
         const float n2 = qh::clampf(h.turbine_n2, 0.0f, 1.05f);
@@ -170,33 +525,37 @@ struct HeliAudioMixer {
         const float slap = qh::clampf(h.blade_slap, 0.0f, 1.0f);
         const float torque = qh::clampf(h.torque_pct * 0.01f, 0.0f, 1.25f);
         const float rotor_env = qh::smoothstep(0.03f, 0.35f, nr);
-        const float rotor_pitch = qh::clampf(0.28f + 0.72f * nr, 0.25f, 1.25f);
+        const float rotor_pitch_cab = qh::clampf(0.28f + 0.72f * nr, 0.25f, 1.25f);
+        const float rotor_pitch_ext = qh::clampf(rotor_pitch_cab * doppler, 0.22f, 1.50f);
         const float turb_env = qh::smoothstep(0.06f, 0.45f, n2);
-        const float turb_pitch = qh::clampf(0.55f + 0.48f * n2, 0.50f, 1.18f);
+        const float turb_pitch_cab = qh::clampf(0.55f + 0.48f * n2, 0.50f, 1.18f);
+        const float turb_pitch_ext = qh::clampf(turb_pitch_cab * doppler, 0.44f, 1.42f);
 
         const float thump_lvl = rotor_env * (0.30f + 0.16f * coll) * dist_atten;
-        const float slap_lvl = rotor_env * (0.06f + 0.30f * slap + 0.10f * coll) * dist_atten;
-        const float turb_lvl = turb_env * (0.14f + 0.07f * torque) * dist_atten;
-        const float tail_lvl = rotor_env * (0.10f + 0.10f * qh::absf(h.pedal_cmd)) * dist_atten * ext;
+        const float slap_lvl  = rotor_env * (0.06f + 0.30f * slap + 0.10f * coll) * dist_atten;
+        const float turb_lvl  = turb_env  * (0.14f + 0.07f * torque) * dist_atten;
+        const float tail_lvl  = rotor_env * (0.10f + 0.10f * qh::absf(h.pedal_cmd)) * dist_atten * ext;
 
-        thump_ext.gain = thump_lvl * ext; thump_ext.pitch = rotor_pitch;
-        thump_cab.gain = thump_lvl * cab * cab_atten; thump_cab.pitch = rotor_pitch;
-        slap_ext.gain = slap_lvl * ext; slap_ext.pitch = rotor_pitch;
-        slap_cab.gain = slap_lvl * cab * (cab_atten * 0.88f); slap_cab.pitch = rotor_pitch;
-        turb_ext.gain = turb_lvl * ext; turb_ext.pitch = turb_pitch;
-        turb_cab.gain = turb_lvl * cab * (cab_atten * 0.95f); turb_cab.pitch = turb_pitch;
-        tail_ext.gain = tail_lvl; tail_ext.pitch = qh::clampf(0.35f + 0.65f * nr, 0.30f, 1.25f);
+        v_thump_ext.gain = thump_lvl * ext;                   v_thump_ext.pitch = rotor_pitch_ext;
+        v_thump_cab.gain = thump_lvl * cab * cab_atten;       v_thump_cab.pitch = rotor_pitch_cab;
+        v_slap_ext.gain  = slap_lvl  * ext;                   v_slap_ext.pitch  = rotor_pitch_ext;
+        v_slap_cab.gain  = slap_lvl  * cab * (cab_atten * 0.88f); v_slap_cab.pitch = rotor_pitch_cab;
+        v_turb_ext.gain  = turb_lvl  * ext;                   v_turb_ext.pitch  = turb_pitch_ext;
+        v_turb_cab.gain  = turb_lvl  * cab * (cab_atten * 0.95f); v_turb_cab.pitch = turb_pitch_cab;
+        v_tail_ext.gain  = tail_lvl;
+        v_tail_ext.pitch = qh::clampf((0.35f + 0.65f * nr) * doppler, 0.28f, 1.48f);
     }
 
-    void render_pcm16(int16_t* out, uint32_t frames) {
-        if (output_muted) {
-            for (uint32_t i = 0; i < frames; ++i) out[i] = 0;
-            current_master_gain = 0.0f;
-            return;
-        }
-        for (uint32_t i = 0; i < frames; ++i) {
-            // Smooth master gain transitions (~5 ms @ 48 kHz) to avoid clicks on volume/camera changes.
-            current_master_gain += (target_master_gain - current_master_gain) * 0.004f;
+    void step_stereo_sample(float& out_l, float& out_r) {
+        // Smooth master gain & stereo pan transitions (~5 ms @ 48 kHz) to eliminate clicks/zipper noise.
+        current_master_gain += (target_master_gain - current_master_gain) * 0.004f;
+        cur_pan_l += (target_pan_l - cur_pan_l) * 0.004f;
+        cur_pan_r += (target_pan_r - cur_pan_r) * 0.004f;
+
+        float sum_l = 0.0f;
+        float sum_r = 0.0f;
+
+        if (primary_active || start_shot.active || stop_shot.active || touch_shot.active) {
             float loops = 0.0f;
             loops += thump_ext.sample_step();
             loops += thump_cab.sample_step();
@@ -209,12 +568,38 @@ struct HeliAudioMixer {
             shots += start_shot.sample_step();
             shots += stop_shot.sample_step();
             shots += touch_shot.sample_step();
-            float mix = (loops + shots * last_shot_atten) * current_master_gain;
-            // Soft tanh-like safety limiter to guarantee zero harsh clipping.
-            mix = mix / (1.0f + qh::absf(mix) * 0.35f);
-            int32_t s = static_cast<int32_t>(qh::clampf(mix, -0.98f, 0.98f) * 32767.0f);
-            out[i] = static_cast<int16_t>(s);
+            const float ch0 = loops + shots * last_shot_atten;
+            sum_l += ch0 * cur_pan_l;
+            sum_r += ch0 * cur_pan_r;
         }
+
+        for (uint32_t k = 0; k < kMaxSources - 1u; ++k) {
+            auto& c = aux[k];
+            if (!c.active && !c.start_shot.active && !c.stop_shot.active && !c.touch_shot.active) continue;
+            c.cur_pan_l += (c.target_pan_l - c.cur_pan_l) * 0.004f;
+            c.cur_pan_r += (c.target_pan_r - c.cur_pan_r) * 0.004f;
+            float loops = 0.0f;
+            loops += c.thump_ext.sample_step();
+            loops += c.thump_cab.sample_step();
+            loops += c.slap_ext.sample_step();
+            loops += c.slap_cab.sample_step();
+            loops += c.turb_ext.sample_step();
+            loops += c.turb_cab.sample_step();
+            loops += c.tail_ext.sample_step();
+            float shots = 0.0f;
+            shots += c.start_shot.sample_step();
+            shots += c.stop_shot.sample_step();
+            shots += c.touch_shot.sample_step();
+            const float ck = loops + shots * c.last_shot_atten;
+            sum_l += ck * c.cur_pan_l;
+            sum_r += ck * c.cur_pan_r;
+        }
+
+        float mix_l = sum_l * current_master_gain;
+        float mix_r = sum_r * current_master_gain;
+        // Soft tanh-like safety limiter per channel to guarantee zero harsh clipping
+        out_l = mix_l / (1.0f + qh::absf(mix_l) * 0.35f);
+        out_r = mix_r / (1.0f + qh::absf(mix_r) * 0.35f);
     }
 };
 

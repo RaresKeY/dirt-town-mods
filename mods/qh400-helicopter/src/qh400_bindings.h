@@ -88,6 +88,7 @@ enum ActionId : uint8_t {
     ActLights,
     ActDoors,
     ActWipers,
+    ActRefuel,
     // Section 2: Camera & setup
     ActCamToggle,
     ActCamSnap,
@@ -138,6 +139,7 @@ inline constexpr ActionDef kActionDefs[ActionCount] = {
     {ActLights,         SecSwitches, "searchlights",    "Searchlights",               false, true},
     {ActDoors,          SecSwitches, "crew_doors",      "Crew doors",                 false, true},
     {ActWipers,         SecSwitches, "wipers",          "Wipers",                     false, true},
+    {ActRefuel,         SecSwitches, "refuel",          "Refuel on pad (hold)",       false, false},
 
     {ActCamToggle,      SecCamera,   "cam_toggle",      "Camera (chase / pilot cab)", false, true},
     {ActCamSnap,        SecCamera,   "cam_snap",        "Reset camera behind",        false, true},
@@ -509,6 +511,7 @@ struct HeliBindings {
         actions[ActLights].pad[0]     = pad_btn(2);     // X
         actions[ActDoors].kb[0]       = key_bind(18);   // O
         actions[ActWipers].kb[0]      = key_bind(19);   // P
+        actions[ActRefuel].kb[0]      = key_bind(21);   // R
 
         // Camera & Setup defaults
         actions[ActCamToggle].kb[0]   = key_bind(6);    // C
@@ -765,11 +768,62 @@ struct HeliBindings {
 
     void load_from_toml(const char* buf, size_t len) {
         ControlLayout start_layout = ControlLayout::DualHand;
+        if (buf && len > 0) {
+            // Pass 1: locate base `layout = ...` first so preset initialization never wipes
+            // overrides regardless of key order in hand-edited TOML files.
+            size_t pos = 0;
+            while (pos < len) {
+                size_t line_start = pos;
+                while (pos < len && buf[pos] != '\n' && buf[pos] != '\r') ++pos;
+                size_t line_end = pos;
+                while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) ++pos;
+
+                size_t hash = line_start;
+                bool in_q = false;
+                while (hash < line_end) {
+                    if (buf[hash] == '"') in_q = !in_q;
+                    else if (buf[hash] == '#' && !in_q) break;
+                    ++hash;
+                }
+                line_end = hash;
+                while (line_start < line_end && (buf[line_start] == ' ' || buf[line_start] == '\t')) ++line_start;
+                while (line_end > line_start && (buf[line_end - 1] == ' ' || buf[line_end - 1] == '\t')) --line_end;
+                if (line_start >= line_end) continue;
+
+                const char* line = buf + line_start;
+                size_t ln = line_end - line_start;
+                if (line[0] == '[') continue;
+
+                size_t eq = 0;
+                while (eq < ln && line[eq] != '=') ++eq;
+                if (eq >= ln) continue;
+                size_t k_end = eq;
+                while (k_end > 0 && (line[k_end - 1] == ' ' || line[k_end - 1] == '\t')) --k_end;
+                size_t v_beg = eq + 1;
+                while (v_beg < ln && (line[v_beg] == ' ' || line[v_beg] == '\t')) ++v_beg;
+                if (k_end == 0 || v_beg >= ln) continue;
+
+                if (detail::ieq_range(line, k_end, "layout")) {
+                    const char* v = line + v_beg;
+                    size_t vn = ln - v_beg;
+                    if (vn >= 2 && (v[0] == '"' || v[0] == '\'')) { ++v; vn -= 2; }
+                    if (detail::ieq_range(v, vn, "farm_mouse") || detail::ieq_range(v, vn, "1")) {
+                        start_layout = ControlLayout::FarmSimMouse;
+                    } else if (detail::ieq_range(v, vn, "classic_wasd") || detail::ieq_range(v, vn, "2")) {
+                        start_layout = ControlLayout::ClassicWasd;
+                    } else {
+                        start_layout = ControlLayout::DualHand;
+                    }
+                }
+            }
+        }
+
         reset_all(start_layout);
         audio_volume_pct = 100u;
         audio_muted = false;
         if (!buf || len == 0) return;
 
+        // Pass 2: apply all global options and [bindings.*] overrides on top of the resolved base preset.
         int cur_act = -1;
         size_t pos = 0;
         while (pos < len) {
@@ -826,32 +880,23 @@ struct HeliBindings {
             const char* v = line + v_beg;
             size_t vn = ln - v_beg;
 
-            if (cur_act < 0) {
-                if (detail::ieq_range(k, k_end, "layout")) {
-                    if (vn >= 2 && (v[0] == '"' || v[0] == '\'')) { ++v; vn -= 2; }
-                    if (detail::ieq_range(v, vn, "farm_mouse") || detail::ieq_range(v, vn, "1")) {
-                        reset_all(ControlLayout::FarmSimMouse);
-                    } else if (detail::ieq_range(v, vn, "classic_wasd") || detail::ieq_range(v, vn, "2")) {
-                        reset_all(ControlLayout::ClassicWasd);
-                    } else {
-                        reset_all(ControlLayout::DualHand);
-                    }
-                } else if (detail::ieq_range(k, k_end, "mouse_cyclic")) {
-                    if (vn >= 2 && (v[0] == '"' || v[0] == '\'')) { ++v; vn -= 2; }
-                    if (detail::ieq_range(v, vn, "off")) mouse_cyclic = MouseCyclicMode::Off;
-                    else if (detail::ieq_range(v, vn, "always")) mouse_cyclic = MouseCyclicMode::Always;
-                    else mouse_cyclic = MouseCyclicMode::HoldLmb;
-                } else if (detail::ieq_range(k, k_end, "invert_mouse_y")) {
-                    invert_mouse_y = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
-                } else if (detail::ieq_range(k, k_end, "audio_volume_pct")) {
-                    uint16_t parsed_pct = 100u;
-                    if (detail::parse_u16(v, vn, parsed_pct)) {
-                        audio_volume_pct = (parsed_pct > 150u) ? 150u : static_cast<uint32_t>(parsed_pct);
-                    }
-                } else if (detail::ieq_range(k, k_end, "audio_muted")) {
-                    audio_muted = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
+            if (detail::ieq_range(k, k_end, "layout")) {
+                continue; // Already applied in Pass 1
+            } else if (detail::ieq_range(k, k_end, "mouse_cyclic")) {
+                if (vn >= 2 && (v[0] == '"' || v[0] == '\'')) { ++v; vn -= 2; }
+                if (detail::ieq_range(v, vn, "off")) mouse_cyclic = MouseCyclicMode::Off;
+                else if (detail::ieq_range(v, vn, "always")) mouse_cyclic = MouseCyclicMode::Always;
+                else mouse_cyclic = MouseCyclicMode::HoldLmb;
+            } else if (detail::ieq_range(k, k_end, "invert_mouse_y")) {
+                invert_mouse_y = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
+            } else if (detail::ieq_range(k, k_end, "audio_volume_pct")) {
+                uint16_t parsed_pct = 100u;
+                if (detail::parse_u16(v, vn, parsed_pct)) {
+                    audio_volume_pct = (parsed_pct > 150u) ? 150u : static_cast<uint32_t>(parsed_pct);
                 }
-            } else {
+            } else if (detail::ieq_range(k, k_end, "audio_muted")) {
+                audio_muted = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
+            } else if (cur_act >= 0) {
                 bool is_kb = detail::ieq_range(k, k_end, "kb");
                 bool is_pad = detail::ieq_range(k, k_end, "pad");
                 if ((is_kb || is_pad) && vn >= 2 && v[0] == '[') {

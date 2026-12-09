@@ -51,6 +51,7 @@ struct ControlSnapshot {
     float pad_orbit_x = 0.0f;    // [-1..1] camera look X
     float pad_orbit_y = 0.0f;    // [-1..1] camera look Y
     bool act_hover_hold = false;
+    bool act_refuel = false;     // Held refuel button (seated or on foot beside grounded cold/idle heli)
 
     // One-shot edge triggers consumed each frame
     bool trig_board{};
@@ -75,6 +76,14 @@ struct GroundSample {
 
 using GroundQueryFn = GroundSample (*)(double x, double z, float ref_y, void* user);
 
+struct ObstacleHit {
+    bool hit = false;
+    float fraction = 1.0f; // [0..1] along probed ray
+    Vec3 normal{0.0f, 1.0f, 0.0f};
+};
+
+using ObstacleRayFn = ObstacleHit (*)(const Vec3d& origin, const Vec3& dir, float max_dist, void* user);
+
 struct HeliState {
     // Authoritative world pose (right-handed Y-up, -Z nose forward — identical to Dirt Town & Godot!)
     Vec3d pos{0.0, 0.0, 0.0};
@@ -85,6 +94,8 @@ struct HeliState {
     // Spawn & status
     bool spawned = false;
     bool occupied = false;
+    int32_t local_seat = 0;           // 0 = pilot (-X), 1 = co-pilot (+X) when occupied
+    bool controls_locked_passenger = false; // true when seated as co-pilot while another player pilots seat 0
     bool grounded = true;
     bool was_grounded = true;
     bool crashed = false;
@@ -113,6 +124,17 @@ struct HeliState {
     float fuel_pct = 86.0f;
     float itt_c = 210.0f;
     bool low_rpm_warning = false;
+    bool fuel_exhausted = false;
+    bool refueling = false;
+    bool refuel_latch = false;        // Latched by MOD SETTINGS Refuel / Forward Station pad
+
+    // Obstacle & rotor-strike feedback state
+    bool trig_sound_strike = false;
+    float last_strike_intensity = 0.0f;
+    float rotor_strike_timer = 0.0f;
+    float rotor_damage = 0.0f;
+    float strike_cooldown = 0.0f;
+    uint32_t obstacle_probe_phase = 0u;
 
     // Pilot controls & aerodynamic telemetry
     float collective = 0.0f;          // Retained collective pitch [0..1]
@@ -164,6 +186,36 @@ struct HeliState {
     Vec3 sling_pull_local{0.0f, 0.0f, 0.0f};
     float sling_tension_n = 0.0f;
 
+    static Vec3 seat_local_pos(int32_t seat) {
+        return (seat == 1) ? Vec3{0.44f, 1.04f, -0.52f} : Vec3{-0.44f, 1.04f, -0.52f};
+    }
+
+    static Vec3 cab_eye_local_pos(int32_t seat) {
+        return (seat == 1) ? Vec3{0.44f, 1.84f, -0.64f} : Vec3{-0.44f, 1.84f, -0.64f};
+    }
+
+    static Vec3 exit_local_pos(int32_t seat) {
+        return (seat == 1) ? Vec3{2.70f, 0.20f, -0.45f} : Vec3{-2.70f, 0.20f, -0.45f};
+    }
+
+    // Pick pilot (0) or co-pilot (1) seat based on occupancy and which crew door the player approaches.
+    int32_t pick_board_seat(const Vec3d& player_world, bool pilot_seat_occupied) const {
+        if (pilot_seat_occupied) return 1;
+        const Vec3 rel_w{
+            static_cast<float>(player_world.x - pos.x),
+            static_cast<float>(player_world.y - pos.y),
+            static_cast<float>(player_world.z - pos.z),
+        };
+        const Vec3 rel_local = basis.mul_transpose(rel_w);
+        return (rel_local.x > 0.35f) ? 1 : 0;
+    }
+
+    bool can_refuel_now() const {
+        return spawned && !crashed && grounded
+            && (!turbine_running || (rotor_nr < 0.25f && collective < 0.12f))
+            && fuel_pct < 99.95f;
+    }
+
     void place_on_pad(double x, double z, float yaw_rad, GroundQueryFn ground_fn, void* user) {
         GroundSample g = ground_fn ? ground_fn(x, z, 1e9f, user) : GroundSample{0.0f, -1e30f};
         float gy = g.ground_y;
@@ -184,7 +236,50 @@ struct HeliState {
         disc_pitch = disc_roll = 0.0f;
         rotor_brake = false;
         vrs_amount = blade_slap = 0.0f;
+        rotor_damage = 0.0f;
+        rotor_strike_timer = 0.0f;
+        strike_cooldown = 0.0f;
+        refueling = false;
+        refuel_latch = false;
         airspeed = horizontal_speed = climb_rate = altitude_agl = 0.0f;
+        spawned = true;
+        cam_initialized = false;
+        extract_angles();
+    }
+
+    // Restore an exact saved 3D pose (preserving elevated altitude and non-level pitch/roll).
+    void restore_pose(const Vec3d& saved_pos, const Mat3& saved_basis, GroundQueryFn ground_fn, void* user) {
+        pos = saved_pos;
+        basis = saved_basis;
+        basis.orthonormalize();
+        vel = {0.0f, 0.0f, 0.0f};
+        ang_vel = {0.0f, 0.0f, 0.0f};
+        crashed = false;
+        crash_reason = "";
+        collective = 0.0f;
+        hover_lock_toggle = false;
+        hover_trim_active = false;
+        cyclic_pitch = cyclic_roll = pedal_cmd = 0.0f;
+        virtual_stick_x = virtual_stick_y = 0.0f;
+        disc_pitch = disc_roll = 0.0f;
+        rotor_brake = false;
+        vrs_amount = blade_slap = 0.0f;
+        rotor_damage = 0.0f;
+        rotor_strike_timer = 0.0f;
+        strike_cooldown = 0.0f;
+        refueling = false;
+        refuel_latch = false;
+        airspeed = horizontal_speed = climb_rate = 0.0f;
+        GroundSample g = ground_fn ? ground_fn(pos.x, pos.z, static_cast<float>(pos.y) + 4.0f, user)
+                                   : GroundSample{static_cast<float>(pos.y), -1e30f};
+        float surf_y = g.ground_y;
+        if (g.water_y > surf_y && g.water_y > -1e20f) surf_y = g.water_y;
+        if (pos.y < static_cast<double>(surf_y) + 0.01) {
+            pos.y = static_cast<double>(surf_y) + 0.02;
+        }
+        altitude_agl = maxf(0.0f, static_cast<float>(pos.y) - surf_y);
+        grounded = (altitude_agl < 0.25f);
+        was_grounded = grounded;
         spawned = true;
         cam_initialized = false;
         extract_angles();
@@ -233,19 +328,23 @@ struct HeliState {
         return 0.0f;
     }
 
-    void step(float dt, const ControlSnapshot& in, GroundQueryFn ground_fn, void* user) {
+    void step(float dt, const ControlSnapshot& in, GroundQueryFn ground_fn, void* user,
+              ObstacleRayFn obstacle_fn = nullptr, void* obstacle_user = nullptr) {
         dt = clampf(dt, 0.001f, 0.05f);
         sim_clock += dt;
         last_touchdown_speed = 0.0f;
+        last_strike_intensity = 0.0f;
         trig_sound_start = false;
         trig_sound_stop = false;
+        trig_sound_strike = false;
+        refueling = false;
+        if (rotor_strike_timer > 0.0f) rotor_strike_timer = maxf(0.0f, rotor_strike_timer - dt);
+        if (strike_cooldown > 0.0f) strike_cooldown = maxf(0.0f, strike_cooldown - dt);
 
-        // Edge-triggered cockpit controls (only while occupied)
+        const bool pilot_active = occupied && !controls_locked_passenger;
+
+        // Edge-triggered cockpit controls (camera/doors/help available to both seats; flight systems to pilot)
         if (occupied) {
-            if (in.trig_layout_cycle) {
-                layout = static_cast<ControlLayout>((static_cast<uint32_t>(layout) + 1u) % static_cast<uint32_t>(ControlLayout::Count));
-                virtual_stick_x = virtual_stick_y = 0.0f;
-            }
             if (in.trig_help) help_open = !help_open;
             if (in.trig_camera) {
                 cab_camera = !cab_camera;
@@ -264,14 +363,27 @@ struct HeliState {
                 door_handle_frac = 1.0f;
             }
             if (in.trig_wipers) wipers_on = !wipers_on;
+        }
+        if (pilot_active) {
+            if (in.trig_layout_cycle) {
+                layout = static_cast<ControlLayout>((static_cast<uint32_t>(layout) + 1u) % static_cast<uint32_t>(ControlLayout::Count));
+                virtual_stick_x = virtual_stick_y = 0.0f;
+            }
             if (in.trig_sas_toggle && !crashed) sas_enabled = !sas_enabled;
             if (in.trig_hover_toggle && !crashed && !grounded) {
                 hover_lock_toggle = !hover_lock_toggle;
                 if (hover_lock_toggle) hover_hold_y = static_cast<float>(pos.y);
             }
             if (in.trig_ignition && !crashed) {
-                turbine_running = !turbine_running;
-                if (turbine_running) rotor_brake = false;
+                if (turbine_running) {
+                    turbine_running = false;
+                } else if (fuel_pct > 0.01f) {
+                    turbine_running = true;
+                    fuel_exhausted = false;
+                    rotor_brake = false;
+                } else {
+                    fuel_exhausted = true;
+                }
             }
             if (in.trig_rotor_brake && !crashed) {
                 if (!turbine_running && grounded && rotor_nr <= 0.55f)
@@ -284,6 +396,7 @@ struct HeliState {
             if (in.trig_recover) {
                 const float saved_heading = heading_rad;
                 const bool was_occupied = occupied;
+                const int32_t saved_seat = local_seat;
                 turbine_running = false;
                 prev_turbine_running = false;
                 turbine_n2 = 0.0f;
@@ -292,11 +405,29 @@ struct HeliState {
                 tail_rpm = 0.0f;
                 torque_pct = 0.0f;
                 low_rpm_warning = false;
+                if (fuel_pct < 25.0f) {
+                    fuel_pct = 25.0f;
+                    fuel_exhausted = false;
+                }
                 place_on_pad(pos.x, pos.z, saved_heading, ground_fn, user);
                 occupied = was_occupied;
+                local_seat = saved_seat;
                 idle_ground_tick = 0u;
                 return;
             }
+        }
+
+        // Ground refueling when landed with turbine off / low idle (works seated or on foot!)
+        if ((in.act_refuel || refuel_latch) && can_refuel_now()) {
+            refueling = true;
+            fuel_pct = minf(100.0f, fuel_pct + dt * 18.0f);
+            fuel_exhausted = false;
+            if (fuel_pct >= 99.95f) {
+                fuel_pct = 100.0f;
+                refuel_latch = false;
+            }
+        } else if (!can_refuel_now()) {
+            refuel_latch = false;
         }
 
         // Parse pilot control axes according to the active Dirt Town control layout!
@@ -307,7 +438,7 @@ struct HeliState {
         bool orbit_mouse = false;
         bool mouse_cyclic_active = false;
 
-        if (occupied && !crashed) {
+        if (pilot_active && !crashed) {
             if (in.use_logical_axes) {
                 cmd_coll_rate = clampf(in.act_collective, -1.0f, 1.0f);
                 cmd_pedal = clampf(in.act_yaw, -1.0f, 1.0f);
@@ -405,10 +536,15 @@ struct HeliState {
                 }
             }
 
-            // Friendly auto-ignition if player holds Collective Up while cold on pad!
+            // Friendly auto-ignition if player holds Collective Up while cold on pad (only with fuel!)
             if (!turbine_running && grounded && cmd_coll_rate > 0.25f) {
-                turbine_running = true;
-                rotor_brake = false;
+                if (fuel_pct > 0.01f) {
+                    turbine_running = true;
+                    fuel_exhausted = false;
+                    rotor_brake = false;
+                } else {
+                    fuel_exhausted = true;
+                }
             }
 
             // Camera orbit & zoom (Dirt Town feel: smooth 0.14 deg/px mouse + D-pad orbit!)
@@ -462,6 +598,31 @@ struct HeliState {
                 collective = move_toward(collective, 0.0f, dt * 0.35f);
             }
         } else {
+            // Passenger in co-pilot seat (or crashed seated occupant) still gets smooth camera orbit & zoom!
+            if (occupied) {
+                float mdy_cam = in.invert_mouse_y ? -in.mouse_dy : in.mouse_dy;
+                if (cab_camera) {
+                    cab_look_yaw = clampf(cab_look_yaw - in.mouse_dx * 0.0024f, -1.35f, 1.35f);
+                    cab_look_pitch = clampf(cab_look_pitch - mdy_cam * 0.0024f, -0.85f, 0.75f);
+                } else {
+                    chase_yaw_offset = wrap_pi(chase_yaw_offset + in.mouse_dx * 0.0026f);
+                    chase_pitch_rad = clampf(chase_pitch_rad + mdy_cam * 0.0024f, -0.18f, 1.28f);
+                }
+                float orbit_x = in.use_logical_axes ? in.pad_orbit_x : in.pad_dpad_x;
+                float orbit_y = in.use_logical_axes ? in.pad_orbit_y : in.pad_dpad_y;
+                if (absf(orbit_x) > 0.1f || absf(orbit_y) > 0.1f) {
+                    if (cab_camera) {
+                        cab_look_yaw = clampf(cab_look_yaw - orbit_x * dt * 1.9f, -1.35f, 1.35f);
+                        cab_look_pitch = clampf(cab_look_pitch + orbit_y * dt * 1.4f, -0.85f, 0.75f);
+                    } else {
+                        chase_yaw_offset = wrap_pi(chase_yaw_offset + orbit_x * dt * 1.9f);
+                        chase_pitch_rad = clampf(chase_pitch_rad + orbit_y * dt * 1.4f, -0.18f, 1.28f);
+                    }
+                }
+                if (absf(in.mouse_wheel) > 0.01f && !cab_camera) {
+                    chase_distance = clampf(chase_distance * (1.0f - in.mouse_wheel * 0.10f), 6.5f, 34.0f);
+                }
+            }
             hover_trim_active = false;
             hover_lock_toggle = false;
             if (!occupied && grounded && !turbine_running) {
@@ -486,7 +647,7 @@ struct HeliState {
         const float lin_sq = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
         const float ang_sq = ang_vel.x * ang_vel.x + ang_vel.y * ang_vel.y + ang_vel.z * ang_vel.z;
         const bool parked_cold = !occupied && grounded && !crashed && !turbine_running
-            && !trig_sound_start && !trig_sound_stop
+            && !trig_sound_start && !trig_sound_stop && !refueling
             && rotor_nr < 0.001f && turbine_n2 < 0.001f
             && collective < 0.001f && lin_sq < 1e-4f && ang_sq < 1e-4f;
         bool skip_physics = false;
@@ -517,8 +678,8 @@ struct HeliState {
             // 1) Powertrain: slow realistic twin-turbine N2 spool & high-inertia 4-blade main rotor NR (~10.5 s!)
             step_powertrain(dt);
 
-            // 2) 6-DOF aerodynamic forces + live 4-skid Dirt Town terrain contact physics!
-            step_physics(dt, ground_fn, user);
+            // 2) 6-DOF aerodynamic forces + live 4-skid Dirt Town terrain & obstacle/rotor-strike contact physics!
+            step_physics(dt, ground_fn, user, obstacle_fn, obstacle_user);
         }
 
         // 3) Advance rotors, doors, wipers & cabin dome glow
@@ -540,13 +701,95 @@ struct HeliState {
         dome_level = move_toward(dome_level, dome_target, dt * 2.2f);
     }
 
+    // Advance visual & audio telemetry for remote MP proxy helicopters driven by replicated state.
+    void step_remote_proxy(float dt, bool remote_occupied, GroundQueryFn ground_fn, void* user) {
+        dt = clampf(dt, 0.001f, 0.05f);
+        sim_clock += dt;
+        last_touchdown_speed = 0.0f;
+        last_strike_intensity = 0.0f;
+        trig_sound_start = false;
+        trig_sound_stop = false;
+        trig_sound_strike = false;
+        refueling = false;
+        if (rotor_strike_timer > 0.0f) rotor_strike_timer = maxf(0.0f, rotor_strike_timer - dt);
+        if (strike_cooldown > 0.0f) strike_cooldown = maxf(0.0f, strike_cooldown - dt);
+
+        basis.orthonormalize();
+        extract_angles();
+
+        rotor_rpm = clampf(rotor_rpm, 0.0f, 600.0f);
+        rotor_nr = clampf(rotor_rpm / 390.0f, 0.0f, 1.15f);
+        tail_rpm = rotor_rpm * 5.38f;
+        main_rotor_phase = fposmod(main_rotor_phase + rotor_rpm * (kTau / 60.0f) * dt, kTau);
+        tail_rotor_phase = fposmod(tail_rotor_phase + tail_rpm * (kTau / 60.0f) * dt, kTau);
+
+        turbine_running = (rotor_nr > 0.04f || collective > 0.05f);
+        if (turbine_running && !prev_turbine_running && rotor_nr < 0.55f) trig_sound_start = true;
+        if (!turbine_running && prev_turbine_running) trig_sound_stop = true;
+        prev_turbine_running = turbine_running;
+
+        float n2_target = turbine_running ? clampf(0.66f + 0.38f * rotor_nr, 0.0f, 1.04f) : 0.0f;
+        if (turbine_running && rotor_nr >= 0.55f && turbine_n2 < 0.05f) {
+            turbine_n2 = n2_target; // Mid-flight join / sync: turbine is already spooled up!
+        } else {
+            const float n2_rate = (turbine_running && rotor_nr > 0.25f) ? 2.4f : 0.55f;
+            turbine_n2 = move_toward(turbine_n2, n2_target, dt * n2_rate);
+        }
+
+        airspeed = length(vel);
+        horizontal_speed = sqrtf_fast(vel.x * vel.x + vel.z * vel.z);
+        climb_rate = vel.y;
+
+        GroundSample cg = ground_fn ? ground_fn(pos.x, pos.z, static_cast<float>(pos.y) + 3.0f, user)
+                                    : GroundSample{0.0f, -1e30f};
+        float surf_y = cg.ground_y;
+        if (cg.water_y > surf_y && cg.water_y > -1e20f) surf_y = cg.water_y;
+        altitude_agl = maxf(0.0f, static_cast<float>(pos.y) - surf_y);
+        bool now_grounded = (altitude_agl < 0.25f && absf(vel.y) < 0.8f);
+        if (now_grounded && !was_grounded && -vel.y > 0.5f) {
+            last_touchdown_speed = -vel.y;
+        }
+        grounded = now_grounded;
+        was_grounded = now_grounded;
+
+        float raw_trq = turbine_running
+            ? clampf((14.0f + 94.0f * (collective * sqrtf_fast(maxf(collective, 0.0f)))) * clampf(rotor_nr, 0.0f, 1.08f), 0.0f, 118.0f)
+            : 0.0f;
+        torque_pct = exp_smooth(torque_pct, raw_trq, 6.5f, dt);
+        float itt_target = 210.0f + (turbine_running ? (390.0f * turbine_n2 + 2.4f * torque_pct) : 120.0f * turbine_n2);
+        itt_c = exp_smooth(itt_c, itt_target, 1.8f, dt);
+
+        float speed_slap = smoothstep(6.0f, 24.0f, horizontal_speed) * 0.38f;
+        float coll_slap = maxf(0.0f, collective - 0.50f) * 1.15f;
+        float desc_slap = (!grounded && vel.y < -3.5f && horizontal_speed < 6.0f)
+            ? smoothstep(3.5f, 8.5f, -vel.y) * 0.65f
+            : 0.0f;
+        blade_slap = clampf((speed_slap + coll_slap + desc_slap) * smoothstep(0.28f, 0.72f, rotor_nr), 0.0f, 1.0f);
+        low_rpm_warning = (!grounded && rotor_nr < 0.88f);
+
+        disc_pitch = exp_smooth(disc_pitch, clampf(pitch_rad * 0.40f, -0.18f, 0.18f), 8.0f, dt);
+        disc_roll = exp_smooth(disc_roll, clampf(bank_rad * 0.35f, -0.18f, 0.18f), 8.0f, dt);
+
+        door_frac = move_toward(door_frac, doors_open ? 1.0f : 0.0f, dt * 1.15f);
+        door_handle_frac = move_toward(door_handle_frac, 0.0f, dt * 3.8f);
+        if (wipers_on) {
+            wiper_phase = fposmod(wiper_phase + dt * 0.78f, 1.0f);
+            wiper_sweep = 0.5f * (1.0f - cosf_fast(wiper_phase * kTau));
+        } else if (wiper_sweep > 0.002f) {
+            wiper_sweep = move_toward(wiper_sweep, 0.0f, dt * 1.4f);
+            wiper_phase = 0.0f;
+        }
+        float dome_target = doors_open ? 1.0f : ((remote_occupied && grounded && !turbine_running) ? 0.55f : 0.14f);
+        dome_level = move_toward(dome_level, dome_target, dt * 2.2f);
+    }
+
     // Compute smooth Chase or Pilot Cab camera pose matching Dirt Town's Camera struct!
     void compute_camera(float dt, GroundQueryFn ground_fn, void* user,
                         double out_pos[3], float& out_yaw, float& out_pitch, float& out_roll, float& out_fov) {
         if (cab_camera) {
-            // Pilot eye cleanly seated inside the CRS Quartz QH-400 cockpit (-0.44, 1.84, -0.64),
+            // Pilot (-0.44) or Co-Pilot (+0.44) eye seated cleanly inside the CRS Quartz QH-400 cockpit,
             // looking at the 6-pack & center stack cleanly clear of seat backrest (-0.29) and top visor!
-            Vec3d eye = local_to_world({-0.44f, 1.84f, -0.64f});
+            Vec3d eye = local_to_world(cab_eye_local_pos(local_seat));
             Mat3 look_local = Mat3::rot_y(cab_look_yaw).mul(Mat3::rot_x(cab_look_pitch));
             Mat3 look_world = basis.mul(look_local);
             Vec3 fwd = -look_world.c2;
@@ -621,15 +864,25 @@ struct HeliState {
         out_fov = 60.0f;
     }
 
-    // Local-space pilot hand/foot grip targets matching the articulated cockpit controls.
+    // Local-space pilot (seat=0) or co-pilot (seat=1) hand/foot grip targets matching articulated controls.
     void compute_control_grips(Vec3& out_left_hand, Vec3& out_right_hand,
-                               Vec3& out_left_foot, Vec3& out_right_foot) const {
+                               Vec3& out_left_foot, Vec3& out_right_foot, int32_t seat = 0) const {
         Mat3 cyc_r = Mat3::rot_x(cyclic_pitch * 0.24f).mul(Mat3::rot_z(-cyclic_roll * 0.24f));
         Mat3 col_r = Mat3::rot_x(clampf(collective, 0.0f, 1.0f) * 0.50f);
-        out_left_hand  = Vec3{-0.75f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
-        out_right_hand = Vec3{-0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
-        out_left_foot  = Vec3{-0.56f, 0.98f, -1.56f + pedal_cmd * 0.045f};
-        out_right_foot = Vec3{-0.30f, 0.98f, -1.56f - pedal_cmd * 0.045f};
+        if (seat == 1) {
+            // Co-pilot (+X seat): right hand on PART_COPILOT_CYCLIC (+0.44, 0.87, -1.16),
+            // left hand on center-console collective grip (+0.13, 0.94, -0.44),
+            // feet on PART_COPEDAL_LEFT (+0.30) & PART_COPEDAL_RIGHT (+0.56).
+            out_left_hand  = Vec3{0.13f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
+            out_right_hand = Vec3{0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
+            out_left_foot  = Vec3{0.30f, 0.98f, -1.56f + pedal_cmd * 0.045f};
+            out_right_foot = Vec3{0.56f, 0.98f, -1.56f - pedal_cmd * 0.045f};
+        } else {
+            out_left_hand  = Vec3{-0.75f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
+            out_right_hand = Vec3{-0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
+            out_left_foot  = Vec3{-0.56f, 0.98f, -1.56f + pedal_cmd * 0.045f};
+            out_right_foot = Vec3{-0.30f, 0.98f, -1.56f - pedal_cmd * 0.045f};
+        }
     }
 
     // Build all articulated part local-to-helicopter transforms (including live 3D cockpit gauges!)
@@ -766,12 +1019,241 @@ private:
         torque_pct = exp_smooth(torque_pct, raw_trq, 6.5f, dt);
         float itt_target = 210.0f + (turbine_running ? (390.0f * turbine_n2 + 2.4f * torque_pct) : 120.0f * turbine_n2);
         itt_c = exp_smooth(itt_c, itt_target, 1.8f, dt);
-        if (turbine_running && !crashed)
-            fuel_pct = maxf(2.0f, fuel_pct - dt * (0.004f + 0.011f * (torque_pct / 100.0f)));
+        if (turbine_running && !crashed) {
+            fuel_pct = maxf(0.0f, fuel_pct - dt * (0.004f + 0.011f * (torque_pct / 100.0f)));
+            if (fuel_pct <= 0.0001f) {
+                fuel_pct = 0.0f;
+                turbine_running = false;
+                prev_turbine_running = false;
+                fuel_exhausted = true;
+                trig_sound_stop = true;
+            }
+        }
         low_rpm_warning = (!grounded && rotor_nr < 0.88f) || (turbine_running && collective > 0.45f && rotor_nr < 0.85f);
     }
 
-    void step_physics(float dt, GroundQueryFn ground_fn, void* user) {
+    // Terrain-cliff & Jolt world-obstacle collision probes for main rotor perimeter, tail rotor, nose & cabin.
+    void step_obstacle_and_rotor_probes(float dt, GroundQueryFn ground_fn, void* user,
+                                        ObstacleRayFn obstacle_fn, void* obstacle_user,
+                                        Vec3& io_force, Vec3& io_local_torque) {
+        const Vec3 cg_world = basis.mul(Vec3{0.0f, 1.45f, 0.0f});
+        const Vec3 hub_local{0.0f, 3.44f, 0.0f};
+        const Vec3d hub_world = local_to_world(hub_local);
+        constexpr float kMainRotorR = 4.65f;
+        static constexpr float kSin8[8] = {0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
+        static constexpr float kCos8[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
+
+        auto apply_rotor_strike = [&](const Vec3& arm_world, const Vec3& push_n_in, float pen_m, bool is_tail, bool inner_disc) {
+            Vec3 push_n = normalize(push_n_in);
+            float closing = maxf(0.0f, -dot(vel, push_n));
+            float tip_factor = clampf(rotor_nr, 0.10f, 1.15f);
+            float intensity = clampf(0.28f + pen_m * 0.85f + closing * 0.08f, 0.20f, 1.0f) * tip_factor;
+
+            // Realistic deflection bounce + positional pushback + angular kick around CG
+            float bounce_dv = clampf(1.8f + closing * 0.55f + pen_m * 3.8f, 1.2f, 9.0f);
+            vel += push_n * bounce_dv;
+            if (pen_m > 0.02f) {
+                float push_dist = minf(pen_m + 0.06f, 0.75f);
+                pos.x += static_cast<double>(push_n.x * push_dist);
+                pos.y += static_cast<double>(push_n.y * push_dist);
+                pos.z += static_cast<double>(push_n.z * push_dist);
+            }
+            Vec3 kick_t = cross(arm_world - cg_world, push_n * (4200.0f * intensity));
+            if (is_tail) {
+                // Tail strike kicks nose aggressively in yaw
+                io_local_torque.y += (arm_world.x >= 0.0f ? -1.0f : 1.0f) * 6500.0f * intensity;
+            }
+            io_local_torque += basis.mul_transpose(kick_t);
+
+            if (rotor_nr > 0.10f) {
+                float nr_droop = is_tail ? (0.08f * intensity) : ((inner_disc ? 0.24f : 0.14f) * intensity);
+                rotor_nr = maxf(0.0f, rotor_nr - nr_droop);
+                torque_pct = minf(120.0f, torque_pct + (is_tail ? 24.0f : 38.0f) * intensity);
+                blade_slap = 1.0f;
+                rotor_strike_timer = 1.8f;
+
+                if (strike_cooldown <= 0.0f) {
+                    trig_sound_strike = true;
+                    last_strike_intensity = maxf(last_strike_intensity, intensity);
+                    strike_cooldown = 0.25f;
+                    rotor_damage += is_tail ? (0.35f * intensity) : ((inner_disc ? 0.85f : 0.45f) * intensity);
+
+                    // Severe main rotor strike cuts turbine -> emergency autorotation!
+                    bool severe = !is_tail && rotor_nr >= 0.35f
+                        && (pen_m > 0.45f || inner_disc || rotor_damage >= 0.90f);
+                    if (severe && turbine_running) {
+                        turbine_running = false;
+                        prev_turbine_running = false;
+                        rotor_nr = maxf(0.0f, rotor_nr * 0.72f);
+                        trig_sound_stop = true;
+                    }
+                    if (!crashed && (rotor_damage >= 2.2f || (pen_m > 1.8f && closing > 8.5f))) {
+                        crashed = true;
+                        crash_reason = is_tail
+                            ? "Tail rotor strike (Backspace to recover)"
+                            : "Main rotor strike (Backspace to recover)";
+                        turbine_running = false;
+                        collective = 0.0f;
+                    }
+                }
+            }
+        };
+
+        // 1) Main rotor disc perimeter probes (terrain slopes/cliffs + staggered Jolt world rays)
+        const uint32_t ray_parity = (obstacle_probe_phase++) & 1u;
+        for (int k = 0; k < 8; ++k) {
+            Vec3 radial_local{kCos8[k] * kMainRotorR, 0.0f, kSin8[k] * kMainRotorR};
+            Vec3 rim_local = hub_local + radial_local;
+            Vec3 arm_w = basis.mul(rim_local);
+            Vec3d rim_w{pos.x + arm_w.x, pos.y + arm_w.y, pos.z + arm_w.z};
+
+            if (ground_fn) {
+                GroundSample gs = ground_fn(rim_w.x, rim_w.z, static_cast<float>(rim_w.y) + 3.0f, user);
+                float pen = gs.ground_y - static_cast<float>(rim_w.y);
+                if (pen > 0.0f) {
+                    Vec3 radial_w = basis.mul(radial_local);
+                    Vec3 push_n = normalize(Vec3{-radial_w.x * 0.55f, 1.0f, -radial_w.z * 0.55f});
+                    apply_rotor_strike(arm_w, push_n, pen, false, pen > 0.55f);
+                }
+            }
+            if (obstacle_fn && ((static_cast<uint32_t>(k) & 1u) == ray_parity) && (rotor_nr > 0.08f || !grounded)) {
+                Vec3 dir_w = normalize(basis.mul(radial_local));
+                ObstacleHit hit = obstacle_fn(hub_world, dir_w, kMainRotorR, obstacle_user);
+                if (hit.hit) {
+                    float pen = (1.0f - clampf(hit.fraction, 0.0f, 1.0f)) * kMainRotorR;
+                    Vec3 nrm = (length(hit.normal) > 0.1f) ? hit.normal : (-dir_w);
+                    apply_rotor_strike(arm_w, nrm, maxf(pen, 0.18f), false, hit.fraction < 0.78f);
+                }
+            }
+        }
+
+        // 2) Tail rotor probes (CAD center {0.26, 2.86, 5.42}, disc radius 0.88m)
+        static constexpr Vec3 kTailProbes[2] = {
+            {0.26f, 1.98f, 5.42f}, // Bottom blade tip
+            {0.26f, 2.86f, 6.28f}, // Aft blade tip
+        };
+        for (int ti = 0; ti < 2; ++ti) {
+            Vec3 arm_w = basis.mul(kTailProbes[ti]);
+            Vec3d pw{pos.x + arm_w.x, pos.y + arm_w.y, pos.z + arm_w.z};
+            if (ground_fn) {
+                GroundSample gs = ground_fn(pw.x, pw.z, static_cast<float>(pw.y) + 3.0f, user);
+                float pen = gs.ground_y - static_cast<float>(pw.y);
+                if (pen > 0.0f) {
+                    apply_rotor_strike(arm_w, Vec3{0.0f, 1.0f, 0.0f} - basis.c2 * 0.45f, pen, true, false);
+                }
+            }
+        }
+        if (obstacle_fn && (rotor_nr > 0.08f || !grounded)) {
+            Vec3d tail_root = local_to_world({0.0f, 1.85f, 1.95f});
+            Vec3 tail_span = basis.mul(Vec3{0.26f, 1.01f, 4.30f});
+            float tail_len = length(tail_span);
+            if (tail_len > 0.1f) {
+                Vec3 tail_dir = tail_span * (1.0f / tail_len);
+                ObstacleHit th = obstacle_fn(tail_root, tail_dir, tail_len, obstacle_user);
+                if (th.hit) {
+                    float pen = (1.0f - clampf(th.fraction, 0.0f, 1.0f)) * tail_len;
+                    Vec3 nrm = (length(th.normal) > 0.1f) ? th.normal : (-tail_dir);
+                    apply_rotor_strike(basis.mul(Vec3{0.26f, 2.86f, 5.42f}), nrm, maxf(pen, 0.15f), true, false);
+                }
+            }
+        }
+
+        // 3) Nose & cabin hull probes against steep cliffs/hillsides and solid Jolt world obstacles
+        static constexpr Vec3 kHullProbes[4] = {
+            { 0.00f, 1.15f, -2.15f}, // Nose
+            {-0.95f, 1.35f, -0.35f}, // Port cabin shoulder
+            { 0.95f, 1.35f, -0.35f}, // Starboard cabin shoulder
+            { 0.00f, 2.35f, -0.15f}, // Upper cabin roof
+        };
+        for (int hi = 0; hi < 4; ++hi) {
+            Vec3 arm_w = basis.mul(kHullProbes[hi]);
+            Vec3d pw{pos.x + arm_w.x, pos.y + arm_w.y, pos.z + arm_w.z};
+            if (ground_fn) {
+                GroundSample gs = ground_fn(pw.x, pw.z, static_cast<float>(pw.y) + 3.0f, user);
+                float pen = gs.ground_y - static_cast<float>(pw.y);
+                if (pen > 0.0f) {
+                    // Derive cliff/slope normal from local finite differences so steep hills deflect laterally!
+                    float hx_p = ground_fn(pw.x + 0.5, pw.z, static_cast<float>(pw.y) + 4.0f, user).ground_y;
+                    float hx_m = ground_fn(pw.x - 0.5, pw.z, static_cast<float>(pw.y) + 4.0f, user).ground_y;
+                    float hz_p = ground_fn(pw.x, pw.z + 0.5, static_cast<float>(pw.y) + 4.0f, user).ground_y;
+                    float hz_m = ground_fn(pw.x, pw.z - 0.5, static_cast<float>(pw.y) + 4.0f, user).ground_y;
+                    Vec3 slope_n = normalize({-(hx_p - hx_m), 1.0f, -(hz_p - hz_m)});
+
+                    Vec3 pt_vel = vel + cross(ang_vel, arm_w);
+                    float closing = maxf(0.0f, -dot(pt_vel, slope_n));
+                    float fn = pen * 28000.0f + closing * 5200.0f;
+                    Vec3 f_imp = slope_n * fn;
+                    io_force += f_imp;
+                    io_local_torque += basis.mul_transpose(cross(arm_w - cg_world, f_imp));
+                    if (pen > 0.08f) {
+                        float push = minf(pen, 0.65f);
+                        pos.x += static_cast<double>(slope_n.x * push);
+                        pos.y += static_cast<double>(slope_n.y * push);
+                        pos.z += static_cast<double>(slope_n.z * push);
+                        if (closing > 0.5f) {
+                            vel += slope_n * (closing * 1.28f);
+                        }
+                    }
+                    if (closing > 1.2f && strike_cooldown <= 0.0f) {
+                        trig_sound_strike = true;
+                        last_strike_intensity = clampf(closing * 0.12f, 0.20f, 1.0f);
+                        strike_cooldown = 0.25f;
+                        rotor_strike_timer = maxf(rotor_strike_timer, 1.0f);
+                    }
+                    if (!crashed && closing > 10.5f) {
+                        crashed = true;
+                        crash_reason = "Terrain collision impact (Backspace to recover)";
+                        turbine_running = false;
+                        collective = 0.0f;
+                    }
+                }
+            }
+        }
+
+        if (obstacle_fn && (!grounded || length(vel) > 0.8f)) {
+            Vec3d cab_c = local_to_world({0.0f, 1.25f, -0.10f});
+            struct CabinRay { Vec3 local_dir; float dist; };
+            static constexpr CabinRay kCabRays[4] = {
+                {{ 0.0f,  0.0f, -1.0f}, 2.20f}, // Nose forward
+                {{-1.0f,  0.0f,  0.0f}, 1.20f}, // Port side
+                {{ 1.0f,  0.0f,  0.0f}, 1.20f}, // Starboard side
+                {{ 0.0f,  1.0f,  0.0f}, 1.65f}, // Roof upward
+            };
+            for (int ri = 0; ri < 4; ++ri) {
+                Vec3 dir_w = normalize(basis.mul(kCabRays[ri].local_dir));
+                ObstacleHit oh = obstacle_fn(cab_c, dir_w, kCabRays[ri].dist, obstacle_user);
+                if (oh.hit) {
+                    Vec3 nrm = (length(oh.normal) > 0.1f) ? normalize(oh.normal) : (-dir_w);
+                    float pen = (1.0f - clampf(oh.fraction, 0.0f, 1.0f)) * kCabRays[ri].dist;
+                    float closing = maxf(0.0f, -dot(vel, nrm));
+                    float bounce = maxf(closing * 1.35f, 1.2f + pen * 3.0f);
+                    vel += nrm * bounce;
+                    float push = minf(pen + 0.08f, 0.70f);
+                    pos.x += static_cast<double>(nrm.x * push);
+                    pos.y += static_cast<double>(nrm.y * push);
+                    pos.z += static_cast<double>(nrm.z * push);
+                    Vec3 arm_w = dir_w * (kCabRays[ri].dist * clampf(oh.fraction, 0.2f, 1.0f));
+                    io_local_torque += basis.mul_transpose(cross(arm_w, nrm * (2600.0f + closing * 420.0f)));
+                    if (strike_cooldown <= 0.0f) {
+                        trig_sound_strike = true;
+                        last_strike_intensity = clampf(0.25f + closing * 0.10f, 0.25f, 1.0f);
+                        strike_cooldown = 0.25f;
+                        rotor_strike_timer = maxf(rotor_strike_timer, 1.1f);
+                    }
+                    if (!crashed && closing > 11.0f) {
+                        crashed = true;
+                        crash_reason = "Obstacle impact (Backspace to recover)";
+                        turbine_running = false;
+                        collective = 0.0f;
+                    }
+                }
+            }
+        }
+        (void)dt;
+    }
+
+    void step_physics(float dt, GroundQueryFn ground_fn, void* user,
+                      ObstacleRayFn obstacle_fn = nullptr, void* obstacle_user = nullptr) {
         constexpr float kMass = 1350.0f;
         constexpr float kG = 9.81f;
         constexpr float kWeight = kMass * kG;
@@ -948,6 +1430,9 @@ private:
             force.x -= vel.x * 2600.0f;
             force.z -= vel.z * 2600.0f;
         }
+
+        // World obstacle & rotor-strike probes (main rotor rim, tail rotor, nose & cabin)
+        step_obstacle_and_rotor_probes(dt, ground_fn, user, obstacle_fn, obstacle_user, force, local_torque);
 
         // Semi-implicit Euler integration
         vel += force * (dt / kMass);

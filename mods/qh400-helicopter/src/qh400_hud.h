@@ -125,7 +125,8 @@ inline void draw_paper_card(const ImGuiApi& ui, void* dl, float x, float y, floa
     ui.add_rect(dl, {x, y}, {x + w, y + h}, border_col, 2.0f, 1.5f, 0);
 }
 
-inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::HeliBindings& bindings, float dist_to_player) {
+inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::HeliBindings& bindings,
+                     float dist_to_player, int32_t board_seat_hint = 0) {
     if (!ui.get_io || !ui.get_main_viewport || !ui.get_fg_drawlist || !ui.add_rect_filled || !ui.add_text) return;
     if (!heli.spawned) return;
 
@@ -160,8 +161,27 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
             char keycap[24]{};
             bindings.format_primary_kb(qh::ActBoardExit, keycap, sizeof(keycap));
             const Vec2 key_sz = measure_text(ui, keycap, fs);
-            const char* verb = "Enter Helicopter";
-            const Vec2 verb_sz = measure_text(ui, verb, fs);
+            StrBuf verb_sb{};
+            verb_sb.clear();
+            float fuel_bar = -1.0f;
+            if (heli.refueling) {
+                verb_sb.puts("Refueling ");
+                verb_sb.put_int(static_cast<int32_t>(heli.fuel_pct + 0.5f));
+                verb_sb.puts("%");
+                fuel_bar = qh::clampf(heli.fuel_pct * 0.01f, 0.0f, 1.0f);
+            } else {
+                verb_sb.puts((board_seat_hint == 1) ? "Enter Co-Pilot" : "Enter Helicopter");
+                if (heli.can_refuel_now() && heli.fuel_pct < 98.0f) {
+                    char k_ref[16]{};
+                    bindings.format_primary_kb(qh::ActRefuel, k_ref, sizeof(k_ref));
+                    verb_sb.puts("  |  [");
+                    verb_sb.puts(k_ref);
+                    verb_sb.puts("] Refuel ");
+                    verb_sb.put_int(static_cast<int32_t>(heli.fuel_pct + 0.5f));
+                    verb_sb.puts("%");
+                }
+            }
+            const Vec2 verb_sz = measure_text(ui, verb_sb.data, fs);
             const float kw = qh::maxf(line_h * 1.30f, key_sz.x + 12.0f * ui_s);
             const float bw = qh::minf(sw - margin * 2.0f, pad_x + kw + 10.0f * ui_s + verb_sz.x + pad_x);
             const float bh = card_h;
@@ -171,10 +191,17 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
             const float by = qh::maxf(margin, sh - hotbar_clear);
             const float kx0 = bx + pad_x * 0.8f;
             const float kbox_pad = qh::maxf(4.0f, pad_y * 0.55f);
-            draw_paper_card(ui, dl, bx, by, bw, bh, kBorder);
+            draw_paper_card(ui, dl, bx, by, bw, bh, fuel_bar >= 0.0f ? kRedPen : kBorder);
             ui.add_rect(dl, {kx0, by + kbox_pad}, {kx0 + kw, by + bh - kbox_pad}, kBorder, 2.0f, 1.3f, 0);
             ui.add_text(dl, {kx0 + (kw - key_sz.x) * 0.5f, by + (bh - key_sz.y) * 0.5f}, kInk, keycap, nullptr);
-            ui.add_text(dl, {kx0 + kw + 10.0f * ui_s, by + (bh - verb_sz.y) * 0.5f}, kInk, verb, nullptr);
+            ui.add_text(dl, {kx0 + kw + 10.0f * ui_s, by + (bh - verb_sz.y) * 0.5f}, kInk, verb_sb.data, nullptr);
+            if (fuel_bar >= 0.0f) {
+                float bar_x0 = bx + pad_x * 0.85f;
+                float bar_x1 = bx + bw - pad_x * 0.85f;
+                float bar_y = by + bh - qh::maxf(4.0f, 4.5f * ui_s);
+                ui.add_line(dl, {bar_x0, bar_y}, {bar_x1, bar_y}, abgr(188, 178, 152, 220), 2.2f);
+                ui.add_line(dl, {bar_x0, bar_y}, {bar_x0 + (bar_x1 - bar_x0) * fuel_bar, bar_y}, kRedPen, 2.4f);
+            }
         }
         return;
     }
@@ -197,26 +224,64 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         sb.puts(k_rec);
         sb.puts(" to recover");
         show_red_accent = true;
+    } else if (heli.refueling) {
+        sb.puts("Refueling ");
+        sb.put_int(static_cast<int32_t>(heli.fuel_pct + 0.5f));
+        sb.puts("%   |   Jet-A");
+        spool_frac = qh::clampf(heli.fuel_pct * 0.01f, 0.0f, 1.0f);
+    } else if (heli.rotor_strike_timer > 0.01f) {
+        sb.puts(heli.turbine_running ? "ROTOR STRIKE" : "ROTOR STRIKE  -  AUTOROTATE");
+        sb.puts("   |   NR ");
+        sb.put_int(static_cast<int32_t>(heli.rotor_nr * 100.0f + 0.5f));
+        sb.puts("%");
+        show_red_accent = true;
+    } else if (heli.fuel_pct <= 0.05f) {
+        if (!heli.grounded) {
+            sb.puts("FUEL EMPTY  -  AUTOROTATE   |   ");
+            sb.put_int(static_cast<int32_t>(qh::maxf(0.0f, heli.altitude_agl) + 0.5f));
+            sb.puts(" m");
+        } else {
+            char k_ref[20]{};
+            bindings.format_primary_kb(qh::ActRefuel, k_ref, sizeof(k_ref));
+            sb.puts("FUEL EMPTY  -  Hold ");
+            sb.puts(k_ref);
+            sb.puts(" to refuel");
+        }
+        show_red_accent = true;
     } else if (!heli.turbine_running && heli.rotor_nr < 0.08f) {
-        char k_up[20]{};
-        bindings.format_primary_kb(qh::ActCollectiveUp, k_up, sizeof(k_up));
-        sb.puts("Hold ");
-        sb.puts(k_up);
-        sb.puts(" to start   |   ");
-        sb.puts(k_hlp);
-        sb.puts(" Controls");
+        if (heli.controls_locked_passenger) {
+            sb.puts("Co-Pilot   |   ");
+            sb.puts(k_hlp);
+            sb.puts(" Controls");
+        } else {
+            char k_up[20]{};
+            bindings.format_primary_kb(qh::ActCollectiveUp, k_up, sizeof(k_up));
+            sb.puts("Hold ");
+            sb.puts(k_up);
+            sb.puts(" to start   |   ");
+            sb.puts(k_hlp);
+            sb.puts(" Controls");
+        }
     } else if (heli.rotor_nr < 0.86f) {
         sb.puts("Rotor ");
         sb.put_int(static_cast<int32_t>(heli.rotor_nr * 100.0f + 0.5f));
         sb.puts("%   |   Spooling");
         spool_frac = qh::clampf(heli.rotor_nr / 0.88f, 0.0f, 1.0f);
     } else {
+        if (heli.local_seat == 1 && heli.controls_locked_passenger) {
+            sb.puts("Co-Pilot   |   ");
+        }
         sb.put_int(static_cast<int32_t>(heli.airspeed * 3.6f + 0.5f));
         sb.puts(" km/h   |   ");
         sb.put_int(static_cast<int32_t>(qh::maxf(0.0f, heli.altitude_agl) + 0.5f));
         sb.puts(" m");
         if (heli.low_rpm_warning) {
             sb.puts("   |   LOW RPM");
+            show_red_accent = true;
+        } else if (heli.fuel_pct < 12.0f) {
+            sb.puts("   |   LOW FUEL ");
+            sb.put_int(static_cast<int32_t>(heli.fuel_pct + 0.5f));
+            sb.puts("%");
             show_red_accent = true;
         } else if (heli.hover_trim_active) {
             sb.puts("   |   HOVER");

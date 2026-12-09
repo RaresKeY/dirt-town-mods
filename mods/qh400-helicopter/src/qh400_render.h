@@ -6,6 +6,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if __has_include("dt_temporal_mv_api.h")
+#include "dt_temporal_mv_api.h"
+#else
+#include "../../../sdk/dt_temporal_mv_api.h"
+#endif
 #include "qh400_math.h"
 #include "qh400_mesh_format.h"
 #ifndef QH400_NO_EMBEDDED_SHADERS
@@ -384,7 +389,7 @@ struct HeliRenderer {
 
     void* device = nullptr;
     uint32_t depth_format = 0;
-    uint32_t renderer_tail_delta = 0x48u; // 0x48 on build 27184849, 0x0 on build 27140130
+    uint32_t renderer_tail_delta = 0u; // Initialized from build table in dt_mod_init (0x48 on 27184849, 0x0 on 27140130)
     void* vb = nullptr;
     void* ib = nullptr;
     void* pipe_opaque = nullptr;
@@ -397,6 +402,32 @@ struct HeliRenderer {
     qh::Mat3 scratch_part_rot[qh_mesh::kMaxParts]{};
     qh::Vec3 scratch_part_pos[qh_mesh::kMaxParts]{};
     PartVS scratch_part_vs[qh_mesh::kMaxParts]{};
+    double scratch_part_anchor[qh_mesh::kMaxParts][3]{};
+
+    static DtTemporalRigidDraw build_temporal_rigid_draw(
+        void* vb_ptr, void* ib_ptr, const qh_mesh::ChunkDesc& ch, uint32_t chunk_idx,
+        uint32_t owner_id, const PartVS& vs_data, const double anchor[3])
+    {
+        DtTemporalRigidDraw td{};
+        td.vertex_buffer = vb_ptr;
+        td.index_buffer = ib_ptr;
+        td.vertex_offset = 0u;
+        td.index_offset = 0u;
+        td.vertex_stride = static_cast<uint32_t>(sizeof(qh_mesh::Vertex32));
+        td.index_size = kIndex32Bit;
+        td.index_count = ch.index_count;
+        td.first_index = ch.first_index;
+        td.base_vertex = 0;
+        td.owner_id = owner_id;
+        td.part_id = (ch.part_id << 8) | (chunk_idx & 0xFFu);
+        td.flags = 0u;
+        for (int k = 0; k < 16; ++k) td.mvp[k] = vs_data.mvp[k];
+        for (int k = 0; k < 12; ++k) td.model_basis[k] = vs_data.model[k];
+        td.anchor[0] = anchor[0];
+        td.anchor[1] = anchor[1];
+        td.anchor[2] = anchor[2];
+        return td;
+    }
 
     void release_gpu_resources(void* dev) {
         if (!dev || dev != device) return;
@@ -442,7 +473,8 @@ struct HeliRenderer {
     }
 
     void draw_frame(void* renderer, void* cmd, const void* view_ptr, const qh::HeliState& heli,
-                    bool hover_highlight = false, const PaintSlot* paint_slots = nullptr) {
+                    bool hover_highlight = false, const PaintSlot* paint_slots = nullptr,
+                    const DtTemporalMvApi* temporal_mv = nullptr, uint32_t owner_id = 0x51480001u) {
         if (!heli.spawned || !mesh.loaded || !renderer || !cmd || !view_ptr) return;
 
         const auto* r = static_cast<const uint8_t*>(renderer);
@@ -538,9 +570,16 @@ struct HeliRenderer {
                     static_cast<float>(ground_y + 0.048 - static_cast<double>(cam_world[1])),
                     static_cast<float>(heli.pos.z - static_cast<double>(cam_world[2])),
                 };
+                scratch_part_anchor[i][0] = heli.pos.x;
+                scratch_part_anchor[i][1] = ground_y + 0.048;
+                scratch_part_anchor[i][2] = heli.pos.z;
             } else {
                 wr = heli.basis.mul(scratch_part_rot[i]);
-                wp = heli_rel + heli.basis.mul(scratch_part_pos[i]);
+                const qh::Vec3 part_world_off = heli.basis.mul(scratch_part_pos[i]);
+                wp = heli_rel + part_world_off;
+                scratch_part_anchor[i][0] = heli.pos.x + static_cast<double>(part_world_off.x);
+                scratch_part_anchor[i][1] = heli.pos.y + static_cast<double>(part_world_off.y);
+                scratch_part_anchor[i][2] = heli.pos.z + static_cast<double>(part_world_off.z);
             }
             qh::Mat4 model = qh::Mat4::from_rt(wr, wp);
             qh::Mat4 mvp = qh::Mat4::mul(view_proj.m, model.m);
@@ -647,6 +686,12 @@ struct HeliRenderer {
                 gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
                 gpu.bind_index(pass, &ib_bind, kIndex32Bit);
 
+                const bool submit_mv = (temporal_mv != nullptr)
+                    && DT_TEMPORAL_MV_HAS_FIELD(temporal_mv, submit_rigid_draw)
+                    && temporal_mv->is_active != nullptr
+                    && temporal_mv->submit_rigid_draw != nullptr
+                    && temporal_mv->is_active() != 0u;
+
                 for (uint32_t ci = 0; ci < mesh.chunk_count; ++ci) {
                     const auto& ch = mesh.chunks[ci];
                     if (ch.bucket != qh_mesh::BUCKET_OPAQUE && ch.bucket != qh_mesh::BUCKET_LAMP) continue;
@@ -671,6 +716,11 @@ struct HeliRenderer {
                     gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
                     gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
                     gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+                    if (submit_mv) {
+                        const DtTemporalRigidDraw td = build_temporal_rigid_draw(
+                            vb, ib, ch, ci, owner_id, scratch_part_vs[ch.part_id], scratch_part_anchor[ch.part_id]);
+                        temporal_mv->submit_rigid_draw(&td);
+                    }
                 }
                 gpu.end_render(pass);
             }
@@ -776,7 +826,10 @@ private:
             case qh_mesh::PART_DASH_LAMP_ENG:
                 return heli.turbine_running ? (heli.rotor_nr >= 0.88f ? 1.4f : 0.65f) : 0.0f;
             case qh_mesh::PART_DASH_LAMP_WARN:
-                return (heli.low_rpm_warning || heli.crashed) ? (0.4f + 1.4f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 12.0f))) : 0.0f;
+                return (heli.low_rpm_warning || heli.crashed || heli.rotor_strike_timer > 0.01f
+                        || heli.fuel_exhausted || heli.fuel_pct < 12.0f)
+                    ? (0.4f + 1.4f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 12.0f)))
+                    : 0.0f;
             case qh_mesh::PART_DASH_LAMP_HOVER:
                 return heli.hover_trim_active ? 1.35f : 0.0f;
             case qh_mesh::PART_DASH_LAMP_LIGHTS:
