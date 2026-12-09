@@ -22,6 +22,7 @@
  */
 
 #include "dt_mod_api.h"
+#include "dt_vehicle_opt_api.h"
 #include "geo_bake.h"
 #include "heavy_core.h"
 #include "heavy_embedded_shaders.h"
@@ -77,15 +78,12 @@ void* memmove(void* dst, const void* src, size_t n) {
 }
 
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
-__declspec(dllimport) uint32_t __stdcall GetModuleFileNameA(void*, char*, uint32_t);
+__declspec(dllimport) uint32_t __stdcall GetModuleFileNameW(void*, char16_t*, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
-__declspec(dllimport) void* __stdcall CreateFileA(const char*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+__declspec(dllimport) void* __stdcall CreateFileW(const char16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
 __declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
 __declspec(dllimport) int32_t __stdcall WriteFile(void*, const void*, uint32_t, uint32_t*, void*);
 __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
-__declspec(dllimport) void* __stdcall FindFirstFileExW(const char16_t*, uint32_t, void*, uint32_t, void*, uint32_t);
-__declspec(dllimport) int32_t __stdcall FindNextFileW(void*, void*);
-__declspec(dllimport) int32_t __stdcall FindClose(void*);
 __declspec(dllimport) uint32_t __stdcall GetFileAttributesW(const char16_t*);
 __declspec(dllimport) int32_t __stdcall MoveFileExW(const char16_t*, const char16_t*, uint32_t);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
@@ -395,8 +393,6 @@ struct HeavyBuildTable {
     uint32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t renderer_tail_delta;
-    uint32_t depth_usage_rva;
-    uint32_t depth_store_rva;
     uint32_t upload_mesh_vb_site;
     uint32_t upload_mesh_ib_site;
     uint32_t upload_buffer_target;
@@ -421,7 +417,6 @@ struct HeavyBuildTable {
 
 constexpr HeavyBuildTable kBuild27184849 = {
     0xC19E80u, 0x73200u, 0x780E0u, 0x48u,
-    0xBEB301u, 0xC0B044u,
     0xBF6AEEu, 0xBF6B14u, 0x13563C0u,
     0x1358117u, 0x135824Du, 0x13577C0u,
     0xC2B051u, 0xC11570u,
@@ -432,7 +427,6 @@ constexpr HeavyBuildTable kBuild27184849 = {
 
 constexpr HeavyBuildTable kBuild27140130 = {
     0xBD4040u, 0x0u, 0x0u, 0x0u,
-    0xBA5771u, 0xBC57C4u,
     0xBB0F6Eu, 0xBB0F94u, 0x12E3580u,
     0x12E5137u, 0x12E525Du, 0x12E47E0u,
     0xBE46F7u, 0xBCBC90u,
@@ -520,6 +514,7 @@ struct RuntimeState {
     uint8_t logged_geo_overflow;
     uint8_t logged_gtao_active;
     uint32_t params_seq;
+    ParamsPushCache params_cache;
     uint32_t override_hits;
     uint32_t bake_count;
     HeavyConfig cfg;
@@ -542,6 +537,7 @@ BenchState g_bench{};
 RuntimeState g_rt{};
 SpinLock g_state_lock{0u};
 SpinLock g_init_lock{0u};
+volatile uint8_t g_outline_polish_active = 0u;
 void* g_heavy_renderer = nullptr;
 uint32_t g_renderer_tail_delta = 0x48u;
 
@@ -694,21 +690,29 @@ void win_free(void* ptr) {
         VirtualFree(ptr, 0u, kMemRelease);
 }
 
-void ascii_to_wide(const char* src, char16_t* dst, size_t cap) {
-    if (cap == 0)
-        return;
-    size_t i = 0;
-    while (i + 1 < cap && src[i] != '\0') {
-        dst[i] = static_cast<char16_t>(static_cast<unsigned char>(src[i]));
-        ++i;
-    }
-    dst[i] = 0;
+__attribute__((noinline))
+void* win_open_read_utf8(const char* path) {
+    char16_t wpath[kMaxPathLen];
+    if (!utf8_to_wide(path, wpath, kMaxPathLen))
+        return invalid_handle();
+    return CreateFileW(wpath, kGenericRead, kFileShareRead, nullptr,
+                       kOpenExisting, kFileAttrNormal, nullptr);
+}
+
+__attribute__((noinline))
+void* win_open_write_utf8(const char* path) {
+    char16_t wpath[kMaxPathLen];
+    if (!utf8_to_wide(path, wpath, kMaxPathLen))
+        return invalid_handle();
+    return CreateFileW(wpath, kGenericWrite, 0u, nullptr,
+                       kCreateAlways, kFileAttrNormal, nullptr);
 }
 
 __attribute__((noinline))
 bool win_file_exists(const char* path, void*) {
     char16_t wpath[kMaxPathLen];
-    ascii_to_wide(path, wpath, kMaxPathLen);
+    if (!utf8_to_wide(path, wpath, kMaxPathLen))
+        return false;
     const uint32_t attrs = GetFileAttributesW(wpath);
     return attrs != kInvalidFileAttrs && (attrs & kFileAttrDir) == 0u;
 }
@@ -732,8 +736,7 @@ bool win_read_text_file(const char* path, char* buf, size_t cap, size_t& out_len
     out_len = 0;
     if (cap < 2u)
         return false;
-    void* handle = CreateFileA(path, kGenericRead, kFileShareRead, nullptr,
-                               kOpenExisting, kFileAttrNormal, nullptr);
+    void* handle = win_open_read_utf8(path);
     if (handle == invalid_handle() || !handle)
         return false;
     uint32_t total = 0u;
@@ -751,11 +754,11 @@ bool win_read_text_file(const char* path, char* buf, size_t cap, size_t& out_len
 }
 
 __attribute__((noinline))
-bool win_move_replace_ascii(const char* tmp_path, const char* dst_path) {
+bool win_move_replace_utf8(const char* tmp_path, const char* dst_path) {
     char16_t wtmp[kMaxPathLen];
     char16_t wdst[kMaxPathLen];
-    ascii_to_wide(tmp_path, wtmp, kMaxPathLen);
-    ascii_to_wide(dst_path, wdst, kMaxPathLen);
+    if (!utf8_to_wide(tmp_path, wtmp, kMaxPathLen) || !utf8_to_wide(dst_path, wdst, kMaxPathLen))
+        return false;
     return MoveFileExW(wtmp, wdst, kMoveReplaceExisting) != 0;
 }
 
@@ -765,8 +768,7 @@ bool win_save_file_atomic(const char* path, const char* data, size_t len) {
     str_copy(tmp_path, sizeof(tmp_path), path);
     if (!str_append(tmp_path, sizeof(tmp_path), ".tmp"))
         return false;
-    void* handle = CreateFileA(tmp_path, kGenericWrite, 0u, nullptr,
-                               kCreateAlways, kFileAttrNormal, nullptr);
+    void* handle = win_open_write_utf8(tmp_path);
     if (handle == invalid_handle() || !handle)
         return false;
     uint32_t written = 0u;
@@ -775,20 +777,25 @@ bool win_save_file_atomic(const char* path, const char* data, size_t len) {
     CloseHandle(handle);
     if (!write_ok)
         return false;
-    return win_move_replace_ascii(tmp_path, path);
+    return win_move_replace_utf8(tmp_path, path);
 }
 
+__attribute__((noinline))
 void detect_game_dir(char* out, size_t cap) {
     if (g_host_game_dir[0] != '\0') {
         str_copy(out, cap, g_host_game_dir);
         return;
     }
     out[0] = '\0';
-    char exe_path[kMaxPathLen];
-    const uint32_t len = GetModuleFileNameA(nullptr, exe_path, sizeof(exe_path) - 1u);
-    if (len == 0u || len >= sizeof(exe_path))
+    char16_t wexe[kMaxPathLen];
+    const uint32_t wlen = GetModuleFileNameW(nullptr, wexe, kMaxPathLen - 1u);
+    if (wlen == 0u || wlen >= kMaxPathLen)
         return;
-    exe_path[len] = '\0';
+    wexe[wlen] = 0;
+    char exe_path[kMaxPathLen];
+    if (!wide_to_utf8(wexe, exe_path, sizeof(exe_path)))
+        return;
+    const size_t len = str_len(exe_path);
     size_t last_sep = 0;
     for (size_t i = 0; i < len; ++i) {
         if (exe_path[i] == '\\' || exe_path[i] == '/')
@@ -805,7 +812,7 @@ bool save_heavy_config_now(const HeavyConfig& cfg) {
     str_copy(cfg_path, sizeof(cfg_path), g_rt.game_dir);
     if (!str_append(cfg_path, sizeof(cfg_path), "\\dt_heavy_shaders.toml"))
         return false;
-    char out[512];
+    char out[768];
     const size_t n = serialize_heavy_config(cfg, out, sizeof(out));
     if (n == 0u)
         return false;
@@ -818,7 +825,7 @@ void resolve_vehicle_opt_service() {
     g_vehicle_opt_queried = 1u;
     uint32_t ver = 0u;
     const auto* svc = static_cast<const DtVehicleOptService*>(
-        g_host_query_service(DT_VEHICLE_OPT_SERVICE_NAME, DT_VEHICLE_OPT_ABI_VERSION, &ver));
+        g_host_query_service(DT_VEHICLE_OPT_SERVICE_NAME, 1u, &ver));
     if (svc && ver >= 1u && svc->abi_version >= 1u && svc->get_baked_binding) {
         g_vehicle_opt_svc = svc;
         log_msg(DT_LOG_INFO, "Connected to dt.vehicle_opt v1 service (+3 sampler & companion slot cooperation)");
@@ -828,6 +835,19 @@ void resolve_vehicle_opt_service() {
 void on_post_init(void*) {
     resolve_vehicle_opt_service();
 }
+
+void ensure_initialized();
+
+uint8_t svc_is_outline_polish_active() {
+    ensure_initialized();
+    return __atomic_load_n(&g_outline_polish_active, __ATOMIC_ACQUIRE);
+}
+
+const DtHeavyShadersService g_heavy_shaders_service = {
+    DT_HEAVY_SHADERS_ABI_VERSION,
+    static_cast<uint32_t>(sizeof(DtHeavyShadersService)),
+    &svc_is_outline_polish_active,
+};
 
 void ensure_initialized() {
     if (__atomic_load_n(&g_rt.initialized, __ATOMIC_ACQUIRE) != 0u)
@@ -842,12 +862,13 @@ void ensure_initialized() {
     str_copy(g_rt.mod_dir, sizeof(g_rt.mod_dir), g_host_mod_dir);
     g_rt.env_forced = 0u;
     g_rt.params_seq = 1u;
+    g_rt.params_cache.reset();
 
     if (g_rt.game_dir[0] != '\0') {
         char cfg_path[kMaxPathLen];
         str_copy(cfg_path, sizeof(cfg_path), g_rt.game_dir);
         if (str_append(cfg_path, sizeof(cfg_path), "\\dt_heavy_shaders.toml")) {
-            char cfg_buf[1024];
+            char cfg_buf[1536];
             size_t cfg_len = 0;
             if (win_read_text_file(cfg_path, cfg_buf, sizeof(cfg_buf), cfg_len))
                 parse_heavy_config(cfg_buf, cfg_len, g_rt.cfg);
@@ -861,6 +882,8 @@ void ensure_initialized() {
         if (parse_heavy_env_token(env_val, env_len, g_rt.cfg))
             g_rt.env_forced = 1u;
     }
+
+    __atomic_store_n(&g_outline_polish_active, is_outline_polish_active(g_rt.cfg) ? 1u : 0u, __ATOMIC_RELEASE);
 
     char bench_env[8];
     zero_bytes(bench_env, sizeof(bench_env));
@@ -962,6 +985,7 @@ void release_all_gpu_resources_for_device(void* target_device) {
             gpu.fs_atlas_shaders.clear();
             gpu.pipelines.clear();
             gpu.passes.clear();
+            g_rt.params_cache.reset();
         }
         if (match_atlas) {
             old_atlas = gpu.atlas;
@@ -1333,8 +1357,7 @@ bool upload_fallback_atlas(void* device, GpuAtlasState& atlas) {
 }
 
 bool load_dtmat_file_to_gpu(void* device, const char* path, GpuAtlasState& atlas) {
-    void* handle = CreateFileA(path, kGenericRead, kFileShareRead, nullptr,
-                               kOpenExisting, kFileAttrNormal, nullptr);
+    void* handle = win_open_read_utf8(path);
     if (handle == invalid_handle() || !handle)
         return false;
 
@@ -1600,12 +1623,13 @@ bool ensure_gtao_targets(void* device, uint32_t full_w, uint32_t full_h, uint32_
 }
 
 void push_heavy_params_to_cmd(void* cmd, bool force) {
-    (void)force;
     if (!cmd || !g_sdl_push_fragment_uniform)
         return;
     HeavyConfig cfg{};
     {
         SpinGuard guard(g_state_lock);
+        if (!g_rt.params_cache.should_push(cmd, g_rt.params_seq, force))
+            return;
         cfg = g_rt.cfg;
     }
     const HeavyParams hp = build_heavy_params(cfg);
@@ -1920,7 +1944,8 @@ void WIN_ABI release_pipeline_hook(void* device, void* pipeline) {
 
 void* WIN_ABI begin_render_pass_hook(void* cmd, const void* color_targets, uint32_t num_color,
                                      const void* depth_target) {
-    push_heavy_params_to_cmd(cmd, false);
+    if (is_scene_render_pass(num_color, depth_target))
+        push_heavy_params_to_cmd(cmd, false);
     void* pass = g_orig_begin_render_pass(cmd, color_targets, num_color, depth_target);
     if (pass) {
         SpinGuard guard(g_state_lock);
@@ -2044,7 +2069,11 @@ void WIN_ABI destroy_device_hook(void* device) {
     g_orig_destroy_device(device);
 }
 
-void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, GtaoMode mode) {
+void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, const HeavyConfig& cfg) {
+    const PostApplyStrengths strengths = build_post_apply_strengths(cfg);
+    if (!any_post_apply_strength_active(strengths))
+        return;
+    const GtaoMode mode = cfg.gtao_mode;
     const auto* rbytes = static_cast<const unsigned char*>(renderer);
     const size_t rd = g_renderer_tail_delta;
     const auto* gpu_ctx = *reinterpret_cast<const unsigned char* const*>(rbytes + 0xB28u + rd);
@@ -2191,7 +2220,7 @@ void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, Gtao
     ct.store_op = kSdlStoreOpStore;
     if (void* rpass = g_orig_begin_render_pass(cmd, &ct, 1u, nullptr)) {
         PostApplyCB acb{
-            1.0f, 1.0f, 1.0f,
+            strengths.ao_strength, strengths.contact_strength, strengths.bounce_strength,
             half_res ? 1.0f : 0.0f,
             static_cast<float>(ao_w), static_cast<float>(ao_h),
             1.0f / static_cast<float>(ao_w), 1.0f / static_cast<float>(ao_h)
@@ -2278,13 +2307,18 @@ void WIN_ABI scene_post_hook(void* renderer, void* cmd, const float* view_cb) {
     }
 
     if (cfg.master_enable != 0u && cfg.gtao_mode != gtao_off && renderer && cmd && view_cb)
-        run_screen_space_gtao(renderer, cmd, view_cb, cfg.gtao_mode);
+        run_screen_space_gtao(renderer, cmd, view_cb, cfg);
 
-    // Always ensure outline_fs (inside stock_post) receives live HeavyParams on cb3,
-    // and clear last_params_cmd so next frame's pooled command buffer re-pushes fresh params.
-    push_heavy_params_to_cmd(cmd, true);
+    // Ensure outline_fs (inside stock_post) has current HeavyParams on cb3 without pushing
+    // redundantly when the same command buffer already holds params_seq, then clear the cache
+    // after stock_post so the next frame's pooled command buffer pushes fresh params.
+    push_heavy_params_to_cmd(cmd, false);
 
     g_orig_scene_post(renderer, cmd, view_cb);
+    {
+        SpinGuard guard(g_state_lock);
+        g_rt.params_cache.reset();
+    }
     record_bench_frame();
 }
 
@@ -2305,6 +2339,7 @@ void commit_config_change(const HeavyConfig& next_cfg, bool world_changed) {
         if (world_changed)
             g_rt.pending_reload = 1u;
     }
+    __atomic_store_n(&g_outline_polish_active, is_outline_polish_active(next_cfg) ? 1u : 0u, __ATOMIC_RELEASE);
     g_rt.save_failed = save_heavy_config_now(next_cfg) ? 0u : 1u;
 }
 
@@ -2315,7 +2350,49 @@ void make_combo_id(char (&out)[64], const char* prefix, const char* key) {
     str_append(out, sizeof(out), key);
 }
 
-void draw_heavy_controls(float row_height, const char* id_prefix) {
+void draw_strength_row(Point& origin, float width, float row_height, float combo_w,
+                       const char* label, const char* id_prefix, const char* id_key,
+                       HeavyConfig& cfg, float& field, bool locked) {
+    char cid[64];
+    char preview[32];
+    make_combo_id(cid, id_prefix, id_key);
+    format_strength_label(field, preview, sizeof(preview));
+
+    g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, label, 0, 0);
+    g_ui_set_cursor({origin.x + width - combo_w, origin.y + row_height * 0.09f});
+    g_ui_set_item_width(combo_w);
+    if (g_ui_begin_combo(cid, preview, kComboHeightRegular)) {
+        if (locked) {
+            g_ui_selectable("Locked by DT_HEAVY_SHADERS", false, kSelectableDisabled, {});
+        } else {
+            struct StrengthChoice {
+                const char* label;
+                float value;
+            };
+            constexpr StrengthChoice kChoices[4] = {
+                {"Off (0%)", 0.0f},
+                {"Low (50%)", 0.50f},
+                {"Standard (100%)", 1.00f},
+                {"Strong (150%)", 1.50f},
+            };
+            const float cur_val = clamp_strength(field);
+            for (const auto& ch : kChoices) {
+                const float diff = cur_val - ch.value;
+                const bool sel = (diff > -0.005f && diff < 0.005f);
+                if (g_ui_selectable(ch.label, sel, 0, {}) && !sel) {
+                    field = ch.value;
+                    commit_config_change(cfg, false);
+                }
+                if (sel) g_ui_default_focus();
+            }
+        }
+        g_ui_end_combo();
+    }
+    origin.y += row_height;
+    g_ui_set_cursor(origin);
+}
+
+void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuning) {
     ensure_initialized();
     if (!g_ui_cursor || !g_ui_set_cursor || !g_ui_available || !g_ui_draw_label
         || !g_ui_set_item_width || !g_ui_begin_combo || !g_ui_end_combo
@@ -2572,14 +2649,26 @@ void draw_heavy_controls(float row_height, const char* id_prefix) {
     }
     origin.y += row_height;
     g_ui_set_cursor(origin);
+
+    if (show_tuning) {
+        // Compact strength tuning rows in MOD SETTINGS -> HEAVY SHADERS (instant 1-frame live updates).
+        draw_strength_row(origin, width, row_height, combo_w, "Specular Strength", id_prefix, "SpecStr",
+                          cfg, cfg.spec_strength, locked);
+        draw_strength_row(origin, width, row_height, combo_w, "GTAO Strength", id_prefix, "AoStr",
+                          cfg, cfg.ao_strength, locked);
+        draw_strength_row(origin, width, row_height, combo_w, "Contact Shadows", id_prefix, "ContactStr",
+                          cfg, cfg.contact_strength, locked);
+        draw_strength_row(origin, width, row_height, combo_w, "Color Bounce", id_prefix, "BounceStr",
+                          cfg, cfg.bounce_strength, locked);
+    }
 }
 
 void on_graphics_row(void*, float row_height, void*) {
-    draw_heavy_controls(row_height, "Gfx");
+    draw_heavy_controls(row_height, "Gfx", false);
 }
 
 void on_mod_settings_section(float row_height, void*) {
-    draw_heavy_controls(row_height, "Ms");
+    draw_heavy_controls(row_height, "Ms", true);
 }
 
 } // namespace
@@ -2661,15 +2750,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     } \
 } while (0)
 
-    // 1. Idempotent depth_tex preservation patches (shared with DLSS/FSR/QH-400).
-    {
-        const uint8_t d0_exp = 4u, d0_new = 5u;
-        const uint8_t d1_exp = 1u, d1_new = 0u;
-        CHECK_OK(api->patch_bytes(tbl->depth_usage_rva, &d0_exp, &d0_new, 1u), "depth_usage");
-        CHECK_OK(api->patch_bytes(tbl->depth_store_rva, &d1_exp, &d1_new, 1u), "depth_store");
-    }
-
-    // 2. On-the-fly CPU geometry analysis hooks at UploadMeshToGPU (VB + IB).
+    // 1. On-the-fly CPU geometry analysis hooks at UploadMeshToGPU (VB + IB).
     CHECK_OK(api->hook_call(tbl->upload_mesh_vb_site, tbl->upload_buffer_target,
                             reinterpret_cast<void*>(&upload_mesh_vb_hook),
                             reinterpret_cast<void**>(&g_orig_upload_mesh_vb)), "upload_mesh_vb");
@@ -2677,7 +2758,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                             reinterpret_cast<void*>(&upload_mesh_ib_hook),
                             reinterpret_cast<void**>(&g_orig_upload_mesh_ib)), "upload_mesh_ib");
 
-    // 3. Chained shader file override hooks.
+    // 2. Chained shader file override hooks.
     CHECK_OK(api->hook_call(tbl->read_shader_0, tbl->read_shader_target,
                             reinterpret_cast<void*>(&read_shader_hook<0>),
                             reinterpret_cast<void**>(&g_orig_read_shader[0])), "read_shader_0");
@@ -2685,12 +2766,12 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                             reinterpret_cast<void*>(&read_shader_hook<1>),
                             reinterpret_cast<void**>(&g_orig_read_shader[1])), "read_shader_1");
 
-    // 4. Pre-post screen-space GTAO + Contact Shadows + Bounce + renderer capture hook.
+    // 3. Pre-post screen-space GTAO + Contact Shadows + Bounce + renderer capture hook.
     CHECK_OK(api->hook_call(tbl->scene_post_call, tbl->scene_post_target,
                             reinterpret_cast<void*>(&scene_post_hook),
                             reinterpret_cast<void**>(&g_orig_scene_post)), "scene_post");
 
-    // 5. Chainable SDL3 GPU shader/pipeline/pass/buffer/device hooks.
+    // 4. Chainable SDL3 GPU shader/pipeline/pass/buffer/device hooks.
     CHECK_OK(api->hook_sdl_thunk(0x135C1D0u + td, 0x1AE5288u + sd,
                                  reinterpret_cast<void*>(&create_shader_hook),
                                  reinterpret_cast<void**>(&g_orig_create_shader)), "create_shader");
@@ -2719,7 +2800,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                                  reinterpret_cast<void*>(&destroy_device_hook),
                                  reinterpret_cast<void**>(&g_orig_destroy_device)), "destroy_device");
 
-    // 6. Frame-boundary ImGui::Render hooks for safe world-mode shader hot-reload.
+    // 5. Frame-boundary ImGui::Render hooks for safe world-mode shader hot-reload.
     constexpr ImGuiRenderFn kRenderHooks[4] = {
         imgui_render_hook<0>, imgui_render_hook<1>, imgui_render_hook<2>, imgui_render_hook<3>
     };
@@ -2729,11 +2810,16 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                                 reinterpret_cast<void**>(&g_orig_imgui_render[i])), "imgui_render");
     }
 
-    // 7. Register synchronized live UI in Settings -> Graphics and ESC/Main Menu -> MOD SETTINGS,
-    //    plus inter-mod "dt.vehicle_opt" v1 service binding in post-init.
+    // 6. Register synchronized live UI in Settings -> Graphics and ESC/Main Menu -> MOD SETTINGS,
+    //    publish lightweight "dt.heavy_shaders" v1 status service (for outlines live coexistence),
+    //    and connect to "dt.vehicle_opt" v1 in post-init.
     CHECK_OK(api->register_graphics_row(&on_graphics_row, nullptr), "graphics_row");
     if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section)
         api->register_mod_settings_section("HEAVY SHADERS", &on_mod_settings_section, nullptr);
+    if (DT_HOST_HAS_FIELD(api, register_service) && api->register_service) {
+        CHECK_OK(api->register_service(DT_HEAVY_SHADERS_SERVICE_NAME, DT_HEAVY_SHADERS_ABI_VERSION,
+                                       &g_heavy_shaders_service), "register_service");
+    }
     if (DT_HOST_HAS_FIELD(api, query_service) && api->query_service) {
         g_host_query_service = api->query_service;
         if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init)

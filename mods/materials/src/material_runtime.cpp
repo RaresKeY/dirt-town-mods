@@ -10,6 +10,7 @@
  */
 
 #include "dt_mod_api.h"
+#include "dt_vehicle_opt_api.h"
 #include "material_core.h"
 
 extern "C" {
@@ -31,9 +32,9 @@ void* memset(void* dst, int ch, size_t n) {
 }
 
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
-__declspec(dllimport) uint32_t __stdcall GetModuleFileNameA(void*, char*, uint32_t);
+__declspec(dllimport) uint32_t __stdcall GetModuleFileNameW(void*, char16_t*, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
-__declspec(dllimport) void* __stdcall CreateFileA(const char*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+__declspec(dllimport) void* __stdcall CreateFileW(const char16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
 __declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
 __declspec(dllimport) int32_t __stdcall WriteFile(void*, const void*, uint32_t, uint32_t*, void*);
 __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
@@ -240,11 +241,6 @@ constexpr uint32_t kFileAttrDir = 0x10u;
 constexpr uint32_t kInvalidFileAttrs = 0xFFFFFFFFu;
 constexpr uint32_t kMoveReplaceExisting = 1u;
 
-struct DtVehicleOptService {
-    uint32_t abi_version;
-    uint32_t (*get_baked_binding)(void* device, void** out_tex, void** out_sampler);
-};
-
 struct GpuAtlasRuntime {
     void* device;
     void* albedo_tex;
@@ -277,7 +273,9 @@ struct RuntimeState {
 };
 
 RuntimeState g_rt{};
+char g_cfg_io_buf[4096]{};
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
+bool (*g_host_read_mod_choice)(size_t, DtModChoice*) = nullptr;
 const void* (*g_host_query_service)(const char*, uint32_t, uint32_t*) = nullptr;
 const DtVehicleOptService* g_vehicle_opt_svc = nullptr;
 uint8_t g_vehicle_opt_queried = 0u;
@@ -407,36 +405,38 @@ void sdl_free(void* ptr) {
         fn(ptr);
 }
 
-void ascii_to_wide(const char* src, char16_t* dst, size_t cap) {
-    if (cap == 0)
-        return;
-    size_t i = 0;
-    while (i + 1 < cap && src[i] != '\0') {
-        dst[i] = static_cast<char16_t>(static_cast<unsigned char>(src[i]));
-        ++i;
-    }
-    dst[i] = 0;
+__attribute__((noinline))
+void* win_open_read_utf8(const char* path) {
+    char16_t wpath[kMaxPathLen];
+    if (!utf8_to_wide(path, wpath, kMaxPathLen))
+        return invalid_handle();
+    return CreateFileW(wpath, kGenericRead, kFileShareRead, nullptr,
+                       kOpenExisting, kFileAttrNormal, nullptr);
 }
 
-bool wide_to_ascii(const char16_t* src, char* dst, size_t cap) {
-    if (cap == 0)
+__attribute__((noinline))
+void* win_open_write_utf8(const char* path) {
+    char16_t wpath[kMaxPathLen];
+    if (!utf8_to_wide(path, wpath, kMaxPathLen))
+        return invalid_handle();
+    return CreateFileW(wpath, kGenericWrite, 0, nullptr,
+                       kCreateAlways, kFileAttrNormal, nullptr);
+}
+
+__attribute__((noinline))
+bool win_move_replace_utf8(const char* tmp_path, const char* dst_path) {
+    char16_t wtmp[kMaxPathLen];
+    char16_t wdst[kMaxPathLen];
+    if (!utf8_to_wide(tmp_path, wtmp, kMaxPathLen) || !utf8_to_wide(dst_path, wdst, kMaxPathLen))
         return false;
-    size_t i = 0;
-    while (src[i] != 0) {
-        if (i + 1 >= cap || src[i] > 0x7Fu) {
-            dst[0] = '\0';
-            return false;
-        }
-        dst[i] = static_cast<char>(src[i]);
-        ++i;
-    }
-    dst[i] = '\0';
-    return true;
+    return MoveFileExW(wtmp, wdst, kMoveReplaceExisting) != 0;
 }
 
+__attribute__((noinline))
 bool win_file_exists(const char* path, void*) {
     char16_t wpath[kMaxPathLen];
-    ascii_to_wide(path, wpath, kMaxPathLen);
+    if (!utf8_to_wide(path, wpath, kMaxPathLen))
+        return false;
     const uint32_t attrs = GetFileAttributesW(wpath);
     return attrs != kInvalidFileAttrs && (attrs & kFileAttrDir) == 0;
 }
@@ -460,8 +460,7 @@ bool win_read_text_file(const char* path, char* buf, size_t cap, size_t& out_len
     out_len = 0;
     if (cap < 2)
         return false;
-    void* handle = CreateFileA(path, kGenericRead, kFileShareRead, nullptr,
-                               kOpenExisting, kFileAttrNormal, nullptr);
+    void* handle = win_open_read_utf8(path);
     if (handle == invalid_handle() || !handle)
         return false;
     uint32_t total = 0;
@@ -478,13 +477,13 @@ bool win_read_text_file(const char* path, char* buf, size_t cap, size_t& out_len
     return true;
 }
 
+__attribute__((noinline))
 bool win_save_file_atomic(const char* path, const char* data, size_t len) {
     char tmp_path[kMaxPathLen];
     str_copy(tmp_path, sizeof(tmp_path), path);
     if (!str_append(tmp_path, sizeof(tmp_path), ".tmp"))
         return false;
-    void* handle = CreateFileA(tmp_path, kGenericWrite, 0, nullptr,
-                               kCreateAlways, kFileAttrNormal, nullptr);
+    void* handle = win_open_write_utf8(tmp_path);
     if (handle == invalid_handle() || !handle)
         return false;
     uint32_t written = 0;
@@ -493,20 +492,18 @@ bool win_save_file_atomic(const char* path, const char* data, size_t len) {
     CloseHandle(handle);
     if (!write_ok)
         return false;
-    char16_t wtmp[kMaxPathLen];
-    char16_t wdst[kMaxPathLen];
-    ascii_to_wide(tmp_path, wtmp, kMaxPathLen);
-    ascii_to_wide(path, wdst, kMaxPathLen);
-    return MoveFileExW(wtmp, wdst, kMoveReplaceExisting) != 0;
+    return win_move_replace_utf8(tmp_path, path);
 }
 
+__attribute__((noinline))
 uint32_t win_count_dxil_shaders(const char* shaders_dir) {
     char pattern[kMaxPathLen];
     str_copy(pattern, sizeof(pattern), shaders_dir);
     if (!str_append(pattern, sizeof(pattern), "\\*.dxil"))
         return 0;
     char16_t wpat[kMaxPathLen];
-    ascii_to_wide(pattern, wpat, kMaxPathLen);
+    if (!utf8_to_wide(pattern, wpat, kMaxPathLen))
+        return 0;
     Win32FindDataW fd;
     zero_bytes(&fd, sizeof(fd));
     void* find = FindFirstFileExW(wpat, 1u, &fd, 0u, nullptr, 0u);
@@ -521,17 +518,22 @@ uint32_t win_count_dxil_shaders(const char* shaders_dir) {
     return count;
 }
 
+__attribute__((noinline))
 void detect_game_dir(char* out, size_t cap) {
     if (g_host_game_dir[0] != '\0') {
         str_copy(out, cap, g_host_game_dir);
         return;
     }
     out[0] = '\0';
-    char exe_path[kMaxPathLen];
-    const uint32_t len = GetModuleFileNameA(nullptr, exe_path, sizeof(exe_path) - 1);
-    if (len == 0 || len >= sizeof(exe_path))
+    char16_t wexe[kMaxPathLen];
+    const uint32_t wlen = GetModuleFileNameW(nullptr, wexe, kMaxPathLen - 1u);
+    if (wlen == 0u || wlen >= kMaxPathLen)
         return;
-    exe_path[len] = '\0';
+    wexe[wlen] = 0;
+    char exe_path[kMaxPathLen];
+    if (!wide_to_utf8(wexe, exe_path, sizeof(exe_path)))
+        return;
+    const size_t len = str_len(exe_path);
     size_t last_sep = 0;
     for (size_t i = 0; i < len; ++i) {
         if (exe_path[i] == '\\' || exe_path[i] == '/')
@@ -539,6 +541,19 @@ void detect_game_dir(char* out, size_t cap) {
     }
     if (last_sep > 0)
         str_copy_n(out, cap, exe_path, last_sep);
+}
+
+bool is_sibling_mod_disabled(const char* mod_id) {
+    if (!g_host_read_mod_choice || !mod_id || mod_id[0] == '\0')
+        return false;
+    for (size_t idx = 0; ; ++idx) {
+        DtModChoice choice{};
+        if (!g_host_read_mod_choice(idx, &choice))
+            break;
+        if (choice.id && str_eq(choice.id, mod_id))
+            return choice.enabled == 0u;
+    }
+    return false;
 }
 
 template <uint32_t Cap>
@@ -641,7 +656,7 @@ void resolve_vehicle_opt_service() {
     g_vehicle_opt_queried = 1u;
     uint32_t ver = 0u;
     const auto* svc = static_cast<const DtVehicleOptService*>(
-        g_host_query_service("dt.vehicle_opt", 1u, &ver));
+        g_host_query_service(DT_VEHICLE_OPT_SERVICE_NAME, 1u, &ver));
     if (svc && ver >= 1u && svc->abi_version >= 1u && svc->get_baked_binding) {
         g_vehicle_opt_svc = svc;
         log_msg(DT_LOG_INFO, "Connected to dt.vehicle_opt v1 service for +3 baked-bevel vehicle binding");
@@ -835,8 +850,7 @@ bool upload_fallback_atlas(void* device, GpuAtlasRuntime& atlas) {
 }
 
 bool load_dtmat_file_to_gpu(void* device, const char* path, GpuAtlasRuntime& atlas) {
-    void* handle = CreateFileA(path, kGenericRead, kFileShareRead, nullptr,
-                               kOpenExisting, kFileAttrNormal, nullptr);
+    void* handle = win_open_read_utf8(path);
     if (handle == invalid_handle() || !handle)
         return false;
 
@@ -980,6 +994,7 @@ bool save_textures_config(bool disabled) {
         && sdl_rename_path(tmp, path);
 }
 
+__attribute__((noinline))
 bool save_materials_config_now(const MaterialState& state) {
     if (state.game_dir[0] == '\0')
         return false;
@@ -987,13 +1002,69 @@ bool save_materials_config_now(const MaterialState& state) {
     str_copy(cfg_path, sizeof(cfg_path), state.game_dir);
     if (!str_append(cfg_path, sizeof(cfg_path), "\\dt_materials.toml"))
         return false;
-    char out[4096];
-    const size_t n = serialize_materials_config(state, out, sizeof(out));
+    const size_t n = serialize_materials_config(state, g_cfg_io_buf, sizeof(g_cfg_io_buf));
     if (n == 0)
         return false;
-    return win_save_file_atomic(cfg_path, out, n);
+    return win_save_file_atomic(cfg_path, g_cfg_io_buf, n);
 }
 
+__attribute__((noinline))
+void scan_external_packs(RuntimeState& rt) {
+    char probe_path[kMaxPathLen];
+    str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
+    if (!str_append(probe_path, sizeof(probe_path), "\\mods\\*"))
+        return;
+    char16_t wpat[kMaxPathLen];
+    if (!utf8_to_wide(probe_path, wpat, kMaxPathLen))
+        return;
+    Win32FindDataW fd;
+    zero_bytes(&fd, sizeof(fd));
+    void* find = FindFirstFileExW(wpat, 1u, &fd, 0u, nullptr, 0u);
+    if (find == invalid_handle() || !find)
+        return;
+    do {
+        if ((fd.attributes & kFileAttrDir) == 0)
+            continue;
+        char dir_id[kMaxIdLen];
+        if (!wide_to_utf8(fd.file_name, dir_id, sizeof(dir_id)) || !is_safe_id(dir_id))
+            continue;
+        if (str_eq(dir_id, "materials") || str_eq(dir_id, "heavy-shaders")
+            || str_eq(dir_id, "vehicle-optimization"))
+            continue;
+        if (is_sibling_mod_disabled(dir_id))
+            continue;
+
+        str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
+        const bool has_sdir = str_append(probe_path, sizeof(probe_path), "\\mods\\")
+            && str_append(probe_path, sizeof(probe_path), dir_id)
+            && str_append(probe_path, sizeof(probe_path), "\\shaders");
+        const uint32_t shader_count = has_sdir ? win_count_dxil_shaders(probe_path) : 0;
+
+        const bool has_atlas = build_pack_atlas_path(rt.core.game_dir, dir_id, probe_path, sizeof(probe_path))
+            && win_file_exists(probe_path, nullptr);
+
+        if (shader_count == 0 && !has_atlas)
+            continue;
+
+        str_copy(probe_path, sizeof(probe_path), rt.core.game_dir);
+        size_t manifest_len = 0;
+        const bool has_manifest = str_append(probe_path, sizeof(probe_path), "\\mods\\")
+            && str_append(probe_path, sizeof(probe_path), dir_id)
+            && str_append(probe_path, sizeof(probe_path), "\\mod.toml")
+            && win_read_text_file(probe_path, g_cfg_io_buf, sizeof(g_cfg_io_buf), manifest_len);
+
+        PackEntry entry;
+        if (!parse_pack_manifest(has_manifest ? g_cfg_io_buf : nullptr, manifest_len, dir_id, entry))
+            continue;
+        entry.shader_count = shader_count;
+        entry.has_shaders = shader_count > 0 ? 1u : 0u;
+        entry.has_atlas = has_atlas ? 1u : 0u;
+        add_discovered_pack(rt.core, entry);
+    } while (FindNextFileW(find, &fd) != 0);
+    FindClose(find);
+}
+
+__attribute__((noinline))
 void scan_packs_and_load_config(RuntimeState& rt) {
     reset_state(rt.core);
     detect_game_dir(rt.core.game_dir, sizeof(rt.core.game_dir));
@@ -1002,20 +1073,18 @@ void scan_packs_and_load_config(RuntimeState& rt) {
     uint32_t unified_pbr_count = 0;
     uint32_t unified_proc_count = 0;
     if (rt.core.mod_dir[0] != '\0') {
-        char pbr_dir[kMaxPathLen];
-        str_copy(pbr_dir, sizeof(pbr_dir), rt.core.mod_dir);
-        if (str_append(pbr_dir, sizeof(pbr_dir), "\\shaders"))
-            unified_pbr_count = win_count_dxil_shaders(pbr_dir);
+        char probe_path[kMaxPathLen];
+        str_copy(probe_path, sizeof(probe_path), rt.core.mod_dir);
+        if (str_append(probe_path, sizeof(probe_path), "\\shaders"))
+            unified_pbr_count = win_count_dxil_shaders(probe_path);
 
-        char proc_dir[kMaxPathLen];
-        str_copy(proc_dir, sizeof(proc_dir), rt.core.mod_dir);
-        if (str_append(proc_dir, sizeof(proc_dir), "\\shaders_procedural"))
-            unified_proc_count = win_count_dxil_shaders(proc_dir);
+        str_copy(probe_path, sizeof(probe_path), rt.core.mod_dir);
+        if (str_append(probe_path, sizeof(probe_path), "\\shaders_procedural"))
+            unified_proc_count = win_count_dxil_shaders(probe_path);
 
-        char atlas_path[kMaxPathLen];
-        str_copy(atlas_path, sizeof(atlas_path), rt.core.mod_dir);
-        const bool has_atlas = str_append(atlas_path, sizeof(atlas_path), "\\materials.dtmat")
-            && win_file_exists(atlas_path, nullptr);
+        str_copy(probe_path, sizeof(probe_path), rt.core.mod_dir);
+        const bool has_atlas = str_append(probe_path, sizeof(probe_path), "\\materials.dtmat")
+            && win_file_exists(probe_path, nullptr);
 
         rt.core.has_unified_pbr = unified_pbr_count > 0 ? 1u : 0u;
         rt.core.has_unified_procedural = unified_proc_count > 0 ? 1u : 0u;
@@ -1024,67 +1093,15 @@ void scan_packs_and_load_config(RuntimeState& rt) {
 
     // Discover any optional external third-party shader packs under <game_dir>/mods/*.
     if (rt.core.game_dir[0] != '\0') {
-        char pattern[kMaxPathLen];
-        str_copy(pattern, sizeof(pattern), rt.core.game_dir);
-        if (str_append(pattern, sizeof(pattern), "\\mods\\*")) {
-            char16_t wpat[kMaxPathLen];
-            ascii_to_wide(pattern, wpat, kMaxPathLen);
-            Win32FindDataW fd;
-            zero_bytes(&fd, sizeof(fd));
-            void* find = FindFirstFileExW(wpat, 1u, &fd, 0u, nullptr, 0u);
-            if (find != invalid_handle() && find) {
-                do {
-                    if ((fd.attributes & kFileAttrDir) == 0)
-                        continue;
-                    char dir_id[kMaxIdLen];
-                    if (!wide_to_ascii(fd.file_name, dir_id, sizeof(dir_id)) || !is_safe_id(dir_id))
-                        continue;
-                    if (str_eq(dir_id, "materials") || str_eq(dir_id, "vehicle-optimization"))
-                        continue;
-
-                    char shaders_dir[kMaxPathLen];
-                    str_copy(shaders_dir, sizeof(shaders_dir), rt.core.game_dir);
-                    const bool has_sdir = str_append(shaders_dir, sizeof(shaders_dir), "\\mods\\")
-                        && str_append(shaders_dir, sizeof(shaders_dir), dir_id)
-                        && str_append(shaders_dir, sizeof(shaders_dir), "\\shaders");
-                    const uint32_t shader_count = has_sdir ? win_count_dxil_shaders(shaders_dir) : 0;
-
-                    char atlas_path[kMaxPathLen];
-                    const bool has_atlas = build_pack_atlas_path(rt.core.game_dir, dir_id, atlas_path, sizeof(atlas_path))
-                        && win_file_exists(atlas_path, nullptr);
-
-                    if (shader_count == 0 && !has_atlas)
-                        continue;
-
-                    char manifest_path[kMaxPathLen];
-                    str_copy(manifest_path, sizeof(manifest_path), rt.core.game_dir);
-                    char manifest_buf[2048];
-                    size_t manifest_len = 0;
-                    const bool has_manifest = str_append(manifest_path, sizeof(manifest_path), "\\mods\\")
-                        && str_append(manifest_path, sizeof(manifest_path), dir_id)
-                        && str_append(manifest_path, sizeof(manifest_path), "\\mod.toml")
-                        && win_read_text_file(manifest_path, manifest_buf, sizeof(manifest_buf), manifest_len);
-
-                    PackEntry entry;
-                    if (!parse_pack_manifest(has_manifest ? manifest_buf : nullptr, manifest_len, dir_id, entry))
-                        continue;
-                    entry.shader_count = shader_count;
-                    entry.has_shaders = shader_count > 0 ? 1u : 0u;
-                    entry.has_atlas = has_atlas ? 1u : 0u;
-                    add_discovered_pack(rt.core, entry);
-                } while (FindNextFileW(find, &fd) != 0);
-                FindClose(find);
-            }
-        }
+        scan_external_packs(rt);
         sort_packs_by_priority(rt.core);
 
         char cfg_path[kMaxPathLen];
         str_copy(cfg_path, sizeof(cfg_path), rt.core.game_dir);
         if (str_append(cfg_path, sizeof(cfg_path), "\\dt_materials.toml")) {
-            char cfg_buf[4096];
             size_t cfg_len = 0;
-            if (win_read_text_file(cfg_path, cfg_buf, sizeof(cfg_buf), cfg_len))
-                parse_materials_config(cfg_buf, cfg_len, rt.core);
+            if (win_read_text_file(cfg_path, g_cfg_io_buf, sizeof(g_cfg_io_buf), cfg_len))
+                parse_materials_config(g_cfg_io_buf, cfg_len, rt.core);
         }
     }
 
@@ -1096,8 +1113,12 @@ void scan_packs_and_load_config(RuntimeState& rt) {
         if ((rt.core.has_unified_pbr || rt.core.has_unified_procedural)
             && parse_preset_token(env_pack, env_preset)) {
             apply_preset(rt.core.toggles, env_preset);
+            if (env_preset == preset_off)
+                select_active_pack(rt.core, "off");
             rt.core.env_pack_forced = 1u;
         } else if (select_active_pack(rt.core, env_pack)) {
+            if (rt.core.has_unified_pbr || rt.core.has_unified_procedural)
+                apply_preset(rt.core.toggles, preset_off);
             rt.core.env_pack_forced = 1u;
         }
     }
@@ -1112,6 +1133,11 @@ void scan_packs_and_load_config(RuntimeState& rt) {
     str_append(msg, sizeof(msg), " procedural");
     if (rt.core.has_unified_atlas)
         str_append(msg, sizeof(msg), ", 1K atlas");
+    if (rt.core.pack_count > 0) {
+        str_append(msg, sizeof(msg), ", ");
+        str_append_uint(msg, sizeof(msg), rt.core.pack_count);
+        str_append(msg, sizeof(msg), " external packs");
+    }
     str_append(msg, sizeof(msg), "; preset: ");
     str_append(msg, sizeof(msg), preset_label(detect_preset(rt.core.toggles)));
     str_append(msg, sizeof(msg), ")");
@@ -1380,8 +1406,9 @@ void draw_material_controls(float row_height, const char* id_prefix) {
     const char* off = g_translate("Off");
 
     const bool has_unified = (g_rt.core.has_unified_pbr != 0) || (g_rt.core.has_unified_procedural != 0);
-    const bool pbr_active = has_unified ? any_pbr_enabled(g_rt.core.toggles)
-        : (active_pack_index(g_rt.core) >= 0 && g_rt.core.packs[active_pack_index(g_rt.core)].has_atlas != 0);
+    const int32_t cur_ext = active_pack_index(g_rt.core);
+    const bool ext_has_atlas = (cur_ext >= 0) && (g_rt.core.packs[cur_ext].has_atlas != 0);
+    const bool pbr_active = (has_unified && any_pbr_enabled(g_rt.core.toggles)) || ext_has_atlas;
     const bool effective_tex_on = (g_rt.textures_disabled == 0) && pbr_active;
 
     // Row 1: Instant Textures (On/Off) GPU bypass toggle persisted to settings.textures.toml.
@@ -1422,7 +1449,7 @@ void draw_material_controls(float row_height, const char* id_prefix) {
             }
             if (effective_tex_on)
                 g_ui_default_focus();
-            if (g_ui_selectable(off, !effective_tex_on, 0, {}) && g_rt.textures_disabled == 0) {
+            if (g_ui_selectable(off, !effective_tex_on, 0, {}) && effective_tex_on) {
                 g_rt.textures_disabled = 1;
                 g_rt.textures_save_failed = save_textures_config(true) ? 0u : 1u;
                 log_msg(DT_LOG_INFO, "Textures set to Off");
@@ -1498,38 +1525,47 @@ void draw_material_controls(float row_height, const char* id_prefix) {
                           g_rt.core.toggles.foliage, false, pbr_ok);
         draw_category_row(origin, width, row_height, toggle_width, "Particles & Soil", id_prefix, "Particles",
                           g_rt.core.toggles.particles, proc_ok, pbr_ok);
-    } else if (g_rt.core.pack_count > 0) {
-        // Fallback for standalone external packs.
+    }
+
+    if (g_rt.core.pack_count > 0) {
+        // External third-party shader pack selector (shown standalone AND alongside unified materials
+        // so disabled unified categories or unmatched shader stems can route to an active external pack).
         const int32_t cur = active_pack_index(g_rt.core);
-        const char* pack_preview = (cur >= 0) ? g_rt.core.packs[cur].name : "Off (Stock)";
+        const char* none_label = has_unified ? "None" : "Off (Stock)";
+        const char* pack_preview = (cur >= 0) ? g_rt.core.packs[cur].name : none_label;
         char ext_id[64];
         make_combo_id(ext_id, id_prefix, "External");
-        g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Materials", 0, 0);
+        g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f},
+                        has_unified ? "External Pack" : "Materials", 0, 0);
         g_ui_set_cursor({origin.x + width - preset_width, origin.y + row_height * 0.09f});
         g_ui_set_item_width(preset_width);
         if (g_ui_begin_combo(ext_id, pack_preview, kComboHeightRegular)) {
-            for (uint32_t i = 0; i < g_rt.core.pack_count; ++i) {
-                const bool sel = (cur == static_cast<int32_t>(i));
-                if (g_ui_selectable(g_rt.core.packs[i].name, sel, 0, {})) {
-                    if (!sel) {
-                        select_active_pack(g_rt.core, g_rt.core.packs[i].id);
-                        save_materials_config_now(g_rt.core);
-                        g_rt.core.pending_reload = 1u;
+            if (g_rt.core.env_pack_forced) {
+                g_ui_selectable("Locked by DT_MATERIAL_PACK", false, kSelectableDisabled, {});
+            } else {
+                for (uint32_t i = 0; i < g_rt.core.pack_count; ++i) {
+                    const bool sel = (cur == static_cast<int32_t>(i));
+                    if (g_ui_selectable(g_rt.core.packs[i].name, sel, 0, {})) {
+                        if (!sel) {
+                            select_active_pack(g_rt.core, g_rt.core.packs[i].id);
+                            save_materials_config_now(g_rt.core);
+                            g_rt.core.pending_reload = 1u;
+                        }
+                        if (g_rt.core.packs[i].has_atlas)
+                            auto_enable_textures_if_bypassed();
                     }
-                    if (g_rt.core.packs[i].has_atlas)
-                        auto_enable_textures_if_bypassed();
+                    if (sel)
+                        g_ui_default_focus();
                 }
-                if (sel)
+                const bool is_none = (cur < 0);
+                if (g_ui_selectable(none_label, is_none, 0, {}) && !is_none) {
+                    select_active_pack(g_rt.core, "off");
+                    save_materials_config_now(g_rt.core);
+                    g_rt.core.pending_reload = 1u;
+                }
+                if (is_none)
                     g_ui_default_focus();
             }
-            const bool is_stock = (cur < 0);
-            if (g_ui_selectable("Off (Stock)", is_stock, 0, {}) && !is_stock) {
-                select_active_pack(g_rt.core, "off");
-                save_materials_config_now(g_rt.core);
-                g_rt.core.pending_reload = 1u;
-            }
-            if (is_stock)
-                g_ui_default_focus();
             g_ui_end_combo();
         }
         origin.y += row_height;
@@ -1563,6 +1599,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_renderer_gpu_ctx_off = tbl->renderer_gpu_ctx_off;
 
     g_host_log = api->log;
+    if (DT_HOST_HAS_FIELD(api, read_mod_choice) && api->read_mod_choice)
+        g_host_read_mod_choice = api->read_mod_choice;
     if (api->game_dir && api->game_dir[0] != '\0')
         str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
     if (api->mod_dir && api->mod_dir[0] != '\0')

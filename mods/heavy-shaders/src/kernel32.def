@@ -1,15 +1,12 @@
 LIBRARY kernel32.dll
 EXPORTS
     DisableThreadLibraryCalls
-    GetModuleFileNameA
+    GetModuleFileNameW
     GetEnvironmentVariableA
-    CreateFileA
+    CreateFileW
     ReadFile
     WriteFile
     CloseHandle
-    FindFirstFileExW
-    FindNextFileW
-    FindClose
     GetFileAttributesW
     MoveFileExW
     VirtualAlloc

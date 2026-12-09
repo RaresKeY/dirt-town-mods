@@ -116,6 +116,65 @@ bool parse_bool_token(const char* tok, bool& out) {
     return false;
 }
 
+bool parse_float_token(const char* tok, float& out) {
+    if (!tok || tok[0] == '\0')
+        return false;
+    size_t i = 0;
+    bool neg = false;
+    if (tok[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (tok[i] == '+') {
+        ++i;
+    }
+    bool saw_digit = false;
+    double int_part = 0.0;
+    while (tok[i] >= '0' && tok[i] <= '9') {
+        saw_digit = true;
+        int_part = int_part * 10.0 + static_cast<double>(tok[i] - '0');
+        if (int_part > 1e6)
+            return false;
+        ++i;
+    }
+    double frac_part = 0.0;
+    double frac_scale = 0.1;
+    if (tok[i] == '.') {
+        ++i;
+        while (tok[i] >= '0' && tok[i] <= '9') {
+            saw_digit = true;
+            frac_part += static_cast<double>(tok[i] - '0') * frac_scale;
+            frac_scale *= 0.1;
+            ++i;
+        }
+    }
+    if (!saw_digit || tok[i] != '\0')
+        return false;
+    const double val = neg ? -(int_part + frac_part) : (int_part + frac_part);
+    out = static_cast<float>(val);
+    return true;
+}
+
+bool append_float_2dp(char* out, size_t cap, float val) {
+    const float clamped = clamp_strength(val);
+    const uint32_t hundredths = static_cast<uint32_t>(clamped * 100.0f + 0.5f);
+    const uint32_t whole = hundredths / 100u;
+    const uint32_t frac = hundredths % 100u;
+    char frac_str[4] = {
+        '.',
+        static_cast<char>('0' + (frac / 10u)),
+        static_cast<char>('0' + (frac % 10u)),
+        '\0',
+    };
+    return str_append_uint(out, cap, whole) && str_append(out, cap, frac_str);
+}
+
+inline bool is_default_strengths(const HeavyConfig& c) {
+    return abs_f(clamp_strength(c.spec_strength) - 1.0f) < 0.005f
+        && abs_f(clamp_strength(c.ao_strength) - 1.0f) < 0.005f
+        && abs_f(clamp_strength(c.contact_strength) - 1.0f) < 0.005f
+        && abs_f(clamp_strength(c.bounce_strength) - 1.0f) < 0.005f;
+}
+
 bool ends_with_ci(const char* s, size_t len, const char* suf, size_t suf_len) {
     if (len < suf_len)
         return false;
@@ -298,6 +357,150 @@ bool str_append_uint(char* dst, size_t cap, uint32_t value) {
     return str_append(dst, cap, rev);
 }
 
+bool utf8_to_wide(const char* src, char16_t* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u)
+        return false;
+    dst[0] = 0;
+    if (!src)
+        return false;
+
+    size_t out = 0u;
+    const auto* p = reinterpret_cast<const uint8_t*>(src);
+    while (*p != 0u) {
+        uint32_t cp = 0u;
+        const uint8_t b0 = *p;
+        if (b0 < 0x80u) {
+            cp = b0;
+            ++p;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            const uint8_t b1 = p[1];
+            if ((b1 & 0xC0u) != 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0) & 0x1Fu) << 6u) | (static_cast<uint32_t>(b1) & 0x3Fu);
+            if (cp < 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            p += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            const uint8_t b1 = p[1];
+            const uint8_t b2 = (b1 != 0u) ? p[2] : 0u;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0) & 0x0Fu) << 12u)
+                | ((static_cast<uint32_t>(b1) & 0x3Fu) << 6u)
+                | (static_cast<uint32_t>(b2) & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                dst[0] = 0;
+                return false;
+            }
+            p += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            const uint8_t b1 = p[1];
+            const uint8_t b2 = (b1 != 0u) ? p[2] : 0u;
+            const uint8_t b3 = (b2 != 0u) ? p[3] : 0u;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0) & 0x07u) << 18u)
+                | ((static_cast<uint32_t>(b1) & 0x3Fu) << 12u)
+                | ((static_cast<uint32_t>(b2) & 0x3Fu) << 6u)
+                | (static_cast<uint32_t>(b3) & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) {
+                dst[0] = 0;
+                return false;
+            }
+            p += 4;
+        } else {
+            dst[0] = 0;
+            return false;
+        }
+
+        if (cp <= 0xFFFFu) {
+            if (out + 1u >= dst_cap) {
+                dst[0] = 0;
+                return false;
+            }
+            dst[out++] = static_cast<char16_t>(cp);
+        } else {
+            if (out + 2u >= dst_cap) {
+                dst[0] = 0;
+                return false;
+            }
+            const uint32_t v = cp - 0x10000u;
+            dst[out++] = static_cast<char16_t>(0xD800u + (v >> 10u));
+            dst[out++] = static_cast<char16_t>(0xDC00u + (v & 0x3FFu));
+        }
+    }
+    dst[out] = 0;
+    return true;
+}
+
+bool wide_to_utf8(const char16_t* src, char* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u)
+        return false;
+    dst[0] = '\0';
+    if (!src)
+        return false;
+
+    size_t out = 0u;
+    size_t i = 0u;
+    while (src[i] != 0) {
+        uint32_t cp = src[i++];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            const uint32_t lo = src[i];
+            if (lo < 0xDC00u || lo > 0xDFFFu) {
+                dst[0] = '\0';
+                return false;
+            }
+            ++i;
+            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            dst[0] = '\0';
+            return false;
+        }
+
+        if (cp < 0x80u) {
+            if (out + 1u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(cp);
+        } else if (cp < 0x800u) {
+            if (out + 2u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(0xC0u | (cp >> 6u));
+            dst[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            if (out + 3u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(0xE0u | (cp >> 12u));
+            dst[out++] = static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu));
+            dst[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else {
+            if (out + 4u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(0xF0u | (cp >> 18u));
+            dst[out++] = static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu));
+            dst[out++] = static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu));
+            dst[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        }
+    }
+    dst[out] = '\0';
+    return true;
+}
+
 bool is_safe_id(const char* s) {
     if (!s || s[0] == '\0')
         return false;
@@ -333,6 +536,10 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_fast;
         cfg.world_mode = world_cohesive_1k;
         cfg.outline_mode = outline_editorial;
+        cfg.spec_strength = 1.0f;
+        cfg.ao_strength = 1.0f;
+        cfg.contact_strength = 1.0f;
+        cfg.bounce_strength = 1.0f;
         break;
     case preset_target_look:
         cfg.master_enable = 1u;
@@ -342,6 +549,10 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_fast;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_editorial;
+        cfg.spec_strength = 1.0f;
+        cfg.ao_strength = 1.0f;
+        cfg.contact_strength = 1.0f;
+        cfg.bounce_strength = 1.0f;
         break;
     case preset_vehicles_ao:
         cfg.master_enable = 1u;
@@ -351,6 +562,10 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_fast;
         cfg.world_mode = world_ground_only;
         cfg.outline_mode = outline_editorial;
+        cfg.spec_strength = 1.0f;
+        cfg.ao_strength = 1.0f;
+        cfg.contact_strength = 1.0f;
+        cfg.bounce_strength = 1.0f;
         break;
     case preset_vehicles_only:
         cfg.master_enable = 1u;
@@ -360,6 +575,10 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_off;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_stock;
+        cfg.spec_strength = 1.0f;
+        cfg.ao_strength = 1.0f;
+        cfg.contact_strength = 1.0f;
+        cfg.bounce_strength = 1.0f;
         break;
     case preset_off:
         cfg.master_enable = 0u;
@@ -369,6 +588,10 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.gtao_mode = gtao_off;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_stock;
+        cfg.spec_strength = 1.0f;
+        cfg.ao_strength = 1.0f;
+        cfg.contact_strength = 1.0f;
+        cfg.bounce_strength = 1.0f;
         break;
     case preset_custom:
     default:
@@ -379,6 +602,8 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
 HeavyPreset detect_preset(const HeavyConfig& c) {
     if (c.master_enable == 0u)
         return preset_off;
+    if (!is_default_strengths(c))
+        return preset_custom;
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
         && c.gtao_mode == gtao_fast && c.world_mode == world_cohesive_1k
         && c.outline_mode == outline_editorial) {
@@ -427,9 +652,29 @@ HeavyParams build_heavy_params(const HeavyConfig& cfg) {
     p.pbr_relight = cfg.pbr_relight ? 1.0f : 0.0f;
     p.world_strength = (cfg.world_mode == world_stock) ? 0.0f : 1.0f;
     p.outline_interior = (cfg.outline_mode == outline_editorial) ? 0.45f : 1.0f;
-    p.spec_strength = 1.0f;
+    p.spec_strength = clamp_strength(cfg.spec_strength);
     p.reserved = 0.0f;
     return p;
+}
+
+void format_strength_label(float strength, char* out, size_t cap) {
+    if (!out || cap == 0u)
+        return;
+    const float v = clamp_strength(strength);
+    if (v < 0.005f) {
+        str_copy(out, cap, "Off (0%)");
+    } else if (abs_f(v - 0.50f) < 0.005f) {
+        str_copy(out, cap, "Low (50%)");
+    } else if (abs_f(v - 1.00f) < 0.005f) {
+        str_copy(out, cap, "Standard (100%)");
+    } else if (abs_f(v - 1.50f) < 0.005f) {
+        str_copy(out, cap, "Strong (150%)");
+    } else {
+        const uint32_t pct = static_cast<uint32_t>(v * 100.0f + 0.5f);
+        str_copy(out, cap, "Custom (");
+        str_append_uint(out, cap, pct);
+        str_append(out, cap, "%)");
+    }
 }
 
 const char* preset_label(HeavyPreset preset) {
@@ -612,6 +857,30 @@ bool parse_heavy_config(const char* text, size_t len, HeavyConfig& cfg) {
                 cfg.outline_mode = outline_stock;
                 parsed_any = true;
             }
+        } else if (slice_eq_ci(key, "spec_strength") || slice_eq_ci(key, "specular_strength")) {
+            float fval = 1.0f;
+            if (parse_float_token(vbuf, fval)) {
+                cfg.spec_strength = clamp_strength(fval);
+                parsed_any = true;
+            }
+        } else if (slice_eq_ci(key, "ao_strength") || slice_eq_ci(key, "gtao_strength")) {
+            float fval = 1.0f;
+            if (parse_float_token(vbuf, fval)) {
+                cfg.ao_strength = clamp_strength(fval);
+                parsed_any = true;
+            }
+        } else if (slice_eq_ci(key, "contact_strength") || slice_eq_ci(key, "contact_shadow_strength")) {
+            float fval = 1.0f;
+            if (parse_float_token(vbuf, fval)) {
+                cfg.contact_strength = clamp_strength(fval);
+                parsed_any = true;
+            }
+        } else if (slice_eq_ci(key, "bounce_strength") || slice_eq_ci(key, "color_bounce_strength")) {
+            float fval = 1.0f;
+            if (parse_float_token(vbuf, fval)) {
+                cfg.bounce_strength = clamp_strength(fval);
+                parsed_any = true;
+            }
         }
     }
     return parsed_any;
@@ -628,7 +897,11 @@ size_t serialize_heavy_config(const HeavyConfig& cfg, char* out, size_t cap) {
         || !str_append(out, cap, "glass = ") || !str_append(out, cap, cfg.glass_enable ? "true\n" : "false\n")
         || !str_append(out, cap, "gtao = \"") || !str_append(out, cap, gtao_mode_token(cfg.gtao_mode)) || !str_append(out, cap, "\"\n")
         || !str_append(out, cap, "world = \"") || !str_append(out, cap, world_mode_token(cfg.world_mode)) || !str_append(out, cap, "\"\n")
-        || !str_append(out, cap, "outline = \"") || !str_append(out, cap, outline_mode_token(cfg.outline_mode)) || !str_append(out, cap, "\"\n")) {
+        || !str_append(out, cap, "outline = \"") || !str_append(out, cap, outline_mode_token(cfg.outline_mode)) || !str_append(out, cap, "\"\n")
+        || !str_append(out, cap, "spec_strength = ") || !append_float_2dp(out, cap, cfg.spec_strength) || !str_append(out, cap, "\n")
+        || !str_append(out, cap, "ao_strength = ") || !append_float_2dp(out, cap, cfg.ao_strength) || !str_append(out, cap, "\n")
+        || !str_append(out, cap, "contact_strength = ") || !append_float_2dp(out, cap, cfg.contact_strength) || !str_append(out, cap, "\n")
+        || !str_append(out, cap, "bounce_strength = ") || !append_float_2dp(out, cap, cfg.bounce_strength) || !str_append(out, cap, "\n")) {
         return 0;
     }
     return str_len(out);

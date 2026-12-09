@@ -204,18 +204,61 @@ void test_config_and_presets() {
     EXPECT_NEAR(hp.pbr_relight, 0.0f, 1e-6);
     EXPECT_NEAR(hp.outline_interior, 1.0f, 1e-6);
 
-    // Custom wear levels + TOML round-trip
+    // Custom wear levels + tuning strengths + TOML round-trip
     apply_preset(cfg, preset_full_heavy);
     cfg.wear_mode = wear_heavy;
     cfg.gtao_mode = gtao_ultra;
+    cfg.spec_strength = 0.75f;
+    cfg.ao_strength = 1.25f;
+    cfg.contact_strength = 0.50f;
+    cfg.bounce_strength = 1.50f;
     EXPECT_EQ(detect_preset(cfg), preset_custom);
     hp = build_heavy_params(cfg);
     EXPECT_NEAR(hp.wear_strength, 1.45f, 1e-6);
+    EXPECT_NEAR(hp.spec_strength, 0.75f, 1e-6);
     cfg.wear_mode = wear_subtle;
     hp = build_heavy_params(cfg);
     EXPECT_NEAR(hp.wear_strength, 0.55f, 1e-6);
 
-    char toml[512];
+    PostApplyStrengths ps = build_post_apply_strengths(cfg);
+    EXPECT_NEAR(ps.ao_strength, 1.25f, 1e-6);
+    EXPECT_NEAR(ps.contact_strength, 0.50f, 1e-6);
+    EXPECT_NEAR(ps.bounce_strength, 1.50f, 1e-6);
+    EXPECT_TRUE(any_post_apply_strength_active(ps));
+
+    // Only tweaking a strength field still marks preset as custom, and resetting preset restores 1.0.
+    HeavyConfig tuned{};
+    apply_preset(tuned, preset_full_heavy);
+    EXPECT_EQ(detect_preset(tuned), preset_full_heavy);
+    tuned.bounce_strength = 0.50f;
+    EXPECT_EQ(detect_preset(tuned), preset_custom);
+    apply_preset(tuned, preset_full_heavy);
+    EXPECT_EQ(detect_preset(tuned), preset_full_heavy);
+    EXPECT_NEAR(tuned.bounce_strength, 1.0f, 1e-6);
+
+    // Zeroed Pass D strengths report inactive; out-of-range/NaN values clamp safely to [0.0, 1.5].
+    tuned.ao_strength = 0.0f;
+    tuned.contact_strength = 0.0f;
+    tuned.bounce_strength = 0.0f;
+    EXPECT_TRUE(!any_post_apply_strength_active(build_post_apply_strengths(tuned)));
+    EXPECT_NEAR(clamp_strength(-0.5f), 0.0f, 1e-6);
+    EXPECT_NEAR(clamp_strength(2.5f), 1.5f, 1e-6);
+    EXPECT_NEAR(clamp_strength(std::nanf("")), 0.0f, 1e-6);
+
+    // Strength label formatting for standard and custom TOML values
+    char slbl[32]{};
+    format_strength_label(0.0f, slbl, sizeof(slbl));
+    EXPECT_TRUE(str_eq(slbl, "Off (0%)"));
+    format_strength_label(0.50f, slbl, sizeof(slbl));
+    EXPECT_TRUE(str_eq(slbl, "Low (50%)"));
+    format_strength_label(1.00f, slbl, sizeof(slbl));
+    EXPECT_TRUE(str_eq(slbl, "Standard (100%)"));
+    format_strength_label(1.50f, slbl, sizeof(slbl));
+    EXPECT_TRUE(str_eq(slbl, "Strong (150%)"));
+    format_strength_label(0.75f, slbl, sizeof(slbl));
+    EXPECT_TRUE(str_eq(slbl, "Custom (75%)"));
+
+    char toml[768];
     const size_t n = serialize_heavy_config(cfg, toml, sizeof(toml));
     EXPECT_TRUE(n > 40);
     HeavyConfig parsed{};
@@ -228,6 +271,34 @@ void test_config_and_presets() {
     EXPECT_EQ(parsed.gtao_mode, cfg.gtao_mode);
     EXPECT_EQ(parsed.world_mode, cfg.world_mode);
     EXPECT_EQ(parsed.outline_mode, cfg.outline_mode);
+    EXPECT_NEAR(parsed.spec_strength, 0.75f, 1e-5);
+    EXPECT_NEAR(parsed.ao_strength, 1.25f, 1e-5);
+    EXPECT_NEAR(parsed.contact_strength, 0.50f, 1e-5);
+    EXPECT_NEAR(parsed.bounce_strength, 1.50f, 1e-5);
+
+    // Clamping on out-of-range TOML floats & invalid float rejection
+    const char* clamp_toml =
+        "[heavy_shaders]\n"
+        "spec_strength = 9.9\n"
+        "ao_strength = -1.0\n"
+        "contact_strength = 0.65\n"
+        "bounce_strength = bogus\n";
+    HeavyConfig clamped_cfg{};
+    default_config(clamped_cfg);
+    EXPECT_TRUE(parse_heavy_config(clamp_toml, std::strlen(clamp_toml), clamped_cfg));
+    EXPECT_NEAR(clamped_cfg.spec_strength, 1.5f, 1e-6);
+    EXPECT_NEAR(clamped_cfg.ao_strength, 0.0f, 1e-6);
+    EXPECT_NEAR(clamped_cfg.contact_strength, 0.65f, 1e-5);
+    EXPECT_NEAR(clamped_cfg.bounce_strength, 1.0f, 1e-6); // unchanged on invalid token
+
+    // Outline polish live status predicate ("dt.heavy_shaders" v1 service)
+    apply_preset(cfg, preset_full_heavy);
+    EXPECT_TRUE(is_outline_polish_active(cfg));
+    cfg.outline_mode = outline_stock;
+    EXPECT_TRUE(!is_outline_polish_active(cfg));
+    cfg.outline_mode = outline_editorial;
+    cfg.master_enable = 0u;
+    EXPECT_TRUE(!is_outline_polish_active(cfg));
 
     // Environment override tokens
     HeavyConfig env_cfg{};
@@ -672,6 +743,49 @@ void test_geo_bake_concave_l_bracket() {
     }
 }
 
+void test_cb3_dirty_cache_and_utf8() {
+    // 1. Scene render pass filter: shadow passes (num_color == 0) & post/UI passes (depth == null) skip cb3.
+    int dummy_depth = 1;
+    EXPECT_TRUE(!is_scene_render_pass(0u, &dummy_depth));
+    EXPECT_TRUE(!is_scene_render_pass(1u, nullptr));
+    EXPECT_TRUE(!is_scene_render_pass(0u, nullptr));
+    EXPECT_TRUE(is_scene_render_pass(1u, &dummy_depth));
+    EXPECT_TRUE(is_scene_render_pass(2u, &dummy_depth));
+
+    // 2. Per-command-buffer cb3 dirty tracking (ParamsPushCache).
+    ParamsPushCache cache{};
+    cache.reset();
+    void* cmd1 = reinterpret_cast<void*>(0x1000u);
+    void* cmd2 = reinterpret_cast<void*>(0x2000u);
+
+    EXPECT_TRUE(!cache.should_push(nullptr, 1u));
+    // First push on cmd1 seq=1 succeeds
+    EXPECT_TRUE(cache.should_push(cmd1, 1u));
+    // Redundant push on same cmd1 seq=1 skips!
+    EXPECT_TRUE(!cache.should_push(cmd1, 1u));
+    // Parameter update (seq=2) forces re-push on same cmd1
+    EXPECT_TRUE(cache.should_push(cmd1, 2u));
+    EXPECT_TRUE(!cache.should_push(cmd1, 2u));
+    // Different command buffer cmd2 pushes even with same seq=2
+    EXPECT_TRUE(cache.should_push(cmd2, 2u));
+    EXPECT_TRUE(!cache.should_push(cmd2, 2u));
+    // Explicit force=true always pushes
+    EXPECT_TRUE(cache.should_push(cmd2, 2u, true));
+    // End-of-frame reset invalidates cache so pooled cmd2 pointer re-pushes next frame!
+    cache.reset();
+    EXPECT_TRUE(cache.should_push(cmd2, 2u));
+
+    // 3. UTF-8 <-> UTF-16 conversion for non-ASCII Windows/Steam paths
+    char16_t wide[128]{};
+    char back[256]{};
+    const char* path = "D:/Spiele/M\xC3\xBCller/\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0/\xF0\x9F\x9A\x9B/Dirt Town";
+    EXPECT_TRUE(utf8_to_wide(path, wide, sizeof(wide) / sizeof(wide[0])));
+    EXPECT_TRUE(wide_to_utf8(wide, back, sizeof(back)));
+    EXPECT_TRUE(str_eq(back, path));
+    EXPECT_TRUE(!utf8_to_wide("\xC0\x80", wide, 16));
+    EXPECT_TRUE(!utf8_to_wide("\xF4\x90\x80\x80", wide, 16));
+}
+
 } // namespace
 
 int main() {
@@ -682,6 +796,7 @@ int main() {
     test_handle_map_and_pass_tracker();
     test_geo_bake_subdivided_unit_cube();
     test_geo_bake_concave_l_bracket();
+    test_cb3_dirty_cache_and_utf8();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED %d assertions\n", g_failures);

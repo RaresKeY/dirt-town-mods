@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Standalone installer for Dirt Town Materials & Shaders (unified runtime + 1K PBR + procedural shaders).
 
-Reconstructs modified DXIL shaders locally from the player's own Steam installation using
-verified DTDP0001 bit-shifted deltas without modifying any stock game file on disk.
+Requires only the Python 3.10+ standard library. Reconstructs modified DXIL shaders locally from
+the player's own Steam installation using verified DTDP0001 bit-shifted deltas without modifying
+any stock game file on disk.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -32,8 +34,11 @@ PATCH_STEM_RE = re.compile(r"^([a-z0-9][a-z0-9_-]{0,47})(?:\.([0-9]{5,12}))?$")
 
 
 def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -51,6 +56,55 @@ def atomic_copy(src: Path, dst: Path) -> None:
     with src.open("rb") as fin, tmp.open("wb") as fout:
         shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
     os.replace(tmp, dst)
+
+
+def dtmat_expected_data_bytes(width: int, height: int, layers: int, mips: int, arrs: int, version: int) -> int:
+    one_layer = 0
+    mw, mh = width, height
+    for _ in range(mips):
+        if version == 2:
+            one_layer += ((mw + 3) // 4) * ((mh + 3) // 4) * 16
+        else:
+            one_layer += mw * mh * 4
+        if mw > 1:
+            mw >>= 1
+        if mh > 1:
+            mh >>= 1
+    return one_layer * layers * arrs
+
+
+def validate_dtmat_file(atlas: Path) -> dict[str, int]:
+    if not atlas.is_file():
+        raise FileNotFoundError(f"Missing GPU material atlas: {atlas}")
+    size = atlas.stat().st_size
+    if size < 32:
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    with atlas.open("rb") as f:
+        hdr = f.read(32)
+    magic, ver, w, h, layers, mips, arrs, data_bytes = struct.unpack("<4s7I", hdr)
+    if (
+        magic != b"DTMT"
+        or ver not in (1, 2)
+        or w < 16
+        or w > 2048
+        or w != h
+        or (w & (w - 1)) != 0
+        or not (16 <= layers <= 32)
+        or arrs != 2
+        or mips != w.bit_length()
+        or data_bytes != dtmat_expected_data_bytes(w, h, layers, mips, arrs, ver)
+        or data_bytes + 32 != size
+    ):
+        raise ValueError(f"Invalid materials.dtmat header in {atlas}")
+    return {
+        "version": ver,
+        "width": w,
+        "height": h,
+        "layers": layers,
+        "mip_levels": mips,
+        "array_count": arrs,
+        "data_bytes": data_bytes,
+    }
 
 
 def select_patches(patches_dir: Path, stock_shaders_dir: Path, build_id: str) -> dict[str, Path]:
@@ -77,6 +131,14 @@ def select_patches(patches_dir: Path, stock_shaders_dir: Path, build_id: str) ->
     return selected
 
 
+def clean_stale_dxil(shaders_dir: Path, keep_stems: set[str]) -> None:
+    if not shaders_dir.is_dir() or shaders_dir.is_symlink():
+        return
+    for existing in list(shaders_dir.glob("*.dxil")):
+        if existing.stem not in keep_stems and not existing.is_dir():
+            existing.unlink()
+
+
 def reconstruct_dir(patches_dir: Path, stock_shaders_dir: Path, out_shaders_dir: Path, build_id: str) -> int:
     selected = select_patches(patches_dir, stock_shaders_dir, build_id)
     out_shaders_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +146,7 @@ def reconstruct_dir(patches_dir: Path, stock_shaders_dir: Path, out_shaders_dir:
         stock_file = stock_shaders_dir / f"{stem}.dxil"
         out_bytes = dxilpatch.apply_dxil_patch(stock_file.read_bytes(), patch_file.read_bytes())
         atomic_write(out_shaders_dir / f"{stem}.dxil", out_bytes)
+    clean_stale_dxil(out_shaders_dir, set(selected.keys()))
     return len(selected)
 
 
@@ -98,25 +161,49 @@ def install(game_dir: Path) -> None:
         raise ValueError(f"Expected stock Dirt Town build {BUILD_ID} or 27140130 dirttown.exe")
 
     dll = HERE / DLL_NAME
+    manifest = HERE / "mod.json"
     if not dll.is_file():
         raise FileNotFoundError(f"Missing {DLL_NAME} in {HERE}")
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Missing mod.json in {HERE}")
+
+    src_atlas = HERE / "materials.dtmat"
+    has_atlas = src_atlas.is_file()
+    if has_atlas:
+        validate_dtmat_file(src_atlas)
 
     dst = game_dir / "mods" / MOD_ID
     stock_shaders = game_dir / "shaders"
-    n_pbr = reconstruct_dir(HERE / "patches", stock_shaders, dst / "shaders", build_id)
-    n_proc = 0
-    if (HERE / "patches_procedural").is_dir():
-        n_proc = reconstruct_dir(HERE / "patches_procedural", stock_shaders, dst / "shaders_procedural", build_id)
+    n_pbr = 0
+    if (HERE / "patches").is_dir() and any((HERE / "patches").glob("*.dxilpatch")):
+        n_pbr = reconstruct_dir(HERE / "patches", stock_shaders, dst / "shaders", build_id)
+    else:
+        clean_stale_dxil(dst / "shaders", set())
 
-    atomic_write(dst / "mod.json", (HERE / "mod.json").read_bytes())
+    n_proc = 0
+    if (HERE / "patches_procedural").is_dir() and any((HERE / "patches_procedural").glob("*.dxilpatch")):
+        n_proc = reconstruct_dir(HERE / "patches_procedural", stock_shaders, dst / "shaders_procedural", build_id)
+    else:
+        clean_stale_dxil(dst / "shaders_procedural", set())
+
+    atomic_write(dst / "mod.json", manifest.read_bytes())
     atomic_write(dst / DLL_NAME, dll.read_bytes())
-    if (HERE / "materials.dtmat").is_file():
-        atomic_copy(HERE / "materials.dtmat", dst / "materials.dtmat")
-    print(f"Installed {MOD_ID} (build {build_id}, {n_pbr} PBR + {n_proc} procedural shaders + 1K atlas) -> {dst}")
+    dst_atlas = dst / "materials.dtmat"
+    if has_atlas:
+        atomic_copy(src_atlas, dst_atlas)
+    elif dst_atlas.exists() or dst_atlas.is_symlink():
+        dst_atlas.unlink()
+
+    atlas_note = " + 1K atlas" if has_atlas else ""
+    print(f"Installed {MOD_ID} (build {build_id}, {n_pbr} PBR + {n_proc} procedural shaders{atlas_note}) -> {dst}")
+    if not (game_dir / "version.dll").is_file():
+        print("Note: Install Dirt Town Native Mod Loader (version.dll) into the game folder to activate plugins.")
 
 
 def uninstall(game_dir: Path) -> None:
     dst = game_dir.expanduser().resolve() / "mods" / MOD_ID
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to remove symlinked mod directory: {dst}")
     if dst.is_dir():
         shutil.rmtree(dst)
         print(f"Removed {dst}")
@@ -124,17 +211,49 @@ def uninstall(game_dir: Path) -> None:
         print(f"Not installed in {dst}")
 
 
+def status(game_dir: Path) -> None:
+    game_dir = game_dir.expanduser().resolve()
+    exe = game_dir / "dirttown.exe"
+    if not exe.is_file():
+        raise FileNotFoundError(f"dirttown.exe not found in {game_dir}")
+    bid = KNOWN_EXE_SHAS.get(sha256_file(exe))
+    dst = game_dir / "mods" / MOD_ID
+    pbr_count = len(list((dst / "shaders").glob("*.dxil"))) if (dst / "shaders").is_dir() else 0
+    proc_count = len(list((dst / "shaders_procedural").glob("*.dxil"))) if (dst / "shaders_procedural").is_dir() else 0
+    atlas_state = "not present"
+    atlas_path = dst / "materials.dtmat"
+    if atlas_path.is_file():
+        try:
+            meta = validate_dtmat_file(atlas_path)
+            fmt = "BC7" if meta["version"] == 2 else "RGBA8"
+            atlas_state = f"valid ({meta['width']}x{meta['height']}x{meta['layers']} {fmt})"
+        except ValueError:
+            atlas_state = "invalid/corrupted"
+    print(f"Game folder     : {game_dir}")
+    print(f"dirttown.exe    : {'stock build ' + bid if bid else 'other build'}")
+    print(f"Runtime host    : {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
+    print(f"Materials plugin: {'installed' if (dst / DLL_NAME).is_file() else 'not installed'}")
+    print(f"Reconstructed   : {pbr_count} PBR, {proc_count} procedural shaders")
+    print(f"GPU atlas       : {atlas_state}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("install", "uninstall"):
+    for name in ("install", "uninstall", "status"):
         p = sub.add_parser(name)
         p.add_argument("--game", type=Path, required=True, help="Path to Steam Dirt Town folder")
     args = parser.parse_args()
-    if args.cmd == "install":
-        install(args.game)
-    else:
-        uninstall(args.game)
+    try:
+        if args.cmd == "install":
+            install(args.game)
+        elif args.cmd == "uninstall":
+            uninstall(args.game)
+        else:
+            status(args.game)
+    except (OSError, ValueError) as err:
+        print(f"Error: {err}", file=sys.stderr)
+        return 1
     return 0
 
 

@@ -9,13 +9,13 @@ Defaults world black ink outlines to **Off** on fresh installs (with a zero-cost
 ## Features
 
 - **Off by Default**: Starts with world outlines **Off** when no `settings.outlines.toml` or `DT_OUTLINES` override is present.
-- **Live Graphics Toggle**: Adds an **Outlines** (`Off` / `On`) dropdown to **Settings → Graphics** that switches on the next frame with zero shader reload or stutter, persisted atomically to `settings.outlines.toml` beside `settings.machine.toml`.
+- **Live Synchronized UI**: Adds an **Outlines** (`Off` / `On`) dropdown to both **Settings → Graphics** and **ESC Pause Menu / Main Menu → `MOD SETTINGS` → `OUTLINES`** that switches on the next frame with zero shader reload or stutter, persisted atomically to `settings.outlines.toml` beside `settings.machine.toml`.
 - **Core Outline Pass Optimization (Paths 0–3 + 2Q)**:
   - **Path 0 (`BypassSwap`)**: When Outlines are Off and no hover ring or 3D aim dot is active, skips the GPU outline pass completely (`0 µs`) via an intra-pass `O(1)` render-target pointer swap, restored cleanly at `composite` so temporal upscalers (DLSS/DLAA/FSR) never see a texture swap across frames.
   - **Path 1 (`OffHoverInPlace`)**: When Outlines are Off and a hover ring or 3D aim dot is active, blends only ring/aim-dot pixels directly into the lit target using hardware premultiplied blending (`ONE`, `ONE_MINUS_SRC_ALPHA`) with a single wave-coherent 8-tap gate that discards >99% of pixels without reading the lit color buffer.
   - **Path 2 (`OnNoHoverInPlace`) & Path 2Q (`1-px Quad Shuffle`)**: When Outlines are On, removes the full-screen `lit_tex` read/write copy via in-place hardware premultiplied blending (`lerp(lit, (ink + lit) * 0.35, a) == (0.35 * a) * ink + (1 - 0.65 * a) * lit`), packs a `160 B` precomputed uniform buffer (down from `2128 B`), skips all 4 normal `rsqrt` calls on smooth surfaces with a squared-dot fast reject, discards non-edge pixels before fog/depth-ray math, and automatically selects a dedicated SM 6.2 `QuadReadAcrossX/Y` 3-load pipeline when effective point-clamp width is `±1 px` (1080p & mirrors).
   - **Path 3 (`OnHoverInPlace`)**: Combines the wave-coherent scalar-SSA hover evaluator with the optimized in-place world outline core.
-  - **Cross-Mod Coexistence**: Detects `heavy_shaders.dll` at runtime and keeps Path 0 bypass / Path 1 hover when Off while delegating cleanly to stock/Heavy Shaders when On so custom outline styling stays intact.
+  - **Dynamic Cross-Mod Coexistence**: Queries the `"dt.heavy_shaders"` v1 status service (with legacy `heavy_shaders.dll` module fallback) so Path 0 bypass / Path 1 hover stay active when Off, Heavy Shaders Editorial outline styling stays intact when active, and turning Heavy Shaders to `Master = Off` or `Outline Polish = Stock` restores fast Path 2 / 2Q / 3 pipelines live without restarting.
 - **Launch Overrides**:
   - `DT_OUTLINES=on|off` — overrides config and default-Off policy.
   - `DT_OUTLINE_OPT=on|off` — A/B diagnostic toggle between optimized Paths 0–3 + 2Q (`on`, default) and stock fallback (`off`).

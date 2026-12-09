@@ -129,11 +129,11 @@ float4 main(PSIn pin) : SV_Target0
 
     // Gently preserve bright direct-sunlit yellow/painted highlights while deepening crevices.
     float sunProtect = saturate((lum - 0.45) / 0.90) * 0.28;
-    float aoEff = lerp(1.0, ao, aoStrength * (1.0 - sunProtect));
+    float aoEff = saturate(lerp(1.0, ao, aoStrength * (1.0 - sunProtect)));
     float3 aoTint = aoMultiBounce(aoEff, saturate(cLin));
 
     cLin *= aoTint;
-    cLin *= lerp(1.0 - 0.32 * contactStrength, 1.0, contact);
+    cLin *= lerp(saturate(1.0 - 0.32 * contactStrength), 1.0, contact);
     cLin += bounceLin * (1.0 - aoEff) * 0.14 * bounceStrength;
 
     float3 outGamma = pow(max(cLin, 0.0), 1.0 / 2.2);

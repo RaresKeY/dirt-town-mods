@@ -10,8 +10,9 @@
  *   - SDL3 GPU vertex input state extension & dual-order per-pass companion VB tracking
  *   - .dtmat v1 (RGBA8) and v2 (BC7) header validation & mip stride helpers
  *   - View_0 projection + view-space sun vector extraction for GTAO & contact shadows
- *   - Deterministic 64x64 2-channel blue-noise LUT generation (Interleaved Gradient Noise)
+ *   - Deterministic 64x64 2-channel toroidal void-and-cluster blue-noise LUT (Ulichney 1993)
  *   - O(1) open-addressed HandleMap with backward-shift deletion (Knuth Algorithm R)
+ *   - Lightweight "dt.heavy_shaders" v1 status service ABI & cb3 dirty-tracking cache
  */
 
 #include <stddef.h>
@@ -21,17 +22,20 @@
 extern "C" {
 #endif
 
-#define DT_VEHICLE_OPT_SERVICE_NAME "dt.vehicle_opt"
-#define DT_VEHICLE_OPT_ABI_VERSION 1u
+#define DT_HEAVY_SHADERS_SERVICE_NAME "dt.heavy_shaders"
+#define DT_HEAVY_SHADERS_ABI_VERSION 1u
 
-typedef struct DtVehicleOptService {
+typedef struct DtHeavyShadersService {
     uint32_t abi_version;
-    uint32_t (*get_baked_binding)(void* device, void** out_tex, void** out_sampler);
-} DtVehicleOptService;
+    uint32_t struct_size;
+    uint8_t (*is_outline_polish_active)(void);
+} DtHeavyShadersService;
 
 #ifdef __cplusplus
 }
 #endif
+
+static_assert(sizeof(DtHeavyShadersService) == 16);
 
 namespace dt_heavy {
 
@@ -126,6 +130,68 @@ struct HeavyConfig {
     WorldMode world_mode;
     OutlineMode outline_mode;
     uint8_t reserved;
+    float spec_strength;    // [0.0..1.5], default 1.0 -> cb3 HeavyParams.spec_strength
+    float ao_strength;      // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.ao_strength
+    float contact_strength; // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.contact_strength
+    float bounce_strength;  // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.bounce_strength
+};
+
+inline constexpr float kStrengthMin = 0.0f;
+inline constexpr float kStrengthMax = 1.5f;
+
+inline constexpr float clamp_strength(float v) {
+    if (!(v >= kStrengthMin)) // catches NaN and negative values
+        return kStrengthMin;
+    return v > kStrengthMax ? kStrengthMax : v;
+}
+
+inline constexpr bool is_outline_polish_active(const HeavyConfig& cfg) {
+    return cfg.master_enable != 0u && cfg.outline_mode == outline_editorial;
+}
+
+inline constexpr bool is_scene_render_pass(uint32_t num_color, const void* depth_target) {
+    return num_color > 0u && depth_target != nullptr;
+}
+
+struct PostApplyStrengths {
+    float ao_strength;
+    float contact_strength;
+    float bounce_strength;
+};
+
+inline constexpr PostApplyStrengths build_post_apply_strengths(const HeavyConfig& cfg) {
+    if (cfg.master_enable == 0u || cfg.gtao_mode == gtao_off)
+        return {0.0f, 0.0f, 0.0f};
+    return {
+        clamp_strength(cfg.ao_strength),
+        clamp_strength(cfg.contact_strength),
+        clamp_strength(cfg.bounce_strength),
+    };
+}
+
+inline constexpr bool any_post_apply_strength_active(const PostApplyStrengths& s) {
+    return s.ao_strength > 0.001f || s.contact_strength > 0.001f || s.bounce_strength > 0.001f;
+}
+
+// Per-command-buffer cb3 dirty-tracking cache to avoid redundant SDL_PushGPUFragmentUniformData calls.
+struct ParamsPushCache {
+    void* last_cmd;
+    uint32_t last_seq;
+
+    void reset() {
+        last_cmd = nullptr;
+        last_seq = 0u;
+    }
+
+    bool should_push(void* cmd, uint32_t seq, bool force = false) {
+        if (!cmd)
+            return false;
+        if (!force && last_cmd == cmd && last_seq == seq)
+            return false;
+        last_cmd = cmd;
+        last_seq = seq;
+        return true;
+    }
 };
 
 struct DtMatHeader {
@@ -219,12 +285,15 @@ void str_copy(char* dst, size_t cap, const char* src);
 void str_copy_n(char* dst, size_t cap, const char* src, size_t n);
 bool str_append(char* dst, size_t cap, const char* src);
 bool str_append_uint(char* dst, size_t cap, uint32_t value);
+bool utf8_to_wide(const char* src, char16_t* dst, size_t dst_cap);
+bool wide_to_utf8(const char16_t* src, char* dst, size_t dst_cap);
 bool is_safe_id(const char* s);
 
 void default_config(HeavyConfig& cfg);
 void apply_preset(HeavyConfig& cfg, HeavyPreset preset);
 HeavyPreset detect_preset(const HeavyConfig& cfg);
 HeavyParams build_heavy_params(const HeavyConfig& cfg);
+void format_strength_label(float strength, char* out, size_t cap);
 
 const char* preset_label(HeavyPreset preset);
 const char* gtao_mode_label(GtaoMode mode);
@@ -308,7 +377,7 @@ inline constexpr bool is_supported_extra_samplers(uint32_t stock_samplers, uint3
 
 GtaoCameraParams extract_view_proj_params(const float* view_cb);
 
-// Fills a 64x64 RGBA8 buffer (64*64*4 bytes) with deterministic 2-channel blue-noise (IGN) in RG.
+// Fills a 64x64 RGBA8 buffer (64*64*4 bytes) with the 2-channel toroidal Ulichney 1993 void-and-cluster blue-noise LUT in RG.
 void generate_blue_noise_64x64_rgba8(uint8_t* out_rgba, size_t out_bytes);
 
 // Fixed-capacity open-addressed hash table with backward-shift deletion (Knuth Algorithm R).

@@ -2,7 +2,7 @@
 
 ## 1. Scope & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`.
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for Windows/Steam paths and includes `"dt_vehicle_opt_api.h"` directly.
 
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas.
 - **Clean-room embedded screen-space passes**: all four SM 6.2 screen-space HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) are authored clean-room under `mods/heavy-shaders/shaders/`, compiled via DXC at build time, and embedded directly into `heavy_shaders.dll` (zero runtime `.dxil` files for Pass D).
@@ -10,7 +10,7 @@ Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/
 ## 2. Shared Interface Contracts
 
 ### `HeavyParams` (`cb3, space3`, 32 bytes)
-Pushed to fragment uniform slot `3` via `SDL_PushGPUFragmentUniformData` before `SDL_BeginGPURenderPass` and again right before `stock_post` (so every patched vehicle, world, and `outline_fs` shader receives live 1-frame updates):
+Pushed to fragment uniform slot `3` via `SDL_PushGPUFragmentUniformData` on 3D scene render passes (`num_color > 0 && depth_target != nullptr`) and before `stock_post` using a per-command-buffer `(last_cmd, last_seq)` dirty cache (`ParamsPushCache`, invalidated after `stock_post` so pooled next-frame command buffers re-push fresh state while skipping redundant pushes on the same command buffer and non-scene passes):
 
 | Offset | Field | Meaning |
 |---|---|---|
@@ -20,8 +20,11 @@ Pushed to fragment uniform slot `3` via `SDL_PushGPUFragmentUniformData` before 
 | `12` | `pbr_relight` | `0.0` (Off) or `1.0` (On) |
 | `16` | `world_strength` | `0.0` (Stock World) or `1.0` (Cohesive 1K World) |
 | `20` | `outline_interior` | `1.0` (Stock) or `0.45` (Editorial Polish) |
-| `24` | `spec_strength` | `1.0` default |
+| `24` | `spec_strength` | User-tunable specular strength `[0.0..1.5]`, `1.0` default |
 | `28` | `reserved` | `0.0` |
+
+### `"dt.heavy_shaders"` v1 Status Service
+Registered via `DtHostApi::register_service("dt.heavy_shaders", 1, &vtable)` with `struct DtHeavyShadersService { uint32_t abi_version; uint32_t struct_size; uint8_t (*is_outline_polish_active)(void); }`. Backed by a lock-free atomic flag returning `1` iff `master_enable != 0 && outline_mode == outline_editorial`, allowing `outlines.dll` to switch live back to its fast Path 2/2Q/3 pipelines whenever Heavy Shaders is set to `Master = Off` or `Outline Polish = Stock` without restarting the game.
 
 ### DXBC `PSV0` Reflection (`parse_dxil_psv0_resources`)
 In `SDL_CreateGPUShader` for DXIL fragment shaders, parses `PSV0` for BOTH:
@@ -51,13 +54,12 @@ struct GeoVert8 {
 
 ## 4. Pass D — Embedded Screen-Space GTAO, Contact Shadows & Colored Bounce
 
-- Hooked at `scene_post_call` (`0xC2B051 -> 0xC11570` on `27184849`; `0xBE46F7 -> 0xBCBC90` on `27140130`), running prior to `dlss`/`fsr` and `stock_post` (`outline_fs`/bloom/FXAA).
-- Idempotent `depth_tex` preservation patches (`0xBEB301`/`0xBA5771` `4->5` `SAMPLER`; `0xC0B044`/`0xBC57C4` `1->0` `STORE`).
-- **0.00 ms bypass**: skipped completely when `Master Enable = Off` or `GTAO & Contact = Off`.
+- Hooked at `scene_post_call` (`0xC2B051 -> 0xC11570` on `27184849`; `0xBE46F7 -> 0xBCBC90` on `27140130`), running prior to `dlss`/`fsr` and `stock_post` (`outline_fs`/bloom/FXAA). Reads `nd_tex` (view-space normal + linear depth) and `scene_tex` directly without touching `depth_tex` (no `depth_usage` / `depth_store` byte patches, avoiding unnecessary full-res `D32_FLOAT` store bandwidth when `dlss`/`fsr` are not enabled).
+- **0.00 ms bypass**: skipped completely when `Master Enable = Off`, `GTAO & Contact = Off`, or all three Pass D strengths (`ao_strength`, `contact_strength`, `bounce_strength`) are `0.0`.
 - **Pipeline** (when active):
-  1. `gtao_main.hlsl` (`cs_6_2`, 8×8, half-res for Fast/High, full-res for Ultra): reads `nd_tex`, `scene_tex`, and deterministic 64×64 2-channel IGN blue-noise LUT; computes exact slice-normalized Jimenez GTAO (`2×4` Fast/Ultra, `3×4` High, `R = 1.30 m`, grass attenuation `0.35`, using Abramowitz & Stegun minimax `fastAcos` with 0 SFU `acos` ops), 5-step sun contact shadows (`0.05..0.45 m`), and 1-tap linear-decoded colored diffuse bounce into two `RGBA16F` UAVs.
+  1. `gtao_main.hlsl` (`cs_6_2`, 8×8, half-res for Fast/High, full-res for Ultra): reads `nd_tex`, `scene_tex`, and the precomputed 64×64 2-channel toroidal void-and-cluster blue-noise LUT (`Ulichney 1993`, `sigma=1.9`, `src/blue_noise_64.h`) animated temporally across frames via toroidal offset `(px + uint2(frame * 27u, frame * 43u)) & 63u` from `aoParams.w`; computes exact slice-normalized Jimenez GTAO (`2×4` Fast/Ultra, `3×4` High, `R = 1.30 m`, grass attenuation `0.35`, using Abramowitz & Stegun minimax `fastAcos` with 0 SFU `acos` ops), 5-step sun contact shadows (`0.05..0.45 m`), and 1-tap linear-decoded colored diffuse bounce into two `RGBA16F` UAVs.
   2. `gtao_bilateral.hlsl` (`cs_6_2`, H + V): 5-tap cross-bilateral filter using a cooperative `groupshared` LDS tile cache (`12×8` H / `8×12` V, `3.84 KB`/group, cutting `SampleLevel` from `16` to `7`) with depth (`exp(-|dz| / (0.015*z + 0.02))`) and normal (`pow(saturate(N·N0), 8)`) edge-stopping.
-  3. `SDL_CopyGPUTextureToTexture` (`scene_tex -> scene_copy_tex`) + fullscreen `fullscreen_vs.hlsl`/`heavy_post_apply.hlsl` pass into `scene_tex` (`LOADOP_DONT_CARE`, `STOREOP_STORE`): `GatherBlue` flat-surface depth check (2 hardware bilinear taps + 0 `exp()` on flat surfaces, exact 4-tap bilateral fallback on depth silhouettes), gamma-2.2 → linear decode, Jimenez multi-bounce colored AO with sunlit highlight protection, contact shadow darkening, bounce lift, linear → gamma-2.2 re-encode, and bit-for-bit sky passthrough.
+  3. `SDL_CopyGPUTextureToTexture` (`scene_tex -> scene_copy_tex`) + fullscreen `fullscreen_vs.hlsl`/`heavy_post_apply.hlsl` pass into `scene_tex` (`LOADOP_DONT_CARE`, `STOREOP_STORE`): `GatherBlue` flat-surface depth check (2 hardware bilinear taps + 0 `exp()` on flat surfaces, exact 4-tap bilateral fallback on depth silhouettes), gamma-2.2 → linear decode, Jimenez multi-bounce colored AO with sunlit highlight protection, contact shadow darkening, bounce lift scaled by live `PostApplyCB` strengths (`ao_strength`, `contact_strength`, `bounce_strength` in `[0.0..1.5]`), linear → gamma-2.2 re-encode, and bit-for-bit sky passthrough.
 
 ### GPU Optimization Invariants & Benchmarking
 - **Branch-free inner shader paths**: patched vehicle shaders (`mesh_fs`, `part_fs`, etc.) use 6-tap triplanar on primary finish + dominant-plane planar sampling on wear (`2` taps) and chrome (`1` tap) (`19 -> 10` total `SampleGrad` ops, `-50%` on heavy helper); terrain/sheet/rock use hex-tiling on primary + planar on secondary blend (`13 -> 9` `SampleGrad`); `tree_fs`/`tree_fade_fs` use planar sampling (`13 -> 5` `SampleGrad`). Only warp-uniform `cb3` early-outs (`hp_weights.x <= 0.001` and `hp_extra.x <= 0.001`) branch, avoiding Turing warp divergence and VGPR pressure regressions while giving near-zero overhead when toggled `Off` or `Target Look`.
@@ -67,12 +69,11 @@ struct GeoVert8 {
 
 - Synchronized controls in **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS**, saved atomically to `<game_dir>/dt_heavy_shaders.toml`, overrideable via `DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off`.
 - Presets: `Full Heavy` *(default)*, `Target Look (Stock Foliage)`, `Vehicles + AO`, `Vehicles Only`, `Off (Stock)`.
-- Instant 1-frame updates via `cb3` for `Master`, `GTAO`, `Vehicle PBR`, `Edge Wear`, `Glass Polish`, and `Outline Polish`; only `World Materials` changes schedule a frame-boundary `ReloadSceneShaders` at `ImGui::Render`.
+- Compact strength tuning controls in **MOD SETTINGS → HEAVY SHADERS** (`Specular Strength`, `GTAO Strength`, `Contact Shadows`, `Color Bounce`; `0%` / `50%` / `100%` / `150%` plus arbitrary `[0.0..1.5]` floats persisted in `dt_heavy_shaders.toml` as `spec_strength`, `ao_strength`, `contact_strength`, `bounce_strength`).
+- Instant 1-frame updates via `cb3` / `PostApplyCB` for `Master`, `GTAO`, `Vehicle PBR`, `Edge Wear`, `Glass Polish`, `Outline Polish`, and all four tuning strengths; only `World Materials` changes schedule a frame-boundary `ReloadSceneShaders` at `ImGui::Render`.
 
 | Hook / Patch | Type | Build `27184849` | Build `27140130` |
 |---|---|---|---|
-| `depth_tex` usage (`4 -> 5`) | `patch_bytes` (idempotent) | `0xBEB301` | `0xBA5771` |
-| `depth_tex` store (`1 -> 0`) | `patch_bytes` (idempotent) | `0xC0B044` | `0xBC57C4` |
 | `UploadMeshToGPU -> UploadBuffer(verts)` | `hook_call` (chained) | `0xBF6AEE -> 0x13563C0` | `0xBB0F6E -> 0x12E3580` |
 | `UploadMeshToGPU -> UploadBuffer(indices)` | `hook_call` (chained) | `0xBF6B14 -> 0x13563C0` | `0xBB0F94 -> 0x12E3580` |
 | `ReadShader` (×2) | `hook_call` (chained) | `0x1358117`, `0x135824D -> 0x13577C0` | `0x12E5137`, `0x12E525D -> 0x12E47E0` |

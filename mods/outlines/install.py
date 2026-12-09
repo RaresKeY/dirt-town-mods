@@ -24,8 +24,11 @@ HERE = Path(__file__).resolve().parent
 
 
 def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def atomic_write(path: Path, data: bytes) -> None:

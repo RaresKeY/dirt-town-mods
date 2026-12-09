@@ -23,6 +23,7 @@
     "atlas": "materials.dtmat",
     "priority": 100
   },
-  "conflicts": [],
+  "conflicts": ["heavy-shaders"],
+  "recommended": ["vehicle-optimization"],
   "providers": []
 }
