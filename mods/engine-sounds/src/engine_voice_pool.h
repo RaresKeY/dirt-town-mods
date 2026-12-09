@@ -374,15 +374,15 @@ struct EngineVoicePool {
             c.shift_up_frac = 0.93f; c.shift_cut_s = 0.08f;
             add("dirtbike_450_4t", c);
         }
-        // 11: dozer_liebherr_v8 (Heavy hydrostatic V8 turbo crawler dozer — steady governed RPM + breathy turbo wind-up)
+        // 11: dozer_liebherr_v8 (Heavy hydrostatic V8 turbo crawler dozer — chugging 800 RPM idle, cavernous muffler & breathy turbo wind-up)
         {
             dt_eng::EngineConfig c{};
-            c.idle_rpm = 840.0f; c.mid_anchor_rpm = 1160.0f; c.high_anchor_rpm = 1480.0f; c.redline_rpm = 1600.0f;
-            c.crank_rpm = 220.0f; c.cvt_engage_rpm = 1320.0f; c.cvt_shift_rpm = 1480.0f; c.top_speed_mps = 3.4f;
-            c.max_boost_psi = 26.0f; c.turbo_spool_rate = 1.65f; c.spool_up_rate = 3.4f; c.engine_brake_rate = 2.4f;
+            c.idle_rpm = 800.0f; c.mid_anchor_rpm = 1200.0f; c.high_anchor_rpm = 1560.0f; c.redline_rpm = 1680.0f;
+            c.crank_rpm = 225.0f; c.cvt_engage_rpm = 1340.0f; c.cvt_shift_rpm = 1560.0f; c.top_speed_mps = 3.4f;
+            c.max_boost_psi = 26.0f; c.turbo_spool_rate = 1.55f; c.spool_up_rate = 3.4f; c.engine_brake_rate = 2.4f;
             c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::HydrostaticGovernor;
             c.num_gears = 2; c.gear_ratios[0] = 2.2f; c.gear_ratios[1] = 1.2f;
-            c.shift_up_frac = 0.94f; c.shift_cut_s = 0.16f; c.load_rpm_surge = 150.0f;
+            c.shift_up_frac = 0.94f; c.shift_cut_s = 0.16f; c.load_rpm_surge = 155.0f;
             add("dozer_liebherr_v8", c);
         }
     }
