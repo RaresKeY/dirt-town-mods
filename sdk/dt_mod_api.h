@@ -47,11 +47,34 @@ typedef void (*DtGraphicsRowFn)(void* settings_ptr, float row_height, void* user
 typedef void (*DtModSettingsSectionFn)(float row_height, void* user_data);
 typedef void (*DtPostInitFn)(void* user_data);
 
+enum DtModSkipReason DT_ENUM_U32 {
+    DT_MOD_SKIP_NONE = 0u,
+    DT_MOD_SKIP_DISABLED = 1u,
+    DT_MOD_SKIP_UNSUPPORTED_BUILD = 2u,
+    DT_MOD_SKIP_CONFLICT = 3u,
+    DT_MOD_SKIP_MISSING_REQUIREMENT = 4u,
+    DT_MOD_SKIP_CYCLE = 5u,
+    DT_MOD_SKIP_INIT_FAILED = 6u,
+    DT_MOD_SKIP_MISSING_PROVIDER = 7u,
+};
+
 typedef struct DtModChoice {
     const char* id;
     const char* name;
     uint8_t enabled;
 } DtModChoice;
+
+typedef struct DtModStatus {
+    const char* id;
+    const char* name;
+    uint8_t enabled;
+    uint8_t loaded;
+    uint8_t skip_reason;
+    uint8_t reserved0;
+    const char* detail;
+    const char* requires_csv;
+    const char* conflicts_csv;
+} DtModStatus;
 
 typedef struct DtHostApi {
     uint32_t api_version;
@@ -158,6 +181,20 @@ typedef struct DtHostApi {
         DtPostInitFn callback,
         void* user_data
     );
+
+    /* Optional ABI v1 tail (after register_post_init). Check DT_HOST_HAS_FIELD before using it.
+     * Extended mod-control helpers so in-game mod menus can show runtime skip/load status,
+     * dependency/conflict metadata, detailed validation error text, and avoid overlapping the
+     * native MOD SETTINGS modal. */
+    bool (*read_mod_status)(size_t index, DtModStatus* out_status);
+    uint32_t (*save_mod_choices_ex)(
+        const uint8_t* enabled,
+        size_t count,
+        char* detail_out,
+        size_t detail_cap
+    );
+    bool (*is_mod_settings_open)(void);
+    void (*set_mod_settings_open)(uint8_t open);
 } DtHostApi;
 
 #undef DT_ENUM_U32
