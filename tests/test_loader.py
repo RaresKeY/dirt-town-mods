@@ -2265,6 +2265,260 @@ class TestLoader(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symlink"):
                 core._parse_mod_media({"cover": "media/link.png"}, bad_dir, bad_dir.resolve(), "test")
 
+    def test_incremental_deploy_skips_unchanged_and_invalidates_on_change(self) -> None:
+        import time
+        import dxilpatch
+
+        stock_exe = b"SYNTH_STOCK_EXE_INCR_" + bytes(range(256)) * 4
+        stock_exe_sha = sha256_bytes(stock_exe)
+        stock_pack = b"DIGP_STOCK_PACK_INCR_" + b"\x42" * 512
+        stock_terrain = b"DXBC" + bytes((i * 23 + 3) & 0xFF for i in range(512))
+        stock_mesh = b"DXBC" + bytes((i * 41 + 11) & 0xFF for i in range(512))
+        target_terrain = b"DXBC" + b"MOD_TERRAIN_V1___" + stock_terrain[21:]
+        target_mesh_v1 = b"DXBC" + b"MOD_MESH_V1______" + stock_mesh[21:]
+        target_mesh_v2 = b"DXBC" + b"MOD_MESH_V2_NEW__" + stock_mesh[21:]
+        terrain_patch = dxilpatch.build_dxil_patch(stock_terrain, target_terrain)
+        mesh_patch_v1 = dxilpatch.build_dxil_patch(stock_mesh, target_mesh_v1)
+        mesh_patch_v2 = dxilpatch.build_dxil_patch(stock_mesh, target_mesh_v2)
+
+        # Synthetic valid DTMT v2 (BC7) 16x16x16 atlas.
+        mips = 5
+        one_layer = sum(((max(1, 16 >> m) + 3) // 4) ** 2 * 16 for m in range(mips))
+        atlas_payload_sz = one_layer * 16 * 2
+        atlas_bytes = struct.pack("<4s7I", b"DTMT", 2, 16, 16, 16, mips, 2, atlas_payload_sz) + (b"\x5A" * atlas_payload_sz)
+
+        host_bytes = make_synthetic_win64_dll(b"HOST_INCR_V1")
+        provider_bytes = b"SYNTH_NVNGX_INCR_" + (b"\x3C" * 4096)
+
+        def age_back(path: Path, seconds: int = 60) -> None:
+            t_ns = time.time_ns() - seconds * 1_000_000_000
+            os.utime(path, ns=(t_ns, t_ns))
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(core, "STOCK_EXE_SHA256", stock_exe_sha), \
+             patch.dict(core.KNOWN_STOCK_BUILDS, {stock_exe_sha: ("27184849", core.STOCK_MANIFEST)}, clear=True):
+            root = Path(td)
+            kit_dir = root / "kit"
+            loader_dir = root / "loader_cfg"
+            data_dir = root / "data"
+            game_dir = root / "Dirt Town"
+            for d in (kit_dir / "runtime", loader_dir, data_dir, game_dir / "shaders"):
+                d.mkdir(parents=True)
+
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            stock_files = {
+                "dirttown.exe": stock_exe,
+                "data.pack": stock_pack,
+                "shaders/terrain_fs.dxil": stock_terrain,
+                "shaders/mesh_fs.dxil": stock_mesh,
+            }
+            for rel_name, payload in stock_files.items():
+                (game_dir / rel_name).write_bytes(payload)
+            (loader_dir / core.STOCK_MANIFEST).write_text(
+                "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(stock_files.items())),
+                encoding="utf-8",
+            )
+
+            prov_src = root / "nvngx_dlss.dll"
+            prov_src.write_bytes(provider_bytes)
+
+            # Import DLSS plugin (with provider) + hybrid Materials plugin/shader pack (with atlas + 2 patches + 2 assets).
+            dlss_zip = root / "dlss.zip"
+            make_synthetic_plugin_zip(
+                dlss_zip, "dlss", "Dirt Town DLSS", "dlss.dll", stock_exe_sha, priority=65, provider_bytes=provider_bytes
+            )
+            pkg_dlss = core.import_mod_zip(dlss_zip, data_dir)
+
+            mat_manifest = {
+                "schema": 2,
+                "id": "materials",
+                "name": "Materials",
+                "version": "1.0.0",
+                "summary": "Hybrid shader pack + assets",
+                "steam_app_id": "5275590",
+                "steam_build_id": "27184849",
+                "stock_exe_sha256": stock_exe_sha,
+                "plugin": {"dll": "materials.dll", "abi_version": 1, "priority": 60},
+                "shader_pack": {"patches_dir": "patches", "atlas": "materials.dtmat", "priority": 100},
+                "assets": ["assets/bank_01.wav", "assets/bank_02.wav"],
+                "conflicts": [],
+                "providers": [],
+            }
+            mat_zip = root / "materials.zip"
+            with zipfile.ZipFile(mat_zip, "w") as zf:
+                zf.writestr("mod.json", json.dumps(mat_manifest))
+                zf.writestr("materials.dll", make_synthetic_win64_dll(b"MAT_INCR"))
+                zf.writestr("patches/terrain_fs.dxilpatch", terrain_patch)
+                zf.writestr("patches/mesh_fs.dxilpatch", mesh_patch_v1)
+                zf.writestr("materials.dtmat", atlas_bytes)
+                zf.writestr("assets/bank_01.wav", b"RIFF_BANK_01_V1")
+                zf.writestr("assets/bank_02.wav", b"RIFF_BANK_02_V1")
+            pkg_mat = core.import_mod_zip(mat_zip, data_dir)
+
+            # 1. Racily-clean stock guard: freshly created stock files (<2s old) are NOT stat-cached,
+            #    so even a same-length in-place overwrite with an identical mtime_ns is caught immediately.
+            st1 = core.deploy_to_steam(
+                game_dir, [pkg_dlss, pkg_mat], kit_dir, data_dir, loader_dir,
+                provider_paths={"ngx": prov_src}, verify_depot=True,
+            )
+            self.assertEqual(st1["stock_fingerprints"], {})
+
+            mesh_stock_path = game_dir / "shaders/mesh_fs.dxil"
+            orig_st = mesh_stock_path.stat()
+            tampered_same_len = bytes([stock_mesh[0] ^ 0xFF]) + stock_mesh[1:]
+            mesh_stock_path.write_bytes(tampered_same_len)
+            os.utime(mesh_stock_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            with self.assertRaisesRegex(ValueError, "verification failed.*mesh_fs"):
+                core.deploy_to_steam(
+                    game_dir, [pkg_dlss, pkg_mat], kit_dir, data_dir, loader_dir,
+                    provider_paths={"ngx": prov_src}, verify_depot=True,
+                )
+            mesh_stock_path.write_bytes(stock_mesh)
+
+            # 2. Age stock files past the 2s racily-clean window (simulating a real Steam install),
+            #    run one deploy to populate stock_fingerprints, then verify repeated Apply skips EVERYTHING.
+            for rel_name in stock_files:
+                age_back(game_dir / rel_name, seconds=60)
+            st2 = core.deploy_to_steam(
+                game_dir, [pkg_dlss, pkg_mat], kit_dir, data_dir, loader_dir,
+                provider_paths={"ngx": prov_src}, verify_depot=True,
+            )
+            self.assertEqual(set(st2["stock_fingerprints"].keys()), set(stock_files.keys()))
+            self.assertIn("nvngx_dlss.dll", st2["provider_fingerprints"])
+            self.assertIn("mods/materials/materials.dtmat", st2["deployed_fingerprints"])
+            self.assertIn("mods/materials/shaders/terrain_fs.dxil", st2["deployed_fingerprints"])
+            self.assertIn("mods/materials/assets/bank_01.wav", st2["deployed_fingerprints"])
+            self.assertIn("version.dll", st2["deployed_fingerprints"])
+
+            tracked_outputs = [
+                game_dir / "version.dll",
+                game_dir / "nvngx_dlss.dll",
+                game_dir / "mods/dlss/dlss.dll",
+                game_dir / "mods/materials/materials.dll",
+                game_dir / "mods/materials/materials.dtmat",
+                game_dir / "mods/materials/shaders/terrain_fs.dxil",
+                game_dir / "mods/materials/shaders/mesh_fs.dxil",
+                game_dir / "mods/materials/assets/bank_01.wav",
+                game_dir / "mods/materials/assets/bank_02.wav",
+            ]
+            snap_before = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in tracked_outputs}
+
+            def count_calls(prov_arg: dict[str, Path | None], *, full_verify: bool = False) -> dict[str, int]:
+                counts = {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 0}
+                orig_sha = core.sha256_file
+                orig_prov = core.read_verified_provider
+                orig_copy = core.atomic_copy_file
+                orig_dxil = core.dxilpatch.apply_dxil_patch
+
+                def w_sha(p: Path) -> str:
+                    counts["sha256"] += 1
+                    return orig_sha(p)
+
+                def w_prov(*a, **kw):
+                    counts["provider_read"] += 1
+                    return orig_prov(*a, **kw)
+
+                def w_copy(*a, **kw):
+                    counts["copy"] += 1
+                    return orig_copy(*a, **kw)
+
+                def w_dxil(*a, **kw):
+                    counts["dxil"] += 1
+                    return orig_dxil(*a, **kw)
+
+                with patch.object(core, "sha256_file", side_effect=w_sha), \
+                     patch.object(core, "read_verified_provider", side_effect=w_prov), \
+                     patch.object(core, "atomic_copy_file", side_effect=w_copy), \
+                     patch.object(core.dxilpatch, "apply_dxil_patch", side_effect=w_dxil):
+                    core.deploy_to_steam(
+                        game_dir, [pkg_dlss, pkg_mat], kit_dir, data_dir, loader_dir,
+                        provider_paths=prov_arg, verify_depot=True, full_verify=full_verify,
+                    )
+                return counts
+
+            # Repeated Apply with explicit provider path -> zero hashes, zero copies, zero dxil reconstructions!
+            c_noop = count_calls({"ngx": prov_src})
+            self.assertEqual(c_noop, {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 0})
+            self.assertEqual({p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in tracked_outputs}, snap_before)
+
+            # Repeated Apply reusing already-deployed provider (provider_paths={}) -> also zero work!
+            c_noop_reuse = count_calls({})
+            self.assertEqual(c_noop_reuse, {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 0})
+            self.assertEqual({p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in tracked_outputs}, snap_before)
+
+            # 3a. Corrupt a single deployed .dxil -> ONLY that shader reconstructs; everything else stays untouched!
+            terrain_dst = game_dir / "mods/materials/shaders/terrain_fs.dxil"
+            terrain_dst.write_bytes(b"CORRUPTED_SHADER")
+            c_dxil = count_calls({"ngx": prov_src})
+            self.assertEqual(c_dxil, {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 1})
+            self.assertEqual(terrain_dst.read_bytes(), target_terrain)
+            self.assertEqual(
+                (game_dir / "mods/materials/shaders/mesh_fs.dxil").stat().st_ino,
+                snap_before[game_dir / "mods/materials/shaders/mesh_fs.dxil"][0],
+            )
+
+            # 3b. Modify a single source asset -> ONLY that asset copies!
+            bank1_src = pkg_mat.root_dir / "assets/bank_01.wav"
+            bank1_src.write_bytes(b"RIFF_BANK_01_V2_UPDATED")
+            c_asset = count_calls({"ngx": prov_src})
+            self.assertEqual(c_asset, {"sha256": 0, "provider_read": 0, "copy": 1, "dxil": 0})
+            self.assertEqual((game_dir / "mods/materials/assets/bank_01.wav").read_bytes(), b"RIFF_BANK_01_V2_UPDATED")
+            self.assertEqual(
+                (game_dir / "mods/materials/assets/bank_02.wav").stat().st_ino,
+                snap_before[game_dir / "mods/materials/assets/bank_02.wav"][0],
+            )
+
+            # 3c. Update a source .dxilpatch -> ONLY that shader reconstructs with new target bytes!
+            (pkg_mat.root_dir / "patches/mesh_fs.dxilpatch").write_bytes(mesh_patch_v2)
+            c_patch = count_calls({"ngx": prov_src})
+            self.assertEqual(c_patch, {"sha256": 0, "provider_read": 0, "copy": 0, "dxil": 1})
+            self.assertEqual((game_dir / "mods/materials/shaders/mesh_fs.dxil").read_bytes(), target_mesh_v2)
+
+            # 3d. Delete deployed provider -> re-verifies and restores provider cleanly.
+            (game_dir / "nvngx_dlss.dll").unlink()
+            c_prov_restore = count_calls({"ngx": prov_src})
+            self.assertEqual(c_prov_restore, {"sha256": 0, "provider_read": 1, "copy": 0, "dxil": 0})
+            self.assertEqual((game_dir / "nvngx_dlss.dll").read_bytes(), provider_bytes)
+
+            # 3e. Tamper provider source -> detected and rejected BEFORE touching game_dir.
+            prov_src.write_bytes(b"TAMPERED_PROVIDER_BYTES")
+            with self.assertRaisesRegex(ValueError, "Expected Test NVIDIA DLSS"):
+                core.deploy_to_steam(
+                    game_dir, [pkg_dlss, pkg_mat], kit_dir, data_dir, loader_dir,
+                    provider_paths={"ngx": prov_src}, verify_depot=True,
+                )
+            self.assertEqual((game_dir / "nvngx_dlss.dll").read_bytes(), provider_bytes)
+            prov_src.write_bytes(provider_bytes)
+
+            # 3f. Tamper settled stock file -> mtime/size change invalidates stock cache immediately!
+            mesh_stock_path.write_bytes(b"TAMPERED_SETTLED_SHADER")
+            with self.assertRaisesRegex(ValueError, "verification failed.*mesh_fs"):
+                core.deploy_to_steam(
+                    game_dir, [pkg_dlss, pkg_mat], kit_dir, data_dir, loader_dir,
+                    provider_paths={"ngx": prov_src}, verify_depot=True,
+                )
+            mesh_stock_path.write_bytes(stock_mesh)
+            age_back(mesh_stock_path, seconds=60)
+
+            # 4. full_verify=True bypasses ALL stat caches and re-verifies/re-deploys everything!
+            c_full = count_calls({"ngx": prov_src}, full_verify=True)
+            self.assertGreaterEqual(c_full["sha256"], len(stock_files))
+            self.assertEqual(c_full["provider_read"], 1)
+            self.assertEqual(c_full["dxil"], 2)
+            self.assertGreaterEqual(c_full["copy"], 6)  # atlas + 2 assets + 2 plugin DLLs + manifests
+
+            # 5. uninstall_from_steam removes host's .dt_exe_hash.cache (+ .tmp) cleanly!
+            exe_cache = game_dir / core.EXE_HASH_CACHE_FILENAME
+            exe_cache_tmp = game_dir / (core.EXE_HASH_CACHE_FILENAME + ".tmp")
+            exe_cache.write_bytes(b"DTEH_CACHE_DATA")
+            exe_cache_tmp.write_bytes(b"DTEH_CACHE_TMP")
+            core.uninstall_from_steam(game_dir, data_dir)
+            self.assertFalse(exe_cache.exists())
+            self.assertFalse(exe_cache_tmp.exists())
+            self.assertFalse((game_dir / core.STATE_FILENAME).exists())
+            self.assertFalse((game_dir / "nvngx_dlss.dll").exists())
+            self.assertEqual((game_dir / "dirttown.exe").read_bytes(), stock_exe)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
