@@ -118,6 +118,8 @@ void str_copy(char* dst, size_t cap, const char* src);
 void str_copy_n(char* dst, size_t cap, const char* src, size_t n);
 bool str_append(char* dst, size_t cap, const char* src);
 bool str_append_uint(char* dst, size_t cap, uint32_t value);
+bool utf8_to_wide(const char* src, char16_t* dst, size_t dst_cap);
+bool wide_to_utf8(const char16_t* src, char* dst, size_t dst_cap);
 
 bool is_safe_id(const char* s);
 bool is_safe_shader_stem(const char* s);

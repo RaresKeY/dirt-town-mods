@@ -15,15 +15,16 @@ Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `m
 
 ## Unified Runtime (`mods/materials/` -> `materials.dll`)
 
-- **ABI & Packaging**: Freestanding Win64 PE DLL (`kernel32.dll` import only, `dt_mod_init` export only, priority `60`), hybrid `plugin` + `shader_pack` schema-v2 manifest (`mod.json`). Preserves user `[toggles]` in `<game_dir>/dt_materials.toml` across desktop re-deploys.
-- **Per-Category Live Toggles & Presets (`material_core.{h,cpp}`)**:
-  - **Textures (`On` / `Off`)**: Instant zero-reload next-frame swap to a 1×1×32 bypass texture persisted to `settings.textures.toml` (`DT_TEXTURES=on|off`). Shows `Off (no atlas)` when no category uses `1K PBR`, and auto-activates `1K Combined PBR` when toggled `On` from `Procedural Shaders` or `Off (Stock)`.
-  - **Materials Preset**: `1K Combined PBR`, `1K Vehicles & Foliage`, `Procedural Shaders`, `Off (Stock)`, or `Custom` (auto-detected whenever categories are mixed); displays `<Preset> (Off)` when bypassed (`DT_MATERIAL_PACK=combined|vehicles|procedural|off`).
+- **ABI & Packaging**: Freestanding Win64 PE DLL (`kernel32.dll` import only, `dt_mod_init` export only, priority `60`), hybrid `plugin` + `shader_pack` schema-v2 manifest (`mod.json`, conflicts with `heavy-shaders`, recommends `vehicle-optimization`, uses `dt_vehicle_opt_api.h` for `"dt.vehicle_opt"` v1 baked-bevel cooperation). Preserves user `[toggles]` in `<game_dir>/dt_materials.toml` across desktop re-deploys. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for all Windows/Steam file paths.
+- **Per-Category Live Toggles, External Packs & Presets (`material_core.{h,cpp}`)**:
+  - **Textures (`On` / `Off`)**: Instant zero-reload next-frame swap to a 1×1×32 bypass texture persisted to `settings.textures.toml` (`DT_TEXTURES=on|off`). Shows `Off (no atlas)` when no category or active external pack uses an atlas (clicking already-inactive `Off` does not persist `textures = false`), and auto-activates `1K Combined PBR` when toggled `On` from `Procedural Shaders` or `Off (Stock)`.
+  - **Materials Preset**: `1K Combined PBR`, `1K Vehicles & Foliage`, `Procedural Shaders`, `Off (Stock)`, or `Custom` (auto-detected whenever categories are mixed); displays `<Preset> (Off)` when bypassed (`DT_MATERIAL_PACK=combined|vehicles|procedural|off|<external-pack-id>`).
   - **Ground & Terrain**: `1K PBR` / `Procedural` / `Off` (`terrain_fs`, `terrain_fs_sheet`, `terrain_culvert_fs`, `rock_fs`, `sheet_fs`).
-  - **Vehicles & Props**: `1K PBR` / `Off` (`mesh*`, `part*`, `skin_tex*`).
+  - **Vehicles & Props**: `1K PBR` / `Off` (`mesh*`, including Build `27184849` `mesh_glass_paint_fs` and `mesh_glass_paint_over_fs`, `part*`, `skin_tex*`).
   - **Foliage & Trees**: `1K PBR` / `Off` (`tree*`, `log_fs`, `grass_fs`, `grass_tuft_fs`; also recognizes optional `grass_vs` if present in custom packs).
   - **Particles & Soil**: `1K PBR` / `Procedural` / `Off` (`clod_vs/fs`, `clump_vs`, `grain_vs/fs`, `g_grain_fs`, `dust_fs`; procedural mode overrides only stock-VS-compatible `clod_fs`/`grain_fs`).
-  - Selecting any `1K PBR` category or preset automatically enables `Textures = On` so textures are never silently bypassed.
+  - **External Third-Party Shader Packs**: Auto-discovers enabled third-party shader packs under `<game_dir>/mods/<pack>/` while explicitly skipping `"materials"`, `"heavy-shaders"`, `"vehicle-optimization"`, and any sibling plugin disabled via `DtHostApi::read_mod_choice`. Exposes an **External Pack** selector even when unified `materials` is present, allowing disabled unified categories (`Off`) or unmatched shader stems to fall through cleanly to the active external pack (including its `materials.dtmat` atlas when unified PBR is off).
+  - Selecting any `1K PBR` category, preset, or atlas-backed external pack automatically enables `Textures = On` so textures are never silently bypassed.
 - **Synchronized UI Locations**:
   - Registered in **Settings → Graphics** (`api->register_graphics_row`) AND in the native **ESC Pause Menu / Main Menu → `MOD SETTINGS`** submenu (`api->register_mod_settings_section("MATERIALS & SHADERS", ...)`).
 - **Hooks** (dual-build table supporting Steam Build `27184849` and Build `27140130`):

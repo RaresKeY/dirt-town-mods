@@ -298,6 +298,9 @@ dt_outline::PostChainSwapGuard g_main_swap{};
 OutlineGpuCache g_gpu{};
 const OutlineBuildTable* g_build = nullptr;
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
+const void* (*g_host_query_service)(const char*, uint32_t, uint32_t*) = nullptr;
+const DtHeavyShadersService* g_heavy_shaders_svc = nullptr;
+uint8_t g_heavy_service_queried = 0u;
 
 void* g_stock_outline_main = nullptr;
 void* g_stock_composite_main = nullptr;
@@ -551,6 +554,32 @@ void WIN_ABI destroy_device_hook(void* device) {
         g_orig_destroy_device(device);
 }
 
+void resolve_heavy_shaders_service() {
+    if (g_heavy_service_queried || !g_host_query_service)
+        return;
+    g_heavy_service_queried = 1u;
+    uint32_t ver = 0u;
+    const auto* svc = static_cast<const DtHeavyShadersService*>(
+        g_host_query_service(DT_HEAVY_SHADERS_SERVICE_NAME, DT_HEAVY_SHADERS_ABI_VERSION, &ver));
+    if (svc && ver >= DT_HEAVY_SHADERS_ABI_VERSION
+        && svc->abi_version >= DT_HEAVY_SHADERS_ABI_VERSION
+        && svc->struct_size >= sizeof(DtHeavyShadersService)
+        && svc->is_outline_polish_active != nullptr) {
+        g_heavy_shaders_svc = svc;
+        log_msg(DT_LOG_INFO, "Connected to dt.heavy_shaders v1 service for live outline coexistence");
+    }
+}
+
+void on_post_init(void*) {
+    resolve_heavy_shaders_service();
+}
+
+bool is_heavy_outline_polish_active() {
+    resolve_heavy_shaders_service();
+    return dt_outline::resolve_heavy_shaders_outline_active(
+        g_heavy_shaders_svc, g_state.heavy_shaders_loaded != 0u);
+}
+
 __attribute__((noinline))
 void ensure_loaded() {
     auto& state = g_state;
@@ -627,8 +656,10 @@ void ensure_loaded() {
         append_str(msg, sizeof(msg), p, has_env ? " (env)" : (has_config ? " (toml)" : " (default)"));
         append_str(msg, sizeof(msg), p, ", core_opt=");
         append_str(msg, sizeof(msg), p, state.opt_enabled ? "on" : "off");
-        if (state.heavy_shaders_loaded)
-            append_str(msg, sizeof(msg), p, ", heavy_shaders=detected");
+        if (g_heavy_shaders_svc)
+            append_str(msg, sizeof(msg), p, ", heavy_shaders=service");
+        else if (state.heavy_shaders_loaded)
+            append_str(msg, sizeof(msg), p, ", heavy_shaders=legacy-dll");
         log_msg(DT_LOG_INFO, msg);
     }
 }
@@ -647,8 +678,6 @@ void run_in_place_outline_pass(void* renderer, void* cmd, void* lit_tex, void* n
                                uint8_t is_mirror_pass, bool track_main_swap) {
     dt_outline::OutlineUniforms cb{};
     dt_outline::pack_outline_uniforms(view_floats, render_w, render_h, cb);
-    if (cb.ring_diag[2] > 0.0f)
-        ++g_state.quad_fast_calls;
     const float w_val = view_floats[dt_outline::kViewOutlineWidthIndex];
     g_state.last_width_milli = (w_val > 0.0f && w_val < 100.0f) ? static_cast<uint32_t>(w_val * 1000.0f + 0.5f) : 0u;
 
@@ -748,17 +777,18 @@ void WIN_ABI outline_pass_hook(void* renderer, void* cmd, void* target,
     const float view_alpha = view_floats ? view_floats[dt_outline::kViewOutlineAlphaIndex] : 0.0f;
 
     // Avoid creating GPU pipelines on the Path 0 pure bypass fast path.
+    const bool heavy_active = is_heavy_outline_polish_active();
     bool pipes_ready = (g_gpu.ready != 0u && g_gpu.device == device);
     const bool needs_opt_pipe = (state.opt_enabled != 0u && targets_valid
                                  && (has_hover || (state.disabled == 0u && view_alpha > 0.0f
-                                                   && state.heavy_shaders_loaded == 0u)));
+                                                   && !heavy_active)));
     if (needs_opt_pipe && !pipes_ready)
         pipes_ready = ensure_gpu_pipelines(device, supports_dxil);
 
     const dt_outline::OutlineRouteInputs route_in{
         state.disabled != 0u,
         state.opt_enabled != 0u,
-        state.heavy_shaders_loaded != 0u,
+        heavy_active,
         targets_valid,
         pipes_ready,
         has_hover,
@@ -788,8 +818,10 @@ void WIN_ABI outline_pass_hook(void* renderer, void* cmd, void* target,
             return;
         case dt_outline::OutlinePassRoute::OnNoHoverInPlace: {
             ++state.on_no_hover_calls;
-            const bool use_quad = dt_outline::can_use_quad_1px_fast_path(
-                view_floats[dt_outline::kViewOutlineWidthIndex], render_w, render_h);
+            const bool use_quad = dt_outline::should_use_quad_fast_pipeline(
+                route, view_floats[dt_outline::kViewOutlineWidthIndex], render_w, render_h);
+            if (use_quad)
+                ++state.quad_fast_calls;
             void* pipe = use_quad ? g_gpu.pipe_on_no_hover_quad : g_gpu.pipe_on_no_hover;
             run_in_place_outline_pass(renderer, cmd, lit_tex, nd_tex, point_sampler,
                                       pipe, view_floats, render_w, render_h,
@@ -987,6 +1019,12 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
         && api->register_mod_settings_section) {
         api->register_mod_settings_section("OUTLINES", &on_mod_settings_section, nullptr);
+    }
+    if (DT_HOST_HAS_FIELD(api, query_service) && api->query_service) {
+        g_host_query_service = api->query_service;
+        if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
+            api->register_post_init(&on_post_init, nullptr);
+        }
     }
 
     api->log(DT_LOG_INFO, kTag, "Dirt Town Outline Toggle & Core Optimization plugin initialized (default: Off)");

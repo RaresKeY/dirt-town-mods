@@ -354,6 +354,150 @@ bool str_append_uint(char* dst, size_t cap, uint32_t value) {
     return str_append(dst, cap, reversed);
 }
 
+bool utf8_to_wide(const char* src, char16_t* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u)
+        return false;
+    dst[0] = 0;
+    if (!src)
+        return false;
+
+    size_t out = 0u;
+    const auto* p = reinterpret_cast<const uint8_t*>(src);
+    while (*p != 0u) {
+        uint32_t cp = 0u;
+        const uint8_t b0 = *p;
+        if (b0 < 0x80u) {
+            cp = b0;
+            ++p;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            const uint8_t b1 = p[1];
+            if ((b1 & 0xC0u) != 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0) & 0x1Fu) << 6u) | (static_cast<uint32_t>(b1) & 0x3Fu);
+            if (cp < 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            p += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            const uint8_t b1 = p[1];
+            const uint8_t b2 = (b1 != 0u) ? p[2] : 0u;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0) & 0x0Fu) << 12u)
+                | ((static_cast<uint32_t>(b1) & 0x3Fu) << 6u)
+                | (static_cast<uint32_t>(b2) & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                dst[0] = 0;
+                return false;
+            }
+            p += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            const uint8_t b1 = p[1];
+            const uint8_t b2 = (b1 != 0u) ? p[2] : 0u;
+            const uint8_t b3 = (b2 != 0u) ? p[3] : 0u;
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                dst[0] = 0;
+                return false;
+            }
+            cp = ((static_cast<uint32_t>(b0) & 0x07u) << 18u)
+                | ((static_cast<uint32_t>(b1) & 0x3Fu) << 12u)
+                | ((static_cast<uint32_t>(b2) & 0x3Fu) << 6u)
+                | (static_cast<uint32_t>(b3) & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) {
+                dst[0] = 0;
+                return false;
+            }
+            p += 4;
+        } else {
+            dst[0] = 0;
+            return false;
+        }
+
+        if (cp <= 0xFFFFu) {
+            if (out + 1u >= dst_cap) {
+                dst[0] = 0;
+                return false;
+            }
+            dst[out++] = static_cast<char16_t>(cp);
+        } else {
+            if (out + 2u >= dst_cap) {
+                dst[0] = 0;
+                return false;
+            }
+            const uint32_t v = cp - 0x10000u;
+            dst[out++] = static_cast<char16_t>(0xD800u + (v >> 10u));
+            dst[out++] = static_cast<char16_t>(0xDC00u + (v & 0x3FFu));
+        }
+    }
+    dst[out] = 0;
+    return true;
+}
+
+bool wide_to_utf8(const char16_t* src, char* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0u)
+        return false;
+    dst[0] = '\0';
+    if (!src)
+        return false;
+
+    size_t out = 0u;
+    size_t i = 0u;
+    while (src[i] != 0) {
+        uint32_t cp = src[i++];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            const uint32_t lo = src[i];
+            if (lo < 0xDC00u || lo > 0xDFFFu) {
+                dst[0] = '\0';
+                return false;
+            }
+            ++i;
+            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            dst[0] = '\0';
+            return false;
+        }
+
+        if (cp < 0x80u) {
+            if (out + 1u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(cp);
+        } else if (cp < 0x800u) {
+            if (out + 2u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(0xC0u | (cp >> 6u));
+            dst[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            if (out + 3u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(0xE0u | (cp >> 12u));
+            dst[out++] = static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu));
+            dst[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        } else {
+            if (out + 4u >= dst_cap) {
+                dst[0] = '\0';
+                return false;
+            }
+            dst[out++] = static_cast<char>(0xF0u | (cp >> 18u));
+            dst[out++] = static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu));
+            dst[out++] = static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu));
+            dst[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        }
+    }
+    dst[out] = '\0';
+    return true;
+}
+
 bool is_safe_id(const char* s) {
     if (!s || s[0] == '\0')
         return false;
@@ -404,6 +548,7 @@ ShaderCategory classify_shader_stem(const char* stem) {
         || str_eq_ci(stem, "skin_vs") || str_eq_ci(stem, "tube_vs")
         || str_eq_ci(stem, "mesh_fs") || str_eq_ci(stem, "mesh_fade_fs")
         || str_eq_ci(stem, "mesh_paint_fs") || str_eq_ci(stem, "mesh_paint_fade_fs")
+        || str_eq_ci(stem, "mesh_glass_paint_fs") || str_eq_ci(stem, "mesh_glass_paint_over_fs")
         || str_eq_ci(stem, "part_fs") || str_eq_ci(stem, "part_fade_fs")
         || str_eq_ci(stem, "skin_tex_fs") || str_eq_ci(stem, "skin_tex_fade_fs")) {
         return scat_vehicles;
@@ -898,6 +1043,8 @@ bool resolve_shader_override(const MaterialState& state, const char* stock_path,
         return false;
 
     // 1. Unified per-category toggle routing from this mod's own shaders/ and shaders_procedural/.
+    //    Disabled unified categories (mode_off) and unmatched/missing stems fall through cleanly
+    //    to any active external third-party shader pack below.
     if (state.mod_dir[0] != '\0' && (state.has_unified_pbr || state.has_unified_procedural)) {
         const ShaderCategory cat = classify_shader_stem(stem);
         if (cat != scat_none) {
@@ -912,7 +1059,6 @@ bool resolve_shader_override(const MaterialState& state, const char* stock_path,
                     return true;
             }
             out_path[0] = '\0';
-            return false;
         }
     }
 
@@ -971,9 +1117,8 @@ bool resolve_pack_atlas_path(const MaterialState& state,
         return false;
     out_path[0] = '\0';
 
-    if (state.mod_dir[0] != '\0' && state.has_unified_atlas) {
-        if (!any_pbr_enabled(state.toggles))
-            return false;
+    const bool unified_atlas_mode = (state.mod_dir[0] != '\0' && state.has_unified_atlas != 0u);
+    if (unified_atlas_mode && any_pbr_enabled(state.toggles)) {
         str_copy(out_path, out_cap, state.mod_dir);
         const size_t len = str_len(out_path);
         if (len > 0 && out_path[len - 1] != '/' && out_path[len - 1] != '\\') {
@@ -997,6 +1142,11 @@ bool resolve_pack_atlas_path(const MaterialState& state,
             continue;
         if (file_exists(out_path, ctx))
             return true;
+    }
+    // Preserve pure-procedural/stock atlas bypass when unified atlas is present and no PBR or external pack is active.
+    if (unified_atlas_mode && !any_pbr_enabled(state.toggles)) {
+        out_path[0] = '\0';
+        return false;
     }
     if (build_pack_atlas_path(state.game_dir, nullptr, out_path, out_cap)
         && file_exists(out_path, ctx))

@@ -95,7 +95,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float3 P = reconstructViewPos(uv, linearZ);
     float3 V = normalize(-P);
 
-    float2 noiseUv = (float2(px & 63u) + 0.5) * (1.0 / 64.0);
+    uint frame = uint(aoParams.w + 0.5);
+    uint2 noisePx = (px + uint2(frame * 27u, frame * 43u)) & 63u;
+    float2 noiseUv = (float2(noisePx) + 0.5) * (1.0 / 64.0);
     float2 noise = g_noiseTex.SampleLevel(g_noiseSmp, noiseUv, 0).rg;
 
     float worldRadius = aoParams.x;

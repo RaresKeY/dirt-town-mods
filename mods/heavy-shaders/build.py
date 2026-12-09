@@ -96,7 +96,9 @@ def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> 
 def build_heavy_shaders_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
-    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else REPO_ROOT / "sdk"
+    sdk_inc_flags = [f"-I{cand}" for cand in (MOD_DIR / "sdk", REPO_ROOT / "sdk") if cand.is_dir()]
+    if not sdk_inc_flags:
+        raise FileNotFoundError("Could not locate Dirt Town SDK headers under mod or repo sdk/")
 
     with tempfile.TemporaryDirectory(prefix="dt-heavy-shaders-dll-") as td:
         work = Path(td)
@@ -110,11 +112,11 @@ def build_heavy_shaders_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
             check=True,
         )
         cxx_flags = [
-            "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+            "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O3",
             "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
-            "-funwind-tables",
-            f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
+            f"-I{work}", *sdk_inc_flags, f"-I{SRC_DIR}",
             "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-fno-threadsafe-statics", "-funwind-tables",
             "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
         ]
         subprocess.run([*cxx_flags, "-c", str(SRC_DIR / "heavy_core.cpp"), "-o", str(core_obj)], check=True)
@@ -122,6 +124,7 @@ def build_heavy_shaders_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
         subprocess.run(
             [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/subsystem:windows", "/opt:ref", "/opt:icf",
                 "/machine:x64", "/timestamp:0",
                 f"/out:{output_dll}",
                 str(core_obj), str(rt_obj), str(k32_lib),

@@ -605,6 +605,57 @@ void test_route_truth_table_and_helpers() {
     assert(!dt_outline::can_use_quad_1px_fast_path(1.404f, 1921u, 1080u)); // odd width
     assert(!dt_outline::can_use_quad_1px_fast_path(1.404f, 1920u, 1081u)); // odd height
     assert(!dt_outline::can_use_quad_1px_fast_path(1.00f, 0u, 1080u));
+
+    // Quad fast pipeline & quad_fast_calls counter MUST apply ONLY to Path 2Q (OnNoHoverInPlace),
+    // never to Path 1 (OffHoverInPlace) or Path 3 (OnHoverInPlace)!
+    assert(dt_outline::should_use_quad_fast_pipeline(
+        dt_outline::OutlinePassRoute::OnNoHoverInPlace, 1.404f, 1920u, 1080u));
+    assert(!dt_outline::should_use_quad_fast_pipeline(
+        dt_outline::OutlinePassRoute::OffHoverInPlace, 1.404f, 1920u, 1080u));
+    assert(!dt_outline::should_use_quad_fast_pipeline(
+        dt_outline::OutlinePassRoute::OnHoverInPlace, 1.404f, 1920u, 1080u));
+    assert(!dt_outline::should_use_quad_fast_pipeline(
+        dt_outline::OutlinePassRoute::BypassSwap, 1.404f, 1920u, 1080u));
+    assert(!dt_outline::should_use_quad_fast_pipeline(
+        dt_outline::OutlinePassRoute::StockDirect, 1.404f, 1920u, 1080u));
+    assert(!dt_outline::should_use_quad_fast_pipeline(
+        dt_outline::OutlinePassRoute::OnNoHoverInPlace, 2.808f, 3840u, 2160u));
+
+    // Dynamic "dt.heavy_shaders" v1 service coexistence & legacy DLL fallback.
+    static uint8_t s_polish_live = 1u;
+    auto fake_polish = []() -> uint8_t { return s_polish_live; };
+    DtHeavyShadersService live_svc{
+        DT_HEAVY_SHADERS_ABI_VERSION,
+        static_cast<uint32_t>(sizeof(DtHeavyShadersService)),
+        fake_polish,
+    };
+
+    // 1. Service active (Master=On, Outline=Editorial): delegates Outlines=On to StockDirect.
+    s_polish_live = 1u;
+    assert(dt_outline::resolve_heavy_shaders_outline_active(&live_svc, true) == true);
+    assert(dt_outline::select_outline_route({false, true,
+        dt_outline::resolve_heavy_shaders_outline_active(&live_svc, true), true, true, false, 1.0f})
+        == dt_outline::OutlinePassRoute::StockDirect);
+
+    // 2. Service flips inactive (Master=Off or Outline=Stock): immediately restores Path 2 / Path 3!
+    s_polish_live = 0u;
+    assert(dt_outline::resolve_heavy_shaders_outline_active(&live_svc, true) == false);
+    assert(dt_outline::select_outline_route({false, true,
+        dt_outline::resolve_heavy_shaders_outline_active(&live_svc, true), true, true, false, 1.0f})
+        == dt_outline::OutlinePassRoute::OnNoHoverInPlace);
+    assert(dt_outline::select_outline_route({false, true,
+        dt_outline::resolve_heavy_shaders_outline_active(&live_svc, true), true, true, true, 1.0f})
+        == dt_outline::OutlinePassRoute::OnHoverInPlace);
+
+    // 3. Older heavy_shaders.dll without service falls back to module-presence boolean.
+    assert(dt_outline::resolve_heavy_shaders_outline_active(nullptr, true) == true);
+    assert(dt_outline::resolve_heavy_shaders_outline_active(nullptr, false) == false);
+
+    // 4. Undersized / null-fn service struct safely falls back to legacy boolean.
+    DtHeavyShadersService bad_svc{DT_HEAVY_SHADERS_ABI_VERSION, 8u, fake_polish};
+    assert(dt_outline::resolve_heavy_shaders_outline_active(&bad_svc, true) == true);
+    DtHeavyShadersService null_fn_svc{DT_HEAVY_SHADERS_ABI_VERSION, sizeof(DtHeavyShadersService), nullptr};
+    assert(dt_outline::resolve_heavy_shaders_outline_active(&null_fn_svc, false) == false);
 }
 
 std::array<float, dt_outline::kViewFloatCount> make_test_view(float width, float alpha, bool has_hover) {

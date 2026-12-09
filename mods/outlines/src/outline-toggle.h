@@ -3,6 +3,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DT_HEAVY_SHADERS_SERVICE_NAME "dt.heavy_shaders"
+#define DT_HEAVY_SHADERS_ABI_VERSION 1u
+
+typedef struct DtHeavyShadersService {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint8_t (*is_outline_polish_active)(void);
+} DtHeavyShadersService;
+
+#ifdef __cplusplus
+}
+#endif
+
+static_assert(sizeof(DtHeavyShadersService) == 16);
+
 namespace dt_outline {
 
 // View constant buffer layout (2128 bytes / 532 floats, cb0 space3):
@@ -247,6 +266,16 @@ inline bool view_has_hover_or_aimdot(const float* view_floats) {
     return view_floats && (view_floats[kViewHasHoverIndex] > 0.5f);
 }
 
+inline bool resolve_heavy_shaders_outline_active(const DtHeavyShadersService* svc,
+                                                 bool legacy_dll_loaded) {
+    if (svc && svc->abi_version >= DT_HEAVY_SHADERS_ABI_VERSION
+        && svc->struct_size >= sizeof(DtHeavyShadersService)
+        && svc->is_outline_polish_active != nullptr) {
+        return svc->is_outline_polish_active() != 0u;
+    }
+    return legacy_dll_loaded;
+}
+
 inline OutlinePassRoute select_outline_route(const OutlineRouteInputs& in) {
     const bool world_active = (!in.outlines_disabled) && (in.view_outline_alpha > 0.0f);
     if (!in.opt_enabled || !in.targets_valid)
@@ -307,6 +336,13 @@ inline bool can_use_quad_1px_fast_path(float outline_width, uint32_t render_w, u
     return (outline_width > 0.51f) && (outline_width < 1.49f)
         && (render_w >= 2u) && (render_h >= 2u)
         && ((render_w & 1u) == 0u) && ((render_h & 1u) == 0u);
+}
+
+// Path 2Q (pipe_on_no_hover_quad) is used ONLY on OnNoHoverInPlace, never on OffHoverInPlace or OnHoverInPlace.
+inline bool should_use_quad_fast_pipeline(OutlinePassRoute route, float outline_width,
+                                          uint32_t render_w, uint32_t render_h) {
+    return route == OutlinePassRoute::OnNoHoverInPlace
+        && can_use_quad_1px_fast_path(outline_width, render_w, render_h);
 }
 
 inline void pack_outline_uniforms(const float* v, uint32_t render_w, uint32_t render_h, OutlineUniforms& out) {

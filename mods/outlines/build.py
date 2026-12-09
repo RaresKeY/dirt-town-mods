@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible builder for the standalone Dirt Town Outline Toggle & Core Optimization plugin (outlines.dll).
 
-Compiles the 4 clean-room SM 6.2 HLSL outline shaders with DXC (-O3 -WX), validates them with DXV
+Compiles the 5 clean-room SM 6.2 HLSL outline shaders with DXC (-O3 -WX), validates them with DXV
 when present, embeds them into a temporary C++ header, and builds freestanding Win64 outlines.dll
 using Clang + LLD with zero Windows SDK and zero stock game files required.
 """
@@ -55,7 +55,7 @@ def find_dxc(explicit: Path | None = None) -> Path:
 
 
 def compile_outline_shaders(dxc: Path, out_dir: Path, shaders_dir: Path = SHADERS_DIR) -> dict[str, Path]:
-    """Compile all four clean-room SM 6.2 outline shaders via DXC (-O3 -WX) and validate with DXV if available."""
+    """Compile all five clean-room SM 6.2 outline shaders via DXC (-O3 -WX) and validate with DXV if available."""
     jobs = (
         ("fullscreen_vs", "vs_6_2", "main", "fullscreen_vs.hlsl", "fullscreen_vs.dxil"),
         ("outline_off_hover_ps", "ps_6_2", "main", "outline_off_hover_ps.hlsl", "outline_off_hover_ps.dxil"),
@@ -111,7 +111,9 @@ def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> 
 def build_outlines_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
     output_dll = output_dll.expanduser().resolve()
     output_dll.parent.mkdir(parents=True, exist_ok=True)
-    sdk_dir = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else REPO_ROOT / "sdk"
+    sdk_inc_flags = [f"-I{cand}" for cand in (MOD_DIR / "sdk", REPO_ROOT / "sdk") if cand.is_dir()]
+    if not sdk_inc_flags:
+        raise FileNotFoundError("Could not locate Dirt Town SDK headers under mod or repo sdk/")
 
     with tempfile.TemporaryDirectory(prefix="dt-outlines-dll-") as td:
         work = Path(td)
@@ -125,10 +127,11 @@ def build_outlines_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
         )
         subprocess.run(
             [
-                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O3",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
-                f"-I{work}", f"-I{sdk_dir}", f"-I{SRC_DIR}",
+                f"-I{work}", *sdk_inc_flags, f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-fno-threadsafe-statics", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "outline-toggle.cpp"), "-o", str(obj),
             ],
@@ -137,6 +140,7 @@ def build_outlines_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
         subprocess.run(
             [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/subsystem:windows", "/opt:ref", "/opt:icf",
                 "/machine:x64", "/timestamp:0",
                 f"/out:{output_dll}",
                 str(obj), str(k32_lib),

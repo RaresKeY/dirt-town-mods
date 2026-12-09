@@ -15,14 +15,15 @@ Standalone clean-room Win64 runtime plugin (`heavy_shaders.dll`, priority `38`, 
 
 3. **Pass D — Embedded Screen-Space GTAO + Sun Contact Shadows + Colored Diffuse Bounce**:
    - Four clean-room SM 6.2 shaders compiled via DXC and embedded directly into `heavy_shaders.dll`:
-     - `gtao_main.hlsl` (`cs_6_2`): Jimenez horizon-based GTAO (`R = 1.30 m`, grass softening), 5-step short-range sun contact shadows (`0.05..0.45 m`), and 1-tap colored diffuse bounce using a deterministic 64×64 Interleaved Gradient Noise blue-noise LUT.
+     - `gtao_main.hlsl` (`cs_6_2`): Jimenez horizon-based GTAO (`R = 1.30 m`, grass softening), 5-step short-range sun contact shadows (`0.05..0.45 m`), and 1-tap colored diffuse bounce using a 64×64 2-channel toroidal void-and-cluster blue-noise LUT (`Ulichney 1993`, `sigma=1.9`) animated across frames.
      - `gtao_bilateral.hlsl` (`cs_6_2`): separable H + V 5-tap depth + normal cross-bilateral denoiser.
      - `fullscreen_vs.hlsl` + `heavy_post_apply.hlsl` (`vs_6_2` / `ps_6_2`): bilateral-aware half-res upsample, gamma-2.2 -> linear decode, multi-bounce colored AO, contact darkening, bounce lift, and linear -> gamma-2.2 re-encode with exact sky passthrough.
    - When `Master Enable = Off` or `GTAO & Contact = Off`, all compute/copy/apply dispatches are skipped completely (`0.00 ms` GPU overhead).
 
-4. **Synchronized Live UI & Persistence**:
-   - Available in both **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS**.
+4. **Synchronized Live UI, Tuning Strengths & Persistence**:
+   - Available in both **Settings → Graphics** and **ESC / Main Menu → MOD SETTINGS → HEAVY SHADERS** (which also exposes compact live strength tuning for `Specular Strength`, `GTAO Strength`, `Contact Shadows`, and `Color Bounce`).
    - Presets: `Full Heavy` *(default)*, `Target Look (Stock Foliage)`, `Vehicles + AO`, `Vehicles Only`, `Off (Stock)`.
+   - Publishes lightweight `"dt.heavy_shaders"` v1 status service so `outlines.dll` dynamically switches back to its fast optimized paths whenever Heavy Shaders is `Off` or `Outline Polish = Stock`.
    - Persisted atomically to `<game_dir>/dt_heavy_shaders.toml` and overrideable via `DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off`.
 
 ## Build & Test

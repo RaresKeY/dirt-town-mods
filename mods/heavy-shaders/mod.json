@@ -23,5 +23,6 @@
     "priority": 105
   },
   "conflicts": ["materials"],
+  "recommended": ["vehicle-optimization"],
   "providers": []
 }
