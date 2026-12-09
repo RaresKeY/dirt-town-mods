@@ -182,6 +182,110 @@ class TestOfflineDiagnostics(unittest.TestCase):
             self.assertIn("Privacy self-audit: PASS", proc.stdout)
             self.assertTrue(out_zip.is_file())
 
+    def test_diagnostics_scrubs_appdata_and_profile_account_id_and_reports_branch_health_kinds(self):
+        fake_win_user = "C:" + "\\" + "Users" + "\\" + "DriverOne"
+        fake_account_id = "667788991"
+        with tempfile.TemporaryDirectory(prefix="dt-diag-unified-") as td:
+            root = Path(td)
+            steamapps = root / "steamapps"
+            game_dir = steamapps / "common" / "Dirt Town"
+            profile_dir = (
+                steamapps / "compatdata" / "5275590" / "pfx" / "drive_c" / "users"
+                / "steamuser" / "AppData" / "Roaming" / "Dirt Town" / fake_account_id
+            )
+            kit_dir = root / "kit"
+            data_dir = root / "data"
+            for d in (
+                game_dir / "dt_mods" / "asset-overlay",
+                game_dir / "dt_overlays",
+                profile_dir / "mods",
+                kit_dir / "runtime",
+                data_dir / "mods" / "shop-unlock",
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            (steamapps / "appmanifest_5275590.acf").write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27236198"\n'
+                '  "UserConfig"\n  {\n    "BetaKey" "staging"\n  }\n}\n',
+                encoding="utf-8",
+            )
+            (game_dir / "dirttown.exe").write_bytes(b"MZ" + b"\x00" * 128)
+            (game_dir / "version.dll").write_bytes(b"MZ" + b"\x00" * 128)
+            (game_dir / "dt_mods" / "asset-overlay" / "mod.json").write_text(
+                json.dumps({"schema": 2, "id": "asset-overlay", "version": "0.2.0", "plugin": {"dll": "asset_overlay.dll"}}),
+                encoding="utf-8",
+            )
+            (game_dir / "dt_mods" / "asset-overlay" / "asset_overlay.dll").write_bytes(b"MZ" + b"\x00" * 64)
+            (game_dir / "dt_overlays" / "order.toml").write_text(
+                '[[overlay]]\nid = "shop-unlock"\npath = "dt_overlays/shop-unlock"\npriority = 10\nmerge_toml = true\n',
+                encoding="utf-8",
+            )
+            (game_dir / "dt_mod_loader.log").write_text(
+                f"[INFO] Profile {fake_win_user}\\AppData\\Roaming\\Dirt Town\\{fake_account_id}\\mods\\truck\n"
+                f"[INFO] Proton profile {profile_dir}/sites/quarry\n",
+                encoding="utf-8",
+            )
+            (data_dir / "mods" / "shop-unlock" / ".dt-pkg.json").write_text(
+                json.dumps({
+                    "schema": 1,
+                    "id": "shop-unlock",
+                    "name": "Shop Unlock",
+                    "version": "1.0.0",
+                    "summary": "Unlocks shop items",
+                    "kind": "overlay",
+                    "source_format": "overlay_pack",
+                    "requires": ["asset-overlay"],
+                    "deploy_meta": {"merge_toml": True, "overlay_files": ["shop.toml"]},
+                }),
+                encoding="utf-8",
+            )
+            (data_dir / "mods" / "shop-unlock" / "shop.toml").write_text("[shop]\nunlock = true\n", encoding="utf-8")
+
+            out_zip = root / "unified_diag.zip"
+            res = diagnostics.export_diagnostics_bundle(
+                game_dir, kit_dir, data_dir, LOADER_DIR, out_zip,
+                profile_dir=profile_dir,
+                extra_usernames=("DriverOne",),
+            )
+            self.assertTrue(res.self_audit_passed)
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("configs/dt_overlays/order.toml", names)
+                for member in names:
+                    body = zf.read(member).decode("utf-8")
+                    self.assertNotIn(fake_account_id, body, f"Steam account ID leaked in {member}")
+                    self.assertNotIn("DriverOne", body, f"Windows username leaked in {member}")
+                    self.assertNotIn(str(profile_dir), body, f"Raw profile path leaked in {member}")
+
+                log_txt = zf.read("logs/dt_mod_loader.log").decode("utf-8")
+                self.assertIn("<APPDATA>", log_txt)
+                self.assertIn("<STEAM_ACCOUNT>", log_txt)
+                self.assertIn("<PROFILE_DIR>", log_txt)
+
+                ginfo = json.loads(zf.read("game_and_mods.json").decode("utf-8"))
+                self.assertEqual(ginfo["inspection"]["steam_branch"], "staging")
+                self.assertEqual(ginfo["inspection"]["steam_manifest_build"], "27236198")
+                self.assertTrue(ginfo["inspection"]["profile_dir_found"])
+                self.assertTrue(any(h["code"] == "unknown_build" for h in ginfo["inspection"]["health_issues"]))
+                ov_meta = next(m for m in ginfo["discovered_loader_mods"] if m["id"] == "shop-unlock")
+                self.assertEqual(ov_meta["kind"], "overlay")
+                self.assertEqual(ov_meta["kind_label"], "Overlay / TOML")
+                self.assertTrue(any(m["root"] == "dt_mods" and m["dir_name"] == "asset-overlay" for m in ginfo["installed_mods"]))
+
+                summary = zf.read("SUMMARY.txt").decode("utf-8")
+                self.assertIn("staging", summary)
+                self.assertIn("unknown_build", summary)
+
+            # Verify audit_text explicitly catches an unredacted Dirt Town account path or AppData path.
+            scrubber = diagnostics.PrivacyScrubber(profile_dir=profile_dir)
+            leaks = scrubber.audit_text(
+                "injected",
+                f"{fake_win_user}\\AppData\\Roaming\\Dirt Town\\{fake_account_id}\\mods",
+            )
+            self.assertTrue(any("appdata_path" in x for x in leaks))
+            self.assertTrue(any("steam_account_id" in x for x in leaks))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

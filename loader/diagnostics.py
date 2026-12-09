@@ -29,6 +29,9 @@ from core import (
     DTMAT_MAGIC,
     HOST_DLL_NAME,
     LOG_FILENAME,
+    MOD_KIND_LABELS,
+    NATIVE_ISOLATED_MODS_DIR,
+    OVERLAYS_DIR_NAME,
     PRESERVED_FOREIGN_HOST_NAME,
     discover_mods,
     inspect_game,
@@ -75,6 +78,8 @@ ALLOWED_CONFIG_FILES = (
     "dt_fsr.toml",
     "settings.engine_sounds.toml",
     "settings.textures.toml",
+    f"{OVERLAYS_DIR_NAME}/order.toml",
+    f"{OVERLAYS_DIR_NAME}/site_edits.toml",
 )
 
 # Log files safe to tail and scrub (when present).
@@ -88,10 +93,12 @@ ALLOWED_LOG_NAMES = (
     "steam-5275590.log",
 )
 
-_RE_WIN_USER_PATH = re.compile(r"(?i)([A-Z]:\\Users\\)([^\\\r\n\"'<>|]+)")
+_RE_APPDATA_PATH = re.compile(r"(?i)([A-Z]:\\Users\\(?:<USER>|[^\\\r\n\"'<>|]+)\\AppData\\(?:Roaming|Local))")
+_RE_WIN_USER_PATH = re.compile(r"(?i)([A-Z]:\\Users\\)(?:<USER>|[^\\\r\n\"'<>|]+)")
 _RE_UNIX_USER_PATH = re.compile(r"(/(?:home|Users)/)([A-Za-z0-9._-]+)")
 _RE_STEAM64 = re.compile(r"\b7656119[0-9]{10}\b")
-_RE_STEAM_USERDATA = re.compile(r"(?i)(userdata[/\\])([0-9]{4,12})(?=[/\\]|$)")
+_RE_STEAM_USERDATA = re.compile(r"(?i)(userdata[/\\])([0-9]{4,12})(?=[/\\]|$|[\s\"'<>|])")
+_RE_DIRT_TOWN_ACCOUNT = re.compile(r"(?i)(Dirt Town[/\\])([0-9]{4,14})(?=[/\\]|$|[\s\"'<>|])")
 _RE_WIN_SID = re.compile(r"\bS-1-5-21(?:-[0-9]+){3,5}\b")
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _RE_MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
@@ -132,6 +139,7 @@ class PrivacyScrubber:
         game_dir: Path | None = None,
         kit_dir: Path | None = None,
         data_dir: Path | None = None,
+        profile_dir: Path | None = None,
         extra_usernames: tuple[str, ...] = (),
         extra_hostnames: tuple[str, ...] = (),
         extra_homes: tuple[Path, ...] = (),
@@ -142,6 +150,17 @@ class PrivacyScrubber:
 
         # Collect path replacements longest-first so specific roots win over <USER_HOME>.
         path_pairs: list[tuple[str, str, str]] = []
+        if profile_dir is not None:
+            path_pairs.append((str(profile_dir), "<PROFILE_DIR>", "profile_path"))
+            self._audit_forbidden.append((str(profile_dir), "profile_path"))
+            try:
+                rp = str(profile_dir.resolve())
+                path_pairs.append((rp, "<PROFILE_DIR>", "profile_path"))
+                self._audit_forbidden.append((rp, "profile_path"))
+            except OSError:
+                pass
+            if re.fullmatch(r"[0-9]{5,14}", profile_dir.name):
+                self._audit_forbidden.append((profile_dir.name, "steam_account_id"))
         if game_dir is not None:
             path_pairs.append((str(game_dir), "<GAME_DIR>", "game_path"))
             try:
@@ -160,6 +179,13 @@ class PrivacyScrubber:
                 path_pairs.append((str(data_dir.resolve()), "<DATA_DIR>", "data_path"))
             except OSError:
                 pass
+
+        for env_key, repl in (("APPDATA", "<APPDATA>"), ("LOCALAPPDATA", "<LOCALAPPDATA>")):
+            raw_app = os.environ.get(env_key)
+            if raw_app and len(raw_app) >= 4:
+                clean_app = raw_app.rstrip("/\\")
+                path_pairs.append((clean_app, repl, "appdata_path"))
+                self._audit_forbidden.append((clean_app, "appdata_path"))
 
         homes: set[str] = set()
         for cand in (
@@ -226,14 +252,17 @@ class PrivacyScrubber:
             self._audit_forbidden.append((h, "hostname"))
             self._literal_rules.append((h, "<HOST>", "hostname", True))
 
+        if profile_dir is not None and re.fullmatch(r"[0-9]{5,14}", profile_dir.name):
+            self._literal_rules.append((profile_dir.name, "<STEAM_ACCOUNT>", "steam_account_id", False))
+
     def scrub(self, text: str) -> str:
         if not text:
             return text
         out = text
 
-        # 1. Exact path / username / hostname replacements.
+        # 1. Exact path / username / hostname / account-ID replacements.
         for needle, repl, label, ci in self._literal_rules:
-            if label in ("username", "hostname"):
+            if label in ("username", "hostname", "steam_account_id"):
                 # Match as an identifier boundary or inside paths so we don't mangle unrelated words.
                 pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(needle) + r"(?![A-Za-z0-9])", re.I if ci else 0)
             else:
@@ -247,10 +276,12 @@ class PrivacyScrubber:
             out, n = pattern.subn(repl_fn, out)
             self.stats.bump(label, n)
 
+        _sub_path(_RE_APPDATA_PATH, "appdata_path", lambda m: "<APPDATA>")
         _sub_path(_RE_WIN_USER_PATH, "win_user_path", lambda m: "<USER_HOME>")
         _sub_path(_RE_UNIX_USER_PATH, "unix_user_path", lambda m: "<USER_HOME>")
         _sub_path(_RE_STEAM64, "steam64_id", lambda m: "<STEAM64_ID>")
         _sub_path(_RE_STEAM_USERDATA, "steam_account_id", lambda m: m.group(1) + "<STEAM_ACCOUNT>")
+        _sub_path(_RE_DIRT_TOWN_ACCOUNT, "steam_account_id", lambda m: m.group(1) + "<STEAM_ACCOUNT>")
         _sub_path(_RE_WIN_SID, "windows_sid", lambda m: "<WIN_SID>")
         _sub_path(_RE_EMAIL, "email", lambda m: "<EMAIL>")
         _sub_path(_RE_SECRET, "secret_token", lambda m: "<REDACTED_SECRET>")
@@ -293,13 +324,17 @@ class PrivacyScrubber:
         for secret, kind in self._audit_forbidden:
             if len(secret) < 4:
                 continue
-            if kind in ("username", "hostname"):
+            if kind in ("username", "hostname", "steam_account_id"):
                 if re.search(r"(?<![A-Za-z0-9])" + re.escape(secret) + r"(?![A-Za-z0-9])", text, re.I):
                     leaks.append(f"{label}: leaked {kind}")
             elif secret.lower() in lower:
                 leaks.append(f"{label}: leaked {kind}")
+        if _RE_APPDATA_PATH.search(text):
+            leaks.append(f"{label}: leaked appdata_path")
         if _RE_STEAM64.search(text):
             leaks.append(f"{label}: leaked steam64_id")
+        if _RE_STEAM_USERDATA.search(text) or _RE_DIRT_TOWN_ACCOUNT.search(text):
+            leaks.append(f"{label}: leaked steam_account_id")
         if _RE_WIN_SID.search(text):
             leaks.append(f"{label}: leaked windows_sid")
         if _RE_EMAIL.search(text):
@@ -567,24 +602,45 @@ def _check_writable(directory: Path) -> dict:
     return info
 
 
-def _collect_game_and_mods(game_dir: Path, kit_dir: Path, data_dir: Path, loader_dir: Path) -> dict:
+def _collect_game_and_mods(
+    game_dir: Path,
+    kit_dir: Path,
+    data_dir: Path,
+    loader_dir: Path,
+    profile_dir: Path | None = None,
+) -> dict:
     result: dict = {
         "game_dir_access": _check_writable(game_dir),
         "data_dir_access": _check_writable(data_dir),
     }
     try:
-        st = inspect_game(game_dir, kit_dir, loader_dir, check_all_files=True)
+        st = inspect_game(game_dir, kit_dir, loader_dir, check_all_files=True, profile_dir=profile_dir)
         result["inspection"] = {
             "build_id": st.build_id,
+            "steam_branch": st.steam_branch,
+            "steam_manifest_build": st.steam_manifest_build,
+            "profile_dir_found": st.profile_dir is not None,
             "exe_is_stock": st.exe_is_stock,
             "exe_sha256": st.exe_sha256,
             "host_installed": st.host_installed,
             "host_up_to_date": st.host_up_to_date,
             "foreign_host_dll": st.foreign_host_dll,
+            "foreign_host_kind": st.foreign_host_kind,
             "data_pack_modified": st.data_pack_modified,
             "active_mods": list(st.active_mods),
+            "active_non_native": list(st.active_non_native),
             "chainload_dlls": list(st.chainload_dlls),
             "third_party_items": list(st.third_party_items),
+            "health_issues": [
+                {
+                    "severity": h.severity,
+                    "code": h.code,
+                    "title": h.title,
+                    "detail": h.detail,
+                    "action": h.action,
+                }
+                for h in st.health_issues
+            ],
             "missing_stock_files_count": len(st.missing_stock_files),
             "missing_stock_files_sample": list(st.missing_stock_files[:25]),
             "has_log": st.has_log,
@@ -609,14 +665,16 @@ def _collect_game_and_mods(game_dir: Path, kit_dir: Path, data_dir: Path, loader
                 )
     result["root_dlls"] = root_dlls
 
-    # Installed mods/<id>/ inventory.
+    # Installed mods/<id>/ and dt_mods/<id>/ inventory.
     installed_mods: list[dict] = []
-    mods_root = game_dir / "mods"
-    if mods_root.is_dir():
+    for root_name in (NATIVE_ISOLATED_MODS_DIR, "mods"):
+        mods_root = game_dir / root_name
+        if not mods_root.is_dir() or mods_root.is_symlink():
+            continue
         for mdir in sorted(mods_root.iterdir(), key=lambda p: p.name.lower()):
             if not mdir.is_dir() or mdir.is_symlink():
                 continue
-            rec: dict = {"dir_name": mdir.name}
+            rec: dict = {"dir_name": mdir.name, "root": root_name}
             mjson = mdir / "mod.json"
             if mjson.is_file():
                 try:
@@ -635,6 +693,8 @@ def _collect_game_and_mods(game_dir: Path, kit_dir: Path, data_dir: Path, loader
                             rec["dll_missing"] = True
                 except (OSError, json.JSONDecodeError) as exc:
                     rec["manifest_error"] = str(exc)
+            elif (mdir / "mod.toml").is_file():
+                rec["has_mod_toml"] = True
             shaders_dir = mdir / "shaders"
             if shaders_dir.is_dir():
                 rec["reconstructed_dxil_count"] = sum(1 for p in shaders_dir.glob("*.dxil") if p.is_file())
@@ -665,7 +725,15 @@ def _collect_game_and_mods(game_dir: Path, kit_dir: Path, data_dir: Path, loader
                 )
     result["shadowed_cache_mods"] = shadowed
     result["discovered_loader_mods"] = [
-        {"id": m.id, "version": m.version, "is_plugin": m.is_plugin, "is_shader_pack": m.is_shader_pack}
+        {
+            "id": m.id,
+            "version": m.version,
+            "kind": m.kind,
+            "kind_label": MOD_KIND_LABELS.get(m.kind, m.kind),
+            "source_format": m.source_format,
+            "is_plugin": m.is_plugin,
+            "is_shader_pack": m.is_shader_pack,
+        }
         for m in discover_mods(kit_dir, data_dir)
     ]
     return result
@@ -741,7 +809,13 @@ def _build_quick_findings(env_info: dict, cpu_info: dict, proton_info: dict | No
     active = set(insp.get("active_mods") or ())
 
     if insp and not insp.get("exe_is_stock"):
-        findings.append(f"[WARN] dirttown.exe hash does not match a known stock build (build={insp.get('build_id')}).")
+        branch = insp.get("steam_branch")
+        mbuild = insp.get("steam_manifest_build")
+        extra = f", branch={branch}, manifest_build={mbuild}" if (branch or mbuild) else ""
+        findings.append(f"[WARN] dirttown.exe hash does not match a known stock build (build={insp.get('build_id')}{extra}).")
+    for issue in insp.get("health_issues") or ():
+        sev = str(issue.get("severity", "info")).upper()
+        findings.append(f"[{sev}] ({issue.get('code', 'health')}) {issue.get('title', '')}")
     if insp and not insp.get("host_installed"):
         findings.append("[WARN] Runtime host version.dll is NOT installed in game directory.")
     elif insp and not insp.get("host_up_to_date"):
@@ -812,6 +886,7 @@ def export_diagnostics_bundle(
     loader_dir: Path,
     out_zip: Path,
     *,
+    profile_dir: Path | None = None,
     extra_usernames: tuple[str, ...] = (),
     extra_hostnames: tuple[str, ...] = (),
 ) -> ExportResult:
@@ -821,10 +896,21 @@ def export_diagnostics_bundle(
     data_dir = data_dir.expanduser().resolve()
     out_zip = out_zip.expanduser().resolve()
 
+    resolved_profile: Path | None = None
+    if profile_dir is not None:
+        cand = profile_dir.expanduser().resolve()
+        if cand.is_dir() and not cand.is_symlink():
+            resolved_profile = cand
+    else:
+        profs = steam.discover_profile_dirs(game_dir)
+        if profs:
+            resolved_profile = profs[0]
+
     scrubber = PrivacyScrubber(
         game_dir=game_dir,
         kit_dir=kit_dir,
         data_dir=data_dir,
+        profile_dir=resolved_profile,
         extra_usernames=extra_usernames,
         extra_hostnames=extra_hostnames,
     )
@@ -832,7 +918,7 @@ def export_diagnostics_bundle(
     cpu_info = _collect_cpu_and_memory()
     env_info = _collect_os_and_gpu()
     proton_info = _collect_proton_info(game_dir)
-    game_info = _collect_game_and_mods(game_dir, kit_dir, data_dir, loader_dir)
+    game_info = _collect_game_and_mods(game_dir, kit_dir, data_dir, loader_dir, profile_dir=resolved_profile)
     raw_logs, raw_configs = _collect_logs_and_configs(game_dir, data_dir)
 
     scrubbed_logs = {name: scrubber.scrub(body) for name, body in raw_logs.items()}
@@ -868,6 +954,11 @@ def export_diagnostics_bundle(
         f"  RAM     : {cpu_info.get('ram_total_mib')} MiB total / {cpu_info.get('ram_available_mib')} MiB available",
         f"  GPUs    : {'; '.join(g.get('name', '?') + ' (driver ' + str(g.get('driver_version', '?')) + ')' for g in env_info.get('gpus') or []) or 'none detected'}",
     ]
+    insp = game_info.get("inspection") or {}
+    if insp.get("steam_branch") or insp.get("steam_manifest_build"):
+        summary_lines.append(
+            f"  Branch  : {insp.get('steam_branch') or 'unknown'} (manifest build {insp.get('steam_manifest_build') or 'unknown'})"
+        )
     if proton_info is not None:
         summary_lines.append(
             f"  Proton  : {proton_info.get('proton_version', 'unknown')} (version override={proton_info.get('version_dll_override_present')})"

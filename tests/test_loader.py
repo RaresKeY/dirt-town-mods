@@ -1009,9 +1009,701 @@ class TestLoader(unittest.TestCase):
                 self.assertEqual((game_dir / "version.dll").read_bytes(), foreign_bytes)
                 self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
                 self.assertFalse((game_dir / "mods/sample-mod").exists())
+                self.assertFalse((game_dir / "dt_mods/sample-mod").exists())
                 self.assertEqual((game_dir / "winmm.dll").read_bytes(), winmm_bytes)
                 self.assertTrue((game_dir / "mods/kenworth/mod.toml").is_file())
                 self.assertTrue((game_dir / "mods/hud.zip").is_file())
+
+    def test_steam_branch_and_profile_dir_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            steamapps = root / "steamapps"
+            game_dir = steamapps / "common" / "Dirt Town"
+            game_dir.mkdir(parents=True)
+
+            # Missing appmanifest returns (None, None).
+            self.assertEqual(steam.detect_steam_branch(game_dir), (None, None))
+
+            # Default public branch when BetaKey is absent.
+            acf = steamapps / "appmanifest_5275590.acf"
+            acf.write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27184849"\n  "installdir" "Dirt Town"\n}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(steam.detect_steam_branch(game_dir), ("public", "27184849"))
+
+            # Staging branch from UserConfig.BetaKey.
+            acf.write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27236198"\n'
+                '  "UserConfig"\n  {\n    "BetaKey" "staging"\n  }\n}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(steam.detect_steam_branch(game_dir), ("staging", "27236198"))
+
+            # Linux/Proton profile discovery finds numeric account folders and ignores non-numeric dirs.
+            proton_dt = (
+                steamapps / "compatdata" / "5275590" / "pfx" / "drive_c" / "users"
+                / "steamuser" / "AppData" / "Roaming" / "Dirt Town"
+            )
+            (proton_dt / "222333444").mkdir(parents=True)
+            (proton_dt / "111222333").mkdir(parents=True)
+            (proton_dt / "not_numeric").mkdir(parents=True)
+            with patch.object(steam.sys, "platform", "linux"):
+                profs = steam.discover_profile_dirs(game_dir)
+                self.assertEqual(
+                    profs,
+                    sorted([(proton_dt / "111222333").resolve(), (proton_dt / "222333444").resolve()]),
+                )
+
+            # Windows profile discovery reads %APPDATA%\Dirt Town\<account_id>.
+            win_appdata = root / "WinAppData"
+            (win_appdata / "Dirt Town" / "555666777").mkdir(parents=True)
+            with patch.object(steam.sys, "platform", "win32"), patch.dict(os.environ, {"APPDATA": str(win_appdata)}):
+                self.assertEqual(
+                    steam.discover_profile_dirs(game_dir),
+                    [(win_appdata / "Dirt Town" / "555666777").resolve()],
+                )
+
+            # Missing dirs never crash.
+            with patch.object(steam.sys, "platform", "linux"):
+                self.assertEqual(steam.discover_profile_dirs(root / "nonexistent/common/Dirt Town"), [])
+
+    def test_universal_classifier_all_kinds_wrappers_and_rejections(self) -> None:
+        stock_sha = core.STOCK_EXE_SHA256
+
+        def write_zip(path: Path, entries: dict[str, bytes]) -> Path:
+            with zipfile.ZipFile(path, "w") as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            kit_dir = root / "kit"
+            kit_dir.mkdir()
+
+            # 1. Native plugin wrapped inside mods/<slug>/...
+            nat_zip = write_zip(root / "wrapped_native.zip", {
+                "OuterWrap/mods/asset-overlay/mod.json": json.dumps({
+                    "schema": 2,
+                    "id": "asset-overlay",
+                    "name": "Asset Overlay",
+                    "version": "0.2.0",
+                    "summary": "Non-destructive VFS overlay",
+                    "steam_app_id": "5275590",
+                    "steam_build_id": core.BUILD_ID,
+                    "stock_exe_sha256": stock_sha,
+                    "allow_unknown_build": True,
+                    "plugin": {"dll": "asset_overlay.dll", "abi_version": 1, "priority": 75},
+                }).encode("utf-8"),
+                "OuterWrap/mods/asset-overlay/asset_overlay.dll": make_synthetic_win64_dll(b"ASSET_OV"),
+            })
+            pkg_nat = core.import_mod_zip(nat_zip, data_dir)
+            self.assertEqual(pkg_nat.id, "asset-overlay")
+            self.assertEqual(pkg_nat.kind, "plugin")
+            self.assertEqual(pkg_nat.source_format, "native_v2")
+
+            # 2. Official 0.2.0+ mod (`mod.toml` with `format = 1`).
+            off_zip = write_zip(root / "cat_loader.zip", {
+                "cat_loader/mod.toml": b'format = 1\nid = "cat-loader"\nname = "Cat Loader"\nversion = "1.2.0"\nauthor = "Builder"\n',
+                "cat_loader/script.luau": b"-- luau script\n",
+            })
+            pkg_off = core.import_mod_zip(off_zip, data_dir)
+            self.assertEqual(pkg_off.kind, "official")
+            self.assertEqual(pkg_off.id, "cat-loader")
+            self.assertEqual(pkg_off.author, "Builder")
+            self.assertEqual(pkg_off.deploy_meta["official_id"], "cat-loader")
+
+            # 3a. Custom Site Map (`sites/<name>/<name>.toml`).
+            map1_zip = write_zip(root / "quartz_quarry.zip", {
+                "QuartzPack/sites/quartz_quarry/quartz_quarry.toml": b'[site]\nname = "Quartz Quarry"\n',
+                "QuartzPack/sites/quartz_quarry/terrain.bin": b"\x00\x01\x02\x03",
+            })
+            pkg_map1 = core.import_mod_zip(map1_zip, data_dir)
+            self.assertEqual(pkg_map1.kind, "map")
+            self.assertEqual(pkg_map1.deploy_meta["site_names"], ["quartz_quarry"])
+
+            # 3b. Custom Site Map (root `<name>.toml` + `.dig`/`.bin` without `sites/`).
+            map2_zip = write_zip(root / "ejecta.zip", {
+                "Ejecta/ejecta.toml": b'name = "Ejecta"\n',
+                "Ejecta/terrain.dig": b"DIG0",
+            })
+            pkg_map2 = core.import_mod_zip(map2_zip, data_dir)
+            self.assertEqual(pkg_map2.kind, "map")
+            self.assertEqual(pkg_map2.deploy_meta["site_names"], ["ejecta"])
+
+            # 4a. Overlay mod (`override/` + `[[site_edit]]`).
+            ov1_zip = write_zip(root / "rock_drill.zip", {
+                "mods/faster_drill/mod.toml": (
+                    b'id = "faster-drill"\nname = "Faster Drill"\nversion = "1.0.1"\n'
+                    b'[[site_edit]]\nfile = "sites/default/site.toml"\nfind = "speed = 1.0"\nreplace = "speed = 2.0"\n'
+                ),
+                "mods/faster_drill/override/machines/drill.toml": b"[drill]\nspeed = 2.0\n",
+            })
+            pkg_ov1 = core.import_mod_zip(ov1_zip, data_dir)
+            self.assertEqual(pkg_ov1.kind, "overlay")
+            self.assertEqual(pkg_ov1.requires, ("asset-overlay",))
+            self.assertTrue(pkg_ov1.deploy_meta["merge_toml"])
+            self.assertEqual(pkg_ov1.deploy_meta["overlay_files"], ["machines/drill.toml"])
+            self.assertEqual(len(pkg_ov1.deploy_meta["site_edits"]), 1)
+
+            # 4b. Overlay mod (#54-style mirrored `data.pack` loose TOML).
+            ov2_zip = write_zip(root / "shop_unlock.zip", {
+                "shop.toml": b"[shop]\nunlock_all = true\n",
+                "machines/drill.toml": b"[drill]\ntorque = 500\n",
+            })
+            pkg_ov2 = core.import_mod_zip(ov2_zip, data_dir)
+            self.assertEqual(pkg_ov2.kind, "overlay")
+            self.assertEqual(pkg_ov2.requires, ("asset-overlay",))
+            self.assertEqual(pkg_ov2.deploy_meta["overlay_files"], ["machines/drill.toml", "shop.toml"])
+
+            # 5. Community `mod.toml` (`[[catalog]]`, code DLL, hybrid `official/<id>/`).
+            comm_zip = write_zip(root / "dump_truck.zip", {
+                "mods/dump_truck/mod.toml": (
+                    b'id = "dump-truck"\nname = "Dump Truck"\nversion = "2.4.0"\n'
+                    b'[[catalog]]\nid = "dump_truck"\n'
+                ),
+                "mods/dump_truck/dump_truck.dll": make_synthetic_win64_dll(b"DUMP_TRUCK_DLL"),
+                "mods/dump_truck/official/dump_truck/mod.toml": b'format = 1\nname = "Dump Truck 0.2.0"\n',
+                "mods/dump_truck/official/dump_truck/truck.luau": b"-- truck\n",
+            })
+            pkg_comm = core.import_mod_zip(comm_zip, data_dir)
+            self.assertEqual(pkg_comm.kind, "community")
+            self.assertTrue(pkg_comm.deploy_meta["has_official_subdir"])
+            self.assertTrue(pkg_comm.deploy_meta["has_code_dll"])
+            self.assertTrue(pkg_comm.deploy_meta["has_catalog"])
+            self.assertEqual(pkg_comm.deploy_meta["official_subdirs"], ["dump_truck"])
+
+            # 6. Foreign `version.dll` proxy with ModLoaderApi + DT-MOD-LOADER-VERSION markers.
+            proxy_v_bytes = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.3.0\x00")
+            pv_zip = write_zip(root / "community_runtime.zip", {
+                "DirtTownLoader/version.dll": proxy_v_bytes,
+            })
+            pkg_pv = core.import_mod_zip(pv_zip, data_dir)
+            self.assertEqual(pkg_pv.kind, "proxy_version")
+            self.assertEqual(pkg_pv.version, "2.3.0")
+            self.assertEqual(pkg_pv.deploy_meta["foreign_kind"], "modloader-api")
+            self.assertTrue(pkg_pv.deploy_meta["has_modloader_api"])
+
+            # 7. Foreign `winmm.dll` proxy with `data/*.toml` & `mod_tools/*` companions.
+            pw_zip = write_zip(root / "enhanced_controller.zip", {
+                "winmm.dll": make_synthetic_win64_dll(b"ENH_CTRL_WINMM"),
+                "data/controller.toml": b"[controller]\ndeadzone = 0.08\n",
+                "mod_tools/bindings.ini": b"[sticks]\nleft = steer\n",
+            })
+            pkg_pw = core.import_mod_zip(pw_zip, data_dir)
+            self.assertEqual(pkg_pw.kind, "proxy_winmm")
+            self.assertEqual(pkg_pw.deploy_meta["companion_files"], ["data/controller.toml", "mod_tools/bindings.ini"])
+
+            # discover_mods loads ALL 7 kinds cleanly & reconcile auto-enables asset-overlay for overlays!
+            all_mods = core.discover_mods(kit_dir, data_dir)
+            self.assertEqual(
+                {m.kind for m in all_mods},
+                {"plugin", "official", "map", "overlay", "community", "proxy_version", "proxy_winmm"},
+            )
+            sel, notes = core.reconcile_mod_selection(all_mods, {"faster-drill"}, toggled_id="faster-drill", toggled_state=True)
+            self.assertEqual(sel, {"faster-drill", "asset-overlay"})
+            self.assertTrue(any("Asset Overlay" in n for n in notes))
+
+            # Rejection guards: .dtenc, Demo-only installers, standalone tools, symlink entry.
+            dtenc_zip = write_zip(root / "locked.zip", {"bundle.dtenc": b"ENC01234"})
+            with self.assertRaisesRegex(ValueError, r"Encrypted \.dtenc packs"):
+                core.import_mod_zip(dtenc_zip, data_dir)
+
+            demo1_zip = write_zip(root / "fps_demo.zip", {"install_fps_mod.py": b"print('demo')"})
+            with self.assertRaisesRegex(ValueError, r"legacy Dirt Town Demo"):
+                core.import_mod_zip(demo1_zip, data_dir)
+
+            demo2_zip = write_zip(root / "mac_demo.zip", {"Install.command": b"#!/bin/sh\necho demo"})
+            with self.assertRaisesRegex(ValueError, r"legacy Dirt Town Demo"):
+                core.import_mod_zip(demo2_zip, data_dir)
+
+            demo3_zip = write_zip(root / "demo_patcher.zip", {"patcher.py": b"# Patches Dirt Town Demo binary\n"})
+            with self.assertRaisesRegex(ValueError, r"legacy Dirt Town Demo"):
+                core.import_mod_zip(demo3_zip, data_dir)
+
+            # Additional community (`events` / `[[byte_patch]]`) and standalone `official/<id>/` variants.
+            ev_zip = write_zip(root / "ev_mod.zip", {
+                "mod.toml": b'id = "ev-mod"\nname = "Event Mod"\n[events]\non_tick = "run"\n',
+            })
+            self.assertEqual(core.import_mod_zip(ev_zip, data_dir).kind, "community")
+            bp_zip = write_zip(root / "bp_mod.zip", {
+                "mod.toml": b'id = "bp-mod"\nname = "Patch Mod"\n[[byte_patch]]\noffset = "0x10"\n',
+            })
+            self.assertEqual(core.import_mod_zip(bp_zip, data_dir).kind, "community")
+            off_sub_zip = write_zip(root / "off_sub.zip", {
+                "official/mini_skid/mod.toml": b'format = 1\nname = "Mini Skid"\n',
+                "official/mini_skid/skid.luau": b"-- skid\n",
+            })
+            pkg_off_sub = core.import_mod_zip(off_sub_zip, data_dir)
+            self.assertEqual(pkg_off_sub.kind, "official")
+            self.assertEqual(pkg_off_sub.deploy_meta["official_id"], "mini_skid")
+
+            tool_zip = write_zip(root / "money_editor.zip", {
+                "MoneyEditor.exe": b"MZ" + b"\x00" * 64,
+                "README.txt": b"Run externally",
+            })
+            with self.assertRaisesRegex(ValueError, r"Standalone external tool"):
+                core.import_mod_zip(tool_zip, data_dir)
+
+            pyw_zip = write_zip(root / "helper_tool.zip", {"save_editor.pyw": b"import tkinter"})
+            with self.assertRaisesRegex(ValueError, r"Standalone external tool"):
+                core.import_mod_zip(pyw_zip, data_dir)
+
+            sym_zip = root / "symlink.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("shop.toml")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, b"/etc/passwd")
+            with self.assertRaisesRegex(ValueError, r"Symlink entry rejected"):
+                core.import_mod_zip(sym_zip, data_dir)
+
+    def test_namespace_isolation_multikind_deploy_winmm_conflict_and_clean_uninstall(self) -> None:
+        stock_exe = b"SYNTH_STOCK_EXE_MULTI_" + bytes(range(64))
+        stock_sha = sha256_bytes(stock_exe)
+        host_bytes = make_synthetic_win64_dll(b"OUR_HOST_UNIFIED")
+        proxy_v_bytes = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.3.1\x00")
+        winmm_a_bytes = make_synthetic_win64_dll(b"WINMM_A")
+        winmm_b_bytes = make_synthetic_win64_dll(b"WINMM_B")
+
+        def write_zip(path: Path, entries: dict[str, bytes]) -> Path:
+            with zipfile.ZipFile(path, "w") as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return path
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(core, "STOCK_EXE_SHA256", stock_sha), \
+             patch.dict(core.KNOWN_STOCK_BUILDS, {stock_sha: ("27184849", core.STOCK_MANIFEST)}, clear=True):
+            root = Path(td)
+            kit_dir = root / "kit"
+            loader_dir = root / "loader_cfg"
+            data_dir = root / "data"
+            game_dir = root / "steamapps" / "common" / "Dirt Town"
+            profile_dir = root / "profiles" / "445566778"
+            for d in (kit_dir / "runtime", loader_dir, game_dir, profile_dir / "saves"):
+                d.mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (loader_dir / core.STOCK_MANIFEST).write_text(f"{stock_sha}  dirttown.exe\n", encoding="utf-8")
+            (profile_dir / "saves/slot1.sav").write_bytes(b"PLAYER_SAVE")
+
+            # Import all kinds.
+            z_ov_plug = write_zip(root / "asset_overlay.zip", {
+                "mod.json": json.dumps({
+                    "schema": 2, "id": "asset-overlay", "name": "Asset Overlay", "version": "0.2.0",
+                    "steam_app_id": "5275590", "steam_build_id": "27184849", "stock_exe_sha256": stock_sha,
+                    "allow_unknown_build": True,
+                    "plugin": {"dll": "asset_overlay.dll", "abi_version": 1, "priority": 75},
+                }).encode("utf-8"),
+                "asset_overlay.dll": make_synthetic_win64_dll(b"ASSET_OV_DLL"),
+            })
+            z_ov1 = write_zip(root / "ov1.zip", {
+                "mod.toml": (
+                    b'id = "ov-base"\nname = "Base Tweak"\n'
+                    b'[[site_edit]]\nfile = "sites/s1/s1.toml"\nfind = "a=1"\nreplace = "a=2"\n'
+                ),
+                "override/shop.toml": b"[shop]\nprice_mult = 0.5\n",
+            })
+            z_ov2 = write_zip(root / "ov2.zip", {
+                "shop.toml": b"[shop]\nunlock_all = true\n",
+            })
+            z_off = write_zip(root / "off.zip", {
+                "mod.toml": b'format = 1\nid = "off-truck"\nname = "Official Truck"\n',
+                "truck.luau": b"-- hi\n",
+            })
+            z_map = write_zip(root / "map.zip", {
+                "sites/canso/canso.toml": b'[site]\nname = "Canso"\n',
+                "sites/canso/terrain.bin": b"BIN",
+            })
+            z_comm = write_zip(root / "comm.zip", {
+                "mod.toml": b'id = "comm-pack"\nname = "Comm Pack"\n[[catalog]]\nid = "x"\n',
+                "comm.dll": make_synthetic_win64_dll(b"COMM_DLL"),
+            })
+            z_pv = write_zip(root / "pv.zip", {"version.dll": proxy_v_bytes})
+            z_w1 = write_zip(root / "w1.zip", {
+                "winmm.dll": winmm_a_bytes,
+                "data/ctrl.toml": b"[ctrl]\nmode = 1\n",
+                "mod_tools/tool.ini": b"enabled=1\n",
+            })
+            z_w2 = write_zip(root / "w2.zip", {"winmm.dll": winmm_b_bytes})
+
+            p_ao = core.import_mod_zip(z_ov_plug, data_dir)
+            p_ov1 = core.import_mod_zip(z_ov1, data_dir)
+            p_ov2 = core.import_mod_zip(z_ov2, data_dir)
+            p_off = core.import_mod_zip(z_off, data_dir)
+            p_map = core.import_mod_zip(z_map, data_dir)
+            p_comm = core.import_mod_zip(z_comm, data_dir)
+            p_pv = core.import_mod_zip(z_pv, data_dir)
+            p_w1 = core.import_mod_zip(z_w1, data_dir)
+            p_w2 = core.import_mod_zip(z_w2, data_dir)
+
+            # Symmetric proxy_winmm conflict rejected cleanly!
+            self.assertEqual(core.symmetric_conflict_ids(p_w1.id, [p_w1, p_w2]), [p_w2.id])
+            with self.assertRaisesRegex(ValueError, "cannot be enabled at the same time"):
+                core.deploy_to_steam(game_dir, [p_w1, p_w2], kit_dir, data_dir, loader_dir)
+
+            # Official/map require profile_dir when none is discoverable.
+            with self.assertRaisesRegex(ValueError, "user profile directory was not found"):
+                core.deploy_to_steam(game_dir, [p_off], kit_dir, data_dir, loader_dir)
+
+            # Step 1: Deploy native plugin WITHOUT chainload -> lives in <game_dir>/mods/asset-overlay/.
+            st1 = core.deploy_to_steam(game_dir, [p_ao], kit_dir, data_dir, loader_dir)
+            self.assertEqual(st1["native_mods_dir"], "mods")
+            self.assertTrue((game_dir / "mods/asset-overlay/asset_overlay.dll").is_file())
+            self.assertFalse((game_dir / "dt_mods").exists())
+
+            # Step 2: Deploy ALL kinds WITH proxy_version -> native plugin isolates to dt_mods/ (old mods/ cleaned!),
+            # community goes to mods/, overlays to dt_overlays/ + order.toml + site_edits.toml,
+            # official & map go to profile_dir/{mods,sites}/, proxy_winmm to winmm.dll + companions!
+            st2 = core.deploy_to_steam(
+                game_dir,
+                [p_ao, p_ov1, p_ov2, p_off, p_map, p_comm, p_pv, p_w1],
+                kit_dir, data_dir, loader_dir,
+                overlay_order=[p_ov2.id, p_ov1.id],
+                profile_dir=profile_dir,
+            )
+            self.assertEqual(st2["native_mods_dir"], "dt_mods")
+            self.assertTrue((game_dir / "dt_mods/asset-overlay/asset_overlay.dll").is_file())
+            self.assertFalse((game_dir / "mods/asset-overlay").exists())
+            self.assertTrue((game_dir / "mods/comm-pack/comm.dll").is_file())
+            self.assertEqual((game_dir / f"dt_chainload_{p_pv.id}.dll").read_bytes(), proxy_v_bytes)
+            self.assertIn(f'"{f"dt_chainload_{p_pv.id}.dll"}" = true', (game_dir / "dt_mods.toml").read_text(encoding="utf-8"))
+            self.assertEqual((game_dir / "winmm.dll").read_bytes(), winmm_a_bytes)
+            self.assertTrue((game_dir / "data/ctrl.toml").is_file())
+            self.assertTrue((game_dir / "mod_tools/tool.ini").is_file())
+            self.assertTrue((game_dir / f"dt_overlays/{p_ov1.id}/shop.toml").is_file())
+            self.assertTrue((game_dir / f"dt_overlays/{p_ov2.id}/shop.toml").is_file())
+            order_txt = (game_dir / "dt_overlays/order.toml").read_text(encoding="utf-8")
+            self.assertLess(order_txt.index(f'id = "{p_ov2.id}"'), order_txt.index(f'id = "{p_ov1.id}"'))
+            self.assertIn("priority = 10", order_txt)
+            self.assertIn("priority = 20", order_txt)
+            self.assertIn("merge_toml = true", order_txt)
+            se_txt = (game_dir / "dt_overlays/site_edits.toml").read_text(encoding="utf-8")
+            self.assertIn('file = "sites/s1/s1.toml"', se_txt)
+            self.assertIn('replace = "a=2"', se_txt)
+            self.assertTrue((profile_dir / "mods/off-truck/mod.toml").is_file())
+            self.assertTrue((profile_dir / "sites/canso/canso.toml").is_file())
+
+            # Inspect reports managed winmm as NOT unmanaged third-party and tracks active_non_native.
+            gs = core.inspect_game(game_dir, kit_dir, loader_dir, profile_dir=profile_dir)
+            self.assertNotIn("winmm.dll", gs.third_party_items)
+            self.assertIn(p_off.id, gs.active_non_native)
+            self.assertIn(p_map.id, gs.active_non_native)
+
+            # Step 3: Switching back to non-chainload moves native plugins cleanly from dt_mods/ back to mods/.
+            st3 = core.deploy_to_steam(game_dir, [p_ao], kit_dir, data_dir, loader_dir, profile_dir=profile_dir)
+            self.assertEqual(st3["native_mods_dir"], "mods")
+            self.assertTrue((game_dir / "mods/asset-overlay/asset_overlay.dll").is_file())
+            self.assertFalse((game_dir / "dt_mods").exists())
+            self.assertFalse((game_dir / f"dt_chainload_{p_pv.id}.dll").exists())
+            self.assertFalse((game_dir / "winmm.dll").exists())
+            self.assertFalse((game_dir / "dt_overlays").exists())
+            self.assertFalse((profile_dir / "mods/off-truck").exists())
+            self.assertFalse((profile_dir / "sites/canso").exists())
+
+            # Step 4: Re-deploy full multi-kind set, then verify clean vanilla uninstall removes everything across game_dir & profile_dir!
+            core.deploy_to_steam(
+                game_dir,
+                [p_ao, p_ov1, p_ov2, p_off, p_map, p_comm, p_pv, p_w1],
+                kit_dir, data_dir, loader_dir,
+                overlay_order=[p_ov2.id, p_ov1.id],
+                profile_dir=profile_dir,
+            )
+            core.uninstall_from_steam(game_dir, data_dir)
+            for gone in (
+                game_dir / "version.dll",
+                game_dir / "dt_mods",
+                game_dir / "mods",
+                game_dir / "dt_overlays",
+                game_dir / f"dt_chainload_{p_pv.id}.dll",
+                game_dir / "winmm.dll",
+                game_dir / "data/ctrl.toml",
+                game_dir / "mod_tools/tool.ini",
+                profile_dir / "mods/off-truck",
+                profile_dir / "sites/canso",
+            ):
+                self.assertFalse(gone.exists(), f"Stale managed artifact remained after uninstall: {gone}")
+            self.assertEqual((profile_dir / "saves/slot1.sav").read_bytes(), b"PLAYER_SAVE")
+
+    def test_unknown_build_survival_mode_health_report_and_foreign_dll_one_click_import(self) -> None:
+        host_bytes = make_synthetic_win64_dll(b"HOST_SURVIVAL")
+        foreign_api_bytes = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.3.0\x00")
+        winmm_bytes = make_synthetic_win64_dll(b"WINMM_EXISTING")
+
+        def write_zip(path: Path, entries: dict[str, bytes]) -> Path:
+            with zipfile.ZipFile(path, "w") as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit_dir = root / "kit"
+            loader_dir = root / "loader_cfg"
+            data_dir = root / "data"
+            steamapps = root / "steamapps"
+            game_dir = steamapps / "common" / "Dirt Town"
+            profile_dir = root / "profiles" / "778899001"
+            for d in (kit_dir / "runtime", loader_dir, game_dir / "mod_tools", profile_dir):
+                d.mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            (loader_dir / core.STOCK_MANIFEST).write_text(f"{'0' * 64}  dirttown.exe\n", encoding="utf-8")
+
+            # Case A: Known build in appmanifest (27184849), but dirttown.exe was patched on disk -> error modified_exe!
+            (game_dir / "dirttown.exe").write_bytes(b"PATCHED_EXE_BYTES")
+            (steamapps / "appmanifest_5275590.acf").write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27184849"\n}\n', encoding="utf-8"
+            )
+            (game_dir / "version.dll").write_bytes(foreign_api_bytes)
+            (game_dir / "winmm.dll").write_bytes(winmm_bytes)
+            (game_dir / "mod_tools/ctrl.ini").write_text("deadzone=0.1\n", encoding="utf-8")
+            (game_dir / "modloader_dt.exe").write_bytes(b"MZ" + b"\x00" * 64)
+
+            st_patched = core.inspect_game(game_dir, kit_dir, loader_dir, profile_dir=profile_dir)
+            self.assertEqual(st_patched.foreign_host_kind, "modloader-api")
+            codes_patched = {i.code: i for i in st_patched.health_issues}
+            self.assertIn("modified_exe", codes_patched)
+            self.assertEqual(codes_patched["modified_exe"].severity, "error")
+            self.assertEqual(codes_patched["modified_exe"].action, "verify_steam_files")
+            self.assertIn("foreign_version_dll", codes_patched)
+            self.assertEqual(codes_patched["foreign_version_dll"].action, "import_foreign_version_dll")
+            self.assertIn("coexisting_winmm", codes_patched)
+            self.assertIn("coexisting_modloader_dt", codes_patched)
+
+            # 1-click import of foreign version.dll & winmm.dll from game_dir.
+            imp_ver = core.import_foreign_dll_from_game(game_dir, data_dir, "version.dll")
+            self.assertEqual(imp_ver.kind, "proxy_version")
+            self.assertEqual(imp_ver.id, "community-modloader")
+            self.assertEqual(imp_ver.version, "2.3.0")
+            imp_winmm = core.import_foreign_dll_from_game(game_dir, data_dir, "winmm.dll")
+            self.assertEqual(imp_winmm.kind, "proxy_winmm")
+            self.assertEqual(imp_winmm.deploy_meta["companion_files"], ["mod_tools/ctrl.ini"])
+
+            # Case B: Staging 0.2.0 build (27236198) -> warn unknown_build + update-safe survival deploy!
+            (steamapps / "appmanifest_5275590.acf").write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27236198"\n'
+                '  "UserConfig"\n  {\n    "BetaKey" "staging"\n  }\n}\n',
+                encoding="utf-8",
+            )
+            st_stage = core.inspect_game(game_dir, kit_dir, loader_dir, profile_dir=profile_dir)
+            self.assertEqual(st_stage.steam_branch, "staging")
+            self.assertEqual(st_stage.steam_manifest_build, "27236198")
+            codes_stage = {i.code: i for i in st_stage.health_issues}
+            self.assertIn("unknown_build", codes_stage)
+            self.assertEqual(codes_stage["unknown_build"].severity, "warn")
+
+            # Prepare pinned native plugin + forward-compatible asset-overlay + overlay + hybrid community + official + map.
+            p_pinned = core.import_mod_zip(write_zip(root / "pinned.zip", {
+                "mod.json": json.dumps({
+                    "schema": 2, "id": "pinned-mod", "name": "Pinned Mod", "version": "0.1.0",
+                    "steam_app_id": "5275590", "steam_build_id": "27184849",
+                    "stock_exe_sha256": core.STOCK_EXE_SHA256,
+                    "allow_unknown_build": False,
+                    "plugin": {"dll": "pinned.dll", "abi_version": 1, "priority": 50},
+                }).encode("utf-8"),
+                "pinned.dll": make_synthetic_win64_dll(b"PINNED"),
+            }), data_dir)
+            p_ao = core.import_mod_zip(write_zip(root / "ao.zip", {
+                "mod.json": json.dumps({
+                    "schema": 2, "id": "asset-overlay", "name": "Asset Overlay", "version": "0.2.0",
+                    "steam_app_id": "5275590", "steam_build_id": "27184849",
+                    "stock_exe_sha256": core.STOCK_EXE_SHA256,
+                    "allow_unknown_build": True,
+                    "plugin": {"dll": "asset_overlay.dll", "abi_version": 1, "priority": 75},
+                }).encode("utf-8"),
+                "asset_overlay.dll": make_synthetic_win64_dll(b"AO_FWD"),
+            }), data_dir)
+            p_ov = core.import_mod_zip(write_zip(root / "ov.zip", {
+                "economy.toml": b"[economy]\nmult = 2.0\n",
+            }), data_dir)
+            p_hybrid = core.import_mod_zip(write_zip(root / "hybrid.zip", {
+                "mod.toml": b'id = "hybrid-truck"\nname = "Hybrid Truck"\n[[catalog]]\nid = "ht"\n',
+                "official/hybrid_truck/mod.toml": b'format = 1\nname = "Hybrid Truck 0.2.0"\n',
+            }), data_dir)
+            p_off = core.import_mod_zip(write_zip(root / "off2.zip", {
+                "mod.toml": b'format = 1\nid = "staging-tool"\nname = "Staging Tool"\n',
+            }), data_dir)
+            p_map = core.import_mod_zip(write_zip(root / "map2.zip", {
+                "sites/north_pit/north_pit.toml": b'[site]\nname = "North Pit"\n',
+            }), data_dir)
+
+            state = core.deploy_to_steam(
+                game_dir,
+                [p_pinned, p_ao, p_ov, p_hybrid, p_off, p_map, imp_ver, imp_winmm],
+                kit_dir, data_dir, loader_dir,
+                profile_dir=profile_dir,
+                allow_unknown_build_survival=True,
+            )
+            self.assertTrue(state["survival_mode"])
+            self.assertEqual(state["skipped_mods"], ["pinned-mod"])
+            self.assertNotIn("pinned-mod", state["enabled_mods"])
+            self.assertIn("asset-overlay", state["enabled_mods"])
+            self.assertTrue((game_dir / "version.dll").is_file())
+            self.assertTrue((game_dir / "dt_mods/asset-overlay/asset_overlay.dll").is_file())
+            self.assertFalse((game_dir / "dt_mods/pinned-mod").exists())
+            # Imported foreign version.dll was NOT duplicated as dt_chainload_version.dll!
+            self.assertEqual(state["chainload_dlls"], ["dt_chainload_community-modloader.dll"])
+            self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+            # Hybrid community mod synced official/hybrid_truck into profile_dir/mods/ on unknown 0.2.0 build!
+            self.assertTrue((profile_dir / "mods/hybrid_truck/mod.toml").is_file())
+            self.assertTrue((profile_dir / "mods/staging-tool/mod.toml").is_file())
+            self.assertTrue((profile_dir / "sites/north_pit/north_pit.toml").is_file())
+            self.assertTrue((game_dir / f"dt_overlays/{p_ov.id}/economy.toml").is_file())
+
+            # Pure official+map survival deploy without native/chainload skips version.dll cleanly.
+            st_no_host = core.deploy_to_steam(
+                game_dir, [p_off, p_map], kit_dir, data_dir, loader_dir,
+                profile_dir=profile_dir, allow_unknown_build_survival=True,
+            )
+            self.assertIsNone(st_no_host["host_dll"])
+            self.assertFalse((game_dir / "version.dll").exists())
+            self.assertTrue((profile_dir / "mods/staging-tool/mod.toml").is_file())
+            self.assertTrue((profile_dir / "sites/north_pit/north_pit.toml").is_file())
+
+            core.uninstall_from_steam(game_dir, data_dir)
+            self.assertFalse((profile_dir / "mods/staging-tool").exists())
+            self.assertFalse((profile_dir / "sites/north_pit").exists())
+
+    def test_overlay_conflicts_config_editor_profiles_and_cli(self) -> None:
+        def write_zip(path: Path, entries: dict[str, bytes]) -> Path:
+            with zipfile.ZipFile(path, "w") as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            game_dir = root / "game"
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(b"UNKNOWN_EXE")
+            (game_dir / "dt_dlss.toml").write_text("quality = 2\n", encoding="utf-8")
+            (game_dir / "mod_configs").mkdir()
+            (game_dir / "mod_configs/dlss.ini").write_text("[dlss]\nsharpness = 0.5\n", encoding="utf-8")
+
+            p1 = core.import_mod_zip(write_zip(root / "tweak_a.zip", {
+                "shop.toml": b"[shop]\nunlock_all = true\nprice_mult = 0.8\n",
+                "textures/sign.dds": b"DDS_A",
+            }), data_dir)
+            p2 = core.import_mod_zip(write_zip(root / "tweak_b.zip", {
+                "shop.toml": b"[shop]\nfree_repairs = true\n",
+                "textures/sign.dds": b"DDS_B",
+            }), data_dir)
+            p3 = core.import_mod_zip(write_zip(root / "tweak_c.zip", {
+                "shop.toml": b"[shop]\nprice_mult = 0.25\n",
+            }), data_dir)
+
+            # Disjoint keys -> key-merged; same key -> same-key override; binary -> file-override.
+            c_disjoint = core.detect_overlay_conflicts([p1, p2], {p1.id, p2.id}, overlay_order=[p1.id, p2.id])
+            by_path_d = {c["path"]: c for c in c_disjoint}
+            self.assertEqual(by_path_d["shop.toml"]["resolution"], "key-merged")
+            self.assertEqual(by_path_d["shop.toml"]["severity"], "info")
+            self.assertEqual(by_path_d["textures/sign.dds"]["resolution"], "file-override")
+            self.assertEqual(by_path_d["textures/sign.dds"]["winner"], p2.id)
+
+            c_collide = core.detect_overlay_conflicts([p1, p3], {p1.id, p3.id}, overlay_order=[p1.id, p3.id])
+            self.assertEqual(c_collide[0]["resolution"], "same-key override")
+            self.assertEqual(c_collide[0]["severity"], "warn")
+            self.assertEqual(c_collide[0]["colliding_keys"], ["[shop].price_mult"])
+            self.assertEqual(c_collide[0]["winner"], p3.id)
+
+            # Config discovery & safe atomic editor.
+            dlss_stub = core.ModPackage(
+                id="dlss", name="DLSS", version="0.1", summary="DLSS",
+                steam_app_id="5275590", steam_build_id=core.BUILD_ID,
+                stock_exe_sha256=core.STOCK_EXE_SHA256,
+                plugin_dll=None, plugin_dll_name="", abi_version=1,
+                default_priority=50, conflicts=(), providers=(), root_dir=root / "dlss_src",
+            )
+            cfgs = core.discover_mod_config_files(dlss_stub, game_dir)
+            self.assertEqual({p.name for p in cfgs}, {"dt_dlss.toml", "dlss.ini"})
+            ov_cfgs = core.discover_mod_config_files(p1, game_dir)
+            self.assertEqual([p.name for p in ov_cfgs], ["shop.toml"])
+
+            cfg_file = game_dir / "dt_dlss.toml"
+            self.assertIn("quality = 2", core.read_config_text(cfg_file))
+            core.write_config_text(cfg_file, "quality = 3\n")
+            self.assertEqual(core.read_config_text(cfg_file), "quality = 3\n")
+
+            # Reject traversal, binary, forbidden extension, oversized, and symlinks.
+            with self.assertRaises(ValueError):
+                core.read_config_text(Path(str(game_dir) + "/../dt_dlss.toml"))
+            bin_toml = game_dir / "bad.toml"
+            bin_toml.write_bytes(b"abc\x00def")
+            with self.assertRaisesRegex(ValueError, "binary"):
+                core.read_config_text(bin_toml)
+            with self.assertRaisesRegex(ValueError, "Unsupported config"):
+                core.write_config_text(game_dir / "evil.dll", "nope")
+            with self.assertRaisesRegex(ValueError, "safety limit"):
+                core.write_config_text(cfg_file, "x" * (core.MAX_CONFIG_BYTES + 1))
+            sym_cfg = game_dir / "link.toml"
+            sym_cfg.symlink_to(cfg_file)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                core.read_config_text(sym_cfg)
+
+            # Named profiles persistence.
+            self.assertEqual(core.load_profiles(data_dir), {})
+            core.save_profile(data_dir, "Heavy Haul", [p1.id, p2.id], overlay_order=[p2.id, p1.id], chainload_dlls=["extra.dll"])
+            profs = core.load_profiles(data_dir)
+            self.assertIn("Heavy Haul", profs)
+            self.assertEqual(profs["Heavy Haul"]["overlay_order"], [p2.id, p1.id])
+            self.assertEqual(profs["Heavy Haul"]["chainload_dlls"], ["extra.dll"])
+            self.assertTrue(core.delete_profile(data_dir, "Heavy Haul"))
+            self.assertFalse(core.delete_profile(data_dir, "Heavy Haul"))
+
+            # CLI integration: import, list, health, profile save|list|load|delete, order.
+            def run_cli(*argv: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(LOADER_DIR / "main.py"), "--kit", str(root / "empty_kit"), "--data", str(data_dir), *argv],
+                    capture_output=True, text=True, timeout=15,
+                )
+
+            r_list = run_cli("list")
+            self.assertEqual(r_list.returncode, 0, r_list.stderr)
+            self.assertIn("[Overlay / TOML]", r_list.stdout)
+
+            r_imp = run_cli("import", str(root / "tweak_a.zip"))
+            self.assertEqual(r_imp.returncode, 0, r_imp.stderr)
+            self.assertIn("[Overlay / TOML]", r_imp.stdout)
+            self.assertIn("Requires: asset-overlay", r_imp.stdout)
+
+            r_health = run_cli("health", "--game", str(game_dir))
+            self.assertEqual(r_health.returncode, 0, r_health.stderr)
+            self.assertIn("unknown_build", r_health.stdout)
+
+            r_psave = run_cli("profile", "save", "Daily", "--mod", p1.id, "--order", p1.id)
+            self.assertEqual(r_psave.returncode, 0, r_psave.stderr)
+            r_plist = run_cli("profile", "list")
+            self.assertEqual(r_plist.returncode, 0, r_plist.stderr)
+            self.assertIn("Daily", r_plist.stdout)
+            r_pload = run_cli("profile", "load", "Daily")
+            self.assertEqual(r_pload.returncode, 0, r_pload.stderr)
+            self.assertIn(p1.id, r_pload.stdout)
+
+            r_ord = run_cli("order", p1.id, p3.id)
+            self.assertEqual(r_ord.returncode, 0, r_ord.stderr)
+            self.assertIn("same-key override", r_ord.stdout)
+
+            # CLI --profile-dir on apply/status/profile load/uninstall for official & map mods.
+            prof_dir = root / "cli_profile" / "998877665"
+            prof_dir.mkdir(parents=True)
+            off_cli = core.import_mod_zip(write_zip(root / "cli_off.zip", {
+                "mod.toml": b'format = 1\nid = "cli-truck"\nname = "CLI Truck"\n',
+            }), data_dir)
+            r_apply = run_cli("apply", "--game", str(game_dir), "--profile-dir", str(prof_dir), "--mod", off_cli.id)
+            self.assertEqual(r_apply.returncode, 0, r_apply.stderr)
+            self.assertTrue((prof_dir / "mods/cli-truck/mod.toml").is_file())
+            r_stat = run_cli("status", "--game", str(game_dir), "--profile-dir", str(prof_dir))
+            self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
+            self.assertIn("cli-truck", r_stat.stdout)
+            r_un = run_cli("uninstall", "--game", str(game_dir), "--profile-dir", str(prof_dir))
+            self.assertEqual(r_un.returncode, 0, r_un.stderr)
+            self.assertFalse((prof_dir / "mods/cli-truck").exists())
+
+            r_pdel = run_cli("profile", "delete", "Daily")
+            self.assertEqual(r_pdel.returncode, 0, r_pdel.stderr)
 
 
 if __name__ == "__main__":

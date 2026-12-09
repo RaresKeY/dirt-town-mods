@@ -7,7 +7,7 @@ plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on d
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -16,7 +16,13 @@ import secrets
 import shutil
 import sys
 import tempfile
+from typing import Any
 import zipfile
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 import steam
 import dxilpatch
@@ -33,13 +39,21 @@ from verify import (
 
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
+PKG_META_FILENAME = ".dt-pkg.json"
+PROFILES_FILENAME = "profiles.json"
+OVERLAY_ORDER_FILENAME = "overlay-order.json"
 CONFIG_FILENAME = "dt_mods.toml"
 MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
 INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
 INGAME_CONTROL_ID = "ingame-control"
+ASSET_OVERLAY_ID = "asset-overlay"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
+WINMM_DLL_NAME = "winmm.dll"
 PRESERVED_FOREIGN_HOST_NAME = "dt_chainload_version.dll"
+PRESERVED_FOREIGN_WINMM_NAME = "dt_backup_winmm.dll"
+NATIVE_ISOLATED_MODS_DIR = "dt_mods"
+OVERLAYS_DIR_NAME = "dt_overlays"
 LOG_FILENAME = "dt_mod_loader.log"
 SOFT_STOCK_FILES = frozenset({"data.pack"})
 CHAINLOAD_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,122}\.dll$", re.IGNORECASE)
@@ -49,15 +63,46 @@ PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNOREC
 PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
 PROTON_VERSION_OVERRIDE_LINE = f'"version"="{PROTON_VERSION_OVERRIDE_VALUE}"'
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
+SAFE_DIRNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 PATCH_STEM_PATTERN = re.compile(r"^([a-z0-9][a-z0-9_-]{0,47})(?:\.([0-9]{5,12}))?$")
-MAX_IMPORT_BYTES = 512 * 1024 * 1024
-MAX_IMPORT_FILES = 256
+MAX_IMPORT_BYTES = 256 << 20
+MAX_IMPORT_FILES = 2048
+MAX_CONFIG_BYTES = 1 << 20
 HOST_ABI_VERSION = 1
 DTMAT_MAGIC = b"DTMT"
 FORBIDDEN_ASSET_EXTENSIONS = {
     ".exe", ".dll", ".pyd", ".so", ".dylib", ".bat", ".cmd", ".ps1",
     ".sh", ".vbs", ".msi", ".scr", ".com", ".zip", ".7z", ".rar", ".dxil",
 }
+ALLOWED_CONFIG_EXTENSIONS = frozenset({".toml", ".ini", ".cfg", ".json", ".txt"})
+MOD_KIND_LABELS: dict[str, str] = {
+    "plugin": "Native",
+    "shader_pack": "Native Shaders",
+    "official": "Official 0.2.0",
+    "map": "Map",
+    "overlay": "Overlay / TOML",
+    "community": "Community",
+    "proxy_version": "Chainload DLL",
+    "proxy_winmm": "Proxy DLL",
+}
+_NON_NATIVE_KINDS = frozenset({"official", "map", "overlay", "community", "proxy_version", "proxy_winmm"})
+_DATA_PACK_ROOT_DIRS = frozenset({
+    "data", "machines", "ui", "sounds", "textures", "materials", "models",
+    "audio", "vehicles", "attachments", "trailers", "locales", "fonts",
+    "shaders", "config", "configs",
+})
+_SEMANTIC_ARCHIVE_ROOTS = _DATA_PACK_ROOT_DIRS | frozenset({
+    "override", "sites", "official", "mod_tools", "assets", "levels", "scripts",
+})
+_DOC_OR_SCRIPT_EXTENSIONS = frozenset({
+    ".py", ".pyw", ".exe", ".bat", ".cmd", ".ps1", ".sh", ".command",
+    ".vbs", ".msi", ".url", ".lnk", ".md", ".txt", ".rtf", ".pdf",
+})
+_TOOL_EXEC_EXTENSIONS = frozenset({".exe", ".pyw", ".py"})
+_SITE_AUX_TOML_NAMES = frozenset({"objects.toml", "terrain.toml", "spawns.toml", "props.toml", "nodes.toml", "roads.toml"})
+_SITE_BINARY_EXTENSIONS = frozenset({".bin", ".dig", ".height", ".raw"})
+_PROTECTED_GAME_FILES = frozenset({"dirttown.exe", "version.dll", "data.pack", "steam_api64.dll"})
 
 
 @dataclass(frozen=True)
@@ -104,6 +149,10 @@ class ModPackage:
     supported_exe_sha256: tuple[str, ...] = ()
     supported_builds: tuple[str, ...] = ()
     allow_unknown_build: bool = False
+    kind: str = "plugin"
+    author: str = ""
+    source_format: str = "native_v2"
+    deploy_meta: dict[str, Any] = field(default_factory=dict, hash=False)
 
     @property
     def is_plugin(self) -> bool:
@@ -113,10 +162,23 @@ class ModPackage:
     def is_shader_pack(self) -> bool:
         return self.shader_pack is not None
 
+    @property
+    def is_native(self) -> bool:
+        return self.kind in ("plugin", "shader_pack")
+
     def supports_exe(self, exe_sha: str) -> bool:
-        if self.allow_unknown_build:
+        if self.allow_unknown_build or not self.is_native:
             return True
         return exe_sha == self.stock_exe_sha256 or exe_sha in self.supported_exe_sha256
+
+
+@dataclass(frozen=True)
+class GameHealthIssue:
+    severity: str
+    code: str
+    title: str
+    detail: str
+    action: str = ""
 
 
 @dataclass(frozen=True)
@@ -135,6 +197,12 @@ class GameStatus:
     chainload_dlls: tuple[str, ...] = ()
     third_party_items: tuple[str, ...] = ()
     preserved_foreign_host: str | None = None
+    steam_branch: str | None = None
+    steam_manifest_build: str | None = None
+    profile_dir: Path | None = None
+    foreign_host_kind: str | None = None
+    health_issues: tuple[GameHealthIssue, ...] = ()
+    active_non_native: tuple[str, ...] = ()
 
 
 def cached_sha256_file(path: Path) -> str:
@@ -202,12 +270,17 @@ def parse_chainload_toml(text: str) -> tuple[str, ...]:
     return tuple(items)
 
 
-def detect_third_party_items(game_dir: Path, managed_mods: set[str] | None = None) -> tuple[str, ...]:
+def detect_third_party_items(
+    game_dir: Path,
+    managed_mods: set[str] | None = None,
+    *,
+    managed_winmm: bool = False,
+) -> tuple[str, ...]:
     """Non-destructively detect coexisting third-party Dirt Town loaders/mods in game_dir."""
     managed = managed_mods or set()
     found: list[str] = []
-    if (game_dir / "winmm.dll").is_file() and not (game_dir / "winmm.dll").is_symlink():
-        found.append("winmm.dll")
+    if not managed_winmm and (game_dir / WINMM_DLL_NAME).is_file() and not (game_dir / WINMM_DLL_NAME).is_symlink():
+        found.append(WINMM_DLL_NAME)
     if (game_dir / "modloader_dt.exe").is_file() and not (game_dir / "modloader_dt.exe").is_symlink():
         found.append("modloader_dt.exe")
     mods_dir = game_dir / "mods"
@@ -231,7 +304,14 @@ def detect_third_party_items(game_dir: Path, managed_mods: set[str] | None = Non
 
 def format_game_status(st: GameStatus) -> str:
     """Format a compact compatibility-aware status summary shared by Qt and Tk GUIs."""
-    parts: list[str] = [f"Stock build {st.build_id}" if st.exe_is_stock else "Different/modified exe"]
+    branch_tag = f" [{st.steam_branch}]" if st.steam_branch and st.steam_branch != "public" else ""
+    if st.exe_is_stock:
+        exe_txt = f"Stock build {st.build_id}{branch_tag}"
+    elif st.steam_manifest_build and st.steam_manifest_build not in {b for b, _ in KNOWN_STOCK_BUILDS.values()}:
+        exe_txt = f"Different/modified exe (build {st.steam_manifest_build}{branch_tag})"
+    else:
+        exe_txt = f"Different/modified exe{branch_tag}"
+    parts: list[str] = [exe_txt]
     if st.host_installed:
         if not st.active_mods:
             mods_txt = "host only"
@@ -241,7 +321,12 @@ def format_game_status(st: GameStatus) -> str:
             mods_txt = f"{', '.join(st.active_mods[:3])} +{len(st.active_mods) - 3}"
         parts.append(f"Host active ({mods_txt})")
     elif st.foreign_host_dll:
-        parts.append("Third-party version.dll detected (auto-chainloads on Apply)")
+        kind_note = f" [{st.foreign_host_kind}]" if st.foreign_host_kind else ""
+        parts.append(f"Third-party version.dll detected{kind_note} (auto-chainloads on Apply)")
+    elif st.active_non_native:
+        shown = ", ".join(st.active_non_native[:3])
+        extra = f" +{len(st.active_non_native) - 3}" if len(st.active_non_native) > 3 else ""
+        parts.append(f"Active ({shown}{extra})")
     else:
         parts.append("Vanilla (host not installed)")
     if st.chainload_dlls:
@@ -253,6 +338,268 @@ def format_game_status(st: GameStatus) -> str:
         extra = f" +{len(st.third_party_items) - 3}" if len(st.third_party_items) > 3 else ""
         parts.append(f"Coexisting: {shown}{extra}")
     return " · ".join(parts)
+
+
+def _toml_quote(value: str) -> str:
+    """Encode a Python string as a valid TOML basic string literal."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _strip_toml_comment(line: str) -> str:
+    """Strip an unquoted TOML `#` comment from a single line."""
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _parse_toml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return ""
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        if val.startswith('"'):
+            try:
+                return json.loads(val)
+            except json.JSONDecodeError:
+                return val[1:-1]
+        return val[1:-1]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"[+-]?[0-9_]+", val):
+        try:
+            return int(val.replace("_", ""))
+        except ValueError:
+            pass
+    if re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", val):
+        try:
+            return float(val)
+        except ValueError:
+            pass
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_scalar(part) for part in inner.split(",") if part.strip()]
+    return val
+
+
+def _parse_toml_tolerant(text: str) -> dict[str, Any]:
+    """Parse TOML using stdlib tomllib when available, falling back to a safe line parser."""
+    cleaned = text.lstrip("\ufeff")
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(cleaned)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+
+    root: dict[str, Any] = {}
+    current: dict[str, Any] = root
+    for raw_line in cleaned.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            sec_name = line[2:-2].strip().strip('"').strip("'")
+            if not sec_name:
+                continue
+            target = root
+            parts = [p.strip().strip('"').strip("'") for p in sec_name.split(".") if p.strip()]
+            for part in parts[:-1]:
+                nxt = target.setdefault(part, {})
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    target[part] = nxt
+                target = nxt
+            arr = target.setdefault(parts[-1], [])
+            if not isinstance(arr, list):
+                arr = []
+                target[parts[-1]] = arr
+            entry: dict[str, Any] = {}
+            arr.append(entry)
+            current = entry
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec_name = line[1:-1].strip()
+            parts = [p.strip().strip('"').strip("'") for p in sec_name.split(".") if p.strip()]
+            target = root
+            for part in parts:
+                nxt = target.setdefault(part, {})
+                if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                    nxt = nxt[-1]
+                elif not isinstance(nxt, dict):
+                    nxt = {}
+                    target[part] = nxt
+                target = nxt
+            current = target
+            continue
+        if "=" in line:
+            left, right = line.split("=", 1)
+            key = left.strip().strip('"').strip("'")
+            if key:
+                current[key] = _parse_toml_scalar(right)
+    return root
+
+
+def _extract_toml_keys(text: str) -> dict[tuple[str, str], str]:
+    """Extract {(section_path, key): normalized_value} pairs from a TOML document."""
+    cleaned = text.lstrip("\ufeff")
+    keys: dict[tuple[str, str], str] = {}
+    section = ""
+    in_array_table = False
+    for raw_line in cleaned.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            section = line[2:-2].strip()
+            in_array_table = True
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            in_array_table = False
+            continue
+        if in_array_table or "=" not in line:
+            continue
+        left, right = line.split("=", 1)
+        key = left.strip().strip('"').strip("'")
+        if key:
+            keys[(section, key)] = right.strip()
+    return keys
+
+
+def _slugify_id(raw: str, fallback: str = "mod") -> str:
+    """Normalize any human name or archive stem into a valid ID_PATTERN slug."""
+    cleaned = re.sub(r"-\d+-[0-9A-Za-z._-]+-\d{9,11}$", "", (raw or "").strip())
+    slug = re.sub(r"[^a-z0-9_-]+", "-", cleaned.lower())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-_")
+    if not slug:
+        slug = fallback
+    if not re.match(r"^[a-z0-9]", slug):
+        slug = f"mod-{slug}"
+    slug = slug[:48].rstrip("-_")
+    if not slug or not ID_PATTERN.fullmatch(slug):
+        return fallback
+    return slug
+
+
+def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
+    """Safely inspect a Win64 version.dll binary for known community ModLoaderApi markers."""
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None, None
+        size = path.stat().st_size
+        if size <= 0 or size > (64 << 20):
+            return "foreign-version-dll", None
+        raw = path.read_bytes()
+    except OSError:
+        return None, None
+    has_api = b"ModLoaderApi" in raw
+    ver_marker: str | None = None
+    marker = b"DT-MOD-LOADER-VERSION="
+    pos = raw.find(marker)
+    if pos != -1:
+        tail = raw[pos + len(marker):pos + len(marker) + 32]
+        chars: list[str] = []
+        for b in tail:
+            if 0x21 <= b <= 0x7E:
+                chars.append(chr(b))
+            else:
+                break
+        if chars:
+            ver_marker = "".join(chars)
+    if has_api or ver_marker is not None:
+        return "modloader-api", ver_marker
+    return "foreign-version-dll", None
+
+
+def _mods_conflict(a: ModPackage, b: ModPackage) -> bool:
+    """Return True if two ModPackage instances cannot be enabled simultaneously."""
+    if a.id == b.id:
+        return False
+    if b.id in a.conflicts or a.id in b.conflicts:
+        return True
+    if a.kind == "proxy_winmm" and b.kind == "proxy_winmm":
+        return True
+    return False
+
+
+def _remove_empty_parents(start_dir: Path, stop_at: Path) -> None:
+    """Remove empty directories walking upward from start_dir until stop_at (exclusive)."""
+    cur = start_dir
+    stop_resolved = stop_at.resolve()
+    while True:
+        try:
+            if cur.resolve() == stop_resolved or not cur.resolve().is_relative_to(stop_resolved):
+                break
+            if cur.is_dir() and not cur.is_symlink():
+                cur.rmdir()
+                cur = cur.parent
+            else:
+                break
+        except OSError:
+            break
+
+
+def _sync_directory_atomic(src_dir: Path, dst_dir: Path, *, exclude_names: frozenset[str] = frozenset()) -> None:
+    """Atomically mirror regular files from src_dir to dst_dir without clobbering symlinks."""
+    if dst_dir.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink directory: {dst_dir}")
+    src_resolved = src_dir.resolve()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    desired: set[PurePosixPath] = set()
+    for path in sorted(src_dir.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"Refusing to deploy symlink inside mod package: {path}")
+        if not path.is_file():
+            continue
+        rel = PurePosixPath(path.relative_to(src_dir).as_posix())
+        if rel.name in exclude_names:
+            continue
+        if not path.resolve().is_relative_to(src_resolved):
+            raise ValueError(f"Unsafe file path inside mod package: {rel.as_posix()}")
+        desired.add(rel)
+        target = dst_dir / rel
+        if target.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {target}")
+        atomic_copy_file(path, target)
+
+    # Remove stale files left from a prior version of this same managed directory.
+    for existing in sorted(dst_dir.rglob("*"), reverse=True):
+        if existing.is_symlink():
+            continue
+        rel = PurePosixPath(existing.relative_to(dst_dir).as_posix())
+        if existing.is_file() and rel not in desired:
+            existing.unlink()
+        elif existing.is_dir():
+            try:
+                existing.rmdir()
+            except OSError:
+                pass
 
 
 def default_data_dir() -> Path:
@@ -671,6 +1018,8 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
             supported_builds.append(bid)
     allow_unknown = bool(raw.get("allow_unknown_build", False))
 
+    pkg_kind = "plugin" if dll_path is not None else "shader_pack"
+
     return ModPackage(
         id=mod_id,
         name=str(raw.get("name", mod_id)),
@@ -693,20 +1042,107 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         supported_exe_sha256=tuple(supported_shas),
         supported_builds=tuple(supported_builds),
         allow_unknown_build=allow_unknown,
+        kind=pkg_kind,
+        author=str(raw.get("author", "")),
+        source_format="native_v2",
+        deploy_meta={},
+    )
+
+
+def load_pkg_metadata(mod_dir: Path) -> ModPackage:
+    """Load a normalized non-native Dirt Town package described by `.dt-pkg.json`."""
+    meta_path = mod_dir / PKG_META_FILENAME
+    if not meta_path.is_file() or meta_path.is_symlink():
+        raise ValueError(f"Missing {PKG_META_FILENAME} in {mod_dir}")
+    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    if raw.get("schema") != 1:
+        raise ValueError(f"Unsupported {PKG_META_FILENAME} schema {raw.get('schema')!r}")
+    mod_id = raw.get("id", "")
+    if not isinstance(mod_id, str) or not ID_PATTERN.fullmatch(mod_id):
+        raise ValueError(f"Invalid mod id {mod_id!r} in {meta_path}")
+    kind = raw.get("kind", "")
+    if kind not in _NON_NATIVE_KINDS:
+        raise ValueError(f"Unsupported package kind {kind!r} in {meta_path}")
+
+    mod_root_resolved = mod_dir.resolve()
+    deploy_meta = raw.get("deploy_meta", {})
+    if not isinstance(deploy_meta, dict):
+        raise ValueError(f"Invalid deploy_meta in {meta_path}")
+
+    # Re-validate binary/path invariants on load so tampered staged packages are rejected.
+    if kind in ("proxy_version", "proxy_winmm"):
+        dll_rel = _safe_relpath(str(deploy_meta.get("dll_rel", "")))
+        dll_path = (mod_dir / dll_rel).resolve()
+        if not dll_path.is_relative_to(mod_root_resolved):
+            raise ValueError(f"Unsafe proxy DLL path in {meta_path}")
+        verify_win64_dll(dll_path)
+    elif kind == "community":
+        for raw_dll in deploy_meta.get("code_dlls", []):
+            dll_rel = _safe_relpath(str(raw_dll))
+            dll_path = (mod_dir / dll_rel).resolve()
+            if not dll_path.is_relative_to(mod_root_resolved):
+                raise ValueError(f"Unsafe community DLL path in {meta_path}")
+            verify_win64_dll(dll_path)
+
+    conflicts: list[str] = []
+    for cid in raw.get("conflicts", []):
+        if not isinstance(cid, str) or not ID_PATTERN.fullmatch(cid):
+            raise ValueError(f"Invalid conflict mod id {cid!r} in {meta_path}")
+        if cid != mod_id and cid not in conflicts:
+            conflicts.append(cid)
+
+    requires: list[str] = []
+    for rid in raw.get("requires", []):
+        if not isinstance(rid, str) or not ID_PATTERN.fullmatch(rid):
+            raise ValueError(f"Invalid required mod id {rid!r} in {meta_path}")
+        if rid != mod_id and rid not in requires:
+            requires.append(rid)
+
+    return ModPackage(
+        id=mod_id,
+        name=str(raw.get("name", mod_id)),
+        version=str(raw.get("version", "1.0.0")),
+        summary=str(raw.get("summary", "")),
+        steam_app_id=str(raw.get("steam_app_id", steam.APP_ID)),
+        steam_build_id=str(raw.get("steam_build_id", "any")),
+        stock_exe_sha256="",
+        plugin_dll=None,
+        plugin_dll_name="",
+        abi_version=0,
+        default_priority=int(raw.get("default_priority", 50)),
+        conflicts=tuple(conflicts),
+        providers=(),
+        root_dir=mod_root_resolved,
+        requires=tuple(requires),
+        recommended=(),
+        assets=(),
+        shader_pack=None,
+        supported_exe_sha256=(),
+        supported_builds=(),
+        allow_unknown_build=bool(raw.get("allow_unknown_build", True)),
+        kind=kind,
+        author=str(raw.get("author", "")),
+        source_format=str(raw.get("source_format", kind)),
+        deploy_meta=dict(deploy_meta),
     )
 
 
 def discover_mods(kit_dir: Path, data_dir: Path) -> list[ModPackage]:
-    """Discover valid runtime plugin packages from data_dir/mods and optional kit_dir/mods."""
+    """Discover valid native (`mod.json`) and universal (`.dt-pkg.json`) mod packages."""
     found: dict[str, ModPackage] = {}
     for root in (kit_dir / "mods", data_dir / "mods"):
         if not root.is_dir() or root.is_symlink():
             continue
         for child in sorted(root.iterdir()):
-            if not child.is_dir() or child.is_symlink() or not (child / "mod.json").is_file():
+            if not child.is_dir() or child.is_symlink():
                 continue
             try:
-                pkg = load_mod_manifest(child)
+                if (child / "mod.json").is_file():
+                    pkg = load_mod_manifest(child)
+                elif (child / PKG_META_FILENAME).is_file():
+                    pkg = load_pkg_metadata(child)
+                else:
+                    continue
             except (OSError, ValueError, KeyError, json.JSONDecodeError):
                 continue
             found[pkg.id] = pkg
@@ -719,12 +1155,7 @@ def symmetric_conflict_ids(mod_id: str, mods: list[ModPackage]) -> list[str]:
     target = by_id.get(mod_id)
     if target is None:
         return []
-    direct = set(target.conflicts)
-    out: list[str] = []
-    for other in mods:
-        if other.id != mod_id and (other.id in direct or mod_id in other.conflicts):
-            out.append(other.id)
-    return out
+    return [other.id for other in mods if _mods_conflict(target, other)]
 
 
 def active_conflicts_for(mod_id: str, mods: list[ModPackage], enabled_ids: set[str]) -> list[ModPackage]:
@@ -740,19 +1171,57 @@ def format_mod_summary(
 ) -> str:
     """Format a uniform multi-line mod details summary shared by Qt and Tk UIs."""
     req_txt = f" · Requires: {', '.join(mod.requires)}" if mod.requires else ""
-    if mod.is_plugin and mod.shader_pack:
-        atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
-        total_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.patch_files})
-        proc_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.procedural_patch_files})
-        extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
-        kind_txt = f"Plugin + Shaders: mods/{mod.id}/{mod.plugin_dll_name} ({total_sh} PBR{extra_proc}{atlas_txt})"
-    elif mod.shader_pack:
-        atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
-        kind_txt = f"Shader pack: mods/{mod.id}/ ({len(mod.shader_pack.patch_files)} shaders{atlas_txt})"
+    author_txt = f" · by {mod.author}" if mod.author else ""
+    if mod.kind in ("plugin", "shader_pack"):
+        if mod.is_plugin and mod.shader_pack:
+            atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
+            total_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.patch_files})
+            proc_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.procedural_patch_files})
+            extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
+            kind_txt = f"Plugin + Shaders: mods/{mod.id}/{mod.plugin_dll_name} ({total_sh} PBR{extra_proc}{atlas_txt})"
+        elif mod.shader_pack:
+            atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
+            kind_txt = f"Shader pack: mods/{mod.id}/ ({len(mod.shader_pack.patch_files)} shaders{atlas_txt})"
+        else:
+            kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
+        builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
+        build_lbl = "Target builds" if len(mod.supported_builds) > 1 else "Target build"
+        meta_line = f"{kind_txt} · {build_lbl} {builds_txt}{author_txt}{req_txt}."
+    elif mod.kind == "official":
+        official_id = str(mod.deploy_meta.get("official_id", mod.id))
+        meta_line = f"Official 0.2.0 mod: <profile>/mods/{official_id}/ (format = 1){author_txt}{req_txt}."
+    elif mod.kind == "map":
+        sites = ", ".join(mod.deploy_meta.get("site_names", [mod.id]))
+        meta_line = f"Custom site map: <profile>/sites/{sites}/{author_txt}{req_txt}."
+    elif mod.kind == "overlay":
+        n_files = len(mod.deploy_meta.get("overlay_files", ()))
+        n_edits = len(mod.deploy_meta.get("site_edits", ()))
+        parts_ov = []
+        if n_files:
+            parts_ov.append(f"{n_files} file(s)")
+        if n_edits:
+            parts_ov.append(f"{n_edits} site edit(s)")
+        detail_ov = ", ".join(parts_ov) or "empty"
+        meta_line = f"Overlay / TOML: dt_overlays/{mod.id}/ ({detail_ov}, key-merged){author_txt}{req_txt}."
+    elif mod.kind == "community":
+        extras = []
+        if mod.deploy_meta.get("has_code_dll"):
+            extras.append("code DLL")
+        if mod.deploy_meta.get("has_catalog"):
+            extras.append("catalog")
+        if mod.deploy_meta.get("has_official_subdir"):
+            extras.append("0.2.0 official/ hybrid")
+        extra_txt = f" ({', '.join(extras)})" if extras else ""
+        meta_line = f"Community mod: mods/{mod.id}/{extra_txt}{author_txt}{req_txt}."
+    elif mod.kind == "proxy_version":
+        fkind = mod.deploy_meta.get("foreign_kind", "foreign-version-dll")
+        meta_line = f"Chainload DLL: dt_chainload_{mod.id}.dll ({fkind}){author_txt}{req_txt}."
+    elif mod.kind == "proxy_winmm":
+        companions = len(mod.deploy_meta.get("companion_files", ()))
+        comp_txt = f" + {companions} companion file(s)" if companions else ""
+        meta_line = f"Proxy DLL: winmm.dll{comp_txt}{author_txt}{req_txt}."
     else:
-        kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
-    builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
-    build_lbl = "Target builds" if len(mod.supported_builds) > 1 else "Target build"
+        meta_line = f"{MOD_KIND_LABELS.get(mod.kind, mod.kind)}: {mod.id}{author_txt}{req_txt}."
 
     conflict_line = ""
     if mods is not None:
@@ -771,7 +1240,7 @@ def format_mod_summary(
     elif mod.conflicts:
         conflict_line = f"\nConflicts with: {', '.join(mod.conflicts)}"
 
-    return f"{mod.summary}\n{kind_txt} · {build_lbl} {builds_txt}{req_txt}.{conflict_line}"
+    return f"{mod.summary}\n{meta_line}{conflict_line}"
 
 
 def reconcile_mod_selection(
@@ -796,8 +1265,7 @@ def reconcile_mod_selection(
     notes: list[str] = []
 
     def conflicts(a_id: str, b_id: str) -> bool:
-        a, b = by_id[a_id], by_id[b_id]
-        return b_id in a.conflicts or a_id in b.conflicts
+        return _mods_conflict(by_id[a_id], by_id[b_id])
 
     def prune_unsatisfied(reason_fmt: str) -> None:
         changed = True
@@ -899,7 +1367,7 @@ def default_enabled_for_mod(
     """
     if mod.id == INGAME_CONTROL_ID:
         return False
-    if enabled_so_far and any(mod.id in other.conflicts or other.id in mod.conflicts for other in enabled_so_far):
+    if enabled_so_far and any(_mods_conflict(mod, other) for other in enabled_so_far):
         return False
     try:
         bundled_in_kit = mod.root_dir.resolve().is_relative_to((kit_dir / "mods").resolve())
@@ -910,14 +1378,502 @@ def default_enabled_for_mod(
     return True
 
 
+def _is_archive_junk(rel: PurePosixPath) -> bool:
+    parts_low = [p.lower() for p in rel.parts]
+    if not parts_low:
+        return True
+    if parts_low[0] == "__macosx":
+        return True
+    if parts_low[-1] in (".ds_store", "thumbs.db", "desktop.ini"):
+        return True
+    return False
+
+
+def _is_doc_file(rel: PurePosixPath) -> bool:
+    stem_low = rel.stem.lower()
+    if stem_low in ("readme", "license", "licence", "changelog", "credits", "notice"):
+        return True
+    return rel.suffix.lower() in (".md", ".rtf", ".pdf", ".url", ".lnk")
+
+
+def _extract_toml_meta(mt: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Extract (id, name, version, author, summary) from a parsed mod.toml mapping."""
+    sub = {}
+    for sec in ("mod", "meta", "metadata", "info"):
+        if isinstance(mt.get(sec), dict):
+            sub = mt[sec]
+            break
+
+    def pick(*keys: str) -> str:
+        for container in (mt, sub):
+            for k in keys:
+                val = container.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+                if isinstance(val, list) and val and all(isinstance(x, str) for x in val):
+                    return ", ".join(x.strip() for x in val if x.strip())
+        return ""
+
+    return (
+        pick("id", "slug"),
+        pick("name", "title"),
+        pick("version"),
+        pick("author", "authors", "creator"),
+        pick("summary", "description"),
+    )
+
+
+def _extract_site_edits(mt: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract normalized [[site_edit]] records from parsed mod.toml."""
+    raw_list = mt.get("site_edit")
+    if not isinstance(raw_list, list):
+        return []
+    edits: list[dict[str, str]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        file_val = str(item.get("file", "")).strip()
+        if not file_val:
+            continue
+        _safe_relpath(file_val)
+        rec: dict[str, str] = {"file": PurePosixPath(file_val).as_posix()}
+        if "find" in item and isinstance(item["find"], str):
+            rec["find"] = item["find"]
+        if "replace" in item and isinstance(item["replace"], str):
+            rec["replace"] = item["replace"]
+        if "append" in item and isinstance(item["append"], str):
+            rec["append"] = item["append"]
+        if "find" in rec or "append" in rec:
+            edits.append(rec)
+    return edits
+
+
+def _find_official_subdirs(root: Path) -> list[str]:
+    off_dir = root / "official"
+    if not off_dir.is_dir() or off_dir.is_symlink():
+        return []
+    found: list[str] = []
+    for child in sorted(off_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if not SAFE_DIRNAME_RE.fullmatch(child.name) or ".." in child.name:
+            continue
+        if (child / "mod.toml").is_file() and not (child / "mod.toml").is_symlink():
+            found.append(child.name)
+    return found
+
+
+def _find_site_names_in_sites_dir(root: Path) -> list[str]:
+    sites_dir = root / "sites"
+    if not sites_dir.is_dir() or sites_dir.is_symlink():
+        return []
+    found: list[str] = []
+    for child in sorted(sites_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if not SAFE_DIRNAME_RE.fullmatch(child.name) or ".." in child.name:
+            continue
+        has_matching_toml = (child / f"{child.name}.toml").is_file()
+        has_site_payload = any(
+            p.is_file() and p.suffix.lower() in (".toml", ".bin", ".dig")
+            for p in child.iterdir()
+        )
+        if has_matching_toml or has_site_payload:
+            found.append(child.name)
+    return found
+
+
+def _toml_looks_like_site_map(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")[:32768]
+    except OSError:
+        return False
+    parsed = _parse_toml_tolerant(text)
+    if isinstance(parsed.get("site"), dict):
+        return True
+    keys_low = {k.lower() for k in parsed}
+    if keys_low & {"heightmap", "terrain_size", "site_name", "world_size", "spawn_pos", "grid_size"}:
+        return True
+    return False
+
+
+def _looks_like_demo_archive(staged: Path, rel_files: list[PurePosixPath], has_ea_payload: bool) -> bool:
+    lower_names = {p.name.lower() for p in rel_files}
+    if "install_fps_mod.py" in lower_names or "install.command" in lower_names:
+        if not has_ea_payload:
+            return True
+        # Explicit legacy Demo installer scripts are always rejected unless a full EA mod.toml/DLL accompanies them.
+        if not any(n in lower_names for n in ("mod.toml", "version.dll", "winmm.dll")):
+            return True
+    if has_ea_payload:
+        return False
+    for rel in rel_files:
+        low_name = rel.name.lower()
+        if "demo" in low_name and rel.suffix.lower() in (".py", ".bat", ".cmd", ".ps1", ".sh", ".command", ".exe"):
+            return True
+        if rel.suffix.lower() in (".py", ".bat", ".cmd", ".ps1", ".sh", ".command", ".txt", ".md"):
+            try:
+                sample = (staged / rel).read_bytes()[:65536].decode("utf-8", errors="ignore").lower()
+            except OSError:
+                continue
+            if "dirt town demo" in sample or "dirttown demo" in sample or "dirttown_demo" in sample:
+                return True
+    return False
+
+
+def _write_pkg_meta(staged: Path, meta: dict[str, Any]) -> None:
+    atomic_write(staged / PKG_META_FILENAME, (json.dumps(meta, indent=2) + "\n").encode("utf-8"))
+
+
+def _classify_and_normalize_staged(
+    staged: Path,
+    rel_files: list[PurePosixPath],
+    zip_stem: str,
+    wrapper_hint: str,
+) -> ModPackage:
+    """Classify a staged non-`mod.json` archive into one of the universal Dirt Town mod kinds."""
+    # 2a. Locked .dtenc rejection guard.
+    if any(p.suffix.lower() == ".dtenc" for p in rel_files):
+        raise ValueError("Encrypted .dtenc packs require their proprietary launcher and cannot be imported.")
+
+    lower_by_name: dict[str, list[PurePosixPath]] = {}
+    for p in rel_files:
+        lower_by_name.setdefault(p.name.lower(), []).append(p)
+
+    has_version_dll = HOST_DLL_NAME in lower_by_name
+    has_winmm_dll = WINMM_DLL_NAME in lower_by_name
+    has_mod_toml = (staged / "mod.toml").is_file()
+    official_subdirs = _find_official_subdirs(staged)
+    sites_in_dir = _find_site_names_in_sites_dir(staged)
+    has_override_dir = any(len(p.parts) > 1 and p.parts[0].lower() == "override" for p in rel_files)
+    has_sites_dir = bool(sites_in_dir)
+    has_data_tree = any(len(p.parts) > 1 and p.parts[0].lower() in _DATA_PACK_ROOT_DIRS for p in rel_files)
+    has_game_data = any(p.suffix.lower() in (".toml", ".bin", ".dig", ".luau", ".glb") for p in rel_files)
+    has_ea_payload = (
+        has_version_dll or has_winmm_dll or has_mod_toml or bool(official_subdirs)
+        or has_override_dir or has_sites_dir or has_data_tree or has_game_data
+    )
+
+    # 2b. Demo-only installer rejection guard.
+    if _looks_like_demo_archive(staged, rel_files, has_ea_payload):
+        raise ValueError("This archive appears to be for the legacy Dirt Town Demo, not the Steam Early Access version.")
+
+    # 2c. Standalone external tool rejection guard.
+    has_tool_exec = any(p.suffix.lower() in _TOOL_EXEC_EXTENSIONS for p in rel_files)
+    if has_tool_exec and not has_ea_payload:
+        raise ValueError("Standalone external tool detected — run it separately rather than importing it into Dirt Town.")
+
+    fallback_name = (wrapper_hint or zip_stem or "Imported Mod").replace("_", " ").strip()
+
+    # 3. Foreign version.dll proxy (no mod.json).
+    if has_version_dll:
+        ver_rel = sorted(lower_by_name[HOST_DLL_NAME], key=lambda p: (len(p.parts), p.as_posix()))[0]
+        ver_path = staged / ver_rel
+        verify_win64_dll(ver_path)
+        foreign_kind, ver_marker = _inspect_foreign_host_dll(ver_path)
+        mod_id = _slugify_id(wrapper_hint or zip_stem, fallback="proxy-version")
+        name = fallback_name
+        if foreign_kind == "modloader-api" and not wrapper_hint and mod_id in ("version", "proxy-version"):
+            name = "Community Mod Loader (version.dll)"
+        summary = (
+            f"Chainloaded {HOST_DLL_NAME} runtime ({foreign_kind})"
+            + (f" v{ver_marker}" if ver_marker else "")
+            + "."
+        )
+        _write_pkg_meta(staged, {
+            "schema": 1,
+            "id": mod_id,
+            "name": name,
+            "version": ver_marker or "1.0.0",
+            "summary": summary,
+            "author": "",
+            "kind": "proxy_version",
+            "source_format": "proxy_version_dll",
+            "default_priority": 65,
+            "requires": [],
+            "conflicts": [],
+            "allow_unknown_build": True,
+            "deploy_meta": {
+                "dll_rel": ver_rel.as_posix(),
+                "foreign_kind": foreign_kind or "foreign-version-dll",
+                "has_modloader_api": foreign_kind == "modloader-api",
+                "loader_version_marker": ver_marker or "",
+                "dll_sha256": sha256_file(ver_path),
+            },
+        })
+        return load_pkg_metadata(staged)
+
+    # 4. Foreign winmm.dll proxy.
+    if has_winmm_dll:
+        winmm_rel = sorted(lower_by_name[WINMM_DLL_NAME], key=lambda p: (len(p.parts), p.as_posix()))[0]
+        winmm_path = staged / winmm_rel
+        verify_win64_dll(winmm_path)
+        companions: list[str] = []
+        for p in rel_files:
+            if p == winmm_rel or _is_doc_file(p) or p.name in (PKG_META_FILENAME, "SHA256SUMS"):
+                continue
+            if p.name.lower() in _PROTECTED_GAME_FILES:
+                raise ValueError(f"Refusing to import archive overwriting protected game file: {p.as_posix()}")
+            if p.suffix.lower() == ".dll":
+                verify_win64_dll(staged / p)
+            if len(p.parts) > 1 or p.suffix.lower() in (".toml", ".ini", ".cfg", ".json", ".dll"):
+                companions.append(p.as_posix())
+        mod_id = _slugify_id(wrapper_hint or zip_stem, fallback="proxy-winmm")
+        _write_pkg_meta(staged, {
+            "schema": 1,
+            "id": mod_id,
+            "name": fallback_name,
+            "version": "1.0.0",
+            "summary": f"Sibling {WINMM_DLL_NAME} proxy mod" + (f" with {len(companions)} companion file(s)." if companions else "."),
+            "author": "",
+            "kind": "proxy_winmm",
+            "source_format": "proxy_winmm_dll",
+            "default_priority": 60,
+            "requires": [],
+            "conflicts": [],
+            "allow_unknown_build": True,
+            "deploy_meta": {
+                "dll_rel": winmm_rel.as_posix(),
+                "companion_files": sorted(companions),
+                "dll_sha256": sha256_file(winmm_path),
+            },
+        })
+        return load_pkg_metadata(staged)
+
+    # Parse mod.toml if present so Rules 5, 7, and 8 share exact parsed metadata.
+    mt: dict[str, Any] = {}
+    mt_id = mt_name = mt_ver = mt_author = mt_summary = ""
+    site_edits: list[dict[str, str]] = []
+    has_catalog = has_events = has_byte_patch = False
+    dll_files = [p for p in rel_files if p.suffix.lower() == ".dll"]
+    has_code_dll = bool(dll_files)
+    is_official_format_1 = False
+    if has_mod_toml:
+        mt_text = (staged / "mod.toml").read_text(encoding="utf-8", errors="replace")
+        mt = _parse_toml_tolerant(mt_text)
+        mt_id, mt_name, mt_ver, mt_author, mt_summary = _extract_toml_meta(mt)
+        site_edits = _extract_site_edits(mt)
+        has_catalog = bool(mt.get("catalog"))
+        has_events = "events" in mt and bool(mt.get("events"))
+        has_byte_patch = bool(mt.get("byte_patch"))
+        raw_fmt = mt.get("format")
+        if raw_fmt is None and isinstance(mt.get("mod"), dict):
+            raw_fmt = mt["mod"].get("format")
+        is_official_format_1 = (raw_fmt == 1 or str(raw_fmt).strip() == "1")
+
+    # 5. Official Dirt Town 0.2.0+ Mod (`mod.toml` with `format = 1` and no community/overlay/DLL payload,
+    #    or standalone `official/<subid>/mod.toml` with `format = 1`).
+    if has_mod_toml and is_official_format_1 and not (has_catalog or has_events or has_byte_patch or has_code_dll or has_override_dir or site_edits):
+        mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="official-mod")
+        official_id = mt_id if (mt_id and SAFE_DIRNAME_RE.fullmatch(mt_id)) else mod_id
+        _write_pkg_meta(staged, {
+            "schema": 1,
+            "id": mod_id,
+            "name": mt_name or fallback_name,
+            "version": mt_ver or "1.0.0",
+            "summary": mt_summary or f"Official Dirt Town 0.2.0+ mod ({official_id}).",
+            "author": mt_author,
+            "kind": "official",
+            "source_format": "official_v1",
+            "default_priority": 50,
+            "requires": [],
+            "conflicts": [],
+            "allow_unknown_build": True,
+            "deploy_meta": {
+                "official_id": official_id,
+                "format": 1,
+            },
+        })
+        return load_pkg_metadata(staged)
+
+    if not has_mod_toml and len(official_subdirs) == 1 and not (has_override_dir or has_sites_dir or has_data_tree):
+        subid = official_subdirs[0]
+        sub_mt = _parse_toml_tolerant((staged / "official" / subid / "mod.toml").read_text(encoding="utf-8", errors="replace"))
+        s_id, s_name, s_ver, s_author, s_summary = _extract_toml_meta(sub_mt)
+        raw_fmt = sub_mt.get("format")
+        if raw_fmt == 1 or str(raw_fmt).strip() == "1":
+            mod_id = _slugify_id(s_id or subid or wrapper_hint or zip_stem, fallback="official-mod")
+            _write_pkg_meta(staged, {
+                "schema": 1,
+                "id": mod_id,
+                "name": s_name or subid,
+                "version": s_ver or "1.0.0",
+                "summary": s_summary or f"Official Dirt Town 0.2.0+ mod ({subid}).",
+                "author": s_author,
+                "kind": "official",
+                "source_format": "official_v1",
+                "default_priority": 50,
+                "requires": [],
+                "conflicts": [],
+                "allow_unknown_build": True,
+                "deploy_meta": {
+                    "official_id": subid,
+                    "official_source_subdir": f"official/{subid}",
+                    "format": 1,
+                },
+            })
+            return load_pkg_metadata(staged)
+
+    # 6. Custom Site Map (`sites/<name>/<name>.toml` OR root `<name>.toml` alongside site terrain/data files,
+    #    without `mod.toml` / `override/`).
+    if not has_mod_toml and not has_override_dir:
+        if sites_in_dir:
+            mod_id = _slugify_id(wrapper_hint or (sites_in_dir[0] if len(sites_in_dir) == 1 else zip_stem), fallback="custom-map")
+            _write_pkg_meta(staged, {
+                "schema": 1,
+                "id": mod_id,
+                "name": fallback_name if wrapper_hint else ", ".join(sites_in_dir),
+                "version": "1.0.0",
+                "summary": f"Custom Dirt Town site map: {', '.join(sites_in_dir)}.",
+                "author": "",
+                "kind": "map",
+                "source_format": "site_map",
+                "default_priority": 45,
+                "requires": [],
+                "conflicts": [],
+                "allow_unknown_build": True,
+                "deploy_meta": {
+                    "site_names": sites_in_dir,
+                    "layout": "sites_dir",
+                },
+            })
+            return load_pkg_metadata(staged)
+
+        root_tomls = [p for p in rel_files if len(p.parts) == 1 and p.suffix.lower() == ".toml"]
+        has_site_bins = any(p.suffix.lower() in _SITE_BINARY_EXTENSIONS for p in rel_files)
+        has_site_aux = any(p.name.lower() in _SITE_AUX_TOML_NAMES for p in rel_files)
+        if root_tomls and not has_data_tree and (
+            has_site_bins or has_site_aux or any(_toml_looks_like_site_map(staged / p) for p in root_tomls)
+        ):
+            primary_toml = next(
+                (p for p in root_tomls if wrapper_hint and p.stem.lower() == wrapper_hint.lower()),
+                next(
+                    (p for p in root_tomls if p.name.lower() not in _SITE_AUX_TOML_NAMES and _toml_looks_like_site_map(staged / p)),
+                    next((p for p in root_tomls if p.name.lower() not in _SITE_AUX_TOML_NAMES), root_tomls[0]),
+                ),
+            )
+            site_name = primary_toml.stem
+            if not SAFE_DIRNAME_RE.fullmatch(site_name) or ".." in site_name:
+                site_name = _slugify_id(site_name, fallback="custom-site")
+            mod_id = _slugify_id(wrapper_hint or site_name or zip_stem, fallback="custom-map")
+            _write_pkg_meta(staged, {
+                "schema": 1,
+                "id": mod_id,
+                "name": fallback_name if wrapper_hint else site_name,
+                "version": "1.0.0",
+                "summary": f"Custom Dirt Town site map: {site_name}.",
+                "author": "",
+                "kind": "map",
+                "source_format": "site_map",
+                "default_priority": 45,
+                "requires": [],
+                "conflicts": [],
+                "allow_unknown_build": True,
+                "deploy_meta": {
+                    "site_names": [site_name],
+                    "layout": "root",
+                },
+            })
+            return load_pkg_metadata(staged)
+
+    # 7. Community `mod.toml` Mod (`[[catalog]]`, `events`, `[[byte_patch]]`, or `*.dll`).
+    if has_mod_toml and (has_catalog or has_events or has_byte_patch or has_code_dll):
+        for dll_rel in dll_files:
+            verify_win64_dll(staged / dll_rel)
+        mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="community-mod")
+        _write_pkg_meta(staged, {
+            "schema": 1,
+            "id": mod_id,
+            "name": mt_name or fallback_name,
+            "version": mt_ver or "1.0.0",
+            "summary": mt_summary or f"Community mod.toml package ({mod_id}).",
+            "author": mt_author,
+            "kind": "community",
+            "source_format": "community_mod_toml",
+            "default_priority": 50,
+            "requires": [],
+            "conflicts": [],
+            "allow_unknown_build": True,
+            "deploy_meta": {
+                "has_official_subdir": bool(official_subdirs),
+                "official_subdirs": official_subdirs,
+                "has_code_dll": has_code_dll,
+                "code_dlls": [p.as_posix() for p in dll_files],
+                "has_catalog": has_catalog,
+                "has_events": has_events,
+                "has_byte_patch": has_byte_patch,
+                "site_names": sites_in_dir,
+            },
+        })
+        return load_pkg_metadata(staged)
+
+    # 8. Non-Destructive Data / TOML Overlay (`override/`, `[[site_edit]]`, `#54`-style mirrored `data.pack` tree/TOMLs).
+    overlay_source_subdir = ""
+    overlay_files: list[str] = []
+    if has_override_dir:
+        overlay_source_subdir = "override"
+        for p in rel_files:
+            if len(p.parts) > 1 and p.parts[0].lower() == "override":
+                sub = PurePosixPath(*p.parts[1:])
+                if sub.parts and not _is_doc_file(sub):
+                    overlay_files.append(sub.as_posix())
+    else:
+        non_meta_files = [
+            p for p in rel_files
+            if p.name.lower() not in ("mod.toml", PKG_META_FILENAME, "sha256sums")
+            and not _is_doc_file(p)
+            and p.suffix.lower() not in _DOC_OR_SCRIPT_EXTENSIONS
+            and p.suffix.lower() != ".dll"
+        ]
+        if non_meta_files and all(len(p.parts) > 1 and p.parts[0].lower() == "data" for p in non_meta_files):
+            overlay_source_subdir = "data"
+            overlay_files = [PurePosixPath(*p.parts[1:]).as_posix() for p in non_meta_files]
+        else:
+            overlay_files = [p.as_posix() for p in non_meta_files]
+
+    if overlay_files or site_edits:
+        mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="overlay-mod")
+        _write_pkg_meta(staged, {
+            "schema": 1,
+            "id": mod_id,
+            "name": mt_name or fallback_name,
+            "version": mt_ver or "1.0.0",
+            "summary": mt_summary or f"Non-destructive data/TOML overlay ({len(overlay_files)} file(s)" + (
+                f", {len(site_edits)} site edit(s)" if site_edits else ""
+            ) + ").",
+            "author": mt_author,
+            "kind": "overlay",
+            "source_format": "overlay_pack",
+            "default_priority": 40,
+            "requires": [ASSET_OVERLAY_ID],
+            "conflicts": [],
+            "allow_unknown_build": True,
+            "deploy_meta": {
+                "merge_toml": True,
+                "overlay_source_subdir": overlay_source_subdir,
+                "overlay_files": sorted(set(overlay_files)),
+                "site_edits": site_edits,
+            },
+        })
+        return load_pkg_metadata(staged)
+
+    raise ValueError("Unrecognized archive format: no supported Dirt Town mod payload found.")
+
+
 def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
-    """Safely validate and import a standalone Dirt Town plugin ZIP into data_dir/mods/<id>."""
+    """Safely validate, classify, and import any supported Dirt Town mod ZIP into data_dir/mods/<id>."""
     zip_path = zip_path.expanduser().resolve()
     if not zip_path.is_file():
         raise ValueError(f"Mod archive not found: {zip_path}")
 
     with zipfile.ZipFile(zip_path, "r") as archive:
-        members = [info for info in archive.infolist() if not info.is_dir()]
+        all_infos = archive.infolist()
+        for info in all_infos:
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"Symlink entry rejected in archive: {info.filename}")
+
+        members = [info for info in all_infos if not info.is_dir()]
         if not members or len(members) > MAX_IMPORT_FILES:
             raise ValueError("Archive file count is invalid or too large")
         if sum(info.file_size for info in members) > MAX_IMPORT_BYTES:
@@ -925,14 +1881,59 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
 
         normalized: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
         for info in members:
-            normalized.append((info, _safe_relpath(info.filename)))
-        top_dirs = {rel.parts[0] for _, rel in normalized if len(rel.parts) > 1}
-        has_root = any(rel == PurePosixPath("mod.json") for _, rel in normalized)
-        strip_prefix = None
-        if not has_root and len(top_dirs) == 1:
-            cand = next(iter(top_dirs))
-            if any(rel == PurePosixPath(cand, "mod.json") for _, rel in normalized):
-                strip_prefix = cand
+            rel = _safe_relpath(info.filename)
+            if not _is_archive_junk(rel):
+                normalized.append((info, rel))
+        if not normalized:
+            raise ValueError("Archive contains no importable files")
+
+        # Determine safe prefix stripping (top-level wrapper folders and `mods/<slug>/...` wrappers).
+        strip_parts = 0
+        wrapper_hint = ""
+        rels = [rel for _, rel in normalized]
+
+        # Native `mod.json` shortcut: root, `<top>/mod.json`, `mods/<slug>/mod.json`, or `<top>/mods/<slug>/mod.json`.
+        native_prefix: tuple[str, ...] | None = None
+        if any(rel == PurePosixPath("mod.json") for rel in rels):
+            native_prefix = ()
+        else:
+            for rel in rels:
+                if rel.name == "mod.json" and len(rel.parts) in (2, 3, 4):
+                    pref = rel.parts[:-1]
+                    if all(r.parts[:len(pref)] == pref for r in rels):
+                        if len(pref) == 1 or (len(pref) == 2 and pref[0].lower() == "mods") or (len(pref) == 3 and pref[1].lower() == "mods"):
+                            native_prefix = pref
+                            break
+
+        if native_prefix is not None:
+            strip_parts = len(native_prefix)
+            if native_prefix:
+                wrapper_hint = native_prefix[-1]
+        else:
+            cur_rels = list(rels)
+            while True:
+                if not all(len(r.parts) > 1 for r in cur_rels):
+                    break
+                top_dirs = {r.parts[0] for r in cur_rels}
+                if len(top_dirs) != 1:
+                    break
+                only = next(iter(top_dirs))
+                only_low = only.lower()
+                if only_low == "mods":
+                    if all(len(r.parts) > 2 for r in cur_rels):
+                        sub_dirs = {r.parts[1] for r in cur_rels}
+                        if len(sub_dirs) == 1:
+                            slug_dir = next(iter(sub_dirs))
+                            wrapper_hint = slug_dir
+                            strip_parts += 2
+                            cur_rels = [PurePosixPath(*r.parts[2:]) for r in cur_rels]
+                    break
+                if only_low in _SEMANTIC_ARCHIVE_ROOTS:
+                    break
+                if not wrapper_hint:
+                    wrapper_hint = only
+                strip_parts += 1
+                cur_rels = [PurePosixPath(*r.parts[1:]) for r in cur_rels]
 
         mods_root = data_dir / "mods"
         mods_root.mkdir(parents=True, exist_ok=True)
@@ -940,16 +1941,29 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
             with tempfile.TemporaryDirectory(prefix=".import-", dir=mods_root) as td:
                 staged = Path(td) / "pkg"
                 staged.mkdir()
+                total_written = 0
+                staged_rels: list[PurePosixPath] = []
                 for info, rel in normalized:
-                    out_rel = PurePosixPath(*rel.parts[1:]) if strip_prefix else rel
+                    out_rel = PurePosixPath(*rel.parts[strip_parts:]) if strip_parts else rel
                     if not out_rel.parts:
                         continue
-                    data = archive.read(info)
+                    with archive.open(info, "r") as stream:
+                        chunks: list[bytes] = []
+                        while True:
+                            chunk = stream.read(1 << 20)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > MAX_IMPORT_BYTES:
+                                raise ValueError("Archive exceeds maximum uncompressed size limit")
+                            chunks.append(chunk)
+                        data = b"".join(chunks)
                     if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or data[:6] == b"7z\xbc\xaf\x27\x1c":
                         raise ValueError(f"Nested archive rejected: {out_rel.as_posix()}")
                     dest = staged / out_rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(data)
+                    staged_rels.append(out_rel)
 
                 if (staged / "SHA256SUMS").is_file():
                     sums = read_checksums(staged / "SHA256SUMS")
@@ -958,14 +1972,136 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
                         if not target.is_file() or sha256_file(target) != expected:
                             raise ValueError(f"Archive checksum mismatch for {rel_name}")
 
-                pkg = load_mod_manifest(staged)
+                if (staged / "mod.json").is_file():
+                    pkg = load_mod_manifest(staged)
+                    is_native = True
+                else:
+                    pkg = _classify_and_normalize_staged(
+                        staged,
+                        sorted(set(staged_rels)),
+                        zip_path.stem,
+                        wrapper_hint,
+                    )
+                    is_native = False
+
                 dest_dir = mods_root / pkg.id
                 if dest_dir.is_symlink():
                     raise ValueError(f"Mod destination must not be a symlink: {dest_dir}")
                 if dest_dir.exists():
                     shutil.rmtree(dest_dir)
                 staged.rename(dest_dir)
-                return load_mod_manifest(dest_dir)
+                return load_mod_manifest(dest_dir) if is_native else load_pkg_metadata(dest_dir)
+
+
+def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str = HOST_DLL_NAME) -> ModPackage:
+    """Import an existing unmanaged foreign version.dll or winmm.dll from game_dir into a managed mod."""
+    game_dir = game_dir.expanduser().resolve()
+    data_dir = data_dir.expanduser().resolve()
+    norm_name = dll_name.strip()
+    low = norm_name.lower()
+    if low in (HOST_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME):
+        kind = "proxy_version"
+        stored_dll_name = HOST_DLL_NAME
+    elif low == WINMM_DLL_NAME:
+        kind = "proxy_winmm"
+        stored_dll_name = WINMM_DLL_NAME
+    else:
+        raise ValueError(f"Only {HOST_DLL_NAME} or {WINMM_DLL_NAME} can be imported directly from the game folder: {dll_name!r}")
+
+    src = game_dir / norm_name
+    if not src.is_file() or src.is_symlink():
+        raise ValueError(f"Foreign DLL not found in game folder: {src}")
+    verify_win64_dll(src)
+    dll_bytes = src.read_bytes()
+    dll_sha = sha256_bytes(dll_bytes)
+
+    mods_root = data_dir / "mods"
+    mods_root.mkdir(parents=True, exist_ok=True)
+    with operation_lock(data_dir):
+        with tempfile.TemporaryDirectory(prefix=".import-dll-", dir=mods_root) as td:
+            staged = Path(td) / "pkg"
+            staged.mkdir()
+            (staged / stored_dll_name).write_bytes(dll_bytes)
+
+            if kind == "proxy_version":
+                foreign_kind, ver_marker = _inspect_foreign_host_dll(staged / stored_dll_name)
+                if foreign_kind == "modloader-api":
+                    mod_id = "community-modloader"
+                    name = "Community Mod Loader (version.dll)"
+                else:
+                    mod_id = "foreign-version-proxy"
+                    name = "Third-Party version.dll Proxy"
+                _write_pkg_meta(staged, {
+                    "schema": 1,
+                    "id": mod_id,
+                    "name": name,
+                    "version": ver_marker or "1.0.0",
+                    "summary": f"Imported third-party {HOST_DLL_NAME} ({foreign_kind}) for managed chainloading.",
+                    "author": "",
+                    "kind": "proxy_version",
+                    "source_format": "proxy_version_dll",
+                    "default_priority": 65,
+                    "requires": [],
+                    "conflicts": [],
+                    "allow_unknown_build": True,
+                    "deploy_meta": {
+                        "dll_rel": stored_dll_name,
+                        "foreign_kind": foreign_kind or "foreign-version-dll",
+                        "has_modloader_api": foreign_kind == "modloader-api",
+                        "loader_version_marker": ver_marker or "",
+                        "dll_sha256": dll_sha,
+                        "imported_from_game": True,
+                    },
+                })
+            else:
+                mod_id = "foreign-winmm-proxy"
+                companions: list[str] = []
+                mod_tools_src = game_dir / "mod_tools"
+                if mod_tools_src.is_dir() and not mod_tools_src.is_symlink():
+                    copied_bytes = 0
+                    for p in sorted(mod_tools_src.rglob("*")):
+                        if p.is_symlink() or not p.is_file():
+                            continue
+                        sz = p.stat().st_size
+                        if copied_bytes + sz > (32 << 20):
+                            break
+                        rel = PurePosixPath("mod_tools") / PurePosixPath(p.relative_to(mod_tools_src).as_posix())
+                        dst_p = staged / rel
+                        dst_p.parent.mkdir(parents=True, exist_ok=True)
+                        dst_p.write_bytes(p.read_bytes())
+                        copied_bytes += sz
+                        companions.append(rel.as_posix())
+                _write_pkg_meta(staged, {
+                    "schema": 1,
+                    "id": mod_id,
+                    "name": "Third-Party winmm.dll Proxy",
+                    "version": "1.0.0",
+                    "summary": f"Imported third-party {WINMM_DLL_NAME} proxy" + (
+                        f" with {len(companions)} companion file(s)." if companions else "."
+                    ),
+                    "author": "",
+                    "kind": "proxy_winmm",
+                    "source_format": "proxy_winmm_dll",
+                    "default_priority": 60,
+                    "requires": [],
+                    "conflicts": [],
+                    "allow_unknown_build": True,
+                    "deploy_meta": {
+                        "dll_rel": stored_dll_name,
+                        "companion_files": sorted(companions),
+                        "dll_sha256": dll_sha,
+                        "imported_from_game": True,
+                    },
+                })
+
+            pkg = load_pkg_metadata(staged)
+            dest_dir = mods_root / pkg.id
+            if dest_dir.is_symlink():
+                raise ValueError(f"Mod destination must not be a symlink: {dest_dir}")
+            if dest_dir.exists():
+                shutil.rmtree(dest_dir)
+            staged.rename(dest_dir)
+            return load_pkg_metadata(dest_dir)
 
 
 def _check_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]:
@@ -999,8 +2135,14 @@ def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
     return enabled
 
 
-def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_files: bool = False) -> GameStatus:
-    """Inspect a Dirt Town Steam installation and runtime host/plugin deployment."""
+def inspect_game(
+    game_dir: Path,
+    kit_dir: Path,
+    loader_dir: Path,
+    check_all_files: bool = False,
+    profile_dir: Path | None = None,
+) -> GameStatus:
+    """Inspect a Dirt Town Steam installation, branch/profile, runtime host, mods, and health."""
     game_dir = game_dir.expanduser().resolve()
     exe = game_dir / "dirttown.exe"
     if not exe.is_file() or exe.is_symlink():
@@ -1010,42 +2152,69 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
     is_stock = detected_build is not None
     build_id = detected_build or "unknown"
 
+    steam_branch, steam_manifest_build = steam.detect_steam_branch(game_dir)
+    resolved_profile: Path | None = None
+    if profile_dir is not None:
+        cand = profile_dir.expanduser().resolve()
+        if cand.is_dir() and not cand.is_symlink():
+            resolved_profile = cand
+    else:
+        discovered_profiles = steam.discover_profile_dirs(game_dir)
+        if discovered_profiles:
+            resolved_profile = discovered_profiles[0]
+
     active: list[str] = []
+    active_non_native: list[str] = []
     managed_mods: list[str] = []
+    managed_community_mods: list[str] = []
+    managed_winmm_files: list[str] = []
     state_host_sha: str | None = None
     state_chainloads: list[str] = []
     preserved_foreign: str | None = None
+    native_mods_dir_name = "mods"
     state_path = game_dir / STATE_FILENAME
     if state_path.is_file() and not state_path.is_symlink():
         try:
             meta = json.loads(state_path.read_text(encoding="utf-8"))
             active = list(meta.get("enabled_mods", []))
+            active_non_native = [m for m in meta.get("enabled_non_native", []) if isinstance(m, str)]
             managed_mods = list(meta.get("managed_mods", active))
+            managed_community_mods = [m for m in meta.get("managed_community_mods", []) if isinstance(m, str)]
+            managed_winmm_files = [f for f in meta.get("managed_winmm_files", []) if isinstance(f, str)]
             state_host_sha = meta.get("host_sha256")
             state_chainloads = [c for c in meta.get("chainload_dlls", []) if isinstance(c, str)]
+            nmd = meta.get("native_mods_dir")
+            if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
+                native_mods_dir_name = nmd
             pf = meta.get("preserved_foreign_host")
             if isinstance(pf, str) and (game_dir / pf).is_file():
                 preserved_foreign = pf
+            if resolved_profile is None and isinstance(meta.get("profile_dir"), str):
+                saved_prof = Path(meta["profile_dir"])
+                if saved_prof.is_dir() and not saved_prof.is_symlink():
+                    resolved_profile = saved_prof.resolve()
             overrides = saved_ingame_choices(game_dir)
             if overrides:
-                baseline = set(active)
-                active = [
+                non_native_set = set(active_non_native)
+                baseline_native = {m for m in active if m not in non_native_set}
+                active_native = [
                     mod_id for mod_id in managed_mods
-                    if overrides.get(mod_id, mod_id in baseline)
+                    if mod_id not in non_native_set and overrides.get(mod_id, mod_id in baseline_native)
                 ]
                 # Cross-domain consistency: if in-game choices disabled a required plugin
                 # (e.g. material-runtime), drop dependent mods (e.g. shader packs) from active_mods.
-                mods_dir = game_dir / "mods"
                 req_map: dict[str, list[str]] = {}
-                for mid in active:
-                    mpath = mods_dir / mid / "mod.json"
-                    if mpath.is_file() and not mpath.is_symlink():
-                        try:
-                            raw_m = json.loads(mpath.read_text(encoding="utf-8"))
-                            req_map[mid] = [r for r in raw_m.get("requires", []) if isinstance(r, str)]
-                        except (OSError, json.JSONDecodeError):
-                            pass
-                active_set = set(active)
+                for mid in active_native:
+                    for root_name in (native_mods_dir_name, NATIVE_ISOLATED_MODS_DIR, "mods"):
+                        mpath = game_dir / root_name / mid / "mod.json"
+                        if mpath.is_file() and not mpath.is_symlink():
+                            try:
+                                raw_m = json.loads(mpath.read_text(encoding="utf-8"))
+                                req_map[mid] = [r for r in raw_m.get("requires", []) if isinstance(r, str)]
+                            except (OSError, json.JSONDecodeError):
+                                pass
+                            break
+                active_set = set(active_native)
                 changed = True
                 while changed:
                     changed = False
@@ -1053,7 +2222,9 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
                         if any(dep not in active_set for dep in req_map.get(mid, ())):
                             active_set.remove(mid)
                             changed = True
-                active = [mid for mid in active if mid in active_set]
+                active = [mid for mid in active_native if mid in active_set] + [
+                    mid for mid in active_non_native if mid not in active_set
+                ]
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -1061,6 +2232,7 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
     host_present = installed_host.is_file() and not installed_host.is_symlink()
     bundled_host = find_host_dll(kit_dir, loader_dir)
     foreign_host = False
+    foreign_host_kind: str | None = None
     host_installed = False
     host_current = False
     if host_present:
@@ -1077,6 +2249,7 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
             host_current = True
         else:
             foreign_host = True
+            foreign_host_kind, _ = _inspect_foreign_host_dll(installed_host)
 
     chainloads: tuple[str, ...] = tuple(state_chainloads)
     cfg_path = game_dir / CONFIG_FILENAME
@@ -1099,7 +2272,97 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
     elif check_all_files:
         missing = _check_stock_files(game_dir, load_stock_manifest(loader_dir, STOCK_MANIFEST))
 
-    third_party = detect_third_party_items(game_dir, set(managed_mods))
+    all_managed_in_mods = set(managed_mods) | set(managed_community_mods)
+    has_managed_winmm = any(f.lower() == WINMM_DLL_NAME for f in managed_winmm_files)
+    third_party = detect_third_party_items(game_dir, all_managed_in_mods, managed_winmm=has_managed_winmm)
+
+    # Build contextual install health & migration report.
+    health_issues: list[GameHealthIssue] = []
+    known_build_ids = {b for b, _ in KNOWN_STOCK_BUILDS.values()}
+    if not is_stock:
+        if steam_manifest_build in known_build_ids:
+            health_issues.append(GameHealthIssue(
+                severity="error",
+                code="modified_exe",
+                title="dirttown.exe was modified on disk",
+                detail=(
+                    f"Steam manifest reports build {steam_manifest_build}, but dirttown.exe does not match "
+                    "its stock SHA-256 (likely modified by a legacy disk patcher). Run 'Verify integrity of "
+                    "game files' in Steam before enabling pinned native plugins."
+                ),
+                action="verify_steam_files",
+            ))
+        else:
+            branch_desc = f"{steam_branch or 'unknown'} build {steam_manifest_build}" if steam_manifest_build else "unrecognized build"
+            health_issues.append(GameHealthIssue(
+                severity="warn",
+                code="unknown_build",
+                title=f"Newer or unrecognized Dirt Town build ({branch_desc})",
+                detail=(
+                    "Pinned native plugins will be skipped safely in survival mode while official 0.2.0 mods, "
+                    "maps, overlays, community mods, and chainloaded proxies continue working. "
+                    "If you previously used a disk patcher, verify game files in Steam."
+                ),
+                action="survival_mode",
+            ))
+
+    if data_pack_modified:
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="modified_data_pack",
+            title="Modified data.pack detected",
+            detail=(
+                "data.pack differs from stock (likely modified by another mod manager). "
+                "Compatible with this loader; non-destructive overlays can replace disk patching."
+            ),
+            action="",
+        ))
+
+    if foreign_host:
+        kind_desc = foreign_host_kind or "foreign-version-dll"
+        health_issues.append(GameHealthIssue(
+            severity="warn",
+            code="foreign_version_dll",
+            title=f"Unmanaged third-party version.dll detected ({kind_desc})",
+            detail=(
+                "Import it in one click to manage it as a chainloaded proxy mod, or click Apply "
+                "to preserve and chainload it automatically alongside this host."
+            ),
+            action="import_foreign_version_dll",
+        ))
+
+    if WINMM_DLL_NAME in third_party:
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="coexisting_winmm",
+            title="Coexisting unmanaged winmm.dll detected",
+            detail=(
+                "An unmanaged winmm.dll proxy is present beside dirttown.exe and will be left untouched "
+                "(or import it into the loader for clean toggling)."
+            ),
+            action="import_foreign_winmm_dll",
+        ))
+
+    if "modloader_dt.exe" in third_party:
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="coexisting_modloader_dt",
+            title="Coexisting modloader_dt.exe detected",
+            detail="A separate custom launcher (modloader_dt.exe) was detected and will coexist untouched.",
+            action="",
+        ))
+
+    unmanaged_mods_items = [item for item in third_party if item.startswith("mods/")]
+    if unmanaged_mods_items:
+        preview = ", ".join(unmanaged_mods_items[:4])
+        extra = f" (+{len(unmanaged_mods_items) - 4} more)" if len(unmanaged_mods_items) > 4 else ""
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="unmanaged_mods",
+            title=f"Unmanaged items in mods/ ({len(unmanaged_mods_items)})",
+            detail=f"Third-party items preserved in mods/: {preview}{extra}.",
+            action="",
+        ))
 
     return GameStatus(
         game_dir=game_dir,
@@ -1116,6 +2379,12 @@ def inspect_game(game_dir: Path, kit_dir: Path, loader_dir: Path, check_all_file
         chainload_dlls=chainloads,
         third_party_items=third_party,
         preserved_foreign_host=preserved_foreign,
+        steam_branch=steam_branch,
+        steam_manifest_build=steam_manifest_build,
+        profile_dir=resolved_profile,
+        foreign_host_kind=foreign_host_kind,
+        health_issues=tuple(health_issues),
+        active_non_native=tuple(active_non_native),
     )
 
 
@@ -1151,6 +2420,63 @@ def _format_dt_materials_toml(packs: list[ModPackage], enabled_ids: set[str], pr
     for pack in packs:
         lines.append(f'"{pack.id}" = {priorities.get(pack.id, pack.default_priority)}')
     lines.append("")
+    return "\n".join(lines)
+
+
+def _order_overlay_mods(overlays: list[ModPackage], overlay_order: list[str] | None) -> list[ModPackage]:
+    if not overlay_order:
+        return sorted(overlays, key=lambda m: (-m.default_priority, m.id))
+    rank = {mid: idx for idx, mid in enumerate(overlay_order)}
+    return sorted(
+        overlays,
+        key=lambda m: (0, rank[m.id], m.id) if m.id in rank else (1, -m.default_priority, m.id),
+    )
+
+
+def _format_overlay_order_toml(ordered_overlays: list[ModPackage]) -> str:
+    lines = [
+        "# Dirt Town Asset & TOML Overlay load order (generated by Dirt Town Native Mod Loader)",
+        "# Applied in ascending priority order (higher priority overrides earlier keys/files).",
+        "",
+    ]
+    for idx, mod in enumerate(ordered_overlays, start=1):
+        merge_toml = "true" if bool(mod.deploy_meta.get("merge_toml", True)) else "false"
+        lines.extend([
+            "[[overlay]]",
+            f"id = {_toml_quote(mod.id)}",
+            f"path = {_toml_quote(f'{OVERLAYS_DIR_NAME}/{mod.id}')}",
+            f"priority = {idx * 10}",
+            f"merge_toml = {merge_toml}",
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def _format_site_edits_toml(ordered_overlays: list[ModPackage]) -> str:
+    entries: list[tuple[str, dict[str, str]]] = []
+    for mod in ordered_overlays:
+        for edit in mod.deploy_meta.get("site_edits", []):
+            if isinstance(edit, dict) and edit.get("file"):
+                entries.append((mod.id, edit))
+    if not entries:
+        return ""
+    lines = [
+        "# Dirt Town in-memory [[site_edit]] patches (generated by Dirt Town Native Mod Loader)",
+        "",
+    ]
+    for mod_id, edit in entries:
+        lines.extend([
+            "[[site_edit]]",
+            f"mod = {_toml_quote(mod_id)}",
+            f"file = {_toml_quote(str(edit['file']))}",
+        ])
+        if "find" in edit:
+            lines.append(f"find = {_toml_quote(str(edit['find']))}")
+        if "replace" in edit:
+            lines.append(f"replace = {_toml_quote(str(edit['replace']))}")
+        if "append" in edit:
+            lines.append(f"append = {_toml_quote(str(edit['append']))}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1255,10 +2581,10 @@ def _verified_providers(mod: ModPackage, game_dir: Path, provider_paths: dict[st
 
 
 def check_mod_conflicts(enabled_mods: list[ModPackage]) -> None:
-    """Reject enabling mutually exclusive plugins simultaneously (e.g. dlss + fsr)."""
+    """Reject enabling mutually exclusive mods simultaneously (e.g. dlss + fsr, or two proxy_winmm)."""
     for idx, mod in enumerate(enabled_mods):
         for other in enabled_mods[idx + 1:]:
-            if other.id in mod.conflicts or mod.id in other.conflicts:
+            if _mods_conflict(mod, other):
                 raise ValueError(
                     f"{mod.name} ({mod.id}) and {other.name} ({other.id}) cannot be enabled "
                     "at the same time. Uncheck one before applying."
@@ -1266,7 +2592,7 @@ def check_mod_conflicts(enabled_mods: list[ModPackage]) -> None:
 
 
 def check_mod_requirements(enabled_mods: list[ModPackage]) -> None:
-    """Reject enabling a plugin when any mod listed in its manifest 'requires' is not enabled."""
+    """Reject enabling a mod when any mod listed in its manifest 'requires' is not enabled."""
     enabled_ids = {mod.id for mod in enabled_mods}
     for mod in enabled_mods:
         missing = [dep for dep in mod.requires if dep not in enabled_ids]
@@ -1276,6 +2602,23 @@ def check_mod_requirements(enabled_mods: list[ModPackage]) -> None:
                 f"{mod.name} ({mod.id}) requires {needed} to be enabled at the same time. "
                 "Install and check the required mod before applying."
             )
+
+
+def _proxy_version_target_name(mod_id: str) -> str:
+    cand = f"dt_chainload_{mod_id}.dll"
+    if cand.lower() == PRESERVED_FOREIGN_HOST_NAME.lower():
+        cand = f"dt_chainload_mod_{mod_id}.dll"
+    return normalize_chainload_name(cand)
+
+
+def _overlay_source_path(mod: ModPackage, rel_posix: str) -> Path:
+    sub = str(mod.deploy_meta.get("overlay_source_subdir", "") or "")
+    rel = _safe_relpath(rel_posix)
+    src = (mod.root_dir / PurePosixPath(sub) / rel) if sub else (mod.root_dir / rel)
+    resolved = src.resolve()
+    if not resolved.is_relative_to(mod.root_dir.resolve()):
+        raise ValueError(f"Unsafe overlay path in {mod.id}: {rel_posix}")
+    return src
 
 
 def deploy_to_steam(
@@ -1289,13 +2632,17 @@ def deploy_to_steam(
     verify_depot: bool = True,
     chainload_dlls: list[str] | tuple[str, ...] | None = None,
     preserve_foreign_host: bool = True,
+    overlay_order: list[str] | None = None,
+    profile_dir: Path | None = None,
+    allow_unknown_build_survival: bool = True,
 ) -> dict:
-    """Install version.dll host + all selected plugin DLLs without modifying dirttown.exe."""
+    """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     provider_paths = provider_paths or {}
     priorities = priorities or {}
     warnings: list[str] = []
+    skipped_mods: list[str] = []
 
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
@@ -1303,61 +2650,196 @@ def deploy_to_steam(
     check_mod_conflicts(enabled_mods)
     check_mod_requirements(enabled_mods)
 
-    host_dll = find_host_dll(kit_dir, loader_dir)
-    if host_dll is None:
-        raise ValueError(
-            f"Runtime host {HOST_DLL_NAME} not found under {kit_dir / 'runtime'}. "
-            "Build it with 'python3 host/build.py --out runtime/version.dll' or use a release ZIP."
-        )
-    verify_win64_dll(host_dll)
-
     with operation_lock(data_dir):
         exe = game_dir / "dirttown.exe"
         if not exe.is_file() or exe.is_symlink():
             raise ValueError(f"dirttown.exe not found in {game_dir}")
         exe_hash = cached_sha256_file(exe)
         detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
+        _, steam_manifest_build = steam.detect_steam_branch(game_dir)
         data_pack_modified = False
-        if verify_depot:
-            manifest_to_use = manifest_name or STOCK_MANIFEST
-            bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_to_use))
-            hard_bad = [name for name in bad if name not in SOFT_STOCK_FILES]
-            soft_bad = [name for name in bad if name in SOFT_STOCK_FILES]
-            if hard_bad:
-                preview = ", ".join(hard_bad[:5]) + (" ..." if len(hard_bad) > 5 else "")
-                raise ValueError(
-                    f"Stock build {detected_build or BUILD_ID} verification failed for {len(hard_bad)} file(s): {preview}"
-                )
-            if soft_bad:
-                data_pack_modified = "data.pack" in soft_bad
-                warnings.append(
-                    "Modified data.pack detected (compatible — likely from another mod manager). "
-                    "Stock dirttown.exe verified."
-                )
-            active_build = detected_build or BUILD_ID
-        elif detected_build is None:
-            raise ValueError(f"Expected untouched stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+        survival_mode = False
+
+        # Determine whether update-safe survival mode applies on an unrecognized build.
+        candidate_surviving = [
+            m for m in enabled_mods
+            if (not m.is_native) or m.allow_unknown_build or m.supports_exe(exe_hash)
+        ]
+        can_survive_unknown = (
+            detected_build is None
+            and allow_unknown_build_survival
+            and (bool(candidate_surviving) or bool(chainload_dlls))
+        )
+
+        if can_survive_unknown:
+            survival_mode = True
+            active_build = steam_manifest_build or "unknown"
+            warnings.append(
+                f"Unrecognized Dirt Town build ({active_build}) detected — running in update-safe survival mode."
+            )
+            effective_enabled: list[ModPackage] = []
+            for mod in enabled_mods:
+                if mod.is_native and not mod.supports_exe(exe_hash):
+                    skipped_mods.append(mod.id)
+                    warnings.append(
+                        f"Skipped pinned native mod '{mod.id}' ({mod.name}) on build {active_build}; "
+                        "forward-compatible and non-native mods remain active."
+                    )
+                else:
+                    effective_enabled.append(mod)
         else:
-            active_build = detected_build
+            if verify_depot:
+                manifest_to_use = manifest_name or STOCK_MANIFEST
+                bad = _check_stock_files(game_dir, load_stock_manifest(loader_dir, manifest_to_use))
+                hard_bad = [name for name in bad if name not in SOFT_STOCK_FILES]
+                soft_bad = [name for name in bad if name in SOFT_STOCK_FILES]
+                if hard_bad:
+                    preview = ", ".join(hard_bad[:5]) + (" ..." if len(hard_bad) > 5 else "")
+                    raise ValueError(
+                        f"Stock build {detected_build or BUILD_ID} verification failed for {len(hard_bad)} file(s): {preview}"
+                    )
+                if soft_bad:
+                    data_pack_modified = "data.pack" in soft_bad
+                    warnings.append(
+                        "Modified data.pack detected (compatible — likely from another mod manager). "
+                        "Stock dirttown.exe verified."
+                    )
+                active_build = detected_build or BUILD_ID
+            elif detected_build is None:
+                raise ValueError(f"Expected untouched stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+            else:
+                active_build = detected_build
 
-        for mod in enabled_mods:
-            if not mod.supports_exe(exe_hash):
-                raise ValueError(
-                    f"{mod.name} ({mod.id}) targets Dirt Town build {mod.steam_build_id} "
-                    f"and does not support the installed build ({active_build})."
-                )
+            for mod in enabled_mods:
+                if not mod.supports_exe(exe_hash):
+                    raise ValueError(
+                        f"{mod.name} ({mod.id}) targets Dirt Town build {mod.steam_build_id} "
+                        f"and does not support the installed build ({active_build})."
+                    )
+            effective_enabled = list(enabled_mods)
 
-        # Install eligible unchecked mods as disabled when the in-game menu is selected.
-        # A mod with a missing required vendor DLL still needs desktop setup first.
-        enabled_ids = {mod.id for mod in enabled_mods}
+        # Partition enabled mods by deployment domain.
+        native_enabled = [m for m in effective_enabled if m.is_native]
+        proxy_version_mods = [m for m in effective_enabled if m.kind == "proxy_version"]
+        proxy_winmm_mods = [m for m in effective_enabled if m.kind == "proxy_winmm"]
+        overlay_mods = _order_overlay_mods([m for m in effective_enabled if m.kind == "overlay"], overlay_order)
+        official_mods = [m for m in effective_enabled if m.kind == "official"]
+        map_mods = [m for m in effective_enabled if m.kind == "map"]
+        community_mods = [m for m in effective_enabled if m.kind == "community"]
+
+        # Resolve user profile dir (required only when official or map mods are enabled).
+        effective_profile_dir: Path | None = None
+        if profile_dir is not None:
+            cand = profile_dir.expanduser().resolve()
+            if cand.is_symlink() or not cand.is_dir():
+                raise ValueError(f"Profile directory not found or invalid: {profile_dir}")
+            effective_profile_dir = cand
+        else:
+            discovered_profiles = steam.discover_profile_dirs(game_dir)
+            if discovered_profiles:
+                effective_profile_dir = discovered_profiles[0]
+
+        if (official_mods or map_mods) and effective_profile_dir is None:
+            raise ValueError(
+                "Dirt Town user profile directory was not found. "
+                "Launch Dirt Town once to create it, or specify --profile-dir."
+            )
+
+        # Read previous deployment state so stale artifacts and preserved foreign hosts carry forward.
+        prev_native_mods: set[str] = set()
+        prev_native_dir_name = "mods"
+        prev_providers: set[str] = set()
+        prev_proxy_version_dlls: set[str] = set()
+        prev_winmm_files: list[str] = []
+        prev_overlays: set[str] = set()
+        prev_community_mods: set[str] = set()
+        prev_official_mods: set[str] = set()
+        prev_maps: set[str] = set()
+        prev_profile_dir: Path | None = None
+        prev_host_sha: str | None = None
+        preserved_foreign_host: str | None = None
+        preserved_foreign_sha: str | None = None
+        preserved_foreign_winmm: str | None = None
+        state_path = game_dir / STATE_FILENAME
+        if state_path.is_file() and not state_path.is_symlink():
+            try:
+                old = json.loads(state_path.read_text(encoding="utf-8"))
+                prev_native_mods = set(old.get("managed_native_mods", old.get("managed_mods", [])))
+                nmd = old.get("native_mods_dir")
+                if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
+                    prev_native_dir_name = nmd
+                prev_providers = set(old.get("managed_providers", []))
+                prev_proxy_version_dlls = {d for d in old.get("managed_proxy_version_dlls", []) if isinstance(d, str)}
+                prev_winmm_files = [f for f in old.get("managed_winmm_files", []) if isinstance(f, str)]
+                prev_overlays = {o for o in old.get("managed_overlays", []) if isinstance(o, str)}
+                prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
+                prev_official_mods = {o for o in old.get("managed_official_mods", []) if isinstance(o, str)}
+                prev_maps = {m for m in old.get("managed_maps", []) if isinstance(m, str)}
+                if isinstance(old.get("profile_dir"), str):
+                    p_cand = Path(old["profile_dir"])
+                    if p_cand.is_dir() and not p_cand.is_symlink():
+                        prev_profile_dir = p_cand.resolve()
+                prev_host_sha = old.get("host_sha256")
+                pf = old.get("preserved_foreign_host")
+                if isinstance(pf, str) and (game_dir / pf).is_file() and not (game_dir / pf).is_symlink():
+                    preserved_foreign_host = pf
+                    preserved_foreign_sha = old.get("preserved_foreign_host_sha256")
+                pw = old.get("preserved_foreign_winmm")
+                if isinstance(pw, str) and (game_dir / pw).is_file() and not (game_dir / pw).is_symlink():
+                    preserved_foreign_winmm = pw
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        # Pre-validate proxy DLLs, community DLLs, winmm companions, providers, and shader packs BEFORE mutating game_dir.
+        proxy_version_payloads: list[tuple[str, bytes, str]] = []  # (target_dll_name, bytes, sha256)
+        for pmod in proxy_version_mods:
+            dll_rel = _safe_relpath(str(pmod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
+            src_dll = pmod.root_dir / dll_rel
+            verify_win64_dll(src_dll)
+            raw_b = src_dll.read_bytes()
+            proxy_version_payloads.append((_proxy_version_target_name(pmod.id), raw_b, sha256_bytes(raw_b)))
+
+        proxy_winmm_payload: tuple[bytes, str, list[tuple[PurePosixPath, Path]]] | None = None
+        if proxy_winmm_mods:
+            wmod = proxy_winmm_mods[0]
+            w_rel = _safe_relpath(str(wmod.deploy_meta.get("dll_rel", WINMM_DLL_NAME)))
+            w_src = wmod.root_dir / w_rel
+            verify_win64_dll(w_src)
+            w_bytes = w_src.read_bytes()
+            w_companions: list[tuple[PurePosixPath, Path]] = []
+            for comp_str in wmod.deploy_meta.get("companion_files", []):
+                c_rel = _safe_relpath(str(comp_str))
+                if c_rel.name.lower() in _PROTECTED_GAME_FILES:
+                    raise ValueError(f"Refusing to deploy companion overwriting protected file: {comp_str}")
+                c_src = wmod.root_dir / c_rel
+                if not c_src.is_file() or c_src.is_symlink() or not c_src.resolve().is_relative_to(wmod.root_dir.resolve()):
+                    raise ValueError(f"Missing or unsafe winmm companion file in {wmod.id}: {comp_str}")
+                if c_rel.suffix.lower() == ".dll":
+                    verify_win64_dll(c_src)
+                w_companions.append((c_rel, c_src))
+            proxy_winmm_payload = (w_bytes, sha256_bytes(w_bytes), w_companions)
+
+        for cmod in community_mods:
+            for raw_dll in cmod.deploy_meta.get("code_dlls", []):
+                c_dll = cmod.root_dir / _safe_relpath(str(raw_dll))
+                verify_win64_dll(c_dll)
+
+        for omod in overlay_mods:
+            for rel_str in omod.deploy_meta.get("overlay_files", []):
+                osrc = _overlay_source_path(omod, str(rel_str))
+                if not osrc.is_file() or osrc.is_symlink():
+                    raise ValueError(f"Missing overlay file in {omod.id}: {rel_str}")
+
+        # Install eligible unchecked native plugins as disabled when the in-game menu is selected.
+        enabled_native_ids = {mod.id for mod in native_enabled}
         providers: dict[str, bytes] = {}
-        for mod in enabled_mods:
+        for mod in native_enabled:
             providers.update(_verified_providers(mod, game_dir, provider_paths))
 
-        installed = list(enabled_mods)
-        if INGAME_CONTROL_ID in enabled_ids:
+        installed_native = list(native_enabled)
+        if INGAME_CONTROL_ID in enabled_native_ids:
             for mod in discover_mods(kit_dir, data_dir):
-                if mod.id in enabled_ids or not mod.is_plugin or mod.is_shader_pack:
+                if mod.id in enabled_native_ids or not mod.is_native or not mod.is_plugin or mod.is_shader_pack:
                     continue
                 if not mod.supports_exe(exe_hash):
                     continue
@@ -1367,12 +2849,12 @@ def deploy_to_steam(
                     continue
                 if any(name in providers and providers[name] != content for name, content in extra.items()):
                     continue
-                installed.append(mod)
+                installed_native.append(mod)
                 providers.update(extra)
-        installed_ids = {mod.id for mod in installed}
+        installed_native_ids = {mod.id for mod in installed_native}
 
         # Validate shader packs against local stock shaders before mutating game_dir.
-        for mod in installed:
+        for mod in installed_native:
             if mod.shader_pack is not None:
                 _select_shader_patches(mod, game_dir, active_build)
                 if mod.shader_pack.procedural_patch_files:
@@ -1380,71 +2862,162 @@ def deploy_to_steam(
                         mod, mod.shader_pack.procedural_patch_files, game_dir, active_build
                     )
 
-        # Read previous deployment state so removed mods/providers and preserved foreign hosts carry forward.
-        prev_mods: set[str] = set()
-        prev_providers: set[str] = set()
-        prev_host_sha: str | None = None
-        preserved_foreign_host: str | None = None
-        preserved_foreign_sha: str | None = None
-        state_path = game_dir / STATE_FILENAME
-        if state_path.is_file() and not state_path.is_symlink():
-            try:
-                old = json.loads(state_path.read_text(encoding="utf-8"))
-                prev_mods = set(old.get("managed_mods", []))
-                prev_providers = set(old.get("managed_providers", []))
-                prev_host_sha = old.get("host_sha256")
-                pf = old.get("preserved_foreign_host")
-                if isinstance(pf, str) and (game_dir / pf).is_file() and not (game_dir / pf).is_symlink():
-                    preserved_foreign_host = pf
-                    preserved_foreign_sha = old.get("preserved_foreign_host_sha256")
-            except (OSError, json.JSONDecodeError):
-                pass
-
-        # Validate requested chainload DLLs before mutating game_dir.
+        # Validate requested explicit chainload DLLs before mutating game_dir.
+        managed_proxy_shas = {sha for _, _, sha in proxy_version_payloads}
         effective_chainloads: list[str] = []
-        if preserved_foreign_host is not None:
+        if preserved_foreign_host is not None and (
+            preserved_foreign_sha is None or preserved_foreign_sha not in managed_proxy_shas
+        ):
             effective_chainloads.append(preserved_foreign_host)
+        for target_dll_name, _, _ in proxy_version_payloads:
+            if not any(x.lower() == target_dll_name.lower() for x in effective_chainloads):
+                effective_chainloads.append(target_dll_name)
         for raw_dll in chainload_dlls or ():
             norm = normalize_chainload_name(raw_dll)
-            verify_win64_dll(game_dir / norm)
             if not any(x.lower() == norm.lower() for x in effective_chainloads):
+                verify_win64_dll(game_dir / norm)
                 effective_chainloads.append(norm)
 
-        # Preserve a foreign third-party version.dll (e.g. veilednet DirtTownModLoader) instead of clobbering it.
-        host_bytes = host_dll.read_bytes()
-        host_sha = sha256_bytes(host_bytes)
-        existing_host = game_dir / HOST_DLL_NAME
-        if existing_host.is_file() and not existing_host.is_symlink():
-            existing_sha = cached_sha256_file(existing_host)
-            is_ours = existing_sha == host_sha or (prev_host_sha is not None and existing_sha == prev_host_sha)
-            if not is_ours and preserve_foreign_host:
-                verify_win64_dll(existing_host)
-                backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
-                if backup_dst.is_symlink():
-                    raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
-                atomic_write(backup_dst, existing_host.read_bytes())
-                preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
-                preserved_foreign_sha = existing_sha
-                if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
-                    effective_chainloads.insert(0, PRESERVED_FOREIGN_HOST_NAME)
-                warnings.append(
-                    f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
-                    "and enabled [chainload] coexistence."
+        # Determine whether version.dll runtime host needs to be deployed.
+        need_host = (not survival_mode) or bool(installed_native) or bool(effective_chainloads)
+        host_bytes: bytes | None = None
+        host_sha: str | None = None
+        if need_host:
+            host_dll = find_host_dll(kit_dir, loader_dir)
+            if host_dll is None:
+                raise ValueError(
+                    f"Runtime host {HOST_DLL_NAME} not found under {kit_dir / 'runtime'}. "
+                    "Build it with 'python3 host/build.py --out runtime/version.dll' or use a release ZIP."
                 )
+            verify_win64_dll(host_dll)
+            host_bytes = host_dll.read_bytes()
+            host_sha = sha256_bytes(host_bytes)
 
-        # 1. Deploy version.dll runtime host.
-        atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
+            # Preserve an unmanaged foreign third-party version.dll instead of clobbering it,
+            # unless an enabled proxy_version mod already supplies the exact same binary.
+            existing_host = game_dir / HOST_DLL_NAME
+            if existing_host.is_file() and not existing_host.is_symlink():
+                existing_sha = cached_sha256_file(existing_host)
+                is_ours = existing_sha == host_sha or (prev_host_sha is not None and existing_sha == prev_host_sha)
+                if not is_ours and preserve_foreign_host and existing_sha not in managed_proxy_shas:
+                    verify_win64_dll(existing_host)
+                    backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
+                    if backup_dst.is_symlink():
+                        raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
+                    atomic_write(backup_dst, existing_host.read_bytes())
+                    preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
+                    preserved_foreign_sha = existing_sha
+                    if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
+                        effective_chainloads.insert(0, PRESERVED_FOREIGN_HOST_NAME)
+                    warnings.append(
+                        f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
+                        "and enabled [chainload] coexistence."
+                    )
 
-        # 2. Deploy plugin & shader-pack folders under <game_dir>/mods/<id>/, preserving third-party folders.
-        mods_dst = game_dir / "mods"
-        mods_dst.mkdir(exist_ok=True)
-        for stale_id in prev_mods - installed_ids:
-            stale_dir = mods_dst / stale_id
+        # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading is active.
+        native_dir_name = NATIVE_ISOLATED_MODS_DIR if effective_chainloads else "mods"
+
+        # 1. Deploy (or clean in survival-without-host mode) version.dll runtime host.
+        if need_host and host_bytes is not None:
+            atomic_write(game_dir / HOST_DLL_NAME, host_bytes)
+        elif prev_host_sha is not None:
+            cur_host = game_dir / HOST_DLL_NAME
+            if cur_host.is_file() and not cur_host.is_symlink() and cached_sha256_file(cur_host) == prev_host_sha:
+                cur_host.unlink()
+                if preserved_foreign_host is not None:
+                    bkp = game_dir / preserved_foreign_host
+                    if bkp.is_file() and not bkp.is_symlink():
+                        os.replace(bkp, game_dir / HOST_DLL_NAME)
+                        preserved_foreign_host = None
+                        preserved_foreign_sha = None
+
+        # 2. Deploy proxy_version DLLs (`dt_chainload_<id>.dll`) and remove stale ones.
+        new_proxy_version_dlls = {name for name, _, _ in proxy_version_payloads}
+        for stale_dll in prev_proxy_version_dlls - new_proxy_version_dlls:
+            if preserved_foreign_host and stale_dll.lower() == preserved_foreign_host.lower():
+                continue
+            sp = game_dir / stale_dll
+            if sp.is_file() and not sp.is_symlink():
+                sp.unlink()
+        for target_dll_name, raw_b, _ in proxy_version_payloads:
+            dst_dll = game_dir / target_dll_name
+            if dst_dll.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink: {dst_dll}")
+            atomic_write(dst_dll, raw_b)
+
+        # 3. Deploy proxy_winmm DLL + tracked companion files and clean stale ones.
+        new_winmm_files: list[str] = []
+        if proxy_winmm_payload is not None:
+            w_bytes, w_sha, w_companions = proxy_winmm_payload
+            existing_winmm = game_dir / WINMM_DLL_NAME
+            prev_managed_winmm = any(f.lower() == WINMM_DLL_NAME for f in prev_winmm_files)
+            if (
+                existing_winmm.is_file()
+                and not existing_winmm.is_symlink()
+                and not prev_managed_winmm
+                and cached_sha256_file(existing_winmm) != w_sha
+                and preserved_foreign_winmm is None
+            ):
+                bkp_w = game_dir / PRESERVED_FOREIGN_WINMM_NAME
+                if bkp_w.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink: {bkp_w}")
+                atomic_write(bkp_w, existing_winmm.read_bytes())
+                preserved_foreign_winmm = PRESERVED_FOREIGN_WINMM_NAME
+
+            atomic_write(game_dir / WINMM_DLL_NAME, w_bytes)
+            new_winmm_files.append(WINMM_DLL_NAME)
+            for c_rel, c_src in w_companions:
+                c_dst = game_dir / c_rel
+                if c_dst.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink: {c_dst}")
+                atomic_copy_file(c_src, c_dst)
+                new_winmm_files.append(c_rel.as_posix())
+
+        new_winmm_set = set(new_winmm_files)
+        for stale_rel in prev_winmm_files:
+            if stale_rel not in new_winmm_set:
+                try:
+                    sp = game_dir / _safe_relpath(stale_rel)
+                except ValueError:
+                    continue
+                if sp.is_file() and not sp.is_symlink():
+                    sp.unlink()
+                    _remove_empty_parents(sp.parent, game_dir)
+        if proxy_winmm_payload is None and preserved_foreign_winmm is not None:
+            bkp_w = game_dir / preserved_foreign_winmm
+            if bkp_w.is_file() and not bkp_w.is_symlink():
+                os.replace(bkp_w, game_dir / WINMM_DLL_NAME)
+                preserved_foreign_winmm = None
+
+        # 4. Deploy native plugins & shader packs (isolated in dt_mods/ when chainloading, else mods/).
+        if prev_native_dir_name != native_dir_name:
+            old_native_root = game_dir / prev_native_dir_name
+            for old_id in prev_native_mods:
+                if ID_PATTERN.fullmatch(old_id):
+                    old_dir = old_native_root / old_id
+                    if old_dir.is_dir() and not old_dir.is_symlink():
+                        shutil.rmtree(old_dir)
+            if old_native_root.is_dir() and not old_native_root.is_symlink():
+                try:
+                    old_native_root.rmdir()
+                except OSError:
+                    pass
+
+        native_dst_root = game_dir / native_dir_name
+        if installed_native:
+            native_dst_root.mkdir(exist_ok=True)
+        for stale_id in prev_native_mods - installed_native_ids:
+            stale_dir = native_dst_root / stale_id
             if stale_dir.is_dir() and not stale_dir.is_symlink():
                 shutil.rmtree(stale_dir)
+        if not installed_native and native_dst_root.is_dir() and not native_dst_root.is_symlink():
+            try:
+                native_dst_root.rmdir()
+            except OSError:
+                pass
 
-        for mod in installed:
-            dst = mods_dst / mod.id
+        for mod in installed_native:
+            dst = native_dst_root / mod.id
             if dst.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink: {dst}")
             dst.mkdir(parents=True, exist_ok=True)
@@ -1460,7 +3033,7 @@ def deploy_to_steam(
                         raise ValueError(f"Refusing to overwrite symlink: {asset_dst}")
                     atomic_write(asset_dst, (mod.root_dir / PurePosixPath(rel_asset)).read_bytes())
 
-        # 3. Deploy verified provider DLLs and remove unused previously managed providers.
+        # 5. Deploy verified provider DLLs and remove unused previously managed providers.
         for stale_prov in prev_providers - set(providers):
             p = game_dir / stale_prov
             if p.is_file() and not p.is_symlink():
@@ -1468,45 +3041,214 @@ def deploy_to_steam(
         for fname, content in providers.items():
             atomic_write(game_dir / fname, content)
 
-        # 4. Write dt_mods.toml (native plugins + [chainload]), dt_materials.toml, and state receipt.
-        ordered = sorted(installed, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
-        native_plugins = [m for m in ordered if m.is_plugin]
-        standalone_packs = [m for m in ordered if m.is_shader_pack and not m.is_plugin]
-        has_hybrid_materials = any(m.is_plugin and m.is_shader_pack for m in ordered)
-        atomic_write(
-            game_dir / CONFIG_FILENAME,
-            _format_dt_mods_toml(native_plugins, enabled_ids, priorities, effective_chainloads).encode("utf-8"),
-        )
+        # 6. Deploy non-destructive overlay mods into <game_dir>/dt_overlays/<id>/ + order.toml + site_edits.toml.
+        overlays_root = game_dir / OVERLAYS_DIR_NAME
+        new_overlay_ids = {m.id for m in overlay_mods}
+        for stale_ov in prev_overlays - new_overlay_ids:
+            if ID_PATTERN.fullmatch(stale_ov):
+                sdir = overlays_root / stale_ov
+                if sdir.is_dir() and not sdir.is_symlink():
+                    shutil.rmtree(sdir)
+
+        if overlay_mods:
+            overlays_root.mkdir(exist_ok=True)
+            for omod in overlay_mods:
+                odst = overlays_root / omod.id
+                if odst.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink: {odst}")
+                odst.mkdir(parents=True, exist_ok=True)
+                desired_ov: set[PurePosixPath] = set()
+                for rel_str in omod.deploy_meta.get("overlay_files", []):
+                    rel_p = _safe_relpath(str(rel_str))
+                    desired_ov.add(rel_p)
+                    src_p = _overlay_source_path(omod, rel_p.as_posix())
+                    dst_p = odst / rel_p
+                    if dst_p.is_symlink():
+                        raise ValueError(f"Refusing to overwrite symlink: {dst_p}")
+                    atomic_copy_file(src_p, dst_p)
+                for existing in sorted(odst.rglob("*"), reverse=True):
+                    if existing.is_symlink():
+                        continue
+                    rel_e = PurePosixPath(existing.relative_to(odst).as_posix())
+                    if existing.is_file() and rel_e not in desired_ov:
+                        existing.unlink()
+                    elif existing.is_dir():
+                        try:
+                            existing.rmdir()
+                        except OSError:
+                            pass
+            atomic_write(overlays_root / "order.toml", _format_overlay_order_toml(overlay_mods).encode("utf-8"))
+            site_edits_text = _format_site_edits_toml(overlay_mods)
+            se_path = overlays_root / "site_edits.toml"
+            if site_edits_text:
+                atomic_write(se_path, site_edits_text.encode("utf-8"))
+            elif se_path.is_file() and not se_path.is_symlink():
+                se_path.unlink()
+        else:
+            for meta_f in ("order.toml", "site_edits.toml"):
+                mf = overlays_root / meta_f
+                if mf.is_file() and not mf.is_symlink():
+                    mf.unlink()
+            if overlays_root.is_dir() and not overlays_root.is_symlink():
+                try:
+                    overlays_root.rmdir()
+                except OSError:
+                    pass
+
+        # 7. Deploy community mods into <game_dir>/mods/<id>/ (and hybrid official/<subid>/ on unknown/0.2.0 builds).
+        community_root = game_dir / "mods"
+        new_community_ids = {m.id for m in community_mods}
+        for stale_cm in prev_community_mods - new_community_ids:
+            if ID_PATTERN.fullmatch(stale_cm) and stale_cm not in installed_native_ids:
+                sdir = community_root / stale_cm
+                if sdir.is_dir() and not sdir.is_symlink():
+                    shutil.rmtree(sdir)
+
+        hybrid_official_syncs: list[tuple[str, Path]] = []
+        for cmod in community_mods:
+            cdst = community_root / cmod.id
+            _sync_directory_atomic(cmod.root_dir, cdst, exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}))
+            synced_official = False
+            if cmod.deploy_meta.get("has_official_subdir") and detected_build is None and effective_profile_dir is not None:
+                for subid in cmod.deploy_meta.get("official_subdirs", []):
+                    sub_src = cmod.root_dir / "official" / str(subid)
+                    if sub_src.is_dir() and not sub_src.is_symlink() and SAFE_DIRNAME_RE.fullmatch(str(subid)):
+                        hybrid_official_syncs.append((str(subid), sub_src))
+                        synced_official = True
+            if not effective_chainloads and not synced_official:
+                warnings.append(
+                    f"Community mod '{cmod.id}' was deployed to mods/{cmod.id}/; "
+                    "import or chainload a compatible community version.dll runtime if required."
+                )
+
+        # 8. Deploy official 0.2.0+ mods & custom site maps into <profile_dir>/{mods,sites}/.
+        new_official_ids: set[str] = set()
+        new_map_names: set[str] = set()
+        cleanup_profile = effective_profile_dir or prev_profile_dir
+
+        if effective_profile_dir is not None:
+            prof_mods_root = effective_profile_dir / "mods"
+            for omod in official_mods:
+                off_id = str(omod.deploy_meta.get("official_id", omod.id))
+                if not SAFE_DIRNAME_RE.fullmatch(off_id) or ".." in off_id:
+                    raise ValueError(f"Invalid official mod directory name: {off_id!r}")
+                src_sub = str(omod.deploy_meta.get("official_source_subdir", "") or "")
+                src_dir = (omod.root_dir / PurePosixPath(src_sub)) if src_sub else omod.root_dir
+                _sync_directory_atomic(src_dir, prof_mods_root / off_id, exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}))
+                new_official_ids.add(off_id)
+            for subid, sub_src in hybrid_official_syncs:
+                _sync_directory_atomic(sub_src, prof_mods_root / subid, exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}))
+                new_official_ids.add(subid)
+
+            prof_sites_root = effective_profile_dir / "sites"
+            for mmod in map_mods:
+                layout = str(mmod.deploy_meta.get("layout", "sites_dir"))
+                for sname in mmod.deploy_meta.get("site_names", []):
+                    sname = str(sname)
+                    if not SAFE_DIRNAME_RE.fullmatch(sname) or ".." in sname:
+                        raise ValueError(f"Invalid site map directory name: {sname!r}")
+                    if layout == "sites_dir" and (mmod.root_dir / "sites" / sname).is_dir():
+                        site_src = mmod.root_dir / "sites" / sname
+                    else:
+                        site_src = mmod.root_dir
+                    _sync_directory_atomic(
+                        site_src,
+                        prof_sites_root / sname,
+                        exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
+                    )
+                    new_map_names.add(sname)
+
+        if cleanup_profile is not None:
+            old_prof_mods = cleanup_profile / "mods"
+            for stale_off in prev_official_mods - new_official_ids:
+                if SAFE_DIRNAME_RE.fullmatch(stale_off) and ".." not in stale_off:
+                    sdir = old_prof_mods / stale_off
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        shutil.rmtree(sdir)
+            if old_prof_mods.is_dir() and not old_prof_mods.is_symlink():
+                try:
+                    old_prof_mods.rmdir()
+                except OSError:
+                    pass
+
+            old_prof_sites = cleanup_profile / "sites"
+            for stale_map in prev_maps - new_map_names:
+                if SAFE_DIRNAME_RE.fullmatch(stale_map) and ".." not in stale_map:
+                    sdir = old_prof_sites / stale_map
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        shutil.rmtree(sdir)
+            if old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
+                try:
+                    old_prof_sites.rmdir()
+                except OSError:
+                    pass
+
+        # 9. Write dt_mods.toml (native plugins + [chainload]), dt_materials.toml, and state receipt.
+        ordered_native = sorted(installed_native, key=lambda m: (-priorities.get(m.id, m.default_priority), m.id))
+        native_plugins = [m for m in ordered_native if m.is_plugin]
+        standalone_packs = [m for m in ordered_native if m.is_shader_pack and not m.is_plugin]
+        has_hybrid_materials = any(m.is_plugin and m.is_shader_pack for m in ordered_native)
+
+        cfg_path = game_dir / CONFIG_FILENAME
+        if need_host:
+            atomic_write(
+                cfg_path,
+                _format_dt_mods_toml(native_plugins, enabled_native_ids, priorities, effective_chainloads).encode("utf-8"),
+            )
+        elif cfg_path.is_file() and not cfg_path.is_symlink():
+            cfg_path.unlink()
+
         mat_cfg = game_dir / MATERIALS_CONFIG_FILENAME
         if standalone_packs:
-            atomic_write(mat_cfg, _format_dt_materials_toml(standalone_packs, enabled_ids, priorities).encode("utf-8"))
+            atomic_write(mat_cfg, _format_dt_materials_toml(standalone_packs, enabled_native_ids, priorities).encode("utf-8"))
         elif mat_cfg.is_file() and not mat_cfg.is_symlink():
             keep_toggles = has_hybrid_materials and "[toggles]" in mat_cfg.read_text(encoding="utf-8", errors="replace")
             if not keep_toggles:
                 mat_cfg.unlink()
 
-        state = {
-            "schema": 2,
+        enabled_non_native_ids = [
+            m.id for m in (proxy_version_mods + proxy_winmm_mods + overlay_mods + community_mods + official_mods + map_mods)
+        ]
+        all_enabled_ordered = [m.id for m in ordered_native if m.id in enabled_native_ids] + enabled_non_native_ids
+
+        state: dict[str, Any] = {
+            "schema": 3,
             "installer": "dirt-town-native-mod-loader",
-            "host_dll": HOST_DLL_NAME,
+            "host_dll": HOST_DLL_NAME if need_host else None,
             "host_sha256": host_sha,
             "build_id": active_build,
-            "enabled_mods": [m.id for m in ordered if m.id in enabled_ids],
-            "managed_mods": sorted(installed_ids),
+            "survival_mode": survival_mode,
+            "native_mods_dir": native_dir_name,
+            "enabled_mods": all_enabled_ordered,
+            "enabled_non_native": enabled_non_native_ids,
+            "skipped_mods": skipped_mods,
+            "managed_mods": sorted(installed_native_ids),
+            "managed_native_mods": sorted(installed_native_ids),
             "managed_providers": sorted(providers),
+            "managed_proxy_version_dlls": sorted(new_proxy_version_dlls),
+            "managed_winmm_files": sorted(new_winmm_files),
+            "managed_overlays": [m.id for m in overlay_mods],
+            "overlay_order": [m.id for m in overlay_mods],
+            "managed_community_mods": sorted(new_community_ids),
+            "managed_official_mods": sorted(new_official_ids),
+            "managed_maps": sorted(new_map_names),
             "chainload_dlls": effective_chainloads,
             "data_pack_modified": data_pack_modified,
             "warnings": warnings,
         }
+        if effective_profile_dir is not None and (new_official_ids or new_map_names):
+            state["profile_dir"] = str(effective_profile_dir)
         if preserved_foreign_host is not None:
             state["preserved_foreign_host"] = preserved_foreign_host
             if preserved_foreign_sha is not None:
                 state["preserved_foreign_host_sha256"] = preserved_foreign_sha
+        if preserved_foreign_winmm is not None:
+            state["preserved_foreign_winmm"] = preserved_foreign_winmm
         atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
 
-        # 5. On Linux/Proton, configure Dirt Town's prefix DllOverrides so Steam loads local version.dll automatically.
+        # 10. On Linux/Proton, configure Dirt Town's prefix DllOverrides so Steam loads local version.dll automatically.
         proton_reg: Path | None = None
-        if sys.platform.startswith("linux"):
+        if need_host and sys.platform.startswith("linux"):
             try:
                 proton_reg = ensure_proton_dll_override(game_dir)
             except (OSError, ValueError):
@@ -1515,33 +3257,86 @@ def deploy_to_steam(
         return state
 
 
-def uninstall_from_steam(game_dir: Path, data_dir: Path) -> dict:
-    """Remove version.dll runtime host, dt_mods.toml, and loader-managed mod/provider files."""
+def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | None = None) -> dict:
+    """Remove runtime host and ALL loader-managed files across game_dir and profile_dir cleanly."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     restored_foreign_host = False
+    restored_foreign_winmm = False
     with operation_lock(data_dir):
         state_path = game_dir / STATE_FILENAME
         managed_mods: list[str] = []
+        managed_native_mods: list[str] = []
         managed_providers: list[str] = []
+        managed_proxy_version_dlls: list[str] = []
+        managed_winmm_files: list[str] = []
+        managed_overlays: list[str] = []
+        managed_community_mods: list[str] = []
+        managed_official_mods: list[str] = []
+        managed_maps: list[str] = []
+        saved_profile_dir: Path | None = None
         preserved_foreign_host: str | None = None
+        preserved_foreign_winmm: str | None = None
         if state_path.is_file() and not state_path.is_symlink():
             try:
                 meta = json.loads(state_path.read_text(encoding="utf-8"))
-                managed_mods = list(meta.get("managed_mods", []))
-                managed_providers = list(meta.get("managed_providers", []))
+                managed_mods = [m for m in meta.get("managed_mods", []) if isinstance(m, str)]
+                managed_native_mods = [m for m in meta.get("managed_native_mods", managed_mods) if isinstance(m, str)]
+                managed_providers = [p for p in meta.get("managed_providers", []) if isinstance(p, str)]
+                managed_proxy_version_dlls = [d for d in meta.get("managed_proxy_version_dlls", []) if isinstance(d, str)]
+                managed_winmm_files = [f for f in meta.get("managed_winmm_files", []) if isinstance(f, str)]
+                managed_overlays = [o for o in meta.get("managed_overlays", []) if isinstance(o, str)]
+                managed_community_mods = [c for c in meta.get("managed_community_mods", []) if isinstance(c, str)]
+                managed_official_mods = [o for o in meta.get("managed_official_mods", []) if isinstance(o, str)]
+                managed_maps = [m for m in meta.get("managed_maps", []) if isinstance(m, str)]
+                if isinstance(meta.get("profile_dir"), str):
+                    p_cand = Path(meta["profile_dir"])
+                    if p_cand.is_dir() and not p_cand.is_symlink():
+                        saved_profile_dir = p_cand.resolve()
                 pf = meta.get("preserved_foreign_host")
                 if isinstance(pf, str):
                     preserved_foreign_host = pf
+                pw = meta.get("preserved_foreign_winmm")
+                if isinstance(pw, str):
+                    preserved_foreign_winmm = pw
             except (OSError, json.JSONDecodeError):
                 pass
 
-        for fname in (HOST_DLL_NAME, CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
-                      MATERIALS_CONFIG_FILENAME + ".tmp", INGAME_CONFIG_FILENAME,
-                      INGAME_CONFIG_FILENAME + ".tmp", LOG_FILENAME, STATE_FILENAME, *managed_providers):
-            target = game_dir / fname
+        for fname in (
+            HOST_DLL_NAME,
+            CONFIG_FILENAME,
+            MATERIALS_CONFIG_FILENAME,
+            MATERIALS_CONFIG_FILENAME + ".tmp",
+            INGAME_CONFIG_FILENAME,
+            INGAME_CONFIG_FILENAME + ".tmp",
+            LOG_FILENAME,
+            STATE_FILENAME,
+            *managed_providers,
+            *managed_proxy_version_dlls,
+        ):
+            try:
+                rel = _safe_relpath(fname)
+            except ValueError:
+                continue
+            target = game_dir / rel
             if target.is_file() and not target.is_symlink():
                 target.unlink()
+
+        # Remove managed winmm.dll + companion files and restore preserved foreign winmm.dll if any.
+        for rel_str in managed_winmm_files:
+            try:
+                rel = _safe_relpath(rel_str)
+            except ValueError:
+                continue
+            target = game_dir / rel
+            if target.is_file() and not target.is_symlink():
+                target.unlink()
+                _remove_empty_parents(target.parent, game_dir)
+        if preserved_foreign_winmm is not None:
+            backup_w = game_dir / preserved_foreign_winmm
+            if backup_w.is_file() and not backup_w.is_symlink():
+                os.replace(backup_w, game_dir / WINMM_DLL_NAME)
+                restored_foreign_winmm = True
 
         # If we preserved a previous third-party version.dll, restore it cleanly on uninstall.
         if preserved_foreign_host is not None:
@@ -1550,20 +3345,436 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path) -> dict:
                 os.replace(backup, game_dir / HOST_DLL_NAME)
                 restored_foreign_host = True
 
-        mods_dir = game_dir / "mods"
-        for mod_id in managed_mods:
-            if ID_PATTERN.fullmatch(mod_id):
-                mdir = mods_dir / mod_id
-                if mdir.is_dir() and not mdir.is_symlink():
-                    shutil.rmtree(mdir)
-        if mods_dir.is_dir() and not mods_dir.is_symlink():
+        # Clean managed native & community mod folders across both dt_mods/ and mods/.
+        all_native_ids = set(managed_mods) | set(managed_native_mods)
+        for root_name, id_set in (
+            (NATIVE_ISOLATED_MODS_DIR, all_native_ids),
+            ("mods", all_native_ids | set(managed_community_mods)),
+        ):
+            mdir_root = game_dir / root_name
+            for mod_id in id_set:
+                if ID_PATTERN.fullmatch(mod_id):
+                    mdir = mdir_root / mod_id
+                    if mdir.is_dir() and not mdir.is_symlink():
+                        shutil.rmtree(mdir)
+            if mdir_root.is_dir() and not mdir_root.is_symlink():
+                try:
+                    mdir_root.rmdir()  # Only removes if empty (preserves unmanaged third-party mods).
+                except OSError:
+                    pass
+
+        # Clean managed dt_overlays/ folders and generated order/site_edits configs.
+        overlays_root = game_dir / OVERLAYS_DIR_NAME
+        if overlays_root.is_dir() and not overlays_root.is_symlink():
+            for ov_id in managed_overlays:
+                if ID_PATTERN.fullmatch(ov_id):
+                    odir = overlays_root / ov_id
+                    if odir.is_dir() and not odir.is_symlink():
+                        shutil.rmtree(odir)
+            for meta_f in ("order.toml", "site_edits.toml"):
+                mf = overlays_root / meta_f
+                if mf.is_file() and not mf.is_symlink():
+                    mf.unlink()
             try:
-                mods_dir.rmdir()  # Only removes if empty (preserves any third-party mods).
+                overlays_root.rmdir()
             except OSError:
                 pass
+
+        # Clean managed official 0.2.0 mods & custom maps in user profile dir.
+        target_profile = saved_profile_dir
+        if target_profile is None and profile_dir is not None:
+            cand = profile_dir.expanduser().resolve()
+            if cand.is_dir() and not cand.is_symlink():
+                target_profile = cand
+        if target_profile is not None:
+            prof_mods = target_profile / "mods"
+            for off_id in managed_official_mods:
+                if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
+                    odir = prof_mods / off_id
+                    if odir.is_dir() and not odir.is_symlink():
+                        shutil.rmtree(odir)
+            if prof_mods.is_dir() and not prof_mods.is_symlink():
+                try:
+                    prof_mods.rmdir()
+                except OSError:
+                    pass
+
+            prof_sites = target_profile / "sites"
+            for sname in managed_maps:
+                if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
+                    sdir = prof_sites / sname
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        shutil.rmtree(sdir)
+            if prof_sites.is_dir() and not prof_sites.is_symlink():
+                try:
+                    prof_sites.rmdir()
+                except OSError:
+                    pass
+
         if sys.platform.startswith("linux") and not restored_foreign_host:
             try:
                 remove_proton_dll_override(game_dir)
             except (OSError, ValueError):
                 pass
-    return {"restored_foreign_host": restored_foreign_host}
+    return {
+        "restored_foreign_host": restored_foreign_host,
+        "restored_foreign_winmm": restored_foreign_winmm,
+    }
+
+
+def detect_overlay_conflicts(
+    mods: list[ModPackage],
+    enabled_ids: set[str] | list[str] | tuple[str, ...],
+    overlay_order: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect overlapping relative paths and TOML [section].key collisions across enabled overlay mods."""
+    enabled_set = set(enabled_ids)
+    active_overlays = _order_overlay_mods(
+        [m for m in mods if m.kind == "overlay" and m.id in enabled_set],
+        overlay_order,
+    )
+    if len(active_overlays) < 2:
+        return []
+
+    by_path: dict[str, list[ModPackage]] = {}
+    for mod in active_overlays:
+        for rel_str in mod.deploy_meta.get("overlay_files", []):
+            norm = PurePosixPath(str(rel_str)).as_posix()
+            by_path.setdefault(norm, []).append(mod)
+
+    conflicts: list[dict[str, Any]] = []
+    for rel_path, touching in sorted(by_path.items()):
+        if len(touching) < 2:
+            continue
+        mod_ids = [m.id for m in touching]
+        winner = touching[-1].id
+        if rel_path.lower().endswith(".toml"):
+            key_owners: dict[tuple[str, str], list[str]] = {}
+            for mod in touching:
+                try:
+                    src = _overlay_source_path(mod, rel_path)
+                    text = src.read_text(encoding="utf-8", errors="replace")
+                    for skey in _extract_toml_keys(text):
+                        key_owners.setdefault(skey, []).append(mod.id)
+                except (OSError, ValueError):
+                    continue
+            colliding_keys = sorted(
+                f"[{sec}].{k}" if sec else k
+                for (sec, k), owners in key_owners.items()
+                if len(owners) >= 2
+            )
+            if colliding_keys:
+                conflicts.append({
+                    "path": rel_path,
+                    "mods": mod_ids,
+                    "winner": winner,
+                    "resolution": "same-key override",
+                    "severity": "warn",
+                    "colliding_keys": colliding_keys,
+                    "summary": (
+                        f"{rel_path}: same-key override ({', '.join(colliding_keys[:4])}"
+                        + (f" +{len(colliding_keys) - 4}" if len(colliding_keys) > 4 else "")
+                        + f") — {winner} wins"
+                    ),
+                })
+            else:
+                conflicts.append({
+                    "path": rel_path,
+                    "mods": mod_ids,
+                    "winner": winner,
+                    "resolution": "key-merged",
+                    "severity": "info",
+                    "colliding_keys": [],
+                    "summary": f"{rel_path}: key-merged cleanly across {', '.join(mod_ids)}",
+                })
+        else:
+            conflicts.append({
+                "path": rel_path,
+                "mods": mod_ids,
+                "winner": winner,
+                "resolution": "file-override",
+                "severity": "warn",
+                "colliding_keys": [],
+                "summary": f"{rel_path}: full file override — {winner} wins over {', '.join(mod_ids[:-1])}",
+            })
+
+    # Also detect [[site_edit]] overlaps targeting the same file across 2+ overlays.
+    edits_by_file: dict[str, list[tuple[str, dict[str, str]]]] = {}
+    for mod in active_overlays:
+        for edit in mod.deploy_meta.get("site_edits", []):
+            if isinstance(edit, dict) and edit.get("file"):
+                edits_by_file.setdefault(PurePosixPath(str(edit["file"])).as_posix(), []).append((mod.id, edit))
+    for target_file, items in sorted(edits_by_file.items()):
+        unique_mods = list(dict.fromkeys(mid for mid, _ in items))
+        if len(unique_mods) < 2:
+            continue
+        finds = [str(e.get("find", "")) for _, e in items if e.get("find")]
+        has_dup_find = len(finds) != len(set(finds))
+        conflicts.append({
+            "path": target_file,
+            "mods": unique_mods,
+            "winner": unique_mods[-1],
+            "resolution": "same-key override" if has_dup_find else "key-merged",
+            "severity": "warn" if has_dup_find else "info",
+            "colliding_keys": [],
+            "summary": (
+                f"{target_file}: site_edit overlap ({'colliding find text' if has_dup_find else 'chained edits'}) "
+                f"across {', '.join(unique_mods)}"
+            ),
+        })
+
+    return conflicts
+
+
+def discover_mod_config_files(
+    mod: ModPackage,
+    game_dir: Path | None,
+    profile_dir: Path | None = None,
+) -> list[Path]:
+    """Discover existing regular, editable text config files belonging to a mod."""
+    candidates: list[Path] = []
+
+    def add_if_valid(p: Path) -> None:
+        try:
+            if p.is_file() and not p.is_symlink() and p.suffix.lower() in ALLOWED_CONFIG_EXTENSIONS:
+                if p.name == PKG_META_FILENAME:
+                    return
+                candidates.append(p.resolve())
+        except OSError:
+            return
+
+    slug_dash = mod.id
+    slug_under = mod.id.replace("-", "_")
+    alias_names = {
+        f"dt_{slug_dash}.toml",
+        f"dt_{slug_under}.toml",
+        f"settings.{slug_dash}.toml",
+        f"settings.{slug_under}.toml",
+    }
+    if mod.id == "vehicle-optimization":
+        alias_names.add("dt_vehicle_opt.toml")
+    elif mod.id in ("materials", "textures"):
+        alias_names.update({"dt_materials.toml", "settings.textures.toml"})
+
+    if game_dir is not None:
+        gdir = game_dir.expanduser().resolve()
+        if gdir.is_dir():
+            for fname in sorted(alias_names):
+                add_if_valid(gdir / fname)
+            for mc_name in (f"{slug_dash}.ini", f"{slug_under}.ini", f"{slug_dash}.toml", f"{slug_under}.toml"):
+                add_if_valid(gdir / "mod_configs" / mc_name)
+            for root_name in (NATIVE_ISOLATED_MODS_DIR, "mods"):
+                mdir = gdir / root_name / mod.id
+                if mdir.is_dir() and not mdir.is_symlink():
+                    for p in sorted(mdir.glob("*.toml")) + sorted(mdir.glob("*.ini")) + sorted(mdir.glob("*.cfg")):
+                        add_if_valid(p)
+            if mod.kind == "proxy_winmm":
+                for sub_name in ("mod_tools", "data"):
+                    sdir = gdir / sub_name
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        for p in sorted(sdir.rglob("*")):
+                            if p.suffix.lower() in (".toml", ".ini", ".cfg"):
+                                add_if_valid(p)
+
+    if mod.kind == "overlay":
+        for rel_str in mod.deploy_meta.get("overlay_files", []):
+            try:
+                src = _overlay_source_path(mod, str(rel_str))
+            except ValueError:
+                continue
+            if src.suffix.lower() in (".toml", ".ini", ".cfg"):
+                add_if_valid(src)
+        add_if_valid(mod.root_dir / "mod.toml")
+    elif mod.kind == "official":
+        off_id = str(mod.deploy_meta.get("official_id", mod.id))
+        if profile_dir is not None and (profile_dir / "mods" / off_id).is_dir():
+            for p in sorted((profile_dir / "mods" / off_id).glob("*.toml")):
+                add_if_valid(p)
+        else:
+            src_sub = str(mod.deploy_meta.get("official_source_subdir", "") or "")
+            base = (mod.root_dir / PurePosixPath(src_sub)) if src_sub else mod.root_dir
+            for p in sorted(base.glob("*.toml")):
+                add_if_valid(p)
+    elif mod.kind == "map":
+        for sname in mod.deploy_meta.get("site_names", []):
+            if profile_dir is not None and (profile_dir / "sites" / str(sname)).is_dir():
+                for p in sorted((profile_dir / "sites" / str(sname)).glob("*.toml")):
+                    add_if_valid(p)
+            elif (mod.root_dir / "sites" / str(sname)).is_dir():
+                for p in sorted((mod.root_dir / "sites" / str(sname)).glob("*.toml")):
+                    add_if_valid(p)
+        for p in sorted(mod.root_dir.glob("*.toml")):
+            add_if_valid(p)
+    elif mod.kind == "community":
+        add_if_valid(mod.root_dir / "mod.toml")
+    elif mod.kind == "proxy_winmm":
+        for comp_str in mod.deploy_meta.get("companion_files", []):
+            try:
+                p = mod.root_dir / _safe_relpath(str(comp_str))
+                if p.suffix.lower() in (".toml", ".ini", ".cfg"):
+                    add_if_valid(p)
+            except ValueError:
+                continue
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for p in sorted(candidates, key=lambda item: str(item).lower()):
+        if p not in seen:
+            seen.add(p)
+            unique.append(p)
+    return unique
+
+
+def _validate_config_path(path: Path) -> Path:
+    if ".." in path.parts:
+        raise ValueError(f"Path traversal rejected in config path: {path}")
+    if path.is_symlink():
+        raise ValueError(f"Refusing to access symlinked config file: {path}")
+    if path.suffix.lower() not in ALLOWED_CONFIG_EXTENSIONS:
+        raise ValueError(f"Unsupported config file extension {path.suffix!r}: {path.name}")
+    return path.expanduser().resolve()
+
+
+def read_config_text(path: Path) -> str:
+    """Safely read a bounded UTF-8 text config file, rejecting symlinks, traversal, and binaries."""
+    resolved = _validate_config_path(path)
+    if not resolved.is_file() or resolved.is_symlink():
+        raise ValueError(f"Config file not found: {resolved}")
+    size = resolved.stat().st_size
+    if size > MAX_CONFIG_BYTES:
+        raise ValueError(f"Config file exceeds {MAX_CONFIG_BYTES} byte safety limit: {resolved.name}")
+    raw = resolved.read_bytes()
+    if b"\x00" in raw:
+        raise ValueError(f"Refusing to read binary file as config text: {resolved.name}")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Config file is not valid UTF-8 text: {resolved.name}") from exc
+
+
+def write_config_text(path: Path, text: str) -> None:
+    """Atomically write a bounded UTF-8 text config file, rejecting symlinks, traversal, and binaries."""
+    resolved = _validate_config_path(path)
+    if not isinstance(text, str) or "\x00" in text:
+        raise ValueError("Config text must be valid non-binary text")
+    encoded = text.encode("utf-8")
+    if len(encoded) > MAX_CONFIG_BYTES:
+        raise ValueError(f"Config text exceeds {MAX_CONFIG_BYTES} byte safety limit")
+    atomic_write(resolved, encoded)
+
+
+def load_overlay_order(data_dir: Path) -> list[str]:
+    """Read saved default overlay priority order from `<data_dir>/overlay-order.json`."""
+    path = data_dir.expanduser().resolve() / OVERLAY_ORDER_FILENAME
+    if not path.is_file() or path.is_symlink():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        items = raw.get("overlay_order", []) if isinstance(raw, dict) else []
+        return [x for x in items if isinstance(x, str) and ID_PATTERN.fullmatch(x)]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_overlay_order(data_dir: Path, overlay_order: list[str] | tuple[str, ...]) -> list[str]:
+    """Persist default overlay priority order atomically in `<data_dir>/overlay-order.json`."""
+    data_dir = data_dir.expanduser().resolve()
+    cleaned: list[str] = []
+    for mid in overlay_order:
+        if not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid):
+            raise ValueError(f"Invalid overlay mod id: {mid!r}")
+        if mid not in cleaned:
+            cleaned.append(mid)
+    with operation_lock(data_dir):
+        atomic_write(
+            data_dir / OVERLAY_ORDER_FILENAME,
+            (json.dumps({"schema": 1, "overlay_order": cleaned}, indent=2) + "\n").encode("utf-8"),
+        )
+    return cleaned
+
+
+def load_profiles(data_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load named mod profiles from `<data_dir>/profiles.json`."""
+    path = data_dir.expanduser().resolve() / PROFILES_FILENAME
+    if path.is_symlink():
+        raise ValueError(f"Profiles file must not be a symlink: {path}")
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    profiles_raw = raw.get("profiles", {}) if isinstance(raw, dict) else {}
+    if not isinstance(profiles_raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for name in sorted(profiles_raw):
+        entry = profiles_raw[name]
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
+        out[name] = {
+            "enabled_ids": [x for x in entry.get("enabled_ids", []) if isinstance(x, str)],
+            "overlay_order": [x for x in entry.get("overlay_order", []) if isinstance(x, str)],
+            "chainload_dlls": [x for x in entry.get("chainload_dlls", []) if isinstance(x, str)],
+        }
+    return out
+
+
+def save_profile(
+    data_dir: Path,
+    name: str,
+    enabled_ids: list[str] | set[str] | tuple[str, ...],
+    overlay_order: list[str] | tuple[str, ...] | None = None,
+    chainload_dlls: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Save or update a named mod profile atomically in `<data_dir>/profiles.json`."""
+    clean_name = (name or "").strip()
+    if not PROFILE_NAME_RE.fullmatch(clean_name):
+        raise ValueError(f"Invalid profile name {name!r} (use letters, digits, spaces, ., _, -)")
+    data_dir = data_dir.expanduser().resolve()
+
+    clean_enabled: list[str] = []
+    for mid in enabled_ids:
+        if not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid):
+            raise ValueError(f"Invalid mod id in profile: {mid!r}")
+        if mid not in clean_enabled:
+            clean_enabled.append(mid)
+
+    clean_order: list[str] = []
+    for mid in overlay_order or ():
+        if not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid):
+            raise ValueError(f"Invalid overlay id in profile: {mid!r}")
+        if mid not in clean_order:
+            clean_order.append(mid)
+
+    clean_chain: list[str] = []
+    for dll in chainload_dlls or ():
+        norm = normalize_chainload_name(str(dll))
+        if not any(x.lower() == norm.lower() for x in clean_chain):
+            clean_chain.append(norm)
+
+    record = {
+        "enabled_ids": clean_enabled,
+        "overlay_order": clean_order,
+        "chainload_dlls": clean_chain,
+    }
+    with operation_lock(data_dir):
+        profiles = load_profiles(data_dir)
+        profiles[clean_name] = record
+        payload = {"schema": 1, "profiles": {k: profiles[k] for k in sorted(profiles)}}
+        atomic_write(data_dir / PROFILES_FILENAME, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+    return record
+
+
+def delete_profile(data_dir: Path, name: str) -> bool:
+    """Delete a named mod profile from `<data_dir>/profiles.json`, returning True if it existed."""
+    clean_name = (name or "").strip()
+    data_dir = data_dir.expanduser().resolve()
+    with operation_lock(data_dir):
+        profiles = load_profiles(data_dir)
+        if clean_name not in profiles:
+            return False
+        del profiles[clean_name]
+        payload = {"schema": 1, "profiles": {k: profiles[k] for k in sorted(profiles)}}
+        atomic_write(data_dir / PROFILES_FILENAME, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+        return True
