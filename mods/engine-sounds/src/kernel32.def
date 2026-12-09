@@ -1,9 +1,13 @@
 LIBRARY kernel32.dll
 EXPORTS
     CloseHandle
+    CreateEventW
     CreateFileW
+    CreateThread
     DisableThreadLibraryCalls
     GetFileSize
     ReadFile
+    SetEvent
     VirtualAlloc
     VirtualFree
+    WaitForSingleObject

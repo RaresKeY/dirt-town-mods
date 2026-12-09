@@ -7,16 +7,19 @@
 //      exact 0.0, zero NaN/Inf across 4K motion range).
 //   4. camera_cut() pure roll, pitch, yaw, translation, FOV zoom, and NaN detection.
 
+#include "dlss-async-init.h"
 #include "dlss-fxaa-skip.h"
 #include "dlss-mip-bias.h"
 #include "temporal-mv-queue.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -1262,6 +1265,175 @@ void test_mip_bias_env_parsing_and_custom_mv_queue() {
     std::printf("DLSS mip-bias env lock and custom temporal MV queue tests passed.\n");
 }
 
+void test_dlss_async_init_state_machine() {
+    // 1. DT_DLSS_SYNC_INIT env token parsing
+    expect(dt_dlss::env_token_is_truthy("1", 1), "sync env '1' truthy");
+    expect(dt_dlss::env_token_is_truthy("TRUE", 4), "sync env 'TRUE' truthy");
+    expect(dt_dlss::env_token_is_truthy("On", 2), "sync env 'On' truthy");
+    expect(dt_dlss::env_token_is_truthy("yes", 3), "sync env 'yes' truthy");
+    expect(!dt_dlss::env_token_is_truthy("0", 1), "sync env '0' falsy");
+    expect(!dt_dlss::env_token_is_truthy("false", 5), "sync env 'false' falsy");
+    expect(!dt_dlss::env_token_is_truthy("", 0), "sync env empty falsy");
+
+    // 2. settings.machine.toml quick-peek parser
+    const char* toml_off = "render_scale = 100\ndt_upscaler_enabled = false # user off\n[graphics]\n";
+    const char* toml_on = "dt_upscaler_enabled = true\n";
+    const char* toml_comment = "# dt_upscaler_enabled = false\nrender_scale = 67\n";
+    const char* toml_section = "[other]\ndt_upscaler_enabled = false\n";
+    const char* toml_zero = "  dt_upscaler_enabled=0  \r\n";
+    expect(dt_dlss::toml_disables_upscaler(toml_off, std::strlen(toml_off)), "root false disables preload");
+    expect(!dt_dlss::toml_disables_upscaler(toml_on, std::strlen(toml_on)), "root true enables preload");
+    expect(!dt_dlss::toml_disables_upscaler(toml_comment, std::strlen(toml_comment)), "commented false ignored");
+    expect(!dt_dlss::toml_disables_upscaler(toml_section, std::strlen(toml_section)), "section key ignored");
+    expect(dt_dlss::toml_disables_upscaler(toml_zero, std::strlen(toml_zero)), "root 0 disables preload");
+    expect(!dt_dlss::toml_disables_upscaler("", 0), "empty toml defaults enabled");
+
+    // 3. Single-threaded deterministic lifecycle: Idle -> Preloading -> PreloadReady -> Initing -> Ready -> Adopt -> Reset
+    dt_dlss::NgxAsyncInitMachine m{};
+    m.reset();
+    void* sdl_a = reinterpret_cast<void*>(0xA001u);
+    void* d3d_a = reinterpret_cast<void*>(0xD001u);
+    expect(m.current_phase() == dt_dlss::kNgxPhaseIdle, "starts Idle");
+    expect(m.poll_open_status() == dt_dlss::kNgxOpenPending, "Idle polls Pending");
+    expect(!m.try_submit_device(sdl_a, d3d_a), "cannot submit device while Idle");
+
+    expect(m.try_begin_preload(), "Idle -> Preloading succeeds once");
+    expect(!m.try_begin_preload(), "duplicate begin_preload rejected");
+    expect(m.current_phase() == dt_dlss::kNgxPhasePreloading, "phase is Preloading");
+    expect(m.poll_open_status() == dt_dlss::kNgxOpenPending, "Preloading polls Pending");
+
+    // Thread spawn failure rollback -> Idle
+    m.abort_begin_preload();
+    expect(m.current_phase() == dt_dlss::kNgxPhaseIdle, "abort rolls back to Idle");
+    expect(m.try_begin_preload(), "retry begin_preload succeeds after abort");
+
+    // Worker finishes Phase 1 -> PreloadReady
+    m.worker_mark_preload_ready();
+    expect(m.current_phase() == dt_dlss::kNgxPhasePreloadReady, "Preloading -> PreloadReady");
+    expect(m.poll_open_status() == dt_dlss::kNgxOpenPending, "PreloadReady polls Pending");
+
+    // Main thread submits ID3D12Device* once (second submit rejected)
+    expect(m.try_submit_device(sdl_a, d3d_a), "submit device succeeds once");
+    expect(!m.try_submit_device(sdl_a, d3d_a), "duplicate submit rejected");
+    void* got_sdl = nullptr;
+    void* got_d3d = nullptr;
+    expect(m.claim_submitted_device(got_sdl, got_d3d), "worker claims submitted device");
+    expect(got_sdl == sdl_a && got_d3d == d3d_a, "claimed device pointers match");
+    expect(!m.claim_submitted_device(got_sdl, got_d3d), "device cannot be double-claimed");
+
+    expect(m.worker_begin_init(), "worker enters Initing");
+    expect(m.current_phase() == dt_dlss::kNgxPhaseIniting, "phase is Initing");
+    expect(m.poll_open_status() == dt_dlss::kNgxOpenPending, "Initing polls Pending (non-blocking passthrough)");
+
+    m.worker_publish_ready();
+    expect(m.current_phase() == dt_dlss::kNgxPhaseReady, "phase is Ready");
+    expect(m.poll_open_status() == dt_dlss::kNgxOpenReady, "Ready polls Ready");
+    expect(m.try_adopt_ready_session(), "main thread adopts session once");
+    expect(m.is_session_adopted(), "session_adopted flag set");
+    expect(!m.try_adopt_ready_session(), "cannot double-adopt session");
+
+    // Reset after DestroyGPUDevice allows clean second lifecycle
+    m.reset();
+    expect(m.current_phase() == dt_dlss::kNgxPhaseIdle && !m.is_session_adopted(), "reset returns to Idle");
+
+    // 4. Phase 1 early submit + Phase 1 failure -> 1:1 COM release (no leak)
+    expect(m.try_begin_preload(), "second lifecycle Preloading");
+    expect(m.try_submit_device(sdl_a, d3d_a), "submit during Preloading succeeds");
+    // Simulate Phase 1 failure before worker claims device -> shutdown claims leftover cleanly!
+    m.worker_publish_failed();
+    expect(m.poll_open_status() == dt_dlss::kNgxOpenFailed, "Failed polls Failed");
+    got_sdl = got_d3d = nullptr;
+    expect(m.claim_submitted_device(got_sdl, got_d3d) && got_d3d == d3d_a,
+           "shutdown reclaims unconsumed device on Phase 1 failure (zero COM leak)");
+
+    // 5. Multithreaded ASan+UBSan stress test: 200 concurrent preload/handoff/cancel/fail cycles
+    //    verifying exact 1:1 COM AddRef/Release balance and release/acquire publication order.
+    std::atomic<int> com_refs{0};
+    for (int iter = 0; iter < 200; ++iter) {
+        m.reset();
+        const int mode = iter % 4; // 0=ready, 1=phase1 fail, 2=cancel before submit, 3=cancel during init
+        uint64_t staged_payload = 0u;
+        expect(m.try_begin_preload(), "stress begin preload");
+
+        std::thread worker([&]() {
+            if (mode == 1) {
+                void* s = nullptr;
+                void* d = nullptr;
+                if (m.claim_submitted_device(s, d) && d)
+                    com_refs.fetch_sub(1, std::memory_order_acq_rel);
+                m.worker_publish_failed();
+                return;
+            }
+            m.worker_mark_preload_ready();
+            void* s = nullptr;
+            void* d = nullptr;
+            while (!m.is_cancelled() && !m.claim_submitted_device(s, d)) {
+                std::this_thread::yield();
+            }
+            if (m.is_cancelled()) {
+                if (d)
+                    com_refs.fetch_sub(1, std::memory_order_acq_rel);
+                void* s2 = nullptr;
+                void* d2 = nullptr;
+                if (m.claim_submitted_device(s2, d2) && d2)
+                    com_refs.fetch_sub(1, std::memory_order_acq_rel);
+                m.worker_publish_cancelled();
+                return;
+            }
+            if (!m.worker_begin_init()) {
+                com_refs.fetch_sub(1, std::memory_order_acq_rel);
+                m.worker_publish_cancelled();
+                return;
+            }
+            if (mode == 3) {
+                while (!m.is_cancelled())
+                    std::this_thread::yield();
+                com_refs.fetch_sub(1, std::memory_order_acq_rel);
+                m.worker_publish_cancelled();
+                return;
+            }
+            staged_payload = 0xDEADBEEF00000000ull | static_cast<uint64_t>(iter);
+            m.worker_publish_ready();
+        });
+
+        if (mode == 2) {
+            m.request_cancel();
+        } else {
+            com_refs.fetch_add(1, std::memory_order_acq_rel);
+            if (!m.try_submit_device(sdl_a, d3d_a)) {
+                com_refs.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            if (mode == 3) {
+                while (m.current_phase() != dt_dlss::kNgxPhaseIniting && m.current_phase() != dt_dlss::kNgxPhaseIdle)
+                    std::this_thread::yield();
+                m.request_cancel();
+            }
+        }
+
+        if (mode == 0) {
+            while (m.poll_open_status() == dt_dlss::kNgxOpenPending)
+                std::this_thread::yield();
+            expect(m.poll_open_status() == dt_dlss::kNgxOpenReady, "stress normal mode reaches Ready");
+            expect(m.try_adopt_ready_session(), "stress adopt succeeds");
+            expect(staged_payload == (0xDEADBEEF00000000ull | static_cast<uint64_t>(iter)),
+                   "release/acquire publishes staged payload without torn read");
+            com_refs.fetch_sub(1, std::memory_order_acq_rel); // adopted session closed
+        }
+
+        worker.join();
+        // Shutdown reclamation matches dt_ngx_shutdown_async().
+        void* leftover_s = nullptr;
+        void* leftover_d = nullptr;
+        if (m.claim_submitted_device(leftover_s, leftover_d) && leftover_d)
+            com_refs.fetch_sub(1, std::memory_order_acq_rel);
+        if (m.current_phase() == dt_dlss::kNgxPhaseReady && !m.is_session_adopted())
+            com_refs.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    expect(com_refs.load(std::memory_order_acquire) == 0,
+           "exact 1:1 COM AddRef/Release balance across 200 concurrent async cycles");
+    std::printf("DLSS async preload/init state machine & multithreaded stress tests passed.\n");
+}
+
 } // namespace
 
 int main() {
@@ -1273,6 +1445,7 @@ int main() {
     test_dlss_mip_bias_sampler_cache_lifecycle();
     test_dlss_fxaa_skip_contract();
     test_mip_bias_env_parsing_and_custom_mv_queue();
+    test_dlss_async_init_state_machine();
     if (failures != 0) {
         std::fprintf(stderr, "TOTAL FAILURES: %d\n", failures);
         return 1;

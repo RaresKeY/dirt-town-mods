@@ -311,6 +311,10 @@ bool temporal_frame_disabled() {
 void temporal_controls_set(bool off) {
     dt_temporal_controls.off = off;
     dt_temporal_controls.frame_off = off || preferred_temporal_provider() == provider_off;
+#ifdef DT_PRESENT_NGX
+    if (!dt_temporal_controls.frame_off)
+        ngx_temporal::request_preload();
+#endif
 }
 
 uint32_t temporal_dlss_preset_choice() {
@@ -331,6 +335,15 @@ extern "C" GAME_ABI void dt_temporal_read_settings(const void* table, const Toml
         const bool enabled = true;
         dt_temporal_controls.off = dt_temporal_controls.saved_off = !dt_stock_toml_bool(value, &enabled);
     }
+#ifdef DT_PRESENT_NGX
+    if (dt_temporal_controls.off) {
+        // If Upscaler is explicitly disabled in settings.machine.toml (even on a custom settings path),
+        // cancel any unused preload so NGX stays completely idle until re-enabled.
+        ngx_temporal::shutdown_async();
+    } else if (preferred_temporal_provider() != provider_off) {
+        ngx_temporal::request_preload();
+    }
+#endif
 #ifdef DT_PRESENT_NGX
     constexpr char pkey[] = "dt_dlss_preset";
     const TomlKey preset_key{sizeof(pkey) - 1, pkey};

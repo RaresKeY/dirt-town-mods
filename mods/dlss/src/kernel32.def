@@ -2,7 +2,9 @@ LIBRARY kernel32.dll
 EXPORTS
     CloseHandle
     CreateDirectoryW
+    CreateEventW
     CreateFileW
+    CreateThread
     DisableThreadLibraryCalls
     ExpandEnvironmentStringsW
     FreeLibrary
@@ -16,3 +18,5 @@ EXPORTS
     QueryPerformanceCounter
     QueryPerformanceFrequency
     ReadFile
+    SetEvent
+    WaitForSingleObject

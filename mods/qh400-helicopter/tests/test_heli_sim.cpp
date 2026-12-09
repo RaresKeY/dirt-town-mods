@@ -3,6 +3,7 @@
 // fuel flameout & refueling, standalone persistence, temporal MV descriptors,
 // all 3 Dirt Town control layouts, TOML key-order invariance, and 48 kHz stereo spatial audio.
 #define QH400_NO_EMBEDDED_SHADERS
+#include "../src/qh400_async_assets.h"
 #include "../src/qh400_audio.h"
 #include "../src/qh400_controls_ui.h"
 #include "../src/qh400_math.h"
@@ -11,12 +12,14 @@
 #include "../src/qh400_render.h"
 #include "../src/qh400_sim.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 static void check(bool cond, const char* msg) {
@@ -575,13 +578,15 @@ int main() {
         check(rt.actions[qh::ActRefuel].kb[0] == qh::key_bind(21), "ActRefuel round-trips through TOML");
     }
 
-    // 17) Save-reload non-wipe ordering, elevated altitude & 3D attitude preservation, and no phantom VF auto-spawn
+    // 17) Save-reload non-wipe ordering, elevated altitude & 3D attitude preservation, and opt-in standalone auto-spawn
     {
         qh_pool::HeliPool pool;
         pool.reset_all(qh::ControlLayout::DualHand);
-        // With VF active: MUST NOT auto-spawn a free phantom helicopter on frame 1
+        // Default auto_spawn is OFF (both VF and standalone) for 0ms world-load overhead!
         check(!pool.should_auto_spawn_standalone(true), "VF active suppresses frame-1 standalone auto-spawn");
-        check(pool.should_auto_spawn_standalone(false), "Standalone mode permits frame-1 auto-spawn when empty");
+        check(!pool.should_auto_spawn_standalone(true, true), "VF active suppresses auto-spawn even when opted in");
+        check(!pool.should_auto_spawn_standalone(false), "Standalone mode defaults auto_spawn=false (lazy opt-in)");
+        check(pool.should_auto_spawn_standalone(false, true), "Standalone mode permits frame-1 auto-spawn when opted in");
 
         // Simulate world reload: reset_all runs BEFORE VF sidecar reload -> on_vf_spawn -> on_vf_paint -> first on_vf_sync
         pool.reset_all(qh::ControlLayout::DualHand);
@@ -1017,6 +1022,184 @@ int main() {
               "Temporal MV part_id uniquely encodes part + chunk");
         check(std::fabs(td.mvp[0] - 1.5f) < 1e-6f && std::fabs(td.anchor[1] - 25.0) < 1e-6,
               "Temporal MV copies camera-relative MVP and double world anchor");
+    }
+
+    // 26) Opt-in auto_spawn TOML/env resolution, async asset worker staging/adoption/cancel & 16p avatar safety
+    {
+        // A) Default auto_spawn == false, TOML round-trip & DT_QH400_AUTO_SPAWN override
+        qh::HeliBindings b{};
+        b.reset_all(qh::ControlLayout::DualHand);
+        check(!b.auto_spawn, "auto_spawn defaults to false");
+        b.auto_spawn = true;
+        char tbuf[4096]{};
+        const size_t tlen = b.write_toml(tbuf, sizeof(tbuf));
+        qh::HeliBindings rt{};
+        rt.load_from_toml(tbuf, tlen);
+        check(rt.auto_spawn, "auto_spawn = true round-trips cleanly through settings.qh400.toml");
+        check(qh_assets::resolve_auto_spawn_flag(false, nullptr) == false, "env unset preserves false");
+        check(qh_assets::resolve_auto_spawn_flag(true, "") == true, "env empty preserves true");
+        check(qh_assets::resolve_auto_spawn_flag(false, "1") == true, "DT_QH400_AUTO_SPAWN=1 overrides false");
+        check(qh_assets::resolve_auto_spawn_flag(false, "true") == true, "DT_QH400_AUTO_SPAWN=true overrides false");
+        check(qh_assets::resolve_auto_spawn_flag(true, "0") == false, "DT_QH400_AUTO_SPAWN=0 overrides true");
+        check(qh_assets::resolve_auto_spawn_flag(true, "off") == false, "DT_QH400_AUTO_SPAWN=off overrides true");
+
+        // B) Multithreaded async loader staging + main-thread adoption + leak-free ownership transfer
+        struct FakeIoCtx {
+            std::atomic<int> allocs{0};
+            std::atomic<int> frees{0};
+            bool fail_all = false;
+        } io_ctx{};
+
+        auto fake_read = +[](const char* path, size_t& out_size, void* ctx_ptr) -> void* {
+            auto* ctx = static_cast<FakeIoCtx*>(ctx_ptr);
+            out_size = 0u;
+            if (ctx->fail_all || !path) return nullptr;
+            if (std::strstr(path, ".qh4m") != nullptr) {
+                const size_t total = sizeof(qh_mesh::FileHeader)
+                    + sizeof(qh_mesh::PartDesc)
+                    + sizeof(qh_mesh::ChunkDesc)
+                    + 3u * sizeof(qh_mesh::Vertex32)
+                    + 3u * sizeof(uint32_t);
+                auto* buf = static_cast<uint8_t*>(std::calloc(1u, total));
+                auto* hdr = reinterpret_cast<qh_mesh::FileHeader*>(buf);
+                hdr->magic = qh_mesh::kMagic;
+                hdr->version = qh_mesh::kVersion;
+                hdr->part_count = 1u;
+                hdr->chunk_count = 1u;
+                hdr->vertex_count = 3u;
+                hdr->index_count = 3u;
+                auto* part = reinterpret_cast<qh_mesh::PartDesc*>(buf + sizeof(qh_mesh::FileHeader));
+                part->parent_id = -1;
+                auto* ch = reinterpret_cast<qh_mesh::ChunkDesc*>(part + 1);
+                ch->part_id = 0u;
+                ch->bucket = qh_mesh::BUCKET_OPAQUE;
+                ch->first_index = 0u;
+                ch->index_count = 3u;
+                auto* idx = reinterpret_cast<uint32_t*>(
+                    buf + sizeof(qh_mesh::FileHeader) + sizeof(qh_mesh::PartDesc)
+                    + sizeof(qh_mesh::ChunkDesc) + 3u * sizeof(qh_mesh::Vertex32));
+                idx[0] = 0u; idx[1] = 1u; idx[2] = 2u;
+                out_size = total;
+                ctx->allocs.fetch_add(1, std::memory_order_acq_rel);
+                return buf;
+            }
+            if (std::strstr(path, ".wav") != nullptr) {
+                // Minimal valid 48 kHz mono PCM16 WAV (8 samples = 16 PCM bytes)
+                const uint32_t data_bytes = 16u;
+                const size_t total = 44u + data_bytes;
+                auto* buf = static_cast<uint8_t*>(std::calloc(1u, total));
+                std::memcpy(buf + 0, "RIFF", 4);
+                uint32_t riff_sz = static_cast<uint32_t>(total - 8u);
+                std::memcpy(buf + 4, &riff_sz, 4);
+                std::memcpy(buf + 8, "WAVEfmt ", 8);
+                uint32_t fmt_sz = 16u; uint16_t fmt = 1u, chs = 1u, align = 2u, bits = 16u;
+                uint32_t sr = 48000u, br = 48000u * 2u;
+                std::memcpy(buf + 16, &fmt_sz, 4);
+                std::memcpy(buf + 20, &fmt, 2);
+                std::memcpy(buf + 22, &chs, 2);
+                std::memcpy(buf + 24, &sr, 4);
+                std::memcpy(buf + 28, &br, 4);
+                std::memcpy(buf + 32, &align, 2);
+                std::memcpy(buf + 34, &bits, 2);
+                std::memcpy(buf + 36, "data", 4);
+                std::memcpy(buf + 40, &data_bytes, 4);
+                out_size = total;
+                ctx->allocs.fetch_add(1, std::memory_order_acq_rel);
+                return buf;
+            }
+            return nullptr;
+        };
+        auto fake_free = +[](void* ptr, void* ctx_ptr) {
+            if (!ptr) return;
+            std::free(ptr);
+            static_cast<FakeIoCtx*>(ctx_ptr)->frees.fetch_add(1, std::memory_order_acq_rel);
+        };
+
+        static qh_assets::AsyncAssetLoader loader{};
+        static char scratch[512]{};
+        static qh_gpu::MeshCpuData dst_mesh{};
+        static qh_audio::HeliAudioMixer dst_audio{};
+        loader = qh_assets::AsyncAssetLoader{};
+        qh_assets::clear_mesh_cpu_data(dst_mesh);
+        dst_audio = qh_audio::HeliAudioMixer{};
+
+        check(loader.load_state() == qh_assets::AssetLoadState::Unloaded, "Async loader starts Unloaded");
+        check(loader.begin_loading(), "First begin_loading transitions Unloaded -> Loading");
+        check(!loader.begin_loading(), "Duplicate begin_loading rejected");
+        check(loader.load_state() == qh_assets::AssetLoadState::Loading, "Async loader in Loading state");
+
+        std::thread worker([&]() {
+            loader.worker_run("C:\\mods\\qh400", fake_read, fake_free, &io_ctx, scratch, sizeof(scratch));
+        });
+        worker.join();
+        check(loader.load_state() == qh_assets::AssetLoadState::Staged, "Worker finishes in Staged state");
+
+        void* owned[16]{};
+        size_t owned_n = 0u;
+        bool mesh_ok = false;
+        uint32_t wav_n = 0u;
+        check(loader.adopt_on_main(dst_mesh, dst_audio, owned, owned_n, 16u, &mesh_ok, &wav_n),
+              "Main thread adopts staged QH-400 mesh + 10 WAVs cleanly");
+        check(loader.is_ready() && mesh_ok && dst_mesh.loaded && wav_n == 10u && owned_n == 11u,
+              "Adopted mesh & all 10 WAV allocations transferred to main thread");
+        check(dst_audio.thump_ext.clip.count == 8u && dst_audio.touch_shot.clip.count == 8u,
+              "Adopted mono WAV clip sample counts intact");
+        for (size_t i = 0u; i < owned_n; ++i) fake_free(owned[i], &io_ctx);
+        check(io_ctx.allocs.load() == io_ctx.frees.load(), "Zero memory leaks after async adopt & free");
+
+        // C) Cancellation path frees everything cleanly and transitions to Failed
+        loader = qh_assets::AsyncAssetLoader{};
+        check(loader.begin_loading(), "Cancel test begin_loading");
+        loader.request_cancel();
+        loader.worker_run("C:\\mods\\qh400", fake_read, fake_free, &io_ctx, scratch, sizeof(scratch));
+        check(loader.load_state() == qh_assets::AssetLoadState::Failed, "Cancelled load transitions to Failed");
+        check(io_ctx.allocs.load() == io_ctx.frees.load(), "Zero memory leaks on cancelled async load");
+
+        // D) 16-player canonical pointer / std::deque avatar safety hardening
+        constexpr uint32_t kStride = 0x6F80u;
+        struct FakeDeque {
+            void** map;
+            size_t map_size;
+            uintptr_t s_cur, s_first, s_last;
+            void** s_node;
+            uintptr_t f_cur, f_first, f_last;
+            void** f_node;
+        };
+        struct FakeWorld {
+            uint64_t pad0;
+            FakeDeque* walker_pool;
+            int32_t* slot_beg;
+            int32_t* slot_end;
+            size_t first_walker;
+            int32_t local_slot;
+        };
+        const qh_assets::AvatarLookupOffsets off{
+            static_cast<uint32_t>(offsetof(FakeWorld, walker_pool)),
+            static_cast<uint32_t>(offsetof(FakeWorld, slot_beg)),
+            static_cast<uint32_t>(offsetof(FakeWorld, first_walker)),
+            static_cast<uint32_t>(offsetof(FakeWorld, local_slot)),
+            kStride,
+        };
+        std::vector<std::vector<uint8_t>> nodes(17u, std::vector<uint8_t>(kStride, 0u));
+        std::vector<void*> map(20u, nullptr);
+        for (size_t i = 0u; i < 17u; ++i) map[1u + i] = nodes[i].data();
+        FakeDeque dq{
+            map.data(), map.size(),
+            reinterpret_cast<uintptr_t>(nodes[0].data()), reinterpret_cast<uintptr_t>(nodes[0].data()),
+            reinterpret_cast<uintptr_t>(nodes[0].data()) + kStride, &map[1],
+            reinterpret_cast<uintptr_t>(nodes[16].data()), reinterpret_cast<uintptr_t>(nodes[16].data()),
+            reinterpret_cast<uintptr_t>(nodes[16].data()) + kStride, &map[1 + 16],
+        };
+        std::vector<int32_t> slot_tbl(22u, -1);
+        for (int32_t p = 0; p < 16; ++p) slot_tbl[6u + static_cast<size_t>(p)] = p;
+        FakeWorld fw{0u, &dq, slot_tbl.data(), slot_tbl.data() + slot_tbl.size(), 6u, 15};
+        check(qh_assets::safe_find_local_avatar(&fw, off) == nodes[15].data(), "16p slot 15 avatar lookup succeeds");
+        FakeWorld bad = fw;
+        bad.walker_pool = reinterpret_cast<FakeDeque*>(static_cast<uintptr_t>(0x6u));
+        check(qh_assets::safe_find_local_avatar(&bad, off) == nullptr, "Corrupt 0x6 walker_pool rejected cleanly");
+        bad = fw;
+        bad.first_walker = 22u;
+        check(qh_assets::safe_find_local_avatar(&bad, off) == nullptr, "Out-of-bounds first_walker rejected cleanly");
     }
 
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
