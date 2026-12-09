@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 LOADER_DIR = ROOT / "loader"
@@ -35,6 +36,15 @@ def _make_win64_dll(tag: bytes, extra: bytes = b"") -> bytes:
     return bytes(buf)
 
 
+def _make_test_png(r: int, g: int, b: int, width: int = 32, height: int = 18) -> bytes:
+    def chunk(ctype: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes([r, g, b]) * width
+    idat = zlib.compress(row * height)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+
 def _make_native_zip(
     dest: Path,
     mod_id: str,
@@ -45,6 +55,8 @@ def _make_native_zip(
     conflicts: list[str] | None = None,
     requires: list[str] | None = None,
     allow_unknown_build: bool = False,
+    media: dict | None = None,
+    extra_files: dict[str, bytes] | None = None,
 ) -> Path:
     dll_name = f"{mod_id.replace('-', '_')}.dll"
     dll_bytes = _make_win64_dll(mod_id.encode("ascii")[:24])
@@ -63,10 +75,14 @@ def _make_native_zip(
         "requires": requires or [],
         "providers": [],
     }
+    if media is not None:
+        manifest["media"] = media
     files = {
         "mod.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
         dll_name: dll_bytes,
     }
+    if extra_files:
+        files.update(extra_files)
     sums = "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(files.items())).encode("utf-8")
     files["SHA256SUMS"] = sums
     with zipfile.ZipFile(dest, "w") as zf:
@@ -481,6 +497,129 @@ class TestQtUI(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_media_banner_gallery_comparison_slider_lightbox_and_graceful_hide(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QKeyEvent
+
+        stock_bytes = b"SYNTH_STOCK_MEDIA_QT" + b"\x88" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            media_cfg = {
+                "banner": "media/banner.png",
+                "cover": "media/cover.png",
+                "gallery": [
+                    {"path": "media/shot-01.png", "caption": "Gallery Shot One"},
+                    {"path": "media/shot-02.png", "caption": "Gallery Shot Two"},
+                ],
+                "comparisons": [
+                    {
+                        "title": "Stock vs Heavy",
+                        "before": "media/cmp-01-before.png",
+                        "after": "media/cmp-01-after.png",
+                        "before_label": "Stock",
+                        "after_label": "Heavy",
+                    },
+                    {
+                        "title": "Stock vs Target",
+                        "before": "media/cmp-01-before.png",
+                        "after": "media/cmp-02-after.png",
+                        "before_label": "Stock",
+                        "after_label": "Target",
+                    },
+                ],
+            }
+            media_files = {
+                "media/banner.png": _make_test_png(190, 140, 30, 130, 37),
+                "media/cover.png": _make_test_png(30, 120, 200, 64, 36),
+                "media/shot-01.png": _make_test_png(70, 170, 80, 64, 36),
+                "media/shot-02.png": _make_test_png(170, 70, 110, 64, 36),
+                "media/cmp-01-before.png": _make_test_png(90, 90, 90, 64, 36),
+                "media/cmp-01-after.png": _make_test_png(220, 190, 40, 64, 36),
+                "media/cmp-02-after.png": _make_test_png(60, 200, 180, 64, 36),
+            }
+            z_with_media = _make_native_zip(
+                root / "rich-mod.zip", "rich-mod", "Rich Media Mod", stock_sha,
+                priority=80, media=media_cfg, extra_files=media_files,
+            )
+            z_plain = _make_native_zip(root / "plain-mod.zip", "plain-mod", "Plain Third-Party Mod", stock_sha, priority=40)
+
+            core.import_mod_zip(z_with_media, data_dir)
+            core.import_mod_zip(z_plain, data_dir)
+
+            win = self._new_window(kit_dir, data_dir, game_dir)
+            try:
+                win.show()
+                self.app.processEvents()
+
+                # Rich mod is selected first (higher priority) -> Banner + Showcase visible.
+                self.assertEqual(win.mods[win.mod_list.currentRow()].id, "rich-mod")
+                self.assertTrue(win.banner_widget.isVisible())
+                self.assertTrue(win.media_showcase.isVisible())
+                self.assertEqual(len(win.media_showcase._thumb_buttons), 3)
+                self.assertTrue(win.media_showcase.compare_tab_btn.isVisible())
+
+                # Select gallery thumbnail 2 and verify mode + caption.
+                win.media_showcase.select_gallery_index(1)
+                self.assertEqual(win.media_showcase.mode, "gallery")
+                self.assertIn("Gallery Shot One", win.media_showcase.caption_lbl.text())
+
+                # Switch to interactive comparison slider, test ratio, keyboard arrows, and pair switching.
+                win.media_showcase.set_mode("compare")
+                self.app.processEvents()
+                self.assertEqual(win.media_showcase.mode, "compare")
+                self.assertTrue(win.media_showcase.pair_bar.isVisible())
+                slider = win.media_showcase.comparison_slider
+                self.assertAlmostEqual(slider.ratio, 0.5, places=3)
+
+                slider.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
+                self.assertAlmostEqual(slider.ratio, 0.55, places=3)
+                slider.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier))
+                self.assertAlmostEqual(slider.ratio, 0.54, places=3)
+                slider.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Home, Qt.KeyboardModifier.NoModifier))
+                self.assertAlmostEqual(slider.ratio, 0.0, places=3)
+                slider.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_End, Qt.KeyboardModifier.NoModifier))
+                self.assertAlmostEqual(slider.ratio, 1.0, places=3)
+                slider.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier))
+                self.assertAlmostEqual(slider.ratio, 0.5, places=3)
+
+                win.media_showcase.select_comparison_index(1)
+                self.assertIn("Stock vs Target", win.media_showcase.caption_lbl.text())
+
+                # Toggling checkbox must NOT reset active Compare mode.
+                win.mod_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+                self.app.processEvents()
+                self.assertEqual(win.media_showcase.mode, "compare")
+
+                # Lightbox dialog opens cleanly in compare & gallery modes and navigates Prev/Next.
+                dlg = win.media_showcase.create_lightbox()
+                self.assertIsNotNone(dlg)
+                assert dlg is not None
+                try:
+                    dlg.show()
+                    self.app.processEvents()
+                    self.assertEqual(dlg._mode, "compare")
+                    dlg.set_mode("gallery")
+                    self.assertIn("2 / 3", dlg.counter_lbl.text())
+                    dlg.next_item()
+                    self.assertIn("3 / 3", dlg.counter_lbl.text())
+                    dlg.prev_item()
+                    self.assertIn("2 / 3", dlg.counter_lbl.text())
+                finally:
+                    dlg.close()
+
+                # Switching to plain third-party mod without media hides banner & showcase cleanly.
+                plain_row = next(i for i, m in enumerate(win.mods) if m.id == "plain-mod")
+                win.mod_list.setCurrentRow(plain_row)
+                self.app.processEvents()
+                self.assertFalse(win.banner_widget.isVisible())
+                self.assertFalse(win.media_showcase.isVisible())
+            finally:
+                win.close()
+
 
 class TestTkUI(unittest.TestCase):
     def test_tk_unified_flows_smoke_and_wiring(self):
@@ -596,6 +735,109 @@ class TestTkUI(unittest.TestCase):
                 self.assertEqual(seen_apply["overlay_order"], ["ov-b", "ov-a"])
                 self.assertEqual(seen_apply["profile_dir"], profile_dir)
                 self.assertEqual(seen_un["profile_dir"], profile_dir)
+            finally:
+                root_tk.destroy()
+
+    def test_tk_media_showcase_comparison_slider_lightbox_and_stdlib_png_fallback(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+            root_tk.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+
+        stock_bytes = b"SYNTH_STOCK_MEDIA_TK" + b"\x99" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            data_dir = root / "data"
+
+            # Verify stdlib-only (Windows Portable no-Pillow) PNG decoder handles both palette PNG8 & RGB PNG24!
+            stdlib_cache = ui_tk._TkImageCache(root_tk, force_stdlib=True)
+            real_banner = LOADER_DIR / "media" / "banner.png"
+            ph_palette = stdlib_cache.get_fitted(real_banner, 320, 92, cover=True)
+            self.assertIsNotNone(ph_palette)
+            assert ph_palette is not None
+            self.assertEqual(ph_palette.width(), 320)
+            self.assertEqual(ph_palette.height(), 92)
+
+            rgb_png = root / "rgb.png"
+            rgb_png.write_bytes(_make_test_png(200, 100, 50, 64, 36))
+            ph_rgb = stdlib_cache.get_fitted(rgb_png, 32, 18)
+            self.assertIsNotNone(ph_rgb)
+            assert ph_rgb is not None
+            self.assertEqual(ph_rgb.width(), 32)
+            self.assertEqual(ph_rgb.height(), 18)
+
+            media_cfg = {
+                "banner": "media/banner.png",
+                "cover": "media/cover.png",
+                "gallery": [{"path": "media/shot-01.png", "caption": "Tk Shot"}],
+                "comparisons": [{
+                    "title": "Stock vs Modded",
+                    "before": "media/cmp-01-before.png",
+                    "after": "media/cmp-01-after.png",
+                    "before_label": "Stock",
+                    "after_label": "Modded",
+                }],
+            }
+            media_files = {
+                "media/banner.png": _make_test_png(190, 140, 30, 130, 37),
+                "media/cover.png": _make_test_png(30, 120, 200, 64, 36),
+                "media/shot-01.png": _make_test_png(70, 170, 80, 64, 36),
+                "media/cmp-01-before.png": _make_test_png(90, 90, 90, 64, 36),
+                "media/cmp-01-after.png": _make_test_png(220, 190, 40, 64, 36),
+            }
+            core.import_mod_zip(
+                _make_native_zip(root / "tk-media.zip", "tk-media", "Tk Media Mod", stock_sha, priority=80, media=media_cfg, extra_files=media_files),
+                data_dir,
+            )
+            core.import_mod_zip(
+                _make_native_zip(root / "tk-plain.zip", "tk-plain", "Tk Plain Mod", stock_sha, priority=40),
+                data_dir,
+            )
+
+            with patch("steam.discover", return_value=[game_dir]):
+                app = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
+            try:
+                root_tk.update_idletasks()
+                self.assertTrue(bool(app.banner_canvas.winfo_manager()))
+                self.assertTrue(bool(app.media_showcase.winfo_manager()))
+
+                # Interactive comparison slider & ratio clamping
+                app.media_showcase.set_mode("compare")
+                root_tk.update_idletasks()
+                self.assertEqual(app.media_showcase.mode, "compare")
+                slider = app.media_showcase.comparison_slider
+                self.assertAlmostEqual(slider.ratio, 0.5, places=3)
+                slider.set_ratio(0.72)
+                self.assertAlmostEqual(slider.ratio, 0.72, places=3)
+                slider.set_ratio(-1.0)
+                self.assertAlmostEqual(slider.ratio, 0.0, places=3)
+
+                # Lightbox in Tk
+                dlg = app.media_showcase.create_lightbox()
+                self.assertIsNotNone(dlg)
+                assert dlg is not None
+                try:
+                    dlg.win.withdraw()
+                    root_tk.update_idletasks()
+                    self.assertEqual(dlg._mode, "compare")
+                    dlg.set_mode("gallery")
+                    self.assertEqual(dlg.counter_var.get(), "1 / 2")
+                    dlg.next_item()
+                    self.assertEqual(dlg.counter_var.get(), "2 / 2")
+                finally:
+                    dlg.win.destroy()
+
+                # Graceful hide on no-media mod
+                app.select_mod("tk-plain")
+                root_tk.update_idletasks()
+                self.assertFalse(bool(app.banner_canvas.winfo_manager()))
+                self.assertFalse(bool(app.media_showcase.winfo_manager()))
             finally:
                 root_tk.destroy()
 

@@ -195,5 +195,31 @@
   "requires": [],
   "recommended": [],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "8-Scenario Stock vs 48 kHz DSP Overview"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Articulated Hauler Diesel 4-Gear Spectrogram A/B"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Tracked Dozer Hydrostatic Governor A/B"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "Dirtbike 2-Stroke 5-Gear Spectrogram A/B"
+      },
+      {
+        "path": "media/shot-05.png",
+        "caption": "10 Built-in 48 kHz Engine Banks & Mixer Spec"
+      }
+    ]
+  }
 }

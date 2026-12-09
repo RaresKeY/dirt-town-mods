@@ -27,5 +27,23 @@
     "tow-optimization"
   ],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "16-Player Co-op & Bandwidth Highlights"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "16-Player Network Load & Hotpath Benchmarks"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Complete Optimization Stack Overview"
+      }
+    ]
+  }
 }

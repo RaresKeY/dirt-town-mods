@@ -2130,6 +2130,141 @@ class TestLoader(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, f"Expected --dxc guard error for {cli_args}")
                 self.assertIn("--dxc", proc.stderr)
 
+    def test_mod_media_parsing_security_import_and_deploy_isolation(self):
+        import struct
+        import zlib
+
+        def _make_tiny_png(r: int, g: int, b: int, width: int = 8, height: int = 4) -> bytes:
+            def chunk(ctype: bytes, payload: bytes) -> bytes:
+                return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+            row = b"\x00" + bytes([r, g, b]) * width
+            idat = zlib.compress(row * height)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+        # 1. Committed loader/media and all 17 mods/*/mod.json media declarations parse cleanly.
+        loader_media = core.load_loader_media(LOADER_DIR)
+        self.assertIsNotNone(loader_media)
+        assert loader_media is not None
+        self.assertIsNotNone(loader_media.banner)
+        self.assertIsNotNone(loader_media.cover)
+        self.assertGreaterEqual(len(loader_media.gallery), 3)
+
+        mods_root = ROOT / "mods"
+        checked_mods = 0
+        for mod_dir in sorted(mods_root.iterdir()):
+            mp = mod_dir / "mod.json"
+            if not mp.is_file():
+                continue
+            raw = json.loads(mp.read_text(encoding="utf-8"))
+            parsed = core._parse_mod_media(raw.get("media"), mod_dir, mod_dir.resolve(), str(mp))
+            self.assertIsNotNone(parsed, f"{mod_dir.name} should declare valid offline media")
+            assert parsed is not None
+            self.assertIsNotNone(parsed.banner, f"{mod_dir.name} missing banner")
+            self.assertIsNotNone(parsed.cover, f"{mod_dir.name} missing cover")
+            self.assertGreaterEqual(len(parsed.gallery), 3, f"{mod_dir.name} gallery too small")
+            checked_mods += 1
+        self.assertGreaterEqual(checked_mods, 17)
+
+        # 2. Import ZIP with media preserves media/, validates SHA256SUMS, and deploy_to_steam does not copy media/ to game_dir.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"DT_HOST"))
+            game_dir = root / "game"
+            game_dir.mkdir()
+            stock_exe = b"SYNTH_STOCK_MEDIA_DEPLOY" + b"\x11" * 256
+            stock_sha = sha256_bytes(stock_exe)
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+
+            dll_bytes = make_synthetic_win64_dll(b"MEDIA_MOD")
+            png_banner = _make_tiny_png(200, 140, 30, 16, 4)
+            png_cover = _make_tiny_png(40, 120, 210, 16, 9)
+            png_shot = _make_tiny_png(90, 180, 90, 16, 9)
+            png_before = _make_tiny_png(120, 120, 120, 16, 9)
+            png_after = _make_tiny_png(220, 190, 40, 16, 9)
+
+            manifest = {
+                "schema": 2,
+                "id": "media-mod",
+                "name": "Media Mod",
+                "version": "1.0.0",
+                "summary": "Mod with banner, cover, gallery, and comparison slider",
+                "steam_app_id": "5275590",
+                "steam_build_id": "27184849",
+                "stock_exe_sha256": stock_sha,
+                "plugin": {"dll": "media_mod.dll", "abi_version": 1, "priority": 50},
+                "conflicts": [],
+                "providers": [],
+                "media": {
+                    "banner": "media/banner.png",
+                    "cover": "media/cover.png",
+                    "gallery": [{"path": "media/shot-01.png", "caption": "In-Game Shot"}],
+                    "comparisons": [{
+                        "title": "Stock vs Modded",
+                        "before": "media/cmp-01-before.png",
+                        "after": "media/cmp-01-after.png",
+                        "before_label": "Stock",
+                        "after_label": "Modded",
+                    }],
+                },
+            }
+            files = {
+                "mod.json": (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+                "media_mod.dll": dll_bytes,
+                "media/banner.png": png_banner,
+                "media/cover.png": png_cover,
+                "media/shot-01.png": png_shot,
+                "media/cmp-01-before.png": png_before,
+                "media/cmp-01-after.png": png_after,
+            }
+            files["SHA256SUMS"] = "".join(f"{sha256_bytes(v)}  {k}\n" for k, v in sorted(files.items())).encode("utf-8")
+            zpath = root / "media-mod.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                for fname, data in files.items():
+                    zf.writestr(fname, data)
+
+            pkg = core.import_mod_zip(zpath, data_dir)
+            self.assertIsNotNone(pkg.media)
+            assert pkg.media is not None
+            self.assertEqual(pkg.media.banner, (data_dir / "mods/media-mod/media/banner.png").resolve())
+            self.assertEqual(pkg.media.cover, (data_dir / "mods/media-mod/media/cover.png").resolve())
+            self.assertEqual(len(pkg.media.gallery), 1)
+            self.assertEqual(pkg.media.gallery[0].caption, "In-Game Shot")
+            self.assertEqual(len(pkg.media.comparisons), 1)
+            self.assertEqual(pkg.media.comparisons[0].before_label, "Stock")
+            self.assertEqual(pkg.media.comparisons[0].after_label, "Modded")
+
+            with patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+                core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+            self.assertTrue((game_dir / "mods/media-mod/media_mod.dll").is_file())
+            self.assertFalse((game_dir / "mods/media-mod/media").exists())
+
+            # 3. Security validation: reject traversal, absolute path, bad extension, symlink, fake PNG header.
+            bad_dir = root / "bad_mod"
+            bad_dir.mkdir()
+            (bad_dir / "media").mkdir()
+            (bad_dir / "media/ok.png").write_bytes(png_cover)
+
+            with self.assertRaises(ValueError):
+                core._parse_mod_media({"cover": "../escape.png"}, bad_dir, bad_dir.resolve(), "test")
+            with self.assertRaises(ValueError):
+                core._parse_mod_media({"cover": "/tmp/abs.png"}, bad_dir, bad_dir.resolve(), "test")
+            with self.assertRaises(ValueError):
+                core._parse_mod_media({"cover": "media/evil.exe"}, bad_dir, bad_dir.resolve(), "test")
+
+            fake_png = bad_dir / "media/fake.png"
+            fake_png.write_bytes(b"MZ_NOT_A_PNG_HEADER")
+            with self.assertRaisesRegex(ValueError, "Invalid image header"):
+                core._parse_mod_media({"cover": "media/fake.png"}, bad_dir, bad_dir.resolve(), "test")
+
+            sym_png = bad_dir / "media/link.png"
+            sym_png.symlink_to(bad_dir / "media/ok.png")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                core._parse_mod_media({"cover": "media/link.png"}, bad_dir, bad_dir.resolve(), "test")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -264,6 +264,83 @@ QFrame#overlayBox {
     border: 1px solid #2e2e2e;
     border-radius: 5px;
 }
+/* Mod Media Showcase (Banner, Cover, Gallery, Interactive Comparison Slider) */
+QFrame#mediaBox {
+    background: #171717;
+    border: 1px solid #2c2c2c;
+    border-radius: 5px;
+}
+QPushButton#mediaTabBtn {
+    background: #222222;
+    border: 1px solid #323232;
+    border-radius: 4px;
+    padding: 2px 9px;
+    min-height: 20px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: #b8b8b8;
+}
+QPushButton#mediaTabBtn:hover {
+    background: #2c2c2c;
+    border-color: #484848;
+    color: #ececec;
+}
+QPushButton#mediaTabBtn[active="true"] {
+    background: #2e2e2e;
+    border-color: #5e5e5e;
+    color: #f4f4f4;
+    font-weight: 600;
+}
+QPushButton#mediaTabBtn[compareAccent="true"] {
+    border-color: #365942;
+    color: #9ecfa9;
+}
+QPushButton#mediaTabBtn[compareAccent="true"][active="true"] {
+    background: #213227;
+    border-color: #588a68;
+    color: #dff2e4;
+}
+QPushButton#mediaPairBtn {
+    background: #1f1f1f;
+    border: 1px solid #303030;
+    border-radius: 3px;
+    padding: 1px 7px;
+    min-height: 18px;
+    font-size: 11px;
+    color: #a8a8a8;
+}
+QPushButton#mediaPairBtn:hover {
+    background: #2a2a2a;
+    color: #ececec;
+}
+QPushButton#mediaPairBtn[active="true"] {
+    background: #233328;
+    border-color: #4f7d5e;
+    color: #d7eedd;
+    font-weight: 600;
+}
+QLabel#mediaCaption {
+    font-size: 11.5px;
+    color: #9e9e9e;
+}
+QScrollArea#thumbScroll {
+    background: transparent;
+    border: none;
+}
+QWidget#thumbStrip {
+    background: transparent;
+}
+QDialog#lightboxDialog {
+    background: #121212;
+}
+QFrame#lightboxBar {
+    background: #181818;
+    border-bottom: 1px solid #2a2a2a;
+}
+QFrame#lightboxFooter {
+    background: #181818;
+    border-top: 1px solid #2a2a2a;
+}
 QLabel#overlayMeta {
     font-size: 11.5px;
     color: #b5b5b5;

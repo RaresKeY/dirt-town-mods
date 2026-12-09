@@ -81,6 +81,8 @@ FORBIDDEN_ASSET_EXTENSIONS = {
     ".sh", ".vbs", ".msi", ".scr", ".com", ".zip", ".7z", ".rar", ".dxil",
 }
 ALLOWED_CONFIG_EXTENSIONS = frozenset({".toml", ".ini", ".cfg", ".json", ".txt"})
+ALLOWED_MEDIA_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+MAX_MEDIA_FILE_BYTES = 16 << 20
 MOD_KIND_LABELS: dict[str, str] = {
     "plugin": "Native",
     "shader_pack": "Native Shaders",
@@ -132,6 +134,50 @@ class ShaderPackSpec:
 
 
 @dataclass(frozen=True)
+class GalleryImage:
+    path: Path
+    rel_path: str
+    caption: str = ""
+
+
+@dataclass(frozen=True)
+class ComparisonPair:
+    title: str
+    before_path: Path
+    after_path: Path
+    before_rel: str
+    after_rel: str
+    before_label: str = "Before"
+    after_label: str = "After"
+
+
+@dataclass(frozen=True)
+class ModMedia:
+    banner: Path | None = None
+    cover: Path | None = None
+    gallery: tuple[GalleryImage, ...] = ()
+    comparisons: tuple[ComparisonPair, ...] = ()
+
+    @property
+    def has_any(self) -> bool:
+        return bool(self.banner or self.cover or self.gallery or self.comparisons)
+
+    def gallery_with_cover(self) -> tuple[GalleryImage, ...]:
+        items: list[GalleryImage] = []
+        seen: set[Path] = set()
+        if self.cover is not None:
+            resolved = self.cover.resolve()
+            seen.add(resolved)
+            items.append(GalleryImage(path=self.cover, rel_path=self.cover.name, caption="Cover"))
+        for img in self.gallery:
+            resolved = img.path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                items.append(img)
+        return tuple(items)
+
+
+@dataclass(frozen=True)
 class ModPackage:
     id: str
     name: str
@@ -158,6 +204,7 @@ class ModPackage:
     author: str = ""
     source_format: str = "native_v2"
     deploy_meta: dict[str, Any] = field(default_factory=dict, hash=False)
+    media: ModMedia | None = None
 
     @property
     def is_plugin(self) -> bool:
@@ -855,6 +902,134 @@ def _validate_dtmat_file(path: Path) -> None:
         raise ValueError(f"Corrupt GPU material atlas payload size in {path.name}")
 
 
+def _is_valid_image_header(head: bytes, ext: str) -> bool:
+    if ext == ".png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return head.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    return False
+
+
+def _validate_media_relpath(
+    raw_rel: Any,
+    base_dir: Path,
+    base_resolved: Path,
+    label: str,
+) -> tuple[Path | None, str]:
+    """Validate a declared relative image path strictly within base_dir (rejecting traversal/symlinks/non-images)."""
+    if not isinstance(raw_rel, str) or not raw_rel.strip():
+        raise ValueError(f"Invalid media path {raw_rel!r} in {label}")
+    rel = _safe_relpath(raw_rel)
+    ext = rel.suffix.lower()
+    if ext not in ALLOWED_MEDIA_EXTENSIONS:
+        raise ValueError(f"Unsupported media file extension {ext!r} in {label}: {raw_rel!r}")
+    candidate = base_dir / rel
+    if candidate.is_symlink():
+        raise ValueError(f"Media symlink rejected in {label}: {raw_rel!r}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(base_resolved):
+        raise ValueError(f"Media path escapes package directory in {label}: {raw_rel!r}")
+    if not candidate.exists():
+        return None, rel.as_posix()
+    if not candidate.is_file():
+        raise ValueError(f"Media path is not a regular file in {label}: {raw_rel!r}")
+    size = candidate.stat().st_size
+    if size <= 0 or size > MAX_MEDIA_FILE_BYTES:
+        raise ValueError(f"Media file size out of bounds ({size} B) in {label}: {raw_rel!r}")
+    with candidate.open("rb") as fh:
+        head = fh.read(16)
+    if not _is_valid_image_header(head, ext):
+        raise ValueError(f"Invalid image header for {raw_rel!r} in {label}")
+    return resolved, rel.as_posix()
+
+
+def _parse_mod_media(
+    raw_media: Any,
+    base_dir: Path,
+    base_resolved: Path,
+    label: str,
+) -> ModMedia | None:
+    """Parse optional offline `media` metadata (banner, cover, gallery, before/after comparisons)."""
+    if raw_media is None:
+        return None
+    if not isinstance(raw_media, dict):
+        raise ValueError(f"Invalid media section in {label} (expected JSON object)")
+
+    banner_path: Path | None = None
+    if raw_media.get("banner") is not None:
+        banner_path, _ = _validate_media_relpath(raw_media["banner"], base_dir, base_resolved, label)
+
+    cover_path: Path | None = None
+    if raw_media.get("cover") is not None:
+        cover_path, _ = _validate_media_relpath(raw_media["cover"], base_dir, base_resolved, label)
+
+    gallery_items: list[GalleryImage] = []
+    raw_gallery = raw_media.get("gallery", [])
+    if raw_gallery is not None:
+        if not isinstance(raw_gallery, list):
+            raise ValueError(f"Invalid media.gallery in {label} (expected list)")
+        for entry in raw_gallery:
+            if isinstance(entry, str):
+                img_path, rel_str = _validate_media_relpath(entry, base_dir, base_resolved, label)
+                caption = ""
+            elif isinstance(entry, dict):
+                img_path, rel_str = _validate_media_relpath(entry.get("path"), base_dir, base_resolved, label)
+                caption = str(entry.get("caption", "")).strip()
+            else:
+                raise ValueError(f"Invalid media.gallery entry in {label}: {entry!r}")
+            if img_path is not None:
+                gallery_items.append(GalleryImage(path=img_path, rel_path=rel_str, caption=caption))
+
+    comparisons: list[ComparisonPair] = []
+    raw_comps = raw_media.get("comparisons", [])
+    if raw_comps is not None:
+        if not isinstance(raw_comps, list):
+            raise ValueError(f"Invalid media.comparisons in {label} (expected list)")
+        for entry in raw_comps:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid media.comparisons entry in {label}: {entry!r}")
+            before_path, before_rel = _validate_media_relpath(entry.get("before"), base_dir, base_resolved, label)
+            after_path, after_rel = _validate_media_relpath(entry.get("after"), base_dir, base_resolved, label)
+            if before_path is not None and after_path is not None:
+                title = str(entry.get("title", "Before / After")).strip() or "Before / After"
+                before_label = str(entry.get("before_label", "Before")).strip() or "Before"
+                after_label = str(entry.get("after_label", "After")).strip() or "After"
+                comparisons.append(ComparisonPair(
+                    title=title,
+                    before_path=before_path,
+                    after_path=after_path,
+                    before_rel=before_rel,
+                    after_rel=after_rel,
+                    before_label=before_label,
+                    after_label=after_label,
+                ))
+
+    media = ModMedia(
+        banner=banner_path,
+        cover=cover_path,
+        gallery=tuple(gallery_items),
+        comparisons=tuple(comparisons),
+    )
+    return media if media.has_any else None
+
+
+def load_loader_media(loader_dir: Path) -> ModMedia | None:
+    """Load the loader's own offline banner/cover/gallery from loader/media/media.json."""
+    media_json = loader_dir / "media" / "media.json"
+    if not media_json.is_file() or media_json.is_symlink():
+        return None
+    try:
+        raw = json.loads(media_json.read_text(encoding="utf-8"))
+        media_cfg = raw.get("media") if isinstance(raw, dict) else None
+        return _parse_mod_media(media_cfg, loader_dir, loader_dir.resolve(), str(media_json))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
 def load_mod_manifest(mod_dir: Path) -> ModPackage:
     manifest_path = mod_dir / "mod.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
@@ -1022,6 +1197,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         if bid not in supported_builds:
             supported_builds.append(bid)
     allow_unknown = bool(raw.get("allow_unknown_build", False))
+    media = _parse_mod_media(raw.get("media"), mod_dir, mod_root_resolved, str(manifest_path))
 
     pkg_kind = "plugin" if dll_path is not None else "shader_pack"
 
@@ -1051,6 +1227,7 @@ def load_mod_manifest(mod_dir: Path) -> ModPackage:
         author=str(raw.get("author", "")),
         source_format="native_v2",
         deploy_meta={},
+        media=media,
     )
 
 
@@ -1103,6 +1280,8 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
         if rid != mod_id and rid not in requires:
             requires.append(rid)
 
+    media = _parse_mod_media(raw.get("media"), mod_dir, mod_root_resolved, str(meta_path))
+
     return ModPackage(
         id=mod_id,
         name=str(raw.get("name", mod_id)),
@@ -1129,6 +1308,7 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
         author=str(raw.get("author", "")),
         source_format=str(raw.get("source_format", kind)),
         deploy_meta=dict(deploy_meta),
+        media=media,
     )
 
 

@@ -5,15 +5,22 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
+import zlib
 
 try:
     import tomllib  # Python 3.11+
 except ImportError:  # pragma: no cover - Python 3.10 fallback
     tomllib = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image as _PILImage  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Windows Portable stdlib fallback
+    _PILImage = None  # type: ignore[assignment]
 
 from core import (
     HOST_DLL_NAME,
@@ -21,8 +28,11 @@ from core import (
     MOD_KIND_LABELS,
     PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
+    ComparisonPair,
+    GalleryImage,
     GameHealthIssue,
     GameStatus,
+    ModMedia,
     ModPackage,
     ProviderSpec,
     active_conflicts_for,
@@ -39,6 +49,7 @@ from core import (
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    load_loader_media,
     load_overlay_order,
     load_profiles,
     parse_chainload_csv,
@@ -188,6 +199,813 @@ def _format_issue_copy(issue: GameHealthIssue, st: GameStatus) -> tuple[str, str
         )
         return title, detail
     return issue.title, issue.detail
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgb_stdlib(data: bytes) -> tuple[int, int, bytes]:
+    """Zero-dependency stdlib PNG decoder (8-bit Palette/RGB/RGBA/Gray, non-interlaced) -> (w, h, rgb_bytes)."""
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Not a valid PNG stream")
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    palette = b""
+    idat_parts: list[bytes] = []
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk_start = pos + 8
+        chunk_end = chunk_start + length
+        if chunk_end + 4 > len(data):
+            break
+        chunk = data[chunk_start:chunk_end]
+        pos = chunk_end + 4
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk)
+        elif ctype == b"PLTE":
+            palette = chunk
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk)
+        elif ctype == b"IEND":
+            break
+
+    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
+        raise ValueError(f"Unsupported PNG format ({width}x{height} bd={bit_depth} interlace={interlace})")
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map.get(color_type)
+    if bpp is None:
+        raise ValueError(f"Unsupported PNG color type {color_type}")
+    raw = zlib.decompress(b"".join(idat_parts))
+    stride = width * bpp
+    expected = (stride + 1) * height
+    if len(raw) < expected:
+        raise ValueError("Truncated PNG scanline stream")
+
+    prev = bytearray(stride)
+    rows: list[bytes] = []
+    idx = 0
+    for _y in range(height):
+        ftype = raw[idx]
+        idx += 1
+        scan = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if ftype == 1:  # Sub
+            for i in range(bpp, stride):
+                scan[i] = (scan[i] + scan[i - bpp]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                scan[i] = (scan[i] + prev[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                left = scan[i - bpp] if i >= bpp else 0
+                scan[i] = (scan[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                a = scan[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                scan[i] = (scan[i] + _paeth_predictor(a, b, c)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"Unsupported PNG filter {ftype}")
+        prev = scan
+
+        if color_type == 2:  # RGB
+            rows.append(bytes(scan))
+        elif color_type == 3:  # Palette
+            pal = palette
+            out = bytearray(width * 3)
+            oi = 0
+            for pi in scan:
+                p3 = pi * 3
+                out[oi:oi + 3] = pal[p3:p3 + 3]
+                oi += 3
+            rows.append(bytes(out))
+        elif color_type == 6:  # RGBA
+            out = bytearray(width * 3)
+            out[0::3] = scan[0::4]
+            out[1::3] = scan[1::4]
+            out[2::3] = scan[2::4]
+            rows.append(bytes(out))
+        elif color_type == 0:  # Gray
+            out = bytearray(width * 3)
+            out[0::3] = scan
+            out[1::3] = scan
+            out[2::3] = scan
+            rows.append(bytes(out))
+        else:  # Gray + Alpha
+            g = scan[0::2]
+            out = bytearray(width * 3)
+            out[0::3] = g
+            out[1::3] = g
+            out[2::3] = g
+            rows.append(bytes(out))
+
+    return width, height, b"".join(rows)
+
+
+def _resize_rgb_to_ppm(src_w: int, src_h: int, rgb: bytes, dst_w: int, dst_h: int) -> bytes:
+    """Fast stdlib RGB resize into binary PPM (P6) bytes accepted natively by Tk PhotoImage."""
+    dst_w = max(1, int(dst_w))
+    dst_h = max(1, int(dst_h))
+    header = f"P6\n{dst_w} {dst_h}\n255\n".encode("ascii")
+    if dst_w == src_w and dst_h == src_h:
+        return header + rgb
+    row_stride = src_w * 3
+    x_offs = [((x * src_w) // dst_w) * 3 for x in range(dst_w)]
+    out = bytearray(dst_w * dst_h * 3)
+    oi = 0
+    for y in range(dst_h):
+        sy = (y * src_h) // dst_h
+        row = rgb[sy * row_stride:(sy + 1) * row_stride]
+        for xo in x_offs:
+            out[oi] = row[xo]
+            out[oi + 1] = row[xo + 1]
+            out[oi + 2] = row[xo + 2]
+            oi += 3
+    return header + bytes(out)
+
+
+class _TkImageCache:
+    """Offline image loader/scaler returning native tk.PhotoImage (uses Pillow when available, stdlib PNG fallback otherwise)."""
+
+    def __init__(self, master: tk.Misc, *, max_raw: int = 48, max_scaled: int = 96, force_stdlib: bool = False) -> None:
+        self._master = master
+        self._max_raw = max_raw
+        self._max_scaled = max_scaled
+        self.force_stdlib = force_stdlib
+        self._raw_cache: dict[tuple[str, int, int], tuple[str, object]] = {}
+        self._scaled_cache: dict[tuple[str, int, int, int, int, bool], tk.PhotoImage] = {}
+
+    def _load_raw(self, path: Path) -> tuple[str, object] | None:
+        try:
+            st = path.stat()
+            key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        cached = self._raw_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            if _PILImage is not None and not self.force_stdlib:
+                im = _PILImage.open(path).convert("RGB")
+                val: tuple[str, object] = ("pil", im)
+            else:
+                raw = path.read_bytes()
+                val = ("rgb", _decode_png_rgb_stdlib(raw))
+        except Exception:
+            return None
+        if len(self._raw_cache) >= self._max_raw:
+            self._raw_cache.pop(next(iter(self._raw_cache)))
+        self._raw_cache[key] = val
+        return val
+
+    def get_fitted(
+        self,
+        path: Path | None,
+        max_w: int,
+        max_h: int,
+        *,
+        cover: bool = False,
+    ) -> tk.PhotoImage | None:
+        if path is None or max_w <= 2 or max_h <= 2:
+            return None
+        try:
+            st = path.stat()
+            skey = (str(path.resolve()), st.st_mtime_ns, st.st_size, int(max_w), int(max_h), bool(cover))
+        except OSError:
+            return None
+        hit = self._scaled_cache.get(skey)
+        if hit is not None:
+            return hit
+
+        loaded = self._load_raw(path)
+        if loaded is None:
+            return None
+        kind, payload = loaded
+        try:
+            if kind == "pil":
+                im = payload
+                sw, sh = im.size  # type: ignore[attr-defined]
+                if cover:
+                    scale = max(max_w / float(sw), max_h / float(sh))
+                    rw = max(1, int(round(sw * scale)))
+                    rh = max(1, int(round(sh * scale)))
+                    resized = im.resize((rw, rh), _PILImage.Resampling.LANCZOS)  # type: ignore[attr-defined]
+                    left = max(0, (rw - max_w) // 2)
+                    top = max(0, (rh - max_h) // 2)
+                    resized = resized.crop((left, top, left + max_w, top + max_h))
+                else:
+                    scale = min(max_w / float(sw), max_h / float(sh))
+                    rw = max(1, int(round(sw * scale)))
+                    rh = max(1, int(round(sh * scale)))
+                    resized = im.resize((rw, rh), _PILImage.Resampling.LANCZOS)  # type: ignore[attr-defined]
+                tw, th = resized.size
+                ppm = f"P6\n{tw} {th}\n255\n".encode("ascii") + resized.tobytes()
+            else:
+                sw, sh, rgb = payload  # type: ignore[misc]
+                if cover:
+                    scale = max(max_w / float(sw), max_h / float(sh))
+                    tw = max(1, min(max_w, int(round(sw * scale))))
+                    th = max(1, min(max_h, int(round(sh * scale))))
+                    ppm = _resize_rgb_to_ppm(sw, sh, rgb, max_w, max_h)
+                else:
+                    scale = min(max_w / float(sw), max_h / float(sh))
+                    tw = max(1, int(round(sw * scale)))
+                    th = max(1, int(round(sh * scale)))
+                    ppm = _resize_rgb_to_ppm(sw, sh, rgb, tw, th)
+            photo = tk.PhotoImage(master=self._master, data=ppm)
+        except Exception:
+            return None
+
+        if len(self._scaled_cache) >= self._max_scaled:
+            self._scaled_cache.pop(next(iter(self._scaled_cache)))
+        self._scaled_cache[skey] = photo
+        return photo
+
+
+class _TkComparisonSlider(tk.Canvas):
+    """Nexus-style interactive before/after split comparison slider built on native tk.Canvas + PhotoImage copy."""
+
+    def __init__(self, parent: tk.Misc, cache: _TkImageCache, *, height: int = 240) -> None:
+        super().__init__(
+            parent,
+            bg="#111111",
+            height=height,
+            highlightbackground="#2b2b2b",
+            highlightcolor=GOOD,
+            highlightthickness=1,
+            bd=0,
+            cursor="sb_h_double_arrow",
+            takefocus=1,
+        )
+        self._cache = cache
+        self._pair: ComparisonPair | None = None
+        self._ratio: float = 0.5
+        self._dragging = False
+        self._after_img: tk.PhotoImage | None = None
+        self._before_img: tk.PhotoImage | None = None
+        self._before_clip: tk.PhotoImage | None = None
+        self._img_box: tuple[int, int, int, int] = (0, 0, 1, 1)
+        self._last_size: tuple[int, int] = (0, 0)
+
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Left>", lambda _e: self.set_ratio(self._ratio - 0.05))
+        self.bind("<Right>", lambda _e: self.set_ratio(self._ratio + 0.05))
+        self.bind("<Shift-Left>", lambda _e: self.set_ratio(self._ratio - 0.01))
+        self.bind("<Shift-Right>", lambda _e: self.set_ratio(self._ratio + 0.01))
+        self.bind("<Home>", lambda _e: self.set_ratio(0.0))
+        self.bind("<End>", lambda _e: self.set_ratio(1.0))
+        self.bind("<space>", lambda _e: self.set_ratio(0.5))
+
+    @property
+    def ratio(self) -> float:
+        return self._ratio
+
+    def set_ratio(self, value: float) -> None:
+        clamped = max(0.0, min(1.0, float(value)))
+        if abs(clamped - self._ratio) < 1e-6:
+            return
+        self._ratio = clamped
+        self._redraw()
+
+    def set_pair(self, pair: ComparisonPair | None, *, reset_ratio: bool = True) -> None:
+        self._pair = pair
+        if reset_ratio:
+            self._ratio = 0.5
+        self._last_size = (0, 0)
+        self._rebuild_images()
+        self._redraw()
+
+    def _on_configure(self, event) -> None:
+        sz = (max(1, event.width), max(1, event.height))
+        if sz != self._last_size:
+            self._last_size = sz
+            self._rebuild_images()
+            self._redraw()
+
+    def _rebuild_images(self) -> None:
+        self._after_img = None
+        self._before_img = None
+        self._before_clip = None
+        if self._pair is None:
+            return
+        w = max(240, self.winfo_width() if self.winfo_width() > 20 else 560)
+        h = max(140, self.winfo_height() if self.winfo_height() > 20 else 240)
+        self._after_img = self._cache.get_fitted(self._pair.after_path, w - 2, h - 2)
+        if self._after_img is None:
+            return
+        iw = self._after_img.width()
+        ih = self._after_img.height()
+        self._before_img = self._cache.get_fitted(self._pair.before_path, iw, ih)
+        if self._before_img is None:
+            return
+        ox = max(0, (w - iw) // 2)
+        oy = max(0, (h - ih) // 2)
+        self._img_box = (ox, oy, iw, ih)
+        self._before_clip = tk.PhotoImage(master=self, width=iw, height=ih)
+
+    def _update_from_x(self, x: int) -> None:
+        ox, _oy, iw, _ih = self._img_box
+        if iw <= 1:
+            return
+        self.set_ratio((x - ox) / float(iw))
+
+    def _on_press(self, event) -> None:
+        self._dragging = True
+        self.focus_set()
+        self._update_from_x(event.x)
+
+    def _on_drag(self, event) -> None:
+        if self._dragging:
+            self._update_from_x(event.x)
+
+    def _on_release(self, _event) -> None:
+        self._dragging = False
+        self._redraw()
+
+    def _redraw(self) -> None:
+        self.delete("all")
+        if self._pair is None or self._after_img is None or self._before_img is None or self._before_clip is None:
+            return
+        ox, oy, iw, ih = self._img_box
+        split_px = max(0, min(iw, int(round(iw * self._ratio))))
+        split_x = ox + split_px
+
+        # Base: full After image
+        self.create_image(ox, oy, anchor="nw", image=self._after_img)
+
+        # Left clip: native C PhotoImage copy of [0..split_px, 0..ih]
+        self._before_clip.blank()
+        if split_px > 0:
+            bw = min(split_px, self._before_img.width())
+            bh = min(ih, self._before_img.height())
+            self._before_clip.tk.call(
+                self._before_clip.name, "copy", self._before_img.name,
+                "-from", 0, 0, bw, bh, "-to", 0, 0,
+            )
+            self.create_image(ox, oy, anchor="nw", image=self._before_clip)
+
+        # Corner pills (auto-hidden when divider crosses over them)
+        pill_y = oy + 8
+        b_txt = self._pair.before_label
+        b_w = max(54, len(b_txt) * 7 + 16)
+        if split_px > b_w + 14:
+            self.create_rectangle(ox + 8, pill_y, ox + 8 + b_w, pill_y + 20, fill="#141414", outline="#4a4a4a", width=1)
+            self.create_text(ox + 8 + b_w // 2, pill_y + 10, text=b_txt, fill="#eaeaea", font=(UI_FONT, 8, "bold"))
+
+        a_txt = self._pair.after_label
+        a_w = max(54, len(a_txt) * 7 + 22)
+        if (iw - split_px) > a_w + 14:
+            ax1 = ox + iw - 8 - a_w
+            ax2 = ox + iw - 8
+            self.create_rectangle(ax1, pill_y, ax2, pill_y + 20, fill="#141d17", outline="#588a68", width=1)
+            self.create_oval(ax1 + 6, pill_y + 7, ax1 + 12, pill_y + 13, fill=GOOD, outline="")
+            self.create_text(ax1 + 15 + (a_w - 18) // 2, pill_y + 10, text=a_txt, fill="#eef7f0", font=(UI_FONT, 8, "bold"))
+
+        # Vertical divider + circular < > handle
+        line_col = GOOD if self._dragging else "#f2f2f2"
+        self.create_line(split_x - 2, oy, split_x - 2, oy + ih, fill="#000000", width=1)
+        self.create_line(split_x + 2, oy, split_x + 2, oy + ih, fill="#000000", width=1)
+        self.create_line(split_x, oy, split_x, oy + ih, fill=line_col, width=2)
+
+        cy = oy + ih // 2
+        r = 14
+        self.create_oval(split_x - r, cy - r, split_x + r, cy + r, fill="#181818", outline=line_col, width=2)
+        self.create_text(split_x, cy, text="◀ ▶", fill=line_col, font=(UI_FONT, 7, "bold"))
+
+
+class TkMediaLightbox:
+    """Modal dark full-size viewer for gallery images (Prev/Next/Esc) and interactive comparison sliders."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        title: str,
+        items: list[GalleryImage],
+        comparisons: list[ComparisonPair],
+        cache: _TkImageCache,
+        *,
+        start_mode: str = "gallery",
+        start_index: int = 0,
+        start_comparison: int = 0,
+    ) -> None:
+        self._title = title
+        self._items = list(items)
+        self._comparisons = list(comparisons)
+        self._cache = cache
+        self._mode = "compare" if (start_mode == "compare" and self._comparisons) else "gallery"
+        self._index = max(0, min(start_index, len(self._items) - 1)) if self._items else 0
+        self._cmp_index = max(0, min(start_comparison, len(self._comparisons) - 1)) if self._comparisons else 0
+        self._current_photo: tk.PhotoImage | None = None
+
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"{title} — Media Viewer")
+        self.win.geometry("1000x660")
+        self.win.minsize(640, 440)
+        self.win.configure(bg="#121212")
+        self.win.transient(parent)
+
+        bar = tk.Frame(self.win, bg="#181818", padx=14, pady=8)
+        bar.pack(fill="x")
+        tk.Label(bar, text=title, bg="#181818", fg="#f2f2f2", font=(UI_FONT, 10, "bold"), anchor="w").pack(side="left", fill="x", expand=True)
+        self.counter_var = tk.StringVar(value="")
+        tk.Label(bar, textvariable=self.counter_var, bg="#181818", fg=MUTED, font=(UI_FONT, 8)).pack(side="left", padx=(0, 10))
+
+        self.img_mode_btn = tk.Button(
+            bar, text="Images", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=8, pady=2, cursor="hand2", command=lambda: self.set_mode("gallery"),
+        )
+        self.cmp_mode_btn = tk.Button(
+            bar, text="Compare", bg="#213227", fg="#dff2e4", activebackground="#2b4233", activeforeground="#ffffff",
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#4f7d5e", highlightthickness=1,
+            padx=8, pady=2, cursor="hand2", command=lambda: self.set_mode("compare"),
+        )
+        if self._items and self._comparisons:
+            self.img_mode_btn.pack(side="left", padx=(0, 4))
+            self.cmp_mode_btn.pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            bar, text="Close", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=2, cursor="hand2", command=self.win.destroy,
+        ).pack(side="right")
+        tk.Frame(self.win, bg=BORDER, height=1).pack(fill="x")
+
+        self.stage = tk.Frame(self.win, bg="#121212", padx=14, pady=10)
+        self.stage.pack(fill="both", expand=True)
+        self.image_canvas = tk.Canvas(self.stage, bg="#111111", highlightthickness=1, highlightbackground="#2b2b2b", bd=0)
+        self.image_canvas.bind("<Configure>", lambda _e: self._render_image())
+        self.slider = _TkComparisonSlider(self.stage, cache, height=480)
+
+        tk.Frame(self.win, bg=BORDER, height=1).pack(fill="x")
+        footer = tk.Frame(self.win, bg="#181818", padx=14, pady=8)
+        footer.pack(fill="x")
+        self.prev_btn = tk.Button(
+            footer, text="← Prev", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=3, cursor="hand2", command=self.prev_item,
+        )
+        self.prev_btn.pack(side="left")
+        self.caption_var = tk.StringVar(value="")
+        tk.Label(footer, textvariable=self.caption_var, bg="#181818", fg=MUTED, font=(UI_FONT, 9), anchor="center").pack(
+            side="left", fill="x", expand=True, padx=10,
+        )
+        self.next_btn = tk.Button(
+            footer, text="Next →", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=3, cursor="hand2", command=self.next_item,
+        )
+        self.next_btn.pack(side="right")
+
+        self.win.bind("<Escape>", lambda _e: self.win.destroy())
+        self.win.bind("<Left>", lambda _e: self.prev_item() if self._mode == "gallery" else None)
+        self.win.bind("<Right>", lambda _e: self.next_item() if self._mode == "gallery" else None)
+        self._sync_view()
+
+    def set_mode(self, mode: str) -> None:
+        if mode == "compare" and self._comparisons:
+            self._mode = "compare"
+        elif self._items:
+            self._mode = "gallery"
+        self._sync_view()
+
+    def prev_item(self) -> None:
+        if self._mode == "compare" and len(self._comparisons) > 1:
+            self._cmp_index = (self._cmp_index - 1) % len(self._comparisons)
+            self._sync_view()
+        elif self._mode == "gallery" and len(self._items) > 1:
+            self._index = (self._index - 1) % len(self._items)
+            self._sync_view()
+
+    def next_item(self) -> None:
+        if self._mode == "compare" and len(self._comparisons) > 1:
+            self._cmp_index = (self._cmp_index + 1) % len(self._comparisons)
+            self._sync_view()
+        elif self._mode == "gallery" and len(self._items) > 1:
+            self._index = (self._index + 1) % len(self._items)
+            self._sync_view()
+
+    def _render_image(self) -> None:
+        if self._mode != "gallery" or not self._items:
+            return
+        w = max(240, self.image_canvas.winfo_width() if self.image_canvas.winfo_width() > 20 else 920)
+        h = max(160, self.image_canvas.winfo_height() if self.image_canvas.winfo_height() > 20 else 500)
+        item = self._items[self._index]
+        self._current_photo = self._cache.get_fitted(item.path, w - 4, h - 4)
+        self.image_canvas.delete("all")
+        if self._current_photo is not None:
+            self.image_canvas.create_image(w // 2, h // 2, anchor="center", image=self._current_photo)
+
+    def _sync_view(self) -> None:
+        self.image_canvas.pack_forget()
+        self.slider.pack_forget()
+        if self._mode == "compare" and self._comparisons:
+            pair = self._comparisons[self._cmp_index]
+            self.slider.pack(fill="both", expand=True)
+            self.slider.set_pair(pair, reset_ratio=False)
+            self.counter_var.set(f"Comparison {self._cmp_index + 1} / {len(self._comparisons)}")
+            self.caption_var.set(f"{pair.title}  ·  Drag divider or use ← / → ({pair.before_label} vs {pair.after_label})")
+            multi = len(self._comparisons) > 1
+        elif self._items:
+            item = self._items[self._index]
+            self.image_canvas.pack(fill="both", expand=True)
+            self._render_image()
+            self.counter_var.set(f"{self._index + 1} / {len(self._items)}")
+            self.caption_var.set(item.caption or item.rel_path)
+            multi = len(self._items) > 1
+        else:
+            multi = False
+        st = "normal" if multi else "disabled"
+        self.prev_btn.configure(state=st)
+        self.next_btn.configure(state=st)
+
+
+class _TkMediaShowcase(tk.Frame):
+    """Nexus-style Tk mod media panel: Cover preview, Interactive Comparison Slider, and More Images strip."""
+
+    def __init__(self, parent: tk.Misc, root_win: tk.Tk, cache: _TkImageCache) -> None:
+        super().__init__(parent, bg="#171717", highlightbackground="#2c2c2c", highlightthickness=1, padx=8, pady=7)
+        self._root_win = root_win
+        self._cache = cache
+        self._title = ""
+        self._gallery_items: list[GalleryImage] = []
+        self._comparisons: list[ComparisonPair] = []
+        self._thumb_refs: list[tk.PhotoImage] = []
+        self._thumb_widgets: list[tk.Label] = []
+        self._pair_buttons: list[tk.Button] = []
+        self._hero_photo: tk.PhotoImage | None = None
+        self._mode = "gallery"
+        self._selected_index = 0
+        self._selected_cmp = 0
+        self._collapsed = False
+
+        # Compact Header Bar
+        top = tk.Frame(self, bg="#171717")
+        top.pack(fill="x", pady=(0, 6))
+        self.cover_tab_btn = tk.Button(
+            top, text="Images", bg="#2e2e2e", fg="#f4f4f4", activebackground=BTN_ACTIVE, activeforeground="#ffffff",
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#5e5e5e", highlightthickness=1,
+            padx=8, pady=2, cursor="hand2", command=lambda: self.set_mode("gallery"),
+        )
+        self.cover_tab_btn.pack(side="left", padx=(0, 5))
+
+        self.compare_tab_btn = tk.Button(
+            top, text="Compare", bg="#222222", fg="#9ecfa9", activebackground="#2b4233", activeforeground="#ffffff",
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#365942", highlightthickness=1,
+            padx=8, pady=2, cursor="hand2", command=lambda: self.set_mode("compare"),
+        )
+
+        self.collapse_btn = tk.Button(
+            top, text="Hide", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=7, pady=2, cursor="hand2", command=self.toggle_collapsed,
+        )
+        self.collapse_btn.pack(side="right")
+
+        self.lightbox_btn = tk.Button(
+            top, text="Lightbox", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=7, pady=2, cursor="hand2", command=self.open_lightbox,
+        )
+        self.lightbox_btn.pack(side="right", padx=(0, 5))
+
+        self.body = tk.Frame(self, bg="#171717")
+        self.body.pack(fill="x")
+
+        self.pair_bar = tk.Frame(self.body, bg="#171717")
+
+        # Main preview stage (245px height for crisp 16:9 viewing)
+        self.stage_frame = tk.Frame(self.body, bg="#111111", height=245)
+        self.stage_frame.pack(fill="x")
+        self.stage_frame.pack_propagate(False)
+
+        self.hero_canvas = tk.Canvas(
+            self.stage_frame, bg="#111111", height=245, highlightthickness=1, highlightbackground="#2b2b2b",
+            bd=0, cursor="hand2",
+        )
+        self.hero_canvas.bind("<Configure>", lambda _e: self._render_hero())
+        self.hero_canvas.bind("<Button-1>", lambda _e: self.open_lightbox())
+
+        self.comparison_slider = _TkComparisonSlider(self.stage_frame, cache, height=245)
+
+        self.caption_var = tk.StringVar(value="")
+        tk.Label(
+            self.body, textvariable=self.caption_var, bg="#171717", fg=MUTED, font=(UI_FONT, 8), anchor="w",
+        ).pack(fill="x", pady=(4, 4))
+
+        # Horizontal scrollable thumbnail strip ("More Images")
+        self.thumb_wrap = tk.Frame(self.body, bg="#171717", height=68)
+        self.thumb_canvas = tk.Canvas(self.thumb_wrap, bg="#171717", height=60, highlightthickness=0, bd=0)
+        self.thumb_scroll = tk.Scrollbar(
+            self.thumb_wrap, orient="horizontal", command=self.thumb_canvas.xview,
+            bg="#171717", troughcolor="#171717", activebackground="#666666", width=7, relief="flat", bd=0,
+        )
+        self.thumb_inner = tk.Frame(self.thumb_canvas, bg="#171717")
+        self.thumb_canvas.create_window((0, 0), window=self.thumb_inner, anchor="nw")
+        self.thumb_canvas.configure(xscrollcommand=self.thumb_scroll.set)
+        self.thumb_canvas.pack(fill="x")
+        self.thumb_scroll.pack(fill="x")
+        self.thumb_inner.bind("<Configure>", lambda _e: self.thumb_canvas.configure(scrollregion=self.thumb_canvas.bbox("all")))
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_media(self, title: str, media: ModMedia | None) -> bool:
+        self._title = title
+        self._gallery_items = list(media.gallery_with_cover()) if media is not None else []
+        self._comparisons = list(media.comparisons) if media is not None else []
+        self._selected_index = 0
+        self._selected_cmp = 0
+
+        for child in self.thumb_inner.winfo_children():
+            child.destroy()
+        self._thumb_refs.clear()
+        self._thumb_widgets.clear()
+
+        for child in self.pair_bar.winfo_children():
+            child.destroy()
+        self._pair_buttons.clear()
+
+        has_content = bool(self._gallery_items or self._comparisons)
+        if not has_content:
+            return False
+
+        for idx, img in enumerate(self._gallery_items):
+            ph = self._cache.get_fitted(img.path, 92, 52, cover=True)
+            if ph is not None:
+                self._thumb_refs.append(ph)
+            lbl = tk.Label(
+                self.thumb_inner,
+                image=ph if ph is not None else "",
+                text="" if ph is not None else img.rel_path[:10],
+                bg="#111111",
+                fg=MUTED,
+                highlightthickness=2,
+                highlightbackground="#303030",
+                bd=0,
+                cursor="hand2",
+            )
+            lbl.pack(side="left", padx=(0, 6), pady=2)
+            lbl.bind("<Button-1>", lambda _e, i=idx: self.select_gallery_index(i))
+            lbl.bind("<Double-Button-1>", lambda _e, i=idx: (self.select_gallery_index(i), self.open_lightbox()))
+            self._thumb_widgets.append(lbl)
+
+        self.thumb_wrap.pack_forget()
+        if len(self._gallery_items) > 1:
+            self.thumb_wrap.pack(fill="x")
+
+        for idx, pair in enumerate(self._comparisons):
+            btn = tk.Button(
+                self.pair_bar, text=pair.title, bg="#1f1f1f", fg="#a8a8a8",
+                activebackground=BTN_ACTIVE, activeforeground="#ffffff",
+                font=(UI_FONT, 8), relief="flat", highlightbackground="#303030", highlightthickness=1,
+                padx=7, pady=1, cursor="hand2", command=lambda i=idx: self.select_comparison_index(i),
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self._pair_buttons.append(btn)
+
+        img_cnt = len(self._gallery_items)
+        self.cover_tab_btn.configure(text=f"Images ({img_cnt})" if img_cnt > 1 else "Cover")
+        self.cover_tab_btn.pack_forget()
+        if img_cnt > 0:
+            self.cover_tab_btn.pack(side="left", padx=(0, 5))
+
+        cmp_cnt = len(self._comparisons)
+        self.compare_tab_btn.pack_forget()
+        if cmp_cnt > 0:
+            self.compare_tab_btn.configure(text=f"Compare ({cmp_cnt})" if cmp_cnt > 1 else "Compare")
+            self.compare_tab_btn.pack(side="left", padx=(0, 5))
+
+        self._mode = "gallery" if self._gallery_items else "compare"
+        self._sync_stage()
+        return True
+
+    def toggle_collapsed(self) -> None:
+        self._collapsed = not self._collapsed
+        if self._collapsed:
+            self.body.pack_forget()
+            self.collapse_btn.configure(text="Show")
+        else:
+            self.body.pack(fill="x")
+            self.collapse_btn.configure(text="Hide")
+
+    def set_mode(self, mode: str) -> None:
+        if mode == "compare" and self._comparisons:
+            self._mode = "compare"
+        elif self._gallery_items:
+            self._mode = "gallery"
+        if self._collapsed:
+            self.toggle_collapsed()
+        self._sync_stage()
+
+    def select_gallery_index(self, index: int) -> None:
+        if 0 <= index < len(self._gallery_items):
+            self._selected_index = index
+            self._mode = "gallery"
+            if self._collapsed:
+                self.toggle_collapsed()
+            self._sync_stage()
+
+    def select_comparison_index(self, index: int) -> None:
+        if 0 <= index < len(self._comparisons):
+            self._selected_cmp = index
+            self._mode = "compare"
+            self._sync_stage()
+
+    def _render_hero(self) -> None:
+        if self._mode != "gallery" or not self._gallery_items:
+            return
+        w = max(240, self.hero_canvas.winfo_width() if self.hero_canvas.winfo_width() > 20 else 560)
+        h = max(140, self.hero_canvas.winfo_height() if self.hero_canvas.winfo_height() > 20 else 245)
+        img = self._gallery_items[self._selected_index]
+        self._hero_photo = self._cache.get_fitted(img.path, w - 4, h - 4)
+        self.hero_canvas.delete("all")
+        if self._hero_photo is not None:
+            self.hero_canvas.create_image(w // 2, h // 2, anchor="center", image=self._hero_photo)
+
+    def _sync_stage(self) -> None:
+        is_cmp = self._mode == "compare" and bool(self._comparisons)
+        self.cover_tab_btn.configure(
+            bg="#2e2e2e" if not is_cmp else "#222222",
+            fg="#f4f4f4" if not is_cmp else "#b8b8b8",
+            highlightbackground="#5e5e5e" if not is_cmp else "#323232",
+        )
+        self.compare_tab_btn.configure(
+            bg="#213227" if is_cmp else "#222222",
+            fg="#dff2e4" if is_cmp else "#9ecfa9",
+            highlightbackground="#588a68" if is_cmp else "#365942",
+        )
+
+        self.pair_bar.pack_forget()
+        if is_cmp and len(self._comparisons) > 1:
+            self.pair_bar.pack(fill="x", pady=(0, 5), before=self.stage_frame)
+        for idx, pbtn in enumerate(self._pair_buttons):
+            active = idx == self._selected_cmp
+            pbtn.configure(
+                bg="#233328" if active else "#1f1f1f",
+                fg="#d7eedd" if active else "#a8a8a8",
+                highlightbackground="#4f7d5e" if active else "#303030",
+            )
+
+        for idx, tw in enumerate(self._thumb_widgets):
+            active = (not is_cmp) and idx == self._selected_index
+            tw.configure(highlightbackground=GOOD if active else "#303030")
+
+        self.hero_canvas.pack_forget()
+        self.comparison_slider.pack_forget()
+        if is_cmp:
+            pair = self._comparisons[self._selected_cmp]
+            self.comparison_slider.pack(fill="both", expand=True)
+            self.comparison_slider.set_pair(pair, reset_ratio=True)
+            self.caption_var.set(f"{pair.title}  ·  Drag divider or press ← / → ({pair.before_label} vs {pair.after_label})")
+        elif self._gallery_items:
+            img = self._gallery_items[self._selected_index]
+            self.hero_canvas.pack(fill="both", expand=True)
+            self._render_hero()
+            cap = img.caption or img.rel_path
+            self.caption_var.set(f"{cap}  ({self._selected_index + 1} / {len(self._gallery_items)})")
+
+    def create_lightbox(self, *, start_banner: Path | None = None) -> TkMediaLightbox | None:
+        items = list(self._gallery_items)
+        start_idx = self._selected_index
+        mode = self._mode
+        if start_banner is not None:
+            banner_item = GalleryImage(path=start_banner, rel_path=start_banner.name, caption=f"{self._title} — Banner")
+            items = [banner_item] + items
+            start_idx = 0
+            mode = "gallery"
+        if not items and not self._comparisons:
+            return None
+        return TkMediaLightbox(
+            self._root_win,
+            self._title or "Media Viewer",
+            items,
+            self._comparisons,
+            self._cache,
+            start_mode=mode,
+            start_index=start_idx,
+            start_comparison=self._selected_cmp,
+        )
+
+    def open_lightbox(self) -> None:
+        dlg = self.create_lightbox()
+        if dlg is not None:
+            dlg.win.grab_set()
+            self._root_win.wait_window(dlg.win)
 
 
 class TkConfigEditorDialog:
@@ -350,9 +1168,14 @@ class TkLoaderApp:
         self._row_widgets: dict[str, tuple[tk.Frame, tk.Checkbutton, tk.Label, tk.Label]] = {}
         self.health_action_buttons: dict[str, tk.Button] = {}
         self._overlay_conflict_items: list[dict] = []
+        self._img_cache = _TkImageCache(root)
+        self._loader_media: ModMedia | None = load_loader_media(self.loader_dir)
+        self._active_banner_path: Path | None = None
+        self._banner_photo: tk.PhotoImage | None = None
+        self._active_media_key: tuple[str, int] | None = None
 
         root.title("Dirt Town Native Mod Loader")
-        root.geometry("1060x720")
+        root.geometry("1120x780")
         root.minsize(780, 580)
         root.configure(bg=BG)
 
@@ -427,13 +1250,46 @@ class TkLoaderApp:
 
         tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
 
-        # Right Details Pane
-        self._right = tk.Frame(body, bg=SURFACE, padx=16, pady=12)
-        self._right.pack(side="left", fill="both", expand=True)
+        # Right Details Pane inside a borderless scrollable Canvas so media never crushes form/log rows
+        right_wrap = tk.Frame(body, bg=SURFACE)
+        right_wrap.pack(side="left", fill="both", expand=True)
+        self._right_canvas = tk.Canvas(right_wrap, bg=SURFACE, highlightthickness=0, bd=0)
+        self._right_scroll = tk.Scrollbar(
+            right_wrap, orient="vertical", command=self._right_canvas.yview,
+            bg=SURFACE, troughcolor=SURFACE, activebackground="#666666", width=8, relief="flat", bd=0,
+        )
+        self._right = tk.Frame(self._right_canvas, bg=SURFACE, padx=16, pady=12)
+        self._right_window = self._right_canvas.create_window((0, 0), window=self._right, anchor="nw")
+        self._right_canvas.configure(yscrollcommand=self._right_scroll.set)
+        self._right_canvas.pack(side="left", fill="both", expand=True)
+        self._right_scroll.pack(side="right", fill="y")
+        self._right.bind("<Configure>", lambda _e: self._right_canvas.configure(scrollregion=self._right_canvas.bbox("all")))
+        self._right_canvas.bind("<Configure>", lambda e: self._right_canvas.itemconfigure(self._right_window, width=e.width))
+
+        def _on_right_wheel(event) -> None:
+            if getattr(event, "num", None) == 4:
+                self._right_canvas.yview_scroll(-3, "units")
+            elif getattr(event, "num", None) == 5:
+                self._right_canvas.yview_scroll(3, "units")
+            elif getattr(event, "delta", 0):
+                self._right_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self._right_canvas.bind(seq, _on_right_wheel)
+            self._right.bind(seq, _on_right_wheel)
+
+        # Mod / Loader Banner Canvas (packed before _mod_hdr_row when banner exists)
+        self.banner_canvas = tk.Canvas(
+            self._right, bg="#111111", height=140, highlightthickness=1, highlightbackground="#2f2f2f",
+            bd=0, cursor="hand2",
+        )
+        self.banner_canvas.bind("<Configure>", lambda _e: self._render_banner())
+        self.banner_canvas.bind("<Button-1>", lambda _e: self._on_banner_clicked())
 
         # Mod Title Header + Kind Pill + Version Pill + Edit Config Button
-        mod_hdr_row = tk.Frame(self._right, bg=SURFACE)
-        mod_hdr_row.pack(fill="x", pady=(0, 4))
+        self._mod_hdr_row = tk.Frame(self._right, bg=SURFACE)
+        self._mod_hdr_row.pack(fill="x", pady=(0, 4))
+        mod_hdr_row = self._mod_hdr_row
         self.mod_title_var = tk.StringVar(value="Dirt Town Native Mod Loader")
         self.mod_title_lbl = tk.Label(
             mod_hdr_row, textvariable=self.mod_title_var, bg=SURFACE, fg="#f2f2f2",
@@ -463,6 +1319,9 @@ class TkLoaderApp:
             justify="left", anchor="w", wraplength=540,
         )
         self.summary_lbl.pack(fill="x")
+
+        # Nexus-Style Media Showcase (packed before _top_rule when mod provides cover/gallery/comparisons)
+        self.media_showcase = _TkMediaShowcase(self._right, self.root, self._img_cache)
 
         # Contextual Overlay Load Order & Conflict Frame (packed before _top_rule when visible)
         self.overlay_frame = tk.Frame(
@@ -845,6 +1704,53 @@ class TkLoaderApp:
         self._refresh_overlay_panel()
         return True
 
+    def _render_banner(self) -> None:
+        if self._active_banner_path is None:
+            return
+        w = max(320, self.banner_canvas.winfo_width() if self.banner_canvas.winfo_width() > 20 else 680)
+        target_h = max(96, min(196, int(round(w * 372.0 / 1300.0))))
+        if int(self.banner_canvas.cget("height")) != target_h:
+            self.banner_canvas.configure(height=target_h)
+        self._banner_photo = self._img_cache.get_fitted(self._active_banner_path, w - 2, target_h - 2, cover=False)
+        self.banner_canvas.delete("all")
+        if self._banner_photo is not None:
+            self.banner_canvas.create_image(w // 2, target_h // 2, anchor="center", image=self._banner_photo)
+
+    def _on_banner_clicked(self) -> None:
+        if self._active_banner_path is None:
+            return
+        dlg = self.media_showcase.create_lightbox(start_banner=self._active_banner_path)
+        if dlg is not None:
+            dlg.win.grab_set()
+            self.root.wait_window(dlg.win)
+
+    def _refresh_media_panel(self) -> None:
+        mod = self._selected_mod()
+        if mod is not None:
+            title = mod.name
+            media = mod.media
+            key = (mod.id, id(media))
+        else:
+            title = "Dirt Town Native Mod Loader"
+            media = self._loader_media
+            key = ("__loader__", id(media))
+
+        if key == self._active_media_key:
+            return
+        self._active_media_key = key
+
+        banner_path = media.banner if media is not None else None
+        self._active_banner_path = banner_path
+        self.banner_canvas.pack_forget()
+        if banner_path is not None:
+            self.banner_canvas.pack(fill="x", pady=(0, 8), before=self._mod_hdr_row)
+            self._render_banner()
+
+        self.media_showcase.pack_forget()
+        if self.media_showcase.set_media(title, media):
+            before_target = self.overlay_frame if self.overlay_frame.winfo_manager() else self._top_rule
+            self.media_showcase.pack(fill="x", pady=(6, 0), before=before_target)
+
     def _refresh_selected_mod_ui(self) -> None:
         mod = self._selected_mod()
         self.mod_state_pill.pack_forget()
@@ -870,6 +1776,7 @@ class TkLoaderApp:
             self.mod_kind_pill.pack(side="right", padx=(4, 0))
             self.summary_var.set(format_mod_summary(mod, mods=self.mods, enabled_ids=enabled_ids))
         self._refresh_overlay_panel()
+        self._refresh_media_panel()
         self._refresh_config_button()
 
     def _foreign_dll_already_imported(self, game_dir: Path, dll_name: str, kind: str) -> bool:

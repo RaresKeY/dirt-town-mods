@@ -27,5 +27,31 @@
     "multiplayer-optimizations"
   ],
   "conflicts": [],
-  "providers": []
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "Modular Vehicle Packs Showcase"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Zero-Asset Vehicle Framework Runtime Architecture"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Live TyreU Tyre Deflation Shader"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "Coaxial Hydraulic Kinematics (64-Part DAG)"
+      },
+      {
+        "path": "media/shot-05.png",
+        "caption": "Double-Wishbone & Trailing-Arm Articulation"
+      }
+    ]
+  }
 }

@@ -25,6 +25,9 @@ DOCUMENTATION_PNGS = {
     "mods/tow-optimization/tow-chain-benchmarks-v2.png",
     "mods/tow-optimization/tow-chain-benchmarks-v3.png",
 }
+LOADER_MEDIA_PNG_RE = re.compile(
+    r"^(?:loader/media|mods/[a-z0-9][a-z0-9_-]{0,47}/media)/[a-z0-9][a-z0-9._-]{0,63}\.png$"
+)
 
 
 def _generic_audit_tree(repo: Path) -> list[str]:
@@ -42,7 +45,7 @@ def _generic_audit_tree(repo: Path) -> list[str]:
             findings.append(f"{rel}: local-only file must not be tracked in public repo")
             continue
         if path.suffix.lower() in GENERIC_FORBIDDEN_EXTENSIONS:
-            if rel in DOCUMENTATION_PNGS and path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            if (rel in DOCUMENTATION_PNGS or LOADER_MEDIA_PNG_RE.fullmatch(rel)) and path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                 continue
             findings.append(f"{rel}: forbidden tracked binary/media extension {path.suffix}")
             continue

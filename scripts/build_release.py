@@ -232,6 +232,46 @@ def _collect_tree_entries(base_dir: Path, prefix: str) -> dict[str, tuple[bytes,
     return collected
 
 
+def _add_loader_media_entries(loader_dir: Path, entries: dict[str, tuple[bytes, int]]) -> None:
+    media_dir = loader_dir / "media"
+    if not media_dir.is_dir() or media_dir.is_symlink():
+        return
+    for item in sorted(media_dir.iterdir()):
+        if item.is_file() and not item.is_symlink() and item.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".json"}:
+            entries[f"loader/media/{item.name}"] = (item.read_bytes(), 0o644)
+
+
+def _add_mod_media_entries(mod_dir: Path, manifest: dict, entries: dict[str, tuple[bytes, int]]) -> None:
+    raw_media = manifest.get("media")
+    if not isinstance(raw_media, dict):
+        return
+    rels: list[str] = []
+    for key in ("banner", "cover"):
+        val = raw_media.get(key)
+        if isinstance(val, str):
+            rels.append(val)
+    for item in raw_media.get("gallery", []) or []:
+        if isinstance(item, str):
+            rels.append(item)
+        elif isinstance(item, dict) and isinstance(item.get("path"), str):
+            rels.append(item["path"])
+    for item in raw_media.get("comparisons", []) or []:
+        if isinstance(item, dict):
+            for key in ("before", "after"):
+                val = item.get(key)
+                if isinstance(val, str):
+                    rels.append(val)
+    mod_root = mod_dir.resolve()
+    for rel_str in sorted(set(rels)):
+        rel = PurePosixPath(rel_str)
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            raise ValueError(f"Unsafe media path {rel_str!r} in {mod_dir / 'mod.json'}")
+        src = (mod_dir / rel).resolve()
+        if src.is_symlink() or not src.is_file() or not src.is_relative_to(mod_root):
+            raise ValueError(f"Missing or unsafe media file {rel_str!r} in {mod_dir}")
+        entries[rel.as_posix()] = (src.read_bytes(), 0o644)
+
+
 def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
@@ -241,6 +281,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
         "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
+    _add_loader_media_entries(loader_dir, entries)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries.update(collect_sdk_headers(ROOT))
 
@@ -428,6 +469,7 @@ def build_plugin_zip(
     for rel_asset in manifest.get("assets", []):
         asset_path = mod_dir / rel_asset
         file_entries[rel_asset] = (asset_path, stat.S_IMODE(asset_path.stat().st_mode))
+    _add_mod_media_entries(mod_dir, manifest, entries)
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip_with_files(dest, entries, file_entries)
@@ -563,6 +605,7 @@ def build_shader_pack_zip(
         list(entries.keys()),
         allow_single_build_dev=allow_single_build_dev,
     )
+    _add_mod_media_entries(mod_dir, manifest, entries)
 
     file_entries: dict[str, tuple[Path, int]] = {}
     if atlas_path is not None:
@@ -715,6 +758,7 @@ def build_all_mods_bundle_zip(
         "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
+    _add_loader_media_entries(loader_dir, entries)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries.update(collect_sdk_headers(ROOT))
 

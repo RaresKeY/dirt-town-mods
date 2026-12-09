@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "Desktop Mod Loader v0.5.0 Dark UI"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Windows Portable Edition (No Python Required)"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Composable In-Game MOD SETTINGS Panel"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "Runtime Host & Public Modder API Architecture"
+      }
+    ]
+  }
+}
