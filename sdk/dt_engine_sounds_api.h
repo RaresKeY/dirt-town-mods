@@ -126,7 +126,7 @@ typedef struct DtEngineSoundsApi {
     /* Acquire a polyphonic engine voice (1..40) bound to a built-in or registered profile ID.
      * Built-in profiles: utv_turbo_i3, utv_vtwin, hauler_diesel, dozer_diesel,
      * excavator_diesel, medium_loader, truck_v8, bandvagn_v6, dirtbike_2t, snowmobile_2t,
-     * tractor_diesel.
+     * tractor_diesel, dirtbike_450_4t, dozer_liebherr_v8.
      * Returns handle > 0 on success, or 0 if pool exhausted / unknown profile. */
     uint32_t (*acquire_voice)(const char* profile_id);
     void (*release_voice)(uint32_t handle);

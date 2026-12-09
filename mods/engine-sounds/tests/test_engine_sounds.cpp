@@ -56,9 +56,9 @@ static void load_real_bank(const std::string& dir, dt_eng_mod::EngineWavBank& ba
 int main() {
     static dt_eng_mod::EngineVoicePool pool{};
     pool.init_builtin_profiles();
-    assert(pool.profile_count == 11u);
+    assert(pool.profile_count == 13u);
 
-    // 1) Verify all 10 built-in WAV banks (170 WAVs) parse cleanly & bind all 11 built-in profiles
+    // 1) Verify all 12 built-in WAV banks (204 WAVs) parse cleanly & bind all 13 built-in profiles
     std::vector<std::vector<uint8_t>> wav_storage;
     for (uint32_t i = 0; i < pool.profile_count; ++i) {
         if (pool.profiles[i].bank_dir[0] != '\0') {
@@ -71,7 +71,7 @@ int main() {
         }
         assert(pool.profiles[i].bank.loaded);
     }
-    std::printf("[PASS] All 10 built-in 48 kHz engine WAV banks (170 WAVs) bound across 11 profiles\n");
+    std::printf("[PASS] All 12 built-in 48 kHz engine WAV banks (204 WAVs) bound across 13 profiles\n");
 
     // 1b) Load all 5 shared undercarriage ground-contact WAVs (Moto/Offroad/Heavy Tires + Rubber/Steel Tracks)
     {
@@ -151,7 +151,7 @@ int main() {
     custom_cfg.has_turbo = 1u;
     // Register placeholder unloaded profile, acquire a voice, then upgrade cleanly with a loaded bank!
     assert(pool.register_custom_profile("skidsteer_custom", "", custom_cfg, nullptr));
-    assert(pool.profile_count == 12u);
+    assert(pool.profile_count == 14u);
     uint32_t h_upgrade = pool.acquire_voice("skidsteer_custom");
     assert(h_upgrade != 0u);
     uint32_t uslot = 0u, ugen = 0u;
@@ -159,7 +159,7 @@ int main() {
     assert(pool.voices[uslot].mixer.idle_ext.clip.samples == nullptr);
     // Upgrade existing unloaded profile -> succeeds and rebinds active voice immediately!
     assert(pool.register_custom_profile("skidsteer_custom", "upgraded_dir", custom_cfg, &pool.profiles[3].bank));
-    assert(pool.profile_count == 12u);
+    assert(pool.profile_count == 14u);
     assert(pool.voices[uslot].mixer.idle_ext.clip.samples != nullptr);
     // Once loaded, duplicate registrations MUST be rejected!
     assert(!pool.register_custom_profile("skidsteer_custom", "dup_dir", custom_cfg, &pool.profiles[3].bank));
@@ -248,6 +248,45 @@ int main() {
     }
     assert(min_g < max_g);
     pool.release_voice(h_hauler);
+
+    // 7b) Verify 450cc 4-stroke motocross single (dirtbike_450_4t) high-RPM 5-gear pull
+    {
+        uint32_t h_mx = pool.acquire_voice("dirtbike_450_4t");
+        assert(h_mx != 0u);
+        DtEngineVoiceInput mi{};
+        mi.dt = 1.0f / 60.0f; mi.throttle = 1.0f; mi.external_load = 0.14f;
+        mi.override_speed_mps = -1.0f; mi.gear_mode = 2u; mi.running_hint = 1u; mi.active = 1u;
+        float peak_rpm = 0.0f;
+        int32_t mx_max_g = 1;
+        for (int s = 0; s < 240; ++s) {
+            pool.update_voice(h_mx, mi);
+            DtEngineVoiceTelemetry t{};
+            pool.get_voice_telemetry(h_mx, t);
+            if (t.rpm > peak_rpm) peak_rpm = t.rpm;
+            if (t.current_gear > mx_max_g) mx_max_g = t.current_gear;
+        }
+        assert(peak_rpm > 9500.0f && mx_max_g >= 3);
+        pool.release_voice(h_mx);
+    }
+
+    // 7c) Verify hydrostatic V8 turbo crawler dozer (dozer_liebherr_v8) steady governed RPM & turbo boost swell
+    {
+        uint32_t h_dz = pool.acquire_voice("dozer_liebherr_v8");
+        assert(h_dz != 0u);
+        DtEngineVoiceInput di{};
+        di.dt = 1.0f / 60.0f; di.throttle = 0.94f; di.external_load = 0.90f;
+        di.override_speed_mps = -1.0f; di.gear_mode = 2u; di.running_hint = 1u; di.active = 1u;
+        float max_rpm = 0.0f, max_boost = 0.0f;
+        for (int s = 0; s < 180; ++s) {
+            pool.update_voice(h_dz, di);
+            DtEngineVoiceTelemetry t{};
+            pool.get_voice_telemetry(h_dz, t);
+            if (t.rpm > max_rpm) max_rpm = t.rpm;
+            if (t.boost_psi > max_boost) max_boost = t.boost_psi;
+        }
+        assert(max_rpm >= 1320.0f && max_rpm <= 1700.0f && max_boost >= 16.0f);
+        pool.release_voice(h_dz);
+    }
 
     // 8) Verify single-stage 1/d^2 distance attenuation (not 1/d^4!) & surface_gravel sensitivity
     uint32_t h_buggy = pool.acquire_voice("utv_turbo_i3");

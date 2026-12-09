@@ -4,8 +4,9 @@
  * Supports Steam App 5275590 Builds 27184849 and 27140130.
  *
  * Capabilities:
- *   1. Loads 10 original clean-room 48 kHz mono PCM16 engine WAV banks (170 WAVs) from assets/audio/
- *      backing 11 calibrated built-in profiles (including 4-speed wheeled tractor & 6-speed dirtbike).
+ *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
+ *      wheeled/tracked undercarriage WAVs) from assets/audio/ backing 13 calibrated built-in
+ *      profiles (including 4-speed wheeled tractor, 6-speed dirtbike, motocross 450 & V8 dozer).
  *   2. Runs a 40-voice polyphonic stereo 3D engine synthesizer (CVT / PowershiftAuto / HydrostaticGovernor)
  *      with equal-power panning, bounded Doppler (+/- 12%), and click-free mute over an independent
  *      stereo SDL3 AudioStream (zero CRT, zero audio-thread allocs).

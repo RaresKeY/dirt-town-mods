@@ -3,8 +3,9 @@
  *
  * Pure freestanding C++20 runtime shared between engine_sounds.dll and host ASan+UBSan tests.
  * Supports:
- *   - 11 built-in 48 kHz engine profiles (backed by 10 clean-room WAV banks) matching Dirt Town
- *     machine configs + off-road UTVs
+ *   - 13 built-in 48 kHz engine profiles (backed by 12 clean-room WAV banks + 5 shared
+ *     wheeled/tracked undercarriage WAVs) matching Dirt Town machine configs, off-road UTVs,
+ *     motocross 450 & hydrostatic V8 dozer
  *   - Additional third-party custom WAV banks registered at runtime via DtEngineSoundsApi
  *   - 40 concurrent voice slots (32 stock mirrors + 8 custom service vehicles)
  *   - Closest-12 distance-priority stereo 3D mixing with equal-power panning, bounded Doppler
@@ -592,6 +593,34 @@ struct EngineVoicePool {
             c.shift_up_frac = 0.91f; c.shift_cut_s = 0.20f;
             c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::HeavyTires;
             add("tractor_diesel", c, "dozer_diesel");
+        }
+        // 11: dirtbike_450_4t (5-speed 450cc 4-stroke motocross single thumper)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 2000.0f; c.mid_anchor_rpm = 5000.0f; c.high_anchor_rpm = 9600.0f; c.redline_rpm = 11200.0f;
+            c.crank_rpm = 460.0f; c.cvt_engage_rpm = 2700.0f; c.cvt_shift_rpm = 10400.0f; c.top_speed_mps = 36.5f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 17.5f; c.engine_brake_rate = 5.8f;
+            c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 5;
+            c.gear_ratios[0] = 2.45f; c.gear_ratios[1] = 1.92f; c.gear_ratios[2] = 1.54f;
+            c.gear_ratios[3] = 1.26f; c.gear_ratios[4] = 1.04f;
+            c.shift_up_frac = 0.93f; c.shift_cut_s = 0.08f;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::MotoTires;
+            c.surface_full_speed_mps = 24.0f; c.surface_gain_scale = 1.0f;
+            add("dirtbike_450_4t", c);
+        }
+        // 12: dozer_liebherr_v8 (Heavy hydrostatic V8 turbo crawler dozer — chugging 800 RPM idle, cavernous muffler & breathy turbo wind-up)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 800.0f; c.mid_anchor_rpm = 1200.0f; c.high_anchor_rpm = 1560.0f; c.redline_rpm = 1680.0f;
+            c.crank_rpm = 225.0f; c.cvt_engage_rpm = 1340.0f; c.cvt_shift_rpm = 1560.0f; c.top_speed_mps = 3.4f;
+            c.max_boost_psi = 26.0f; c.turbo_spool_rate = 1.55f; c.spool_up_rate = 3.4f; c.engine_brake_rate = 2.4f;
+            c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::HydrostaticGovernor;
+            c.num_gears = 2; c.gear_ratios[0] = 2.2f; c.gear_ratios[1] = 1.2f;
+            c.shift_up_frac = 0.94f; c.shift_cut_s = 0.16f; c.load_rpm_surge = 155.0f;
+            c.running_gear = dt_eng::RunningGear::Tracks; c.default_contact = dt_eng::ContactKind::SteelTracks;
+            c.surface_full_speed_mps = 2.6f; c.surface_gain_scale = 0.92f;
+            add("dozer_liebherr_v8", c);
         }
     }
 

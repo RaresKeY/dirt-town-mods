@@ -24,7 +24,7 @@ class TestVehicleAndAudioMods(unittest.TestCase):
         mod_dir = ROOT / "mods" / "engine-sounds"
         meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
         assets = meta["assets"]
-        self.assertEqual(len(assets), 175)
+        self.assertEqual(len(assets), 209)
         self.assertLess((mod_dir / "mod.json").stat().st_size, 16384)
         for rel in assets:
             wav_path = mod_dir / rel
