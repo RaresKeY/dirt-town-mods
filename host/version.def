@@ -17,3 +17,6 @@ EXPORTS
     VerLanguageNameW=dt_proxy_14 @15
     VerQueryValueA=dt_proxy_15 @16
     VerQueryValueW=dt_proxy_16 @17
+    ModLoaderApi @18
+    ModLoaderNoticeBottom @19
+    ModLoaderVersion @20

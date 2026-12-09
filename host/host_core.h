@@ -33,6 +33,31 @@ constexpr size_t kConfigCapacity = 16384;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
+constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
+constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+enum class PluginRoot : uint8_t {
+    Mods = 0u,    // <game_dir>/mods/<id>
+    DtMods = 1u,  // <game_dir>/dt_mods/<id>
+};
+
+inline const char* plugin_root_dirname(PluginRoot root) {
+    return root == PluginRoot::DtMods ? "dt_mods" : "mods";
+}
+
+enum class PluginAddResult : uint8_t {
+    Added = 0u,
+    ReplacedByHigherPrecedence = 1u,
+    SkippedDuplicate = 2u,
+    CapacityReached = 3u,
+};
+
+enum class ChainloadState : uint8_t {
+    Pending = 0u,
+    Loaded = 1u,
+    Failed = 2u,
+};
+
 enum class SkipReason : uint8_t {
     None = 0u,
     Disabled = 1u,
@@ -54,6 +79,7 @@ struct DiscoveredPlugin {
     char requires_list[1024];
     char recommended_list[512];
     int32_t priority;
+    PluginRoot root;          // Discovery root (dt_mods/ takes precedence over mods/)
     bool enabled;             // Configured choice (preserved for F6 UI)
     bool allow_unknown_build;
     bool runtime_active;      // True only after dt_mod_init returns DT_MOD_OK
@@ -437,7 +463,12 @@ inline bool json_array_contains_string(const char* raw_array, const char* needle
 
 /* Parse a discovered plugin's mod.json into `out`. Returns false if not a native plugin
  * (e.g. shader pack with no plugin.dll) or if manifest fields are invalid/truncated. */
-inline bool parse_plugin_manifest(const char* json_text, const char* dir_id, DiscoveredPlugin& out) {
+inline bool parse_plugin_manifest(
+    const char* json_text,
+    const char* dir_id,
+    DiscoveredPlugin& out,
+    PluginRoot root = PluginRoot::Mods
+) {
     if (!json_text || !dir_id || !is_safe_segment(dir_id))
         return false;
     const char* plugin_obj = find_json_member(json_text, "plugin");
@@ -474,10 +505,76 @@ inline bool parse_plugin_manifest(const char* json_text, const char* dir_id, Dis
     if (!extract_json_int32_in(plugin_obj, "priority", prio))
         prio = 50;
     out.priority = prio;
+    out.root = root;
     out.enabled = true;
     out.runtime_active = false;
     out.skip_reason = SkipReason::None;
     return true;
+}
+
+/* Add a discovered plugin to `mods[0..count-1]`, deduplicating by id (case-insensitively).
+ * Entries from PluginRoot::DtMods always win over PluginRoot::Mods regardless of scan order. */
+inline PluginAddResult add_discovered_plugin(
+    DiscoveredPlugin* mods,
+    size_t& count,
+    const DiscoveredPlugin& candidate,
+    size_t capacity = kMaxMods
+) {
+    if (!mods || !candidate.id[0])
+        return PluginAddResult::SkippedDuplicate;
+    for (size_t i = 0; i < count; ++i) {
+        if (cstr_eq_ci(mods[i].id, candidate.id)) {
+            if (candidate.root == PluginRoot::DtMods && mods[i].root != PluginRoot::DtMods) {
+                mods[i] = candidate;
+                return PluginAddResult::ReplacedByHigherPrecedence;
+            }
+            return PluginAddResult::SkippedDuplicate;
+        }
+    }
+    if (count >= capacity)
+        return PluginAddResult::CapacityReached;
+    mods[count++] = candidate;
+    return PluginAddResult::Added;
+}
+
+inline bool format_plugin_mod_dir(
+    const char* game_dir,
+    const DiscoveredPlugin& plugin,
+    char* out,
+    size_t cap
+) {
+    if (!game_dir || !out || !cap || !is_safe_segment(plugin.id))
+        return false;
+    out[0] = '\0';
+    return cstr_append(out, cap, game_dir)
+        && cstr_append(out, cap, "\\")
+        && cstr_append(out, cap, plugin_root_dirname(plugin.root))
+        && cstr_append(out, cap, "\\")
+        && cstr_append(out, cap, plugin.id);
+}
+
+inline bool format_plugin_dll_path(
+    const char* mod_dir,
+    const DiscoveredPlugin& plugin,
+    char* out,
+    size_t cap
+) {
+    if (!mod_dir || !mod_dir[0] || !out || !cap || !is_safe_segment(plugin.dll_rel))
+        return false;
+    out[0] = '\0';
+    return cstr_append(out, cap, mod_dir)
+        && cstr_append(out, cap, "\\")
+        && cstr_append(out, cap, plugin.dll_rel);
+}
+
+inline const char* resolve_known_build_id(const char* exe_sha256) {
+    if (!exe_sha256 || !exe_sha256[0])
+        return "unknown";
+    if (cstr_eq(exe_sha256, kStockBuild27184849Sha))
+        return "27184849";
+    if (cstr_eq(exe_sha256, kStockBuild27140130Sha))
+        return "27140130";
+    return "unknown";
 }
 
 inline bool plugin_supports_exe(const DiscoveredPlugin& p, const char* exe_sha256) {
@@ -626,6 +723,41 @@ struct ChainloadList {
         }
     }
 };
+
+/* Pure chainload symbol lookup shared by version.dll dynamic forwarders and native unit tests.
+ * Uses stored handles when available and falls back to `fallback_get_module` only while an
+ * entry is still Pending (e.g. worker threads querying during LoadLibraryExW), rejecting
+ * `self_module` and `self_fn` to eliminate any possibility of self-recursion. */
+template <typename LoadStateFn, typename LoadHandleFn, typename FallbackModuleFn, typename GetProcFn>
+inline void* resolve_chainload_symbol(
+    const ChainloadList& list,
+    size_t ready_count,
+    const void* self_module,
+    const char* symbol_name,
+    const void* self_fn,
+    LoadStateFn&& load_state,
+    LoadHandleFn&& load_handle,
+    FallbackModuleFn&& fallback_get_module,
+    GetProcFn&& get_proc
+) {
+    if (!symbol_name || !symbol_name[0])
+        return nullptr;
+    const size_t limit = (ready_count < kMaxChainloads) ? ready_count : kMaxChainloads;
+    for (size_t i = 0; i < limit; ++i) {
+        const ChainloadState state = load_state(i);
+        if (state == ChainloadState::Failed)
+            continue;
+        void* mod = load_handle(i);
+        if (!mod && state == ChainloadState::Pending)
+            mod = fallback_get_module(list.names[i]);
+        if (!mod || mod == self_module)
+            continue;
+        void* proc = get_proc(mod, symbol_name);
+        if (proc && proc != self_fn)
+            return proc;
+    }
+    return nullptr;
+}
 
 inline void parse_dt_mods_toml(
     const char* text,

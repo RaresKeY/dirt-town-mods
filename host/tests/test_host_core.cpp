@@ -369,6 +369,15 @@ static void test_chainload_toml_parsing_and_safety() {
     assert(cstr_eq(chain.names[0], "dt_chainload_version.dll"));
     assert(cstr_eq(chain.names[1], "extra_proxy.dll"));
 
+    // Reject too-short ".dll", hidden leading dot, and oversized names
+    assert(!is_safe_chainload_dll(".dll"));
+    assert(!is_safe_chainload_dll(".hidden.dll"));
+    char too_long[kMaxChainloadName + 16];
+    std::memset(too_long, 'a', sizeof(too_long) - 5);
+    std::memcpy(too_long + sizeof(too_long) - 5, ".dll", 5);
+    assert(!is_safe_chainload_dll(too_long));
+    assert(is_safe_chainload_dll("a.dll"));
+
     // Capacity bound (kMaxChainloads = 8)
     for (int i = 0; i < 16; ++i) {
         char buf[32];
@@ -377,6 +386,249 @@ static void test_chainload_toml_parsing_and_safety() {
     }
     assert(chain.count == kMaxChainloads);
     std::printf("[PASS] test_chainload_toml_parsing_and_safety\n");
+}
+
+static void test_dual_root_discovery_and_paths() {
+    DiscoveredPlugin mods[kMaxMods]{};
+    size_t count = 0;
+
+    // 1. Scan dt_mods/ first: asset-overlay (prio 90) and dlss (prio 50)
+    DiscoveredPlugin dt_overlay{};
+    assert(parse_plugin_manifest(
+        R"json({"name":"Asset Overlay (dt_mods)","allow_unknown_build":true,"plugin":{"dll":"asset_overlay.dll","priority":90}})json",
+        "asset-overlay", dt_overlay, PluginRoot::DtMods));
+    assert(dt_overlay.root == PluginRoot::DtMods);
+    assert(add_discovered_plugin(mods, count, dt_overlay) == PluginAddResult::Added);
+
+    DiscoveredPlugin dt_dlss{};
+    assert(parse_plugin_manifest(
+        R"json({"name":"DLSS (dt_mods)","plugin":{"dll":"dlss.dll","priority":50}})json",
+        "dlss", dt_dlss, PluginRoot::DtMods));
+    assert(add_discovered_plugin(mods, count, dt_dlss) == PluginAddResult::Added);
+
+    // 2. Scan legacy mods/ second: duplicate id (exact and case-variant) MUST lose to dt_mods/
+    DiscoveredPlugin legacy_overlay{};
+    assert(parse_plugin_manifest(
+        R"json({"name":"Asset Overlay (legacy)","plugin":{"dll":"old_overlay.dll","priority":10}})json",
+        "asset-overlay", legacy_overlay, PluginRoot::Mods));
+    assert(legacy_overlay.root == PluginRoot::Mods);
+    assert(add_discovered_plugin(mods, count, legacy_overlay) == PluginAddResult::SkippedDuplicate);
+
+    DiscoveredPlugin legacy_dlss_case{};
+    assert(parse_plugin_manifest(
+        R"json({"name":"DLSS (legacy upper)","plugin":{"dll":"old_dlss.dll","priority":10}})json",
+        "DLSS", legacy_dlss_case, PluginRoot::Mods));
+    assert(add_discovered_plugin(mods, count, legacy_dlss_case) == PluginAddResult::SkippedDuplicate);
+
+    // 3. Unique manual-install plugin in mods/ MUST still load cleanly
+    DiscoveredPlugin legacy_manual{};
+    assert(parse_plugin_manifest(
+        R"({"name":"Manual Outlines","plugin":{"dll":"outlines.dll","priority":70}})",
+        "outlines", legacy_manual, PluginRoot::Mods));
+    assert(add_discovered_plugin(mods, count, legacy_manual) == PluginAddResult::Added);
+    assert(count == 3u);
+
+    // 4. Reverse-order addition: if mods/ was added first, dt_mods/ still replaces it (even at capacity)
+    DiscoveredPlugin small_buf[2]{};
+    size_t small_n = 0;
+    DiscoveredPlugin m_first{};
+    assert(parse_plugin_manifest(R"({"name":"Old","plugin":{"dll":"old.dll","priority":10}})", "foo", m_first, PluginRoot::Mods));
+    DiscoveredPlugin m_other{};
+    assert(parse_plugin_manifest(R"({"name":"Bar","plugin":{"dll":"bar.dll","priority":20}})", "bar", m_other, PluginRoot::Mods));
+    DiscoveredPlugin m_dt{};
+    assert(parse_plugin_manifest(R"({"name":"New","plugin":{"dll":"new.dll","priority":80}})", "foo", m_dt, PluginRoot::DtMods));
+    DiscoveredPlugin m_third{};
+    assert(parse_plugin_manifest(R"({"name":"Baz","plugin":{"dll":"baz.dll","priority":30}})", "baz", m_third, PluginRoot::DtMods));
+    assert(add_discovered_plugin(small_buf, small_n, m_first, 2u) == PluginAddResult::Added);
+    assert(add_discovered_plugin(small_buf, small_n, m_other, 2u) == PluginAddResult::Added);
+    assert(add_discovered_plugin(small_buf, small_n, m_dt, 2u) == PluginAddResult::ReplacedByHigherPrecedence);
+    assert(small_n == 2u && small_buf[0].root == PluginRoot::DtMods && cstr_eq(small_buf[0].dll_rel, "new.dll"));
+    assert(add_discovered_plugin(small_buf, small_n, m_third, 2u) == PluginAddResult::CapacityReached);
+
+    // 5. After priority sorting in plan_plugin_load_order, each plugin retains its exact root & resolved paths
+    size_t order[kMaxMods]{};
+    const size_t planned = plan_plugin_load_order(mods, count, kStockBuild27184849Sha, order, kMaxMods);
+    assert(planned == 3u);
+    assert(cstr_eq(mods[order[0]].id, "asset-overlay") && mods[order[0]].root == PluginRoot::DtMods);
+    assert(cstr_eq(mods[order[1]].id, "outlines") && mods[order[1]].root == PluginRoot::Mods);
+    assert(cstr_eq(mods[order[2]].id, "dlss") && mods[order[2]].root == PluginRoot::DtMods);
+
+    char mod_dir[kMaxPath]{};
+    char dll_path[kMaxPath]{};
+    assert(format_plugin_mod_dir("C:\\Games\\Dirt Town", mods[order[0]], mod_dir, sizeof(mod_dir)));
+    assert(cstr_eq(mod_dir, "C:\\Games\\Dirt Town\\dt_mods\\asset-overlay"));
+    assert(format_plugin_dll_path(mod_dir, mods[order[0]], dll_path, sizeof(dll_path)));
+    assert(cstr_eq(dll_path, "C:\\Games\\Dirt Town\\dt_mods\\asset-overlay\\asset_overlay.dll"));
+
+    assert(format_plugin_mod_dir("C:\\Games\\Dirt Town", mods[order[1]], mod_dir, sizeof(mod_dir)));
+    assert(cstr_eq(mod_dir, "C:\\Games\\Dirt Town\\mods\\outlines"));
+    assert(format_plugin_dll_path(mod_dir, mods[order[1]], dll_path, sizeof(dll_path)));
+    assert(cstr_eq(dll_path, "C:\\Games\\Dirt Town\\mods\\outlines\\outlines.dll"));
+
+    // Buffer overflow fail-closed check
+    char tiny[12]{};
+    assert(!format_plugin_mod_dir("C:\\Games\\Dirt Town", mods[order[0]], tiny, sizeof(tiny)));
+    assert(!format_plugin_dll_path(mod_dir, mods[order[0]], tiny, sizeof(tiny)));
+
+    std::printf("[PASS] test_dual_root_discovery_and_paths\n");
+}
+
+static void test_unknown_build_survival() {
+    // Known vs unknown build ID resolution
+    assert(cstr_eq(resolve_known_build_id(kStockBuild27184849Sha), "27184849"));
+    assert(cstr_eq(resolve_known_build_id(kStockBuild27140130Sha), "27140130"));
+    constexpr char kFutureUnknownSha[] = "6567e33bb70c0000000000000000000000000000000000000000000000000000";
+    assert(cstr_eq(resolve_known_build_id(kFutureUnknownSha), "unknown"));
+    assert(cstr_eq(resolve_known_build_id(""), "unknown"));
+    assert(cstr_eq(resolve_known_build_id(nullptr), "unknown"));
+
+    DiscoveredPlugin mods[5]{};
+    // Pinned plugin (allow_unknown_build = false): must skip cleanly with UnsupportedBuild
+    assert(parse_plugin_manifest(
+        R"({"name":"Pinned","steam_build_id":"27184849","stock_exe_sha256":"7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140","allow_unknown_build":false,"plugin":{"dll":"pinned.dll","priority":95}})",
+        "pinned", mods[0], PluginRoot::DtMods));
+    // Build-tolerant overlay plugin (has pinned hashes + allow_unknown_build = true): must survive!
+    assert(parse_plugin_manifest(
+        R"({"name":"Overlay","steam_build_id":"27184849","stock_exe_sha256":"7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140","supported_exe_sha256":["7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140","2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"],"allow_unknown_build":true,"plugin":{"dll":"overlay.dll","priority":80}})",
+        "asset-overlay", mods[1], PluginRoot::DtMods));
+    // Dependent allow_unknown_build plugin requiring asset-overlay: must survive AFTER asset-overlay
+    assert(parse_plugin_manifest(
+        R"({"name":"Overlay Consumer","allow_unknown_build":true,"requires":["asset-overlay"],"conflicts":["pinned"],"plugin":{"dll":"consumer.dll","priority":90}})",
+        "overlay-consumer", mods[2], PluginRoot::Mods));
+    // allow_unknown_build plugin requiring skipped pinned plugin: must be pruned as MissingRequirement
+    assert(parse_plugin_manifest(
+        R"({"name":"Pinned Addon","allow_unknown_build":true,"requires":["pinned"],"plugin":{"dll":"addon.dll","priority":60}})",
+        "pinned-addon", mods[3], PluginRoot::Mods));
+    // Disabled allow_unknown_build plugin: stays skipped as Disabled
+    assert(parse_plugin_manifest(
+        R"({"name":"Disabled Opt","allow_unknown_build":true,"plugin":{"dll":"dis.dll","priority":40}})",
+        "disabled-opt", mods[4], PluginRoot::Mods));
+
+    ChainloadList chain{};
+    const char* cfg =
+        "[enabled]\n"
+        "\"disabled-opt\" = false\n"
+        "[chainload]\n"
+        "\"dt_chainload_version.dll\" = true\n";
+    parse_dt_mods_toml(cfg, mods, 5, &chain);
+    assert(chain.count == 1u && cstr_eq(chain.names[0], "dt_chainload_version.dll"));
+
+    size_t order[kMaxMods]{};
+    const size_t planned = plan_plugin_load_order(mods, 5, kFutureUnknownSha, order, kMaxMods);
+    assert(planned == 2u);
+    // asset-overlay MUST load before overlay-consumer despite lower priority (80 < 90)
+    assert(cstr_eq(mods[order[0]].id, "asset-overlay"));
+    assert(cstr_eq(mods[order[1]].id, "overlay-consumer"));
+
+    for (size_t i = 0; i < 5; ++i) {
+        if (cstr_eq(mods[i].id, "pinned")) {
+            assert(mods[i].skip_reason == SkipReason::UnsupportedBuild);
+            assert(mods[i].enabled);
+        } else if (cstr_eq(mods[i].id, "pinned-addon")) {
+            assert(mods[i].skip_reason == SkipReason::MissingRequirement);
+            assert(cstr_eq(mods[i].skip_detail, "pinned"));
+        } else if (cstr_eq(mods[i].id, "disabled-opt")) {
+            assert(mods[i].skip_reason == SkipReason::Disabled);
+        } else {
+            assert(mods[i].skip_reason == SkipReason::None);
+        }
+    }
+
+    // Empty hash (if disk read failed) must ALSO load allow_unknown_build plugins and skip pinned ones
+    const size_t planned_empty = plan_plugin_load_order(mods, 5, "", order, kMaxMods);
+    assert(planned_empty == 2u);
+    assert(cstr_eq(mods[order[0]].id, "asset-overlay"));
+    assert(cstr_eq(mods[order[1]].id, "overlay-consumer"));
+
+    // Post-init callback registered by surviving plugin executes cleanly
+    PostInitRegistry post{};
+    int post_fired = 0;
+    assert(post.register_callback([](void* u) { *static_cast<int*>(u) += 1; }, &post_fired) == DT_MOD_OK);
+    for (size_t i = 0; i < post.count; ++i)
+        post.records[i].fn(post.records[i].user_data);
+    assert(post_fired == 1);
+
+    std::printf("[PASS] test_unknown_build_survival\n");
+}
+
+static void test_chainload_forwarding_resolution() {
+    ChainloadList list{};
+    assert(list.add("helper_no_api.dll"));
+    assert(list.add("dt_chainload_version.dll"));
+    assert(list.add("failed_sibling.dll"));
+
+    int self_mod_tag = 0;
+    int helper_mod_tag = 1;
+    int third_party_mod_tag = 2;
+    int self_fn_tag = 10;
+    int api_fn_tag = 11;
+    int notice_fn_tag = 12;
+    int ver_fn_tag = 13;
+
+    ChainloadState states[kMaxChainloads]{
+        ChainloadState::Pending,
+        ChainloadState::Pending,
+        ChainloadState::Pending,
+    };
+    void* handles[kMaxChainloads]{};
+    int fallback_calls = 0;
+
+    auto resolve = [&](size_t ready_count, const char* sym, void* fallback_ret) -> void* {
+        return resolve_chainload_symbol(
+            list,
+            ready_count,
+            &self_mod_tag,
+            sym,
+            &self_fn_tag,
+            [&](size_t i) { return states[i]; },
+            [&](size_t i) { return handles[i]; },
+            [&](const char* name) -> void* {
+                ++fallback_calls;
+                return cstr_eq(name, "dt_chainload_version.dll") ? fallback_ret : nullptr;
+            },
+            [&](void* mod, const char* s) -> void* {
+                if (mod == &third_party_mod_tag) {
+                    if (cstr_eq(s, "ModLoaderApi")) return &api_fn_tag;
+                    if (cstr_eq(s, "ModLoaderNoticeBottom")) return &notice_fn_tag;
+                    if (cstr_eq(s, "ModLoaderVersion")) return &ver_fn_tag;
+                }
+                if (mod == &helper_mod_tag && cstr_eq(s, "ModLoaderApi"))
+                    return &self_fn_tag; // simulate accidental self-pointer -> must be rejected
+                return nullptr;
+            }
+        );
+    };
+
+    // Before ready_count is published, returns nullptr without touching fallback
+    assert(resolve(0u, "ModLoaderApi", &third_party_mod_tag) == nullptr);
+    assert(fallback_calls == 0);
+
+    // Race-free fallback during LoadLibraryExW: handle[1] still null & Pending -> fallback resolves it
+    assert(resolve(3u, "ModLoaderApi", &third_party_mod_tag) == &api_fn_tag);
+    assert(resolve(3u, "ModLoaderNoticeBottom", &third_party_mod_tag) == &notice_fn_tag);
+    assert(resolve(3u, "ModLoaderVersion", &third_party_mod_tag) == &ver_fn_tag);
+    assert(fallback_calls > 0);
+
+    // Self-module returned by fallback must be ignored (no infinite recursion)
+    assert(resolve(3u, "ModLoaderApi", &self_mod_tag) == nullptr);
+
+    // Once loaded handles and failed state are recorded, zero fallback calls occur
+    handles[0] = &helper_mod_tag;
+    states[0] = ChainloadState::Loaded;
+    handles[1] = &third_party_mod_tag;
+    states[1] = ChainloadState::Loaded;
+    handles[2] = nullptr;
+    states[2] = ChainloadState::Failed;
+    fallback_calls = 0;
+
+    // helper_mod_tag's self_fn_tag is rejected, scan continues to index 1 and finds api_fn_tag
+    assert(resolve(3u, "ModLoaderApi", &third_party_mod_tag) == &api_fn_tag);
+    assert(resolve(3u, "ModLoaderNoticeBottom", &third_party_mod_tag) == &notice_fn_tag);
+    assert(resolve(3u, "ModLoaderVersion", &third_party_mod_tag) == &ver_fn_tag);
+    assert(resolve(3u, "NonExistentExport", &third_party_mod_tag) == nullptr);
+    assert(fallback_calls == 0);
+
+    std::printf("[PASS] test_chainload_forwarding_resolution\n");
 }
 
 int main() {
@@ -388,6 +640,9 @@ int main() {
     test_service_registry_and_rollback();
     test_soft_recommended_ordering();
     test_chainload_toml_parsing_and_safety();
+    test_dual_root_discovery_and_paths();
+    test_unknown_build_survival();
+    test_chainload_forwarding_resolution();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

@@ -1,12 +1,16 @@
 /* Dirt Town Native Mod Loader — Runtime Plugin Host (version.dll)
  *
  * Clean-room Win64 freestanding DLL (zero CRT dependencies, zero network imports):
- *   1. Transparently proxies all 17 Windows version.dll exports to System32\version.dll.
+ *   1. Transparently proxies all 17 Windows version.dll exports to System32\version.dll,
+ *      and dynamically forwards third-party chainload exports (ModLoaderApi,
+ *      ModLoaderNoticeBottom, ModLoaderVersion) to loaded [chainload] modules.
  *   2. Hooks dirttown.exe's PE AddressOfEntryPoint inside DllMain (loader-lock safe).
  *   3. Runs dt_host_bootstrap() on the main thread outside loader lock before main(),
  *      restoring the entry point, verifying dirttown.exe's SHA-256, allocating a
- *      near-exe trampoline slab, resolving conflicts/requires/topological load order,
- *      and loading all active mods/<id>/ plugin DLLs with transactional hook rollback.
+ *      near-exe trampoline slab, discovering dt_mods/<id>/ and mods/<id>/ native
+ *      plugins (dt_mods/ winning on duplicate id), resolving conflicts/requires/load
+ *      order (preserving allow_unknown_build plugins on newer builds), invoking
+ *      post_init callbacks, and chainloading configured sibling DLLs.
  */
 
 #include "../sdk/dt_mod_api.h"
@@ -146,9 +150,6 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
-constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
-constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
-
 constexpr uint32_t kGraphicsTailCall27184849Rva = 0x12D99E7u;
 constexpr uint32_t kGraphicsTailTarget27184849Rva = 0x130A2A0u;
 constexpr uint32_t kGraphicsRowHeightOff27184849 = 0xC4u;
@@ -223,6 +224,7 @@ constexpr ModSettingsBuildTable kModSettings27140130 = {
     0x17694C0u,
 };
 
+HMODULE g_self_module = nullptr;
 HMODULE g_real_version = nullptr;
 uint8_t g_saved_ep[14]{};
 bool g_ep_hooked = false;
@@ -263,6 +265,9 @@ bool g_mod_settings_esc_down = false;
 ServiceRegistry g_services{};
 PostInitRegistry g_post_init{};
 ChainloadList g_chainloads{};
+HMODULE g_chainload_handles[kMaxChainloads]{};
+uint8_t g_chainload_states[kMaxChainloads]{};
+size_t g_chainload_ready_count = 0;
 
 void (*g_ms_render_chain[4])() = {};
 void (*g_ms_title_same_line_chain)(float, float) = nullptr;
@@ -1249,12 +1254,139 @@ bool ends_with_dirttown_exe(const char16_t* path) {
     return cstr_eq_ci(base, "dirttown.exe");
 }
 
+void* find_chainload_proc(const char* symbol_name, const void* self_fn) {
+    const size_t ready_count = __atomic_load_n(&g_chainload_ready_count, __ATOMIC_ACQUIRE);
+    return resolve_chainload_symbol(
+        g_chainloads,
+        ready_count,
+        g_self_module,
+        symbol_name,
+        self_fn,
+        [](size_t i) -> ChainloadState {
+            return static_cast<ChainloadState>(__atomic_load_n(&g_chainload_states[i], __ATOMIC_ACQUIRE));
+        },
+        [](size_t i) -> void* {
+            return __atomic_load_n(&g_chainload_handles[i], __ATOMIC_ACQUIRE);
+        },
+        [](const char* dll_name) -> void* {
+            char16_t name_w[kMaxChainloadName];
+            utf8_to_wide(dll_name, name_w, kMaxChainloadName);
+            return GetModuleHandleW(name_w);
+        },
+        [](void* mod, const char* sym) -> void* {
+            return GetProcAddress(static_cast<HMODULE>(mod), sym);
+        }
+    );
+}
+
+void discover_plugins_in_root(PluginRoot root) {
+    const char* root_name = plugin_root_dirname(root);
+    static char pat_u8[kMaxPath];
+    cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
+    cstr_append(pat_u8, sizeof(pat_u8), "\\");
+    cstr_append(pat_u8, sizeof(pat_u8), root_name);
+    cstr_append(pat_u8, sizeof(pat_u8), "\\*");
+    static char16_t pat_w[kMaxPath];
+    utf8_to_wide(pat_u8, pat_w, kMaxPath);
+
+    static Win32FindDataW fd{};
+    HANDLE find = FindFirstFileExW(pat_w, 1u, &fd, 0u, nullptr, 0u);
+    if (find == invalid_handle() || !find)
+        return;
+
+    static char json_buf[kMaxJsonBytes];
+    static char mpath_u8[kMaxPath];
+    static char16_t mpath_w[kMaxPath];
+    static DiscoveredPlugin parsed{};
+    do {
+        if ((fd.attributes & kFileAttrDir) == 0)
+            continue;
+        char dir_id[64];
+        wide_to_utf8(fd.file_name, dir_id, sizeof(dir_id));
+        if (!is_safe_segment(dir_id))
+            continue;
+
+        cstr_copy(mpath_u8, sizeof(mpath_u8), g_game_dir);
+        cstr_append(mpath_u8, sizeof(mpath_u8), "\\");
+        cstr_append(mpath_u8, sizeof(mpath_u8), root_name);
+        cstr_append(mpath_u8, sizeof(mpath_u8), "\\");
+        cstr_append(mpath_u8, sizeof(mpath_u8), dir_id);
+        cstr_append(mpath_u8, sizeof(mpath_u8), "\\mod.json");
+        utf8_to_wide(mpath_u8, mpath_w, kMaxPath);
+
+        size_t jlen = 0;
+        if (!read_file_text_w(mpath_w, json_buf, sizeof(json_buf), jlen) || jlen == 0)
+            continue;
+        if (jlen >= sizeof(json_buf) - 1) {
+            char msg[200];
+            cstr_copy(msg, sizeof(msg), "Skipping oversized mod.json (>16 KiB): ");
+            cstr_append(msg, sizeof(msg), root_name);
+            cstr_append(msg, sizeof(msg), "/");
+            cstr_append(msg, sizeof(msg), dir_id);
+            host_log(DT_LOG_WARN, "host", msg);
+            continue;
+        }
+
+        if (!parse_plugin_manifest(json_buf, dir_id, parsed, root))
+            continue;
+
+        const PluginAddResult add_res = add_discovered_plugin(g_plugins, g_plugin_count, parsed, kMaxMods);
+        if (add_res == PluginAddResult::SkippedDuplicate) {
+            const char* winner_root = root_name;
+            for (size_t k = 0; k < g_plugin_count; ++k) {
+                if (cstr_eq_ci(g_plugins[k].id, parsed.id)) {
+                    winner_root = plugin_root_dirname(g_plugins[k].root);
+                    break;
+                }
+            }
+            char msg[240];
+            cstr_copy(msg, sizeof(msg), "Skipping duplicate plugin '");
+            cstr_append(msg, sizeof(msg), parsed.id);
+            cstr_append(msg, sizeof(msg), "' in ");
+            cstr_append(msg, sizeof(msg), root_name);
+            cstr_append(msg, sizeof(msg), "/ (using ");
+            cstr_append(msg, sizeof(msg), winner_root);
+            cstr_append(msg, sizeof(msg), "/)");
+            host_log(DT_LOG_INFO, "host", msg);
+        } else if (add_res == PluginAddResult::CapacityReached) {
+            char msg[200];
+            cstr_copy(msg, sizeof(msg), "Plugin discovery capacity reached (64); skipping ");
+            cstr_append(msg, sizeof(msg), root_name);
+            cstr_append(msg, sizeof(msg), "/");
+            cstr_append(msg, sizeof(msg), parsed.id);
+            host_log(DT_LOG_WARN, "host", msg);
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+}
+
 } // namespace
 
 extern "C" {
 
 void* dt_version_procs[17]{};
 void* dt_ep_address = nullptr;
+
+const void* ModLoaderApi(int version) {
+    const auto fn = reinterpret_cast<const void* (*)(int)>(
+        find_chainload_proc("ModLoaderApi", reinterpret_cast<const void*>(&ModLoaderApi))
+    );
+    return fn ? fn(version) : nullptr;
+}
+
+float ModLoaderNoticeBottom(void) {
+    const auto fn = reinterpret_cast<float (*)(void)>(
+        find_chainload_proc("ModLoaderNoticeBottom", reinterpret_cast<const void*>(&ModLoaderNoticeBottom))
+    );
+    return fn ? fn() : 0.0f;
+}
+
+const char* ModLoaderVersion(void) {
+    const auto fn = reinterpret_cast<const char* (*)(void)>(
+        find_chainload_proc("ModLoaderVersion", reinterpret_cast<const void*>(&ModLoaderVersion))
+    );
+    return fn ? fn() : nullptr;
+}
 
 void* dt_resolve_version_export(uint32_t idx) {
     if (idx >= 17u)
@@ -1323,91 +1455,63 @@ void dt_host_bootstrap() {
 
     host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.4.2 (ABI v1) starting");
 
-    // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip plugins.
+    // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip pinned plugins
+    //    while allowing allow_unknown_build plugins, post_init callbacks, and [chainload] DLLs.
     if (compute_exe_sha256(exe_path_w, g_exe_sha256)) {
-        if (cstr_eq(g_exe_sha256, kStockBuild27184849Sha))
-            cstr_copy(g_build_id, sizeof(g_build_id), "27184849");
-        else if (cstr_eq(g_exe_sha256, kStockBuild27140130Sha))
-            cstr_copy(g_build_id, sizeof(g_build_id), "27140130");
-        else
-            cstr_copy(g_build_id, sizeof(g_build_id), "unknown");
+        cstr_copy(g_build_id, sizeof(g_build_id), resolve_known_build_id(g_exe_sha256));
         char msg[160];
         cstr_copy(msg, sizeof(msg), "dirttown.exe SHA-256=");
         cstr_append(msg, sizeof(msg), g_exe_sha256);
         cstr_append(msg, sizeof(msg), " build=");
         cstr_append(msg, sizeof(msg), g_build_id);
         host_log(DT_LOG_INFO, "host", msg);
+        if (cstr_eq(g_build_id, "unknown")) {
+            host_log(
+                DT_LOG_WARN,
+                "host",
+                "Unknown dirttown.exe build detected; skipping pinned plugins while keeping allow_unknown_build plugins and [chainload] DLLs active"
+            );
+        }
     } else {
         cstr_copy(g_exe_sha256, sizeof(g_exe_sha256), "");
         cstr_copy(g_build_id, sizeof(g_build_id), "unknown");
-        host_log(DT_LOG_WARN, "host", "Could not hash dirttown.exe on disk");
+        host_log(
+            DT_LOG_WARN,
+            "host",
+            "Could not hash dirttown.exe on disk; skipping pinned plugins while keeping allow_unknown_build plugins and [chainload] DLLs active"
+        );
     }
 
-    if (!allocate_trampoline_slab()) {
-        host_log(DT_LOG_ERROR, "host", "Failed to allocate near-exe trampoline slab; skipping all plugins");
-        return;
+    const bool slab_ok = allocate_trampoline_slab();
+    if (!slab_ok) {
+        host_log(DT_LOG_ERROR, "host", "Failed to allocate near-exe trampoline slab; skipping native plugins ([chainload] remains active)");
     }
 
-    // 5. Discover mods/<id>/mod.json packages (parsing plugin.priority, requires, conflicts cleanly).
-    static char pat_u8[kMaxPath];
-    cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
-    cstr_append(pat_u8, sizeof(pat_u8), "\\mods\\*");
-    static char16_t pat_w[kMaxPath];
-    utf8_to_wide(pat_u8, pat_w, kMaxPath);
-
-    static Win32FindDataW fd{};
-    HANDLE find = FindFirstFileExW(pat_w, 1u, &fd, 0u, nullptr, 0u);
-    if (find != invalid_handle() && find) {
-        static char json_buf[kMaxJsonBytes];
-        static char mpath_u8[kMaxPath];
-        static char16_t mpath_w[kMaxPath];
-        static DiscoveredPlugin parsed{};
-        do {
-            if ((fd.attributes & kFileAttrDir) == 0 || g_plugin_count >= kMaxMods)
-                continue;
-            char dir_id[64];
-            wide_to_utf8(fd.file_name, dir_id, sizeof(dir_id));
-            if (!is_safe_segment(dir_id))
-                continue;
-
-            cstr_copy(mpath_u8, sizeof(mpath_u8), g_game_dir);
-            cstr_append(mpath_u8, sizeof(mpath_u8), "\\mods\\");
-            cstr_append(mpath_u8, sizeof(mpath_u8), dir_id);
-            cstr_append(mpath_u8, sizeof(mpath_u8), "\\mod.json");
-            utf8_to_wide(mpath_u8, mpath_w, kMaxPath);
-
-            size_t jlen = 0;
-            if (!read_file_text_w(mpath_w, json_buf, sizeof(json_buf), jlen) || jlen == 0)
-                continue;
-            if (jlen >= sizeof(json_buf) - 1) {
-                char msg[200];
-                cstr_copy(msg, sizeof(msg), "Skipping oversized mod.json (>16 KiB): ");
-                cstr_append(msg, sizeof(msg), dir_id);
-                host_log(DT_LOG_WARN, "host", msg);
-                continue;
-            }
-
-            if (!parse_plugin_manifest(json_buf, dir_id, parsed))
-                continue;
-            g_plugins[g_plugin_count++] = parsed;
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-    }
+    // 5. Discover native plugins in dual roots: dt_mods/<id>/mod.json first, then mods/<id>/mod.json.
+    //    Deduplicates by id with dt_mods/ taking precedence while preserving legacy mods/ manual installs.
+    g_plugin_count = 0;
+    discover_plugins_in_root(PluginRoot::DtMods);
+    discover_plugins_in_root(PluginRoot::Mods);
 
     // 6. Apply dt_mods.toml enabled/priority/chainload overrides + in-game overlay choices if present.
     g_chainloads.count = 0;
+    for (size_t i = 0; i < kMaxChainloads; ++i) {
+        __atomic_store_n(&g_chainload_handles[i], nullptr, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Pending), __ATOMIC_RELAXED);
+    }
     if (read_base_config(g_base_config_hash)) {
         parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count, &g_chainloads);
         apply_ingame_choices();
     } else {
         host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults");
     }
+    __atomic_store_n(&g_chainload_ready_count, g_chainloads.count, __ATOMIC_RELEASE);
 
     // 7. Resolve conflicts, transitive requires, cycles, and topological load order.
     size_t load_order[kMaxMods]{};
-    const size_t planned_count = plan_plugin_load_order(
-        g_plugins, g_plugin_count, g_exe_sha256, load_order, kMaxMods
-    );
+    const size_t planned_count = slab_ok
+        ? plan_plugin_load_order(g_plugins, g_plugin_count, g_exe_sha256, load_order, kMaxMods)
+        : 0u;
 
     // Log skipped plugins cleanly without mutating their configured `enabled` bit (preserved for F6 UI).
     for (size_t i = 0; i < g_plugin_count; ++i) {
@@ -1422,11 +1526,13 @@ void dt_host_bootstrap() {
             host_log(DT_LOG_INFO, "host", msg);
             break;
         case SkipReason::UnsupportedBuild:
-            cstr_copy(msg, sizeof(msg), "Skipping plugin '");
+            cstr_copy(msg, sizeof(msg), "Skipping pinned plugin '");
             cstr_append(msg, sizeof(msg), p.id);
             cstr_append(msg, sizeof(msg), "': targets build ");
             cstr_append(msg, sizeof(msg), p.req_build[0] ? p.req_build : "other");
-            cstr_append(msg, sizeof(msg), " (running game hash differs)");
+            cstr_append(msg, sizeof(msg), " (running build=");
+            cstr_append(msg, sizeof(msg), g_build_id[0] ? g_build_id : "unknown");
+            cstr_append(msg, sizeof(msg), ", allow_unknown_build=false)");
             host_log(DT_LOG_WARN, "host", msg);
             break;
         case SkipReason::Conflict:
@@ -1481,9 +1587,11 @@ void dt_host_bootstrap() {
         }
 
         char* mod_dir = g_plugin_mod_dirs[idx];
-        cstr_copy(mod_dir, kMaxPath, g_game_dir);
-        cstr_append(mod_dir, kMaxPath, "\\mods\\");
-        cstr_append(mod_dir, kMaxPath, p.id);
+        if (!format_plugin_mod_dir(g_game_dir, p, mod_dir, kMaxPath)) {
+            p.skip_reason = SkipReason::InitFailed;
+            host_log(DT_LOG_ERROR, "host", "Plugin mod_dir path exceeded buffer limit");
+            continue;
+        }
 
         auto& api = g_plugin_apis[idx];
         memset(&api, 0, sizeof(api));
@@ -1510,9 +1618,11 @@ void dt_host_bootstrap() {
         api.register_post_init = api_register_post_init;
 
         static char dll_u8[kMaxPath];
-        cstr_copy(dll_u8, sizeof(dll_u8), mod_dir);
-        cstr_append(dll_u8, sizeof(dll_u8), "\\");
-        cstr_append(dll_u8, sizeof(dll_u8), p.dll_rel);
+        if (!format_plugin_dll_path(mod_dir, p, dll_u8, sizeof(dll_u8))) {
+            p.skip_reason = SkipReason::InitFailed;
+            host_log(DT_LOG_ERROR, "host", "Plugin DLL path exceeded buffer limit");
+            continue;
+        }
         static char16_t dll_w[kMaxPath];
         utf8_to_wide(dll_u8, dll_w, kMaxPath);
 
@@ -1550,10 +1660,12 @@ void dt_host_bootstrap() {
             p.skip_reason = SkipReason::InitFailed;
         }
 
-        char msg[220];
+        char msg[240];
         cstr_copy(msg, sizeof(msg), "Plugin '");
         cstr_append(msg, sizeof(msg), p.name);
         cstr_append(msg, sizeof(msg), "' (");
+        cstr_append(msg, sizeof(msg), plugin_root_dirname(p.root));
+        cstr_append(msg, sizeof(msg), "/");
         cstr_append(msg, sizeof(msg), p.id);
         cstr_append(msg, sizeof(msg), ") init returned ");
         cstr_append_u32(msg, sizeof(msg), rc);
@@ -1563,9 +1675,12 @@ void dt_host_bootstrap() {
     }
 
     // Enforce W^X on trampoline slab once all startup hooks are installed.
-    DWORD old_prot = 0;
-    VirtualProtect(g_trampoline_slab, kTrampolineCapacity, kPageExecuteRead, &old_prot);
-    FlushInstructionCache(GetCurrentProcess(), g_trampoline_slab, g_trampoline_used);
+    if (g_trampoline_slab) {
+        DWORD old_prot = 0;
+        VirtualProtect(g_trampoline_slab, kTrampolineCapacity, kPageExecuteRead, &old_prot);
+        if (g_trampoline_used > 0)
+            FlushInstructionCache(GetCurrentProcess(), g_trampoline_slab, g_trampoline_used);
+    }
 
     // Fire post-init callbacks after all active plugins have registered services
     // and trampoline memory is locked RX.
@@ -1590,18 +1705,56 @@ void dt_host_bootstrap() {
         char cmsg[240];
         if (ch) {
             ++chain_ok;
+            if (ch != g_self_module) {
+                __atomic_store_n(&g_chainload_handles[i], ch, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Loaded), __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
+            }
             cstr_copy(cmsg, sizeof(cmsg), "Chainloaded sibling DLL: ");
             cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
             host_log(DT_LOG_INFO, "host", cmsg);
+            if (ch != g_self_module) {
+                const bool has_api = GetProcAddress(ch, "ModLoaderApi") != nullptr;
+                const bool has_notice = GetProcAddress(ch, "ModLoaderNoticeBottom") != nullptr;
+                const bool has_ver = GetProcAddress(ch, "ModLoaderVersion") != nullptr;
+                if (has_api || has_notice || has_ver) {
+                    char fmsg[256];
+                    cstr_copy(fmsg, sizeof(fmsg), "Forwarding third-party chainload exports via ");
+                    cstr_append(fmsg, sizeof(fmsg), g_chainloads.names[i]);
+                    cstr_append(fmsg, sizeof(fmsg), " (");
+                    bool need_comma = false;
+                    if (has_api) {
+                        cstr_append(fmsg, sizeof(fmsg), "ModLoaderApi");
+                        need_comma = true;
+                    }
+                    if (has_notice) {
+                        if (need_comma)
+                            cstr_append(fmsg, sizeof(fmsg), ", ");
+                        cstr_append(fmsg, sizeof(fmsg), "ModLoaderNoticeBottom");
+                        need_comma = true;
+                    }
+                    if (has_ver) {
+                        if (need_comma)
+                            cstr_append(fmsg, sizeof(fmsg), ", ");
+                        cstr_append(fmsg, sizeof(fmsg), "ModLoaderVersion");
+                    }
+                    cstr_append(fmsg, sizeof(fmsg), ")");
+                    host_log(DT_LOG_INFO, "host", fmsg);
+                }
+            }
         } else {
+            __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
             cstr_copy(cmsg, sizeof(cmsg), "Failed to chainload sibling DLL: ");
             cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
             host_log(DT_LOG_WARN, "host", cmsg);
         }
     }
 
-    char done_msg[224];
-    cstr_copy(done_msg, sizeof(done_msg), "Host bootstrap complete: ");
+    char done_msg[256];
+    cstr_copy(done_msg, sizeof(done_msg), "Host bootstrap complete (build=");
+    cstr_append(done_msg, sizeof(done_msg), g_build_id[0] ? g_build_id : "unknown");
+    cstr_append(done_msg, sizeof(done_msg), "): ");
     cstr_append_u32(done_msg, sizeof(done_msg), loaded_ok);
     cstr_append(done_msg, sizeof(done_msg), " plugin(s) active (call=");
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_call_hook_count));
@@ -1615,6 +1768,10 @@ void dt_host_bootstrap() {
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_mod_settings_count));
     cstr_append(done_msg, sizeof(done_msg), " svc=");
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_services.count));
+    if (g_post_init.count > 0) {
+        cstr_append(done_msg, sizeof(done_msg), " post_init=");
+        cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_post_init.count));
+    }
     if (g_chainloads.count > 0) {
         cstr_append(done_msg, sizeof(done_msg), " chain=");
         cstr_append_u32(done_msg, sizeof(done_msg), chain_ok);
@@ -1631,6 +1788,7 @@ BOOL __stdcall DllMain(HMODULE self, DWORD reason, void*) {
     if (reason != 1u) // DLL_PROCESS_ATTACH
         return 1;
     DisableThreadLibraryCalls(self);
+    g_self_module = self;
 
     char16_t exe_path[kMaxPath];
     const DWORD len = GetModuleFileNameW(nullptr, exe_path, kMaxPath - 1);

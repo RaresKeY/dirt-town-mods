@@ -36,6 +36,15 @@ EXPECTED_VERSION_EXPORTS = {
     "VerLanguageNameW",
     "VerQueryValueA",
     "VerQueryValueW",
+    "ModLoaderApi",
+    "ModLoaderNoticeBottom",
+    "ModLoaderVersion",
+}
+
+EXPECTED_CHAINLOAD_ORDINALS = {
+    "ModLoaderApi": 18,
+    "ModLoaderNoticeBottom": 19,
+    "ModLoaderVersion": 20,
 }
 
 
@@ -51,7 +60,7 @@ def make_minimal_win64_pe(is_dll: bool = True, machine: int = 0x8664, opt_magic:
     return bytes(buf)
 
 
-def parse_pe_imports_and_exports(dll_path: Path) -> tuple[set[str], set[str]]:
+def parse_pe_imports_and_exports(dll_path: Path) -> tuple[set[str], dict[str, int]]:
     out = subprocess.run(
         ["llvm-objdump", "-p", str(dll_path)],
         check=True,
@@ -59,7 +68,7 @@ def parse_pe_imports_and_exports(dll_path: Path) -> tuple[set[str], set[str]]:
         text=True,
     ).stdout
     imports = {m.lower() for m in re.findall(r"DLL Name:\s*(\S+)", out)}
-    exports: set[str] = set()
+    exports: dict[str, int] = {}
     in_exports = False
     for line in out.splitlines():
         if "Export Table:" in line:
@@ -68,9 +77,9 @@ def parse_pe_imports_and_exports(dll_path: Path) -> tuple[set[str], set[str]]:
         if in_exports:
             if line.strip() == "" and exports:
                 break
-            m = re.match(r"^\s*\d+\s+0x[0-9a-fA-F]+\s+(\S+)\s*$", line)
+            m = re.match(r"^\s*(\d+)\s+0x[0-9a-fA-F]+\s+(\S+)\s*$", line)
             if m:
-                exports.add(m.group(1))
+                exports[m.group(2)] = int(m.group(1))
     return imports, exports
 
 
@@ -125,7 +134,10 @@ class TestHostAndVerify(unittest.TestCase):
             verify.verify_win64_dll(out_dll)
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")
-            self.assertEqual(exports, EXPECTED_VERSION_EXPORTS, f"Host exports mismatch: {exports}")
+            self.assertEqual(len(exports), 20, f"Expected 20 exports, got {len(exports)}: {exports}")
+            self.assertEqual(set(exports.keys()), EXPECTED_VERSION_EXPORTS, f"Host exports mismatch: {exports}")
+            for name, ordinal in EXPECTED_CHAINLOAD_ORDINALS.items():
+                self.assertEqual(exports.get(name), ordinal, f"Export {name} ordinal mismatch: {exports}")
 
     def test_host_core_native_asan_ubsan(self):
         cxx = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
