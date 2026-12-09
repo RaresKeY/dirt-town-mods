@@ -21,7 +21,7 @@ inline constexpr DtEngineVoiceConfig kSkidSteerDieselI4Config = {
     230.0f,   /* crank_rpm */
     1250.0f,  /* engage_rpm */
     2500.0f,  /* shift_rpm */
-    4.80f,    /* top_speed_mps */
+    3.60f,    /* top_speed_mps (matches scaled S70 realistic travel speed) */
     14.5f,    /* max_boost_psi */
     3.2f,     /* turbo_spool_rate */
     3.8f,     /* spool_up_rate */
@@ -34,7 +34,8 @@ inline constexpr DtEngineVoiceConfig kSkidSteerDieselI4Config = {
     260.0f,   /* load_rpm_surge */
     1u,       /* has_cvt -> twin-pump hydrostatic whine layer (cvt_belt_ext/cab.wav) */
     1u,       /* has_turbo */
-    {0u, 0u},
+    DT_ENG_CONTACT_HEAVY_TIRES,
+    0u,
 };
 
 struct VfSfxCueDesc {
@@ -105,6 +106,7 @@ struct VfPackAudioConfig {
     char engine_bank_dir[128];
     DtEngineVoiceConfig engine_cfg;
     uint8_t has_engine_cfg;
+    uint8_t contact_kind;
     uint32_t sfx_count;
     VfSfxCueOverride sfx[kMaxSfxOverrides];
 };
@@ -277,6 +279,19 @@ inline bool parse_pack_audio_toml(const char* text, size_t len, VfPackAudioConfi
                             out.engine_cfg.has_cvt = (vb < e && *vb == 't') ? 1u : 0u; out.has_engine_cfg = 1u;
                         } else if (detail_toml::key_eq(p, ke, "has_turbo")) {
                             out.engine_cfg.has_turbo = (vb < e && *vb == 't') ? 1u : 0u; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "contact_kind")) {
+                            char ck_buf[24]{};
+                            if (detail_toml::parse_quoted_str(vb, e, ck_buf, sizeof(ck_buf))) {
+                                uint8_t ck = DT_ENG_CONTACT_AUTO;
+                                if (cstr_eq(ck_buf, "moto_tires")) ck = DT_ENG_CONTACT_MOTO_TIRES;
+                                else if (cstr_eq(ck_buf, "offroad_tires")) ck = DT_ENG_CONTACT_OFFROAD_TIRES;
+                                else if (cstr_eq(ck_buf, "heavy_tires")) ck = DT_ENG_CONTACT_HEAVY_TIRES;
+                                else if (cstr_eq(ck_buf, "rubber_tracks")) ck = DT_ENG_CONTACT_RUBBER_TRACKS;
+                                else if (cstr_eq(ck_buf, "steel_tracks")) ck = DT_ENG_CONTACT_STEEL_TRACKS;
+                                else if (cstr_eq(ck_buf, "none")) ck = DT_ENG_CONTACT_NONE;
+                                out.contact_kind = ck;
+                                out.engine_cfg.contact_kind = ck;
+                            }
                         }
                     } else if (sec == SecSfx && cur_sfx >= 0) {
                         auto& ov = out.sfx[cur_sfx];

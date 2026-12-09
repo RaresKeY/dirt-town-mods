@@ -99,29 +99,56 @@ enum LoopChannel : uint32_t {
     LOOP_COUNT = 9u,
 };
 
+inline float sample_loop_cubic_vf(const WavClip& c, double phase) {
+    const uint32_t n = c.count;
+    const uint32_t i1 = static_cast<uint32_t>(phase) % n;
+    const uint32_t i0 = (i1 == 0u) ? (n - 1u) : (i1 - 1u);
+    const uint32_t i2 = (i1 + 1u < n) ? (i1 + 1u) : 0u;
+    const uint32_t i3 = (i2 + 1u < n) ? (i2 + 1u) : 0u;
+    const float t = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
+    constexpr float kScale = 1.0f / 32768.0f;
+    const float y0 = static_cast<float>(c.samples[i0]) * kScale;
+    const float y1 = static_cast<float>(c.samples[i1]) * kScale;
+    const float y2 = static_cast<float>(c.samples[i2]) * kScale;
+    const float y3 = static_cast<float>(c.samples[i3]) * kScale;
+    const float c0 = y1;
+    const float c1 = 0.5f * (y2 - y0);
+    const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
 struct LoopVoice {
     WavClip clip{};
     double phase = 0.0;
     float cur_gain = 0.0f;
     float target_gain = 0.0f;
     float pitch = 1.0f;
+    float cur_pitch = 1.0f;
     float cur_pan = 0.0f;    // [-1 = left, +1 = right]
     float target_pan = 0.0f;
 
     void step_stereo(float& out_l, float& out_r) {
+        const float tgt_p = dt_vf::clampf(pitch, 0.45f, 1.85f);
+        if (cur_gain <= 0.00005f && target_gain > 0.00005f) {
+            cur_pitch = tgt_p;
+            cur_pan = target_pan;
+        } else {
+            cur_pitch += (tgt_p - cur_pitch) * 0.008f; // ~2.6 ms pitch smoothing eliminates block pitch zipper
+            cur_pan   += (target_pan - cur_pan) * 0.0045f;
+        }
         cur_gain += (target_gain - cur_gain) * 0.0045f; // ~4.6 ms zipper-free smoothing at 48 kHz
-        cur_pan  += (target_pan  - cur_pan)  * 0.0035f;
-        if (!clip.samples || clip.count < 2u || cur_gain <= 0.0004f) return;
-        const uint32_t i0 = static_cast<uint32_t>(phase) % clip.count;
-        const uint32_t i1 = (i0 + 1u) % clip.count;
-        const float frac = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
-        const float s0 = static_cast<float>(clip.samples[i0]) * (1.0f / 32768.0f);
-        const float s1 = static_cast<float>(clip.samples[i1]) * (1.0f / 32768.0f);
-        phase += static_cast<double>(dt_vf::clampf(pitch, 0.45f, 1.85f));
+        if (cur_gain < 0.00002f && target_gain <= 0.00005f) {
+            cur_gain = 0.0f;
+            return;
+        }
+        if (!clip.samples || clip.count < 2u) return;
+        const float raw_s = sample_loop_cubic_vf(clip, phase);
+        phase += static_cast<double>(dt_vf::clampf(cur_pitch, 0.45f, 1.85f));
         if (phase >= static_cast<double>(clip.count)) {
             phase -= static_cast<double>(clip.count);
         }
-        const float sample = (s0 + (s1 - s0) * frac) * cur_gain;
+        const float sample = raw_s * cur_gain;
         // Equal-power stereo pan law (pan in [-1..+1])
         const float a = (dt_vf::clampf(cur_pan, -1.0f, 1.0f) + 1.0f) * (dt_vf::kHalfPi * 0.5f);
         out_l += sample * dt_vf::cosf_fast(a);
@@ -138,8 +165,30 @@ struct OneShotVoice {
     float gain_r = 0.7071f;
     uint8_t active = 0u;
 
+    // 2.7 ms overlapping tail avoids hard pops when stealing/retriggering an active one-shot slot
+    WavClip tail_clip{};
+    double tail_phase = 0.0;
+    float tail_pitch = 1.0f;
+    float tail_l = 0.0f;
+    float tail_r = 0.0f;
+    float tail_fade = 0.0f;
+
+    void hard_stop() {
+        active = 0u;
+        tail_fade = 0.0f;
+        tail_clip = {};
+    }
+
     void start(const WavClip& c, float g, float p = 1.0f, float pan = 0.0f) {
         if (!c.samples || c.count < 2u || g <= 0.001f) return;
+        if (active && clip.samples && static_cast<uint32_t>(phase) + 1u < clip.count) {
+            tail_clip = clip;
+            tail_phase = phase;
+            tail_pitch = pitch;
+            tail_l = gain_l;
+            tail_r = gain_r;
+            tail_fade = 1.0f;
+        }
         clip = c;
         phase = 0.0;
         gain = dt_vf::clampf(g, 0.0f, 1.5f);
@@ -150,20 +199,40 @@ struct OneShotVoice {
         active = 1u;
     }
 
-    void step_stereo(float& out_l, float& out_r) {
-        if (!active || !clip.samples) return;
-        const uint32_t i0 = static_cast<uint32_t>(phase);
-        if (i0 + 1u >= clip.count) {
-            active = 0u;
-            return;
+    static float sample_edge_safe(const WavClip& c, double& ph, float p, uint8_t& alive) {
+        const uint32_t i0 = static_cast<uint32_t>(ph);
+        if (i0 + 1u >= c.count) {
+            alive = 0u;
+            return 0.0f;
         }
-        const float frac = static_cast<float>(phase - static_cast<double>(i0));
-        const float s0 = static_cast<float>(clip.samples[i0]) * (1.0f / 32768.0f);
-        const float s1 = static_cast<float>(clip.samples[i0 + 1u]) * (1.0f / 32768.0f);
-        phase += static_cast<double>(pitch);
-        const float s = (s0 + (s1 - s0) * frac);
-        out_l += s * gain_l;
-        out_r += s * gain_r;
+        const float frac = static_cast<float>(ph - static_cast<double>(i0));
+        const float s0 = static_cast<float>(c.samples[i0]) * (1.0f / 32768.0f);
+        const float s1 = static_cast<float>(c.samples[i0 + 1u]) * (1.0f / 32768.0f);
+        float env = 1.0f;
+        if (ph < 24.0) env *= static_cast<float>(ph) * (1.0f / 24.0f);
+        const double rem = static_cast<double>(c.count - 1u) - ph;
+        if (rem < 64.0) env *= dt_vf::clampf(static_cast<float>(rem) * (1.0f / 64.0f), 0.0f, 1.0f);
+        ph += static_cast<double>(p);
+        return (s0 + (s1 - s0) * frac) * env;
+    }
+
+    void step_stereo(float& out_l, float& out_r) {
+        if (active && clip.samples) {
+            const float s = sample_edge_safe(clip, phase, pitch, active);
+            out_l += s * gain_l;
+            out_r += s * gain_r;
+        }
+        if (tail_fade > 0.0005f && tail_clip.samples) {
+            uint8_t alive = 1u;
+            const float ts = sample_edge_safe(tail_clip, tail_phase, tail_pitch, alive);
+            out_l += ts * tail_l * tail_fade;
+            out_r += ts * tail_r * tail_fade;
+            tail_fade -= (1.0f / 128.0f);
+            if (!alive || tail_fade <= 0.0f) {
+                tail_fade = 0.0f;
+                tail_clip = {};
+            }
+        }
     }
 };
 
@@ -284,6 +353,8 @@ struct VehicleSfxMixer {
     bool output_muted = false;
     float target_master_gain = kDefaultMasterVolume * kSfxMixTrim;
     float current_master_gain = 0.0f;
+    int16_t last_out_l = 0;
+    int16_t last_out_r = 0;
 
     LoadSfxFileFn load_fn = nullptr;
     FreeSfxFileFn free_fn = nullptr;
@@ -462,6 +533,20 @@ struct VehicleSfxMixer {
         }
     }
 
+    uint32_t pick_oneshot_slot() {
+        // Prefer an idle slot so dense bursts never prematurely steal an active horn/impact
+        for (uint32_t k = 0u; k < kMaxOneShots; ++k) {
+            const uint32_t idx = (next_oneshot_slot + k) % kMaxOneShots;
+            if (!oneshots[idx].active && oneshots[idx].tail_fade <= 0.0005f) {
+                next_oneshot_slot = (idx + 1u) % kMaxOneShots;
+                return idx;
+            }
+        }
+        const uint32_t idx = next_oneshot_slot;
+        next_oneshot_slot = (next_oneshot_slot + 1u) % kMaxOneShots;
+        return idx;
+    }
+
     void trigger_skid_oneshot(SkidSfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
                               float pitch = 1.0f, float pan = 0.0f) {
         if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kSkidSteerSfxCount) return;
@@ -470,8 +555,7 @@ struct VehicleSfxMixer {
         const float atten = sfx_distance_atten(dist_m, skid_min_d_ovr[id], skid_max_d_ovr[id], in_cab);
         const float g = skid_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[next_oneshot_slot].start(skid_clips[id], g, pitch, pan);
-        next_oneshot_slot = (next_oneshot_slot + 1u) % kMaxOneShots;
+        oneshots[pick_oneshot_slot()].start(skid_clips[id], g, pitch, pan);
     }
 
     void trigger_buggy_oneshot(BuggySfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
@@ -482,8 +566,7 @@ struct VehicleSfxMixer {
         const float atten = sfx_distance_atten(dist_m, buggy_min_d_ovr[id], buggy_max_d_ovr[id], in_cab);
         const float g = buggy_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[next_oneshot_slot].start(buggy_clips[id], g, pitch, pan);
-        next_oneshot_slot = (next_oneshot_slot + 1u) % kMaxOneShots;
+        oneshots[pick_oneshot_slot()].start(buggy_clips[id], g, pitch, pan);
     }
 
     void set_master_volume(float master_vol, bool muted) {
@@ -506,21 +589,23 @@ struct VehicleSfxMixer {
             loops[i].target_gain = 0.0f;
         }
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) {
-            oneshots[i].active = 0u;
+            oneshots[i].hard_stop();
         }
         output_muted = true;
         target_master_gain = 0.0f;
         current_master_gain = 0.0f;
+        last_out_l = 0;
+        last_out_r = 0;
     }
 
     bool has_active_output() const {
         if (output_muted) return false;
         if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
         for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
-            if (loops[i].target_gain > 0.002f || loops[i].cur_gain > 0.002f) return true;
+            if (loops[i].target_gain > 0.0002f || loops[i].cur_gain > 0.0002f) return true;
         }
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) {
-            if (oneshots[i].active) return true;
+            if (oneshots[i].active || oneshots[i].tail_fade > 0.0005f) return true;
         }
         return false;
     }
@@ -530,6 +615,8 @@ struct VehicleSfxMixer {
         if (output_muted) {
             for (uint32_t i = 0u; i < frames * 2u; ++i) out_lr[i] = 0;
             current_master_gain = 0.0f;
+            last_out_l = 0;
+            last_out_r = 0;
             return;
         }
         for (uint32_t i = 0u; i < frames; ++i) {
@@ -547,6 +634,8 @@ struct VehicleSfxMixer {
             out_lr[i * 2u + 0u] = static_cast<int16_t>(dt_vf::clampf(mix_l, -0.98f, 0.98f) * 32767.0f);
             out_lr[i * 2u + 1u] = static_cast<int16_t>(dt_vf::clampf(mix_r, -0.98f, 0.98f) * 32767.0f);
         }
+        last_out_l = out_lr[(frames - 1u) * 2u + 0u];
+        last_out_r = out_lr[(frames - 1u) * 2u + 1u];
     }
 
     void render_pcm16(int16_t* out, uint32_t frames) {

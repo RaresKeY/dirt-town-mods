@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Reproducible builder for Dirt Town RIDGE 10 Hang Glider (ridge10_glider.dll).
+
+Compiles clean-room freestanding Win64 C++20 sources and embeds the DXIL 6.2 shaders
+compiled from src/r10_glider.hlsl into ridge10_glider.dll loaded by version.dll via DtHostApi v1.
+Requires zero game files and zero Windows SDK — only Clang, LLD, llvm-dlltool, and DXC.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+MOD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = MOD_DIR.parent.parent
+SRC_DIR = MOD_DIR / "src"
+
+
+def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
+    if len(shader) < 32 or shader[:4] != b"DXBC":
+        raise ValueError("Expected a DXIL container")
+    size, count = struct.unpack_from("<2I", shader, 24)
+    if size != len(shader) or 32 + 4 * count > size:
+        raise ValueError("Invalid DXIL directory")
+    parts: dict[bytes, bytes] = {}
+    for (offset,) in struct.iter_unpack("<I", shader[32:32 + 4 * count]):
+        if not 32 + 4 * count <= offset <= size - 8:
+            raise ValueError("Invalid DXIL part location")
+        name, length = struct.unpack_from("<4sI", shader, offset)
+        if name in parts or offset + 8 + length > size:
+            raise ValueError("Invalid DXIL part bounds")
+        parts[name] = shader[offset + 8:offset + 8 + length]
+    return parts
+
+
+def compile_glider_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dict[str, Path]:
+    """Compile the RIDGE 10 HLSL shaders to DXIL 6.2 using DXC."""
+    jobs = (
+        ("vs_main", "vs_6_2", "vs_main", "r10_glider.hlsl", "r10_vs.dxil"),
+        ("ps_opaque", "ps_6_2", "ps_opaque", "r10_glider.hlsl", "r10_ps_opaque.dxil"),
+        ("ps_shadow", "ps_6_2", "ps_shadow", "r10_glider.hlsl", "r10_ps_shadow.dxil"),
+    )
+    env = os.environ.copy()
+    dxc_lib = dxc.parent.parent / "lib"
+    if dxc_lib.is_dir():
+        env["LD_LIBRARY_PATH"] = f"{dxc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+    outputs: dict[str, Path] = {}
+    for key, target, entry, source, dest_name in jobs:
+        dest = out_dir / dest_name
+        subprocess.run(
+            [str(dxc), "-T", target, "-E", entry, "-O3", "-Fo", str(dest), str(src_dir / source)],
+            env=env,
+            check=True,
+        )
+        outputs[key] = dest
+    return outputs
+
+
+def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
+    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
+    specs = (
+        (shaders["vs_main"], "vs_main_dxil", 1),
+        (shaders["ps_opaque"], "ps_opaque_dxil", 0),
+        (shaders["ps_shadow"], "ps_shadow_dxil", 0),
+    )
+    lines = [
+        "#pragma once",
+        "#include <stdint.h>",
+        "namespace r10_shaders {",
+    ]
+    for path, sym, stage in specs:
+        blob = path.read_bytes()
+        if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path}")
+        lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
+        lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
+        for off in range(0, len(blob), 16):
+            chunk = ", ".join(f"0x{b:02x}" for b in blob[off:off + 16])
+            lines.append(f"    {chunk},")
+        lines.append("};")
+    lines.append("} // namespace r10_shaders")
+    out_header.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _sdk_include_flags() -> list[str]:
+    flags: list[str] = []
+    mod_sdk = MOD_DIR / "sdk"
+    repo_sdk = REPO_ROOT / "sdk"
+    if mod_sdk.is_dir():
+        flags.append(f"-I{mod_sdk}")
+    if repo_sdk.is_dir() and repo_sdk != mod_sdk:
+        flags.append(f"-I{repo_sdk}")
+    return flags
+
+
+def build_ridge10_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
+    output_dll = output_dll.expanduser().resolve()
+    output_dll.parent.mkdir(parents=True, exist_ok=True)
+    sdk_flags = _sdk_include_flags()
+
+    with tempfile.TemporaryDirectory(prefix="dt-ridge10-dll-") as td:
+        work = Path(td)
+        k32_lib = work / "kernel32.lib"
+        obj = work / "plugin_main.obj"
+
+        emit_embedded_shaders_header(shaders, work / "r10_shaders.h")
+        subprocess.run(
+            ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
+                "-Wall", "-Wextra", "-Werror",
+                f"-I{work}", *sdk_flags, f"-I{SRC_DIR}",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
+                "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
+                "-Wframe-larger-than=3584",
+                "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/machine:x64", "/timestamp:0",
+                f"/out:{output_dll}",
+                str(obj), str(k32_lib),
+            ],
+            check=True,
+        )
+    return output_dll
+
+
+def build_plugin_dll(output_dll: Path, dxc: Path | None = None) -> Path:
+    """Release-pipeline entry point matching scripts/build_release.py."""
+    if dxc is None:
+        raise ValueError("DXC binary path is required to build ridge10-glider")
+    with tempfile.TemporaryDirectory(prefix="dt-ridge10-shaders-") as td:
+        shaders = compile_glider_shaders(dxc.expanduser().resolve(), Path(td))
+        return build_ridge10_dll(output_dll, shaders)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dxc", type=Path, required=True, help="Path to DXC v1.10.2611 binary")
+    parser.add_argument("--out", type=Path, required=True, help="Output path for ridge10_glider.dll")
+    args = parser.parse_args()
+    built = build_plugin_dll(args.out, dxc=args.dxc)
+    print(f"Built {built} ({built.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -60,11 +60,12 @@ def _find_dxc(explicit: Path | None = None) -> Path | None:
 
 
 def compile_vf_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dict[str, Path]:
-    """Compile the three clean-room Vehicle Framework HLSL shaders to DXIL 6.2 using DXC."""
+    """Compile the four clean-room Vehicle Framework HLSL shaders to DXIL 6.2 using DXC."""
     jobs = (
         ("vs_main", "vs_6_2", "vs_main", "vf_vehicle.hlsl", "vf_vs.dxil"),
         ("ps_opaque", "ps_6_2", "ps_opaque", "vf_vehicle.hlsl", "vf_ps_opaque.dxil"),
         ("ps_transparent", "ps_6_2", "ps_transparent", "vf_vehicle.hlsl", "vf_ps_transparent.dxil"),
+        ("ps_cab_display", "ps_6_2", "ps_cab_display", "vf_cab_display.hlsl", "vf_ps_cab_display.dxil"),
     )
     env = os.environ.copy()
     dxc_lib = dxc.parent.parent / "lib"
@@ -89,6 +90,7 @@ def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> 
         (shaders["vs_main"], "vs_main_dxil", 1),
         (shaders["ps_opaque"], "ps_opaque_dxil", 0),
         (shaders["ps_transparent"], "ps_transparent_dxil", 0),
+        (shaders["ps_cab_display"], "ps_cab_display_dxil", 0),
     )
     lines = [
         "#pragma once",
@@ -133,7 +135,7 @@ def build_vehicle_framework_dll(output_dll: Path, shaders: dict[str, Path]) -> P
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3584",
                 f"-I{work}", *inc_flags, f"-I{SRC_DIR}",
-                "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
             ],
@@ -171,10 +173,12 @@ def build_plugin_dll(output_dll: Path, dxc: Path | None = None, allow_stub_shade
                 "vs_main": sdir / "vf_vs.dxil",
                 "ps_opaque": sdir / "vf_ps_opaque.dxil",
                 "ps_transparent": sdir / "vf_ps_transparent.dxil",
+                "ps_cab_display": sdir / "vf_ps_cab_display.dxil",
             }
             shaders["vs_main"].write_bytes(_make_stub_dxil(1))
             shaders["ps_opaque"].write_bytes(_make_stub_dxil(0))
             shaders["ps_transparent"].write_bytes(_make_stub_dxil(0))
+            shaders["ps_cab_display"].write_bytes(_make_stub_dxil(0))
         return build_vehicle_framework_dll(output_dll, shaders)
 
 

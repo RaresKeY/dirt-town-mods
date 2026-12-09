@@ -36,7 +36,7 @@ def load_builder(slug: str):
     return mod
 
 
-def inspect_pe(dll_path: Path) -> tuple[set[str], set[str]]:
+def inspect_pe(dll_path: Path) -> tuple[set[str], set[str], int]:
     dump = subprocess.run(
         ["llvm-objdump", "-p", str(dll_path)],
         check=True,
@@ -45,8 +45,12 @@ def inspect_pe(dll_path: Path) -> tuple[set[str], set[str]]:
     ).stdout
     imports = {m.lower() for m in re.findall(r"DLL Name:\s*(\S+)", dump)}
     exports: set[str] = set()
+    pdata_size = 0
     in_exp = False
     for line in dump.splitlines():
+        m_pdata = re.match(r"^\s*Entry 3\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+Exception Directory", line)
+        if m_pdata:
+            pdata_size = int(m_pdata.group(1), 16)
         if "Export Table:" in line:
             in_exp = True
             continue
@@ -56,7 +60,7 @@ def inspect_pe(dll_path: Path) -> tuple[set[str], set[str]]:
             m = re.match(r"^\s*\d+\s+0x[0-9a-fA-F]+\s+(\S+)\s*$", line)
             if m:
                 exports.add(m.group(1))
-    return imports, exports
+    return imports, exports, pdata_size
 
 
 class TestAllPluginsFreestanding(unittest.TestCase):
@@ -66,7 +70,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         expected_core = {
             "asset-overlay", "baja-buggy", "core-optimizations", "dlss", "engine-sounds", "fsr",
             "heavy-shaders", "ingame-control", "materials", "multiplayer-optimizations",
-            "outlines", "qh400-helicopter", "resolution-picker", "s70-skidsteer",
+            "outlines", "qh400-helicopter", "resolution-picker", "ridge10-glider", "s70-skidsteer",
             "tow-optimization", "vehicle-framework", "vehicle-optimization",
         }
         self.assertTrue(expected_core <= set(found), f"Missing core mods: {expected_core - set(found)}")
@@ -117,6 +121,21 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             qh_shaders["ps_opaque"].write_bytes(make_stub_dxil(0))
             qh_shaders["ps_transparent"].write_bytes(make_stub_dxil(0))
 
+            vf_shaders = {
+                **qh_shaders,
+                "ps_cab_display": work / "vf_ps_cab_display.dxil",
+            }
+            vf_shaders["ps_cab_display"].write_bytes(make_stub_dxil(0))
+
+            r10_shaders = {
+                "vs_main": work / "r10_vs.dxil",
+                "ps_opaque": work / "r10_ps_opaque.dxil",
+                "ps_shadow": work / "r10_ps_shadow.dxil",
+            }
+            r10_shaders["vs_main"].write_bytes(make_stub_dxil(1))
+            r10_shaders["ps_opaque"].write_bytes(make_stub_dxil(0))
+            r10_shaders["ps_shadow"].write_bytes(make_stub_dxil(0))
+
             outline_shaders = {
                 "fullscreen_vs": work / "outline_fullscreen_vs.dxil",
                 "outline_off_hover_ps": work / "outline_off_hover_ps.dxil",
@@ -146,7 +165,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("baja-buggy", "baja_buggy.dll", "none", 64 * 1024),
                 ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
-                ("engine-sounds", "engine_sounds.dll", "none", 192 * 1024),
+                ("engine-sounds", "engine_sounds.dll", "none", 256 * 1024),
                 ("fsr", "fsr.dll", "motion", 256 * 1024),
                 ("heavy-shaders", "heavy_shaders.dll", "heavy", 192 * 1024),
                 ("ingame-control", "ingame_control.dll", "none", 64 * 1024),
@@ -155,9 +174,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("outlines", "outlines.dll", "outlines", 96 * 1024),
                 ("qh400-helicopter", "qh400_heli.dll", "qh400", 320 * 1024),
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
+                ("ridge10-glider", "ridge10_glider.dll", "ridge10", 256 * 1024),
                 ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
-                ("vehicle-framework", "vehicle_framework.dll", "vf", 448 * 1024),
+                ("vehicle-framework", "vehicle_framework.dll", "vf", 512 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
             )
             for slug, dll_name, shader_kind, max_bytes in checks:
@@ -173,17 +193,20 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         builder.build_heavy_shaders_dll(out_dll, heavy_shaders)
                     elif shader_kind == "qh400":
                         builder.build_qh400_dll(out_dll, qh_shaders)
+                    elif shader_kind == "ridge10":
+                        builder.build_ridge10_dll(out_dll, r10_shaders)
                     elif shader_kind == "vf":
-                        builder.build_vehicle_framework_dll(out_dll, qh_shaders)
+                        builder.build_vehicle_framework_dll(out_dll, vf_shaders)
                     elif shader_kind == "outlines":
                         builder.build_outlines_dll(out_dll, outline_shaders)
                     else:
                         builder.build_plugin_dll(out_dll)
                     verify.verify_win64_dll(out_dll)
-                    imports, exports = inspect_pe(out_dll)
+                    imports, exports, pdata_size = inspect_pe(out_dll)
                     expected_imports = set() if slug == "ingame-control" else {"kernel32.dll"}
                     self.assertEqual(imports, expected_imports, f"{slug}: unexpected imports {imports}")
                     self.assertEqual(exports, {"dt_mod_init"}, f"{slug}: unexpected exports {exports}")
+                    self.assertGreater(pdata_size, 0, f"{slug}: missing Win64 .pdata unwind tables (-funwind-tables)")
                     self.assertLess(out_dll.stat().st_size, max_bytes, f"{slug}: unexpectedly large DLL")
 
     def test_qh400_helicopter_host_sim_and_audio(self):
@@ -237,6 +260,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 "cpu_sim_opt",
                 ROOT / "mods/core-optimizations/src",
                 ROOT / "mods/core-optimizations/tests/test_cpu_sim_opt.cpp",
+                ["-DDT_CORE_OPT_HOST_TEST"],
+            ),
+            (
+                "shader_compile_opt",
+                ROOT / "mods/core-optimizations/src",
+                ROOT / "mods/core-optimizations/tests/test_shader_compile_opt.cpp",
                 ["-DDT_CORE_OPT_HOST_TEST"],
             ),
             (
@@ -323,6 +352,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ROOT / "mods/heavy-shaders/tests/test_heavy_shaders.cpp",
                 [str(ROOT / "mods/heavy-shaders/src/heavy_core.cpp"), f"-I{ROOT / 'sdk'}"],
             ),
+            (
+                "ridge10_glider",
+                ROOT / "mods/ridge10-glider/src",
+                ROOT / "mods/ridge10-glider/tests/test_ridge10_glider.cpp",
+                [f"-I{ROOT / 'sdk'}"],
+            ),
         )
         with tempfile.TemporaryDirectory(prefix="dt-opt-host-tests-") as td:
             for name, inc_dir, src, extra in suites:
@@ -336,7 +371,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                         ],
                         check=True,
                     )
-                    run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework") else None
+                    run_cwd = str(src.parent.parent) if name in ("engine_sounds", "vehicle_framework", "ridge10_glider") else None
                     subprocess.run([str(exe)], cwd=run_cwd, check=True, capture_output=True, text=True)
 
     def test_offline_plugin_offset_verifier_self_test(self):

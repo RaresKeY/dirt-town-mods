@@ -876,14 +876,19 @@ bool save_heavy_config_now(const HeavyConfig& cfg) {
 
 uint32_t read_live_quality_and_look(const HeavyConfig& cfg, void* renderer, LookDistances& out_look) {
     int32_t raw_q = 3;
-    if (renderer) {
-        const auto* rbytes = static_cast<const unsigned char*>(renderer);
-        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
-    } else if (g_get_settings) {
+    bool got_q = false;
+    // Prefer live Settings->graphics when available so Title Screen Frame 0 respects Low/Medium
+    // immediately before gameplay renderFrame copies Settings->graphics into Renderer+0x870.
+    if (g_get_settings) {
         if (const void* settings = g_get_settings()) {
             const auto* sbytes = static_cast<const unsigned char*>(settings);
             raw_q = *reinterpret_cast<const int32_t*>(sbytes + g_off_settings_graphics);
+            got_q = true;
         }
+    }
+    if (!got_q && renderer) {
+        const auto* rbytes = static_cast<const unsigned char*>(renderer);
+        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
     }
     const uint32_t live_q = clamp_quality_preset(raw_q);
     const uint32_t eff_q = effective_quality_tier(cfg, live_q);

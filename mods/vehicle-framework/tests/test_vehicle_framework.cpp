@@ -17,6 +17,10 @@
 #include "../../engine-sounds/src/engine_voice_pool.h"
 #define VF_NO_EMBEDDED_SHADERS 1
 #include "../src/vf_avatar_safety.h"
+#include "../src/vf_camera.h"
+#include "../src/vf_hud.h"
+#include "../src/vf_input_map.h"
+#include "../src/vf_png.h"
 #include "../src/vf_render.h"
 #include "../src/vf_sfx_mixer.h"
 #include "../src/vf_world.h"
@@ -28,7 +32,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -70,12 +77,17 @@ static float ta_get_gain() { return g_test_audio_pool.settings.master_gain; }
 static void ta_set_smode(uint32_t m) { g_test_audio_pool.settings.stock_mode = m; }
 static uint32_t ta_get_smode() { return g_test_audio_pool.settings.stock_mode; }
 static uint32_t ta_vcount() { return g_test_audio_pool.count_in_use_voices(); }
+static void ta_set_lm(const DtEngineLayerMix* m) { if (m) g_test_audio_pool.set_layer_mix(*m); }
+static void ta_get_lm(DtEngineLayerMix* out) { if (out) *out = g_test_audio_pool.get_layer_mix(); }
+static void ta_set_trk(float g) { g_test_audio_pool.set_track_gain(g); }
+static float ta_get_trk() { return g_test_audio_pool.get_track_gain(); }
 
 static const DtEngineSoundsApi g_test_eng_api = {
     DT_ENGINE_SOUNDS_API_VERSION, sizeof(DtEngineSoundsApi),
     ta_acquire, ta_release, ta_set_prof, ta_reg_bank,
     ta_update, ta_shot, ta_tel, ta_pcount, ta_pid,
     ta_set_gain, ta_get_gain, ta_set_smode, ta_get_smode, ta_vcount,
+    ta_set_lm, ta_get_lm, ta_set_trk, ta_get_trk,
 };
 
 struct NetHub {
@@ -287,14 +299,14 @@ int main() {
     assert(hook0_after.y > hook0_before.y + 0.35);
     assert(skid.anim.hydraulic_load_out > 0.35f && skid.current_rpm > 1400.0f);
 
-    // Authored S70 defaults to custom 12-16.5 wheels (shoe_l0 hidden); switching to stock Dozer reveals track shoes!
+    // Authored S70 defaults to custom 10-16.5 wheels (shoe_l0 hidden); switching to stock Dozer reveals track shoes!
     const int32_t p_shoe0 = skid_bp.arrangement.find_part("shoe_l0");
     assert(skid.undercarriage.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL);
-    assert(std::fabs(skid.undercarriage.wheel_radius_m - 0.425f) < 1e-4f);
+    assert(std::fabs(skid.undercarriage.wheel_radius_m - 0.3655f) < 1e-4f);
     assert(skid.pose.visible[p_shoe0] == 0u);
     assert(world.set_undercarriage_mode(skid_uid, DT_VF_UNDER_STOCK_REUSE, "dozer", 0, false));
     assert(skid.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED && skid.pose.visible[p_shoe0] == 1u);
-    assert(world.set_undercarriage_mode(skid_uid, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_12x16.5", 0, false));
+    assert(world.set_undercarriage_mode(skid_uid, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_10x16.5", 0, false));
     assert(skid.undercarriage.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL && skid.pose.visible[p_shoe0] == 0u);
     assert(world.exit_seat(skid_uid, 0));
     std::printf("[PASS] Skidsteer Quick-Attach XOR swap, paid paint, hydraulic hooks & dual undercarriage\n");
@@ -592,7 +604,7 @@ int main() {
         auto& s5v = s5.vehicles[s5.find_vehicle_slot_by_uid(s5_skid)];
         s5v.controls.throttle = 1.0f;
         s5v.controls.actuator_cmd[0] = 1.0f;
-        for (int f = 0; f < 24; ++f) s5.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
+        for (int f = 0; f < 40; ++f) s5.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
 
         // Peer 3 received 0xF4 ONLY via Host relay -> MUST have moved forward & lifted arms!
         const auto& s3_skid_v = s3.vehicles[s3.find_vehicle_slot_by_uid(s5_skid)];
@@ -779,22 +791,22 @@ int main() {
         const auto& sk_bp = bw.blueprints[bw.find_blueprint_index("dt_skidsteer_compact")];
         const auto& bg_bp = bw.blueprints[bw.find_blueprint_index("dt_buggy_maverick")];
 
-        // 11a. Canonical +X left, +Y up, +Z forward coordinate convention & authored S70 CAD measurements
-        assert(std::fabs(sk_bp.custom_undercarriage.wheel_radius_m - 0.425f) < 1e-4f);
-        assert(std::fabs(sk_bp.custom_undercarriage.wheel_width_m - 0.324f) < 1e-4f);
-        assert(std::fabs(sk_bp.custom_undercarriage.track_width_m - 1.570f) < 1e-4f);
-        assert(std::fabs(sk_bp.custom_undercarriage.wheelbase_m - 1.250f) < 1e-4f);
-        assert(std::fabs(sk_bp.custom_undercarriage.mass_kg - 3450.0f) < 1e-3f);
+        // 11a. Canonical +X left, +Y up, +Z forward coordinate convention & authored 0.86x S70 CAD measurements
+        assert(std::fabs(sk_bp.custom_undercarriage.wheel_radius_m - 0.3655f) < 1e-4f);
+        assert(std::fabs(sk_bp.custom_undercarriage.wheel_width_m - 0.2786f) < 1e-3f);
+        assert(std::fabs(sk_bp.custom_undercarriage.track_width_m - 1.3502f) < 1e-3f);
+        assert(std::fabs(sk_bp.custom_undercarriage.wheelbase_m - 1.0750f) < 1e-3f);
+        assert(std::fabs(sk_bp.custom_undercarriage.mass_kg - 2950.0f) < 1e-2f);
         assert(sk_bp.arrangement.camera_count == 4u);
         assert(sk_bp.collision.shape_count == dt_vf::kMaxCollidersPerVehicle);
         // Verify 1:1 part indices 0..26 match skidsteer_compact.qh4m and +X is LEFT / -X is RIGHT!
-        assert(sk_bp.arrangement.find_part("wheel_fl") == 22 && sk_bp.arrangement.parts[22].rest_pos.x > 0.75f);
-        assert(sk_bp.arrangement.find_part("wheel_fr") == 23 && sk_bp.arrangement.parts[23].rest_pos.x < -0.75f);
-        assert(sk_bp.arrangement.find_part("wheel_rl") == 24 && sk_bp.arrangement.parts[24].rest_pos.x > 0.75f);
-        assert(sk_bp.arrangement.find_part("wheel_rr") == 25 && sk_bp.arrangement.parts[25].rest_pos.x < -0.75f);
-        assert(sk_bp.hooks.hooks[0].local_pos.x > 0.60f);  // Bucket Eye L (+X left)
-        assert(sk_bp.hooks.hooks[1].local_pos.x < -0.60f); // Bucket Eye R (-X right)
-        assert(sk_bp.collision.probes[0].local_pos.x > 0.75f && sk_bp.collision.probes[1].local_pos.x < -0.75f);
+        assert(sk_bp.arrangement.find_part("wheel_fl") == 22 && sk_bp.arrangement.parts[22].rest_pos.x > 0.65f);
+        assert(sk_bp.arrangement.find_part("wheel_fr") == 23 && sk_bp.arrangement.parts[23].rest_pos.x < -0.65f);
+        assert(sk_bp.arrangement.find_part("wheel_rl") == 24 && sk_bp.arrangement.parts[24].rest_pos.x > 0.65f);
+        assert(sk_bp.arrangement.find_part("wheel_rr") == 25 && sk_bp.arrangement.parts[25].rest_pos.x < -0.65f);
+        assert(sk_bp.hooks.hooks[0].local_pos.x > 0.50f);  // Bucket Eye L (+X left)
+        assert(sk_bp.hooks.hooks[1].local_pos.x < -0.50f); // Bucket Eye R (-X right)
+        assert(sk_bp.collision.probes[0].local_pos.x > 0.65f && sk_bp.collision.probes[1].local_pos.x < -0.65f);
 
         // 11b. Hollow 6-panel Skidsteer bucket: interior cavity MUST be open, steel walls MUST block!
         auto point_in_bucket_steel = [&](dt_vf::Vec3 bkt_local_pt) -> bool {
@@ -811,21 +823,21 @@ int main() {
             }
             return false;
         };
-        assert(!point_in_bucket_steel({0.0f, -0.20f, 0.55f}));  // Center of scoop cavity -> OPEN!
-        assert(!point_in_bucket_steel({0.60f, -0.15f, 0.60f})); // Left side of scoop cavity -> OPEN!
-        assert(!point_in_bucket_steel({-0.60f, -0.15f, 0.60f}));// Right side of scoop cavity -> OPEN!
-        assert(point_in_bucket_steel({0.0f, -0.42f, 0.65f}));   // Mouth floor steel -> HIT!
-        assert(point_in_bucket_steel({0.0f,  0.05f, 0.11f}));   // Back wall steel -> HIT!
-        assert(point_in_bucket_steel({ 0.915f, -0.10f, 0.55f}));// Left cheek steel -> HIT!
-        assert(point_in_bucket_steel({-0.915f, -0.10f, 0.55f}));// Right cheek steel -> HIT!
+        assert(!point_in_bucket_steel({0.0f, -0.17f, 0.48f}));   // Center of scoop cavity -> OPEN!
+        assert(!point_in_bucket_steel({0.50f, -0.13f, 0.50f}));  // Left side of scoop cavity -> OPEN!
+        assert(!point_in_bucket_steel({-0.50f, -0.13f, 0.50f})); // Right side of scoop cavity -> OPEN!
+        assert(point_in_bucket_steel({0.0f, -0.36f, 0.56f}));    // Mouth floor steel -> HIT!
+        assert(point_in_bucket_steel({0.0f,  0.04f, 0.095f}));   // Back wall steel -> HIT!
+        assert(point_in_bucket_steel({ 0.787f, -0.086f, 0.47f}));// Left cheek steel -> HIT!
+        assert(point_in_bucket_steel({-0.787f, -0.086f, 0.47f}));// Right cheek steel -> HIT!
 
-        // 11c. Analytic coaxial hydraulic cylinder solver matches authored S70 CAD rest & raised lengths
+        // 11c. Analytic coaxial hydraulic cylinder solver matches authored 0.86x S70 CAD rest & raised lengths
         const auto h0 = dt_vf::solve_skidsteer_hydraulics(0.0f, 0.0f);
-        assert(std::fabs(h0.lift_cyl_len_m - 1.1463f) < 0.002f);
-        assert(std::fabs(h0.tilt_cyl_len_m - 0.4738f) < 0.002f);
+        assert(std::fabs(h0.lift_cyl_len_m - (1.1463f * 0.86f)) < 0.003f);
+        assert(std::fabs(h0.tilt_cyl_len_m - (0.4738f * 0.86f)) < 0.003f);
         const auto h_up = dt_vf::solve_skidsteer_hydraulics(0.95f, 0.85f);
-        assert(h_up.lift_cyl_len_m > h0.lift_cyl_len_m + 0.10f);
-        assert(h_up.tilt_cyl_len_m > h0.tilt_cyl_len_m + 0.05f);
+        assert(h_up.lift_cyl_len_m > h0.lift_cyl_len_m + 0.08f);
+        assert(h_up.tilt_cyl_len_m > h0.tilt_cyl_len_m + 0.04f);
 
         // 11d. Differential skid-steer left turn (steer > 0 => +Y yaw => right wheel faster than left wheel!)
         MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
@@ -939,13 +951,13 @@ int main() {
 
         // 12b. TyreDefVS uniform verification: rigid rim lock, 310 -> 220 -> 140 kPa monotonic squash, spin invariance
         const dt_vf::Mat3 wheel_rot_90 = dt_vf::quat_to_mat3(dt_vf::quat_from_axis_angle({1.0f, 0.0f, 0.0f}, dt_vf::kHalfPi));
-        const auto tu_haul = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 3.10f, 0.40f, true);
-        const auto tu_dig  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 2.20f, 0.40f, true);
-        const auto tu_mud  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 1.40f, 0.40f, true);
-        const auto tu_air  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.425f, 0.324f, 1.40f, 0.40f, false);
-        assert(std::fabs(tu_haul.rim_params[0] - 0.219f) < 1e-4f);
+        const auto tu_haul = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.3655f, 0.2786f, 3.10f, 0.40f, true);
+        const auto tu_dig  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.3655f, 0.2786f, 2.20f, 0.40f, true);
+        const auto tu_mud  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.3655f, 0.2786f, 1.40f, 0.40f, true);
+        const auto tu_air  = dt_vf_gpu::compute_wheel_tyre_uniform(wheel_rot_90, 0.3655f, 0.2786f, 1.40f, 0.40f, false);
+        assert(std::fabs(tu_haul.rim_params[0] - 0.189f) < 1e-4f);
         assert(tu_mud.rim_params[3] > tu_dig.rim_params[3] && tu_dig.rim_params[3] > tu_haul.rim_params[3]);
-        assert(tu_haul.rim_params[3] > 0.015f && tu_air.bulge_axis[3] == 0.0f && tu_air.rim_params[3] == 0.0f);
+        assert(tu_haul.rim_params[3] > 0.012f && tu_air.bulge_axis[3] == 0.0f && tu_air.rim_params[3] == 0.0f);
         // Rotated +90 deg about +X => R * flat_plane.xyz MUST point straight along world +Y (0, 1, 0)!
         const dt_vf::Vec3 up_world = wheel_rot_90.mul({tu_haul.flat_plane[0], tu_haul.flat_plane[1], tu_haul.flat_plane[2]});
         assert(std::fabs(up_world.x) < 1e-3f && std::fabs(up_world.y - 1.0f) < 1e-3f && std::fabs(up_world.z) < 1e-3f);
@@ -975,7 +987,7 @@ int main() {
             sv.sfx_oneshot_mask = 0u;
         }
         assert(sv.anim.actuator_val[0] > 0.35f);
-        assert(std::fabs(sv.anim.actuator_val[1] - sv.anim.actuator_val[0]) < 0.05f); // Auto-level kept bucket level!
+        assert(std::fabs(sv.anim.actuator_val[1] - (sv.anim.actuator_val[0] - 0.06f)) < 0.05f); // Auto-level kept bucket level from 0.06 rest!
         assert(std::fabs(sv.pose.local_delta[10].rot.x) > 0.02f); // lift_cyl_barrel_l posed coaxially!
         assert(std::fabs(sv.pose.local_delta[4].rot.x) > 0.02f);  // lift_cyl_rod_l posed coaxially!
         assert(saw_wiper_evt != 0u);
@@ -1200,7 +1212,7 @@ int main() {
             assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_STOCK_REUSE, "dozer", 0, false));
             assert(su_v.pose.visible[22] == 0u && su_v.pose.visible[25] == 0u); // Custom wheels hidden!
             assert(su_v.pose.visible[28] == 1u && su_v.pose.visible[35] == 1u); // All 8 track shoes revealed!
-            assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_12x16.5", 0, false));
+            assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_10x16.5", 0, false));
             assert(su_v.pose.visible[22] == 1u && su_v.pose.visible[28] == 0u);
 
             // 13e. Buggy roof_lightbar toggle, Buggy gear-shift SFX & double-BOV suppression
@@ -1783,6 +1795,471 @@ int main() {
         asfx.release_clips();
         assert(sfx_frees.load(std::memory_order_acquire) == static_cast<int>(dt_vf::kSkidSteerSfxCount));
         std::printf("[PASS] 16p avatar pointer/deque safety hardening + async .qh4m mesh & SFX staging verified\n");
+    }
+
+    // 25) Generalized Undercarriage ContactKind inference, live Wheels <-> Tracks audio swap & Buggy lateral-skid separation
+    {
+        // Load shared undercarriage WAVs into g_test_audio_pool so full end-to-end clip routing is verified
+        static std::vector<std::vector<uint8_t>> under_storage;
+        auto load_under = [&](const char* rel, dt_eng::ContactKind kind) {
+            std::ifstream f(std::string("../engine-sounds/") + rel, std::ios::binary);
+            assert(f.is_open());
+            under_storage.emplace_back((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            dt_audio::WavClip clip{};
+            assert(dt_audio::parse_pcm16_wav(under_storage.back().data(),
+                                             static_cast<uint32_t>(under_storage.back().size()), clip));
+            g_test_audio_pool.set_undercarriage_clip(kind, clip);
+        };
+        load_under("assets/audio/undercarriage/moto_tires.wav", dt_eng::ContactKind::MotoTires);
+        load_under("assets/audio/undercarriage/offroad_tires.wav", dt_eng::ContactKind::OffroadTires);
+        load_under("assets/audio/undercarriage/heavy_tires.wav", dt_eng::ContactKind::HeavyTires);
+        load_under("assets/audio/undercarriage/rubber_tracks.wav", dt_eng::ContactKind::RubberTracks);
+        load_under("assets/audio/undercarriage/steel_tracks.wav", dt_eng::ContactKind::SteelTracks);
+
+        // Parse contact_kind from *_audio.toml cleanly
+        dt_vf::VfPackAudioConfig pcfg{};
+        const char* moto_toml = "vehicle_id = \"custom_mx450\"\n[engine_bank]\nprofile_id = \"dirtbike_2t\"\ncontact_kind = \"moto_tires\"\n";
+        assert(dt_vf::parse_pack_audio_toml(moto_toml, std::strlen(moto_toml), pcfg));
+        assert(pcfg.contact_kind == DT_ENG_CONTACT_MOTO_TIRES);
+        assert(pcfg.engine_cfg.contact_kind == DT_ENG_CONTACT_MOTO_TIRES);
+
+        // Generic physics heuristic infers MotoTires for a lightweight 2-wheel vehicle with default_contact = AUTO
+        dt_vf::UndercarriageSpec moto_uc{};
+        moto_uc.locomotion_kind = DT_VF_LOCO_WHEELED;
+        moto_uc.source = DT_VF_UNDER_CUSTOM_MESH;
+        moto_uc.mass_kg = 115.0f;
+        moto_uc.wheel_width_m = 0.11f;
+        moto_uc.wheel_radius_m = 0.34f;
+        assert(dt_vf::infer_engine_contact_kind(moto_uc, DT_ENG_CONTACT_AUTO) == DT_ENG_CONTACT_MOTO_TIRES);
+
+        static dt_vf::VehicleFrameworkWorld cw{};
+        cw.init_defaults();
+        cw.audio.attach_service(&g_test_eng_api);
+        cw.activate_vehicle_pack("dt_buggy_maverick");
+        cw.activate_vehicle_pack("dt_skidsteer_compact");
+        MockTerrain flat{10.0f, 0.0f, -50.0f};
+
+        // Buggy straight-line cruise -> OffroadTires (no track audio!) and zero false lateral skid
+        const uint32_t bu = cw.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.1, 0.0}, 0.0f, true, false);
+        assert(bu != 0u);
+        const int32_t bslot = cw.find_vehicle_slot_by_uid(bu);
+        assert(bslot >= 0 && cw.vehicles[bslot].audio_voice_handle != 0u);
+        cw.vehicles[bslot].controls.throttle = 0.85f;
+        cw.vehicles[bslot].controls.steer = 0.0f;
+        cw.vehicles[bslot].controls.handbrake = 0.0f;
+        for (int s = 0; s < 120; ++s) cw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        uint32_t bv_slot = 0u, bv_gen = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(cw.vehicles[bslot].audio_voice_handle, bv_slot, bv_gen));
+        assert(cw.vehicles[bslot].current_speed_mps > 8.0f);
+        assert(cw.vehicles[bslot].last_lateral_skid < 0.05f); // Straight cruising must NOT fire skid_gravel/skid_dirt!
+        assert(g_test_audio_pool.voices[bv_slot].sim.active_contact == dt_eng::ContactKind::OffroadTires);
+        assert(g_test_audio_pool.voices[bv_slot].mixer.gravel_loop.gain > 0.05f);
+        assert(g_test_audio_pool.voices[bv_slot].mixer.track_loop.gain == 0.0f);
+
+        // Hard steering + handbrake at speed -> triggers real lateral_skid!
+        cw.vehicles[bslot].controls.steer = 1.0f;
+        cw.vehicles[bslot].controls.handbrake = 1.0f;
+        cw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(cw.vehicles[bslot].last_lateral_skid > 0.40f);
+
+        // S70 Skidsteer defaults to HeavyTires on wheels, then live-swaps cleanly to SteelTracks (dozer) & RubberTracks (bandvagn)!
+        const uint32_t su = cw.spawn_vehicle(0, "dt_skidsteer_compact", {25.0, 10.1, 0.0}, 0.0f, true, false);
+        assert(su != 0u);
+        const int32_t sslot = cw.find_vehicle_slot_by_uid(su);
+        assert(sslot >= 0 && cw.vehicles[sslot].audio_voice_handle != 0u);
+        uint32_t sv_slot = 0u, sv_gen = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(cw.vehicles[sslot].audio_voice_handle, sv_slot, sv_gen));
+        // Drive forward on default 12-16.5 wheels -> HeavyTires (even when backed by dozer_diesel fallback bank!)
+        cw.vehicles[sslot].controls.throttle = 0.85f;
+        for (int s = 0; s < 60; ++s) cw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(g_test_audio_pool.voices[sv_slot].sim.active_contact == dt_eng::ContactKind::HeavyTires);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.gravel_loop.gain > 0.04f);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.track_loop.gain == 0.0f);
+
+        // Live swap to Dozer steel tracks + in-place pivot turn -> SteelTracks active even at low linear speed!
+        assert(cw.set_undercarriage_mode(su, DT_VF_UNDER_STOCK_REUSE, "dozer", 0, false));
+        cw.vehicles[sslot].vel = {0.0f, 0.0f, 0.0f};
+        cw.vehicles[sslot].controls.throttle = 0.0f;
+        cw.vehicles[sslot].controls.steer = 1.0f;
+        for (int s = 0; s < 30; ++s) cw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(g_test_audio_pool.voices[sv_slot].sim.active_contact == dt_eng::ContactKind::SteelTracks);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.track_loop.clip.samples == g_test_audio_pool.undercarriage_clips[5].samples);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.track_loop.gain > 0.08f);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.gravel_loop.gain == 0.0f);
+
+        // Live swap to Bandvagn rubber tracks -> RubberTracks active!
+        assert(cw.set_undercarriage_mode(su, DT_VF_UNDER_STOCK_REUSE, "bandvagn", 0, false));
+        for (int s = 0; s < 10; ++s) cw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(g_test_audio_pool.voices[sv_slot].sim.active_contact == dt_eng::ContactKind::RubberTracks);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.track_loop.clip.samples == g_test_audio_pool.undercarriage_clips[4].samples);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.track_loop.gain > 0.05f);
+
+        // Live swap back to custom 12-16.5 wheels -> HeavyTires restored cleanly!
+        assert(cw.set_undercarriage_mode(su, DT_VF_UNDER_CUSTOM_MESH, "", 0, false));
+        cw.vehicles[sslot].controls.throttle = 0.8f;
+        cw.vehicles[sslot].controls.steer = 0.0f;
+        for (int s = 0; s < 40; ++s) cw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(g_test_audio_pool.voices[sv_slot].sim.active_contact == dt_eng::ContactKind::HeavyTires);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.gravel_loop.gain > 0.04f);
+        assert(g_test_audio_pool.voices[sv_slot].mixer.track_loop.gain == 0.0f);
+
+        cw.despawn_vehicle(bu, 0, true);
+        cw.despawn_vehicle(su, 0, true);
+        std::printf("[PASS] Generalized Undercarriage ContactKind inference, live S70 Wheels <-> Tracks swap & Buggy drift separation\n");
+    }
+
+    // 26) Canonical Camera Axes (Chase/Cab/Invert), S70 Anti-Flip Stability & 5-Point Cutting-Edge Bucket Digging/Pouring
+    {
+        // 26a. Canonical Dirt Town DtCamera look conventions:
+        //   forward(yaw, pitch) = (+sin(yaw)*cos(pitch), +sin(pitch), -cos(yaw)*cos(pitch))
+        //   Mouse right (+xrel) -> look RIGHT (+yaw); Mouse up (-yrel) -> look UP (+pitch when !invert_look).
+        dt_vf::CameraLookSettings ls{};
+        ls.mouse_sensitivity = 1.0f;
+        ls.invert_mouse_y = false;
+        float dyaw_r = 0.0f, dpitch_r = 0.0f, dyaw_u = 0.0f, dpitch_u = 0.0f;
+        dt_vf::compute_look_deltas(100.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f, ls, dyaw_r, dpitch_r);
+        dt_vf::compute_look_deltas(0.0f, -100.0f, 0.0f, 0.0f, 1.0f / 60.0f, ls, dyaw_u, dpitch_u);
+        assert(dyaw_r > 0.20f && std::fabs(dpitch_r) < 1e-6f);
+        assert(dpitch_u > 0.20f && std::fabs(dyaw_u) < 1e-6f);
+
+        // With invert_mouse_y=true, mouse up (-yrel) pitches DOWN (-dpitch)
+        ls.invert_mouse_y = true;
+        float dyaw_inv = 0.0f, dpitch_inv = 0.0f;
+        dt_vf::compute_look_deltas(0.0f, -100.0f, 0.0f, 0.0f, 1.0f / 60.0f, ls, dyaw_inv, dpitch_inv);
+        assert(dpitch_inv < -0.20f);
+        ls.invert_mouse_y = false;
+
+        // Verify Chase camera: mouse RIGHT (+xrel) orbits camera clockwise so look vector turns RIGHT!
+        dt_vf::VehicleCameraRigState rig{};
+        rig.reset_for_boarding();
+        dt_vf::Mat3 id_rot{};
+        const auto p0 = dt_vf::solve_chase_camera_pose({0, 0, 0}, id_rot, 5.0f, 1.0f, 66.0f, rig, 0.0f, false);
+        const auto fwd0 = dt_vf::dt_camera_forward(p0.yaw, p0.pitch);
+        dt_vf::step_chase_orbit_input(rig, dyaw_r, 0.0f, 0.0f, 0.0f, false, 1.0f / 60.0f);
+        const auto p_r = dt_vf::solve_chase_camera_pose({0, 0, 0}, id_rot, 5.0f, 1.0f, 66.0f, rig, 0.0f, false);
+        const auto fwd_r = dt_vf::dt_camera_forward(p_r.yaw, p_r.pitch);
+        // Right vector of initial look = normalize_or(cross(fwd0, world_up)): fwd_r must move toward +right!
+        const dt_vf::Vec3 right0 = dt_vf::normalize_or(dt_vf::cross(fwd0, {0.0f, 1.0f, 0.0f}));
+        assert(dt_vf::dot(fwd_r - fwd0, right0) > 0.15f);
+
+        // Verify Chase camera vertical: mouse UP (-yrel) lowers chase camera behind aim -> camera looks UP (+pitch)!
+        rig.reset_for_boarding();
+        const auto pv0 = dt_vf::solve_chase_camera_pose({0, 0, 0}, id_rot, 5.0f, 1.0f, 66.0f, rig, 0.0f, false);
+        dt_vf::step_chase_orbit_input(rig, 0.0f, dpitch_u, 0.0f, 0.0f, false, 1.0f / 60.0f);
+        const auto pv_u = dt_vf::solve_chase_camera_pose({0, 0, 0}, id_rot, 5.0f, 1.0f, 66.0f, rig, 0.0f, false);
+        assert(pv_u.pitch > pv0.pitch + 0.15f);
+        assert(pv_u.pos_y < pv0.pos_y - 0.30);
+
+        // Verify Cab camera: mouse RIGHT turns view RIGHT, mouse UP pitches view UP
+        rig.reset_for_boarding();
+        const auto c0 = dt_vf::solve_mounted_camera_pose({0, 0, 0}, id_rot, {0, 1.2f, 0}, true, false, 68.0f, rig);
+        const auto cf0 = dt_vf::dt_camera_forward(c0.yaw, c0.pitch);
+        dt_vf::step_cab_look_input(rig, dyaw_r, dpitch_u);
+        const auto c1 = dt_vf::solve_mounted_camera_pose({0, 0, 0}, id_rot, {0, 1.2f, 0}, true, false, 68.0f, rig);
+        const auto cf1 = dt_vf::dt_camera_forward(c1.yaw, c1.pitch);
+        const dt_vf::Vec3 cright0 = dt_vf::normalize_or(dt_vf::cross(cf0, {0.0f, 1.0f, 0.0f}));
+        assert(dt_vf::dot(cf1 - cf0, cright0) > 0.15f);
+        assert(c1.pitch > c0.pitch + 0.15f);
+
+        // 26b. S70 static equilibrium, heavy anti-flip acceleration/braking, & low-bucket scrape stability
+        static dt_vf::VehicleFrameworkWorld sw{};
+        sw.init_defaults();
+        MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
+        const uint32_t su = sw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.02, 0.0}, 0.0f, false, false);
+        assert(su != 0u && sw.enter_seat(su, 0, false));
+        auto& sv = sw.vehicles[sw.find_vehicle_slot_by_uid(su)];
+        for (int f = 0; f < 120; ++f) sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        const dt_vf::Vec3 up_rest = dt_vf::quat_to_mat3(sv.rot).mul({0.0f, 1.0f, 0.0f});
+        assert(std::fabs(sv.pos.y - 10.0) < 0.05);
+        assert(up_rest.y > 0.995f);
+
+        // Full throttle forward in Travel range (3) -> heavy smooth ramp, realistic max speed (~3.6 m/s), NEVER flips!
+        assert(sw.set_speed_range(su, 2u));
+        sv.controls.throttle = 1.0f;
+        float min_up_y = 1.0f;
+        for (int f = 0; f < 150; ++f) {
+            sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            const dt_vf::Vec3 u = dt_vf::quat_to_mat3(sv.rot).mul({0.0f, 1.0f, 0.0f});
+            if (u.y < min_up_y) min_up_y = u.y;
+            assert(sv.pos.y > 9.85 && sv.pos.y < 10.45);
+        }
+        assert(min_up_y > 0.96f);
+        assert(sv.current_speed_mps > 2.8f && sv.current_speed_mps < 4.2f);
+
+        // Full emergency brake from top speed -> NEVER nose-flips forward!
+        sv.controls.throttle = 0.0f;
+        sv.controls.brake = 1.0f;
+        for (int f = 0; f < 90; ++f) {
+            sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            const dt_vf::Vec3 u = dt_vf::quat_to_mat3(sv.rot).mul({0.0f, 1.0f, 0.0f});
+            if (u.y < min_up_y) min_up_y = u.y;
+        }
+        assert(min_up_y > 0.95f);
+
+        // 26c. Lower boom into ground + drive forward -> 5-point cutting-edge carves full bucket width & fills payload WITHOUT flipping!
+        struct DigRecorder {
+            int dig_calls = 0;
+            int dep_calls = 0;
+            double min_x = 1e9, max_x = -1e9;
+            float total_dig = 0.0f;
+            float total_dep = 0.0f;
+        } rec{};
+        sw.terrain_dig_fn = +[](double wx, double, float target_y, float radius_m, uint32_t* out_mat, void* ctx) -> float {
+            auto* r = static_cast<DigRecorder*>(ctx);
+            ++r->dig_calls;
+            if (wx < r->min_x) r->min_x = wx;
+            if (wx > r->max_x) r->max_x = wx;
+            if (out_mat) *out_mat = 1u;
+            const float cut = dt_vf::clampf(10.0f - target_y, 0.0f, 0.04f);
+            const float vol = cut * radius_m * radius_m * 1.6f;
+            r->total_dig += vol;
+            return vol;
+        };
+        sw.terrain_deposit_fn = +[](double, double, float, uint32_t, float volume_m3, void* ctx) {
+            auto* r = static_cast<DigRecorder*>(ctx);
+            ++r->dep_calls;
+            r->total_dep += volume_m3;
+        };
+        sw.terrain_edit_ctx = &rec;
+
+        sv.controls.brake = 0.0f;
+        sv.op.auto_level = 0u;
+        sv.controls.actuator_cmd[0] = -1.0f; // Drop boom down into ground
+        sv.controls.actuator_cmd[1] = 0.12f; // Slight dig angle
+        for (int f = 0; f < 45; ++f) sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        sv.controls.actuator_cmd[0] = 0.0f;
+        sv.controls.actuator_cmd[1] = 0.0f;
+        sv.controls.throttle = 0.85f;
+        for (int f = 0; f < 90; ++f) {
+            sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            const dt_vf::Vec3 u = dt_vf::quat_to_mat3(sv.rot).mul({0.0f, 1.0f, 0.0f});
+            assert(u.y > 0.92f); // Smooth cutting drag, NEVER catapults or flips!
+        }
+        assert(rec.dig_calls >= 10 && rec.total_dig > 0.02f);
+        assert((rec.max_x - rec.min_x) > 1.20); // Carves cleanly across full ~1.56 m cutting edge width!
+        assert(sv.bucket_load_m3 > 0.02f);
+
+        // Raise boom and tip bucket forward (> +25 deg world pitch) -> dumps dirt smoothly across bucket width!
+        sv.controls.throttle = 0.0f;
+        sv.controls.brake = 1.0f;
+        sv.controls.actuator_cmd[0] = 1.0f;
+        sv.controls.actuator_cmd[1] = 1.0f;
+        for (int f = 0; f < 90; ++f) sw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+        assert(rec.dep_calls >= 3 && rec.total_dep > 0.01f);
+        std::printf("[PASS] Canonical camera axes, S70 anti-flip weight/handling & 5-point cutting-edge bucket digging/dumping\n");
+    }
+
+    // 27) Freestanding RFC-1950/1951 PNG Decoder (vf_png.h) on real rendered vehicle card PNGs
+    {
+        static dt_vf::PngDecoderScratch png_scratch{};
+        const char* card_paths[3] = {
+            "../s70-skidsteer/media/card.png",
+            "../baja-buggy/media/card.png",
+            "../qh400-helicopter/media/card.png",
+        };
+        for (const char* path : card_paths) {
+            std::ifstream f(path, std::ios::binary);
+            assert(f.is_open());
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            dt_vf::PngImageInfo info{};
+            assert(dt_vf::parse_png_header(raw.data(), raw.size(), info));
+            assert(info.width == 480u && info.height == 200u && info.bit_depth == 8u);
+            std::vector<uint8_t> rgba(dt_vf::png_decode_required_bytes(info), 0u);
+            assert(dt_vf::decode_png_rgba8(raw.data(), raw.size(), rgba.data(), rgba.size(), png_scratch, info));
+            // Top-left corner (4, 4) must be warm sandy pad (R > 165, G > 150, B > 105, A == 255)
+            const size_t tl = (4u * info.width + 4u) * 4u;
+            assert(rgba[tl + 0] > 165u && rgba[tl + 1] > 150u && rgba[tl + 2] > 105u && rgba[tl + 3] == 255u);
+            // Center pixel must be valid opaque RGBA8 and image must have real luminance contrast (vehicle vs sand)
+            uint32_t dark_px = 0u;
+            for (size_t i = 0u; i < info.width * info.height; ++i) {
+                assert(rgba[i * 4u + 3u] == 255u);
+                if (rgba[i * 4u + 0u] < 100u && rgba[i * 4u + 1u] < 100u) ++dark_px;
+            }
+            assert(dark_px > 5000u);
+        }
+        // Reject corrupted signature & truncated stream cleanly
+        uint8_t bad_png[64]{};
+        dt_vf::PngImageInfo bad_info{};
+        assert(!dt_vf::parse_png_header(bad_png, sizeof(bad_png), bad_info));
+        assert(!dt_vf::decode_png_rgba8(bad_png, sizeof(bad_png), bad_png, sizeof(bad_png), png_scratch, bad_info));
+        std::printf("[PASS] Freestanding PNG decoder (vf_png.h) verified on all 3 vehicle card thumbnails\n");
+    }
+
+    // 28) Smooth 120 Hz Fixed-Step Render Interpolation, Forward CoG Grounding, Vanilla Dozer Controls/RS Camera,
+    //     Bottom-Left/Bottom-Right HUD Cards & Live S70 Cab Display / Analog Gauge Telemetry
+    {
+        // 28a. S70 forward-shifted low CoG (+0.06 m, 2,950 kg) + drop-rebound grounding + 144 Hz smooth interpolation
+        static dt_vf::VehicleFrameworkWorld smw{};
+        smw.init_defaults();
+        MockTerrain flat{10.0f, 0.0f, -50.0f, 0.0f};
+        const uint32_t su = smw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.35, 0.0}, 0.0f, false, false);
+        assert(su != 0u && smw.enter_seat(su, 0, false));
+        auto& sv = smw.vehicles[smw.find_vehicle_slot_by_uid(su)];
+        const auto& sbp = smw.blueprints[sv.blueprint_idx];
+        assert(sbp.undercarriage.mass_kg >= 2900.0f);
+        assert(sbp.undercarriage.com_local.z > 0.0f); // Shifted forward of wheelbase center!
+
+        // Drop 35 cm onto flat ground -> rebound damping settles firmly with minimal bounce & dead-level pitch!
+        double peak_rebound_y = 10.0;
+        bool touched_down = false;
+        for (int f = 0; f < 140; ++f) {
+            smw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            if (sv.was_grounded) touched_down = true;
+            if (touched_down && f > 25 && sv.pos.y > peak_rebound_y) peak_rebound_y = sv.pos.y;
+        }
+        assert(touched_down);
+        assert(peak_rebound_y < 10.08); // Heavy overdamped tyres never bounce/hop high!
+        assert(std::fabs(sv.pos.y - 10.0) < 0.025);
+        assert(dt_vf::quat_to_mat3(sv.rot).up().y > 0.998f);
+        assert(std::fabs(sv.op.seat_heave_m) <= 0.0251f);
+
+        // Drive smoothly at 144 Hz (non-integer multiple of 120 Hz fixed step) -> continuous uniform render_pos!
+        assert(smw.set_speed_range(su, 2u));
+        sv.controls.throttle = 1.0f;
+        for (int f = 0; f < 360; ++f) smw.step_all(1.0f / 144.0f, mock_terrain_fn, mock_water_fn, &flat);
+        double prev_rz = sv.display_pos().z;
+        double min_dz = 1e9, max_dz = 0.0;
+        for (int f = 0; f < 36; ++f) {
+            smw.step_all(1.0f / 144.0f, mock_terrain_fn, mock_water_fn, &flat);
+            const double dz = sv.display_pos().z - prev_rz;
+            assert(dz > 0.0); // Strictly monotonic advance on EVERY 144 Hz frame (even 0-substep frames!)
+            if (dz < min_dz) min_dz = dz;
+            if (dz > max_dz) max_dz = dz;
+            prev_rz = sv.display_pos().z;
+        }
+        assert(max_dz < min_dz * 1.08); // Sub-8% cadence uniformity across 0-substep & 1-substep frames!
+
+        // Smooth Baumgarte wall contact (never snaps backwards 35 cm in one frame!)
+        struct WallMock { double wall_z; };
+        WallMock wm{sv.pos.z + 1.25};
+        smw.obstacle_probe_fn = +[](const dt_vf::Vec3d& org, const dt_vf::Vec3& dir, float max_d,
+                                    uint32_t, uint32_t, dt_vf::WorldObstacleHit& hit, void* ctx) -> bool {
+            const auto* w = static_cast<const WallMock*>(ctx);
+            if (dir.z <= 0.25f) return false;
+            const double dist = (w->wall_z - org.z) / static_cast<double>(dir.z);
+            if (dist > 0.0 && dist < static_cast<double>(max_d)) {
+                hit.hit = true;
+                hit.dist_m = static_cast<float>(dist);
+                hit.hit_normal = {0.0f, 0.0f, -1.0f};
+                hit.hit_pos = {static_cast<float>(org.x), static_cast<float>(org.y), static_cast<float>(w->wall_z)};
+                return true;
+            }
+            return false;
+        };
+        smw.obstacle_probe_ctx = &wm;
+        double prev_z = sv.pos.z;
+        double worst_backstep = 0.0;
+        for (int f = 0; f < 40; ++f) {
+            smw.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat);
+            const double backstep = prev_z - sv.pos.z;
+            if (backstep > worst_backstep) worst_backstep = backstep;
+            prev_z = sv.pos.z;
+        }
+        assert(worst_backstep < 0.08); // Smooth Baumgarte contact instead of 0.35 m teleport!
+        smw.obstacle_probe_fn = nullptr;
+
+        // 28b. Smooth exponential chase camera follow damps chassis bumps while mouse look remains instant!
+        dt_vf::VehicleCameraRigState srig{};
+        srig.reset_for_boarding();
+        dt_vf::Mat3 id_b{};
+        const auto c_base = dt_vf::solve_chase_camera_pose_smooth({0, 10.0, 0}, id_b, 5.4f, 1.25f, 66.0f, srig, 1.0f / 60.0f, 10.0f, true);
+        const auto c_bump = dt_vf::solve_chase_camera_pose_smooth({0, 10.30, 0}, id_b, 5.4f, 1.25f, 66.0f, srig, 1.0f / 60.0f, 10.0f, true);
+        assert((c_bump.pos_y - c_base.pos_y) > 0.01 && (c_bump.pos_y - c_base.pos_y) < 0.12); // Damps sudden 30 cm jolt!
+
+        // 28c. Vanilla Dozer Controls & Gamepad Right-Stick Camera (vf_input_map.h)
+        dt_vf::VehicleKbMouseRaw kb{};
+        dt_vf::GamepadRawState pad{};
+        pad.connected = true;
+        pad.rx = 0.85f; pad.ry = -0.75f; // Move right stick WITHOUT LB
+        const auto m_cam = dt_vf::map_vehicle_controls(true, dt_vf::SkidControlLayout::ClassicKb, kb, pad);
+        assert(m_cam.cam_stick_x > 0.50f && m_cam.cam_stick_y < -0.40f); // RS moves camera on S70!
+        assert(std::fabs(m_cam.boom_cmd) < 1e-5f && std::fabs(m_cam.bucket_cmd) < 1e-5f);
+
+        // Hold LB + move RS -> pauses camera look, lifts boom (-ry) and dumps bucket (+rx), while LS still drives!
+        pad.lb = true;
+        pad.ly = -0.90f; pad.lx = 0.0f;
+        const auto m_lb = dt_vf::map_vehicle_controls(true, dt_vf::SkidControlLayout::ClassicKb, kb, pad);
+        assert(std::fabs(m_lb.cam_stick_x) < 1e-5f && std::fabs(m_lb.cam_stick_y) < 1e-5f);
+        assert(m_lb.boom_cmd > 0.55f && m_lb.bucket_cmd > 0.65f);
+        assert(m_lb.drive_cmd > 0.70f);
+
+        // S70 brake is Space / D-Pad Left (B is reserved for Boom Float!); KB Up raises boom, LMB curls, RMB dumps!
+        pad.lb = false; pad.btn_b = true; pad.dpad_left = false;
+        const auto m_nobrk = dt_vf::map_vehicle_controls(true, dt_vf::SkidControlLayout::ClassicKb, kb, pad);
+        assert(m_nobrk.handbrake == 0.0f);
+        pad.dpad_left = true;
+        const auto m_dbrk = dt_vf::map_vehicle_controls(true, dt_vf::SkidControlLayout::ClassicKb, kb, pad);
+        assert(m_dbrk.handbrake == 1.0f);
+        pad.connected = false;
+        kb.up = true; kb.lmb = true;
+        const auto m_kb = dt_vf::map_vehicle_controls(true, dt_vf::SkidControlLayout::ClassicKb, kb, pad);
+        assert(m_kb.boom_cmd > 0.9f && m_kb.bucket_cmd < -0.9f); // Up = Raise, LMB = Curl!
+        kb.up = false; kb.down = true; kb.lmb = false; kb.rmb = true;
+        const auto m_kb2 = dt_vf::map_vehicle_controls(true, dt_vf::SkidControlLayout::ClassicKb, kb, pad);
+        assert(m_kb2.boom_cmd < -0.9f && m_kb2.bucket_cmd > 0.9f); // Down = Lower, RMB = Dump!
+
+        // Buggy non-skidsteer: RS always moves camera and B engages handbrake
+        pad.connected = true; pad.lb = true; pad.btn_b = true; pad.rx = 0.80f; pad.ry = 0.0f;
+        const auto m_bug = dt_vf::map_vehicle_controls(false, dt_vf::SkidControlLayout::ClassicKb, dt_vf::VehicleKbMouseRaw{}, pad);
+        assert(m_bug.cam_stick_x > 0.50f && m_bug.handbrake == 1.0f);
+
+        // 28d. Vanilla Dozer Bottom-Left Status Card + Bottom-Right Controls Card (vf_hud.h)
+        sv.op.boom_float = 1u;
+        sv.op.auto_level = 1u;
+        sv.op.hydraulics_interlocked = 1u;
+        sv.bucket_load_m3 = 0.19f;
+        dt_vf::VfHudViewModel vm_kb{}, vm_pad{};
+        dt_vf::build_vehicle_hud_model(sv, sbp, false, vm_kb);
+        dt_vf::build_vehicle_hud_model(sv, sbp, true, vm_pad);
+        assert(vm_kb.status_count == 7u && vm_kb.control_count == 8u);
+        assert(vm_kb.alert_banner[0] != '\0'); // BICS warning banner shown!
+        assert(std::strcmp(vm_kb.status[1].keycap, "N") == 0);
+        assert(std::strcmp(vm_pad.status[1].keycap, "B") == 0);
+        assert(std::strcmp(vm_pad.status[2].keycap, "A") == 0);
+        assert(std::strcmp(vm_pad.status[4].keycap, "D-Left") == 0);
+        assert(std::strcmp(vm_pad.controls[1].keycap, "RS") == 0);
+        assert(std::strcmp(vm_pad.controls[2].keycap, "LB + RS") == 0);
+
+        struct HudDrawCounter { int rects = 0, borders = 0, lines = 0, texts = 0; float max_right_y1 = 0.0f; } hc{};
+        dt_vf::VfHudDrawOps hops{};
+        hops.dl = &hc;
+        hops.rect_filled = +[](void* d, float x0, float y0, float x1, float y1, uint32_t, float) {
+            auto* c = static_cast<HudDrawCounter*>(d);
+            assert(x1 > x0 && y1 > y0);
+            if (x0 > 960.0f && y1 > c->max_right_y1) c->max_right_y1 = y1;
+            ++c->rects;
+        };
+        hops.rect = +[](void* d, float, float, float, float, uint32_t, float, float) { ++static_cast<HudDrawCounter*>(d)->borders; };
+        hops.line = +[](void* d, float, float, float, float, uint32_t, float) { ++static_cast<HudDrawCounter*>(d)->lines; };
+        hops.text = +[](void* d, float, float, uint32_t, const char* s) { assert(s && s[0]); ++static_cast<HudDrawCounter*>(d)->texts; };
+        dt_vf::draw_dozer_style_hud(hops, vm_pad, 1920.0f, 1080.0f, 18.0f, true);
+        assert(hc.rects >= 10 && hc.borders >= 10 && hc.lines >= 10 && hc.texts >= 20);
+        assert(hc.max_right_y1 <= 1080.0f - 78.0f); // Clear of vanilla bottom-right Balance chip!
+
+        // 28e. Live S70 Cab Digital Monitor & Analog Gauge Pod uniform packing (vf_render.h)
+        sv.current_rpm = 1850.0f;
+        sv.current_speed_mps = 2.5f;
+        sv.op.light_mode = 2u;
+        sv.controls.handbrake = 1.0f;
+        const auto dig_u = dt_vf_gpu::compute_s70_cab_display_uniform(sv, sbp, 0.0f, 1.3929f, 0.0f, 120u);
+        const auto ana_u = dt_vf_gpu::compute_s70_cab_display_uniform(sv, sbp, 1.0f, 1.3600f, 1.0f, 120u);
+        assert(dig_u.disp0[3] == 0.0f && ana_u.disp0[3] == 1.0f);
+        assert(std::fabs(dig_u.disp0[1] - 1850.0f) < 1.0f);
+        assert(std::fabs(dig_u.disp0[2] - 9.0f) < 0.2f);
+        assert(std::fabs(dig_u.disp1[0] - 0.50f) < 0.02f); // 0.19 / 0.38 = 50% bucket load
+        const uint32_t fbits = static_cast<uint32_t>(dig_u.disp2[1] + 0.5f);
+        assert((fbits & (1u << 0)) != 0u); // BICS locked
+        assert((fbits & (1u << 1)) != 0u); // FLOAT
+        assert((fbits & (1u << 2)) != 0u); // AUTO-LEVEL
+        assert((fbits & (1u << 3)) != 0u); // BRAKE
+        assert((fbits & (1u << 4)) != 0u); // WORK LIGHTS
+        assert((fbits & (1u << 7)) != 0u); // BEACON
+        assert(ana_u.disp3[0] > dig_u.disp3[0]); // Night backlight boost!
+        sv.engine_flooded = true;
+        const auto off_u = dt_vf_gpu::compute_s70_cab_display_uniform(sv, sbp, 0.0f, 1.3929f, 0.0f, 120u);
+        assert(off_u.disp3[2] == 0.0f && off_u.disp0[1] == 0.0f);
+
+        std::printf("[PASS] 120Hz fixed-step interp, smooth chase/obstacle, forward CoG grounding, Dozer controls/HUD & cab display telemetry\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

@@ -90,6 +90,9 @@ struct VehicleOperatorState {
     float pedal_l_rad = 0.0f;
     float pedal_r_rad = 0.0f;
     float prev_lift_rad = 0.0f;
+    // Air-ride operator seat suspension (matches Dirt Town dozer.toml: seat_hz=1.6, seat_damping=0.35, travel=0.025m)
+    float seat_heave_m = 0.0f;
+    float seat_heave_vel = 0.0f;
 
     void reset_defaults() {
         layout = SkidControlLayout::ClassicKb;
@@ -112,6 +115,22 @@ struct VehicleOperatorState {
         joy_l_pitch = joy_l_roll = joy_r_pitch = joy_r_roll = 0.0f;
         pedal_l_rad = pedal_r_rad = 0.0f;
         prev_lift_rad = 0.0f;
+        seat_heave_m = 0.0f;
+        seat_heave_vel = 0.0f;
+    }
+
+    /* Step air-ride seat suspension spring-damper from chassis vertical acceleration. */
+    void step_seat_suspension(float chassis_accel_y, float dt) {
+        const float sdt = clampf(dt, 1.0f / 240.0f, 0.05f);
+        constexpr float kOmega = kTwoPi * 1.6f; // 1.6 Hz natural seat frequency
+        constexpr float kZeta  = 0.42f;         // Cushioned industrial air-ride damping
+        constexpr float kMaxTravel = 0.025f;    // +/- 2.5 cm vertical travel
+        const float drive_a = clampf(-chassis_accel_y * 0.45f, -6.0f, 6.0f);
+        const float a = drive_a - (kOmega * kOmega) * seat_heave_m - (2.0f * kZeta * kOmega) * seat_heave_vel;
+        seat_heave_vel += a * sdt;
+        seat_heave_m += seat_heave_vel * sdt;
+        if (seat_heave_m > kMaxTravel) { seat_heave_m = kMaxTravel; if (seat_heave_vel > 0.0f) seat_heave_vel = 0.0f; }
+        if (seat_heave_m < -kMaxTravel) { seat_heave_m = -kMaxTravel; if (seat_heave_vel < 0.0f) seat_heave_vel = 0.0f; }
     }
 
     static float ramp_towards(float cur, float target, float dt, float rise_s, float fall_s) {
@@ -195,8 +214,9 @@ inline void apply_skidsteer_articulation_pose(
     pose.local_delta[9].rot  = quat_from_axis_angle(ax_x, hyd.tilt_barrel_local_rx_rad);
     pose.local_delta[8].rot  = quat_from_axis_angle(ax_x, hyd.tilt_rod_local_rx_rad);
 
-    // Cab controls & wiper (coaxial windshield normal from skidsteer_compact.qh4m)
+    // Cab controls, air-ride seat heave (part 15), & wiper (coaxial windshield normal from skidsteer_compact.qh4m)
     pose.local_delta[14].rot = quat_from_axis_angle({0.0f, 0.26312f, 0.96476f}, op.wiper_angle_rad);
+    pose.local_delta[15].pos = {0.0f, op.seat_heave_m, 0.0f};
     pose.local_delta[16].rot = quat_mul(quat_from_axis_angle(ax_x, op.joy_l_pitch), quat_from_axis_angle(ax_z, op.joy_l_roll));
     pose.local_delta[17].rot = quat_mul(quat_from_axis_angle(ax_x, op.joy_r_pitch), quat_from_axis_angle(ax_z, op.joy_r_roll));
     pose.local_delta[18].rot = quat_from_axis_angle(ax_x, -op.lap_bar_rad);
@@ -211,8 +231,8 @@ inline Quat quat_from_two_vecs(Vec3 from_v, Vec3 to_v) {
     const Vec3 u = normalize_or(from_v, {0.0f, 1.0f, 0.0f});
     const Vec3 v = normalize_or(to_v, {0.0f, 1.0f, 0.0f});
     const float d = clampf(dot(u, v), -1.0f, 1.0f);
-    if (d > 0.99995f) return quat_identity();
-    if (d < -0.99995f) {
+    if (d > 0.9999999f) return quat_identity();
+    if (d < -0.999999f) {
         Vec3 ortho = cross(u, {0.0f, 0.0f, 1.0f});
         if (length_sq(ortho) < 1e-4f) ortho = cross(u, {1.0f, 0.0f, 0.0f});
         return quat_from_axis_angle(normalize_or(ortho, {1.0f, 0.0f, 0.0f}), kPi);

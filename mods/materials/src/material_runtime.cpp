@@ -488,14 +488,17 @@ void win_free(void* ptr) {
 
 uint32_t read_live_quality_and_look(QualityScalingMode qs, void* renderer, LookDistances& out_look) {
     int32_t raw_q = 3;
-    if (renderer) {
-        const auto* rbytes = static_cast<const unsigned char*>(renderer);
-        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
-    } else if (g_get_settings) {
+    bool got_q = false;
+    if (g_get_settings) {
         if (const void* settings = g_get_settings()) {
             const auto* sbytes = static_cast<const unsigned char*>(settings);
             raw_q = *reinterpret_cast<const int32_t*>(sbytes + g_off_settings_graphics);
+            got_q = true;
         }
+    }
+    if (!got_q && renderer) {
+        const auto* rbytes = static_cast<const unsigned char*>(renderer);
+        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
     }
     const uint32_t live_q = clamp_quality_preset(raw_q);
     const uint32_t eff_q = effective_quality_tier(qs, live_q);

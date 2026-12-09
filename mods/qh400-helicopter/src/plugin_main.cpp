@@ -330,7 +330,7 @@ using SerializeSaveFn = void* (WIN_ABI *)(const uint8_t*, void*);
 using WorldComputeSiteSigFn = uint64_t (WIN_ABI *)(void*);
 using DestroyGpuDevFn = void (WIN_ABI *)(void*);
 using AvatarWorldFn = void (WIN_ABI *)(void*);
-using WalkerStepFn = void (WIN_ABI *)(void*, uint64_t, uint64_t, uint64_t);
+using WalkerStepFn = void (WIN_ABI *)(void*, float, uint8_t);
 using ControlsPanelFn = uint64_t (WIN_ABI *)(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 using ControlsScrollEndFn = void (WIN_ABI *)(void*);
 using ControlsAutoShowingFn = int32_t (WIN_ABI *)(void*);
@@ -1441,24 +1441,24 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     g_step_avatar_jolt_id = 0xFFFFFFFFu;
 }
 
-void WIN_ABI hook_walker_step(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
+void WIN_ABI hook_walker_step(void* avatar, float dt, uint8_t flag) {
     if (local_in_heli() && avatar && (avatar == g_current_local_avatar || (g_in_local_heli_avatar_step && avatar == g_local_avatar_ptr))) {
         return;
     }
     auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_step);
-    if (orig) orig(avatar, a2, a3, a4);
+    if (orig) orig(avatar, dt, flag);
 }
 
-void WIN_ABI hook_walker_local1(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
+void WIN_ABI hook_walker_local1(void* avatar, float dt, uint8_t flag) {
     if (local_in_heli() && avatar && avatar == g_current_local_avatar) return;
     auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_local1);
-    if (orig) orig(avatar, a2, a3, a4);
+    if (orig) orig(avatar, dt, flag);
 }
 
-void WIN_ABI hook_walker_local2(void* avatar, uint64_t a2, uint64_t a3, uint64_t a4) {
+void WIN_ABI hook_walker_local2(void* avatar, float dt, uint8_t flag) {
     if (local_in_heli() && avatar && avatar == g_current_local_avatar) return;
     auto orig = reinterpret_cast<WalkerStepFn>(g_orig_walker_local2);
-    if (orig) orig(avatar, a2, a3, a4);
+    if (orig) orig(avatar, dt, flag);
 }
 
 void WIN_ABI hook_avatar_jolt_active(void* physics, uint32_t body_id, uint8_t active) {
@@ -2349,7 +2349,18 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     qh::ControlSnapshot in{};
     in.use_logical_axes = true;
     in.mouse_cyclic = g_bindings.mouse_cyclic;
-    in.invert_mouse_y = g_bindings.invert_mouse_y;
+    float game_mouse_sens = 1.0f;
+    bool game_invert_look = false;
+    if (g_get_settings && g_build) {
+        const auto* st = static_cast<const uint8_t*>(g_get_settings());
+        if (st) {
+            const float s = *reinterpret_cast<const float*>(st + g_build->off_settings_volume + 0x0Cu);
+            const uint8_t inv = st[g_build->off_settings_volume + 0x10u];
+            if (qh_pool::is_finite_f(s) && s >= 0.05f && s <= 10.0f) game_mouse_sens = s;
+            if (inv <= 1u) game_invert_look = (inv != 0u);
+        }
+    }
+    in.invert_mouse_y = (g_bindings.invert_mouse_y != game_invert_look);
 
     auto orig_kbd = reinterpret_cast<SdlGetKbdStateFn>(g_orig_get_kbd_state);
     int kcount = 0;
@@ -2373,8 +2384,8 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         in.pad_orbit_y    = axis_pair(qh::ActOrbitUp, qh::ActOrbitDown);
         in.act_hover_hold = g_bindings.eval_action_held(qh::ActHoverHold, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
         in.act_refuel     = refuel_held;
-        in.mouse_dx = g_acc_mouse_dx;
-        in.mouse_dy = g_acc_mouse_dy;
+        in.mouse_dx = g_acc_mouse_dx * game_mouse_sens;
+        in.mouse_dy = g_acc_mouse_dy * game_mouse_sens;
         in.mouse_wheel = g_acc_mouse_wheel;
         in.mouse_lmb = g_mouse_lmb;
         in.mouse_rmb = g_mouse_rmb;

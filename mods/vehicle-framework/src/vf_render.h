@@ -17,6 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dt_heavy_shaders_api.h"
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_opt_api.h"
 #include "vf_math.h"
@@ -123,6 +124,33 @@ struct BufferCreateInfo { uint32_t usage, size, props; };
 struct TransferBufferCreateInfo { uint32_t usage, size, props; };
 struct TransferBufferLocation { void* transfer_buffer; uint32_t offset; };
 struct BufferRegion { void* buffer; uint32_t offset, size; };
+struct TextureCreateInfo {
+    uint32_t type;
+    uint32_t format;
+    uint32_t usage;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layer_count_or_depth;
+    uint32_t num_levels;
+    uint32_t sample_count;
+    uint32_t props;
+};
+static_assert(sizeof(TextureCreateInfo) == 36);
+struct TextureTransferInfo {
+    void* transfer_buffer;
+    uint32_t offset;
+    uint32_t pixels_per_row;
+    uint32_t rows_per_layer;
+};
+static_assert(sizeof(TextureTransferInfo) == 24);
+struct TextureRegion {
+    void* texture;
+    uint32_t mip_level;
+    uint32_t layer;
+    uint32_t x, y, z;
+    uint32_t w, h, d;
+};
+static_assert(sizeof(TextureRegion) == 40);
 struct Viewport { float x, y, w, h, min_depth, max_depth; };
 struct Rect { int32_t x, y, w, h; };
 
@@ -178,6 +206,15 @@ struct LightPS {
 };
 static_assert(sizeof(LightPS) == 208);
 
+// Live S70 cab instrumentation cbuffer matching vf_cab_display.hlsl (64 bytes, 16-byte aligned)
+struct CabDisplayPS {
+    float disp0[4]; // x=rpm_norm, y=rpm_raw, z=speed_kmh, w=panel_mode (0=digital, 1=analog)
+    float disp1[4]; // x=bucket_load_frac, y=hyd_pressure_norm, z=boom_norm, w=bucket_pitch_rad
+    float disp2[4]; // x=range_idx, y=flags_mask, z=fuel_frac, w=coolant_norm
+    float disp3[4]; // x=backlight_gain, y=time_s, z=engine_running, w=aspect_ratio
+};
+static_assert(sizeof(CabDisplayPS) == 64);
+
 struct SdlGpuApi {
     void* (VF_WIN_ABI *create_buffer)(void* dev, const BufferCreateInfo*);
     void  (VF_WIN_ABI *release_buffer)(void* dev, void* buf);
@@ -202,6 +239,15 @@ struct SdlGpuApi {
     void  (VF_WIN_ABI *push_vs_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
     void  (VF_WIN_ABI *push_ps_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
     void  (VF_WIN_ABI *draw_indexed)(void* pass, uint32_t num_idx, uint32_t num_inst, uint32_t first_idx, int32_t v_off, uint32_t first_inst);
+    // Verified SDL3 GPU texture upload & fence thunks (for Forward Station custom vehicle cards)
+    void* (VF_WIN_ABI *create_texture)(void* dev, const TextureCreateInfo*);
+    void  (VF_WIN_ABI *release_texture)(void* dev, void* tex);
+    void* (VF_WIN_ABI *acquire_cmd)(void* dev);
+    void  (VF_WIN_ABI *upload_to_texture)(void* copy_pass, const TextureTransferInfo*, const TextureRegion*, bool cycle);
+    void  (VF_WIN_ABI *generate_mipmaps)(void* cmd, void* tex);
+    void* (VF_WIN_ABI *submit_and_fence)(void* cmd);
+    bool  (VF_WIN_ABI *wait_fences)(void* dev, bool wait_all, void* const* fences, uint32_t num_fences);
+    void  (VF_WIN_ABI *release_fence)(void* dev, void* fence);
 };
 
 // Pure-math column-major 4x4 helpers (matching Dirt Town View_0 & qh400_render.h)
@@ -241,11 +287,11 @@ inline TyreDefVS compute_wheel_tyre_uniform(
     if (wheel_radius_m < 0.15f || wheel_width_m < 0.08f) return u;
 
     // Derive rim radius and sidewall compliance from live tyre geometry & relative pressure ratio:
-    //   S70 12-16.5 HD tyre (R=0.425m, nom=2.20 bar): rim=0.219m; 310/220/140 kPa -> firm / normal / mud bulge
-    //   Baja 29" beadlock (R=0.365m, nom=1.15 bar):   rim=0.190m; 160/115/85 kPa  -> firm road / baja / wide desert bulge
-    const float rim_r = (dt_vf::absf(wheel_radius_m - 0.425f) < 0.015f)
-        ? 0.219f
-        : dt_vf::clampf(wheel_radius_m * 0.52f, 0.12f, wheel_radius_m - 0.08f);
+    //   S70 10-16.5 HD tyre (R=0.3655m, nom=2.20 bar): rim=0.1883m; 310/220/140 kPa -> firm / normal / mud bulge
+    //   Baja 29" beadlock (R=0.3650m, nom=1.15 bar):   rim=0.1900m; 160/115/85 kPa  -> firm road / baja / wide desert bulge
+    const float rim_r = (dt_vf::absf(wheel_radius_m - 0.3655f) < 0.015f)
+        ? 0.189f
+        : dt_vf::clampf(wheel_radius_m * 0.515f, 0.12f, wheel_radius_m - 0.08f);
     const float sidewall_h = dt_vf::maxf(wheel_radius_m - rim_r, 0.05f);
     const float half_w = dt_vf::maxf(wheel_width_m * 0.5f, 0.05f);
 
@@ -310,6 +356,67 @@ inline bool is_paint_modified(const dt_vf::PaintProfileDef& def, const dt_vf::Pa
     const auto& d = def.areas[area_idx].default_rgb;
     const float l1 = dt_vf::absf(cur.r - d.r) + dt_vf::absf(cur.g - d.g) + dt_vf::absf(cur.b - d.b);
     return l1 >= 0.020f;
+}
+
+/* Pack live S70 telemetry into CabDisplayPS for both the Right A-Pillar Digital Monitor (panel 0)
+ * and Left A-Pillar Analog Gauge Pod (panel 1). Freestanding & host unit-tested! */
+inline CabDisplayPS compute_s70_cab_display_uniform(
+    const dt_vf::VehicleInstance& v,
+    const dt_vf::VehicleBlueprint& bp,
+    float panel_mode,
+    float aspect_ratio,
+    float night,
+    uint32_t sim_tick
+) {
+    CabDisplayPS u{};
+    const float rpm_span = dt_vf::maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
+    const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, 3200.0f);
+    const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
+    const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 99.0f);
+
+    const float cap_m3 = (bp.collision.cutting_edge.enabled && bp.collision.cutting_edge.bucket_capacity_m3 > 0.05f)
+        ? bp.collision.cutting_edge.bucket_capacity_m3 : 0.38f;
+    const float bkt_load = dt_vf::clampf(v.bucket_load_m3 / cap_m3, 0.0f, 1.0f);
+    const float hyd_cmd  = dt_vf::maxf(dt_vf::absf(v.controls.actuator_cmd[0]), dt_vf::absf(v.controls.actuator_cmd[1]));
+    const float hyd_load = dt_vf::clampf(
+        dt_vf::maxf(v.anim.hydraulic_load_out,
+                    dt_vf::maxf(v.last_tool_dig_load * 0.90f,
+                                dt_vf::maxf(hyd_cmd * 0.72f, v.hyd_relief_active ? 1.0f : 0.0f))),
+        0.0f, 1.0f);
+    const float boom_min = (bp.anim_rig.actuator_count > 0u) ? bp.anim_rig.actuators[0].min_val : -0.16f;
+    const float boom_max = (bp.anim_rig.actuator_count > 0u) ? bp.anim_rig.actuators[0].max_val : 1.01f;
+    const float boom_norm = dt_vf::clampf(
+        (v.anim.actuator_val[0] - boom_min) / dt_vf::maxf(boom_max - boom_min, 0.1f), 0.0f, 1.0f);
+    const float bkt_pitch = v.last_has_cutting_edge ? v.last_bucket_world_pitch_rad
+                                                    : (v.anim.actuator_val[1] - v.anim.actuator_val[0]);
+
+    uint32_t flags = 0u;
+    if (v.op.hydraulics_interlocked != 0u) flags |= (1u << 0);
+    if (v.op.boom_float != 0u)             flags |= (1u << 1);
+    if (v.op.auto_level != 0u)             flags |= (1u << 2);
+    if (v.controls.handbrake > 0.5f)       flags |= (1u << 3);
+    if (v.op.light_mode >= 1u)             flags |= (1u << 4);
+    if (v.controls.reverse_gear != 0u)     flags |= (1u << 5);
+    if ((v.pose.module_mask & 0x04u) == 0u) flags |= (1u << 6); // Pallet Forks mounted
+    if (v.op.light_mode >= 2u)             flags |= (1u << 7); // Roof beacon active
+
+    u.disp0[0] = rpm_norm;
+    u.disp0[1] = rpm_raw;
+    u.disp0[2] = speed_kmh;
+    u.disp0[3] = panel_mode;
+    u.disp1[0] = bkt_load;
+    u.disp1[1] = hyd_load;
+    u.disp1[2] = boom_norm;
+    u.disp1[3] = bkt_pitch;
+    u.disp2[0] = static_cast<float>(v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u);
+    u.disp2[1] = static_cast<float>(flags);
+    u.disp2[2] = 0.82f;
+    u.disp2[3] = dt_vf::clampf(0.46f + 0.18f * rpm_norm + 0.14f * hyd_load, 0.25f, 0.88f);
+    u.disp3[0] = dt_vf::lerpf(1.18f, 1.48f, dt_vf::clampf(night, 0.0f, 1.0f));
+    u.disp3[1] = static_cast<float>(sim_tick) * (1.0f / 60.0f);
+    u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
+    u.disp3[3] = aspect_ratio;
+    return u;
 }
 
 enum MeshLoadState : uint32_t {
@@ -387,6 +494,17 @@ struct VehicleFrameworkRenderer {
     static constexpr uint32_t kMaxCachedMeshes = 16u;
     static constexpr uint32_t kWinchCableVertCount = 12u;
     static constexpr uint32_t kWinchCableIdxCount = 36u;
+    // S70 cab instrumentation mesh slices (in rops_cab part 12 local coords):
+    //   2 oriented boxes for Left A-Pillar Analog Pod + Strut (48 verts / 72 idxs)
+    //   + 2 quads for Right Digital Monitor & Left Analog Gauge Face (8 verts / 12 idxs)
+    static constexpr uint32_t kCabPodIdxOffset    = 0u;
+    static constexpr uint32_t kCabPodIdxCount     = 72u;
+    static constexpr uint32_t kCabScreenIdxOffset = 72u;
+    static constexpr uint32_t kCabScreenIdxCount  = 6u;
+    static constexpr uint32_t kCabGaugeIdxOffset  = 78u;
+    static constexpr uint32_t kCabGaugeIdxCount   = 6u;
+    static constexpr uint32_t kCabInstVertCount   = 56u;
+    static constexpr uint32_t kCabInstIdxCount    = 84u;
 
     SdlGpuApi gpu{};
     Qh4mCpuMesh meshes[kMaxCachedMeshes]{};
@@ -397,8 +515,11 @@ struct VehicleFrameworkRenderer {
     uint32_t renderer_tail_delta = 0u; // Set in dt_mod_init (0x48 on 27184849, 0x0 on 27140130)
     void* pipe_opaque = nullptr;
     void* pipe_transparent = nullptr;
+    void* pipe_cab_display = nullptr;
     void* winch_cable_vb = nullptr;
     void* winch_cable_ib = nullptr;
+    void* cab_inst_vb = nullptr;
+    void* cab_inst_ib = nullptr;
     bool init_failed = false;
     uint64_t frames_drawn = 0u;
     uint64_t vehicles_drawn = 0u;
@@ -406,6 +527,8 @@ struct VehicleFrameworkRenderer {
     // Optional inter-mod services (bound in post-init)
     const DtTemporalMvApi* temporal_mv_svc = nullptr;
     const DtVehicleOptService* vehicle_opt_svc = nullptr;
+    const DtHeavyShadersService* heavy_shaders_svc = nullptr;
+    float mod_visual_boost = 0.0f; // 0 = vanilla Dirt Town, 0.72 = materials, 0.85..1.0 = heavy-shaders
 
     LoadAssetFileFn load_file_fn = nullptr;
     FreeAssetFileFn free_file_fn = nullptr;
@@ -423,17 +546,92 @@ struct VehicleFrameworkRenderer {
     uint8_t scratch_part_vis[dt_vf_mesh::kMaxParts]{};
     dt_vf_mesh::Vertex32 winch_cable_verts[kWinchCableVertCount]{};
     uint32_t winch_cable_idxs[kWinchCableIdxCount]{};
+    dt_vf_mesh::Vertex32 cab_inst_verts[kCabInstVertCount]{};
+    uint32_t cab_inst_idxs[kCabInstIdxCount]{};
+
+    /* Upload an RGBA8 UI card thumbnail as an SDL3 GPU 2D texture with mipmaps (matches Dirt Town ui_create_gpu_tex). */
+    void* upload_rgba8_ui_texture(void* dev, const uint8_t* rgba, uint32_t w, uint32_t h) const {
+        if (!dev || !rgba || w == 0u || h == 0u || w > 1024u || h > 1024u) return nullptr;
+        if (!gpu.create_texture || !gpu.release_texture || !gpu.create_xfer || !gpu.release_xfer
+            || !gpu.map_xfer || !gpu.unmap_xfer || !gpu.acquire_cmd || !gpu.begin_copy
+            || !gpu.upload_to_texture || !gpu.end_copy || !gpu.generate_mipmaps
+            || !gpu.submit_and_fence || !gpu.wait_fences || !gpu.release_fence) {
+            return nullptr;
+        }
+        uint32_t max_dim = (w > h) ? w : h;
+        uint32_t mips = 1u;
+        while ((max_dim >> mips) > 0u) ++mips;
+
+        TextureCreateInfo tci{};
+        tci.type = 0u;   // SDL_GPU_TEXTURETYPE_2D
+        tci.format = 4u; // SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+        tci.usage = 3u;  // SAMPLER (1) | COLOR_TARGET (2, required for GenerateMipmaps)
+        tci.width = w;
+        tci.height = h;
+        tci.layer_count_or_depth = 1u;
+        tci.num_levels = mips;
+        tci.sample_count = 0u;
+        tci.props = 0u;
+
+        void* tex = gpu.create_texture(dev, &tci);
+        if (!tex) return nullptr;
+
+        const uint32_t nbytes = w * h * 4u;
+        const TransferBufferCreateInfo xci{kXferUpload, nbytes, 0u};
+        void* xfer = gpu.create_xfer(dev, &xci);
+        if (!xfer) {
+            gpu.release_texture(dev, tex);
+            return nullptr;
+        }
+        void* mapped = gpu.map_xfer(dev, xfer, false);
+        if (!mapped) {
+            gpu.release_xfer(dev, xfer);
+            gpu.release_texture(dev, tex);
+            return nullptr;
+        }
+        auto* dst = static_cast<uint8_t*>(mapped);
+        for (uint32_t i = 0u; i < nbytes; ++i) dst[i] = rgba[i];
+        gpu.unmap_xfer(dev, xfer);
+
+        void* cmd = gpu.acquire_cmd(dev);
+        if (!cmd) {
+            gpu.release_xfer(dev, xfer);
+            gpu.release_texture(dev, tex);
+            return nullptr;
+        }
+        void* cp = gpu.begin_copy(cmd);
+        if (cp) {
+            TextureTransferInfo tti{xfer, 0u, w, h};
+            TextureRegion reg{tex, 0u, 0u, 0u, 0u, 0u, w, h, 1u};
+            gpu.upload_to_texture(cp, &tti, &reg, false);
+            gpu.end_copy(cp);
+        }
+        if (mips > 1u) gpu.generate_mipmaps(cmd, tex);
+        void* fence = gpu.submit_and_fence(cmd);
+        if (fence) {
+            gpu.wait_fences(dev, true, &fence, 1u);
+            gpu.release_fence(dev, fence);
+        }
+        gpu.release_xfer(dev, xfer);
+        return tex;
+    }
 
     void release_gpu_resources(void* dev) {
         if (!dev || dev != device) return;
         if (pipe_opaque && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque);
         if (pipe_transparent && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_transparent);
+        if (pipe_cab_display && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_cab_display);
         pipe_opaque = nullptr;
         pipe_transparent = nullptr;
+        pipe_cab_display = nullptr;
         if (winch_cable_vb && gpu.release_buffer) gpu.release_buffer(dev, winch_cable_vb);
         if (winch_cable_ib && gpu.release_buffer) gpu.release_buffer(dev, winch_cable_ib);
         winch_cable_vb = nullptr;
         winch_cable_ib = nullptr;
+        if (cab_inst_vb && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_vb);
+        if (cab_inst_ib && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_ib);
+        cab_inst_vb = nullptr;
+        cab_inst_ib = nullptr;
         for (uint32_t i = 0u; i < mesh_count; ++i) {
             if (meshes[i].vb && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].vb);
             if (meshes[i].ib && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].ib);
@@ -644,8 +842,14 @@ struct VehicleFrameworkRenderer {
         base_light.amb_ground[2] = amb_gnd[2]; base_light.amb_ground[3] = dt_vf::clampf(ground_0[0], 0.0f, 0.02f);
         base_light.sky_horizon[0] = sky_low[0]; base_light.sky_horizon[1] = sky_low[1];
         base_light.sky_horizon[2] = sky_low[2]; base_light.sky_horizon[3] = 0.0f;
+        float active_visual_boost = mod_visual_boost;
+        if (heavy_shaders_svc && heavy_shaders_svc->is_outline_polish_active) {
+            active_visual_boost = heavy_shaders_svc->is_outline_polish_active()
+                ? 1.0f
+                : dt_vf::maxf(mod_visual_boost, 0.85f);
+        }
         base_light.sky_zenith[0] = sky_high[0]; base_light.sky_zenith[1] = sky_high[1];
-        base_light.sky_zenith[2] = sky_high[2]; base_light.sky_zenith[3] = 0.0f;
+        base_light.sky_zenith[2] = sky_high[2]; base_light.sky_zenith[3] = dt_vf::clampf(active_visual_boost, 0.0f, 1.0f);
         base_light.mach_param[0] = mach_0[0]; base_light.mach_param[1] = mach_0[1];
         base_light.mach_param[2] = 0.0f; base_light.mach_param[3] = 1.0f;
         base_light.warm_tint[0] = warm_0[0]; base_light.warm_tint[1] = warm_0[1];
@@ -674,6 +878,7 @@ struct VehicleFrameworkRenderer {
         float veh_dist_sq[dt_vf::kMaxActiveVehicles]{};
         bool veh_culled[dt_vf::kMaxActiveVehicles]{};
         bool any_winch_visible = false;
+        bool any_s70_visible = false;
         uint32_t visible_count = 0u;
         for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
             veh_culled[vi] = true;
@@ -721,11 +926,15 @@ struct VehicleFrameworkRenderer {
             veh_meshes[vi] = mesh;
             veh_culled[vi] = false;
             if (v.chain.winch_attached != 0u) any_winch_visible = true;
+            if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact")) any_s70_visible = true;
             ++visible_count;
         }
         if (visible_count == 0u) return;
         if (any_winch_visible && (!winch_cable_vb || !winch_cable_ib)) {
             ensure_winch_cable_mesh(dev, cmd);
+        }
+        if (any_s70_visible && (!cab_inst_vb || !cab_inst_ib)) {
+            ensure_s70_cab_inst_mesh(dev, cmd);
         }
 
         const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
@@ -736,11 +945,14 @@ struct VehicleFrameworkRenderer {
             const auto& v = world.vehicles[vi];
             const auto& bp = world.blueprints[v.blueprint_idx];
             const auto& mesh = *veh_meshes[vi];
-            const dt_vf::Mat3 veh_basis = dt_vf::quat_to_mat3(v.rot);
+            const dt_vf::Vec3d draw_pos = v.display_pos();
+            const dt_vf::Quat  draw_rot = v.display_rot();
+            const float        draw_yaw = v.display_yaw();
+            const dt_vf::Mat3 veh_basis = dt_vf::quat_to_mat3(draw_rot);
             const dt_vf::Vec3 veh_rel{
-                static_cast<float>(v.pos.x - static_cast<double>(cam_world[0])),
-                static_cast<float>(v.pos.y - static_cast<double>(cam_world[1])),
-                static_cast<float>(v.pos.z - static_cast<double>(cam_world[2])),
+                static_cast<float>(draw_pos.x - static_cast<double>(cam_world[0])),
+                static_cast<float>(draw_pos.y - static_cast<double>(cam_world[1])),
+                static_cast<float>(draw_pos.z - static_cast<double>(cam_world[2])),
             };
 
             // Precompute per-part camera-relative Model/MVP & TyreDefVS from ArrangementPose
@@ -764,14 +976,14 @@ struct VehicleFrameworkRenderer {
                 }
 
                 if (is_shadow_part) {
-                    const float agl = dt_vf::maxf(0.0f, static_cast<float>(v.pos.y) - v.last_ground_y);
+                    const float agl = dt_vf::maxf(0.0f, static_cast<float>(draw_pos.y) - v.last_ground_y);
                     const float sh_scale = 1.0f + dt_vf::clampf(agl * 0.06f, 0.0f, 0.55f);
-                    wr = dt_vf::quat_to_mat3(dt_vf::quat_from_axis_angle({0.0f, 1.0f, 0.0f}, v.yaw));
+                    wr = dt_vf::quat_to_mat3(dt_vf::quat_from_axis_angle({0.0f, 1.0f, 0.0f}, draw_yaw));
                     ws = {sh_scale, 1.0f, sh_scale};
                     wp = {
-                        static_cast<float>(v.pos.x - static_cast<double>(cam_world[0])),
+                        static_cast<float>(draw_pos.x - static_cast<double>(cam_world[0])),
                         static_cast<float>(static_cast<double>(v.last_ground_y) + 0.025 - static_cast<double>(cam_world[1])),
-                        static_cast<float>(v.pos.z - static_cast<double>(cam_world[2])),
+                        static_cast<float>(draw_pos.z - static_cast<double>(cam_world[2])),
                     };
                 } else if (in_arr) {
                     const auto& ms = v.pose.model_space[p];
@@ -822,14 +1034,15 @@ struct VehicleFrameworkRenderer {
             }
 
             LightPS veh_light = base_light;
+            const bool is_skid_veh = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
             veh_light.warm_tint[3] = (static_cast<int32_t>(vi) == hover_vehicle_slot) ? 1.5f : 1.0f;
             const bool occupied_local = (v.auth.find_player_seat(world.local_player_slot) >= 0);
-            veh_light.air_tint[3] = (occupied_local && v.cab_camera) ? 1.0f : 0.45f;
-            const dt_vf::Vec3 dome_rel = veh_rel + veh_basis.mul({0.0f, 1.65f, 0.0f});
+            veh_light.air_tint[3] = (occupied_local && v.cab_camera) ? 1.25f : 0.50f;
+            const dt_vf::Vec3 dome_rel = veh_rel + veh_basis.mul({0.0f, is_skid_veh ? 1.48f : 1.65f, is_skid_veh ? -0.04f : 0.0f});
             veh_light.dome_light_pos[0] = dome_rel.x;
             veh_light.dome_light_pos[1] = dome_rel.y;
             veh_light.dome_light_pos[2] = dome_rel.z;
-            veh_light.dome_light_pos[3] = (occupied_local && v.cab_camera) ? 0.85f : (night * 0.45f);
+            veh_light.dome_light_pos[3] = (occupied_local && v.cab_camera) ? 1.45f : (night * 0.48f);
 
             const BufferBinding vb_bind{mesh.vb, 0u};
             const BufferBinding ib_bind{mesh.ib, 0u};
@@ -862,9 +1075,13 @@ struct VehicleFrameworkRenderer {
                         if (ch.bucket == dt_vf_mesh::BUCKET_LAMP) {
                             const bool is_beacon = (ch.part_id < bp.arrangement.part_count)
                                 && ((bp.arrangement.parts[ch.part_id].material_flags & dt_vf::kMatFlagEmissiveBeacon) != 0u);
+                            const bool is_interior_lamp = dt_vf_mesh::part_flags_is_interior(mesh.parts[ch.part_id].flags);
                             if (is_beacon) {
                                 const float pulse = 0.5f + 0.5f * dt_vf::sinf_fast(static_cast<float>(world.sim_tick) * 0.24f);
                                 lp.mach_param[2] = (v.light_mode >= 2u) ? (0.4f + 2.4f * pulse * pulse) : 0.0f;
+                            } else if (is_interior_lamp) {
+                                // Keep cab interior lamps/rocker backlights softly illuminated whenever engine is running!
+                                lp.mach_param[2] = (!v.engine_flooded) ? dt_vf::lerpf(0.75f, 1.35f, night) : 0.0f;
                             } else {
                                 lp.mach_param[2] = (v.light_mode >= 1u) ? dt_vf::lerpf(1.35f, 2.65f, night) : 0.0f;
                             }
@@ -908,9 +1125,39 @@ struct VehicleFrameworkRenderer {
                         }
                     }
 
+                    // Render S70 live 3D cab instrumentation (Left A-Pillar Analog Gauge Pod + Right A-Pillar Digital Monitor)
+                    if (is_skid_veh && !far_lod && cab_inst_vb && cab_inst_ib && pipe_cab_display
+                        && mesh.part_count > 12u && scratch_part_vis[12u]) {
+                        const BufferBinding cvb{cab_inst_vb, 0u};
+                        const BufferBinding cib{cab_inst_ib, 0u};
+                        const TyreDefVS zero_tyre{};
+                        gpu.bind_vertex(pass, 0u, &cvb, 1u);
+                        gpu.bind_index(pass, &cib, kIndex32Bit);
+                        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[12u], sizeof(PartVS));
+                        gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
+
+                        // Slice 0: Solid 3D Left A-Pillar Analog Gauge Pod housing + pillar mount (pipe_opaque)
+                        gpu.push_ps_uniform(cmd, 0u, &veh_light, sizeof(LightPS));
+                        gpu.draw_indexed(pass, kCabPodIdxCount, 1u, kCabPodIdxOffset, 0, 0u);
+
+                        // Slice 1 & 2: Live GPU SDF Digital Screen (right) + Illuminated Analog Gauges (left)
+                        gpu.bind_pipeline(pass, pipe_cab_display);
+                        const CabDisplayPS dig_u = compute_s70_cab_display_uniform(
+                            v, bp, 0.0f, 1.3929f, night, world.sim_tick);
+                        gpu.push_ps_uniform(cmd, 0u, &dig_u, sizeof(CabDisplayPS));
+                        gpu.draw_indexed(pass, kCabScreenIdxCount, 1u, kCabScreenIdxOffset, 0, 0u);
+
+                        const CabDisplayPS ana_u = compute_s70_cab_display_uniform(
+                            v, bp, 1.0f, 1.3600f, night, world.sim_tick);
+                        gpu.push_ps_uniform(cmd, 0u, &ana_u, sizeof(CabDisplayPS));
+                        gpu.draw_indexed(pass, kCabGaugeIdxCount, 1u, kCabGaugeIdxOffset, 0, 0u);
+
+                        gpu.bind_pipeline(pass, pipe_opaque);
+                    }
+
                     // Render visible 3D taut steel winch cable (4 catenary segments) when winch is attached!
                     if (v.chain.winch_attached != 0u && winch_cable_vb && winch_cable_ib) {
-                        const dt_vf::Vec3d fair_w = bp.hooks.hook_world_pos(v.chain.winch_hook_idx, v.pose, v.pos, veh_basis);
+                        const dt_vf::Vec3d fair_w = bp.hooks.hook_world_pos(v.chain.winch_hook_idx, v.pose, draw_pos, veh_basis);
                         const dt_vf::Vec3 a_rel{
                             static_cast<float>(fair_w.x - static_cast<double>(cam_world[0])),
                             static_cast<float>(fair_w.y - static_cast<double>(cam_world[1])),
@@ -1001,7 +1248,7 @@ struct VehicleFrameworkRenderer {
                         LightPS lp = veh_light;
                         if (ch.bucket == dt_vf_mesh::BUCKET_GLASS) {
                             lp.sky_horizon[3] = 0.0f;
-                            lp.mach_param[3] = (occupied_local && v.cab_camera) ? 0.16f : 0.94f;
+                            lp.mach_param[3] = (occupied_local && v.cab_camera) ? 0.14f : 0.94f;
                         } else {
                             const float sh_fade = 1.0f - dt_vf::clampf((agl - 0.5f) / 6.0f, 0.0f, 1.0f);
                             if (sh_fade < 0.02f) continue;
@@ -1041,11 +1288,17 @@ private:
             vf_shaders::ps_transparent_dxil_len, vf_shaders::ps_transparent_dxil, "ps_transparent",
             kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
         };
+        const ShaderInfo ps_cab_info{
+            vf_shaders::ps_cab_display_dxil_len, vf_shaders::ps_cab_display_dxil, "ps_cab_display",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
 
         void* vs = gpu.create_shader(dev, &vs_info);
         void* ps_opq = vs ? gpu.create_shader(dev, &ps_opq_info) : nullptr;
         void* ps_trn = ps_opq ? gpu.create_shader(dev, &ps_trn_info) : nullptr;
-        if (!vs || !ps_opq || !ps_trn) {
+        void* ps_cab = ps_trn ? gpu.create_shader(dev, &ps_cab_info) : nullptr;
+        if (!vs || !ps_opq || !ps_trn || !ps_cab) {
+            if (ps_cab) gpu.release_shader(dev, ps_cab);
             if (ps_trn) gpu.release_shader(dev, ps_trn);
             if (ps_opq) gpu.release_shader(dev, ps_opq);
             if (vs) gpu.release_shader(dev, vs);
@@ -1081,6 +1334,8 @@ private:
             info.depth.write = true;
             info.targets = {colors, 2u, cur_depth_fmt, true};
             pipe_opaque = gpu.create_pipeline(dev, &info);
+            info.pixel_shader = ps_cab;
+            pipe_cab_display = gpu.create_pipeline(dev, &info);
         }
 
         // Transparent alpha-blended pipeline (scene only, reversed-Z depth test, no depth write)
@@ -1110,10 +1365,11 @@ private:
             pipe_transparent = gpu.create_pipeline(dev, &info);
         }
 
+        gpu.release_shader(dev, ps_cab);
         gpu.release_shader(dev, ps_trn);
         gpu.release_shader(dev, ps_opq);
         gpu.release_shader(dev, vs);
-        return (pipe_opaque != nullptr) && (pipe_transparent != nullptr);
+        return (pipe_opaque != nullptr) && (pipe_transparent != nullptr) && (pipe_cab_display != nullptr);
 #endif
     }
 
@@ -1236,6 +1492,126 @@ private:
         gpu.upload_buf(cpass, &vloc, &vreg, false);
         const TransferBufferLocation iloc{xfer, vb_bytes};
         const BufferRegion ireg{winch_cable_ib, 0u, ib_bytes};
+        gpu.upload_buf(cpass, &iloc, &ireg, false);
+        gpu.end_copy(cpass);
+        gpu.release_xfer(dev, xfer);
+        return true;
+    }
+
+    /* Build S70 3D Cab Instrumentation VB/IB in rops_cab (part 12) local space:
+     *   - Slice 0: Left A-Pillar Analog Gauge Pod 3D housing + pillar support bracket (pipe_opaque)
+     *   - Slice 1: Right A-Pillar Live Digital Operator Screen quad aligned +2.5 mm over cab.py monitor face
+     *   - Slice 2: Left A-Pillar Live Analog Gauge Cluster quad aligned +1.8 mm over left pod face */
+    bool ensure_s70_cab_inst_mesh(void* dev, void* cmd) {
+        if (cab_inst_vb && cab_inst_ib) return true;
+        if (!gpu.create_buffer || !gpu.create_xfer || !gpu.map_xfer || !gpu.unmap_xfer
+            || !gpu.begin_copy || !gpu.upload_buf || !gpu.end_copy || !gpu.release_xfer) {
+            return false;
+        }
+
+        uint32_t vc = 0u;
+        uint32_t ic = 0u;
+        auto emit_quad = [&](const dt_vf::Vec3& c, const dt_vf::Vec3& u_ax, const dt_vf::Vec3& v_ax,
+                             const dt_vf::Vec3& nrm, float hw, float hh,
+                             const uint8_t rgba[4], const uint8_t pbr[4], bool uv_in_rg) {
+            const uint32_t base = vc;
+            const float su[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
+            const float sv[4] = {-1.0f, -1.0f,  1.0f,  1.0f};
+            const uint8_t u8[4] = {0u, 255u, 255u, 0u};
+            const uint8_t v8[4] = {0u, 0u, 255u, 255u};
+            for (int k = 0; k < 4; ++k) {
+                auto& vt = cab_inst_verts[vc++];
+                const dt_vf::Vec3 p = c + u_ax * (su[k] * hw) + v_ax * (sv[k] * hh);
+                vt.pos[0] = p.x; vt.pos[1] = p.y; vt.pos[2] = p.z;
+                vt.normal[0] = nrm.x; vt.normal[1] = nrm.y; vt.normal[2] = nrm.z;
+                if (uv_in_rg) {
+                    vt.rgba[0] = u8[k]; vt.rgba[1] = v8[k]; vt.rgba[2] = rgba[2]; vt.rgba[3] = 255u;
+                } else {
+                    for (int j = 0; j < 4; ++j) vt.rgba[j] = rgba[j];
+                }
+                for (int j = 0; j < 4; ++j) vt.pbr[j] = pbr[j];
+            }
+            cab_inst_idxs[ic++] = base + 0u; cab_inst_idxs[ic++] = base + 1u; cab_inst_idxs[ic++] = base + 2u;
+            cab_inst_idxs[ic++] = base + 0u; cab_inst_idxs[ic++] = base + 2u; cab_inst_idxs[ic++] = base + 3u;
+        };
+
+        auto emit_box = [&](const dt_vf::Vec3& c, const dt_vf::Vec3& u_ax, const dt_vf::Vec3& v_ax,
+                            const dt_vf::Vec3& w_ax, float hx, float hy, float hz,
+                            const uint8_t rgba[4], const uint8_t pbr[4]) {
+            emit_quad(c + w_ax *  hz, u_ax,       v_ax,       w_ax,       hx, hy, rgba, pbr, false);
+            emit_quad(c + w_ax * -hz, u_ax * -1.f, v_ax,      w_ax * -1.f, hx, hy, rgba, pbr, false);
+            emit_quad(c + u_ax *  hx, w_ax * -1.f, v_ax,      u_ax,       hz, hy, rgba, pbr, false);
+            emit_quad(c + u_ax * -hx, w_ax,       v_ax,       u_ax * -1.f, hz, hy, rgba, pbr, false);
+            emit_quad(c + v_ax *  hy, u_ax,       w_ax * -1.f, v_ax,      hx, hz, rgba, pbr, false);
+            emit_quad(c + v_ax * -hy, u_ax,       w_ax,       v_ax * -1.f, hx, hz, rgba, pbr, false);
+        };
+
+        // Exact orthonormal bases converted from cab.py monitor (rx=66 deg, rz=-12/+12 deg) -> Dirt Town rops_cab frame:
+        //   +X left, +Y up, +Z forward, scaled by kS70Scale = 0.86f
+        const dt_vf::Vec3 u_r{-0.978148f, 0.000000f, -0.207912f};
+        const dt_vf::Vec3 v_r{-0.084565f, 0.913545f,  0.397849f};
+        const dt_vf::Vec3 w_r{ 0.189937f, 0.406737f, -0.893582f};
+
+        const dt_vf::Vec3 u_l{-0.978148f, 0.000000f,  0.207912f};
+        const dt_vf::Vec3 v_l{ 0.084565f, 0.913545f,  0.397849f};
+        const dt_vf::Vec3 w_l{-0.189937f, 0.406737f, -0.893582f};
+
+        // Slice 0: Left A-Pillar Analog Gauge Pod 3D housing + pillar mounting bracket (charcoal powder-coat, isCab=1)
+        const uint8_t pod_rgba[4] = {46u, 50u, 56u, 255u};
+        const uint8_t pod_pbr[4]  = {232u, 132u, 82u, 1u}; // isCab bit set
+        const dt_vf::Vec3 left_housing_c{0.3380f, 0.5573f, 0.2993f};
+        emit_box(left_housing_c, u_l, v_l, w_l, 0.0796f, 0.0602f, 0.0129f, pod_rgba, pod_pbr);
+
+        // Support bracket from left console up to left analog gauge pod (mirrors cab.py Display support)
+        const dt_vf::Vec3 st_a{0.3440f, 0.2494f, 0.2322f};
+        const dt_vf::Vec3 st_b{0.3440f, 0.5418f, 0.3182f};
+        const dt_vf::Vec3 st_dir = dt_vf::normalize_or(st_b - st_a, {0.0f, 1.0f, 0.0f});
+        const float st_half = dt_vf::length(st_b - st_a) * 0.5f;
+        const dt_vf::Vec3 st_u{1.0f, 0.0f, 0.0f};
+        const dt_vf::Vec3 st_w = dt_vf::normalize_or(dt_vf::cross(st_u, st_dir), {0.0f, 0.0f, 1.0f});
+        emit_box((st_a + st_b) * 0.5f, st_u, st_dir, st_w, 0.0103f, st_half, 0.0125f, pod_rgba, pod_pbr);
+
+        // Slice 1: Right A-Pillar Digital Monitor Live Screen quad (flush +2.5 mm over cab.py static bars)
+        const uint8_t scr_rgba[4] = {0u, 0u, 0u, 255u};
+        const uint8_t scr_pbr[4]  = {255u, 48u, 0u, 1u};
+        const dt_vf::Vec3 right_screen_c{-0.334141f, 0.565500f, 0.281221f};
+        emit_quad(right_screen_c, u_r, v_r, w_r, 0.06708f, 0.04816f, scr_rgba, scr_pbr, true);
+
+        // Slice 2: Left A-Pillar Analog Gauge Cluster Live Face quad (flush +1.8 mm over left housing face)
+        const uint8_t gau_rgba[4] = {0u, 0u, 255u, 255u};
+        const dt_vf::Vec3 left_gauge_c = left_housing_c + w_l * 0.0148f;
+        emit_quad(left_gauge_c, u_l, v_l, w_l, 0.0680f, 0.0500f, gau_rgba, scr_pbr, true);
+
+        if (vc != kCabInstVertCount || ic != kCabInstIdxCount) return false;
+
+        const uint32_t vb_bytes = sizeof(cab_inst_verts);
+        const uint32_t ib_bytes = sizeof(cab_inst_idxs);
+        const BufferCreateInfo vb_ci{kBufUsageVertex, vb_bytes, 0u};
+        const BufferCreateInfo ib_ci{kBufUsageIndex, ib_bytes, 0u};
+        cab_inst_vb = gpu.create_buffer(dev, &vb_ci);
+        cab_inst_ib = gpu.create_buffer(dev, &ib_ci);
+        if (!cab_inst_vb || !cab_inst_ib) {
+            if (cab_inst_vb && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_vb);
+            if (cab_inst_ib && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_ib);
+            cab_inst_vb = nullptr;
+            cab_inst_ib = nullptr;
+            return false;
+        }
+        const TransferBufferCreateInfo xfer_ci{kXferUpload, vb_bytes + ib_bytes, 0u};
+        void* xfer = gpu.create_xfer(dev, &xfer_ci);
+        if (!xfer) return false;
+        void* mapped = gpu.map_xfer(dev, xfer, false);
+        if (!mapped) { gpu.release_xfer(dev, xfer); return false; }
+        __builtin_memcpy(mapped, cab_inst_verts, vb_bytes);
+        __builtin_memcpy(static_cast<uint8_t*>(mapped) + vb_bytes, cab_inst_idxs, ib_bytes);
+        gpu.unmap_xfer(dev, xfer);
+        void* cpass = gpu.begin_copy(cmd);
+        if (!cpass) { gpu.release_xfer(dev, xfer); return false; }
+        const TransferBufferLocation vloc{xfer, 0u};
+        const BufferRegion vreg{cab_inst_vb, 0u, vb_bytes};
+        gpu.upload_buf(cpass, &vloc, &vreg, false);
+        const TransferBufferLocation iloc{xfer, vb_bytes};
+        const BufferRegion ireg{cab_inst_ib, 0u, ib_bytes};
         gpu.upload_buf(cpass, &iloc, &ireg, false);
         gpu.end_copy(cpass);
         gpu.release_xfer(dev, xfer);

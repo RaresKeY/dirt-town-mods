@@ -42,7 +42,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3072",
                 f"-I{sdk_dir}",
-                "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),
             ],

@@ -86,6 +86,8 @@ struct EngineVoiceSlot {
     float listener_dist_m;
     float doppler_ratio;
     float stereo_pan;
+    float cur_gain_l;
+    float cur_gain_r;
     dt_eng::EngineState sim;
     dt_audio::EngineAudioMixer mixer;
 };
@@ -158,6 +160,12 @@ inline dt_eng::EngineConfig make_cfg_from_c(const DtEngineVoiceConfig& c) {
     out.shift_up_frac = dt_eng::clampf(c.shift_up_frac, 0.70f, 0.98f);
     out.shift_cut_s = dt_eng::clampf(c.shift_cut_s, 0.05f, 0.50f);
     out.load_rpm_surge = dt_eng::clampf(c.load_rpm_surge, 0.0f, 1500.0f);
+    if (c.contact_kind <= DT_ENG_CONTACT_NONE) {
+        out.default_contact = static_cast<dt_eng::ContactKind>(c.contact_kind);
+        if (out.default_contact != dt_eng::ContactKind::Auto) {
+            out.running_gear = dt_eng::running_gear_for_contact(out.default_contact);
+        }
+    }
     return out;
 }
 
@@ -174,7 +182,8 @@ inline void bind_bank_to_mixer(const EngineWavBank& bank, const dt_eng::EngineCo
     mixer.turbo_cab.clip = bank.turbo_cab;
     mixer.cvt_ext.clip = bank.cvt_ext;
     mixer.cvt_cab.clip = bank.cvt_cab;
-    mixer.gravel_loop.clip = bank.gravel;
+    mixer.bank_gravel_clip = bank.gravel;
+    mixer.gravel_loop.set_clip_safe(bank.gravel);
     mixer.start_shot.clip = bank.start_shot;
     mixer.stop_shot.clip = bank.stop_shot;
     mixer.bov_shot.clip = bank.bov_shot;
@@ -185,13 +194,26 @@ inline void bind_bank_to_mixer(const EngineWavBank& bank, const dt_eng::EngineCo
     mixer.overrun_anchor_rpm = 0.5f * (cfg.mid_anchor_rpm + cfg.high_anchor_rpm);
 }
 
+inline void bind_undercarriage_to_mixer(const dt_audio::WavClip clips[dt_audio::EngineAudioMixer::kUndercarriageSlots],
+                                        dt_audio::EngineAudioMixer& mixer) {
+    for (uint32_t i = 1u; i < dt_audio::EngineAudioMixer::kUndercarriageSlots; ++i) {
+        mixer.undercarriage_clips[i] = clips[i];
+    }
+}
+
 inline bool mixer_has_active_output(const dt_audio::EngineAudioMixer& m) {
-    auto lv = [](const dt_audio::LoopVoice& v) { return v.clip.samples != nullptr && v.gain > 0.0005f; };
-    auto os = [](const dt_audio::OneShotVoice& v) { return v.active && v.clip.samples != nullptr && v.gain > 0.0005f; };
+    auto lv = [](const dt_audio::LoopVoice& v) {
+        return v.clip.samples != nullptr && (v.gain > 0.0005f || v.cur_gain > 0.0005f);
+    };
+    auto os = [](const dt_audio::OneShotVoice& v) {
+        return (v.active && v.clip.samples != nullptr && v.gain > 0.0005f) ||
+               (v.tail_fade > 0.0005f && v.tail_clip.samples != nullptr);
+    };
     return lv(m.idle_ext) || lv(m.idle_cab) || lv(m.mid_ext) || lv(m.mid_cab) ||
            lv(m.high_ext) || lv(m.high_cab) || lv(m.overrun_ext) || lv(m.overrun_cab) ||
            lv(m.turbo_ext) || lv(m.turbo_cab) || lv(m.cvt_ext) || lv(m.cvt_cab) ||
-           lv(m.gravel_loop) || os(m.start_shot) || os(m.stop_shot) || os(m.bov_shot) || os(m.limiter_shot);
+           lv(m.gravel_loop) || lv(m.track_loop) ||
+           os(m.start_shot) || os(m.stop_shot) || os(m.bov_shot) || os(m.limiter_shot);
 }
 
 struct EngineSoundSettings {
@@ -277,6 +299,8 @@ struct EngineVoicePool {
     uint32_t profile_count = 0u;
     uint32_t bank_request_mask = 0u; // Atomic bitmask of owner profile indices queued for async WAV load
     uint32_t loader_shutdown = 0u;   // Atomic flag stopping background WAV loader cleanly on destroy
+    dt_audio::WavClip undercarriage_clips[dt_audio::EngineAudioMixer::kUndercarriageSlots]{};
+    uint32_t undercarriage_loaded = 0u; // Published with __ATOMIC_RELEASE once shared undercarriage WAVs load
 
     EngineVoiceSlot voices[kMaxEngineVoices]{};
     uint32_t next_generation = 1u;
@@ -290,9 +314,11 @@ struct EngineVoicePool {
     float game_master_volume = kDefaultGameVolume;
     float smoothed_master_gain = 0.0f;
     bool runtime_muted = false;
+    int16_t last_out_l = 0;
+    int16_t last_out_r = 0;
 
     // Scratch buffers live in object (.bss when static) to keep Win64 stack frames < 4 KiB
-    int16_t voice_pcm_scratch[1024]{};
+    float voice_float_scratch[1024]{};
     float mix_accum_l[1024]{};
     float mix_accum_r[1024]{};
     int16_t stereo_pcm_scratch[2048]{};
@@ -333,6 +359,32 @@ struct EngineVoicePool {
         listener_vel[0] = listener_vel[1] = listener_vel[2] = 0.0f;
     }
 
+    void set_undercarriage_clip(dt_eng::ContactKind kind, const dt_audio::WavClip& clip) {
+        const uint32_t idx = static_cast<uint32_t>(kind);
+        if (idx < 1u || idx >= dt_audio::EngineAudioMixer::kUndercarriageSlots) return;
+        undercarriage_clips[idx] = clip;
+        if (clip.samples && clip.count >= 2u) {
+            __atomic_store_n(&undercarriage_loaded, 1u, __ATOMIC_RELEASE);
+        }
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (voices[i].in_use) {
+                voices[i].mixer.set_undercarriage_clip(kind, clip);
+            }
+        }
+    }
+
+    // Worker-safe publication of shared undercarriage WAVs without touching live voice mixers off-thread.
+    void publish_undercarriage_clips_worker(const dt_audio::WavClip clips[dt_audio::EngineAudioMixer::kUndercarriageSlots]) {
+        bool any = false;
+        for (uint32_t i = 1u; i < dt_audio::EngineAudioMixer::kUndercarriageSlots; ++i) {
+            undercarriage_clips[i] = clips[i];
+            if (clips[i].samples && clips[i].count >= 2u) any = true;
+        }
+        if (any) {
+            __atomic_store_n(&undercarriage_loaded, 1u, __ATOMIC_RELEASE);
+        }
+    }
+
     void apply_layer_mix_to_voice(EngineVoiceSlot& v) const {
         v.mixer.layer_ctrl.master_gain = 1.0f;
         v.mixer.layer_ctrl.combustion_gain = dt_eng::clampf(settings.layer_mix.combustion_gain, 0.0f, 2.0f);
@@ -340,7 +392,19 @@ struct EngineVoicePool {
         v.mixer.layer_ctrl.turbo_gain = dt_eng::clampf(settings.layer_mix.turbo_gain, 0.0f, 2.0f);
         v.mixer.layer_ctrl.cvt_gain = dt_eng::clampf(settings.layer_mix.cvt_gain, 0.0f, 2.0f);
         v.mixer.layer_ctrl.gravel_gain = dt_eng::clampf(settings.layer_mix.gravel_gain, 0.0f, 2.0f);
+        v.mixer.layer_ctrl.track_gain = dt_eng::clampf(settings.layer_mix.track_gain, 0.0f, 2.0f);
         v.mixer.layer_ctrl.shots_gain = dt_eng::clampf(settings.layer_mix.shots_gain, 0.0f, 2.0f);
+    }
+
+    void set_track_gain(float gain) {
+        settings.layer_mix.track_gain = dt_eng::clampf(gain, 0.0f, 2.0f);
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            if (voices[i].in_use) apply_layer_mix_to_voice(voices[i]);
+        }
+    }
+
+    float get_track_gain() const {
+        return settings.layer_mix.track_gain;
     }
 
     void set_layer_mix(const DtEngineLayerMix& mix) {
@@ -401,13 +465,14 @@ struct EngineVoicePool {
             e.is_custom = false;
         };
 
-        // 0: utv_turbo_i3 (Sport UTV / Maverick X3 vibe)
+        // 0: utv_turbo_i3 (Sport UTV / Baja Buggy)
         {
             dt_eng::EngineConfig c{};
             c.idle_rpm = 1150.0f; c.mid_anchor_rpm = 3600.0f; c.high_anchor_rpm = 7200.0f; c.redline_rpm = 8100.0f;
             c.crank_rpm = 430.0f; c.cvt_engage_rpm = 2150.0f; c.cvt_shift_rpm = 6800.0f; c.top_speed_mps = 35.0f;
             c.max_boost_psi = 15.5f; c.turbo_spool_rate = 6.2f; c.spool_up_rate = 10.5f; c.engine_brake_rate = 3.4f;
             c.has_cvt = true; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::OffroadTires;
             add("utv_turbo_i3", c);
         }
         // 1: utv_vtwin
@@ -417,6 +482,7 @@ struct EngineVoicePool {
             c.crank_rpm = 380.0f; c.cvt_engage_rpm = 1900.0f; c.cvt_shift_rpm = 5900.0f; c.top_speed_mps = 29.0f;
             c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 8.6f; c.engine_brake_rate = 3.6f;
             c.has_cvt = true; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::OffroadTires;
             add("utv_vtwin", c);
         }
         // 2: hauler_diesel (4-speed powershift matching hauler.toml)
@@ -428,6 +494,7 @@ struct EngineVoicePool {
             c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
             c.num_gears = 4; c.gear_ratios[0] = 6.0f; c.gear_ratios[1] = 3.4f; c.gear_ratios[2] = 2.0f; c.gear_ratios[3] = 1.1f;
             c.shift_up_frac = 0.91f; c.shift_cut_s = 0.24f;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::HeavyTires;
             add("hauler_diesel", c);
         }
         // 3: dozer_diesel (Hydrostatic load-sense +500 RPM matching dozer.toml)
@@ -438,6 +505,7 @@ struct EngineVoicePool {
             c.max_boost_psi = 22.0f; c.turbo_spool_rate = 4.2f; c.spool_up_rate = 5.4f; c.engine_brake_rate = 3.2f;
             c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::HydrostaticGovernor;
             c.num_gears = 2; c.gear_ratios[0] = 2.2f; c.gear_ratios[1] = 1.2f; c.load_rpm_surge = 500.0f;
+            c.running_gear = dt_eng::RunningGear::Tracks; c.default_contact = dt_eng::ContactKind::SteelTracks;
             add("dozer_diesel", c);
         }
         // 4: excavator_diesel (Hydrostatic governor +420 RPM matching excavator.toml)
@@ -448,6 +516,7 @@ struct EngineVoicePool {
             c.max_boost_psi = 19.0f; c.turbo_spool_rate = 4.8f; c.spool_up_rate = 6.2f; c.engine_brake_rate = 3.4f;
             c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::HydrostaticGovernor;
             c.num_gears = 2; c.gear_ratios[0] = 2.0f; c.gear_ratios[1] = 1.2f; c.load_rpm_surge = 420.0f;
+            c.running_gear = dt_eng::RunningGear::Tracks; c.default_contact = dt_eng::ContactKind::SteelTracks;
             add("excavator_diesel", c);
         }
         // 5: medium_loader (4-speed powershift matching medium_loader.toml)
@@ -459,6 +528,7 @@ struct EngineVoicePool {
             c.has_cvt = false; c.has_turbo = true; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
             c.num_gears = 4; c.gear_ratios[0] = 6.75f; c.gear_ratios[1] = 3.37f; c.gear_ratios[2] = 1.81f; c.gear_ratios[3] = 1.1f;
             c.shift_up_frac = 0.91f; c.shift_cut_s = 0.22f;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::HeavyTires;
             add("medium_loader", c);
         }
         // 6: truck_v8 (3-speed V8 matching truck.toml)
@@ -470,6 +540,7 @@ struct EngineVoicePool {
             c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
             c.num_gears = 3; c.gear_ratios[0] = 4.0f; c.gear_ratios[1] = 2.4f; c.gear_ratios[2] = 1.5f;
             c.shift_up_frac = 0.93f; c.shift_cut_s = 0.17f;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::OffroadTires;
             add("truck_v8", c);
         }
         // 7: bandvagn_v6 (3-speed V6 matching bandvagn.toml)
@@ -481,6 +552,7 @@ struct EngineVoicePool {
             c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
             c.num_gears = 3; c.gear_ratios[0] = 3.5f; c.gear_ratios[1] = 2.0f; c.gear_ratios[2] = 1.1f;
             c.shift_up_frac = 0.92f; c.shift_cut_s = 0.18f;
+            c.running_gear = dt_eng::RunningGear::Tracks; c.default_contact = dt_eng::ContactKind::RubberTracks;
             add("bandvagn_v6", c);
         }
         // 8: dirtbike_2t (6-speed 2-stroke single matching dirtbike.toml gear_speeds [11,15,19.5,24,28,33])
@@ -494,6 +566,7 @@ struct EngineVoicePool {
             c.gear_ratios[0] = 3.00f; c.gear_ratios[1] = 2.20f; c.gear_ratios[2] = 1.69f;
             c.gear_ratios[3] = 1.38f; c.gear_ratios[4] = 1.18f; c.gear_ratios[5] = 1.00f;
             c.shift_up_frac = 0.92f; c.shift_cut_s = 0.10f;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::MotoTires;
             add("dirtbike_2t", c);
         }
         // 9: snowmobile_2t (2-stroke twin CVT matching snowmobile.toml)
@@ -503,6 +576,8 @@ struct EngineVoicePool {
             c.crank_rpm = 500.0f; c.cvt_engage_rpm = 3200.0f; c.cvt_shift_rpm = 7400.0f; c.top_speed_mps = 34.0f;
             c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 13.5f; c.engine_brake_rate = 4.4f;
             c.has_cvt = true; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
+            c.running_gear = dt_eng::RunningGear::Tracks; c.default_contact = dt_eng::ContactKind::RubberTracks;
+            c.surface_gain_scale = 0.85f;
             add("snowmobile_2t", c);
         }
         // 10: tractor_diesel (4-speed wheeled tractor matching tractor.toml / tractor_terror.toml; shares dozer_diesel WAV bank)
@@ -515,6 +590,7 @@ struct EngineVoicePool {
             c.num_gears = 4;
             c.gear_ratios[0] = 2.40f; c.gear_ratios[1] = 1.65f; c.gear_ratios[2] = 1.15f; c.gear_ratios[3] = 0.80f;
             c.shift_up_frac = 0.91f; c.shift_cut_s = 0.20f;
+            c.running_gear = dt_eng::RunningGear::Wheels; c.default_contact = dt_eng::ContactKind::HeavyTires;
             add("tractor_diesel", c, "dozer_diesel");
         }
     }
@@ -690,6 +766,9 @@ struct EngineVoicePool {
                 if (bank_ready) {
                     bind_bank_to_mixer(profiles[owner].bank, profiles[pidx].cfg, v.mixer);
                 }
+                if (__atomic_load_n(&undercarriage_loaded, __ATOMIC_ACQUIRE) != 0u) {
+                    bind_undercarriage_to_mixer(undercarriage_clips, v.mixer);
+                }
                 return make_handle(i, v.generation);
             }
         }
@@ -725,6 +804,9 @@ struct EngineVoicePool {
             EngineWavBank empty{};
             bind_bank_to_mixer(empty, profiles[pidx].cfg, v.mixer);
             v.mixer.crank_env = 0.0f;
+        }
+        if (__atomic_load_n(&undercarriage_loaded, __ATOMIC_ACQUIRE) != 0u) {
+            bind_undercarriage_to_mixer(undercarriage_clips, v.mixer);
         }
         return true;
     }
@@ -829,6 +911,9 @@ struct EngineVoicePool {
         ctrl.trig_ignition = (in.trig_ignition != 0u);
         ctrl.trig_bov = (in.trig_bov != 0u);
         ctrl.auto_start_on_throttle = (in.auto_start_on_throttle != 0u);
+        ctrl.contact_override = (in.contact_kind <= DT_ENG_CONTACT_NONE)
+            ? static_cast<dt_eng::ContactKind>(in.contact_kind)
+            : dt_eng::ContactKind::Auto;
 
         if (in.running_hint) {
             if (!v.sim.running && !v.sim.cranking && !ctrl.trig_ignition) {
@@ -861,6 +946,10 @@ struct EngineVoicePool {
                 bind_bank_to_mixer(profiles[owner].bank, profiles[v.profile_index].cfg, v.mixer);
                 v.mixer.crank_env = 0.0f;
             }
+        }
+        if (__atomic_load_n(&undercarriage_loaded, __ATOMIC_ACQUIRE) != 0u
+            && !v.mixer.undercarriage_clips[1].samples) {
+            bind_undercarriage_to_mixer(undercarriage_clips, v.mixer);
         }
 
         apply_layer_mix_to_voice(v);
@@ -911,7 +1000,9 @@ struct EngineVoicePool {
             return false;
         }
         for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
-            if (!voices[i].in_use || !voices[i].active) continue;
+            if (!voices[i].in_use) continue;
+            if (voices[i].cur_gain_l > 0.0002f || voices[i].cur_gain_r > 0.0002f) return true;
+            if (!voices[i].active) continue;
             if (!mixer_has_active_output(voices[i].mixer)) continue;
             const float eff_d = voices[i].sim.cab_camera ? 0.0f : voices[i].listener_dist_m;
             if (eff_d <= 140.0f) return true;
@@ -920,8 +1011,8 @@ struct EngineVoicePool {
     }
 
     /* Select up to kMaxMixedVoices closest active voices (cab-occupied voices always win priority)
-     * and mix into 48 kHz interleaved stereo PCM16 (2 * frames samples) with equal-power 3D
-     * spatial panning, live game-volume sync & per-channel soft limiting. */
+     * and mix into 48 kHz interleaved stereo PCM16 (2 * frames samples) with per-sample smoothed
+     * equal-power 3D panning, smooth voice cull fade-out, single-stage float soft limiting & live game-volume sync. */
     void mix_pcm16_stereo(int16_t* out_interleaved, uint32_t frames) {
         if (!out_interleaved || frames == 0u) return;
         if (frames > 1024u) frames = 1024u;
@@ -932,9 +1023,15 @@ struct EngineVoicePool {
         const float mg = dt_eng::clampf(settings.master_gain, 0.0f, 1.5f) * safe_gvol * kEngineMixTrim;
 
         if (settings.muted || runtime_muted || mg <= 0.0001f) {
-            for (uint32_t i = 0; i < kMaxEngineVoices; ++i) voices[i].active_in_mix = false;
+            for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+                voices[i].active_in_mix = false;
+                voices[i].cur_gain_l = 0.0f;
+                voices[i].cur_gain_r = 0.0f;
+            }
             for (uint32_t f = 0; f < frames * 2u; ++f) out_interleaved[f] = 0;
             smoothed_master_gain = 0.0f;
+            last_out_l = 0;
+            last_out_r = 0;
             return;
         }
 
@@ -975,29 +1072,56 @@ struct EngineVoicePool {
 
         const uint32_t mix_n = (cand_n < kMaxMixedVoices) ? cand_n : kMaxMixedVoices;
         for (uint32_t m = 0; m < mix_n; ++m) {
-            auto& v = voices[order[m]];
-            v.active_in_mix = true;
-            // Distance rolloff: cab camera = 1.0, exterior = inverse-square smooth falloff
-            const float d = v.sim.cab_camera ? 0.0f : dt_eng::maxf(0.0f, v.listener_dist_m - 3.0f);
-            const float att = 1.0f / (1.0f + d * d * 0.0032f);
-            const float scale = att * (1.0f / 32767.0f);
+            voices[order[m]].active_in_mix = true;
+        }
 
-            // Recompute azimuth live in case listener_yaw changed after update_voice.
-            const float dx = v.world_pos[0] - listener_pos[0];
-            const float dz = v.world_pos[2] - listener_pos[2];
-            const float pan = compute_stereo_pan(dx, dz, listener_yaw, v.sim.cab_camera);
-            v.stereo_pan = pan;
-            // Constant-power stereo law normalized so center (pan = 0) equals 1.0 per channel
-            // (L^2 + R^2 = 2.0 across all azimuths, matching calibrated stereo output loudness).
-            const float gain_l = scale * dt_eng::sqrtf_fast(dt_eng::clampf(1.0f - pan, 0.0f, 2.0f));
-            const float gain_r = scale * dt_eng::sqrtf_fast(dt_eng::clampf(1.0f + pan, 0.0f, 2.0f));
-
-            v.mixer.render_pcm16(voice_pcm_scratch, frames);
-            for (uint32_t f = 0; f < frames; ++f) {
-                const float s = static_cast<float>(voice_pcm_scratch[f]);
-                mix_accum_l[f] += s * gain_l;
-                mix_accum_r[f] += s * gain_r;
+        // Mix active top-12 voices with per-sample pan/atten smoothing AND smoothly fade out
+        // any recently deactivated/culled voices whose cur_gain_l/r has not yet reached zero.
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            auto& v = voices[i];
+            const bool is_active_mix = v.in_use && v.active_in_mix;
+            const bool is_fading_out = v.in_use && !is_active_mix &&
+                                       (v.cur_gain_l > 0.0002f || v.cur_gain_r > 0.0002f);
+            if (!is_active_mix && !is_fading_out) {
+                v.cur_gain_l = 0.0f;
+                v.cur_gain_r = 0.0f;
+                continue;
             }
+
+            float tgt_l = 0.0f;
+            float tgt_r = 0.0f;
+            if (is_active_mix) {
+                // Distance rolloff: cab camera = 1.0, exterior = inverse-square smooth falloff
+                const float d = v.sim.cab_camera ? 0.0f : dt_eng::maxf(0.0f, v.listener_dist_m - 3.0f);
+                const float att = 1.0f / (1.0f + d * d * 0.0032f);
+
+                // Recompute azimuth live in case listener_yaw changed after update_voice.
+                const float dx = v.world_pos[0] - listener_pos[0];
+                const float dz = v.world_pos[2] - listener_pos[2];
+                const float pan = compute_stereo_pan(dx, dz, listener_yaw, v.sim.cab_camera);
+                v.stereo_pan = pan;
+                // Constant-power stereo law normalized so center (pan = 0) equals 1.0 per channel
+                // (L^2 + R^2 = 2.0 across all azimuths, matching calibrated stereo output loudness).
+                tgt_l = att * dt_eng::sqrtf_fast(dt_eng::clampf(1.0f - pan, 0.0f, 2.0f));
+                tgt_r = att * dt_eng::sqrtf_fast(dt_eng::clampf(1.0f + pan, 0.0f, 2.0f));
+            }
+
+            v.mixer.render_float(voice_float_scratch, frames);
+            float gl = v.cur_gain_l;
+            float gr = v.cur_gain_r;
+            for (uint32_t f = 0; f < frames; ++f) {
+                gl += (tgt_l - gl) * 0.008f; // ~2.6 ms zipper-free stereo pan & cull ramp
+                gr += (tgt_r - gr) * 0.008f;
+                const float s = voice_float_scratch[f];
+                mix_accum_l[f] += s * gl;
+                mix_accum_r[f] += s * gr;
+            }
+            if (!is_active_mix && gl < 0.0002f && gr < 0.0002f) {
+                gl = 0.0f;
+                gr = 0.0f;
+            }
+            v.cur_gain_l = gl;
+            v.cur_gain_r = gr;
         }
 
         for (uint32_t f = 0; f < frames; ++f) {
@@ -1012,6 +1136,8 @@ struct EngineVoicePool {
             out_interleaved[f * 2u] = static_cast<int16_t>(xl * 32767.0f);
             out_interleaved[f * 2u + 1u] = static_cast<int16_t>(xr * 32767.0f);
         }
+        last_out_l = out_interleaved[(frames - 1u) * 2u];
+        last_out_r = out_interleaved[(frames - 1u) * 2u + 1u];
     }
 
     /* Mono downmix wrapper around mix_pcm16_stereo for mono diagnostic callers/tests. */

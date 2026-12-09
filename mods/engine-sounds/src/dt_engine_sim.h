@@ -22,6 +22,40 @@ enum class DrivetrainMode : uint32_t {
     HydrostaticGovernor = 2, // Governed working RPM + hydraulic load-sense surge/lug (Dozer, Excavator)
 };
 
+enum class RunningGear : uint32_t {
+    Wheels = 0, // Pneumatic tires (motorcycle, UTV, buggy, pickup, loader, hauler)
+    Tracks = 1, // Tracked undercarriage (steel crawler tracks or rubber belt tracks)
+};
+
+// Generalized ground-contact class shared across Engine Sounds and Vehicle Framework.
+// Values match DtEngineContactKind in sdk/dt_engine_sounds_api.h 1:1.
+enum class ContactKind : uint32_t {
+    Auto = 0,         // Resolve from EngineConfig::default_contact / running_gear
+    MotoTires = 1,    // Narrow lightweight 2-wheel knobby dirt/gravel tires
+    OffroadTires = 2, // 4-wheel knobby UTV / Baja Buggy / 4x4 pickup tires
+    HeavyTires = 3,   // Heavy pneumatic skidsteer / loader / hauler / tractor tires
+    RubberTracks = 4, // Articulated rubber belt tracks (Bandvagn, Snowmobile, rubber CTL)
+    SteelTracks = 5,  // Heavy steel grouser crawler tracks (Dozer, Excavator, steel CTL)
+    None = 6,         // No rolling ground contact (paved, airborne, dyno, rotorcraft)
+};
+
+inline bool is_tracked_contact(ContactKind k) {
+    return k == ContactKind::RubberTracks || k == ContactKind::SteelTracks;
+}
+
+inline bool is_wheeled_contact(ContactKind k) {
+    return k == ContactKind::MotoTires || k == ContactKind::OffroadTires || k == ContactKind::HeavyTires;
+}
+
+inline RunningGear running_gear_for_contact(ContactKind k) {
+    return is_tracked_contact(k) ? RunningGear::Tracks : RunningGear::Wheels;
+}
+
+inline ContactKind resolve_default_contact(ContactKind def_k, RunningGear gear) {
+    if (def_k != ContactKind::Auto) return def_k;
+    return (gear == RunningGear::Tracks) ? ContactKind::SteelTracks : ContactKind::OffroadTires;
+}
+
 struct EngineConfig {
     float idle_rpm = 1150.0f;
     float mid_anchor_rpm = 3600.0f;
@@ -45,6 +79,12 @@ struct EngineConfig {
     float shift_up_frac = 0.92f;       // Upshift trigger fraction of redline_rpm
     float shift_cut_s = 0.18f;         // Fuel/clutch dip duration during upshift
     float load_rpm_surge = 450.0f;     // Hydrostatic load-sense governor surge RPM (Dozer/Excavator)
+
+    // Ground contact / undercarriage differentiation
+    RunningGear running_gear = RunningGear::Wheels;
+    ContactKind default_contact = ContactKind::Auto;
+    float surface_full_speed_mps = 0.0f; // <= 0 uses contact-class curve derived from top_speed_mps
+    float surface_gain_scale = 1.0f;     // Per-vehicle trim multiplier on top of contact-class base gain
 };
 
 struct EngineControls {
@@ -57,6 +97,8 @@ struct EngineControls {
     bool trig_ignition = false;
     bool trig_bov = false;             // Manual blow-off test
     bool auto_start_on_throttle = true;
+    int32_t running_gear_override = -1;            // -1 = auto, 0 = Wheels, 1 = Tracks
+    ContactKind contact_override = ContactKind::Auto; // Explicit live contact override
 };
 
 struct EngineState {
@@ -82,6 +124,7 @@ struct EngineState {
     float shift_cooldown = 0.0f;       // Debounce between consecutive gear shifts
     float lug_droop_rpm = 0.0f;        // Transient RPM dip when heavy load suddenly bites
     float rev_cut_timer = 0.0f;
+    float limiter_phase = 0.0f;
 
     // One-shot audio edge triggers (cleared each step)
     bool trig_sound_start = false;
@@ -94,6 +137,8 @@ struct EngineState {
     bool cab_camera = false;
     float listener_dist_m = 4.5f;
     float sim_clock = 0.0f;
+    RunningGear active_running_gear = RunningGear::Wheels;
+    ContactKind active_contact = ContactKind::OffroadTires;
 
     void reset(bool start_running = false) {
         running = start_running;
@@ -115,14 +160,29 @@ struct EngineState {
         shift_cooldown = 0.0f;
         lug_droop_rpm = 0.0f;
         rev_cut_timer = 0.0f;
+        limiter_phase = 0.0f;
         trig_sound_start = trig_sound_stop = trig_sound_bov = trig_sound_limiter = false;
         last_bov_strength = 0.0f;
+        active_contact = resolve_default_contact(cfg.default_contact, cfg.running_gear);
+        active_running_gear = running_gear_for_contact(active_contact);
     }
 
     void step(float dt, const EngineControls& ctrl) {
-        dt = clampf(dt, 1.0f / 240.0f, 0.05f);
+        dt = clampf(dt, 1.0f / 48000.0f, 0.05f);
         sim_clock += dt;
         cab_camera = ctrl.cab_camera;
+
+        const ContactKind def_c = resolve_default_contact(cfg.default_contact, cfg.running_gear);
+        if (ctrl.contact_override != ContactKind::Auto) {
+            active_contact = ctrl.contact_override;
+        } else if (ctrl.running_gear_override == 0) {
+            active_contact = is_wheeled_contact(def_c) ? def_c : ContactKind::OffroadTires;
+        } else if (ctrl.running_gear_override == 1) {
+            active_contact = is_tracked_contact(def_c) ? def_c : ContactKind::SteelTracks;
+        } else {
+            active_contact = def_c;
+        }
+        active_running_gear = running_gear_for_contact(active_contact);
 
         trig_sound_start = false;
         trig_sound_stop = false;
@@ -163,7 +223,7 @@ struct EngineState {
         smoothed_throttle = exp_smooth(smoothed_throttle, thr, 16.0f, dt);
         float thr_drop = prev_throttle - thr;
         prev_throttle = thr;
-        float load_spike = maxf(0.0f, ext_load - prev_ext_load) / dt;
+        float load_spike = maxf(0.0f, ext_load - prev_ext_load) / maxf(dt, 1.0f / 240.0f);
         prev_ext_load = ext_load;
 
         if (!running && !cranking) {

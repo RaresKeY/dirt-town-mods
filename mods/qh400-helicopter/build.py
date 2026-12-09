@@ -118,7 +118,7 @@ def build_qh400_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror",
                 f"-I{work}", *sdk_flags, f"-I{SRC_DIR}",
-                "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-Wframe-larger-than=3584",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(obj),

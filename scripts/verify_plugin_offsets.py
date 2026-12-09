@@ -77,6 +77,7 @@ AUDITED_MODS: tuple[str, ...] = (
     "qh400-helicopter",
     "heavy-shaders",
     "vehicle-optimization",
+    "ridge10-glider",
 )
 
 NON_CONFLICTING_STACKS: dict[str, tuple[str, ...]] = {
@@ -727,12 +728,13 @@ def verify_disassembly_struct_contracts(
         [("CurrentWindow +0x1620", r"0x1620\("), ("IDStack.Size +0x148", r"0x148\("), ("dec size", r"subl\s+\$0x1")],
     )
 
-    # 11a. Live Settings::volume reader across all 3 audio mods (qh400-helicopter, engine-sounds, vehicle-framework)
+    # 11a. Live Settings::volume reader across all 4 audio mods (qh400-helicopter, engine-sounds, vehicle-framework, ridge10-glider)
     rp_prof = profiles.get(f"resolution-picker:kBuild{build_id}")
     for mod_label, prof in (
         ("qh400-helicopter", qh_prof),
         ("engine-sounds", profiles.get(f"engine-sounds:kBuild{build_id}")),
         ("vehicle-framework", profiles.get(f"vehicle-framework:kBuild{build_id}")),
+        ("ridge10-glider", profiles.get(f"ridge10-glider:kBuild{build_id}")),
     ):
         if not prof:
             continue
@@ -1036,6 +1038,7 @@ def run_self_test() -> int:
             f"qh400-helicopter:kBuild{build_id}",
             f"heavy-shaders:kBuild{build_id}",
             f"vehicle-optimization:kBuild{build_id}",
+            f"ridge10-glider:kBuild{build_id}",
         }
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:

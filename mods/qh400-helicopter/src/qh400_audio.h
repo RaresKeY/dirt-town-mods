@@ -15,35 +15,114 @@ struct WavClip {
     uint32_t count = 0;
 };
 
+inline float sample_loop_cubic_qh(const WavClip& clip, double phase) {
+    const uint32_t n = clip.count;
+    const uint32_t i1 = static_cast<uint32_t>(phase) % n;
+    const uint32_t i0 = (i1 == 0u) ? (n - 1u) : (i1 - 1u);
+    const uint32_t i2 = (i1 + 1u) % n;
+    const uint32_t i3 = (i2 + 1u) % n;
+    const float t = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
+    constexpr float kInv = 1.0f / 32768.0f;
+    const float y0 = static_cast<float>(clip.samples[i0]) * kInv;
+    const float y1 = static_cast<float>(clip.samples[i1]) * kInv;
+    const float y2 = static_cast<float>(clip.samples[i2]) * kInv;
+    const float y3 = static_cast<float>(clip.samples[i3]) * kInv;
+    const float a0 = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+    const float a1 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    const float a2 = -0.5f * y0 + 0.5f * y2;
+    return ((a0 * t + a1) * t + a2) * t + y1;
+}
+
+inline float sample_oneshot_edge_safe_qh(const WavClip& clip, double phase) {
+    const uint32_t idx = static_cast<uint32_t>(phase);
+    if (idx >= clip.count) return 0.0f;
+    const uint32_t idx1 = (idx + 1u < clip.count) ? (idx + 1u) : idx;
+    const float frac = static_cast<float>(phase - static_cast<double>(idx));
+    constexpr float kInv = 1.0f / 32768.0f;
+    const float s0 = static_cast<float>(clip.samples[idx]) * kInv;
+    const float s1 = static_cast<float>(clip.samples[idx1]) * kInv;
+    float env = 1.0f;
+    constexpr double kFadeIn = 24.0;
+    constexpr double kFadeOut = 64.0;
+    if (phase < kFadeIn && clip.count > 48u) {
+        env *= static_cast<float>(phase / kFadeIn);
+    }
+    const double rem = static_cast<double>(clip.count) - phase;
+    if (rem < kFadeOut && clip.count > 128u) {
+        env *= qh::clampf(static_cast<float>(rem / kFadeOut), 0.0f, 1.0f);
+    }
+    return (s0 + (s1 - s0) * frac) * env;
+}
+
 struct LoopVoice {
     WavClip clip;
     double phase = 0.0;
     float gain = 0.0f;
+    float cur_gain = 0.0f;
     float pitch = 1.0f;
+    float cur_pitch = 1.0f;
+
+    void hard_silence() {
+        gain = 0.0f;
+        cur_gain = 0.0f;
+    }
+
+    bool is_audible() const {
+        return gain > 0.0002f || cur_gain > 0.0002f;
+    }
 
     float sample_step() {
-        if (!clip.samples || clip.count < 2 || gain <= 0.0005f) return 0.0f;
-        uint32_t i0 = static_cast<uint32_t>(phase) % clip.count;
-        uint32_t i1 = (i0 + 1u) % clip.count;
-        float frac = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
-        float s0 = static_cast<float>(clip.samples[i0]) * (1.0f / 32768.0f);
-        float s1 = static_cast<float>(clip.samples[i1]) * (1.0f / 32768.0f);
-        phase += static_cast<double>(qh::clampf(pitch, 0.2f, 2.5f));
-        if (phase >= static_cast<double>(clip.count))
-            phase -= static_cast<double>(clip.count);
-        return (s0 + (s1 - s0) * frac) * gain;
+        if (!clip.samples || clip.count < 2) {
+            cur_gain = 0.0f;
+            return 0.0f;
+        }
+        const float target_p = qh::clampf(pitch, 0.2f, 2.5f);
+        if (cur_gain <= 0.0002f && gain > 0.0002f) cur_pitch = target_p;
+        cur_gain += (gain - cur_gain) * 0.008f;
+        cur_pitch += (target_p - cur_pitch) * 0.012f;
+        if (cur_gain <= 0.0002f) {
+            if (gain <= 0.0002f) cur_gain = 0.0f;
+            return 0.0f;
+        }
+        const float out = sample_loop_cubic_qh(clip, phase) * cur_gain;
+        phase += static_cast<double>(cur_pitch);
+        const double cnt = static_cast<double>(clip.count);
+        if (phase >= cnt) phase -= cnt;
+        return out;
     }
 };
 
 struct OneShotVoice {
+    static constexpr uint32_t kRetrigFadeSamples = 192u; // ~4 ms overlap fade on retrigger
     WavClip clip;
     double phase = 0.0;
     float gain = 0.0f;
     float pitch = 1.0f;
     bool active = false;
+    WavClip tail_clip{};
+    double tail_phase = 0.0;
+    float tail_gain = 0.0f;
+    float tail_pitch = 1.0f;
+    uint32_t tail_fade = 0u;
+
+    void hard_stop() {
+        active = false;
+        tail_fade = 0u;
+    }
+
+    bool is_playing() const {
+        return active || tail_fade > 0u;
+    }
 
     void trigger(float g, float p = 1.0f) {
         if (!clip.samples || clip.count < 2) return;
+        if (active && clip.samples && static_cast<uint32_t>(phase) < clip.count && gain > 0.0005f) {
+            tail_clip = clip;
+            tail_phase = phase;
+            tail_gain = gain;
+            tail_pitch = pitch;
+            tail_fade = kRetrigFadeSamples;
+        }
         phase = 0.0;
         gain = g;
         pitch = qh::clampf(p, 0.5f, 2.0f);
@@ -51,18 +130,25 @@ struct OneShotVoice {
     }
 
     float sample_step() {
-        if (!active || !clip.samples) return 0.0f;
-        uint32_t idx = static_cast<uint32_t>(phase);
-        if (idx >= clip.count) {
-            active = false;
-            return 0.0f;
+        float out = 0.0f;
+        if (tail_fade > 0u && tail_clip.samples && tail_clip.count >= 2u) {
+            if (static_cast<uint32_t>(tail_phase) < tail_clip.count) {
+                const float w = static_cast<float>(tail_fade) / static_cast<float>(kRetrigFadeSamples);
+                out += sample_oneshot_edge_safe_qh(tail_clip, tail_phase) * (tail_gain * w);
+                tail_phase += static_cast<double>(tail_pitch);
+                --tail_fade;
+            } else {
+                tail_fade = 0u;
+            }
         }
-        uint32_t idx1 = (idx + 1u < clip.count) ? (idx + 1u) : idx;
-        float frac = static_cast<float>(phase - static_cast<double>(idx));
-        float s0 = static_cast<float>(clip.samples[idx]) * (1.0f / 32768.0f);
-        float s1 = static_cast<float>(clip.samples[idx1]) * (1.0f / 32768.0f);
+        if (!active || !clip.samples) return out;
+        if (static_cast<uint32_t>(phase) >= clip.count) {
+            active = false;
+            return out;
+        }
+        out += sample_oneshot_edge_safe_qh(clip, phase) * gain;
         phase += static_cast<double>(pitch);
-        return (s0 + (s1 - s0) * frac) * gain;
+        return out;
     }
 };
 
@@ -158,21 +244,23 @@ struct AuxHeliVoice {
     float smooth_doppler = 1.0f;
 
     void silence() {
-        thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
-        turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
-        start_shot.active = false;
-        stop_shot.active = false;
-        touch_shot.active = false;
+        thump_ext.hard_silence(); thump_cab.hard_silence();
+        slap_ext.hard_silence();  slap_cab.hard_silence();
+        turb_ext.hard_silence();  turb_cab.hard_silence();
+        tail_ext.hard_silence();
+        start_shot.hard_stop();
+        stop_shot.hard_stop();
+        touch_shot.hard_stop();
         active = false;
     }
 
     bool has_sound() const {
         if (!active) return false;
-        return thump_ext.gain > 0.0005f || thump_cab.gain > 0.0005f
-            || slap_ext.gain > 0.0005f || slap_cab.gain > 0.0005f
-            || turb_ext.gain > 0.0005f || turb_cab.gain > 0.0005f
-            || tail_ext.gain > 0.0005f
-            || start_shot.active || stop_shot.active || touch_shot.active;
+        return thump_ext.is_audible() || thump_cab.is_audible()
+            || slap_ext.is_audible() || slap_cab.is_audible()
+            || turb_ext.is_audible() || turb_cab.is_audible()
+            || tail_ext.is_audible()
+            || start_shot.is_playing() || stop_shot.is_playing() || touch_shot.is_playing();
     }
 };
 
@@ -226,11 +314,13 @@ struct HeliAudioMixer {
     }
 
     void stop_all() {
-        thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
-        turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
-        start_shot.active = false;
-        stop_shot.active = false;
-        touch_shot.active = false;
+        thump_ext.hard_silence(); thump_cab.hard_silence();
+        slap_ext.hard_silence();  slap_cab.hard_silence();
+        turb_ext.hard_silence();  turb_cab.hard_silence();
+        tail_ext.hard_silence();
+        start_shot.hard_stop();
+        stop_shot.hard_stop();
+        touch_shot.hard_stop();
         primary_active = false;
         primary_source_id = 0u;
         for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
@@ -555,7 +645,7 @@ private:
         float sum_l = 0.0f;
         float sum_r = 0.0f;
 
-        if (primary_active || start_shot.active || stop_shot.active || touch_shot.active) {
+        if (primary_active || start_shot.is_playing() || stop_shot.is_playing() || touch_shot.is_playing()) {
             float loops = 0.0f;
             loops += thump_ext.sample_step();
             loops += thump_cab.sample_step();
@@ -575,7 +665,7 @@ private:
 
         for (uint32_t k = 0; k < kMaxSources - 1u; ++k) {
             auto& c = aux[k];
-            if (!c.active && !c.start_shot.active && !c.stop_shot.active && !c.touch_shot.active) continue;
+            if (!c.active && !c.start_shot.is_playing() && !c.stop_shot.is_playing() && !c.touch_shot.is_playing()) continue;
             c.cur_pan_l += (c.target_pan_l - c.cur_pan_l) * 0.004f;
             c.cur_pan_r += (c.target_pan_r - c.cur_pan_r) * 0.004f;
             float loops = 0.0f;

@@ -128,6 +128,16 @@ inline float exp_smooth(float cur, float target, float rate, float dt) {
     return cur + (target - cur) * (1.0f - expf_fast(-rate * dt));
 }
 
+inline double exp_smooth_d(double cur, double target, float rate, float dt) {
+    const double k = static_cast<double>(1.0f - expf_fast(-rate * dt));
+    return cur + (target - cur) * k;
+}
+
+inline float exp_smooth_angle(float cur, float target, float rate, float dt) {
+    const float diff = wrap_pi(target - cur);
+    return wrap_pi(cur + diff * (1.0f - expf_fast(-rate * dt)));
+}
+
 struct Vec3 {
     float x = 0.0f, y = 0.0f, z = 0.0f;
     Vec3 operator+(const Vec3& o) const { return {x + o.x, y + o.y, z + o.z}; }
@@ -200,6 +210,28 @@ inline Vec3 quat_rotate(const Quat& q, const Vec3& v) {
 }
 
 inline Quat quat_conjugate(const Quat& q) { return {-q.x, -q.y, -q.z, q.w}; }
+
+inline Vec3d lerp_vec3d(const Vec3d& a, const Vec3d& b, float t) {
+    const double td = static_cast<double>(clampf(t, 0.0f, 1.0f));
+    return {
+        a.x + (b.x - a.x) * td,
+        a.y + (b.y - a.y) * td,
+        a.z + (b.z - a.z) * td,
+    };
+}
+
+/* Shortest-arc normalized quaternion interpolation (exact for fixed-step alpha & smooth remote proxies). */
+inline Quat quat_nlerp(const Quat& a, const Quat& b, float t) {
+    const float tc = clampf(t, 0.0f, 1.0f);
+    const float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    const float sign = (d < 0.0f) ? -1.0f : 1.0f;
+    return quat_normalize({
+        a.x + (b.x * sign - a.x) * tc,
+        a.y + (b.y * sign - a.y) * tc,
+        a.z + (b.z * sign - a.z) * tc,
+        a.w + (b.w * sign - a.w) * tc,
+    });
+}
 
 struct Mat3 {
     // Row-major 3x3 basis

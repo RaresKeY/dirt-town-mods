@@ -63,12 +63,24 @@ struct FloodBoxDef {
     bool enabled;
 };
 
+/* Explicit cutting-edge / blade contact geometry for vanilla-like width-aligned digging & grading. */
+struct ToolCuttingEdgeDef {
+    int32_t parent_part_idx = -1;
+    Vec3 lip_center_local{};    /* Cutting edge center in parent part local space */
+    Vec3 heel_center_local{};   /* Rear floor heel center in parent part local space */
+    float half_width_m = 0.0f;  /* Half cutting width across local X */
+    float bucket_capacity_m3 = 0.38f;
+    float soil_density_kg_m3 = 1650.0f;
+    bool enabled = false;
+};
+
 struct CollisionProfileDef {
     ColliderShapeDef shapes[kMaxCollidersPerVehicle];
     uint32_t shape_count;
     GroundProbeDef probes[kMaxGroundProbes];
     uint32_t probe_count;
     FloodBoxDef flood_box;
+    ToolCuttingEdgeDef cutting_edge;
     float bounding_radius_m;
 
     bool add_box(const char* name, int32_t part, Vec3 pos, Vec3 half_ext,
@@ -277,6 +289,8 @@ struct CollisionProfileDef {
 
 using TerrainHeightFn = float (*)(double x, double z, float ref_y, void* ctx);
 
+constexpr uint32_t kToolEdgeSampleCount = 5u;
+
 struct CollisionContactResult {
     Vec3 force_world{};
     Vec3 torque_world{};
@@ -289,6 +303,12 @@ struct CollisionContactResult {
     Vec3 tool_contact_world{};         /* World position of deepest dynamic tool terrain contact */
     float tool_contact_pen_m = 0.0f;
     float tool_contact_speed_mps = 0.0f;
+    // Multi-point cutting-edge contact telemetry (5 width-spaced samples across bucket/blade lip)
+    uint8_t has_cutting_edge = 0u;
+    Vec3 edge_world[kToolEdgeSampleCount]{};
+    float edge_pen_m[kToolEdgeSampleCount]{};
+    float bucket_world_pitch_rad = 0.0f; /* 0=level floor, +ve=tipped nose-down (dump/bite), -ve=curled back */
+    Vec3 bucket_fwd_world{};             /* Unit floor vector from heel to cutting lip in world space */
 };
 
 /* Compute world-space AABB enveloping all solid shapes of a vehicle instance. */
@@ -373,7 +393,9 @@ inline bool point_in_trigger_zone(const CollisionProfileDef& col, const Arrangem
     return false;
 }
 
-/* Evaluate terrain spring-damper probes, dynamic tool ground scrape, and water flood ingestion. */
+/* Evaluate terrain spring-damper probes, multi-point cutting-edge/tool contact, chassis terrain contact,
+ * and water flood ingestion. All contact torques are computed around `com_local` (Center of Mass) so
+ * braking, acceleration, and digging never generate spurious ground-origin flip torques! */
 inline CollisionContactResult evaluate_terrain_and_water(
     const CollisionProfileDef& col,
     const ArrangementPose& pose,
@@ -385,15 +407,21 @@ inline CollisionContactResult evaluate_terrain_and_water(
     TerrainHeightFn water_fn,
     void* world_ctx,
     float live_wheel_radius_m = 0.0f,
-    float spring_scale = 1.0f
+    float spring_scale = 1.0f,
+    Vec3 com_local = {0.0f, 0.55f, 0.0f},
+    float vehicle_mass_kg = 2680.0f
 ) {
     CollisionContactResult out{};
     const float k_scale = clampf(spring_scale, 0.35f, 1.75f);
     const float c_scale = sqrtf_fast(k_scale);
+    const Vec3 com_w = basis.mul(com_local);
+    const float veh_weight_n = maxf(250.0f, vehicle_mass_kg) * 9.81f;
+
     if (terrain_fn) {
         for (uint32_t i = 0; i < col.probe_count && i < kMaxGroundProbes; ++i) {
             const auto& pr = col.probes[i];
             const Vec3 r_w = basis.mul(pr.local_pos);
+            const Vec3 r_com = r_w - com_w;
             const double px = pos.x + r_w.x;
             const double py = pos.y + r_w.y;
             const double pz = pos.z + r_w.z;
@@ -410,66 +438,187 @@ inline CollisionContactResult evaluate_terrain_and_water(
                 if (pr.wheel_slot >= 0 && pr.wheel_slot < 4) {
                     out.wheel_comp[pr.wheel_slot] = comp_norm;
                 }
-                const Vec3 pt_vel = vel + cross(ang_vel, r_w);
+                const Vec3 pt_vel = vel + cross(ang_vel, r_com);
                 if (comp_norm > 0.85f && -pt_vel.y > out.max_impact_speed_mps) {
                     out.max_impact_speed_mps = -pt_vel.y;
                 }
                 const float eff_k = (pr.wheel_slot >= 0) ? (pr.spring_k * k_scale) : pr.spring_k;
-                const float eff_c = (pr.wheel_slot >= 0) ? (pr.damper_c * c_scale) : pr.damper_c;
-                const float fn = maxf(0.0f, comp * eff_k - pt_vel.y * eff_c);
+                const float base_c = (pr.wheel_slot >= 0) ? (pr.damper_c * c_scale) : pr.damper_c;
+                // Asymmetric rebound damping (1.35x on upward wheel extension) keeps heavy tyres planted instead of hopping!
+                const float eff_c = (pr.wheel_slot >= 0 && pt_vel.y > 0.0f) ? (base_c * 1.35f) : base_c;
+                const float fn = clampf(comp * eff_k - pt_vel.y * eff_c, 0.0f, veh_weight_n * 1.85f);
                 const Vec3 f{0.0f, fn, 0.0f};
                 out.force_world += f;
-                out.torque_world += cross(r_w, f);
+                out.torque_world += cross(r_com, f);
             }
         }
 
-        // Dynamic attachment tools (skidsteer bucket / blade) terrain scrape & dig load feedback
-        for (uint32_t i = 0; i < col.shape_count; ++i) {
-            const auto& s = col.shapes[i];
-            if (!s.is_dynamic_tool) continue;
-            if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle
-                && pose.visible[s.parent_part_idx] == 0u) {
-                continue;
-            }
-            const Vec3 vp = (s.parent_part_idx >= 0)
-                ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
-                : s.local_pos;
-            Quat vq = s.local_rot;
-            if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle) {
-                vq = quat_normalize(quat_mul(pose.model_space[s.parent_part_idx].rot, s.local_rot));
-            }
-            const Mat3 sm = quat_to_mat3(vq);
-            const Vec3 wx = basis.mul(sm.right());
-            const Vec3 wy = basis.mul(sm.up());
-            const Vec3 wz = basis.mul(sm.forward());
-            const float half_y_world = absf(wx.y) * s.half_extents.x
-                                     + absf(wy.y) * s.half_extents.y
-                                     + absf(wz.y) * s.half_extents.z;
+        // Precision multi-point bucket/blade cutting-edge + heel terrain contact (prevents 6-panel force stacking & flipping!)
+        const bool use_explicit_edge = col.cutting_edge.enabled
+            && col.cutting_edge.parent_part_idx >= 0
+            && static_cast<uint32_t>(col.cutting_edge.parent_part_idx) < kMaxPartsPerVehicle
+            && pose.visible[col.cutting_edge.parent_part_idx] != 0u;
+        if (use_explicit_edge) {
+            out.has_cutting_edge = 1u;
+            const uint32_t bpid = static_cast<uint32_t>(col.cutting_edge.parent_part_idx);
+            const Vec3 lip_v  = pose.point_in_vehicle_space(bpid, col.cutting_edge.lip_center_local);
+            const Vec3 heel_v = pose.point_in_vehicle_space(bpid, col.cutting_edge.heel_center_local);
+            const Vec3 floor_w = basis.mul(lip_v - heel_v);
+            out.bucket_fwd_world = normalize_or(floor_w, basis.forward());
+            // +pitch = nose tipped downward toward ground (dumping / biting), 0 = level floor, -ve = curled back
+            const float f_horiz = sqrtf_fast(out.bucket_fwd_world.x * out.bucket_fwd_world.x
+                                           + out.bucket_fwd_world.z * out.bucket_fwd_world.z);
+            out.bucket_world_pitch_rad = -atan2f_fast(out.bucket_fwd_world.y, maxf(f_horiz, 1e-4f));
 
-            const Vec3 r_w = basis.mul(vp);
-            const float gy = terrain_fn(pos.x + r_w.x, pos.z + r_w.z, static_cast<float>(pos.y + r_w.y), world_ctx);
-            if (!isfinite_f(gy)) continue;
-            const float bottom_y = static_cast<float>(pos.y + r_w.y) - half_y_world;
-            const float pen = gy - bottom_y;
-            if (pen > 0.0f) {
-                const Vec3 pt_vel = vel + cross(ang_vel, r_w);
-                const float speed_h = sqrtf_fast(pt_vel.x * pt_vel.x + pt_vel.z * pt_vel.z);
-                const float dig = clampf(pen * 3.5f * (0.35f + 0.65f * clampf(speed_h / 3.0f, 0.0f, 1.0f)), 0.0f, 1.0f);
-                if (dig > out.tool_dig_load) out.tool_dig_load = dig;
-                if (pen > out.tool_contact_pen_m) {
-                    out.tool_contact_pen_m = pen;
-                    out.tool_contact_speed_mps = speed_h;
-                    out.tool_contact_world = {
-                        static_cast<float>(pos.x + r_w.x),
-                        bottom_y,
-                        static_cast<float>(pos.z + r_w.z),
-                    };
+            const float hw = maxf(0.10f, col.cutting_edge.half_width_m);
+            static constexpr float kEdgeFrac[kToolEdgeSampleCount] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
+            float sum_edge_pen = 0.0f;
+            float sum_tool_fn = 0.0f;
+            Vec3 tool_force_acc{};
+            Vec3 tool_torque_acc{};
+
+            // 5 cutting-edge points across bucket width
+            for (uint32_t k = 0u; k < kToolEdgeSampleCount; ++k) {
+                const Vec3 p_local{
+                    col.cutting_edge.lip_center_local.x + kEdgeFrac[k] * hw,
+                    col.cutting_edge.lip_center_local.y,
+                    col.cutting_edge.lip_center_local.z,
+                };
+                const Vec3 vp = pose.point_in_vehicle_space(bpid, p_local);
+                const Vec3 r_w = basis.mul(vp);
+                const Vec3 r_com = r_w - com_w;
+                const double wx = pos.x + r_w.x;
+                const double wy = pos.y + r_w.y;
+                const double wz = pos.z + r_w.z;
+                out.edge_world[k] = {static_cast<float>(wx), static_cast<float>(wy), static_cast<float>(wz)};
+                const float gy = terrain_fn(wx, wz, static_cast<float>(wy) + 0.5f, world_ctx);
+                if (!isfinite_f(gy)) continue;
+                const float pen = gy - static_cast<float>(wy);
+                if (pen > 0.0f) {
+                    out.edge_pen_m[k] = pen;
+                    sum_edge_pen += pen;
+                    const Vec3 pt_vel = vel + cross(ang_vel, r_com);
+                    const float speed_h = sqrtf_fast(pt_vel.x * pt_vel.x + pt_vel.z * pt_vel.z);
+                    if (pen > out.tool_contact_pen_m) {
+                        out.tool_contact_pen_m = pen;
+                        out.tool_contact_speed_mps = speed_h;
+                        out.tool_contact_world = out.edge_world[k];
+                    }
+                    // Soft per-sample vertical support (5 samples share total weight cap cleanly!)
+                    const float fn_i = clampf(pen * 9500.0f - pt_vel.y * 1100.0f, 0.0f, veh_weight_n * 0.24f);
+                    sum_tool_fn += fn_i;
+                    tool_force_acc.y += fn_i;
+                    // Damp lever arm slightly so digging into soil smoothly props front tyres without ever backflipping
+                    tool_torque_acc += cross(r_com * 0.65f, {0.0f, fn_i, 0.0f});
                 }
-                // Damped upward ground reaction prevents bucket tunneling without undamped spring bounce
-                const float fn = clampf(pen * 42000.0f - pt_vel.y * 3800.0f, 0.0f, 65000.0f);
-                out.force_world.y += fn;
-                out.torque_world += cross(r_w, {0.0f, fn, 0.0f});
             }
+
+            // 2 rear heel points prevent bucket underside from sinking through ground when curled/carrying low
+            static constexpr float kHeelFrac[2] = {-0.75f, 0.75f};
+            for (int k = 0; k < 2; ++k) {
+                const Vec3 p_local{
+                    col.cutting_edge.heel_center_local.x + kHeelFrac[k] * hw,
+                    col.cutting_edge.heel_center_local.y,
+                    col.cutting_edge.heel_center_local.z,
+                };
+                const Vec3 vp = pose.point_in_vehicle_space(bpid, p_local);
+                const Vec3 r_w = basis.mul(vp);
+                const Vec3 r_com = r_w - com_w;
+                const float gy = terrain_fn(pos.x + r_w.x, pos.z + r_w.z, static_cast<float>(pos.y + r_w.y) + 0.5f, world_ctx);
+                if (!isfinite_f(gy)) continue;
+                const float pen = gy - static_cast<float>(pos.y + r_w.y);
+                if (pen > 0.0f) {
+                    const Vec3 pt_vel = vel + cross(ang_vel, r_com);
+                    const float fn_i = clampf(pen * 14000.0f - pt_vel.y * 1600.0f, 0.0f, veh_weight_n * 0.35f);
+                    sum_tool_fn += fn_i;
+                    tool_force_acc.y += fn_i;
+                    tool_torque_acc += cross(r_com * 0.65f, {0.0f, fn_i, 0.0f});
+                }
+            }
+
+            // Cap combined bucket vertical reaction at 0.88x vehicle weight (real hydraulic downforce can lightly
+            // lift the front wheels when grading, never catapult or flip the chassis!)
+            const float max_tool_fn = veh_weight_n * 0.88f;
+            if (sum_tool_fn > max_tool_fn && sum_tool_fn > 1.0f) {
+                const float s = max_tool_fn / sum_tool_fn;
+                tool_force_acc = tool_force_acc * s;
+                tool_torque_acc = tool_torque_acc * s;
+            }
+            out.force_world += tool_force_acc;
+            out.torque_world += tool_torque_acc;
+
+            // Smooth horizontal digging resistance applied through CoG (zero flip torque!)
+            const float avg_pen = sum_edge_pen / static_cast<float>(kToolEdgeSampleCount);
+            if (avg_pen > 0.004f) {
+                const float v_h = sqrtf_fast(vel.x * vel.x + vel.z * vel.z);
+                out.tool_dig_load = clampf(avg_pen * 6.5f * (0.28f + 0.72f * clampf(v_h / 2.2f, 0.0f, 1.0f)), 0.0f, 1.0f);
+                if (v_h > 0.05f) {
+                    const float drag_mag = minf(out.tool_dig_load * veh_weight_n * 0.42f, v_h * maxf(250.0f, vehicle_mass_kg) * 6.0f);
+                    out.force_world.x -= (vel.x / v_h) * drag_mag;
+                    out.force_world.z -= (vel.z / v_h) * drag_mag;
+                }
+            }
+        } else {
+            // Fallback generic dynamic tool terrain contact for blueprints without an explicit cutting edge
+            float sum_dyn_fn = 0.0f;
+            Vec3 dyn_force{};
+            Vec3 dyn_torque{};
+            for (uint32_t i = 0; i < col.shape_count; ++i) {
+                const auto& s = col.shapes[i];
+                if (!s.is_dynamic_tool) continue;
+                if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle
+                    && pose.visible[s.parent_part_idx] == 0u) {
+                    continue;
+                }
+                const Vec3 vp = (s.parent_part_idx >= 0)
+                    ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
+                    : s.local_pos;
+                Quat vq = s.local_rot;
+                if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle) {
+                    vq = quat_normalize(quat_mul(pose.model_space[s.parent_part_idx].rot, s.local_rot));
+                }
+                const Mat3 sm = quat_to_mat3(vq);
+                const Vec3 wx = basis.mul(sm.right());
+                const Vec3 wy = basis.mul(sm.up());
+                const Vec3 wz = basis.mul(sm.forward());
+                const float half_y_world = absf(wx.y) * s.half_extents.x
+                                         + absf(wy.y) * s.half_extents.y
+                                         + absf(wz.y) * s.half_extents.z;
+
+                const Vec3 r_w = basis.mul(vp);
+                const Vec3 r_com = r_w - com_w;
+                const float gy = terrain_fn(pos.x + r_w.x, pos.z + r_w.z, static_cast<float>(pos.y + r_w.y), world_ctx);
+                if (!isfinite_f(gy)) continue;
+                const float bottom_y = static_cast<float>(pos.y + r_w.y) - half_y_world;
+                const float pen = gy - bottom_y;
+                if (pen > 0.0f) {
+                    const Vec3 pt_vel = vel + cross(ang_vel, r_com);
+                    const float speed_h = sqrtf_fast(pt_vel.x * pt_vel.x + pt_vel.z * pt_vel.z);
+                    const float dig = clampf(pen * 3.5f * (0.35f + 0.65f * clampf(speed_h / 3.0f, 0.0f, 1.0f)), 0.0f, 1.0f);
+                    if (dig > out.tool_dig_load) out.tool_dig_load = dig;
+                    if (pen > out.tool_contact_pen_m) {
+                        out.tool_contact_pen_m = pen;
+                        out.tool_contact_speed_mps = speed_h;
+                        out.tool_contact_world = {
+                            static_cast<float>(pos.x + r_w.x),
+                            bottom_y,
+                            static_cast<float>(pos.z + r_w.z),
+                        };
+                    }
+                    const float fn = clampf(pen * 18000.0f - pt_vel.y * 2200.0f, 0.0f, veh_weight_n * 0.45f);
+                    sum_dyn_fn += fn;
+                    dyn_force.y += fn;
+                    dyn_torque += cross(r_com * 0.65f, {0.0f, fn, 0.0f});
+                }
+            }
+            const float max_dyn_fn = veh_weight_n * 0.90f;
+            if (sum_dyn_fn > max_dyn_fn && sum_dyn_fn > 1.0f) {
+                const float sc = max_dyn_fn / sum_dyn_fn;
+                dyn_force = dyn_force * sc;
+                dyn_torque = dyn_torque * sc;
+            }
+            out.force_world += dyn_force;
+            out.torque_world += dyn_torque;
         }
 
         // Solid chassis / roll-cage / cab terrain contact (prevents inverted or bottomed-out vehicles from sinking)
@@ -483,6 +632,9 @@ inline CollisionContactResult evaluate_terrain_and_water(
                 && pose.visible[s.parent_part_idx] == 0u) {
                 continue;
             }
+            // When explicit cutting edge handles front boom/bucket contact, skip quick-attach coupler from double-bouncing
+            if (use_explicit_edge && cstr_eq(s.name, "qa_coupler")) continue;
+
             const Vec3 vp = (s.parent_part_idx >= 0)
                 ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
                 : s.local_pos;
@@ -506,19 +658,20 @@ inline CollisionContactResult evaluate_terrain_and_water(
             }
             const float half_y_world = absf(wx.y) * hx + absf(wy.y) * hy + absf(wz.y) * hz;
             const Vec3 r_w = basis.mul(vp);
+            const Vec3 r_com = r_w - com_w;
             const float gy = terrain_fn(pos.x + r_w.x, pos.z + r_w.z, static_cast<float>(pos.y + r_w.y), world_ctx);
             if (!isfinite_f(gy)) continue;
             const float bottom_y = static_cast<float>(pos.y + r_w.y) - half_y_world;
             const float pen = gy - bottom_y;
             if (pen > 0.0f) {
-                const Vec3 pt_vel = vel + cross(ang_vel, r_w);
+                const Vec3 pt_vel = vel + cross(ang_vel, r_com);
                 if (-pt_vel.y > out.max_impact_speed_mps) out.max_impact_speed_mps = -pt_vel.y;
-                const float fn = clampf(pen * 52000.0f - pt_vel.y * 4200.0f, 0.0f, 80000.0f);
-                const float fx = clampf(-pt_vel.x * 1600.0f, -fn * 0.65f, fn * 0.65f);
-                const float fz = clampf(-pt_vel.z * 1600.0f, -fn * 0.65f, fn * 0.65f);
-                const Vec3 f{fx, fn, fz};
-                out.force_world += f;
-                out.torque_world += cross(r_w, f);
+                const float fn = clampf(pen * 34000.0f - pt_vel.y * 3600.0f, 0.0f, veh_weight_n * 1.15f);
+                const float fx = clampf(-pt_vel.x * 1200.0f, -fn * 0.50f, fn * 0.50f);
+                const float fz = clampf(-pt_vel.z * 1200.0f, -fn * 0.50f, fn * 0.50f);
+                out.force_world += {fx, fn, fz};
+                // Vertical normal creates stabilizing CoG righting torque; apply ground friction smoothly at CoG
+                out.torque_world += cross(r_com, {0.0f, fn, 0.0f});
                 if (-pen < out.lowest_clearance_m) out.lowest_clearance_m = -pen;
             }
         }
@@ -543,7 +696,8 @@ inline CollisionContactResult evaluate_terrain_and_water(
 inline bool resolve_vehicle_pair_collision(
     const Vec3d& pos_a, float rad_a, float mass_a, Vec3& vel_a, Vec3d& out_corr_a,
     const Vec3d& pos_b, float rad_b, float mass_b, Vec3& vel_b, Vec3d& out_corr_b,
-    float restitution = 0.15f
+    float restitution = 0.15f,
+    float sep_fraction = 0.85f
 ) {
     out_corr_a = {};
     out_corr_b = {};
@@ -561,8 +715,8 @@ inline bool resolve_vehicle_pair_collision(
     const float inv_sum = inv_ma + inv_mb;
     if (inv_sum <= 1e-9f) return false;
 
-    // Positional separation proportional to inverse mass
-    const float sep = pen * 0.85f;
+    // Positional separation proportional to inverse mass (soft Baumgarte fraction in fixed substeps)
+    const float sep = pen * clampf(sep_fraction, 0.05f, 1.0f);
     out_corr_a = {-(nrm.x * sep * (inv_ma / inv_sum)), -(nrm.y * sep * (inv_ma / inv_sum)), -(nrm.z * sep * (inv_ma / inv_sum))};
     out_corr_b = { (nrm.x * sep * (inv_mb / inv_sum)),  (nrm.y * sep * (inv_mb / inv_sum)),  (nrm.z * sep * (inv_mb / inv_sum))};
 

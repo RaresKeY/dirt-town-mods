@@ -1,0 +1,13 @@
+LIBRARY kernel32.dll
+EXPORTS
+DisableThreadLibraryCalls
+GetModuleFileNameA
+CreateFileA
+GetFileSize
+ReadFile
+CloseHandle
+VirtualAlloc
+VirtualFree
+GetEnvironmentVariableA
+CreateThread
+WaitForSingleObject

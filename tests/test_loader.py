@@ -339,6 +339,8 @@ class TestLoader(unittest.TestCase):
             self.skipTest("PySide6 not installed in this environment")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            kit_dir = root / "kit"
+            kit_dir.mkdir()
             for mod_id, vendor in (("ingame-control", None), ("dlss", b"vendor")):
                 archive = root / f"{mod_id}.zip"
                 make_synthetic_plugin_zip(archive, mod_id, mod_id, f"{mod_id}.dll",
@@ -347,7 +349,7 @@ class TestLoader(unittest.TestCase):
             code = (
                 f"import sys; from pathlib import Path; sys.path.insert(0, {str(LOADER_DIR)!r}); "
                 "from PySide6.QtCore import Qt; from PySide6.QtWidgets import QApplication; from ui import Window; "
-                f"app=QApplication([]); w=Window(Path({str(ROOT)!r}), Path({td!r}), Path({str(LOADER_DIR)!r})); "
+                f"app=QApplication([]); w=Window(Path({str(kit_dir)!r}), Path({td!r}), Path({str(LOADER_DIR)!r})); "
                 "assert w.mod_list.count() == 2 and 'ngx' in w.provider_inputs; "
                 "idx = next(i for i, mod in enumerate(w.mods) if mod.id == 'ingame-control'); "
                 "assert w.mod_list.item(idx).checkState() == Qt.CheckState.Unchecked; "

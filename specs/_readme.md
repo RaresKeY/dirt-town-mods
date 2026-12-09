@@ -15,6 +15,7 @@ Committed project specifications for `dirt-town-mods` targeting **Dirt Town** St
 | [Vehicle Optimization Mod](vehicle-optimization.md) | `mods/vehicle-optimization/`, `sdk/dt_vehicle_opt_api.h` | Working on `vehicle_optimization.dll`, multi-LOD & 16p adaptive LOD runtime, BC7/RGBA8 `.dtbak`/`.dtuv` streaming, or `"dt.vehicle_opt"` v2 service. |
 | [Materials & Shaders](materials.md) | `loader/dxilpatch.py`, `mods/materials/` | Working on unified `materials.dll`, `DTDP0001` DXIL delta reconstruction, `materials.dtmat` GPU atlas streaming, per-category live shader toggles, or visual presets. |
 | [Heavy Shaders & Materials](heavy-shaders.md) | `mods/heavy-shaders/` | Working on `heavy_shaders.dll`, on-the-fly CPU geometry analysis (`geo_bake.h`), `HeavyParams` (`cb3`), embedded SM 6.2 GTAO + contact shadows + colored bounce, or live Heavy Shaders presets. |
+| [RIDGE 10 Hang Glider](ridge10-glider.md) | `mods/ridge10-glider/` | Working on `ridge10_glider.dll`, non-vehicle mid-air Jump deploy, prone harness/bar-grip IK posing, weight-shift soaring physics, PBR QH4M v3 rendering, or glider audio/HUD. |
 | [In-game Mod Control](../mods/ingame-control/README.md) | `mods/ingame-control/` | Working on the standalone **MODS** and **F6** checkbox panel. |
 
 See the [player roadmap](../ROADMAP.md) for planned updates.

@@ -55,7 +55,8 @@
     "assets/audio/sfx/skidsteer/tyre_air_deflate.wav",
     "assets/audio/sfx/skidsteer/wiper_sweep.wav",
     "assets/audio/skidsteer_audio.toml",
-    "assets/skidsteer_compact.qh4m"
+    "assets/skidsteer_compact.qh4m",
+    "media/card.png"
   ],
   "requires": [
     "vehicle-framework"

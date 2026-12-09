@@ -14,6 +14,7 @@
  *   4. DT_VF_LOCO_EXTERNAL        (External physics plugin — Quartz QH-400 Helicopter)
  */
 
+#include "dt_engine_sounds_api.h"
 #include "dt_vehicle_framework_api.h"
 #include "vf_math.h"
 #include <stdint.h>
@@ -40,6 +41,14 @@ struct UndercarriageSpec {
     float lateral_grip;           /* Sideways damping factor */
     float rolling_drag;
     float tyre_pressure_bar;      /* Drives TY_0 tyre bulge uniform when reusing stock tyres */
+
+    // Weight distribution, rotational inertia, power curve & actuator smoothing (0 => safe automatic defaults)
+    Vec3 com_local;               /* Center of mass in vehicle local coords (+X left, +Y up, +Z forward) */
+    Vec3 inertia_radius_m;        /* Principal gyration radii (pitch X, yaw Y, roll Z) in metres */
+    float power_kw;               /* Wheel/hydrostatic power ceiling (kW); 0 => unthrottled drive_force_n */
+    float throttle_rise_s;        /* Throttle/hydrostatic stroke ramp time constant (s) */
+    float steer_rise_s;           /* Steering/counter-rotation ramp time constant (s) */
+    float brake_rise_s;           /* Brake ramp time constant (s) */
 };
 
 /* Stable wire IDs for Dirt Town stock undercarriage donors (0 = blueprint default). */
@@ -136,15 +145,107 @@ struct DriveControls {
     uint8_t low_range = 0u;
 };
 
+inline bool cstr_contains_ci(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    auto low = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    for (size_t i = 0u; haystack[i]; ++i) {
+        size_t j = 0u;
+        while (needle[j] && haystack[i + j] && low(haystack[i + j]) == low(needle[j])) ++j;
+        if (!needle[j]) return true;
+    }
+    return false;
+}
+
+inline uint8_t parse_engine_contact_kind(const char* name) {
+    if (!name || !name[0]) return DT_ENG_CONTACT_AUTO;
+    if (cstr_eq(name, "moto_tires")) return DT_ENG_CONTACT_MOTO_TIRES;
+    if (cstr_eq(name, "offroad_tires")) return DT_ENG_CONTACT_OFFROAD_TIRES;
+    if (cstr_eq(name, "heavy_tires")) return DT_ENG_CONTACT_HEAVY_TIRES;
+    if (cstr_eq(name, "rubber_tracks")) return DT_ENG_CONTACT_RUBBER_TRACKS;
+    if (cstr_eq(name, "steel_tracks")) return DT_ENG_CONTACT_STEEL_TRACKS;
+    if (cstr_eq(name, "none")) return DT_ENG_CONTACT_NONE;
+    return DT_ENG_CONTACT_AUTO;
+}
+
+/* Infer the live DtEngineContactKind for any framework vehicle from its active UndercarriageSpec
+ * (tracking live StockReuse <-> CustomMesh & Wheels <-> Tracks swaps automatically). */
+inline uint8_t infer_engine_contact_kind(const UndercarriageSpec& u, uint8_t explicit_default = DT_ENG_CONTACT_AUTO) {
+    if (u.locomotion_kind == DT_VF_LOCO_EXTERNAL) {
+        return DT_ENG_CONTACT_NONE;
+    }
+    if (u.locomotion_kind == DT_VF_LOCO_TRACKED) {
+        if (u.source == DT_VF_UNDER_STOCK_REUSE) {
+            if (cstr_eq(u.stock_donor_class, "bandvagn") || cstr_eq(u.stock_donor_class, "snowmobile")) {
+                return DT_ENG_CONTACT_RUBBER_TRACKS;
+            }
+            if (cstr_eq(u.stock_donor_class, "dozer") || cstr_eq(u.stock_donor_class, "excavator")) {
+                return DT_ENG_CONTACT_STEEL_TRACKS;
+            }
+        }
+        if (cstr_contains_ci(u.custom_mesh_tag, "rubber") || cstr_contains_ci(u.custom_mesh_tag, "belt")) {
+            return DT_ENG_CONTACT_RUBBER_TRACKS;
+        }
+        if (cstr_contains_ci(u.custom_mesh_tag, "steel") || cstr_contains_ci(u.custom_mesh_tag, "grouser")) {
+            return DT_ENG_CONTACT_STEEL_TRACKS;
+        }
+        if (explicit_default == DT_ENG_CONTACT_RUBBER_TRACKS || explicit_default == DT_ENG_CONTACT_STEEL_TRACKS) {
+            return explicit_default;
+        }
+        return (u.mass_kg < 5500.0f) ? DT_ENG_CONTACT_RUBBER_TRACKS : DT_ENG_CONTACT_STEEL_TRACKS;
+    }
+    // Wheeled or 4-wheel skidsteer
+    if (u.source == DT_VF_UNDER_STOCK_REUSE) {
+        if (cstr_eq(u.stock_donor_class, "hauler") || cstr_eq(u.stock_donor_class, "medium_loader")) {
+            return DT_ENG_CONTACT_HEAVY_TIRES;
+        }
+        if (cstr_eq(u.stock_donor_class, "truck")) {
+            return DT_ENG_CONTACT_OFFROAD_TIRES;
+        }
+    }
+    if (explicit_default == DT_ENG_CONTACT_MOTO_TIRES ||
+        explicit_default == DT_ENG_CONTACT_OFFROAD_TIRES ||
+        explicit_default == DT_ENG_CONTACT_HEAVY_TIRES) {
+        return explicit_default;
+    }
+    if (u.mass_kg < 350.0f && u.wheel_width_m > 0.01f && u.wheel_width_m < 0.18f) {
+        return DT_ENG_CONTACT_MOTO_TIRES;
+    }
+    if (u.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL || u.mass_kg >= 2500.0f || u.wheel_radius_m >= 0.55f) {
+        return DT_ENG_CONTACT_HEAVY_TIRES;
+    }
+    return DT_ENG_CONTACT_OFFROAD_TIRES;
+}
+
 struct LocomotionStepOut {
     float wheel_speed_l = 0.0f;
     float wheel_speed_r = 0.0f;
     float steer_rad = 0.0f;
     float effective_load = 0.0f;
     float gravel_scrub = 0.0f;
+    float lateral_skid = 0.0f;
 };
 
-/* Step wheeled, skid-steer, or dual-tracked vehicle dynamics cleanly on terrain. */
+/* Effective center of mass in vehicle space, incorporating any carried payload (e.g. dirt in bucket). */
+inline Vec3 compute_effective_com_local(
+    const UndercarriageSpec& spec,
+    float payload_mass_kg = 0.0f,
+    const Vec3& payload_pos_local = {}
+) {
+    Vec3 base_com = spec.com_local;
+    if (base_com.y <= 0.05f) base_com.y = 0.55f;
+    if (payload_mass_kg <= 1.0f) return base_com;
+    const float base_m = maxf(250.0f, spec.mass_kg);
+    const float tot_m = base_m + payload_mass_kg;
+    Vec3 eff = (base_com * base_m + payload_pos_local * payload_mass_kg) * (1.0f / tot_m);
+    // Keep effective CoG safely inside chassis stability envelope so full loads squat nose cleanly without flipping.
+    const float max_z = maxf(0.26f, spec.wheelbase_m * 0.36f);
+    eff.z = clampf(eff.z, -max_z, max_z);
+    eff.y = clampf(eff.y, 0.28f, 1.45f);
+    return eff;
+}
+
+/* Step wheeled, skid-steer, or dual-tracked vehicle dynamics cleanly on terrain with
+ * diagonal principal inertia tensor, power-limited torque curve, and weight transfer. */
 inline LocomotionStepOut step_ground_locomotion(
     const UndercarriageSpec& spec,
     const DriveControls& ctrl,
@@ -160,11 +261,13 @@ inline LocomotionStepOut step_ground_locomotion(
     Quat& io_rot,
     Vec3& io_vel,
     Vec3& io_ang_vel,
-    float tyre_spring_scale = 1.0f
+    float tyre_spring_scale = 1.0f,
+    float payload_mass_kg = 0.0f
 ) {
     LocomotionStepOut out{};
     dt = clampf(dt, 1.0f / 240.0f, 0.05f);
-    const float mass = maxf(250.0f, spec.mass_kg);
+    const float base_mass = maxf(250.0f, spec.mass_kg);
+    const float mass = base_mass + maxf(0.0f, payload_mass_kg);
     const float inv_mass = 1.0f / mass;
     // Lower tyre pressure (spring_scale < 1.0) enlarges contact patch: +traction, slight +rolling drag.
     const float p_scale = clampf(tyre_spring_scale, 0.35f, 1.75f);
@@ -187,35 +290,58 @@ inline LocomotionStepOut step_ground_locomotion(
     const float max_spd = ctrl.reverse_gear ? spec.max_reverse_mps : (ctrl.low_range ? spec.max_speed_mps * 0.55f : spec.max_speed_mps);
 
     Vec3 total_force = contact_force_w + chain_force_w;
-    total_force.y -= mass * 9.81f; // Gravity
+    total_force.y -= mass * 9.81f; // Gravity (base vehicle + carried payload)
     Vec3 total_torque = contact_torque_w + chain_torque_w;
 
+    // Principal body-space moments of inertia (I_x = pitch, I_y = yaw, I_z = roll)
+    const float rx = (spec.inertia_radius_m.x > 0.1f) ? spec.inertia_radius_m.x : 1.18f;
+    const float ry = (spec.inertia_radius_m.y > 0.1f) ? spec.inertia_radius_m.y : 1.18f;
+    const float rz = (spec.inertia_radius_m.z > 0.1f) ? spec.inertia_radius_m.z : 1.00f;
+    const float I_pitch = mass * rx * rx;
+    const float I_yaw   = mass * ry * ry;
+    const float I_roll  = mass * rz * rz;
+
+    float net_long_drive_n = 0.0f;
     if (grounded_probes > 0u) {
-        // Drive thrust tapers ONLY when already moving in the commanded direction (allows full reverse braking)
+        // Power-limited hydrostatic / drivetrain rimpull curve:
+        //   High low-speed pushing torque up to corner speed, smoothly tapered by P / v and top-speed governor.
         const float spd_in_dir = v_fwd * dir_sign;
         const float spd_ratio = (spd_in_dir > 0.0f)
-            ? clampf(spd_in_dir / maxf(max_spd, 1.0f), 0.0f, 1.2f)
+            ? clampf(spd_in_dir / maxf(max_spd, 0.8f), 0.0f, 1.25f)
             : 0.0f;
-        const float torque_avail = maxf(0.0f, 1.0f - 0.85f * spd_ratio * spd_ratio);
-        const float drive_n = dir_sign * thr * spec.drive_force_n * traction_mult * torque_avail * (1.0f - 0.55f * tool_dig_load);
+        const float gov_curve = maxf(0.0f, 1.0f - 0.90f * spd_ratio * spd_ratio);
+        float avail_force = spec.drive_force_n;
+        if (spec.power_kw > 1.0f) {
+            const float p_watts = spec.power_kw * 1000.0f;
+            const float eff_v = maxf(absf(v_fwd), 1.45f);
+            avail_force = minf(avail_force, p_watts / eff_v);
+        }
+        const float drive_n = dir_sign * thr * avail_force * traction_mult * gov_curve * (1.0f - 0.42f * tool_dig_load);
         total_force += fwd * drive_n;
+        net_long_drive_n += drive_n;
 
         // Braking, rolling resistance, and static slope-hold when stopped with brake/handbrake.
-        // Clamp longitudinal stop force to (|v_fwd| * mass / dt) so braking never overshoots through 0,
-        // and cancel ACTUAL net longitudinal force (dot(total_force, fwd)) so slopes never creep uphill.
+        // Clamp longitudinal stop force to (|v_fwd| * mass / dt) so braking never overshoots through 0.
         const float brake_n = (brk + hbrk) * spec.brake_force_n;
         const float eff_rolling = spec.rolling_drag * drag_mult;
-        if (absf(v_fwd) > 0.05f) {
+        if (absf(v_fwd) > 0.04f) {
             const float sign_v = (v_fwd > 0.0f) ? 1.0f : -1.0f;
-            const float raw_resist = brake_n + eff_rolling * mass * 0.6f + absf(v_fwd) * mass * 0.22f;
+            const float raw_resist = brake_n + eff_rolling * mass * 0.65f + absf(v_fwd) * mass * 0.24f;
             const float max_stop_force = (absf(v_fwd) * mass) / dt;
-            total_force -= fwd * (sign_v * minf(raw_resist, max_stop_force));
+            const float applied = minf(raw_resist, max_stop_force);
+            total_force -= fwd * (sign_v * applied);
+            net_long_drive_n -= sign_v * applied;
         } else if (thr < 0.05f) {
             io_vel -= fwd * (v_fwd * clampf(10.0f * dt, 0.0f, 1.0f));
             const float net_fwd = dot(total_force, fwd);
-            const float hold_cap = brake_n + eff_rolling * mass * 0.6f;
+            const float hold_cap = brake_n + eff_rolling * mass * 0.70f;
             total_force -= fwd * clampf(net_fwd, -hold_cap, hold_cap);
         }
+
+        // Subtle, bounded pitch weight-transfer (squat on accel, mild dip on brake — capped so it NEVER flips!)
+        const float pitch_transfer_arm = clampf((spec.com_local.y > 0.05f ? spec.com_local.y : 0.55f) * 0.16f, 0.06f, 0.12f);
+        const float pitch_transfer_nm = clampf(-net_long_drive_n * pitch_transfer_arm, -mass * 1.0f, mass * 1.0f);
+        total_torque += right * pitch_transfer_nm;
 
         // Lateral tyre/track grip prevents sliding sideways
         const float lat_damp = -v_lat * (spec.lateral_grip * traction_mult) * mass * (1.0f - 0.45f * hbrk);
@@ -224,10 +350,12 @@ inline LocomotionStepOut step_ground_locomotion(
         // Steering yaw dynamics using body-up angular velocity (remains sign-correct on steep slopes/rolls)
         const float body_yaw_rate = dot(io_ang_vel, up);
         if (spec.locomotion_kind == DT_VF_LOCO_TRACKED || spec.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL) {
-            const float target_yaw_rate = str * spec.pivot_turn_rate_rad * (0.45f + 0.55f * maxf(thr, absf(str)));
+            const float load_turn_damp = 1.0f - 0.35f * tool_dig_load;
+            const float target_yaw_rate = str * spec.pivot_turn_rate_rad * load_turn_damp
+                                        * (0.50f + 0.50f * maxf(thr, absf(str)));
             const float yaw_err = target_yaw_rate - body_yaw_rate;
-            total_torque += up * (yaw_err * mass * 3.8f);
-            const float half_track = maxf(0.5f, spec.track_width_m * 0.5f);
+            total_torque += up * (yaw_err * I_yaw * 4.2f);
+            const float half_track = maxf(0.45f, spec.track_width_m * 0.5f);
             // Canonical right-handed frame (+X left, +Y up, +Z forward):
             // Positive +Y yaw rate turns LEFT -> left (+X) side slows/reverses, right (-X) side speeds up.
             out.wheel_speed_l = v_fwd - target_yaw_rate * half_track;
@@ -240,33 +368,46 @@ inline LocomotionStepOut step_ground_locomotion(
                 ? ((v_fwd / wb) * sinf_fast(out.steer_rad) / maxf(0.35f, cosf_fast(out.steer_rad)))
                 : 0.0f;
             const float yaw_err = turn_rate - body_yaw_rate;
-            total_torque += up * (yaw_err * mass * 3.2f);
+            total_torque += up * (yaw_err * I_yaw * 3.8f);
             out.wheel_speed_l = v_fwd;
             out.wheel_speed_r = v_fwd;
         }
 
-        // Upright roll/pitch stabilization torque proportional to inertia
-        const Vec3 upright_axis = cross(up, {0.0f, 1.0f, 0.0f});
-        total_torque += upright_axis * (mass * 4.2f) - io_ang_vel * (mass * 2.4f);
+        // Heavy-vehicle pitch/roll damping + upright stabilization around principal axes
+        const Vec3 ang_local = basis.mul_transpose(io_ang_vel);
+        const Vec3 upright_axis_w = cross(up, {0.0f, 1.0f, 0.0f});
+        const Vec3 upright_local = basis.mul_transpose(upright_axis_w);
+        const Vec3 stab_local{
+            upright_local.x * (I_pitch * 5.4f) - ang_local.x * (I_pitch * 5.2f),
+            -ang_local.y * (I_yaw * 1.6f),
+            upright_local.z * (I_roll * 5.8f) - ang_local.z * (I_roll * 5.0f),
+        };
+        total_torque += basis.mul(stab_local);
     } else {
         // Airborne angular damping + preserve steering angle and unloaded wheel coast/throttle spin
-        total_torque -= io_ang_vel * (mass * 0.6f);
+        const Vec3 ang_local = basis.mul_transpose(io_ang_vel);
+        total_torque -= basis.mul({ang_local.x * I_pitch * 0.8f, ang_local.y * I_yaw * 0.6f, ang_local.z * I_roll * 0.8f});
         out.steer_rad = (spec.locomotion_kind == DT_VF_LOCO_WHEELED) ? (str * spec.max_steer_rad) : (str * 0.45f);
         const float free_spin = (thr > 0.05f) ? (dir_sign * thr * max_spd * 0.55f) : (v_fwd * 0.85f);
         out.wheel_speed_l = free_spin;
         out.wheel_speed_r = free_spin;
     }
 
-    // Integrate linear & angular velocities
+    // Integrate linear & body-principal-axis angular velocities
     io_vel += total_force * (inv_mass * dt);
-    const float inv_inertia = 1.0f / (mass * 1.4f);
-    io_ang_vel += total_torque * (inv_inertia * dt);
+    const Vec3 torque_local = basis.mul_transpose(total_torque);
+    const Vec3 alpha_local{
+        torque_local.x / maxf(I_pitch, 100.0f),
+        torque_local.y / maxf(I_yaw, 100.0f),
+        torque_local.z / maxf(I_roll, 100.0f),
+    };
+    io_ang_vel += basis.mul(alpha_local) * dt;
 
     // Clamp extreme velocities for numerical stability
     const float spd = length(io_vel);
     if (spd > 65.0f) io_vel = io_vel * (65.0f / spd);
     const float aspd = length(io_ang_vel);
-    if (aspd > 8.0f) io_ang_vel = io_ang_vel * (8.0f / aspd);
+    if (aspd > 6.5f) io_ang_vel = io_ang_vel * (6.5f / aspd);
 
     io_pos.x += io_vel.x * dt;
     io_pos.y += io_vel.y * dt;
@@ -283,9 +424,24 @@ inline LocomotionStepOut step_ground_locomotion(
     const float slope_load = clampf(maxf(0.0f, fwd.y * dir_sign) * 2.4f, 0.0f, 0.7f);
     const float pivot_load = (spec.locomotion_kind != DT_VF_LOCO_WHEELED) ? (absf(str) * 0.35f) : 0.0f;
     out.effective_load = clampf(slope_load + tool_dig_load * 0.85f + pivot_load, 0.0f, 1.0f);
-    out.gravel_scrub = (grounded_probes > 0u)
-        ? clampf((absf(v_fwd) + absf(v_lat) * 2.5f + absf(io_ang_vel.y) * 1.5f) / 14.0f, 0.0f, 1.0f)
-        : 0.0f;
+    if (grounded_probes > 0u) {
+        // Rolling/pivot ground-contact factor [0..1]; speed-dependent pitch & gain curve is handled per ContactKind in engine-sounds.
+        const float wheel_contact_spd = 0.5f * (absf(out.wheel_speed_l) + absf(out.wheel_speed_r));
+        const float contact_spd = maxf(absf(v_fwd) + absf(v_lat) * 1.6f, wheel_contact_spd);
+        const float ref_spd = clampf(spec.max_speed_mps * 0.25f, 0.6f, 3.0f);
+        out.gravel_scrub = clampf(contact_spd / ref_spd, 0.0f, 1.0f);
+
+        // True lateral slip / drift / hard-brake skid (distinct from straight-line rolling gravel!)
+        const float lat_slip = clampf((absf(v_lat) - 0.85f) / 4.2f, 0.0f, 1.0f);
+        const float steer_hard = clampf((absf(str) - 0.55f) / 0.45f, 0.0f, 1.0f);
+        const float drift_slip = clampf((absf(v_fwd) - 4.0f) / 12.0f, 0.0f, 1.0f) * maxf(hbrk * 0.95f, steer_hard * 0.65f);
+        const float brake_slip = clampf((absf(v_fwd) - 3.5f) / 10.0f, 0.0f, 1.0f)
+            * clampf((maxf(brk, hbrk) - 0.45f) / 0.55f, 0.0f, 1.0f) * 0.80f;
+        out.lateral_skid = clampf(maxf(lat_slip, maxf(drift_slip, brake_slip)), 0.0f, 1.0f);
+    } else {
+        out.gravel_scrub = 0.0f;
+        out.lateral_skid = 0.0f;
+    }
     return out;
 }
 

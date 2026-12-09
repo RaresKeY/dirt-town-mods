@@ -24,7 +24,7 @@ class TestVehicleAndAudioMods(unittest.TestCase):
         mod_dir = ROOT / "mods" / "engine-sounds"
         meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
         assets = meta["assets"]
-        self.assertEqual(len(assets), 170)
+        self.assertEqual(len(assets), 175)
         self.assertLess((mod_dir / "mod.json").stat().st_size, 16384)
         for rel in assets:
             wav_path = mod_dir / rel
@@ -187,7 +187,7 @@ class TestVehicleAndAudioMods(unittest.TestCase):
         self.assertIn("static_assert(sizeof(LightPS) == 256);", render_text)
         self.assertIn("apply_paint_to_light_ps", render_text)
         # Reconciled S70 Skidsteer & Class-1 Baja Buggy CAD/rig markers
-        self.assertIn("skid_hd_tires_12x16.5", bp_text)
+        self.assertIn("skid_hd_tires_10x16.5", bp_text)
         self.assertIn("bucket_mouth_floor", bp_text)
         self.assertIn("solve_skidsteer_hydraulics", bp_text)
         self.assertIn("baja_29in_beadlock_knobby", bp_text)
@@ -228,12 +228,12 @@ class TestVehicleAndAudioMods(unittest.TestCase):
 
         expected_packs = {
             "s70-skidsteer": {
-                "asset_count": 35,
+                "asset_count": 36,
                 "wav_count": 32,
                 "qh4m": ("skidsteer_compact.qh4m", (36, 43)),
             },
             "baja-buggy": {
-                "asset_count": 15,
+                "asset_count": 16,
                 "wav_count": 12,
                 "qh4m": ("buggy_1seater.qh4m", (43, 46)),
             },
@@ -243,12 +243,15 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
             assets = meta["assets"]
             self.assertEqual(len(assets), spec["asset_count"], f"{slug}: unexpected asset count")
+            self.assertIn("media/card.png", assets, f"{slug}: missing vanilla-style card thumbnail asset")
             wav_count = 0
             qh4m_checked = {}
             for rel in assets:
                 fpath = mod_dir / rel
                 self.assertTrue(fpath.is_file(), f"{slug}: missing declared asset {rel}")
-                if fpath.suffix.lower() == ".wav":
+                if fpath.suffix.lower() == ".png":
+                    self.assertEqual(fpath.read_bytes()[:8], b"\x89PNG\r\n\x1a\n", f"{slug}/{rel}: bad PNG magic")
+                elif fpath.suffix.lower() == ".wav":
                     wav_count += 1
                     with wave.open(str(fpath), "rb") as wf:
                         self.assertEqual(wf.getnchannels(), 1, f"{slug}/{rel}: must be mono")

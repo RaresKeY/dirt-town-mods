@@ -35,7 +35,7 @@ def build_host_dll(output_dll: Path) -> Path:
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3072",
-                "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(HOST_DIR / "host.cpp"), "-o", str(host_obj),
             ],

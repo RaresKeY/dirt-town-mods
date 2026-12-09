@@ -1,0 +1,35 @@
+# RIDGE 10 Hang Glider (`ridge10-glider`)
+
+Standalone player-deployed hang glider ability mod for **Dirt Town** (Steam App `5275590`, Builds `27184849` and `27140130`).
+
+## Features
+
+- **Not a vehicle**: No shop slot, no trailer dispatch, and no `F`-to-enter prompt — the glider is a lightweight personal flight ability that works anywhere on foot and coexists cleanly with `vehicle-framework`, `qh400-helicopter`, `dlss`, `fsr`, `materials`, and `heavy-shaders`.
+- **Works on every control scheme**: Reads Dirt Town's native resolved `player.jump`, `player.walk_fwd`, `player.walk_side`, and sprint actions directly, so Keyboard (`WASD` + `Space`), Gamepad (`Left Stick` + `A`), Dual-Stick, and custom key rebinds all work out of the box.
+- **RIDGE 10 10.1 m wing with PBR textures**: Full 64,262-triangle wing sail, curved rubber-grip control bar, satin aluminum A-frame and cables, and articulated swinging prone harness with embedded PBR color, normal, and ORM maps plus backlit sun translucency through the Dacron sail.
+- **Prone harness posing & hands-on-control-bar IK**: Positions the pilot prone inside the swinging harness with Dirt Town's native 2-bone arm IK, bar-wrist alignment, and cylindrical finger wrapping locked onto the control bar grips as the pilot shifts weight in turns and dives.
+- **Weight-shift hang glider aerodynamics**:
+  - Push forward (`W` / Stick Up) to pull the control bar in and accelerate into a fast glide/dive.
+  - Pull back (`S` / Stick Down) to push the control bar out, slow to minimum sink, or flare smoothly onto your feet near the ground.
+  - Steer (`A`/`D` / Stick Left/Right) to shift weight laterally and carve coordinated banked turns.
+  - Ride windward hillside **ridge lift**, **ground effect**, and **thermals** to soar across Dirt Town.
+- **Chase & 1st-Person views**: Press `C` (or Gamepad Right-Stick click) while gliding to switch between smooth Chase camera and 1st-Person prone pilot view looking over your hands on the control bar.
+- **Dynamic 48 kHz stereo wind & sail audio** plus **MOD SETTINGS → RIDGE 10 GLIDER** configuration (`settings.ridge10_glider.toml`).
+
+## Controls
+
+| Action | Input (any control scheme) |
+| --- | --- |
+| Deploy Glider | Press **Jump** (`Space` / Pad `A` / custom Jump) while airborne on foot |
+| Stow Glider | Press **Jump** again mid-flight, or land smoothly on ground/water |
+| Weight-Shift Pitch (Dive / Flare) | Move Forward / Back (`W`/`S` or Left Stick Y) |
+| Weight-Shift Bank & Turn | Move Left / Right (`A`/`D` or Left Stick X) |
+| Speed Trim (VG Tuck) | Hold **Sprint** (`Shift`) |
+| Toggle Chase / 1st-Person Cam | `C` or Gamepad Right-Stick click |
+| Free-Look / Zoom | Mouse / Right Stick & Scroll Wheel |
+
+## Building
+
+```bash
+python3 mods/ridge10-glider/build.py --dxc /path/to/dxc --out mods/ridge10-glider/ridge10_glider.dll
+```

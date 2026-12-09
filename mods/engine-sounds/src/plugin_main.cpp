@@ -476,8 +476,50 @@ bool quick_check_bank_dir_main(const char* dir_path) {
     return true;
 }
 
+bool g_worker_undercarriage_attempted = false;
+
+void load_undercarriage_library_worker() {
+    if (g_worker_undercarriage_attempted || !g_api || !g_api->mod_dir) return;
+    g_worker_undercarriage_attempted = true;
+    struct UnderSpec {
+        const char* rel;
+        dt_eng::ContactKind kind;
+    };
+    const UnderSpec specs[5] = {
+        {"\\assets\\audio\\undercarriage\\moto_tires.wav", dt_eng::ContactKind::MotoTires},
+        {"\\assets\\audio\\undercarriage\\offroad_tires.wav", dt_eng::ContactKind::OffroadTires},
+        {"\\assets\\audio\\undercarriage\\heavy_tires.wav", dt_eng::ContactKind::HeavyTires},
+        {"\\assets\\audio\\undercarriage\\rubber_tracks.wav", dt_eng::ContactKind::RubberTracks},
+        {"\\assets\\audio\\undercarriage\\steel_tracks.wav", dt_eng::ContactKind::SteelTracks},
+    };
+    dt_audio::WavClip staged[dt_audio::EngineAudioMixer::kUndercarriageSlots]{};
+    uint32_t loaded_u = 0u;
+    for (int i = 0; i < 5; ++i) {
+        if (g_pool.is_loader_shutting_down()) return;
+        g_worker_path[0] = '\0';
+        cstr_append(g_worker_path, sizeof(g_worker_path), g_api->mod_dir);
+        cstr_append(g_worker_path, sizeof(g_worker_path), specs[i].rel);
+        dt_audio::WavClip clip{};
+        if (load_wav_file_worker(g_worker_path, clip)) {
+            staged[static_cast<uint32_t>(specs[i].kind)] = clip;
+            ++loaded_u;
+        }
+    }
+    if (loaded_u > 0u) {
+        g_pool.publish_undercarriage_clips_worker(staged);
+    }
+    if (g_api && g_api->log) {
+        g_worker_log[0] = '\0';
+        cstr_append(g_worker_log, sizeof(g_worker_log), "Loaded shared undercarriage clips on demand: ");
+        append_u32(g_worker_log, sizeof(g_worker_log), loaded_u);
+        cstr_append(g_worker_log, sizeof(g_worker_log), "/5");
+        g_api->log(DT_LOG_INFO, kLogTag, g_worker_log);
+    }
+}
+
 void process_single_bank_request(uint32_t owner_idx) {
     if (owner_idx >= dt_eng_mod::kMaxEngineProfiles) return;
+    load_undercarriage_library_worker();
     auto& p = g_pool.profiles[owner_idx];
     if (!p.valid) {
         g_pool.publish_bank_load_result(owner_idx, false);
@@ -646,6 +688,9 @@ void load_config_once() {
         } else if (parse_key_u32("gravel_pct", val)) {
             if (val > 200u) val = 200u;
             g_pool.settings.layer_mix.gravel_gain = static_cast<float>(val) * 0.01f;
+        } else if (parse_key_u32("track_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.track_gain = static_cast<float>(val) * 0.01f;
         } else if (parse_key_u32("shots_pct", val)) {
             if (val > 200u) val = 200u;
             g_pool.settings.layer_mix.shots_gain = static_cast<float>(val) * 0.01f;
@@ -690,6 +735,8 @@ void save_config() {
     append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.cvt_gain, 2.0f));
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ngravel_pct = ");
     append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.gravel_gain, 2.0f));
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ntrack_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.track_gain, 2.0f));
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nshots_pct = ");
     append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.shots_gain, 2.0f));
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\n");
@@ -735,10 +782,27 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
 void clear_audio_stream_buffer() {
     g_pool.smoothed_master_gain = 0.0f;
     if (g_audio_stream && g_sdl_clear_audio) {
-        if (!g_sdl_get_queued || g_sdl_get_queued(g_audio_stream) > 0) {
+        const bool had_queued = (!g_sdl_get_queued || g_sdl_get_queued(g_audio_stream) > 0);
+        if (had_queued) {
             g_sdl_clear_audio(g_audio_stream);
+            // Push a 128-frame (2.7 ms) cosine ramp from the last output sample to zero so
+            // pause/minimize/mute transitions never cause an abrupt speaker pop.
+            if (g_sdl_put_audio && (g_pool.last_out_l != 0 || g_pool.last_out_r != 0)) {
+                const float sl = static_cast<float>(g_pool.last_out_l);
+                const float sr = static_cast<float>(g_pool.last_out_r);
+                constexpr uint32_t kFadeFrames = 128u;
+                for (uint32_t f = 0; f < kFadeFrames; ++f) {
+                    const float t = static_cast<float>(f + 1u) * (1.0f / static_cast<float>(kFadeFrames));
+                    const float w = 0.5f * (1.0f + dt_eng::cosf_fast(t * dt_eng::kPi));
+                    g_pump_pcm[f * 2u] = static_cast<int16_t>(sl * w);
+                    g_pump_pcm[f * 2u + 1u] = static_cast<int16_t>(sr * w);
+                }
+                g_sdl_put_audio(g_audio_stream, g_pump_pcm, static_cast<int>(kFadeFrames * 4u));
+            }
         }
     }
+    g_pool.last_out_l = 0;
+    g_pool.last_out_r = 0;
 }
 
 void ensure_audio_stream() {
@@ -767,8 +831,8 @@ void pump_audio_stream() {
     if (!g_audio_stream || !g_sdl_get_queued || !g_sdl_put_audio) return;
     int queued = g_sdl_get_queued(g_audio_stream);
     int chunks = 0;
-    // 1024 stereo frames = 4096 bytes (~21.3 ms); target < 16384 bytes (~85 ms stereo headroom).
-    while (queued >= 0 && queued < 16384 && chunks < 3) {
+    // 1024 stereo frames = 4096 bytes (~21.3 ms); target < 24576 bytes (~128 ms cushion survives frame hitches).
+    while (queued >= 0 && queued < 24576 && chunks < 5) {
         g_pool.mix_pcm16_stereo(g_pump_pcm, 1024u);
         g_sdl_put_audio(g_audio_stream, g_pump_pcm, static_cast<int>(sizeof(g_pump_pcm)));
         queued += static_cast<int>(sizeof(g_pump_pcm));
@@ -1178,7 +1242,9 @@ void on_mod_settings_ui(float row_height, void*) {
     };
 
     DtEngineLayerMix lm = g_pool.get_layer_mix();
+    float trk_g = g_pool.get_track_gain();
     bool lm_changed = false;
+    bool trk_changed = false;
     if (make_trim_btn("Eng ", lm.combustion_gain, "eng_lm_comb")) {
         lm.combustion_gain = cycle_trim(lm.combustion_gain);
         lm_changed = true;
@@ -1194,6 +1260,16 @@ void on_mod_settings_ui(float row_height, void*) {
         lm_changed = true;
     }
     g_ui_same_line(0.0f, unit * 0.35f);
+    if (make_trim_btn("Whl ", lm.gravel_gain, "eng_lm_whl")) {
+        lm.gravel_gain = cycle_trim(lm.gravel_gain);
+        lm_changed = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (make_trim_btn("Trk ", trk_g, "eng_lm_trk")) {
+        trk_g = cycle_trim(trk_g);
+        trk_changed = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
     if (make_trim_btn("Sht ", lm.shots_gain, "eng_lm_sht")) {
         lm.shots_gain = cycle_trim(lm.shots_gain);
         lm_changed = true;
@@ -1201,10 +1277,16 @@ void on_mod_settings_ui(float row_height, void*) {
     g_ui_same_line(0.0f, unit * 0.35f);
     if (g_ui_paper_button("Reset Mix###eng_lm_rst", 0u, 0u, 0.85f, nullptr)) {
         lm = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        trk_g = 1.0f;
         lm_changed = true;
+        trk_changed = true;
     }
     if (lm_changed) {
         g_pool.set_layer_mix(lm);
+        dirty = true;
+    }
+    if (trk_changed) {
+        g_pool.set_track_gain(trk_g);
         dirty = true;
     }
 
@@ -1295,6 +1377,13 @@ void svc_get_layer_mix(DtEngineLayerMix* out_mix) {
     if (!out_mix) return;
     *out_mix = g_pool.get_layer_mix();
 }
+void svc_set_track_gain(float gain) {
+    g_pool.set_track_gain(gain);
+    save_config();
+}
+float svc_get_track_gain() {
+    return g_pool.get_track_gain();
+}
 
 const DtEngineSoundsApi g_service_vtable = {
     DT_ENGINE_SOUNDS_API_VERSION,
@@ -1315,6 +1404,8 @@ const DtEngineSoundsApi g_service_vtable = {
     svc_get_active_voice_count,
     svc_set_layer_mix,
     svc_get_layer_mix,
+    svc_set_track_gain,
+    svc_get_track_gain,
 };
 
 } // namespace

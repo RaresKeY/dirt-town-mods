@@ -32,7 +32,8 @@
     "assets/audio/turbine_cab.wav",
     "assets/audio/turbine_ext.wav",
     "assets/audio/turbine_start.wav",
-    "assets/audio/turbine_stop.wav"
+    "assets/audio/turbine_stop.wav",
+    "media/card.png"
   ],
   "conflicts": [],
   "providers": [],

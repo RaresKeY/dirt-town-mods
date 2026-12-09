@@ -42,6 +42,16 @@ enum DtEngineDrivetrainKind DT_ENG_ENUM_U32 {
     DT_ENG_DT_HYDROSTATIC = 2u,
 };
 
+enum DtEngineContactKind DT_ENG_ENUM_U32 {
+    DT_ENG_CONTACT_AUTO = 0u,          /* Resolve from profile default */
+    DT_ENG_CONTACT_MOTO_TIRES = 1u,    /* Narrow lightweight 2-wheel knobby dirt/gravel tires */
+    DT_ENG_CONTACT_OFFROAD_TIRES = 2u, /* 4-wheel knobby UTV / Baja Buggy / 4x4 pickup tires */
+    DT_ENG_CONTACT_HEAVY_TIRES = 3u,   /* Heavy pneumatic skidsteer / loader / hauler / tractor tires */
+    DT_ENG_CONTACT_RUBBER_TRACKS = 4u, /* Articulated rubber belt tracks (Bandvagn, Snowmobile, rubber CTL) */
+    DT_ENG_CONTACT_STEEL_TRACKS = 5u,  /* Heavy steel grouser crawler tracks (Dozer, Excavator, steel CTL) */
+    DT_ENG_CONTACT_NONE = 6u,          /* No rolling ground contact (paved, airborne, rotorcraft) */
+};
+
 typedef struct DtEngineVoiceConfig {
     float idle_rpm;
     float mid_anchor_rpm;
@@ -63,7 +73,8 @@ typedef struct DtEngineVoiceConfig {
     float load_rpm_surge;
     uint8_t has_cvt;
     uint8_t has_turbo;
-    uint8_t pad[2];
+    uint8_t contact_kind;     /* DtEngineContactKind (0 = auto) */
+    uint8_t pad0;
 } DtEngineVoiceConfig;
 
 typedef struct DtEngineVoiceInput {
@@ -82,7 +93,8 @@ typedef struct DtEngineVoiceInput {
     uint8_t trig_bov;
     uint8_t auto_start_on_throttle;
     uint8_t active;         /* 0=pause voice contribution without releasing handle */
-    uint8_t pad[2];
+    uint8_t contact_kind;   /* DtEngineContactKind live override (0 = profile default) */
+    uint8_t pad0;
 } DtEngineVoiceInput;
 
 typedef struct DtEngineVoiceTelemetry {
@@ -150,6 +162,9 @@ typedef struct DtEngineSoundsApi {
     /* Additive v1 tail: global per-layer mix trims (check DT_ENG_API_HAS_FIELD before calling). */
     void (*set_layer_mix)(const DtEngineLayerMix* mix) DT_ENG_NULL_DEFAULT;
     void (*get_layer_mix)(DtEngineLayerMix* out_mix) DT_ENG_NULL_DEFAULT;
+    /* Additive v1 tail: independent tracked-undercarriage gain trim [0..2.0] (default 1.0). */
+    void (*set_track_gain)(float gain) DT_ENG_NULL_DEFAULT;
+    float (*get_track_gain)(void) DT_ENG_NULL_DEFAULT;
 } DtEngineSoundsApi;
 
 #undef DT_ENG_NULL_DEFAULT

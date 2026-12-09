@@ -3,11 +3,14 @@
 // Renders custom QH4M v2 framework vehicles (S70 Compact Skid-Steer, Class-1 Baja
 // 1-Seater Buggy, and future mod vehicles) directly into Dirt Town's HDR scene
 // (R16G16B16A16_FLOAT) + SV_Target1 normal_depth MRT + reversed-Z D32_FLOAT depth:
-//   - Exact Dirt Town 3-band stylized vehicle lighting (View::band_0, warm_0, mach_0,
-//     ambSky_0, ambGround_0, sky-bounce specular, atmospheric sky-fog, Sobel outline scale)
+//   - Works out-of-the-box in vanilla Dirt Town (3-band stylized vehicle ramp +
+//     seamless object-local procedural surface micro-texturing + crisp ink outlines)
+//   - Automatically adapts when materials / heavy-shaders visual mods are active
+//     (skyZenith.w = modBoost in [0..1] blends smoothly into Cook-Torrance GGX PBR,
+//     satin clearcoat, multi-bounce AO, sky-horizon IBL & stronger tactile relief)
 //   - Exact Dirt Town mesh_vs / TyreU_0 pneumatic tyre contact-patch flattening & lateral
 //     sidewall bulge with strict rigid-rim lock (0.000 mm displacement for r <= rim_radius_m)
-//   - Live Vehicle Framework 8-zone PaintState remapping (preserving unpainted rubber & interior)
+//   - Live Vehicle Framework 8-zone PaintState remapping (preserving unpainted rubber & chrome)
 
 cbuffer PartVS : register(b0, space1)
 {
@@ -36,7 +39,7 @@ cbuffer LightPS : register(b0, space3)
     float4 ambSky;       // View::ambSky_0    (rgb = sky ambient, w = ambient strength)
     float4 ambGround;    // View::ambGround_0 (rgb = ground ambient, w = ground_0.x fog density)
     float4 skyHorizon;   // View::skyLow_0    (rgb = sky horizon, w = fxMode: 0=glass, 3=shadow)
-    float4 skyZenith;    // View::skyHigh_0   (rgb = sky zenith, w = unused)
+    float4 skyZenith;    // View::skyHigh_0   (rgb = sky zenith, w = modVisualBoost [0=vanilla, 0.75=materials, 1.0=heavy-shaders])
     float4 machParam;    // View::mach_0      (x = specStrength, y = specPow, z = emissiveScale, w = alphaScale)
     float4 warmTint;     // View::warm_0      (rgb = warm sun-side tint, w = outlineNormalScale)
     float4 airTint;      // View::air_0       (rgb = atmosphere tint, w = cabFillBoost)
@@ -63,11 +66,103 @@ struct VSOutput
     float4 rgba      : TEXCOORD4;
     float4 pbr       : TEXCOORD5;
     float3 localPos  : TEXCOORD6;
+    float3 localNrm  : TEXCOORD7;
 };
+
+static const float kPi = 3.14159265;
 
 float3 srgbToLinear(float3 c)
 {
     return pow(max(c, 0.0), 2.2);
+}
+
+// Fast smooth 2D hash & value noise (pure ALU, zero texture slots, zero seams)
+float vfHash2(float2 p)
+{
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float vfNoise2(float2 p)
+{
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = vfHash2(i + float2(0.0, 0.0));
+    float b = vfHash2(i + float2(1.0, 0.0));
+    float c = vfHash2(i + float2(0.0, 1.0));
+    float d = vfHash2(i + float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float vfFbm2(float2 p)
+{
+    float v = vfNoise2(p) * 0.62;
+    v += vfNoise2(p * 2.13 + float2(17.3, 9.1)) * 0.26;
+    v += vfNoise2(p * 4.41 + float2(5.7, 23.4)) * 0.12;
+    return v;
+}
+
+// Seamless 3-axis local-normal triplanar procedural scalar field (locks to part local coords, zero swim!)
+float vfTriplanarField(float3 lp, float3 triW, float2 scale, float2 aniso)
+{
+    float nx = vfFbm2(float2(lp.z * aniso.x, lp.y * aniso.y) * scale + float2(0.43, 0.19));
+    float ny = vfFbm2(float2(lp.x * aniso.x, lp.z * aniso.y) * scale + float2(1.13, 0.67));
+    float nz = vfFbm2(float2(lp.x * aniso.x, lp.y * aniso.y) * scale + float2(0.17, 0.31));
+    return nx * triW.x + ny * triW.y + nz * triW.z;
+}
+
+float vfD_GGX(float NoH, float rough)
+{
+    float a  = max(rough * rough, 0.008);
+    float a2 = a * a;
+    float d  = (NoH * a2 - NoH) * NoH + 1.0;
+    return a2 / (kPi * d * d + 1e-6);
+}
+
+float vfV_SmithGGX(float NoV, float NoL, float rough)
+{
+    float a  = max(rough * rough, 0.008);
+    float a2 = a * a;
+    float gv = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
+    float gl = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
+    return 0.5 / max(gv + gl, 1e-5);
+}
+
+float3 vfF_Schlick(float VoH, float3 F0)
+{
+    float f = pow(saturate(1.0 - VoH), 5.0);
+    return F0 + (1.0 - F0) * f;
+}
+
+float3 vfF_SchlickRough(float NoV, float3 F0, float rough)
+{
+    float f = pow(saturate(1.0 - NoV), 5.0);
+    float3 maxF = max(float3(1.0 - rough, 1.0 - rough, 1.0 - rough), F0);
+    return F0 + (maxF - F0) * f;
+}
+
+float3 vfAOMultiBounce(float ao, float3 albedo)
+{
+    float3 a =  2.0404 * albedo - 0.3324;
+    float3 b = -4.7951 * albedo + 0.6417;
+    float3 c =  2.7552 * albedo + 0.6903;
+    return max(float3(ao, ao, ao), ((ao * a + b) * ao + c) * ao);
+}
+
+float3 vfEvalSkyEnv(float3 R, float rough, float3 sHigh, float3 sLow, float3 ambGnd, float3 L, float3 sunCol)
+{
+    float upT   = saturate(R.y * 0.5 + 0.5);
+    float blur  = saturate(rough * 1.15);
+    float3 sky  = lerp(sLow, sHigh, pow(saturate(R.y), lerp(0.55, 1.10, blur)));
+    float3 gnd  = lerp(ambGnd * 0.72, sLow * 0.55, 0.32);
+    float  horz = exp(-abs(R.y) * lerp(9.0, 2.5, blur));
+    float3 env  = lerp(gnd, sky, smoothstep(-0.18 - blur * 0.25, 0.20 + blur * 0.30, R.y));
+    env += sLow * (horz * 0.22 * (1.0 - blur * 0.55));
+    float sunSpot = pow(saturate(dot(R, L)), lerp(64.0, 6.0, blur)) * lerp(0.55, 0.08, blur);
+    env += sunCol * sunSpot;
+    return max(env, 0.0);
 }
 
 // Exact Dirt Town mesh_vs / skidsteer_tyre_deflation.hlsl contact-patch flattening + sidewall bulge.
@@ -198,6 +293,7 @@ VSOutput vs_main(VSInput inp)
     o.rgba = inp.rgba;
     o.pbr = inp.pbr;
     o.localPos = p_def;
+    o.localNrm = n_def;
     return o;
 }
 
@@ -211,88 +307,229 @@ OpaqueOut ps_opaque(VSOutput inp)
 {
     OpaqueOut o;
 
-    float3 N = normalize(inp.worldNrm);
+    float3 N_geo = normalize(inp.worldNrm);
     float3 V = normalize(-inp.relPos);
     float3 L = normalize(sunDirInt.xyz);
-    float3 H = normalize(L + V);
+    float  modBoost = saturate(skyZenith.w); // 0 = vanilla Dirt Town, 0.75 = materials, 1.0 = heavy-shaders
 
     uint packedW = (uint)round(saturate(inp.pbr.w) * 255.0);
     float isCab = ((packedW & 1u) != 0u) ? 1.0 : 0.0;
     float emissiveRaw = float(packedW >> 1u) / 16.0;
 
-    float ao = lerp(0.66, 1.0, saturate(inp.pbr.x));
+    float rawAo = saturate(inp.pbr.x);
+    float ao = lerp(0.64, 1.0, rawAo);
     float rough = clamp(inp.pbr.y, 0.08, 0.95);
     float metal = saturate(inp.pbr.z);
 
     float3 paintedSrgb = applyVehiclePaint(inp.rgba.rgb, rough, metal, isCab, emissiveRaw);
-    float3 rawLin = srgbToLinear(paintedSrgb);
-    float darkFloor = (isCab > 0.5) ? 0.014 : lerp(0.020, 0.036, metal);
-    float3 base = max(rawLin, float3(darkFloor, darkFloor * 1.04, darkFloor * 1.12));
+    float lumaS = dot(paintedSrgb, float3(0.299, 0.587, 0.114));
+    float maxC  = max(paintedSrgb.r, max(paintedSrgb.g, paintedSrgb.b));
+    float minC  = min(paintedSrgb.r, min(paintedSrgb.g, paintedSrgb.b));
+    float satS  = (maxC > 1e-4) ? ((maxC - minC) / maxC) : 0.0;
 
-    // 1) Dirt Town 3-band stylized vehicle ramp
-    float3 cShade = base * lerp(float3(0.52, 0.56, 0.65), float3(0.76, 0.78, 0.84), metal * 0.45);
-    float3 cMid   = base * float3(0.94, 0.94, 0.92);
+    // -------------------------------------------------------------------------
+    // 1) Material Role Classification + Seamless Object-Local Procedural Texturing
+    // -------------------------------------------------------------------------
+    float isRubber = smoothstep(0.66, 0.80, rough) * (1.0 - smoothstep(0.15, 0.28, lumaS))
+                   * (1.0 - smoothstep(0.12, 0.25, metal)) * (1.0 - isCab);
+    float isChrome = smoothstep(0.76, 0.90, metal) * (1.0 - smoothstep(0.08, 0.18, satS))
+                   * smoothstep(0.48, 0.68, lumaS) * (1.0 - isRubber);
+    float isSteel  = smoothstep(0.36, 0.62, metal) * (1.0 - smoothstep(0.12, 0.22, satS))
+                   * (1.0 - isChrome) * (1.0 - isRubber);
+    float isPowder = (1.0 - smoothstep(0.12, 0.24, satS)) * (1.0 - smoothstep(0.26, 0.38, lumaS))
+                   * (1.0 - isRubber) * (1.0 - isChrome) * (1.0 - isSteel);
+    float isEnamel = saturate(1.0 - isRubber - isChrome - isSteel - isPowder);
+
+    float3 lp = inp.localPos;
+    float3 ln = normalize(inp.localNrm);
+    float3 triW = pow(abs(ln), 4.0);
+    triW /= max(triW.x + triW.y + triW.z, 1e-4);
+
+    float detailFade = 1.0 - smoothstep(12.0, 42.0, inp.linDepth);
+
+    // Dual-scale seamless procedural micro-fields:
+    //   - fineGrain: industrial paint orange-peel, iron powder-coat stipple, vulcanized rubber texture
+    //   - brushed:   anisotropic directional brushed grain for steel cutting edges/linkages/pins
+    //   - macroVar:  subtle factory panel variation & realistic lower-body work dust
+    float  grainFreq  = lerp(lerp(18.0, 26.0, isPowder), 30.0, isRubber);
+    float2 anisoScale = lerp(float2(1.0, 1.0), float2(0.35, 3.60), isSteel + isChrome * 0.45);
+    float  fineGrain  = vfTriplanarField(lp, triW, float2(grainFreq, grainFreq), anisoScale);
+    float  macroVar   = vfTriplanarField(lp, triW, float2(2.4, 2.4), float2(1.0, 1.0));
+
+    // Screen-space micro-normal bump from procedural height field (zero UV seams, zero articulation swim!)
+    float3 w_dpx = ddx_fine(inp.relPos);
+    float3 w_dpy = ddy_fine(inp.relPos);
+    float  h_dx  = ddx_fine(fineGrain);
+    float  h_dy  = ddy_fine(fineGrain);
+    float3 dp2p  = cross(w_dpy, N_geo);
+    float3 dp1p  = cross(N_geo, w_dpx);
+    float3 surfG = dp2p * h_dx + dp1p * h_dy;
+    float  invMax = rsqrt(max(dot(surfG, surfG), 1e-6));
+    float  gradMag = clamp(sqrt(h_dx * h_dx + h_dy * h_dy) * 14.0, 0.0, 1.0);
+    float  bumpGain = (0.045 * isEnamel + 0.105 * isPowder + 0.145 * isRubber + 0.140 * isSteel + 0.030 * isChrome)
+                    * lerp(0.75, 1.25, modBoost) * detailFade * lerp(1.0, 0.72, isCab);
+    float3 N = normalize(N_geo - surfG * (invMax * gradMag * bumpGain));
+
+    // Surface albedo enrichment (crisp tactile character in vanilla AND full PBR range under visual mods!)
+    float3 rawLin = srgbToLinear(paintedSrgb);
+    float  grainCentered = (fineGrain - 0.5) * 2.0; // [-1..+1]
+    float  macroCentered = (macroVar  - 0.5) * 2.0;
+    float  albedoAmp = (0.055 * isEnamel + 0.105 * isPowder + 0.115 * isRubber + 0.125 * isSteel + 0.040 * isChrome)
+                     * lerp(0.85, 1.20, modBoost) * detailFade;
+    float  albedoMod = 1.0 + grainCentered * albedoAmp + macroCentered * (0.045 * detailFade);
+
+    // Tasteful light work-site dust along very bottom chassis/tyre edges (keeps upper bodywork crisp factory paint)
+    float lowerBand = (1.0 - smoothstep(0.05, 0.44, lp.y)) * smoothstep(-0.35, 0.75, N.y) * (1.0 - isCab) * (1.0 - isChrome);
+    float dustMask  = lowerBand * smoothstep(0.36, 0.74, macroVar) * (0.10 * isEnamel + 0.14 * isPowder + 0.18 * isRubber + 0.08 * isSteel);
+
+    // Rich calibrated shadow floors (prevents ROPS cab roofs, buckets, booms & tyres from crushing to flat black!)
+    float3 base = rawLin * albedoMod;
+    base = lerp(base, max(base, float3(0.056, 0.060, 0.066) * albedoMod), isPowder * 0.86);
+    base = lerp(base, max(base, float3(0.030, 0.028, 0.025) * albedoMod), isRubber * 0.88);
+    float darkFloor = lerp(0.032, 0.046, metal);
+    base = max(base, float3(darkFloor, darkFloor * 1.04, darkFloor * 1.10));
+    base = lerp(base, float3(0.24, 0.20, 0.14) * (0.85 + 0.30 * fineGrain), dustMask);
+
+    // Screen-space subtle convex edge sheen (catches crisp highlights on ROPS roof ribs, bucket lips & bevels)
+    float3 dN_x = ddx_fine(N_geo);
+    float3 dN_y = ddy_fine(N_geo);
+    float  dP_l = sqrt(max(dot(w_dpx, w_dpx) + dot(w_dpy, w_dpy), 1e-8));
+    float  curv = (dot(dN_x, w_dpx) + dot(dN_y, w_dpy)) / max(dP_l, 1e-4);
+    float  convexEdge = smoothstep(0.05, 0.28, curv) * (1.0 - isRubber) * detailFade;
+    float  edgeBurnish = convexEdge * (0.16 * isPowder + 0.20 * isSteel + 0.06 * isEnamel) * smoothstep(0.25, 0.72, fineGrain);
+    base = lerp(base, lerp(float3(0.28, 0.30, 0.33), float3(0.48, 0.50, 0.52), isSteel), edgeBurnish * lerp(0.65, 1.0, modBoost));
+
+    // Per-role calibrated effective roughness & metalness
+    float surfRough = clamp(
+        rough + grainCentered * (0.04 * isEnamel + 0.08 * isPowder + 0.07 * isRubber + 0.09 * isSteel) * detailFade
+        + dustMask * 0.25 - edgeBurnish * 0.18,
+        0.09, 0.94);
+    float surfMetal = clamp(
+        metal + edgeBurnish * 0.35 - dustMask * 0.35,
+        0.0, 0.96);
+
+    float3 H = normalize(L + V);
+    float3 R = reflect(-V, N);
+    float  ndotl = dot(N, L);
+    float  NoL   = saturate(ndotl);
+    float  NoV   = max(dot(N, V), 0.05); // Firefly clamp at grazing edges
+    float  NoH   = saturate(dot(N, H));
+    float  VoH   = saturate(dot(V, H));
+    float  hemi  = saturate(N.y * 0.5 + 0.5);
+
+    float3 ambSkyCol = max(ambSky.rgb, float3(0.55, 0.64, 0.78));
+    float3 ambGndCol = max(ambGround.rgb, float3(0.42, 0.40, 0.36));
+    float  ambStr    = (ambSky.w > 0.01) ? saturate(ambSky.w) : 0.65;
+    float3 amb       = lerp(float3(1.0, 1.0, 1.0), lerp(ambGndCol, ambSkyCol, hemi), ambStr);
+    float3 warm      = (warmTint.r + warmTint.g + warmTint.b > 0.2) ? warmTint.rgb : float3(1.02, 0.99, 0.94);
+    float3 sLow      = max(skyHorizon.rgb, float3(0.45, 0.56, 0.68));
+    float3 sHigh     = max(skyZenith.rgb, float3(0.24, 0.44, 0.72));
+    float3 sunHdr    = max(sunColor.rgb, float3(0.92, 0.88, 0.80));
+
+    // -------------------------------------------------------------------------
+    // 2) Path A — Vanilla Dirt Town 3-Band Stylized Vehicle Lighting
+    // -------------------------------------------------------------------------
+    float3 cShade = base * lerp(float3(0.54, 0.58, 0.66), float3(0.76, 0.78, 0.84), surfMetal * 0.45);
+    float3 cMid   = base * float3(0.95, 0.95, 0.93);
     float3 cLit   = base * float3(1.15, 1.12, 1.06);
 
     cShade = lerp(cShade, base * float3(0.76, 0.78, 0.82), 0.78 * isCab);
     cMid   = lerp(cMid,   base * float3(0.92, 0.92, 0.90), 0.72 * isCab);
     cLit   = lerp(cLit,   base * float3(1.00, 0.99, 0.96), 0.65 * isCab);
 
-    float ndotl = dot(N, L);
     float halfL = 0.5 * ndotl + 0.5;
-    float lit = halfL * ao;
+    float lit   = halfL * ao;
 
     float cut0 = (bandParam.x > 0.02 && bandParam.x < 0.85) ? bandParam.x : 0.36;
     float cut1 = (bandParam.y > cut0 + 0.02 && bandParam.y < 0.98) ? bandParam.y : 0.70;
     float rimAmt = (bandParam.z > 0.001) ? bandParam.z : 0.18;
     float rimWidth = (bandParam.w > 0.05) ? bandParam.w : 0.45;
 
-    float hemi = saturate(N.y * 0.5 + 0.5);
-    float3 ambSkyCol = max(ambSky.rgb, float3(0.55, 0.64, 0.78));
-    float3 ambGndCol = max(ambGround.rgb, float3(0.42, 0.40, 0.36));
-    float ambStr = (ambSky.w > 0.01) ? saturate(ambSky.w) : 0.65;
-    float3 amb = lerp(float3(1.0, 1.0, 1.0), lerp(ambGndCol, ambSkyCol, hemi), ambStr);
-    float3 warm = (warmTint.r + warmTint.g + warmTint.b > 0.2) ? warmTint.rgb : float3(1.02, 0.99, 0.94);
-
     float3 colShade = cShade * amb;
     float3 colMid   = cMid * warm;
     float3 colLit   = cLit * warm;
 
-    float tMid = smoothstep(cut0 - 0.030, cut0 + 0.030, lit);
-    float tLit = smoothstep(cut1 - 0.030, cut1 + 0.030, lit);
-    float3 col = lerp(colShade, lerp(colMid, colLit, tLit), tMid);
+    float tMid = smoothstep(cut0 - 0.032, cut0 + 0.032, lit);
+    float tLit = smoothstep(cut1 - 0.032, cut1 + 0.032, lit);
+    float3 colVanilla = lerp(colShade, lerp(colMid, colLit, tLit), tMid);
 
-    // 2) Dirt Town sun-side rim + stepped Blinn-Phong specular
-    float NdotV = saturate(dot(N, V));
-    float rimT = saturate((rimWidth - NdotV) / max(rimWidth, 0.05));
+    float rimT = saturate((rimWidth - NoV) / max(rimWidth, 0.05));
     rimT = rimT * rimT * (3.0 - 2.0 * rimT);
     float rim = rimT * rimAmt * saturate(ndotl + 0.25) * (1.0 - 0.75 * isCab);
 
-    float specPow = max(machParam.y, 18.0) * lerp(1.35, 0.55, rough);
-    float specStr = ((machParam.x > 0.001) ? machParam.x : 0.34) * lerp(1.05, 0.18, rough * rough) * (1.0 + 0.55 * metal);
-    float sraw = pow(saturate(dot(N, H)), specPow);
-    float sstep = smoothstep(0.35, 0.48, sraw);
-    float spec = sstep * specStr * saturate(ndotl * 3.5);
+    float specPow = max(machParam.y, 18.0) * lerp(1.45, 0.50, surfRough);
+    float specStr = ((machParam.x > 0.001) ? machParam.x : 0.34)
+                  * lerp(1.08, 0.16, surfRough * surfRough) * (1.0 + 0.60 * surfMetal);
+    float sraw = pow(NoH, specPow);
+    float sstep = smoothstep(0.32, 0.48, sraw);
+    float specV = sstep * specStr * saturate(ndotl * 3.5);
+    colVanilla += (rim + specV) * colLit;
 
-    col += (rim + spec) * colLit;
+    // Sky-bounce sheen on chrome, enamel & powder-coat + warm-charcoal shadow lift on tyres
+    float3 skyEnvV = lerp(sLow, sHigh, saturate(R.y * 0.5 + 0.5));
+    colVanilla += skyEnvV * (surfMetal * 0.24 + (1.0 - surfRough) * 0.08 + isPowder * 0.045) * lerp(1.0, 0.35, saturate(sunColor.w)) * lerp(1.0, 0.72, isCab);
+    colVanilla += float3(0.026, 0.024, 0.021) * (1.0 - tMid * 0.70) * ao * isRubber;
 
-    // 3) Sky-bounce specular on polished metal & painted bodywork
-    float3 R = reflect(-V, N);
-    float3 sLow = max(skyHorizon.rgb, float3(0.45, 0.56, 0.68));
-    float3 sHigh = max(skyZenith.rgb, float3(0.24, 0.44, 0.72));
-    float3 skyEnv = lerp(sLow, sHigh, saturate(R.y * 0.5 + 0.5));
-    col += skyEnv * (metal * 0.22 + (1.0 - rough) * 0.06) * lerp(1.0, 0.35, saturate(sunColor.w)) * (1.0 - 0.5 * isCab);
+    // -------------------------------------------------------------------------
+    // 3) Path B — Physically-Grounded Stylized PBR (matches materials / heavy-shaders!)
+    // -------------------------------------------------------------------------
+    float3 col = colVanilla;
+    if (modBoost > 0.01)
+    {
+        float  cavAo    = clamp(pow(max(rawAo, 1e-4), 1.15), 0.44, 1.0);
+        float  diffWrap = saturate((ndotl + 0.28) / 1.28);
+        float  keyTerm  = pow(max(diffWrap, 1e-5), 0.84);
+        float3 keyCol   = max(warm, float3(0.78, 0.74, 0.66))
+                        * lerp(float3(1.04, 1.00, 0.92), float3(1.14, 1.08, 0.96), NoL);
 
-    // 4) Interior bounce light
+        float3 gndBounce = lerp(float3(0.45, 0.42, 0.34), ambGndCol * 0.95, 0.45);
+        float3 skyFill   = lerp(gndBounce, float3(0.50, 0.54, 0.60), hemi) * amb;
+        float3 aoMb      = vfAOMultiBounce(cavAo, base);
+        float3 diffIrr   = skyFill * aoMb + keyCol * (0.94 * keyTerm) * lerp(0.68, 1.0, cavAo);
+
+        float3 F0        = lerp(float3(0.04, 0.04, 0.04), base, surfMetal);
+        float3 F_dir     = vfF_Schlick(VoH, F0);
+        float  D_base    = vfD_GGX(NoH, surfRough);
+        float  V_base    = vfV_SmithGGX(NoV, max(NoL, 0.02), surfRough);
+        float  dirCap    = lerp(0.48, 1.25, saturate(isChrome + isSteel * 0.40));
+        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.10, float3(dirCap, dirCap, dirCap));
+
+        float  coatW     = (isEnamel * 0.44 + isPowder * 0.20) * (1.0 - dustMask * 0.80) * lerp(1.0, 0.65, isCab);
+        float  D_coat    = vfD_GGX(NoH, 0.24);
+        float  V_coat    = vfV_SmithGGX(NoV, max(NoL, 0.02), 0.24);
+        float  F_coat    = vfF_Schlick(VoH, float3(0.04, 0.04, 0.04)).x;
+        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.80, float3(0.28, 0.28, 0.28));
+
+        float3 envRaw    = vfEvalSkyEnv(R, surfRough, sHigh, sLow, ambGndCol, L, sunHdr);
+        float  envLuma   = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
+        float3 envCol    = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.42 * (1.0 - isChrome));
+        float3 F_env     = vfF_SchlickRough(NoV, F0, surfRough);
+        float  specAo    = saturate(pow(max(NoV + cavAo, 1e-5), exp2(-16.0 * surfRough - 1.0)) - 1.0 + cavAo);
+        float  envScale  = lerp(lerp(0.42, 0.88, surfMetal), 0.14, isRubber) * lerp(1.0, 0.72, isCab);
+        float3 specIbl   = envCol * F_env * specAo * envScale;
+        float3 coatIbl   = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.40)
+                         * vfF_SchlickRough(NoV, float3(0.04, 0.04, 0.04), 0.24) * coatW * specAo * 0.28;
+
+        float3 tyreLift  = float3(0.032, 0.029, 0.025) * (1.0 - keyTerm * 0.72) * cavAo * isRubber;
+        float  tyreSheen = pow(max(1.0 - NoV, 1e-5), 3.6) * (0.35 + 0.65 * hemi) * 0.030 * isRubber;
+        float3 kD        = (1.0 - F_env) * (1.0 - surfMetal);
+        float3 colPbr    = kD * base * diffIrr + tyreLift + float3(tyreSheen, tyreSheen, tyreSheen) * float3(0.58, 0.56, 0.52)
+                         + specDir + specCoat + specIbl + coatIbl;
+
+        col = lerp(colVanilla, colPbr, modBoost * lerp(1.0, 0.75, isCab));
+    }
+
+    // -------------------------------------------------------------------------
+    // 4) Interior dome bounce, night dimming, work lights / beacons, & sky fog
+    // -------------------------------------------------------------------------
     float3 toDome = domeLightPos.xyz - inp.relPos;
-    float domeAtten = domeLightPos.w / (1.0 + dot(toDome, toDome) * 0.85);
-    col += float3(1.0, 0.94, 0.82) * domeAtten * base * (0.22 + 0.30 * isCab);
-    col += base * isCab * airTint.w * 0.14;
+    float domeAtten = domeLightPos.w / (1.0 + dot(toDome, toDome) * 0.70);
+    col += float3(1.0, 0.95, 0.85) * domeAtten * base * (0.24 + 0.46 * isCab);
+    col += base * isCab * airTint.w * 0.22;
 
     float nightDim = lerp(1.0, 0.28, saturate(sunColor.w) * (1.0 - 0.68 * isCab));
     col *= nightDim;
 
-    // 5) Emissive exterior work lights, beacons, lightbars, & gauges
     if (machParam.z > 0.001)
     {
         float emBoost = max(emissiveRaw, 0.65);
@@ -303,7 +540,6 @@ OpaqueOut ps_opaque(VSOutput inp)
         col += rawLin * emissiveRaw * lerp(0.14, 0.75, saturate(sunColor.w));
     }
 
-    // 6) Dirt Town atmospheric sky-fog
     float dist = length(inp.relPos);
     float fogD = max(ambGround.w, 0.0);
     float fogT = saturate(1.0 - exp2(-dist * 1.442695 * fogD));
@@ -314,7 +550,7 @@ OpaqueOut ps_opaque(VSOutput inp)
 
     o.scene = float4(max(col, 0.0), 1.0);
 
-    // 7) Native Dirt Town normal_depth MRT (1.0 = ink outline, 1.5 = hover highlight)
+    // Native Dirt Town normal_depth MRT (1.0 = ink outline, 1.5 = hover highlight)
     float nScale = (isCab > 0.5) ? 1.0 : max(warmTint.w, 1.0);
     o.normalDepth = float4(normalize(inp.viewNrm) * nScale, inp.linDepth);
     return o;
@@ -331,21 +567,33 @@ float4 ps_transparent(VSOutput inp) : SV_Target0
         return float4(0.025, 0.032, 0.042, alpha);
     }
 
-    // Mode 0: Cab glass & windscreens with Dirt Town sky Fresnel & sun glint
+    // Mode 0: Optical cab glass & windscreens with sky gradient, diagonal sweep & crisp Fresnel
+    float  modBoost = saturate(skyZenith.w);
     float3 N = normalize(inp.worldNrm);
     float3 V = normalize(-inp.relPos);
-    float NdotV = abs(dot(N, V));
+    float  NdotV = max(abs(dot(N, V)), 0.04);
     float3 base = srgbToLinear(inp.rgba.rgb);
 
     float3 L = normalize(sunDirInt.xyz);
     float3 H = normalize(L + V);
     float3 R = reflect(-V, N);
-    float3 sLow = max(skyHorizon.rgb, float3(0.38, 0.48, 0.60));
+    float3 R_glass = normalize(R + float3(0.0, 0.24, 0.0));
+    float3 sLow  = max(skyHorizon.rgb, float3(0.42, 0.52, 0.64));
     float3 sHigh = max(skyZenith.rgb, float3(0.22, 0.40, 0.66));
-    float3 skyRefl = lerp(sLow, sHigh, saturate(R.y * 0.5 + 0.5));
-    float fresnel = pow(1.0 - saturate(NdotV), 3.4);
-    float sunGlint = smoothstep(0.92, 0.97, saturate(abs(dot(N, H)))) * 0.85;
-    float3 col = base * 0.42 + skyRefl * (0.24 + 0.60 * fresnel) + max(sunColor.rgb, float3(0.8, 0.78, 0.72)) * sunGlint;
-    float alpha = clamp(inp.rgba.a * machParam.w + fresnel * 0.28 * machParam.w, 0.04, 0.72);
-    return float4(col, alpha);
+    float3 sunHdr = max(sunColor.rgb, float3(0.85, 0.82, 0.76));
+
+    float3 skyRefl = lerp(sLow, sHigh, saturate(R_glass.y * 0.5 + 0.5));
+    float  diagCoord = dot(inp.localPos, float3(0.72, 0.54, 0.46)) + R_glass.x * 0.50 + R_glass.y * 0.56;
+    float  diagSweep = smoothstep(0.30, 0.78, sin(diagCoord * 2.10) * 0.5 + 0.5) * smoothstep(-0.18, 0.50, R_glass.y);
+    skyRefl = lerp(skyRefl * 0.86, skyRefl * 0.94 + sLow * 0.34, diagSweep * lerp(0.38, 0.72, modBoost));
+
+    float  fresnel = pow(saturate(1.0 - NdotV), lerp(3.2, 2.8, modBoost));
+    float  sunGlintV = smoothstep(0.92, 0.97, saturate(abs(dot(N, H)))) * 0.82;
+    float  sunGlintP = min(vfD_GGX(saturate(abs(dot(N, H))), 0.065) * 0.035, 0.75);
+    float  sunGlint  = lerp(sunGlintV, sunGlintP, modBoost);
+
+    float3 tint = lerp(base * 0.44, float3(0.055, 0.088, 0.135), 0.38 + 0.24 * modBoost);
+    float3 col  = lerp(tint, skyRefl * 0.88, saturate(0.22 + 0.62 * fresnel)) + sunHdr * sunGlint;
+    float  alpha = clamp(inp.rgba.a * machParam.w + fresnel * lerp(0.28, 0.36, modBoost) * machParam.w, 0.08, 0.74);
+    return float4(max(col, 0.0), alpha);
 }

@@ -35,7 +35,8 @@
     "assets/audio/sfx/buggy/buggy_susp_rebound_clack.wav",
     "assets/audio/sfx/buggy/buggy_turbo_flutter_bov.wav",
     "assets/audio/sfx/buggy/buggy_tyre_air_deflate.wav",
-    "assets/buggy_1seater.qh4m"
+    "assets/buggy_1seater.qh4m",
+    "media/card.png"
   ],
   "requires": [
     "vehicle-framework"

@@ -87,9 +87,9 @@ def _plugin_needs_dxc(mod_dir: Path) -> bool:
         token in text
         for token in (
             "compile_motion_shaders", "compile_qh400_shaders", "compile_vf_shaders",
-            "compile_outline_shaders", "compile_embedded_shaders",
+            "compile_outline_shaders", "compile_embedded_shaders", "compile_glider_shaders",
             "build_dlss_dll", "build_fsr_dll", "build_qh400_dll", "build_vehicle_framework_dll",
-            "build_outlines_dll", "build_heavy_shaders_dll",
+            "build_outlines_dll", "build_heavy_shaders_dll", "build_ridge10_dll",
         )
     )
 
@@ -373,6 +373,12 @@ def build_plugin_zip(
             qh_shader_dir.mkdir(exist_ok=True)
             qh_shaders = builder.compile_qh400_shaders(dxc_path, qh_shader_dir, mod_dir / "src")
             builder.build_qh400_dll(built_dll, qh_shaders)
+        elif hasattr(builder, "build_ridge10_dll"):
+            assert dxc_path is not None, "DXC binary is required to compile ridge10-glider HLSL shaders"
+            r10_shader_dir = work_dir / "ridge10_shaders"
+            r10_shader_dir.mkdir(exist_ok=True)
+            r10_shaders = builder.compile_glider_shaders(dxc_path, r10_shader_dir, mod_dir / "src")
+            builder.build_ridge10_dll(built_dll, r10_shaders)
         elif hasattr(builder, "build_vehicle_framework_dll"):
             assert dxc_path is not None, "DXC binary is required to compile vehicle-framework HLSL shaders"
             vf_shader_dir = work_dir / "vf_shaders"

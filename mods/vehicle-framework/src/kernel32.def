@@ -6,6 +6,7 @@ EXPORTS
     CreateThread
     DisableThreadLibraryCalls
     GetFileSize
+    GetModuleHandleA
     ReadFile
     SetEvent
     VirtualAlloc

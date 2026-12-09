@@ -12,6 +12,7 @@ vehicle_id = "dt_skidsteer_compact"
 
 [engine_bank]
 profile_id = "skidsteer_diesel_i4"
+contact_kind = "heavy_tires"
 bank_dir = "assets/audio/banks/skidsteer_diesel_i4"
 registration = "dt.engine_sounds::register_custom_bank"
 drivetrain_kind = "DT_ENG_DT_HYDROSTATIC"

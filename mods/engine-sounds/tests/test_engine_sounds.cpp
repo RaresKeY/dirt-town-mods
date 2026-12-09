@@ -73,6 +73,28 @@ int main() {
     }
     std::printf("[PASS] All 10 built-in 48 kHz engine WAV banks (170 WAVs) bound across 11 profiles\n");
 
+    // 1b) Load all 5 shared undercarriage ground-contact WAVs (Moto/Offroad/Heavy Tires + Rubber/Steel Tracks)
+    {
+        struct UnderEntry { const char* path; dt_eng::ContactKind kind; };
+        const UnderEntry uentries[5] = {
+            {"assets/audio/undercarriage/moto_tires.wav", dt_eng::ContactKind::MotoTires},
+            {"assets/audio/undercarriage/offroad_tires.wav", dt_eng::ContactKind::OffroadTires},
+            {"assets/audio/undercarriage/heavy_tires.wav", dt_eng::ContactKind::HeavyTires},
+            {"assets/audio/undercarriage/rubber_tracks.wav", dt_eng::ContactKind::RubberTracks},
+            {"assets/audio/undercarriage/steel_tracks.wav", dt_eng::ContactKind::SteelTracks},
+        };
+        for (const auto& ue : uentries) {
+            wav_storage.push_back(read_file_bytes(ue.path));
+            const auto& buf = wav_storage.back();
+            dt_audio::WavClip clip{};
+            bool ok = dt_audio::parse_pcm16_wav(buf.data(), static_cast<uint32_t>(buf.size()), clip);
+            assert(ok && clip.samples != nullptr && clip.count > 0u);
+            pool.set_undercarriage_clip(ue.kind, clip);
+        }
+        assert(pool.undercarriage_loaded);
+        std::printf("[PASS] All 5 shared undercarriage WAVs loaded into EngineVoicePool\n");
+    }
+
     // 2) Verify stock machine name resolution, updated vehicle configs, & stock gain policy
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hauler_01"), "hauler_diesel"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hooklift"), "hauler_diesel"));
@@ -590,6 +612,129 @@ int main() {
         assert(!lazy.request_profile_bank_load(static_cast<uint32_t>(truck_idx)));
         lazy.release_voice(h_utv);
         std::printf("[PASS] On-demand async per-bank loading, Custom Only 0-bank startup, alias sharing & thread safety (peak=%d)\n", async_peak);
+    }
+
+    // 16) Shared undercarriage ContactKind routing, live wheels <-> tracks swap, & independent track_gain trim
+    {
+        // Baja Buggy (utv_turbo_i3) defaults to OffroadTires (wheels active, track strictly 0)
+        uint32_t h_uv = pool.acquire_voice("utv_turbo_i3");
+        assert(h_uv != 0u);
+        uint32_t us = 0u, ug = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(h_uv, us, ug));
+        DtEngineVoiceInput ui{};
+        ui.dt = 1.0f / 60.0f; ui.throttle = 0.6f; ui.surface_gravel = 1.0f;
+        ui.override_speed_mps = 12.0f; ui.gear_mode = 2u; ui.running_hint = 1u; ui.active = 1u;
+        for (int k = 0; k < 20; ++k) pool.update_voice(h_uv, ui);
+        assert(pool.voices[us].sim.active_contact == dt_eng::ContactKind::OffroadTires);
+        assert(pool.voices[us].mixer.gravel_loop.clip.samples == pool.undercarriage_clips[2].samples);
+        assert(pool.voices[us].mixer.gravel_loop.gain > 0.05f);
+        assert(pool.voices[us].mixer.track_loop.gain == 0.0f);
+
+        // Live per-frame contact_kind override switches cleanly to SteelTracks -> RubberTracks -> None
+        ui.contact_kind = DT_ENG_CONTACT_STEEL_TRACKS;
+        ui.override_speed_mps = 2.0f; // Slow crawler speed!
+        for (int k = 0; k < 10; ++k) pool.update_voice(h_uv, ui);
+        assert(pool.voices[us].sim.active_contact == dt_eng::ContactKind::SteelTracks);
+        assert(pool.voices[us].mixer.track_loop.clip.samples == pool.undercarriage_clips[5].samples);
+        assert(pool.voices[us].mixer.track_loop.gain > 0.15f);
+        assert(pool.voices[us].mixer.gravel_loop.gain == 0.0f);
+
+        // Independent track_gain trim mutes tracks without muting wheels
+        pool.set_track_gain(0.0f);
+        pool.update_voice(h_uv, ui);
+        assert(pool.voices[us].mixer.track_loop.gain == 0.0f);
+        ui.contact_kind = DT_ENG_CONTACT_MOTO_TIRES;
+        ui.override_speed_mps = 14.0f;
+        pool.update_voice(h_uv, ui);
+        assert(pool.voices[us].mixer.gravel_loop.clip.samples == pool.undercarriage_clips[1].samples);
+        assert(pool.voices[us].mixer.gravel_loop.gain > 0.04f);
+        pool.set_track_gain(1.0f);
+
+        // ContactKind::None silences rolling contact even with surface_gravel = 1.0
+        ui.contact_kind = DT_ENG_CONTACT_NONE;
+        pool.update_voice(h_uv, ui);
+        assert(pool.voices[us].mixer.gravel_loop.gain == 0.0f && pool.voices[us].mixer.track_loop.gain == 0.0f);
+        pool.release_voice(h_uv);
+
+        // Built-in Dozer defaults to SteelTracks at slow crawler speed (2.0 m/s), Bandvagn to RubberTracks
+        uint32_t h_dz = pool.acquire_voice("dozer_diesel");
+        uint32_t dzs = 0u, dzg = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(h_dz, dzs, dzg));
+        DtEngineVoiceInput dzi{};
+        dzi.dt = 1.0f / 60.0f; dzi.throttle = 0.7f; dzi.surface_gravel = 1.0f;
+        dzi.override_speed_mps = 2.0f; dzi.gear_mode = 1u; dzi.running_hint = 1u; dzi.active = 1u;
+        for (int k = 0; k < 15; ++k) pool.update_voice(h_dz, dzi);
+        assert(pool.voices[dzs].sim.active_contact == dt_eng::ContactKind::SteelTracks);
+        assert(pool.voices[dzs].mixer.track_loop.gain > 0.15f && pool.voices[dzs].mixer.gravel_loop.gain == 0.0f);
+        pool.release_voice(h_dz);
+
+        uint32_t h_bv = pool.acquire_voice("bandvagn_v6");
+        uint32_t bvs = 0u, bvg = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(h_bv, bvs, bvg));
+        dzi.override_speed_mps = 8.0f;
+        for (int k = 0; k < 15; ++k) pool.update_voice(h_bv, dzi);
+        assert(pool.voices[bvs].sim.active_contact == dt_eng::ContactKind::RubberTracks);
+        assert(pool.voices[bvs].mixer.track_loop.clip.samples == pool.undercarriage_clips[4].samples);
+        assert(pool.voices[bvs].mixer.track_loop.gain > 0.10f && pool.voices[bvs].mixer.gravel_loop.gain == 0.0f);
+        pool.release_voice(h_bv);
+        std::printf("[PASS] Shared undercarriage ContactKind routing & live wheels <-> tracks swap verified\n");
+    }
+
+    // 17) Click-free DSP: rapid 3D panning, voice deactivation fade-out, ContactKind swaps & overlapping retriggers
+    {
+        auto count_blk_clicks = [](const std::vector<int16_t>& mono, int blk) -> int {
+            int clicks = 0;
+            const int n = static_cast<int>(mono.size());
+            for (int b = blk; b < n - 2; b += blk) {
+                double loc = 0.0;
+                for (int k = b - 16; k < b - 2; ++k) {
+                    loc += std::fabs((static_cast<double>(mono[k + 1]) - 2.0 * mono[k] + mono[k - 1]) / 32768.0);
+                }
+                const double edge = std::max(
+                    std::fabs((static_cast<double>(mono[b]) - 2.0 * mono[b - 1] + mono[b - 2]) / 32768.0),
+                    std::fabs((static_cast<double>(mono[b + 1]) - 2.0 * mono[b] + mono[b - 1]) / 32768.0));
+                if (edge > 0.025 && edge > (loc / 14.0 + 1e-5) * 8.0) ++clicks;
+            }
+            return clicks;
+        };
+
+        pool.reset_listener_velocity();
+        pool.set_listener_pose(0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
+        uint32_t h_cl = pool.acquire_voice("utv_turbo_i3");
+        assert(h_cl != 0u);
+        DtEngineVoiceInput ci{};
+        ci.dt = 1024.0f / 48000.0f;
+        ci.throttle = 0.80f;
+        ci.surface_gravel = 1.0f;
+        ci.override_speed_mps = 14.0f;
+        ci.gear_mode = 2u;
+        ci.running_hint = 1u;
+        ci.active = 1u;
+        ci.world_pos[0] = 6.0f;
+        for (int k = 0; k < 20; ++k) pool.update_voice(h_cl, ci);
+
+        std::vector<int16_t> lch, rch;
+        int16_t spcm[2048]{};
+        for (int b = 0; b < 80; ++b) {
+            // Sweep camera yaw rapidly + toggle contact kind + retrigger limiter + deactivate/reactivate voice
+            const float yaw = static_cast<float>(b) * 0.45f;
+            pool.set_listener_pose(0.0f, 0.0f, 0.0f, yaw, 1024.0f / 48000.0f);
+            ci.contact_kind = (b < 25) ? DT_ENG_CONTACT_OFFROAD_TIRES
+                            : (b < 50) ? DT_ENG_CONTACT_STEEL_TRACKS
+                                       : DT_ENG_CONTACT_MOTO_TIRES;
+            ci.active = (b >= 55 && b < 68) ? 0u : 1u;
+            pool.update_voice(h_cl, ci);
+            if (b == 14 || b == 16 || b == 18) pool.trigger_oneshot(h_cl, DT_ENG_SHOT_LIMITER, 1.0f);
+            pool.mix_pcm16_stereo(spcm, 1024u);
+            for (uint32_t f = 0; f < 1024u; ++f) {
+                lch.push_back(spcm[f * 2u]);
+                rch.push_back(spcm[f * 2u + 1u]);
+            }
+        }
+        assert(count_blk_clicks(lch, 1024) == 0);
+        assert(count_blk_clicks(rch, 1024) == 0);
+        pool.release_voice(h_cl);
+        std::printf("[PASS] Click-free rapid 3D panning, voice fade-out, ContactKind swap & limiter retriggers verified\n");
     }
 
     std::printf("ALL ENGINE SOUNDS MOD UNIT & 40-VOICE STEREO STRESS TESTS PASSED! (mix_peak=%d dist35m_peak=%d)\n", peak, dist_peak);

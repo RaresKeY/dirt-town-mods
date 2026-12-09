@@ -12,6 +12,7 @@ vehicle_id = "dt_buggy_maverick"
 
 [engine_bank]
 profile_id = "utv_turbo_i3"
+contact_kind = "offroad_tires"
 bank_source = "built-in (dirt-town-mods/mods/engine-sounds/assets/audio/utv_turbo_i3)"
 emitter_part = "tub_chassis"
 emitter_offset_m = [0.0, 0.58, -0.78]

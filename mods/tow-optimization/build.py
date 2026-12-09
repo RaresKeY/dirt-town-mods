@@ -52,7 +52,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
                 "-Wall", "-Wextra", "-Werror",
                 f"-I{sdk_dir}",
-                "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+                "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-DDT_CHAIN_FREESTANDING",
                 "-c", str(SRC_DIR / "plugin_main.cpp"), "-o", str(main_obj),
@@ -66,7 +66,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
             "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O3",
             "-mavx2", "-mfma",
             "-Wall", "-Wextra", "-Werror",
-            "-ffreestanding", "-fno-exceptions", "-fno-rtti",
+            "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-funwind-tables",
             "-fno-stack-protector", "-fno-builtin",
             "-DDT_CHAIN_FREESTANDING",
         ]

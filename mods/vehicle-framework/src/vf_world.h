@@ -107,12 +107,47 @@ struct VehicleInstance {
     float impact_sfx_cooldown_s;
     float last_tool_dig_load;
     float last_gravel_scrub;
+    float last_lateral_skid;
     float last_boost_norm;
+    // Smoothed hydrostatic / drivetrain input states (matches stock stroke_s / rise_s heavy feel!)
+    float smooth_throttle;
+    float smooth_brake;
+    float smooth_steer;
     uint32_t sfx_oneshot_mask;       /* Rising-edge SFX events consumed by vf_sfx_mixer */
+
+    // Fixed-step render interpolation state (matches vanilla Dirt Town render_alpha smoothing!)
+    Vec3d prev_pos;
+    Quat prev_rot;
+    Vec3d render_pos;
+    Quat render_rot;
+    float render_yaw;
+    uint8_t has_render_pose;
+    uint8_t last_has_cutting_edge;
+    float last_bucket_world_pitch_rad;
+    float last_tool_contact_pen_m;
+    Vec3 last_tool_contact_world;
+    Vec3 last_edge_world[kToolEdgeSampleCount];
+    float last_edge_pen_m[kToolEdgeSampleCount];
+    LocomotionStepOut last_loco;
+
+    void snap_render_pose() {
+        prev_pos = pos;
+        prev_rot = rot;
+        render_pos = pos;
+        render_rot = rot;
+        render_yaw = yaw;
+        has_render_pose = 1u;
+    }
+
+    Vec3d display_pos() const { return has_render_pose ? render_pos : pos; }
+    Quat display_rot() const { return has_render_pose ? render_rot : rot; }
+    float display_yaw() const { return has_render_pose ? render_yaw : yaw; }
 
     void reset_empty() {
         __builtin_memset(this, 0, sizeof(*this));
         rot = quat_identity();
+        prev_rot = quat_identity();
+        render_rot = quat_identity();
         jolt_solid_body_id = 0xFFFFFFFFu;
         jolt_walk_body_id = 0xFFFFFFFFu;
         auth.driver_slot = -1;
@@ -153,6 +188,9 @@ struct VehicleFrameworkWorld {
     VehicleInstance vehicles[kMaxActiveVehicles]{};
     uint32_t next_uid_seq = 1u;
     uint32_t sim_tick = 0u;
+    static constexpr float kFixedStepS = 1.0f / 120.0f;
+    float fixed_accum_s = 0.0f;
+    float last_interp_alpha = 1.0f;
 
     // Per-player [0..15] owned unlock bitmaps (vehicles + purchasable/included attachments).
     // Combined max (16 + 16 = 32) fits identically inside VFSV v2 kMaxSavedBlueprints = 32!
@@ -894,6 +932,7 @@ struct VehicleFrameworkWorld {
         v.pos = pos;
         v.yaw = wrap_pi(yaw);
         v.rot = quat_from_euler_yxz(v.yaw, 0.0f, 0.0f);
+        v.snap_render_pose();
         v.last_ground_y = static_cast<float>(pos.y);
         v.was_grounded = 1u;
         v.undercarriage = bp.undercarriage;
@@ -975,6 +1014,7 @@ struct VehicleFrameworkWorld {
         v.pos = spot.pos;
         v.yaw = wrap_pi(spot.yaw);
         v.rot = quat_from_euler_yxz(v.yaw, 0.0f, 0.0f);
+        v.snap_render_pose();
         v.vel = {};
         v.ang_vel = {};
         v.last_ground_y = static_cast<float>(spot.pos.y);
@@ -1294,6 +1334,8 @@ struct VehicleFrameworkWorld {
     /* Clean peer disconnect or full session reset (chained cleanly on ClearPlayerHoldPairs). */
     void on_player_disconnected_or_reset(int32_t slot) {
         if (slot < 0) {
+            fixed_accum_s = 0.0f;
+            last_interp_alpha = 1.0f;
             for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
                 if (vehicles[i].active) {
                     if (vehicles[i].blueprint_idx < blueprint_count && blueprints[vehicles[i].blueprint_idx].ext_despawn) {
@@ -1470,6 +1512,9 @@ struct VehicleFrameworkWorld {
             v.rot = quat_normalize({pkt.quat[0], pkt.quat[1], pkt.quat[2], pkt.quat[3]});
             const Vec3 fwd = quat_to_mat3(v.rot).forward();
             v.yaw = atan2f_fast(fwd.x, fwd.z);
+            if (is_snapshot || !v.has_render_pose || length_sq(v.pos - v.render_pos) > 16.0f) {
+                v.snap_render_pose();
+            }
             v.vel = {
                 clampf(pkt.vel[0], -65.0f, 65.0f),
                 clampf(pkt.vel[1], -65.0f, 65.0f),
@@ -1625,26 +1670,262 @@ struct VehicleFrameworkWorld {
         return true;
     }
 
-    /* Step all active vehicles: physics, collisions, chain/winch, animations, engine sounds, and 30 Hz MP sync. */
-    void step_all(float dt, TerrainHeightFn terrain_fn, TerrainHeightFn water_fn, void* world_ctx) {
-        dt = clampf(dt, 1.0f / 240.0f, 0.05f);
-        ++sim_tick;
+    /* Derive per-substep effective controls, undercarriage speed-range cap, and bucket payload CoG shift. */
+    static void build_ground_substep_params(
+        const VehicleInstance& v, const VehicleBlueprint& bp, bool local_auth,
+        DriveControls& eff_ctrl, UndercarriageSpec& eff_uc,
+        float& out_payload_kg, Vec3& out_com_local
+    ) {
+        const bool is_skidsteer = cstr_eq(bp.id, "dt_skidsteer_compact");
+        eff_ctrl = v.controls;
+        eff_uc = v.undercarriage;
+        if (is_skidsteer && local_auth) {
+            if (bp.anim_rig.actuator_count > 2u) {
+                const float door_goal = (v.op.door_open_target != 0u)
+                    ? bp.anim_rig.actuators[2].max_val
+                    : bp.anim_rig.actuators[2].min_val;
+                const float door_err = door_goal - v.anim.actuator_val[2];
+                eff_ctrl.actuator_cmd[2] = (absf(door_err) > 0.02f) ? (door_err > 0.0f ? 1.0f : -1.0f) : 0.0f;
+            }
+            if (v.op.hydraulics_interlocked != 0u) {
+                eff_ctrl.throttle = 0.0f;
+                eff_ctrl.steer = 0.0f;
+                eff_ctrl.brake = 1.0f;
+                eff_ctrl.actuator_cmd[0] = 0.0f;
+                eff_ctrl.actuator_cmd[1] = 0.0f;
+                eff_ctrl.actuator_cmd[3] = 0.0f;
+            } else {
+                const float rscale = kSpeedRangeScale[v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u];
+                eff_uc.max_speed_mps *= rscale;
+                eff_uc.max_reverse_mps *= rscale;
+                eff_uc.pivot_turn_rate_rad *= clampf(rscale + 0.15f, 0.45f, 1.0f);
+                if (v.op.boom_float != 0u && absf(eff_ctrl.actuator_cmd[0]) < 0.05f && v.anim.actuator_val[0] > -0.05f) {
+                    eff_ctrl.actuator_cmd[0] = -0.35f;
+                }
+            }
+        }
+        if (local_auth) {
+            eff_ctrl.throttle = v.smooth_throttle;
+            eff_ctrl.brake = v.smooth_brake;
+            eff_ctrl.steer = v.smooth_steer;
+        }
+        out_payload_kg = 0.0f;
+        Vec3 payload_pos_local{};
+        if (is_skidsteer && v.bucket_load_m3 > 0.001f && bp.collision.cutting_edge.enabled
+            && bp.collision.cutting_edge.parent_part_idx >= 0) {
+            out_payload_kg = clampf(v.bucket_load_m3 * bp.collision.cutting_edge.soil_density_kg_m3, 0.0f, 850.0f);
+            const Vec3 mid_bkt = (bp.collision.cutting_edge.lip_center_local + bp.collision.cutting_edge.heel_center_local) * 0.5f;
+            payload_pos_local = v.pose.point_in_vehicle_space(
+                static_cast<uint32_t>(bp.collision.cutting_edge.parent_part_idx), mid_bkt);
+        }
+        out_com_local = compute_effective_com_local(eff_uc, out_payload_kg, payload_pos_local);
+    }
 
-        // 1. Per-vehicle terrain/water contact, winch, locomotion/external sync, animations & engine audio
+    /* Advance all local ground vehicles by one fixed 120 Hz physics substep (zero frame-rate spring ringing
+     * and smooth Baumgarte wall/V2V deflection instead of single-frame teleports). */
+    void step_ground_fixed_substep(float h, TerrainHeightFn terrain_fn, TerrainHeightFn water_fn, void* world_ctx,
+                                   float frame_max_impact[kMaxActiveVehicles]) {
         for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
             auto& v = vehicles[i];
             if (!v.active || v.blueprint_idx >= blueprint_count) continue;
             const auto& bp = blueprints[v.blueprint_idx];
+            if (bp.undercarriage.locomotion_kind == DT_VF_LOCO_EXTERNAL) continue;
+            if (v.auth.active_controller() != local_player_slot) continue;
+
+            // Snapshot exact pose before this fixed step so render_alpha interpolates smoothly!
+            v.prev_pos = v.pos;
+            v.prev_rot = v.rot;
 
             const Mat3 basis = quat_to_mat3(v.rot);
-            // Single authoritative controller at all times (never dual host + owner!)
+            DriveControls eff_ctrl{};
+            UndercarriageSpec eff_uc{};
+            float payload_kg = 0.0f;
+            Vec3 eff_com_local{};
+            build_ground_substep_params(v, bp, true, eff_ctrl, eff_uc, payload_kg, eff_com_local);
+            const float tyre_k_scale = vehicle_tyre_spring_scale(v, bp);
+            const float eff_total_mass = maxf(250.0f, eff_uc.mass_kg) + payload_kg;
+
+            v.chain.step_winch(bp.hooks, v.pose, v.pos, basis, v.vel, v.ang_vel, eff_ctrl.winch_reel, h);
+
+            const CollisionContactResult col = evaluate_terrain_and_water(
+                bp.collision, v.pose, v.pos, basis, v.vel, v.ang_vel, terrain_fn, water_fn, world_ctx,
+                v.undercarriage.wheel_radius_m, tyre_k_scale, eff_com_local, eff_total_mass
+            );
+            if (col.max_impact_speed_mps > frame_max_impact[i]) frame_max_impact[i] = col.max_impact_speed_mps;
+            v.last_tool_dig_load = col.tool_dig_load;
+            v.last_has_cutting_edge = col.has_cutting_edge;
+            v.last_bucket_world_pitch_rad = col.bucket_world_pitch_rad;
+            v.last_tool_contact_pen_m = col.tool_contact_pen_m;
+            v.last_tool_contact_world = col.tool_contact_world;
+            for (uint32_t k = 0u; k < kToolEdgeSampleCount; ++k) {
+                v.last_edge_world[k] = col.edge_world[k];
+                v.last_edge_pen_m[k] = col.edge_pen_m[k];
+            }
+            for (int w = 0; w < 4; ++w) v.last_wheel_comp[w] = col.wheel_comp[w];
+            v.engine_flooded = col.engine_flooded;
+            v.was_grounded = (col.grounded_probes > 0u) ? 1u : 0u;
+            if (terrain_fn) {
+                const float gy = terrain_fn(v.pos.x, v.pos.z, static_cast<float>(v.pos.y), world_ctx);
+                if (isfinite_f(gy)) v.last_ground_y = gy;
+            }
+
+            v.last_loco = step_ground_locomotion(
+                eff_uc, eff_ctrl,
+                col.force_world, col.torque_world,
+                v.chain.ext_force_world, v.chain.ext_torque_world,
+                col.grounded_probes, col.tool_dig_load, col.engine_flooded, h,
+                v.pos, v.rot, v.vel, v.ang_vel, tyre_k_scale, payload_kg
+            );
+
+            // Smooth Baumgarte perimeter obstacle deflection (zero 35 cm single-frame teleports or pinball bounce!)
+            if (obstacle_probe_fn) {
+                const Mat3 post_b = quat_to_mat3(v.rot);
+                const float half_l = clampf(bp.collision.bounding_radius_m * 0.72f, 1.05f, 2.20f);
+                const float half_w = clampf(v.undercarriage.track_width_m * 0.56f, 0.72f, 1.35f);
+                const Vec3d ctr{
+                    v.pos.x + post_b.up().x * 0.78,
+                    v.pos.y + post_b.up().y * 0.78,
+                    v.pos.z + post_b.up().z * 0.78,
+                };
+                const Vec3 probe_dirs[8] = {
+                    post_b.forward(),
+                    post_b.forward() * -1.0f,
+                    post_b.right(),
+                    post_b.right() * -1.0f,
+                    normalize_or(post_b.forward() + post_b.right(), post_b.forward()),
+                    normalize_or(post_b.forward() - post_b.right(), post_b.forward()),
+                    normalize_or(post_b.forward() * -1.0f + post_b.right(), post_b.right()),
+                    normalize_or(post_b.forward() * -1.0f - post_b.right(), post_b.right()),
+                };
+                const float diag = sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f;
+                const float probe_lens[8] = {half_l, half_l, half_w, half_w, diag, diag, diag, diag};
+                float hardest_impact = 0.0f;
+                for (int pi = 0; pi < 8; ++pi) {
+                    WorldObstacleHit hit{};
+                    if (!obstacle_probe_fn(ctr, probe_dirs[pi], probe_lens[pi],
+                                           v.jolt_solid_body_id, v.jolt_walk_body_id,
+                                           hit, obstacle_probe_ctx) || !hit.hit) {
+                        continue;
+                    }
+                    const float pen = probe_lens[pi] - hit.dist_m;
+                    if (pen <= 0.005f) continue;
+                    Vec3 nrm = hit.hit_normal;
+                    if (length_sq(nrm) < 0.05f) nrm = probe_dirs[pi] * -1.0f;
+                    nrm.y = clampf(nrm.y, -0.15f, 0.35f);
+                    nrm = normalize_or(nrm, probe_dirs[pi] * -1.0f);
+                    if (dot(nrm, probe_dirs[pi]) > 0.0f) nrm = nrm * -1.0f;
+
+                    // Gentle per-substep Baumgarte slide-out (<= 1.8 cm per 8.33 ms tick)
+                    const float push = minf(pen * 0.22f, 0.018f);
+                    v.pos.x += static_cast<double>(nrm.x * push);
+                    v.pos.z += static_cast<double>(nrm.z * push);
+                    const float vn = dot(v.vel, nrm);
+                    if (vn < 0.0f) {
+                        if (-vn > hardest_impact) hardest_impact = -vn;
+                        v.vel -= nrm * (vn * 1.05f); // Heavy steel-on-solid arrest & smooth tangent slide
+                        const Vec3 arm = probe_dirs[pi] * hit.dist_m;
+                        const Vec3 imp = nrm * (-vn * 0.35f);
+                        v.ang_vel.y += clampf(cross(arm, imp).y * 0.28f, -1.2f, 1.2f);
+                    }
+                }
+                if (hardest_impact > 1.35f && v.impact_sfx_cooldown_s <= 0.0f) {
+                    v.sfx_oneshot_mask |= kSfxEvtChassisImpact;
+                    v.impact_sfx_cooldown_s = 0.25f;
+                }
+            }
+            v.net_steer_rad = v.last_loco.steer_rad;
+            v.net_wheel_speed_l = v.last_loco.wheel_speed_l;
+            v.net_wheel_speed_r = v.last_loco.wheel_speed_r;
+        }
+
+        // Pairwise framework vehicle-to-vehicle collision with smooth Baumgarte separation inside 120 Hz substeps
+        Aabb aabbs[kMaxActiveVehicles]{};
+        bool has_aabb[kMaxActiveVehicles]{};
+        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
+            if (!vehicles[i].active || vehicles[i].blueprint_idx >= blueprint_count) continue;
+            const auto& bp = blueprints[vehicles[i].blueprint_idx];
+            aabbs[i] = compute_vehicle_world_aabb(bp.collision, vehicles[i].pose, vehicles[i].pos, quat_to_mat3(vehicles[i].rot));
+            has_aabb[i] = true;
+        }
+        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
+            if (!has_aabb[i]) continue;
+            const auto& bp_a = blueprints[vehicles[i].blueprint_idx];
+            const bool dyn_a = (bp_a.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL)
+                            && (vehicles[i].auth.active_controller() == local_player_slot);
+            for (uint32_t j = i + 1u; j < kMaxActiveVehicles; ++j) {
+                if (!has_aabb[j]) continue;
+                if (!aabb_overlaps(aabbs[i], aabbs[j])) continue;
+                const auto& bp_b = blueprints[vehicles[j].blueprint_idx];
+                const bool dyn_b = (bp_b.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL)
+                                && (vehicles[j].auth.active_controller() == local_player_slot);
+                if (!dyn_a && !dyn_b) continue;
+                const Vec3d ca_ctr{vehicles[i].pos.x, vehicles[i].pos.y + 0.75, vehicles[i].pos.z};
+                const Vec3d cb_ctr{vehicles[j].pos.x, vehicles[j].pos.y + 0.75, vehicles[j].pos.z};
+                const float ma = dyn_a ? vehicles[i].undercarriage.mass_kg : 0.0f;
+                const float mb = dyn_b ? vehicles[j].undercarriage.mass_kg : 0.0f;
+                Vec3 va_tmp = vehicles[i].vel;
+                Vec3 vb_tmp = vehicles[j].vel;
+                Vec3d ca{}, cb{};
+                if (resolve_vehicle_pair_collision(
+                        ca_ctr, bp_a.collision.bounding_radius_m * 0.72f, ma, va_tmp, ca,
+                        cb_ctr, bp_b.collision.bounding_radius_m * 0.72f, mb, vb_tmp, cb, 0.12f, 0.28f)) {
+                    const float ov_x = minf(aabbs[i].max_pt.x, aabbs[j].max_pt.x) - maxf(aabbs[i].min_pt.x, aabbs[j].min_pt.x);
+                    const float ov_y = minf(aabbs[i].max_pt.y, aabbs[j].max_pt.y) - maxf(aabbs[i].min_pt.y, aabbs[j].min_pt.y);
+                    const float ov_z = minf(aabbs[i].max_pt.z, aabbs[j].max_pt.z) - maxf(aabbs[i].min_pt.z, aabbs[j].min_pt.z);
+                    const float max_ov = minf(maxf(0.0f, minf(ov_x, minf(ov_y, ov_z))), 0.03f);
+                    auto clamp_corr = [&](Vec3d& c, Vec3& vel_io, const VehicleInstance& vi) {
+                        const float clen = sqrtf_fast(static_cast<float>(c.x * c.x + c.y * c.y + c.z * c.z));
+                        if (clen > max_ov && clen > 1e-5f) {
+                            const double s = static_cast<double>(max_ov / clen);
+                            c.x *= s; c.y *= s; c.z *= s;
+                        }
+                        const bool near_ground = (vi.was_grounded != 0u)
+                            || (static_cast<float>(vi.pos.y) <= vi.last_ground_y + 1.5f);
+                        if (near_ground && c.y < 0.0) {
+                            c.y = 0.0;
+                            if (vel_io.y < 0.0f) vel_io.y = 0.0f;
+                        }
+                    };
+                    if (dyn_a) {
+                        clamp_corr(ca, va_tmp, vehicles[i]);
+                        if (length(va_tmp - vehicles[i].vel) > 1.5f) vehicles[i].sfx_oneshot_mask |= kSfxEvtChassisImpact;
+                        vehicles[i].pos = vehicles[i].pos + ca;
+                        vehicles[i].vel = va_tmp;
+                    }
+                    if (dyn_b) {
+                        clamp_corr(cb, vb_tmp, vehicles[j]);
+                        if (length(vb_tmp - vehicles[j].vel) > 1.5f) vehicles[j].sfx_oneshot_mask |= kSfxEvtChassisImpact;
+                        vehicles[j].pos = vehicles[j].pos + cb;
+                        vehicles[j].vel = vb_tmp;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Step all active vehicles: 120 Hz fixed-step physics + render_alpha interpolation, collisions,
+     * chain/winch, animations, engine sounds, and 30 Hz MP sync. */
+    void step_all(float dt, TerrainHeightFn terrain_fn, TerrainHeightFn water_fn, void* world_ctx) {
+        dt = clampf(dt, 1.0f / 240.0f, 0.05f);
+        ++sim_tick;
+
+        float frame_prev_dig[kMaxActiveVehicles]{};
+        float frame_max_impact[kMaxActiveVehicles]{};
+        float frame_prev_vel_y[kMaxActiveVehicles]{};
+
+        // Phase A: Per-frame prep, external plugins, cab mechanisms, input ramping, and remote dead-reckoning
+        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
+            auto& v = vehicles[i];
+            if (!v.active || v.blueprint_idx >= blueprint_count) continue;
+            const auto& bp = blueprints[v.blueprint_idx];
+            if (!v.has_render_pose) v.snap_render_pose();
+
             const bool local_auth = (v.auth.active_controller() == local_player_slot);
 
             if (bp.undercarriage.locomotion_kind == DT_VF_LOCO_EXTERNAL) {
                 float ext_throttle = v.controls.throttle;
                 float ext_load = 0.0f;
                 if (!local_auth) {
-                    // Dead-reckon remote external vehicle smoothly between 30 Hz MP packets
                     v.pos.x += v.vel.x * dt;
                     v.pos.y += v.vel.y * dt;
                     v.pos.z += v.vel.z * dt;
@@ -1670,7 +1951,6 @@ struct VehicleFrameworkWorld {
                     ext.cab_camera = v.cab_camera ? 1u : 0u;
                     ext.is_remote_proxy = local_auth ? 0u : 1u;
                     bp.ext_sync(v.instance_uid, &ext, bp.ext_user_data);
-                    // Only pull state FROM external plugin when we are the authoritative controller!
                     if (local_auth && ext.spawned != 0u) {
                         if (isfinite_d(ext.pos[0]) && isfinite_d(ext.pos[1]) && isfinite_d(ext.pos[2])) {
                             v.pos = {ext.pos[0], ext.pos[1], ext.pos[2]};
@@ -1705,7 +1985,7 @@ struct VehicleFrameworkWorld {
                         ext_load = clampf(ext.external_load, 0.0f, 1.0f);
                     }
                 }
-                // Keep external vehicle articulated parts (rotors, hook ring, cockpit gauges) animated!
+                v.snap_render_pose();
                 AnimInputSignals easig{};
                 const float rpm_span = maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
                 easig.engine_rpm_norm = clampf((v.current_rpm - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
@@ -1736,9 +2016,10 @@ struct VehicleFrameworkWorld {
             const bool is_buggy = cstr_eq(bp.id, "dt_buggy_maverick");
             v.light_mode = v.op.light_mode;
             if (v.impact_sfx_cooldown_s > 0.0f) v.impact_sfx_cooldown_s = maxf(0.0f, v.impact_sfx_cooldown_s - dt);
-            const float tyre_k_scale = vehicle_tyre_spring_scale(v, bp);
+            frame_prev_dig[i] = v.last_tool_dig_load;
+            frame_prev_vel_y[i] = v.vel.y;
+            for (int w = 0; w < 4; ++w) v.prev_wheel_comp[w] = v.last_wheel_comp[w];
 
-            // Detect reverse / low-range / virtual-gear shifts for Buggy gear_shift_clunk SFX!
             if (is_buggy && local_auth) {
                 if (v.controls.reverse_gear != v.prev_rev_gear || v.controls.low_range != v.prev_low_range) {
                     v.sfx_oneshot_mask |= kSfxEvtGearShift;
@@ -1755,9 +2036,6 @@ struct VehicleFrameworkWorld {
                 v.prev_buggy_vgear = cur_vgear;
             }
 
-            // S70 cab mechanisms, BICS lap-bar safety interlock, hydrostatic speed-range cap & boom float
-            DriveControls eff_ctrl = v.controls;
-            UndercarriageSpec eff_uc = v.undercarriage;
             if (is_skidsteer) {
                 const float drive_signed = v.controls.reverse_gear ? -v.controls.throttle : v.controls.throttle;
                 if (v.op.step_cab_mechanisms(drive_signed, v.controls.steer,
@@ -1765,96 +2043,201 @@ struct VehicleFrameworkWorld {
                                              maxf(v.controls.brake, v.controls.handbrake), dt)) {
                     v.sfx_oneshot_mask |= kSfxEvtWiperSweep;
                 }
-                if (local_auth) {
-                    if (bp.anim_rig.actuator_count > 2u) {
-                        const float door_goal = (v.op.door_open_target != 0u)
-                            ? bp.anim_rig.actuators[2].max_val
-                            : bp.anim_rig.actuators[2].min_val;
-                        const float door_err = door_goal - v.anim.actuator_val[2];
-                        eff_ctrl.actuator_cmd[2] = (absf(door_err) > 0.02f) ? (door_err > 0.0f ? 1.0f : -1.0f) : 0.0f;
-                    }
-                    if (v.op.hydraulics_interlocked != 0u) {
-                        eff_ctrl.throttle = 0.0f;
-                        eff_ctrl.steer = 0.0f;
-                        eff_ctrl.brake = 1.0f;
-                        eff_ctrl.actuator_cmd[0] = 0.0f;
-                        eff_ctrl.actuator_cmd[1] = 0.0f;
-                        eff_ctrl.actuator_cmd[3] = 0.0f;
+            }
+
+            if (local_auth) {
+                const float t_tgt = (is_skidsteer && v.op.hydraulics_interlocked) ? 0.0f : v.controls.throttle;
+                const float b_tgt = (is_skidsteer && v.op.hydraulics_interlocked) ? 1.0f : v.controls.brake;
+                const float s_tgt = (is_skidsteer && v.op.hydraulics_interlocked) ? 0.0f : v.controls.steer;
+                auto ramp_axis = [&](float cur, float tgt, float rise_s) -> float {
+                    if (rise_s <= 0.01f) return tgt;
+                    return exp_smooth(cur, tgt, (1.0f / rise_s) * 2.4f, dt);
+                };
+                v.smooth_throttle = ramp_axis(v.smooth_throttle, t_tgt, v.undercarriage.throttle_rise_s);
+                v.smooth_brake    = ramp_axis(v.smooth_brake,    b_tgt, v.undercarriage.brake_rise_s);
+                v.smooth_steer    = ramp_axis(v.smooth_steer,    s_tgt, v.undercarriage.steer_rise_s);
+            } else {
+                // Smooth velocity dead-reckoning + render pose smoothing for remote MP proxies
+                v.pos.x += v.vel.x * dt;
+                v.pos.y += v.vel.y * dt;
+                v.pos.z += v.vel.z * dt;
+                v.vel = v.vel * clampf(1.0f - 0.5f * dt, 0.85f, 1.0f);
+                if (length_sq(v.pos - v.render_pos) > 12.25f) {
+                    v.snap_render_pose();
+                } else {
+                    const float rk = 1.0f - expf_fast(-16.0f * dt);
+                    v.render_pos = lerp_vec3d(v.render_pos, v.pos, rk);
+                    v.render_rot = quat_nlerp(v.render_rot, v.rot, rk);
+                    const Vec3 rfwd = quat_to_mat3(v.render_rot).forward();
+                    v.render_yaw = atan2f_fast(rfwd.x, rfwd.z);
+                }
+                v.last_loco = LocomotionStepOut{};
+                v.last_loco.steer_rad = v.net_steer_rad;
+                v.last_loco.wheel_speed_l = v.net_wheel_speed_l;
+                v.last_loco.wheel_speed_r = v.net_wheel_speed_r;
+                v.last_loco.effective_load = v.controls.throttle * 0.55f;
+                const float r_spd = maxf(length(v.vel), 0.5f * (absf(v.last_loco.wheel_speed_l) + absf(v.last_loco.wheel_speed_r)));
+                const float r_ref = clampf(v.undercarriage.max_speed_mps * 0.25f, 0.6f, 3.0f);
+                v.last_loco.gravel_scrub = (v.was_grounded != 0u) ? clampf(r_spd / r_ref, 0.0f, 1.0f) : 0.0f;
+                const float r_lat = absf(dot(v.vel, quat_to_mat3(v.rot).right()));
+                v.last_loco.lateral_skid = (v.was_grounded != 0u) ? clampf((r_lat - 0.85f) / 4.2f, 0.0f, 1.0f) : 0.0f;
+                for (int ha = 0; ha < 2; ++ha) {
+                    const float inst_rate = (v.anim.actuator_val[ha] - v.prev_net_actuators[ha]) / dt;
+                    v.prev_net_actuators[ha] = v.anim.actuator_val[ha];
+                    if (absf(inst_rate) > 0.02f) {
+                        v.remote_hyd_rate[ha] = clampf(inst_rate, -2.5f, 2.5f);
                     } else {
-                        // Hydrostatic ranges cap top ground speed while preserving full digging rimpull torque!
-                        const float rscale = kSpeedRangeScale[v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u];
-                        eff_uc.max_speed_mps *= rscale;
-                        eff_uc.max_reverse_mps *= rscale;
-                        eff_uc.pivot_turn_rate_rad *= clampf(rscale + 0.15f, 0.45f, 1.0f);
-                        // Boom float gently settles boom to grade (-0.06 rad) when operator is not commanding lift
-                        if (v.op.boom_float != 0u && absf(eff_ctrl.actuator_cmd[0]) < 0.05f && v.anim.actuator_val[0] > -0.05f) {
-                            eff_ctrl.actuator_cmd[0] = -0.35f;
-                        }
+                        v.remote_hyd_rate[ha] = exp_smooth(v.remote_hyd_rate[ha], 0.0f, 9.0f, dt);
                     }
                 }
             }
+        }
 
-            // Winch step (only on authoritative controller)
+        // Phase B: 120 Hz fixed-timestep ground physics + smooth obstacle/V2V deflection
+        fixed_accum_s = minf(fixed_accum_s + dt, kFixedStepS * 6.0f);
+        uint32_t substeps = 0u;
+        while (fixed_accum_s >= kFixedStepS - 1e-5f && substeps < 6u) {
+            fixed_accum_s = maxf(0.0f, fixed_accum_s - kFixedStepS);
+            ++substeps;
+            step_ground_fixed_substep(kFixedStepS, terrain_fn, water_fn, world_ctx, frame_max_impact);
+        }
+        last_interp_alpha = clampf(fixed_accum_s / kFixedStepS, 0.0f, 1.0f);
+
+        // Phase C: Render-alpha pose interpolation, digging, animations, audio, Jolt dirty check & 30 Hz MP broadcast
+        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
+            auto& v = vehicles[i];
+            if (!v.active || v.blueprint_idx >= blueprint_count) continue;
+            const auto& bp = blueprints[v.blueprint_idx];
+            if (bp.undercarriage.locomotion_kind == DT_VF_LOCO_EXTERNAL) continue;
+
+            const bool local_auth = (v.auth.active_controller() == local_player_slot);
+            const bool is_skidsteer = cstr_eq(bp.id, "dt_skidsteer_compact");
+            const bool is_buggy = cstr_eq(bp.id, "dt_buggy_maverick");
+
+            DriveControls eff_ctrl{};
+            UndercarriageSpec eff_uc{};
+            float payload_kg = 0.0f;
+            Vec3 eff_com_local{};
+            build_ground_substep_params(v, bp, local_auth, eff_ctrl, eff_uc, payload_kg, eff_com_local);
+            const Mat3 basis = quat_to_mat3(v.rot);
+
             if (local_auth) {
-                v.chain.step_winch(bp.hooks, v.pose, v.pos, basis, v.vel, v.ang_vel, eff_ctrl.winch_reel, dt);
+                // Exact Dirt Town fixed-step alpha pose interpolation -> buttery 60..240 Hz visual motion!
+                v.render_pos = lerp_vec3d(v.prev_pos, v.pos, last_interp_alpha);
+                v.render_rot = quat_nlerp(v.prev_rot, v.rot, last_interp_alpha);
+                const Vec3 rfwd = quat_to_mat3(v.render_rot).forward();
+                v.render_yaw = atan2f_fast(rfwd.x, rfwd.z);
+
+                if (is_skidsteer) {
+                    const float accel_y = (v.vel.y - frame_prev_vel_y[i]) / dt;
+                    v.op.step_seat_suspension(accel_y, dt);
+                }
+                if (frame_max_impact[i] > 2.6f && v.impact_sfx_cooldown_s <= 0.0f) {
+                    v.sfx_oneshot_mask |= kSfxEvtChassisImpact;
+                    v.impact_sfx_cooldown_s = 0.28f;
+                }
+                if (is_skidsteer && v.last_tool_dig_load > 0.35f && frame_prev_dig[i] <= 0.05f
+                    && (eff_ctrl.actuator_cmd[0] < -0.1f || v.vel.y < -0.8f)) {
+                    v.sfx_oneshot_mask |= kSfxEvtBucketSlam;
+                }
             }
 
-            // Terrain/water/tool collision (honors live undercarriage wheel_radius_m & tyre pressure spring_scale!)
-            const float prev_dig_load = v.last_tool_dig_load;
-            const CollisionContactResult col = evaluate_terrain_and_water(
-                bp.collision, v.pose, v.pos, basis, v.vel, v.ang_vel, terrain_fn, water_fn, world_ctx,
-                v.undercarriage.wheel_radius_m, tyre_k_scale
-            );
-            v.last_tool_dig_load = col.tool_dig_load;
-            for (int w = 0; w < 4; ++w) {
-                v.prev_wheel_comp[w] = v.last_wheel_comp[w];
-                v.last_wheel_comp[w] = col.wheel_comp[w];
-            }
-            if (local_auth && col.max_impact_speed_mps > 2.6f && v.impact_sfx_cooldown_s <= 0.0f) {
-                v.sfx_oneshot_mask |= kSfxEvtChassisImpact;
-                v.impact_sfx_cooldown_s = 0.28f;
-            }
-            if (is_skidsteer && local_auth && col.tool_dig_load > 0.35f && prev_dig_load <= 0.05f
-                && (eff_ctrl.actuator_cmd[0] < -0.1f || v.vel.y < -0.8f)) {
-                v.sfx_oneshot_mask |= kSfxEvtBucketSlam;
-            }
-
-            // Real S70 bucket terrain digging & dumping via binary-verified Ground edit callbacks (20 Hz)
+            // Vanilla-like 5-point bucket cutting-edge digging, back-drag grading, and 3-point world-pitch pouring (20 Hz)
             if (is_skidsteer && local_auth && ((v.pose.module_mask & 0x04u) != 0u) && ((sim_tick + i) % 3u == 0u)) {
-                const bool cutting_in = (col.tool_contact_pen_m > 0.012f)
-                    && (col.tool_contact_speed_mps > 0.20f || absf(eff_ctrl.actuator_cmd[1]) > 0.15f);
-                if (cutting_in && terrain_dig_fn) {
+                const float v_fwd_now = dot(v.vel, basis.forward());
+                const float cap_m3 = (bp.collision.cutting_edge.enabled && bp.collision.cutting_edge.bucket_capacity_m3 > 0.05f)
+                    ? bp.collision.cutting_edge.bucket_capacity_m3
+                    : 0.38f;
+                const float bkt_pitch = v.last_has_cutting_edge ? v.last_bucket_world_pitch_rad
+                                                                : (v.anim.actuator_val[1] - v.anim.actuator_val[0]);
+                const bool edge_engaged = (v.last_tool_contact_pen_m > 0.008f);
+                const bool scoop_angle = (bkt_pitch >= -0.32f && bkt_pitch <= 0.38f);
+                const bool active_scoop = edge_engaged && scoop_angle
+                    && (v_fwd_now > 0.12f || eff_ctrl.actuator_cmd[1] < -0.10f || eff_ctrl.actuator_cmd[0] < -0.10f);
+                const bool active_backdrag = edge_engaged && !active_scoop
+                    && (v_fwd_now < -0.15f) && (bkt_pitch >= -0.05f && bkt_pitch <= 0.95f);
+
+                if (active_scoop && terrain_dig_fn) {
+                    if (v.last_has_cutting_edge) {
+                        float total_carved = 0.0f;
+                        uint32_t carved_mat = v.bucket_mat_id;
+                        for (uint32_t k = 0u; k < kToolEdgeSampleCount; ++k) {
+                            if (v.last_edge_pen_m[k] <= 0.006f) continue;
+                            const Vec3& ep = v.last_edge_world[k];
+                            const float carved_k = terrain_dig_fn(
+                                static_cast<double>(ep.x),
+                                static_cast<double>(ep.z),
+                                ep.y, 0.24f, &carved_mat, terrain_edit_ctx);
+                            if (carved_k > 1e-5f) {
+                                v.bucket_mat_id = carved_mat;
+                                total_carved += carved_k;
+                            }
+                        }
+                        if (total_carved > 1e-4f) {
+                            v.bucket_load_m3 += total_carved;
+                            if (v.bucket_load_m3 > cap_m3 && terrain_deposit_fn) {
+                                const float spill = v.bucket_load_m3 - cap_m3;
+                                v.bucket_load_m3 = cap_m3;
+                                const Vec3 vf = basis.forward();
+                                const float each = spill / 3.0f;
+                                for (uint32_t k = 1u; k <= 3u; ++k) {
+                                    const Vec3& ep = v.last_edge_world[k];
+                                    terrain_deposit_fn(
+                                        static_cast<double>(ep.x) + vf.x * 0.30,
+                                        static_cast<double>(ep.z) + vf.z * 0.30,
+                                        0.30f, v.bucket_mat_id, each, terrain_edit_ctx);
+                                }
+                            }
+                        }
+                    } else {
+                        uint32_t carved_mat = v.bucket_mat_id;
+                        const float carved_m3 = terrain_dig_fn(
+                            static_cast<double>(v.last_tool_contact_world.x),
+                            static_cast<double>(v.last_tool_contact_world.z),
+                            v.last_tool_contact_world.y, 0.35f, &carved_mat, terrain_edit_ctx);
+                        if (carved_m3 > 1e-4f) {
+                            v.bucket_mat_id = carved_mat;
+                            v.bucket_load_m3 = minf(cap_m3, v.bucket_load_m3 + carved_m3);
+                        }
+                    }
+                } else if (active_backdrag && v.last_has_cutting_edge && terrain_dig_fn) {
                     uint32_t carved_mat = v.bucket_mat_id;
-                    const float target_y = col.tool_contact_world.y - 0.02f;
-                    const float carved_m3 = terrain_dig_fn(
-                        static_cast<double>(col.tool_contact_world.x),
-                        static_cast<double>(col.tool_contact_world.z),
-                        target_y, 0.72f, &carved_mat, terrain_edit_ctx);
-                    if (carved_m3 > 1e-4f) {
-                        v.bucket_mat_id = carved_mat;
-                        v.bucket_load_m3 += carved_m3;
-                        constexpr float kBucketCapM3 = 0.55f;
-                        if (v.bucket_load_m3 > kBucketCapM3 && terrain_deposit_fn) {
-                            const float spill = v.bucket_load_m3 - kBucketCapM3;
-                            v.bucket_load_m3 = kBucketCapM3;
+                    for (uint32_t k = 0u; k < kToolEdgeSampleCount; ++k) {
+                        if (v.last_edge_pen_m[k] <= 0.008f) continue;
+                        const Vec3& ep = v.last_edge_world[k];
+                        const float shaved = terrain_dig_fn(
+                            static_cast<double>(ep.x),
+                            static_cast<double>(ep.z),
+                            ep.y + 0.012f, 0.22f, &carved_mat, terrain_edit_ctx);
+                        if (shaved > 1e-4f && terrain_deposit_fn) {
+                            v.bucket_mat_id = carved_mat;
                             const Vec3 vf = basis.forward();
                             terrain_deposit_fn(
-                                static_cast<double>(col.tool_contact_world.x) + vf.x * 0.55,
-                                static_cast<double>(col.tool_contact_world.z) + vf.z * 0.55,
-                                0.50f, v.bucket_mat_id, spill, terrain_edit_ctx);
+                                static_cast<double>(ep.x) + vf.x * 0.22,
+                                static_cast<double>(ep.z) + vf.z * 0.22,
+                                0.28f, carved_mat, shaved * 0.85f, terrain_edit_ctx);
                         }
                     }
                 }
-                // Dumping: when bucket pitches forward past +0.35 rad (and not actively digging), pour dirt onto terrain!
-                if (!cutting_in && v.bucket_load_m3 > 0.004f && v.anim.actuator_val[1] > 0.35f && terrain_deposit_fn) {
-                    const float dump_rate = clampf((v.anim.actuator_val[1] - 0.35f) / 0.65f, 0.25f, 1.0f);
-                    const float pour = minf(v.bucket_load_m3, 0.075f * dump_rate);
-                    const Vec3 lip_v = (bp.arrangement.part_count > 7u)
-                        ? v.pose.point_in_vehicle_space(7u, {0.0f, -0.35f, 0.95f})
-                        : Vec3{0.0f, 0.30f, 2.15f};
-                    const Vec3 lip_w = basis.mul(lip_v);
-                    terrain_deposit_fn(v.pos.x + lip_w.x, v.pos.z + lip_w.z, 0.55f,
-                                       v.bucket_mat_id, pour, terrain_edit_ctx);
+
+                if (!active_scoop && v.bucket_load_m3 > 0.003f && bkt_pitch > 0.44f && terrain_deposit_fn) {
+                    const float dump_rate = clampf((bkt_pitch - 0.44f) / 0.65f, 0.18f, 1.0f);
+                    const float pour = minf(v.bucket_load_m3, 0.014f * dump_rate);
+                    if (v.last_has_cutting_edge) {
+                        const float each = pour / 3.0f;
+                        for (uint32_t k = 1u; k <= 3u; ++k) {
+                            const Vec3& ep = v.last_edge_world[k];
+                            terrain_deposit_fn(static_cast<double>(ep.x), static_cast<double>(ep.z),
+                                               0.34f, v.bucket_mat_id, each, terrain_edit_ctx);
+                        }
+                    } else {
+                        const Vec3 lip_v = (bp.arrangement.part_count > 7u)
+                            ? v.pose.point_in_vehicle_space(7u, {0.0f, -0.39f, 0.93f})
+                            : Vec3{0.0f, 0.26f, 1.85f};
+                        const Vec3 lip_w = basis.mul(lip_v);
+                        terrain_deposit_fn(v.pos.x + lip_w.x, v.pos.z + lip_w.z, 0.45f,
+                                           v.bucket_mat_id, pour, terrain_edit_ctx);
+                    }
                     v.bucket_load_m3 = maxf(0.0f, v.bucket_load_m3 - pour);
                 }
             }
@@ -1878,130 +2261,26 @@ struct VehicleFrameworkWorld {
                     v.sfx_oneshot_mask |= kSfxEvtSuspRebound;
                 }
             }
-            if (local_auth) {
-                v.engine_flooded = col.engine_flooded;
-                v.was_grounded = (col.grounded_probes > 0u) ? 1u : 0u;
-                if (terrain_fn) {
-                    const float gy = terrain_fn(v.pos.x, v.pos.z, static_cast<float>(v.pos.y), world_ctx);
-                    if (isfinite_f(gy)) v.last_ground_y = gy;
-                }
-            }
 
-            LocomotionStepOut loco{};
-            if (local_auth) {
-                loco = step_ground_locomotion(
-                    eff_uc, eff_ctrl,
-                    col.force_world, col.torque_world,
-                    v.chain.ext_force_world, v.chain.ext_torque_world,
-                    col.grounded_probes, col.tool_dig_load, col.engine_flooded, dt,
-                    v.pos, v.rot, v.vel, v.ang_vel, tyre_k_scale
-                );
-                // Chassis perimeter bumper probes against stock Jolt world objects (buildings, trees, rocks, stock machines)
-                if (obstacle_probe_fn) {
-                    const Mat3 post_b = quat_to_mat3(v.rot);
-                    const float half_l = clampf(bp.collision.bounding_radius_m * 0.72f, 1.05f, 2.20f);
-                    const float half_w = clampf(v.undercarriage.track_width_m * 0.56f, 0.72f, 1.35f);
-                    const Vec3d ctr{
-                        v.pos.x + post_b.up().x * 0.78,
-                        v.pos.y + post_b.up().y * 0.78,
-                        v.pos.z + post_b.up().z * 0.78,
-                    };
-                    const Vec3 probe_dirs[8] = {
-                        post_b.forward(),
-                        post_b.forward() * -1.0f,
-                        post_b.right(),
-                        post_b.right() * -1.0f,
-                        normalize_or(post_b.forward() + post_b.right(), post_b.forward()),
-                        normalize_or(post_b.forward() - post_b.right(), post_b.forward()),
-                        normalize_or(post_b.forward() * -1.0f + post_b.right(), post_b.right()),
-                        normalize_or(post_b.forward() * -1.0f - post_b.right(), post_b.right()),
-                    };
-                    const float probe_lens[8] = {
-                        half_l, half_l, half_w, half_w,
-                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
-                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
-                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
-                        sqrtf_fast(half_l * half_l + half_w * half_w) * 0.85f,
-                    };
-                    float hardest_impact = 0.0f;
-                    for (int pi = 0; pi < 8; ++pi) {
-                        WorldObstacleHit hit{};
-                        if (!obstacle_probe_fn(ctr, probe_dirs[pi], probe_lens[pi],
-                                               v.jolt_solid_body_id, v.jolt_walk_body_id,
-                                               hit, obstacle_probe_ctx) || !hit.hit) {
-                            continue;
-                        }
-                        const float pen = probe_lens[pi] - hit.dist_m;
-                        if (pen <= 0.005f) continue;
-                        Vec3 nrm = hit.hit_normal;
-                        if (length_sq(nrm) < 0.05f) nrm = probe_dirs[pi] * -1.0f;
-                        // Keep obstacle deflection predominantly horizontal so vehicles slide cleanly off walls/trees
-                        nrm.y = clampf(nrm.y, -0.15f, 0.35f);
-                        nrm = normalize_or(nrm, probe_dirs[pi] * -1.0f);
-                        if (dot(nrm, probe_dirs[pi]) > 0.0f) nrm = nrm * -1.0f;
-
-                        const float push = minf(pen, 0.35f);
-                        v.pos.x += static_cast<double>(nrm.x * push);
-                        v.pos.z += static_cast<double>(nrm.z * push);
-                        const float vn = dot(v.vel, nrm);
-                        if (vn < 0.0f) {
-                            if (-vn > hardest_impact) hardest_impact = -vn;
-                            v.vel -= nrm * (vn * 1.18f); // Stop + slight elastic bounce
-                            // Glancing yaw deflection torque
-                            const Vec3 arm = probe_dirs[pi] * hit.dist_m;
-                            const Vec3 imp = nrm * (-vn * 0.45f);
-                            v.ang_vel.y += clampf(cross(arm, imp).y * 0.35f, -1.8f, 1.8f);
-                        }
-                    }
-                    if (hardest_impact > 1.35f && v.impact_sfx_cooldown_s <= 0.0f) {
-                        v.sfx_oneshot_mask |= kSfxEvtChassisImpact;
-                        v.impact_sfx_cooldown_s = 0.25f;
-                    }
-                }
-                v.net_steer_rad = loco.steer_rad;
-                v.net_wheel_speed_l = loco.wheel_speed_l;
-                v.net_wheel_speed_r = loco.wheel_speed_r;
-            } else {
-                // Smooth velocity dead-reckoning between 30 Hz MP packets + remote animation/audio drive
-                v.pos.x += v.vel.x * dt;
-                v.pos.y += v.vel.y * dt;
-                v.pos.z += v.vel.z * dt;
-                v.vel = v.vel * clampf(1.0f - 0.5f * dt, 0.85f, 1.0f);
-                loco.steer_rad = v.net_steer_rad;
-                loco.wheel_speed_l = v.net_wheel_speed_l;
-                loco.wheel_speed_r = v.net_wheel_speed_r;
-                loco.effective_load = v.controls.throttle * 0.55f;
-                loco.gravel_scrub = clampf(length(v.vel) / 14.0f, 0.0f, 1.0f);
-                // Remote S70 hydraulic actuator rates for spatial hydraulic loop playback
-                for (int ha = 0; ha < 2; ++ha) {
-                    const float inst_rate = (v.anim.actuator_val[ha] - v.prev_net_actuators[ha]) / dt;
-                    v.prev_net_actuators[ha] = v.anim.actuator_val[ha];
-                    if (absf(inst_rate) > 0.02f) {
-                        v.remote_hyd_rate[ha] = clampf(inst_rate, -2.5f, 2.5f);
-                    } else {
-                        v.remote_hyd_rate[ha] = exp_smooth(v.remote_hyd_rate[ha], 0.0f, 9.0f, dt);
-                    }
-                }
-            }
+            const auto& loco = v.last_loco;
             v.last_gravel_scrub = loco.gravel_scrub;
+            v.last_lateral_skid = loco.lateral_skid;
             v.current_speed_mps = length(v.vel);
-            const Vec3 fwd = quat_to_mat3(v.rot).forward();
+            const Vec3 fwd = basis.forward();
             v.yaw = atan2f_fast(fwd.x, fwd.z);
 
-            // Animations (uses live wheel_radius_m so stock <-> custom wheel/track swaps keep exact spin speed!)
             AnimInputSignals asig{};
             asig.wheel_speed_l = loco.wheel_speed_l;
             asig.wheel_speed_r = loco.wheel_speed_r;
             asig.steer_rad = loco.steer_rad;
             asig.live_wheel_radius_m = v.undercarriage.wheel_radius_m;
-            for (int w = 0; w < 4; ++w) asig.susp_comp[w] = col.wheel_comp[w];
+            for (int w = 0; w < 4; ++w) asig.susp_comp[w] = v.last_wheel_comp[w];
             for (uint32_t a = 0; a < kMaxActuators; ++a) {
                 asig.actuator_cmd[a] = local_auth ? eff_ctrl.actuator_cmd[a] : 0.0f;
             }
             asig.speed_norm = clampf(v.current_speed_mps / maxf(v.undercarriage.max_speed_mps, 1.0f), 0.0f, 1.0f);
             asig.sling_pull_local = v.chain.sling_pull_local;
 
-            // Engine sounds hookup (per-blueprint RPM scaling + remote override_rpm + graceful fallback!)
             const float prev_boost = v.last_boost_norm;
             const float rpm_span = maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
             const float combined_load = clampf(maxf(loco.effective_load, v.anim.hydraulic_load_out), 0.0f, 1.0f);
@@ -2016,15 +2295,18 @@ struct VehicleFrameworkWorld {
                 ein.world_pos[1] = static_cast<float>(v.pos.y);
                 ein.world_pos[2] = static_cast<float>(v.pos.z);
                 ein.override_rpm = (!local_auth && v.current_rpm > 1.0f) ? v.current_rpm : 0.0f;
-                ein.override_speed_mps = v.current_speed_mps;
+                const float contact_spd = (v.was_grounded != 0u)
+                    ? maxf(v.current_speed_mps, 0.5f * (absf(loco.wheel_speed_l) + absf(loco.wheel_speed_r)))
+                    : v.current_speed_mps;
+                ein.override_speed_mps = contact_spd;
                 ein.gear_mode = local_auth
                     ? (eff_ctrl.reverse_gear ? 3u : (eff_ctrl.low_range ? 1u : 2u))
                     : static_cast<uint32_t>(v.net_gear <= 3u ? v.net_gear : 2u);
-                // Only muffle engine audio as cab_camera when the LOCAL player is seated inside THIS vehicle!
                 const bool local_player_seated = (v.auth.find_player_seat(local_player_slot) >= 0);
                 ein.cab_camera = (local_player_seated && v.cab_camera) ? 1u : 0u;
                 ein.running_hint = local_auth ? (v.engine_flooded ? 0u : 1u) : ((v.net_flags & 1u) ? 1u : 0u);
                 ein.active = 1u;
+                ein.contact_kind = infer_engine_contact_kind(v.undercarriage, bp.default_contact_kind);
                 audio.update(v.audio_voice_handle, ein);
 
                 DtEngineVoiceTelemetry etel{};
@@ -2034,7 +2316,6 @@ struct VehicleFrameworkWorld {
                     asig.boost_norm = clampf(etel.boost_psi / 22.0f, 0.0f, 1.0f);
                 }
             } else {
-                // Fallback synthetic RPM when engine-sounds mod is not installed (keeps cooling fan & gauges alive!)
                 if (local_auth) {
                     const float target_rpm = v.engine_flooded
                         ? 0.0f
@@ -2044,13 +2325,11 @@ struct VehicleFrameworkWorld {
                     v.current_rpm = exp_smooth(v.current_rpm, target_rpm, 6.0f, dt);
                 }
                 asig.engine_rpm_norm = clampf((v.current_rpm - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
-                asig.boost_norm = clampf(eff_ctrl.throttle * asig.engine_rpm_norm, 0.0f, 1.0f);
+                asig.boost_norm = clampf(v.controls.throttle * asig.engine_rpm_norm, 0.0f, 1.0f);
             }
             v.last_boost_norm = asig.boost_norm;
-            // Suppress duplicate VF BOV when engine-sounds is actively driving utv_turbo_i3 (which has built-in BOV);
-            // retain VF buggy_turbo_flutter_bov.wav cleanly as fallback when engine-sounds is absent.
             if (is_buggy && local_auth && v.audio_voice_handle == 0u
-                && prev_boost > 0.35f && eff_ctrl.throttle < 0.08f && asig.boost_norm < prev_boost - 0.04f) {
+                && prev_boost > 0.35f && v.controls.throttle < 0.08f && asig.boost_norm < prev_boost - 0.04f) {
                 v.sfx_oneshot_mask |= kSfxEvtTurboBov;
             }
 
@@ -2058,19 +2337,17 @@ struct VehicleFrameworkWorld {
             const float tilt_before = v.anim.actuator_val[1];
             v.anim.step_and_apply(bp.anim_rig, bp.arrangement, asig, dt, v.pose);
 
-            // S70 Auto-Level, hydraulic end-stop relief/clonk detection, & coaxial hydraulic cylinder posing
             v.hyd_relief_active = 0u;
             if (is_skidsteer) {
                 const float lift_after = v.anim.actuator_val[0];
                 const float dlift = lift_after - lift_before;
                 if (local_auth && v.op.auto_level != 0u && absf(eff_ctrl.actuator_cmd[1]) < 0.05f && absf(dlift) > 1e-5f) {
-                    // Keep bucket world-level (-lift + tilt = const) as boom raises/lowers
                     v.anim.actuator_val[1] = clampf(
                         v.anim.actuator_val[1] + dlift,
                         bp.anim_rig.actuators[1].min_val,
                         bp.anim_rig.actuators[1].max_val
                     );
-                    const uint32_t p_qa = 6u; // quick_attach part index in init_skidsteer_blueprint
+                    const uint32_t p_qa = 6u;
                     if (p_qa < bp.arrangement.part_count) {
                         v.pose.local_delta[p_qa].rot = quat_from_axis_angle({1.0f, 0.0f, 0.0f}, v.anim.actuator_val[1]);
                     }
@@ -2100,7 +2377,6 @@ struct VehicleFrameworkWorld {
                 apply_undercarriage_visuals(v, bp);
             }
 
-            // Dynamic Jolt StaticCompoundShape rebuild detection (rate-limited ~20 Hz while articulated parts move)
             {
                 bool moved = false;
                 for (uint32_t a = 0u; a < bp.anim_rig.actuator_count && a < 3u; ++a) {
@@ -2125,81 +2401,11 @@ struct VehicleFrameworkWorld {
                 }
             }
 
-            // Reset frame chain accumulators after consumption
             v.chain.ext_force_world = {};
             v.chain.ext_torque_world = {};
 
-            // Broadcast 30 Hz MP state packet (unreliable lane — zero HOL blocking on 16p lobbies!)
             if (local_auth && net_send_fn && ((sim_tick + i) & 1u) == 0u) {
                 emit_state_packet(v, loco.steer_rad, loco.wheel_speed_l, loco.wheel_speed_r);
-            }
-        }
-
-        // 2. Pairwise framework vehicle-to-vehicle collision with AABB broadphase.
-        //    Remote & external vehicles act as kinematic obstacles (inv_mass = 0) so we never fight them!
-        Aabb aabbs[kMaxActiveVehicles]{};
-        bool has_aabb[kMaxActiveVehicles]{};
-        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
-            if (!vehicles[i].active || vehicles[i].blueprint_idx >= blueprint_count) continue;
-            const auto& bp = blueprints[vehicles[i].blueprint_idx];
-            aabbs[i] = compute_vehicle_world_aabb(bp.collision, vehicles[i].pose, vehicles[i].pos, quat_to_mat3(vehicles[i].rot));
-            has_aabb[i] = true;
-        }
-        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
-            if (!has_aabb[i]) continue;
-            const auto& bp_a = blueprints[vehicles[i].blueprint_idx];
-            const bool dyn_a = (bp_a.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL)
-                            && (vehicles[i].auth.active_controller() == local_player_slot);
-            for (uint32_t j = i + 1u; j < kMaxActiveVehicles; ++j) {
-                if (!has_aabb[j]) continue;
-                if (!aabb_overlaps(aabbs[i], aabbs[j])) continue;
-                const auto& bp_b = blueprints[vehicles[j].blueprint_idx];
-                const bool dyn_b = (bp_b.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL)
-                                && (vehicles[j].auth.active_controller() == local_player_slot);
-                if (!dyn_a && !dyn_b) continue;
-                const Vec3d ca_ctr{vehicles[i].pos.x, vehicles[i].pos.y + 0.75, vehicles[i].pos.z};
-                const Vec3d cb_ctr{vehicles[j].pos.x, vehicles[j].pos.y + 0.75, vehicles[j].pos.z};
-                const float ma = dyn_a ? vehicles[i].undercarriage.mass_kg : 0.0f;
-                const float mb = dyn_b ? vehicles[j].undercarriage.mass_kg : 0.0f;
-                Vec3 va_tmp = vehicles[i].vel;
-                Vec3 vb_tmp = vehicles[j].vel;
-                Vec3d ca{}, cb{};
-                if (resolve_vehicle_pair_collision(
-                        ca_ctr, bp_a.collision.bounding_radius_m * 0.72f, ma, va_tmp, ca,
-                        cb_ctr, bp_b.collision.bounding_radius_m * 0.72f, mb, vb_tmp, cb)) {
-                    // Bound positional correction by actual tight OBB-projected AABB overlap so flat
-                    // rotorcraft/wide chassis never produce bloated 3D sphere catapults.
-                    const float ov_x = minf(aabbs[i].max_pt.x, aabbs[j].max_pt.x) - maxf(aabbs[i].min_pt.x, aabbs[j].min_pt.x);
-                    const float ov_y = minf(aabbs[i].max_pt.y, aabbs[j].max_pt.y) - maxf(aabbs[i].min_pt.y, aabbs[j].min_pt.y);
-                    const float ov_z = minf(aabbs[i].max_pt.z, aabbs[j].max_pt.z) - maxf(aabbs[i].min_pt.z, aabbs[j].min_pt.z);
-                    const float max_ov = maxf(0.0f, minf(ov_x, minf(ov_y, ov_z)));
-                    auto clamp_corr = [&](Vec3d& c, Vec3& vel_io, const VehicleInstance& vi) {
-                        const float clen = sqrtf_fast(static_cast<float>(c.x * c.x + c.y * c.y + c.z * c.z));
-                        if (clen > max_ov && clen > 1e-5f) {
-                            const double s = static_cast<double>(max_ov / clen);
-                            c.x *= s; c.y *= s; c.z *= s;
-                        }
-                        // Never shove ground vehicles downward into terrain (e.g. helicopter hovering overhead).
-                        const bool near_ground = (vi.was_grounded != 0u)
-                            || (static_cast<float>(vi.pos.y) <= vi.last_ground_y + 1.5f);
-                        if (near_ground && c.y < 0.0) {
-                            c.y = 0.0;
-                            if (vel_io.y < 0.0f) vel_io.y = 0.0f;
-                        }
-                    };
-                    if (dyn_a) {
-                        clamp_corr(ca, va_tmp, vehicles[i]);
-                        if (length(va_tmp - vehicles[i].vel) > 1.5f) vehicles[i].sfx_oneshot_mask |= kSfxEvtChassisImpact;
-                        vehicles[i].pos = vehicles[i].pos + ca;
-                        vehicles[i].vel = va_tmp;
-                    }
-                    if (dyn_b) {
-                        clamp_corr(cb, vb_tmp, vehicles[j]);
-                        if (length(vb_tmp - vehicles[j].vel) > 1.5f) vehicles[j].sfx_oneshot_mask |= kSfxEvtChassisImpact;
-                        vehicles[j].pos = vehicles[j].pos + cb;
-                        vehicles[j].vel = vb_tmp;
-                    }
-                }
             }
         }
     }
@@ -2306,6 +2512,7 @@ struct VehicleFrameworkWorld {
             const auto& bp = blueprints[v.blueprint_idx];
             v.rot = restored_rot;
             v.yaw = restored_yaw;
+            v.snap_render_pose();
             v.last_ground_y = live_gy;
             v.was_grounded = restored_grounded;
             v.adopted_from_disconnect = rec.adopted_from_disconnect ? 1u : 0u;
