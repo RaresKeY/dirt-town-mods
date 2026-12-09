@@ -609,7 +609,8 @@ void ensure_loaded() {
     state.save_failed = 0u;
     state.opt_enabled = 1u;
     state.stats_enabled = 0u;
-    state.heavy_shaders_loaded = (GetModuleHandleA("heavy_shaders.dll") != nullptr) ? 1u : 0u;
+    state.heavy_shaders_loaded = (GetModuleHandleA("heavy_shaders.dll") != nullptr
+        || GetModuleHandleA("visual_overhaul.dll") != nullptr) ? 1u : 0u;
 
     bool has_config = false;
     bool config_disabled = dt_outline::kDefaultOutlinesDisabled;

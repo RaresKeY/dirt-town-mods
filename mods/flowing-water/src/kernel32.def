@@ -1,0 +1,16 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DisableThreadLibraryCalls
+    GetEnvironmentVariableA
+    CreateFileW
+    ReadFile
+    WriteFile
+    CloseHandle
+    GetFileAttributesW
+    MoveFileExW
+    VirtualAlloc
+    VirtualFree
+    QueryPerformanceCounter
+    QueryPerformanceFrequency
+    CreateThread
+    WaitForSingleObject

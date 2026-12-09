@@ -67,12 +67,12 @@ static void test_persistence_and_bounds_fallback() {
     SavedFullscreenV1 v1{kSizeFileVersionV1, {3440, 1440}};
     FullscreenPref pref{};
     assert(parse_saved_fullscreen(&v1, sizeof(v1), pref));
-    assert(pref.size == Size{3440, 1440} && pref.refresh_mhz == 0u);
+    assert((pref.size == Size{3440, 1440} && pref.refresh_mhz == 0u));
 
     // V2 with explicit refresh rate.
     SavedFullscreenV2 v2{kSizeFileVersionV2, {2560, 1440}, 165000u};
     assert(parse_saved_fullscreen(&v2, sizeof(v2), pref));
-    assert(pref.size == Size{2560, 1440} && pref.refresh_mhz == 165000u);
+    assert((pref.size == Size{2560, 1440} && pref.refresh_mhz == 165000u));
 
     // Reject corrupt version/size.
     SavedFullscreenV2 bad{99u, {2560, 1440}, 60000u};
@@ -80,9 +80,9 @@ static void test_persistence_and_bounds_fallback() {
 
     // Available bounds fallback: usable -> desktop -> current window.
     DisplayMode desk{1, 0, {2560, 1440}, 1.0f, 144.0f, 144, 1, nullptr};
-    assert(resolve_available_size(true, {2560, 1400}, &desk, {1280, 720}, 8, 8, 32, 8) == Size{2544, 1360});
-    assert(resolve_available_size(false, {}, &desk, {1280, 720}, 8, 8, 32, 8) == Size{2544, 1400});
-    assert(resolve_available_size(false, {}, nullptr, {1280, 720}, 8, 8, 32, 8) == Size{1280, 720});
+    assert((resolve_available_size(true, {2560, 1400}, &desk, {1280, 720}, 8, 8, 32, 8) == Size{2544, 1360}));
+    assert((resolve_available_size(false, {}, &desk, {1280, 720}, 8, 8, 32, 8) == Size{2544, 1400}));
+    assert((resolve_available_size(false, {}, nullptr, {1280, 720}, 8, 8, 32, 8) == Size{1280, 720}));
 }
 
 int main() {

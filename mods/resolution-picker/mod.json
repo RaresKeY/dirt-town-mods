@@ -4,6 +4,10 @@
   "name": "Dirt Town Resolution Picker",
   "version": "0.4.0",
   "summary": "Adds a Settings -> Graphics -> Resolution selector supporting fullscreen display modes (persisted to settings.fullscreen.dat) and centered windowed presets.",
+  "multiplayer": {
+    "scope": "client_only",
+    "note": "Local display resolution and refresh-rate selector only; safe in any lobby."
+  },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

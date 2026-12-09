@@ -1,0 +1,71 @@
+{
+  "schema": 2,
+  "id": "flowing-water",
+  "name": "Dirt Town Flowing Water",
+  "version": "1.0.0",
+  "summary": "Classic 2D flowing water shader & seamless 512x512 procedural 2D wave/caustic/foam texture for Dirt Town rivers, creeks, culverts, ponds, and ocean. Uses Valve-style 2-phase UV flow advection driven by Dirt Town's simulated 2D flow field, perturbed sky reflections, crisp sun sparkles, shallow underwater caustics, animated shore & rapids foam, and zero-reload live presets. Fully compatible with Visual Overhaul, Heavy Shaders, Materials, DLSS, FSR, and Outlines.",
+  "multiplayer": {
+    "scope": "client_only",
+    "note": "Client-side flowing water shader and procedural wave textures only; safe in any lobby."
+  },
+  "steam_app_id": "5275590",
+  "steam_build_id": "27184849",
+  "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+  "supported_steam_builds": [
+    "27184849",
+    "27140130"
+  ],
+  "supported_exe_sha256": [
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+  ],
+  "plugin": {
+    "dll": "flowing_water.dll",
+    "abi_version": 1,
+    "priority": 36
+  },
+  "shader_pack": {
+    "patches_dir": "patches",
+    "priority": 115
+  },
+  "conflicts": [],
+  "providers": [],
+  "media": {
+    "banner": "media/banner.png",
+    "cover": "media/cover.png",
+    "gallery": [
+      {
+        "path": "media/shot-01.png",
+        "caption": "Classic 2D Flow (Default) — Dual-Phase Ripples, Voronoi Caustics & Bank Lace"
+      },
+      {
+        "path": "media/shot-02.png",
+        "caption": "Stylized Retro 2D — Classic Stepped Voronoi Web & Crisp Cel Shoreline"
+      },
+      {
+        "path": "media/shot-03.png",
+        "caption": "Flower Hill River Vista — Coexisting with Visual Overhaul & Outlines"
+      },
+      {
+        "path": "media/shot-04.png",
+        "caption": "Zero-Reload Live Controls in MOD SETTINGS -> FLOWING WATER"
+      }
+    ],
+    "comparisons": [
+      {
+        "title": "Stock vs Classic 2D Flow (Flower Hill River)",
+        "before": "media/cmp-01-before.png",
+        "after": "media/cmp-01-after.png",
+        "before_label": "Stock",
+        "after_label": "Classic 2D Flow"
+      },
+      {
+        "title": "Stock vs Stylized Retro 2D (Flower Hill River)",
+        "before": "media/cmp-01-before.png",
+        "after": "media/cmp-02-after.png",
+        "before_label": "Stock",
+        "after_label": "Stylized Retro 2D"
+      }
+    ]
+  }
+}

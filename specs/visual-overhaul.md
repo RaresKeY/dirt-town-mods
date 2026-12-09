@@ -1,0 +1,74 @@
+# Visual Overhaul Spec (`mods/visual-overhaul/`)
+
+## 1. Scope & Clean-Room Ownership
+
+Unified freestanding Win64 runtime plugin + multi-lane shader pack (`mods/visual-overhaul/` → `visual_overhaul.dll`, schema `2`, plugin priority `38`, shader-pack priority `110`, conflicts with `materials` and `heavy-shaders`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`.
+
+- **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas into three independent shader lanes (`shaders/`, `shaders_clean/`, `shaders_procedural/`) alongside user-editable TOML presets (`presets/*.toml`).
+- **Clean-room embedded screen-space passes**: all four SM 6.2 HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) compile via DXC at build time and embed directly into `visual_overhaul.dll`.
+
+## 2. Shared Interface Contracts
+
+### `VisualParams` (`cb3, space3`, 64 bytes)
+Byte-for-byte identical layout to `HeavyParams` (`hp_weights`, `hp_extra`, `hp_fade_world`, `hp_fade_detail`) pushed to fragment uniform slot `3` via a lock-free seqlock `LiveParamsSnapshot` + per-command-buffer `ParamsPushCache`, so both `shaders/` (Heavy) and `shaders_clean/` (1K Clean) share one uniform buffer:
+
+| Offset | Field | Meaning |
+|---|---|---|
+| `0` | `master_enable` | `0.0` (Off) or `1.0` (On) |
+| `4` | `wear_strength` | `0.0` (Off or non-Heavy vehicles), `0.55` (Subtle), `1.0` (Standard), `1.45` (Heavy) |
+| `8` | `glass_strength` | `0.0` (Off or Stock vehicles) or `1.0` (On) |
+| `12` | `pbr_relight` | `0.0` (Off or Stock vehicles) or `1.0` (Heavy or 1K Clean vehicles) |
+| `16` | `world_strength` | `0.0` (Stock/Procedural world) or `1.0` (any 1K PBR ground/particles/foliage active) |
+| `20` | `outline_interior` | `1.0` (Stock or Low + Auto quality scaling) or `0.45` (Editorial Polish) |
+| `24` | `spec_strength` | User-tunable specular strength `[0.0..1.5]`, `1.0` default |
+| `28` | `grass_strength` | `0.0` (Off / Stock / Hidden) or `1.0` (`v5 3D Blades` or `Tileable 1K`) |
+| `32..63` | Fade & LOD curves | Quality-scaled `world_fade_{near,far}`, `hex_lod_{near,far}`, `grass_fade_{near,far}`, `wear_fade_far`, `particle_fade_far` |
+
+### Inter-Mod Services
+- **Publishes `"dt.heavy_shaders"` v1** ([dt_heavy_shaders_api.h](../sdk/dt_heavy_shaders_api.h)): lock-free atomic `is_outline_polish_active()` returning `1` iff `master_enable != 0 && outline_mode == outline_editorial && (quality_scaling != qs_auto || live_quality >= 1)` so `outlines.dll` switches live between Editorial polish and fast 0-copy pipelines.
+- **Queries `"dt.vehicle_opt"` v1/v2** ([dt_vehicle_opt_api.h](../sdk/dt_vehicle_opt_api.h)): binds baked-bevel Texture2DArray on `+3` samplers and cooperates with `vehicle-optimization` (`is_visual_overhaul_path()` pass-through in `vehicle_opt_core.cpp`).
+
+## 3. Multi-Lane Shader Composer & Built-In / Custom Presets
+
+### Per-Category Routing (`resolve_shader_lane`)
+When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When `master_enable != 0`:
+- **Vehicles** (`mesh*`, `part*`, `skin_vs`, `tube_vs`, `skin_tex*`, `mesh_glass*`): `Heavy PBR + Wear` → `shaders/` (+ GeoVert8), `1K Clean PBR` → `shaders_clean/` (no GeoVert8), `Stock` → Stock.
+- **Ground & Terrain** (`terrain*`, `rock_fs`, `sheet_fs`): `1K PBR` → `shaders/`, `Procedural` → `shaders_procedural/`, `Stock` → Stock.
+- **Particles & Soil** (`clod*`, `clump_vs`, `grain*`, `g_grain_fs`, `dust_fs`): `1K PBR` → `shaders/`, `Procedural` → `shaders_procedural/`, `Stock` → Stock.
+- **Foliage & Trees** (`tree*`, `log_fs`): `1K PBR` → `shaders/`, `Stock` → Stock.
+- **Grass** (`grass_vs`, `grass_fs`, `grass_tuft_fs`): `v5 3D Blades` → `shaders/` (`grass_vs` + `grass_fs` + `grass_tuft_fs`), `Tileable 1K` → `shaders_clean/` (`grass_fs` + `grass_tuft_fs`, keeping stock `grass_vs`), `Stock` → Stock, `Disabled (Hidden / +FPS)` → Stock shaders + draw-skip.
+- **Outline Polish** (`outline_fs`): `Editorial` → `shaders/outline_fs.dxil`, `Stock` → Stock.
+- **External User Packs**: scans `<game_dir>/mods/<pack>/mod.toml` (strictly skipping `materials`, `heavy-shaders`, `vehicle-optimization`, `visual-overhaul`, disabled sibling mods, and `mod.json`-only folders).
+
+### Built-In & Custom Presets
+- Built-in presets: `Full Heavy` *(default)*, `Clean 1K (Light)`, `Target Look`, `Vehicles + AO`, `Procedural (0 VRAM)`, `Performance (No Grass)`, `Stock (Off)`, `Custom`.
+- Dynamic user presets: loads up to 16 custom `.toml` files from `<mod_dir>/presets/*.toml` (ships with `clean-meadow.toml`, `heavy-industrial.toml`, `performance-no-grass.toml`, `procedural-zero-vram.toml`).
+- Atomic persistence to `<game_dir>/dt_visual_overhaul.toml` with automatic one-way fallback import from `dt_heavy_shaders.toml` or `dt_materials.toml` when `dt_visual_overhaul.toml` is absent, and `DT_VISUAL_OVERHAUL=<preset>` launch lock.
+
+## 4. True Dynamic VRAM & GPU Unloading
+
+- **Material Atlas (`materials.dtmat`)**: `any_atlas_category_active(cfg, external_atlas)` gates startup background prefetch (`start_atlas_prefetch`). During frame-boundary shader reloads (`perform_safe_frame_boundary_reload`), after `SDL_WaitForGPUIdle` and `ReloadSceneShaders`, if `!any_atlas_category_active(...)`, GPU atlas textures and samplers are released immediately (`release_atlas_gpu(atlas, false)`) and `"Released GPU material atlas (0 MiB VRAM)"` is logged. Re-enabling any 1K PBR category lazily re-uploads `materials.dtmat`.
+- **GTAO Render Targets**: whenever `resolve_gtao_mode(cfg, live_q) == gtao_off` (or all Pass D strengths are zero), all 5 `RGBA16F` render targets are immediately released (`release_gtao_targets`) and `"Released GTAO render targets (0 MiB VRAM)"` is logged (0.00 ms Pass D).
+- **GeoVert8 Geometry Analysis**: `upload_mesh_ib_hook` and `create_shader_hook` skip CPU geometry baking, dummy GeoVert8 VB allocation, and vertex input slot extension whenever `!is_geo_bake_active(cfg)` (`master_enable == 0 || vehicles != veh_heavy`).
+
+## 5. Grass: Disabled (Hidden / +FPS) Draw-Skip Invariants
+
+- `read_shader_hook` classifies stems via `classify_pending_grass_stem()`: sets `g_pending_grass_vs = 1` on `"grass_vs"` (clears on any other `*_vs` such as `"scrub_vs"`), and sets `g_pending_grass_tuft_fs = 1` on `"grass_tuft_fs"` (clears on any other `*_fs` such as `"grass_fs"`).
+- `create_shader_hook` consumes the respective pending flag into `grass_vs_shaders` / `grass_tuft_fs_shaders`.
+- `create_pipeline_hook` sets `PipelineTrackInfo::is_grass_pipeline = (vs_is_grass || fs_is_grass_tuft) ? 1 : 0`. Because `scrub_vs + grass_fs` has neither flag set, bushes, shrubs, and flowers are never hidden.
+- `bind_pipeline_hook` records `is_grass_pipeline` on the active pass entry in `PassBindTracker`.
+- Hooked `SDL_DrawGPUPrimitives`, `SDL_DrawGPUIndexedPrimitives`, and `SDL_DrawGPUPrimitivesIndirect` check `g_grass_hidden_live` (relaxed atomic fast path) and `passes.is_grass_bound(pass)`, skipping tracked grass draw calls at `0.00 ms` GPU cost. The embedded GTAO composite calls `g_orig_draw_primitives` directly.
+- Switching `Stock <-> Disabled (Hidden / +FPS)` requires zero shader reload (`needs_shader_reload == false`).
+
+## 6. Compact Synchronized UI & Dual-Build Hooks
+
+- **Settings → Graphics**: 5 compact rows (`Visual Overhaul` Preset, `Master Enable`, `Vehicles`, `Grass`, `GTAO & Contact`).
+- **MOD SETTINGS → VISUAL OVERHAUL**: 2 header rows (`Preset`, `Section`: `Overview` / `Vehicles & Materials` / `World & Grass` / `Lighting & Post`) + 5–6 section rows + 1 compact read-only dynamic resource status line (`Atlas: ... | GTAO: ... | Grass: ...`).
+
+| Hook / Patch | Type | Build `27184849` | Build `27140130` |
+|---|---|---|---|
+| `UploadMeshToGPU -> UploadBuffer` (VB, IB) | `hook_call` (chained) | `0xBF6AEE`, `0xBF6B14 -> 0x13563C0` | `0xBB0F6E`, `0xBB0F94 -> 0x12E3580` |
+| `ReadShader` (×2) | `hook_call` (chained) | `0x1358117`, `0x135824D -> 0x13577C0` | `0x12E5137`, `0x12E525D -> 0x12E47E0` |
+| `ScenePost` (pre-post GTAO + renderer capture) | `hook_call` (chained) | `0xC2B051 -> 0xC11570` | `0xBE46F7 -> 0xBCBC90` |
+| `ImGui::Render` (×4, frame-boundary reload) | `hook_call` (chained) | `0x7BF612`, `0x7CB05A`, `0x82FF5E`, `0x842363 -> 0x18152F0` | `0x78E8F2`, `0x798BDA`, `0x7F7508`, `0x8083B3 -> 0x17A1FB0` |
+| SDL3 GPU thunks (12 chained hooks incl. 3 DrawGPU) | `hook_sdl_thunk` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |

@@ -10,8 +10,8 @@
 
 namespace dt_mv {
 
-inline constexpr uint32_t kMaxCustomRigidDraws = 512u;
-inline constexpr uint32_t kCustomSlotCount = 1024u; // Power-of-two >= 2 * kMaxCustomRigidDraws
+inline constexpr uint32_t kMaxCustomRigidDraws = 2048u;
+inline constexpr uint32_t kCustomSlotCount = 4096u; // Power-of-two >= 2 * kMaxCustomRigidDraws
 inline constexpr uint32_t kStrideStock28 = 28u;
 inline constexpr uint32_t kStrideVertex32 = 32u;
 inline constexpr double kMaxCustomJumpMetersSq = 64.0 * 64.0; // Reject >64m single-frame teleport smears

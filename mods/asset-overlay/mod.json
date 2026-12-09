@@ -4,6 +4,10 @@
   "name": "Dirt Town Asset & TOML Overlay",
   "version": "0.2.0",
   "summary": "Non-destructive data.pack loose-file override, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merger, in-memory [[site_edit]] patching, and unknown-build AOB survival mode; exposes the dt.asset_overlay v1 service API without touching stock data.pack on disk.",
+  "multiplayer": {
+    "scope": "depends",
+    "note": "Depends on loaded overlays: UI, texture, or audio overrides are client-only; gameplay, economy, or site edits should match on all players."
+  },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

@@ -4,6 +4,10 @@
   "name": "In-game Mod Control",
   "version": "0.4.0",
   "summary": "Adds a MODS button and F6 shortcut in Dirt Town. Check which installed mods should run on the next launch.",
+  "multiplayer": {
+    "scope": "client_only",
+    "note": "Local title-screen and F6 mod toggle menu only; safe in any lobby."
+  },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

@@ -1,0 +1,20 @@
+# Dirt Town Visual Overhaul — User-Editable Preset
+name = "Heavy Industrial"
+description = "Heavy PBR + Heavy Edge Wear vehicles, High GTAO with strong contact shadows, 1K PBR world & v5 grass"
+
+[visual_overhaul]
+master = true
+vehicles = "heavy"
+ground = "pbr"
+particles = "pbr"
+foliage = "pbr"
+grass = "v5"
+gtao = "high"
+wear = "heavy"
+glass = true
+outline = "editorial"
+quality_scaling = "auto"
+spec_strength = 1.00
+ao_strength = 1.25
+contact_strength = 1.25
+bounce_strength = 1.00

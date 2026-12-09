@@ -68,9 +68,91 @@ uint8_t resolved_mip_bias_mode() {
     return ui_mode <= dt_fsr::kMipBiasOff ? ui_mode : dt_fsr::kMipBiasBalanced;
 }
 
+constexpr uint32_t kFastSamplerMapCap = 64u;
+constexpr uint32_t kFastSamplerMapMask = kFastSamplerMapCap - 1u;
+struct FastSamplerSlot {
+    void* base;
+    void* clone;
+};
+FastSamplerSlot g_mip_fast_map[kFastSamplerMapCap]{};
+volatile uint32_t g_mip_fast_seq = 0u;
+
+inline uint32_t fast_sampler_hash(void* p) {
+    uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    v ^= v >> 16;
+    v *= 0x45d9f3bu;
+    v ^= v >> 16;
+    return static_cast<uint32_t>(v) & kFastSamplerMapMask;
+}
+
 void update_mip_bias_fast_flag() {
     const uint8_t active = (g_mip_cache.active_slot > 0u && g_mip_cache.entry_count > 0u) ? 1u : 0u;
+    const uint32_t seq = __atomic_load_n(&g_mip_fast_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_mip_fast_seq, seq + 1u, __ATOMIC_RELEASE); // odd = writer active
+    for (uint32_t i = 0u; i < kFastSamplerMapCap; ++i) {
+        g_mip_fast_map[i].base = nullptr;
+        g_mip_fast_map[i].clone = nullptr;
+    }
+    if (active != 0u && g_mip_cache.active_device) {
+        const uint32_t slot_idx = g_mip_cache.active_slot - 1u;
+        for (uint32_t e = 0u; e < g_mip_cache.entry_count; ++e) {
+            const auto& entry = g_mip_cache.entries[e];
+            if (entry.device != g_mip_cache.active_device || !entry.base_sampler)
+                continue;
+            void* clone = entry.clones[slot_idx].sampler;
+            if (!clone)
+                continue;
+            uint32_t h = fast_sampler_hash(entry.base_sampler);
+            for (uint32_t p = 0u; p < kFastSamplerMapCap; ++p) {
+                const uint32_t idx = (h + p) & kFastSamplerMapMask;
+                if (!g_mip_fast_map[idx].base) {
+                    g_mip_fast_map[idx].base = entry.base_sampler;
+                    g_mip_fast_map[idx].clone = clone;
+                    break;
+                }
+            }
+        }
+    }
+    __atomic_store_n(&g_mip_fast_seq, seq + 2u, __ATOMIC_RELEASE); // even = stable
     __atomic_store_n(&g_mip_bias_active, active, __ATOMIC_RELEASE);
+}
+
+inline bool try_substitute_bindings_lockfree(const dt_fsr::SdlGpuTextureSamplerBinding* in, uint32_t count,
+                                             dt_fsr::SdlGpuTextureSamplerBinding* out, bool& out_modified) {
+    const uint32_t s0 = __atomic_load_n(&g_mip_fast_seq, __ATOMIC_ACQUIRE);
+    if ((s0 & 1u) != 0u)
+        return false;
+    bool modified = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        void* smp = in[i].sampler;
+        void* repl = nullptr;
+        if (smp) {
+            uint32_t h = fast_sampler_hash(smp);
+            for (uint32_t p = 0u; p < kFastSamplerMapCap; ++p) {
+                const auto& sl = g_mip_fast_map[(h + p) & kFastSamplerMapMask];
+                if (!sl.base) break;
+                if (sl.base == smp) {
+                    repl = sl.clone;
+                    break;
+                }
+            }
+        }
+        if (repl) {
+            if (!modified) {
+                for (uint32_t k = 0u; k < i; ++k)
+                    out[k] = in[k];
+                modified = true;
+            }
+            out[i] = {in[i].texture, repl};
+        } else if (modified) {
+            out[i] = in[i];
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_mip_fast_seq, __ATOMIC_RELAXED) != s0)
+        return false;
+    out_modified = modified;
+    return true;
 }
 
 bool fxaa_skip_feature_enabled() {
@@ -146,7 +228,7 @@ GAME_ABI void dt_bind_fragment_samplers_hook(void* pass, uint32_t first_slot,
     }
     dt_fsr::SdlGpuTextureSamplerBinding tmp[dt_fsr::kMaxSubstitutedBindings];
     bool modified = false;
-    {
+    if (!try_substitute_bindings_lockfree(bindings, count, tmp, modified)) {
         SamplerLockGuard lock(g_sampler_lock);
         modified = g_mip_cache.substitute_bindings(bindings, count, tmp, dt_fsr::kMaxSubstitutedBindings);
     }

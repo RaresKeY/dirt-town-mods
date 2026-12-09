@@ -1,0 +1,20 @@
+# Dirt Town Visual Overhaul — User-Editable Preset
+name = "Clean Meadow"
+description = "1K Clean PBR vehicles (no edge wear), 1K PBR world, v5 3D grass blades, Fast GTAO, editorial outlines"
+
+[visual_overhaul]
+master = true
+vehicles = "clean"
+ground = "pbr"
+particles = "pbr"
+foliage = "pbr"
+grass = "v5"
+gtao = "fast"
+wear = "off"
+glass = true
+outline = "editorial"
+quality_scaling = "auto"
+spec_strength = 1.00
+ao_strength = 1.00
+contact_strength = 1.00
+bounce_strength = 1.00
