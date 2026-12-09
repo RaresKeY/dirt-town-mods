@@ -13,7 +13,7 @@
  *   Zero overlap with stock machines OR standalone QH-400!
  */
 
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_arrangement.h"
 #include "vf_math.h"
 #include <stdint.h>
@@ -61,6 +61,22 @@ struct ChainHookProfileDef {
                 return false;
         }
         return true;
+    }
+
+    int32_t find_winch_hook() const {
+        for (uint32_t i = 0u; i < hook_count && i < kMaxHooksPerVehicle; ++i) {
+            if (hooks[i].winch_max_len_m > 0.1f) return static_cast<int32_t>(i);
+        }
+        return -1;
+    }
+
+    Vec3d hook_world_pos(uint32_t hook_idx, const ArrangementPose& pose,
+                         const Vec3d& veh_pos, const Mat3& basis) const {
+        if (hook_idx >= hook_count) return veh_pos;
+        const auto& h = hooks[hook_idx];
+        const uint32_t p = (h.parent_part_idx >= 0) ? static_cast<uint32_t>(h.parent_part_idx) : 0u;
+        const Vec3 lp = pose.point_in_vehicle_space(p, h.local_pos);
+        return veh_pos + basis.mul(lp);
     }
 };
 

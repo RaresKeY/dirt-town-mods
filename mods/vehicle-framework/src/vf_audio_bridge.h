@@ -7,7 +7,7 @@
  * like QH-400 Helicopter that provide their own dedicated turbine/rotor audio mixer).
  */
 
-#include "../../../sdk/dt_engine_sounds_api.h"
+#include "dt_engine_sounds_api.h"
 #include "vf_math.h"
 #include <stdint.h>
 

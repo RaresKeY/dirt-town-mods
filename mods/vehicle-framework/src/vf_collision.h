@@ -11,7 +11,7 @@
  *   6. Dynamic attachment tool ground contact (skidsteer bucket / dozer blade scrape & dig load)
  */
 
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_arrangement.h"
 #include "vf_math.h"
 #include <stdint.h>
@@ -211,18 +211,22 @@ struct CollisionProfileDef {
                 d.extents[2] = s.half_extents.y;
                 d.is_capsule = 1u;
             } else if (s.kind == DT_VF_COL_CYLINDER) {
-                // Export flat-ended cylinder as rounded box prism (exact half_height without capsule end-cap bulge)
-                d.extents[0] = s.half_extents.y;
-                d.extents[1] = s.half_extents.x;
-                d.extents[2] = s.half_extents.y;
-                d.is_capsule = 0u;
-                d.convex_radius = minf(s.convex_radius, minf(s.half_extents.x, s.half_extents.y) * 0.5f);
-            } else if (s.kind == DT_VF_COL_SPHERE) {
-                // Approximate sphere as near-zero-length capsule with radius = half_extents.x
-                d.extents[0] = 0.01f;
-                d.extents[1] = s.half_extents.x;
-                d.extents[2] = s.half_extents.x;
+                // Export cylinder as rounded capsule approximation matching radius and axial length
+                const float r = maxf(0.02f, s.half_extents.y);
+                const float half_len = maxf(0.01f, s.half_extents.x - r * 0.25f);
+                d.extents[0] = half_len;
+                d.extents[1] = r;
+                d.extents[2] = r;
                 d.is_capsule = 1u;
+                d.convex_radius = minf(s.convex_radius, r * 0.25f);
+            } else if (s.kind == DT_VF_COL_SPHERE) {
+                // Export sphere as zero-axis capsule with true radius = half_extents.x
+                const float r = maxf(0.02f, s.half_extents.x);
+                d.extents[0] = 0.005f;
+                d.extents[1] = r;
+                d.extents[2] = r;
+                d.is_capsule = 1u;
+                d.convex_radius = r;
             } else if (s.kind == DT_VF_COL_CONVEX_HULL) {
                 d.extents[0] = s.half_extents.x;
                 d.extents[1] = s.half_extents.y;
@@ -281,6 +285,10 @@ struct CollisionContactResult {
     float tool_dig_load = 0.0f; /* Dynamic blade/bucket ground contact resistance [0..1] */
     bool engine_flooded = false;
     float lowest_clearance_m = 999.0f;
+    float max_impact_speed_mps = 0.0f; /* Hard chassis/underbody vertical landing impact speed */
+    Vec3 tool_contact_world{};         /* World position of deepest dynamic tool terrain contact */
+    float tool_contact_pen_m = 0.0f;
+    float tool_contact_speed_mps = 0.0f;
 };
 
 /* Compute world-space AABB enveloping all solid shapes of a vehicle instance. */
@@ -376,9 +384,12 @@ inline CollisionContactResult evaluate_terrain_and_water(
     TerrainHeightFn terrain_fn,
     TerrainHeightFn water_fn,
     void* world_ctx,
-    float live_wheel_radius_m = 0.0f
+    float live_wheel_radius_m = 0.0f,
+    float spring_scale = 1.0f
 ) {
     CollisionContactResult out{};
+    const float k_scale = clampf(spring_scale, 0.35f, 1.75f);
+    const float c_scale = sqrtf_fast(k_scale);
     if (terrain_fn) {
         for (uint32_t i = 0; i < col.probe_count && i < kMaxGroundProbes; ++i) {
             const auto& pr = col.probes[i];
@@ -400,7 +411,12 @@ inline CollisionContactResult evaluate_terrain_and_water(
                     out.wheel_comp[pr.wheel_slot] = comp_norm;
                 }
                 const Vec3 pt_vel = vel + cross(ang_vel, r_w);
-                const float fn = maxf(0.0f, comp * pr.spring_k - pt_vel.y * pr.damper_c);
+                if (comp_norm > 0.85f && -pt_vel.y > out.max_impact_speed_mps) {
+                    out.max_impact_speed_mps = -pt_vel.y;
+                }
+                const float eff_k = (pr.wheel_slot >= 0) ? (pr.spring_k * k_scale) : pr.spring_k;
+                const float eff_c = (pr.wheel_slot >= 0) ? (pr.damper_c * c_scale) : pr.damper_c;
+                const float fn = maxf(0.0f, comp * eff_k - pt_vel.y * eff_c);
                 const Vec3 f{0.0f, fn, 0.0f};
                 out.force_world += f;
                 out.torque_world += cross(r_w, f);
@@ -440,6 +456,15 @@ inline CollisionContactResult evaluate_terrain_and_water(
                 const float speed_h = sqrtf_fast(pt_vel.x * pt_vel.x + pt_vel.z * pt_vel.z);
                 const float dig = clampf(pen * 3.5f * (0.35f + 0.65f * clampf(speed_h / 3.0f, 0.0f, 1.0f)), 0.0f, 1.0f);
                 if (dig > out.tool_dig_load) out.tool_dig_load = dig;
+                if (pen > out.tool_contact_pen_m) {
+                    out.tool_contact_pen_m = pen;
+                    out.tool_contact_speed_mps = speed_h;
+                    out.tool_contact_world = {
+                        static_cast<float>(pos.x + r_w.x),
+                        bottom_y,
+                        static_cast<float>(pos.z + r_w.z),
+                    };
+                }
                 // Damped upward ground reaction prevents bucket tunneling without undamped spring bounce
                 const float fn = clampf(pen * 42000.0f - pt_vel.y * 3800.0f, 0.0f, 65000.0f);
                 out.force_world.y += fn;
@@ -487,6 +512,7 @@ inline CollisionContactResult evaluate_terrain_and_water(
             const float pen = gy - bottom_y;
             if (pen > 0.0f) {
                 const Vec3 pt_vel = vel + cross(ang_vel, r_w);
+                if (-pt_vel.y > out.max_impact_speed_mps) out.max_impact_speed_mps = -pt_vel.y;
                 const float fn = clampf(pen * 52000.0f - pt_vel.y * 4200.0f, 0.0f, 80000.0f);
                 const float fx = clampf(-pt_vel.x * 1600.0f, -fn * 0.65f, fn * 0.65f);
                 const float fz = clampf(-pt_vel.z * 1600.0f, -fn * 0.65f, fn * 0.65f);

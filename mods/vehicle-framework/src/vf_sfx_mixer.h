@@ -104,11 +104,14 @@ struct LoopVoice {
     double phase = 0.0;
     float cur_gain = 0.0f;
     float target_gain = 0.0f;
-    float pitch = 0.0f;
+    float pitch = 1.0f;
+    float cur_pan = 0.0f;    // [-1 = left, +1 = right]
+    float target_pan = 0.0f;
 
-    float step() {
+    void step_stereo(float& out_l, float& out_r) {
         cur_gain += (target_gain - cur_gain) * 0.0045f; // ~4.6 ms zipper-free smoothing at 48 kHz
-        if (!clip.samples || clip.count < 2u || cur_gain <= 0.0004f) return 0.0f;
+        cur_pan  += (target_pan  - cur_pan)  * 0.0035f;
+        if (!clip.samples || clip.count < 2u || cur_gain <= 0.0004f) return;
         const uint32_t i0 = static_cast<uint32_t>(phase) % clip.count;
         const uint32_t i1 = (i0 + 1u) % clip.count;
         const float frac = static_cast<float>(phase - static_cast<double>(static_cast<uint32_t>(phase)));
@@ -118,7 +121,11 @@ struct LoopVoice {
         if (phase >= static_cast<double>(clip.count)) {
             phase -= static_cast<double>(clip.count);
         }
-        return (s0 + (s1 - s0) * frac) * cur_gain;
+        const float sample = (s0 + (s1 - s0) * frac) * cur_gain;
+        // Equal-power stereo pan law (pan in [-1..+1])
+        const float a = (dt_vf::clampf(cur_pan, -1.0f, 1.0f) + 1.0f) * (dt_vf::kHalfPi * 0.5f);
+        out_l += sample * dt_vf::cosf_fast(a);
+        out_r += sample * dt_vf::sinf_fast(a);
     }
 };
 
@@ -126,30 +133,37 @@ struct OneShotVoice {
     WavClip clip{};
     double phase = 0.0;
     float gain = 0.0f;
-    float pitch = 0.0f;
+    float pitch = 1.0f;
+    float gain_l = 0.7071f;
+    float gain_r = 0.7071f;
     uint8_t active = 0u;
 
-    void start(const WavClip& c, float g, float p = 1.0f) {
+    void start(const WavClip& c, float g, float p = 1.0f, float pan = 0.0f) {
         if (!c.samples || c.count < 2u || g <= 0.001f) return;
         clip = c;
         phase = 0.0;
         gain = dt_vf::clampf(g, 0.0f, 1.5f);
         pitch = dt_vf::clampf(p, 0.55f, 1.65f);
+        const float a = (dt_vf::clampf(pan, -1.0f, 1.0f) + 1.0f) * (dt_vf::kHalfPi * 0.5f);
+        gain_l = gain * dt_vf::cosf_fast(a);
+        gain_r = gain * dt_vf::sinf_fast(a);
         active = 1u;
     }
 
-    float step() {
-        if (!active || !clip.samples) return 0.0f;
+    void step_stereo(float& out_l, float& out_r) {
+        if (!active || !clip.samples) return;
         const uint32_t i0 = static_cast<uint32_t>(phase);
         if (i0 + 1u >= clip.count) {
             active = 0u;
-            return 0.0f;
+            return;
         }
         const float frac = static_cast<float>(phase - static_cast<double>(i0));
         const float s0 = static_cast<float>(clip.samples[i0]) * (1.0f / 32768.0f);
         const float s1 = static_cast<float>(clip.samples[i0 + 1u]) * (1.0f / 32768.0f);
         phase += static_cast<double>(pitch);
-        return (s0 + (s1 - s0) * frac) * gain;
+        const float s = (s0 + (s1 - s0) * frac);
+        out_l += s * gain_l;
+        out_r += s * gain_r;
     }
 };
 
@@ -166,6 +180,25 @@ inline float sfx_distance_atten(float dist_m, float min_dist_m, float max_dist_m
     return dt_vf::clampf(a, 0.0f, 1.0f);
 }
 
+/* Compute equal-power 3D stereo pan [-1=left, +1=right] from camera world position & yaw.
+ * Dirt Town camera yaw: forward = (-sin(yaw), 0, -cos(yaw)) or (+sin, +cos); right = (+cos(yaw), 0, -sin(yaw)). */
+inline float sfx_stereo_pan(const dt_vf::Vec3d& emitter_w, const dt_vf::Vec3d& cam_w,
+                            float cam_yaw_rad, bool in_cab) {
+    const float dx = static_cast<float>(emitter_w.x - cam_w.x);
+    const float dz = static_cast<float>(emitter_w.z - cam_w.z);
+    const float dist_xz = dt_vf::sqrtf_fast(dx * dx + dz * dz);
+    if (dist_xz < 0.15f) return 0.0f;
+    // Canonical Dirt Town camera right vector in XZ plane: (cos(yaw), -sin(yaw)) when forward = (-sin, -cos)
+    // Note: in right-handed +X left / +Y up / +Z forward, audio RIGHT ear is -X at yaw=0 -> (-cos(yaw), +sin(yaw)).
+    const float right_x = -dt_vf::cosf_fast(cam_yaw_rad);
+    const float right_z =  dt_vf::sinf_fast(cam_yaw_rad);
+    float pan = (dx * right_x + dz * right_z) / dist_xz;
+    // Soften extreme panning inside cab or within 1 m so audio stays natural
+    const float near_scale = dt_vf::clampf(dist_xz / 1.2f, 0.25f, 1.0f);
+    pan *= in_cab ? (0.42f * near_scale) : (0.88f * near_scale);
+    return dt_vf::clampf(pan, -0.92f, 0.92f);
+}
+
 using LoadSfxFileFn = void* (*)(const char* rel_path, size_t* out_size, void* user_ctx);
 using FreeSfxFileFn = void (*)(void* ptr, void* user_ctx);
 
@@ -178,8 +211,57 @@ struct VehicleSfxMixer {
 
     WavClip skid_clips[dt_vf::kSkidSteerSfxCount]{};
     WavClip buggy_clips[dt_vf::kBuggySfxCount]{};
+    float skid_gain_ovr[dt_vf::kSkidSteerSfxCount]{};
+    float skid_min_d_ovr[dt_vf::kSkidSteerSfxCount]{};
+    float skid_max_d_ovr[dt_vf::kSkidSteerSfxCount]{};
+    float buggy_gain_ovr[dt_vf::kBuggySfxCount]{};
+    float buggy_min_d_ovr[dt_vf::kBuggySfxCount]{};
+    float buggy_max_d_ovr[dt_vf::kBuggySfxCount]{};
+    bool cue_ovr_init = false;
     bool skid_loaded = false;
     bool buggy_loaded = false;
+
+    void ensure_cue_defaults() {
+        if (cue_ovr_init) return;
+        cue_ovr_init = true;
+        for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
+            skid_gain_ovr[i]  = dt_vf::kSkidSteerSfxCues[i].gain;
+            skid_min_d_ovr[i] = dt_vf::kSkidSteerSfxCues[i].min_dist_m;
+            skid_max_d_ovr[i] = dt_vf::kSkidSteerSfxCues[i].max_dist_m;
+        }
+        for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
+            buggy_gain_ovr[i]  = dt_vf::kBuggySfxCues[i].gain;
+            buggy_min_d_ovr[i] = dt_vf::kBuggySfxCues[i].min_dist_m;
+            buggy_max_d_ovr[i] = dt_vf::kBuggySfxCues[i].max_dist_m;
+        }
+    }
+
+    /* Apply runtime gain & distance attenuation overrides parsed from pack *_audio.toml. */
+    void apply_toml_config(bool is_skid, const dt_vf::VfPackAudioConfig& cfg) {
+        ensure_cue_defaults();
+        for (uint32_t oi = 0u; oi < cfg.sfx_count && oi < dt_vf::VfPackAudioConfig::kMaxSfxOverrides; ++oi) {
+            const auto& ov = cfg.sfx[oi];
+            if (is_skid) {
+                for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
+                    if (dt_vf::cstr_eq(ov.id, dt_vf::kSkidSteerSfxCues[i].id)) {
+                        if (ov.has_gain) skid_gain_ovr[i] = ov.gain;
+                        if (ov.has_min_dist) skid_min_d_ovr[i] = ov.min_dist_m;
+                        if (ov.has_max_dist) skid_max_d_ovr[i] = ov.max_dist_m;
+                        break;
+                    }
+                }
+            } else {
+                for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
+                    if (dt_vf::cstr_eq(ov.id, dt_vf::kBuggySfxCues[i].id)) {
+                        if (ov.has_gain) buggy_gain_ovr[i] = ov.gain;
+                        if (ov.has_min_dist) buggy_min_d_ovr[i] = ov.min_dist_m;
+                        if (ov.has_max_dist) buggy_max_d_ovr[i] = ov.max_dist_m;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     LoopVoice loops[LOOP_COUNT]{};
     OneShotVoice oneshots[kMaxOneShots]{};
@@ -249,39 +331,44 @@ struct VehicleSfxMixer {
     }
 
     void begin_frame_targets() {
+        ensure_cue_defaults();
         for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
             loops[i].target_gain = 0.0f;
             loops[i].pitch = 1.0f;
+            loops[i].target_pan = 0.0f;
         }
     }
 
-    void accumulate_loop(LoopChannel ch, float gain, float pitch = 1.0f) {
+    void accumulate_loop(LoopChannel ch, float gain, float pitch = 1.0f, float pan = 0.0f) {
         if (ch >= LOOP_COUNT || gain <= 0.001f) return;
         if (gain > loops[ch].target_gain) {
             loops[ch].target_gain = dt_vf::clampf(gain, 0.0f, 1.0f);
             loops[ch].pitch = pitch;
+            loops[ch].target_pan = dt_vf::clampf(pan, -1.0f, 1.0f);
         }
     }
 
-    void trigger_skid_oneshot(SkidSfxId id, float dist_m, bool in_cab, float intensity = 1.0f, float pitch = 1.0f) {
+    void trigger_skid_oneshot(SkidSfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
+                              float pitch = 1.0f, float pan = 0.0f) {
         if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kSkidSteerSfxCount) return;
+        ensure_cue_defaults();
         ensure_skid_loaded();
-        const auto& desc = dt_vf::kSkidSteerSfxCues[id];
-        const float atten = sfx_distance_atten(dist_m, desc.min_dist_m, desc.max_dist_m, in_cab);
-        const float g = desc.gain * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
+        const float atten = sfx_distance_atten(dist_m, skid_min_d_ovr[id], skid_max_d_ovr[id], in_cab);
+        const float g = skid_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[next_oneshot_slot].start(skid_clips[id], g, pitch);
+        oneshots[next_oneshot_slot].start(skid_clips[id], g, pitch, pan);
         next_oneshot_slot = (next_oneshot_slot + 1u) % kMaxOneShots;
     }
 
-    void trigger_buggy_oneshot(BuggySfxId id, float dist_m, bool in_cab, float intensity = 1.0f, float pitch = 1.0f) {
+    void trigger_buggy_oneshot(BuggySfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
+                               float pitch = 1.0f, float pan = 0.0f) {
         if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kBuggySfxCount) return;
+        ensure_cue_defaults();
         ensure_buggy_loaded();
-        const auto& desc = dt_vf::kBuggySfxCues[id];
-        const float atten = sfx_distance_atten(dist_m, desc.min_dist_m, desc.max_dist_m, in_cab);
-        const float g = desc.gain * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
+        const float atten = sfx_distance_atten(dist_m, buggy_min_d_ovr[id], buggy_max_d_ovr[id], in_cab);
+        const float g = buggy_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[next_oneshot_slot].start(buggy_clips[id], g, pitch);
+        oneshots[next_oneshot_slot].start(buggy_clips[id], g, pitch, pan);
         next_oneshot_slot = (next_oneshot_slot + 1u) % kMaxOneShots;
     }
 
@@ -324,6 +411,30 @@ struct VehicleSfxMixer {
         return false;
     }
 
+    void render_pcm16_stereo(int16_t* out_lr, uint32_t frames) {
+        if (!out_lr || frames == 0u) return;
+        if (output_muted) {
+            for (uint32_t i = 0u; i < frames * 2u; ++i) out_lr[i] = 0;
+            current_master_gain = 0.0f;
+            return;
+        }
+        for (uint32_t i = 0u; i < frames; ++i) {
+            // Smooth master gain transitions (~3.5 ms @ 48 kHz) to prevent clicks.
+            current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
+            float mix_l = 0.0f;
+            float mix_r = 0.0f;
+            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].step_stereo(mix_l, mix_r);
+            for (uint32_t o = 0u; o < kMaxOneShots; ++o) oneshots[o].step_stereo(mix_l, mix_r);
+            mix_l *= current_master_gain;
+            mix_r *= current_master_gain;
+            // Soft tanh-like limiter preventing hard digital clipping
+            mix_l = mix_l / (1.0f + dt_vf::absf(mix_l) * 0.35f);
+            mix_r = mix_r / (1.0f + dt_vf::absf(mix_r) * 0.35f);
+            out_lr[i * 2u + 0u] = static_cast<int16_t>(dt_vf::clampf(mix_l, -0.98f, 0.98f) * 32767.0f);
+            out_lr[i * 2u + 1u] = static_cast<int16_t>(dt_vf::clampf(mix_r, -0.98f, 0.98f) * 32767.0f);
+        }
+    }
+
     void render_pcm16(int16_t* out, uint32_t frames) {
         if (!out || frames == 0u) return;
         if (output_muted) {
@@ -332,16 +443,14 @@ struct VehicleSfxMixer {
             return;
         }
         for (uint32_t i = 0u; i < frames; ++i) {
-            // Smooth master gain transitions (~3.5 ms @ 48 kHz) to prevent clicks.
             current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
-            float mix = 0.0f;
-            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) mix += loops[l].step();
-            for (uint32_t o = 0u; o < kMaxOneShots; ++o) mix += oneshots[o].step();
-            mix *= current_master_gain;
-            // Soft tanh-like limiter preventing hard digital clipping
+            float mix_l = 0.0f;
+            float mix_r = 0.0f;
+            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].step_stereo(mix_l, mix_r);
+            for (uint32_t o = 0u; o < kMaxOneShots; ++o) oneshots[o].step_stereo(mix_l, mix_r);
+            float mix = (mix_l + mix_r) * 0.70710678f * current_master_gain;
             mix = mix / (1.0f + dt_vf::absf(mix) * 0.35f);
-            const int32_t s = static_cast<int32_t>(dt_vf::clampf(mix, -0.98f, 0.98f) * 32767.0f);
-            out[i] = static_cast<int16_t>(s);
+            out[i] = static_cast<int16_t>(dt_vf::clampf(mix, -0.98f, 0.98f) * 32767.0f);
         }
     }
 };

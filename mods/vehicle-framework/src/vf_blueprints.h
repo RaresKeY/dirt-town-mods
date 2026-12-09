@@ -10,7 +10,7 @@
  * Win64 freestanding DLL builds (-mno-stack-arg-probe) never allocate ~10 KiB stack frames.
  */
 
-#include "../../../sdk/dt_vehicle_framework_api.h"
+#include "dt_vehicle_framework_api.h"
 #include "vf_animation.h"
 #include "vf_arrangement.h"
 #include "vf_chain_hooks.h"
@@ -256,13 +256,13 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.arrangement.add_part("pedal_l",                            p_cab,  PartRole::Custom,      { 0.180f, -0.010f,  0.320f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
     bp.arrangement.add_part("pedal_r",                            p_cab,  PartRole::Custom,      {-0.180f, -0.010f,  0.320f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
     int32_t p_bcn  = bp.arrangement.add_part("warning_beacon",    p_cab,  PartRole::Light,       { 0.440f,  1.231f, -0.600f}, quat_identity(), 4u, 0u, 1u, kMatFlagEmissiveBeacon);
-    int32_t p_wfl  = bp.arrangement.add_part("wheel_fl",          p_root, PartRole::Wheel,       { 0.785f,  0.425f,  0.625f}, quat_identity(), 4u, 0u, 1u, kMatFlagRubber);
-    int32_t p_wfr  = bp.arrangement.add_part("wheel_fr",          p_root, PartRole::Wheel,       {-0.785f,  0.425f,  0.625f}, quat_identity(), 4u, 0u, 1u, kMatFlagRubber);
-    int32_t p_wrl  = bp.arrangement.add_part("wheel_rl",          p_root, PartRole::Wheel,       { 0.785f,  0.425f, -0.625f}, quat_identity(), 4u, 0u, 1u, kMatFlagRubber);
-    int32_t p_wrr  = bp.arrangement.add_part("wheel_rr",          p_root, PartRole::Wheel,       {-0.785f,  0.425f, -0.625f}, quat_identity(), 4u, 0u, 1u, kMatFlagRubber);
+    int32_t p_wfl  = bp.arrangement.add_part("wheel_fl",          p_root, PartRole::Wheel,       { 0.785f,  0.425f,  0.625f}, quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
+    int32_t p_wfr  = bp.arrangement.add_part("wheel_fr",          p_root, PartRole::Wheel,       {-0.785f,  0.425f,  0.625f}, quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
+    int32_t p_wrl  = bp.arrangement.add_part("wheel_rl",          p_root, PartRole::Wheel,       { 0.785f,  0.425f, -0.625f}, quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
+    int32_t p_wrr  = bp.arrangement.add_part("wheel_rr",          p_root, PartRole::Wheel,       {-0.785f,  0.425f, -0.625f}, quat_identity(), 4u, 5u, use_stock_tracks ? 0u : 1u, kMatFlagRubber);
     bp.arrangement.add_part("ground_shadow",                      p_root, PartRole::Custom,      { 0.000f,  0.000f,  0.000f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
 
-    // Modular Quick-Attach alternate tool (group 3 XOR bucket group 2) + optional stock-track donor shoes (group 4)
+    // Modular Quick-Attach alternate tool (group 3 XOR bucket group 2) + optional stock-track donor shoes (group 4 XOR wheels group 5)
     int32_t p_frk  = bp.arrangement.add_part("pallet_forks",      p_qa,   PartRole::Custom,      { 0.000f, -0.096f,  0.140f}, quat_identity(), 3u, 3u, 0u, kMatFlagPaintable);
     int32_t shoe_l[4]{}, shoe_r[4]{};
     const char* sl_names[4] = {"shoe_l0", "shoe_l1", "shoe_l2", "shoe_l3"};
@@ -271,9 +271,10 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
         shoe_l[i] = bp.arrangement.add_part(sl_names[i], p_root, PartRole::TrackShoe, { 0.785f, 0.0f, 0.0f}, quat_identity(), 4u, 4u, use_stock_tracks ? 1u : 0u, kMatFlagTrackSteel);
         shoe_r[i] = bp.arrangement.add_part(sr_names[i], p_root, PartRole::TrackShoe, {-0.785f, 0.0f, 0.0f}, quat_identity(), 4u, 4u, use_stock_tracks ? 1u : 0u, kMatFlagTrackSteel);
     }
-    // Group 2 (Bucket = 0x04) and Group 3 (Pallet Forks = 0x08) are mutually exclusive Quick-Attach tools!
+    // Group 2 (Bucket = 0x04) XOR Group 3 (Pallet Forks = 0x08); Group 4 (Tracks = 0x10) XOR Group 5 (Custom Wheels = 0x20).
     bp.arrangement.add_exclusive_module_set(0x0Cu);
-    bp.arrangement.default_module_mask = use_stock_tracks ? 0x16u : 0x06u; // Door(0x02) + Bucket(0x04) (+ Tracks 0x10)
+    bp.arrangement.add_exclusive_module_set(0x30u);
+    bp.arrangement.default_module_mask = use_stock_tracks ? 0x16u : 0x26u; // Door(0x02) + Bucket(0x04) + (Tracks 0x10 or Wheels 0x20)
 
     // Operator seat & 4 authored cameras (Chase, Cab, Cutting-Edge, Rear)
     bp.arrangement.add_seat("operator", p_seat, {0.0f, 0.165f, 0.125f}, {0.0f, 0.0f, 1.55f}, true, true);

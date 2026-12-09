@@ -21,7 +21,6 @@ constexpr uint32_t kMaxExclusiveModuleSets = 4u;
 enum class MeshPackFormat : uint8_t {
     StockDonor = 0u,
     Qh4mV2 = 1u,
-    GlbCustom = 2u,
 };
 
 enum MaterialRenderFlags : uint8_t {

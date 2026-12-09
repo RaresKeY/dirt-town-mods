@@ -293,7 +293,9 @@ struct AnimationState {
                 rig.track_path.sample(dist + ch.offset, sz, sy, pitch);
                 d.pos.z = sz;
                 d.pos.y = sy;
-                d.rot = quat_normalize(quat_mul(d.rot, quat_from_axis_angle({1.0f, 0.0f, 0.0f}, pitch)));
+                // Rotating +Z toward tangent (0, dy, dz) around +X requires -atan2(dy, dz)
+                // so outward (+Y) grouser cleats face away from the track loop on all sides.
+                d.rot = quat_normalize(quat_mul(d.rot, quat_from_axis_angle({1.0f, 0.0f, 0.0f}, -pitch)));
                 break;
             }
             case AnimKind::Oscillate: {
