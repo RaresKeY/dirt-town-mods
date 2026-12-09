@@ -12,25 +12,59 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
+import time
 
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+KNOWN_STOCK_BUILDS = {
+    "27184849": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "27140130": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+}
 MOD_ID = "resolution-picker"
 DLL_NAME = "resolution_picker.dll"
 HERE = Path(__file__).resolve().parent
 
 
 def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stock_build_for_exe(exe: Path) -> str | None:
+    digest = sha256_file(exe)
+    for build_id, expected in KNOWN_STOCK_BUILDS.items():
+        if digest == expected:
+            return build_id
+    return None
 
 
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".dt-tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _handle_remove_readonly(func, path, _exc_info) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+    func(path)
 
 
 def cmd_install(game_dir: Path) -> None:
@@ -38,8 +72,12 @@ def cmd_install(game_dir: Path) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    if sha256_file(exe) != STOCK_EXE_SHA256:
-        raise ValueError(f"Expected stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+    if stock_build_for_exe(exe) is None:
+        raise ValueError(
+            "Expected stock Dirt Town Steam build "
+            + " or ".join(KNOWN_STOCK_BUILDS)
+            + " dirttown.exe"
+        )
     dll_src = HERE / DLL_NAME
     manifest_src = HERE / "mod.json"
     if not dll_src.is_file() or not manifest_src.is_file():
@@ -57,7 +95,10 @@ def cmd_install(game_dir: Path) -> None:
 def cmd_uninstall(game_dir: Path) -> None:
     mod_dst = game_dir.expanduser().resolve() / "mods" / MOD_ID
     if mod_dst.is_dir() and not mod_dst.is_symlink():
-        shutil.rmtree(mod_dst)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(mod_dst, onexc=_handle_remove_readonly)
+        else:
+            shutil.rmtree(mod_dst, onerror=_handle_remove_readonly)
     print(f"Removed {mod_dst}.")
 
 
@@ -67,7 +108,8 @@ def cmd_status(game_dir: Path) -> None:
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     print(f"Game folder      : {game_dir}")
-    print(f"dirttown.exe     : {'stock build ' + BUILD_ID if sha256_file(exe) == STOCK_EXE_SHA256 else 'other build'}")
+    build_id = stock_build_for_exe(exe)
+    print(f"dirttown.exe     : {'stock build ' + build_id if build_id else 'other build'}")
     print(f"Runtime host     : {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
     print(f"Resolution plugin: {'installed' if (game_dir / 'mods' / MOD_ID / DLL_NAME).is_file() else 'not installed'}")
 

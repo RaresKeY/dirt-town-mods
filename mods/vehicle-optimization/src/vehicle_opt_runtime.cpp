@@ -84,9 +84,13 @@ __declspec(dllimport) int32_t __stdcall MoveFileExW(const char16_t*, const char1
 // Chained MeshDraw trampoline targets (referenced directly by src/lod_trampoline.S).
 void* g_orig_mesh_draw_0 = nullptr;
 void* g_orig_mesh_draw_1 = nullptr;
+void* g_orig_mesh_draw_mirror = nullptr;
 void WIN_ABI dt_vopt_mesh_draw_site0();
 void WIN_ABI dt_vopt_mesh_draw_site1();
-void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world, uint32_t site_index);
+void WIN_ABI dt_vopt_mesh_draw_mirror();
+void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world, uint32_t site_index, uint8_t is_shadow);
+uint8_t WIN_ABI dt_vopt_mirror_pre(void* renderer, const void* world);
+void WIN_ABI dt_vopt_mirror_post(void* renderer, uint8_t guard_token);
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -302,7 +306,9 @@ struct VehicleOptBuildTable {
     uint32_t upload_buffer_target;
     uint32_t mesh_draw_site_0;
     uint32_t mesh_draw_site_1;
+    uint32_t mesh_draw_mirror_site;
     uint32_t mesh_draw_target;
+    uint32_t off_renderer_is_mirror_pass;
     uint32_t off_renderer_debug_flags;
     uint32_t off_world_draws;
     uint32_t read_shader_0;
@@ -326,8 +332,8 @@ constexpr VehicleOptBuildTable kBuild27184849 = {
     0x78666Au, 0xEA1582u, 0xEF9E5Au, 0x13431C0u,
     0xEF9E32u, 0x1340690u,
     0xBF6AEEu, 0x13563C0u,
-    0xC2A0EBu, 0xC2A7F5u, 0xC02D70u,
-    0x8CF0u, 0x16380u,
+    0xC2A0EBu, 0xC2A7F5u, 0xC11F95u, 0xC02D70u,
+    0xB60u, 0x8CF0u, 0x16380u,
     0x1358117u, 0x135824Du, 0x13577C0u,
     0x73200u, 0x780E0u,
     0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
@@ -338,8 +344,8 @@ constexpr VehicleOptBuildTable kBuild27140130 = {
     0x754BAAu, 0xE4B7C2u, 0xEA1E1Au, 0x12D0480u,
     0xEA1DF2u, 0x12CD970u,
     0xBB0F6Eu, 0x12E3580u,
-    0xBE376Au, 0xBE3ED5u, 0xBBD230u,
-    0x8C90u, 0x15DF8u,
+    0xBE376Au, 0xBE3ED5u, 0xBCC685u, 0xBBD230u,
+    0xB20u, 0x8C90u, 0x15DF8u,
     0x12E5137u, 0x12E525Du, 0x12E47E0u,
     0x0u, 0x0u,
     0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
@@ -401,6 +407,7 @@ struct RuntimeState {
     DtVehicleLodMode lod_mode;
     uint32_t mesh_redirects;
     uint32_t dtuv_uploads;
+    uint32_t off_renderer_is_mirror_pass;
     uint32_t off_renderer_debug_flags;
     uint32_t off_world_draws;
     char game_dir[kMaxPathLen];
@@ -1947,15 +1954,9 @@ void WIN_ABI release_buffer_hook(void* device, void* buffer) {
         MeshUvBinding removed{};
         if (g_rt.gpu.mesh_uv.remove(buffer, &removed) && removed.owned_by_vopt != 0u)
             companion = removed.uv_vb;
-        // Defensively detach any entry referencing a caller-owned uv_vb that is being released.
-        if (g_rt.gpu.mesh_uv.count > 0u) {
-            for (uint32_t i = 0; i < kMeshUvMapCap; ++i) {
-                if (g_rt.gpu.mesh_uv.entries[i].active && g_rt.gpu.mesh_uv.entries[i].value.uv_vb == buffer) {
-                    g_rt.gpu.mesh_uv.entries[i].value.uv_vb = nullptr;
-                    g_rt.gpu.mesh_uv.entries[i].value.owned_by_vopt = 0u;
-                }
-            }
-        }
+        // Cleanly evict any entries referencing a caller-owned uv_vb that is being released
+        // so HandleMap::count never leaks zombie slots.
+        remove_entries_by_uv_vb(g_rt.gpu.mesh_uv, buffer);
         g_rt.gpu.passes.on_release_buffer(buffer);
     }
     g_orig_release_buffer(device, buffer);
@@ -2109,7 +2110,8 @@ void on_mod_settings_section(float row_height, void*) {
 
 } // namespace
 
-extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world, uint32_t site_index) {
+extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
+                                              uint32_t site_index, uint8_t is_shadow) {
     if (!renderer || !world)
         return;
     ensure_initialized();
@@ -2118,10 +2120,12 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
     const auto* w = static_cast<const uint8_t*>(world);
 
     const int32_t preset = *reinterpret_cast<const int32_t*>(r + kOffRendererQualityPreset);
-    // Keep stock debug_flags (bit 19 = force LOD0) untouched; MeshDraw honors it independently.
-    (void)g_rt.off_renderer_debug_flags;
+    const uint8_t is_mirror_pass = (g_rt.off_renderer_is_mirror_pass != 0u)
+        ? *(r + g_rt.off_renderer_is_mirror_pass)
+        : 0u;
+    const bool advance_frame = should_advance_lod_sample(site_index, is_shadow, is_mirror_pass);
 
-    bool need_sample = (site_index == 1u);
+    bool need_sample = advance_frame;
     bool need_capture_stock = false;
     uint32_t active_vehicles = 0u;
     {
@@ -2160,10 +2164,39 @@ extern "C" void WIN_ABI dt_vopt_pre_mesh_draw(void* renderer, const void* world,
             g_rt.lod_ctrl.capture_stock(stock_snap);
         g_rt.lod_ctrl.update(active_vehicles, preset, g_rt.lod_mode,
                              g_rt.enabled != 0u, has_mod_meshes,
-                             site_index == 1u, desired);
+                             advance_frame, desired);
     }
 
     apply_lod_table_if_changed(r, desired);
+}
+
+extern "C" uint8_t WIN_ABI dt_vopt_mirror_pre(void* renderer, const void* world) {
+    (void)world;
+    if (!renderer || g_rt.off_renderer_debug_flags == 0u)
+        return 0u;
+    ensure_initialized();
+
+    const bool has_mod_meshes = (__atomic_load_n(&g_rt.mesh_redirects, __ATOMIC_RELAXED) > 0u)
+        || (__atomic_load_n(&g_rt.dtuv_uploads, __ATOMIC_RELAXED) > 0u);
+    bool enabled = true;
+    DtVehicleLodMode mode = DT_VOPT_LOD_AUTO;
+    {
+        SpinGuard guard(g_state_lock);
+        enabled = (g_rt.enabled != 0u);
+        mode = g_rt.lod_mode;
+    }
+
+    auto* debug_flags = reinterpret_cast<uint32_t*>(
+        static_cast<uint8_t*>(renderer) + g_rt.off_renderer_debug_flags);
+    return begin_mirror_lod0_guard(debug_flags, should_force_mirror_lod0(enabled, mode, has_mod_meshes));
+}
+
+extern "C" void WIN_ABI dt_vopt_mirror_post(void* renderer, uint8_t guard_token) {
+    if (!renderer || guard_token == 0u || g_rt.off_renderer_debug_flags == 0u)
+        return;
+    auto* debug_flags = reinterpret_cast<uint32_t*>(
+        static_cast<uint8_t*>(renderer) + g_rt.off_renderer_debug_flags);
+    end_mirror_lod0_guard(debug_flags, guard_token);
 }
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
@@ -2183,6 +2216,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_host_log = api->log;
+    g_rt.off_renderer_is_mirror_pass = tbl->off_renderer_is_mirror_pass;
     g_rt.off_renderer_debug_flags = tbl->off_renderer_debug_flags;
     g_rt.off_world_draws = tbl->off_world_draws;
     if (api->game_dir && api->game_dir[0] != '\0')
@@ -2248,13 +2282,19 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                             reinterpret_cast<void*>(&upload_mesh_vb_hook),
                             reinterpret_cast<void**>(&g_orig_upload_mesh_vb)), "upload_mesh_vb");
 
-    // 2. Chainable MeshDraw pre-hooks (x64 stack-preserving trampolines) for 16p Adaptive LOD.
+    // 2. Chainable MeshDraw trampolines (x64 stack-preserving SEH) for 16p Adaptive LOD
+    //    and cab-mirror Stock-LOD0 safeguard.
     CHECK_OK(api->hook_call(tbl->mesh_draw_site_0, tbl->mesh_draw_target,
                             reinterpret_cast<void*>(&dt_vopt_mesh_draw_site0),
                             &g_orig_mesh_draw_0), "mesh_draw_0");
     CHECK_OK(api->hook_call(tbl->mesh_draw_site_1, tbl->mesh_draw_target,
                             reinterpret_cast<void*>(&dt_vopt_mesh_draw_site1),
                             &g_orig_mesh_draw_1), "mesh_draw_1");
+    if (tbl->mesh_draw_mirror_site != 0u) {
+        CHECK_OK(api->hook_call(tbl->mesh_draw_mirror_site, tbl->mesh_draw_target,
+                                reinterpret_cast<void*>(&dt_vopt_mesh_draw_mirror),
+                                &g_orig_mesh_draw_mirror), "mesh_draw_mirror");
+    }
 
     // 3. Chainable shader read hooks for standalone baked-only shaders (priority-safe with materials.dll).
     CHECK_OK(api->hook_call(tbl->read_shader_0, tbl->read_shader_target,

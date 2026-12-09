@@ -20,6 +20,7 @@
         # A render-size change gets an unjittered first frame before the new provider starts.
         cmpq dt_temporal_present+72(%rip), %rax
         jne .Lcopy_unjittered_\sym
+        movb $1, dt_mip_bias_in_scene(%rip)
     .endif
     movq 360(%r10), %rax
     .ifdef DT_PRESENT_TEMPORAL
@@ -74,6 +75,7 @@
     jmp dt_jitter_continue
     .ifdef DT_PRESENT_TEMPORAL
 .Lcopy_unjittered_\sym:
+    movb $0, dt_mip_bias_in_scene(%rip)
     movq $0, 352(%r10)
     movq $0, 360(%r10)
     .irp column,0,16,32,48

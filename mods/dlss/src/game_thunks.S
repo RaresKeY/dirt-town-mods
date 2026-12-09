@@ -61,12 +61,15 @@ THUNK dt_end_copy_pass
 THUNK dt_get_window_flags
 
 /* Game engine, mesh, settings, and UI functions */
-THUNK dt_stock_mesh_draw
+THUNK dt_stock_mesh_draw_site0
+THUNK dt_stock_mesh_draw_site1
 THUNK dt_stock_vertex_uniform
 THUNK dt_stock_toml_find
 THUNK dt_stock_toml_bool
 THUNK dt_stock_toml_integer
 THUNK dt_stock_settings_equal
+THUNK dt_stock_get_settings
+THUNK dt_stock_save_machine_settings
 THUNK dt_stock_stream_init
 THUNK dt_stock_fprintf
 THUNK dt_stock_render_size

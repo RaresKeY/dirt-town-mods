@@ -7,24 +7,31 @@ Never modifies `dirttown.exe` on disk and runs alongside Outline Toggle, Resolut
 ## Features
 
 - **Native D3D12 NGX integration**: Runs NVIDIA DLSS Super Resolution and native-resolution DLAA directly on the engine's D3D12 command list.
-- **Full motion-vector pipeline**: Camera depth-reprojection compute pass + rigid mesh and skinned avatar motion replay (`src/*.hlsl`).
-- **Halton jitter, negative mip LOD bias, FXAA bypass & swapchain fixes**: Aligns opaque mesh jitter with terrain/water, applies NVIDIA's negative texture mip LOD bias (`clamp(log2(render_width / display_width) - 1.0, -3.0, 0.0)`) to world texture samplers while DLSS is active (reverting cleanly to `0.0` when Off/Native), skips the unused post-process `fxaa_fs` pass under steady-state DLSS (with on-demand materialization for screenshots/Workshop captures and safe fallback), and switches swapchain presentation to triple-buffered `MAILBOX` (`3` frames in flight) to prevent DXGI latency stalls.
-- **Composable in-game Graphics & MOD SETTINGS controls** (**Settings → Graphics** and **Main Menu / ESC Pause Menu → MOD SETTINGS**):
-  - **Upscaler**: `On` / `Off` (saved to `settings.machine.toml`)
-  - **Quality / Render Scale**: `DLAA (100%)`, `Ultra Quality (75%)`, `Quality (66.7%)`, `Balanced (58%)`, `Performance (50%)`, `Ultra Performance (33.3%)`
-  - **DLSS Preset** (live-switchable without restarting, persisted as `dt_dlss_preset` in `settings.machine.toml`, displays detected GPU name & card-specific recommendation):
+- **Full motion-vector pipeline & `"dt.temporal_mv"` v1 service**: Camera depth-reprojection compute pass + stock rigid/skinned motion replay (`src/*.hlsl`), plus the `"dt.temporal_mv"` v1 inter-mod service (`sdk/dt_temporal_mv_api.h`) so custom 3D vehicle mods (`vehicle-framework`, `qh400-helicopter`, etc.) submit 28-byte or 32-byte `Vertex32` opaque rigid draws for per-pixel motion-vector replay.
+- **Halton jitter, negative mip LOD bias, FXAA bypass & swapchain fixes**: Aligns opaque mesh jitter with terrain/water, applies a cache-friendly negative texture mip LOD bias to world texture samplers while DLSS is active — **Balanced (0.5×)** `clamp(0.5 * log2(render_width / display_width), -1.5, 0.0)` by default, or **Full (1.0×)** `clamp(1.0 * log2(render_width / display_width), -3.0, 0.0)`, or **Off** (`0.0`, reverting cleanly to `0.0` on DLAA/Off) — skips the unused post-process `fxaa_fs` pass under steady-state DLSS (with on-demand materialization for screenshots/Workshop captures and safe fallback), and switches swapchain presentation to triple-buffered `MAILBOX` (`3` frames in flight) to prevent DXGI latency stalls.
+- **Unified in-game Graphics & MOD SETTINGS controls** (**Settings → Graphics** and **Main Menu / ESC Pause Menu → MOD SETTINGS → DLSS & DLAA**; changes save automatically to `settings.machine.toml`):
+  - **Upscaler**: `On` / `Off` (`dt_upscaler_enabled`)
+  - **Quality / Render Scale**: `DLAA (100%)`, `Ultra Quality (75%)`, `Quality (66.7%)`, `Balanced (58%)`, `Performance (50%)`, `Ultra Performance (33.3%)` (`render_scale`)
+  - **DLSS Preset** (live-switchable without restarting, persisted as `dt_dlss_preset`, displays detected GPU name & card-specific recommendation):
     - `Auto` — selects **Preset K (FP16 Transformer)** on detected RTX 20/30 cards and **Preset M (Transformer v2)** on detected RTX 40/50 cards
     - `Preset K` — Fast FP16 Transformer *(Recommended for RTX 20 / RTX 30)*
+    - `Preset E` — Fast CNN *(Maximum FPS on RTX 20 / RTX 30)*
+    - `Preset F` — CNN *(Legacy)*
     - `Preset M` — Transformer v2 *(Recommended for RTX 40 / RTX 50)*
     - `Preset L` — 4K Ultra Performance
     - `Preset J` — Legacy Transformer
     - `Driver Default` — NGX automatic preset (`0`)
+  - **Mip Bias**: `Balanced (0.5x - Recommended)`, `Full (1.0x - Max Sharp)`, `Off (Max FPS)` (persisted as `dt_dlss_mip_bias`; shows `[Env Locked]` when `DT_DLSS_MIP_BIAS` is set)
 - **Launch overrides (optional environment variables)**:
-  - `DT_UPSCALER=off` — force stock native rendering for the session
-  - `DT_DLSS_PRESET=default|j|k|l|m` — lock DLSS render preset hint for the session (overrides both `Auto` and saved UI choice)
-  - `DT_SWAPCHAIN_MODE=stock|mailbox3|mailbox2|immediate3|immediate|vsync3` — override swapchain pacing if needed for Windows 11 HAGS/MPO compatibility
-  - `DT_DLSS_MIP_BIAS=0|off` — disable automatic negative mip LOD bias for A/B texture comparisons
+  - `DT_UPSCALER=dlss|off` — force DLSS or stock native rendering for the session
+  - `DT_DLSS_PRESET=default|e|f|j|k|l|m` — lock DLSS render preset hint for the session (overrides both `Auto` and saved UI choice)
+  - `DT_DLSS_MIP_BIAS=balanced|full|0|off` — lock negative mip LOD bias mode for the session
   - `DT_DLSS_SKIP_FXAA=0|off` — force running stock `fxaa_fs` even while DLSS is active
+  - `DT_DLSS_OUTPUT_FP16=1` — force `RGBA16_FLOAT` upscaler output instead of native `BGRA8_UNORM` hardware copy
+  - `DT_DLSS_LOG=1` — enable verbose NGX diagnostics
+  - `DT_SWAPCHAIN_MODE=stock|mailbox3|mailbox2|immediate3|immediate|vsync3` — override swapchain pacing if needed for Windows 11 HAGS/MPO compatibility
+  - `DT_BYPASS_WATCHDOG=0|1` — override main-loop swapchain watchdog bypass
+  - `DT_JITTER_SIGN_X=-1|1` / `DT_JITTER_SIGN_Y=-1|1` — override Halton jitter axis sign if debugging
 
 ## Requirements
 

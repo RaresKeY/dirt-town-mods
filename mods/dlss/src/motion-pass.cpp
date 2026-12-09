@@ -174,6 +174,9 @@ GAME_ABI void dt_emit_motion(void* renderer, void* command, void* view) {
 #if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)
     dt_mip_bias_leave_scene();
     if (!needs_temporal_motion(frame.width, frame.height)) {
+#ifdef DT_TRACK_RIGID
+        discard_pending_custom_draws();
+#endif
         dt_fxaa_set_in_main_scene_post(false);
         dt_stock_post(renderer, command, view);
         return;

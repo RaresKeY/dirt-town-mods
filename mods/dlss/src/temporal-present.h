@@ -143,10 +143,10 @@ inline void* native_texture(void* texture) {
 TemporalProvider preferred_temporal_provider();
 bool allows_dlaa();
 bool temporal_frame_disabled();
-bool temporal_controls_off();
 void temporal_controls_set(bool off);
 uint32_t temporal_dlss_preset_choice();
 uint8_t temporal_dlss_mip_bias_mode();
+bool dt_dlss_env_mip_bias(uint8_t& out_mode);
 bool needs_temporal_motion(uint32_t width, uint32_t height);
 void temporal_output_state(void* native, uint32_t before, uint32_t after);
 

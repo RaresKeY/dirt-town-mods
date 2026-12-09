@@ -17,7 +17,7 @@ import tempfile
 MOD_DIR = Path(__file__).resolve().parent
 SRC_DIR = MOD_DIR / "src"
 
-DLSS_PRESETS = {"default": 0, "j": 10, "k": 11, "l": 12, "m": 13}
+DLSS_PRESETS = {"default": 0, "e": 5, "f": 6, "j": 10, "k": 11, "l": 12, "m": 13}
 
 ASM_SOURCES = (
     "capture-view.S",

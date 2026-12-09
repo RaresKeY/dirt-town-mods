@@ -12,10 +12,14 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
+import time
 
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+KNOWN_STOCK_BUILDS = {
+    "27184849": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
+    "27140130": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
+}
 FSR_NAME = "amd_fidelityfx_upscaler_dx12.dll"
 FSR_SHA256 = "aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace"
 FSR_LABEL = "AMD FidelityFX FSR SDK 2.4.0 Windows x64"
@@ -23,15 +27,45 @@ HERE = Path(__file__).resolve().parent
 
 
 def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stock_build_for_exe(exe: Path) -> str | None:
+    digest = sha256_file(exe)
+    for build_id, expected in KNOWN_STOCK_BUILDS.items():
+        if digest == expected:
+            return build_id
+    return None
 
 
 def atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".dt-tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _handle_remove_readonly(func, path, _exc_info) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+    func(path)
 
 
 def cmd_install(game_dir: Path, fsr_path: Path | None) -> None:
@@ -39,8 +73,12 @@ def cmd_install(game_dir: Path, fsr_path: Path | None) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    if sha256_file(exe) != STOCK_EXE_SHA256:
-        raise ValueError(f"Expected stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+    if stock_build_for_exe(exe) is None:
+        raise ValueError(
+            "Expected stock Dirt Town Steam build "
+            + " or ".join(KNOWN_STOCK_BUILDS)
+            + " dirttown.exe"
+        )
 
     dll_src = HERE / "fsr.dll"
     manifest_src = HERE / "mod.json"
@@ -61,8 +99,8 @@ def cmd_install(game_dir: Path, fsr_path: Path | None) -> None:
     print(f"Installed Dirt Town Temporal FSR plugin into {mod_dst} (dirttown.exe untouched).")
     if not (game_dir / "version.dll").is_file():
         print("Note: Install Dirt Town Native Mod Loader (version.dll) into the game folder to activate plugins.")
-    if not (game_dir / FSR_NAME).is_file():
-        print(f"Note: Place {FSR_NAME} ({FSR_LABEL}) beside dirttown.exe to enable FSR.")
+    if not (game_dir / FSR_NAME).is_file() and not (mod_dst / FSR_NAME).is_file():
+        print(f"Note: Place {FSR_NAME} ({FSR_LABEL}) beside dirttown.exe or in mods/fsr/ to enable FSR.")
     if (game_dir / "mods" / "dlss").is_dir():
         print("Warning: mods/dlss is also installed; disable DLSS when using FSR (mutually exclusive upscalers).")
 
@@ -70,7 +108,10 @@ def cmd_install(game_dir: Path, fsr_path: Path | None) -> None:
 def cmd_uninstall(game_dir: Path) -> None:
     mod_dst = game_dir.expanduser().resolve() / "mods" / "fsr"
     if mod_dst.is_dir() and not mod_dst.is_symlink():
-        shutil.rmtree(mod_dst)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(mod_dst, onexc=_handle_remove_readonly)
+        else:
+            shutil.rmtree(mod_dst, onerror=_handle_remove_readonly)
     print(f"Removed {mod_dst}.")
 
 
@@ -80,11 +121,12 @@ def cmd_status(game_dir: Path) -> None:
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
     print(f"Game folder : {game_dir}")
-    print(f"dirttown.exe: {'stock build ' + BUILD_ID if sha256_file(exe) == STOCK_EXE_SHA256 else 'other build'}")
+    build_id = stock_build_for_exe(exe)
+    print(f"dirttown.exe: {'stock build ' + build_id if build_id else 'other build'}")
     print(f"Runtime host: {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
     print(f"FSR plugin  : {'installed' if (game_dir / 'mods/fsr/fsr.dll').is_file() else 'not installed'}")
-    dll = game_dir / FSR_NAME
-    print(f"AMD FSR DLL : {'verified' if dll.is_file() and sha256_file(dll) == FSR_SHA256 else ('present (unverified)' if dll.is_file() else 'missing')}")
+    dll = next((p for p in (game_dir / "mods" / "fsr" / FSR_NAME, game_dir / FSR_NAME) if p.is_file()), None)
+    print(f"AMD FSR DLL : {'verified' if dll and sha256_file(dll) == FSR_SHA256 else ('present (unverified)' if dll else 'missing')}")
 
 
 def main() -> int:

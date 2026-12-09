@@ -37,8 +37,9 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run(
             [
                 "clang++", "--target=x86_64-pc-windows-msvc", "-std=c++20", "-O2",
-                "-Wall", "-Wextra", "-Werror",
-                f"-I{sdk_dir}",
+                "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=3072",
+                "-funwind-tables", "-fno-threadsafe-statics",
+                f"-I{sdk_dir}", f"-I{SRC_DIR}",
                 "-ffreestanding", "-fno-exceptions", "-fno-rtti",
                 "-fno-stack-protector", "-mno-stack-arg-probe", "-fno-builtin",
                 "-c", str(SRC_DIR / "resolution-picker.cpp"), "-o", str(cpp_obj),
@@ -48,6 +49,7 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run(
             [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
+                "/subsystem:windows", "/opt:ref", "/opt:icf",
                 "/machine:x64", "/timestamp:0",
                 f"/out:{output_dll}",
                 str(cpp_obj), str(asm_obj), str(k32_lib),

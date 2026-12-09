@@ -86,22 +86,25 @@ GAME_ABI void dt_release_gpu_shader(void*, void*);
 GAME_ABI void dt_end_render(void*);
 }
 
-void* create_rigid_pipeline(void* device) {
+void* create_rigid_pipeline_stride(void* device, uint32_t stride) {
+    if (!device || (stride != 28u && stride != 32u))
+        return nullptr;
     const ShaderInfo vertex_info{dt_rigid_vertex_length, dt_rigid_vertex, "vertex_main", dxil, 0, 0, 0, 0, 1, 0};
     const ShaderInfo pixel_info{dt_rigid_pixel_length, dt_rigid_pixel, "pixel_main", dxil, 1, 0, 0, 0, 0, 0};
     void* vertex = dt_create_gpu_shader(device, &vertex_info);
     void* pixel = vertex ? dt_create_gpu_shader(device, &pixel_info) : nullptr;
     void* pipeline = nullptr;
     if (pixel) {
-        // The stock opaque mesh pipeline binds a 28-byte record at vertex slot zero.
-        const VertexBufferLayout vertex_layout{0, 28, 0, 0};
+        // Stock opaque meshes use 28-byte vertices (cull_back); custom QH4M Vertex32 meshes use
+        // 32-byte vertices with CULLMODE_NONE (0) so two-sided body panels pass the EQUAL depth test.
+        const VertexBufferLayout vertex_layout{0, stride, 0, 0};
         const VertexAttribute attributes[]{{0, 0, float3_attribute, 0}, {1, 0, float3_attribute, 12}};
         const ColorFormat target{rg16_float, {}};
         auto info = GraphicsPipelineInfo{};
         info.vertex_shader = vertex;
         info.pixel_shader = pixel;
         info.input = {&vertex_layout, 1, attributes, 2};
-        info.raster.cull = cull_back;
+        info.raster.cull = (stride == 32u) ? 0u : cull_back;
         info.depth.compare = equal;
         info.depth.test = true;
         info.targets = {&target, 1, d32_float, true};
@@ -111,6 +114,10 @@ void* create_rigid_pipeline(void* device) {
     if (vertex)
         dt_release_gpu_shader(device, vertex);
     return pipeline;
+}
+
+void* create_rigid_pipeline(void* device) {
+    return create_rigid_pipeline_stride(device, 28u);
 }
 
 #ifdef DT_REPLAY_SKIN
@@ -160,6 +167,16 @@ void* begin_rigid_replay(void* command, void* pipeline, void* motion, void* dept
         dt_replay_pass = {pass, pipeline, nullptr, 0, nullptr, 0, 0};
     }
     return pass;
+}
+
+void switch_rigid_replay_pipeline(void* pass, void* pipeline) {
+    if (!pass || !pipeline || dt_replay_pass.pipeline == pipeline)
+        return;
+    dt_stock_bind_graphics(pass, pipeline);
+    dt_replay_pass.pipeline = pipeline;
+    // Force VB rebind whenever vertex stride changes between 28 B / 32 B / 44 B pipelines.
+    dt_replay_pass.last_vb = nullptr;
+    dt_replay_pass.last_vb_offset = 0;
 }
 
 void replay_rigid_draw(void* command, void* pass, const RigidDraw& current, const RigidDraw& previous,

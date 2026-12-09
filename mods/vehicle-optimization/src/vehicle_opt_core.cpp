@@ -1092,6 +1092,33 @@ uint32_t count_active_vehicles_in_draws(const uint8_t* draws_begin, const uint8_
     return unique_groups;
 }
 
+bool should_advance_lod_sample(uint32_t site_index, uint8_t is_shadow_arg, uint8_t is_mirror_pass) {
+    if (is_mirror_pass != 0u)
+        return false;
+    // Advance once per main frame: either site 1 or any non-shadow, non-mirror MeshDraw pass.
+    // Checking is_shadow_arg protects against upstream hooks that accidentally merge site 0 and site 1.
+    return (site_index == 1u) || (is_shadow_arg == 0u);
+}
+
+bool should_force_mirror_lod0(bool enabled, DtVehicleLodMode mode, bool has_mod_meshes) {
+    return has_mod_meshes && (!enabled || mode == DT_VOPT_LOD_STOCK);
+}
+
+uint8_t begin_mirror_lod0_guard(uint32_t* debug_flags, bool force_lod0) {
+    if (!debug_flags || !force_lod0)
+        return 0u;
+    if ((*debug_flags & kRendererDebugForceLod0Bit) != 0u)
+        return 0u;
+    *debug_flags |= kRendererDebugForceLod0Bit;
+    return 1u;
+}
+
+void end_mirror_lod0_guard(uint32_t* debug_flags, uint8_t guard_token) {
+    if (!debug_flags || guard_token == 0u)
+        return;
+    *debug_flags &= ~kRendererDebugForceLod0Bit;
+}
+
 void AdaptiveLodController::reset() {
     stock_saved = 0u;
     has_sampled = 0u;
@@ -1507,6 +1534,30 @@ CompanionBindDecision PassBindTracker::on_bind_slot0_vb(
     if (dec.should_bind && dec.companion_slot == 1u)
         st->slot1_clobbered_by_vopt = 1u;
     return dec;
+}
+
+uint32_t remove_entries_by_uv_vb(HandleMap<kMeshUvMapCap, MeshUvBinding>& map, void* uv_vb) {
+    if (!uv_vb || map.count == 0u)
+        return 0u;
+    uint32_t removed = 0u;
+    // HandleMap::remove uses Knuth Algorithm R backward-shift deletion, which can relocate
+    // unvisited entries backward across slot indices. Restarting from 0 after each removal
+    // guarantees every matching binding is evicted cleanly with accurate map.count.
+    bool progress = true;
+    while (progress && map.count > 0u) {
+        progress = false;
+        for (uint32_t i = 0u; i < kMeshUvMapCap; ++i) {
+            if (map.entries[i].active && map.entries[i].value.uv_vb == uv_vb) {
+                void* const key = map.entries[i].handle;
+                if (map.remove(key)) {
+                    ++removed;
+                    progress = true;
+                    break;
+                }
+            }
+        }
+    }
+    return removed;
 }
 
 } // namespace dt_vopt

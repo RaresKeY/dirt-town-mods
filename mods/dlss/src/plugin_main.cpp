@@ -6,6 +6,7 @@
  */
 
 #include "dt_mod_api.h"
+#include "dt_temporal_mv_api.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -201,12 +202,15 @@ void* dt_ptr_dt_copy_texture_to_texture = nullptr;
 void* dt_ptr_dt_end_copy_pass = nullptr;
 void* dt_ptr_dt_get_window_flags = nullptr;
 
-void* dt_ptr_dt_stock_mesh_draw = nullptr;
+void* dt_ptr_dt_stock_mesh_draw_site0 = nullptr;
+void* dt_ptr_dt_stock_mesh_draw_site1 = nullptr;
 void* dt_ptr_dt_stock_vertex_uniform = nullptr;
 void* dt_ptr_dt_stock_toml_find = nullptr;
 void* dt_ptr_dt_stock_toml_bool = nullptr;
 void* dt_ptr_dt_stock_toml_integer = nullptr;
 void* dt_ptr_dt_stock_settings_equal = nullptr;
+void* dt_ptr_dt_stock_get_settings = nullptr;
+void* dt_ptr_dt_stock_save_machine_settings = nullptr;
 void* dt_ptr_dt_stock_stream_init = nullptr;
 void* dt_ptr_dt_stock_fprintf = nullptr;
 void* dt_ptr_dt_stock_render_size = nullptr;
@@ -228,6 +232,7 @@ uint32_t dt_off_world_tow_straight = 0x166D8u;
 uint32_t dt_off_world_tow_curved = 0x166F0u;
 uint32_t dt_off_world_skin_draws = 0x16760u;
 uint32_t dt_off_world_sim_tick = 0x16A58u;
+uint32_t dt_off_settings_render_scale = 0x2Cu;
 
 /* Hook entry points implemented in our other translation units (.S / .cpp). */
 void dt_capture_view();
@@ -249,7 +254,8 @@ void dt_temporal_write_settings_hook();
 void dt_temporal_write_settings_hook_27184849();
 void dt_temporal_render_size();
 void dt_temporal_mod_settings_section(float row_height, void* user_data);
-void dt_track_mesh();
+void dt_track_mesh_site0();
+void dt_track_mesh_site1();
 void dt_track_render();
 void dt_track_pipeline();
 void dt_track_indices();
@@ -269,6 +275,7 @@ void dt_release_sampler_hook();
 void dt_bind_fragment_samplers_hook();
 void dt_fxaa_pass_hook();
 void dt_screenshot_hook();
+const void* dt_temporal_mv_service_ptr();
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -293,6 +300,9 @@ struct TemporalBuildTable {
     uint32_t toml_bool;
     uint32_t toml_integer;
     uint32_t settings_equal;
+    uint32_t get_settings;
+    uint32_t save_machine_settings;
+    uint32_t off_settings_render_scale;
     uint32_t stream_init;
     uint32_t fprintf_fn;
     uint32_t render_size;
@@ -341,7 +351,7 @@ struct TemporalBuildTable {
 constexpr TemporalBuildTable kBuild27184849 = {
     true, 0x73200u, 0x780E0u, 0x73340u,
     0xC02D70u, 0x1A52DF0u, 0x19FC560u, 0x19FBF50u,
-    0xA1BDF0u, 0x1B1E400u, 0x18C3C20u, 0xBEB370u,
+    0xA1BDF0u, 0xA22CB0u, 0xA1D030u, 0x2Cu, 0x1B1E400u, 0x18C3C20u, 0xBEB370u,
     0x134D3B0u, 0x12DDBA0u, 0x12D99E7u, 0xA21597u,
     0xBEB301u, 0xC0B044u, 0xC2A7C4u,
     {0x48, 0x8d, 0x84, 0x24, 0x20, 0x04, 0x00, 0x00},
@@ -366,7 +376,7 @@ constexpr TemporalBuildTable kBuild27184849 = {
 constexpr TemporalBuildTable kBuild27140130 = {
     false, 0x0u, 0x0u, 0x0u,
     0xBBD230u, 0x19DD8B0u, 0x1986FC0u, 0x1986A50u,
-    0x9E0290u, 0x1AA6E00u, 0x18508A0u, 0xBA57E0u,
+    0x9E0290u, 0x9E6C90u, 0x9E1530u, 0x24u, 0x1AA6E00u, 0x18508A0u, 0xBA57E0u,
     0x12DA670u, 0x126B6E0u, 0x12675AEu, 0x9E5929u,
     0xBA5771u, 0xBC57C4u, 0xBE3EA4u,
     {0x48, 0x8d, 0x84, 0x24, 0x00, 0x04, 0x00, 0x00},
@@ -423,6 +433,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_off_world_tow_curved = tbl->off_world_tow_curved;
     dt_off_world_skin_draws = tbl->off_world_skin_draws;
     dt_off_world_sim_tick = tbl->off_world_sim_tick;
+    dt_off_settings_render_scale = tbl->off_settings_render_scale;
 
     const uint32_t td = tbl->sdl_thunk_delta;
     const uint32_t sd = tbl->sdl_slot_delta;
@@ -453,12 +464,15 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_end_copy_pass = api->resolve_rva(0x135C610u + td);
     dt_ptr_dt_get_window_flags = api->resolve_rva(0x135DDA0u + td);
 
-    dt_ptr_dt_stock_mesh_draw = api->resolve_rva(tbl->mesh_draw);
+    dt_ptr_dt_stock_mesh_draw_site0 = api->resolve_rva(tbl->mesh_draw);
+    dt_ptr_dt_stock_mesh_draw_site1 = api->resolve_rva(tbl->mesh_draw);
     dt_ptr_dt_stock_vertex_uniform = api->resolve_rva(0x135E720u + td);
     dt_ptr_dt_stock_toml_find = api->resolve_rva(tbl->toml_find);
     dt_ptr_dt_stock_toml_bool = api->resolve_rva(tbl->toml_bool);
     dt_ptr_dt_stock_toml_integer = api->resolve_rva(tbl->toml_integer);
     dt_ptr_dt_stock_settings_equal = api->resolve_rva(tbl->settings_equal);
+    dt_ptr_dt_stock_get_settings = api->resolve_rva(tbl->get_settings);
+    dt_ptr_dt_stock_save_machine_settings = api->resolve_rva(tbl->save_machine_settings);
     dt_ptr_dt_stock_stream_init = api->resolve_rva(tbl->stream_init);
     dt_ptr_dt_stock_fprintf = api->resolve_rva(tbl->fprintf_fn);
     dt_ptr_dt_stock_render_size = api->resolve_rva(tbl->render_size);
@@ -521,9 +535,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(tbl->render_size_sites[2], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_2");
     CHECK_OK(api->hook_call(tbl->render_size_sites[3], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_3");
 
-    // 6. Rigid & skinned mesh draw capture for motion replay.
-    CHECK_OK(api->hook_call(tbl->draw_site_0, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh), &dt_ptr_dt_stock_mesh_draw), "draw_site_0");
-    CHECK_OK(api->hook_call(tbl->draw_site_1, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh), nullptr), "draw_site_1");
+    // 6. Rigid & skinned mesh draw capture for motion replay (distinct site0/site1 chains!).
+    CHECK_OK(api->hook_call(tbl->draw_site_0, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh_site0), &dt_ptr_dt_stock_mesh_draw_site0), "draw_site_0");
+    CHECK_OK(api->hook_call(tbl->draw_site_1, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh_site1), &dt_ptr_dt_stock_mesh_draw_site1), "draw_site_1");
     CHECK_OK(api->hook_sdl_thunk(0x135BD80u + td, 0x1AE5060u + sd, reinterpret_cast<void*>(&dt_track_render), &dt_ptr_stock_begin_render), "track_render");
     CHECK_OK(api->hook_sdl_thunk(0x135BE20u + td, 0x1AE50B0u + sd, reinterpret_cast<void*>(&dt_track_pipeline), &dt_ptr_stock_bind_graphics), "track_pipeline");
     CHECK_OK(api->hook_sdl_thunk(0x135BE30u + td, 0x1AE50B8u + sd, reinterpret_cast<void*>(&dt_track_indices), &dt_ptr_stock_bind_index), "track_indices");
@@ -563,6 +577,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
 #undef CHECK_OK
+
+    if (DT_HOST_HAS_FIELD(api, register_service) && api->register_service) {
+        const uint32_t rc = api->register_service(DT_TEMPORAL_MV_SERVICE_NAME,
+                                                  DT_TEMPORAL_MV_API_VERSION,
+                                                  dt_temporal_mv_service_ptr());
+        if (rc != DT_MOD_OK)
+            api->log(DT_LOG_WARN, "dlss", "Could not register dt.temporal_mv service");
+    }
 
     if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
         && api->register_mod_settings_section) {

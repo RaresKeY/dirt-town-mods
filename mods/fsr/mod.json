@@ -3,7 +3,7 @@
   "id": "fsr",
   "name": "Dirt Town Temporal FSR",
   "version": "0.4.0",
-  "summary": "Standalone native D3D12 AMD FidelityFX FSR runtime plugin with camera, rigid mesh, and avatar motion vectors, Halton jitter fix, swapchain latency fix, and persistent Graphics settings.",
+  "summary": "Standalone native D3D12 AMD FidelityFX FSR runtime plugin with FSR Native AA (100%), RCAS sharpening, R16G16F motion vectors, dt.temporal_mv v1 custom vehicle MV service, negative mip LOD bias, FXAA pass bypass, BGRA8 hardware copy, Halton jitter & swapchain fixes, and unified Graphics/MOD SETTINGS controls.",
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

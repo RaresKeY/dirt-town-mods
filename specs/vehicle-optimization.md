@@ -4,7 +4,7 @@
 
 Standalone freestanding Win64 runtime plugin (`vehicle_optimization.dll`, schema v2, priority `55`) targeting Dirt Town Steam App `5275590` Build `27184849` (with backwards compatibility for Build `27140130`), plus public C ABI header [dt_vehicle_opt_api.h](../sdk/dt_vehicle_opt_api.h) (`"dt.vehicle_opt"` v2, strictly backwards-compatible with v1).
 
-Provides distance-based Multi-LOD vehicle rendering, dynamic `.coarse`/`.dtuv` loading, 16-player density-adaptive LOD scaling with hysteresis, and baked tangent-space bevel normals/AO delivered through an auto-growing companion GPU vertex stream and a BC7/RGBA8 `Texture2DArray`.
+Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and cab-mirror Stock-LOD0 safeguards out of the box, plus optional local Multi-LOD `.mesh`/`.coarse`/`.dtuv` streaming and baked tangent-space bevel normals/AO delivered through an auto-growing companion GPU vertex stream and a BC7/RGBA8 `Texture2DArray` (`vehicles_baked.dtbak`) when local assets are installed.
 
 ## 2. Binary Formats
 
@@ -33,15 +33,16 @@ Provides distance-based Multi-LOD vehicle rendering, dynamic `.coarse`/`.dtuv` l
   - Streams layers in chunks up to a `64 MiB` staging budget (`<= 64 MiB` atlases upload in 1 command buffer with **zero** `SDL_WaitForGPUIdle` calls; larger atlases wait only between chunks).
   - Never uploaded when disabled (`enabled = false` or `baked_bevels = false`); toggling either On live schedules lazy upload safely at the next `SDL_BeginGPURenderPass` boundary (outside any render pass).
 
-## 3. 16-Player Adaptive LOD Controller
+## 3. 16-Player Adaptive LOD Controller & Cab-Mirror Safeguard
 
-- Chainable x64 SEH-annotated trampolines (`src/lod_trampoline.S`) wrap both `MeshDraw` call sites while preserving all volatile registers (`RAX, RCX, RDX, R8..R11, XMM0..XMM5`) and leaving caller stack arguments (`0x20..0x48(%rsp)`) untouched for downstream hooks (`dlss.dll`, `fsr.dll`, stock `MeshDraw`).
-- Reads `World::draws` (`DrawRec` stride `0x120`, `type == 3` at `+0x6C`, unique non-zero `group_id` at `+0x98`, capped at `16,384` records using a 512 B stack bitset) once per main frame and updates `Renderer` fields `coarse_m[4]` (`+0x614`), `coarse_far_m[4]` (`+0x624`), and `coarse_shadow[4]` (`+0x634`) for all 4 quality presets (`quality_preset` at `+0x870`; stock `debug_flags` bit 19 force-LOD0 at `+0x8CF0` / `+0x8C90` is preserved untouched).
+- Chainable x64 SEH-annotated trampolines (`src/lod_trampoline.S`) wrap the shadow and main `MeshDraw` call sites while preserving all volatile registers (`RAX, RCX, RDX, R8..R11, XMM0..XMM5`) and leaving caller stack arguments (`0x20..0x48(%rsp)`) untouched for downstream hooks (`dlss.dll`, `fsr.dll`, stock `MeshDraw`). Both `site_index` and the `is_shadow` stack argument (`0x30(%rsp)` at the call site) plus `Renderer::is_mirror_pass` (`+0xB60` on `27184849` / `+0xB20` on `27140130`) determine main-pass sampling, preventing stalls even if an upstream hook merges sites.
+- A third SEH-annotated wrapping trampoline (`dt_vopt_mesh_draw_mirror`) hooks the cab-mirror `MeshDraw` call site (`0xC11F95` on `27184849`, `0xBCC685` on `27140130`, gated on non-zero RVA). Because stock `MeshDraw` bypasses `coarse_m`/`coarse_far_m` when `is_mirror_pass != 0`, `dt_vopt_mirror_pre`/`dt_vopt_mirror_post` temporarily set and restore `Renderer::debug_flags` bit 19 (`+0x8CF0` / `+0x8C90`, Force LOD0) whenever `Enabled = Off` or `LOD Mode = Stock (LOD0 Only)` with concatenated multi-LOD mod meshes loaded, preserving any caller-set bit 19.
+- Reads `World::draws` (`DrawRec` stride `0x120`, `type == 3` at `+0x6C`, unique non-zero `group_id` at `+0x98`, capped at `16,384` records using a 512 B stack bitset) once per main frame and updates `Renderer` fields `coarse_m[4]` (`+0x614`), `coarse_far_m[4]` (`+0x624`), and `coarse_shadow[4]` (`+0x634`) for all 4 quality presets (`quality_preset` at `+0x870`).
 - **LOD Modes**:
   - `Auto (16p Dynamic)` (default): 4 vehicle-density tiers (`<= 4`, `5..10`, `11..16`, `17+` active vehicles) with a 2-vehicle downgrade deadband (`[3..4]`, `[9..10]`, `[15..16]`) and `30`-frame dwell/hold hysteresis so LODs never oscillate as vehicles enter or leave the scene.
   - `Balanced`: fixed quality-scaled distances (`4.5/6/8/10 m` LOD1, `38/50/65/80 m` LOD2, shadow `2`).
   - `Performance (16p Max)`: fixed aggressive distances (`3.5/4/4.5/5 m` LOD1, `16/22/26/30 m` LOD2, shadow `2`).
-  - `Stock (LOD0 Only)` / `Enabled = Off`: restores captured stock distances when vanilla meshes are loaded, or forces Stock LOD0 (`coarse_m = 10000 m`, `coarse_far_m = 20000 m`, `coarse_shadow = 0`) when concatenated multi-LOD mod meshes are resident so toggling Off live immediately renders pristine Stock LOD0 with zero unbaked low-poly artifacts.
+  - `Stock (LOD0 Only)` / `Enabled = Off`: restores captured stock distances when vanilla meshes are loaded, or forces Stock LOD0 (`coarse_m = 10000 m`, `coarse_far_m = 20000 m`, `coarse_shadow = 0`, plus cab-mirror bit-19 guard) when concatenated multi-LOD mod meshes are resident so toggling Off live immediately renders pristine Stock LOD0 in both main and mirror passes.
 
 ## 4. Pipeline Extension, Service `"dt.vehicle_opt"` v2 & UI
 
@@ -61,7 +62,7 @@ Provides distance-based Multi-LOD vehicle rendering, dynamic `.coarse`/`.dtuv` l
 | `LoadMachineMesh -> ExistsPackOrFile(.coarse)` | `hook_call` | `0xEF9E32 -> 0x1340690` | `0xEA1DF2 -> 0x12CD970` |
 | `LoadMachineMesh -> ReadPackOrFile(.coarse)` | `hook_call` | `0xEF9E5A -> 0x13431C0` | `0xEA1E1A -> 0x12D0480` |
 | `UploadMeshToGPU -> UploadBuffer(verts)` | `hook_call` | `0xBF6AEE -> 0x13563C0` | `0xBB0F6E -> 0x12E3580` |
-| `MeshDraw` (shadow + main pass, chained) | `hook_call` (×2) | `0xC2A0EB`, `0xC2A7F5 -> 0xC02D70` | `0xBE376A`, `0xBE3ED5 -> 0xBBD230` |
+| `MeshDraw` (shadow, main, cab-mirror; chained) | `hook_call` (×3) | `0xC2A0EB`, `0xC2A7F5`, `0xC11F95 -> 0xC02D70` | `0xBE376A`, `0xBE3ED5`, `0xBCC685 -> 0xBBD230` |
 | `ReadShader` (standalone shaders, chained) | `hook_call` (×2) | `0x1358117`, `0x135824D -> 0x13577C0` | `0x12E5137`, `0x12E525D -> 0x12E47E0` |
 | SDL3 GPU thunks (9 chained hooks) | `hook_sdl_thunk` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |
 

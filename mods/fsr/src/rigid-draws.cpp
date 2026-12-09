@@ -1,9 +1,22 @@
 #include "rigid-draws.h"
+#include "dt_temporal_mv_api.h"
+#include "temporal-mv-queue.h"
 #ifdef DT_REPLAY_SKIN
 #include "skin-draws.h"
 #endif
+#if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)
+#include "temporal-present.h"
+#endif
 
 namespace {
+
+inline bool upscaler_disabled() {
+#if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)
+    return temporal_frame_disabled();
+#else
+    return false;
+#endif
+}
 
 constexpr unsigned max_draws = 4096;
 constexpr unsigned slot_count = 2 * max_draws;
@@ -80,10 +93,13 @@ struct DrawHistory {
     Candidate candidate;
     void* replay_device;
     void* replay_pipeline;
+    void* replay_pipeline_32;
     DrawFrame frames[2];
 };
 static_assert(sizeof(DrawHistory) <= 2 * 1024 * 1024);
 static_assert(offsetof(DrawHistory, render_thread) == 64);
+
+alignas(64) dt_mv::CustomRigidQueue g_custom_rigid{};
 
 bool on_render_thread(uintptr_t expected) {
     uintptr_t current;
@@ -114,6 +130,23 @@ uint16_t* find_slot(DrawFrame& frame, const RigidDrawKey& key) {
     while (frame.slots[offset] && !(frame.draws[frame.slots[offset] - 1].key == key))
         offset = (offset + 1) & (slot_count - 1);
     return &frame.slots[offset];
+}
+
+bool pose_bit_equal(const RigidDraw& a, const RigidDraw& b) {
+    uint64_t aa[3], ba[3];
+    __builtin_memcpy_inline(aa, a.anchor, sizeof(aa));
+    __builtin_memcpy_inline(ba, b.anchor, sizeof(ba));
+    if (((aa[0] ^ ba[0]) | (aa[1] ^ ba[1]) | (aa[2] ^ ba[2])) != 0)
+        return false;
+    uint64_t am[6], bm[6];
+    __builtin_memcpy_inline(am, a.transform.model_basis, sizeof(am));
+    __builtin_memcpy_inline(bm, b.transform.model_basis, sizeof(bm));
+    uint64_t diff = 0;
+    for (unsigned i = 0; i < 6; ++i)
+        diff |= am[i] ^ bm[i];
+    if (diff != 0)
+        return false;
+    return a.transform.bevel[0] == b.transform.bevel[0];
 }
 
 bool translated(const RigidDraw& current, const RigidDraw& previous) {
@@ -233,8 +266,12 @@ void assign_group_segment(DrawHistory& history, uintptr_t address, uint16_t grou
 extern "C" {
 extern DT_HIDDEN DrawHistory dt_rigid_history;
 extern DT_HIDDEN TowRanges dt_tow_ranges;
-GAME_ABI void dt_stock_mesh_draw(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
-                                 uint64_t, uint64_t, uint64_t);
+using StockMeshDrawFn = void (GAME_ABI *)(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
+                                          uint64_t, uint64_t, uint64_t);
+GAME_ABI void dt_stock_mesh_draw_site0(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
+                                       uint64_t, uint64_t, uint64_t);
+GAME_ABI void dt_stock_mesh_draw_site1(void*, void*, void*, const void*, uint64_t, uint64_t, uint64_t,
+                                       uint64_t, uint64_t, uint64_t);
 
 GAME_ABI void* dt_track_render(void* command, const void* target, uint32_t count, const DepthTarget* depth) {
     void* pass = dt_stock_begin_render(command, target, count, depth);
@@ -266,12 +303,12 @@ GAME_ABI void dt_track_indices(void* pass, const BufferBinding* binding, uint32_
     dt_stock_bind_index(pass, binding, size);
 }
 
-GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const void* scene,
+static void track_mesh_impl(void* renderer, void* command, void* pass, const void* scene,
                             uint64_t view, uint64_t origin, uint64_t draw_flags, uint64_t flags,
-                            uint64_t statistics, uint64_t extra) {
+                            uint64_t statistics, uint64_t extra, StockMeshDrawFn next_mesh_draw) {
     auto& history = dt_rigid_history;
-    if (!on_render_thread(history.render_thread)) {
-        dt_stock_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
+    if (upscaler_disabled() || !on_render_thread(history.render_thread)) {
+        next_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
         return;
     }
     const auto* render = static_cast<const unsigned char*>(renderer);
@@ -321,7 +358,7 @@ GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const voi
         ++history.stats.depth_passes;
     }
     history.candidate.ready = false;
-    dt_stock_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
+    next_mesh_draw(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra);
 #ifdef DT_REPLAY_SKIN
     if (main_depth)
         end_skin_capture();
@@ -330,12 +367,26 @@ GAME_ABI void dt_track_mesh(void* renderer, void* command, void* pass, const voi
     history.candidate.ready = false;
 }
 
+GAME_ABI void dt_track_mesh_site0(void* renderer, void* command, void* pass, const void* scene,
+                                  uint64_t view, uint64_t origin, uint64_t draw_flags, uint64_t flags,
+                                  uint64_t statistics, uint64_t extra) {
+    track_mesh_impl(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra,
+                    &dt_stock_mesh_draw_site0);
+}
+
+GAME_ABI void dt_track_mesh_site1(void* renderer, void* command, void* pass, const void* scene,
+                                  uint64_t view, uint64_t origin, uint64_t draw_flags, uint64_t flags,
+                                  uint64_t statistics, uint64_t extra) {
+    track_mesh_impl(renderer, command, pass, scene, view, origin, draw_flags, flags, statistics, extra,
+                    &dt_stock_mesh_draw_site1);
+}
+
 // Called only at the regular 240-byte rigid uniform uploads. The leaf
 // stubs put the owning draw record in the fifth Windows x64 argument.
 GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* values, uint32_t size,
                                     const unsigned char* record) {
     auto& history = dt_rigid_history;
-    if (!on_render_thread(history.render_thread)) {
+    if (upscaler_disabled() || !on_render_thread(history.render_thread)) {
         dt_stock_vertex_uniform(command, slot, values, size);
         return;
     }
@@ -370,13 +421,10 @@ GAME_ABI void dt_track_mesh_uniform(void* command, uint32_t slot, const float* v
             candidate.source_type = tow ? (tow->source & 0x800000ff) : 0;
             candidate.mesh = *reinterpret_cast<const uint32_t*>(record + 0x78);
             candidate.part = *reinterpret_cast<const uint32_t*>(record + 0x7c);
-            for (unsigned i = 0; i < 16; ++i)
-                candidate.transform.mvp[i] = values[i];
-            for (unsigned i = 0; i < 12; ++i)
-                candidate.transform.model_basis[i] = values[16 + i];
+            __builtin_memcpy_inline(candidate.transform.mvp, values, sizeof(candidate.transform.mvp));
+            __builtin_memcpy_inline(candidate.transform.model_basis, values + 16, sizeof(candidate.transform.model_basis));
             candidate.transform.bevel[0] = values[36];
-            for (unsigned i = 0; i < 3; ++i)
-                candidate.anchor[i] = reinterpret_cast<const double*>(record + 0x40)[i];
+            __builtin_memcpy_inline(candidate.anchor, record + 0x40, sizeof(candidate.anchor));
             candidate.ready = true;
         }
     }
@@ -390,9 +438,11 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
     if (on_render_thread(history.render_thread) && history.mesh_pass && pass == history.mesh_pass) {
         ++history.stats.draw_calls;
 #ifdef DT_REPLAY_SKIN
-        const auto& bindings = history.bound;
-        capture_skin_draw(bindings.pipeline, bindings.vertex, bindings.index, bindings.index_size,
-                          count, instances, first, base_vertex, first_instance, indexed);
+        if (dt_skin_pending) {
+            const auto& bindings = history.bound;
+            capture_skin_draw(bindings.pipeline, bindings.vertex, bindings.index, bindings.index_size,
+                              count, instances, first, base_vertex, first_instance, indexed);
+        }
 #endif
         if (candidate.ready && count && instances == 1 && first_instance == 0) {
             const auto& bound = history.bound;
@@ -419,9 +469,8 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
                     auto& draw = frame.draws[frame.count++];
                     slot = static_cast<uint16_t>(frame.count);
                     draw.key = key;
-                    draw.transform = candidate.transform;
-                    for (unsigned i = 0; i < 3; ++i)
-                        draw.anchor[i] = candidate.anchor[i];
+                    __builtin_memcpy_inline(&draw.transform, &candidate.transform, sizeof(draw.transform));
+                    __builtin_memcpy_inline(draw.anchor, candidate.anchor, sizeof(draw.anchor));
                     draw.duplicate = false;
                     dt_tow_ranges.draws += key.tow != no_tow;
                 } else {
@@ -437,15 +486,123 @@ static void track_draw(void* pass, uint32_t count, uint32_t instances, uint32_t 
 
 GAME_ABI void dt_track_indexed(void* pass, uint32_t count, uint32_t instances, uint32_t first,
                                int32_t base_vertex, uint32_t first_instance) {
-    track_draw(pass, count, instances, first, base_vertex, first_instance, true);
+    if (dt_rigid_history.mesh_pass && pass == dt_rigid_history.mesh_pass && !upscaler_disabled())
+        track_draw(pass, count, instances, first, base_vertex, first_instance, true);
     dt_stock_draw_indexed(pass, count, instances, first, base_vertex, first_instance);
 }
 
 GAME_ABI void dt_track_primitives(void* pass, uint32_t count, uint32_t instances,
                                   uint32_t first, uint32_t first_instance) {
-    track_draw(pass, count, instances, first, 0, first_instance, false);
+    if (dt_rigid_history.mesh_pass && pass == dt_rigid_history.mesh_pass && !upscaler_disabled())
+        track_draw(pass, count, instances, first, 0, first_instance, false);
     dt_stock_draw_primitives(pass, count, instances, first, first_instance);
 }
+}
+
+namespace {
+
+uint8_t temporal_mv_is_active() {
+    if (upscaler_disabled())
+        return 0u;
+#if defined(DT_PRESENT_TEMPORAL) && !defined(DT_READBACK)
+    const uint32_t w = dt_view_history.width ? dt_view_history.width : dt_temporal_present.render_width;
+    const uint32_t h = dt_view_history.height ? dt_view_history.height : dt_temporal_present.render_height;
+    return needs_temporal_motion(w, h) ? 1u : 0u;
+#else
+    return 1u;
+#endif
+}
+
+uint8_t temporal_mv_submit_rigid_draw(const DtTemporalRigidDraw* draw) {
+    if (!draw || !temporal_mv_is_active())
+        return 0u;
+    if (dt_rigid_history.render_thread != 0u && !on_render_thread(dt_rigid_history.render_thread))
+        return 0u;
+    return g_custom_rigid.enqueue(
+        draw->vertex_buffer, draw->index_buffer,
+        draw->vertex_offset, draw->index_offset,
+        draw->vertex_stride, draw->index_size,
+        draw->index_count, draw->first_index, draw->base_vertex,
+        draw->owner_id, draw->part_id,
+        draw->mvp, draw->model_basis, draw->anchor) ? 1u : 0u;
+}
+
+const DtTemporalMvApi g_temporal_mv_service = {
+    DT_TEMPORAL_MV_API_VERSION,
+    sizeof(DtTemporalMvApi),
+    &temporal_mv_is_active,
+    &temporal_mv_submit_rigid_draw,
+};
+
+#ifdef DT_REPLAY_RIGID
+void make_rigid_draw_from_custom(const dt_mv::CustomRigidRecord& rec, RigidDraw& out) {
+    out = {};
+    out.key.vertex_buffer = rec.key.vertex_buffer;
+    out.key.index_buffer = rec.key.index_buffer;
+    out.key.vertex_offset = rec.key.vertex_offset;
+    out.key.index_offset = rec.key.index_offset;
+    out.key.count = rec.key.index_count;
+    out.key.first = rec.key.first_index;
+    out.key.base_vertex = rec.key.base_vertex;
+    out.key.index_size = rec.key.index_size;
+    __builtin_memcpy_inline(out.transform.mvp, rec.mvp, sizeof(out.transform.mvp));
+    __builtin_memcpy_inline(out.transform.model_basis, rec.model_basis, sizeof(out.transform.model_basis));
+    // bevel remains {0, 0, 0, 0} for all custom draws.
+    __builtin_memcpy_inline(out.anchor, rec.anchor, sizeof(out.anchor));
+}
+
+void replay_custom_rigid_draws(DrawHistory& history, void* command, void* motion, void* depth, bool reset) {
+    const auto& cur = g_custom_rigid.current_frame();
+    const auto& prev = g_custom_rigid.previous_frame();
+    if (reset || cur.count == 0u || prev.sequence + 2u != cur.sequence
+        || cur.renderer != prev.renderer || cur.width != prev.width || cur.height != prev.height) {
+        return;
+    }
+    for (uint32_t i = 0u; i < cur.count; ++i) {
+        const auto& rec = cur.draws[i];
+        const auto* prior = dt_mv::CustomRigidQueue::find_match(prev, rec.key, i);
+        if (!prior)
+            continue;
+        ++g_custom_rigid.matched_total;
+        if (!dt_mv::should_replay_custom_draw(rec, *prior, cur.cam_origin, prev.cam_origin))
+            continue;
+        void* target_pipe = nullptr;
+        if (rec.key.vertex_stride == dt_mv::kStrideVertex32) {
+            if (!history.replay_pipeline_32 && history.replay_device)
+                history.replay_pipeline_32 = create_rigid_pipeline_stride(history.replay_device, dt_mv::kStrideVertex32);
+            target_pipe = history.replay_pipeline_32;
+        } else {
+            target_pipe = history.replay_pipeline;
+        }
+        if (!target_pipe)
+            continue;
+        if (!dt_replay_pass.pass) {
+            begin_rigid_replay(command, target_pipe, motion, depth);
+        } else if (dt_replay_pass.pipeline != target_pipe) {
+            switch_rigid_replay_pipeline(dt_replay_pass.pass, target_pipe);
+        }
+        if (dt_replay_pass.pass && dt_replay_pass.pipeline == target_pipe) {
+            RigidDraw cur_rd{};
+            RigidDraw prev_rd{};
+            make_rigid_draw_from_custom(rec, cur_rd);
+            make_rigid_draw_from_custom(*prior, prev_rd);
+            replay_rigid_draw(command, dt_replay_pass.pass, cur_rd, prev_rd,
+                              cur.width, cur.height, cur.jitter, prev.jitter);
+            ++g_custom_rigid.replayed_total;
+            ++history.stats.replayed;
+        }
+    }
+}
+#endif
+
+} // namespace
+
+void discard_pending_custom_draws() {
+    g_custom_rigid.discard_pending();
+}
+
+extern "C" const void* dt_temporal_mv_service_ptr() {
+    return &g_temporal_mv_service;
 }
 
 void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* motion, void* depth, bool reset) {
@@ -453,89 +610,118 @@ void finish_rigid_frame([[maybe_unused]] void* command, [[maybe_unused]] void* m
     auto& current = history.frames[history.frame_index];
     auto& previous = history.frames[history.frame_index ^ 1];
     const auto& camera = dt_view_history;
-    if (current.sequence != camera.sequence || current.renderer != camera.renderer || current.depth != depth)
+    const bool stock_ready = (current.sequence == camera.sequence && current.renderer == camera.renderer
+                              && current.depth == depth);
+    const bool has_custom = (g_custom_rigid.pending_count > 0u);
+    if (!stock_ready && !has_custom)
         return;
-#if defined(DT_VERIFY_TOW_FITTINGS)
-    dt_tow_ranges.tow_only = 2;
-#elif defined(DT_VERIFY_TOW)
-    dt_tow_ranges.tow_only = 1;
-#endif
-    current.width = camera.width;
-    current.height = camera.height;
-    current.jitter[0] = camera.jitter[0];
-    current.jitter[1] = camera.jitter[1];
-    history.stats.draws = current.count;
-    if (!reset && current.scene == previous.scene && previous.sequence + 2 == current.sequence
-        && current.width == previous.width && current.height == previous.height) {
+
+    if (camera.width > 0u && camera.height > 0u) {
+        g_custom_rigid.commit_pending(camera.sequence, camera.renderer, depth,
+                                      camera.width, camera.height, camera.jitter, camera.current_origin);
+    } else {
+        g_custom_rigid.discard_pending();
+    }
+
 #ifdef DT_REPLAY_RIGID
-        void* pass = nullptr;
-        if (history.replay_device != dt_motion_state.device) {
-            history.replay_device = dt_motion_state.device;
-            history.replay_pipeline = create_rigid_pipeline(history.replay_device);
-        }
-        history.stats.pipeline_status = history.replay_pipeline ? 2 : 1;
+    dt_replay_pass = {};
+    if (history.replay_device != dt_motion_state.device) {
+        history.replay_device = dt_motion_state.device;
+        history.replay_pipeline = create_rigid_pipeline(history.replay_device);
+        history.replay_pipeline_32 = nullptr;
+    }
+#endif
+
+    if (stock_ready) {
+#if defined(DT_VERIFY_TOW_FITTINGS)
+        dt_tow_ranges.tow_only = 2;
+#elif defined(DT_VERIFY_TOW)
+        dt_tow_ranges.tow_only = 1;
+#endif
+        current.width = camera.width;
+        current.height = camera.height;
+        current.jitter[0] = camera.jitter[0];
+        current.jitter[1] = camera.jitter[1];
+        history.stats.draws = current.count;
+        if (!reset && current.scene == previous.scene && previous.sequence + 2 == current.sequence
+            && current.width == previous.width && current.height == previous.height) {
+#ifdef DT_REPLAY_RIGID
+            history.stats.pipeline_status = history.replay_pipeline ? 2 : 1;
 #endif
 #ifdef DT_VERIFY_RIGID
-        const bool compare = begin_rigid_readback(command, motion);
+            const bool compare = begin_rigid_readback(command, motion);
 #endif
-        for (unsigned i = 0; i < current.count; ++i) {
-            const auto& draw = current.draws[i];
-            const unsigned last = *find_slot(previous, draw.key);
-            if (last && !draw.duplicate && !previous.draws[last - 1].duplicate) {
-                const auto& prior = previous.draws[last - 1];
-                const bool moved = translated(draw, prior);
-                ++history.stats.historical;
-                history.stats.translated += moved;
-                const bool is_tow = draw.key.tow != no_tow;
-                const bool is_fitting = is_tow && draw.key.tow != tow_link;
-                dt_tow_ranges.matches += is_tow;
-                dt_tow_ranges.fitting_matches += is_fitting;
+            for (unsigned i = 0; i < current.count; ++i) {
+                const auto& draw = current.draws[i];
+                const unsigned last = (i < previous.count && previous.draws[i].key == draw.key)
+                                    ? (i + 1)
+                                    : *find_slot(previous, draw.key);
+                if (last && !draw.duplicate && !previous.draws[last - 1].duplicate) {
+                    const auto& prior = previous.draws[last - 1];
+                    const bool identical = pose_bit_equal(draw, prior);
+                    const bool moved = !identical && translated(draw, prior);
+                    ++history.stats.historical;
+                    history.stats.translated += moved;
+                    const bool is_tow = draw.key.tow != no_tow;
+                    const bool is_fitting = is_tow && draw.key.tow != tow_link;
+                    dt_tow_ranges.matches += is_tow;
+                    dt_tow_ranges.fitting_matches += is_fitting;
 #ifdef DT_REPLAY_RIGID
 #if defined(DT_VERIFY_SKIN)
-                continue;
+                    continue;
 #elif defined(DT_VERIFY_TOW_FITTINGS)
-                if (!is_fitting)
-                    continue;
+                    if (!is_fitting)
+                        continue;
 #elif defined(DT_VERIFY_TOW)
-                if (!is_tow)
-                    continue;
+                    if (!is_tow)
+                        continue;
 #endif
-                // Camera reprojection already covers objects whose own pose did not change.
-                if (!moved && !changes_shape(draw, prior))
-                    continue;
-                if (!pass && history.stats.pipeline_status == 2) {
-                    pass = begin_rigid_replay(command, history.replay_pipeline, motion, depth);
-                    history.stats.pipeline_status = pass ? 4 : 3;
-                }
-                if (pass) {
-                    replay_rigid_draw(command, pass, draw, prior, current.width, current.height,
-                                      current.jitter, previous.jitter);
-                    ++history.stats.replayed;
-                    dt_tow_ranges.replayed += is_tow;
-                    dt_tow_ranges.fitting_replays += is_fitting;
-                }
+                    // Camera reprojection already covers objects whose own pose did not change.
+                    if (identical || (!moved && !changes_shape(draw, prior)))
+                        continue;
+                    if (!dt_replay_pass.pass && history.stats.pipeline_status == 2) {
+                        void* pass = begin_rigid_replay(command, history.replay_pipeline, motion, depth);
+                        history.stats.pipeline_status = pass ? 4 : 3;
+                    }
+                    if (dt_replay_pass.pass) {
+                        replay_rigid_draw(command, dt_replay_pass.pass, draw, prior, current.width, current.height,
+                                          current.jitter, previous.jitter);
+                        ++history.stats.replayed;
+                        dt_tow_ranges.replayed += is_tow;
+                        dt_tow_ranges.fitting_replays += is_fitting;
+                    }
 #endif
+                }
             }
-        }
 #ifdef DT_REPLAY_RIGID
-        if (pass)
-            end_rigid_replay(pass);
+            replay_custom_rigid_draws(history, command, motion, depth, reset);
 #endif
 #ifdef DT_REPLAY_SKIN
 #if !defined(DT_VERIFY_TOW) && !defined(DT_VERIFY_TOW_FITTINGS)
-        finish_skin_frame(command, motion, depth, previous.jitter);
+            finish_skin_frame(command, motion, depth, previous.jitter);
 #endif
+#endif
+#ifdef DT_REPLAY_RIGID
+            if (dt_replay_pass.pass)
+                end_rigid_replay(dt_replay_pass.pass);
 #endif
 #ifdef DT_VERIFY_RIGID
-        if (compare)
-            end_rigid_readback(command, motion);
+            if (compare)
+                end_rigid_readback(command, motion);
+#endif
+        }
+        history.stats.sequence = current.sequence;
+        dt_tow_ranges.matched_frame = current.sequence;
+#ifdef DT_REPLAY_SKIN
+        publish_skin_frame(current.sequence);
+#endif
+    } else {
+#ifdef DT_REPLAY_RIGID
+        replay_custom_rigid_draws(history, command, motion, depth, reset);
+        if (dt_replay_pass.pass)
+            end_rigid_replay(dt_replay_pass.pass);
 #endif
     }
-    history.stats.sequence = current.sequence;
-    dt_tow_ranges.matched_frame = current.sequence;
-#ifdef DT_REPLAY_SKIN
-    publish_skin_frame(current.sequence);
-#endif
 }
 
 #ifdef DT_REPLAY_SKIN
@@ -550,9 +736,13 @@ void clear_rigid_device(void* device) {
     if (history.replay_device == device) {
         if (history.replay_pipeline)
             dt_release_graphics_pipeline(device, history.replay_pipeline);
+        if (history.replay_pipeline_32)
+            dt_release_graphics_pipeline(device, history.replay_pipeline_32);
         history.replay_device = nullptr;
         history.replay_pipeline = nullptr;
+        history.replay_pipeline_32 = nullptr;
     }
+    g_custom_rigid.reset();
 #ifdef DT_REPLAY_SKIN
     clear_skin_device(device);
 #endif
