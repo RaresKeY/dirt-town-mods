@@ -28,7 +28,7 @@ constexpr size_t kMaxChainloads = 8;
 constexpr size_t kMaxChainloadName = 128;
 constexpr size_t kMaxMods = 64;
 constexpr size_t kMaxPath = 512;
-constexpr size_t kMaxJsonBytes = 16384;
+constexpr size_t kMaxJsonBytes = 65536;
 constexpr size_t kConfigCapacity = 16384;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
@@ -66,7 +66,17 @@ enum class SkipReason : uint8_t {
     MissingRequirement = 4u,
     Cycle = 5u,
     InitFailed = 6u,
+    MissingProvider = 7u,
 };
+
+static_assert(static_cast<uint32_t>(SkipReason::None) == DT_MOD_SKIP_NONE);
+static_assert(static_cast<uint32_t>(SkipReason::Disabled) == DT_MOD_SKIP_DISABLED);
+static_assert(static_cast<uint32_t>(SkipReason::UnsupportedBuild) == DT_MOD_SKIP_UNSUPPORTED_BUILD);
+static_assert(static_cast<uint32_t>(SkipReason::Conflict) == DT_MOD_SKIP_CONFLICT);
+static_assert(static_cast<uint32_t>(SkipReason::MissingRequirement) == DT_MOD_SKIP_MISSING_REQUIREMENT);
+static_assert(static_cast<uint32_t>(SkipReason::Cycle) == DT_MOD_SKIP_CYCLE);
+static_assert(static_cast<uint32_t>(SkipReason::InitFailed) == DT_MOD_SKIP_INIT_FAILED);
+static_assert(static_cast<uint32_t>(SkipReason::MissingProvider) == DT_MOD_SKIP_MISSING_PROVIDER);
 
 struct DiscoveredPlugin {
     char id[64];
@@ -78,13 +88,16 @@ struct DiscoveredPlugin {
     char conflicts[2304];
     char requires_list[1024];
     char recommended_list[512];
+    char required_providers_csv[256];
+    char requires_csv[256];
+    char conflicts_csv[256];
     int32_t priority;
     PluginRoot root;          // Discovery root (dt_mods/ takes precedence over mods/)
     bool enabled;             // Configured choice (preserved for F6 UI)
     bool allow_unknown_build;
     bool runtime_active;      // True only after dt_mod_init returns DT_MOD_OK
     SkipReason skip_reason;
-    char skip_detail[64];     // Conflicting or missing dependency id
+    char skip_detail[96];     // Conflicting/missing mod id, missing provider DLL, or init error detail
 };
 
 inline size_t cstr_len(const char* s) {
@@ -461,6 +474,189 @@ inline bool json_array_contains_string(const char* raw_array, const char* needle
     return false;
 }
 
+inline void json_string_array_to_csv(const char* raw_array, char* out_csv, size_t cap) {
+    if (!cap)
+        return;
+    out_csv[0] = '\0';
+    if (!raw_array)
+        return;
+    const char* cursor = raw_array;
+    bool first = true;
+    while (*cursor) {
+        if (*cursor++ != '"')
+            continue;
+        char item[96];
+        size_t len = 0;
+        while (*cursor && *cursor != '"') {
+            char ch = *cursor++;
+            if (ch == '\\') {
+                if (!*cursor)
+                    return;
+                ch = *cursor++;
+            }
+            if (len + 1 < sizeof(item))
+                item[len++] = ch;
+        }
+        if (*cursor != '"')
+            return;
+        ++cursor;
+        item[len] = '\0';
+        if (!len)
+            continue;
+        if (!first && !cstr_append(out_csv, cap, ","))
+            return;
+        if (!cstr_append(out_csv, cap, item))
+            return;
+        first = false;
+    }
+}
+
+/* Extract required provider DLL filenames from top-level `"providers": [ { ... }, ... ]`.
+ * Matches loader/core.py semantics: `"required"` defaults to true when omitted. */
+inline void extract_required_providers_csv(const char* json_text, char* out_csv, size_t cap) {
+    if (!cap)
+        return;
+    out_csv[0] = '\0';
+    if (!json_text)
+        return;
+    const char* arr = find_json_member(json_text, "providers");
+    if (!arr || *arr != '[')
+        return;
+    const char* p = arr + 1;
+    bool first = true;
+    auto skip_ws = [&]() {
+        while (is_json_ws(*p))
+            ++p;
+    };
+    auto skip_string = [&]() -> bool {
+        if (*p != '"')
+            return false;
+        ++p;
+        while (*p) {
+            if (*p == '\\') {
+                ++p;
+                if (!*p)
+                    return false;
+                ++p;
+                continue;
+            }
+            if (*p == '"') {
+                ++p;
+                return true;
+            }
+            ++p;
+        }
+        return false;
+    };
+    auto skip_compound = [&]() -> bool {
+        if (*p != '{' && *p != '[')
+            return false;
+        int depth = 0;
+        while (*p) {
+            if (*p == '"') {
+                if (!skip_string())
+                    return false;
+                continue;
+            }
+            if (*p == '{' || *p == '[')
+                ++depth;
+            else if (*p == '}' || *p == ']') {
+                --depth;
+                if (depth == 0) {
+                    ++p;
+                    return true;
+                }
+            }
+            ++p;
+        }
+        return false;
+    };
+
+    for (;;) {
+        skip_ws();
+        if (*p == ']' || *p == '\0')
+            return;
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p == '{') {
+            const char* obj_start = p;
+            if (!skip_compound())
+                return;
+            bool req = true;
+            extract_json_bool_in(obj_start, "required", req);
+            if (!req)
+                continue;
+            char fname[128];
+            if (!extract_json_string_in(obj_start, "filename", fname, sizeof(fname)))
+                continue;
+            if (!is_safe_segment(fname))
+                continue;
+            if (!first && !cstr_append(out_csv, cap, ","))
+                return;
+            if (!cstr_append(out_csv, cap, fname))
+                return;
+            first = false;
+        } else if (*p == '"') {
+            if (!skip_string())
+                return;
+        } else if (*p == '[') {
+            if (!skip_compound())
+                return;
+        } else {
+            while (*p && !is_json_delim(*p))
+                ++p;
+        }
+    }
+}
+
+/* Check whether any required provider filename in `plugin.required_providers_csv` is absent.
+ * Returns true and copies the first missing filename into `missing_out` if missing. */
+template <typename FileExistsFn>
+inline bool find_missing_provider(
+    const DiscoveredPlugin& plugin,
+    FileExistsFn&& exists_fn,
+    char* missing_out = nullptr,
+    size_t missing_cap = 0
+) {
+    if (missing_out && missing_cap)
+        missing_out[0] = '\0';
+    const char* p = plugin.required_providers_csv;
+    while (p && *p) {
+        const char* start = p;
+        while (*p && *p != ',')
+            ++p;
+        const size_t len = static_cast<size_t>(p - start);
+        if (*p == ',')
+            ++p;
+        if (len == 0 || len >= 128)
+            continue;
+        char fname[128];
+        for (size_t i = 0; i < len; ++i)
+            fname[i] = start[i];
+        fname[len] = '\0';
+        if (!exists_fn(fname)) {
+            if (missing_out && missing_cap)
+                cstr_copy(missing_out, missing_cap, fname);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void populate_mod_status(const DiscoveredPlugin& plugin, DtModStatus& out) {
+    out.id = plugin.id;
+    out.name = plugin.name;
+    out.enabled = plugin.enabled ? 1u : 0u;
+    out.loaded = plugin.runtime_active ? 1u : 0u;
+    out.skip_reason = static_cast<uint8_t>(plugin.skip_reason);
+    out.reserved0 = 0u;
+    out.detail = plugin.skip_detail;
+    out.requires_csv = plugin.requires_csv;
+    out.conflicts_csv = plugin.conflicts_csv;
+}
+
 /* Parse a discovered plugin's mod.json into `out`. Returns false if not a native plugin
  * (e.g. shader pack with no plugin.dll) or if manifest fields are invalid/truncated. */
 inline bool parse_plugin_manifest(
@@ -500,6 +696,9 @@ inline bool parse_plugin_manifest(
             cstr_append(out.recommended_list, sizeof(out.recommended_list), ",");
         cstr_append(out.recommended_list, sizeof(out.recommended_list), after_list);
     }
+    json_string_array_to_csv(out.requires_list, out.requires_csv, sizeof(out.requires_csv));
+    json_string_array_to_csv(out.conflicts, out.conflicts_csv, sizeof(out.conflicts_csv));
+    extract_required_providers_csv(json_text, out.required_providers_csv, sizeof(out.required_providers_csv));
 
     int32_t prio = 50;
     if (!extract_json_int32_in(plugin_obj, "priority", prio))
@@ -644,6 +843,69 @@ inline bool requires_satisfied_against(
         }
     }
     return true;
+}
+
+inline void append_plugin_label(char* dst, size_t cap, const DiscoveredPlugin& mod) {
+    if (mod.name[0] && !cstr_eq(mod.name, mod.id)) {
+        cstr_append(dst, cap, mod.name);
+        cstr_append(dst, cap, " (");
+        cstr_append(dst, cap, mod.id);
+        cstr_append(dst, cap, ")");
+    } else {
+        cstr_append(dst, cap, mod.id);
+    }
+}
+
+/* Extended choice validation that formats a player-readable named conflict/requirement message
+ * into `detail_out` (for DtHostApi::save_mod_choices_ex). */
+inline uint32_t validate_mod_choices_ex(
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* enabled,
+    char* detail_out = nullptr,
+    size_t detail_cap = 0
+) {
+    if (detail_out && detail_cap)
+        detail_out[0] = '\0';
+    for (size_t i = 0; i < count; ++i) {
+        if (!enabled[i])
+            continue;
+        for (size_t j = 0; j < i; ++j) {
+            if (enabled[j] && plugins_conflict(mods[i], mods[j])) {
+                if (detail_out && detail_cap) {
+                    append_plugin_label(detail_out, detail_cap, mods[i]);
+                    cstr_append(detail_out, detail_cap, " conflicts with ");
+                    append_plugin_label(detail_out, detail_cap, mods[j]);
+                    cstr_append(detail_out, detail_cap, ".");
+                }
+                return DT_MOD_ERR_CONFLICT;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!enabled[i])
+            continue;
+        char missing[64]{};
+        if (!requires_satisfied_against(mods[i], mods, count, enabled, missing, sizeof(missing))) {
+            if (detail_out && detail_cap) {
+                append_plugin_label(detail_out, detail_cap, mods[i]);
+                cstr_append(detail_out, detail_cap, " requires ");
+                bool named = false;
+                for (size_t k = 0; k < count; ++k) {
+                    if (cstr_eq(mods[k].id, missing)) {
+                        append_plugin_label(detail_out, detail_cap, mods[k]);
+                        named = true;
+                        break;
+                    }
+                }
+                if (!named)
+                    cstr_append(detail_out, detail_cap, missing[0] ? missing : "<unknown>");
+                cstr_append(detail_out, detail_cap, ".");
+            }
+            return DT_MOD_ERR_MISSING_REQUIREMENT;
+        }
+    }
+    return DT_MOD_OK;
 }
 
 /* Validate a checkbox selection array (`enabled[0..count-1]`).
@@ -976,6 +1238,8 @@ inline size_t plan_plugin_load_order(
         }
         if (!plugin_supports_exe(mods[i], exe_sha256)) {
             mods[i].skip_reason = SkipReason::UnsupportedBuild;
+            cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail),
+                      mods[i].req_build[0] ? mods[i].req_build : "other");
             continue;
         }
         eligible[i] = 1u;
@@ -1288,7 +1552,8 @@ struct HookTransaction {
 };
 
 /* Cross-table overlap detector: returns true if [rva, rva + len) overlaps any existing hook
- * (excluding exact-match chainable site if `allow_call_rva` or `allow_sdl_rva` is set). */
+ * or byte patch (excluding exact-match chainable site if `allow_call_rva` / `allow_sdl_rva` is set,
+ * or exact-match `(rva, len)` byte patch when `allow_exact_patch` is true for idempotent patch_bytes). */
 inline bool has_hook_overlap(
     uint32_t rva,
     uint32_t len,
@@ -1296,7 +1561,10 @@ inline bool has_hook_overlap(
     const SdlHookRecord* sdls, size_t sdl_n,
     const JumpHookRecord* jumps, size_t jump_n,
     uint32_t allow_call_rva = 0xFFFFFFFFu,
-    uint32_t allow_sdl_rva = 0xFFFFFFFFu
+    uint32_t allow_sdl_rva = 0xFFFFFFFFu,
+    const PatchRecord* patches = nullptr,
+    size_t patch_n = 0,
+    bool allow_exact_patch = false
 ) {
     for (size_t i = 0; i < jump_n; ++i) {
         if (ranges_overlap(rva, len, jumps[i].site_rva, jumps[i].length))
@@ -1314,7 +1582,70 @@ inline bool has_hook_overlap(
         if (ranges_overlap(rva, len, sdls[i].thunk_rva, 7u))
             return true;
     }
+    for (size_t i = 0; i < patch_n; ++i) {
+        if (allow_exact_patch && patches[i].rva == rva && patches[i].length == len)
+            continue;
+        if (ranges_overlap(rva, len, patches[i].rva, patches[i].length))
+            return true;
+    }
     return false;
+}
+
+// ============================================================================
+// MOD SETTINGS Deterministic Section Pagination Core
+// ============================================================================
+
+constexpr float kModSettingsDefaultSectionUnits = 6.5f;
+constexpr float kModSettingsSectionGapUnits = 0.45f;
+
+struct ModSettingsPageRange {
+    size_t start;
+    size_t end;
+};
+
+struct ModSettingsPagination {
+    ModSettingsPageRange pages[kMaxModSettingsSections];
+    size_t page_count;
+};
+
+/* Pack registered MOD SETTINGS sections `[0..count)` across deterministic pages whose body height
+ * stays within `budget_units` (font-height units). Always places at least one section per page so
+ * an oversized section still renders cleanly without starving subsequent pages or clipping footer UI. */
+inline ModSettingsPagination pack_mod_settings_pages(
+    const float* measured_units,
+    size_t count,
+    float budget_units,
+    float default_units = kModSettingsDefaultSectionUnits,
+    float gap_units = kModSettingsSectionGapUnits
+) {
+    ModSettingsPagination out{};
+    if (count == 0)
+        return out;
+    if (count > kMaxModSettingsSections)
+        count = kMaxModSettingsSections;
+    if (budget_units < 1.0f)
+        budget_units = 1.0f;
+    if (default_units < 0.5f)
+        default_units = 0.5f;
+
+    size_t page_start = 0;
+    float used = 0.0f;
+    for (size_t i = 0; i < count; ++i) {
+        const float h = (measured_units && measured_units[i] > 0.1f) ? measured_units[i] : default_units;
+        if (i == page_start) {
+            used = h;
+            continue;
+        }
+        if (used + gap_units + h <= budget_units) {
+            used += gap_units + h;
+        } else {
+            out.pages[out.page_count++] = {page_start, i};
+            page_start = i;
+            used = h;
+        }
+    }
+    out.pages[out.page_count++] = {page_start, count};
+    return out;
 }
 
 } // namespace dt_host

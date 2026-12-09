@@ -286,6 +286,130 @@ class TestOfflineDiagnostics(unittest.TestCase):
             self.assertTrue(any("appdata_path" in x for x in leaks))
             self.assertTrue(any("steam_account_id" in x for x in leaks))
 
+    def test_settings_dir_configs_fsr_warning_and_extended_mod_inventory(self):
+        self.assertNotIn("dt_vehicle_opt.log", diagnostics.ALLOWED_LOG_NAMES)
+        self.assertIn("dt_mods.ingame.toml", diagnostics.ALLOWED_CONFIG_FILES)
+        self.assertIn("dt_heavy_shaders.toml", diagnostics.ALLOWED_CONFIG_FILES)
+
+        with tempfile.TemporaryDirectory(prefix="dt-diag-ext-") as td:
+            root = Path(td)
+            steamapps = root / "steamapps"
+            game_dir = steamapps / "common" / "Dirt Town"
+            settings_dir = (
+                steamapps / "compatdata" / "5275590" / "pfx" / "drive_c" / "users"
+                / "steamuser" / "AppData" / "Roaming" / "Dirt Town"
+            )
+            profile_dir = settings_dir / "11223344"
+            kit_dir = root / "kit"
+            data_dir = root / "data"
+            for d in (
+                game_dir / "mods" / "heavy-shaders" / "shaders_procedural",
+                game_dir / "mods" / "qh400-helicopter" / "assets",
+                game_dir / "mods" / "vehicle-optimization" / "assets",
+                game_dir / "mods" / "fsr",
+                profile_dir,
+                kit_dir / "runtime",
+                data_dir,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            (game_dir / "dirttown.exe").write_bytes(b"MZ" + b"\x00" * 128)
+            (game_dir / "version.dll").write_bytes(b"MZ" + b"\x00" * 128)
+            (game_dir / ".dt-mod-state.json").write_text(
+                json.dumps({"enabled_mods": ["fsr", "heavy-shaders", "qh400-helicopter", "vehicle-optimization"]}),
+                encoding="utf-8",
+            )
+            (game_dir / "dt_mods.ingame.toml").write_text(
+                '[meta]\nbase_sha256 = "' + ("a" * 64) + '"\n[enabled]\n"fsr" = true\n',
+                encoding="utf-8",
+            )
+            (game_dir / "dt_heavy_shaders.toml").write_text("enabled = true\n", encoding="utf-8")
+
+            # SettingsDir() configs live under AppData/Roaming/Dirt Town (NOT game_dir).
+            for sname in diagnostics.SETTINGS_DIR_CONFIG_FILES:
+                (settings_dir / sname).write_text(f"# {sname}\nenabled = true\n", encoding="utf-8")
+
+            # Procedural shaders, DTBK v2 atlas, QH4M mesh, and declared assets (1 present, 1 missing).
+            (game_dir / "mods" / "heavy-shaders" / "mod.json").write_text(
+                json.dumps({"schema": 2, "id": "heavy-shaders", "version": "0.1.0", "plugin": {"dll": "heavy_shaders.dll"}}),
+                encoding="utf-8",
+            )
+            (game_dir / "mods" / "heavy-shaders" / "heavy_shaders.dll").write_bytes(b"MZ" + b"\x00" * 64)
+            (game_dir / "mods" / "heavy-shaders" / "shaders_procedural" / "terrain_fs.dxil").write_bytes(b"DXBC" + b"\x00" * 16)
+            (game_dir / "mods" / "heavy-shaders" / "shaders_procedural" / "water_fs.dxil").write_bytes(b"DXBC" + b"\x00" * 16)
+
+            (game_dir / "mods" / "vehicle-optimization" / "mod.json").write_text(
+                json.dumps({
+                    "schema": 2,
+                    "id": "vehicle-optimization",
+                    "version": "0.1.0",
+                    "plugin": {"dll": "vehicle_opt.dll"},
+                    "assets": ["assets/vehicles_baked.dtbak"],
+                }),
+                encoding="utf-8",
+            )
+            (game_dir / "mods" / "vehicle-optimization" / "vehicle_opt.dll").write_bytes(b"MZ" + b"\x00" * 64)
+            (game_dir / "mods" / "vehicle-optimization" / "assets" / "vehicles_baked.dtbak").write_bytes(
+                struct.pack("<4sI", b"DTBK", 2) + (b"\x00" * 40)
+            )
+
+            (game_dir / "mods" / "qh400-helicopter" / "mod.json").write_text(
+                json.dumps({
+                    "schema": 2,
+                    "id": "qh400-helicopter",
+                    "version": "0.1.0",
+                    "plugin": {"dll": "qh400.dll"},
+                    "assets": ["assets/body.qh4m", "assets/missing_rotor.qh4m"],
+                }),
+                encoding="utf-8",
+            )
+            (game_dir / "mods" / "qh400-helicopter" / "qh400.dll").write_bytes(b"MZ" + b"\x00" * 64)
+            (game_dir / "mods" / "qh400-helicopter" / "assets" / "body.qh4m").write_bytes(
+                struct.pack("<4sI", b"QH4M", 1) + (b"\x00" * 32)
+            )
+
+            out_zip = root / "ext_diag.zip"
+            res = diagnostics.export_diagnostics_bundle(
+                game_dir, kit_dir, data_dir, LOADER_DIR, out_zip, profile_dir=profile_dir,
+            )
+            self.assertTrue(res.self_audit_passed)
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("configs/dt_mods.ingame.toml", names)
+                self.assertIn("configs/dt_heavy_shaders.toml", names)
+                for sname in diagnostics.SETTINGS_DIR_CONFIG_FILES:
+                    self.assertIn(f"configs/{sname}", names)
+
+                ginfo = json.loads(zf.read("game_and_mods.json").decode("utf-8"))
+                by_dir = {m["dir_name"]: m for m in ginfo["installed_mods"]}
+                self.assertEqual(by_dir["heavy-shaders"]["procedural_dxil_count"], 2)
+                self.assertEqual(by_dir["vehicle-optimization"]["vehicles_baked_dtbak"]["format"], "BC7")
+                self.assertTrue(by_dir["vehicle-optimization"]["vehicles_baked_dtbak"]["valid"])
+                self.assertEqual(by_dir["vehicle-optimization"]["declared_assets"]["missing_count"], 0)
+
+                qh = by_dir["qh400-helicopter"]
+                self.assertEqual(len(qh["qh4m_meshes"]), 1)
+                self.assertTrue(qh["qh4m_meshes"][0]["valid"])
+                self.assertEqual(qh["declared_assets"]["present"], 1)
+                self.assertEqual(qh["declared_assets"]["missing_count"], 1)
+                self.assertEqual(qh["declared_assets"]["missing_sample"], ["assets/missing_rotor.qh4m"])
+
+                summary = zf.read("SUMMARY.txt").decode("utf-8")
+                self.assertIn("amd_fidelityfx_upscaler_dx12.dll is missing", summary)
+                self.assertIn("missing_rotor.qh4m", summary)
+
+            # Once amd_fidelityfx_upscaler_dx12.dll exists beside dirttown.exe, warning clears and DLL is never bundled.
+            (game_dir / "amd_fidelityfx_upscaler_dx12.dll").write_bytes(b"MZ" + b"\x00" * 128)
+            out_zip2 = root / "ext_diag_with_fsr_dll.zip"
+            res2 = diagnostics.export_diagnostics_bundle(
+                game_dir, kit_dir, data_dir, LOADER_DIR, out_zip2, profile_dir=profile_dir,
+            )
+            self.assertTrue(res2.self_audit_passed)
+            with zipfile.ZipFile(out_zip2, "r") as zf2:
+                self.assertFalse(any("amd_fidelityfx_upscaler_dx12.dll" in n for n in zf2.namelist()))
+                self.assertNotIn("amd_fidelityfx_upscaler_dx12.dll is missing", zf2.read("SUMMARY.txt").decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,6 +11,7 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+import inspect
 import json
 from pathlib import Path, PurePosixPath
 import shutil
@@ -27,7 +28,7 @@ from core import load_mod_manifest, read_checksums  # noqa: E402
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -35,6 +36,7 @@ KNOWN_ZIP_STEMS: dict[str, str] = {
 }
 KNOWN_SHADER_SUBDIRS: dict[str, str] = {
     "materials": "combined-v2",
+    "heavy-shaders": "heavy-shaders",
     "surface-shaders": "shaders-v2",
     "textures-atlas": "textures-v2",
     "materials-combined": "combined-v2",
@@ -73,6 +75,7 @@ class ShaderPackReleaseSpec:
     has_atlas: bool
     has_plugin: bool = False
     procedural_subdir: str | None = None
+    needs_dxc: bool = False
 
 
 def _plugin_needs_dxc(mod_dir: Path) -> bool:
@@ -84,9 +87,9 @@ def _plugin_needs_dxc(mod_dir: Path) -> bool:
         token in text
         for token in (
             "compile_motion_shaders", "compile_qh400_shaders", "compile_vf_shaders",
-            "compile_outline_shaders",
+            "compile_outline_shaders", "compile_embedded_shaders",
             "build_dlss_dll", "build_fsr_dll", "build_qh400_dll", "build_vehicle_framework_dll",
-            "build_outlines_dll",
+            "build_outlines_dll", "build_heavy_shaders_dll",
         )
     )
 
@@ -115,6 +118,7 @@ def discover_release_specs(root: Path = ROOT) -> tuple[tuple[PluginReleaseSpec, 
                     has_atlas=bool(sp.get("atlas")),
                     has_plugin=isinstance(raw.get("plugin"), dict),
                     procedural_subdir="shaders-v2" if sp.get("procedural_patches_dir") else None,
+                    needs_dxc=_plugin_needs_dxc(child),
                 )
             )
         else:
@@ -204,6 +208,30 @@ def read_entry(path: Path) -> tuple[bytes, int]:
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
+def collect_sdk_headers(root: Path = ROOT) -> dict[str, tuple[bytes, int]]:
+    """Collect every public C ABI header under sdk/*.h so standalone ZIPs can rebuild cleanly."""
+    sdk_dir = root / "sdk"
+    headers = sorted(p for p in sdk_dir.glob("*.h") if p.is_file() and not p.is_symlink())
+    if not headers:
+        raise FileNotFoundError(f"No SDK headers found under {sdk_dir}")
+    return {f"sdk/{hdr.name}": read_entry(hdr) for hdr in headers}
+
+
+def _collect_tree_entries(base_dir: Path, prefix: str) -> dict[str, tuple[bytes, int]]:
+    """Recursively collect regular source/shader files under base_dir preserving relative subfolders."""
+    collected: dict[str, tuple[bytes, int]] = {}
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return collected
+    for path in sorted(base_dir.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        if "__pycache__" in path.parts or path.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        rel = path.relative_to(base_dir).as_posix()
+        collected[f"{prefix}/{rel}"] = read_entry(path)
+    return collected
+
+
 def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
@@ -214,7 +242,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
-    entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
+    entries.update(collect_sdk_headers(ROOT))
 
     sh_data = b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
     cmd_data = (
@@ -316,12 +344,27 @@ def build_plugin_zip(
             out_shader_dir.mkdir(exist_ok=True)
             out_shaders = builder.compile_outline_shaders(dxc_path, out_shader_dir, mod_dir / "shaders")
             builder.build_outlines_dll(built_dll, out_shaders)
-        else:
-            assert shaders is not None
-            if hasattr(builder, "build_dlss_dll"):
-                builder.build_dlss_dll(built_dll, shaders)
+        elif hasattr(builder, "build_dlss_dll"):
+            if shaders is not None:
+                dlss_shaders = shaders
             else:
-                builder.build_fsr_dll(built_dll, shaders)
+                assert dxc_path is not None, "DXC binary or --shader-dir is required to compile dlss HLSL shaders"
+                dlss_shader_dir = work_dir / "dlss_shaders"
+                dlss_shader_dir.mkdir(exist_ok=True)
+                dlss_shaders = builder.compile_motion_shaders(dxc_path, dlss_shader_dir, mod_dir / "src")
+            builder.build_dlss_dll(built_dll, dlss_shaders)
+        elif hasattr(builder, "build_fsr_dll"):
+            # Compile mods/fsr/src/*.hlsl independently — never feed mods/dlss/src/ DXILs into FSR.
+            if dxc_path is not None:
+                fsr_shader_dir = work_dir / "fsr_shaders"
+                fsr_shader_dir.mkdir(exist_ok=True)
+                fsr_shaders = builder.compile_motion_shaders(dxc_path, fsr_shader_dir, mod_dir / "src")
+            else:
+                assert shaders is not None, "DXC binary or --shader-dir is required to build fsr plugin"
+                fsr_shaders = shaders
+            builder.build_fsr_dll(built_dll, fsr_shaders)
+        else:
+            raise ValueError(f"Unsupported DXC plugin builder for {spec.slug}")
     else:
         builder.build_plugin_dll(built_dll)
     verify_win64_dll(built_dll)
@@ -330,15 +373,15 @@ def build_plugin_zip(
         "mod.json": read_entry(mod_dir / "mod.json"),
         dll_name: (built_dll.read_bytes(), 0o644),
         "build.py": read_entry(mod_dir / "build.py"),
-        "sdk/dt_mod_api.h": read_entry(ROOT / "sdk/dt_mod_api.h"),
         "README.md": read_entry(mod_dir / "README.md"),
         "PROVENANCE.md": read_entry(ROOT / "PROVENANCE.md"),
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
+    entries.update(collect_sdk_headers(ROOT))
     if spec.slug == "tow-optimization":
         # The release README points to the full-resolution benchmark images kept in the repository.
         readme, mode = entries["README.md"]
-        for png_name in (b"tow-chain-benchmarks-v2.png", b"tow-chain-benchmarks.png"):
+        for png_name in (b"tow-chain-benchmarks-v3.png", b"tow-chain-benchmarks-v2.png", b"tow-chain-benchmarks.png"):
             readme = readme.replace(
                 b"](" + png_name + b")",
                 b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
@@ -379,19 +422,15 @@ def build_plugin_zip(
         entries["README.md"] = (readme, mode)
     if (mod_dir / "install.py").is_file():
         entries["install.py"] = read_entry(mod_dir / "install.py")
-    for src_file in sorted((mod_dir / "src").iterdir()):
-        if src_file.is_file():
-            entries[f"src/{src_file.name}"] = read_entry(src_file)
-    if (mod_dir / "shaders").is_dir():
-        for sh_file in sorted((mod_dir / "shaders").iterdir()):
-            if sh_file.is_file():
-                entries[f"shaders/{sh_file.name}"] = read_entry(sh_file)
+    entries.update(_collect_tree_entries(mod_dir / "src", "src"))
+    entries.update(_collect_tree_entries(mod_dir / "shaders", "shaders"))
+    file_entries: dict[str, tuple[Path, int]] = {}
     for rel_asset in manifest.get("assets", []):
         asset_path = mod_dir / rel_asset
-        entries[rel_asset] = read_entry(asset_path)
+        file_entries[rel_asset] = (asset_path, stat.S_IMODE(asset_path.stat().st_mode))
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
-    write_zip(dest, entries)
+    write_zip_with_files(dest, entries, file_entries)
     print(f"Built {dll_name:22s}: {built_dll.stat().st_size:6d} B -> {dest.name} ({dest.stat().st_size} B)")
     return dest
 
@@ -435,6 +474,7 @@ def build_shader_pack_zip(
     legacy_builds: list[tuple[str, Path, Path]] | None = None,
     *,
     allow_single_build_dev: bool = False,
+    dxc_path: Path | None = None,
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
     manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
@@ -464,17 +504,16 @@ def build_shader_pack_zip(
     if spec.has_plugin:
         dll_name = manifest["plugin"]["dll"]
         built_dll = work_dir / spec.slug / dll_name
-        builder.build_plugin_dll(built_dll)
+        build_sig = inspect.signature(builder.build_plugin_dll)
+        if "dxc" in build_sig.parameters:
+            builder.build_plugin_dll(built_dll, dxc=dxc_path)
+        else:
+            builder.build_plugin_dll(built_dll)
         verify_win64_dll(built_dll)
         entries[dll_name] = (built_dll.read_bytes(), 0o644)
-        entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
-        for src_file in sorted((mod_dir / "src").iterdir()):
-            if src_file.is_file():
-                entries[f"src/{src_file.name}"] = read_entry(src_file)
-        if (mod_dir / "shaders").is_dir():
-            for sh_file in sorted((mod_dir / "shaders").iterdir()):
-                if sh_file.is_file():
-                    entries[f"shaders/{sh_file.name}"] = read_entry(sh_file)
+        entries.update(collect_sdk_headers(ROOT))
+        entries.update(_collect_tree_entries(mod_dir / "src", "src"))
+        entries.update(_collect_tree_entries(mod_dir / "shaders", "shaders"))
 
     primary_by_stem: dict[str, bytes] = {}
     for pfile in patch_files:
@@ -528,6 +567,9 @@ def build_shader_pack_zip(
     file_entries: dict[str, tuple[Path, int]] = {}
     if atlas_path is not None:
         file_entries["materials.dtmat"] = (atlas_path, 0o644)
+    for rel_asset in manifest.get("assets", []):
+        asset_path = mod_dir / rel_asset
+        file_entries[rel_asset] = (asset_path, stat.S_IMODE(asset_path.stat().st_mode))
 
     dest = out_dir / f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     write_zip_with_files(dest, entries, file_entries)
@@ -674,7 +716,7 @@ def build_all_mods_bundle_zip(
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
-    entries["sdk/dt_mod_api.h"] = read_entry(ROOT / "sdk/dt_mod_api.h")
+    entries.update(collect_sdk_headers(ROOT))
 
     sh_data = b'#!/usr/bin/env bash\nset -euo pipefail\ncd -- "$(dirname -- "$0")"\nexec python3 loader/main.py "$@"\n'
     cmd_data = (
@@ -744,7 +786,18 @@ def main() -> int:
         selected_packs = shader_packs if not only_set else tuple(sp for sp in shader_packs if sp.slug in only_set)
 
     if any(p.needs_dxc for p in selected) and not args.dxc and not args.shader_dir:
-        parser.error("Provide --dxc or --shader-dir when building DLSS/FSR/QH-400 plugins")
+        parser.error("Provide --dxc or --shader-dir when building DXC-dependent plugins")
+
+    dxc_resolved = args.dxc.expanduser().resolve() if args.dxc else None
+    dxc_only_slugs = [
+        p.slug for p in selected if p.needs_dxc and p.slug not in {"dlss", "fsr"}
+    ] + [
+        sp.slug for sp in selected_packs if sp.needs_dxc and not args.prebuilt_shader_packs
+    ]
+    if dxc_only_slugs and dxc_resolved is None:
+        parser.error(f"Provide --dxc when building: {', '.join(dxc_only_slugs)}")
+    if {"dlss", "fsr"} <= {p.slug for p in selected} and dxc_resolved is None:
+        parser.error("Provide --dxc when building both dlss and fsr plugins (their motion HLSL shaders differ)")
 
     out_dir = args.out.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -764,28 +817,24 @@ def main() -> int:
         runtime_zip = build_runtime_only_zip(out_dir, host_dll, source_revision=args.source_revision, version=rel_ver)
         print(f"Built {runtime_zip.name} ({runtime_zip.stat().st_size} B)")
 
-        needs_motion_shaders = any(p.slug in {"dlss", "fsr"} for p in selected)
-        dxc_resolved = args.dxc.expanduser().resolve() if args.dxc else None
-        if any(p.slug == "qh400-helicopter" for p in selected) and dxc_resolved is None:
-            parser.error("Provide --dxc when building qh400-helicopter plugin")
-
+        needs_dlss_shaders = any(p.slug == "dlss" for p in selected)
+        needs_prebuilt_motion = any(p.slug in {"dlss", "fsr"} for p in selected) and dxc_resolved is None
         shaders: dict[str, Path] | None = None
-        if needs_motion_shaders:
-            if dxc_resolved:
-                dlss_mod = _load_module("dt_dlss_shaders", ROOT / "mods/dlss/build.py")
-                shader_dir = work / "shaders"
-                shader_dir.mkdir()
-                shaders = dlss_mod.compile_motion_shaders(
-                    dxc_resolved, shader_dir, ROOT / "mods/dlss/src"
-                )
-            else:
-                sd = args.shader_dir.expanduser().resolve()
-                shaders = {
-                    "camera": sd / "camera-motion.dxil",
-                    "rigid_vs": sd / "rigid-vs.dxil",
-                    "rigid_ps": sd / "rigid-ps.dxil",
-                    "skin_vs": sd / "skin-motion.dxil",
-                }
+        if needs_dlss_shaders and dxc_resolved is not None:
+            dlss_mod = _load_module("dt_dlss_shaders", ROOT / "mods/dlss/build.py")
+            shader_dir = work / "dlss_shaders"
+            shader_dir.mkdir()
+            shaders = dlss_mod.compile_motion_shaders(
+                dxc_resolved, shader_dir, ROOT / "mods/dlss/src"
+            )
+        elif needs_prebuilt_motion:
+            sd = args.shader_dir.expanduser().resolve()
+            shaders = {
+                "camera": sd / "camera-motion.dxil",
+                "rigid_vs": sd / "rigid-vs.dxil",
+                "rigid_ps": sd / "rigid-ps.dxil",
+                "skin_vs": sd / "skin-motion.dxil",
+            }
 
         built_mod_zips: list[Path] = []
         for spec in selected:
@@ -815,6 +864,7 @@ def main() -> int:
                         work,
                         legacy_builds=legacy_builds,
                         allow_single_build_dev=args.allow_single_build_dev,
+                        dxc_path=dxc_resolved,
                     )
                 )
 

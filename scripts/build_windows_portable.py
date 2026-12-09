@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.4.2"
+VERSION = "0.5.1"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 FORBIDDEN_BUNDLE_BASENAMES = frozenset({
@@ -271,7 +271,9 @@ def build_portable_zip(
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
 
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
-    entries["sdk/dt_mod_api.h"] = ((ROOT / "sdk/dt_mod_api.h").read_bytes(), 0o644)
+    for hdr in sorted((ROOT / "sdk").glob("*.h")):
+        if hdr.is_file() and not hdr.is_symlink():
+            entries[f"sdk/{hdr.name}"] = (hdr.read_bytes(), 0o644)
     entries["Start Loader.cmd"] = (portable_cmd_launcher(), 0o644)
     entries["README.txt"] = (readme_bytes if readme_bytes is not None else portable_readme(version), 0o644)
     entries["PROVENANCE.md"] = ((ROOT / "PROVENANCE.md").read_bytes(), 0o644)

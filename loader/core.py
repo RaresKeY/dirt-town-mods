@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.2.0 runtime plugin host).
+"""Core operations for the Dirt Town Native Mod Loader (v0.5.1 runtime plugin host).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -37,6 +37,7 @@ from verify import (
 )
 
 
+LOADER_VERSION = "0.5.1"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 PKG_META_FILENAME = ".dt-pkg.json"
@@ -44,7 +45,10 @@ PROFILES_FILENAME = "profiles.json"
 OVERLAY_ORDER_FILENAME = "overlay-order.json"
 CONFIG_FILENAME = "dt_mods.toml"
 MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
+HEAVY_SHADERS_CONFIG_FILENAME = "dt_heavy_shaders.toml"
+VEHICLE_OPT_CONFIG_FILENAME = "dt_vehicle_opt.toml"
 INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
+INGAME_CONFIG_MAX_BYTES = 16384
 INGAME_CONTROL_ID = "ingame-control"
 ASSET_OVERLAY_ID = "asset-overlay"
 INGAME_HEADER = "# Base SHA-256: "
@@ -63,10 +67,11 @@ PROTON_VERSION_KEY_RE = re.compile(r'^"version"\s*=\s*"([^"]*)"\s*$', re.IGNOREC
 PROTON_VERSION_OVERRIDE_VALUE = "native,builtin"
 PROTON_VERSION_OVERRIDE_LINE = f'"version"="{PROTON_VERSION_OVERRIDE_VALUE}"'
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+HOST_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,62}$")
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 SAFE_DIRNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$")
 PATCH_STEM_PATTERN = re.compile(r"^([a-z0-9][a-z0-9_-]{0,47})(?:\.([0-9]{5,12}))?$")
-MAX_IMPORT_BYTES = 256 << 20
+MAX_IMPORT_BYTES = 512 << 20
 MAX_IMPORT_FILES = 2048
 MAX_CONFIG_BYTES = 1 << 20
 HOST_ABI_VERSION = 1
@@ -1164,6 +1169,15 @@ def active_conflicts_for(mod_id: str, mods: list[ModPackage], enabled_ids: set[s
     return [by_id[cid] for cid in symmetric_conflict_ids(mod_id, mods) if cid in enabled_ids and cid in by_id]
 
 
+def _unique_patch_stem_count(patch_files: tuple[str, ...]) -> int:
+    stems: set[str] = set()
+    for p in patch_files:
+        raw_stem = PurePosixPath(p).stem
+        match = PATCH_STEM_PATTERN.fullmatch(raw_stem)
+        stems.add(match.group(1) if match else raw_stem)
+    return len(stems)
+
+
 def format_mod_summary(
     mod: ModPackage,
     mods: list[ModPackage] | None = None,
@@ -1171,28 +1185,32 @@ def format_mod_summary(
 ) -> str:
     """Format a uniform multi-line mod details summary shared by Qt and Tk UIs."""
     req_txt = f" · Requires: {', '.join(mod.requires)}" if mod.requires else ""
+    rec_txt = f" · Recommended: {', '.join(mod.recommended)}" if mod.recommended else ""
     author_txt = f" · by {mod.author}" if mod.author else ""
     if mod.kind in ("plugin", "shader_pack"):
         if mod.is_plugin and mod.shader_pack:
             atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
-            total_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.patch_files})
-            proc_sh = len({PATCH_STEM_PATTERN.fullmatch(PurePosixPath(p).stem).group(1) for p in mod.shader_pack.procedural_patch_files})
+            total_sh = _unique_patch_stem_count(mod.shader_pack.patch_files)
+            proc_sh = _unique_patch_stem_count(mod.shader_pack.procedural_patch_files)
             extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
             kind_txt = f"Plugin + Shaders: mods/{mod.id}/{mod.plugin_dll_name} ({total_sh} PBR{extra_proc}{atlas_txt})"
         elif mod.shader_pack:
             atlas_txt = " + 1K GPU atlas" if mod.shader_pack.atlas else ""
-            kind_txt = f"Shader pack: mods/{mod.id}/ ({len(mod.shader_pack.patch_files)} shaders{atlas_txt})"
+            total_sh = _unique_patch_stem_count(mod.shader_pack.patch_files)
+            proc_sh = _unique_patch_stem_count(mod.shader_pack.procedural_patch_files)
+            extra_proc = f" + {proc_sh} procedural" if proc_sh else ""
+            kind_txt = f"Shader pack: mods/{mod.id}/ ({total_sh} shaders{extra_proc}{atlas_txt})"
         else:
             kind_txt = f"Plugin: mods/{mod.id}/{mod.plugin_dll_name}"
         builds_txt = ", ".join(mod.supported_builds) if mod.supported_builds else mod.steam_build_id
         build_lbl = "Target builds" if len(mod.supported_builds) > 1 else "Target build"
-        meta_line = f"{kind_txt} · {build_lbl} {builds_txt}{author_txt}{req_txt}."
+        meta_line = f"{kind_txt} · {build_lbl} {builds_txt}{author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "official":
         official_id = str(mod.deploy_meta.get("official_id", mod.id))
-        meta_line = f"Official 0.2.0 mod: <profile>/mods/{official_id}/ (format = 1){author_txt}{req_txt}."
+        meta_line = f"Official 0.2.0 mod: <profile>/mods/{official_id}/ (format = 1){author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "map":
         sites = ", ".join(mod.deploy_meta.get("site_names", [mod.id]))
-        meta_line = f"Custom site map: <profile>/sites/{sites}/{author_txt}{req_txt}."
+        meta_line = f"Custom site map: <profile>/sites/{sites}/{author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "overlay":
         n_files = len(mod.deploy_meta.get("overlay_files", ()))
         n_edits = len(mod.deploy_meta.get("site_edits", ()))
@@ -1202,7 +1220,7 @@ def format_mod_summary(
         if n_edits:
             parts_ov.append(f"{n_edits} site edit(s)")
         detail_ov = ", ".join(parts_ov) or "empty"
-        meta_line = f"Overlay / TOML: dt_overlays/{mod.id}/ ({detail_ov}, key-merged){author_txt}{req_txt}."
+        meta_line = f"Overlay / TOML: dt_overlays/{mod.id}/ ({detail_ov}, key-merged){author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "community":
         extras = []
         if mod.deploy_meta.get("has_code_dll"):
@@ -1212,16 +1230,16 @@ def format_mod_summary(
         if mod.deploy_meta.get("has_official_subdir"):
             extras.append("0.2.0 official/ hybrid")
         extra_txt = f" ({', '.join(extras)})" if extras else ""
-        meta_line = f"Community mod: mods/{mod.id}/{extra_txt}{author_txt}{req_txt}."
+        meta_line = f"Community mod: mods/{mod.id}/{extra_txt}{author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "proxy_version":
         fkind = mod.deploy_meta.get("foreign_kind", "foreign-version-dll")
-        meta_line = f"Chainload DLL: dt_chainload_{mod.id}.dll ({fkind}){author_txt}{req_txt}."
+        meta_line = f"Chainload DLL: dt_chainload_{mod.id}.dll ({fkind}){author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "proxy_winmm":
         companions = len(mod.deploy_meta.get("companion_files", ()))
         comp_txt = f" + {companions} companion file(s)" if companions else ""
-        meta_line = f"Proxy DLL: winmm.dll{comp_txt}{author_txt}{req_txt}."
+        meta_line = f"Proxy DLL: winmm.dll{comp_txt}{author_txt}{req_txt}{rec_txt}."
     else:
-        meta_line = f"{MOD_KIND_LABELS.get(mod.kind, mod.kind)}: {mod.id}{author_txt}{req_txt}."
+        meta_line = f"{MOD_KIND_LABELS.get(mod.kind, mod.kind)}: {mod.id}{author_txt}{req_txt}{rec_txt}."
 
     conflict_line = ""
     if mods is not None:
@@ -2113,12 +2131,33 @@ def _check_stock_files(game_dir: Path, stock_files: dict[str, str]) -> list[str]
     return bad
 
 
+def _read_installed_mod_manifest_relations(
+    game_dir: Path,
+    mod_id: str,
+    preferred_roots: tuple[str, ...] = (NATIVE_ISOLATED_MODS_DIR, "mods"),
+) -> tuple[list[str], list[str]]:
+    """Read (requires, conflicts) from an installed mod.json under dt_mods/ or mods/."""
+    if not HOST_SAFE_ID_RE.fullmatch(mod_id) or ".." in mod_id:
+        return [], []
+    for root_name in preferred_roots:
+        mpath = game_dir / root_name / mod_id / "mod.json"
+        if mpath.is_file() and not mpath.is_symlink():
+            try:
+                raw_m = json.loads(mpath.read_text(encoding="utf-8"))
+                reqs = [r for r in raw_m.get("requires", []) if isinstance(r, str)]
+                confs = [c for c in raw_m.get("conflicts", []) if isinstance(c, str)]
+                return reqs, confs
+            except (OSError, json.JSONDecodeError):
+                return [], []
+    return [], []
+
+
 def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
-    """Read the choices for this deployment, ignoring a previous game's stale overlay."""
+    """Read the choices for this deployment, ignoring a previous game's stale or conflicting overlay."""
     config = game_dir / CONFIG_FILENAME
     overlay = game_dir / INGAME_CONFIG_FILENAME
     try:
-        if config.is_symlink() or overlay.is_symlink() or overlay.stat().st_size >= 8191:
+        if config.is_symlink() or overlay.is_symlink() or overlay.stat().st_size >= INGAME_CONFIG_MAX_BYTES:
             return {}
         digest = sha256_file(config) if config.is_file() else sha256_bytes(b"")
         header, section, *choices = overlay.read_text(encoding="utf-8").splitlines()
@@ -2126,12 +2165,23 @@ def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
         return {}
     if header != INGAME_HEADER + digest or section != "[enabled]":
         return {}
-    enabled = {}
+    enabled: dict[str, bool] = {}
     for line in choices:
-        match = re.fullmatch(r'"([a-z0-9][a-z0-9_-]{0,47})" = (true|false)', line)
+        match = re.fullmatch(r'"([^"]+)" = (true|false)', line)
         if not match:
             return {}
-        enabled[match[1]] = match[2] == "true"
+        mod_id = match[1]
+        if not HOST_SAFE_ID_RE.fullmatch(mod_id) or ".." in mod_id:
+            return {}
+        enabled[mod_id] = match[2] == "true"
+
+    # Match host.cpp::apply_ingame_choices(): reject overlays that enable mutually conflicting mods.
+    active_ids = {mid for mid, is_on in enabled.items() if is_on}
+    if len(active_ids) >= 2:
+        for mid in active_ids:
+            _, confs = _read_installed_mod_manifest_relations(game_dir, mid)
+            if any(cid != mid and cid in active_ids for cid in confs):
+                return {}
     return enabled
 
 
@@ -2201,19 +2251,26 @@ def inspect_game(
                     mod_id for mod_id in managed_mods
                     if mod_id not in non_native_set and overrides.get(mod_id, mod_id in baseline_native)
                 ]
-                # Cross-domain consistency: if in-game choices disabled a required plugin
-                # (e.g. material-runtime), drop dependent mods (e.g. shader packs) from active_mods.
+                # Cross-domain consistency: validate symmetric conflicts and transitive requires
+                # across merged in-game choices so inspect_game() matches host startup resolution.
                 req_map: dict[str, list[str]] = {}
+                conf_map: dict[str, set[str]] = {}
+                roots_order = (native_mods_dir_name, NATIVE_ISOLATED_MODS_DIR, "mods")
                 for mid in active_native:
-                    for root_name in (native_mods_dir_name, NATIVE_ISOLATED_MODS_DIR, "mods"):
-                        mpath = game_dir / root_name / mid / "mod.json"
-                        if mpath.is_file() and not mpath.is_symlink():
-                            try:
-                                raw_m = json.loads(mpath.read_text(encoding="utf-8"))
-                                req_map[mid] = [r for r in raw_m.get("requires", []) if isinstance(r, str)]
-                            except (OSError, json.JSONDecodeError):
-                                pass
-                            break
+                    reqs, confs = _read_installed_mod_manifest_relations(game_dir, mid, roots_order)
+                    req_map[mid] = reqs
+                    conf_map[mid] = set(confs)
+                has_conflict = any(
+                    (b in conf_map.get(a, ()) or a in conf_map.get(b, ()))
+                    for idx, a in enumerate(active_native)
+                    for b in active_native[idx + 1:]
+                )
+                if has_conflict:
+                    active_native = [mid for mid in active if mid not in non_native_set]
+                    req_map = {}
+                    for mid in active_native:
+                        reqs, _ = _read_installed_mod_manifest_relations(game_dir, mid, roots_order)
+                        req_map[mid] = reqs
                 active_set = set(active_native)
                 changed = True
                 while changed:
@@ -2411,8 +2468,35 @@ def _format_dt_mods_toml(
     return "\n".join(lines)
 
 
-def _format_dt_materials_toml(packs: list[ModPackage], enabled_ids: set[str], priorities: dict[str, int]) -> str:
-    lines = ["# Dirt Town Material & Shader Runtime configuration", "", "[enabled]"]
+def _extract_materials_toggles_block(text: str) -> str:
+    """Extract an existing `[toggles]` section from dt_materials.toml so user toggles survive re-apply."""
+    out: list[str] = []
+    in_toggles = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if stripped == "[toggles]":
+                in_toggles = True
+                out.append("[toggles]")
+            else:
+                in_toggles = False
+            continue
+        if in_toggles and stripped:
+            out.append(stripped)
+    return "\n".join(out)
+
+
+def _format_dt_materials_toml(
+    packs: list[ModPackage],
+    enabled_ids: set[str],
+    priorities: dict[str, int],
+    *,
+    toggles_block: str = "",
+) -> str:
+    lines = ["# Dirt Town Material & Shader Runtime configuration", ""]
+    if toggles_block:
+        lines.extend([toggles_block, ""])
+    lines.append("[enabled]")
     for pack in packs:
         checked = "true" if pack.id in enabled_ids else "false"
         lines.append(f'"{pack.id}" = {checked}')
@@ -2830,7 +2914,8 @@ def deploy_to_steam(
                 if not osrc.is_file() or osrc.is_symlink():
                     raise ValueError(f"Missing overlay file in {omod.id}: {rel_str}")
 
-        # Install eligible unchecked native plugins as disabled when the in-game menu is selected.
+        # Install eligible unchecked native plugins (including hybrid shader-pack plugins such as
+        # materials / heavy-shaders) as disabled when the in-game menu is selected.
         enabled_native_ids = {mod.id for mod in native_enabled}
         providers: dict[str, bytes] = {}
         for mod in native_enabled:
@@ -2839,7 +2924,7 @@ def deploy_to_steam(
         installed_native = list(native_enabled)
         if INGAME_CONTROL_ID in enabled_native_ids:
             for mod in discover_mods(kit_dir, data_dir):
-                if mod.id in enabled_native_ids or not mod.is_native or not mod.is_plugin or mod.is_shader_pack:
+                if mod.id in enabled_native_ids or not mod.is_native or not mod.is_plugin:
                     continue
                 if not mod.supports_exe(exe_hash):
                     continue
@@ -2849,6 +2934,15 @@ def deploy_to_steam(
                     continue
                 if any(name in providers and providers[name] != content for name, content in extra.items()):
                     continue
+                if mod.shader_pack is not None:
+                    try:
+                        _select_shader_patches(mod, game_dir, active_build)
+                        if mod.shader_pack.procedural_patch_files:
+                            _select_shader_patches_from_list(
+                                mod, mod.shader_pack.procedural_patch_files, game_dir, active_build
+                            )
+                    except (OSError, ValueError):
+                        continue
                 installed_native.append(mod)
                 providers.update(extra)
         installed_native_ids = {mod.id for mod in installed_native}
@@ -3027,11 +3121,36 @@ def deploy_to_steam(
                 assert mod.plugin_dll is not None
                 atomic_write(dst / "mod.json", (mod.root_dir / "mod.json").read_bytes())
                 atomic_write(dst / mod.plugin_dll_name, mod.plugin_dll.read_bytes())
-                for rel_asset in mod.assets:
-                    asset_dst = dst / PurePosixPath(rel_asset)
-                    if asset_dst.is_symlink():
-                        raise ValueError(f"Refusing to overwrite symlink: {asset_dst}")
-                    atomic_write(asset_dst, (mod.root_dir / PurePosixPath(rel_asset)).read_bytes())
+
+            # Stream declared runtime assets atomically for both plugins and shader packs,
+            # and prune stale removed files inside retained <mod>/assets/ on re-deploy.
+            desired_assets: set[PurePosixPath] = set()
+            for rel_asset in mod.assets:
+                rel_p = _safe_relpath(rel_asset)
+                desired_assets.add(rel_p)
+                asset_src = mod.root_dir / rel_p
+                asset_dst = dst / rel_p
+                if asset_dst.is_symlink():
+                    raise ValueError(f"Refusing to overwrite symlink: {asset_dst}")
+                atomic_copy_file(asset_src, asset_dst)
+            assets_dir = dst / "assets"
+            if assets_dir.is_dir() and not assets_dir.is_symlink():
+                for existing in sorted(assets_dir.rglob("*"), reverse=True):
+                    if existing.is_symlink():
+                        continue
+                    rel_existing = PurePosixPath(existing.relative_to(dst).as_posix())
+                    if existing.is_file() and rel_existing not in desired_assets:
+                        existing.unlink()
+                    elif existing.is_dir():
+                        try:
+                            existing.rmdir()
+                        except OSError:
+                            pass
+                if not any(rel.parts and rel.parts[0] == "assets" for rel in desired_assets):
+                    try:
+                        assets_dir.rmdir()
+                    except OSError:
+                        pass
 
         # 5. Deploy verified provider DLLs and remove unused previously managed providers.
         for stale_prov in prev_providers - set(providers):
@@ -3188,6 +3307,13 @@ def deploy_to_steam(
         native_plugins = [m for m in ordered_native if m.is_plugin]
         standalone_packs = [m for m in ordered_native if m.is_shader_pack and not m.is_plugin]
         has_hybrid_materials = any(m.is_plugin and m.is_shader_pack for m in ordered_native)
+        # Prevent `materials.dll` from auto-discovering other staged hybrid shader packs (e.g. heavy-shaders)
+        # as external packs when staged disabled alongside `materials` for in-game F6 toggling.
+        suppressed_hybrid_packs = (
+            [m for m in ordered_native if m.is_plugin and m.is_shader_pack and m.id != "materials"]
+            if "materials" in installed_native_ids
+            else []
+        )
 
         cfg_path = game_dir / CONFIG_FILENAME
         if need_host:
@@ -3198,12 +3324,32 @@ def deploy_to_steam(
         elif cfg_path.is_file() and not cfg_path.is_symlink():
             cfg_path.unlink()
 
+        # Desktop Apply supersedes any previous in-game overlay file; remove stale files cleanly.
+        for stale_ingame in (INGAME_CONFIG_FILENAME, INGAME_CONFIG_FILENAME + ".tmp"):
+            ig_path = game_dir / stale_ingame
+            if ig_path.is_file() and not ig_path.is_symlink():
+                ig_path.unlink()
+
         mat_cfg = game_dir / MATERIALS_CONFIG_FILENAME
-        if standalone_packs:
-            atomic_write(mat_cfg, _format_dt_materials_toml(standalone_packs, enabled_native_ids, priorities).encode("utf-8"))
+        existing_toggles = ""
+        if mat_cfg.is_file() and not mat_cfg.is_symlink():
+            existing_toggles = _extract_materials_toggles_block(mat_cfg.read_text(encoding="utf-8", errors="replace"))
+        if standalone_packs or suppressed_hybrid_packs:
+            mat_packs = list(standalone_packs) + [
+                m for m in suppressed_hybrid_packs if all(p.id != m.id for p in standalone_packs)
+            ]
+            mat_enabled = {m.id for m in standalone_packs if m.id in enabled_native_ids}
+            atomic_write(
+                mat_cfg,
+                _format_dt_materials_toml(
+                    mat_packs,
+                    mat_enabled,
+                    priorities,
+                    toggles_block=existing_toggles if has_hybrid_materials else "",
+                ).encode("utf-8"),
+            )
         elif mat_cfg.is_file() and not mat_cfg.is_symlink():
-            keep_toggles = has_hybrid_materials and "[toggles]" in mat_cfg.read_text(encoding="utf-8", errors="replace")
-            if not keep_toggles:
+            if not (has_hybrid_materials and existing_toggles):
                 mat_cfg.unlink()
 
         enabled_non_native_ids = [
@@ -3307,6 +3453,10 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
             CONFIG_FILENAME,
             MATERIALS_CONFIG_FILENAME,
             MATERIALS_CONFIG_FILENAME + ".tmp",
+            HEAVY_SHADERS_CONFIG_FILENAME,
+            HEAVY_SHADERS_CONFIG_FILENAME + ".tmp",
+            VEHICLE_OPT_CONFIG_FILENAME,
+            VEHICLE_OPT_CONFIG_FILENAME + ".tmp",
             INGAME_CONFIG_FILENAME,
             INGAME_CONFIG_FILENAME + ".tmp",
             LOG_FILENAME,

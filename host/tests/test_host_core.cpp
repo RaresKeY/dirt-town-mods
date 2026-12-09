@@ -631,6 +631,177 @@ static void test_chainload_forwarding_resolution() {
     std::printf("[PASS] test_chainload_forwarding_resolution\n");
 }
 
+static void test_mod_status_provider_checks_and_large_manifest() {
+    static_assert(kMaxJsonBytes == 65536u, "kMaxJsonBytes must be 64 KiB for large asset manifests");
+
+    const char* json = R"({
+      "schema": 2,
+      "id": "dlss",
+      "name": "Dirt Town DLSS & DLAA",
+      "steam_build_id": "27184849",
+      "stock_exe_sha256": "aaaa",
+      "conflicts": ["fsr", "xess"],
+      "requires": ["core-optimizations", "vehicle-framework"],
+      "providers": [
+        { "id": "opt", "filename": "optional_helper.dll", "required": false },
+        { "id": "ngx", "filename": "nvngx_dlss.dll", "required": true },
+        { "id": "implicit_req", "filename": "extra_runtime.dll" }
+      ],
+      "plugin": { "dll": "dlss.dll", "abi_version": 1, "priority": 50 }
+    })";
+    DiscoveredPlugin p{};
+    assert(parse_plugin_manifest(json, "dlss", p));
+    assert(cstr_eq(p.requires_csv, "core-optimizations,vehicle-framework"));
+    assert(cstr_eq(p.conflicts_csv, "fsr,xess"));
+    assert(cstr_eq(p.required_providers_csv, "nvngx_dlss.dll,extra_runtime.dll"));
+
+    // Missing first required provider
+    char missing[96]{};
+    assert(find_missing_provider(p, [](const char*) { return false; }, missing, sizeof(missing)));
+    assert(cstr_eq(missing, "nvngx_dlss.dll"));
+
+    // First present, second missing
+    assert(find_missing_provider(
+        p,
+        [](const char* f) { return cstr_eq(f, "nvngx_dlss.dll"); },
+        missing, sizeof(missing)));
+    assert(cstr_eq(missing, "extra_runtime.dll"));
+
+    // Both required providers present (optional_helper.dll still absent -> allowed)
+    assert(!find_missing_provider(
+        p,
+        [](const char* f) { return cstr_eq(f, "nvngx_dlss.dll") || cstr_eq(f, "extra_runtime.dll"); },
+        missing, sizeof(missing)));
+    assert(missing[0] == '\0');
+
+    // Populate DtModStatus for MissingProvider
+    p.skip_reason = SkipReason::MissingProvider;
+    cstr_copy(p.skip_detail, sizeof(p.skip_detail), "nvngx_dlss.dll");
+    p.runtime_active = false;
+    DtModStatus st{};
+    populate_mod_status(p, st);
+    assert(cstr_eq(st.id, "dlss"));
+    assert(cstr_eq(st.name, "Dirt Town DLSS & DLAA"));
+    assert(st.enabled == 1u);
+    assert(st.loaded == 0u);
+    assert(st.skip_reason == DT_MOD_SKIP_MISSING_PROVIDER);
+    assert(cstr_eq(st.detail, "nvngx_dlss.dll"));
+    assert(cstr_eq(st.requires_csv, "core-optimizations,vehicle-framework"));
+    assert(cstr_eq(st.conflicts_csv, "fsr,xess"));
+
+    // Large >20 KiB asset manifest parses cleanly within kMaxJsonBytes = 65536
+    static char big_json[kMaxJsonBytes];
+    cstr_copy(big_json, sizeof(big_json),
+              "{\"schema\":2,\"id\":\"engine-sounds\",\"name\":\"Engine Sounds\",\"assets\":[");
+    for (int i = 0; i < 600; ++i) {
+        if (i > 0)
+            cstr_append(big_json, sizeof(big_json), ",");
+        char item[64];
+        std::snprintf(item, sizeof(item), "\"assets/audio/bank_%02d/sample_%03d.wav\"", i / 20, i);
+        assert(cstr_append(big_json, sizeof(big_json), item));
+    }
+    assert(cstr_append(big_json, sizeof(big_json),
+                       "],\"plugin\":{\"dll\":\"engine_sounds.dll\",\"abi_version\":1,\"priority\":45}}"));
+    const size_t big_len = cstr_len(big_json);
+    assert(big_len > 16384u && big_len < kMaxJsonBytes);
+    DiscoveredPlugin big_mod{};
+    assert(parse_plugin_manifest(big_json, "engine-sounds", big_mod));
+    assert(cstr_eq(big_mod.dll_rel, "engine_sounds.dll"));
+    assert(big_mod.priority == 45);
+
+    std::printf("[PASS] test_mod_status_provider_checks_and_large_manifest\n");
+}
+
+static void test_validate_mod_choices_ex_and_patch_overlap() {
+    DiscoveredPlugin mods[3]{};
+    assert(parse_plugin_manifest(
+        R"({"name":"Core Opt","plugin":{"dll":"core.dll","priority":60}})",
+        "core", mods[0]));
+    assert(parse_plugin_manifest(
+        R"({"name":"Multiplayer Opt","requires":["core"],"plugin":{"dll":"mp.dll","priority":55}})",
+        "mp", mods[1]));
+    assert(parse_plugin_manifest(
+        R"({"name":"AMD FSR","conflicts":["core"],"plugin":{"dll":"fsr.dll","priority":50}})",
+        "fsr", mods[2]));
+
+    char msg[256]{};
+    uint8_t sel_conflict[3] = {1, 0, 1};
+    assert(validate_mod_choices_ex(mods, 3, sel_conflict, msg, sizeof(msg)) == DT_MOD_ERR_CONFLICT);
+    assert(std::strstr(msg, "AMD FSR") != nullptr);
+    assert(std::strstr(msg, "Core Opt") != nullptr);
+    assert(std::strstr(msg, "conflicts with") != nullptr);
+
+    uint8_t sel_missing[3] = {0, 1, 0};
+    assert(validate_mod_choices_ex(mods, 3, sel_missing, msg, sizeof(msg)) == DT_MOD_ERR_MISSING_REQUIREMENT);
+    assert(std::strstr(msg, "Multiplayer Opt") != nullptr);
+    assert(std::strstr(msg, "Core Opt") != nullptr);
+    assert(std::strstr(msg, "requires") != nullptr);
+
+    uint8_t sel_ok[3] = {1, 1, 0};
+    assert(validate_mod_choices_ex(mods, 3, sel_ok, msg, sizeof(msg)) == DT_MOD_OK);
+    assert(msg[0] == '\0');
+
+    // PatchRecord cross-table overlap detection
+    CallHookRecord calls[1] = {{0x1000u, 0x2000u, 0xE8u, reinterpret_cast<void*>(0x1111)}};
+    SdlHookRecord sdls[1] = {{0x3000u, 0x9000u, reinterpret_cast<void*>(0x2222)}};
+    JumpHookRecord jumps[1] = {{0x5000u, 12u}};
+    PatchRecord patches[2] = {{0x7000u, 6u}, {0x8000u, 4u}};
+
+    // Call/jump/SDL hook overlapping a byte patch MUST be rejected
+    assert(has_hook_overlap(0x7002u, 5u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, false));
+    assert(has_hook_overlap(0x7000u, 6u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, false));
+    // Partial overlap of a patch with another patch MUST be rejected even with allow_exact_patch=true
+    assert(has_hook_overlap(0x7003u, 6u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, true));
+    assert(has_hook_overlap(0x7000u, 4u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, true));
+    // Exact (rva, len) patch allowed ONLY when allow_exact_patch=true (for idempotency check)
+    assert(!has_hook_overlap(0x7000u, 6u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, true));
+    // Adjacent non-overlapping patch [0x7006..0x700A) allowed
+    assert(!has_hook_overlap(0x7006u, 4u, calls, 1, sdls, 1, jumps, 1, 0xFFFFFFFFu, 0xFFFFFFFFu, patches, 2, false));
+
+    std::printf("[PASS] test_validate_mod_choices_ex_and_patch_overlap\n");
+}
+
+static void test_mod_settings_pagination() {
+    // 0 sections -> 0 pages
+    const ModSettingsPagination empty = pack_mod_settings_pages(nullptr, 0, 30.0f);
+    assert(empty.page_count == 0u);
+
+    // 3 small sections fit on 1 page
+    float small_h[3] = {5.0f, 5.0f, 5.0f};
+    const ModSettingsPagination one = pack_mod_settings_pages(small_h, 3, 30.0f);
+    assert(one.page_count == 1u);
+    assert(one.pages[0].start == 0u && one.pages[0].end == 3u);
+
+    // 10 sections (default 6.5u each with 0.45u gap inside 31.5u budget) -> 3 deterministic pages
+    // 4 sections = 4*6.5 + 3*0.45 = 27.35 <= 31.5; 5 sections = 34.3 > 31.5 => [0,4), [4,8), [8,10)
+    float unmeasured[10]{};
+    const ModSettingsPagination ten = pack_mod_settings_pages(unmeasured, 10, 31.5f);
+    assert(ten.page_count == 3u);
+    assert(ten.pages[0].start == 0u && ten.pages[0].end == 4u);
+    assert(ten.pages[1].start == 4u && ten.pages[1].end == 8u);
+    assert(ten.pages[2].start == 8u && ten.pages[2].end == 10u);
+
+    // Tall section (36u > 31.5u budget) gets its own page and never drops subsequent sections
+    float mixed[5] = {8.0f, 36.0f, 10.0f, 10.0f, 15.0f};
+    const ModSettingsPagination m_pag = pack_mod_settings_pages(mixed, 5, 31.5f);
+    assert(m_pag.page_count == 4u);
+    assert(m_pag.pages[0].start == 0u && m_pag.pages[0].end == 1u);
+    assert(m_pag.pages[1].start == 1u && m_pag.pages[1].end == 2u);
+    assert(m_pag.pages[2].start == 2u && m_pag.pages[2].end == 4u); // 10 + 0.45 + 10 = 20.45 <= 31.5
+    assert(m_pag.pages[3].start == 4u && m_pag.pages[3].end == 5u); // +15 = 35.9 > 31.5 -> next page
+
+    // Verify full contiguous partition covering [0..count)
+    size_t cursor = 0;
+    for (size_t p = 0; p < m_pag.page_count; ++p) {
+        assert(m_pag.pages[p].start == cursor);
+        assert(m_pag.pages[p].end > m_pag.pages[p].start);
+        cursor = m_pag.pages[p].end;
+    }
+    assert(cursor == 5u);
+
+    std::printf("[PASS] test_mod_settings_pagination\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -643,6 +814,9 @@ int main() {
     test_dual_root_discovery_and_paths();
     test_unknown_build_survival();
     test_chainload_forwarding_resolution();
+    test_mod_status_provider_checks_and_large_manifest();
+    test_validate_mod_choices_ex_and_patch_overlap();
+    test_mod_settings_pagination();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

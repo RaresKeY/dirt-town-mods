@@ -2,12 +2,14 @@ LIBRARY kernel32.dll
 EXPORTS
     CloseHandle
     CreateFileW
+    DeleteFileW
     DisableThreadLibraryCalls
     FindClose
     FindFirstFileExW
     FindNextFileW
     FlushInstructionCache
     GetCurrentProcess
+    GetCurrentProcessId
     GetFileAttributesW
     GetModuleFileNameW
     GetModuleHandleW

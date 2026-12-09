@@ -68,16 +68,26 @@ NOTABLE_ROOT_DLLS = {
     "specialk64.dll",
 }
 
+# Mod settings files persisted inside Dirt Town's SettingsDir() (<AppData>/Dirt Town or Proton prefix).
+SETTINGS_DIR_CONFIG_FILES = (
+    "settings.engine_sounds.toml",
+    "settings.textures.toml",
+    "settings.outlines.toml",
+    "settings.qh400.toml",
+    "settings.vehicle_framework.toml",
+)
+
 # Config files safe to include (after scrubbing). Save files, Steam account/login config,
 # screenshots, and third-party vendor binaries are NEVER included.
 ALLOWED_CONFIG_FILES = (
     "dt_mods.toml",
+    "dt_mods.ingame.toml",
     "dt_materials.toml",
+    "dt_heavy_shaders.toml",
     "dt_vehicle_opt.toml",
     "dt_dlss.toml",
     "dt_fsr.toml",
-    "settings.engine_sounds.toml",
-    "settings.textures.toml",
+    *SETTINGS_DIR_CONFIG_FILES,
     f"{OVERLAYS_DIR_NAME}/order.toml",
     f"{OVERLAYS_DIR_NAME}/site_edits.toml",
 )
@@ -87,7 +97,6 @@ ALLOWED_LOG_NAMES = (
     LOG_FILENAME,
     "dt_dlss.log",
     "dt_materials.log",
-    "dt_vehicle_opt.log",
     "nvsdk_ngx.log",
     "nvngx_dlss.log",
     "steam-5275590.log",
@@ -584,6 +593,39 @@ def _inspect_dtmat_meta(path: Path) -> dict | None:
     }
 
 
+def _inspect_dtbak_meta(path: Path) -> dict | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    size = path.stat().st_size
+    if size < 8:
+        return {"present": True, "valid": False, "size_bytes": size}
+    with path.open("rb") as f:
+        hdr = f.read(32)
+    magic_ok = hdr[:4] == b"DTBK"
+    version = struct.unpack_from("<I", hdr, 4)[0] if len(hdr) >= 8 and magic_ok else 0
+    return {
+        "present": True,
+        "valid": magic_ok and version in (1, 2),
+        "version": version,
+        "format": "BC7" if version == 2 else ("RGBA8" if version == 1 else "unknown"),
+        "size_bytes": size,
+    }
+
+
+def _inspect_qh4m_meta(path: Path, base_dir: Path) -> dict:
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        hdr = f.read(8)
+    magic_ok = hdr[:4] == b"QH4M"
+    version = struct.unpack_from("<I", hdr, 4)[0] if len(hdr) >= 8 and magic_ok else 0
+    return {
+        "path": path.relative_to(base_dir).as_posix(),
+        "valid": magic_ok and size >= 32,
+        "version": version,
+        "size_bytes": size,
+    }
+
+
 def _check_writable(directory: Path) -> dict:
     info: dict = {"exists": directory.is_dir(), "writable": False, "free_mib": None}
     if not directory.is_dir():
@@ -665,6 +707,10 @@ def _collect_game_and_mods(
                 )
     result["root_dlls"] = root_dlls
 
+    root_dtbak = game_dir / "vehicles_baked.dtbak"
+    if root_dtbak.is_file() and not root_dtbak.is_symlink():
+        result["root_vehicles_baked_dtbak"] = _inspect_dtbak_meta(root_dtbak)
+
     # Installed mods/<id>/ and dt_mods/<id>/ inventory.
     installed_mods: list[dict] = []
     for root_name in (NATIVE_ISOLATED_MODS_DIR, "mods"):
@@ -691,16 +737,62 @@ def _collect_game_and_mods(
                             rec["dll_sha256_prefix"] = sha256_file(dll_path)[:16]
                         else:
                             rec["dll_missing"] = True
+                    declared_assets = meta.get("assets")
+                    if isinstance(declared_assets, list) and declared_assets:
+                        mdir_resolved = mdir.resolve()
+                        present_cnt = 0
+                        missing_assets: list[str] = []
+                        for rel_a in declared_assets:
+                            if not isinstance(rel_a, str):
+                                continue
+                            try:
+                                cand = mdir / Path(rel_a)
+                                ok = (
+                                    not cand.is_symlink()
+                                    and cand.is_file()
+                                    and cand.resolve().is_relative_to(mdir_resolved)
+                                )
+                            except OSError:
+                                ok = False
+                            if ok:
+                                present_cnt += 1
+                            else:
+                                missing_assets.append(rel_a)
+                        rec["declared_assets"] = {
+                            "total": len(declared_assets),
+                            "present": present_cnt,
+                            "missing_count": len(missing_assets),
+                            "missing_sample": missing_assets[:10],
+                        }
                 except (OSError, json.JSONDecodeError) as exc:
                     rec["manifest_error"] = str(exc)
             elif (mdir / "mod.toml").is_file():
                 rec["has_mod_toml"] = True
             shaders_dir = mdir / "shaders"
-            if shaders_dir.is_dir():
-                rec["reconstructed_dxil_count"] = sum(1 for p in shaders_dir.glob("*.dxil") if p.is_file())
+            if shaders_dir.is_dir() and not shaders_dir.is_symlink():
+                rec["reconstructed_dxil_count"] = sum(
+                    1 for p in shaders_dir.glob("*.dxil") if p.is_file() and not p.is_symlink()
+                )
+            proc_shaders_dir = mdir / "shaders_procedural"
+            if proc_shaders_dir.is_dir() and not proc_shaders_dir.is_symlink():
+                rec["procedural_dxil_count"] = sum(
+                    1 for p in proc_shaders_dir.glob("*.dxil") if p.is_file() and not p.is_symlink()
+                )
             dtmat = mdir / "materials.dtmat"
-            if dtmat.is_file():
+            if dtmat.is_file() and not dtmat.is_symlink():
                 rec["dtmat"] = _inspect_dtmat_meta(dtmat)
+            for dtbak_cand in (mdir / "assets" / "vehicles_baked.dtbak", mdir / "vehicles_baked.dtbak"):
+                if dtbak_cand.is_file() and not dtbak_cand.is_symlink():
+                    meta_bak = _inspect_dtbak_meta(dtbak_cand)
+                    if meta_bak is not None:
+                        meta_bak["path"] = dtbak_cand.relative_to(mdir).as_posix()
+                        rec["vehicles_baked_dtbak"] = meta_bak
+                    break
+            qh4m_files = sorted(
+                p for p in mdir.rglob("*.qh4m") if p.is_file() and not p.is_symlink()
+            )
+            if qh4m_files:
+                rec["qh4m_meshes"] = [_inspect_qh4m_meta(p, mdir) for p in qh4m_files[:16]]
             installed_mods.append(rec)
     result["installed_mods"] = installed_mods
 
@@ -765,7 +857,51 @@ def _read_tail(path: Path, max_bytes: int = MAX_LOG_BYTES, max_lines: int = MAX_
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-def _collect_logs_and_configs(game_dir: Path, data_dir: Path) -> tuple[dict[str, str], dict[str, str]]:
+def _discover_settings_dirs(game_dir: Path, profile_dir: Path | None = None) -> list[Path]:
+    """Locate Dirt Town's SettingsDir() (<AppData>/Dirt Town or Proton prefix AppData/Roaming/Dirt Town)."""
+    candidates: list[Path] = []
+    if profile_dir is not None:
+        if profile_dir.parent.name.lower() == "dirt town":
+            candidates.append(profile_dir.parent)
+        candidates.append(profile_dir)
+
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "Dirt Town")
+        else:
+            candidates.append(Path.home() / "AppData" / "Roaming" / "Dirt Town")
+    else:
+        proton_sub = (
+            Path("compatdata") / steam.APP_ID / "pfx" / "drive_c" / "users"
+            / "steamuser" / "AppData" / "Roaming" / "Dirt Town"
+        )
+        if game_dir.parent.name == "common":
+            candidates.append(game_dir.parent.parent / proton_sub)
+        candidates.append(
+            game_dir.parent / "compat" / "pfx" / "drive_c" / "users"
+            / "steamuser" / "AppData" / "Roaming" / "Dirt Town"
+        )
+
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            if cand.is_dir() and not cand.is_symlink():
+                res = cand.resolve()
+                if res not in seen:
+                    seen.add(res)
+                    out.append(res)
+        except OSError:
+            continue
+    return out
+
+
+def _collect_logs_and_configs(
+    game_dir: Path,
+    data_dir: Path,
+    profile_dir: Path | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
     logs: dict[str, str] = {}
     configs: dict[str, str] = {}
 
@@ -796,6 +932,20 @@ def _collect_logs_and_configs(game_dir: Path, data_dir: Path) -> tuple[dict[str,
                     configs[cname] = cpath.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     pass
+
+    # Collect SettingsDir() plugin configs (AppData/Roaming/Dirt Town or Proton prefix).
+    for sdir in _discover_settings_dirs(game_dir, profile_dir):
+        for sname in SETTINGS_DIR_CONFIG_FILES:
+            spath = sdir / sname
+            if spath.is_file() and not spath.is_symlink():
+                try:
+                    body = spath.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if sname not in configs:
+                    configs[sname] = body
+                elif configs[sname] != body and f"settings_dir/{sname}" not in configs:
+                    configs[f"settings_dir/{sname}"] = body
 
     win_crashes = _collect_windows_crash_events()
     if win_crashes:
@@ -837,6 +987,17 @@ def _build_quick_findings(env_info: dict, cpu_info: dict, proton_info: dict | No
     root_names = {d["name"].lower() for d in game_info.get("root_dlls") or ()}
     if "dlss" in active and "nvngx_dlss.dll" not in root_names:
         findings.append("[WARN] DLSS is enabled, but nvngx_dlss.dll is missing from game root (check mods/dlss/).")
+    if "fsr" in active and "amd_fidelityfx_upscaler_dx12.dll" not in root_names:
+        findings.append("[WARN] FSR is enabled, but amd_fidelityfx_upscaler_dx12.dll is missing from game root (check mods/fsr/).")
+
+    for mod_rec in game_info.get("installed_mods") or ():
+        assets_info = mod_rec.get("declared_assets")
+        if isinstance(assets_info, dict) and assets_info.get("missing_count", 0) > 0:
+            sample = ", ".join(assets_info.get("missing_sample") or ())
+            findings.append(
+                f"[WARN] Installed mod '{mod_rec.get('dir_name', '?')}' is missing "
+                f"{assets_info['missing_count']} declared asset file(s) ({sample})."
+            )
 
     third_party_hooks = sorted(root_names & {"dxgi.dll", "d3d12.dll", "d3d11.dll", "reshade64.dll", "optiscaler.dll", "specialk64.dll"})
     if third_party_hooks:
@@ -919,7 +1080,7 @@ def export_diagnostics_bundle(
     env_info = _collect_os_and_gpu()
     proton_info = _collect_proton_info(game_dir)
     game_info = _collect_game_and_mods(game_dir, kit_dir, data_dir, loader_dir, profile_dir=resolved_profile)
-    raw_logs, raw_configs = _collect_logs_and_configs(game_dir, data_dir)
+    raw_logs, raw_configs = _collect_logs_and_configs(game_dir, data_dir, profile_dir=resolved_profile)
 
     scrubbed_logs = {name: scrubber.scrub(body) for name, body in raw_logs.items()}
     scrubbed_configs = {name: scrubber.scrub(body) for name, body in raw_configs.items()}

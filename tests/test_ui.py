@@ -463,6 +463,24 @@ class TestQtUI(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_status_message_normalizes_warn_to_warning_selector(self):
+        import theme
+
+        stock_bytes = b"SYNTH_STOCK_WARN" + b"\x88" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        self.assertIn('QLabel#message[severity="warning"]', theme.STYLE)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            win = self._new_window(kit_dir, root / "data", game_dir)
+            try:
+                win._set_status_msg("Check warnings", "warn")
+                self.assertEqual(win.status.property("severity"), "warning")
+                win._set_status_msg("Explicit warning", "warning")
+                self.assertEqual(win.status.property("severity"), "warning")
+            finally:
+                win.close()
+
 
 class TestTkUI(unittest.TestCase):
     def test_tk_unified_flows_smoke_and_wiring(self):
@@ -484,6 +502,8 @@ class TestTkUI(unittest.TestCase):
 
             (game_dir / "version.dll").write_bytes(_make_win64_dll(b"ModLoaderApi", b"DT-MOD-LOADER-VERSION=2.3.0"))
             z_ao = _make_native_zip(root / "ao.zip", "asset-overlay", "Asset Overlay", stock_sha, priority=75, allow_unknown_build=True)
+            z_dlss = _make_native_zip(root / "dlss.zip", "dlss", "Dirt Town DLSS", stock_sha, priority=65, conflicts=["fsr"])
+            z_fsr = _make_native_zip(root / "fsr.zip", "fsr", "Dirt Town FSR", stock_sha, priority=64, conflicts=["dlss"])
             z_ov1 = _make_zip(root / "ov-a.zip", {"override/data/shop.toml": "[shop]\nprice = 1\n"})
             z_ov2 = _make_zip(root / "ov-b.zip", {"override/data/shop.toml": "[shop]\nprice = 2\n"})
 
@@ -492,17 +512,47 @@ class TestTkUI(unittest.TestCase):
             try:
                 root_tk.update_idletasks()
                 self.assertEqual(app.status_var.get(), "Ready.")
+                self.assertEqual(str(app.diag_btn["state"]), "normal")
                 self.assertIn("foreign_version_dll", app.health_action_buttons)
+
+                # Diagnostics button disables when game_var has no dirttown.exe, and re-enables when restored.
+                app.game_var.set(str(root / "not_a_game"))
+                app.refresh_state()
+                self.assertEqual(str(app.diag_btn["state"]), "disabled")
+                app.game_var.set(str(game_dir))
+                app.refresh_state()
+                self.assertEqual(str(app.diag_btn["state"]), "normal")
 
                 # 1-click foreign version.dll import in Tk.
                 pkg = app.import_foreign_dll("version.dll")
                 self.assertIsNotNone(pkg)
                 self.assertIn("community-modloader", [m.id for m in app.mods])
 
-                # Multi-ZIP import in Tk.
-                imported, errors = app.import_zip_paths([z_ao, z_ov1, z_ov2])
-                self.assertEqual(len(imported), 3)
+                # Multi-ZIP import in Tk (including conflicting dlss/fsr pair).
+                imported, errors = app.import_zip_paths([z_ao, z_dlss, z_fsr, z_ov1, z_ov2])
+                self.assertEqual(len(imported), 5)
                 self.assertEqual(errors, [])
+
+                # Verify mousewheel bindings on canvas, container, and mod rows + handler execution.
+                self.assertTrue(bool(app._mods_canvas.bind("<MouseWheel>")))
+                self.assertTrue(bool(app._mods_canvas.bind("<Button-4>")))
+                self.assertTrue(bool(app._mods_canvas.bind("<Button-5>")))
+                self.assertTrue(bool(app.mods_box.bind("<MouseWheel>")))
+                dlss_row, _dlss_cb, _dlss_lbl, _dlss_pill = app._row_widgets["dlss"]
+                self.assertTrue(bool(dlss_row.bind("<MouseWheel>")))
+                ev = type("Ev", (), {"num": 5, "delta": -120})()
+                self.assertEqual(app._on_mods_mousewheel(ev), "break")
+
+                # Conflict badge/dimming on dlss while later-imported fsr is checked, and non-toggle summary inspection.
+                self.assertTrue(app.mod_check_vars["fsr"].get())
+                self.assertFalse(app.mod_check_vars["dlss"].get())
+                _dlss_row, _dlss_cb, dlss_lbl, dlss_pill = app._row_widgets["dlss"]
+                self.assertEqual(dlss_pill.cget("text"), "Conflict")
+                self.assertEqual(dlss_lbl.cget("fg"), "#6c6463")
+                app.select_mod("dlss")
+                self.assertFalse(app.mod_check_vars["dlss"].get())
+                self.assertIn("Conflict", app.mod_state_pill.cget("text"))
+                self.assertIn("Dirt Town DLSS", app.summary_var.get())
 
                 # Select ov-a, verify conflict detection + reorder.
                 app.select_mod("ov-a")

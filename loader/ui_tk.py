@@ -1,4 +1,4 @@
-"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs."""
+"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.5.1)."""
 
 from __future__ import annotations
 
@@ -416,6 +416,7 @@ class TkLoaderApp:
         self._mods_scroll.pack(side="right", fill="y")
         self.mods_box.bind("<Configure>", lambda _e: self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all")))
         self._mods_canvas.bind("<Configure>", lambda e: self._mods_canvas.itemconfigure(self._mods_window, width=e.width))
+        self._bind_mods_mousewheel(self._mods_canvas, self.mods_box)
 
         tk.Frame(left, bg=BORDER, height=1).pack(fill="x", pady=(8, 8))
         tk.Button(
@@ -606,6 +607,29 @@ class TkLoaderApp:
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
         self.refresh_state()
+
+    def _on_mods_mousewheel(self, event) -> str:
+        top, bottom = self._mods_canvas.yview()
+        if top <= 0.0 and bottom >= 1.0:
+            return "break"
+        num = getattr(event, "num", None)
+        if num == 4:
+            delta = -1
+        elif num == 5:
+            delta = 1
+        else:
+            raw = getattr(event, "delta", 0)
+            if raw == 0:
+                return "break"
+            delta = -1 if raw > 0 else 1
+        self._mods_canvas.yview_scroll(delta, "units")
+        return "break"
+
+    def _bind_mods_mousewheel(self, *widgets: tk.Misc) -> None:
+        for w in widgets:
+            w.bind("<MouseWheel>", self._on_mods_mousewheel, add="+")
+            w.bind("<Button-4>", self._on_mods_mousewheel, add="+")
+            w.bind("<Button-5>", self._on_mods_mousewheel, add="+")
 
     def _load_prefs(self) -> dict:
         if self.prefs_path.is_file():
@@ -1087,10 +1111,12 @@ class TkLoaderApp:
         self._row_widgets.clear()
 
         if not self.mods:
-            tk.Label(
+            empty_lbl = tk.Label(
                 self.mods_box, text="No mods imported yet.\nClick 'Import Mod ZIP…'.",
                 bg=BG, fg=MUTED, font=(UI_FONT, 9), justify="left", anchor="w",
-            ).pack(fill="x", pady=4)
+            )
+            empty_lbl.pack(fill="x", pady=4)
+            self._bind_mods_mousewheel(empty_lbl)
             self.count_var.set("0 / 0 enabled")
             self._selected_mod_id = None
         else:
@@ -1157,6 +1183,7 @@ class TkLoaderApp:
 
                 for w in (row, name_lbl, pill):
                     w.bind("<Button-1>", lambda _e, mid=mod.id: self.select_mod(mid))
+                self._bind_mods_mousewheel(row, cb, name_lbl, pill)
                 self._row_widgets[mod.id] = (row, cb, name_lbl, pill)
 
             self.count_var.set(f"{len(self.enabled_mods())} / {len(self.mods)} enabled")
@@ -1166,6 +1193,7 @@ class TkLoaderApp:
                 self._selected_mod_id = self.mods[0].id
             self._refresh_row_styles()
 
+        self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all"))
         self._refresh_selected_mod_ui()
         self.rebuild_providers()
 
@@ -1286,6 +1314,7 @@ class TkLoaderApp:
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self.apply_btn.configure(state="normal" if has_game else "disabled")
+        self.diag_btn.configure(state="normal" if has_game else "disabled")
         if not has_game:
             self._last_status = None
             self.header_meta_var.set(_format_header_meta(None))

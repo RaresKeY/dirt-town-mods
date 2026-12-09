@@ -1705,6 +1705,431 @@ class TestLoader(unittest.TestCase):
             r_pdel = run_cli("profile", "delete", "Daily")
             self.assertEqual(r_pdel.returncode, 0, r_pdel.stderr)
 
+    def test_uninstall_cleans_extra_configs_and_desktop_apply_unlinks_stale_ingame(self) -> None:
+        stock_bytes = b"SYNTH_STOCK_UNINSTALL_CLEAN" + b"\x11" * 256
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit = root / "kit"
+            (kit / "runtime").mkdir(parents=True)
+            (kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game = root / "Dirt Town"
+            game.mkdir()
+            (game / "dirttown.exe").write_bytes(stock_bytes)
+            data = root / "data"
+
+            z = root / "outlines.zip"
+            make_synthetic_plugin_zip(z, "outlines", "Outlines", "outlines.dll", stock_sha)
+            mod = core.import_mod_zip(z, data)
+
+            core.deploy_to_steam(game, [mod], kit, data, LOADER_DIR, verify_depot=False)
+            stale_ingame = game / core.INGAME_CONFIG_FILENAME
+            stale_ingame_tmp = game / (core.INGAME_CONFIG_FILENAME + ".tmp")
+            stale_ingame.write_text("# stale\n", encoding="utf-8")
+            stale_ingame_tmp.write_text("# stale tmp\n", encoding="utf-8")
+
+            # Re-deploying from desktop MUST unlink stale dt_mods.ingame.toml and its .tmp.
+            core.deploy_to_steam(game, [mod], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertFalse(stale_ingame.exists())
+            self.assertFalse(stale_ingame_tmp.exists())
+
+            # Plant heavy-shaders and vehicle-opt configs + .tmp files and verify uninstall removes all.
+            extra_cfgs = [
+                game / core.HEAVY_SHADERS_CONFIG_FILENAME,
+                game / (core.HEAVY_SHADERS_CONFIG_FILENAME + ".tmp"),
+                game / core.VEHICLE_OPT_CONFIG_FILENAME,
+                game / (core.VEHICLE_OPT_CONFIG_FILENAME + ".tmp"),
+            ]
+            for path in extra_cfgs:
+                path.write_text("[cfg]\nval = 1\n", encoding="utf-8")
+
+            core.uninstall_from_steam(game, data)
+            for path in extra_cfgs:
+                self.assertFalse(path.exists(), f"uninstall_from_steam left {path.name} behind")
+
+    def test_assets_streamed_pruned_and_copied_for_shader_packs(self) -> None:
+        import dxilpatch
+
+        stock_bytes = b"SYNTH_STOCK_ASSETS_PRUNE" + b"\x22" * 256
+        stock_sha = sha256_bytes(stock_bytes)
+        stock_dxil = b"DXBC" + b"\x00" * 64 + b"STOCK_SHADER_BODY"
+        mod_dxil = b"DXBC" + b"\x00" * 64 + b"MODED_SHADER_BODY"
+        patch_bytes = dxilpatch.build_dxil_patch(stock_dxil, mod_dxil)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit = root / "kit"
+            (kit / "runtime").mkdir(parents=True)
+            (kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game = root / "Dirt Town"
+            (game / "shaders").mkdir(parents=True)
+            (game / "dirttown.exe").write_bytes(stock_bytes)
+            (game / "shaders/terrain_fs.dxil").write_bytes(stock_dxil)
+            data = root / "data"
+
+            # 1) Plugin with 2 assets -> re-deploy after removing 1 asset prunes stale file + empty subdir.
+            def import_asset_plugin(assets_map: dict[str, bytes]) -> core.ModPackage:
+                m = {
+                    "schema": 2,
+                    "id": "asset-mod",
+                    "name": "Asset Mod",
+                    "version": "1.0.0",
+                    "summary": "Asset streaming + prune test",
+                    "steam_app_id": "5275590",
+                    "steam_build_id": core.BUILD_ID,
+                    "stock_exe_sha256": stock_sha,
+                    "plugin": {"dll": "asset_mod.dll", "abi_version": 1, "priority": 50},
+                    "assets": sorted(assets_map.keys()),
+                    "conflicts": [],
+                    "providers": [],
+                }
+                zpath = root / f"asset_{len(assets_map)}.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr("mod.json", json.dumps(m))
+                    zf.writestr("asset_mod.dll", make_synthetic_win64_dll(b"ASSET_MOD"))
+                    for rel, payload in assets_map.items():
+                        zf.writestr(rel, payload)
+                return core.import_mod_zip(zpath, data)
+
+            pkg_v1 = import_asset_plugin({
+                "assets/keep.wav": b"RIFF_KEEP",
+                "assets/old_dir/remove_me.wav": b"RIFF_OLD",
+            })
+            core.deploy_to_steam(game, [pkg_v1], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertEqual((game / "mods/asset-mod/assets/keep.wav").read_bytes(), b"RIFF_KEEP")
+            self.assertTrue((game / "mods/asset-mod/assets/old_dir/remove_me.wav").is_file())
+
+            pkg_v2 = import_asset_plugin({"assets/keep.wav": b"RIFF_KEEP_V2"})
+            core.deploy_to_steam(game, [pkg_v2], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertEqual((game / "mods/asset-mod/assets/keep.wav").read_bytes(), b"RIFF_KEEP_V2")
+            self.assertFalse((game / "mods/asset-mod/assets/old_dir/remove_me.wav").exists())
+            self.assertFalse((game / "mods/asset-mod/assets/old_dir").exists())
+
+            # 2) Pure shader pack with declared assets -> assets copied cleanly too.
+            sp_manifest = {
+                "schema": 2,
+                "id": "pure-pack",
+                "name": "Pure Shader Pack",
+                "version": "1.0.0",
+                "summary": "Pure pack with assets",
+                "steam_app_id": "5275590",
+                "steam_build_id": core.BUILD_ID,
+                "stock_exe_sha256": stock_sha,
+                "shader_pack": {"patches_dir": "patches", "mod_toml": "mod.toml", "priority": 80},
+                "assets": ["assets/palette.txt"],
+                "conflicts": [],
+                "providers": [],
+            }
+            sp_zip = root / "pure_pack.zip"
+            with zipfile.ZipFile(sp_zip, "w") as zf:
+                zf.writestr("mod.json", json.dumps(sp_manifest))
+                zf.writestr("mod.toml", 'id = "pure-pack"\n')
+                zf.writestr("patches/terrain_fs.dxilpatch", patch_bytes)
+                zf.writestr("assets/palette.txt", b"PALETTE_DATA")
+            sp_pkg = core.import_mod_zip(sp_zip, data)
+            core.deploy_to_steam(game, [sp_pkg], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertEqual((game / "mods/pure-pack/assets/palette.txt").read_bytes(), b"PALETTE_DATA")
+
+    def test_saved_ingame_choices_host_alignment_and_conflict_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            game = Path(td) / "Dirt Town"
+            (game / "mods/dlss").mkdir(parents=True)
+            (game / "mods/fsr").mkdir(parents=True)
+            cfg = game / core.CONFIG_FILENAME
+            cfg.write_text("[enabled]\n", encoding="utf-8")
+            digest = sha256_file(cfg)
+            overlay = game / core.INGAME_CONFIG_FILENAME
+
+            # 1) Safe uppercase, dots, 63-char IDs and >8191 B (< 16384 B) accepted.
+            long_id = "A" + "b_1.2-" * 10 + "xy"  # 63 chars
+            self.assertEqual(len(long_id), 63)
+            lines = [f"{core.INGAME_HEADER}{digest}", "[enabled]", f'"{long_id}" = true', '"MyMod.v2" = false']
+            for idx in range(420):
+                lines.append(f'"ExtraMod_{idx:03d}.v1" = true')
+            body = "\n".join(lines) + "\n"
+            self.assertGreater(len(body.encode("utf-8")), 8191)
+            self.assertLess(len(body.encode("utf-8")), core.INGAME_CONFIG_MAX_BYTES)
+            overlay.write_text(body, encoding="utf-8")
+            parsed = core.saved_ingame_choices(game)
+            self.assertTrue(parsed.get(long_id))
+            self.assertIs(parsed.get("MyMod.v2"), False)
+
+            # 2) Rejects >= 16384 B, ".." traversal, and 64-char IDs.
+            overlay.write_text(body + ('"PadMod" = true\n' * 600), encoding="utf-8")
+            self.assertGreaterEqual(overlay.stat().st_size, core.INGAME_CONFIG_MAX_BYTES)
+            self.assertEqual(core.saved_ingame_choices(game), {})
+
+            overlay.write_text(f'{core.INGAME_HEADER}{digest}\n[enabled]\n"Bad..Id" = true\n', encoding="utf-8")
+            self.assertEqual(core.saved_ingame_choices(game), {})
+
+            overlay.write_text(f'{core.INGAME_HEADER}{digest}\n[enabled]\n"{"x" * 64}" = true\n', encoding="utf-8")
+            self.assertEqual(core.saved_ingame_choices(game), {})
+
+            # 3) Rejects conflicting enabled mods based on installed mod.json.
+            (game / "mods/dlss/mod.json").write_text(json.dumps({"id": "dlss", "conflicts": ["fsr"]}), encoding="utf-8")
+            (game / "mods/fsr/mod.json").write_text(json.dumps({"id": "fsr", "conflicts": ["dlss"]}), encoding="utf-8")
+            overlay.write_text(
+                f'{core.INGAME_HEADER}{digest}\n[enabled]\n"dlss" = true\n"fsr" = true\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(core.saved_ingame_choices(game), {})
+
+            # Non-conflicting selection succeeds cleanly.
+            overlay.write_text(
+                f'{core.INGAME_HEADER}{digest}\n[enabled]\n"dlss" = true\n"fsr" = false\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(core.saved_ingame_choices(game), {"dlss": True, "fsr": False})
+
+    def test_hybrid_shader_pack_ingame_staging_and_materials_suppression(self) -> None:
+        import dxilpatch
+
+        stock_bytes = b"SYNTH_STOCK_HYBRID_STAGE" + b"\x33" * 256
+        stock_sha = sha256_bytes(stock_bytes)
+        stock_dxil = b"DXBC" + b"\x00" * 64 + b"STOCK_TERRAIN"
+        mat_dxil = b"DXBC" + b"\x00" * 64 + b"MAT___TERRAIN"
+        hvy_dxil = b"DXBC" + b"\x00" * 64 + b"HEAVY_TERRAIN"
+        mat_patch = dxilpatch.build_dxil_patch(stock_dxil, mat_dxil)
+        hvy_patch = dxilpatch.build_dxil_patch(stock_dxil, hvy_dxil)
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit = root / "kit"
+            (kit / "runtime").mkdir(parents=True)
+            (kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game = root / "Dirt Town"
+            (game / "shaders").mkdir(parents=True)
+            (game / "dirttown.exe").write_bytes(stock_bytes)
+            (game / "shaders/terrain_fs.dxil").write_bytes(stock_dxil)
+            data = root / "data"
+
+            # Import ingame-control + hybrid materials + hybrid heavy-shaders.
+            z_menu = root / "ingame-control.zip"
+            make_synthetic_plugin_zip(z_menu, "ingame-control", "In-game Control", "ingame_control.dll", stock_sha)
+            menu_pkg = core.import_mod_zip(z_menu, data)
+
+            def import_hybrid(mid: str, dll_name: str, patch_b: bytes, conflicts: list[str]) -> core.ModPackage:
+                m = {
+                    "schema": 2,
+                    "id": mid,
+                    "name": mid,
+                    "version": "1.0.0",
+                    "summary": mid,
+                    "steam_app_id": "5275590",
+                    "steam_build_id": core.BUILD_ID,
+                    "stock_exe_sha256": stock_sha,
+                    "plugin": {"dll": dll_name, "abi_version": 1, "priority": 50},
+                    "shader_pack": {"patches_dir": "patches", "priority": 100},
+                    "conflicts": conflicts,
+                    "providers": [],
+                }
+                zp = root / f"{mid}.zip"
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("mod.json", json.dumps(m))
+                    zf.writestr(dll_name, make_synthetic_win64_dll(mid.encode("ascii")))
+                    zf.writestr("patches/terrain_fs.dxilpatch", patch_b)
+                return core.import_mod_zip(zp, data)
+
+            mat_pkg = import_hybrid("materials", "materials.dll", mat_patch, [])
+            import_hybrid("heavy-shaders", "heavy_shaders.dll", hvy_patch, ["materials"])
+
+            # Existing user [toggles] in dt_materials.toml MUST be preserved.
+            (game / core.MATERIALS_CONFIG_FILENAME).write_text(
+                '[toggles]\nterrain = "procedural"\nvehicles = "pbr"\n',
+                encoding="utf-8",
+            )
+
+            state = core.deploy_to_steam(game, [menu_pkg, mat_pkg], kit, data, LOADER_DIR, verify_depot=False)
+            self.assertIn("heavy-shaders", state["managed_mods"])
+            self.assertNotIn("heavy-shaders", state["enabled_mods"])
+            self.assertTrue((game / "mods/heavy-shaders/heavy_shaders.dll").is_file())
+            self.assertIn('"heavy-shaders" = false', (game / core.CONFIG_FILENAME).read_text(encoding="utf-8"))
+            mat_toml = (game / core.MATERIALS_CONFIG_FILENAME).read_text(encoding="utf-8")
+            self.assertIn('terrain = "procedural"', mat_toml)
+            self.assertIn('"heavy-shaders" = false', mat_toml)
+
+    def test_format_mod_summary_recommended_and_pure_shader_stem_dedup(self) -> None:
+        sp = core.ShaderPackSpec(
+            patches_dir="patches",
+            mod_toml="mod.toml",
+            atlas=None,
+            patch_files=(
+                "patches/terrain_fs.dxilpatch",
+                "patches/terrain_fs.27140130.dxilpatch",
+                "patches/mesh_fs.dxilpatch",
+            ),
+            priority=90,
+        )
+        pkg = core.ModPackage(
+            id="demo-pack",
+            name="Demo Pack",
+            version="1.0.0",
+            summary="Summary text",
+            steam_app_id="5275590",
+            steam_build_id=core.BUILD_ID,
+            stock_exe_sha256=core.STOCK_EXE_SHA256,
+            plugin_dll=None,
+            plugin_dll_name="",
+            abi_version=0,
+            default_priority=90,
+            conflicts=(),
+            providers=(),
+            root_dir=Path("/tmp/demo-pack"),
+            requires=(),
+            recommended=("engine-sounds",),
+            shader_pack=sp,
+            supported_builds=(core.BUILD_ID, "27140130"),
+            kind="shader_pack",
+        )
+        summary = core.format_mod_summary(pkg)
+        self.assertIn("2 shaders", summary)
+        self.assertNotIn("3 shaders", summary)
+        self.assertIn("Recommended: engine-sounds", summary)
+
+    def test_build_release_sdk_headers_fsr_separate_shaders_and_heavy_shaders_dxc(self) -> None:
+        import importlib.util
+
+        def load_script(mod_name: str, rel: str):
+            spec = importlib.util.spec_from_file_location(mod_name, ROOT / rel)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        br = load_script("dt_build_release_check", "scripts/build_release.py")
+        bwp = load_script("dt_build_win_portable_check", "scripts/build_windows_portable.py")
+
+        self.assertEqual(br.VERSION, "0.5.1")
+        self.assertEqual(bwp.VERSION, "0.5.1")
+        self.assertEqual(core.LOADER_VERSION, "0.5.1")
+        self.assertEqual(br.KNOWN_SHADER_SUBDIRS.get("heavy-shaders"), "heavy-shaders")
+
+        plugins, packs = br.discover_release_specs(ROOT)
+        by_plugin = {p.slug: p for p in plugins}
+        by_pack = {p.slug: p for p in packs}
+        self.assertIn("heavy-shaders", by_pack)
+        self.assertTrue(by_pack["heavy-shaders"].has_plugin)
+        self.assertTrue(by_pack["heavy-shaders"].needs_dxc)
+        self.assertTrue(by_plugin["vehicle-framework"].needs_dxc)
+        self.assertTrue(by_plugin["outlines"].needs_dxc)
+        self.assertTrue(by_plugin["qh400-helicopter"].needs_dxc)
+
+        expected_sdk = {f"sdk/{p.name}" for p in (ROOT / "sdk").glob("*.h")}
+        self.assertGreaterEqual(len(expected_sdk), 6)
+        self.assertIn("sdk/dt_temporal_mv_api.h", expected_sdk)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "out"
+            work_dir = root / "work"
+            work_dir.mkdir()
+            host_dll = root / "version.dll"
+            host_dll.write_bytes(make_synthetic_win64_dll(b"HOST"))
+
+            # 1) Loader ZIP bundles ALL sdk/*.h headers.
+            loader_zip = br.build_loader_zip(out_dir, host_dll)
+            with zipfile.ZipFile(loader_zip, "r") as zf:
+                self.assertTrue(expected_sdk <= set(zf.namelist()))
+
+            # 2) FSR compiles mods/fsr/src into work_dir/fsr_shaders separately (never reuses dlss shaders!).
+            fsr_calls: list[tuple[Path, Path, Path]] = []
+            fsr_built_shaders: list[dict[str, Path]] = []
+
+            class FakeFsrBuilder:
+                @staticmethod
+                def compile_motion_shaders(dxc_p: Path, out_d: Path, src_d: Path) -> dict[str, Path]:
+                    fsr_calls.append((dxc_p, out_d, src_d))
+                    return {"camera": out_d / "camera-motion.dxil"}
+
+                @staticmethod
+                def build_fsr_dll(out_dll: Path, sh: dict[str, Path]) -> Path:
+                    fsr_built_shaders.append(sh)
+                    out_dll.parent.mkdir(parents=True, exist_ok=True)
+                    out_dll.write_bytes(make_synthetic_win64_dll(b"FAKE_FSR"))
+                    return out_dll
+
+            fake_dxc = root / "dxc"
+            fake_dxc.write_bytes(b"")
+            dlss_dummy_shaders = {"camera": root / "dlss_only.dxil"}
+            with patch.object(br, "_load_module", return_value=FakeFsrBuilder):
+                fsr_zip = br.build_plugin_zip(by_plugin["fsr"], out_dir, work_dir, dlss_dummy_shaders, fake_dxc)
+
+            self.assertEqual(len(fsr_calls), 1)
+            self.assertEqual(fsr_calls[0][1], work_dir / "fsr_shaders")
+            self.assertEqual(fsr_calls[0][2], ROOT / "mods/fsr/src")
+            self.assertEqual(fsr_built_shaders[0]["camera"].parent, work_dir / "fsr_shaders")
+            with zipfile.ZipFile(fsr_zip, "r") as zf:
+                self.assertTrue(expected_sdk <= set(zf.namelist()))
+
+            # 3) tow-optimization rewrites tow-chain-benchmarks-v3.png in packaged README.
+            class FakeTowBuilder:
+                @staticmethod
+                def build_plugin_dll(out_dll: Path) -> Path:
+                    out_dll.parent.mkdir(parents=True, exist_ok=True)
+                    out_dll.write_bytes(make_synthetic_win64_dll(b"FAKE_TOW"))
+                    return out_dll
+
+            with patch.object(br, "_load_module", return_value=FakeTowBuilder):
+                tow_zip = br.build_plugin_zip(by_plugin["tow-optimization"], out_dir, work_dir, None, None)
+            with zipfile.ZipFile(tow_zip, "r") as zf:
+                readme = zf.read("README.md").decode("utf-8")
+                self.assertIn(
+                    "https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/mods/tow-optimization/tow-chain-benchmarks-v3.png",
+                    readme,
+                )
+                self.assertTrue(expected_sdk <= set(zf.namelist()))
+
+            # 4) build_shader_pack_zip forwards dxc=dxc_path for heavy-shaders, bundles ALL sdk/*.h,
+            #    recursively collects src/shaders, and copies manifest assets.
+            received_dxc: list[Path | None] = []
+
+            class FakeHeavyBuilder:
+                @staticmethod
+                def build_shader_pack(_stock: Path, _pack: Path, stage: Path):
+                    pfile = stage / "mesh_fs.dxilpatch"
+                    pfile.write_bytes(b"PATCH_DATA")
+                    atlas = stage / "materials.dtmat"
+                    atlas.write_bytes(b"DTMT_FAKE")
+                    return [pfile], atlas
+
+                @staticmethod
+                def build_plugin_dll(out_dll: Path, dxc: Path | None = None) -> Path:
+                    received_dxc.append(dxc)
+                    out_dll.parent.mkdir(parents=True, exist_ok=True)
+                    out_dll.write_bytes(make_synthetic_win64_dll(b"FAKE_HEAVY"))
+                    return out_dll
+
+            with patch.object(br, "_load_module", return_value=FakeHeavyBuilder):
+                heavy_zip = br.build_shader_pack_zip(
+                    by_pack["heavy-shaders"],
+                    root / "stock_sh",
+                    root / "mat_build",
+                    out_dir,
+                    work_dir,
+                    allow_single_build_dev=True,
+                    dxc_path=fake_dxc,
+                )
+            self.assertEqual(received_dxc, [fake_dxc])
+            with zipfile.ZipFile(heavy_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertTrue(expected_sdk <= names)
+                self.assertIn("shaders/gtao_main.hlsl", names)
+
+            # 5) CLI guards missing --dxc for vehicle-framework, outlines, heavy-shaders, and dlss+fsr.
+            for cli_args in (
+                ["--only", "vehicle-framework", "--shader-dir", str(root), "--out", str(out_dir)],
+                ["--only", "outlines", "--shader-dir", str(root), "--out", str(out_dir)],
+                ["--only", "heavy-shaders", "--stock-shaders", str(root), "--materials-build", str(root), "--out", str(out_dir)],
+                ["--only", "dlss", "--only", "fsr", "--shader-dir", str(root), "--out", str(out_dir)],
+            ):
+                proc = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/build_release.py"), *cli_args],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"Expected --dxc guard error for {cli_args}")
+                self.assertIn("--dxc", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

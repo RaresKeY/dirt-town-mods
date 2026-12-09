@@ -118,6 +118,7 @@ K32_IMPORT BOOL __stdcall VirtualProtect(void*, size_t, DWORD, DWORD*);
 K32_IMPORT void* __stdcall VirtualAlloc(void*, size_t, DWORD, DWORD);
 K32_IMPORT size_t __stdcall VirtualQuery(const void*, MemoryBasicInfo*, size_t);
 K32_IMPORT HANDLE __stdcall GetCurrentProcess(void);
+K32_IMPORT DWORD __stdcall GetCurrentProcessId(void);
 K32_IMPORT BOOL __stdcall FlushInstructionCache(HANDLE, const void*, size_t);
 K32_IMPORT void __stdcall OutputDebugStringA(const char*);
 K32_IMPORT HANDLE __stdcall CreateFileW(const char16_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
@@ -125,6 +126,7 @@ K32_IMPORT BOOL __stdcall ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
 K32_IMPORT BOOL __stdcall WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 K32_IMPORT BOOL __stdcall CloseHandle(HANDLE);
 K32_IMPORT BOOL __stdcall MoveFileExW(const char16_t*, const char16_t*, DWORD);
+K32_IMPORT BOOL __stdcall DeleteFileW(const char16_t*);
 K32_IMPORT HANDLE __stdcall FindFirstFileExW(const char16_t*, DWORD, void*, DWORD, void*, DWORD);
 K32_IMPORT BOOL __stdcall FindNextFileW(HANDLE, void*);
 K32_IMPORT BOOL __stdcall FindClose(HANDLE);
@@ -257,10 +259,20 @@ uint32_t g_graphics_row_height_off = kGraphicsRowHeightOff27184849;
 bool g_graphics_row_height_indirect = false;
 
 ModSettingsSectionRecord g_mod_settings_sections[kMaxModSettingsSections]{};
+float g_mod_settings_section_heights[kMaxModSettingsSections]{};
 size_t g_mod_settings_count = 0;
+size_t g_mod_settings_page = 0;
 bool g_mod_settings_hooked = false;
 bool g_mod_settings_open = false;
 bool g_mod_settings_esc_down = false;
+bool g_mod_settings_unsupported_logged = false;
+
+using HWND = void*;
+using GetForegroundWindowFn = HWND (__stdcall *)();
+using GetWindowThreadProcessIdFn = DWORD (__stdcall *)(HWND, DWORD*);
+GetForegroundWindowFn g_user32_get_foreground_window = nullptr;
+GetWindowThreadProcessIdFn g_user32_get_window_pid = nullptr;
+bool g_user32_probed = false;
 
 ServiceRegistry g_services{};
 PostInitRegistry g_post_init{};
@@ -298,6 +310,7 @@ char g_plugin_mod_dirs[kMaxMods][kMaxPath]{};
 
 constexpr char kChoiceHeader[] = "# Base SHA-256: ";
 char g_base_config_hash[65]{};
+bool g_base_config_valid = false;
 char g_config_buffer[kConfigCapacity]{};
 
 void wide_to_utf8(const char16_t* src, char* dst, size_t cap) {
@@ -488,7 +501,10 @@ uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* r
     if (has_hook_overlap(rva, static_cast<uint32_t>(len),
                          g_call_hooks, g_call_hook_count,
                          g_sdl_hooks, g_sdl_hook_count,
-                         g_jump_hooks, g_jump_hook_count))
+                         g_jump_hooks, g_jump_hook_count,
+                         0xFFFFFFFFu, 0xFFFFFFFFu,
+                         g_patches, g_patch_count,
+                         true))
         return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(rva));
     bool matches_expected = true;
@@ -501,12 +517,17 @@ uint32_t api_patch_bytes(uint32_t rva, const uint8_t* expected, const uint8_t* r
     }
     if (matches_replacement)
         return DT_MOD_OK;
+    for (size_t i = 0; i < g_patch_count; ++i) {
+        if (g_patches[i].rva == rva && g_patches[i].length == static_cast<uint32_t>(len))
+            return DT_MOD_ERR_CONFLICT;
+    }
     if (!matches_expected)
         return DT_MOD_ERR_BYTES_MISMATCH;
+    if (g_patch_count >= kMaxHooks)
+        return DT_MOD_ERR_LIMIT_REACHED;
     if (!write_protected_tx(site, replacement, len))
         return DT_MOD_ERR_PROTECT_FAILED;
-    if (g_patch_count < kMaxHooks)
-        g_patches[g_patch_count++] = {rva, static_cast<uint32_t>(len)};
+    g_patches[g_patch_count++] = {rva, static_cast<uint32_t>(len)};
     return DT_MOD_OK;
 }
 
@@ -519,7 +540,8 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
                          g_call_hooks, g_call_hook_count,
                          g_sdl_hooks, g_sdl_hook_count,
                          g_jump_hooks, g_jump_hook_count,
-                         call_rva))
+                         call_rva, 0xFFFFFFFFu,
+                         g_patches, g_patch_count))
         return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(call_rva));
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
@@ -595,7 +617,8 @@ uint32_t api_hook_sdl_thunk(uint32_t thunk_rva, uint32_t slot_rva, void* replace
                          g_call_hooks, g_call_hook_count,
                          g_sdl_hooks, g_sdl_hook_count,
                          g_jump_hooks, g_jump_hook_count,
-                         0xFFFFFFFFu, thunk_rva))
+                         0xFFFFFFFFu, thunk_rva,
+                         g_patches, g_patch_count))
         return DT_MOD_ERR_CONFLICT;
     auto* site = static_cast<uint8_t*>(resolve_rva(thunk_rva));
     const uintptr_t site_va = reinterpret_cast<uintptr_t>(site);
@@ -671,7 +694,9 @@ uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, v
     if (has_hook_overlap(site_rva, static_cast<uint32_t>(len),
                          g_call_hooks, g_call_hook_count,
                          g_sdl_hooks, g_sdl_hook_count,
-                         g_jump_hooks, g_jump_hook_count))
+                         g_jump_hooks, g_jump_hook_count,
+                         0xFFFFFFFFu, 0xFFFFFFFFu,
+                         g_patches, g_patch_count))
         return DT_MOD_ERR_CONFLICT;
     if (g_jump_hook_count >= kMaxHooks)
         return DT_MOD_ERR_LIMIT_REACHED;
@@ -903,6 +928,53 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
     return DT_MOD_OK;
 }
 
+void set_mod_settings_open_state(bool open) {
+    if (open && !g_mod_settings_open)
+        g_mod_settings_esc_down = true; // Require a fresh ESC press after opening.
+    g_mod_settings_open = open;
+    if (!open)
+        g_mod_settings_esc_down = false;
+}
+
+bool api_is_mod_settings_open() {
+    return g_mod_settings_open;
+}
+
+void api_set_mod_settings_open(uint8_t open) {
+    if (!open || !g_mod_settings_hooked || g_mod_settings_count == 0) {
+        set_mod_settings_open_state(false);
+        return;
+    }
+    set_mod_settings_open_state(true);
+}
+
+bool is_game_foreground() {
+    if (!g_user32_probed) {
+        g_user32_probed = true;
+        HMODULE u32 = GetModuleHandleW(u"user32.dll");
+        if (u32) {
+            g_user32_get_foreground_window = reinterpret_cast<GetForegroundWindowFn>(
+                GetProcAddress(u32, "GetForegroundWindow")
+            );
+            g_user32_get_window_pid = reinterpret_cast<GetWindowThreadProcessIdFn>(
+                GetProcAddress(u32, "GetWindowThreadProcessId")
+            );
+        }
+    }
+    if (!g_user32_get_foreground_window)
+        return true;
+    HWND fg = g_user32_get_foreground_window();
+    if (!fg)
+        return false;
+    if (g_user32_get_window_pid) {
+        DWORD pid = 0;
+        g_user32_get_window_pid(fg, &pid);
+        if (pid != 0 && pid != GetCurrentProcessId())
+            return false;
+    }
+    return true;
+}
+
 void draw_mod_settings_menu() {
     if (!g_ms_modal_setup || !g_ms_begin_window || !g_ms_end_window
         || !g_ms_begin_card || !g_ms_end_card || !g_ms_header
@@ -913,9 +985,10 @@ void draw_mod_settings_menu() {
 
     const uint32_t flags = g_ms_modal_setup();
     const float unit = g_ms_font_size();
+    const float safe_unit = (unit > 1.0f) ? unit : 16.0f;
     if (g_ms_set_size_constraints) {
-        const float w = unit * 37.0f;
-        g_ms_set_size_constraints({w, 0.0f}, {w, unit * 46.0f}, nullptr, nullptr);
+        const float w = safe_unit * 37.0f;
+        g_ms_set_size_constraints({w, 0.0f}, {w, safe_unit * 46.0f}, nullptr, nullptr);
     }
     if (!g_ms_begin_window("dt_mod_settings", nullptr, flags)) {
         g_ms_end_window();
@@ -926,34 +999,90 @@ void draw_mod_settings_menu() {
     g_ms_begin_card(card, 0u, 0.6f, 1u, 0u);
     const float width = g_ms_available().x;
     const UiPoint top = g_ms_cursor();
-    g_ms_header("MOD SETTINGS", width, "Live settings for installed mods. Changes save automatically.", 0u, unit * 1.4f, 4u);
+    g_ms_header("MOD SETTINGS", width, "Live settings for installed mods. Changes save automatically.", 0u, safe_unit * 1.4f, 4u);
     const UiPoint first_row = g_ms_cursor();
     if (g_ms_close_icon) {
-        g_ms_set_cursor({top.x + width - unit * 1.4f, top.y});
+        g_ms_set_cursor({top.x + width - safe_unit * 1.4f, top.y});
         if (g_ms_close_icon("##close_mod_settings"))
-            g_mod_settings_open = false;
+            set_mod_settings_open_state(false);
     }
     g_ms_set_cursor(first_row);
 
-    const float row_height = unit * 2.1f;
-    for (size_t i = 0; i < g_mod_settings_count; ++i) {
-        const auto& sec = g_mod_settings_sections[i];
-        UiPoint cur = g_ms_cursor();
-        if (i > 0) {
-            cur.y += unit * 0.45f;
-            g_ms_set_cursor(cur);
+    // Reserve header, card/window padding, and pager+Close footer inside the 46-unit max height.
+    const float header_units = (first_row.y > top.y) ? ((first_row.y - top.y) / safe_unit) : 5.0f;
+    float body_budget_units = 46.0f - (header_units + 9.0f);
+    if (body_budget_units < 10.0f)
+        body_budget_units = 10.0f;
+
+    const ModSettingsPagination layout = pack_mod_settings_pages(
+        g_mod_settings_section_heights, g_mod_settings_count, body_budget_units
+    );
+    if (layout.page_count > 0) {
+        if (g_mod_settings_page >= layout.page_count)
+            g_mod_settings_page = layout.page_count - 1u;
+        const ModSettingsPageRange range = layout.pages[g_mod_settings_page];
+        const float row_height = safe_unit * 2.1f;
+
+        for (size_t i = range.start; i < range.end; ++i) {
+            UiPoint cur = g_ms_cursor();
+            if (i > range.start) {
+                // Guard first-frame overshoot if an earlier unmeasured section turned out taller than estimated.
+                const float used_units = (cur.y - first_row.y) / safe_unit;
+                if (used_units >= body_budget_units - 2.0f)
+                    break;
+                cur.y += safe_unit * kModSettingsSectionGapUnits;
+                g_ms_set_cursor(cur);
+            }
+            const float sec_start_y = cur.y;
+            const auto& sec = g_mod_settings_sections[i];
+            if (sec.title[0] != '\0') {
+                g_ms_draw_label(1, {cur.x, cur.y + row_height * 0.12f}, sec.title, 0.0f, 0);
+                g_ms_set_cursor({cur.x, cur.y + row_height * 0.85f});
+            }
+            sec.fn(row_height, sec.user_data);
+
+            const float sec_end_y = g_ms_cursor().y;
+            if (sec_end_y > sec_start_y) {
+                float measured = (sec_end_y - sec_start_y) / safe_unit;
+                if (measured < 1.0f)
+                    measured = 1.0f;
+                else if (measured > 40.0f)
+                    measured = 40.0f;
+                const float prev = g_mod_settings_section_heights[i];
+                const float delta = (measured > prev) ? (measured - prev) : (prev - measured);
+                if (prev <= 0.0f || delta > 0.05f)
+                    g_mod_settings_section_heights[i] = measured;
+            }
         }
-        if (sec.title[0] != '\0') {
-            g_ms_draw_label(1, {cur.x, cur.y + row_height * 0.12f}, sec.title, 0.0f, 0);
-            g_ms_set_cursor({cur.x, cur.y + row_height * 0.85f});
-        }
-        sec.fn(row_height, sec.user_data);
     }
 
     UiPoint footer = g_ms_cursor();
-    g_ms_set_cursor({footer.x, footer.y + unit * 0.35f});
+    g_ms_set_cursor({first_row.x, footer.y + safe_unit * 0.35f});
+    if (layout.page_count > 1u) {
+        if (g_ms_paper_button("Prev###dt_ms_prev", 0u, 0u, 0.7f, nullptr) && g_mod_settings_page > 0u)
+            --g_mod_settings_page;
+        if (g_ms_same_line)
+            g_ms_same_line(0.0f, safe_unit * 0.35f);
+
+        char page_buf[32]{};
+        cstr_copy(page_buf, sizeof(page_buf), "Page ");
+        cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(g_mod_settings_page + 1u));
+        cstr_append(page_buf, sizeof(page_buf), " / ");
+        cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(layout.page_count));
+        const UiPoint page_pos = g_ms_cursor();
+        g_ms_draw_label(0, {page_pos.x, page_pos.y + safe_unit * 0.25f}, page_buf, 0.0f, 0);
+        const float page_lbl_w = safe_unit * 0.56f * static_cast<float>(cstr_len(page_buf)) + safe_unit * 0.5f;
+        g_ms_set_cursor({page_pos.x + page_lbl_w, page_pos.y});
+
+        if (g_ms_paper_button("Next###dt_ms_next", 0u, 0u, 0.7f, nullptr)
+            && g_mod_settings_page + 1u < layout.page_count) {
+            ++g_mod_settings_page;
+        }
+        if (g_ms_same_line)
+            g_ms_same_line(0.0f, safe_unit * 0.75f);
+    }
     if (g_ms_paper_button("Close", 0u, 1u, 0.9f, nullptr))
-        g_mod_settings_open = false;
+        set_mod_settings_open_state(false);
 
     g_ms_end_card(card);
     g_ms_end_window();
@@ -964,7 +1093,7 @@ void mod_settings_title_hook(float offset, float spacing) {
     if (g_mod_settings_count == 0 || !g_ms_paper_button || !g_ms_same_line)
         return;
     if (g_ms_paper_button("MOD SETTINGS", 0u, 0u, 1.1f, nullptr))
-        g_mod_settings_open = !g_mod_settings_open;
+        set_mod_settings_open_state(!g_mod_settings_open);
     g_ms_same_line(offset, spacing);
 }
 
@@ -972,19 +1101,21 @@ void mod_settings_pause_footer_hook(void* card) {
     if (g_mod_settings_count > 0 && g_ms_same_line && g_ms_paper_button && g_ms_font_size) {
         g_ms_same_line(0.0f, g_ms_font_size() * 0.65f);
         if (g_ms_paper_button("MOD SETTINGS", 1u, 0u, 1.1f, nullptr))
-            g_mod_settings_open = !g_mod_settings_open;
+            set_mod_settings_open_state(!g_mod_settings_open);
     }
     g_ms_pause_end_card_chain(card);
 }
 
 template <size_t Site>
 void mod_settings_render_hook() {
-    if (g_mod_settings_count > 0) {
+    if (g_mod_settings_count > 0 && g_mod_settings_open) {
         if (g_ms_async_key_state && *g_ms_async_key_state) {
-            const bool esc_down = ((*g_ms_async_key_state)(0x1B) & 0x8000) != 0; // VK_ESCAPE
-            if (esc_down && !g_mod_settings_esc_down && g_mod_settings_open)
-                g_mod_settings_open = false;
-            g_mod_settings_esc_down = esc_down;
+            const bool fg = is_game_foreground();
+            const bool esc_down = fg && (((*g_ms_async_key_state)(0x1B) & 0x8000) != 0); // VK_ESCAPE
+            if (esc_down && !g_mod_settings_esc_down)
+                set_mod_settings_open_state(false);
+            else
+                g_mod_settings_esc_down = esc_down;
         }
         if (g_mod_settings_open)
             draw_mod_settings_menu();
@@ -1006,8 +1137,17 @@ uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSecti
             tbl = &kModSettings27184849;
         else if (cstr_eq(g_build_id, "27140130"))
             tbl = &kModSettings27140130;
-        else
+        else {
+            if (!g_mod_settings_unsupported_logged) {
+                g_mod_settings_unsupported_logged = true;
+                char msg[240];
+                cstr_copy(msg, sizeof(msg), "Skipping MOD SETTINGS submenu hooks on unknown build '");
+                cstr_append(msg, sizeof(msg), g_build_id[0] ? g_build_id : "unknown");
+                cstr_append(msg, sizeof(msg), "' (no verified UI RVAs; plugins remain active without MOD SETTINGS)");
+                host_log(DT_LOG_WARN, "host", msg);
+            }
             return DT_MOD_ERR_UNSUPPORTED_BUILD;
+        }
 
         g_ms_async_key_state = reinterpret_cast<decltype(g_ms_async_key_state)>(resolve_rva(tbl->async_key_state));
         g_ms_same_line = reinterpret_cast<decltype(g_ms_same_line)>(resolve_rva(tbl->stock_same_line));
@@ -1129,12 +1269,16 @@ void config_path(const char* filename, char16_t (&path)[kMaxPath]) {
 }
 
 bool read_base_config(char (&digest)[65]) {
+    digest[0] = '\0';
     char16_t path[kMaxPath];
     config_path("\\dt_mods.toml", path);
     size_t size = 0;
-    if (!read_file_text_w(path, g_config_buffer, sizeof(g_config_buffer), size)
-        && GetFileAttributesW(path) != 0xffffffffu)
-        return false;
+    if (!read_file_text_w(path, g_config_buffer, sizeof(g_config_buffer), size)) {
+        if (GetFileAttributesW(path) != 0xffffffffu)
+            return false;
+        size = 0;
+        g_config_buffer[0] = '\0';
+    }
     if (size == sizeof(g_config_buffer) - 1)
         return false;
     dt_sha256::State hash;
@@ -1152,16 +1296,36 @@ bool read_mod_choice(size_t index, DtModChoice* choice) {
     return true;
 }
 
-uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
-    if (!enabled || count != g_plugin_count)
+bool api_read_mod_status(size_t index, DtModStatus* out_status) {
+    if (index >= g_plugin_count || !out_status)
+        return false;
+    populate_mod_status(g_plugins[index], *out_status);
+    return true;
+}
+
+uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_out, size_t detail_cap) {
+    if (detail_out && detail_cap)
+        detail_out[0] = '\0';
+    if (!enabled || count != g_plugin_count) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Invalid mod choice selection.");
         return DT_MOD_ERR_INVALID_ARG;
-    const uint32_t val_rc = validate_mod_choices(g_plugins, g_plugin_count, enabled);
+    }
+    const uint32_t val_rc = validate_mod_choices_ex(g_plugins, g_plugin_count, enabled, detail_out, detail_cap);
     if (val_rc != DT_MOD_OK)
         return val_rc;
 
-    char current_hash[65];
-    if (!read_base_config(current_hash) || !cstr_eq(current_hash, g_base_config_hash))
+    if (!g_base_config_valid || !g_base_config_hash[0]) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Base dt_mods.toml was unreadable at startup; restart after fixing it.");
         return DT_MOD_ERR_STALE_CONFIGURATION;
+    }
+    char current_hash[65];
+    if (!read_base_config(current_hash) || !cstr_eq(current_hash, g_base_config_hash)) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Desktop dt_mods.toml changed on disk; restart Dirt Town.");
+        return DT_MOD_ERR_STALE_CONFIGURATION;
+    }
 
     // Keep desktop priorities and manual configuration intact. The hash binds
     // these choices to the desktop deployment from which the menu was opened.
@@ -1174,27 +1338,43 @@ uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
            && cstr_append(g_config_buffer, sizeof(g_config_buffer), g_plugins[i].id)
            && cstr_append(g_config_buffer, sizeof(g_config_buffer), enabled[i] ? "\" = true\n" : "\" = false\n");
     }
-    if (!fit)
+    if (!fit) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Mod choices configuration exceeded 16 KiB buffer limit.");
         return DT_MOD_ERR_LIMIT_REACHED;
+    }
 
     char16_t path[kMaxPath], temp[kMaxPath];
     config_path("\\dt_mods.ingame.toml", path);
     config_path("\\dt_mods.ingame.toml.tmp", temp);
     HANDLE file = CreateFileW(temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
-    if (file == invalid_handle() || !file)
+    if (file == invalid_handle() || !file) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Could not open dt_mods.ingame.toml.tmp for writing.");
         return DT_MOD_ERR_PROTECT_FAILED;
+    }
     const auto size = static_cast<DWORD>(cstr_len(g_config_buffer));
     DWORD written = 0;
     const bool ok = WriteFile(file, g_config_buffer, size, &written, nullptr) && written == size;
     CloseHandle(file);
-    if (!ok || !MoveFileExW(temp, path, 0x9u)) // Replace existing, write through.
+    if (!ok || !MoveFileExW(temp, path, 0x9u)) { // Replace existing, write through.
+        DeleteFileW(temp);
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Could not save dt_mods.ingame.toml atomically.");
         return DT_MOD_ERR_PROTECT_FAILED;
+    }
     for (size_t i = 0; i < count; ++i)
         g_plugins[i].enabled = (enabled[i] != 0u);
     return DT_MOD_OK;
 }
 
+uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
+    return save_mod_choices_ex(enabled, count, nullptr, 0);
+}
+
 void apply_ingame_choices() {
+    if (!g_base_config_valid || !g_base_config_hash[0])
+        return;
     static DiscoveredPlugin choices[kMaxMods];
     char16_t path[kMaxPath];
     config_path("\\dt_mods.ingame.toml", path);
@@ -1279,6 +1459,22 @@ void* find_chainload_proc(const char* symbol_name, const void* self_fn) {
     );
 }
 
+bool file_exists_non_dir_u8(const char* dir_u8, const char* filename_u8) {
+    if (!dir_u8 || !dir_u8[0] || !filename_u8 || !filename_u8[0])
+        return false;
+    static char full_u8[kMaxPath];
+    static char16_t full_w[kMaxPath];
+    full_u8[0] = '\0';
+    if (!cstr_append(full_u8, sizeof(full_u8), dir_u8)
+        || !cstr_append(full_u8, sizeof(full_u8), "\\")
+        || !cstr_append(full_u8, sizeof(full_u8), filename_u8)) {
+        return false;
+    }
+    utf8_to_wide(full_u8, full_w, kMaxPath);
+    const DWORD attrs = GetFileAttributesW(full_w);
+    return attrs != 0xFFFFFFFFu && (attrs & kFileAttrDir) == 0u;
+}
+
 void discover_plugins_in_root(PluginRoot root) {
     const char* root_name = plugin_root_dirname(root);
     static char pat_u8[kMaxPath];
@@ -1319,7 +1515,7 @@ void discover_plugins_in_root(PluginRoot root) {
             continue;
         if (jlen >= sizeof(json_buf) - 1) {
             char msg[200];
-            cstr_copy(msg, sizeof(msg), "Skipping oversized mod.json (>16 KiB): ");
+            cstr_copy(msg, sizeof(msg), "Skipping oversized mod.json (>64 KiB): ");
             cstr_append(msg, sizeof(msg), root_name);
             cstr_append(msg, sizeof(msg), "/");
             cstr_append(msg, sizeof(msg), dir_id);
@@ -1453,7 +1649,7 @@ void dt_host_bootstrap() {
     utf8_to_wide(log_path_u8, log_path_w, kMaxPath);
     g_log_handle = CreateFileW(log_path_w, kGenericWrite, kFileShareRead, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
 
-    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.4.2 (ABI v1) starting");
+    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.5.1 (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip pinned plugins
     //    while allowing allow_unknown_build plugins, post_init callbacks, and [chainload] DLLs.
@@ -1499,11 +1695,13 @@ void dt_host_bootstrap() {
         __atomic_store_n(&g_chainload_handles[i], nullptr, __ATOMIC_RELAXED);
         __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Pending), __ATOMIC_RELAXED);
     }
-    if (read_base_config(g_base_config_hash)) {
+    g_base_config_hash[0] = '\0';
+    g_base_config_valid = read_base_config(g_base_config_hash);
+    if (g_base_config_valid) {
         parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count, &g_chainloads);
         apply_ingame_choices();
     } else {
-        host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults");
+        host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults and disabling in-game choice saving");
     }
     __atomic_store_n(&g_chainload_ready_count, g_chainloads.count, __ATOMIC_RELEASE);
 
@@ -1558,6 +1756,7 @@ void dt_host_bootstrap() {
             host_log(DT_LOG_ERROR, "host", msg);
             break;
         case SkipReason::InitFailed:
+        case SkipReason::MissingProvider:
             break;
         }
     }
@@ -1589,7 +1788,29 @@ void dt_host_bootstrap() {
         char* mod_dir = g_plugin_mod_dirs[idx];
         if (!format_plugin_mod_dir(g_game_dir, p, mod_dir, kMaxPath)) {
             p.skip_reason = SkipReason::InitFailed;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "mod_dir path too long");
             host_log(DT_LOG_ERROR, "host", "Plugin mod_dir path exceeded buffer limit");
+            continue;
+        }
+
+        // Verify required third-party provider DLLs exist beside dirttown.exe or in mod_dir.
+        char missing_prov[96]{};
+        if (find_missing_provider(
+                p,
+                [&](const char* fname) -> bool {
+                    return file_exists_non_dir_u8(g_game_dir, fname)
+                        || file_exists_non_dir_u8(mod_dir, fname);
+                },
+                missing_prov, sizeof(missing_prov))) {
+            p.skip_reason = SkipReason::MissingProvider;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), missing_prov);
+            char msg[256];
+            cstr_copy(msg, sizeof(msg), "Skipping plugin '");
+            cstr_append(msg, sizeof(msg), p.id);
+            cstr_append(msg, sizeof(msg), "': required provider DLL '");
+            cstr_append(msg, sizeof(msg), missing_prov);
+            cstr_append(msg, sizeof(msg), "' not found beside dirttown.exe or in mod folder");
+            host_log(DT_LOG_ERROR, "host", msg);
             continue;
         }
 
@@ -1616,10 +1837,15 @@ void dt_host_bootstrap() {
         api.register_service = api_register_service;
         api.query_service = api_query_service;
         api.register_post_init = api_register_post_init;
+        api.read_mod_status = api_read_mod_status;
+        api.save_mod_choices_ex = save_mod_choices_ex;
+        api.is_mod_settings_open = api_is_mod_settings_open;
+        api.set_mod_settings_open = api_set_mod_settings_open;
 
         static char dll_u8[kMaxPath];
         if (!format_plugin_dll_path(mod_dir, p, dll_u8, sizeof(dll_u8))) {
             p.skip_reason = SkipReason::InitFailed;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "dll path too long");
             host_log(DT_LOG_ERROR, "host", "Plugin DLL path exceeded buffer limit");
             continue;
         }
@@ -1629,6 +1855,7 @@ void dt_host_bootstrap() {
         HMODULE mod = LoadLibraryExW(dll_w, nullptr, kLoadWithAlteredSearchPath);
         if (!mod) {
             p.skip_reason = SkipReason::InitFailed;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "LoadLibraryExW failed");
             char msg[256];
             cstr_copy(msg, sizeof(msg), "LoadLibraryExW failed for ");
             cstr_append(msg, sizeof(msg), dll_u8);
@@ -1638,6 +1865,7 @@ void dt_host_bootstrap() {
         const auto init_fn = reinterpret_cast<DtModInitFn>(GetProcAddress(mod, "dt_mod_init"));
         if (!init_fn) {
             p.skip_reason = SkipReason::InitFailed;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "missing dt_mod_init");
             char msg[200];
             cstr_copy(msg, sizeof(msg), "Plugin missing dt_mod_init export: ");
             cstr_append(msg, sizeof(msg), p.id);
@@ -1658,6 +1886,8 @@ void dt_host_bootstrap() {
         } else {
             rollback_plugin_transaction();
             p.skip_reason = SkipReason::InitFailed;
+            cstr_copy(p.skip_detail, sizeof(p.skip_detail), "init returned ");
+            cstr_append_u32(p.skip_detail, sizeof(p.skip_detail), rc);
         }
 
         char msg[240];
