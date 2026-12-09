@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 FORBIDDEN_BUNDLE_BASENAMES = frozenset({
@@ -150,16 +150,20 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
             "=" * len(header),
             "",
             "Includes the portable Dirt Town Native Mod Loader (no Python required)",
-            "and all current standalone mods pre-staged under mods\\<id>\\.",
+            "and current standalone mods pre-staged under mods\\<id>\\.",
             "Never modifies dirttown.exe on disk. Excludes third-party vendor DLLs",
             "and stock game files.",
             "",
             "1. Extract this ENTIRE ZIP to a folder outside your Steam library",
             "   (for example: C:\\Tools\\DirtTownMods).",
             "2. Double-click Start Loader.cmd.",
-            "3. Check every mod you want active simultaneously. Conflicting or",
-            "   vendor-DLL mods (such as DLSS vs FSR) start unchecked so you can",
-            "   choose one cleanly:",
+            "3. Check every mod you want active simultaneously. Dirt Town Visual",
+            "   Overhaul is bundled and enabled by default (starts on the Full Heavy",
+            "   preset; lighter in-game presets are available under MOD SETTINGS ->",
+            "   VISUAL OVERHAUL, and standalone materials / heavy-shaders ZIPs are",
+            "   available separately on the GitHub release page).",
+            "   Conflicting or vendor-DLL mods (such as DLSS vs FSR) start unchecked",
+            "   so you can choose one cleanly:",
             "   - NVIDIA DLSS / DLAA: supply local nvngx_dlss.dll (see THIRD_PARTY_NOTICES.md)",
             "   - AMD Temporal FSR: supply local amd_fidelityfx_upscaler_dx12.dll",
             "4. Confirm your Steam Dirt Town folder (Build 27184849 or 27140130)",

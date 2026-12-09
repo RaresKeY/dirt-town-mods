@@ -2004,9 +2004,9 @@ class TestLoader(unittest.TestCase):
         br = load_script("dt_build_release_check", "scripts/build_release.py")
         bwp = load_script("dt_build_win_portable_check", "scripts/build_windows_portable.py")
 
-        self.assertEqual(br.VERSION, "0.5.1")
-        self.assertEqual(bwp.VERSION, "0.5.1")
-        self.assertEqual(core.LOADER_VERSION, "0.5.1")
+        self.assertEqual(br.VERSION, "0.6.0")
+        self.assertEqual(bwp.VERSION, "0.6.0")
+        self.assertEqual(core.LOADER_VERSION, "0.6.0")
         self.assertEqual(br.KNOWN_SHADER_SUBDIRS.get("heavy-shaders"), "heavy-shaders")
 
         plugins, packs = br.discover_release_specs(ROOT)
@@ -2878,6 +2878,142 @@ class TestLoader(unittest.TestCase):
                 self.assertTrue(unres["removed_self_chainload_host"])
                 self.assertFalse((game_dir / "version.dll").exists())
                 self.assertFalse((game_dir / core.PRESERVED_FOREIGN_HOST_NAME).exists())
+
+    def test_v060_visual_overhaul_bundle_consolidation_and_default_enabled(self) -> None:
+        import importlib.util
+
+        def load_script(mod_name: str, rel: str):
+            spec = importlib.util.spec_from_file_location(mod_name, ROOT / rel)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        br = load_script("dt_build_release_v060", "scripts/build_release.py")
+        bwp = load_script("dt_build_win_portable_v060", "scripts/build_windows_portable.py")
+
+        self.assertEqual(br.BUNDLE_SUPERSEDED_BY_VISUAL_OVERHAUL, frozenset({"materials", "heavy-shaders"}))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            def make_zip(mid: str, name: str, conflicts: list[str], providers: list[dict]) -> Path:
+                dll_name = f"{mid.replace('-', '_')}.dll"
+                manifest = {
+                    "schema": 2,
+                    "id": mid,
+                    "name": name,
+                    "version": "1.0.0",
+                    "summary": f"Synthetic {mid}",
+                    "steam_app_id": "5275590",
+                    "steam_build_id": core.BUILD_ID,
+                    "stock_exe_sha256": core.STOCK_EXE_SHA256,
+                    "plugin": {"dll": dll_name, "abi_version": 1, "priority": 50},
+                    "conflicts": conflicts,
+                    "providers": providers,
+                }
+                zpath = root / f"{mid}.zip"
+                br.write_zip(zpath, {
+                    "mod.json": (json.dumps(manifest).encode("utf-8"), 0o644),
+                    dll_name: (make_synthetic_win64_dll(mid.encode("ascii")), 0o644),
+                })
+                return zpath
+
+            z_materials = make_zip("materials", "Dirt Town Materials", ["heavy-shaders", "visual-overhaul"], [])
+            z_heavy = make_zip("heavy-shaders", "Dirt Town Heavy Shaders", ["materials", "visual-overhaul"], [])
+            z_vo = make_zip("visual-overhaul", "Dirt Town Visual Overhaul", ["materials", "heavy-shaders"], [])
+            z_water = make_zip("flowing-water", "Dirt Town Flowing Water", [], [])
+            z_dlss = make_zip(
+                "dlss", "Dirt Town DLSS", ["fsr"],
+                [{"id": "ngx", "filename": "nvngx_dlss.dll", "label": "DLSS", "sha256": "a" * 64, "required": True}],
+            )
+            z_fsr = make_zip(
+                "fsr", "Dirt Town FSR", ["dlss"],
+                [{"id": "fsr", "filename": "amd_fidelityfx_upscaler_dx12.dll", "label": "FSR", "sha256": "b" * 64, "required": True}],
+            )
+            z_ingame = make_zip("ingame-control", "In-game Mod Control", [], [])
+
+            # 1) When visual-overhaul IS present, materials and heavy-shaders are excluded while flowing-water stays.
+            mem_full, files_full, bundled_full = br.stage_mod_zips_for_bundle(
+                [z_materials, z_heavy, z_vo, z_water, z_dlss, z_fsr, z_ingame],
+                root / "stage-full",
+            )
+            bundled_ids = {mid for mid, _ in bundled_full}
+            self.assertEqual(bundled_ids, {"visual-overhaul", "flowing-water", "dlss", "fsr", "ingame-control"})
+            all_staged = set(mem_full) | set(files_full)
+            self.assertIn("mods/visual-overhaul/visual_overhaul.dll", all_staged)
+            self.assertIn("mods/flowing-water/flowing_water.dll", all_staged)
+            self.assertFalse(any(p.startswith(("mods/materials/", "mods/heavy-shaders/")) for p in all_staged))
+
+            # 2) When visual-overhaul is ABSENT, materials and heavy-shaders remain staged.
+            _, _, bundled_legacy = br.stage_mod_zips_for_bundle(
+                [z_materials, z_heavy, z_water],
+                root / "stage-no-vo",
+            )
+            self.assertEqual({mid for mid, _ in bundled_legacy}, {"materials", "heavy-shaders", "flowing-water"})
+
+            # 3) Explicit exclude_mod_ids=frozenset() disables auto-exclusion when requested.
+            _, _, bundled_override = br.stage_mod_zips_for_bundle(
+                [z_materials, z_heavy, z_vo],
+                root / "stage-override",
+                exclude_mod_ids=frozenset(),
+            )
+            self.assertEqual({mid for mid, _ in bundled_override}, {"materials", "heavy-shaders", "visual-overhaul"})
+
+            # 4) In an extracted v0.6.0 bundle, default_enabled_for_mod(..., available_mods=discovered)
+            #    enables visual-overhaul and flowing-water while keeping dlss, fsr, and ingame-control unchecked.
+            host_dll = root / "version.dll"
+            host_dll.write_bytes(make_synthetic_win64_dll(b"HOST_V060"))
+            bundle_zip, _, _, bundled_mods = br.build_all_mods_bundle_zip(
+                root / "out",
+                host_dll,
+                [z_materials, z_heavy, z_vo, z_water, z_dlss, z_fsr, z_ingame],
+                root / "work",
+                version="0.6.0",
+            )
+            extracted = root / "extracted-v060"
+            with zipfile.ZipFile(bundle_zip, "r") as zf:
+                zf.extractall(extracted)
+
+            discovered = core.discover_mods(extracted, root / "empty-data")
+            self.assertEqual({m.id for m in discovered}, {"visual-overhaul", "flowing-water", "dlss", "fsr", "ingame-control"})
+            enabled_so_far: list[core.ModPackage] = []
+            defaults: dict[str, bool] = {}
+            for m in discovered:
+                en = core.default_enabled_for_mod(m, extracted, enabled_so_far, available_mods=discovered)
+                defaults[m.id] = en
+                if en:
+                    enabled_so_far.append(m)
+            self.assertEqual(
+                defaults,
+                {
+                    "visual-overhaul": True,
+                    "flowing-water": True,
+                    "dlss": False,
+                    "fsr": False,
+                    "ingame-control": False,
+                },
+            )
+
+            # 5) When a conflicting mod (materials or heavy-shaders) IS present in available_mods,
+            #    bundled visual-overhaul starts unchecked; omitting available_mods preserves legacy fallback.
+            vo_mod = next(m for m in discovered if m.id == "visual-overhaul")
+            mat_mod = core.import_mod_zip(z_materials, root / "data-mat")
+            heavy_mod = core.import_mod_zip(z_heavy, root / "data-heavy")
+            self.assertFalse(core.default_enabled_for_mod(vo_mod, extracted, available_mods=[*discovered, mat_mod]))
+            self.assertFalse(core.default_enabled_for_mod(vo_mod, extracted, available_mods=[*discovered, heavy_mod]))
+            self.assertFalse(core.default_enabled_for_mod(vo_mod, extracted))
+
+            # 6) Portable bundle README documents Visual Overhaul default-on & standalone lighter ZIPs.
+            readme_text = bwp.portable_readme("0.6.0", bundled_mods=bundled_mods).decode("utf-8")
+            self.assertIn("v0.6.0", readme_text)
+            self.assertIn("Visual", readme_text)
+            self.assertIn("Full Heavy", readme_text)
+            self.assertIn("MOD SETTINGS ->", readme_text)
+            self.assertIn("VISUAL OVERHAUL", readme_text)
+            self.assertIn("materials", readme_text)
+            self.assertIn("heavy-shaders", readme_text)
 
 
 if __name__ == "__main__":

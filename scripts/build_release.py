@@ -28,7 +28,7 @@ from core import load_mod_manifest, read_checksums  # noqa: E402
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -59,6 +59,10 @@ BUNDLE_SKIP_TOP_LEVEL = frozenset({
     "sdk",
     "build.py",
     "install.py",
+})
+BUNDLE_SUPERSEDED_BY_VISUAL_OVERHAUL: frozenset[str] = frozenset({
+    "materials",
+    "heavy-shaders",
 })
 
 
@@ -743,11 +747,19 @@ def copy_verified_prebuilt_shader_pack(
 def stage_mod_zips_for_bundle(
     mod_zips: list[Path],
     stage_root: Path,
+    *,
+    exclude_mod_ids: frozenset[str] | set[str] | tuple[str, ...] | None = None,
 ) -> tuple[dict[str, tuple[bytes, int]], dict[str, tuple[Path, int]], list[tuple[str, str]]]:
-    """Validate and unpack standalone mod ZIPs into clean mods/<id>/ bundle entries."""
+    """Validate and unpack standalone mod ZIPs into clean mods/<id>/ bundle entries.
+
+    When `exclude_mod_ids` is None and `visual-overhaul` is present among `mod_zips`,
+    superseded standalone packs (`BUNDLE_SUPERSEDED_BY_VISUAL_OVERHAUL`) are excluded
+    from the bundle while remaining published as lighter standalone release ZIPs.
+    """
     mem_entries: dict[str, tuple[bytes, int]] = {}
     file_entries: dict[str, tuple[Path, int]] = {}
     bundled_mods: list[tuple[str, str]] = []
+    candidates: list[tuple[Path, str, str]] = []
     seen_ids: set[str] = set()
 
     for zip_path in mod_zips:
@@ -761,7 +773,19 @@ def stage_mod_zips_for_bundle(
             if mod_id in seen_ids:
                 raise ValueError(f"Duplicate mod id in bundle: {mod_id}")
             seen_ids.add(mod_id)
+            candidates.append((zip_path, mod_id, mod_name))
 
+    if exclude_mod_ids is None:
+        effective_excludes = (
+            BUNDLE_SUPERSEDED_BY_VISUAL_OVERHAUL if "visual-overhaul" in seen_ids else frozenset()
+        )
+    else:
+        effective_excludes = frozenset(exclude_mod_ids)
+
+    for zip_path, mod_id, mod_name in candidates:
+        if mod_id in effective_excludes:
+            continue
+        with zipfile.ZipFile(zip_path, "r") as zf:
             mod_stage = stage_root / mod_id
             mod_stage.mkdir(parents=True, exist_ok=True)
             for info in zf.infolist():
@@ -817,10 +841,13 @@ def build_all_mods_bundle_zip(
     work_dir: Path,
     *,
     version: str = VERSION,
+    exclude_mod_ids: frozenset[str] | set[str] | tuple[str, ...] | None = None,
 ) -> tuple[Path, dict[str, tuple[bytes, int]], dict[str, tuple[Path, int]], list[tuple[str, str]]]:
     """Build cross-platform all-in-one loader + all-mods ZIP (mods pre-staged in mods/<id>/)."""
     verify_win64_dll(host_dll)
-    mod_mem, mod_files, bundled_mods = stage_mod_zips_for_bundle(mod_zips, work_dir / "bundle_stage")
+    mod_mem, mod_files, bundled_mods = stage_mod_zips_for_bundle(
+        mod_zips, work_dir / "bundle_stage", exclude_mod_ids=exclude_mod_ids
+    )
 
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"

@@ -1,4 +1,4 @@
-"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.5.1)."""
+"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.6.0)."""
 
 from __future__ import annotations
 
@@ -2337,7 +2337,7 @@ class TkLoaderApp:
             enabled_so_far: list[ModPackage] = []
             raw_enabled: set[str] = set()
             for mod in self.mods:
-                default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far)
+                default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far, available_mods=self.mods)
                 checked = saved.get(mod.id, bool(self.prefs.get(f"enabled:{mod.id}", default_en)))
                 if checked:
                     raw_enabled.add(mod.id)

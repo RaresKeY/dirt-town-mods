@@ -1,4 +1,4 @@
-"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.5.1)."""
+"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.6.0)."""
 
 from __future__ import annotations
 
@@ -2944,7 +2944,7 @@ class Window(QMainWindow):
         enabled_so_far: list[ModPackage] = []
         raw_enabled: set[str] = set()
         for mod in self.mods:
-            default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far)
+            default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far, available_mods=self.mods)
             saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", default_en))
             checked = saved_en in (True, "true", "True", 1, "1")
             if checked:

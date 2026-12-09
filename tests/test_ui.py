@@ -1146,6 +1146,106 @@ class TestTkUI(unittest.TestCase):
             finally:
                 root_tk.destroy()
 
+    def test_tk_and_qt_bundled_visual_overhaul_defaults_enabled_without_present_conflicts(self):
+        import tkinter as tk
+        import ui_tk
+
+        stock_bytes = b"SYNTH_STOCK_VO_BUNDLE" + b"\xcc" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+
+        def stage_kit_mod(kit_mods: Path, mod_id: str, name: str, *, conflicts: list[str] | None = None, providers: list[dict] | None = None) -> None:
+            mdir = kit_mods / mod_id
+            mdir.mkdir(parents=True, exist_ok=True)
+            dll_name = f"{mod_id.replace('-', '_')}.dll"
+            manifest = {
+                "schema": 2,
+                "id": mod_id,
+                "name": name,
+                "version": "1.0.0",
+                "summary": f"Bundled {name}",
+                "steam_app_id": "5275590",
+                "steam_build_id": "27184849",
+                "stock_exe_sha256": stock_sha,
+                "plugin": {"dll": dll_name, "abi_version": 1, "priority": 50},
+                "conflicts": conflicts or [],
+                "providers": providers or [],
+            }
+            (mdir / "mod.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (mdir / dll_name).write_bytes(_make_win64_dll(mod_id.encode("ascii")[:24]))
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, with_profile=False)
+            kit_mods = kit_dir / "mods"
+            stage_kit_mod(kit_mods, "visual-overhaul", "Dirt Town Visual Overhaul", conflicts=["materials", "heavy-shaders"])
+            stage_kit_mod(kit_mods, "flowing-water", "Dirt Town Flowing Water")
+            stage_kit_mod(
+                kit_mods, "dlss", "Dirt Town DLSS", conflicts=["fsr"],
+                providers=[{"id": "ngx", "filename": "nvngx_dlss.dll", "label": "DLSS", "sha256": "a" * 64, "required": True}],
+            )
+            stage_kit_mod(
+                kit_mods, "fsr", "Dirt Town FSR", conflicts=["dlss"],
+                providers=[{"id": "fsr", "filename": "amd_fidelityfx_upscaler_dx12.dll", "label": "FSR", "sha256": "b" * 64, "required": True}],
+            )
+            stage_kit_mod(kit_mods, "ingame-control", "In-game Mod Control")
+
+            # Verify tkinter GUI defaults visual-overhaul + flowing-water ON, dlss/fsr/ingame-control OFF.
+            try:
+                root_tk = tk.Tk()
+                root_tk.withdraw()
+            except tk.TclError as err:
+                root_tk = None
+                tk_err = err
+            if root_tk is not None:
+                with patch("steam.discover", return_value=[game_dir]):
+                    app = ui_tk.TkLoaderApp(root_tk, kit_dir, root / "data-tk", LOADER_DIR)
+                try:
+                    root_tk.update_idletasks()
+                    self.assertEqual({m.id for m in app.enabled_mods()}, {"visual-overhaul", "flowing-water"})
+                finally:
+                    root_tk.destroy()
+
+            # Verify PySide6 GUI defaults visual-overhaul + flowing-water ON, dlss/fsr/ingame-control OFF.
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            try:
+                from PySide6.QtWidgets import QApplication
+                import ui
+            except ImportError:
+                ui = None
+                QApplication = None
+            if ui is not None and QApplication is not None:
+                qapp = QApplication.instance() or QApplication([])
+                _ = qapp
+                with patch("steam.discover", return_value=[game_dir]):
+                    win = ui.Window(kit_dir, root / "data-qt", LOADER_DIR)
+                try:
+                    self.assertEqual({m.id for m in win.enabled_mods()}, {"visual-overhaul", "flowing-water"})
+                finally:
+                    win.close()
+
+            # Adding conflicting bundled materials causes both GUIs to leave visual-overhaul unchecked by default.
+            stage_kit_mod(kit_mods, "materials", "Dirt Town Materials", conflicts=["heavy-shaders", "visual-overhaul"])
+            if root_tk is not None:
+                root_tk2 = tk.Tk()
+                root_tk2.withdraw()
+                with patch("steam.discover", return_value=[game_dir]):
+                    app2 = ui_tk.TkLoaderApp(root_tk2, kit_dir, root / "data-tk-conflict", LOADER_DIR)
+                try:
+                    root_tk2.update_idletasks()
+                    self.assertEqual({m.id for m in app2.enabled_mods()}, {"flowing-water"})
+                finally:
+                    root_tk2.destroy()
+            if ui is not None and QApplication is not None:
+                with patch("steam.discover", return_value=[game_dir]):
+                    win2 = ui.Window(kit_dir, root / "data-qt-conflict", LOADER_DIR)
+                try:
+                    self.assertEqual({m.id for m in win2.enabled_mods()}, {"flowing-water"})
+                finally:
+                    win2.close()
+
+            if root_tk is None:
+                self.skipTest(f"Tk display unavailable (Qt verified): {tk_err}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

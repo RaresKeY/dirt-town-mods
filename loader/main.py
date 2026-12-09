@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.5.1).
+"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.6.0).
 
 Manages the version.dll runtime plugin host and multiple independent native mods
 under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
@@ -273,7 +273,7 @@ def main() -> int:
             else:
                 chosen = []
                 for mod in mods:
-                    if default_enabled_for_mod(mod, kit_dir, chosen):
+                    if default_enabled_for_mod(mod, kit_dir, chosen, available_mods=mods):
                         chosen.append(mod)
                 valid_ids, _ = reconcile_mod_selection(mods, {m.id for m in chosen})
                 chosen = [m for m in mods if m.id in valid_ids]

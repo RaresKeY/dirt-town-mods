@@ -1911,7 +1911,7 @@ void dt_host_bootstrap() {
     g_bootstrap_tid = current_win64_tid();
     __atomic_store_n(&g_log_buffering, 1u, __ATOMIC_RELEASE);
 
-    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.5.1 (ABI v1) starting");
+    host_log(DT_LOG_INFO, "host", "Dirt Town Native Mod Loader runtime host v0.6.0 (ABI v1) starting");
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip pinned plugins
     //    while allowing allow_unknown_build plugins, post_init callbacks, and [chainload] DLLs.

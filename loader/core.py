@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.5.1 runtime plugin host).
+"""Core operations for the Dirt Town Native Mod Loader (v0.6.0 runtime plugin host).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -40,7 +40,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.5.1"
+LOADER_VERSION = "0.6.0"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 PKG_META_FILENAME = ".dt-pkg.json"
@@ -2147,12 +2147,15 @@ def default_enabled_for_mod(
     mod: ModPackage,
     kit_dir: Path,
     enabled_so_far: list[ModPackage] | None = None,
+    available_mods: list[ModPackage] | None = None,
 ) -> bool:
     """Choose a safe initial enabled state for newly discovered mods.
 
-    Bundled all-in-one kit mods that declare mutual conflicts (e.g. DLSS vs FSR)
-    or require a user-supplied vendor DLL start unchecked so players explicitly
-    pick one and Apply works out of the box without missing vendor DLLs.
+    Bundled all-in-one kit mods that conflict with another mod actually present
+    in `available_mods` (e.g. DLSS vs FSR) or require a user-supplied vendor DLL
+    start unchecked so players explicitly pick one and Apply works out of the
+    box without missing vendor DLLs. When `available_mods` is omitted, falls back
+    to `bool(mod.conflicts)` for backwards compatibility.
     """
     if mod.id == INGAME_CONTROL_ID:
         return False
@@ -2162,7 +2165,11 @@ def default_enabled_for_mod(
         bundled_in_kit = mod.root_dir.resolve().is_relative_to((kit_dir / "mods").resolve())
     except OSError:
         bundled_in_kit = False
-    if bundled_in_kit and (mod.conflicts or mod.providers):
+    if available_mods is not None:
+        has_present_conflict = any(other.id != mod.id and _mods_conflict(mod, other) for other in available_mods)
+    else:
+        has_present_conflict = bool(mod.conflicts)
+    if bundled_in_kit and (has_present_conflict or mod.providers):
         return False
     return True
 
