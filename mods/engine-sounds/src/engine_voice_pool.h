@@ -3,7 +3,7 @@
  *
  * Pure freestanding C++20 runtime shared between engine_sounds.dll and host ASan+UBSan tests.
  * Supports:
- *   - 10 built-in 48 kHz engine profiles matching Dirt Town machine configs + off-road UTVs
+ *   - 11 built-in 48 kHz engine profiles matching Dirt Town machine configs, off-road UTVs & motocross 450
  *   - Up to 6 additional third-party custom WAV banks registered at runtime via DtEngineSoundsApi
  *   - 24 concurrent voice slots (enough for 16 players + nearby world machines)
  *   - Closest-12 distance-priority mixing with inverse-square attenuation & soft limiter
@@ -21,7 +21,7 @@
 
 namespace dt_eng_mod {
 
-constexpr uint32_t kMaxEngineProfiles = 16u;
+constexpr uint32_t kMaxEngineProfiles = 17u;
 constexpr uint32_t kMaxEngineVoices = 24u;
 constexpr uint32_t kMaxMixedVoices = 12u;
 constexpr uint32_t kMaxWavSlotsPerBank = 17u;
@@ -360,6 +360,19 @@ struct EngineVoicePool {
             c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 13.5f; c.engine_brake_rate = 4.4f;
             c.has_cvt = true; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::Cvt; c.num_gears = 1;
             add("snowmobile_2t", c);
+        }
+        // 10: dirtbike_450_4t (5-speed 450cc 4-stroke motocross single thumper)
+        {
+            dt_eng::EngineConfig c{};
+            c.idle_rpm = 1850.0f; c.mid_anchor_rpm = 4800.0f; c.high_anchor_rpm = 9600.0f; c.redline_rpm = 11200.0f;
+            c.crank_rpm = 440.0f; c.cvt_engage_rpm = 2600.0f; c.cvt_shift_rpm = 10400.0f; c.top_speed_mps = 36.5f;
+            c.max_boost_psi = 0.0f; c.turbo_spool_rate = 3.0f; c.spool_up_rate = 16.5f; c.engine_brake_rate = 5.6f;
+            c.has_cvt = false; c.has_turbo = false; c.drivetrain = dt_eng::DrivetrainMode::PowershiftAuto;
+            c.num_gears = 5;
+            c.gear_ratios[0] = 2.45f; c.gear_ratios[1] = 1.92f; c.gear_ratios[2] = 1.54f;
+            c.gear_ratios[3] = 1.26f; c.gear_ratios[4] = 1.04f;
+            c.shift_up_frac = 0.93f; c.shift_cut_s = 0.085f;
+            add("dirtbike_450_4t", c);
         }
     }
 

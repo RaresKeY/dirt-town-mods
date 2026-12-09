@@ -4,7 +4,7 @@
  * Supports Steam App 5275590 Builds 27184849 and 27140130.
  *
  * Capabilities:
- *   1. Loads 10 original clean-room 48 kHz mono PCM16 engine WAV banks (170 WAVs) from assets/audio/.
+ *   1. Loads 11 original clean-room 48 kHz mono PCM16 engine WAV banks (187 WAVs) from assets/audio/.
  *   2. Runs a 24-voice polyphonic engine synthesizer (CVT / PowershiftAuto / HydrostaticGovernor)
  *      pumped cleanly over an independent SDL3 AudioStream (zero CRT, zero audio-thread allocs).
  *   3. Publishes versioned C service "dt.engine_sounds" v1 via DtHostApi::register_service so
