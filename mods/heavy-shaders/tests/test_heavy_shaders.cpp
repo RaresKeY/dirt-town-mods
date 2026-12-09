@@ -829,6 +829,76 @@ void test_cb3_dirty_cache_and_utf8() {
     EXPECT_TRUE(!utf8_to_wide("\xF4\x90\x80\x80", wide, 16));
 }
 
+void test_geo_bake_double_sided_thin_bucket() {
+    // Regression test for double-sided back-to-back zero-thickness loader buckets / fenders:
+    // Every triangle of an L-shaped bucket floor+wall is emitted TWICE at identical 3D positions
+    // (front/inner side with CCW winding +N, and back/outer twin with reversed winding -N).
+    // Side-separated half-edge welding MUST:
+    //   1. Keep inner (+Y/+Z) and outer (-Y/-Z) shells strictly disjoint (0 flipped bent normals!).
+    //   2. Mark the inner 90-deg crease as CONCAVE (low cavity_ao, zero convexity_inward).
+    //   3. Mark the outer 90-deg ridge as CONVEX (high convexity_inward, high open cavity_ao).
+    std::vector<uint8_t> vb;
+    std::vector<uint32_t> ib;
+
+    // Inner shell (indices 0..7): concave L-cavity (+Y floor, +Z back wall)
+    push_digm_vert(vb, 0, 0, 0, 0,  1, 0); // 0: inner floor crease
+    push_digm_vert(vb, 1, 0, 0, 0,  1, 0); // 1: inner floor crease
+    push_digm_vert(vb, 1, 0, 1, 0,  1, 0); // 2: inner floor lip
+    push_digm_vert(vb, 0, 0, 1, 0,  1, 0); // 3: inner floor lip
+    ib.insert(ib.end(), {0, 3, 2, 0, 2, 1});
+
+    push_digm_vert(vb, 0, 0, 0, 0, 0,  1); // 4: inner wall crease
+    push_digm_vert(vb, 1, 0, 0, 0, 0,  1); // 5: inner wall crease
+    push_digm_vert(vb, 1, 1, 0, 0, 0,  1); // 6: inner wall top
+    push_digm_vert(vb, 0, 1, 0, 0, 0,  1); // 7: inner wall top
+    ib.insert(ib.end(), {4, 5, 6, 4, 6, 7});
+
+    // Exact reversed-winding back-to-back outer shell (indices 8..15): convex outer corner (-Y bottom, -Z rear)
+    push_digm_vert(vb, 0, 0, 0, 0, -1, 0); // 8: outer bottom ridge
+    push_digm_vert(vb, 1, 0, 0, 0, -1, 0); // 9: outer bottom ridge
+    push_digm_vert(vb, 1, 0, 1, 0, -1, 0); // 10: outer bottom lip
+    push_digm_vert(vb, 0, 0, 1, 0, -1, 0); // 11: outer bottom lip
+    ib.insert(ib.end(), {8, 10, 11, 8, 9, 10});
+
+    push_digm_vert(vb, 0, 0, 0, 0, 0, -1); // 12: outer rear ridge
+    push_digm_vert(vb, 1, 0, 0, 0, 0, -1); // 13: outer rear ridge
+    push_digm_vert(vb, 1, 1, 0, 0, 0, -1); // 14: outer rear top
+    push_digm_vert(vb, 0, 1, 0, 0, 0, -1); // 15: outer rear top
+    ib.insert(ib.end(), {12, 14, 13, 12, 15, 14});
+
+    std::vector<GeoVert8> out(16);
+    g_alloc_count = 0;
+    g_free_count = 0;
+    EXPECT_TRUE(bake_mesh_geometry(vb.data(), 16u, ib.data(), static_cast<uint32_t>(ib.size()),
+                                   out.data(), &test_alloc, &test_free));
+    EXPECT_EQ(g_alloc_count, g_free_count);
+
+    // Inner crease (0, 1, 4, 5): concave AO, zero convexity, inward bent normal (0, +0.707, +0.707)
+    for (uint32_t idx : {0u, 1u, 4u, 5u}) {
+        EXPECT_TRUE(out[idx].cavity_ao / 255.0f < 0.60f);
+        EXPECT_EQ(out[idx].convexity_inward, 0u);
+        EXPECT_NEAR(out[idx].bent_ny / 127.0f, 0.7071f, 0.05);
+        EXPECT_NEAR(out[idx].bent_nz / 127.0f, 0.7071f, 0.05);
+    }
+    // Outer ridge (8, 9, 12, 13): convex ridge, outward bent normal (0, -0.707, -0.707)
+    for (uint32_t idx : {8u, 9u, 12u, 13u}) {
+        EXPECT_TRUE(out[idx].convexity_inward / 255.0f > 0.85f);
+        EXPECT_NEAR(out[idx].bent_ny / 127.0f, -0.7071f, 0.05);
+        EXPECT_NEAR(out[idx].bent_nz / 127.0f, -0.7071f, 0.05);
+    }
+    // Every single vertex across both sides must stay strictly aligned with its own face normal (dot > 0.5)
+    for (uint32_t v = 0; v < 16u; ++v) {
+        float onx = 0, ony = 0, onz = 0;
+        std::memcpy(&onx, vb.data() + v * 28u + 12u, 4);
+        std::memcpy(&ony, vb.data() + v * 28u + 16u, 4);
+        std::memcpy(&onz, vb.data() + v * 28u + 20u, 4);
+        const float dot = onx * (out[v].bent_nx / 127.0f)
+                        + ony * (out[v].bent_ny / 127.0f)
+                        + onz * (out[v].bent_nz / 127.0f);
+        EXPECT_TRUE(dot > 0.50f);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -840,6 +910,7 @@ int main() {
     test_geo_bake_subdivided_unit_cube();
     test_geo_bake_concave_l_bracket();
     test_cb3_dirty_cache_and_utf8();
+    test_geo_bake_double_sided_thin_bucket();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED %d assertions\n", g_failures);
