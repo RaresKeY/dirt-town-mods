@@ -66,6 +66,15 @@ enum DtVfHookKind DT_VF_ENUM_U32 {
     DT_VF_HOOK_LASHING_TIEDOWN = 4u,
 };
 
+enum DtVfAttachmentKind DT_VF_ENUM_U32 {
+    DT_VF_ATT_BUCKET = 0u,
+    DT_VF_ATT_FORKS = 1u,
+    DT_VF_ATT_BLADE = 2u,
+    DT_VF_ATT_GRAPPLE = 3u,
+    DT_VF_ATT_HAMMER = 4u,
+    DT_VF_ATT_UTILITY = 5u,
+};
+
 typedef struct DtVfColorRgb {
     float r;
     float g;
@@ -94,6 +103,35 @@ typedef void (*DtVfExternalPaintFn)(uint32_t instance_id, uint32_t area_index, D
 typedef uint8_t (*DtVfExternalSpawnFn)(uint32_t instance_id, const double pos[3], float yaw, void* user_data);
 typedef void (*DtVfExternalDespawnFn)(uint32_t instance_id, void* user_data);
 typedef void (*DtVfExternalSeatFn)(uint32_t instance_id, uint32_t seat_index, int32_t player_slot, void* user_data);
+typedef uint8_t (*DtVfExternalEquipFn)(uint32_t instance_id, const char* attachment_id, uint8_t modular_group, void* user_data);
+
+typedef struct DtVfAttachmentRegistration {
+    uint32_t struct_size;            /* Set to sizeof(DtVfAttachmentRegistration) */
+    uint32_t reserved0;
+    const char* attachment_id;       /* Stable unique ID, e.g. "s70_pallet_forks" */
+    const char* display_name;        /* Trailer UI display name, e.g. "S70 Heavy-Duty Pallet Forks" */
+    const char* carrier_blueprint_id;/* Owning vehicle blueprint ID, e.g. "dt_skidsteer_compact" */
+    const char* tagline;             /* Optional short Shop description (may be NULL) */
+    uint32_t kind;                   /* DtVfAttachmentKind */
+    uint32_t price_credits;          /* 0 = standard included, >0 = purchasable in Shop -> Attachments */
+    uint8_t modular_group;           /* Quick-Attach modular group 1..7 on carrier, or 0 for callback-only */
+    uint8_t starts_unlocked;         /* 1 = included with carrier on Dispatch -> Attachments, 0 = buy in Shop */
+    uint8_t pad[2];
+    DtVfExternalEquipFn on_equip;    /* Optional callback for external plugin vehicles (NULL for built-in) */
+    void* user_data;
+} DtVfAttachmentRegistration;
+
+typedef struct DtVfAttachmentSummary {
+    char attachment_id[48];
+    char display_name[64];
+    char carrier_blueprint_id[48];
+    uint32_t kind;
+    uint32_t price_credits;
+    uint8_t modular_group;
+    uint8_t starts_unlocked;
+    uint8_t owned_by_player;
+    uint8_t carrier_spawnable;
+} DtVfAttachmentSummary;
 
 typedef struct DtVfExternalRegistration {
     uint32_t struct_size;            /* Set to sizeof(DtVfExternalRegistration) */
@@ -173,6 +211,16 @@ typedef struct DtVehicleFrameworkApi {
      * baja-buggy) so Vehicle Framework resolves that blueprint's QH4M mesh, SFX WAVs, and custom
      * engine bank from the vehicle mod's own mod_dir. Returns 1 on success. */
     uint8_t (*register_vehicle_pack)(const char* blueprint_id, const char* pack_mod_dir_utf8);
+
+    /* Optional v1.3 extensions (check DT_VF_HAS_FIELD before calling):
+     * Data-driven custom attachment catalog (buckets, forks, blades, etc.) cleanly separated into
+     * Forward Station Shop -> Attachments (buy) and Dispatch -> Attachments (equip), distinct from
+     * normal Spawn Vehicle in Dispatch -> Vehicles. */
+    uint8_t (*register_attachment)(const DtVfAttachmentRegistration* reg);
+    uint32_t (*get_attachment_count)(void);
+    uint8_t (*get_attachment_summary)(uint32_t index, int32_t player_slot, DtVfAttachmentSummary* out_summary);
+    uint8_t (*buy_attachment)(int32_t player_slot, const char* attachment_id, double* io_credits);
+    uint8_t (*equip_attachment)(int32_t player_slot, uint32_t vehicle_instance_id, const char* attachment_id);
 } DtVehicleFrameworkApi;
 
 #define DT_VF_HAS_FIELD(api, field) \
@@ -180,6 +228,9 @@ typedef struct DtVehicleFrameworkApi {
 
 #define DT_VF_REG_HAS_FIELD(reg, field) \
     ((reg) && (reg)->struct_size >= (offsetof(DtVfExternalRegistration, field) + sizeof((reg)->field)))
+
+#define DT_VF_ATT_HAS_FIELD(reg, field) \
+    ((reg) && (reg)->struct_size >= (offsetof(DtVfAttachmentRegistration, field) + sizeof((reg)->field)))
 
 #undef DT_VF_ENUM_U32
 

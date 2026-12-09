@@ -435,7 +435,7 @@ struct VehicleFrameworkRenderer {
             if (meshes[i].raw_alloc && free_file_fn) {
                 free_file_fn(meshes[i].raw_alloc, file_ctx);
             }
-            meshes[i] = Qh4mCpuMesh{};
+            __builtin_memset(&meshes[i], 0, sizeof(meshes[i]));
         }
         mesh_count = 0u;
     }
@@ -451,7 +451,7 @@ struct VehicleFrameworkRenderer {
         }
         if (mesh_count >= kMaxCachedMeshes || !load_file_fn) return nullptr;
         auto& slot = meshes[mesh_count++];
-        slot = Qh4mCpuMesh{};
+        __builtin_memset(&slot, 0, sizeof(slot));
         slot.path_hash = h;
         slot.load_attempted = true;
         size_t sz = 0u;

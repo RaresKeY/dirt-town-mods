@@ -3000,7 +3000,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         reg.display_name = "Quartz QH-400 Utility Helicopter";
         reg.engine_profile_id = "";
         reg.category = DT_VF_CAT_AVIATION;
-        reg.price_credits = 85000u;
+        reg.price_credits = 0u;
         reg.starts_unlocked = 1u;
         reg.seat_count = 2u;
         reg.paint_area_count = 5u;

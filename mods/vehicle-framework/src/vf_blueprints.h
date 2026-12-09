@@ -22,6 +22,28 @@
 namespace dt_vf {
 
 constexpr uint32_t kMaxBlueprints = 16u;
+constexpr uint32_t kMaxAttachments = 16u;
+
+struct AttachmentDef {
+    char id[48];
+    uint32_t id_hash;
+    char display_name[64];
+    char carrier_blueprint_id[48];
+    uint32_t carrier_blueprint_hash;
+    char tagline[128];
+    uint32_t kind;           /* DtVfAttachmentKind */
+    uint32_t price_credits;
+    uint8_t modular_group;   /* 1..7 on carrier blueprint, or 0 for external-callback-only */
+    uint8_t starts_unlocked; /* 1 = included with carrier on Dispatch -> Attachments, 0 = buy in Shop */
+    uint8_t valid;
+    uint8_t pad;
+    DtVfExternalEquipFn ext_equip;
+    void* ext_user_data;
+};
+
+inline void clear_attachment(AttachmentDef& att) {
+    __builtin_memset(&att, 0, sizeof(att));
+}
 
 struct VehicleBlueprint {
     char id[48];
@@ -67,7 +89,7 @@ inline void init_qh400_helicopter_blueprint(VehicleBlueprint& bp) {
     cstr_copy(bp.display_name, sizeof(bp.display_name), "Quartz QH-400 Utility Helicopter");
     bp.engine_profile_id[0] = '\0'; // Uses QH-400 dedicated twin-turbine & rotor audio mixer
     bp.category = DT_VF_CAT_AVIATION;
-    bp.price_credits = 85000u;
+    bp.price_credits = 0u;
     bp.idle_rpm = 120.0f;
     bp.redline_rpm = 460.0f; // Main rotor NR RPM scale
     bp.starts_unlocked = 1u;
@@ -196,10 +218,10 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     cstr_copy(bp.display_name, sizeof(bp.display_name), "S70 Compact Skid-Steer Loader");
     cstr_copy(bp.engine_profile_id, sizeof(bp.engine_profile_id), "dozer_diesel"); // Hydrostatic load-sense +500 RPM!
     bp.category = DT_VF_CAT_EARTHMOVING;
-    bp.price_credits = 38500u;
+    bp.price_credits = 0u;
     bp.idle_rpm = 950.0f;
     bp.redline_rpm = 2600.0f;
-    bp.starts_unlocked = 0u;
+    bp.starts_unlocked = 1u;
     bp.is_external_plugin = 0u;
     bp.valid = 1u;
 
@@ -365,10 +387,10 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     cstr_copy(bp.display_name, sizeof(bp.display_name), "Class-1 Baja 1-Seater Turbo Buggy");
     cstr_copy(bp.engine_profile_id, sizeof(bp.engine_profile_id), "utv_turbo_i3"); // 900cc Turbo I3 CVT + BOV!
     bp.category = DT_VF_CAT_OFFROAD;
-    bp.price_credits = 26500u;
+    bp.price_credits = 0u;
     bp.idle_rpm = 1350.0f;
     bp.redline_rpm = 8800.0f;
-    bp.starts_unlocked = 0u;
+    bp.starts_unlocked = 1u;
     bp.is_external_plugin = 0u;
     bp.valid = 1u;
 

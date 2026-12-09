@@ -147,12 +147,19 @@ struct VehicleFrameworkWorld {
     char blueprint_pack_dirs[kMaxBlueprints][260]{};
     uint32_t blueprint_count = 0u;
 
+    AttachmentDef attachments[kMaxAttachments]{};
+    uint32_t attachment_count = 0u;
+
     VehicleInstance vehicles[kMaxActiveVehicles]{};
     uint32_t next_uid_seq = 1u;
     uint32_t sim_tick = 0u;
 
-    // Per-player [0..15] owned blueprint unlock bitmap (bit i -> blueprint i)
+    // Per-player [0..15] owned unlock bitmaps (vehicles + purchasable/included attachments).
+    // Combined max (16 + 16 = 32) fits identically inside VFSV v2 kMaxSavedBlueprints = 32!
+    static_assert(kMaxBlueprints + kMaxAttachments <= kMaxSavedBlueprints,
+                  "Vehicle blueprints + attachments must fit inside VFSV v2 owned capacity!");
     uint32_t player_owned_mask[kMaxPlayers16]{};
+    uint32_t player_owned_attachments_mask[kMaxPlayers16]{};
 
     VehicleAudioBridge audio{};
     SendNetPacketFn net_send_fn = nullptr;
@@ -236,11 +243,21 @@ struct VehicleFrameworkWorld {
     }
 
     void reset_player_ownership_defaults() {
-        for (uint32_t p = 0; p < kMaxPlayers16; ++p) player_owned_mask[p] = 0u;
+        for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+            player_owned_mask[p] = 0u;
+            player_owned_attachments_mask[p] = 0u;
+        }
         for (uint32_t i = 0; i < blueprint_count; ++i) {
             if (blueprints[i].valid && blueprints[i].starts_unlocked) {
                 for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
                     player_owned_mask[p] |= (1u << i);
+                }
+            }
+        }
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            if (attachments[a].valid && attachments[a].starts_unlocked) {
+                for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+                    player_owned_attachments_mask[p] |= (1u << a);
                 }
             }
         }
@@ -254,6 +271,12 @@ struct VehicleFrameworkWorld {
             return false;
         }
         bp.id_hash = fnv1a_str(bp.id);
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            if (attachments[a].valid && attachments[a].id_hash == bp.id_hash) {
+                clear_blueprint(bp);
+                return false;
+            }
+        }
         if (bp.idle_rpm <= 1.0f) bp.idle_rpm = 700.0f;
         if (bp.redline_rpm <= bp.idle_rpm + 100.0f) bp.redline_rpm = bp.idle_rpm + 6000.0f;
         if (idx >= blueprint_count) blueprint_count = idx + 1u;
@@ -267,14 +290,19 @@ struct VehicleFrameworkWorld {
 
     void init_defaults() {
         blueprint_count = 0u;
+        attachment_count = 0u;
         next_uid_seq = 1u;
         sim_tick = 0u;
         for (uint32_t i = 0; i < kMaxBlueprints; ++i) {
             clear_blueprint(blueprints[i]);
             blueprint_pack_dirs[i][0] = '\0';
         }
+        for (uint32_t a = 0; a < kMaxAttachments; ++a) clear_attachment(attachments[a]);
         for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) vehicles[i].reset_empty();
-        for (uint32_t p = 0; p < kMaxPlayers16; ++p) player_owned_mask[p] = 0u;
+        for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+            player_owned_mask[p] = 0u;
+            player_owned_attachments_mask[p] = 0u;
+        }
 
         // Populate built-in blueprints directly in blueprints[] (zero 10 KiB stack frames!)
         init_qh400_helicopter_blueprint(blueprints[0]);
@@ -283,6 +311,31 @@ struct VehicleFrameworkWorld {
         commit_inplace_blueprint(1u);
         init_buggy_blueprint(blueprints[2], true);
         commit_inplace_blueprint(2u);
+
+        // Built-in S70 Quick-Attach tools: GP Bucket included standard; Pallet Forks purchasable in Shop -> Attachments!
+        DtVfAttachmentRegistration s70_bkt{};
+        s70_bkt.struct_size = sizeof(DtVfAttachmentRegistration);
+        s70_bkt.attachment_id = "s70_gp_bucket";
+        s70_bkt.display_name = "S70 General-Purpose Bucket";
+        s70_bkt.carrier_blueprint_id = "dt_skidsteer_compact";
+        s70_bkt.tagline = "Standard 1.88 m skid-steer digging and grading bucket.";
+        s70_bkt.kind = DT_VF_ATT_BUCKET;
+        s70_bkt.price_credits = 0u;
+        s70_bkt.modular_group = 2u;
+        s70_bkt.starts_unlocked = 1u;
+        register_attachment(s70_bkt);
+
+        DtVfAttachmentRegistration s70_frk{};
+        s70_frk.struct_size = sizeof(DtVfAttachmentRegistration);
+        s70_frk.attachment_id = "s70_pallet_forks";
+        s70_frk.display_name = "S70 Heavy-Duty Pallet Forks";
+        s70_frk.carrier_blueprint_id = "dt_skidsteer_compact";
+        s70_frk.tagline = "Quick-Attach 48-inch forks for pallets, pipes, and site cargo.";
+        s70_frk.kind = DT_VF_ATT_FORKS;
+        s70_frk.price_credits = 3500u;
+        s70_frk.modular_group = 3u;
+        s70_frk.starts_unlocked = 0u;
+        register_attachment(s70_frk);
     }
 
     int32_t find_blueprint_index(const char* id) const {
@@ -298,6 +351,103 @@ struct VehicleFrameworkWorld {
             if (blueprints[i].valid && blueprints[i].id_hash == h) return static_cast<int32_t>(i);
         }
         return -1;
+    }
+
+    int32_t find_attachment_index(const char* id) const {
+        if (!id || !id[0]) return -1;
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            if (attachments[a].valid && cstr_eq(attachments[a].id, id)) return static_cast<int32_t>(a);
+        }
+        return -1;
+    }
+
+    int32_t find_attachment_by_hash(uint32_t h) const {
+        if (h == 0u) return -1;
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            if (attachments[a].valid && attachments[a].id_hash == h) return static_cast<int32_t>(a);
+        }
+        return -1;
+    }
+
+    /* Activate a pre-authored standalone vehicle pack blueprint and unlock its starts_unlocked defaults. */
+    bool activate_vehicle_pack(const char* blueprint_id) {
+        if (!blueprint_id || !blueprint_id[0]) return false;
+        for (uint32_t i = 0; i < blueprint_count; ++i) {
+            if (cstr_eq(blueprints[i].id, blueprint_id)) {
+                blueprints[i].valid = 1u;
+                if (blueprints[i].starts_unlocked) {
+                    for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+                        player_owned_mask[p] |= (1u << i);
+                    }
+                }
+                for (uint32_t a = 0; a < attachment_count; ++a) {
+                    if (attachments[a].valid && attachments[a].starts_unlocked
+                        && attachments[a].carrier_blueprint_hash == blueprints[i].id_hash) {
+                        for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+                            player_owned_attachments_mask[p] |= (1u << a);
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Register a data-driven custom attachment (bucket, forks, blade, etc.) cleanly in-place. */
+    bool register_attachment(const DtVfAttachmentRegistration& reg) {
+        if (reg.struct_size < offsetof(DtVfAttachmentRegistration, pad)
+            || !reg.attachment_id || !reg.attachment_id[0]
+            || !reg.carrier_blueprint_id || !reg.carrier_blueprint_id[0]) {
+            return false;
+        }
+        if (reg.modular_group > 7u) return false;
+        const bool has_equip = DT_VF_ATT_HAS_FIELD(&reg, on_equip);
+        const bool has_ud = DT_VF_ATT_HAS_FIELD(&reg, user_data);
+        if (reg.modular_group == 0u && (!has_equip || reg.on_equip == nullptr)) return false;
+
+        const uint32_t h = fnv1a_str(reg.attachment_id);
+        // Ensure VFSV v2 ownership hash space stays strictly disjoint from vehicle blueprint IDs.
+        for (uint32_t b = 0; b < blueprint_count; ++b) {
+            if (blueprints[b].id_hash == h) return false;
+        }
+
+        const int32_t existing = find_attachment_index(reg.attachment_id);
+        uint32_t idx = 0u;
+        if (existing >= 0) {
+            idx = static_cast<uint32_t>(existing);
+        } else {
+            if (attachment_count >= kMaxAttachments) return false;
+            idx = attachment_count++;
+            clear_attachment(attachments[idx]);
+        }
+
+        auto& att = attachments[idx];
+        cstr_copy(att.id, sizeof(att.id), reg.attachment_id);
+        att.id_hash = h;
+        cstr_copy(att.display_name, sizeof(att.display_name),
+                  (reg.display_name && reg.display_name[0]) ? reg.display_name : reg.attachment_id);
+        cstr_copy(att.carrier_blueprint_id, sizeof(att.carrier_blueprint_id), reg.carrier_blueprint_id);
+        att.carrier_blueprint_hash = fnv1a_str(att.carrier_blueprint_id);
+        if (reg.tagline && reg.tagline[0]) {
+            cstr_copy(att.tagline, sizeof(att.tagline), reg.tagline);
+        } else {
+            att.tagline[0] = '\0';
+        }
+        att.kind = reg.kind;
+        att.price_credits = reg.price_credits;
+        att.modular_group = reg.modular_group;
+        att.starts_unlocked = reg.starts_unlocked ? 1u : 0u;
+        att.valid = 1u;
+        att.ext_equip = has_equip ? reg.on_equip : nullptr;
+        att.ext_user_data = has_ud ? reg.user_data : nullptr;
+
+        if (att.starts_unlocked) {
+            for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+                player_owned_attachments_mask[p] |= (1u << idx);
+            }
+        }
+        return true;
     }
 
     bool register_blueprint(const VehicleBlueprint& bp) {
@@ -331,6 +481,9 @@ struct VehicleFrameworkWorld {
         if (existing >= 0) {
             auto& bp = blueprints[existing];
             bp.is_external_plugin = 1u;
+            bp.category = reg.category;
+            bp.price_credits = reg.price_credits;
+            bp.starts_unlocked = reg.starts_unlocked ? 1u : 0u;
             bp.ext_sync = reg.on_sync;
             bp.ext_paint = reg.on_paint;
             bp.ext_user_data = reg.user_data;
@@ -339,6 +492,11 @@ struct VehicleFrameworkWorld {
             if (has_seat) bp.ext_seat = reg.on_seat_change;
             if (reg.display_name && reg.display_name[0]) cstr_copy(bp.display_name, sizeof(bp.display_name), reg.display_name);
             if (reg.engine_profile_id) cstr_copy(bp.engine_profile_id, sizeof(bp.engine_profile_id), reg.engine_profile_id);
+            if (bp.starts_unlocked) {
+                for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
+                    player_owned_mask[p] |= (1u << static_cast<uint32_t>(existing));
+                }
+            }
             return true;
         }
         if (blueprint_count >= kMaxBlueprints) return false;
@@ -347,6 +505,12 @@ struct VehicleFrameworkWorld {
         clear_blueprint(bp);
         cstr_copy(bp.id, sizeof(bp.id), reg.blueprint_id);
         bp.id_hash = fnv1a_str(bp.id);
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            if (attachments[a].valid && attachments[a].id_hash == bp.id_hash) {
+                clear_blueprint(bp);
+                return false;
+            }
+        }
         cstr_copy(bp.display_name, sizeof(bp.display_name), reg.display_name ? reg.display_name : reg.blueprint_id);
         if (reg.engine_profile_id) cstr_copy(bp.engine_profile_id, sizeof(bp.engine_profile_id), reg.engine_profile_id);
         bp.category = reg.category;
@@ -405,6 +569,42 @@ struct VehicleFrameworkWorld {
         return (player_owned_mask[player_slot] & (1u << bp_idx)) != 0u;
     }
 
+    /* Clean Forward Station Trailer tab classification:
+     *   - DISPATCH -> VEHICLES: all active/spawnable vehicles unlocked for player (normal Spawn Vehicle!)
+     *   - SHOP -> MACHINES:     ONLY vehicles explicitly marked shop-locked (!starts_unlocked && price > 0)
+     *   - DISPATCH -> ATTACHMENTS: owned attachments whose carrier vehicle is loaded/spawnable
+     *   - SHOP -> ATTACHMENTS:     purchasable attachments (!starts_unlocked || price > 0) for loaded carriers */
+    bool blueprint_shows_in_trailer_vehicles(int32_t player_slot, uint32_t bp_idx) const {
+        return blueprint_is_spawnable(bp_idx) && player_owns_blueprint(player_slot, bp_idx);
+    }
+
+    bool blueprint_shows_in_shop_machines(uint32_t bp_idx) const {
+        if (!blueprint_is_spawnable(bp_idx)) return false;
+        const auto& bp = blueprints[bp_idx];
+        return (bp.starts_unlocked == 0u) && (bp.price_credits > 0u);
+    }
+
+    bool attachment_carrier_is_spawnable(uint32_t att_idx) const {
+        if (att_idx >= attachment_count || !attachments[att_idx].valid) return false;
+        const int32_t bp_idx = find_blueprint_by_hash(attachments[att_idx].carrier_blueprint_hash);
+        return bp_idx >= 0 && blueprint_is_spawnable(static_cast<uint32_t>(bp_idx));
+    }
+
+    bool player_owns_attachment(int32_t player_slot, uint32_t att_idx) const {
+        if (!is_valid_player_slot(player_slot) || att_idx >= attachment_count) return false;
+        return (player_owned_attachments_mask[player_slot] & (1u << att_idx)) != 0u;
+    }
+
+    bool attachment_shows_in_trailer_board(int32_t player_slot, uint32_t att_idx) const {
+        return attachment_carrier_is_spawnable(att_idx) && player_owns_attachment(player_slot, att_idx);
+    }
+
+    bool attachment_shows_in_shop_attachments(uint32_t att_idx) const {
+        if (!attachment_carrier_is_spawnable(att_idx)) return false;
+        const auto& att = attachments[att_idx];
+        return (att.starts_unlocked == 0u) || (att.price_credits > 0u);
+    }
+
     EconomyResult buy_blueprint(int32_t player_slot, const char* blueprint_id, double& io_credits) {
         if (!is_valid_player_slot(player_slot)) return {PurchaseStatus::InvalidPlayer, 0u};
         const int32_t bp_idx = find_blueprint_index(blueprint_id);
@@ -453,6 +653,20 @@ struct VehicleFrameworkWorld {
         return res;
     }
 
+    EconomyResult buy_attachment(int32_t player_slot, const char* attachment_id, double& io_credits) {
+        if (!is_valid_player_slot(player_slot)) return {PurchaseStatus::InvalidPlayer, 0u};
+        const int32_t att_idx = find_attachment_index(attachment_id);
+        if (att_idx < 0) return {PurchaseStatus::UnknownBlueprint, 0u};
+        if (!isfinite_d(io_credits)) return {PurchaseStatus::InsufficientCredits, 0u};
+        const bool owned = player_owns_attachment(player_slot, static_cast<uint32_t>(att_idx));
+        EconomyResult res = try_purchase_blueprint(owned, attachments[att_idx].price_credits, io_credits);
+        if (res.status == PurchaseStatus::Ok) {
+            player_owned_attachments_mask[player_slot] |= (1u << static_cast<uint32_t>(att_idx));
+            economy_dirty_for_save = true;
+        }
+        return res;
+    }
+
     /* MP-safe paid paint request: Host/SP applies immediately; non-host sends 0xF8 request to Host! */
     bool request_buy_paint(uint32_t uid, uint32_t area_idx, DtVfColorRgb rgb, bool is_custom_color,
                            int32_t requester_slot, double& io_credits, bool* out_sent_to_host = nullptr) {
@@ -480,6 +694,17 @@ struct VehicleFrameworkWorld {
         const bool ok = purchase_vehicle_paint(uid, area_idx, rgb, is_custom_color, requester_slot, io_credits, true);
         if (ok) economy_dirty_for_save = true;
         return ok;
+    }
+
+    int32_t find_player_active_vehicle_for_blueprint(int32_t player_slot, uint32_t bp_idx) const {
+        if (!is_valid_player_slot(player_slot) || bp_idx >= blueprint_count) return -1;
+        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
+            if (vehicles[i].active && vehicles[i].auth.owner_slot == player_slot
+                && vehicles[i].blueprint_idx == bp_idx) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
     }
 
     uint32_t count_player_vehicles(int32_t player_slot) const {
@@ -718,6 +943,57 @@ struct VehicleFrameworkWorld {
         return spawn_vehicle(owner_slot, blueprint_id, spot.pos, spot.yaw, require_owned, true, 0u);
     }
 
+    /* Safely relocate an existing unoccupied vehicle beside the Forward Station pad while preserving
+     * its UID, paint colors, equipped attachment, undercarriage mode, and player quota. */
+    bool respawn_vehicle_at_safe_pad(uint32_t uid, int32_t requester_slot,
+                                     const Vec3d& pad_origin, float preferred_yaw,
+                                     TerrainHeightFn terrain_fn, TerrainHeightFn water_fn, void* world_ctx,
+                                     bool broadcast_net = true) {
+        if (!is_valid_player_slot(requester_slot)) return false;
+        const int32_t slot = find_vehicle_slot_by_uid(uid);
+        if (slot < 0) return false;
+        auto& v = vehicles[slot];
+        if (requester_slot != 0 && requester_slot != v.auth.owner_slot) return false;
+        for (uint32_t s = 0; s < kMaxSeatsPerVehicle; ++s) {
+            if (v.auth.seat_occupants[s] >= 0) return false; // Never yank an occupied vehicle!
+        }
+        const auto& bp = blueprints[v.blueprint_idx];
+
+        SpawnClearanceCircle obs[kMaxActiveVehicles]{};
+        uint32_t obs_n = 0u;
+        for (uint32_t i = 0; i < kMaxActiveVehicles; ++i) {
+            if (!vehicles[i].active || static_cast<int32_t>(i) == slot) continue;
+            obs[obs_n++] = {vehicles[i].pos.x, vehicles[i].pos.z,
+                            maxf(1.5f, blueprints[vehicles[i].blueprint_idx].collision.bounding_radius_m)};
+        }
+        const SpawnCandidateResult spot = find_safe_spawn_pad(
+            pad_origin, preferred_yaw, bp.collision.bounding_radius_m,
+            terrain_fn, water_fn, world_ctx, obs, obs_n
+        );
+        if (!spot.found) return false;
+
+        v.pos = spot.pos;
+        v.yaw = wrap_pi(spot.yaw);
+        v.rot = quat_from_euler_yxz(v.yaw, 0.0f, 0.0f);
+        v.vel = {};
+        v.ang_vel = {};
+        v.last_ground_y = static_cast<float>(spot.pos.y);
+        v.was_grounded = 1u;
+        v.jolt_shapes_dirty = 1u;
+        ++v.config_seq;
+
+        if (bp.ext_spawn) {
+            const double p3[3] = {v.pos.x, v.pos.y, v.pos.z};
+            bp.ext_spawn(v.instance_uid, p3, v.yaw, bp.ext_user_data);
+        }
+        if (broadcast_net) {
+            ++sim_tick; // Ensure reliable 0xF4 relocation packet strictly exceeds peers' last_sync_tick
+            emit_spawn_packet(v, true);
+            emit_state_packet(v, 0.0f, 0.0f, 0.0f, -1, -2, true, false);
+        }
+        return true;
+    }
+
     bool despawn_vehicle(uint32_t uid, int32_t requester_slot, bool broadcast_net = true) {
         const int32_t slot = find_vehicle_slot_by_uid(uid);
         if (slot < 0) return false;
@@ -809,6 +1085,74 @@ struct VehicleFrameworkWorld {
         ++v.config_seq;
         if (broadcast_net) emit_spawn_packet(v, true);
         return true;
+    }
+
+    /* Equip a registered custom attachment onto a compatible spawned vehicle (enforcing ownership when requested). */
+    bool equip_attachment(int32_t requester_slot, uint32_t vehicle_uid, const char* attachment_id,
+                          bool require_owned = true, bool broadcast_net = true) {
+        if (!is_valid_player_slot(requester_slot)) return false;
+        const int32_t att_idx = find_attachment_index(attachment_id);
+        if (att_idx < 0) return false;
+        const int32_t vslot = find_vehicle_slot_by_uid(vehicle_uid);
+        if (vslot < 0) return false;
+        auto& v = vehicles[vslot];
+        if (requester_slot != 0 && requester_slot != v.auth.owner_slot && requester_slot != v.auth.driver_slot)
+            return false;
+        const auto& att = attachments[att_idx];
+        const auto& bp = blueprints[v.blueprint_idx];
+        if (bp.id_hash != att.carrier_blueprint_hash) return false;
+        if (require_owned) {
+            const bool owned_by_req = player_owns_attachment(requester_slot, static_cast<uint32_t>(att_idx));
+            const bool owned_by_owner = player_owns_attachment(v.auth.owner_slot, static_cast<uint32_t>(att_idx));
+            if (!owned_by_req && !owned_by_owner) return false;
+        }
+        bool changed = false;
+        if (att.ext_equip != nullptr) {
+            if (att.ext_equip(v.instance_uid, att.id, att.modular_group, att.ext_user_data) == 0u)
+                return false;
+            changed = true;
+        }
+        if (att.modular_group >= 1u && att.modular_group <= 7u) {
+            if (!swap_attachment(v.instance_uid, att.modular_group, requester_slot, broadcast_net))
+                return false;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /* Cycle to the next owned attachment registered for this vehicle's blueprint (used by in-cab Q & settings).
+     * Never equips unbought Shop attachments; falls back to raw group 2/3 toggle only if no catalog entries exist. */
+    bool cycle_owned_attachment(uint32_t vehicle_uid, int32_t requester_slot, bool broadcast_net = true) {
+        if (!is_valid_player_slot(requester_slot)) return false;
+        const int32_t vslot = find_vehicle_slot_by_uid(vehicle_uid);
+        if (vslot < 0) return false;
+        const auto& v = vehicles[vslot];
+        const auto& bp = blueprints[v.blueprint_idx];
+
+        uint32_t catalog_total = 0u;
+        uint32_t owned_list[kMaxAttachments]{};
+        uint32_t owned_n = 0u;
+        int32_t active_pos = -1;
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            const auto& att = attachments[a];
+            if (!att.valid || att.carrier_blueprint_hash != bp.id_hash || att.modular_group == 0u) continue;
+            ++catalog_total;
+            const bool owned = player_owns_attachment(requester_slot, a)
+                || player_owns_attachment(v.auth.owner_slot, a);
+            if (!owned) continue;
+            if ((v.pose.module_mask & static_cast<uint8_t>(1u << att.modular_group)) != 0u) {
+                active_pos = static_cast<int32_t>(owned_n);
+            }
+            owned_list[owned_n++] = a;
+        }
+        if (catalog_total == 0u) {
+            if (bp.arrangement.exclusive_mask_count == 0u) return false;
+            const uint8_t next_grp = ((v.pose.module_mask & 0x04u) != 0u) ? 3u : 2u;
+            return swap_attachment(vehicle_uid, next_grp, requester_slot, broadcast_net);
+        }
+        if (owned_n < 2u) return false;
+        const uint32_t next_idx = owned_list[(active_pos >= 0) ? ((static_cast<uint32_t>(active_pos) + 1u) % owned_n) : 0u];
+        return equip_attachment(requester_slot, vehicle_uid, attachments[next_idx].id, true, broadcast_net);
     }
 
     /* Switch a vehicle live between reusing Dirt Town stock tracks/wheels vs custom mod meshes (atomic). */
@@ -1866,10 +2210,19 @@ struct VehicleFrameworkWorld {
         const uint32_t max_owned = kMaxSavedBlueprints * kMaxPlayers16;
         for (uint32_t p = 0; p < kMaxPlayers16; ++p) {
             for (uint32_t b = 0; b < blueprint_count; ++b) {
-                if (player_owns_blueprint(static_cast<int32_t>(p), b) && out.owned_count < max_owned) {
+                if (blueprints[b].valid && player_owns_blueprint(static_cast<int32_t>(p), b) && out.owned_count < max_owned) {
                     auto& ow = out.owned[out.owned_count++];
                     ow = VfSavedOwnedBlueprint{}; // Zero pad[3] for deterministic CRC32!
                     ow.blueprint_hash = blueprints[b].id_hash;
+                    ow.owner_slot = static_cast<int32_t>(p);
+                    ow.unlocked = 1u;
+                }
+            }
+            for (uint32_t a = 0; a < attachment_count; ++a) {
+                if (attachments[a].valid && player_owns_attachment(static_cast<int32_t>(p), a) && out.owned_count < max_owned) {
+                    auto& ow = out.owned[out.owned_count++];
+                    ow = VfSavedOwnedBlueprint{}; // Zero pad[3] for deterministic CRC32!
+                    ow.blueprint_hash = attachments[a].id_hash;
                     ow.owner_slot = static_cast<int32_t>(p);
                     ow.unlocked = 1u;
                 }
@@ -1909,9 +2262,15 @@ struct VehicleFrameworkWorld {
         on_player_disconnected_or_reset(-1); // Also resets player_owned_mask to starts_unlocked defaults!
         for (uint32_t i = 0; i < snap.owned_count && i < kMaxSavedBlueprints * kMaxPlayers16; ++i) {
             const auto& ow = snap.owned[i];
+            if (!is_valid_player_slot(ow.owner_slot) || !ow.unlocked) continue;
             const int32_t bp_idx = find_blueprint_by_hash(ow.blueprint_hash);
-            if (bp_idx >= 0 && is_valid_player_slot(ow.owner_slot) && ow.unlocked) {
+            if (bp_idx >= 0) {
                 player_owned_mask[ow.owner_slot] |= (1u << static_cast<uint32_t>(bp_idx));
+                continue;
+            }
+            const int32_t att_idx = find_attachment_by_hash(ow.blueprint_hash);
+            if (att_idx >= 0) {
+                player_owned_attachments_mask[ow.owner_slot] |= (1u << static_cast<uint32_t>(att_idx));
             }
         }
         uint32_t restored = 0u;
