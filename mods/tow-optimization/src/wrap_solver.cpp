@@ -1675,14 +1675,14 @@ DT_MS_ABI double dt_chain_eval_wrap_plane_height(const WrapShapeProxy* proxy,
                                                  const DVec3* dir,
                                                  double margin,
                                                  DVec3* out_pt) {
-    __atomic_fetch_add(&dt_chain_state.wrap_height_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(wrap_height_calls, 1u);
     const DVec3 n = *plane_normal;
     const DVec3 u = *dir;
 
     if (proxy->hull_verts != nullptr) {
         const size_t sz = proxy->hull_verts->size();
         if (sz == 3) {
-            __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
+            DT_TOW_STAT_ADD(tri_wrap_fast_calls, 1u);
             Tri3PlaneCache tc;
             if (out_pt != nullptr) {
                 const DVec3 e1 = cross3(n, u);
@@ -1728,7 +1728,7 @@ DT_MS_ABI DVec3* dt_chain_pick_initial_wrap_dir(DVec3* out_dir,
                                                 const WrapShapeProxy* proxy,
                                                 const DVec3* seg_axis,
                                                 const DVec3* prev_dir) {
-    __atomic_fetch_add(&dt_chain_state.wrap_init_dir_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(wrap_init_dir_calls, 1u);
     const DVec3 axis = *seg_axis;
 
     if (prev_dir != nullptr) {
@@ -1767,7 +1767,7 @@ DT_MS_ABI DVec3* dt_chain_pick_initial_wrap_dir(DVec3* out_dir,
     // For a 2D triangle, min_{u in S^1} max_k (p_k . u) MUST occur at one of the 6 edge normals
     // +-perp(p_j - p_i) or 3 negated vertex rays -p_k / ||p_k||.
     if (proxy->hull_verts != nullptr && proxy->hull_verts->size() == 3) {
-        __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(tri_wrap_fast_calls, 1u);
         const DVec3* verts = proxy->hull_verts->begin;
         const double ox = proxy->offset.v[0], oy = proxy->offset.v[1], oz = proxy->offset.v[2];
         double u1[3], u2[3];
@@ -1895,7 +1895,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
                                                     double seg_len,
                                                     double margin,
                                                     WrapResult* out) {
-    __atomic_fetch_add(&dt_chain_state.wrap_tangent_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(wrap_tangent_calls, 1u);
 
     // 0. Identify cacheable geometry mode & compute collision-free cache descriptor.
     //    Key hash uses ONLY immutable obstacle geometry (tri verts / hull ptr / cylinder meta)
@@ -1999,14 +1999,14 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
                             *out = e.result;
                         }
                         __atomic_store_n(&cache_bank->lock, 0u, __ATOMIC_RELEASE);
-                        __atomic_fetch_add(&dt_chain_state.wrap_cache_hits, 1u, __ATOMIC_RELAXED);
+                        DT_TOW_STAT_ADD(wrap_cache_hits, 1u);
                         return ret;
                     }
                 }
             }
             __atomic_store_n(&cache_bank->lock, 0u, __ATOMIC_RELEASE);
         }
-        __atomic_fetch_add(&dt_chain_state.wrap_cache_misses, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(wrap_cache_misses, 1u);
     }
 
     auto store_cache = [&](uint8_t ret) noexcept {
@@ -2061,7 +2061,7 @@ DT_MS_ABI uint8_t dt_chain_solve_wrap_tangents(const WrapShapeProxy* proxy,
 
     // 1. Ultra-fast closed-form O(1) path for 3-vertex triangles (skips 12 KB HullPlaneCache!).
     if (cache_mode == 1) {
-        __atomic_fetch_add(&dt_chain_state.tri_wrap_fast_calls, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(tri_wrap_fast_calls, 1u);
         Tri3PlaneCache tc;
         init_tri3_plane_cache(tc, proxy, e1, e2, n, margin);
 

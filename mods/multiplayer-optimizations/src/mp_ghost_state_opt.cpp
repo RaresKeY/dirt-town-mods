@@ -15,6 +15,11 @@
 #include "mp_ghost_state_opt.h"
 #include "mp_cap_16p.h"
 
+extern "C" {
+__declspec(dllimport) void* __stdcall GetModuleHandleA(const char*);
+__declspec(dllimport) void* __stdcall GetProcAddress(void*, const char*);
+}
+
 namespace {
 
 // Verified Steam builds 27184849 & 27140130 RVAs (disjoint from terrain sync hooks).
@@ -99,9 +104,13 @@ constexpr MpGhostProfile kMpGhost27140130 = {
     {0xFFu, 0x15u, 0x6Du, 0x51u, 0xBAu, 0x01u},
 };
 
-// ESteamNetworkingConfigValue::k_ESteamNetworkingConfig_SendRateMin / SendRateMax
+// ESteamNetworkingConfigValue::k_ESteamNetworkingConfig_SendBufferSize / SendRateMin / SendRateMax
 constexpr int32_t kSteamCfgSendRateMin = 10;
 constexpr int32_t kSteamCfgSendRateMax = 11;
+constexpr int32_t kSteamCfgScopeGlobal = 1;
+constexpr int32_t kSteamCfgDataTypeInt32 = 1;
+constexpr int32_t kSteamGetCfgOk = 1;
+constexpr int32_t kSteamGetCfgOkInherited = 2;
 
 // Stock std::vector<uint8_t> layout (MinGW libstdc++).
 struct StdVecU8 {
@@ -115,6 +124,7 @@ using GameDeleteFn = void (DT_WIN_ABI *)(void*, size_t);
 using IsSteamReadyFn = uint8_t (DT_WIN_ABI *)();
 using SteamNetUtilsFn = void* (DT_WIN_ABI *)();
 using SetGlobalCfgInt32Fn = uint8_t (DT_WIN_ABI *)(void*, int32_t, int32_t);
+using GetCfgValueFn = int32_t (DT_WIN_ABI *)(void*, int32_t, int32_t, intptr_t, int32_t*, void*, size_t*);
 using GetConnInfoFn = uint8_t (DT_WIN_ABI *)(void*, uint32_t, void*);
 
 using DeflateWrapperFn = uint64_t (DT_WIN_ABI *)(StdVecU8**, StdVecU8*, const StdVecU8*);
@@ -139,6 +149,8 @@ void* g_steam_pending_bytes_fn = nullptr;
 void* const* g_iat_steam_utils = nullptr;
 void* const* g_iat_set_global_cfg_int32 = nullptr;
 void* const* g_iat_get_conn_info = nullptr;
+GetCfgValueFn g_steam_get_cfg_value = nullptr;
+bool g_steam_get_cfg_resolved = false;
 
 DeflateWrapperFn g_deflate_wrapper = nullptr;
 CompressRigidBodyFn g_compress_rigid_body = nullptr;
@@ -431,6 +443,41 @@ void DT_WIN_ABI hook_set_steam_send_rate(int32_t requested_kbs) {
                 // adapts on consumer uplinks & SDR relays while SendRateMax scales up to 16 MiB/s.
                 set_cfg(utils, kSteamCfgSendRateMin, bounds.min_kbs * 1024);
                 set_cfg(utils, kSteamCfgSendRateMax, bounds.max_kbs * 1024);
+
+                // Floor-clamp global SendBufferSize (option 9) to >= 4 MiB without ever shrinking
+                // larger values (such as stock 128 MiB buffers).
+                if (!g_steam_get_cfg_resolved) {
+                    g_steam_get_cfg_resolved = true;
+                    void* steam_mod = GetModuleHandleA("steam_api64.dll");
+                    if (steam_mod) {
+                        g_steam_get_cfg_value = reinterpret_cast<GetCfgValueFn>(
+                            GetProcAddress(steam_mod, "SteamAPI_ISteamNetworkingUtils_GetConfigValue")
+                        );
+                    }
+                }
+                bool apply_buf_floor = true;
+                int32_t desired_buf = dt_mp_opt::kMinSteamSendBufferBytes;
+                if (g_steam_get_cfg_value) {
+                    int32_t dtype = 0;
+                    int32_t cur_buf = 0;
+                    size_t cb = sizeof(cur_buf);
+                    const int32_t qrc = g_steam_get_cfg_value(
+                        utils,
+                        dt_mp_opt::kSteamCfgSendBufferSize,
+                        kSteamCfgScopeGlobal,
+                        0,
+                        &dtype,
+                        &cur_buf,
+                        &cb
+                    );
+                    if ((qrc == kSteamGetCfgOk || qrc == kSteamGetCfgOkInherited) &&
+                        dtype == kSteamCfgDataTypeInt32 && cb == sizeof(cur_buf)) {
+                        desired_buf = dt_mp_opt::clamp_steam_send_buffer_bytes(cur_buf);
+                        apply_buf_floor = (desired_buf > cur_buf);
+                    }
+                }
+                if (apply_buf_floor)
+                    set_cfg(utils, dt_mp_opt::kSteamCfgSendBufferSize, desired_buf);
                 return;
             }
         }

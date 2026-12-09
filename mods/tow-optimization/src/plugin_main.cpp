@@ -68,12 +68,10 @@ alignas(64) dt_chain::ChainRuntimeState dt_chain_state;
 void* dt_ptr_dt_chain_alloc = nullptr;
 void* dt_ptr_dt_chain_free = nullptr;
 void* dt_ptr_dt_stock_proxy_get_support = nullptr;
-void* dt_ptr_dt_stock_build_base = nullptr;
 void* dt_ptr_dt_stock_closest_point = nullptr;
 void* dt_ptr_dt_stock_build_and_solve = nullptr;
 void* dt_ptr_dt_stock_solve_velocity_constraint = nullptr;
 void* dt_ptr_dt_stock_collide_shape_vs_hf = nullptr;
-void* dt_ptr_dt_stock_has_active_hf_edge = nullptr;
 void* dt_ptr_stock_node_sort_continue = nullptr;
 
 /* Hook targets exported by structured_solver.cpp, wrap_solver.cpp, contact_and_pipeline.cpp,
@@ -190,7 +188,7 @@ bool cpu_supports_avx2_fma() {
 } // namespace
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
+    if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, hook_jump))
         return DT_MOD_ERR_INVALID_ARG;
     const TowBuildTable* tbl = nullptr;
     if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
@@ -212,12 +210,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_ptr_dt_chain_alloc = api->resolve_rva(tbl->chain_alloc);
     dt_ptr_dt_chain_free = api->resolve_rva(tbl->chain_free);
     dt_ptr_dt_stock_proxy_get_support = api->resolve_rva(tbl->proxy_get_support);
-    dt_ptr_dt_stock_build_base = api->resolve_rva(0x132C320u + d);
     dt_ptr_dt_stock_closest_point = api->resolve_rva(tbl->closest_point);
     dt_ptr_dt_stock_build_and_solve = api->resolve_rva(0x130DFB0u + d);
     dt_ptr_dt_stock_solve_velocity_constraint = api->resolve_rva(0x1312330u + d);
     dt_ptr_dt_stock_collide_shape_vs_hf = api->resolve_rva(0x1327B70u + d);
-    dt_ptr_dt_stock_has_active_hf_edge = api->resolve_rva(0x132A8E0u + d);
     dt_ptr_stock_node_sort_continue = api->resolve_rva(0x13187F1u + d);
 
 #define CHECK_OK(expr, label) do { \
@@ -248,7 +244,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     // 2. All 25 call/tail-jump solver, wrap geometry, HeightField narrowphase, contact & multi-chain pipeline hooks.
-    CHECK_OK(api->hook_call(0x1311A2Au + d, 0x132C320u + d, reinterpret_cast<void*>(&dt_chain_build_base), &dt_ptr_dt_stock_build_base), "build_base");
+    CHECK_OK(api->hook_call(0x1311A2Au + d, 0x132C320u + d, reinterpret_cast<void*>(&dt_chain_build_base), nullptr), "build_base");
     CHECK_OK(api->hook_call(0x1331E79u + d, 0x132F740u + d, reinterpret_cast<void*>(&dt_chain_factor_active), nullptr), "factor_active");
     CHECK_OK(api->hook_call(0x133500Bu + d, 0x1331DA0u + d, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_0");
     CHECK_OK(api->hook_call(0x1335A2Au + d, 0x1331DA0u + d, reinterpret_cast<void*>(&dt_chain_solve_active_linear), nullptr), "solve_lin_1");
@@ -272,7 +268,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(tbl->solve_vel_site, 0x1312330u + d, reinterpret_cast<void*>(&dt_chain_solve_velocity_constraint), &dt_ptr_dt_stock_solve_velocity_constraint), "solve_vel_constraint");
     CHECK_OK(api->hook_call(0x13177AAu + d, 0x1327B70u + d, reinterpret_cast<void*>(&dt_chain_collide_shape_vs_hf), &dt_ptr_dt_stock_collide_shape_vs_hf), "hf_collide_node");
     CHECK_OK(api->hook_call(0x131A418u + d, 0x1327B70u + d, reinterpret_cast<void*>(&dt_chain_collide_shape_vs_hf), nullptr), "hf_collide_seg");
-    CHECK_OK(api->hook_call(0x131A3C7u + d, 0x132A8E0u + d, reinterpret_cast<void*>(&dt_chain_has_active_hf_edge), &dt_ptr_dt_stock_has_active_hf_edge), "hf_has_active_edge");
+    CHECK_OK(api->hook_call(0x131A3C7u + d, 0x132A8E0u + d, reinterpret_cast<void*>(&dt_chain_has_active_hf_edge), nullptr), "hf_has_active_edge");
 
     // 3. Inline zero-alloc NodeContact stable sort hook.
     {

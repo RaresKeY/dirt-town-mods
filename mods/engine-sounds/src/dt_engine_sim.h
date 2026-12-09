@@ -82,7 +82,6 @@ struct EngineState {
     float shift_cooldown = 0.0f;       // Debounce between consecutive gear shifts
     float lug_droop_rpm = 0.0f;        // Transient RPM dip when heavy load suddenly bites
     float rev_cut_timer = 0.0f;
-    float limiter_phase = 0.0f;
 
     // One-shot audio edge triggers (cleared each step)
     bool trig_sound_start = false;
@@ -116,7 +115,6 @@ struct EngineState {
         shift_cooldown = 0.0f;
         lug_droop_rpm = 0.0f;
         rev_cut_timer = 0.0f;
-        limiter_phase = 0.0f;
         trig_sound_start = trig_sound_stop = trig_sound_bov = trig_sound_limiter = false;
         last_bov_strength = 0.0f;
     }

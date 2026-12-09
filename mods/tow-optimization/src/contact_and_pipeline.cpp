@@ -564,7 +564,7 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
                                                          const DVec3* query_rel,
                                                          DVec3* out_closest) {
     if (convex_shape == nullptr) {
-        __atomic_fetch_add(&dt_chain_state.contact_tri_calls, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(contact_tri_calls, 1u);
         if (tri_verts == nullptr) {
             return 0;
         }
@@ -646,7 +646,7 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
     const int analytic = analytic_primitive_closest_point(
         convex_shape, shape_rot, shape_scale, query_rel, out_closest);
     if (analytic >= 0) {
-        __atomic_fetch_add(&dt_chain_state.analytic_cp_calls, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(analytic_cp_calls, 1u);
         return static_cast<uint8_t>(analytic);
     }
 
@@ -673,14 +673,14 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
                 out_closest->v[3] = 0.0;
                 const uint8_t ret = e.result;
                 __atomic_store_n(&bank.lock, 0u, __ATOMIC_RELEASE);
-                __atomic_fetch_add(&dt_chain_state.contact_gjk_cache_hits, 1u, __ATOMIC_RELAXED);
+                DT_TOW_STAT_ADD(contact_gjk_cache_hits, 1u);
                 return ret;
             }
         }
         __atomic_store_n(&bank.lock, 0u, __ATOMIC_RELEASE);
     }
 
-    __atomic_fetch_add(&dt_chain_state.contact_gjk_cache_misses, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(contact_gjk_cache_misses, 1u);
     const uint8_t ret = dt_stock_closest_point(
         convex_shape, tri_verts, shape_rot, shape_scale, query_rel, out_closest);
 
@@ -704,7 +704,7 @@ DT_MS_ABI uint8_t dt_chain_closest_point_to_contact(const void* convex_shape,
 
 // Zero-allocation in-place stable sort of NodeContactRaw (0x1e0 B, ascending by gap at +0x08).
 DT_MS_ABI void dt_chain_sort_node_contacts(NodeContactRaw* begin, NodeContactRaw* end) {
-    __atomic_fetch_add(&dt_chain_state.node_sort_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(node_sort_calls, 1u);
     if (begin == nullptr || end <= begin) {
         return;
     }
@@ -842,7 +842,7 @@ DT_MS_ABI uint8_t dt_chain_can_skip_spec_contact(const void* nc_raw,
         }
     }
 
-    __atomic_fetch_add(&dt_chain_state.spec_contact_skipped, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(spec_contact_skipped, 1u);
     return 1;
 }
 
@@ -945,9 +945,9 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
         if (gate_now) {
             *lambda_converged = 1;
             if (is_1build) {
-                __atomic_fetch_add(&dt_chain_state.build_1build_gated, 1u, __ATOMIC_RELAXED);
+                DT_TOW_STAT_ADD(build_1build_gated, 1u);
             }
-            __atomic_fetch_add(&dt_chain_state.build_gated_solve_only, 1u, __ATOMIC_RELAXED);
+            DT_TOW_STAT_ADD(build_gated_solve_only, 1u);
             const uint8_t ret = dt_stock_build_and_solve(tow, line_raw);
 
             const int32_t non_conv_after = *reinterpret_cast<const int32_t*>(line + 0xba8 + d);
@@ -980,7 +980,7 @@ DT_MS_ABI uint8_t dt_chain_build_and_solve_gate(void* tow, void* line_raw) {
                 if (non_conv_after == non_conv_before && post_dv2 <= 0.0025) {
                     *fully_converged = 1;
                 }
-                __atomic_fetch_add(&dt_chain_state.build_gated_solve_only, 1u, __ATOMIC_RELAXED);
+                DT_TOW_STAT_ADD(build_gated_solve_only, 1u);
             }
         }
         return ret;
@@ -1092,7 +1092,7 @@ DT_MS_ABI uint8_t dt_chain_solve_velocity_constraint(void* tow, void* line_raw) 
 
             if (valid && max_point_dv < skip_tol) {
                 *reinterpret_cast<int32_t*>(line + 0xbbc + ld) += 1;  // skip_count
-                __atomic_fetch_add(&dt_chain_state.vel_step_skips, 1u, __ATOMIC_RELAXED);
+                DT_TOW_STAT_ADD(vel_step_skips, 1u);
                 return 0;
             }
         }

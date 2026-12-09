@@ -4,13 +4,15 @@
  * Supports Steam App 5275590 Builds 27184849 and 27140130.
  *
  * Capabilities:
- *   1. Loads 10 original clean-room 48 kHz mono PCM16 engine WAV banks (170 WAVs) from assets/audio/.
- *   2. Runs a 24-voice polyphonic engine synthesizer (CVT / PowershiftAuto / HydrostaticGovernor)
- *      pumped cleanly over an independent SDL3 AudioStream (zero CRT, zero audio-thread allocs).
+ *   1. Loads 10 original clean-room 48 kHz mono PCM16 engine WAV banks (170 WAVs) from assets/audio/
+ *      backing 11 calibrated built-in profiles (including 4-speed wheeled tractor & 6-speed dirtbike).
+ *   2. Runs a 40-voice polyphonic stereo 3D engine synthesizer (CVT / PowershiftAuto / HydrostaticGovernor)
+ *      with equal-power panning, bounded Doppler (+/- 12%), and click-free mute over an independent
+ *      stereo SDL3 AudioStream (zero CRT, zero audio-thread allocs).
  *   3. Publishes versioned C service "dt.engine_sounds" v1 via DtHostApi::register_service so
  *      vehicle-framework and custom vehicle mods (Buggy, Skidsteer, Helicopter) attach live engines.
- *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) controlled
- *      live inside the native MOD SETTINGS menu and persisted to settings.engine_sounds.toml.
+ *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on both Steam
+ *      builds 27184849 & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
  */
 
 #include "dt_engine_sounds_api.h"
@@ -86,6 +88,8 @@ struct EngineSoundsBuildTable {
     uint32_t audio_set_cb_target;
     uint32_t audio_mix_block_site;   /* Optional: inside audio_obj+0x1AB8 mutex */
     uint32_t audio_mix_block_target;
+    uint32_t sample_engine_target;   /* Stock SampleEngine(AudioManager*, AudioVoice*) */
+    uint32_t sample_engine_sites[3]; /* All 3 SampleEngine call sites inside MixBlock */
     uint32_t audio_mutex_lock;       /* Optional: 0 if unavailable */
     uint32_t audio_mutex_unlock;
     uint32_t settings_dir;
@@ -99,7 +103,6 @@ struct EngineSoundsBuildTable {
     uint32_t ui_same_line;
     uint32_t ui_cursor;
     uint32_t ui_set_cursor;
-    uint32_t ui_available;
     uint32_t ui_font_size;
     uint32_t off_audio_muted;
     uint32_t off_audio_mutex;
@@ -111,23 +114,25 @@ constexpr EngineSoundsBuildTable kBuild27184849 = {
     0x7C9336u, 0x7A1160u,
     0xA9E786u, 0x13D1FC0u,
     0xA5C083u, 0xA58ED0u,
+    0xA53A40u, {0xA5A358u, 0xA5A920u, 0xA5AABBu},
     0x18D40C0u, 0x18D42F0u,
     0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
     0x73200u, 0x780E0u,
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u,
-    0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x17DC9F0u,
+    0x17E1DD0u, 0x17E1DF0u, 0x17DC9F0u,
     0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27140130 = {
     0x797EE4u, 0x7726A0u,
-    0x0u, 0x0u,
-    0x0u, 0x0u,
-    0x0u, 0x0u,
+    0xA61D06u, 0x135EDC0u,
+    0xA1F6C3u, 0xA1C510u,
+    0xA17080u, {0xA1D998u, 0xA1DF60u, 0xA1E0FBu},
+    0x1860D40u, 0x1860F70u,
     0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
     0x0u, 0x0u,
     0x126B6E0u, 0x1296150u, 0x176E9C0u,
-    0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x17696B0u,
+    0x176EA90u, 0x176EAB0u, 0x17696B0u,
     0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
 };
 
@@ -164,6 +169,7 @@ using UpdateCameraFn = void (WIN_ABI *)(void*, void*, DtCamera*, void*, float, v
 using DestroyGpuDevFn = void (WIN_ABI *)(void*);
 using AudioSetGetCbFn = bool (WIN_ABI *)(void*, void*, void*);
 using AudioMixBlockFn = float (WIN_ABI *)(void*, int);
+using SampleEngineFn = float (WIN_ABI *)(void*, void*);
 using AudioMutexLockFn = int (WIN_ABI *)(void*);
 using AudioMutexUnlockFn = void (WIN_ABI *)(void*);
 using SettingsDirFn = const StockPath* (WIN_ABI *)();
@@ -173,6 +179,7 @@ using SdlOpenAudioStreamFn = void* (WIN_ABI *)(uint32_t, const SdlAudioSpec*, vo
 using SdlPutAudioDataFn = bool (WIN_ABI *)(void*, const void*, int);
 using SdlResumeAudioFn = bool (WIN_ABI *)(void*);
 using SdlGetAudioQueuedFn = int (WIN_ABI *)(void*);
+using SdlClearAudioFn = bool (WIN_ABI *)(void*);
 using SdlDestroyAudioFn = void (WIN_ABI *)(void*);
 using SdlLoadFileFn = void* (WIN_ABI *)(const char*, size_t*);
 using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
@@ -183,7 +190,6 @@ using UiPaperButtonFn = bool (WIN_ABI *)(const char*, uint32_t, uint8_t, float, 
 using UiSameLineFn = void (WIN_ABI *)(float, float);
 using UiCursorFn = UiVec2 (WIN_ABI *)();
 using UiSetCursorFn = void (WIN_ABI *)(const UiVec2&);
-using UiAvailableFn = UiVec2 (WIN_ABI *)();
 using UiFontSizeFn = float (WIN_ABI *)();
 
 const DtHostApi* g_api = nullptr;
@@ -194,6 +200,7 @@ void* g_orig_destroy_gpu = nullptr;
 void* g_orig_poll_event = nullptr;
 void* g_orig_audio_set_cb = nullptr;
 void* g_orig_audio_mix_block = nullptr;
+void* g_orig_sample_engine = nullptr;
 
 // Stock audio bridge state (shared across main + SDL audio threads via atomics & stock mutex +0x1AB8)
 void* g_stock_audio_obj = nullptr;
@@ -202,11 +209,18 @@ uint32_t g_stock_mode_atomic = DT_ENG_STOCK_CUSTOM_ONLY;
 AudioMutexLockFn g_audio_mutex_lock = nullptr;
 AudioMutexUnlockFn g_audio_mutex_unlock = nullptr;
 
+// Active MixBlock suppression state (only read/written while audio_obj+0x1AB8 mutex is held)
+uint8_t* g_mix_voices_base = nullptr;
+size_t g_mix_voice_count = 0u;
+uint32_t g_mix_matched_mask = 0u;
+float g_mix_active_scale = 1.0f;
+
 // Resolved SDL3 & UI pointers
 SdlOpenAudioStreamFn g_sdl_open_audio = nullptr;
 SdlPutAudioDataFn g_sdl_put_audio = nullptr;
 SdlResumeAudioFn g_sdl_resume_audio = nullptr;
 SdlGetAudioQueuedFn g_sdl_get_queued = nullptr;
+SdlClearAudioFn g_sdl_clear_audio = nullptr;
 SdlDestroyAudioFn g_sdl_destroy_audio = nullptr;
 SdlLoadFileFn* g_sdl_load_file_slot = nullptr;
 SdlSaveFileFn* g_sdl_save_file_slot = nullptr;
@@ -224,14 +238,15 @@ UiSetCursorFn g_ui_set_cursor = nullptr;
 UiFontSizeFn g_ui_font_size = nullptr;
 
 void* g_audio_stream = nullptr;
-bool g_audio_stream_tried = false;
+uint32_t g_audio_retry_cooldown = 0u;
+constexpr uint32_t kAudioRetryCooldownFrames = 180u; // ~3 s retry backoff if SDL device open fails
 bool g_banks_loaded = false;
 bool g_config_loaded = false;
 void* g_last_world = nullptr;
 
-// Large state kept in .bss (Win64 stack frames must stay < 4 KiB)
+// Large state kept in .bss (Win64 stack frames must stay < 3584 B)
 dt_eng_mod::EngineVoicePool g_pool{};
-int16_t g_pump_pcm[1024]{};
+int16_t g_pump_pcm[2048]{}; // 1024 stereo frames (4096 bytes)
 char g_path_tmp0[512]{};
 char g_path_tmp1[512]{};
 char16_t g_wpath_tmp[512]{};
@@ -239,14 +254,29 @@ char g_toml_tmp[2048]{};
 char g_ui_label_buf[192]{};
 dt_eng_mod::EngineWavBank g_custom_bank_scratch{};
 
-constexpr uint32_t kMaxOwnedAllocs = 320u;
+constexpr uint32_t kMaxOwnedAllocs = 384u;
 void* g_owned_allocs[kMaxOwnedAllocs]{};
 uint32_t g_owned_alloc_count = 0u;
 
-uintptr_t g_stock_mirror_keys[16]{};
-const char* g_stock_mirror_prof[16]{};
-uint32_t g_stock_mirror_handles[16]{};
-uint32_t g_stock_mirror_seen_frame[16]{};
+constexpr uint32_t kMaxStockMirrors = 32u;
+struct StockMirrorSnap {
+    uintptr_t key;
+    const char* prof_id;
+    float rpm;
+    float load;
+    float atten;
+    float pan_sin;
+    uint8_t in_cab;
+    uint8_t running;
+    uint8_t pad[2];
+};
+StockMirrorSnap g_mirror_snaps[kMaxStockMirrors]{};
+int32_t g_mirror_snap_slot[kMaxStockMirrors]{};
+uintptr_t g_stock_mirror_keys[kMaxStockMirrors]{};
+const char* g_stock_mirror_prof[kMaxStockMirrors]{};
+uint32_t g_stock_mirror_handles[kMaxStockMirrors]{};
+uint32_t g_stock_mirror_seen_frame[kMaxStockMirrors]{};
+uint8_t g_stock_mirror_prev_running[kMaxStockMirrors]{};
 uint32_t g_frame_seq = 0u;
 
 bool cstr_append(char* dst, size_t cap, const char* src) {
@@ -280,14 +310,19 @@ void append_u32(char* dst, size_t cap, uint32_t v) {
     cstr_append(dst, cap, rev);
 }
 
-void release_owned_allocs() {
-    for (uint32_t i = 0; i < g_owned_alloc_count; ++i) {
+void rollback_owned_allocs(uint32_t target_count) {
+    if (target_count > g_owned_alloc_count) return;
+    for (uint32_t i = target_count; i < g_owned_alloc_count; ++i) {
         if (g_owned_allocs[i]) {
             VirtualFree(g_owned_allocs[i], 0, kMemRelease);
             g_owned_allocs[i] = nullptr;
         }
     }
-    g_owned_alloc_count = 0u;
+    g_owned_alloc_count = target_count;
+}
+
+void release_owned_allocs() {
+    rollback_owned_allocs(0u);
 }
 
 void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
@@ -375,6 +410,7 @@ bool load_bank_from_dir(const char* dir_path, dt_eng_mod::EngineWavBank& out_ban
         {"\\rev_limiter_pop.wav", &out_bank.limiter_shot},
     };
 
+    const uint32_t alloc_mark = g_owned_alloc_count;
     uint32_t loaded_n = 0u;
     for (int i = 0; i < 17; ++i) {
         g_path_tmp0[0] = '\0';
@@ -384,8 +420,13 @@ bool load_bank_from_dir(const char* dir_path, dt_eng_mod::EngineWavBank& out_ban
             ++loaded_n;
         }
     }
-    out_bank.loaded = (loaded_n >= 6u);
-    return out_bank.loaded;
+    if (loaded_n < 6u) {
+        rollback_owned_allocs(alloc_mark);
+        out_bank = dt_eng_mod::EngineWavBank{};
+        return false;
+    }
+    out_bank.loaded = true;
+    return true;
 }
 
 void ensure_builtin_banks_loaded() {
@@ -394,14 +435,27 @@ void ensure_builtin_banks_loaded() {
     uint32_t ok_banks = 0u;
     for (uint32_t i = 0; i < g_pool.profile_count; ++i) {
         auto& p = g_pool.profiles[i];
-        if (!p.valid || p.bank.loaded) continue;
+        if (!p.valid || p.bank.loaded) {
+            if (p.valid && p.bank.loaded) ++ok_banks;
+            continue;
+        }
+        // Built-in profiles that alias an already-loaded built-in WAV bank share its clips directly (0 extra RAM).
+        if (!p.is_custom && p.bank_dir[0]) {
+            const int32_t donor_idx = g_pool.find_profile_index(p.bank_dir);
+            if (donor_idx >= 0 && g_pool.profiles[donor_idx].bank.loaded) {
+                p.bank = g_pool.profiles[donor_idx].bank;
+                ++ok_banks;
+                continue;
+            }
+        }
         g_path_tmp1[0] = '\0';
         if (p.is_custom && p.bank_dir[0]) {
             cstr_append(g_path_tmp1, sizeof(g_path_tmp1), p.bank_dir);
         } else {
+            const char* subdir = p.bank_dir[0] ? p.bank_dir : p.id;
             cstr_append(g_path_tmp1, sizeof(g_path_tmp1), g_api->mod_dir);
             cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "\\assets\\audio\\");
-            cstr_append(g_path_tmp1, sizeof(g_path_tmp1), p.id);
+            cstr_append(g_path_tmp1, sizeof(g_path_tmp1), subdir);
         }
         if (load_bank_from_dir(g_path_tmp1, p.bank)) {
             ++ok_banks;
@@ -471,11 +525,30 @@ void load_config_once() {
             g_pool.settings.master_gain = static_cast<float>(val) * 0.01f;
         } else if (parse_key_u32("stock_mode", val)) {
             if (val <= DT_ENG_STOCK_REPLACE) {
-                g_pool.settings.stock_mode = val;
-                __atomic_store_n(&g_stock_mode_atomic, val, __ATOMIC_RELEASE);
+                const uint32_t eff = (g_build->audio_mix_block_site == 0u) ? DT_ENG_STOCK_CUSTOM_ONLY : val;
+                g_pool.settings.stock_mode = eff;
+                __atomic_store_n(&g_stock_mode_atomic, eff, __ATOMIC_RELEASE);
             }
         } else if (parse_key_u32("muted", val)) {
             g_pool.settings.muted = (val != 0u);
+        } else if (parse_key_u32("combustion_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.combustion_gain = static_cast<float>(val) * 0.01f;
+        } else if (parse_key_u32("overrun_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.overrun_gain = static_cast<float>(val) * 0.01f;
+        } else if (parse_key_u32("turbo_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.turbo_gain = static_cast<float>(val) * 0.01f;
+        } else if (parse_key_u32("cvt_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.cvt_gain = static_cast<float>(val) * 0.01f;
+        } else if (parse_key_u32("gravel_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.gravel_gain = static_cast<float>(val) * 0.01f;
+        } else if (parse_key_u32("shots_pct", val)) {
+            if (val > 200u) val = 200u;
+            g_pool.settings.layer_mix.shots_gain = static_cast<float>(val) * 0.01f;
         }
     }
     (*g_sdl_free_slot)(raw);
@@ -496,14 +569,29 @@ void save_config() {
     cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.engine_sounds.toml");
     cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "/settings.engine_sounds.toml.tmp");
 
-    uint32_t pct = static_cast<uint32_t>(dt_eng::clampf(g_pool.settings.master_gain, 0.0f, 1.5f) * 100.0f + 0.5f);
+    auto to_pct = [](float v, float hi) -> uint32_t {
+        return static_cast<uint32_t>(dt_eng::clampf(v, 0.0f, hi) * 100.0f + 0.5f);
+    };
+    const auto& lm = g_pool.settings.layer_mix;
     g_toml_tmp[0] = '\0';
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "# Dirt Town Engine Sounds Mod settings\nmaster_gain_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), pct);
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(g_pool.settings.master_gain, 1.5f));
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nstock_mode = ");
     append_u32(g_toml_tmp, sizeof(g_toml_tmp), g_pool.settings.stock_mode);
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nmuted = ");
     append_u32(g_toml_tmp, sizeof(g_toml_tmp), g_pool.settings.muted ? 1u : 0u);
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ncombustion_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.combustion_gain, 2.0f));
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\noverrun_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.overrun_gain, 2.0f));
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nturbo_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.turbo_gain, 2.0f));
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ncvt_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.cvt_gain, 2.0f));
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ngravel_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.gravel_gain, 2.0f));
+    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nshots_pct = ");
+    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.shots_gain, 2.0f));
     cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\n");
 
     size_t len = 0u;
@@ -544,24 +632,44 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
     return true;
 }
 
+void clear_audio_stream_buffer() {
+    g_pool.smoothed_master_gain = 0.0f;
+    if (g_audio_stream && g_sdl_clear_audio) {
+        if (!g_sdl_get_queued || g_sdl_get_queued(g_audio_stream) > 0) {
+            g_sdl_clear_audio(g_audio_stream);
+        }
+    }
+}
+
 void ensure_audio_stream() {
-    if (g_audio_stream || g_audio_stream_tried || !g_sdl_open_audio || !g_sdl_resume_audio) return;
-    g_audio_stream_tried = true;
-    SdlAudioSpec spec{0x8010u /* SDL_AUDIO_S16 */, 1, 48000};
+    if (g_audio_stream || !g_sdl_open_audio || !g_sdl_resume_audio) return;
+    if (g_audio_retry_cooldown > 0u) {
+        --g_audio_retry_cooldown;
+        return;
+    }
+    SdlAudioSpec spec{0x8010u /* SDL_AUDIO_S16 */, 2 /* stereo */, 48000};
     g_audio_stream = g_sdl_open_audio(0xFFFFFFFFu /* DEFAULT_PLAYBACK */, &spec, nullptr, nullptr);
     if (g_audio_stream) {
         g_sdl_resume_audio(g_audio_stream);
+    } else {
+        g_audio_retry_cooldown = kAudioRetryCooldownFrames;
     }
 }
 
 void pump_audio_stream() {
-    if (!g_pool.has_active_output()) return;
+    if (!g_pool.has_active_output()) {
+        if (g_pool.settings.muted || g_pool.runtime_muted) {
+            clear_audio_stream_buffer();
+        }
+        return;
+    }
     if (!g_audio_stream) ensure_audio_stream();
     if (!g_audio_stream || !g_sdl_get_queued || !g_sdl_put_audio) return;
     int queued = g_sdl_get_queued(g_audio_stream);
     int chunks = 0;
-    while (queued >= 0 && queued < 8192 && chunks < 3) {
-        g_pool.mix_pcm16(g_pump_pcm, 1024u);
+    // 1024 stereo frames = 4096 bytes (~21.3 ms); target < 16384 bytes (~85 ms stereo headroom).
+    while (queued >= 0 && queued < 16384 && chunks < 3) {
+        g_pool.mix_pcm16_stereo(g_pump_pcm, 1024u);
         g_sdl_put_audio(g_audio_stream, g_pump_pcm, static_cast<int>(sizeof(g_pump_pcm)));
         queued += static_cast<int>(sizeof(g_pump_pcm));
         ++chunks;
@@ -569,7 +677,7 @@ void pump_audio_stream() {
 }
 
 // Inspect a MinGW libstdc++ std::string at AudioVoice + 0x10 safely under audio mutex.
-// Layout verified in Build 27184849: +0x00 Machine*, +0x10 _M_p (char*), +0x18 _M_len (size_t), +0x30 source*.
+// Layout verified in Builds 27184849 & 27140130: +0x00 Machine*, +0x10 _M_p (char*), +0x18 _M_len (size_t), +0x30 source*.
 const char* read_voice_profile_locked(const uint8_t* v) {
     if (*reinterpret_cast<void* const*>(v + 0x00u) == nullptr) return nullptr;
     if (*reinterpret_cast<void* const*>(v + 0x30u) == nullptr) return nullptr;
@@ -580,12 +688,36 @@ const char* read_voice_profile_locked(const uint8_t* v) {
     return dt_eng_mod::match_stock_machine_profile(name_ptr);
 }
 
-// Hook inside AudioManager::MixBlock (0xA5C083 -> 0xA58ED0), which runs WHILE audio_obj + 0x1AB8
-// mutex is already held by the caller and returns the block peak float in %xmm0.
-// Temporarily scales BOTH stereo channels (+0x3C/+0x40 Left, +0x48/+0x4C Right) for matched stock
-// engine voices, then preserves true linear smoothing progression across every 32-sample chunk:
-//   - Blend (mul > 0): unscale post-orig cur_l/cur_r by 1/mul and restore aim_l/aim_r
-//   - Replace (mul == 0): advance saved cur_l/cur_r by `frames` steps with alpha_l/alpha_r (+0x44/+0x50)
+// Hook at all 3 SampleEngine call sites inside AudioManager::MixBlock (under audio_obj + 0x1AB8 mutex).
+// Scales the synthesized stock engine sample AND cab sub-bass/hydraulic resonance (+0x19FC/+0x1A00)
+// BEFORE spatial reflections/reverb (+0x9C0) run so Replace Stock has zero reflection/reverb bleed,
+// while keeping stock gain smoothers and non-engine material/rolling sub-channels (+0x14E0/+0x1600/+0x1940) untouched.
+float WIN_ABI hook_sample_engine(void* audio_obj, void* voice) {
+    auto orig = reinterpret_cast<SampleEngineFn>(g_orig_sample_engine);
+    float s = orig ? orig(audio_obj, voice) : 0.0f;
+    const float mul = g_mix_active_scale;
+    if (mul < 0.999f && voice && g_mix_voices_base && g_mix_matched_mask != 0u) {
+        const auto vp = reinterpret_cast<uintptr_t>(voice);
+        const auto bp = reinterpret_cast<uintptr_t>(g_mix_voices_base);
+        if (vp >= bp) {
+            const size_t diff = static_cast<size_t>(vp - bp);
+            const size_t idx = diff / g_build->voice_stride;
+            if (idx < g_mix_voice_count &&
+                idx * g_build->voice_stride == diff &&
+                ((g_mix_matched_mask >> idx) & 1u) != 0u) {
+                s *= mul;
+                auto* vraw = static_cast<uint8_t*>(voice);
+                *reinterpret_cast<float*>(vraw + 0x19FCu) *= mul;
+                *reinterpret_cast<float*>(vraw + 0x1A00u) *= mul;
+            }
+        }
+    }
+    return s;
+}
+
+// Hook around AudioManager::MixBlock (runs WHILE audio_obj + 0x1AB8 mutex is already held).
+// Precomputes the matched 32-voice bitmask & scale factor for hook_sample_engine, leaving stock
+// per-channel gain smoothers (+0x3C..+0x50) and non-engine sub-channels completely intact.
 float WIN_ABI hook_audio_mix_block(void* audio_obj, int frames) {
     auto orig = reinterpret_cast<AudioMixBlockFn>(g_orig_audio_mix_block);
     if (audio_obj
@@ -596,77 +728,43 @@ float WIN_ABI hook_audio_mix_block(void* audio_obj, int frames) {
 
     const uint32_t mode = __atomic_load_n(&g_stock_mode_atomic, __ATOMIC_ACQUIRE);
     if (!audio_obj || mode == DT_ENG_STOCK_CUSTOM_ONLY || g_build->off_audio_voices == 0u) {
+        g_mix_active_scale = 1.0f;
+        g_mix_matched_mask = 0u;
+        g_mix_voices_base = nullptr;
+        g_mix_voice_count = 0u;
         return orig ? orig(audio_obj, frames) : 0.0f;
     }
 
-    struct SavedStereoGain {
-        uint8_t* voice;
-        float cur_l;
-        float aim_l;
-        float alpha_l;
-        float cur_r;
-        float aim_r;
-        float alpha_r;
-    };
-    SavedStereoGain saved[32];
-    uint32_t saved_n = 0u;
     const float mul = dt_eng_mod::stock_voice_gain_multiplier(mode, true);
+    uint32_t matched_mask = 0u;
+    uint8_t* v_beg = nullptr;
+    size_t count = 0u;
 
     auto* base = static_cast<uint8_t*>(audio_obj);
-    auto* v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
+    v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
     auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
     if (v_beg && v_end > v_beg) {
-        size_t count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
-        if (count > 32u) count = 32u;
+        count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
+        if (count > kMaxStockMirrors) count = kMaxStockMirrors;
         for (size_t i = 0; i < count; ++i) {
-            uint8_t* v = v_beg + i * g_build->voice_stride;
-            if (!read_voice_profile_locked(v)) continue;
-            auto* cur_l = reinterpret_cast<float*>(v + 0x3Cu);
-            auto* aim_l = reinterpret_cast<float*>(v + 0x40u);
-            auto* alp_l = reinterpret_cast<const float*>(v + 0x44u);
-            auto* cur_r = reinterpret_cast<float*>(v + 0x48u);
-            auto* aim_r = reinterpret_cast<float*>(v + 0x4Cu);
-            auto* alp_r = reinterpret_cast<const float*>(v + 0x50u);
-            saved[saved_n++] = {v, *cur_l, *aim_l, *alp_l, *cur_r, *aim_r, *alp_r};
-            *cur_l *= mul;
-            *aim_l *= mul;
-            *cur_r *= mul;
-            *aim_r *= mul;
+            const uint8_t* v = v_beg + i * g_build->voice_stride;
+            if (read_voice_profile_locked(v) != nullptr) {
+                matched_mask |= (1u << static_cast<uint32_t>(i));
+            }
         }
     }
+
+    g_mix_voices_base = v_beg;
+    g_mix_voice_count = count;
+    g_mix_matched_mask = matched_mask;
+    g_mix_active_scale = mul;
 
     const float peak = orig ? orig(audio_obj, frames) : 0.0f;
 
-    // Restore unscaled gains while advancing cur_l/cur_r identically to stock per-sample smoothing
-    // so Blend never freezes fades/zippers and Replace stays click-free if toggled back to Blend.
-    const int n_steps = (frames > 0 && frames <= 512) ? frames : 32;
-    for (uint32_t i = 0; i < saved_n; ++i) {
-        uint8_t* v = saved[i].voice;
-        auto* cur_l = reinterpret_cast<float*>(v + 0x3Cu);
-        auto* aim_l = reinterpret_cast<float*>(v + 0x40u);
-        auto* cur_r = reinterpret_cast<float*>(v + 0x48u);
-        auto* aim_r = reinterpret_cast<float*>(v + 0x4Cu);
-        if (mul > 1e-4f) {
-            const float inv_mul = 1.0f / mul;
-            const float ul = (*cur_l) * inv_mul;
-            const float ur = (*cur_r) * inv_mul;
-            *cur_l = dt_eng::isfinite_f(ul) ? ul : saved[i].cur_l;
-            *cur_r = dt_eng::isfinite_f(ur) ? ur : saved[i].cur_r;
-        } else {
-            const float al = dt_eng::clampf(saved[i].alpha_l, 0.0f, 1.0f);
-            const float ar = dt_eng::clampf(saved[i].alpha_r, 0.0f, 1.0f);
-            float cl = saved[i].cur_l;
-            float cr = saved[i].cur_r;
-            for (int f = 0; f < n_steps; ++f) {
-                cl += (saved[i].aim_l - cl) * al;
-                cr += (saved[i].aim_r - cr) * ar;
-            }
-            *cur_l = cl;
-            *cur_r = cr;
-        }
-        *aim_l = saved[i].aim_l;
-        *aim_r = saved[i].aim_r;
-    }
+    g_mix_active_scale = 1.0f;
+    g_mix_matched_mask = 0u;
+    g_mix_voices_base = nullptr;
+    g_mix_voice_count = 0u;
     return peak;
 }
 
@@ -678,93 +776,123 @@ bool WIN_ABI hook_audio_set_get_callback(void* stream, void* callback, void* use
     return orig ? orig(stream, callback, userdata) : false;
 }
 
+void clear_stock_mirror_slots() {
+    for (uint32_t i = 0; i < kMaxStockMirrors; ++i) {
+        if (g_stock_mirror_handles[i] != 0u) {
+            g_pool.release_voice(g_stock_mirror_handles[i]);
+            g_stock_mirror_handles[i] = 0u;
+        }
+        g_stock_mirror_keys[i] = 0u;
+        g_stock_mirror_prof[i] = nullptr;
+        g_stock_mirror_seen_frame[i] = 0u;
+        g_stock_mirror_prev_running[i] = 0u;
+    }
+}
+
 void sync_stock_mirror_voices(float dt) {
     void* audio_obj = __atomic_load_n(&g_stock_audio_obj, __ATOMIC_ACQUIRE);
     if (g_pool.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY || !audio_obj
         || !g_audio_mutex_lock || !g_audio_mutex_unlock || g_build->off_audio_voices == 0u) {
-        for (uint32_t i = 0; i < 16u; ++i) {
-            if (g_stock_mirror_handles[i] != 0u) {
-                g_pool.release_voice(g_stock_mirror_handles[i]);
-                g_stock_mirror_handles[i] = 0u;
-                g_stock_mirror_keys[i] = 0u;
-                g_stock_mirror_prof[i] = nullptr;
-            }
-        }
+        clear_stock_mirror_slots();
         return;
     }
 
-    struct StockMirrorSnap {
-        uintptr_t key;
-        const char* prof_id;
-        float rpm;
-        float load;
-        float gain;
-    };
-    StockMirrorSnap snaps[16];
     uint32_t snap_n = 0u;
+    float stock_dist_ref = 18.0f;
+    float stock_pan_width = 0.8f;
 
     auto* base = static_cast<uint8_t*>(audio_obj);
     void* mutex_ptr = base + g_build->off_audio_mutex;
     if (g_audio_mutex_lock(mutex_ptr) == 0) {
+        const float dr = *reinterpret_cast<const float*>(base + 0x24u);
+        const float pw = *reinterpret_cast<const float*>(base + 0x2Cu);
+        if (dt_eng::isfinite_f(dr) && dr > 0.5f && dr < 200.0f) stock_dist_ref = dr;
+        if (dt_eng::isfinite_f(pw) && pw > 0.05f && pw <= 1.0f) stock_pan_width = pw;
+
+        const bool any_in_cab = (base[0xEF0Cu] != 0u);
+        const int32_t cab_voice_idx = *reinterpret_cast<const int32_t*>(base + 0xEF10u);
+
         auto* v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
         auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
         if (v_beg && v_end > v_beg) {
             size_t count = static_cast<size_t>(v_end - v_beg) / g_build->voice_stride;
-            if (count > 32u) count = 32u;
-            for (size_t i = 0; i < count && snap_n < 16u; ++i) {
+            if (count > kMaxStockMirrors) count = kMaxStockMirrors;
+            for (size_t i = 0; i < count && snap_n < kMaxStockMirrors; ++i) {
                 const uint8_t* v = v_beg + i * g_build->voice_stride;
                 const char* prof_id = read_voice_profile_locked(v);
                 if (!prof_id) continue;
+                const uintptr_t key = *reinterpret_cast<const uintptr_t*>(v + 0x00u);
                 const float rpm = *reinterpret_cast<const float*>(v + 0x54u);
                 const float load = *reinterpret_cast<const float*>(v + 0x60u);
+                const float running_f = *reinterpret_cast<const float*>(v + 0xD0u);
                 const float aim_l = *reinterpret_cast<const float*>(v + 0x40u);
                 const float aim_r = *reinterpret_cast<const float*>(v + 0x4Cu);
-                const float gain = (aim_l > aim_r) ? aim_l : aim_r;
-                if (!(rpm >= 50.0f) || !(gain > 0.001f)) continue;
-                // Key by stable owning Machine* (+0x00) instead of reallocating std::vector element pointer.
-                uintptr_t key = *reinterpret_cast<const uintptr_t*>(v + 0x00u);
-                if (key == 0u) {
-                    key = static_cast<uintptr_t>(*reinterpret_cast<const uint32_t*>(v + 0x1A20u)) | 1u;
+                const bool in_cab = any_in_cab && (cab_voice_idx == static_cast<int32_t>(i));
+                const bool running = dt_eng::isfinite_f(running_f) && (running_f > 0.5f);
+                const float atten_sq = aim_l * aim_l + aim_r * aim_r;
+                const float atten = dt_eng::isfinite_f(atten_sq) ? dt_eng::sqrtf_fast(atten_sq) : 0.0f;
+                // Keep mirror alive while audible & either running or spinning down so stop transitions fire cleanly.
+                if ((!running && !(rpm >= 50.0f)) || (!in_cab && !(atten > 0.001f))) continue;
+
+                float pan_sin = 0.0f;
+                if (!in_cab && atten_sq > 1e-6f) {
+                    pan_sin = dt_eng::clampf(
+                        (aim_r * aim_r - aim_l * aim_l) / (atten_sq * stock_pan_width),
+                        -1.0f,
+                        1.0f
+                    );
                 }
-                snaps[snap_n++] = {key, prof_id, rpm, load, gain};
+                g_mirror_snaps[snap_n++] = {
+                    key, prof_id, rpm, load, atten, pan_sin,
+                    static_cast<uint8_t>(in_cab ? 1u : 0u),
+                    static_cast<uint8_t>(running ? 1u : 0u),
+                    {0u, 0u}
+                };
             }
         }
         g_audio_mutex_unlock(mutex_ptr);
     }
 
     // Pass 1: Match existing mirror keys & mark active this frame.
-    int32_t snap_slot[16];
     for (uint32_t i = 0; i < snap_n; ++i) {
-        snap_slot[i] = -1;
-        for (int s = 0; s < 16; ++s) {
-            if (g_stock_mirror_handles[s] != 0u && g_stock_mirror_keys[s] == snaps[i].key) {
-                snap_slot[i] = s;
+        g_mirror_snap_slot[i] = -1;
+        for (uint32_t s = 0; s < kMaxStockMirrors; ++s) {
+            if (g_stock_mirror_handles[s] != 0u && g_stock_mirror_keys[s] == g_mirror_snaps[i].key) {
+                g_mirror_snap_slot[i] = static_cast<int32_t>(s);
                 g_stock_mirror_seen_frame[s] = g_frame_seq;
-                if (g_stock_mirror_prof[s] != snaps[i].prof_id) {
-                    g_pool.set_voice_profile(g_stock_mirror_handles[s], snaps[i].prof_id);
-                    g_stock_mirror_prof[s] = snaps[i].prof_id;
+                if (g_stock_mirror_prof[s] != g_mirror_snaps[i].prof_id) {
+                    g_pool.set_voice_profile(g_stock_mirror_handles[s], g_mirror_snaps[i].prof_id);
+                    g_stock_mirror_prof[s] = g_mirror_snaps[i].prof_id;
                 }
                 break;
             }
         }
     }
 
-    // Pass 2: Sweep disappeared/stale mirrors BEFORE acquiring new slots so reallocations/swaps never exhaust the 16-slot table.
-    for (int s = 0; s < 16; ++s) {
+    // Pass 2: Sweep disappeared/stale mirrors BEFORE acquiring new slots so reallocations/swaps never exhaust the 32-slot table.
+    for (uint32_t s = 0; s < kMaxStockMirrors; ++s) {
         if (g_stock_mirror_handles[s] != 0u && g_stock_mirror_seen_frame[s] != g_frame_seq) {
             g_pool.release_voice(g_stock_mirror_handles[s]);
             g_stock_mirror_handles[s] = 0u;
             g_stock_mirror_keys[s] = 0u;
             g_stock_mirror_prof[s] = nullptr;
+            g_stock_mirror_prev_running[s] = 0u;
         }
     }
 
+    // Camera horizontal basis from listener_yaw (matches Dirt Town camera & engine_voice_pool stereo basis).
+    const float rx = dt_eng::cosf_fast(g_pool.listener_yaw);
+    const float rz = dt_eng::sinf_fast(g_pool.listener_yaw);
+    const float fx = dt_eng::sinf_fast(g_pool.listener_yaw);
+    const float fz = -dt_eng::cosf_fast(g_pool.listener_yaw);
+
     // Pass 3: Acquire slots for newly seen machines and update all active mirrors.
     for (uint32_t i = 0; i < snap_n; ++i) {
-        const auto& sn = snaps[i];
-        int32_t slot = snap_slot[i];
+        const auto& sn = g_mirror_snaps[i];
+        int32_t slot = g_mirror_snap_slot[i];
+        bool newly_acquired = false;
         if (slot < 0) {
-            for (int s = 0; s < 16; ++s) {
+            for (uint32_t s = 0; s < kMaxStockMirrors; ++s) {
                 if (g_stock_mirror_handles[s] == 0u) {
                     uint32_t h = g_pool.acquire_voice(sn.prof_id, true, sn.key);
                     if (h != 0u) {
@@ -772,33 +900,53 @@ void sync_stock_mirror_voices(float dt) {
                         g_stock_mirror_prof[s] = sn.prof_id;
                         g_stock_mirror_handles[s] = h;
                         g_stock_mirror_seen_frame[s] = g_frame_seq;
-                        slot = s;
+                        g_stock_mirror_prev_running[s] = sn.running;
+                        slot = static_cast<int32_t>(s);
+                        newly_acquired = true;
                     }
                     break;
                 }
             }
         }
         if (slot >= 0) {
-            float est_dist = 0.0f;
-            if (sn.gain < 0.90f) {
-                const float g_clamped = dt_eng::clampf(sn.gain, 0.015f, 0.90f);
-                const float inv_minus_one = (1.0f / g_clamped) - 1.0f;
-                est_dist = dt_eng::clampf(3.0f + dt_eng::sqrtf_fast(inv_minus_one / 0.0032f), 0.0f, 120.0f);
-            }
+            const uint32_t uslot = static_cast<uint32_t>(slot);
+            const uint32_t h = g_stock_mirror_handles[uslot];
+            const uint8_t prev_run = g_stock_mirror_prev_running[uslot];
+            g_stock_mirror_prev_running[uslot] = sn.running;
+
             DtEngineVoiceInput in{};
             in.dt = dt;
             in.throttle = dt_eng::clampf(sn.load, 0.0f, 1.0f);
             in.external_load = dt_eng::clampf(sn.load * 0.8f, 0.0f, 1.0f);
             in.surface_gravel = 0.0f;
-            in.world_pos[0] = g_pool.listener_pos[0] + est_dist;
-            in.world_pos[1] = g_pool.listener_pos[1];
-            in.world_pos[2] = g_pool.listener_pos[2];
+            if (sn.in_cab != 0u) {
+                in.cab_camera = 1u;
+                in.world_pos[0] = g_pool.listener_pos[0];
+                in.world_pos[1] = g_pool.listener_pos[1];
+                in.world_pos[2] = g_pool.listener_pos[2];
+            } else {
+                in.cab_camera = 0u;
+                const float a_clamped = dt_eng::clampf(sn.atten, 0.02f, 1.0f);
+                const float est_dist = dt_eng::clampf(stock_dist_ref * ((1.0f / a_clamped) - 1.0f), 0.0f, 130.0f);
+                const float cos_fwd = dt_eng::sqrtf_fast(dt_eng::clampf(1.0f - sn.pan_sin * sn.pan_sin, 0.0f, 1.0f));
+                in.world_pos[0] = g_pool.listener_pos[0] + rx * (est_dist * sn.pan_sin) + fx * (est_dist * cos_fwd);
+                in.world_pos[1] = g_pool.listener_pos[1];
+                in.world_pos[2] = g_pool.listener_pos[2] + rz * (est_dist * sn.pan_sin) + fz * (est_dist * cos_fwd);
+            }
             in.override_rpm = sn.rpm;
             in.override_speed_mps = -1.0f;
             in.gear_mode = 2u;
-            in.running_hint = 1u;
+            in.running_hint = sn.running;
             in.active = 1u;
-            g_pool.update_voice(g_stock_mirror_handles[slot], in);
+            g_pool.update_voice(h, in);
+
+            if (!newly_acquired) {
+                if (prev_run == 0u && sn.running != 0u) {
+                    g_pool.trigger_oneshot(h, DT_ENG_SHOT_START, 0.85f);
+                } else if (prev_run != 0u && sn.running == 0u) {
+                    g_pool.trigger_oneshot(h, DT_ENG_SHOT_STOP, 0.80f);
+                }
+            }
         }
     }
 }
@@ -814,18 +962,19 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     if (world != g_last_world) {
         g_last_world = world;
         g_pool.reset_stock_mirrors();
-        for (int s = 0; s < 16; ++s) {
-            g_stock_mirror_keys[s] = 0u;
-            g_stock_mirror_prof[s] = nullptr;
-            g_stock_mirror_handles[s] = 0u;
-        }
+        g_pool.reset_listener_velocity();
+        clear_stock_mirror_slots();
     }
 
     ++g_frame_seq;
     if (camera) {
-        g_pool.listener_pos[0] = static_cast<float>(camera->pos_x);
-        g_pool.listener_pos[1] = static_cast<float>(camera->pos_y);
-        g_pool.listener_pos[2] = static_cast<float>(camera->pos_z);
+        g_pool.set_listener_pose(
+            static_cast<float>(camera->pos_x),
+            static_cast<float>(camera->pos_y),
+            static_cast<float>(camera->pos_z),
+            camera->yaw,
+            dt
+        );
     }
 
     g_pool.game_master_volume = read_game_master_volume();
@@ -833,11 +982,11 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     const bool muted_now = menu_open || g_window_minimized || is_stock_audio_muted();
     g_pool.runtime_muted = muted_now;
 
-    if (!muted_now) {
+    if (!muted_now && !g_pool.settings.muted) {
         sync_stock_mirror_voices(dt);
         pump_audio_stream();
     } else {
-        g_pool.smoothed_master_gain = 0.0f;
+        clear_audio_stream_buffer();
     }
 }
 
@@ -910,7 +1059,57 @@ void on_mod_settings_ui(float row_height, void*) {
         g_ui_set_cursor({lbl_pos.x, lbl_pos.y + line_h});
     }
 
-    if (dirty) save_config();
+    // Compact LayerMixControls trims (cycle 100% -> 130% -> 60% -> 0% -> 100%)
+    auto cycle_trim = [](float v) -> float {
+        if (v < 0.30f) return 1.00f;
+        if (v < 0.80f) return 0.00f;
+        if (v < 1.15f) return 1.30f;
+        return 0.60f;
+    };
+    auto make_trim_btn = [&](const char* prefix, float val, const char* id_tag) {
+        g_ui_label_buf[0] = '\0';
+        cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), prefix);
+        append_u32(g_ui_label_buf, sizeof(g_ui_label_buf), static_cast<uint32_t>(dt_eng::clampf(val, 0.0f, 2.0f) * 100.0f + 0.5f));
+        cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), "%###");
+        cstr_append(g_ui_label_buf, sizeof(g_ui_label_buf), id_tag);
+        return g_ui_paper_button(g_ui_label_buf, 0u, 0u, 0.85f, nullptr);
+    };
+
+    DtEngineLayerMix lm = g_pool.get_layer_mix();
+    bool lm_changed = false;
+    if (make_trim_btn("Eng ", lm.combustion_gain, "eng_lm_comb")) {
+        lm.combustion_gain = cycle_trim(lm.combustion_gain);
+        lm_changed = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (make_trim_btn("Trb ", lm.turbo_gain, "eng_lm_trb")) {
+        lm.turbo_gain = cycle_trim(lm.turbo_gain);
+        lm_changed = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (make_trim_btn("Cvt ", lm.cvt_gain, "eng_lm_cvt")) {
+        lm.cvt_gain = cycle_trim(lm.cvt_gain);
+        lm_changed = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (make_trim_btn("Sht ", lm.shots_gain, "eng_lm_sht")) {
+        lm.shots_gain = cycle_trim(lm.shots_gain);
+        lm_changed = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Reset Mix###eng_lm_rst", 0u, 0u, 0.85f, nullptr)) {
+        lm = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        lm_changed = true;
+    }
+    if (lm_changed) {
+        g_pool.set_layer_mix(lm);
+        dirty = true;
+    }
+
+    if (dirty) {
+        if (g_pool.settings.muted) clear_audio_stream_buffer();
+        save_config();
+    }
 }
 
 // ============================================================================
@@ -927,14 +1126,29 @@ uint8_t svc_set_voice_profile(uint32_t handle, const char* profile_id) {
 }
 uint8_t svc_register_custom_bank(const char* profile_id, const char* bank_dir_utf8, const DtEngineVoiceConfig* cfg) {
     if (!profile_id || !profile_id[0] || !cfg) return 0u;
-    if (g_pool.profile_count >= dt_eng_mod::kMaxEngineProfiles || g_pool.find_profile_index(profile_id) >= 0) {
+    const int32_t existing = g_pool.find_profile_index(profile_id);
+    const bool has_dir = (bank_dir_utf8 != nullptr && bank_dir_utf8[0] != '\0');
+    if (existing >= 0) {
+        // Only allow upgrading an existing profile whose bank is not yet loaded when a real bank_dir is supplied.
+        if (g_pool.profiles[existing].bank.loaded || !has_dir) return 0u;
+    } else if (g_pool.profile_count >= dt_eng_mod::kMaxEngineProfiles) {
         return 0u;
     }
+
+    const uint32_t alloc_mark = g_owned_alloc_count;
     const dt_eng_mod::EngineWavBank* ptr = nullptr;
-    if (bank_dir_utf8 && bank_dir_utf8[0] && load_bank_from_dir(bank_dir_utf8, g_custom_bank_scratch)) {
+    if (has_dir) {
+        if (!load_bank_from_dir(bank_dir_utf8, g_custom_bank_scratch)) {
+            rollback_owned_allocs(alloc_mark);
+            return 0u;
+        }
         ptr = &g_custom_bank_scratch;
     }
-    return g_pool.register_custom_profile(profile_id, bank_dir_utf8, *cfg, ptr) ? 1u : 0u;
+    if (!g_pool.register_custom_profile(profile_id, bank_dir_utf8, *cfg, ptr)) {
+        rollback_owned_allocs(alloc_mark);
+        return 0u;
+    }
+    return 1u;
 }
 void svc_update_voice(uint32_t handle, const DtEngineVoiceInput* input) {
     if (input) g_pool.update_voice(handle, *input);
@@ -950,16 +1164,29 @@ uint32_t svc_get_profile_count() { return g_pool.profile_count; }
 const char* svc_get_profile_id(uint32_t index) {
     return (index < g_pool.profile_count && g_pool.profiles[index].valid) ? g_pool.profiles[index].id : nullptr;
 }
-void svc_set_master_gain(float gain) { g_pool.settings.master_gain = dt_eng::clampf(gain, 0.0f, 1.5f); }
+void svc_set_master_gain(float gain) {
+    g_pool.settings.master_gain = dt_eng::clampf(gain, 0.0f, 1.5f);
+    save_config();
+}
 float svc_get_master_gain() { return g_pool.settings.master_gain; }
 void svc_set_stock_mode(uint32_t mode) {
-    if (mode <= DT_ENG_STOCK_REPLACE) {
-        g_pool.settings.stock_mode = mode;
-        __atomic_store_n(&g_stock_mode_atomic, mode, __ATOMIC_RELEASE);
-    }
+    if (mode > DT_ENG_STOCK_REPLACE) return;
+    const uint32_t eff = (g_build->audio_mix_block_site == 0u) ? DT_ENG_STOCK_CUSTOM_ONLY : mode;
+    g_pool.settings.stock_mode = eff;
+    __atomic_store_n(&g_stock_mode_atomic, eff, __ATOMIC_RELEASE);
+    save_config();
 }
 uint32_t svc_get_stock_mode() { return g_pool.settings.stock_mode; }
 uint32_t svc_get_active_voice_count() { return g_pool.count_in_use_voices(); }
+void svc_set_layer_mix(const DtEngineLayerMix* mix) {
+    if (!mix) return;
+    g_pool.set_layer_mix(*mix);
+    save_config();
+}
+void svc_get_layer_mix(DtEngineLayerMix* out_mix) {
+    if (!out_mix) return;
+    *out_mix = g_pool.get_layer_mix();
+}
 
 const DtEngineSoundsApi g_service_vtable = {
     DT_ENGINE_SOUNDS_API_VERSION,
@@ -978,6 +1205,8 @@ const DtEngineSoundsApi g_service_vtable = {
     svc_set_stock_mode,
     svc_get_stock_mode,
     svc_get_active_voice_count,
+    svc_set_layer_mix,
+    svc_get_layer_mix,
 };
 
 } // namespace
@@ -1016,6 +1245,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_sdl_put_audio = reinterpret_cast<SdlPutAudioDataFn>(api->resolve_rva(0x135E730u + td));
     g_sdl_resume_audio = reinterpret_cast<SdlResumeAudioFn>(api->resolve_rva(0x135EBE0u + td));
     g_sdl_get_queued = reinterpret_cast<SdlGetAudioQueuedFn>(api->resolve_rva(0x135CB00u + td));
+    g_sdl_clear_audio = reinterpret_cast<SdlClearAudioFn>(api->resolve_rva(0x135BF40u + td));
     g_sdl_destroy_audio = reinterpret_cast<SdlDestroyAudioFn>(api->resolve_rva(0x135C3D0u + td));
 
     g_sdl_load_file_slot = reinterpret_cast<SdlLoadFileFn*>(api->resolve_rva(0x1AE62B8u + sd));
@@ -1069,6 +1299,23 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         );
         if (rc != DT_MOD_OK) return rc;
     }
+    if (g_build->sample_engine_target != 0u) {
+        rc = api->hook_call(
+            g_build->sample_engine_sites[0], g_build->sample_engine_target,
+            reinterpret_cast<void*>(&hook_sample_engine), &g_orig_sample_engine
+        );
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(
+            g_build->sample_engine_sites[1], g_build->sample_engine_target,
+            reinterpret_cast<void*>(&hook_sample_engine), nullptr
+        );
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(
+            g_build->sample_engine_sites[2], g_build->sample_engine_target,
+            reinterpret_cast<void*>(&hook_sample_engine), nullptr
+        );
+        if (rc != DT_MOD_OK) return rc;
+    }
 
     if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {
         api->register_mod_settings_section("ENGINE SOUNDS", &on_mod_settings_ui, nullptr);
@@ -1080,7 +1327,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     if (api->log) {
-        api->log(DT_LOG_INFO, kLogTag, "Dirt Town Engine Sounds Mod v0.1.0 initialized (10 profiles, 24 voices, dt.engine_sounds v1)");
+        api->log(DT_LOG_INFO, kLogTag, "Dirt Town Engine Sounds Mod v0.2.0 initialized (11 profiles, 40 stereo 3D voices, dt.engine_sounds v1)");
     }
     return DT_MOD_OK;
 }

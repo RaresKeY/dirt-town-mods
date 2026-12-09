@@ -14,16 +14,21 @@ from pathlib import Path
 import shutil
 import sys
 
-BUILD_ID = "27140130"
-STOCK_EXE_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+SUPPORTED_BUILDS = {
+    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": "27184849",
+    "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": "27140130",
+}
 MOD_ID = "tow-optimization"
 DLL_NAME = "tow_optimization.dll"
 HERE = Path(__file__).resolve().parent
 
 
 def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -38,8 +43,10 @@ def cmd_install(game_dir: Path) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
-    if sha256_file(exe) != STOCK_EXE_SHA256:
-        raise ValueError(f"Expected stock Dirt Town Steam build {BUILD_ID} dirttown.exe")
+    exe_sha = sha256_file(exe)
+    if exe_sha not in SUPPORTED_BUILDS:
+        builds = ", ".join(SUPPORTED_BUILDS.values())
+        raise ValueError(f"Expected stock Dirt Town Steam build ({builds}) dirttown.exe")
     dll_src = HERE / DLL_NAME
     manifest_src = HERE / "mod.json"
     if not dll_src.is_file() or not manifest_src.is_file():
@@ -66,8 +73,9 @@ def cmd_status(game_dir: Path) -> None:
     exe = game_dir / "dirttown.exe"
     if not exe.is_file():
         raise ValueError(f"dirttown.exe not found in {game_dir}")
+    build_id = SUPPORTED_BUILDS.get(sha256_file(exe))
     print(f"Game folder : {game_dir}")
-    print(f"dirttown.exe: {'stock build ' + BUILD_ID if sha256_file(exe) == STOCK_EXE_SHA256 else 'other build'}")
+    print(f"dirttown.exe: {'stock build ' + build_id if build_id else 'other build'}")
     print(f"Runtime host: {'version.dll present' if (game_dir / 'version.dll').is_file() else 'missing (install Native Mod Loader)'}")
     print(f"Tow plugin  : {'installed' if (game_dir / 'mods' / MOD_ID / DLL_NAME).is_file() else 'not installed'}")
 

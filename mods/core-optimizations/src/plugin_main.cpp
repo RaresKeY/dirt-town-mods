@@ -132,7 +132,7 @@ bool env_flag_enabled(const char* name) {
 } // namespace dt_core_opt
 
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
-    if (!api || api->api_version != DT_HOST_API_VERSION)
+    if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, hook_jump))
         return DT_MOD_ERR_INVALID_ARG;
     bool is_27184849 = false;
     if (dt_core_opt::str_eq(api->exe_sha256, dt_core_opt::kBuild27184849Sha)) {

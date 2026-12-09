@@ -1209,10 +1209,12 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return rc;
     }
 
-    core_log(
-        "cpu_sim_opt initialized (FastDiv32 + O(1) ShadowEditIndex, fused Ground layers, "
-        "512-slot epoch SoilStencilCache, 128-slot ModelPartCache, save buffer pre-reserve)"
-    );
+    if (g_core_ctx.verbose) {
+        core_log(
+            "cpu_sim_opt initialized (FastDiv32 + O(1) ShadowEditIndex, fused Ground layers, "
+            "512-slot epoch SoilStencilCache, 128-slot ModelPartCache, save buffer pre-reserve)"
+        );
+    }
     return DT_MOD_OK;
 }
 

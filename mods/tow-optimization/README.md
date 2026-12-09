@@ -35,7 +35,7 @@ Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, M
 
 ## Install
 
-- **Via Native Mod Loader (Recommended)**: Click **Import Mod ZIP…**, select `dirt-town-tow-optimization-0.3.0-b27140130.zip`, check **Dirt Town Tow-Chain Optimization**, and click **Apply Mods to Steam**.
+- **Via Native Mod Loader (Recommended)**: Click **Import Mod ZIP…**, select `dirt-town-tow-optimization-0.4.0-b27184849.zip`, check **Dirt Town Tow-Chain Optimization**, and click **Apply Mods to Steam**.
 - **Standalone CLI** (requires `version.dll` from Native Mod Loader):
   ```bash
   python3 install.py install "/path/to/Dirt Town"

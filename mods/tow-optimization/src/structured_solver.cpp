@@ -650,13 +650,11 @@ __attribute__((noinline)) void compute_schur_general(StructuredSystem* sys,
         }
 
         if (dirty_chunk > 0) {
-            __atomic_fetch_add(&dt_chain_state.schur_chunks_reused,
-                               static_cast<uint64_t>(dirty_chunk), __ATOMIC_RELAXED);
+            DT_TOW_STAT_ADD(schur_chunks_reused, static_cast<uint64_t>(dirty_chunk));
         }
         const int32_t recomputed = num_chunks - dirty_chunk;
         if (recomputed > 0) {
-            __atomic_fetch_add(&dt_chain_state.schur_chunks_computed,
-                               static_cast<uint64_t>(recomputed), __ATOMIC_RELAXED);
+            DT_TOW_STAT_ADD(schur_chunks_computed, static_cast<uint64_t>(recomputed));
         }
 
         for (int32_t p = dirty_chunk; p < num_chunks; ++p) {
@@ -694,7 +692,7 @@ __attribute__((noinline)) void compute_schur_general(StructuredSystem* sys,
             }
         }
     } else {
-        __atomic_fetch_add(&dt_chain_state.schur_fallback_calls, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(schur_fallback_calls, 1u);
         compute_schur_direct_avx(W, C_active, first_nz, dof_b, dof_n, S);
     }
 }
@@ -702,7 +700,7 @@ __attribute__((noinline)) void compute_schur_general(StructuredSystem* sys,
 // Dedicated fused single-pass B == 1 (dof_b == 6) forward transform W = B L^{-T} + 6x6 Gram G = W W^T
 // with slack-segment zero-skip (zero spinlock, zero 14.6 KB stack array, 1 pass over dirty suffix!).
 inline void factor_schur_b1_fused(StructuredSystem* sys, int32_t start_node) noexcept {
-    __atomic_fetch_add(&dt_chain_state.factor_b1_fast_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(factor_b1_fast_calls, 1u);
     const int32_t N = sys->N;
     const int32_t dof_n = sys->dof_n;
     const double* L_diag = sys->L_diag.begin;
@@ -767,7 +765,9 @@ inline void factor_schur_b1_fused(StructuredSystem* sys, int32_t start_node) noe
             }
         }
 
+#ifdef DT_TOW_TELEMETRY
         uint64_t slack_skipped = 0u;
+#endif
         for (int32_t i = ib; i < N; ++i) {
             const size_t col = static_cast<size_t>(i) * 3;
             const bool has_sub = (i > 0) && prev_nz && !block9_is_zero(L_sub + static_cast<size_t>(i - 1) * 9);
@@ -783,7 +783,9 @@ inline void factor_schur_b1_fused(StructuredSystem* sys, int32_t start_node) noe
                 }
                 if (!any_b) {
                     prev_nz = false;
+#ifdef DT_TOW_TELEMETRY
                     ++slack_skipped;
+#endif
                     continue;
                 }
             }
@@ -831,9 +833,11 @@ inline void factor_schur_b1_fused(StructuredSystem* sys, int32_t start_node) noe
                 }
             }
         }
+#ifdef DT_TOW_TELEMETRY
         if (slack_skipped > 0u) {
-            __atomic_fetch_add(&dt_chain_state.factor_slack_nodes_skipped, slack_skipped, __ATOMIC_RELAXED);
+            DT_TOW_STAT_ADD(factor_slack_nodes_skipped, slack_skipped);
         }
+#endif
     }
 
     // S = C_active - G (symmetric 6x6).
@@ -921,7 +925,7 @@ extern "C" {
 // Eliminates ~70% redundant memset bandwidth (~350-850 KB/call), vectorizes reciprocals,
 // skips zero-Jacobian dummy rows, and preserves caller ProblemDesc vector capacities via swap.
 DT_MS_ABI void dt_chain_build_base(StructuredSystem* sys, ProblemDesc* desc) {
-    __atomic_fetch_add(&dt_chain_state.build_base_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(build_base_calls, 1u);
     invalidate_schur_slot(sys);
 
     // 1. Exact pointer-swap of ProblemDesc (matches stock 0x14132c395..0x14132c830).
@@ -1161,7 +1165,7 @@ DT_MS_ABI void dt_chain_build_base(StructuredSystem* sys, ProblemDesc* desc) {
 DT_MS_ABI uint8_t dt_chain_factor_active(StructuredSystem* sys,
                                               const RawVec<uint8_t>* active,
                                               int32_t start_node) {
-    __atomic_fetch_add(&dt_chain_state.factor_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(factor_calls, 1u);
 
     const int32_t N = sys->N;
     const int32_t dof_n = sys->dof_n;
@@ -1510,7 +1514,7 @@ DT_MS_ABI uint8_t dt_chain_solve_active_linear(StructuredSystem* sys,
                                                     RawVec<double>* x_out,
                                                     RawVec<double>* body_imp_out,
                                                     int32_t* refactor_count_io) {
-    __atomic_fetch_add(&dt_chain_state.solve_linear_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(solve_linear_calls, 1u);
 
     const int32_t N = sys->N;
     const int32_t M = sys->M;
@@ -2050,7 +2054,7 @@ inline double exact_line_search_1d(StructuredSystem* sys,
                                    const RawVec<double>* x_trial,
                                    const RawVec<double>* imp_trial,
                                    const RawVec<double>* g_trial) noexcept {
-    __atomic_fetch_add(&dt_chain_state.line_search_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(line_search_calls, 1u);
 
     const int32_t N = sys->N;
     const int32_t M = sys->M;
@@ -2263,7 +2267,7 @@ inline double exact_line_search_1d(StructuredSystem* sys,
 
     // 5. Cancellation-guarded Pass 2: skip full-M re-summation whenever incremental A is well-conditioned!
     if (A_cur > 0.0 && A_abs <= 16.0 * A_cur) {
-        __atomic_fetch_add(&dt_chain_state.line_search_pass2_skipped, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(line_search_pass2_skipped, 1u);
         return clamp_d(-B_cur / A_cur, alpha_lo, alpha_hi);
     }
 
@@ -2317,7 +2321,7 @@ DT_MS_ABI ActiveSetResult* dt_chain_solve_active_set(ActiveSetResult* out,
                                                      RawVec<double>* lambda_out,
                                                      double tol_abs,
                                                      int32_t max_iters) {
-    __atomic_fetch_add(&dt_chain_state.active_set_calls, 1u, __ATOMIC_RELAXED);
+    DT_TOW_STAT_ADD(active_set_calls, 1u);
 
     out->linear_solves = 0;
     out->refactor_count = 0;
@@ -2422,7 +2426,7 @@ DT_MS_ABI ActiveSetResult* dt_chain_solve_active_set(ActiveSetResult* out,
         const uint8_t ok = dt_chain_solve_active_linear(
             sys, &sys->cur_active, c_eff, &sys->trial_x, &sys->trial_body_imp, &out->refactor_count);
         out->linear_solves += 1;
-        __atomic_fetch_add(&dt_chain_state.active_set_iters, 1u, __ATOMIC_RELAXED);
+        DT_TOW_STAT_ADD(active_set_iters, 1u);
         if (ok == 0) {
             out->failed = 1;
             return out;
@@ -2460,7 +2464,7 @@ DT_MS_ABI ActiveSetResult* dt_chain_solve_active_set(ActiveSetResult* out,
             const uint8_t ok = dt_chain_solve_active_linear(
                 sys, &sys->cur_active, c_eff, &sys->trial_x, &sys->trial_body_imp, &out->refactor_count);
             out->linear_solves += 1;
-            __atomic_fetch_add(&dt_chain_state.active_set_iters, 1u, __ATOMIC_RELAXED);
+            DT_TOW_STAT_ADD(active_set_iters, 1u);
             if (ok == 0) {
                 out->failed = 1;
                 return out;

@@ -29,11 +29,18 @@ constexpr int32_t kMinScaledSendRateKbs = 4096;
 constexpr int32_t kMaxScaledSendRateKbs = 16384;
 constexpr int32_t kPerPeerSendStepKbs = 512;
 constexpr uint32_t kDefaultTargetPeers = 15u;
+constexpr int32_t kSteamCfgSendBufferSize = 9;
+constexpr int32_t kMinSteamSendBufferBytes = 4 * 1024 * 1024; // 4 MiB floor (never shrinks stock 128 MiB)
 
 struct SteamSendRateBounds {
     int32_t min_kbs;
     int32_t max_kbs;
 };
+
+// Floor-clamp Steam SendBufferSize to >= 4 MiB without ever shrinking larger buffers (e.g. stock 128 MiB).
+inline int32_t clamp_steam_send_buffer_bytes(int32_t current_bytes) {
+    return (current_bytes < kMinSteamSendBufferBytes) ? kMinSteamSendBufferBytes : current_bytes;
+}
 
 // Compute bounded Steam send rate ceiling in KB/s: >= max(requested, 4096) and <= 16384 KB/s.
 inline int32_t compute_scaled_send_rate_kbs(int32_t requested_kbs, uint32_t peer_count) {

@@ -325,6 +325,85 @@ void test_16p_tables_and_routing() {
     assert(std::fabs(tbl.extra_grain_sum(5u) - 7.25f) < 1e-6f);
 }
 
+void test_16p_hold_pairs_and_steam_ids_readers() {
+    HoldPair base_hp[kBaseSlots];
+    HoldPair ext_hp[kExtSlots];
+    for (uint32_t i = 0u; i < kBaseSlots; ++i) {
+        base_hp[i] = {-1, -1};
+        ext_hp[i] = {-1, -1};
+    }
+
+    // 16-slot write & read parity across base [0..7], extended [8..15], and OOB rejections.
+    for (uint32_t s = 0u; s < kMaxPlayers; ++s) {
+        assert(write_hold_pair_16(base_hp, ext_hp, s, {static_cast<int32_t>(100 + s), static_cast<int32_t>(s)}));
+    }
+    assert(!write_hold_pair_16(base_hp, ext_hp, 16u, {999, 9}));
+    for (uint32_t s = 0u; s < kMaxPlayers; ++s) {
+        const HoldPair hp = read_hold_pair_16(base_hp, ext_hp, s);
+        assert(hp.machine_idx == static_cast<int32_t>(100 + s));
+        assert(hp.part_idx == static_cast<int32_t>(s));
+    }
+    const HoldPair oob = read_hold_pair_16(base_hp, ext_hp, 16u);
+    assert(oob.machine_idx == -1 && oob.part_idx == -1);
+
+    // HP1: FNV-1a 64-bit state hash folds slots 8..15 identically to a single 16-slot pass.
+    constexpr uint64_t kSeed = 0xCBF29CE484222325ull;
+    const uint64_t h_base = fold_hold_pairs_hash(kSeed, base_hp, kBaseSlots);
+    const uint64_t h_split = fold_hold_pairs_hash(h_base, ext_hp, kExtSlots);
+    HoldPair all16[kMaxPlayers];
+    for (uint32_t i = 0u; i < kBaseSlots; ++i) {
+        all16[i] = base_hp[i];
+        all16[kBaseSlots + i] = ext_hp[i];
+    }
+    const uint64_t h_flat = fold_hold_pairs_hash(kSeed, all16, kMaxPlayers);
+    assert(h_split == h_flat);
+    // Changing slot 14's held part must perturb the state hash!
+    ext_hp[6] = {555, 2};
+    assert(fold_hold_pairs_hash(h_base, ext_hp, kExtSlots) != h_flat);
+
+    // HP2: Remote-hold matcher sees slots 8..15 and skips local_slot cleanly.
+    assert(any_other_slot_holds_pair(base_hp, ext_hp, 0, 555, 2));   // host sees slot 14 holding (555, 2)
+    assert(any_other_slot_holds_pair(base_hp, ext_hp, 9, 555, 2));   // slot 9 sees slot 14 holding (555, 2)
+    assert(!any_other_slot_holds_pair(base_hp, ext_hp, 14, 555, 2)); // slot 14 skips its own hold!
+    assert(!any_other_slot_holds_pair(base_hp, ext_hp, 0, 555, 3));  // mismatched part_idx -> false
+    assert(any_other_slot_holds_pair(base_hp, ext_hp, 14, 100, 0));  // slot 14 sees host slot 0 holding (100, 0)
+
+    // SID1..SID4: Ban UI/backend, net peer status lookup, and world-reload snapshot/restore across 0..15.
+    uint64_t base_sid[kBaseSlots]{};
+    uint64_t ext_sid[kExtSlots]{};
+    uint64_t snap_sid[kExtSlots]{};
+    for (uint32_t s = 0u; s < kBaseSlots; ++s) {
+        base_sid[s] = 76561198000000000ull + s;
+        ext_sid[s] = 76561198000000100ull + s;
+    }
+    ext_sid[3] = 0ull; // slot 11 empty
+
+    for (uint32_t s = 0u; s < kMaxPlayers; ++s) {
+        const uint64_t sid = read_steam_id_16(base_sid, ext_sid, s);
+        if (s == 11u) {
+            assert(sid == 0ull);
+            assert(!can_ban_slot_16(base_sid, ext_sid, static_cast<int32_t>(s)));
+        } else {
+            const uint64_t want = (s < 8u) ? (76561198000000000ull + s) : (76561198000000100ull + (s - 8u));
+            assert(sid == want);
+            assert(can_ban_slot_16(base_sid, ext_sid, static_cast<int32_t>(s)));
+        }
+    }
+    assert(read_steam_id_16(base_sid, ext_sid, 16u) == 0ull);
+    assert(!can_ban_slot_16(base_sid, ext_sid, -1));
+    assert(!can_ban_slot_16(base_sid, ext_sid, 16));
+
+    // World reload snapshot -> wipe ext_sid -> restore preserves slots 8..15 exactly.
+    snapshot_ext_steam_ids(ext_sid, snap_sid);
+    for (uint32_t i = 0u; i < kExtSlots; ++i)
+        ext_sid[i] = 0ull;
+    assert(!can_ban_slot_16(base_sid, ext_sid, 15));
+    restore_ext_steam_ids(snap_sid, ext_sid);
+    assert(can_ban_slot_16(base_sid, ext_sid, 15));
+    assert(read_steam_id_16(base_sid, ext_sid, 15u) == 76561198000000107ull);
+    assert(read_steam_id_16(base_sid, ext_sid, 11u) == 0ull);
+}
+
 void test_ext_opcodes_stock_safety() {
     assert(is_stock_safe_ext_opcode(kExtOpP2pMask16));
     assert(is_stock_safe_ext_opcode(kExtOpBedSeq16));
@@ -720,6 +799,17 @@ void test_transport_backoff_budget_and_shedding() {
         }
     }
 
+    // 1b. SendBufferSize (option 9) floor clamp: >= 4 MiB, NEVER shrinking stock 128 MiB!
+    static_assert(kSteamCfgSendBufferSize == 9, "SendBufferSize enum value must be 9");
+    static_assert(kMinSteamSendBufferBytes == 4 * 1024 * 1024, "SendBufferSize floor must be 4 MiB");
+    assert(clamp_steam_send_buffer_bytes(-1) == kMinSteamSendBufferBytes);
+    assert(clamp_steam_send_buffer_bytes(0) == kMinSteamSendBufferBytes);
+    assert(clamp_steam_send_buffer_bytes(512 * 1024) == kMinSteamSendBufferBytes);
+    assert(clamp_steam_send_buffer_bytes(kMinSteamSendBufferBytes - 1) == kMinSteamSendBufferBytes);
+    assert(clamp_steam_send_buffer_bytes(kMinSteamSendBufferBytes) == kMinSteamSendBufferBytes);
+    assert(clamp_steam_send_buffer_bytes(16 * 1024 * 1024) == 16 * 1024 * 1024);
+    assert(clamp_steam_send_buffer_bytes(128 * 1024 * 1024) == 128 * 1024 * 1024);
+
     // 2. Packet classification (0x0B ghost batch naming fixed).
     uint8_t relay_tbl[0x31]{};
     relay_tbl[0x0B - 1] = 1u;
@@ -989,6 +1079,7 @@ void run_microbenchmarks() {
 
 int main() {
     test_16p_tables_and_routing();
+    test_16p_hold_pairs_and_steam_ids_readers();
     test_ext_opcodes_stock_safety();
     test_f1_p2p_sync_and_16bit_relay_suppression();
     test_f2_bed_deposit_reconcile_and_cleanup();

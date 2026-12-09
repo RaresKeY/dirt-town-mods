@@ -21,7 +21,6 @@ DT_MS_ABI dt_chain::DVec3* dt_stock_proxy_get_support(
     if (out) *out = {{0.0, 0.0, 0.0, 0.0}};
     return out;
 }
-DT_MS_ABI void dt_stock_build_base(dt_chain::StructuredSystem*, dt_chain::ProblemDesc*) {}
 DT_MS_ABI uint8_t dt_stock_closest_point(
     const void*, const dt_chain::RawVec<dt_chain::DVec3>*,
     const dt_chain::Vec4f*, const dt_chain::Vec4f*,

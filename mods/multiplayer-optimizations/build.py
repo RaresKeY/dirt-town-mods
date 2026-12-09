@@ -11,7 +11,7 @@ import subprocess
 MOD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = MOD_DIR.parents[1]
 SRC_DIR = MOD_DIR / "src"
-SDK_DIR = REPO_ROOT / "sdk"
+SDK_DIR = MOD_DIR / "sdk" if (MOD_DIR / "sdk" / "dt_mod_api.h").is_file() else REPO_ROOT / "sdk"
 
 
 def find_tool(names: tuple[str, ...]) -> str:

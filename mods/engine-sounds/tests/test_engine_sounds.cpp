@@ -54,32 +54,56 @@ static void load_real_bank(const std::string& dir, dt_eng_mod::EngineWavBank& ba
 int main() {
     static dt_eng_mod::EngineVoicePool pool{};
     pool.init_builtin_profiles();
-    assert(pool.profile_count == 10u);
+    assert(pool.profile_count == 11u);
 
-    // 1) Verify all 10 built-in WAV banks parse cleanly from assets/audio/
+    // 1) Verify all 10 built-in WAV banks (170 WAVs) parse cleanly & bind all 11 built-in profiles
     std::vector<std::vector<uint8_t>> wav_storage;
     for (uint32_t i = 0; i < pool.profile_count; ++i) {
-        std::string dir = std::string("assets/audio/") + pool.profiles[i].id;
-        load_real_bank(dir, pool.profiles[i].bank, wav_storage);
+        if (pool.profiles[i].bank_dir[0] != '\0') {
+            const int32_t donor = pool.find_profile_index(pool.profiles[i].bank_dir);
+            assert(donor >= 0 && pool.profiles[donor].bank.loaded);
+            pool.profiles[i].bank = pool.profiles[donor].bank;
+        } else {
+            std::string dir = std::string("assets/audio/") + pool.profiles[i].id;
+            load_real_bank(dir, pool.profiles[i].bank, wav_storage);
+        }
         assert(pool.profiles[i].bank.loaded);
     }
-    std::printf("[PASS] All 10 built-in 48 kHz engine WAV banks (170 WAVs) parsed cleanly\n");
+    std::printf("[PASS] All 10 built-in 48 kHz engine WAV banks (170 WAVs) bound across 11 profiles\n");
 
-    // 2) Verify stock machine name resolution & stock gain policy
+    // 2) Verify stock machine name resolution, updated vehicle configs, & stock gain policy
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hauler_01"), "hauler_diesel"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hooklift"), "hauler_diesel"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("Dozer_Track"), "dozer_diesel"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("feeder"), "dozer_diesel"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("excavator"), "excavator_diesel"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("wheeled_crusher"), "excavator_diesel"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("screener"), "excavator_diesel"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("medium_loader"), "medium_loader"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("large_loader"), "medium_loader"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("compactor"), "medium_loader"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("tractor"), "tractor_diesel"));
+    assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("tractor_terror"), "tractor_diesel"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("truck"), "truck_v8"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("bandvagn"), "bandvagn_v6"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("dirtbike"), "dirtbike_2t"));
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("snowmobile"), "snowmobile_2t"));
+    // Verify dirtbike_2t has 6 gears matching dirtbike.toml and tractor_diesel has 4-speed PowershiftAuto (800-2300 RPM)
+    {
+        const int32_t db_idx = pool.find_profile_index("dirtbike_2t");
+        assert(db_idx >= 0 && pool.profiles[db_idx].cfg.num_gears == 6);
+        assert(pool.profiles[db_idx].cfg.drivetrain == dt_eng::DrivetrainMode::PowershiftAuto);
+        const int32_t tr_idx = pool.find_profile_index("tractor_diesel");
+        assert(tr_idx >= 0 && pool.profiles[tr_idx].cfg.num_gears == 4);
+        assert(pool.profiles[tr_idx].cfg.drivetrain == dt_eng::DrivetrainMode::PowershiftAuto);
+        assert(pool.profiles[tr_idx].cfg.idle_rpm == 800.0f && pool.profiles[tr_idx].cfg.redline_rpm == 2300.0f);
+    }
     assert(dt_eng_mod::stock_voice_gain_multiplier(DT_ENG_STOCK_CUSTOM_ONLY, true) == 1.0f);
     assert(std::fabs(dt_eng_mod::stock_voice_gain_multiplier(DT_ENG_STOCK_BLEND, true) - 0.55f) < 1e-5f);
     assert(dt_eng_mod::stock_voice_gain_multiplier(DT_ENG_STOCK_REPLACE, true) == 0.0f);
     assert(dt_eng_mod::stock_voice_gain_multiplier(DT_ENG_STOCK_REPLACE, false) == 1.0f);
 
-    // 3) Register custom third-party bank (e.g. custom Skidsteer diesel)
+    // 3) Register custom third-party bank & verify unloaded-profile upgrade + duplicate rejection
     DtEngineVoiceConfig custom_cfg{};
     custom_cfg.idle_rpm = 850.0f;
     custom_cfg.mid_anchor_rpm = 1550.0f;
@@ -101,20 +125,33 @@ int main() {
     custom_cfg.shift_cut_s = 0.16f;
     custom_cfg.load_rpm_surge = 480.0f;
     custom_cfg.has_turbo = 1u;
-    assert(pool.register_custom_profile("skidsteer_custom", "", custom_cfg, &pool.profiles[3].bank));
-    assert(!pool.register_custom_profile("skidsteer_custom", "", custom_cfg, nullptr)); // Duplicate rejected
-    assert(pool.profile_count == 11u);
+    // Register placeholder unloaded profile, acquire a voice, then upgrade cleanly with a loaded bank!
+    assert(pool.register_custom_profile("skidsteer_custom", "", custom_cfg, nullptr));
+    assert(pool.profile_count == 12u);
+    uint32_t h_upgrade = pool.acquire_voice("skidsteer_custom");
+    assert(h_upgrade != 0u);
+    uint32_t uslot = 0u, ugen = 0u;
+    assert(dt_eng_mod::EngineVoicePool::decode_handle(h_upgrade, uslot, ugen));
+    assert(pool.voices[uslot].mixer.idle_ext.clip.samples == nullptr);
+    // Upgrade existing unloaded profile -> succeeds and rebinds active voice immediately!
+    assert(pool.register_custom_profile("skidsteer_custom", "upgraded_dir", custom_cfg, &pool.profiles[3].bank));
+    assert(pool.profile_count == 12u);
+    assert(pool.voices[uslot].mixer.idle_ext.clip.samples != nullptr);
+    // Once loaded, duplicate registrations MUST be rejected!
+    assert(!pool.register_custom_profile("skidsteer_custom", "dup_dir", custom_cfg, &pool.profiles[3].bank));
+    assert(!pool.register_custom_profile("skidsteer_custom", "", custom_cfg, nullptr));
+    pool.release_voice(h_upgrade);
 
-    // 4) Polyphonic 24-voice stress + closest-12 distance priority culling (16p + 8 world vehicles)
+    // 4) Polyphonic 40-voice stress (32 stock mirrors + 8 custom) + closest-12 distance priority culling
     std::vector<uint32_t> handles;
     for (uint32_t i = 0; i < dt_eng_mod::kMaxEngineVoices; ++i) {
         const char* pid = pool.profiles[i % pool.profile_count].id;
-        uint32_t h = pool.acquire_voice(pid);
+        uint32_t h = pool.acquire_voice(pid, i < 32u, static_cast<uintptr_t>(0x1000u + i * 0x10u));
         assert(h != 0u);
         handles.push_back(h);
     }
-    assert(pool.acquire_voice("utv_turbo_i3") == 0u); // Pool full at 24 voices
-    assert(pool.count_in_use_voices() == 24u);
+    assert(pool.acquire_voice("utv_turbo_i3") == 0u); // Pool full at 40 voices
+    assert(pool.count_in_use_voices() == dt_eng_mod::kMaxEngineVoices);
 
     pool.listener_pos[0] = 0.0f; pool.listener_pos[1] = 0.0f; pool.listener_pos[2] = 0.0f;
     for (uint32_t i = 0; i < handles.size(); ++i) {
@@ -304,6 +341,157 @@ int main() {
         assert(!dt_audio::parse_pcm16_wav(stereo_wav.data(), static_cast<uint32_t>(stereo_wav.size()), bad_clip));
     }
 
-    std::printf("ALL ENGINE SOUNDS MOD UNIT & 24-VOICE STRESS TESTS PASSED! (mix_peak=%d dist35m_peak=%d)\n", peak, dist_peak);
+    // 11) Stereo 3D equal-power spatialization (Left / Right / Yaw rotation / Cab centered)
+    {
+        pool.reset_listener_velocity();
+        pool.set_listener_pose(0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
+        uint32_t h_st = pool.acquire_voice("truck_v8");
+        assert(h_st != 0u);
+        DtEngineVoiceInput si{};
+        si.dt = 1.0f / 60.0f; si.throttle = 0.7f; si.gear_mode = 2u; si.running_hint = 1u; si.active = 1u;
+        si.override_speed_mps = -1.0f;
+
+        auto measure_lr = [&](float vx, float vz, float yaw, uint8_t cab, double& out_l, double& out_r) {
+            pool.set_listener_pose(0.0f, 0.0f, 0.0f, yaw, 1.0f / 60.0f);
+            si.world_pos[0] = vx; si.world_pos[1] = 0.0f; si.world_pos[2] = vz;
+            si.cab_camera = cab;
+            for (int k = 0; k < 20; ++k) pool.update_voice(h_st, si);
+            int16_t spcm[2048]{};
+            pool.mix_pcm16_stereo(spcm, 1024u); // settle master gain
+            double sl = 0.0, sr = 0.0;
+            for (int b = 0; b < 8; ++b) {
+                pool.mix_pcm16_stereo(spcm, 1024u);
+                for (uint32_t f = 0; f < 1024u; ++f) {
+                    const double l = static_cast<double>(spcm[f * 2u]);
+                    const double r = static_cast<double>(spcm[f * 2u + 1u]);
+                    sl += l * l;
+                    sr += r * r;
+                }
+            }
+            out_l = std::sqrt(sl / (8.0 * 1024.0));
+            out_r = std::sqrt(sr / (8.0 * 1024.0));
+        };
+
+        double rms_l = 0.0, rms_r = 0.0;
+        // Voice at +X (camera right when yaw=0): R must strongly exceed L (~3x linear ratio)
+        measure_lr(12.0f, 0.0f, 0.0f, 0u, rms_l, rms_r);
+        assert(rms_r > rms_l * 2.2 && rms_l > 50.0);
+        // Voice at -X (camera left when yaw=0): L must strongly exceed R
+        measure_lr(-12.0f, 0.0f, 0.0f, 0u, rms_l, rms_r);
+        assert(rms_l > rms_r * 2.2 && rms_r > 50.0);
+        // Rotate camera 180 deg (yaw = pi): +X is now on the LEFT -> L > R!
+        measure_lr(12.0f, 0.0f, dt_eng::kPi, 0u, rms_l, rms_r);
+        assert(rms_l > rms_r * 2.2);
+        // Cab camera MUST stay centered (equal L & R regardless of world_pos offset!)
+        measure_lr(12.0f, 0.0f, 0.0f, 1u, rms_l, rms_r);
+        assert(rms_l > 200.0 && std::fabs(rms_l - rms_r) < 1.0);
+        pool.release_voice(h_st);
+        std::printf("[PASS] Stereo 3D equal-power panning & cab centering verified\n");
+    }
+
+    // 12) Bounded smooth Doppler shift (+/- 12% clamp, zero discontinuity on spawn/teleport)
+    {
+        pool.reset_listener_velocity();
+        pool.set_listener_pose(0.0f, 0.0f, 0.0f, 0.0f, 1.0f / 60.0f);
+        uint32_t h_dop = pool.acquire_voice("hauler_diesel");
+        assert(h_dop != 0u);
+        uint32_t dslot = 0u, dgen = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(h_dop, dslot, dgen));
+
+        DtEngineVoiceInput di{};
+        di.dt = 1.0f / 60.0f; di.throttle = 0.6f; di.gear_mode = 2u; di.running_hint = 1u; di.active = 1u;
+        di.override_speed_mps = -1.0f;
+        // First frame spawn at x = 80m: Doppler MUST be exactly 1.0 (no spawn spike!)
+        di.world_pos[0] = 80.0f;
+        pool.update_voice(h_dop, di);
+        assert(std::fabs(pool.voices[dslot].doppler_ratio - 1.0f) < 1e-4f);
+
+        // Approach rapidly at 30 m/s toward origin -> pitch rises (> 1.05, <= 1.12)
+        for (int k = 1; k <= 45; ++k) {
+            di.world_pos[0] = 80.0f - static_cast<float>(k) * (30.0f / 60.0f);
+            pool.update_voice(h_dop, di);
+        }
+        const float dop_approach = pool.voices[dslot].doppler_ratio;
+        assert(dop_approach > 1.05f && dop_approach <= dt_eng_mod::kDopplerMaxRatio + 1e-5f);
+
+        // Teleport 100m in 1 frame -> velocity resets cleanly (no wild +/-12% teleport spike!)
+        di.world_pos[0] = 160.0f;
+        pool.update_voice(h_dop, di);
+        assert(std::fabs(pool.voices[dslot].doppler_ratio - 1.0f) < 0.01f);
+
+        // Extreme receding speed (200 m/s, step = 3.33m < 25m teleport threshold) -> clamped to >= 0.88!
+        for (int k = 1; k <= 60; ++k) {
+            di.world_pos[0] = 20.0f + static_cast<float>(k) * (200.0f / 60.0f);
+            pool.update_voice(h_dop, di);
+        }
+        const float dop_recede = pool.voices[dslot].doppler_ratio;
+        assert(dop_recede < 0.92f && dop_recede >= dt_eng_mod::kDopplerMinRatio - 1e-5f);
+
+        // Cab camera forces Doppler = 1.0
+        di.cab_camera = 1u;
+        pool.update_voice(h_dop, di);
+        assert(std::fabs(pool.voices[dslot].doppler_ratio - 1.0f) < 1e-4f);
+        pool.release_voice(h_dop);
+        std::printf("[PASS] Bounded Doppler verified (approach=%.3f, recede=%.3f)\n", dop_approach, dop_recede);
+    }
+
+    // 13) Stationary HydrostaticGovernor pump whine pitch responds to hydraulic load at 0 m/s
+    {
+        uint32_t h_ex = pool.acquire_voice("excavator_diesel");
+        assert(h_ex != 0u);
+        uint32_t eslot = 0u, egen = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(h_ex, eslot, egen));
+
+        DtEngineVoiceInput ei{};
+        ei.dt = 1.0f / 60.0f; ei.gear_mode = 2u; ei.running_hint = 1u; ei.active = 1u;
+        ei.override_speed_mps = 0.0f; // Stationary!
+        ei.throttle = 0.0f; ei.external_load = 0.0f;
+        for (int k = 0; k < 60; ++k) pool.update_voice(h_ex, ei);
+        const float pitch_idle = pool.voices[eslot].mixer.cvt_ext.pitch;
+
+        ei.throttle = 0.85f; ei.external_load = 0.95f;
+        for (int k = 0; k < 90; ++k) pool.update_voice(h_ex, ei);
+        const float pitch_loaded = pool.voices[eslot].mixer.cvt_ext.pitch;
+        assert(pitch_loaded > pitch_idle + 0.35f); // Clearly rises above 0.55f floor when digging stationary!
+        pool.release_voice(h_ex);
+        std::printf("[PASS] Stationary HydrostaticGovernor pump whine pitch: idle=%.2f -> loaded=%.2f\n",
+                    pitch_idle, pitch_loaded);
+    }
+
+    // 14) LayerMixControls + trigger_oneshot shots_gain & cab attenuation
+    {
+        uint32_t h_sh = pool.acquire_voice("utv_turbo_i3");
+        assert(h_sh != 0u);
+        uint32_t sslot = 0u, sgen = 0u;
+        assert(dt_eng_mod::EngineVoicePool::decode_handle(h_sh, sslot, sgen));
+
+        // Zero shots_gain suppresses trigger_oneshot completely
+        DtEngineLayerMix lm = pool.get_layer_mix();
+        lm.shots_gain = 0.0f;
+        pool.set_layer_mix(lm);
+        pool.trigger_oneshot(h_sh, DT_ENG_SHOT_BOV, 1.0f);
+        assert(!pool.voices[sslot].mixer.bov_shot.active);
+
+        // Exterior vs Cab one-shot attenuation at shots_gain = 1.0
+        lm.shots_gain = 1.0f;
+        pool.set_layer_mix(lm);
+        DtEngineVoiceInput shi{};
+        shi.dt = 1.0f / 60.0f; shi.throttle = 0.2f; shi.gear_mode = 2u; shi.running_hint = 1u; shi.active = 1u;
+        shi.override_speed_mps = -1.0f; shi.cab_camera = 0u;
+        for (int k = 0; k < 20; ++k) pool.update_voice(h_sh, shi);
+        pool.trigger_oneshot(h_sh, DT_ENG_SHOT_START, 1.0f);
+        const float ext_gain = pool.voices[sslot].mixer.start_shot.gain;
+
+        shi.cab_camera = 1u;
+        for (int k = 0; k < 20; ++k) pool.update_voice(h_sh, shi);
+        pool.trigger_oneshot(h_sh, DT_ENG_SHOT_START, 1.0f);
+        const float cab_gain = pool.voices[sslot].mixer.start_shot.gain;
+        assert(ext_gain > 0.80f && cab_gain < ext_gain * 0.85f && cab_gain > ext_gain * 0.70f);
+        pool.release_voice(h_sh);
+        std::printf("[PASS] LayerMixControls & trigger_oneshot cab attenuation verified (ext=%.3f, cab=%.3f)\n",
+                    ext_gain, cab_gain);
+    }
+
+    std::printf("ALL ENGINE SOUNDS MOD UNIT & 40-VOICE STEREO STRESS TESTS PASSED! (mix_peak=%d dist35m_peak=%d)\n", peak, dist_peak);
     return 0;
 }

@@ -26,8 +26,6 @@ constexpr char kBuild27184849Sha[] =
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] =
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
-constexpr char kTargetExeSha256[] =
-    "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 
 constexpr uint32_t kMaxPlayers = 16u;
 constexpr uint32_t kStockMaxPlayers = 8u;

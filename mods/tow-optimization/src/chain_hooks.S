@@ -83,9 +83,7 @@ dt_chain_closest_point_contact0_hook:
 CHAIN_THUNK dt_chain_alloc
 CHAIN_THUNK dt_chain_free
 CHAIN_THUNK dt_stock_proxy_get_support
-CHAIN_THUNK dt_stock_build_base
 CHAIN_THUNK dt_stock_closest_point
 CHAIN_THUNK dt_stock_build_and_solve
 CHAIN_THUNK dt_stock_solve_velocity_constraint
 CHAIN_THUNK dt_stock_collide_shape_vs_hf
-CHAIN_THUNK dt_stock_has_active_hf_edge
