@@ -3,9 +3,12 @@
  *
  * Pure, zero-CRT, Win32-independent logic shared between plugin_main.cpp (asset_overlay.dll)
  * and native ASan+UBSan unit tests + microbenchmarks (tests/test_asset_overlay.cpp):
- *   - Safe data.pack relative path normalization (rejects traversal / absolute paths)
- *   - O(1) open-addressed FNV-1a file, TOML-patch, and virtual-directory index
+ *   - Safe data.pack & game-dir relative path normalization (rejects traversal / absolute paths)
+ *   - O(1) open-addressed FNV-1a file, TOML-patch, site-edit, and virtual-directory index
  *   - Deterministic, comment-preserving key-level TOML merger + [[array_table]] appender
+ *   - Pure zero-CRT parsers for dt_overlays/order.toml and dt_overlays/site_edits.toml
+ *   - Single-occurrence fail-closed in-memory [[site_edit]] applier
+ *   - Fail-closed unique AOB pattern scanner & bounds-checked PE section locator
  *   - GCC/MinGW libstdc++ SSO std::string & std::vector<std::string> ABI helpers
  */
 
@@ -17,14 +20,27 @@ namespace dt_overlay {
 constexpr size_t kMaxPackPath = 192;
 constexpr size_t kMaxDiskPath = 512;
 constexpr size_t kMaxChildName = 96;
-constexpr size_t kMaxFiles = 1024;
-constexpr size_t kMaxPatches = 256;
-constexpr size_t kMaxDirs = 256;
-constexpr size_t kMaxDirChildren = 512;
-constexpr size_t kHashSlots = 2048; // Power of 2 >= 2 * kMaxFiles
-constexpr size_t kDirHashSlots = 512;
+constexpr size_t kMaxOverlayId = 64;
+constexpr size_t kMaxOverlayRoots = 64;
+constexpr size_t kMaxFiles = 2048;
+constexpr size_t kMaxPatches = 512;
+constexpr size_t kMaxDirs = 512;
+constexpr size_t kMaxDirChildren = 1024;
+constexpr size_t kHashSlots = 4096;    // Power of 2 >= 2 * kMaxFiles
+constexpr size_t kDirHashSlots = 1024; // Power of 2 >= 2 * kMaxDirs
 constexpr size_t kEmptySlot = 0xFFFFFFFFu;
-constexpr size_t kMaxTomlOps = 128;
+constexpr size_t kMaxTomlOps = 256;
+constexpr size_t kMaxTomlAppends = 64;
+constexpr size_t kMaxSiteEdits = 256;
+constexpr size_t kMaxSiteEditFind = 512;
+constexpr size_t kMaxSiteEditBody = 1536;
+constexpr size_t kPatternNotFound = ~size_t{0};
+
+#if defined(__clang__) || defined(__GNUC__)
+#define DT_OVERLAY_NOINLINE __attribute__((noinline))
+#else
+#define DT_OVERLAY_NOINLINE
+#endif
 
 inline size_t str_len(const char* s) {
     size_t n = 0;
@@ -33,7 +49,7 @@ inline size_t str_len(const char* s) {
     return n;
 }
 
-inline void str_copy(char* dst, size_t cap, const char* src) {
+DT_OVERLAY_NOINLINE inline void str_copy(char* dst, size_t cap, const char* src) {
     if (!cap)
         return;
     size_t i = 0;
@@ -46,7 +62,7 @@ inline void str_copy(char* dst, size_t cap, const char* src) {
     dst[i] = '\0';
 }
 
-inline void str_copy_n(char* dst, size_t cap, const char* src, size_t n) {
+DT_OVERLAY_NOINLINE inline void str_copy_n(char* dst, size_t cap, const char* src, size_t n) {
     if (!cap)
         return;
     size_t limit = n < (cap - 1) ? n : (cap - 1);
@@ -79,6 +95,17 @@ inline char ascii_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
+inline bool str_eq_ci_n(const char* a, size_t alen, const char* b) {
+    const size_t blen = str_len(b);
+    if (alen != blen)
+        return false;
+    for (size_t i = 0; i < alen; ++i) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i]))
+            return false;
+    }
+    return true;
+}
+
 inline bool str_ends_with_ci(const char* s, size_t len, const char* suffix) {
     const size_t slen = str_len(suffix);
     if (len < slen)
@@ -86,6 +113,36 @@ inline bool str_ends_with_ci(const char* s, size_t len, const char* suffix) {
     for (size_t i = 0; i < slen; ++i) {
         if (ascii_lower(s[len - slen + i]) != ascii_lower(suffix[i]))
             return false;
+    }
+    return true;
+}
+
+inline bool parse_i32_checked(const char* s, size_t len, int32_t& out_val) {
+    if (!s || len == 0)
+        return false;
+    bool neg = false;
+    size_t p = 0;
+    if (s[0] == '-') {
+        neg = true;
+        p = 1;
+    } else if (s[0] == '+') {
+        p = 1;
+    }
+    if (p >= len)
+        return false;
+    uint64_t acc = 0;
+    const uint64_t limit = neg ? 2147483648ull : 2147483647ull;
+    for (; p < len; ++p) {
+        if (s[p] < '0' || s[p] > '9')
+            return false;
+        acc = acc * 10ull + static_cast<uint64_t>(s[p] - '0');
+        if (acc > limit)
+            return false;
+    }
+    if (neg) {
+        out_val = (acc == 2147483648ull) ? (-2147483647 - 1) : -static_cast<int32_t>(acc);
+    } else {
+        out_val = static_cast<int32_t>(acc);
     }
     return true;
 }
@@ -104,12 +161,12 @@ inline uint64_t fnv1a_64(const char* data, size_t len) {
  *  - Strips leading "./", "/", and "data/" prefix
  *  - Collapses repeated '/' and strips trailing '/'
  *  - Rejects empty paths, drive letters (':'), control chars, and ".." segments. */
-inline bool normalize_pack_path(const char* src, size_t src_len, char* out, size_t cap, size_t* out_len = nullptr) {
+DT_OVERLAY_NOINLINE inline bool normalize_pack_path(const char* src, size_t src_len, char* out, size_t cap, size_t* out_len = nullptr) {
     if (!src || !out || cap < 2)
         return false;
     size_t pos = 0;
     size_t i = 0;
-    // Skip leading whitespace/slashes/"./"
+    // Skip leading slashes/"./"
     while (i < src_len && (src[i] == '/' || src[i] == '\\'))
         ++i;
     while (i + 1 < src_len && src[i] == '.' && (src[i + 1] == '/' || src[i + 1] == '\\'))
@@ -124,6 +181,65 @@ inline bool normalize_pack_path(const char* src, size_t src_len, char* out, size
             ++i;
     }
 
+    size_t seg_start = 0;
+    for (; i < src_len; ++i) {
+        char c = src[i];
+        if (c == '\0')
+            break;
+        if (static_cast<uint8_t>(c) < 0x20u || c == ':')
+            return false;
+        if (c == '\\')
+            c = '/';
+        if (c == '/') {
+            if (pos == 0 || out[pos - 1] == '/')
+                continue;
+            const size_t seg_len = pos - seg_start;
+            if ((seg_len == 1 && out[seg_start] == '.')
+                || (seg_len == 2 && out[seg_start] == '.' && out[seg_start + 1] == '.'))
+                return false;
+            if (pos + 1 >= cap)
+                return false;
+            out[pos++] = '/';
+            seg_start = pos;
+            continue;
+        }
+        if (pos + 1 >= cap)
+            return false;
+        out[pos++] = c;
+    }
+    while (pos > 0 && out[pos - 1] == '/')
+        --pos;
+    if (pos == 0)
+        return false;
+    const size_t tail_len = pos - seg_start;
+    if ((tail_len == 1 && out[seg_start] == '.')
+        || (tail_len == 2 && out[seg_start] == '.' && out[seg_start + 1] == '.'))
+        return false;
+    out[pos] = '\0';
+    if (out_len)
+        *out_len = pos;
+    return true;
+}
+
+/* Normalize a relative filesystem subpath under <game_dir> (e.g. from dt_overlays/order.toml):
+ *  - Strictly rejects absolute paths (leading '/' or '\'), UNC paths, drive letters (':'),
+ *    control chars, empty paths, and any "." or ".." traversal segment.
+ *  - Allows a single non-escaping leading "./" prefix (e.g. "./dt_overlays/tweak").
+ *  - Normalizes '\' to '/', collapses interior repeated '/', and strips trailing '/'. */
+inline bool normalize_rel_subpath(const char* src, size_t src_len, char* out, size_t cap, size_t* out_len = nullptr) {
+    if (!src || !out || src_len == 0 || cap < 2)
+        return false;
+    if (src[0] == '/' || src[0] == '\\')
+        return false;
+
+    size_t i = 0;
+    if (src_len >= 2 && src[0] == '.' && (src[1] == '/' || src[1] == '\\')) {
+        i = 2;
+        if (i >= src_len || src[i] == '/' || src[i] == '\\')
+            return false;
+    }
+
+    size_t pos = 0;
     size_t seg_start = 0;
     for (; i < src_len; ++i) {
         char c = src[i];
@@ -197,7 +313,7 @@ inline bool normalize_pack_dir(const char* src, size_t src_len, char* out, size_
 }
 
 // ============================================================================
-// O(1) Open-Addressed File, Patch, and Virtual Directory Index
+// O(1) Open-Addressed File, Patch, Site-Edit, and Virtual Directory Index
 // ============================================================================
 
 enum class SourceKind : uint8_t {
@@ -220,11 +336,25 @@ struct TomlPatchEntry {
     char pack_path[kMaxPackPath];
     uint16_t pack_path_len;
     SourceKind kind;
+    bool allow_as_base;           // True for merge_toml=true *.toml files (serve as base if absent in data.pack)
     int32_t priority;
     uint32_t sequence;            // Stable tie-break for equal priorities
     char disk_path[kMaxDiskPath];
     const char* mem_data;
     size_t mem_size;
+};
+
+struct SiteEditEntry {
+    char pack_path[kMaxPackPath];
+    uint16_t pack_path_len;
+    uint32_t sequence;
+    char find[kMaxSiteEditFind];
+    uint16_t find_len;
+    char replace[kMaxSiteEditBody];
+    uint16_t replace_len;
+    char append[kMaxSiteEditBody];
+    uint16_t append_len;
+    uint8_t has_replace;
 };
 
 struct DirEntry {
@@ -241,8 +371,10 @@ struct DirChildNode {
 
 struct HashSlot {
     uint64_t hash;
-    uint32_t file_index;          // kEmptySlot if only TOML patch exists for this path
+    uint32_t file_index;          // kEmptySlot if only TOML patch / site_edit exists for this path
     uint32_t patch_count;         // Number of TomlPatchEntry records targeting this path
+    uint32_t site_edit_count;     // Number of SiteEditEntry records targeting this path
+    uint8_t has_fallback_file;    // 1 if a merge_toml=true *.toml patch can act as a virtual base file
 };
 
 struct DirHashSlot {
@@ -257,6 +389,9 @@ struct OverlayIndex {
     TomlPatchEntry patches[kMaxPatches];
     uint32_t patch_count;
 
+    SiteEditEntry site_edits[kMaxSiteEdits];
+    uint32_t site_edit_count;
+
     DirEntry dirs[kMaxDirs];
     uint32_t dir_count;
 
@@ -270,20 +405,25 @@ struct OverlayIndex {
     uint64_t read_hits;
     uint64_t read_misses;
     uint64_t toml_merges;
+    uint64_t site_edits_applied;
 
     void reset() {
         file_count = 0;
         patch_count = 0;
+        site_edit_count = 0;
         dir_count = 0;
         dir_child_count = 0;
         disk_root_count = 0;
         read_hits = 0;
         read_misses = 0;
         toml_merges = 0;
+        site_edits_applied = 0;
         for (size_t i = 0; i < kHashSlots; ++i) {
             file_slots[i].hash = 0;
             file_slots[i].file_index = kEmptySlot;
             file_slots[i].patch_count = 0;
+            file_slots[i].site_edit_count = 0;
+            file_slots[i].has_fallback_file = 0;
         }
         for (size_t i = 0; i < kDirHashSlots; ++i) {
             dir_slots[i].hash = 0;
@@ -291,8 +431,28 @@ struct OverlayIndex {
         }
     }
 
+    bool slot_matches_path(const HashSlot& s, const char* norm_path, size_t len) const {
+        if (s.file_index != kEmptySlot) {
+            const auto& f = files[s.file_index];
+            return f.pack_path_len == len && mem_eq(f.pack_path, norm_path, len);
+        }
+        if (s.patch_count > 0) {
+            for (uint32_t p = 0; p < patch_count; ++p) {
+                if (patches[p].pack_path_len == len && mem_eq(patches[p].pack_path, norm_path, len))
+                    return true;
+            }
+        }
+        if (s.site_edit_count > 0) {
+            for (uint32_t e = 0; e < site_edit_count; ++e) {
+                if (site_edits[e].pack_path_len == len && mem_eq(site_edits[e].pack_path, norm_path, len))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     const HashSlot* find_path_slot(const char* norm_path, size_t len) const {
-        if (file_count == 0 && patch_count == 0)
+        if (file_count == 0 && patch_count == 0 && site_edit_count == 0)
             return nullptr;
         const uint64_t h = fnv1a_64(norm_path, len);
         uint32_t idx = static_cast<uint32_t>(h & (kHashSlots - 1u));
@@ -300,19 +460,8 @@ struct OverlayIndex {
             const HashSlot& s = file_slots[idx];
             if (s.hash == 0)
                 return nullptr;
-            if (s.hash == h) {
-                if (s.file_index != kEmptySlot) {
-                    const auto& f = files[s.file_index];
-                    if (f.pack_path_len == len && mem_eq(f.pack_path, norm_path, len))
-                        return &s;
-                } else {
-                    // Patch-only slot: confirm via patch table
-                    for (uint32_t p = 0; p < patch_count; ++p) {
-                        if (patches[p].pack_path_len == len && mem_eq(patches[p].pack_path, norm_path, len))
-                            return &s;
-                    }
-                }
-            }
+            if (s.hash == h && slot_matches_path(s, norm_path, len))
+                return &s;
             idx = (idx + 1u) & static_cast<uint32_t>(kHashSlots - 1u);
         }
         return nullptr;
@@ -327,20 +476,12 @@ struct OverlayIndex {
                 s.hash = h;
                 s.file_index = kEmptySlot;
                 s.patch_count = 0;
+                s.site_edit_count = 0;
+                s.has_fallback_file = 0;
                 return &s;
             }
-            if (s.hash == h) {
-                if (s.file_index != kEmptySlot) {
-                    const auto& f = files[s.file_index];
-                    if (f.pack_path_len == len && mem_eq(f.pack_path, norm_path, len))
-                        return &s;
-                } else {
-                    for (uint32_t p = 0; p < patch_count; ++p) {
-                        if (patches[p].pack_path_len == len && mem_eq(patches[p].pack_path, norm_path, len))
-                            return &s;
-                    }
-                }
-            }
+            if (s.hash == h && slot_matches_path(s, norm_path, len))
+                return &s;
             idx = (idx + 1u) & static_cast<uint32_t>(kHashSlots - 1u);
         }
         return nullptr;
@@ -502,7 +643,12 @@ struct OverlayIndex {
         return true;
     }
 
-    bool register_disk_toml_patch(const char* raw_pack_path, const char* disk_path, int32_t priority) {
+    bool register_disk_toml_patch(
+        const char* raw_pack_path,
+        const char* disk_path,
+        int32_t priority,
+        bool allow_as_base = false
+    ) {
         char norm[kMaxPackPath];
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
@@ -516,6 +662,7 @@ struct OverlayIndex {
         str_copy_n(p.pack_path, sizeof(p.pack_path), norm, nlen);
         p.pack_path_len = static_cast<uint16_t>(nlen);
         p.kind = SourceKind::DiskFile;
+        p.allow_as_base = allow_as_base;
         p.priority = priority;
         p.sequence = patch_count;
         str_copy(p.disk_path, sizeof(p.disk_path), disk_path);
@@ -523,10 +670,20 @@ struct OverlayIndex {
         p.mem_size = 0;
         ++patch_count;
         ++slot->patch_count;
+        if (allow_as_base) {
+            slot->has_fallback_file = 1u;
+            register_parent_dirs(norm, nlen);
+        }
         return true;
     }
 
-    bool register_memory_toml_patch(const char* raw_pack_path, const char* mem_data, size_t mem_size, int32_t priority) {
+    bool register_memory_toml_patch(
+        const char* raw_pack_path,
+        const char* mem_data,
+        size_t mem_size,
+        int32_t priority,
+        bool allow_as_base = false
+    ) {
         char norm[kMaxPackPath];
         size_t nlen = 0;
         if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
@@ -540,6 +697,7 @@ struct OverlayIndex {
         str_copy_n(p.pack_path, sizeof(p.pack_path), norm, nlen);
         p.pack_path_len = static_cast<uint16_t>(nlen);
         p.kind = SourceKind::MemoryBuffer;
+        p.allow_as_base = allow_as_base;
         p.priority = priority;
         p.sequence = patch_count;
         p.disk_path[0] = '\0';
@@ -547,6 +705,62 @@ struct OverlayIndex {
         p.mem_size = mem_size;
         ++patch_count;
         ++slot->patch_count;
+        if (allow_as_base) {
+            slot->has_fallback_file = 1u;
+            register_parent_dirs(norm, nlen);
+        }
+        return true;
+    }
+
+    bool register_site_edit(
+        const char* raw_pack_path,
+        const char* find_text, size_t find_len,
+        const char* replace_text, size_t replace_len, bool has_replace,
+        const char* append_text, size_t append_len
+    ) {
+        char norm[kMaxPackPath];
+        size_t nlen = 0;
+        if (!normalize_pack_path(raw_pack_path, str_len(raw_pack_path), norm, sizeof(norm), &nlen))
+            return false;
+        if (site_edit_count >= kMaxSiteEdits)
+            return false;
+        if (find_len >= kMaxSiteEditFind || replace_len >= kMaxSiteEditBody || append_len >= kMaxSiteEditBody)
+            return false;
+        if ((!find_text && find_len > 0) || (!replace_text && replace_len > 0) || (!append_text && append_len > 0))
+            return false;
+        const bool valid_replace = (find_len > 0 && has_replace);
+        const bool valid_append = (append_len > 0);
+        if (!valid_replace && !valid_append)
+            return false;
+        if (find_len > 0 && !has_replace)
+            return false;
+
+        HashSlot* slot = find_or_insert_path_slot(norm, nlen);
+        if (!slot)
+            return false;
+
+        SiteEditEntry& e = site_edits[site_edit_count];
+        str_copy_n(e.pack_path, sizeof(e.pack_path), norm, nlen);
+        e.pack_path_len = static_cast<uint16_t>(nlen);
+        e.sequence = site_edit_count;
+        if (find_len > 0)
+            str_copy_n(e.find, sizeof(e.find), find_text, find_len);
+        else
+            e.find[0] = '\0';
+        e.find_len = static_cast<uint16_t>(find_len);
+        if (replace_len > 0)
+            str_copy_n(e.replace, sizeof(e.replace), replace_text, replace_len);
+        else
+            e.replace[0] = '\0';
+        e.replace_len = static_cast<uint16_t>(replace_len);
+        if (append_len > 0)
+            str_copy_n(e.append, sizeof(e.append), append_text, append_len);
+        else
+            e.append[0] = '\0';
+        e.append_len = static_cast<uint16_t>(append_len);
+        e.has_replace = has_replace ? 1u : 0u;
+        ++site_edit_count;
+        ++slot->site_edit_count;
         return true;
     }
 
@@ -573,6 +787,16 @@ struct OverlayIndex {
                 --j;
             }
             out_indices[j] = key;
+        }
+        return n;
+    }
+
+    /* Collect all SiteEditEntry records targeting `norm_path` in declared order. */
+    size_t collect_site_edits_ordered(const char* norm_path, size_t len, uint32_t* out_indices, size_t cap) const {
+        size_t n = 0;
+        for (uint32_t i = 0; i < site_edit_count && n < cap; ++i) {
+            if (site_edits[i].pack_path_len == len && mem_eq(site_edits[i].pack_path, norm_path, len))
+                out_indices[n++] = i;
         }
         return n;
     }
@@ -705,7 +929,7 @@ inline bool buf_append_char(char* out, size_t cap, size_t& pos, char c) {
 
 struct TomlMergeScratch {
     TomlKeyOp ops[kMaxTomlOps];
-    TomlAppendBlock appends[32];
+    TomlAppendBlock appends[kMaxTomlAppends];
 };
 
 /* Apply a key-level TOML patch onto `base` into `out[0..out_cap)`.
@@ -723,6 +947,22 @@ inline bool merge_toml_text(
     out_len = 0;
     if (!out || out_cap == 0 || !scratch)
         return false;
+
+    // Strip optional UTF-8 BOM from base and patch inputs.
+    if (base && base_len >= 3u
+        && static_cast<uint8_t>(base[0]) == 0xEFu
+        && static_cast<uint8_t>(base[1]) == 0xBBu
+        && static_cast<uint8_t>(base[2]) == 0xBFu) {
+        base += 3;
+        base_len -= 3;
+    }
+    if (patch && patch_len >= 3u
+        && static_cast<uint8_t>(patch[0]) == 0xEFu
+        && static_cast<uint8_t>(patch[1]) == 0xBBu
+        && static_cast<uint8_t>(patch[2]) == 0xBFu) {
+        patch += 3;
+        patch_len -= 3;
+    }
 
     TomlKeyOp* ops = scratch->ops;
     size_t op_count = 0;
@@ -749,7 +989,7 @@ inline bool merge_toml_text(
         size_t sec_len = 0;
         bool is_arr = false;
         if (parse_toml_section_header(patch + line_start, raw_len, sec_name, sec_len, is_arr)) {
-            if (in_array_block && append_count < 32) {
+            if (in_array_block && append_count < kMaxTomlAppends) {
                 appends[append_count++] = {patch + array_block_start, line_start - array_block_start};
             }
             if (is_arr) {
@@ -792,7 +1032,7 @@ inline bool merge_toml_text(
             }
         }
     }
-    if (in_array_block && append_count < 32) {
+    if (in_array_block && append_count < kMaxTomlAppends) {
         appends[append_count++] = {patch + array_block_start, patch_len - array_block_start};
     }
 
@@ -923,6 +1163,733 @@ inline bool merge_toml_text(
 
     out_len = wpos;
     return true;
+}
+
+// ============================================================================
+// Pure Zero-CRT TOML Value Scanner for order.toml & site_edits.toml
+// ============================================================================
+
+inline void skip_to_eol(const char* text, size_t len, size_t& pos) {
+    while (pos < len && text[pos] != '\n')
+        ++pos;
+    if (pos < len && text[pos] == '\n')
+        ++pos;
+}
+
+/* Parse a TOML value starting at `text[pos]` (after '=' and horizontal whitespace).
+ * Supports basic strings ("..."), literal strings ('...'), multi-line basic strings
+ * ("""..."""), multi-line literal strings ('''...'''), and bare scalar tokens (bool/int).
+ * Advances `pos` past the end of the line containing the closing token.
+ * When `discard == true`, consumes the value syntactically without storing bytes.
+ * Sets `out_is_string` when the value was quoted. Returns false on syntax error or overflow. */
+DT_OVERLAY_NOINLINE inline bool parse_toml_value_at(
+    const char* text, size_t len, size_t& pos,
+    char* out, size_t cap, size_t& out_len,
+    bool& out_is_string,
+    bool discard = false
+) {
+    out_len = 0;
+    out_is_string = false;
+    if (!discard && out && cap > 0)
+        out[0] = '\0';
+    if (!text || pos >= len)
+        return false;
+
+    auto emit = [&](char ch, bool& overflow) {
+        if (discard)
+            return;
+        if (out && out_len + 1 < cap)
+            out[out_len++] = ch;
+        else
+            overflow = true;
+    };
+
+    const char lead = text[pos];
+    if (lead == '"' || lead == '\'') {
+        out_is_string = true;
+        const bool is_basic = (lead == '"');
+        const bool is_multi = (pos + 2 < len && text[pos + 1] == lead && text[pos + 2] == lead);
+        pos += is_multi ? 3u : 1u;
+        if (is_multi) {
+            // Per TOML 1.0, trim one immediate newline following opening """ or '''.
+            if (pos < len && text[pos] == '\r' && pos + 1 < len && text[pos + 1] == '\n')
+                pos += 2;
+            else if (pos < len && text[pos] == '\n')
+                ++pos;
+        }
+
+        bool overflow = false;
+        bool closed = false;
+        bool bad_escape = false;
+
+        while (pos < len) {
+            const char c = text[pos];
+            if (!is_multi && (c == '\n' || c == '\r'))
+                break;
+
+            if (is_basic && c == '\\') {
+                ++pos;
+                if (pos >= len) {
+                    bad_escape = true;
+                    break;
+                }
+                if (is_multi) {
+                    // Line-ending backslash trims trailing whitespace and newlines.
+                    size_t probe = pos;
+                    while (probe < len && (text[probe] == ' ' || text[probe] == '\t' || text[probe] == '\r'))
+                        ++probe;
+                    if (probe < len && text[probe] == '\n') {
+                        pos = probe + 1;
+                        while (pos < len && (text[pos] == ' ' || text[pos] == '\t'
+                                             || text[pos] == '\r' || text[pos] == '\n'))
+                            ++pos;
+                        continue;
+                    }
+                }
+                const char esc = text[pos++];
+                if (esc == 'n') emit('\n', overflow);
+                else if (esc == 'r') emit('\r', overflow);
+                else if (esc == 't') emit('\t', overflow);
+                else if (esc == '"') emit('"', overflow);
+                else if (esc == '\\') emit('\\', overflow);
+                else if (esc == 'b') emit('\b', overflow);
+                else if (esc == 'f') emit('\f', overflow);
+                else {
+                    bad_escape = true;
+                }
+                continue;
+            }
+
+            if (c == lead) {
+                if (!is_multi) {
+                    ++pos;
+                    closed = true;
+                    break;
+                }
+                size_t q = 0;
+                while (pos + q < len && text[pos + q] == lead)
+                    ++q;
+                if (q >= 3u) {
+                    if (q > 5u) {
+                        pos += q;
+                        bad_escape = true;
+                        closed = true;
+                        break;
+                    }
+                    for (size_t k = 0; k < q - 3u; ++k)
+                        emit(lead, overflow);
+                    pos += q;
+                    closed = true;
+                    break;
+                }
+                for (size_t k = 0; k < q; ++k)
+                    emit(lead, overflow);
+                pos += q;
+                continue;
+            }
+
+            // Normalize CRLF inside multi-line basic strings to LF so Windows-saved edits match pack LF.
+            if (is_multi && is_basic && c == '\r' && pos + 1 < len && text[pos + 1] == '\n') {
+                ++pos;
+                continue;
+            }
+            emit(c, overflow);
+            ++pos;
+        }
+
+        // Verify only whitespace or #comment remains on the closing line.
+        bool trailing_garbage = false;
+        while (pos < len && text[pos] != '\n') {
+            if (text[pos] == '#') {
+                while (pos < len && text[pos] != '\n')
+                    ++pos;
+                break;
+            }
+            if (!is_ws(text[pos]))
+                trailing_garbage = true;
+            ++pos;
+        }
+        if (pos < len && text[pos] == '\n')
+            ++pos;
+
+        if (!discard && out && cap > 0)
+            out[out_len] = '\0';
+        if (!closed || bad_escape || trailing_garbage || (!discard && overflow)) {
+            if (!discard && out && cap > 0)
+                out[0] = '\0';
+            out_len = 0;
+            return false;
+        }
+        return true;
+    }
+
+    // Bare scalar value (integer, boolean, etc.): read until # or newline.
+    const size_t vs = pos;
+    size_t ve = pos;
+    while (ve < len && text[ve] != '\n' && text[ve] != '#')
+        ++ve;
+    size_t trim_end = ve;
+    while (trim_end > vs && is_ws(text[trim_end - 1]))
+        --trim_end;
+    skip_to_eol(text, len, pos);
+
+    const size_t vlen = trim_end - vs;
+    if (vlen == 0)
+        return false;
+    if (discard)
+        return true;
+    if (!out || vlen + 1 > cap) {
+        if (out && cap > 0)
+            out[0] = '\0';
+        out_len = 0;
+        return false;
+    }
+    for (size_t i = 0; i < vlen; ++i)
+        out[i] = text[vs + i];
+    out[vlen] = '\0';
+    out_len = vlen;
+    return true;
+}
+
+/* Parse a single `key = ` prefix at `text[pos]`. Advances `pos` to the start of the value
+ * (right after '=' and horizontal whitespace). Returns false and skips the line if malformed. */
+inline bool parse_toml_key_prefix(
+    const char* text, size_t len, size_t& pos,
+    const char*& out_key, size_t& out_key_len
+) {
+    const size_t line_start = pos;
+    size_t eq = pos;
+    bool in_dq = false;
+    bool in_sq = false;
+    while (eq < len && text[eq] != '\n') {
+        const char c = text[eq];
+        if (c == '\\' && in_dq && eq + 1 < len) {
+            eq += 2;
+            continue;
+        }
+        if (c == '"' && !in_sq) in_dq = !in_dq;
+        else if (c == '\'' && !in_dq) in_sq = !in_sq;
+        else if (c == '#' && !in_dq && !in_sq) {
+            skip_to_eol(text, len, pos);
+            return false;
+        } else if (c == '=' && !in_dq && !in_sq) {
+            break;
+        }
+        ++eq;
+    }
+    if (eq >= len || text[eq] != '=') {
+        skip_to_eol(text, len, pos);
+        return false;
+    }
+    size_t ks = line_start;
+    size_t ke = eq;
+    while (ks < ke && is_ws(text[ks])) ++ks;
+    while (ke > ks && is_ws(text[ke - 1])) --ke;
+    if (ke >= ks + 2 && ((text[ks] == '"' && text[ke - 1] == '"')
+                         || (text[ks] == '\'' && text[ke - 1] == '\''))) {
+        ++ks;
+        --ke;
+    }
+    if (ke <= ks) {
+        skip_to_eol(text, len, pos);
+        return false;
+    }
+    out_key = text + ks;
+    out_key_len = ke - ks;
+    pos = eq + 1;
+    while (pos < len && (text[pos] == ' ' || text[pos] == '\t'))
+        ++pos;
+    return true;
+}
+
+// ============================================================================
+// Ordered Overlay Roots Parser (<game_dir>/dt_overlays/order.toml)
+// ============================================================================
+
+struct OverlayRootSpec {
+    char id[kMaxOverlayId];
+    char rel_path[kMaxDiskPath]; // Normalized relative path under game_dir ('/'-separated)
+    int32_t priority;
+    uint32_t sequence;
+    bool merge_toml;
+    bool enabled;
+};
+
+/* Parse <game_dir>/dt_overlays/order.toml into `out_roots[0..cap)`.
+ * Safely normalizes each [[overlay]] relative path under game_dir, rejecting `..`
+ * traversal, drive letters, UNC/absolute escapes, and malformed/truncated entries.
+ * Returns accepted enabled entries sorted in ascending (priority, sequence) order. */
+inline size_t parse_order_toml(
+    const char* text,
+    size_t len,
+    OverlayRootSpec* out_roots,
+    size_t cap
+) {
+    if (!text || len == 0 || !out_roots || cap == 0)
+        return 0;
+
+    size_t pos = 0;
+    if (len >= 3u
+        && static_cast<uint8_t>(text[0]) == 0xEFu
+        && static_cast<uint8_t>(text[1]) == 0xBBu
+        && static_cast<uint8_t>(text[2]) == 0xBFu) {
+        pos = 3u;
+    }
+
+    size_t count = 0;
+    bool in_overlay = false;
+    bool entry_invalid = false;
+    bool has_path = false;
+    OverlayRootSpec cur{};
+
+    auto begin_entry = [&]() {
+        in_overlay = true;
+        entry_invalid = false;
+        has_path = false;
+        cur.id[0] = '\0';
+        cur.rel_path[0] = '\0';
+        cur.priority = 0;
+        cur.sequence = static_cast<uint32_t>(count);
+        cur.merge_toml = false;
+        cur.enabled = true;
+    };
+
+    auto commit_entry = [&]() {
+        if (!in_overlay)
+            return;
+        in_overlay = false;
+        if (entry_invalid || !has_path || !cur.enabled || count >= cap)
+            return;
+        if (!cur.id[0])
+            str_copy(cur.id, sizeof(cur.id), cur.rel_path);
+        cur.sequence = static_cast<uint32_t>(count);
+        out_roots[count++] = cur;
+    };
+
+    char val_buf[kMaxDiskPath];
+    while (pos < len) {
+        while (pos < len && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n'))
+            ++pos;
+        if (pos >= len)
+            break;
+        if (text[pos] == '#') {
+            skip_to_eol(text, len, pos);
+            continue;
+        }
+        if (text[pos] == '[') {
+            const size_t line_start = pos;
+            size_t eol = pos;
+            while (eol < len && text[eol] != '\n')
+                ++eol;
+            size_t raw_len = eol - line_start;
+            if (raw_len > 0 && text[line_start + raw_len - 1] == '\r')
+                --raw_len;
+            pos = (eol < len) ? (eol + 1) : eol;
+
+            const char* sec_name = nullptr;
+            size_t sec_len = 0;
+            bool is_arr = false;
+            if (parse_toml_section_header(text + line_start, raw_len, sec_name, sec_len, is_arr)) {
+                commit_entry();
+                if (is_arr && sec_len == 7u && mem_eq(sec_name, "overlay", 7u))
+                    begin_entry();
+            }
+            continue;
+        }
+
+        const char* key_ptr = nullptr;
+        size_t key_len = 0;
+        if (!parse_toml_key_prefix(text, len, pos, key_ptr, key_len))
+            continue;
+
+        size_t vlen = 0;
+        bool is_str = false;
+        if (!in_overlay) {
+            parse_toml_value_at(text, len, pos, nullptr, 0, vlen, is_str, true);
+            continue;
+        }
+
+        if (key_len == 2u && mem_eq(key_ptr, "id", 2u)) {
+            if (!parse_toml_value_at(text, len, pos, cur.id, sizeof(cur.id), vlen, is_str) || !is_str)
+                entry_invalid = true;
+        } else if (key_len == 4u && mem_eq(key_ptr, "path", 4u)) {
+            if (!parse_toml_value_at(text, len, pos, val_buf, sizeof(val_buf), vlen, is_str) || !is_str) {
+                entry_invalid = true;
+            } else if (!normalize_rel_subpath(val_buf, vlen, cur.rel_path, sizeof(cur.rel_path))) {
+                entry_invalid = true;
+            } else {
+                has_path = true;
+            }
+        } else if (key_len == 8u && mem_eq(key_ptr, "priority", 8u)) {
+            int32_t prio = 0;
+            if (!parse_toml_value_at(text, len, pos, val_buf, sizeof(val_buf), vlen, is_str)
+                || is_str || !parse_i32_checked(val_buf, vlen, prio))
+                entry_invalid = true;
+            else
+                cur.priority = prio;
+        } else if (key_len == 10u && mem_eq(key_ptr, "merge_toml", 10u)) {
+            if (!parse_toml_value_at(text, len, pos, val_buf, sizeof(val_buf), vlen, is_str) || is_str) {
+                entry_invalid = true;
+            } else if (str_eq_ci_n(val_buf, vlen, "true")) {
+                cur.merge_toml = true;
+            } else if (str_eq_ci_n(val_buf, vlen, "false")) {
+                cur.merge_toml = false;
+            } else {
+                entry_invalid = true;
+            }
+        } else if (key_len == 7u && mem_eq(key_ptr, "enabled", 7u)) {
+            if (!parse_toml_value_at(text, len, pos, val_buf, sizeof(val_buf), vlen, is_str) || is_str) {
+                entry_invalid = true;
+            } else if (str_eq_ci_n(val_buf, vlen, "true")) {
+                cur.enabled = true;
+            } else if (str_eq_ci_n(val_buf, vlen, "false")) {
+                cur.enabled = false;
+            } else {
+                entry_invalid = true;
+            }
+        } else {
+            parse_toml_value_at(text, len, pos, nullptr, 0, vlen, is_str, true);
+        }
+    }
+    commit_entry();
+
+    // Stable ascending (priority, sequence) insertion sort.
+    for (size_t i = 1; i < count; ++i) {
+        const OverlayRootSpec key = out_roots[i];
+        size_t j = i;
+        while (j > 0) {
+            const OverlayRootSpec& prev = out_roots[j - 1];
+            const bool after = (prev.priority > key.priority)
+                || (prev.priority == key.priority && prev.sequence > key.sequence);
+            if (!after)
+                break;
+            out_roots[j] = out_roots[j - 1];
+            --j;
+        }
+        out_roots[j] = key;
+    }
+    return count;
+}
+
+// ============================================================================
+// In-Memory [[site_edit]] Parser & Single-Occurrence Safe Applier
+// ============================================================================
+
+/* Parse <game_dir>/dt_overlays/site_edits.toml directly into `index.site_edits[]`.
+ * Uses `index.site_edits[index.site_edit_count]` as staging storage so the stack frame
+ * stays tiny (<< 1 KiB). Returns the number of valid [[site_edit]] entries added. */
+inline size_t parse_site_edits_toml(const char* text, size_t len, OverlayIndex& index) {
+    if (!text || len == 0)
+        return 0;
+
+    size_t pos = 0;
+    if (len >= 3u
+        && static_cast<uint8_t>(text[0]) == 0xEFu
+        && static_cast<uint8_t>(text[1]) == 0xBBu
+        && static_cast<uint8_t>(text[2]) == 0xBFu) {
+        pos = 3u;
+    }
+
+    size_t added = 0;
+    bool in_edit = false;
+    bool edit_invalid = false;
+    bool has_file = false;
+    bool has_find = false;
+
+    auto reset_staging = [&]() {
+        if (index.site_edit_count >= kMaxSiteEdits)
+            return;
+        SiteEditEntry& cur = index.site_edits[index.site_edit_count];
+        cur.pack_path[0] = '\0';
+        cur.pack_path_len = 0;
+        cur.sequence = 0;
+        cur.find[0] = '\0';
+        cur.find_len = 0;
+        cur.replace[0] = '\0';
+        cur.replace_len = 0;
+        cur.append[0] = '\0';
+        cur.append_len = 0;
+        cur.has_replace = 0;
+    };
+
+    auto begin_edit = [&]() {
+        in_edit = true;
+        edit_invalid = (index.site_edit_count >= kMaxSiteEdits);
+        has_file = false;
+        has_find = false;
+        reset_staging();
+    };
+
+    auto commit_edit = [&]() {
+        if (!in_edit)
+            return;
+        in_edit = false;
+        if (edit_invalid || !has_file || index.site_edit_count >= kMaxSiteEdits) {
+            reset_staging();
+            return;
+        }
+        SiteEditEntry& cur = index.site_edits[index.site_edit_count];
+        const bool valid_replace = (cur.find_len > 0 && cur.has_replace != 0u);
+        const bool valid_append = (cur.append_len > 0);
+        if ((has_find && (!valid_replace)) || (!valid_replace && !valid_append)) {
+            reset_staging();
+            return;
+        }
+        HashSlot* slot = index.find_or_insert_path_slot(cur.pack_path, cur.pack_path_len);
+        if (!slot) {
+            reset_staging();
+            return;
+        }
+        cur.sequence = index.site_edit_count;
+        ++index.site_edit_count;
+        ++slot->site_edit_count;
+        ++added;
+    };
+
+    char raw_file[kMaxPackPath];
+    while (pos < len) {
+        while (pos < len && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n'))
+            ++pos;
+        if (pos >= len)
+            break;
+        if (text[pos] == '#') {
+            skip_to_eol(text, len, pos);
+            continue;
+        }
+        if (text[pos] == '[') {
+            const size_t line_start = pos;
+            size_t eol = pos;
+            while (eol < len && text[eol] != '\n')
+                ++eol;
+            size_t raw_len = eol - line_start;
+            if (raw_len > 0 && text[line_start + raw_len - 1] == '\r')
+                --raw_len;
+            pos = (eol < len) ? (eol + 1) : eol;
+
+            const char* sec_name = nullptr;
+            size_t sec_len = 0;
+            bool is_arr = false;
+            if (parse_toml_section_header(text + line_start, raw_len, sec_name, sec_len, is_arr)) {
+                commit_edit();
+                if (is_arr && sec_len == 9u && mem_eq(sec_name, "site_edit", 9u))
+                    begin_edit();
+            }
+            continue;
+        }
+
+        const char* key_ptr = nullptr;
+        size_t key_len = 0;
+        if (!parse_toml_key_prefix(text, len, pos, key_ptr, key_len))
+            continue;
+
+        size_t vlen = 0;
+        bool is_str = false;
+        if (!in_edit || edit_invalid || index.site_edit_count >= kMaxSiteEdits) {
+            parse_toml_value_at(text, len, pos, nullptr, 0, vlen, is_str, true);
+            continue;
+        }
+
+        SiteEditEntry& cur = index.site_edits[index.site_edit_count];
+        if (key_len == 4u && mem_eq(key_ptr, "file", 4u)) {
+            size_t nlen = 0;
+            if (!parse_toml_value_at(text, len, pos, raw_file, sizeof(raw_file), vlen, is_str) || !is_str) {
+                edit_invalid = true;
+            } else if (!normalize_pack_path(raw_file, vlen, cur.pack_path, sizeof(cur.pack_path), &nlen)) {
+                edit_invalid = true;
+            } else {
+                cur.pack_path_len = static_cast<uint16_t>(nlen);
+                has_file = true;
+            }
+        } else if (key_len == 4u && mem_eq(key_ptr, "find", 4u)) {
+            if (!parse_toml_value_at(text, len, pos, cur.find, sizeof(cur.find), vlen, is_str) || !is_str) {
+                edit_invalid = true;
+            } else {
+                cur.find_len = static_cast<uint16_t>(vlen);
+                has_find = true;
+            }
+        } else if (key_len == 7u && mem_eq(key_ptr, "replace", 7u)) {
+            if (!parse_toml_value_at(text, len, pos, cur.replace, sizeof(cur.replace), vlen, is_str) || !is_str) {
+                edit_invalid = true;
+            } else {
+                cur.replace_len = static_cast<uint16_t>(vlen);
+                cur.has_replace = 1u;
+            }
+        } else if (key_len == 6u && mem_eq(key_ptr, "append", 6u)) {
+            if (!parse_toml_value_at(text, len, pos, cur.append, sizeof(cur.append), vlen, is_str) || !is_str) {
+                edit_invalid = true;
+            } else {
+                cur.append_len = static_cast<uint16_t>(vlen);
+            }
+        } else {
+            parse_toml_value_at(text, len, pos, nullptr, 0, vlen, is_str, true);
+        }
+    }
+    commit_edit();
+    return added;
+}
+
+/* Apply a single SiteEditEntry onto `src[0..src_len)` into `out[0..out_cap)`.
+ *  - If `edit.find_len > 0`: requires an EXACT single occurrence in `src`. If 0 or >= 2
+ *    occurrences are found, fails closed (returns false, leaving caller's buffer untouched).
+ *  - If `edit.append_len > 0`: appends cleanly, adding a leading '\n' if the buffer is
+ *    non-empty and does not already end with '\n'.
+ * Returns true when an edit was produced (with `out_len` set), false if skipped or out of space. */
+inline bool apply_site_edit(
+    const char* src, size_t src_len,
+    const SiteEditEntry& edit,
+    char* out, size_t out_cap,
+    size_t& out_len
+) {
+    out_len = 0;
+    if (!out || out_cap == 0 || (!src && src_len > 0))
+        return false;
+    if (edit.find_len == 0 && edit.append_len == 0)
+        return false;
+    if (edit.find_len > 0 && edit.has_replace == 0u)
+        return false;
+
+    size_t wpos = 0;
+    if (edit.find_len > 0) {
+        if (edit.find_len > src_len)
+            return false;
+        size_t match_pos = kPatternNotFound;
+        const size_t last = src_len - edit.find_len;
+        const char first = edit.find[0];
+        for (size_t i = 0; i <= last; ++i) {
+            if (src[i] == first && mem_eq(src + i, edit.find, edit.find_len)) {
+                if (match_pos != kPatternNotFound)
+                    return false; // Ambiguous (>1 occurrences): fail closed without mutating.
+                match_pos = i;
+            }
+        }
+        if (match_pos == kPatternNotFound)
+            return false; // Missing target (0 occurrences): fail closed without mutating.
+        if (match_pos > 0 && !buf_append(out, out_cap, wpos, src, match_pos))
+            return false;
+        if (edit.replace_len > 0 && !buf_append(out, out_cap, wpos, edit.replace, edit.replace_len))
+            return false;
+        const size_t tail = match_pos + edit.find_len;
+        if (tail < src_len && !buf_append(out, out_cap, wpos, src + tail, src_len - tail))
+            return false;
+    } else {
+        if (src_len > 0 && !buf_append(out, out_cap, wpos, src, src_len))
+            return false;
+    }
+
+    if (edit.append_len > 0) {
+        if (wpos > 0 && out[wpos - 1] != '\n') {
+            if (!buf_append_char(out, out_cap, wpos, '\n'))
+                return false;
+        }
+        if (!buf_append(out, out_cap, wpos, edit.append, edit.append_len))
+            return false;
+    }
+
+    out_len = wpos;
+    return true;
+}
+
+// ============================================================================
+// Fail-Closed Unique AOB Pattern Scanner & PE Section Locator
+// ============================================================================
+
+/* Scan `buf[0..len)` for exact byte pattern `pat[0..pat_len)`.
+ * Returns the exact byte offset iff there is EXACTLY ONE match in `buf`.
+ * Returns `kPatternNotFound` on invalid arguments, 0 matches, or >= 2 matches (fail-closed). */
+inline size_t find_unique_pattern(
+    const uint8_t* buf,
+    size_t len,
+    const uint8_t* pat,
+    size_t pat_len
+) {
+    if (!buf || !pat || pat_len == 0 || pat_len > len)
+        return kPatternNotFound;
+    size_t found = kPatternNotFound;
+    const size_t last = len - pat_len;
+    const uint8_t first = pat[0];
+    for (size_t i = 0; i <= last; ++i) {
+        if (buf[i] != first)
+            continue;
+        bool ok = true;
+        for (size_t j = 1; j < pat_len; ++j) {
+            if (buf[i + j] != pat[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            if (found != kPatternNotFound)
+                return kPatternNotFound; // Ambiguous (>=2 matches): fail closed.
+            found = i;
+        }
+    }
+    return found;
+}
+
+inline uint16_t read_u16_le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline uint32_t read_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0])
+        | (static_cast<uint32_t>(p[1]) << 8)
+        | (static_cast<uint32_t>(p[2]) << 16)
+        | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+/* Locate a named section (e.g. ".text") inside an in-memory PE image with strict bounds checks. */
+inline bool find_pe_section(
+    const uint8_t* image_base,
+    uint32_t image_size,
+    const char* sec_name,
+    uint32_t& out_va,
+    uint32_t& out_size
+) {
+    out_va = 0;
+    out_size = 0;
+    if (!image_base || !sec_name || image_size < 0x200u)
+        return false;
+    if (image_base[0] != 'M' || image_base[1] != 'Z')
+        return false;
+    const uint32_t pe_off = read_u32_le(image_base + 0x3Cu);
+    if (pe_off > image_size || image_size - pe_off < 24u)
+        return false;
+    if (image_base[pe_off] != 'P' || image_base[pe_off + 1] != 'E'
+        || image_base[pe_off + 2] != 0u || image_base[pe_off + 3] != 0u)
+        return false;
+
+    const uint16_t num_sections = read_u16_le(image_base + pe_off + 6u);
+    const uint16_t opt_size = read_u16_le(image_base + pe_off + 20u);
+    const size_t sec_table = static_cast<size_t>(pe_off) + 24u + opt_size;
+    if (sec_table > image_size || static_cast<size_t>(num_sections) * 40u > image_size - sec_table)
+        return false;
+
+    const size_t want_len = str_len(sec_name);
+    if (want_len == 0 || want_len > 8u)
+        return false;
+    for (uint16_t i = 0; i < num_sections; ++i) {
+        const uint8_t* sh = image_base + sec_table + static_cast<size_t>(i) * 40u;
+        bool match = true;
+        for (size_t k = 0; k < 8u; ++k) {
+            const char c = (k < want_len) ? sec_name[k] : '\0';
+            if (static_cast<char>(sh[k]) != c) {
+                match = false;
+                break;
+            }
+        }
+        if (!match)
+            continue;
+        uint32_t vsize = read_u32_le(sh + 8u);
+        const uint32_t vaddr = read_u32_le(sh + 12u);
+        if (vaddr >= image_size)
+            return false;
+        if (vsize > image_size - vaddr)
+            vsize = image_size - vaddr;
+        out_va = vaddr;
+        out_size = vsize;
+        return true;
+    }
+    return false;
 }
 
 // ============================================================================

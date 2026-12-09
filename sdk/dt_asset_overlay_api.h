@@ -65,7 +65,32 @@ typedef struct DtAssetOverlayApi {
 
     /* Read live overlay index & lookup telemetry. */
     void (*get_stats)(DtAssetOverlayStats* out_stats);
+
+    /* Optional ABI v1 tail (check DT_ASSET_OVERLAY_HAS_FIELD(api, field) via struct_size).
+     * Mount a loose directory on disk at `priority`. When `merge_toml != 0`, standard `*.toml`
+     * files register as key-level TOML patches (with fallback base-file serving when absent
+     * from stock data.pack) instead of clobbering untouched stock keys. */
+    uint8_t (*register_disk_root_ex)(
+        const char* dir_utf8,
+        int32_t priority,
+        uint8_t merge_toml
+    );
+
+    /* Optional ABI v1 tail (check DT_ASSET_OVERLAY_HAS_FIELD(api, register_site_edit)).
+     * Register an in-memory text find/replace and/or append edit applied to `pack_path`
+     * after base file read and key-level TOML merges. `find_text` requires an exact single
+     * occurrence in the buffer (0 or >1 occurrences skip safely without mutating).
+     * Pass NULL for unused parameters (empty string `""` for `replace_text` deletes `find_text`). */
+    uint8_t (*register_site_edit)(
+        const char* pack_path,
+        const char* find_text,
+        const char* replace_text,
+        const char* append_text
+    );
 } DtAssetOverlayApi;
+
+#define DT_ASSET_OVERLAY_HAS_FIELD(api, field) \
+    ((api) != NULL && (api)->struct_size >= (offsetof(DtAssetOverlayApi, field) + sizeof((api)->field)))
 
 #ifdef __cplusplus
 }
