@@ -515,6 +515,42 @@ void test_draw_count_and_adaptive_lod_controller() {
     assert(fabsf(out.coarse_m[3] - 12.0f) < 1e-4f);
     assert(fabsf(out.coarse_far_m[3] - 240.0f) < 1e-4f);
     assert(out.coarse_shadow[3] == 1);
+
+    // Adaptive-LOD sampling gate: immune to merged upstream site0/site1 hooks and excludes mirrors.
+    assert(!should_advance_lod_sample(0u, 1u, 0u)); // normal shadow pass
+    assert(should_advance_lod_sample(1u, 0u, 0u));  // normal main pass
+    assert(should_advance_lod_sample(0u, 0u, 0u));  // main pass even if upstream merged site1 -> site0!
+    assert(!should_advance_lod_sample(1u, 0u, 1u)); // cab-mirror pass never advances frame hysteresis
+    assert(!should_advance_lod_sample(0u, 0u, 1u)); // cab-mirror pass with site 0
+
+    // Cab-mirror Stock-LOD0 safeguard (Renderer::debug_flags bit 19).
+    assert(!should_force_mirror_lod0(true, DT_VOPT_LOD_AUTO, true));
+    assert(!should_force_mirror_lod0(true, DT_VOPT_LOD_BALANCED, true));
+    assert(!should_force_mirror_lod0(true, DT_VOPT_LOD_PERFORMANCE, true));
+    assert(should_force_mirror_lod0(false, DT_VOPT_LOD_AUTO, true));
+    assert(should_force_mirror_lod0(true, DT_VOPT_LOD_STOCK, true));
+    assert(!should_force_mirror_lod0(false, DT_VOPT_LOD_AUTO, false)); // vanilla meshes keep stock mirror LOD
+    assert(!should_force_mirror_lod0(true, DT_VOPT_LOD_STOCK, false));
+
+    // Bit-19 guard sets/restores cleanly while preserving unrelated debug_flags bits and existing bit 19.
+    uint32_t flags = 0x12340005u;
+    assert(begin_mirror_lod0_guard(&flags, false) == 0u);
+    assert(flags == 0x12340005u);
+    const uint8_t tok = begin_mirror_lod0_guard(&flags, true);
+    assert(tok == 1u);
+    assert(flags == (0x12340005u | kRendererDebugForceLod0Bit));
+    end_mirror_lod0_guard(&flags, tok);
+    assert(flags == 0x12340005u);
+
+    // If bit 19 was already set by the engine/debug menu, guard is a no-op and must NOT clear it on exit.
+    uint32_t preset_flags = 0x000000A5u | kRendererDebugForceLod0Bit;
+    const uint8_t noop_tok = begin_mirror_lod0_guard(&preset_flags, true);
+    assert(noop_tok == 0u);
+    assert(preset_flags == (0x000000A5u | kRendererDebugForceLod0Bit));
+    end_mirror_lod0_guard(&preset_flags, noop_tok);
+    assert(preset_flags == (0x000000A5u | kRendererDebugForceLod0Bit));
+    assert(begin_mirror_lod0_guard(nullptr, true) == 0u);
+    end_mirror_lod0_guard(nullptr, 1u);
 }
 
 void test_dxbc_vs_and_psv0_parsers() {
@@ -888,6 +924,39 @@ void test_pass_binding_and_handle_map() {
         if (found)
             assert(got.uv_vb == ref_uv[id] && got.vertex_count == ref_vc[id] && got.owned_by_vopt == ref_own[id]);
     }
+
+    // Lifecycle check for remove_entries_by_uv_vb (caller-owned uv_vb release must NOT leave zombie entries!).
+    uv_map.clear();
+    void* const shared_uv = reinterpret_cast<void*>(0x770001u);
+    void* const keep_uv = reinterpret_cast<void*>(0x770002u);
+    for (uint32_t i = 0; i < 40u; ++i) {
+        void* const k = reinterpret_cast<void*>(0x500000u + static_cast<uintptr_t>(i) * 32u);
+        void* const v = ((i % 3u) == 0u) ? shared_uv : keep_uv;
+        assert(uv_map.insert(k, {v, 100u + i, 0u, {0u, 0u, 0u}}));
+    }
+    assert(uv_map.count == 40u);
+    const uint32_t evicted = remove_entries_by_uv_vb(uv_map, shared_uv);
+    assert(evicted == 14u); // indices 0, 3, 6, ..., 39 -> 14 entries
+    assert(uv_map.count == 26u);
+    // Repeated eviction is a clean no-op and all surviving keys remain findable after backward shifts.
+    assert(remove_entries_by_uv_vb(uv_map, shared_uv) == 0u);
+    for (uint32_t i = 0; i < 40u; ++i) {
+        void* const k = reinterpret_cast<void*>(0x500000u + static_cast<uintptr_t>(i) * 32u);
+        MeshUvBinding got{};
+        const bool found = uv_map.lookup(k, got);
+        assert(found == ((i % 3u) != 0u));
+        if (found)
+            assert(got.uv_vb == keep_uv && got.vertex_count == 100u + i);
+    }
+    // Verify no zombie active slots with uv_vb == nullptr remain in the backing array.
+    uint32_t active_slots = 0u;
+    for (uint32_t i = 0; i < kMeshUvMapCap; ++i) {
+        if (uv_map.entries[i].active) {
+            assert(uv_map.entries[i].value.uv_vb != nullptr);
+            ++active_slots;
+        }
+    }
+    assert(active_slots == uv_map.count);
 }
 
 void test_config_env_status_and_utf() {

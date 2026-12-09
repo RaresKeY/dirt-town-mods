@@ -28,7 +28,7 @@ enum TemporalMode : uint32_t {
     mode_stock = 0,
     mode_ultra_quality = 1,
     mode_performance = 2,
-    mode_dlaa = 3,
+    mode_dlaa = 3, // 100% Native AA
     mode_quality = 4,
     mode_balanced = 5,
     mode_ultra_performance = 6,
@@ -45,22 +45,17 @@ enum TemporalProvider : uint32_t {
 struct TemporalPreset {
     TemporalMode mode;
     uint32_t stored_percent, numerator, denominator;
-    int32_t ngx_quality;
-    // The injected image uses inline data so these strings need no PE relocations.
     char label[32];
-    char ngx_hint[48];
 };
 
-// Preserve the original 75/50/100 settings and the established mode IDs in captures.
-// Rounded percentages identify fractional presets in the stock TOML field.
+// Rounded percentages identify fractional presets in the stock render_scale TOML field.
 inline constexpr TemporalPreset temporal_presets[] = {
-    {mode_dlaa, 100, 1, 1, 5, "DLAA (100%)", "DLSS.Hint.Render.Preset.DLAA"},
-    // NGX 310.9.16 rejects its legacy Ultra Quality enum. Quality accepts the 75% input.
-    {mode_ultra_quality, 75, 3, 4, 2, "Ultra Quality (75%)", "DLSS.Hint.Render.Preset.Quality"},
-    {mode_quality, 67, 2, 3, 2, "Quality (66.7%)", "DLSS.Hint.Render.Preset.Quality"},
-    {mode_balanced, 58, 29, 50, 1, "Balanced (58%)", "DLSS.Hint.Render.Preset.Balanced"},
-    {mode_performance, 50, 1, 2, 0, "Performance (50%)", "DLSS.Hint.Render.Preset.Performance"},
-    {mode_ultra_performance, 33, 1, 3, 3, "Ultra Performance (33.3%)", "DLSS.Hint.Render.Preset.UltraPerformance"},
+    {mode_dlaa, 100, 1, 1, "Native AA (100%)"},
+    {mode_ultra_quality, 75, 3, 4, "Ultra Quality (75%)"},
+    {mode_quality, 67, 2, 3, "Quality (66.7%)"},
+    {mode_balanced, 58, 29, 50, "Balanced (58%)"},
+    {mode_performance, 50, 1, 2, "Performance (50%)"},
+    {mode_ultra_performance, 33, 1, 3, "Ultra Performance (33.3%)"},
 };
 
 inline constexpr const TemporalPreset* temporal_preset_for_scale(uint32_t percent) {
@@ -79,20 +74,26 @@ inline constexpr const TemporalPreset* temporal_preset_for_mode(TemporalMode mod
     return nullptr;
 }
 
-inline constexpr uint32_t temporal_jitter_phases(const TemporalPreset& preset, TemporalProvider provider) {
-    if (preset.mode == mode_ultra_quality && provider == provider_dlss)
-        return 16;
-    return 8 * preset.denominator * preset.denominator / (preset.numerator * preset.numerator);
+// Ceiling Halton phase count: ceil(8 * (display / render)^2), matching FidelityFX FSR guidance.
+inline constexpr uint32_t temporal_jitter_phases(const TemporalPreset& preset, TemporalProvider) {
+    const uint32_t num2 = preset.numerator * preset.numerator;
+    const uint32_t den2 = preset.denominator * preset.denominator;
+    return (8u * den2 + num2 - 1u) / num2;
 }
 
 inline constexpr uint32_t max_temporal_jitter_phases = 72;
-static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_ultra_performance), provider_dlss)
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_dlaa), provider_fsr) == 8);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_ultra_quality), provider_fsr) == 15);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_quality), provider_fsr) == 18);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_balanced), provider_fsr) == 24);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_performance), provider_fsr) == 32);
+static_assert(temporal_jitter_phases(*temporal_preset_for_mode(mode_ultra_performance), provider_fsr)
               == max_temporal_jitter_phases);
 
 struct TemporalMeta {
     TemporalProvider active_provider;
     TemporalProvider preferred_provider;
-    uint32_t dlss_preset;
+    uint32_t reserved_provider_hint;
     uint32_t static_pairs;
     float pair_rmse;
     float pair_max_diff;
@@ -102,6 +103,7 @@ static_assert(sizeof(TemporalMeta) == 32);
 static_assert(offsetof(TemporalMeta, active_provider) == 0 && provider_fsr == 2);
 
 struct TemporalInputs {
+    void* sdl_command;
     void* native_command;
     void* color;
     void* depth;
@@ -109,7 +111,7 @@ struct TemporalInputs {
 };
 
 inline constexpr uint32_t d3d12_sampled = 0xc0, d3d12_uav = 8;
-inline constexpr size_t temporal_session_bytes = 72;
+inline constexpr size_t temporal_session_bytes = 96;
 
 inline bool env_equals(const char* value, uint32_t length, const char* token) {
     for (uint32_t i = 0; i < length; ++i) {
@@ -135,8 +137,13 @@ inline void* native_texture(void* texture) {
 TemporalProvider preferred_temporal_provider();
 bool allows_dlaa();
 bool temporal_frame_disabled();
-bool temporal_controls_off();
 void temporal_controls_set(bool off);
+uint8_t temporal_fsr_mip_bias_mode();
+uint8_t temporal_fsr_sharpness_mode();
+bool dt_fsr_env_mip_bias(uint8_t& out_mode);
+bool dt_fsr_env_sharpness(uint8_t& out_mode);
+uint8_t dt_fsr_effective_sharpness_mode();
+uint32_t dt_temporal_output_format();
 bool needs_temporal_motion(uint32_t width, uint32_t height);
 void temporal_output_state(void* native, uint32_t before, uint32_t after);
 
@@ -148,6 +155,14 @@ void destroy();
 void close();
 }
 
+void dt_mip_bias_leave_scene();
+void dt_mip_bias_sync_active(void* sdl_device, uint32_t temporal_mode,
+                             uint32_t render_width, uint32_t display_width, bool fsr_active);
+void dt_mip_bias_deactivate();
+void dt_mip_bias_destroy_device(void* sdl_device);
+void dt_fxaa_set_in_main_scene_post(bool active);
+void* dt_fxaa_fallback_color_if_skipped(void* command, uint64_t sequence, void* renderer);
+
 extern "C" {
 extern DT_HIDDEN TemporalPresent dt_temporal_present;
 extern DT_HIDDEN TemporalMeta dt_temporal_meta;
@@ -157,14 +172,9 @@ GAME_ABI int32_t dt_free_library(void*);
 GAME_ABI uint32_t dt_get_env(const char* name, char* buffer, uint32_t size);
 GAME_ABI int32_t dt_performance_counter(int64_t*);
 GAME_ABI int32_t dt_performance_frequency(int64_t*);
+GAME_ABI void dt_fsr_log(uint32_t level, const char* text);
+GAME_ABI const char16_t* dt_fsr_mod_dir_w();
 }
-
-#ifdef DT_VERIFY_PRESENT
-void trace_record_submit(int64_t elapsed_qpc);
-void trace_record_acquire(int64_t elapsed_qpc);
-void trace_record_wait_swapchain(int64_t elapsed_qpc, bool ready);
-void trace_set_swapchain_config(uint32_t mode, uint32_t in_flight);
-#endif
 
 inline float parse_jitter_sign_env(const char* name) {
     char env[16]{};

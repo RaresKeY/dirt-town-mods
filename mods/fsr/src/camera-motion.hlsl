@@ -11,5 +11,11 @@ void main(uint2 pixel : SV_DispatchThreadID)
     if (any(pixel >= renderSize))
         return;
 
+    if (resetHistory != 0u || stationaryCamera != 0u)
+    {
+        motion[pixel] = float2(0.0, 0.0);
+        return;
+    }
+
     motion[pixel] = staticSurfaceMotion(pixel, depth.Load(int3(pixel, 0)));
 }

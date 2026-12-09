@@ -92,6 +92,53 @@ enum DlssMipBiasMode : uint8_t {
     kMipBiasOff = 2u,
 };
 
+inline constexpr bool is_valid_mip_bias_mode(uint32_t mode) {
+    return mode <= static_cast<uint32_t>(kMipBiasOff);
+}
+
+inline bool parse_mip_bias_env_token(const char* value, uint32_t length, uint8_t& out_mode) {
+    if (!value || length == 0u)
+        return false;
+    auto eq = [&](const char* tok) -> bool {
+        for (uint32_t i = 0u; i < length; ++i) {
+            char c = value[i];
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c + ('a' - 'A'));
+            if (c != tok[i])
+                return false;
+        }
+        return tok[length] == '\0';
+    };
+    if (eq("0") || eq("off") || eq("false") || eq("no") || eq("2")) {
+        out_mode = kMipBiasOff;
+        return true;
+    }
+    if (eq("full") || eq("1")) {
+        out_mode = kMipBiasFull;
+        return true;
+    }
+    if (eq("balanced") || eq("half")) {
+        out_mode = kMipBiasBalanced;
+        return true;
+    }
+    return false;
+}
+
+inline const char* mip_bias_mode_preview(uint8_t mode, bool env_locked) {
+    if (env_locked) {
+        if (mode == kMipBiasOff)
+            return "Off [Env Locked]";
+        if (mode == kMipBiasFull)
+            return "Full (1.0x) [Env Locked]";
+        return "Balanced (0.5x) [Env Locked]";
+    }
+    if (mode == kMipBiasOff)
+        return "Off (Max FPS)";
+    if (mode == kMipBiasFull)
+        return "Full (1.0x)";
+    return "Balanced (0.5x)";
+}
+
 inline float compute_dlss_mip_lod_bias_for_mode(uint32_t render_width, uint32_t display_width,
                                                 bool dlss_active, uint8_t mode) {
     if (!dlss_active || mode == kMipBiasOff || render_width == 0u || display_width == 0u

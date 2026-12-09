@@ -1,11 +1,13 @@
 /* Dirt Town Resolution Picker — Standalone Runtime Plugin (resolution_picker.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Adds Settings -> Graphics -> Resolution (fullscreen modes + centered windowed presets)
+ * Adds Settings -> Graphics & MOD SETTINGS -> DISPLAY controls for Resolution
+ * (fullscreen modes + Refresh Rate selection + centered windowed presets)
  * without modifying dirttown.exe on disk.
  */
 
 #include "dt_mod_api.h"
+#include "resolution_logic.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -41,15 +43,10 @@ void dt_resolution_settings_hook();
 
 namespace {
 
+using namespace dt_res;
+
 struct Window;
-
-struct Size {
-    int width;
-    int height;
-
-    bool valid() const { return width > 0 && height > 0; }
-    bool operator==(const Size&) const = default;
-};
+struct Settings;
 
 struct Point {
     float x;
@@ -62,50 +59,26 @@ struct DisplayBounds {
     Size size;
 };
 
-struct DisplayMode {
-    unsigned display;
-    unsigned format;
-    Size size;
-    float pixel_density;
-    float refresh_rate;
-    int refresh_rate_numerator;
-    int refresh_rate_denominator;
-    void* internal;
-
-    Size pixels() const {
-        return {static_cast<int>(size.width * pixel_density + 0.5f),
-                static_cast<int>(size.height * pixel_density + 0.5f)};
-    }
-};
-static_assert(sizeof(DisplayMode) == 40);
-
 struct StockPath {
     const char* data;
     size_t length;
 };
 
-struct Settings {
-    Size window_size;
-    bool fullscreen;
-};
-
 struct ResolutionState {
     Window* window;
     Size pending;
+    uint32_t pending_refresh_mhz;
     Size fullscreen_size;
+    uint32_t fullscreen_refresh_mhz;
     unsigned attempted_display;
+    unsigned last_display;
+    uint32_t ui_frame_tick;
+    uint32_t last_ui_seen_tick;
     bool has_pending;
     bool resize_failed;
     bool save_failed;
     bool pending_fullscreen;
-};
-static_assert(sizeof(ResolutionState) == 32);
-
-struct Geometry {
-    Size window;
-    Size pixels;
-    Size available;
-    unsigned display;
+    bool last_fullscreen;
 };
 
 #define WIN_ABI __attribute__((ms_abi))
@@ -124,6 +97,7 @@ using UiSelectableFn = bool (WIN_ABI *)(const char*, bool, int, const Point&);
 using UiDefaultFocusFn = void (WIN_ABI *)();
 
 using SdlGetWindowSizeFn = bool (WIN_ABI *)(Window*, int*, int*);
+using SdlGetWindowPosFn = bool (WIN_ABI *)(Window*, int*, int*);
 using SdlGetPixelSizeFn = bool (WIN_ABI *)(Window*, int*, int*);
 using SdlGetWindowFlagsFn = uint64_t (WIN_ABI *)(Window*);
 using SdlDisplayForWindowFn = unsigned (WIN_ABI *)(Window*);
@@ -181,14 +155,6 @@ constexpr int centered_display = 0x2fff0000;
 constexpr int combo_height_regular = 1 << 2;
 constexpr int selectable_disabled = 1 << 3;
 constexpr char size_file[] = "/settings.fullscreen.dat";
-constexpr unsigned size_file_version = 1;
-constexpr Size minimum_size{960, 540};
-constexpr Size presets[] = {
-    minimum_size, {1024, 576}, {1024, 768}, {1152, 648}, {1280, 720},
-    {1280, 800}, {1366, 768}, {1440, 900}, {1600, 900}, {1600, 1000},
-    {1920, 1080}, {1920, 1200}, {2560, 1080}, {2560, 1440}, {2560, 1600},
-    {3440, 1440}, {3840, 2160}, {3840, 2400},
-};
 
 ResolutionState g_state{};
 
@@ -207,6 +173,7 @@ UiDefaultFocusFn g_ui_default_focus = nullptr;
 
 // Live pointers into dirttown.exe's SDL3 dynapi jump table (populated lazily by SDL).
 void* const* g_slot_get_window_size = nullptr;
+void* const* g_slot_get_window_pos = nullptr;
 void* const* g_slot_get_pixel_size = nullptr;
 void* const* g_slot_get_window_flags = nullptr;
 void* const* g_slot_display_for_window = nullptr;
@@ -241,17 +208,48 @@ bool str_eq(const char* a, const char* b) {
     return a[i] == b[i];
 }
 
+void copy_str(char* dst, size_t cap, const char* src) {
+    if (!dst || cap == 0u)
+        return;
+    size_t i = 0u;
+    if (src) {
+        while (src[i] && i + 1u < cap) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+void append_str(char* dst, size_t cap, const char* src) {
+    if (!dst || !src || cap == 0u)
+        return;
+    size_t n = 0u;
+    while (n < cap && dst[n])
+        ++n;
+    for (size_t i = 0u; src[i] && n + 1u < cap; ++i)
+        dst[n++] = src[i];
+    if (n < cap)
+        dst[n] = '\0';
+}
+
 Geometry window_geometry(Window* window) {
     Geometry geometry{};
     load_sdl<SdlGetWindowSizeFn>(g_slot_get_window_size)(window, &geometry.window.width, &geometry.window.height);
     load_sdl<SdlGetPixelSizeFn>(g_slot_get_pixel_size)(window, &geometry.pixels.width, &geometry.pixels.height);
     geometry.display = load_sdl<SdlDisplayForWindowFn>(g_slot_display_for_window)(window);
+
+    int top = 0, left = 0, bottom = 0, right = 0;
+    load_sdl<SdlGetWindowBordersFn>(g_slot_get_window_borders)(window, &top, &left, &bottom, &right);
+
     DisplayBounds bounds{};
-    if (geometry.display && load_sdl<SdlGetUsableBoundsFn>(g_slot_get_usable_bounds)(geometry.display, &bounds)) {
-        int top = 0, left = 0, bottom = 0, right = 0;
-        load_sdl<SdlGetWindowBordersFn>(g_slot_get_window_borders)(window, &top, &left, &bottom, &right);
-        geometry.available = {bounds.size.width - left - right, bounds.size.height - top - bottom};
-    }
+    const bool has_usable = geometry.display
+        && load_sdl<SdlGetUsableBoundsFn>(g_slot_get_usable_bounds)(geometry.display, &bounds);
+    const DisplayMode* desktop = geometry.display
+        ? load_sdl<SdlGetDesktopModeFn>(g_slot_get_desktop_mode)(geometry.display)
+        : nullptr;
+    geometry.available = resolve_available_size(
+        has_usable, bounds.size, desktop, geometry.window, left, right, top, bottom);
     return geometry;
 }
 
@@ -273,28 +271,23 @@ bool fullscreen_path(char (&path)[1024], bool temporary = false) {
     return true;
 }
 
-struct SavedSize {
-    unsigned version;
-    Size size;
-};
-
-Size load_fullscreen_size() {
+FullscreenPref load_fullscreen_pref() {
     char path[1024];
     if (!fullscreen_path(path))
         return {};
     size_t bytes = 0;
-    auto* saved = static_cast<SavedSize*>(load_sdl<SdlLoadFileFn>(g_slot_load_file)(path, &bytes));
-    Size result{};
-    if (saved && bytes == sizeof(SavedSize) && saved->version == size_file_version && saved->size.valid())
-        result = saved->size;
-    if (saved)
+    void* saved = load_sdl<SdlLoadFileFn>(g_slot_load_file)(path, &bytes);
+    FullscreenPref pref{};
+    if (saved) {
+        parse_saved_fullscreen(saved, bytes, pref);
         load_sdl<SdlFreeFn>(g_slot_free)(saved);
-    return result;
+    }
+    return pref;
 }
 
-bool save_fullscreen_size(Size size) {
+bool save_fullscreen_pref(Size size, uint32_t refresh_mhz) {
     char path[1024], temporary[1024];
-    const SavedSize saved{size_file_version, size};
+    const SavedFullscreenV2 saved{kSizeFileVersionV2, size, refresh_mhz};
     return fullscreen_path(path) && fullscreen_path(temporary, true)
         && load_sdl<SdlSaveFileFn>(g_slot_save_file)(temporary, &saved, sizeof(saved))
         && load_sdl<SdlRenamePathFn>(g_slot_rename_path)(temporary, path);
@@ -320,34 +313,40 @@ bool resize_window(Window* window, Size pixels) {
         return false;
     const Geometry geometry = window_geometry(window);
     const Size size = window_units(pixels, geometry);
-    if (!fits(size, geometry) || !load_sdl<SdlSetWindowSizeFn>(g_slot_set_window_size)(window, size.width, size.height))
+    if (!fits(size, geometry))
+        return false;
+
+    auto fn_get_pos = load_sdl<SdlGetWindowPosFn>(g_slot_get_window_pos);
+    auto fn_set_size = load_sdl<SdlSetWindowSizeFn>(g_slot_set_window_size);
+    auto fn_set_pos = load_sdl<SdlSetWindowPosFn>(g_slot_set_window_pos);
+    auto fn_sync = load_sdl<SdlSyncWindowFn>(g_slot_sync_window);
+    auto fn_pix = load_sdl<SdlGetPixelSizeFn>(g_slot_get_pixel_size);
+
+    // Save prior logical size and position so fractional HiDPI (125%/150%) verification
+    // failures revert cleanly instead of leaving the window resized or displaced.
+    const Size prev_size = geometry.window;
+    int prev_x = 0, prev_y = 0;
+    const bool have_prev_pos = fn_get_pos && fn_get_pos(window, &prev_x, &prev_y);
+
+    if (!fn_set_size(window, size.width, size.height))
         return false;
     const int center = centered_display | static_cast<int>(geometry.display);
-    load_sdl<SdlSetWindowPosFn>(g_slot_set_window_pos)(window, center, center);
+    fn_set_pos(window, center, center);
     Size actual{};
-    return load_sdl<SdlSyncWindowFn>(g_slot_sync_window)(window)
-        && load_sdl<SdlGetPixelSizeFn>(g_slot_get_pixel_size)(window, &actual.width, &actual.height)
+    const bool ok = fn_sync(window)
+        && fn_pix(window, &actual.width, &actual.height)
         && actual == pixels;
-}
-
-const DisplayMode* matching_mode(DisplayMode* const* modes, Size pixels, const DisplayMode* desktop) {
-    const DisplayMode* best = nullptr;
-    float best_difference = 0.0f;
-    for (; modes && *modes; ++modes) {
-        const DisplayMode* mode = *modes;
-        if (mode->pixels() != pixels)
-            continue;
-        const float delta = desktop ? mode->refresh_rate - desktop->refresh_rate : 0.0f;
-        const float difference = delta < 0 ? -delta : delta;
-        if (!best || difference < best_difference) {
-            best = mode;
-            best_difference = difference;
-        }
+    if (!ok) {
+        if (prev_size.valid())
+            fn_set_size(window, prev_size.width, prev_size.height);
+        if (have_prev_pos)
+            fn_set_pos(window, prev_x, prev_y);
+        fn_sync(window);
     }
-    return best;
+    return ok;
 }
 
-bool resize_fullscreen(Window* window, unsigned display, Size size) {
+bool resize_fullscreen(Window* window, unsigned display, Size size, uint32_t refresh_mhz) {
     if (!display)
         return false;
     auto fn_modes = load_sdl<SdlGetFullscreenModesFn>(g_slot_get_fullscreen_modes);
@@ -361,7 +360,7 @@ bool resize_fullscreen(Window* window, unsigned display, Size size) {
 
     DisplayMode** modes = size.valid() ? fn_modes(display, nullptr) : nullptr;
     const DisplayMode* desktop = fn_desktop(display);
-    const DisplayMode* target = size.valid() ? matching_mode(modes, size, desktop) : nullptr;
+    const DisplayMode* target = size.valid() ? matching_mode(modes, size, refresh_mhz, desktop) : nullptr;
     if (size.valid() && !target) {
         if (modes)
             fn_free(modes);
@@ -386,30 +385,10 @@ bool resize_fullscreen(Window* window, unsigned display, Size size) {
     return accepted;
 }
 
-char* write_number(char* output, unsigned value) {
-    char digits[10];
-    unsigned count = 0;
-    do {
-        digits[count++] = static_cast<char>('0' + value % 10);
-        value /= 10;
-    } while (value);
-    while (count)
-        *output++ = digits[--count];
-    return output;
-}
-
-void format_size(char (&label)[32], Size size) {
-    char* end = write_number(label, static_cast<unsigned>(size.width));
-    *end++ = ' ';
-    *end++ = '\xc3';
-    *end++ = '\x97';
-    *end++ = ' ';
-    *write_number(end, static_cast<unsigned>(size.height)) = '\0';
-}
-
-void select_size(const char* label, bool current, Size size, bool fullscreen) {
+void select_mode(const char* label, bool current, Size size, uint32_t refresh_mhz, bool fullscreen) {
     if (g_ui_selectable(label, current, 0, {}) && !current) {
         g_state.pending = size;
+        g_state.pending_refresh_mhz = refresh_mhz;
         g_state.pending_fullscreen = fullscreen;
         g_state.has_pending = true;
     }
@@ -419,20 +398,21 @@ void select_size(const char* label, bool current, Size size, bool fullscreen) {
 
 void fullscreen_choices(unsigned display, const DisplayMode* current_mode) {
     const char* desktop = g_translate("Desktop (Fullscreen)");
-    select_size(desktop, !current_mode, {}, true);
+    select_mode(desktop, !current_mode, {}, 0u, true);
     int count = 0;
     DisplayMode** modes = display ? load_sdl<SdlGetFullscreenModesFn>(g_slot_get_fullscreen_modes)(display, &count) : nullptr;
     const Size current = current_mode ? current_mode->pixels() : Size{};
+    const uint32_t keep_hz = current_mode ? mode_refresh_mhz(current_mode) : g_state.fullscreen_refresh_mhz;
     bool has_modes = false;
     for (int index = 0; modes && index < count; ++index) {
         const Size size = modes[index]->pixels();
-        bool offered = size.width < minimum_size.width || size.height < minimum_size.height;
+        bool offered = !meets_minimum_size(size);
         for (int prior = 0; prior < index && !offered; ++prior)
             offered = modes[prior]->pixels() == size;
         if (!offered) {
             char label[32];
             format_size(label, size);
-            select_size(label, size == current, size, true);
+            select_mode(label, size == current, size, keep_hz, true);
             has_modes = true;
         }
     }
@@ -442,16 +422,78 @@ void fullscreen_choices(unsigned display, const DisplayMode* current_mode) {
         g_ui_selectable(g_translate("No fullscreen modes are available"), false, selectable_disabled, {});
 }
 
+void fullscreen_refresh_choices(unsigned display, Size active_size, const DisplayMode* current_mode,
+                                const DisplayMode* desktop_mode) {
+    const uint32_t current_mhz = current_mode ? mode_refresh_mhz(current_mode) : 0u;
+    const uint32_t desktop_mhz = mode_refresh_mhz(desktop_mode);
+    char auto_label[48]{};
+    copy_str(auto_label, sizeof(auto_label), "Auto (Desktop");
+    if (desktop_mhz > 0u) {
+        char hz[32];
+        format_refresh_rate(hz, desktop_mhz);
+        append_str(auto_label, sizeof(auto_label), " - ");
+        append_str(auto_label, sizeof(auto_label), hz);
+    }
+    append_str(auto_label, sizeof(auto_label), ")###dt_res_hz_auto");
+    const bool is_auto = (!current_mode || g_state.fullscreen_refresh_mhz == 0u);
+    select_mode(auto_label, is_auto, current_mode ? active_size : Size{}, 0u, true);
+
+    int count = 0;
+    DisplayMode** modes = (display && active_size.valid())
+        ? load_sdl<SdlGetFullscreenModesFn>(g_slot_get_fullscreen_modes)(display, &count)
+        : nullptr;
+    uint32_t rates[32]{};
+    uint32_t rate_count = 0u;
+    for (int i = 0; modes && i < count && rate_count < 32u; ++i) {
+        if (modes[i]->pixels() != active_size)
+            continue;
+        const uint32_t mhz = mode_refresh_mhz(modes[i]);
+        if (mhz == 0u)
+            continue;
+        bool seen = false;
+        for (uint32_t j = 0u; j < rate_count; ++j) {
+            if (refresh_rates_equivalent(rates[j], mhz)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+            rates[rate_count++] = mhz;
+    }
+    if (modes)
+        load_sdl<SdlFreeFn>(g_slot_free)(modes);
+
+    // Sort descending (highest refresh rates first).
+    for (uint32_t i = 0u; i < rate_count; ++i) {
+        for (uint32_t j = i + 1u; j < rate_count; ++j) {
+            if (rates[j] > rates[i]) {
+                const uint32_t tmp = rates[i];
+                rates[i] = rates[j];
+                rates[j] = tmp;
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < rate_count; ++i) {
+        char label[32];
+        format_refresh_rate(label, rates[i]);
+        const bool selected = !is_auto && current_mhz > 0u && refresh_rates_equivalent(current_mhz, rates[i]);
+        select_mode(label, selected, active_size, rates[i], true);
+    }
+    if (rate_count == 0u)
+        g_ui_selectable(g_translate("No alternate refresh rates available"), false, selectable_disabled, {});
+}
+
 void windowed_choices(const Geometry& geometry, const char* preview) {
     bool current_offered = false;
     bool any_offered = false;
-    for (const Size preset : presets) {
+    for (const Size preset : kWindowedPresets) {
         const bool current = preset == geometry.pixels;
         if (!current && !fits(window_units(preset, geometry), geometry))
             continue;
         char label[32];
         format_size(label, preset);
-        select_size(label, current, preset, false);
+        select_mode(label, current, preset, 0u, false);
         current_offered |= current;
         any_offered |= !current;
     }
@@ -462,6 +504,13 @@ void windowed_choices(const Geometry& geometry, const char* preview) {
 }
 
 void on_graphics_row(void* settings_ptr, float row_height, void*) {
+    // Clear stale error hints whenever the Settings / MOD SETTINGS panel is reopened.
+    if (g_state.ui_frame_tick - g_state.last_ui_seen_tick > 2u) {
+        g_state.resize_failed = false;
+        g_state.save_failed = false;
+    }
+    g_state.last_ui_seen_tick = g_state.ui_frame_tick;
+
     const auto* settings_bytes = static_cast<const uint8_t*>(settings_ptr);
     Window* const window = g_state.window;
     const auto flags = window ? load_sdl<SdlGetWindowFlagsFn>(g_slot_get_window_flags)(window) : 0;
@@ -471,6 +520,8 @@ void on_graphics_row(void* settings_ptr, float row_height, void*) {
     const Geometry geometry = window && (fullscreen || !maximized) ? window_geometry(window) : Geometry{};
     const DisplayMode* current_mode = fullscreen && window
         ? load_sdl<SdlGetFullscreenModeFn>(g_slot_get_fullscreen_mode)(window) : nullptr;
+    const DisplayMode* desktop_mode = fullscreen && geometry.display
+        ? load_sdl<SdlGetDesktopModeFn>(g_slot_get_desktop_mode)(geometry.display) : nullptr;
     char label[32];
     const char* preview;
     const char* hint = nullptr;
@@ -487,7 +538,7 @@ void on_graphics_row(void* settings_ptr, float row_height, void*) {
         preview = label;
     }
 
-    const Point origin = g_ui_cursor();
+    Point origin = g_ui_cursor();
     const float width = g_ui_available().x;
     const float combo_width = width * 0.56f;
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, g_translate("Resolution"), 0, 0);
@@ -508,7 +559,42 @@ void on_graphics_row(void* settings_ptr, float row_height, void*) {
         }
         g_ui_end_combo();
     }
-    g_ui_set_cursor({origin.x, origin.y + row_height});
+    origin.y += row_height;
+    g_ui_set_cursor(origin);
+
+    // Row 2 (Fullscreen): Refresh Rate selector for the active fullscreen resolution.
+    if (fullscreen && !hint && geometry.display) {
+        const Size active_size = current_mode
+            ? current_mode->pixels()
+            : (desktop_mode ? desktop_mode->pixels() : geometry.pixels);
+        char hz_preview[48]{};
+        const uint32_t active_mhz = current_mode
+            ? mode_refresh_mhz(current_mode)
+            : mode_refresh_mhz(desktop_mode);
+        if (!current_mode || g_state.fullscreen_refresh_mhz == 0u) {
+            copy_str(hz_preview, sizeof(hz_preview), "Auto");
+            if (active_mhz > 0u) {
+                char hz[32];
+                format_refresh_rate(hz, active_mhz);
+                append_str(hz_preview, sizeof(hz_preview), " (");
+                append_str(hz_preview, sizeof(hz_preview), hz);
+                append_str(hz_preview, sizeof(hz_preview), ")");
+            }
+        } else {
+            char hz[32];
+            format_refresh_rate(hz, active_mhz);
+            copy_str(hz_preview, sizeof(hz_preview), hz);
+        }
+        g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, g_translate("Refresh Rate"), 0, 0);
+        g_ui_set_cursor({origin.x + width - combo_width, origin.y + row_height * 0.09f});
+        g_ui_set_item_width(combo_width);
+        if (g_ui_begin_combo("##DirtTownRefreshRate", hz_preview, combo_height_regular)) {
+            fullscreen_refresh_choices(geometry.display, active_size, current_mode, desktop_mode);
+            g_ui_end_combo();
+        }
+        origin.y += row_height;
+        g_ui_set_cursor(origin);
+    }
 }
 
 void on_mod_settings_section(float row_height, void* user_data) {
@@ -520,28 +606,48 @@ void on_mod_settings_section(float row_height, void* user_data) {
 extern "C" Settings* WIN_ABI dt_resolution_settings(Window* window) {
     Settings* settings = reinterpret_cast<StockSettingsFn>(g_stock_settings)();
     auto& state = g_state;
+    ++state.ui_frame_tick;
     if (state.window != window) {
+        const uint32_t tick = state.ui_frame_tick;
         state = {};
         state.window = window;
-        state.fullscreen_size = load_fullscreen_size();
+        state.ui_frame_tick = tick;
+        const FullscreenPref pref = load_fullscreen_pref();
+        state.fullscreen_size = pref.size;
+        state.fullscreen_refresh_mhz = pref.refresh_mhz;
     }
     if (!window)
         return settings;
     const bool fullscreen = (load_sdl<SdlGetWindowFlagsFn>(g_slot_get_window_flags)(window) & fullscreen_flag) != 0;
-    const unsigned display = fullscreen ? load_sdl<SdlDisplayForWindowFn>(g_slot_display_for_window)(window) : 0;
+    const unsigned window_display = load_sdl<SdlDisplayForWindowFn>(g_slot_display_for_window)(window);
+    const unsigned display = fullscreen ? window_display : 0u;
+
+    // Clear stale error banners when switching Fullscreen <-> Windowed or moving monitors.
+    if (fullscreen != state.last_fullscreen || window_display != state.last_display) {
+        state.resize_failed = false;
+        state.save_failed = false;
+        state.last_fullscreen = fullscreen;
+        state.last_display = window_display;
+    }
+
     if (state.has_pending) {
         state.resize_failed = fullscreen != state.pending_fullscreen
-            || !(fullscreen ? resize_fullscreen(window, display, state.pending) : resize_window(window, state.pending));
+            || !(fullscreen
+                     ? resize_fullscreen(window, display, state.pending, state.pending_refresh_mhz)
+                     : resize_window(window, state.pending));
         state.save_failed = false;
         if (fullscreen && !state.resize_failed) {
             state.fullscreen_size = state.pending;
-            state.save_failed = !save_fullscreen_size(state.fullscreen_size);
+            state.fullscreen_refresh_mhz = state.pending.valid() ? state.pending_refresh_mhz : 0u;
+            state.save_failed = !save_fullscreen_pref(state.fullscreen_size, state.fullscreen_refresh_mhz);
         }
         state.has_pending = false;
     } else if (display && state.attempted_display != display && state.fullscreen_size.valid()) {
         const DisplayMode* current = load_sdl<SdlGetFullscreenModeFn>(g_slot_get_fullscreen_mode)(window);
-        state.resize_failed = (!current || current->pixels() != state.fullscreen_size)
-            && !resize_fullscreen(window, display, state.fullscreen_size);
+        const bool hz_mismatch = state.fullscreen_refresh_mhz > 0u
+            && (!current || !refresh_rates_equivalent(mode_refresh_mhz(current), state.fullscreen_refresh_mhz));
+        state.resize_failed = (!current || current->pixels() != state.fullscreen_size || hz_mismatch)
+            && !resize_fullscreen(window, display, state.fullscreen_size, state.fullscreen_refresh_mhz);
     }
     state.attempted_display = display;
     return settings;
@@ -575,6 +681,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui_default_focus = reinterpret_cast<UiDefaultFocusFn>(api->resolve_rva(tbl->ui_default_focus));
 
     const uint32_t sd = tbl->sdl_slot_delta;
+    g_slot_get_window_pos = static_cast<void* const*>(api->resolve_rva(0x1AE60B0u + sd));
     g_slot_get_window_size = static_cast<void* const*>(api->resolve_rva(0x1AE60D0u + sd));
     g_slot_get_pixel_size = static_cast<void* const*>(api->resolve_rva(0x1AE60D8u + sd));
     g_slot_get_window_flags = static_cast<void* const*>(api->resolve_rva(0x1AE6038u + sd));
@@ -609,8 +716,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         api->log(DT_LOG_ERROR, "resolution-picker", "Failed to register Resolution row in Settings -> Graphics");
         return rc;
     }
-    if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
-        && api->register_mod_settings_section) {
+    if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {
         api->register_mod_settings_section("DISPLAY", &on_mod_settings_section, nullptr);
     }
 

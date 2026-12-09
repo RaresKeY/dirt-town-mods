@@ -49,31 +49,21 @@ uint8_t g_logged_fxaa_skip = 0u;
 // causing `fxaa_fs` to execute its 1-tap pass-through copy with A = 1.0f on demand.
 alignas(16) uint8_t g_fxaa_passthrough_view[kViewBlockBytes]{};
 
-bool env_token_eq(const char* value, uint32_t length, const char* tok) {
-    for (uint32_t i = 0u; i < length; ++i) {
-        char c = value[i];
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c + ('a' - 'A'));
-        if (c != tok[i])
-            return false;
+void ensure_mip_env_checked() {
+    if (g_mip_env_checked)
+        return;
+    g_mip_env_checked = 1u;
+    char env[16]{};
+    const uint32_t len = dt_get_env("DT_DLSS_MIP_BIAS", env, sizeof(env));
+    if (len > 0u && len < sizeof(env)) {
+        uint8_t parsed = 0u;
+        if (dt_dlss::parse_mip_bias_env_token(env, len, parsed))
+            g_mip_env_override = parsed;
     }
-    return tok[length] == '\0';
 }
 
 uint8_t resolved_mip_bias_mode() {
-    if (!g_mip_env_checked) {
-        g_mip_env_checked = 1u;
-        char env[16]{};
-        const uint32_t len = dt_get_env("DT_DLSS_MIP_BIAS", env, sizeof(env));
-        if (len > 0u && len < sizeof(env)) {
-            if (dt_dlss::env_token_is_disabled(env, len))
-                g_mip_env_override = dt_dlss::kMipBiasOff;
-            else if (env_token_eq(env, len, "full") || env_token_eq(env, len, "1"))
-                g_mip_env_override = dt_dlss::kMipBiasFull;
-            else if (env_token_eq(env, len, "balanced") || env_token_eq(env, len, "half"))
-                g_mip_env_override = dt_dlss::kMipBiasBalanced;
-        }
-    }
+    ensure_mip_env_checked();
     if (g_mip_env_override != 0xFFu)
         return g_mip_env_override;
     const uint8_t ui_mode = temporal_dlss_mip_bias_mode();
@@ -132,6 +122,7 @@ GAME_ABI void dt_end_render(void* pass);
 
 GAME_ABI void* dt_create_sampler_hook(void* device, const dt_dlss::SdlGpuSamplerCreateInfo* info) {
     void* base = dt_stock_create_sampler(device, info);
+    ensure_mip_env_checked();
     if (base && device && info && g_mip_env_override != dt_dlss::kMipBiasOff) {
         SamplerLockGuard lock(g_sampler_lock);
         g_mip_cache.register_sampler(device, base, *info, dt_stock_create_sampler);
@@ -245,6 +236,14 @@ GAME_ABI bool dt_screenshot_hook(void* renderer, void* path, uint32_t max_w, flo
 }
 
 } // extern "C"
+
+bool dt_dlss_env_mip_bias(uint8_t& out_mode) {
+    ensure_mip_env_checked();
+    if (g_mip_env_override == 0xFFu)
+        return false;
+    out_mode = g_mip_env_override;
+    return true;
+}
 
 void dt_mip_bias_leave_scene() {
     dt_mip_bias_in_scene = 0u;

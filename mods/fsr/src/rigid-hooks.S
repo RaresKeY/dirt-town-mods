@@ -1,38 +1,54 @@
 .text
 .globl dt_upload_rigid, dt_upload_rigid_27184849
+.seh_proc dt_upload_rigid
 dt_upload_rigid:
     # Build 27140130: RDI is the draw record at these callsites.
     subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
     movq %rdi, 32(%rsp)
     call dt_track_mesh_uniform
     addq $40, %rsp
     ret
+.seh_endproc
 
+.seh_proc dt_upload_rigid_27184849
 dt_upload_rigid_27184849:
     # Build 27184849: RBP is the draw record at these callsites.
     subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
     movq %rbp, 32(%rsp)
     call dt_track_mesh_uniform
     addq $40, %rsp
     ret
+.seh_endproc
 
 .ifdef DT_REPLAY_SKIN
 .globl dt_upload_skin, dt_upload_skin_27184849
+.seh_proc dt_upload_skin
 dt_upload_skin:
     # Build 27140130: Both avatar uniform calls keep the draw record in RDI.
     subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
     movq %rdi, 32(%rsp)
     call dt_track_skin_uniform
     addq $40, %rsp
     ret
+.seh_endproc
 
+.seh_proc dt_upload_skin_27184849
 dt_upload_skin_27184849:
     # Build 27184849: Both avatar uniform calls keep the draw record in RBP.
     subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
     movq %rbp, 32(%rsp)
     call dt_track_skin_uniform
     addq $40, %rsp
     ret
+.seh_endproc
 .endif
 
 .ifdef DT_REPLAY_RIGID

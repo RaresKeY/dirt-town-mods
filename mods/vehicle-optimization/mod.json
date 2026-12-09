@@ -3,7 +3,7 @@
   "id": "vehicle-optimization",
   "name": "Dirt Town Stock Vehicle Optimization",
   "version": "0.2.0",
-  "summary": "Distance-based multi-LOD stock vehicle optimization with 16-player adaptive LOD scaling, dynamic .coarse/.dtuv loading, BC7/RGBA8 baked bevel/AO Texture2DArray streaming, auto-growing companion UV+tangent VB, and dt.vehicle_opt v2 service.",
+  "summary": "16-player adaptive vehicle LOD scaling on stock .coarse meshes and cab-mirror Stock-LOD0 safeguard out of the box, plus optional local multi-LOD .mesh/.coarse/.dtuv streaming, BC7/RGBA8 vehicles_baked.dtbak support, and dt.vehicle_opt v2 service.",
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
   "stock_exe_sha256": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",

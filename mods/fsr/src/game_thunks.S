@@ -24,6 +24,11 @@ THUNK dt_stock_swapchain_params
 THUNK dt_stock_submit
 THUNK dt_stock_wait_acquire
 THUNK dt_stock_wait_swapchain
+THUNK dt_stock_create_sampler
+THUNK dt_stock_release_sampler
+THUNK dt_stock_bind_fragment_samplers
+THUNK dt_stock_fxaa_pass
+THUNK dt_stock_screenshot
 
 /* Live SDL dynapi slot jump (reads live *slot even after SDL_InitDynamicAPI) */
 .globl dt_stock_allowed_frames
@@ -48,14 +53,23 @@ THUNK dt_create_graphics_pipeline
 THUNK dt_release_graphics_pipeline
 THUNK dt_release_gpu_shader
 THUNK dt_end_render
+THUNK dt_acquire_cmdbuf
+THUNK dt_push_fragment_uniform
+THUNK dt_begin_copy_pass
+THUNK dt_copy_texture_to_texture
+THUNK dt_end_copy_pass
+THUNK dt_get_window_flags
 
 /* Game engine, mesh, settings, and UI functions */
-THUNK dt_stock_mesh_draw
+THUNK dt_stock_mesh_draw_site0
+THUNK dt_stock_mesh_draw_site1
 THUNK dt_stock_vertex_uniform
 THUNK dt_stock_toml_find
 THUNK dt_stock_toml_bool
 THUNK dt_stock_toml_integer
 THUNK dt_stock_settings_equal
+THUNK dt_stock_get_settings
+THUNK dt_stock_save_machine_settings
 THUNK dt_stock_stream_init
 THUNK dt_stock_fprintf
 THUNK dt_stock_render_size

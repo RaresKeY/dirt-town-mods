@@ -9,6 +9,7 @@
 
 #include "dlss-fxaa-skip.h"
 #include "dlss-mip-bias.h"
+#include "temporal-mv-queue.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1171,6 +1172,96 @@ void test_dlss_fxaa_skip_contract() {
     std::printf("DLSS fxaa_fs skip contract and render-graph safety tests passed.\n");
 }
 
+void test_mip_bias_env_parsing_and_custom_mv_queue() {
+    // 1. Mip bias mode validation, env parsing, and [Env Locked] preview strings.
+    expect(dt_dlss::is_valid_mip_bias_mode(0u) && dt_dlss::is_valid_mip_bias_mode(1u)
+           && dt_dlss::is_valid_mip_bias_mode(2u) && !dt_dlss::is_valid_mip_bias_mode(3u),
+           "mip bias mode validity bounds");
+    uint8_t mode = 99u;
+    expect(dt_dlss::parse_mip_bias_env_token("balanced", 8u, mode) && mode == dt_dlss::kMipBiasBalanced, "env balanced");
+    expect(dt_dlss::parse_mip_bias_env_token("HALF", 4u, mode) && mode == dt_dlss::kMipBiasBalanced, "env half");
+    expect(dt_dlss::parse_mip_bias_env_token("Full", 4u, mode) && mode == dt_dlss::kMipBiasFull, "env full");
+    expect(dt_dlss::parse_mip_bias_env_token("1", 1u, mode) && mode == dt_dlss::kMipBiasFull, "env 1");
+    expect(dt_dlss::parse_mip_bias_env_token("off", 3u, mode) && mode == dt_dlss::kMipBiasOff, "env off");
+    expect(dt_dlss::parse_mip_bias_env_token("0", 1u, mode) && mode == dt_dlss::kMipBiasOff, "env 0");
+    expect(dt_dlss::parse_mip_bias_env_token("2", 1u, mode) && mode == dt_dlss::kMipBiasOff, "env 2");
+    expect(!dt_dlss::parse_mip_bias_env_token("bogus", 5u, mode), "invalid mip bias env rejected");
+    expect(std::strstr(dt_dlss::mip_bias_mode_preview(dt_dlss::kMipBiasBalanced, true), "[Env Locked]") != nullptr,
+           "env-locked balanced preview shows [Env Locked]");
+    expect(std::strstr(dt_dlss::mip_bias_mode_preview(dt_dlss::kMipBiasOff, true), "[Env Locked]") != nullptr,
+           "env-locked off preview shows [Env Locked]");
+    expect(std::strstr(dt_dlss::mip_bias_mode_preview(dt_dlss::kMipBiasFull, false), "[Env Locked]") == nullptr,
+           "unlocked preview omits [Env Locked]");
+
+    // 2. Custom rigid MV queue ("dt.temporal_mv" v1): stride validation, basis identity normalization,
+    //    duplicate suppression, consecutive-frame matching, and camera-origin anchor shift compensation.
+    static dt_mv::CustomRigidQueue q{};
+    q.reset();
+    void* vb = reinterpret_cast<void*>(0x10000u);
+    void* ib = reinterpret_cast<void*>(0x20000u);
+    void* ren = reinterpret_cast<void*>(0x30000u);
+    void* dep = reinterpret_cast<void*>(0x40000u);
+    float mvp0[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    float mvp1[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0.25f,0,0,1};
+    float zero_basis[12]{};
+    double anc0[3] = {100.0, 2.0, -50.0};
+    double anc1[3] = {101.0, 2.0, -50.5};
+    float cam0[3] = {100.0f, 2.0f, -50.0f};
+    float cam1[3] = {101.0f, 2.0f, -50.5f};
+    float jit0[2] = {0.0f, -0.166667f};
+    float jit1[2] = {-0.25f, 0.166667f};
+
+    // Reject unsupported strides and bad index_size.
+    expect(!q.enqueue(vb, ib, 0u, 0u, 24u, 1u, 300u, 0u, 0, 1u, 0u, mvp0, zero_basis, anc0), "stride 24 rejected");
+    expect(!q.enqueue(vb, ib, 0u, 0u, 44u, 1u, 300u, 0u, 0, 1u, 0u, mvp0, zero_basis, anc0), "stride 44 rejected");
+    expect(!q.enqueue(vb, ib, 0u, 0u, 32u, 2u, 300u, 0u, 0, 1u, 0u, mvp0, zero_basis, anc0), "index_size 2 rejected");
+    expect(!q.enqueue(nullptr, ib, 0u, 0u, 32u, 1u, 300u, 0u, 0, 1u, 0u, mvp0, zero_basis, anc0), "null vb rejected");
+
+    // Frame 10: enqueue 32-byte QH4M vehicle part + 28-byte stock-stride part + duplicate key.
+    expect(q.enqueue(vb, ib, 0u, 0u, 32u, 1u, 300u, 0u, 0, 42u, 1u, mvp0, zero_basis, anc0), "32B part 1 enqueued");
+    expect(q.enqueue(vb, ib, 0u, 0u, 28u, 0u, 120u, 300u, 0, 42u, 2u, mvp0, zero_basis, anc0), "28B part 2 enqueued");
+    expect(q.enqueue(vb, ib, 0u, 0u, 32u, 1u, 60u, 420u, 0, 42u, 3u, mvp0, zero_basis, anc0), "dup part 3a enqueued");
+    expect(q.enqueue(vb, ib, 0u, 0u, 32u, 1u, 60u, 420u, 0, 42u, 3u, mvp0, zero_basis, anc0), "dup part 3b enqueued");
+    q.commit_pending(10u, ren, dep, 1920u, 1080u, jit0, cam0);
+    expect(q.pending_count == 0u && q.current_frame().count == 3u, "pending committed and deduplicated");
+    // Zeroed model_basis normalized to identity.
+    expect(q.current_frame().draws[0].model_basis[0] == 1.0f
+           && q.current_frame().draws[0].model_basis[5] == 1.0f
+           && q.current_frame().draws[0].model_basis[10] == 1.0f,
+           "zero model_basis normalized to identity");
+    expect(q.current_frame().draws[2].duplicate == 1u, "duplicate key marked ambiguous");
+
+    // Frame 12: part 1 moved (camera + vehicle moved), part 2 completely static on static camera test,
+    // part 3 duplicate stays suppressed, part 4 teleported >64m relative to camera gets rejected.
+    double anc_tp[3] = {500.0, 2.0, -50.0};
+    expect(q.enqueue(vb, ib, 0u, 0u, 32u, 1u, 300u, 0u, 0, 42u, 1u, mvp1, zero_basis, anc1), "frame 12 part 1");
+    expect(q.enqueue(vb, ib, 0u, 0u, 28u, 0u, 120u, 300u, 0, 42u, 2u, mvp0, zero_basis, anc0), "frame 12 part 2");
+    expect(q.enqueue(vb, ib, 0u, 0u, 32u, 1u, 60u, 420u, 0, 42u, 3u, mvp1, zero_basis, anc1), "frame 12 part 3");
+    q.commit_pending(12u, ren, dep, 1920u, 1080u, jit1, cam1);
+
+    const auto& cur = q.current_frame();
+    const auto& prev = q.previous_frame();
+    const auto* m1 = dt_mv::CustomRigidQueue::find_match(prev, cur.draws[0].key, 0u);
+    const auto* m2 = dt_mv::CustomRigidQueue::find_match(prev, cur.draws[1].key, 1u);
+    const auto* m3 = dt_mv::CustomRigidQueue::find_match(prev, cur.draws[2].key, 2u);
+    expect(m1 && m2 && m3, "all parts matched across frames");
+    // Camera-origin shift compensation: anc1 - anc0 == cam1 - cam0 -> compensated jump == 0!
+    expect(dt_mv::anchor_camera_compensated_jump_sq(cur.draws[0].anchor, m1->anchor, cam1, cam0) < 1e-9,
+           "anchor shift tracking camera origin cancels to zero");
+    expect(dt_mv::should_replay_custom_draw(cur.draws[0], *m1, cam1, cam0), "moving 32B part replays");
+    // Bit-identical draw with static camera skips cleanly; non-static camera replays.
+    expect(!dt_mv::should_replay_custom_draw(cur.draws[1], *m2, cam0, cam0), "bit-identical static draw skips");
+    expect(dt_mv::should_replay_custom_draw(cur.draws[1], *m2, cam1, cam0), "camera-moved draw replays");
+    // Duplicate in previous frame never replays.
+    expect(!dt_mv::should_replay_custom_draw(cur.draws[2], *m3, cam1, cam0), "ambiguous duplicate suppressed");
+    // Teleport >64m relative to camera is rejected cleanly.
+    dt_mv::CustomRigidRecord tp_rec = cur.draws[0];
+    tp_rec.anchor[0] = anc_tp[0];
+    expect(!dt_mv::should_replay_custom_draw(tp_rec, *m1, cam1, cam0), "teleported vehicle history rejected");
+
+    std::printf("DLSS mip-bias env lock and custom temporal MV queue tests passed.\n");
+}
+
 } // namespace
 
 int main() {
@@ -1181,6 +1272,7 @@ int main() {
     test_dlss_mip_lod_bias_math_and_filter();
     test_dlss_mip_bias_sampler_cache_lifecycle();
     test_dlss_fxaa_skip_contract();
+    test_mip_bias_env_parsing_and_custom_mv_queue();
     if (failures != 0) {
         std::fprintf(stderr, "TOTAL FAILURES: %d\n", failures);
         return 1;

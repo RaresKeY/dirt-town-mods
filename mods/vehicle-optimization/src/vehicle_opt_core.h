@@ -73,6 +73,7 @@ inline constexpr uint32_t kMaxDrawRecordsScan = 16384u;
 inline constexpr uint32_t kLodMinHoldFrames = 30u;
 inline constexpr float kStockForceLod0NearM = 10000.0f;
 inline constexpr float kStockForceLod0FarM = 20000.0f;
+inline constexpr uint32_t kRendererDebugForceLod0Bit = (1u << 19);
 
 struct DtUvHeader {
     uint32_t magic;
@@ -309,6 +310,10 @@ bool extend_vertex_input_state(const SdlVertexBufferDesc* src_vbs, uint32_t src_
                                SdlVertexAttribute (&dst_attrs)[kMaxPipelineAttrs], uint32_t& dst_attr_count);
 
 uint32_t count_active_vehicles_in_draws(const uint8_t* draws_begin, const uint8_t* draws_end);
+bool should_advance_lod_sample(uint32_t site_index, uint8_t is_shadow_arg, uint8_t is_mirror_pass);
+bool should_force_mirror_lod0(bool enabled, DtVehicleLodMode mode, bool has_mod_meshes);
+uint8_t begin_mirror_lod0_guard(uint32_t* debug_flags, bool force_lod0);
+void end_mirror_lod0_guard(uint32_t* debug_flags, uint8_t guard_token);
 
 void default_vehicle_opt_config(VehicleOptConfig& out);
 bool parse_bool_env(const char* value, size_t len, bool& out_enabled);
@@ -449,5 +454,7 @@ struct PassBindTracker {
                                            const HandleMap<kMeshUvMapCap, MeshUvBinding>& mesh_uv_map,
                                            void* dummy_uv_vb, bool enabled);
 };
+
+uint32_t remove_entries_by_uv_vb(HandleMap<kMeshUvMapCap, MeshUvBinding>& map, void* uv_vb);
 
 } // namespace dt_vopt

@@ -54,6 +54,8 @@ struct RigidDrawStats {
 static_assert(sizeof(RigidDrawStats) == 64);
 
 void finish_rigid_frame(void* command, void* motion, void* depth, bool reset);
+void discard_pending_custom_draws();
+extern "C" const void* dt_temporal_mv_service_ptr();
 #ifdef DT_REPLAY_RIGID
 struct ReplayPassState {
     void* pass;
@@ -68,7 +70,9 @@ extern DT_HIDDEN ReplayPassState dt_replay_pass;
 
 void clear_rigid_device(void* device);
 void* create_rigid_pipeline(void* device);
+void* create_rigid_pipeline_stride(void* device, uint32_t stride);
 void* begin_rigid_replay(void* command, void* pipeline, void* motion, void* depth);
+void switch_rigid_replay_pipeline(void* pass, void* pipeline);
 void replay_rigid_draw(void* command, void* pass, const RigidDraw& current, const RigidDraw& previous,
                         uint32_t width, uint32_t height, const float* current_jitter, const float* previous_jitter);
 void end_rigid_replay(void* pass);
