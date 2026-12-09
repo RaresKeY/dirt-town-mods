@@ -64,7 +64,9 @@ void* memmove(void* dst, const void* src, size_t n) {
 /* Direct Win32 kernel32.dll imports (no hardcoded game IAT offsets needed). */
 __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
 __declspec(dllimport) int32_t __stdcall CreateDirectoryW(const char16_t*, void*);
+__declspec(dllimport) void* __stdcall CreateEventW(void*, int32_t, int32_t, const char16_t*);
 __declspec(dllimport) void* __stdcall CreateFileW(const char16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+__declspec(dllimport) void* __stdcall CreateThread(void*, size_t, uint32_t(__stdcall*)(void*), void*, uint32_t, uint32_t*);
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
 __declspec(dllimport) uint32_t __stdcall ExpandEnvironmentStringsW(const char16_t*, char16_t*, uint32_t);
 __declspec(dllimport) void* __stdcall LoadLibraryExW(const char16_t*, void*, uint32_t);
@@ -76,6 +78,8 @@ __declspec(dllimport) void __stdcall OutputDebugStringA(const char*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceCounter(int64_t*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceFrequency(int64_t*);
 __declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
+__declspec(dllimport) int32_t __stdcall SetEvent(void*);
+__declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableW(const char16_t*, char16_t*, uint32_t);
 
@@ -135,6 +139,18 @@ int32_t dt_read_file(void* handle, void* dst, uint32_t bytes, uint32_t* read_out
 }
 int32_t dt_close_handle(void* handle) {
     return CloseHandle(handle);
+}
+void* dt_create_event(int32_t manual_reset, int32_t initial_state) {
+    return CreateEventW(nullptr, manual_reset, initial_state, nullptr);
+}
+int32_t dt_set_event(void* handle) {
+    return SetEvent(handle);
+}
+void* dt_create_thread(uint32_t(__stdcall* entry)(void*), void* param) {
+    return CreateThread(nullptr, 0, entry, param, 0u, nullptr);
+}
+uint32_t dt_wait_object(void* handle, uint32_t timeout_ms) {
+    return WaitForSingleObject(handle, timeout_ms);
 }
 
 /* Zero-initialized .bss state blocks owned directly by dlss.dll (zero disk footprint). */
@@ -276,6 +292,7 @@ void dt_bind_fragment_samplers_hook();
 void dt_fxaa_pass_hook();
 void dt_screenshot_hook();
 const void* dt_temporal_mv_service_ptr();
+void dt_dlss_on_post_init(void* user_data);
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -589,6 +606,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (api->struct_size >= offsetof(DtHostApi, register_mod_settings_section) + sizeof(api->register_mod_settings_section)
         && api->register_mod_settings_section) {
         api->register_mod_settings_section("DLSS & DLAA", &dt_temporal_mod_settings_section, nullptr);
+    }
+
+    if (DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
+        api->register_post_init(&dt_dlss_on_post_init, nullptr);
     }
 
     api->log(DT_LOG_INFO, "dlss", "Dirt Town DLSS & DLAA plugin initialized (all runtime hooks active)");

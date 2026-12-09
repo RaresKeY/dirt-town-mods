@@ -54,11 +54,19 @@ struct EngineWavBank {
     bool loaded;
 };
 
+enum BankLoadState : uint32_t {
+    kBankUnloaded = 0u,
+    kBankLoading  = 1u,
+    kBankLoaded   = 2u,
+    kBankFailed   = 3u,
+};
+
 struct EngineProfileEntry {
     char id[40];
     char bank_dir[256];
     dt_eng::EngineConfig cfg;
     EngineWavBank bank;
+    uint32_t load_state; // BankLoadState (accessed atomically across main & loader threads)
     bool valid;
     bool is_custom;
 };
@@ -267,6 +275,8 @@ struct EngineVoicePool {
 
     EngineProfileEntry profiles[kMaxEngineProfiles]{};
     uint32_t profile_count = 0u;
+    uint32_t bank_request_mask = 0u; // Atomic bitmask of owner profile indices queued for async WAV load
+    uint32_t loader_shutdown = 0u;   // Atomic flag stopping background WAV loader cleanly on destroy
 
     EngineVoiceSlot voices[kMaxEngineVoices]{};
     uint32_t next_generation = 1u;
@@ -370,6 +380,8 @@ struct EngineVoicePool {
 
     void init_builtin_profiles() {
         profile_count = 0u;
+        __atomic_store_n(&bank_request_mask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&loader_shutdown, 0u, __ATOMIC_RELAXED);
         for (uint32_t i = 0; i < kMaxEngineProfiles; ++i) {
             profiles[i] = EngineProfileEntry{};
         }
@@ -516,6 +528,89 @@ struct EngineVoicePool {
         return -1;
     }
 
+    /* Resolve alias built-in profiles (e.g. tractor_diesel -> dozer_diesel) to their owning WAV bank index. */
+    int32_t resolve_bank_owner_index(uint32_t pidx) const {
+        if (pidx >= profile_count || !profiles[pidx].valid) return -1;
+        const auto& p = profiles[pidx];
+        if (!p.is_custom && p.bank_dir[0] != '\0') {
+            const int32_t donor = find_profile_index(p.bank_dir);
+            if (donor >= 0) return donor;
+        }
+        return static_cast<int32_t>(pidx);
+    }
+
+    BankLoadState profile_bank_state(uint32_t pidx) const {
+        const int32_t owner = resolve_bank_owner_index(pidx);
+        if (owner < 0) return kBankFailed;
+        const uint32_t st = __atomic_load_n(&profiles[owner].load_state, __ATOMIC_ACQUIRE);
+        if (st == kBankUnloaded && profiles[owner].bank.loaded)
+            return kBankLoaded; // Backwards-compatible direct single-thread bank load in tests
+        return static_cast<BankLoadState>(st);
+    }
+
+    bool profile_bank_is_ready(uint32_t pidx) const {
+        return profile_bank_state(pidx) == kBankLoaded;
+    }
+
+    /* Queue an on-demand async WAV load for profile `pidx` (resolving aliases to their donor bank).
+     * Returns true ONLY when this call transitioned Unloaded -> Loading and enqueued a new job. */
+    bool request_profile_bank_load(uint32_t pidx, uint32_t* out_owner_idx = nullptr) {
+        const int32_t owner = resolve_bank_owner_index(pidx);
+        if (owner < 0 || static_cast<uint32_t>(owner) >= kMaxEngineProfiles) return false;
+        const uint32_t uowner = static_cast<uint32_t>(owner);
+        if (out_owner_idx) *out_owner_idx = uowner;
+        auto& op = profiles[uowner];
+        if (op.is_custom && op.bank_dir[0] == '\0') return false;
+        uint32_t expected = kBankUnloaded;
+        if (!__atomic_compare_exchange_n(&op.load_state, &expected, kBankLoading, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        if (op.bank.loaded) {
+            __atomic_store_n(&op.load_state, kBankLoaded, __ATOMIC_RELEASE);
+            return false;
+        }
+        __atomic_fetch_or(&bank_request_mask, 1u << uowner, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    /* Background worker: pop the lowest queued owner profile index, or -1 if none pending. */
+    int32_t pop_next_bank_request() {
+        for (;;) {
+            uint32_t mask = __atomic_load_n(&bank_request_mask, __ATOMIC_ACQUIRE);
+            if (mask == 0u) return -1;
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(mask));
+            const uint32_t next = mask & ~(1u << idx);
+            if (__atomic_compare_exchange_n(&bank_request_mask, &mask, next, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return static_cast<int32_t>(idx);
+            }
+        }
+    }
+
+    /* Background worker: publish Loaded or Failed after populating profiles[owner_idx].bank. */
+    void publish_bank_load_result(uint32_t owner_idx, bool ok) {
+        if (owner_idx >= kMaxEngineProfiles) return;
+        if (!ok) profiles[owner_idx].bank.loaded = false;
+        __atomic_store_n(&profiles[owner_idx].load_state, ok ? kBankLoaded : kBankFailed, __ATOMIC_RELEASE);
+    }
+
+    void request_loader_shutdown() {
+        __atomic_store_n(&loader_shutdown, 1u, __ATOMIC_RELEASE);
+    }
+
+    bool is_loader_shutting_down() const {
+        return __atomic_load_n(&loader_shutdown, __ATOMIC_ACQUIRE) != 0u;
+    }
+
+    uint32_t count_loaded_banks() const {
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < profile_count; ++i) {
+            if (profiles[i].valid && profile_bank_is_ready(i)) ++n;
+        }
+        return n;
+    }
+
     bool register_custom_profile(const char* profile_id, const char* bank_dir, const DtEngineVoiceConfig& cfg,
                                  const EngineWavBank* preloaded_bank = nullptr) {
         if (!profile_id || !profile_id[0])
@@ -523,18 +618,34 @@ struct EngineVoicePool {
         const int32_t existing = find_profile_index(profile_id);
         if (existing >= 0) {
             auto& e = profiles[existing];
-            // Allow upgrading an existing unloaded profile when a valid loaded bank arrives later.
-            if (!e.bank.loaded && preloaded_bank && preloaded_bank->loaded) {
-                str_copy(e.bank_dir, sizeof(e.bank_dir), bank_dir ? bank_dir : "");
-                e.cfg = make_cfg_from_c(cfg);
-                e.bank = *preloaded_bank;
-                for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
-                    if (voices[i].in_use && voices[i].profile_index == static_cast<uint32_t>(existing)) {
-                        voices[i].sim.cfg = e.cfg;
-                        bind_bank_to_mixer(e.bank, e.cfg, voices[i].mixer);
+            const uint32_t st = __atomic_load_n(&e.load_state, __ATOMIC_ACQUIRE);
+            const bool already_loaded = (st == kBankLoaded) || (st == kBankUnloaded && e.bank.loaded);
+            // Allow upgrading an existing unloaded profile when a valid loaded bank arrives later,
+            // or when a placeholder without bank_dir receives its directory for lazy loading.
+            if (!already_loaded && st == kBankUnloaded) {
+                const bool has_preloaded = (preloaded_bank && preloaded_bank->loaded);
+                const bool upgrades_dir = (e.bank_dir[0] == '\0' && bank_dir && bank_dir[0] != '\0');
+                if (has_preloaded || upgrades_dir) {
+                    str_copy(e.bank_dir, sizeof(e.bank_dir), bank_dir ? bank_dir : "");
+                    e.cfg = make_cfg_from_c(cfg);
+                    if (has_preloaded) {
+                        e.bank = *preloaded_bank;
+                        __atomic_store_n(&e.load_state, kBankLoaded, __ATOMIC_RELEASE);
+                        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+                            if (voices[i].in_use && voices[i].profile_index == static_cast<uint32_t>(existing)) {
+                                voices[i].sim.cfg = e.cfg;
+                                bind_bank_to_mixer(e.bank, e.cfg, voices[i].mixer);
+                            }
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+                            if (voices[i].in_use && voices[i].profile_index == static_cast<uint32_t>(existing)) {
+                                voices[i].sim.cfg = e.cfg;
+                            }
+                        }
                     }
+                    return true;
                 }
-                return true;
             }
             return false;
         }
@@ -544,8 +655,11 @@ struct EngineVoicePool {
         str_copy(e.id, sizeof(e.id), profile_id);
         str_copy(e.bank_dir, sizeof(e.bank_dir), bank_dir ? bank_dir : "");
         e.cfg = make_cfg_from_c(cfg);
-        if (preloaded_bank) {
+        if (preloaded_bank && preloaded_bank->loaded) {
             e.bank = *preloaded_bank;
+            __atomic_store_n(&e.load_state, kBankLoaded, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&e.load_state, kBankUnloaded, __ATOMIC_RELEASE);
         }
         e.valid = true;
         e.is_custom = true;
@@ -555,6 +669,8 @@ struct EngineVoicePool {
     uint32_t acquire_voice(const char* profile_id, bool is_stock_mirror = false, uintptr_t stock_key = 0u) {
         const int32_t pidx = find_profile_index(profile_id);
         if (pidx < 0) return 0u;
+        const int32_t owner = resolve_bank_owner_index(static_cast<uint32_t>(pidx));
+        const bool bank_ready = (owner >= 0) && profile_bank_is_ready(static_cast<uint32_t>(pidx));
         for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
             if (!voices[i].in_use) {
                 auto& v = voices[i];
@@ -571,7 +687,9 @@ struct EngineVoicePool {
                 v.sim.reset(true);
                 v.mixer.reset_voices();
                 apply_layer_mix_to_voice(v);
-                bind_bank_to_mixer(profiles[pidx].bank, profiles[pidx].cfg, v.mixer);
+                if (bank_ready) {
+                    bind_bank_to_mixer(profiles[owner].bank, profiles[pidx].cfg, v.mixer);
+                }
                 return make_handle(i, v.generation);
             }
         }
@@ -599,7 +717,15 @@ struct EngineVoicePool {
         if (pidx < 0) return false;
         v.profile_index = static_cast<uint32_t>(pidx);
         v.sim.cfg = profiles[pidx].cfg;
-        bind_bank_to_mixer(profiles[pidx].bank, profiles[pidx].cfg, v.mixer);
+        const int32_t owner = resolve_bank_owner_index(static_cast<uint32_t>(pidx));
+        if (owner >= 0 && profile_bank_is_ready(static_cast<uint32_t>(pidx))) {
+            bind_bank_to_mixer(profiles[owner].bank, profiles[pidx].cfg, v.mixer);
+        } else {
+            // Clear stale clips from previous profile while new bank loads asynchronously.
+            EngineWavBank empty{};
+            bind_bank_to_mixer(empty, profiles[pidx].cfg, v.mixer);
+            v.mixer.crank_env = 0.0f;
+        }
         return true;
     }
 
@@ -728,9 +854,13 @@ struct EngineVoicePool {
             v.sim.speed_mps = dt_eng::clampf(in.override_speed_mps, 0.0f, 120.0f);
         }
 
-        // Refresh bank clips if loaded asynchronously after voice acquisition
-        if (v.profile_index < profile_count && profiles[v.profile_index].bank.loaded && !v.mixer.idle_ext.clip.samples) {
-            bind_bank_to_mixer(profiles[v.profile_index].bank, profiles[v.profile_index].cfg, v.mixer);
+        // Bind clips cleanly with zero-click fade-in once on-demand async bank load completes.
+        if (v.profile_index < profile_count && !v.mixer.idle_ext.clip.samples) {
+            const int32_t owner = resolve_bank_owner_index(v.profile_index);
+            if (owner >= 0 && profile_bank_is_ready(v.profile_index)) {
+                bind_bank_to_mixer(profiles[owner].bank, profiles[v.profile_index].cfg, v.mixer);
+                v.mixer.crank_env = 0.0f;
+            }
         }
 
         apply_layer_mix_to_voice(v);

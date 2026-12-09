@@ -12,6 +12,7 @@
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_framework_api.h"
 #include "dt_vehicle_opt_api.h"
+#include "vf_avatar_safety.h"
 #include "vf_render.h"
 #include "vf_sfx_bank.h"
 #include "vf_sfx_mixer.h"
@@ -27,14 +28,33 @@ int _fltused = 0;
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    size_t i = 0;
+    while (i + 8u <= n) {
+        uint64_t v;
+        __builtin_memcpy_inline(&v, s + i, 8);
+        __builtin_memcpy_inline(d + i, &v, 8);
+        i += 8u;
+    }
+    while (i < n) {
+        d[i] = s[i];
+        ++i;
+    }
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const uint8_t b = static_cast<uint8_t>(ch);
-    for (size_t i = 0; i < n; ++i) d[i] = b;
+    const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    while (i + 8u <= n) {
+        __builtin_memcpy_inline(d + i, &w, 8);
+        i += 8u;
+    }
+    while (i < n) {
+        d[i] = b;
+        ++i;
+    }
     return dst;
 }
 
@@ -50,6 +70,16 @@ void* memmove(void* dst, const void* src, size_t n) {
 }
 
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+__declspec(dllimport) void* __stdcall CreateEventW(void*, int32_t, int32_t, const char16_t*);
+__declspec(dllimport) void* __stdcall CreateFileW(const char16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+__declspec(dllimport) void* __stdcall CreateThread(void*, size_t, uint32_t(__stdcall*)(void*), void*, uint32_t, uint32_t*);
+__declspec(dllimport) uint32_t __stdcall GetFileSize(void*, uint32_t*);
+__declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
+__declspec(dllimport) int32_t __stdcall SetEvent(void*);
+__declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
+__declspec(dllimport) int32_t __stdcall CloseHandle(void*);
+__declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
+__declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
 
 } // extern "C"
 
@@ -555,6 +585,24 @@ char g_path_tmp1[512]{};
 char g_path_tmp2[512]{};
 char g_asset_path_tmp[512]{};
 bool g_skid_bank_registered = false;
+uint32_t g_preloaded_bp_mask = 0u;
+
+// Persistent background Win32 worker for non-blocking .qh4m mesh & 27-WAV SFX CPU loading
+void* g_asset_worker_thread = nullptr;
+void* g_asset_worker_event = nullptr;
+uint32_t g_asset_worker_stop = 0u;
+uint32_t g_sfx_worker_req_mask = 0u; // bit 0 = SkidSteer SFX (15 WAVs), bit 1 = Buggy SFX (12 WAVs)
+char g_worker_pack_dirs[dt_vf::kMaxBlueprints][260]{};
+uint32_t g_worker_pack_count = 0u;
+char g_worker_mod_dir[260]{};
+char g_worker_path_tmp[512]{};
+char16_t g_worker_wpath_tmp[512]{};
+
+void preload_blueprint_assets_idx(uint32_t bp_idx);
+void preload_blueprint_assets_by_id(const char* bp_id);
+void preload_active_vehicles_assets();
+void try_register_skidsteer_engine_bank();
+void shutdown_vf_asset_worker();
 char g_ui_tmp[256]{};
 char g_ui_btn[96]{};
 char g_hud_line0[160]{};
@@ -809,7 +857,14 @@ bool load_sidecar_from_disk(uint32_t site_hash) {
         const bool ok = dt_vf::deserialize_vf_save(raw, len, site_hash, g_save_snap);
         (*g_sdl_free_slot)(raw);
         if (ok) {
+            // Trigger deferred S70 engine bank registration + background .qh4m/SFX preload for every
+            // vehicle referenced in this sidecar BEFORE import_save_snapshot() spawns them!
+            for (uint32_t vi = 0u; vi < g_save_snap.vehicle_count && vi < dt_vf::kMaxActiveVehicles; ++vi) {
+                const int32_t bpi = g_vf.find_blueprint_by_hash(g_save_snap.vehicles[vi].blueprint_hash);
+                if (bpi >= 0) preload_blueprint_assets_idx(static_cast<uint32_t>(bpi));
+            }
             g_vf.import_save_snapshot(g_save_snap, live_terrain_cb, g_active_world);
+            preload_active_vehicles_assets();
         }
         return ok;
     };
@@ -1386,70 +1441,41 @@ void apply_live_chain_solver_forces(void* world) {
     }
 }
 
-// Proven Dirt Town std::deque<Walker>* + slot_table[first_walker + i] lookup (identical to qh400-helicopter).
+// Hardened Dirt Town std::deque<Walker>* + slot_table[first_walker + i] lookup.
+// Validates canonical user-space pointers & vector/deque bounds BEFORE every dereference so both
+// stock 8-player and 16-player multiplayer-optimizations tables are 100% crash-proof.
 void* find_local_avatar(void* world) {
     if (!world || g_build->off_world_walker_pool == 0u) return nullptr;
-    const auto* w = static_cast<const uint8_t*>(world);
-    const auto* dq = *reinterpret_cast<const uint8_t* const*>(w + g_build->off_world_walker_pool);
-    const auto* slot_table = *reinterpret_cast<const int32_t* const*>(w + g_build->off_world_slot_table);
-    const size_t first_walker = *reinterpret_cast<const size_t*>(w + g_build->off_world_first_walker);
-    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + g_build->off_world_local_slot);
-    if (!dq || !slot_table || local_slot < 0) return nullptr;
-
-    // Walkers live in libstdc++ std::deque<Walker> (sizeof(Walker) >= 512 => buf_size = 1 per node).
-    const uintptr_t s_cur   = *reinterpret_cast<const uintptr_t*>(dq + 0x10u);
-    const uintptr_t s_first = *reinterpret_cast<const uintptr_t*>(dq + 0x18u);
-    const uintptr_t s_last  = *reinterpret_cast<const uintptr_t*>(dq + 0x20u);
-    void* const* const s_node = *reinterpret_cast<void* const* const*>(dq + 0x28u);
-    const uintptr_t f_cur   = *reinterpret_cast<const uintptr_t*>(dq + 0x30u);
-    const uintptr_t f_first = *reinterpret_cast<const uintptr_t*>(dq + 0x38u);
-    void* const* const f_node = *reinterpret_cast<void* const* const*>(dq + 0x48u);
-    if (!s_node || !f_node || f_node < s_node) return nullptr;
-
-    const size_t stride = g_build->walker_stride;
-    if (stride == 0u) return nullptr;
-    const ptrdiff_t node_span = f_node - s_node;
-    if (node_span == 0 && s_cur == f_cur) return nullptr;
-    const size_t count = (node_span == 0)
-        ? static_cast<size_t>((f_cur - s_cur) / stride)
-        : (static_cast<size_t>(node_span - 1)
-           + static_cast<size_t>((f_cur - f_first) / stride)
-           + static_cast<size_t>((s_last - s_cur) / stride));
-    if (count == 0u || count > 512u) return nullptr;
-
-    const size_t start_off = static_cast<size_t>((s_cur - s_first) / stride);
-    if (reinterpret_cast<uintptr_t>(dq) < 0x10000u || reinterpret_cast<uintptr_t>(slot_table) < 0x10000u
-        || reinterpret_cast<uintptr_t>(s_node) < 0x10000u || first_walker > 4096u) {
-        return nullptr;
-    }
-    for (size_t i = 0u; i < count; ++i) {
-        if (slot_table[first_walker + i] == local_slot) {
-            const size_t node_off = start_off + i;
-            void* walker = (node_off == 0u) ? reinterpret_cast<void*>(s_cur) : s_node[node_off];
-            if (reinterpret_cast<uintptr_t>(walker) < 0x10000u) return nullptr;
-            g_current_local_avatar = walker;
-            return walker;
-        }
-    }
-    return nullptr;
+    const dt_vf::AvatarLookupOffsets off{
+        g_build->off_world_walker_pool,
+        g_build->off_world_slot_table,
+        g_build->off_world_first_walker,
+        g_build->off_world_local_slot,
+        g_build->walker_stride,
+    };
+    void* walker = dt_vf::safe_find_local_avatar(world, off);
+    if (walker) g_current_local_avatar = walker;
+    return walker;
 }
 
 bool is_local_avatar_on_foot(void* world) {
-    if (!world) return true;
+    if (!dt_vf::is_aligned_user_ptr(world)) return false;
     const auto* w = static_cast<const uint8_t*>(world);
     void* avatar = find_local_avatar(world);
-    if (!avatar) return false;
+    if (!dt_vf::is_aligned_user_ptr(avatar)) return false;
     // Mirror qh400-helicopter's is_world_player_on_foot(): require control_mode == 2
     // and active machine == avatar in addition to avatar->riding < 0.
     const int32_t mode = *reinterpret_cast<const int32_t*>(w + g_build->off_world_control_mode);
     if (mode != 2) return false;
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
     if (active_idx < 0) return false;
-    auto* const m_begin = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines);
-    auto* const m_end = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines + 8u);
-    if (!m_begin || !m_end || m_end <= m_begin) return false;
-    const size_t m_count = static_cast<size_t>(m_end - m_begin);
-    if (static_cast<size_t>(active_idx) >= m_count || m_begin[active_idx] != avatar) return false;
+    const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_machines);
+    const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(w + g_build->off_world_machines + 8u);
+    if (!dt_vf::is_aligned_user_ptr(mbeg) || !dt_vf::is_aligned_user_ptr(mend) || mend <= mbeg) return false;
+    const size_t m_count = static_cast<size_t>(mend - mbeg) / sizeof(void*);
+    if (m_count == 0u || m_count > 4096u || static_cast<size_t>(active_idx) >= m_count) return false;
+    auto* const m_begin = reinterpret_cast<void* const*>(mbeg);
+    if (m_begin[active_idx] != avatar) return false;
     const int32_t riding = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_riding);
     return riding < 0;
 }
@@ -1505,10 +1531,11 @@ void suppress_local_walker_vis(void* av) {
 void WIN_ABI hook_avatar_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_draw_prep);
     const bool hide_av = should_hide_local_avatar_in_seat();
-    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
-    int32_t* riding_ptr = (av && hide_av)
+    const bool valid_world = dt_vf::is_aligned_user_ptr(world);
+    void* av = (g_local_driving_vf_builtin && valid_world) ? find_local_avatar(world) : nullptr;
+    int32_t* riding_ptr = (dt_vf::is_aligned_user_ptr(av) && hide_av)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (g_local_driving_vf_builtin && hide_av && world)
+    int32_t* mode_ptr = (g_local_driving_vf_builtin && hide_av && valid_world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
     int32_t saved_riding = -1;
@@ -1529,9 +1556,11 @@ void WIN_ABI hook_avatar_draw_prep(void* world) {
 void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_tool_draw_prep);
     const bool hide_av = should_hide_local_avatar_in_seat();
-    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
-    int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (g_local_driving_vf_builtin && world)
+    const bool valid_world = dt_vf::is_aligned_user_ptr(world);
+    void* av = (g_local_driving_vf_builtin && valid_world) ? find_local_avatar(world) : nullptr;
+    int32_t* riding_ptr = dt_vf::is_aligned_user_ptr(av)
+        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
+    int32_t* mode_ptr = (g_local_driving_vf_builtin && valid_world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
     int32_t saved_riding = -1;
@@ -1629,14 +1658,15 @@ uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, DtSeatPoseOut* out) {
 
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
-    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
+    void* av = (g_local_driving_vf_builtin && dt_vf::is_aligned_user_ptr(world)) ? find_local_avatar(world) : nullptr;
     void* m0 = nullptr;
-    if (av) {
+    if (dt_vf::is_aligned_user_ptr(av)) {
         const auto* wbytes = static_cast<const uint8_t*>(world);
         const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
         const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
-        if (mbeg != 0u && mend > mbeg) {
-            m0 = *reinterpret_cast<void* const*>(mbeg);
+        if (dt_vf::is_aligned_user_ptr(mbeg) && dt_vf::is_aligned_user_ptr(mend) && mend > mbeg) {
+            void* cand = *reinterpret_cast<void* const*>(mbeg);
+            if (dt_vf::is_aligned_user_ptr(cand)) m0 = cand;
         }
     }
     if (!av || !m0) {
@@ -1653,7 +1683,7 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
 
     void** orig_vt = *reinterpret_cast<void***>(m0);
     constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
-    if (orig_vt && orig_vt != g_vf_machine_vtable) {
+    if (dt_vf::is_aligned_user_ptr(orig_vt) && orig_vt != g_vf_machine_vtable) {
         if (g_vf_orig_machine_vtable != orig_vt) {
             for (size_t i = 0u; i < 64u; ++i) g_vf_machine_vtable[i] = orig_vt[i];
             g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
@@ -1674,9 +1704,10 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
 
 void WIN_ABI hook_avatar_world_step(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_world_step);
-    void* av = (g_local_driving_vf_builtin && world) ? find_local_avatar(world) : nullptr;
+    void* av = (g_local_driving_vf_builtin && dt_vf::is_aligned_user_ptr(world)) ? find_local_avatar(world) : nullptr;
+    if (!dt_vf::is_aligned_user_ptr(av)) av = nullptr;
     g_local_avatar_ptr = av;
-    g_local_avatar_jolt_id = av
+    g_local_avatar_jolt_id = (av && g_build->off_avatar_jolt_body != 0u)
         ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(av) + g_build->off_avatar_jolt_body)
         : 0xFFFFFFFFu;
     g_in_local_vf_avatar_step = (av != nullptr && g_local_driving_vf_builtin);
@@ -1745,11 +1776,12 @@ bool ui_or_menu_captures_keyboard() {
 }
 
 void sync_seated_avatar_frame(void* world, float dt) {
-    if (!world) {
+    if (!dt_vf::is_aligned_user_ptr(world)) {
         g_current_local_avatar = nullptr;
         return;
     }
     void* avatar = find_local_avatar(world);
+    if (!dt_vf::is_aligned_user_ptr(avatar)) avatar = nullptr;
     g_current_local_avatar = avatar;
     if (!avatar) return;
     const int32_t pslot = g_vf.local_player_slot;
@@ -1892,21 +1924,22 @@ bool toggle_vehicle_winch(dt_vf::VehicleInstance& v, const dt_vf::VehicleBluepri
 void poll_local_vehicle_controls(void* world, float dt) {
     if (g_dismount_cooldown_s > 0.0f) g_dismount_cooldown_s = dt_vf::maxf(0.0f, g_dismount_cooldown_s - dt);
     if (g_toast_timer_s > 0.0f) g_toast_timer_s = dt_vf::maxf(0.0f, g_toast_timer_s - dt);
-    if (!world) {
+    if (!dt_vf::is_aligned_user_ptr(world)) {
         g_local_driving_vf_builtin = false;
         g_current_local_avatar = nullptr;
         return;
     }
     const int32_t pslot = g_vf.local_player_slot;
     void* avatar = find_local_avatar(world);
+    if (!dt_vf::is_aligned_user_ptr(avatar)) avatar = nullptr;
     g_current_local_avatar = avatar;
     void* physics = world_physics(world);
-    const uint32_t av_jolt = avatar
+    const uint32_t av_jolt = (avatar && g_build->off_avatar_jolt_body != 0u)
         ? *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_jolt_body)
         : 0xFFFFFFFFu;
     dt_vf::Vec3d av_pos = g_last_cam_pos;
     bool has_av_pos = false;
-    if (avatar) {
+    if (avatar && g_build->off_avatar_pos != 0u) {
         const auto* p = reinterpret_cast<const double*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_pos);
         if (dt_vf::isfinite_d(p[0]) && dt_vf::isfinite_d(p[1]) && dt_vf::isfinite_d(p[2])) {
             av_pos = {p[0], p[1], p[2]};
@@ -2386,6 +2419,256 @@ void update_local_vehicle_camera(DtCamera* camera, float dt) {
     g_last_cam_yaw = camera->yaw;
 }
 
+void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
+    if (!cap) return;
+    size_t out = 0;
+    const auto* p = reinterpret_cast<const uint8_t*>(src);
+    while (p && *p && out + 1 < cap) {
+        uint32_t cp = *p++;
+        if (cp < 0x80u) {
+            dst[out++] = static_cast<char16_t>(cp);
+        } else if ((cp & 0xE0u) == 0xC0u && p[0]) {
+            cp = ((cp & 0x1Fu) << 6) | (p[0] & 0x3Fu);
+            ++p;
+            dst[out++] = static_cast<char16_t>(cp);
+        } else if ((cp & 0xF0u) == 0xE0u && p[0] && p[1]) {
+            cp = ((cp & 0x0Fu) << 12) | ((p[0] & 0x3Fu) << 6) | (p[1] & 0x3Fu);
+            p += 2;
+            dst[out++] = static_cast<char16_t>(cp);
+        } else if ((cp & 0xF8u) == 0xF0u && p[0] && p[1] && p[2] && out + 2 < cap) {
+            cp = ((cp & 0x07u) << 18) | ((p[0] & 0x3Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+            p += 3;
+            cp -= 0x10000u;
+            dst[out++] = static_cast<char16_t>(0xD800u + (cp >> 10));
+            dst[out++] = static_cast<char16_t>(0xDC00u + (cp & 0x3FFu));
+        } else {
+            dst[out++] = u'?';
+        }
+    }
+    dst[out] = 0;
+}
+
+void* win32_read_file_from_dir(const char* base_dir, const char* rel_path, size_t* out_size,
+                               char* path_buf, size_t path_cap, char16_t* wpath_buf, size_t wpath_cap) {
+    if (out_size) *out_size = 0u;
+    if (!base_dir || !base_dir[0] || !rel_path || !rel_path[0]) return nullptr;
+    path_buf[0] = '\0';
+    if (!cstr_append(path_buf, path_cap, base_dir)) return nullptr;
+    if (!cstr_append(path_buf, path_cap, "\\")) return nullptr;
+    for (size_t i = 0; rel_path[i]; ++i) {
+        char ch[2] = {(rel_path[i] == '/') ? '\\' : rel_path[i], '\0'};
+        if (!cstr_append(path_buf, path_cap, ch)) return nullptr;
+    }
+    utf8_to_wide(path_buf, wpath_buf, wpath_cap);
+    constexpr uint32_t kGenericRead = 0x80000000u;
+    constexpr uint32_t kFileShareRead = 0x00000001u;
+    constexpr uint32_t kOpenExisting = 3u;
+    constexpr uint32_t kFileAttrNormal = 0x80u;
+    constexpr uint32_t kMemCommitReserve = 0x3000u;
+    constexpr uint32_t kPageReadWrite = 0x04u;
+    constexpr uint32_t kMemRelease = 0x8000u;
+
+    void* h = CreateFileW(wpath_buf, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    if (!h || h == reinterpret_cast<void*>(~uintptr_t{0})) return nullptr;
+    uint32_t hi = 0u;
+    const uint32_t sz = GetFileSize(h, &hi);
+    if (hi != 0u || sz == 0u || sz > 64u * 1024u * 1024u) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    void* mem = VirtualAlloc(nullptr, sz, kMemCommitReserve, kPageReadWrite);
+    if (!mem) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    uint32_t got = 0u;
+    const int32_t ok = ReadFile(h, mem, sz, &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != sz) {
+        VirtualFree(mem, 0, kMemRelease);
+        return nullptr;
+    }
+    if (out_size) *out_size = sz;
+    return mem;
+}
+
+void win32_free_asset_file(void* ptr, void*) {
+    if (ptr) VirtualFree(ptr, 0, 0x8000u /* MEM_RELEASE */);
+}
+
+void snapshot_worker_pack_dirs() {
+    const uint32_t n = (g_vf.blueprint_count < dt_vf::kMaxBlueprints) ? g_vf.blueprint_count : dt_vf::kMaxBlueprints;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const char* d = g_vf.get_blueprint_pack_dir(i);
+        dt_vf::cstr_copy(g_worker_pack_dirs[i], sizeof(g_worker_pack_dirs[i]), d ? d : "");
+    }
+    __atomic_store_n(&g_worker_pack_count, n, __ATOMIC_RELEASE);
+    if (g_api && g_api->mod_dir && g_worker_mod_dir[0] == '\0') {
+        dt_vf::cstr_copy(g_worker_mod_dir, sizeof(g_worker_mod_dir), g_api->mod_dir);
+    }
+}
+
+void* worker_load_pack_asset_file(const char* pack_dir, const char* rel_path, size_t* out_size) {
+    if (!rel_path || !rel_path[0]) return nullptr;
+    if (pack_dir && pack_dir[0] != '\0') {
+        if (void* p = win32_read_file_from_dir(pack_dir, rel_path, out_size,
+                                               g_worker_path_tmp, sizeof(g_worker_path_tmp),
+                                               g_worker_wpath_tmp, sizeof(g_worker_wpath_tmp) / sizeof(g_worker_wpath_tmp[0]))) {
+            return p;
+        }
+    }
+    const uint32_t n = __atomic_load_n(&g_worker_pack_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0u; i < n && i < dt_vf::kMaxBlueprints; ++i) {
+        const char* pdir = g_worker_pack_dirs[i];
+        if (pdir[0] != '\0' && (!pack_dir || !dt_vf::cstr_eq(pdir, pack_dir))) {
+            if (void* p = win32_read_file_from_dir(pdir, rel_path, out_size,
+                                                   g_worker_path_tmp, sizeof(g_worker_path_tmp),
+                                                   g_worker_wpath_tmp, sizeof(g_worker_wpath_tmp) / sizeof(g_worker_wpath_tmp[0]))) {
+                return p;
+            }
+        }
+    }
+    if (g_worker_mod_dir[0] != '\0') {
+        return win32_read_file_from_dir(g_worker_mod_dir, rel_path, out_size,
+                                        g_worker_path_tmp, sizeof(g_worker_path_tmp),
+                                        g_worker_wpath_tmp, sizeof(g_worker_wpath_tmp) / sizeof(g_worker_wpath_tmp[0]));
+    }
+    return nullptr;
+}
+
+void* worker_load_sfx_cb(const char* rel_path, size_t* out_size, void*) {
+    if (__atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) return nullptr;
+    return worker_load_pack_asset_file(nullptr, rel_path, out_size);
+}
+
+void drain_one_vf_asset_job() {
+    // Prioritize .qh4m mesh jobs first so spawned vehicles appear immediately, then spatial SFX WAVs.
+    const int32_t midx = g_vf_renderer.pop_next_mesh_request();
+    if (midx >= 0 && static_cast<uint32_t>(midx) < dt_vf_gpu::VehicleFrameworkRenderer::kMaxCachedMeshes) {
+        const auto& slot = g_vf_renderer.meshes[midx];
+        size_t sz = 0u;
+        void* raw = worker_load_pack_asset_file(slot.req_pack_dir, slot.req_rel_path, &sz);
+        g_vf_renderer.worker_complete_mesh(static_cast<uint32_t>(midx), raw, sz);
+        return;
+    }
+    uint32_t smask = __atomic_load_n(&g_sfx_worker_req_mask, __ATOMIC_ACQUIRE);
+    if (smask & 1u) {
+        if ((__atomic_fetch_and(&g_sfx_worker_req_mask, ~1u, __ATOMIC_ACQ_REL) & 1u) != 0u) {
+            g_vf_sfx.worker_load_sfx_bank(true, &worker_load_sfx_cb, nullptr);
+            return;
+        }
+    }
+    if (smask & 2u) {
+        if ((__atomic_fetch_and(&g_sfx_worker_req_mask, ~2u, __ATOMIC_ACQ_REL) & 2u) != 0u) {
+            g_vf_sfx.worker_load_sfx_bank(false, &worker_load_sfx_cb, nullptr);
+            return;
+        }
+    }
+}
+
+uint32_t __stdcall vf_asset_worker_proc(void*) {
+    for (;;) {
+        if (__atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) break;
+        const bool has_mesh = __atomic_load_n(&g_vf_renderer.mesh_request_mask, __ATOMIC_ACQUIRE) != 0u;
+        const bool has_sfx  = __atomic_load_n(&g_sfx_worker_req_mask, __ATOMIC_ACQUIRE) != 0u;
+        if (has_mesh || has_sfx) {
+            drain_one_vf_asset_job();
+            continue;
+        }
+        if (__atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) break;
+        if (g_asset_worker_event) {
+            WaitForSingleObject(g_asset_worker_event, 0xFFFFFFFFu);
+        } else {
+            break;
+        }
+    }
+    return 0u;
+}
+
+bool ensure_vf_asset_worker() {
+    if (__atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) return false;
+    snapshot_worker_pack_dirs();
+    if (g_asset_worker_thread) return true;
+    if (!g_asset_worker_event) {
+        g_asset_worker_event = CreateEventW(nullptr, 0, 0, nullptr);
+        if (!g_asset_worker_event) return false;
+    }
+    g_asset_worker_thread = CreateThread(nullptr, 0, &vf_asset_worker_proc, nullptr, 0u, nullptr);
+    if (!g_asset_worker_thread) {
+        CloseHandle(g_asset_worker_event);
+        g_asset_worker_event = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void wake_vf_asset_worker() {
+    if (ensure_vf_asset_worker()) {
+        SetEvent(g_asset_worker_event);
+    } else {
+        // Fallback if thread creation fails: drain synchronously.
+        while (__atomic_load_n(&g_vf_renderer.mesh_request_mask, __ATOMIC_ACQUIRE) != 0u
+               || __atomic_load_n(&g_sfx_worker_req_mask, __ATOMIC_ACQUIRE) != 0u) {
+            drain_one_vf_asset_job();
+        }
+    }
+}
+
+void on_vf_mesh_queued_cb(void*) { wake_vf_asset_worker(); }
+
+void on_vf_sfx_queued_cb(bool is_skid, void*) {
+    __atomic_fetch_or(&g_sfx_worker_req_mask, is_skid ? 1u : 2u, __ATOMIC_RELEASE);
+    wake_vf_asset_worker();
+}
+
+void shutdown_vf_asset_worker() {
+    __atomic_store_n(&g_asset_worker_stop, 1u, __ATOMIC_RELEASE);
+    if (g_asset_worker_event) SetEvent(g_asset_worker_event);
+    if (g_asset_worker_thread) {
+        WaitForSingleObject(g_asset_worker_thread, 0xFFFFFFFFu);
+        CloseHandle(g_asset_worker_thread);
+        g_asset_worker_thread = nullptr;
+    }
+    if (g_asset_worker_event) {
+        CloseHandle(g_asset_worker_event);
+        g_asset_worker_event = nullptr;
+    }
+}
+
+void preload_blueprint_assets_idx(uint32_t bp_idx) {
+    if (bp_idx >= g_vf.blueprint_count || !g_vf.blueprints[bp_idx].valid) return;
+    const auto& bp = g_vf.blueprints[bp_idx];
+    const bool is_skid  = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
+    const bool is_buggy = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
+    if (is_skid) {
+        // Deferred out of post_init: register S70 custom engine bank metadata only on first S70 demand!
+        try_register_skidsteer_engine_bank();
+        g_vf_sfx.request_sfx_async(true);
+    } else if (is_buggy) {
+        g_vf_sfx.request_sfx_async(false);
+    }
+    if (!bp.is_external_plugin && bp.arrangement.mesh_asset.format == dt_vf::MeshPackFormat::Qh4mV2
+        && bp.arrangement.mesh_asset.asset_path[0] != '\0') {
+        g_vf_renderer.request_mesh_async(g_vf.get_blueprint_pack_dir(bp_idx), bp.arrangement.mesh_asset.asset_path);
+    }
+    if (bp_idx < 32u) g_preloaded_bp_mask |= (1u << bp_idx);
+}
+
+void preload_blueprint_assets_by_id(const char* bp_id) {
+    const int32_t idx = g_vf.find_blueprint_index(bp_id);
+    if (idx >= 0) preload_blueprint_assets_idx(static_cast<uint32_t>(idx));
+}
+
+void preload_active_vehicles_assets() {
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        if (v.blueprint_idx >= 32u || (g_preloaded_bp_mask & (1u << v.blueprint_idx)) == 0u) {
+            preload_blueprint_assets_idx(v.blueprint_idx);
+        }
+    }
+}
+
 void* load_file_from_dir(const char* base_dir, const char* rel_path, size_t* out_size) {
     if (!base_dir || !base_dir[0] || !rel_path || !rel_path[0]) return nullptr;
     if (!g_sdl_load_file_slot || !*g_sdl_load_file_slot) return nullptr;
@@ -2399,27 +2682,7 @@ void* load_file_from_dir(const char* base_dir, const char* rel_path, size_t* out
     return (*g_sdl_load_file_slot)(g_asset_path_tmp, out_size);
 }
 
-/* Generic pack-dir asset loader (no hardcoded blueprint names; supports arbitrary 3rd-party vehicle packs!). */
-void* load_pack_asset_file(const char* pack_dir, const char* rel_path, size_t* out_size, void*) {
-    if (!rel_path || !rel_path[0]) return nullptr;
-    if (pack_dir && pack_dir[0] != '\0') {
-        if (void* p = load_file_from_dir(pack_dir, rel_path, out_size)) return p;
-    }
-    for (uint32_t i = 0u; i < g_vf.blueprint_count && i < dt_vf::kMaxBlueprints; ++i) {
-        const char* pdir = g_vf.get_blueprint_pack_dir(i);
-        if (pdir && pdir[0] != '\0' && (!pack_dir || !dt_vf::cstr_eq(pdir, pack_dir))) {
-            if (void* p = load_file_from_dir(pdir, rel_path, out_size)) return p;
-        }
-    }
-    if (!g_api || !g_api->mod_dir || !g_api->mod_dir[0]) return nullptr;
-    return load_file_from_dir(g_api->mod_dir, rel_path, out_size);
-}
-
-void* load_sfx_asset_file(const char* rel_path, size_t* out_size, void* ctx) {
-    return load_pack_asset_file(nullptr, rel_path, out_size, ctx);
-}
-
-void free_mod_asset_file(void* ptr, void*) {
+void free_sdl_asset_file(void* ptr) {
     if (ptr && g_sdl_free_slot && *g_sdl_free_slot) {
         (*g_sdl_free_slot)(ptr);
     }
@@ -2711,11 +2974,11 @@ void pump_vf_sfx(bool muted) {
 }
 
 int32_t find_hoverable_builtin_vehicle() {
-    if (!g_active_world || g_local_driving_vf_builtin || !is_local_avatar_on_foot(g_active_world)) return -1;
+    if (!dt_vf::is_aligned_user_ptr(g_active_world) || g_local_driving_vf_builtin || !is_local_avatar_on_foot(g_active_world)) return -1;
     void* avatar = find_local_avatar(g_active_world);
     dt_vf::Vec3d av_pos = g_last_cam_pos;
     bool has_av_pos = false;
-    if (avatar) {
+    if (dt_vf::is_aligned_user_ptr(avatar) && g_build->off_avatar_pos != 0u) {
         const auto* p = reinterpret_cast<const double*>(static_cast<const uint8_t*>(avatar) + g_build->off_avatar_pos);
         if (dt_vf::isfinite_d(p[0]) && dt_vf::isfinite_d(p[1]) && dt_vf::isfinite_d(p[2])) {
             av_pos = {p[0], p[1], p[2]};
@@ -2920,7 +3183,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_vf.on_player_disconnected_or_reset(-1);
         g_active_world = world;
         g_active_site_hash = world ? compute_world_site_hash(world) : 0u;
-        if (world) {
+        if (dt_vf::is_aligned_user_ptr(world)) {
             g_vf.local_player_slot = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
             if (!dt_vf::is_valid_player_slot(g_vf.local_player_slot)) g_vf.local_player_slot = 0;
             // Only Host / Single-Player loads local sidecar; MP clients request snapshot from Host via 0xF7!
@@ -2932,16 +3195,16 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 
     // Drain any async SerializeSave or Host MP economy mutation strictly on main thread!
     const uint32_t pending_save = __atomic_exchange_n(&g_pending_save_hash, 0u, __ATOMIC_ACQ_REL);
-    if (pending_save != 0u && world != nullptr && g_vf.local_player_slot == 0) {
+    if (pending_save != 0u && dt_vf::is_aligned_user_ptr(world) && g_vf.local_player_slot == 0) {
         g_active_site_hash = pending_save;
         g_vf.economy_dirty_for_save = false;
         save_sidecar_to_disk(g_active_site_hash);
-    } else if (g_vf.economy_dirty_for_save && world != nullptr && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
+    } else if (g_vf.economy_dirty_for_save && dt_vf::is_aligned_user_ptr(world) && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
         g_vf.economy_dirty_for_save = false;
         save_sidecar_to_disk(g_active_site_hash);
     }
 
-    if (world) {
+    if (dt_vf::is_aligned_user_ptr(world)) {
         g_vf.local_player_slot = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
         if (!dt_vf::is_valid_player_slot(g_vf.local_player_slot)) g_vf.local_player_slot = 0;
         if (g_vf.local_player_slot != 0 && g_active_net != nullptr && !g_mp_sync_requested) {
@@ -2953,8 +3216,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         g_last_cam_pos = {camera->pos_x, camera->pos_y, camera->pos_z};
         g_last_cam_yaw = camera->yaw;
     }
+    preload_active_vehicles_assets();
     const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || (paused != 0u);
-    if (!paused && world) {
+    if (!paused && dt_vf::is_aligned_user_ptr(world)) {
         poll_local_vehicle_controls(world, dt);
         apply_live_chain_solver_forces(world);
         g_vf.step_all(dt, live_terrain_cb, live_water_cb, world);
@@ -3094,6 +3358,7 @@ void WIN_ABI hook_net_recv_dispatch_call(uint8_t* net, uint8_t* world, uint8_t* 
         const size_t len = static_cast<size_t>(pkt->end - pkt->begin);
         const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
         if (g_vf.handle_net_packet(slot, pkt->begin, len)) {
+            preload_active_vehicles_assets();
             return; // Consumed 0xF3..0xF7 cleanly; never touches stock or 16p mod!
         }
     }
@@ -3105,6 +3370,7 @@ void WIN_ABI hook_destroy_gpu_device(void* dev) {
     if (g_active_world && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
         save_sidecar_to_disk(g_active_site_hash);
     }
+    shutdown_vf_asset_worker();
     g_vf_renderer.release_gpu_resources(dev);
     if (g_sfx_audio_stream && g_sdl_destroy_audio) {
         g_sdl_destroy_audio(g_sfx_audio_stream);
@@ -3197,6 +3463,7 @@ void draw_trailer_vehicles_section(float width, float unit) {
             cstr_append(g_ui_btn, sizeof(g_ui_btn), "Spawn###vf_tv_sp_");
             append_u32(g_ui_btn, sizeof(g_ui_btn), i);
             if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.88f, nullptr)) {
+                preload_blueprint_assets_idx(i);
                 const uint32_t uid = g_vf.spawn_vehicle_at_safe_pad(
                     pslot, bp.id, g_last_cam_pos, g_last_cam_yaw,
                     live_terrain_cb, live_water_cb, g_active_world, true);
@@ -3523,6 +3790,7 @@ void on_mod_settings_ui(float row_height, void*) {
             } else if (g_vf.count_player_vehicles(pslot) >= dt_vf::kMaxVehiclesPerPlayer) {
                 set_toast("Vehicle quota reached (2/2) - Despawn one first");
             } else {
+                preload_blueprint_assets_by_id(bp.id);
                 const uint32_t uid = g_vf.spawn_vehicle_at_safe_pad(
                     pslot, bp.id, g_last_cam_pos, g_last_cam_yaw,
                     live_terrain_cb, live_water_cb, g_active_world, true);
@@ -3832,6 +4100,7 @@ uint8_t svc_buy_vehicle(int32_t pslot, const char* bp_id, double* io_credits) {
     return g_vf.buy_blueprint(pslot, bp_id, *io_credits).status == dt_vf::PurchaseStatus::Ok ? 1u : 0u;
 }
 uint32_t svc_spawn_vehicle(int32_t owner_slot, const char* bp_id, const double pos[3], float yaw) {
+    preload_blueprint_assets_by_id(bp_id);
     dt_vf::Vec3d p = pos ? dt_vf::Vec3d{pos[0], pos[1], pos[2]} : g_last_cam_pos;
     return g_vf.spawn_vehicle(owner_slot, bp_id, p, yaw, false, true, 0u);
 }
@@ -3877,11 +4146,11 @@ void load_pack_audio_toml(uint32_t bp_idx, const char* pack_dir) {
     size_t sz = 0u;
     void* raw = load_file_from_dir(pack_dir, rel_toml, &sz);
     if (!raw || sz == 0u) {
-        if (raw) free_mod_asset_file(raw, nullptr);
+        if (raw) free_sdl_asset_file(raw);
         return;
     }
     const bool ok = dt_vf::parse_pack_audio_toml(static_cast<const char*>(raw), sz, g_pack_audio_scratch);
-    free_mod_asset_file(raw, nullptr);
+    free_sdl_asset_file(raw);
     if (!ok) return;
 
     if (g_pack_audio_scratch.engine_profile_id[0] != '\0') {
@@ -3958,9 +4227,6 @@ uint8_t svc_register_vehicle_pack(const char* blueprint_id, const char* pack_mod
     g_vf.set_blueprint_pack_dir(idx, pack_mod_dir_utf8);
     g_vf.activate_vehicle_pack(blueprint_id);
     load_pack_audio_toml(idx, pack_mod_dir_utf8);
-    if (dt_vf::cstr_eq(blueprint_id, "dt_skidsteer_compact")) {
-        try_register_skidsteer_engine_bank();
-    }
     if (g_api && g_api->log) {
         g_ui_tmp[0] = '\0';
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Registered standalone vehicle pack: ");
@@ -4026,7 +4292,8 @@ void on_post_init_bind_services(void*) {
             if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound dt.vehicle_opt v2 service");
         }
     }
-    try_register_skidsteer_engine_bank();
+    // Note: S70 skidsteer_diesel_i4 WAV bank registration is deferred until an S70 is actually
+    // spawned or restored from a sidecar save (0 ms startup / post_init overhead).
 }
 
 const DtVehicleFrameworkApi g_vf_service_vtable = {
@@ -4064,8 +4331,11 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
     if (reason == 1u) {
         DisableThreadLibraryCalls(self);
     } else if (reason == 0u) {
-        g_vf_renderer.release_cpu_meshes();
-        g_vf_sfx.release_clips();
+        // Never wait on worker threads inside DllMain loader lock; free buffers only if worker already joined.
+        if (!g_asset_worker_thread) {
+            g_vf_renderer.release_cpu_meshes();
+            g_vf_sfx.release_clips();
+        }
     }
     return 1;
 }
@@ -4104,12 +4374,18 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_vf.host_economy_fn = &live_host_economy_charge_cb;
     g_vf.host_economy_ctx = nullptr;
     g_vf_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
-    g_vf_renderer.load_file_fn = &load_pack_asset_file;
-    g_vf_renderer.free_file_fn = &free_mod_asset_file;
+    g_vf_renderer.load_file_fn = nullptr;
+    g_vf_renderer.free_file_fn = &win32_free_asset_file;
     g_vf_renderer.file_ctx = nullptr;
-    g_vf_sfx.load_fn = &load_sfx_asset_file;
-    g_vf_sfx.free_fn = &free_mod_asset_file;
+    g_vf_renderer.async_mesh_loading = true;
+    g_vf_renderer.on_mesh_queued_fn = &on_vf_mesh_queued_cb;
+    g_vf_renderer.on_mesh_queued_ctx = nullptr;
+    g_vf_sfx.load_fn = nullptr;
+    g_vf_sfx.free_fn = &win32_free_asset_file;
     g_vf_sfx.file_ctx = nullptr;
+    g_vf_sfx.async_sfx_loading = true;
+    g_vf_sfx.on_sfx_queued_fn = &on_vf_sfx_queued_cb;
+    g_vf_sfx.on_sfx_queued_ctx = nullptr;
 
     // Preserve scene depth buffer (STORE=0) even when neither dlss.dll nor qh400_heli.dll is loaded.
     {

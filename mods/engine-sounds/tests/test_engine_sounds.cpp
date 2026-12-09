@@ -3,6 +3,7 @@
 #include "../src/engine_voice_pool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <iterator>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 static std::vector<uint8_t> read_file_bytes(const std::string& path) {
@@ -490,6 +492,104 @@ int main() {
         pool.release_voice(h_sh);
         std::printf("[PASS] LayerMixControls & trigger_oneshot cab attenuation verified (ext=%.3f, cab=%.3f)\n",
                     ext_gain, cab_gain);
+    }
+
+    // 15) True on-demand async per-bank loading, Custom Only zero-bank startup, alias sharing & thread safety
+    {
+        static dt_eng_mod::EngineVoicePool lazy{};
+        lazy.init_builtin_profiles();
+        assert(lazy.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY);
+        assert(lazy.count_loaded_banks() == 0u);
+        assert(__atomic_load_n(&lazy.bank_request_mask, __ATOMIC_ACQUIRE) == 0u);
+
+        // Acquire utv_turbo_i3 before bank is loaded -> queues ONLY utv_turbo_i3, outputs exact silence while Loading!
+        const int32_t utv_idx = lazy.find_profile_index("utv_turbo_i3");
+        assert(utv_idx == 0);
+        uint32_t owner_out = 99u;
+        assert(lazy.request_profile_bank_load(static_cast<uint32_t>(utv_idx), &owner_out));
+        assert(owner_out == static_cast<uint32_t>(utv_idx));
+        assert(!lazy.request_profile_bank_load(static_cast<uint32_t>(utv_idx))); // Duplicate request coalesced!
+        assert(lazy.profile_bank_state(static_cast<uint32_t>(utv_idx)) == dt_eng_mod::kBankLoading);
+
+        uint32_t h_utv = lazy.acquire_voice("utv_turbo_i3");
+        assert(h_utv != 0u);
+        DtEngineVoiceInput in{};
+        in.dt = 1.0f / 60.0f; in.throttle = 0.65f; in.gear_mode = 2u; in.running_hint = 1u; in.active = 1u;
+        in.override_speed_mps = -1.0f;
+        lazy.update_voice(h_utv, in);
+        int16_t spcm[2048]{};
+        lazy.mix_pcm16_stereo(spcm, 1024u);
+        for (int16_t s : spcm) assert(s == 0); // Clean silence while Loading!
+
+        // Request alias tractor_diesel -> resolves to dozer_diesel owner (zero duplicate bank load!)
+        const int32_t tr_idx = lazy.find_profile_index("tractor_diesel");
+        const int32_t dz_idx = lazy.find_profile_index("dozer_diesel");
+        assert(tr_idx >= 0 && dz_idx >= 0);
+        assert(lazy.resolve_bank_owner_index(static_cast<uint32_t>(tr_idx)) == dz_idx);
+        assert(lazy.request_profile_bank_load(static_cast<uint32_t>(tr_idx), &owner_out));
+        assert(owner_out == static_cast<uint32_t>(dz_idx));
+        assert(!lazy.request_profile_bank_load(static_cast<uint32_t>(dz_idx))); // Already queued via alias!
+
+        // Register lazy custom bank metadata (zero WAVs read until requested!)
+        assert(lazy.register_custom_profile("lazy_custom_diesel", "assets/audio/dozer_diesel", custom_cfg, nullptr));
+        const int32_t lc_idx = lazy.find_profile_index("lazy_custom_diesel");
+        assert(lc_idx >= 0 && lazy.profile_bank_state(static_cast<uint32_t>(lc_idx)) == dt_eng_mod::kBankUnloaded);
+        assert(lazy.request_profile_bank_load(static_cast<uint32_t>(lc_idx), &owner_out));
+        assert(owner_out == static_cast<uint32_t>(lc_idx));
+
+        // Real background worker thread drains queued banks with release/acquire synchronization!
+        std::vector<std::vector<uint8_t>> async_storage;
+        std::atomic<uint32_t> banks_processed{0u};
+        std::thread worker([&]() {
+            while (!lazy.is_loader_shutting_down()) {
+                const int32_t req = lazy.pop_next_bank_request();
+                if (req >= 0) {
+                    const uint32_t uidx = static_cast<uint32_t>(req);
+                    const auto& p = lazy.profiles[uidx];
+                    std::string dir = p.is_custom ? std::string(p.bank_dir)
+                                                  : (std::string("assets/audio/") + (p.bank_dir[0] ? p.bank_dir : p.id));
+                    load_real_bank(dir, lazy.profiles[uidx].bank, async_storage);
+                    lazy.publish_bank_load_result(uidx, true);
+                    banks_processed.fetch_add(1u, std::memory_order_acq_rel);
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        while (banks_processed.load(std::memory_order_acquire) < 3u) {
+            lazy.update_voice(h_utv, in);
+            std::this_thread::yield();
+        }
+        lazy.request_loader_shutdown();
+        worker.join();
+
+        // Only requested banks (utv_turbo_i3, dozer_diesel + its alias tractor_diesel, lazy_custom_diesel) loaded!
+        assert(lazy.profile_bank_is_ready(static_cast<uint32_t>(utv_idx)));
+        assert(lazy.profile_bank_is_ready(static_cast<uint32_t>(dz_idx)));
+        assert(lazy.profile_bank_is_ready(static_cast<uint32_t>(tr_idx)));
+        assert(lazy.profile_bank_is_ready(static_cast<uint32_t>(lc_idx)));
+        // Unrequested banks (e.g. hauler_diesel, truck_v8, snowmobile_2t) MUST remain Unloaded!
+        assert(lazy.profile_bank_state(static_cast<uint32_t>(lazy.find_profile_index("hauler_diesel"))) == dt_eng_mod::kBankUnloaded);
+        assert(lazy.profile_bank_state(static_cast<uint32_t>(lazy.find_profile_index("truck_v8"))) == dt_eng_mod::kBankUnloaded);
+        assert(lazy.count_loaded_banks() == 4u); // utv + dozer + tractor(alias) + lazy_custom
+
+        // Update voice after async load -> clips bind & audio fades in cleanly (non-zero PCM)!
+        for (int k = 0; k < 20; ++k) lazy.update_voice(h_utv, in);
+        lazy.mix_pcm16_stereo(spcm, 1024u);
+        int async_peak = 0;
+        for (int16_t s : spcm) async_peak = std::max(async_peak, std::abs(static_cast<int>(s)));
+        assert(async_peak > 400);
+
+        // Failed bank publication stays Failed and rejects re-request
+        const int32_t truck_idx = lazy.find_profile_index("truck_v8");
+        assert(lazy.request_profile_bank_load(static_cast<uint32_t>(truck_idx)));
+        assert(lazy.pop_next_bank_request() == truck_idx);
+        lazy.publish_bank_load_result(static_cast<uint32_t>(truck_idx), false);
+        assert(lazy.profile_bank_state(static_cast<uint32_t>(truck_idx)) == dt_eng_mod::kBankFailed);
+        assert(!lazy.request_profile_bank_load(static_cast<uint32_t>(truck_idx)));
+        lazy.release_voice(h_utv);
+        std::printf("[PASS] On-demand async per-bank loading, Custom Only 0-bank startup, alias sharing & thread safety (peak=%d)\n", async_peak);
     }
 
     std::printf("ALL ENGINE SOUNDS MOD UNIT & 40-VOICE STEREO STRESS TESTS PASSED! (mix_peak=%d dist35m_peak=%d)\n", peak, dist_peak);

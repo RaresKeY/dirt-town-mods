@@ -312,12 +312,22 @@ inline bool is_paint_modified(const dt_vf::PaintProfileDef& def, const dt_vf::Pa
     return l1 >= 0.020f;
 }
 
+enum MeshLoadState : uint32_t {
+    kMeshUnloaded = 0u,
+    kMeshLoading  = 1u,
+    kMeshReady    = 2u,
+    kMeshFailed   = 3u,
+};
+
 struct Qh4mCpuMesh {
     uint32_t path_hash = 0u;
     uint32_t part_count = 0u;
     uint32_t chunk_count = 0u;
     uint32_t vertex_count = 0u;
     uint32_t index_count = 0u;
+    uint32_t load_state = kMeshUnloaded; // MeshLoadState (atomic across render & async worker)
+    char req_pack_dir[260]{};
+    char req_rel_path[128]{};
     dt_vf_mesh::PartDesc parts[dt_vf_mesh::kMaxParts]{};
     dt_vf_mesh::ChunkDesc chunks[dt_vf_mesh::kMaxChunks]{};
     const dt_vf_mesh::Vertex32* vertices = nullptr;
@@ -401,6 +411,12 @@ struct VehicleFrameworkRenderer {
     FreeAssetFileFn free_file_fn = nullptr;
     void* file_ctx = nullptr;
 
+    // Optional non-blocking background CPU mesh loader coordination (enabled in vehicle_framework.dll)
+    bool async_mesh_loading = false;
+    uint32_t mesh_request_mask = 0u; // Atomic bitmask over meshes[0..kMaxCachedMeshes-1]
+    void (*on_mesh_queued_fn)(void* ctx) = nullptr;
+    void* on_mesh_queued_ctx = nullptr;
+
     // Pre-allocated .bss scratch (keeps stack frames tiny under -mno-stack-arg-probe!)
     PartVS scratch_part_vs[dt_vf_mesh::kMaxParts]{};
     TyreDefVS scratch_tyre_vs[dt_vf_mesh::kMaxParts]{};
@@ -438,16 +454,81 @@ struct VehicleFrameworkRenderer {
             __builtin_memset(&meshes[i], 0, sizeof(meshes[i]));
         }
         mesh_count = 0u;
+        __atomic_store_n(&mesh_request_mask, 0u, __ATOMIC_RELAXED);
+    }
+
+    static uint32_t compute_mesh_hash(const char* pack_dir, const char* rel_path) {
+        uint32_t h = dt_vf::fnv1a_str(rel_path);
+        if (pack_dir && pack_dir[0]) h ^= dt_vf::fnv1a_str(pack_dir) * 16777619u;
+        return h;
+    }
+
+    /* Main thread: enqueue an async CPU read+parse of a .qh4m mesh (idempotent, zero disk I/O).
+     * Returns slot index (< kMaxCachedMeshes) or UINT32_MAX on invalid args/full table. */
+    uint32_t request_mesh_async(const char* pack_dir, const char* rel_path) {
+        if (!rel_path || !rel_path[0]) return 0xFFFFFFFFu;
+        const uint32_t h = compute_mesh_hash(pack_dir, rel_path);
+        for (uint32_t i = 0u; i < mesh_count; ++i) {
+            if (meshes[i].path_hash == h) return i;
+        }
+        if (mesh_count >= kMaxCachedMeshes) return 0xFFFFFFFFu;
+        const uint32_t idx = mesh_count++;
+        auto& slot = meshes[idx];
+        __builtin_memset(&slot, 0, sizeof(slot));
+        slot.path_hash = h;
+        slot.load_attempted = true;
+        dt_vf::cstr_copy(slot.req_pack_dir, sizeof(slot.req_pack_dir), pack_dir ? pack_dir : "");
+        dt_vf::cstr_copy(slot.req_rel_path, sizeof(slot.req_rel_path), rel_path);
+        __atomic_store_n(&slot.load_state, kMeshLoading, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&mesh_request_mask, 1u << idx, __ATOMIC_RELEASE);
+        if (on_mesh_queued_fn) on_mesh_queued_fn(on_mesh_queued_ctx);
+        return idx;
+    }
+
+    /* Worker thread: pop lowest pending mesh slot index, or -1 if none queued. */
+    int32_t pop_next_mesh_request() {
+        for (;;) {
+            uint32_t mask = __atomic_load_n(&mesh_request_mask, __ATOMIC_ACQUIRE);
+            if (mask == 0u) return -1;
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(mask));
+            const uint32_t next = mask & ~(1u << idx);
+            if (__atomic_compare_exchange_n(&mesh_request_mask, &mask, next, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return static_cast<int32_t>(idx);
+            }
+        }
+    }
+
+    /* Worker thread: parse raw .qh4m bytes into slot `idx` and publish Ready/Failed via release barrier. */
+    bool worker_complete_mesh(uint32_t idx, void* raw_buf, size_t raw_size) {
+        if (idx >= kMaxCachedMeshes) {
+            if (raw_buf && free_file_fn) free_file_fn(raw_buf, file_ctx);
+            return false;
+        }
+        auto& slot = meshes[idx];
+        bool ok = false;
+        if (raw_buf && raw_size > 0u) {
+            ok = slot.parse_buffer(raw_buf, raw_size, slot.path_hash);
+            if (!ok && free_file_fn) free_file_fn(raw_buf, file_ctx);
+        }
+        __atomic_store_n(&slot.load_state, ok ? kMeshReady : kMeshFailed, __ATOMIC_RELEASE);
+        return ok;
     }
 
     Qh4mCpuMesh* get_or_load_mesh(const char* pack_dir, const char* rel_path) {
         if (!rel_path || !rel_path[0]) return nullptr;
-        uint32_t h = dt_vf::fnv1a_str(rel_path);
-        if (pack_dir && pack_dir[0]) h ^= dt_vf::fnv1a_str(pack_dir) * 16777619u;
+        const uint32_t h = compute_mesh_hash(pack_dir, rel_path);
         for (uint32_t i = 0u; i < mesh_count; ++i) {
             if (meshes[i].path_hash == h) {
-                return meshes[i].loaded ? &meshes[i] : nullptr;
+                const uint32_t st = __atomic_load_n(&meshes[i].load_state, __ATOMIC_ACQUIRE);
+                if (st == kMeshReady || (st == kMeshUnloaded && meshes[i].loaded))
+                    return &meshes[i];
+                return nullptr; // Loading asynchronously or permanently failed
             }
+        }
+        if (async_mesh_loading) {
+            request_mesh_async(pack_dir, rel_path);
+            return nullptr;
         }
         if (mesh_count >= kMaxCachedMeshes || !load_file_fn) return nullptr;
         auto& slot = meshes[mesh_count++];
@@ -456,11 +537,16 @@ struct VehicleFrameworkRenderer {
         slot.load_attempted = true;
         size_t sz = 0u;
         void* buf = load_file_fn(pack_dir, rel_path, &sz, file_ctx);
-        if (!buf) return nullptr;
-        if (!slot.parse_buffer(buf, sz, h)) {
-            if (free_file_fn) free_file_fn(buf, file_ctx);
+        if (!buf) {
+            __atomic_store_n(&slot.load_state, kMeshFailed, __ATOMIC_RELEASE);
             return nullptr;
         }
+        if (!slot.parse_buffer(buf, sz, h)) {
+            if (free_file_fn) free_file_fn(buf, file_ctx);
+            __atomic_store_n(&slot.load_state, kMeshFailed, __ATOMIC_RELEASE);
+            return nullptr;
+        }
+        __atomic_store_n(&slot.load_state, kMeshReady, __ATOMIC_RELEASE);
         return &slot;
     }
 

@@ -445,6 +445,7 @@ struct HeliBindings {
     bool invert_mouse_y = false;
     uint32_t audio_volume_pct = 100u; // 0..150% user trim multiplied by Dirt Town's Settings::volume
     bool audio_muted = false;
+    bool auto_spawn = false; // Opt-in standalone world-load spawn (default false: use Trailer Dispatch / [F7] / save)
     ActionBind actions[ActionCount]{};
     // Cached O(1) scancode mask (index 0..511, Escape=41 always 0) + generation counter.
     alignas(8) uint8_t kbd_mask[512]{};
@@ -739,7 +740,10 @@ struct HeliBindings {
         sc.puts("\n");
 
         sc.puts("audio_muted = ");
-        sc.puts(audio_muted ? "true\n\n" : "false\n\n");
+        sc.puts(audio_muted ? "true\n" : "false\n");
+
+        sc.puts("auto_spawn = ");
+        sc.puts(auto_spawn ? "true\n\n" : "false\n\n");
 
         char tok[32];
         for (int i = 0; i < ActionCount; ++i) {
@@ -821,6 +825,7 @@ struct HeliBindings {
         reset_all(start_layout);
         audio_volume_pct = 100u;
         audio_muted = false;
+        auto_spawn = false;
         if (!buf || len == 0) return;
 
         // Pass 2: apply all global options and [bindings.*] overrides on top of the resolved base preset.
@@ -896,6 +901,8 @@ struct HeliBindings {
                 }
             } else if (detail::ieq_range(k, k_end, "audio_muted")) {
                 audio_muted = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
+            } else if (detail::ieq_range(k, k_end, "auto_spawn")) {
+                auto_spawn = detail::ieq_range(v, vn, "true") || detail::ieq_range(v, vn, "1");
             } else if (cur_act >= 0) {
                 bool is_kb = detail::ieq_range(k, k_end, "kb");
                 bool is_pad = detail::ieq_range(k, k_end, "pad");

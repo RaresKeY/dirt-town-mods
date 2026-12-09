@@ -171,17 +171,28 @@ bool native_provider_unavailable(TemporalMode mode, uint32_t width, uint32_t hei
         && present.output_width == width && present.output_height == height && provider_failed(provider_dlss);
 }
 
-TemporalProvider temporal_open(void* sdl_device, void* command, void* color, void* depth, void* motion,
-                               [[maybe_unused]] TemporalMode mode) {
-    const auto preferred = preferred_temporal_provider();
 #ifdef DT_PRESENT_NGX
-    if ((preferred == provider_auto || preferred == provider_dlss) && !provider_failed(provider_dlss)
-        && ngx_temporal::open(sdl_device, command, color, depth, motion))
-        return provider_dlss;
+dt_dlss::NgxOpenStatus temporal_open_async(void* sdl_device, void* command, void* color, void* depth, void* motion,
+                                           [[maybe_unused]] TemporalMode mode, TemporalProvider& out_provider) {
+    out_provider = provider_none;
+    const auto preferred = preferred_temporal_provider();
+    if ((preferred == provider_auto || preferred == provider_dlss) && !provider_failed(provider_dlss)) {
+        const auto st = ngx_temporal::open_async(sdl_device, command, color, depth, motion);
+        if (st == dt_dlss::kNgxOpenReady) {
+            out_provider = provider_dlss;
+            return dt_dlss::kNgxOpenReady;
+        }
+        if (st == dt_dlss::kNgxOpenPending)
+            return dt_dlss::kNgxOpenPending;
+    }
     dt_temporal_runtime.failed_providers |= 1u << provider_dlss;
-#endif
+    return dt_dlss::kNgxOpenFailed;
+}
+#else
+TemporalProvider temporal_open(void*, void*, void*, void*, void*, TemporalMode) {
     return provider_none;
 }
+#endif
 
 bool temporal_create(void* native) {
     const uint32_t active = dt_temporal_meta.active_provider;
@@ -304,8 +315,18 @@ static void* upscale(void* command, void* color, void* depth, TemporalMode mode,
         present.output_height = present.display_height;
         present.mode = mode;
     }
-    if (active == provider_none)
+    if (active == provider_none) {
+#ifdef DT_PRESENT_NGX
+        const auto open_st = temporal_open_async(motion.device, command, color, depth, motion.surface, mode, active);
+        if (open_st == dt_dlss::kNgxOpenPending) {
+            // Non-blocking startup/toggle: keep native passthrough until background NGX init finishes.
+            present.status = 2;
+            return nullptr;
+        }
+#else
         active = temporal_open(motion.device, command, color, depth, motion.surface, mode);
+#endif
+    }
     if (active == provider_none) {
         present.status = 4;
         return nullptr;
@@ -587,6 +608,17 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
         present.display_height = display_height;
         present.jitter_enabled = 0;
         present.status = 1;
+#ifdef DT_PRESENT_NGX
+        // Kick off Phase 2 async NVSDK_NGX_D3D12_Init_ProjectID as soon as Frame 1 exposes the
+        // D3D12 device (even before the first motion pass completes), while staying non-blocking.
+        if (mode != mode_stock && !provider_failed(provider_dlss) && frame.renderer) {
+            const auto* renderer = static_cast<const unsigned char*>(frame.renderer);
+            const auto* owner = *reinterpret_cast<const unsigned char* const*>(renderer + 0xb28 + dt_off_renderer_tail);
+            void* sdl_dev = owner ? *reinterpret_cast<void* const*>(owner) : nullptr;
+            if (sdl_dev)
+                ngx_temporal::kick_async_init(sdl_dev, command);
+        }
+#endif
         if (native_provider_unavailable(mode, display_width, display_height)) {
             present.status = 4;
             dt_mip_bias_deactivate();
@@ -657,6 +689,11 @@ extern "C" GAME_ABI void dt_present_blit(void* command, const BlitInfo* info) {
 
 extern "C" GAME_ABI void dt_present_destroy_device(void* sdl_device) {
     auto& present = dt_temporal_present;
+#ifdef DT_PRESENT_NGX
+    // Unconditionally cancel & join any in-flight background NGX preload/init worker before
+    // SDL tears down the underlying D3D12 device (even if upscale() was never reached).
+    ngx_temporal::shutdown_async();
+#endif
 #ifdef DT_REPLAY_RIGID
     clear_rigid_device(sdl_device);
 #endif

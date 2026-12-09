@@ -29,14 +29,33 @@ int _fltused = 0;
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    size_t i = 0;
+    while (i + 8u <= n) {
+        uint64_t v;
+        __builtin_memcpy_inline(&v, s + i, 8);
+        __builtin_memcpy_inline(d + i, &v, 8);
+        i += 8u;
+    }
+    while (i < n) {
+        d[i] = s[i];
+        ++i;
+    }
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const uint8_t b = static_cast<uint8_t>(ch);
-    for (size_t i = 0; i < n; ++i) d[i] = b;
+    const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    while (i + 8u <= n) {
+        __builtin_memcpy_inline(d + i, &w, 8);
+        i += 8u;
+    }
+    while (i < n) {
+        d[i] = b;
+        ++i;
+    }
     return dst;
 }
 
@@ -52,9 +71,13 @@ void* memmove(void* dst, const void* src, size_t n) {
 }
 
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+__declspec(dllimport) void* __stdcall CreateEventW(void*, int32_t, int32_t, const char16_t*);
 __declspec(dllimport) void* __stdcall CreateFileW(const char16_t*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
+__declspec(dllimport) void* __stdcall CreateThread(void*, size_t, uint32_t(__stdcall*)(void*), void*, uint32_t, uint32_t*);
 __declspec(dllimport) uint32_t __stdcall GetFileSize(void*, uint32_t*);
 __declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_t*, void*);
+__declspec(dllimport) int32_t __stdcall SetEvent(void*);
+__declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
 __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
 __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
@@ -240,9 +263,12 @@ UiFontSizeFn g_ui_font_size = nullptr;
 void* g_audio_stream = nullptr;
 uint32_t g_audio_retry_cooldown = 0u;
 constexpr uint32_t kAudioRetryCooldownFrames = 180u; // ~3 s retry backoff if SDL device open fails
-bool g_banks_loaded = false;
 bool g_config_loaded = false;
 void* g_last_world = nullptr;
+
+// Persistent background WAV bank loader worker (spawned lazily on first bank demand; joined on DestroyGPUDevice)
+void* g_loader_thread = nullptr;
+void* g_loader_event = nullptr;
 
 // Large state kept in .bss (Win64 stack frames must stay < 3584 B)
 dt_eng_mod::EngineVoicePool g_pool{};
@@ -252,7 +278,11 @@ char g_path_tmp1[512]{};
 char16_t g_wpath_tmp[512]{};
 char g_toml_tmp[2048]{};
 char g_ui_label_buf[192]{};
-dt_eng_mod::EngineWavBank g_custom_bank_scratch{};
+// Worker-private path/log scratch buffers (never touched by main thread while worker is active)
+char g_worker_dir[512]{};
+char g_worker_path[512]{};
+char16_t g_worker_wpath[512]{};
+char g_worker_log[192]{};
 
 constexpr uint32_t kMaxOwnedAllocs = 384u;
 void* g_owned_allocs[kMaxOwnedAllocs]{};
@@ -354,11 +384,11 @@ void utf8_to_wide(const char* src, char16_t* dst, size_t cap) {
     dst[out] = 0;
 }
 
-bool load_wav_file(const char* path, dt_audio::WavClip& out_clip) {
+bool load_wav_file_worker(const char* path, dt_audio::WavClip& out_clip) {
     out_clip = dt_audio::WavClip{};
     if (!path || !path[0] || g_owned_alloc_count >= kMaxOwnedAllocs) return false;
-    utf8_to_wide(path, g_wpath_tmp, sizeof(g_wpath_tmp) / sizeof(g_wpath_tmp[0]));
-    void* h = CreateFileW(g_wpath_tmp, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    utf8_to_wide(path, g_worker_wpath, sizeof(g_worker_wpath) / sizeof(g_worker_wpath[0]));
+    void* h = CreateFileW(g_worker_wpath, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
     if (!h || h == reinterpret_cast<void*>(~uintptr_t{0})) return false;
     uint32_t hi = 0u;
     const uint32_t sz = GetFileSize(h, &hi);
@@ -382,7 +412,7 @@ bool load_wav_file(const char* path, dt_audio::WavClip& out_clip) {
     return true;
 }
 
-bool load_bank_from_dir(const char* dir_path, dt_eng_mod::EngineWavBank& out_bank) {
+bool load_bank_from_dir_worker(const char* dir_path, dt_eng_mod::EngineWavBank& out_bank) {
     out_bank = dt_eng_mod::EngineWavBank{};
     if (!dir_path || !dir_path[0]) return false;
 
@@ -413,10 +443,15 @@ bool load_bank_from_dir(const char* dir_path, dt_eng_mod::EngineWavBank& out_ban
     const uint32_t alloc_mark = g_owned_alloc_count;
     uint32_t loaded_n = 0u;
     for (int i = 0; i < 17; ++i) {
-        g_path_tmp0[0] = '\0';
-        cstr_append(g_path_tmp0, sizeof(g_path_tmp0), dir_path);
-        cstr_append(g_path_tmp0, sizeof(g_path_tmp0), specs[i].rel);
-        if (load_wav_file(g_path_tmp0, *specs[i].dst)) {
+        if (g_pool.is_loader_shutting_down()) {
+            rollback_owned_allocs(alloc_mark);
+            out_bank = dt_eng_mod::EngineWavBank{};
+            return false;
+        }
+        g_worker_path[0] = '\0';
+        cstr_append(g_worker_path, sizeof(g_worker_path), dir_path);
+        cstr_append(g_worker_path, sizeof(g_worker_path), specs[i].rel);
+        if (load_wav_file_worker(g_worker_path, *specs[i].dst)) {
             ++loaded_n;
         }
     }
@@ -429,46 +464,111 @@ bool load_bank_from_dir(const char* dir_path, dt_eng_mod::EngineWavBank& out_ban
     return true;
 }
 
-void ensure_builtin_banks_loaded() {
-    if (g_banks_loaded || !g_api || !g_api->mod_dir) return;
-    g_banks_loaded = true;
-    uint32_t ok_banks = 0u;
-    for (uint32_t i = 0; i < g_pool.profile_count; ++i) {
-        auto& p = g_pool.profiles[i];
-        if (!p.valid || p.bank.loaded) {
-            if (p.valid && p.bank.loaded) ++ok_banks;
+bool quick_check_bank_dir_main(const char* dir_path) {
+    if (!dir_path || !dir_path[0]) return false;
+    g_path_tmp0[0] = '\0';
+    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), dir_path);
+    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "\\engine_idle_ext.wav");
+    utf8_to_wide(g_path_tmp0, g_wpath_tmp, sizeof(g_wpath_tmp) / sizeof(g_wpath_tmp[0]));
+    void* h = CreateFileW(g_wpath_tmp, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    if (!h || h == reinterpret_cast<void*>(~uintptr_t{0})) return false;
+    CloseHandle(h);
+    return true;
+}
+
+void process_single_bank_request(uint32_t owner_idx) {
+    if (owner_idx >= dt_eng_mod::kMaxEngineProfiles) return;
+    auto& p = g_pool.profiles[owner_idx];
+    if (!p.valid) {
+        g_pool.publish_bank_load_result(owner_idx, false);
+        return;
+    }
+    g_worker_dir[0] = '\0';
+    if (p.is_custom && p.bank_dir[0]) {
+        cstr_append(g_worker_dir, sizeof(g_worker_dir), p.bank_dir);
+    } else if (g_api && g_api->mod_dir) {
+        const char* subdir = p.bank_dir[0] ? p.bank_dir : p.id;
+        cstr_append(g_worker_dir, sizeof(g_worker_dir), g_api->mod_dir);
+        cstr_append(g_worker_dir, sizeof(g_worker_dir), "\\assets\\audio\\");
+        cstr_append(g_worker_dir, sizeof(g_worker_dir), subdir);
+    }
+    const bool ok = load_bank_from_dir_worker(g_worker_dir, p.bank);
+    g_pool.publish_bank_load_result(owner_idx, ok);
+    if (g_api && g_api->log) {
+        g_worker_log[0] = '\0';
+        cstr_append(g_worker_log, sizeof(g_worker_log), ok ? "Loaded engine bank on demand: " : "Failed to load engine bank: ");
+        cstr_append(g_worker_log, sizeof(g_worker_log), p.id);
+        g_api->log(ok ? DT_LOG_INFO : DT_LOG_WARN, kLogTag, g_worker_log);
+    }
+}
+
+uint32_t __stdcall bank_loader_worker_proc(void*) {
+    for (;;) {
+        if (g_pool.is_loader_shutting_down()) break;
+        const int32_t next_idx = g_pool.pop_next_bank_request();
+        if (next_idx >= 0) {
+            process_single_bank_request(static_cast<uint32_t>(next_idx));
             continue;
         }
-        // Built-in profiles that alias an already-loaded built-in WAV bank share its clips directly (0 extra RAM).
-        if (!p.is_custom && p.bank_dir[0]) {
-            const int32_t donor_idx = g_pool.find_profile_index(p.bank_dir);
-            if (donor_idx >= 0 && g_pool.profiles[donor_idx].bank.loaded) {
-                p.bank = g_pool.profiles[donor_idx].bank;
-                ++ok_banks;
-                continue;
-            }
-        }
-        g_path_tmp1[0] = '\0';
-        if (p.is_custom && p.bank_dir[0]) {
-            cstr_append(g_path_tmp1, sizeof(g_path_tmp1), p.bank_dir);
+        if (g_pool.is_loader_shutting_down()) break;
+        if (g_loader_event) {
+            WaitForSingleObject(g_loader_event, 0xFFFFFFFFu);
         } else {
-            const char* subdir = p.bank_dir[0] ? p.bank_dir : p.id;
-            cstr_append(g_path_tmp1, sizeof(g_path_tmp1), g_api->mod_dir);
-            cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "\\assets\\audio\\");
-            cstr_append(g_path_tmp1, sizeof(g_path_tmp1), subdir);
-        }
-        if (load_bank_from_dir(g_path_tmp1, p.bank)) {
-            ++ok_banks;
+            break;
         }
     }
-    if (g_api && g_api->log) {
-        g_toml_tmp[0] = '\0';
-        cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "Loaded engine audio banks: ");
-        append_u32(g_toml_tmp, sizeof(g_toml_tmp), ok_banks);
-        cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "/");
-        append_u32(g_toml_tmp, sizeof(g_toml_tmp), g_pool.profile_count);
-        g_api->log(DT_LOG_INFO, kLogTag, g_toml_tmp);
+    return 0u;
+}
+
+bool ensure_bank_loader_thread() {
+    if (g_loader_thread) return true;
+    if (g_pool.is_loader_shutting_down()) return false;
+    if (!g_loader_event) {
+        g_loader_event = CreateEventW(nullptr, 0, 0, nullptr);
+        if (!g_loader_event) return false;
     }
+    g_loader_thread = CreateThread(nullptr, 0, &bank_loader_worker_proc, nullptr, 0u, nullptr);
+    if (!g_loader_thread) {
+        CloseHandle(g_loader_event);
+        g_loader_event = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void shutdown_bank_loader_thread() {
+    g_pool.request_loader_shutdown();
+    if (g_loader_event) SetEvent(g_loader_event);
+    if (g_loader_thread) {
+        WaitForSingleObject(g_loader_thread, 0xFFFFFFFFu);
+        CloseHandle(g_loader_thread);
+        g_loader_thread = nullptr;
+    }
+    if (g_loader_event) {
+        CloseHandle(g_loader_event);
+        g_loader_event = nullptr;
+    }
+}
+
+void request_bank_async_idx(uint32_t pidx) {
+    if (g_pool.is_loader_shutting_down()) return;
+    uint32_t owner_idx = 0u;
+    if (!g_pool.request_profile_bank_load(pidx, &owner_idx)) return;
+    if (ensure_bank_loader_thread()) {
+        SetEvent(g_loader_event);
+    } else {
+        // Fallback if OS thread creation fails: drain synchronously on caller thread.
+        int32_t req = g_pool.pop_next_bank_request();
+        while (req >= 0) {
+            process_single_bank_request(static_cast<uint32_t>(req));
+            req = g_pool.pop_next_bank_request();
+        }
+    }
+}
+
+void request_bank_async_by_id(const char* profile_id) {
+    const int32_t pidx = g_pool.find_profile_index(profile_id);
+    if (pidx >= 0) request_bank_async_idx(static_cast<uint32_t>(pidx));
 }
 
 void load_config_once() {
@@ -861,6 +961,7 @@ void sync_stock_mirror_voices(float dt) {
                 g_mirror_snap_slot[i] = static_cast<int32_t>(s);
                 g_stock_mirror_seen_frame[s] = g_frame_seq;
                 if (g_stock_mirror_prof[s] != g_mirror_snaps[i].prof_id) {
+                    request_bank_async_by_id(g_mirror_snaps[i].prof_id);
                     g_pool.set_voice_profile(g_stock_mirror_handles[s], g_mirror_snaps[i].prof_id);
                     g_stock_mirror_prof[s] = g_mirror_snaps[i].prof_id;
                 }
@@ -894,6 +995,7 @@ void sync_stock_mirror_voices(float dt) {
         if (slot < 0) {
             for (uint32_t s = 0; s < kMaxStockMirrors; ++s) {
                 if (g_stock_mirror_handles[s] == 0u) {
+                    request_bank_async_by_id(sn.prof_id);
                     uint32_t h = g_pool.acquire_voice(sn.prof_id, true, sn.key);
                     if (h != 0u) {
                         g_stock_mirror_keys[s] = sn.key;
@@ -957,7 +1059,6 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
 
     load_config_once();
-    ensure_builtin_banks_loaded();
 
     if (world != g_last_world) {
         g_last_world = world;
@@ -993,6 +1094,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 void WIN_ABI hook_destroy_gpu_device(void* dev) {
     __atomic_store_n(&g_audio_shutting_down, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_stock_audio_obj, nullptr, __ATOMIC_RELEASE);
+    shutdown_bank_loader_thread();
     if (g_audio_stream && g_sdl_destroy_audio) {
         g_sdl_destroy_audio(g_audio_stream);
         g_audio_stream = nullptr;
@@ -1116,12 +1218,12 @@ void on_mod_settings_ui(float row_height, void*) {
 // Public Service VTable ("dt.engine_sounds" v1)
 // ============================================================================
 uint32_t svc_acquire_voice(const char* profile_id) {
-    ensure_builtin_banks_loaded();
+    request_bank_async_by_id(profile_id);
     return g_pool.acquire_voice(profile_id, false, 0u);
 }
 void svc_release_voice(uint32_t handle) { g_pool.release_voice(handle); }
 uint8_t svc_set_voice_profile(uint32_t handle, const char* profile_id) {
-    ensure_builtin_banks_loaded();
+    request_bank_async_by_id(profile_id);
     return g_pool.set_voice_profile(handle, profile_id) ? 1u : 0u;
 }
 uint8_t svc_register_custom_bank(const char* profile_id, const char* bank_dir_utf8, const DtEngineVoiceConfig* cfg) {
@@ -1129,24 +1231,30 @@ uint8_t svc_register_custom_bank(const char* profile_id, const char* bank_dir_ut
     const int32_t existing = g_pool.find_profile_index(profile_id);
     const bool has_dir = (bank_dir_utf8 != nullptr && bank_dir_utf8[0] != '\0');
     if (existing >= 0) {
-        // Only allow upgrading an existing profile whose bank is not yet loaded when a real bank_dir is supplied.
-        if (g_pool.profiles[existing].bank.loaded || !has_dir) return 0u;
+        const auto st = g_pool.profile_bank_state(static_cast<uint32_t>(existing));
+        if (st != dt_eng_mod::kBankUnloaded || !has_dir || g_pool.profiles[existing].bank_dir[0] != '\0')
+            return 0u;
     } else if (g_pool.profile_count >= dt_eng_mod::kMaxEngineProfiles) {
         return 0u;
     }
 
-    const uint32_t alloc_mark = g_owned_alloc_count;
-    const dt_eng_mod::EngineWavBank* ptr = nullptr;
-    if (has_dir) {
-        if (!load_bank_from_dir(bank_dir_utf8, g_custom_bank_scratch)) {
-            rollback_owned_allocs(alloc_mark);
-            return 0u;
-        }
-        ptr = &g_custom_bank_scratch;
-    }
-    if (!g_pool.register_custom_profile(profile_id, bank_dir_utf8, *cfg, ptr)) {
-        rollback_owned_allocs(alloc_mark);
+    // Metadata-only fast check: verify bank directory contains engine_idle_ext.wav without decoding 17 WAVs.
+    // Actual PCM decode happens asynchronously on first voice demand (zero startup/spawn hitch).
+    if (has_dir && !quick_check_bank_dir_main(bank_dir_utf8)) {
         return 0u;
+    }
+    if (!g_pool.register_custom_profile(profile_id, bank_dir_utf8, *cfg, nullptr)) {
+        return 0u;
+    }
+    const int32_t pidx = g_pool.find_profile_index(profile_id);
+    if (pidx >= 0 && has_dir) {
+        // If any voice is already waiting on this upgraded profile, start background load immediately.
+        for (uint32_t i = 0; i < dt_eng_mod::kMaxEngineVoices; ++i) {
+            if (g_pool.voices[i].in_use && g_pool.voices[i].profile_index == static_cast<uint32_t>(pidx)) {
+                request_bank_async_idx(static_cast<uint32_t>(pidx));
+                break;
+            }
+        }
     }
     return 1u;
 }
@@ -1218,7 +1326,10 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
         DisableThreadLibraryCalls(self);
     } else if (reason == 0u) {
         g_pool.stop_all_voices();
-        release_owned_allocs();
+        // Never wait on worker threads inside DllMain loader lock; free WAV buffers only if worker already joined.
+        if (!g_loader_thread) {
+            release_owned_allocs();
+        }
     }
     return 1;
 }

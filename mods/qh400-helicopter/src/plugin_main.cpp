@@ -7,6 +7,7 @@
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_framework_api.h"
+#include "qh400_async_assets.h"
 #include "qh400_audio.h"
 #include "qh400_bindings.h"
 #include "qh400_controls_ui.h"
@@ -30,8 +31,8 @@ void* memcpy(void* dst, const void* src, size_t n) {
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
         uint64_t w;
-        __builtin_memcpy(&w, s + i, sizeof(w));
-        __builtin_memcpy(d + i, &w, sizeof(w));
+        __builtin_memcpy_inline(&w, s + i, sizeof(w));
+        __builtin_memcpy_inline(d + i, &w, sizeof(w));
     }
     for (; i < n; ++i) d[i] = s[i];
     return dst;
@@ -43,7 +44,7 @@ void* memset(void* dst, int ch, size_t n) {
     const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
     size_t i = 0;
     for (; i + 8 <= n; i += 8) {
-        __builtin_memcpy(d + i, &w, sizeof(w));
+        __builtin_memcpy_inline(d + i, &w, sizeof(w));
     }
     for (; i < n; ++i) d[i] = b;
     return dst;
@@ -52,10 +53,27 @@ void* memset(void* dst, int ch, size_t n) {
 void* memmove(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    if (d < s) {
-        for (size_t i = 0; i < n; ++i) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
+    if (d == s || n == 0u) return dst;
+    if (d < s || d >= s + n) {
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            uint64_t w;
+            __builtin_memcpy_inline(&w, s + i, sizeof(w));
+            __builtin_memcpy_inline(d + i, &w, sizeof(w));
+        }
+        for (; i < n; ++i) d[i] = s[i];
+    } else {
+        size_t i = n;
+        while (i >= 8u) {
+            i -= 8u;
+            uint64_t w;
+            __builtin_memcpy_inline(&w, s + i, sizeof(w));
+            __builtin_memcpy_inline(d + i, &w, sizeof(w));
+        }
+        while (i > 0u) {
+            --i;
+            d[i] = s[i];
+        }
     }
     return dst;
 }
@@ -70,6 +88,8 @@ __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
 __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
 __declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
+__declspec(dllimport) void* __stdcall CreateThread(void*, size_t, uint32_t (__stdcall *)(void*), void*, uint32_t, uint32_t*);
+__declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
 
 } // extern "C"
 
@@ -428,6 +448,8 @@ char g_mod_dir[512]{};
 char g_path_tmp0[1024]{}; // .bss scratch buffers to keep every Win64 stack frame < 1 KB
 char g_path_tmp1[1024]{};
 char g_path_tmp2[1024]{};
+char g_worker_path[1024]{}; // Worker-private path scratch for async mesh + WAV loading
+char g_env_auto_spawn[32]{};
 char g_toml_buf[8192]{};
 uint8_t g_save_io_buf[256]{};
 char g_audio_ui_label[96]{};
@@ -444,6 +466,7 @@ qh_ui::ControlsUiContext g_ctrl_ui{};
 qh_gpu::HeliRenderer g_renderer{};
 qh_audio::HeliAudioMixer g_audio{};
 qh_hud::ImGuiApi g_ui{};
+qh_assets::AsyncAssetLoader g_async_assets{};
 
 void* g_orig_update_camera = nullptr;
 void* g_orig_scene_post = nullptr;
@@ -551,7 +574,9 @@ void* g_last_world = nullptr;
 uint64_t g_ui_frame_seq = 0u;
 uint64_t g_controls_panel_frame = 0u;
 bool g_config_loaded = false;
-bool g_assets_attempted = false;
+bool g_env_auto_spawn_checked = false;
+bool g_asset_load_logged = false;
+void* g_asset_thread = nullptr;
 bool g_audio_attempted = false;
 void* g_audio_stream = nullptr;
 void* g_gamepad = nullptr;
@@ -607,15 +632,6 @@ void append_hex32(char* dst, size_t cap, uint32_t val) {
     }
     tmp[8] = '\0';
     cstr_append(dst, cap, tmp);
-}
-
-void join_path(char* dst, size_t cap, const char* dir, const char* rel) {
-    size_t n = 0;
-    while (dir[n] && n + 2 < cap) { dst[n] = dir[n]; ++n; }
-    if (n > 0 && dst[n - 1] != '\\' && dst[n - 1] != '/' && n + 2 < cap) dst[n++] = '\\';
-    size_t r = 0;
-    while (rel[r] && n + 1 < cap) { dst[n++] = rel[r++]; }
-    dst[n] = '\0';
 }
 
 void* read_entire_file(const char* path, size_t& out_size) {
@@ -778,12 +794,6 @@ bool load_standalone_sidecar_from_disk(uint32_t site_hash, void* world) {
     return loaded;
 }
 
-void track_owned_alloc(void* ptr) {
-    if (ptr && g_owned_alloc_count < 16u) {
-        g_owned_allocs[g_owned_alloc_count++] = ptr;
-    }
-}
-
 void release_owned_allocs() {
     for (size_t i = 0; i < g_owned_alloc_count; ++i) {
         if (g_owned_allocs[i]) {
@@ -794,23 +804,15 @@ void release_owned_allocs() {
     g_owned_alloc_count = 0u;
 }
 
-bool load_wav_into(const char* rel_path, qh_audio::WavClip& dst) {
-    join_path(g_path_tmp0, sizeof(g_path_tmp0), g_mod_dir, rel_path);
-    size_t sz = 0;
-    void* mem = read_entire_file(g_path_tmp0, sz);
-    if (!mem) return false;
-    if (!qh_audio::parse_pcm16_wav(static_cast<const uint8_t*>(mem), static_cast<uint32_t>(sz), dst)) {
-        VirtualFree(mem, 0, kMemRelease);
-        return false;
-    }
-    track_owned_alloc(mem);
-    return true;
+void* worker_read_file_cb(const char* path, size_t& out_size, void*) {
+    return read_entire_file(path, out_size);
 }
 
-void load_assets_once() {
-    if (g_assets_attempted) return;
-    g_assets_attempted = true;
+void worker_free_file_cb(void* ptr, void*) {
+    if (ptr) VirtualFree(ptr, 0, kMemRelease);
+}
 
+void resolve_mod_dir_once() {
     if (g_mod_dir[0] == '\0' && g_hmodule) {
         uint32_t n = GetModuleFileNameA(g_hmodule, g_mod_dir, sizeof(g_mod_dir) - 1);
         g_mod_dir[n] = '\0';
@@ -820,33 +822,85 @@ void load_assets_once() {
         }
         if (last_sep >= 0) g_mod_dir[last_sep] = '\0';
     }
+}
 
-    join_path(g_path_tmp0, sizeof(g_path_tmp0), g_mod_dir, "assets\\qh400_mesh.qh4m");
-    size_t mesh_bytes = 0;
-    void* mesh_mem = read_entire_file(g_path_tmp0, mesh_bytes);
-    if (mesh_mem && g_renderer.mesh.parse_buffer(mesh_mem, mesh_bytes)) {
-        track_owned_alloc(mesh_mem);
-        host_log(DT_LOG_INFO, "Loaded assets/qh400_mesh.qh4m cleanly");
+bool is_auto_spawn_enabled() {
+    if (!g_env_auto_spawn_checked) {
+        g_env_auto_spawn_checked = true;
+        g_env_auto_spawn[0] = '\0';
+        const uint32_t n = GetEnvironmentVariableA(
+            "DT_QH400_AUTO_SPAWN", g_env_auto_spawn, static_cast<uint32_t>(sizeof(g_env_auto_spawn)));
+        if (n == 0u || n >= sizeof(g_env_auto_spawn)) {
+            g_env_auto_spawn[0] = '\0';
+        }
+    }
+    return qh_assets::resolve_auto_spawn_flag(g_bindings.auto_spawn, g_env_auto_spawn);
+}
+
+uint32_t __stdcall asset_loader_thread_proc(void*) {
+    g_async_assets.worker_run(
+        g_mod_dir, &worker_read_file_cb, &worker_free_file_cb, nullptr,
+        g_worker_path, sizeof(g_worker_path));
+    return 0u;
+}
+
+void reap_finished_asset_thread() {
+    if (g_asset_thread && WaitForSingleObject(g_asset_thread, 0u) == 0u) {
+        CloseHandle(g_asset_thread);
+        g_asset_thread = nullptr;
+    }
+}
+
+void request_assets_async() {
+    if (g_async_assets.load_state() != qh_assets::AssetLoadState::Unloaded) return;
+    resolve_mod_dir_once();
+    if (!g_async_assets.begin_loading()) return;
+
+    void* th = CreateThread(nullptr, 0u, &asset_loader_thread_proc, nullptr, 0u, nullptr);
+    if (th) {
+        g_asset_thread = th;
+        host_log(DT_LOG_INFO, "Started background loading of QH-400 mesh and 10 spatial WAVs");
     } else {
-        host_log(DT_LOG_ERROR, "Failed to load assets/qh400_mesh.qh4m from mod directory");
-        if (mesh_mem) VirtualFree(mesh_mem, 0, kMemRelease);
+        // Fallback if OS thread creation fails: run synchronously so spawned helicopter still loads.
+        g_async_assets.worker_run(
+            g_mod_dir, &worker_read_file_cb, &worker_free_file_cb, nullptr,
+            g_worker_path, sizeof(g_worker_path));
     }
+}
 
-    int loaded_wavs = 0;
-    loaded_wavs += load_wav_into("assets\\audio\\rotor_thump_ext.wav", g_audio.thump_ext.clip) ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\rotor_thump_cab.wav", g_audio.thump_cab.clip) ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\rotor_slap_ext.wav",  g_audio.slap_ext.clip)  ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\rotor_slap_cab.wav",  g_audio.slap_cab.clip)  ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\turbine_ext.wav",     g_audio.turb_ext.clip)  ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\turbine_cab.wav",     g_audio.turb_cab.clip)  ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\tail_rotor_ext.wav",  g_audio.tail_ext.clip)  ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\turbine_start.wav",   g_audio.start_shot.clip)? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\turbine_stop.wav",    g_audio.stop_shot.clip) ? 1 : 0;
-    loaded_wavs += load_wav_into("assets\\audio\\skid_touchdown.wav",  g_audio.touch_shot.clip)? 1 : 0;
-    g_audio.sync_aux_clips();
-    if (loaded_wavs > 0) {
-        host_log(DT_LOG_INFO, "Loaded QH-400 48kHz stereo spatial audio bank");
+void adopt_staged_assets_if_ready() {
+    reap_finished_asset_thread();
+    const auto st = g_async_assets.load_state();
+    if (st == qh_assets::AssetLoadState::Staged) {
+        bool mesh_ok = false;
+        uint32_t loaded_wavs = 0u;
+        if (g_async_assets.adopt_on_main(
+                g_renderer.mesh, g_audio, g_owned_allocs, g_owned_alloc_count, 16u, &mesh_ok, &loaded_wavs)) {
+            g_asset_load_logged = true;
+            if (mesh_ok) {
+                host_log(DT_LOG_INFO, "Adopted async assets/qh400_mesh.qh4m cleanly");
+            } else {
+                host_log(DT_LOG_ERROR, "Failed to load assets/qh400_mesh.qh4m from mod directory");
+            }
+            if (loaded_wavs > 0u) {
+                host_log(DT_LOG_INFO, "Adopted async QH-400 48kHz stereo spatial audio bank");
+            }
+            reap_finished_asset_thread();
+        }
+    } else if (st == qh_assets::AssetLoadState::Failed && !g_asset_load_logged) {
+        g_asset_load_logged = true;
+        host_log(DT_LOG_ERROR, "Background load of QH-400 mesh/audio assets failed");
     }
+}
+
+void shutdown_asset_loader() {
+    g_async_assets.request_cancel();
+    if (g_asset_thread) {
+        WaitForSingleObject(g_asset_thread, 5000u);
+        CloseHandle(g_asset_thread);
+        g_asset_thread = nullptr;
+    }
+    g_async_assets.release_staged(&worker_free_file_cb, nullptr);
 }
 
 void ensure_audio_stream() {
@@ -870,6 +924,10 @@ float read_game_master_volume() {
 }
 
 void pump_pool_audio(const qh_audio::Listener3D& listener, bool muted) {
+    // Zero overhead when no helicopter is active (or while background WAV loading is still in progress).
+    if (!g_async_assets.is_ready()) return;
+    if (g_pool.active_count() == 0u && !g_audio.has_any_pool_output()) return;
+
     const float game_vol = read_game_master_volume();
     const uint32_t pct = (g_bindings.audio_volume_pct > 150u) ? 150u : g_bindings.audio_volume_pct;
     const float user_vol = static_cast<float>(pct) * 0.01f;
@@ -1028,49 +1086,22 @@ qh::ObstacleHit query_world_obstacle_cb(const qh::Vec3d& origin, const qh::Vec3&
 }
 
 void* find_local_avatar(void* world) {
-    if (!world) return nullptr;
-    const auto* w = static_cast<const uint8_t*>(world);
-    const auto* dq = *reinterpret_cast<const uint8_t* const*>(w + g_build->off_world_walker_pool);
-    const auto* slot_table = *reinterpret_cast<const int32_t* const*>(w + g_build->off_world_slot_table);
-    const size_t first_walker = *reinterpret_cast<const size_t*>(w + g_build->off_world_first_walker);
-    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + g_build->off_world_local_slot);
-    if (!dq || !slot_table || local_slot < 0) return nullptr;
-
-    // Walkers live in libstdc++ std::deque<Walker> (sizeof(Walker) >= 512 => buf_size = 1 per node).
-    const uintptr_t s_cur   = *reinterpret_cast<const uintptr_t*>(dq + 0x10u);
-    const uintptr_t s_first = *reinterpret_cast<const uintptr_t*>(dq + 0x18u);
-    const uintptr_t s_last  = *reinterpret_cast<const uintptr_t*>(dq + 0x20u);
-    void* const* const s_node = *reinterpret_cast<void* const* const*>(dq + 0x28u);
-    const uintptr_t f_cur   = *reinterpret_cast<const uintptr_t*>(dq + 0x30u);
-    const uintptr_t f_first = *reinterpret_cast<const uintptr_t*>(dq + 0x38u);
-    void* const* const f_node = *reinterpret_cast<void* const* const*>(dq + 0x48u);
-    if (!s_node || !f_node || f_node < s_node) return nullptr;
-
-    const size_t stride = g_build->walker_stride;
-    const ptrdiff_t node_span = f_node - s_node;
-    if (node_span == 0 && s_cur == f_cur) return nullptr;
-    const size_t count = (node_span == 0)
-        ? static_cast<size_t>((f_cur - s_cur) / stride)
-        : (static_cast<size_t>(node_span - 1)
-           + static_cast<size_t>((f_cur - f_first) / stride)
-           + static_cast<size_t>((s_last - s_cur) / stride));
-    if (count == 0u || count > 512u) return nullptr;
-
-    const size_t start_off = static_cast<size_t>((s_cur - s_first) / stride);
-    for (size_t i = 0; i < count; ++i) {
-        if (slot_table[first_walker + i] == local_slot) {
-            const size_t node_off = start_off + i;
-            void* walker = (node_off == 0u) ? reinterpret_cast<void*>(s_cur) : s_node[node_off];
-            g_current_local_avatar = walker;
-            if (walker) {
-                const uint32_t jid = *reinterpret_cast<const uint32_t*>(
-                    static_cast<const uint8_t*>(walker) + g_build->off_avatar_jolt_body);
-                if (jid != 0xFFFFFFFFu) g_cached_local_avatar_jolt_id = jid;
-            }
-            return walker;
-        }
+    if (!g_build || !qh_assets::is_aligned_user_ptr(world, 8u)) return nullptr;
+    const qh_assets::AvatarLookupOffsets off{
+        g_build->off_world_walker_pool,
+        g_build->off_world_slot_table,
+        g_build->off_world_first_walker,
+        g_build->off_world_local_slot,
+        g_build->walker_stride,
+    };
+    void* walker = qh_assets::safe_find_local_avatar(world, off);
+    if (walker) {
+        g_current_local_avatar = walker;
+        const uint32_t jid = *reinterpret_cast<const uint32_t*>(
+            static_cast<const uint8_t*>(walker) + g_build->off_avatar_jolt_body);
+        if (jid != 0xFFFFFFFFu) g_cached_local_avatar_jolt_id = jid;
     }
-    return nullptr;
+    return walker;
 }
 
 uint32_t resolve_local_avatar_jolt_id(void* world) {
@@ -1082,7 +1113,7 @@ uint32_t resolve_local_avatar_jolt_id(void* world) {
 }
 
 int32_t read_local_player_slot(void* world) {
-    if (!world) return 0;
+    if (!g_build || !qh_assets::is_aligned_user_ptr(world, 8u)) return 0;
     int32_t lslot = *reinterpret_cast<const int32_t*>(
         static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
     return (lslot >= 0 && lslot < 16) ? lslot : 0;
@@ -1092,17 +1123,21 @@ int32_t read_local_player_slot(void* world) {
 // true only when control_mode == 2 and machines[active_machine] is the local walker.
 // Prevents hijacking F while riding the dirtbike or any other stock vehicle near the heli.
 bool is_world_player_on_foot(const void* world, const void* avatar) {
-    if (!world || !avatar) return false;
+    if (!g_build || !qh_assets::is_aligned_user_ptr(world, 8u) || !qh_assets::is_aligned_user_ptr(avatar, 8u)) {
+        return false;
+    }
     const auto* w = static_cast<const uint8_t*>(world);
     const int32_t mode = *reinterpret_cast<const int32_t*>(w + g_build->off_world_control_mode);
     if (mode != 2) return false;
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(w + g_build->off_world_active_machine);
-    if (active_idx < 0) return false;
+    if (active_idx < 0 || active_idx >= 4096) return false;
     auto* const m_begin = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines);
     auto* const m_end = *reinterpret_cast<void* const* const*>(w + g_build->off_world_machines + 8u);
-    if (!m_begin || !m_end || m_end <= m_begin) return false;
+    if (!qh_assets::is_aligned_user_ptr(m_begin, 8u) || !qh_assets::is_aligned_user_ptr(m_end, 8u) || m_end <= m_begin) {
+        return false;
+    }
     const size_t count = static_cast<size_t>(m_end - m_begin);
-    if (static_cast<size_t>(active_idx) >= count) return false;
+    if (count > 4096u || static_cast<size_t>(active_idx) >= count) return false;
     return m_begin[active_idx] == avatar;
 }
 
@@ -2175,7 +2210,6 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     g_in_gameplay = true;
     g_last_paused = (paused != 0);
     load_config_once();
-    load_assets_once();
 
     if (!world || !camera) return;
 
@@ -2248,9 +2282,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     g_prev_player_on_foot = now_on_foot;
     g_player_on_foot = now_on_foot;
 
-    // Auto-spawn parked Quartz QH-400 ONLY in standalone mode (when vehicle-framework is absent).
-    // When vehicle-framework is active, dealership / sidecar / MP host owns spawning cleanly!
-    if (g_pool.should_auto_spawn_standalone(g_vf_api != nullptr)) {
+    // Opt-in standalone auto-spawn (default OFF: vehicle-framework owns Trailer Dispatch/save,
+    // and standalone players use [F7] Summon, sidecar restore, or auto_spawn = true / DT_QH400_AUTO_SPAWN=1).
+    if (g_pool.should_auto_spawn_standalone(g_vf_api != nullptr, is_auto_spawn_enabled())) {
         float sy = qh::sinf_fast(camera->yaw);
         float cy = qh::cosf_fast(camera->yaw);
         double sx = player_x + static_cast<double>(sy * 9.5f + cy * 2.0f);
@@ -2261,6 +2295,12 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         s0.heli.place_on_pad(sx, sz, -camera->yaw + 1.10f, &query_ground_cb, world);
         host_log(DT_LOG_INFO, "Spawned standalone Quartz QH-400 Utility Helicopter in live world");
     }
+
+    // Lazy async asset loading: zero disk I/O or GPU pipeline work until a QH-400 is actually active!
+    if (g_pool.active_count() > 0u) {
+        request_assets_async();
+    }
+    adopt_staged_assets_if_ready();
 
     g_pool.update_nearest(player_x, player_y, player_z);
     if (g_pool.nearest_slot >= 0) {
@@ -2395,6 +2435,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
             s0.heli.place_on_pad(sx, sz, spawn_yaw, &query_ground_cb, world);
         }
         g_pool.update_nearest(player_x, player_y, player_z);
+        if (g_pool.active_count() > 0u) {
+            request_assets_async();
+        }
     }
 
     // Board / Exit (supports both Pilot seat 0 and Co-Pilot seat 1!)
@@ -2554,21 +2597,25 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 }
 
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
-    if (g_in_gameplay) {
-        const bool boardable = can_board_heli_now();
-        for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
-            const auto& s = g_pool.slots[i];
-            if (!s.active || !s.heli.spawned) continue;
-            const bool hover_outline = boardable && (static_cast<int32_t>(i) == g_pool.nearest_slot);
-            qh_gpu::PaintSlot paint_slots[5]{};
-            s.fill_render_paint(paint_slots);
-            g_renderer.draw_frame(
-                renderer, cmd, view, s.heli, hover_outline, paint_slots,
-                g_temporal_mv_api, s.temporal_owner_id(i));
-        }
-        if (!g_logged_first_render && g_renderer.frames_drawn > 0) {
-            g_logged_first_render = true;
-            host_log(DT_LOG_INFO, "First live QH-400 D3D12 frame rendered into HDR scene + normal_depth + depth");
+    // Skip asset adoption and GPU pipeline compilation completely when no QH-400 is active!
+    if (g_in_gameplay && g_pool.active_count() > 0u) {
+        adopt_staged_assets_if_ready();
+        if (g_renderer.mesh.loaded) {
+            const bool boardable = can_board_heli_now();
+            for (uint32_t i = 0; i < qh_pool::kMaxHelis; ++i) {
+                const auto& s = g_pool.slots[i];
+                if (!s.active || !s.heli.spawned) continue;
+                const bool hover_outline = boardable && (static_cast<int32_t>(i) == g_pool.nearest_slot);
+                qh_gpu::PaintSlot paint_slots[5]{};
+                s.fill_render_paint(paint_slots);
+                g_renderer.draw_frame(
+                    renderer, cmd, view, s.heli, hover_outline, paint_slots,
+                    g_temporal_mv_api, s.temporal_owner_id(i));
+            }
+            if (!g_logged_first_render && g_renderer.frames_drawn > 0) {
+                g_logged_first_render = true;
+                host_log(DT_LOG_INFO, "First live QH-400 D3D12 frame rendered into HDR scene + normal_depth + depth");
+            }
         }
     }
     auto orig = reinterpret_cast<ScenePostFn>(g_orig_scene_post);
@@ -2611,6 +2658,7 @@ void WIN_ABI hook_imgui_render_site() {
 }
 
 void WIN_ABI hook_destroy_device(void* dev) {
+    shutdown_asset_loader();
     g_renderer.release_gpu_resources(dev);
     if (g_audio_stream && g_sdl_destroy_audio) {
         g_sdl_destroy_audio(g_audio_stream);
@@ -2685,6 +2733,24 @@ void on_mod_settings_ui(float row_height, void*) {
         next_y += line_h;
     }
 
+    // Opt-in standalone Auto-Spawn toggle (persisted to settings.qh400.toml)
+    if (g_ui.set_cursor) {
+        g_ui.set_cursor({origin.x, next_y});
+        const bool eff_auto = is_auto_spawn_enabled();
+        const char* auto_txt = g_bindings.auto_spawn ? "Auto-Spawn: ON###qh_autospawn" : "Auto-Spawn: OFF###qh_autospawn";
+        if (g_ui.paper_button(auto_txt, 0u, g_bindings.auto_spawn ? 1u : 0u, 0.85f, nullptr)) {
+            g_bindings.auto_spawn = !g_bindings.auto_spawn;
+            dirty = true;
+        }
+        g_ui.same_line(0.0f, unit * 0.55f);
+        const qh_hud::Vec2 apos = g_ui.cursor();
+        const char* auto_hint = g_vf_api
+            ? "Standalone only (use Trailer Dispatch or [F7])"
+            : (eff_auto ? "Auto-spawns parked QH-400 on world load" : "Lazy load on [F7] Summon or save restore");
+        g_ui.draw_label(0, {apos.x, apos.y + unit * 0.25f}, auto_hint, 0.0f, 0);
+        next_y += line_h;
+    }
+
     // Live Ground Refuel button for the active/nearest QH-400
     qh_pool::HeliSlot* target_slot = g_pool.occupied();
     if (!target_slot && g_pool.nearest_slot >= 0 && g_pool.slots[g_pool.nearest_slot].active) {
@@ -2729,7 +2795,11 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
         g_hmodule = mod;
         DisableThreadLibraryCalls(mod);
     } else if (reason == 0u) {
-        release_owned_allocs();
+        // Never wait on worker threads under DllMain loader lock (joined in hook_destroy_device).
+        if (!g_asset_thread) {
+            g_async_assets.release_staged(&worker_free_file_cb, nullptr);
+            release_owned_allocs();
+        }
     }
     return 1;
 }
@@ -2970,13 +3040,16 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
         auto on_vf_sync = +[](uint32_t uid, DtVfExternalSimState* io_state, void*) {
             g_pool.on_vf_sync(uid, io_state, g_bindings.layout);
+            if (g_pool.active_count() > 0u) request_assets_async();
         };
         auto on_vf_paint = +[](uint32_t uid, uint32_t area_idx, DtVfColorRgb color, void*) {
             g_pool.on_vf_paint(uid, area_idx, color);
         };
         auto on_vf_spawn = +[](uint32_t uid, const double pos[3], float yaw, void*) -> uint8_t {
-            return g_pool.on_vf_spawn(
+            const uint8_t ok = g_pool.on_vf_spawn(
                 uid, pos, yaw, g_bindings.layout, g_last_world ? &query_ground_cb : nullptr, g_last_world);
+            if (ok != 0u) request_assets_async();
+            return ok;
         };
         auto on_vf_despawn = +[](uint32_t uid, void*) {
             g_pool.on_vf_despawn(uid, g_bindings.layout, &destroy_slot_jolt_bodies, g_last_world);

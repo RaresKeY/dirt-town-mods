@@ -151,6 +151,7 @@ bool needs_temporal_motion(uint32_t width, uint32_t height);
 void temporal_output_state(void* native, uint32_t before, uint32_t after);
 
 #ifdef DT_PRESENT_NGX
+#include "dlss-async-init.h"
 #include "dlss-preset-policy.h"
 const DetectedNvidiaGpu& dt_dlss_detected_gpu();
 bool dt_dlss_env_preset(uint32_t& out_ngx_preset);
@@ -158,6 +159,12 @@ uint32_t dt_dlss_effective_preset();
 #endif
 
 namespace ngx_temporal {
+#ifdef DT_PRESENT_NGX
+dt_dlss::NgxOpenStatus open_async(void* sdl_device, void* command, void* color, void* depth, void* motion);
+void request_preload();
+void kick_async_init(void* sdl_device, void* command);
+void shutdown_async();
+#endif
 bool open(void* sdl_device, void* command, void* color, void* depth, void* motion);
 bool create(void* native);
 bool evaluate(const TemporalInputs& input, bool reset);

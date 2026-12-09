@@ -1,5 +1,6 @@
 // One-shot NGX capability probe and D3D12 session initialization.
 #include "d3d12-device.h"
+#include "dlss-async-init.h"
 #include "dt_mod_api.h"
 #ifdef DT_PRESENT_NGX
 #include "ngx-present.h"
@@ -117,6 +118,7 @@ using D3dkmtCloseAdapterFn = int32_t(__attribute__((ms_abi)) *)(const D3dkmtClos
 // Keep large probe scratch buffers in .bss rather than on the stack (-mno-stack-arg-probe).
 static char16_t g_game_dir[1024];
 static char16_t g_mod_dir[1024];
+static char16_t g_feature_dll_path[1024];
 static char16_t g_temp_dir[1024];
 static char16_t g_local_app_dir[1024];
 static char16_t g_reg_path[1024];
@@ -125,10 +127,34 @@ static char16_t g_candidate_path[1024];
 static const char16_t* g_feature_paths[2];
 static FeatureInfo g_feature_info;
 static uint8_t g_pe_hdr[4096];
+static uint8_t g_warm_buf[65536];
 static D3dkmtEnumAdapters g_enum_adapters;
 static D3dkmtUmdFilenameInfo g_umd_info;
 static D3dddiQueryRegistryBuffer g_qai_reg;
 static char g_log_buf[512];
+
+#ifdef DT_PRESENT_NGX
+// Main-thread-only startup quick-peek buffers (used before any worker thread starts).
+static char16_t g_peek_appdata[512];
+static char16_t g_peek_path[640];
+static char g_peek_toml[4096];
+
+struct PendingNgxSession {
+    void* sdl_device;
+    void* d3d12_device;
+    void* core_module;
+    void* feature_module;
+    void* params;
+    NgxDestroyParameters destroy;
+    NgxShutdown shutdown;
+    ProbeResult status;
+};
+
+static dt_dlss::NgxAsyncInitMachine g_async{};
+static PendingNgxSession g_pending{};
+static void* g_async_event = nullptr;
+static void* g_async_thread = nullptr;
+#endif
 
 size_t wstr_len(const char16_t* s) {
     size_t n = 0;
@@ -250,6 +276,10 @@ GAME_ABI void* dt_create_file_read_w(const char16_t* path);
 GAME_ABI int32_t dt_file_size(void* handle, int64_t* out_bytes);
 GAME_ABI int32_t dt_read_file(void* handle, void* dst, uint32_t bytes, uint32_t* read_out);
 GAME_ABI int32_t dt_close_handle(void* handle);
+GAME_ABI void* dt_create_event(int32_t manual_reset, int32_t initial_state);
+GAME_ABI int32_t dt_set_event(void* handle);
+GAME_ABI void* dt_create_thread(uint32_t(__stdcall* entry)(void*), void* param);
+GAME_ABI uint32_t dt_wait_object(void* handle, uint32_t timeout_ms);
 GAME_ABI void dt_debug_string(const char* text);
 GAME_ABI void dt_dlss_log(uint32_t level, const char* text);
 void* memcpy(void* dst, const void* src, size_t n);
@@ -323,7 +353,11 @@ static uint32_t read_u32_le(const uint8_t* p) {
            | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_dir) {
+static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_dir,
+                                  char16_t* out_valid_path, size_t out_cap,
+                                  bool warm_pages, const uint32_t* cancel_flag) {
+    if (out_valid_path && out_cap > 0u)
+        out_valid_path[0] = 0;
     const void* kInvalidHandle = reinterpret_cast<void*>(static_cast<intptr_t>(-1));
     struct SearchSpot {
         const char16_t* dir;
@@ -342,9 +376,9 @@ static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_
         uint32_t got_hdr = 0;
         memset(g_pe_hdr, 0, sizeof(g_pe_hdr));
         dt_read_file(fh, g_pe_hdr, static_cast<uint32_t>(sizeof(g_pe_hdr)), &got_hdr);
-        dt_close_handle(fh);
 
         if (!got_size || bytes < (1ll << 20) || got_hdr < 0x100u || g_pe_hdr[0] != 'M' || g_pe_hdr[1] != 'Z') {
+            dt_close_handle(fh);
             buf_reset();
             buf_append("nvngx_dlss.dll in ");
             buf_append(spot.label);
@@ -354,11 +388,13 @@ static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_
         }
         const uint32_t pe_off = read_u32_le(g_pe_hdr + 0x3Cu);
         if (pe_off < 0x40u || pe_off + 184u > got_hdr || read_u32_le(g_pe_hdr + pe_off) != 0x00004550u) {
+            dt_close_handle(fh);
             dt_dlss_log(DT_LOG_WARN, "nvngx_dlss.dll has corrupt PE header");
             return;
         }
         const uint16_t machine = read_u16_le(g_pe_hdr + pe_off + 4u);
         if (machine != 0x8664u) {
+            dt_close_handle(fh);
             buf_reset();
             buf_append("nvngx_dlss.dll in ");
             buf_append(spot.label);
@@ -371,6 +407,8 @@ static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_
         const uint16_t opt_magic = read_u16_le(g_pe_hdr + pe_off + 24u);
         const uint32_t num_dirs = (opt_magic == 0x20Bu) ? read_u32_le(g_pe_hdr + pe_off + 24u + 108u) : 0u;
         const uint32_t cert_size = (num_dirs > 4u) ? read_u32_le(g_pe_hdr + pe_off + 24u + 112u + 4u * 8u + 4u) : 0u;
+        if (out_valid_path && out_cap > 0u)
+            wstr_copy(out_valid_path, out_cap, g_candidate_path);
         if (cert_size == 0u) {
             buf_reset();
             buf_append("WARNING: nvngx_dlss.dll in ");
@@ -386,6 +424,22 @@ static void preflight_feature_dll(const char16_t* game_dir, const char16_t* mod_
             buf_append(" MiB)");
             dt_dlss_log(DT_LOG_INFO, g_log_buf);
         }
+        // Sequentially warm the 56+ MiB feature DLL into the OS page cache on the background
+        // worker thread before LoadLibraryExW maps it, polling cancel every 1 MiB.
+        if (warm_pages) {
+            uint32_t chunks = 0u;
+            for (;;) {
+                if (cancel_flag && (chunks & 15u) == 0u
+                    && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0u) {
+                    break;
+                }
+                uint32_t got = 0u;
+                if (!dt_read_file(fh, g_warm_buf, static_cast<uint32_t>(sizeof(g_warm_buf)), &got) || got == 0u)
+                    break;
+                ++chunks;
+            }
+        }
+        dt_close_handle(fh);
         return;
     }
     dt_dlss_log(DT_LOG_WARN,
@@ -554,6 +608,240 @@ static void* load_ngx_core_library(const char16_t* game_dir) {
     return nullptr;
 }
 
+static uint32_t resolve_game_dirs() {
+    // Resolve the game directory even when Steam or a mod loader changes the working directory.
+    memset(g_game_dir, 0, sizeof(g_game_dir));
+    memset(g_mod_dir, 0, sizeof(g_mod_dir));
+    uint32_t length = dt_module_filename(nullptr, g_game_dir, 1024);
+    if (length >= 1024)
+        length = 0;
+    g_game_dir[length] = 0;
+    strip_filename_in_place(g_game_dir);
+    length = static_cast<uint32_t>(wstr_len(g_game_dir));
+    if (length)
+        join_path(g_mod_dir, 1024, g_game_dir, u"mods\\dlss");
+    return length;
+}
+
+struct NgxInitOutputs {
+    void* params;
+    Cleanup destroy;
+    Shutdown shutdown;
+    bool cancelled;
+};
+
+// Shared D3D12 NGX initialization + capability check + AllocateParameters.
+// Runs on the background worker thread in async mode, or on the main thread when DT_DLSS_SYNC_INIT=1.
+// Returns true iff SuperSampling is ready and out.{params, destroy, shutdown} hold an open NGX session.
+static bool run_ngx_device_init(void* device, void* module, uint32_t game_dir_len,
+                                const uint32_t* cancel_flag, ProbeResult& result,
+                                NgxInitOutputs& out) {
+    out = {};
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0u;
+    };
+
+    using Init = uint32_t(__attribute__((ms_abi)) *)(const char*, uint32_t, const char*,
+                                                     const char16_t*, void*, uint32_t, const FeatureInfo*);
+    using Caps = uint32_t(__attribute__((ms_abi)) *)(void**);
+    using DeviceCaps = uint32_t(__attribute__((ms_abi)) *)(void*, void**);
+    const auto init = reinterpret_cast<Init>(dt_get_proc(module, "NVSDK_NGX_D3D12_Init_ProjectID"));
+    const auto alloc_params = reinterpret_cast<Caps>(dt_get_proc(module, "NVSDK_NGX_D3D12_AllocateParameters"));
+    const auto caps = reinterpret_cast<Caps>(dt_get_proc(module, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
+    const auto device_caps = reinterpret_cast<DeviceCaps>(
+        dt_get_proc(module, "NVSDK_NGX_D3D12_GetDeviceCapabilityParameters"));
+    const auto legacy_params = reinterpret_cast<Caps>(dt_get_proc(module, "NVSDK_NGX_D3D12_GetParameters"));
+    const auto destroy = reinterpret_cast<Cleanup>(dt_get_proc(module, "NVSDK_NGX_D3D12_DestroyParameters"));
+    const auto shutdown = reinterpret_cast<Shutdown>(dt_get_proc(module, "NVSDK_NGX_D3D12_Shutdown1"));
+    const bool has_feature_exports = dt_get_proc(module, "NVSDK_NGX_D3D12_CreateFeature") != nullptr
+                                  && dt_get_proc(module, "NVSDK_NGX_D3D12_EvaluateFeature") != nullptr
+                                  && dt_get_proc(module, "NVSDK_NGX_D3D12_ReleaseFeature") != nullptr;
+    result.stage = 4;
+    if (!init || !(device_caps || caps || legacy_params) || !destroy || !shutdown || !has_feature_exports) {
+        dt_dlss_log(DT_LOG_ERROR, "NGX probe failed at stage 4: required NVSDK_NGX_D3D12_* exports missing");
+        return false;
+    }
+
+    constexpr char project[] = "f6154546-9aa4-4737-9008-d822bc5391a4";
+    uint32_t path_count = 0;
+    if (game_dir_len)
+        g_feature_paths[path_count++] = g_game_dir;
+    if (g_mod_dir[0])
+        g_feature_paths[path_count++] = g_mod_dir;
+    uint32_t ngx_log_level = 0u;
+    char log_env[8]{};
+    const uint32_t log_env_len = dt_get_env("DT_DLSS_LOG", log_env, sizeof(log_env));
+    if (log_env_len == 1u && log_env[0] == '1')
+        ngx_log_level = 2u;
+    g_feature_info = {g_feature_paths, path_count, nullptr, log_ngx, ngx_log_level, true};
+
+    // Keep app-data write paths in .bss; try %LOCALAPPDATA%\DirtTown_NGX -> %TEMP% -> game dir
+    // so read-only Program Files installs never cause silent NGX init failures.
+    const char16_t* app_paths[3] = {nullptr, nullptr, nullptr};
+    uint32_t app_path_count = 0;
+    memset(g_local_app_dir, 0, sizeof(g_local_app_dir));
+    const uint32_t local_len = dt_get_env_w(u"LOCALAPPDATA", g_local_app_dir, 1000);
+    if (local_len > 0 && local_len < 1000) {
+        g_local_app_dir[local_len] = 0;
+        strip_trailing_sep(g_local_app_dir);
+        const size_t cur = wstr_len(g_local_app_dir);
+        if (cur > 0 && cur + 16 < 1024) {
+            wstr_copy(g_local_app_dir + cur, 1024 - cur, u"\\DirtTown_NGX");
+            dt_create_dir_w(g_local_app_dir);
+            app_paths[app_path_count++] = g_local_app_dir;
+        }
+    }
+    memset(g_temp_dir, 0, sizeof(g_temp_dir));
+    const uint32_t tlen = dt_get_env_w(u"TEMP", g_temp_dir, 1024);
+    if (tlen > 0 && tlen < 1024) {
+        g_temp_dir[tlen] = 0;
+        strip_trailing_sep(g_temp_dir);
+        app_paths[app_path_count++] = g_temp_dir;
+    }
+    app_paths[app_path_count++] = game_dir_len ? g_game_dir : u".";
+
+    dt_debug_string("Dirt Town NGX probe: initializing D3D12");
+    result.initialize_result = 0;
+    const uint32_t api_versions[2] = {ngx_api, ngx_api_v14};
+    for (unsigned v = 0; v < 2 && result.initialize_result != ngx_success; ++v) {
+        const uint32_t api_ver = api_versions[v];
+        if (v > 0 && result.initialize_result != ngx_fail_out_of_date
+            && result.initialize_result != ngx_fail_invalid_param
+            && result.initialize_result != ngx_fail_not_implemented) {
+            break;
+        }
+        for (uint32_t p = 0; p < app_path_count; ++p) {
+            if (is_cancelled()) {
+                out.cancelled = true;
+                return false;
+            }
+            result.initialize_result = init(project, 0, "0.1.0", app_paths[p], device, api_ver, &g_feature_info);
+            if (result.initialize_result == ngx_success)
+                break;
+        }
+    }
+    result.stage = 5;
+    if (result.initialize_result != ngx_success) {
+        buf_reset();
+        buf_append("NGX probe failed at stage 5: NVSDK_NGX_D3D12_Init_ProjectID returned ");
+        buf_append_hex32(result.initialize_result);
+        buf_append(" (");
+        buf_append(ngx_rc_name(result.initialize_result));
+        buf_append(")");
+        dt_dlss_log(DT_LOG_ERROR, g_log_buf);
+        return false;
+    }
+
+    if (is_cancelled()) {
+        uint32_t remaining = 0;
+        result.shutdown_result = shutdown(device, &remaining);
+        out.cancelled = true;
+        return false;
+    }
+
+    dt_debug_string(device_caps ? "Dirt Town NGX probe: reading device capability parameters"
+                                : "Dirt Town NGX probe: reading global capability parameters");
+    void* params = nullptr;
+    bool should_destroy = true;
+    result.capabilities_result = device_caps ? device_caps(device, &params) : (caps ? caps(&params) : 0);
+    if ((result.capabilities_result != ngx_success || !params) && device_caps && caps) {
+        if (params) {
+            destroy(params);
+            params = nullptr;
+        }
+        result.capabilities_result = caps(&params);
+    }
+    if ((result.capabilities_result != ngx_success || !params) && legacy_params) {
+        if (params) {
+            destroy(params);
+            params = nullptr;
+        }
+        result.capabilities_result = legacy_params(&params);
+        should_destroy = false;
+    }
+    result.stage = 6;
+    if (result.capabilities_result == ngx_success && params) {
+        // Slot 11 = Get(int*), slot 12 = Get(unsigned int*) in MSVC NVSDK_NGX_Parameter vtable.
+        using GetInt = uint32_t(__attribute__((ms_abi)) *)(void*, const char*, int32_t*);
+        using GetUint = uint32_t(__attribute__((ms_abi)) *)(void*, const char*, uint32_t*);
+        const auto get_int = native_method<GetInt>(params, 11);
+        const auto get_uint = native_method<GetUint>(params, 12);
+        result.availability_result = get_int(params, "SuperSampling.Available", &result.available);
+        result.driver_result = get_int(params, "SuperSampling.NeedsUpdatedDriver", &result.needs_driver);
+#ifdef DT_PRESENT_NGX
+        if (result.availability_result == ngx_success && result.driver_result == ngx_success
+            && result.available == 1 && result.needs_driver == 0) {
+            if (is_cancelled()) {
+                if (should_destroy)
+                    destroy(params);
+                uint32_t remaining = 0;
+                result.shutdown_result = shutdown(device, &remaining);
+                out.cancelled = true;
+                return false;
+            }
+            void* session_params = nullptr;
+            bool session_should_destroy = false;
+            if (alloc_params && alloc_params(&session_params) == ngx_success && session_params) {
+                session_should_destroy = true;
+            } else {
+                session_params = params;
+                session_should_destroy = should_destroy;
+            }
+            if (session_params != params && params && should_destroy)
+                destroy(params);
+            out.params = session_params;
+            out.destroy = session_should_destroy ? destroy : nullptr;
+            out.shutdown = shutdown;
+            result.stage = 8;
+            return true;
+        }
+#endif
+        uint32_t min_major = 0, min_minor = 0;
+        const uint32_t major_rc = get_uint(params, "SuperSampling.MinDriverVersionMajor", &min_major);
+        const uint32_t minor_rc = get_uint(params, "SuperSampling.MinDriverVersionMinor", &min_minor);
+        int32_t feat_init_rc = -1;
+        const uint32_t init_rc = get_int(params, "SuperSampling.FeatureInitResult", &feat_init_rc);
+
+        buf_reset();
+        buf_append("NGX probe failed at stage 7: SuperSampling.Available=");
+        buf_append_i32(result.available);
+        buf_append(" (rc=");
+        buf_append_hex32(result.availability_result);
+        buf_append("), NeedsUpdatedDriver=");
+        buf_append_i32(result.needs_driver);
+        buf_append(" (rc=");
+        buf_append_hex32(result.driver_result);
+        buf_append(")");
+        if (major_rc == ngx_success && minor_rc == ngx_success && (min_major || min_minor)) {
+            buf_append(", MinDriver=");
+            buf_append_i32(static_cast<int32_t>(min_major));
+            buf_append(".");
+            buf_append_i32(static_cast<int32_t>(min_minor));
+        }
+        if (init_rc == ngx_success) {
+            buf_append(", FeatureInitResult=");
+            buf_append_hex32(static_cast<uint32_t>(feat_init_rc));
+        }
+        buf_append(". Ensure RTX GPU/driver supports DLSS and nvngx_dlss.dll (310.9.16 x64) is next to dirttown.exe or in mods\\dlss\\.");
+        dt_dlss_log(DT_LOG_WARN, g_log_buf);
+        result.stage = 7;
+    } else {
+        buf_reset();
+        buf_append("NGX probe failed at stage 6: GetCapabilityParameters returned ");
+        buf_append_hex32(result.capabilities_result);
+        buf_append(" (");
+        buf_append(ngx_rc_name(result.capabilities_result));
+        buf_append(")");
+        dt_dlss_log(DT_LOG_ERROR, g_log_buf);
+    }
+    if (params && should_destroy)
+        destroy(params);
+    uint32_t remaining_clients = 0;
+    result.shutdown_result = shutdown(device, &remaining_clients);
+    dt_debug_string("Dirt Town NGX probe: shut down");
+    return false;
+}
+
 GAME_ABI void dt_probe_ngx(void* sdl_device, void* command, void* color, void* depth, void* motion,
                           [[maybe_unused]] const float* jitter) {
     auto& result = dt_ngx_status;
@@ -587,20 +875,9 @@ GAME_ABI void dt_probe_ngx(void* sdl_device, void* command, void* color, void* d
         return;
     }
 
-    // Resolve the game directory even when Steam or a mod loader changes the working directory.
-    memset(g_game_dir, 0, sizeof(g_game_dir));
-    memset(g_mod_dir, 0, sizeof(g_mod_dir));
-    uint32_t length = dt_module_filename(nullptr, g_game_dir, 1024);
-    if (length >= 1024)
-        length = 0;
-    g_game_dir[length] = 0;
-    strip_filename_in_place(g_game_dir);
-    length = static_cast<uint32_t>(wstr_len(g_game_dir));
-    if (length)
-        join_path(g_mod_dir, 1024, g_game_dir, u"mods\\dlss");
-
+    const uint32_t length = resolve_game_dirs();
     dt_debug_string("Dirt Town NGX probe: native D3D12 inputs verified");
-    preflight_feature_dll(g_game_dir, g_mod_dir);
+    preflight_feature_dll(g_game_dir, g_mod_dir, g_feature_dll_path, 1024, false, nullptr);
     void* module = load_ngx_core_library(g_game_dir);
     result.stage = 3;
     if (!module) {
@@ -612,183 +889,20 @@ GAME_ABI void dt_probe_ngx(void* sdl_device, void* command, void* color, void* d
         return;
     }
 
-    using Init = uint32_t(__attribute__((ms_abi)) *)(const char*, uint32_t, const char*,
-                                                     const char16_t*, void*, uint32_t, const FeatureInfo*);
-    using Caps = uint32_t(__attribute__((ms_abi)) *)(void**);
-    using DeviceCaps = uint32_t(__attribute__((ms_abi)) *)(void*, void**);
-    const auto init = reinterpret_cast<Init>(dt_get_proc(module, "NVSDK_NGX_D3D12_Init_ProjectID"));
-    const auto alloc_params = reinterpret_cast<Caps>(dt_get_proc(module, "NVSDK_NGX_D3D12_AllocateParameters"));
-    const auto caps = reinterpret_cast<Caps>(dt_get_proc(module, "NVSDK_NGX_D3D12_GetCapabilityParameters"));
-    const auto device_caps = reinterpret_cast<DeviceCaps>(
-        dt_get_proc(module, "NVSDK_NGX_D3D12_GetDeviceCapabilityParameters"));
-    const auto legacy_params = reinterpret_cast<Caps>(dt_get_proc(module, "NVSDK_NGX_D3D12_GetParameters"));
-    const auto destroy = reinterpret_cast<Cleanup>(dt_get_proc(module, "NVSDK_NGX_D3D12_DestroyParameters"));
-    const auto shutdown = reinterpret_cast<Shutdown>(dt_get_proc(module, "NVSDK_NGX_D3D12_Shutdown1"));
-    result.stage = 4;
-    if (init && (device_caps || caps || legacy_params) && destroy && shutdown) {
-        constexpr char project[] = "f6154546-9aa4-4737-9008-d822bc5391a4";
-        uint32_t path_count = 0;
-        if (length)
-            g_feature_paths[path_count++] = g_game_dir;
-        if (g_mod_dir[0])
-            g_feature_paths[path_count++] = g_mod_dir;
-        uint32_t ngx_log_level = 0u;
-        char log_env[8]{};
-        const uint32_t log_env_len = dt_get_env("DT_DLSS_LOG", log_env, sizeof(log_env));
-        if (log_env_len == 1u && log_env[0] == '1')
-            ngx_log_level = 2u;
-        g_feature_info = {g_feature_paths, path_count, nullptr, log_ngx, ngx_log_level, true};
-
-        // Keep app-data write paths in .bss; try %LOCALAPPDATA%\DirtTown_NGX -> %TEMP% -> game dir
-        // so read-only Program Files installs never cause silent NGX init failures.
-        const char16_t* app_paths[3] = {nullptr, nullptr, nullptr};
-        uint32_t app_path_count = 0;
-        memset(g_local_app_dir, 0, sizeof(g_local_app_dir));
-        const uint32_t local_len = dt_get_env_w(u"LOCALAPPDATA", g_local_app_dir, 1000);
-        if (local_len > 0 && local_len < 1000) {
-            g_local_app_dir[local_len] = 0;
-            strip_trailing_sep(g_local_app_dir);
-            const size_t cur = wstr_len(g_local_app_dir);
-            if (cur > 0 && cur + 16 < 1024) {
-                wstr_copy(g_local_app_dir + cur, 1024 - cur, u"\\DirtTown_NGX");
-                dt_create_dir_w(g_local_app_dir);
-                app_paths[app_path_count++] = g_local_app_dir;
-            }
-        }
-        memset(g_temp_dir, 0, sizeof(g_temp_dir));
-        const uint32_t tlen = dt_get_env_w(u"TEMP", g_temp_dir, 1024);
-        if (tlen > 0 && tlen < 1024) {
-            g_temp_dir[tlen] = 0;
-            strip_trailing_sep(g_temp_dir);
-            app_paths[app_path_count++] = g_temp_dir;
-        }
-        app_paths[app_path_count++] = length ? g_game_dir : u".";
-
-        dt_debug_string("Dirt Town NGX probe: initializing D3D12");
-        result.initialize_result = 0;
-        const uint32_t api_versions[2] = {ngx_api, ngx_api_v14};
-        for (unsigned v = 0; v < 2 && result.initialize_result != ngx_success; ++v) {
-            const uint32_t api_ver = api_versions[v];
-            if (v > 0 && result.initialize_result != ngx_fail_out_of_date
-                && result.initialize_result != ngx_fail_invalid_param
-                && result.initialize_result != ngx_fail_not_implemented) {
-                break;
-            }
-            for (uint32_t p = 0; p < app_path_count; ++p) {
-                result.initialize_result = init(project, 0, "0.1.0", app_paths[p], device, api_ver, &g_feature_info);
-                if (result.initialize_result == ngx_success)
-                    break;
-            }
-        }
-        result.stage = 5;
-        if (result.initialize_result == ngx_success) {
-            dt_debug_string(device_caps ? "Dirt Town NGX probe: reading device capability parameters"
-                                       : "Dirt Town NGX probe: reading global capability parameters");
-            void* params = nullptr;
-            bool should_destroy = true;
-            result.capabilities_result = device_caps ? device_caps(device, &params) : (caps ? caps(&params) : 0);
-            if ((result.capabilities_result != ngx_success || !params) && device_caps && caps) {
-                if (params) {
-                    destroy(params);
-                    params = nullptr;
-                }
-                result.capabilities_result = caps(&params);
-            }
-            if ((result.capabilities_result != ngx_success || !params) && legacy_params) {
-                if (params) {
-                    destroy(params);
-                    params = nullptr;
-                }
-                result.capabilities_result = legacy_params(&params);
-                should_destroy = false;
-            }
-            result.stage = 6;
-            if (result.capabilities_result == ngx_success && params) {
-                // Slot 11 = Get(int*), slot 12 = Get(unsigned int*) in MSVC NVSDK_NGX_Parameter vtable.
-                using GetInt = uint32_t(__attribute__((ms_abi)) *)(void*, const char*, int32_t*);
-                using GetUint = uint32_t(__attribute__((ms_abi)) *)(void*, const char*, uint32_t*);
-                const auto get_int = native_method<GetInt>(params, 11);
-                const auto get_uint = native_method<GetUint>(params, 12);
-                result.availability_result = get_int(params, "SuperSampling.Available", &result.available);
-                result.driver_result = get_int(params, "SuperSampling.NeedsUpdatedDriver", &result.needs_driver);
+    NgxInitOutputs out{};
+    if (run_ngx_device_init(device, module, length, nullptr, result, out)) {
 #ifdef DT_PRESENT_NGX
-                if (result.availability_result == ngx_success && result.driver_result == ngx_success
-                    && result.available == 1 && result.needs_driver == 0) {
-                    void* session_params = nullptr;
-                    bool session_should_destroy = false;
-                    if (alloc_params && alloc_params(&session_params) == ngx_success && session_params) {
-                        session_should_destroy = true;
-                    } else {
-                        session_params = params;
-                        session_should_destroy = should_destroy;
-                    }
-                    if (take_ngx_session(device, module, session_params,
-                                         session_should_destroy ? destroy : nullptr, shutdown)) {
-                        if (session_params != params && params && should_destroy)
-                            destroy(params);
-                        dt_dlss_log(DT_LOG_INFO, "NGX D3D12 SuperSampling ready (DLSS/DLAA available)");
-                        release(native);
-                        result.stage = 8;
-                        return;
-                    }
-                    if (session_params && session_params != params && session_should_destroy)
-                        destroy(session_params);
-                }
-#endif
-                uint32_t min_major = 0, min_minor = 0;
-                const uint32_t major_rc = get_uint(params, "SuperSampling.MinDriverVersionMajor", &min_major);
-                const uint32_t minor_rc = get_uint(params, "SuperSampling.MinDriverVersionMinor", &min_minor);
-                int32_t feat_init_rc = -1;
-                const uint32_t init_rc = get_int(params, "SuperSampling.FeatureInitResult", &feat_init_rc);
-
-                buf_reset();
-                buf_append("NGX probe failed at stage 7: SuperSampling.Available=");
-                buf_append_i32(result.available);
-                buf_append(" (rc=");
-                buf_append_hex32(result.availability_result);
-                buf_append("), NeedsUpdatedDriver=");
-                buf_append_i32(result.needs_driver);
-                buf_append(" (rc=");
-                buf_append_hex32(result.driver_result);
-                buf_append(")");
-                if (major_rc == ngx_success && minor_rc == ngx_success && (min_major || min_minor)) {
-                    buf_append(", MinDriver=");
-                    buf_append_i32(static_cast<int32_t>(min_major));
-                    buf_append(".");
-                    buf_append_i32(static_cast<int32_t>(min_minor));
-                }
-                if (init_rc == ngx_success) {
-                    buf_append(", FeatureInitResult=");
-                    buf_append_hex32(static_cast<uint32_t>(feat_init_rc));
-                }
-                buf_append(". Ensure RTX GPU/driver supports DLSS and nvngx_dlss.dll (310.9.16 x64) is next to dirttown.exe or in mods\\dlss\\.");
-                dt_dlss_log(DT_LOG_WARN, g_log_buf);
-                result.stage = 7;
-            } else {
-                buf_reset();
-                buf_append("NGX probe failed at stage 6: GetCapabilityParameters returned ");
-                buf_append_hex32(result.capabilities_result);
-                buf_append(" (");
-                buf_append(ngx_rc_name(result.capabilities_result));
-                buf_append(")");
-                dt_dlss_log(DT_LOG_ERROR, g_log_buf);
-            }
-            if (params && should_destroy)
-                destroy(params);
-            uint32_t remaining_clients = 0;
-            result.shutdown_result = shutdown(device, &remaining_clients);
-            dt_debug_string("Dirt Town NGX probe: shut down");
-        } else {
-            buf_reset();
-            buf_append("NGX probe failed at stage 5: NVSDK_NGX_D3D12_Init_ProjectID returned ");
-            buf_append_hex32(result.initialize_result);
-            buf_append(" (");
-            buf_append(ngx_rc_name(result.initialize_result));
-            buf_append(")");
-            dt_dlss_log(DT_LOG_ERROR, g_log_buf);
+        if (take_ngx_session(device, module, nullptr, out.params, out.destroy, out.shutdown)) {
+            dt_dlss_log(DT_LOG_INFO, "NGX D3D12 SuperSampling ready (sync init; DLSS/DLAA available)");
+            release(native);
+            return;
         }
-    } else {
-        dt_dlss_log(DT_LOG_ERROR, "NGX probe failed at stage 4: required NVSDK_NGX_D3D12_* exports missing");
+#endif
+        if (out.params && out.destroy)
+            out.destroy(out.params);
+        uint32_t remaining_clients = 0;
+        if (out.shutdown)
+            out.shutdown(device, &remaining_clients);
     }
     dt_free_library(module);
     release(native);
@@ -797,6 +911,357 @@ GAME_ABI void dt_probe_ngx(void* sdl_device, void* command, void* color, void* d
 }
 
 #ifdef DT_PRESENT_NGX
+namespace {
+
+uint32_t __stdcall ngx_async_worker_proc(void*) {
+    auto release_pending_device = []() {
+        void* sdl_dev = nullptr;
+        void* d3d12_dev = nullptr;
+        if (g_async.claim_submitted_device(sdl_dev, d3d12_dev) && d3d12_dev)
+            release(d3d12_dev);
+    };
+
+    // Phase 1: resolve paths, preflight + page-warm nvngx_dlss.dll, load _nvngx.dll + nvngx_dlss.dll
+    // in parallel with Dirt Town's startup audio/shader loading.
+    const uint32_t game_dir_len = resolve_game_dirs();
+    preflight_feature_dll(g_game_dir, g_mod_dir, g_feature_dll_path, 1024, true, &g_async.cancel);
+    if (g_async.is_cancelled()) {
+        release_pending_device();
+        g_async.worker_publish_cancelled();
+        return 0u;
+    }
+
+    void* core_module = load_ngx_core_library(g_game_dir);
+    if (!core_module) {
+        g_pending = {};
+        g_pending.status.stage = 3;
+        g_pending.status.available = g_pending.status.needs_driver = -1;
+        dt_dlss_log(DT_LOG_ERROR,
+                    "NGX async preload failed at stage 3: could not load _nvngx.dll or nvngx.dll "
+                    "(checked NGXCore registry, D3DKMT DriverStore, System32, and game directory)");
+        release_pending_device();
+        g_async.worker_publish_failed();
+        return 0u;
+    }
+
+    if (g_async.is_cancelled()) {
+        dt_free_library(core_module);
+        release_pending_device();
+        g_async.worker_publish_cancelled();
+        return 0u;
+    }
+
+    // Preload 56+ MiB nvngx_dlss.dll on the worker thread so NGX Init_ProjectID hits an already-mapped image.
+    void* feature_module = nullptr;
+    if (g_feature_dll_path[0] != 0) {
+        const uint32_t flags = wstr_is_abs(g_feature_dll_path) ? kLoadWithAlteredSearchPath : 0u;
+        feature_module = dt_load_library(g_feature_dll_path, nullptr, flags);
+    }
+
+    if (g_async.is_cancelled()) {
+        if (feature_module)
+            dt_free_library(feature_module);
+        dt_free_library(core_module);
+        release_pending_device();
+        g_async.worker_publish_cancelled();
+        return 0u;
+    }
+
+    g_async.worker_mark_preload_ready();
+    dt_dlss_log(DT_LOG_INFO,
+                feature_module
+                    ? "NGX background preload ready (_nvngx.dll + nvngx_dlss.dll warmed off main thread)"
+                    : "NGX background preload ready (_nvngx.dll loaded off main thread)");
+
+    // Wait for main thread to hand off an AddRef'd ID3D12Device* (or cancel on shutdown).
+    void* sdl_dev = nullptr;
+    void* d3d12_dev = nullptr;
+    for (;;) {
+        if (g_async.is_cancelled()) {
+            if (feature_module)
+                dt_free_library(feature_module);
+            dt_free_library(core_module);
+            release_pending_device();
+            g_async.worker_publish_cancelled();
+            return 0u;
+        }
+        if (g_async.claim_submitted_device(sdl_dev, d3d12_dev))
+            break;
+        dt_wait_object(g_async_event, 0xFFFFFFFFu);
+    }
+
+    // Phase 2: NVSDK_NGX_D3D12_Init_ProjectID + capability parameters + AllocateParameters off main thread.
+    if (!g_async.worker_begin_init()) {
+        release(d3d12_dev);
+        if (feature_module)
+            dt_free_library(feature_module);
+        dt_free_library(core_module);
+        g_async.worker_publish_cancelled();
+        return 0u;
+    }
+
+    ProbeResult status{};
+    status.device = sdl_dev;
+    status.native_interfaces = 1u;
+    status.stage = 3u;
+    status.available = status.needs_driver = -1;
+
+    NgxInitOutputs out{};
+    if (run_ngx_device_init(d3d12_dev, core_module, game_dir_len, &g_async.cancel, status, out)) {
+        if (g_async.is_cancelled()) {
+            if (out.params && out.destroy)
+                out.destroy(out.params);
+            uint32_t remaining = 0;
+            if (out.shutdown)
+                out.shutdown(d3d12_dev, &remaining);
+            release(d3d12_dev);
+            if (feature_module)
+                dt_free_library(feature_module);
+            dt_free_library(core_module);
+            g_async.worker_publish_cancelled();
+            return 0u;
+        }
+        g_pending.sdl_device = sdl_dev;
+        g_pending.d3d12_device = d3d12_dev;
+        g_pending.core_module = core_module;
+        g_pending.feature_module = feature_module;
+        g_pending.params = out.params;
+        g_pending.destroy = out.destroy;
+        g_pending.shutdown = out.shutdown;
+        g_pending.status = status;
+        dt_dlss_log(DT_LOG_INFO, "NGX D3D12 SuperSampling ready (async init complete; DLSS/DLAA available)");
+        g_async.worker_publish_ready();
+        return 0u;
+    }
+
+    release(d3d12_dev);
+    if (feature_module)
+        dt_free_library(feature_module);
+    dt_free_library(core_module);
+    if (out.cancelled || g_async.is_cancelled()) {
+        g_async.worker_publish_cancelled();
+    } else {
+        g_pending = {};
+        g_pending.status = status;
+        g_async.worker_publish_failed();
+    }
+    return 0u;
+}
+
+void reap_finished_worker_nonblocking() {
+    if (g_async_thread && dt_wait_object(g_async_thread, 0u) == 0u) {
+        dt_close_handle(g_async_thread);
+        g_async_thread = nullptr;
+        if (g_async_event) {
+            dt_close_handle(g_async_event);
+            g_async_event = nullptr;
+        }
+        void* leftover_sdl = nullptr;
+        void* leftover_d3d = nullptr;
+        if (g_async.claim_submitted_device(leftover_sdl, leftover_d3d) && leftover_d3d)
+            release(leftover_d3d);
+    }
+}
+
+} // namespace
+
+bool dt_ngx_sync_init_requested() {
+    static uint8_t s_checked = 0u;
+    static uint8_t s_sync = 0u;
+    if (!s_checked) {
+        s_checked = 1u;
+        char env[16]{};
+        const uint32_t len = dt_get_env("DT_DLSS_SYNC_INIT", env, sizeof(env));
+        if (len > 0u && len < sizeof(env) && dt_dlss::env_token_is_truthy(env, len))
+            s_sync = 1u;
+    }
+    return s_sync != 0u;
+}
+
+bool dt_ngx_settings_disable_upscaler() {
+    memset(g_peek_appdata, 0, sizeof(g_peek_appdata));
+    const uint32_t n = dt_get_env_w(u"APPDATA", g_peek_appdata, 500u);
+    if (n == 0u || n >= 500u)
+        return false;
+    g_peek_appdata[n] = 0;
+    if (!join_path(g_peek_path, 640u, g_peek_appdata, u"Dirt Town\\settings.machine.toml"))
+        return false;
+    const void* kInvalidHandle = reinterpret_cast<void*>(static_cast<intptr_t>(-1));
+    void* fh = dt_create_file_read_w(g_peek_path);
+    if (!fh || fh == kInvalidHandle)
+        return false;
+    uint32_t got = 0u;
+    memset(g_peek_toml, 0, sizeof(g_peek_toml));
+    dt_read_file(fh, g_peek_toml, static_cast<uint32_t>(sizeof(g_peek_toml) - 1u), &got);
+    dt_close_handle(fh);
+    return got > 0u && dt_dlss::toml_disables_upscaler(g_peek_toml, got);
+}
+
+void dt_ngx_start_preload() {
+    if (dt_ngx_sync_init_requested())
+        return;
+    if (!g_async.try_begin_preload())
+        return;
+    g_pending = {};
+    if (!g_async_event)
+        g_async_event = dt_create_event(0, 0);
+    if (!g_async_event) {
+        g_async.abort_begin_preload();
+        return;
+    }
+    g_async_thread = dt_create_thread(&ngx_async_worker_proc, nullptr);
+    if (!g_async_thread) {
+        dt_close_handle(g_async_event);
+        g_async_event = nullptr;
+        g_async.abort_begin_preload();
+        dt_dlss_log(DT_LOG_WARN, "Could not spawn NGX preload thread; will fall back to sync init");
+    }
+}
+
+void dt_ngx_kick_async_init(void* sdl_device, void* command) {
+    if (!sdl_device || !command || dt_ngx_sync_init_requested())
+        return;
+    const auto phase = g_async.current_phase();
+    if (phase == dt_dlss::kNgxPhaseReady || phase == dt_dlss::kNgxPhaseFailed
+        || phase == dt_dlss::kNgxPhaseIniting) {
+        return;
+    }
+    if (phase == dt_dlss::kNgxPhaseIdle)
+        dt_ngx_start_preload();
+    const auto active_phase = g_async.current_phase();
+    if (active_phase != dt_dlss::kNgxPhasePreloading && active_phase != dt_dlss::kNgxPhasePreloadReady)
+        return;
+    // Fast-path skip if we already handed off a device for this async run.
+    if (__atomic_load_n(&g_async.device_submitted, __ATOMIC_ACQUIRE) != 0u)
+        return;
+    void* native = d3d12::list_for_sdl_device(command, sdl_device);
+    if (!native)
+        return;
+    void* d3d12_dev = child_device(native);
+    release(native);
+    if (!d3d12_dev)
+        return;
+    if (g_async.try_submit_device(sdl_device, d3d12_dev)) {
+        if (g_async_event)
+            dt_set_event(g_async_event);
+    } else {
+        release(d3d12_dev);
+    }
+}
+
+dt_dlss::NgxOpenStatus dt_ngx_poll_async_open(void* sdl_device, void* command,
+                                              void* color, void* depth, void* motion) {
+    if (dt_ngx_sync_init_requested()) {
+        dt_probe_ngx(sdl_device, command, color, depth, motion, dt_view_history.jitter);
+        return (dt_ngx_status.stage == 8u) ? dt_dlss::kNgxOpenReady : dt_dlss::kNgxOpenFailed;
+    }
+
+    auto phase = g_async.current_phase();
+    if (phase == dt_dlss::kNgxPhaseIdle) {
+        dt_ngx_start_preload();
+        phase = g_async.current_phase();
+        // If thread creation failed, fall back cleanly to synchronous probe.
+        if (phase == dt_dlss::kNgxPhaseIdle) {
+            dt_probe_ngx(sdl_device, command, color, depth, motion, dt_view_history.jitter);
+            return (dt_ngx_status.stage == 8u) ? dt_dlss::kNgxOpenReady : dt_dlss::kNgxOpenFailed;
+        }
+    }
+
+    if (phase == dt_dlss::kNgxPhasePreloading || phase == dt_dlss::kNgxPhasePreloadReady) {
+        dt_ngx_kick_async_init(sdl_device, command);
+        phase = g_async.current_phase();
+    }
+
+    if (phase == dt_dlss::kNgxPhaseFailed) {
+        reap_finished_worker_nonblocking();
+        if (dt_ngx_status.device != sdl_device) {
+            dt_ngx_status = g_pending.status;
+            dt_ngx_status.device = sdl_device;
+        }
+        return dt_dlss::kNgxOpenFailed;
+    }
+
+    if (phase != dt_dlss::kNgxPhaseReady)
+        return dt_dlss::kNgxOpenPending;
+
+    // Worker published a complete D3D12 NGX session! Adopt it once on the main render thread.
+    if (!g_async.try_adopt_ready_session())
+        return dt_dlss::kNgxOpenFailed;
+
+    reap_finished_worker_nonblocking();
+    dt_ngx_status = g_pending.status;
+    dt_ngx_status.device = sdl_device;
+
+    const bool dev_match = (g_pending.sdl_device == sdl_device) && g_pending.d3d12_device
+                        && same_device(color, g_pending.d3d12_device)
+                        && same_device(depth, g_pending.d3d12_device)
+                        && same_device(motion, g_pending.d3d12_device);
+    dt_ngx_status.native_interfaces = 1u
+        | (static_cast<uint32_t>(same_device(color, g_pending.d3d12_device)) << 1)
+        | (static_cast<uint32_t>(same_device(depth, g_pending.d3d12_device)) << 2)
+        | (static_cast<uint32_t>(same_device(motion, g_pending.d3d12_device)) << 3);
+
+    if (dev_match && take_ngx_session(g_pending.d3d12_device, g_pending.core_module,
+                                      g_pending.feature_module, g_pending.params,
+                                      g_pending.destroy, g_pending.shutdown)) {
+        g_pending = {};
+        return dt_dlss::kNgxOpenReady;
+    }
+
+    dt_dlss_log(DT_LOG_WARN, "NGX async adopt failed: D3D12 texture device mismatch or export error");
+    if (g_pending.params && g_pending.destroy)
+        g_pending.destroy(g_pending.params);
+    if (g_pending.shutdown && g_pending.d3d12_device) {
+        uint32_t clients = 0u;
+        g_pending.shutdown(g_pending.d3d12_device, &clients);
+    }
+    if (g_pending.d3d12_device)
+        release(g_pending.d3d12_device);
+    if (g_pending.feature_module)
+        dt_free_library(g_pending.feature_module);
+    if (g_pending.core_module)
+        dt_free_library(g_pending.core_module);
+    g_pending = {};
+    dt_ngx_status.stage = 2u;
+    g_async.worker_publish_failed();
+    return dt_dlss::kNgxOpenFailed;
+}
+
+void dt_ngx_shutdown_async() {
+    g_async.request_cancel();
+    if (g_async_event)
+        dt_set_event(g_async_event);
+    if (g_async_thread) {
+        dt_wait_object(g_async_thread, 0xFFFFFFFFu);
+        dt_close_handle(g_async_thread);
+        g_async_thread = nullptr;
+    }
+    if (g_async_event) {
+        dt_close_handle(g_async_event);
+        g_async_event = nullptr;
+    }
+    void* leftover_sdl = nullptr;
+    void* leftover_d3d = nullptr;
+    if (g_async.claim_submitted_device(leftover_sdl, leftover_d3d) && leftover_d3d)
+        release(leftover_d3d);
+    if (g_async.current_phase() == dt_dlss::kNgxPhaseReady && !g_async.is_session_adopted()) {
+        if (g_pending.params && g_pending.destroy)
+            g_pending.destroy(g_pending.params);
+        if (g_pending.shutdown && g_pending.d3d12_device) {
+            uint32_t clients = 0u;
+            g_pending.shutdown(g_pending.d3d12_device, &clients);
+        }
+        if (g_pending.d3d12_device)
+            release(g_pending.d3d12_device);
+        if (g_pending.feature_module)
+            dt_free_library(g_pending.feature_module);
+        if (g_pending.core_module)
+            dt_free_library(g_pending.core_module);
+    }
+    g_pending = {};
+    g_async.reset();
+}
+
 void clear_ngx_probe(void* sdl_device) {
     if (dt_ngx_status.device == sdl_device)
         dt_ngx_status = {};

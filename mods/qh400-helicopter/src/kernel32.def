@@ -2,6 +2,7 @@ LIBRARY kernel32.dll
 EXPORTS
     CloseHandle
     CreateFileA
+    CreateThread
     DisableThreadLibraryCalls
     FreeLibrary
     GetEnvironmentVariableA
@@ -16,4 +17,5 @@ EXPORTS
     ReadFile
     VirtualAlloc
     VirtualFree
+    WaitForSingleObject
     WriteFile

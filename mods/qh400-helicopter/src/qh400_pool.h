@@ -257,9 +257,10 @@ struct HeliPool {
         return -1;
     }
 
-    // Only auto-spawn a free helicopter on frame 1 when running standalone (vehicle-framework absent).
-    bool should_auto_spawn_standalone(bool vf_active) const {
-        return !vf_active && active_count() == 0u && !standalone_user_despawned;
+    // Opt-in standalone world-load auto-spawn (default disabled: vehicle-framework owns Trailer Dispatch/save,
+    // and standalone players spawn via [F7] Summon, sidecar restore, or explicit auto_spawn opt-in).
+    bool should_auto_spawn_standalone(bool vf_active, bool auto_spawn_enabled = false) const {
+        return !vf_active && auto_spawn_enabled && active_count() == 0u && !standalone_user_despawned;
     }
 
     void set_all_layouts(qh::ControlLayout layout) {

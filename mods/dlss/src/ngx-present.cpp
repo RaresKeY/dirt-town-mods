@@ -16,6 +16,7 @@ using ResetParams = void(__attribute__((ms_abi)) *)(void*);
 struct NgxSession {
     void* device;
     void* module;
+    void* feature_module;
     void* params;
     void* feature;
     CreateFeature create;
@@ -53,15 +54,32 @@ static void log_ngx_rc(const char* prefix, uint32_t rc) {
     dt_dlss_log(DT_LOG_ERROR, buf);
 }
 
-bool take_ngx_session(void* native_device, void* module, void* params,
+bool take_ngx_session(void* native_device, void* module, void* feature_module, void* params,
                       NgxDestroyParameters destroy, NgxShutdown shutdown) {
     const auto create = reinterpret_cast<CreateFeature>(dt_get_proc(module, "NVSDK_NGX_D3D12_CreateFeature"));
     const auto evaluate = reinterpret_cast<EvaluateFeature>(dt_get_proc(module, "NVSDK_NGX_D3D12_EvaluateFeature"));
     const auto release = reinterpret_cast<ReleaseFeature>(dt_get_proc(module, "NVSDK_NGX_D3D12_ReleaseFeature"));
     if (!create || !evaluate || !release)
         return false;
-    dt_ngx_session = {native_device, module, params, nullptr, create, evaluate, release, destroy, shutdown, 0u, 0u};
+    dt_ngx_session = {native_device, module, feature_module, params, nullptr,
+                      create, evaluate, release, destroy, shutdown, 0u, 0u};
     return true;
+}
+
+extern "C" void dt_dlss_on_post_init(void*) {
+    if (preferred_temporal_provider() == provider_off) {
+        dt_dlss_log(DT_LOG_INFO, "DT_UPSCALER=off; skipping NGX startup preload");
+        return;
+    }
+    if (dt_ngx_sync_init_requested()) {
+        dt_dlss_log(DT_LOG_INFO, "DT_DLSS_SYNC_INIT=1; skipping NGX background preload");
+        return;
+    }
+    if (dt_ngx_settings_disable_upscaler()) {
+        dt_dlss_log(DT_LOG_INFO, "Upscaler disabled in settings.machine.toml; skipping NGX startup preload");
+        return;
+    }
+    dt_ngx_start_preload();
 }
 
 #ifndef DT_DLSS_PRESET
@@ -224,10 +242,37 @@ static void log_dlss_preset_selection(uint32_t active_preset, bool fell_back) {
 
 namespace ngx_temporal {
 
+dt_dlss::NgxOpenStatus open_async(void* sdl_device, void* command, void* color, void* depth, void* motion) {
+    if (dt_ngx_session.params != nullptr)
+        return dt_dlss::kNgxOpenReady;
+    const auto st = dt_ngx_poll_async_open(sdl_device, command, color, depth, motion);
+    if (st == dt_dlss::kNgxOpenReady)
+        return (dt_ngx_session.params != nullptr) ? dt_dlss::kNgxOpenReady : dt_dlss::kNgxOpenFailed;
+    return st;
+}
+
+void request_preload() {
+    if (preferred_temporal_provider() == provider_off || dt_ngx_sync_init_requested())
+        return;
+    if (dt_ngx_session.params != nullptr)
+        return;
+    dt_ngx_start_preload();
+}
+
+void kick_async_init(void* sdl_device, void* command) {
+    if (preferred_temporal_provider() == provider_off || dt_ngx_sync_init_requested())
+        return;
+    if (dt_ngx_session.params != nullptr)
+        return;
+    dt_ngx_kick_async_init(sdl_device, command);
+}
+
+void shutdown_async() {
+    dt_ngx_shutdown_async();
+}
+
 bool open(void* sdl_device, void* command, void* color, void* depth, void* motion) {
-    if (!dt_ngx_session.device)
-        dt_probe_ngx(sdl_device, command, color, depth, motion, dt_view_history.jitter);
-    return dt_ngx_session.params != nullptr;
+    return open_async(sdl_device, command, color, depth, motion) == dt_dlss::kNgxOpenReady;
 }
 
 bool create(void* native) {
@@ -337,6 +382,7 @@ void destroy() {
 }
 
 void close() {
+    shutdown_async();
     auto& sdk = dt_ngx_session;
     if (sdk.params) {
         if (sdk.destroy)
@@ -344,6 +390,8 @@ void close() {
         uint32_t clients = 0;
         sdk.shutdown(sdk.device, &clients);
         d3d12::release(sdk.device);
+        if (sdk.feature_module)
+            dt_free_library(sdk.feature_module);
         dt_free_library(sdk.module);
     }
     sdk = {};

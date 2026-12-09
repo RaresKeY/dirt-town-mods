@@ -202,6 +202,13 @@ inline float sfx_stereo_pan(const dt_vf::Vec3d& emitter_w, const dt_vf::Vec3d& c
 using LoadSfxFileFn = void* (*)(const char* rel_path, size_t* out_size, void* user_ctx);
 using FreeSfxFileFn = void (*)(void* ptr, void* user_ctx);
 
+enum SfxBankLoadState : uint32_t {
+    kSfxUnloaded = 0u,
+    kSfxLoading  = 1u,
+    kSfxReady    = 2u,
+    kSfxFailed   = 3u,
+};
+
 struct VehicleSfxMixer {
     static constexpr uint32_t kMaxOneShots = 10u;
     // Calibrates the -23 LUFS authored mono SFX cues for mono-to-stereo (+3 dB) upmix
@@ -211,6 +218,14 @@ struct VehicleSfxMixer {
 
     WavClip skid_clips[dt_vf::kSkidSteerSfxCount]{};
     WavClip buggy_clips[dt_vf::kBuggySfxCount]{};
+    // Staging clips populated exclusively by background worker thread before release publication.
+    WavClip skid_staging[dt_vf::kSkidSteerSfxCount]{};
+    WavClip buggy_staging[dt_vf::kBuggySfxCount]{};
+    uint32_t skid_async_state = kSfxUnloaded;
+    uint32_t buggy_async_state = kSfxUnloaded;
+    bool async_sfx_loading = false;
+    void (*on_sfx_queued_fn)(bool is_skid, void* ctx) = nullptr;
+    void* on_sfx_queued_ctx = nullptr;
     float skid_gain_ovr[dt_vf::kSkidSteerSfxCount]{};
     float skid_min_d_ovr[dt_vf::kSkidSteerSfxCount]{};
     float skid_max_d_ovr[dt_vf::kSkidSteerSfxCount]{};
@@ -274,8 +289,92 @@ struct VehicleSfxMixer {
     FreeSfxFileFn free_fn = nullptr;
     void* file_ctx = nullptr;
 
+    /* Main thread: request async background loading of Skidsteer or Buggy SFX WAVs (zero disk I/O). */
+    bool request_sfx_async(bool is_skid) {
+        if (is_skid ? skid_loaded : buggy_loaded) return false;
+        uint32_t* st = is_skid ? &skid_async_state : &buggy_async_state;
+        uint32_t expected = kSfxUnloaded;
+        if (!__atomic_compare_exchange_n(st, &expected, kSfxLoading, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        if (on_sfx_queued_fn) on_sfx_queued_fn(is_skid, on_sfx_queued_ctx);
+        return true;
+    }
+
+    /* Worker thread: load all WAVs for Skidsteer or Buggy into staging clips and publish via release barrier. */
+    void worker_load_sfx_bank(bool is_skid, LoadSfxFileFn worker_load, void* worker_ctx) {
+        if (!worker_load) {
+            __atomic_store_n(is_skid ? &skid_async_state : &buggy_async_state, kSfxFailed, __ATOMIC_RELEASE);
+            return;
+        }
+        if (is_skid) {
+            for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
+                skid_staging[i] = WavClip{};
+                size_t sz = 0u;
+                void* buf = worker_load(dt_vf::kSkidSteerSfxCues[i].rel_path, &sz, worker_ctx);
+                if (buf) {
+                    if (parse_pcm16_wav(static_cast<const uint8_t*>(buf), sz, skid_staging[i])) {
+                        skid_staging[i].raw_alloc = buf;
+                    } else if (free_fn) {
+                        free_fn(buf, file_ctx);
+                    }
+                }
+            }
+            __atomic_store_n(&skid_async_state, kSfxReady, __ATOMIC_RELEASE);
+        } else {
+            for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
+                buggy_staging[i] = WavClip{};
+                size_t sz = 0u;
+                void* buf = worker_load(dt_vf::kBuggySfxCues[i].rel_path, &sz, worker_ctx);
+                if (buf) {
+                    if (parse_pcm16_wav(static_cast<const uint8_t*>(buf), sz, buggy_staging[i])) {
+                        buggy_staging[i].raw_alloc = buf;
+                    } else if (free_fn) {
+                        free_fn(buf, file_ctx);
+                    }
+                }
+            }
+            __atomic_store_n(&buggy_async_state, kSfxReady, __ATOMIC_RELEASE);
+        }
+    }
+
+    /* Main thread: adopt completed async staging clips with zero hitch (idempotent). */
+    void poll_async_sfx_ready() {
+        if (!skid_loaded && __atomic_load_n(&skid_async_state, __ATOMIC_ACQUIRE) == kSfxReady) {
+            for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
+                skid_clips[i] = skid_staging[i];
+                skid_staging[i] = WavClip{};
+            }
+            loops[LOOP_SKID_BOOM_UP].clip = skid_clips[SKID_HYD_BOOM_RAISE];
+            loops[LOOP_SKID_BOOM_DN].clip = skid_clips[SKID_HYD_BOOM_LOWER];
+            loops[LOOP_SKID_TILT].clip    = skid_clips[SKID_HYD_BUCKET_TILT];
+            loops[LOOP_SKID_RELIEF].clip  = skid_clips[SKID_HYD_RELIEF_STALL];
+            loops[LOOP_SKID_SCRAPE].clip  = skid_clips[SKID_BUCKET_SCRAPE_DIRT];
+            loops[LOOP_SKID_BACKUP].clip  = skid_clips[SKID_BACKUP_ALARM];
+            skid_loaded = true;
+        }
+        if (!buggy_loaded && __atomic_load_n(&buggy_async_state, __ATOMIC_ACQUIRE) == kSfxReady) {
+            for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
+                buggy_clips[i] = buggy_staging[i];
+                buggy_staging[i] = WavClip{};
+            }
+            loops[LOOP_BUGGY_GRAVEL].clip = buggy_clips[BUGGY_SKID_GRAVEL];
+            loops[LOOP_BUGGY_DIRT].clip   = buggy_clips[BUGGY_SKID_DIRT];
+            loops[LOOP_BUGGY_FAN].clip    = buggy_clips[BUGGY_RADIATOR_FAN];
+            buggy_loaded = true;
+        }
+    }
+
     void ensure_skid_loaded() {
-        if (skid_loaded || !load_fn) return;
+        if (skid_loaded) return;
+        poll_async_sfx_ready();
+        if (skid_loaded) return;
+        if (async_sfx_loading) {
+            request_sfx_async(true);
+            return;
+        }
+        if (!load_fn) return;
         skid_loaded = true;
         for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
             size_t sz = 0u;
@@ -294,10 +393,18 @@ struct VehicleSfxMixer {
         loops[LOOP_SKID_RELIEF].clip  = skid_clips[SKID_HYD_RELIEF_STALL];
         loops[LOOP_SKID_SCRAPE].clip  = skid_clips[SKID_BUCKET_SCRAPE_DIRT];
         loops[LOOP_SKID_BACKUP].clip  = skid_clips[SKID_BACKUP_ALARM];
+        __atomic_store_n(&skid_async_state, kSfxReady, __ATOMIC_RELEASE);
     }
 
     void ensure_buggy_loaded() {
-        if (buggy_loaded || !load_fn) return;
+        if (buggy_loaded) return;
+        poll_async_sfx_ready();
+        if (buggy_loaded) return;
+        if (async_sfx_loading) {
+            request_sfx_async(false);
+            return;
+        }
+        if (!load_fn) return;
         buggy_loaded = true;
         for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
             size_t sz = 0u;
@@ -313,21 +420,28 @@ struct VehicleSfxMixer {
         loops[LOOP_BUGGY_GRAVEL].clip = buggy_clips[BUGGY_SKID_GRAVEL];
         loops[LOOP_BUGGY_DIRT].clip   = buggy_clips[BUGGY_SKID_DIRT];
         loops[LOOP_BUGGY_FAN].clip    = buggy_clips[BUGGY_RADIATOR_FAN];
+        __atomic_store_n(&buggy_async_state, kSfxReady, __ATOMIC_RELEASE);
     }
 
     void release_clips() {
         for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
             if (skid_clips[i].raw_alloc && free_fn) free_fn(skid_clips[i].raw_alloc, file_ctx);
+            if (skid_staging[i].raw_alloc && free_fn) free_fn(skid_staging[i].raw_alloc, file_ctx);
             skid_clips[i] = WavClip{};
+            skid_staging[i] = WavClip{};
         }
         for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
             if (buggy_clips[i].raw_alloc && free_fn) free_fn(buggy_clips[i].raw_alloc, file_ctx);
+            if (buggy_staging[i].raw_alloc && free_fn) free_fn(buggy_staging[i].raw_alloc, file_ctx);
             buggy_clips[i] = WavClip{};
+            buggy_staging[i] = WavClip{};
         }
         for (uint32_t i = 0u; i < LOOP_COUNT; ++i) loops[i] = LoopVoice{};
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) oneshots[i] = OneShotVoice{};
         skid_loaded = false;
         buggy_loaded = false;
+        __atomic_store_n(&skid_async_state, kSfxUnloaded, __ATOMIC_RELAXED);
+        __atomic_store_n(&buggy_async_state, kSfxUnloaded, __ATOMIC_RELAXED);
     }
 
     void begin_frame_targets() {

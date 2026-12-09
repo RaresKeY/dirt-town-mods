@@ -16,10 +16,12 @@
 
 #include "../../engine-sounds/src/engine_voice_pool.h"
 #define VF_NO_EMBEDDED_SHADERS 1
+#include "../src/vf_avatar_safety.h"
 #include "../src/vf_render.h"
 #include "../src/vf_sfx_mixer.h"
 #include "../src/vf_world.h"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <vector>
 
 struct MockTerrain {
@@ -1606,6 +1609,180 @@ int main() {
         assert(tw.player_owns_attachment(0, static_cast<uint32_t>(bmb_i)));
         assert(tw.player_owns_blueprint(0, static_cast<uint32_t>(pv_idx)));
         std::printf("[PASS] Trailer Spawn Vehicle vs Buy Attachments separation, respawn preservation & third-party registration\n");
+    }
+
+    // 14) Hardened 8p & 16p multiplayer-optimizations avatar lookup safety + async .qh4m mesh & SFX loaders
+    {
+        // Build a realistic libstdc++ std::deque<Walker> + slot_table layout matching Dirt Town 16p (22 machines, first_walker=6)
+        constexpr uint32_t kStride = 0x1618u;
+        struct FakeDeque {
+            void** map;
+            size_t map_size;
+            uintptr_t s_cur, s_first, s_last;
+            void** s_node;
+            uintptr_t f_cur, f_first, f_last;
+            void** f_node;
+        };
+        struct FakeWorld {
+            uint64_t header_pad = 0u; // Match real Dirt Town where off_world_walker_pool > 0
+            FakeDeque* walker_pool;
+            int32_t* slot_beg;
+            int32_t* slot_end;
+            size_t first_walker;
+            int32_t local_slot;
+        };
+        const dt_vf::AvatarLookupOffsets off{
+            static_cast<uint32_t>(offsetof(FakeWorld, walker_pool)),
+            static_cast<uint32_t>(offsetof(FakeWorld, slot_beg)),
+            static_cast<uint32_t>(offsetof(FakeWorld, first_walker)),
+            static_cast<uint32_t>(offsetof(FakeWorld, local_slot)),
+            kStride,
+        };
+
+        std::vector<std::vector<uint8_t>> walker_nodes(17u, std::vector<uint8_t>(kStride, 0u));
+        std::vector<void*> dq_map(20u, nullptr);
+        for (size_t i = 0u; i < 17u; ++i) dq_map[2u + i] = walker_nodes[i].data();
+
+        FakeDeque dq{};
+        dq.map = dq_map.data();
+        dq.map_size = dq_map.size();
+        dq.s_node = &dq_map[2];
+        dq.s_first = reinterpret_cast<uintptr_t>(walker_nodes[0].data());
+        dq.s_cur = dq.s_first;
+        dq.s_last = dq.s_first + kStride;
+        dq.f_node = &dq_map[2 + 16]; // 16 live walkers in slots 0..15!
+        dq.f_first = reinterpret_cast<uintptr_t>(walker_nodes[16].data());
+        dq.f_cur = dq.f_first;
+        dq.f_last = dq.f_first + kStride;
+
+        std::vector<int32_t> slot_tbl(22u, -1); // 6 stock machines + 16 walkers
+        for (int32_t p = 0; p < 16; ++p) slot_tbl[6u + static_cast<size_t>(p)] = p;
+
+        FakeWorld fw{};
+        fw.walker_pool = &dq;
+        fw.slot_beg = slot_tbl.data();
+        fw.slot_end = slot_tbl.data() + slot_tbl.size();
+        fw.first_walker = 6u;
+
+        // Verify valid 16p lookup for slot 0, slot 7 (8p boundary), and slot 15 (16p max)!
+        fw.local_slot = 0;
+        assert(dt_vf::safe_find_local_avatar(&fw, off) == walker_nodes[0].data());
+        fw.local_slot = 7;
+        assert(dt_vf::safe_find_local_avatar(&fw, off) == walker_nodes[7].data());
+        fw.local_slot = 15;
+        assert(dt_vf::safe_find_local_avatar(&fw, off) == walker_nodes[15].data());
+
+        // Adversarial crash cases (including exact Dec 8 crash value 0x6!) -> MUST return nullptr cleanly!
+        FakeWorld bad = fw;
+        bad.walker_pool = reinterpret_cast<FakeDeque*>(static_cast<uintptr_t>(0x6u));
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+        bad = fw;
+        bad.slot_beg = reinterpret_cast<int32_t*>(static_cast<uintptr_t>(0x6u));
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+        bad = fw;
+        bad.first_walker = 22u; // Out of bounds of slot_table!
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+        bad = fw;
+        bad.slot_end = bad.slot_beg; // Empty vector!
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+
+        FakeDeque bad_dq = dq;
+        bad_dq.s_cur = bad_dq.s_first - kStride; // Underflow!
+        bad = fw; bad.walker_pool = &bad_dq;
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+
+        bad_dq = dq;
+        bad_dq.f_node = bad_dq.s_node - 1; // Reversed node span!
+        bad = fw; bad.walker_pool = &bad_dq;
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+
+        bad_dq = dq;
+        dq_map[2 + 15] = reinterpret_cast<void*>(static_cast<uintptr_t>(0x6u)); // Corrupt node pointer!
+        bad = fw; bad.local_slot = 15;
+        assert(dt_vf::safe_find_local_avatar(&bad, off) == nullptr);
+        dq_map[2 + 15] = walker_nodes[15].data();
+
+        // Async .qh4m mesh loader state machine & thread-safe publication
+        static dt_vf_gpu::VehicleFrameworkRenderer ar{};
+        std::atomic<int> mesh_frees{0};
+        ar.async_mesh_loading = true;
+        ar.free_file_fn = +[](void* p, void* ctx) {
+            std::free(p);
+            static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_acq_rel);
+        };
+        ar.file_ctx = &mesh_frees;
+
+        // First call enqueues mesh and returns nullptr non-blockingly!
+        assert(ar.get_or_load_mesh("pack_s70", "assets/s70.qh4m") == nullptr);
+        assert(ar.mesh_count == 1u);
+        assert(__atomic_load_n(&ar.meshes[0].load_state, __ATOMIC_ACQUIRE) == dt_vf_gpu::kMeshLoading);
+
+        // Build minimal valid QH4M v2 buffer on a background worker thread and publish it
+        std::thread mesh_worker([&]() {
+            const int32_t idx = ar.pop_next_mesh_request();
+            assert(idx == 0);
+            const size_t total = sizeof(dt_vf_mesh::FileHeader) + sizeof(dt_vf_mesh::PartDesc)
+                               + sizeof(dt_vf_mesh::ChunkDesc) + 3u * sizeof(dt_vf_mesh::Vertex32)
+                               + 3u * sizeof(uint32_t);
+            auto* buf = static_cast<uint8_t*>(std::calloc(1u, total));
+            auto* hdr = reinterpret_cast<dt_vf_mesh::FileHeader*>(buf);
+            hdr->magic = dt_vf_mesh::kMagic;
+            hdr->version = dt_vf_mesh::kVersion;
+            hdr->part_count = 1u;
+            hdr->chunk_count = 1u;
+            hdr->vertex_count = 3u;
+            hdr->index_count = 3u;
+            assert(ar.worker_complete_mesh(static_cast<uint32_t>(idx), buf, total));
+        });
+        mesh_worker.join();
+
+        dt_vf_gpu::Qh4mCpuMesh* loaded_m = ar.get_or_load_mesh("pack_s70", "assets/s70.qh4m");
+        assert(loaded_m != nullptr && loaded_m->loaded && loaded_m->vertex_count == 3u);
+
+        // Invalid mesh fails cleanly and frees its raw buffer (0 leaks)
+        assert(ar.get_or_load_mesh("pack_bad", "assets/bad.qh4m") == nullptr);
+        const int32_t bad_idx = ar.pop_next_mesh_request();
+        assert(bad_idx == 1);
+        void* junk = std::calloc(1u, 16u);
+        assert(!ar.worker_complete_mesh(static_cast<uint32_t>(bad_idx), junk, 16u));
+        assert(ar.get_or_load_mesh("pack_bad", "assets/bad.qh4m") == nullptr);
+        ar.release_cpu_meshes();
+        assert(mesh_frees.load(std::memory_order_acquire) == 2);
+
+        // Async SFX staging loader: silence while loading, audible stereo PCM once worker publishes!
+        static dt_vf_audio::VehicleSfxMixer asfx{};
+        std::atomic<int> sfx_frees{0};
+        asfx.async_sfx_loading = true;
+        asfx.free_fn = +[](void* p, void* ctx) {
+            std::free(p);
+            static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_acq_rel);
+        };
+        asfx.file_ctx = &sfx_frees;
+        asfx.ensure_skid_loaded(); // Non-blocking!
+        assert(!asfx.skid_loaded && __atomic_load_n(&asfx.skid_async_state, __ATOMIC_ACQUIRE) == dt_vf_audio::kSfxLoading);
+
+        std::thread sfx_worker([&]() {
+            asfx.worker_load_sfx_bank(true, +[](const char*, size_t* out_sz, void*) -> void* {
+                constexpr uint32_t kSamples = 128u;
+                const size_t bytes = 44u + kSamples * 2u;
+                auto* w = static_cast<uint8_t*>(std::calloc(1u, bytes));
+                std::memcpy(w + 0, "RIFF", 4);
+                std::memcpy(w + 8, "WAVE", 4);
+                std::memcpy(w + 12, "data", 4);
+                const uint32_t dsz = kSamples * 2u;
+                std::memcpy(w + 16, &dsz, 4);
+                auto* pcm = reinterpret_cast<int16_t*>(w + 20);
+                for (uint32_t s = 0u; s < kSamples; ++s) pcm[s] = static_cast<int16_t>((s & 1u) ? 16000 : -16000);
+                *out_sz = bytes;
+                return w;
+            }, nullptr);
+        });
+        sfx_worker.join();
+        asfx.ensure_skid_loaded();
+        assert(asfx.skid_loaded && asfx.skid_clips[0].samples != nullptr);
+        asfx.release_clips();
+        assert(sfx_frees.load(std::memory_order_acquire) == static_cast<int>(dt_vf::kSkidSteerSfxCount));
+        std::printf("[PASS] 16p avatar pointer/deque safety hardening + async .qh4m mesh & SFX staging verified\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
