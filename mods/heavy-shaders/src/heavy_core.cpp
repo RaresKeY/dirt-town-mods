@@ -522,6 +522,7 @@ bool is_safe_id(const char* s) {
 }
 
 void default_config(HeavyConfig& cfg) {
+    cfg.quality_scaling = qs_auto;
     apply_preset(cfg, preset_full_heavy);
 }
 
@@ -532,7 +533,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.pbr_relight = 1u;
         cfg.wear_mode = wear_standard;
         cfg.glass_enable = 1u;
-        cfg.gtao_mode = gtao_fast;
+        cfg.gtao_mode = gtao_auto;
         cfg.world_mode = world_cohesive_1k;
         cfg.outline_mode = outline_editorial;
         cfg.grass_enable = 1u;
@@ -546,7 +547,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.pbr_relight = 1u;
         cfg.wear_mode = wear_standard;
         cfg.glass_enable = 1u;
-        cfg.gtao_mode = gtao_fast;
+        cfg.gtao_mode = gtao_auto;
         cfg.world_mode = world_stock;
         cfg.outline_mode = outline_editorial;
         cfg.grass_enable = 0u;
@@ -560,7 +561,7 @@ void apply_preset(HeavyConfig& cfg, HeavyPreset preset) {
         cfg.pbr_relight = 1u;
         cfg.wear_mode = wear_standard;
         cfg.glass_enable = 1u;
-        cfg.gtao_mode = gtao_fast;
+        cfg.gtao_mode = gtao_auto;
         cfg.world_mode = world_ground_only;
         cfg.outline_mode = outline_editorial;
         cfg.grass_enable = 0u;
@@ -609,17 +610,17 @@ HeavyPreset detect_preset(const HeavyConfig& c) {
     if (!is_default_strengths(c))
         return preset_custom;
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
-        && c.gtao_mode == gtao_fast && c.world_mode == world_cohesive_1k
+        && c.gtao_mode == gtao_auto && c.world_mode == world_cohesive_1k
         && c.outline_mode == outline_editorial && c.grass_enable == 1u) {
         return preset_full_heavy;
     }
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
-        && c.gtao_mode == gtao_fast && c.world_mode == world_stock
+        && c.gtao_mode == gtao_auto && c.world_mode == world_stock
         && c.outline_mode == outline_editorial && c.grass_enable == 0u) {
         return preset_target_look;
     }
     if (c.pbr_relight == 1u && c.wear_mode == wear_standard && c.glass_enable == 1u
-        && c.gtao_mode == gtao_fast && c.world_mode == world_ground_only
+        && c.gtao_mode == gtao_auto && c.world_mode == world_ground_only
         && c.outline_mode == outline_editorial && c.grass_enable == 0u) {
         return preset_vehicles_ao;
     }
@@ -631,8 +632,61 @@ HeavyPreset detect_preset(const HeavyConfig& c) {
     return preset_custom;
 }
 
-HeavyParams build_heavy_params(const HeavyConfig& cfg) {
+LookDistances default_look_distances(uint32_t quality) {
+    constexpr LookDistances kStock[4] = {
+        {25.0f,  60.0f, 1.0f, 0.5f}, // Low
+        {40.0f,  90.0f, 1.0f, 1.0f}, // Medium
+        {60.0f, 135.0f, 2.0f, 2.0f}, // High
+        {60.0f, 135.0f, 4.0f, 2.0f}, // Ultra
+    };
+    return kStock[quality > 3u ? 3u : quality];
+}
+
+LookDistances sanitize_look_distances(const LookDistances& raw, uint32_t quality) {
+    const LookDistances def = default_look_distances(quality);
+    LookDistances out = def;
+    if (raw.grass_near >= 5.0f && raw.grass_near <= 500.0f)
+        out.grass_near = raw.grass_near;
+    if (raw.grass_radius >= 15.0f && raw.grass_radius <= 1000.0f && raw.grass_radius > out.grass_near + 2.0f)
+        out.grass_radius = raw.grass_radius;
+    else if (out.grass_radius <= out.grass_near + 2.0f)
+        out.grass_radius = out.grass_near + 35.0f;
+    if (raw.terrain_lod_scale >= 0.25f && raw.terrain_lod_scale <= 16.0f)
+        out.terrain_lod_scale = raw.terrain_lod_scale;
+    if (raw.clods_reach >= 0.1f && raw.clods_reach <= 16.0f)
+        out.clods_reach = raw.clods_reach;
+    return out;
+}
+
+HeavyParams build_heavy_params(const HeavyConfig& cfg, uint32_t live_quality, const LookDistances& look) {
+    constexpr float kWorldFadeNear[4] = {45.0f, 65.0f, 85.0f, 105.0f};
+    constexpr float kWorldFadeFar[4]  = {110.0f, 160.0f, 210.0f, 260.0f};
+    constexpr float kHexLodNear[4]    = {0.0f, 35.0f, 65.0f, 95.0f};
+    constexpr float kHexLodFar[4]     = {0.0f, 55.0f, 95.0f, 140.0f};
+    constexpr float kWearFadeFar[4]   = {36.0f, 52.0f, 72.0f, 88.0f};
+
+    const uint32_t q = effective_quality_tier(cfg, live_quality);
+    LookDistances ld = sanitize_look_distances(look, q);
+    if (cfg.quality_scaling == qs_ultra) {
+        const LookDistances u = default_look_distances(3u);
+        if (ld.grass_near < u.grass_near) ld.grass_near = u.grass_near;
+        if (ld.grass_radius < u.grass_radius) ld.grass_radius = u.grass_radius;
+        if (ld.clods_reach < u.clods_reach) ld.clods_reach = u.clods_reach;
+    }
+    float particle_far = ld.clods_reach * 40.0f * 1.75f;
+    if (particle_far < 35.0f) particle_far = 35.0f;
+    if (particle_far > 180.0f) particle_far = 180.0f;
+
     HeavyParams p{};
+    p.world_fade_near = kWorldFadeNear[q];
+    p.world_fade_far = kWorldFadeFar[q];
+    p.hex_lod_near = kHexLodNear[q];
+    p.hex_lod_far = kHexLodFar[q];
+    p.grass_fade_near = ld.grass_near;
+    p.grass_fade_far = ld.grass_radius;
+    p.wear_fade_far = kWearFadeFar[q];
+    p.particle_fade_far = particle_far;
+
     if (cfg.master_enable == 0u) {
         p.master_enable = 0.0f;
         p.wear_strength = 0.0f;
@@ -655,10 +709,14 @@ HeavyParams build_heavy_params(const HeavyConfig& cfg) {
     p.glass_strength = cfg.glass_enable ? 1.0f : 0.0f;
     p.pbr_relight = cfg.pbr_relight ? 1.0f : 0.0f;
     p.world_strength = (cfg.world_mode == world_stock) ? 0.0f : 1.0f;
-    p.outline_interior = (cfg.outline_mode == outline_editorial) ? 0.45f : 1.0f;
+    p.outline_interior = is_outline_polish_active(cfg, live_quality) ? 0.45f : 1.0f;
     p.spec_strength = clamp_strength(cfg.spec_strength);
     p.grass_strength = cfg.grass_enable ? 1.0f : 0.0f;
     return p;
+}
+
+HeavyParams build_heavy_params(const HeavyConfig& cfg) {
+    return build_heavy_params(cfg, 3u, default_look_distances(3u));
 }
 
 void format_strength_label(float strength, char* out, size_t cap) {
@@ -698,6 +756,7 @@ const char* gtao_mode_label(GtaoMode mode) {
     case gtao_off:   return "Off";
     case gtao_high:  return "High (Half-Res)";
     case gtao_ultra: return "Ultra (Full-Res)";
+    case gtao_auto:  return "Auto (Follow Graphics)";
     case gtao_fast:
     default:         return "Fast (Half-Res)";
     }
@@ -708,6 +767,7 @@ const char* gtao_mode_token(GtaoMode mode) {
     case gtao_off:   return "off";
     case gtao_high:  return "high";
     case gtao_ultra: return "ultra";
+    case gtao_auto:  return "auto";
     case gtao_fast:
     default:         return "fast";
     }
@@ -757,6 +817,14 @@ const char* outline_mode_label(OutlineMode mode) {
 
 const char* outline_mode_token(OutlineMode mode) {
     return (mode == outline_editorial) ? "editorial" : "stock";
+}
+
+const char* quality_scaling_label(QualityScalingMode mode) {
+    return (mode == qs_ultra) ? "Full (Ultra)" : "Auto (Follow Graphics)";
+}
+
+const char* quality_scaling_token(QualityScalingMode mode) {
+    return (mode == qs_ultra) ? "ultra" : "auto";
 }
 
 bool parse_heavy_env_token(const char* value, size_t len, HeavyConfig& out_cfg) {
@@ -844,6 +912,10 @@ bool parse_heavy_config(const char* text, size_t len, HeavyConfig& cfg) {
             else if (str_eq_ci(vbuf, "fast")) { cfg.gtao_mode = gtao_fast; parsed_any = true; }
             else if (str_eq_ci(vbuf, "high")) { cfg.gtao_mode = gtao_high; parsed_any = true; }
             else if (str_eq_ci(vbuf, "ultra")) { cfg.gtao_mode = gtao_ultra; parsed_any = true; }
+            else if (str_eq_ci(vbuf, "auto")) { cfg.gtao_mode = gtao_auto; parsed_any = true; }
+        } else if (slice_eq_ci(key, "quality_scaling") || slice_eq_ci(key, "quality_scale")) {
+            if (str_eq_ci(vbuf, "auto")) { cfg.quality_scaling = qs_auto; parsed_any = true; }
+            else if (str_eq_ci(vbuf, "ultra") || str_eq_ci(vbuf, "full")) { cfg.quality_scaling = qs_ultra; parsed_any = true; }
         } else if (slice_eq_ci(key, "world") || slice_eq_ci(key, "world_mode")) {
             if (str_eq_ci(vbuf, "cohesive_1k") || str_eq_ci(vbuf, "cohesive") || str_eq_ci(vbuf, "1k")) {
                 cfg.world_mode = world_cohesive_1k;
@@ -917,6 +989,7 @@ size_t serialize_heavy_config(const HeavyConfig& cfg, char* out, size_t cap) {
         || !str_append(out, cap, "world = \"") || !str_append(out, cap, world_mode_token(cfg.world_mode)) || !str_append(out, cap, "\"\n")
         || !str_append(out, cap, "grass = ") || !str_append(out, cap, cfg.grass_enable ? "true\n" : "false\n")
         || !str_append(out, cap, "outline = \"") || !str_append(out, cap, outline_mode_token(cfg.outline_mode)) || !str_append(out, cap, "\"\n")
+        || !str_append(out, cap, "quality_scaling = \"") || !str_append(out, cap, quality_scaling_token(cfg.quality_scaling)) || !str_append(out, cap, "\"\n")
         || !str_append(out, cap, "spec_strength = ") || !append_float_2dp(out, cap, cfg.spec_strength) || !str_append(out, cap, "\n")
         || !str_append(out, cap, "ao_strength = ") || !append_float_2dp(out, cap, cfg.ao_strength) || !str_append(out, cap, "\n")
         || !str_append(out, cap, "contact_strength = ") || !append_float_2dp(out, cap, cfg.contact_strength) || !str_append(out, cap, "\n")

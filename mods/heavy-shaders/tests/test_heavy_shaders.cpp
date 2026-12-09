@@ -181,7 +181,7 @@ void test_config_and_presets() {
     EXPECT_EQ(detect_preset(cfg), preset_target_look);
     EXPECT_EQ(cfg.world_mode, world_stock);
     EXPECT_EQ(cfg.grass_enable, 0u);
-    EXPECT_EQ(cfg.gtao_mode, gtao_fast);
+    EXPECT_EQ(cfg.gtao_mode, gtao_auto);
     hp = build_heavy_params(cfg);
     EXPECT_NEAR(hp.world_strength, 0.0f, 1e-6);
     EXPECT_NEAR(hp.grass_strength, 0.0f, 1e-6);
@@ -191,7 +191,7 @@ void test_config_and_presets() {
     EXPECT_EQ(detect_preset(cfg), preset_vehicles_ao);
     EXPECT_EQ(cfg.world_mode, world_ground_only);
     EXPECT_EQ(cfg.grass_enable, 0u);
-    EXPECT_EQ(cfg.gtao_mode, gtao_fast);
+    EXPECT_EQ(cfg.gtao_mode, gtao_auto);
 
     apply_preset(cfg, preset_vehicles_only);
     EXPECT_EQ(detect_preset(cfg), preset_vehicles_only);
@@ -239,7 +239,7 @@ void test_config_and_presets() {
 
     // Only tweaking a strength field still marks preset as custom, and resetting preset restores 1.0.
     HeavyConfig tuned{};
-    apply_preset(tuned, preset_full_heavy);
+    default_config(tuned);
     EXPECT_EQ(detect_preset(tuned), preset_full_heavy);
     tuned.bounce_strength = 0.50f;
     EXPECT_EQ(detect_preset(tuned), preset_custom);
@@ -269,7 +269,8 @@ void test_config_and_presets() {
     format_strength_label(0.75f, slbl, sizeof(slbl));
     EXPECT_TRUE(str_eq(slbl, "Custom (75%)"));
 
-    char toml[768];
+    char toml[1024];
+    cfg.quality_scaling = qs_ultra;
     const size_t n = serialize_heavy_config(cfg, toml, sizeof(toml));
     EXPECT_TRUE(n > 40);
     HeavyConfig parsed{};
@@ -283,6 +284,7 @@ void test_config_and_presets() {
     EXPECT_EQ(parsed.world_mode, cfg.world_mode);
     EXPECT_EQ(parsed.grass_enable, cfg.grass_enable);
     EXPECT_EQ(parsed.outline_mode, cfg.outline_mode);
+    EXPECT_EQ(parsed.quality_scaling, qs_ultra);
     EXPECT_NEAR(parsed.spec_strength, 0.75f, 1e-5);
     EXPECT_NEAR(parsed.ao_strength, 1.25f, 1e-5);
     EXPECT_NEAR(parsed.contact_strength, 0.50f, 1e-5);
@@ -899,10 +901,164 @@ void test_geo_bake_double_sided_thin_bucket() {
     }
 }
 
+void test_quality_scaling_and_64b_params() {
+    static_assert(sizeof(HeavyParams) == 64);
+    HeavyConfig cfg{};
+    default_config(cfg);
+    EXPECT_EQ(cfg.quality_scaling, qs_auto);
+    EXPECT_EQ(cfg.gtao_mode, gtao_auto);
+
+    // 1. Auto quality scaling across Low (0) / Medium (1) / High (2) / Ultra (3)
+    EXPECT_EQ(resolve_gtao_mode(cfg, 0u), gtao_off);
+    EXPECT_EQ(resolve_gtao_mode(cfg, 1u), gtao_fast);
+    EXPECT_EQ(resolve_gtao_mode(cfg, 2u), gtao_fast);
+    EXPECT_EQ(resolve_gtao_mode(cfg, 3u), gtao_high);
+
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 0u), 0.0f, 1e-5);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 1u), 32.0f, 1e-5);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 2u), 56.0f, 1e-5);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 3u), 72.0f, 1e-5);
+
+    EXPECT_EQ(effective_aniso_index(cfg, 0u), 0u);
+    EXPECT_EQ(effective_aniso_index(cfg, 1u), 1u);
+    EXPECT_EQ(effective_aniso_index(cfg, 2u), 2u);
+    EXPECT_EQ(effective_aniso_index(cfg, 3u), 3u);
+
+    // Outline polish service disables on Low + Auto (letting outlines.dll fast Path 2/3 run!)
+    EXPECT_TRUE(!is_outline_polish_active(cfg, 0u));
+    EXPECT_TRUE(is_outline_polish_active(cfg, 1u));
+    EXPECT_TRUE(is_outline_polish_active(cfg, 2u));
+    EXPECT_TRUE(is_outline_polish_active(cfg, 3u));
+
+    // Low tier cb3 HeavyParams check
+    HeavyParams p_low = build_heavy_params(cfg, 0u, default_look_distances(0u));
+    EXPECT_NEAR(p_low.outline_interior, 1.0f, 1e-6); // Stock on Low!
+    EXPECT_NEAR(p_low.world_fade_near, 45.0f, 1e-5);
+    EXPECT_NEAR(p_low.world_fade_far, 110.0f, 1e-5);
+    EXPECT_NEAR(p_low.hex_lod_near, 0.0f, 1e-5);
+    EXPECT_NEAR(p_low.hex_lod_far, 0.0f, 1e-5); // <= 1.0 => 1-tap planar on Low
+    EXPECT_NEAR(p_low.grass_fade_near, 25.0f, 1e-5);
+    EXPECT_NEAR(p_low.grass_fade_far, 60.0f, 1e-5);
+    EXPECT_NEAR(p_low.wear_fade_far, 36.0f, 1e-5);
+    EXPECT_NEAR(p_low.particle_fade_far, 35.0f, 1e-5);
+
+    // Ultra tier cb3 HeavyParams check
+    HeavyParams p_ult = build_heavy_params(cfg, 3u, default_look_distances(3u));
+    EXPECT_NEAR(p_ult.outline_interior, 0.45f, 1e-6);
+    EXPECT_NEAR(p_ult.world_fade_near, 105.0f, 1e-5);
+    EXPECT_NEAR(p_ult.world_fade_far, 260.0f, 1e-5);
+    EXPECT_NEAR(p_ult.hex_lod_near, 95.0f, 1e-5);
+    EXPECT_NEAR(p_ult.hex_lod_far, 140.0f, 1e-5);
+    EXPECT_NEAR(p_ult.grass_fade_near, 60.0f, 1e-5);
+    EXPECT_NEAR(p_ult.grass_fade_far, 135.0f, 1e-5);
+    EXPECT_NEAR(p_ult.wear_fade_far, 88.0f, 1e-5);
+    EXPECT_NEAR(p_ult.particle_fade_far, 140.0f, 1e-5);
+
+    // Live LookConfig sanitization (corrupted/NaN values fall back cleanly; custom modded distances preserved)
+    LookDistances custom_look{50.0f, 150.0f, 2.0f, 2.5f};
+    HeavyParams p_mod = build_heavy_params(cfg, 2u, custom_look);
+    EXPECT_NEAR(p_mod.grass_fade_near, 50.0f, 1e-5);
+    EXPECT_NEAR(p_mod.grass_fade_far, 150.0f, 1e-5);
+    EXPECT_NEAR(p_mod.particle_fade_far, 175.0f, 1e-5); // 2.5 * 40 * 1.75 = 175 <= 180
+
+    LookDistances corrupt_look{std::nanf(""), -10.0f, 0.0f, 999.0f};
+    HeavyParams p_bad = build_heavy_params(cfg, 1u, corrupt_look);
+    EXPECT_NEAR(p_bad.grass_fade_near, 40.0f, 1e-5);
+    EXPECT_NEAR(p_bad.grass_fade_far, 90.0f, 1e-5);
+    EXPECT_NEAR(p_bad.particle_fade_far, 70.0f, 1e-5);
+
+    // 2. Full (Ultra) override ignores Low live_quality
+    cfg.quality_scaling = qs_ultra;
+    EXPECT_EQ(resolve_gtao_mode(cfg, 0u), gtao_high);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 0u), 72.0f, 1e-5);
+    EXPECT_EQ(effective_aniso_index(cfg, 0u), 3u);
+    EXPECT_TRUE(is_outline_polish_active(cfg, 0u));
+
+    // 3. Explicit manual GTAO overrides always respected even on Auto + Low
+    cfg.quality_scaling = qs_auto;
+    cfg.gtao_mode = gtao_fast;
+    EXPECT_EQ(resolve_gtao_mode(cfg, 0u), gtao_fast);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 0u), 32.0f, 1e-5);
+    cfg.gtao_mode = gtao_ultra;
+    EXPECT_EQ(resolve_gtao_mode(cfg, 0u), gtao_ultra);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 0u), 72.0f, 1e-5);
+    cfg.gtao_mode = gtao_off;
+    EXPECT_EQ(resolve_gtao_mode(cfg, 3u), gtao_off);
+    EXPECT_NEAR(resolve_contact_max_z(cfg, 3u), 0.0f, 1e-5);
+    EXPECT_TRUE(!any_post_apply_strength_active(build_post_apply_strengths(cfg, 3u)));
+}
+
+void test_geo_bake_scratch_reuse_and_cache() {
+    // Verify GeoBakeScratch reuses allocations with 0 extra allocs across repeated bakes,
+    // handles generation rollover cleanly, produces bit-identical output, and leaks 0 bytes.
+    std::vector<uint8_t> vb;
+    std::vector<uint32_t> ib;
+    push_digm_vert(vb, 0, 0, 0, 0, 1, 0);
+    push_digm_vert(vb, 1, 0, 0, 0, 1, 0);
+    push_digm_vert(vb, 1, 0, 1, 0, 1, 0);
+    push_digm_vert(vb, 0, 0, 1, 0, 1, 0);
+    push_digm_vert(vb, 0, 0, 0, 0, 0, 1);
+    push_digm_vert(vb, 1, 0, 0, 0, 0, 1);
+    push_digm_vert(vb, 1, 1, 0, 0, 0, 1);
+    push_digm_vert(vb, 0, 1, 0, 0, 0, 1);
+    ib = {0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7};
+
+    std::vector<GeoVert8> ref(8), out1(8), out2(8);
+    EXPECT_TRUE(bake_mesh_geometry(vb.data(), 8u, ib.data(), 12u, ref.data(), &test_alloc, &test_free));
+
+    g_alloc_count = 0;
+    g_free_count = 0;
+    GeoBakeScratch sc{};
+    EXPECT_TRUE(bake_mesh_geometry(vb.data(), 8u, ib.data(), 12u, out1.data(), &test_alloc, &test_free, &sc));
+    const int allocs_after_first = g_alloc_count;
+    EXPECT_TRUE(allocs_after_first > 0);
+    EXPECT_EQ(std::memcmp(ref.data(), out1.data(), ref.size() * sizeof(GeoVert8)), 0);
+
+    // Second bake with same persistent scratch: ZERO new allocations!
+    EXPECT_TRUE(bake_mesh_geometry(vb.data(), 8u, ib.data(), 12u, out2.data(), &test_alloc, &test_free, &sc));
+    EXPECT_EQ(g_alloc_count, allocs_after_first);
+    EXPECT_EQ(std::memcmp(ref.data(), out2.data(), ref.size() * sizeof(GeoVert8)), 0);
+
+    // Force uint32 generation wraparound and verify bit-identical output!
+    sc.gen = 0xFFFFFFFFu;
+    std::memset(out2.data(), 0xAA, out2.size() * sizeof(GeoVert8));
+    EXPECT_TRUE(bake_mesh_geometry(vb.data(), 8u, ib.data(), 12u, out2.data(), &test_alloc, &test_free, &sc));
+    EXPECT_EQ(sc.gen, 1u);
+    EXPECT_EQ(std::memcmp(ref.data(), out2.data(), ref.size() * sizeof(GeoVert8)), 0);
+
+    sc.release(&test_free);
+    EXPECT_EQ(g_alloc_count, g_free_count);
+
+    // GeoBakeCache: lookup hit/miss, entry-count LRU eviction (cap=64), and zero leaks on clear()
+    g_alloc_count = 0;
+    g_free_count = 0;
+    GeoBakeCache cache{};
+    for (uint32_t i = 0; i < GeoBakeCache::kMaxEntries + 8u; ++i) {
+        const uint64_t vh = geo_content_hash64(&i, sizeof(i), 1u);
+        const uint64_t ih = geo_content_hash64(&i, sizeof(i), 2u);
+        EXPECT_TRUE(cache.insert_copy(vh, ih, 8u, 12u, ref.data(),
+                                      static_cast<uint32_t>(ref.size() * sizeof(GeoVert8)),
+                                      &test_alloc, &test_free));
+    }
+    EXPECT_EQ(cache.count, GeoBakeCache::kMaxEntries);
+    // Oldest entry (0) must have been evicted; newest (71) must hit!
+    uint32_t k0 = 0u, k71 = 71u;
+    EXPECT_TRUE(cache.lookup(geo_content_hash64(&k0, 4u, 1u), geo_content_hash64(&k0, 4u, 2u), 8u, 12u) == nullptr);
+    const GeoVert8* hit = cache.lookup(geo_content_hash64(&k71, 4u, 1u), geo_content_hash64(&k71, 4u, 2u), 8u, 12u);
+    EXPECT_TRUE(hit != nullptr);
+    if (hit)
+        EXPECT_EQ(std::memcmp(hit, ref.data(), ref.size() * sizeof(GeoVert8)), 0);
+    cache.clear(&test_free);
+    EXPECT_EQ(cache.count, 0u);
+    EXPECT_EQ(cache.total_bytes, 0u);
+    EXPECT_EQ(g_alloc_count, g_free_count);
+}
+
 } // namespace
 
 int main() {
     test_config_and_presets();
+    test_quality_scaling_and_64b_params();
     test_shader_classification_and_routing();
     test_dxbc_psv0_and_isg1();
     test_dtmat_v1_v2_and_camera_and_bluenoise();
@@ -911,6 +1067,7 @@ int main() {
     test_geo_bake_concave_l_bracket();
     test_cb3_dirty_cache_and_utf8();
     test_geo_bake_double_sided_thin_bucket();
+    test_geo_bake_scratch_reuse_and_cache();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED %d assertions\n", g_failures);

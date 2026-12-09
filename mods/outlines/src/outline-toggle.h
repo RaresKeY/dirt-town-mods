@@ -3,24 +3,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
+#if __has_include("dt_heavy_shaders_api.h")
+#include "dt_heavy_shaders_api.h"
+#else
+#include "../../../sdk/dt_heavy_shaders_api.h"
 #endif
-
-#define DT_HEAVY_SHADERS_SERVICE_NAME "dt.heavy_shaders"
-#define DT_HEAVY_SHADERS_ABI_VERSION 1u
-
-typedef struct DtHeavyShadersService {
-    uint32_t abi_version;
-    uint32_t struct_size;
-    uint8_t (*is_outline_polish_active)(void);
-} DtHeavyShadersService;
-
-#ifdef __cplusplus
-}
-#endif
-
-static_assert(sizeof(DtHeavyShadersService) == 16);
 
 namespace dt_outline {
 
@@ -343,6 +330,34 @@ inline bool should_use_quad_fast_pipeline(OutlinePassRoute route, float outline_
                                           uint32_t render_w, uint32_t render_h) {
     return route == OutlinePassRoute::OnNoHoverInPlace
         && can_use_quad_1px_fast_path(outline_width, render_w, render_h);
+}
+
+enum class OutlinePipeSlot : uint8_t {
+    OffHover = 0,
+    OnNoHover = 1,
+    OnNoHoverQuad = 2,
+    OnHover = 3,
+    None = 4,
+};
+
+inline constexpr uint32_t kOutlinePipeCount = 4u;
+
+// Selects the single SM 6.2 in-place PSO required by an active optimized route so unused variants
+// are never compiled during startup or first-use hitches (lazy single-path PSO compilation).
+inline OutlinePipeSlot select_outline_pipe_slot(OutlinePassRoute route, float outline_width,
+                                                uint32_t render_w, uint32_t render_h) {
+    switch (route) {
+        case OutlinePassRoute::OffHoverInPlace:
+            return OutlinePipeSlot::OffHover;
+        case OutlinePassRoute::OnNoHoverInPlace:
+            return should_use_quad_fast_pipeline(route, outline_width, render_w, render_h)
+                ? OutlinePipeSlot::OnNoHoverQuad
+                : OutlinePipeSlot::OnNoHover;
+        case OutlinePassRoute::OnHoverInPlace:
+            return OutlinePipeSlot::OnHover;
+        default:
+            return OutlinePipeSlot::None;
+    }
 }
 
 inline void pack_outline_uniforms(const float* v, uint32_t render_w, uint32_t render_h, OutlineUniforms& out) {

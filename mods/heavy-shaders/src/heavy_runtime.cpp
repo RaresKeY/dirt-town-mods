@@ -11,11 +11,13 @@
  *      slot 2 + optional standalone slot 1; part_vs slot 3 + optional standalone slot 2).
  *   2. Pass B/C: Dual-build shader override routing, DXBC PSV0 reflection for both space2
  *      samplers (+2 / +3 with "dt.vehicle_opt" v1 cooperation) and space3 cbuffers (cb3),
- *      live 32-byte HeavyParams pushing to fragment slot 3, and .dtmat v1/v2 BC7 atlas upload.
+ *      live 64-byte HeavyParams pushing to fragment slot 3 (scaled cleanly with stock
+ *      Low/Medium/High/Ultra Graphics presets + live LookConfig distances), 4 quality-tiered
+ *      aniso samplers (2x/4x/8x/16x), and background-prefetched .dtmat v1/v2 BC7 atlas upload.
  *   3. Pass D: Embedded clean-room SM 6.2 screen-space GTAO + 5-step sun contact shadows +
  *      colored diffuse bounce compute, separable 5-tap depth/normal bilateral denoise, and
  *      fullscreen gamma-2.2 linear-decoded composite back into scene_tex (0.00 ms bypass
- *      when Master=Off or GTAO=Off).
+ *      + immediate VRAM release when Master=Off or resolved GTAO=Off).
  *   4. Synchronized live UI in BOTH Settings -> Graphics AND ESC/Main Menu -> MOD SETTINGS
  *      -> HEAVY SHADERS persisted atomically to <game_dir>/dt_heavy_shaders.toml
  *      (overrideable via DT_HEAVY_SHADERS=full|target|vehicles_ao|vehicles|off).
@@ -90,6 +92,9 @@ __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint
 __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceCounter(int64_t*);
 __declspec(dllimport) int32_t __stdcall QueryPerformanceFrequency(int64_t*);
+using WinThreadProc = uint32_t (__stdcall *)(void*);
+__declspec(dllimport) void* __stdcall CreateThread(void*, size_t, WinThreadProc, void*, uint32_t, uint32_t*);
+__declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
 
 int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
     if (reason == 1u)
@@ -125,6 +130,15 @@ constexpr uint32_t kMoveReplaceExisting = 1u;
 constexpr uint32_t kMemCommitReserve = 0x3000u;
 constexpr uint32_t kPageReadWrite = 0x04u;
 constexpr uint32_t kMemRelease = 0x8000u;
+constexpr uint32_t kWaitInfinite = 0xFFFFFFFFu;
+
+// Verified shared Renderer LookConfig & quality offsets (identical on Builds 27184849 & 27140130).
+constexpr uint32_t kOffRendererGrassNear = 0x598u;
+constexpr uint32_t kOffRendererGrassRadius = 0x5B8u;
+constexpr uint32_t kOffRendererTerrainLodScale = 0x780u;
+constexpr uint32_t kOffRendererQualityPreset = 0x870u;
+
+constexpr float kAnisoTiers[4] = {2.0f, 4.0f, 8.0f, 16.0f};
 
 // Verified SDL3 3.2+ GPU constants (/usr/include/SDL3/SDL_gpu.h)
 constexpr uint32_t kSdlShaderFmtDxil = 8u;
@@ -365,10 +379,11 @@ struct GtaoComputeCB {
     float inv_full_w, inv_full_h;
     float proj[4];
     float inv_proj[4];
-    float sun_view[4]; // xyz = sun dir in view space, w = slice count
-    float ao_params[4]; // x = radius, y = max_px, z = contact_dist, w = frame
+    float sun_view[4];       // xyz = sun dir in view space, w = slice count
+    float ao_params[4];      // x = radius, y = max_px, z = contact_dist, w = frame
+    float contact_params[4]; // x = contactMaxZ, y = fadeStart, z = invFadeSpan, w = 0
 };
-static_assert(sizeof(GtaoComputeCB) == 96);
+static_assert(sizeof(GtaoComputeCB) == 112);
 
 struct BilateralComputeCB {
     uint32_t w, h;
@@ -393,6 +408,9 @@ struct HeavyBuildTable {
     uint32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t renderer_tail_delta;
+    uint32_t get_settings_rva;
+    uint32_t off_settings_graphics;
+    uint32_t off_renderer_clods_reach;
     uint32_t upload_mesh_vb_site;
     uint32_t upload_mesh_ib_site;
     uint32_t upload_buffer_target;
@@ -417,6 +435,7 @@ struct HeavyBuildTable {
 
 constexpr HeavyBuildTable kBuild27184849 = {
     0xC19E80u, 0x73200u, 0x780E0u, 0x48u,
+    0xA22CB0u, 0x28u, 0x934u,
     0xBF6AEEu, 0xBF6B14u, 0x13563C0u,
     0x1358117u, 0x135824Du, 0x13577C0u,
     0xC2B051u, 0xC11570u,
@@ -427,6 +446,7 @@ constexpr HeavyBuildTable kBuild27184849 = {
 
 constexpr HeavyBuildTable kBuild27140130 = {
     0xBD4040u, 0x0u, 0x0u, 0x0u,
+    0x9E6C90u, 0x20u, 0x900u,
     0xBB0F6Eu, 0xBB0F94u, 0x12E3580u,
     0x12E5137u, 0x12E525Du, 0x12E47E0u,
     0xBE46F7u, 0xBCBC90u,
@@ -466,9 +486,29 @@ struct GpuAtlasState {
     void* normal_tex;
     void* bypass_tex;
     void* baked_fallback_tex;
-    void* sampler;
+    void* samplers[4]; // Quality-tiered 2x / 4x / 8x / 16x anisotropy samplers
     uint32_t loaded_real;
     char loaded_path[kMaxPathLen];
+};
+
+// Background materials.dtmat pre-reader state (reads disk -> normal cached RAM while audio initializes).
+struct AtlasPrefetchState {
+    void* thread_handle;
+    char path[kMaxPathLen];
+    DtMatHeader hdr;
+    uint32_t array_bytes;
+    void* ram_buf;
+    uint32_t ram_bytes;
+    uint8_t started;
+    uint8_t ready_ok;
+    uint8_t pad[2];
+};
+
+// Lock-free seqlock snapshot for zero-spinlock cb3 pushing in begin_render_pass_hook.
+struct LiveParamsSnapshot {
+    volatile uint32_t seqlock;
+    uint32_t version;
+    HeavyParams params;
 };
 
 struct GtaoGpuState {
@@ -537,9 +577,22 @@ BenchState g_bench{};
 RuntimeState g_rt{};
 SpinLock g_state_lock{0u};
 SpinLock g_init_lock{0u};
+SpinLock g_bake_lock{0u};
+GeoBakeScratch g_geo_scratch{};
+GeoBakeCache g_geo_cache{};
+geo_detail::ReusableBuf g_geo_out_buf{};
+AtlasPrefetchState g_atlas_prefetch{};
+LiveParamsSnapshot g_params_snap{};
 volatile uint8_t g_outline_polish_active = 0u;
+volatile uint32_t g_live_quality = 3u;
+volatile uint32_t g_live_aniso_idx = 3u;
+volatile uint32_t g_params_cache_reset = 0u;
 void* g_heavy_renderer = nullptr;
 uint32_t g_renderer_tail_delta = 0x48u;
+uint32_t g_off_settings_graphics = 0x28u;
+uint32_t g_off_renderer_clods_reach = 0x934u;
+using GetSettingsFn = void* (WIN_ABI *)();
+GetSettingsFn g_get_settings = nullptr;
 
 void (*g_host_log)(uint32_t, const char*, const char*) = nullptr;
 const void* (*g_host_query_service)(const char*, uint32_t, uint32_t*) = nullptr;
@@ -812,11 +865,156 @@ bool save_heavy_config_now(const HeavyConfig& cfg) {
     str_copy(cfg_path, sizeof(cfg_path), g_rt.game_dir);
     if (!str_append(cfg_path, sizeof(cfg_path), "\\dt_heavy_shaders.toml"))
         return false;
-    char out[768];
+    char out[1024];
     const size_t n = serialize_heavy_config(cfg, out, sizeof(out));
     if (n == 0u)
         return false;
     return win_save_file_atomic(cfg_path, out, n);
+}
+
+// ---------- Live Quality & LookConfig Reader + Lock-Free Seqlock Snapshot ----------
+
+uint32_t read_live_quality_and_look(const HeavyConfig& cfg, void* renderer, LookDistances& out_look) {
+    int32_t raw_q = 3;
+    if (renderer) {
+        const auto* rbytes = static_cast<const unsigned char*>(renderer);
+        raw_q = *reinterpret_cast<const int32_t*>(rbytes + kOffRendererQualityPreset);
+    } else if (g_get_settings) {
+        if (const void* settings = g_get_settings()) {
+            const auto* sbytes = static_cast<const unsigned char*>(settings);
+            raw_q = *reinterpret_cast<const int32_t*>(sbytes + g_off_settings_graphics);
+        }
+    }
+    const uint32_t live_q = clamp_quality_preset(raw_q);
+    const uint32_t eff_q = effective_quality_tier(cfg, live_q);
+    if (renderer) {
+        const auto* rbytes = static_cast<const unsigned char*>(renderer);
+        LookDistances raw{};
+        raw.grass_near = *reinterpret_cast<const float*>(rbytes + kOffRendererGrassNear + eff_q * 4u);
+        raw.grass_radius = *reinterpret_cast<const float*>(rbytes + kOffRendererGrassRadius + eff_q * 4u);
+        raw.terrain_lod_scale = *reinterpret_cast<const float*>(rbytes + kOffRendererTerrainLodScale + eff_q * 4u);
+        raw.clods_reach = *reinterpret_cast<const float*>(rbytes + g_off_renderer_clods_reach + eff_q * 4u);
+        out_look = sanitize_look_distances(raw, eff_q);
+    } else {
+        out_look = default_look_distances(eff_q);
+    }
+    return live_q;
+}
+
+bool heavy_params_equal(const HeavyParams& a, const HeavyParams& b) {
+    const auto* pa = reinterpret_cast<const uint32_t*>(&a);
+    const auto* pb = reinterpret_cast<const uint32_t*>(&b);
+    for (size_t i = 0; i < sizeof(HeavyParams) / 4u; ++i) {
+        if (pa[i] != pb[i])
+            return false;
+    }
+    return true;
+}
+
+uint32_t refresh_live_snapshot(const HeavyConfig& cfg, void* renderer) {
+    LookDistances look{};
+    const uint32_t live_q = read_live_quality_and_look(cfg, renderer, look);
+    const HeavyParams next_hp = build_heavy_params(cfg, live_q, look);
+    const uint32_t aniso_idx = effective_aniso_index(cfg, live_q);
+    const uint8_t outline_on = is_outline_polish_active(cfg, live_q) ? 1u : 0u;
+
+    __atomic_store_n(&g_live_quality, live_q, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_live_aniso_idx, aniso_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_outline_polish_active, outline_on, __ATOMIC_RELEASE);
+
+    if (g_params_snap.version == 0u || !heavy_params_equal(g_params_snap.params, next_hp)) {
+        const uint32_t s = __atomic_load_n(&g_params_snap.seqlock, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_params_snap.seqlock, s + 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+        g_params_snap.params = next_hp;
+        g_params_snap.version = (g_params_snap.version == 0u) ? 1u : (g_params_snap.version + 1u);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&g_params_snap.seqlock, s + 2u, __ATOMIC_RELEASE);
+    }
+    return live_q;
+}
+
+bool read_live_snapshot(HeavyParams& out_params, uint32_t& out_ver) {
+    for (uint32_t tries = 0; tries < 64u; ++tries) {
+        const uint32_t s0 = __atomic_load_n(&g_params_snap.seqlock, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) {
+            __builtin_ia32_pause();
+            continue;
+        }
+        out_params = g_params_snap.params;
+        out_ver = g_params_snap.version;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s1 = __atomic_load_n(&g_params_snap.seqlock, __ATOMIC_ACQUIRE);
+        if (s0 == s1)
+            return out_ver != 0u;
+    }
+    return false;
+}
+
+// ---------- Background materials.dtmat Pre-Reader ----------
+
+uint32_t __stdcall atlas_prefetch_thread_proc(void* param) {
+    auto* pf = static_cast<AtlasPrefetchState*>(param);
+    if (!pf || pf->path[0] == '\0')
+        return 0u;
+    void* handle = win_open_read_utf8(pf->path);
+    if (handle == invalid_handle() || !handle)
+        return 0u;
+    DtMatHeader hdr{};
+    uint32_t array_bytes = 0u;
+    if (!win_read_exact(handle, &hdr, sizeof(hdr)) || !validate_dtmat_header(hdr, array_bytes)) {
+        CloseHandle(handle);
+        return 0u;
+    }
+    void* ram = win_alloc(hdr.data_bytes);
+    if (!ram) {
+        CloseHandle(handle);
+        return 0u;
+    }
+    const bool ok = win_read_exact(handle, ram, hdr.data_bytes);
+    CloseHandle(handle);
+    if (!ok) {
+        win_free(ram);
+        return 0u;
+    }
+    pf->hdr = hdr;
+    pf->array_bytes = array_bytes;
+    pf->ram_buf = ram;
+    pf->ram_bytes = hdr.data_bytes;
+    __atomic_store_n(&pf->ready_ok, 1u, __ATOMIC_RELEASE);
+    return 0u;
+}
+
+void start_atlas_prefetch() {
+    if (g_atlas_prefetch.started)
+        return;
+    g_atlas_prefetch.started = 1u;
+    if (!resolve_heavy_atlas_path(g_rt.mod_dir, g_rt.game_dir,
+                                  g_atlas_prefetch.path, sizeof(g_atlas_prefetch.path),
+                                  win_file_exists, nullptr)) {
+        g_atlas_prefetch.path[0] = '\0';
+        return;
+    }
+    void* th = CreateThread(nullptr, 0u, &atlas_prefetch_thread_proc, &g_atlas_prefetch, 0u, nullptr);
+    g_atlas_prefetch.thread_handle = th;
+}
+
+void join_atlas_prefetch() {
+    if (g_atlas_prefetch.thread_handle) {
+        WaitForSingleObject(g_atlas_prefetch.thread_handle, kWaitInfinite);
+        CloseHandle(g_atlas_prefetch.thread_handle);
+        g_atlas_prefetch.thread_handle = nullptr;
+    }
+}
+
+void discard_atlas_prefetch() {
+    join_atlas_prefetch();
+    if (g_atlas_prefetch.ram_buf) {
+        win_free(g_atlas_prefetch.ram_buf);
+        g_atlas_prefetch.ram_buf = nullptr;
+    }
+    g_atlas_prefetch.ram_bytes = 0u;
+    g_atlas_prefetch.ready_ok = 0u;
 }
 
 void resolve_vehicle_opt_service() {
@@ -863,6 +1061,7 @@ void ensure_initialized() {
     g_rt.env_forced = 0u;
     g_rt.params_seq = 1u;
     g_rt.params_cache.reset();
+    g_geo_scratch.alloc_returns_zeroed = true;
 
     if (g_rt.game_dir[0] != '\0') {
         char cfg_path[kMaxPathLen];
@@ -883,7 +1082,7 @@ void ensure_initialized() {
             g_rt.env_forced = 1u;
     }
 
-    __atomic_store_n(&g_outline_polish_active, is_outline_polish_active(g_rt.cfg) ? 1u : 0u, __ATOMIC_RELEASE);
+    refresh_live_snapshot(g_rt.cfg, nullptr);
 
     char bench_env[8];
     zero_bytes(bench_env, sizeof(bench_env));
@@ -940,7 +1139,10 @@ void release_atlas_gpu(GpuAtlasState& atlas, bool release_aux) {
         if (atlas.normal_tex) g_sdl_release_texture(atlas.device, atlas.normal_tex);
         if (release_aux && atlas.bypass_tex) g_sdl_release_texture(atlas.device, atlas.bypass_tex);
         if (release_aux && atlas.baked_fallback_tex) g_sdl_release_texture(atlas.device, atlas.baked_fallback_tex);
-        if (atlas.sampler) g_sdl_release_sampler(atlas.device, atlas.sampler);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (atlas.samplers[i])
+                g_sdl_release_sampler(atlas.device, atlas.samplers[i]);
+        }
     }
     atlas.albedo_tex = nullptr;
     atlas.normal_tex = nullptr;
@@ -948,7 +1150,8 @@ void release_atlas_gpu(GpuAtlasState& atlas, bool release_aux) {
         atlas.bypass_tex = nullptr;
         atlas.baked_fallback_tex = nullptr;
     }
-    atlas.sampler = nullptr;
+    for (uint32_t i = 0; i < 4u; ++i)
+        atlas.samplers[i] = nullptr;
     atlas.loaded_real = 0u;
     atlas.loaded_path[0] = '\0';
 }
@@ -985,7 +1188,7 @@ void release_all_gpu_resources_for_device(void* target_device) {
             gpu.fs_atlas_shaders.clear();
             gpu.pipelines.clear();
             gpu.passes.clear();
-            g_rt.params_cache.reset();
+            __atomic_store_n(&g_params_cache_reset, 1u, __ATOMIC_RELEASE);
         }
         if (match_atlas) {
             old_atlas = gpu.atlas;
@@ -996,6 +1199,14 @@ void release_all_gpu_resources_for_device(void* target_device) {
             zero_bytes(&gpu.gtao, sizeof(gpu.gtao));
         }
     }
+
+    {
+        SpinGuard bake_guard(g_bake_lock);
+        g_geo_scratch.release(&win_free);
+        g_geo_cache.clear(&win_free);
+        g_geo_out_buf.release(&win_free);
+    }
+    discard_atlas_prefetch();
 
     if (old_dev) {
         for (uint32_t i = 0; i < old_geo_count; ++i)
@@ -1050,7 +1261,6 @@ void* upload_vertex_buffer_bytes(void* device, const void* src_bytes, uint32_t b
     g_sdl_upload_buffer(copy, &src, &dst, false);
     g_sdl_end_copy(copy);
     sdl_submit_raw(cmd);
-    g_sdl_wait_gpu(device);
     g_sdl_release_transfer(device, transfer);
     return buf;
 }
@@ -1095,7 +1305,6 @@ void* create_zero_dummy_vb(void* device) {
     g_sdl_upload_buffer(copy, &src, &dst, false);
     g_sdl_end_copy(copy);
     sdl_submit_raw(cmd);
-    g_sdl_wait_gpu(device);
     g_sdl_release_transfer(device, transfer);
     return buf;
 }
@@ -1179,7 +1388,6 @@ void ensure_baked_fallback_texture(void* device) {
     g_sdl_upload_texture(copy, &src, &dst, false);
     g_sdl_end_copy(copy);
     sdl_submit_raw(cmd);
-    g_sdl_wait_gpu(device);
     g_sdl_release_transfer(device, transfer);
     atlas.baked_fallback_tex = tex;
 }
@@ -1237,7 +1445,6 @@ void ensure_bypass_texture(void* device) {
     }
     g_sdl_end_copy(copy);
     sdl_submit_raw(cmd);
-    g_sdl_wait_gpu(device);
     g_sdl_release_transfer(device, transfer);
     atlas.bypass_tex = tex;
 }
@@ -1258,38 +1465,47 @@ bool upload_atlas_textures(void* device, const DtMatHeader& hdr, uint32_t array_
     tinfo.format = bc7 ? kSdlTexFmtBc7Unorm : kSdlTexFmtRgba8Unorm;
     void* normal_tex = g_sdl_create_texture(device, &tinfo);
 
-    SdlGpuSamplerCreateInfo smp{};
-    smp.min_filter = kSdlFilterLinear;
-    smp.mag_filter = kSdlFilterLinear;
-    smp.mipmap_mode = kSdlMipLinear;
-    smp.address_mode_u = kSdlAddrRepeat;
-    smp.address_mode_v = kSdlAddrRepeat;
-    smp.address_mode_w = kSdlAddrClamp;
-    smp.max_anisotropy = 8.0f;
-    smp.max_lod = 1000.0f;
-    smp.enable_anisotropy = 1u;
-    void* sampler = g_sdl_create_sampler(device, &smp);
+    void* samplers[4]{};
+    bool samplers_ok = true;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        SdlGpuSamplerCreateInfo smp{};
+        smp.min_filter = kSdlFilterLinear;
+        smp.mag_filter = kSdlFilterLinear;
+        smp.mipmap_mode = kSdlMipLinear;
+        smp.address_mode_u = kSdlAddrRepeat;
+        smp.address_mode_v = kSdlAddrRepeat;
+        smp.address_mode_w = kSdlAddrClamp;
+        smp.max_anisotropy = kAnisoTiers[i];
+        smp.max_lod = 1000.0f;
+        smp.enable_anisotropy = 1u;
+        samplers[i] = g_sdl_create_sampler(device, &smp);
+        if (!samplers[i])
+            samplers_ok = false;
+    }
 
-    if (!albedo_tex || !normal_tex || !sampler) {
+    auto cleanup_created = [&]() {
         if (albedo_tex) g_sdl_release_texture(device, albedo_tex);
         if (normal_tex) g_sdl_release_texture(device, normal_tex);
-        if (sampler) g_sdl_release_sampler(device, sampler);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (samplers[i])
+                g_sdl_release_sampler(device, samplers[i]);
+        }
+    };
+
+    if (!albedo_tex || !normal_tex || !samplers_ok) {
+        cleanup_created();
         return false;
     }
 
     void* cmd = g_sdl_acquire_cmdbuf(device);
     if (!cmd) {
-        g_sdl_release_texture(device, albedo_tex);
-        g_sdl_release_texture(device, normal_tex);
-        g_sdl_release_sampler(device, sampler);
+        cleanup_created();
         return false;
     }
     void* copy = g_sdl_begin_copy(cmd);
     if (!copy) {
         sdl_submit_raw(cmd);
-        g_sdl_release_texture(device, albedo_tex);
-        g_sdl_release_texture(device, normal_tex);
-        g_sdl_release_sampler(device, sampler);
+        cleanup_created();
         return false;
     }
 
@@ -1314,12 +1530,12 @@ bool upload_atlas_textures(void* device, const DtMatHeader& hdr, uint32_t array_
 
     g_sdl_end_copy(copy);
     sdl_submit_raw(cmd);
-    g_sdl_wait_gpu(device);
 
     atlas.device = device;
     atlas.albedo_tex = albedo_tex;
     atlas.normal_tex = normal_tex;
-    atlas.sampler = sampler;
+    for (uint32_t i = 0; i < 4u; ++i)
+        atlas.samplers[i] = samplers[i];
     return true;
 }
 
@@ -1357,37 +1573,60 @@ bool upload_fallback_atlas(void* device, GpuAtlasState& atlas) {
 }
 
 bool load_dtmat_file_to_gpu(void* device, const char* path, GpuAtlasState& atlas) {
-    void* handle = win_open_read_utf8(path);
-    if (handle == invalid_handle() || !handle)
-        return false;
+    join_atlas_prefetch();
 
     DtMatHeader hdr{};
     uint32_t array_bytes = 0u;
-    if (!win_read_exact(handle, &hdr, sizeof(hdr)) || !validate_dtmat_header(hdr, array_bytes)) {
+    void* ram_payload = nullptr;
+
+    if (__atomic_load_n(&g_atlas_prefetch.ready_ok, __ATOMIC_ACQUIRE) != 0u
+        && g_atlas_prefetch.ram_buf != nullptr
+        && str_eq(g_atlas_prefetch.path, path)) {
+        hdr = g_atlas_prefetch.hdr;
+        array_bytes = g_atlas_prefetch.array_bytes;
+        ram_payload = g_atlas_prefetch.ram_buf;
+        g_atlas_prefetch.ram_buf = nullptr;
+        g_atlas_prefetch.ram_bytes = 0u;
+        g_atlas_prefetch.ready_ok = 0u;
+    } else {
+        discard_atlas_prefetch();
+        void* handle = win_open_read_utf8(path);
+        if (handle == invalid_handle() || !handle)
+            return false;
+        if (!win_read_exact(handle, &hdr, sizeof(hdr)) || !validate_dtmat_header(hdr, array_bytes)) {
+            CloseHandle(handle);
+            log_msg(DT_LOG_ERROR, "Invalid materials.dtmat header; using neutral fallback");
+            return false;
+        }
+        // Always stage through cached CPU RAM instead of ReadFile() into write-combined GPU memory.
+        ram_payload = win_alloc(hdr.data_bytes);
+        if (!ram_payload) {
+            CloseHandle(handle);
+            return false;
+        }
+        const bool read_ok = win_read_exact(handle, ram_payload, hdr.data_bytes);
         CloseHandle(handle);
-        log_msg(DT_LOG_ERROR, "Invalid materials.dtmat header; using neutral fallback");
-        return false;
+        if (!read_ok) {
+            win_free(ram_payload);
+            return false;
+        }
     }
 
     SdlGpuTransferBufferCreateInfo tb_info{0u, hdr.data_bytes, 0u};
     void* transfer = g_sdl_create_transfer(device, &tb_info);
     if (!transfer) {
-        CloseHandle(handle);
+        win_free(ram_payload);
         return false;
     }
     void* mapped = g_sdl_map_transfer(device, transfer, false);
     if (!mapped) {
         g_sdl_release_transfer(device, transfer);
-        CloseHandle(handle);
+        win_free(ram_payload);
         return false;
     }
-    const bool read_ok = win_read_exact(handle, mapped, hdr.data_bytes);
+    memcpy(mapped, ram_payload, hdr.data_bytes);
     g_sdl_unmap_transfer(device, transfer);
-    CloseHandle(handle);
-    if (!read_ok) {
-        g_sdl_release_transfer(device, transfer);
-        return false;
-    }
+    win_free(ram_payload);
 
     const bool ok = upload_atlas_textures(device, hdr, array_bytes, transfer, atlas);
     g_sdl_release_transfer(device, transfer);
@@ -1420,14 +1659,15 @@ void ensure_gpu_atlas_loaded(void* device, bool allow_reload_existing) {
     atlas.device = device;
     ensure_bypass_texture(device);
 
-    if (!allow_reload_existing && atlas.albedo_tex && atlas.normal_tex && atlas.sampler && atlas.device == device)
+    const bool has_atlas = (atlas.albedo_tex && atlas.normal_tex && atlas.samplers[0] && atlas.device == device);
+    if (!allow_reload_existing && has_atlas)
         return;
 
     char desired_path[kMaxPathLen];
     const bool found_file = resolve_heavy_atlas_path(g_rt.mod_dir, g_rt.game_dir,
                                                      desired_path, sizeof(desired_path),
                                                      win_file_exists, nullptr);
-    if (atlas.albedo_tex && atlas.normal_tex && atlas.sampler && atlas.device == device) {
+    if (has_atlas) {
         if (found_file && atlas.loaded_real && str_eq(atlas.loaded_path, desired_path))
             return;
         if (!found_file && !atlas.loaded_real)
@@ -1487,7 +1727,6 @@ void* create_blue_noise_texture(void* device) {
     g_sdl_upload_texture(copy, &src, &dst, false);
     g_sdl_end_copy(copy);
     sdl_submit_raw(cmd);
-    g_sdl_wait_gpu(device);
     g_sdl_release_transfer(device, transfer);
     return tex;
 }
@@ -1625,14 +1864,14 @@ bool ensure_gtao_targets(void* device, uint32_t full_w, uint32_t full_h, uint32_
 void push_heavy_params_to_cmd(void* cmd, bool force) {
     if (!cmd || !g_sdl_push_fragment_uniform)
         return;
-    HeavyConfig cfg{};
-    {
-        SpinGuard guard(g_state_lock);
-        if (!g_rt.params_cache.should_push(cmd, g_rt.params_seq, force))
-            return;
-        cfg = g_rt.cfg;
-    }
-    const HeavyParams hp = build_heavy_params(cfg);
+    if (__atomic_exchange_n(&g_params_cache_reset, 0u, __ATOMIC_ACQ_REL) != 0u)
+        g_rt.params_cache.reset();
+    HeavyParams hp{};
+    uint32_t ver = 0u;
+    if (!read_live_snapshot(hp, ver))
+        return;
+    if (!g_rt.params_cache.should_push(cmd, ver, force))
+        return;
     g_sdl_push_fragment_uniform(cmd, 3u, &hp, sizeof(hp));
 }
 
@@ -1724,16 +1963,28 @@ void WIN_ABI upload_mesh_ib_hook(void* gpu_ctx, void* gpu_buffer, const void* sr
 
     const uint32_t idx_count = static_cast<uint32_t>(byte_size / 4u);
     const uint32_t geo_bytes = stashed.vert_count * kGeoStrideBytes;
-    auto* geo_cpu = static_cast<GeoVert8*>(win_alloc(geo_bytes));
-    if (!geo_cpu)
-        return;
+    const uint64_t vb_hash = geo_content_hash64(
+        stashed.verts_ptr, static_cast<size_t>(stashed.vert_count) * kVertexStrideBytes);
+    const uint64_t ib_hash = geo_content_hash64(src_ptr, byte_size);
 
-    const bool baked = bake_mesh_geometry(
-        stashed.verts_ptr, stashed.vert_count,
-        static_cast<const uint32_t*>(src_ptr), idx_count,
-        geo_cpu, &win_alloc, &win_free);
-    void* geo_vb = baked ? upload_vertex_buffer_bytes(device, geo_cpu, geo_bytes) : nullptr;
-    win_free(geo_cpu);
+    void* geo_vb = nullptr;
+    {
+        SpinGuard bake_guard(g_bake_lock);
+        if (const GeoVert8* cached = g_geo_cache.lookup(vb_hash, ib_hash, stashed.vert_count, idx_count)) {
+            geo_vb = upload_vertex_buffer_bytes(device, cached, geo_bytes);
+        } else if (g_geo_out_buf.ensure(geo_bytes, false, true, &win_alloc, &win_free)) {
+            auto* geo_cpu = static_cast<GeoVert8*>(g_geo_out_buf.ptr);
+            const bool baked = bake_mesh_geometry(
+                stashed.verts_ptr, stashed.vert_count,
+                static_cast<const uint32_t*>(src_ptr), idx_count,
+                geo_cpu, &win_alloc, &win_free, &g_geo_scratch);
+            if (baked) {
+                g_geo_cache.insert_copy(vb_hash, ib_hash, stashed.vert_count, idx_count,
+                                        geo_cpu, geo_bytes, &win_alloc, &win_free);
+                geo_vb = upload_vertex_buffer_bytes(device, geo_cpu, geo_bytes);
+            }
+        }
+    }
     if (!geo_vb)
         return;
 
@@ -1979,7 +2230,9 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
             g_rt.gpu.mesh_geo, g_rt.gpu.dummy_vb);
         if (tracked && info.has_atlas != 0u) {
             const auto& atlas = g_rt.gpu.atlas;
-            if (atlas.albedo_tex && atlas.normal_tex && atlas.sampler) {
+            const uint32_t aniso_idx = __atomic_load_n(&g_live_aniso_idx, __ATOMIC_ACQUIRE) & 3u;
+            void* chosen_smp = atlas.samplers[aniso_idx] ? atlas.samplers[aniso_idx] : atlas.samplers[0];
+            if (atlas.albedo_tex && atlas.normal_tex && chosen_smp) {
                 bind_atlas = true;
                 atlas_packed = info.atlas_packed;
                 master_on = (g_rt.cfg.master_enable != 0u);
@@ -1988,7 +2241,7 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
                 normal_tex = atlas.normal_tex;
                 bypass_tex = atlas.bypass_tex;
                 baked_fb_tex = atlas.baked_fallback_tex;
-                atlas_smp = atlas.sampler;
+                atlas_smp = chosen_smp;
             }
         }
     }
@@ -2069,11 +2322,9 @@ void WIN_ABI destroy_device_hook(void* device) {
     g_orig_destroy_device(device);
 }
 
-void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, const HeavyConfig& cfg) {
-    const PostApplyStrengths strengths = build_post_apply_strengths(cfg);
-    if (!any_post_apply_strength_active(strengths))
-        return;
-    const GtaoMode mode = cfg.gtao_mode;
+void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb,
+                           const HeavyConfig& cfg, uint32_t live_quality,
+                           GtaoMode mode, const PostApplyStrengths& strengths) {
     const auto* rbytes = static_cast<const unsigned char*>(renderer);
     const size_t rd = g_renderer_tail_delta;
     const auto* gpu_ctx = *reinterpret_cast<const unsigned char* const*>(rbytes + 0xB28u + rd);
@@ -2084,8 +2335,17 @@ void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, cons
 
     if (!gpu_ctx || !scene_tex || !nd_tex || full_w < 64u || full_h < 64u || full_w > 8192u || full_h > 8192u)
         return;
-    if (*reinterpret_cast<const uint32_t*>(gpu_ctx + 0x30u) != kSdlShaderFmtDxil)
+    if (((*reinterpret_cast<const uint32_t*>(gpu_ctx + 0x30u)) & kSdlShaderFmtDxil) == 0u)
         return;
+
+    // Validate SDL3 D3D12TextureContainer CreateInfo prefix matches live (full_w, full_h)
+    // before copying scene_tex -> scene_copy_tex (prevents resize/alt-tab mismatches).
+    const auto* scene_info = static_cast<const SdlGpuTextureCreateInfo*>(scene_tex);
+    const auto* nd_info = static_cast<const SdlGpuTextureCreateInfo*>(nd_tex);
+    if (scene_info->width != full_w || scene_info->height != full_h
+        || nd_info->width != full_w || nd_info->height != full_h) {
+        return;
+    }
 
     void* device = *reinterpret_cast<void* const*>(gpu_ctx);
     if (!device)
@@ -2115,6 +2375,11 @@ void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, cons
             {gtao.bounce_a_tex, 0u, 0u, 1u},
         };
         if (void* cpass = g_sdl_begin_compute(cmd, uavs, 2u, nullptr, 0u)) {
+            const float contact_max_z = resolve_contact_max_z(cfg, live_quality);
+            const float contact_fade_start = contact_max_z * 0.625f;
+            const float contact_fade_span = (contact_max_z - contact_fade_start) > 1.0f
+                ? (contact_max_z - contact_fade_start) : 1.0f;
+
             GtaoComputeCB cb{};
             cb.out_w = ao_w;
             cb.out_h = ao_h;
@@ -2140,6 +2405,10 @@ void run_screen_space_gtao(void* renderer, void* cmd, const float* view_cb, cons
             cb.ao_params[1] = 44.0f; // maxScreenPx = 44 px
             cb.ao_params[2] = 0.45f; // contact shadow distance = 0.45 m
             cb.ao_params[3] = static_cast<float>(gtao.frame_index & 63u);
+            cb.contact_params[0] = contact_max_z;
+            cb.contact_params[1] = contact_fade_start;
+            cb.contact_params[2] = 1.0f / contact_fade_span;
+            cb.contact_params[3] = 0.0f;
 
             SdlGpuTextureSamplerBinding smps[3] = {
                 {nd_tex, gtao.point_smp},
@@ -2306,19 +2575,26 @@ void WIN_ABI scene_post_hook(void* renderer, void* cmd, const float* view_cb) {
         cfg = g_rt.cfg;
     }
 
-    if (cfg.master_enable != 0u && cfg.gtao_mode != gtao_off && renderer && cmd && view_cb)
-        run_screen_space_gtao(renderer, cmd, view_cb, cfg);
+    // Refresh lock-free quality/LookConfig/outline-polish snapshot once per frame.
+    const uint32_t live_q = refresh_live_snapshot(cfg, renderer);
+    const GtaoMode resolved_gtao = resolve_gtao_mode(cfg, live_q);
+    const PostApplyStrengths strengths = build_post_apply_strengths(cfg, live_q);
 
-    // Ensure outline_fs (inside stock_post) has current HeavyParams on cb3 without pushing
-    // redundantly when the same command buffer already holds params_seq, then clear the cache
-    // after stock_post so the next frame's pooled command buffer pushes fresh params.
+    if (resolved_gtao != gtao_off && any_post_apply_strength_active(strengths)
+        && renderer && cmd && view_cb) {
+        run_screen_space_gtao(renderer, cmd, view_cb, cfg, live_q, resolved_gtao, strengths);
+    } else if (g_rt.gpu.gtao.scene_copy_tex != nullptr && g_rt.gpu.gtao.device != nullptr) {
+        // Reclaim all 5 RGBA16F GTAO render targets immediately when resolved GTAO is Off.
+        release_gtao_targets(g_rt.gpu.gtao, g_rt.gpu.gtao.device);
+    }
+
+    // Ensure outline_fs (inside stock_post) has current 64-byte HeavyParams on cb3 without pushing
+    // redundantly when the same command buffer already holds the latest snapshot version, then
+    // clear the cache after stock_post so the next frame's pooled command buffer pushes fresh params.
     push_heavy_params_to_cmd(cmd, false);
 
     g_orig_scene_post(renderer, cmd, view_cb);
-    {
-        SpinGuard guard(g_state_lock);
-        g_rt.params_cache.reset();
-    }
+    g_rt.params_cache.reset();
     record_bench_frame();
 }
 
@@ -2345,7 +2621,7 @@ void commit_config_change(const HeavyConfig& next_cfg) {
         if (reload_needed)
             g_rt.pending_reload = 1u;
     }
-    __atomic_store_n(&g_outline_polish_active, is_outline_polish_active(next_cfg) ? 1u : 0u, __ATOMIC_RELEASE);
+    refresh_live_snapshot(next_cfg, g_heavy_renderer);
     g_rt.save_failed = save_heavy_config_now(next_cfg) ? 0u : 1u;
 }
 
@@ -2496,7 +2772,7 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
         if (locked) {
             g_ui_selectable("Locked by DT_HEAVY_SHADERS", false, kSelectableDisabled, {});
         } else {
-            constexpr GtaoMode kModes[4] = {gtao_fast, gtao_high, gtao_ultra, gtao_off};
+            constexpr GtaoMode kModes[5] = {gtao_auto, gtao_fast, gtao_high, gtao_ultra, gtao_off};
             for (GtaoMode m : kModes) {
                 const bool sel = (cfg.gtao_mode == m);
                 if (g_ui_selectable(gtao_mode_label(m), sel, 0, {}) && !sel) {
@@ -2687,6 +2963,32 @@ void draw_heavy_controls(float row_height, const char* id_prefix, bool show_tuni
     g_ui_set_cursor(origin);
 
     if (show_tuning) {
+        // Quality Scaling row in MOD SETTINGS -> HEAVY SHADERS (instant 0-reload live switch).
+        make_combo_id(cid, id_prefix, "QualityScale");
+        g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Quality Scaling", 0, 0);
+        g_ui_set_cursor({origin.x + width - combo_w, origin.y + row_height * 0.09f});
+        g_ui_set_item_width(combo_w);
+        if (g_ui_begin_combo(cid, quality_scaling_label(cfg.quality_scaling), kComboHeightRegular)) {
+            if (locked) {
+                g_ui_selectable("Locked by DT_HEAVY_SHADERS", false, kSelectableDisabled, {});
+            } else {
+                constexpr QualityScalingMode kScales[2] = {qs_auto, qs_ultra};
+                for (QualityScalingMode s : kScales) {
+                    const bool sel = (cfg.quality_scaling == s);
+                    if (g_ui_selectable(quality_scaling_label(s), sel, 0, {}) && !sel) {
+                        HeavyConfig next = cfg;
+                        next.quality_scaling = s;
+                        commit_config_change(next);
+                        cfg = next;
+                    }
+                    if (sel) g_ui_default_focus();
+                }
+            }
+            g_ui_end_combo();
+        }
+        origin.y += row_height;
+        g_ui_set_cursor(origin);
+
         // Compact strength tuning rows in MOD SETTINGS -> HEAVY SHADERS (instant 1-frame live updates).
         draw_strength_row(origin, width, row_height, combo_w, "Specular Strength", id_prefix, "SpecStr",
                           cfg, cfg.spec_strength, locked);
@@ -2727,6 +3029,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_host_log = api->log;
     g_renderer_tail_delta = tbl->renderer_tail_delta;
+    g_off_settings_graphics = tbl->off_settings_graphics;
+    g_off_renderer_clods_reach = tbl->off_renderer_clods_reach;
     if (api->game_dir && api->game_dir[0] != '\0')
         str_copy(g_host_game_dir, sizeof(g_host_game_dir), api->game_dir);
     if (api->mod_dir && api->mod_dir[0] != '\0')
@@ -2736,6 +3040,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     const uint32_t sd = tbl->sdl_slot_delta;
 
     // Resolve unhooked game, SDL3 GPU, and UI entry points.
+    g_get_settings = reinterpret_cast<GetSettingsFn>(api->resolve_rva(tbl->get_settings_rva));
     g_reload_scene_shaders = reinterpret_cast<ReloadShadersFn>(api->resolve_rva(tbl->reload_scene_shaders));
     g_sdl_create_buffer = reinterpret_cast<CreateBufferFn>(api->resolve_rva(0x135C170u + td));
     g_sdl_create_compute_pipe = reinterpret_cast<CreateComputePipeFn>(api->resolve_rva(0x135C180u + td));
@@ -2865,6 +3170,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 #undef CHECK_OK
 
     ensure_initialized();
+    start_atlas_prefetch();
     api->log(DT_LOG_INFO, kTag, "Dirt Town Heavy Shaders & Materials plugin initialized");
     return DT_MOD_OK;
 }

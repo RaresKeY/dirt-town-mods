@@ -3,7 +3,7 @@
  *
  * Shared between Win64 freestanding heavy_shaders.dll and host ASan+UBSan tests.
  * Handles:
- *   - HeavyParams (cb3, space3, 32 B) & HeavyConfig / presets / dt_heavy_shaders.toml / DT_HEAVY_SHADERS
+ *   - HeavyParams (cb3, space3, 64 B) & HeavyConfig / presets / quality scaling / dt_heavy_shaders.toml
  *   - Shader stem classification & override routing (vehicle, outline, ground, foliage, grass)
  *   - DXBC PSV0 resource reflection (space2 samplers + space3 cbuffers)
  *   - DXBC ISG1/ISGN vertex input detection for mesh_vs (slot 2 + optional slot 1) & part_vs (slot 3 + optional slot 2)
@@ -18,22 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#define DT_HEAVY_SHADERS_SERVICE_NAME "dt.heavy_shaders"
-#define DT_HEAVY_SHADERS_ABI_VERSION 1u
-
-typedef struct DtHeavyShadersService {
-    uint32_t abi_version;
-    uint32_t struct_size;
-    uint8_t (*is_outline_polish_active)(void);
-} DtHeavyShadersService;
-
-#ifdef __cplusplus
-}
-#endif
+#include "dt_heavy_shaders_api.h"
 
 static_assert(sizeof(DtHeavyShadersService) == 16);
 
@@ -66,24 +51,43 @@ inline constexpr uint32_t kSdlVertexFmtUbyte4Norm = 20u;   // SDL_GPU_VERTEXELEM
 inline constexpr uint32_t kSdlVertexFmtUshort2Norm = 27u;  // SDL_GPU_VERTEXELEMENTFORMAT_USHORT2_NORM
 inline constexpr uint32_t kSdlVertexInputRateVertex = 0u;  // SDL_GPU_VERTEXINPUTRATE_VERTEX
 
-// Shared cb3, space3 GPU contract (32 bytes, pushed via SDL_PushGPUFragmentUniformData slot 3).
+// Shared cb3, space3 GPU contract (64 bytes, 4x float4, pushed via SDL_PushGPUFragmentUniformData slot 3).
+// Offsets 0..31 are strictly preserved for ABI stability; rows 2..3 carry live stock-quality fade & hex-LOD curves.
 struct HeavyParams {
-    float master_enable;    // 0.0 (Off) or 1.0 (On)
-    float wear_strength;    // 0.0 (Off), 0.55 (Subtle), 1.0 (Standard), 1.45 (Heavy)
-    float glass_strength;   // 0.0 (Off) or 1.0 (On)
-    float pbr_relight;      // 0.0 (Off) or 1.0 (On)
-    float world_strength;   // 0.0 (Off/Stock World) or 1.0 (Cohesive 1K World)
-    float outline_interior; // 1.0 (Stock) or 0.45 (Editorial Polish)
-    float spec_strength;    // 1.0 default
-    float grass_strength;   // 0.0 (Off/Stock Grass) or 1.0 (v5 3D Grass Blades)
+    // Row 0 (offsets 0..15)
+    float master_enable;     // 0.0 (Off) or 1.0 (On)
+    float wear_strength;     // 0.0 (Off), 0.55 (Subtle), 1.0 (Standard), 1.45 (Heavy)
+    float glass_strength;    // 0.0 (Off) or 1.0 (On)
+    float pbr_relight;       // 0.0 (Off) or 1.0 (On)
+    // Row 1 (offsets 16..31)
+    float world_strength;    // 0.0 (Off/Stock World) or 1.0 (Cohesive 1K World)
+    float outline_interior;  // 1.0 (Stock) or 0.45 (Editorial Polish)
+    float spec_strength;     // 1.0 default
+    float grass_strength;    // 0.0 (Off/Stock Grass) or 1.0 (Enhanced Grass)
+    // Row 2 (offsets 32..47)
+    float world_fade_near;   // World/rock/vehicle detail fade start (m): 45 / 65 / 85 / 105
+    float world_fade_far;    // World/rock/vehicle detail fade end (m):  110 / 160 / 210 / 260
+    float hex_lod_near;      // Hex -> 1-tap planar LOD start (m):         0 / 35 / 65 / 95
+    float hex_lod_far;       // Hex -> 1-tap planar LOD end (m):           0 / 55 / 95 / 140 (<=1 => 1-tap planar)
+    // Row 3 (offsets 48..63)
+    float grass_fade_near;   // Live LookConfig grass.near[q] (m):        25 / 40 / 60 / 60
+    float grass_fade_far;    // Live LookConfig grass.radius[q] (m):      60 / 90 / 135 / 135
+    float wear_fade_far;     // Vehicle edge wear fade end (m):           36 / 52 / 72 / 88 (near = 0.35 * far)
+    float particle_fade_far; // Live LookConfig clods.reach[q]-scaled (m): 35 / 70 / 140 / 140
 };
-static_assert(sizeof(HeavyParams) == 32);
+static_assert(sizeof(HeavyParams) == 64);
 
 enum GtaoMode : uint8_t {
     gtao_off = 0,
     gtao_fast = 1,   // Half-Res 2 slices x 4 steps
     gtao_high = 2,   // Half-Res 3 slices x 4 steps
     gtao_ultra = 3,  // Full-Res 2 slices x 4 steps
+    gtao_auto = 4,   // Follow stock Graphics tier: Low=Off, Med=Fast, High=Fast, Ultra=High
+};
+
+enum QualityScalingMode : uint8_t {
+    qs_auto = 0,     // Scale fades, hex-LOD, aniso, outline polish & Auto GTAO with stock Graphics preset
+    qs_ultra = 1,    // Lock all quality-scaled parameters to Ultra tier regardless of stock preset
 };
 
 enum WearMode : uint8_t {
@@ -131,10 +135,18 @@ struct HeavyConfig {
     WorldMode world_mode;
     OutlineMode outline_mode;
     uint8_t grass_enable;
+    QualityScalingMode quality_scaling;
     float spec_strength;    // [0.0..1.5], default 1.0 -> cb3 HeavyParams.spec_strength
     float ao_strength;      // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.ao_strength
     float contact_strength; // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.contact_strength
     float bounce_strength;  // [0.0..1.5], default 1.0 -> Pass D PostApplyCB.bounce_strength
+};
+
+struct LookDistances {
+    float grass_near;
+    float grass_radius;
+    float terrain_lod_scale;
+    float clods_reach;
 };
 
 inline constexpr float kStrengthMin = 0.0f;
@@ -146,8 +158,48 @@ inline constexpr float clamp_strength(float v) {
     return v > kStrengthMax ? kStrengthMax : v;
 }
 
-inline constexpr bool is_outline_polish_active(const HeavyConfig& cfg) {
-    return cfg.master_enable != 0u && cfg.outline_mode == outline_editorial;
+inline constexpr uint32_t clamp_quality_preset(int32_t q) {
+    if (q <= 0)
+        return 0u;
+    return q >= 3 ? 3u : static_cast<uint32_t>(q);
+}
+
+inline constexpr uint32_t effective_quality_tier(const HeavyConfig& cfg, uint32_t live_quality) {
+    return (cfg.quality_scaling == qs_ultra) ? 3u : (live_quality > 3u ? 3u : live_quality);
+}
+
+inline constexpr GtaoMode resolve_gtao_mode(const HeavyConfig& cfg, uint32_t live_quality) {
+    if (cfg.master_enable == 0u)
+        return gtao_off;
+    if (cfg.gtao_mode != gtao_auto)
+        return cfg.gtao_mode;
+    const uint32_t q = effective_quality_tier(cfg, live_quality);
+    if (q == 0u)
+        return gtao_off;
+    if (q <= 2u)
+        return gtao_fast;
+    return gtao_high;
+}
+
+inline constexpr float resolve_contact_max_z(const HeavyConfig& cfg, uint32_t live_quality) {
+    const GtaoMode resolved = resolve_gtao_mode(cfg, live_quality);
+    if (resolved == gtao_off)
+        return 0.0f;
+    if (cfg.gtao_mode == gtao_ultra)
+        return 72.0f;
+    const uint32_t q = effective_quality_tier(cfg, live_quality);
+    constexpr float kContactZ[4] = {32.0f, 32.0f, 56.0f, 72.0f};
+    return kContactZ[q];
+}
+
+inline constexpr uint32_t effective_aniso_index(const HeavyConfig& cfg, uint32_t live_quality) {
+    return effective_quality_tier(cfg, live_quality);
+}
+
+inline constexpr bool is_outline_polish_active(const HeavyConfig& cfg, uint32_t live_quality = 3u) {
+    return cfg.master_enable != 0u
+        && cfg.outline_mode == outline_editorial
+        && (cfg.quality_scaling != qs_auto || live_quality >= 1u);
 }
 
 inline constexpr bool is_scene_render_pass(uint32_t num_color, const void* depth_target) {
@@ -160,8 +212,8 @@ struct PostApplyStrengths {
     float bounce_strength;
 };
 
-inline constexpr PostApplyStrengths build_post_apply_strengths(const HeavyConfig& cfg) {
-    if (cfg.master_enable == 0u || cfg.gtao_mode == gtao_off)
+inline constexpr PostApplyStrengths build_post_apply_strengths(const HeavyConfig& cfg, uint32_t live_quality = 3u) {
+    if (resolve_gtao_mode(cfg, live_quality) == gtao_off)
         return {0.0f, 0.0f, 0.0f};
     return {
         clamp_strength(cfg.ao_strength),
@@ -293,6 +345,9 @@ bool is_safe_id(const char* s);
 void default_config(HeavyConfig& cfg);
 void apply_preset(HeavyConfig& cfg, HeavyPreset preset);
 HeavyPreset detect_preset(const HeavyConfig& cfg);
+LookDistances default_look_distances(uint32_t quality);
+LookDistances sanitize_look_distances(const LookDistances& raw, uint32_t quality);
+HeavyParams build_heavy_params(const HeavyConfig& cfg, uint32_t live_quality, const LookDistances& look);
 HeavyParams build_heavy_params(const HeavyConfig& cfg);
 void format_strength_label(float strength, char* out, size_t cap);
 
@@ -305,6 +360,8 @@ const char* world_mode_label(WorldMode mode);
 const char* world_mode_token(WorldMode mode);
 const char* outline_mode_label(OutlineMode mode);
 const char* outline_mode_token(OutlineMode mode);
+const char* quality_scaling_label(QualityScalingMode mode);
+const char* quality_scaling_token(QualityScalingMode mode);
 
 bool parse_heavy_env_token(const char* value, size_t len, HeavyConfig& out_cfg);
 bool parse_heavy_config(const char* text, size_t len, HeavyConfig& cfg);

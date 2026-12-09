@@ -451,12 +451,27 @@ void test_draw_count_and_adaptive_lod_controller() {
     ctrl.capture_stock(stock_custom);
     assert(ctrl.stock_saved == 1u);
 
+    // Solo Tier 0 (<= 4 vehicles) MUST preserve 100% stock far distances & Ultra shadow LOD1!
+    AdaptiveLodController solo_ctrl{};
+    solo_ctrl.reset();
+    solo_ctrl.capture_stock(stock_custom);
+    LodTableValues solo_out{};
+    solo_ctrl.update(2u, 3, DT_VOPT_LOD_AUTO, true, true, true, solo_out);
+    assert(solo_ctrl.current_tier == 0u);
+    assert(fabsf(solo_out.coarse_m[0] - 6.0f) < 1e-4f && fabsf(solo_out.coarse_m[3] - 14.0f) < 1e-4f);
+    assert(fabsf(solo_out.coarse_far_m[0] - 80.0f) < 1e-4f);
+    assert(fabsf(solo_out.coarse_far_m[1] - 120.0f) < 1e-4f);
+    assert(fabsf(solo_out.coarse_far_m[2] - 160.0f) < 1e-4f);
+    assert(fabsf(solo_out.coarse_far_m[3] - 240.0f) < 1e-4f);
+    assert(solo_out.coarse_shadow[0] == 2 && solo_out.coarse_shadow[1] == 2
+           && solo_out.coarse_shadow[2] == 2 && solo_out.coarse_shadow[3] == 1);
+
     // First sample snaps immediately to raw tier (12 vehicles -> Tier 2).
     LodTableValues out{};
     ctrl.update(12u, 3, DT_VOPT_LOD_AUTO, true, true, true, out);
     assert(ctrl.current_tier == 2u);
     assert(fabsf(out.coarse_m[3] - 6.5f) < 1e-4f);
-    assert(fabsf(out.coarse_far_m[3] - 40.0f) < 1e-4f);
+    assert(fabsf(out.coarse_far_m[3] - 52.0f) < 1e-4f);
     assert(out.coarse_shadow[3] == 2);
 
     // Shadow pass (advance_frame == false) must NOT advance timers or change tier.
@@ -477,7 +492,8 @@ void test_draw_count_and_adaptive_lod_controller() {
     ctrl.update(8u, 2, DT_VOPT_LOD_AUTO, true, true, true, out);
     assert(ctrl.current_tier == 1u);
     assert(fabsf(out.coarse_m[2] - 7.5f) < 1e-4f);
-    assert(fabsf(out.coarse_far_m[2] - 55.0f) < 1e-4f);
+    assert(fabsf(out.coarse_far_m[2] - 95.0f) < 1e-4f);
+    assert(fabsf(out.coarse_m[3] - 10.0f) < 1e-4f && fabsf(out.coarse_far_m[3] - 130.0f) < 1e-4f);
 
     // Immediately spiking to 20 vehicles respects cooldown/dwell (must hold for 30 frames before switching).
     for (uint32_t f = 0; f < kLodMinHoldFrames - 1u; ++f) {

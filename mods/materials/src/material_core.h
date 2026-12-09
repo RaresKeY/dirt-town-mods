@@ -55,6 +55,73 @@ enum MaterialPreset : uint8_t {
     preset_custom = 4,
 };
 
+enum QualityScalingMode : uint8_t {
+    qs_auto = 0,  // Scale fades, hex-LOD, and sampler aniso with stock Graphics preset
+    qs_ultra = 1, // Lock fades, hex-LOD, and aniso to Ultra tier
+};
+
+// Live cb3, space3 GPU contract (32 bytes, 2x float4, pushed via SDL_PushGPUFragmentUniformData slot 3).
+struct MaterialParams {
+    // Row 0 (offsets 0..15)
+    float world_fade_near;   // 45 / 65 / 85 / 105 m
+    float world_fade_far;    // 110 / 160 / 210 / 260 m
+    float hex_lod_near;      // 0 / 35 / 65 / 95 m
+    float hex_lod_far;       // 0 / 55 / 95 / 140 m (<= 1.0 => 1-tap planar on Low!)
+    // Row 1 (offsets 16..31)
+    float grass_fade_near;   // Live LookConfig grass.near[q]: 25 / 40 / 60 / 60 m
+    float grass_fade_far;    // Live LookConfig grass.radius[q]: 60 / 90 / 135 / 135 m
+    float wear_fade_far;     // Vehicle edge wear fade end (m): 36 / 52 / 72 / 88
+    float particle_fade_far; // Live LookConfig clods.reach[q]-scaled: 35 / 70 / 140 / 140 m
+};
+static_assert(sizeof(MaterialParams) == 32);
+
+struct LookDistances {
+    float grass_near;
+    float grass_radius;
+    float terrain_lod_scale;
+    float clods_reach;
+};
+
+struct Psv0Resources {
+    uint32_t space2_samplers;
+    uint32_t space3_cbuffers;
+};
+
+inline constexpr uint32_t clamp_quality_preset(int32_t q) {
+    if (q <= 0)
+        return 0u;
+    return q >= 3 ? 3u : static_cast<uint32_t>(q);
+}
+
+inline constexpr uint32_t effective_quality_tier(QualityScalingMode qs, uint32_t live_quality) {
+    return (qs == qs_ultra) ? 3u : (live_quality > 3u ? 3u : live_quality);
+}
+
+inline constexpr bool is_scene_render_pass(uint32_t num_color, const void* depth_target) {
+    return num_color > 0u && depth_target != nullptr;
+}
+
+// Per-command-buffer cb3 dirty-tracking cache to avoid redundant SDL_PushGPUFragmentUniformData calls.
+struct ParamsPushCache {
+    void* last_cmd;
+    uint32_t last_seq;
+
+    void reset() {
+        last_cmd = nullptr;
+        last_seq = 0u;
+    }
+
+    bool should_push(void* cmd, uint32_t seq, bool force = false) {
+        if (!cmd)
+            return false;
+        if (!force && last_cmd == cmd && last_seq == seq)
+            return false;
+        last_cmd = cmd;
+        last_seq = seq;
+        return true;
+    }
+};
+
 struct MaterialToggles {
     ShaderMode terrain;   // off | procedural | pbr
     ShaderMode vehicles;  // off | pbr
@@ -85,7 +152,7 @@ struct MaterialState {
     uint8_t has_unified_pbr;
     uint8_t has_unified_procedural;
     uint8_t has_unified_atlas;
-    uint8_t reserved0;
+    QualityScalingMode quality_scaling;
     uint8_t reserved1;
     MaterialToggles toggles;
     uint32_t reload_count;
@@ -135,7 +202,12 @@ bool any_pbr_enabled(const MaterialToggles& toggles);
 bool any_shader_enabled(const MaterialToggles& toggles);
 const char* preset_label(MaterialPreset preset);
 const char* shader_mode_name(ShaderMode mode);
+const char* quality_scaling_label(QualityScalingMode mode);
+const char* quality_scaling_token(QualityScalingMode mode);
 bool parse_preset_token(const char* token, MaterialPreset& out_preset);
+LookDistances default_look_distances(uint32_t quality);
+LookDistances sanitize_look_distances(const LookDistances& raw, uint32_t quality);
+MaterialParams build_material_params(QualityScalingMode qs, uint32_t live_quality, const LookDistances& look);
 
 void reset_state(MaterialState& state);
 bool parse_pack_manifest(const char* text, size_t len, const char* dir_id, PackEntry& out);
@@ -163,6 +235,7 @@ bool resolve_pack_atlas_path(const MaterialState& state,
                              char* out_path, size_t out_cap,
                              FileExistsFn file_exists, void* ctx);
 
+bool parse_dxil_psv0_resources(const uint8_t* data, size_t size, Psv0Resources& out);
 bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_samplers);
 bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes);
 

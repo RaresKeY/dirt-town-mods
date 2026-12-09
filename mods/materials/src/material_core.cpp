@@ -667,6 +667,71 @@ const char* shader_mode_name(ShaderMode mode) {
     }
 }
 
+const char* quality_scaling_label(QualityScalingMode mode) {
+    return (mode == qs_ultra) ? "Full (Ultra)" : "Auto (Follow Graphics)";
+}
+
+const char* quality_scaling_token(QualityScalingMode mode) {
+    return (mode == qs_ultra) ? "ultra" : "auto";
+}
+
+LookDistances default_look_distances(uint32_t quality) {
+    constexpr LookDistances kStock[4] = {
+        {25.0f,  60.0f, 1.0f, 0.5f},
+        {40.0f,  90.0f, 1.0f, 1.0f},
+        {60.0f, 135.0f, 2.0f, 2.0f},
+        {60.0f, 135.0f, 4.0f, 2.0f},
+    };
+    return kStock[quality > 3u ? 3u : quality];
+}
+
+LookDistances sanitize_look_distances(const LookDistances& raw, uint32_t quality) {
+    const LookDistances def = default_look_distances(quality);
+    LookDistances out = def;
+    if (raw.grass_near >= 5.0f && raw.grass_near <= 500.0f)
+        out.grass_near = raw.grass_near;
+    if (raw.grass_radius >= 15.0f && raw.grass_radius <= 1000.0f && raw.grass_radius > out.grass_near + 2.0f)
+        out.grass_radius = raw.grass_radius;
+    else if (out.grass_radius <= out.grass_near + 2.0f)
+        out.grass_radius = out.grass_near + 35.0f;
+    if (raw.terrain_lod_scale >= 0.25f && raw.terrain_lod_scale <= 16.0f)
+        out.terrain_lod_scale = raw.terrain_lod_scale;
+    if (raw.clods_reach >= 0.1f && raw.clods_reach <= 16.0f)
+        out.clods_reach = raw.clods_reach;
+    return out;
+}
+
+MaterialParams build_material_params(QualityScalingMode qs, uint32_t live_quality, const LookDistances& look) {
+    constexpr float kWorldFadeNear[4] = {45.0f, 65.0f, 85.0f, 105.0f};
+    constexpr float kWorldFadeFar[4]  = {110.0f, 160.0f, 210.0f, 260.0f};
+    constexpr float kHexLodNear[4]    = {0.0f, 35.0f, 65.0f, 95.0f};
+    constexpr float kHexLodFar[4]     = {0.0f, 55.0f, 95.0f, 140.0f};
+    constexpr float kWearFadeFar[4]   = {36.0f, 52.0f, 72.0f, 88.0f};
+
+    const uint32_t q = effective_quality_tier(qs, live_quality);
+    LookDistances ld = sanitize_look_distances(look, q);
+    if (qs == qs_ultra) {
+        const LookDistances u = default_look_distances(3u);
+        if (ld.grass_near < u.grass_near) ld.grass_near = u.grass_near;
+        if (ld.grass_radius < u.grass_radius) ld.grass_radius = u.grass_radius;
+        if (ld.clods_reach < u.clods_reach) ld.clods_reach = u.clods_reach;
+    }
+    float particle_far = ld.clods_reach * 40.0f * 1.75f;
+    if (particle_far < 35.0f) particle_far = 35.0f;
+    if (particle_far > 180.0f) particle_far = 180.0f;
+
+    MaterialParams p{};
+    p.world_fade_near = kWorldFadeNear[q];
+    p.world_fade_far = kWorldFadeFar[q];
+    p.hex_lod_near = kHexLodNear[q];
+    p.hex_lod_far = kHexLodFar[q];
+    p.grass_fade_near = ld.grass_near;
+    p.grass_fade_far = ld.grass_radius;
+    p.wear_fade_far = kWearFadeFar[q];
+    p.particle_fade_far = particle_far;
+    return p;
+}
+
 bool parse_preset_token(const char* token, MaterialPreset& out_preset) {
     if (!token || token[0] == '\0')
         return false;
@@ -695,6 +760,7 @@ bool parse_preset_token(const char* token, MaterialPreset& out_preset) {
 void reset_state(MaterialState& state) {
     zero_bytes(&state, sizeof(state));
     state.magic = kStateMagic;
+    state.quality_scaling = qs_auto;
     default_toggles(state.toggles);
 }
 
@@ -836,7 +902,29 @@ bool parse_materials_config(const char* text, size_t len, MaterialState& state) 
         const Slice key = trim_slice(line.data, eq);
         const Slice val = trim_slice(line.data + eq + 1, line.len - eq - 1);
 
-        if (section == sec_toggles) {
+        if (section == sec_toggles || section == sec_root) {
+            if (slice_eq_ci(key, "quality_scaling") || slice_eq_ci(key, "quality_scale")) {
+                char qbuf[32];
+                bool ok_tok = false;
+                if (val.len >= 2 && val.data[0] == '"' && val.data[val.len - 1] == '"') {
+                    ok_tok = parse_quoted_string(val, qbuf, sizeof(qbuf));
+                } else if (val.len > 0 && val.len < sizeof(qbuf)) {
+                    str_copy_n(qbuf, sizeof(qbuf), val.data, val.len);
+                    ok_tok = true;
+                }
+                if (ok_tok) {
+                    if (str_eq_ci(qbuf, "auto")) {
+                        state.quality_scaling = qs_auto;
+                        parsed_any = true;
+                    } else if (str_eq_ci(qbuf, "ultra") || str_eq_ci(qbuf, "full")) {
+                        state.quality_scaling = qs_ultra;
+                        parsed_any = true;
+                    }
+                }
+                continue;
+            }
+            if (section == sec_root)
+                continue;
             ShaderMode m = mode_off;
             if (slice_eq_ci(key, "terrain") && parse_mode_val(val, true, m)) {
                 state.toggles.terrain = m;
@@ -910,6 +998,7 @@ size_t serialize_materials_config(const MaterialState& state, char* out, size_t 
         || !str_append(out, cap, "\"\nfoliage = \"") || !str_append(out, cap, shader_mode_name(state.toggles.foliage))
         || !str_append(out, cap, "\"\ngrass = \"") || !str_append(out, cap, shader_mode_name(state.toggles.grass))
         || !str_append(out, cap, "\"\nparticles = \"") || !str_append(out, cap, shader_mode_name(state.toggles.particles))
+        || !str_append(out, cap, "\"\nquality_scaling = \"") || !str_append(out, cap, quality_scaling_token(state.quality_scaling))
         || !str_append(out, cap, "\"\n")) {
         return 0;
     }
@@ -1182,8 +1271,9 @@ bool resolve_pack_atlas_path(const MaterialState& state,
     return false;
 }
 
-bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_samplers) {
-    out_samplers = 0;
+bool parse_dxil_psv0_resources(const uint8_t* data, size_t size, Psv0Resources& out) {
+    out.space2_samplers = 0u;
+    out.space3_cbuffers = 0u;
     if (!data || size < 32u)
         return false;
     if (read_u32_le(data) != 0x43425844u) // "DXBC"
@@ -1221,23 +1311,36 @@ bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_
         if (static_cast<size_t>(res_count) * static_cast<size_t>(res_entry_size) > psize - table_off)
             return false;
 
-        uint32_t sampler_count = 0;
+        uint32_t sampler_count = 0u;
+        uint32_t cbuffer_count = 0u;
         for (uint32_t r = 0; r < res_count; ++r) {
             const uint8_t* entry = psv + table_off + static_cast<size_t>(r) * res_entry_size;
             const uint32_t rtype = read_u32_le(entry + 0u);
             const uint32_t space = read_u32_le(entry + 4u);
             const uint32_t lo = read_u32_le(entry + 8u);
             const uint32_t hi = read_u32_le(entry + 12u);
-            if (rtype == 1u && space == 2u && hi >= lo && hi < 64u) {
+            if (hi >= lo && hi < 64u) {
                 const uint32_t end_slot = hi + 1u;
-                if (end_slot > sampler_count)
+                if (rtype == 1u && space == 2u && end_slot > sampler_count)
                     sampler_count = end_slot;
+                else if (rtype == 2u && space == 3u && end_slot > cbuffer_count)
+                    cbuffer_count = end_slot;
             }
         }
-        out_samplers = sampler_count;
+        out.space2_samplers = sampler_count;
+        out.space3_cbuffers = cbuffer_count;
         return true;
     }
     return false;
+}
+
+bool parse_dxil_space2_samplers(const uint8_t* data, size_t size, uint32_t& out_samplers) {
+    out_samplers = 0u;
+    Psv0Resources psv{};
+    if (!parse_dxil_psv0_resources(data, size, psv))
+        return false;
+    out_samplers = psv.space2_samplers;
+    return true;
 }
 
 bool validate_dtmat_header(const DtMatHeader& hdr, uint32_t& out_array_bytes) {
