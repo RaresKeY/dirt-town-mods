@@ -54,16 +54,16 @@ static void load_real_bank(const std::string& dir, dt_eng_mod::EngineWavBank& ba
 int main() {
     static dt_eng_mod::EngineVoicePool pool{};
     pool.init_builtin_profiles();
-    assert(pool.profile_count == 11u);
+    assert(pool.profile_count == 12u);
 
-    // 1) Verify all 11 built-in WAV banks parse cleanly from assets/audio/
+    // 1) Verify all 12 built-in WAV banks parse cleanly from assets/audio/
     std::vector<std::vector<uint8_t>> wav_storage;
     for (uint32_t i = 0; i < pool.profile_count; ++i) {
         std::string dir = std::string("assets/audio/") + pool.profiles[i].id;
         load_real_bank(dir, pool.profiles[i].bank, wav_storage);
         assert(pool.profiles[i].bank.loaded);
     }
-    std::printf("[PASS] All 11 built-in 48 kHz engine WAV banks (187 WAVs) parsed cleanly\n");
+    std::printf("[PASS] All 12 built-in 48 kHz engine WAV banks (204 WAVs) parsed cleanly\n");
 
     // 2) Verify stock machine name resolution & stock gain policy
     assert(dt_eng_mod::str_eq(dt_eng_mod::match_stock_machine_profile("hauler_01"), "hauler_diesel"));
@@ -103,7 +103,7 @@ int main() {
     custom_cfg.has_turbo = 1u;
     assert(pool.register_custom_profile("skidsteer_custom", "", custom_cfg, &pool.profiles[3].bank));
     assert(!pool.register_custom_profile("skidsteer_custom", "", custom_cfg, nullptr)); // Duplicate rejected
-    assert(pool.profile_count == 12u);
+    assert(pool.profile_count == 13u);
 
     // 4) Polyphonic 24-voice stress + closest-12 distance priority culling (16p + 8 world vehicles)
     std::vector<uint32_t> handles;
@@ -206,6 +206,25 @@ int main() {
         }
         assert(peak_rpm > 9500.0f && mx_max_g >= 3);
         pool.release_voice(h_mx);
+    }
+
+    // 7c) Verify hydrostatic V8 turbo crawler dozer (dozer_liebherr_v8) steady governed RPM & turbo boost swell
+    {
+        uint32_t h_dz = pool.acquire_voice("dozer_liebherr_v8");
+        assert(h_dz != 0u);
+        DtEngineVoiceInput di{};
+        di.dt = 1.0f / 60.0f; di.throttle = 0.94f; di.external_load = 0.90f;
+        di.override_speed_mps = -1.0f; di.gear_mode = 2u; di.running_hint = 1u; di.active = 1u;
+        float max_rpm = 0.0f, max_boost = 0.0f;
+        for (int s = 0; s < 180; ++s) {
+            pool.update_voice(h_dz, di);
+            DtEngineVoiceTelemetry t{};
+            pool.get_voice_telemetry(h_dz, t);
+            if (t.rpm > max_rpm) max_rpm = t.rpm;
+            if (t.boost_psi > max_boost) max_boost = t.boost_psi;
+        }
+        assert(max_rpm >= 1320.0f && max_rpm <= 1700.0f && max_boost >= 16.0f);
+        pool.release_voice(h_dz);
     }
 
     // 8) Verify single-stage 1/d^2 distance attenuation (not 1/d^4!) & surface_gravel sensitivity
