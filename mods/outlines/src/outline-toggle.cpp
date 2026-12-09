@@ -285,12 +285,11 @@ constexpr char kConfigFile[] = "/settings.outlines.toml";
 
 struct OutlineGpuCache {
     void* device;
-    void* pipe_off_hover;
-    void* pipe_on_no_hover;
-    void* pipe_on_no_hover_quad;
-    void* pipe_on_hover;
-    uint8_t build_attempted;
-    uint8_t ready;
+    void* fullscreen_vs;
+    void* pipes[dt_outline::kOutlinePipeCount];
+    uint8_t vs_attempted;
+    uint8_t pipe_attempted[dt_outline::kOutlinePipeCount];
+    uint8_t logged_ready;
 };
 
 dt_outline::OutlineState g_state{};
@@ -419,15 +418,15 @@ bool build_config_path(char (&path)[1024], bool temporary = false) {
 }
 
 void release_gpu_cache() {
-    if (g_gpu.device && g_sdl_release_pipeline) {
-        if (g_gpu.pipe_off_hover)
-            g_sdl_release_pipeline(g_gpu.device, g_gpu.pipe_off_hover);
-        if (g_gpu.pipe_on_no_hover)
-            g_sdl_release_pipeline(g_gpu.device, g_gpu.pipe_on_no_hover);
-        if (g_gpu.pipe_on_no_hover_quad)
-            g_sdl_release_pipeline(g_gpu.device, g_gpu.pipe_on_no_hover_quad);
-        if (g_gpu.pipe_on_hover)
-            g_sdl_release_pipeline(g_gpu.device, g_gpu.pipe_on_hover);
+    if (g_gpu.device) {
+        if (g_sdl_release_pipeline) {
+            for (uint32_t i = 0; i < dt_outline::kOutlinePipeCount; ++i) {
+                if (g_gpu.pipes[i])
+                    g_sdl_release_pipeline(g_gpu.device, g_gpu.pipes[i]);
+            }
+        }
+        if (g_gpu.fullscreen_vs && g_sdl_release_shader)
+            g_sdl_release_shader(g_gpu.device, g_gpu.fullscreen_vs);
     }
     g_gpu = OutlineGpuCache{};
 }
@@ -470,52 +469,72 @@ void* create_in_place_pipeline(void* device, void* vs, const uint8_t* ps_code, u
 }
 
 __attribute__((noinline))
-bool ensure_gpu_pipelines(void* device, bool supports_dxil) {
-    if (!device || !supports_dxil || !g_sdl_create_shader || !g_sdl_release_shader || !g_sdl_create_pipeline)
-        return false;
-    if (g_gpu.device == device && g_gpu.build_attempted)
-        return g_gpu.ready != 0u;
+void* ensure_outline_pipeline(void* device, bool supports_dxil, dt_outline::OutlinePipeSlot slot) {
+    const uint32_t idx = static_cast<uint32_t>(slot);
+    if (!device || !supports_dxil || idx >= dt_outline::kOutlinePipeCount
+        || !g_sdl_create_shader || !g_sdl_release_shader || !g_sdl_create_pipeline) {
+        return nullptr;
+    }
     if (g_gpu.device && g_gpu.device != device)
         g_gpu = OutlineGpuCache{}; // Live-device teardown happens in destroy_device_hook.
-
     g_gpu.device = device;
-    g_gpu.build_attempted = 1u;
-    g_gpu.ready = 0u;
 
-    SdlGpuShaderCreateInfo vs_ci{};
-    vs_ci.code_size = outline_embedded::fullscreen_vs_dxil_len;
-    vs_ci.code = outline_embedded::fullscreen_vs_dxil;
-    vs_ci.entrypoint = "main";
-    vs_ci.format = kSdlShaderFmtDxil;
-    vs_ci.stage = kSdlShaderStageVertex;
-    void* vs = g_sdl_create_shader(device, &vs_ci);
-    if (!vs) {
-        log_msg(DT_LOG_WARN, "Failed to create outline fullscreen VS; falling back to stock pass");
-        return false;
+    if (g_gpu.pipes[idx])
+        return g_gpu.pipes[idx];
+    if (g_gpu.pipe_attempted[idx])
+        return nullptr;
+
+    if (!g_gpu.fullscreen_vs) {
+        if (g_gpu.vs_attempted)
+            return nullptr;
+        g_gpu.vs_attempted = 1u;
+        SdlGpuShaderCreateInfo vs_ci{};
+        vs_ci.code_size = outline_embedded::fullscreen_vs_dxil_len;
+        vs_ci.code = outline_embedded::fullscreen_vs_dxil;
+        vs_ci.entrypoint = "main";
+        vs_ci.format = kSdlShaderFmtDxil;
+        vs_ci.stage = kSdlShaderStageVertex;
+        g_gpu.fullscreen_vs = g_sdl_create_shader(device, &vs_ci);
+        if (!g_gpu.fullscreen_vs) {
+            log_msg(DT_LOG_WARN, "Failed to create outline fullscreen VS; falling back to stock pass");
+            return nullptr;
+        }
     }
 
-    g_gpu.pipe_off_hover = create_in_place_pipeline(
-        device, vs, outline_embedded::outline_off_hover_ps_dxil, outline_embedded::outline_off_hover_ps_dxil_len);
-    g_gpu.pipe_on_no_hover = create_in_place_pipeline(
-        device, vs, outline_embedded::outline_on_no_hover_ps_dxil, outline_embedded::outline_on_no_hover_ps_dxil_len);
-    g_gpu.pipe_on_no_hover_quad = create_in_place_pipeline(
-        device, vs, outline_embedded::outline_on_no_hover_quad_ps_dxil,
-        outline_embedded::outline_on_no_hover_quad_ps_dxil_len);
-    g_gpu.pipe_on_hover = create_in_place_pipeline(
-        device, vs, outline_embedded::outline_on_hover_ps_dxil, outline_embedded::outline_on_hover_ps_dxil_len);
-    g_sdl_release_shader(device, vs);
-
-    if (!g_gpu.pipe_off_hover || !g_gpu.pipe_on_no_hover || !g_gpu.pipe_on_no_hover_quad || !g_gpu.pipe_on_hover) {
-        release_gpu_cache();
-        g_gpu.device = device;
-        g_gpu.build_attempted = 1u;
-        log_msg(DT_LOG_WARN, "Failed to create optimized outline pipelines; falling back to stock pass");
-        return false;
+    g_gpu.pipe_attempted[idx] = 1u;
+    const uint8_t* ps_code = nullptr;
+    uint32_t ps_len = 0u;
+    switch (slot) {
+        case dt_outline::OutlinePipeSlot::OffHover:
+            ps_code = outline_embedded::outline_off_hover_ps_dxil;
+            ps_len = outline_embedded::outline_off_hover_ps_dxil_len;
+            break;
+        case dt_outline::OutlinePipeSlot::OnNoHover:
+            ps_code = outline_embedded::outline_on_no_hover_ps_dxil;
+            ps_len = outline_embedded::outline_on_no_hover_ps_dxil_len;
+            break;
+        case dt_outline::OutlinePipeSlot::OnNoHoverQuad:
+            ps_code = outline_embedded::outline_on_no_hover_quad_ps_dxil;
+            ps_len = outline_embedded::outline_on_no_hover_quad_ps_dxil_len;
+            break;
+        case dt_outline::OutlinePipeSlot::OnHover:
+            ps_code = outline_embedded::outline_on_hover_ps_dxil;
+            ps_len = outline_embedded::outline_on_hover_ps_dxil_len;
+            break;
+        default:
+            return nullptr;
     }
 
-    g_gpu.ready = 1u;
-    log_msg(DT_LOG_INFO, "Optimized SM 6.2 in-place outline pipelines ready (Paths 0-3 active)");
-    return true;
+    g_gpu.pipes[idx] = create_in_place_pipeline(device, g_gpu.fullscreen_vs, ps_code, ps_len);
+    if (!g_gpu.pipes[idx]) {
+        log_msg(DT_LOG_WARN, "Failed to create lazy SM 6.2 outline pipeline; falling back to stock pass");
+        return nullptr;
+    }
+    if (!g_gpu.logged_ready) {
+        g_gpu.logged_ready = 1u;
+        log_msg(DT_LOG_INFO, "Optimized SM 6.2 in-place outline pipelines active (lazy single-path PSO compile)");
+    }
+    return g_gpu.pipes[idx];
 }
 
 void log_stats_snapshot() {
@@ -776,25 +795,30 @@ void WIN_ABI outline_pass_hook(void* renderer, void* cmd, void* target,
     const bool has_hover = (state.force_hover_diag != 0u) || dt_outline::view_has_hover_or_aimdot(view_floats);
     const float view_alpha = view_floats ? view_floats[dt_outline::kViewOutlineAlphaIndex] : 0.0f;
 
-    // Avoid creating GPU pipelines on the Path 0 pure bypass fast path.
+    // Determine the tentative route first, then lazily compile ONLY the single SM 6.2 PSO
+    // required by the active path (zero pipeline compile on BypassSwap / Stock / Heavy Editorial).
     const bool heavy_active = is_heavy_outline_polish_active();
-    bool pipes_ready = (g_gpu.ready != 0u && g_gpu.device == device);
-    const bool needs_opt_pipe = (state.opt_enabled != 0u && targets_valid
-                                 && (has_hover || (state.disabled == 0u && view_alpha > 0.0f
-                                                   && !heavy_active)));
-    if (needs_opt_pipe && !pipes_ready)
-        pipes_ready = ensure_gpu_pipelines(device, supports_dxil);
-
-    const dt_outline::OutlineRouteInputs route_in{
+    const float outline_width = view_floats ? view_floats[dt_outline::kViewOutlineWidthIndex] : 0.0f;
+    dt_outline::OutlineRouteInputs route_in{
         state.disabled != 0u,
         state.opt_enabled != 0u,
         heavy_active,
         targets_valid,
-        pipes_ready,
+        true,
         has_hover,
         view_alpha,
     };
-    const dt_outline::OutlinePassRoute route = dt_outline::select_outline_route(route_in);
+    dt_outline::OutlinePassRoute route = dt_outline::select_outline_route(route_in);
+    const dt_outline::OutlinePipeSlot needed_slot = dt_outline::select_outline_pipe_slot(
+        route, outline_width, render_w, render_h);
+    void* active_pipe = nullptr;
+    if (needed_slot != dt_outline::OutlinePipeSlot::None) {
+        active_pipe = ensure_outline_pipeline(device, supports_dxil, needed_slot);
+        if (!active_pipe) {
+            route_in.pipelines_ready = false;
+            route = dt_outline::select_outline_route(route_in);
+        }
+    }
 
     switch (route) {
         case dt_outline::OutlinePassRoute::BypassSwap: {
@@ -813,25 +837,22 @@ void WIN_ABI outline_pass_hook(void* renderer, void* cmd, void* target,
             ++state.off_hover_calls;
             ++state.muted_calls;
             run_in_place_outline_pass(renderer, cmd, lit_tex, nd_tex, point_sampler,
-                                      g_gpu.pipe_off_hover, view_floats, render_w, render_h,
+                                      active_pipe, view_floats, render_w, render_h,
                                       is_mirror_pass, !IsMirrorSite);
             return;
         case dt_outline::OutlinePassRoute::OnNoHoverInPlace: {
             ++state.on_no_hover_calls;
-            const bool use_quad = dt_outline::should_use_quad_fast_pipeline(
-                route, view_floats[dt_outline::kViewOutlineWidthIndex], render_w, render_h);
-            if (use_quad)
+            if (needed_slot == dt_outline::OutlinePipeSlot::OnNoHoverQuad)
                 ++state.quad_fast_calls;
-            void* pipe = use_quad ? g_gpu.pipe_on_no_hover_quad : g_gpu.pipe_on_no_hover;
             run_in_place_outline_pass(renderer, cmd, lit_tex, nd_tex, point_sampler,
-                                      pipe, view_floats, render_w, render_h,
+                                      active_pipe, view_floats, render_w, render_h,
                                       is_mirror_pass, !IsMirrorSite);
             return;
         }
         case dt_outline::OutlinePassRoute::OnHoverInPlace:
             ++state.on_hover_calls;
             run_in_place_outline_pass(renderer, cmd, lit_tex, nd_tex, point_sampler,
-                                      g_gpu.pipe_on_hover, view_floats, render_w, render_h,
+                                      active_pipe, view_floats, render_w, render_h,
                                       is_mirror_pass, !IsMirrorSite);
             return;
         case dt_outline::OutlinePassRoute::StockMuted: {

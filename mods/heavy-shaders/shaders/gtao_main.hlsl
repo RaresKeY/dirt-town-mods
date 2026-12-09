@@ -22,8 +22,9 @@ cbuffer GtaoCB : register(b0, space2)
     float2 invFullSize;
     float4 projParams;  // (p00, p11, p02, p12)
     float4 invProj;     // (1/p00, 1/p11, p02/p00, p12/p11)
-    float4 sunViewDir;  // xyz = normalized sun dir in view space, w = sliceCount (2 or 3)
-    float4 aoParams;    // x = worldRadius (1.30), y = maxScreenPx (44.0), z = contactMaxDist (0.45), w = frameIndex
+    float4 sunViewDir;    // xyz = normalized sun dir in view space, w = sliceCount (2 or 3)
+    float4 aoParams;      // x = worldRadius (1.30), y = maxScreenPx (44.0), z = contactMaxDist (0.45), w = frameIndex
+    float4 contactParams; // x = contactMaxZ (0/32/56/72 m), y = fadeStart, z = invFadeSpan, w = 0
 };
 
 static const float kPi = 3.14159265359;
@@ -222,7 +223,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float contact = 1.0;
     float3 L = sunViewDir.xyz;
     float NdotL = dot(N, L);
-    if (NdotL > 0.03 && linearZ < 72.0)
+    if (contactParams.x > 0.1 && NdotL > 0.03 && linearZ < contactParams.x)
     {
         float maxDist = aoParams.z;
         float bias = 0.012 + 0.004 * linearZ;
@@ -252,7 +253,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 }
             }
         }
-        float distFade = 1.0 - saturate((linearZ - 45.0) / 25.0);
+        float distFade = 1.0 - saturate((linearZ - contactParams.y) * contactParams.z);
         contact = 1.0 - maxOcc * distFade;
     }
 

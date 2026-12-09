@@ -13,3 +13,5 @@ EXPORTS
     VirtualFree
     QueryPerformanceCounter
     QueryPerformanceFrequency
+    CreateThread
+    WaitForSingleObject

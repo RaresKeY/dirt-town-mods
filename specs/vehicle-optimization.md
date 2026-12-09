@@ -29,8 +29,9 @@ Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and ca
 - **Header (32 B, little-endian `<4s7I`)**: `magic = "DTBK"`, `version`, `width`, `height`, `layers` (`1..248`), `mip_levels`, `format`, `reserved`:
   - `version = 1`, `format = 4` (`SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM`): `mw * mh * 4` B/mip.
   - `version = 2`, `format = 18` (`SDL_GPU_TEXTUREFORMAT_BC7_RGBA_UNORM`): `((max(1,mw)+3)/4) * ((max(1,mh)+3)/4) * 16` B/mip; base `width`/`height` must be multiples of 4, and `SDL_GPUTextureTransferInfo` strides align `pixels_per_row`/`rows_per_layer` to 4-texel block boundaries while passing logical `mw x mh` in `SDL_GPUTextureRegion`.
-- **Batched Zero-Stall Upload & Lazy VRAM**:
+- **Batched Zero-Stall Upload, Quality-Tiered Samplers & Lazy VRAM**:
   - Streams layers in chunks up to a `64 MiB` staging budget (`<= 64 MiB` atlases upload in 1 command buffer with **zero** `SDL_WaitForGPUIdle` calls; larger atlases wait only between chunks).
+  - Pre-creates 4 clamp-linear anisotropy samplers (`2× / 4× / 8× / 16×`) for `vehicles_baked.dtbak` indexed live by `Renderer::quality_preset` (`lod_ctrl.last_quality_preset`) in both `"dt.vehicle_opt"` `get_baked_binding` and standalone `bind_pipeline_hook`.
   - Never uploaded when disabled (`enabled = false` or `baked_bevels = false`); toggling either On live schedules lazy upload safely at the next `SDL_BeginGPURenderPass` boundary (outside any render pass).
 
 ## 3. 16-Player Adaptive LOD Controller & Cab-Mirror Safeguard
@@ -39,7 +40,7 @@ Provides 16-player density-adaptive LOD scaling on stock `.coarse` meshes and ca
 - A third SEH-annotated wrapping trampoline (`dt_vopt_mesh_draw_mirror`) hooks the cab-mirror `MeshDraw` call site (`0xC11F95` on `27184849`, `0xBCC685` on `27140130`, gated on non-zero RVA). Because stock `MeshDraw` bypasses `coarse_m`/`coarse_far_m` when `is_mirror_pass != 0`, `dt_vopt_mirror_pre`/`dt_vopt_mirror_post` temporarily set and restore `Renderer::debug_flags` bit 19 (`+0x8CF0` / `+0x8C90`, Force LOD0) whenever `Enabled = Off` or `LOD Mode = Stock (LOD0 Only)` with concatenated multi-LOD mod meshes loaded, preserving any caller-set bit 19.
 - Reads `World::draws` (`DrawRec` stride `0x120`, `type == 3` at `+0x6C`, unique non-zero `group_id` at `+0x98`, capped at `16,384` records using a 512 B stack bitset) once per main frame and updates `Renderer` fields `coarse_m[4]` (`+0x614`), `coarse_far_m[4]` (`+0x624`), and `coarse_shadow[4]` (`+0x634`) for all 4 quality presets (`quality_preset` at `+0x870`).
 - **LOD Modes**:
-  - `Auto (16p Dynamic)` (default): 4 vehicle-density tiers (`<= 4`, `5..10`, `11..16`, `17+` active vehicles) with a 2-vehicle downgrade deadband (`[3..4]`, `[9..10]`, `[15..16]`) and `30`-frame dwell/hold hysteresis so LODs never oscillate as vehicles enter or leave the scene.
+  - `Auto (16p Dynamic)` (default): 4 vehicle-density tiers (`<= 4`, `5..10`, `11..16`, `17+` active vehicles) with a 2-vehicle downgrade deadband (`[3..4]`, `[9..10]`, `[15..16]`) and `30`-frame dwell/hold hysteresis so LODs never oscillate as vehicles enter or leave the scene. Tier 0 (`<= 4` vehicles, solo / light play) preserves 100% stock far distances (`80 / 120 / 160 / 240 m`) and Ultra shadow `LOD1` (`{2, 2, 2, 1}`), while Tiers 1–3 (`45..130 m`, `24..52 m`, `16..28 m`) scale smoothly for co-op and 16-player fleets.
   - `Balanced`: fixed quality-scaled distances (`4.5/6/8/10 m` LOD1, `38/50/65/80 m` LOD2, shadow `2`).
   - `Performance (16p Max)`: fixed aggressive distances (`3.5/4/4.5/5 m` LOD1, `16/22/26/30 m` LOD2, shadow `2`).
   - `Stock (LOD0 Only)` / `Enabled = Off`: restores captured stock distances when vanilla meshes are loaded, or forces Stock LOD0 (`coarse_m = 10000 m`, `coarse_far_m = 20000 m`, `coarse_shadow = 0`, plus cab-mirror bit-19 guard) when concatenated multi-LOD mod meshes are resident so toggling Off live immediately renders pristine Stock LOD0 in both main and mirror passes.

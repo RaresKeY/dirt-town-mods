@@ -128,12 +128,12 @@ constexpr LodTableValues kStockDefaultLodValues = {
 };
 
 constexpr LodTableValues kAutoTierTables[4] = {
-    // Tier 0 (<= 4 vehicles): gentle quality-scaled distances
-    {{6.0f, 8.0f, 10.0f, 14.0f}, {55.0f, 75.0f, 100.0f, 130.0f}, {2, 2, 2, 2}},
+    // Tier 0 (<= 4 vehicles, solo / light play): match stock far distances & Ultra shadow LOD1!
+    {{6.0f, 8.0f, 10.0f, 14.0f}, {80.0f, 120.0f, 160.0f, 240.0f}, {2, 2, 2, 1}},
     // Tier 1 (5..10 vehicles): medium co-op
-    {{4.5f, 6.0f, 7.5f, 9.0f}, {35.0f, 45.0f, 55.0f, 65.0f}, {2, 2, 2, 2}},
+    {{4.5f, 6.0f, 7.5f, 10.0f}, {45.0f, 65.0f, 95.0f, 130.0f}, {2, 2, 2, 2}},
     // Tier 2 (11..16 vehicles): 16-player active site
-    {{4.0f, 4.5f, 5.5f, 6.5f}, {22.0f, 28.0f, 35.0f, 40.0f}, {2, 2, 2, 2}},
+    {{4.0f, 4.5f, 5.5f, 6.5f}, {24.0f, 32.0f, 42.0f, 52.0f}, {2, 2, 2, 2}},
     // Tier 3 (17+ vehicles): mega-fleet
     {{3.5f, 4.0f, 4.5f, 5.0f}, {16.0f, 20.0f, 24.0f, 28.0f}, {2, 2, 2, 2}},
 };

@@ -37,7 +37,6 @@ def build_plugin_dll(output_dll: Path) -> Path:
         k32_lib = work / "kernel32.lib"
         core_obj = work / "material_core.obj"
         rt_obj = work / "material_runtime.obj"
-        cap_obj = work / "capture-renderer.obj"
 
         subprocess.run(
             ["llvm-dlltool", "-m", "i386:x86-64", "-d", str(SRC_DIR / "kernel32.def"), "-l", str(k32_lib)],
@@ -55,18 +54,11 @@ def build_plugin_dll(output_dll: Path) -> Path:
         subprocess.run([*cxx_flags, "-c", str(SRC_DIR / "material_runtime.cpp"), "-o", str(rt_obj)], check=True)
         subprocess.run(
             [
-                "clang", "--target=x86_64-pc-windows-msvc",
-                "-c", str(SRC_DIR / "capture-renderer.S"), "-o", str(cap_obj),
-            ],
-            check=True,
-        )
-        subprocess.run(
-            [
                 "lld-link", "/dll", "/entry:DllMain", "/nodefaultlib",
                 "/subsystem:windows", "/opt:ref", "/opt:icf",
                 "/machine:x64", "/timestamp:0",
                 f"/out:{output_dll}",
-                str(core_obj), str(rt_obj), str(cap_obj), str(k32_lib),
+                str(core_obj), str(rt_obj), str(k32_lib),
             ],
             check=True,
         )

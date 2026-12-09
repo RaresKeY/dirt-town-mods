@@ -3,12 +3,19 @@
  *
  * Computes per-vertex geometric metadata (GeoVert8, 8 B/vert) for every uploaded mesh VB+IB:
  *   1. Quantized spatial welding (0.5 mm grid) across hard-edge split vertices
- *   2. Triangle deduplication (cyclic winding) & area-weighted smooth bent normals
+ *   2. Triangle deduplication (cyclic winding) & side-separated half-edge manifold welding
  *   3. Undirected welded edge dihedral analysis: signed convex outer ridges vs concave creases
  *   4. Distinct face-plane tracking per welded vertex -> 3-face sharp outer corner boost
  *   5. 2-ring inward geodesic propagation (~2-10 cm past ink outlines via exp(-edge_len / 0.065))
- *   6. Crevice cavity AO combining concave dihedral, 1-ring crevice bleed, normal divergence & underbody rest occlusion
+ *      iterating a compact active-edge list (zero O(edge_cap) empty-slot scans!)
+ *   6. Crevice cavity AO combining concave dihedral, 1-ring crevice bleed, normal divergence & underbody occlusion
  *   7. Normalized rest-pose local height (0 = mesh bottom, 255 = mesh top)
+ *
+ * Performance & Memory:
+ *   - GeoBakeScratch: persistent reusable scratch arena with generation-stamped hash tables
+ *     (eliminates ~396 VirtualAlloc/VirtualFree syscalls and ~90 MB/mesh redundant zeroing)
+ *   - GeoBakeCache: bounded content-hash (FNV-1a 64-bit) CPU cache (64 entries / 48 MiB)
+ *     deduplicating identical meshes and surviving Main Menu -> World reloads at 0 ms bake cost.
  *
  * Zero CRT / zero STL / zero heap leaks: uses injectable VirtualAlloc/VirtualFree (or malloc/free in tests).
  */
@@ -91,11 +98,9 @@ inline float fast_exp_neg(float x) {
         return 1.0f;
     if (x <= -20.0f)
         return 0.0f;
-    // exp(x) = 2^(x * log2(e)) = 2^(-k) * 2^f with f in [-1, 0]
     const float y = x * 1.4426950408889634f;
-    const int32_t k = static_cast<int32_t>(-y); // >= 0
-    const float f = y + static_cast<float>(k);  // in (-1, 0]
-    // 2^f on [-1, 0] via degree-4 Taylor around 0 (ln2 = 0.69314718):
+    const int32_t k = static_cast<int32_t>(-y);
+    const float f = y + static_cast<float>(k);
     const float t = f * 0.6931471805599453f;
     const float p = 1.0f + t * (1.0f + t * (0.5f + t * (0.16666667f + t * 0.04166667f)));
     if (k >= 30)
@@ -128,6 +133,10 @@ inline uint32_t next_pow2(uint32_t v) {
     v |= v >> 8;
     v |= v >> 16;
     return v + 1u;
+}
+
+inline size_t align16(size_t n) {
+    return (n + 15u) & ~static_cast<size_t>(15u);
 }
 
 inline uint64_t mix64(uint64_t x) {
@@ -170,45 +179,30 @@ inline void zero_mem(void* p, size_t n) {
         b[i] = 0u;
 }
 
-template <typename T>
-struct ScratchArray {
-    T* ptr = nullptr;
-    GeoFreeFn free_fn = nullptr;
-
-    ScratchArray() = default;
-    ScratchArray(const ScratchArray&) = delete;
-    ScratchArray& operator=(const ScratchArray&) = delete;
-
-    bool alloc(size_t count, GeoAllocFn a, GeoFreeFn f) {
-        if (!a || !f || count == 0u)
-            return false;
-        const size_t bytes = count * sizeof(T);
-        if (bytes / sizeof(T) != count)
-            return false;
-        ptr = static_cast<T*>(a(bytes));
-        if (!ptr)
-            return false;
-        free_fn = f;
-        zero_mem(ptr, bytes);
-        return true;
+inline void copy_mem(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    size_t i = 0;
+    const size_t n8 = n & ~static_cast<size_t>(7u);
+    for (; i < n8; i += 8u) {
+        uint64_t v = 0u;
+        __builtin_memcpy(&v, s + i, 8u);
+        __builtin_memcpy(d + i, &v, 8u);
     }
-
-    ~ScratchArray() {
-        if (ptr && free_fn)
-            free_fn(ptr);
-    }
-};
+    for (; i < n; ++i)
+        d[i] = s[i];
+}
 
 struct WeldBucket {
     int32_t qx, qy, qz;
     uint32_t weld_id;
-    uint32_t used;
+    uint32_t gen;
 };
 
 struct TriBucket {
     uint32_t a, b, c;
     uint32_t ia, ib, ic;
-    uint32_t used;
+    uint32_t gen;
 };
 
 struct CompactTri {
@@ -221,6 +215,7 @@ struct CompactTri {
 struct HeSlot {
     uint32_t u, v;
     uint32_t head; // 1-based index into HeNode array; 0 = empty
+    uint32_t gen;
 };
 
 struct HeNode {
@@ -233,12 +228,15 @@ struct HeNode {
 
 struct EdgeBucket {
     uint32_t u, v;
-    Vec3 n0;
-    Vec3 c0;
-    float edge_len;
-    uint8_t count;
-    uint8_t used;
-    uint8_t pad[2];
+    uint32_t tid_flag; // low 31 bits = first triangle id; bit 31 set once >= 2 faces share this edge
+    uint32_t gen;
+};
+static_assert(sizeof(EdgeBucket) == 16);
+
+struct ActiveEdge {
+    uint32_t u, v;
+    float atten_c;  // exp(-edge_len / 0.065)
+    float atten_ao; // exp(-edge_len / 0.080) * 0.50
 };
 
 struct WeldAccum {
@@ -296,12 +294,183 @@ inline float compute_3face_corner_vol(const WeldAccum& wa) {
     return clamp_f(best, 0.0f, 1.0f);
 }
 
+struct ReusableBuf {
+    void* ptr = nullptr;
+    size_t cap_bytes = 0u;
+
+    void release(GeoFreeFn free_fn) {
+        if (ptr && free_fn)
+            free_fn(ptr);
+        ptr = nullptr;
+        cap_bytes = 0u;
+    }
+
+    bool ensure(size_t need_bytes, bool zero_on_alloc, bool alloc_returns_zeroed,
+                GeoAllocFn alloc_fn, GeoFreeFn free_fn) {
+        if (need_bytes == 0u)
+            return false;
+        if (ptr && cap_bytes >= need_bytes)
+            return true;
+        if (!alloc_fn || !free_fn)
+            return false;
+        void* next = alloc_fn(need_bytes);
+        if (!next)
+            return false;
+        if (zero_on_alloc && !alloc_returns_zeroed)
+            zero_mem(next, need_bytes);
+        if (ptr)
+            free_fn(ptr);
+        ptr = next;
+        cap_bytes = need_bytes;
+        return true;
+    }
+};
+
 } // namespace geo_detail
+
+// Persistent reusable scratch arena across mesh bakes; call release(free_fn) on DestroyGPUDevice.
+struct GeoBakeScratch {
+    geo_detail::ReusableBuf weld_tbl;
+    geo_detail::ReusableBuf tri_tbl;
+    geo_detail::ReusableBuf he_slots;
+    geo_detail::ReusableBuf edge_tbl;
+    geo_detail::ReusableBuf work_buf; // overlapping Phase 1+2 and Phase 3+4 scratch
+    uint32_t gen = 0u;
+    bool alloc_returns_zeroed = false; // true for Windows VirtualAlloc, false for malloc
+
+    void release(GeoFreeFn free_fn) {
+        weld_tbl.release(free_fn);
+        tri_tbl.release(free_fn);
+        he_slots.release(free_fn);
+        edge_tbl.release(free_fn);
+        work_buf.release(free_fn);
+        gen = 0u;
+    }
+};
+
+// Fast 2-lane 64-bit word-strided FNV-1a content hash for GeoBakeCache keying.
+inline uint64_t geo_content_hash64(const void* data, size_t bytes, uint64_t seed = 14695981039346656037ull) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    uint64_t h0 = seed ^ (static_cast<uint64_t>(bytes) * 0x9E3779B185EBCA87ull);
+    uint64_t h1 = (seed ^ 0xA0761D6478BD642Full) + static_cast<uint64_t>(bytes);
+    size_t i = 0u;
+    const size_t n16 = bytes & ~static_cast<size_t>(15u);
+    for (; i < n16; i += 16u) {
+        uint64_t w0 = 0u, w1 = 0u;
+        __builtin_memcpy(&w0, p + i, 8u);
+        __builtin_memcpy(&w1, p + i + 8u, 8u);
+        h0 = (h0 ^ w0) * 1099511628211ull;
+        h1 = (h1 ^ w1) * 1099511628211ull;
+    }
+    uint64_t h = h0 ^ (h1 * 0x9E3779B185EBCA87ull);
+    for (; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    return h;
+}
+
+// Bounded LRU CPU cache for baked GeoVert8 buffers across duplicate meshes & Menu -> World reloads.
+struct GeoBakeCache {
+    static constexpr uint32_t kMaxEntries = 64u;
+    static constexpr size_t kMaxTotalBytes = 48u * 1024u * 1024u; // 48 MiB cap
+
+    struct Entry {
+        uint64_t vb_hash;
+        uint64_t ib_hash;
+        uint32_t vert_count;
+        uint32_t idx_count;
+        uint32_t geo_bytes;
+        uint32_t last_tick;
+        GeoVert8* data;
+    };
+
+    Entry entries[kMaxEntries]{};
+    uint32_t count = 0u;
+    uint32_t clock = 0u;
+    size_t total_bytes = 0u;
+
+    void clear(GeoFreeFn free_fn) {
+        for (uint32_t i = 0; i < kMaxEntries; ++i) {
+            if (entries[i].data && free_fn)
+                free_fn(entries[i].data);
+            entries[i] = {};
+        }
+        count = 0u;
+        clock = 0u;
+        total_bytes = 0u;
+    }
+
+    const GeoVert8* lookup(uint64_t vb_hash, uint64_t ib_hash,
+                           uint32_t vert_count, uint32_t idx_count) {
+        for (uint32_t i = 0; i < kMaxEntries; ++i) {
+            Entry& e = entries[i];
+            if (e.data && e.vb_hash == vb_hash && e.ib_hash == ib_hash
+                && e.vert_count == vert_count && e.idx_count == idx_count) {
+                e.last_tick = ++clock;
+                return e.data;
+            }
+        }
+        return nullptr;
+    }
+
+    // Takes ownership of a copy allocated via alloc_fn (caller retains ownership of src_data).
+    bool insert_copy(uint64_t vb_hash, uint64_t ib_hash,
+                     uint32_t vert_count, uint32_t idx_count,
+                     const GeoVert8* src_data, uint32_t geo_bytes,
+                     GeoAllocFn alloc_fn, GeoFreeFn free_fn) {
+        if (!src_data || geo_bytes == 0u || geo_bytes > kMaxTotalBytes || !alloc_fn || !free_fn)
+            return false;
+        if (lookup(vb_hash, ib_hash, vert_count, idx_count) != nullptr)
+            return true;
+
+        // Evict LRU entries until both entry-count and byte-budget caps have room.
+        while (count >= kMaxEntries || (total_bytes + geo_bytes > kMaxTotalBytes && count > 0u)) {
+            uint32_t victim = kMaxEntries;
+            uint32_t oldest = 0xFFFFFFFFu;
+            for (uint32_t i = 0; i < kMaxEntries; ++i) {
+                if (entries[i].data && entries[i].last_tick <= oldest) {
+                    oldest = entries[i].last_tick;
+                    victim = i;
+                }
+            }
+            if (victim >= kMaxEntries)
+                break;
+            free_fn(entries[victim].data);
+            total_bytes -= entries[victim].geo_bytes;
+            entries[victim] = {};
+            --count;
+        }
+
+        uint32_t slot = kMaxEntries;
+        for (uint32_t i = 0; i < kMaxEntries; ++i) {
+            if (!entries[i].data) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= kMaxEntries)
+            return false;
+
+        auto* copy = static_cast<GeoVert8*>(alloc_fn(geo_bytes));
+        if (!copy)
+            return false;
+        geo_detail::copy_mem(copy, src_data, geo_bytes);
+        entries[slot] = {vb_hash, ib_hash, vert_count, idx_count, geo_bytes, ++clock, copy};
+        ++count;
+        total_bytes += geo_bytes;
+        return true;
+    }
+};
 
 inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
                                const uint32_t* indices, uint32_t idx_count,
                                GeoVert8* out_verts,
-                               GeoAllocFn alloc_fn, GeoFreeFn free_fn) {
+                               GeoAllocFn alloc_fn, GeoFreeFn free_fn,
+                               GeoBakeScratch* external_scratch) {
     using namespace geo_detail;
 
     if (!verts_raw || !indices || !out_verts || !alloc_fn || !free_fn)
@@ -309,34 +478,94 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
     if (vert_count == 0u || vert_count > 524288u || idx_count < 3u)
         return false;
 
+    GeoBakeScratch local_scratch{};
+    GeoBakeScratch* sc = external_scratch ? external_scratch : &local_scratch;
+    struct LocalGuard {
+        GeoBakeScratch* owned;
+        GeoFreeFn fn;
+        ~LocalGuard() {
+            if (owned)
+                owned->release(fn);
+        }
+    } local_guard{external_scratch ? nullptr : &local_scratch, free_fn};
+
     const uint32_t raw_tris = idx_count / 3u;
     const uint32_t max_tris = raw_tris > 524288u ? 524288u : raw_tris;
 
-    // 1. Spatial 0.5 mm vertex welding table + per-vertex position-weld index mapping.
+    // Advance generation counter for O(1) zero-cost hash table invalidation across bakes.
+    uint32_t cur_gen = ++sc->gen;
+    if (cur_gen == 0u) {
+        if (sc->weld_tbl.ptr) zero_mem(sc->weld_tbl.ptr, sc->weld_tbl.cap_bytes);
+        if (sc->tri_tbl.ptr)  zero_mem(sc->tri_tbl.ptr,  sc->tri_tbl.cap_bytes);
+        if (sc->he_slots.ptr) zero_mem(sc->he_slots.ptr, sc->he_slots.cap_bytes);
+        if (sc->edge_tbl.ptr) zero_mem(sc->edge_tbl.ptr, sc->edge_tbl.cap_bytes);
+        cur_gen = ++sc->gen;
+    }
+
     const uint32_t weld_cap = next_pow2(vert_count * 2u);
     const uint32_t weld_mask = weld_cap - 1u;
+    const uint32_t tri_cap = next_pow2(max_tris * 2u);
+    const uint32_t tri_mask = tri_cap - 1u;
+    const uint32_t he_cap = next_pow2(max_tris * 4u);
+    const uint32_t he_mask = he_cap - 1u;
+    const uint32_t edge_cap = next_pow2(max_tris * 4u);
+    const uint32_t edge_mask = edge_cap - 1u;
+    const uint32_t max_he_nodes = max_tris * 3u + 1u;
+    const uint32_t max_active_edges = max_tris * 3u;
 
-    ScratchArray<uint32_t> v_to_weld;
-    ScratchArray<CompactTri> valid_tris;
+    // Compute overlapping Phase 1+2 and Phase 3+4 work_buf footprint.
+    const size_t off_v_to_weld  = 0u;
+    const size_t off_valid_tris = align16(off_v_to_weld + static_cast<size_t>(vert_count) * sizeof(uint32_t));
+    const size_t base_shared    = align16(off_valid_tris + static_cast<size_t>(max_tris) * sizeof(CompactTri));
+
+    // Phase 1+2 slice
+    const size_t off_v_to_pos   = base_shared;
+    const size_t off_pos_coords = align16(off_v_to_pos   + static_cast<size_t>(vert_count) * sizeof(uint32_t));
+    const size_t off_he_nodes   = align16(off_pos_coords + static_cast<size_t>(vert_count) * sizeof(Vec3));
+    const size_t off_v_parent   = align16(off_he_nodes   + static_cast<size_t>(max_he_nodes) * sizeof(HeNode));
+    const size_t off_root_to_sw = align16(off_v_parent   + static_cast<size_t>(vert_count) * sizeof(uint32_t));
+    const size_t phase12_bytes  = align16(off_root_to_sw + static_cast<size_t>(vert_count) * sizeof(uint32_t));
+
+    // Phase 3+4 upper-bound slice (weld_count <= vert_count)
+    const size_t off_welds_max  = base_shared;
+    const size_t off_aedges_max = align16(off_welds_max  + static_cast<size_t>(vert_count) * sizeof(WeldAccum));
+    const size_t off_c3_max     = align16(off_aedges_max + static_cast<size_t>(max_active_edges) * sizeof(ActiveEdge));
+    const size_t off_ca_max     = align16(off_c3_max     + static_cast<size_t>(vert_count) * sizeof(float));
+    const size_t off_cb_max     = align16(off_ca_max     + static_cast<size_t>(vert_count) * sizeof(float));
+    const size_t off_cp_max     = align16(off_cb_max     + static_cast<size_t>(vert_count) * sizeof(float));
+    const size_t off_bu_max     = align16(off_cp_max     + static_cast<size_t>(vert_count) * sizeof(float));
+    const size_t phase34_bytes  = align16(off_bu_max     + static_cast<size_t>(vert_count) * sizeof(Vec3));
+    const size_t need_work      = phase12_bytes > phase34_bytes ? phase12_bytes : phase34_bytes;
+
+    const bool z_alloc = sc->alloc_returns_zeroed;
+    if (!sc->work_buf.ensure(need_work, false, z_alloc, alloc_fn, free_fn)
+        || !sc->weld_tbl.ensure(static_cast<size_t>(weld_cap) * sizeof(WeldBucket), true, z_alloc, alloc_fn, free_fn)
+        || !sc->tri_tbl.ensure(static_cast<size_t>(tri_cap) * sizeof(TriBucket), true, z_alloc, alloc_fn, free_fn)
+        || !sc->he_slots.ensure(static_cast<size_t>(he_cap) * sizeof(HeSlot), true, z_alloc, alloc_fn, free_fn)
+        || !sc->edge_tbl.ensure(static_cast<size_t>(edge_cap) * sizeof(EdgeBucket), true, z_alloc, alloc_fn, free_fn)) {
+        return false;
+    }
+
+    auto* work = static_cast<uint8_t*>(sc->work_buf.ptr);
+    auto* v_to_weld  = reinterpret_cast<uint32_t*>(work + off_v_to_weld);
+    auto* valid_tris = reinterpret_cast<CompactTri*>(work + off_valid_tris);
+    auto* weld_tbl   = static_cast<WeldBucket*>(sc->weld_tbl.ptr);
+    auto* tri_tbl    = static_cast<TriBucket*>(sc->tri_tbl.ptr);
+    auto* he_slots   = static_cast<HeSlot*>(sc->he_slots.ptr);
+    auto* edge_tbl   = static_cast<EdgeBucket*>(sc->edge_tbl.ptr);
+
     uint32_t valid_tri_count = 0u;
     uint32_t weld_count = 0u;
     float min_y = 1e30f;
     float max_y = -1e30f;
 
-    if (!v_to_weld.alloc(vert_count, alloc_fn, free_fn)
-        || !valid_tris.alloc(max_tris, alloc_fn, free_fn)) {
-        return false;
-    }
-
+    // 1. Spatial 0.5 mm vertex welding + 2. Side-separated half-edge manifold welding.
     {
-        ScratchArray<WeldBucket> weld_tbl;
-        ScratchArray<uint32_t> v_to_pos;
-        ScratchArray<Vec3> pos_coords;
-        if (!weld_tbl.alloc(weld_cap, alloc_fn, free_fn)
-            || !v_to_pos.alloc(vert_count, alloc_fn, free_fn)
-            || !pos_coords.alloc(vert_count, alloc_fn, free_fn)) {
-            return false;
-        }
+        auto* v_to_pos   = reinterpret_cast<uint32_t*>(work + off_v_to_pos);
+        auto* pos_coords = reinterpret_cast<Vec3*>(work + off_pos_coords);
+        auto* he_nodes   = reinterpret_cast<HeNode*>(work + off_he_nodes);
+        auto* v_parent   = reinterpret_cast<uint32_t*>(work + off_v_parent);
+        auto* root_to_sw = reinterpret_cast<uint32_t*>(work + off_root_to_sw);
 
         uint32_t pos_weld_count = 0u;
         for (uint32_t v = 0; v < vert_count; ++v) {
@@ -354,15 +583,15 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
             uint32_t slot = static_cast<uint32_t>(hash_pos_key(qx, qy, qz)) & weld_mask;
             uint32_t wid = 0u;
             for (uint32_t probe = 0; probe < weld_cap; ++probe) {
-                WeldBucket& b = weld_tbl.ptr[slot];
-                if (!b.used) {
+                WeldBucket& b = weld_tbl[slot];
+                if (b.gen != cur_gen) {
                     wid = pos_weld_count++;
                     b.qx = qx;
                     b.qy = qy;
                     b.qz = qz;
                     b.weld_id = wid;
-                    b.used = 1u;
-                    pos_coords.ptr[wid] = {px, py, pz};
+                    b.gen = cur_gen;
+                    pos_coords[wid] = {px, py, pz};
                     break;
                 }
                 if (b.qx == qx && b.qy == qy && b.qz == qz) {
@@ -371,37 +600,12 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
                 }
                 slot = (slot + 1u) & weld_mask;
             }
-            v_to_pos.ptr[v] = wid;
+            v_to_pos[v] = wid;
+            v_parent[v] = v;
         }
 
         if (pos_weld_count == 0u)
             return false;
-
-        // 2. Directed cyclic triangle deduplication + side-separated half-edge manifold welding.
-        //    Double-sided zero-thickness / back-to-back meshes (e.g. loader buckets, fenders, shields)
-        //    emit both (a,b,c) (+N) and reversed-winding twin (a,c,b) (-N) at identical positions.
-        //    Pairing opposite directed half-edges (u->v) <-> (v->u) while skipping reversed twins
-        //    (w_nb == w_opp) and 180-deg thin-wall folds keeps outer and inner shells strictly disjoint.
-        const uint32_t tri_cap = next_pow2(max_tris * 2u);
-        const uint32_t tri_mask = tri_cap - 1u;
-        const uint32_t he_cap = next_pow2(max_tris * 4u);
-        const uint32_t he_mask = he_cap - 1u;
-
-        ScratchArray<TriBucket> tri_tbl;
-        ScratchArray<HeSlot> he_slots;
-        ScratchArray<HeNode> he_nodes;
-        ScratchArray<uint32_t> v_parent;
-        ScratchArray<uint32_t> root_to_sw;
-        if (!tri_tbl.alloc(tri_cap, alloc_fn, free_fn)
-            || !he_slots.alloc(he_cap, alloc_fn, free_fn)
-            || !he_nodes.alloc(max_tris * 3u + 1u, alloc_fn, free_fn)
-            || !v_parent.alloc(vert_count, alloc_fn, free_fn)
-            || !root_to_sw.alloc(vert_count, alloc_fn, free_fn)) {
-            return false;
-        }
-
-        for (uint32_t v = 0; v < vert_count; ++v)
-            v_parent.ptr[v] = v;
 
         uint32_t he_node_next = 1u; // 1-based; 0 = null
         auto insert_he = [&](uint32_t u, uint32_t v, uint32_t tid, uint32_t w_opp, uint32_t ia, uint32_t ib) {
@@ -409,18 +613,19 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
                 return;
             uint32_t slot = static_cast<uint32_t>(hash_edge_key(u, v)) & he_mask;
             for (uint32_t probe = 0; probe < he_cap; ++probe) {
-                HeSlot& hs = he_slots.ptr[slot];
-                if (hs.head == 0u) {
+                HeSlot& hs = he_slots[slot];
+                if (hs.gen != cur_gen) {
                     hs.u = u;
                     hs.v = v;
+                    hs.gen = cur_gen;
                     const uint32_t ni = he_node_next++;
-                    he_nodes.ptr[ni] = {tid, w_opp, ia, ib, 0u};
+                    he_nodes[ni] = {tid, w_opp, ia, ib, 0u};
                     hs.head = ni;
                     return;
                 }
                 if (hs.u == u && hs.v == v) {
                     const uint32_t ni = he_node_next++;
-                    he_nodes.ptr[ni] = {tid, w_opp, ia, ib, hs.head};
+                    he_nodes[ni] = {tid, w_opp, ia, ib, hs.head};
                     hs.head = ni;
                     return;
                 }
@@ -431,8 +636,8 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
         auto find_he_head = [&](uint32_t u, uint32_t v) -> uint32_t {
             uint32_t slot = static_cast<uint32_t>(hash_edge_key(u, v)) & he_mask;
             for (uint32_t probe = 0; probe < he_cap; ++probe) {
-                const HeSlot& hs = he_slots.ptr[slot];
-                if (hs.head == 0u)
+                const HeSlot& hs = he_slots[slot];
+                if (hs.gen != cur_gen)
                     return 0u;
                 if (hs.u == u && hs.v == v)
                     return hs.head;
@@ -447,9 +652,9 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
             const uint32_t i2 = indices[t * 3u + 2u];
             if (i0 >= vert_count || i1 >= vert_count || i2 >= vert_count)
                 continue;
-            const uint32_t wa = v_to_pos.ptr[i0];
-            const uint32_t wb = v_to_pos.ptr[i1];
-            const uint32_t wc = v_to_pos.ptr[i2];
+            const uint32_t wa = v_to_pos[i0];
+            const uint32_t wb = v_to_pos[i1];
+            const uint32_t wc = v_to_pos[i2];
             if (wa == wb || wb == wc || wc == wa)
                 continue;
 
@@ -467,17 +672,17 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
             uint32_t tslot = static_cast<uint32_t>(hash_tri_key(ca, cb, cc)) & tri_mask;
             bool duplicate = false;
             for (uint32_t probe = 0; probe < tri_cap; ++probe) {
-                TriBucket& tb = tri_tbl.ptr[tslot];
-                if (!tb.used) {
+                TriBucket& tb = tri_tbl[tslot];
+                if (tb.gen != cur_gen) {
                     tb.a = ca; tb.b = cb; tb.c = cc;
                     tb.ia = ia; tb.ib = ib; tb.ic = ic;
-                    tb.used = 1u;
+                    tb.gen = cur_gen;
                     break;
                 }
                 if (tb.a == ca && tb.b == cb && tb.c == cc) {
-                    uf_union(v_parent.ptr, ia, tb.ia);
-                    uf_union(v_parent.ptr, ib, tb.ib);
-                    uf_union(v_parent.ptr, ic, tb.ic);
+                    uf_union(v_parent, ia, tb.ia);
+                    uf_union(v_parent, ib, tb.ib);
+                    uf_union(v_parent, ic, tb.ic);
                     duplicate = true;
                     break;
                 }
@@ -486,9 +691,9 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
             if (duplicate)
                 continue;
 
-            const Vec3 pa = pos_coords.ptr[wa];
-            const Vec3 pb = pos_coords.ptr[wb];
-            const Vec3 pc = pos_coords.ptr[wc];
+            const Vec3 pa = pos_coords[wa];
+            const Vec3 pb = pos_coords[wb];
+            const Vec3 pc = pos_coords[wc];
             const Vec3 cr = v_cross(v_sub(pb, pa), v_sub(pc, pa));
             const float twice_area = sqrt_f(v_dot(cr, cr));
             if (twice_area < 1e-10f)
@@ -497,7 +702,7 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
             const Vec3 fn = v_mul(cr, 1.0f / twice_area);
             const Vec3 centroid = v_mul(v_add(v_add(pa, pb), pc), 1.0f / 3.0f);
             const uint32_t tid = valid_tri_count++;
-            valid_tris.ptr[tid] = {i0, i1, i2, wa, wb, wc, fn, centroid};
+            valid_tris[tid] = {i0, i1, i2, wa, wb, wc, fn, centroid};
             insert_he(wa, wb, tid, wc, i0, i1);
             insert_he(wb, wc, tid, wa, i1, i2);
             insert_he(wc, wa, tid, wb, i2, i0);
@@ -512,15 +717,13 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
             float best_dot = -2.0f;
             uint32_t best_ja = 0u, best_jb = 0u;
             while (ni != 0u) {
-                const HeNode& hn = he_nodes.ptr[ni];
+                const HeNode& hn = he_nodes[ni];
                 if (hn.w_opp != w_opp) {
-                    const float d = v_dot(fn_a, valid_tris.ptr[hn.tid].fn);
-                    // Reject exact ~180 deg opposite-facing thin-wall folds.
+                    const float d = v_dot(fn_a, valid_tris[hn.tid].fn);
                     if (d > -0.92f) {
                         ++cand_count;
                         if (d > best_dot) {
                             best_dot = d;
-                            // In opposite half-edge (v -> u): hn.ia is at v, hn.ib is at u.
                             best_ja = hn.ib;
                             best_jb = hn.ia;
                         }
@@ -528,26 +731,25 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
                 }
                 ni = hn.next;
             }
-            // Manifold edge (1 same-side neighbor) always welds; non-manifold T-junction only bridges smooth continuations.
             if (cand_count == 1u || (cand_count > 1u && best_dot > 0.50f)) {
-                uf_union(v_parent.ptr, ia, best_ja);
-                uf_union(v_parent.ptr, ib, best_jb);
+                uf_union(v_parent, ia, best_ja);
+                uf_union(v_parent, ib, best_jb);
             }
         };
 
         for (uint32_t tid = 0; tid < valid_tri_count; ++tid) {
-            const CompactTri& ct = valid_tris.ptr[tid];
+            const CompactTri& ct = valid_tris[tid];
             pair_half_edge(ct.w0, ct.w1, ct.w2, ct.i0, ct.i1, ct.fn);
             pair_half_edge(ct.w1, ct.w2, ct.w0, ct.i1, ct.i2, ct.fn);
             pair_half_edge(ct.w2, ct.w0, ct.w1, ct.i2, ct.i0, ct.fn);
         }
 
-        // Compact Union-Find roots into contiguous side-separated weld IDs [0..weld_count-1].
+        zero_mem(root_to_sw, static_cast<size_t>(vert_count) * sizeof(uint32_t));
         for (uint32_t v = 0; v < vert_count; ++v) {
-            const uint32_t r = uf_find(v_parent.ptr, v);
-            if (root_to_sw.ptr[r] == 0u)
-                root_to_sw.ptr[r] = ++weld_count; // 1-based while mapping
-            v_to_weld.ptr[v] = root_to_sw.ptr[r] - 1u;
+            const uint32_t r = uf_find(v_parent, v);
+            if (root_to_sw[r] == 0u)
+                root_to_sw[r] = ++weld_count;
+            v_to_weld[v] = root_to_sw[r] - 1u;
         }
     }
 
@@ -555,64 +757,76 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
         return false;
 
     // 3. Accumulate angle-weighted bent normals, distinct face planes & edge dihedrals per side-separated weld.
-    const uint32_t edge_cap = next_pow2(max_tris * 4u);
-    const uint32_t edge_mask = edge_cap - 1u;
+    const size_t off_welds  = base_shared;
+    const size_t off_aedges = align16(off_welds  + static_cast<size_t>(weld_count) * sizeof(WeldAccum));
+    const size_t off_c3     = align16(off_aedges + static_cast<size_t>(max_active_edges) * sizeof(ActiveEdge));
+    const size_t off_ca     = align16(off_c3     + static_cast<size_t>(weld_count) * sizeof(float));
+    const size_t off_cb     = align16(off_ca     + static_cast<size_t>(weld_count) * sizeof(float));
+    const size_t off_cp     = align16(off_cb     + static_cast<size_t>(weld_count) * sizeof(float));
+    const size_t off_bu     = align16(off_cp     + static_cast<size_t>(weld_count) * sizeof(float));
 
-    ScratchArray<WeldAccum> welds;
-    ScratchArray<EdgeBucket> edge_tbl;
-    if (!welds.alloc(weld_count, alloc_fn, free_fn)
-        || !edge_tbl.alloc(edge_cap, alloc_fn, free_fn)) {
-        return false;
-    }
+    auto* welds        = reinterpret_cast<WeldAccum*>(work + off_welds);
+    auto* active_edges = reinterpret_cast<ActiveEdge*>(work + off_aedges);
+    auto* corner3      = reinterpret_cast<float*>(work + off_c3);
+    auto* conv_a       = reinterpret_cast<float*>(work + off_ca);
+    auto* conv_b       = reinterpret_cast<float*>(work + off_cb);
+    auto* conc_prop    = reinterpret_cast<float*>(work + off_cp);
+    auto* bent_unit    = reinterpret_cast<Vec3*>(work + off_bu);
+
+    zero_mem(welds, static_cast<size_t>(weld_count) * sizeof(WeldAccum));
 
     for (uint32_t v = 0; v < vert_count; ++v) {
         const uint8_t* vp = verts_raw + static_cast<size_t>(v) * 28u;
-        const uint32_t sw = v_to_weld.ptr[v];
-        welds.ptr[sw].pos = {read_f32(vp + 0u), read_f32(vp + 4u), read_f32(vp + 8u)};
+        const uint32_t sw = v_to_weld[v];
+        welds[sw].pos = {read_f32(vp + 0u), read_f32(vp + 4u), read_f32(vp + 8u)};
     }
 
-    auto process_edge = [&](uint32_t a, uint32_t b, Vec3 fn, Vec3 centroid) {
+    uint32_t active_edge_count = 0u;
+    auto process_edge = [&](uint32_t a, uint32_t b, uint32_t tid, Vec3 fn, Vec3 centroid) {
         const uint32_t u = a < b ? a : b;
         const uint32_t v = a < b ? b : a;
         uint32_t slot = static_cast<uint32_t>(hash_edge_key(u, v)) & edge_mask;
         for (uint32_t probe = 0; probe < edge_cap; ++probe) {
-            EdgeBucket& eb = edge_tbl.ptr[slot];
-            if (!eb.used) {
+            EdgeBucket& eb = edge_tbl[slot];
+            if (eb.gen != cur_gen) {
                 eb.u = u;
                 eb.v = v;
-                eb.n0 = fn;
-                eb.c0 = centroid;
-                const Vec3 d = v_sub(welds.ptr[v].pos, welds.ptr[u].pos);
-                eb.edge_len = sqrt_f(v_dot(d, d));
-                eb.count = 1u;
-                eb.used = 1u;
+                eb.tid_flag = tid;
+                eb.gen = cur_gen;
+                if (active_edge_count < max_active_edges) {
+                    const Vec3 d = v_sub(welds[v].pos, welds[u].pos);
+                    const float edge_len = sqrt_f(v_dot(d, d));
+                    active_edges[active_edge_count++] = {
+                        u, v,
+                        fast_exp_neg(-edge_len / 0.065f),
+                        fast_exp_neg(-edge_len / 0.080f) * 0.50f,
+                    };
+                }
                 return;
             }
             if (eb.u == u && eb.v == v) {
-                if (eb.count == 1u) {
-                    const float cos_ang = clamp_f(v_dot(eb.n0, fn), -1.0f, 1.0f);
+                if ((eb.tid_flag & 0x80000000u) == 0u) {
+                    const CompactTri& t0 = valid_tris[eb.tid_flag];
+                    eb.tid_flag |= 0x80000000u;
+                    const float cos_ang = clamp_f(v_dot(t0.fn, fn), -1.0f, 1.0f);
                     const float ang = fast_acosf(cos_ang);
-                    // Ignore smooth curvature below ~10 deg; saturate at 90 deg (pi/2).
                     const float sharp = clamp_f((ang - 0.18f) / 1.39f, 0.0f, 1.0f);
                     if (sharp > 0.0f) {
-                        // Symmetrized signed bend: < 0 for convex outer edges, > 0 for concave inner creases.
-                        const Vec3 sep = v_sub(centroid, eb.c0);
-                        const float signed_bend = 0.5f * v_dot(v_sub(eb.n0, fn), sep);
+                        const Vec3 sep = v_sub(centroid, t0.centroid);
+                        const float signed_bend = 0.5f * v_dot(v_sub(t0.fn, fn), sep);
                         if (signed_bend < -1e-6f) {
-                            welds.ptr[u].convex_raw = max_f(welds.ptr[u].convex_raw, sharp);
-                            welds.ptr[v].convex_raw = max_f(welds.ptr[v].convex_raw, sharp);
-                            if (welds.ptr[u].convex_edges < 255u) welds.ptr[u].convex_edges++;
-                            if (welds.ptr[v].convex_edges < 255u) welds.ptr[v].convex_edges++;
+                            welds[u].convex_raw = max_f(welds[u].convex_raw, sharp);
+                            welds[v].convex_raw = max_f(welds[v].convex_raw, sharp);
+                            if (welds[u].convex_edges < 255u) welds[u].convex_edges++;
+                            if (welds[v].convex_edges < 255u) welds[v].convex_edges++;
                         } else if (signed_bend > 1e-6f) {
-                            welds.ptr[u].concave_max = max_f(welds.ptr[u].concave_max, sharp);
-                            welds.ptr[v].concave_max = max_f(welds.ptr[v].concave_max, sharp);
-                            welds.ptr[u].concave_sum += sharp;
-                            welds.ptr[v].concave_sum += sharp;
+                            welds[u].concave_max = max_f(welds[u].concave_max, sharp);
+                            welds[v].concave_max = max_f(welds[v].concave_max, sharp);
+                            welds[u].concave_sum += sharp;
+                            welds[v].concave_sum += sharp;
                         }
                     }
                 }
-                if (eb.count < 255u)
-                    eb.count++;
                 return;
             }
             slot = (slot + 1u) & edge_mask;
@@ -620,108 +834,92 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
     };
 
     for (uint32_t tid = 0; tid < valid_tri_count; ++tid) {
-        const CompactTri& ct = valid_tris.ptr[tid];
-        const uint32_t sa = v_to_weld.ptr[ct.i0];
-        const uint32_t sb = v_to_weld.ptr[ct.i1];
-        const uint32_t sc = v_to_weld.ptr[ct.i2];
-        if (sa == sb || sb == sc || sc == sa)
+        const CompactTri& ct = valid_tris[tid];
+        const uint32_t sa = v_to_weld[ct.i0];
+        const uint32_t sb = v_to_weld[ct.i1];
+        const uint32_t sc_w = v_to_weld[ct.i2];
+        if (sa == sb || sb == sc_w || sc_w == sa)
             continue;
 
-        const Vec3 pa = welds.ptr[sa].pos;
-        const Vec3 pb = welds.ptr[sb].pos;
-        const Vec3 pc = welds.ptr[sc].pos;
+        const Vec3 pa = welds[sa].pos;
+        const Vec3 pb = welds[sb].pos;
+        const Vec3 pc = welds[sc_w].pos;
 
-        // Angle-weighted smooth welded normal accumulation (Thürrner & Wüthrich):
-        // invariant to quad triangulation diagonal splits across vehicle panels & corners.
-        auto add_angle_weighted_nrm = [&](uint32_t w_corner, Vec3 p_corner, Vec3 p_other1, Vec3 p_other2) {
-            const Vec3 d1 = v_sub(p_other1, p_corner);
-            const Vec3 d2 = v_sub(p_other2, p_corner);
-            const float l1 = sqrt_f(v_dot(d1, d1));
-            const float l2 = sqrt_f(v_dot(d2, d2));
-            if (l1 > 1e-7f && l2 > 1e-7f) {
-                const float c = clamp_f(v_dot(d1, d2) / (l1 * l2), -1.0f, 1.0f);
-                const float ang = fast_acosf(c);
-                welds.ptr[w_corner].bent_acc = v_add(welds.ptr[w_corner].bent_acc, v_mul(ct.fn, ang));
-            }
-        };
-        add_angle_weighted_nrm(sa, pa, pb, pc);
-        add_angle_weighted_nrm(sb, pb, pc, pa);
-        add_angle_weighted_nrm(sc, pc, pa, pb);
+        // Compute the 3 triangle edge lengths once (3 sqrtss instead of 6).
+        const Vec3 e01 = v_sub(pb, pa);
+        const Vec3 e12 = v_sub(pc, pb);
+        const Vec3 e20 = v_sub(pa, pc);
+        const float l01 = sqrt_f(v_dot(e01, e01));
+        const float l12 = sqrt_f(v_dot(e12, e12));
+        const float l20 = sqrt_f(v_dot(e20, e20));
 
-        // Distinct face planes per side-separated weld for 3-face corner detection.
-        add_weld_plane(welds.ptr[sa], ct.fn);
-        add_weld_plane(welds.ptr[sb], ct.fn);
-        add_weld_plane(welds.ptr[sc], ct.fn);
+        if (l01 > 1e-7f && l20 > 1e-7f) {
+            const float c = clamp_f(-v_dot(e01, e20) / (l01 * l20), -1.0f, 1.0f);
+            welds[sa].bent_acc = v_add(welds[sa].bent_acc, v_mul(ct.fn, fast_acosf(c)));
+        }
+        if (l12 > 1e-7f && l01 > 1e-7f) {
+            const float c = clamp_f(-v_dot(e12, e01) / (l12 * l01), -1.0f, 1.0f);
+            welds[sb].bent_acc = v_add(welds[sb].bent_acc, v_mul(ct.fn, fast_acosf(c)));
+        }
+        if (l20 > 1e-7f && l12 > 1e-7f) {
+            const float c = clamp_f(-v_dot(e20, e12) / (l20 * l12), -1.0f, 1.0f);
+            welds[sc_w].bent_acc = v_add(welds[sc_w].bent_acc, v_mul(ct.fn, fast_acosf(c)));
+        }
 
-        // Edge dihedral processing strictly within same-side shell.
-        process_edge(sa, sb, ct.fn, ct.centroid);
-        process_edge(sb, sc, ct.fn, ct.centroid);
-        process_edge(sc, sa, ct.fn, ct.centroid);
+        add_weld_plane(welds[sa], ct.fn);
+        add_weld_plane(welds[sb], ct.fn);
+        add_weld_plane(welds[sc_w], ct.fn);
+
+        process_edge(sa, sb, tid, ct.fn, ct.centroid);
+        process_edge(sb, sc_w, tid, ct.fn, ct.centroid);
+        process_edge(sc_w, sa, tid, ct.fn, ct.centroid);
     }
 
-    // 4. 3-face sharp outer corners & 2-ring inward geodesic propagation (~2-10 cm past ink outlines).
-    ScratchArray<float> corner3;
-    ScratchArray<float> conv_a;
-    ScratchArray<float> conv_b;
-    ScratchArray<float> conc_prop;
-    ScratchArray<Vec3> bent_unit;
-    if (!corner3.alloc(weld_count, alloc_fn, free_fn)
-        || !conv_a.alloc(weld_count, alloc_fn, free_fn)
-        || !conv_b.alloc(weld_count, alloc_fn, free_fn)
-        || !conc_prop.alloc(weld_count, alloc_fn, free_fn)
-        || !bent_unit.alloc(weld_count, alloc_fn, free_fn)) {
-        return false;
-    }
-
+    // 4. 3-face sharp outer corners & 2-ring inward geodesic propagation over compact active_edges[].
     for (uint32_t w = 0; w < weld_count; ++w) {
-        const WeldAccum& wa = welds.ptr[w];
+        const WeldAccum& wa = welds[w];
         const float blen = sqrt_f(v_dot(wa.bent_acc, wa.bent_acc));
         if (blen > 1e-8f) {
-            bent_unit.ptr[w] = v_mul(wa.bent_acc, 1.0f / blen);
+            bent_unit[w] = v_mul(wa.bent_acc, 1.0f / blen);
         } else {
-            bent_unit.ptr[w] = {0.0f, 1.0f, 0.0f};
+            bent_unit[w] = {0.0f, 1.0f, 0.0f};
         }
 
-        // Only outer convex 3-face corners receive corner_3face boost (concave inside corners stay 0).
+        float c3 = 0.0f;
         if (wa.plane_cnt >= 3u && wa.convex_raw > 0.20f && wa.convex_raw >= wa.concave_max) {
             const float vol = compute_3face_corner_vol(wa);
-            corner3.ptr[w] = clamp_f(vol * clamp_f(wa.convex_raw * 1.15f, 0.0f, 1.0f), 0.0f, 1.0f);
+            c3 = clamp_f(vol * clamp_f(wa.convex_raw * 1.15f, 0.0f, 1.0f), 0.0f, 1.0f);
         }
-        conv_a.ptr[w] = clamp_f(wa.convex_raw + 0.25f * corner3.ptr[w], 0.0f, 1.0f);
-        conv_b.ptr[w] = conv_a.ptr[w];
-        conc_prop.ptr[w] = wa.concave_max;
+        corner3[w] = c3;
+        conv_a[w] = clamp_f(wa.convex_raw + 0.25f * c3, 0.0f, 1.0f);
+        conv_b[w] = conv_a[w];
+        conc_prop[w] = wa.concave_max;
     }
 
-    // Ring 1 inward propagation (attenuated by exp(-edge_len / 0.065) * 0.78) + 1-ring crevice AO bleed.
-    for (uint32_t i = 0; i < edge_cap; ++i) {
-        const EdgeBucket& eb = edge_tbl.ptr[i];
-        if (!eb.used)
-            continue;
-        const float atten = fast_exp_neg(-eb.edge_len / 0.065f) * 0.78f;
-        const float cu = conv_a.ptr[eb.u] * atten;
-        const float cv = conv_a.ptr[eb.v] * atten;
-        if (cv > conv_b.ptr[eb.u]) conv_b.ptr[eb.u] = cv;
-        if (cu > conv_b.ptr[eb.v]) conv_b.ptr[eb.v] = cu;
+    // Ring 1 inward propagation + 1-ring crevice AO bleed (compact active_edges[] only!).
+    for (uint32_t i = 0; i < active_edge_count; ++i) {
+        const ActiveEdge& ae = active_edges[i];
+        const float atten = ae.atten_c * 0.78f;
+        const float cu = conv_a[ae.u] * atten;
+        const float cv = conv_a[ae.v] * atten;
+        if (cv > conv_b[ae.u]) conv_b[ae.u] = cv;
+        if (cu > conv_b[ae.v]) conv_b[ae.v] = cu;
 
-        const float ao_atten = fast_exp_neg(-eb.edge_len / 0.080f) * 0.50f;
-        const float au = welds.ptr[eb.u].concave_max * ao_atten;
-        const float av = welds.ptr[eb.v].concave_max * ao_atten;
-        if (av > conc_prop.ptr[eb.u]) conc_prop.ptr[eb.u] = av;
-        if (au > conc_prop.ptr[eb.v]) conc_prop.ptr[eb.v] = au;
+        const float au = welds[ae.u].concave_max * ae.atten_ao;
+        const float av = welds[ae.v].concave_max * ae.atten_ao;
+        if (av > conc_prop[ae.u]) conc_prop[ae.u] = av;
+        if (au > conc_prop[ae.v]) conc_prop[ae.v] = au;
     }
 
-    // Ring 2 inward propagation (attenuated by exp(-edge_len / 0.065) * 0.62).
-    for (uint32_t w = 0; w < weld_count; ++w)
-        conv_a.ptr[w] = conv_b.ptr[w];
-    for (uint32_t i = 0; i < edge_cap; ++i) {
-        const EdgeBucket& eb = edge_tbl.ptr[i];
-        if (!eb.used)
-            continue;
-        const float atten = fast_exp_neg(-eb.edge_len / 0.065f) * 0.62f;
-        const float cu = conv_b.ptr[eb.u] * atten;
-        const float cv = conv_b.ptr[eb.v] * atten;
-        if (cv > conv_a.ptr[eb.u]) conv_a.ptr[eb.u] = cv;
-        if (cu > conv_a.ptr[eb.v]) conv_a.ptr[eb.v] = cu;
+    // Ring 2 inward propagation.
+    copy_mem(conv_a, conv_b, static_cast<size_t>(weld_count) * sizeof(float));
+    for (uint32_t i = 0; i < active_edge_count; ++i) {
+        const ActiveEdge& ae = active_edges[i];
+        const float atten = ae.atten_c * 0.62f;
+        const float cu = conv_b[ae.u] * atten;
+        const float cv = conv_b[ae.v] * atten;
+        if (cv > conv_a[ae.u]) conv_a[ae.u] = cv;
+        if (cu > conv_a[ae.v]) conv_a[ae.v] = cu;
     }
 
     // 5. Pack per-vertex GeoVert8 stream (8 B/vert) with front-hemisphere bent-normal safety guard.
@@ -736,14 +934,12 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
         const bool has_orig_n = onl > 1e-6f;
         const Vec3 on = has_orig_n ? v_mul(orig_n, 1.0f / onl) : Vec3{0.0f, 1.0f, 0.0f};
 
-        const uint32_t w = v_to_weld.ptr[v];
-        const WeldAccum& wa = welds.ptr[w];
-        Vec3 bn = bent_unit.ptr[w];
+        const uint32_t w = v_to_weld[v];
+        const WeldAccum& wa = welds[w];
+        Vec3 bn = bent_unit[w];
         if (v_dot(wa.bent_acc, wa.bent_acc) <= 1e-12f && has_orig_n) {
             bn = on;
         } else if (has_orig_n) {
-            // Front-hemisphere guard: acute folded sheet-metal lips or non-manifold pinches can never
-            // invert or twist bent_nrm past ~75 deg from the vertex's own face normal.
             const float d = v_dot(on, bn);
             if (d <= 0.0f) {
                 bn = on;
@@ -757,22 +953,21 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
 
         const float h_norm = clamp_f((py - min_y) * inv_height_span, 0.0f, 1.0f);
 
-        // Cavity AO: concave dihedral crease + welded normal divergence + low underbody rest occlusion.
-        const float occ_crease = clamp_f(0.45f * conc_prop.ptr[w] + 0.15f * min_f(wa.concave_sum, 2.0f),
+        const float occ_crease = clamp_f(0.45f * conc_prop[w] + 0.15f * min_f(wa.concave_sum, 2.0f),
                                          0.0f, 0.56f);
         const float down_occ = clamp_f(-bn.y, 0.0f, 1.0f) * (1.0f - h_norm * 0.75f) * 0.20f;
         float div_occ = 0.0f;
-        if (conc_prop.ptr[w] > 0.05f && has_orig_n) {
+        if (conc_prop[w] > 0.05f && has_orig_n) {
             const float nd = clamp_f(v_dot(on, bn), -1.0f, 1.0f);
             div_occ = clamp_f(1.0f - nd, 0.0f, 1.0f) * 0.16f;
         }
         const float ao = clamp_f(1.0f - (occ_crease + down_occ + div_occ), 0.42f, 1.0f);
 
         GeoVert8& dst = out_verts[v];
-        dst.convexity_inward = quantize_u8(conv_a.ptr[w]);
+        dst.convexity_inward = quantize_u8(conv_a[w]);
         dst.cavity_ao = quantize_u8(ao);
         dst.local_height = quantize_u8(h_norm);
-        dst.corner_3face = quantize_u8(corner3.ptr[w]);
+        dst.corner_3face = quantize_u8(corner3[w]);
         dst.bent_nx = quantize_s8(bn.x);
         dst.bent_ny = quantize_s8(bn.y);
         dst.bent_nz = quantize_s8(bn.z);
@@ -780,6 +975,13 @@ inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
     }
 
     return true;
+}
+
+inline bool bake_mesh_geometry(const uint8_t* verts_raw, uint32_t vert_count,
+                               const uint32_t* indices, uint32_t idx_count,
+                               GeoVert8* out_verts,
+                               GeoAllocFn alloc_fn, GeoFreeFn free_fn) {
+    return bake_mesh_geometry(verts_raw, vert_count, indices, idx_count, out_verts, alloc_fn, free_fn, nullptr);
 }
 
 } // namespace dt_heavy

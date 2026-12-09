@@ -656,6 +656,22 @@ void test_route_truth_table_and_helpers() {
     assert(dt_outline::resolve_heavy_shaders_outline_active(&bad_svc, true) == true);
     DtHeavyShadersService null_fn_svc{DT_HEAVY_SHADERS_ABI_VERSION, sizeof(DtHeavyShadersService), nullptr};
     assert(dt_outline::resolve_heavy_shaders_outline_active(&null_fn_svc, false) == false);
+
+    // 5. Lazy single-path PSO slot selection compiles ONLY the active route's PSO!
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::BypassSwap, 1.0f, 1920u, 1080u)
+           == dt_outline::OutlinePipeSlot::None);
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::StockDirect, 1.0f, 1920u, 1080u)
+           == dt_outline::OutlinePipeSlot::None);
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::StockMuted, 1.0f, 1920u, 1080u)
+           == dt_outline::OutlinePipeSlot::None);
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::OffHoverInPlace, 1.404f, 1920u, 1080u)
+           == dt_outline::OutlinePipeSlot::OffHover);
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::OnNoHoverInPlace, 1.404f, 1920u, 1080u)
+           == dt_outline::OutlinePipeSlot::OnNoHoverQuad);
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::OnNoHoverInPlace, 2.808f, 3840u, 2160u)
+           == dt_outline::OutlinePipeSlot::OnNoHover);
+    assert(dt_outline::select_outline_pipe_slot(dt_outline::OutlinePassRoute::OnHoverInPlace, 1.404f, 1920u, 1080u)
+           == dt_outline::OutlinePipeSlot::OnHover);
 }
 
 std::array<float, dt_outline::kViewFloatCount> make_test_view(float width, float alpha, bool has_hover) {

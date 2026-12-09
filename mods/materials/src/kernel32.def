@@ -12,3 +12,7 @@ EXPORTS
     FindClose
     GetFileAttributesW
     MoveFileExW
+    VirtualAlloc
+    VirtualFree
+    CreateThread
+    WaitForSingleObject

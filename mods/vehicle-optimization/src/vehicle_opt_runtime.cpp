@@ -35,16 +35,33 @@ int _fltused = 0;
 void* memcpy(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i)
+    size_t i = 0;
+    while (i + 8u <= n) {
+        uint64_t v;
+        __builtin_memcpy_inline(&v, s + i, 8);
+        __builtin_memcpy_inline(d + i, &v, 8);
+        i += 8u;
+    }
+    while (i < n) {
         d[i] = s[i];
+        ++i;
+    }
     return dst;
 }
 
 void* memset(void* dst, int ch, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const uint8_t b = static_cast<uint8_t>(ch);
-    for (size_t i = 0; i < n; ++i)
+    const uint64_t w = static_cast<uint64_t>(b) * 0x0101010101010101ull;
+    size_t i = 0;
+    while (i + 8u <= n) {
+        __builtin_memcpy_inline(d + i, &w, 8);
+        i += 8u;
+    }
+    while (i < n) {
         d[i] = b;
+        ++i;
+    }
     return dst;
 }
 
@@ -375,7 +392,7 @@ struct GpuState {
     void* dummy_uv_vb;
     uint32_t dummy_uv_verts;
     void* baked_tex;
-    void* baked_sampler;
+    void* baked_samplers[4]; // Quality-tiered 2x / 4x / 8x / 16x anisotropy
     void* neutral_tex;
     void* neutral_sampler;
     uint32_t baked_width;
@@ -826,7 +843,7 @@ void ensure_initialized() {
     __atomic_store_n(&g_rt.initialized, 1u, __ATOMIC_RELEASE);
 }
 
-void* create_clamp_linear_sampler(void* device) {
+void* create_clamp_linear_sampler(void* device, float max_aniso = 8.0f) {
     SdlGpuSamplerCreateInfo info;
     zero_bytes(&info, sizeof(info));
     info.min_filter = kSdlFilterLinear;
@@ -835,10 +852,23 @@ void* create_clamp_linear_sampler(void* device) {
     info.address_mode_u = kSdlAddrClamp;
     info.address_mode_v = kSdlAddrClamp;
     info.address_mode_w = kSdlAddrClamp;
-    info.max_anisotropy = 8.0f;
+    info.max_anisotropy = max_aniso;
     info.max_lod = 1000.0f;
-    info.enable_anisotropy = 1u;
+    info.enable_anisotropy = (max_aniso > 1.0f) ? 1u : 0u;
     return g_sdl_create_sampler(device, &info);
+}
+
+void* select_baked_sampler_locked(const GpuState& gpu) {
+    const uint32_t q = (g_rt.lod_ctrl.has_sampled != 0u)
+        ? (g_rt.lod_ctrl.last_quality_preset <= 3u ? g_rt.lod_ctrl.last_quality_preset : 3u)
+        : 2u;
+    if (gpu.baked_samplers[q])
+        return gpu.baked_samplers[q];
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (gpu.baked_samplers[i])
+            return gpu.baked_samplers[i];
+    }
+    return nullptr;
 }
 
 // Zero-stall GPU upload: SDL3 defers transfer-buffer destruction until the submitted copy completes.
@@ -1075,7 +1105,7 @@ void release_all_gpu_resources_for_device(void* target_device) {
     void* old_dev = nullptr;
     void* old_dummy = nullptr;
     void* old_baked_tex = nullptr;
-    void* old_baked_smp = nullptr;
+    void* old_baked_smps[4]{};
     void* old_neutral_tex = nullptr;
     void* old_neutral_smp = nullptr;
 
@@ -1112,7 +1142,10 @@ void release_all_gpu_resources_for_device(void* target_device) {
         old_dev = gpu.device;
         old_dummy = gpu.dummy_uv_vb;
         old_baked_tex = gpu.baked_tex;
-        old_baked_smp = gpu.baked_sampler;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            old_baked_smps[i] = gpu.baked_samplers[i];
+            gpu.baked_samplers[i] = nullptr;
+        }
         old_neutral_tex = gpu.neutral_tex;
         old_neutral_smp = gpu.neutral_sampler;
 
@@ -1120,7 +1153,6 @@ void release_all_gpu_resources_for_device(void* target_device) {
         gpu.dummy_uv_vb = nullptr;
         gpu.dummy_uv_verts = 0u;
         gpu.baked_tex = nullptr;
-        gpu.baked_sampler = nullptr;
         gpu.neutral_tex = nullptr;
         gpu.neutral_sampler = nullptr;
         gpu.baked_width = 0u;
@@ -1143,8 +1175,10 @@ void release_all_gpu_resources_for_device(void* target_device) {
             g_orig_release_buffer(old_dev, old_dummy);
         if (old_baked_tex)
             g_sdl_release_texture(old_dev, old_baked_tex);
-        if (old_baked_smp)
-            g_sdl_release_sampler(old_dev, old_baked_smp);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (old_baked_smps[i])
+                g_sdl_release_sampler(old_dev, old_baked_smps[i]);
+        }
         if (old_neutral_tex)
             g_sdl_release_texture(old_dev, old_neutral_tex);
         if (old_neutral_smp)
@@ -1177,14 +1211,26 @@ void ensure_baked_atlas_loaded(void* device) {
     }
 
     void* baked_tex = nullptr;
-    void* baked_smp = nullptr;
+    void* baked_smps[4]{};
     DtBakHeader hdr{};
     char atlas_path[kMaxPathLen];
     if (resolve_baked_atlas_path(g_rt.mod_dir, g_rt.game_dir, atlas_path, sizeof(atlas_path),
                                  win_file_exists, nullptr)) {
         if (load_dtbak_to_gpu(device, atlas_path, baked_tex, hdr)) {
-            baked_smp = create_clamp_linear_sampler(device);
-            if (!baked_smp) {
+            constexpr float kAniso[4] = {2.0f, 4.0f, 8.0f, 16.0f};
+            bool all_ok = true;
+            for (uint32_t i = 0; i < 4u; ++i) {
+                baked_smps[i] = create_clamp_linear_sampler(device, kAniso[i]);
+                if (!baked_smps[i])
+                    all_ok = false;
+            }
+            if (!all_ok) {
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    if (baked_smps[i]) {
+                        g_sdl_release_sampler(device, baked_smps[i]);
+                        baked_smps[i] = nullptr;
+                    }
+                }
                 g_sdl_release_texture(device, baked_tex);
                 baked_tex = nullptr;
             }
@@ -1196,9 +1242,10 @@ void ensure_baked_atlas_loaded(void* device) {
         SpinGuard guard(g_state_lock);
         auto& gpu = g_rt.gpu;
         if (gpu.device == device && gpu.initialized != 0u && gpu.baked_loaded == 0u) {
-            if (baked_tex && baked_smp) {
+            if (baked_tex && baked_smps[0]) {
                 gpu.baked_tex = baked_tex;
-                gpu.baked_sampler = baked_smp;
+                for (uint32_t i = 0; i < 4u; ++i)
+                    gpu.baked_samplers[i] = baked_smps[i];
                 gpu.baked_loaded = 1u;
                 gpu.baked_width = hdr.width;
                 gpu.baked_height = hdr.height;
@@ -1215,8 +1262,10 @@ void ensure_baked_atlas_loaded(void* device) {
     if (!attached) {
         if (baked_tex)
             g_sdl_release_texture(device, baked_tex);
-        if (baked_smp)
-            g_sdl_release_sampler(device, baked_smp);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (baked_smps[i])
+                g_sdl_release_sampler(device, baked_smps[i]);
+        }
     }
 
     if (attached) {
@@ -1426,9 +1475,10 @@ uint32_t service_get_baked_binding(void* device, void** out_tex, void** out_samp
         const auto& gpu = g_rt.gpu;
         if (gpu.device == device && gpu.initialized != 0u) {
             if (g_rt.enabled != 0u && g_rt.baked_bevels != 0u) {
-                if (gpu.baked_tex && gpu.baked_sampler) {
+                void* smp = select_baked_sampler_locked(gpu);
+                if (gpu.baked_tex && smp) {
                     *out_tex = gpu.baked_tex;
-                    *out_sampler = gpu.baked_sampler;
+                    *out_sampler = smp;
                     return 1u;
                 }
                 if (gpu.baked_loaded == 0u && gpu.baked_missing == 0u)
@@ -1452,9 +1502,10 @@ uint32_t service_get_baked_binding(void* device, void** out_tex, void** out_samp
     if (gpu.device != device)
         return 0u;
     if (g_rt.enabled != 0u && g_rt.baked_bevels != 0u) {
-        if (gpu.baked_tex && gpu.baked_sampler) {
+        void* smp = select_baked_sampler_locked(gpu);
+        if (gpu.baked_tex && smp) {
             *out_tex = gpu.baked_tex;
-            *out_sampler = gpu.baked_sampler;
+            *out_sampler = smp;
             return 1u;
         }
         if (gpu.baked_loaded == 0u && gpu.baked_missing == 0u)
@@ -1888,9 +1939,10 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
             g_rt.gpu.mesh_uv, g_rt.gpu.dummy_uv_vb, use_baked);
         if (tracked && info.has_baked_fs != 0u) {
             baked_slot = info.baked_slot;
-            if (use_baked && g_rt.gpu.baked_tex && g_rt.gpu.baked_sampler) {
+            void* smp = select_baked_sampler_locked(g_rt.gpu);
+            if (use_baked && g_rt.gpu.baked_tex && smp) {
                 baked_tex = g_rt.gpu.baked_tex;
-                baked_smp = g_rt.gpu.baked_sampler;
+                baked_smp = smp;
                 bind_baked = true;
             } else if (g_rt.gpu.neutral_tex && g_rt.gpu.neutral_sampler) {
                 baked_tex = g_rt.gpu.neutral_tex;
