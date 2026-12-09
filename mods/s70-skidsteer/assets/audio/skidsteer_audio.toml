@@ -19,11 +19,11 @@ drivetrain_kind = "DT_ENG_DT_HYDROSTATIC"
 idle_rpm = 950.0
 mid_anchor_rpm = 1750.0
 high_anchor_rpm = 2550.0
-redline_rpm = 2750.0
+redline_rpm = 2600.0
 crank_rpm = 230.0
 engage_rpm = 1250.0
 shift_rpm = 2500.0
-top_speed_mps = 4.80
+top_speed_mps = 3.60
 max_boost_psi = 14.5
 turbo_spool_rate = 3.2
 spool_up_rate = 3.8
@@ -32,7 +32,7 @@ load_rpm_surge = 260.0
 has_cvt = true          # Drives twin-pump hydrostatic whine layer (cvt_belt_ext/cab.wav)
 has_turbo = true
 emitter_part = "chassis"
-emitter_offset_m = [0.0, 1.10, -1.10]
+emitter_offset_m = [0.0, 0.946, -0.946]
 
 [[sfx]]
 id = "hyd_boom_raise"
@@ -42,7 +42,7 @@ gain = 0.42
 min_dist_m = 2.0
 max_dist_m = 28.0
 emitter_part = "lift_arms"
-emitter_offset_m = [0.0, -0.30, 0.35]
+emitter_offset_m = [0.0, -0.258, 0.301]
 
 [[sfx]]
 id = "hyd_boom_lower"
@@ -52,7 +52,7 @@ gain = 0.36
 min_dist_m = 2.0
 max_dist_m = 24.0
 emitter_part = "lift_arms"
-emitter_offset_m = [0.0, -0.30, 0.35]
+emitter_offset_m = [0.0, -0.258, 0.301]
 
 [[sfx]]
 id = "hyd_bucket_tilt"
@@ -62,7 +62,7 @@ gain = 0.40
 min_dist_m = 2.0
 max_dist_m = 24.0
 emitter_part = "tilt_cyl_barrel"
-emitter_offset_m = [0.0, 0.0, 0.15]
+emitter_offset_m = [0.0, 0.0, 0.129]
 
 [[sfx]]
 id = "hyd_relief_stall"
@@ -72,7 +72,7 @@ gain = 0.48
 min_dist_m = 2.0
 max_dist_m = 30.0
 emitter_part = "chassis"
-emitter_offset_m = [0.0, 0.85, -0.60]
+emitter_offset_m = [0.0, 0.731, -0.516]
 
 [[sfx]]
 id = "bucket_scrape_dirt"
@@ -82,7 +82,7 @@ gain = 0.56
 min_dist_m = 2.5
 max_dist_m = 36.0
 emitter_part = "bucket"
-emitter_offset_m = [0.0, -0.40, 0.85]
+emitter_offset_m = [0.0, -0.344, 0.731]
 
 [[sfx]]
 id = "bucket_slam_ground"
@@ -92,7 +92,7 @@ gain = 0.88
 min_dist_m = 3.0
 max_dist_m = 55.0
 emitter_part = "bucket"
-emitter_offset_m = [0.0, -0.40, 0.70]
+emitter_offset_m = [0.0, -0.344, 0.602]
 
 [[sfx]]
 id = "bucket_clonk_stop"
@@ -102,7 +102,7 @@ gain = 0.78
 min_dist_m = 2.5
 max_dist_m = 42.0
 emitter_part = "quick_attach"
-emitter_offset_m = [0.0, 0.0, 0.05]
+emitter_offset_m = [0.0, 0.0, 0.043]
 
 [[sfx]]
 id = "bucket_quick_attach_lock"
@@ -112,7 +112,7 @@ gain = 0.74
 min_dist_m = 2.0
 max_dist_m = 32.0
 emitter_part = "quick_attach"
-emitter_offset_m = [0.0, 0.0, 0.05]
+emitter_offset_m = [0.0, 0.0, 0.043]
 
 [[sfx]]
 id = "cab_door_open"
@@ -122,7 +122,7 @@ gain = 0.65
 min_dist_m = 1.5
 max_dist_m = 18.0
 emitter_part = "cab_door"
-emitter_offset_m = [-0.50, 0.0, 0.0]
+emitter_offset_m = [-0.430, 0.0, 0.0]
 
 [[sfx]]
 id = "cab_door_close"
@@ -132,7 +132,7 @@ gain = 0.72
 min_dist_m = 1.5
 max_dist_m = 20.0
 emitter_part = "cab_door"
-emitter_offset_m = [-0.50, 0.0, 0.0]
+emitter_offset_m = [-0.430, 0.0, 0.0]
 
 [[sfx]]
 id = "lap_bar_latch"
@@ -142,7 +142,7 @@ gain = 0.58
 min_dist_m = 1.0
 max_dist_m = 12.0
 emitter_part = "lap_bar"
-emitter_offset_m = [0.0, 0.0, 0.45]
+emitter_offset_m = [0.0, 0.0, 0.387]
 
 [[sfx]]
 id = "wiper_sweep"
@@ -152,7 +152,7 @@ gain = 0.45
 min_dist_m = 1.0
 max_dist_m = 12.0
 emitter_part = "wiper_arm"
-emitter_offset_m = [0.0, -0.25, 0.0]
+emitter_offset_m = [0.0, -0.215, 0.0]
 
 [[sfx]]
 id = "backup_alarm_beep"
@@ -162,7 +162,7 @@ gain = 0.52
 min_dist_m = 3.0
 max_dist_m = 52.0
 emitter_part = "chassis"
-emitter_offset_m = [0.0, 1.35, -1.42]
+emitter_offset_m = [0.0, 1.161, -1.221]
 
 [[sfx]]
 id = "skidsteer_horn"
@@ -172,7 +172,7 @@ gain = 0.82
 min_dist_m = 3.5
 max_dist_m = 65.0
 emitter_part = "chassis"
-emitter_offset_m = [0.0, 0.90, 0.95]
+emitter_offset_m = [0.0, 0.774, 0.817]
 
 [[sfx]]
 id = "tyre_air_deflate"
