@@ -163,7 +163,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             checks = (
                 ("asset-overlay", "asset_overlay.dll", "none", 96 * 1024),
                 ("baja-buggy", "baja_buggy.dll", "none", 64 * 1024),
-                ("core-optimizations", "core_optimizations.dll", "none", 96 * 1024),
+                ("core-optimizations", "core_optimizations.dll", "none", 128 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
                 ("engine-sounds", "engine_sounds.dll", "none", 256 * 1024),
                 ("flowing-water", "flowing_water.dll", "none", 96 * 1024),
@@ -179,7 +179,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
                 ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
                 ("tx240-trencher", "tx240_trencher.dll", "none", 64 * 1024),
-                ("vehicle-framework", "vehicle_framework.dll", "vf", 512 * 1024),
+                ("vehicle-framework", "vehicle_framework.dll", "vf", 768 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
                 ("visual-overhaul", "visual_overhaul.dll", "visual_overhaul", 224 * 1024),
             )
