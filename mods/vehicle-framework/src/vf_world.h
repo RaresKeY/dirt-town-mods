@@ -4185,10 +4185,11 @@ struct VehicleFrameworkWorld {
                 }
             }
             v.pose.apply_module_mask(bp.arrangement, rec.module_mask);
+            constexpr uint32_t kRecAct = static_cast<uint32_t>(sizeof(rec.actuators) / sizeof(rec.actuators[0]));
             const bool is_v3_rec = (rec.v3_flags & kVfSaveV3FlagValid) != 0u;
-            const uint32_t valid_rec_acts = is_v3_rec ? kMaxActuators : 4u;
+            const uint32_t valid_rec_acts = is_v3_rec ? ((kMaxActuators < kRecAct) ? kMaxActuators : kRecAct) : 4u;
             for (uint32_t a = 0u; a < kMaxActuators; ++a) {
-                if (a < valid_rec_acts && a < bp.anim_rig.actuator_count) {
+                if (a < valid_rec_acts && a < kRecAct && a < bp.anim_rig.actuator_count) {
                     v.anim.actuator_val[a] = clampf(
                         rec.actuators[a], bp.anim_rig.actuators[a].min_val, bp.anim_rig.actuators[a].max_val);
                 } else if (a < bp.anim_rig.actuator_count) {
