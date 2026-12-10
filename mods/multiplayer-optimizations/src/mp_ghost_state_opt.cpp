@@ -66,6 +66,25 @@ struct MpGhostProfile {
     uint8_t exp_get_conn_info[6];
 };
 
+constexpr MpGhostProfile kMpGhost27267753 = {
+    0x1B55180u, 0x1B55120u, 0x1183910u, 0x1B7F4C0u, 0x1C49180u, 0x1A1A220u,
+    0x20EDDD8u, 0x20EDDF0u, 0x20EDDB0u,
+    0x7E8B00u, 0x7ED530u,
+    0x7EDED0u, 0xAE2C64u, 0xB4F559u,
+    0x7EA010u, 0xAF77D2u, 0xB3C8B3u,
+    0x7EA770u, 0xAE5869u,
+    0x7EC960u, 0xB0B78Cu,
+    0x7EB550u, 0xB03B01u,
+    0x7EA880u, 0xAF868Bu,
+    0x7F0370u, 0xB12921u,
+    0xAE8FB0u, 0xB14031u,
+    0xAF81D0u, 0xB15828u, 0xAF82E2u, 0xAF82A3u,
+    0xB53120u, 0xAE2840u, 0xB2DD73u,
+    0xB5533Du,
+    0xAE4E90u, 0xAE5440u,
+    {0xFFu, 0x15u, 0x6Du, 0x8Au, 0x59u, 0x01u},
+};
+
 constexpr MpGhostProfile kMpGhost27184849 = {
     0x1B43C40u, 0x1B43BE0u, 0x1224290u, 0x1B6B060u, 0x1C55860u, 0x1A0A5B0u,
     0x27B8C58u, 0x27B8C70u, 0x27B8C30u,
@@ -374,6 +393,15 @@ void DT_WIN_ABI hook_serialize_ghost_0b(const void* msg_void, StdVecU8* out) {
 
 void DT_WIN_ABI hook_serialize_mach_05(const uint8_t* msg, StdVecU8* out, int32_t full_precision) {
     if (!msg || !out || !g_compress_rigid_body) {
+        if (g_stock_serialize_mach05)
+            g_stock_serialize_mach05(msg, out, full_precision);
+        return;
+    }
+
+    // Staging build 27267753 extended MachineStateMsg trailing wire fields (+0x2FC..+0x3AC);
+    // pre-reserve the output vector and delegate to stock serializer for bit-exact wire framing.
+    if (dt_mp_opt::g_mp_ctx.build == dt_mp_opt::MpGameBuild::Build27267753) {
+        ensure_vec_append_capacity(out, dt_mp_opt::kMachPkt05ReserveBytes, dt_mp_opt::kMachPkt05ReserveBytes);
         if (g_stock_serialize_mach05)
             g_stock_serialize_mach05(msg, out, full_precision);
         return;
@@ -817,7 +845,9 @@ uint32_t init_mp_ghost_state_opt(const DtHostApi* api, bool has_f16c) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const MpGhostProfile& p = g_mp_ctx.is_27184849 ? kMpGhost27184849 : kMpGhost27140130;
+    const MpGhostProfile& p = (g_mp_ctx.build == MpGameBuild::Build27267753) ? kMpGhost27267753
+                            : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpGhost27184849
+                                                                             : kMpGhost27140130;
 
     g_has_f16c = has_f16c;
     g_conn_info_limiter.reset();

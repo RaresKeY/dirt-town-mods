@@ -25,8 +25,9 @@ constexpr int32_t kLinePullStockMaxAgeTicks = 90;  // 0x5A (1.5 s at 60 Hz)
 constexpr uint32_t kLinePullHandoffGraceTicks = 15u; // 0.25 s bounded post-handoff carryover
 constexpr uint32_t kLinePullMaxValidSlots = 16u;
 
-// Verified ChainEntry layout (identical on Steam builds 27184849 & 27140130).
+// Verified ChainEntry layout (0x3A0 on 27140130/27184849; 0x420 on 27267753).
 constexpr size_t kChainEntryStride = 0x3A0u;
+constexpr size_t kChainEntryStride27267753 = 0x420u;
 constexpr uint8_t kChainEndTypeMachine = 2u;
 constexpr size_t kChainEnd0TypeOff = 0x00u;
 constexpr size_t kChainEnd0MachineIdxOff = 0x0Cu;
@@ -43,17 +44,18 @@ struct SoftLeaseDecision {
 inline bool is_machine_attached_to_active_chain(
     const uint8_t* chains_beg,
     const uint8_t* chains_end,
-    int32_t machine_idx
+    int32_t machine_idx,
+    size_t entry_stride = kChainEntryStride
 ) {
-    if (!chains_beg || !chains_end || chains_end <= chains_beg || machine_idx < 0)
+    if (!chains_beg || !chains_end || chains_end <= chains_beg || machine_idx < 0 || entry_stride < kChainEnd1MachineIdxOff + 4u)
         return false;
     const size_t total_bytes = static_cast<size_t>(chains_end - chains_beg);
-    size_t count = total_bytes / kChainEntryStride;
+    size_t count = total_bytes / entry_stride;
     if (count > kMaxChainScanCount)
         count = kMaxChainScanCount;
 
     for (size_t i = 0; i < count; ++i) {
-        const uint8_t* entry = chains_beg + i * kChainEntryStride;
+        const uint8_t* entry = chains_beg + i * entry_stride;
         if (entry[kChainEnd0TypeOff] == kChainEndTypeMachine) {
             const int32_t m0 = *reinterpret_cast<const int32_t*>(entry + kChainEnd0MachineIdxOff);
             if (m0 == machine_idx)

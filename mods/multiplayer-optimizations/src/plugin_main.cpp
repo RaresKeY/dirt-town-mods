@@ -175,9 +175,14 @@ bool env_flag_disabled(const char* name) {
 extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION)
         return DT_MOD_ERR_INVALID_ARG;
-    const bool is_27184849 = dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27184849Sha);
-    const bool is_27140130 = dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27140130Sha);
-    if (!is_27184849 && !is_27140130) {
+    dt_mp_opt::MpGameBuild build = dt_mp_opt::MpGameBuild::Build27184849;
+    if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27267753Sha)) {
+        build = dt_mp_opt::MpGameBuild::Build27267753;
+    } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27184849Sha)) {
+        build = dt_mp_opt::MpGameBuild::Build27184849;
+    } else if (dt_mp_opt::str_eq(api->exe_sha256, dt_mp_opt::kBuild27140130Sha)) {
+        build = dt_mp_opt::MpGameBuild::Build27140130;
+    } else {
         if (api->log)
             api->log(DT_LOG_WARN, "multiplayer-optimizations", "unsupported game build hash; skipping hooks.");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
@@ -186,10 +191,21 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     dt_mp_opt::g_mp_ctx.api = api;
     dt_mp_opt::g_mp_ctx.game_base = api->exe_base;
     dt_mp_opt::g_mp_ctx.image_size = api->exe_image_size;
-    dt_mp_opt::g_mp_ctx.is_27184849 = is_27184849;
-    dt_mp_opt::g_mp_ctx.net_off = is_27184849
-        ? dt_mp_opt::MpNetOffsets{0x80u, 0x1440u, 0x1448u, 0x1598u, 0x15F8u, 0x1748u, 0x1B6Cu}
-        : dt_mp_opt::MpNetOffsets{0x60u, 0x1418u, 0x1420u, 0x1558u, 0x15B0u, 0x1700u, 0x1B24u};
+    dt_mp_opt::g_mp_ctx.build = build;
+    switch (build) {
+        case dt_mp_opt::MpGameBuild::Build27267753:
+            dt_mp_opt::g_mp_ctx.net_off =
+                dt_mp_opt::MpNetOffsets{0x80u, 0x1440u, 0x1448u, 0x1598u, 0x15F8u, 0x1778u, 0x1B9Cu};
+            break;
+        case dt_mp_opt::MpGameBuild::Build27184849:
+            dt_mp_opt::g_mp_ctx.net_off =
+                dt_mp_opt::MpNetOffsets{0x80u, 0x1440u, 0x1448u, 0x1598u, 0x15F8u, 0x1748u, 0x1B6Cu};
+            break;
+        case dt_mp_opt::MpGameBuild::Build27140130:
+            dt_mp_opt::g_mp_ctx.net_off =
+                dt_mp_opt::MpNetOffsets{0x60u, 0x1418u, 0x1420u, 0x1558u, 0x15B0u, 0x1700u, 0x1B24u};
+            break;
+    }
     dt_mp_opt::detect_cpu_features(dt_mp_opt::g_mp_ctx.has_avx2, dt_mp_opt::g_mp_ctx.has_f16c);
     dt_mp_opt::g_mp_ctx.verbose = dt_mp_opt::env_flag_enabled("DT_MP_OPT_LOG");
     dt_mp_opt::g_mp_state.effective_send_rate_kbs = 8192u;

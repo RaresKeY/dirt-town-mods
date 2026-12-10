@@ -47,6 +47,16 @@ struct CpuSimProfile {
     size_t off_ground_terrain_revision;
 };
 
+constexpr CpuSimProfile kCpuSim27267753 = {
+    0x01B80000u, 0x002163D0u,
+    0x01B55180u, 0x00417A90u, 0x0041AF7Eu,
+    0x004338A0u,
+    0x007FFAB0u, 0x00811050u, 0x008111A0u, 0x00811910u,
+    0x0080E570u, 0x00813B60u, 0x00815BC0u, 0x00816B30u, 0x00819460u, 0x0081CF20u,
+    0x00E126D0u, 0x01007010u, 0x010070D0u, 0x01007510u,
+    0x3970u, 0x263E8u, 0x940u,
+};
+
 constexpr CpuSimProfile kCpuSim27184849 = {
     0x01B6C000u, 0x002277D0u,
     0x01B43C40u, 0x00356CE0u, 0x0035A0DEu,
@@ -1024,7 +1034,9 @@ uint32_t init_cpu_sim_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->resolve_rva || !api->hook_jump || !api->hook_call)
         return DT_MOD_ERR_INVALID_ARG;
 
-    const CpuSimProfile& p = g_core_ctx.is_27184849 ? kCpuSim27184849 : kCpuSim27140130;
+    const CpuSimProfile& p = (g_core_ctx.build == GameBuild::Build27267753) ? kCpuSim27267753
+                           : (g_core_ctx.build == GameBuild::Build27184849) ? kCpuSim27184849
+                                                                            : kCpuSim27140130;
     g_off_world_ground = p.off_world_ground;
     g_off_world_floor_heights = p.off_world_floor_heights;
     g_off_ground_terrain_revision = p.off_ground_terrain_revision;

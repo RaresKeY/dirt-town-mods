@@ -49,6 +49,18 @@ struct GrainGpuProfile {
     uint8_t exp_gpu_ts_begin[12];
 };
 
+constexpr GrainGpuProfile kGrainGpu27267753 = {
+    0x10C3B5Fu, 0x12A9630u, 0x10C3174u, 0xBD8FB0u,
+    0x129A4E0u, 0x129A5F0u, 0x14614B0u,
+    0x12AD1C4u, 0xBDB2AFu, 0x12956B0u,
+    0x20D33C0u, 0x20D1320u, 0x20D1321u, 0x20D1322u, 0x20D1324u,
+    0x20D1338u, 0x20D1340u, 0x20D1360u, 0x20D3370u, 0x20D3390u, 0x20D33D8u,
+    0xE22AA6u, 0xB4F3D2u, 0x12A8620u,
+    0x12AA24Fu, 0x12A5CB0u, 0x1B55180u, 0x1B55120u,
+    0xBDA5C1u, 0xBDA678u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0xD4u, 0x8Eu, 0xE3u, 0x00u, 0x00u},
+};
+
 constexpr GrainGpuProfile kGrainGpu27184849 = {
     0x1152FB8u, 0x1367CF0u, 0x11525EDu, 0xC55EB0u,
     0x13586E0u, 0x13587F0u, 0x1528130u,
@@ -473,7 +485,11 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
     if (!api || !api->hook_call || !api->hook_jump)
         return DT_MOD_ERR_INVALID_ARG;
 
-    g_gpu_prof = g_core_ctx.is_27184849 ? &kGrainGpu27184849 : &kGrainGpu27140130;
+    switch (g_core_ctx.build) {
+        case GameBuild::Build27267753: g_gpu_prof = &kGrainGpu27267753; break;
+        case GameBuild::Build27184849: g_gpu_prof = &kGrainGpu27184849; break;
+        case GameBuild::Build27140130: g_gpu_prof = &kGrainGpu27140130; break;
+    }
     const GrainGpuProfile& p = *g_gpu_prof;
 
     g_stock_gpu_ts_end = reinterpret_cast<GpuTsEndFn>(game_va(p.gpu_ts_end));

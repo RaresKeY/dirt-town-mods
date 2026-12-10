@@ -27,14 +27,34 @@ struct MpChainNetProfile {
     size_t off_world_tick;
     size_t off_world_chains_beg;
     size_t off_machine_idx;
+    size_t chain_entry_stride;
+    size_t off_chain_sender_slot;
+    size_t off_chain_pull_tick;
     uint8_t exp_host_lease[32];
     uint8_t exp_line_pull[9];
+    uint32_t exp_line_pull_len;
+};
+
+constexpr MpChainNetProfile kMpChainNet27267753 = {
+    0xB143B8u, 0xB143D8u,
+    0xD21A71u, 0xD21AE0u, 0xD21A80u,
+    0x17384u, 0x110D0u, 0xFC4u,
+    0x420u, 0x28Cu, 0x294u,
+    {
+        0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu,
+        0x4Eu, 0xC1u, 0x41u, 0x8Bu, 0x8Eu, 0x84u, 0x73u, 0x01u,
+        0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+        0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u,
+    },
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
 };
 
 constexpr MpChainNetProfile kMpChainNet27184849 = {
     0xB907DAu, 0xB907FAu,
     0xD97372u, 0xD973E0u, 0xD97380u,
     0x16A58u, 0x10E70u, 0xDA4u,
+    0x3A0u, 0x294u, 0x29Cu,
     {
         0x85u, 0xC0u, 0xBAu, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu,
         0x4Eu, 0xC2u, 0x41u, 0x8Bu, 0x96u, 0x58u, 0x6Au, 0x01u,
@@ -42,12 +62,14 @@ constexpr MpChainNetProfile kMpChainNet27184849 = {
         0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xC8u, 0x0Fu, 0x9Fu, 0xC2u,
     },
     {0x41u, 0x39u, 0x8Bu, 0x94u, 0x02u, 0x00u, 0x00u, 0x74u, 0x65u},
+    9u,
 };
 
 constexpr MpChainNetProfile kMpChainNet27140130 = {
     0xB5027Du, 0xB5029Du,
     0xD4D432u, 0xD4D4A0u, 0xD4D440u,
     0x164D8u, 0x10CD0u, 0xD84u,
+    0x3A0u, 0x294u, 0x29Cu,
     {
         0x85u, 0xC0u, 0xBAu, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu,
         0x4Eu, 0xC2u, 0x41u, 0x8Bu, 0x96u, 0xD8u, 0x64u, 0x01u,
@@ -55,6 +77,7 @@ constexpr MpChainNetProfile kMpChainNet27140130 = {
         0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xC8u, 0x0Fu, 0x9Fu, 0xC2u,
     },
     {0x41u, 0x39u, 0x8Bu, 0x94u, 0x02u, 0x00u, 0x00u, 0x74u, 0x65u},
+    9u,
 };
 
 const MpChainNetProfile* g_chain_net_prof = &kMpChainNet27184849;
@@ -89,7 +112,9 @@ uint64_t DT_WIN_ABI dt_chain_eval_lease_packed(
     if (world && machine_idx >= 0) {
         const auto* chains_beg = *reinterpret_cast<const uint8_t* const*>(world + p.off_world_chains_beg);
         const auto* chains_end = *reinterpret_cast<const uint8_t* const*>(world + p.off_world_chains_beg + 8u);
-        attached = dt_mp_opt::is_machine_attached_to_active_chain(chains_beg, chains_end, machine_idx);
+        attached = dt_mp_opt::is_machine_attached_to_active_chain(
+            chains_beg, chains_end, machine_idx, p.chain_entry_stride
+        );
     }
 
     const dt_mp_opt::SoftLeaseDecision d = dt_mp_opt::evaluate_soft_lease(
@@ -108,9 +133,10 @@ uint8_t DT_WIN_ABI dt_chain_eval_line_pull_gate(
 ) {
     if (!world || !chain_end)
         return 0u;
-    const int32_t sender_slot = *reinterpret_cast<const int32_t*>(chain_end + 0x294u);
-    const int32_t pull_tick = *reinterpret_cast<const int32_t*>(chain_end + 0x29Cu);
-    const int32_t world_tick = *reinterpret_cast<const int32_t*>(world + g_chain_net_prof->off_world_tick);
+    const MpChainNetProfile& p = *g_chain_net_prof;
+    const int32_t sender_slot = *reinterpret_cast<const int32_t*>(chain_end + p.off_chain_sender_slot);
+    const int32_t pull_tick = *reinterpret_cast<const int32_t*>(chain_end + p.off_chain_pull_tick);
+    const int32_t world_tick = *reinterpret_cast<const int32_t*>(world + p.off_world_tick);
     return g_chain_owner_history.evaluate_line_pull_gate(
         reinterpret_cast<uintptr_t>(chain_end),
         cur_owner,
@@ -121,7 +147,9 @@ uint8_t DT_WIN_ABI dt_chain_eval_line_pull_gate(
 }
 
 void dt_chain_host_lease_asm();
+void dt_chain_host_lease_27267753_asm();
 void dt_chain_line_pull_owner_asm();
+void dt_chain_line_pull_owner_27267753_asm();
 
 // SEH-annotated Win64 trampolines for soft-take lease hysteresis & 0x31 line_pull carryover.
 __asm__(
@@ -214,6 +242,93 @@ __asm__(
     "1:\n"
     "  jmp *dt_chain_line_pull_accept(%rip)\n"
     ".seh_endproc\n"
+
+    // Build 27267753 host soft-take lease timeout comparison (32 bytes @ 0xB143B8).
+    // Entry: %r14 = World*, %r12 = Machine*, %eax = stock_timeout_ticks, %edx = lease_tick.
+    // Outputs: %edx = new_lease_tick, %ecx = keep_flag (0/1), %eax = 0xC0000000.
+    ".globl dt_chain_host_lease_27267753_asm\n"
+    ".def dt_chain_host_lease_27267753_asm; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_chain_host_lease_27267753_asm\n"
+    "dt_chain_host_lease_27267753_asm:\n"
+    "  pushq %r8\n"
+    "  .seh_pushreg %r8\n"
+    "  pushq %r9\n"
+    "  .seh_pushreg %r9\n"
+    "  pushq %r10\n"
+    "  .seh_pushreg %r10\n"
+    "  pushq %r11\n"
+    "  .seh_pushreg %r11\n"
+    "  subq $0x80, %rsp\n"
+    "  .seh_stackalloc 0x80\n"
+    "  .seh_endprologue\n"
+    "  movups %xmm0, 0x20(%rsp)\n"
+    "  movups %xmm1, 0x30(%rsp)\n"
+    "  movups %xmm2, 0x40(%rsp)\n"
+    "  movups %xmm3, 0x50(%rsp)\n"
+    "  movups %xmm4, 0x60(%rsp)\n"
+    "  movups %xmm5, 0x70(%rsp)\n"
+    "  movl %edx, %r9d\n"
+    "  movl %eax, %r8d\n"
+    "  movq %r12, %rdx\n"
+    "  movq %r14, %rcx\n"
+    "  call dt_chain_eval_lease_packed\n"
+    "  movups 0x70(%rsp), %xmm5\n"
+    "  movups 0x60(%rsp), %xmm4\n"
+    "  movups 0x50(%rsp), %xmm3\n"
+    "  movups 0x40(%rsp), %xmm2\n"
+    "  movups 0x30(%rsp), %xmm1\n"
+    "  movups 0x20(%rsp), %xmm0\n"
+    "  addq $0x80, %rsp\n"
+    "  popq %r11\n"
+    "  popq %r10\n"
+    "  popq %r9\n"
+    "  popq %r8\n"
+    "  movl %eax, %edx\n"
+    "  shrq $32, %rax\n"
+    "  movzbl %al, %ecx\n"
+    "  movl $0xc0000000, %eax\n"
+    "  jmp *dt_chain_lease_cont(%rip)\n"
+    ".seh_endproc\n"
+
+    // Build 27267753 8-byte sender_slot == cur_owner gate in ChainApplyLinePull (@ 0xD21A71).
+    // Entry: %rax = World*, %rbx = chain + end*4, %ecx = cur_owner.
+    ".globl dt_chain_line_pull_owner_27267753_asm\n"
+    ".def dt_chain_line_pull_owner_27267753_asm; .scl 2; .type 32; .endef\n"
+    ".seh_proc dt_chain_line_pull_owner_27267753_asm\n"
+    "dt_chain_line_pull_owner_27267753_asm:\n"
+    "  pushq %rax\n"
+    "  .seh_pushreg %rax\n"
+    "  pushq %rcx\n"
+    "  .seh_pushreg %rcx\n"
+    "  pushq %r8\n"
+    "  .seh_pushreg %r8\n"
+    "  pushq %r9\n"
+    "  .seh_pushreg %r9\n"
+    "  pushq %r10\n"
+    "  .seh_pushreg %r10\n"
+    "  pushq %r11\n"
+    "  .seh_pushreg %r11\n"
+    "  subq $0x20, %rsp\n"
+    "  .seh_stackalloc 0x20\n"
+    "  .seh_endprologue\n"
+    "  movl %ecx, %r8d\n"
+    "  movq %rbx, %rdx\n"
+    "  movq %rax, %rcx\n"
+    "  call dt_chain_eval_line_pull_gate\n"
+    "  movzbl %al, %edx\n"
+    "  addq $0x20, %rsp\n"
+    "  popq %r11\n"
+    "  popq %r10\n"
+    "  popq %r9\n"
+    "  popq %r8\n"
+    "  popq %rcx\n"
+    "  popq %rax\n"
+    "  testb %dl, %dl\n"
+    "  jne 1f\n"
+    "  jmp *dt_chain_line_pull_reject(%rip)\n"
+    "1:\n"
+    "  jmp *dt_chain_line_pull_accept(%rip)\n"
+    ".seh_endproc\n"
 );
 
 } // extern "C"
@@ -230,7 +345,10 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     g_chain_owner_history.reset();
 
-    const MpChainNetProfile& p = g_mp_ctx.is_27184849 ? kMpChainNet27184849 : kMpChainNet27140130;
+    const bool is_27267753 = (g_mp_ctx.build == MpGameBuild::Build27267753);
+    const MpChainNetProfile& p = is_27267753 ? kMpChainNet27267753
+                               : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpChainNet27184849
+                                                                              : kMpChainNet27140130;
     g_chain_net_prof = &p;
     dt_chain_lease_cont = reinterpret_cast<void*>(game_va(p.host_lease_cont));
     dt_chain_line_pull_accept = reinterpret_cast<void*>(game_va(p.line_pull_accept));
@@ -241,7 +359,7 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
         p.host_lease_cmp_site,
         p.exp_host_lease,
         sizeof(p.exp_host_lease),
-        reinterpret_cast<void*>(&dt_chain_host_lease_asm),
+        reinterpret_cast<void*>(is_27267753 ? &dt_chain_host_lease_27267753_asm : &dt_chain_host_lease_asm),
         &cont_unused
     );
     if (rc != DT_MOD_OK) {
@@ -252,8 +370,8 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
     rc = api->hook_jump(
         p.line_pull_owner_site,
         p.exp_line_pull,
-        sizeof(p.exp_line_pull),
-        reinterpret_cast<void*>(&dt_chain_line_pull_owner_asm),
+        p.exp_line_pull_len,
+        reinterpret_cast<void*>(is_27267753 ? &dt_chain_line_pull_owner_27267753_asm : &dt_chain_line_pull_owner_asm),
         &cont_unused
     );
     if (rc != DT_MOD_OK) {

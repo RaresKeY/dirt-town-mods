@@ -19,10 +19,18 @@
 
 namespace dt_core_opt {
 
+constexpr char kBuild27267753Sha[] =
+    "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] =
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] =
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
+
+enum class GameBuild : uint8_t {
+    Build27140130 = 0,
+    Build27184849 = 1,
+    Build27267753 = 2,
+};
 
 struct CpuFeatures {
     bool has_avx2 = false;
@@ -37,7 +45,7 @@ struct CoreRuntimeContext {
     uint32_t image_size = 0;
     CpuFeatures cpu{};
     bool verbose = false;
-    bool is_27184849 = true;
+    GameBuild build = GameBuild::Build27184849;
 };
 
 extern CoreRuntimeContext g_core_ctx;

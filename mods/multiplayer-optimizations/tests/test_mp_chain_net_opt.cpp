@@ -85,6 +85,20 @@ void test_chain_attachment_scanner() {
     assert(!is_machine_attached_to_active_chain(beg, end, 99));
     assert(!is_machine_attached_to_active_chain(beg, end, 0));
 
+    // Also verify build 27267753 TowRecord stride (0x420 bytes).
+    std::vector<uint8_t> chains_420(2u * kChainEntryStride27267753, 0u);
+    uint8_t* c420 = chains_420.data() + 1u * kChainEntryStride27267753;
+    c420[kChainEnd0TypeOff] = kChainEndTypeMachine;
+    write_i32(c420 + kChainEnd0MachineIdxOff, 14);
+    c420[kChainEnd1TypeOff] = kChainEndTypeMachine;
+    write_i32(c420 + kChainEnd1MachineIdxOff, 22);
+    assert(is_machine_attached_to_active_chain(
+        chains_420.data(), chains_420.data() + chains_420.size(), 14, kChainEntryStride27267753));
+    assert(is_machine_attached_to_active_chain(
+        chains_420.data(), chains_420.data() + chains_420.size(), 22, kChainEntryStride27267753));
+    assert(!is_machine_attached_to_active_chain(
+        chains_420.data(), chains_420.data() + chains_420.size(), 14, kChainEntryStride));
+
     std::printf("[PASS] test_chain_attachment_scanner\n");
 }
 
