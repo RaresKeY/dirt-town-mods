@@ -1,6 +1,7 @@
 .text
 .globl dt_temporal_graphics_hook, dt_temporal_read_settings_hook, dt_temporal_write_settings_hook
 .globl dt_temporal_graphics_hook_27184849, dt_temporal_read_settings_hook_27184849, dt_temporal_write_settings_hook_27184849
+.globl dt_temporal_graphics_hook_27267753
 
 dt_temporal_graphics_hook:
 .seh_proc dt_temporal_graphics_hook
@@ -23,6 +24,19 @@ dt_temporal_graphics_hook_27184849:
     .seh_endprologue
     leaq 0x2c(%rsi), %rcx
     vmovss 0xe4(%rsp), %xmm1
+    call dt_temporal_graphics
+    addq $0x20, %rsp
+    jmp dt_temporal_graphics_continue
+.seh_endproc
+
+dt_temporal_graphics_hook_27267753:
+.seh_proc dt_temporal_graphics_hook_27267753
+    /* Build 27267753: RBX points to settings (+0x2C = render_scale), 0xBC(%rsp) -> 0xDC(%rsp) = row_height. */
+    subq $0x20, %rsp
+    .seh_stackalloc 32
+    .seh_endprologue
+    leaq 0x2c(%rbx), %rcx
+    vmovss 0xdc(%rsp), %xmm1
     call dt_temporal_graphics
     addq $0x20, %rsp
     jmp dt_temporal_graphics_continue

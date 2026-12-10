@@ -1,5 +1,5 @@
 .text
-.globl dt_upload_rigid, dt_upload_rigid_27184849
+.globl dt_upload_rigid, dt_upload_rigid_27184849, dt_upload_rigid_27267753
 .seh_proc dt_upload_rigid
 dt_upload_rigid:
     # Build 27140130: RDI is the draw record at these callsites.
@@ -24,8 +24,20 @@ dt_upload_rigid_27184849:
     ret
 .seh_endproc
 
+.seh_proc dt_upload_rigid_27267753
+dt_upload_rigid_27267753:
+    # Build 27267753: R12 is the draw record at these callsites.
+    subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    movq %r12, 32(%rsp)
+    call dt_track_mesh_uniform
+    addq $40, %rsp
+    ret
+.seh_endproc
+
 .ifdef DT_REPLAY_SKIN
-.globl dt_upload_skin, dt_upload_skin_27184849
+.globl dt_upload_skin, dt_upload_skin_27184849, dt_upload_skin_27267753
 .seh_proc dt_upload_skin
 dt_upload_skin:
     # Build 27140130: Both avatar uniform calls keep the draw record in RDI.
@@ -45,6 +57,18 @@ dt_upload_skin_27184849:
     .seh_stackalloc 40
     .seh_endprologue
     movq %rbp, 32(%rsp)
+    call dt_track_skin_uniform
+    addq $40, %rsp
+    ret
+.seh_endproc
+
+.seh_proc dt_upload_skin_27267753
+dt_upload_skin_27267753:
+    # Build 27267753: Both avatar uniform calls keep the draw record in R12.
+    subq $40, %rsp
+    .seh_stackalloc 40
+    .seh_endprologue
+    movq %r12, 32(%rsp)
     call dt_track_skin_uniform
     addq $40, %rsp
     ret
@@ -72,12 +96,12 @@ stock bind_index
 stock draw_indexed
 stock draw_primitives
 
-.macro DT_TOW_RANGE_VARIANTS suf, world_reg, idx_rsp, idx_pushed, off_tick, off_draw_beg, off_draw_end
+.macro DT_TOW_RANGE_VARIANTS suf, world_reg, idx_rsp, idx_pushed, off_tick, off_draw_beg, off_draw_end, stride, end_magic
 .globl dt_begin_tow_range\suf
 dt_begin_tow_range\suf:
     # This stock loop walks scene tow records. The draw vector may relocate
     # while building a line, so keep byte offsets relative to its live base.
-    imulq $0x3a0, \idx_rsp(%rsp), %rax
+    imulq $\stride, \idx_rsp(%rsp), %rax
     addq %rdx, %rax
     pushq %r10
     pushq %r11
@@ -131,9 +155,10 @@ dt_end_tow_range\suf:
 .Ltow_continue\suf:
     popq %r11
     popq %r10
-    movabsq $0x34f72c234f72c235, %r8
+    movabsq $\end_magic, %r8
     jmp dt_tow_end_continue
 .endm
 
-DT_TOW_RANGE_VARIANTS , %r15, 0x88, 0x98, 0x164d8, 0x15df8, 0x15e00
-DT_TOW_RANGE_VARIANTS _27184849, %r12, 0x80, 0x90, 0x16a58, 0x16380, 0x16388
+DT_TOW_RANGE_VARIANTS , %r15, 0x88, 0x98, 0x164d8, 0x15df8, 0x15e00, 0x3a0, 0x34f72c234f72c235
+DT_TOW_RANGE_VARIANTS _27184849, %r12, 0x80, 0x90, 0x16a58, 0x16380, 0x16388, 0x3a0, 0x34f72c234f72c235
+DT_TOW_RANGE_VARIANTS _27267753, %r14, 0x48, 0x58, 0x17384, 0x16be0, 0x16be8, 0x420, 0x0f83e0f83e0f83e1

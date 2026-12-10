@@ -89,3 +89,4 @@
 
 DT_CAPTURE_VIEW_VARIANT dt_capture_view, 0xb38, 0xb40
 DT_CAPTURE_VIEW_VARIANT dt_capture_view_27184849, 0xb80, 0xb88
+DT_CAPTURE_VIEW_VARIANT dt_capture_view_27267753, 0xb98, 0xba0

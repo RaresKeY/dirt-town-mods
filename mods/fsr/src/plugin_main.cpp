@@ -210,8 +210,10 @@ uint32_t dt_off_settings_render_scale = 0x2Cu;
 /* Hook entry points implemented in our other translation units (.S / .cpp). */
 void dt_capture_view();
 void dt_capture_view_27184849();
+void dt_capture_view_27267753();
 void dt_jitter_view();
 void dt_jitter_view_27184849();
+void dt_jitter_view_27267753();
 void dt_present_blit();
 void dt_present_destroy_device();
 void dt_present_swapchain_params();
@@ -220,6 +222,7 @@ void dt_present_wait_acquire();
 void dt_present_wait_swapchain();
 void dt_temporal_graphics_hook();
 void dt_temporal_graphics_hook_27184849();
+void dt_temporal_graphics_hook_27267753();
 void dt_temporal_read_settings_hook();
 void dt_temporal_read_settings_hook_27184849();
 void dt_temporal_settings_equal();
@@ -237,12 +240,16 @@ void dt_track_indexed();
 void dt_track_primitives();
 void dt_upload_rigid();
 void dt_upload_rigid_27184849();
+void dt_upload_rigid_27267753();
 void dt_upload_skin();
 void dt_upload_skin_27184849();
+void dt_upload_skin_27267753();
 void dt_begin_tow_range();
 void dt_begin_tow_range_27184849();
+void dt_begin_tow_range_27267753();
 void dt_end_tow_range();
 void dt_end_tow_range_27184849();
+void dt_end_tow_range_27267753();
 void dt_create_sampler_hook();
 void dt_release_sampler_hook();
 void dt_bind_fragment_samplers_hook();
@@ -260,14 +267,15 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
 
 namespace {
 
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
 struct TemporalBuildTable {
-    bool is_27184849;
-    uint32_t sdl_thunk_delta;
+    uint32_t build_id;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
-    uint32_t imgui_delta;
+    int32_t imgui_delta;
     uint32_t mesh_draw;
     uint32_t toml_find;
     uint32_t toml_bool;
@@ -307,8 +315,10 @@ struct TemporalBuildTable {
     uint32_t rigid_u_sites[3];
     uint32_t skin_u_sites[2];
     uint32_t tow_begin_site;
+    uint32_t tow_begin_len;
     uint8_t tow_begin_exp[15];
     uint32_t tow_end_site;
+    uint8_t tow_end_exp[10];
     uint32_t off_renderer_tail;
     uint32_t off_world_draws;
     uint32_t off_world_tow_straight;
@@ -321,8 +331,33 @@ struct TemporalBuildTable {
     uint32_t screenshot_sites[6];
 };
 
+constexpr TemporalBuildTable kBuild27267753 = {
+    27267753u, -0x53AE0, 0x8AE20u, -0x53940,
+    0xB89AA0u, 0x1A625F0u, 0x1A0C760u, 0x1A0C1A0u,
+    0xA76C50u, 0xA7DF40u, 0xA77EE0u, 0x2Cu, 0x1B30B80u, 0x18930A0u, 0xB714D0u,
+    0x128C830u, 0x1225B40u, 0x1222C57u, 0xA7C4DFu,
+    0xB71461u, 0xB92204u, 0xBB5446u,
+    {0x48, 0x8d, 0x84, 0x24, 0x80, 0x03, 0x00, 0x00},
+    {0x48, 0x8b, 0x84, 0x24, 0x50, 0x00, 0x00, 0x00},
+    0xBB3EC4u, 0xB997B0u,
+    0xBB166Du, {0x4c, 0x8b, 0xa3, 0x50, 0x90, 0x00, 0x00},
+    0x8E8F5Fu, 0x868FA8u, 0x1295590u,
+    0x12229C4u, {0x8b, 0x43, 0x2c, 0x83, 0xf8, 0x4b},
+    0xA7C488u, {0xe8, 0x63, 0x61, 0xfe, 0x00},
+    0xA7F331u, 0xA78313u,
+    {0x84472Du, 0x846C4Du, 0x846D3Du, 0x896F55u},
+    0xBB5F6Cu, 0xBB5478u,
+    {0xB8B7C9u, 0xB8D328u, 0xB8D5B6u},
+    {0xB8E7CFu, 0xB8E7EFu},
+    0xD2C230u, 12u, {0x48, 0x69, 0x44, 0x24, 0x48, 0x20, 0x04, 0x00, 0x00, 0x48, 0x01, 0xd0, 0x00, 0x00, 0x00},
+    0xD2CEE9u, {0x49, 0xb8, 0xe1, 0x83, 0x0f, 0x3e, 0xf8, 0xe0, 0x83, 0x0f},
+    0x60u, 0x16BE0u, 0x16F20u, 0x16F38u, 0x16FA8u, 0x17384u,
+    0xB999CAu, 0xB994E0u,
+    0xB9B8E0u, {0x896E69u, 0x8D243Fu, 0x8EB9A3u, 0u, 0u, 0u},
+};
+
 constexpr TemporalBuildTable kBuild27184849 = {
-    true, 0x73200u, 0x780E0u, 0x73340u,
+    27184849u, 0x73200, 0x780E0u, 0x73340,
     0xC02D70u, 0x1A52DF0u, 0x19FC560u, 0x19FBF50u,
     0xA1BDF0u, 0xA22CB0u, 0xA1D030u, 0x2Cu, 0x1B1E400u, 0x18C3C20u, 0xBEB370u,
     0x134D3B0u, 0x12DDBA0u, 0x12D99E7u, 0xA21597u,
@@ -339,15 +374,15 @@ constexpr TemporalBuildTable kBuild27184849 = {
     0xC2A0EBu, 0xC2A7F5u,
     {0xC05088u, 0xC06A58u, 0xC06CA6u},
     {0xC03B87u, 0xC03BA2u},
-    0xDA4D20u, {0x48, 0x69, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
-    0xDA5522u,
+    0xDA4D20u, 15u, {0x48, 0x69, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
+    0xDA5522u, {0x49, 0xb8, 0x35, 0xc2, 0x72, 0x4f, 0x23, 0x2c, 0xf7, 0x34},
     0x48u, 0x16380u, 0x166D8u, 0x166F0u, 0x16760u, 0x16A58u,
     0xC1178Au, 0xC112A0u,
     0xC13CB0u, {0x7ED5D9u, 0x830095u, 0x844B61u, 0xA33C71u, 0xA36A6Fu, 0xB4C152u},
 };
 
 constexpr TemporalBuildTable kBuild27140130 = {
-    false, 0x0u, 0x0u, 0x0u,
+    27140130u, 0, 0x0u, 0,
     0xBBD230u, 0x19DD8B0u, 0x1986FC0u, 0x1986A50u,
     0x9E0290u, 0x9E6C90u, 0x9E1530u, 0x24u, 0x1AA6E00u, 0x18508A0u, 0xBA57E0u,
     0x12DA670u, 0x126B6E0u, 0x12675AEu, 0x9E5929u,
@@ -364,8 +399,8 @@ constexpr TemporalBuildTable kBuild27140130 = {
     0xBE376Au, 0xBE3ED5u,
     {0xBBEB97u, 0xBBFDD0u, 0xBBFFC3u},
     {0xBC208Cu, 0xBC20A9u},
-    0xD66F80u, {0x48, 0x69, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
-    0xD6775Eu,
+    0xD66F80u, 15u, {0x48, 0x69, 0x84, 0x24, 0x88, 0x00, 0x00, 0x00, 0xa0, 0x03, 0x00, 0x00, 0x48, 0x01, 0xd0},
+    0xD6775Eu, {0x49, 0xb8, 0x35, 0xc2, 0x72, 0x4f, 0x23, 0x2c, 0xf7, 0x34},
     0x0u, 0x15DF8u, 0x16158u, 0x16170u, 0x161E0u, 0x164D8u,
     0xBCBE6Eu, 0xBCB9C0u,
     0xBCDEC0u, {0x7B9C02u, 0x7F762Fu, 0x9F73C7u, 0x9FA0C8u, 0xB0CEE9u, 0u},
@@ -445,14 +480,19 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         utf8_to_utf16(api->mod_dir, g_fsr_mod_dir_w, sizeof(g_fsr_mod_dir_w) / sizeof(g_fsr_mod_dir_w[0]));
 
     const TemporalBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+        tbl = &kBuild27267753;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping FSR");
+        api->log(DT_LOG_WARN, "fsr", "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping FSR");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
+
+    const bool is_27267753 = tbl->build_id == 27267753u;
+    const bool is_27184849 = tbl->build_id == 27184849u;
 
     dt_off_renderer_tail = tbl->off_renderer_tail;
     dt_off_world_draws = tbl->off_world_draws;
@@ -535,8 +575,12 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     // 3. Camera capture + Halton jitter entry.
-    void* fn_capture = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_capture_view_27184849) : reinterpret_cast<void*>(&dt_capture_view);
-    void* fn_jitter = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_jitter_view_27184849) : reinterpret_cast<void*>(&dt_jitter_view);
+    void* fn_capture = is_27267753
+        ? reinterpret_cast<void*>(&dt_capture_view_27267753)
+        : (is_27184849 ? reinterpret_cast<void*>(&dt_capture_view_27184849) : reinterpret_cast<void*>(&dt_capture_view));
+    void* fn_jitter = is_27267753
+        ? reinterpret_cast<void*>(&dt_jitter_view_27267753)
+        : (is_27184849 ? reinterpret_cast<void*>(&dt_jitter_view_27184849) : reinterpret_cast<void*>(&dt_jitter_view));
     CHECK_OK(api->hook_call(tbl->scene_post_site, tbl->scene_post_target, fn_capture, &dt_ptr_dt_stock_post), "capture_view");
     CHECK_OK(api->hook_jump(tbl->jitter_site, tbl->jitter_exp, 7, fn_jitter, &dt_ptr_dt_jitter_continue), "jitter_view");
 
@@ -550,17 +594,29 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(tbl->wait_swapchain_1, tbl->wait_swapchain_target, reinterpret_cast<void*>(&dt_present_wait_swapchain), nullptr), "wait_swapchain_1");
 
     // 5. Settings -> Graphics Upscaler/Preset/Sharpening/Mip-Bias UI & TOML persistence hooks.
-    void* fn_gfx = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_temporal_graphics_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_graphics_hook);
-    void* fn_read = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_temporal_read_settings_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_read_settings_hook);
-    void* fn_write = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_temporal_write_settings_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_write_settings_hook);
+    void* fn_gfx = is_27267753
+        ? reinterpret_cast<void*>(&dt_temporal_graphics_hook_27267753)
+        : (is_27184849 ? reinterpret_cast<void*>(&dt_temporal_graphics_hook_27184849) : reinterpret_cast<void*>(&dt_temporal_graphics_hook));
+    void* fn_read = (is_27267753 || is_27184849)
+        ? reinterpret_cast<void*>(&dt_temporal_read_settings_hook_27184849)
+        : reinterpret_cast<void*>(&dt_temporal_read_settings_hook);
+    void* fn_write = (is_27267753 || is_27184849)
+        ? reinterpret_cast<void*>(&dt_temporal_write_settings_hook_27184849)
+        : reinterpret_cast<void*>(&dt_temporal_write_settings_hook);
     CHECK_OK(api->hook_jump(tbl->graphics_ui_site, tbl->graphics_ui_exp, 6, fn_gfx, nullptr), "graphics_ui");
     CHECK_OK(api->hook_jump(tbl->read_settings_site, tbl->read_settings_exp, 5, fn_read, nullptr), "read_settings");
     CHECK_OK(api->hook_call(tbl->settings_equal_site, tbl->settings_equal, reinterpret_cast<void*>(&dt_temporal_settings_equal), &dt_ptr_dt_stock_settings_equal), "settings_equal");
     CHECK_OK(api->hook_call(tbl->write_settings_site, tbl->stream_init, fn_write, &dt_ptr_dt_stock_stream_init), "write_settings");
-    CHECK_OK(api->hook_call(tbl->render_size_sites[0], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), &dt_ptr_dt_stock_render_size), "render_size_0");
-    CHECK_OK(api->hook_call(tbl->render_size_sites[1], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_1");
-    CHECK_OK(api->hook_call(tbl->render_size_sites[2], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_2");
-    CHECK_OK(api->hook_call(tbl->render_size_sites[3], tbl->render_size, reinterpret_cast<void*>(&dt_temporal_render_size), nullptr), "render_size_3");
+    bool chained_render_size = false;
+    for (uint32_t site : tbl->render_size_sites) {
+        if (site != 0u) {
+            CHECK_OK(api->hook_call(site, tbl->render_size,
+                                    reinterpret_cast<void*>(&dt_temporal_render_size),
+                                    chained_render_size ? nullptr : &dt_ptr_dt_stock_render_size),
+                     "render_size");
+            chained_render_size = true;
+        }
+    }
 
     // 6. Rigid & skinned mesh draw capture for motion replay (distinct site0/site1 chains!).
     CHECK_OK(api->hook_call(tbl->draw_site_0, tbl->mesh_draw, reinterpret_cast<void*>(&dt_track_mesh_site0), &dt_ptr_dt_stock_mesh_draw_site0), "draw_site_0");
@@ -572,8 +628,12 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_sdl_thunk(0x135C550u + td, 0x1AE5448u + sd, reinterpret_cast<void*>(&dt_track_indexed), &dt_ptr_stock_draw_indexed), "track_indexed");
     CHECK_OK(api->hook_sdl_thunk(0x135C570u + td, 0x1AE5458u + sd, reinterpret_cast<void*>(&dt_track_primitives), &dt_ptr_stock_draw_primitives), "track_primitives");
 
-    void* fn_rigid = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_upload_rigid_27184849) : reinterpret_cast<void*>(&dt_upload_rigid);
-    void* fn_skin = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_upload_skin_27184849) : reinterpret_cast<void*>(&dt_upload_skin);
+    void* fn_rigid = is_27267753
+        ? reinterpret_cast<void*>(&dt_upload_rigid_27267753)
+        : (is_27184849 ? reinterpret_cast<void*>(&dt_upload_rigid_27184849) : reinterpret_cast<void*>(&dt_upload_rigid));
+    void* fn_skin = is_27267753
+        ? reinterpret_cast<void*>(&dt_upload_skin_27267753)
+        : (is_27184849 ? reinterpret_cast<void*>(&dt_upload_skin_27184849) : reinterpret_cast<void*>(&dt_upload_skin));
     const uint32_t vuni = 0x135E720u + td;
     CHECK_OK(api->hook_call(tbl->rigid_u_sites[0], vuni, fn_rigid, &dt_ptr_dt_stock_vertex_uniform), "rigid_u_0");
     CHECK_OK(api->hook_call(tbl->rigid_u_sites[1], vuni, fn_rigid, nullptr), "rigid_u_1");
@@ -582,11 +642,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(tbl->skin_u_sites[1], vuni, fn_skin, nullptr), "skin_u_1");
 
     {
-        const uint8_t te_exp[10] = {0x49, 0xb8, 0x35, 0xc2, 0x72, 0x4f, 0x23, 0x2c, 0xf7, 0x34};
-        void* fn_tb = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_begin_tow_range_27184849) : reinterpret_cast<void*>(&dt_begin_tow_range);
-        void* fn_te = tbl->is_27184849 ? reinterpret_cast<void*>(&dt_end_tow_range_27184849) : reinterpret_cast<void*>(&dt_end_tow_range);
-        CHECK_OK(api->hook_jump(tbl->tow_begin_site, tbl->tow_begin_exp, 15, fn_tb, &dt_ptr_dt_tow_begin_continue), "tow_begin");
-        CHECK_OK(api->hook_jump(tbl->tow_end_site, te_exp, 10, fn_te, &dt_ptr_dt_tow_end_continue), "tow_end");
+        void* fn_tb = is_27267753
+            ? reinterpret_cast<void*>(&dt_begin_tow_range_27267753)
+            : (is_27184849 ? reinterpret_cast<void*>(&dt_begin_tow_range_27184849) : reinterpret_cast<void*>(&dt_begin_tow_range));
+        void* fn_te = is_27267753
+            ? reinterpret_cast<void*>(&dt_end_tow_range_27267753)
+            : (is_27184849 ? reinterpret_cast<void*>(&dt_end_tow_range_27184849) : reinterpret_cast<void*>(&dt_end_tow_range));
+        CHECK_OK(api->hook_jump(tbl->tow_begin_site, tbl->tow_begin_exp, tbl->tow_begin_len, fn_tb, &dt_ptr_dt_tow_begin_continue), "tow_begin");
+        CHECK_OK(api->hook_jump(tbl->tow_end_site, tbl->tow_end_exp, 10, fn_te, &dt_ptr_dt_tow_end_continue), "tow_end");
     }
 
     // 7. FSR negative mip LOD bias (world samplers) & unused fxaa_fs skip under steady-state FSR.
