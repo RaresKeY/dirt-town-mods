@@ -23,10 +23,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 
-from verify import BUILD_ID, verify_win64_dll  # noqa: E402
+from verify import BUILD_ID, KNOWN_STOCK_BUILDS, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 FORBIDDEN_BUNDLE_BASENAMES = frozenset({
@@ -294,9 +294,7 @@ def build_portable_zip(
         "win_dnd.py",
         "ui_tk.py",
         "ui_pack_tk.py",
-        "stock-files.sha256",
-        "stock-files-27140130.sha256",
-        "stock-files-27267753.sha256",
+        *sorted({manifest for _, manifest in KNOWN_STOCK_BUILDS.values()}),
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
     loader_media_dir = loader_dir / "media"

@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -13,7 +13,7 @@
  *   3. Publishes versioned C service "dt.engine_sounds" v1 via DtHostApi::register_service so
  *      vehicle-framework and custom vehicle mods (Buggy, Skidsteer, Helicopter) attach live engines.
  *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on Steam
- *      builds 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
+ *      builds 27290801, 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
  */
 
 #include "dt_engine_sounds_api.h"
@@ -93,6 +93,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -144,6 +145,23 @@ struct EngineSoundsBuildTable {
     uint32_t off_voice_running;
     uint32_t off_voice_cab_res_a;
     uint32_t off_voice_cab_res_b;
+};
+
+constexpr EngineSoundsBuildTable kBuild27290801 = {
+    0x8A2628u, 0x88A920u,
+    0xBEDE84u, 0xBD3730u,
+    0xB0C4E4u, 0x134A860u,
+    0xAD5213u, 0xAD0B90u,
+    0xACE2D0u, {0xAD24E8u, 0xAD275Fu, 0xAD2AFAu},
+    0x18E2BF0u, 0x18E2E20u,
+    0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
+    -0x14560, 0xCAE20u,
+    0x1267F00u, 0x128D730u, 0x175A600u,
+    0x175A6D0u, 0x175A6F0u, 0x17552F0u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B20u,
+    0xEFCCu, 0xEFD0u,
+    0x6Cu, 0x78u, 0x80u, 0x8Cu, 0xFCu,
+    0x1A3Cu, 0x1A40u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27267753 = {
@@ -1537,7 +1555,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        g_build = &kBuild27290801;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;

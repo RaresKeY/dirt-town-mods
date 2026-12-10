@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27267753, 27184849, and 27140130.
+ * Targets Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -116,6 +116,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -293,6 +294,49 @@ struct VehicleFrameworkBuildTable {
     uint32_t shadow_mesh_draw_target;
     uint32_t main_shadow_draw_site;
     uint32_t cab_shadow_draw_site;
+};
+
+constexpr VehicleFrameworkBuildTable kBuild27290801 = {
+    0xBCC184u,
+    0xC541A0u, 0xC550F0u, 0x72F7B0u, 0xAB75C0u, 0x14u,
+    0x8A2628u, 0x88A920u,
+    0xBEDE84u, 0xBD3730u, 0x60u,
+    {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
+    0x45227Eu, 0x44ED90u,
+    {0xB480DFu, 0xB49824u, 0xB51B90u, 0xB5295Au}, 0x11B48D0u,
+    0x8AD2ADu, 0x127C600u, 0x1280820u,
+    {0xB5D143u, 0xB5D1B1u, 0u}, 0xB505A0u,
+    0xD7AC3Cu, 0xD7A270u,
+    0xD4E590u, 4u, {0xD6240Eu, 0xD6258Fu, 0xD6267Du, 0xD63CB4u},
+    0xD7E0C0u, {0xD7EBBCu, 0xD7F05Cu, 0xD80E69u, 0xD80E7Fu, 0xD81EC7u, 0xD81EDEu, 0xD8799Au, 0xD88347u, 0xD8C010u, 0u},
+    0x3EF760u, 0x3F1040u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u,
+    0x1680E60u, 0x1971910u, 0x1947810u,
+    0x1D9F110u, 0x1D9F040u, 0x1D9E580u,
+    0x1B95DD0u, 0x1B95CF0u,
+    -0x14560, 0xCAE20u,
+    0x1267F00u, 0x128D730u, 0x175A600u, 0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x17552F0u,
+    0x177C050u, 0x1788970u, 0x1788E00u, 0x17EA9D0u, 0x128B780u, 0x128C640u, 0x12680B0u, 0x1755100u,
+    0x1751620u, 0x1755090u, 0x1BBF470u, 0x1020880u, 0x5CD0u,
+    0x4A00u, 0x110F0u, 0x15C14u, 0x11648u,
+    0x12650u, 0x156A0u, 0x15770u, 0x15B5Cu, 0x15B60u, 0x15C18u, 0x71C0u, 0xFC0u, 0x10A0u, 0x1160u,
+    0x1440u, 0x1448u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x3F4B00u, 0x5236F0u,
+    0x10FE4DDu, 0xD09780u, 0x10FE4E5u, 0xD0BD20u, 0x10FF680u, 0xDD2AF0u,
+    0x10FE6C8u, 0xC7DA80u, 0xC7DC92u, 0x52CF60u, 0x530179u, 0x52B9B0u, 0xC7DCDCu,
+    -0x143C0, 0x128EE70u, 0x1624CF0u, 0x3F81B0u,
+    0x3990u, 0x1630Au, 0x163E8u, 0x838BB0u, 0x84FC30u, 0x119CB30u, 0x1980A90u, 0xCB6930u,
+    0x1BAD900u, 0x1BBF4D0u, 0x1738u,
+    0x1101C02u, 0x12E3160u, 0x12DCFA0u, 0x12DC740u, 0x4A70u, 0x16698u, 0x26788u, 0x15B70u,
+    0x3F5120u, 0x160B420u,
+    0x160BA60u, 0x160D060u, 0x160F1D0u, 0x160FC10u,
+    0x16106E0u, 0x1610AA0u, 0x16137B0u, 0x1613D00u, 0x1665350u,
+    0xBEB8EDu, 0xBC9050u, 0x9068u, 0x90D0u,
+    0x10AE8u, 0x109B0u, 0x1171860u, 0x1172580u, 0x1166180u, 0x11654A0u,
+    0x15D68u,
+    0x11F098Eu, 0x11E0520u, 0x11E0AD2u, 0x11E0C5Fu, 0x11E1044u,
+    0x11E6FCDu, 0x1268A40u, 0x11FD316u, 0x1299850u, 0x11F10A0u, 0x1EC40u,
+    0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
+    0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -7338,7 +7382,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27290801Sha)) {
+        g_build = &kBuild27290801;
+    } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
     } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;

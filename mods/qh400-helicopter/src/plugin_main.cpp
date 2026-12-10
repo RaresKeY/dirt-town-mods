@@ -1,7 +1,7 @@
 /* Dirt Town Quartz QH-400 Utility Helicopter — Standalone Runtime Plugin (qh400_heli.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
 #include "dt_controls_ui_api.h"
@@ -105,6 +105,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -209,6 +210,32 @@ struct Qh400BuildTable {
     uint32_t mesh_draw_main_shadow_site;
     uint32_t mesh_draw_cab_shadow_site;
     uint32_t mesh_draw_target;
+};
+
+constexpr Qh400BuildTable kBuild27290801 = {
+    0xBCC184u, 0xC541A0u, 0xC550F0u, 0x3F4B00u, 0x5236F0u, 0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
+    -0x14560, 0xCAE20u, -0x143C0, 0x1267F00u, 0x12CBD70u, 0x128D730u, 0x12680B0u,
+    0x8A2628u, 0x88A920u, 0xBEDE84u, 0xBD3730u,
+    {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
+    0x45227Eu, 0x44ED90u, 0x1020880u, 0x5CD0u,
+    0x10FE4DDu, 0xD09780u, 0x10FE4E5u, 0xD0BD20u, 0x10FF680u, 0xDD2AF0u, 0x10FE6C8u, 0xC7DA80u,
+    0xC7DC92u, 0x52CF60u, 0x530179u, 0x52B9B0u, 0xC7DCDCu,
+    0x11F098Eu, 0x11E0520u, 0x11E0AD2u, 0x11E0C5Fu, 0x11E1044u,
+    0x11E6FCDu, 0x1268A40u, 0x11FD316u, 0x1299850u,
+    0x11F10A0u, 0x1EC40u,
+    0x4A00u, 0x12650u, 0x156A0u, 0x15770u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15D68u, 0x15C14u, 0x15C18u, 0x71C0u,
+    0xFC0u, 0x10A0u, 0x1160u, 0x60u,
+    0x110F0u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x3EF760u, 0x3F1040u, 0x3F1B30u, 0x3F70E0u, 0x3FCEC0u, 0x3F8C30u,
+    0x1680E60u, 0x1971910u, 0x1947810u,
+    0x1D9F110u, 0x1D9F040u, 0x1D9E580u,
+    0x1B95DD0u, 0x1B95CF0u,
+    0xD7AC3Cu, 0xD7A270u,
+    0xD4E590u, 4u, {0xD6240Eu, 0xD6258Fu, 0xD6267Du, 0xD63CB4u},
+    0xD7E0C0u, {0xD7EBBCu, 0xD7F05Cu, 0xD80E69u, 0xD80E7Fu, 0xD81EC7u, 0xD81EDEu, 0xD8799Au, 0xD88347u, 0xD8C010u, 0u},
+    0x1BAD900u, 0x1BBF4D0u, 0x1738u,
+    0x3F5120u, 0x160B420u,
+    0xBEFF2Cu, 0xBF05CDu, 0xBC3A20u,
 };
 
 constexpr Qh400BuildTable kBuild27267753 = {
@@ -3446,14 +3473,16 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || api->struct_size < sizeof(DtHostApi))
         return DT_MOD_ERR_INVALID_ARG;
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        g_build = &kBuild27290801;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping QH-400");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping QH-400");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 

@@ -34,12 +34,13 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-constexpr char kHostVersion[] = "0.6.3";
+constexpr char kHostVersion[] = "0.6.4";
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;
 constexpr int32_t kVkF8 = 0x77;
 
+constexpr char kStockBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kStockBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -972,6 +973,8 @@ inline bool format_plugin_dll_path(
 inline const char* resolve_known_build_id(const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return "unknown";
+    if (cstr_eq(exe_sha256, kStockBuild27290801Sha))
+        return "27290801";
     if (cstr_eq(exe_sha256, kStockBuild27267753Sha))
         return "27267753";
     if (cstr_eq(exe_sha256, kStockBuild27184849Sha))
@@ -983,15 +986,17 @@ inline const char* resolve_known_build_id(const char* exe_sha256) {
 
 inline bool is_known_build_id(const char* build_id) {
     return build_id != nullptr
-        && (cstr_eq(build_id, "27267753")
+        && (cstr_eq(build_id, "27290801")
+            || cstr_eq(build_id, "27267753")
             || cstr_eq(build_id, "27184849")
             || cstr_eq(build_id, "27140130"));
 }
 
 /* Staging 27267753 added a stock "mods" button on the title screen right before "quit",
- * so label our title-screen button "NATIVE MODS" on 27267753 while keeping "MODS" on earlier builds. */
+ * so use "NATIVE MODS" on builds with the stock button. */
 inline const char* title_mods_button_label(const char* build_id) {
-    return (build_id && cstr_eq(build_id, "27267753")) ? "NATIVE MODS" : "MODS";
+    return (build_id && (cstr_eq(build_id, "27290801") || cstr_eq(build_id, "27267753")))
+        ? "NATIVE MODS" : "MODS";
 }
 
 /* Classify the 3-byte instruction immediately preceding the Settings -> Graphics tail call

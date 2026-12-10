@@ -2,7 +2,7 @@
 
 ## 1. Scope & Clean-Room Ownership
 
-Unified freestanding Win64 runtime plugin + multi-lane shader pack (`mods/visual-overhaul/` → `visual_overhaul.dll`, schema `2`, plugin priority `38`, shader-pack priority `110`, conflicts with `materials` and `heavy-shaders`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`.
+Unified freestanding Win64 runtime plugin + multi-lane shader pack (`mods/visual-overhaul/` → `visual_overhaul.dll`, schema `2`, plugin priority `38`, shader-pack priority `110`, conflicts with `materials` and `heavy-shaders`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.
 
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas into three independent shader lanes (`shaders/`, `shaders_clean/`, `shaders_procedural/`) alongside user-editable TOML presets (`presets/*.toml`).
 - **Clean-room embedded screen-space passes**: all four SM 6.2 HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) compile via DXC at build time and embed directly into `visual_overhaul.dll`.

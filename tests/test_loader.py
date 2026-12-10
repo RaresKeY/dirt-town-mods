@@ -599,6 +599,15 @@ class TestLoader(unittest.TestCase):
             core.KNOWN_STOCK_BUILDS[legacy_entries["dirttown.exe"]],
             ("27140130", "stock-files-27140130.sha256"),
         )
+        self.assertIn(
+            ("27290801", "stock-files-27290801.sha256"),
+            core.KNOWN_STOCK_BUILDS.values(),
+        )
+        for exe_sha, (build_id, manifest_name) in core.KNOWN_STOCK_BUILDS.items():
+            with self.subTest(build_id=build_id):
+                manifest = core.load_stock_manifest(LOADER_DIR, manifest_name)
+                self.assertEqual(manifest["dirttown.exe"], exe_sha)
+                self.assertEqual(core.detect_stock_build(exe_sha, LOADER_DIR), (build_id, manifest_name))
 
     def test_multi_build_and_allow_unknown_build_support(self):
         exe_new = b"SYNTH_NEW_BUILD_EXE_" + bytes(range(64))
@@ -2088,9 +2097,8 @@ class TestLoader(unittest.TestCase):
         br = load_script("dt_build_release_check", "scripts/build_release.py")
         bwp = load_script("dt_build_win_portable_check", "scripts/build_windows_portable.py")
 
-        self.assertEqual(br.VERSION, "0.6.3")
-        self.assertEqual(bwp.VERSION, "0.6.3")
-        self.assertEqual(core.LOADER_VERSION, "0.6.3")
+        self.assertEqual(br.VERSION, core.LOADER_VERSION)
+        self.assertEqual(bwp.VERSION, core.LOADER_VERSION)
         self.assertEqual(br.KNOWN_SHADER_SUBDIRS.get("heavy-shaders"), "heavy-shaders")
 
         plugins, packs = br.discover_release_specs(ROOT)
@@ -3242,12 +3250,13 @@ class TestLoader(unittest.TestCase):
     def test_official_format2_classification_hybrid_filtering_legacy_compat_and_guidance(self) -> None:
         import verify
 
-        # Multi-build branch/build labels (27184849, 27140130, 27267753) + 3 verified stock builds.
+        # Keep the branch labels for old and current supported game builds.
         self.assertEqual(verify.format_build_label("27184849"), "Public 27184849")
         self.assertEqual(verify.format_build_label("27140130"), "Legacy 27140130")
         self.assertEqual(verify.format_build_label("27267753"), "Staging 27267753")
         self.assertEqual(verify.format_build_label("27267753", "staging"), "Staging 27267753")
-        self.assertEqual(len(verify.KNOWN_STOCK_BUILDS), 3)
+        self.assertEqual(verify.format_build_label("27290801"), "Staging 27290801")
+        self.assertEqual(verify.format_build_label("27290801", "staging"), "Staging 27290801")
 
         stock_bytes = b"SYNTH_PUBLIC_010_EXE_" + b"\x41" * 256
         stock_sha = sha256_bytes(stock_bytes)

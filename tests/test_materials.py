@@ -743,19 +743,23 @@ int main() {
                 "supported_steam_builds": ["27184849", "27140130"],
                 "shader_pack": {"patches_dir": "patches"},
             }
-            with self.assertRaises(ValueError):
-                br.verify_shader_pack_multi_build_coverage(manifest, ["mod.json", "patches/terrain_fs.dxilpatch"])
+            import dxilpatch
+            patch_data = dxilpatch.build_dxil_patch(b"stock", b"custom")
+            def stock_patch(stem, receipt):
+                digest = br.read_checksums(ROOT / "loader" / receipt)[f"shaders/{stem}.dxil"]
+                return patch_data[:8] + bytes.fromhex(digest) + patch_data[40:]
 
-            # Succeeds when legacy .27140130.dxilpatch coverage is present or dev override is explicitly passed.
-            br.verify_shader_pack_multi_build_coverage(
-                manifest,
-                ["mod.json", "patches/terrain_fs.dxilpatch", "patches/mesh_fs.27140130.dxilpatch"],
-            )
-            br.verify_shader_pack_multi_build_coverage(
-                manifest,
-                ["mod.json", "patches/terrain_fs.dxilpatch"],
-                allow_single_build_dev=True,
-            )
+            stem = "mesh_paint_fs"
+            valid = {f"patches/{stem}.dxilpatch": stock_patch(stem, "stock-files.sha256"),
+                     f"patches/{stem}.27140130.dxilpatch": stock_patch(stem, "stock-files-27140130.sha256")}
+            br.verify_shader_pack_multi_build_coverage(manifest, valid)
+            manifest["shader_pack"]["clean_patches_dir"] = "clean"
+            with self.assertRaisesRegex(ValueError, "clean"):
+                br.verify_shader_pack_multi_build_coverage(manifest, valid)
+            valid[f"clean/{stem}.dxilpatch"] = valid[f"patches/{stem}.dxilpatch"]
+            with self.assertRaisesRegex(ValueError, "clean/mesh_paint_fs.*27140130"):
+                br.verify_shader_pack_multi_build_coverage(manifest, valid)
+            br.verify_shader_pack_multi_build_coverage(manifest, {}, allow_single_build_dev=True)
         finally:
             if prev_mod is None:
                 sys.modules.pop(spec.name, None)

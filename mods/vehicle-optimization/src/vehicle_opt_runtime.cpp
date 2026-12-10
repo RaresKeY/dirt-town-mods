@@ -1,7 +1,7 @@
 /* Dirt Town Stock Vehicle Optimization — Native Runtime Plugin (vehicle_optimization.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 55).
- * Supports Steam App 5275590 Builds 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Distance-based Multi-LOD + Dynamic Load: chains ReadPackOrFile (LoadDigm,
@@ -122,6 +122,7 @@ namespace {
 using namespace dt_vopt;
 
 constexpr char kTag[] = "vehicle-opt";
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -149,7 +150,7 @@ constexpr uint32_t kSdlAddrClamp = 2u;
 constexpr int kComboHeightRegular = 1 << 2;
 constexpr int kSelectableDisabled = 1 << 3;
 
-// Verified Renderer field offsets (shared across Builds 27267753, 27184849, & 27140130).
+// Verified Renderer field offsets (shared across Builds 27290801, 27267753, 27184849, & 27140130).
 constexpr uint32_t kOffRendererCoarseM = 0x614u;
 constexpr uint32_t kOffRendererCoarseFarM = 0x624u;
 constexpr uint32_t kOffRendererCoarseShadow = 0x634u;
@@ -344,6 +345,18 @@ struct VehicleOptBuildTable {
     uint32_t ui_end_combo;
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
+};
+
+constexpr VehicleOptBuildTable kBuild27290801 = {
+    0x86FE2Au, 0xE69D42u, 0xEAB3D9u, 0x12C0CC0u,
+    0xEAB3B1u, 0x12BE190u,
+    0xBB6BAEu, 0x12D4F10u,
+    0xBEFF2Cu, 0xBEF438u, 0xBD4155u, 0xBC3A20u,
+    0xB78u, 0x8D30u, 0x16C00u,
+    0x12D6B67u, 0x12D6C9Du, 0x12D6210u,
+    -0x14560, 0xCAE20u,
+    0x12CBD70u, 0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x1267F00u,
+    0x175A970u, 0x17EC260u, 0x17EC8C0u, 0x17FB750u, 0x175BBA0u,
 };
 
 constexpr VehicleOptBuildTable kBuild27267753 = {
@@ -2272,14 +2285,16 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VehicleOptBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        tbl = &kBuild27290801;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 

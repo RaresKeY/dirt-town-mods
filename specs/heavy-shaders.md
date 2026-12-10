@@ -2,7 +2,7 @@
 
 ## 1. Scope & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for Windows/Steam paths and includes `"dt_vehicle_opt_api.h"` directly.
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/heavy-shaders/` → `heavy_shaders.dll`, schema v2, plugin priority `38`, shader-pack priority `105`, conflicts with `materials`, recommends `vehicle-optimization`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`. Uses proper UTF-8 ↔ UTF-16 (`CreateFileW` / `GetModuleFileNameW`) for Windows/Steam paths and includes `"dt_vehicle_opt_api.h"` directly.
 
 - **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified game shaders reconstruct locally via `DTDP0001` `.dxilpatch` deltas.
 - **Clean-room embedded screen-space passes**: all four SM 6.2 screen-space HLSL shaders (`gtao_main.hlsl`, `gtao_bilateral.hlsl`, `fullscreen_vs.hlsl`, `heavy_post_apply.hlsl`) are authored clean-room under `mods/heavy-shaders/shaders/`, compiled via DXC at build time, and embedded directly into `heavy_shaders.dll` (zero runtime `.dxil` files for Pass D).

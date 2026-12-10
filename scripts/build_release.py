@@ -24,11 +24,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from core import load_mod_manifest, read_checksums  # noqa: E402
+from core import KNOWN_STOCK_BUILDS, OPTIONAL_BUILD_MISSING_SHADERS, PATCH_STEM_PATTERN, load_mod_manifest, read_checksums  # noqa: E402
+from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -306,9 +307,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
         "win_dnd.py",
         "ui_tk.py",
         "ui_pack_tk.py",
-        "stock-files.sha256",
-        "stock-files-27140130.sha256",
-        "stock-files-27267753.sha256",
+        *sorted({manifest for _, manifest in KNOWN_STOCK_BUILDS.values()}),
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     _add_loader_media_entries(loader_dir, entries)
@@ -376,7 +375,7 @@ def build_runtime_only_zip(
     rev = source_revision or "main"
     readme = (
         f"# Dirt Town Native Mod Runtime {version}\n\n"
-        f"DLL-only Runtime Only package for Steam build {BUILD_ID} (with compatibility for legacy build 27140130 and staging build 27267753). "
+        f"DLL-only Runtime Only package for Steam Public build {BUILD_ID}, Staging builds 27290801 and 27267753, and Legacy build 27140130. "
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"
@@ -577,32 +576,40 @@ def build_plugin_zip(
 
 def verify_shader_pack_multi_build_coverage(
     manifest: dict,
-    entry_names: list[str] | tuple[str, ...] | set[str],
+    patches: dict[str, bytes],
     *,
     allow_single_build_dev: bool = False,
 ) -> None:
-    """Fail closed when a multi-build shader pack omits legacy .dxilpatch coverage."""
-    if allow_single_build_dev:
-        return
+    """Require a usable stock input for each shipped stem, lane and supported build."""
     sp = manifest.get("shader_pack")
-    if not isinstance(sp, dict):
+    if not sp or allow_single_build_dev:
         return
-    primary_build = str(manifest.get("steam_build_id", BUILD_ID))
-    supported = [str(b) for b in (manifest.get("supported_steam_builds") or [primary_build])]
-    legacy_builds = [b for b in supported if b != primary_build]
-    if not legacy_builds:
-        return
-    patches_dir = str(sp.get("patches_dir") or "patches").strip("/")
-    names = list(entry_names)
-    for legacy_bid in legacy_builds:
-        suffix = f".{legacy_bid}.dxilpatch"
-        prefix = f"{patches_dir}/"
-        if not any(n.startswith(prefix) and n.endswith(suffix) for n in names):
-            raise ValueError(
-                f"Shader pack {manifest.get('id')!r} declares supported_steam_builds={supported}, "
-                f"but no {suffix} deltas were packaged under {prefix} "
-                f"(pass --legacy-materials {legacy_bid} ... or --allow-single-build-dev for dev previews)"
-            )
+    primary = str(manifest.get("steam_build_id", BUILD_ID))
+    supported = manifest.get("supported_steam_builds") or [primary]
+    receipts = {bid: name for bid, name in KNOWN_STOCK_BUILDS.values()}
+    stock = {bid: read_checksums(ROOT / "loader" / receipts[bid]) for bid in map(str, supported) if bid in receipts}
+    if set(map(str, supported)) != stock.keys():
+        raise ValueError(f"Unknown stock build in {supported}")
+    lanes = [sp.get("patches_dir", "patches"), sp.get("clean_patches_dir"), sp.get("procedural_patches_dir")]
+    for lane in filter(None, lanes):
+        variants: dict[str, set[str]] = {}
+        for name, data in patches.items():
+            path = PurePosixPath(name)
+            if path.parent.as_posix() != lane or path.suffix != ".dxilpatch":
+                continue
+            match = PATCH_STEM_PATTERN.fullmatch(path.stem)
+            if not match:
+                raise ValueError(f"Invalid shader patch name {name}")
+            variants.setdefault(match[1], set()).add(str(inspect_dxil_patch(data)["stock_sha256"]))
+        if not variants:
+            raise ValueError(f"Missing shader patches under {lane}")
+        for stem, digests in variants.items():
+            for bid, files in stock.items():
+                expected = files.get(f"shaders/{stem}.dxil")
+                if expected is None and stem in OPTIONAL_BUILD_MISSING_SHADERS.get(bid, ()):
+                    continue
+                if expected not in digests:
+                    raise ValueError(f"{manifest['id']}: no {lane}/{stem} patch matches stock build {bid}")
 
 
 def build_shader_pack_zip(
@@ -757,7 +764,7 @@ def build_shader_pack_zip(
 
     verify_shader_pack_multi_build_coverage(
         manifest,
-        list(entries.keys()),
+        {n: data for n, (data, _) in entries.items() if n.endswith(".dxilpatch")},
         allow_single_build_dev=allow_single_build_dev,
     )
     _add_mod_media_entries(mod_dir, manifest, entries)
@@ -795,11 +802,12 @@ def copy_verified_prebuilt_shader_pack(
         if "SHA256SUMS" not in zf.namelist() or "mod.json" not in zf.namelist():
             raise ValueError(f"Prebuilt shader-pack ZIP missing SHA256SUMS or mod.json: {src_zip}")
         pkg_manifest = json.loads(zf.read("mod.json").decode("utf-8"))
-        if pkg_manifest.get("id") != spec.slug or pkg_manifest.get("version") != manifest["version"]:
+        coverage_keys = ("id", "version", "shader_pack", "supported_steam_builds", "steam_build_id")
+        if any(pkg_manifest.get(key) != manifest.get(key) for key in coverage_keys):
             raise ValueError(f"Prebuilt shader-pack ZIP manifest mismatch in {src_zip}")
         verify_shader_pack_multi_build_coverage(
-            pkg_manifest,
-            zf.namelist(),
+            manifest,
+            {n: zf.read(n) for n in zf.namelist() if n.endswith(".dxilpatch")},
             allow_single_build_dev=allow_single_build_dev,
         )
         sums: dict[str, str] = {}
@@ -807,7 +815,12 @@ def copy_verified_prebuilt_shader_pack(
             if not line.strip():
                 continue
             digest, rel = line.split("  ", 1)
+            if rel in sums:
+                raise ValueError(f"Duplicate checksum entry in {src_zip.name}: {rel}")
             sums[rel] = digest
+        members = [info.filename for info in zf.infolist() if not info.is_dir() and info.filename != "SHA256SUMS"]
+        if set(members) != sums.keys() or len(members) != len(sums):
+            raise ValueError(f"Incomplete or ambiguous SHA256SUMS in {src_zip.name}")
         for rel, expected in sums.items():
             h = hashlib.sha256()
             with zf.open(rel, "r") as stream:
@@ -947,9 +960,7 @@ def build_all_mods_bundle_zip(
         "win_dnd.py",
         "ui_tk.py",
         "ui_pack_tk.py",
-        "stock-files.sha256",
-        "stock-files-27140130.sha256",
-        "stock-files-27267753.sha256",
+        *sorted({manifest for _, manifest in KNOWN_STOCK_BUILDS.values()}),
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     _add_loader_media_entries(loader_dir, entries)

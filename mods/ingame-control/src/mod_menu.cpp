@@ -26,6 +26,7 @@ namespace {
 struct Point { float x, y; };
 
 constexpr char kPluginId[] = "ingame-control";
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -61,6 +62,16 @@ struct MenuBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr MenuBuildTable kBuild27290801 = {
+    0x178DBF0u, 0x175A600u, 0x12257A9u,
+    {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u},
+    0x11FA724u, 0x128C660u,
+    0x2134898u, 0x175A6D0u, 0x175B230u, 0x175A6F0u, 0x17552F0u,
+    0x1267F00u, 0x128D730u, 0x1263590u, 0x177C050u, 0x1788970u, 0x128B780u,
+    0x128C640u, 0x12680B0u, 0x128E190u, 0x17FAE60u, 0x1755100u,
+    0x1751620u, 0x1755290u, 0x17B4720u, 0x17B4610u, 0x17C9F40u, 0x1751BC0u, 0x17EA9D0u,
 };
 
 constexpr MenuBuildTable kBuild27267753 = {
@@ -1228,7 +1239,10 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
 
     const MenuBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        tbl = &kBuild27290801;
+        g_title_mods_label = "NATIVE MODS";
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
         g_title_mods_label = "NATIVE MODS";
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {

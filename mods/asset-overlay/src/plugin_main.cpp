@@ -2,7 +2,7 @@
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  *
  * Clean-room freestanding Win64 C++20 DLL (kernel32.dll-only imports, dt_mod_init-only export):
- *   - Known builds (27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
+ *   - Known builds (27290801, 27267753, 27184849 & 27140130): hooks Dirt Town's 6 central data.pack reader/query
  *     call sites (readEntry, findEntry x2, isDir x2, listDir) with full in-memory loose-file
  *     overrides, ordered overlay roots (dt_overlays/order.toml), full-.toml key-level merging
  *     (including multiline arrays/strings, subtables, and explicit deletions), in-memory
@@ -180,6 +180,18 @@ struct AssetOverlayProfile {
     uint32_t ui_cursor;
     uint32_t ui_set_cursor;
     uint32_t ui_font_size;
+};
+
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
+
+constexpr AssetOverlayProfile kOverlay27290801 = {
+    0x12C0D29u, 0x12BC670u,
+    0x12BE036u, 0x12BE1EEu, 0x12BC190u,
+    0x12BDE96u, 0x12BE2EBu, 0x12BC2B0u,
+    0x12BFDA1u, 0x12BE370u,
+    0x1B95D40u, 0x1B95CE0u,
+    0x1267F00u, 0x128D730u, 0x175A600u,
+    0x175A6D0u, 0x175A6F0u, 0x17552F0u,
 };
 
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
@@ -2161,7 +2173,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (str_eq(api->build_id, "27267753")
+    if (str_eq(api->build_id, "27290801")
+        || (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)))
+        g_profile = &kOverlay27290801;
+    else if (str_eq(api->build_id, "27267753")
         || (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)))
         g_profile = &kOverlay27267753;
     else if (str_eq(api->build_id, "27184849"))

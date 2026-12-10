@@ -109,6 +109,7 @@ dt_host_ep_phase2_trampoline:
 /* Shared Settings -> Graphics tail hook:
  *   - 27184849 (0x12D99E7 -> 0x130A2A0) & 27140130 (0x12675AE -> 0x1297860): settings_ptr in RSI
  *   - 27267753 (0x1222C57 -> 0x124E650): settings_ptr in RBX
+ *   - 27290801 (0x1265017 -> 0x128EE50): settings_ptr in RBX
  * Preserves all volatile Win64 argument registers (rcx, rdx, r8, r9, xmm0..xmm5) for the
  * stock tail call, invokes registered plugin UI rows with (settings_ptr, caller_rsp),
  * then tail-calls stock.

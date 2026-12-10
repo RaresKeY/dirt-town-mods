@@ -50,6 +50,21 @@ constexpr MpChainNetProfile kMpChainNet27267753 = {
     8u,
 };
 
+constexpr MpChainNetProfile kMpChainNet27290801 = {
+    0xB4E378u, 0xB4E398u,
+    0xD5C231u, 0xD5C2A0u, 0xD5C240u,
+    0x173A4u, 0x110F0u, 0xFC4u,
+    0x420u, 0x28Cu, 0x294u,
+    {
+        0x85u, 0xC0u, 0xB9u, 0x01u, 0x00u, 0x00u, 0x00u, 0x0Fu,
+        0x4Eu, 0xC1u, 0x41u, 0x8Bu, 0x8Eu, 0xA4u, 0x73u, 0x01u,
+        0x00u, 0x29u, 0xD1u, 0x39u, 0xC8u, 0xB8u, 0x00u, 0x00u,
+        0x00u, 0xC0u, 0x0Fu, 0x4Eu, 0xD0u, 0x0Fu, 0x9Fu, 0xC1u,
+    },
+    {0x39u, 0x8Bu, 0x8Cu, 0x02u, 0x00u, 0x00u, 0x74u, 0x67u, 0x00u},
+    8u,
+};
+
 constexpr MpChainNetProfile kMpChainNet27184849 = {
     0xB907DAu, 0xB907FAu,
     0xD97372u, 0xD973E0u, 0xD97380u,
@@ -345,8 +360,10 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
 
     g_chain_owner_history.reset();
 
-    const bool is_27267753 = (g_mp_ctx.build == MpGameBuild::Build27267753);
-    const MpChainNetProfile& p = is_27267753 ? kMpChainNet27267753
+    const bool uses_staging_abi = g_mp_ctx.build == MpGameBuild::Build27290801
+                               || g_mp_ctx.build == MpGameBuild::Build27267753;
+    const MpChainNetProfile& p = (g_mp_ctx.build == MpGameBuild::Build27290801) ? kMpChainNet27290801
+                               : uses_staging_abi ? kMpChainNet27267753
                                : (g_mp_ctx.build == MpGameBuild::Build27184849) ? kMpChainNet27184849
                                                                               : kMpChainNet27140130;
     g_chain_net_prof = &p;
@@ -359,7 +376,7 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
         p.host_lease_cmp_site,
         p.exp_host_lease,
         sizeof(p.exp_host_lease),
-        reinterpret_cast<void*>(is_27267753 ? &dt_chain_host_lease_27267753_asm : &dt_chain_host_lease_asm),
+        reinterpret_cast<void*>(uses_staging_abi ? &dt_chain_host_lease_27267753_asm : &dt_chain_host_lease_asm),
         &cont_unused
     );
     if (rc != DT_MOD_OK) {
@@ -371,7 +388,7 @@ uint32_t init_mp_chain_net_opt(const DtHostApi* api) {
         p.line_pull_owner_site,
         p.exp_line_pull,
         p.exp_line_pull_len,
-        reinterpret_cast<void*>(is_27267753 ? &dt_chain_line_pull_owner_27267753_asm : &dt_chain_line_pull_owner_asm),
+        reinterpret_cast<void*>(uses_staging_abi ? &dt_chain_line_pull_owner_27267753_asm : &dt_chain_line_pull_owner_asm),
         &cont_unused
     );
     if (rc != DT_MOD_OK) {

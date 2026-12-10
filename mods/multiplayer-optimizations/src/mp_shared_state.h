@@ -22,6 +22,8 @@
 
 namespace dt_mp_opt {
 
+constexpr char kBuild27290801Sha[] =
+    "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] =
     "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] =
@@ -33,6 +35,7 @@ enum class MpGameBuild : uint8_t {
     Build27140130 = 0,
     Build27184849 = 1,
     Build27267753 = 2,
+    Build27290801 = 3,
 };
 
 constexpr uint32_t kMaxPlayers = 16u;

@@ -3,7 +3,7 @@
 ## Status & Scope
 
 - **Version**: `0.4.2`
-- **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (backwards-compatible with Build `27140130`).
+- The plugin selects a profile by executable SHA-256 for Staging `27290801` and `27267753`, Public `27184849`, and Legacy `27140130` on Steam App `5275590`. The Staging profiles share render and settings trampolines with build-specific hook sites, expected bytes, and relocated SDL and ImGui entrypoints. Build `27290801` has a separate tow-range trampoline for the relocated `World` draw range and simulation tick.
 - **Owning sources**: [mods/dlss/mod.json](../mods/dlss/mod.json), [mods/dlss/build.py](../mods/dlss/build.py), [mods/dlss/install.py](../mods/dlss/install.py), `mods/dlss/src/*`.
 - **Strict isolation**: Contains **only** NVIDIA DLSS/DLAA, motion-vector generation/replay, jitter alignment, swapchain latency fix, and persistent Graphics upscaler controls. Excludes AMD FSR, outline toggle, resolution picker, tow optimization, materials, and unrelated mod features.
 

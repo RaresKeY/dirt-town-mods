@@ -1,6 +1,6 @@
 # Dirt Town Resolution Picker
 
-Standalone native runtime plugin (`resolution_picker.dll`) for **Dirt Town** (Steam App `5275590`, Build `27184849`, with backwards compatibility for Build `27140130`).
+Standalone native runtime plugin (`resolution_picker.dll`) for **Dirt Town** (Steam App `5275590`).
 
 Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, Outline Toggle, Tow-Chain Optimization, Stock Vehicle Optimization, and community plugins.
 
@@ -12,7 +12,7 @@ Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, O
 
 ## Requirements
 
-1. Stock **Dirt Town** Steam Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`) or backwards-compatible Build `27140130` (`2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
+1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing `version.dll`.
 3. **Linux / Steam Deck (Proton) only**: Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`.
 

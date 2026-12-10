@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline PE, hook/patch byte, collision, and struct-offset verifier for Dirt Town plugins.
 
-Clean-room developer tool: parses multi-build (27267753, 27184849 & 27140130) C++ profile structs and
+Clean-room developer tool: parses multi-build C++ profile structs and
 hook/patch call sites directly from plugin sources, verifies every byte, rel32 target, hook
 budget, overlap boundary, and critical struct-offset disassembly contract against a local
 dirttown.exe binary.
@@ -27,6 +27,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 BUILD_SHAS: dict[str, str] = {
+    "27290801": "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1",
     "27267753": "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f",
     "27184849": "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140",
     "27140130": "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee",
@@ -41,12 +42,21 @@ HOST_MAX_POST_INIT = 256
 HOST_MAX_TX_WRITES_PER_PLUGIN = 256
 
 HOST_GRAPHICS_HOOKS: dict[str, tuple[int, int]] = {
+    "27290801": (0x1265017, 0x128EE50),
     "27267753": (0x1222C57, 0x124E650),
     "27184849": (0x12D99E7, 0x130A2A0),
     "27140130": (0x12675AE, 0x1297860),
 }
 
 HOST_MOD_SETTINGS_HOOKS: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "27290801": (
+        ("render_site_0", 0x889AE9, 0x178DBF0),
+        ("render_site_1", 0x8A7616, 0x178DBF0),
+        ("render_site_2", 0x90BA63, 0x178DBF0),
+        ("render_site_3", 0x922AD0, 0x178DBF0),
+        ("title_site", 0x12257A9, 0x175A600),
+        ("pause_end_card_site", 0x11FA724, 0x128C660),
+    ),
     "27267753": (
         ("render_site_0", 0x8509A9, 0x174E670),
         ("render_site_1", 0x86B476, 0x174E670),
@@ -501,7 +511,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
 
             # Also parse build-specific helper wrappers `install_jump_<build>(api, rva, exp, len, ...)`
             # (used in multiplayer-optimizations/src/mp_cap_16p.cpp for build-specific SteamID jumps).
-            if build_id in ("27184849", "27267753"):
+            if build_id in ("27184849", "27267753", "27290801"):
                 helper_name = f"install_jump_{build_id}"
                 for m in re.finditer(rf"\b{helper_name}\s*\(", clean):
                     argstr, _ = _extract_balanced(clean, m.end() - 1, "(", ")")
@@ -729,7 +739,8 @@ def verify_disassembly_struct_contracts(
     p0c_floats = int(terr["off_pkt0c_floats"])  # type: ignore[arg-type]
     p0c_subvecs = int(terr["off_pkt0c_subvecs"])  # type: ignore[arg-type]
     p0c_trail = int(terr["off_pkt0c_trailing"])  # type: ignore[arg-type]
-    p0c_reg = "%r14" if build_id == "27267753" else "%r12"
+    staging = build_id in ("27267753", "27290801")
+    p0c_reg = "%r14" if staging else "%r12"
     p0c_checks = [
         (f"cells +0x{p0c_cells:x}", rf"0x{p0c_cells:x}\({p0c_reg}\)"),
         (f"floats +0x{p0c_floats:x}", rf"0x{p0c_floats:x}\({p0c_reg}\)"),
@@ -804,7 +815,7 @@ def verify_disassembly_struct_contracts(
 
     # 10. QH-400 Controls confirmed Reset-All site clears 0x138 (27267753) / 0x130 (27184849/27140130) after reset call
     qh_prof = profiles[f"qh400-helicopter:kBuild{build_id}"]
-    reset_flag_off = 0x138 if build_id == "27267753" else 0x130
+    reset_flag_off = 0x138 if staging else 0x130
     expect_dis(
         f"Controls confirmed reset-all call site (+0x{reset_flag_off:X})",
         int(qh_prof["controls_reset_confirm_site"]),  # type: ignore[arg-type]
@@ -839,6 +850,7 @@ def verify_disassembly_struct_contracts(
             )
         else:
             vol_slider_rva = {
+                "27290801": 0x1264520,
                 "27267753": 0x1222160,
                 "27184849": 0x12D9184,
                 "27140130": 0x1266D60,
@@ -872,6 +884,7 @@ def verify_disassembly_struct_contracts(
             ],
         )
         post_chain_start = {
+            "27290801": 0xBD3730,
             "27267753": 0xB997B0,
             "27184849": 0xC11570,
             "27140130": 0xBCBC90,
@@ -922,9 +935,13 @@ def verify_disassembly_struct_contracts(
                 else:
                     passed.append(label)
 
-    if build_id in ("27267753", "27184849") and vf_prof and es_prof:
+    if (staging or build_id == "27184849") and vf_prof and es_prof:
         bal_off = int(vf_prof["off_world_credits"])  # type: ignore[arg-type]
-        bal_rva = 0x86F2A1 if build_id == "27267753" else 0x7CF830
+        bal_rva = {
+            "27290801": 0x8A6839,
+            "27267753": 0x86F2A1,
+            "27184849": 0x7CF830,
+        }[build_id]
         expect_dis(
             f"World::balance UI +0x{bal_off:X} (not Rb_tree)",
             bal_rva,
@@ -933,7 +950,11 @@ def verify_disassembly_struct_contracts(
         )
         mtx_off = int(es_prof["off_audio_mutex"])  # type: ignore[arg-type]
         muted_off = int(es_prof["off_audio_muted"])  # type: ignore[arg-type]
-        mix_wrap_rva, mix_wrap_len = (0xA9BB33, 0xA0) if build_id == "27267753" else (0xA5C020, 0x80)
+        mix_wrap_rva, mix_wrap_len = {
+            "27290801": (0xAD51E3, 0xA0),
+            "27267753": (0xA9BB33, 0xA0),
+            "27184849": (0xA5C020, 0x80),
+        }[build_id]
         mtx_lock_va = pe.image_base + int(es_prof["audio_mutex_lock"])  # type: ignore[arg-type]
         mtx_unlock_va = pe.image_base + int(es_prof["audio_mutex_unlock"])  # type: ignore[arg-type]
         mix_block_va = pe.image_base + int(es_prof["audio_mix_block_target"])  # type: ignore[arg-type]
@@ -949,7 +970,11 @@ def verify_disassembly_struct_contracts(
                 ("float peak vmaxss", r"vmaxss\s+.*%xmm0"),
             ],
         )
-        muted_rva = 0xA97610 if build_id == "27267753" else 0xA59000
+        muted_rva = {
+            "27290801": 0xAD0CC0,
+            "27267753": 0xA97610,
+            "27184849": 0xA59000,
+        }[build_id]
         expect_dis(
             f"AudioManager::MixBlock muted flag +0x{muted_off:X}",
             muted_rva,
@@ -959,7 +984,11 @@ def verify_disassembly_struct_contracts(
         aim_l = int(es_prof["off_voice_aim_l"])  # type: ignore[arg-type]
         aim_r = int(es_prof["off_voice_aim_r"])  # type: ignore[arg-type]
         v_stride = int(es_prof["voice_stride"])  # type: ignore[arg-type]
-        voice_rva, voice_len = (0xA993BD, 0x68) if build_id == "27267753" else (0xA5A2D8, 0x48)
+        voice_rva, voice_len = {
+            "27290801": (0xAD2A6D, 0x68),
+            "27267753": (0xA993BD, 0x68),
+            "27184849": (0xA5A2D8, 0x48),
+        }[build_id]
         voice_checks = [
             (f"cur_L +0x{aim_l - 4:x}", rf"0x{aim_l - 4:x}\("),
             (f"aim_L +0x{aim_l:x}", rf"0x{aim_l:x}\("),
@@ -968,7 +997,7 @@ def verify_disassembly_struct_contracts(
             (f"aim_R +0x{aim_r:x}", rf"0x{aim_r:x}\("),
             (f"alpha_R +0x{aim_r + 4:x}", rf"0x{aim_r + 4:x}\("),
         ]
-        if build_id == "27267753":
+        if staging:
             voice_checks.append((f"voice_stride +0x{v_stride:x}", rf"\$0x{v_stride:x}"))
         expect_dis(
             f"AudioVoice stereo gain smoothing +0x{aim_l - 4:X}..+0x{aim_r + 4:X}",
@@ -1070,8 +1099,12 @@ def verify_disassembly_struct_contracts(
 
     if len(alpha_rvas) != 1:
         errors.append(f"Rideable mods disagree on render_interp_alpha RVA: {[hex(x) for x in sorted(alpha_rvas)]}")
-    elif build_id in ("27267753", "27184849"):
-        alpha_ref_rva = 0x1D5A1E0 if build_id == "27267753" else 0x1D5D0B0
+    elif staging or build_id == "27184849":
+        alpha_ref_rva = {
+            "27290801": 0x1D9E7A0,
+            "27267753": 0x1D5A1E0,
+            "27184849": 0x1D5D0B0,
+        }[build_id]
         ref_va = pe.read_u64_rva(alpha_ref_rva)
         exp_va = pe.image_base + next(iter(alpha_rvas))
         if ref_va != exp_va:
@@ -1295,7 +1328,7 @@ def verify_disassembly_struct_contracts(
         expect_dis(
             f"AvatarPosePrep World::machine_active=+0x{ma_off:X}",
             int(vf_prof["avatar_pose_prep_target"]),  # type: ignore[arg-type]
-            0x5200,
+            0x5400,
             [(f"World::machine_active +0x{ma_off:x}", rf"0x{ma_off:x}\(")],
         )
 
@@ -1357,11 +1390,15 @@ def verify_disassembly_struct_contracts(
         else:
             passed.append(f"ChainSolver stride 0x{vf_cs_stride:X} +0x{vf_cs_off:X} cross-mod agreement")
 
-        if build_id == "27267753":
+        if staging:
+            world_chains_rva, solver_entries_rva = {
+                "27290801": (0xCE15DA, 0x12FC6BA),
+                "27267753": (0xCA6CBA, 0x12BD13A),
+            }[build_id]
             wc_off = int(chain["off_world_chains_beg"])  # type: ignore[arg-type]
             expect_dis(
                 f"World::chains TowRecord stride 0x{mp_stride:X} @ +0x{wc_off:X}",
-                0xCA6CBA,
+                world_chains_rva,
                 0x58,
                 [
                     (f"World::chains +0x{wc_off:x}", rf"0x{wc_off:x}\("),
@@ -1370,7 +1407,7 @@ def verify_disassembly_struct_contracts(
             )
             expect_dis(
                 f"ChainSolver entry stride 0x{vf_cs_stride:X} & entries +0x{vf_cs_off:X}",
-                0x12BD13A,
+                solver_entries_rva,
                 0x30,
                 [
                     (f"ChainSolver stride 0x{vf_cs_stride:x}", rf"\$0x{vf_cs_stride:x}"),
@@ -1506,7 +1543,7 @@ def verify_exe(exe_path: Path, forced_build: str | None = None, allow_partial_sh
 def run_self_test() -> int:
     """Offline CI self-test (no game binary required): validate all audited plugins' profile parsing, counts, overlaps, and host budgets."""
     rc = 0
-    for build_id in ("27267753", "27184849", "27140130"):
+    for build_id in BUILD_SHAS:
         ops, profiles, parse_errors = collect_plugin_ops(build_id)
         errs = list(parse_errors)
         for sname, smods in NON_CONFLICTING_STACKS.items():

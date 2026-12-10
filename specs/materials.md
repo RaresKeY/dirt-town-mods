@@ -2,7 +2,7 @@
 
 ## Scope
 
-Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 30 PBR `.dxilpatch` deltas + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town Steam Build `27184849` with backwards compatibility for Build `27140130` (via per-build `<stem>.27140130.dxilpatch` deltas for shaders that changed between `27140130` and `27184849`).
+Unified clean-room visual plugin + dual-set shader pack (`mods/materials/` -> `materials.dll` + 30 PBR `.dxilpatch` deltas + 7 pure-HLSL procedural ground `.dxilpatch` deltas + single shared 20-layer 1K `materials.dtmat`) targeting Dirt Town on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.
 
 ## Clean-Room Distribution Boundary
 

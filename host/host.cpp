@@ -193,6 +193,10 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr uint32_t kGraphicsTailCall27290801Rva = 0x1265017u;
+constexpr uint32_t kGraphicsTailTarget27290801Rva = 0x128EE50u;
+constexpr uint32_t kGraphicsRowHeightOff27290801 = 0xBCu;
+
 constexpr uint32_t kGraphicsTailCall27267753Rva = 0x1222C57u;
 constexpr uint32_t kGraphicsTailTarget27267753Rva = 0x124E650u;
 constexpr uint32_t kGraphicsRowHeightOff27267753 = 0xBCu;
@@ -248,6 +252,21 @@ struct ModSettingsBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr ModSettingsBuildTable kModSettings27290801 = {
+    0x178DBF0u,
+    {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u},
+    0x12257A9u, 0x175A600u,
+    0x11FA724u, 0x128C660u,
+    0x2134898u,
+    0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x17552F0u,
+    0x1267F00u, 0x128D730u,
+    0x1263590u, 0x177C050u, 0x1788970u,
+    0x128B780u, 0x128C640u, 0x12680B0u, 0x128E190u,
+    0x1755100u,
+    0x17FAE60u, 0x1751620u, 0x1755290u, 0x17B4720u,
+    0x17B4610u, 0x17C9F40u, 0x1751BC0u, 0x17EA9D0u,
 };
 
 constexpr ModSettingsBuildTable kModSettings27267753 = {
@@ -1074,7 +1093,12 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
         uint32_t row_off = 0;
         bool indirect = false;
         bool use_rbx = false;
-        if (cstr_eq(g_build_id, "27267753")) {
+        if (cstr_eq(g_build_id, "27290801")) {
+            call_rva = kGraphicsTailCall27290801Rva;
+            target_rva = kGraphicsTailTarget27290801Rva;
+            row_off = kGraphicsRowHeightOff27290801;
+            use_rbx = true;
+        } else if (cstr_eq(g_build_id, "27267753")) {
             call_rva = kGraphicsTailCall27267753Rva;
             target_rva = kGraphicsTailTarget27267753Rva;
             row_off = kGraphicsRowHeightOff27267753;
@@ -1417,7 +1441,9 @@ uint32_t ensure_host_ui_hooks_installed() {
         return DT_MOD_OK;
 
     const ModSettingsBuildTable* tbl = nullptr;
-    if (cstr_eq(g_build_id, "27267753"))
+    if (cstr_eq(g_build_id, "27290801"))
+        tbl = &kModSettings27290801;
+    else if (cstr_eq(g_build_id, "27267753"))
         tbl = &kModSettings27267753;
     else if (cstr_eq(g_build_id, "27184849"))
         tbl = &kModSettings27184849;

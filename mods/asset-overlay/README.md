@@ -1,6 +1,6 @@
 # Dirt Town Asset & TOML Overlay (`mods/asset-overlay/`)
 
-Optional standalone freestanding Win64 plugin (`asset_overlay.dll`, v0.2.1, priority `75`) loaded by **Dirt Town Native Mod Loader (`version.dll`, ABI v1)** for Steam Builds `27184849` and `27140130`, with fail-closed unknown-build survival (`allow_unknown_build: true`) for future updates.
+Optional standalone freestanding Win64 plugin (`asset_overlay.dll`, v0.2.1, priority `75`) loaded by **Dirt Town Native Mod Loader (`version.dll`, ABI v1)** for Steam Builds `27290801`, `27267753`, `27184849`, and `27140130`, with fail-closed unknown-build survival (`allow_unknown_build: true`) for future updates.
 
 ## What It Does
 - **Ordered overlay roots (`<game_dir>/dt_overlays/order.toml`):** Mounts declared `[[overlay]]` roots (`id`, safe relative `path`, `priority`, `merge_toml = true|false`, optional `enabled`) in ascending priority order without modifying `data.pack` on disk.
@@ -17,4 +17,4 @@ Optional standalone freestanding Win64 plugin (`asset_overlay.dll`, v0.2.1, prio
 ## Architecture & Guarantees
 - **6 chainable `hook_call` sites** on Dirt Town's central `Pack` facade (`readEntry`, `findEntry` ×2, `isDir` ×2, `listDir`) on known builds — zero `hook_jump` collisions with any other plugin.
 - **O(1) FNV-1a open-addressed hash table (4096 slots, 2048 files, 512 TOML patches, 256 site edits, 1024 virtual dirs, 4096 dir children):** un-overridden stock `data.pack` lookups exit on the first probe in nanoseconds; capacity overflows log explicit warnings rather than silently truncating.
-- **Freestanding Win64 DLL:** `kernel32.dll`-only imports, `dt_mod_init`-only export, zero CRT, zero network calls, full 4-byte UTF-8 surrogate-pair path handling, leak-free `VirtualAlloc` cleanup on priority eviction & `DLL_PROCESS_DETACH`, `< 64 KiB` on disk, every stack frame `< 3584` B.
+- **Freestanding Win64 DLL:** `kernel32.dll`-only imports, `dt_mod_init`-only export, zero CRT, zero network calls, full 4-byte UTF-8 surrogate-pair path handling, leak-free `VirtualAlloc` cleanup on priority eviction & `DLL_PROCESS_DETACH`, `< 96 KiB` on disk, compiler-enforced 3072-byte stack frame limit.

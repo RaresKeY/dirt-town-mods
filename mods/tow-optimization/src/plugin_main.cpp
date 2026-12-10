@@ -106,6 +106,7 @@ void dt_gen2_sort_temp_free();
 
 namespace {
 
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -179,6 +180,33 @@ constexpr TowBuildTable kBuild27267753 = {
     0x12DB0F5u, 0x1ACB320u,
     0x12DE2D2u, 0x12B5270u,
     0x12DB183u, 0x1B55130u,
+};
+
+constexpr TowBuildTable kBuild27290801 = {
+    27290801u, 1u,
+    0x1B95D40u, 0x1B95CE0u,
+    // Gen-1 unused on Staging 27290801
+    0u, 0u, 0u,
+    {}, {}, {},
+    {0u}, {0u},
+    0u, 0u,
+    {},
+    0u, 0u,
+    {0u, 0u, 0u},
+    {0u, 0u, 0u},
+    {0u, 0u, 0u, 0u},
+    0u, 0u, 0u,
+    {0u, 0u},
+    0u, 0u,
+    {0u, 0u},
+    {0u, 0u},
+    0u,
+    // Gen-2 verified Staging 27290801 call sites
+    0x12F750Bu, 0x12F19F0u,
+    {0x12F875Au, 0x12F8B0Au}, 0x12F1080u,
+    0x131A675u, 0x1B0AB60u,
+    0x131D852u, 0x12F47F0u,
+    0x131A703u, 0x1B95CF0u,
 };
 
 constexpr TowBuildTable kBuild27184849 = {
@@ -314,7 +342,9 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION || !DT_HOST_HAS_FIELD(api, hook_jump))
         return DT_MOD_ERR_INVALID_ARG;
     const TowBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        tbl = &kBuild27290801;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
@@ -322,7 +352,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         tbl = &kBuild27140130;
     } else {
         api->log(DT_LOG_WARN, "tow-optimization",
-                 "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
+                 "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
     if (env_flag_disabled("DT_TOW_OPT")) {
@@ -366,7 +396,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                  "gen2_sort_temp_free");
 
         api->log(DT_LOG_INFO, "tow-optimization",
-                 "Dirt Town Tow-Chain Optimization Gen-2 (AVX2+FMA, build 27267753) plugin initialized");
+                 "Dirt Town Tow-Chain Optimization Gen-2 (AVX2+FMA) plugin initialized");
         return DT_MOD_OK;
     }
 

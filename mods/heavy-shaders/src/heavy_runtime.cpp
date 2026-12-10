@@ -1,7 +1,7 @@
 /* Dirt Town Heavy Shaders & Materials — Standalone Runtime Plugin (heavy_shaders.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27267753, 27184849, and 27140130.
+ * Supports Steam App 5275590 Builds 27290801, 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Pass A: On-the-fly CPU geometry analyzer hooked at UploadMeshToGPU (VB + IB) baking
@@ -115,6 +115,7 @@ using namespace dt_heavy;
 #endif
 
 constexpr char kTag[] = "heavy-shaders";
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -133,7 +134,7 @@ constexpr uint32_t kPageReadWrite = 0x04u;
 constexpr uint32_t kMemRelease = 0x8000u;
 constexpr uint32_t kWaitInfinite = 0xFFFFFFFFu;
 
-// Verified shared Renderer LookConfig & quality offsets (identical on Builds 27267753, 27184849 & 27140130).
+// Verified shared Renderer LookConfig & quality offsets (identical on Builds 27290801, 27267753, 27184849 & 27140130).
 constexpr uint32_t kOffRendererGrassNear = 0x598u;
 constexpr uint32_t kOffRendererGrassRadius = 0x5B8u;
 constexpr uint32_t kOffRendererTerrainLodScale = 0x780u;
@@ -432,6 +433,17 @@ struct HeavyBuildTable {
     uint32_t ui_end_combo;
     uint32_t ui_selectable;
     uint32_t ui_default_focus;
+};
+
+constexpr HeavyBuildTable kBuild27290801 = {
+    0xBDBC40u, -0x14560, 0xCAE20u, 0x60u,
+    0xAB75C0u, 0x28u, 0x934u,
+    0xBB6BAEu, 0xBB6BD4u, 0x12D4F10u,
+    0x12D6B67u, 0x12D6C9Du, 0x12D6210u,
+    0xBEDE84u, 0xBD3730u,
+    {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
+    0x12CBD70u, 0x175A6D0u, 0x175A6F0u, 0x175B230u, 0x1267F00u,
+    0x175A970u, 0x17EC260u, 0x17EC8C0u, 0x17FB750u, 0x175BBA0u,
 };
 
 constexpr HeavyBuildTable kBuild27267753 = {
@@ -3035,14 +3047,16 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const HeavyBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        tbl = &kBuild27290801;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         tbl = &kBuild27267753;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town executable for Heavy Shaders");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 

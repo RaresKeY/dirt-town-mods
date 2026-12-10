@@ -153,6 +153,20 @@ constexpr ShaderOptProfile kShaderOpt27267753 = {
     0x1308930u, 0x1B701C8u,
 };
 
+constexpr ShaderOptProfile kShaderOpt27290801 = {
+    0x12D51EFu, 0x1347C30u,
+    0x13488F0u, 0x1348910u,
+    0x1347C70u, 0x1BB00A8u,
+    0x134A3D0u, 0x1BB13F8u,
+    0x1347C50u, 0x1BB0098u,
+    0x13478C0u, 0x1BAFED0u,
+    0x134A3B0u, 0x1BB13E8u,
+    0x1347C20u, 0x1BB0080u,
+    0x1347850u, 0x1BAFE98u,
+    0x134A390u, 0x1BB13D8u,
+    0x1347EB0u, 0x1BB01C8u,
+};
+
 constexpr ShaderOptProfile kShaderOpt27184849 = {
     0x135679Fu, 0x13CF390u,
     0x13D0050u, 0x13D0070u,
@@ -1259,7 +1273,8 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     else
         g_game_dir[0] = '\0';
 
-    const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27267753) ? kShaderOpt27267753
+    const ShaderOptProfile& p = (g_core_ctx.build == GameBuild::Build27290801) ? kShaderOpt27290801
+                              : (g_core_ctx.build == GameBuild::Build27267753) ? kShaderOpt27267753
                               : (g_core_ctx.build == GameBuild::Build27184849) ? kShaderOpt27184849
                                                                                : kShaderOpt27140130;
     g_sdl_get_gpu_driver = reinterpret_cast<GetGpuDriverFn>(api->resolve_rva(p.sdl_get_gpu_driver));

@@ -2,10 +2,10 @@
 
 ## 1. Scope & Clean-Room Ownership
 
-Standalone freestanding Win64 runtime plugin + shader pack (`mods/flowing-water/` → `flowing_water.dll`, schema `2`, plugin priority `36`, shader-pack priority `115`, `conflicts: []`) targeting **Dirt Town** Steam App `5275590` Build `27184849` with dual-build compatibility for Build `27140130`.
+Standalone freestanding Win64 runtime plugin + shader pack (`mods/flowing-water/` → `flowing_water.dll`, schema `2`, plugin priority `36`, shader-pack priority `115`, `conflicts: []`) targeting **Dirt Town** Steam App `5275590` on Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`.
 
 - **Classic low-cost 2D water shader techniques**: combines Valve/Half-Life 2 / Left 4 Dead 2 dual-phase flow-map UV advection (`SampleGrad` to eliminate phase-wrap mip seams), classic dual counter-scrolling normal/detail UV layers for ocean and calm water, Beer-Lambert depth absorption, Schlick Fresnel grazing reflections, dual-phase sun glints, cheap projected 2D Voronoi bed caustics, and depth + rapids shoreline foam.
-- **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified `water_patch_fs.dxil`, `water_patch_culvert_fs.dxil` (dual-build `27184849` + `27140130`), and `water_fs.dxil` reconstruct locally from `DTDP0001` `.dxilpatch` deltas.
+- **Zero stock asset redistribution**: stock shaders are never committed or bundled; modified `water_patch_fs.dxil`, `water_patch_culvert_fs.dxil`, and `water_fs.dxil` reconstruct locally from `DTDP0001` `.dxilpatch` deltas.
 - **Zero external texture blobs**: synthesizes a deterministic `512×512` 10-mip seamless periodic RGBA8 2D water map (`1.33 MiB` VRAM, 8× anisotropic repeat) in a background Win32 thread at startup (`src/fw_texture.h`).
 - **Faster than stock on dynamic water**: bypasses stock `water_patch_fs` / `water_patch_culvert_fs`'s unrolled 18–36-tap streak noise loop when active (`wp_weights.x > 0.001`), substituting 4 hardware-filtered 2D texture taps.
 
@@ -51,10 +51,12 @@ Synthesized deterministically with zero external assets (`kWaterTexTotalBytes = 
 - **Persistence**: atomic write to `<game_dir>/dt_flowing_water.toml`; optional `DT_FLOWING_WATER=<preset>` launch override.
 - **UI**: synchronized rows in **Settings → Graphics** (`Flowing Water` preset) and **MOD SETTINGS → FLOWING WATER** (`Preset`, `Waves & Ripples`, `Flow Speed`, `Caustics`, `Shore & Rapids Foam`, `Sun Sparkles`).
 
-## 6. Dual-Build Hooks
+## 6. Build-Specific Hooks
 
-| Hook | Type | Build `27184849` | Build `27140130` |
-|---|---|---|---|
-| `ReadShader` (×2) | `hook_call` (chained) | `0x1358117`, `0x135824D -> 0x13577C0` | `0x12E5137`, `0x12E525D -> 0x12E47E0` |
-| SDL3 GPU thunks (`CreateShader`, `ReleaseShader`, `CreateGraphicsPipeline`, `ReleaseGraphicsPipeline`, `BeginGPURenderPass`, `BindGPUGraphicsPipeline`, `DestroyGPUDevice`) | `hook_sdl_thunk` (chained) | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |
-| Graphics Row & MOD SETTINGS | Host ABI v1 (`register_graphics_row`, `register_mod_settings_section`) | Build-independent | Build-independent |
+| Hook | Type | Build `27290801` | Build `27267753` | Build `27184849` | Build `27140130` |
+|---|---|---|---|---|---|
+| `ReadShader` (×2) | `hook_call` (chained) | `0x12D6B67`, `0x12D6C9D -> 0x12D6210` | `0x12975E7`, `0x129771D -> 0x1296C90` | `0x1358117`, `0x135824D -> 0x13577C0` | `0x12E5137`, `0x12E525D -> 0x12E47E0` |
+| SDL3 GPU thunks (`CreateShader`, `ReleaseShader`, `CreateGraphicsPipeline`, `ReleaseGraphicsPipeline`, `BeginGPURenderPass`, `BindGPUGraphicsPipeline`, `DestroyGPUDevice`) | `hook_sdl_thunk` (chained) | `td=-0x14560, sd=0xCAE20` | `td=-0x53AE0, sd=0x8AE20` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |
+| Graphics Row & MOD SETTINGS | Host ABI v1 (`register_graphics_row`, `register_mod_settings_section`) | Build-independent | Build-independent | Build-independent | Build-independent |
+
+Staging `27290801` reuses the same three verified shader deltas as `27267753`.

@@ -1,6 +1,6 @@
 # Dirt Town Temporal FSR
 
-Standalone native D3D12 AMD FidelityFX FSR runtime plugin (`fsr.dll`) for **Dirt Town** (Steam App `5275590`, Build `27184849`, with backwards compatibility for Build `27140130`).
+Standalone native D3D12 AMD FidelityFX FSR runtime plugin (`fsr.dll`) for **Dirt Town** (Steam App `5275590`).
 
 Works on AMD, Intel, and NVIDIA D3D12 GPUs without modifying `dirttown.exe` on disk, and composes cleanly alongside Outline Toggle, Resolution Picker, Tow-Chain Optimization, Stock Vehicle Optimization, and community plugins. *(Mutually exclusive with Dirt Town DLSS & DLAA — enable either FSR or DLSS.)*
 
@@ -26,7 +26,7 @@ Works on AMD, Intel, and NVIDIA D3D12 GPUs without modifying `dirttown.exe` on d
 
 ## Requirements
 
-1. Stock **Dirt Town** Steam Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`) or backwards-compatible Build `27140130` (`2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
+1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing `version.dll`.
 3. User-supplied **`amd_fidelityfx_upscaler_dx12.dll`** downloaded locally by you from [AMD FidelityFX SDK 2.4.0 (Windows x64)](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7) (place inside `mods/fsr/` or next to `dirttown.exe`):
    - Expected SHA-256: `aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace`

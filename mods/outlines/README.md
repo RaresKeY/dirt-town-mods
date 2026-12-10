@@ -1,6 +1,6 @@
 # Dirt Town Outline Toggle & Core Optimization
 
-Standalone native runtime plugin (`outlines.dll`) for **Dirt Town** (Steam App `5275590`, Builds `27184849` and `27140130`).
+Standalone native runtime plugin (`outlines.dll`) for **Dirt Town** (Steam App `5275590`).
 
 Defaults world black ink outlines to **Off** on fresh installs (with a zero-cost `O(1)` render-target bypass) and optimizes the core GPU outline pass for both **Off** and **On** gameplay while keeping exact functional and visual parity across main scenes, interactive hover rings, the 3D aim dot, and vehicle cab mirrors. Never modifies `dirttown.exe` on disk and composes cleanly alongside DLSS/FSR, Heavy Shaders, Materials, Core Optimizations, Tow-Chain Optimization, Resolution Picker, and vehicle mods.
 
@@ -37,7 +37,7 @@ Measured on an NVIDIA GeForce RTX 2080 Ti (`D3D12` 1 GHz hardware timestamps, he
 
 ## Requirements
 
-1. Stock **Dirt Town** Steam Build `27184849` or `27140130`.
+1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing `version.dll`.
 3. **Linux / Steam Deck (Proton) only**: Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`.
 

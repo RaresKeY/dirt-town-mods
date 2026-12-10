@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "loader") not in sys.path:
     sys.path.insert(0, str(ROOT / "loader"))
 
+from verify import KNOWN_STOCK_BUILDS  # noqa: E402
 import win_dnd  # noqa: E402
 
 
@@ -481,6 +482,8 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
         self.assertIn('"win_dnd.py"', bwp_src)
         self.assertGreaterEqual(br_src.count('"win_dnd.py"'), 2)
 
+        stock_manifests = {f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()}
+
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             host_dll = tmp / "version.dll"
@@ -491,6 +494,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             with zipfile.ZipFile(loader_zip, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("loader/win_dnd.py", names)
+                self.assertLessEqual(stock_manifests, names)
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
 
             # 2) All-in-one bundle ZIP includes loader/win_dnd.py.
@@ -500,6 +504,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             with zipfile.ZipFile(bundle_zip, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("loader/win_dnd.py", names)
+                self.assertLessEqual(stock_manifests, names)
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
 
             # 3) Windows portable ZIP includes loader/win_dnd.py and updated Start Loader.cmd.
@@ -524,6 +529,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             with zipfile.ZipFile(portable_zip, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("loader/win_dnd.py", names)
+                self.assertLessEqual(stock_manifests, names)
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
                 cmd_text = zf.read("Start Loader.cmd").decode("utf-8")
                 self.assertIn("--open %*", cmd_text)

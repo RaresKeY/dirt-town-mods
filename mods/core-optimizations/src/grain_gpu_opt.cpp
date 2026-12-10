@@ -61,6 +61,18 @@ constexpr GrainGpuProfile kGrainGpu27267753 = {
     {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0xD4u, 0x8Eu, 0xE3u, 0x00u, 0x00u},
 };
 
+constexpr GrainGpuProfile kGrainGpu27290801 = {
+    0x10FF2B8u, 0x12E8BB0u, 0x10FE909u, 0xC13070u,
+    0x12D9A60u, 0x12D9B70u, 0x14A0A30u,
+    0x12EC744u, 0xC1536Fu, 0x12D4C30u,
+    0x211A3A0u, 0x2118300u, 0x2118301u, 0x2118302u, 0x2118304u,
+    0x2118318u, 0x2118320u, 0x2118340u, 0x211A350u, 0x211A370u, 0x211A3B8u,
+    0xE5D526u, 0xB89352u, 0x12E7BA0u,
+    0x12E97CFu, 0x12E5230u, 0x1B95D40u, 0x1B95CE0u,
+    0xC14681u, 0xC14738u,
+    {0x48u, 0x83u, 0xECu, 0x38u, 0x48u, 0x83u, 0x3Du, 0x34u, 0x09u, 0xE4u, 0x00u, 0x00u},
+};
+
 constexpr GrainGpuProfile kGrainGpu27184849 = {
     0x1152FB8u, 0x1367CF0u, 0x11525EDu, 0xC55EB0u,
     0x13586E0u, 0x13587F0u, 0x1528130u,
@@ -486,6 +498,7 @@ uint32_t init_grain_gpu_opt(const DtHostApi* api, const CpuFeatures& cpu) {
         return DT_MOD_ERR_INVALID_ARG;
 
     switch (g_core_ctx.build) {
+        case GameBuild::Build27290801: g_gpu_prof = &kGrainGpu27290801; break;
         case GameBuild::Build27267753: g_gpu_prof = &kGrainGpu27267753; break;
         case GameBuild::Build27184849: g_gpu_prof = &kGrainGpu27184849; break;
         case GameBuild::Build27140130: g_gpu_prof = &kGrainGpu27140130; break;

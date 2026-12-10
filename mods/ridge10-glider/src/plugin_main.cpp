@@ -1,7 +1,7 @@
 /* Dirt Town RIDGE 10 Hang Glider — Standalone 16-Player Co-op Non-Vehicle Ability Plugin (ridge10_glider.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27290801, 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  *
  * Design:
  *   - Reads Dirt Town's resolved native WalkerInput (player.jump, player.walk_fwd, player.walk_side,
@@ -105,6 +105,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27290801Sha[] = "669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1";
 constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -190,6 +191,24 @@ struct GliderBuildTable {
     uint32_t off_avatar_climb_state;
     uint32_t off_avatar_ragdoll;
     uint32_t renderer_tail_delta;
+};
+
+constexpr GliderBuildTable kBuild27290801 = {
+    0xBCC184u, 0xC541A0u, 0xC550F0u, 0x3F4B00u, 0x3F5120u, 0x160B420u, 0x5236F0u, 0x3F8C30u,
+    0x1BAD900u, 0x1BBF4D0u,
+    0x72F7B0u, 0xAB75C0u, 0x14u, 0x1BBF470u,
+    -0x14560, 0xCAE20u, -0x143C0, 0x1267F00u, 0x128D730u,
+    0x8A2628u, 0x88A920u, 0xBEDE84u, 0xBD3730u,
+    {0x889AE9u, 0x8A7616u, 0x90BA63u, 0x922AD0u}, 0x178DBF0u,
+    0x10FE4DDu, 0xD09780u, 0x10FE4E5u, 0xD0BD20u,
+    0x10FF680u, 0xDD2AF0u, 0x10FE6C8u, 0xC7DA80u,
+    0xC7DC92u, 0x52CF60u, 0x530179u, 0x52B9B0u, 0xC7DCDCu,
+    {0xB5D143u, 0xB5D1B1u, 0u}, 0xB505A0u,
+    {0xB480DFu, 0xB49824u, 0xB51B90u, 0xB5295Au}, 0x11B48D0u,
+    0x1440u, 0x1448u,
+    0x4A00u, 0x12650u, 0x156A0u, 0x15770u, 0x15978u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15C14u, 0x15C18u, 0x15D68u,
+    0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
+    0x60u,
 };
 
 constexpr GliderBuildTable kBuild27267753 = {
@@ -1799,14 +1818,16 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     }
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+        g_build = &kBuild27290801;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
         g_build = &kBuild27267753;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping RIDGE 10");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27290801, 27267753, 27184849, or 27140130); skipping RIDGE 10");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 

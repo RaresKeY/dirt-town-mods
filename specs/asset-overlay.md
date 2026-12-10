@@ -3,19 +3,19 @@
 ## 1. Purpose & Boundary
 - **Owning sources**: [sdk/dt_asset_overlay_api.h](../sdk/dt_asset_overlay_api.h), [mods/asset-overlay/src/overlay_core.h](../mods/asset-overlay/src/overlay_core.h), [mods/asset-overlay/src/plugin_main.cpp](../mods/asset-overlay/src/plugin_main.cpp), [mods/asset-overlay/build.py](../mods/asset-overlay/build.py), [mods/asset-overlay/mod.json](../mods/asset-overlay/mod.json), [mods/asset-overlay/tests/test_asset_overlay.cpp](../mods/asset-overlay/tests/test_asset_overlay.cpp).
 - **Separation rule**: Lives as an optional standalone freestanding Win64 plugin (`asset_overlay.dll`, version `0.2.1`, priority `75`), keeping `version.dll` small and free of VFS/TOML-merge bloat.
-- **Target builds**: Full hook surface on Steam Builds `27184849` and `27140130`, plus `allow_unknown_build: true` fail-closed AOB survival mode for future builds (`kernel32.dll`-only imports, `dt_mod_init`-only export).
+- **Target builds**: Full hook surface on Steam Builds `27290801`, `27267753`, `27184849`, and `27140130`, plus `allow_unknown_build: true` fail-closed AOB survival mode for future builds (`kernel32.dll`-only imports, `dt_mod_init`-only export).
 
 ## 2. Hook Surface
 
-### Known Builds (`27184849` & `27140130` — 6 Chainable `hook_call` Sites)
-| Site | Build `27184849` (`call -> target`) | Build `27140130` (`call -> target`) | Behavior |
-|---|---|---|---|
-| `Pack::readEntry` | `0x1343229 -> 0x133EB70` | `0x12D04E9 -> 0x12CBE70` | Serves direct file override, stock bytes, or (when absent from stock `data.pack`) the lowest-priority `merge_toml` fallback `.toml`; then applies priority-ordered key-level TOML patches and declared `[[site_edit]]` edits in memory. |
-| `Pack::findEntry` (`isFile`) | `0x1340536 -> 0x133E690` | `0x12CD816 -> 0x12CB990` | Reports direct overrides and `merge_toml` fallback `.toml` files as existing regular pack entries. |
-| `Pack::findEntry` (`exists`) | `0x13406EE -> 0x133E690` | `0x12CD9CE -> 0x12CB990` | Reports direct overrides and `merge_toml` fallback `.toml` files as existing pack entries. |
-| `Pack::isDir` (`isDir`) | `0x1340396 -> 0x133E7B0` | `0x12CD676 -> 0x12CBAB0` | Reports parent directories of virtual/loose files as pack directories. |
-| `Pack::isDir` (`exists`) | `0x13407EB -> 0x133E7B0` | `0x12CDACB -> 0x12CBAB0` | Reports parent directories in `exists()` directory fallback. |
-| `Pack::listDir` | `0x13422A1 -> 0x1340870` | `0x12CF561 -> 0x12CDB50` | Appends deduplicated immediate child names from virtual/loose directories using the game's libstdc++ `operator new`/`operator delete`. |
+### Six chainable call sites on known builds
+| Site | Staging `27290801` | Staging `27267753` | Public `27184849` | Legacy `27140130` | Behavior |
+|---|---|---|---|---|---|
+| `Pack::readEntry` | `0x12C0D29 -> 0x12BC670` | `0x1281869 -> 0x127D1B0` | `0x1343229 -> 0x133EB70` | `0x12D04E9 -> 0x12CBE70` | Serves direct file override, stock bytes, or (when absent from stock `data.pack`) the lowest-priority `merge_toml` fallback `.toml`; then applies priority-ordered key-level TOML patches and declared `[[site_edit]]` edits in memory. |
+| `Pack::findEntry` (`isFile`) | `0x12BE036 -> 0x12BC190` | `0x127EB76 -> 0x127CCD0` | `0x1340536 -> 0x133E690` | `0x12CD816 -> 0x12CB990` | Reports direct overrides and `merge_toml` fallback `.toml` files as existing regular pack entries. |
+| `Pack::findEntry` (`exists`) | `0x12BE1EE -> 0x12BC190` | `0x127ED2E -> 0x127CCD0` | `0x13406EE -> 0x133E690` | `0x12CD9CE -> 0x12CB990` | Reports direct overrides and `merge_toml` fallback `.toml` files as existing pack entries. |
+| `Pack::isDir` (`isDir`) | `0x12BDE96 -> 0x12BC2B0` | `0x127E9D6 -> 0x127CDF0` | `0x1340396 -> 0x133E7B0` | `0x12CD676 -> 0x12CBAB0` | Reports parent directories of virtual/loose files as pack directories. |
+| `Pack::isDir` (`exists`) | `0x12BE2EB -> 0x12BC2B0` | `0x127EE2B -> 0x127CDF0` | `0x13407EB -> 0x133E7B0` | `0x12CDACB -> 0x12CBAB0` | Reports parent directories in `exists()` directory fallback. |
+| `Pack::listDir` | `0x12BFDA1 -> 0x12BE370` | `0x12808E1 -> 0x127EEB0` | `0x13422A1 -> 0x1340870` | `0x12CF561 -> 0x12CDB50` | Appends deduplicated immediate child names from virtual/loose directories using the game's libstdc++ `operator new`/`operator delete`. |
 
 ### Unknown Builds (`allow_unknown_build: true` — Fail-Closed AOB Survival Mode)
 - Locates `.text` via a bounds-checked PE header walk (`find_pe_section`) and scans via `find_unique_aob_read_site()`:
@@ -41,4 +41,4 @@
 
 ## 4. Verification
 - `tests/test_plugins_freestanding.py` compiles `asset_overlay.dll` freestanding (verifying `kernel32.dll`-only imports, `dt_mod_init`-only export, `< 96 KiB` size, and `-Wall -Wextra -Werror -Wframe-larger-than=3072`) and runs `mods/asset-overlay/tests/test_asset_overlay.cpp` under ASan+UBSan (covering path safety, `extract_aob_pack_path` relative/absolute/UNC `<game_dir>\data\...` extraction & overlay/mod/cache/profile/traversal rejection, survival scratch-path formatting/sanitization/filename parsing & zero-recursion guarantees, `order.toml` parsing & escape rejection, multi-mod full-`.toml` key merging, multiline `house_boxes` array/string replacement & `__DT_DELETE__` deletion, `[[array_table]]` + `[subtable]` nesting, normalized dotted/quoted keys, cap warnings, `site_edits.toml` single-occurrence replace/skip/append, shared `apply_overlay_merge_and_edits` pipeline composition & zero-leak checks, `> 512` file virtual dir listings, priority replacement leak checks, 4-byte UTF-8 surrogate round-trips, `find_unique_pattern` / PE section scanning, padded & unpadded 14B `ChainedFf25` / `ChainedE9` AOB site chaining, and libstdc++ SSO ABI helpers).
-- `scripts/verify_plugin_offsets.py` verifies all 6 pinned `hook_call` RVAs for Builds `27184849` and `27140130` with 0 byte/target mismatches and 0 cross-mod collisions.
+- The six pinned `hook_call` sites are checked against stock PE bytes. The Staging `27290801` profile uses the same pack call signatures and allocator and UI calling conventions as Staging `27267753`.

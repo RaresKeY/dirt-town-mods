@@ -1,6 +1,6 @@
 # Dirt Town DLSS & DLAA
 
-Standalone native D3D12 NVIDIA DLSS and DLAA runtime plugin (`dlss.dll`) for **Dirt Town** (Steam App `5275590`, Build `27184849`, with backwards compatibility for Build `27140130`).
+Standalone native D3D12 NVIDIA DLSS and DLAA runtime plugin (`dlss.dll`) for **Dirt Town** (Steam App `5275590`).
 
 Never modifies `dirttown.exe` on disk and runs alongside Outline Toggle, Resolution Picker, Tow-Chain Optimization, and other Dirt Town Native Mod Loader plugins simultaneously. *(Mutually exclusive with Dirt Town Temporal FSR — enable either DLSS or FSR.)*
 
@@ -35,7 +35,7 @@ Never modifies `dirttown.exe` on disk and runs alongside Outline Toggle, Resolut
 
 ## Requirements
 
-1. Stock **Dirt Town** Steam Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`) or backwards-compatible Build `27140130` (`2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`).
+1. Stock **Dirt Town** on Staging builds `27290801` or `27267753`, Public build `27184849`, or Legacy build `27140130`.
 2. **Dirt Town Native Mod Loader (`v0.4.0+`)** providing the `version.dll` runtime plugin host.
 3. User-supplied **`nvngx_dlss.dll`** downloaded locally by you from [NVIDIA DLSS 310.9.16 Windows x64](https://github.com/NVIDIA/DLSS/tree/9981c6350dc5/lib/Windows_x86_64/rel) (place next to `dirttown.exe` or inside `mods/dlss/`):
    - Expected SHA-256: `d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e`

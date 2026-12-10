@@ -1,5 +1,7 @@
 # Vehicle Framework Mod (`mods/vehicle-framework/`)
 
+Vehicle Framework and the Baja Buggy, S70 Skidsteer, TX240 Trencher, and QH-400 Helicopter packs support Staging builds `27290801` and `27267753`, Public build `27184849`, and Legacy build `27140130`. The latest Staging build uses a separate native profile for the relocated hooks and World fields. The Baja, S70, and TX240 packs continue to register through the shared vehicle service.
+
 ## 1. Purpose & Modular Architecture
 Standalone freestanding Win64 runtime plugin (`vehicle_framework.dll`, priority `35`, ABI service `"dt.vehicle_framework"` v1.4 in [sdk/dt_vehicle_framework_api.h](../sdk/dt_vehicle_framework_api.h) adding `DtVfDynamicLight` & `submit_external_dynamic_lights`, plus shared native rebinding coordinator `"dt.controls_ui"` v1 in [sdk/dt_controls_ui_api.h](../sdk/dt_controls_ui_api.h)) enabling full custom and hybrid vehicles plus data-driven purchasable attachments in Dirt Town (Builds `27184849` & `27140130`) while preserving strict compatibility with vanilla saves, `multiplayer-optimizations` (16-player co-op), `engine-sounds`, `dlss`/`fsr` (`dt.temporal_mv` v1), `vehicle-optimization` (`dt.vehicle_opt` v2), and `qh400-helicopter`.
 

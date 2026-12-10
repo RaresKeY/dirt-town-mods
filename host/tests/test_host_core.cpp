@@ -476,15 +476,18 @@ static void test_dual_root_discovery_and_paths() {
 }
 
 static void test_unknown_build_survival() {
-    // Known vs unknown build ID resolution (including Staging 27267753)
+    // Known build IDs retain their own profiles across Staging updates.
+    assert(cstr_eq(resolve_known_build_id(kStockBuild27290801Sha), "27290801"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27267753Sha), "27267753"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27184849Sha), "27184849"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27140130Sha), "27140130"));
+    assert(is_known_build_id("27290801"));
     assert(is_known_build_id("27267753"));
     assert(is_known_build_id("27184849"));
     assert(is_known_build_id("27140130"));
     assert(!is_known_build_id("unknown"));
     assert(!is_known_build_id(nullptr));
+    assert(cstr_eq(title_mods_button_label("27290801"), "NATIVE MODS"));
     assert(cstr_eq(title_mods_button_label("27267753"), "NATIVE MODS"));
     assert(cstr_eq(title_mods_button_label("27184849"), "MODS"));
     assert(cstr_eq(title_mods_button_label("27140130"), "MODS"));
@@ -1461,7 +1464,9 @@ static void test_diagnostics_report_completeness_and_privacy() {
     assert(n > 200u && n < sizeof(report));
 
     // Completeness assertions.
-    assert(std::strstr(report, "host_version: 0.6.3") != nullptr);
+    char expected_version[64]{};
+    std::snprintf(expected_version, sizeof(expected_version), "host_version: %s\n", kHostVersion);
+    assert(std::strstr(report, expected_version) != nullptr);
     assert(std::strstr(report, "build_id: 27267753") != nullptr);
     assert(std::strstr(report, kStockBuild27267753Sha) != nullptr);
     assert(std::strstr(report, "exe_commit_id: 48a77946f76f") != nullptr);
