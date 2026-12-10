@@ -286,6 +286,7 @@ def build_portable_zip(
         "dxilpatch.py",
         "main.py",
         "packs.py",
+        "saves.py",
         "steam.py",
         "theme.py",
         "verify.py",

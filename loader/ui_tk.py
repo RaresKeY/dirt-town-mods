@@ -39,6 +39,7 @@ from core import (
     active_conflicts_for,
     build_mp_filter_choices,
     cached_sha256_file,
+    create_save_backup,
     default_enabled_for_mod,
     delete_profile,
     deploy_to_steam,
@@ -51,6 +52,8 @@ from core import (
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    inspect_save_overview,
+    inspect_uninstall_plan,
     is_our_runtime_host_dll,
     load_loader_media,
     load_overlay_order,
@@ -59,6 +62,8 @@ from core import (
     parse_chainload_csv,
     read_config_text,
     reconcile_mod_selection,
+    restore_game_backup,
+    restore_loader_backup,
     save_overlay_order,
     save_profile,
     saved_ingame_choices,
@@ -67,6 +72,7 @@ from core import (
     write_config_text,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
+from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 import steam
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
 
@@ -1159,6 +1165,283 @@ class TkConfigEditorDialog:
             _open_folder_native(path.parent)
 
 
+class TkSavesBackupsDialog:
+    """Dark-themed Dirt Town saves, automatic backups, and refused-save recovery dialog (tkinter)."""
+
+    _KIND_LABELS = {
+        "auto-vanilla-baseline": "Vanilla Baseline",
+        "manual": "Manual",
+        "auto-pre-apply": "Before Apply",
+        "auto-pre-uninstall": "Before Uninstall",
+        "auto-pre-restore": "Before Restore",
+        "modded-before-vanilla-swap": "Modded Snapshot",
+    }
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        game_dir: Path | None,
+        profile_dir: Path,
+        *,
+        focus_game_backups: bool = False,
+        on_action=None,
+    ) -> None:
+        self.game_dir = game_dir
+        self.profile_dir = profile_dir.expanduser().resolve()
+        self._on_action = on_action
+        self.actions_taken: list[str] = []
+        self._mode = "game" if focus_game_backups else "loader"
+        self._loader_records: list = []
+        self._game_records: list = []
+        self._refused_names: set[str] = set()
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Dirt Town Saves & Backups")
+        self.win.geometry("680x470")
+        self.win.minsize(520, 360)
+        self.win.configure(bg=BG)
+        self.win.transient(parent)
+
+        body = tk.Frame(self.win, bg=BG, padx=14, pady=12)
+        body.pack(fill="both", expand=True)
+
+        tk.Label(
+            body, text=f"Profile: {self.profile_dir}", bg=BG, fg=MUTED, font=(MONO_FONT, 8), anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        self.summary_var = tk.StringVar(value="")
+        tk.Label(
+            body, textvariable=self.summary_var, bg=BG, fg=FG, font=(UI_FONT, 9), anchor="w", justify="left", wraplength=640,
+        ).pack(fill="x", pady=(0, 6))
+
+        self.refused_var = tk.StringVar(value="")
+        self.refused_lbl = tk.Label(
+            body, textvariable=self.refused_var, bg=BG, fg=WARN, font=(UI_FONT, 8, "bold"), anchor="w", justify="left", wraplength=640,
+        )
+
+        tab_row = tk.Frame(body, bg=BG)
+        tab_row.pack(fill="x", pady=(2, 6))
+        self.loader_tab_btn = tk.Button(
+            tab_row, text="Loader Backups", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=3, cursor="hand2", command=lambda: self.set_mode("loader"),
+        )
+        self.loader_tab_btn.pack(side="left", padx=(0, 6))
+        self.game_tab_btn = tk.Button(
+            tab_row, text="Dirt Town backup/", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=3, cursor="hand2", command=lambda: self.set_mode("game"),
+        )
+        self.game_tab_btn.pack(side="left")
+        self.backup_now_btn = tk.Button(
+            tab_row, text="Back Up Now", bg=ACCENT, fg=ACCENT_FG, activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", padx=10, pady=3, cursor="hand2", command=self.on_backup_now,
+        )
+        self.backup_now_btn.pack(side="right")
+
+        list_frame = tk.Frame(body, bg=BG)
+        list_frame.pack(fill="both", expand=True)
+        self.listbox = tk.Listbox(
+            list_frame, bg=FIELD, fg=FG, selectbackground="#323b45", selectforeground="#ffffff",
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1, activestyle="none",
+        )
+        self.listbox.pack(side="left", fill="both", expand=True)
+        sb = tk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview, bg=BG, troughcolor=BG, width=8)
+        sb.pack(side="right", fill="y")
+        self.listbox.configure(yscrollcommand=sb.set)
+        self.listbox.bind("<<ListboxSelect>>", lambda _e: self._sync_restore_enabled())
+
+        self.include_vf_var = tk.BooleanVar(value=False)
+        self.include_vf_chk = tk.Checkbutton(
+            body,
+            text="Also restore Vehicle Framework .vfsave sidecars (for modded snapshots)",
+            variable=self.include_vf_var,
+            bg=BG, fg=MUTED, selectcolor=CHECK_BG, activebackground=BG, activeforeground=FG,
+            font=(UI_FONT, 8), highlightthickness=0, bd=0, anchor="w",
+        )
+        self.include_vf_chk.pack(fill="x", pady=(6, 2))
+
+        self.status_var = tk.StringVar(
+            value="Restoring backs up your active saves first and updates timestamps for Steam Cloud. Close Dirt Town before restoring."
+        )
+        self.status_lbl = tk.Label(
+            body, textvariable=self.status_var, bg=BG, fg=MUTED, font=(UI_FONT, 8), anchor="w", justify="left", wraplength=640,
+        )
+        self.status_lbl.pack(fill="x", pady=(4, 8))
+
+        btns = tk.Frame(body, bg=BG)
+        btns.pack(fill="x")
+        tk.Button(
+            btns, text="Open Saves Folder", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=4, cursor="hand2", command=self.open_saves_folder,
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            btns, text="Open Backups Folder", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=4, cursor="hand2", command=self.open_backups_folder,
+        ).pack(side="left")
+
+        tk.Button(
+            btns, text="Close", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=12, pady=4, cursor="hand2", command=self.win.destroy,
+        ).pack(side="right")
+        self.restore_btn = tk.Button(
+            btns, text="Restore Selected", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=12, pady=4, cursor="hand2", command=self.on_restore_selected,
+        )
+        self.restore_btn.pack(side="right", padx=(0, 6))
+
+        self.refresh()
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = "game" if mode == "game" else "loader"
+        self.refresh()
+
+    def refresh(self) -> None:
+        ov = inspect_save_overview(self.profile_dir)
+        plan = inspect_uninstall_plan(self.game_dir, profile_dir=self.profile_dir) if self.game_dir else None
+        self._loader_records = list(ov.loader_backups)
+        self._game_records = list(ov.game_backups)
+        self._refused_names = {r.backup_name for r in ov.refused_saves if r.backup_name}
+
+        vf_txt = f" · {len(ov.vf_sidecars)} Vehicle Framework sidecar(s)" if ov.vf_sidecars else ""
+        compat_txt = f" {plan.summary}" if plan else ""
+        self.summary_var.set(
+            f"Active saves: {len(ov.active_saves)}{vf_txt} · "
+            f"Loader backups: {len(ov.loader_backups)} · Game backup/: {len(ov.game_backups)}.{compat_txt}"
+        )
+
+        self.refused_lbl.pack_forget()
+        if ov.refused_saves:
+            lines = [f"• {r.raw_line}" for r in ov.refused_saves[:3]]
+            self.refused_var.set("Dirt Town set aside save(s) in backup/ (nothing was deleted):\n" + "\n".join(lines))
+            self.refused_lbl.pack(fill="x", pady=(0, 6), before=self.loader_tab_btn.master)
+
+        self.loader_tab_btn.configure(
+            text=f"Loader Backups ({len(self._loader_records)})",
+            bg="#2d343b" if self._mode == "loader" else BTN,
+        )
+        self.game_tab_btn.configure(
+            text=f"Dirt Town backup/ ({len(self._game_records)})",
+            bg="#2d343b" if self._mode == "game" else BTN,
+        )
+        if self._mode == "loader":
+            self.include_vf_chk.pack(fill="x", pady=(6, 2), before=self.status_lbl)
+        else:
+            self.include_vf_chk.pack_forget()
+
+        self.listbox.delete(0, "end")
+        if self._mode == "loader":
+            for rec in self._loader_records:
+                kind_lbl = self._KIND_LABELS.get(rec.kind, rec.kind)
+                pin = " ★" if rec.pinned else ""
+                side = f" + {rec.vf_sidecar_count} VF" if rec.vf_sidecar_count else ""
+                self.listbox.insert(
+                    "end",
+                    f"[{kind_lbl}{pin}]  {rec.backup_id}  —  {rec.save_count} save(s){side} ({format_bytes(rec.total_bytes)})",
+                )
+            if not self._loader_records:
+                self.listbox.insert("end", "No loader backups yet — click 'Back Up Now' or apply mods to create one.")
+        else:
+            for gb in self._game_records:
+                refused_tag = "[SET ASIDE] " if gb.filename in self._refused_names else ""
+                site_txt = gb.header.site_id or "?"
+                stamp_txt = f" · stamp {gb.header.site_stamp_hex[:8]}" if gb.header.site_stamp_hex else ""
+                self.listbox.insert(
+                    "end",
+                    f"{refused_tag}{gb.target_save_name}  ←  {gb.filename}  ({gb.timestamp_display} · {site_txt}{stamp_txt} · {format_bytes(gb.size_bytes)})",
+                )
+            if not self._game_records:
+                self.listbox.insert("end", "No saves found in Dirt Town's profile backup/ folder.")
+
+        items = self._loader_records if self._mode == "loader" else self._game_records
+        if items:
+            self.listbox.selection_set(0)
+        self._sync_restore_enabled()
+
+    def _selected_index(self) -> int | None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return None
+        return int(sel[0])
+
+    def _sync_restore_enabled(self) -> None:
+        idx = self._selected_index()
+        items = self._loader_records if self._mode == "loader" else self._game_records
+        self.restore_btn.configure(state="normal" if (idx is not None and 0 <= idx < len(items)) else "disabled")
+
+    def on_backup_now(self) -> None:
+        try:
+            rec = create_save_backup(self.profile_dir, reason="manual", kind="manual", pinned=True, dedupe=False)
+            if rec is None:
+                self.status_var.set("No active saves or player progression files found to back up.")
+                self.status_lbl.configure(fg=WARN)
+                return
+            msg = f"Created pinned backup {rec.backup_id} ({rec.save_count} save(s), {format_bytes(rec.total_bytes)})."
+            self.actions_taken.append(msg)
+            self._mode = "loader"
+            self.refresh()
+            self.status_var.set(msg)
+            self.status_lbl.configure(fg=GOOD)
+            if self._on_action is not None:
+                self._on_action(msg)
+        except Exception as err:
+            self.status_var.set(f"Backup failed: {err}")
+            self.status_lbl.configure(fg=ERR)
+
+    def on_restore_selected(self) -> None:
+        idx = self._selected_index()
+        if idx is None:
+            return
+        try:
+            if self._mode == "loader":
+                if not (0 <= idx < len(self._loader_records)):
+                    return
+                rec = self._loader_records[idx]
+                res = restore_loader_backup(
+                    self.profile_dir,
+                    rec.backup_id,
+                    restore_player_files=True,
+                    restore_vf_sidecars=bool(self.include_vf_var.get()),
+                )
+                msg = (
+                    f"Restored {len(res['restored_saves'])} save(s) from {rec.backup_id} "
+                    "(timestamps updated for Steam Cloud)."
+                )
+            else:
+                if not (0 <= idx < len(self._game_records)):
+                    return
+                gb = self._game_records[idx]
+                res = restore_game_backup(self.profile_dir, gb.filename)
+                msg = (
+                    f"Restored {gb.filename} -> saves/{res['restored_save']} "
+                    "(previous save backed up; timestamp updated for Steam Cloud)."
+                )
+            self.actions_taken.append(msg)
+            self.refresh()
+            self.status_var.set(msg)
+            self.status_lbl.configure(fg=GOOD)
+            if self._on_action is not None:
+                self._on_action(msg)
+        except Exception as err:
+            self.status_var.set(f"Restore failed: {err}")
+            self.status_lbl.configure(fg=ERR)
+
+    def open_saves_folder(self) -> None:
+        target = self.profile_dir / "saves"
+        if not target.is_dir():
+            target = self.profile_dir
+        _open_folder_native(target)
+
+    def open_backups_folder(self) -> None:
+        target = self.profile_dir / SAVE_BACKUP_DIR_NAME
+        target.mkdir(parents=True, exist_ok=True)
+        _open_folder_native(target)
+
+
 class _TkTooltip:
     """Lightweight stdlib hover tooltip for Tk labels/frames."""
 
@@ -1596,6 +1879,12 @@ class TkLoaderApp:
             padx=10, pady=5, cursor="hand2", command=self.on_uninstall,
         )
         self.uninstall_btn.pack(side="left")
+        self.saves_btn = tk.Button(
+            footer, text="Saves & Backups…", bg=FOOTER, fg="#b5b5b5", activebackground="#272727", activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightthickness=0,
+            padx=10, pady=5, cursor="hand2", command=lambda: self.on_manage_saves(focus_game_backups=False),
+        )
+        self.saves_btn.pack(side="left", padx=(4, 0))
         self.diag_btn = tk.Button(
             footer, text="Export diagnostics…", bg=FOOTER, fg="#b5b5b5", activebackground="#272727", activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightthickness=0,
@@ -2111,7 +2400,7 @@ class TkLoaderApp:
             banner_bg, banner_bd = "#1c2227", "#303d47"
         self.health_frame.configure(bg=banner_bg, highlightbackground=banner_bd)
 
-        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm"}
+        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm", "refused_saves"}
         primary_issues = [i for i in st.health_issues if i.code in primary_codes or i.severity in ("error", "warn")]
         minor_info = [i for i in st.health_issues if i not in primary_issues]
 
@@ -2151,6 +2440,17 @@ class TkLoaderApp:
                     padx=8, pady=2, cursor="hand2",
                     state="disabled" if imported else "normal",
                     command=lambda: self.import_foreign_dll(WINMM_DLL_NAME),
+                )
+                btn.pack(side="right", anchor="center", padx=(8, 0))
+                self.health_action_buttons[issue.code] = btn
+            elif issue.code == "refused_saves":
+                btn = tk.Button(
+                    row,
+                    text="Restore Save…",
+                    bg="#2c2c2c", fg=FG, activebackground="#383838", activeforeground=FG,
+                    font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#525252", highlightthickness=1,
+                    padx=8, pady=2, cursor="hand2",
+                    command=lambda: self.on_manage_saves(focus_game_backups=True),
                 )
                 btn.pack(side="right", anchor="center", padx=(8, 0))
                 self.health_action_buttons[issue.code] = btn
@@ -2710,6 +3010,12 @@ class TkLoaderApp:
             self._save_prefs()
             if chain_list:
                 self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
+            if state.get("save_backup_id"):
+                self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']} (saves untouched).")
+            if state.get("stashed_modded_backup_id"):
+                self.append_log(
+                    f"Previous modded save snapshot '{state['stashed_modded_backup_id']}' is available in Saves & Backups."
+                )
             for note in state.get("warnings", ()):
                 self.append_log(f"Notice: {note}")
             if sys.platform.startswith("linux") and state.get("host_dll"):
@@ -2731,12 +3037,67 @@ class TkLoaderApp:
             messagebox.showerror("Apply Failed", str(err))
         self.refresh_state()
 
-    def on_uninstall(self) -> None:
+    def create_saves_dialog(self, *, focus_game_backups: bool = False) -> TkSavesBackupsDialog | None:
+        prof = self._active_profile_dir()
+        if prof is None:
+            discovered = steam.discover_profile_dirs(self._active_game_dir())
+            if discovered:
+                prof = discovered[0]
+        if prof is None:
+            return None
+
+        def _after_action(msg: str) -> None:
+            self.append_log(msg)
+            self._set_status_msg(msg, "ok")
+            self.refresh_state()
+
+        return TkSavesBackupsDialog(
+            self.root,
+            self._active_game_dir(),
+            prof,
+            focus_game_backups=focus_game_backups,
+            on_action=_after_action,
+        )
+
+    def on_manage_saves(self, *, focus_game_backups: bool = False) -> None:
+        dlg = self.create_saves_dialog(focus_game_backups=focus_game_backups)
+        if dlg is None:
+            self._set_status_msg(
+                "No Dirt Town profile folder detected yet — launch Dirt Town once or set Profile folder under Advanced.",
+                "warning",
+            )
+            return
+        dlg.win.grab_set()
+        self.root.wait_window(dlg.win)
+        self.refresh_state()
+
+    def on_uninstall(self, *, interactive: bool = True) -> None:
         try:
+            game = Path(self.game_var.get().strip())
+            prof = self._active_profile_dir()
+            restore_vanilla = False
+            if interactive:
+                plan = inspect_uninstall_plan(game, profile_dir=prof)
+                if plan.mismatched_saves and plan.vanilla_baseline_id:
+                    choice = messagebox.askyesnocancel(
+                        "Uninstall (Vanilla) — Save Transfer",
+                        f"{plan.summary}\n\n"
+                        "Your current modded saves will be safely backed up either way.\n\n"
+                        "• Yes = Swap to pre-mod vanilla saves (modded saves are stashed so they return if you re-apply mods).\n"
+                        "• No = Keep current saves as-is (backed up first).\n"
+                        "• Cancel = Abort uninstall.",
+                    )
+                    if choice is None:
+                        return
+                    restore_vanilla = bool(choice)
+
+            uninstall_kwargs: dict[str, object] = {"profile_dir": prof}
+            if restore_vanilla:
+                uninstall_kwargs["restore_vanilla_saves"] = True
             res = uninstall_from_steam(
-                Path(self.game_var.get().strip()),
+                game,
                 self.data_dir,
-                profile_dir=self._active_profile_dir(),
+                **uninstall_kwargs,
             )
             notes: list[str] = []
             if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
@@ -2755,13 +3116,25 @@ class TkLoaderApp:
                     notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
+            if res.get("restored_vanilla_saves"):
+                notes.append(f"swapped to vanilla saves (modded stashed as {res.get('save_backup_id')})")
+            elif res.get("save_backup_id"):
+                notes.append(f"saves backed up ({res['save_backup_id']}) & untouched")
+            if res.get("preserved_site_edits"):
+                self.append_log(
+                    f"Backed up {len(res['preserved_site_edits'])} player-modified map file(s) before map removal."
+                )
+            if res.get("vf_sidecar_count"):
+                self.append_log(
+                    f"Preserved {res['vf_sidecar_count']} Vehicle Framework .vfsave sidecar(s) — custom vehicles will return if you reinstall mods."
+                )
             if notes:
                 detail = "; ".join(notes)
                 self.append_log(f"Removed managed host and mods ({detail}).")
                 self._set_status_msg(f"Uninstalled managed mods ({detail}).", "info")
             else:
-                self.append_log("Removed version.dll host and managed mods. Game is pure vanilla.")
-                self._set_status_msg("Uninstalled mods (vanilla).", "info")
+                self.append_log("Removed version.dll host and managed mods. Game is pure vanilla (saves untouched).")
+                self._set_status_msg("Uninstalled mods (vanilla — saves untouched).", "info")
         except Exception as err:
             self.append_log(f"Uninstall failed: {err}")
             self._set_status_msg(f"Uninstall failed: {err}", "error")

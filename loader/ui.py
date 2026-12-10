@@ -32,6 +32,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -79,6 +80,7 @@ from core import (
     active_conflicts_for,
     build_mp_filter_choices,
     cached_sha256_file,
+    create_save_backup,
     default_enabled_for_mod,
     delete_profile,
     deploy_to_steam,
@@ -91,6 +93,8 @@ from core import (
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    inspect_save_overview,
+    inspect_uninstall_plan,
     is_our_runtime_host_dll,
     load_loader_media,
     load_overlay_order,
@@ -99,6 +103,8 @@ from core import (
     parse_chainload_csv,
     read_config_text,
     reconcile_mod_selection,
+    restore_game_backup,
+    restore_loader_backup,
     save_overlay_order,
     save_profile,
     saved_ingame_choices,
@@ -107,6 +113,7 @@ from core import (
     write_config_text,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
+from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 import steam
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS, STYLE
 
@@ -1757,6 +1764,271 @@ class ConfigEditorDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent.resolve())))
 
 
+class SavesBackupsDialog(QDialog):
+    """Dark-themed Dirt Town save-safety, automatic backup, and refused-save recovery dialog."""
+
+    _KIND_LABELS = {
+        "auto-vanilla-baseline": "Vanilla Baseline",
+        "manual": "Manual",
+        "auto-pre-apply": "Before Apply",
+        "auto-pre-uninstall": "Before Uninstall",
+        "auto-pre-restore": "Before Restore",
+        "modded-before-vanilla-swap": "Modded Snapshot",
+    }
+
+    def __init__(
+        self,
+        game_dir: Path | None,
+        profile_dir: Path,
+        *,
+        focus_game_backups: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("configDialog")
+        self.setWindowTitle("Dirt Town Saves & Backups")
+        self.setModal(True)
+        self.resize(680, 480)
+        self.setMinimumSize(540, 380)
+        self.setStyleSheet(STYLE)
+
+        self.game_dir = game_dir
+        self.profile_dir = profile_dir.expanduser().resolve()
+        self.actions_taken: list[str] = []
+        self._mode = "game" if focus_game_backups else "loader"
+        self._loader_records: list = []
+        self._game_records: list = []
+        self._refused_names: set[str] = set()
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        self.path_lbl = _ElidedLabel(f"Profile: {self.profile_dir}", objectName="muted")
+        self.path_lbl.setFont(_fixed_font(self.font(), 8.2))
+        root.addWidget(self.path_lbl)
+
+        self.summary_lbl = QLabel("", objectName="summaryText")
+        self.summary_lbl.setWordWrap(True)
+        root.addWidget(self.summary_lbl)
+
+        self.refused_lbl = QLabel("", objectName="modConflictText")
+        self.refused_lbl.setWordWrap(True)
+        self.refused_lbl.setVisible(False)
+        root.addWidget(self.refused_lbl)
+
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(6)
+        self.loader_tab_btn = QPushButton("Loader Backups", objectName="mediaTabBtn")
+        self.loader_tab_btn.setFixedHeight(26)
+        self.loader_tab_btn.clicked.connect(lambda: self.set_mode("loader"))
+        tab_row.addWidget(self.loader_tab_btn)
+
+        self.game_tab_btn = QPushButton("Dirt Town backup/", objectName="mediaTabBtn")
+        self.game_tab_btn.setFixedHeight(26)
+        self.game_tab_btn.clicked.connect(lambda: self.set_mode("game"))
+        tab_row.addWidget(self.game_tab_btn)
+
+        tab_row.addStretch(1)
+
+        self.backup_now_btn = QPushButton("Back Up Now", objectName="launch")
+        self.backup_now_btn.setFixedHeight(26)
+        self.backup_now_btn.clicked.connect(self.on_backup_now)
+        tab_row.addWidget(self.backup_now_btn)
+        root.addLayout(tab_row)
+
+        self.list_widget = QListWidget()
+        self.list_widget.setMinimumHeight(200)
+        self.list_widget.currentRowChanged.connect(lambda _r: self._sync_restore_enabled())
+        root.addWidget(self.list_widget, 1)
+
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        self.include_vf_chk = QCheckBox("Also restore Vehicle Framework .vfsave sidecars (for modded snapshots)")
+        self.include_vf_chk.setChecked(False)
+        opt_row.addWidget(self.include_vf_chk, 1)
+        root.addLayout(opt_row)
+
+        self.status_lbl = QLabel(
+            "Restoring backs up your active saves first and updates timestamps for Steam Cloud. Close Dirt Town before restoring.",
+            objectName="dialogStatus",
+        )
+        self.status_lbl.setWordWrap(True)
+        root.addWidget(self.status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.open_saves_btn = QPushButton("Open Saves Folder")
+        self.open_saves_btn.setFixedHeight(30)
+        self.open_saves_btn.clicked.connect(self.open_saves_folder)
+        btn_row.addWidget(self.open_saves_btn)
+
+        self.open_backups_btn = QPushButton("Open Backups Folder")
+        self.open_backups_btn.setFixedHeight(30)
+        self.open_backups_btn.clicked.connect(self.open_backups_folder)
+        btn_row.addWidget(self.open_backups_btn)
+        btn_row.addStretch(1)
+
+        self.restore_btn = QPushButton("Restore Selected", objectName="secondaryAction")
+        self.restore_btn.setFixedHeight(30)
+        self.restore_btn.clicked.connect(self.on_restore_selected)
+        btn_row.addWidget(self.restore_btn)
+
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setFixedHeight(30)
+        self.close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.close_btn)
+        root.addLayout(btn_row)
+
+        self.refresh()
+
+    def _set_dialog_status(self, text: str, severity: str = "info") -> None:
+        self.status_lbl.setText(text)
+        self.status_lbl.setProperty("severity", severity)
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+
+    def set_mode(self, mode: str) -> None:
+        self._mode = "game" if mode == "game" else "loader"
+        self.refresh()
+
+    def refresh(self) -> None:
+        ov = inspect_save_overview(self.profile_dir)
+        plan = inspect_uninstall_plan(self.game_dir, profile_dir=self.profile_dir) if self.game_dir else None
+        self._loader_records = list(ov.loader_backups)
+        self._game_records = list(ov.game_backups)
+        self._refused_names = {r.backup_name for r in ov.refused_saves if r.backup_name}
+
+        vf_txt = f" · {len(ov.vf_sidecars)} Vehicle Framework sidecar(s)" if ov.vf_sidecars else ""
+        compat_txt = f" {plan.summary}" if plan else ""
+        self.summary_lbl.setText(
+            f"Active saves: {len(ov.active_saves)}{vf_txt} · "
+            f"Loader backups: {len(ov.loader_backups)} · Game backup/: {len(ov.game_backups)}.{compat_txt}"
+        )
+
+        if ov.refused_saves:
+            lines = [f"• {r.raw_line}" for r in ov.refused_saves[:3]]
+            self.refused_lbl.setText(
+                "Dirt Town set aside save(s) in backup/ (nothing was deleted):\n" + "\n".join(lines)
+            )
+            self.refused_lbl.setVisible(True)
+        else:
+            self.refused_lbl.setVisible(False)
+
+        self.loader_tab_btn.setText(f"Loader Backups ({len(self._loader_records)})")
+        self.game_tab_btn.setText(f"Dirt Town backup/ ({len(self._game_records)})")
+        self.loader_tab_btn.setProperty("activeTab", self._mode == "loader")
+        self.game_tab_btn.setProperty("activeTab", self._mode == "game")
+        for btn in (self.loader_tab_btn, self.game_tab_btn):
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        self.include_vf_chk.setVisible(self._mode == "loader")
+
+        self.list_widget.clear()
+        if self._mode == "loader":
+            for rec in self._loader_records:
+                kind_lbl = self._KIND_LABELS.get(rec.kind, rec.kind)
+                pin = " ★" if rec.pinned else ""
+                side = f" + {rec.vf_sidecar_count} VF" if rec.vf_sidecar_count else ""
+                item = QListWidgetItem(
+                    f"[{kind_lbl}{pin}]  {rec.backup_id}  —  {rec.save_count} save(s){side} ({format_bytes(rec.total_bytes)})"
+                )
+                item.setToolTip(
+                    f"Backup ID: {rec.backup_id}\nCreated: {rec.created_at}\n"
+                    f"Saves: {rec.save_count} · Player files: {rec.player_file_count} · VF sidecars: {rec.vf_sidecar_count}"
+                )
+                self.list_widget.addItem(item)
+            if not self._loader_records:
+                placeholder = QListWidgetItem("No loader backups yet — click 'Back Up Now' or apply mods to create one.")
+                placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.list_widget.addItem(placeholder)
+        else:
+            for gb in self._game_records:
+                refused_tag = "[SET ASIDE] " if gb.filename in self._refused_names else ""
+                site_txt = gb.header.site_id or "?"
+                stamp_txt = f" · stamp {gb.header.site_stamp_hex[:8]}" if gb.header.site_stamp_hex else ""
+                item = QListWidgetItem(
+                    f"{refused_tag}{gb.target_save_name}  ←  {gb.filename}  ({gb.timestamp_display} · {site_txt}{stamp_txt} · {format_bytes(gb.size_bytes)})"
+                )
+                self.list_widget.addItem(item)
+            if not self._game_records:
+                placeholder = QListWidgetItem("No saves found in Dirt Town's profile backup/ folder.")
+                placeholder.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.list_widget.addItem(placeholder)
+
+        if self.list_widget.count() > 0 and (self._loader_records if self._mode == "loader" else self._game_records):
+            self.list_widget.setCurrentRow(0)
+        self._sync_restore_enabled()
+
+    def _sync_restore_enabled(self) -> None:
+        row = self.list_widget.currentRow()
+        items = self._loader_records if self._mode == "loader" else self._game_records
+        self.restore_btn.setEnabled(0 <= row < len(items))
+
+    def on_backup_now(self) -> None:
+        try:
+            rec = create_save_backup(self.profile_dir, reason="manual", kind="manual", pinned=True, dedupe=False)
+            if rec is None:
+                self._set_dialog_status("No active saves or player progression files found to back up.", "warning")
+                return
+            self.actions_taken.append(f"Created manual save backup {rec.backup_id} ({rec.save_count} save(s)).")
+            self._mode = "loader"
+            self.refresh()
+            self._set_dialog_status(
+                f"Created pinned backup {rec.backup_id} ({rec.save_count} save(s), {format_bytes(rec.total_bytes)}).",
+                "ok",
+            )
+        except Exception as err:
+            self._set_dialog_status(f"Backup failed: {err}", "error")
+
+    def on_restore_selected(self) -> None:
+        row = self.list_widget.currentRow()
+        try:
+            if self._mode == "loader":
+                if not (0 <= row < len(self._loader_records)):
+                    return
+                rec = self._loader_records[row]
+                res = restore_loader_backup(
+                    self.profile_dir,
+                    rec.backup_id,
+                    restore_player_files=True,
+                    restore_vf_sidecars=self.include_vf_chk.isChecked(),
+                )
+                msg = (
+                    f"Restored {len(res['restored_saves'])} save(s) from {rec.backup_id} "
+                    "(timestamps updated for Steam Cloud)."
+                )
+                self.actions_taken.append(msg)
+                self.refresh()
+                self._set_dialog_status(msg, "ok")
+            else:
+                if not (0 <= row < len(self._game_records)):
+                    return
+                gb = self._game_records[row]
+                res = restore_game_backup(self.profile_dir, gb.filename)
+                msg = (
+                    f"Restored {gb.filename} -> saves/{res['restored_save']} "
+                    "(previous save backed up; timestamp updated for Steam Cloud)."
+                )
+                self.actions_taken.append(msg)
+                self.refresh()
+                self._set_dialog_status(msg, "ok")
+        except Exception as err:
+            self._set_dialog_status(f"Restore failed: {err}", "error")
+
+    def open_saves_folder(self) -> None:
+        target = self.profile_dir / "saves"
+        if not target.is_dir():
+            target = self.profile_dir
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
+
+    def open_backups_folder(self) -> None:
+        target = self.profile_dir / SAVE_BACKUP_DIR_NAME
+        target.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
+
+
 class Window(QMainWindow):
     def __init__(self, kit_dir: Path, data_dir: Path, loader_dir: Path):
         super().__init__()
@@ -2226,6 +2498,13 @@ class Window(QMainWindow):
         self.open_log_btn.setFixedHeight(30)
         self.open_log_btn.clicked.connect(self.on_open_log)
 
+        self.saves_btn = QPushButton("Saves & Backups…", objectName="quietFooterBtn")
+        self.saves_btn.setFixedHeight(30)
+        self.saves_btn.setToolTip(
+            "Inspect active Dirt Town saves, create manual backups, or restore set-aside saves safely."
+        )
+        self.saves_btn.clicked.connect(lambda: self.on_manage_saves(focus_game_backups=False))
+
         self.diag_btn = QPushButton("Export diagnostics…", objectName="quietFooterBtn")
         self.diag_btn.setFixedHeight(30)
         self.diag_btn.setToolTip(
@@ -2248,6 +2527,7 @@ class Window(QMainWindow):
 
         actions.addWidget(self.open_game_btn)
         actions.addWidget(self.open_log_btn)
+        actions.addWidget(self.saves_btn)
         actions.addWidget(self.diag_btn)
         actions.addWidget(self.uninstall_btn)
         actions.addStretch()
@@ -2558,7 +2838,7 @@ class Window(QMainWindow):
             self.health_banner.setProperty("bannerSeverity", top_sev)
             self._repolish(self.health_banner)
 
-        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm"}
+        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm", "refused_saves"}
         primary_issues = [i for i in st.health_issues if i.code in primary_codes or i.severity in ("error", "warn")]
         minor_info = [i for i in st.health_issues if i not in primary_issues]
 
@@ -2610,6 +2890,13 @@ class Window(QMainWindow):
                     else "Import this coexisting winmm.dll proxy into the loader for clean toggling"
                 )
                 btn.clicked.connect(lambda: self.import_foreign_dll(WINMM_DLL_NAME))
+                rl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
+                self.health_action_buttons[issue.code] = btn
+            elif issue.code == "refused_saves":
+                btn = QPushButton("Restore Save…", objectName="bannerAction")
+                btn.setFixedHeight(26)
+                btn.setToolTip("Open Saves & Backups to inspect and restore saves Dirt Town moved to backup/")
+                btn.clicked.connect(lambda: self.on_manage_saves(focus_game_backups=True))
                 rl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
                 self.health_action_buttons[issue.code] = btn
 
@@ -3367,6 +3654,12 @@ class Window(QMainWindow):
             self.prefs.setValue("chainload", chain_str)
             if chain_list:
                 self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
+            if state.get("save_backup_id"):
+                self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']} (saves untouched).")
+            if state.get("stashed_modded_backup_id"):
+                self.append_log(
+                    f"Previous modded save snapshot '{state['stashed_modded_backup_id']}' is available in Saves & Backups."
+                )
             for note in state.get("warnings", ()):
                 self.append_log(f"Notice: {note}")
             if sys.platform.startswith("linux") and state.get("host_dll"):
@@ -3387,10 +3680,69 @@ class Window(QMainWindow):
             self._set_status_msg(f"Apply failed: {err}", "error")
         self.refresh_state()
 
-    def on_uninstall(self) -> None:
+    def create_saves_dialog(self, *, focus_game_backups: bool = False) -> SavesBackupsDialog | None:
+        prof = self._active_profile_dir()
+        if prof is None:
+            game_dir = self._active_game_dir()
+            discovered = steam.discover_profile_dirs(game_dir)
+            if discovered:
+                prof = discovered[0]
+        if prof is None:
+            return None
+        return SavesBackupsDialog(
+            self._active_game_dir(),
+            prof,
+            focus_game_backups=focus_game_backups,
+            parent=self,
+        )
+
+    def on_manage_saves(self, *, focus_game_backups: bool = False) -> None:
+        dlg = self.create_saves_dialog(focus_game_backups=focus_game_backups)
+        if dlg is None:
+            self._set_status_msg(
+                "No Dirt Town profile folder detected yet — launch Dirt Town once or set Profile folder under Advanced.",
+                "warning",
+            )
+            return
+        dlg.exec()
+        for act in dlg.actions_taken:
+            self.append_log(act)
+        if dlg.actions_taken:
+            self._set_status_msg(dlg.actions_taken[-1], "ok")
+        self.refresh_state()
+
+    def on_uninstall(self, *, interactive: bool = True) -> None:
         try:
             game = Path(self.game_edit.text().strip())
-            res = uninstall_from_steam(game, self.data_dir, profile_dir=self._active_profile_dir())
+            prof = self._active_profile_dir()
+            restore_vanilla = False
+            if interactive:
+                plan = inspect_uninstall_plan(game, profile_dir=prof)
+                if plan.mismatched_saves and plan.vanilla_baseline_id:
+                    box = QMessageBox(self)
+                    box.setWindowTitle("Uninstall (Vanilla) — Save Transfer")
+                    box.setIcon(QMessageBox.Icon.Question)
+                    box.setText(plan.summary)
+                    box.setInformativeText(
+                        "Your current modded saves will be safely backed up either way.\n\n"
+                        "• Swap to Vanilla Saves: stashes modded saves (so they return if you re-apply mods) "
+                        "and restores your pre-mod vanilla saves.\n"
+                        "• Keep Current Saves: backs up saves and leaves your saves folder unchanged."
+                    )
+                    swap_btn = box.addButton("Swap to Vanilla Saves", QMessageBox.ButtonRole.AcceptRole)
+                    keep_btn = box.addButton("Keep Current Saves", QMessageBox.ButtonRole.ActionRole)
+                    cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+                    box.setDefaultButton(swap_btn)
+                    box.exec()
+                    clicked = box.clickedButton()
+                    if clicked == cancel_btn:
+                        return
+                    restore_vanilla = clicked == swap_btn
+
+            uninstall_kwargs: dict[str, object] = {"profile_dir": prof}
+            if restore_vanilla:
+                uninstall_kwargs["restore_vanilla_saves"] = True
+            res = uninstall_from_steam(game, self.data_dir, **uninstall_kwargs)
             notes: list[str] = []
             if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
                 try:
@@ -3407,13 +3759,25 @@ class Window(QMainWindow):
                     notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
+            if res.get("restored_vanilla_saves"):
+                notes.append(f"swapped to vanilla saves (modded stashed as {res.get('save_backup_id')})")
+            elif res.get("save_backup_id"):
+                notes.append(f"saves backed up ({res['save_backup_id']}) & untouched")
+            if res.get("preserved_site_edits"):
+                self.append_log(
+                    f"Backed up {len(res['preserved_site_edits'])} player-modified map file(s) before map removal."
+                )
+            if res.get("vf_sidecar_count"):
+                self.append_log(
+                    f"Preserved {res['vf_sidecar_count']} Vehicle Framework .vfsave sidecar(s) — custom vehicles will return if you reinstall mods."
+                )
             if notes:
                 detail = "; ".join(notes)
                 self.append_log(f"Removed managed host and mods ({detail}).")
                 self._set_status_msg(f"Uninstalled managed mods ({detail}).", "info")
             else:
-                self.append_log("Removed runtime host and all managed mods. Game is pure vanilla.")
-                self._set_status_msg("Uninstalled mods (vanilla).", "info")
+                self.append_log("Removed runtime host and all managed mods. Game is pure vanilla (saves untouched).")
+                self._set_status_msg("Uninstalled mods (vanilla — saves untouched).", "info")
         except Exception as err:
             self.append_log(f"Uninstall failed: {err}")
             self._set_status_msg(f"Uninstall failed: {err}", "error")

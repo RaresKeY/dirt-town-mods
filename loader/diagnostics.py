@@ -35,6 +35,7 @@ from core import (
     PRESERVED_FOREIGN_HOST_NAME,
     discover_mods,
     inspect_game,
+    inspect_save_overview,
     sha256_file,
 )
 import steam
@@ -696,6 +697,17 @@ def _collect_game_and_mods(
             "missing_stock_files_sample": list(st.missing_stock_files[:25]),
             "has_log": st.has_log,
         }
+        if st.profile_dir is not None:
+            # Strictly numeric/boolean counts only — save files, paths, and IDs are NEVER bundled.
+            ov = inspect_save_overview(st.profile_dir)
+            result["save_summary"] = {
+                "active_saves_count": len(ov.active_saves),
+                "loader_backups_count": len(ov.loader_backups),
+                "game_backups_count": len(ov.game_backups),
+                "refused_saves_count": len(ov.refused_saves),
+                "vf_sidecars_count": len(ov.vf_sidecars),
+                "has_vanilla_baseline": ov.vanilla_baseline_id is not None,
+            }
     except Exception as exc:
         result["inspection_error"] = str(exc)
 

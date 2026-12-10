@@ -1,0 +1,1273 @@
+"""Dirt Town save-safety, DIGSAVEG header inspection, automatic backups & recovery.
+
+100% offline, strictly Python 3.10+ stdlib, zero circular dependencies on core.py.
+Protects player saves in `<profile_dir>/saves/` across modded <-> vanilla transitions:
+
+  - Parses Dirt Town's binary `DIGSAVEG` save headers read-only (magic, format version,
+    64-bit site content stamp, site path) without modifying save payloads.
+  - Captures a permanent `auto-vanilla-baseline` snapshot before the first modded deploy
+    and deduplicated rolling snapshots before site-altering applies, uninstalls, and restores.
+  - Detects saves Dirt Town itself refused & moved to `<profile_dir>/backup/` via the
+    newest `<profile_dir>/log/run.*.log` files.
+  - Performs Steam-Cloud-safe atomic restores (refusing while `dirttown.exe` is running,
+    backing up current saves first, never touching `steam_autocloud.vdf`, and updating
+    restored mtimes to `now` so Steam Cloud treats the restored save as authoritative).
+  - Plans `Uninstall (Vanilla)` save compatibility so vanilla-safe sessions transfer
+    progress seamlessly while modded-stamp saves can swap cleanly to/from vanilla backups.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import time
+from typing import Any
+
+
+DIGSAVEG_MAGIC = b"DIGSAVEG"
+SAVE_BACKUP_DIR_NAME = "dt_save_backups"
+BACKUP_MANIFEST_NAME = "manifest.json"
+BACKUP_META_NAME = "meta.json"
+BACKUP_SCHEMA_VERSION = 1
+MAX_AUTO_BACKUPS = 12
+MAX_HEADER_READ_BYTES = 1024
+MAX_SITE_PATH_BYTES = 512
+MAX_LOG_SCAN_BYTES = 512 * 1024
+
+# Files managed by Steam Cloud that must NEVER be copied over, deleted, or restored.
+STEAM_CLOUD_IGNORED = frozenset({"steam_autocloud.vdf"})
+
+# Player profile TOML files backed up alongside saves for complete progression safety.
+PLAYER_PROFILE_FILES = (
+    "owned.toml",
+    "paint.toml",
+    "logbook.toml",
+    "briefed.toml",
+    "bindings.toml",
+)
+
+# Dirt Town's built-in backup filename pattern: `<save_stem>-YYYYMMDD-HHMMSS.save`.
+_GAME_BACKUP_RE = re.compile(r"^(?P<stem>.+)-(?P<date>\d{8})-(?P<time>\d{6})\.save$")
+_VF_SIDECAR_RE = re.compile(r"^dt_vf_[0-9a-fA-F]{8}\.vfsave$")
+_SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$")
+_REFUSED_LOG_RE = re.compile(
+    r"save:\s*refused\b.*?set\s+(?P<src>.+?\.save)\s+aside\s+as\s+(?P<dst>.+?\.save)",
+    re.IGNORECASE,
+)
+
+# Stock Dirt Town shipped site IDs (used as fallback when no vanilla baseline was recorded yet).
+KNOWN_STOCK_SITE_IDS = frozenset({"flower_hill", "valley"})
+
+# Save-impact UI / metadata taxonomy.
+SAVE_IMPACT_LEVELS = ("vanilla_safe", "custom_site", "site_or_runtime_change")
+
+SAVE_IMPACT_LABELS = {
+    "vanilla_safe": "Vanilla-Save Safe",
+    "custom_site": "Custom Map Save",
+    "site_or_runtime_change": "Modifies Site / Game Data",
+}
+
+SAVE_IMPACT_SHORT_LABELS = {
+    "vanilla_safe": "Save Safe",
+    "custom_site": "Custom Map",
+    "site_or_runtime_change": "Auto-Backed Up",
+}
+
+SAVE_IMPACT_DEFAULT_NOTES = {
+    "vanilla_safe": (
+        "Does not alter Dirt Town save files or site stamps. "
+        "Your saves carry straight over if you uninstall to vanilla."
+    ),
+    "custom_site": (
+        "Creates saves bound to this custom map. Uninstalling removes the map from the menu "
+        "while preserving your saves and backing up any editor changes."
+    ),
+    "site_or_runtime_change": (
+        "May modify site data or catalog entries. The loader automatically backs up your saves "
+        "before applying or uninstalling."
+    ),
+}
+
+# Presentation-only overlay file prefixes that never touch sites, terrain, or catalog saves.
+_PRESENTATION_OVERLAY_PREFIXES = ("ui/", "textures/", "sounds/", "shaders/", "audio/", "fonts/")
+
+
+@dataclass(frozen=True)
+class SaveImpact:
+    level: str
+    label: str
+    short_label: str
+    note: str
+
+
+@dataclass(frozen=True)
+class SaveFileInfo:
+    path: Path
+    filename: str
+    size_bytes: int
+    mtime: float
+    is_valid_digsaveg: bool
+    format_version: int | None = None
+    site_stamp_hex: str | None = None
+    site_path: str | None = None
+    site_id: str | None = None
+
+
+@dataclass(frozen=True)
+class GameBackupInfo:
+    path: Path
+    filename: str
+    target_save_name: str
+    timestamp_display: str
+    size_bytes: int
+    mtime: float
+    header: SaveFileInfo
+
+
+@dataclass(frozen=True)
+class RefusedSaveNotice:
+    log_filename: str
+    raw_line: str
+    save_name: str | None
+    backup_name: str | None
+    backup_path: Path | None
+
+
+@dataclass(frozen=True)
+class LoaderBackupRecord:
+    backup_id: str
+    path: Path
+    reason: str
+    kind: str
+    created_at: str
+    pinned: bool
+    save_count: int
+    player_file_count: int
+    vf_sidecar_count: int
+    total_bytes: int
+    content_fingerprint: str
+    active_mods: tuple[str, ...] = ()
+    stamps: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class UninstallSavePlan:
+    profile_dir: Path | None
+    active_saves: tuple[SaveFileInfo, ...]
+    mismatched_saves: tuple[SaveFileInfo, ...]
+    custom_map_saves: tuple[SaveFileInfo, ...]
+    vf_sidecar_count: int
+    vanilla_baseline_id: str | None
+    site_altering_mods_active: bool
+    all_vanilla_compatible: bool
+    summary: str
+
+
+@dataclass(frozen=True)
+class SaveOverview:
+    profile_dir: Path | None
+    active_saves: tuple[SaveFileInfo, ...]
+    game_backups: tuple[GameBackupInfo, ...]
+    loader_backups: tuple[LoaderBackupRecord, ...]
+    refused_saves: tuple[RefusedSaveNotice, ...]
+    vf_sidecars: tuple[Path, ...]
+    vanilla_baseline_id: str | None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".dt-tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_copy_file(src: Path, dst: Path, *, set_mtime_now: bool = False) -> int:
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"Expected regular source file: {src}")
+    if dst.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".dt-tmp", dir=dst.parent)
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with src.open("rb") as reader, os.fdopen(fd, "wb") as writer:
+            while True:
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                total += len(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+        os.replace(tmp_path, dst)
+        if set_mtime_now:
+            now = time.time()
+            os.utime(dst, (now, now))
+        return total
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_site_id(site_path: str | None) -> str | None:
+    if not site_path:
+        return None
+    norm = site_path.replace("\\", "/").strip("/")
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 2 and parts[0].lower() == "sites":
+        return parts[1]
+    if parts:
+        stem = Path(parts[-1]).stem
+        return stem or None
+    return None
+
+
+def parse_save_header(path: Path) -> SaveFileInfo:
+    """Read-only parser for Dirt Town's binary DIGSAVEG save header."""
+    p = path.expanduser()
+    if p.is_symlink() or not p.is_file():
+        raise ValueError(f"Expected regular save file: {path}")
+    st = p.stat()
+    try:
+        with p.open("rb") as handle:
+            hdr = handle.read(MAX_HEADER_READ_BYTES)
+    except OSError:
+        return SaveFileInfo(
+            path=p.resolve(),
+            filename=p.name,
+            size_bytes=st.st_size,
+            mtime=st.st_mtime,
+            is_valid_digsaveg=False,
+        )
+
+    if len(hdr) < 24 or hdr[:8] != DIGSAVEG_MAGIC:
+        return SaveFileInfo(
+            path=p.resolve(),
+            filename=p.name,
+            size_bytes=st.st_size,
+            mtime=st.st_mtime,
+            is_valid_digsaveg=False,
+        )
+
+    fmt_ver, site_stamp, path_len = struct.unpack_from("<IQI", hdr, 8)
+    if not (1 <= fmt_ver <= 1000):
+        return SaveFileInfo(
+            path=p.resolve(),
+            filename=p.name,
+            size_bytes=st.st_size,
+            mtime=st.st_mtime,
+            is_valid_digsaveg=False,
+        )
+
+    site_path: str | None = None
+    if 0 < path_len <= MAX_SITE_PATH_BYTES and 24 + path_len <= len(hdr):
+        raw_path = hdr[24 : 24 + path_len]
+        if b"\x00" not in raw_path:
+            try:
+                decoded = raw_path.decode("utf-8")
+                if all(32 <= ord(ch) < 127 or ord(ch) > 127 for ch in decoded):
+                    site_path = decoded
+            except UnicodeDecodeError:
+                site_path = None
+
+    return SaveFileInfo(
+        path=p.resolve(),
+        filename=p.name,
+        size_bytes=st.st_size,
+        mtime=st.st_mtime,
+        is_valid_digsaveg=True,
+        format_version=int(fmt_ver),
+        site_stamp_hex=f"{site_stamp:016x}",
+        site_path=site_path,
+        site_id=_extract_site_id(site_path),
+    )
+
+
+def classify_mod_save_impact(mod: Any) -> SaveImpact:
+    """Classify how a ModPackage interacts with Dirt Town save files.
+
+    Accepts any ModPackage-like object with `.id`, `.kind`, `.requires`, `.deploy_meta`.
+    """
+    mod_id = str(getattr(mod, "id", "") or "").lower()
+    kind = str(getattr(mod, "kind", "plugin") or "plugin").lower()
+    requires = tuple(str(r).lower() for r in (getattr(mod, "requires", ()) or ()))
+    meta = getattr(mod, "deploy_meta", None) or {}
+
+    if kind == "map":
+        return SaveImpact(
+            level="custom_site",
+            label=SAVE_IMPACT_LABELS["custom_site"],
+            short_label=SAVE_IMPACT_SHORT_LABELS["custom_site"],
+            note=SAVE_IMPACT_DEFAULT_NOTES["custom_site"],
+        )
+
+    if kind in ("plugin", "shader_pack"):
+        if mod_id == "vehicle-framework" or "vehicle-framework" in requires:
+            return SaveImpact(
+                level="vanilla_safe",
+                label=SAVE_IMPACT_LABELS["vanilla_safe"],
+                short_label=SAVE_IMPACT_SHORT_LABELS["vanilla_safe"],
+                note=(
+                    "Vanilla saves stay untouched; custom vehicles are stored in a separate "
+                    ".vfsave sidecar and return automatically if you reinstall mods."
+                ),
+            )
+        return SaveImpact(
+            level="vanilla_safe",
+            label=SAVE_IMPACT_LABELS["vanilla_safe"],
+            short_label=SAVE_IMPACT_SHORT_LABELS["vanilla_safe"],
+            note=SAVE_IMPACT_DEFAULT_NOTES["vanilla_safe"],
+        )
+
+    if kind == "overlay":
+        site_edits = meta.get("site_edits") or []
+        ov_files = [str(f).replace("\\", "/").lstrip("/").lower() for f in (meta.get("overlay_files") or ())]
+        touches_sites = bool(site_edits) or any(
+            f.startswith("sites/") or f.startswith("data/sites/") for f in ov_files
+        )
+        all_presentation = bool(ov_files) and not site_edits and all(
+            f.startswith(_PRESENTATION_OVERLAY_PREFIXES) and not f.endswith(".toml")
+            for f in ov_files
+        )
+        if not touches_sites and all_presentation:
+            return SaveImpact(
+                level="vanilla_safe",
+                label=SAVE_IMPACT_LABELS["vanilla_safe"],
+                short_label=SAVE_IMPACT_SHORT_LABELS["vanilla_safe"],
+                note=SAVE_IMPACT_DEFAULT_NOTES["vanilla_safe"],
+            )
+        if touches_sites:
+            return SaveImpact(
+                level="site_or_runtime_change",
+                label=SAVE_IMPACT_LABELS["site_or_runtime_change"],
+                short_label=SAVE_IMPACT_SHORT_LABELS["site_or_runtime_change"],
+                note=(
+                    "Edits site files or recipes, which can change the site save stamp. "
+                    "Saves are backed up automatically before applying or uninstalling."
+                ),
+            )
+        return SaveImpact(
+            level="site_or_runtime_change",
+            label=SAVE_IMPACT_LABELS["site_or_runtime_change"],
+            short_label=SAVE_IMPACT_SHORT_LABELS["site_or_runtime_change"],
+            note=SAVE_IMPACT_DEFAULT_NOTES["site_or_runtime_change"],
+        )
+
+    # official, community, proxy_version, proxy_winmm
+    return SaveImpact(
+        level="site_or_runtime_change",
+        label=SAVE_IMPACT_LABELS["site_or_runtime_change"],
+        short_label=SAVE_IMPACT_SHORT_LABELS["site_or_runtime_change"],
+        note=SAVE_IMPACT_DEFAULT_NOTES["site_or_runtime_change"],
+    )
+
+
+def mods_have_site_or_runtime_save_impact(mods: list[Any] | tuple[Any, ...], chainload_dlls: list[str] | tuple[str, ...] = ()) -> bool:
+    """Return True if any enabled mod or chainload DLL may change site stamps or save behavior."""
+    if chainload_dlls:
+        return True
+    return any(classify_mod_save_impact(m).level == "site_or_runtime_change" for m in mods)
+
+
+def _cmdline_is_dirt_town(argv: list[str]) -> bool:
+    """Return True only when the process executable (or Wine/Proton target) is dirttown.exe."""
+    if not argv:
+        return False
+    first = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if first == "dirttown.exe":
+        return True
+    if first in ("wine", "wine64", "wine-preloader", "wine64-preloader", "proton"):
+        for arg in argv[1:]:
+            base = arg.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if base == "dirttown.exe":
+                return True
+    return False
+
+
+def is_dirt_town_running() -> bool:
+    """Return True if a `dirttown.exe` process appears to be running locally."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            TH32CS_SNAPPROCESS = 0x00000002
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            class PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if snap == INVALID_HANDLE_VALUE:
+                return False
+            try:
+                entry = PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+                    return False
+                while True:
+                    if str(entry.szExeFile).lower() == "dirttown.exe":
+                        return True
+                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            return False
+        return False
+
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    my_pid = str(os.getpid())
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit() or entry.name == my_pid:
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if comm == "dirttown.exe":
+                    return True
+                cmdline_raw = (entry / "cmdline").read_bytes()
+                if b"dirttown.exe" in cmdline_raw.lower():
+                    argv = [part.decode("utf-8", errors="ignore") for part in cmdline_raw.split(b"\x00") if part]
+                    if _cmdline_is_dirt_town(argv):
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def list_active_saves(profile_dir: Path) -> list[SaveFileInfo]:
+    """List regular `.save` files in `<profile_dir>/saves/` sorted newest-first."""
+    saves_dir = profile_dir / "saves"
+    if not saves_dir.is_dir() or saves_dir.is_symlink():
+        return []
+    out: list[SaveFileInfo] = []
+    try:
+        for item in saves_dir.iterdir():
+            if item.is_symlink() or not item.is_file():
+                continue
+            if item.name.lower() in STEAM_CLOUD_IGNORED or not item.name.lower().endswith(".save"):
+                continue
+            try:
+                out.append(parse_save_header(item))
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        return []
+    out.sort(key=lambda info: (-info.mtime, info.filename.lower()))
+    return out
+
+
+def list_vf_sidecars(profile_dir: Path) -> list[Path]:
+    """List Vehicle Framework `.vfsave` sidecars directly under `<profile_dir>`."""
+    if not profile_dir.is_dir() or profile_dir.is_symlink():
+        return []
+    out: list[Path] = []
+    try:
+        for item in sorted(profile_dir.iterdir(), key=lambda p: p.name.lower()):
+            if item.is_symlink() or not item.is_file():
+                continue
+            if _VF_SIDECAR_RE.fullmatch(item.name):
+                out.append(item.resolve())
+    except OSError:
+        return []
+    return out
+
+
+def discover_game_backups(profile_dir: Path) -> list[GameBackupInfo]:
+    """Discover Dirt Town's own rolling & set-aside saves inside `<profile_dir>/backup/`."""
+    backup_dir = profile_dir / "backup"
+    if not backup_dir.is_dir() or backup_dir.is_symlink():
+        return []
+    out: list[GameBackupInfo] = []
+    try:
+        for item in backup_dir.iterdir():
+            if item.is_symlink() or not item.is_file():
+                continue
+            m = _GAME_BACKUP_RE.fullmatch(item.name)
+            if not m:
+                continue
+            stem = m.group("stem")
+            d = m.group("date")
+            t = m.group("time")
+            ts_disp = f"{d[0:4]}-{d[4:6]}-{d[6:8]} {t[0:2]}:{t[2:4]}:{t[4:6]}"
+            try:
+                hdr = parse_save_header(item)
+            except (OSError, ValueError):
+                continue
+            out.append(
+                GameBackupInfo(
+                    path=item.resolve(),
+                    filename=item.name,
+                    target_save_name=f"{stem}.save",
+                    timestamp_display=ts_disp,
+                    size_bytes=hdr.size_bytes,
+                    mtime=hdr.mtime,
+                    header=hdr,
+                )
+            )
+    except OSError:
+        return []
+    out.sort(key=lambda b: (b.timestamp_display, b.filename.lower()), reverse=True)
+    return out
+
+
+def discover_refused_saves(profile_dir: Path) -> list[RefusedSaveNotice]:
+    """Inspect Dirt Town's latest `log/run.*.log` for refused saves that have not yet been restored."""
+    log_dir = profile_dir / "log"
+    if not log_dir.is_dir() or log_dir.is_symlink():
+        return []
+    logs: list[Path] = []
+    try:
+        for item in log_dir.iterdir():
+            if item.is_symlink() or not item.is_file():
+                continue
+            if item.name.lower().startswith("run.") and item.name.lower().endswith(".log"):
+                logs.append(item)
+    except OSError:
+        return []
+    if not logs:
+        return []
+
+    def _log_sort_key(p: Path) -> tuple[float, str]:
+        try:
+            return (p.stat().st_mtime, p.name)
+        except OSError:
+            return (0.0, p.name)
+
+    logs.sort(key=_log_sort_key)
+    latest_log = logs[-1]
+    try:
+        st = latest_log.stat()
+        with latest_log.open("rb") as handle:
+            if st.st_size > MAX_LOG_SCAN_BYTES:
+                handle.seek(st.st_size - MAX_LOG_SCAN_BYTES)
+            raw = handle.read(MAX_LOG_SCAN_BYTES)
+        text = raw.decode("utf-8", errors="replace")
+    except OSError:
+        return []
+
+    backup_dir = profile_dir / "backup"
+    saves_dir = profile_dir / "saves"
+    notices: list[RefusedSaveNotice] = []
+    seen_keys: set[tuple[str | None, str | None]] = set()
+    for line in text.splitlines():
+        if "save: refused" not in line.lower():
+            continue
+        m = _REFUSED_LOG_RE.search(line)
+        save_name: str | None = None
+        backup_name: str | None = None
+        backup_path: Path | None = None
+        if m:
+            raw_src = m.group("src")
+            raw_dst = m.group("dst")
+            if raw_src:
+                save_name = Path(raw_src.replace("\\", "/")).name
+            if raw_dst:
+                backup_name = Path(raw_dst.replace("\\", "/")).name
+                cand = backup_dir / backup_name
+                if cand.is_file() and not cand.is_symlink():
+                    backup_path = cand.resolve()
+        # If the user already restored the exact backup back into saves/, do not nag.
+        if save_name and backup_path is not None:
+            active_cand = saves_dir / save_name
+            try:
+                if (
+                    active_cand.is_file()
+                    and not active_cand.is_symlink()
+                    and active_cand.stat().st_size == backup_path.stat().st_size
+                    and _sha256_file(active_cand) == _sha256_file(backup_path)
+                ):
+                    continue
+            except OSError:
+                pass
+        key = (save_name, backup_name)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        # Store a path-free sanitized summary line.
+        if save_name and backup_name:
+            clean_line = f"save: refused {save_name} (set aside as backup/{backup_name})"
+        else:
+            clean_line = "save: refused (see Dirt Town backup/ folder)"
+        notices.append(
+            RefusedSaveNotice(
+                log_filename=latest_log.name,
+                raw_line=clean_line,
+                save_name=save_name,
+                backup_name=backup_name,
+                backup_path=backup_path,
+            )
+        )
+    return notices
+
+
+def _backup_root(profile_dir: Path) -> Path:
+    return profile_dir / SAVE_BACKUP_DIR_NAME
+
+
+def _manifest_path(profile_dir: Path) -> Path:
+    return _backup_root(profile_dir) / BACKUP_MANIFEST_NAME
+
+
+def _load_backup_manifest(profile_dir: Path) -> dict[str, Any]:
+    mpath = _manifest_path(profile_dir)
+    if not mpath.is_file() or mpath.is_symlink():
+        return {"schema": BACKUP_SCHEMA_VERSION, "vanilla_baseline": None}
+    try:
+        raw = json.loads(mpath.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"schema": BACKUP_SCHEMA_VERSION, "vanilla_baseline": None}
+
+
+def _save_backup_manifest(profile_dir: Path, manifest: dict[str, Any]) -> None:
+    payload = dict(manifest)
+    payload["schema"] = BACKUP_SCHEMA_VERSION
+    _atomic_write_bytes(
+        _manifest_path(profile_dir),
+        (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
+def _collect_profile_snapshot_files(
+    profile_dir: Path,
+    *,
+    include_player_files: bool = True,
+    include_vf_sidecars: bool = True,
+) -> tuple[list[tuple[str, Path]], dict[str, list[str]], str]:
+    """Collect snapshotable files, DIGSAVEG stamp map, and deterministic content fingerprint."""
+    items: list[tuple[str, Path]] = []
+    stamps: dict[str, set[str]] = {}
+
+    for info in list_active_saves(profile_dir):
+        items.append((f"saves/{info.filename}", info.path))
+        if info.is_valid_digsaveg and info.site_stamp_hex:
+            key = info.site_path or info.site_id or info.filename
+            stamps.setdefault(key, set()).add(info.site_stamp_hex)
+
+    if include_player_files:
+        player_dir = profile_dir / "player"
+        if player_dir.is_dir() and not player_dir.is_symlink():
+            for fname in PLAYER_PROFILE_FILES:
+                cand = player_dir / fname
+                if cand.is_file() and not cand.is_symlink():
+                    items.append((f"player/{fname}", cand.resolve()))
+
+    if include_vf_sidecars:
+        for sidecar in list_vf_sidecars(profile_dir):
+            items.append((f"sidecars/{sidecar.name}", sidecar))
+
+    items.sort(key=lambda pair: pair[0].lower())
+    fp_hasher = hashlib.sha256()
+    for rel, path in items:
+        try:
+            file_sha = _sha256_file(path)
+            size = path.stat().st_size
+        except OSError:
+            continue
+        fp_hasher.update(f"{rel}|{size}|{file_sha}\n".encode("utf-8"))
+
+    norm_stamps = {k: sorted(v) for k, v in sorted(stamps.items())}
+    return items, norm_stamps, fp_hasher.hexdigest()
+
+
+def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
+    """List loader-created save snapshots under `<profile_dir>/dt_save_backups/` newest-first."""
+    root = _backup_root(profile_dir)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    out: list[LoaderBackupRecord] = []
+    try:
+        for entry in root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            meta_file = entry / BACKUP_META_NAME
+            if not meta_file.is_file() or meta_file.is_symlink():
+                continue
+            try:
+                raw = json.loads(meta_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                stamps_raw = raw.get("stamps") or {}
+                stamps_clean: dict[str, tuple[str, ...]] = {}
+                if isinstance(stamps_raw, dict):
+                    for sk, sv in stamps_raw.items():
+                        if isinstance(sk, str) and isinstance(sv, list):
+                            stamps_clean[sk] = tuple(str(x) for x in sv if isinstance(x, str))
+                out.append(
+                    LoaderBackupRecord(
+                        backup_id=str(raw.get("backup_id") or entry.name),
+                        path=entry.resolve(),
+                        reason=str(raw.get("reason") or "backup"),
+                        kind=str(raw.get("kind") or "manual"),
+                        created_at=str(raw.get("created_at") or ""),
+                        pinned=bool(raw.get("pinned", False)),
+                        save_count=int(raw.get("save_count", 0)),
+                        player_file_count=int(raw.get("player_file_count", 0)),
+                        vf_sidecar_count=int(raw.get("vf_sidecar_count", 0)),
+                        total_bytes=int(raw.get("total_bytes", 0)),
+                        content_fingerprint=str(raw.get("content_fingerprint") or ""),
+                        active_mods=tuple(str(m) for m in (raw.get("active_mods") or ()) if isinstance(m, str)),
+                        stamps=stamps_clean,
+                    )
+                )
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                continue
+    except OSError:
+        return []
+    out.sort(key=lambda r: (r.created_at, r.backup_id), reverse=True)
+    return out
+
+
+def _sanitize_reason_slug(reason: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", (reason or "backup").strip().lower()).strip("-_")
+    return (slug or "backup")[:40]
+
+
+def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS) -> list[str]:
+    """Prune oldest unpinned automatic snapshots beyond `max_auto`; never deletes pinned baselines or manual backups."""
+    records = list_loader_backups(profile_dir)
+    manifest = _load_backup_manifest(profile_dir)
+    baseline_id = None
+    vb = manifest.get("vanilla_baseline")
+    if isinstance(vb, dict) and isinstance(vb.get("backup_id"), str):
+        baseline_id = vb["backup_id"]
+
+    unpinned_auto = [
+        rec
+        for rec in records
+        if not rec.pinned
+        and rec.kind not in ("manual", "auto-vanilla-baseline", "modded-before-vanilla-swap")
+        and rec.backup_id != baseline_id
+    ]
+    removed: list[str] = []
+    for stale in unpinned_auto[max_auto:]:
+        if stale.path.is_dir() and not stale.path.is_symlink():
+            shutil.rmtree(stale.path, ignore_errors=True)
+            removed.append(stale.backup_id)
+    return removed
+
+
+def create_save_backup(
+    profile_dir: Path,
+    *,
+    reason: str = "manual",
+    kind: str = "manual",
+    pinned: bool | None = None,
+    active_mods: list[str] | tuple[str, ...] = (),
+    dedupe: bool = True,
+    record_as_vanilla_baseline: bool = False,
+) -> LoaderBackupRecord | None:
+    """Create an atomic snapshot of `<profile_dir>/saves/`, `player/`, and `.vfsave` sidecars.
+
+    Returns None when the profile contains zero saves and zero player progression files.
+    When `dedupe=True` and the newest existing backup has an identical content fingerprint
+    (and we are not creating a manual backup or new vanilla baseline), reuses that backup.
+    """
+    profile_dir = profile_dir.expanduser().resolve()
+    if not profile_dir.is_dir() or profile_dir.is_symlink():
+        return None
+
+    items, stamps, fingerprint = _collect_profile_snapshot_files(profile_dir)
+    save_items = [p for p in items if p[0].startswith("saves/")]
+    player_items = [p for p in items if p[0].startswith("player/")]
+    sidecar_items = [p for p in items if p[0].startswith("sidecars/")]
+    if not save_items and not player_items:
+        return None
+
+    is_pinned = pinned if pinned is not None else (kind in ("manual", "auto-vanilla-baseline", "modded-before-vanilla-swap"))
+    manifest = _load_backup_manifest(profile_dir)
+
+    if dedupe and kind not in ("manual", "modded-before-vanilla-swap") and not record_as_vanilla_baseline:
+        existing = list_loader_backups(profile_dir)
+        if existing and existing[0].content_fingerprint == fingerprint:
+            return existing[0]
+
+    root = _backup_root(profile_dir)
+    if root.is_symlink():
+        raise ValueError(f"Refusing to write backups into symlink: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    stamp = now_utc.strftime("%Y%m%d-%H%M%S")
+    reason_slug = _sanitize_reason_slug(reason)
+    backup_id = f"{stamp}-{reason_slug}"
+    suffix = 1
+    while (root / backup_id).exists():
+        suffix += 1
+        backup_id = f"{stamp}-{reason_slug}-{suffix}"
+
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{backup_id}.", suffix=".dt-tmp", dir=root))
+    total_bytes = 0
+    try:
+        for rel, src in items:
+            dst = stage_dir / rel
+            total_bytes += _atomic_copy_file(src, dst, set_mtime_now=False)
+
+        meta = {
+            "schema": BACKUP_SCHEMA_VERSION,
+            "backup_id": backup_id,
+            "reason": reason,
+            "kind": kind,
+            "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "pinned": bool(is_pinned),
+            "save_count": len(save_items),
+            "player_file_count": len(player_items),
+            "vf_sidecar_count": len(sidecar_items),
+            "total_bytes": total_bytes,
+            "content_fingerprint": fingerprint,
+            "active_mods": sorted({str(m) for m in active_mods if isinstance(m, str) and m}),
+            "stamps": stamps,
+        }
+        _atomic_write_bytes(
+            stage_dir / BACKUP_META_NAME,
+            (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        final_dir = root / backup_id
+        os.replace(stage_dir, final_dir)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+
+    if record_as_vanilla_baseline or (kind == "auto-vanilla-baseline" and not manifest.get("vanilla_baseline")):
+        manifest["vanilla_baseline"] = {
+            "backup_id": backup_id,
+            "created_at": meta["created_at"],
+            "stamps": stamps,
+        }
+        _save_backup_manifest(profile_dir, manifest)
+    elif not _manifest_path(profile_dir).is_file():
+        _save_backup_manifest(profile_dir, manifest)
+
+    prune_auto_backups(profile_dir)
+
+    return LoaderBackupRecord(
+        backup_id=backup_id,
+        path=final_dir.resolve(),
+        reason=reason,
+        kind=kind,
+        created_at=meta["created_at"],
+        pinned=bool(is_pinned),
+        save_count=len(save_items),
+        player_file_count=len(player_items),
+        vf_sidecar_count=len(sidecar_items),
+        total_bytes=total_bytes,
+        content_fingerprint=fingerprint,
+        active_mods=tuple(meta["active_mods"]),
+        stamps={k: tuple(v) for k, v in stamps.items()},
+    )
+
+
+def ensure_vanilla_baseline_backup(profile_dir: Path) -> LoaderBackupRecord | None:
+    """Capture a permanent `auto-vanilla-baseline` snapshot once before a profile's first modded deploy."""
+    profile_dir = profile_dir.expanduser().resolve()
+    if not profile_dir.is_dir() or profile_dir.is_symlink():
+        return None
+    manifest = _load_backup_manifest(profile_dir)
+    vb = manifest.get("vanilla_baseline")
+    if isinstance(vb, dict) and isinstance(vb.get("backup_id"), str):
+        existing_dir = _backup_root(profile_dir) / vb["backup_id"]
+        if existing_dir.is_dir() and (existing_dir / BACKUP_META_NAME).is_file():
+            for rec in list_loader_backups(profile_dir):
+                if rec.backup_id == vb["backup_id"]:
+                    return rec
+    return create_save_backup(
+        profile_dir,
+        reason="before-first-mods",
+        kind="auto-vanilla-baseline",
+        pinned=True,
+        dedupe=False,
+        record_as_vanilla_baseline=True,
+    )
+
+
+def get_vanilla_baseline_info(profile_dir: Path) -> tuple[str | None, dict[str, set[str]]]:
+    """Return `(backup_id, {site_key: {stamp_hex, ...}})` for the recorded vanilla baseline."""
+    manifest = _load_backup_manifest(profile_dir)
+    vb = manifest.get("vanilla_baseline")
+    if not isinstance(vb, dict):
+        return None, {}
+    bid = vb.get("backup_id") if isinstance(vb.get("backup_id"), str) else None
+    if bid is not None:
+        bdir = _backup_root(profile_dir) / bid
+        if not (bdir.is_dir() and (bdir / BACKUP_META_NAME).is_file()):
+            bid = None
+    stamps_out: dict[str, set[str]] = {}
+    raw_stamps = vb.get("stamps")
+    if isinstance(raw_stamps, dict):
+        for sk, sv in raw_stamps.items():
+            if isinstance(sk, str) and isinstance(sv, list):
+                stamps_out[sk] = {str(x).lower() for x in sv if isinstance(x, str)}
+    return bid, stamps_out
+
+
+def restore_game_backup(
+    profile_dir: Path,
+    backup_filename: str,
+    *,
+    check_running: bool = True,
+) -> dict[str, Any]:
+    """Restore a Dirt Town set-aside save from `<profile_dir>/backup/` into `<profile_dir>/saves/`.
+
+    Backs up the current active saves first, copies atomically, and bumps mtime to `now`
+    so Steam Cloud treats the restored save as authoritative.
+    """
+    profile_dir = profile_dir.expanduser().resolve()
+    if not profile_dir.is_dir() or profile_dir.is_symlink():
+        raise ValueError(f"Profile folder not found: {profile_dir}")
+    if check_running and is_dirt_town_running():
+        raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
+
+    clean_name = Path(backup_filename).name
+    if clean_name != backup_filename or ".." in backup_filename:
+        raise ValueError(f"Invalid backup filename: {backup_filename!r}")
+    m = _GAME_BACKUP_RE.fullmatch(clean_name)
+    if not m:
+        raise ValueError(f"Unrecognized Dirt Town backup filename: {backup_filename!r}")
+    target_save_name = f"{m.group('stem')}.save"
+    if not _SAFE_SAVE_NAME_RE.fullmatch(target_save_name):
+        raise ValueError(f"Unsafe target save filename: {target_save_name!r}")
+
+    src = profile_dir / "backup" / clean_name
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"Game backup file not found: {clean_name}")
+
+    pre_backup = create_save_backup(
+        profile_dir,
+        reason="before-restore",
+        kind="auto-pre-restore",
+        pinned=False,
+        dedupe=True,
+    )
+    dst = profile_dir / "saves" / target_save_name
+    size = _atomic_copy_file(src, dst, set_mtime_now=True)
+    return {
+        "source_backup": clean_name,
+        "restored_save": target_save_name,
+        "bytes": size,
+        "pre_restore_backup_id": pre_backup.backup_id if pre_backup else None,
+    }
+
+
+def restore_loader_backup(
+    profile_dir: Path,
+    backup_id: str,
+    *,
+    restore_player_files: bool = True,
+    restore_vf_sidecars: bool = False,
+    pre_restore_reason: str = "before-restore",
+    pre_restore_kind: str = "auto-pre-restore",
+    pre_restore_pinned: bool = False,
+    check_running: bool = True,
+) -> dict[str, Any]:
+    """Restore a loader snapshot from `<profile_dir>/dt_save_backups/<backup_id>/`.
+
+    Safely backs up current saves first, restores `.save` files atomically with `mtime=now`
+    (for Steam Cloud), and never touches `steam_autocloud.vdf`.
+    """
+    profile_dir = profile_dir.expanduser().resolve()
+    if not profile_dir.is_dir() or profile_dir.is_symlink():
+        raise ValueError(f"Profile folder not found: {profile_dir}")
+    if check_running and is_dirt_town_running():
+        raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
+    if not _SAFE_BACKUP_ID_RE.fullmatch(backup_id) or ".." in backup_id:
+        raise ValueError(f"Invalid backup ID: {backup_id!r}")
+
+    bdir = _backup_root(profile_dir) / backup_id
+    if bdir.is_symlink() or not bdir.is_dir() or not (bdir / BACKUP_META_NAME).is_file():
+        raise ValueError(f"Save backup not found: {backup_id}")
+
+    pre_backup = create_save_backup(
+        profile_dir,
+        reason=pre_restore_reason,
+        kind=pre_restore_kind,
+        pinned=pre_restore_pinned,
+        dedupe=(not pre_restore_pinned),
+    )
+
+    restored_saves: list[str] = []
+    restored_player: list[str] = []
+    restored_sidecars: list[str] = []
+
+    b_saves = bdir / "saves"
+    if b_saves.is_dir() and not b_saves.is_symlink():
+        for src in sorted(b_saves.iterdir(), key=lambda p: p.name.lower()):
+            if src.is_symlink() or not src.is_file():
+                continue
+            if src.name.lower() in STEAM_CLOUD_IGNORED or not _SAFE_SAVE_NAME_RE.fullmatch(src.name):
+                continue
+            _atomic_copy_file(src, profile_dir / "saves" / src.name, set_mtime_now=True)
+            restored_saves.append(src.name)
+
+    if restore_player_files:
+        b_player = bdir / "player"
+        if b_player.is_dir() and not b_player.is_symlink():
+            for fname in PLAYER_PROFILE_FILES:
+                src = b_player / fname
+                if src.is_file() and not src.is_symlink():
+                    _atomic_copy_file(src, profile_dir / "player" / fname, set_mtime_now=True)
+                    restored_player.append(fname)
+
+    if restore_vf_sidecars:
+        b_sidecars = bdir / "sidecars"
+        if b_sidecars.is_dir() and not b_sidecars.is_symlink():
+            for src in sorted(b_sidecars.iterdir(), key=lambda p: p.name.lower()):
+                if src.is_symlink() or not src.is_file():
+                    continue
+                if _VF_SIDECAR_RE.fullmatch(src.name):
+                    _atomic_copy_file(src, profile_dir / src.name, set_mtime_now=True)
+                    restored_sidecars.append(src.name)
+
+    return {
+        "backup_id": backup_id,
+        "restored_saves": restored_saves,
+        "restored_player_files": restored_player,
+        "restored_vf_sidecars": restored_sidecars,
+        "pre_restore_backup_id": pre_backup.backup_id if pre_backup else None,
+    }
+
+
+def preserve_modified_site_files(
+    profile_dir: Path,
+    site_name: str,
+    site_dir: Path,
+    deployed_fingerprints: dict[str, Any] | None = None,
+) -> list[str]:
+    """Back up player-modified or player-added files inside a managed `<profile>/sites/<site>/` before removal.
+
+    Returns relative paths of preserved files (empty list when the site matches deployed state).
+    """
+    if not site_dir.is_dir() or site_dir.is_symlink():
+        return []
+    fps = deployed_fingerprints if isinstance(deployed_fingerprints, dict) else {}
+    prefix_variants = (
+        f"profile:{profile_dir}/sites/{site_name}/",
+        f"profile:{profile_dir.resolve()}/sites/{site_name}/",
+    )
+
+    # Index deployed output stats (dst_size, dst_mtime_ns, dst_ino) for this site if available.
+    deployed_rel_stats: dict[str, tuple[int, int]] = {}
+    for key, val in fps.items():
+        if not isinstance(key, str) or not isinstance(val, list) or len(val) < 6:
+            continue
+        for pref in prefix_variants:
+            if key.startswith(pref):
+                rel = key[len(pref) :]
+                if isinstance(val[3], int) and isinstance(val[4], int):
+                    deployed_rel_stats[rel] = (val[3], val[4])
+                break
+
+    if not deployed_rel_stats:
+        # Without fingerprint records from deploy time we cannot safely tell whether files were edited;
+        # skip blind copies so ordinary uninstall stays clean and deterministic.
+        return []
+
+    modified: list[tuple[str, Path]] = []
+    for item in sorted(site_dir.rglob("*")):
+        if item.is_symlink() or not item.is_file():
+            continue
+        if item.name.lower() in STEAM_CLOUD_IGNORED:
+            continue
+        rel = item.relative_to(site_dir).as_posix()
+        st = item.stat()
+        expected = deployed_rel_stats.get(rel)
+        if expected is None or (st.st_size, st.st_mtime_ns) != expected:
+            modified.append((rel, item))
+
+    if not modified:
+        return []
+
+    root = _backup_root(profile_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}"
+    suffix = 1
+    while dest_root.exists():
+        suffix += 1
+        dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}-{suffix}"
+
+    preserved: list[str] = []
+    for rel, src in modified:
+        _atomic_copy_file(src, dest_root / site_name / rel, set_mtime_now=False)
+        preserved.append(f"{site_name}/{rel}")
+    return preserved
+
+
+def inspect_save_overview(profile_dir: Path | None) -> SaveOverview:
+    """Return a complete read-only overview of saves, backups, refused notices, and sidecars."""
+    if profile_dir is None or not profile_dir.is_dir() or profile_dir.is_symlink():
+        return SaveOverview(
+            profile_dir=None,
+            active_saves=(),
+            game_backups=(),
+            loader_backups=(),
+            refused_saves=(),
+            vf_sidecars=(),
+            vanilla_baseline_id=None,
+        )
+    resolved = profile_dir.expanduser().resolve()
+    baseline_id, _ = get_vanilla_baseline_info(resolved)
+    return SaveOverview(
+        profile_dir=resolved,
+        active_saves=tuple(list_active_saves(resolved)),
+        game_backups=tuple(discover_game_backups(resolved)),
+        loader_backups=tuple(list_loader_backups(resolved)),
+        refused_saves=tuple(discover_refused_saves(resolved)),
+        vf_sidecars=tuple(list_vf_sidecars(resolved)),
+        vanilla_baseline_id=baseline_id,
+    )
+
+
+def inspect_uninstall_save_plan(
+    profile_dir: Path | None,
+    state_meta: dict[str, Any] | None = None,
+) -> UninstallSavePlan:
+    """Inspect active saves before `Uninstall (Vanilla)` to detect vanilla compatibility vs stamp mismatches."""
+    if profile_dir is None or not profile_dir.is_dir() or profile_dir.is_symlink():
+        return UninstallSavePlan(
+            profile_dir=None,
+            active_saves=(),
+            mismatched_saves=(),
+            custom_map_saves=(),
+            vf_sidecar_count=0,
+            vanilla_baseline_id=None,
+            site_altering_mods_active=False,
+            all_vanilla_compatible=True,
+            summary="No Dirt Town profile folder detected; uninstall only removes mod files from the game folder.",
+        )
+
+    resolved = profile_dir.expanduser().resolve()
+    active = list_active_saves(resolved)
+    sidecars = list_vf_sidecars(resolved)
+    baseline_id, baseline_stamps = get_vanilla_baseline_info(resolved)
+
+    meta = state_meta if isinstance(state_meta, dict) else {}
+    managed_maps = {str(m).lower() for m in (meta.get("managed_maps") or ()) if isinstance(m, str)}
+    site_altering = bool(
+        meta.get("site_altering_mods_active")
+        or meta.get("data_pack_modified")
+        or meta.get("managed_overlays")
+        or meta.get("managed_community_mods")
+        or meta.get("managed_official_mods")
+        or meta.get("managed_proxy_version_dlls")
+        or meta.get("managed_winmm_files")
+        or meta.get("chainload_dlls")
+    )
+
+    mismatched: list[SaveFileInfo] = []
+    custom_map_saves: list[SaveFileInfo] = []
+
+    for info in active:
+        site_id_low = (info.site_id or "").lower()
+        if site_id_low and site_id_low in managed_maps:
+            custom_map_saves.append(info)
+            continue
+        if not info.is_valid_digsaveg or not info.site_stamp_hex:
+            continue
+        # Compare against the recorded vanilla baseline stamps for this site (by exact site_path or site_id).
+        known_vanilla_stamps: set[str] = set()
+        if info.site_path and info.site_path in baseline_stamps:
+            known_vanilla_stamps.update(baseline_stamps[info.site_path])
+        if info.site_id:
+            for bk, bstamps in baseline_stamps.items():
+                if (_extract_site_id(bk) or "").lower() == site_id_low:
+                    known_vanilla_stamps.update(bstamps)
+        if known_vanilla_stamps and info.site_stamp_hex.lower() not in known_vanilla_stamps and site_altering:
+            mismatched.append(info)
+
+    all_compat = len(mismatched) == 0
+    if not active:
+        summary = "No active .save files found; uninstall removes only managed mod files."
+    elif mismatched:
+        names = ", ".join(s.filename for s in mismatched[:3])
+        if len(mismatched) > 3:
+            names += f" (+{len(mismatched) - 3} more)"
+        summary = (
+            f"{len(mismatched)} save(s) ({names}) carry a modified site stamp from site-altering mods "
+            "and may be set aside into backup/ when launched in vanilla."
+        )
+    else:
+        parts = [f"All {len(active)} active save(s) are vanilla-compatible and carry over as-is."]
+        if sidecars:
+            parts.append(
+                f"{len(sidecars)} Vehicle Framework sidecar(s) stay saved separately and will return if you reinstall mods."
+            )
+        if custom_map_saves:
+            parts.append(
+                f"{len(custom_map_saves)} custom-map save(s) stay safely on disk and return if you reinstall those maps."
+            )
+        summary = " ".join(parts)
+
+    return UninstallSavePlan(
+        profile_dir=resolved,
+        active_saves=tuple(active),
+        mismatched_saves=tuple(mismatched),
+        custom_map_saves=tuple(custom_map_saves),
+        vf_sidecar_count=len(sidecars),
+        vanilla_baseline_id=baseline_id,
+        site_altering_mods_active=site_altering,
+        all_vanilla_compatible=all_compat,
+        summary=summary,
+    )
+
+
+def format_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.2f} MB"

@@ -29,6 +29,24 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 
 import steam
 import dxilpatch
+import saves
+from saves import (
+    GameBackupInfo,
+    LoaderBackupRecord,
+    RefusedSaveNotice,
+    SaveFileInfo,
+    SaveImpact,
+    SaveOverview,
+    UninstallSavePlan,
+    classify_mod_save_impact,
+    create_save_backup,
+    ensure_vanilla_baseline_backup,
+    inspect_save_overview,
+    inspect_uninstall_save_plan,
+    is_dirt_town_running,
+    restore_game_backup,
+    restore_loader_backup,
+)
 from verify import (
     BUILD_ID,
     KNOWN_STOCK_BUILDS,
@@ -369,6 +387,10 @@ class ModPackage:
     @property
     def is_native(self) -> bool:
         return self.kind in ("plugin", "shader_pack")
+
+    @property
+    def save_impact(self) -> SaveImpact:
+        return classify_mod_save_impact(self)
 
     def supports_exe(self, exe_sha: str) -> bool:
         if self.allow_unknown_build or not self.is_native:
@@ -2053,7 +2075,8 @@ def format_mod_summary(
     elif mod.conflicts:
         conflict_line = f"\nConflicts with: {', '.join(mod.conflicts)}"
 
-    return f"{mod.summary}\n{meta_line}{conflict_line}"
+    save_line = f"\nSaves: {mod.save_impact.label} — {mod.save_impact.note}"
+    return f"{mod.summary}\n{meta_line}{save_line}{conflict_line}"
 
 
 def reconcile_mod_selection(
@@ -3365,6 +3388,23 @@ def inspect_game(
             action="",
         ))
 
+    if resolved_profile is not None:
+        refused = saves.discover_refused_saves(resolved_profile)
+        if refused:
+            names = [r.save_name or r.backup_name or "save" for r in refused]
+            preview = ", ".join(names[:3])
+            extra = f" (+{len(names) - 3} more)" if len(names) > 3 else ""
+            health_issues.append(GameHealthIssue(
+                severity="warn",
+                code="refused_saves",
+                title=f"Dirt Town set aside {len(refused)} save(s) in backup/",
+                detail=(
+                    f"Nothing was deleted — Dirt Town moved {preview}{extra} into your profile backup/ folder "
+                    "after a map or site mismatch. Use Saves & Backups to restore it safely."
+                ),
+                action="open_saves",
+            ))
+
     return GameStatus(
         game_dir=game_dir,
         exe_sha256=exe_hash,
@@ -4016,6 +4056,42 @@ def _overlay_source_path(mod: ModPackage, rel_posix: str) -> Path:
     return src
 
 
+def inspect_uninstall_plan(
+    game_dir: Path,
+    profile_dir: Path | None = None,
+) -> UninstallSavePlan:
+    """Inspect active saves against deployment metadata before running Uninstall (Vanilla)."""
+    resolved_game = game_dir.expanduser().resolve()
+    state_meta: dict[str, Any] = {}
+    state_path = resolved_game / STATE_FILENAME
+    saved_profile: Path | None = None
+    if state_path.is_file() and not state_path.is_symlink():
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                state_meta = raw
+                if isinstance(raw.get("profile_dir"), str):
+                    p_cand = Path(raw["profile_dir"])
+                    if p_cand.is_dir() and not p_cand.is_symlink():
+                        saved_profile = p_cand.resolve()
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    target_profile: Path | None = None
+    if profile_dir is not None:
+        cand = profile_dir.expanduser().resolve()
+        if cand.is_dir() and not cand.is_symlink():
+            target_profile = cand
+    elif saved_profile is not None:
+        target_profile = saved_profile
+    else:
+        discovered = steam.discover_profile_dirs(resolved_game)
+        if discovered:
+            target_profile = discovered[0]
+
+    return inspect_uninstall_save_plan(target_profile, state_meta)
+
+
 def deploy_to_steam(
     game_dir: Path,
     enabled_mods: list[ModPackage],
@@ -4031,6 +4107,7 @@ def deploy_to_steam(
     profile_dir: Path | None = None,
     allow_unknown_build_survival: bool = True,
     full_verify: bool = False,
+    backup_saves: bool = True,
 ) -> dict:
     """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
     game_dir = game_dir.expanduser().resolve()
@@ -4531,6 +4608,34 @@ def deploy_to_steam(
                     )
                     break
 
+        # 0. Automatic save safety snapshot BEFORE mutating game_dir or profile_dir.
+        site_altering_active = saves.mods_have_site_or_runtime_save_impact(effective_enabled, effective_chainloads)
+        vanilla_baseline_id: str | None = None
+        save_backup_id: str | None = None
+        stashed_modded_backup_id: str | None = None
+        if backup_saves and effective_profile_dir is not None:
+            try:
+                base_rec = saves.ensure_vanilla_baseline_backup(effective_profile_dir)
+                if base_rec is not None:
+                    vanilla_baseline_id = base_rec.backup_id
+                    save_backup_id = base_rec.backup_id
+                if site_altering_active:
+                    pre_rec = saves.create_save_backup(
+                        effective_profile_dir,
+                        reason="before-apply",
+                        kind="auto-pre-apply",
+                        active_mods=[m.id for m in effective_enabled],
+                        dedupe=True,
+                    )
+                    if pre_rec is not None:
+                        save_backup_id = pre_rec.backup_id
+                    for rec in saves.list_loader_backups(effective_profile_dir):
+                        if rec.kind == "modded-before-vanilla-swap":
+                            stashed_modded_backup_id = rec.backup_id
+                            break
+            except (OSError, ValueError) as exc:
+                warnings.append(f"Automatic save backup skipped: {exc}")
+
         # 1. Deploy (or clean in survival-without-host mode) version.dll runtime host.
         if need_host:
             if host_skip_write and isinstance(prev_host_fp, list):
@@ -4959,6 +5064,19 @@ def deploy_to_steam(
                 if SAFE_DIRNAME_RE.fullmatch(stale_map) and ".." not in stale_map:
                     sdir = old_prof_sites / stale_map
                     if sdir.is_dir() and not sdir.is_symlink():
+                        try:
+                            kept = saves.preserve_modified_site_files(
+                                cleanup_profile,
+                                stale_map,
+                                sdir,
+                                deployed_fingerprints=prev_deployed_fps,
+                            )
+                            if kept:
+                                warnings.append(
+                                    f"Backed up {len(kept)} player-modified file(s) from map '{stale_map}' before removing it."
+                                )
+                        except (OSError, ValueError):
+                            pass
                         shutil.rmtree(sdir)
             if old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
                 try:
@@ -5062,13 +5180,20 @@ def deploy_to_steam(
             "managed_maps": sorted(new_map_names),
             "chainload_dlls": effective_chainloads,
             "data_pack_modified": data_pack_modified,
+            "site_altering_mods_active": site_altering_active,
             "warnings": warnings,
             "stock_fingerprints": stock_fps_out,
             "provider_fingerprints": new_provider_fps,
             "deployed_fingerprints": new_deployed_fps,
         }
-        if effective_profile_dir is not None and (new_official_ids or new_map_names):
+        if effective_profile_dir is not None:
             state["profile_dir"] = str(effective_profile_dir)
+        if save_backup_id is not None:
+            state["save_backup_id"] = save_backup_id
+        if vanilla_baseline_id is not None:
+            state["vanilla_baseline_backup_id"] = vanilla_baseline_id
+        if stashed_modded_backup_id is not None:
+            state["stashed_modded_backup_id"] = stashed_modded_backup_id
         if preserved_foreign_host is not None:
             state["preserved_foreign_host"] = preserved_foreign_host
             if preserved_foreign_sha is not None:
@@ -5088,14 +5213,36 @@ def deploy_to_steam(
         return state
 
 
-def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | None = None) -> dict:
-    """Remove runtime host and ALL loader-managed files across game_dir and profile_dir cleanly."""
+def uninstall_from_steam(
+    game_dir: Path,
+    data_dir: Path,
+    profile_dir: Path | None = None,
+    *,
+    backup_saves: bool = True,
+    restore_vanilla_saves: bool = False,
+    check_game_running: bool = True,
+) -> dict:
+    """Remove runtime host and ALL loader-managed files across game_dir and profile_dir cleanly.
+
+    Never deletes player saves. Optionally creates a pre-uninstall backup (default True),
+    preserves player-modified files inside managed custom maps, and can swap back to the
+    pinned pre-mod vanilla save baseline (`restore_vanilla_saves=True`) while stashing
+    modded saves cleanly for future re-installs.
+    """
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     restored_foreign_host = False
     restored_foreign_winmm = False
+    save_backup_id: str | None = None
+    restored_vanilla_saves = False
+    restored_vanilla_backup_id: str | None = None
+    preserved_site_edits: list[str] = []
+    vf_sidecar_count = 0
+    mismatched_saves: list[str] = []
     with operation_lock(data_dir):
         state_path = game_dir / STATE_FILENAME
+        saved_meta: dict[str, Any] = {}
+        saved_deployed_fps: dict[str, Any] = {}
         managed_mods: list[str] = []
         managed_native_mods: list[str] = []
         managed_providers: list[str] = []
@@ -5111,6 +5258,10 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
         if state_path.is_file() and not state_path.is_symlink():
             try:
                 meta = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    saved_meta = meta
+                if isinstance(meta.get("deployed_fingerprints"), dict):
+                    saved_deployed_fps = meta["deployed_fingerprints"]
                 managed_mods = [m for m in meta.get("managed_mods", []) if isinstance(m, str)]
                 managed_native_mods = [m for m in meta.get("managed_native_mods", managed_mods) if isinstance(m, str)]
                 managed_providers = [p for p in meta.get("managed_providers", []) if isinstance(p, str)]
@@ -5131,6 +5282,58 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
                 if isinstance(pw, str):
                     preserved_foreign_winmm = pw
             except (OSError, json.JSONDecodeError):
+                pass
+
+        # Resolve user profile dir up front so save backups / vanilla swap fail closed BEFORE touching game_dir.
+        target_profile: Path | None = None
+        if profile_dir is not None:
+            cand = profile_dir.expanduser().resolve()
+            if cand.is_dir() and not cand.is_symlink():
+                target_profile = cand
+        if target_profile is None and saved_profile_dir is not None:
+            target_profile = saved_profile_dir
+        if target_profile is None:
+            discovered = steam.discover_profile_dirs(game_dir)
+            if discovered:
+                target_profile = discovered[0]
+
+        save_plan = saves.inspect_uninstall_save_plan(target_profile, saved_meta)
+        vf_sidecar_count = save_plan.vf_sidecar_count
+        mismatched_saves = [s.filename for s in save_plan.mismatched_saves]
+
+        if restore_vanilla_saves and target_profile is not None:
+            if check_game_running and saves.is_dirt_town_running():
+                raise ValueError(
+                    "Close Dirt Town before swapping back to vanilla saves so the game and Steam Cloud do not overwrite them."
+                )
+            if not save_plan.vanilla_baseline_id:
+                raise ValueError("No pre-mod vanilla save baseline backup was found for this profile.")
+            swap_res = saves.restore_loader_backup(
+                target_profile,
+                save_plan.vanilla_baseline_id,
+                restore_player_files=True,
+                restore_vf_sidecars=False,
+                pre_restore_reason="before-uninstall-modded",
+                pre_restore_kind="modded-before-vanilla-swap",
+                pre_restore_pinned=True,
+                check_running=check_game_running,
+            )
+            save_backup_id = swap_res.get("pre_restore_backup_id")
+            restored_vanilla_saves = True
+            restored_vanilla_backup_id = save_plan.vanilla_baseline_id
+        elif backup_saves and target_profile is not None:
+            try:
+                active_ids = [m for m in saved_meta.get("enabled_mods", []) if isinstance(m, str)]
+                rec = saves.create_save_backup(
+                    target_profile,
+                    reason="before-uninstall",
+                    kind="auto-pre-uninstall",
+                    active_mods=active_ids,
+                    dedupe=True,
+                )
+                if rec is not None:
+                    save_backup_id = rec.backup_id
+            except (OSError, ValueError):
                 pass
 
         for fname in (
@@ -5236,11 +5439,6 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
                 pass
 
         # Clean managed official 0.2.0 mods & custom maps in user profile dir.
-        target_profile = saved_profile_dir
-        if target_profile is None and profile_dir is not None:
-            cand = profile_dir.expanduser().resolve()
-            if cand.is_dir() and not cand.is_symlink():
-                target_profile = cand
         if target_profile is not None:
             prof_mods = target_profile / "mods"
             for off_id in managed_official_mods:
@@ -5259,6 +5457,17 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
                 if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
                     sdir = prof_sites / sname
                     if sdir.is_dir() and not sdir.is_symlink():
+                        try:
+                            preserved_site_edits.extend(
+                                saves.preserve_modified_site_files(
+                                    target_profile,
+                                    sname,
+                                    sdir,
+                                    deployed_fingerprints=saved_deployed_fps,
+                                )
+                            )
+                        except (OSError, ValueError):
+                            pass
                         shutil.rmtree(sdir)
             if prof_sites.is_dir() and not prof_sites.is_symlink():
                 try:
@@ -5275,6 +5484,12 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
         "restored_foreign_host": restored_foreign_host,
         "restored_foreign_winmm": restored_foreign_winmm,
         "removed_self_chainload_host": removed_self_chainload_host,
+        "save_backup_id": save_backup_id,
+        "restored_vanilla_saves": restored_vanilla_saves,
+        "restored_vanilla_backup_id": restored_vanilla_backup_id,
+        "preserved_site_edits": preserved_site_edits,
+        "vf_sidecar_count": vf_sidecar_count,
+        "mismatched_saves": mismatched_saves,
     }
 
 

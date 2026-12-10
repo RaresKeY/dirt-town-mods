@@ -22,6 +22,7 @@ if str(LOADER_DIR) not in sys.path:
 from core import (  # noqa: E402
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
+    create_save_backup,
     default_data_dir,
     default_enabled_for_mod,
     delete_profile,
@@ -30,10 +31,14 @@ from core import (  # noqa: E402
     discover_mods,
     import_mod_zip,
     inspect_game,
+    inspect_save_overview,
+    inspect_uninstall_plan,
     load_overlay_order,
     load_profiles,
     load_stock_manifest,
     reconcile_mod_selection,
+    restore_game_backup,
+    restore_loader_backup,
     save_overlay_order,
     save_profile,
     uninstall_from_steam,
@@ -58,6 +63,7 @@ except ModuleNotFoundError as _packs_import_err:
     if _packs_import_err.name != "packs":
         raise
     _PACKS_AVAILABLE = False
+from saves import format_bytes  # noqa: E402
 import steam  # noqa: E402
 
 
@@ -617,10 +623,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-preserve-foreign-host", action="store_true", help="Overwrite an existing third-party version.dll instead of preserving and chainloading it")
     p_inst.add_argument("--no-survival", action="store_true", help="Fail instead of using update-safe survival mode on unrecognized builds")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
+    p_inst.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before deploying")
 
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove runtime host and all managed mods (vanilla)")
     p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_un.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
+    p_un.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before uninstalling")
+    p_un.add_argument(
+        "--restore-vanilla-saves",
+        action="store_true",
+        help="Stash current modded saves and swap back to the pre-mod vanilla save baseline (game must be closed)",
+    )
+
+    p_saves = sub.add_parser("saves", help="Inspect Dirt Town saves, automatic backups, and refused-save recovery")
+    saves_sub = p_saves.add_subparsers(dest="saves_action", required=True)
+
+    p_sstat = saves_sub.add_parser("status", help="Show active saves, DIGSAVEG stamps, backups, and vanilla compatibility")
+    p_sstat.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    p_sstat.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
+
+    p_sback = saves_sub.add_parser("backup", help="Create a pinned manual backup of saves, player progress, and .vfsave sidecars")
+    p_sback.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    p_sback.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
+    p_sback.add_argument("--reason", default="manual", help="Short label for the backup folder")
+
+    p_srest = saves_sub.add_parser("restore", help="Restore a loader backup or a Dirt Town set-aside backup (Steam-Cloud-safe)")
+    p_srest.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    p_srest.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
+    rest_grp = p_srest.add_mutually_exclusive_group(required=True)
+    rest_grp.add_argument("--backup", help="Loader backup ID under dt_save_backups/ to restore")
+    rest_grp.add_argument("--game-backup", help="Filename under profile backup/ (e.g. flower_hill-20261206-112645.save) to restore")
+    p_srest.add_argument("--with-vf-sidecars", action="store_true", help="Also restore Vehicle Framework .vfsave sidecars from loader backup")
 
     p_prof = sub.add_parser("profile", help="Manage named mod profiles")
     prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
@@ -829,10 +862,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 overlay_order=eff_order,
                 profile_dir=args.profile_dir,
                 allow_unknown_build_survival=not args.no_survival,
+                backup_saves=not args.no_save_backup,
             )
             host_label = "version.dll host + " if state.get("host_dll") else ""
             print(f"Deployed {host_label}{len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")
             print(f"Active mods: {', '.join(state['enabled_mods']) or '(host only)'}")
+            if state.get("save_backup_id"):
+                print(f"Save backup: {state['save_backup_id']} (saves untouched)")
+            if state.get("stashed_modded_backup_id"):
+                print(f"Modded save: {state['stashed_modded_backup_id']} available via 'saves restore --backup ...'")
             if state.get("skipped_mods"):
                 print(f"Skipped    : {', '.join(state['skipped_mods'])}")
             if state.get("chainload_dlls"):
@@ -845,11 +883,89 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else:
                     print('Proton prefix not found yet; launch Dirt Town once and re-apply, or set Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
         elif args.command in ("uninstall", "restore"):
-            res = uninstall_from_steam(args.game, data_dir, profile_dir=args.profile_dir)
+            res = uninstall_from_steam(
+                args.game,
+                data_dir,
+                profile_dir=args.profile_dir,
+                backup_saves=not args.no_save_backup,
+                restore_vanilla_saves=args.restore_vanilla_saves,
+            )
             if res.get("restored_foreign_host"):
                 print(f"Removed our runtime host and managed mods from {args.game.expanduser().resolve()} and restored previous third-party version.dll.")
             else:
                 print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")
+            if res.get("restored_vanilla_saves"):
+                print(
+                    f"Restored pre-mod vanilla saves ({res.get('restored_vanilla_backup_id')}); "
+                    f"modded saves stashed as {res.get('save_backup_id')}."
+                )
+            elif res.get("save_backup_id"):
+                print(f"Saves untouched (safety backup saved as {res['save_backup_id']}).")
+            if res.get("preserved_site_edits"):
+                print(f"Backed up {len(res['preserved_site_edits'])} player-modified map file(s) before map removal.")
+            if res.get("vf_sidecar_count"):
+                print(f"Preserved {res['vf_sidecar_count']} Vehicle Framework .vfsave sidecar(s) for future mod reinstalls.")
+        elif args.command == "saves":
+            st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=False, profile_dir=args.profile_dir)
+            prof = st.profile_dir
+            if prof is None:
+                raise ValueError(
+                    "Dirt Town profile folder not found. Launch Dirt Town once to create it, or pass --profile-dir."
+                )
+            if args.saves_action == "status":
+                ov = inspect_save_overview(prof)
+                plan = inspect_uninstall_plan(args.game, profile_dir=prof)
+                print(f"Profile dir     : {prof}")
+                print(f"Active saves    : {len(ov.active_saves)}")
+                for info in ov.active_saves:
+                    stamp_txt = f"stamp={info.site_stamp_hex}" if info.site_stamp_hex else "non-DIGSAVEG"
+                    site_txt = info.site_id or (info.site_path or "?")
+                    print(f"  {info.filename}\t{site_txt}\t{stamp_txt}\t{format_bytes(info.size_bytes)}")
+                print(f"VF sidecars     : {len(ov.vf_sidecars)}")
+                print(f"Loader backups  : {len(ov.loader_backups)} (vanilla baseline: {ov.vanilla_baseline_id or 'none yet'})")
+                for rec in ov.loader_backups[:10]:
+                    pin_txt = " [pinned]" if rec.pinned else ""
+                    print(f"  {rec.backup_id}\t{rec.kind}{pin_txt}\t{rec.save_count} save(s)\t{format_bytes(rec.total_bytes)}")
+                print(f"Game backups    : {len(ov.game_backups)} (in profile backup/)")
+                for gb in ov.game_backups[:10]:
+                    print(f"  {gb.filename}\t-> {gb.target_save_name}\t{gb.timestamp_display}\t{format_bytes(gb.size_bytes)}")
+                if ov.refused_saves:
+                    print(f"Refused saves   : {len(ov.refused_saves)} detected in latest Dirt Town run log!")
+                    for rf in ov.refused_saves:
+                        print(f"  {rf.raw_line}")
+                print(f"Vanilla status  : {plan.summary}")
+            elif args.saves_action == "backup":
+                rec = create_save_backup(prof, reason=args.reason, kind="manual", pinned=True, dedupe=False)
+                if rec is None:
+                    print("No saves or player progression files found to back up.")
+                else:
+                    print(
+                        f"Created manual save backup {rec.backup_id} "
+                        f"({rec.save_count} save(s), {rec.player_file_count} player file(s), {format_bytes(rec.total_bytes)})."
+                    )
+            elif args.saves_action == "restore":
+                if args.backup:
+                    res = restore_loader_backup(
+                        prof,
+                        args.backup,
+                        restore_player_files=True,
+                        restore_vf_sidecars=args.with_vf_sidecars,
+                    )
+                    print(
+                        f"Restored {len(res['restored_saves'])} save(s) and "
+                        f"{len(res['restored_player_files'])} player file(s) from {res['backup_id']} "
+                        "(mtime updated for Steam Cloud)."
+                    )
+                    if res.get("pre_restore_backup_id"):
+                        print(f"Previous saves backed up as {res['pre_restore_backup_id']}.")
+                else:
+                    res = restore_game_backup(prof, args.game_backup)
+                    print(
+                        f"Restored {res['source_backup']} -> saves/{res['restored_save']} "
+                        f"({format_bytes(res['bytes'])}, mtime updated for Steam Cloud)."
+                    )
+                    if res.get("pre_restore_backup_id"):
+                        print(f"Previous saves backed up as {res['pre_restore_backup_id']}.")
         elif args.command == "profile":
             if args.profile_action == "list":
                 profiles = load_profiles(data_dir)
