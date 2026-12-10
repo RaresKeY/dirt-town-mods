@@ -12,7 +12,7 @@ Dirt Town's official modding system and this repository's native `version.dll` p
 2. **Lane B — Native Mod Loader & Runtime Plugins (`version.dll`, `mods/` / `dt_mods/`, `dt_overlays/`):**
    - Permanent home for **everything outside the official sandbox**—graphics/upscaling, custom textures and shaders, stock-machine audio overhauls, CPU/GPU/netcode/16-player optimizations, non-destructive `data.pack` / TOML overlays, on-foot player abilities, and **Full/Native Editions** of complex vehicles that rely on PBR textures, custom cockpit HUDs/gauges, multi-seat IK, or bespoke terrain/physics mechanics.
 
-The Universal Mod Loader (`v0.5.0+`) already bridges both lanes in one workflow: it classifies and deploys Native plugins, Official `format = 1` mods (`<profile>/mods/<id>/`), Custom Maps (`<profile>/sites/<name>/`), Overlays, Community packages, and Chainload/Proxy DLLs, while **update-safe survival mode** keeps Official mods, Maps, and survival-eligible packages running across newer game builds while pinned native DLLs wait safely for build updates.
+The Universal Mod Loader (`v0.5.0+`) already bridges both lanes in one workflow: it classifies and deploys Native plugins, Official `format = 1` mods (`<profile>/mods/<id>/`), Custom Maps (`<profile>/sites/<name>/`), Overlays, Community packages, and Chainload/Proxy DLLs, while **update-safe survival mode** keeps Official mods, Maps, and survival-eligible packages running across newer game builds while pinned native DLLs wait safely for build updates. For the broader multi-loader coexistence rationale and staged ABI intake proposal, see [design/chainload-and-staged-abi.md](chainload-and-staged-abi.md).
 
 ---
 
