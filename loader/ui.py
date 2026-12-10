@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProxyStyle,
@@ -116,6 +117,27 @@ from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 import steam
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS, STYLE
+from ui_pack_qt import (
+    PACK_ZIP_SUFFIX,
+    PRESET_FILE_SUFFIX,
+    SHARE_CODE_PREFIX,
+    PackExportDialog,
+    PackExportResult,
+    PackImportPreviewDialog,
+    PackImportResult,
+    PackInspection,
+    ShareCodeInputDialog,
+    apply_pack_import,
+    canonical_mp_scope,
+    default_pack_filename,
+    export_pack_zip,
+    export_preset_json,
+    export_share_code,
+    inspect_pack,
+    is_pack_file,
+    is_share_code,
+    style_pack_menu,
+)
 
 LABEL_COL_WIDTH = 104
 DEFAULT_PROFILE_LABEL = "Default"
@@ -2030,7 +2052,13 @@ class SavesBackupsDialog(QDialog):
 
 
 class Window(QMainWindow):
-    def __init__(self, kit_dir: Path, data_dir: Path, loader_dir: Path):
+    def __init__(
+        self,
+        kit_dir: Path,
+        data_dir: Path,
+        loader_dir: Path,
+        initial_paths: list[Path] | None = None,
+    ):
         super().__init__()
         app = QApplication.instance()
         if app is not None and not isinstance(app.style(), _LoaderStyle):
@@ -2101,9 +2129,11 @@ class Window(QMainWindow):
         profile_bar = QWidget(objectName="profileBar")
         pl = QHBoxLayout(profile_bar)
         pl.setContentsMargins(2, 0, 2, 0)
-        pl.setSpacing(4)
+        pl.setSpacing(2)
         self.profile_combo = _ChevronComboBox(objectName="profileCombo")
         self.profile_combo.setToolTip("Switch between saved mod profiles")
+        self.profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.profile_combo.setMinimumContentsLength(6)
         self.profile_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.profile_combo.setFixedHeight(26)
         self.profile_combo.currentTextChanged.connect(self.on_profile_selected)
@@ -2120,6 +2150,22 @@ class Window(QMainWindow):
         self.delete_profile_btn.setToolTip("Delete the active saved profile")
         self.delete_profile_btn.clicked.connect(self.on_delete_profile)
         pl.addWidget(self.delete_profile_btn)
+
+        self.share_pack_btn = QPushButton("Share…", objectName="compactBtn")
+        self.share_pack_btn.setFixedHeight(26)
+        self.share_pack_btn.setStyleSheet("QPushButton#compactBtn::menu-indicator { image: none; width: 0px; }")
+        self.share_pack_btn.setToolTip(
+            "Export or import co-op modpacks (.dtpack.zip), modlist presets (.dtpreset.json), or share codes"
+        )
+        self.share_pack_menu = QMenu(self.share_pack_btn)
+        style_pack_menu(self.share_pack_menu)
+        self.export_pack_action = self.share_pack_menu.addAction("Export Modpack / Preset…", self.on_export_pack)
+        self.copy_share_code_action = self.share_pack_menu.addAction("Copy Share Code", self.on_copy_share_code)
+        self.share_pack_menu.addSeparator()
+        self.import_pack_action = self.share_pack_menu.addAction("Import Pack / Preset File…", self.on_import_pack_file)
+        self.paste_share_code_action = self.share_pack_menu.addAction("Paste Share Code…", self.on_paste_share_code)
+        self.share_pack_btn.setMenu(self.share_pack_menu)
+        pl.addWidget(self.share_pack_btn)
         sl.addWidget(profile_bar)
 
         # Compact Multiplayer Scope Filter Strip
@@ -2158,9 +2204,12 @@ class Window(QMainWindow):
         self.mp_summary_frame.setVisible(False)
         sl.addWidget(self.mp_summary_frame)
 
-        self.import_btn = QPushButton("Import Mod ZIP…")
+        self.import_btn = QPushButton("Import Mod / Pack…")
         self.import_btn.setMinimumHeight(30)
-        self.import_btn.setToolTip("Import one or more Dirt Town mod ZIPs (or drag & drop .zip files onto this window)")
+        self.import_btn.setToolTip(
+            "Import Dirt Town mod ZIPs, modpacks (.dtpack.zip), or modlist presets (.dtpreset.json) — "
+            "or drag & drop .zip / .json files onto this window"
+        )
         self.import_btn.clicked.connect(self.on_import)
         sl.addWidget(self.import_btn)
         splitter.addWidget(self.sidebar)
@@ -2549,6 +2598,10 @@ class Window(QMainWindow):
         self.reload_mods(restore_ingame=True)
         self.refresh_state()
 
+        self._initial_paths: list[Path] = [Path(p) for p in initial_paths] if initial_paths else []
+        if self._initial_paths:
+            QTimer.singleShot(0, self._process_initial_paths)
+
     def _apply_advanced_visibility(self) -> None:
         self.advanced_box.setVisible(self._advanced_expanded)
         self.advanced_toggle_btn.setText("▾ Advanced" if self._advanced_expanded else "▸ Advanced")
@@ -2630,7 +2683,7 @@ class Window(QMainWindow):
             self._repolish(self.sidebar)
 
     @staticmethod
-    def _extract_zip_urls(event) -> list[Path]:
+    def _extract_import_urls(event) -> list[Path]:
         mime = event.mimeData()
         if mime is None or not mime.hasUrls():
             return []
@@ -2638,12 +2691,16 @@ class Window(QMainWindow):
         for url in mime.urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
-                if p.suffix.lower() == ".zip":
+                if p.suffix.lower() in (".zip", ".json"):
                     paths.append(p)
         return paths
 
+    @staticmethod
+    def _extract_zip_urls(event) -> list[Path]:
+        return Window._extract_import_urls(event)
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
-        if self._extract_zip_urls(event):
+        if self._extract_import_urls(event):
             self._set_drop_highlight(True)
             event.acceptProposedAction()
         else:
@@ -2655,12 +2712,12 @@ class Window(QMainWindow):
 
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
         self._set_drop_highlight(False)
-        paths = self._extract_zip_urls(event)
+        paths = self._extract_import_urls(event)
         if not paths:
             event.ignore()
             return
         event.acceptProposedAction()
-        self.import_zip_paths(paths)
+        self.import_zip_paths(paths, interactive=True)
 
     def _active_game_dir(self) -> Path | None:
         raw = self.game_edit.text().strip()
@@ -3570,10 +3627,52 @@ class Window(QMainWindow):
             if mod.id in cur_enabled or any(p.id == mod.id for p in imported):
                 self.prefs.setValue(f"enabled/{mod.id}", mod.id in cur_enabled)
 
-    def import_zip_paths(self, paths: list[Path]) -> tuple[list[ModPackage], list[tuple[str, str]]]:
-        imported: list[ModPackage] = []
+    def _process_initial_paths(self) -> None:
+        paths = list(self._initial_paths)
+        self._initial_paths.clear()
+        if paths:
+            self.import_zip_paths(paths, interactive=True)
+
+    def _current_game_build_and_branch(self) -> tuple[str, str]:
+        st = self._last_status
+        if st is None:
+            return "", ""
+        build = st.steam_manifest_build or (st.build_id if st.build_id and st.build_id != "unknown" else "")
+        branch = st.steam_branch or ""
+        return build, branch
+
+    def _current_chainload_dlls(self) -> list[str]:
+        raw = self.chainload_edit.text().strip()
+        if not raw:
+            return []
+        return parse_chainload_csv(raw)
+
+    def import_zip_paths(
+        self,
+        paths: list[Path],
+        *,
+        interactive: bool = True,
+    ) -> tuple[list[ModPackage], list[tuple[str, str]]]:
+        pack_paths: list[Path] = []
+        mod_paths: list[Path] = []
         errors: list[tuple[str, str]] = []
-        for zip_path in paths:
+        for item_path in paths:
+            p = Path(item_path)
+            try:
+                is_pack = bool(is_pack_file(p))
+            except OSError:
+                is_pack = False
+            if is_pack:
+                pack_paths.append(p)
+            elif p.suffix.lower() == ".json":
+                msg = "Not a recognized Dirt Town modlist preset (.dtpreset.json)."
+                errors.append((p.name, msg))
+                self.append_log(f"Import failed ({p.name}): {msg}")
+            else:
+                mod_paths.append(p)
+
+        imported: list[ModPackage] = []
+        for zip_path in mod_paths:
             try:
                 pkg = import_mod_zip(zip_path, self.data_dir)
                 imported.append(pkg)
@@ -3613,13 +3712,394 @@ class Window(QMainWindow):
                     f"Import failed for {len(errors)} archive(s): {errors[0][0]} — {errors[0][1]}",
                     "error",
                 )
+
+        for pack_path in pack_paths:
+            if interactive:
+                self.open_pack_import(pack_path)
+            else:
+                try:
+                    self.import_pack_source(pack_path)
+                except Exception as err:
+                    errors.append((pack_path.name, str(err)))
+                    self.append_log(f"Pack import failed ({pack_path.name}): {err}")
+                    self._set_status_msg(f"Pack import failed: {err}", "error")
         return imported, errors
 
-    def on_import(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileNames(self, "Import Dirt Town Mod ZIPs", "", "Mod archives (*.zip)")
+    def create_pack_export_dialog(self, *, initial_mode: str = "zip") -> PackExportDialog:
+        active_profile = self.profile_combo.currentText()
+        default_name = active_profile if active_profile and active_profile != DEFAULT_PROFILE_LABEL else "Dirt Town Co-op"
+        game_build, steam_branch = self._current_game_build_and_branch()
+        try:
+            chainloads = self._current_chainload_dlls() or None
+        except ValueError:
+            chainloads = None
+        return PackExportDialog(
+            self.mods,
+            [m.id for m in self.enabled_mods()],
+            default_name=default_name,
+            initial_mode=initial_mode,
+            overlay_order=self._effective_overlay_order() or None,
+            chainload_dlls=chainloads,
+            game_dir=self._active_game_dir(),
+            profile_dir=self._active_profile_dir(),
+            kit_dir=self.kit_dir,
+            data_dir=self.data_dir,
+            game_build=game_build,
+            steam_branch=steam_branch,
+            parent=self,
+        )
+
+    def export_pack_to_file(
+        self,
+        out_path: Path | str,
+        name: str,
+        *,
+        mode: str = "zip",
+        coop_only: bool = False,
+        omit_media: bool = True,
+        include_configs: bool = False,
+        description: str = "",
+        author: str = "",
+    ) -> PackExportResult:
+        enabled_ids = [m.id for m in self.enabled_mods()]
+        overlay_order = self._effective_overlay_order() or None
+        chainloads = self._current_chainload_dlls() or None
+        game_build, steam_branch = self._current_game_build_and_branch()
+        game_dir = self._active_game_dir()
+        profile_dir = self._active_profile_dir()
+        m = (mode or "zip").strip().lower()
+        target = Path(out_path)
+        if m in ("zip", "bundled", "pack"):
+            res = export_pack_zip(
+                target,
+                name,
+                self.mods,
+                enabled_ids,
+                overlay_order=overlay_order,
+                chainload_dlls=chainloads,
+                coop_only=coop_only,
+                omit_media=omit_media,
+                include_configs=include_configs,
+                game_dir=game_dir,
+                profile_dir=profile_dir,
+                kit_dir=self.kit_dir,
+                data_dir=self.data_dir,
+                game_build=game_build,
+                steam_branch=steam_branch,
+                description=description,
+                author=author,
+            )
+            self.append_log(
+                f"Exported modpack ZIP '{res.name}' ({res.mod_count} mod(s), "
+                f"{res.bundled_mod_count} bundled, {res.total_bytes} bytes): {res.out_path}"
+            )
+            sev = "warning" if res.warnings else "ok"
+            self._set_status_msg(f"Exported modpack '{res.name}' ({res.mod_count} mod(s)).", sev)
+        elif m in ("preset", "json"):
+            res = export_preset_json(
+                target,
+                name,
+                self.mods,
+                enabled_ids,
+                overlay_order=overlay_order,
+                chainload_dlls=chainloads,
+                coop_only=coop_only,
+                include_configs=include_configs,
+                game_dir=game_dir,
+                profile_dir=profile_dir,
+                kit_dir=self.kit_dir,
+                data_dir=self.data_dir,
+                game_build=game_build,
+                steam_branch=steam_branch,
+                description=description,
+                author=author,
+            )
+            self.append_log(f"Exported modlist preset '{res.name}' ({res.mod_count} mod(s)): {res.out_path}")
+            sev = "warning" if res.warnings else "ok"
+            self._set_status_msg(f"Exported modlist preset '{res.name}' ({res.mod_count} mod(s)).", sev)
+        elif m in ("share_code", "code"):
+            res = export_share_code(
+                name,
+                self.mods,
+                enabled_ids,
+                overlay_order=overlay_order,
+                chainload_dlls=chainloads,
+                coop_only=coop_only,
+                include_configs=include_configs,
+                game_dir=game_dir,
+                profile_dir=profile_dir,
+                kit_dir=self.kit_dir,
+                data_dir=self.data_dir,
+                game_build=game_build,
+                steam_branch=steam_branch,
+                description=description,
+                author=author,
+            )
+            self.append_log(f"Generated share code for '{res.name}' ({res.mod_count} mod(s)).")
+            self._set_status_msg(f"Generated share code for '{res.name}' ({res.mod_count} mod(s)).", "ok")
+        else:
+            raise ValueError(f"Unsupported export mode: {mode!r}")
+
+        for warn in res.warnings or ():
+            self.append_log(f"Pack export note: {warn}")
+        return res
+
+    def copy_share_code(
+        self,
+        name: str | None = None,
+        *,
+        coop_only: bool = False,
+        include_configs: bool = False,
+        description: str = "",
+        author: str = "",
+    ) -> PackExportResult | None:
+        enabled = self.enabled_mods()
+        if not enabled:
+            self._set_status_msg("Enable at least one mod before copying a share code.", "warning")
+            return None
+        active_profile = self.profile_combo.currentText()
+        pack_name = (name or "").strip() or (
+            active_profile if active_profile and active_profile != DEFAULT_PROFILE_LABEL else "Dirt Town Loadout"
+        )
+        try:
+            chainloads = self._current_chainload_dlls() or None
+            game_build, steam_branch = self._current_game_build_and_branch()
+            res = export_share_code(
+                pack_name,
+                self.mods,
+                [m.id for m in enabled],
+                overlay_order=self._effective_overlay_order() or None,
+                chainload_dlls=chainloads,
+                coop_only=coop_only,
+                include_configs=include_configs,
+                game_dir=self._active_game_dir(),
+                profile_dir=self._active_profile_dir(),
+                kit_dir=self.kit_dir,
+                data_dir=self.data_dir,
+                game_build=game_build,
+                steam_branch=steam_branch,
+                description=description,
+                author=author,
+            )
+        except Exception as err:
+            self.append_log(f"Share code export failed: {err}")
+            self._set_status_msg(f"Share code export failed: {err}", "error")
+            return None
+
+        code = str(getattr(res, "share_code", "") or "")
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(code)
+        self.append_log(
+            f"Copied {SHARE_CODE_PREFIX} share code for '{res.name}' ({res.mod_count} mod(s), {len(code)} chars)."
+        )
+        self._set_status_msg(
+            f"Copied {SHARE_CODE_PREFIX} share code to clipboard ({res.mod_count} mod(s), {len(code)} chars).",
+            "ok",
+        )
+        return res
+
+    def import_pack_source(
+        self,
+        source: Path | str,
+        *,
+        profile_name: str | None = None,
+        overwrite_profile: bool = False,
+        include_client_only: bool = True,
+        overwrite_existing: bool = False,
+        import_configs: bool = False,
+        selected_mod_ids: list[str] | set[str] | None = None,
+    ) -> PackImportResult:
+        preserve_local = (
+            [
+                m.id
+                for m in self.enabled_mods()
+                if canonical_mp_scope(m.multiplayer.scope) == "client_only"
+            ]
+            if not include_client_only
+            else None
+        )
+        res = apply_pack_import(
+            source,
+            self.kit_dir,
+            self.data_dir,
+            profile_name=profile_name,
+            overwrite_profile=overwrite_profile,
+            include_client_only=include_client_only,
+            preserve_local_client_only=preserve_local,
+            overwrite_existing=overwrite_existing,
+            import_configs=import_configs,
+            selected_mod_ids=selected_mod_ids,
+            game_dir=self._active_game_dir(),
+            profile_dir=self._active_profile_dir(),
+        )
+
+        imported_ids = [
+            item.id if hasattr(item, "id") else str(item)
+            for item in (res.imported_mods or ())
+        ]
+        select_id = imported_ids[-1] if imported_ids else (res.enabled_ids[0] if res.enabled_ids else None)
+        self.reload_mods(select_id=select_id)
+
+        target_profile = (res.profile_name or "").strip()
+        if target_profile and target_profile in load_profiles(self.data_dir):
+            self.refresh_profiles(select_name=target_profile)
+            self.apply_profile_by_name(target_profile)
+        else:
+            self.refresh_profiles()
+            if res.overlay_order:
+                self.overlay_order = list(res.overlay_order)
+                try:
+                    save_overlay_order(self.data_dir, self.overlay_order)
+                except ValueError:
+                    pass
+            chain_text = ", ".join(res.chainload_dlls or ())
+            self.chainload_edit.setText(chain_text)
+            self.prefs.setValue("chainload", chain_text)
+            valid_enabled, _notes = reconcile_mod_selection(self.mods, set(res.enabled_ids or ()))
+            self.mod_list.blockSignals(True)
+            for i, mod in enumerate(self.mods):
+                it = self.mod_list.item(i)
+                checked = mod.id in valid_enabled
+                if it:
+                    it.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+                self.prefs.setValue(f"enabled/{mod.id}", checked)
+            self.mod_list.blockSignals(False)
+            self._sync_conflict_states()
+            self.on_select_mod(self.mod_list.currentRow())
+            self.rebuild_providers()
+
+        summary_parts: list[str] = [f"{len(res.enabled_ids)} enabled"]
+        if imported_ids:
+            summary_parts.append(f"{len(imported_ids)} imported")
+        if res.mismatched_ids:
+            summary_parts.append(f"{len(res.mismatched_ids)} version/hash diff")
+        if res.missing_ids:
+            summary_parts.append(f"{len(res.missing_ids)} missing")
+        if res.configs_written:
+            summary_parts.append(f"{len(res.configs_written)} config(s) applied")
+        label = f"profile '{target_profile}'" if target_profile else "pack"
+        self.append_log(f"Imported {label} ({', '.join(summary_parts)}).")
+        for warn in res.warnings or ():
+            self.append_log(f"Pack import note: {warn}")
+        sev = "warning" if (res.missing_ids or res.mismatched_ids or res.warnings) else "ok"
+        self._set_status_msg(f"Applied {label} ({', '.join(summary_parts)}).", sev)
+        return res
+
+    def open_pack_import(self, source: Path | str) -> PackImportResult | None:
+        game_build, _branch = self._current_game_build_and_branch()
+        try:
+            inspection = inspect_pack(source, self.kit_dir, self.data_dir, current_game_build=game_build)
+        except Exception as err:
+            self.append_log(f"Failed to inspect pack: {err}")
+            self._set_status_msg(f"Failed to inspect pack: {err}", "error")
+            return None
+
+        dlg = PackImportPreviewDialog(
+            inspection,
+            existing_profiles=set(load_profiles(self.data_dir)),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        opts = dlg.import_options()
+        try:
+            return self.import_pack_source(
+                source,
+                profile_name=opts["profile_name"] or None,
+                include_client_only=opts["include_client_only"],
+                overwrite_existing=opts["overwrite_existing"],
+                import_configs=opts["import_configs"],
+                selected_mod_ids=opts["selected_mod_ids"],
+            )
+        except Exception as err:
+            self.append_log(f"Pack import failed: {err}")
+            self._set_status_msg(f"Pack import failed: {err}", "error")
+            return None
+
+    def on_export_pack(self) -> None:
+        dlg = self.create_pack_export_dialog(initial_mode="zip")
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        if dlg.last_export_result is not None:
+            res = dlg.last_export_result
+            code_len = len(str(getattr(res, "share_code", "") or ""))
+            self.append_log(
+                f"Copied {SHARE_CODE_PREFIX} share code for '{res.name}' ({res.mod_count} mod(s), {code_len} chars)."
+            )
+            self._set_status_msg(
+                f"Copied {SHARE_CODE_PREFIX} share code to clipboard ({res.mod_count} mod(s)).",
+                "ok",
+            )
+        if not accepted:
+            return
+        opts = dlg.export_options()
+        mode = opts["mode"]
+        if mode not in ("zip", "preset"):
+            return
+        is_zip = mode == "zip"
+        suggested = default_pack_filename(opts["name"], bundled=is_zip)
+        file_filter = (
+            f"Dirt Town Modpack (*{PACK_ZIP_SUFFIX});;ZIP archives (*.zip)"
+            if is_zip
+            else f"Dirt Town Modlist Preset (*{PRESET_FILE_SUFFIX});;JSON files (*.json)"
+        )
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Dirt Town Modpack" if is_zip else "Save Dirt Town Modlist Preset",
+            suggested,
+            file_filter,
+        )
         if not chosen:
             return
-        self.import_zip_paths([Path(p) for p in chosen])
+        out_path = Path(chosen)
+        if is_zip and not out_path.name.lower().endswith(".zip"):
+            out_path = out_path.with_name(out_path.name + PACK_ZIP_SUFFIX)
+        elif not is_zip and not out_path.name.lower().endswith(".json"):
+            out_path = out_path.with_name(out_path.name + PRESET_FILE_SUFFIX)
+        try:
+            self.export_pack_to_file(
+                out_path,
+                opts["name"],
+                mode=mode,
+                coop_only=opts["coop_only"],
+                omit_media=opts["omit_media"],
+                include_configs=opts["include_configs"],
+                description=opts["description"],
+            )
+        except Exception as err:
+            self.append_log(f"Pack export failed: {err}")
+            self._set_status_msg(f"Pack export failed: {err}", "error")
+
+    def on_copy_share_code(self) -> None:
+        self.copy_share_code()
+
+    def on_import_pack_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Dirt Town Modpack or Preset",
+            "",
+            f"Dirt Town Packs & Presets (*{PACK_ZIP_SUFFIX} *{PRESET_FILE_SUFFIX} *.zip *.json);;All files (*)",
+        )
+        if chosen:
+            self.open_pack_import(Path(chosen))
+
+    def on_paste_share_code(self) -> None:
+        dlg = ShareCodeInputDialog(parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            code = dlg.share_code()
+            if code:
+                self.open_pack_import(code)
+
+    def on_import(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Import Dirt Town Mods & Packs",
+            "",
+            "Dirt Town Mods & Packs (*.zip *.json);;Mod / Pack ZIP (*.zip);;Modlist Presets (*.dtpreset.json *.json)",
+        )
+        if not chosen:
+            return
+        self.import_zip_paths([Path(p) for p in chosen], interactive=True)
 
     def on_apply(self) -> None:
         try:
@@ -3856,10 +4336,15 @@ class Window(QMainWindow):
             self._set_status_msg(f"Launch failed: {err}", "error")
 
 
-def run(kit_dir: Path, data_dir: Path, loader_dir: Path) -> int:
+def run(
+    kit_dir: Path,
+    data_dir: Path,
+    loader_dir: Path,
+    initial_paths: list[Path] | None = None,
+) -> int:
     app = QApplication([])
     app.setStyle(_LoaderStyle())
     app.setApplicationName("Dirt Town Native Mod Loader")
-    win = Window(kit_dir, data_dir, loader_dir)
+    win = Window(kit_dir, data_dir, loader_dir, initial_paths=initial_paths)
     win.show()
     return app.exec()
