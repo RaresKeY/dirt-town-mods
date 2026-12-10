@@ -194,8 +194,8 @@ class TestWinDnd(unittest.TestCase):
 
     def test_extract_drop_paths_multi_file_and_unicode_spaces(self) -> None:
         dropped = [
-            r"C:\Users\Player One\Downloads\My Mod (v2).zip",
-            r"C:\Users\Jöhn Doe\Co-op Packs\weekend_pack.dtpreset.json",
+            r"C:\Games\Player One\Downloads\My Mod (v2).zip",
+            r"C:\Tools\Jöhn Doe\Co-op Packs\weekend_pack.dtpreset.json",
             r"D:\Mods\日本語フォルダ\heavy shaders.ZIP",
         ]
         shell32 = _MockShell32({0xCAFE: dropped})
