@@ -107,6 +107,7 @@ enum VfActionId : uint8_t {
     BucketCurl,
     BoomFloat,
     AutoLevel,
+    GradeFollow,
     BicsLapBar,
     QuickAttach,
     GradeNudgeUp,
@@ -165,6 +166,7 @@ inline constexpr VfActionDef kVfActionDefs[VfActionCount] = {
     {BucketCurl,     SecLoader,   "bucket_curl",      "Bucket curl",            true,  false},
     {BoomFloat,      SecLoader,   "boom_float",       "Boom float (toggle)",    false, true},
     {AutoLevel,      SecLoader,   "auto_level",       "Auto-level bucket",      false, true},
+    {GradeFollow,    SecLoader,   "grade_follow",     "Grade follow (toggle)",  false, true},
     {BicsLapBar,     SecLoader,   "bics_lap_bar",     "BICS lap bar lock",      false, true},
     {QuickAttach,    SecLoader,   "quick_attach",     "Quick-attach swap",      false, true},
     {GradeNudgeUp,   SecLoader,   "grade_nudge_up",   "Grade nudge up",         false, false},
@@ -725,6 +727,8 @@ struct VfBindings {
         actions[BoomFloat].pad[0]      = pad_btn(1);         // B
         actions[AutoLevel].kb[0]       = key_bind(13);       // J
         actions[AutoLevel].pad[0]      = pad_btn(0);         // A
+        actions[GradeFollow].kb[0]     = key_bind(28);       // Y
+        actions[GradeFollow].pad[0]    = pad_chord_btn(7);   // LB+LS Click
         actions[BicsLapBar].kb[0]      = key_bind(14);       // K
         actions[BicsLapBar].pad[0]     = pad_chord_btn(3);   // LB+Y
         actions[QuickAttach].kb[0]     = key_bind(20);       // Q

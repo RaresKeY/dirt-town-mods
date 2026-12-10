@@ -1748,6 +1748,7 @@ struct VehicleFrameworkWorld {
         const auto& bp = blueprints[v.blueprint_idx];
         const uint32_t seat_cap = (bp.arrangement.seat_count > 0u) ? bp.arrangement.seat_count : 1u;
         const int32_t prev_seat = v.auth.find_player_seat(player_slot);
+        const bool driver_was_unoccupied = (v.auth.driver_slot < 0);
         const int32_t assigned = v.auth.try_enter_seat(player_slot, seat_cap, preferred_seat);
         if (assigned < 0) return -1;
         if (prev_seat >= 0 && prev_seat != assigned) {
@@ -1758,6 +1759,12 @@ struct VehicleFrameworkWorld {
             bp.ext_seat(v.instance_uid, static_cast<uint32_t>(assigned), player_slot, bp.ext_user_data);
         }
         if (assigned == 0 && prev_seat != 0) {
+            if (driver_was_unoccupied) {
+                // Disarm any stale persisted lowering assists on boarding while preserving bucket auto_level.
+                v.op.boom_float = 0u;
+                v.op.grade_follow = 0u;
+                v.controls.grade_follow_boom_cmd = 0.0f;
+            }
             if (bp.meta.has_cap(kCapCabDoor)) {
                 if (v.op.door_open_target != 0u) v.sfx_oneshot_mask |= kSfxEvtDoorClose;
                 v.op.door_open_target = 0u;
@@ -1796,6 +1803,8 @@ struct VehicleFrameworkWorld {
         const auto& bp = blueprints[v.blueprint_idx];
         if (prev_seat == 0) {
             v.controls = DriveControls{};
+            v.op.boom_float = 0u;
+            v.op.grade_follow = 0u;
             if (bp.meta.has_cap(kCapCabDoor)) {
                 v.op.door_open_target = 1u;
                 v.sfx_oneshot_mask |= kSfxEvtDoorOpen;
@@ -1860,6 +1869,8 @@ struct VehicleFrameworkWorld {
                 v.auth.try_exit_seat(slot);
                 if (seat_idx == 0) {
                     v.controls = DriveControls{};
+                    v.op.boom_float = 0u;
+                    v.op.grade_follow = 0u;
                     if (v.blueprint_idx < blueprint_count
                         && blueprints[v.blueprint_idx].undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
                         v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
@@ -2447,6 +2458,7 @@ struct VehicleFrameworkWorld {
                 eff_ctrl.steer = 0.0f;
                 eff_ctrl.brake = 1.0f;
                 eff_ctrl.actuator_cmd[0] = 0.0f;
+                eff_ctrl.grade_follow_boom_cmd = 0.0f;
                 if (!is_trencher) {
                     eff_ctrl.actuator_cmd[1] = 0.0f;
                     eff_ctrl.actuator_cmd[3] = 0.0f;
@@ -2469,17 +2481,6 @@ struct VehicleFrameworkWorld {
                                                          bp.speed_ranges.pivot_range_min, 1.0f);
                     // Prevent double-scaling Range 0 Creep in step_ground_locomotion / step_dynamic_vehicle_impulses!
                     eff_ctrl.skip_low_range_speed_scale = 1u;
-                }
-                // True ground-following Boom Float: lower gently until cutting edge kisses ground (pen >= 0.005 m)
-                // and smoothly yield upward over terrain rises instead of pushing below grade.
-                if (bp.meta.has_cap(kCapBoomFloat) && v.op.boom_float != 0u && absf(eff_ctrl.actuator_cmd[0]) <= 0.12f) {
-                    if (v.last_tool_contact_pen_m > 0.018f) {
-                        eff_ctrl.actuator_cmd[0] = clampf((v.last_tool_contact_pen_m - 0.012f) * 8.0f, 0.08f, 0.75f);
-                    } else if (v.last_tool_contact_pen_m >= 0.005f) {
-                        eff_ctrl.actuator_cmd[0] = 0.0f;
-                    } else {
-                        eff_ctrl.actuator_cmd[0] = -0.35f;
-                    }
                 }
                 if (is_trencher) {
                     // Apply 0.13 s velvety hydraulic spool-valve ramp to boom & conveyor shift
@@ -2505,6 +2506,37 @@ struct VehicleFrameworkWorld {
                         } else {
                             eff_ctrl.actuator_cmd[0] *= clampf(v.trencher.plunge_rate_scale, 0.0f, 1.35f);
                         }
+                    }
+                } else {
+                    // Canonical boom priority (aligned with official Dirt Town crawler_dozer.luau):
+                    //   1) BICS interlock already forced actuator_cmd[0] = 0 above.
+                    //   2) Deliberate manual Raise (> +0.01) or Lower (< -0.05) ALWAYS wins (never replaced by -0.35 Float).
+                    //   3) Seated & engine healthy: mutually exclusive Boom Float or Grade Follow, else hold manual.
+                    //   4) Unoccupied or flooded: hold 0.0f (never drop boom unattended).
+                    const float manual_boom = isfinite_f(v.controls.actuator_cmd[0])
+                        ? clampf(v.controls.actuator_cmd[0], -1.0f, 1.0f) : 0.0f;
+                    if (manual_boom > 0.01f || manual_boom < -0.05f) {
+                        eff_ctrl.actuator_cmd[0] = manual_boom;
+                    } else if (v.auth.driver_slot >= 0 && !v.engine_flooded) {
+                        if (bp.meta.has_cap(kCapBoomFloat) && v.op.boom_float != 0u) {
+                            // True ground-following Boom Float: lower gently until cutting edge kisses ground (pen >= 0.005 m)
+                            // and smoothly yield upward over terrain rises instead of pushing below grade.
+                            if (v.last_tool_contact_pen_m > 0.018f) {
+                                eff_ctrl.actuator_cmd[0] = clampf((v.last_tool_contact_pen_m - 0.012f) * 8.0f, 0.08f, 0.75f);
+                            } else if (v.last_tool_contact_pen_m >= 0.005f) {
+                                eff_ctrl.actuator_cmd[0] = 0.0f;
+                            } else {
+                                eff_ctrl.actuator_cmd[0] = -0.35f;
+                            }
+                        } else if (bp.meta.has_cap(kCapAutoLevel) && v.op.grade_follow != 0u
+                                   && isfinite_f(v.controls.grade_follow_boom_cmd)
+                                   && absf(v.controls.grade_follow_boom_cmd) > 1e-4f) {
+                            eff_ctrl.actuator_cmd[0] = clampf(v.controls.grade_follow_boom_cmd, -0.85f, 0.85f);
+                        } else {
+                            eff_ctrl.actuator_cmd[0] = manual_boom;
+                        }
+                    } else {
+                        eff_ctrl.actuator_cmd[0] = 0.0f;
                     }
                 }
             }
@@ -3163,10 +3195,16 @@ struct VehicleFrameworkWorld {
             if (v.gear_shift_sfx_cooldown_s > 0.0f) v.gear_shift_sfx_cooldown_s = maxf(0.0f, v.gear_shift_sfx_cooldown_s - dt);
             frame_prev_dig[i] = v.last_tool_dig_load;
 
-            // Auto-cancel Boom Float / Depth Hold whenever operator manually moves boom command past deadzone
-            if (bp.meta.has_cap(kCapBoomFloat) && local_auth && v.op.hydraulics_interlocked == 0u
-                && v.op.boom_float != 0u && absf(v.controls.actuator_cmd[0]) > 0.12f) {
-                v.op.boom_float = 0u;
+            // Phase A: Canonical manual boom disarm (aligned with Dirt Town crawler_dozer.luau).
+            // Any deliberate Raise (> +0.01) or Lower (< -0.05) while seated & unlocked immediately
+            // releases Boom Float and Grade Follow so releasing Raise holds height instead of dropping.
+            if (local_auth && v.auth.driver_slot >= 0 && v.op.hydraulics_interlocked == 0u) {
+                const float manual_boom = isfinite_f(v.controls.actuator_cmd[0]) ? v.controls.actuator_cmd[0] : 0.0f;
+                if (manual_boom > 0.01f || manual_boom < -0.05f) {
+                    v.op.boom_float = 0u;
+                    v.op.grade_follow = 0u;
+                    v.controls.grade_follow_boom_cmd = 0.0f;
+                }
             }
             if (bp.meta.has_cap(kCapDepthHold) && local_auth && v.op.hydraulics_interlocked == 0u
                 && v.trencher.depth_hold_enabled != 0u && absf(v.controls.actuator_cmd[0]) > 0.12f) {
@@ -4311,6 +4349,10 @@ struct VehicleFrameworkWorld {
                 apply_operator_bits_to_vehicle(v, bp, rec.op_packed_bits);
             } else if (bp.meta.has_cap(kCapCabDoor)) {
                 v.op.door_open_target = (v.anim.actuator_val[2] > 0.35f) ? 1u : 0u;
+            }
+            if (bp.meta.has_cap(kCapBicsInterlock)) {
+                v.op.lap_bar_rad = (v.op.lap_bar_up_target != 0u) ? (66.0f * kDegToRad) : 0.0f;
+                v.op.hydraulics_interlocked = (v.op.lap_bar_up_target != 0u) ? 1u : 0u;
             }
             // Restore VFSV v3 extended per-vehicle fields (TX240, Baja winch, S70 bucket, QH-400 external)
             if ((rec.v3_flags & kVfSaveV3FlagHasTrencher) != 0u) {

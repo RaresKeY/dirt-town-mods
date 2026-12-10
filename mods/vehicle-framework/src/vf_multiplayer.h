@@ -58,6 +58,7 @@ inline uint16_t pack_operator_bits(const VehicleOperatorState& op, bool winch_at
     bits |= static_cast<uint16_t>((op.speed_range_idx & 0x3u) << 10u);
     bits |= static_cast<uint16_t>((winch_attached ? 1u : 0u) << 12u);
     bits |= static_cast<uint16_t>((op.roof_lightbar_on ? 1u : 0u) << 13u);
+    bits |= static_cast<uint16_t>((op.grade_follow ? 1u : 0u) << 14u);
     return bits;
 }
 
@@ -76,6 +77,7 @@ inline bool unpack_operator_bits(uint16_t bits, VehicleOperatorState& op, bool* 
     op.auto_level        = ((bits >> 9u) & 1u) ? 1u : 0u;
     op.speed_range_idx   = (sr < 3u) ? sr : 1u;
     op.roof_lightbar_on  = ((bits >> 13u) & 1u) ? 1u : 0u;
+    op.grade_follow      = ((bits >> 14u) & 1u) ? 1u : 0u;
     if (out_winch_attached) *out_winch_attached = (((bits >> 12u) & 1u) != 0u);
     return true;
 }

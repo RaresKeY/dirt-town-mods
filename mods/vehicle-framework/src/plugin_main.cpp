@@ -3292,6 +3292,51 @@ bool vf_pad_is_custom(dt_vf::VfActionId id) {
     return !(cur[0] == def[0] && cur[1] == def[1]);
 }
 
+bool vf_kb_is_custom_for_layout(dt_vf::VfActionId id, dt_vf::SkidControlLayout lay) {
+    if (id >= dt_vf::VfActionCount) return false;
+    dt_vf::BindSlot def0 = g_vf_default_bindings.actions[id].kb[0];
+    dt_vf::BindSlot def1 = g_vf_default_bindings.actions[id].kb[1];
+    if (lay == dt_vf::SkidControlLayout::TrackLevers) {
+        if (id == dt_vf::BoomRaise) { def0 = dt_vf::key_bind(21); def1 = dt_vf::kNoBind; }
+        else if (id == dt_vf::BoomLower) { def0 = dt_vf::key_bind(24); def1 = dt_vf::kNoBind; }
+    }
+    const auto& cur = g_vf_bindings.actions[id].kb;
+    return !(cur[0] == def0 && cur[1] == def1);
+}
+
+float vf_eval_pad_custom_analog(dt_vf::VfActionId id, const float axes[6], uint32_t pad_mask) {
+    if (id >= dt_vf::VfActionCount) return 0.0f;
+    const auto& ab = g_vf_bindings.actions[id];
+    float best = 0.0f;
+    for (int s = 0; s < 2; ++s) {
+        const auto sl = ab.pad[s];
+        float v = 0.0f;
+        switch (sl.kind) {
+            case dt_vf::BindKind::None:
+                break;
+            case dt_vf::BindKind::PadBtn:
+            case dt_vf::BindKind::PadChordBtn:
+                if (g_vf_bindings.eval_slot_down(sl, nullptr, 0, 0u, axes, pad_mask)) v = 1.0f;
+                break;
+            case dt_vf::BindKind::PadAxisNeg:
+                if (sl.code < 4u && axes[sl.code] < -0.10f) v = dt_vf::clampf(-axes[sl.code], 0.0f, 1.0f);
+                break;
+            case dt_vf::BindKind::PadAxisPos:
+                if (sl.code < 4u && axes[sl.code] > 0.10f) v = dt_vf::clampf(axes[sl.code], 0.0f, 1.0f);
+                break;
+            case dt_vf::BindKind::PadTrigger:
+                if ((sl.code == 4u || sl.code == 5u) && axes[sl.code] > 0.05f) {
+                    v = dt_vf::clampf(axes[sl.code], 0.0f, 1.0f);
+                }
+                break;
+            default:
+                break;
+        }
+        if (v > best) best = v;
+    }
+    return best;
+}
+
 bool vf_eval_kb_down(dt_vf::VfActionId id, const bool* kbd, int kcount, uint32_t mouse_mask) {
     if (id >= dt_vf::VfActionCount) return false;
     const auto& ab = g_vf_bindings.actions[id];
@@ -3350,6 +3395,7 @@ __attribute__((noinline))
 void update_vehicle_grade_grid_follow(void* world, dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
                                       bool is_skid, bool is_trencher, float manual_boom_cmd) {
     g_last_grade_sample = dt_vf::GradeSampleResult{};
+    v.controls.grade_follow_boom_cmd = 0.0f;
     if ((!is_skid && !is_trencher) || !g_world_sample_grade_area || !dt_vf::is_aligned_user_ptr(world)) return;
 
     const dt_vf::GradeLookupOffsets goff = make_grade_lookup_offsets();
@@ -3367,12 +3413,13 @@ void update_vehicle_grade_grid_follow(void* world, dt_vf::VehicleInstance& v, co
             world, goff, g_world_sample_grade_area,
             static_cast<float>(lip_w.x), static_cast<float>(lip_w.z),
             static_cast<float>(lip_w.y), g_vf_grade_offset_m);
-        if (v.op.auto_level != 0u && g_last_grade_sample.valid && bp.anim_rig.actuator_count > 0u) {
+        if (v.op.grade_follow != 0u && v.op.hydraulics_interlocked == 0u
+            && g_last_grade_sample.valid && bp.anim_rig.actuator_count > 0u) {
             const auto& a0 = bp.anim_rig.actuators[0];
             const float grade_boom = dt_vf::compute_s70_grade_follow_boom_cmd(
                 g_last_grade_sample, v.anim.actuator_val[0], a0.min_val, a0.max_val, manual_boom_cmd);
-            if (dt_vf::absf(manual_boom_cmd) < 0.05f && dt_vf::absf(grade_boom) > 1e-4f) {
-                v.controls.actuator_cmd[0] = grade_boom;
+            if (dt_vf::absf(grade_boom) > 1e-4f) {
+                v.controls.grade_follow_boom_cmd = grade_boom;
             }
         }
     } else if (is_trencher && dt_vf::tx240_cfg::kPartBoomAssembly < bp.arrangement.part_count) {
@@ -3731,10 +3778,26 @@ void poll_local_vehicle_controls(void* world, float dt) {
     if (bp.meta.has_cap(dt_vf::kCapBoomFloat) && !bp.meta.has_cap(dt_vf::kCapDepthHold)
         && act_pressed(dt_vf::BoomFloat, pad_act.boom_float)) {
         v.op.boom_float = v.op.boom_float ? 0u : 1u;
+        if (v.op.boom_float != 0u) {
+            v.op.grade_follow = 0u;
+            v.controls.grade_follow_boom_cmd = 0.0f;
+        }
+        set_toast(v.op.boom_float ? "Boom Float: ON" : "Boom Float: OFF");
     }
     if (bp.meta.has_cap(dt_vf::kCapAutoLevel) && !is_trencher
         && act_pressed(dt_vf::AutoLevel, pad_act.auto_level)) {
         v.op.auto_level = v.op.auto_level ? 0u : 1u;
+    }
+    if (bp.meta.has_cap(dt_vf::kCapAutoLevel) && !is_trencher
+        && act_pressed(dt_vf::GradeFollow, is_skid && pad_act.grade_follow)) {
+        v.op.grade_follow = v.op.grade_follow ? 0u : 1u;
+        if (v.op.grade_follow != 0u) {
+            v.op.boom_float = 0u;
+            set_toast(g_last_grade_sample.valid ? "Grade Follow: ON" : "Grade Follow: ARMED (no grade)");
+        } else {
+            v.controls.grade_follow_boom_cmd = 0.0f;
+            set_toast("Grade Follow: OFF");
+        }
     }
     if (bp.meta.has_cap(dt_vf::kCapCabLift) && bp.cab_lift.enabled
         && act_pressed(dt_vf::CabLift, pad_act.cab_lift)) {
@@ -3829,13 +3892,46 @@ void poll_local_vehicle_controls(void* world, float dt) {
     g_farm_mouse_dx_accum = 0.0f;
     g_farm_mouse_dy_accum = 0.0f;
 
+    const bool boom_raise_custom_kb = vf_kb_is_custom_for_layout(dt_vf::BoomRaise, v.op.layout);
+    const bool boom_lower_custom_kb = vf_kb_is_custom_for_layout(dt_vf::BoomLower, v.op.layout);
+    const bool bkt_dump_custom_kb   = !is_trencher && vf_kb_is_custom_for_layout(dt_vf::BucketDump, v.op.layout);
+    const bool bkt_curl_custom_kb   = !is_trencher && vf_kb_is_custom_for_layout(dt_vf::BucketCurl, v.op.layout);
+
     const bool any_kb_input = kb.w || kb.s || kb.a || kb.d || kb.up || kb.down || kb.left || kb.right
         || kb.r || kb.e || kb.t || kb.g || kb.space || (latched != 0ull)
+        || (boom_raise_custom_kb && vf_eval_kb_down(dt_vf::BoomRaise, kbd, kcount, cur_mouse))
+        || (boom_lower_custom_kb && vf_eval_kb_down(dt_vf::BoomLower, kbd, kcount, cur_mouse))
+        || (bkt_dump_custom_kb && vf_eval_kb_down(dt_vf::BucketDump, kbd, kcount, cur_mouse))
+        || (bkt_curl_custom_kb && vf_eval_kb_down(dt_vf::BucketCurl, kbd, kcount, cur_mouse))
         || (dt_vf::absf(kb.mouse_dx) + dt_vf::absf(kb.mouse_dy) > 3.0f);
     if (pad.has_any_activity()) {
         g_last_input_was_gamepad = true;
     } else if (any_kb_input) {
         g_last_input_was_gamepad = false;
+    }
+
+    // When a player rebinds or clears Boom/Bucket KB slots, suppress only the overridden hardcoded
+    // layout defaults so unbound/rebound keys never leak phantom downward boom commands.
+    if (is_skid || is_trencher) {
+        const bool is_track_levers = (v.op.layout == dt_vf::SkidControlLayout::TrackLevers);
+        if (boom_raise_custom_kb) {
+            kb.r = false;
+            if (!is_track_levers) kb.up = false;
+            if (is_trencher) kb.kp8 = false;
+        }
+        if (boom_lower_custom_kb) {
+            if (is_track_levers) {
+                kb.u = false;
+            } else {
+                kb.down = false;
+                kb.e = false;
+            }
+            if (is_trencher) kb.kp2 = false;
+        }
+    }
+    if (is_skid) {
+        if (bkt_dump_custom_kb) { kb.right = false; kb.t = false; }
+        if (bkt_curl_custom_kb) { kb.left = false; kb.g = false; }
     }
 
     const dt_vf::MappedVehicleInputs mapped = dt_vf::map_vehicle_controls(is_skid, v.op.layout, kb, pad, is_trencher);
@@ -3870,18 +3966,34 @@ void poll_local_vehicle_controls(void* world, float dt) {
     v.controls.steer = mapped.steer_cmd;
     v.controls.handbrake = (mapped.handbrake > 0.05f || act_down(dt_vf::Handbrake, false)) ? 1.0f : 0.0f;
 
-    // Allow custom KB/Mouse rebinds for BoomRaise/Lower & BucketDump/Curl alongside layout presets
+    // Combine layout preset + custom KB/Mouse/Gamepad rebinds cleanly without leaking unbound defaults
     float eff_boom_cmd = mapped.boom_cmd;
-    if (dt_vf::absf(eff_boom_cmd) < 0.05f) {
-        const float custom_boom = (vf_eval_kb_down(dt_vf::BoomRaise, kbd, kcount, cur_mouse) ? 1.0f : 0.0f)
-            - (vf_eval_kb_down(dt_vf::BoomLower, kbd, kcount, cur_mouse) ? 1.0f : 0.0f);
-        if (dt_vf::absf(custom_boom) > 0.05f) eff_boom_cmd = custom_boom;
+    if (boom_raise_custom_kb || boom_lower_custom_kb) {
+        const float custom_boom_kb = (boom_raise_custom_kb && vf_eval_kb_down(dt_vf::BoomRaise, kbd, kcount, cur_mouse) ? 1.0f : 0.0f)
+            - (boom_lower_custom_kb && vf_eval_kb_down(dt_vf::BoomLower, kbd, kcount, cur_mouse) ? 1.0f : 0.0f);
+        eff_boom_cmd = dt_vf::clampf(eff_boom_cmd + custom_boom_kb, -1.0f, 1.0f);
+    }
+    if (vf_pad_is_custom(dt_vf::BoomRaise) || vf_pad_is_custom(dt_vf::BoomLower)) {
+        const float custom_boom_pad = (vf_pad_is_custom(dt_vf::BoomRaise) ? vf_eval_pad_custom_analog(dt_vf::BoomRaise, pad_axes, pad_btn_mask) : 0.0f)
+            - (vf_pad_is_custom(dt_vf::BoomLower) ? vf_eval_pad_custom_analog(dt_vf::BoomLower, pad_axes, pad_btn_mask) : 0.0f);
+        if (dt_vf::absf(custom_boom_pad) > 0.01f) {
+            eff_boom_cmd = dt_vf::clampf(eff_boom_cmd + custom_boom_pad, -1.0f, 1.0f);
+        }
     }
     float eff_bucket_cmd = mapped.bucket_cmd;
-    if (dt_vf::absf(eff_bucket_cmd) < 0.05f && !is_trencher) {
-        const float custom_bkt = (vf_eval_kb_down(dt_vf::BucketDump, kbd, kcount, cur_mouse) ? 1.0f : 0.0f)
-            - (vf_eval_kb_down(dt_vf::BucketCurl, kbd, kcount, cur_mouse) ? 1.0f : 0.0f);
-        if (dt_vf::absf(custom_bkt) > 0.05f) eff_bucket_cmd = custom_bkt;
+    if (!is_trencher) {
+        if (bkt_dump_custom_kb || bkt_curl_custom_kb) {
+            const float custom_bkt_kb = (bkt_dump_custom_kb && vf_eval_kb_down(dt_vf::BucketDump, kbd, kcount, cur_mouse) ? 1.0f : 0.0f)
+                - (bkt_curl_custom_kb && vf_eval_kb_down(dt_vf::BucketCurl, kbd, kcount, cur_mouse) ? 1.0f : 0.0f);
+            eff_bucket_cmd = dt_vf::clampf(eff_bucket_cmd + custom_bkt_kb, -1.0f, 1.0f);
+        }
+        if (vf_pad_is_custom(dt_vf::BucketDump) || vf_pad_is_custom(dt_vf::BucketCurl)) {
+            const float custom_bkt_pad = (vf_pad_is_custom(dt_vf::BucketDump) ? vf_eval_pad_custom_analog(dt_vf::BucketDump, pad_axes, pad_btn_mask) : 0.0f)
+                - (vf_pad_is_custom(dt_vf::BucketCurl) ? vf_eval_pad_custom_analog(dt_vf::BucketCurl, pad_axes, pad_btn_mask) : 0.0f);
+            if (dt_vf::absf(custom_bkt_pad) > 0.01f) {
+                eff_bucket_cmd = dt_vf::clampf(eff_bucket_cmd + custom_bkt_pad, -1.0f, 1.0f);
+            }
+        }
     }
     v.controls.actuator_cmd[0] = eff_boom_cmd;
     v.controls.actuator_cmd[1] = is_trencher ? 0.0f : eff_bucket_cmd;
@@ -3997,8 +4109,10 @@ void update_local_vehicle_camera(DtCamera* camera, float dt) {
     dt_vf::CameraPoseOut pose{};
     if (is_chase) {
         if (dt > 0.0f && !ui_wants_mouse && !farm_mouse_tool) {
+            // Vanilla Dirt Town parity: chase orbit holds chosen angle indefinitely while stopped
+            // or driving (RMB is Bucket Dump on S70; never auto-recenter unless explicitly requested).
             dt_vf::step_chase_orbit_input(g_cam_rig, dyaw_rad, dpitch_rad, wheel,
-                                          v.current_speed_mps, g_mouse_rmb_down, dt, look_active);
+                                          v.current_speed_mps, false, dt, look_active, false);
         }
         // First pass without ground clamp (on a scratch copy) to query terrain directly beneath camera position
         const float aim_h = dt_vf::clampf(cam_def.chase_height_m * 0.68f, 0.85f, 2.80f);
@@ -5207,17 +5321,7 @@ void draw_vf_hud() {
 
     const auto& v = g_vf.vehicles[dslot];
     const auto& bp = g_vf.blueprints[v.blueprint_idx];
-    dt_vf::build_vehicle_hud_model(v, bp, g_last_input_was_gamepad, g_hud_vm);
-    if (g_last_grade_sample.valid
-        && (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact") || dt_vf::cstr_eq(bp.id, "dt_trencher_tx240"))) {
-        dt_vf::format_grade_cut_fill_text(g_last_grade_sample, g_hud_line0, sizeof(g_hud_line0));
-        const dt_vf::VfHudBadgeTone gtone = (g_last_grade_sample.status == 0)
-            ? dt_vf::VfHudBadgeTone::Good
-            : ((g_last_grade_sample.status > 0) ? dt_vf::VfHudBadgeTone::Active : dt_vf::VfHudBadgeTone::Warn);
-        const char* ghint = (g_last_input_was_gamepad && dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact"))
-            ? "LB+D-L/R" : ", / .";
-        dt_vf::vf_hud_add_status(g_hud_vm, "GRADE", g_hud_line0, ghint, gtone);
-    }
+    dt_vf::build_vehicle_hud_model(v, bp, g_last_input_was_gamepad, g_hud_vm, &g_last_grade_sample);
 
     struct HudMeasureCtx { float fs; };
     HudMeasureCtx mctx{fs};

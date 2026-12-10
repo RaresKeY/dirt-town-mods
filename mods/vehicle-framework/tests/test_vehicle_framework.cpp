@@ -1352,13 +1352,13 @@ int main() {
             dt_vf::VehicleOperatorState op_in{}, op_out{};
             op_in.tyre_pressure_idx = 2u; op_in.light_mode = 2u; op_in.wiper_mode = 1u;
             op_in.lap_bar_up_target = 1u; op_in.door_open_target = 1u; op_in.boom_float = 1u;
-            op_in.auto_level = 0u; op_in.speed_range_idx = 2u; op_in.roof_lightbar_on = 1u;
+            op_in.auto_level = 0u; op_in.grade_follow = 1u; op_in.speed_range_idx = 2u; op_in.roof_lightbar_on = 1u;
             const uint16_t packed = dt_vf::pack_operator_bits(op_in, true);
             bool out_winch = false;
             assert(dt_vf::unpack_operator_bits(packed, op_out, &out_winch));
             assert(op_out.tyre_pressure_idx == 2u && op_out.light_mode == 2u && op_out.wiper_mode == 1u);
             assert(op_out.lap_bar_up_target == 1u && op_out.door_open_target == 1u && op_out.boom_float == 1u);
-            assert(op_out.auto_level == 0u && op_out.speed_range_idx == 2u && op_out.roof_lightbar_on == 1u && out_winch);
+            assert(op_out.auto_level == 0u && op_out.grade_follow == 1u && op_out.speed_range_idx == 2u && op_out.roof_lightbar_on == 1u && out_winch);
 
             // Save/load operator bits + legacy v2 zero-bits door restoration + immediate articulation pose!
             static dt_vf::VehicleFrameworkWorld w_sv{}, w_ld{};
@@ -5148,6 +5148,346 @@ int main() {
         }
 
         std::printf("[PASS] Vanilla-matched seat-driven engine start/stop, cold spawn, flood shutoff, smooth coast-down & 16p replication\n");
+    }
+
+    // 42) S70 Boom Priority / Float / Grade-Follow / Auto-Level Decoupling & Vanilla Chase/Cab Camera Parity
+    {
+        auto flat_10 = [](double, double, float, void*) -> float { return 10.0f; };
+        auto dry_water = [](double, double, float, void*) -> float { return -50.0f; };
+
+        // 42a. Auto-Level enabled on a valid grade with grade_follow == 0:
+        //      raised boom holds steady (zero drop!) AND manual raise/lower still compensates bucket tilt.
+        {
+            auto bw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            bw->init_defaults();
+            const uint32_t su = bw->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            assert(bw->enter_seat(su, 0, false));
+            auto& sv = bw->vehicles[bw->find_vehicle_slot_by_uid(su)];
+            const auto& sbp = bw->blueprints[sv.blueprint_idx];
+            assert(sv.op.auto_level == 1u && sv.op.grade_follow == 0u && sv.op.boom_float == 0u);
+
+            // Settle vehicle and raise boom to mid-high height
+            sv.anim.actuator_val[0] = 0.65f;
+            sv.anim.actuator_val[1] = 0.59f;
+            sv.controls.actuator_cmd[0] = 0.0f;
+            // Even if a stale grade_follow_boom_cmd were present, grade_follow == 0 MUST ignore it!
+            sv.controls.grade_follow_boom_cmd = -0.80f;
+            for (int f = 0; f < 120; ++f) {
+                bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            }
+            assert(std::fabs(sv.anim.actuator_val[0] - 0.65f) < 1e-4f); // ZERO drop while auto_level=1, grade_follow=0!
+
+            // Manual raise with auto_level=1, grade_follow=0 -> boom rises AND bucket tilt compensates upward!
+            const float tilt_before_up = sv.anim.actuator_val[1];
+            const float boom_before_up = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = 1.0f;
+            sv.controls.actuator_cmd[1] = 0.0f;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(sv.anim.actuator_val[0] > boom_before_up + 0.20f);
+            assert(sv.anim.actuator_val[1] > tilt_before_up + 0.15f);
+
+            // Manual lower with auto_level=1, grade_follow=0 -> boom lowers AND bucket tilt compensates downward!
+            const float tilt_before_dn = sv.anim.actuator_val[1];
+            const float boom_before_dn = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = -1.0f;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(sv.anim.actuator_val[0] < boom_before_dn - 0.20f);
+            assert(sv.anim.actuator_val[1] < tilt_before_dn - 0.15f);
+
+            // Release manual -> holds height cleanly
+            const float held_after_dn = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = 0.0f;
+            for (int f = 0; f < 60; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - held_after_dn) < 1e-4f);
+
+            // HUD readout vs armed Grade Hold distinction
+            dt_vf::GradeSampleResult g_cut{};
+            g_cut.valid = true; g_cut.status = 1; g_cut.cut_fill_m = 0.24f;
+            dt_vf::VfHudViewModel vm_readout{}, vm_armed_grade{}, vm_armed_nograde{};
+            dt_vf::build_vehicle_hud_model(sv, sbp, false, vm_readout, &g_cut);
+            assert(vm_readout.status_count == 8u);
+            assert(std::strcmp(vm_readout.status[7].label, "GRADE") == 0);
+            assert(std::strcmp(vm_readout.status[7].value, "CUT 0.24m") == 0);
+
+            sv.op.grade_follow = 1u;
+            dt_vf::build_vehicle_hud_model(sv, sbp, true, vm_armed_grade, &g_cut);
+            assert(vm_armed_grade.status_count == 8u);
+            assert(std::strcmp(vm_armed_grade.status[7].label, "GRADE HOLD") == 0);
+            assert(std::strcmp(vm_armed_grade.status[7].keycap, "LB+LS") == 0);
+
+            dt_vf::GradeSampleResult g_inv{};
+            dt_vf::build_vehicle_hud_model(sv, sbp, false, vm_armed_nograde, &g_inv);
+            assert(vm_armed_nograde.status_count == 8u);
+            assert(std::strcmp(vm_armed_nograde.status[7].label, "GRADE HOLD") == 0);
+            assert(std::strcmp(vm_armed_nograde.status[7].value, "ARMED") == 0);
+
+            // Gamepad LB+LS Click = grade_follow, bare LS Click = recenter_camera (strictly disjoint)
+            dt_vf::GamepadRawState p_prev{}, p_cur{};
+            p_prev.connected = true; p_prev.lb = true;
+            p_cur = p_prev; p_cur.ls_click = true;
+            const auto pa_chord = dt_vf::map_gamepad_actions(p_cur, p_prev, true, false);
+            assert(pa_chord.grade_follow && !pa_chord.recenter_camera);
+            p_prev.lb = false; p_cur.lb = false;
+            const auto pa_bare = dt_vf::map_gamepad_actions(p_cur, p_prev, true, false);
+            assert(!pa_bare.grade_follow && pa_bare.recenter_camera);
+        }
+
+        // 42b. Deliberate Grade Follow works when armed; full KB Raise (+1.0) AND light stick Raise (+0.08)
+        //      both immediately disarm grade_follow so releasing Raise holds height until explicitly re-armed.
+        {
+            auto gw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            gw->init_defaults();
+            const uint32_t su = gw->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            assert(gw->enter_seat(su, 0, false));
+            auto& sv = gw->vehicles[gw->find_vehicle_slot_by_uid(su)];
+            const auto& sbp = gw->blueprints[sv.blueprint_idx];
+            const auto& a0 = sbp.anim_rig.actuators[0];
+
+            sv.anim.actuator_val[0] = 0.70f;
+            sv.op.grade_follow = 1u;
+            sv.op.boom_float = 0u;
+            sv.op.auto_level = 1u;
+
+            // Active Grade Follow tracks target grade downward smoothly when armed
+            dt_vf::GradeSampleResult g_hi{};
+            g_hi.valid = true;
+            g_hi.cut_fill_m = 0.45f; // Edge above grade -> lower command < 0
+            for (int f = 0; f < 25; ++f) {
+                sv.controls.actuator_cmd[0] = 0.0f;
+                sv.controls.grade_follow_boom_cmd = dt_vf::compute_s70_grade_follow_boom_cmd(
+                    g_hi, sv.anim.actuator_val[0], a0.min_val, a0.max_val, sv.controls.actuator_cmd[0]);
+                assert(sv.controls.grade_follow_boom_cmd < -0.50f);
+                gw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            }
+            assert(sv.anim.actuator_val[0] < 0.60f && sv.op.grade_follow == 1u);
+
+            // Full KB Raise (+1.0) disarms grade_follow immediately, moves UP, and releasing holds height!
+            const float boom_pre_kb = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = 1.0f;
+            sv.controls.grade_follow_boom_cmd = -0.80f;
+            for (int f = 0; f < 20; ++f) gw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(sv.op.grade_follow == 0u);
+            assert(sv.controls.grade_follow_boom_cmd == 0.0f);
+            assert(sv.anim.actuator_val[0] > boom_pre_kb + 0.12f);
+            const float held_after_kb = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = 0.0f;
+            for (int f = 0; f < 120; ++f) gw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - held_after_kb) < 1e-4f);
+
+            // Re-arm Grade Follow, then push light analog stick Raise (+0.08): MUST disarm & raise & hold!
+            sv.op.grade_follow = 1u;
+            sv.controls.grade_follow_boom_cmd = -0.75f;
+            const float boom_pre_light = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = 0.08f;
+            for (int f = 0; f < 30; ++f) gw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(sv.op.grade_follow == 0u);
+            assert(sv.controls.grade_follow_boom_cmd == 0.0f);
+            assert(sv.anim.actuator_val[0] > boom_pre_light + 0.015f); // Strictly upward, never dropped!
+            const float held_after_light = sv.anim.actuator_val[0];
+            sv.controls.actuator_cmd[0] = 0.0f;
+            for (int f = 0; f < 120; ++f) gw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - held_after_light) < 1e-4f);
+        }
+
+        // 42c. Deliberate Boom Float works when armed; light Raise (+0.06, +0.08, +0.12) moves UPWARD
+        //      (never inverted to -0.35f!), immediately cancels boom_float, and holds height on release.
+        {
+            auto fw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            fw->init_defaults();
+            const uint32_t su = fw->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            assert(fw->enter_seat(su, 0, false));
+            auto& sv = fw->vehicles[fw->find_vehicle_slot_by_uid(su)];
+
+            // Armed Boom Float off ground lowers smoothly
+            sv.anim.actuator_val[0] = 0.70f;
+            sv.op.boom_float = 1u;
+            sv.controls.actuator_cmd[0] = 0.0f;
+            for (int f = 0; f < 40; ++f) fw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(sv.anim.actuator_val[0] < 0.62f && sv.op.boom_float == 1u);
+
+            // Light analog/mouse Raise (+0.06, +0.08, +0.12) MUST move UPWARD on very first tick & disarm Float!
+            for (float light_raise : {0.06f, 0.08f, 0.12f}) {
+                sv.anim.actuator_val[0] = 0.55f;
+                sv.last_tool_contact_pen_m = 0.0f;
+                sv.op.boom_float = 1u;
+                sv.controls.actuator_cmd[0] = light_raise;
+                fw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+                assert(sv.op.boom_float == 0u);
+                assert(sv.last_eff_actuator_cmd[0] > 0.0f);
+                assert(sv.anim.actuator_val[0] > 0.55f); // Moved UPWARD on tick 1, never dropped!
+                for (int f = 0; f < 29; ++f) fw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+                const float held_after = sv.anim.actuator_val[0];
+                assert(held_after > 0.55f + light_raise * 0.20f);
+                sv.controls.actuator_cmd[0] = 0.0f;
+                for (int f = 0; f < 120; ++f) fw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+                assert(std::fabs(sv.anim.actuator_val[0] - held_after) < 1e-4f);
+            }
+
+            // exit_seat clears boom_float and grade_follow
+            sv.op.boom_float = 1u;
+            sv.op.grade_follow = 1u;
+            assert(fw->exit_seat(su, 0, false));
+            assert(sv.op.boom_float == 0u && sv.op.grade_follow == 0u);
+        }
+
+        // 42d. Save restore with boom_float=1 & auto_level=1 (for BOTH lap_bar_up_target=0 and =1):
+        //      unoccupied vehicle holds raised boom with zero drop, lap_bar/hydraulics_interlocked snap
+        //      immediately, and boarding disarms boom_float & grade_follow while preserving auto_level.
+        for (uint8_t lap_up : {uint8_t{0u}, uint8_t{1u}}) {
+            auto w_save = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            auto w_load = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            w_save->init_defaults();
+            w_load->init_defaults();
+            const uint32_t su = w_save->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            auto& sv = w_save->vehicles[w_save->find_vehicle_slot_by_uid(su)];
+            sv.anim.actuator_val[0] = 0.72f;
+            sv.op.boom_float = 1u;
+            sv.op.auto_level = 1u;
+            sv.op.grade_follow = 1u;
+            sv.op.lap_bar_up_target = lap_up;
+
+            auto snap_out = std::make_unique<dt_vf::VfSaveSnapshot>();
+            auto snap_in  = std::make_unique<dt_vf::VfSaveSnapshot>();
+            std::vector<uint8_t> blob(dt_vf::kVfSaveIoBufCap);
+            w_save->export_save_snapshot(0xA1B2C3D4u, *snap_out);
+            const size_t nb = dt_vf::serialize_vf_save(*snap_out, blob.data(), blob.size());
+            assert(nb > 0u && dt_vf::deserialize_vf_save(blob.data(), nb, 0xA1B2C3D4u, *snap_in));
+            assert(w_load->import_save_snapshot(*snap_in, flat_10, nullptr) == 1u);
+
+            auto& lv = w_load->vehicles[w_load->find_vehicle_slot_by_uid(su)];
+            assert(lv.auth.driver_slot < 0);
+            assert(lv.op.boom_float == 1u && lv.op.auto_level == 1u && lv.op.grade_follow == 1u);
+            assert(lv.op.hydraulics_interlocked == lap_up);
+            if (lap_up != 0u) assert(lv.op.lap_bar_rad > 1.0f);
+            else assert(lv.op.lap_bar_rad == 0.0f);
+
+            // Step 2 full seconds unattended -> raised boom holds exact height with ZERO drop!
+            lv.controls.grade_follow_boom_cmd = -0.80f;
+            for (int f = 0; f < 120; ++f) w_load->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(lv.anim.actuator_val[0] - 0.72f) < 1e-4f);
+
+            // Boarding seat 0 disarms stale boom_float & grade_follow while preserving auto_level!
+            assert(w_load->enter_seat(su, 0, false));
+            assert(lv.op.boom_float == 0u && lv.op.grade_follow == 0u && lv.op.auto_level == 1u);
+            for (int f = 0; f < 120; ++f) w_load->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(lv.anim.actuator_val[0] - 0.72f) < 1e-4f);
+        }
+
+        // 42e. BICS lap-bar interlock blocks manual boom, Boom Float, AND Grade Follow completely.
+        {
+            auto bw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            bw->init_defaults();
+            const uint32_t su = bw->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.12, 0.0}, 0.0f, false, false);
+            assert(bw->enter_seat(su, 0, false));
+            auto& sv = bw->vehicles[bw->find_vehicle_slot_by_uid(su)];
+            sv.anim.actuator_val[0] = 0.50f;
+            sv.op.lap_bar_up_target = 1u;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(sv.op.hydraulics_interlocked == 1u);
+            const float locked_boom = sv.anim.actuator_val[0];
+
+            // Manual raise & lower blocked
+            sv.controls.actuator_cmd[0] = 1.0f;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - locked_boom) < 1e-4f);
+            sv.controls.actuator_cmd[0] = -1.0f;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - locked_boom) < 1e-4f);
+
+            // Boom Float blocked
+            sv.controls.actuator_cmd[0] = 0.0f;
+            sv.op.boom_float = 1u;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - locked_boom) < 1e-4f);
+
+            // Grade Follow blocked
+            sv.op.boom_float = 0u;
+            sv.op.grade_follow = 1u;
+            sv.controls.grade_follow_boom_cmd = -0.85f;
+            for (int f = 0; f < 30; ++f) bw->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+            assert(std::fabs(sv.anim.actuator_val[0] - locked_boom) < 1e-4f);
+        }
+
+        // 42f. Vanilla Dirt Town Camera Parity: Chase camera holds chosen yaw & elevation for 5.0 s across
+        //      ALL speeds (0, Creep 1.26, Work 2.45, Travel 3.60, Reverse 3.00/-3.00, Baja 25.0 m/s);
+        //      Cab holds chosen look stopped & driving; Cutting-Edge/Rear hold authored angles;
+        //      explicit CameraRecenter snaps behind immediately.
+        {
+            const dt_vf::Mat3 id_basis = dt_vf::quat_to_mat3(dt_vf::quat_identity());
+            const float test_speeds[] = {0.0f, 1.26f, 2.45f, 3.60f, 3.00f, -3.00f, 25.0f};
+            for (float spd : test_speeds) {
+                dt_vf::VehicleCameraRigState rig{};
+                rig.reset_for_boarding();
+                // Pan mouse/stick look off-center in both yaw & pitch
+                dt_vf::step_chase_orbit_input(rig, 0.85f, 0.22f, 0.0f, spd, false, 1.0f / 60.0f, true);
+                const float chosen_yaw  = rig.chase_yaw_offset;
+                const float chosen_elev = rig.chase_elev_rad;
+                assert(std::fabs(chosen_yaw - 0.85f) < 1e-4f);
+                assert(std::fabs(chosen_elev - (0.30f - 0.22f)) < 1e-4f);
+
+                // Release look input and drive for 5.0 seconds (300 frames at 60 Hz)
+                dt_vf::Vec3d vpos{0.0, 10.0, 0.0};
+                const dt_vf::Vec3 vvel{0.0f, 0.0f, spd};
+                dt_vf::CameraPoseOut last_pose{};
+                for (int f = 0; f < 300; ++f) {
+                    vpos.z += static_cast<double>(spd) * (1.0 / 60.0);
+                    dt_vf::step_chase_orbit_input(rig, 0.0f, 0.0f, 0.0f, std::fabs(spd), false, 1.0f / 60.0f, false);
+                    last_pose = dt_vf::solve_chase_camera_pose_smooth(
+                        vpos, id_basis, 5.4f, 1.25f, 66.0f, rig, 1.0f / 60.0f, 10.0f, true, vvel);
+                }
+                assert(std::fabs(rig.chase_yaw_offset - chosen_yaw) < 1e-5f);
+                assert(std::fabs(rig.chase_elev_rad - chosen_elev) < 1e-5f);
+                assert(std::fabs(dt_vf::wrap_pi(last_pose.yaw - (dt_vf::extract_horizontal_heading_yaw(id_basis) + chosen_yaw))) < 1e-3f);
+            }
+
+            // Cab camera holds chosen look stopped & driving; explicit CameraRecenter resets Chase & Cab!
+            dt_vf::VehicleCameraRigState cab_rig{};
+            cab_rig.reset_for_boarding();
+            dt_vf::step_chase_orbit_input(cab_rig, -0.70f, -0.18f, 0.0f, 3.60f, false, 1.0f / 60.0f, true);
+            dt_vf::step_cab_look_input(cab_rig, 0.62f, 0.14f);
+            const float cab_yaw0 = cab_rig.cab_look_yaw;
+            const float cab_pit0 = cab_rig.cab_look_pitch;
+            dt_vf::Vec3d cpos{0.0, 10.0, 0.0};
+            for (int f = 0; f < 300; ++f) {
+                if (f >= 150) cpos.z += 3.60 * (1.0 / 60.0);
+                dt_vf::step_cab_look_input(cab_rig, 0.0f, 0.0f);
+                const auto cp = dt_vf::solve_mounted_camera_pose(
+                    cpos, id_basis, {0.0f, 1.35f, 0.10f}, true, false, 70.0f, cab_rig, 0.0f, 1.0f / 60.0f);
+                assert(std::fabs(dt_vf::wrap_pi(cp.yaw - (dt_vf::extract_horizontal_heading_yaw(id_basis) + cab_yaw0))) < 1e-3f);
+            }
+            assert(std::fabs(cab_rig.cab_look_yaw - cab_yaw0) < 1e-5f);
+            assert(std::fabs(cab_rig.cab_look_pitch - cab_pit0) < 1e-5f);
+
+            // Cutting-edge & rear cameras ignore free-look and hold authored angles cleanly
+            auto s70_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+            dt_vf::init_skidsteer_blueprint(*s70_bp, false);
+            const float ce_pitch_def = s70_bp->camera_default_pitch(2u, dt_vf::kAutoMountedPitch);
+            const auto ce_pose = dt_vf::solve_mounted_camera_pose(
+                cpos, id_basis, {0.0f, 0.6f, 1.2f}, false, false, 68.0f, cab_rig, 0.0f, 1.0f / 60.0f, ce_pitch_def);
+            assert(std::fabs(ce_pose.pitch - ce_pitch_def) < 1e-4f);
+            assert(std::fabs(dt_vf::wrap_pi(ce_pose.yaw - dt_vf::extract_horizontal_heading_yaw(id_basis))) < 1e-4f);
+            const auto rear_pose = dt_vf::solve_mounted_camera_pose(
+                cpos, id_basis, {0.0f, 1.4f, -0.9f}, false, true, 72.0f, cab_rig, 0.0f, 1.0f / 60.0f);
+            assert(std::fabs(rear_pose.pitch - (-0.18f)) < 1e-4f);
+            assert(std::fabs(dt_vf::wrap_pi(rear_pose.yaw - dt_vf::wrap_pi(dt_vf::extract_horizontal_heading_yaw(id_basis) + dt_vf::kPi))) < 1e-4f);
+
+            // Explicit CameraRecenter snaps Chase behind & resets Cab look immediately
+            cab_rig.snap_chase_behind();
+            cab_rig.reset_cab_look();
+            assert(cab_rig.chase_yaw_offset == 0.0f && std::fabs(cab_rig.chase_elev_rad - 0.30f) < 1e-5f);
+            assert(cab_rig.cab_look_yaw == 0.0f && std::fabs(cab_rig.cab_look_pitch - dt_vf::kCabDefaultPitchRad) < 1e-5f);
+
+            // Opt-in allow_auto_recenter = true still gently recenters after cooldown when driving > 1.2 m/s
+            dt_vf::VehicleCameraRigState opt_rig{};
+            opt_rig.reset_for_boarding();
+            dt_vf::step_chase_orbit_input(opt_rig, 0.80f, 0.0f, 0.0f, 3.60f, false, 1.0f / 60.0f, true, true);
+            for (int f = 0; f < 240; ++f) {
+                dt_vf::step_chase_orbit_input(opt_rig, 0.0f, 0.0f, 0.0f, 3.60f, false, 1.0f / 60.0f, false, true);
+            }
+            assert(std::fabs(opt_rig.chase_yaw_offset) < 0.15f);
+        }
+
+        std::printf("[PASS] S70 boom priority / Float / Grade-Follow / Auto-Level decoupling & vanilla Chase/Cab camera parity\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

@@ -67,7 +67,8 @@ struct MappedVehicleInputs {
  *   - TX240: LB+D-Up = cab_lift, LB+D-Down = crumber_fold, LB+Y = safety_lock, LB+X = cab_door,
  *            LB+RB = wiper, LB+D-Right = horn, LB+D-Left = cycle_layout, Back = toggle_hud.
  *   - Baja:  LB+D-Up/Down = winch_reel (-1/+1), LB+RB = roof_lightbar, LB+A = tyre_pressure, D-Up (!LB) = low_range.
- *   - S70:   LB+X = cab_door, LB+Y = safety_lock, LB+RB = wiper, LB+D-Left/Right = grade_nudge (-1/+1), LB+A = tyre_pressure. */
+ *   - S70:   LB+X = cab_door, LB+Y = safety_lock, LB+RB = wiper, LB+LS Click = grade_follow,
+ *            LB+D-Left/Right = grade_nudge (-1/+1), LB+A = tyre_pressure. */
 struct VfPadActions {
     // Universal actions (all VF vehicles + on-foot boarding)
     bool enter_exit = false;        // Y tap (!LB)
@@ -95,6 +96,7 @@ struct VfPadActions {
     // S70 Skid-Steer specific
     bool boom_float = false;        // B (!LB) on S70
     bool auto_level = false;        // A (!LB) on S70
+    bool grade_follow = false;      // LB + LS Click on S70
     bool quick_attach = false;      // X (!LB) on S70
     float grade_nudge = 0.0f;       // [-1..+1] LB + D-Right (+1) / LB + D-Left (-1) on S70
 
@@ -154,6 +156,7 @@ inline VfPadActions map_gamepad_actions(
         a.handbrake_pressed = !lb && dl_edge;
         a.boom_float        = !lb && b_edge;
         a.auto_level        = !lb && a_edge;
+        a.grade_follow      =  lb && ls_edge;
         a.quick_attach      = !lb && x_edge;
         if (lb) {
             a.grade_nudge = (pad.dpad_right ? 1.0f : 0.0f) - (pad.dpad_left ? 1.0f : 0.0f);

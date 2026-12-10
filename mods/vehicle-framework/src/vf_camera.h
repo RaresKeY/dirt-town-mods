@@ -193,12 +193,16 @@ inline float extract_horizontal_heading_yaw(const Mat3& veh_basis, float fallbac
     return fallback_yaw;
 }
 
-/* Advance chase camera orbit state from look deltas + mouse wheel + cooldown-gated drive recenter. */
+/* Advance chase camera orbit state from look deltas + mouse wheel.
+ * Matches vanilla Dirt Town update_camera: holds chosen chase yaw & elevation indefinitely
+ * while stopped or driving (at any speed) until look input moves or explicit CameraRecenter
+ * calls snap_chase_behind(). Opt-in drive recenter only runs when allow_auto_recenter == true. */
 inline void step_chase_orbit_input(
     VehicleCameraRigState& st,
     float dyaw_rad, float dpitch_rad, float wheel_y,
     float veh_speed_mps, bool hold_free_orbit, float dt,
-    bool look_active = false
+    bool look_active = false,
+    bool allow_auto_recenter = false
 ) {
     const float safe_dt = (isfinite_f(dt) && dt > 0.0f) ? clampf(dt, 1e-5f, 0.1f) : 0.0f;
     const bool has_look = (absf(dyaw_rad) > 1e-5f || absf(dpitch_rad) > 1e-5f);
@@ -214,8 +218,8 @@ inline void step_chase_orbit_input(
     } else if (safe_dt > 0.0f) {
         if (st.chase_recenter_cooldown_s > 0.0f) {
             st.chase_recenter_cooldown_s = maxf(0.0f, st.chase_recenter_cooldown_s - safe_dt);
-        } else if (veh_speed_mps > 1.2f) {
-            // Gently recenter chase orbit behind vehicle while driving forward after look cooldown expires
+        } else if (allow_auto_recenter && veh_speed_mps > 1.2f) {
+            // Optional opt-in drive recenter (disabled by default to match vanilla Dirt Town)
             st.chase_yaw_offset = exp_smooth(st.chase_yaw_offset, 0.0f, 1.15f, safe_dt);
         }
     }

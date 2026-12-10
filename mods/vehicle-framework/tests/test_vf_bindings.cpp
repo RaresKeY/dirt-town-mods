@@ -30,7 +30,7 @@ void check(bool cond, const char* msg, int line) {
 #define CHECK(cond, msg) check((cond), (msg), __LINE__)
 
 // ----------------------------------------------------------------------------
-// 1. All 35 Defaults, Section Counts, Key IDs, and Masks
+// 1. All 36 Defaults, Section Counts, Key IDs, Conflict Checks, and Masks
 // ----------------------------------------------------------------------------
 void test_defaults_and_masks() {
     dt_vf::VfBindings b{};
@@ -51,10 +51,10 @@ void test_defaults_and_masks() {
         }
     }
     CHECK(sec_counts[dt_vf::SecGeneral]  == 11, "SecGeneral has 11 actions");
-    CHECK(sec_counts[dt_vf::SecLoader]   == 14, "SecLoader has 14 actions");
+    CHECK(sec_counts[dt_vf::SecLoader]   == 15, "SecLoader has 15 actions");
     CHECK(sec_counts[dt_vf::SecOffroad]  == 5,  "SecOffroad has 5 actions");
     CHECK(sec_counts[dt_vf::SecTrencher] == 5,  "SecTrencher has 5 actions");
-    CHECK(dt_vf::VfActionCount == 35, "Total VfActionCount == 35");
+    CHECK(dt_vf::VfActionCount == 36, "Total VfActionCount == 36");
 
     // Verify section titles
     CHECK(std::strcmp(dt_vf::vf_section_title(dt_vf::SecGeneral),  "MOD VEHICLES - GENERAL") == 0, "SecGeneral title");
@@ -104,6 +104,8 @@ void test_defaults_and_masks() {
     CHECK(b.actions[dt_vf::BoomFloat].pad[0]      == dt_vf::pad_btn(1),          "BoomFloat Pad = B");
     CHECK(b.actions[dt_vf::AutoLevel].kb[0]       == dt_vf::key_bind(13),        "AutoLevel KB = J");
     CHECK(b.actions[dt_vf::AutoLevel].pad[0]      == dt_vf::pad_btn(0),          "AutoLevel Pad = A");
+    CHECK(b.actions[dt_vf::GradeFollow].kb[0]     == dt_vf::key_bind(28),        "GradeFollow KB = Y");
+    CHECK(b.actions[dt_vf::GradeFollow].pad[0]    == dt_vf::pad_chord_btn(7),    "GradeFollow Pad = LB+LS Click");
     CHECK(b.actions[dt_vf::BicsLapBar].kb[0]      == dt_vf::key_bind(14),        "BicsLapBar KB = K");
     CHECK(b.actions[dt_vf::BicsLapBar].pad[0]     == dt_vf::pad_chord_btn(3),    "BicsLapBar Pad = LB+Y");
     CHECK(b.actions[dt_vf::QuickAttach].kb[0]     == dt_vf::key_bind(20),        "QuickAttach KB = Q");
@@ -147,8 +149,17 @@ void test_defaults_and_masks() {
     CHECK(dt_vf::pad_chord_btn(9).is_empty(), "pad_chord_btn(LB) rejected as kNoBind");
     CHECK(dt_vf::pad_chord_btn(15).is_empty(), "pad_chord_btn(15) rejected as kNoBind");
 
-    // Chord conflict mask contains X(2), Y(3), RB(10), DUp(11), DDown(12), DLeft(13), DRight(14)
-    const uint32_t expected_chords = (1u << 2) | (1u << 3) | (1u << 10)
+    // Verify GradeFollow defaults (Y / LB+LS Click) have zero conflict with any other action!
+    for (int i = 0; i < dt_vf::VfActionCount; ++i) {
+        if (i == dt_vf::GradeFollow) continue;
+        CHECK(b.actions[i].kb[0] != dt_vf::key_bind(28) && b.actions[i].kb[1] != dt_vf::key_bind(28),
+              "No other action uses Y (scancode 28)");
+        CHECK(b.actions[i].pad[0] != dt_vf::pad_chord_btn(7) && b.actions[i].pad[1] != dt_vf::pad_chord_btn(7),
+              "No other action uses LB+LS Click chord");
+    }
+
+    // Chord conflict mask contains X(2), Y(3), LS(7), RB(10), DUp(11), DDown(12), DLeft(13), DRight(14)
+    const uint32_t expected_chords = (1u << 2) | (1u << 3) | (1u << 7) | (1u << 10)
                                    | (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14);
     CHECK(b.pad_chord_mask == expected_chords, "pad_chord_mask matches default LB chords exactly");
 }
@@ -234,6 +245,39 @@ void test_chord_eval_and_edges() {
           "Simultaneous LB+Y fires BicsLapBar edge");
     CHECK(!b.was_pressed(dt_vf::BoardExit, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
           "Simultaneous LB+Y does not fire BoardExit edge");
+
+    // GradeFollow (LB+LS Click) vs CameraRecenter (bare LS Click): strictly disjoint & ghost-edge guarded!
+    prev_pad = dt_vf::GamepadRawState{};
+    prev_pad.connected = true;
+    pad = prev_pad;
+    pad.ls_click = true;
+    CHECK(b.was_pressed(dt_vf::CameraRecenter, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
+          "Bare LS Click fires CameraRecenter");
+    CHECK(!b.was_pressed(dt_vf::GradeFollow, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
+          "Bare LS Click does NOT fire GradeFollow");
+
+    prev_pad = dt_vf::GamepadRawState{};
+    prev_pad.connected = true;
+    prev_pad.lb = true;
+    pad = prev_pad;
+    pad.ls_click = true;
+    CHECK(b.was_pressed(dt_vf::GradeFollow, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
+          "LB+LS Click fires GradeFollow");
+    CHECK(!b.was_pressed(dt_vf::CameraRecenter, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
+          "LB+LS Click suppresses bare CameraRecenter");
+    // Releasing LB before releasing LS Click must not ghost-trigger CameraRecenter
+    prev_pad = pad;
+    pad.lb = false;
+    CHECK(!b.was_pressed(dt_vf::CameraRecenter, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
+          "Releasing LB while LS Click still held does NOT ghost-trigger CameraRecenter");
+    // Holding LS Click first then pressing LB must not misfire GradeFollow
+    prev_pad = dt_vf::GamepadRawState{};
+    prev_pad.connected = true;
+    prev_pad.ls_click = true;
+    pad = prev_pad;
+    pad.lb = true;
+    CHECK(!b.was_pressed(dt_vf::GradeFollow, kbd, prev_kbd, 512, 0u, 0u, pad, prev_pad),
+          "Holding LS Click then pressing LB does NOT misfire GradeFollow");
 
     // Non-chorded button A (AutoLevel) still works while holding LB!
     prev_pad = dt_vf::GamepadRawState{};
@@ -359,6 +403,8 @@ void test_toml_roundtrip() {
     orig.set_pad_bind(dt_vf::BucketDump, 0, dt_vf::pad_trig(5));
     orig.set_pad_bind(dt_vf::BucketCurl, 0, dt_vf::pad_trig(4));
     orig.set_pad_bind(dt_vf::CabDoor, 1, dt_vf::pad_chord_btn(0)); // LB+A
+    orig.set_kb_bind(dt_vf::GradeFollow, 1, dt_vf::key_bind(74)); // Home alt
+    orig.set_pad_bind(dt_vf::GradeFollow, 1, dt_vf::pad_chord_btn(8)); // LB+RS Click alt
     orig.set_pad_bind(dt_vf::ControlsHud, 0, dt_vf::pad_btn(6));   // Start
     orig.clear_pad_binds(dt_vf::DepthHold);
 
@@ -766,7 +812,7 @@ void test_paper_ui_and_capture() {
         const bool changed = dt_vf::draw_vf_controls_sections(ui_api, ctx, b, &g_test_coord_api);
         CHECK(!changed, "Idle draw returns changed == false");
         CHECK(mock.push_depth == 0, "push_id / pop_id balanced");
-        CHECK(mock.buttons.size() > 100u, "Rendered preset buttons + section headers + 35*6 bind/clear cells");
+        CHECK(mock.buttons.size() > 100u, "Rendered preset buttons + section headers + 36*6 bind/clear cells");
 
         // Every pair of buttons on the same horizontal row must be strictly non-overlapping!
         bool any_overlap = false;

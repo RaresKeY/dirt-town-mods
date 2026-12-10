@@ -573,13 +573,19 @@ void test_s70_grade_follow_convergence_and_override() {
         low.valid = true;
         low.cut_fill_m = -0.40f;
 
-        // Manual override yields immediately at |manual| >= 0.05.
-        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.05f) == 0.0f);
-        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad, -0.25f) == 0.0f);
+        // Manual override yields immediately on ANY deliberate Raise (> +0.01) or Lower (<= -0.05).
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.015f) == 0.0f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.04f)  == 0.0f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.08f)  == 0.0f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.12f)  == 0.0f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  1.00f)  == 0.0f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad, -0.05f)  == 0.0f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad, -0.25f)  == 0.0f);
         CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,
                                                 std::numeric_limits<float>::quiet_NaN()) == 0.0f);
-        // Tiny sub-deadzone manual noise (< 0.05) does not cancel auto-grade.
-        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.04f) < -0.50f);
+        // Tiny sub-deadzone neutral noise (<= +0.01 and > -0.05) does not cancel grade-follow.
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad,  0.005f) < -0.50f);
+        CHECK(compute_s70_grade_follow_boom_cmd(high, 0.30f, kMinBoomRad, kMaxBoomRad, -0.04f)  < -0.50f);
 
         // Inside deadband (<= 0.012 m) returns exact 0.0f (zero chatter).
         GradeSampleResult on_grade{};

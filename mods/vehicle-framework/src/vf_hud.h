@@ -12,6 +12,7 @@
  * Generalized across ALL vehicle-framework blueprints (S70 Skid-Steer, Baja Buggy, and third-party packs).
  */
 
+#include "vf_grade_grid.h"
 #include "vf_math.h"
 #include "vf_world.h"
 #include <stdint.h>
@@ -189,7 +190,8 @@ inline void build_vehicle_hud_model(
     const VehicleInstance& v,
     const VehicleBlueprint& bp,
     bool use_gamepad_prompts,
-    VfHudViewModel& out
+    VfHudViewModel& out,
+    const GradeSampleResult* grade = nullptr
 ) {
     __builtin_memset(&out, 0, sizeof(out));
     const bool is_skid     = cstr_eq(bp.id, "dt_skidsteer_compact");
@@ -297,6 +299,22 @@ inline void build_vehicle_hud_model(
         }
         add_status("TYRES", tyre_val, use_gamepad_prompts ? "LB+A" : "P", VfHudBadgeTone::Normal);
 
+        if (grade && grade->valid) {
+            char grade_val[28]{};
+            format_grade_cut_fill_text(*grade, grade_val, sizeof(grade_val));
+            const VfHudBadgeTone gtone = (grade->status == 0)
+                ? VfHudBadgeTone::Good
+                : ((grade->status > 0) ? VfHudBadgeTone::Active : VfHudBadgeTone::Warn);
+            add_status(v.op.grade_follow ? "GRADE HOLD" : "GRADE",
+                       grade_val,
+                       use_gamepad_prompts ? "LB+LS" : "Y / ,.",
+                       gtone);
+        } else if (v.op.grade_follow != 0u) {
+            add_status("GRADE HOLD", "ARMED",
+                       use_gamepad_prompts ? "LB+LS" : "Y",
+                       VfHudBadgeTone::Active);
+        }
+
         // Bottom-Right Vanilla Dozer Controls Card
         cstr_copy(out.controls_title, sizeof(out.controls_title),
                   use_gamepad_prompts ? "CONTROLS  [PAD]" : "CONTROLS  [KB+M]");
@@ -315,8 +333,9 @@ inline void build_vehicle_hud_model(
                 add_ctrl("Boom / Bucket",  "LB + RS");
             }
             add_ctrl("Float / Level",     "B  /  A");
+            add_ctrl("Grade Hold / Nudge","LB+LS / LB+D-L/R");
             add_ctrl("Brake / Horn",      "D-L  /  D-R");
-            add_ctrl("Range / Grade",     "D-U/D / LB+D-L/R");
+            add_ctrl("Range / Recenter",  "D-U/D / LS Clk");
             add_ctrl("Door / BICS / Wpr", "LB+X / Y / RB");
             add_ctrl("Cam / Tool / Exit", "RS / X / Y");
         } else {
@@ -333,7 +352,7 @@ inline void build_vehicle_hud_model(
                 add_ctrl("Boom Lift",      "Up Dn / R E");
                 add_ctrl("Bucket Tilt",    "T G / Left/Right / LMB RMB");
             }
-            add_ctrl("Grade Nudge",       ", / .");
+            add_ctrl("Grade Hold / Nudge","Y / , .");
             add_ctrl("Range / Brake",     "1 2 3 / Space");
             add_ctrl("Float / Level",     "N / J");
             add_ctrl("Door / BICS / Wpr", "O / K / I");
@@ -406,6 +425,16 @@ inline void build_vehicle_hud_model(
         add_status("LOAD", load_val, load_key, load_tone);
 
         vf_hud_add_lights_badge(out, v, cap_flags, use_gamepad_prompts ? "X" : "L");
+
+        if (grade && grade->valid) {
+            char grade_val[28]{};
+            format_grade_cut_fill_text(*grade, grade_val, sizeof(grade_val));
+            const VfHudBadgeTone gtone = (grade->status == 0)
+                ? VfHudBadgeTone::Good
+                : ((grade->status > 0) ? VfHudBadgeTone::Active : VfHudBadgeTone::Warn);
+            add_status(v.trencher.depth_hold_enabled ? "GRADE HOLD" : "GRADE",
+                       grade_val, ", / .", gtone);
+        }
 
         cstr_copy(out.controls_title, sizeof(out.controls_title),
                   use_gamepad_prompts ? "CONTROLS  [PAD]" : "CONTROLS  [KB+M]");

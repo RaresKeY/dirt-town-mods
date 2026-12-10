@@ -5,7 +5,7 @@
  *   - 5 Dirt Town-inspired control layouts (ClassicKb, FarmSimMouse, TrackLevers, PadHoldLb, DualStickIso)
  *   - 3 hydrostatic speed ranges (Creep 35% / Work 68% / Travel 100%)
  *   - 3 live tyre-pressure presets (310 / 220 / 140 kPa on S70; 115 / 85 / 160 kPa on Baja Buggy)
- *   - Boom float (N), Auto-level (J), Grade nudge (,/.), BICS lap-bar safety interlock (K),
+ *   - Boom float (N), Auto-level (J), Grade follow (Y), Grade nudge (,/.), BICS lap-bar safety interlock (K),
  *     Cab door (O), Wiper (I), Work lights & amber beacon (L), Quick-Attach (Q), Horn (M)
  *   - Coaxial hydraulic cylinder & cab linkage posing applied cleanly on top of ArrangementPose
  */
@@ -84,6 +84,7 @@ struct VehicleOperatorState {
     uint8_t wiper_mode = 0u;
     uint8_t boom_float = 0u;
     uint8_t auto_level = 0u;
+    uint8_t grade_follow = 0u;
     uint8_t door_open_target = 0u;
     uint8_t lap_bar_up_target = 0u;
     uint8_t hydraulics_interlocked = 0u;
@@ -118,6 +119,7 @@ struct VehicleOperatorState {
         wiper_mode = 0u;
         boom_float = 0u;
         auto_level = 1u;
+        grade_follow = 0u;
         door_open_target = 0u;
         lap_bar_up_target = 0u;
         hydraulics_interlocked = 0u;

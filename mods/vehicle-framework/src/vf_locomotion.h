@@ -197,7 +197,8 @@ struct DriveControls {
     float brake = 0.0f;         /* [0..1] (or reverse when stopped) */
     float steer = 0.0f;         /* [-1..+1] left/right */
     float handbrake = 0.0f;     /* [0..1] */
-    float actuator_cmd[6] = {}; /* Lift/boom, bucket/chain, door, conveyor/aux, shift, safety lock */
+    float actuator_cmd[6] = {}; /* Raw manual operator cmds: lift/boom, bucket/chain, door, conveyor/aux, shift, safety lock */
+    float grade_follow_boom_cmd = 0.0f; /* Separate S70 grade-follow boom assist [-0.85..+0.85]; never overwrites actuator_cmd[0] */
     float winch_reel = 0.0f;    /* [-1..+1] */
     float signed_drive = 0.0f;  /* [-1..+1] continuous signed drive command when use_signed_drive != 0 */
     uint8_t reverse_gear = 0u;
