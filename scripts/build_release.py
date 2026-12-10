@@ -293,7 +293,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
     loader_dir = ROOT / "loader"
     for name in (
         "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
-        "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
+        "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     _add_loader_media_entries(loader_dir, entries)
@@ -896,7 +896,7 @@ def build_all_mods_bundle_zip(
     loader_dir = ROOT / "loader"
     for name in (
         "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
-        "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
+        "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     _add_loader_media_entries(loader_dir, entries)

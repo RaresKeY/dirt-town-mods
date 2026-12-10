@@ -118,17 +118,28 @@ def should_include_runtime_member(name: str, lock: dict) -> bool:
 
 
 def portable_cmd_launcher() -> bytes:
-    """ComfyUI-style Windows launcher: uses bundled isolated pythonw.exe for GUI, python.exe for CLI."""
+    """ComfyUI-style Windows launcher: pythonw.exe for GUI/file-drop, python.exe for CLI."""
     lines = [
         "@echo off",
         "setlocal",
         'cd /d "%~dp0"',
-        'if "%~1"=="" (',
-        '    if exist "%~dp0python\\pythonw.exe" (',
-        '        start "" "%~dp0python\\pythonw.exe" -I "%~dp0loader\\main.py"',
-        "        exit /b 0",
-        "    )",
-        ")",
+        'if "%~1"=="" goto gui',
+        'if /i "%~x1"==".zip" goto open_gui',
+        'if /i "%~x1"==".json" goto open_gui',
+        "goto cli",
+        ":gui",
+        'if not exist "%~dp0python\\pythonw.exe" goto cli',
+        'start "" "%~dp0python\\pythonw.exe" -I "%~dp0loader\\main.py"',
+        "exit /b 0",
+        ":open_gui",
+        'if not exist "%~dp0python\\pythonw.exe" goto open_cli',
+        'start "" "%~dp0python\\pythonw.exe" -I "%~dp0loader\\main.py" --open %*',
+        "exit /b 0",
+        ":open_cli",
+        'if not exist "%~dp0python\\python.exe" goto missing',
+        '"%~dp0python\\python.exe" -I "%~dp0loader\\main.py" --open %*',
+        "exit /b %errorlevel%",
+        ":cli",
         'if not exist "%~dp0python\\python.exe" goto missing',
         '"%~dp0python\\python.exe" -I "%~dp0loader\\main.py" %*',
         "exit /b %errorlevel%",
@@ -270,7 +281,7 @@ def build_portable_zip(
     loader_dir = ROOT / "loader"
     for fname in (
         "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
-        "ui.py", "ui_tk.py", "stock-files.sha256", "stock-files-27140130.sha256",
+        "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
     loader_media_dir = loader_dir / "media"
