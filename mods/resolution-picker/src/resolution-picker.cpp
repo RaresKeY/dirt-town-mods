@@ -115,6 +115,7 @@ using SdlLoadFileFn = void* (WIN_ABI *)(const char*, size_t*);
 using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
 using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
 
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
@@ -134,6 +135,12 @@ struct ResolutionBuildTable {
     uint32_t settings_call_site;
     uint32_t settings_call_target;
     uint32_t settings_fullscreen_offset;
+};
+
+constexpr ResolutionBuildTable kBuild27267753 = {
+    0x6F6870u, 0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
+    0x171B3F0u, 0x17ACCE0u, 0x17AD340u, 0x17BC1D0u, 0x171C620u,
+    0x8AE20u, 0xA7EDBFu, 0xA7DF40u, 0x11u,
 };
 
 constexpr ResolutionBuildTable kBuild27184849 = {
@@ -658,12 +665,15 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const ResolutionBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if ((api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha))
+        || (api->build_id && str_eq(api->build_id, "27267753"))) {
+        tbl = &kBuild27267753;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, "resolution-picker", "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
+        api->log(DT_LOG_WARN, "resolution-picker", "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
     g_settings_fullscreen_offset = tbl->settings_fullscreen_offset;

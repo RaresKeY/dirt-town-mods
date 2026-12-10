@@ -184,8 +184,8 @@ static_assert(sizeof(SdlGpuTextureSamplerBinding) == 16);
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
-// Both builds (27184849 and 27140130) consume only the first 7 args inside runFullscreenPass;
-// Win64 x64 is caller-cleanup so a 7-arg hook safely matches both callers without touching arg 8.
+// Builds 27267753, 27184849, and 27140130 consume only the first 7 args inside runFullscreenPass;
+// Win64 x64 is caller-cleanup so a 7-arg hook safely matches all callers without touching arg 8.
 using OutlinePassFn = void (WIN_ABI *)(void*, void*, void*, void*, const void*, uint32_t, void*);
 using GpuTimerBeginFn = bool (WIN_ABI *)(void* cmd, uint32_t scope);
 using GpuTimerEndFn = void (WIN_ABI *)(void* cmd);
@@ -222,6 +222,7 @@ using EndRenderPassFn = void (WIN_ABI *)(void* pass);
 using DestroyDeviceFn = void (WIN_ABI *)(void* device);
 
 constexpr char kTag[] = "outlines";
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
@@ -247,7 +248,7 @@ struct OutlineBuildTable {
     uint32_t outline_call_target;
     uint32_t gpu_timer_begin;
     uint32_t gpu_timer_end;
-    uint32_t sdl_thunk_delta;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t off_is_mirror_pass;
     uint32_t off_device_holder;
@@ -257,13 +258,23 @@ struct OutlineBuildTable {
     uint32_t off_point_sampler;
 };
 
+constexpr OutlineBuildTable kBuild27267753 = {
+    0x6F6870u, 0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
+    0x171B3F0u, 0x17ACCE0u, 0x17AD340u, 0x17BC1D0u, 0x171C620u,
+    0x1B710D8u, 0x1B72278u, 0x1B71450u, 0x1B71DE0u,
+    0xB99842u, 0xB99976u, 0xB9A3ABu, 0xB994E0u,
+    0x129A4E0u, 0x129A5F0u,
+    -0x53AE0, 0x8AE20u,
+    0xB78u, 0xB88u, 0xB98u, 0xBA0u, 0xBA8u, 0xBE8u,
+};
+
 constexpr OutlineBuildTable kBuild27184849 = {
     0x647610u, 0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
     0x17E2070u, 0x1873960u, 0x1873FC0u, 0x1882E50u, 0x17E32A0u,
     0x1B5E398u, 0x1B5F538u, 0x1B5E710u, 0x1B5F0A0u,
     0xC11602u, 0xC11736u, 0xC1216Bu, 0xC112A0u,
     0x13586E0u, 0x13587F0u,
-    0x73200u, 0x780E0u,
+    0x73200, 0x780E0u,
     0xB60u, 0xB70u, 0xB80u, 0xB88u, 0xB90u, 0xBD0u,
 };
 
@@ -273,7 +284,7 @@ constexpr OutlineBuildTable kBuild27140130 = {
     0x1AE62B8u, 0x1AE7458u, 0x1AE6630u, 0x1AE6FC0u,
     0xBCBD16u, 0xBCBE26u, 0xBCC84Fu, 0xBCB9C0u,
     0x12E56E0u, 0x12E57F0u,
-    0x0u, 0x0u,
+    0, 0x0u,
     0xB20u, 0xB28u, 0xB38u, 0xB40u, 0xB48u, 0xB88u,
 };
 
@@ -945,12 +956,15 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const OutlineBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if ((api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha))
+        || (api->build_id && str_eq(api->build_id, "27267753"))) {
+        tbl = &kBuild27267753;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
@@ -976,6 +990,7 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_slot_sdl_rename_path = static_cast<void* const*>(api->resolve_rva(tbl->slot_sdl_rename_path));
     g_slot_sdl_free = static_cast<void* const*>(api->resolve_rva(tbl->slot_sdl_free));
 
+    // sdl_thunk_delta is signed (negative on 27267753); modulo-2^32 conversion preserves exact RVA arithmetic.
     const uint32_t td = tbl->sdl_thunk_delta;
     const uint32_t sd = tbl->sdl_slot_delta;
     g_sdl_create_shader = reinterpret_cast<CreateShaderFn>(api->resolve_rva(0x135C1D0u + td));
