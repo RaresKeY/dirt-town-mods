@@ -1092,6 +1092,8 @@ def verify_disassembly_struct_contracts(
             "jph_bi_activate", "jph_bi_set_shape", "jph_bi_get_position",
             "jph_bi_get_rotation", "jph_bi_set_lin_ang_vel", "jph_bi_get_lin_ang_vel",
             "jph_bi_add_impulse_pt", "jph_bi_add_ang_impulse", "jph_offset_com_create",
+            "build_light_clusters_target", "wake_tree_on_roots",
+            "cut_tree_roots_through", "split_buck_log", "remove_whole_log",
         ):
             rva_val = int(vf_prof.get(fn_field, 0))  # type: ignore[arg-type]
             if rva_val != 0:
@@ -1176,6 +1178,77 @@ def verify_disassembly_struct_contracts(
             [
                 ("BodyID in (%rdx)", r"movl\s+\(%rdx\),\s*%eax"),
                 ("BodyID invalid check", r"cmpl\s+\$-0x1,\s*%eax"),
+            ],
+        )
+
+    # 24. Vehicle Framework Clustered Forward+ Lights_0 contract (buildLightClusters)
+    if vf_prof and "build_light_clusters_target" in vf_prof:
+        lamps_off = int(vf_prof["off_cluster_lamps"])  # type: ignore[arg-type]
+        cbuf_off = int(vf_prof["off_lights0_cbuf"])  # type: ignore[arg-type]
+        expect_dis(
+            f"Renderer::buildLightClusters cluster_lamps=+0x{lamps_off:X} Lights_0=+0x{cbuf_off:X}",
+            int(vf_prof["build_light_clusters_target"]),  # type: ignore[arg-type]
+            0x140,
+            [
+                (f"cluster_lamps.begin +0x{lamps_off:x}", rf"0x{lamps_off:x}\("),
+                (f"cluster_lamps.end +0x{lamps_off + 8:x}", rf"0x{lamps_off + 8:x}\("),
+                ("DtClusterLamp 0x30B stride divisor", r"0xaaaaaaaaaaaaaaab"),
+                (f"Lights_0.lampN +0x{cbuf_off:x}", rf"0x{cbuf_off:x}\("),
+                (f"Lights_0.lightCells +0x{cbuf_off + 0x1810:x}", rf"0x{cbuf_off + 0x1810:x}\("),
+                (f"Lights_0.lightIdx +0x{cbuf_off + 0x3C10:x}", rf"0x{cbuf_off + 0x3C10:x}\("),
+            ],
+        )
+
+    # 25. Vehicle Framework World::trees & TreeSpecies layout contracts
+    if vf_prof and "cut_tree_roots_through" in vf_prof:
+        wt_off = int(vf_prof["off_world_trees"])  # type: ignore[arg-type]
+        ws_off = int(vf_prof["off_world_species"])  # type: ignore[arg-type]
+        expect_dis(
+            f"World::wakeTreeOnRoots trees=+0x{wt_off:X} species=+0x{ws_off:X}",
+            int(vf_prof["wake_tree_on_roots"]),  # type: ignore[arg-type]
+            0x110,
+            [
+                ("Tree stride 0x2e0", r"\$0x2e0"),
+                (f"World::trees +0x{wt_off:x}", rf"0x{wt_off:x}\("),
+                ("TreeSpecies stride 0x138", r"\$0x138"),
+                (f"World::species +0x{ws_off:x}", rf"0x{ws_off:x}\("),
+            ],
+        )
+        expect_dis(
+            f"World::cutTreeRootsThrough trees=+0x{wt_off:X} torn=+0xF4 awake=+0x144",
+            int(vf_prof["cut_tree_roots_through"]),  # type: ignore[arg-type]
+            0x70,
+            [
+                ("Tree stride 0x2e0", r"\$0x2e0"),
+                (f"World::trees +0x{wt_off:x}", rf"0x{wt_off:x}\("),
+                ("Tree::torn +0xf4 = 1.0f", r"\$0x3f800000,\s*0xf4\("),
+                ("Tree::awake_on_roots +0x144", r"0x144\("),
+            ],
+        )
+        expect_dis(
+            f"World::splitBuckLog trees=+0x{wt_off:X} species=+0x{ws_off:X} is_log=+0xE1 log_t0/t1=+0xE4/+0xE8",
+            int(vf_prof["split_buck_log"]),  # type: ignore[arg-type]
+            0x90,
+            [
+                ("Tree stride 0x2e0", r"\$0x2e0"),
+                (f"World::trees +0x{wt_off:x}", rf"0x{wt_off:x}\("),
+                ("TreeSpecies stride 0x138", r"\$0x138"),
+                (f"World::species +0x{ws_off:x}", rf"0x{ws_off:x}\("),
+                ("Tree::is_log +0xe1", r"0xe1\("),
+                ("Tree::log_t0 +0xe4", r"0xe4\("),
+                ("Tree::log_t1 +0xe8", r"0xe8\("),
+            ],
+        )
+        expect_dis(
+            f"World::removeWholeLog trees=+0x{wt_off:X} species=+0x{ws_off:X} is_log=+0xE1",
+            int(vf_prof["remove_whole_log"]),  # type: ignore[arg-type]
+            0x90,
+            [
+                ("Tree stride 0x2e0", r"\$0x2e0"),
+                (f"World::trees +0x{wt_off:x}", rf"0x{wt_off:x}\("),
+                ("TreeSpecies stride 0x138", r"\$0x138"),
+                (f"World::species +0x{ws_off:x}", rf"0x{ws_off:x}\("),
+                ("Tree::is_log +0xe1", r"0xe1\("),
             ],
         )
 
@@ -1323,6 +1396,31 @@ def run_self_test() -> int:
         missing = sorted(expected_profiles - set(profiles.keys()))
         if missing:
             errs.append(f"Missing profiles for {build_id}: {missing}")
+        vf_prof = profiles.get(f"vehicle-framework:kBuild{build_id}")
+        if vf_prof:
+            req_vf_fields = (
+                "build_light_clusters_site", "build_light_clusters_target",
+                "off_cluster_lamps", "off_lights0_cbuf",
+                "off_world_trees", "off_world_species",
+                "wake_tree_on_roots", "cut_tree_roots_through",
+                "split_buck_log", "remove_whole_log",
+            )
+            missing_vf = [f for f in req_vf_fields if int(vf_prof.get(f, 0)) == 0]  # type: ignore[arg-type]
+            if missing_vf:
+                errs.append(f"Missing/zero VF fields for {build_id}: {missing_vf}")
+            else:
+                blc_site = int(vf_prof["build_light_clusters_site"])  # type: ignore[arg-type]
+                blc_tgt = int(vf_prof["build_light_clusters_target"])  # type: ignore[arg-type]
+                if not any(
+                    o.mod == "vehicle-framework"
+                    and o.kind == "hook_call"
+                    and o.rva == blc_site
+                    and o.expected_target == blc_tgt
+                    for o in ops
+                ):
+                    errs.append(
+                        f"Missing VF hook_call op for build_light_clusters_site 0x{blc_site:X}->0x{blc_tgt:X} ({build_id})"
+                    )
         if errs:
             print(f"[FAIL] self-test build {build_id}:")
             for e in errs:
