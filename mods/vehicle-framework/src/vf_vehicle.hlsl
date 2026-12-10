@@ -39,14 +39,25 @@ cbuffer LightPS : register(b0, space3)
     float4 sunColor;     // View::sun_0       (rgb = sun HDR color, w = night factor)
     float4 ambSky;       // View::ambSky_0    (rgb = sky ambient, w = ambient strength)
     float4 ambGround;    // View::ambGround_0 (rgb = ground ambient, w = ground_0.x fog density)
-    float4 skyHorizon;   // View::skyLow_0    (rgb = sky horizon, w = fxMode: 0=glass, 3=shadow)
+    float4 skyHorizon;   // View::skyLow_0    (rgb = sky horizon, w = fxMode: 0=glass, 2=beamCone, 3=shadow, 4=lensGlow)
     float4 skyZenith;    // View::skyHigh_0   (rgb = sky zenith, w = modVisualBoost [0=vanilla, 0.75=materials, 1.0=heavy-shaders])
     float4 machParam;    // View::mach_0      (x = specStrength, y = specPow, z = emissiveScale, w = alphaScale)
     float4 warmTint;     // View::warm_0      (rgb = warm sun-side tint, w = outlineNormalScale)
     float4 airTint;      // View::air_0       (rgb = atmosphere tint, w = cabFillBoost)
     float4 domeLightPos; // xyz = cab dome pos (cam-relative), w = domeEnergy
-    float4 paintTarget;  // rgb = active zone sRGB override, w = active weight [0..1]
+    float4 paintTarget;  // rgb = active zone sRGB override (or linear FX tint in ps_transparent modes 2/4), w = active weight [0..1]
     float4 paintDefault; // rgb = stock blueprint zone sRGB, w = mode (0=general, 1=wheelRimOnly)
+};
+
+// Exact Dirt Town clustered Forward+ Lights_0 cbuffer (0x5C10 = 23568 B; bound at PS slot 1 for ps_opaque)
+cbuffer Lights0 : register(b1, space3)
+{
+    float4 lampN;           // +0x0000: x=count (0..128), y=0, z=2.805156 (16/ln(300)), w=1.0 (nearZ)
+    float4 lampPos[128];    // +0x0010: xyz=cam-relative pos, w=range_m
+    float4 lampDir[128];    // +0x0810: xyz=unit aim dir (light-to-target), w=cos_outer
+    float4 lampCol[128];    // +0x1010: rgb=linear HDR color*intensity, w=cos_inner
+    uint4  lightCells[576]; // +0x1810: 16x9x16 packed (count_u8 << 16) | (offset_u16 & 0xFFFF)
+    uint4  lightIdx[512];   // +0x3C10: 8192 packed uint8 lamp indices (0..127)
 };
 
 struct VSInput
@@ -69,6 +80,7 @@ struct VSOutput
     float3 localPos  : TEXCOORD6;
     float3 localNrm  : TEXCOORD7;
     float2 partMeta  : TEXCOORD8; // x = world_y - veh_origin_y, y = wheel_rim_radius_m (0 if non-wheel)
+    float4 clipProj  : TEXCOORD9; // Pre-perspective-divide clip (x, y, z, w) for exact Lights_0 cluster lookup
 };
 
 static const float kPi = 3.14159265;
@@ -287,7 +299,9 @@ VSOutput vs_main(VSInput inp)
     float4 clip = mvp[0] * p_def.x;
     clip = mad(mvp[1], p_def.y, clip);
     clip = mad(mvp[2], p_def.z, clip);
-    o.clipPos = clip + mvp[3];
+    float4 clipOut = clip + mvp[3];
+    o.clipPos = clipOut;
+    o.clipProj = clipOut;
 
     float3 rel = model[0].xyz * p_def.x + model[1].xyz * p_def.y + model[2].xyz * p_def.z + model[3].xyz;
     float3 wn = normalize(model[0].xyz * n_def.x + model[1].xyz * n_def.y + model[2].xyz * n_def.z);
@@ -311,6 +325,52 @@ struct OpaqueOut
     float4 scene       : SV_Target0;
     float4 normalDepth : SV_Target1;
 };
+
+// Dirt Town clustered Forward+ dynamic light evaluation (16x9x16 log-Z grid, exact mesh_fs formula)
+float3 vfEvalClusteredLights(float3 relPos, float3 N, float4 clipProj)
+{
+    float3 lampAccum = float3(0.0, 0.0, 0.0);
+    float  nearZ     = max(lampN.w, 1e-3);
+    if (lampN.x <= 0.5 || clipProj.w < nearZ || lampN.z <= 0.01)
+    {
+        return lampAccum;
+    }
+
+    float2 ndc  = clipProj.xy / clipProj.w;
+    uint   cx   = (uint)clamp((ndc.x * 0.5 + 0.5) * 16.0, 0.0, 15.0);
+    uint   cy   = (uint)clamp((0.5 - ndc.y * 0.5) * 9.0, 0.0, 8.0);
+    uint   cz   = min(15u, (uint)(log2(max(clipProj.w / nearZ, 1.0)) * 0.69314718 * lampN.z));
+    uint   cell = ((cz * 9u + cy) << 4u) + cx;
+    uint   cVal = lightCells[cell >> 2u][cell & 3u];
+    uint   cOff = cVal & 0xFFFFu;
+    uint   cCnt = min(cVal >> 16u, 64u);
+
+    [loop]
+    for (uint li = 0u; li < cCnt; ++li)
+    {
+        uint slot = cOff + li;
+        if (slot >= 8192u) break;
+        uint word = lightIdx[slot >> 4u][(slot >> 2u) & 3u];
+        uint idx  = (word >> ((slot & 3u) * 8u)) & 0xFFu;
+        if (idx >= 128u) continue;
+
+        float4 lp = lampPos[idx];
+        float4 ld = lampDir[idx];
+        float4 lc = lampCol[idx];
+        float3 toL = lp.xyz - relPos;
+        float  d   = length(toL);
+        float3 lDir = toL / max(d, 1e-3);
+        float  atten = saturate(1.0 - d / max(lp.w, 1e-3));
+        float  spotDot = dot(-lDir, ld.xyz);
+        float  cone = (ld.w <= -0.99)
+            ? 1.0
+            : saturate((spotDot - ld.w) / max(lc.w - ld.w, 1e-4));
+        float  smoothCone = cone * cone * (3.0 - 2.0 * cone);
+        float  lNdotL = saturate(dot(N, lDir) * 0.7 + 0.3);
+        lampAccum += lc.rgb * (atten * atten * smoothCone * lNdotL);
+    }
+    return lampAccum;
+}
 
 OpaqueOut ps_opaque(VSOutput inp)
 {
@@ -531,7 +591,7 @@ OpaqueOut ps_opaque(VSOutput inp)
     }
 
     // -------------------------------------------------------------------------
-    // 4) Interior dome bounce, night dimming, work lights / beacons, & sky fog
+    // 4) Interior dome bounce, night dimming, dynamic Lights_0, emissive lamps & sky fog
     // -------------------------------------------------------------------------
     float3 toDome = domeLightPos.xyz - inp.relPos;
     float domeAtten = domeLightPos.w / (1.0 + dot(toDome, toDome) * 0.70);
@@ -539,16 +599,16 @@ OpaqueOut ps_opaque(VSOutput inp)
     col += base * isCab * airTint.w * 0.22;
 
     float nightDim = lerp(1.0, 0.28, saturate(sunColor.w) * (1.0 - 0.68 * isCab));
-    col *= nightDim;
+    float3 lampAccum = vfEvalClusteredLights(inp.relPos, N, inp.clipProj);
+    float3 dynSurf = lerp(base, max(base, float3(0.14, 0.15, 0.16)), surfMetal * 0.45);
+    float  dynVis  = lerp(0.35, 1.05, saturate(sunColor.w)) * lerp(1.0, 0.45, isCab);
+    col = col * nightDim + dynSurf * lampAccum * dynVis;
 
+    // Strictly gate lamp emissive on machParam.z so unpowered lenses stay genuinely dark/glassy at night
     if (machParam.z > 0.001)
     {
         float emBoost = max(emissiveRaw, 0.65);
         col += rawLin * emBoost * machParam.z * 2.4;
-    }
-    else if (emissiveRaw > 0.01)
-    {
-        col += rawLin * emissiveRaw * lerp(0.14, 0.75, saturate(sunColor.w));
     }
 
     float dist = length(inp.relPos);
@@ -571,6 +631,22 @@ float4 ps_transparent(VSOutput inp) : SV_Target0
 {
     float mode = skyHorizon.w;
 
+    // Mode 4: Soft radial lens glow / rotating beacon flash billboard sprite (unit quad localPos.xy in [-1..+1])
+    if (mode > 3.5)
+    {
+        float  r        = length(inp.localPos.xy);
+        float  radFade  = 1.0 - smoothstep(0.25, 1.0, r);
+        float  coreHot  = exp(-r * r * 6.5) * (1.0 - smoothstep(0.80, 1.0, r));
+        float  alpha    = saturate(inp.rgba.a * machParam.w * (radFade * 0.78 + coreHot * 0.35));
+        float3 baseLin  = srgbToLinear(inp.rgba.rgb);
+        float3 fxCol    = (paintTarget.w > 0.001)
+            ? lerp(baseLin, max(paintTarget.rgb, 0.0), saturate(paintTarget.w))
+            : baseLin;
+        float3 coreTint = lerp(fxCol, max(fxCol, float3(1.0, 0.96, 0.88)), coreHot * 0.45);
+        float3 col      = coreTint * max(machParam.z, 1.0);
+        return float4(max(col, 0.0), alpha);
+    }
+
     // Mode 3: Vertex-alpha elliptical ground contact shadow (authored per vehicle footprint in QH4M)
     if (mode > 2.5)
     {
@@ -578,12 +654,26 @@ float4 ps_transparent(VSOutput inp) : SV_Target0
         return float4(0.025, 0.032, 0.042, alpha);
     }
 
-    // Mode 0: Optical cab glass & windscreens with sky gradient, diagonal sweep & crisp Fresnel
-    float  modBoost = saturate(skyZenith.w);
     float3 N = normalize(inp.worldNrm);
     float3 V = normalize(-inp.relPos);
-    float  NdotV = max(abs(dot(N, V)), 0.04);
+    float  NdotVRaw = abs(dot(N, V));
     float3 base = srgbToLinear(inp.rgba.rgb);
+
+    // Mode 2: Fresnel-feathered volumetric headlight / worklight / beacon beam cone (matching qh400.hlsl)
+    if (mode > 1.5)
+    {
+        float  edgeFade = pow(saturate(NdotVRaw), 1.35);
+        float  alpha    = saturate(inp.rgba.a * machParam.w * edgeFade);
+        float3 fxCol    = (paintTarget.w > 0.001)
+            ? lerp(base, max(paintTarget.rgb, 0.0), saturate(paintTarget.w))
+            : base;
+        float3 col      = fxCol * max(machParam.z, 1.0);
+        return float4(max(col, 0.0), alpha);
+    }
+
+    // Mode 0: Optical cab glass & windscreens with sky gradient, diagonal sweep & crisp Fresnel
+    float  modBoost = saturate(skyZenith.w);
+    float  NdotV = max(NdotVRaw, 0.04);
 
     float3 L = normalize(sunDirInt.xyz);
     float3 H = normalize(L + V);

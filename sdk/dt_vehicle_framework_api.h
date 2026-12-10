@@ -21,8 +21,10 @@
 #ifdef __cplusplus
 extern "C" {
 #define DT_VF_ENUM_U32 : uint32_t
+#define DT_VF_DEFAULT_NULL = nullptr
 #else
 #define DT_VF_ENUM_U32
+#define DT_VF_DEFAULT_NULL
 #endif
 
 #define DT_VEHICLE_FRAMEWORK_SERVICE_NAME "dt.vehicle_framework"
@@ -80,6 +82,23 @@ typedef struct DtVfColorRgb {
     float g;
     float b;
 } DtVfColorRgb;
+
+/* Optional flags for DtVfDynamicLight::flags. */
+#define DT_VF_DYN_LIGHT_OMNI 0x01u /* Omnidirectional point light (cos_outer <= -0.99f) */
+#define DT_VF_DYN_LIGHT_HERO 0x02u /* High-priority occupied/hero emitter under 128-lamp cap */
+
+/* Dynamic world light submitted into Dirt Town's clustered Forward+ lighting pipeline (Lights_0). */
+typedef struct DtVfDynamicLight {
+    double world_pos[3]; /* World-space position in meters */
+    float world_dir[3];  /* Unit world aim direction (light-to-target) */
+    float color_rgb[3];  /* Linear HDR RGB color already scaled by intensity */
+    float range_m;       /* Attenuation radius in meters */
+    float cos_inner;     /* cos(inner_half_angle_rad); -1.0f for omnidirectional */
+    float cos_outer;     /* cos(outer_half_angle_rad); <= -0.99f (e.g. -1.1f) for omnidirectional */
+    uint8_t priority;    /* Culling priority (higher kept first under 128-lamp cap) */
+    uint8_t flags;       /* Optional DT_VF_DYN_LIGHT_* bitmask */
+    uint8_t pad[2];
+} DtVfDynamicLight;
 
 /* External vehicle plugin bridge callbacks (used by QH-400 Helicopter and future custom sim mods). */
 typedef struct DtVfExternalSimState {
@@ -221,6 +240,16 @@ typedef struct DtVehicleFrameworkApi {
     uint8_t (*get_attachment_summary)(uint32_t index, int32_t player_slot, DtVfAttachmentSummary* out_summary);
     uint8_t (*buy_attachment)(int32_t player_slot, const char* attachment_id, double* io_credits);
     uint8_t (*equip_attachment)(int32_t player_slot, uint32_t vehicle_instance_id, const char* attachment_id);
+
+    /* Optional v1.4 extension (check DT_VF_HAS_FIELD before calling):
+     * Submit per-frame external dynamic world lights (e.g., QH-400 searchlights, beacons, strobes)
+     * into the unified Dirt Town clustered Forward+ light collector. Replaces the previous batch
+     * for `source_id`; pass lights == NULL or count == 0 to clear `source_id`. Returns accepted count. */
+    uint32_t (*submit_external_dynamic_lights)(
+        const char* source_id,
+        const DtVfDynamicLight* lights,
+        uint32_t count
+    ) DT_VF_DEFAULT_NULL;
 } DtVehicleFrameworkApi;
 
 #define DT_VF_HAS_FIELD(api, field) \
@@ -232,6 +261,7 @@ typedef struct DtVehicleFrameworkApi {
 #define DT_VF_ATT_HAS_FIELD(reg, field) \
     ((reg) && (reg)->struct_size >= (offsetof(DtVfAttachmentRegistration, field) + sizeof((reg)->field)))
 
+#undef DT_VF_DEFAULT_NULL
 #undef DT_VF_ENUM_U32
 
 #ifdef __cplusplus

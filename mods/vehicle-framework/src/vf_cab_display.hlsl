@@ -1,4 +1,4 @@
-// Dirt Town Vehicle Framework — S70 Live Cab Instrumentation Shader (vf_cab_display.hlsl)
+// Dirt Town Vehicle Framework — Live Cab Instrumentation Shader (vf_cab_display.hlsl)
 //
 // Pure analytical vector/SDF SM 6.2 pixel shader rendering BOTH:
 //   - Panel 0 (Right A-Pillar Digital Operator Monitor):
@@ -6,7 +6,7 @@
 //       Hydraulic Pressure & Bucket Payload bars, live rotating Boom/Bucket Grade-Assist
 //       Pitch Horizon scope, and 5 lit OEM status annunciators (BICS / FLT / LVL / BRK / LGT).
 //   - Panel 1 (Left A-Pillar Illuminated Analog Gauge Pod):
-//       Aspect-true circular Tachometer (0..2600 RPM, 240-deg sweep, redline arc, sweeping needle),
+//       Aspect-true circular Tachometer (0..redline RPM, 250-deg sweep, redline arc, sweeping needle),
 //       Hydraulic Pressure dial (0..250 bar), and Coolant Temp / Fuel dual analog gauge.
 //
 // Shares vs_main vertex stream (rgba.rg = exact interpolated quad UV in [0..1]) and renders
@@ -14,11 +14,11 @@
 
 cbuffer CabDisplayPS : register(b0, space3)
 {
-    // x = rpm_norm [0..1], y = rpm_raw (0..2600 redline), z = speed_kmh (0..99), w = panel_mode (0=digital, 1=analog)
+    // x = rpm_norm [0..1], y = rpm_raw (0..redline), z = speed_kmh (0..99), w = panel_mode (0=digital, 1=analog)
     float4 disp0;
     // x = bucket_load_frac [0..1], y = hyd_pressure_norm [0..1], z = boom_norm [0..1], w = bucket_pitch_rad
     float4 disp1;
-    // x = range_idx (0,1,2), y = flags_mask (bits 0..7), z = fuel_frac [0..1], w = coolant_norm [0..1]
+    // x = range_idx (0,1,2), y = flags_mask (bits 0..7) | (redline_rpm_u14 << 8), z = fuel_frac [0..1], w = coolant_norm [0..1]
     float4 disp2;
     // x = backlight_gain, y = time_s, z = engine_running [0..1], w = aspect_ratio (w / h)
     float4 disp3;
@@ -36,6 +36,7 @@ struct VSOutput
     float3 localPos  : TEXCOORD6;
     float3 localNrm  : TEXCOORD7;
     float2 partMeta  : TEXCOORD8;
+    float4 clipProj  : TEXCOORD9;
 };
 
 struct OpaqueOut
@@ -45,7 +46,7 @@ struct OpaqueOut
 };
 
 static const float kPi = 3.14159265;
-static const float kS70RedlineRpm = 2600.0;
+static const float kDefaultRedlineRpm = 2600.0;
 
 float sdRoundBox(float2 p, float2 b, float r)
 {
@@ -264,8 +265,15 @@ OpaqueOut ps_cab_display(VSOutput inp)
     float  boomNorm  = saturate(disp1.z);
     float  bktPitch  = disp1.w;
     int    rangeIdx  = clamp((int)round(disp2.x), 0, 2);
-    uint   flags     = (uint)round(max(disp2.y, 0.0));
-    float  fuelFrac  = saturate(disp2.z);
+    uint   flags         = (uint)round(max(disp2.y, 0.0));
+    uint   redlinePacked = (flags >> 8u) & 0x3FFFu; // Optional bits 8..21: vehicle redline RPM (0 => fallback 2600)
+    float  redlineRpm    = (redlinePacked >= 500u)
+        ? clamp((float)redlinePacked, 500.0, 15000.0)
+        : ((rpmRaw > kDefaultRedlineRpm && rpmNorm > 0.05)
+            ? clamp(rpmRaw / max(rpmNorm, 0.25), kDefaultRedlineRpm, 15000.0)
+            : kDefaultRedlineRpm);
+    float  rpmScaleFrac  = saturate(rpmRaw / redlineRpm);
+    float  fuelFrac      = saturate(disp2.z);
     float  coolNorm  = saturate(disp2.w);
     float  backlight = max(disp3.x, 0.55);
     float  timeS     = disp3.y;
@@ -344,8 +352,8 @@ OpaqueOut ps_cab_display(VSOutput inp)
 
             // 4-Digit Live RPM Readout (v 0.57..0.73)
             float rpmDigCov = evalDigits4(uv, float2(0.125, 0.650), float2(0.072, 0.128), 0.016, rpmRaw, aa * 9.0);
-            float3 rpmCol = (rpmRaw > 2350.0) ? float3(1.15, 0.24, 0.16)
-                          : ((rpmRaw > 2000.0) ? float3(1.08, 0.76, 0.20) : float3(0.92, 0.98, 1.04));
+            float3 rpmCol = (rpmScaleFrac > 0.90) ? float3(1.15, 0.24, 0.16)
+                          : ((rpmScaleFrac > 0.77) ? float3(1.08, 0.76, 0.20) : float3(0.92, 0.98, 1.04));
             col = lerp(col, rpmCol * backlight, rpmDigCov);
 
             // 14-Segment RPM Bar Graph (v 0.45..0.53)
@@ -358,8 +366,8 @@ OpaqueOut ps_cab_display(VSOutput inp)
                 float segThr = (segIdx + 0.5) / 14.0;
                 float segBox = step(0.14, segFrac) * step(segFrac, 0.86)
                              * step(0.458, uv.y) * step(uv.y, 0.522);
-                // Unified 0..2600 RPM full scale (idle 950 RPM lights 5 crisp green bars matching analog tachometer)
-                float rpmBarFrac = saturate(rpmRaw / kS70RedlineRpm);
+                // Unified 0..redlineRpm full scale matching the analog tachometer
+                float rpmBarFrac = rpmScaleFrac;
                 bool litSeg = (segThr <= rpmBarFrac + 0.015);
                 float3 sCol = (segThr > 0.84) ? float3(1.10, 0.20, 0.14)
                             : ((segThr > 0.64) ? float3(1.05, 0.72, 0.14) : float3(0.18, 0.90, 0.48));
@@ -512,12 +520,14 @@ OpaqueOut ps_cab_display(VSOutput inp)
         float3 bicsLed = fBicsLock ? lerp(float3(0.55, 0.08, 0.06), float3(1.25, 0.16, 0.10), blink)
                                    : float3(0.16, 0.88, 0.42);
 
-        // 1. Main Analog Tachometer (0..2600 RPM unified with digital 14-segment bar, left-center)
-        float tachNorm = saturate(rpmRaw / kS70RedlineRpm);
+        // 1. Main Analog Tachometer (0..redlineRpm unified with digital 14-segment bar, left-center)
+        float tachNorm   = rpmScaleFrac;
+        int   tachMajors = (redlineRpm > 5000.0) ? 9 : ((redlineRpm < 2350.0) ? 6 : 7);
+        float tachRedBeg = (redlineRpm > 5000.0) ? 0.86 : 0.84;
         col = renderAnalogDial(
             col, p, float2(-0.20, 0.00), 0.40,
             tachNorm, -125.0, 125.0,
-            7, 0.84, 0.35, 0.72,
+            tachMajors, tachRedBeg, 0.35, 0.72,
             float3(1.15, 0.26, 0.10), gaugeGlow, aa * 1.1,
             true, bicsLed * gaugeGlow
         );
