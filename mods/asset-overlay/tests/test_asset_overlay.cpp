@@ -1012,6 +1012,78 @@ static void run_microbenchmarks() {
 #endif
 }
 
+static void test_extract_aob_pack_path() {
+    char out[kMaxPackPath];
+    size_t n = 0;
+    const char* gdir = "C:\\Games\\Dirt Town";
+    const char* gdir_slash = "C:\\Games\\Dirt Town\\";
+    const char* gdir_fwd = "Z:/SteamLibrary/steamapps/common/Dirt Town///";
+
+    // Relative paths without ':' delegate directly to normalize_pack_path().
+    assert(extract_aob_pack_path("data/props.toml", 15, gdir, out, sizeof(out), &n));
+    assert(str_eq(out, "props.toml") && n == 10u);
+    assert(extract_aob_pack_path("./data/props.toml", 17, gdir, out, sizeof(out), &n));
+    assert(str_eq(out, "props.toml") && n == 10u);
+    assert(extract_aob_pack_path("data/props.toml", 15, nullptr, out, sizeof(out), &n));
+    assert(str_eq(out, "props.toml") && n == 10u);
+    assert(!extract_aob_pack_path("../data/props.toml", 18, gdir, out, sizeof(out)));
+
+    // Absolute <game_dir>\data\... and <game_dir>/data/... paths (with or without trailing slash on game_dir).
+    const char* abs_bs = "C:\\Games\\Dirt Town\\data\\props.toml";
+    assert(extract_aob_pack_path(abs_bs, std::strlen(abs_bs), gdir, out, sizeof(out), &n));
+    assert(str_eq(out, "props.toml") && n == 10u);
+    assert(extract_aob_pack_path(abs_bs, std::strlen(abs_bs), gdir_slash, out, sizeof(out), &n));
+    assert(str_eq(out, "props.toml") && n == 10u);
+
+    const char* abs_fs = "C:/Games/Dirt Town/data/machines/excavator.toml";
+    assert(extract_aob_pack_path(abs_fs, std::strlen(abs_fs), gdir, out, sizeof(out), &n));
+    assert(str_eq(out, "machines/excavator.toml") && n == 23u);
+
+    const char* abs_z = "z:\\steamlibrary/steamapps\\common\\dirt town//DATA\\props.toml";
+    assert(extract_aob_pack_path(abs_z, std::strlen(abs_z), gdir_fwd, out, sizeof(out), &n));
+    assert(str_eq(out, "props.toml") && n == 10u);
+
+    // Case-insensitive drive and folder name differences must still match game_dir.
+    const char* abs_ci = "c:\\GAMES\\dIrT tOwN\\Data\\sites\\valley\\valley.toml";
+    assert(extract_aob_pack_path(abs_ci, std::strlen(abs_ci), gdir, out, sizeof(out), &n));
+    assert(str_eq(out, "sites/valley/valley.toml") && n == 24u);
+
+    // Mismatched drive, mismatched folder, or sibling prefix must reject cleanly.
+    const char* wrong_drv = "D:\\Games\\Dirt Town\\data\\props.toml";
+    assert(!extract_aob_pack_path(wrong_drv, std::strlen(wrong_drv), gdir, out, sizeof(out)));
+    const char* wrong_dir = "C:\\Games\\Dirt Town Backup\\data\\props.toml";
+    assert(!extract_aob_pack_path(wrong_dir, std::strlen(wrong_dir), gdir, out, sizeof(out)));
+    assert(!extract_aob_pack_path(abs_bs, std::strlen(abs_bs), nullptr, out, sizeof(out)));
+    assert(!extract_aob_pack_path(abs_bs, std::strlen(abs_bs), "", out, sizeof(out)));
+
+    // Strict rejection of overlay, mods, external/AppData saves, and traversal paths (zero recursion risk).
+    const char* overlay_p = "C:\\Games\\Dirt Town\\overlay\\props.toml";
+    assert(!extract_aob_pack_path(overlay_p, std::strlen(overlay_p), gdir, out, sizeof(out)));
+
+    const char* mod_data_p = "C:\\Games\\Dirt Town\\mods\\custom-mod\\data\\props.toml";
+    assert(!extract_aob_pack_path(mod_data_p, std::strlen(mod_data_p), gdir, out, sizeof(out)));
+
+    const char* appdata_p = "D:\\AppData\\Roaming\\Dirt Town\\data\\save.dat";
+    assert(!extract_aob_pack_path(appdata_p, std::strlen(appdata_p), gdir, out, sizeof(out)));
+
+    const char* data_sib_p = "C:\\Games\\Dirt Town\\data_backup\\props.toml";
+    assert(!extract_aob_pack_path(data_sib_p, std::strlen(data_sib_p), gdir, out, sizeof(out)));
+
+    const char* trav1 = "C:\\Games\\Dirt Town\\data\\..\\overlay\\props.toml";
+    assert(!extract_aob_pack_path(trav1, std::strlen(trav1), gdir, out, sizeof(out)));
+
+    const char* trav2 = "C:\\Games\\Dirt Town\\data\\machines\\..\\..\\secret.toml";
+    assert(!extract_aob_pack_path(trav2, std::strlen(trav2), gdir, out, sizeof(out)));
+
+    const char* colon_rem = "C:\\Games\\Dirt Town\\data\\props.toml:stream";
+    assert(!extract_aob_pack_path(colon_rem, std::strlen(colon_rem), gdir, out, sizeof(out)));
+
+    const char* data_only = "C:\\Games\\Dirt Town\\data\\";
+    assert(!extract_aob_pack_path(data_only, std::strlen(data_only), gdir, out, sizeof(out)));
+
+    std::printf("[PASS] test_extract_aob_pack_path\n");
+}
+
 static void test_aob_read_site_chaining() {
     static constexpr uint8_t kPristine[30] = {
         0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
@@ -1036,15 +1108,47 @@ static void test_aob_read_site_chaining() {
     auto m1 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
     assert(m1.kind == AobReadSiteKind::Pristine && m1.offset == 32u);
 
-    // 2. Veilednet FF 25 00 00 00 00 <abs64> 90*5 prefix -> ChainedFf25 with exact target.
-    uint8_t ff25[19] = {0xFFu, 0x25u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u};
+    // 2. Padded FF 25 00 00 00 00 <abs64> 90*5 prefix -> ChainedFf25 with exact target.
+    uint8_t ff25_pad[19] = {0xFFu, 0x25u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u};
     const uint64_t target_ptr = 0x00007FF812345678ull;
-    std::memcpy(ff25 + 6, &target_ptr, 8);
-    std::memcpy(buf + 32, ff25, sizeof(ff25));
+    std::memcpy(ff25_pad + 6, &target_ptr, 8);
+    std::memcpy(buf + 32, ff25_pad, sizeof(ff25_pad));
     auto m2 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
     assert(m2.kind == AobReadSiteKind::ChainedFf25 && m2.offset == 32u && m2.existing_target == target_ptr);
 
-    // 3. Componentopierce retour E9 <rel32> prefix -> ChainedE9 with signed rel32.
+    // 2b. Unpadded 14-byte FF 25 00 00 00 00 <abs64> leaving kPristine[14..18] intact -> ChainedFf25.
+    uint8_t ff25_unpad[19]{};
+    std::memcpy(ff25_unpad, kPristine, 19);
+    ff25_unpad[0] = 0xFFu;
+    ff25_unpad[1] = 0x25u;
+    std::memset(ff25_unpad + 2, 0, 4);
+    const uint64_t far_target_ptr = 0x00007FFA98765430ull;
+    std::memcpy(ff25_unpad + 6, &far_target_ptr, 8);
+    std::memcpy(buf + 32, ff25_unpad, sizeof(ff25_unpad));
+    auto m2b = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m2b.kind == AobReadSiteKind::ChainedFf25 && m2b.offset == 32u && m2b.existing_target == far_target_ptr);
+
+    // 2c. FF 25 with unrecognized garbage at [14..18] -> reject fail-closed (None).
+    uint8_t ff25_garbage[19]{};
+    std::memcpy(ff25_garbage, ff25_unpad, sizeof(ff25_garbage));
+    ff25_garbage[14] = 0xDEu;
+    ff25_garbage[15] = 0xADu;
+    ff25_garbage[16] = 0xBEu;
+    ff25_garbage[17] = 0xEFu;
+    ff25_garbage[18] = 0xCCu;
+    std::memcpy(buf + 32, ff25_garbage, sizeof(ff25_garbage));
+    auto m2c = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m2c.kind == AobReadSiteKind::None);
+
+    // 2d. FF 25 with null target pointer -> reject fail-closed (None).
+    uint8_t ff25_zero[19]{};
+    std::memcpy(ff25_zero, ff25_unpad, sizeof(ff25_zero));
+    std::memset(ff25_zero + 6, 0, 8);
+    std::memcpy(buf + 32, ff25_zero, sizeof(ff25_zero));
+    auto m2d = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m2d.kind == AobReadSiteKind::None);
+
+    // 3. E9 <rel32> detour prefix -> ChainedE9 with signed rel32.
     std::memcpy(buf + 32, kPristine, 19);
     buf[32] = 0xE9u;
     const int32_t rel = -0x12345;
@@ -1069,6 +1173,7 @@ static void test_aob_read_site_chaining() {
 
 int main() {
     test_path_normalization_and_safety();
+    test_extract_aob_pack_path();
     test_overlay_index_priority_and_virtual_dirs();
     test_key_level_toml_merge_and_array_append();
     test_order_toml_parsing_and_escape_rejection();

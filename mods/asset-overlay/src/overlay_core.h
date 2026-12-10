@@ -352,6 +352,87 @@ DT_OVERLAY_NOINLINE inline bool normalize_pack_path(const char* src, size_t src_
     return true;
 }
 
+/* Extract and normalize a data.pack key from a ReadPackOrFile path argument in unknown-build
+ * AOB survival mode:
+ *  - Relative paths without ':' delegate directly to normalize_pack_path().
+ *  - Absolute/drive-qualified paths (containing ':') are accepted ONLY when they start with
+ *    `<game_dir>/data/` or `<game_dir>\data\` (case-insensitive, '/' == '\', ignoring trailing
+ *    slashes on `game_dir`), preventing accidental interception of `<game_dir>\overlay\...`,
+ *    `<game_dir>\mods\...`, profile/save directories, or arbitrary drive paths. */
+DT_OVERLAY_NOINLINE inline bool extract_aob_pack_path(
+    const char* raw,
+    size_t raw_len,
+    const char* game_dir,
+    char* out,
+    size_t out_cap,
+    size_t* out_len = nullptr
+) {
+    if (!raw || !out || raw_len == 0 || out_cap < 2)
+        return false;
+
+    size_t eff_len = 0;
+    bool has_colon = false;
+    while (eff_len < raw_len && raw[eff_len] != '\0') {
+        if (raw[eff_len] == ':')
+            has_colon = true;
+        ++eff_len;
+    }
+    if (eff_len == 0)
+        return false;
+
+    if (!has_colon)
+        return normalize_pack_path(raw, eff_len, out, out_cap, out_len);
+
+    if (!game_dir || game_dir[0] == '\0')
+        return false;
+
+    auto is_sep = [](char c) -> bool { return c == '/' || c == '\\'; };
+
+    size_t gdir_len = str_len(game_dir);
+    while (gdir_len > 0 && is_sep(game_dir[gdir_len - 1]))
+        --gdir_len;
+    if (gdir_len == 0)
+        return false;
+
+    size_t gi = 0;
+    size_t ri = 0;
+    while (gi < gdir_len) {
+        if (ri >= eff_len)
+            return false;
+        if (is_sep(game_dir[gi])) {
+            if (!is_sep(raw[ri]))
+                return false;
+            while (gi < gdir_len && is_sep(game_dir[gi]))
+                ++gi;
+            while (ri < eff_len && is_sep(raw[ri]))
+                ++ri;
+        } else {
+            if (ascii_lower(game_dir[gi]) != ascii_lower(raw[ri]))
+                return false;
+            ++gi;
+            ++ri;
+        }
+    }
+
+    if (ri >= eff_len || !is_sep(raw[ri]))
+        return false;
+    while (ri < eff_len && is_sep(raw[ri]))
+        ++ri;
+
+    const char* rem = raw + ri;
+    const size_t rem_len = eff_len - ri;
+    if (rem_len < 5u
+        || ascii_lower(rem[0]) != 'd'
+        || ascii_lower(rem[1]) != 'a'
+        || ascii_lower(rem[2]) != 't'
+        || ascii_lower(rem[3]) != 'a'
+        || !is_sep(rem[4])) {
+        return false;
+    }
+
+    return normalize_pack_path(rem, rem_len, out, out_cap, out_len);
+}
+
 /* Normalize a relative filesystem subpath under <game_dir> (e.g. from dt_overlays/order.toml):
  *  - Strictly rejects absolute paths (leading '/' or '\'), UNC paths, drive letters (':'),
  *    control chars, empty paths, and any "." or ".." traversal segment.
@@ -2815,7 +2896,7 @@ inline bool gcc_string_vec_append_unique(
 enum class AobReadSiteKind : uint8_t {
     None = 0,
     Pristine = 1,       // Bytes [0..19) match stock prologue -> hook_jump
-    ChainedFf25 = 2,    // Bytes [0..19) are FF 25 00 00 00 00 <abs64> 90*5 -> atomic ptr swap at +6
+    ChainedFf25 = 2,    // Bytes [0..14) are FF 25 00 00 00 00 <abs64> + (90*5 or pristine[14..19)) -> atomic ptr swap at +6
     ChainedE9 = 3,      // Byte 0 is E9 <rel32> -> hook_jump(5) chaining through E9 target
 };
 
@@ -2826,8 +2907,9 @@ struct AobReadSiteMatch {
 };
 
 /* Locate ReadPackOrFile uniquely in `.text`, tolerating a pre-chainloaded loader's
- * FF 25 00 00 00 00 <abs64> 90*5 or E9 <rel32> detour when the post-prologue tail
- * [19..19+tail_len) matches uniquely (exactly 1 match; fails closed on 0 or >1). */
+ * FF 25 00 00 00 00 <abs64> (19B NOP-padded or 14B unpadded with intact pristine[14..19))
+ * or E9 <rel32> detour when the post-prologue tail [19..19+tail_len) matches uniquely
+ * (exactly 1 match; fails closed on 0 or >1). */
 inline AobReadSiteMatch find_unique_aob_read_site(
     const uint8_t* text,
     size_t text_size,
@@ -2855,19 +2937,28 @@ inline AobReadSiteMatch find_unique_aob_read_site(
         return res;
     const size_t fn_off = tail_off - prologue_len;
     const uint8_t* p = text + fn_off;
-    // Veilednet / 14-byte indirect absolute jump + 5 NOPs.
+    // 14-byte indirect absolute jump (FF 25 00 00 00 00 <abs64>), either NOP-padded to 19B
+    // or unpadded 14B leaving pristine_sig[14..19) intact (e.g. far retour::RawDetour).
     if (prologue_len >= 19u
         && p[0] == 0xFFu && p[1] == 0x25u
-        && p[2] == 0x00u && p[3] == 0x00u && p[4] == 0x00u && p[5] == 0x00u
-        && p[14] == 0x90u && p[15] == 0x90u && p[16] == 0x90u && p[17] == 0x90u && p[18] == 0x90u) {
-        uint64_t ptr = 0u;
-        for (int i = 0; i < 8; ++i)
-            ptr |= static_cast<uint64_t>(p[6 + i]) << (i * 8);
-        if (ptr != 0u) {
-            res.kind = AobReadSiteKind::ChainedFf25;
-            res.offset = fn_off;
-            res.existing_target = ptr;
-            return res;
+        && p[2] == 0x00u && p[3] == 0x00u && p[4] == 0x00u && p[5] == 0x00u) {
+        const bool trailing_nops =
+            p[14] == 0x90u && p[15] == 0x90u && p[16] == 0x90u && p[17] == 0x90u && p[18] == 0x90u;
+        const bool trailing_pristine =
+            pristine_sig && pristine_len >= 19u
+            && p[14] == pristine_sig[14] && p[15] == pristine_sig[15]
+            && p[16] == pristine_sig[16] && p[17] == pristine_sig[17]
+            && p[18] == pristine_sig[18];
+        if (trailing_nops || trailing_pristine) {
+            uint64_t ptr = 0u;
+            for (int i = 0; i < 8; ++i)
+                ptr |= static_cast<uint64_t>(p[6 + i]) << (i * 8);
+            if (ptr != 0u) {
+                res.kind = AobReadSiteKind::ChainedFf25;
+                res.offset = fn_off;
+                res.existing_target = ptr;
+                return res;
+            }
         }
     }
     // 5-byte relative jump (e.g. retour::RawDetour / MinHook).

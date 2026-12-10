@@ -1342,8 +1342,8 @@ uint64_t hook_aob_read_pack_or_file(
 
     char norm[kMaxPackPath];
     size_t nlen = 0;
-    // Absolute paths (e.g. C:\...) contain ':' and are rejected cleanly, leaving profile/save reads untouched.
-    if (!normalize_pack_path(path->ptr, path->size, norm, sizeof(norm), &nlen))
+    // Accept relative pack paths and absolute <game_dir>\data\... paths; reject overlay/mods/profile paths cleanly.
+    if (!extract_aob_pack_path(path->ptr, path->size, g_api ? g_api->game_dir : nullptr, norm, sizeof(norm), &nlen))
         return call_aob_read_orig(path, out, arg3, arg4);
 
     char disk_override[kMaxDiskPath];
