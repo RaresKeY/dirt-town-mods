@@ -37,6 +37,20 @@ Committed implementation specification for the standalone **STRATA TX240 Tracked
 - **Spatial SFX (`assets/audio/sfx/tx240/`, 14 WAVs):** Driven at 48 kHz stereo by `VehicleSfxMixer` with 7 continuous loop channels (`chain_spin_idle`, `chain_dig_earth`, `conveyor_belt`, `hyd_boom_raise`, `hyd_boom_lower`, `hyd_relief_stall`, `backup_alarm_beep`) using smooth `0.14 s` attack / `0.50 s` release exponential envelopes (including smooth hydraulic audio during `+0.72 m` cab lift and crumber swing) and 7 spatial one-shots (`chain_clutch_engage`, `boom_ground_thud`, `cab_door_open/close`, `safety_lock_latch`, `wiper_sweep`, `tx240_horn`), tuned via `assets/audio/tx240_audio.toml` (including runtime TOML emitter/offset overrides).
 - **Cameras, Controls, Cab Instrumentation & HUD:** Vanilla-matched Chase (`11.4 m / 4.6 m / 68°`), elevating 1st-person Cab (`80°` FOV, `±145°` look, declarative `Drive_Dozer` `SeatIkDef` with dynamic forearms on joysticks & pedals), and Rear-Left Trench Work cameras; full native **Settings → Controls → EDIT** rebinding via `"dt.controls_ui"` v1 + one-handed KB+M controls (`R`/`E` boom alongside `Up`/`Down`/`KP8`/`KP2`, `T` cab lift, `B` crumber fold, `Q`/`Shift+Q` chain, `G` conveyor dir, `L` lights/beacon, `1`/`2`/`3` ranges) and complete Gamepad parity (`Y` Enter/Exit, `RB` chain, `X` lights, `B` depth hold, `LB+D-Up/Dn/L/R` cab lift/crumber/layout/horn, `LB+X/Y/RB` door/lock/wiper, `Back` HUD); streamlined 6-row cream-paper status card (`RANGE`, `DEPTH`, `CHAIN`, `CONV`, `LOAD`, `LIGHTS` + `CAB UP`/`LOCKED`/`GRADE` badges and pad-reactive `[LB+Y]` lock banner) and layout-reactive 10-row `[H]` controls card in `vf_hud.h`; dedicated TX240 `CabDisplayPS` `panel_mode` `2`/`3` inside `rops_cab` (`2200 RPM` redline, `1.5000`/`1.3704` aspect, worklight bit 4, numeric trench depth, side-profile trench/boom/crumber schematic, rock-saw load bar, conveyor dir/shift rail, and `+0.72 m` cab elevation bar) plus 3-cascade CSM shadow casting & receiving via `vehicle-framework`.
 
+## Cab Door and Dismount TODOs
+
+- [ ] **Fix the inward cab door swing reported by a player.** The `cab_door` mesh extends
+  rearward from its hinge (`-Z`). The `Actuator2` channel in `vf_trencher.h` rotates around
+  `+Y`, which moves the free edge into the cab. Use the exported rig's `-Y` axis and
+  retain the `0°..72°` actuator range. With the cab lowered and raised, verify that the
+  door swings toward vehicle left (`+X`) when toggled from the seat or on foot and
+  when opened by dismounting.
+- [ ] **Reproduce the player being launched on exit.** Use the TX240 as the primary
+  case for the [shared dismount investigation](vehicle-framework.md#vehicle-dismount-todo).
+  Verify that the operator lands on foot outside the left track with the cab lowered
+  and raised. Change the TX240's `kSafeExitOffsetVeh` if the clearance check shows it
+  is too close to the vehicle.
+
 ## Verification
 
 - Host ASan+UBSan suites: `mods/tx240-trencher/tests/test_tx240_trencher.cpp` and `mods/vehicle-framework/tests/test_vehicle_framework.cpp`.
