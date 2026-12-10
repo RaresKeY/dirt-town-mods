@@ -15,7 +15,7 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 > - **Windows x64 (Recommended — portable, no Python needed):** `dirt-town-all-mods-bundle-*-windows-x64.zip` *(asset #1)*
 > - **Linux / Steam Deck (Proton, Python 3.10+):** `dirt-town-all-mods-bundle-*.zip` *(asset #2)*
 >
-> **Nexus Mods vs. GitHub Releases:** Nexus Mods distributes **ONLY** the clean DLL-only **Runtime Only** package (`dirt-town-native-mod-loader-runtime-*.zip` containing `runtime/version.dll`, `README.md`, and `SHA256SUMS` — zero `.exe`/`.cmd`/`.sh`/`.py` files), which already has the full in-game **MODS** manager menu and **MOD SETTINGS** built directly into `version.dll`. The optional **Desktop GUI Mod Loader** and **All-in-One Bundles** are distributed on [GitHub Releases](https://github.com/RaresKeY/dirt-town-mods/releases).
+> [Nexus Mods](https://www.nexusmods.com/dirttown/mods/77?tab=files) offers the **Portable Windows Loader** for desktop ZIP imports and **Runtime Only** for manual installs with the in-game **MODS** and **MOD SETTINGS** menus. Both All-in-One Bundles are available on [GitHub Releases](https://github.com/RaresKeY/dirt-town-mods/releases).
 
 [![Download the All-in-One Bundle from GitHub Releases](docs/download-bundle-guide.png)](https://github.com/RaresKeY/dirt-town-mods/releases)
 
@@ -61,6 +61,7 @@ Choose whichever matches your setup:
    - **Auto-preserve (zero extra clicks):** Leave the existing `version.dll` in place and click **`Apply to Steam`** directly. The loader automatically backs it up as `dt_chainload_version.dll`, adds it to `[chainload]`, and isolates our native plugins in `dt_mods/`. Clicking **`Uninstall (Vanilla)`** removes our host and restores `dt_chainload_version.dll` back to `version.dll`.
 2. **You downloaded a third-party `version.dll` as a `.zip`:**
    - Click **`Import Mod ZIP…`** (or drag & drop the `.zip` onto the window on Windows or Linux) and select the archive. The loader validates the Win64 DLL and classifies it as **`Chainload DLL`**. Check it and click **`Apply to Steam`**.
+   - If an unrecognized ZIP contains a single standalone Win64 DLL, choose **`Load this DLL anyway`** to import it as a **`Chainload DLL`**, then click **`Apply to Steam`**. The game will try to load it at startup. The DLL must be able to initialize on its own, and only the DLL is deployed.
    - *Note:* `Import Mod ZIP…` accepts `.zip` archives without nested `.zip`/`.7z` files, and `Chainload DLL` imports deploy only the `.dll` itself (`dt_chainload_<id>.dll`). If a standalone `version.dll` mod also needs companion `.ini`/config files beside `dirttown.exe`, copy those companion files into your `Dirt Town` folder manually.
    - For third-party **`mod.toml` / code `.dll` mods** loaded by a chainloaded community loader, import their `.zip` with **`Import Mod ZIP…`** (classified as **`Community`** → deployed to `<game_dir>/mods/<id>/`, with hybrid `official/<id>/` folders auto-synced on `0.2.0+` builds) or place them in `<game_dir>/mods/` manually.
 3. **Loose `.dll`, `.7z`/`.rar` extract, or multiple `version.dll` mods at once (up to 16):**
@@ -141,7 +142,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 
 ---
 
-## Included in v0.6.2
+## Included in v0.6.3
 
 | Component | Directory | Description |
 |---|---|---|
@@ -176,7 +177,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 > **Bundle Visual Packs**: The All-in-One Bundle ships **Dirt Town Visual Overhaul** enabled by default (`Full Heavy` preset, with lighter presets selectable live in-game). Standalone **Dirt Town Materials & Shaders** (`materials`) and **Dirt Town Heavy Shaders & Materials** (`heavy-shaders`) are omitted from the All-in-One Bundle to avoid shipping duplicate 43 MiB GPU atlases, and remain available as lighter individual downloads on [Releases](https://github.com/RaresKeY/dirt-town-mods/releases).
 
 ### Loader-Only Install (Pick Individual Mod ZIPs)
-1. Download `dirt-town-native-mod-loader-0.6.2-b27184849-windows-x64.zip` (Windows, no Python needed) or `dirt-town-native-mod-loader-0.6.2-b27184849.zip` (Linux / Steam Deck, Python 3.10+) plus whichever standalone mod ZIPs you want from [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) (including standalone `Dirt Town Materials` or `Dirt Town Heavy Shaders` if you prefer a lighter individual visual pack instead of `Visual Overhaul`).
+1. Download `dirt-town-native-mod-loader-0.6.3-b27184849-windows-x64.zip` (Windows, no Python needed) or `dirt-town-native-mod-loader-0.6.3-b27184849.zip` (Linux / Steam Deck, Python 3.10+) plus whichever standalone mod ZIPs you want from [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) (including standalone `Dirt Town Materials` or `Dirt Town Heavy Shaders` if you prefer a lighter individual visual pack instead of `Visual Overhaul`).
 2. Extract the portable Mod Loader to any folder **outside** your Steam library (for example `C:\Tools\DirtTownModLoader`) and launch `Start Loader.cmd` (Windows) or `bash 'Start Loader.sh'` (Linux / Steam Deck).
 3. Click **`Import Mod ZIP…`** (or drag & drop archives onto the window) across any supported mod kind (`Native`, `Native Shaders`, `Official 0.2.0`, `Map`, `Overlay / TOML`, `Community`, `Chainload DLL`, `Proxy DLL`), check the mods you want active, provide your local vendor DLL if DLSS or FSR is checked, and click **`Apply to Steam`**.
    - Installs `version.dll` + enabled plugins (automatically isolated in `dt_mods/` when chainloading is active so third-party `mods/` scanners never double-load) + `dt_mods.toml`, `dt_overlays/`, and `<profile>/{mods,sites}/`. Stock `dirttown.exe` and `data.pack` stay untouched.

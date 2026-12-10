@@ -28,7 +28,7 @@ from core import load_mod_manifest, read_checksums  # noqa: E402
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -380,6 +380,10 @@ def build_runtime_only_zip(
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"
+        "## Import a standalone DLL ZIP\n\n"
+        f"In the [desktop loader]({REPO_URL}/releases/tag/v{version}), use **Import Mod ZIP**. "
+        "For an unrecognized package with a single standalone Win64 DLL, review the filename and choose "
+        "**Load this DLL anyway**, then **Apply to Steam**. The runtime tries the DLL on the next launch.\n\n"
         "## Built-in In-Game UI\n\n"
         "`runtime/version.dll` includes both the **MODS** manager menu and **MOD SETTINGS** built directly into the host "
         "— you do **not** need to install standalone `In-game Mod Control` anymore (any leftover legacy "
@@ -414,19 +418,19 @@ def build_runtime_only_zip(
         "   ```toml\n"
         "   [ui]\n"
         "   mods_menu = true          # true (default) or false to disable the built-in MODS menu\n"
-        '   hotkey = "auto"           # "auto" (F6 standalone / F7 chainload), "f6", "f7", "f8", or "none"\n\n'
+        '   hotkey = "auto"           # "auto" (F6 standalone / F8 chainload), "f6", "f7", "f8", or "none"\n\n'
         "   [chainload]\n"
         '   "dt_chainload_first.dll" = true\n'
         '   "dt_chainload_disabled.dll" = false\n'
         "   ```\n\n"
         '5. On Linux or Steam Deck using Proton, set the game\'s Steam launch option to `WINEDLLOVERRIDES="version=n,b" %command%`.\n'
-        "6. Launch Dirt Town. Open **MODS** (Main Menu, ESC Pause Menu, or `F6`/`F7`) to manage installed plugins, "
+        "6. Launch Dirt Town. Open **MODS** (Main Menu, ESC Pause Menu, or `F6`/`F8`) to manage installed plugins, "
         "chainloads, and **Export Diag** (`dt_diagnostics.txt`), or check `dt_mod_loader.log`. "
         "Use **Apply** in the **MODS** menu and restart the game for checkbox or chainload changes to take effect.\n\n"
         "To remove this runtime, close the game, remove this `version.dll`, and rename any `dt_chainload_*.dll` "
         "back to `version.dll` if you want to return to it standalone. "
         "Remove individual plugins by moving their folders out of `dt_mods/` or `mods/`.\n\n"
-        "Looking for the optional Desktop GUI Mod Loader or All-in-One Bundles? Download them from "
+        "Get the Portable Windows Loader on [Nexus Mods](https://www.nexusmods.com/dirttown/mods/77?tab=files) or download the All-in-One Bundles from "
         f"[GitHub Releases]({REPO_URL}/releases).\n\n"
         f"[Runtime source]({REPO_URL}/tree/{rev}/host) · "
         f"[Authorship and AI disclosure]({REPO_URL}/tree/{rev}/PROVENANCE.md)\n\n"

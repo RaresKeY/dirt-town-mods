@@ -73,7 +73,10 @@ def verify_win64_dll(path: Path) -> None:
         raise ValueError(f"Expected x86-64 DLL (machine 0x8664), got {machine:#x}: {path.name}")
     if (chars & 0x2000) == 0:
         raise ValueError(f"Expected a DLL image (IMAGE_FILE_DLL): {path.name}")
-    if opt_sz < 2 or struct.unpack_from("<H", data, pe_off + 24)[0] != 0x20B:
+    optional_header = pe_off + 24
+    if opt_sz < 2 or optional_header + opt_sz > len(data):
+        raise ValueError(f"Truncated PE32+ header: {path.name}")
+    if struct.unpack_from("<H", data, optional_header)[0] != 0x20B:
         raise ValueError(f"Expected PE32+ header: {path.name}")
 
 

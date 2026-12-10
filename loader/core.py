@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.6.2 runtime plugin host).
+"""Core operations for the Dirt Town Native Mod Loader (v0.6.3 runtime plugin host).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -20,7 +20,7 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import zipfile
 
 try:
@@ -63,7 +63,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.6.2"
+LOADER_VERSION = "0.6.3"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 PKG_META_FILENAME = ".dt-pkg.json"
@@ -425,6 +425,14 @@ class UntrustedDllEntry:
     @property
     def short_sha256(self) -> str:
         return self.sha256[:12] if self.sha256 else "unknown"
+
+
+class _UnrecognizedModArchive(ValueError):
+    """A validated archive that the normal importer could not classify."""
+
+
+class ModImportCancelled(Exception):
+    """The user declined to import the DLL payload."""
 
 
 @dataclass(frozen=True)
@@ -870,10 +878,14 @@ def is_our_runtime_host_dll(path: Path) -> bool:
     try:
         if not path.is_file() or path.is_symlink():
             return False
-        size = path.stat().st_size
-        if size <= 0 or size > (16 << 20):
-            return False
-        return OWN_HOST_SIGNATURE in path.read_bytes()
+        with path.open("rb") as stream:
+            tail = b""
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                sample = tail + chunk
+                if OWN_HOST_SIGNATURE in sample:
+                    return True
+                tail = sample[-(len(OWN_HOST_SIGNATURE) - 1):]
+        return False
     except OSError:
         return False
 
@@ -2809,11 +2821,66 @@ def _classify_and_normalize_staged(
         })
         return load_pkg_metadata(staged)
 
-    raise ValueError("Unrecognized archive format: no supported Dirt Town mod payload found.")
+    raise _UnrecognizedModArchive("Unrecognized archive format: no supported Dirt Town mod payload found.")
 
 
-def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
-    """Safely validate, classify, and import any supported Dirt Town mod ZIP into data_dir/mods/<id>."""
+def _normalize_chainload_override(
+    staged: Path, rel_files: list[PurePosixPath], zip_name: str, wrapper_hint: str,
+) -> UntrustedDllEntry | None:
+    dll_files = [rel for rel in rel_files if rel.suffix.lower() == ".dll"]
+    if len(dll_files) != 1:
+        return None
+    dll_rel = dll_files[0]
+    if dll_rel.name.lower() in _PROTECTED_GAME_FILES:
+        return None
+    for rel in rel_files:
+        if rel == dll_rel or rel == PurePosixPath("SHA256SUMS"):
+            continue
+        suffix = rel.suffix.lower()
+        if suffix in (".txt", ".md", ".rtf", ".pdf") or (not suffix and _is_doc_file(rel)):
+            continue
+        return None
+
+    dll_path = staged / dll_rel
+    verify_win64_dll(dll_path)
+    if is_our_runtime_host_dll(dll_path):
+        raise ValueError(f"Refusing to chainload {dll_rel.name}: it is Dirt Town Native Mod Loader's own runtime host.")
+
+    zip_stem = Path(zip_name).stem
+    label = wrapper_hint or zip_stem or dll_rel.stem
+    mod_id = _slugify_id(zip_stem, fallback="dll")
+    if not mod_id.startswith("dll-"):
+        mod_id = f"dll-{mod_id[:44].rstrip('-_')}"
+    digest = sha256_file(dll_path)
+    _write_pkg_meta(staged, {
+        "schema": 1,
+        "id": mod_id,
+        "name": label.replace("_", " "),
+        "summary": f"Manually imported {dll_rel.name} for chainloading. Game compatibility is unverified.",
+        "kind": "proxy_version",
+        "source_format": "chainload_dll_override",
+        "default_priority": 65,
+        "deploy_meta": {
+            "dll_rel": dll_rel.as_posix(),
+            "foreign_kind": "manual-chainload",
+            "dll_sha256": digest,
+        },
+    })
+    return UntrustedDllEntry(dll_rel.as_posix(), "Chainload DLL", zip_name, digest)
+
+
+def import_mod_zip(
+    zip_path: Path,
+    data_dir: Path,
+    *,
+    confirm_dlls: Callable[[list[UntrustedDllEntry], bool], bool] | None = None,
+    allow_chainload_override: bool = False,
+) -> ModPackage:
+    """Import a Dirt Town ZIP, optionally asking for trust approval before installing staged files.
+
+    The confirmation receives the DLLs to approve and whether normal classification failed.
+    Modpacks can opt into the fallback through an explicit chainload package declaration.
+    """
     zip_path = zip_path.expanduser().resolve()
     if not zip_path.is_file():
         raise ValueError(f"Mod archive not found: {zip_path}")
@@ -2889,59 +2956,86 @@ def import_mod_zip(zip_path: Path, data_dir: Path) -> ModPackage:
 
         mods_root = data_dir / "mods"
         mods_root.mkdir(parents=True, exist_ok=True)
-        with operation_lock(data_dir):
-            with tempfile.TemporaryDirectory(prefix=".import-", dir=mods_root) as td:
-                staged = Path(td) / "pkg"
-                staged.mkdir()
-                total_written = 0
-                staged_rels: list[PurePosixPath] = []
-                for info, rel in normalized:
-                    out_rel = PurePosixPath(*rel.parts[strip_parts:]) if strip_parts else rel
-                    if not out_rel.parts:
-                        continue
-                    with archive.open(info, "r") as stream:
-                        chunks: list[bytes] = []
-                        while True:
-                            chunk = stream.read(1 << 20)
-                            if not chunk:
-                                break
-                            total_written += len(chunk)
-                            if total_written > MAX_IMPORT_BYTES:
-                                raise ValueError("Archive exceeds maximum uncompressed size limit")
-                            chunks.append(chunk)
-                        data = b"".join(chunks)
-                    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or data[:6] == b"7z\xbc\xaf\x27\x1c":
-                        raise ValueError(f"Nested archive rejected: {out_rel.as_posix()}")
-                    dest = staged / out_rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(data)
-                    staged_rels.append(out_rel)
+        with tempfile.TemporaryDirectory(prefix=".import-", dir=mods_root) as td:
+            staged = Path(td) / "pkg"
+            staged.mkdir()
+            total_written = 0
+            staged_rels: list[PurePosixPath] = []
+            for info, rel in normalized:
+                out_rel = PurePosixPath(*rel.parts[strip_parts:]) if strip_parts else rel
+                if not out_rel.parts:
+                    continue
+                with archive.open(info, "r") as stream:
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = stream.read(1 << 20)
+                        if not chunk:
+                            break
+                        total_written += len(chunk)
+                        if total_written > MAX_IMPORT_BYTES:
+                            raise ValueError("Archive exceeds maximum uncompressed size limit")
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or data[:6] == b"7z\xbc\xaf\x27\x1c":
+                    raise ValueError(f"Nested archive rejected: {out_rel.as_posix()}")
+                dest = staged / out_rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                staged_rels.append(out_rel)
 
-                if (staged / "SHA256SUMS").is_file():
-                    sums = read_checksums(staged / "SHA256SUMS")
-                    for rel_name, expected in sums.items():
-                        target = staged / rel_name
-                        if not target.is_file() or sha256_file(target) != expected:
-                            raise ValueError(f"Archive checksum mismatch for {rel_name}")
+            if (staged / "SHA256SUMS").is_file():
+                sums = read_checksums(staged / "SHA256SUMS")
+                for rel_name, expected in sums.items():
+                    target = staged / rel_name
+                    if not target.is_file() or sha256_file(target) != expected:
+                        raise ValueError(f"Archive checksum mismatch for {rel_name}")
 
-                if (staged / "mod.json").is_file():
-                    pkg = load_mod_manifest(staged)
-                    is_native = True
-                else:
+            is_native = (staged / "mod.json").is_file()
+            chainload_entry = None
+            if is_native:
+                pkg = load_mod_manifest(staged)
+            else:
+                try:
                     pkg = _classify_and_normalize_staged(
-                        staged,
-                        sorted(set(staged_rels)),
-                        zip_path.stem,
-                        wrapper_hint,
+                        staged, sorted(set(staged_rels)), zip_path.stem, wrapper_hint,
                     )
-                    is_native = False
+                except _UnrecognizedModArchive:
+                    if confirm_dlls is None and not allow_chainload_override:
+                        raise
+                    chainload_entry = _normalize_chainload_override(staged, staged_rels, zip_path.name, wrapper_hint)
+                    if chainload_entry is None:
+                        raise
+                    pkg = load_pkg_metadata(staged)
 
+            if confirm_dlls is not None:
+                entries = (
+                    [chainload_entry] if chainload_entry is not None
+                    else _archive_untrusted_dlls(archive, zip_path.name)
+                )
+                if entries and not confirm_dlls(entries, chainload_entry is not None):
+                    raise ModImportCancelled
+
+            with operation_lock(data_dir):
                 dest_dir = mods_root / pkg.id
                 if dest_dir.is_symlink():
                     raise ValueError(f"Mod destination must not be a symlink: {dest_dir}")
-                if dest_dir.exists():
-                    shutil.rmtree(dest_dir)
-                staged.rename(dest_dir)
+                previous = Path(td) / "previous"
+                replacing = dest_dir.exists()
+                if replacing:
+                    if not dest_dir.is_dir():
+                        raise ValueError(f"Mod destination must be a directory: {dest_dir}")
+                    if chainload_entry is not None:
+                        if (dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file():
+                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the ZIP and try again.")
+                        if load_pkg_metadata(dest_dir).source_format != pkg.source_format:
+                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the ZIP and try again.")
+                    dest_dir.rename(previous)
+                try:
+                    staged.rename(dest_dir)
+                except OSError:
+                    if replacing:
+                        previous.rename(dest_dir)
+                    raise
                 return load_mod_manifest(dest_dir) if is_native else load_pkg_metadata(dest_dir)
 
 
@@ -4325,6 +4419,7 @@ def deploy_to_steam(
         prev_profile_dir: Path | None = None
         prev_host_sha: str | None = None
         preserved_foreign_host: str | None = None
+        foreign_backup_bytes: bytes | None = None
         preserved_foreign_sha: str | None = None
         preserved_foreign_winmm: str | None = None
         prev_stock_fps: dict[str, Any] = {}
@@ -4491,7 +4586,12 @@ def deploy_to_steam(
                     "own runtime host and would bootstrap plugins twice."
                 )
             p_sha = sha256_file(src_dll) if full_verify else cached_sha256_file(src_dll, now_ns=now_ns)
-            proxy_version_payloads.append((_proxy_version_target_name(pmod.id), src_dll, p_sha))
+            target_name = _proxy_version_target_name(pmod.id)
+            target = game_dir / target_name
+            if pmod.source_format == "chainload_dll_override" and target_name not in prev_proxy_version_dlls:
+                if target.exists() or target.is_symlink():
+                    raise ValueError(f"An unmanaged file already occupies {target_name}. Rename the mod ZIP and import it again.")
+            proxy_version_payloads.append((target_name, src_dll, p_sha))
 
         proxy_winmm_payload: tuple[Path, str, list[tuple[PurePosixPath, Path]]] | None = None
         if proxy_winmm_mods:
@@ -4755,7 +4855,7 @@ def deploy_to_steam(
                         backup_dst = game_dir / PRESERVED_FOREIGN_HOST_NAME
                         if backup_dst.is_symlink():
                             raise ValueError(f"Refusing to overwrite symlink: {backup_dst}")
-                        atomic_write(backup_dst, existing_host.read_bytes())
+                        foreign_backup_bytes = existing_host.read_bytes()
                         preserved_foreign_host = PRESERVED_FOREIGN_HOST_NAME
                         preserved_foreign_sha = existing_sha
                         if not any(x.lower() == PRESERVED_FOREIGN_HOST_NAME.lower() for x in effective_chainloads):
@@ -4764,6 +4864,9 @@ def deploy_to_steam(
                             f"Preserved existing third-party version.dll as {PRESERVED_FOREIGN_HOST_NAME} "
                             "and enabled [chainload] coexistence."
                         )
+
+        if len(effective_chainloads) > 16:
+            raise ValueError("The runtime supports up to 16 active chainload DLLs. Disable one before applying.")
 
         # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading or
         # any external mods/-scanning launcher (modloader_dt.exe / DirtTownLauncher.exe) is present.
@@ -4781,6 +4884,8 @@ def deploy_to_steam(
                 except ValueError:
                     continue
                 cl_path = game_dir / cl_rel
+                if foreign_backup_bytes is not None and cl_name.lower() == PRESERVED_FOREIGN_HOST_NAME.lower():
+                    cl_path = game_dir / HOST_DLL_NAME
                 cl_kind, _ = _inspect_foreign_host_dll(cl_path)
                 if cl_kind is None:
                     for tname, src_dll, _ in proxy_version_payloads:
@@ -4821,6 +4926,9 @@ def deploy_to_steam(
                             break
             except (OSError, ValueError) as exc:
                 warnings.append(f"Automatic save backup skipped: {exc}")
+
+        if foreign_backup_bytes is not None:
+            atomic_write(game_dir / PRESERVED_FOREIGN_HOST_NAME, foreign_backup_bytes)
 
         # 1. Deploy (or clean in survival-without-host mode) version.dll runtime host.
         if need_host:
@@ -6229,102 +6337,106 @@ def _inspect_archive_untrusted_dlls(zip_path: Path) -> list[UntrustedDllEntry]:
         return []
     try:
         with zipfile.ZipFile(resolved, "r") as archive:
-            all_infos = archive.infolist()
-            members: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
-            for info in all_infos:
-                mode = (info.external_attr >> 16) & 0o170000
-                if mode == 0o120000 or info.is_dir():
-                    continue
-                try:
-                    rel = _safe_relpath(info.filename)
-                except ValueError:
-                    return []
-                if not _is_archive_junk(rel):
-                    members.append((info, rel))
-            if not members:
-                return []
-
-            rels = [rel for _, rel in members]
-            is_pack = resolved.name.lower().endswith(".dtpack.zip") or any(
-                rel == PurePosixPath("dt-pack.json") for rel in rels
-            )
-            if is_pack:
-                found_pack: list[UntrustedDllEntry] = []
-                for info, rel in sorted(members, key=lambda pair: pair[1].as_posix().lower()):
-                    if rel.suffix.lower() != ".dll":
-                        continue
-                    digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
-                    if is_own:
-                        continue
-                    found_pack.append(UntrustedDllEntry(
-                        filename=rel.as_posix(),
-                        classification="Mod Pack DLL",
-                        source=resolved.name,
-                        sha256=digest,
-                    ))
-                return found_pack
-
-            # Native schema v2 `mod.json` archives are not third-party proxy/community DLLs.
-            if any(rel == PurePosixPath("mod.json") for rel in rels):
-                return []
-            for rel in rels:
-                if rel.name == "mod.json" and len(rel.parts) in (2, 3, 4):
-                    pref = rel.parts[:-1]
-                    if all(r.parts[:len(pref)] == pref for r in rels):
-                        if len(pref) == 1 or (len(pref) == 2 and pref[0].lower() == "mods") or (len(pref) == 3 and pref[1].lower() == "mods"):
-                            return []
-
-            dll_members = [(info, rel) for info, rel in members if rel.suffix.lower() == ".dll"]
-            if not dll_members:
-                return []
-
-            lower_names = {rel.name.lower() for _, rel in dll_members}
-            entries: list[UntrustedDllEntry] = []
-            if HOST_DLL_NAME in lower_names:
-                ver_pair = sorted(
-                    [(info, rel) for info, rel in dll_members if rel.name.lower() == HOST_DLL_NAME],
-                    key=lambda pair: (len(pair[1].parts), pair[1].as_posix()),
-                )[0]
-                digest, is_own, sample = _stream_zip_member_digest_and_own_host(archive, ver_pair[0])
-                if is_own:
-                    return []
-                fkind, _ = _inspect_foreign_host_bytes(sample)
-                entries.append(UntrustedDllEntry(
-                    filename=ver_pair[1].name,
-                    classification=f"Chainload DLL ({fkind})",
-                    source=resolved.name,
-                    sha256=digest,
-                ))
-                return entries
-
-            if WINMM_DLL_NAME in lower_names:
-                for info, rel in sorted(dll_members, key=lambda pair: (pair[1].name.lower() != WINMM_DLL_NAME, pair[1].as_posix())):
-                    digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
-                    if is_own:
-                        continue
-                    cls = "Proxy DLL (winmm.dll)" if rel.name.lower() == WINMM_DLL_NAME else "Proxy DLL companion"
-                    entries.append(UntrustedDllEntry(
-                        filename=rel.as_posix(),
-                        classification=cls,
-                        source=resolved.name,
-                        sha256=digest,
-                    ))
-                return entries
-
-            # Community mod.toml or third-party archive containing code DLL(s).
-            for info, rel in sorted(dll_members, key=lambda pair: pair[1].as_posix().lower()):
-                digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
-                if is_own:
-                    continue
-                entries.append(UntrustedDllEntry(
-                    filename=rel.as_posix(),
-                    classification="Community mod DLL",
-                    source=resolved.name,
-                    sha256=digest,
-                ))
-            return entries
+            return _archive_untrusted_dlls(archive, resolved.name)
     except (OSError, zipfile.BadZipFile, ValueError):
         return []
+
+
+def _archive_untrusted_dlls(archive: zipfile.ZipFile, archive_name: str) -> list[UntrustedDllEntry]:
+    all_infos = archive.infolist()
+    members: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+    for info in all_infos:
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000 or info.is_dir():
+            continue
+        try:
+            rel = _safe_relpath(info.filename)
+        except ValueError:
+            return []
+        if not _is_archive_junk(rel):
+            members.append((info, rel))
+    if not members:
+        return []
+
+    rels = [rel for _, rel in members]
+    is_pack = archive_name.lower().endswith(".dtpack.zip") or any(
+        rel == PurePosixPath("dt-pack.json") for rel in rels
+    )
+    if is_pack:
+        found_pack: list[UntrustedDllEntry] = []
+        for info, rel in sorted(members, key=lambda pair: pair[1].as_posix().lower()):
+            if rel.suffix.lower() != ".dll":
+                continue
+            digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
+            if is_own:
+                continue
+            found_pack.append(UntrustedDllEntry(
+                filename=rel.as_posix(),
+                classification="Mod Pack DLL",
+                source=archive_name,
+                sha256=digest,
+            ))
+        return found_pack
+
+    # Native schema v2 `mod.json` archives are not third-party proxy/community DLLs.
+    if any(rel == PurePosixPath("mod.json") for rel in rels):
+        return []
+    for rel in rels:
+        if rel.name == "mod.json" and len(rel.parts) in (2, 3, 4):
+            pref = rel.parts[:-1]
+            if all(r.parts[:len(pref)] == pref for r in rels):
+                if len(pref) == 1 or (len(pref) == 2 and pref[0].lower() == "mods") or (len(pref) == 3 and pref[1].lower() == "mods"):
+                    return []
+
+    dll_members = [(info, rel) for info, rel in members if rel.suffix.lower() == ".dll"]
+    if not dll_members:
+        return []
+
+    lower_names = {rel.name.lower() for _, rel in dll_members}
+    entries: list[UntrustedDllEntry] = []
+    if HOST_DLL_NAME in lower_names:
+        ver_pair = sorted(
+            [(info, rel) for info, rel in dll_members if rel.name.lower() == HOST_DLL_NAME],
+            key=lambda pair: (len(pair[1].parts), pair[1].as_posix()),
+        )[0]
+        digest, is_own, sample = _stream_zip_member_digest_and_own_host(archive, ver_pair[0])
+        if is_own:
+            return []
+        fkind, _ = _inspect_foreign_host_bytes(sample)
+        entries.append(UntrustedDllEntry(
+            filename=ver_pair[1].name,
+            classification=f"Chainload DLL ({fkind})",
+            source=archive_name,
+            sha256=digest,
+        ))
+        return entries
+
+    if WINMM_DLL_NAME in lower_names:
+        for info, rel in sorted(dll_members, key=lambda pair: (pair[1].name.lower() != WINMM_DLL_NAME, pair[1].as_posix())):
+            digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
+            if is_own:
+                continue
+            cls = "Proxy DLL (winmm.dll)" if rel.name.lower() == WINMM_DLL_NAME else "Proxy DLL companion"
+            entries.append(UntrustedDllEntry(
+                filename=rel.as_posix(),
+                classification=cls,
+                source=archive_name,
+                sha256=digest,
+            ))
+        return entries
+
+    # Community mod.toml or third-party archive containing code DLL(s).
+    for info, rel in sorted(dll_members, key=lambda pair: pair[1].as_posix().lower()):
+        digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
+        if is_own:
+            continue
+        entries.append(UntrustedDllEntry(
+            filename=rel.as_posix(),
+            classification="Community mod DLL",
+            source=archive_name,
+            sha256=digest,
+        ))
+    return entries
 
 
 def collect_untrusted_dll_entries(

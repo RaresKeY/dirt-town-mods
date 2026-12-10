@@ -136,7 +136,7 @@ class TestHostAndVerify(unittest.TestCase):
             verify.verify_win64_dll(out_dll)
             dll_bytes = out_dll.read_bytes()
             self.assertIn(b"Dirt Town Native Mod Loader runtime host", dll_bytes)
-            self.assertIn(b"Dirt Town Native Mod Loader runtime host v0.6.2 (ABI v1) starting", dll_bytes)
+            self.assertIn(b"Dirt Town Native Mod Loader runtime host v0.6.3 (ABI v1) starting", dll_bytes)
             self.assertIn(b"Built-in MODS menu active", dll_bytes)
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")

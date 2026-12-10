@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 FORBIDDEN_BUNDLE_BASENAMES = frozenset({

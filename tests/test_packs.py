@@ -325,6 +325,26 @@ class TestPackConstantsAndFingerprinting(unittest.TestCase):
 
 
 class TestPackExportInspectImport(unittest.TestCase):
+    def test_standalone_chainload_dll_round_trips_in_a_bundled_pack(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            archive = root / "Custom HUD.zip"
+            dll_bytes = _make_win64_dll(b"CUSTOM_HUD")
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("CustomHud.dll", dll_bytes)
+            mod = core.import_mod_zip(archive, root / "sender", confirm_dlls=lambda entries, override: override)
+            pack = root / "custom-hud.dtpack.zip"
+            packs.export_pack_zip(pack, "Custom HUD", [mod], [mod.id])
+
+            kit, receiver = root / "kit", root / "receiver"
+            inspection = packs.inspect_pack(pack, kit, receiver)
+            self.assertEqual(inspection.dll_mod_ids, (mod.id,))
+            result = packs.apply_pack_import(pack, kit, receiver)
+            (received,) = result.imported_mods
+            self.assertEqual(received.id, mod.id)
+            self.assertEqual(received.source_format, mod.source_format)
+            self.assertEqual((received.root_dir / "CustomHud.dll").read_bytes(), dll_bytes)
+
     def test_coop_only_export_and_preset_share_code_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

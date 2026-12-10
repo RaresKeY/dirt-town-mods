@@ -1072,6 +1072,90 @@ class TestLoader(unittest.TestCase):
             with patch.object(steam.sys, "platform", "linux"):
                 self.assertEqual(steam.discover_profile_dirs(root / "nonexistent/common/Dirt Town"), [])
 
+    def test_standalone_dll_override_requires_consent_and_deploys_only_the_dll(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit_dir, game_dir, data_dir = (root / name for name in ("kit", "game", "data"))
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE))
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(b"synthetic game executable")
+            archive = root / "Custom HUD.zip"
+            dll_bytes = make_synthetic_win64_dll(b"CUSTOM_HUD")
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("Controller Add-on/CustomHud.dll", dll_bytes)
+                zf.writestr("Controller Add-on/Install instructions.txt", "Standalone HUD")
+
+            with self.assertRaisesRegex(ValueError, "Unrecognized archive"):
+                core.import_mod_zip(archive, data_dir)
+            decline = unittest.mock.Mock(return_value=False)
+            with self.assertRaises(core.ModImportCancelled):
+                core.import_mod_zip(archive, data_dir, confirm_dlls=decline)
+            decline.assert_called_once_with(
+                [core.UntrustedDllEntry("CustomHud.dll", "Chainload DLL", archive.name, sha256_bytes(dll_bytes))],
+                True,
+            )
+            self.assertEqual(core.discover_mods(kit_dir, data_dir), [])
+            self.assertEqual(list((data_dir / "mods").iterdir()), [])
+
+            pkg = core.import_mod_zip(archive, data_dir, confirm_dlls=lambda entries, override: override)
+            self.assertEqual(pkg.kind, "proxy_version")
+            self.assertEqual(pkg.source_format, "chainload_dll_override")
+            self.assertEqual(pkg.id, "dll-custom-hud")
+            self.assertEqual(pkg.name, "Controller Add-on")
+            self.assertFalse((game_dir / "dt_chainload_dll-custom-hud.dll").exists())
+
+            target = game_dir / "dt_chainload_dll-custom-hud.dll"
+            target.write_bytes(b"manually installed")
+            with self.assertRaisesRegex(ValueError, "unmanaged file"):
+                core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+            self.assertEqual(target.read_bytes(), b"manually installed")
+            target.unlink()
+
+            extra = [f"extra_{i}.dll" for i in range(16)]
+            for name in extra:
+                (game_dir / name).write_bytes(dll_bytes)
+            with self.assertRaisesRegex(ValueError, "16 active chainload DLLs"):
+                core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, LOADER_DIR,
+                                     verify_depot=False, chainload_dlls=extra)
+            self.assertFalse((game_dir / core.CONFIG_FILENAME).exists())
+            state = core.deploy_to_steam(game_dir, [pkg], kit_dir, data_dir, LOADER_DIR, verify_depot=False)
+            dll_name = state["chainload_dlls"][0]
+            self.assertEqual((game_dir / dll_name).read_bytes(), dll_bytes)
+            self.assertIn(f'"{dll_name}" = true', (game_dir / core.CONFIG_FILENAME).read_text())
+            self.assertFalse((game_dir / "Install instructions.txt").exists())
+
+            core.uninstall_from_steam(game_dir, data_dir)
+            self.assertFalse((game_dir / dll_name).exists())
+
+    def test_standalone_dll_override_does_not_offer_invalid_or_ambiguous_packages(self):
+        dll = make_synthetic_win64_dll(b"EXAMPLE")
+        x86 = bytearray(dll)
+        struct.pack_into("<H", x86, 0x84, 0x014C)
+        cases = (
+            ({"example.dll": x86}, "Expected x86-64 DLL"),
+            ({"truncated.dll": dll[:0x100]}, "Truncated PE32\\+ header"),
+            ({"large.dll": dll.ljust((16 << 20) - 4, b"\0") + core.OWN_HOST_SIGNATURE}, "own runtime host"),
+            ({"example.dll": make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE)}, "own runtime host"),
+            ({"example.dll": dll, "helper.dll": dll}, "Unrecognized archive"),
+            ({"steam_api64.dll": dll}, "Unrecognized archive"),
+            ({"example.dll": dll, "mod.json": "{}"}, "Unsupported mod.json schema"),
+            ({"../example.dll": dll}, "Unsafe relative path"),
+            ({"example.dll": dll, "SHA256SUMS": f'{"0" * 64}  example.dll\n'}, "Archive checksum mismatch"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for index, (members, error) in enumerate(cases):
+                with self.subTest(error=error):
+                    archive = root / f"example-{index}.zip"
+                    with zipfile.ZipFile(archive, "w") as zf:
+                        for name, content in members.items():
+                            zf.writestr(name, content)
+                    confirm = unittest.mock.Mock()
+                    with self.assertRaisesRegex(ValueError, error):
+                        core.import_mod_zip(archive, root / "data", confirm_dlls=confirm)
+                    confirm.assert_not_called()
+
     def test_universal_classifier_all_kinds_wrappers_and_rejections(self) -> None:
         stock_sha = core.STOCK_EXE_SHA256
 
@@ -2004,9 +2088,9 @@ class TestLoader(unittest.TestCase):
         br = load_script("dt_build_release_check", "scripts/build_release.py")
         bwp = load_script("dt_build_win_portable_check", "scripts/build_windows_portable.py")
 
-        self.assertEqual(br.VERSION, "0.6.2")
-        self.assertEqual(bwp.VERSION, "0.6.2")
-        self.assertEqual(core.LOADER_VERSION, "0.6.2")
+        self.assertEqual(br.VERSION, "0.6.3")
+        self.assertEqual(bwp.VERSION, "0.6.3")
+        self.assertEqual(core.LOADER_VERSION, "0.6.3")
         self.assertEqual(br.KNOWN_SHADER_SUBDIRS.get("heavy-shaders"), "heavy-shaders")
 
         plugins, packs = br.discover_release_specs(ROOT)

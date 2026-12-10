@@ -1,4 +1,4 @@
-"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.6.2)."""
+"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.6.3)."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from core import (
     ModMedia,
     ModPackage,
     ProviderSpec,
+    ModImportCancelled,
     UntrustedDllEntry,
     active_conflicts_for,
     build_mp_filter_choices,
@@ -1468,6 +1469,8 @@ class TkTrustWarningDialog:
         parent: tk.Tk,
         entries: list[UntrustedDllEntry],
         context_label: str,
+        *,
+        chainload_override: bool = False,
     ) -> None:
         self.entries = list(entries)
         self.context_label = context_label
@@ -1475,7 +1478,7 @@ class TkTrustWarningDialog:
         self._summary_text = "\n".join(format_untrusted_dll_lines(self.entries))
 
         self.win = tk.Toplevel(parent)
-        self.win.title("Untrusted Third-Party DLL Warning")
+        self.win.title("Import as Chainload DLL" if chainload_override else "Untrusted Third-Party DLL Warning")
         self.win.geometry("560x360")
         self.win.minsize(480, 310)
         self.win.configure(bg=BG)
@@ -1500,22 +1503,35 @@ class TkTrustWarningDialog:
         ).pack(side="left", padx=(0, 8))
         tk.Label(
             hdr,
-            text="Only add or run third-party DLLs from trusted sources",
+            text="Unrecognized mod archive" if chainload_override else "Only add or run third-party DLLs from trusted sources",
             bg=BG, fg="#f2f2f2", font=(UI_FONT, 10, "bold"), anchor="w", justify="left", wraplength=430,
         ).pack(side="left", fill="x", expand=True)
 
-        tk.Label(
+        context = tk.Label(
             body, text=f"Action: {context_label}", bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w",
-        ).pack(fill="x", pady=(0, 6))
+            justify="left", wraplength=520,
+        )
+        context.pack(fill="x", pady=(0, 6))
 
-        tk.Label(
+        message = tk.Label(
             body,
             text=(
+                "After you apply your mods, the loader will try this DLL at game startup. "
+                "Compatibility is unverified. DLLs run with your user permissions, so only continue if you trust it."
+                if chainload_override else
                 "Native Windows DLLs execute with full access to your computer and files. "
                 "Only import, chainload, or run third-party DLLs from trusted sources you have verified yourself."
             ),
             bg=BG, fg="#cfcfcf", font=(UI_FONT, 9), anchor="w", justify="left", wraplength=520,
-        ).pack(fill="x", pady=(0, 8))
+        )
+        message.pack(fill="x", pady=(0, 8))
+
+        def wrap_copy(event) -> None:
+            width = max(1, event.width - 32)
+            context.configure(wraplength=width)
+            message.configure(wraplength=width)
+
+        body.bind("<Configure>", wrap_copy)
 
         tk.Label(
             body,
@@ -1540,13 +1556,14 @@ class TkTrustWarningDialog:
             variable=self.dont_show_var,
             style="DarkTrust.TCheckbutton",
         )
-        self.dont_show_checkbox.pack(anchor="w", pady=(0, 10))
+        if not chainload_override:
+            self.dont_show_checkbox.pack(anchor="w", pady=(0, 10))
 
         btn_row = tk.Frame(body, bg=BG)
         btn_row.pack(fill="x")
         self.allow_btn = tk.Button(
             btn_row,
-            text="Allow & Continue",
+            text="Load this DLL anyway" if chainload_override else "Allow & Continue",
             bg=ACCENT, fg=ACCENT_FG, activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
             font=(UI_FONT, 9, "bold"), relief="flat", padx=12, pady=5, cursor="hand2",
             command=self.confirm_allow,
@@ -2700,21 +2717,29 @@ class TkLoaderApp:
         self,
         entries: list[UntrustedDllEntry],
         context_label: str,
+        *,
+        chainload_override: bool = False,
     ) -> TkTrustWarningDialog:
-        return TkTrustWarningDialog(self.root, entries, context_label)
+        return TkTrustWarningDialog(self.root, entries, context_label, chainload_override=chainload_override)
 
     def confirm_untrusted_dlls(
         self,
         entries: list[UntrustedDllEntry],
         context_label: str,
+        *,
+        chainload_override: bool = False,
     ) -> bool:
         if not entries:
             return True
         prefs = load_trust_prefs(self.data_dir)
-        pending = filter_unacknowledged_dll_entries(entries, prefs)
-        if not pending:
-            return True
-        dlg = self.create_trust_warning_dialog(pending, context_label)
+        if chainload_override:
+            pending = entries
+            dlg = self.create_trust_warning_dialog(pending, context_label, chainload_override=True)
+        else:
+            pending = filter_unacknowledged_dll_entries(entries, prefs)
+            if not pending:
+                return True
+            dlg = self.create_trust_warning_dialog(pending, context_label)
         dlg.win.grab_set()
         self.root.wait_window(dlg.win)
         if not dlg.allowed:
@@ -3198,11 +3223,11 @@ class TkLoaderApp:
         pack_imported = False
         for zip_path in paths:
             try:
-                entries = collect_untrusted_dll_entries(archive_paths=[zip_path])
-                if entries and not self.confirm_untrusted_dlls(entries, f"Import {zip_path.name}"):
-                    cancelled_count += 1
-                    continue
                 if _PACKS_AVAILABLE and is_pack_file(zip_path):
+                    entries = collect_untrusted_dll_entries(archive_paths=[zip_path])
+                    if entries and not self.confirm_untrusted_dlls(entries, f"Import {zip_path.name}"):
+                        cancelled_count += 1
+                        continue
                     pack_res = apply_pack_import(
                         zip_path,
                         self.kit_dir,
@@ -3219,10 +3244,17 @@ class TkLoaderApp:
                     )
                     self.refresh_profiles(select_name=pack_res.profile_name)
                 else:
-                    pkg = import_mod_zip(zip_path, self.data_dir)
+                    pkg = import_mod_zip(
+                        zip_path, self.data_dir,
+                        confirm_dlls=lambda entries, override: self.confirm_untrusted_dlls(
+                            entries, f"Import {zip_path.name}", chainload_override=override,
+                        ),
+                    )
                     imported.append(pkg)
                     kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
                     self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}].")
+            except ModImportCancelled:
+                cancelled_count += 1
             except Exception as err:
                 errors.append((zip_path.name, str(err)))
                 self.append_log(f"Import failed ({zip_path.name}): {err}")

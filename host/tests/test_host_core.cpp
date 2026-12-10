@@ -1461,7 +1461,7 @@ static void test_diagnostics_report_completeness_and_privacy() {
     assert(n > 200u && n < sizeof(report));
 
     // Completeness assertions.
-    assert(std::strstr(report, "host_version: 0.6.2") != nullptr);
+    assert(std::strstr(report, "host_version: 0.6.3") != nullptr);
     assert(std::strstr(report, "build_id: 27267753") != nullptr);
     assert(std::strstr(report, kStockBuild27267753Sha) != nullptr);
     assert(std::strstr(report, "exe_commit_id: 48a77946f76f") != nullptr);

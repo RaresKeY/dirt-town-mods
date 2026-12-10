@@ -1866,7 +1866,9 @@ def _import_single_bundled_mod(
 
         # Stage into an isolated data dir first so a spoofed manifest id/kind cannot clobber real mods.
         stage_data = td_path / "stage_data"
-        staged_pkg = import_mod_zip(tmp_zip, stage_data)
+        staged_pkg = import_mod_zip(
+            tmp_zip, stage_data, allow_chainload_override=entry.kind == "proxy_version",
+        )
         if staged_pkg.id != entry.id:
             raise ValueError(
                 f"Pack integrity error: manifest declared mod '{entry.id}', "

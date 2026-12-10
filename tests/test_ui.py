@@ -152,6 +152,35 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
+    def test_unrecognized_standalone_dll_override_prompts_even_with_trust_suppressed(self):
+        import ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            core.save_trust_prefs(data_dir, {"suppress_unknown_dll_warning": True})
+            archive = _make_zip(root / "hud.zip", {"CustomHud.dll": _make_win64_dll(b"CUSTOM_HUD")})
+            win = self._new_window(root / "kit", data_dir)
+            try:
+                with patch.object(ui.TrustWarningDialog, "exec", lambda dialog: dialog.confirm_cancel()):
+                    self.assertEqual(win.import_zip_paths([archive]), ([], []))
+                self.assertEqual(core.discover_mods(root / "kit", data_dir), [])
+
+                def choose_override(dialog):
+                    self.assertEqual(dialog.allow_btn.text(), "Load this DLL anyway")
+                    self.assertTrue(dialog.cancel_btn.isDefault())
+                    self.assertTrue(dialog.dont_show_checkbox.isHidden())
+                    self.assertIn("CustomHud.dll", dialog.summary_text)
+                    dialog.allow_btn.click()
+
+                with patch.object(ui.TrustWarningDialog, "exec", choose_override):
+                    imported, errors = win.import_zip_paths([archive])
+                self.assertEqual(errors, [])
+                self.assertEqual([mod.kind for mod in imported], ["proxy_version"])
+                self.assertEqual([mod.id for mod in win.enabled_mods()], ["dll-hud"])
+            finally:
+                win.close()
+
     def test_empty_clean_state_hides_health_and_overlay_panels(self):
         stock_bytes = b"SYNTH_STOCK_CLEAN_UI" + b"\x22" * 512
         stock_sha = sha256_bytes(stock_bytes)
@@ -1011,6 +1040,40 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_unrecognized_standalone_dll_override(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        root_tk.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td, patch("steam.discover", return_value=[]):
+                root = Path(td)
+                data_dir = root / "data"
+                core.save_trust_prefs(data_dir, {"suppress_unknown_dll_warning": True})
+                archive = _make_zip(root / "hud.zip", {"CustomHud.dll": _make_win64_dll(b"CUSTOM_HUD")})
+                app = ui_tk.TkLoaderApp(root_tk, root / "kit", data_dir, LOADER_DIR)
+                create_dialog = app.create_trust_warning_dialog
+
+                def choose_override(*args, **kwargs):
+                    dialog = create_dialog(*args, **kwargs)
+                    self.assertEqual(dialog.allow_btn["text"], "Load this DLL anyway")
+                    self.assertEqual(dialog.dont_show_checkbox.winfo_manager(), "")
+                    self.assertIn("CustomHud.dll", dialog.summary_text)
+                    dialog.win.after_idle(dialog.allow_btn.invoke)
+                    return dialog
+
+                with patch.object(app, "create_trust_warning_dialog", side_effect=choose_override):
+                    imported, errors = app.import_zip_paths([archive])
+                self.assertEqual(errors, [])
+                self.assertEqual([mod.kind for mod in imported], ["proxy_version"])
+                self.assertEqual([mod.id for mod in app.enabled_mods()], ["dll-hud"])
+        finally:
+            root_tk.destroy()
+
     def test_tk_unified_flows_smoke_and_wiring(self):
         import tkinter as tk
         import ui_tk

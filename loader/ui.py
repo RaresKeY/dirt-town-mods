@@ -1,4 +1,4 @@
-"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.6.2)."""
+"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.6.3)."""
 
 from __future__ import annotations
 
@@ -78,6 +78,7 @@ from core import (
     ModMedia,
     ModPackage,
     ProviderSpec,
+    ModImportCancelled,
     UntrustedDllEntry,
     active_conflicts_for,
     build_mp_filter_choices,
@@ -2060,10 +2061,12 @@ class TrustWarningDialog(QDialog):
         entries: list[UntrustedDllEntry],
         context_label: str,
         parent: QWidget | None = None,
+        *,
+        chainload_override: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("configDialog")
-        self.setWindowTitle("Untrusted Third-Party DLL Warning")
+        self.setWindowTitle("Import as Chainload DLL" if chainload_override else "Untrusted Third-Party DLL Warning")
         self.setModal(True)
         self.setMinimumWidth(520)
         self.resize(560, 360)
@@ -2083,18 +2086,27 @@ class TrustWarningDialog(QDialog):
         badge.setProperty("severity", "warn")
         badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         hdr.addWidget(badge)
-        title_lbl = QLabel("Only add or run third-party DLLs from trusted sources", objectName="modTitle")
+        title_lbl = QLabel(
+            "Unrecognized mod archive" if chainload_override else "Only add or run third-party DLLs from trusted sources",
+            objectName="modTitle",
+        )
         title_lbl.setWordWrap(True)
         hdr.addWidget(title_lbl, 1)
         layout.addLayout(hdr)
 
         ctx_lbl = QLabel(f"Action: {context_label}", objectName="muted")
+        ctx_lbl.setTextFormat(Qt.TextFormat.PlainText)
         ctx_lbl.setWordWrap(True)
         layout.addWidget(ctx_lbl)
 
         body_lbl = QLabel(
-            "Native Windows DLLs execute with full access to your computer and files. "
-            "Only import, chainload, or run third-party DLLs from trusted sources you have verified yourself.",
+            (
+                "After you apply your mods, the loader will try this DLL at game startup. "
+                "Compatibility is unverified. DLLs run with your user permissions, so only continue if you trust it."
+                if chainload_override else
+                "Native Windows DLLs execute with full access to your computer and files. "
+                "Only import, chainload, or run third-party DLLs from trusted sources you have verified yourself."
+            ),
             objectName="summaryText",
         )
         body_lbl.setWordWrap(True)
@@ -2116,6 +2128,7 @@ class TrustWarningDialog(QDialog):
             "Suppress future third-party DLL warnings (you can re-enable them anytime under Advanced -> Reset trust warnings)."
         )
         layout.addWidget(self.dont_show_checkbox)
+        self.dont_show_checkbox.setVisible(not chainload_override)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 4, 0, 0)
@@ -2129,7 +2142,9 @@ class TrustWarningDialog(QDialog):
         self.cancel_btn.clicked.connect(self.confirm_cancel)
         btn_row.addWidget(self.cancel_btn)
 
-        self.allow_btn = QPushButton("Allow && Continue", objectName="launch")
+        self.allow_btn = QPushButton(
+            "Load this DLL anyway" if chainload_override else "Allow && Continue", objectName="launch",
+        )
         self.allow_btn.setFixedHeight(30)
         self.allow_btn.setAutoDefault(False)
         self.allow_btn.clicked.connect(self.confirm_allow)
@@ -3131,21 +3146,29 @@ class Window(QMainWindow):
         self,
         entries: list[UntrustedDllEntry],
         context_label: str,
+        *,
+        chainload_override: bool = False,
     ) -> TrustWarningDialog:
-        return TrustWarningDialog(entries, context_label, parent=self)
+        return TrustWarningDialog(entries, context_label, parent=self, chainload_override=chainload_override)
 
     def confirm_untrusted_dlls(
         self,
         entries: list[UntrustedDllEntry],
         context_label: str,
+        *,
+        chainload_override: bool = False,
     ) -> bool:
         if not entries:
             return True
         prefs = load_trust_prefs(self.data_dir)
-        pending = filter_unacknowledged_dll_entries(entries, prefs)
-        if not pending:
-            return True
-        dlg = self.create_trust_warning_dialog(pending, context_label)
+        if chainload_override:
+            pending = entries
+            dlg = self.create_trust_warning_dialog(pending, context_label, chainload_override=True)
+        else:
+            pending = filter_unacknowledged_dll_entries(entries, prefs)
+            if not pending:
+                return True
+            dlg = self.create_trust_warning_dialog(pending, context_label)
         dlg.exec()
         if not dlg.allowed:
             self.append_log(f"Cancelled {context_label}: untrusted third-party DLL not confirmed.")
@@ -3867,14 +3890,17 @@ class Window(QMainWindow):
         cancelled_count = 0
         for zip_path in mod_paths:
             try:
-                entries = collect_untrusted_dll_entries(archive_paths=[zip_path])
-                if entries and not self.confirm_untrusted_dlls(entries, f"Import {zip_path.name}"):
-                    cancelled_count += 1
-                    continue
-                pkg = import_mod_zip(zip_path, self.data_dir)
+                pkg = import_mod_zip(
+                    zip_path, self.data_dir,
+                    confirm_dlls=lambda entries, override: self.confirm_untrusted_dlls(
+                        entries, f"Import {zip_path.name}", chainload_override=override,
+                    ),
+                )
                 imported.append(pkg)
                 kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
                 self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}].")
+            except ModImportCancelled:
+                cancelled_count += 1
             except Exception as err:
                 errors.append((zip_path.name, str(err)))
                 self.append_log(f"Import failed ({zip_path.name}): {err}")
