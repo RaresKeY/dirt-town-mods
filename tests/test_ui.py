@@ -990,7 +990,7 @@ class TestQtUI(unittest.TestCase):
                 # 5. Staging 27267753 shows clean branch/build label + format = 2 guidance in Qt UI.
                 st_root = root / "st_27267753"
                 st_bytes = b"STAGING_27267753_QT" + b"\xaa" * 256
-                st_sha = verify.sha256_bytes(st_bytes)
+                st_sha = core.sha256_bytes(st_bytes)
                 _, st_game, st_prof = _make_steam_fixture(
                     st_root, st_bytes, branch="staging", build_id="27267753"
                 )
@@ -1003,7 +1003,9 @@ class TestQtUI(unittest.TestCase):
                     self.assertIn("Staging 27267753", win.game_badge.text())
                     self.assertIn("Staging 27267753", win.header_meta_lbl.text())
                     banner_texts = " ".join(lbl.text() for lbl in win.health_banner.findChildren(type(win.status)))
-                    self.assertIn("format = 2", banner_texts)
+                    self.assertIn("Official format = 1", banner_texts)
+                    issue_details = " ".join(i.detail for i in (win._last_status.health_issues if win._last_status else ()))
+                    self.assertIn("format = 2", issue_details)
             finally:
                 win.close()
 

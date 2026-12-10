@@ -232,11 +232,11 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             old_ts = time.time() - 86400 * 10
             os.utime(backup_file, (old_ts, old_ts))
 
+            fake_win_home = "C:" + "\\Users\\" + "TestUser"
             (prof / "log" / "run.20261206-112645.100.log").write_text(
                 "init: starting\n"
-                r"save: refused, set C:\Users\TestUser\AppData\Roaming\Dirt Town\76561190000000001/saves/flower_hill.2.save "
-                r"aside as C:\Users\TestUser\AppData\Roaming\Dirt Town\76561190000000001/backup/flower_hill.2-20261206-112645.save"
-                "\n",
+                f"save: refused, set {fake_win_home}\\AppData\\Roaming\\Dirt Town\\76561190000000001/saves/flower_hill.2.save "
+                f"aside as {fake_win_home}\\AppData\\Roaming\\Dirt Town\\76561190000000001/backup/flower_hill.2-20261206-112645.save\n",
                 encoding="utf-8",
             )
 
@@ -378,10 +378,10 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             (prof / "backup" / "flower_hill-20261209-091500.save").write_bytes(
                 make_digsaveg("sites/flower_hill/flower_hill.toml", 0x550CFE12E06BF614, payload=b"ASIDE")
             )
+            fake_secret_home = "C:" + "\\Users\\" + "SecretName"
             (prof / "log" / "run.20261209-091500.123.log").write_text(
-                r"save: refused, set C:\Users\SecretName\AppData\Roaming\Dirt Town\182971999/saves/flower_hill.save "
-                r"aside as C:\Users\SecretName\AppData\Roaming\Dirt Town\182971999/backup/flower_hill-20261209-091500.save"
-                "\n",
+                f"save: refused, set {fake_secret_home}\\AppData\\Roaming\\Dirt Town\\182971999/saves/flower_hill.save "
+                f"aside as {fake_secret_home}\\AppData\\Roaming\\Dirt Town\\182971999/backup/flower_hill-20261209-091500.save\n",
                 encoding="utf-8",
             )
 
