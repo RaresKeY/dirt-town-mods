@@ -293,6 +293,7 @@ def build_portable_zip(
         "ui_tk.py",
         "stock-files.sha256",
         "stock-files-27140130.sha256",
+        "stock-files-27267753.sha256",
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
     loader_media_dir = loader_dir / "media"

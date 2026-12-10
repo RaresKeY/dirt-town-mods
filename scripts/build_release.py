@@ -305,6 +305,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
         "ui_tk.py",
         "stock-files.sha256",
         "stock-files-27140130.sha256",
+        "stock-files-27267753.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     _add_loader_media_entries(loader_dir, entries)
@@ -372,7 +373,7 @@ def build_runtime_only_zip(
     rev = source_revision or "main"
     readme = (
         f"# Dirt Town Native Mod Runtime {version}\n\n"
-        f"DLL-only Runtime Only package for Steam build {BUILD_ID} (with backwards compatibility for build 27140130). "
+        f"DLL-only Runtime Only package for Steam build {BUILD_ID} (with compatibility for legacy build 27140130 and staging build 27267753). "
         "This single `runtime/version.dll` is the plugin host required by Dirt Town native plugins — "
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"
@@ -381,8 +382,8 @@ def build_runtime_only_zip(
         "— you do **not** need to install standalone `In-game Mod Control` anymore (any leftover legacy "
         "`dt_mods/ingame-control/` or `mods/ingame-control/` folder is automatically skipped while the built-in menu is active):\n\n"
         "- **MODS menu & conflict-free hotkey:** Open **MODS** from the **Main Menu** or **ESC Pause Menu**, "
-        "or press **F6** when running standalone (automatically switches to **F7** when chainloading a third-party "
-        "`version.dll` loader so hotkeys do not collide).\n"
+        "or press **F6** when running standalone (automatically switches to **F8** when chainloading a third-party "
+        "`version.dll` loader so hotkeys do not collide with community F6/F7/F10 menus; `f6`/`f7`/`f8`/`none` configurable via `[ui]`).\n"
         "- **MOD SETTINGS:** Configure live plugin options directly from the **Main Menu** or **ESC Pause Menu**.\n"
         "- **Co-op tags & summary:** See multiplayer compatibility badges (`Client-Only`, `Host + Clients`, etc.) "
         "and an at-a-glance co-op summary across your active mods.\n"
@@ -938,6 +939,7 @@ def build_all_mods_bundle_zip(
         "ui_tk.py",
         "stock-files.sha256",
         "stock-files-27140130.sha256",
+        "stock-files-27267753.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
     _add_loader_media_entries(loader_dir, entries)
