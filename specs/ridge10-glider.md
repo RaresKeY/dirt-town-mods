@@ -17,10 +17,11 @@ Committed specification for the standalone non-vehicle player hang glider plugin
   - `+0x66`: `player.jump` rising edge (deploys mid-air when airborne on foot above `min_deploy_agl_m` after takeoff grace; stows mid-flight after deploy grace).
 - Camera toggle uses `C` or Gamepad Right-Stick click; Chase & 1st-Person mouse/stick look follows Dirt Town's canonical `DtCamera` convention (`+yaw` RIGHT, `+pitch` UP, `-yrel` UP with `invert=false`).
 
-## Flight Physics (`src/r10_flight.h`)
+## Flight Physics & Soaring HUD (`src/r10_flight.h`, `src/r10_hud.h`)
 
 - 10.1 m span / 17.7 m² Dacron sail / 105 kg all-up mass flex-wing polar (~12:1 best glide at ~12.2 m/s, ~24 m/s pulled-in dive, coordinated bank-to-turn yaw up to ±52° bank, soft self-recovering stall onset).
-- Terrain slope ridge lift (3-point terrain elevation normal vs ambient valley breeze), ground-effect cushion below 6.5 m AGL, deterministic sunlit thermals, smooth flare landing transferring bounded run-out velocity back to on-foot `Walker`, water splashdown into swimming, and Jolt raycast obstacle protection.
+- Terrain slope ridge lift (3-point terrain elevation normal vs ambient valley breeze), ground-effect cushion below 6.5 m AGL, deterministic sunlit thermals, smooth flare landing transferring bounded run-out velocity back to on-foot `Walker`, water splashdown into swimming, and active Jolt raycast forward obstacle protection (`forward_hit_dist_m <= 1.65 m` triggers glancing scrape / hard-impact stow on the `1.5 m` inner probe while keeping the `3.5 m` outer proximity probe clear for ridge soaring).
+- Exports live soaring telemetry (`last_ridge_lift_mps`, `last_thermal_lift_mps`, `speed_tuck_active`, `glide_ratio`, `wind_speed_mps`, `wind_dir_deg`) plus pure-math `r10::compute_vario_signal()` for variometer audio/display. Paper HUD renders `RIDGE` / `THERMAL` / `VG TUCK` badges, `HDG`, `L/D` or `CLIMB` readout, ambient wind octant/speed, and airborne `draw_glider_deploy_prompt()`.
 
 ## Prone Posing & Hand-on-Control-Bar IK (`src/r10_pose.h`)
 
