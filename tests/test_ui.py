@@ -227,7 +227,9 @@ class TestQtUI(unittest.TestCase):
                     Qt.MouseButton.LeftButton,
                     Qt.KeyboardModifier.NoModifier,
                 )
-                win.dropEvent(drop_ev)
+                with patch.object(win, "confirm_untrusted_dlls", return_value=True) as mock_trust:
+                    win.dropEvent(drop_ev)
+                self.assertGreaterEqual(mock_trust.call_count, 2)
                 self.assertTrue(drop_ev.isAccepted())
                 self.assertIn("failed", win.status.text().lower())
 
@@ -282,7 +284,8 @@ class TestQtUI(unittest.TestCase):
                 self.assertIn("coexisting_winmm", win.health_action_buttons)
 
                 # 1-click Import & Chainload for foreign version.dll.
-                win.health_action_buttons["foreign_version_dll"].click()
+                with patch.object(win, "confirm_untrusted_dlls", return_value=True):
+                    win.health_action_buttons["foreign_version_dll"].click()
                 self.app.processEvents()
                 self.assertIn("community-modloader", [m.id for m in win.mods])
                 self.assertIn("community-modloader", [m.id for m in win.enabled_mods()])
@@ -290,7 +293,8 @@ class TestQtUI(unittest.TestCase):
                 self.assertFalse(win.health_action_buttons["foreign_version_dll"].isEnabled())
 
                 # 1-click Import winmm.dll.
-                win.health_action_buttons["coexisting_winmm"].click()
+                with patch.object(win, "confirm_untrusted_dlls", return_value=True):
+                    win.health_action_buttons["coexisting_winmm"].click()
                 self.app.processEvents()
                 self.assertIn("foreign-winmm-proxy", [m.id for m in win.mods])
                 self.assertFalse(win.health_action_buttons["coexisting_winmm"].isEnabled())
@@ -853,6 +857,156 @@ class TestQtUI(unittest.TestCase):
             finally:
                 win.close()
 
+    def test_trust_warning_modal_cancel_acknowledge_suppress_reset_and_staging_27267753_qt(self):
+        import ui
+
+        stock_bytes = b"SYNTH_STOCK_TRUST_QT" + b"\xdd" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        foreign_ver = _make_win64_dll(b"ModLoaderApi", b"DT-MOD-LOADER-VERSION=2.5.0")
+        foreign_winmm = _make_win64_dll(b"WINMM_TRUST_QT")
+        comm_dll = _make_win64_dll(b"COMM_TRUST_QT")
+        extra_chain = _make_win64_dll(b"CHAIN_EXTRA_QT")
+        pack_dll = _make_win64_dll(b"PACK_DLL_QT")
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, branch="public", build_id="27184849")
+            data_dir = root / "data"
+
+            z_proxy_v = _make_zip(root / "proxy-v.zip", {"version.dll": foreign_ver})
+            z_comm = _make_zip(root / "comm-dll.zip", {
+                "mod.toml": 'id = "comm-dll"\nname = "Community Code"\n',
+                "code.dll": comm_dll,
+            })
+            z_pack = _make_zip(root / "bundle.dtpack.zip", {
+                "dt-pack.json": '{"format":"dirt-town-modpack","schema":1}',
+                "mods/third/third.dll": pack_dll,
+            })
+            (game_dir / "version.dll").write_bytes(foreign_ver)
+            (game_dir / "winmm.dll").write_bytes(foreign_winmm)
+            (game_dir / "extra_cl.dll").write_bytes(extra_chain)
+
+            win = self._new_window(kit_dir, data_dir, game_dir)
+            try:
+                # 1. Inspect real TrustWarningDialog contents + default Cancel + checkbox state.
+                entries_v = core.collect_untrusted_dll_entries(archive_paths=[z_proxy_v])
+                dlg = win.create_trust_warning_dialog(entries_v, "Import proxy-v.zip")
+                try:
+                    self.assertFalse(dlg.allowed)
+                    self.assertFalse(dlg.dont_show_again)
+                    self.assertTrue(dlg.cancel_btn.isDefault())
+                    self.assertIn("version.dll", dlg.summary_text)
+                    self.assertIn(sha256_bytes(foreign_ver)[:12], dlg.summary_text)
+                    self.assertEqual(dlg.dont_show_checkbox.text(), "Don't show this warning again")
+                    # Cancel even with checkbox ticked must NOT record allow/suppression.
+                    dlg.set_dont_show_again(True)
+                    dlg.confirm_cancel()
+                    self.assertFalse(dlg.allowed)
+                finally:
+                    dlg.close()
+
+                # 2. Trigger 1 (Import): Cancel aborts cleanly leaving zero files in data_dir/mods/.
+                def fake_exec_cancel(d):
+                    d.set_dont_show_again(True)
+                    d.confirm_cancel()
+                    return 0
+
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_cancel):
+                    imp, errs = win.import_zip_paths([z_proxy_v, z_comm, z_pack])
+                self.assertEqual(imp, [])
+                self.assertEqual(errs, [])
+                self.assertFalse((data_dir / "mods").exists() and any((data_dir / "mods").iterdir()))
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                # 3. Trigger 1 Allow & Continue records SHA-256 hash so subsequent Apply does NOT re-prompt for it!
+                prompt_calls: list[str] = []
+
+                def fake_exec_allow(d):
+                    prompt_calls.append(d.context_label)
+                    d.confirm_allow()
+                    return 1
+
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_allow):
+                    imp2, errs2 = win.import_zip_paths([z_proxy_v])
+                self.assertEqual(len(imp2), 1)
+                self.assertEqual(errs2, [])
+                self.assertEqual(prompt_calls, ["Import proxy-v.zip"])
+                prefs_after = core.load_trust_prefs(data_dir)
+                self.assertFalse(prefs_after["suppress_unknown_dll_warning"])
+                self.assertIn(sha256_bytes(foreign_ver), prefs_after["acknowledged_dll_hashes"])
+                self.assertTrue(win.reset_trust_btn.isEnabled())
+
+                # Remove unmanaged winmm.dll so only the already-acknowledged version.dll is active on Apply.
+                (game_dir / "winmm.dll").unlink()
+                prompt_calls.clear()
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_allow), \
+                     patch.object(ui, "deploy_to_steam", return_value={"enabled_mods": [imp2[0].id], "host_dll": "version.dll"}) as mock_dep:
+                    win.on_apply()
+                self.assertEqual(prompt_calls, [])
+                self.assertEqual(mock_dep.call_count, 1)
+
+                # 4. Trigger 3 (Advanced Add DLL): Cancel leaves chainload_edit untouched; Allow with "Don't show again" suppresses future prompts!
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_cancel):
+                    self.assertFalse(win.add_chainload_dll(game_dir / "extra_cl.dll"))
+                self.assertEqual(win.chainload_edit.text().strip(), "")
+
+                def fake_exec_allow_suppress(d):
+                    prompt_calls.append(d.context_label)
+                    d.set_dont_show_again(True)
+                    d.confirm_allow()
+                    return 1
+
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_allow_suppress):
+                    self.assertTrue(win.add_chainload_dll(game_dir / "extra_cl.dll"))
+                self.assertIn("extra_cl.dll", win.chainload_edit.text())
+                self.assertTrue(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                # With suppression active, importing z_comm does NOT show the dialog!
+                prompt_calls.clear()
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_allow):
+                    imp3, errs3 = win.import_zip_paths([z_comm])
+                self.assertEqual(len(imp3), 1)
+                self.assertEqual(errs3, [])
+                self.assertEqual(prompt_calls, [])
+
+                # Clicking "Reset trust warnings" re-enables prompts and clears acknowledged hashes!
+                win.reset_trust_btn.click()
+                self.app.processEvents()
+                reset_prefs = core.load_trust_prefs(data_dir)
+                self.assertFalse(reset_prefs["suppress_unknown_dll_warning"])
+                self.assertEqual(reset_prefs["acknowledged_dll_hashes"], [])
+                self.assertFalse(win.reset_trust_btn.isEnabled())
+
+                # Trigger 2 (Health banner Import & Chainload) prompts again after reset!
+                prompt_calls.clear()
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_cancel):
+                    self.assertIsNone(win.import_foreign_dll("version.dll"))
+                # Trigger 3 (Apply to Steam) prompts again after reset and Cancel aborts deploy!
+                with patch.object(ui.TrustWarningDialog, "exec", fake_exec_cancel), \
+                     patch.object(ui, "deploy_to_steam") as mock_dep2:
+                    win.on_apply()
+                self.assertEqual(mock_dep2.call_count, 0)
+
+                # 5. Staging 27267753 shows clean branch/build label + format = 2 guidance in Qt UI.
+                st_root = root / "st_27267753"
+                st_bytes = b"STAGING_27267753_QT" + b"\xaa" * 256
+                st_sha = verify.sha256_bytes(st_bytes)
+                _, st_game, st_prof = _make_steam_fixture(
+                    st_root, st_bytes, branch="staging", build_id="27267753"
+                )
+                (st_prof / "mods" / "legacy_v1").mkdir(parents=True, exist_ok=True)
+                (st_prof / "mods" / "legacy_v1" / "mod.toml").write_text('format = 1\nname = "Old V1"\n', encoding="utf-8")
+                with patch.dict(core.KNOWN_STOCK_BUILDS, {st_sha: ("27267753", "stock-files-27267753.sha256")}):
+                    win.game_edit.setText(str(st_game))
+                    win.profile_edit.setText(str(st_prof))
+                    self.app.processEvents()
+                    self.assertIn("Staging 27267753", win.game_badge.text())
+                    self.assertIn("Staging 27267753", win.header_meta_lbl.text())
+                    banner_texts = " ".join(lbl.text() for lbl in win.health_banner.findChildren(type(win.status)))
+                    self.assertIn("format = 2", banner_texts)
+            finally:
+                win.close()
+
 
 class TestTkUI(unittest.TestCase):
     def test_tk_unified_flows_smoke_and_wiring(self):
@@ -896,7 +1050,8 @@ class TestTkUI(unittest.TestCase):
                 self.assertEqual(str(app.diag_btn["state"]), "normal")
 
                 # 1-click foreign version.dll import in Tk.
-                pkg = app.import_foreign_dll("version.dll")
+                with patch.object(app, "confirm_untrusted_dlls", return_value=True):
+                    pkg = app.import_foreign_dll("version.dll")
                 self.assertIsNotNone(pkg)
                 self.assertIn("community-modloader", [m.id for m in app.mods])
 
@@ -963,7 +1118,8 @@ class TestTkUI(unittest.TestCase):
                 app.profile_dir_var.set(str(profile_dir))
                 seen_apply = {}
                 seen_un = {}
-                with patch.object(ui_tk, "deploy_to_steam", side_effect=lambda *a, **kw: (seen_apply.update(kw), {"enabled_mods": ["ov-a"], "host_dll": "version.dll"})[1]), \
+                with patch.object(app, "confirm_untrusted_dlls", return_value=True), \
+                     patch.object(ui_tk, "deploy_to_steam", side_effect=lambda *a, **kw: (seen_apply.update(kw), {"enabled_mods": ["ov-a"], "host_dll": "version.dll"})[1]), \
                      patch.object(ui_tk, "uninstall_from_steam", side_effect=lambda *a, **kw: (seen_un.update(kw), {"restored_foreign_host": False, "restored_foreign_winmm": False})[1]):
                     app.on_apply()
                     app.on_uninstall()
@@ -1280,6 +1436,145 @@ class TestTkUI(unittest.TestCase):
 
             if root_tk is None:
                 self.skipTest(f"Tk display unavailable (Qt verified): {tk_err}")
+
+    def test_tk_trust_warning_modal_parity_shared_prefs_and_reset(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+            root_tk.withdraw()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+
+        stock_bytes = b"SYNTH_STOCK_TRUST_TK" + b"\xee" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        foreign_ver = _make_win64_dll(b"ModLoaderApi", b"DT-MOD-LOADER-VERSION=2.5.0")
+        comm_dll = _make_win64_dll(b"COMM_TRUST_TK")
+        extra_cl = _make_win64_dll(b"CHAIN_EXTRA_TK")
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, game_dir, _ = _make_steam_fixture(root, stock_bytes, branch="public", build_id="27184849")
+            data_dir = root / "data"
+
+            z_proxy_v = _make_zip(root / "proxy-v.zip", {"version.dll": foreign_ver})
+            z_comm = _make_zip(root / "comm-dll.zip", {
+                "mod.toml": 'id = "comm-dll"\nname = "Community Code"\n',
+                "code.dll": comm_dll,
+            })
+            (game_dir / "version.dll").write_bytes(foreign_ver)
+            (game_dir / "extra_cl.dll").write_bytes(extra_cl)
+
+            with patch("steam.discover", return_value=[game_dir]):
+                app = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
+            try:
+                root_tk.update_idletasks()
+
+                # 1. Inspect real TkTrustWarningDialog (with ttk.Checkbutton).
+                entries_v = core.collect_untrusted_dll_entries(archive_paths=[z_proxy_v])
+                dlg = app.create_trust_warning_dialog(entries_v, "Import proxy-v.zip")
+                dlg.win.withdraw()
+                root_tk.update_idletasks()
+                self.assertFalse(dlg.allowed)
+                self.assertFalse(dlg.dont_show_again)
+                self.assertIn("version.dll", dlg.summary_text)
+                self.assertIn(sha256_bytes(foreign_ver)[:12], dlg.summary_text)
+                self.assertEqual(str(dlg.dont_show_checkbox.cget("text")), "Don't show this warning again")
+                dlg.confirm_cancel()
+                self.assertFalse(dlg.allowed)
+
+                # 2. Trigger 1 (Import): Cancel aborts cleanly leaving zero files in mods/.
+                def drive_dialog(action: str, suppress: bool = False):
+                    def _wait(win):
+                        win.withdraw()
+                        # Find the active dialog instance attached via helper closure below
+                        if action == "allow":
+                            active_dlg[0].set_dont_show_again(suppress)
+                            active_dlg[0].confirm_allow()
+                        else:
+                            active_dlg[0].set_dont_show_again(suppress)
+                            active_dlg[0].confirm_cancel()
+                    return _wait
+
+                active_dlg: list[ui_tk.TkTrustWarningDialog] = []
+                orig_create = app.create_trust_warning_dialog
+
+                def tracked_create(entries, ctx):
+                    d = orig_create(entries, ctx)
+                    d.win.withdraw()
+                    active_dlg[:] = [d]
+                    return d
+
+                with patch.object(app, "create_trust_warning_dialog", side_effect=tracked_create), \
+                     patch.object(root_tk, "wait_window", side_effect=drive_dialog("cancel", suppress=True)):
+                    imp, errs = app.import_zip_paths([z_proxy_v])
+                self.assertEqual(imp, [])
+                self.assertEqual(errs, [])
+                self.assertFalse((data_dir / "mods").exists() and any((data_dir / "mods").iterdir()))
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                # 3. Allow records hash -> repeat Apply for same DLL does NOT re-prompt!
+                shown_count = [0]
+
+                def tracked_create_count(entries, ctx):
+                    shown_count[0] += 1
+                    return tracked_create(entries, ctx)
+
+                with patch.object(app, "create_trust_warning_dialog", side_effect=tracked_create_count), \
+                     patch.object(root_tk, "wait_window", side_effect=drive_dialog("allow", suppress=False)):
+                    imp2, errs2 = app.import_zip_paths([z_proxy_v])
+                self.assertEqual(len(imp2), 1)
+                self.assertEqual(errs2, [])
+                self.assertEqual(shown_count[0], 1)
+                self.assertIn(sha256_bytes(foreign_ver), core.load_trust_prefs(data_dir)["acknowledged_dll_hashes"])
+                self.assertEqual(str(app.reset_trust_btn["state"]), "normal")
+
+                shown_count[0] = 0
+                with patch.object(app, "create_trust_warning_dialog", side_effect=tracked_create_count), \
+                     patch.object(ui_tk, "deploy_to_steam", return_value={"enabled_mods": [imp2[0].id], "host_dll": "version.dll"}) as mock_dep:
+                    app.on_apply()
+                self.assertEqual(shown_count[0], 0)
+                self.assertEqual(mock_dep.call_count, 1)
+
+                # 4. Trigger 3 (Add DLL): Allow + "Don't show again" suppresses future prompts (shared trust-prefs.json).
+                with patch.object(app, "create_trust_warning_dialog", side_effect=tracked_create_count), \
+                     patch.object(root_tk, "wait_window", side_effect=drive_dialog("allow", suppress=True)):
+                    self.assertTrue(app.add_chainload_dll(game_dir / "extra_cl.dll"))
+                self.assertIn("extra_cl.dll", app.chainload_var.get())
+                self.assertTrue(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                shown_count[0] = 0
+                with patch.object(app, "create_trust_warning_dialog", side_effect=tracked_create_count):
+                    imp3, errs3 = app.import_zip_paths([z_comm])
+                self.assertEqual(len(imp3), 1)
+                self.assertEqual(errs3, [])
+                self.assertEqual(shown_count[0], 0)
+
+                # 5. Reset trust warnings re-enables prompts and Cancel blocks Apply cleanly.
+                app.on_reset_trust_warnings()
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+                self.assertEqual(core.load_trust_prefs(data_dir)["acknowledged_dll_hashes"], [])
+                self.assertEqual(str(app.reset_trust_btn["state"]), "disabled")
+
+                with patch.object(app, "create_trust_warning_dialog", side_effect=tracked_create_count), \
+                     patch.object(root_tk, "wait_window", side_effect=drive_dialog("cancel", suppress=False)), \
+                     patch.object(ui_tk, "deploy_to_steam") as mock_dep2:
+                    app.on_apply()
+                self.assertEqual(shown_count[0], 1)
+                self.assertEqual(mock_dep2.call_count, 0)
+
+                # 6. Staging 27267753 shows clean branch/build label in Tk UI.
+                st_root = root / "st_27267753_tk"
+                _, st_game, _ = _make_steam_fixture(
+                    st_root, b"STAGING_27267753_TK" + b"\xbb" * 256, branch="staging", build_id="27267753"
+                )
+                app.game_var.set(str(st_game))
+                app.refresh_state()
+                self.assertIn("Staging 27267753", app.badge_var.get())
+                self.assertIn("Staging 27267753", app.header_meta_var.get())
+            finally:
+                root_tk.destroy()
 
 
 if __name__ == "__main__":

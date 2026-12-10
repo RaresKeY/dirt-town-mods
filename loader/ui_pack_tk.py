@@ -49,7 +49,7 @@ _PACK_MP_LABELS: dict[str, str] = {
 }
 _PACK_MP_COLORS: dict[str, tuple[str, str, str]] = {
     **MP_BADGE_COLORS,
-    "solo_only": MP_BADGE_COLORS["unsynced"],
+    "solo_only": MP_BADGE_COLORS.get("solo_only") or MP_BADGE_COLORS.get("unsynced", MP_BADGE_COLORS["all_players"]),
 }
 
 _STATUS_BADGE_META: dict[str, tuple[str, str, str]] = {
@@ -899,7 +899,7 @@ class TkPackImportPreviewDialog(tk.Toplevel):
                 dll_lbl.pack(side="right", padx=(4, 0))
 
             mp_label = _PACK_MP_LABELS.get(mp_scope, mp_scope)
-            mp_bg, _mp_bd, mp_fg = _PACK_MP_COLORS.get(mp_scope, _PACK_MP_COLORS["unknown"])
+            mp_bg, _mp_bd, mp_fg = _PACK_MP_COLORS.get(mp_scope, _PACK_MP_COLORS["all_players"])
             mp_lbl = tk.Label(
                 top, text=mp_label, bg=mp_bg, fg=mp_fg,
                 font=(UI_FONT, 7, "bold"), padx=5, pady=1,

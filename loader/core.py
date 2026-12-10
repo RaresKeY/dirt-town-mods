@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -19,7 +20,7 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Sequence
 import zipfile
 
 try:
@@ -49,8 +50,12 @@ from saves import (
 )
 from verify import (
     BUILD_ID,
+    KNOWN_BUILD_LABELS,
     KNOWN_STOCK_BUILDS,
+    PREV_BUILD_27140130,
+    STAGING_BUILD_27267753,
     STOCK_EXE_SHA256,
+    format_build_label,
     read_verified_provider,
     sha256_bytes,
     sha256_file,
@@ -64,6 +69,9 @@ STATE_FILENAME = ".dt-mod-state.json"
 PKG_META_FILENAME = ".dt-pkg.json"
 PROFILES_FILENAME = "profiles.json"
 OVERLAY_ORDER_FILENAME = "overlay-order.json"
+TRUST_PREFS_FILENAME = "trust-prefs.json"
+MAX_TRUST_HASHES = 512
+OFFICIAL_MOD_FORMATS: tuple[int, ...] = (1, 2)
 CONFIG_FILENAME = "dt_mods.toml"
 MATERIALS_CONFIG_FILENAME = "dt_materials.toml"
 HEAVY_SHADERS_CONFIG_FILENAME = "dt_heavy_shaders.toml"
@@ -408,6 +416,18 @@ class GameHealthIssue:
 
 
 @dataclass(frozen=True)
+class UntrustedDllEntry:
+    filename: str
+    classification: str
+    source: str
+    sha256: str = ""
+
+    @property
+    def short_sha256(self) -> str:
+        return self.sha256[:12] if self.sha256 else "unknown"
+
+
+@dataclass(frozen=True)
 class GameStatus:
     game_dir: Path
     exe_sha256: str
@@ -642,12 +662,12 @@ def detect_third_party_items(
 
 def format_game_status(st: GameStatus) -> str:
     """Format a compact compatibility-aware status summary shared by Qt and Tk GUIs."""
-    branch_tag = f" [{st.steam_branch}]" if st.steam_branch and st.steam_branch != "public" else ""
     if st.exe_is_stock:
-        exe_txt = f"Stock build {st.build_id}{branch_tag}"
+        exe_txt = f"Stock {format_build_label(st.build_id, st.steam_branch)}"
     elif st.steam_manifest_build and st.steam_manifest_build not in {b for b, _ in KNOWN_STOCK_BUILDS.values()}:
-        exe_txt = f"Different/modified exe (build {st.steam_manifest_build}{branch_tag})"
+        exe_txt = f"Different/modified exe ({format_build_label(st.steam_manifest_build, st.steam_branch)})"
     else:
+        branch_tag = f" [{st.steam_branch}]" if st.steam_branch and st.steam_branch != "public" else ""
         exe_txt = f"Different/modified exe{branch_tag}"
     parts: list[str] = [exe_txt]
     if st.host_installed:
@@ -858,17 +878,8 @@ def is_our_runtime_host_dll(path: Path) -> bool:
         return False
 
 
-def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
-    """Safely inspect a Win64 version.dll binary for known community loader markers."""
-    try:
-        if not path.is_file() or path.is_symlink():
-            return None, None
-        size = path.stat().st_size
-        if size <= 0 or size > (64 << 20):
-            return "foreign-version-dll", None
-        raw = path.read_bytes()
-    except OSError:
-        return None, None
+def _inspect_foreign_host_bytes(raw: bytes) -> tuple[str, str | None]:
+    """Classify raw Win64 version.dll bytes without executing them."""
     if OWN_HOST_SIGNATURE in raw:
         return "own-runtime-host", None
     has_api = (b"ModLoaderApi" in raw) or (b"ModLoaderMachineDisplay" in raw)
@@ -892,6 +903,20 @@ def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
     if b"Mod Menu Files" in raw or b"mod-menu-settings.ini" in raw:
         return "jewaldt-mod-menu", None
     return "foreign-version-dll", None
+
+
+def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
+    """Safely inspect a Win64 version.dll binary for known community loader markers."""
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None, None
+        size = path.stat().st_size
+        if size <= 0 or size > (64 << 20):
+            return "foreign-version-dll", None
+        raw = path.read_bytes()
+    except OSError:
+        return None, None
+    return _inspect_foreign_host_bytes(raw)
 
 
 def _mods_conflict(a: ModPackage, b: ModPackage) -> bool:
@@ -1876,6 +1901,20 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
     deploy_meta = raw.get("deploy_meta", {})
     if not isinstance(deploy_meta, dict):
         raise ValueError(f"Invalid deploy_meta in {meta_path}")
+    deploy_meta = dict(deploy_meta)
+    source_format = str(raw.get("source_format", kind))
+    if kind == "official":
+        raw_fmt = deploy_meta.get("format")
+        if isinstance(raw_fmt, bool) or raw_fmt not in OFFICIAL_MOD_FORMATS:
+            if isinstance(raw_fmt, str) and raw_fmt.strip() in ("1", "2"):
+                deploy_meta["format"] = int(raw_fmt.strip())
+            else:
+                deploy_meta["format"] = 2 if source_format == "official_v2" else 1
+    elif kind == "community":
+        raw_subs = deploy_meta.get("official_subdirs", [])
+        raw_fmts = deploy_meta.get("official_subdir_formats")
+        if isinstance(raw_subs, list) and raw_subs and not isinstance(raw_fmts, dict):
+            deploy_meta["official_subdir_formats"] = {str(s): 1 for s in raw_subs}
 
     # Re-validate binary/path invariants on load so tampered staged packages are rejected.
     if kind in ("proxy_version", "proxy_winmm"):
@@ -1938,8 +1977,8 @@ def load_pkg_metadata(mod_dir: Path) -> ModPackage:
         allow_unknown_build=bool(raw.get("allow_unknown_build", True)),
         kind=kind,
         author=str(raw.get("author", "")),
-        source_format=str(raw.get("source_format", kind)),
-        deploy_meta=dict(deploy_meta),
+        source_format=source_format,
+        deploy_meta=deploy_meta,
         media=media,
         multiplayer=multiplayer,
     )
@@ -2024,7 +2063,8 @@ def format_mod_summary(
         meta_line = f"{kind_txt} · {build_lbl} {builds_txt}{author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "official":
         official_id = str(mod.deploy_meta.get("official_id", mod.id))
-        meta_line = f"Official 0.2.0 mod: <profile>/mods/{official_id}/ (format = 1){author_txt}{req_txt}{rec_txt}."
+        fmt = official_mod_format(mod)
+        meta_line = f"Official 0.2.0 mod: <profile>/mods/{official_id}/ (format = {fmt}){author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "map":
         sites = ", ".join(mod.deploy_meta.get("site_names", [mod.id]))
         meta_line = f"Custom site map: <profile>/sites/{sites}/{author_txt}{req_txt}{rec_txt}."
@@ -2045,7 +2085,16 @@ def format_mod_summary(
         if mod.deploy_meta.get("has_catalog"):
             extras.append("catalog")
         if mod.deploy_meta.get("has_official_subdir"):
-            extras.append("0.2.0 official/ hybrid")
+            sub_fmts = mod.deploy_meta.get("official_subdir_formats", {})
+            fmts = sorted({
+                int(v) for v in (sub_fmts.values() if isinstance(sub_fmts, dict) else ())
+                if isinstance(v, int) and not isinstance(v, bool) and v in OFFICIAL_MOD_FORMATS
+            })
+            if fmts:
+                fmt_txt = "/".join(str(f) for f in fmts)
+                extras.append(f"0.2.0 official/ hybrid (format = {fmt_txt})")
+            else:
+                extras.append("0.2.0 official/ hybrid")
         extra_txt = f" ({', '.join(extras)})" if extras else ""
         meta_line = f"Community mod: mods/{mod.id}/{extra_txt}{author_txt}{req_txt}{rec_txt}."
     elif mod.kind == "proxy_version":
@@ -2291,18 +2340,74 @@ def _extract_site_edits(mt: dict[str, Any]) -> list[dict[str, str]]:
     return edits
 
 
-def _find_official_subdirs(root: Path) -> list[str]:
+def _parse_official_format(mt: dict[str, Any]) -> int | None:
+    """Parse an Official Dirt Town 0.2.0+ mod.toml `format` field (1 or 2), or return None."""
+    raw_fmt = mt.get("format")
+    if raw_fmt is None and isinstance(mt.get("mod"), dict):
+        raw_fmt = mt["mod"].get("format")
+    if isinstance(raw_fmt, bool) or raw_fmt is None:
+        return None
+    if isinstance(raw_fmt, int) and raw_fmt in OFFICIAL_MOD_FORMATS:
+        return raw_fmt
+    if isinstance(raw_fmt, str) and raw_fmt.strip() in ("1", "2"):
+        return int(raw_fmt.strip())
+    return None
+
+
+def official_mod_format(mod_or_meta: ModPackage | dict[str, Any]) -> int:
+    """Return the normalized Official mod format version (1 or 2), defaulting to 1 for legacy packages."""
+    if isinstance(mod_or_meta, ModPackage):
+        meta = mod_or_meta.deploy_meta
+        src_fmt = mod_or_meta.source_format
+    else:
+        meta = mod_or_meta
+        src_fmt = ""
+    raw_fmt = meta.get("format") if isinstance(meta, dict) else None
+    if not isinstance(raw_fmt, bool):
+        if isinstance(raw_fmt, int) and raw_fmt in OFFICIAL_MOD_FORMATS:
+            return raw_fmt
+        if isinstance(raw_fmt, str) and raw_fmt.strip() in ("1", "2"):
+            return int(raw_fmt.strip())
+    return 2 if src_fmt == "official_v2" else 1
+
+
+def expected_official_format_for_build(
+    build_id: str | None,
+    steam_branch: str | None = None,
+) -> int | None:
+    """Return expected Official 0.2.0 mod format for a Dirt Town build: 0=unsupported (0.1.0), 1, 2, or None."""
+    bid = (build_id or "").strip()
+    branch = (steam_branch or "").strip().lower()
+    if bid in (BUILD_ID, PREV_BUILD_27140130) and branch != "staging":
+        return 0
+    if bid.isdigit():
+        num = int(bid)
+        if num >= int(STAGING_BUILD_27267753):
+            return 2
+        if branch == "staging":
+            return 1
+    return None
+
+
+def _find_official_subdirs(root: Path) -> dict[str, int]:
+    """Return `{subdir_name: format_version}` for valid `official/<child>/mod.toml` folders."""
     off_dir = root / "official"
     if not off_dir.is_dir() or off_dir.is_symlink():
-        return []
-    found: list[str] = []
+        return {}
+    found: dict[str, int] = {}
     for child in sorted(off_dir.iterdir(), key=lambda p: p.name.lower()):
         if not child.is_dir() or child.is_symlink():
             continue
         if not SAFE_DIRNAME_RE.fullmatch(child.name) or ".." in child.name:
             continue
-        if (child / "mod.toml").is_file() and not (child / "mod.toml").is_symlink():
-            found.append(child.name)
+        toml_path = child / "mod.toml"
+        if toml_path.is_file() and not toml_path.is_symlink():
+            try:
+                parsed = _parse_toml_tolerant(toml_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                parsed = {}
+            fmt = _parse_official_format(parsed)
+            found[child.name] = fmt if fmt is not None else 1
     return found
 
 
@@ -2386,7 +2491,8 @@ def _classify_and_normalize_staged(
     has_version_dll = HOST_DLL_NAME in lower_by_name
     has_winmm_dll = WINMM_DLL_NAME in lower_by_name
     has_mod_toml = (staged / "mod.toml").is_file()
-    official_subdirs = _find_official_subdirs(staged)
+    official_subdir_formats = _find_official_subdirs(staged)
+    official_subdirs = list(official_subdir_formats.keys())
     sites_in_dir = _find_site_names_in_sites_dir(staged)
     has_override_dir = any(len(p.parts) > 1 and p.parts[0].lower() == "override" for p in rel_files)
     has_sites_dir = bool(sites_in_dir)
@@ -2495,7 +2601,7 @@ def _classify_and_normalize_staged(
     has_catalog = has_events = has_byte_patch = False
     dll_files = [p for p in rel_files if p.suffix.lower() == ".dll"]
     has_code_dll = bool(dll_files)
-    is_official_format_1 = False
+    official_format: int | None = None
     if has_mod_toml:
         mt_text = (staged / "mod.toml").read_text(encoding="utf-8", errors="replace")
         mt = _parse_toml_tolerant(mt_text)
@@ -2504,14 +2610,11 @@ def _classify_and_normalize_staged(
         has_catalog = bool(mt.get("catalog"))
         has_events = "events" in mt and bool(mt.get("events"))
         has_byte_patch = bool(mt.get("byte_patch"))
-        raw_fmt = mt.get("format")
-        if raw_fmt is None and isinstance(mt.get("mod"), dict):
-            raw_fmt = mt["mod"].get("format")
-        is_official_format_1 = (raw_fmt == 1 or str(raw_fmt).strip() == "1")
+        official_format = _parse_official_format(mt)
 
-    # 5. Official Dirt Town 0.2.0+ Mod (`mod.toml` with `format = 1` and no community/overlay/DLL payload,
-    #    or standalone `official/<subid>/mod.toml` with `format = 1`).
-    if has_mod_toml and is_official_format_1 and not (has_catalog or has_events or has_byte_patch or has_code_dll or has_override_dir or site_edits):
+    # 5. Official Dirt Town 0.2.0+ Mod (`mod.toml` with `format = 1` or `format = 2` and no community/overlay/DLL payload,
+    #    or standalone `official/<subid>/mod.toml` with `format = 1` or `format = 2`).
+    if has_mod_toml and official_format in OFFICIAL_MOD_FORMATS and not (has_catalog or has_events or has_byte_patch or has_code_dll or has_override_dir or site_edits):
         mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="official-mod")
         official_id = mt_id if (mt_id and SAFE_DIRNAME_RE.fullmatch(mt_id)) else mod_id
         _write_pkg_meta(staged, {
@@ -2519,17 +2622,17 @@ def _classify_and_normalize_staged(
             "id": mod_id,
             "name": mt_name or fallback_name,
             "version": mt_ver or "1.0.0",
-            "summary": mt_summary or f"Official Dirt Town 0.2.0+ mod ({official_id}).",
+            "summary": mt_summary or f"Official Dirt Town 0.2.0+ mod ({official_id}, format = {official_format}).",
             "author": mt_author,
             "kind": "official",
-            "source_format": "official_v1",
+            "source_format": f"official_v{official_format}",
             "default_priority": 50,
             "requires": [],
             "conflicts": [],
             "allow_unknown_build": True,
             "deploy_meta": {
                 "official_id": official_id,
-                "format": 1,
+                "format": official_format,
             },
         })
         return load_pkg_metadata(staged)
@@ -2538,18 +2641,18 @@ def _classify_and_normalize_staged(
         subid = official_subdirs[0]
         sub_mt = _parse_toml_tolerant((staged / "official" / subid / "mod.toml").read_text(encoding="utf-8", errors="replace"))
         s_id, s_name, s_ver, s_author, s_summary = _extract_toml_meta(sub_mt)
-        raw_fmt = sub_mt.get("format")
-        if raw_fmt == 1 or str(raw_fmt).strip() == "1":
+        sub_fmt = _parse_official_format(sub_mt)
+        if sub_fmt in OFFICIAL_MOD_FORMATS:
             mod_id = _slugify_id(s_id or subid or wrapper_hint or zip_stem, fallback="official-mod")
             _write_pkg_meta(staged, {
                 "schema": 1,
                 "id": mod_id,
                 "name": s_name or subid,
                 "version": s_ver or "1.0.0",
-                "summary": s_summary or f"Official Dirt Town 0.2.0+ mod ({subid}).",
+                "summary": s_summary or f"Official Dirt Town 0.2.0+ mod ({subid}, format = {sub_fmt}).",
                 "author": s_author,
                 "kind": "official",
-                "source_format": "official_v1",
+                "source_format": f"official_v{sub_fmt}",
                 "default_priority": 50,
                 "requires": [],
                 "conflicts": [],
@@ -2557,7 +2660,7 @@ def _classify_and_normalize_staged(
                 "deploy_meta": {
                     "official_id": subid,
                     "official_source_subdir": f"official/{subid}",
-                    "format": 1,
+                    "format": sub_fmt,
                 },
             })
             return load_pkg_metadata(staged)
@@ -2645,6 +2748,7 @@ def _classify_and_normalize_staged(
             "deploy_meta": {
                 "has_official_subdir": bool(official_subdirs),
                 "official_subdirs": official_subdirs,
+                "official_subdir_formats": official_subdir_formats,
                 "has_code_dll": has_code_dll,
                 "code_dlls": [p.as_posix() for p in dll_files],
                 "has_catalog": has_catalog,
@@ -3227,18 +3331,90 @@ def inspect_game(
                 action="verify_steam_files",
             ))
         else:
-            branch_desc = f"{steam_branch or 'unknown'} build {steam_manifest_build}" if steam_manifest_build else "unrecognized build"
+            branch_desc = format_build_label(steam_manifest_build, steam_branch)
+            exp_fmt = expected_official_format_for_build(steam_manifest_build, steam_branch)
+            fmt_hint = (
+                f" Staging 0.2.0 ({steam_manifest_build}) reads format = 2 official packs and rejects format = 1."
+                if exp_fmt == 2
+                else ""
+            )
             health_issues.append(GameHealthIssue(
                 severity="warn",
                 code="unknown_build",
                 title=f"Newer or unrecognized Dirt Town build ({branch_desc})",
                 detail=(
                     "Pinned native plugins will be skipped safely in survival mode while official 0.2.0 mods, "
-                    "maps, overlays, community mods, and chainloaded proxies continue working. "
+                    "maps, overlays, community mods, and chainloaded proxies continue working."
+                    f"{fmt_hint} "
                     "If you previously used a disk patcher, verify game files in Steam."
                 ),
                 action="survival_mode",
             ))
+
+    # Non-blocking Official 0.2.0 format compatibility guidance for installed profile mods.
+    eff_build_for_fmt = build_id if is_stock else steam_manifest_build
+    expected_off_fmt = expected_official_format_for_build(eff_build_for_fmt, steam_branch)
+    if resolved_profile is not None and expected_off_fmt is not None:
+        prof_mods_dir = resolved_profile / "mods"
+        if prof_mods_dir.is_dir() and not prof_mods_dir.is_symlink():
+            found_v1: list[str] = []
+            found_v2: list[str] = []
+            try:
+                children = sorted(prof_mods_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                children = []
+            for child in children:
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                mt_path = child / "mod.toml"
+                if not mt_path.is_file() or mt_path.is_symlink():
+                    continue
+                try:
+                    parsed = _parse_toml_tolerant(mt_path.read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    continue
+                fmt = _parse_official_format(parsed)
+                if fmt == 1:
+                    found_v1.append(child.name)
+                elif fmt == 2:
+                    found_v2.append(child.name)
+            if expected_off_fmt == 0 and (found_v1 or found_v2):
+                all_off = found_v1 + found_v2
+                preview = ", ".join(all_off[:4]) + (f" (+{len(all_off) - 4} more)" if len(all_off) > 4 else "")
+                health_issues.append(GameHealthIssue(
+                    severity="info",
+                    code="official_format_guidance",
+                    title=f"Official 0.2.0 pack(s) inactive on {format_build_label(eff_build_for_fmt, steam_branch)}",
+                    detail=(
+                        f"Public 0.1.0 ({eff_build_for_fmt}) does not read official format = 1/2 packs in "
+                        f"<profile>/mods/ ({preview}). Switch to Steam Staging 0.2.0 to load them."
+                    ),
+                    action="",
+                ))
+            elif expected_off_fmt == 2 and found_v1:
+                preview = ", ".join(found_v1[:4]) + (f" (+{len(found_v1) - 4} more)" if len(found_v1) > 4 else "")
+                health_issues.append(GameHealthIssue(
+                    severity="info",
+                    code="official_format_guidance",
+                    title=f"Official format = 1 pack(s) incompatible with {format_build_label(eff_build_for_fmt, steam_branch)}",
+                    detail=(
+                        f"Staging 0.2.0 ({eff_build_for_fmt}) reads format = 2 and rejects format = 1 packs "
+                        f"({preview}). Update those mods to format = 2."
+                    ),
+                    action="",
+                ))
+            elif expected_off_fmt == 1 and found_v2:
+                preview = ", ".join(found_v2[:4]) + (f" (+{len(found_v2) - 4} more)" if len(found_v2) > 4 else "")
+                health_issues.append(GameHealthIssue(
+                    severity="info",
+                    code="official_format_guidance",
+                    title=f"Official format = 2 pack(s) require Staging {STAGING_BUILD_27267753}+",
+                    detail=(
+                        f"Detected {format_build_label(eff_build_for_fmt, steam_branch)} reads format = 1, "
+                        f"while ({preview}) target format = 2 (Staging {STAGING_BUILD_27267753}+)."
+                    ),
+                    action="",
+                ))
 
     if data_pack_modified:
         health_issues.append(GameHealthIssue(
@@ -4195,7 +4371,7 @@ def deploy_to_steam(
         )
         stock_digests["dirttown.exe"] = exe_hash
         detected_build, manifest_name = detect_stock_build(exe_hash, loader_dir)
-        _, steam_manifest_build = steam.detect_steam_branch(game_dir)
+        steam_branch, steam_manifest_build = steam.detect_steam_branch(game_dir)
         data_pack_modified = False
         survival_mode = False
 
@@ -4964,6 +5140,7 @@ def deploy_to_steam(
                 if sdir.is_dir() and not sdir.is_symlink():
                     shutil.rmtree(sdir)
 
+        expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
         hybrid_official_syncs: list[tuple[str, Path]] = []
         for cmod in community_mods:
             cdst = community_root / cmod.id
@@ -4977,12 +5154,37 @@ def deploy_to_steam(
                 full_verify=full_verify,
             )
             synced_official = False
-            if cmod.deploy_meta.get("has_official_subdir") and detected_build is None and effective_profile_dir is not None:
-                for subid in cmod.deploy_meta.get("official_subdirs", []):
-                    sub_src = cmod.root_dir / "official" / str(subid)
-                    if sub_src.is_dir() and not sub_src.is_symlink() and SAFE_DIRNAME_RE.fullmatch(str(subid)):
-                        hybrid_official_syncs.append((str(subid), sub_src))
-                        synced_official = True
+            if cmod.deploy_meta.get("has_official_subdir") and expected_off_fmt != 0 and effective_profile_dir is not None:
+                raw_subids = [str(s) for s in cmod.deploy_meta.get("official_subdirs", [])]
+                sub_fmts_raw = cmod.deploy_meta.get("official_subdir_formats", {})
+                sub_fmts: dict[str, int] = (
+                    {str(k): int(v) for k, v in sub_fmts_raw.items() if isinstance(v, int) and not isinstance(v, bool)}
+                    if isinstance(sub_fmts_raw, dict)
+                    else {}
+                )
+                valid_subs: list[tuple[str, Path, int]] = []
+                for subid in raw_subids:
+                    sub_src = cmod.root_dir / "official" / subid
+                    if sub_src.is_dir() and not sub_src.is_symlink() and SAFE_DIRNAME_RE.fullmatch(subid):
+                        valid_subs.append((subid, sub_src, sub_fmts.get(subid, 1)))
+                chosen_subs = valid_subs
+                if expected_off_fmt in OFFICIAL_MOD_FORMATS and len(valid_subs) > 1:
+                    matching = [item for item in valid_subs if item[2] == expected_off_fmt]
+                    if matching:
+                        chosen_subs = matching
+                for subid, sub_src, sfmt in chosen_subs:
+                    hybrid_official_syncs.append((subid, sub_src))
+                    synced_official = True
+                    if expected_off_fmt == 2 and sfmt == 1:
+                        warnings.append(
+                            f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 1, "
+                            f"but Staging 0.2.0 ({active_build}) reads format = 2 and rejects format = 1."
+                        )
+                    elif expected_off_fmt == 1 and sfmt == 2:
+                        warnings.append(
+                            f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 2, "
+                            f"which requires Staging 0.2.0 build {STAGING_BUILD_27267753}+."
+                        )
             if not effective_chainloads and not synced_official:
                 warnings.append(
                     f"Community mod '{cmod.id}' was deployed to mods/{cmod.id}/; "
@@ -5012,6 +5214,22 @@ def deploy_to_steam(
                     full_verify=full_verify,
                 )
                 new_official_ids.add(off_id)
+                off_fmt = official_mod_format(omod)
+                if expected_off_fmt == 0:
+                    warnings.append(
+                        f"Official mod '{omod.id}' (format = {off_fmt}) was deployed to profile/mods/, "
+                        f"but {format_build_label(active_build, steam_branch)} (0.1.0) does not load official format = 1/2 packs."
+                    )
+                elif expected_off_fmt == 2 and off_fmt == 1:
+                    warnings.append(
+                        f"Official mod '{omod.id}' uses format = 1, but Staging 0.2.0 ({active_build}) "
+                        "reads format = 2 and rejects format = 1 packs."
+                    )
+                elif expected_off_fmt == 1 and off_fmt == 2:
+                    warnings.append(
+                        f"Official mod '{omod.id}' uses format = 2, which requires Staging 0.2.0 build "
+                        f"{STAGING_BUILD_27267753}+ (detected {format_build_label(active_build, steam_branch)} reads format = 1)."
+                    )
             for subid, sub_src in hybrid_official_syncs:
                 _sync_directory_atomic(
                     sub_src,
@@ -5851,3 +6069,462 @@ def delete_profile(data_dir: Path, name: str) -> bool:
         payload = {"schema": 1, "profiles": {k: profiles[k] for k in sorted(profiles)}}
         atomic_write(data_dir / PROFILES_FILENAME, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
         return True
+
+
+def _normalize_trust_prefs(raw: Any) -> dict[str, Any]:
+    suppress = False
+    hashes: list[str] = []
+    if isinstance(raw, dict):
+        suppress = bool(raw.get("suppress_unknown_dll_warning", False))
+        seen: set[str] = set()
+        raw_hashes = raw.get("acknowledged_dll_hashes", [])
+        if isinstance(raw_hashes, (list, tuple, set)):
+            for item in raw_hashes:
+                if not isinstance(item, str):
+                    continue
+                digest = item.strip().lower()
+                if re.fullmatch(r"[0-9a-f]{64}", digest) and digest not in seen:
+                    seen.add(digest)
+                    hashes.append(digest)
+                    if len(hashes) >= MAX_TRUST_HASHES:
+                        break
+    return {
+        "schema": 1,
+        "suppress_unknown_dll_warning": suppress,
+        "acknowledged_dll_hashes": hashes,
+    }
+
+
+def load_trust_prefs(data_dir: Path) -> dict[str, Any]:
+    """Load shared third-party DLL trust-warning preferences from `<data_dir>/trust-prefs.json`."""
+    path = data_dir.expanduser().resolve() / TRUST_PREFS_FILENAME
+    if path.is_symlink():
+        raise ValueError(f"Trust preferences file must not be a symlink: {path}")
+    if not path.is_file():
+        return _normalize_trust_prefs(None)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return _normalize_trust_prefs(None)
+    return _normalize_trust_prefs(raw)
+
+
+def save_trust_prefs(data_dir: Path, prefs: dict[str, Any]) -> dict[str, Any]:
+    """Persist shared third-party DLL trust-warning preferences atomically in `<data_dir>/trust-prefs.json`."""
+    resolved_dir = data_dir.expanduser().resolve()
+    normalized = _normalize_trust_prefs(prefs)
+    with operation_lock(resolved_dir):
+        path = resolved_dir / TRUST_PREFS_FILENAME
+        if path.is_symlink():
+            raise ValueError(f"Trust preferences file must not be a symlink: {path}")
+        atomic_write(path, (json.dumps(normalized, indent=2) + "\n").encode("utf-8"))
+    return normalized
+
+
+def record_acknowledged_dlls(
+    data_dir: Path,
+    entries: Sequence[UntrustedDllEntry],
+    *,
+    suppress: bool = False,
+) -> dict[str, Any]:
+    """Record confirmed third-party DLL SHA-256 digests (and optional suppression) in `trust-prefs.json`."""
+    prefs = load_trust_prefs(data_dir)
+    hashes = list(prefs["acknowledged_dll_hashes"])
+    seen = set(hashes)
+    for entry in entries:
+        digest = (entry.sha256 or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", digest) and digest not in seen:
+            seen.add(digest)
+            hashes.append(digest)
+    prefs["acknowledged_dll_hashes"] = hashes[-MAX_TRUST_HASHES:]
+    if suppress:
+        prefs["suppress_unknown_dll_warning"] = True
+    return save_trust_prefs(data_dir, prefs)
+
+
+def reset_trust_prefs(data_dir: Path, *, clear_hashes: bool = True) -> dict[str, Any]:
+    """Re-enable third-party DLL trust confirmation prompts (and optionally clear acknowledged hashes)."""
+    prefs = load_trust_prefs(data_dir)
+    prefs["suppress_unknown_dll_warning"] = False
+    if clear_hashes:
+        prefs["acknowledged_dll_hashes"] = []
+    return save_trust_prefs(data_dir, prefs)
+
+
+def filter_unacknowledged_dll_entries(
+    entries: Sequence[UntrustedDllEntry],
+    prefs: dict[str, Any] | None,
+) -> list[UntrustedDllEntry]:
+    """Filter untrusted DLL entries against stored suppression flag and acknowledged SHA-256 hashes."""
+    norm = _normalize_trust_prefs(prefs)
+    if norm["suppress_unknown_dll_warning"]:
+        return []
+    acked = set(norm["acknowledged_dll_hashes"])
+    pending: list[UntrustedDllEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in entries:
+        digest = (entry.sha256 or "").strip().lower()
+        if digest and digest in acked:
+            continue
+        key = (digest, entry.filename.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append(entry)
+    return pending
+
+
+def _stream_zip_member_digest_and_own_host(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int = 64 << 20,
+) -> tuple[str, bool, bytes]:
+    """Stream a ZIP member safely to compute its SHA-256, detect OWN_HOST_SIGNATURE, and capture header/marker bytes."""
+    hasher = hashlib.sha256()
+    sig = OWN_HOST_SIGNATURE
+    overlap = len(sig)
+    tail = b""
+    is_own = False
+    total = 0
+    captured = bytearray()
+    capture_limit = 4 << 20
+    with archive.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                break
+            hasher.update(chunk)
+            if len(captured) < capture_limit:
+                need = capture_limit - len(captured)
+                captured.extend(chunk[:need])
+            if not is_own:
+                window = tail + chunk
+                if sig in window:
+                    is_own = True
+                tail = window[-overlap:] if overlap > 0 else b""
+    return hasher.hexdigest(), is_own, bytes(captured)
+
+
+def _inspect_archive_untrusted_dlls(zip_path: Path) -> list[UntrustedDllEntry]:
+    """Read-only inspection of a mod ZIP or `.dtpack.zip` for third-party executable DLLs before extraction."""
+    try:
+        resolved = zip_path.expanduser().resolve()
+    except OSError:
+        return []
+    if not resolved.is_file() or resolved.is_symlink():
+        return []
+    try:
+        with zipfile.ZipFile(resolved, "r") as archive:
+            all_infos = archive.infolist()
+            members: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+            for info in all_infos:
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000 or info.is_dir():
+                    continue
+                try:
+                    rel = _safe_relpath(info.filename)
+                except ValueError:
+                    return []
+                if not _is_archive_junk(rel):
+                    members.append((info, rel))
+            if not members:
+                return []
+
+            rels = [rel for _, rel in members]
+            is_pack = resolved.name.lower().endswith(".dtpack.zip") or any(
+                rel == PurePosixPath("dt-pack.json") for rel in rels
+            )
+            if is_pack:
+                found_pack: list[UntrustedDllEntry] = []
+                for info, rel in sorted(members, key=lambda pair: pair[1].as_posix().lower()):
+                    if rel.suffix.lower() != ".dll":
+                        continue
+                    digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
+                    if is_own:
+                        continue
+                    found_pack.append(UntrustedDllEntry(
+                        filename=rel.as_posix(),
+                        classification="Mod Pack DLL",
+                        source=resolved.name,
+                        sha256=digest,
+                    ))
+                return found_pack
+
+            # Native schema v2 `mod.json` archives are not third-party proxy/community DLLs.
+            if any(rel == PurePosixPath("mod.json") for rel in rels):
+                return []
+            for rel in rels:
+                if rel.name == "mod.json" and len(rel.parts) in (2, 3, 4):
+                    pref = rel.parts[:-1]
+                    if all(r.parts[:len(pref)] == pref for r in rels):
+                        if len(pref) == 1 or (len(pref) == 2 and pref[0].lower() == "mods") or (len(pref) == 3 and pref[1].lower() == "mods"):
+                            return []
+
+            dll_members = [(info, rel) for info, rel in members if rel.suffix.lower() == ".dll"]
+            if not dll_members:
+                return []
+
+            lower_names = {rel.name.lower() for _, rel in dll_members}
+            entries: list[UntrustedDllEntry] = []
+            if HOST_DLL_NAME in lower_names:
+                ver_pair = sorted(
+                    [(info, rel) for info, rel in dll_members if rel.name.lower() == HOST_DLL_NAME],
+                    key=lambda pair: (len(pair[1].parts), pair[1].as_posix()),
+                )[0]
+                digest, is_own, sample = _stream_zip_member_digest_and_own_host(archive, ver_pair[0])
+                if is_own:
+                    return []
+                fkind, _ = _inspect_foreign_host_bytes(sample)
+                entries.append(UntrustedDllEntry(
+                    filename=ver_pair[1].name,
+                    classification=f"Chainload DLL ({fkind})",
+                    source=resolved.name,
+                    sha256=digest,
+                ))
+                return entries
+
+            if WINMM_DLL_NAME in lower_names:
+                for info, rel in sorted(dll_members, key=lambda pair: (pair[1].name.lower() != WINMM_DLL_NAME, pair[1].as_posix())):
+                    digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
+                    if is_own:
+                        continue
+                    cls = "Proxy DLL (winmm.dll)" if rel.name.lower() == WINMM_DLL_NAME else "Proxy DLL companion"
+                    entries.append(UntrustedDllEntry(
+                        filename=rel.as_posix(),
+                        classification=cls,
+                        source=resolved.name,
+                        sha256=digest,
+                    ))
+                return entries
+
+            # Community mod.toml or third-party archive containing code DLL(s).
+            for info, rel in sorted(dll_members, key=lambda pair: pair[1].as_posix().lower()):
+                digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
+                if is_own:
+                    continue
+                entries.append(UntrustedDllEntry(
+                    filename=rel.as_posix(),
+                    classification="Community mod DLL",
+                    source=resolved.name,
+                    sha256=digest,
+                ))
+            return entries
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return []
+
+
+def collect_untrusted_dll_entries(
+    *,
+    archive_paths: Sequence[Path] | None = None,
+    game_dir: Path | None = None,
+    foreign_dll_names: Sequence[str] | None = None,
+    enabled_mods: Sequence[ModPackage] | None = None,
+    chainload_dlls: Sequence[str] | None = None,
+    preserve_foreign_host: bool = False,
+    kit_dir: Path | None = None,
+    loader_dir: Path | None = None,
+) -> list[UntrustedDllEntry]:
+    """Summarize unknown/third-party native DLLs across archives, game folder imports, or pending deployments."""
+    collected: list[UntrustedDllEntry] = []
+
+    for zp in archive_paths or ():
+        collected.extend(_inspect_archive_untrusted_dlls(Path(zp)))
+
+    resolved_game: Path | None = None
+    if game_dir is not None:
+        try:
+            cand_g = Path(game_dir).expanduser().resolve()
+            if cand_g.is_dir():
+                resolved_game = cand_g
+        except OSError:
+            resolved_game = None
+
+    for raw_dll in foreign_dll_names or ():
+        raw_p = Path(str(raw_dll))
+        target = (resolved_game / raw_p) if (resolved_game is not None and not raw_p.is_absolute()) else raw_p.expanduser()
+        try:
+            if not target.is_file() or target.is_symlink():
+                continue
+            if is_our_runtime_host_dll(target):
+                continue
+            digest = cached_sha256_file(target)
+        except OSError:
+            continue
+        low_name = target.name.lower()
+        if low_name in (HOST_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME):
+            fkind, _ = _inspect_foreign_host_dll(target)
+            cls = f"Chainload DLL ({fkind or 'foreign-version-dll'})"
+        elif low_name == WINMM_DLL_NAME:
+            cls = "Proxy DLL (winmm.dll)"
+        else:
+            cls = "Chainload DLL"
+        collected.append(UntrustedDllEntry(
+            filename=target.name,
+            classification=cls,
+            source="Game folder",
+            sha256=digest,
+        ))
+
+    managed_proxy_version_shas: set[str] = set()
+    managed_proxy_winmm_shas: set[str] = set()
+    for mod in enabled_mods or ():
+        if mod.kind == "proxy_version":
+            try:
+                dll_rel = _safe_relpath(str(mod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
+                dll_path = mod.root_dir / dll_rel
+                if dll_path.is_file() and not dll_path.is_symlink() and not is_our_runtime_host_dll(dll_path):
+                    digest = cached_sha256_file(dll_path)
+                    managed_proxy_version_shas.add(digest)
+                    fkind = str(mod.deploy_meta.get("foreign_kind") or "foreign-version-dll")
+                    collected.append(UntrustedDllEntry(
+                        filename=dll_path.name,
+                        classification=f"Chainload DLL ({fkind})",
+                        source=f"Mod: {mod.name} ({mod.id})",
+                        sha256=digest,
+                    ))
+            except (OSError, ValueError):
+                continue
+        elif mod.kind == "proxy_winmm":
+            try:
+                dll_rel = _safe_relpath(str(mod.deploy_meta.get("dll_rel", WINMM_DLL_NAME)))
+                dll_path = mod.root_dir / dll_rel
+                if dll_path.is_file() and not dll_path.is_symlink():
+                    digest = cached_sha256_file(dll_path)
+                    managed_proxy_winmm_shas.add(digest)
+                    collected.append(UntrustedDllEntry(
+                        filename=dll_path.name,
+                        classification="Proxy DLL (winmm.dll)",
+                        source=f"Mod: {mod.name} ({mod.id})",
+                        sha256=digest,
+                    ))
+                for comp in mod.deploy_meta.get("companion_files", ()):
+                    c_rel = _safe_relpath(str(comp))
+                    if c_rel.suffix.lower() != ".dll":
+                        continue
+                    c_path = mod.root_dir / c_rel
+                    if c_path.is_file() and not c_path.is_symlink():
+                        collected.append(UntrustedDllEntry(
+                            filename=c_rel.as_posix(),
+                            classification="Proxy DLL companion",
+                            source=f"Mod: {mod.name} ({mod.id})",
+                            sha256=cached_sha256_file(c_path),
+                        ))
+            except (OSError, ValueError):
+                continue
+        elif mod.kind == "community":
+            for raw_dll in mod.deploy_meta.get("code_dlls", ()):
+                try:
+                    c_rel = _safe_relpath(str(raw_dll))
+                    c_path = mod.root_dir / c_rel
+                    if c_path.is_file() and not c_path.is_symlink() and not is_our_runtime_host_dll(c_path):
+                        collected.append(UntrustedDllEntry(
+                            filename=c_rel.as_posix(),
+                            classification="Community mod DLL",
+                            source=f"Mod: {mod.name} ({mod.id})",
+                            sha256=cached_sha256_file(c_path),
+                        ))
+                except (OSError, ValueError):
+                    continue
+
+    if resolved_game is not None:
+        for raw_cl in chainload_dlls or ():
+            try:
+                norm = normalize_chainload_name(str(raw_cl))
+            except ValueError:
+                continue
+            cand = resolved_game / norm
+            try:
+                if not cand.is_file() or cand.is_symlink() or is_our_runtime_host_dll(cand):
+                    continue
+                digest = cached_sha256_file(cand)
+            except OSError:
+                continue
+            collected.append(UntrustedDllEntry(
+                filename=cand.name,
+                classification="Chainload DLL",
+                source="Advanced [chainload]",
+                sha256=digest,
+            ))
+
+        if preserve_foreign_host:
+            state_host_sha: str | None = None
+            managed_winmm_files: set[str] = set()
+            state_path = resolved_game / STATE_FILENAME
+            if state_path.is_file() and not state_path.is_symlink():
+                try:
+                    old = json.loads(state_path.read_text(encoding="utf-8"))
+                    if isinstance(old.get("host_sha256"), str):
+                        state_host_sha = old["host_sha256"]
+                    managed_winmm_files = {
+                        str(f).lower() for f in old.get("managed_winmm_files", ()) if isinstance(f, str)
+                    }
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+            bundled_sha: str | None = None
+            if kit_dir is not None and loader_dir is not None:
+                bhost = find_host_dll(kit_dir, loader_dir)
+                if bhost is not None:
+                    try:
+                        bundled_sha = cached_sha256_file(bhost)
+                    except OSError:
+                        bundled_sha = None
+
+            existing_host = resolved_game / HOST_DLL_NAME
+            if existing_host.is_file() and not existing_host.is_symlink():
+                try:
+                    existing_sha = cached_sha256_file(existing_host)
+                    is_ours = (
+                        (bundled_sha is not None and existing_sha == bundled_sha)
+                        or (state_host_sha is not None and existing_sha == state_host_sha)
+                        or is_our_runtime_host_dll(existing_host)
+                    )
+                    if not is_ours and existing_sha not in managed_proxy_version_shas:
+                        fkind, _ = _inspect_foreign_host_dll(existing_host)
+                        collected.append(UntrustedDllEntry(
+                            filename=HOST_DLL_NAME,
+                            classification=f"Auto-preserved version.dll ({fkind or 'foreign-version-dll'})",
+                            source="Game folder",
+                            sha256=existing_sha,
+                        ))
+                except OSError:
+                    pass
+
+            existing_winmm = resolved_game / WINMM_DLL_NAME
+            if existing_winmm.is_file() and not existing_winmm.is_symlink() and WINMM_DLL_NAME not in managed_winmm_files:
+                try:
+                    winmm_sha = cached_sha256_file(existing_winmm)
+                    if winmm_sha not in managed_proxy_winmm_shas:
+                        collected.append(UntrustedDllEntry(
+                            filename=WINMM_DLL_NAME,
+                            classification="Unmanaged winmm.dll proxy",
+                            source="Game folder",
+                            sha256=winmm_sha,
+                        ))
+                except OSError:
+                    pass
+
+    # Deduplicate by (sha256, lower filename) while preserving order.
+    deduped: list[UntrustedDllEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in collected:
+        key = ((entry.sha256 or "").lower(), entry.filename.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(entry)
+    return deduped
+
+
+def format_untrusted_dll_lines(entries: Sequence[UntrustedDllEntry]) -> list[str]:
+    """Format concise human-readable lines summarizing untrusted DLL entries for dialogs and CLI."""
+    lines: list[str] = []
+    for entry in entries:
+        lines.append(
+            f"• {entry.filename} — {entry.classification} (Source: {entry.source}, SHA-256: {entry.short_sha256}…)"
+        )
+    return lines

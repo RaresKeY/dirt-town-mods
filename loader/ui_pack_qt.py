@@ -165,7 +165,7 @@ _CANONICAL_MP_LABELS: dict[str, str] = {
 _CANONICAL_MP_PALETTE: dict[str, tuple[str, str, str]] = {
     "all_players": MP_BADGE_COLORS["all_players"],
     "client_only": MP_BADGE_COLORS["client_only"],
-    "solo_only": MP_BADGE_COLORS["unsynced"],
+    "solo_only": MP_BADGE_COLORS.get("solo_only") or MP_BADGE_COLORS.get("unsynced", MP_BADGE_COLORS["all_players"]),
 }
 
 _STATUS_BADGE_META: dict[str, tuple[str, str, str, str]] = {
@@ -968,7 +968,7 @@ class PackModRow(QFrame):
             self.canonical_scope,
             MULTIPLAYER_SHORT_LABELS.get(self.canonical_scope, self.canonical_scope),
         )
-        mp_bg, mp_bd, mp_fg = _CANONICAL_MP_PALETTE.get(self.canonical_scope, MP_BADGE_COLORS["unknown"])
+        mp_bg, mp_bd, mp_fg = _CANONICAL_MP_PALETTE.get(self.canonical_scope, MP_BADGE_COLORS["all_players"])
         self.mp_badge = QLabel(mp_text, objectName="packBadge")
         self.mp_badge.setStyleSheet(
             f"background: {mp_bg}; border: 1px solid {mp_bd}; color: {mp_fg}; "

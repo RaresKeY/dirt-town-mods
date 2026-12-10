@@ -14,6 +14,7 @@ BUILD_ID = "27184849"
 STOCK_EXE_SHA256 = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140"
 PREV_BUILD_27140130 = "27140130"
 STOCK_EXE_27140130_SHA256 = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee"
+STAGING_BUILD_27267753 = "27267753"
 
 # Maps known untouched Steam dirttown.exe SHA-256 digests to (build_id, manifest_filename).
 KNOWN_STOCK_BUILDS: dict[str, tuple[str, str]] = {
@@ -21,6 +22,31 @@ KNOWN_STOCK_BUILDS: dict[str, tuple[str, str]] = {
     STOCK_EXE_SHA256: (BUILD_ID, "stock-files.sha256"),
     STOCK_EXE_27140130_SHA256: (PREV_BUILD_27140130, "stock-files-27140130.sha256"),
 }
+
+# Human-friendly branch/build labels across Public, Legacy, and Staging builds.
+KNOWN_BUILD_LABELS: dict[str, str] = {
+    BUILD_ID: f"Public {BUILD_ID}",
+    PREV_BUILD_27140130: f"Legacy {PREV_BUILD_27140130}",
+    STAGING_BUILD_27267753: f"Staging {STAGING_BUILD_27267753}",
+}
+
+
+def format_build_label(build_id: str | None, steam_branch: str | None = None) -> str:
+    """Return a clean human-readable branch/build label (e.g. 'Public 27184849', 'Legacy 27140130', 'Staging 27267753')."""
+    bid = (build_id or "").strip()
+    branch = (steam_branch or "").strip()
+    if bid and bid in KNOWN_BUILD_LABELS:
+        known = KNOWN_BUILD_LABELS[bid]
+        if branch and branch.lower() != "public" and not known.lower().startswith(branch.lower() + " "):
+            return f"{branch.capitalize()} {bid}"
+        return known
+    if bid and bid != "unknown":
+        if branch:
+            return f"{branch.capitalize()} {bid}"
+        return f"Build {bid}"
+    if branch:
+        return branch.capitalize()
+    return "Unknown build"
 
 
 def sha256_bytes(data: bytes | bytearray) -> str:

@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 import zlib
 
 try:
@@ -36,9 +36,11 @@ from core import (
     ModMedia,
     ModPackage,
     ProviderSpec,
+    UntrustedDllEntry,
     active_conflicts_for,
     build_mp_filter_choices,
     cached_sha256_file,
+    collect_untrusted_dll_entries,
     create_save_backup,
     default_enabled_for_mod,
     delete_profile,
@@ -47,8 +49,12 @@ from core import (
     discover_mod_config_files,
     discover_mods,
     ensure_proton_dll_override,
+    expected_official_format_for_build,
+    filter_unacknowledged_dll_entries,
+    format_build_label,
     format_game_status,
     format_mod_summary,
+    format_untrusted_dll_lines,
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
@@ -58,10 +64,13 @@ from core import (
     load_loader_media,
     load_overlay_order,
     load_profiles,
+    load_trust_prefs,
     mod_matches_mp_filter,
     parse_chainload_csv,
     read_config_text,
     reconcile_mod_selection,
+    record_acknowledged_dlls,
+    reset_trust_prefs,
     restore_game_backup,
     restore_loader_backup,
     save_overlay_order,
@@ -75,8 +84,12 @@ from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 try:
     import packs
+    from packs import apply_pack_import, is_pack_file
+
+    _PACKS_AVAILABLE = True
 except ImportError:  # pragma: no cover - optional while packs.py merges
     packs = None  # type: ignore[assignment]
+    _PACKS_AVAILABLE = False
 import steam
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
 from ui_pack_tk import (
@@ -170,24 +183,14 @@ def _short_config_label(path: Path, mod: ModPackage, game_dir: Path | None, prof
 
 
 def _format_ui_status_line(st: GameStatus) -> str:
-    branch_title = st.steam_branch.capitalize() if st.steam_branch else None
     has_modified = any(i.code == "modified_exe" for i in st.health_issues)
     if st.exe_is_stock:
-        head = f"{branch_title} · Build {st.build_id}" if branch_title else f"Stock build {st.build_id}"
+        head = format_build_label(st.build_id, st.steam_branch)
     elif has_modified:
         bid = st.steam_manifest_build or st.build_id
-        head = (
-            f"{branch_title} · Modified dirttown.exe (Build {bid})"
-            if branch_title
-            else f"Modified dirttown.exe (Build {bid})"
-        )
+        head = f"{format_build_label(bid, st.steam_branch)} · Modified dirttown.exe"
     else:
-        build_tag = f" (Build {st.steam_manifest_build})" if st.steam_manifest_build else ""
-        head = (
-            f"{branch_title} · Survival Mode{build_tag}"
-            if branch_title
-            else f"Unknown build · Survival Mode{build_tag}"
-        )
+        head = f"{format_build_label(st.steam_manifest_build, st.steam_branch)} · Survival Mode"
     base = format_game_status(st)
     tail = base.split(" · ", 1)[1] if " · " in base else ""
     return f"{head} · {tail}" if tail else head
@@ -195,25 +198,27 @@ def _format_ui_status_line(st: GameStatus) -> str:
 
 def _format_header_meta(st: GameStatus | None) -> str:
     if st is None:
-        return f"Runtime Host ABI v1 · Build {steam.BUILD}"
-    branch_title = st.steam_branch.capitalize() if st.steam_branch else None
+        return f"Runtime Host ABI v1 · {format_build_label(steam.BUILD)}"
     if st.exe_is_stock:
-        if branch_title:
-            return f"Runtime Host ABI v1 · {branch_title} · Build {st.build_id}"
-        return f"Runtime Host ABI v1 · Build {st.build_id}"
+        return f"Runtime Host ABI v1 · {format_build_label(st.build_id, st.steam_branch)}"
     if any(i.code == "modified_exe" for i in st.health_issues):
-        return f"Runtime Host ABI v1 · {branch_title or 'Steam'} · Modified EXE"
-    return f"Runtime Host ABI v1 · {branch_title or 'Unknown'} · Survival Mode"
+        return f"Runtime Host ABI v1 · {format_build_label(st.steam_manifest_build, st.steam_branch)} · Modified EXE"
+    return f"Runtime Host ABI v1 · {format_build_label(st.steam_manifest_build, st.steam_branch)} · Survival Mode"
 
 
 def _format_issue_copy(issue: GameHealthIssue, st: GameStatus) -> tuple[str, str]:
     if issue.code == "unknown_build":
-        branch = st.steam_branch.capitalize() if st.steam_branch else "Unknown"
-        build_part = f"build {st.steam_manifest_build}" if st.steam_manifest_build else "unknown build"
-        title = f"{branch} / {build_part} — survival mode active"
+        label = format_build_label(st.steam_manifest_build, st.steam_branch)
+        exp_fmt = expected_official_format_for_build(st.steam_manifest_build, st.steam_branch)
+        fmt_note = (
+            f" Staging 0.2.0 ({st.steam_manifest_build}) reads format = 2 official packs and rejects format = 1."
+            if exp_fmt == 2
+            else ""
+        )
+        title = f"{label} — survival mode active"
         detail = (
             "Official 0.2.0 mods, maps, overlays, community mods, and chainloaded proxies remain deployable; "
-            "pinned native DLLs wait safely for a build update."
+            f"pinned native DLLs wait safely for a build update.{fmt_note}"
         )
         return title, detail
     if issue.code == "modified_exe":
@@ -1455,6 +1460,129 @@ class TkSavesBackupsDialog:
         _open_folder_native(target)
 
 
+class TkTrustWarningDialog:
+    """Modal Tkinter dialog warning users before adding or running untrusted third-party DLLs."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        entries: list[UntrustedDllEntry],
+        context_label: str,
+    ) -> None:
+        self.entries = list(entries)
+        self.context_label = context_label
+        self.allowed = False
+        self._summary_text = "\n".join(format_untrusted_dll_lines(self.entries))
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Untrusted Third-Party DLL Warning")
+        self.win.geometry("560x360")
+        self.win.minsize(480, 310)
+        self.win.configure(bg=BG)
+        self.win.transient(parent)
+        self.win.protocol("WM_DELETE_WINDOW", self.confirm_cancel)
+        self.win.bind("<Escape>", lambda _e: self.confirm_cancel())
+
+        style = ttk.Style(self.win)
+        try:
+            style.configure("DarkTrust.TCheckbutton", background=BG, foreground=FG, font=(UI_FONT, 9))
+            style.map("DarkTrust.TCheckbutton", background=[("active", BG)], foreground=[("active", "#ffffff")])
+        except tk.TclError:
+            pass
+
+        body = tk.Frame(self.win, bg=BG, padx=16, pady=14)
+        body.pack(fill="both", expand=True)
+
+        hdr = tk.Frame(body, bg=BG)
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            hdr, text="WARNING", bg="#332a1b", fg=WARN, font=(UI_FONT, 8, "bold"), padx=6, pady=2,
+        ).pack(side="left", padx=(0, 8))
+        tk.Label(
+            hdr,
+            text="Only add or run third-party DLLs from trusted sources",
+            bg=BG, fg="#f2f2f2", font=(UI_FONT, 10, "bold"), anchor="w", justify="left", wraplength=430,
+        ).pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            body, text=f"Action: {context_label}", bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            body,
+            text=(
+                "Native Windows DLLs execute with full access to your computer and files. "
+                "Only import, chainload, or run third-party DLLs from trusted sources you have verified yourself."
+            ),
+            bg=BG, fg="#cfcfcf", font=(UI_FONT, 9), anchor="w", justify="left", wraplength=520,
+        ).pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            body,
+            text=f"DETECTED THIRD-PARTY DLL(S) ({len(self.entries)})",
+            bg=BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        self.details_box = tk.Text(
+            body,
+            bg=FIELD, fg="#e4e4e4", font=(MONO_FONT, 9),
+            height=6, relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=8, pady=6, wrap="word",
+        )
+        self.details_box.insert("1.0", self._summary_text)
+        self.details_box.configure(state="disabled")
+        self.details_box.pack(fill="both", expand=True, pady=(0, 8))
+
+        self.dont_show_var = tk.BooleanVar(value=False)
+        self.dont_show_checkbox = ttk.Checkbutton(
+            body,
+            text="Don't show this warning again",
+            variable=self.dont_show_var,
+            style="DarkTrust.TCheckbutton",
+        )
+        self.dont_show_checkbox.pack(anchor="w", pady=(0, 10))
+
+        btn_row = tk.Frame(body, bg=BG)
+        btn_row.pack(fill="x")
+        self.allow_btn = tk.Button(
+            btn_row,
+            text="Allow & Continue",
+            bg=ACCENT, fg=ACCENT_FG, activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=12, pady=5, cursor="hand2",
+            command=self.confirm_allow,
+        )
+        self.allow_btn.pack(side="right", padx=(8, 0))
+        self.cancel_btn = tk.Button(
+            btn_row,
+            text="Cancel",
+            bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=12, pady=5, cursor="hand2",
+            command=self.confirm_cancel,
+        )
+        self.cancel_btn.pack(side="right")
+        self.cancel_btn.focus_set()
+
+    @property
+    def summary_text(self) -> str:
+        return self._summary_text
+
+    @property
+    def dont_show_again(self) -> bool:
+        return bool(self.dont_show_var.get())
+
+    def set_dont_show_again(self, value: bool) -> None:
+        self.dont_show_var.set(bool(value))
+
+    def confirm_allow(self) -> None:
+        self.allowed = True
+        self.win.destroy()
+
+    def confirm_cancel(self) -> None:
+        self.allowed = False
+        self.win.destroy()
+
+
 class _TkTooltip:
     """Lightweight stdlib hover tooltip for Tk labels/frames."""
 
@@ -1883,8 +2011,24 @@ class TkLoaderApp:
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
             padx=10, pady=2, cursor="hand2", command=self.browse_chainload,
         ).pack(side="left")
+
+        self.trust_status_var = tk.StringVar(value="")
+        self._trust_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        tk.Label(self._trust_row, text="Trust warnings", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        tk.Label(
+            self._trust_row, textvariable=self.trust_status_var, bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8), anchor="w",
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.reset_trust_btn = tk.Button(
+            self._trust_row, text="Reset trust warnings", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=8, pady=2, cursor="hand2", command=self.on_reset_trust_warnings,
+        )
+        self.reset_trust_btn.pack(side="left")
+        self._refresh_trust_status()
+
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
+            self._trust_row.pack(fill="x", pady=(0, 5))
 
         tk.Frame(install_wrap, bg=BORDER, height=1).pack(fill="x", pady=(4, 5))
         tk.Label(install_wrap, text="DEPLOYMENT LOG", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
@@ -2178,8 +2322,10 @@ class TkLoaderApp:
         self._advanced_expanded = not self._advanced_expanded
         self.advanced_toggle_btn.configure(text="▾ Advanced" if self._advanced_expanded else "▸ Advanced")
         self._chain_row.pack_forget()
+        self._trust_row.pack_forget()
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
+            self._trust_row.pack(fill="x", pady=(0, 5))
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
@@ -2525,10 +2671,67 @@ class TkLoaderApp:
 
         self.health_frame.pack(fill="x", pady=(0, 8), before=self._form_frame)
 
+    def _refresh_trust_status(self) -> None:
+        try:
+            prefs = load_trust_prefs(self.data_dir)
+        except Exception:
+            prefs = {"suppress_unknown_dll_warning": False, "acknowledged_dll_hashes": []}
+        suppressed = bool(prefs.get("suppress_unknown_dll_warning"))
+        n_acked = len(prefs.get("acknowledged_dll_hashes") or ())
+        if suppressed:
+            self.trust_status_var.set("Suppressed (warnings disabled)")
+        elif n_acked:
+            self.trust_status_var.set(f"Active ({n_acked} DLL hash(es) acknowledged)")
+        else:
+            self.trust_status_var.set("Active (prompts before untrusted DLLs)")
+        self.reset_trust_btn.configure(state="normal" if (suppressed or n_acked > 0) else "disabled")
+
+    def on_reset_trust_warnings(self) -> None:
+        try:
+            reset_trust_prefs(self.data_dir, clear_hashes=True)
+            self._refresh_trust_status()
+            self.append_log("Reset trust warnings — third-party DLL confirmation prompts are active again.")
+            self._set_status_msg("Reset third-party DLL trust warnings.", "info")
+        except Exception as err:
+            self.append_log(f"Failed to reset trust warnings: {err}")
+            self._set_status_msg(f"Failed to reset trust warnings: {err}", "error")
+
+    def create_trust_warning_dialog(
+        self,
+        entries: list[UntrustedDllEntry],
+        context_label: str,
+    ) -> TkTrustWarningDialog:
+        return TkTrustWarningDialog(self.root, entries, context_label)
+
+    def confirm_untrusted_dlls(
+        self,
+        entries: list[UntrustedDllEntry],
+        context_label: str,
+    ) -> bool:
+        if not entries:
+            return True
+        prefs = load_trust_prefs(self.data_dir)
+        pending = filter_unacknowledged_dll_entries(entries, prefs)
+        if not pending:
+            return True
+        dlg = self.create_trust_warning_dialog(pending, context_label)
+        dlg.win.grab_set()
+        self.root.wait_window(dlg.win)
+        if not dlg.allowed:
+            self.append_log(f"Cancelled {context_label}: untrusted third-party DLL not confirmed.")
+            self._set_status_msg(f"Cancelled {context_label}.", "warning")
+            return False
+        record_acknowledged_dlls(self.data_dir, pending, suppress=dlg.dont_show_again)
+        self._refresh_trust_status()
+        return True
+
     def import_foreign_dll(self, dll_name: str = HOST_DLL_NAME) -> ModPackage | None:
         game_dir = self._active_game_dir()
         if game_dir is None:
             self._set_status_msg("Select a valid Dirt Town folder first.", "warning")
+            return None
+        entries = collect_untrusted_dll_entries(game_dir=game_dir, foreign_dll_names=[dll_name])
+        if not self.confirm_untrusted_dlls(entries, f"Import {dll_name} from game folder"):
             return None
         try:
             pkg = import_foreign_dll_from_game(game_dir, self.data_dir, dll_name)
@@ -2854,25 +3057,24 @@ class TkLoaderApp:
         if chosen:
             self.profile_dir_var.set(chosen)
 
-    def browse_chainload(self) -> None:
+    def add_chainload_dll(self, dll_path: Path) -> bool:
         raw_game = self.game_var.get().strip()
-        sel = filedialog.askopenfilename(
-            title="Select Sibling DLL to Chainload",
-            initialdir=raw_game or None,
-            filetypes=[("DLL files", "*.dll")],
-        )
-        if not sel:
-            return
-        dll_path = Path(sel).expanduser().resolve()
+        dll_path = dll_path.expanduser().resolve()
         if raw_game and dll_path.parent != Path(raw_game).expanduser().resolve():
             self._set_status_msg("Place chainload DLLs directly beside dirttown.exe first.", "warning")
-            return
+            return False
         if is_our_runtime_host_dll(dll_path):
             self._set_status_msg(
                 f"Skipping {dll_path.name}: it is Dirt Town Native Mod Loader's own runtime host.",
                 "warning",
             )
-            return
+            return False
+        entries = collect_untrusted_dll_entries(
+            game_dir=dll_path.parent,
+            foreign_dll_names=[dll_path.name],
+        )
+        if not self.confirm_untrusted_dlls(entries, f"Add chainload DLL ({dll_path.name})"):
+            return False
         try:
             existing = parse_chainload_csv(self.chainload_var.get())
         except ValueError:
@@ -2883,6 +3085,18 @@ class TkLoaderApp:
         self.chainload_var.set(text)
         self.prefs["chainload"] = text
         self._save_prefs()
+        return True
+
+    def browse_chainload(self) -> None:
+        raw_game = self.game_var.get().strip()
+        sel = filedialog.askopenfilename(
+            title="Select Sibling DLL to Chainload",
+            initialdir=raw_game or None,
+            filetypes=[("DLL files", "*.dll")],
+        )
+        if not sel:
+            return
+        self.add_chainload_dll(Path(sel))
 
     def _set_profile_row_visible(self, visible: bool) -> None:
         self.profile_row.pack_forget()
@@ -2980,12 +3194,35 @@ class TkLoaderApp:
     def import_zip_paths(self, paths: list[Path]) -> tuple[list[ModPackage], list[tuple[str, str]]]:
         imported: list[ModPackage] = []
         errors: list[tuple[str, str]] = []
+        cancelled_count = 0
+        pack_imported = False
         for zip_path in paths:
             try:
-                pkg = import_mod_zip(zip_path, self.data_dir)
-                imported.append(pkg)
-                kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
-                self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}].")
+                entries = collect_untrusted_dll_entries(archive_paths=[zip_path])
+                if entries and not self.confirm_untrusted_dlls(entries, f"Import {zip_path.name}"):
+                    cancelled_count += 1
+                    continue
+                if _PACKS_AVAILABLE and is_pack_file(zip_path):
+                    pack_res = apply_pack_import(
+                        zip_path,
+                        self.kit_dir,
+                        self.data_dir,
+                        overwrite_profile=True,
+                        game_dir=self._active_game_dir(),
+                        profile_dir=self._active_profile_dir(),
+                    )
+                    pack_imported = True
+                    imported.extend(pack_res.imported_mods)
+                    self.append_log(
+                        f"Imported mod pack '{pack_res.profile_name}' "
+                        f"({len(pack_res.imported_mods)} bundled mod(s) added)."
+                    )
+                    self.refresh_profiles(select_name=pack_res.profile_name)
+                else:
+                    pkg = import_mod_zip(zip_path, self.data_dir)
+                    imported.append(pkg)
+                    kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
+                    self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}].")
             except Exception as err:
                 errors.append((zip_path.name, str(err)))
                 self.append_log(f"Import failed ({zip_path.name}): {err}")
@@ -2993,6 +3230,8 @@ class TkLoaderApp:
         if imported:
             self._auto_enable_imported(imported)
             self.reload_mods(select_id=imported[-1].id)
+        elif pack_imported:
+            self.reload_mods()
 
         if imported and not errors:
             if len(imported) == 1:
@@ -3020,6 +3259,8 @@ class TkLoaderApp:
                     f"Import failed for {len(errors)} archive(s): {errors[0][0]} — {errors[0][1]}",
                     "error",
                 )
+        elif cancelled_count and not pack_imported:
+            self._set_status_msg(f"Cancelled import for {cancelled_count} archive(s).", "warning")
         return imported, errors
 
     def _on_root_destroy(self, event) -> None:
@@ -3456,6 +3697,16 @@ class TkLoaderApp:
             self.prefs["chainload"] = raw_chain
             self._save_prefs()
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
+            entries = collect_untrusted_dll_entries(
+                game_dir=game,
+                enabled_mods=selected,
+                chainload_dlls=chainloads,
+                preserve_foreign_host=True,
+                kit_dir=self.kit_dir,
+                loader_dir=self.loader_dir,
+            )
+            if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
+                return
             eff_order = self._effective_overlay_order() or None
             state = deploy_to_steam(
                 game,

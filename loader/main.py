@@ -22,6 +22,8 @@ if str(LOADER_DIR) not in sys.path:
 from core import (  # noqa: E402
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
+    UntrustedDllEntry,
+    collect_untrusted_dll_entries,
     create_save_backup,
     default_data_dir,
     default_enabled_for_mod,
@@ -29,6 +31,8 @@ from core import (  # noqa: E402
     deploy_to_steam,
     detect_overlay_conflicts,
     discover_mods,
+    format_build_label,
+    format_untrusted_dll_lines,
     import_mod_zip,
     inspect_game,
     inspect_save_overview,
@@ -451,6 +455,18 @@ def _handle_pack_inspect(args: argparse.Namespace, kit_dir: Path, data_dir: Path
     return 0
 
 
+def _print_cli_trust_warnings(entries: Sequence[UntrustedDllEntry], action_label: str) -> None:
+    """Print non-interactive third-party DLL trust warnings without ever blocking on stdin."""
+    if not entries:
+        return
+    print(
+        f"Warning   : {action_label} includes third-party native DLL(s). "
+        "Native DLLs run with full access on your computer — only add or run them from trusted sources:"
+    )
+    for line in format_untrusted_dll_lines(entries):
+        print(f"  {line}")
+
+
 def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path) -> int:
     _require_packs()
     if args.apply and not args.game:
@@ -460,6 +476,11 @@ def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path)
     game_dir = args.game.expanduser() if args.game else None
     profile_dir = args.profile_dir.expanduser() if args.profile_dir else None
     selected_mod_ids = list(args.mod) if args.mod else None
+    if isinstance(src, Path):
+        _print_cli_trust_warnings(
+            collect_untrusted_dll_entries(archive_paths=[src]),
+            f"Pack import ({src.name})",
+        )
 
     res = apply_pack_import(
         src,
@@ -760,6 +781,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"{mod.id}\t[{kind_lbl}]\t[{mp_lbl}]\t{mod.name}\tv{mod.version}\t{artifact}\tbuild {mod.steam_build_id}")
         elif args.command == "import":
             src_path = args.zip_path.expanduser()
+            _print_cli_trust_warnings(
+                collect_untrusted_dll_entries(archive_paths=[src_path]),
+                f"Import ({src_path.name})",
+            )
             if _PACKS_AVAILABLE and is_pack_file(src_path):
                 current_build, _ = _detect_game_build_and_branch(
                     args.game,
@@ -798,9 +823,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile_dir=args.profile_dir,
             )
             print(f"Game folder : {st.game_dir}")
-            print(f"dirttown.exe: {'stock (build ' + st.build_id + ')' if st.exe_is_stock else 'modified/other build'} ({st.exe_sha256[:16]}...)")
+            exe_lbl = format_build_label(st.build_id, st.steam_branch)
+            print(f"dirttown.exe: {'stock (' + exe_lbl + ')' if st.exe_is_stock else 'modified/other build'} ({st.exe_sha256[:16]}...)")
             if st.steam_branch or st.steam_manifest_build:
-                print(f"Steam branch: {st.steam_branch or 'unknown'} (manifest build {st.steam_manifest_build or 'unknown'})")
+                print(
+                    f"Steam branch: {st.steam_branch or 'unknown'} "
+                    f"(manifest build {st.steam_manifest_build or 'unknown'} — {format_build_label(st.steam_manifest_build, st.steam_branch)})"
+                )
             if st.profile_dir is not None:
                 print(f"Profile dir : {st.profile_dir}")
             host_txt = (
@@ -830,8 +859,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile_dir=args.profile_dir,
             )
             print(f"Game folder : {st.game_dir}")
-            print(f"Steam branch: {st.steam_branch or 'unknown'} (manifest build {st.steam_manifest_build or 'unknown'})")
-            print(f"dirttown.exe: {'stock (build ' + st.build_id + ')' if st.exe_is_stock else 'unrecognized/modified'} ({st.exe_sha256[:16]}...)")
+            print(
+                f"Steam branch: {st.steam_branch or 'unknown'} "
+                f"(manifest build {st.steam_manifest_build or 'unknown'} — {format_build_label(st.steam_manifest_build, st.steam_branch)})"
+            )
+            exe_lbl = format_build_label(st.build_id, st.steam_branch)
+            print(f"dirttown.exe: {'stock (' + exe_lbl + ')' if st.exe_is_stock else 'unrecognized/modified'} ({st.exe_sha256[:16]}...)")
             print(f"Profile dir : {st.profile_dir if st.profile_dir else 'not found'}")
             if not st.health_issues:
                 print("[OK] No install health issues detected.")
@@ -854,6 +887,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.fsr:
                 providers["fsr"] = args.fsr
             eff_order = args.order if args.order else (load_overlay_order(data_dir) or None)
+            _print_cli_trust_warnings(
+                collect_untrusted_dll_entries(
+                    game_dir=args.game,
+                    enabled_mods=chosen,
+                    chainload_dlls=args.chainload,
+                    preserve_foreign_host=not args.no_preserve_foreign_host,
+                    kit_dir=kit_dir,
+                    loader_dir=LOADER_DIR,
+                ),
+                "Apply",
+            )
             state = deploy_to_steam(
                 args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                 provider_paths=providers, verify_depot=not args.skip_depot_verify,
@@ -998,6 +1042,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                         providers["ngx"] = args.ngx
                     if args.fsr:
                         providers["fsr"] = args.fsr
+                    _print_cli_trust_warnings(
+                        collect_untrusted_dll_entries(
+                            game_dir=args.game,
+                            enabled_mods=chosen,
+                            chainload_dlls=rec["chainload_dlls"],
+                            preserve_foreign_host=True,
+                            kit_dir=kit_dir,
+                            loader_dir=LOADER_DIR,
+                        ),
+                        f"Profile load ({args.name})",
+                    )
                     state = deploy_to_steam(
                         args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                         provider_paths=providers,

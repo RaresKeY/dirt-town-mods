@@ -78,9 +78,11 @@ from core import (
     ModMedia,
     ModPackage,
     ProviderSpec,
+    UntrustedDllEntry,
     active_conflicts_for,
     build_mp_filter_choices,
     cached_sha256_file,
+    collect_untrusted_dll_entries,
     create_save_backup,
     default_enabled_for_mod,
     delete_profile,
@@ -89,8 +91,12 @@ from core import (
     discover_mod_config_files,
     discover_mods,
     ensure_proton_dll_override,
+    expected_official_format_for_build,
+    filter_unacknowledged_dll_entries,
+    format_build_label,
     format_game_status,
     format_mod_summary,
+    format_untrusted_dll_lines,
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
@@ -100,10 +106,13 @@ from core import (
     load_loader_media,
     load_overlay_order,
     load_profiles,
+    load_trust_prefs,
     mod_matches_mp_filter,
     parse_chainload_csv,
     read_config_text,
     reconcile_mod_selection,
+    record_acknowledged_dlls,
+    reset_trust_prefs,
     restore_game_backup,
     restore_loader_backup,
     save_overlay_order,
@@ -194,24 +203,14 @@ def _short_config_label(path: Path, mod: ModPackage, game_dir: Path | None, prof
 
 def _format_ui_status_line(st: GameStatus) -> str:
     """Format the Status row with explicit Steam branch + build / survival mode at the front."""
-    branch_title = st.steam_branch.capitalize() if st.steam_branch else None
     has_modified = any(i.code == "modified_exe" for i in st.health_issues)
     if st.exe_is_stock:
-        head = f"{branch_title} · Build {st.build_id}" if branch_title else f"Stock build {st.build_id}"
+        head = format_build_label(st.build_id, st.steam_branch)
     elif has_modified:
         bid = st.steam_manifest_build or st.build_id
-        head = (
-            f"{branch_title} · Modified dirttown.exe (Build {bid})"
-            if branch_title
-            else f"Modified dirttown.exe (Build {bid})"
-        )
+        head = f"{format_build_label(bid, st.steam_branch)} · Modified dirttown.exe"
     else:
-        build_tag = f" (Build {st.steam_manifest_build})" if st.steam_manifest_build else ""
-        head = (
-            f"{branch_title} · Survival Mode{build_tag}"
-            if branch_title
-            else f"Unknown build · Survival Mode{build_tag}"
-        )
+        head = f"{format_build_label(st.steam_manifest_build, st.steam_branch)} · Survival Mode"
 
     base = format_game_status(st)
     tail = base.split(" · ", 1)[1] if " · " in base else ""
@@ -220,27 +219,29 @@ def _format_ui_status_line(st: GameStatus) -> str:
 
 def _format_header_meta(st: GameStatus | None) -> str:
     if st is None:
-        return f"Runtime Host ABI v1 · Build {steam.BUILD}"
-    branch_title = st.steam_branch.capitalize() if st.steam_branch else None
+        return f"Runtime Host ABI v1 · {format_build_label(steam.BUILD)}"
     if st.exe_is_stock:
-        if branch_title:
-            return f"Runtime Host ABI v1 · {branch_title} · Build {st.build_id}"
-        return f"Runtime Host ABI v1 · Build {st.build_id}"
+        return f"Runtime Host ABI v1 · {format_build_label(st.build_id, st.steam_branch)}"
     has_modified = any(i.code == "modified_exe" for i in st.health_issues)
     if has_modified:
-        return f"Runtime Host ABI v1 · {branch_title or 'Steam'} · Modified EXE"
-    return f"Runtime Host ABI v1 · {branch_title or 'Unknown'} · Survival Mode"
+        return f"Runtime Host ABI v1 · {format_build_label(st.steam_manifest_build, st.steam_branch)} · Modified EXE"
+    return f"Runtime Host ABI v1 · {format_build_label(st.steam_manifest_build, st.steam_branch)} · Survival Mode"
 
 
 def _format_issue_copy(issue: GameHealthIssue, st: GameStatus) -> tuple[str, str]:
     """Return concise player-facing (title, detail) for contextual health banner rows."""
     if issue.code == "unknown_build":
-        branch = st.steam_branch.capitalize() if st.steam_branch else "Unknown"
-        build_part = f"build {st.steam_manifest_build}" if st.steam_manifest_build else "unknown build"
-        title = f"{branch} / {build_part} — survival mode active"
+        label = format_build_label(st.steam_manifest_build, st.steam_branch)
+        exp_fmt = expected_official_format_for_build(st.steam_manifest_build, st.steam_branch)
+        fmt_note = (
+            f" Staging 0.2.0 ({st.steam_manifest_build}) reads format = 2 official packs and rejects format = 1."
+            if exp_fmt == 2
+            else ""
+        )
+        title = f"{label} — survival mode active"
         detail = (
             "Official 0.2.0 mods, maps, overlays, community mods, and chainloaded proxies remain deployable; "
-            "pinned native DLLs wait safely for a build update."
+            f"pinned native DLLs wait safely for a build update.{fmt_note}"
         )
         return title, detail
     if issue.code == "modified_exe":
@@ -2051,6 +2052,112 @@ class SavesBackupsDialog(QDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
 
 
+class TrustWarningDialog(QDialog):
+    """Explicit confirmation modal warning users before adding or running untrusted third-party DLLs."""
+
+    def __init__(
+        self,
+        entries: list[UntrustedDllEntry],
+        context_label: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("configDialog")
+        self.setWindowTitle("Untrusted Third-Party DLL Warning")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.resize(560, 360)
+
+        self.entries = list(entries)
+        self.context_label = context_label
+        self.allowed = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(8)
+        badge = QLabel("WARNING", objectName="severityTag")
+        badge.setProperty("severity", "warn")
+        badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        hdr.addWidget(badge)
+        title_lbl = QLabel("Only add or run third-party DLLs from trusted sources", objectName="modTitle")
+        title_lbl.setWordWrap(True)
+        hdr.addWidget(title_lbl, 1)
+        layout.addLayout(hdr)
+
+        ctx_lbl = QLabel(f"Action: {context_label}", objectName="muted")
+        ctx_lbl.setWordWrap(True)
+        layout.addWidget(ctx_lbl)
+
+        body_lbl = QLabel(
+            "Native Windows DLLs execute with full access to your computer and files. "
+            "Only import, chainload, or run third-party DLLs from trusted sources you have verified yourself.",
+            objectName="summaryText",
+        )
+        body_lbl.setWordWrap(True)
+        layout.addWidget(body_lbl)
+
+        list_hdr = QLabel(f"DETECTED THIRD-PARTY DLL(S) ({len(self.entries)})", objectName="section")
+        layout.addWidget(list_hdr)
+
+        self.details_box = QPlainTextEdit()
+        self.details_box.setReadOnly(True)
+        self.details_box.setFont(_fixed_font(self.font(), 8.6))
+        self.details_box.setMinimumHeight(96)
+        self.details_box.setPlainText("\n".join(format_untrusted_dll_lines(self.entries)))
+        layout.addWidget(self.details_box, 1)
+
+        self.dont_show_checkbox = QCheckBox("Don't show this warning again")
+        self.dont_show_checkbox.setChecked(False)
+        self.dont_show_checkbox.setToolTip(
+            "Suppress future third-party DLL warnings (you can re-enable them anytime under Advanced -> Reset trust warnings)."
+        )
+        layout.addWidget(self.dont_show_checkbox)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 4, 0, 0)
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setFixedHeight(30)
+        self.cancel_btn.setDefault(True)
+        self.cancel_btn.setAutoDefault(True)
+        self.cancel_btn.clicked.connect(self.confirm_cancel)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.allow_btn = QPushButton("Allow && Continue", objectName="launch")
+        self.allow_btn.setFixedHeight(30)
+        self.allow_btn.setAutoDefault(False)
+        self.allow_btn.clicked.connect(self.confirm_allow)
+        btn_row.addWidget(self.allow_btn)
+        layout.addLayout(btn_row)
+
+        self.cancel_btn.setFocus()
+
+    @property
+    def summary_text(self) -> str:
+        return self.details_box.toPlainText()
+
+    @property
+    def dont_show_again(self) -> bool:
+        return bool(self.dont_show_checkbox.isChecked())
+
+    def set_dont_show_again(self, value: bool) -> None:
+        self.dont_show_checkbox.setChecked(bool(value))
+
+    def confirm_allow(self) -> None:
+        self.allowed = True
+        self.accept()
+
+    def confirm_cancel(self) -> None:
+        self.allowed = False
+        self.reject()
+
+
 class Window(QMainWindow):
     def __init__(
         self,
@@ -2502,6 +2609,24 @@ class Window(QMainWindow):
         add_chain.clicked.connect(self.browse_chainload)
         cl.addWidget(add_chain)
         adv_form.addRow(self._make_form_label("Chainload"), chain_row)
+
+        trust_row = QWidget(objectName="transparent")
+        trust_row.setFixedHeight(26)
+        trl = QHBoxLayout(trust_row)
+        trl.setContentsMargins(0, 0, 0, 0)
+        trl.setSpacing(6)
+        self.trust_status_lbl = QLabel("", objectName="muted")
+        trl.addWidget(self.trust_status_lbl, 1)
+        self.reset_trust_btn = QPushButton("Reset trust warnings", objectName="compactBtn")
+        self.reset_trust_btn.setFixedHeight(26)
+        self.reset_trust_btn.setToolTip(
+            "Re-enable third-party DLL trust confirmation prompts and clear acknowledged DLL hashes"
+        )
+        self.reset_trust_btn.clicked.connect(self.on_reset_trust_warnings)
+        trl.addWidget(self.reset_trust_btn)
+        adv_form.addRow(self._make_form_label("Trust warnings"), trust_row)
+        self._refresh_trust_status()
+
         fields.addWidget(self.advanced_box)
         self._advanced_expanded = bool(saved_chainload.strip())
         self._apply_advanced_visibility()
@@ -2977,10 +3102,66 @@ class Window(QMainWindow):
 
         self.health_banner.setVisible(True)
 
+    def _refresh_trust_status(self) -> None:
+        try:
+            prefs = load_trust_prefs(self.data_dir)
+        except Exception:
+            prefs = {"suppress_unknown_dll_warning": False, "acknowledged_dll_hashes": []}
+        suppressed = bool(prefs.get("suppress_unknown_dll_warning"))
+        n_acked = len(prefs.get("acknowledged_dll_hashes") or ())
+        if suppressed:
+            self.trust_status_lbl.setText("Suppressed (warnings disabled)")
+        elif n_acked:
+            self.trust_status_lbl.setText(f"Active ({n_acked} DLL hash(es) acknowledged)")
+        else:
+            self.trust_status_lbl.setText("Active (prompts before untrusted DLLs)")
+        self.reset_trust_btn.setEnabled(suppressed or n_acked > 0)
+
+    def on_reset_trust_warnings(self) -> None:
+        try:
+            reset_trust_prefs(self.data_dir, clear_hashes=True)
+            self._refresh_trust_status()
+            self.append_log("Reset trust warnings — third-party DLL confirmation prompts are active again.")
+            self._set_status_msg("Reset third-party DLL trust warnings.", "info")
+        except Exception as err:
+            self.append_log(f"Failed to reset trust warnings: {err}")
+            self._set_status_msg(f"Failed to reset trust warnings: {err}", "error")
+
+    def create_trust_warning_dialog(
+        self,
+        entries: list[UntrustedDllEntry],
+        context_label: str,
+    ) -> TrustWarningDialog:
+        return TrustWarningDialog(entries, context_label, parent=self)
+
+    def confirm_untrusted_dlls(
+        self,
+        entries: list[UntrustedDllEntry],
+        context_label: str,
+    ) -> bool:
+        if not entries:
+            return True
+        prefs = load_trust_prefs(self.data_dir)
+        pending = filter_unacknowledged_dll_entries(entries, prefs)
+        if not pending:
+            return True
+        dlg = self.create_trust_warning_dialog(pending, context_label)
+        dlg.exec()
+        if not dlg.allowed:
+            self.append_log(f"Cancelled {context_label}: untrusted third-party DLL not confirmed.")
+            self._set_status_msg(f"Cancelled {context_label}.", "warning")
+            return False
+        record_acknowledged_dlls(self.data_dir, pending, suppress=dlg.dont_show_again)
+        self._refresh_trust_status()
+        return True
+
     def import_foreign_dll(self, dll_name: str = HOST_DLL_NAME) -> ModPackage | None:
         game_dir = self._active_game_dir()
         if game_dir is None:
             self._set_status_msg("Select a valid Dirt Town folder first.", "warning")
+            return None
+        entries = collect_untrusted_dll_entries(game_dir=game_dir, foreign_dll_names=[dll_name])
+        if not self.confirm_untrusted_dlls(entries, f"Import {dll_name} from game folder"):
             return None
         try:
             pkg = import_foreign_dll_from_game(game_dir, self.data_dir, dll_name)
@@ -3510,22 +3691,24 @@ class Window(QMainWindow):
             self.game_badge.setProperty("badgeState", state)
             self._repolish(self.game_badge)
 
-    def browse_chainload(self) -> None:
+    def add_chainload_dll(self, dll_path: Path) -> bool:
         raw_game = self.game_edit.text().strip()
-        start_dir = str(Path(raw_game).expanduser()) if raw_game else ""
-        chosen, _ = QFileDialog.getOpenFileName(self, "Select Sibling DLL to Chainload", start_dir, "DLL files (*.dll)")
-        if not chosen:
-            return
-        dll_path = Path(chosen).expanduser().resolve()
+        dll_path = dll_path.expanduser().resolve()
         if raw_game and dll_path.parent != Path(raw_game).expanduser().resolve():
             self._set_status_msg("Place chainload DLLs directly beside dirttown.exe first.", "warning")
-            return
+            return False
         if is_our_runtime_host_dll(dll_path):
             self._set_status_msg(
                 f"Skipping {dll_path.name}: it is Dirt Town Native Mod Loader's own runtime host.",
                 "warning",
             )
-            return
+            return False
+        entries = collect_untrusted_dll_entries(
+            game_dir=dll_path.parent,
+            foreign_dll_names=[dll_path.name],
+        )
+        if not self.confirm_untrusted_dlls(entries, f"Add chainload DLL ({dll_path.name})"):
+            return False
         try:
             existing = parse_chainload_csv(self.chainload_edit.text())
         except ValueError:
@@ -3535,6 +3718,15 @@ class Window(QMainWindow):
         text = ", ".join(existing)
         self.chainload_edit.setText(text)
         self.prefs.setValue("chainload", text)
+        return True
+
+    def browse_chainload(self) -> None:
+        raw_game = self.game_edit.text().strip()
+        start_dir = str(Path(raw_game).expanduser()) if raw_game else ""
+        chosen, _ = QFileDialog.getOpenFileName(self, "Select Sibling DLL to Chainload", start_dir, "DLL files (*.dll)")
+        if not chosen:
+            return
+        self.add_chainload_dll(Path(chosen))
 
     def refresh_state(self) -> None:
         raw = self.game_edit.text().strip()
@@ -3672,8 +3864,13 @@ class Window(QMainWindow):
                 mod_paths.append(p)
 
         imported: list[ModPackage] = []
+        cancelled_count = 0
         for zip_path in mod_paths:
             try:
+                entries = collect_untrusted_dll_entries(archive_paths=[zip_path])
+                if entries and not self.confirm_untrusted_dlls(entries, f"Import {zip_path.name}"):
+                    cancelled_count += 1
+                    continue
                 pkg = import_mod_zip(zip_path, self.data_dir)
                 imported.append(pkg)
                 kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
@@ -3712,12 +3909,18 @@ class Window(QMainWindow):
                     f"Import failed for {len(errors)} archive(s): {errors[0][0]} — {errors[0][1]}",
                     "error",
                 )
+        elif cancelled_count and not pack_paths:
+            self._set_status_msg(f"Cancelled import for {cancelled_count} archive(s).", "warning")
 
         for pack_path in pack_paths:
             if interactive:
                 self.open_pack_import(pack_path)
             else:
                 try:
+                    entries = collect_untrusted_dll_entries(archive_paths=[pack_path])
+                    if entries and not self.confirm_untrusted_dlls(entries, f"Import {pack_path.name}"):
+                        cancelled_count += 1
+                        continue
                     self.import_pack_source(pack_path)
                 except Exception as err:
                     errors.append((pack_path.name, str(err)))
@@ -4108,6 +4311,16 @@ class Window(QMainWindow):
             raw_chain = self.chainload_edit.text().strip()
             self.prefs.setValue("chainload", raw_chain)
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
+            entries = collect_untrusted_dll_entries(
+                game_dir=game,
+                enabled_mods=selected,
+                chainload_dlls=chainloads,
+                preserve_foreign_host=True,
+                kit_dir=self.kit_dir,
+                loader_dir=self.loader_dir,
+            )
+            if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
+                return
             eff_order = self._effective_overlay_order() or None
             state = deploy_to_steam(
                 game,

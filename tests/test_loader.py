@@ -3155,6 +3155,318 @@ class TestLoader(unittest.TestCase):
             self.assertIn("ModLoaderMachineDisplay", rt_readme)
             self.assertIn("[chainload]", rt_readme)
 
+    def test_official_format2_classification_hybrid_filtering_legacy_compat_and_guidance(self) -> None:
+        import verify
+
+        # Multi-build branch/build labels (27184849, 27140130, 27267753) + 3 verified stock builds.
+        self.assertEqual(verify.format_build_label("27184849"), "Public 27184849")
+        self.assertEqual(verify.format_build_label("27140130"), "Legacy 27140130")
+        self.assertEqual(verify.format_build_label("27267753"), "Staging 27267753")
+        self.assertEqual(verify.format_build_label("27267753", "staging"), "Staging 27267753")
+        self.assertEqual(len(verify.KNOWN_STOCK_BUILDS), 3)
+
+        stock_bytes = b"SYNTH_PUBLIC_010_EXE_" + b"\x41" * 256
+        stock_sha = sha256_bytes(stock_bytes)
+        staging_bytes = b"SYNTH_STAGING_27267753_EXE_" + b"\x42" * 256
+        staging_early_bytes = b"SYNTH_STAGING_27236198_EXE_" + b"\x43" * 256
+        host_bytes = make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE + b"\0HOST_FMT2")
+
+        def write_zip(dest: Path, entries: dict[str, bytes]) -> Path:
+            with zipfile.ZipFile(dest, "w") as zf:
+                for name, data in entries.items():
+                    zf.writestr(name, data)
+            return dest
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha), patch.dict(
+            core.KNOWN_STOCK_BUILDS, {stock_sha: ("27184849", core.STOCK_MANIFEST)}, clear=True
+        ):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(host_bytes)
+            data_dir = root / "data"
+
+            # 1. Root mod.toml with format = 1 and format = 2.
+            pkg_v1 = core.import_mod_zip(
+                write_zip(root / "off-v1.zip", {
+                    "mod.toml": b'format = 1\nid = "off-v1"\nname = "Official V1"\nversion = "1.0.0"\n',
+                    "init.luau": b"-- v1\n",
+                }),
+                data_dir,
+            )
+            pkg_v2 = core.import_mod_zip(
+                write_zip(root / "off-v2.zip", {
+                    "mod.toml": b'format = 2\nid = "off-v2"\nname = "Official V2"\nversion = "2.0.0"\n',
+                    "init.luau": b"-- v2\n",
+                }),
+                data_dir,
+            )
+            # Standalone official/<subid>/mod.toml with format = 2.
+            pkg_sub_v2 = core.import_mod_zip(
+                write_zip(root / "sub-v2.zip", {
+                    "official/grader_v2/mod.toml": b'format = 2\nname = "Grader V2"\nversion = "2.1.0"\n',
+                    "official/grader_v2/grader.luau": b"-- grader v2\n",
+                }),
+                data_dir,
+            )
+
+            self.assertEqual(pkg_v1.kind, "official")
+            self.assertEqual(pkg_v1.source_format, "official_v1")
+            self.assertEqual(pkg_v1.deploy_meta["format"], 1)
+            self.assertIn("format = 1", core.format_mod_summary(pkg_v1))
+
+            self.assertEqual(pkg_v2.kind, "official")
+            self.assertEqual(pkg_v2.source_format, "official_v2")
+            self.assertEqual(pkg_v2.deploy_meta["format"], 2)
+            self.assertIn("format = 2", core.format_mod_summary(pkg_v2))
+
+            self.assertEqual(pkg_sub_v2.kind, "official")
+            self.assertEqual(pkg_sub_v2.source_format, "official_v2")
+            self.assertEqual(pkg_sub_v2.deploy_meta["format"], 2)
+            self.assertEqual(pkg_sub_v2.deploy_meta["official_id"], "grader_v2")
+            self.assertIn("format = 2", core.format_mod_summary(pkg_sub_v2))
+
+            # 2. Legacy .dt-pkg.json omitting `format` defaults cleanly to format = 1.
+            legacy_dir = data_dir / "mods" / "legacy-off"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "mod.toml").write_text('format = 1\nid = "legacy-off"\nname = "Legacy Off"\n', encoding="utf-8")
+            (legacy_dir / core.PKG_META_FILENAME).write_text(
+                json.dumps({
+                    "schema": 1,
+                    "id": "legacy-off",
+                    "name": "Legacy Off",
+                    "version": "1.0.0",
+                    "kind": "official",
+                    "source_format": "official_v1",
+                    "deploy_meta": {"official_id": "legacy-off"},
+                }),
+                encoding="utf-8",
+            )
+            legacy_pkg = core.load_pkg_metadata(legacy_dir)
+            self.assertEqual(legacy_pkg.deploy_meta["format"], 1)
+            self.assertEqual(core.official_mod_format(legacy_pkg), 1)
+            self.assertIn("format = 1", core.format_mod_summary(legacy_pkg))
+
+            # 3. Hybrid community mod bundling BOTH format = 1 and format = 2 official subdirs.
+            pkg_hybrid = core.import_mod_zip(
+                write_zip(root / "hybrid-dual.zip", {
+                    "mod.toml": b'id = "hybrid-dual"\nname = "Hybrid Dual"\n[[catalog]]\nid = "h1"\n',
+                    "official/truck_v1/mod.toml": b'format = 1\nname = "Truck V1"\n',
+                    "official/truck_v1/v1.luau": b"-- v1\n",
+                    "official/truck_v2/mod.toml": b'format = 2\nname = "Truck V2"\n',
+                    "official/truck_v2/v2.luau": b"-- v2\n",
+                }),
+                data_dir,
+            )
+            self.assertEqual(pkg_hybrid.kind, "community")
+            self.assertEqual(pkg_hybrid.deploy_meta["official_subdirs"], ["truck_v1", "truck_v2"])
+            self.assertEqual(pkg_hybrid.deploy_meta["official_subdir_formats"], {"truck_v1": 1, "truck_v2": 2})
+            self.assertIn("format = 1/2", core.format_mod_summary(pkg_hybrid))
+
+            # 4. Deploy to Staging 0.2.0 Dec 9 (build 27267753): prefers truck_v2, warns on format = 1!
+            st_sa = root / "staging_27267753" / "steamapps"
+            st_game = st_sa / "common" / "Dirt Town"
+            st_game.mkdir(parents=True)
+            (st_game / "dirttown.exe").write_bytes(staging_bytes)
+            (st_sa / "appmanifest_5275590.acf").write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27267753"\n'
+                '  "UserConfig"\n  {\n    "BetaKey" "staging"\n  }\n}\n',
+                encoding="utf-8",
+            )
+            st_prof = root / "prof_27267753"
+            st_prof.mkdir()
+
+            dep_st = core.deploy_to_steam(
+                st_game, [pkg_v1, pkg_v2, pkg_hybrid], kit_dir, data_dir, LOADER_DIR,
+                verify_depot=False, profile_dir=st_prof,
+            )
+            self.assertTrue((st_prof / "mods/truck_v2/v2.luau").is_file())
+            self.assertFalse((st_prof / "mods/truck_v1").exists())
+            self.assertTrue((st_prof / "mods/off-v2/init.luau").is_file())
+            self.assertTrue((st_prof / "mods/off-v1/init.luau").is_file())
+            self.assertTrue(any("format = 1" in w and "format = 2" in w for w in dep_st["warnings"]))
+
+            st_info = core.inspect_game(st_game, kit_dir, LOADER_DIR, profile_dir=st_prof)
+            self.assertIn("Staging 27267753", core.format_game_status(st_info))
+            issue_codes = {i.code for i in st_info.health_issues}
+            self.assertIn("unknown_build", issue_codes)
+            self.assertIn("official_format_guidance", issue_codes)
+            guid = next(i for i in st_info.health_issues if i.code == "official_format_guidance")
+            self.assertIn("format = 2", guid.detail)
+            self.assertIn("rejects format = 1", guid.detail)
+
+            # 5. Deploy to earlier Staging (27236198): prefers truck_v1 and warns on format = 2!
+            early_sa = root / "staging_27236198" / "steamapps"
+            early_game = early_sa / "common" / "Dirt Town"
+            early_game.mkdir(parents=True)
+            (early_game / "dirttown.exe").write_bytes(staging_early_bytes)
+            (early_sa / "appmanifest_5275590.acf").write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27236198"\n'
+                '  "UserConfig"\n  {\n    "BetaKey" "staging"\n  }\n}\n',
+                encoding="utf-8",
+            )
+            early_prof = root / "prof_27236198"
+            early_prof.mkdir()
+            dep_early = core.deploy_to_steam(
+                early_game, [pkg_v2, pkg_hybrid], kit_dir, data_dir, LOADER_DIR,
+                verify_depot=False, profile_dir=early_prof,
+            )
+            self.assertTrue((early_prof / "mods/truck_v1/v1.luau").is_file())
+            self.assertFalse((early_prof / "mods/truck_v2").exists())
+            self.assertTrue(any("27267753" in w for w in dep_early["warnings"]))
+
+            # 6. Deploy official format = 2 pack to Public 0.1.0 (27184849): non-blocking warning + guidance!
+            pub_sa = root / "public_27184849" / "steamapps"
+            pub_game = pub_sa / "common" / "Dirt Town"
+            pub_game.mkdir(parents=True)
+            (pub_game / "dirttown.exe").write_bytes(stock_bytes)
+            (pub_sa / "appmanifest_5275590.acf").write_text(
+                '"AppState"\n{\n  "appid" "5275590"\n  "buildid" "27184849"\n}\n',
+                encoding="utf-8",
+            )
+            pub_prof = root / "prof_public"
+            pub_prof.mkdir()
+            dep_pub = core.deploy_to_steam(
+                pub_game, [pkg_v2], kit_dir, data_dir, LOADER_DIR,
+                verify_depot=False, profile_dir=pub_prof,
+            )
+            self.assertTrue(any("does not load official format = 1/2" in w for w in dep_pub["warnings"]))
+            pub_info = core.inspect_game(pub_game, kit_dir, LOADER_DIR, profile_dir=pub_prof)
+            self.assertIn("Public 27184849", core.format_game_status(pub_info))
+            self.assertTrue(any(i.code == "official_format_guidance" for i in pub_info.health_issues))
+
+    def test_trust_prefs_persistence_untrusted_dll_collection_and_cli_non_interactive(self) -> None:
+        stock_bytes = b"SYNTH_STOCK_TRUST_CLI_" + b"\x55" * 256
+        stock_sha = sha256_bytes(stock_bytes)
+        own_host_bytes = make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE + b"\0OWN_HOST_TRUST")
+        foreign_ver_bytes = make_synthetic_win64_dll(b"ModLoaderApi\0DT-MOD-LOADER-VERSION=2.4.0\0")
+        foreign_winmm_bytes = make_synthetic_win64_dll(b"THIRD_PARTY_WINMM")
+        comm_dll_bytes = make_synthetic_win64_dll(b"COMM_CODE_DLL")
+        pack_dll_bytes = make_synthetic_win64_dll(b"PACK_BUNDLED_DLL")
+
+        def write_zip(dest: Path, entries: dict[str, bytes]) -> Path:
+            with zipfile.ZipFile(dest, "w") as zf:
+                for name, data in entries.items():
+                    zf.writestr(name, data)
+            return dest
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha), patch.dict(
+            core.KNOWN_STOCK_BUILDS, {stock_sha: ("27184849", core.STOCK_MANIFEST)}, clear=True
+        ):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(own_host_bytes)
+            data_dir = root / "data"
+            game_dir = root / "Dirt Town"
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+
+            # 1. Default trust prefs and persistence round-trip.
+            p0 = core.load_trust_prefs(data_dir)
+            self.assertFalse(p0["suppress_unknown_dll_warning"])
+            self.assertEqual(p0["acknowledged_dll_hashes"], [])
+
+            h1 = sha256_bytes(foreign_ver_bytes)
+            h2 = sha256_bytes(foreign_winmm_bytes)
+            saved = core.save_trust_prefs(data_dir, {
+                "suppress_unknown_dll_warning": False,
+                "acknowledged_dll_hashes": [h1.upper(), "not-a-hash", h1],
+            })
+            self.assertEqual(saved["acknowledged_dll_hashes"], [h1])
+            self.assertEqual(core.load_trust_prefs(data_dir), saved)
+            self.assertTrue((data_dir / core.TRUST_PREFS_FILENAME).is_file())
+
+            # 2. Archive inspection covers Chainload DLL, Proxy DLL, Community DLL, .dtpack.zip, and ignores native/own-host.
+            z_native = root / "native.zip"
+            make_synthetic_plugin_zip(z_native, "native-ok", "Native OK", "native_ok.dll", stock_sha)
+            z_own = write_zip(root / "own-host.zip", {"version.dll": own_host_bytes})
+            z_proxy_v = write_zip(root / "foreign-loader.zip", {"version.dll": foreign_ver_bytes})
+            z_proxy_w = write_zip(root / "winmm-mod.zip", {
+                "winmm.dll": foreign_winmm_bytes,
+                "mod_tools/helper.dll": comm_dll_bytes,
+            })
+            z_comm = write_zip(root / "comm-dll.zip", {
+                "mod.toml": b'id = "comm-dll"\nname = "Community DLL"\n',
+                "plugin_code.dll": comm_dll_bytes,
+            })
+            z_pack = write_zip(root / "friends.dtpack.zip", {
+                "dt-pack.json": b'{"format":"dirt-town-modpack","schema":1}',
+                "mods/extra/extra_mod.dll": pack_dll_bytes,
+            })
+
+            self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[z_native]), [])
+            self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[z_own]), [])
+
+            e_ver = core.collect_untrusted_dll_entries(archive_paths=[z_proxy_v])
+            self.assertEqual(len(e_ver), 1)
+            self.assertEqual(e_ver[0].filename, "version.dll")
+            self.assertIn("modloader-api", e_ver[0].classification)
+            self.assertEqual(e_ver[0].sha256, h1)
+            self.assertEqual(e_ver[0].short_sha256, h1[:12])
+
+            e_winmm = core.collect_untrusted_dll_entries(archive_paths=[z_proxy_w])
+            self.assertEqual([e.filename for e in e_winmm], ["winmm.dll", "mod_tools/helper.dll"])
+
+            e_comm = core.collect_untrusted_dll_entries(archive_paths=[z_comm])
+            self.assertEqual(len(e_comm), 1)
+            self.assertEqual(e_comm[0].classification, "Community mod DLL")
+
+            e_pack = core.collect_untrusted_dll_entries(archive_paths=[z_pack])
+            self.assertEqual(len(e_pack), 1)
+            self.assertEqual(e_pack[0].classification, "Mod Pack DLL")
+            self.assertEqual(e_pack[0].sha256, sha256_bytes(pack_dll_bytes))
+
+            # 3. Hash acknowledgement skips repeat prompts for same DLL, still prompts for new DLL,
+            #    suppression skips all, and reset restores prompting cleanly.
+            self.assertEqual(core.filter_unacknowledged_dll_entries(e_ver, saved), [])
+            pending_w = core.filter_unacknowledged_dll_entries(e_winmm, saved)
+            self.assertEqual(len(pending_w), 2)
+
+            suppressed = core.record_acknowledged_dlls(data_dir, pending_w, suppress=True)
+            self.assertTrue(suppressed["suppress_unknown_dll_warning"])
+            self.assertIn(h2, suppressed["acknowledged_dll_hashes"])
+            self.assertEqual(core.filter_unacknowledged_dll_entries(e_pack, suppressed), [])
+
+            reset = core.reset_trust_prefs(data_dir)
+            self.assertFalse(reset["suppress_unknown_dll_warning"])
+            self.assertEqual(reset["acknowledged_dll_hashes"], [])
+            self.assertEqual(len(core.filter_unacknowledged_dll_entries(e_ver, reset)), 1)
+
+            # 4. Auto-preservation detection flags foreign version.dll/winmm.dll, never our own deployed host.
+            (game_dir / "version.dll").write_bytes(own_host_bytes)
+            self.assertEqual(
+                core.collect_untrusted_dll_entries(
+                    game_dir=game_dir, preserve_foreign_host=True, kit_dir=kit_dir, loader_dir=LOADER_DIR
+                ),
+                [],
+            )
+            (game_dir / "version.dll").write_bytes(foreign_ver_bytes)
+            (game_dir / "winmm.dll").write_bytes(foreign_winmm_bytes)
+            auto_entries = core.collect_untrusted_dll_entries(
+                game_dir=game_dir, preserve_foreign_host=True, kit_dir=kit_dir, loader_dir=LOADER_DIR
+            )
+            self.assertEqual({e.filename for e in auto_entries}, {"version.dll", "winmm.dll"})
+
+            # 5. CLI import & apply print clear trust warnings and never block on stdin.
+            proc_imp = subprocess.run(
+                [sys.executable, str(LOADER_DIR / "main.py"), "--kit", str(kit_dir), "--data", str(data_dir),
+                 "import", str(z_proxy_v)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc_imp.returncode, 0, proc_imp.stderr)
+            self.assertIn("trusted sources", proc_imp.stdout.lower())
+            self.assertIn(h1[:12], proc_imp.stdout)
+
+            proc_apply = subprocess.run(
+                [sys.executable, str(LOADER_DIR / "main.py"), "--kit", str(kit_dir), "--data", str(data_dir),
+                 "apply", "--game", str(game_dir), "--mod", "foreign-loader", "--skip-depot-verify"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc_apply.returncode, 0, proc_apply.stderr)
+            self.assertIn("trusted sources", proc_apply.stdout.lower())
+            self.assertIn(h1[:12], proc_apply.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
