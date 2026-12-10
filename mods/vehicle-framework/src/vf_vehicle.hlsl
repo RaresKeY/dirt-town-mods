@@ -60,6 +60,23 @@ cbuffer Lights0 : register(b1, space3)
     uint4  lightIdx[512];   // +0x3C10: 8192 packed uint8 lamp indices (0..127)
 };
 
+#ifdef VF_ENABLE_CSM_SHADOW
+// Dirt Town 3-cascade CSM depth atlas (standard non-reversed Z [0, 1]; lit when sampled_depth > ndc.z - bias)
+Texture2D<float> g_shadowAtlas : register(t0, space2);
+SamplerState     g_shadowSamp  : register(s0, space2);
+
+cbuffer ShadowPS : register(b2, space3)
+{
+    float4 lightViewProj[4];    // 64 B: View_0 +0x080 col-major camera-relative Main cascade VP
+    float4 cabLightViewProj[4]; // 64 B: View_0 +0x5F0 col-major camera-relative Cab cascade VP
+    float4 farLightViewProj[4]; // 64 B: View_0 +0x650 col-major camera-relative Far cascade VP
+    float4 shadow0;             // 16 B: x=main const bias, y=main slope bias, z=texel_step, w=shadow_strength
+    float4 cabShadow0;          // 16 B: x=main_u_scale, y=cab_enabled, z=cab_const_bias, w=cab_slope_bias
+    float4 cabShadowB0;         // 16 B: x=cab_z_center, y=cab_z_half_range, z=cab_main_extra_bias, w=shadow_enabled
+    float4 farShadow0;          // 16 B: x=far_enabled, y=far_const_bias, z=far_slope_bias, w=far_u_scale
+};
+#endif
+
 struct VSInput
 {
     float3 pos    : TEXCOORD0;
@@ -372,6 +389,132 @@ float3 vfEvalClusteredLights(float3 relPos, float3 N, float4 clipProj)
     return lampAccum;
 }
 
+#ifdef VF_ENABLE_CSM_SHADOW
+float4 vfMulColMat4(float4 m[4], float3 p)
+{
+    float4 r = m[0] * p.x;
+    r = mad(m[1], p.y, r);
+    r = mad(m[2], p.z, r);
+    return r + m[3];
+}
+
+float vfSamplePcf2x2(float2 atlasUv, float2 stepUv, float2 uvMin, float2 uvMax, float cmpZ)
+{
+    float2 h = stepUv * 0.5;
+    float d00 = g_shadowAtlas.SampleLevel(g_shadowSamp, clamp(atlasUv + float2(-h.x, -h.y), uvMin, uvMax), 0.0);
+    float d10 = g_shadowAtlas.SampleLevel(g_shadowSamp, clamp(atlasUv + float2( h.x, -h.y), uvMin, uvMax), 0.0);
+    float d01 = g_shadowAtlas.SampleLevel(g_shadowSamp, clamp(atlasUv + float2(-h.x,  h.y), uvMin, uvMax), 0.0);
+    float d11 = g_shadowAtlas.SampleLevel(g_shadowSamp, clamp(atlasUv + float2( h.x,  h.y), uvMin, uvMax), 0.0);
+    float lit = 0.0;
+    lit += (d00 > cmpZ) ? 0.25 : 0.0;
+    lit += (d10 > cmpZ) ? 0.25 : 0.0;
+    lit += (d01 > cmpZ) ? 0.25 : 0.0;
+    lit += (d11 > cmpZ) ? 0.25 : 0.0;
+    return lit;
+}
+
+// Dirt Town 3-cascade CSM 2x2 PCF shadow evaluation (Cab -> Main -> Far blend, standard non-reversed Z [0, 1])
+float eval_csm_shadow(float3 camRelPos, float3 worldNrm, float3 sunDir)
+{
+    if (cabShadowB0.w < 0.5 || shadow0.w <= 0.001)
+    {
+        return 1.0;
+    }
+
+    float NdotL   = saturate(dot(worldNrm, sunDir));
+    float slope   = clamp(sqrt(max(1.0 - NdotL * NdotL, 0.0)) / max(NdotL, 1e-4), 0.0, 8.0);
+    float mainU   = cabShadow0.x;
+    float texStep = shadow0.z;
+
+    // 1) Cab cascade: highest-resolution shadow tile near cockpit / operator view
+    if (cabShadow0.y > 0.5 && mainU > 1e-4 && cabShadowB0.y > 1e-6)
+    {
+        float4 cabClip = vfMulColMat4(cabLightViewProj, camRelPos);
+        if (abs(cabClip.w) > 1e-6)
+        {
+            float3 cabNdc = cabClip.xyz / cabClip.w;
+            if (max(abs(cabNdc.x), abs(cabNdc.y)) < 1.0
+                && abs(cabNdc.z - cabShadowB0.x) < cabShadowB0.y
+                && cabNdc.z > 0.0 && cabNdc.z < 1.0)
+            {
+                float2 cabUv   = float2(cabNdc.x * 0.5 + 0.5, 0.5 - cabNdc.y * 0.5);
+                float2 stepUv  = float2(texStep * mainU, texStep);
+                float2 atlasUv = float2(mainU + cabUv.x * mainU, cabUv.y);
+                float2 uvMin   = float2(mainU + stepUv.x * 0.5, stepUv.y * 0.5);
+                float2 uvMax   = float2(2.0 * mainU - stepUv.x * 0.5, 1.0 - stepUv.y * 0.5);
+                float  bias    = cabShadow0.z + cabShadow0.w * slope;
+                float  cabLit  = vfSamplePcf2x2(atlasUv, stepUv, uvMin, uvMax, cabNdc.z - bias);
+                return lerp(1.0, cabLit, saturate(shadow0.w));
+            }
+        }
+    }
+
+    // 2) Main cascade: primary mid-range shadow map around camera
+    float mainLit  = 1.0;
+    float mainEdge = 2.0;
+    bool  inMain   = false;
+    if (mainU > 1e-4)
+    {
+        float4 mainClip = vfMulColMat4(lightViewProj, camRelPos);
+        if (abs(mainClip.w) > 1e-6)
+        {
+            float3 mainNdc = mainClip.xyz / mainClip.w;
+            mainEdge = max(abs(mainNdc.x), abs(mainNdc.y));
+            if (mainEdge < 1.0 && mainNdc.z > 0.0 && mainNdc.z < 1.0)
+            {
+                inMain = true;
+                float2 mainUv  = float2(mainNdc.x * 0.5 + 0.5, 0.5 - mainNdc.y * 0.5);
+                float2 stepUv  = float2(texStep * mainU, texStep);
+                float2 atlasUv = float2(mainUv.x * mainU, mainUv.y);
+                float2 uvMin   = float2(stepUv.x * 0.5, stepUv.y * 0.5);
+                float2 uvMax   = float2(mainU - stepUv.x * 0.5, 1.0 - stepUv.y * 0.5);
+                float  bias    = shadow0.x + shadow0.y * slope + ((cabShadow0.y > 0.5) ? cabShadowB0.z : 0.0);
+                mainLit = vfSamplePcf2x2(atlasUv, stepUv, uvMin, uvMax, mainNdc.z - bias);
+            }
+        }
+    }
+
+    // 3) Far cascade: blends smoothly over Main border [0.90, 1.0] or outside Main frustum
+    float shadowLit = mainLit;
+    float farU = farShadow0.w;
+    if (farShadow0.x > 0.5 && farU > 1e-4 && (!inMain || mainEdge > 0.90))
+    {
+        float  farLit  = 1.0;
+        float4 farClip = vfMulColMat4(farLightViewProj, camRelPos);
+        if (abs(farClip.w) > 1e-6)
+        {
+            float3 farNdc  = farClip.xyz / farClip.w;
+            float  farEdge = max(abs(farNdc.x), abs(farNdc.y));
+            if (farEdge < 1.0 && farNdc.z > 0.0 && farNdc.z < 1.0)
+            {
+                float2 farUv   = float2(farNdc.x * 0.5 + 0.5, 0.5 - farNdc.y * 0.5);
+                float2 stepUv  = float2(farU / 1024.0, 1.0 / 2048.0);
+                float2 atlasUv = float2((1.0 - farU) + farUv.x * farU, farUv.y * 0.5 + 0.5);
+                float2 uvMin   = float2((1.0 - farU) + stepUv.x * 0.5, 0.5 + stepUv.y * 0.5);
+                float2 uvMax   = float2(1.0 - stepUv.x * 0.5, 1.0 - stepUv.y * 0.5);
+                float  bias    = farShadow0.y + farShadow0.z * slope;
+                farLit = vfSamplePcf2x2(atlasUv, stepUv, uvMin, uvMax, farNdc.z - bias);
+                farLit = lerp(farLit, 1.0, smoothstep(0.92, 1.0, farEdge));
+            }
+        }
+        if (inMain)
+        {
+            shadowLit = lerp(mainLit, farLit, smoothstep(0.90, 1.0, mainEdge));
+        }
+        else
+        {
+            shadowLit = farLit;
+        }
+    }
+    else if (inMain)
+    {
+        shadowLit = lerp(mainLit, 1.0, smoothstep(0.92, 1.0, mainEdge));
+    }
+
+    return lerp(1.0, shadowLit, saturate(shadow0.w));
+}
+#endif
+
 OpaqueOut ps_opaque(VSOutput inp)
 {
     OpaqueOut o;
@@ -497,6 +640,12 @@ OpaqueOut ps_opaque(VSOutput inp)
     float3 sHigh     = max(skyZenith.rgb, float3(0.24, 0.44, 0.72));
     float3 sunHdr    = max(sunColor.rgb, float3(0.92, 0.88, 0.80));
 
+#ifdef VF_ENABLE_CSM_SHADOW
+    float  sunVis    = eval_csm_shadow(inp.relPos, N_geo, L);
+#else
+    float  sunVis    = 1.0;
+#endif
+
     // -------------------------------------------------------------------------
     // 2) Path A — Vanilla Dirt Town 3-Band Stylized Vehicle Lighting
     // -------------------------------------------------------------------------
@@ -520,9 +669,10 @@ OpaqueOut ps_opaque(VSOutput inp)
     float3 colMid   = cMid * warm;
     float3 colLit   = cLit * warm;
 
-    float tMid = smoothstep(cut0 - 0.032, cut0 + 0.032, lit);
-    float tLit = smoothstep(cut1 - 0.032, cut1 + 0.032, lit);
-    float3 colVanilla = lerp(colShade, lerp(colMid, colLit, tLit), tMid);
+    float tMid    = smoothstep(cut0 - 0.032, cut0 + 0.032, lit);
+    float tLit    = smoothstep(cut1 - 0.032, cut1 + 0.032, lit);
+    float tMidVis = tMid * sunVis;
+    float3 colVanilla = lerp(colShade, lerp(colMid, colLit, tLit), tMidVis);
 
     float rimT = saturate((rimWidth - NoV) / max(rimWidth, 0.05));
     rimT = rimT * rimT * (3.0 - 2.0 * rimT);
@@ -534,12 +684,12 @@ OpaqueOut ps_opaque(VSOutput inp)
     float sraw = pow(NoH, specPow);
     float sstep = smoothstep(0.32, 0.48, sraw);
     float specV = sstep * specStr * saturate(ndotl * 3.5);
-    colVanilla += (rim + specV) * colLit;
+    colVanilla += (rim + specV) * colLit * sunVis;
 
     // Sky-bounce sheen on chrome, enamel & powder-coat + warm-charcoal shadow lift on tyres
     float3 skyEnvV = lerp(sLow, sHigh, saturate(R.y * 0.5 + 0.5));
     colVanilla += skyEnvV * (surfMetal * 0.24 + (1.0 - surfRough) * 0.08 + isPowder * 0.045) * lerp(1.0, 0.35, saturate(sunColor.w)) * lerp(1.0, 0.72, isCab);
-    colVanilla += float3(0.026, 0.024, 0.021) * (1.0 - tMid * 0.70) * ao * isRubber;
+    colVanilla += float3(0.026, 0.024, 0.021) * (1.0 - tMidVis * 0.70) * ao * isRubber;
 
     // -------------------------------------------------------------------------
     // 3) Path B — Physically-Grounded Stylized PBR (matches materials / heavy-shaders!)
@@ -549,7 +699,7 @@ OpaqueOut ps_opaque(VSOutput inp)
     {
         float  cavAo    = clamp(pow(max(rawAo, 1e-4), 1.15), 0.44, 1.0);
         float  diffWrap = saturate((ndotl + 0.28) / 1.28);
-        float  keyTerm  = pow(max(diffWrap, 1e-5), 0.84);
+        float  keyTerm  = pow(max(diffWrap, 1e-5), 0.84) * sunVis;
         float3 keyCol   = max(warm, float3(0.78, 0.74, 0.66))
                         * lerp(float3(1.04, 1.00, 0.92), float3(1.14, 1.08, 0.96), NoL);
 
@@ -563,15 +713,15 @@ OpaqueOut ps_opaque(VSOutput inp)
         float  D_base    = vfD_GGX(NoH, surfRough);
         float  V_base    = vfV_SmithGGX(NoV, max(NoL, 0.02), surfRough);
         float  dirCap    = lerp(0.48, 1.25, saturate(isChrome + isSteel * 0.40));
-        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.10, float3(dirCap, dirCap, dirCap));
+        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.10, float3(dirCap, dirCap, dirCap)) * sunVis;
 
         float  coatW     = (isEnamel * 0.44 + isPowder * 0.20) * (1.0 - dustMask * 0.80) * lerp(1.0, 0.65, isCab);
         float  D_coat    = vfD_GGX(NoH, 0.24);
         float  V_coat    = vfV_SmithGGX(NoV, max(NoL, 0.02), 0.24);
         float  F_coat    = vfF_Schlick(VoH, float3(0.04, 0.04, 0.04)).x;
-        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.80, float3(0.28, 0.28, 0.28));
+        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.80, float3(0.28, 0.28, 0.28)) * sunVis;
 
-        float3 envRaw    = vfEvalSkyEnv(R, surfRough, sHigh, sLow, ambGndCol, L, sunHdr);
+        float3 envRaw    = vfEvalSkyEnv(R, surfRough, sHigh, sLow, ambGndCol, L, sunHdr * sunVis);
         float  envLuma   = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
         float3 envCol    = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.42 * (1.0 - isChrome));
         float3 F_env     = vfF_SchlickRough(NoV, F0, surfRough);
@@ -706,4 +856,9 @@ float4 ps_transparent(VSOutput inp) : SV_Target0
     float3 col  = lerp(tint, skyRefl * 0.88, saturate(0.22 + 0.62 * fresnel)) + sunHdr * sunGlint;
     float  alpha = clamp(inp.rgba.a * machParam.w + fresnel * lerp(0.28, 0.36, modBoost) * machParam.w, 0.08, 0.74);
     return float4(max(col, 0.0), alpha);
+}
+
+// Minimal depth-only pixel shader for Main & Cab CSM shadow casting (0 color targets, 0 samplers, 0 PS uniforms)
+void ps_shadow(VSOutput inp)
+{
 }

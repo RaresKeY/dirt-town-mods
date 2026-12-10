@@ -121,6 +121,11 @@ struct DepthTarget {
 static_assert(sizeof(DepthTarget) == 32);
 
 struct BufferBinding { void* buffer; uint32_t offset; };
+struct GpuTextureSamplerBinding {
+    void* texture;
+    void* sampler;
+};
+static_assert(sizeof(GpuTextureSamplerBinding) == 16);
 struct BufferCreateInfo { uint32_t usage, size, props; };
 struct TransferBufferCreateInfo { uint32_t usage, size, props; };
 struct TransferBufferLocation { void* transfer_buffer; uint32_t offset; };
@@ -160,7 +165,8 @@ static constexpr uint32_t kTexRgba16F = 29u;
 static constexpr uint32_t kTexD32F = 60u;
 static constexpr uint32_t kVfFloat3 = 11u;
 static constexpr uint32_t kVfUbyte4Norm = 20u;
-static constexpr uint32_t kCompareGeq = 7u;       // Reversed-Z
+static constexpr uint32_t kCompareLess = 2u;      // Standard non-reversed Z (shadow atlas [0, 1])
+static constexpr uint32_t kCompareGeq = 7u;       // Reversed-Z (main HDR scene)
 static constexpr uint32_t kLoadOpLoad = 0u;
 static constexpr uint32_t kLoadOpDontCare = 2u;
 static constexpr uint32_t kStoreOpStore = 0u;
@@ -218,6 +224,113 @@ inline bool light_ps_equal(const LightPS& a, const LightPS& b) {
     return true;
 }
 
+// 3-Cascade CSM Shadow receiving cbuffer matching vf_vehicle.hlsl (register(b2, space3), 256 bytes)
+struct ShadowPS {
+    float light_view_proj[16];     // +0x00 (64 B): View_0 +0x080 col-major camera-relative Main cascade VP
+    float cab_light_view_proj[16]; // +0x40 (64 B): View_0 +0x5F0 col-major camera-relative Cab cascade VP
+    float far_light_view_proj[16]; // +0x80 (64 B): View_0 +0x650 col-major camera-relative Far cascade VP
+    float shadow0[4];              // +0xC0 (16 B): x=main const bias, y=main slope bias, z=texel_step, w=shadow_strength
+    float cab_shadow0[4];          // +0xD0 (16 B): x=main_u_scale, y=cab_enabled, z=cab_const_bias, w=cab_slope_bias
+    float cab_shadow_b0[4];        // +0xE0 (16 B): x=cab_z_center, y=cab_z_half_range, z=cab_main_extra_bias, w=shadow_enabled
+    float far_shadow0[4];          // +0xF0 (16 B): x=far_enabled, y=far_const_bias, z=far_slope_bias, w=far_u_scale
+};
+static_assert(sizeof(ShadowPS) == 256);
+
+inline float read_view0_f32(const uint8_t* base, size_t offset) {
+    float v = 0.0f;
+    __builtin_memcpy(&v, base + offset, sizeof(v));
+    return v;
+}
+
+inline bool read_view0_mat4_valid(const uint8_t* base, size_t offset, float out[16]) {
+    float sum_abs = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        const float v = read_view0_f32(base, offset + static_cast<size_t>(i) * sizeof(float));
+        if (!dt_vf::isfinite_f(v)) {
+            for (int k = 0; k < 16; ++k) out[k] = 0.0f;
+            return false;
+        }
+        out[i] = v;
+        if (i < 12) sum_abs += dt_vf::absf(v);
+    }
+    return (sum_abs > 1e-8f) && (dt_vf::absf(out[15]) > 1e-6f);
+}
+
+/* Build validated 256-byte ShadowPS uniform from live Dirt Town View_0 bytes (identical offsets on 27184849 & 27140130).
+ * Pure freestanding helper — directly unit-tested under host ASan+UBSan! */
+inline ShadowPS build_shadow_ps_from_view0(const uint8_t* view_bytes, bool shadow_enabled) {
+    ShadowPS out{};
+    if (!view_bytes || !shadow_enabled) return out;
+
+    if (!read_view0_mat4_valid(view_bytes, 0x080u, out.light_view_proj)) {
+        return ShadowPS{};
+    }
+
+    const float raw_texel_step = read_view0_f32(view_bytes, 0x11Cu);
+    const float raw_strength   = read_view0_f32(view_bytes, 0x12Cu);
+    const float raw_main_cbias = read_view0_f32(view_bytes, 0x180u);
+    const float raw_main_sbias = read_view0_f32(view_bytes, 0x184u);
+
+    const float raw_main_u_scale = read_view0_f32(view_bytes, 0x630u);
+    const float raw_cab_enabled  = read_view0_f32(view_bytes, 0x634u);
+    const float raw_cab_cbias    = read_view0_f32(view_bytes, 0x638u);
+    const float raw_cab_sbias    = read_view0_f32(view_bytes, 0x63Cu);
+
+    const float raw_cab_z_center = read_view0_f32(view_bytes, 0x640u);
+    const float raw_cab_z_half   = read_view0_f32(view_bytes, 0x644u);
+    const float raw_cab_extra    = read_view0_f32(view_bytes, 0x648u);
+
+    const float raw_far_enabled  = read_view0_f32(view_bytes, 0x690u);
+    const float raw_far_cbias    = read_view0_f32(view_bytes, 0x694u);
+    const float raw_far_sbias    = read_view0_f32(view_bytes, 0x698u);
+    const float raw_far_u_scale  = read_view0_f32(view_bytes, 0x69Cu);
+
+    const float main_cbias = dt_vf::isfinite_f(raw_main_cbias) ? dt_vf::clampf(raw_main_cbias, 0.0f, 0.05f) : 0.0005f;
+    const float main_sbias = dt_vf::isfinite_f(raw_main_sbias) ? dt_vf::clampf(raw_main_sbias, 0.0f, 0.05f) : 0.0010f;
+    const float texel_step = (dt_vf::isfinite_f(raw_texel_step) && raw_texel_step > 1e-6f && raw_texel_step <= 0.05f)
+        ? raw_texel_step : (1.0f / 2048.0f);
+    const float strength   = dt_vf::isfinite_f(raw_strength) ? dt_vf::clampf(raw_strength, 0.0f, 1.0f) : 0.0f;
+
+    out.shadow0[0] = main_cbias;
+    out.shadow0[1] = main_sbias;
+    out.shadow0[2] = texel_step;
+    out.shadow0[3] = strength;
+
+    const bool main_u_valid = dt_vf::isfinite_f(raw_main_u_scale) && raw_main_u_scale >= 0.05f && raw_main_u_scale <= 1.0f;
+    const float main_u_scale = main_u_valid ? raw_main_u_scale : 1.0f;
+
+    bool cab_ok = main_u_valid && (main_u_scale <= 0.501f)
+        && dt_vf::isfinite_f(raw_cab_enabled) && (raw_cab_enabled > 0.5f)
+        && dt_vf::isfinite_f(raw_cab_z_center) && (raw_cab_z_center >= -0.5f && raw_cab_z_center <= 1.5f)
+        && dt_vf::isfinite_f(raw_cab_z_half) && (raw_cab_z_half > 1e-5f && raw_cab_z_half <= 2.0f);
+    if (cab_ok) {
+        cab_ok = read_view0_mat4_valid(view_bytes, 0x5F0u, out.cab_light_view_proj);
+    }
+
+    out.cab_shadow0[0] = main_u_scale;
+    out.cab_shadow0[1] = cab_ok ? 1.0f : 0.0f;
+    out.cab_shadow0[2] = dt_vf::isfinite_f(raw_cab_cbias) ? dt_vf::clampf(raw_cab_cbias, 0.0f, 0.05f) : 0.0003f;
+    out.cab_shadow0[3] = dt_vf::isfinite_f(raw_cab_sbias) ? dt_vf::clampf(raw_cab_sbias, 0.0f, 0.05f) : 0.0006f;
+
+    out.cab_shadow_b0[0] = cab_ok ? raw_cab_z_center : 0.5f;
+    out.cab_shadow_b0[1] = cab_ok ? raw_cab_z_half : 0.0f;
+    out.cab_shadow_b0[2] = dt_vf::isfinite_f(raw_cab_extra) ? dt_vf::clampf(raw_cab_extra, 0.0f, 0.05f) : 0.0f;
+    out.cab_shadow_b0[3] = 1.0f; // Main shadow matrix validated & enabled
+
+    bool far_ok = dt_vf::isfinite_f(raw_far_enabled) && (raw_far_enabled > 0.5f)
+        && dt_vf::isfinite_f(raw_far_u_scale) && (raw_far_u_scale >= 0.02f && raw_far_u_scale <= 1.0f);
+    if (far_ok) {
+        far_ok = read_view0_mat4_valid(view_bytes, 0x650u, out.far_light_view_proj);
+    }
+
+    out.far_shadow0[0] = far_ok ? 1.0f : 0.0f;
+    out.far_shadow0[1] = dt_vf::isfinite_f(raw_far_cbias) ? dt_vf::clampf(raw_far_cbias, 0.0f, 0.05f) : 0.0008f;
+    out.far_shadow0[2] = dt_vf::isfinite_f(raw_far_sbias) ? dt_vf::clampf(raw_far_sbias, 0.0f, 0.05f) : 0.0015f;
+    out.far_shadow0[3] = far_ok ? raw_far_u_scale : 0.0f;
+
+    return out;
+}
+
 // Multi-vehicle cab display panel_mode values packed into CabDisplayPS::disp0[3] (profile * 2 + subpanel):
 // avoids float32 mantissa bit-packing pressure while keeping redline_rpm_u14 exact in disp2[1] bits 8..21.
 static constexpr float kCabPanelS70Digital   = 0.0f;
@@ -234,6 +347,10 @@ struct CabDisplayPS {
     float disp3[4]; // x=backlight_gain, y=time_s, z=engine_running, w=aspect_ratio
 };
 static_assert(sizeof(CabDisplayPS) == 64);
+
+using BindFragmentSamplersFn = void (VF_WIN_ABI *)(void* pass, uint32_t first_slot,
+                                                   const GpuTextureSamplerBinding* bindings,
+                                                   uint32_t num_bindings);
 
 struct SdlGpuApi {
     void* (VF_WIN_ABI *create_buffer)(void* dev, const BufferCreateInfo*);
@@ -268,6 +385,8 @@ struct SdlGpuApi {
     void* (VF_WIN_ABI *submit_and_fence)(void* cmd);
     bool  (VF_WIN_ABI *wait_fences)(void* dev, bool wait_all, void* const* fences, uint32_t num_fences);
     void  (VF_WIN_ABI *release_fence)(void* dev, void* fence);
+    // Optional fragment sampler binding thunk (SDL_BindGPUFragmentSamplers) for 3-cascade CSM shadows
+    BindFragmentSamplersFn bind_fragment_samplers = nullptr;
 };
 
 // Pure-math column-major 4x4 helpers (matching Dirt Town View_0 & qh400_render.h)
@@ -820,6 +939,9 @@ struct VehicleFrameworkRenderer {
     uint32_t depth_format = 0u;
     uint32_t renderer_tail_delta = 0u; // Set in dt_mod_init (0x48 on 27184849, 0x0 on 27140130)
     void* pipe_opaque = nullptr;
+    void* pipe_opaque_shadow = nullptr;
+    void* pipe_shadow = nullptr;
+    uint32_t pipe_shadow_depth_fmt = 0u;
     void* pipe_transparent = nullptr;
     void* pipe_light_fx = nullptr;
     void* pipe_cab_display = nullptr;
@@ -835,8 +957,11 @@ struct VehicleFrameworkRenderer {
     void* baja_cab_ib = nullptr;
     bool empty_lights0_ready = false;
     bool init_failed = false;
+    bool shadow_init_failed = false;
     uint64_t frames_drawn = 0u;
     uint64_t vehicles_drawn = 0u;
+    uint64_t shadow_passes_drawn = 0u;
+    uint64_t shadow_vehicles_drawn = 0u;
 
     // Optional inter-mod services (bound in post-init)
     const DtTemporalMvApi* temporal_mv_svc = nullptr;
@@ -856,6 +981,7 @@ struct VehicleFrameworkRenderer {
 
     // Pre-allocated .bss scratch (keeps stack frames tiny under -mno-stack-arg-probe!)
     dt_vf::DtLights0Cbuf empty_lights0_cbuf{};
+    ShadowPS scratch_shadow_ps{};
     PartVS scratch_part_vs[dt_vf_mesh::kMaxParts]{};
     TyreDefVS scratch_tyre_vs[dt_vf_mesh::kMaxParts]{};
     uint8_t scratch_part_vis[dt_vf_mesh::kMaxParts]{};
@@ -937,16 +1063,27 @@ struct VehicleFrameworkRenderer {
         return tex;
     }
 
-    void release_gpu_resources(void* dev) {
-        if (!dev || dev != device) return;
+    void release_scene_pipelines(void* dev) {
+        if (!dev) return;
         if (pipe_opaque && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque);
+        if (pipe_opaque_shadow && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque_shadow);
         if (pipe_transparent && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_transparent);
         if (pipe_light_fx && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_light_fx);
         if (pipe_cab_display && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_cab_display);
         pipe_opaque = nullptr;
+        pipe_opaque_shadow = nullptr;
         pipe_transparent = nullptr;
         pipe_light_fx = nullptr;
         pipe_cab_display = nullptr;
+    }
+
+    void release_gpu_resources(void* dev) {
+        if (!dev || dev != device) return;
+        release_scene_pipelines(dev);
+        if (pipe_shadow && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_shadow);
+        pipe_shadow = nullptr;
+        pipe_shadow_depth_fmt = 0u;
+        shadow_init_failed = false;
         if (winch_cable_vb && gpu.release_buffer) gpu.release_buffer(dev, winch_cable_vb);
         if (winch_cable_ib && gpu.release_buffer) gpu.release_buffer(dev, winch_cable_ib);
         winch_cable_vb = nullptr;
@@ -1085,19 +1222,40 @@ struct VehicleFrameworkRenderer {
         return &slot;
     }
 
+    const Qh4mCpuMesh* find_uploaded_mesh(const char* pack_dir, const char* rel_path) const {
+        if (!rel_path || !rel_path[0]) return nullptr;
+        const uint32_t h = compute_mesh_hash(pack_dir, rel_path);
+        for (uint32_t i = 0u; i < mesh_count; ++i) {
+            if (meshes[i].path_hash == h) {
+                const uint32_t st = __atomic_load_n(&meshes[i].load_state, __ATOMIC_ACQUIRE);
+                if ((st == kMeshReady || (st == kMeshUnloaded && meshes[i].loaded))
+                    && meshes[i].uploaded && meshes[i].vb && meshes[i].ib) {
+                    return &meshes[i];
+                }
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
     bool ensure_pipelines(void* dev, uint32_t cur_depth_fmt) {
         if (!dev) return false;
         if (!empty_lights0_ready) {
             dt_vf::init_empty_lights0_cbuf(empty_lights0_cbuf);
             empty_lights0_ready = true;
         }
-        if (init_failed && dev == device) return false;
-        if (device != dev || depth_format != cur_depth_fmt) {
-            if (device) release_gpu_resources(device);
+        if (device != nullptr && device != dev) {
+            release_gpu_resources(device);
+        }
+        if (device == nullptr) {
             device = dev;
-            depth_format = cur_depth_fmt;
+        }
+        if (depth_format != 0u && depth_format != cur_depth_fmt) {
+            release_scene_pipelines(dev);
             init_failed = false;
         }
+        depth_format = cur_depth_fmt;
+        if (init_failed) return false;
         if (pipe_opaque && pipe_transparent && pipe_light_fx) return true;
         if (!create_pipelines(dev, cur_depth_fmt)) {
             init_failed = true;
@@ -1106,10 +1264,229 @@ struct VehicleFrameworkRenderer {
         return true;
     }
 
+    bool ensure_shadow_pipeline(void* dev, uint32_t shadow_depth_fmt) {
+        if (!dev || shadow_depth_fmt == 0u) return false;
+        if (device != nullptr && device != dev) {
+            release_gpu_resources(device);
+        }
+        if (device == nullptr) {
+            device = dev;
+        }
+        if (pipe_shadow != nullptr && pipe_shadow_depth_fmt == shadow_depth_fmt) return true;
+        if (pipe_shadow != nullptr && pipe_shadow_depth_fmt != shadow_depth_fmt) {
+            if (gpu.release_pipeline) gpu.release_pipeline(dev, pipe_shadow);
+            pipe_shadow = nullptr;
+            pipe_shadow_depth_fmt = 0u;
+            shadow_init_failed = false;
+        }
+        if (shadow_init_failed && pipe_shadow_depth_fmt == shadow_depth_fmt) return false;
+        pipe_shadow_depth_fmt = shadow_depth_fmt;
+        if (!create_shadow_pipeline(dev, shadow_depth_fmt)) {
+            shadow_init_failed = true;
+            return false;
+        }
+        shadow_init_failed = false;
+        return true;
+    }
+
+    /* Render all active, already-uploaded VF vehicles into an active Dirt Town CSM shadow pass (Main or Cab).
+     * Inherits the active pass viewport/scissor (atlas tile) untouched; never begins a copy pass inside render pass. */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void draw_world_vehicles_shadow_pass(
+        void* dev,
+        void* cmd,
+        void* pass,
+        uint32_t shadow_depth_fmt,
+        const float light_vp[16],
+        const double cam_pos[3],
+        const dt_vf::VehicleFrameworkWorld& world,
+        float lod_scale = 1.0f
+    ) {
+        if (!dev || !cmd || !pass || !light_vp || !cam_pos || shadow_depth_fmt == 0u) return;
+        if (!gpu.bind_pipeline || !gpu.bind_vertex || !gpu.bind_index
+            || !gpu.push_vs_uniform || !gpu.draw_indexed) {
+            return;
+        }
+        if (dt_vf::isfinite_f(lod_scale) && lod_scale <= 0.0f) return;
+        for (int i = 0; i < 3; ++i) {
+            if (!dt_vf::isfinite_d(cam_pos[i])) return;
+        }
+        for (int i = 0; i < 16; ++i) {
+            if (!dt_vf::isfinite_f(light_vp[i])) return;
+        }
+
+        const float eff_scale = dt_vf::isfinite_f(lod_scale)
+            ? dt_vf::clampf(lod_scale, 0.05f, 1.0f) : 1.0f;
+        const float max_dist_m = 140.0f * eff_scale;
+        const float max_dist_sq = max_dist_m * max_dist_m;
+
+        // Fast pre-scan: avoid creating/binding pipe_shadow when no uploaded VF vehicle is within shadow range
+        const Qh4mCpuMesh* veh_meshes[dt_vf::kMaxActiveVehicles]{};
+        float veh_dist_sq[dt_vf::kMaxActiveVehicles]{};
+        uint32_t eligible = 0u;
+        for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+            const auto& v = world.vehicles[vi];
+            if (!v.active || v.blueprint_idx >= world.blueprint_count) continue;
+            const auto& bp = world.blueprints[v.blueprint_idx];
+            if (bp.is_external_plugin || bp.arrangement.mesh_asset.format != dt_vf::MeshPackFormat::Qh4mV2
+                || bp.arrangement.mesh_asset.asset_path[0] == '\0') {
+                continue;
+            }
+            const dt_vf::Vec3d pos = v.display_pos();
+            const dt_vf::Vec3 rel{
+                static_cast<float>(pos.x - cam_pos[0]),
+                static_cast<float>(pos.y - cam_pos[1]),
+                static_cast<float>(pos.z - cam_pos[2]),
+            };
+            const float d2 = dt_vf::dot(rel, rel);
+            if (!dt_vf::isfinite_f(d2) || d2 > max_dist_sq) continue;
+            const Qh4mCpuMesh* mesh = find_uploaded_mesh(
+                world.get_blueprint_pack_dir(v.blueprint_idx), bp.arrangement.mesh_asset.asset_path);
+            if (!mesh) continue;
+            veh_meshes[vi] = mesh;
+            veh_dist_sq[vi] = d2;
+            ++eligible;
+        }
+        if (eligible == 0u) return;
+
+        if (!ensure_shadow_pipeline(dev, shadow_depth_fmt)) return;
+        gpu.bind_pipeline(pass, pipe_shadow);
+
+        for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
+            const Qh4mCpuMesh* mesh_ptr = veh_meshes[vi];
+            if (!mesh_ptr) continue;
+            const auto& v = world.vehicles[vi];
+            const auto& bp = world.blueprints[v.blueprint_idx];
+            const auto& mesh = *mesh_ptr;
+            const dt_vf::Vec3d draw_pos = v.display_pos();
+            const dt_vf::Quat  draw_rot = v.display_rot();
+            const dt_vf::Mat3 veh_basis = dt_vf::quat_to_mat3(draw_rot);
+            const dt_vf::Vec3 veh_rel{
+                static_cast<float>(draw_pos.x - cam_pos[0]),
+                static_cast<float>(draw_pos.y - cam_pos[1]),
+                static_cast<float>(draw_pos.z - cam_pos[2]),
+            };
+
+            uint32_t wheel_ordinal = 0u;
+            for (uint32_t p = 0u; p < mesh.part_count; ++p) {
+                const bool in_arr = (p < bp.arrangement.part_count);
+                const bool is_roof_lightbar_part = in_arr && bp.meta.has_cap(dt_vf::kCapRoofLightbar)
+                    && (bp.arrangement.parts[p].role == dt_vf::PartRole::Light)
+                    && ((bp.arrangement.parts[p].material_flags & dt_vf::kMatFlagEmissiveHeadlight) != 0u);
+                scratch_part_vis[p] = in_arr ? (is_roof_lightbar_part ? 1u : v.pose.visible[p]) : 1u;
+                scratch_tyre_vs[p] = TyreDefVS{};
+
+                // Never cast shadows from the terrain-conforming elliptical ground-shadow card
+                if (mesh.part_is_shadow[p] != 0u) {
+                    scratch_part_vis[p] = 0u;
+                    continue;
+                }
+
+                dt_vf::Mat3 wr{};
+                dt_vf::Vec3 wp{};
+                dt_vf::Vec3 ws{1.0f, 1.0f, 1.0f};
+                if (in_arr) {
+                    const auto& ms = v.pose.model_space[p];
+                    const dt_vf::Mat3 part_r = dt_vf::quat_to_mat3(ms.rot);
+                    for (int row = 0; row < 3; ++row) {
+                        for (int col = 0; col < 3; ++col) {
+                            wr.m[row * 3 + col] =
+                                veh_basis.m[row * 3 + 0] * part_r.m[0 * 3 + col] +
+                                veh_basis.m[row * 3 + 1] * part_r.m[1 * 3 + col] +
+                                veh_basis.m[row * 3 + 2] * part_r.m[2 * 3 + col];
+                        }
+                    }
+                    ws = ms.scale;
+                    wp = veh_rel + veh_basis.mul(ms.pos);
+
+                    if (bp.arrangement.parts[p].role == dt_vf::PartRole::Wheel) {
+                        const uint32_t widx = (wheel_ordinal < 4u) ? wheel_ordinal : 3u;
+                        ++wheel_ordinal;
+                        if (v.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
+                            const float nom_bar = (bp.nominal_tire_bar > 0.35f) ? bp.nominal_tire_bar : 2.20f;
+                            scratch_tyre_vs[p] = compute_wheel_tyre_uniform(
+                                wr,
+                                v.undercarriage.wheel_radius_m,
+                                v.undercarriage.wheel_width_m,
+                                v.undercarriage.tyre_pressure_bar,
+                                vehicle_display_wheel_comp(v, widx),
+                                v.was_grounded != 0u,
+                                nom_bar
+                            );
+                        }
+                    }
+                } else {
+                    wr = veh_basis;
+                    wp = veh_rel + veh_basis.mul({mesh.parts[p].origin[0], mesh.parts[p].origin[1], mesh.parts[p].origin[2]});
+                }
+
+                float model_m[16]{};
+                float mvp_m[16]{};
+                build_col_major_model(wr, ws, wp, model_m);
+                mul_col_major_mat4(light_vp, model_m, mvp_m);
+                for (int k = 0; k < 16; ++k) {
+                    scratch_part_vs[p].mvp[k] = mvp_m[k];
+                    scratch_part_vs[p].model[k] = model_m[k];
+                    scratch_part_vs[p].view_rot[k] = 0.0f;
+                }
+                scratch_part_vs[p].veh_params[0] = veh_rel.y;
+                scratch_part_vs[p].veh_params[1] = scratch_tyre_vs[p].rim_params[0];
+                scratch_part_vs[p].veh_params[2] = 0.0f;
+                scratch_part_vs[p].veh_params[3] = 0.0f;
+            }
+
+            const BufferBinding vb_bind{mesh.vb, 0u};
+            const BufferBinding ib_bind{mesh.ib, 0u};
+            gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+            gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+
+            const bool occupied_local = (v.auth.find_player_seat(world.local_player_slot) >= 0);
+            const bool skip_interior = (!occupied_local && veh_dist_sq[vi] > 60.0f * 60.0f);
+            uint32_t last_part_pushed = 0xFFFFFFFFu;
+            bool tyre_pushed = false;
+            bool last_tyre_zero = false;
+            for (uint32_t ci = 0u; ci < mesh.chunk_count; ++ci) {
+                const auto& ch = mesh.chunks[ci];
+                if (ch.bucket != dt_vf_mesh::BUCKET_OPAQUE && ch.bucket != dt_vf_mesh::BUCKET_LAMP) continue;
+                if (ch.part_id >= mesh.part_count || ch.index_count == 0u || !scratch_part_vis[ch.part_id]) continue;
+                if (bp.anim_rig.is_spline_loop_template(ch.part_id)) continue;
+                if (skip_interior) {
+                    const bool is_cab_shell = (ch.part_id < bp.arrangement.part_count)
+                        && (bp.arrangement.parts[ch.part_id].role == dt_vf::PartRole::Cabin
+                            || bp.arrangement.parts[ch.part_id].role == dt_vf::PartRole::Door);
+                    if (!is_cab_shell && dt_vf_mesh::part_flags_is_interior(mesh.parts[ch.part_id].flags)) continue;
+                }
+                if (ch.part_id != last_part_pushed) {
+                    gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+                    const bool is_zero_tyre = (scratch_tyre_vs[ch.part_id].bulge_axis[3] == 0.0f
+                        && scratch_tyre_vs[ch.part_id].side_axis[3] == 0.0f);
+                    if (!tyre_pushed || !(is_zero_tyre && last_tyre_zero)) {
+                        gpu.push_vs_uniform(cmd, 1u, &scratch_tyre_vs[ch.part_id], sizeof(TyreDefVS));
+                        tyre_pushed = true;
+                        last_tyre_zero = is_zero_tyre;
+                    }
+                    last_part_pushed = ch.part_id;
+                }
+                gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+            }
+
+            if (bp.anim_rig.spline_loop_count > 0u) {
+                draw_spline_loops_shadow(
+                    pass, cmd, mesh, v, bp, veh_basis, veh_rel, light_vp, veh_dist_sq[vi]);
+            }
+            ++shadow_vehicles_drawn;
+        }
+        ++shadow_passes_drawn;
+    }
+
     void draw_world_vehicles(void* renderer, void* cmd, const void* view_ptr,
                              const dt_vf::VehicleFrameworkWorld& world,
                              int32_t hover_vehicle_slot = -1,
-                             const dt_vf::DtLights0Cbuf* lights0_cbuf = nullptr) {
+                             const dt_vf::DtLights0Cbuf* lights0_cbuf = nullptr,
+                             void* shadow_tex = nullptr,
+                             void* shadow_sampler = nullptr) {
         if (!renderer || !cmd || !view_ptr) return;
 
         // Fast check: any active non-external QH4M vehicle?
@@ -1287,6 +1664,27 @@ struct VehicleFrameworkRenderer {
         }
         const dt_vf::DtLights0Cbuf* active_lights0 = lights0_cbuf ? lights0_cbuf : &empty_lights0_cbuf;
 
+        // Resolve live Dirt Town 3-cascade CSM shadow atlas (explicit params or renderer +0xB78/+0xB88 + rd)
+        void* active_shadow_tex = shadow_tex;
+        void* active_shadow_sampler = shadow_sampler;
+        if (!active_shadow_tex && !active_shadow_sampler && gpu.bind_fragment_samplers) {
+            active_shadow_tex = *reinterpret_cast<void* const*>(r + 0xb78 + rd);
+            active_shadow_sampler = *reinterpret_cast<void* const*>(r + 0xb88 + rd);
+        }
+        const bool can_use_csm = (pipe_opaque_shadow != nullptr)
+            && (active_shadow_tex != nullptr)
+            && (active_shadow_sampler != nullptr)
+            && (gpu.bind_fragment_samplers != nullptr)
+            && (vp_raw != nullptr);
+        scratch_shadow_ps = can_use_csm
+            ? build_shadow_ps_from_view0(vp_raw, true)
+            : ShadowPS{};
+        const bool use_csm_shadow = can_use_csm && (scratch_shadow_ps.cab_shadow_b0[3] > 0.5f);
+        void* const active_opaque_pipe = use_csm_shadow ? pipe_opaque_shadow : pipe_opaque;
+        const GpuTextureSamplerBinding shadow_bind{active_shadow_tex, active_shadow_sampler};
+        const GpuTextureSamplerBinding* shadow_bind_opt = use_csm_shadow ? &shadow_bind : nullptr;
+        const ShadowPS* shadow_ps_opt = use_csm_shadow ? &scratch_shadow_ps : nullptr;
+
         const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         const Rect scissor{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
 
@@ -1438,8 +1836,12 @@ struct VehicleFrameworkRenderer {
 
                 void* pass = gpu.begin_render(cmd, targets, 2u, &dt);
                 if (pass) {
-                    gpu.bind_pipeline(pass, pipe_opaque);
+                    gpu.bind_pipeline(pass, active_opaque_pipe);
                     gpu.push_ps_uniform(cmd, 1u, active_lights0, sizeof(dt_vf::DtLights0Cbuf));
+                    if (use_csm_shadow) {
+                        gpu.bind_fragment_samplers(pass, 0u, &shadow_bind, 1u);
+                        gpu.push_ps_uniform(cmd, 2u, &scratch_shadow_ps, sizeof(ShadowPS));
+                    }
                     gpu.set_viewport(pass, &vp);
                     gpu.set_scissor(pass, &scissor);
                     gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
@@ -1555,12 +1957,14 @@ struct VehicleFrameworkRenderer {
                     if (is_baja_cab_display_bp(bp) && !far_lod && pipe_cab_display
                         && baja_cab_vb && baja_cab_ib && mesh.part_count > 0u && scratch_part_vis[0u]) {
                         draw_baja_cab_display(
-                            pass, cmd, v, bp, active_lights0, cam_world, night, world.sim_tick, mv_active);
+                            pass, cmd, v, bp, active_lights0, active_opaque_pipe, shadow_bind_opt, shadow_ps_opt,
+                            cam_world, night, world.sim_tick, mv_active);
                     } else if (bp.meta.has_cap(dt_vf::kCapCabDisplays) && !far_lod && pipe_cab_display
                                && bp.cab_display.parent_part_idx < mesh.part_count
                                && scratch_part_vis[bp.cab_display.parent_part_idx]) {
                         draw_vehicle_cab_displays(
-                            pass, cmd, v, bp, veh_light, active_lights0, cam_world, night, world.sim_tick, mv_active);
+                            pass, cmd, v, bp, veh_light, active_lights0, active_opaque_pipe, shadow_bind_opt, shadow_ps_opt,
+                            cam_world, night, world.sim_tick, mv_active);
                     }
 
                     // Render visible 3D taut steel winch cable (4 catenary segments) when winch is attached!
@@ -1707,38 +2111,34 @@ struct VehicleFrameworkRenderer {
     }
 
 private:
-    bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {
+    bool create_shadow_pipeline(void* dev, uint32_t shadow_depth_fmt) {
+        if (!gpu.create_shader || !gpu.create_pipeline || !gpu.release_shader || shadow_depth_fmt == 0u) {
+            return false;
+        }
 #ifdef VF_NO_EMBEDDED_SHADERS
-        (void)dev;
-        (void)cur_depth_fmt;
-        return false;
+        static constexpr uint8_t kStubShader[4] = {0u, 0u, 0u, 0u};
+        const ShaderInfo vs_info{
+            sizeof(kStubShader), kStubShader, "vs_main",
+            kFormatDxil, 0u, 0u, 0u, 0u, 2u, 0u
+        };
+        const ShaderInfo ps_sh_info{
+            sizeof(kStubShader), kStubShader, "ps_shadow",
+            kFormatDxil, 1u, 0u, 0u, 0u, 0u, 0u
+        };
 #else
-        if (!gpu.create_shader || !gpu.create_pipeline || !gpu.release_shader) return false;
         const ShaderInfo vs_info{
             vf_shaders::vs_main_dxil_len, vf_shaders::vs_main_dxil, "vs_main",
             kFormatDxil, 0u, 0u, 0u, 0u, 2u, 0u // 2 VS uniform buffers: PartVS (b0) + TyreDefVS (b1)
         };
-        const ShaderInfo ps_opq_info{
-            vf_shaders::ps_opaque_dxil_len, vf_shaders::ps_opaque_dxil, "ps_opaque",
-            kFormatDxil, 1u, 0u, 0u, 0u, 2u, 0u // 2 PS uniform buffers: LightPS (b0) + Lights0 (b1)
+        const ShaderInfo ps_sh_info{
+            vf_shaders::ps_shadow_dxil_len, vf_shaders::ps_shadow_dxil, "ps_shadow",
+            kFormatDxil, 1u, 0u, 0u, 0u, 0u, 0u // 0 PS samplers, 0 PS uniforms, 0 color targets
         };
-        const ShaderInfo ps_trn_info{
-            vf_shaders::ps_transparent_dxil_len, vf_shaders::ps_transparent_dxil, "ps_transparent",
-            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
-        };
-        const ShaderInfo ps_cab_info{
-            vf_shaders::ps_cab_display_dxil_len, vf_shaders::ps_cab_display_dxil, "ps_cab_display",
-            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
-        };
-
+#endif
         void* vs = gpu.create_shader(dev, &vs_info);
-        void* ps_opq = vs ? gpu.create_shader(dev, &ps_opq_info) : nullptr;
-        void* ps_trn = ps_opq ? gpu.create_shader(dev, &ps_trn_info) : nullptr;
-        void* ps_cab = ps_trn ? gpu.create_shader(dev, &ps_cab_info) : nullptr;
-        if (!vs || !ps_opq || !ps_trn || !ps_cab) {
-            if (ps_cab) gpu.release_shader(dev, ps_cab);
-            if (ps_trn) gpu.release_shader(dev, ps_trn);
-            if (ps_opq) gpu.release_shader(dev, ps_opq);
+        void* ps_sh = vs ? gpu.create_shader(dev, &ps_sh_info) : nullptr;
+        if (!vs || !ps_sh) {
+            if (ps_sh) gpu.release_shader(dev, ps_sh);
             if (vs) gpu.release_shader(dev, vs);
             return false;
         }
@@ -1751,7 +2151,94 @@ private:
             {3u, 0u, kVfUbyte4Norm, 28u},
         };
 
-        // Opaque dual-MRT pipeline (scene + normal_depth, reversed-Z depth test + write)
+        // Depth-only shadow caster PSO: 0 color targets, standard non-reversed Z (SDL_GPU_COMPAREOP_LESS = 2)
+        GraphicsPipelineInfo info{};
+        info.vertex_shader = vs;
+        info.pixel_shader = ps_sh;
+        info.input = {&vlayout, 1u, vattrs, 4u};
+        info.topology = 0u;
+        info.raster.cull = 0u;
+        info.depth.compare = kCompareLess;
+        info.depth.test = true;
+        info.depth.write = true;
+        info.targets = {nullptr, 0u, shadow_depth_fmt, true};
+        pipe_shadow = gpu.create_pipeline(dev, &info);
+
+        gpu.release_shader(dev, ps_sh);
+        gpu.release_shader(dev, vs);
+        return (pipe_shadow != nullptr);
+    }
+
+    bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {
+        if (!gpu.create_shader || !gpu.create_pipeline || !gpu.release_shader) return false;
+#ifdef VF_NO_EMBEDDED_SHADERS
+        static constexpr uint8_t kStubShader[4] = {0u, 0u, 0u, 0u};
+        const ShaderInfo vs_info{
+            sizeof(kStubShader), kStubShader, "vs_main",
+            kFormatDxil, 0u, 0u, 0u, 0u, 2u, 0u
+        };
+        const ShaderInfo ps_opq_info{
+            sizeof(kStubShader), kStubShader, "ps_opaque",
+            kFormatDxil, 1u, 0u, 0u, 0u, 2u, 0u
+        };
+        const ShaderInfo ps_opq_sh_info{
+            sizeof(kStubShader), kStubShader, "ps_opaque",
+            kFormatDxil, 1u, 1u, 0u, 0u, 3u, 0u
+        };
+        const ShaderInfo ps_trn_info{
+            sizeof(kStubShader), kStubShader, "ps_transparent",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+        const ShaderInfo ps_cab_info{
+            sizeof(kStubShader), kStubShader, "ps_cab_display",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+#else
+        const ShaderInfo vs_info{
+            vf_shaders::vs_main_dxil_len, vf_shaders::vs_main_dxil, "vs_main",
+            kFormatDxil, 0u, 0u, 0u, 0u, 2u, 0u // 2 VS uniform buffers: PartVS (b0) + TyreDefVS (b1)
+        };
+        const ShaderInfo ps_opq_info{
+            vf_shaders::ps_opaque_dxil_len, vf_shaders::ps_opaque_dxil, "ps_opaque",
+            kFormatDxil, 1u, 0u, 0u, 0u, 2u, 0u // 2 PS uniform buffers: LightPS (b0) + Lights0 (b1)
+        };
+        const ShaderInfo ps_opq_sh_info{
+            vf_shaders::ps_opaque_shadow_dxil_len, vf_shaders::ps_opaque_shadow_dxil, "ps_opaque",
+            kFormatDxil, 1u, 1u, 0u, 0u, 3u, 0u // 1 PS sampler (shadow atlas) + 3 PS uniforms: LightPS (b0) + Lights0 (b1) + ShadowPS (b2)
+        };
+        const ShaderInfo ps_trn_info{
+            vf_shaders::ps_transparent_dxil_len, vf_shaders::ps_transparent_dxil, "ps_transparent",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+        const ShaderInfo ps_cab_info{
+            vf_shaders::ps_cab_display_dxil_len, vf_shaders::ps_cab_display_dxil, "ps_cab_display",
+            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+#endif
+
+        void* vs = gpu.create_shader(dev, &vs_info);
+        void* ps_opq = vs ? gpu.create_shader(dev, &ps_opq_info) : nullptr;
+        void* ps_trn = ps_opq ? gpu.create_shader(dev, &ps_trn_info) : nullptr;
+        void* ps_cab = ps_trn ? gpu.create_shader(dev, &ps_cab_info) : nullptr;
+        if (!vs || !ps_opq || !ps_trn || !ps_cab) {
+            if (ps_cab) gpu.release_shader(dev, ps_cab);
+            if (ps_trn) gpu.release_shader(dev, ps_trn);
+            if (ps_opq) gpu.release_shader(dev, ps_opq);
+            if (vs) gpu.release_shader(dev, vs);
+            return false;
+        }
+        // CSM-receiving opaque shader is best-effort: pipe_opaque remains 0-sampler fallback if absent
+        void* ps_opq_sh = gpu.create_shader(dev, &ps_opq_sh_info);
+
+        const VertexBufferLayout vlayout{0u, sizeof(dt_vf_mesh::Vertex32), 0u, 0u};
+        const VertexAttribute vattrs[4]{
+            {0u, 0u, kVfFloat3, 0u},
+            {1u, 0u, kVfFloat3, 12u},
+            {2u, 0u, kVfUbyte4Norm, 24u},
+            {3u, 0u, kVfUbyte4Norm, 28u},
+        };
+
+        // Opaque dual-MRT pipelines (scene + normal_depth, reversed-Z depth test + write)
         {
             ColorBlend opq_blend{};
             opq_blend.write_mask = 0xFu;
@@ -1772,6 +2259,10 @@ private:
             info.depth.write = true;
             info.targets = {colors, 2u, cur_depth_fmt, true};
             pipe_opaque = gpu.create_pipeline(dev, &info);
+            if (ps_opq_sh) {
+                info.pixel_shader = ps_opq_sh;
+                pipe_opaque_shadow = gpu.create_pipeline(dev, &info);
+            }
             info.pixel_shader = ps_cab;
             pipe_cab_display = gpu.create_pipeline(dev, &info);
         }
@@ -1830,13 +2321,13 @@ private:
             pipe_light_fx = gpu.create_pipeline(dev, &info);
         }
 
+        if (ps_opq_sh) gpu.release_shader(dev, ps_opq_sh);
         gpu.release_shader(dev, ps_cab);
         gpu.release_shader(dev, ps_trn);
         gpu.release_shader(dev, ps_opq);
         gpu.release_shader(dev, vs);
         return (pipe_opaque != nullptr) && (pipe_transparent != nullptr)
             && (pipe_light_fx != nullptr) && (pipe_cab_display != nullptr);
-#endif
     }
 
     bool upload_mesh(void* dev, void* cmd, Qh4mCpuMesh& mesh) {
@@ -2245,7 +2736,7 @@ private:
         return (light_cone_vb != nullptr) && (light_glow_vb != nullptr);
     }
 
-    /* Unified opaque-pass cab instrumentation renderer (re-pushes Lights0 after rebinding pipe_opaque). */
+    /* Unified opaque-pass cab instrumentation renderer (re-binds active opaque pipeline + CSM/Lights0 afterward). */
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((noinline))
 #endif
@@ -2253,6 +2744,7 @@ private:
         void* pass, void* cmd,
         const dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
         const LightPS& veh_light, const dt_vf::DtLights0Cbuf* active_lights0,
+        void* active_opaque_pipe, const GpuTextureSamplerBinding* shadow_bind_opt, const ShadowPS* shadow_ps_opt,
         const float cam_world[3], float night, uint32_t sim_tick, bool mv_active
     ) const {
         const CabInstGpuSlot* slot = find_cab_inst_slot(bp.id_hash);
@@ -2307,8 +2799,12 @@ private:
             temporal_mv_svc->submit_rigid_draw(&mvd);
         }
 
-        gpu.bind_pipeline(pass, pipe_opaque);
+        gpu.bind_pipeline(pass, active_opaque_pipe);
         gpu.push_ps_uniform(cmd, 1u, active_lights0, sizeof(dt_vf::DtLights0Cbuf));
+        if (shadow_bind_opt && shadow_ps_opt && gpu.bind_fragment_samplers) {
+            gpu.bind_fragment_samplers(pass, 0u, shadow_bind_opt, 1u);
+            gpu.push_ps_uniform(cmd, 2u, shadow_ps_opt, sizeof(ShadowPS));
+        }
     }
 
     /* Render Baja Buggy live digital center dash overlay quad (parented to p0 tub_chassis, MV part_id = 0x1002u). */
@@ -2319,6 +2815,7 @@ private:
         void* pass, void* cmd,
         const dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
         const dt_vf::DtLights0Cbuf* active_lights0,
+        void* active_opaque_pipe, const GpuTextureSamplerBinding* shadow_bind_opt, const ShadowPS* shadow_ps_opt,
         const float cam_world[3], float night, uint32_t sim_tick, bool mv_active
     ) const {
         if (!baja_cab_vb || !baja_cab_ib) return;
@@ -2354,8 +2851,12 @@ private:
             temporal_mv_svc->submit_rigid_draw(&mvd);
         }
 
-        gpu.bind_pipeline(pass, pipe_opaque);
+        gpu.bind_pipeline(pass, active_opaque_pipe);
         gpu.push_ps_uniform(cmd, 1u, active_lights0, sizeof(dt_vf::DtLights0Cbuf));
+        if (shadow_bind_opt && shadow_ps_opt && gpu.bind_fragment_samplers) {
+            gpu.bind_fragment_samplers(pass, 0u, shadow_bind_opt, 1u);
+            gpu.push_ps_uniform(cmd, 2u, shadow_ps_opt, sizeof(ShadowPS));
+        }
     }
 
     /* Render authored BUCKET_LIGHT_FX submeshes + declarative volumetric light cones & radial lens glows. */
@@ -2635,6 +3136,82 @@ private:
                         mvd.anchor[2] = static_cast<double>(cam_world[2]);
                         temporal_mv_svc->submit_rigid_draw(&mvd);
                     }
+                }
+            }
+        }
+    }
+
+    /* Render all enabled SplineLoopDef repeated track shoes / rock-chain cleats / conveyor flights into a shadow pass. */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void draw_spline_loops_shadow(
+        void* pass, void* cmd, const Qh4mCpuMesh& mesh,
+        const dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
+        const dt_vf::Mat3& veh_basis, const dt_vf::Vec3& veh_rel,
+        const float light_vp[16], float veh_dist_sq_hint
+    ) const {
+        const TyreDefVS zero_tyre{};
+        const uint32_t step = (veh_dist_sq_hint > 70.0f * 70.0f) ? 2u : 1u;
+        const float alpha = dt_vf::clampf(dt_vf::isfinite_f(v.render_interp_alpha) ? v.render_interp_alpha : 1.0f, 0.0f, 1.0f);
+
+        for (uint32_t li = 0u; li < bp.anim_rig.spline_loop_count && li < dt_vf::kMaxSplineLoops; ++li) {
+            const auto& sl = bp.anim_rig.spline_loops[li];
+            if (!sl.enabled || sl.instance_count == 0u) continue;
+            if (sl.parent_part_idx >= bp.arrangement.part_count || sl.template_part_idx >= mesh.part_count) continue;
+            if (!scratch_part_vis[sl.parent_part_idx] || !scratch_part_vis[sl.template_part_idx]) continue;
+
+            const uint32_t op_off = mesh.part_opaque_offset[sl.template_part_idx];
+            const uint32_t op_cnt = mesh.part_opaque_count[sl.template_part_idx];
+            if (op_cnt == 0u) continue;
+
+            const float loop_len = dt_vf::maxf(sl.path.total_length, 1e-3f);
+            float travel_m = 0.0f;
+            switch (sl.phase_signal) {
+            case dt_vf::SplineLoopPhaseSignal::TrackDistL:
+                travel_m = dt_vf::lerp_wrap(v.anim.prev_track_dist_l, v.anim.track_dist_l, alpha, loop_len);
+                break;
+            case dt_vf::SplineLoopPhaseSignal::TrackDistR:
+                travel_m = dt_vf::lerp_wrap(v.anim.prev_track_dist_r, v.anim.track_dist_r, alpha, loop_len);
+                break;
+            case dt_vf::SplineLoopPhaseSignal::ChainDist:
+                travel_m = -dt_vf::lerp_wrap(v.trencher.prev_chain_dist_m, v.trencher.chain_dist_m, alpha, loop_len);
+                break;
+            case dt_vf::SplineLoopPhaseSignal::ConveyorDist:
+                travel_m = dt_vf::lerp_wrap(v.trencher.prev_conveyor_dist_m, v.trencher.conveyor_dist_m, alpha, loop_len);
+                break;
+            default: break;
+            }
+
+            gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
+            const dt_vf::Transform& parent_ms = v.pose.model_space[sl.parent_part_idx];
+            for (uint32_t k = 0u; k < sl.instance_count; k += step) {
+                dt_vf::Transform inst_loc = sl.sample_instance_local(k, travel_m);
+                if (step > 1u) {
+                    if (sl.axis_mode == dt_vf::SplineLoopAxisMode::XY_RollZ) inst_loc.scale.x *= 1.85f;
+                    else inst_loc.scale.z *= 1.85f;
+                }
+                const dt_vf::Transform inst_veh = dt_vf::combine_transform(parent_ms, inst_loc);
+                const dt_vf::Mat3 part_r = dt_vf::quat_to_mat3(inst_veh.rot);
+                dt_vf::Mat3 wr{};
+                for (int row = 0; row < 3; ++row) {
+                    for (int col = 0; col < 3; ++col) {
+                        wr.m[row * 3 + col] =
+                            veh_basis.m[row * 3 + 0] * part_r.m[0 * 3 + col] +
+                            veh_basis.m[row * 3 + 1] * part_r.m[1 * 3 + col] +
+                            veh_basis.m[row * 3 + 2] * part_r.m[2 * 3 + col];
+                    }
+                }
+                const dt_vf::Vec3 wp = veh_rel + veh_basis.mul(inst_veh.pos);
+                PartVS inst_vs{};
+                build_col_major_model(wr, inst_veh.scale, wp, inst_vs.model);
+                mul_col_major_mat4(light_vp, inst_vs.model, inst_vs.mvp);
+                inst_vs.veh_params[0] = veh_rel.y;
+                gpu.push_vs_uniform(cmd, 0u, &inst_vs, sizeof(PartVS));
+
+                for (uint32_t oi = 0u; oi < op_cnt; ++oi) {
+                    const auto& ch = mesh.chunks[mesh.part_opaque_chunks[op_off + oi]];
+                    gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
                 }
             }
         }

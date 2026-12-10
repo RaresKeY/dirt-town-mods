@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Reproducible freestanding Win64 DLL builder for Dirt Town Vehicle Framework (vehicle_framework.dll).
 
-Compiles clean-room freestanding Win64 C++20 sources and embeds the three DXIL 6.2
-shaders compiled from src/vf_vehicle.hlsl (vs_main with TyreU_0 tyre deflation,
-ps_opaque with Dirt Town 3-band lighting + 8-zone PaintState, ps_transparent with
-glass Fresnel + ground shadow) into vehicle_framework.dll.
+Compiles clean-room freestanding Win64 C++20 sources and embeds the six DXIL 6.2
+shaders compiled from src/vf_vehicle.hlsl and src/vf_cab_display.hlsl (vs_main with
+TyreU_0 tyre deflation, ps_opaque 0-sampler fallback, ps_opaque_shadow with 3-cascade
+CSM 2x2 PCF receiving, ps_shadow depth-only CSM caster, ps_transparent with glass
+Fresnel + ground shadow, and ps_cab_display live SDF instrumentation) into
+vehicle_framework.dll.
 """
 
 from __future__ import annotations
@@ -60,12 +62,21 @@ def _find_dxc(explicit: Path | None = None) -> Path | None:
 
 
 def compile_vf_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dict[str, Path]:
-    """Compile the four clean-room Vehicle Framework HLSL shaders to DXIL 6.2 using DXC."""
+    """Compile the six clean-room Vehicle Framework HLSL shaders to DXIL 6.2 using DXC."""
     jobs = (
-        ("vs_main", "vs_6_2", "vs_main", "vf_vehicle.hlsl", "vf_vs.dxil"),
-        ("ps_opaque", "ps_6_2", "ps_opaque", "vf_vehicle.hlsl", "vf_ps_opaque.dxil"),
-        ("ps_transparent", "ps_6_2", "ps_transparent", "vf_vehicle.hlsl", "vf_ps_transparent.dxil"),
-        ("ps_cab_display", "ps_6_2", "ps_cab_display", "vf_cab_display.hlsl", "vf_ps_cab_display.dxil"),
+        ("vs_main", "vs_6_2", "vs_main", "vf_vehicle.hlsl", "vf_vs.dxil", ()),
+        ("ps_opaque", "ps_6_2", "ps_opaque", "vf_vehicle.hlsl", "vf_ps_opaque.dxil", ()),
+        (
+            "ps_opaque_shadow",
+            "ps_6_2",
+            "ps_opaque",
+            "vf_vehicle.hlsl",
+            "vf_ps_opaque_shadow.dxil",
+            ("-DVF_ENABLE_CSM_SHADOW=1",),
+        ),
+        ("ps_shadow", "ps_6_2", "ps_shadow", "vf_vehicle.hlsl", "vf_ps_shadow.dxil", ()),
+        ("ps_transparent", "ps_6_2", "ps_transparent", "vf_vehicle.hlsl", "vf_ps_transparent.dxil", ()),
+        ("ps_cab_display", "ps_6_2", "ps_cab_display", "vf_cab_display.hlsl", "vf_ps_cab_display.dxil", ()),
     )
     env = os.environ.copy()
     dxc_lib = dxc.parent.parent / "lib"
@@ -73,10 +84,13 @@ def compile_vf_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dic
         env["LD_LIBRARY_PATH"] = f"{dxc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
 
     outputs: dict[str, Path] = {}
-    for key, target, entry, source, dest_name in jobs:
+    for key, target, entry, source, dest_name, extra_flags in jobs:
         dest = out_dir / dest_name
         subprocess.run(
-            [str(dxc), "-T", target, "-E", entry, "-O3", "-WX", "-Fo", str(dest), str(src_dir / source)],
+            [
+                str(dxc), "-T", target, "-E", entry, *extra_flags,
+                "-O3", "-WX", "-Fo", str(dest), str(src_dir / source),
+            ],
             env=env,
             check=True,
         )
@@ -87,20 +101,28 @@ def compile_vf_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dic
 def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
     """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
     specs = (
-        (shaders["vs_main"], "vs_main_dxil", 1),
-        (shaders["ps_opaque"], "ps_opaque_dxil", 0),
-        (shaders["ps_transparent"], "ps_transparent_dxil", 0),
-        (shaders["ps_cab_display"], "ps_cab_display_dxil", 0),
+        ("vs_main", "vs_main_dxil", 1, False),
+        ("ps_opaque", "ps_opaque_dxil", 0, False),
+        ("ps_opaque_shadow", "ps_opaque_shadow_dxil", 0, True),
+        ("ps_shadow", "ps_shadow_dxil", 0, True),
+        ("ps_transparent", "ps_transparent_dxil", 0, False),
+        ("ps_cab_display", "ps_cab_display_dxil", 0, False),
     )
     lines = [
         "#pragma once",
         "#include <stdint.h>",
         "namespace vf_shaders {",
     ]
-    for path, sym, stage in specs:
-        blob = path.read_bytes()
+    for key, sym, stage, allow_stub_fallback in specs:
+        path = shaders.get(key)
+        if path is None:
+            if not allow_stub_fallback:
+                raise KeyError(key)
+            blob = _make_stub_dxil(stage)
+        else:
+            blob = path.read_bytes()
         if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
-            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path}")
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path or key}")
         lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
         lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
         for off in range(0, len(blob), 16):
@@ -173,11 +195,15 @@ def build_plugin_dll(output_dll: Path, dxc: Path | None = None, allow_stub_shade
             shaders = {
                 "vs_main": sdir / "vf_vs.dxil",
                 "ps_opaque": sdir / "vf_ps_opaque.dxil",
+                "ps_opaque_shadow": sdir / "vf_ps_opaque_shadow.dxil",
+                "ps_shadow": sdir / "vf_ps_shadow.dxil",
                 "ps_transparent": sdir / "vf_ps_transparent.dxil",
                 "ps_cab_display": sdir / "vf_ps_cab_display.dxil",
             }
             shaders["vs_main"].write_bytes(_make_stub_dxil(1))
             shaders["ps_opaque"].write_bytes(_make_stub_dxil(0))
+            shaders["ps_opaque_shadow"].write_bytes(_make_stub_dxil(0))
+            shaders["ps_shadow"].write_bytes(_make_stub_dxil(0))
             shaders["ps_transparent"].write_bytes(_make_stub_dxil(0))
             shaders["ps_cab_display"].write_bytes(_make_stub_dxil(0))
         return build_vehicle_framework_dll(output_dll, shaders)
