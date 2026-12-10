@@ -16,6 +16,57 @@
 
 ## Planned
 
+- [x] **Keep the third-party DLL confirmation buttons visible in the Windows
+  portable loader.** The footer keeps Cancel and the confirmation button in
+  view, and long warning content scrolls. Both prompts passed with a long ZIP
+  name at 100%, 150%, and 200% Tk scaling under Wine.
+- [ ] **Fix the TX240 trencher and S70 skid-steer getting stuck on small bumps.**
+  Nexus report “Getting stuck on small bumps” for Vehicle Framework
+  `0.2.0-0.6.2` (Public–Staging). Reproduce in-game over low terrain lips and
+  small loose-dirt piles with the implements raised, in forward and reverse.
+  A separate S70 report for `0.2.0-0.6.2` on the Public branch also describes
+  getting stuck when the chassis touches bumps or deeper ruts. Check both
+  wheeled and tracked S70 setups over bumps and through ruts.
+  - A host-side check of `v0.6.2` found that a 16 cm terrain lip can overlap
+    the TX240's solid track box before any suspension probe reaches it. Use
+    that lip to check which shape hits first and whether the leading track
+    can climb. On the S70, check the track frames, chassis and bucket clearance.
+    Compare solid terrain with loose dirt to isolate any separate grain drag.
+  - Verify both vehicles can cross the reproduced obstacles at low speed
+    without getting wedged. Add a regression case and check that hard obstacles
+    still block the vehicles and the implements still dig normally.
+- [ ] **Fix S70 bucket cutting on the Public branch (`0.2.0-0.6.2`).**
+  The player reports that the bucket digs with its underside when moved down
+  or up and fails to dig when driven forward. Reproduce those movements with
+  the general-purpose bucket. Verify that the cutting edge digs on a forward
+  pass at a digging angle and that underside contact alone leaves the soil intact.
+- [ ] **Fix S70 camera recentering on the Public branch (`0.2.0-0.6.2`).**
+  Check which camera modes pull the view back to center after the player aims
+  elsewhere. Verify that the affected modes hold the chosen view after look
+  input is released, while stopped and while driving.
+- [ ] **Speed up desktop loader startup.** A player reported waiting a few
+  minutes for the loader window to open. Measure cold and repeat launches
+  from the extracted Windows portable loader and All-in-One Bundle first.
+  Use those timings to reduce the work before the window becomes responsive,
+  and check startup on Linux and Steam Deck for shared improvements.
+- [ ] **Add a search bar to the desktop mod loader** so players can filter the
+  mod list by name.
+- [ ] **Handle missing mods when importing a share code.** Show which mods and
+  versions are missing, where to get them when a source is known, and which
+  missing mods are required for co-op. Decide when to allow a partial profile
+  and how to resume the import after the player adds the missing mods. Offer a
+  bundled `.dtpack.zip` as a sharing option for groups starting from a clean install.
+  - [ ] When the loader detects missing first-party Dirt Town mods in a share
+    code, show a pop-up listing them with links to the All-in-One Bundle and
+    the latest GitHub releases for individual mod downloads.
+- [ ] **Look into an Update button for the loader and mods.** Offer the official
+  bundle download, a local ZIP or folder, and detection of downloaded updates.
+  [Update workflow](specs/mod-loader.md#update-from-a-bundle-or-local-downloads)
+- [ ] **Look into seamless vanilla → modded → vanilla save switching.** Keep
+  playing the same save where compatible and resume the latest progress on
+  either side when a mod needs separate saves. [Save switching](specs/mod-loader.md#vanilla-and-modded-save-switching)
+- [ ] **Look into broader mod loader support.** Cover more package formats,
+  existing installs, and third-party loader setups. [Investigation list](specs/mod-loader.md#more-universal-loader-support)
 - **Two-lane strategy toward official supported modding ([design/official-modding-strategy.md](design/official-modding-strategy.md)).**
   As Dirt Town's official `format = 1` modding support (vehicles, attachments, custom maps, and upcoming Steam Workshop integration) evolves on `staging` and promotes to public builds, we keep two complementary lanes inside the Universal Mod Loader:
   - **Official Supported Lane (`<profile>/mods/` & `<profile>/sites/`):** custom maps, trailers/attachments, stock-style machines, and future Official Editions of our vehicles once required official primitives (such as custom track rendering, continuous-rotation joints, custom HUDs, and stabilized MP replication) ship.
@@ -57,6 +108,20 @@
   DLLs and stock game files and keeping conflicting or vendor-DLL mods such as
   `dlss` vs `fsr` unchecked and selectable by default.
 
+### Mod and map ideas
+
+- [ ] **Factories.** Add buildable factories for material production.
+- [ ] **Conveyors.** Move materials between machines and storage with belts.
+- [ ] **Automation and logic mod.** Let players control machines and conveyors
+  with signals and logic rules.
+- [ ] **Material processing mod.** Add machines that combine inputs and turn
+  raw materials into new products.
+- [ ] **New map with quests.**
+- [ ] **New grain types.** Add new loose materials to Dirt Town's physical
+  grain simulation.
+- [ ] **Full farming overhaul mod.** Rework farming from planting and crop care
+  through harvest.
+
 ## Backwards & Forwards Compatibility (TODO)
 
 Release `v0.4.0` added **backwards compatibility** across Steam builds `27184849`
@@ -81,6 +146,11 @@ structs and mid-function register allocations (`Settings`, `Renderer +0x48`,
 `BedDepositApply` `R13 → R12`, and `LookupSteamIdBySlot` control flow). Planned
 next steps:
 
+- [ ] **Offer verified Staging compatibility for legacy mods.** Add a read-only
+  compatibility preview, then let players opt in to a verified adapter for an
+  eligible legacy package. Use the first-party build profiles to pilot address
+  translation for one third-party mod that hooks through the host. Show which
+  packages can use an adapter and which need an author port. [Loader TODO and compatibility criteria](specs/mod-loader.md#planned-legacy-mod-compatibility-on-staging)
 - **Forward-looking update policy & Staging (`27267753+`) dual-generation compatibility (TODO).**
   > **Note for all future `staging` and public update ports:** When a new Dirt Town
   > update rewrites an engine subsystem (such as Steam `staging` build `27267753` /
@@ -117,11 +187,10 @@ next steps:
     staging/public build stabilizes, run `scripts/verify_plugin_offsets.py`,
     retire any hooks superseded by upstream changes, and layer new build profiles
     cleanly alongside existing supported builds so one release works across both.
-- **Shared AOB/symbol resolver in `DtHostApi` v2 (TODO).** Expose a verified,
-  unique-match signature & string-xref resolver in `version.dll` for stable
-  SDL3 dynapi thunks/slots, ImGui/miniz helpers, and simple call-site hooks so
-  UI and runtime-override plugins (`outlines`, `ingame-control`, `materials`)
-  can safely opt into `allow_unknown_build` across minor patches.
+- **Reuse the `DtHostApi` v1 resolver for build-tolerant plugins (TODO).** Use
+  the existing optional signature and string-xref scanners to evaluate stable
+  SDL3 dynapi thunks, ImGui/miniz helpers, and simple call sites. Require a
+  verified call contract before a plugin opts into `allow_unknown_build`.
 - **Automated offline struct-offset & register verifier (Implemented: `scripts/verify_plugin_offsets.py`).**
   Checked-in developer tool (plus CI `--self-test` in `tests/test_plugins_freestanding.py`)
   that parses dual-build `27184849` + `27140130` C++ profile structs, audits every
