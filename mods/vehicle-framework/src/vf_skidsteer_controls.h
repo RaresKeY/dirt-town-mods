@@ -296,7 +296,9 @@ inline void apply_buggy_suspension_pose(
     float throttle = 0.0f,
     uint8_t reverse_gear = 0u,
     uint8_t low_range = 0u,
-    float wheel_visual_scale = 1.0f) {
+    float wheel_visual_scale = 1.0f,
+    float cv_spin_l_rad = 0.0f,
+    float cv_spin_r_rad = 0.0f) {
     // Part indices from init_buggy_blueprint() (verified 1:1 with buggy_1seater.qh4m):
     //   shifter=4
     //   FL: arm_lower=10, shock_upper=12, shock_spring=13, shock_lower=14, tie_rod=15, knuckle=16, wheel=17
@@ -382,12 +384,16 @@ inline void apply_buggy_suspension_pose(
         pose.local_delta[tr].scale = {sx, 1.0f, 1.0f};
     }
 
-    // 4. Rear CV half-shafts (parts 31 = RL, 39 = RR): locked between rear diff and moving uprights
+    // 4. Rear CV half-shafts (parts 31 = RL, 39 = RR): locked between rear diff and moving uprights,
+    //    spinning around their longitudinal shaft axis in lockstep with rear wheel hubs (parts 33 / 41).
     static constexpr uint32_t kCvShaftIdx[2] = {31u, 39u};
     static constexpr uint32_t kUprightIdx[2] = {32u, 40u};
+    static constexpr uint32_t kRearWheelIdx[2] = {33u, 41u};
+    const float cv_spin_override[2] = {cv_spin_l_rad, cv_spin_r_rad};
     for (int r = 0; r < 2; ++r) {
         const uint32_t cv = kCvShaftIdx[r];
         const uint32_t up = kUprightIdx[r];
+        const uint32_t wh = kRearWheelIdx[r];
         const Vec3 d0 = def.parts[cv].rest_pos;
         const Vec3 u0 = def.parts[up].rest_pos;
         const Vec3 u_live = pose.point_in_vehicle_space(up, {0.0f, 0.0f, 0.0f});
@@ -395,7 +401,18 @@ inline void apply_buggy_suspension_pose(
         const Vec3 v0 = u0 - d0;
         const Vec3 v_live = u_live - d0;
         const float sx = clampf(length(v_live) / maxf(0.05f, length(v0)), 0.82f, 1.24f);
-        pose.local_delta[cv].rot = quat_from_two_vecs(v0, v_live);
+        const Quat q_aim = quat_from_two_vecs(v0, v_live);
+
+        // Extract live rear axle spin phase from the already-animated rear wheel (or explicit override).
+        float spin_rad = cv_spin_override[r];
+        if (!isfinite_f(spin_rad) || absf(spin_rad) <= 1e-6f) {
+            const Quat& qw = pose.local_delta[wh].rot;
+            spin_rad = wrap_pi(2.0f * atan2f_fast(qw.x, qw.w));
+        }
+        Vec3 spin_axis0 = normalize_or(v0, {1.0f, 0.0f, 0.0f});
+        if (spin_axis0.x < 0.0f) spin_axis0 = spin_axis0 * -1.0f; // Match canonical +X wheel forward-roll sign
+        const Quat q_spin = (absf(spin_rad) > 1e-5f) ? quat_from_axis_angle(spin_axis0, spin_rad) : quat_identity();
+        pose.local_delta[cv].rot = quat_normalize(quat_mul(q_aim, q_spin));
         pose.local_delta[cv].scale = {sx, 1.0f, 1.0f};
     }
 

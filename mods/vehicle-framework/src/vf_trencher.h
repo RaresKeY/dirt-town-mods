@@ -647,8 +647,9 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
         ik.right_hand_offset = kJoystickRGripLocal;
         ik.left_foot_offset = kPedalPadLocal;
         ik.right_foot_offset = kPedalPadLocal;
-        ik.grip_back_l = { 0.8500f, 0.0000f, -0.5268f};
-        ik.grip_back_r = {-0.8500f, 0.0000f, -0.5268f};
+        // Leave grip_back_l/r zero so vf_seat_pose.h derives dynamic shoulder-to-grip forearm vectors as joysticks pitch & roll!
+        ik.grip_back_l = {0.0f, 0.0f, 0.0f};
+        ik.grip_back_r = {0.0f, 0.0f, 0.0f};
         ik.elbow_pole_l = { 0.6515f, -0.5513f, -0.5212f};
         ik.elbow_pole_r = {-0.6515f, -0.5513f, -0.5212f};
         ik.grip_radius_m = 0.020f;

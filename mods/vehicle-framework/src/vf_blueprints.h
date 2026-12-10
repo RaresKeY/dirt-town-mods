@@ -379,8 +379,8 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.arrangement.add_exclusive_module_set(0x30u);
     bp.arrangement.default_module_mask = use_stock_tracks ? 0x16u : 0x26u; // Door(0x02) + Bucket(0x04) + (Tracks 0x10 or Wheels 0x20)
 
-    // Operator seat (61.6 mm static / 33.6 mm peak-heave cab roof clearance) & 4 authored cameras
-    bp.arrangement.add_seat("operator", p_seat, sv(0.0f, 0.115f, 0.125f), {0.0f, 0.0f, 1.45f}, true, true);
+    // Operator seat (61.6 mm static / 33.6 mm peak-heave cab roof clearance; head-only hide keeps arms/hands on live joysticks visible!)
+    bp.arrangement.add_seat("operator", p_seat, sv(0.0f, 0.115f, 0.125f), {0.0f, 0.0f, 1.45f}, true, false, true);
     {
         auto& ik = bp.arrangement.seats[0].ik;
         ik.configured = true;
@@ -601,7 +601,7 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     bp.powertrain_audio.engage_rpm = 2200.0f;
     bp.powertrain_audio.redline_rpm = 8100.0f;
     bp.powertrain_audio.load_rpm_surge = 0.0f;
-    bp.powertrain_audio.max_boost_psi = 18.0f;
+    bp.powertrain_audio.max_boost_psi = 15.5f; // Calibrated 1:1 to bundled utv_turbo_i3 bank (15.5 psi -> full boost gauge sweep)
     bp.powertrain_audio.steer_throttle_weight = 0.0f;
     bp.powertrain_audio.hyd_throttle_weight = 0.0f;
     bp.powertrain_audio.tool_throttle_weight = 0.0f;
@@ -650,7 +650,8 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     // Exact 43-part Class-1 Baja articulated DAG (indices 0..42 match buggy_1seater.qh4m 1:1; +X left, +Y up, +Z forward)
     int32_t p_tub   = bp.arrangement.add_part("tub_chassis",    -1,    PartRole::Chassis,       { 0.000f, 0.000f,  0.000f}, quat_identity(), 1u, 0u, 1u, kMatFlagPaintable);
     bp.arrangement.add_part("body_panels",                      p_tub, PartRole::Custom,        { 0.000f, 0.000f,  0.000f}, quat_identity(), 0u, 0u, 1u, kMatFlagPaintable | kMatFlagGlass);
-    int32_t p_bar   = bp.arrangement.add_part("roof_lightbar",  p_tub, PartRole::Light,         { 0.000f, 1.485f,  0.175f}, quat_identity(), 4u, 2u, 1u, kMatFlagEmissiveHeadlight);
+    // Keep p2 roof_lightbar permanently mounted (modular_group = 0) so B toggles LED emissive & HighBeamBar beam without deleting the 3D bar mesh.
+    int32_t p_bar   = bp.arrangement.add_part("roof_lightbar",  p_tub, PartRole::Light,         { 0.000f, 1.485f,  0.175f}, quat_identity(), 4u, 0u, 1u, kMatFlagEmissiveHeadlight);
     int32_t p_sw    = bp.arrangement.add_part("steering_wheel", p_tub, PartRole::SteeringWheel, { 0.000f, 0.775f,  0.320f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
     bp.arrangement.add_part("shifter_lever",                    p_tub, PartRole::Custom,        {-0.205f, 0.536f,  0.280f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
     int32_t p_grpm  = bp.arrangement.add_part("gauge_rpm",      p_tub, PartRole::GaugeNeedle,   { 0.228f, 0.718f,  0.426f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
@@ -702,8 +703,8 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     bp.arrangement.add_part("ground_shadow",                    p_tub, PartRole::Custom,        { 0.000f, 0.000f,  0.000f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
     bp.arrangement.default_module_mask = 0x04u; // Roof lightbar (group 2) installed by default
 
-    // 1-seater center-drive cockpit (seat X = 0.0, exit +X left = +1.35m)
-    bp.arrangement.add_seat("driver",   p_tub, {0.0f, 0.54f, -0.05f}, {1.35f, 0.0f, 0.0f}, true, false);
+    // 1-seater center-drive cockpit (seat X = 0.0, exit +X left = +1.35m; head-only hide prevents head clipping while keeping hands on wheel visible)
+    bp.arrangement.add_seat("driver",   p_tub, {0.0f, 0.54f, -0.05f}, {1.35f, 0.0f, 0.0f}, true, false, true);
     {
         auto& ik = bp.arrangement.seats[0].ik;
         ik.configured = true;
@@ -713,12 +714,19 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
         ik.steering_wheel_radius = 0.148f;
         ik.left_hand_offset = {0.148f, 0.012f, -0.030f};
         ik.right_hand_offset = {-0.148f, 0.012f, -0.030f};
+        ik.elbow_pole_l = { 0.65f, -0.50f, -0.56f};
+        ik.elbow_pole_r = {-0.65f, -0.50f, -0.56f};
         ik.grip_radius_m = 0.018f;
         ik.left_foot_offset = {0.16f, 0.34f, 0.64f};
         ik.right_foot_offset = {-0.16f, 0.34f, 0.64f};
     }
-    bp.arrangement.add_camera("chase",  p_tub, {0.0f, 1.45f,  0.00f}, 70.0f, 5.6f, 1.85f, false);
+    // 4 Cameras matching S70: Chase, 1st-Person Cockpit, Hood/Nose Desert Cam, Rear Bumper/Winch Cam
+    bp.arrangement.add_camera("chase",   p_tub, {0.0f, 1.45f,  0.00f}, 70.0f, 5.6f, 1.85f, false);
     bp.arrangement.add_camera("cockpit", p_tub, {0.0f, 1.06f, -0.08f}, 78.0f, 0.0f, 0.00f, true);
+    bp.arrangement.add_camera("hood",    p_tub, {0.0f, 1.04f,  0.62f}, 78.0f, 0.0f, 0.00f, false);
+    bp.arrangement.add_camera("rear",    p_tub, {0.0f, 1.24f, -1.46f}, 88.0f, 0.0f, 0.00f, false, 0.0f, 0.0f, false, true);
+    bp.camera_default_pitch_rad[2] = -0.08f; // Hood cam clears cowl (0.948 m) looking down desert trail
+    bp.camera_default_pitch_rad[3] = -0.18f; // Rear cam clears rear cage/spare (1.170 m / -1.389 m) onto rear hitch
 
     // 24 Animation channels matching buggy_dirt_town_rig.json (with per-side Ackermann steer geometry!)
     const float inv_r = 1.0f / maxf(0.20f, bp.undercarriage.wheel_radius_m);
@@ -747,20 +755,22 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     bp.anim_rig.add_channel(static_cast<uint32_t>(wh_rl), AnimKind::Spin, AnimSignal::WheelSpeedL, {1.0f, 0.0f, 0.0f}, inv_r);
     bp.anim_rig.add_channel(static_cast<uint32_t>(wh_rr), AnimKind::Spin, AnimSignal::WheelSpeedR, {1.0f, 0.0f, 0.0f}, inv_r);
 
+    // Cockpit gauges: RPM sweeps 0..1 across [1150..8100 RPM]; Boost sweeps 0..1 across [0..15.5 psi] -> [+2.0..-2.0 rad]
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_grpm),  AnimKind::GaugeNeedle, AnimSignal::EngineRpmNorm, {0.0f, 0.309f, -0.951f}, -4.2f, 2.1f, -2.1f, 2.1f);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_gbst),  AnimKind::GaugeNeedle, AnimSignal::BoostNorm,     {0.0f, 0.309f, -0.951f}, -4.0f, 2.0f, -2.0f, 2.0f);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_fan_l), AnimKind::Spin,        AnimSignal::EngineRpmNorm, {0.0f, 0.819f, -0.574f}, 28.0f);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_fan_r), AnimKind::Spin,        AnimSignal::EngineRpmNorm, {0.0f, 0.819f, -0.574f}, 28.0f);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_tow),   AnimKind::HookRingSwing, AnimSignal::SlingPull,   {0.0f, -1.0f, 0.0f}, 1.0f);
 
-    // Multi-shape collisions matched to buggy_dirt_town_rig.json
+    // Multi-shape collisions matched to buggy_dirt_town_rig.json (rolling wheel cylinders in GPU GrainSystem!)
+    const float baja_wh_half_w = bp.undercarriage.wheel_width_m * 0.5f;
     bp.collision.bounding_radius_m = 2.15f;
     bp.collision.add_box("tub_body",      p_tub, {0.0f, 0.64f,  0.00f}, {0.56f, 0.34f, 1.44f});
     bp.collision.add_box("roll_cage_top", p_tub, {0.0f, 1.18f, -0.15f}, {0.44f, 0.30f, 0.66f});
-    bp.collision.add_sphere("wheel_col_fl", wh_fl, {0.0f, 0.0f, 0.0f}, bp.undercarriage.wheel_radius_m);
-    bp.collision.add_sphere("wheel_col_fr", wh_fr, {0.0f, 0.0f, 0.0f}, bp.undercarriage.wheel_radius_m);
-    bp.collision.add_sphere("wheel_col_rl", wh_rl, {0.0f, 0.0f, 0.0f}, bp.undercarriage.wheel_radius_m);
-    bp.collision.add_sphere("wheel_col_rr", wh_rr, {0.0f, 0.0f, 0.0f}, bp.undercarriage.wheel_radius_m);
+    bp.collision.add_cylinder("wheel_col_fl", wh_fl, {0.0f, 0.0f, 0.0f}, baja_wh_half_w, bp.undercarriage.wheel_radius_m, quat_identity(), kGrainToolWheelCyl);
+    bp.collision.add_cylinder("wheel_col_fr", wh_fr, {0.0f, 0.0f, 0.0f}, baja_wh_half_w, bp.undercarriage.wheel_radius_m, quat_identity(), kGrainToolWheelCyl);
+    bp.collision.add_cylinder("wheel_col_rl", wh_rl, {0.0f, 0.0f, 0.0f}, baja_wh_half_w, bp.undercarriage.wheel_radius_m, quat_identity(), kGrainToolWheelCyl);
+    bp.collision.add_cylinder("wheel_col_rr", wh_rr, {0.0f, 0.0f, 0.0f}, baja_wh_half_w, bp.undercarriage.wheel_radius_m, quat_identity(), kGrainToolWheelCyl);
     bp.collision.add_trigger("board_zone", p_tub, {0.0f, 0.85f, 0.00f}, {1.70f, 1.15f, 1.60f});
 
     // Long-travel 4-wheel coilover probes (+X left, -X right; calibrated for 1g sag ride height at Y=0.000m!)

@@ -111,6 +111,45 @@ inline void compute_hook_world_pose(
     out_world_normal = normalize_or(basis.mul(veh_nrm), {0.0f, 1.0f, 0.0f});
 }
 
+/* True when `hook` drives the vehicle's swinging HookRing part (belly sling / rear tow ring)
+ * rather than a fixed chassis winch fairlead whose pull is strictly for physics & cable rendering. */
+inline bool hook_drives_sling_ring(const ChainHookDef& hook, const ArrangementDef* arr = nullptr) {
+    if (arr && hook.parent_part_idx >= 0 && static_cast<uint32_t>(hook.parent_part_idx) < arr->part_count) {
+        if (arr->parts[hook.parent_part_idx].role == PartRole::HookRing) return true;
+        // If the arrangement defines a dedicated HookRing part elsewhere (e.g. Baja p9 rear_tow_ring
+        // while the front winch is on p0 tub_chassis), never swing the rear ring from this hook!
+        for (uint32_t pi = 0u; pi < arr->part_count && pi < kMaxPartsPerVehicle; ++pi) {
+            if (arr->parts[pi].role == PartRole::HookRing) return false;
+        }
+    }
+    return hook.kind == DT_VF_HOOK_BELLY_SLING || hook.kind == DT_VF_HOOK_TOW_HITCH;
+}
+
+/* True when a vehicle-local chain attachment point belongs to a hook that drives the HookRing part. */
+inline bool local_anchor_matches_sling_ring(
+    const ChainHookProfileDef& prof,
+    const ArrangementDef& arr,
+    const ArrangementPose& pose,
+    const Vec3& anchor_local_veh,
+    float max_dist_m = 0.45f
+) {
+    const float max_d2 = max_dist_m * max_dist_m;
+    float best_d2 = 1e9f;
+    int32_t best_hook = -1;
+    for (uint32_t hi = 0u; hi < prof.hook_count && hi < kMaxHooksPerVehicle; ++hi) {
+        const auto& h = prof.hooks[hi];
+        const uint32_t p = (h.parent_part_idx >= 0) ? static_cast<uint32_t>(h.parent_part_idx) : 0u;
+        const Vec3 hp = pose.point_in_vehicle_space(p, h.local_pos);
+        const float d2 = length_sq(anchor_local_veh - hp);
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best_hook = static_cast<int32_t>(hi);
+        }
+    }
+    if (best_hook < 0 || best_d2 > max_d2) return false;
+    return hook_drives_sling_ring(prof.hooks[best_hook], &arr);
+}
+
 /* Per-instance live winch & chain force accumulation state. */
 struct WinchAndChainState {
     bool winch_attached;
@@ -121,6 +160,7 @@ struct WinchAndChainState {
     Vec3 ext_force_world;
     Vec3 ext_torque_world;
     Vec3 sling_pull_local;
+    bool winch_drives_sling = false;
 
     void reset() {
         winch_attached = false;
@@ -131,11 +171,12 @@ struct WinchAndChainState {
         ext_force_world = {};
         ext_torque_world = {};
         sling_pull_local = {0.0f, -1.0f, 0.0f};
+        winch_drives_sling = false;
     }
 
     bool attach_winch(const ChainHookProfileDef& prof, uint32_t hook_idx,
                       const ArrangementPose& pose, const Vec3d& veh_pos, const Mat3& basis,
-                      const Vec3d& anchor_world) {
+                      const Vec3d& anchor_world, const ArrangementDef* arr = nullptr) {
         if (hook_idx >= prof.hook_count) return false;
         if (!isfinite_d(anchor_world.x) || !isfinite_d(anchor_world.y) || !isfinite_d(anchor_world.z)) return false;
         const auto& h = prof.hooks[hook_idx];
@@ -148,24 +189,31 @@ struct WinchAndChainState {
         winch_hook_idx = hook_idx;
         winch_target_world = anchor_world;
         winch_cable_len_m = dist;
+        winch_drives_sling = hook_drives_sling_ring(h, arr);
         return true;
     }
 
     void detach_winch() {
+        const bool reset_sling = winch_drives_sling || (length_sq(sling_pull_local) < 1e-6f);
         winch_attached = false;
         winch_cable_len_m = 0.0f;
         last_tension_n = 0.0f;
-        sling_pull_local = {0.0f, -1.0f, 0.0f};
+        winch_drives_sling = false;
+        if (reset_sling) {
+            sling_pull_local = {0.0f, -1.0f, 0.0f};
+        }
     }
 
     /* Step powered winch reel-in/out (-1=reel in, +1=pay out) and apply bounded pull force. */
     void step_winch(const ChainHookProfileDef& prof, const ArrangementPose& pose,
                     const Vec3d& veh_pos, const Mat3& basis, const Vec3& vel, const Vec3& ang_vel,
-                    float reel_cmd, float dt) {
+                    float reel_cmd, float dt, const ArrangementDef* arr = nullptr) {
         if (!winch_attached || winch_hook_idx >= prof.hook_count) return;
         dt = clampf(dt, 0.0f, 0.05f);
         reel_cmd = clampf(reel_cmd, -1.0f, 1.0f);
         const auto& h = prof.hooks[winch_hook_idx];
+        const bool drives_ring = hook_drives_sling_ring(h, arr);
+        winch_drives_sling = drives_ring;
         winch_cable_len_m = clampf(winch_cable_len_m + reel_cmd * h.winch_rate_mps * dt, 0.4f, h.winch_max_len_m);
 
         Vec3d hp{}; Vec3 hn{}; Vec3 hl{};
@@ -174,7 +222,9 @@ struct WinchAndChainState {
         const float dist = length(seg);
         if (dist <= winch_cable_len_m || dist < 1e-4f) {
             last_tension_n = 0.0f;
-            sling_pull_local = {0.0f, -1.0f, 0.0f};
+            if (drives_ring) {
+                sling_pull_local = {0.0f, -1.0f, 0.0f};
+            }
             return;
         }
         const float stretch = dist - winch_cable_len_m;
@@ -194,7 +244,10 @@ struct WinchAndChainState {
         const Vec3 f = dir * tension;
         ext_force_world += f;
         ext_torque_world += cross(r_w, f);
-        sling_pull_local = basis.mul_transpose(dir);
+        // Only swing HookRingSwing part when this winch actually pulls on the HookRing/sling hook!
+        if (drives_ring) {
+            sling_pull_local = basis.mul_transpose(dir);
+        }
     }
 };
 

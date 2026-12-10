@@ -158,7 +158,8 @@ inline void fill_hand_grip_ik(
     const Vec3& grip_back_s,
     const Vec3& pole_s,
     float bar_radius_m,
-    float ik_weight = 1.0f) {
+    float ik_weight = 1.0f,
+    float finger_curl_weight = 1.0f) {
     init_ik_defaults(ik);
     const Vec3 ax = normalize_or(bar_axis_s, {0.0f, 1.0f, 0.0f});
     const Vec3 bk = normalize_or(grip_back_s, {0.0f, 0.0f, -1.0f});
@@ -176,8 +177,111 @@ inline void fill_hand_grip_ik(
     ik.ik_weight = clampf(ik_weight, 0.0f, 1.0f);
     ik.elbow_pole_dir[0] = pl.x; ik.elbow_pole_dir[1] = pl.y; ik.elbow_pole_dir[2] = pl.z;
     ik.elbow_pole_weight = 0.85f;
-    ik.finger_curl_weight = 1.0f;
+    ik.finger_curl_weight = clampf(finger_curl_weight, 0.0f, 1.0f);
     ik.force_enable = 1u;
+}
+
+/* Extract signed rotation angle (rad in [-pi, +pi]) of unit quaternion `q` around `unit_axis`. */
+inline float extract_quat_axis_angle(const Quat& q, const Vec3& unit_axis) {
+    const float sin_half = q.x * unit_axis.x + q.y * unit_axis.y + q.z * unit_axis.z;
+    return wrap_pi(2.0f * atan2f_fast(sin_half, q.w));
+}
+
+/* Resolve live smoothed steering wheel angle (rad) matching the animated steering wheel part. */
+inline float resolve_live_steering_wheel_angle(
+    const VehicleInstance& v,
+    const VehicleBlueprint& bp,
+    uint32_t sw_part,
+    const Vec3& wheel_axis) {
+    float ch_scale = -2.8f;
+    float ch_offset = 0.0f;
+    float ch_min = -2.5f;
+    float ch_max = 2.5f;
+    for (uint32_t ci = 0u; ci < bp.anim_rig.channel_count && ci < kMaxAnimChannels; ++ci) {
+        const auto& ch = bp.anim_rig.channels[ci];
+        if (ch.part_idx == sw_part && ch.kind == AnimKind::Steer) {
+            ch_scale = ch.scale;
+            ch_offset = ch.offset;
+            ch_min = ch.min_clamp;
+            ch_max = ch.max_clamp;
+            break;
+        }
+    }
+    if (sw_part < kMaxPartsPerVehicle) {
+        const float pose_ang = extract_quat_axis_angle(v.pose.local_delta[sw_part].rot, wheel_axis);
+        if (absf(pose_ang) > 1e-4f) {
+            return clampf(pose_ang, ch_min, ch_max);
+        }
+    }
+    if (absf(v.last_loco.steer_rad) > 1e-4f || absf(v.net_steer_rad) > 1e-4f) {
+        const float eff_sr = (absf(v.last_loco.steer_rad) > 1e-4f) ? v.last_loco.steer_rad : v.net_steer_rad;
+        return clampf(ch_offset + eff_sr * ch_scale, ch_min, ch_max);
+    }
+    // Unstepped static test fallback (osc_clock == 0) so static full-lock checks still drive the wheel.
+    if (v.anim.osc_clock <= 0.0f && absf(v.controls.steer) > 1e-4f) {
+        const float max_sr = (bp.undercarriage.max_steer_rad > 0.05f) ? bp.undercarriage.max_steer_rad : 0.5585f;
+        return clampf(ch_offset + clampf(v.controls.steer, -1.0f, 1.0f) * max_sr * ch_scale, ch_min, ch_max);
+    }
+    return clampf(ch_offset, ch_min, ch_max);
+}
+
+/* Vanilla truck.toml-inspired hand-over-hand steering grip solver (hand_over_deg = 120, hand_down_deg = 105).
+ * `signed_over_rad > 0` moves this hand OVER the top of the rim; `< 0` moves it DOWN the side.
+ * Staggered down-side (52..84 deg, finishing cleanly before Baja's 89.6 deg full lock) and over-top
+ * (105..135 deg, centered on 120 deg) lift-and-regrip windows ensure at least one hand grips the rim
+ * 1:1 at every angle while both hands stay comfortably within ergonomic shoulder reach across +/-2.5 rad. */
+inline void solve_steering_hand_over_hand(
+    float signed_over_rad,
+    float& out_eff_over_rad,
+    float& out_lift_m,
+    float& out_curl_weight) {
+    constexpr float kOverStart = 105.0f * kDegToRad; // Over-top crossover window centered on truck.toml hand_over_deg=120
+    constexpr float kOverEnd   = 135.0f * kDegToRad;
+    constexpr float kOverStep  = 150.0f * kDegToRad; // Steps +105 deg -> -15 deg smoothly across 105..135 deg
+    constexpr float kDownStart =  52.0f * kDegToRad; // Down-side release well inside truck.toml hand_down_deg=105
+    constexpr float kDownEnd   =  84.0f * kDegToRad; // Re-seats cleanly on rim before Baja +/-1.564 rad (89.6 deg) lock
+    constexpr float kDownStep  = 122.0f * kDegToRad; // Steps -52 deg -> +38 deg smoothly across 52..84 deg
+
+    out_lift_m = 0.0f;
+    out_curl_weight = 1.0f;
+    const float u = clampf(isfinite_f(signed_over_rad) ? signed_over_rad : 0.0f, -174.0f * kDegToRad, 225.0f * kDegToRad);
+    if (u >= -kDownStart && u <= kOverStart) {
+        out_eff_over_rad = u;
+        return;
+    }
+    if (u < -kDownStart) {
+        const float d = -u;
+        if (d < kDownEnd) {
+            const float t = clampf((d - kDownStart) / (kDownEnd - kDownStart), 0.0f, 1.0f);
+            const float s = t * t * (3.0f - 2.0f * t);
+            const float bell = sinf_fast(kPi * s);
+            out_eff_over_rad = lerpf(-kDownStart, kDownStep - kDownEnd, s);
+            out_lift_m = 0.030f * bell;
+            out_curl_weight = 1.0f - 0.55f * bell;
+        } else {
+            out_eff_over_rad = u + kDownStep;
+        }
+        return;
+    }
+    if (u < kOverEnd) {
+        const float t = clampf((u - kOverStart) / (kOverEnd - kOverStart), 0.0f, 1.0f);
+        const float s = t * t * (3.0f - 2.0f * t);
+        const float bell = sinf_fast(kPi * s);
+        out_eff_over_rad = lerpf(kOverStart, kOverEnd - kOverStep, s);
+        out_lift_m = 0.036f * bell;
+        out_curl_weight = 1.0f - 0.55f * bell;
+    } else {
+        out_eff_over_rad = u - kOverStep;
+    }
+}
+
+/* Compute smooth right-hand reach blend weight [0..1] toward Baja's p4 shifter_lever during shifts. */
+inline float compute_shifter_reach_weight(const VehicleInstance& v, const VehicleBlueprint& bp) {
+    if (bp.arrangement.part_count <= 4u || !cstr_eq(bp.arrangement.parts[4u].name, "shifter_lever")) return 0.0f;
+    if (!isfinite_f(v.gear_shift_sfx_cooldown_s) || v.gear_shift_sfx_cooldown_s <= 0.001f) return 0.0f;
+    const float t = clampf(v.gear_shift_sfx_cooldown_s / 0.22f, 0.0f, 1.0f);
+    if (t <= 0.001f || t >= 0.999f) return 0.0f;
+    return clampf(sinf_fast(kPi * t), 0.0f, 1.0f);
 }
 
 inline const ClipSeatAnchors& resolve_seat_clip_anchors(const char* clip_name) {
@@ -274,27 +378,59 @@ inline void build_vehicle_seat_pose(
     const Vec3* knee_pole_l_ptr = nullptr;
     const Vec3* knee_pole_r_ptr = nullptr;
     float grip_rad = 0.020f;
+    float curl_l = 1.0f;
+    float curl_r = 1.0f;
+
+    auto solve_steering_wheel_hands = [&](uint32_t sw_part, const Vec3& raw_axis, const Vec3& l_off, const Vec3& r_off) {
+        const Vec3 wheel_axis = normalize_or(raw_axis, {0.0f, 0.0f, -1.0f});
+        const float wheel_angle = resolve_live_steering_wheel_angle(v, bp, sw_part, wheel_axis);
+        const Vec3 pivot_w = v.pose.model_space[sw_part].pos;
+
+        // Left hand rides OVER top when wheel_angle < 0 (u_L = -wheel_angle); Right hand is mirror-symmetric (u_R = +wheel_angle).
+        float eff_over_l = 0.0f, lift_l = 0.0f;
+        float eff_over_r = 0.0f, lift_r = 0.0f;
+        solve_steering_hand_over_hand(-wheel_angle, eff_over_l, lift_l, curl_l);
+        solve_steering_hand_over_hand( wheel_angle, eff_over_r, lift_r, curl_r);
+        const Quat q_l = quat_from_axis_angle(wheel_axis, -eff_over_l);
+        const Quat q_r = quat_from_axis_angle(wheel_axis,  eff_over_r);
+
+        lh_v = pivot_w + quat_rotate(q_l, l_off) + wheel_axis * lift_l;
+        rh_v = pivot_w + quat_rotate(q_r, r_off) + wheel_axis * lift_r;
+        Vec3 tang0 = normalize_or(cross(Vec3{1.0f, 0.0f, 0.0f}, wheel_axis), Vec3{0.0f, 1.0f, 0.0f});
+        if (tang0.y < 0.0f) tang0 = tang0 * -1.0f;
+        bar_ax_l = normalize_or(quat_rotate(q_l, tang0), {0.0f, 1.0f, 0.0f});
+        bar_ax_r = normalize_or(quat_rotate(q_r, tang0), {0.0f, 1.0f, 0.0f});
+
+        // Subtle right-hand reach toward p4 shifter_lever during gear / reverse / low-range shifts
+        const float shift_w = compute_shifter_reach_weight(v, bp);
+        if (shift_w > 0.01f) {
+            const Vec3 sh_knob_v = v.pose.point_in_vehicle_space(4u, {0.0f, 0.155f, -0.025f});
+            const Vec3 sh_ax_v   = normalize_or(v.pose.dir_in_vehicle_space(4u, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
+            rh_v = {
+                lerpf(rh_v.x, sh_knob_v.x, shift_w),
+                lerpf(rh_v.y, sh_knob_v.y, shift_w),
+                lerpf(rh_v.z, sh_knob_v.z, shift_w),
+            };
+            bar_ax_r = normalize_or({
+                lerpf(bar_ax_r.x, sh_ax_v.x, shift_w),
+                lerpf(bar_ax_r.y, sh_ax_v.y, shift_w),
+                lerpf(bar_ax_r.z, sh_ax_v.z, shift_w),
+            }, sh_ax_v);
+            curl_r = maxf(curl_r, shift_w);
+        }
+    };
 
     if (use_declarative_ik) {
         const auto& ik = seat_def->ik;
         const uint32_t pcount = bp.arrangement.part_count;
         if (ik.steering_wheel_part != 0xFFu && ik.steering_wheel_part < pcount) {
-            const Vec3 wheel_axis = normalize_or(ik.steering_wheel_axis, {0.0f, 0.0f, -1.0f});
-            const float hand_turn = clampf(v.controls.steer * -1.45f, -0.85f, 0.85f);
-            const Quat q_hand = quat_from_axis_angle(wheel_axis, hand_turn);
-            const Vec3 pivot_w = v.pose.model_space[ik.steering_wheel_part].pos;
             const float sw_r = (isfinite_f(ik.steering_wheel_radius) && ik.steering_wheel_radius > 0.02f)
                 ? ik.steering_wheel_radius : 0.18f;
             const Vec3 l_off = (length_sq(ik.left_hand_offset) > 1e-6f)
                 ? ik.left_hand_offset : Vec3{ sw_r, 0.0f, 0.0f};
             const Vec3 r_off = (length_sq(ik.right_hand_offset) > 1e-6f)
                 ? ik.right_hand_offset : Vec3{-sw_r, 0.0f, 0.0f};
-            lh_v = pivot_w + quat_rotate(q_hand, l_off);
-            rh_v = pivot_w + quat_rotate(q_hand, r_off);
-            Vec3 tang0 = normalize_or(cross(Vec3{1.0f, 0.0f, 0.0f}, wheel_axis), Vec3{0.0f, 1.0f, 0.0f});
-            if (tang0.y < 0.0f) tang0 = tang0 * -1.0f;
-            bar_ax_l = normalize_or(quat_rotate(q_hand, tang0), {0.0f, 1.0f, 0.0f});
-            bar_ax_r = bar_ax_l;
+            solve_steering_wheel_hands(ik.steering_wheel_part, ik.steering_wheel_axis, l_off, r_off);
             grip_rad = (isfinite_f(ik.grip_radius_m) && ik.grip_radius_m > 0.004f) ? ik.grip_radius_m : 0.018f;
         } else {
             if (ik.left_hand_part != 0xFFu && ik.left_hand_part < pcount) {
@@ -325,7 +461,7 @@ inline void build_vehicle_seat_pose(
             lf_v = v.pose.point_in_vehicle_space(ik.left_foot_part, ik.left_foot_offset);
         } else if (length_sq(ik.left_foot_offset) > 1e-6f) {
             lf_v = ik.left_foot_offset;
-            lf_v.z -= clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f;
+            lf_v.z += clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f;
         }
         if (ik.right_foot_part != 0xFFu && ik.right_foot_part < pcount) {
             rf_v = v.pose.point_in_vehicle_space(ik.right_foot_part, ik.right_foot_offset);
@@ -337,22 +473,14 @@ inline void build_vehicle_seat_pose(
         if (length_sq(ik.knee_pole_r) > 1e-6f) knee_pole_r_ptr = &ik.knee_pole_r;
     } else if (is_buggy && bp.arrangement.part_count > 3u) {
         // Baja Buggy steering wheel (part 3, pivot {0, 0.775, 0.320}, axis {0, -0.379, -0.925}).
-        // Clamp hand follow angle to +/-0.85 rad (~49 deg) so 9-and-3 hands track turns naturally
-        // without overstretching shoulders at full +/-2.5 rad wheel lock.
-        const Vec3 wheel_axis = normalize_or({0.0f, -0.379f, -0.925f}, {0.0f, 0.0f, -1.0f});
-        const float hand_turn = clampf(v.controls.steer * -1.45f, -0.85f, 0.85f);
-        const Quat q_hand = quat_from_axis_angle(wheel_axis, hand_turn);
-        const Vec3 pivot_w = v.pose.model_space[3u].pos;
-        lh_v = pivot_w + quat_rotate(q_hand, { 0.148f, 0.012f, -0.030f});
-        rh_v = pivot_w + quat_rotate(q_hand, {-0.148f, 0.012f, -0.030f});
-        // Rim tangents at 9-and-3 rotated with q_hand (pinky -> thumb points upward along the rim).
-        bar_ax_l = normalize_or(quat_rotate(q_hand, {0.0f, 0.925f, -0.379f}), {0.0f, 1.0f, 0.0f});
-        bar_ax_r = bar_ax_l;
+        solve_steering_wheel_hands(3u, {0.0f, -0.379f, -0.925f},
+                                   { 0.148f, 0.012f, -0.030f},
+                                   {-0.148f, 0.012f, -0.030f});
         back_l = normalize_or((seat_origin_v + clip.left_shoulder) - lh_v, {0.25f, 0.0f, -0.96f});
         back_r = normalize_or((seat_origin_v + clip.right_shoulder) - rh_v, {-0.25f, 0.0f, -0.96f});
         grip_rad = 0.018f;
-        // Ergonomically verified pedal pads (0.60..0.69 m forward, 100% within base leg reach).
-        lf_v = { 0.16f, 0.34f, 0.64f - clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f};
+        // Ergonomically verified pedal pads (0.64..0.69 m forward, pressing FORWARD on brake & throttle).
+        lf_v = { 0.16f, 0.34f, 0.64f + clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f};
         rf_v = {-0.16f, 0.34f, 0.64f + clampf(v.controls.throttle, 0.0f, 1.0f) * 0.05f};
     } else if (is_skid && bp.arrangement.part_count > 20u) {
         // S70 Compact Skid-Steer: measured physical joystick handles (parts 16, 17, Y=[0..0.152m])
@@ -375,8 +503,8 @@ inline void build_vehicle_seat_pose(
         rh_v = v.pose.point_in_vehicle_space(tx240_cfg::kPartJoystickR, tx240_cfg::kJoystickRGripLocal);
         bar_ax_l = normalize_or(v.pose.dir_in_vehicle_space(tx240_cfg::kPartJoystickL, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
         bar_ax_r = normalize_or(v.pose.dir_in_vehicle_space(tx240_cfg::kPartJoystickR, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
-        back_l = { 0.8500f, 0.0000f, -0.5268f};
-        back_r = {-0.8500f, 0.0000f, -0.5268f};
+        back_l = normalize_or((seat_origin_v + clip.left_shoulder) - lh_v, {0.0f, 0.25f, -0.96f});
+        back_r = normalize_or((seat_origin_v + clip.right_shoulder) - rh_v, {0.0f, 0.25f, -0.96f});
         pole_l = { 0.6515f, -0.5513f, -0.5212f};
         pole_r = {-0.6515f, -0.5513f, -0.5212f};
         grip_rad = 0.020f;
@@ -384,8 +512,8 @@ inline void build_vehicle_seat_pose(
         rf_v = v.pose.point_in_vehicle_space(tx240_cfg::kPartPedalR, tx240_cfg::kPedalPadLocal);
     }
 
-    fill_hand_grip_ik(out.left_hand,  lh_v - seat_origin_v, bar_ax_l, back_l, pole_l, grip_rad, 1.0f);
-    fill_hand_grip_ik(out.right_hand, rh_v - seat_origin_v, bar_ax_r, back_r, pole_r, grip_rad, 1.0f);
+    fill_hand_grip_ik(out.left_hand,  lh_v - seat_origin_v, bar_ax_l, back_l, pole_l, grip_rad, 1.0f, curl_l);
+    fill_hand_grip_ik(out.right_hand, rh_v - seat_origin_v, bar_ax_r, back_r, pole_r, grip_rad, 1.0f, curl_r);
     fill_foot_pedal_ik(out.left_foot,  clip.left_foot,  lf_v - seat_origin_v, 1.0f, knee_pole_l_ptr);
     fill_foot_pedal_ik(out.right_foot, clip.right_foot, rf_v - seat_origin_v, 1.0f, knee_pole_r_ptr);
 

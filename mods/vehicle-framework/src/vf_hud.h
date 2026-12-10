@@ -35,7 +35,7 @@ struct VfHudStatusRow {
 
 struct VfHudControlRow {
     char action[24];
-    char keycap[24];
+    char keycap[28];
 };
 
 struct VfHudViewModel {
@@ -47,7 +47,7 @@ struct VfHudViewModel {
 
     char controls_title[28];   // "CONTROLS · KB+M" or "CONTROLS · PAD"
     uint32_t control_count;
-    VfHudControlRow controls[9];
+    VfHudControlRow controls[10];
 };
 
 inline void hud_append(char* dst, size_t cap, const char* src) {
@@ -125,9 +125,10 @@ inline VfHudBadgeTone vf_hud_lights_tone(uint8_t light_mode) {
 }
 
 inline const char* vf_hud_lights_label(uint8_t light_mode, bool has_beacon = true) {
+    if (!has_beacon) return (light_mode >= 1u) ? "ON" : "OFF";
     if (light_mode == 0u) return "off";
     if (light_mode == 1u) return "WORK";
-    return has_beacon ? "BEACON" : "WORK";
+    return "BEACON";
 }
 
 inline bool vf_hud_add_status(VfHudViewModel& out, const char* lbl, const char* val,
@@ -175,11 +176,12 @@ inline void vf_hud_add_cap_badges(VfHudViewModel& out, const VehicleInstance& v,
                                   bool include_lightbar = false) {
     vf_hud_add_lights_badge(out, v, cap_flags, use_gamepad_prompts ? "RB" : "L");
     if (include_lightbar || (cap_flags & kCapRoofLightbar) != 0u) {
-        vf_hud_add_status(out, "LIGHTBAR", v.op.roof_lightbar_on ? "ON" : "off", "B",
+        vf_hud_add_status(out, "LIGHTBAR", v.op.roof_lightbar_on ? "ON" : "off",
+                          use_gamepad_prompts ? "LB+RB" : "B",
                           v.op.roof_lightbar_on ? VfHudBadgeTone::Active : VfHudBadgeTone::Muted);
     }
-    vf_hud_add_cab_lift_badge(out, v, cap_flags, use_gamepad_prompts ? "" : "T");
-    vf_hud_add_lock_badge(out, v, cap_flags, use_gamepad_prompts ? "" : "K");
+    vf_hud_add_cab_lift_badge(out, v, cap_flags, use_gamepad_prompts ? "LB+D-Up" : "T");
+    vf_hud_add_lock_badge(out, v, cap_flags, use_gamepad_prompts ? "LB+Y" : "K");
 }
 
 /* Build the structured Bottom-Left + Bottom-Right HUD model for any active framework vehicle. */
@@ -199,7 +201,7 @@ inline void build_vehicle_hud_model(
         vf_hud_add_status(out, lbl, val, key, tone);
     };
     auto add_ctrl = [&](const char* act, const char* key) {
-        if (out.control_count >= 9u) return;
+        if (out.control_count >= 10u) return;
         auto& r = out.controls[out.control_count++];
         cstr_copy(r.action, sizeof(r.action), act);
         cstr_copy(r.keycap, sizeof(r.keycap), key);
@@ -228,9 +230,15 @@ inline void build_vehicle_hud_model(
     if (v.engine_flooded) {
         cstr_copy(out.alert_banner, sizeof(out.alert_banner), "ENGINE FLOODED - RECOVERY NEEDED");
     } else if (is_skid && v.op.hydraulics_interlocked != 0u) {
-        cstr_copy(out.alert_banner, sizeof(out.alert_banner), "BICS LOCKED - PRESS [K] TO LOWER LAP BAR");
+        cstr_copy(out.alert_banner, sizeof(out.alert_banner),
+                  use_gamepad_prompts
+                      ? "BICS LOCKED - PRESS [LB+Y] TO LOWER LAP BAR"
+                      : "BICS LOCKED - PRESS [K] TO LOWER LAP BAR");
     } else if ((is_trencher || (cap_flags & kCapBicsInterlock) != 0u) && v.op.hydraulics_interlocked != 0u) {
-        cstr_copy(out.alert_banner, sizeof(out.alert_banner), "HYD LOCKED - PRESS [K] TO LOWER LOCK BAR");
+        cstr_copy(out.alert_banner, sizeof(out.alert_banner),
+                  use_gamepad_prompts
+                      ? "HYD LOCKED - PRESS [LB+Y] TO LOWER LOCK BAR"
+                      : "HYD LOCKED - PRESS [K] TO LOWER LOCK BAR");
     }
 
     const bool brake_set = (v.controls.handbrake > 0.5f);
@@ -287,7 +295,7 @@ inline void build_vehicle_hud_model(
             hud_append_u32(tyre_val, sizeof(tyre_val), kpa);
             hud_append(tyre_val, sizeof(tyre_val), " kPa");
         }
-        add_status("TYRES", tyre_val, use_gamepad_prompts ? "Y" : "P", VfHudBadgeTone::Normal);
+        add_status("TYRES", tyre_val, use_gamepad_prompts ? "LB+A" : "P", VfHudBadgeTone::Normal);
 
         // Bottom-Right Vanilla Dozer Controls Card
         cstr_copy(out.controls_title, sizeof(out.controls_title),
@@ -300,30 +308,30 @@ inline void build_vehicle_hud_model(
             } else if (v.op.layout == SkidControlLayout::TrackLevers) {
                 add_ctrl("Left / R Track", "LS / RS");
                 add_ctrl("Boom / Bucket",  "LB + RS");
-                add_ctrl("Aux Hydraulics", "LB + D-U/D");
+                add_ctrl("Aux / Grade",    "LB+D-U/D / D-L/R");
             } else {
                 add_ctrl("Drive / Steer",  "LS / RT LT");
                 add_ctrl("Look Camera",    "RS");
                 add_ctrl("Boom / Bucket",  "LB + RS");
             }
-            add_ctrl("Float / Level",  "B  /  A");
-            add_ctrl("Brake / Horn",   "D-L  /  D-R");
-            add_ctrl("Speed Range",    "D-Up / D-Dn");
-            add_ctrl("Cam / Recenter", "RS / LS Clk");
-            add_ctrl("Lights / Tool",  "RB  /  X");
+            add_ctrl("Float / Level",     "B  /  A");
+            add_ctrl("Brake / Horn",      "D-L  /  D-R");
+            add_ctrl("Range / Grade",     "D-U/D / LB+D-L/R");
+            add_ctrl("Door / BICS / Wpr", "LB+X / Y / RB");
+            add_ctrl("Cam / Tool / Exit", "RS / X / Y");
         } else {
             if (v.op.layout == SkidControlLayout::TrackLevers) {
                 add_ctrl("Left / R Track", "W S / E D");
                 add_ctrl("Boom Lift",      "R / U");
-                add_ctrl("Bucket Tilt",    "T G / L R");
+                add_ctrl("Bucket Tilt",    "T G / Left/Right");
             } else if (v.op.layout == SkidControlLayout::FarmSimMouse) {
                 add_ctrl("Drive / Steer",  "W S / A D");
                 add_ctrl("Boom / Bucket",  "LMB Drag / R E");
-                add_ctrl("Bucket Keys",    "T G / L R");
+                add_ctrl("Bucket Keys",    "T G / Left/Right");
             } else {
                 add_ctrl("Drive / Steer",  "W S / A D");
                 add_ctrl("Boom Lift",      "Up Dn / R E");
-                add_ctrl("Bucket Tilt",    "T G / L R / LMB RMB");
+                add_ctrl("Bucket Tilt",    "T G / Left/Right / LMB RMB");
             }
             add_ctrl("Grade Nudge",       ", / .");
             add_ctrl("Range / Brake",     "1 2 3 / Space");
@@ -380,11 +388,11 @@ inline void build_vehicle_hud_model(
         const bool cab_up = (v.trencher.cab_elev_target != 0u) || (v.trencher.cab_elev_m > 0.10f);
         VfHudBadgeTone load_tone = (load_pct >= 80u) ? VfHudBadgeTone::Warn
                                  : ((load_pct >= 25u) ? VfHudBadgeTone::Active : VfHudBadgeTone::Normal);
-        const char* load_key = use_gamepad_prompts ? "" : "T";
+        const char* load_key = use_gamepad_prompts ? "LB+D-Up" : "T";
         if (v.op.hydraulics_interlocked != 0u) {
             cstr_copy(load_val, sizeof(load_val), "LOCKED");
             load_tone = VfHudBadgeTone::Warn;
-            load_key = "K";
+            load_key = use_gamepad_prompts ? "LB+Y" : "K";
         } else {
             hud_append_u32(load_val, sizeof(load_val), load_pct);
             hud_append(load_val, sizeof(load_val), "%");
@@ -402,23 +410,47 @@ inline void build_vehicle_hud_model(
         cstr_copy(out.controls_title, sizeof(out.controls_title),
                   use_gamepad_prompts ? "CONTROLS  [PAD]" : "CONTROLS  [KB+M]");
         if (use_gamepad_prompts) {
-            add_ctrl("Drive / Steer",  "LS / RT LT");
-            add_ctrl("Look Camera",    "RS");
-            add_ctrl("Boom / Shift",   "LB + RS");
-            add_ctrl("Chain Clutch",   "RB");
-            add_ctrl("Conveyor L/R",   "D-L / D-R");
-            add_ctrl("Speed Range",    "D-Up / D-Dn");
-            add_ctrl("Depth / Brake",  "B  /  A");
-            add_ctrl("Cam / Lights",   "RS Clk / X");
+            if (v.op.layout == SkidControlLayout::DualStickIso) {
+                add_ctrl("Drive / Steer",     "LS");
+                add_ctrl("Boom / Shift",      "RS");
+                add_ctrl("Look / Recenter",   "LB+RS / LS Clk");
+            } else if (v.op.layout == SkidControlLayout::TrackLevers) {
+                add_ctrl("Left / R Track",    "LS / RS");
+                add_ctrl("Boom / Shift",      "LB + RS");
+                add_ctrl("Cam / Recenter",    "RS / LS Clk");
+            } else {
+                add_ctrl("Drive / Steer",     "LS / RT LT");
+                add_ctrl("Look / Recenter",   "RS / LS Clk");
+                add_ctrl("Boom / Shift",      "LB + RS");
+            }
+            add_ctrl("Chain / Lights",        "RB  /  X");
+            add_ctrl("Depth / Brake",         "B  /  A");
+            add_ctrl("Conv / Range",          "D-L/R  /  D-U/D");
+            add_ctrl("Cab / Crumber",         "LB+D-Up / D-Dn");
+            add_ctrl("Layout / Horn",         "LB+D-L / D-R");
+            add_ctrl("Door / Lock / Wpr",     "LB+X / Y / RB");
+            add_ctrl("Cam / Exit / HUD",      "RS Clk / Y / Back");
         } else {
-            add_ctrl("Drive / Steer",  "W S / A D");
-            add_ctrl("Boom Depth",     "R E / Up Dn");
-            add_ctrl("Cab / Crumber",  "T / B");
-            add_ctrl("Chain / Conv",   "Q / G");
-            add_ctrl("Conv. Shift",    "Left / Right");
-            add_ctrl("Range / Hold",   "1 2 3 / N");
-            add_ctrl("Brake / Lock",   "Space / K");
-            add_ctrl("Cam / Lights",   "C / L");
+            if (v.op.layout == SkidControlLayout::TrackLevers) {
+                add_ctrl("Left / R Track",    "W S / E D");
+                add_ctrl("Boom Depth",        "R U / KP8 KP2");
+                add_ctrl("Conv Shift / Dir",  "Left/Right / G");
+            } else if (v.op.layout == SkidControlLayout::FarmSimMouse) {
+                add_ctrl("Drive / Steer",     "W S / A D");
+                add_ctrl("Boom / Shift",      "LMB Drag / R E");
+                add_ctrl("Conv Shift / Dir",  "Left/Right / G");
+            } else {
+                add_ctrl("Drive / Steer",     "W S / A D");
+                add_ctrl("Boom Depth",        "R E / Up Dn / KP8 2");
+                add_ctrl("Conv Shift / Dir",  "Left/Right / G");
+            }
+            add_ctrl("Chain / Rev Unclog",    "Q / Shift+Q");
+            add_ctrl("Cab / Crumber",         "T  /  B");
+            add_ctrl("Range / Depth Hold",    "1 2 3  /  N");
+            add_ctrl("Brake / Hyd Lock",      "Space  /  K");
+            add_ctrl("Lights / Wpr / Horn",   "L  /  I  /  M");
+            add_ctrl("Door / Layout / HUD",   "O  /  V  /  H");
+            add_ctrl("Camera / Exit",         "C  /  F");
         }
     } else {
         // Baja Buggy & generic framework vehicles (capability-aware badges for third-party mods)
@@ -434,7 +466,7 @@ inline void build_vehicle_hud_model(
                        v.controls.reverse_gear ? VfHudBadgeTone::Warn : VfHudBadgeTone::Normal);
         } else {
             const char* gear_val = v.controls.reverse_gear ? "REV" : (v.controls.low_range ? "LOW" : "DRIVE");
-            add_status("GEAR", gear_val, use_gamepad_prompts ? "D-Up" : "Shift",
+            add_status("GEAR", gear_val, use_gamepad_prompts ? "D-Up" : "LShift",
                        v.controls.reverse_gear ? VfHudBadgeTone::Warn : VfHudBadgeTone::Normal);
         }
 
@@ -460,7 +492,7 @@ inline void build_vehicle_hud_model(
             char tyre_val[28]{};
             hud_append_u32(tyre_val, sizeof(tyre_val), kpa);
             hud_append(tyre_val, sizeof(tyre_val), " kPa");
-            add_status("TYRES", tyre_val, use_gamepad_prompts ? "Y" : "P", VfHudBadgeTone::Normal);
+            add_status("TYRES", tyre_val, use_gamepad_prompts ? "LB+A" : "P", VfHudBadgeTone::Normal);
         }
 
         add_status("BRAKE", brake_set ? "HOLD" : "released",
@@ -470,19 +502,22 @@ inline void build_vehicle_hud_model(
         cstr_copy(out.controls_title, sizeof(out.controls_title),
                   use_gamepad_prompts ? "CONTROLS  [PAD]" : "CONTROLS  [KB+M]");
         if (use_gamepad_prompts) {
-            add_ctrl("Drive / Steer",  "RT LT / LS");
-            add_ctrl("Look Camera",    "RS");
-            add_ctrl("Handbrake",      "B  /  D-Left");
-            add_ctrl("Winch / Horn",   "X  /  D-Right");
-            add_ctrl("Cam / Recenter", "RS / LS Clk");
-            add_ctrl("Lights / Tyre",  "RB  /  Y");
+            add_ctrl("Drive / Steer",     "RT LT / LS");
+            add_ctrl("Look / Recenter",   "RS / LS Clk");
+            add_ctrl("Low Range / Brake", "D-Up / B, D-L");
+            add_ctrl("Winch / Reel",      "X / LB+D-U/D");
+            add_ctrl("Lights / Lightbar", "RB / LB+RB");
+            add_ctrl("Tyre / Horn",       "LB+A / D-Right");
+            add_ctrl("Camera / Exit",     "RS Clk / Y");
+            add_ctrl("Toggle HUD",        "Back");
         } else {
-            add_ctrl("Drive / Steer",  "W S  /  A D");
-            add_ctrl("Handbrake",      "Space");
-            add_ctrl("Winch / Reel",   "V  /  R T");
-            add_ctrl("Camera / Exit",  "C  /  F");
-            add_ctrl("Lights / Bar",   "L  /  B");
-            add_ctrl("Tyre / Horn",    "P  /  M");
+            add_ctrl("Drive / Steer",     "W S / A D");
+            add_ctrl("Low Range / Brake", "LShift / Space");
+            add_ctrl("Winch / Reel",      "V / R T");
+            add_ctrl("Lights / Lightbar", "L / B");
+            add_ctrl("Tyre / Horn",       "P / M");
+            add_ctrl("Camera / Exit",     "C / F");
+            add_ctrl("Toggle HUD",        "H");
         }
     }
 }
@@ -720,7 +755,7 @@ inline void draw_dozer_style_hud(
             max_act_w = maxf(max_act_w, text_w(vm.controls[i].action));
             max_key_w = maxf(max_key_w, text_w(vm.controls[i].keycap) + (key_pad_x * 2.0f + 2.0f * ui_s));
         }
-        const char* hide_hint = "[H]";
+        const char* hide_hint = cstr_contains_ci(vm.controls_title, "PAD") ? "[Back]" : "[H]";
         const float hdr_need = text_w(vm.controls_title) + 16.0f * ui_s + text_w(hide_hint);
         const float body_need = max_act_w + 18.0f * ui_s + max_key_w;
         const float raw_cw = maxf(268.0f * ui_s, maxf(hdr_need, body_need) + pad * 2.0f);
