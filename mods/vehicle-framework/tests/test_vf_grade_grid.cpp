@@ -40,6 +40,14 @@ void require_true(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) require_true((expr), #expr, __LINE__)
 
+constexpr GradeLookupOffsets kBuild27267753Offsets{
+    0x1610u,  // off_world_grade_areas
+    0x1710u,  // off_world_grade_surfaces
+    0x1A10u,  // off_world_grade_revision
+    0x1A3Cu,  // off_world_grade_cfg
+    0x119D4u, // off_world_on_grade_tol
+};
+
 constexpr GradeLookupOffsets kBuild27184849Offsets{
     0x1640u,  // off_world_grade_areas
     0x1740u,  // off_world_grade_surfaces
@@ -386,7 +394,19 @@ void test_tolerance_clamping_and_cut_fill_signs() {
     std::vector<DtGradeStick> s = {{0.0f, 0.0f, 10.0f, 9.5f, 0, 1u}};
     w.bind_area_sticks(0u, 0u, s);
 
-    // Build 27140130 offset (0x11574) works identically to Build 27184849 (0x11750).
+    // Build 27267753 (0x1610..0x119D4) & Build 27140130 (0x11574) offsets work identically to Build 27184849 (0x11750).
+    {
+        MockWorld w_staging{};
+        w_staging.set_on_grade_tol(0.09f, kBuild27267753Offsets);
+        CHECK(std::fabs(safe_read_on_grade_tol(w_staging.mem, kBuild27267753Offsets) - 0.09f) < 1e-6f);
+        w_staging.set_grade_step(0.15f, kBuild27267753Offsets);
+        CHECK(std::fabs(safe_read_grade_step_m(w_staging.mem, kBuild27267753Offsets) - 0.15f) < 1e-6f);
+        w_staging.set_revision(77u, kBuild27267753Offsets);
+        w_staging.bind_area_sticks(2u, 1u, s, kBuild27267753Offsets);
+        uint32_t staging_rev = 0u;
+        CHECK(safe_world_has_any_grade_sticks(w_staging.mem, kBuild27267753Offsets, &staging_rev));
+        CHECK(staging_rev == 77u);
+    }
     w.set_on_grade_tol(0.08f, kBuild27140130Offsets);
     CHECK(std::fabs(safe_read_on_grade_tol(w.mem, kBuild27140130Offsets) - 0.08f) < 1e-6f);
 

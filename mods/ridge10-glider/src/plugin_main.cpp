@@ -1,7 +1,7 @@
 /* Dirt Town RIDGE 10 Hang Glider — Standalone Non-Vehicle Ability Plugin (ridge10_glider.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590, Builds 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
+ * Targets Steam App 5275590, Builds 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  *
  * Non-vehicle design:
  *   - Reads Dirt Town's resolved native WalkerInput (player.jump, player.walk_fwd, player.walk_side,
@@ -99,6 +99,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 constexpr char kLogTag[] = "ridge10";
@@ -127,9 +128,9 @@ struct GliderBuildTable {
     uint32_t get_settings;
     uint32_t off_settings_volume;
     uint32_t menu_open_flag;
-    uint32_t sdl_thunk_delta;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
-    uint32_t imgui_delta;
+    int32_t imgui_delta;
     uint32_t ui_draw_label;
     uint32_t ui_paper_button;
     uint32_t update_camera_site;
@@ -176,11 +177,26 @@ struct GliderBuildTable {
     uint32_t renderer_tail_delta;
 };
 
+constexpr GliderBuildTable kBuild27267753 = {
+    0xB92204u, 0xC1A0E0u, 0xC1B030u, 0x3BD800u, 0x3BDE20u, 0x15CBEA0u, 0x4EB130u, 0x3C1930u,
+    0x1B6D900u, 0x1B7F4B0u,
+    0x6F6870u, 0xA7DF40u, 0x14u, 0x1B7F450u,
+    -0x53AE0, 0x8AE20u, -0x53940, 0x1225B40u, 0x124CF30u,
+    0x869676u, 0x8517E0u, 0xBB3EC4u, 0xB997B0u,
+    {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
+    0x10C2CBFu, 0xCCF100u, 0x10C2CC7u, 0xCD1500u,
+    0x10C4140u, 0xD98070u, 0x10C2EA8u, 0xC438C0u,
+    0xC43AD2u, 0x4F49A0u, 0x4F7B76u, 0x4F33F0u, 0xC43B1Cu,
+    0x49E0u, 0x12630u, 0x15680u, 0x15750u, 0x15958u, 0x15B3Cu, 0x15B40u, 0x15B50u, 0x15BF4u, 0x15BF8u, 0x15D48u,
+    0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
+    0x60u,
+};
+
 constexpr GliderBuildTable kBuild27184849 = {
     0xC0B044u, 0xC966A0u, 0xC97550u, 0x2FFFA0u, 0x3005C0u, 0x1692B20u, 0x44CE70u, 0x3040D0u,
     0x1B596A0u, 0x1B6B050u,
     0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
-    0x73200u, 0x780E0u, 0x73340u, 0x12DDBA0u, 0x1308B90u,
+    0x73200, 0x780E0u, 0x73340, 0x12DDBA0u, 0x1308B90u,
     0x7C9336u, 0x7A1160u, 0xC2B051u, 0xC11570u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u}, 0x18152F0u,
     0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u,
@@ -195,7 +211,7 @@ constexpr GliderBuildTable kBuild27140130 = {
     0xBC57C4u, 0xC4E680u, 0xC4F530u, 0x2E2A20u, 0x2E3040u, 0x161F7E0u, 0x42A9B0u, 0x2E6B50u,
     0x1AE1680u, 0x1AF2EF0u,
     0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
-    0x0u, 0x0u, 0x0u, 0x126B6E0u, 0x1296150u,
+    0, 0x0u, 0, 0x126B6E0u, 0x1296150u,
     0x797EE4u, 0x7726A0u, 0xBE46F7u, 0xBCBC90u,
     {0x78E8F2u, 0x798BDAu, 0x7F7508u, 0x8083B3u}, 0x17A1FB0u,
     0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u,
@@ -1506,12 +1522,14 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
     }
 
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+        g_build = &kBuild27267753;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping RIDGE 10");
+        api->log(DT_LOG_WARN, kLogTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping RIDGE 10");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 

@@ -1,7 +1,7 @@
 /* Dirt Town Vehicle Framework Mod — Standalone Native Runtime Plugin (vehicle_framework.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Targets Steam App 5275590 Builds 27184849 and 27140130.
+ * Targets Steam App 5275590 Builds 27267753, 27184849, and 27140130.
  *
  * Zero non-chainable hook_jump sites — 100% composable with multiplayer-optimizations (16p),
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
@@ -116,6 +116,7 @@ struct BssStorage {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 constexpr char kLogTag[] = "vehicle-framework";
@@ -163,7 +164,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t jph_free_fn_ptr;
     uint32_t exe_aligned_alloc;
     uint32_t exe_aligned_free;
-    uint32_t sdl_thunk_delta;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t ui_draw_label;
     uint32_t ui_paper_button;
@@ -202,6 +203,9 @@ struct VehicleFrameworkBuildTable {
     uint32_t off_net_peers_begin;
     uint32_t off_net_peers_end;
     uint32_t chain_solver_entry_stride;
+    uint32_t off_chain_solver_entries;
+    uint32_t off_chain_entry_seg_lens;
+    uint32_t world_chain_stride;
     uint32_t jolt_set_active;
     uint32_t avatar_seat_sync;
     uint32_t avatar_draw_prep_site;
@@ -217,7 +221,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t walker_local2_site;
     uint32_t walker_step_target;
     uint32_t avatar_jolt_active_site;
-    uint32_t imgui_delta;
+    int32_t imgui_delta;
     uint32_t ui_slider_float;
     uint32_t phys_npq_cast_ray;
     uint32_t phys_raycast;
@@ -291,6 +295,49 @@ struct VehicleFrameworkBuildTable {
     uint32_t cab_shadow_draw_site;
 };
 
+constexpr VehicleFrameworkBuildTable kBuild27267753 = {
+    0xB92204u,
+    0xC1A0E0u, 0xC1B030u, 0x6F6870u, 0xA7DF40u, 0x14u,
+    0x869676u, 0x8517E0u,
+    0xBB3EC4u, 0xB997B0u, 0x60u,
+    {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
+    0x41AF7Eu, 0x417A90u,
+    {0xB0E11Fu, 0xB0F864u, 0xB17BD0u, 0xB1899Au}, 0x1178610u,
+    0x872619u, 0x123A240u, 0x123E427u,
+    {0xB23183u, 0xB231F1u, 0u}, 0xB165E0u,
+    0xD402DCu, 0xD3F930u,
+    0xD13DD0u, 4u, {0xD27C4Eu, 0xD27DCFu, 0xD27EBDu, 0xD2905Du},
+    0xD43790u, {0xD4428Cu, 0xD4472Cu, 0xD463B9u, 0xD463CFu, 0xD47427u, 0xD4743Eu, 0xD4CF1Au, 0xD4D8C7u, 0xD51590u, 0u},
+    0x3B8460u, 0x3B9D40u, 0x3BA830u, 0x3BFDE0u, 0x3C5BC0u,
+    0x16418E0u, 0x19325D0u, 0x19084D0u,
+    0x1D5AB50u, 0x1D5AA80u, 0x1D59FC0u,
+    0x1B55210u, 0x1B55130u,
+    -0x53AE0, 0x8AE20u,
+    0x1225B40u, 0x124CF30u, 0x171B080u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1715D70u,
+    0x173CAD0u, 0x17493F0u, 0x1749880u, 0x17AB450u, 0x124AF80u, 0x124BE40u, 0x1225CF0u, 0x1715B80u,
+    0x17120A0u, 0x1715B10u, 0x1B7F450u, 0xFE5D40u, 0x5CB0u,
+    0x49E0u, 0x110D0u, 0x15BF4u, 0x11628u,
+    0x12630u, 0x15680u, 0x15750u, 0x15B3Cu, 0x15B40u, 0x15BF8u, 0x71C0u, 0xFC0u, 0x10A0u, 0x1160u,
+    0x1440u, 0x1448u, 0x5C0u, 0xB8u, 0x1C0u, 0x420u,
+    0x3BD800u, 0x4EB130u,
+    0x10C2CBFu, 0xCCF100u, 0x10C2CC7u, 0xCD1500u, 0x10C4140u, 0xD98070u,
+    0x10C2EA8u, 0xC438C0u, 0xC43AD2u, 0x4F49A0u, 0x4F7B76u, 0x4F33F0u, 0xC43B1Cu,
+    -0x53940, 0x124E670u, 0x15E5770u, 0x3C0EB0u,
+    0x3970u, 0x162EAu, 0x163C8u, 0x7FFAB0u, 0x816B30u, 0x1160870u, 0x1941DF0u, 0xC7C1F0u,
+    0x1B6D900u, 0x1B7F4B0u, 0x1738u,
+    0x10C63A9u, 0x12A3BE0u, 0x129DA20u, 0x129D1C0u, 0x4A50u, 0x16678u, 0x26768u, 0x15B50u,
+    0x3BDE20u, 0x15CBEA0u,
+    0x15CC4E0u, 0x15CDAE0u, 0x15CFC50u, 0x15D0690u,
+    0x15D1160u, 0x15D1520u, 0x15D4230u, 0x15D4780u, 0x1625DD0u,
+    0xBB192Du, 0xB8F0D0u, 0x9068u, 0x90D0u,
+    0x10AC8u, 0x10990u, 0x1135660u, 0x1136380u, 0x1129F80u, 0x11292A0u,
+    0x15D48u,
+    0x11B463Du, 0x11A4260u, 0x11A4818u, 0x11A49A7u, 0x11A4E17u,
+    0x11AAD0Du, 0x1226680u, 0x11C1156u, 0x125CD40u, 0x11B4CD0u, 0x1EE80u,
+    0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
+    0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
+};
+
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0xC0B044u,
     0xC966A0u, 0xC97550u, 0x647610u, 0xA22CB0u, 0x14u,
@@ -308,17 +355,17 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x1708560u, 0x195DC90u, 0x1933B90u,
     0x1D5DA60u, 0x1D5D990u, 0x1D5CF60u,
     0x1B43CD0u, 0x1B43BF0u,
-    0x73200u, 0x780E0u,
+    0x73200, 0x780E0u,
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x17DC9F0u,
     0x1803750u, 0x1810070u, 0x1810500u, 0x18720D0u, 0x1306BF0u, 0x1307AC0u, 0x12DDD50u, 0x17DC800u,
     0x17D8D20u, 0x17DC790u, 0x1B6AFF0u, 0x1063CC0u, 0x5B60u,
     0x48C0u, 0x10E70u, 0x153B4u, 0x113A8u,
     0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B8u, 0x6F80u, 0xDA0u, 0xE80u, 0xF40u,
-    0x1440u, 0x1448u, 0xBE0u,
+    0x1440u, 0x1448u, 0xBE0u, 0xA0u, 0x178u, 0x3A0u,
     0x2FFFA0u, 0x44CE70u,
     0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u, 0x1152FF7u, 0xE06A80u,
     0x1152343u, 0xCBE030u, 0xCBE242u, 0x456370u, 0x459596u, 0x454E00u, 0xCBE28Cu,
-    0x73340u, 0x130A2C0u, 0x16AC3F0u, 0x303650u,
+    0x73340, 0x130A2C0u, 0x16AC3F0u, 0x303650u,
     0x3850u, 0x15A8Au, 0x15B68u, 0x750230u, 0x766470u, 0x1201370u, 0x19663A0u, 0xCE66F0u,
     0x1B596A0u, 0x1B6B050u, 0x1518u,
     0x115561Fu, 0x13622A0u, 0x135BC20u, 0x135B3C0u, 0x4930u, 0x15E18u, 0x25748u, 0x15300u,
@@ -351,17 +398,17 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x1695220u, 0x18E9350u, 0x18BF250u,
     0x1CDC5C0u, 0x1CDC4F0u, 0x1CDBAC0u,
     0x1ACC650u, 0x1ACC570u,
-    0x0u, 0x0u,
+    0, 0x0u,
     0x126B6E0u, 0x1296150u, 0x176E9C0u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x17696B0u,
     0x1790410u, 0x179CD30u, 0x179D1C0u, 0x17FED90u, 0x12941B0u, 0x1295080u, 0x126B890u, 0x17694C0u,
     0x17659E0u, 0x1769450u, 0x1AF2E90u, 0x0u, 0x0u,
     0x4890u, 0x10CD0u, 0x15134u, 0x11168u,
     0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15138u, 0x6F60u, 0xD80u, 0xE60u, 0xF20u,
-    0x1418u, 0x1420u, 0xBC0u,
+    0x1418u, 0x1420u, 0xBC0u, 0xA0u, 0x178u, 0x3A0u,
     0x2E2A20u, 0x42A9B0u,
     0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u, 0x10F4C2Au, 0xDB3E00u,
     0x10F3F60u, 0xC74C30u, 0xC74E32u, 0x433EB0u, 0x4370D6u, 0x432940u, 0xC74E7Cu,
-    0x0u, 0x1297880u, 0x16390B0u, 0x2E60D0u,
+    0, 0x1297880u, 0x16390B0u, 0x2E60D0u,
     0x3830u, 0x157EAu, 0x158C8u, 0x71F470u, 0x7355B0u, 0x119FE30u, 0x18F1960u, 0xC9AA30u,
     0x1AE1680u, 0x1AF2EF0u, 0x14F8u,
     0x10F6F38u, 0x12EF260u, 0x12E8BE0u, 0x12E8380u, 0x4900u, 0x15A78u, 0x250C8u, 0x15080u,
@@ -2133,19 +2180,20 @@ void apply_live_chain_solver_forces(void* world) {
     const auto* chains = reinterpret_cast<const DtRawVec<const uint8_t>*>(
         static_cast<const uint8_t*>(world) + g_build->off_world_chains);
     if (!chains->begin || chains->end <= chains->begin) return;
-    const uint8_t* entries_begin = *reinterpret_cast<const uint8_t* const*>(solver + 0xA0);
-    const uint8_t* entries_end = *reinterpret_cast<const uint8_t* const*>(solver + 0xA8);
+    const uint8_t* entries_begin = *reinterpret_cast<const uint8_t* const*>(solver + g_build->off_chain_solver_entries);
+    const uint8_t* entries_end = *reinterpret_cast<const uint8_t* const*>(solver + g_build->off_chain_solver_entries + 8u);
     if (!entries_begin || entries_end <= entries_begin) return;
     const size_t entry_stride = g_build->chain_solver_entry_stride;
     const size_t num_entries = static_cast<size_t>(entries_end - entries_begin) / entry_stride;
+    const size_t chain_stride = g_build->world_chain_stride;
 
-    for (const uint8_t* ln = chains->begin; ln + 0x3A0u <= chains->end; ln += 0x3A0u) {
+    for (const uint8_t* ln = chains->begin; ln + chain_stride <= chains->end; ln += chain_stride) {
         const int32_t solver_id = *reinterpret_cast<const int32_t*>(ln + 0xCC);
         if (solver_id < 0 || static_cast<size_t>(solver_id) >= num_entries) continue;
         const uint8_t* se = entries_begin + static_cast<size_t>(solver_id) * entry_stride;
         const float rest_len = *reinterpret_cast<const float*>(se + 0x04);
-        const auto* seg_begin = *reinterpret_cast<const double* const*>(se + 0x178);
-        const auto* seg_end = *reinterpret_cast<const double* const*>(se + 0x180);
+        const auto* seg_begin = *reinterpret_cast<const double* const*>(se + g_build->off_chain_entry_seg_lens);
+        const auto* seg_end = *reinterpret_cast<const double* const*>(se + g_build->off_chain_entry_seg_lens + 8u);
         double cur_len = 0.0;
         if (seg_begin && seg_end > seg_begin) {
             for (const double* p = seg_begin; p < seg_end; ++p) cur_len += *p;
@@ -7290,7 +7338,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27267753Sha)) {
+        g_build = &kBuild27267753;
+    } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;
     } else if (api->exe_sha256 && dt_vf::cstr_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
@@ -7643,9 +7693,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         reinterpret_cast<void*>(&hook_chain_validate<9>),
     };
     for (size_t i = 0; i < 10u; ++i) {
-        rc = api->hook_call(g_build->chain_validate_sites[i], g_build->chain_validate_target,
-                            val_hooks[i], &g_orig_chain_validate[i]);
-        if (rc != DT_MOD_OK) return rc;
+        if (g_build->chain_validate_sites[i] != 0u) {
+            rc = api->hook_call(g_build->chain_validate_sites[i], g_build->chain_validate_target,
+                                val_hooks[i], &g_orig_chain_validate[i]);
+            if (rc != DT_MOD_OK) return rc;
+        }
     }
 
     rc = api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd,
