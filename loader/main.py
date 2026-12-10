@@ -8,8 +8,12 @@ under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, is_dataclass
+import inspect
+import json
 from pathlib import Path
 import sys
+from typing import Any, Sequence
 
 LOADER_DIR = Path(__file__).resolve().parent
 if str(LOADER_DIR) not in sys.path:
@@ -35,6 +39,25 @@ from core import (  # noqa: E402
     uninstall_from_steam,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
+try:
+    from packs import (  # noqa: E402
+        PACK_ZIP_SUFFIX,
+        PRESET_FILE_SUFFIX,
+        SHARE_CODE_PREFIX,
+        apply_pack_import,
+        default_pack_filename,
+        export_pack_zip,
+        export_preset_json,
+        export_share_code,
+        inspect_pack,
+        is_pack_file,
+        is_share_code,
+    )
+    _PACKS_AVAILABLE = True
+except ModuleNotFoundError as _packs_import_err:
+    if _packs_import_err.name != "packs":
+        raise
+    _PACKS_AVAILABLE = False
 import steam  # noqa: E402
 
 
@@ -86,35 +109,491 @@ def run_smoke_test(kit_dir: Path, data_dir: Path, backend: str) -> int:
     raise ValueError(f"Unsupported UI backend: {backend}")
 
 
-def run_gui(kit_dir: Path, data_dir: Path, backend: str) -> int:
+def _require_packs() -> None:
+    if not _PACKS_AVAILABLE:
+        raise ValueError("Mod pack support (loader/packs.py) is not available.")
+
+
+def _default_enabled_mods(mods, kit_dir: Path):
+    chosen = []
+    for mod in mods:
+        if default_enabled_for_mod(mod, kit_dir, chosen, available_mods=mods):
+            chosen.append(mod)
+    valid_ids, _ = reconcile_mod_selection(mods, {m.id for m in chosen})
+    return [m for m in mods if m.id in valid_ids]
+
+
+def _format_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.2f} MiB"
+
+
+def _mod_id_label(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    mod_id = getattr(item, "id", None)
+    if mod_id:
+        return str(mod_id)
+    return str(item)
+
+
+def _parse_pack_source(raw: str) -> Path | str:
+    text = raw.strip()
+    if is_share_code(text):
+        return text
+    return Path(raw).expanduser()
+
+
+def _detect_game_build_and_branch(
+    game_dir: Path | None,
+    kit_dir: Path,
+    profile_dir: Path | None = None,
+    *,
+    require_exe: bool = False,
+) -> tuple[str, str]:
+    if game_dir is None:
+        return "", ""
+    resolved = game_dir.expanduser()
+    if not require_exe:
+        if not resolved.is_dir():
+            raise ValueError(f"Game folder not found: {resolved}")
+        if not (resolved / "dirttown.exe").is_file():
+            branch, manifest_build = steam.detect_steam_branch(resolved)
+            return manifest_build or "", branch or ""
+    st = inspect_game(
+        resolved,
+        kit_dir,
+        LOADER_DIR,
+        check_all_files=False,
+        profile_dir=profile_dir.expanduser() if profile_dir else None,
+    )
+    build = st.build_id if st.build_id and st.build_id != "unknown" else (st.steam_manifest_build or "")
+    branch = st.steam_branch or ""
+    return build, branch
+
+
+def _resolve_pack_export_inputs(
+    args: argparse.Namespace,
+    mods,
+    kit_dir: Path,
+    data_dir: Path,
+    *,
+    allow_default_name: bool = False,
+) -> tuple[str, list[str], list[str] | None, list[str] | None]:
+    if args.profile and args.mod:
+        raise ValueError("Use either --profile or --mod, not both.")
+    if args.profile:
+        profiles = load_profiles(data_dir)
+        if args.profile not in profiles:
+            raise ValueError(f"Profile not found: {args.profile}")
+        rec = profiles[args.profile]
+        chosen = select_mods(mods, rec["enabled_ids"])
+        enabled_ids = [m.id for m in chosen]
+        overlay_order = list(args.order) if args.order else (list(rec.get("overlay_order") or ()) or None)
+        chainload_dlls = list(args.chainload) if args.chainload else (list(rec.get("chainload_dlls") or ()) or None)
+        pack_name = (args.name or "").strip() or args.profile
+        return pack_name, enabled_ids, overlay_order, chainload_dlls
+
+    pack_name = (args.name or "").strip()
+    if not pack_name:
+        if allow_default_name:
+            pack_name = "Dirt Town Mod Pack"
+        else:
+            raise ValueError("--name is required unless --profile is specified.")
+
+    if args.mod:
+        chosen = select_mods(mods, args.mod)
+    else:
+        chosen = _default_enabled_mods(mods, kit_dir)
+    enabled_ids = [m.id for m in chosen]
+    overlay_order = list(args.order) if args.order else (load_overlay_order(data_dir) or None)
+    chainload_dlls = list(args.chainload) if args.chainload else None
+    return pack_name, enabled_ids, overlay_order, chainload_dlls
+
+
+def _serialize_json_item(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return _serialize_json_item(asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _serialize_json_item(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_serialize_json_item(v) for v in value]
+    return value
+
+
+def _pack_inspection_to_dict(insp: Any) -> dict[str, Any]:
+    mods_payload = []
+    for mi in insp.mods:
+        entry = mi.entry
+        mods_payload.append({
+            "id": entry.id,
+            "name": entry.name,
+            "version": entry.version,
+            "kind": entry.kind,
+            "multiplayer_scope": entry.multiplayer_scope,
+            "content_sha256": entry.content_sha256,
+            "bundled": bool(entry.bundled),
+            "contains_dll": bool(mi.contains_dll or entry.contains_dll),
+            "source_hint": entry.source_hint,
+            "needs_provider": bool(entry.needs_provider),
+            "status": mi.status,
+            "local_version": mi.local_version,
+            "local_sha256": mi.local_sha256,
+            "local_from_kit": bool(mi.local_from_kit),
+            "overwrite_risk": bool(mi.overwrite_risk),
+            "bundled_bytes": int(mi.bundled_bytes),
+        })
+    return {
+        "source_kind": insp.source_kind,
+        "source_label": str(insp.source_label),
+        "mode": insp.mode,
+        "name": insp.name,
+        "description": insp.description,
+        "author": insp.author,
+        "created_utc": insp.created_utc,
+        "loader_version": insp.loader_version,
+        "game_build": insp.game_build,
+        "steam_branch": insp.steam_branch,
+        "scope_filter": insp.scope_filter,
+        "overlay_order": list(insp.overlay_order),
+        "chainload_dlls": list(insp.chainload_dlls),
+        "mods": mods_payload,
+        "config_count": len(insp.configs),
+        "configs": _serialize_json_item(insp.configs),
+        "dll_mod_ids": list(insp.dll_mod_ids),
+        "solo_only_ids": list(insp.solo_only_ids),
+        "provider_mod_ids": list(insp.provider_mod_ids),
+        "warnings": list(insp.warnings),
+    }
+
+
+def _print_pack_export_summary(res: Any) -> None:
+    if res.share_code and res.out_path is None:
+        print(f"Exported mod pack share code: {res.name}")
+    else:
+        print(f"Exported mod pack: {res.name}")
+    print(f"Mode      : {res.mode}")
+    if res.out_path is not None:
+        print(f"Output    : {res.out_path} ({_format_bytes(res.total_bytes)})")
+    print(
+        f"Mods      : {res.mod_count} included "
+        f"({res.bundled_mod_count} bundled, {len(res.excluded_mod_ids)} excluded)"
+    )
+    if res.excluded_mod_ids:
+        print(f"Excluded  : {', '.join(res.excluded_mod_ids)}")
+    print(f"Configs   : {res.config_count}")
+    if res.share_code:
+        print("Share code:")
+        print(res.share_code)
+    for warning in res.warnings:
+        print(f"Warning   : {warning}")
+
+
+def _print_pack_inspection(insp: Any) -> None:
+    print(f"Pack       : {insp.name} [{insp.mode}]")
+    print(f"Source     : {insp.source_label} ({insp.source_kind})")
+    if insp.author:
+        print(f"Author     : {insp.author}")
+    if insp.description:
+        print(f"Description: {insp.description}")
+    print(f"Game build : {insp.game_build or 'unspecified'} (branch: {insp.steam_branch or 'unspecified'})")
+    if insp.scope_filter:
+        print(f"Scope      : {insp.scope_filter}")
+    if insp.overlay_order:
+        print(f"Overlay ord: {', '.join(insp.overlay_order)}")
+    if insp.chainload_dlls:
+        print(f"Chainload  : {', '.join(insp.chainload_dlls)}")
+    print(f"Configs    : {len(insp.configs)}")
+    if insp.dll_mod_ids:
+        print(f"DLL mods   : {', '.join(insp.dll_mod_ids)}")
+    if insp.provider_mod_ids:
+        print(f"Providers  : {', '.join(insp.provider_mod_ids)}")
+    if insp.solo_only_ids:
+        print(f"Solo/unsync: {', '.join(insp.solo_only_ids)}")
+    print(f"Mods ({len(insp.mods)}):")
+    for mi in insp.mods:
+        entry = mi.entry
+        dll_tag = " [DLL]" if (mi.contains_dll or entry.contains_dll) else ""
+        ver_text = f"v{entry.version}" if entry.version else "v?"
+        if mi.status == "version_mismatch" and mi.local_version:
+            ver_text += f" (local v{mi.local_version})"
+        print(
+            f"  {entry.id}\t[{mi.status}]\t[{entry.kind}]\t[{entry.multiplayer_scope}]"
+            f"{dll_tag}\t{entry.name}\t{ver_text}"
+        )
+        if mi.status == "missing" and entry.source_hint:
+            print(f"    Source hint: {entry.source_hint}")
+    for warning in insp.warnings:
+        print(f"Warning    : {warning}")
+
+
+def _print_pack_import_result(res: Any) -> None:
+    imported_ids = [_mod_id_label(item) for item in res.imported_mods]
+    configs_list = [str(item) for item in res.configs_written]
+    print(f"Imported mod pack into profile '{res.profile_name}' [{res.mode}]")
+    print(f"  Enabled mods   : {', '.join(res.enabled_ids) if res.enabled_ids else 'none'}")
+    print(f"  Imported mods  : {', '.join(imported_ids) if imported_ids else 'none'}")
+    print(f"  Exact matches  : {', '.join(res.exact_match_ids) if res.exact_match_ids else 'none'}")
+    if res.skipped_existing_ids:
+        print(f"  Skipped exist. : {', '.join(res.skipped_existing_ids)}")
+    print(f"  Mismatches     : {', '.join(res.mismatched_ids) if res.mismatched_ids else 'none'}")
+    print(f"  Missing mods   : {', '.join(res.missing_ids) if res.missing_ids else 'none'}")
+    if res.overlay_order:
+        print(f"  Overlay order  : {', '.join(res.overlay_order)}")
+    if res.chainload_dlls:
+        print(f"  Chainload DLLs : {', '.join(res.chainload_dlls)}")
+    cfg_detail = f" ({', '.join(configs_list)})" if configs_list else ""
+    print(f"  Configs written: {len(configs_list)}{cfg_detail}")
+    for warning in res.warnings:
+        print(f"  Warning        : {warning}")
+
+
+def _handle_pack_export(
+    args: argparse.Namespace,
+    kit_dir: Path,
+    data_dir: Path,
+    *,
+    force_mode: str | None = None,
+    raw_code: bool = False,
+) -> int:
+    _require_packs()
+    mods = discover_mods(kit_dir, data_dir)
+    mode = force_mode or args.mode
+    pack_name, enabled_ids, overlay_order, chainload_dlls = _resolve_pack_export_inputs(
+        args,
+        mods,
+        kit_dir,
+        data_dir,
+        allow_default_name=(force_mode == "code"),
+    )
+    game_dir = args.game.expanduser() if args.game else None
+    profile_dir = args.profile_dir.expanduser() if args.profile_dir else None
+    game_build, steam_branch = _detect_game_build_and_branch(
+        game_dir, kit_dir, profile_dir=profile_dir, require_exe=False
+    )
+
+    common_kwargs = {
+        "overlay_order": overlay_order,
+        "chainload_dlls": chainload_dlls,
+        "coop_only": args.coop_only,
+        "include_configs": args.include_configs,
+        "game_dir": game_dir,
+        "profile_dir": profile_dir,
+        "kit_dir": kit_dir,
+        "data_dir": data_dir,
+        "game_build": game_build,
+        "steam_branch": steam_branch,
+        "description": args.description,
+        "author": args.author,
+    }
+    if mode == "zip":
+        out_path = (
+            args.out.expanduser()
+            if args.out
+            else Path.cwd() / default_pack_filename(pack_name, bundled=True)
+        )
+        res = export_pack_zip(
+            out_path,
+            pack_name,
+            mods,
+            enabled_ids,
+            omit_media=not args.include_media,
+            **common_kwargs,
+        )
+    elif mode == "preset":
+        out_path = (
+            args.out.expanduser()
+            if args.out
+            else Path.cwd() / default_pack_filename(pack_name, bundled=False)
+        )
+        res = export_preset_json(out_path, pack_name, mods, enabled_ids, **common_kwargs)
+    elif mode == "code":
+        res = export_share_code(pack_name, mods, enabled_ids, **common_kwargs)
+        if getattr(args, "out", None):
+            out_file = args.out.expanduser()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(res.share_code + "\n", encoding="utf-8")
+    else:
+        raise ValueError(f"Unsupported pack export mode: {mode}")
+
+    if raw_code:
+        print(res.share_code)
+    else:
+        _print_pack_export_summary(res)
+    return 0
+
+
+def _handle_pack_inspect(args: argparse.Namespace, kit_dir: Path, data_dir: Path) -> int:
+    _require_packs()
+    src = _parse_pack_source(args.source)
+    current_build, _ = _detect_game_build_and_branch(
+        args.game,
+        kit_dir,
+        profile_dir=args.profile_dir,
+        require_exe=True,
+    )
+    insp = inspect_pack(src, kit_dir, data_dir, current_game_build=current_build)
+    if args.as_json:
+        print(json.dumps(_pack_inspection_to_dict(insp), indent=2, default=str))
+    else:
+        _print_pack_inspection(insp)
+    return 0
+
+
+def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path) -> int:
+    _require_packs()
+    if args.apply and not args.game:
+        raise ValueError("--apply requires --game PATH.")
+    providers = parse_provider_args(args.provider) if args.apply else {}
+    src = _parse_pack_source(args.source)
+    game_dir = args.game.expanduser() if args.game else None
+    profile_dir = args.profile_dir.expanduser() if args.profile_dir else None
+    selected_mod_ids = list(args.mod) if args.mod else None
+
+    res = apply_pack_import(
+        src,
+        kit_dir,
+        data_dir,
+        profile_name=args.profile_name,
+        overwrite_profile=args.overwrite_profile,
+        include_client_only=not args.coop_only,
+        overwrite_existing=args.overwrite_mods,
+        import_configs=args.import_configs,
+        selected_mod_ids=selected_mod_ids,
+        game_dir=game_dir,
+        profile_dir=profile_dir,
+    )
+    _print_pack_import_result(res)
+
+    if args.apply:
+        mods = discover_mods(kit_dir, data_dir)
+        by_id = {m.id for m in mods}
+        unavailable = [mid for mid in res.enabled_ids if mid not in by_id]
+        if unavailable:
+            raise ValueError(
+                f"Cannot --apply profile '{res.profile_name}': missing mod(s) not installed locally: "
+                f"{', '.join(unavailable)}"
+            )
+        chosen = select_mods(mods, list(res.enabled_ids))
+        if args.ngx:
+            providers["ngx"] = args.ngx
+        if args.fsr:
+            providers["fsr"] = args.fsr
+        state = deploy_to_steam(
+            game_dir,
+            chosen,
+            kit_dir,
+            data_dir,
+            LOADER_DIR,
+            provider_paths=providers,
+            verify_depot=not args.skip_depot_verify,
+            chainload_dlls=list(res.chainload_dlls),
+            overlay_order=list(res.overlay_order) or None,
+            profile_dir=profile_dir,
+        )
+        print(
+            f"Applied profile '{res.profile_name}' ({len(state['enabled_mods'])} mod(s) active) "
+            f"to {game_dir.resolve()}"
+        )
+        for note in state.get("warnings", ()):
+            print(f"Notice     : {note}")
+    return 0
+
+
+def _call_gui_runner(
+    runner,
+    kit_dir: Path,
+    data_dir: Path,
+    loader_dir: Path,
+    initial_paths: Sequence[Path] | None = None,
+) -> int:
+    paths = [Path(p).expanduser() for p in (initial_paths or ())]
+    if paths:
+        # Forward initial_paths only when the GUI runner declares it (or **kwargs)
+        # so older 3-argument run(kit_dir, data_dir, loader_dir) signatures keep working.
+        sig = inspect.signature(runner)
+        accepts_initial = "initial_paths" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+        if accepts_initial:
+            return runner(kit_dir, data_dir, loader_dir, initial_paths=paths)
+    return runner(kit_dir, data_dir, loader_dir)
+
+
+def run_gui(
+    kit_dir: Path,
+    data_dir: Path,
+    backend: str,
+    initial_paths: Sequence[Path] | None = None,
+) -> int:
     if backend in ("auto", "qt"):
         try:
             from ui import run as run_qt
 
-            return run_qt(kit_dir, data_dir, LOADER_DIR)
+            return _call_gui_runner(run_qt, kit_dir, data_dir, LOADER_DIR, initial_paths=initial_paths)
         except ImportError:
             if backend == "qt":
                 raise
     if backend in ("auto", "tk"):
         from ui_tk import run as run_tk
 
-        return run_tk(kit_dir, data_dir, LOADER_DIR)
+        return _call_gui_runner(run_tk, kit_dir, data_dir, LOADER_DIR, initial_paths=initial_paths)
     raise ValueError(f"Unsupported UI backend: {backend}")
 
 
-def main() -> int:
+def _add_common_pack_export_args(parser: argparse.ArgumentParser, *, require_name_note: bool) -> None:
+    name_help = (
+        "Pack name (required unless --profile is given, which defaults to the profile name)"
+        if require_name_note
+        else "Pack name (defaults to --profile name or 'Dirt Town Mod Pack')"
+    )
+    parser.add_argument("--name", help=name_help)
+    parser.add_argument("--profile", help="Saved profile name to export (uses its mods, overlay order, and chainload DLLs)")
+    parser.add_argument("--mod", action="append", default=[], help="Mod ID to include (repeatable)")
+    parser.add_argument("--order", action="append", default=[], help="Overlay priority order mod ID (repeatable)")
+    parser.add_argument("--chainload", action="append", default=[], help="Sibling DLL to chainload (repeatable)")
+    parser.add_argument("--coop-only", action="store_true", help="Export only all_players mods plus transitive requires")
+    parser.add_argument("--include-configs", action="store_true", help="Include privacy-scrubbed mod configs (opt-in)")
+    parser.add_argument("--game", type=Path, help="Steam Dirt Town folder (optional; records build/branch and locates configs)")
+    parser.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
+    parser.add_argument("--description", default="", help="Optional pack description")
+    parser.add_argument("--author", default="", help="Optional pack author")
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kit", type=Path, default=LOADER_DIR.parent, help="Loader root folder")
     parser.add_argument("--data", type=Path, default=default_data_dir(), help="Imported mods and settings folder")
     parser.add_argument("--ui", choices=("auto", "qt", "tk"), default="auto", help="GUI toolkit preference")
     parser.add_argument("--smoke-test", action="store_true", help="Verify runtime, manifest, and GUI startup then exit")
+    parser.add_argument(
+        "--open",
+        action="extend",
+        nargs="+",
+        type=Path,
+        default=[],
+        metavar="PATH",
+        help="Launch GUI and queue mod/pack file(s) for import (repeatable)",
+    )
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("discover", help="Find Dirt Town Steam installations")
     sub.add_parser("list", help="List available / imported mods across all supported kinds")
 
-    p_imp = sub.add_parser("import", help="Import any supported Dirt Town mod ZIP archive")
-    p_imp.add_argument("zip_path", type=Path, help="Path to a Dirt Town mod ZIP")
+    p_imp = sub.add_parser("import", help="Import any supported Dirt Town mod ZIP archive or mod pack/preset")
+    p_imp.add_argument("zip_path", type=Path, help="Path to a Dirt Town mod ZIP, .dtpack.zip, or .dtpreset.json")
+    p_imp.add_argument("--profile-name", help="Profile name to save when importing a mod pack/preset")
+    p_imp.add_argument("--overwrite-profile", action="store_true", help="Overwrite an existing saved profile when importing a pack")
+    p_imp.add_argument("--coop-only", action="store_true", help="Exclude client-only mods when importing a pack")
+    p_imp.add_argument("--overwrite", action="store_true", help="Overwrite existing local mods when importing a bundled pack")
+    p_imp.add_argument("--import-configs", action="store_true", help="Apply included privacy-scrubbed configs when importing a pack")
+    p_imp.add_argument("--game", type=Path, help="Steam Dirt Town folder (optional; used for pack build checks/configs)")
+    p_imp.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (optional; used with --import-configs)")
 
     p_stat = sub.add_parser("status", help="Inspect Steam game runtime host and active mod status")
     p_stat.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
@@ -165,6 +644,41 @@ def main() -> int:
     p_pdel = prof_sub.add_parser("delete", help="Delete a saved mod profile")
     p_pdel.add_argument("name", help="Profile name")
 
+    p_pack = sub.add_parser("pack", help="Export, inspect, and import shareable mod packs, presets, and share codes")
+    pack_sub = p_pack.add_subparsers(dest="pack_action", required=True)
+
+    p_pexp = pack_sub.add_parser("export", help="Export mods or a saved profile as a pack ZIP, preset JSON, or share code")
+    _add_common_pack_export_args(p_pexp, require_name_note=True)
+    p_pexp.add_argument("--mode", choices=("zip", "preset", "code"), default="zip", help="Export format (default: zip)")
+    p_pexp.add_argument("--out", type=Path, help="Output file path for zip/preset (defaults to current folder)")
+    p_pexp.add_argument("--include-media", action="store_true", help="Include mod media/ assets in zip packs (omitted by default)")
+
+    p_pinsp = pack_sub.add_parser("inspect", help="Inspect a mod pack ZIP, preset JSON, or DTPACK1 share code")
+    p_pinsp.add_argument("source", type=str, help="Path to a .dtpack.zip / .dtpreset.json file, or a DTPACK1:... share code")
+    p_pinsp.add_argument("--game", type=Path, help="Steam Dirt Town folder (optional; checks game build compatibility)")
+    p_pinsp.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
+    p_pinsp.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON inspection summary")
+
+    p_pimp = pack_sub.add_parser("import", help="Import a mod pack ZIP, preset JSON, or DTPACK1 share code into a profile")
+    p_pimp.add_argument("source", type=str, help="Path to a .dtpack.zip / .dtpreset.json file, or a DTPACK1:... share code")
+    p_pimp.add_argument("--profile-name", help="Name for the saved profile (defaults to pack name)")
+    p_pimp.add_argument("--overwrite-profile", action="store_true", help="Overwrite an existing saved profile with the same name")
+    p_pimp.add_argument("--coop-only", action="store_true", help="Exclude client-only mods from the imported profile")
+    p_pimp.add_argument("--overwrite-mods", action="store_true", help="Overwrite existing local mods with bundled pack copies")
+    p_pimp.add_argument("--import-configs", action="store_true", help="Also write included privacy-scrubbed mod configs")
+    p_pimp.add_argument("--mod", action="append", default=[], help="Subset filter: import only specified mod ID(s) (repeatable)")
+    p_pimp.add_argument("--game", type=Path, help="Steam Dirt Town folder (required with --apply; optional with --import-configs)")
+    p_pimp.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
+    p_pimp.add_argument("--apply", action="store_true", help="Immediately deploy the imported profile to --game after import")
+    p_pimp.add_argument("--ngx", type=Path, help="Shortcut for --provider ngx=PATH (nvngx_dlss.dll) with --apply")
+    p_pimp.add_argument("--fsr", type=Path, help="Shortcut for --provider fsr=PATH (amd_fidelityfx_upscaler_dx12.dll) with --apply")
+    p_pimp.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH with --apply")
+    p_pimp.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash with --apply")
+
+    p_pcode = pack_sub.add_parser("code", help="Generate a DTPACK1 share code (shortcut for 'pack export --mode code')")
+    _add_common_pack_export_args(p_pcode, require_name_note=False)
+    p_pcode.add_argument("--raw", action="store_true", help="Print ONLY the DTPACK1:... share code to stdout")
+
     p_ord = sub.add_parser("order", help="View or set overlay load order and check for TOML/file collisions")
     p_ord.add_argument("mod_ids", nargs="*", help="Overlay mod IDs in ascending priority order (later overrides earlier)")
     p_ord.add_argument("--profile", help="Inspect or update overlay_order inside a named profile")
@@ -178,7 +692,12 @@ def main() -> int:
     p_diag.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
     p_diag.add_argument("--out", type=Path, help="Output ZIP file path (defaults to current folder)")
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
     kit_dir = args.kit.expanduser().resolve()
     data_dir = args.data.expanduser().resolve()
 
@@ -207,14 +726,38 @@ def main() -> int:
                     artifact = mod.source_format
                 print(f"{mod.id}\t[{kind_lbl}]\t[{mp_lbl}]\t{mod.name}\tv{mod.version}\t{artifact}\tbuild {mod.steam_build_id}")
         elif args.command == "import":
-            pkg = import_mod_zip(args.zip_path, data_dir)
-            kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
-            print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}] [{pkg.multiplayer.short_label}] into {pkg.root_dir}")
-            print(f"  Co-op   : {pkg.multiplayer.label} — {pkg.multiplayer.effective_note}")
-            if pkg.summary:
-                print(f"  Summary : {pkg.summary}")
-            if pkg.requires:
-                print(f"  Requires: {', '.join(pkg.requires)}")
+            src_path = args.zip_path.expanduser()
+            if _PACKS_AVAILABLE and is_pack_file(src_path):
+                current_build, _ = _detect_game_build_and_branch(
+                    args.game,
+                    kit_dir,
+                    profile_dir=args.profile_dir,
+                    require_exe=False,
+                )
+                insp = inspect_pack(src_path, kit_dir, data_dir, current_game_build=current_build)
+                _print_pack_inspection(insp)
+                res = apply_pack_import(
+                    src_path,
+                    kit_dir,
+                    data_dir,
+                    profile_name=args.profile_name,
+                    overwrite_profile=args.overwrite_profile,
+                    include_client_only=not args.coop_only,
+                    overwrite_existing=args.overwrite,
+                    import_configs=args.import_configs,
+                    game_dir=args.game.expanduser() if args.game else None,
+                    profile_dir=args.profile_dir.expanduser() if args.profile_dir else None,
+                )
+                _print_pack_import_result(res)
+            else:
+                pkg = import_mod_zip(args.zip_path, data_dir)
+                kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
+                print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}] [{pkg.multiplayer.short_label}] into {pkg.root_dir}")
+                print(f"  Co-op   : {pkg.multiplayer.label} — {pkg.multiplayer.effective_note}")
+                if pkg.summary:
+                    print(f"  Summary : {pkg.summary}")
+                if pkg.requires:
+                    print(f"  Requires: {', '.join(pkg.requires)}")
         elif args.command == "status":
             st = inspect_game(
                 args.game, kit_dir, LOADER_DIR,
@@ -271,12 +814,7 @@ def main() -> int:
             if args.mod:
                 chosen = select_mods(mods, args.mod)
             else:
-                chosen = []
-                for mod in mods:
-                    if default_enabled_for_mod(mod, kit_dir, chosen, available_mods=mods):
-                        chosen.append(mod)
-                valid_ids, _ = reconcile_mod_selection(mods, {m.id for m in chosen})
-                chosen = [m for m in mods if m.id in valid_ids]
+                chosen = _default_enabled_mods(mods, kit_dir)
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx
@@ -362,6 +900,16 @@ def main() -> int:
                 if not delete_profile(data_dir, args.name):
                     raise ValueError(f"Profile not found: {args.name}")
                 print(f"Deleted profile '{args.name}'.")
+        elif args.command == "pack":
+            if args.pack_action == "export":
+                return _handle_pack_export(args, kit_dir, data_dir)
+            elif args.pack_action == "inspect":
+                return _handle_pack_inspect(args, kit_dir, data_dir)
+            elif args.pack_action == "import":
+                return _handle_pack_import(args, kit_dir, data_dir)
+            elif args.pack_action == "code":
+                return _handle_pack_export(args, kit_dir, data_dir, force_mode="code", raw_code=args.raw)
+            raise ValueError(f"Unsupported pack action: {args.pack_action}")
         elif args.command == "order":
             mods = discover_mods(kit_dir, data_dir)
             overlay_mods = [m for m in mods if m.kind == "overlay"]
@@ -419,7 +967,8 @@ def main() -> int:
             for finding in res.findings:
                 print(f"  {finding}")
         else:
-            return run_gui(kit_dir, data_dir, args.ui)
+            initial_paths = [p.expanduser() for p in args.open]
+            return run_gui(kit_dir, data_dir, args.ui, initial_paths=initial_paths)
     except ImportError as error:
         print(
             f"GUI toolkit unavailable ({error}). Install PySide6 or tkinter, or use CLI commands (--help).",
