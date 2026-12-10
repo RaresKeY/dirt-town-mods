@@ -15,6 +15,7 @@ import shutil
 import sys
 
 SUPPORTED_BUILDS = {
+    "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f": "27267753",
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": "27184849",
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": "27140130",
 }
