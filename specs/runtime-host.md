@@ -78,11 +78,20 @@ startup, so saved checkbox changes take effect on the next launch.
 
 ### Mod Settings usability
 
-- [ ] **Improve the in-game Mod Settings screen.** Make it easier to find a
-  mod's settings and move between sections when several mods are enabled.
-  Review section labels, grouping, and page navigation. Verify from both the
-  main and pause menus that long sections remain readable and the Close button
-  is reachable at small window sizes.
+- [ ] **Fix overlapping controls and footer in Mod Settings.** On the page
+  with Vehicle Framework and QH-400 Helicopter, the layout and audio controls
+  overlap their values, and the helicopter auto-spawn row overlaps the pager
+  and Close button. Reflow crowded rows and reserve space for the footer.
+  Verify every control and the footer are readable and clickable at small
+  window sizes from both the main menu and the pause menu.
+- [ ] **Match the in-game Mods panel layout in Mod Settings.** Use the same
+  paper-card header, row spacing, aligned controls and status values, and
+  distinct footer navigation. Group and label each mod's controls so the
+  sections are easy to find when several mods are enabled.
+- [ ] **Keep the Mods panel stationary on hover.** Give the mod detail box a
+  fixed height so switching between short and long dependency or multiplayer
+  notes cannot resize or recenter the panel. Hover across rows with different
+  amounts of detail and verify the card, pager, and Close button stay in place.
 
 ## Platform Notes
 

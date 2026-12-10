@@ -72,3 +72,16 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
 | `ScenePost` (pre-post GTAO + renderer capture) | `hook_call` (chained) | `0xC2B051 -> 0xC11570` | `0xBE46F7 -> 0xBCBC90` |
 | `ImGui::Render` (×4, frame-boundary reload) | `hook_call` (chained) | `0x7BF612`, `0x7CB05A`, `0x82FF5E`, `0x842363 -> 0x18152F0` | `0x78E8F2`, `0x798BDA`, `0x7F7508`, `0x8083B3 -> 0x17A1FB0` |
 | SDL3 GPU thunks (12 chained hooks incl. 3 DrawGPU) | `hook_sdl_thunk` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |
+
+## 7. Open work
+
+- [ ] **Investigate incorrect rendering with Full Heavy.** The issue was
+  reported on a local install and may depend on that setup. Compare the same
+  scene and game build on that install and on a clean mod setup. Check the
+  effective preset, launch overrides, active shader and material paths, and
+  any enabled graphics mods before attributing the issue to the preset.
+- [ ] **Speed up Visual Overhaul preset switching.** Measure the time from
+  choosing a preset to the first frame rendered with it, including cold and
+  repeat switches to and from Full Heavy. Profile shader reloads, atlas
+  uploads, and geometry preparation. Verify that faster switches still apply
+  the selected look and update GPU resource usage correctly.
