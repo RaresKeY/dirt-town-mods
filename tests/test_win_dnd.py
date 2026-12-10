@@ -303,10 +303,10 @@ class TestWinDnd(unittest.TestCase):
         self.assertIsNone(shell32.DragAcceptFiles.restype)
         self.assertEqual(
             shell32.DragQueryFileW.argtypes,
-            [wintypes.HDROP, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT],
+            [win_dnd.HDROP, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT],
         )
         self.assertEqual(shell32.DragQueryFileW.restype, wintypes.UINT)
-        self.assertEqual(shell32.DragFinish.argtypes, [wintypes.HDROP])
+        self.assertEqual(shell32.DragFinish.argtypes, [win_dnd.HDROP])
         self.assertIsNone(shell32.DragFinish.restype)
 
         # Verify DragAcceptFiles(top_hwnd, True) and strong references held.

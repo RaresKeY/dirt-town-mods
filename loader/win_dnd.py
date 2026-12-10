@@ -21,7 +21,10 @@ MAX_DROP_FILES = 256
 MAX_DROP_PATH_CHARS = 4096
 
 # Win32 LRESULT is signed pointer-width (LONG_PTR); ctypes.wintypes omits it.
+# ctypes.wintypes.HDROP was added in Python 3.13+; fall back to HANDLE on 3.10-3.12
+# (Win32 DECLARE_HANDLE(HDROP) is identical to HANDLE / c_void_p).
 LRESULT = ctypes.c_ssize_t
+HDROP = getattr(wintypes, "HDROP", wintypes.HANDLE)
 
 
 @dataclass
@@ -73,10 +76,10 @@ def _configure_shell32(shell32: Any) -> None:
     shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
     shell32.DragAcceptFiles.restype = None
 
-    shell32.DragQueryFileW.argtypes = [wintypes.HDROP, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+    shell32.DragQueryFileW.argtypes = [HDROP, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
     shell32.DragQueryFileW.restype = wintypes.UINT
 
-    shell32.DragFinish.argtypes = [wintypes.HDROP]
+    shell32.DragFinish.argtypes = [HDROP]
     shell32.DragFinish.restype = None
 
 

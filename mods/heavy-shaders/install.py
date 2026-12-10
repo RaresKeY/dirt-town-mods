@@ -119,6 +119,8 @@ def select_patches(patches_dir: Path, stock_shaders_dir: Path, build_id: str) ->
     for stem, variants in sorted(grouped.items()):
         stock_file = stock_shaders_dir / f"{stem}.dxil"
         if not stock_file.is_file():
+            if build_id == "27140130" and stem in {"mesh_glass_paint_fs", "mesh_glass_paint_over_fs"}:
+                continue
             raise FileNotFoundError(f"Missing stock shader: {stock_file}")
         chosen = variants.get(build_id) or variants.get(None) or next(iter(variants.values()))
         if len(variants) > 1:

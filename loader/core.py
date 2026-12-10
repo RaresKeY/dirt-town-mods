@@ -3749,6 +3749,14 @@ def _inspect_dxil_patch_file_header(path: Path) -> dict[str, object]:
     }
 
 
+# Stock shaders introduced in newer Steam builds that are absent on older depots.
+# Skip their optional .dxilpatch files cleanly when deploying onto those older builds.
+OPTIONAL_BUILD_MISSING_SHADERS: dict[str, frozenset[str]] = {
+    "27140130": frozenset({"mesh_glass_paint_fs", "mesh_glass_paint_over_fs", "water_pipe_fs"}),
+    "27184849": frozenset({"water_pipe_fs"}),
+}
+
+
 def _select_shader_patches_from_list(
     mod: ModPackage,
     rel_patches: tuple[str, ...],
@@ -3777,6 +3785,8 @@ def _select_shader_patches_from_list(
     for stem, variants in sorted(grouped.items()):
         stock_shader = stock_shaders_dir / f"{stem}.dxil"
         if not stock_shader.is_file() or stock_shader.is_symlink():
+            if build_id and stem in OPTIONAL_BUILD_MISSING_SHADERS.get(build_id, frozenset()):
+                continue
             raise ValueError(f"Missing local stock shader {stock_shader.name} needed by {mod.name}")
         chosen = variants.get(build_id) if build_id else None
         if chosen is None:

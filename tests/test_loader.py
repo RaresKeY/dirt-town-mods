@@ -3467,6 +3467,45 @@ class TestLoader(unittest.TestCase):
             self.assertIn("trusted sources", proc_apply.stdout.lower())
             self.assertIn(h1[:12], proc_apply.stdout)
 
+    def test_select_shader_patches_skips_optional_newer_build_shaders_on_27140130(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_dir = root / "vo"
+            (mod_dir / "patches").mkdir(parents=True)
+            for name in (
+                "mesh_fs.dxilpatch",
+                "mesh_glass_paint_fs.dxilpatch",
+                "mesh_glass_paint_over_fs.dxilpatch",
+                "water_pipe_fs.dxilpatch",
+            ):
+                (mod_dir / "patches" / name).write_bytes(b"PATCH")
+
+            game_27140130 = root / "game_27140130"
+            (game_27140130 / "shaders").mkdir(parents=True)
+            (game_27140130 / "shaders" / "mesh_fs.dxil").write_bytes(b"STOCK_MESH")
+
+            from types import SimpleNamespace
+            mod = SimpleNamespace(name="Dirt Town Visual Overhaul", root_dir=mod_dir)
+            rel_patches = (
+                "patches/mesh_fs.dxilpatch",
+                "patches/mesh_glass_paint_fs.dxilpatch",
+                "patches/mesh_glass_paint_over_fs.dxilpatch",
+                "patches/water_pipe_fs.dxilpatch",
+            )
+
+            # Build 27140130 cleanly skips newer-build-only shaders absent from its depot.
+            sel = core._select_shader_patches_from_list(mod, rel_patches, game_27140130, "27140130")
+            self.assertEqual(list(sel.keys()), ["mesh_fs"])
+
+            # Build 27184849 still fails closed when mesh_glass_paint_fs.dxil is missing.
+            with self.assertRaisesRegex(ValueError, "mesh_glass_paint_fs.dxil"):
+                core._select_shader_patches_from_list(mod, rel_patches, game_27140130, "27184849")
+
+            # Build 27140130 still fails closed when a required stock shader (mesh_fs.dxil) is missing.
+            (game_27140130 / "shaders" / "mesh_fs.dxil").unlink()
+            with self.assertRaisesRegex(ValueError, "mesh_fs.dxil"):
+                core._select_shader_patches_from_list(mod, rel_patches, game_27140130, "27140130")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
