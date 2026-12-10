@@ -2610,10 +2610,10 @@ class TestLoader(unittest.TestCase):
                 br.verify_release_bundle_at_top(d_bad_sums, require_windows_bundle=True)
 
     def test_multiplayer_compat_schema_manifests_inference_and_summary(self):
-        # 1. Every committed mods/*/mod.json declares valid multiplayer compatibility metadata.
+        # 1. Every committed mods/*/mod.json declares valid simplified multiplayer metadata.
         mods_root = ROOT / "mods"
         expected_scopes = {
-            "asset-overlay": "depends",
+            "asset-overlay": "client_only",
             "baja-buggy": "all_players",
             "core-optimizations": "client_only",
             "dlss": "client_only",
@@ -2623,13 +2623,13 @@ class TestLoader(unittest.TestCase):
             "heavy-shaders": "client_only",
             "ingame-control": "client_only",
             "materials": "client_only",
-            "multiplayer-optimizations": "host_or_all",
+            "multiplayer-optimizations": "all_players",
             "outlines": "client_only",
             "qh400-helicopter": "all_players",
             "resolution-picker": "client_only",
-            "ridge10-glider": "unsynced",
+            "ridge10-glider": "solo_only",
             "s70-skidsteer": "all_players",
-            "tow-optimization": "may_desync",
+            "tow-optimization": "all_players",
             "tx240-trencher": "all_players",
             "vehicle-framework": "all_players",
             "vehicle-optimization": "client_only",
@@ -2643,20 +2643,38 @@ class TestLoader(unittest.TestCase):
             seen_slugs.add(mod_dir.name)
             raw = json.loads(mjson.read_text(encoding="utf-8"))
             parsed = core._parse_multiplayer_compat(
-                raw.get("multiplayer"), kind="plugin", deploy_meta={}, context=str(mjson)
+                raw.get("multiplayer"), kind="plugin", deploy_meta={}, context=str(mjson), mod_id=mod_dir.name
             )
             self.assertTrue(parsed.declared, f"{mod_dir.name} must explicitly declare multiplayer metadata")
             self.assertIn(parsed.scope, core.MULTIPLAYER_SCOPES)
+            self.assertEqual(raw["multiplayer"]["scope"], parsed.scope, f"{mod_dir.name} should use canonical scope")
             self.assertTrue(parsed.note, f"{mod_dir.name} should provide a clear multiplayer note")
             if mod_dir.name in expected_scopes:
                 self.assertEqual(parsed.scope, expected_scopes[mod_dir.name], f"Unexpected scope for {mod_dir.name}")
         self.assertTrue(set(expected_scopes).issubset(seen_slugs))
 
-        # 2. Validation accepts string shorthand and objects, and rejects invalid scopes / bad notes.
+        # 2. Validation accepts canonical + legacy shorthand/objects, normalizes legacy scopes, and rejects invalid scopes / bad notes.
         shorthand = core._parse_multiplayer_compat("host_only", kind="plugin", deploy_meta={}, context="test")
-        self.assertEqual(shorthand.scope, "host_only")
+        self.assertEqual(shorthand.scope, "all_players")
         self.assertTrue(shorthand.declared)
-        self.assertIn("host", shorthand.effective_note.lower())
+        self.assertIn("install", shorthand.effective_note.lower())
+
+        legacy_unsynced = core._parse_multiplayer_compat(
+            {"scope": "unsynced", "note": "Local-only flight."}, kind="plugin", deploy_meta={}, context="test", mod_id="ridge10-glider"
+        )
+        self.assertEqual(legacy_unsynced.scope, "solo_only")
+        self.assertEqual(legacy_unsynced.note, "Local-only flight.")
+
+        legacy_ao = core._parse_multiplayer_compat(
+            {"scope": "depends", "note": "Depends on overlays."}, kind="plugin", deploy_meta={}, context="test", mod_id="asset-overlay"
+        )
+        self.assertEqual(legacy_ao.scope, "client_only")
+
+        legacy_may = core._parse_multiplayer_compat(
+            {"scope": "may_desync", "note": "Best when matched."}, kind="plugin", deploy_meta={}, context="test", mod_id="tow-optimization"
+        )
+        self.assertEqual(legacy_may.scope, "all_players")
+        self.assertEqual(legacy_may.note, "Best when matched.")
 
         with self.assertRaisesRegex(ValueError, "Invalid multiplayer"):
             core._parse_multiplayer_compat({"scope": "bogus_scope"}, kind="plugin", deploy_meta={}, context="test")
@@ -2668,7 +2686,7 @@ class TestLoader(unittest.TestCase):
                 kind="plugin", deploy_meta={}, context="test",
             )
 
-        # 3. Conservative fallback inference across all package kinds.
+        # 3. Conservative fallback inference across all package kinds maps cleanly into client_only / all_players.
         self.assertEqual(core.infer_multiplayer_compat("shader_pack").scope, "client_only")
         self.assertEqual(core.infer_multiplayer_compat("official").scope, "all_players")
         self.assertEqual(core.infer_multiplayer_compat("map").scope, "all_players")
@@ -2682,23 +2700,23 @@ class TestLoader(unittest.TestCase):
         )
         self.assertEqual(
             core.infer_multiplayer_compat("overlay", {"overlay_files": ["data/shop.toml"]}).scope,
-            "depends",
+            "all_players",
         )
         self.assertEqual(
             core.infer_multiplayer_compat("community", {"has_catalog": True}).scope,
             "all_players",
         )
-        self.assertEqual(core.infer_multiplayer_compat("community", {"has_code_dll": True}).scope, "unknown")
-        self.assertEqual(core.infer_multiplayer_compat("proxy_version").scope, "unknown")
-        self.assertEqual(core.infer_multiplayer_compat("proxy_winmm").scope, "unknown")
-        self.assertEqual(core.infer_multiplayer_compat("plugin").scope, "unknown")
+        self.assertEqual(core.infer_multiplayer_compat("community", {"has_code_dll": True}).scope, "all_players")
+        self.assertEqual(core.infer_multiplayer_compat("proxy_version").scope, "all_players")
+        self.assertEqual(core.infer_multiplayer_compat("proxy_winmm").scope, "all_players")
+        self.assertEqual(core.infer_multiplayer_compat("plugin").scope, "all_players")
 
         # 3b. Known first-party mod IDs fall back gracefully for older cached mod.json files, while
-        #     explicit manifest declarations always take precedence and unknown third-party IDs stay unknown.
+        #     explicit manifest declarations always take precedence and undeclared third-party IDs default safely to all_players.
         legacy_tow = core._parse_multiplayer_compat(
             None, kind="plugin", deploy_meta={}, context="legacy", mod_id="tow-optimization",
         )
-        self.assertEqual(legacy_tow.scope, "may_desync")
+        self.assertEqual(legacy_tow.scope, "all_players")
         self.assertFalse(legacy_tow.declared)
         override_tow = core._parse_multiplayer_compat(
             {"scope": "client_only", "note": "Custom override"},
@@ -2709,7 +2727,7 @@ class TestLoader(unittest.TestCase):
         unknown_third = core._parse_multiplayer_compat(
             None, kind="plugin", deploy_meta={}, context="thirdparty", mod_id="random-third-party-mod",
         )
-        self.assertEqual(unknown_third.scope, "unknown")
+        self.assertEqual(unknown_third.scope, "all_players")
 
         # 4. Filter matching, choice generation, and loadout summary logic.
         def fake_mod(mid: str, name: str, scope: str) -> core.ModPackage:
@@ -2722,46 +2740,44 @@ class TestLoader(unittest.TestCase):
             )
 
         m_client = fake_mod("dlss", "DLSS", "client_only")
+        m_glider = fake_mod("ridge10-glider", "RIDGE 10", "solo_only")
         m_all = fake_mod("vehicle-framework", "Vehicle Framework", "all_players")
         m_heli = fake_mod("qh400-helicopter", "QH-400 Helicopter", "all_players")
-        m_hyb = fake_mod("multiplayer-optimizations", "MP Opt", "host_or_all")
-        m_desync = fake_mod("tow-optimization", "Tow Opt", "may_desync")
-        m_unsynced = fake_mod("ridge10-glider", "RIDGE 10", "unsynced")
-        sample = [m_client, m_all, m_heli, m_hyb, m_desync, m_unsynced]
+        m_tow = fake_mod("tow-optimization", "Tow Opt", "all_players")
+        sample = [m_client, m_glider, m_all, m_heli, m_tow]
 
         self.assertTrue(core.mod_matches_mp_filter(m_client, "all"))
         self.assertTrue(core.mod_matches_mp_filter(m_client, "client_only"))
-        self.assertFalse(core.mod_matches_mp_filter(m_client, "in_between"))
-        self.assertTrue(core.mod_matches_mp_filter(m_desync, "in_between"))
-        self.assertTrue(core.mod_matches_mp_filter(m_unsynced, "unsynced"))
+        self.assertFalse(core.mod_matches_mp_filter(m_client, "all_players"))
+        self.assertTrue(core.mod_matches_mp_filter(m_tow, "all_players"))
+        self.assertTrue(core.mod_matches_mp_filter(m_glider, "solo_only"))
 
-        choices = dict(core.build_mp_filter_choices(sample))
-        self.assertIn("all", choices)
-        self.assertIn("client_only", choices)
-        self.assertIn("all_players", choices)
-        self.assertIn("in_between", choices)
-        self.assertIn("may_desync", choices)
-        self.assertIn("unsynced", choices)
-        self.assertNotIn("host_only", choices)  # Only present in-between scopes appear as sub-filters
+        choices = core.build_mp_filter_choices(sample)
+        self.assertEqual([k for k, _ in choices], ["all", "client_only", "all_players", "solo_only"])
+        self.assertEqual(dict(choices)["client_only"], "Client Only (1)")
+        self.assertEqual(dict(choices)["all_players"], "All Players (3)")
+        self.assertEqual(dict(choices)["solo_only"], "Solo Only (1)")
 
         self.assertEqual(core.summarize_selection_multiplayer([])["level"], "vanilla")
         s_client = core.summarize_selection_multiplayer([m_client])
         self.assertEqual(s_client["level"], "client_only")
         self.assertIn("Client-only safe", s_client["headline"])
 
-        s_all = core.summarize_selection_multiplayer([m_client, m_all])
+        s_solo = core.summarize_selection_multiplayer([m_client, m_glider])
+        self.assertEqual(s_solo["level"], "solo_only")
+        self.assertEqual(s_solo["headline"], "Co-op: 1 solo-only")
+        self.assertIn("RIDGE 10", s_solo["tooltip"])
+
+        s_all = core.summarize_selection_multiplayer([m_client, m_all, m_tow, m_glider])
         self.assertEqual(s_all["level"], "all_players")
-        self.assertIn("1 all-players", s_all["headline"])
+        self.assertEqual(s_all["headline"], "Co-op: 2 all-players · 1 solo-only")
+        self.assertIn("Tow Opt", s_all["tooltip"])
+        self.assertIn("RIDGE 10", s_all["tooltip"])
+        self.assertIn("DLSS", s_all["tooltip"])
 
         s_heli_solo = core.summarize_selection_multiplayer([m_heli])
         self.assertEqual(s_heli_solo["level"], "warn")
         self.assertTrue(any("without Vehicle Framework" in n for n in s_heli_solo["notes"]))
-
-        s_unsynced = core.summarize_selection_multiplayer([m_client, m_desync, m_unsynced])
-        self.assertEqual(s_unsynced["level"], "unsynced")
-        self.assertIn("unsynced", s_unsynced["headline"])
-        self.assertIn("may desync", s_unsynced["headline"])
-        self.assertIn("RIDGE 10", s_unsynced["tooltip"])
 
     def test_own_runtime_host_never_preserved_or_self_chainloaded_and_self_heals(self) -> None:
         """Another build of our own version.dll (even with ModLoaderApi export string) must never

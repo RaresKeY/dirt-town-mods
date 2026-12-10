@@ -103,53 +103,42 @@ MOD_KIND_LABELS: dict[str, str] = {
 }
 MULTIPLAYER_SCOPES: tuple[str, ...] = (
     "client_only",
-    "host_only",
-    "host_or_all",
     "all_players",
-    "may_desync",
-    "unsynced",
-    "depends",
-    "unknown",
+    "solo_only",
 )
 MULTIPLAYER_SHORT_LABELS: dict[str, str] = {
     "client_only": "Client Only",
-    "host_only": "Host Only",
-    "host_or_all": "Host / All",
     "all_players": "All Players",
-    "may_desync": "May Desync",
-    "unsynced": "Unsynced MP",
-    "depends": "Depends",
-    "unknown": "Unverified",
+    "solo_only": "Solo Only",
 }
 MULTIPLAYER_LABELS: dict[str, str] = {
     "client_only": "Client Only",
-    "host_only": "Host Only",
-    "host_or_all": "Host-Safe · All for Full Co-op",
     "all_players": "All Players Required",
-    "may_desync": "May Desync / Unstable if Mixed",
-    "unsynced": "Solo / Unsynced in Multiplayer",
-    "depends": "Depends on Content",
-    "unknown": "Unverified (Third-Party)",
+    "solo_only": "Solo Only (Not Synced in Co-op)",
 }
 MULTIPLAYER_DEFAULT_NOTES: dict[str, str] = {
     "client_only": "Works locally on your PC alone — safe in vanilla or modded lobbies without anyone else installing it.",
-    "host_only": "Only the session host needs this mod; joining players can stay vanilla.",
-    "host_or_all": "Works host-side or alone for base features, while all players need it for full co-op features.",
-    "all_players": "Host and every joining player must install this mod so multiplayer stays synchronized.",
-    "may_desync": "May run without everyone installing it, but mismatched peers can cause physics drift, glitches, or instability — best when all players match.",
-    "unsynced": "Runs locally without multiplayer sync; works solo, but causes visual or state desync in co-op even if others install it.",
-    "depends": "Multiplayer requirement depends on the overlays or content paired with it (visual/audio changes are client-only; gameplay or map edits require all players).",
-    "unknown": "Multiplayer compatibility was not declared by this mod; check its mod page before playing co-op.",
+    "all_players": "Host and every joining player should install this mod so multiplayer stays synchronized.",
+    "solo_only": "Works solo, but does not sync across players in co-op even if others install it — uncheck for clean multiplayer.",
 }
-_IN_BETWEEN_MP_SCOPES = frozenset({"host_only", "host_or_all", "may_desync", "unsynced", "depends", "unknown"})
+# Legacy v0.6.x scope values accepted on read and normalized into the three canonical scopes so
+# already-imported mods in data_dir/mods/ load seamlessly after upgrading the loader.
+LEGACY_MULTIPLAYER_SCOPE_MAP: dict[str, str] = {
+    "host_only": "all_players",
+    "host_or_all": "all_players",
+    "may_desync": "all_players",
+    "unsynced": "solo_only",
+    "depends": "all_players",
+    "unknown": "all_players",
+}
 _CLIENT_ONLY_OVERLAY_ROOTS = frozenset({"ui", "textures", "materials", "sounds", "audio", "fonts", "locales", "shaders"})
 MAX_MP_NOTE_CHARS = 400
 # Built-in fallback metadata for known first-party Dirt Town native mods when loading older
 # already-imported mod.json copies from data_dir/mods/ that predate the "multiplayer" field.
 KNOWN_MOD_MULTIPLAYER: dict[str, tuple[str, str]] = {
     "asset-overlay": (
-        "depends",
-        "Depends on loaded overlays: UI, texture, or audio overrides are client-only; gameplay, economy, or site edits should match on all players.",
+        "client_only",
+        "Client-side on its own and with UI, texture, or audio overlays; gameplay, economy, or site-edit overlays should match on all players.",
     ),
     "baja-buggy": (
         "all_players",
@@ -188,8 +177,8 @@ KNOWN_MOD_MULTIPLAYER: dict[str, tuple[str, str]] = {
         "Client-side 1K PBR shaders and material atlas only; safe in any lobby.",
     ),
     "multiplayer-optimizations": (
-        "host_or_all",
-        "Works host-only or client-side in standard 2–4 player lobbies (stock-safe wire format); all players must install it for 5–16 player co-op (live 9–16p Steam sessions still pending full playtest).",
+        "all_players",
+        "All players must install this mod for 5–16 player co-op; in standard 2–4 player lobbies it also works host-only or client-side with a stock-safe wire format (live 9–16p Steam sessions still pending full playtest).",
     ),
     "outlines": (
         "client_only",
@@ -204,7 +193,7 @@ KNOWN_MOD_MULTIPLAYER: dict[str, tuple[str, str]] = {
         "Local display resolution and refresh-rate selector only; safe in any lobby.",
     ),
     "ridge10-glider": (
-        "unsynced",
+        "solo_only",
         "Local-only player flight with no remote glider sync yet — works solo, but other players won't see your wing or harness in co-op even if they install it.",
     ),
     "s70-skidsteer": (
@@ -212,8 +201,8 @@ KNOWN_MOD_MULTIPLAYER: dict[str, tuple[str, str]] = {
         "Host and all players need this mod (plus Vehicle Framework) to see, dig with, and operate the S70 skid-steer in co-op.",
     ),
     "tow-optimization": (
-        "may_desync",
-        "Can run client-side, but AVX2/FMA solver tolerances are not bit-identical to stock — mismatched peers pulling the same tow chain may see minor physics drift or jitter; best when all players match.",
+        "all_players",
+        "Best when all players install it so tow-chain physics stay matched; it can run client-side, but AVX2/FMA solver tolerances are not bit-identical to stock and mismatched peers pulling the same chain may see minor drift.",
     ),
     "tx240-trencher": (
         "all_players",
@@ -322,7 +311,7 @@ class ModMedia:
 
 @dataclass(frozen=True)
 class MultiplayerCompat:
-    scope: str = "unknown"
+    scope: str = "all_players"
     note: str = ""
     declared: bool = False
 
@@ -367,7 +356,7 @@ class ModPackage:
     source_format: str = "native_v2"
     deploy_meta: dict[str, Any] = field(default_factory=dict, hash=False)
     media: ModMedia | None = None
-    multiplayer: MultiplayerCompat = field(default_factory=lambda: MultiplayerCompat(scope="unknown", declared=False))
+    multiplayer: MultiplayerCompat = field(default_factory=lambda: MultiplayerCompat(scope="all_players", declared=False))
 
     @property
     def is_plugin(self) -> bool:
@@ -1439,7 +1428,7 @@ def infer_multiplayer_compat(kind: str, deploy_meta: dict[str, Any] | None = Non
                 declared=False,
             )
         return MultiplayerCompat(
-            scope="depends",
+            scope="all_players",
             note="Overrides game data or TOML files — visual/UI tweaks work client-side, while gameplay, economy, or vehicle edits should match on all players.",
             declared=False,
         )
@@ -1451,20 +1440,37 @@ def infer_multiplayer_compat(kind: str, deploy_meta: dict[str, Any] | None = Non
                 declared=False,
             )
         return MultiplayerCompat(
-            scope="unknown",
-            note="Third-party community mod with custom code or patches; multiplayer compatibility is unverified — check its mod page.",
+            scope="all_players",
+            note="Third-party community mod with custom code or patches; multiplayer compatibility was not declared — assume all players should match and check its mod page.",
             declared=False,
         )
     if kind in ("proxy_version", "proxy_winmm"):
         return MultiplayerCompat(
-            scope="unknown",
-            note="Third-party proxy/chainload DLL; multiplayer compatibility depends on the DLL and any mods it loads.",
+            scope="all_players",
+            note="Third-party proxy/chainload DLL; multiplayer compatibility was not declared — assume all players should match and check its mod page.",
             declared=False,
         )
     return MultiplayerCompat(
-        scope="unknown",
-        note="Multiplayer compatibility was not declared in this mod's manifest; check its mod page before playing co-op.",
+        scope="all_players",
+        note="Multiplayer compatibility was not declared in this mod's manifest; assume all players should match and check its mod page before playing co-op.",
         declared=False,
+    )
+
+
+def _normalize_multiplayer_scope(raw_scope: Any, *, mod_id: str, context: str, field_name: str = "multiplayer scope") -> str:
+    if not isinstance(raw_scope, str):
+        raise ValueError(
+            f"Invalid {field_name} {raw_scope!r} in {context} (expected one of {', '.join(MULTIPLAYER_SCOPES)})"
+        )
+    scope = raw_scope.strip()
+    if scope in MULTIPLAYER_SCOPES:
+        return scope
+    if scope == "depends" and mod_id == "asset-overlay":
+        return "client_only"
+    if scope in LEGACY_MULTIPLAYER_SCOPE_MAP:
+        return LEGACY_MULTIPLAYER_SCOPE_MAP[scope]
+    raise ValueError(
+        f"Invalid {field_name} {raw_scope!r} in {context} (expected one of {', '.join(MULTIPLAYER_SCOPES)})"
     )
 
 
@@ -1483,19 +1489,12 @@ def _parse_multiplayer_compat(
             return MultiplayerCompat(scope=k_scope, note=k_note, declared=False)
         return infer_multiplayer_compat(kind, deploy_meta)
     if isinstance(raw_mp, str):
-        scope = raw_mp.strip()
-        if scope not in MULTIPLAYER_SCOPES:
-            raise ValueError(
-                f"Invalid multiplayer scope {scope!r} in {context} (expected one of {', '.join(MULTIPLAYER_SCOPES)})"
-            )
+        scope = _normalize_multiplayer_scope(raw_mp, mod_id=mod_id, context=context)
         return MultiplayerCompat(scope=scope, note="", declared=True)
     if isinstance(raw_mp, dict):
-        scope = raw_mp.get("scope")
-        if not isinstance(scope, str) or scope.strip() not in MULTIPLAYER_SCOPES:
-            raise ValueError(
-                f"Invalid multiplayer.scope {scope!r} in {context} (expected one of {', '.join(MULTIPLAYER_SCOPES)})"
-            )
-        scope = scope.strip()
+        scope = _normalize_multiplayer_scope(
+            raw_mp.get("scope"), mod_id=mod_id, context=context, field_name="multiplayer.scope"
+        )
         raw_note = raw_mp.get("note", "")
         if raw_note is None:
             raw_note = ""
@@ -1512,30 +1511,21 @@ def mod_matches_mp_filter(mod: ModPackage, filter_key: str) -> bool:
     """Return True when `mod` belongs to the active sidebar multiplayer filter bucket."""
     if not filter_key or filter_key == "all":
         return True
-    scope = mod.multiplayer.scope
-    if filter_key == "in_between":
-        return scope in _IN_BETWEEN_MP_SCOPES
-    return scope == filter_key
+    return mod.multiplayer.scope == filter_key
 
 
 def build_mp_filter_choices(mods: list[ModPackage]) -> list[tuple[str, str]]:
     """Build ordered `(filter_key, label)` choices for Qt and Tk multiplayer filter dropdowns."""
     total = len(mods)
-    counts: dict[str, int] = {s: 0 for s in MULTIPLAYER_SCOPES}
-    for mod in mods:
-        sc = mod.multiplayer.scope
-        counts[sc] = counts.get(sc, 0) + 1
-    in_between_cnt = sum(counts.get(s, 0) for s in _IN_BETWEEN_MP_SCOPES)
-    choices: list[tuple[str, str]] = [
+    client_cnt = sum(1 for m in mods if m.multiplayer.scope == "client_only")
+    all_players_cnt = sum(1 for m in mods if m.multiplayer.scope == "all_players")
+    solo_cnt = sum(1 for m in mods if m.multiplayer.scope == "solo_only")
+    return [
         ("all", f"Co-op: All mods ({total})"),
-        ("client_only", f"Client Only ({counts['client_only']})"),
-        ("all_players", f"All Players ({counts['all_players']})"),
-        ("in_between", f"Mixed & Caveats ({in_between_cnt})"),
+        ("client_only", f"Client Only ({client_cnt})"),
+        ("all_players", f"All Players ({all_players_cnt})"),
+        ("solo_only", f"Solo Only ({solo_cnt})"),
     ]
-    for scope in ("host_only", "host_or_all", "may_desync", "unsynced", "depends", "unknown"):
-        if counts.get(scope, 0) > 0:
-            choices.append((scope, f"· {MULTIPLAYER_SHORT_LABELS[scope]} ({counts[scope]})"))
-    return choices
 
 
 def summarize_selection_multiplayer(enabled_mods: list[ModPackage]) -> dict[str, Any]:
@@ -1563,17 +1553,7 @@ def summarize_selection_multiplayer(enabled_mods: list[ModPackage]) -> dict[str,
         )
 
     tooltip_lines: list[str] = ["Active selection multiplayer breakdown:"]
-    display_order = (
-        "all_players",
-        "unsynced",
-        "may_desync",
-        "host_or_all",
-        "host_only",
-        "depends",
-        "unknown",
-        "client_only",
-    )
-    for scope in display_order:
+    for scope in ("all_players", "solo_only", "client_only"):
         items = by_scope.get(scope)
         if not items:
             continue
@@ -1586,7 +1566,9 @@ def summarize_selection_multiplayer(enabled_mods: list[ModPackage]) -> dict[str,
         for note in extra_notes:
             tooltip_lines.append(f"Note: {note}")
 
-    if len(by_scope) == 1 and "client_only" in by_scope:
+    all_cnt = counts.get("all_players", 0)
+    solo_cnt = counts.get("solo_only", 0)
+    if all_cnt == 0 and solo_cnt == 0:
         return {
             "level": "client_only",
             "headline": f"Co-op: Client-only safe ({len(enabled_mods)} enabled)",
@@ -1596,40 +1578,22 @@ def summarize_selection_multiplayer(enabled_mods: list[ModPackage]) -> dict[str,
             "notes": extra_notes,
         }
 
-    token_specs = (
-        ("all_players", "all-players"),
-        ("unsynced", "unsynced"),
-        ("may_desync", "may desync"),
-        ("host_or_all", "host/all"),
-        ("host_only", "host-only"),
-        ("depends", "depends"),
-        ("unknown", "unverified"),
-    )
     tokens: list[str] = []
-    for scope, word in token_specs:
-        cnt = counts.get(scope, 0)
-        if cnt > 0:
-            tokens.append(f"{cnt} {word}")
+    if all_cnt > 0:
+        tokens.append(f"{all_cnt} all-players")
+    if solo_cnt > 0:
+        tokens.append(f"{solo_cnt} solo-only")
 
-    if len(tokens) <= 3:
-        headline = "Co-op: " + " · ".join(tokens)
-    else:
-        headline = "Co-op: " + " · ".join(tokens[:3]) + f" +{len(tokens) - 3}"
-
-    if counts.get("unsynced", 0) > 0:
-        level = "unsynced"
-    elif counts.get("may_desync", 0) > 0 or counts.get("depends", 0) > 0 or extra_notes:
+    if extra_notes:
         level = "warn"
-    elif counts.get("all_players", 0) > 0 or counts.get("host_or_all", 0) > 0:
+    elif all_cnt > 0:
         level = "all_players"
-    elif counts.get("host_only", 0) > 0:
-        level = "host_only"
     else:
-        level = "unknown"
+        level = "solo_only"
 
     return {
         "level": level,
-        "headline": headline,
+        "headline": "Co-op: " + " · ".join(tokens),
         "tooltip": "\n".join(tooltip_lines),
         "counts": counts,
         "by_scope": by_scope,

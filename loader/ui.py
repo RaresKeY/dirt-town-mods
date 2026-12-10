@@ -417,7 +417,7 @@ class _ModItemDelegate(QStyledItemDelegate):
         incompatible = bool(index.data(ROLE_INCOMPATIBLE)) and not checked
         mod_kind = str(index.data(ROLE_MOD_KIND) or "plugin")
         kind_label = MOD_KIND_LABELS.get(mod_kind, mod_kind)
-        mp_scope = str(index.data(ROLE_MP_SCOPE) or "unknown")
+        mp_scope = str(index.data(ROLE_MP_SCOPE) or "all_players")
         mp_label = MULTIPLAYER_SHORT_LABELS.get(mp_scope, mp_scope)
 
         painter.save()
@@ -429,13 +429,13 @@ class _ModItemDelegate(QStyledItemDelegate):
         accent: QColor | None = None
         if selected:
             if incompatible:
-                bg = QColor("#292121")
-                accent = QColor("#a3756c")
+                bg = QColor("#27231a")
+                accent = QColor("#dfba7c")
             else:
                 bg = QColor("#242d27") if checked else QColor("#272727")
                 accent = QColor("#8fc29d") if checked else QColor("#808080")
         elif hovered:
-            bg = QColor("#201c1c") if incompatible else QColor("#202020")
+            bg = QColor("#211f19") if incompatible else QColor("#202020")
 
         if bg is not None:
             border_pen = QPen(QColor("#525f57" if checked else "#505050"), 1.0) if (selected and focused) else Qt.PenStyle.NoPen
@@ -471,8 +471,8 @@ class _ModItemDelegate(QStyledItemDelegate):
             painter.drawPath(path)
         else:
             if incompatible:
-                border_col = QColor("#574946") if hovered else QColor("#3a3434")
-                fill_col = QColor("#131212")
+                border_col = QColor("#5c523c") if hovered else QColor("#3e392d")
+                fill_col = QColor("#141311")
             else:
                 border_col = QColor("#808080") if hovered else QColor("#525252")
                 fill_col = QColor("#151515")
@@ -483,7 +483,7 @@ class _ModItemDelegate(QStyledItemDelegate):
         text_left = int(box.right()) + 9
         right_edge = row_rect.right() - 7
 
-        # Right-aligned quiet borderless semantic tag (MP scope, or Conflict when incompatible).
+        # Right-aligned quiet borderless semantic tag (MP scope, or yellow Conflict when incompatible).
         # Avoid repeating "Native" on every row; show non-native kind only as subtle muted prefix.
         tag_font = QFont(opt.font)
         tag_font.setPointSizeF(7.6)
@@ -491,10 +491,10 @@ class _ModItemDelegate(QStyledItemDelegate):
         tfm = QFontMetrics(tag_font)
         if incompatible:
             tag_text = "Conflict"
-            tag_col = QColor("#cf8c85")
+            tag_col = QColor("#dfba7c")
         else:
             tag_text = mp_label
-            _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mp_scope, MP_BADGE_COLORS["unknown"])
+            _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mp_scope, MP_BADGE_COLORS["all_players"])
             tag_col = QColor(mfg)
             if not checked and not selected:
                 tag_col.setAlpha(185)
@@ -530,7 +530,7 @@ class _ModItemDelegate(QStyledItemDelegate):
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         painter.setFont(font)
         if incompatible:
-            text_col = QColor("#968885") if selected else QColor("#635d5c")
+            text_col = QColor("#9a917e") if selected else QColor("#6b665c")
         elif selected:
             text_col = QColor("#f4f4f4")
         elif checked:
@@ -2674,7 +2674,7 @@ class Window(QMainWindow):
         self._apply_mp_filter()
 
     def set_mp_filter(self, filter_key: str) -> bool:
-        """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'in_between')."""
+        """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'solo_only')."""
         for idx in range(self.mp_filter_combo.count()):
             if str(self.mp_filter_combo.itemData(idx) or "") == filter_key:
                 self.mp_filter_combo.setCurrentIndex(idx)
@@ -2745,7 +2745,7 @@ class Window(QMainWindow):
             self.mod_pill_lbl.setText(f"v{mod.version} · {state_txt}")
             self.mod_pill_lbl.setVisible(True)
             if incompatible:
-                self.mod_pill_lbl.setStyleSheet("color: #d49791; font-size: 11.5px; font-weight: 500;")
+                self.mod_pill_lbl.setStyleSheet("color: #dfba7c; font-size: 11.5px; font-weight: 500;")
             elif checked:
                 self.mod_pill_lbl.setStyleSheet("color: #8fc29d; font-size: 11.5px; font-weight: 500;")
             else:
@@ -2755,7 +2755,7 @@ class Window(QMainWindow):
                 self._repolish(self.mod_pill_lbl)
 
             mp = mod.multiplayer
-            mp_bg, mp_border, mp_fg = MP_BADGE_COLORS.get(mp.scope, MP_BADGE_COLORS["unknown"])
+            mp_bg, mp_border, mp_fg = MP_BADGE_COLORS.get(mp.scope, MP_BADGE_COLORS["all_players"])
             self.mp_pill_lbl.setText(mp.short_label)
             self.mp_pill_lbl.setStyleSheet(
                 f"background: {mp_bg}; border: 1px solid {mp_border}; color: {mp_fg}; "

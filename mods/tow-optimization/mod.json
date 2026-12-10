@@ -5,8 +5,8 @@
   "version": "0.4.0",
   "summary": "Native AVX2+FMA tow-chain physics optimization: full BuildBase/SolveActiveSet + prefix-chunked Schur/SYRK solver, O(1) triangle + cached wrap solver, analytic vehicle contacts + GJK cache, zero-alloc sort, adaptive build gate, and 40-step vehicle velocity early-skip.",
   "multiplayer": {
-    "scope": "may_desync",
-    "note": "Can run client-side, but AVX2/FMA solver tolerances are not bit-identical to stock — mismatched peers pulling the same tow chain may see minor physics drift or jitter; best when all players match."
+    "scope": "all_players",
+    "note": "Best when all players install it so tow-chain physics stay matched; it can run client-side, but AVX2/FMA solver tolerances are not bit-identical to stock and mismatched peers pulling the same chain may see minor drift."
   },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",

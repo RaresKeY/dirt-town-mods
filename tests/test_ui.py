@@ -672,29 +672,35 @@ class TestQtUI(unittest.TestCase):
                 win.show()
                 self.app.processEvents()
 
-                # Verify ROLE_MP_SCOPE on every item and details strip content for selected mod.
+                # Verify ROLE_MP_SCOPE normalizes every item into canonical client_only / all_players / solo_only.
                 scopes_by_id = {win.mods[i].id: win.mod_list.item(i).data(ui.ROLE_MP_SCOPE) for i in range(len(win.mods))}
                 self.assertEqual(scopes_by_id["outlines"], "client_only")
                 self.assertEqual(scopes_by_id["vehicle-framework"], "all_players")
-                self.assertEqual(scopes_by_id["tow-optimization"], "may_desync")
-                self.assertEqual(scopes_by_id["ridge10-glider"], "unsynced")
-                self.assertEqual(scopes_by_id["third-party"], "unknown")
+                self.assertEqual(scopes_by_id["tow-optimization"], "all_players")
+                self.assertEqual(scopes_by_id["ridge10-glider"], "solo_only")
+                self.assertEqual(scopes_by_id["third-party"], "all_players")
 
                 self.assertTrue(win.mp_strip.isVisible())
                 self.assertEqual(win.mp_pill_lbl.text(), "Client Only")
                 self.assertIn("Client-side shader toggle", win.mp_note_lbl.text())
 
-                # Select an in-between mod (may_desync) and verify details callout updates.
+                # Select a legacy may_desync mod and verify it shows All Players while preserving its note.
                 tow_row = next(i for i, m in enumerate(win.mods) if m.id == "tow-optimization")
                 win.mod_list.setCurrentRow(tow_row)
                 self.app.processEvents()
-                self.assertEqual(win.mp_pill_lbl.text(), "May Desync")
+                self.assertEqual(win.mp_pill_lbl.text(), "All Players")
                 self.assertIn("drift if mixed", win.mp_note_lbl.text())
 
-                # Live co-op summary reflects active selection and updates dynamically on checkbox toggle.
+                # Select a legacy unsynced mod and verify it shows Solo Only while preserving its note.
+                glider_row = next(i for i, m in enumerate(win.mods) if m.id == "ridge10-glider")
+                win.mod_list.setCurrentRow(glider_row)
+                self.app.processEvents()
+                self.assertEqual(win.mp_pill_lbl.text(), "Solo Only")
+                self.assertIn("No remote glider sync", win.mp_note_lbl.text())
+
+                # Live co-op summary reflects simplified active selection and updates dynamically on checkbox toggle.
                 self.assertTrue(win.mp_summary_frame.isVisible())
-                self.assertIn("all-players", win.mp_summary_lbl.text())
-                self.assertIn("unsynced", win.mp_summary_lbl.text())
+                self.assertEqual(win.mp_summary_lbl.text(), "● Co-op: 3 all-players · 1 solo-only")
 
                 # Filter to Client Only: hides other rows WITHOUT unchecking them!
                 enabled_before = {m.id for m in win.enabled_mods()}
@@ -705,11 +711,17 @@ class TestQtUI(unittest.TestCase):
                 self.assertEqual({m.id for m in win.enabled_mods()}, enabled_before)
                 self.assertIn("1 shown", win.mod_count_lbl.text())
 
-                # Filter to Mixed & Caveats shows tow-optimization, ridge10-glider, third-party.
-                self.assertTrue(win.set_mp_filter("in_between"))
+                # Filter to Solo Only shows ridge10-glider.
+                self.assertTrue(win.set_mp_filter("solo_only"))
                 self.app.processEvents()
-                mixed_ids = {win.mods[i].id for i in range(len(win.mods)) if not win.mod_list.item(i).isHidden()}
-                self.assertEqual(mixed_ids, {"tow-optimization", "ridge10-glider", "third-party"})
+                solo_ids = [win.mods[i].id for i in range(len(win.mods)) if not win.mod_list.item(i).isHidden()]
+                self.assertEqual(solo_ids, ["ridge10-glider"])
+
+                # Filter to All Players shows vehicle-framework, tow-optimization, third-party.
+                self.assertTrue(win.set_mp_filter("all_players"))
+                self.app.processEvents()
+                all_p_ids = {win.mods[i].id for i in range(len(win.mods)) if not win.mod_list.item(i).isHidden()}
+                self.assertEqual(all_p_ids, {"vehicle-framework", "tow-optimization", "third-party"})
 
                 # Reset filter and uncheck all non-client mods -> summary flips to Client-only safe!
                 self.assertTrue(win.set_mp_filter("all"))
@@ -908,10 +920,12 @@ class TestTkUI(unittest.TestCase):
                 self.assertFalse(app.mod_check_vars["dlss"].get())
                 _dlss_row, _dlss_cb, dlss_lbl, dlss_pill = app._row_widgets["dlss"]
                 self.assertEqual(dlss_pill.cget("text"), "Conflict")
-                self.assertEqual(dlss_lbl.cget("fg"), "#6c6463")
+                self.assertEqual(dlss_pill.cget("fg"), ui_tk.WARN)
+                self.assertEqual(dlss_lbl.cget("fg"), "#6b665c")
                 app.select_mod("dlss")
                 self.assertFalse(app.mod_check_vars["dlss"].get())
                 self.assertIn("Conflict", app.mod_state_pill.cget("text"))
+                self.assertEqual(app.mod_state_pill.cget("fg"), ui_tk.WARN)
                 self.assertIn("Dirt Town DLSS", app.summary_var.get())
 
                 # Select ov-a, verify conflict detection + reorder.
@@ -1100,6 +1114,13 @@ class TestTkUI(unittest.TestCase):
                 ),
                 data_dir,
             )
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "glider.zip", "ridge10-glider", "RIDGE 10 Glider", stock_sha, priority=50,
+                    multiplayer={"scope": "solo_only", "note": "Local-only flight without remote sync."},
+                ),
+                data_dir,
+            )
 
             with patch("steam.discover", return_value=[game_dir]):
                 app = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
@@ -1109,15 +1130,22 @@ class TestTkUI(unittest.TestCase):
                 self.assertEqual(app.mp_pill.cget("text"), "Client Only")
                 self.assertIn("Safe client-side", app.mp_note_var.get())
                 self.assertTrue(bool(app.mp_summary_frame.winfo_manager()))
-                self.assertIn("all-players", app.mp_summary_var.get())
+                self.assertEqual(app.mp_summary_var.get(), "● Co-op: 2 all-players · 1 solo-only")
 
-                # Select host_or_all mod and check details strip + sidebar badge.
+                # Select legacy host_or_all mod and check details strip + sidebar badge normalize to All Players.
                 app.select_mod("multiplayer-optimizations")
                 root_tk.update_idletasks()
-                self.assertEqual(app.mp_pill.cget("text"), "Host / All")
+                self.assertEqual(app.mp_pill.cget("text"), "All Players")
                 self.assertIn("5-16p", app.mp_note_var.get())
                 _tc, _br, mp_badge = app._row_mp_widgets["multiplayer-optimizations"]
-                self.assertEqual(mp_badge.cget("text"), "Host / All")
+                self.assertEqual(mp_badge.cget("text"), "All Players")
+
+                # Select solo_only mod and check details strip + sidebar badge.
+                app.select_mod("ridge10-glider")
+                root_tk.update_idletasks()
+                self.assertEqual(app.mp_pill.cget("text"), "Solo Only")
+                _tc_g, _br_g, mp_badge_g = app._row_mp_widgets["ridge10-glider"]
+                self.assertEqual(mp_badge_g.cget("text"), "Solo Only")
 
                 # Filter to client_only hides non-client rows without changing enabled mods.
                 enabled_before = {m.id for m in app.enabled_mods()}
@@ -1125,8 +1153,15 @@ class TestTkUI(unittest.TestCase):
                 root_tk.update_idletasks()
                 self.assertTrue(bool(app._row_widgets["outlines"][0].winfo_manager()))
                 self.assertFalse(bool(app._row_widgets["vehicle-framework"][0].winfo_manager()))
+                self.assertFalse(bool(app._row_widgets["ridge10-glider"][0].winfo_manager()))
                 self.assertEqual({m.id for m in app.enabled_mods()}, enabled_before)
                 self.assertIn("1 shown", app.count_var.get())
+
+                # Filter to solo_only shows only ridge10-glider.
+                self.assertTrue(app.set_mp_filter("solo_only"))
+                root_tk.update_idletasks()
+                self.assertTrue(bool(app._row_widgets["ridge10-glider"][0].winfo_manager()))
+                self.assertFalse(bool(app._row_widgets["outlines"][0].winfo_manager()))
 
                 # Reset to all shows every row again.
                 self.assertTrue(app.set_mp_filter("all"))

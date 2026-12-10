@@ -37,24 +37,17 @@ KIND_BADGE_COLORS: dict[str, tuple[str, str, str]] = {
 # Distinct low-saturation dark pill palettes per multiplayer scope: (bg, border, fg).
 MP_BADGE_COLORS: dict[str, tuple[str, str, str]] = {
     'client_only': ('#1c2b23', '#325342', '#8fc29d'),
-    'host_only': ('#1b292e', '#304d58', '#86c5d6'),
-    'host_or_all': ('#232234', '#423f66', '#b7b0e8'),
     'all_players': ('#1d2735', '#354d6b', '#8eb9e8'),
-    'may_desync': ('#2d2418', '#5d4829', '#e0b878'),
-    'unsynced': ('#2f1f1e', '#663b38', '#e89c94'),
-    'depends': ('#27261d', '#4c4833', '#cbc394'),
-    'unknown': ('#232528', '#3a3e44', '#9ba4ae'),
+    'solo_only': ('#232528', '#3a3e44', '#9ba4ae'),
 }
 
 # Compact co-op loadout summary banner palettes by summary level: (bg, border, fg).
 MP_SUMMARY_COLORS: dict[str, tuple[str, str, str]] = {
     'vanilla': ('#1a1a1a', '#2c2c2c', '#9a9a9a'),
     'client_only': ('#1a241e', '#2f4a3a', '#8fc29d'),
-    'host_only': ('#192327', '#2d4752', '#86c5d6'),
     'all_players': ('#1a222d', '#31455e', '#8eb9e8'),
+    'solo_only': ('#1d1f22', '#34383d', '#a5adb6'),
     'warn': ('#262017', '#544226', '#dfba7c'),
-    'unsynced': ('#271b1b', '#5e3634', '#e89c94'),
-    'unknown': ('#1d1f22', '#34383d', '#a5adb6'),
 }
 
 STYLE = '''
@@ -138,9 +131,9 @@ QLabel#mpPill {
     font-weight: 600;
     padding: 1px 6px;
     border-radius: 3px;
-    background: #232528;
-    border: 1px solid #35393e;
-    color: #9ba4ae;
+    background: #1d2735;
+    border: 1px solid #354d6b;
+    color: #8eb9e8;
 }
 QLabel#mpNote {
     font-size: 11.5px;
@@ -177,7 +170,7 @@ QLabel#modMeta {
     font-size: 11px;
 }
 QLabel#modConflictText {
-    color: #d49791;
+    color: #dfba7c;
     font-size: 11.5px;
 }
 QLabel#formLabel {

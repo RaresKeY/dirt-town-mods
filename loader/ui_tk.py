@@ -1416,7 +1416,7 @@ class TkLoaderApp:
         # Quiet borderless Multiplayer Compatibility line (compact badge + concise note)
         self.mp_strip = tk.Frame(self._info_col, bg=SURFACE, highlightthickness=0, pady=2)
         self.mp_pill = tk.Label(
-            self.mp_strip, text="", bg="#232528", fg="#9ba4ae", font=(UI_FONT, 8, "bold"), padx=6, pady=1,
+            self.mp_strip, text="", bg="#1d2735", fg="#8eb9e8", font=(UI_FONT, 8, "bold"), padx=6, pady=1,
         )
         self.mp_pill.pack(side="left", anchor="n", padx=(0, 7), pady=(1, 0))
         self.mp_note_var = tk.StringVar(value="")
@@ -1780,7 +1780,7 @@ class TkLoaderApp:
         self.set_mp_filter(key)
 
     def set_mp_filter(self, filter_key: str) -> bool:
-        """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'in_between')."""
+        """Select a sidebar multiplayer filter by key (e.g. 'all', 'client_only', 'all_players', 'solo_only')."""
         if filter_key not in self._mp_filter_key_to_label:
             return False
         self._mp_filter = filter_key
@@ -1855,14 +1855,14 @@ class TkLoaderApp:
             incompatible = bool(conflicts) and not checked
 
             if selected:
-                bg = "#292121" if incompatible else ("#242d27" if checked else "#272727")
+                bg = "#27231a" if incompatible else ("#242d27" if checked else "#272727")
             else:
                 bg = BG
             row.configure(bg=bg)
             cb.configure(bg=bg, activebackground=bg)
 
             if incompatible:
-                fg = "#968885" if selected else "#6c6463"
+                fg = "#9a917e" if selected else "#6b665c"
             elif selected:
                 fg = "#f4f4f4"
             elif checked:
@@ -1877,12 +1877,12 @@ class TkLoaderApp:
             if incompatible:
                 if mp_pill is not None:
                     mp_pill.pack_forget()
-                    mp_pill.configure(text=mp_lbl, bg=bg, fg="#8d7e7c")
-                pill_lbl.configure(text="Conflict", bg=bg, fg="#cf8c85")
+                    mp_pill.configure(text=mp_lbl, bg=bg, fg="#8c8370")
+                pill_lbl.configure(text="Conflict", bg=bg, fg=WARN)
                 if not pill_lbl.winfo_manager():
                     pill_lbl.pack(side="right", padx=(4, 2))
             else:
-                _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mod.multiplayer.scope, MP_BADGE_COLORS["unknown"])
+                _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mod.multiplayer.scope, MP_BADGE_COLORS["all_players"])
                 if mp_pill is not None:
                     mp_pill.configure(text=mp_lbl, bg=bg, fg=mfg)
                     if not mp_pill.winfo_manager():
@@ -2066,14 +2066,14 @@ class TkLoaderApp:
             self.mod_state_pill.configure(
                 text=f"v{mod.version} · {state_txt}",
                 bg=SURFACE,
-                fg="#d49791" if incompatible else (GOOD if checked else MUTED),
+                fg=WARN if incompatible else (GOOD if checked else MUTED),
             )
             self.mod_kind_pill.pack(side="left")
             self._meta_dot.pack(side="left", padx=(5, 5))
             self.mod_state_pill.pack(side="left")
 
             mp = mod.multiplayer
-            mbg, _mbd, mfg = MP_BADGE_COLORS.get(mp.scope, MP_BADGE_COLORS["unknown"])
+            mbg, _mbd, mfg = MP_BADGE_COLORS.get(mp.scope, MP_BADGE_COLORS["all_players"])
             self.mp_pill.configure(text=mp.short_label, bg=mbg, fg=mfg)
             self.mp_note_var.set(mp.effective_note)
             self.mp_strip.pack(fill="x", pady=(0, 4), before=self.summary_lbl)
@@ -2388,7 +2388,7 @@ class TkLoaderApp:
                 cb.pack(side="left", anchor="center")
 
                 mp_lbl = MULTIPLAYER_SHORT_LABELS.get(mod.multiplayer.scope, mod.multiplayer.scope)
-                _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mod.multiplayer.scope, MP_BADGE_COLORS["unknown"])
+                _mbg, _mbd, mfg = MP_BADGE_COLORS.get(mod.multiplayer.scope, MP_BADGE_COLORS["all_players"])
                 mp_pill = tk.Label(row, text=mp_lbl, bg=BG, fg=mfg, font=(UI_FONT, 7, "bold"), padx=3, pady=0)
                 mp_pill.pack(side="right", padx=(4, 2))
 
