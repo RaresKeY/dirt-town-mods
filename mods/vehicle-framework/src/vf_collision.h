@@ -862,4 +862,133 @@ inline bool resolve_vehicle_pair_collision(
     return true;
 }
 
+/* Test whether a vertical on-foot Walker capsule at world foot position `foot_w` overlaps any active solid collider. */
+inline bool capsule_overlaps_solid_vehicle_shapes(
+    const CollisionProfileDef& col,
+    const ArrangementPose& pose,
+    const Vec3d& veh_pos,
+    const Mat3& basis,
+    const Vec3d& foot_w,
+    float capsule_radius_m = 0.38f,
+    float capsule_height_m = 1.75f
+) {
+    const float r = maxf(0.15f, capsule_radius_m);
+    const float h = maxf(0.80f, capsule_height_m);
+    const float sample_y[3] = {
+        minf(0.35f, h * 0.25f),
+        h * 0.52f,
+        maxf(h - 0.25f, h * 0.75f),
+    };
+    const float margin = r + 0.05f;
+    for (uint32_t i = 0u; i < col.shape_count && i < kMaxCollidersPerVehicle; ++i) {
+        const auto& s = col.shapes[i];
+        if (s.kind == DT_VF_COL_TRIGGER_ZONE || s.kind == DT_VF_COL_WALKABLE_DECK) continue;
+        if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle
+            && pose.visible[s.parent_part_idx] == 0u) {
+            continue;
+        }
+        const Vec3 ctr = (s.parent_part_idx >= 0)
+            ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
+            : s.local_pos;
+        Quat vq = s.local_rot;
+        if (s.parent_part_idx >= 0 && static_cast<uint32_t>(s.parent_part_idx) < kMaxPartsPerVehicle) {
+            vq = quat_normalize(quat_mul(pose.model_space[s.parent_part_idx].rot, s.local_rot));
+        }
+        const Quat vq_inv = quat_conjugate(vq);
+        const Vec3 ext = (s.kind == DT_VF_COL_SPHERE)
+            ? Vec3{s.half_extents.x, s.half_extents.x, s.half_extents.x}
+            : ((s.kind == DT_VF_COL_CAPSULE || s.kind == DT_VF_COL_CYLINDER)
+                ? Vec3{s.half_extents.x + s.half_extents.y, s.half_extents.y, s.half_extents.y}
+                : s.half_extents);
+        for (int k = 0; k < 3; ++k) {
+            const Vec3d pt_w{foot_w.x, foot_w.y + static_cast<double>(sample_y[k]), foot_w.z};
+            const Vec3 rel_v = basis.mul_transpose(pt_w - veh_pos);
+            const Vec3 d = quat_rotate(vq_inv, rel_v - ctr);
+            const float dx = maxf(0.0f, absf(d.x) - ext.x);
+            const float dy = maxf(0.0f, absf(d.y) - ext.y);
+            const float dz = maxf(0.0f, absf(d.z) - ext.z);
+            if ((dx * dx + dy * dy + dz * dz) < (margin * margin)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Compute a capsule-clear, terrain-safe world foot position when dismounting a vehicle.
+ * Checks authored `local_exit` first, nudges outward along the exit direction if any solid collider overlaps
+ * (e.g., lowered front bucket or angled slope), and falls back to vehicle left/right side clearance if needed. */
+inline Vec3d compute_safe_dismount_position(
+    const CollisionProfileDef& col,
+    const ArrangementPose& pose,
+    const Vec3d& veh_pos,
+    const Quat& veh_rot,
+    const Vec3& local_exit,
+    TerrainHeightFn terrain_fn,
+    void* terrain_ctx,
+    float capsule_radius_m = 0.38f,
+    float capsule_height_m = 1.75f
+) {
+    const Mat3 basis = quat_to_mat3(veh_rot);
+    auto place_on_ground = [&](Vec3d p) -> Vec3d {
+        if (terrain_fn) {
+            const float gy = terrain_fn(p.x, p.z, static_cast<float>(p.y) + 4.0f, terrain_ctx);
+            if (isfinite_f(gy)) {
+                const double min_y = static_cast<double>(gy) + 0.15;
+                if (p.y < min_y) p.y = min_y;
+            }
+        }
+        return p;
+    };
+
+    const Vec3d base_w = place_on_ground(veh_pos + basis.mul(local_exit));
+    if (!capsule_overlaps_solid_vehicle_shapes(col, pose, veh_pos, basis, base_w, capsule_radius_m, capsule_height_m)) {
+        return base_w;
+    }
+
+    // Horizontal outward nudge direction derived from authored exit offset (fallback: vehicle left +X).
+    Vec3 horiz_local{local_exit.x, 0.0f, local_exit.z};
+    if (length_sq(horiz_local) < 1e-4f) horiz_local = {1.0f, 0.0f, 0.0f};
+    Vec3 push_w = basis.mul(normalize_or(horiz_local, {1.0f, 0.0f, 0.0f}));
+    push_w.y = 0.0f;
+    push_w = normalize_or(push_w, {1.0f, 0.0f, 0.0f});
+
+    for (int step = 1; step <= 6; ++step) {
+        const double dist = 0.25 * static_cast<double>(step);
+        const Vec3d cand = place_on_ground({
+            base_w.x + static_cast<double>(push_w.x) * dist,
+            base_w.y,
+            base_w.z + static_cast<double>(push_w.z) * dist,
+        });
+        if (!capsule_overlaps_solid_vehicle_shapes(col, pose, veh_pos, basis, cand, capsule_radius_m, capsule_height_m)) {
+            return cand;
+        }
+    }
+
+    // Side fallback (vehicle left +X, then right -X) if front exit is obstructed by a lowered bucket/attachment.
+    const float side_base = clampf(col.bounding_radius_m * 0.45f + 0.85f, 1.55f, 2.75f);
+    for (int side = 0; side < 2; ++side) {
+        const float sx = (side == 0) ? 1.0f : -1.0f;
+        for (int step = 0; step <= 5; ++step) {
+            const float x_off = sx * (side_base + 0.30f * static_cast<float>(step));
+            const Vec3d cand = place_on_ground(veh_pos + basis.mul({x_off, maxf(0.05f, local_exit.y), 0.0f}));
+            if (!capsule_overlaps_solid_vehicle_shapes(col, pose, veh_pos, basis, cand, capsule_radius_m, capsule_height_m)) {
+                return cand;
+            }
+        }
+    }
+    return base_w;
+}
+
+/* Bounded on-foot dismount velocity: zero when parked/creeping, gentle horizontal carryover (<= 2.5 m/s) when moving. */
+inline Vec3 compute_safe_dismount_velocity(const Vec3& veh_vel) {
+    if (!isfinite_f(veh_vel.x) || !isfinite_f(veh_vel.z)) return {};
+    const float h_sq = veh_vel.x * veh_vel.x + veh_vel.z * veh_vel.z;
+    if (h_sq <= 0.35f * 0.35f) return {};
+    const float h = sqrtf_fast(h_sq);
+    const float clamped = minf(h, 2.5f);
+    const float scale = clamped / maxf(h, 1e-4f);
+    return {veh_vel.x * scale, 0.0f, veh_vel.z * scale};
+}
+
 } // namespace dt_vf

@@ -114,7 +114,7 @@ constexpr Vec3  kPedalRInCab          = {-0.155f, 0.025f,  0.360f};
 constexpr Vec3  kPedalPadLocal        = { 0.000f, 0.065f,  0.055f};
 constexpr Vec3  kBeaconPivotInCab     = { 0.000f, 1.670f, -0.580f};
 constexpr Vec3  kCabEyeInCab          = { 0.003f, 1.065f, -0.122f}; /* Drive_Dozer Head + sit_eye sightline */
-constexpr Vec3  kSafeExitOffsetVeh    = { 2.000f, 0.050f, -0.300f}; /* Vehicle-space dismount outside left track & door */
+constexpr Vec3  kSafeExitOffsetVeh    = { 2.250f, 0.050f, -0.300f}; /* Vehicle-space dismount outside left track, landing & open door */
 constexpr float kCabMaxLookYawRad     = 145.0f * kDegToRad;
 
 // Rear-left quarter Trench Work camera (frames spinning rock chain, trench cut & spoil discharge)
@@ -731,7 +731,8 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     // Boom pitches around +X relative to baked 0 deg horizontal rest mesh (+16 deg transport .. -62 deg deep trench)
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_boom), AnimKind::HingeActuator, AnimSignal::Actuator0, {1.0f, 0.0f, 0.0f},
                             1.0f, -kBoomRestPitchRad, kBoomPitchMinRad - kBoomRestPitchRad, kBoomPitchMaxRad - kBoomRestPitchRad);
-    bp.anim_rig.add_channel(static_cast<uint32_t>(p_door), AnimKind::HingeActuator, AnimSignal::Actuator2, {0.0f, 1.0f, 0.0f}, 1.0f, 0.0f, 0.0f, kCabDoorMaxRad);
+    // Cab door extends rearward (-Z) from hinge: rotating around -Y swings the free edge outward toward vehicle left (+X)
+    bp.anim_rig.add_channel(static_cast<uint32_t>(p_door), AnimKind::HingeActuator, AnimSignal::Actuator2, {0.0f, -1.0f, 0.0f}, 1.0f, 0.0f, 0.0f, kCabDoorMaxRad);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_conv), AnimKind::Suspension,    AnimSignal::Actuator4, {1.0f, 0.0f, 0.0f}, 1.0f, 0.0f, -kConveyorShiftLimitM, kConveyorShiftLimitM);
     // Rock chain headshaft & tip idler spin around X; negative scale matches bottom-run spoil pull toward +Z
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_bhead), AnimKind::Spin, AnimSignal::ChainSpeed, {1.0f, 0.0f, 0.0f}, -inv_chn_r);

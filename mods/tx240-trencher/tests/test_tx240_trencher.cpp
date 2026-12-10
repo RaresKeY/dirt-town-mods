@@ -1785,6 +1785,56 @@ int main() {
         }
     }
 
-    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (14/14 suites)!\n");
+    // 15) TX240 outward cab door swing (-Y hinge, +X outward) & safe dismount clearance (cab lowered & raised)
+    {
+        auto flat_ground = [](double, double, float, void*) -> float { return 0.0f; };
+        auto dry_water   = [](double, double, float, void*) -> float { return -50.0f; };
+        for (int elevated = 0; elevated < 2; ++elevated) {
+            VehicleFrameworkWorld w{};
+            w.init_defaults();
+            const uint32_t uid = w.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false);
+            assert(uid != 0u);
+            assert(w.enter_seat(uid, 0, false));
+            auto& tv = w.vehicles[w.find_vehicle_slot_by_uid(uid)];
+            const auto& tbp = w.blueprints[tv.blueprint_idx];
+
+            if (elevated != 0) {
+                tv.trencher.cab_elev_target = 1u;
+                for (int i = 0; i < 160; ++i) w.step_fixed_tick(1.0f / 60.0f, flat_ground, dry_water, nullptr);
+                assert(tv.trencher.cab_elev_m > tx240_cfg::kCabElevationMaxM - 0.02f);
+            } else {
+                w.step_fixed_tick(1.0f / 60.0f, flat_ground, dry_water, nullptr);
+                assert(tv.trencher.cab_elev_m < 0.01f);
+            }
+
+            // Closed door: free rearward edge (-Z in door local) sits flush along hinge X
+            const Vec3 hinge_closed = tv.pose.point_in_vehicle_space(tx240_cfg::kPartCabDoor, {0.0f, 0.0f, 0.0f});
+            const Vec3 edge_closed  = tv.pose.point_in_vehicle_space(tx240_cfg::kPartCabDoor, {0.0f, 0.0f, -0.75f});
+            assert(std::fabs(edge_closed.x - hinge_closed.x) < 0.02f);
+
+            // Dismounting opens cab door (door_open_target = 1u) and steps Actuator2 to kCabDoorMaxRad (72 deg)
+            assert(w.exit_seat(uid, 0, false));
+            assert(tv.op.door_open_target == 1u);
+            for (int i = 0; i < 120; ++i) w.step_fixed_tick(1.0f / 60.0f, flat_ground, dry_water, nullptr);
+            assert(tv.anim.actuator_val[2] > tx240_cfg::kCabDoorMaxRad - 0.02f);
+
+            const Vec3 hinge_open = tv.pose.point_in_vehicle_space(tx240_cfg::kPartCabDoor, {0.0f, 0.0f, 0.0f});
+            const Vec3 edge_open  = tv.pose.point_in_vehicle_space(tx240_cfg::kPartCabDoor, {0.0f, 0.0f, -0.75f});
+            // Free edge MUST swing OUTWARD toward vehicle left (+X > hinge_x + 0.65 m), never inward (-X)!
+            assert(edge_open.x > hinge_open.x + 0.65f);
+            assert(std::fabs(edge_open.y - hinge_open.y) < 0.02f);
+
+            // Safe dismount position lands outside left track (+1.375) and clears all solid colliders & terrain
+            const Vec3d exit_w = compute_safe_dismount_position(
+                tbp.collision, tv.pose, tv.pos, tv.rot,
+                tbp.arrangement.seats[0].exit_offset, flat_ground, nullptr);
+            assert(exit_w.x >= 2.05);
+            assert(exit_w.y >= 0.14 && exit_w.y <= 0.60);
+            assert(!capsule_overlaps_solid_vehicle_shapes(
+                tbp.collision, tv.pose, tv.pos, quat_to_mat3(tv.rot), exit_w));
+        }
+    }
+
+    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (15/15 suites)!\n");
     return 0;
 }

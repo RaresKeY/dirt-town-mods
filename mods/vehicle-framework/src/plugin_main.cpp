@@ -3593,18 +3593,37 @@ void poll_local_vehicle_controls(void* world, float dt) {
             if (prev_seat >= 0 && static_cast<uint32_t>(prev_seat) < exiting_bp.arrangement.seat_count) {
                 local_exit = exiting_bp.arrangement.seats[prev_seat].exit_offset;
             }
-            dt_vf::Vec3d exit_w = exiting_v.pos + dt_vf::quat_to_mat3(exiting_v.rot).mul(local_exit);
-            const float gy = live_terrain_cb(exit_w.x, exit_w.z, static_cast<float>(exit_w.y) + 4.0f, world);
-            if (dt_vf::isfinite_f(gy) && exit_w.y < static_cast<double>(gy) + 0.15) {
-                exit_w.y = static_cast<double>(gy) + 0.15;
-            }
+            const dt_vf::Vec3d exit_w = dt_vf::compute_safe_dismount_position(
+                exiting_bp.collision, exiting_v.pose, exiting_v.pos, exiting_v.rot,
+                local_exit, live_terrain_cb, world);
+            const dt_vf::Vec3 exit_vel = dt_vf::compute_safe_dismount_velocity(exiting_v.vel);
             const float exit_yaw = exiting_v.yaw;
             g_vf.exit_seat(exiting_v.instance_uid, pslot, true);
             remove_seated_walker_step_guard(avatar);
             if (avatar && physics) {
+                // Calling avatar_seat_sync twice ensures prev_pos == new_pos on the second call so Dirt Town's
+                // seated sync writes zero finite-difference velocity into Walker::vel (+0xEA0) instead of
+                // (exit_w - seat_pos) / (1/60) (~180 m/s on elevated cabs).
                 sync_avatar_to_world_pos(avatar, physics, 1.0f / 60.0f, exit_w.x, exit_w.y, exit_w.z, -exit_yaw);
-                if (av_jolt != 0xFFFFFFFFu && g_jolt_set_active) {
-                    g_jolt_set_active(physics, av_jolt, 1u);
+                sync_avatar_to_world_pos(avatar, physics, 1.0f / 60.0f, exit_w.x, exit_w.y, exit_w.z, -exit_yaw);
+                if (av_jolt != 0xFFFFFFFFu) {
+                    // Teleport Walker Jolt body directly to exit_w and zero/clamp its linear & angular velocity
+                    // before reactivating so MoveKinematic never leaves residual launch velocity on the capsule.
+                    const dt_vf::Quat exit_q = dt_vf::quat_from_axis_angle({0.0f, 1.0f, 0.0f}, exit_yaw);
+                    alignas(32) double exit_pos_d[4] = {exit_w.x, exit_w.y, exit_w.z, 0.0};
+                    alignas(16) float exit_quat_f[4] = {exit_q.x, exit_q.y, exit_q.z, exit_q.w};
+                    alignas(16) float exit_lin_f[4] = {exit_vel.x, exit_vel.y, exit_vel.z, 0.0f};
+                    alignas(16) float zero_ang_f[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    if (g_phys_set_body_xform) {
+                        g_phys_set_body_xform(physics, av_jolt, exit_pos_d, exit_quat_f);
+                    }
+                    void* bi = physics_body_interface(physics);
+                    if (bi && g_jph_bi_set_lin_ang_vel) {
+                        g_jph_bi_set_lin_ang_vel(bi, &av_jolt, exit_lin_f, zero_ang_f);
+                    }
+                    if (g_jolt_set_active) {
+                        g_jolt_set_active(physics, av_jolt, 1u);
+                    }
                 }
             }
             driven_slot = -1;
@@ -6613,7 +6632,7 @@ void draw_trailer_paint_section(float width, float unit) {
     for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
         const auto& v = g_vf.vehicles[i];
         if (!v.active || v.auth.owner_slot != pslot || v.blueprint_idx >= g_vf.blueprint_count) continue;
-        if (g_vf.blueprints[v.blueprint_idx].is_external_plugin) continue;
+        if (g_vf.blueprints[v.blueprint_idx].paint.area_count == 0u) continue;
         owned_slots[owned_cnt++] = i;
     }
     if (owned_cnt == 0u) return;

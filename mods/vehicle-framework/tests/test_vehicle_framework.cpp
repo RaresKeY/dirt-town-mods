@@ -6078,6 +6078,76 @@ int main() {
         std::printf("[PASS] S70 bucket cutting gates, solid-OBB digging/rock refusal, S70 wheeled/tracked bump/rut/wall & loose-dirt drag isolation\n");
     }
 
+    // 44) Shared Safe Dismount (TX240, S70 Bucket-Up/Down, Baja on flat & slopes + zero-launch velocity)
+    //     and External-Plugin Paintability Contract (QH-400)
+    {
+        auto flat_10 = [](double, double, float, void*) -> float { return 10.0f; };
+        auto slope_10 = [](double x, double, float, void*) -> float { return 10.0f + static_cast<float>(x) * 0.20f; };
+        auto dry_water = [](double, double, float, void*) -> float { return -50.0f; };
+
+        auto w = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+        w->init_defaults();
+
+        // 44a. Parked/creeping velocity clamps to EXACT zero; slow travel clamps horizontal <= 2.5 m/s, vertical == 0
+        {
+            const dt_vf::Vec3 v_parked = dt_vf::compute_safe_dismount_velocity({0.10f, -0.20f, 0.25f});
+            assert(v_parked.x == 0.0f && v_parked.y == 0.0f && v_parked.z == 0.0f);
+
+            const dt_vf::Vec3 v_slow = dt_vf::compute_safe_dismount_velocity({0.0f, 4.0f, 1.50f});
+            assert(std::fabs(v_slow.z - 1.50f) < 1e-4f && v_slow.y == 0.0f);
+
+            const dt_vf::Vec3 v_fast = dt_vf::compute_safe_dismount_velocity({3.0f, -8.0f, 6.0f});
+            const float h = dt_vf::sqrtf_fast(v_fast.x * v_fast.x + v_fast.z * v_fast.z);
+            assert(std::fabs(h - 2.50f) < 1e-3f && v_fast.y == 0.0f);
+        }
+
+        // 44b. All 3 built-in vehicles (TX240, S70 bucket raised & lowered, Baja) produce capsule-clear dismounts
+        const char* bp_ids[3] = {"dt_trencher_tx240", "dt_skidsteer_compact", "dt_buggy_maverick"};
+        for (int bi = 0; bi < 3; ++bi) {
+            const uint32_t uid = w->spawn_vehicle(0, bp_ids[bi], {static_cast<double>(bi) * 15.0, 10.0, 0.0}, 0.35f, false, false);
+            assert(uid != 0u);
+            auto& v = w->vehicles[w->find_vehicle_slot_by_uid(uid)];
+            const auto& bp = w->blueprints[v.blueprint_idx];
+            w->step_fixed_tick(1.0f / 60.0f, flat_10, dry_water, nullptr);
+
+            // Flat ground check
+            const dt_vf::Vec3d ex_flat = dt_vf::compute_safe_dismount_position(
+                bp.collision, v.pose, v.pos, v.rot, bp.arrangement.seats[0].exit_offset, flat_10, nullptr);
+            assert(ex_flat.y >= 10.14);
+            assert(!dt_vf::capsule_overlaps_solid_vehicle_shapes(
+                bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), ex_flat));
+
+            // Slope check
+            const dt_vf::Vec3d ex_slope = dt_vf::compute_safe_dismount_position(
+                bp.collision, v.pose, v.pos, v.rot, bp.arrangement.seats[0].exit_offset, slope_10, nullptr);
+            assert(ex_slope.y >= static_cast<double>(slope_10(ex_slope.x, ex_slope.z, 0.0f, nullptr)) + 0.14);
+            assert(!dt_vf::capsule_overlaps_solid_vehicle_shapes(
+                bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), ex_slope));
+
+            // S70 lowered bucket directly blocking front exit {0, 0, 1.45} -> automatically nudges clear!
+            if (bi == 1) {
+                v.anim.actuator_val[0] = -0.10f;
+                v.anim.actuator_val[1] = 0.0f;
+                dt_vf::AnimInputSignals ain{};
+                v.anim.step_and_apply(bp.anim_rig, bp.arrangement, ain, 0.0f, v.pose);
+                const dt_vf::Vec3d ex_bkt = dt_vf::compute_safe_dismount_position(
+                    bp.collision, v.pose, v.pos, v.rot, bp.arrangement.seats[0].exit_offset, flat_10, nullptr);
+                assert(ex_bkt.y >= 10.14);
+                assert(!dt_vf::capsule_overlaps_solid_vehicle_shapes(
+                    bp.collision, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), ex_bkt));
+            }
+            w->despawn_vehicle(uid, 0, false);
+        }
+
+        // 44c. External-plugin QH-400 declares paint.area_count > 0 so Forward Station Paint tab includes it
+        const int32_t qh_idx = w->find_blueprint_index("qh400_helicopter");
+        assert(qh_idx >= 0);
+        assert(w->blueprints[qh_idx].is_external_plugin);
+        assert(w->blueprints[qh_idx].paint.area_count == 5u);
+
+        std::printf("[PASS] Shared safe dismount clearance & zero-launch velocity (TX240/S70/Baja) + QH-400 paint parity\n");
+    }
+
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
     return 0;
 }
