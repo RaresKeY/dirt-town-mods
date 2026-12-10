@@ -1478,8 +1478,8 @@ class TkTrustWarningDialog:
         self._summary_text = "\n".join(format_untrusted_dll_lines(self.entries))
 
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.title("Import as Chainload DLL" if chainload_override else "Untrusted Third-Party DLL Warning")
-        self.win.geometry("560x360")
         self.win.minsize(480, 310)
         self.win.configure(bg=BG)
         self.win.transient(parent)
@@ -1496,25 +1496,44 @@ class TkTrustWarningDialog:
         body = tk.Frame(self.win, bg=BG, padx=16, pady=14)
         body.pack(fill="both", expand=True)
 
-        hdr = tk.Frame(body, bg=BG)
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+
+        viewport = tk.Frame(body, bg=BG)
+        viewport.pack(fill="both", expand=True)
+        canvas = tk.Canvas(viewport, bg=BG, highlightthickness=0, borderwidth=0, width=1, height=1)
+        scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        content = tk.Frame(canvas, bg=BG)
+        content_window = canvas.create_window(0, 0, window=content, anchor="nw")
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        self.win.bind("<MouseWheel>", lambda event: canvas.yview_scroll(-1 if event.delta > 0 else 1, "units"))
+        self.win.bind("<Button-4>", lambda _event: canvas.yview_scroll(-1, "units"))
+        self.win.bind("<Button-5>", lambda _event: canvas.yview_scroll(1, "units"))
+
+        hdr = tk.Frame(content, bg=BG)
         hdr.pack(fill="x", pady=(0, 6))
-        tk.Label(
+        badge = tk.Label(
             hdr, text="WARNING", bg="#332a1b", fg=WARN, font=(UI_FONT, 8, "bold"), padx=6, pady=2,
-        ).pack(side="left", padx=(0, 8))
-        tk.Label(
+        )
+        badge.pack(side="left", padx=(0, 8))
+        title = tk.Label(
             hdr,
             text="Unrecognized mod archive" if chainload_override else "Only add or run third-party DLLs from trusted sources",
-            bg=BG, fg="#f2f2f2", font=(UI_FONT, 10, "bold"), anchor="w", justify="left", wraplength=430,
-        ).pack(side="left", fill="x", expand=True)
+            bg=BG, fg="#f2f2f2", font=(UI_FONT, 10, "bold"), anchor="w", justify="left",
+        )
+        title.pack(side="left", fill="x", expand=True)
 
         context = tk.Label(
-            body, text=f"Action: {context_label}", bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w",
-            justify="left", wraplength=520,
+            content, text=f"Action: {context_label}", bg=BG, fg=MUTED, font=(UI_FONT, 9), anchor="w",
+            justify="left",
         )
         context.pack(fill="x", pady=(0, 6))
 
         message = tk.Label(
-            body,
+            content,
             text=(
                 "After you apply your mods, the loader will try this DLL at game startup. "
                 "Compatibility is unverified. DLLs run with your user permissions, so only continue if you trust it."
@@ -1522,36 +1541,37 @@ class TkTrustWarningDialog:
                 "Native Windows DLLs execute with full access to your computer and files. "
                 "Only import, chainload, or run third-party DLLs from trusted sources you have verified yourself."
             ),
-            bg=BG, fg="#cfcfcf", font=(UI_FONT, 9), anchor="w", justify="left", wraplength=520,
+            bg=BG, fg="#cfcfcf", font=(UI_FONT, 9), anchor="w", justify="left",
         )
         message.pack(fill="x", pady=(0, 8))
 
-        def wrap_copy(event) -> None:
-            width = max(1, event.width - 32)
+        def fit_content(width: int) -> None:
+            canvas.itemconfigure(content_window, width=width)
+            title.configure(wraplength=max(1, width - badge.winfo_reqwidth() - 8))
             context.configure(wraplength=width)
             message.configure(wraplength=width)
 
-        body.bind("<Configure>", wrap_copy)
+        canvas.bind("<Configure>", lambda event: fit_content(event.width))
 
         tk.Label(
-            body,
+            content,
             text=f"DETECTED THIRD-PARTY DLL(S) ({len(self.entries)})",
             bg=BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w",
         ).pack(fill="x", pady=(0, 4))
 
         self.details_box = tk.Text(
-            body,
+            content,
             bg=FIELD, fg="#e4e4e4", font=(MONO_FONT, 9),
-            height=6, relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            width=1, height=6, relief="flat", highlightbackground=BORDER, highlightthickness=1,
             padx=8, pady=6, wrap="word",
         )
         self.details_box.insert("1.0", self._summary_text)
         self.details_box.configure(state="disabled")
-        self.details_box.pack(fill="both", expand=True, pady=(0, 8))
+        self.details_box.pack(fill="x")
 
         self.dont_show_var = tk.BooleanVar(value=False)
         self.dont_show_checkbox = ttk.Checkbutton(
-            body,
+            footer,
             text="Don't show this warning again",
             variable=self.dont_show_var,
             style="DarkTrust.TCheckbutton",
@@ -1559,7 +1579,7 @@ class TkTrustWarningDialog:
         if not chainload_override:
             self.dont_show_checkbox.pack(anchor="w", pady=(0, 10))
 
-        btn_row = tk.Frame(body, bg=BG)
+        btn_row = tk.Frame(footer, bg=BG)
         btn_row.pack(fill="x")
         self.allow_btn = tk.Button(
             btn_row,
@@ -1578,6 +1598,16 @@ class TkTrustWarningDialog:
             command=self.confirm_cancel,
         )
         self.cancel_btn.pack(side="right")
+
+        # Measure wrapped copy at the opening width. The footer keeps its space
+        # if the monitor or a manual resize makes the viewport shorter.
+        width = 560
+        self.win.update_idletasks()
+        fit_content(width - 32 - scrollbar.winfo_reqwidth())
+        self.win.update_idletasks()
+        height = content.winfo_reqheight() + footer.winfo_reqheight() + 36
+        self.win.geometry(f"{width}x{min(max(360, height), self.win.maxsize()[1])}")
+        self.win.deiconify()
         self.cancel_btn.focus_set()
 
     @property

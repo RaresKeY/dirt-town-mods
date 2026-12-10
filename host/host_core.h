@@ -34,7 +34,7 @@ constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
-constexpr char kHostVersion[] = "0.6.4";
+constexpr char kHostVersion[] = "0.6.5";
 constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
 constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;

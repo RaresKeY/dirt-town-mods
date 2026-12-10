@@ -1040,6 +1040,38 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_dll_confirmation_actions_stay_visible_at_high_dpi(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        try:
+            root_tk.tk.call("tk", "scaling", 2.0)  # 144 DPI at 72 points per inch.
+            archive_name = "Dirt_Town_" + "Staging_Compatibility_Patch_" * 7 + "Windows_x64.zip"
+            entries = [core.UntrustedDllEntry("Example.dll", "Chainload DLL", archive_name, "a" * 64)]
+            for standalone in (False, True):
+                for allow in (False, True):
+                    with self.subTest(standalone=standalone, allow=allow):
+                        dialog = ui_tk.TkTrustWarningDialog(
+                            root_tk, entries, f"Import {archive_name}", chainload_override=standalone,
+                        )
+                        for size in (None, "480x310"):
+                            if size:
+                                dialog.win.geometry(size)
+                            dialog.win.update()
+                            bottom = dialog.win.winfo_rooty() + dialog.win.winfo_height()
+                            for button in (dialog.cancel_btn, dialog.allow_btn):
+                                self.assertTrue(button.winfo_ismapped())
+                                self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), bottom)
+                        self.assertIn("Example.dll", dialog.summary_text)
+                        (dialog.allow_btn if allow else dialog.cancel_btn).invoke()
+                        self.assertEqual(dialog.allowed, allow)
+        finally:
+            root_tk.destroy()
+
     def test_tk_unrecognized_standalone_dll_override(self):
         import tkinter as tk
         import ui_tk
