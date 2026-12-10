@@ -82,7 +82,7 @@ constexpr MenuBuildTable kBuild27140130 = {
     0x17659E0u, 0x1769650u, 0x17C8AE0u, 0x17C89D0u, 0x17DE300u, 0x1765F80u, 0x17FED90u,
 };
 
-constexpr size_t kMaxChoices = 64;
+constexpr size_t kMaxChoices = 256;
 constexpr size_t kRowsPerPage = 8;
 
 constexpr uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {

@@ -1740,7 +1740,7 @@ uint32_t save_ingame_config(
             g_chainload_entries, chain_count, chain_enabled,
             g_ingame_config_buffer, sizeof(g_ingame_config_buffer))) {
         if (detail_out && detail_cap)
-            cstr_copy(detail_out, detail_cap, "In-game configuration exceeded 16 KiB buffer limit.");
+            cstr_copy(detail_out, detail_cap, "In-game configuration exceeded 64 KiB buffer limit.");
         return DT_MOD_ERR_LIMIT_REACHED;
     }
 
@@ -1837,7 +1837,7 @@ uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_
             cstr_copy(detail_out, detail_cap, "Invalid mod choice selection.");
         return DT_MOD_ERR_INVALID_ARG;
     }
-    uint8_t cur_chain[kMaxChainloadInventory]{};
+    static uint8_t cur_chain[kMaxChainloadInventory];
     for (size_t i = 0; i < g_chainload_entry_count && i < kMaxChainloadInventory; ++i)
         cur_chain[i] = g_chainload_entries[i].enabled ? 1u : 0u;
     return save_ingame_config(enabled, count, cur_chain, g_chainload_entry_count, detail_out, detail_cap);
@@ -1864,7 +1864,7 @@ void apply_ingame_choices() {
 
     memcpy(choices, g_plugins, g_plugin_count * sizeof(DiscoveredPlugin));
     parse_dt_mods_toml(body, choices, g_plugin_count, nullptr, nullptr);
-    uint8_t enabled[kMaxMods]{};
+    static uint8_t enabled[kMaxMods];
     for (size_t i = 0; i < g_plugin_count; ++i)
         enabled[i] = choices[i].enabled ? 1u : 0u;
     const uint32_t vrc = validate_mod_choices(g_plugins, g_plugin_count, enabled);
@@ -2049,7 +2049,7 @@ void discover_plugins_in_root(PluginRoot root) {
             host_log(DT_LOG_INFO, "host", msg);
         } else if (add_res == PluginAddResult::CapacityReached) {
             char msg[200];
-            cstr_copy(msg, sizeof(msg), "Plugin discovery capacity reached (64); skipping ");
+            cstr_copy(msg, sizeof(msg), "Plugin discovery capacity reached (256); skipping ");
             cstr_append(msg, sizeof(msg), root_name);
             cstr_append(msg, sizeof(msg), "/");
             cstr_append(msg, sizeof(msg), parsed.id);
@@ -2092,7 +2092,7 @@ void auto_discover_chainload_dlls() {
     if (!find || find == invalid_handle())
         return;
 
-    constexpr size_t kMaxAutoCandidates = 16u;
+    constexpr size_t kMaxAutoCandidates = kMaxChainloadInventory;
     static char candidates[kMaxAutoCandidates][kMaxChainloadName];
     size_t cand_count = 0u;
     do {
@@ -2550,7 +2550,8 @@ void dt_host_bootstrap_phase2() {
     }
 
     // 4. Resolve conflicts, transitive requires, cycles, and topological load order.
-    size_t load_order[kMaxMods]{};
+    static size_t load_order[kMaxMods];
+    memset(load_order, 0, sizeof(load_order));
     const size_t planned_count = slab_ok
         ? plan_plugin_load_order(g_plugins, g_plugin_count, g_exe_sha256, load_order, kMaxMods)
         : 0u;
@@ -2607,7 +2608,8 @@ void dt_host_bootstrap_phase2() {
 
     // 5. Load each planned plugin DLL in topological order with transactional hook rollback,
     //    persistent per-plugin DtHostApi / mod_dir storage, and dual-ABI ModLoaderApi isolation.
-    uint8_t runtime_active_flags[kMaxMods]{};
+    static uint8_t runtime_active_flags[kMaxMods];
+    memset(runtime_active_flags, 0, sizeof(runtime_active_flags));
     uint32_t loaded_ok = 0;
     for (size_t step = 0; step < planned_count; ++step) {
         const size_t idx = load_order[step];

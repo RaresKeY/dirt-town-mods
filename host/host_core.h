@@ -18,19 +18,19 @@
 
 namespace dt_host {
 
-constexpr size_t kTrampolineCapacity = 128 * 1024;
-constexpr size_t kMaxHooks = 512;
-constexpr size_t kMaxGraphicsRows = 64;
-constexpr size_t kMaxModSettingsSections = 32;
-constexpr size_t kMaxServices = 32;
-constexpr size_t kMaxPostInit = 32;
-constexpr size_t kMaxChainloads = 8;
-constexpr size_t kMaxChainloadInventory = 16;
+constexpr size_t kTrampolineCapacity = 256 * 1024;
+constexpr size_t kMaxHooks = 1024;
+constexpr size_t kMaxGraphicsRows = 128;
+constexpr size_t kMaxModSettingsSections = 64;
+constexpr size_t kMaxServices = 64;
+constexpr size_t kMaxPostInit = 256;
+constexpr size_t kMaxChainloads = 16;
+constexpr size_t kMaxChainloadInventory = 32;
 constexpr size_t kMaxChainloadName = 128;
-constexpr size_t kMaxMods = 64;
+constexpr size_t kMaxMods = 256;
 constexpr size_t kMaxPath = 512;
 constexpr size_t kMaxJsonBytes = 65536;
-constexpr size_t kConfigCapacity = 16384;
+constexpr size_t kConfigCapacity = 65536;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
 
@@ -1250,7 +1250,7 @@ inline bool format_host_instance_event_name(uint32_t pid, char16_t* out, size_t 
 struct ChainloadList {
     char names[kMaxChainloads][kMaxChainloadName];
     size_t count;
-    char disabled_names[kMaxChainloads][kMaxChainloadName];
+    char disabled_names[kMaxChainloadInventory][kMaxChainloadName];
     size_t disabled_count;
     bool auto_discover;
 
@@ -1314,7 +1314,7 @@ struct ChainloadList {
             return false;
         if (is_disabled(name))
             return true;
-        if (disabled_count >= kMaxChainloads)
+        if (disabled_count >= kMaxChainloadInventory)
             return false;
         cstr_copy(disabled_names[disabled_count], sizeof(disabled_names[disabled_count]), name);
         ++disabled_count;

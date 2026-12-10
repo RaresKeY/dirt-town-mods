@@ -379,8 +379,8 @@ static void test_chainload_toml_parsing_and_safety() {
     assert(!is_safe_chainload_dll(too_long));
     assert(is_safe_chainload_dll("a.dll"));
 
-    // Capacity bound (kMaxChainloads = 8)
-    for (int i = 0; i < 16; ++i) {
+    // Capacity bound (kMaxChainloads = 16)
+    for (int i = 0; i < 24; ++i) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "dll_%d.dll", i);
         chain.add(buf);
@@ -390,7 +390,8 @@ static void test_chainload_toml_parsing_and_safety() {
 }
 
 static void test_dual_root_discovery_and_paths() {
-    DiscoveredPlugin mods[kMaxMods]{};
+    static DiscoveredPlugin mods[kMaxMods]{};
+    std::memset(mods, 0, sizeof(mods));
     size_t count = 0;
 
     // 1. Scan dt_mods/ first: asset-overlay (prio 90) and dlss (prio 50)
@@ -1459,6 +1460,162 @@ static void test_diagnostics_report_completeness_and_privacy() {
     std::printf("[PASS] test_diagnostics_report_completeness_and_privacy\n");
 }
 
+static void test_scaled_capacity_16_chainloads_and_256_mods() {
+    static_assert(kMaxChainloads == 16u, "Expected 16 active chainload slots");
+    static_assert(kMaxChainloadInventory == 32u, "Expected 32 chainload inventory slots");
+    static_assert(kMaxMods == 256u, "Expected 256 native plugin slots");
+    static_assert(kConfigCapacity == 65536u, "Expected 64 KiB config buffer");
+    static_assert(kMaxHooks == 1024u, "Expected 1024 hook records");
+    static_assert(kTrampolineCapacity == 256u * 1024u, "Expected 256 KiB trampoline slab");
+    static_assert(kMaxGraphicsRows == 128u, "Expected 128 graphics rows");
+    static_assert(kMaxModSettingsSections == 64u, "Expected 64 MOD SETTINGS sections");
+    static_assert(kMaxServices == 64u, "Expected 64 service slots");
+    static_assert(kMaxPostInit == 256u, "Expected 256 post-init callback slots");
+
+    // 1. 16 active chainload slots accepted, 17th rejected; 32 inventory + disabled vetoes honored.
+    ChainloadList chain{};
+    chain.reset();
+    for (size_t i = 0; i < kMaxChainloads; ++i) {
+        char dll[64];
+        std::snprintf(dll, sizeof(dll), "dt_chainload_%02zu.dll", i);
+        assert(chain.add_auto_discovered(dll));
+    }
+    assert(chain.count == 16u);
+    assert(!chain.add_auto_discovered("dt_chainload_16.dll"));
+    assert(!chain.add("extra_17th.dll"));
+    assert(chain.count == 16u);
+
+    ChainloadList disabled_only{};
+    disabled_only.reset();
+    for (size_t i = 0; i < kMaxChainloadInventory; ++i) {
+        char dll[64];
+        std::snprintf(dll, sizeof(dll), "dt_chainload_veto_%02zu.dll", i);
+        assert(disabled_only.add_disabled(dll));
+    }
+    assert(disabled_only.disabled_count == 32u);
+    assert(!disabled_only.add_disabled("dt_chainload_veto_32.dll"));
+    assert(disabled_only.is_disabled("dt_chainload_veto_31.dll"));
+    assert(!disabled_only.add_auto_discovered("dt_chainload_veto_31.dll"));
+
+    static ChainloadEntry entries[kMaxChainloadInventory]{};
+    std::memset(entries, 0, sizeof(entries));
+    size_t entry_count = 0u;
+    uint8_t chain_sel[kMaxChainloadInventory]{};
+    for (size_t i = 0; i < kMaxChainloadInventory; ++i) {
+        char dll[80];
+        std::snprintf(dll, sizeof(dll), "dt_chainload_loader_slot_%02zu_community_bridge.dll", i);
+        const bool is_active = (i < kMaxChainloads);
+        const size_t idx = upsert_chainload_entry(
+            entries, entry_count, dll, is_active, true,
+            is_active ? ChainloadEntryStatus::Loaded : ChainloadEntryStatus::Disabled
+        );
+        assert(idx == i);
+        chain_sel[i] = is_active ? 1u : 0u;
+    }
+    assert(entry_count == 32u);
+    assert(upsert_chainload_entry(
+        entries, entry_count, "dt_chainload_overflow_33.dll", true, true, ChainloadEntryStatus::Pending
+    ) == kMaxChainloadInventory);
+
+    // 2. 256 native plugins accepted, 257th rejected with CapacityReached, planned in valid order.
+    static DiscoveredPlugin mods[kMaxMods]{};
+    std::memset(mods, 0, sizeof(mods));
+    size_t mod_count = 0u;
+    uint8_t mod_sel[kMaxMods]{};
+    for (size_t i = 0; i < kMaxMods; ++i) {
+        char id[64];
+        // Use 50-char IDs so 256 mods + 32 chainloads exceed the legacy 16 KiB cap cleanly.
+        std::snprintf(id, sizeof(id), "scaled-community-plugin-slot-%03zu-long-identifier-xx", i);
+        char json[320];
+        if (i == 0u) {
+            std::snprintf(
+                json, sizeof(json),
+                R"({"name":"Scaled Mod %03zu","allow_unknown_build":true,"plugin":{"dll":"m.dll","priority":%d}})",
+                i, static_cast<int>(1000 - i)
+            );
+        } else {
+            char prev_id[64];
+            std::snprintf(prev_id, sizeof(prev_id), "scaled-community-plugin-slot-%03zu-long-identifier-xx", i - 1u);
+            std::snprintf(
+                json, sizeof(json),
+                R"({"name":"Scaled Mod %03zu","allow_unknown_build":true,"requires":["%s"],"plugin":{"dll":"m.dll","priority":%d}})",
+                i, prev_id, static_cast<int>(1000 - i)
+            );
+        }
+        DiscoveredPlugin parsed{};
+        assert(parse_plugin_manifest(json, id, parsed, (i % 2u == 0u) ? PluginRoot::DtMods : PluginRoot::Mods));
+        assert(add_discovered_plugin(mods, mod_count, parsed, kMaxMods) == PluginAddResult::Added);
+        mod_sel[i] = 1u;
+    }
+    assert(mod_count == 256u);
+
+    DiscoveredPlugin overflow_mod{};
+    assert(parse_plugin_manifest(
+        R"({"name":"Overflow 257","allow_unknown_build":true,"plugin":{"dll":"over.dll","priority":1}})",
+        "scaled-overflow-257", overflow_mod, PluginRoot::Mods
+    ));
+    assert(add_discovered_plugin(mods, mod_count, overflow_mod, kMaxMods) == PluginAddResult::CapacityReached);
+    assert(mod_count == 256u);
+
+    static size_t order[kMaxMods]{};
+    const size_t planned = plan_plugin_load_order(mods, mod_count, kStockBuild27184849Sha, order, kMaxMods);
+    assert(planned == 256u);
+    for (size_t i = 0; i < 256u; ++i)
+        assert(order[i] == i);
+
+    char detail[256]{};
+    assert(validate_mod_choices_ex(mods, mod_count, mod_sel, detail, sizeof(detail)) == DT_MOD_OK);
+
+    // 3. Serialize & round-trip >16 KiB dt_mods.ingame.toml inside 64 KiB kConfigCapacity.
+    static char toml_buf[kConfigCapacity]{};
+    constexpr char kHash[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert(serialize_ingame_toml(
+        kHash, mods, mod_count, mod_sel, entries, entry_count, chain_sel, toml_buf, sizeof(toml_buf)
+    ));
+    const size_t toml_len = cstr_len(toml_buf);
+    assert(toml_len > 16384u && toml_len < kConfigCapacity);
+
+    // Verify legacy 16 KiB buffer would have failed closed on this exact 256-mod payload.
+    static char legacy_16k[16384]{};
+    assert(!serialize_ingame_toml(
+        kHash, mods, mod_count, mod_sel, entries, entry_count, chain_sel, legacy_16k, sizeof(legacy_16k)
+    ));
+
+    ChainloadList parsed_chain{};
+    parsed_chain.reset();
+    assert(parse_ingame_toml_chainload(toml_buf, kHash, parsed_chain));
+    assert(parsed_chain.count == 16u);
+    assert(parsed_chain.disabled_count == 16u);
+
+    const char* body = match_ingame_toml_base_hash(toml_buf, kHash);
+    assert(body != nullptr);
+    for (size_t i = 0; i < mod_count; ++i)
+        mods[i].enabled = false;
+    parse_dt_mods_toml(body, mods, mod_count, nullptr, nullptr);
+    for (size_t i = 0; i < mod_count; ++i)
+        assert(mods[i].enabled);
+
+    // 4. Privacy-scrubbed diagnostics report fits all 256 mods + 32 chainloads within 64 KiB.
+    DiagnosticsSnapshot snap{};
+    snap.host_version = kHostVersion;
+    snap.build_id = "27184849";
+    snap.exe_sha256 = kStockBuild27184849Sha;
+    snap.active_hotkey_vk = kVkF7;
+    snap.builtin_mods_menu_enabled = true;
+    snap.ui_hooks_installed = true;
+    snap.mods = mods;
+    snap.mod_count = mod_count;
+    snap.chainloads = entries;
+    snap.chainload_count = entry_count;
+    static char diag_buf[kConfigCapacity]{};
+    const size_t diag_len = format_diagnostics_report(snap, diag_buf, sizeof(diag_buf));
+    assert(diag_len > 16384u && diag_len < kConfigCapacity);
+    assert(std::strstr(diag_buf, "scaled-community-plugin-slot-255-long-identifier-xx") != nullptr);
+    assert(std::strstr(diag_buf, "dt_chainload_loader_slot_31_community_bridge.dll") != nullptr);
+
+    std::printf("[PASS] test_scaled_capacity_16_chainloads_and_256_mods\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -1482,6 +1639,7 @@ int main() {
     test_resolve_missing_dependencies_atomic();
     test_ingame_toml_roundtrip_chainload_and_stale_hash();
     test_diagnostics_report_completeness_and_privacy();
+    test_scaled_capacity_16_chainloads_and_256_mods();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }
