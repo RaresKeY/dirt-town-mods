@@ -153,24 +153,41 @@ class TestQtUI(unittest.TestCase):
         return win
 
     def test_unrecognized_standalone_dll_override_prompts_even_with_trust_suppressed(self):
+        from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+        from PySide6.QtGui import QDropEvent
+        import struct
         import ui
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             data_dir = root / "data"
-            core.save_trust_prefs(data_dir, {"suppress_unknown_dll_warning": True})
-            archive = _make_zip(root / "hud.zip", {"CustomHud.dll": _make_win64_dll(b"CUSTOM_HUD")})
-            win = self._new_window(root / "kit", data_dir)
+            game_dir = root / "game"
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(b"SYNTH_EXE")
+            dll_bytes = _make_win64_dll(b"CUSTOM_HUD")
+            x86_bytes = bytearray(dll_bytes)
+            struct.pack_into("<H", x86_bytes, 0x84, 0x014C)
+            archive = _make_zip(root / "hud.zip", {"CustomHud.dll": dll_bytes})
+            bad_mixed = _make_zip(root / "hud-ini.zip", {"CustomHud.dll": dll_bytes, "CustomHud.ini": "[hud]\nx=1\n"})
+            (game_dir / "bad_x86.dll").write_bytes(bytes(x86_bytes))
+            (game_dir / "version.dll").write_bytes(_make_win64_dll(b"FOREIGN_VER"))
+
+            win = self._new_window(root / "kit", data_dir, game_dir)
             try:
+                # 1. Cancel never mutates mods/ or trust-prefs.json.
                 with patch.object(ui.TrustWarningDialog, "exec", lambda dialog: dialog.confirm_cancel()):
                     self.assertEqual(win.import_zip_paths([archive]), ([], []))
                 self.assertEqual(core.discover_mods(root / "kit", data_dir), [])
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+                self.assertEqual(core.load_trust_prefs(data_dir)["acknowledged_dll_hashes"], [])
 
+                # 2. Override prompt never enables global suppression even if dont_show_again is forced.
                 def choose_override(dialog):
                     self.assertEqual(dialog.allow_btn.text(), "Load this DLL anyway")
                     self.assertTrue(dialog.cancel_btn.isDefault())
                     self.assertTrue(dialog.dont_show_checkbox.isHidden())
                     self.assertIn("CustomHud.dll", dialog.summary_text)
+                    dialog.set_dont_show_again(True)
                     dialog.allow_btn.click()
 
                 with patch.object(ui.TrustWarningDialog, "exec", choose_override):
@@ -178,6 +195,46 @@ class TestQtUI(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual([mod.kind for mod in imported], ["proxy_version"])
                 self.assertEqual([mod.id for mod in win.enabled_mods()], ["dll-hud"])
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                # 3. Even after hash ack + global suppression, drag-and-drop AND --open still route to override popup!
+                core.save_trust_prefs(data_dir, {
+                    "suppress_unknown_dll_warning": True,
+                    "acknowledged_dll_hashes": [sha256_bytes(dll_bytes)],
+                })
+                prompt_modes: list[str] = []
+
+                def record_override(dialog):
+                    prompt_modes.append(dialog.allow_btn.text())
+                    dialog.confirm_cancel()
+
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(archive))])
+                drop_ev = QDropEvent(
+                    QPointF(20, 20), Qt.DropAction.CopyAction, mime,
+                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                )
+                with patch.object(ui.TrustWarningDialog, "exec", record_override):
+                    win.dropEvent(drop_ev)
+                    win._initial_paths = [archive]
+                    win._process_initial_paths()
+                self.assertEqual(prompt_modes, ["Load this DLL anyway", "Load this DLL anyway"])
+
+                # 4. Unsupported DLL + .ini ZIP fails closed without misclassifying as overlay or showing popup.
+                prompt_modes.clear()
+                with patch.object(ui.TrustWarningDialog, "exec", record_override):
+                    imp_bad, errs_bad = win.import_zip_paths([bad_mixed])
+                self.assertEqual(imp_bad, [])
+                self.assertEqual(len(errs_bad), 1)
+                self.assertIn("Unrecognized archive", errs_bad[0][1])
+                self.assertEqual(prompt_modes, [])
+
+                # 5. Advanced Add DLL rejects 32-bit x86 DLL and version.dll before showing any trust popup.
+                with patch.object(win, "confirm_untrusted_dlls") as mock_confirm:
+                    self.assertFalse(win.add_chainload_dll(game_dir / "bad_x86.dll"))
+                    self.assertFalse(win.add_chainload_dll(game_dir / "version.dll"))
+                    mock_confirm.assert_not_called()
+                self.assertEqual(win.chainload_edit.text().strip(), "")
             finally:
                 win.close()
 
@@ -1082,6 +1139,7 @@ class TestTkUI(unittest.TestCase):
             root_tk.destroy()
 
     def test_tk_unrecognized_standalone_dll_override(self):
+        import struct
         import tkinter as tk
         import ui_tk
 
@@ -1094,16 +1152,40 @@ class TestTkUI(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td, patch("steam.discover", return_value=[]):
                 root = Path(td)
                 data_dir = root / "data"
-                core.save_trust_prefs(data_dir, {"suppress_unknown_dll_warning": True})
-                archive = _make_zip(root / "hud.zip", {"CustomHud.dll": _make_win64_dll(b"CUSTOM_HUD")})
+                game_dir = root / "game"
+                game_dir.mkdir()
+                (game_dir / "dirttown.exe").write_bytes(b"SYNTH_EXE")
+                dll_bytes = _make_win64_dll(b"CUSTOM_HUD")
+                x86_bytes = bytearray(dll_bytes)
+                struct.pack_into("<H", x86_bytes, 0x84, 0x014C)
+                archive = _make_zip(root / "hud.zip", {"CustomHud.dll": dll_bytes})
+                bad_mixed = _make_zip(root / "hud-ini.zip", {"CustomHud.dll": dll_bytes, "CustomHud.ini": "[hud]\nx=1\n"})
+                (game_dir / "bad_x86.dll").write_bytes(bytes(x86_bytes))
+                (game_dir / "version.dll").write_bytes(_make_win64_dll(b"FOREIGN_VER"))
+
                 app = ui_tk.TkLoaderApp(root_tk, root / "kit", data_dir, LOADER_DIR)
+                app.game_var.set(str(game_dir))
                 create_dialog = app.create_trust_warning_dialog
 
+                # 1. Cancel aborts cleanly without mutating mods/ or trust-prefs.json.
+                def cancel_override(*args, **kwargs):
+                    dialog = create_dialog(*args, **kwargs)
+                    self.assertEqual(dialog.allow_btn["text"], "Load this DLL anyway")
+                    dialog.win.after_idle(dialog.confirm_cancel)
+                    return dialog
+
+                with patch.object(app, "create_trust_warning_dialog", side_effect=cancel_override):
+                    self.assertEqual(app.import_zip_paths([archive]), ([], []))
+                self.assertEqual(core.discover_mods(root / "kit", data_dir), [])
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                # 2. Override prompt never enables global suppression even if dont_show_again is forced.
                 def choose_override(*args, **kwargs):
                     dialog = create_dialog(*args, **kwargs)
                     self.assertEqual(dialog.allow_btn["text"], "Load this DLL anyway")
                     self.assertEqual(dialog.dont_show_checkbox.winfo_manager(), "")
                     self.assertIn("CustomHud.dll", dialog.summary_text)
+                    dialog.set_dont_show_again(True)
                     dialog.win.after_idle(dialog.allow_btn.invoke)
                     return dialog
 
@@ -1112,6 +1194,41 @@ class TestTkUI(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual([mod.kind for mod in imported], ["proxy_version"])
                 self.assertEqual([mod.id for mod in app.enabled_mods()], ["dll-hud"])
+                self.assertFalse(core.load_trust_prefs(data_dir)["suppress_unknown_dll_warning"])
+
+                # 3. Even after hash ack + global suppression, on_dropped_files & _handle_incoming_files still prompt!
+                core.save_trust_prefs(data_dir, {
+                    "suppress_unknown_dll_warning": True,
+                    "acknowledged_dll_hashes": [sha256_bytes(dll_bytes)],
+                })
+                seen_buttons: list[str] = []
+
+                def track_cancel(*args, **kwargs):
+                    dialog = create_dialog(*args, **kwargs)
+                    seen_buttons.append(dialog.allow_btn["text"])
+                    dialog.win.after_idle(dialog.confirm_cancel)
+                    return dialog
+
+                with patch.object(app, "create_trust_warning_dialog", side_effect=track_cancel):
+                    app.on_dropped_files([archive])
+                    app._handle_incoming_files([archive], show_error_dialog=True)
+                self.assertEqual(seen_buttons, ["Load this DLL anyway", "Load this DLL anyway"])
+
+                # 4. Unsupported DLL + .ini ZIP fails closed without misclassifying or popping a trust dialog.
+                seen_buttons.clear()
+                with patch.object(app, "create_trust_warning_dialog", side_effect=track_cancel):
+                    imp_bad, errs_bad = app.import_zip_paths([bad_mixed])
+                self.assertEqual(imp_bad, [])
+                self.assertEqual(len(errs_bad), 1)
+                self.assertIn("Unrecognized archive", errs_bad[0][1])
+                self.assertEqual(seen_buttons, [])
+
+                # 5. Advanced Add DLL rejects 32-bit x86 DLL and version.dll before showing any trust popup.
+                with patch.object(app, "confirm_untrusted_dlls") as mock_confirm:
+                    self.assertFalse(app.add_chainload_dll(game_dir / "bad_x86.dll"))
+                    self.assertFalse(app.add_chainload_dll(game_dir / "version.dll"))
+                    mock_confirm.assert_not_called()
+                self.assertEqual(app.chainload_var.get().strip(), "")
         finally:
             root_tk.destroy()
 

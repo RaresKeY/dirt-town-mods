@@ -2781,7 +2781,7 @@ def _classify_and_normalize_staged(
         })
         return load_pkg_metadata(staged)
 
-    if not has_mod_toml and len(official_subdirs) == 1 and not (has_override_dir or has_sites_dir or has_data_tree):
+    if not has_mod_toml and len(official_subdirs) == 1 and not (has_override_dir or has_sites_dir or has_data_tree or has_code_dll):
         subid = official_subdirs[0]
         sub_mt = _parse_toml_tolerant((staged / "official" / subid / "mod.toml").read_text(encoding="utf-8", errors="replace"))
         s_id, s_name, s_ver, s_author, s_summary = _extract_toml_meta(sub_mt)
@@ -2810,8 +2810,8 @@ def _classify_and_normalize_staged(
             return load_pkg_metadata(staged)
 
     # 6. Custom Site Map (`sites/<name>/<name>.toml` OR root `<name>.toml` alongside site terrain/data files,
-    #    without `mod.toml` / `override/`).
-    if not has_mod_toml and not has_override_dir:
+    #    without `mod.toml` / `override/` / loose `.dll` payloads).
+    if not has_mod_toml and not has_override_dir and not has_code_dll:
         if sites_in_dir:
             mod_id = _slugify_id(wrapper_hint or (sites_in_dir[0] if len(sites_in_dir) == 1 else zip_stem), fallback="custom-map")
             _write_pkg_meta(staged, {
@@ -2904,54 +2904,56 @@ def _classify_and_normalize_staged(
         return load_pkg_metadata(staged)
 
     # 8. Non-Destructive Data / TOML Overlay (`override/`, `[[site_edit]]`, `#54`-style mirrored `data.pack` tree/TOMLs).
-    overlay_source_subdir = ""
-    overlay_files: list[str] = []
-    if has_override_dir:
-        overlay_source_subdir = "override"
-        for p in rel_files:
-            if len(p.parts) > 1 and p.parts[0].lower() == "override":
-                sub = PurePosixPath(*p.parts[1:])
-                if sub.parts and not _is_doc_file(sub):
-                    overlay_files.append(sub.as_posix())
-    else:
-        non_meta_files = [
-            p for p in rel_files
-            if p.name.lower() not in ("mod.toml", PKG_META_FILENAME, "sha256sums")
-            and not _is_doc_file(p)
-            and p.suffix.lower() not in _DOC_OR_SCRIPT_EXTENSIONS
-            and p.suffix.lower() != ".dll"
-        ]
-        if non_meta_files and all(len(p.parts) > 1 and p.parts[0].lower() == "data" for p in non_meta_files):
-            overlay_source_subdir = "data"
-            overlay_files = [PurePosixPath(*p.parts[1:]).as_posix() for p in non_meta_files]
+    # Archives carrying loose `.dll` files without `mod.json`, `mod.toml`, `version.dll`, or `winmm.dll` are never
+    # pure data overlays; leave them unrecognized so standalone-DLL override or fail-closed rejection applies cleanly.
+    if not has_code_dll:
+        overlay_source_subdir = ""
+        overlay_files: list[str] = []
+        if has_override_dir:
+            overlay_source_subdir = "override"
+            for p in rel_files:
+                if len(p.parts) > 1 and p.parts[0].lower() == "override":
+                    sub = PurePosixPath(*p.parts[1:])
+                    if sub.parts and not _is_doc_file(sub):
+                        overlay_files.append(sub.as_posix())
         else:
-            overlay_files = [p.as_posix() for p in non_meta_files]
+            non_meta_files = [
+                p for p in rel_files
+                if p.name.lower() not in ("mod.toml", PKG_META_FILENAME, "sha256sums")
+                and not _is_doc_file(p)
+                and p.suffix.lower() not in _DOC_OR_SCRIPT_EXTENSIONS
+            ]
+            if non_meta_files and all(len(p.parts) > 1 and p.parts[0].lower() == "data" for p in non_meta_files):
+                overlay_source_subdir = "data"
+                overlay_files = [PurePosixPath(*p.parts[1:]).as_posix() for p in non_meta_files]
+            else:
+                overlay_files = [p.as_posix() for p in non_meta_files]
 
-    if overlay_files or site_edits:
-        mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="overlay-mod")
-        _write_pkg_meta(staged, {
-            "schema": 1,
-            "id": mod_id,
-            "name": mt_name or fallback_name,
-            "version": mt_ver or "1.0.0",
-            "summary": mt_summary or f"Non-destructive data/TOML overlay ({len(overlay_files)} file(s)" + (
-                f", {len(site_edits)} site edit(s)" if site_edits else ""
-            ) + ").",
-            "author": mt_author,
-            "kind": "overlay",
-            "source_format": "overlay_pack",
-            "default_priority": 40,
-            "requires": [ASSET_OVERLAY_ID],
-            "conflicts": [],
-            "allow_unknown_build": True,
-            "deploy_meta": {
-                "merge_toml": True,
-                "overlay_source_subdir": overlay_source_subdir,
-                "overlay_files": sorted(set(overlay_files)),
-                "site_edits": site_edits,
-            },
-        })
-        return load_pkg_metadata(staged)
+        if overlay_files or site_edits:
+            mod_id = _slugify_id(mt_id or mt_name or wrapper_hint or zip_stem, fallback="overlay-mod")
+            _write_pkg_meta(staged, {
+                "schema": 1,
+                "id": mod_id,
+                "name": mt_name or fallback_name,
+                "version": mt_ver or "1.0.0",
+                "summary": mt_summary or f"Non-destructive data/TOML overlay ({len(overlay_files)} file(s)" + (
+                    f", {len(site_edits)} site edit(s)" if site_edits else ""
+                ) + ").",
+                "author": mt_author,
+                "kind": "overlay",
+                "source_format": "overlay_pack",
+                "default_priority": 40,
+                "requires": [ASSET_OVERLAY_ID],
+                "conflicts": [],
+                "allow_unknown_build": True,
+                "deploy_meta": {
+                    "merge_toml": True,
+                    "overlay_source_subdir": overlay_source_subdir,
+                    "overlay_files": sorted(set(overlay_files)),
+                    "site_edits": site_edits,
+                },
+            })
+            return load_pkg_metadata(staged)
 
     raise _UnrecognizedModArchive("Unrecognized archive format: no supported Dirt Town mod payload found.")
 

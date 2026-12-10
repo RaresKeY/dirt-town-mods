@@ -68,6 +68,7 @@ from core import (
     load_profiles,
     load_trust_prefs,
     mod_matches_mp_filter,
+    normalize_chainload_name,
     parse_chainload_csv,
     parse_chainload_mods_dir_csv,
     read_config_text,
@@ -94,6 +95,7 @@ except ImportError:  # pragma: no cover - optional while packs.py merges
     packs = None  # type: ignore[assignment]
     _PACKS_AVAILABLE = False
 import steam
+from verify import verify_win64_dll
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
 from ui_pack_tk import (
     TkPackExportDialog,
@@ -2794,7 +2796,11 @@ class TkLoaderApp:
             self.append_log(f"Cancelled {context_label}: untrusted third-party DLL not confirmed.")
             self._set_status_msg(f"Cancelled {context_label}.", "warning")
             return False
-        record_acknowledged_dlls(self.data_dir, pending, suppress=dlg.dont_show_again)
+        record_acknowledged_dlls(
+            self.data_dir,
+            pending,
+            suppress=False if chainload_override else dlg.dont_show_again,
+        )
         self._refresh_trust_status()
         return True
 
@@ -3154,18 +3160,24 @@ class TkLoaderApp:
                 "warning",
             )
             return False
+        try:
+            norm_name = normalize_chainload_name(dll_path.name)
+            verify_win64_dll(dll_path)
+        except (OSError, ValueError) as err:
+            self._set_status_msg(f"Cannot chainload {dll_path.name}: {err}", "warning")
+            return False
         entries = collect_untrusted_dll_entries(
             game_dir=dll_path.parent,
-            foreign_dll_names=[dll_path.name],
+            foreign_dll_names=[norm_name],
         )
-        if not self.confirm_untrusted_dlls(entries, f"Add chainload DLL ({dll_path.name})"):
+        if not self.confirm_untrusted_dlls(entries, f"Add chainload DLL ({norm_name})"):
             return False
         try:
             existing = parse_chainload_csv(self.chainload_var.get())
         except ValueError:
             existing = []
-        if not any(x.lower() == dll_path.name.lower() for x in existing):
-            existing.append(dll_path.name)
+        if not any(x.lower() == norm_name.lower() for x in existing):
+            existing.append(norm_name)
         text = ", ".join(existing)
         self.chainload_var.set(text)
         self.prefs["chainload"] = text
