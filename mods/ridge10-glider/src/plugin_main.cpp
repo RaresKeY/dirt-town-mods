@@ -191,6 +191,8 @@ struct GliderBuildTable {
     uint32_t off_avatar_climb_state;
     uint32_t off_avatar_ragdoll;
     uint32_t renderer_tail_delta;
+    uint32_t off_vtable_get_seat_pose;
+    uint32_t off_vtable_get_seat_count;
 };
 
 constexpr GliderBuildTable kBuild27290801 = {
@@ -209,6 +211,7 @@ constexpr GliderBuildTable kBuild27290801 = {
     0x4A00u, 0x12650u, 0x156A0u, 0x15770u, 0x15978u, 0x15B5Cu, 0x15B60u, 0x15B70u, 0x15C14u, 0x15C18u, 0x15D68u,
     0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
+    0x120u, 0x148u,
 };
 
 constexpr GliderBuildTable kBuild27267753 = {
@@ -227,6 +230,7 @@ constexpr GliderBuildTable kBuild27267753 = {
     0x49E0u, 0x12630u, 0x15680u, 0x15750u, 0x15958u, 0x15B3Cu, 0x15B40u, 0x15B50u, 0x15BF4u, 0x15BF8u, 0x15D48u,
     0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
+    0x118u, 0x140u,
 };
 
 constexpr GliderBuildTable kBuild27184849 = {
@@ -245,6 +249,7 @@ constexpr GliderBuildTable kBuild27184849 = {
     0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x15108u, 0x152ECu, 0x152F0u, 0x15300u, 0x153B4u, 0x153B8u, 0x15508u,
     0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x1518u, 0x15E0u, 0x1600u, 0x6C4Du,
     0x48u,
+    0x118u, 0x140u,
 };
 
 constexpr GliderBuildTable kBuild27140130 = {
@@ -263,6 +268,7 @@ constexpr GliderBuildTable kBuild27140130 = {
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x14E88u, 0x1506Cu, 0x15070u, 0x15080u, 0x15134u, 0x15138u, 0x15288u,
     0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x14F8u, 0x15C0u, 0x15E0u, 0x6C2Du,
     0x0u,
+    0x118u, 0x140u,
 };
 
 const GliderBuildTable* g_build = &kBuild27184849;
@@ -401,7 +407,7 @@ void* g_orig_poll_event = nullptr;
 // Temporary per-player Walker machine vtable proxy during hook_avatar_pose_prep
 // (Never touches World::machines[0], so zero conflict with vehicle-framework / qh400!)
 constexpr size_t kWalkerVtableSlots = 128u;
-void* g_glider_walker_vtable[kWalkerVtableSlots]{};
+void* g_glider_walker_vtable[kWalkerVtableSlots + 1u]{}; // [0] = RTTI (orig[-1]), [1..128] = vtable slots
 void** g_glider_orig_walker_vtable = nullptr;
 MachineGetSeatPoseFn g_orig_walker_get_seat_pose = nullptr;
 GliderPoseSlotEntry g_pose_entries[r10_mp::kMaxPlayers16]{};
@@ -1103,8 +1109,15 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
         *fp_ptr = g_cam.first_person ? static_cast<int32_t>(local_m_idx + 1u) : 0;
     }
 
-    constexpr size_t kGetSeatPoseSlot  = 0x118u / sizeof(void*);
-    constexpr size_t kGetSeatCountSlot = 0x140u / sizeof(void*);
+    const size_t get_seat_pose_slot  = static_cast<size_t>(g_build->off_vtable_get_seat_pose) / sizeof(void*);
+    const size_t get_seat_count_slot = static_cast<size_t>(g_build->off_vtable_get_seat_count) / sizeof(void*);
+    const bool valid_vtable_slots = (g_build->off_vtable_get_seat_pose != 0u)
+        && (g_build->off_vtable_get_seat_count != 0u)
+        && ((g_build->off_vtable_get_seat_pose % sizeof(void*)) == 0u)
+        && ((g_build->off_vtable_get_seat_count % sizeof(void*)) == 0u)
+        && (get_seat_pose_slot < kWalkerVtableSlots)
+        && (get_seat_count_slot < kWalkerVtableSlots);
+    void** const glider_shadow_vt = &g_glider_walker_vtable[1];
 
     g_pose_entry_count = count;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -1115,19 +1128,20 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
             e.saved_machine_active = *e.machine_active_ptr;
             *e.machine_active_ptr = 1u;
         }
-        if (r10::is_aligned_user_ptr(e.machine)) {
+        if (valid_vtable_slots && r10::is_aligned_user_ptr(e.machine)) {
             void** orig_vt = *reinterpret_cast<void***>(e.machine);
-            if (r10::is_aligned_user_ptr(orig_vt) && orig_vt != g_glider_walker_vtable) {
+            if (r10::is_aligned_user_ptr(orig_vt) && orig_vt != glider_shadow_vt) {
                 if (g_glider_orig_walker_vtable == nullptr) {
-                    for (size_t k = 0u; k < kWalkerVtableSlots; ++k) g_glider_walker_vtable[k] = orig_vt[k];
-                    g_orig_walker_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
-                    g_glider_walker_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
-                    g_glider_walker_vtable[kGetSeatCountSlot] = reinterpret_cast<void*>(&hook_walker_seat_count);
+                    g_glider_walker_vtable[0] = orig_vt[-1];
+                    for (size_t k = 0u; k < kWalkerVtableSlots; ++k) g_glider_walker_vtable[1u + k] = orig_vt[k];
+                    g_orig_walker_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[get_seat_pose_slot]);
+                    g_glider_walker_vtable[1u + get_seat_pose_slot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+                    g_glider_walker_vtable[1u + get_seat_count_slot] = reinterpret_cast<void*>(&hook_walker_seat_count);
                     g_glider_orig_walker_vtable = orig_vt;
                 }
                 if (orig_vt == g_glider_orig_walker_vtable) {
                     e.orig_vt = orig_vt;
-                    *reinterpret_cast<void***>(e.machine) = g_glider_walker_vtable;
+                    *reinterpret_cast<void***>(e.machine) = glider_shadow_vt;
                 }
             }
         }

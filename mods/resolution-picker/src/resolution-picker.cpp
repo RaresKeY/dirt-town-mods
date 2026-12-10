@@ -672,7 +672,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const ResolutionBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha)) {
+    if ((api->exe_sha256 && str_eq(api->exe_sha256, kBuild27290801Sha))
+        || (api->build_id && str_eq(api->build_id, "27290801"))) {
         tbl = &kBuild27290801;
     } else if ((api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha))
         || (api->build_id && str_eq(api->build_id, "27267753"))) {

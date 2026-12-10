@@ -1435,6 +1435,60 @@ def verify_disassembly_struct_contracts(
             [("NodeContact 256B shlq $0x8", r"shlq\s+\$0x8,"), ("NodeContact 256B sarq $0x8", r"sarq\s+\$0x8,")],
         )
 
+    # 30. Seated Walker/Machine vtable slot contracts (get_seat_pose & get_seat_count)
+    pose_disasm_cache: dict[int, str] = {}
+    seat_pose_offs: dict[str, int] = {}
+    for mod_label, prof in (
+        ("vehicle-framework", vf_prof),
+        ("qh400-helicopter", qh_prof),
+        ("ridge10-glider", r10_prof),
+    ):
+        if not prof:
+            continue
+        if "off_vtable_get_seat_pose" not in prof:
+            errors.append(f"{mod_label} missing off_vtable_get_seat_pose in kBuild{build_id}")
+            continue
+        sp_off = int(prof["off_vtable_get_seat_pose"])  # type: ignore[arg-type]
+        seat_pose_offs[mod_label] = sp_off
+        if sp_off == 0 or (sp_off % 8) != 0 or sp_off >= 128 * 8:
+            errors.append(f"{mod_label} invalid off_vtable_get_seat_pose=0x{sp_off:X} in kBuild{build_id}")
+            continue
+        pose_rva = int(prof["avatar_pose_prep_target"])  # type: ignore[arg-type]
+        if pose_rva not in pose_disasm_cache:
+            pose_disasm_cache[pose_rva] = dis(pose_rva, 0xF000)
+        pose_pat = rf"callq?\s+\*0x{sp_off:x}\(%[a-z0-9]+\)"
+        if not re.search(pose_pat, pose_disasm_cache[pose_rva], re.I):
+            errors.append(
+                f"DISASM CONTRACT FAIL {mod_label} off_vtable_get_seat_pose=+0x{sp_off:X} "
+                f"in avatar_pose_prep @ 0x{pose_rva:X}: missing call *0x{sp_off:x}(%reg)"
+            )
+        else:
+            passed.append(f"{mod_label} off_vtable_get_seat_pose=+0x{sp_off:X}")
+    if len(set(seat_pose_offs.values())) > 1:
+        errors.append(
+            "Rideable mods disagree on off_vtable_get_seat_pose: "
+            + ", ".join(f"{k}=0x{v:X}" for k, v in seat_pose_offs.items())
+        )
+
+    if r10_prof:
+        if "off_vtable_get_seat_count" not in r10_prof:
+            errors.append(f"ridge10-glider missing off_vtable_get_seat_count in kBuild{build_id}")
+        else:
+            sc_off = int(r10_prof["off_vtable_get_seat_count"])  # type: ignore[arg-type]
+            if sc_off == 0 or (sc_off % 8) != 0 or sc_off >= 128 * 8:
+                errors.append(f"ridge10-glider invalid off_vtable_get_seat_count=0x{sc_off:X} in kBuild{build_id}")
+            else:
+                aws_rva = int(r10_prof["avatar_world_step_target"])  # type: ignore[arg-type]
+                expect_dis(
+                    f"ridge10-glider off_vtable_get_seat_count=+0x{sc_off:X} in avatar_world_step",
+                    aws_rva,
+                    0x200,
+                    [(
+                        f"get_seat_count vtable dispatch +0x{sc_off:x}",
+                        rf"(?:movq?\s+0x{sc_off:x}\(%(?!rsp)[a-z0-9]+\),\s*%[a-z0-9]+|callq?\s+\*0x{sc_off:x}\(%[a-z0-9]+\))",
+                    )],
+                )
+
     return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
 
@@ -1598,6 +1652,7 @@ def run_self_test() -> int:
                 "off_world_grade_surfaces", "off_world_grade_revision",
                 "off_world_grade_cfg", "off_world_on_grade_tol",
                 "shadow_mesh_draw_target", "main_shadow_draw_site", "cab_shadow_draw_site",
+                "off_vtable_get_seat_pose",
             )
             missing_vf = [f for f in req_vf_fields if int(vf_prof.get(f, 0)) == 0]  # type: ignore[arg-type]
             if missing_vf:
@@ -1624,6 +1679,26 @@ def run_self_test() -> int:
                         errs.append(
                             f"Missing VF hook_call op for {site_f} 0x{s_rva:X}->0x{t_rva:X} ({build_id})"
                         )
+        vtable_pose_vals: dict[str, int] = {}
+        for mod_name in ("vehicle-framework", "qh400-helicopter", "ridge10-glider"):
+            prof = profiles.get(f"{mod_name}:kBuild{build_id}")
+            if not prof:
+                continue
+            sp_off = int(prof.get("off_vtable_get_seat_pose", 0))  # type: ignore[arg-type]
+            if sp_off == 0 or (sp_off % 8) != 0 or sp_off >= 128 * 8:
+                errs.append(f"Invalid/missing off_vtable_get_seat_pose=0x{sp_off:X} in {mod_name} ({build_id})")
+            else:
+                vtable_pose_vals[mod_name] = sp_off
+        if len(set(vtable_pose_vals.values())) > 1:
+            errs.append(
+                f"off_vtable_get_seat_pose mismatch across rideable mods ({build_id}): "
+                + ", ".join(f"{k}=0x{v:X}" for k, v in vtable_pose_vals.items())
+            )
+        r10_prof = profiles.get(f"ridge10-glider:kBuild{build_id}")
+        if r10_prof:
+            sc_off = int(r10_prof.get("off_vtable_get_seat_count", 0))  # type: ignore[arg-type]
+            if sc_off == 0 or (sc_off % 8) != 0 or sc_off >= 128 * 8:
+                errs.append(f"Invalid/missing off_vtable_get_seat_count=0x{sc_off:X} in ridge10-glider ({build_id})")
         if errs:
             print(f"[FAIL] self-test build {build_id}:")
             for e in errs:

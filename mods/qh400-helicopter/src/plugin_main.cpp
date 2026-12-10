@@ -210,6 +210,7 @@ struct Qh400BuildTable {
     uint32_t mesh_draw_main_shadow_site;
     uint32_t mesh_draw_cab_shadow_site;
     uint32_t mesh_draw_target;
+    uint32_t off_vtable_get_seat_pose;
 };
 
 constexpr Qh400BuildTable kBuild27290801 = {
@@ -236,6 +237,7 @@ constexpr Qh400BuildTable kBuild27290801 = {
     0x1BAD900u, 0x1BBF4D0u, 0x1738u,
     0x3F5120u, 0x160B420u,
     0xBEFF2Cu, 0xBF05CDu, 0xBC3A20u,
+    0x120u,
 };
 
 constexpr Qh400BuildTable kBuild27267753 = {
@@ -262,6 +264,7 @@ constexpr Qh400BuildTable kBuild27267753 = {
     0x1B6D900u, 0x1B7F4B0u, 0x1738u,
     0x3BDE20u, 0x15CBEA0u,
     0xBB5F6Cu, 0xBB660Du, 0xB89AA0u,
+    0x118u,
 };
 
 constexpr Qh400BuildTable kBuild27184849 = {
@@ -288,6 +291,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x1B596A0u, 0x1B6B050u, 0x1518u,
     0x3005C0u, 0x1692B20u,
     0xC2A0EBu, 0xC2F30Fu, 0xC02D70u,
+    0x118u,
 };
 
 constexpr Qh400BuildTable kBuild27140130 = {
@@ -314,6 +318,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x1AE1680u, 0x1AF2EF0u, 0x14F8u,
     0x2E3040u, 0x161F7E0u,
     0xBE376Au, 0xBE7819u, 0xBBD230u,
+    0x118u,
 };
 
 const Qh400BuildTable* g_build = &kBuild27184849;
@@ -547,9 +552,10 @@ constexpr uint32_t kMaxSeatedCrew = qh_pool::kMaxHelis * 2u;
 SeatedPoseBinding g_active_pose_crew[kMaxSeatedCrew]{};
 uint32_t g_active_pose_crew_count = 0u;
 SeatedPoseBinding g_draw_prep_crew[kMaxSeatedCrew]{};
+constexpr size_t kHeliShadowVtableSlots = 128u;
 MachineGetSeatPoseFn g_orig_machine_get_seat_pose = nullptr;
 void** g_heli_orig_machine_vtable = nullptr;
-void* g_heli_machine_vtable[64]{};
+void* g_heli_machine_vtable[kHeliShadowVtableSlots + 1u]{}; /* [0] = RTTI (orig[-1]), [1..128] = vtable slots */
 void* g_orig_walker_step = nullptr;
 void* g_orig_walker_local1 = nullptr;
 void* g_orig_walker_local2 = nullptr;
@@ -1818,7 +1824,11 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
         *fp_ptr = local_cab_camera ? static_cast<int32_t>(le.machine_idx + 1u) : 0;
     }
 
-    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
+    const size_t get_seat_pose_slot = static_cast<size_t>(g_build->off_vtable_get_seat_pose) / sizeof(void*);
+    const bool valid_pose_slot = (g_build->off_vtable_get_seat_pose != 0u)
+        && ((g_build->off_vtable_get_seat_pose % sizeof(void*)) == 0u)
+        && (get_seat_pose_slot < kHeliShadowVtableSlots);
+    void** const heli_shadow_vt = &g_heli_machine_vtable[1];
     for (uint32_t i = 0u; i < crew_n; ++i) {
         auto& e = g_active_pose_crew[i];
         auto* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding);
@@ -1830,15 +1840,16 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
             e.saved_active = active_beg[e.machine_idx];
             active_beg[e.machine_idx] = 1u;
         }
-        if (e.orig_vtable && e.orig_vtable != g_heli_machine_vtable) {
+        if (valid_pose_slot && e.orig_vtable && e.orig_vtable != heli_shadow_vt) {
             if (g_heli_orig_machine_vtable == nullptr) {
-                for (size_t s = 0u; s < 64u; ++s) g_heli_machine_vtable[s] = e.orig_vtable[s];
-                g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(e.orig_vtable[kGetSeatPoseSlot]);
-                g_heli_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+                g_heli_machine_vtable[0] = e.orig_vtable[-1];
+                for (size_t s = 0u; s < kHeliShadowVtableSlots; ++s) g_heli_machine_vtable[1u + s] = e.orig_vtable[s];
+                g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(e.orig_vtable[get_seat_pose_slot]);
+                g_heli_machine_vtable[1u + get_seat_pose_slot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
                 g_heli_orig_machine_vtable = e.orig_vtable;
             }
             if (e.orig_vtable == g_heli_orig_machine_vtable) {
-                *reinterpret_cast<void***>(e.walker) = g_heli_machine_vtable;
+                *reinterpret_cast<void***>(e.walker) = heli_shadow_vt;
                 e.vtable_swapped = true;
             }
         }

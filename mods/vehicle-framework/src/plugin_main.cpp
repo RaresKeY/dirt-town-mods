@@ -294,6 +294,8 @@ struct VehicleFrameworkBuildTable {
     uint32_t shadow_mesh_draw_target;
     uint32_t main_shadow_draw_site;
     uint32_t cab_shadow_draw_site;
+    /* Seated Walker/Machine virtual method slot offsets */
+    uint32_t off_vtable_get_seat_pose;
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -337,6 +339,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x11E6FCDu, 0x1268A40u, 0x11FD316u, 0x1299850u, 0x11F10A0u, 0x1EC40u,
     0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
     0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
+    0x120u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -380,6 +383,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x11AAD0Du, 0x1226680u, 0x11C1156u, 0x125CD40u, 0x11B4CD0u, 0x1EE80u,
     0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
     0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
+    0x118u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -423,6 +427,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u, 0x1251740u, 0x19550u,
     0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
     0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
+    0x118u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -466,6 +471,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u, 0x11E7028u, 0x19520u,
     0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
     0xBBD230u, 0xBE376Au, 0xBE7819u,
+    0x118u,
 };
 
 struct DtCamera {
@@ -711,11 +717,12 @@ struct VfSeatedCrewEntry {
 VfSeatedCrewEntry g_active_pose_crew[kMaxSeatedVfCrew]{};
 uint32_t g_active_pose_crew_count = 0u;
 VfSeatedCrewEntry g_draw_prep_crew[kMaxSeatedVfCrew]{};
+constexpr size_t kShadowVtableSlots = 128u;
 void** g_vf_pose_orig_vtable[2]{};
 MachineGetSeatPoseFn g_orig_machine_get_seat_pose_slot[2]{};
-void* g_vf_pose_shadow_vtable[2][97]{};
+void* g_vf_pose_shadow_vtable[2][kShadowVtableSlots + 1u]{}; /* [0] = RTTI (orig[-1]), [1..128] = vtable slots */
 using WalkerVtableStepFn = void(WIN_ABI*)(void* self, void* physics, float dt, const void* input);
-void* g_vf_walker_vtable_buf[97]{}; /* [0] = RTTI CompleteObjectLocator (orig[-1]), [1..96] = vtable slots */
+void* g_vf_walker_vtable_buf[kShadowVtableSlots + 1u]{}; /* [0] = RTTI (orig[-1]), [1..128] = vtable slots */
 void** g_vf_orig_walker_vtable = nullptr;
 void* g_vf_walker_vtable_avatar = nullptr;
 WalkerVtableStepFn g_orig_walker_vtable_step = nullptr;
@@ -2609,7 +2616,10 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
 
     // Proxy each seated crew member's own Walker* (NEVER touching machines[0]!) so up to 16
     // local + remote VF drivers & passengers pose concurrently with their live vehicle controls.
-    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
+    const size_t get_seat_pose_slot = static_cast<size_t>(g_build->off_vtable_get_seat_pose) / sizeof(void*);
+    const bool valid_pose_slot = (g_build->off_vtable_get_seat_pose != 0u)
+        && ((g_build->off_vtable_get_seat_pose % sizeof(void*)) == 0u)
+        && (get_seat_pose_slot < kShadowVtableSlots);
     for (uint32_t i = 0u; i < cnt; ++i) {
         auto& e = g_active_pose_crew[i];
         auto* rptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding);
@@ -2621,7 +2631,8 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
             e.active_patched = true;
         }
         void** orig_vt = *reinterpret_cast<void***>(e.walker);
-        if (dt_vf::is_aligned_user_ptr(orig_vt)
+        if (valid_pose_slot
+            && dt_vf::is_aligned_user_ptr(orig_vt)
             && orig_vt != &g_vf_pose_shadow_vtable[0][1]
             && orig_vt != &g_vf_pose_shadow_vtable[1][1]) {
             int slot = -1;
@@ -2634,9 +2645,9 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
                 }
                 if (slot < 0) slot = 0;
                 g_vf_pose_shadow_vtable[slot][0] = orig_vt[-1];
-                for (size_t k = 0u; k < 88u; ++k) g_vf_pose_shadow_vtable[slot][1u + k] = orig_vt[k];
-                g_orig_machine_get_seat_pose_slot[slot] = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
-                g_vf_pose_shadow_vtable[slot][1u + kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+                for (size_t k = 0u; k < kShadowVtableSlots; ++k) g_vf_pose_shadow_vtable[slot][1u + k] = orig_vt[k];
+                g_orig_machine_get_seat_pose_slot[slot] = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[get_seat_pose_slot]);
+                g_vf_pose_shadow_vtable[slot][1u + get_seat_pose_slot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
                 g_vf_pose_orig_vtable[slot] = orig_vt;
             }
             e.orig_vtable = orig_vt;
@@ -3118,9 +3129,9 @@ void install_seated_walker_step_guard(void* avatar) {
     if (g_vf_walker_vtable_avatar == avatar && *reinterpret_cast<void***>(avatar) == shadow) return;
     void** orig_vt = *reinterpret_cast<void***>(avatar);
     if (!dt_vf::is_aligned_user_ptr(orig_vt) || orig_vt == shadow) return;
-    // Preserve MSVC RTTI CompleteObjectLocator at orig_vt[-1] and all 79+ Walker virtual slots.
+    // Preserve RTTI header at orig_vt[-1] and copy all Walker virtual slots (95+ on build 27290801).
     g_vf_walker_vtable_buf[0] = orig_vt[-1];
-    for (size_t i = 0u; i < 88u; ++i) g_vf_walker_vtable_buf[1u + i] = orig_vt[i];
+    for (size_t i = 0u; i < kShadowVtableSlots; ++i) g_vf_walker_vtable_buf[1u + i] = orig_vt[i];
     g_vf_orig_walker_vtable = orig_vt;
     g_orig_walker_vtable_step = reinterpret_cast<WalkerVtableStepFn>(orig_vt[3u]);
     g_vf_walker_vtable_buf[1u + 3u] = reinterpret_cast<void*>(&hook_walker_vtable_step);

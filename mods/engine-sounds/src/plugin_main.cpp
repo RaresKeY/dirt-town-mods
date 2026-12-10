@@ -930,11 +930,13 @@ float WIN_ABI hook_sample_engine(void* audio_obj, void* voice) {
         const auto vp = reinterpret_cast<uintptr_t>(voice);
         const auto bp = reinterpret_cast<uintptr_t>(g_mix_voices_base);
         if (vp >= bp) {
+            constexpr size_t kStockVoiceStride2729 = 0x1B20u;
             constexpr size_t kStockVoiceStride2726 = 0x1B00u;
             constexpr size_t kStockVoiceStride2718 = 0x1AE0u;
             const size_t stride = g_build->voice_stride;
             const size_t diff = static_cast<size_t>(vp - bp);
-            const size_t idx = (stride == kStockVoiceStride2726) ? (diff / kStockVoiceStride2726)
+            const size_t idx = (stride == kStockVoiceStride2729) ? (diff / kStockVoiceStride2729)
+                             : (stride == kStockVoiceStride2726) ? (diff / kStockVoiceStride2726)
                              : (stride == kStockVoiceStride2718) ? (diff / kStockVoiceStride2718)
                              : (diff / stride);
             if (idx < g_mix_voice_count &&
