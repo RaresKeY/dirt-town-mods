@@ -1,0 +1,25 @@
+# Dirt Town Native Mod Loader — Zero-Code TOML & Asset Overlay Example
+#
+# When packaged as a ZIP (mod.toml + override/) and imported into the desktop loader,
+# the loader automatically requires "asset-overlay" and deploys:
+#   - override/*   -> <game_dir>/dt_overlays/example-toml-overlay/
+#   - order entry  -> <game_dir>/dt_overlays/order.toml (merge_toml = true)
+#   - [[site_edit]] -> <game_dir>/dt_overlays/site_edits.toml
+
+id = "example-toml-overlay"
+name = "Example TOML Overlay"
+version = "1.0.0"
+author = "Third-Party Author"
+summary = "Minimal zero-code TOML key-merge and [[site_edit]] starter for asset-overlay."
+
+# Optional in-memory text patch applied after base reads and key-level TOML merges.
+# `find` requires an exact single occurrence in the target file (0 or >1 matches skip safely).
+[[site_edit]]
+file = "props.toml"
+find = "old_example_marker = false"
+replace = "old_example_marker = true"
+append = """
+# Added in memory by example-toml-overlay
+[[prop]]
+id = "example_safety_cone"
+"""

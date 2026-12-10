@@ -1,0 +1,15 @@
+# Manual Runtime-Only in-memory [[site_edit]] patches for `asset-overlay`.
+# Place this file at `<game_dir>/dt_overlays/site_edits.toml`.
+#
+# Applied in declared order after base file reads and key-level TOML merges.
+# `find` requires an exact single occurrence (0 or >1 matches skip safely without mutating).
+
+[[site_edit]]
+file = "props.toml"
+find = "old_example_marker = false"
+replace = "old_example_marker = true"
+append = """
+# Added in memory by example-toml-overlay
+[[prop]]
+id = "example_safety_cone"
+"""

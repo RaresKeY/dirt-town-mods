@@ -1,0 +1,12 @@
+# Manual Runtime-Only key-level TOML merge targeting `shop.toml` inside stock data.pack.
+# Mounted via `<game_dir>/dt_overlays/order.toml` with `merge_toml = true`.
+#
+# To explicitly remove a stock key, assign the delete sentinel:
+#   deprecated_key = __DT_DELETE__
+
+[prices]
+bucket = 1800
+
+[[catalog]]
+id = "example_custom_attachment"
+price = 4500

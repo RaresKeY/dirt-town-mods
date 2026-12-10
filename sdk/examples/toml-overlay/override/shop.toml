@@ -1,0 +1,15 @@
+# Key-level TOML merge example targeting `shop.toml` inside stock data.pack.
+#
+# Inside a `merge_toml = true` overlay root (managed by `asset-overlay`), only the keys
+# listed below are overridden or added; untouched stock keys, comments, and edits from
+# other mods touching different keys in `shop.toml` are preserved automatically.
+#
+# To explicitly remove a stock key, assign the delete sentinel:
+#   deprecated_key = __DT_DELETE__
+
+[prices]
+bucket = 1800
+
+[[catalog]]
+id = "example_custom_attachment"
+price = 4500

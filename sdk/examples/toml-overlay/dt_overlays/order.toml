@@ -1,0 +1,10 @@
+# Manual Runtime-Only ordered overlay roots for `asset-overlay`.
+# Place this file at `<game_dir>/dt_overlays/order.toml`.
+# Roots apply in ascending `(priority, sequence)` order; higher priority wins on the same key.
+
+[[overlay]]
+id = "example-toml-overlay"
+path = "dt_overlays/example-toml-overlay"
+priority = 20
+merge_toml = true
+enabled = true
