@@ -123,6 +123,18 @@ saving changes. A fresh manual installation starts enabled, so the page and
 ZIP instructions tell players to remove the previous upscaler before
 launching with a replacement. Vendor DLLs are supplied locally.
 
+## Crash follow-up
+
+- [ ] **Reproduce and resolve the three `crash_local` reports.** Use a copied
+  profile and matching game builds to check each failure separately.
+  - On Public `27184849`, leave a loaded site with custom vehicles and check
+    whether Vehicle Framework destroys Jolt bodies after physics teardown.
+  - On Public `27184849`, load Flower Hill and compare D3D12 graphics pipeline
+    creation with Core Optimizations' async PSO compiler enabled and disabled.
+  - On Staging `27290801`, resume a Flower Hill save and check the terrain
+    query used by Vehicle Framework and QH-400. Verify that callers supply
+    the terrain-normal output argument expected by that build.
+
 ## Verification
 
 - `tests/test_host_and_verify.py` compiles and runs [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp) under ASan+UBSan and builds `version.dll` from source via `host/build.py` (`-Wframe-larger-than=3072`), asserting `kernel32.dll`-only static imports and all 21 exports (`17` Windows `version.dll` exports `@1..@17` plus `ModLoaderApi @18`, `ModLoaderNoticeBottom @19`, `ModLoaderVersion @20`, `ModLoaderMachineDisplay @21`).
