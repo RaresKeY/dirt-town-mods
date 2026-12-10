@@ -18,11 +18,13 @@
 #include "vf_camera.h"
 #include "vf_hud.h"
 #include "vf_input_map.h"
+#include "vf_lights.h"
 #include "vf_png.h"
 #include "vf_render.h"
 #include "vf_seat_pose.h"
 #include "vf_sfx_bank.h"
 #include "vf_sfx_mixer.h"
+#include "vf_trees.h"
 #include "vf_world.h"
 
 #include <stddef.h>
@@ -235,6 +237,18 @@ struct VehicleFrameworkBuildTable {
     uint32_t jph_bi_add_impulse_pt;
     uint32_t jph_bi_add_ang_impulse;
     uint32_t jph_offset_com_create;
+    /* Unified clustered Forward+ dynamic world lights (Lights_0) */
+    uint32_t build_light_clusters_site;
+    uint32_t build_light_clusters_target;
+    uint32_t off_cluster_lamps;
+    uint32_t off_lights0_cbuf;
+    /* Generalized tree felling & felled-log bucking */
+    uint32_t off_world_trees;
+    uint32_t off_world_species;
+    uint32_t wake_tree_on_roots;
+    uint32_t cut_tree_roots_through;
+    uint32_t split_buck_log;
+    uint32_t remove_whole_log;
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -271,6 +285,8 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x3005C0u, 0x1692B20u,
     0x1693160u, 0x1694760u, 0x16968D0u, 0x1697310u,
     0x1697DE0u, 0x16981A0u, 0x169AEB0u, 0x169B400u, 0x16ECA50u,
+    0xC286CDu, 0xC07F20u, 0x8F98u, 0x9000u,
+    0x10860u, 0x10728u, 0x11CD120u, 0x11CDBC0u, 0x11BFA20u, 0x11BED40u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -307,6 +323,8 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x2E3040u, 0x161F7E0u,
     0x161FE20u, 0x1621420u, 0x1623590u, 0x1623FD0u,
     0x1624AA0u, 0x1624E60u, 0x1627B70u, 0x16280C0u, 0x1679710u,
+    0xBE1E4Fu, 0xBC2680u, 0x8F30u, 0x8F90u,
+    0x106C0u, 0x10588u, 0x116DEC0u, 0x116E960u, 0x1160AC0u, 0x115FE40u,
 };
 
 struct DtCamera {
@@ -495,6 +513,11 @@ using WalkerStepFn = void (WIN_ABI *)(void*, float, uint8_t);
 using GrainSetToolsFn = void (WIN_ABI *)(void*, DtRawVec<dt_vf::DtGrainTool>*, DtRawVec<uint8_t>*);
 using GrainSpawnDedupFn = uint8_t (WIN_ABI *)(void*, const float[3], const float[3], uint32_t);
 using GrainSpawnRawFn = uint8_t (WIN_ABI *)(void*, const float[3], const float[3], uint32_t);
+using BuildLightClustersFn = void (WIN_ABI *)(void*, const float*, const float*);
+using WakeTreeOnRootsFn = void (WIN_ABI *)(void*, uint32_t, uint8_t);
+using CutTreeRootsThroughFn = void (WIN_ABI *)(void*, uint32_t);
+using SplitBuckLogFn = void (WIN_ABI *)(void*, uint32_t, float, float);
+using RemoveWholeLogFn = void (WIN_ABI *)(void*, uint32_t);
 
 const DtHostApi* g_api = nullptr;
 const VehicleFrameworkBuildTable* g_build = &kBuild27184849;
@@ -531,10 +554,20 @@ void* g_orig_walker_local1 = nullptr;
 void* g_orig_walker_local2 = nullptr;
 void* g_orig_avatar_jolt_active = nullptr;
 void* g_orig_grain_set_tools = nullptr;
+void* g_orig_build_light_clusters = nullptr;
 GrainSpawnDedupFn g_grain_spawn_dedup = nullptr;
 GrainSpawnRawFn g_grain_spawn_raw = nullptr;
+WakeTreeOnRootsFn g_wake_tree_on_roots = nullptr;
+CutTreeRootsThroughFn g_cut_tree_roots_through = nullptr;
+SplitBuckLogFn g_split_buck_log = nullptr;
+RemoveWholeLogFn g_remove_whole_log = nullptr;
 dt_vf::DtGrainTool g_grain_tools_scratch[dt_vf::kMaxGrainTools]{};
 uint8_t g_grain_flags_scratch[dt_vf::kMaxGrainTools]{};
+dt_vf::DtClusterLamp g_merged_cluster_lamps[dt_vf::kDtMaxClusterLamps]{};
+dt_vf::DynamicLightCollector g_light_collector{};
+dt_vf::ExternalLightBank g_ext_light_bank{};
+uint32_t g_light_frame_stamp = 0u;
+float g_last_night_factor = 0.0f;
 
 TerrainQueryFn g_query_terrain = nullptr;
 TerrainQueryFn g_query_water = nullptr;
@@ -635,6 +668,9 @@ int16_t g_tx240_cue_part_idx[14]{};
 bool g_skid_cue_parts_cached = false;
 bool g_buggy_cue_parts_cached = false;
 bool g_tx240_cue_parts_cached = false;
+uint32_t g_skid_cue_cached_gen = 0xFFFFFFFFu;
+uint32_t g_buggy_cue_cached_gen = 0xFFFFFFFFu;
+uint32_t g_tx240_cue_cached_gen = 0xFFFFFFFFu;
 
 enum VfKeyEdgeBit : uint32_t {
     kEdgeF     = 1u << 0,
@@ -717,7 +753,6 @@ uint8_t g_save_io_buf[dt_vf::kVfSaveIoBufCap]{};
 static_assert(sizeof(g_save_io_buf) >= dt_vf::kMaxVfSaveBytes, "g_save_io_buf must hold worst-case VFSV!");
 dt_vf::DtJoltChildShapeDesc g_shape_scratch[dt_vf::kMaxCollidersPerVehicle]{};
 dt_vf::VfPackAudioConfig g_pack_audio_scratch{};
-
 struct VfBlueprintEngineBankInfo {
     char profile_id[40];
     char bank_rel_dir[128];
@@ -1242,30 +1277,54 @@ bool live_surface_probe_cb(const dt_vf::Vec3d& origin, const dt_vf::Vec3& dir, f
     const double hz = origin.z + static_cast<double>(dir.z * hit_d);
 
     dt_vf::Vec3 surf_nrm{0.0f, 1.0f, 0.0f};
-    if (g_phys_raycast && hit_d > 0.03f) {
-        const float pullback = dt_vf::minf(0.06f, hit_d * 0.45f);
-        alignas(32) double r_org[4] = {
-            hx - static_cast<double>(dir.x * pullback),
-            hy - static_cast<double>(dir.y * pullback),
-            hz - static_cast<double>(dir.z * pullback),
-            0.0,
+    if (hit_d > 0.02f) {
+        // Recover surface normal via two tiny orthogonal tangent-offset NPQ rays using the SAME
+        // VfIgnoreBodiesFilter(ignore_body_a, ignore_body_b) so the vehicle's own chassis/body can never
+        // pollute the contact normal on steep grades, bridges, concrete pads, or flatbed ramps!
+        const dt_vf::Vec3 ray_dir = dt_vf::normalize_or(dir, {0.0f, -1.0f, 0.0f});
+        const dt_vf::Vec3 ref_ax = (dt_vf::absf(ray_dir.x) < 0.85f)
+            ? dt_vf::Vec3{1.0f, 0.0f, 0.0f} : dt_vf::Vec3{0.0f, 0.0f, 1.0f};
+        const dt_vf::Vec3 t1 = dt_vf::normalize_or(dt_vf::cross(ray_dir, ref_ax), {1.0f, 0.0f, 0.0f});
+        const dt_vf::Vec3 t2 = dt_vf::normalize_or(dt_vf::cross(ray_dir, t1), {0.0f, 0.0f, 1.0f});
+
+        auto probe_offset = [&](const dt_vf::Vec3& off, dt_vf::Vec3& out_rel) -> bool {
+            JphRRayCast sray{};
+            sray.origin[0] = origin.x + static_cast<double>(off.x);
+            sray.origin[1] = origin.y + static_cast<double>(off.y);
+            sray.origin[2] = origin.z + static_cast<double>(off.z);
+            sray.origin[3] = 0.0;
+            sray.dir[0] = dir.x * max_dist;
+            sray.dir[1] = dir.y * max_dist;
+            sray.dir[2] = dir.z * max_dist;
+            sray.dir[3] = 0.0f;
+            JphRayCastResult sres{0xFFFFFFFFu, 1.0000001f, 0xFFFFFFFFu};
+            if (!g_phys_npq_cast_ray(npq, &sray, &sres, &bp_f, &obj_f, &body_f)) return false;
+            if (sres.body_id == 0xFFFFFFFFu || sres.fraction <= 0.0f || sres.fraction > 1.0f) return false;
+            const float sd = sres.fraction * max_dist;
+            const float dd = sd - hit_d;
+            if (!dt_vf::isfinite_f(dd) || dt_vf::absf(dd) > 0.35f) return false;
+            out_rel = {off.x + dir.x * dd, off.y + dir.y * dd, off.z + dir.z * dd};
+            return true;
         };
-        alignas(16) float r_dir[4] = {dir.x, dir.y, dir.z, 0.0f};
-        alignas(32) double p_hit[4]{};
-        alignas(16) float p_nrm[4]{};
-        if (g_phys_raycast(physics, r_org, r_dir, pullback + 0.16f, p_hit, p_nrm)) {
-            dt_vf::Vec3 rn{p_nrm[0], p_nrm[1], p_nrm[2]};
+
+        constexpr float kOffM = 0.08f;
+        dt_vf::Vec3 e1{}, e2{};
+        bool ok1 = probe_offset(t1 * kOffM, e1);
+        if (!ok1 && probe_offset(t1 * -kOffM, e1)) {
+            e1 = e1 * -1.0f;
+            ok1 = true;
+        }
+        bool ok2 = probe_offset(t2 * kOffM, e2);
+        if (!ok2 && probe_offset(t2 * -kOffM, e2)) {
+            e2 = e2 * -1.0f;
+            ok2 = true;
+        }
+        if (ok1 && ok2) {
+            dt_vf::Vec3 rn = dt_vf::cross(e1, e2);
             if (dt_vf::isfinite_f(rn.x) && dt_vf::isfinite_f(rn.y) && dt_vf::isfinite_f(rn.z)
-                && dt_vf::length_sq(rn) > 0.25f) {
-                const float pd = dt_vf::length({
-                    static_cast<float>(p_hit[0] - hx),
-                    static_cast<float>(p_hit[1] - hy),
-                    static_cast<float>(p_hit[2] - hz),
-                });
-                if (pd < 0.28f) {
-                    if (dt_vf::dot(rn, dir) > 0.0f) rn = rn * -1.0f;
-                    surf_nrm = dt_vf::normalize_or(rn, {0.0f, 1.0f, 0.0f});
-                }
+                && dt_vf::length_sq(rn) > 1e-8f) {
+                if (dt_vf::dot(rn, dir) > 0.0f) rn = rn * -1.0f;
+                surf_nrm = dt_vf::normalize_or(rn, {0.0f, 1.0f, 0.0f});
             }
         }
     }
@@ -1346,7 +1405,7 @@ float live_terrain_dig_cb(double x, double z, float target_y, float radius_m,
             // Smooth flat-bottomed falloff across each cutting-edge sample (vanilla-style clean trench!)
             const float r_norm = d2 / rad_sq;
             const float falloff = 1.0f - r_norm * r_norm * 0.55f;
-            const float max_cut = g_vf.trencher_dig_active ? 0.055f : 0.026f;
+            const float max_cut = dt_vf::clampf(g_vf.active_dig_max_cut_m, 0.005f, 0.080f);
             const float cut_want = dt_vf::minf((surf_y - target_y) * falloff, max_cut);
             if (cut_want <= 0.002f) continue;
 
@@ -1734,14 +1793,25 @@ void prepare_jolt_bodies_pre_step(void* world, float fixed_dt) {
                 dt_vf::Quat jrot{};
                 dt_vf::Vec3 jvel{}, jang{};
                 if (read_jolt_dynamic_body_state(bi, v.jolt_solid_body_id, jpos, jrot, jvel, jang)) {
-                    g_vf.apply_jolt_dynamic_post_step(i, jpos, jrot, jvel, jang, fixed_dt);
+                    const dt_vf::DynamicBodySafetyResult sres = g_vf.apply_jolt_dynamic_post_step(
+                        i, jpos, jrot, jvel, jang, fixed_dt, live_terrain_cb, world);
+                    if (sres.pos_rescued && g_phys_set_body_xform) {
+                        alignas(32) double rpos_d[4] = {v.pos.x, v.pos.y, v.pos.z, 0.0};
+                        alignas(16) float rrot_f[4] = {v.rot.x, v.rot.y, v.rot.z, v.rot.w};
+                        g_phys_set_body_xform(physics, v.jolt_solid_body_id, rpos_d, rrot_f);
+                    }
+                    if ((sres.vel_clamped || sres.ang_vel_clamped) && g_jph_bi_set_lin_ang_vel) {
+                        alignas(16) float rvel_f[4] = {v.vel.x, v.vel.y, v.vel.z, 0.0f};
+                        alignas(16) float rang_f[4] = {v.ang_vel.x, v.ang_vel.y, v.ang_vel.z, 0.0f};
+                        g_jph_bi_set_lin_ang_vel(bi, &v.jolt_solid_body_id, rvel_f, rang_f);
+                    }
                     if (v.jolt_walk_body_id != 0xFFFFFFFFu && g_phys_set_body_xform) {
-                        alignas(32) double pos_d[4] = {jpos.x, jpos.y, jpos.z, 0.0};
-                        alignas(16) float quat_f[4] = {jrot.x, jrot.y, jrot.z, jrot.w};
+                        alignas(32) double pos_d[4] = {v.pos.x, v.pos.y, v.pos.z, 0.0};
+                        alignas(16) float quat_f[4] = {v.rot.x, v.rot.y, v.rot.z, v.rot.w};
                         g_phys_set_body_xform(physics, v.jolt_walk_body_id, pos_d, quat_f);
                     }
-                    v.last_jolt_sync_pos = jpos;
-                    v.last_jolt_sync_rot = jrot;
+                    v.last_jolt_sync_pos = v.pos;
+                    v.last_jolt_sync_rot = v.rot;
                     v.has_jolt_sync_pose = 1u;
                 }
             }
@@ -2459,6 +2529,170 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
     orig(gs, &combined_tools, &combined_flags);
 }
 
+struct LiveTreeHostCtx {
+    void* world = nullptr;
+    void* bi = nullptr;
+    dt_vf::DtTreeMemoryLayout layout{};
+    int32_t root_owner_slot = -1;
+};
+
+bool live_tree_body_pose_cb(void* user, uint32_t jolt_body_id, dt_vf::Vec3d* out_pos, dt_vf::Quat* out_rot) {
+    const auto* ctx = static_cast<const LiveTreeHostCtx*>(user);
+    if (!ctx || !ctx->bi || jolt_body_id == dt_vf::kInvalidTreeBodyId
+        || !g_jph_bi_get_position || !g_jph_bi_get_rotation) {
+        return false;
+    }
+    alignas(32) double pos_d[4]{};
+    alignas(16) float rot_f[4]{};
+    g_jph_bi_get_position(pos_d, ctx->bi, &jolt_body_id);
+    g_jph_bi_get_rotation(rot_f, ctx->bi, &jolt_body_id);
+    if (!dt_vf::isfinite_d(pos_d[0]) || !dt_vf::isfinite_d(pos_d[1]) || !dt_vf::isfinite_d(pos_d[2])
+        || !dt_vf::isfinite_f(rot_f[0]) || !dt_vf::isfinite_f(rot_f[1])
+        || !dt_vf::isfinite_f(rot_f[2]) || !dt_vf::isfinite_f(rot_f[3])) {
+        return false;
+    }
+    if (out_pos) *out_pos = {pos_d[0], pos_d[1], pos_d[2]};
+    if (out_rot) *out_rot = dt_vf::quat_normalize({rot_f[0], rot_f[1], rot_f[2], rot_f[3]});
+    return true;
+}
+
+__attribute__((noinline))
+void step_live_vehicle_tree_interactions(void* world, float fixed_dt) {
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        auto& v = g_vf.vehicles[i];
+        v.tree_contact_load = 0.0f;
+        v.tree_drag_force_n = 0.0f;
+        v.tree_drag_lever_world = {};
+        v.has_tree_drag_lever = 0u;
+        v.tree_sawing_active = 0u;
+        v.tree_touching_chassis = 0u;
+    }
+    if (!dt_vf::is_aligned_user_ptr(world) || !g_build
+        || g_build->off_world_trees == 0u || g_build->off_world_species == 0u) {
+        return;
+    }
+
+    LiveTreeHostCtx ctx{};
+    ctx.world = world;
+    ctx.bi = physics_body_interface(world_physics(world));
+    ctx.layout.off_world_trees = g_build->off_world_trees;
+    ctx.layout.off_world_species = g_build->off_world_species;
+    ctx.layout.off_world_mp_is_client = g_build->off_world_terrain_lock;
+    ctx.layout.off_world_terrain_lock = g_build->off_world_terrain_lock;
+
+    bool mp_is_client = true;
+    bool terrain_locked = true;
+    if (!dt_vf::read_live_world_tree_flags(world, ctx.layout, mp_is_client, terrain_locked)) return;
+    if (mp_is_client) return;
+    if (dt_vf::get_live_tree_count(world, ctx.layout) == 0u) return;
+
+    dt_vf::TreeHostCallbacks cb{};
+    cb.user = &ctx;
+    cb.get_tree_count = +[](void* u) -> uint32_t {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        return dt_vf::get_live_tree_count(c->world, c->layout);
+    };
+    cb.read_tree = +[](void* u, uint32_t tree_idx, dt_vf::TreeSnapshot* out) -> bool {
+        auto* c = static_cast<LiveTreeHostCtx*>(u);
+        return dt_vf::read_live_tree_snapshot(c->world, c->layout, tree_idx, out, &live_tree_body_pose_cb, c);
+    };
+    cb.wake_tree_on_roots = +[](void* u, uint32_t tree_idx, bool with_root_constraint) -> bool {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        if (!g_wake_tree_on_roots) return false;
+        g_wake_tree_on_roots(c->world, tree_idx, with_root_constraint ? 1u : 0u);
+        dt_vf::mark_live_tree_local_pushed(c->world, c->layout, tree_idx, c->root_owner_slot);
+        return true;
+    };
+    cb.cut_tree_roots_through = +[](void* u, uint32_t tree_idx) -> bool {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        if (!g_cut_tree_roots_through) return false;
+        g_cut_tree_roots_through(c->world, tree_idx);
+        return true;
+    };
+    cb.set_tree_torn = +[](void* u, uint32_t tree_idx, float torn) {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        dt_vf::write_live_tree_torn(c->world, c->layout, tree_idx, torn);
+    };
+    cb.set_tree_crush = +[](void* u, uint32_t tree_idx, float crush) {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        dt_vf::write_live_tree_crush(c->world, c->layout, tree_idx, crush);
+    };
+    cb.activate_body = +[](void* u, uint32_t jolt_body_id) {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        if (c->bi && g_jph_bi_activate && jolt_body_id != dt_vf::kInvalidTreeBodyId) {
+            g_jph_bi_activate(c->bi, &jolt_body_id);
+        }
+    };
+    cb.apply_impulse_at_point = +[](void* u, uint32_t jolt_body_id, const dt_vf::Vec3& imp, const dt_vf::Vec3& wpt) {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        if (c->bi && g_jph_bi_add_impulse_pt && jolt_body_id != dt_vf::kInvalidTreeBodyId) {
+            alignas(16) float imp_f[4] = {imp.x, imp.y, imp.z, 0.0f};
+            alignas(32) double pt_d[4] = {static_cast<double>(wpt.x), static_cast<double>(wpt.y), static_cast<double>(wpt.z), 0.0};
+            g_jph_bi_add_impulse_pt(c->bi, &jolt_body_id, imp_f, pt_d);
+        }
+    };
+    cb.split_buck_log = +[](void* u, uint32_t tree_idx, float cut_lo, float cut_hi) -> bool {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        if (!g_split_buck_log) return false;
+        g_split_buck_log(c->world, tree_idx, cut_lo, cut_hi);
+        return true;
+    };
+    cb.remove_whole_log = +[](void* u, uint32_t tree_idx) -> bool {
+        const auto* c = static_cast<const LiveTreeHostCtx*>(u);
+        if (!g_remove_whole_log) return false;
+        g_remove_whole_log(c->world, tree_idx);
+        return true;
+    };
+
+    const int32_t local_slot = g_vf.local_player_slot;
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue;
+        if (!bp.tree_interaction.can_push_trees && !bp.tree_interaction.cutter.enabled) continue;
+        if (v.auth.active_controller() != local_slot) continue;
+
+        const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+        const dt_vf::Aabb aabb = dt_vf::compute_vehicle_world_aabb(bp.collision, v.pose, v.pos, basis);
+        dt_vf::TreeInteractionInput in{};
+        in.spec = bp.tree_interaction;
+        in.veh_pos = v.pos;
+        in.veh_vel = v.vel;
+        in.veh_fwd = basis.forward();
+        in.veh_mass_kg = v.undercarriage.mass_kg + v.bucket_load_m3 * 1650.0f;
+        in.throttle_mag = dt_vf::maxf(dt_vf::absf(v.controls.throttle), dt_vf::absf(v.controls.steer) * 0.5f);
+        in.veh_aabb_min = aabb.min_pt;
+        in.veh_aabb_max = aabb.max_pt;
+        in.mp_is_client = mp_is_client;
+        in.terrain_locked = terrain_locked;
+        in.dt = fixed_dt;
+        if (bp.tree_interaction.cutter.enabled) {
+            dt_vf::Vec3d t0{}, t1{};
+            if (dt_vf::compute_tool_cutter_world_segment(bp.tree_interaction.cutter, v.pose, v.pos, basis, t0, t1)) {
+                in.tool_start_world = t0;
+                in.tool_end_world = t1;
+                const bool is_tr = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
+                in.tool_active = is_tr
+                    ? (v.op.hydraulics_interlocked == 0u
+                       && v.trencher.chain_mode == static_cast<uint8_t>(dt_vf::TrencherChainMode::Cut)
+                       && v.trencher.chain_speed_mps > 0.15f)
+                    : (v.op.hydraulics_interlocked == 0u);
+            }
+        }
+
+        ctx.root_owner_slot = v.auth.active_controller();
+        dt_vf::TreeInteractionResult tres{};
+        dt_vf::step_vehicle_tree_interaction(in, cb, tres);
+        v.tree_contact_load = tres.active_load;
+        v.tree_drag_force_n = tres.drag_force_n;
+        v.tree_drag_lever_world = tres.drag_lever_world;
+        v.has_tree_drag_lever = (tres.drag_force_n > 1.0f) ? 1u : 0u;
+        v.tree_sawing_active = tres.sawing_tree_tool ? 1u : 0u;
+        v.tree_touching_chassis = tres.touching_tree_chassis ? 1u : 0u;
+    }
+}
+
 void WIN_ABI hook_avatar_world_step(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_world_step);
     if (!dt_vf::is_aligned_user_ptr(world)) {
@@ -2467,15 +2701,17 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     }
 
     // Run all Vehicle Framework fixed-timestep simulation, post-Jolt readback, boarding/exiting,
-    // Jolt dynamic impulses, and in-place shape updates inside Dirt Town's World::step!
+    // tree interactions, Jolt dynamic impulses, and in-place shape updates inside Dirt Town's World::step!
     // Dirt Town executes Jolt Physics::step at the start of World::step (BEFORE avatar_world_step),
     // so prepare_jolt_bodies_pre_step reads the TRUE post-Jolt [T] state (gravity + contacts resolved),
+    // step_live_vehicle_tree_interactions updates tree push/saw drag & load for the SAME tick,
     // step_fixed_tick applies impulses for tick [T+1], and sync_seated_avatar_frame aligns the operator 1:1.
     if (!g_last_paused && world == g_active_world) {
         const float fixed_dt = read_engine_fixed_dt();
         prepare_jolt_bodies_pre_step(world, fixed_dt);
         poll_local_vehicle_controls(world, fixed_dt);
         apply_live_chain_solver_forces(world);
+        step_live_vehicle_tree_interactions(world, fixed_dt);
         g_vf.step_fixed_tick(fixed_dt, live_terrain_cb, live_water_cb, world);
         finish_jolt_bodies_pre_step(world);
         if (g_local_driving_vf_builtin) {
@@ -3041,8 +3277,7 @@ void poll_local_vehicle_controls(void* world, float dt) {
                 auto& v = g_vf.vehicles[i];
                 if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
                 const auto& bp = g_vf.blueprints[v.blueprint_idx];
-                if (bp.is_external_plugin || bp.anim_rig.actuator_count <= 2u) continue;
-                if (!dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact") && !dt_vf::cstr_eq(bp.id, "dt_trencher_tx240")) continue;
+                if (bp.is_external_plugin || !bp.meta.has_cap(dt_vf::kCapCabDoor) || bp.anim_rig.actuator_count <= 2u) continue;
                 const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
                 const bool in_zone = (has_av_pos && dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, basis, av_pos))
                     || dt_vf::point_in_trigger_zone(bp.collision, v.pose, v.pos, basis, g_last_cam_pos);
@@ -3059,7 +3294,6 @@ void poll_local_vehicle_controls(void* world, float dt) {
     auto& v = g_vf.vehicles[driven_slot];
     const auto& bp = g_vf.blueprints[v.blueprint_idx];
     const bool is_skid = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
-    const bool is_buggy = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
     const bool is_trencher = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
     if (h_pressed) {
         g_hud_show_controls = !g_hud_show_controls;
@@ -3072,24 +3306,25 @@ void poll_local_vehicle_controls(void* world, float dt) {
         g_cam_rig.snap_chase_behind();
         g_cam_rig.reset_cab_look();
     }
-    if (o_pressed && bp.anim_rig.actuator_count > 2u) {
+    if (o_pressed && bp.meta.has_cap(dt_vf::kCapCabDoor) && bp.anim_rig.actuator_count > 2u) {
         v.op.door_open_target = v.op.door_open_target ? 0u : 1u;
         v.sfx_oneshot_mask |= v.op.door_open_target ? dt_vf::kSfxEvtDoorOpen : dt_vf::kSfxEvtDoorClose;
     }
     if (v.auth.driver_slot != pslot) return;
 
-    if ((p_pressed || pad_y_pressed) && v.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
+    if ((p_pressed || pad_y_pressed) && bp.meta.has_cap(dt_vf::kCapTyrePressure)
+        && v.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
         g_vf.cycle_tyre_pressure(v.instance_uid);
     }
     if (l_pressed || (is_trencher ? pad_x_pressed : pad_rb_pressed)) {
         v.op.light_mode = static_cast<uint8_t>((v.op.light_mode + 1u) % 3u);
         v.light_mode = v.op.light_mode;
     }
-    if (b_pressed && is_buggy) {
+    if (b_pressed && bp.meta.has_cap(dt_vf::kCapRoofLightbar)) {
         g_vf.toggle_roof_lightbar(v.instance_uid, pslot, true);
         set_toast(v.op.roof_lightbar_on ? "Roof LED lightbar: ON" : "Roof LED lightbar: OFF");
     }
-    if ((v_pressed || (!is_skid && !is_trencher && pad_x_pressed)) && bp.hooks.find_winch_hook() >= 0) {
+    if ((v_pressed || (!bp.meta.has_cap(dt_vf::kCapSpeedRanges) && pad_x_pressed)) && bp.hooks.find_winch_hook() >= 0) {
         toggle_vehicle_winch(v, bp, world);
     }
     if (m_pressed || (!is_trencher && pad_dr_pressed)) v.sfx_oneshot_mask |= dt_vf::kSfxEvtHorn;
@@ -3098,52 +3333,64 @@ void poll_local_vehicle_controls(void* world, float dt) {
         v.sfx_oneshot_mask |= dt_vf::kSfxEvtHandbrake;
     }
 
-    // Powered winch reel in/out: [ / ] always, plus R / T on non-boom vehicles (e.g. Baja Buggy)
-    const bool winch_in = sc_down(47 /* [ */) || (!is_skid && !is_trencher && sc_down(21 /* R */));
-    const bool winch_out = sc_down(48 /* ] */) || (!is_skid && !is_trencher && sc_down(23 /* T */));
+    // Powered winch reel in/out: [ / ] always, plus R / T on non-excavation vehicles (e.g. Baja Buggy)
+    const bool winch_in = sc_down(47 /* [ */) || (!bp.meta.has_cap(dt_vf::kCapExcavation) && sc_down(21 /* R */));
+    const bool winch_out = sc_down(48 /* ] */) || (!bp.meta.has_cap(dt_vf::kCapExcavation) && sc_down(23 /* T */));
     v.controls.winch_reel = (winch_out ? 1.0f : 0.0f) - (winch_in ? 1.0f : 0.0f);
 
-    if (is_skid) {
+    if (bp.meta.has_cap(dt_vf::kCapExcavation)) {
         v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
-        if (k1_pressed) g_vf.set_speed_range(v.instance_uid, 0u);
-        if (k2_pressed) g_vf.set_speed_range(v.instance_uid, 1u);
-        if (k3_pressed) g_vf.set_speed_range(v.instance_uid, 2u);
-        if (sh_pressed) g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>((v.op.speed_range_idx + 1u) % 3u));
-        if (!pad.lb && pad_du_pressed && v.op.speed_range_idx < 2u) {
+    }
+    if (bp.meta.has_cap(dt_vf::kCapSpeedRanges) && bp.speed_ranges.count > 0u) {
+        const uint8_t r_cnt = (bp.speed_ranges.count <= 3u) ? bp.speed_ranges.count : 3u;
+        if (k1_pressed && r_cnt >= 1u) g_vf.set_speed_range(v.instance_uid, 0u);
+        if (k2_pressed && r_cnt >= 2u) g_vf.set_speed_range(v.instance_uid, 1u);
+        if (k3_pressed && r_cnt >= 3u) g_vf.set_speed_range(v.instance_uid, 2u);
+        if (!is_trencher && sh_pressed) {
+            g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>((v.op.speed_range_idx + 1u) % r_cnt));
+        }
+        if (!pad.lb && pad_du_pressed && (v.op.speed_range_idx + 1u) < r_cnt) {
             g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>(v.op.speed_range_idx + 1u));
         }
         if (!pad.lb && pad_dd_pressed && v.op.speed_range_idx > 0u) {
             g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>(v.op.speed_range_idx - 1u));
         }
-        if (k_pressed) {
-            v.op.lap_bar_up_target = v.op.lap_bar_up_target ? 0u : 1u;
-            v.sfx_oneshot_mask |= dt_vf::kSfxEvtLapBarLatch;
+    }
+    if (bp.meta.has_cap(dt_vf::kCapBicsInterlock) && k_pressed) {
+        v.op.lap_bar_up_target = v.op.lap_bar_up_target ? 0u : 1u;
+        v.sfx_oneshot_mask |= dt_vf::kSfxEvtLapBarLatch;
+    }
+    if (bp.meta.has_cap(dt_vf::kCapWiper) && i_pressed) {
+        v.op.wiper_mode = static_cast<uint8_t>((v.op.wiper_mode + 1u) % 3u);
+    }
+    if (bp.meta.has_cap(dt_vf::kCapBoomFloat) && !bp.meta.has_cap(dt_vf::kCapDepthHold) && (n_pressed || pad_b_pressed)) {
+        v.op.boom_float = v.op.boom_float ? 0u : 1u;
+    }
+    if (bp.meta.has_cap(dt_vf::kCapAutoLevel) && !is_trencher && (j_pressed || pad_a_pressed)) {
+        v.op.auto_level = v.op.auto_level ? 0u : 1u;
+    }
+    if (bp.meta.has_cap(dt_vf::kCapCabLift) && bp.cab_lift.enabled && t_pressed) {
+        v.trencher.cab_elev_target = v.trencher.cab_elev_target ? 0u : 1u;
+        set_toast(v.trencher.cab_elev_target ? "Cab Lift: ELEVATED (+0.72 m)" : "Cab Lift: LOWERED");
+    }
+    if (bp.meta.has_cap(dt_vf::kCapDepthHold) && (n_pressed || pad_b_pressed)) {
+        v.trencher.depth_hold_enabled = v.trencher.depth_hold_enabled ? 0u : 1u;
+        if (v.trencher.depth_hold_enabled != 0u) {
+            v.trencher.depth_hold_target_m = (v.trencher.live_trench_depth_m > 0.12f)
+                ? dt_vf::clampf(v.trencher.live_trench_depth_m, 0.25f, 2.05f)
+                : 0.85f;
+            set_toast("Boom Depth Hold: ON");
+        } else {
+            set_toast("Boom Depth Hold: OFF");
         }
-        if (n_pressed || pad_b_pressed) v.op.boom_float = v.op.boom_float ? 0u : 1u;
-        if (j_pressed || pad_a_pressed) v.op.auto_level = v.op.auto_level ? 0u : 1u;
-        if (i_pressed) v.op.wiper_mode = static_cast<uint8_t>((v.op.wiper_mode + 1u) % 3u);
-    } else if (is_trencher) {
-        v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
+    }
+    if (is_trencher) {
         if (v_pressed) {
             g_skid_layout_pref = static_cast<uint8_t>((g_skid_layout_pref + 1u) % 5u);
             v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref);
             save_sfx_config();
             set_toast(dt_vf::skid_layout_name(v.op.layout));
         }
-        if (k1_pressed) g_vf.set_speed_range(v.instance_uid, 0u);
-        if (k2_pressed) g_vf.set_speed_range(v.instance_uid, 1u);
-        if (k3_pressed) g_vf.set_speed_range(v.instance_uid, 2u);
-        if (!pad.lb && pad_du_pressed && v.op.speed_range_idx < 2u) {
-            g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>(v.op.speed_range_idx + 1u));
-        }
-        if (!pad.lb && pad_dd_pressed && v.op.speed_range_idx > 0u) {
-            g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>(v.op.speed_range_idx - 1u));
-        }
-        if (k_pressed) {
-            v.op.lap_bar_up_target = v.op.lap_bar_up_target ? 0u : 1u;
-            v.sfx_oneshot_mask |= dt_vf::kSfxEvtLapBarLatch;
-        }
-        if (i_pressed) v.op.wiper_mode = static_cast<uint8_t>((v.op.wiper_mode + 1u) % 3u);
         if (q_pressed || pad_rb_pressed) {
             v.trencher.cycle_chain_mode(sh_down);
             v.sfx_oneshot_mask |= dt_vf::kSfxEvtChainClutch;
@@ -3166,24 +3413,9 @@ void poll_local_vehicle_controls(void* world, float dt) {
             v.trencher.conveyor_dir = (v.trencher.conveyor_dir < 0) ? 0 : -1;
             set_toast(v.trencher.conveyor_dir < 0 ? "Spoil Conveyor: RIGHT (-X)" : "Spoil Conveyor: PAUSED");
         }
-        if (t_pressed) {
-            v.trencher.cab_elev_target = v.trencher.cab_elev_target ? 0u : 1u;
-            set_toast(v.trencher.cab_elev_target ? "Cab Lift: ELEVATED (+0.72 m)" : "Cab Lift: LOWERED");
-        }
         if (b_pressed) {
             v.trencher.crumber_stowed = v.trencher.crumber_stowed ? 0u : 1u;
             set_toast(v.trencher.crumber_stowed ? "Crumber Shoe: FOLDED UP" : "Crumber Shoe: AUTO-DEPLOY");
-        }
-        if (n_pressed || pad_b_pressed) {
-            v.trencher.depth_hold_enabled = v.trencher.depth_hold_enabled ? 0u : 1u;
-            if (v.trencher.depth_hold_enabled != 0u) {
-                v.trencher.depth_hold_target_m = (v.trencher.live_trench_depth_m > 0.12f)
-                    ? dt_vf::clampf(v.trencher.live_trench_depth_m, 0.25f, 2.05f)
-                    : 0.85f;
-                set_toast("Boom Depth Hold: ON");
-            } else {
-                set_toast("Boom Depth Hold: OFF");
-            }
         }
     }
 
@@ -3239,9 +3471,9 @@ void poll_local_vehicle_controls(void* world, float dt) {
     const bool want_rev = (mapped.drive_cmd < -0.08f)
         && (signed_fwd_mps < 0.60f || (v.controls.reverse_gear != 0u && signed_fwd_mps < 1.25f));
     v.controls.reverse_gear = want_rev ? 1u : 0u;
-    // Skid-steers & TX240 use speed_range_idx (Creep/Work/Travel) directly; do NOT double-scale via low_range!
-    v.controls.low_range = (!is_skid && !is_trencher && (sh_down || (pad.connected && pad.dpad_up))) ? 1u : 0u;
-    v.controls.throttle = (mapped.drive_cmd > 0.05f) ? mapped.drive_cmd : (want_rev ? dt_vf::absf(mapped.drive_cmd) * 0.85f : 0.0f);
+    // Vehicles with explicit SpeedRangeConfig use speed_range_idx directly; do NOT double-scale via low_range!
+    v.controls.low_range = (!bp.meta.has_cap(dt_vf::kCapSpeedRanges) && (sh_down || (pad.connected && pad.dpad_up))) ? 1u : 0u;
+    v.controls.throttle = (mapped.drive_cmd > 0.05f) ? mapped.drive_cmd : (want_rev ? dt_vf::absf(mapped.drive_cmd) : 0.0f);
     v.controls.brake = (mapped.drive_cmd < -0.05f && !want_rev) ? dt_vf::absf(mapped.drive_cmd) : 0.0f;
     v.controls.steer = mapped.steer_cmd;
     v.controls.handbrake = mapped.handbrake;
@@ -3335,14 +3567,12 @@ void update_local_vehicle_camera(DtCamera* camera, float dt) {
     v.cab_camera = (cam_def.is_cab != 0u);
     const dt_vf::Vec3d vpos = v.display_pos();
     const dt_vf::Mat3 b = dt_vf::quat_to_mat3(v.display_rot());
-    const bool is_skid_cam = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
-    const bool is_tx240_cam = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
     const bool is_chase = (!cam_def.is_cab && cam_def.chase_dist_m > 0.05f);
-    const bool is_rear  = (!cam_def.is_cab && !is_chase && dt_vf::cstr_eq(cam_def.name, "rear_cam"));
-    const bool is_trench_work = (is_tx240_cam && !cam_def.is_cab && !is_chase && dt_vf::cstr_eq(cam_def.name, "trench_work"));
+    const bool is_rear  = (!cam_def.is_cab && !is_chase && cam_def.is_rear_cam);
+    const bool is_work_cam = (!cam_def.is_cab && !is_chase && dt_vf::absf(cam_def.work_yaw_offset_rad) > 1e-4f);
     const bool ui_wants_mouse = (g_menu_open_flag && *g_menu_open_flag != 0u)
         || (g_ui_get_io && g_ui_get_io() && g_ui_get_io()[0xC8u] != 0u);
-    const bool farm_mouse_tool = (is_skid_cam || is_tx240_cam)
+    const bool farm_mouse_tool = bp.meta.has_cap(dt_vf::kCapExcavation)
         && (v.op.layout == dt_vf::SkidControlLayout::FarmSimMouse) && g_mouse_lmb_down;
 
     float dyaw_rad = 0.0f, dpitch_rad = 0.0f;
@@ -3371,19 +3601,19 @@ void update_local_vehicle_camera(DtCamera* camera, float dt) {
             vpos, b, cam_def.chase_dist_m, aim_h, cam_def.fov_deg, g_cam_rig, dt,
             cam_gy, dt_vf::isfinite_f(cam_gy), v.vel);
     } else {
-        if (dt > 0.0f && (cam_def.is_cab || is_trench_work) && !ui_wants_mouse && !farm_mouse_tool) {
-            const float max_yaw = is_tx240_cam ? dt_vf::tx240_cfg::kCabMaxLookYawRad : dt_vf::kCabMaxYawRad;
+        if (dt > 0.0f && (cam_def.is_cab || is_work_cam) && !ui_wants_mouse && !farm_mouse_tool) {
+            const float max_yaw = (cam_def.max_look_yaw_rad > 0.1f) ? cam_def.max_look_yaw_rad : dt_vf::kCabMaxYawRad;
             dt_vf::step_cab_look_input(g_cam_rig, dyaw_rad, dpitch_rad, max_yaw);
         }
         const dt_vf::Vec3 local_off = v.pose.point_in_vehicle_space(
             static_cast<uint32_t>(cam_def.parent_part_idx), cam_def.local_pos);
-        const float seat_heave = (cam_def.is_cab && (is_skid_cam || is_tx240_cam))
+        const float seat_heave = (cam_def.apply_seat_heave && bp.meta.has_cap(dt_vf::kCapAirRideSeat))
             ? (v.display_seat_heave_m() * 0.75f) : 0.0f;
         const float default_pitch = bp.camera_default_pitch(g_active_camera_idx, dt_vf::kAutoMountedPitch);
-        const float base_yaw_off = is_trench_work ? dt_vf::tx240_cfg::kTrenchWorkYawOffRad : 0.0f;
+        const float base_yaw_off = cam_def.work_yaw_offset_rad;
         pose = dt_vf::solve_mounted_camera_pose(
             vpos, b, local_off, cam_def.is_cab != 0u, is_rear, cam_def.fov_deg,
-            g_cam_rig, seat_heave, dt, default_pitch, base_yaw_off, is_trench_work);
+            g_cam_rig, seat_heave, dt, default_pitch, base_yaw_off, is_work_cam);
     }
 
     camera->pos_x = pose.pos_x;
@@ -3836,14 +4066,11 @@ void preload_blueprint_assets_idx(uint32_t bp_idx) {
     if (!bp.is_external_plugin) {
         try_register_blueprint_engine_bank(bp_idx);
     }
-    const bool is_skid   = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
-    const bool is_buggy  = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
-    const bool is_tx240  = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
-    if (is_skid) {
+    if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact")) {
         g_vf_sfx.request_sfx_async(true);
-    } else if (is_buggy) {
+    } else if (dt_vf::cstr_eq(bp.id, "dt_buggy_maverick")) {
         g_vf_sfx.request_sfx_async(false);
-    } else if (is_tx240) {
+    } else if (dt_vf::cstr_eq(bp.id, "dt_trencher_tx240")) {
         g_vf_sfx.request_tx240_sfx_async();
     }
     if (!bp.is_external_plugin && bp.arrangement.mesh_asset.format == dt_vf::MeshPackFormat::Qh4mV2
@@ -4113,10 +4340,10 @@ void ensure_vf_sfx_stream() {
     }
 }
 
-/* Evaluate real world-space 3D emitter position using cached part_idx + emitter_offset_m! */
-dt_vf::Vec3d compute_cue_world_pos_cached(const dt_vf::VehicleInstance& v, const dt_vf::VfSfxCueDesc& desc,
+/* Evaluate real world-space 3D emitter position using runtime cue emitter overrides + cached part_idx! */
+dt_vf::Vec3d compute_cue_world_pos_cached(const dt_vf::VehicleInstance& v, const dt_vf_audio::RuntimeSfxCue& cue,
                                           int16_t cached_pidx, const dt_vf::Mat3& basis) {
-    dt_vf::Vec3 local_pt{desc.emitter_offset_m[0], desc.emitter_offset_m[1], desc.emitter_offset_m[2]};
+    dt_vf::Vec3 local_pt{cue.emitter_offset_m[0], cue.emitter_offset_m[1], cue.emitter_offset_m[2]};
     if (cached_pidx >= 0) {
         local_pt = v.pose.point_in_vehicle_space(static_cast<uint32_t>(cached_pidx), local_pt);
     }
@@ -4192,16 +4419,18 @@ void pump_vf_sfx(bool muted) {
 
         if (is_skid) {
             g_vf_sfx.ensure_skid_loaded();
-            if (!g_skid_cue_parts_cached) {
-                for (uint32_t c = 0u; c < 15u; ++c) {
-                    const char* ep = dt_vf::kSkidSteerSfxCues[c].emitter_part;
-                    g_skid_cue_part_idx[c] = (ep && ep[0]) ? static_cast<int16_t>(bp.arrangement.find_part(ep)) : -1;
+            if (!g_skid_cue_parts_cached || g_skid_cue_cached_gen != g_vf_sfx.skid_cue_gen) {
+                for (uint32_t c = 0u; c < dt_vf::kSkidSteerSfxCount; ++c) {
+                    const auto& rcue = g_vf_sfx.skid_cue(c);
+                    g_skid_cue_part_idx[c] = (rcue.emitter_part[0] != '\0')
+                        ? static_cast<int16_t>(bp.arrangement.find_part(rcue.emitter_part)) : -1;
                 }
                 g_skid_cue_parts_cached = true;
+                g_skid_cue_cached_gen = g_vf_sfx.skid_cue_gen;
             }
             auto cue_spatial = [&](dt_vf_audio::SkidSfxId id, float& out_dist, float& out_pan) {
-                const auto& desc = dt_vf::kSkidSteerSfxCues[id];
-                const dt_vf::Vec3d ew = compute_cue_world_pos_cached(v, desc, g_skid_cue_part_idx[id], basis);
+                const auto& rcue = g_vf_sfx.skid_cue(static_cast<uint32_t>(id));
+                const dt_vf::Vec3d ew = compute_cue_world_pos_cached(v, rcue, g_skid_cue_part_idx[id], basis);
                 out_dist = dt_vf::length(ew - g_last_cam_pos);
                 out_pan = dt_vf_audio::sfx_stereo_pan(ew, g_last_cam_pos, g_last_cam_yaw, in_cab);
             };
@@ -4253,16 +4482,18 @@ void pump_vf_sfx(bool muted) {
             if (ev & dt_vf::kSfxEvtTyreDeflate) trig_skid(dt_vf_audio::SKID_TYRE_DEFLATE);
         } else if (is_buggy) {
             g_vf_sfx.ensure_buggy_loaded();
-            if (!g_buggy_cue_parts_cached) {
-                for (uint32_t c = 0u; c < 12u; ++c) {
-                    const char* ep = dt_vf::kBuggySfxCues[c].emitter_part;
-                    g_buggy_cue_part_idx[c] = (ep && ep[0]) ? static_cast<int16_t>(bp.arrangement.find_part(ep)) : -1;
+            if (!g_buggy_cue_parts_cached || g_buggy_cue_cached_gen != g_vf_sfx.buggy_cue_gen) {
+                for (uint32_t c = 0u; c < dt_vf::kBuggySfxCount; ++c) {
+                    const auto& rcue = g_vf_sfx.buggy_cue(c);
+                    g_buggy_cue_part_idx[c] = (rcue.emitter_part[0] != '\0')
+                        ? static_cast<int16_t>(bp.arrangement.find_part(rcue.emitter_part)) : -1;
                 }
                 g_buggy_cue_parts_cached = true;
+                g_buggy_cue_cached_gen = g_vf_sfx.buggy_cue_gen;
             }
             auto cue_spatial = [&](dt_vf_audio::BuggySfxId id, float& out_dist, float& out_pan) {
-                const auto& desc = dt_vf::kBuggySfxCues[id];
-                const dt_vf::Vec3d ew = compute_cue_world_pos_cached(v, desc, g_buggy_cue_part_idx[id], basis);
+                const auto& rcue = g_vf_sfx.buggy_cue(static_cast<uint32_t>(id));
+                const dt_vf::Vec3d ew = compute_cue_world_pos_cached(v, rcue, g_buggy_cue_part_idx[id], basis);
                 out_dist = dt_vf::length(ew - g_last_cam_pos);
                 out_pan = dt_vf_audio::sfx_stereo_pan(ew, g_last_cam_pos, g_last_cam_yaw, in_cab);
             };
@@ -4300,16 +4531,18 @@ void pump_vf_sfx(bool muted) {
             if (ev & dt_vf::kSfxEvtTyreDeflate)   trig_buggy(dt_vf_audio::BUGGY_TYRE_DEFLATE);
         } else if (is_tx240) {
             g_vf_sfx.ensure_tx240_loaded();
-            if (!g_tx240_cue_parts_cached) {
-                for (uint32_t c = 0u; c < 14u; ++c) {
-                    const char* ep = dt_vf::kTx240SfxCues[c].emitter_part;
-                    g_tx240_cue_part_idx[c] = (ep && ep[0]) ? static_cast<int16_t>(bp.arrangement.find_part(ep)) : -1;
+            if (!g_tx240_cue_parts_cached || g_tx240_cue_cached_gen != g_vf_sfx.tx240_cue_gen) {
+                for (uint32_t c = 0u; c < dt_vf::kTx240SfxCount; ++c) {
+                    const auto& rcue = g_vf_sfx.tx240_cue(c);
+                    g_tx240_cue_part_idx[c] = (rcue.emitter_part[0] != '\0')
+                        ? static_cast<int16_t>(bp.arrangement.find_part(rcue.emitter_part)) : -1;
                 }
                 g_tx240_cue_parts_cached = true;
+                g_tx240_cue_cached_gen = g_vf_sfx.tx240_cue_gen;
             }
             auto cue_spatial = [&](dt_vf_audio::Tx240SfxId id, float& out_dist, float& out_pan) {
-                const auto& desc = dt_vf::kTx240SfxCues[id];
-                const dt_vf::Vec3d ew = compute_cue_world_pos_cached(v, desc, g_tx240_cue_part_idx[id], basis);
+                const auto& rcue = g_vf_sfx.tx240_cue(static_cast<uint32_t>(id));
+                const dt_vf::Vec3d ew = compute_cue_world_pos_cached(v, rcue, g_tx240_cue_part_idx[id], basis);
                 out_dist = dt_vf::length(ew - g_last_cam_pos);
                 out_pan = dt_vf_audio::sfx_stereo_pan(ew, g_last_cam_pos, g_last_cam_yaw, in_cab);
             };
@@ -4589,6 +4822,8 @@ void reset_world_session_dead() {
     g_forward_station_open_frame = false;
     g_shop_injected_this_frame = false;
     g_shop_state_ptr = nullptr;
+    g_last_night_factor = 0.0f;
+    g_ext_light_bank.clear();
     __atomic_store_n(&g_pending_save_hash, 0u, __ATOMIC_RELEASE);
     if (g_sfx_audio_stream && g_sdl_clear_audio) {
         g_sdl_clear_audio(g_sfx_audio_stream);
@@ -4715,6 +4950,77 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     }
 }
 
+__attribute__((noinline))
+void WIN_ABI hook_build_light_clusters(void* renderer, const float* arg2, const float* arg3) {
+    auto orig = reinterpret_cast<BuildLightClustersFn>(g_orig_build_light_clusters);
+    if (!orig) return;
+
+    ++g_light_frame_stamp;
+    if (!dt_vf::is_aligned_user_ptr(renderer) || !g_active_world || !g_build
+        || g_build->off_cluster_lamps == 0u || g_build->off_lights0_cbuf == 0u) {
+        orig(renderer, arg2, arg3);
+        return;
+    }
+
+    auto* r_bytes = static_cast<uint8_t*>(renderer);
+    auto* lamps_vec = reinterpret_cast<DtRawVec<dt_vf::DtClusterLamp>*>(r_bytes + g_build->off_cluster_lamps);
+    auto* lights0 = reinterpret_cast<dt_vf::DtLights0Cbuf*>(r_bytes + g_build->off_lights0_cbuf);
+    dt_vf::DtClusterLamp* orig_begin = lamps_vec->begin;
+    dt_vf::DtClusterLamp* orig_end = lamps_vec->end;
+
+    uint32_t stock_n = 0u;
+    bool vec_ok = false;
+    if (orig_begin == nullptr && orig_end == nullptr) {
+        vec_ok = true;
+    } else if (dt_vf::is_canonical_user_ptr(reinterpret_cast<uintptr_t>(orig_begin))
+               && dt_vf::is_canonical_user_ptr(reinterpret_cast<uintptr_t>(orig_end))
+               && orig_end >= orig_begin) {
+        const size_t bytes = static_cast<size_t>(
+            reinterpret_cast<const uint8_t*>(orig_end) - reinterpret_cast<const uint8_t*>(orig_begin));
+        if ((bytes % sizeof(dt_vf::DtClusterLamp)) == 0u) {
+            const size_t raw_cnt = bytes / sizeof(dt_vf::DtClusterLamp);
+            stock_n = (raw_cnt < dt_vf::kDtMaxClusterLamps)
+                ? static_cast<uint32_t>(raw_cnt)
+                : dt_vf::kDtMaxClusterLamps;
+            if (stock_n > 0u) {
+                memcpy(g_merged_cluster_lamps, orig_begin, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtClusterLamp));
+            }
+            vec_ok = true;
+        }
+    }
+    if (!vec_ok) {
+        orig(renderer, arg2, arg3);
+        return;
+    }
+
+    g_light_collector.begin_frame(g_last_cam_pos);
+    const int32_t pslot = g_vf.local_player_slot;
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin || !bp.lights.has_world_lights()) continue;
+        const bool occ_local = (v.auth.find_player_seat(pslot) >= 0);
+        const dt_vf::VfLightEvalInput eval_in = dt_vf_gpu::build_vehicle_light_eval_input(
+            v, bp, occ_local, g_last_night_factor);
+        const dt_vf::Vec3d draw_pos = v.display_pos();
+        const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.display_rot());
+        g_light_collector.add_vehicle_lights(bp.lights, v.pose, draw_pos, basis, eval_in, 100u, occ_local);
+    }
+    g_light_collector.add_external_bank(g_ext_light_bank, g_light_frame_stamp);
+
+    const uint32_t total_n = g_light_collector.merge_into_lights0(lights0, g_merged_cluster_lamps, stock_n);
+    if (total_n > stock_n) {
+        lamps_vec->begin = g_merged_cluster_lamps;
+        lamps_vec->end = g_merged_cluster_lamps + total_n;
+        orig(renderer, arg2, arg3);
+        lamps_vec->begin = orig_begin;
+        lamps_vec->end = orig_end;
+    } else {
+        orig(renderer, arg2, arg3);
+    }
+}
+
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
     if (view) {
         const auto* vp = static_cast<const uint8_t*>(view);
@@ -4727,6 +5033,10 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
         const float rz = view_mat[8];
         if (dt_vf::isfinite_f(rx) && dt_vf::isfinite_f(rz) && (rx * rx + rz * rz) > 1e-4f) {
             g_last_cam_yaw = dt_vf::atan2f_fast(rz, rx);
+        }
+        const float nf = *reinterpret_cast<const float*>(vp + 0x52Cu);
+        if (dt_vf::isfinite_f(nf)) {
+            g_last_night_factor = dt_vf::clampf(nf, 0.0f, 1.0f);
         }
     }
     if (g_pending_vf_sfx_pump) {
@@ -4743,7 +5053,10 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
         const int32_t hover_slot = find_hoverable_builtin_vehicle();
         g_frame_hover_slot = hover_slot;
         g_frame_hover_valid = true;
-        g_vf_renderer.draw_world_vehicles(renderer, cmd, view, g_vf, hover_slot);
+        const dt_vf::DtLights0Cbuf* lights0_cbuf = (dt_vf::is_aligned_user_ptr(renderer) && g_build && g_build->off_lights0_cbuf != 0u)
+            ? reinterpret_cast<const dt_vf::DtLights0Cbuf*>(static_cast<const uint8_t*>(renderer) + g_build->off_lights0_cbuf)
+            : nullptr;
+        g_vf_renderer.draw_world_vehicles(renderer, cmd, view, g_vf, hover_slot, lights0_cbuf);
         if (!g_logged_first_vf_render && g_vf_renderer.vehicles_drawn > 0u) {
             g_logged_first_vf_render = true;
             if (g_api && g_api->log) {
@@ -5000,20 +5313,13 @@ const UiCardTexSlot* get_or_load_card_texture(uint32_t bp_idx) {
                                            g_card_path_tmp, sizeof(g_card_path_tmp),
                                            g_card_wpath_tmp, kWCap);
     }
-    // 2. Fallback: sibling mod folder for external plugins (e.g., qh400_helicopter -> ..\qh400-helicopter)
-    if (!png_buf) {
-        const char* slug = nullptr;
-        if (dt_vf::cstr_eq(bp.id, "qh400_helicopter")) slug = "qh400-helicopter";
-        else if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact")) slug = "s70-skidsteer";
-        else if (dt_vf::cstr_eq(bp.id, "dt_buggy_maverick")) slug = "baja-buggy";
-        else if (dt_vf::cstr_eq(bp.id, "dt_trencher_tx240")) slug = "tx240-trencher";
-        if (slug) {
-            build_sibling_mod_dir(slug, g_card_dir_tmp, sizeof(g_card_dir_tmp));
-            if (g_card_dir_tmp[0] != '\0') {
-                png_buf = win32_read_file_from_dir(g_card_dir_tmp, "media/card.png", &png_sz,
-                                                   g_card_path_tmp, sizeof(g_card_path_tmp),
-                                                   g_card_wpath_tmp, kWCap);
-            }
+    // 2. Fallback: sibling mod folder driven by bp.meta.pack_slug (e.g., qh400-helicopter / s70-skidsteer)
+    if (!png_buf && bp.meta.pack_slug[0] != '\0') {
+        build_sibling_mod_dir(bp.meta.pack_slug, g_card_dir_tmp, sizeof(g_card_dir_tmp));
+        if (g_card_dir_tmp[0] != '\0') {
+            png_buf = win32_read_file_from_dir(g_card_dir_tmp, "media/card.png", &png_sz,
+                                               g_card_path_tmp, sizeof(g_card_path_tmp),
+                                               g_card_wpath_tmp, kWCap);
         }
     }
     if (!png_buf || png_sz == 0u) return nullptr;
@@ -5062,14 +5368,9 @@ void fit_card_title_text(const char* src, float max_w, char* out, size_t cap) {
     }
 }
 
-const char* short_card_title(const char* bp_id, const char* display_name) {
-    if (bp_id) {
-        if (dt_vf::cstr_eq(bp_id, "dt_skidsteer_compact")) return "S70 Skid-Steer";
-        if (dt_vf::cstr_eq(bp_id, "dt_buggy_maverick")) return "Baja Buggy";
-        if (dt_vf::cstr_eq(bp_id, "qh400_helicopter")) return "Quartz QH-400";
-        if (dt_vf::cstr_eq(bp_id, "dt_trencher_tx240")) return "STRATA TX240";
-    }
-    return display_name ? display_name : "";
+const char* short_card_title(const dt_vf::VehicleBlueprint& bp) {
+    if (bp.meta.short_title[0] != '\0') return bp.meta.short_title;
+    return bp.display_name[0] ? bp.display_name : bp.id;
 }
 
 struct VehicleCardAction {
@@ -5292,7 +5593,7 @@ void draw_trailer_vehicles_section(float width, float unit) {
         const float cy = grid_origin.y + static_cast<float>(row) * (card_h + gap_y);
 
         const auto act = draw_vanilla_style_vehicle_card(
-            dl, i, short_card_title(bp.id, bp.display_name), cx, cy, card_w, img_h, foot_h, unit,
+            dl, i, short_card_title(bp), cx, cy, card_w, img_h, foot_h, unit,
             active_slot >= 0, active_slot >= 0, nullptr);
 
         if (act.recall_clicked && active_slot >= 0) {
@@ -5523,7 +5824,7 @@ void draw_trailer_shop_machines_section(float width, float unit) {
             append_credits_u32(g_ui_btn, sizeof(g_ui_btn), bp.price_credits);
         }
         const auto act = draw_vanilla_style_vehicle_card(
-            dl, i, short_card_title(bp.id, bp.display_name), cx, cy, card_w, img_h, foot_h, unit,
+            dl, i, short_card_title(bp), cx, cy, card_w, img_h, foot_h, unit,
             owned, false, g_ui_btn);
 
         if (act.card_clicked && !owned && dt_vf::isfinite_d(*credits_ptr)) {
@@ -5562,7 +5863,8 @@ void on_mod_settings_ui(float row_height, void*) {
     const bool owned = g_vf.player_owns_blueprint(pslot, g_selected_bp_ui);
     const bool spawnable = g_vf.blueprint_is_spawnable(g_selected_bp_ui);
     const bool is_skid_ui = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
-    const bool is_buggy_ui = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
+    const bool has_tyre_ui = bp.meta.has_cap(dt_vf::kCapTyrePressure);
+    const bool has_lbar_ui = bp.meta.has_cap(dt_vf::kCapRoofLightbar);
 
     // Row 1: Blueprint selector (only loaded valid blueprints!) + status label
     const UiVec2 row1_origin = g_ui_cursor();
@@ -5683,7 +5985,7 @@ void on_mod_settings_ui(float row_height, void*) {
     if (target_veh_slot >= 0) {
         auto& tv = g_vf.vehicles[target_veh_slot];
         if (tv.active && !bp.is_external_plugin) {
-            if (is_skid_ui || is_buggy_ui) {
+            if (has_tyre_ui) {
                 g_ui_same_line(0.0f, unit * 0.35f);
                 const char* uc_lbl = (tv.undercarriage.source == DT_VF_UNDER_STOCK_REUSE)
                     ? "Gear: Stock###vf_uc" : "Gear: Custom###vf_uc";
@@ -5694,7 +5996,7 @@ void on_mod_settings_ui(float row_height, void*) {
                     if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
                 }
             }
-            if (bp.arrangement.exclusive_mask_count > 0u) {
+            if (bp.meta.has_cap(dt_vf::kCapQuickAttach) || bp.arrangement.exclusive_mask_count > 0u) {
                 g_ui_same_line(0.0f, unit * 0.35f);
                 const char* tool_lbl = ((tv.pose.module_mask & 0x04u) != 0u)
                     ? "Tool: Bucket###vf_tool" : "Tool: Forks###vf_tool";
@@ -5707,7 +6009,7 @@ void on_mod_settings_ui(float row_height, void*) {
                     }
                 }
             }
-            if (tv.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
+            if (has_tyre_ui && tv.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
                 g_ui_same_line(0.0f, unit * 0.35f);
                 const uint8_t tp_idx = tv.op.tyre_pressure_idx < 3u ? tv.op.tyre_pressure_idx : 0u;
                 const char* tp_lbl = is_skid_ui ? dt_vf::kSkidSteerTyrePresets[tp_idx].label : dt_vf::kBuggyTyrePresets[tp_idx].label;
@@ -5719,7 +6021,7 @@ void on_mod_settings_ui(float row_height, void*) {
                     g_vf.cycle_tyre_pressure(tv.instance_uid);
                 }
             }
-            if (is_buggy_ui) {
+            if (has_lbar_ui) {
                 g_ui_same_line(0.0f, unit * 0.35f);
                 const char* bar_lbl = tv.op.roof_lightbar_on ? "Lightbar: ON###vf_lbar" : "Lightbar: OFF###vf_lbar";
                 if (g_ui_paper_button(bar_lbl, 0u, 0u, 0.82f, nullptr)) {
@@ -6132,16 +6434,13 @@ void init_default_bp_engine_banks() {
     }
 }
 
-// Load and apply pack's runtime <pack>_audio.toml overrides (engine bank config + per-SFX gain/distance).
+// Load and apply pack's runtime audio TOML overrides driven by bp.meta.audio_toml_rel (engine bank + per-SFX cues).
 void load_pack_audio_toml(uint32_t bp_idx, const char* pack_dir) {
     if (bp_idx >= g_vf.blueprint_count || bp_idx >= dt_vf::kMaxBlueprints || !pack_dir || !pack_dir[0]) return;
     const auto& bp = g_vf.blueprints[bp_idx];
-    const bool is_skid = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
-    const bool is_buggy = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
-    const bool is_tx240 = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
-    const char* rel_toml = is_skid ? "assets/audio/skidsteer_audio.toml"
-                         : (is_buggy ? "assets/audio/buggy_audio.toml"
-                         : (is_tx240 ? "assets/audio/tx240_audio.toml" : "assets/audio/vehicle_audio.toml"));
+    const char* rel_toml = (bp.meta.audio_toml_rel[0] != '\0')
+        ? bp.meta.audio_toml_rel
+        : "assets/audio/vehicle_audio.toml";
     size_t sz = 0u;
     void* raw = load_file_from_dir(pack_dir, rel_toml, &sz);
     if (!raw || sz == 0u) {
@@ -6169,11 +6468,11 @@ void load_pack_audio_toml(uint32_t bp_idx, const char* pack_dir) {
     if (g_pack_audio_scratch.contact_kind != DT_ENG_CONTACT_AUTO) {
         g_vf.blueprints[bp_idx].default_contact_kind = g_pack_audio_scratch.contact_kind;
     }
-    if (is_skid) {
+    if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact")) {
         g_vf_sfx.apply_toml_config(true, g_pack_audio_scratch);
-    } else if (is_buggy) {
+    } else if (dt_vf::cstr_eq(bp.id, "dt_buggy_maverick")) {
         g_vf_sfx.apply_toml_config(false, g_pack_audio_scratch);
-    } else if (is_tx240) {
+    } else if (dt_vf::cstr_eq(bp.id, "dt_trencher_tx240")) {
         g_vf_sfx.apply_tx240_toml_config(g_pack_audio_scratch);
     }
 }
@@ -6199,14 +6498,16 @@ void try_register_blueprint_engine_bank(uint32_t bp_idx) {
                          sizeof(g_vf.blueprints[bp_idx].engine_profile_id),
                          info.profile_id);
         request_vf_engine_bank_async_by_id(info.profile_id);
-        // Acquire embedded voice for any already-spawned vehicle of this blueprint (e.g. sidecar or MP remote spawn),
+        // Acquire or rebind embedded voice for any already-spawned vehicle of this blueprint (sidecar or MP remote spawn),
         // migrating away from any temporary external fallback handle so all pack vehicles mix on VF's single stream.
         for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
             auto& v = g_vf.vehicles[vi];
-            if (v.active && v.blueprint_idx == bp_idx
-                && (v.audio_voice_handle == 0u || dt_vf::VehicleAudioBridge::is_external_handle(v.audio_voice_handle))) {
+            if (!v.active || v.blueprint_idx != bp_idx) continue;
+            if (v.audio_voice_handle == 0u || dt_vf::VehicleAudioBridge::is_external_handle(v.audio_voice_handle)) {
                 if (v.audio_voice_handle != 0u) g_vf.audio.release(v.audio_voice_handle);
                 v.audio_voice_handle = g_vf.audio.acquire(info.profile_id);
+            } else {
+                vf_eng_set_voice_profile(v.audio_voice_handle, info.profile_id);
             }
         }
         if (g_api && g_api->log) {
@@ -6268,6 +6569,9 @@ uint8_t svc_buy_attachment(int32_t pslot, const char* att_id, double* io_credits
 }
 uint8_t svc_equip_attachment(int32_t pslot, uint32_t veh_uid, const char* att_id) {
     return g_vf.equip_attachment(pslot, veh_uid, att_id, true, true) ? 1u : 0u;
+}
+uint32_t svc_submit_external_dynamic_lights(const char* source_id, const DtVfDynamicLight* lights, uint32_t count) {
+    return g_ext_light_bank.submit(source_id, lights, count, g_light_frame_stamp);
 }
 
 void on_post_init_bind_services(void*) {
@@ -6347,6 +6651,7 @@ const DtVehicleFrameworkApi g_vf_service_vtable = {
     svc_get_attachment_summary,
     svc_buy_attachment,
     svc_equip_attachment,
+    svc_submit_external_dynamic_lights,
 };
 
 } // namespace
@@ -6384,12 +6689,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_vf_engine_pool.init_custom_only_pool();
     g_vf.audio.attach_local_service(&g_vf_engine_svc_vtable);
     init_default_bp_engine_banks();
-    // Gate built-in S70, Baja Buggy & TX240 blueprints on their standalone vehicle pack mods
-    // (mods/s70-skidsteer, mods/baja-buggy, mods/tx240-trencher) calling register_vehicle_pack().
+    // Gate built-in non-external vehicle pack blueprints on their standalone vehicle pack mod
+    // calling register_vehicle_pack() (driven declaratively by bp.meta.pack_slug).
     for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
-        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_skidsteer_compact")
-            || dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_buggy_maverick")
-            || dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_trencher_tx240")) {
+        if (!g_vf.blueprints[i].is_external_plugin && g_vf.blueprints[i].meta.pack_slug[0] != '\0') {
             g_vf.blueprints[i].valid = 0u;
         }
     }
@@ -6563,6 +6866,14 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         ? reinterpret_cast<GrainSpawnDedupFn>(api->resolve_rva(g_build->grain_spawn_dedup)) : nullptr;
     g_grain_spawn_raw = g_build->grain_spawn_raw
         ? reinterpret_cast<GrainSpawnRawFn>(api->resolve_rva(g_build->grain_spawn_raw)) : nullptr;
+    g_wake_tree_on_roots = g_build->wake_tree_on_roots
+        ? reinterpret_cast<WakeTreeOnRootsFn>(api->resolve_rva(g_build->wake_tree_on_roots)) : nullptr;
+    g_cut_tree_roots_through = g_build->cut_tree_roots_through
+        ? reinterpret_cast<CutTreeRootsThroughFn>(api->resolve_rva(g_build->cut_tree_roots_through)) : nullptr;
+    g_split_buck_log = g_build->split_buck_log
+        ? reinterpret_cast<SplitBuckLogFn>(api->resolve_rva(g_build->split_buck_log)) : nullptr;
+    g_remove_whole_log = g_build->remove_whole_log
+        ? reinterpret_cast<RemoveWholeLogFn>(api->resolve_rva(g_build->remove_whole_log)) : nullptr;
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
     g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(g_build->ui_paper_button));
@@ -6741,6 +7052,12 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (g_build->grain_set_tools_site != 0u && g_build->grain_set_tools_target != 0u) {
         rc = api->hook_call(g_build->grain_set_tools_site, g_build->grain_set_tools_target,
                             reinterpret_cast<void*>(&hook_grain_set_tools), &g_orig_grain_set_tools);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    if (g_build->build_light_clusters_site != 0u && g_build->build_light_clusters_target != 0u) {
+        rc = api->hook_call(g_build->build_light_clusters_site, g_build->build_light_clusters_target,
+                            reinterpret_cast<void*>(&hook_build_light_clusters), &g_orig_build_light_clusters);
         if (rc != DT_MOD_OK) return rc;
     }
 

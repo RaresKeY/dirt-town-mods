@@ -248,6 +248,14 @@ struct TrencherState {
     float sfx_env_hyd_up;
     float sfx_env_hyd_dn;
 
+    // Tactile excavation & plunge resistance state (shared between step_tx240_trenching & vf_world)
+    ExcavationLoadFeedback last_excavation;
+    float plunge_rate_scale;
+    float chain_bog_factor;
+    uint8_t boom_refused;
+    uint8_t boom_ground_blocked;
+    uint8_t pad_ex[2];
+
     void reset_defaults() {
         chain_mode = static_cast<uint8_t>(TrencherChainMode::Off);
         conveyor_dir = static_cast<int8_t>(TrencherConveyorDir::Right);
@@ -286,6 +294,13 @@ struct TrencherState {
         sfx_env_conveyor = 0.0f;
         sfx_env_hyd_up = 0.0f;
         sfx_env_hyd_dn = 0.0f;
+        last_excavation = ExcavationLoadFeedback{};
+        plunge_rate_scale = 1.0f;
+        chain_bog_factor = 1.0f;
+        boom_refused = 0u;
+        boom_ground_blocked = 0u;
+        pad_ex[0] = 0u;
+        pad_ex[1] = 0u;
     }
 
     /* Advance telescoping +0.72 m cab-lift mast smoothly at 0.45 m/s (~1.6 s stroke). */
@@ -471,7 +486,7 @@ inline void build_tilted_stadium_loop_12(float u_lo, float v_lo, float u_hi, flo
 }
 
 /* 4. STRATA TX240 Tracked Rock Trencher Blueprint (24,000 kg, 225 kW 6.8L turbo-diesel, 47-part DAG,
- *    4 SplineLoopDef belts, twin coaxial cylinders, crumber shoe, +0.72 m elevating cab, 8 CoG-balanced probes). */
+ *    4 SplineLoopDef belts, twin coaxial cylinders, crumber shoe, +0.72 m elevating cab, 10 CoG-balanced probes). */
 inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     clear_blueprint(bp);
     cstr_copy(bp.id, sizeof(bp.id), "dt_trencher_tx240");
@@ -480,12 +495,45 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     cstr_copy(bp.engine_profile_id, sizeof(bp.engine_profile_id), "dozer_diesel"); // Upgraded to tx240_diesel_i6 on pack load
     bp.category = DT_VF_CAT_EARTHMOVING;
     bp.price_credits = 0u;
-    bp.idle_rpm = 850.0f;
+    bp.idle_rpm = 820.0f;
     bp.redline_rpm = 2200.0f;
     bp.starts_unlocked = 1u;
     bp.is_external_plugin = 0u;
     bp.valid = 1u;
     bp.default_contact_kind = DT_ENG_CONTACT_STEEL_TRACKS;
+
+    cstr_copy(bp.meta.short_title, sizeof(bp.meta.short_title), "STRATA TX240");
+    cstr_copy(bp.meta.pack_slug, sizeof(bp.meta.pack_slug), "tx240-trencher");
+    cstr_copy(bp.meta.audio_toml_rel, sizeof(bp.meta.audio_toml_rel), "assets/audio/tx240_audio.toml");
+    bp.meta.cap_flags = kCapCabDoor | kCapBicsInterlock | kCapWiper | kCapAirRideSeat
+        | kCapCabLift | kCapSpeedRanges | kCapDepthHold | kCapAutoLevel
+        | kCapExcavation | kCapTreeFelling | kCapCabDisplays | kCapSmartCreep | kCapBeacon;
+
+    bp.speed_ranges.count = 3u;
+    bp.speed_ranges.default_idx = 1u;
+    bp.speed_ranges.scales[0] = tx240_cfg::kSpeedRangeScale[0];
+    bp.speed_ranges.scales[1] = tx240_cfg::kSpeedRangeScale[1];
+    bp.speed_ranges.scales[2] = tx240_cfg::kSpeedRangeScale[2];
+    bp.speed_ranges.smart_creep_min_scale = 0.32f;
+    bp.speed_ranges.smart_creep_load_start = 0.25f;
+    bp.speed_ranges.pivot_range_bias = 0.15f;
+    bp.speed_ranges.pivot_range_min = 0.45f;
+
+    bp.cab_lift.enabled = true;
+    bp.cab_lift.cab_part_idx = static_cast<uint8_t>(tx240_cfg::kPartRopsCab);
+    bp.cab_lift.max_elev_m = tx240_cfg::kCabElevationMaxM;
+    bp.cab_lift.rate_mps = tx240_cfg::kCabElevationRateMps;
+    bp.cab_lift.hyd_load_weight = 0.25f;
+    bp.cab_lift.require_interlock_clear = true;
+
+    bp.powertrain_audio.idle_rpm = 820.0f;
+    bp.powertrain_audio.engage_rpm = 1520.0f;
+    bp.powertrain_audio.redline_rpm = 2200.0f;
+    bp.powertrain_audio.load_rpm_surge = 580.0f;
+    bp.powertrain_audio.max_boost_psi = 24.0f;
+    bp.powertrain_audio.steer_throttle_weight = 0.55f;
+    bp.powertrain_audio.hyd_throttle_weight = 0.65f;
+    bp.powertrain_audio.tool_throttle_weight = 0.90f;
 
     auto fill_uc = [](UndercarriageSpec& u) {
         u.locomotion_kind = DT_VF_LOCO_TRACKED;
@@ -497,7 +545,7 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
         u.drive_force_n = 380000.0f;     /* Unstoppable 1.61x weight hydrostatic crawler rimpull */
         u.brake_force_n = 280000.0f;     /* Crisp vanilla-Dozer hydrostatic braking & 30 deg slope hold */
         u.max_steer_rad = 0.0f;
-        u.pivot_turn_rate_rad = 1.32f;   /* Authoritative counter-rotating pivot turn rate (vanilla Dozer parity) */
+        u.pivot_turn_rate_rad = 0.68f;   /* Authentic heavy 24t hydrostatic crawler pivot speed */
         u.wheel_radius_m = tx240_cfg::kTrackPitchRadius;
         u.wheel_width_m = 0.50f;
         u.track_width_m = tx240_cfg::kTrackHalfSpanX * 2.0f;
@@ -511,12 +559,19 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
         u.throttle_rise_s = 0.40f;       /* Heavy hydrostatic pump swashplate ramp */
         u.steer_rise_s = 0.22f;
         u.brake_rise_s = 0.11f;          /* Snappy vanilla-Dozer hydrostatic stopping */
+        u.drive_servo_gain = 0.36f;
+        u.brake_servo_gain = 0.38f;
+        u.yaw_assist_gain = 0.22f;
+        u.grounded_pr_damp_rate = 2.4f;
+        u.airborne_ang_damp_rate = 0.45f;
+        u.track_pad_half_width_m = 0.26f;
+        u.power_v_floor_mps = 0.65f;
     };
     fill_uc(bp.custom_undercarriage);
     bp.stock_undercarriage = bp.custom_undercarriage;
     apply_stock_undercarriage_donor(bp.stock_undercarriage, "dozer");
     bp.stock_undercarriage.wheel_radius_m = tx240_cfg::kTrackPitchRadius;
-    bp.stock_undercarriage.pivot_turn_rate_rad = 1.32f;
+    bp.stock_undercarriage.pivot_turn_rate_rad = 0.68f;
     bp.undercarriage = bp.custom_undercarriage;
 
     bp.arrangement.mesh_asset.format = MeshPackFormat::Qh4mV2;
@@ -580,11 +635,29 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
 
     // Operator seat (Drive_Dozer, head-only hide in 1st-person cab so hands/arms on live joysticks stay visible!)
     bp.arrangement.add_seat("operator", p_seat, kSeatHipsInSeat, kSafeExitOffsetVeh, true, false, true);
+    {
+        auto& ik = bp.arrangement.seats[0].ik;
+        ik.configured = true;
+        cstr_copy(ik.anim_clip, sizeof(ik.anim_clip), "Drive_Dozer");
+        ik.left_hand_part = static_cast<uint8_t>(kPartJoystickL);
+        ik.right_hand_part = static_cast<uint8_t>(kPartJoystickR);
+        ik.left_foot_part = static_cast<uint8_t>(kPartPedalL);
+        ik.right_foot_part = static_cast<uint8_t>(kPartPedalR);
+        ik.left_hand_offset = kJoystickLGripLocal;
+        ik.right_hand_offset = kJoystickRGripLocal;
+        ik.left_foot_offset = kPedalPadLocal;
+        ik.right_foot_offset = kPedalPadLocal;
+        ik.grip_back_l = { 0.8500f, 0.0000f, -0.5268f};
+        ik.grip_back_r = {-0.8500f, 0.0000f, -0.5268f};
+        ik.elbow_pole_l = { 0.6515f, -0.5513f, -0.5212f};
+        ik.elbow_pole_r = {-0.6515f, -0.5513f, -0.5212f};
+        ik.grip_radius_m = 0.020f;
+    }
 
     // 3 Cameras: Chase (11.4 m / 4.6 m / 68 deg), 1st-Person Cab (80 deg FOV, rides up +0.72 m!), Rear-Left Trench Work
     bp.arrangement.add_camera("chase",       p_root, {0.0f, 4.60f, 0.00f}, 68.0f, 11.4f, 4.6f, false);
-    bp.arrangement.add_camera("cab",         p_cab,  kCabEyeInCab,         80.0f, 0.0f,  0.0f, true);
-    bp.arrangement.add_camera("trench_work", p_root, kTrenchWorkCamPos,    65.0f, 0.0f,  0.0f, false);
+    bp.arrangement.add_camera("cab",         p_cab,  kCabEyeInCab,         80.0f, 0.0f,  0.0f, true,  kCabMaxLookYawRad, 0.0f, true,  false);
+    bp.arrangement.add_camera("trench_work", p_root, kTrenchWorkCamPos,    65.0f, 0.0f,  0.0f, false, kCabMaxLookYawRad, kTrenchWorkYawOffRad, false, false);
     bp.camera_default_pitch_rad[2] = kTrenchWorkPitchRad;
 
     // 4 Closed SplineLoopDef Belts (Tracks L/R, Rock Cutter Chain, Elevated Spoil Cross-Conveyor)
@@ -667,7 +740,8 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
 
     // Solid Jolt Compound (8 shapes) + Walkable Decks (7) + Boarding Trigger (1) = 16 <= 24 shapes
     bp.collision.bounding_radius_m = 5.60f;
-    // Track colliders bottom_y = 0.112 m so 8 ground probes carry 24t smoothly at Y = 0.000 m without double bounce
+    bp.collision.min_hull_bottom_y = 0.14f;
+    // Track colliders clamped >= 0.14 m so 10 road-roller probes carry 24t smoothly at Y = 0.000 m without double bounce
     bp.collision.add_box("track_l",        p_root, { kTrackHalfSpanX, 0.632f,  0.000f}, {0.315f, 0.520f, 1.980f});
     bp.collision.add_box("track_r",        p_root, {-kTrackHalfSpanX, 0.632f,  0.000f}, {0.315f, 0.520f, 1.980f});
     bp.collision.add_box("chassis_frame",  p_root, { 0.000f,          1.240f,  0.060f}, {0.740f, 0.360f, 2.240f});
@@ -675,7 +749,7 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     bp.collision.add_box("hydraulic_tank", p_root, {-0.620f,          1.842f, -0.510f}, {0.430f, 0.270f, 0.830f});
     bp.collision.add_box("rops_cab_hull",  p_cab,  { 0.000f,          0.825f,  0.000f}, {0.655f, 0.825f, 0.825f});
     bp.collision.add_box("boom_structure", p_boom, { 0.000f,          0.000f, -2.075f}, {0.320f, 0.460f, 2.280f}, quat_identity(), true, kGrainToolObbBody);
-    bp.collision.add_box("conveyor_carriage", p_conv, {0.000f,        0.170f,  0.000f}, {2.100f, 0.240f, 0.340f}, quat_identity(), true, kGrainToolObbBody);
+    bp.collision.add_box("conveyor_carriage", p_conv, {0.000f,        0.170f,  0.000f}, {2.100f, 0.240f, 0.340f}, quat_identity(), false, kGrainToolObbBody);
 
     // Walkable Decks (ObjectLayer 8): 3 staggered left boarding steps + fenders + cab landing + starboard service walkway
     bp.collision.add_walkable_deck("left_step_1",               p_root, { 1.480f, 0.280f,  0.250f}, {0.190f, 0.020f, 0.230f});
@@ -689,14 +763,17 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     // Boarding trigger volume around left cab ladder & door
     bp.collision.add_trigger("board_zone", p_root, {0.850f, 1.600f, -0.250f}, {1.850f, 1.600f, 2.250f});
 
-    // 8 Ground Suspension Probes (4 per crawler side; CoG-balanced for dead-level Y = 0.000 m at 0.060 m sag about z=+0.20 m)
-    // With wheel_radius_m = 0.528 m, rest_len = 0.160 m, static sag = 0.060 m -> probe_y = 0.528 + 0.100 = 0.628 m!
+    // 10 Ground Suspension Probes (5x2 at all 5 kRoadRollerZ stations, front-to-rear):
+    // CoG-balanced linear weights (sum(k_i * z_i) / sum(k_i) == +0.200 m == com_local.z => 0.00 deg static pitch!),
+    // total sum(k_i) = 3,924,000 N/m => exact 0.060 m static sag at rest_len = 0.160 m, probe_y = 0.628 m -> Y = 0.000 m flush!
     constexpr float kProbeY = kTrackPitchRadius + 0.100f;
     constexpr float kRestL  = 0.160f;
-    static constexpr float kProbeZ[4] = { 1.480f,  0.500f, -0.500f, -1.480f};
-    static constexpr float kProbeK[4] = {589500.0f, 589500.0f, 391500.0f, 391500.0f};
-    static constexpr float kProbeC[4] = { 78200.0f,  78200.0f,  52000.0f,  52000.0f};
-    for (int i = 0; i < 4; ++i) {
+    static constexpr float kProbeZ[5] = {
+        kRoadRollerZ[4], kRoadRollerZ[3], kRoadRollerZ[2], kRoadRollerZ[1], kRoadRollerZ[0]
+    };
+    static constexpr float kProbeK[5] = {588600.0f, 490500.0f, 392400.0f, 294300.0f, 196200.0f};
+    static constexpr float kProbeC[5] = { 82860.0f,  69050.0f,  55240.0f,  41430.0f,  27620.0f};
+    for (int i = 0; i < 5; ++i) {
         bp.collision.add_probe({ kTrackHalfSpanX, kProbeY, kProbeZ[i]}, kRestL, kProbeK[i], kProbeC[i], kTrackPitchRadius, static_cast<int8_t>(i * 2));
         bp.collision.add_probe({-kTrackHalfSpanX, kProbeY, kProbeZ[i]}, kRestL, kProbeK[i], kProbeC[i], kTrackPitchRadius, static_cast<int8_t>(i * 2 + 1));
     }
@@ -715,6 +792,97 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     bp.paint.add_area("undercarriage", 0.14f, 0.15f, 0.16f);
     bp.paint.add_area("cutter_chain",  0.24f, 0.25f, 0.27f);
     bp.paint.add_area("hardware_trim", 0.11f, 0.12f, 0.13f);
+
+    // Declarative dual cab display panels (mounted in rops_cab local space)
+    bp.cab_display.parent_part_idx = static_cast<uint8_t>(kPartRopsCab);
+    bp.cab_display.redline_rpm = 2200.0f;
+    bp.cab_display.has_right_digital = true;
+    bp.cab_display.has_left_analog = true;
+    bp.cab_display.right_origin = {-0.135381f, 0.585837f,  0.599088f};
+    bp.cab_display.right_right  = {-0.962374f, 0.000000f, -0.271729f};
+    bp.cab_display.right_up     = {-0.127649f, 0.882791f,  0.452090f};
+    bp.cab_display.right_fwd    = { 0.239880f, 0.469765f, -0.849575f};
+    bp.cab_display.left_origin  = { 0.465000f, 0.940000f,  0.615000f};
+    bp.cab_display.left_right   = {-0.939693f, 0.000000f,  0.342020f};
+    bp.cab_display.left_up      = { 0.105690f, 0.951057f,  0.290381f};
+    bp.cab_display.left_fwd     = {-0.325280f, 0.309017f, -0.893701f};
+
+    // Tree pushing (Channel 1: 24t crawler) & powered rock-chain tree felling / log bucking (Channel 2)
+    bp.tree_interaction.can_push_trees = true;
+    bp.tree_interaction.min_push_mass_kg = 4000.0f;
+    bp.tree_interaction.push_wake_margin_m = 0.55f;
+    bp.tree_interaction.push_assist_force_n = 28000.0f;
+    bp.tree_interaction.push_tear_rate_per_s = 0.38f;
+    bp.tree_interaction.push_drag_weight_frac = 0.16f;
+    bp.tree_interaction.cutter.enabled = true;
+    bp.tree_interaction.cutter.parent_part_idx = static_cast<uint8_t>(kPartBoomAssembly);
+    bp.tree_interaction.cutter.start_local = {0.0f, -0.35f, -0.55f};
+    bp.tree_interaction.cutter.end_local   = {0.0f, -0.35f, -4.15f};
+    bp.tree_interaction.cutter.cut_radius_m = 0.45f;
+    bp.tree_interaction.cutter.cut_power_m2_per_s = 0.09f;
+    bp.tree_interaction.cutter.max_drag_weight_frac = 0.14f;
+    bp.tree_interaction.cutter.can_buck_logs = true;
+    bp.tree_interaction.cutter.requires_powered_tool = true;
+
+    // Declarative lighting bank (15 emitters <= 16; beacon anchored on rops_cab for exact 1x sweep)
+    const uint8_t kWorkFlags = kLightEmitWorldLight | kLightEmitBeamCone | kLightEmitLensGlow;
+    const uint8_t kTailFlags = kLightEmitWorldLight | kLightEmitLensGlow;
+    const uint8_t kBeacFlags = kLightEmitWorldLight | kLightEmitLensGlow | kLightEmitRotatingSweep | kLightEmitDirectionalFlare;
+    const uint8_t root_p     = static_cast<uint8_t>(p_root);
+    const uint8_t cab_p      = static_cast<uint8_t>(kPartRopsCab);
+    // 2 Nose headlights
+    bp.lights.add_emitter(root_p, VfLightCircuit::Headlight, kWorkFlags,
+                          { 0.860f, 1.840f, 2.430f}, {0.0f, -0.18f, 1.0f}, {0.95f, 0.98f, 1.0f},
+                          5.4f, 0.50f, 30.0f, 18.0f, 38.0f, 0.16f, 9.5f, 0.09f, 1.75f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::Headlight, kWorkFlags,
+                          {-0.860f, 1.840f, 2.430f}, {0.0f, -0.18f, 1.0f}, {0.95f, 0.98f, 1.0f},
+                          5.4f, 0.50f, 30.0f, 18.0f, 38.0f, 0.16f, 9.5f, 0.09f, 1.75f);
+    // 2 Rear gantry boom/trench floods
+    bp.lights.add_emitter(root_p, VfLightCircuit::WorklightRear, kWorkFlags,
+                          { 0.720f, 2.520f, -2.322f}, {0.0f, -0.58f, -0.82f}, {0.95f, 0.98f, 1.0f},
+                          4.8f, 0.45f, 24.0f, 30.0f, 58.0f, 0.15f, 7.5f, 0.08f, 1.85f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::WorklightRear, kWorkFlags,
+                          {-0.720f, 2.520f, -2.322f}, {0.0f, -0.58f, -0.82f}, {0.95f, 0.98f, 1.0f},
+                          4.8f, 0.45f, 24.0f, 30.0f, 58.0f, 0.15f, 7.5f, 0.08f, 1.85f);
+    // 2 Cab front brow floods
+    bp.lights.add_emitter(cab_p, VfLightCircuit::Headlight, kWorkFlags,
+                          { 0.480f, 1.524f, 0.914f}, {0.0f, -0.26f, 1.0f}, {0.95f, 0.98f, 1.0f},
+                          4.8f, 0.45f, 28.0f, 24.0f, 48.0f, 0.14f, 8.5f, 0.08f, 1.65f);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::Headlight, kWorkFlags,
+                          {-0.480f, 1.524f, 0.914f}, {0.0f, -0.26f, 1.0f}, {0.95f, 0.98f, 1.0f},
+                          4.8f, 0.45f, 28.0f, 24.0f, 48.0f, 0.14f, 8.5f, 0.08f, 1.65f);
+    // 2 Cab rear brow floods
+    bp.lights.add_emitter(cab_p, VfLightCircuit::WorklightRear, kWorkFlags,
+                          { 0.480f, 1.524f, -0.914f}, {0.0f, -0.50f, -0.86f}, {0.95f, 0.98f, 1.0f},
+                          4.2f, 0.40f, 22.0f, 28.0f, 55.0f, 0.14f, 7.0f, 0.08f, 1.70f);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::WorklightRear, kWorkFlags,
+                          {-0.480f, 1.524f, -0.914f}, {0.0f, -0.50f, -0.86f}, {0.95f, 0.98f, 1.0f},
+                          4.2f, 0.40f, 22.0f, 28.0f, 55.0f, 0.14f, 7.0f, 0.08f, 1.70f);
+    // 1 Rotating amber beacon on rops_cab (above warning_beacon rest_pos for 1x sweep)
+    bp.lights.add_emitter(cab_p, VfLightCircuit::RotatingBeacon, kBeacFlags,
+                          kBeaconPivotInCab + Vec3{0.0f, 0.08f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.56f, 0.08f},
+                          5.0f, 2.00f, 16.0f, 16.0f, 46.0f, 0.25f, 0.0f, 0.0f, 0.0f, 18.0f);
+    // 2 Rear red tail lights + 2 rear brake lights
+    bp.lights.add_emitter(root_p, VfLightCircuit::Taillight, kTailFlags,
+                          { 0.850f, 1.750f, -2.280f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.08f, 0.04f},
+                          1.3f, 0.25f, 8.0f, 35.0f, 72.0f, 0.12f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::Taillight, kTailFlags,
+                          {-0.850f, 1.750f, -2.280f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.08f, 0.04f},
+                          1.3f, 0.25f, 8.0f, 35.0f, 72.0f, 0.12f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::BrakeLight, kTailFlags,
+                          { 0.850f, 1.750f, -2.280f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.06f, 0.03f},
+                          3.0f, 1.15f, 11.0f, 35.0f, 75.0f, 0.16f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::BrakeLight, kTailFlags,
+                          {-0.850f, 1.750f, -2.280f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.06f, 0.03f},
+                          3.0f, 1.15f, 11.0f, 35.0f, 75.0f, 0.16f);
+    // 1 Reverse flood
+    bp.lights.add_emitter(root_p, VfLightCircuit::ReverseLight, kTailFlags,
+                          { 0.000f, 1.820f, -2.300f}, {0.0f, -0.25f, -1.0f}, {0.95f, 0.98f, 1.0f},
+                          3.2f, 0.50f, 14.0f, 25.0f, 58.0f, 0.14f);
+    // 1 Cab dome
+    bp.lights.add_emitter(cab_p, VfLightCircuit::CabDome, kLightEmitNone,
+                          { 0.000f, 1.384f,  0.040f}, {0.0f, -1.0f,  0.0f}, {1.0f, 0.92f, 0.78f},
+                          1.0f, 0.55f, 2.4f, 180.0f, 180.0f);
 }
 
 /* Apply TX240 twin coaxial lift cylinders, articulated crumber shoe, +0.72 m elevating ROPS cab,
@@ -797,11 +965,45 @@ inline float tx240_rock_chain_cut_rate(uint32_t mat_id, float explicit_cut_pa = 
     return lerpf(1.35f, 0.80f, t);
 }
 
+/* Strictly monotonic dimensionless soil/rock cutting hardness [0.28..0.95] from material cut Pa & rock flag.
+ * Guarantees harder ground (sand < topsoil < clay < gravel < roadmix < rock) produces strictly higher load,
+ * higher drag, slower plunge rate, and stronger chain bogging. */
+inline float tx240_material_hardness(uint32_t mat_id, float explicit_cut_pa, bool is_rock) {
+    if (is_rock) return 0.95f;
+    const float eff_pa = (explicit_cut_pa > 0.0f && isfinite_f(explicit_cut_pa))
+        ? explicit_cut_pa
+        : ((mat_id < 18u) ? default_soil_cut_pa(mat_id) : 120000.0f);
+    const float h_soil = clampf((eff_pa - 35000.0f) / 365000.0f, 0.0f, 1.0f);
+    return clampf(0.28f + 0.57f * sqrtf_fast(h_soil), 0.28f, 0.85f);
+}
+
+/* Calibrated plunge rate multiplier relative to 0.036 m/tick base:
+ * sand ~1.15x, topsoil ~1.00x, clay ~0.70x, hard gravel ~0.425x, carbide rock-saw 0.35x, refusal 0.0x. */
+inline float tx240_material_plunge_scale(uint32_t mat_id, float explicit_cut_pa, float cut_rate, bool is_rock) {
+    if (cut_rate <= 0.0f) return 0.0f;
+    if (is_rock) return 0.35f;
+    const float eff_pa = (explicit_cut_pa > 0.0f && isfinite_f(explicit_cut_pa))
+        ? explicit_cut_pa
+        : ((mat_id < 18u) ? default_soil_cut_pa(mat_id) : 120000.0f);
+    return clampf(0.26f + 0.89f * (50000.0f / maxf(eff_pa, 45000.0f)), 0.42f, 1.18f);
+}
+
 struct TrencherStepResult {
     float carved_m3 = 0.0f;
     uint32_t grains_spawned = 0u;
     float fallback_deposited_m3 = 0.0f;
     bool boom_ground_thud = false;
+    ExcavationLoadFeedback excavation{};
+    float dig_drag_n = 0.0f;
+    float yaw_wall_damp_nm = 0.0f;
+    float cut_load_norm = 0.0f;
+    bool active_digging = false;
+    float live_trench_depth_m = 0.0f;
+    float plunge_rate_scale = 1.0f;
+    float max_cut_m_out = 0.036f;
+    float chain_bog_factor = 1.0f;
+    bool boom_refused = false;
+    bool boom_ground_blocked = false;
 };
 
 using TrencherDepositFn = void (*)(double x, double z, float radius_m, uint32_t mat_id,
@@ -823,7 +1025,8 @@ inline TrencherStepResult step_tx240_trenching(
     GrainSpawnFn spawn_fn, void* spawn_ctx,
     TrencherDepositFn deposit_fn, void* deposit_ctx,
     GrainMatQueryFn mat_query_fn, void* mat_query_ctx,
-    TrencherState& io_tr
+    TrencherState& io_tr,
+    float* io_active_max_cut_m = nullptr
 ) {
     TrencherStepResult res{};
     if (!isfinite_f(dt) || dt <= 0.0f || bp.arrangement.part_count < tx240_cfg::kPartCount) return res;
@@ -834,6 +1037,7 @@ inline TrencherStepResult step_tx240_trenching(
     constexpr float kTMin = 0.15f;
     constexpr float kTMax = 1.00f;
     constexpr float kCutSampleRad = 0.30f; // Crisp 3-cell wide flat-bottomed trench (~0.64 m on 0.25 m grid)
+    constexpr float kBasePlungeCutM = 0.036f;
 
     // Outward downward normal perpendicular to the tilted boom centerline in boom-local YZ plane
     const Vec3 boom_dir = normalize_or(tx240_cfg::kBoomTipIdlerLocal, {0.0f, 0.0f, -1.0f});
@@ -842,7 +1046,17 @@ inline TrencherStepResult step_tx240_trenching(
     // 1. Sample 7 points along active underside of boom_assembly (even when chain is off, to track live trench depth)
     float max_pen = 0.0f;
     bool any_rock = false;
+    bool any_refused = false;
     float total_carved = 0.0f;
+    uint32_t engaged_samples = 0u;
+    uint32_t cuttable_samples = 0u;
+    float sum_hardness = 0.0f;
+    float sum_plunge_scale = 0.0f;
+    float lever_weight_sum = 0.0f;
+    Vec3 lever_acc{};
+    uint32_t refusal_samples = 0u;
+    Vec3 refusal_lever_acc{};
+    float max_sample_cut_m = kBasePlungeCutM;
 
     const bool can_cut = !hydraulics_interlocked
         && (io_tr.chain_speed_mps > 0.15f)
@@ -882,30 +1096,67 @@ inline TrencherStepResult step_tx240_trenching(
             if (!isfinite_f(gy)) continue;
             const float pen = gy - static_cast<float>(wy);
             if (pen > max_pen) max_pen = pen;
+            if (pen <= 0.008f) continue;
 
-            if (!can_cut || !dig_fn || pen <= 0.008f) continue;
+            ++engaged_samples;
+            const Vec3 pt_w{static_cast<float>(wx), static_cast<float>(wy), static_cast<float>(wz)};
+            lever_acc += pt_w * pen;
+            lever_weight_sum += pen;
 
             uint32_t q_mat = io_tr.spoil_mat_id;
             float q_pa = -1.0f;
             float cut_rate = 1.0f;
             bool is_rock = false;
-            if (mat_query_fn && mat_query_fn(wx, wz, &q_mat, &q_pa, mat_query_ctx)) {
+            const bool have_mat = (mat_query_fn != nullptr) && mat_query_fn(wx, wz, &q_mat, &q_pa, mat_query_ctx);
+            if (have_mat) {
                 cut_rate = tx240_rock_chain_cut_rate(q_mat, q_pa, &is_rock);
-                if (cut_rate <= 0.0f) continue; // Concrete/pavement refused BEFORE carving!
             }
-            if (is_rock) any_rock = true;
 
-            const float max_tick_cut = 0.055f * minf(cut_rate, 1.35f);
-            const float cut_depth = clampf(pen * cut_rate * chain_norm * 0.48f, 0.0f, max_tick_cut);
+            if (!can_cut) {
+                // Stopped chain still tracks soil hardness for lateral wall resistance if buried
+                if (cut_rate > 0.0f) {
+                    sum_hardness += tx240_material_hardness(q_mat, q_pa, is_rock);
+                    ++cuttable_samples;
+                }
+                continue;
+            }
+
+            if (cut_rate <= 0.0f) {
+                // Protected concrete/asphalt (>= 8 MPa) refused BEFORE carving!
+                any_refused = true;
+                refusal_lever_acc += pt_w;
+                ++refusal_samples;
+                continue;
+            }
+
+            if (is_rock) any_rock = true;
+            const float sample_hard = tx240_material_hardness(q_mat, q_pa, is_rock);
+            const float sample_plunge = tx240_material_plunge_scale(q_mat, q_pa, cut_rate, is_rock);
+            sum_hardness += sample_hard;
+            sum_plunge_scale += sample_plunge;
+            ++cuttable_samples;
+
+            const float sample_max_cut = kBasePlungeCutM * sample_plunge;
+            if (sample_max_cut > max_sample_cut_m) max_sample_cut_m = sample_max_cut;
+            if (!dig_fn) continue;
+
+            // Single hardness/rock scaling via sample_max_cut (no double *0.35 attenuation on rock!)
+            const float cut_depth = clampf(pen * chain_norm * 0.45f, 0.0f, sample_max_cut);
             if (cut_depth <= 0.0015f) continue;
 
+            if (io_active_max_cut_m) *io_active_max_cut_m = sample_max_cut;
             uint32_t carved_mat = q_mat;
             const float dv = dig_fn(wx, wz, gy - cut_depth, kCutSampleRad, &carved_mat, dig_ctx);
             if (!isfinite_f(dv) || dv <= 1e-6f) continue;
 
             bool post_rock = false;
             const float post_rate = tx240_rock_chain_cut_rate(carved_mat, q_pa, &post_rock);
-            if (post_rate <= 0.0f) continue;
+            if (post_rate <= 0.0f) {
+                any_refused = true;
+                refusal_lever_acc += pt_w;
+                ++refusal_samples;
+                continue;
+            }
             if (post_rock) any_rock = true;
 
             io_tr.spoil_mat_id = carved_mat & 31u;
@@ -921,6 +1172,8 @@ inline TrencherStepResult step_tx240_trenching(
     io_tr.prev_boom_in_ground = now_in_ground;
     io_tr.sawing_rock = any_rock ? 1u : 0u;
     res.carved_m3 = total_carved;
+    res.active_digging = (total_carved > 1e-6f);
+    res.live_trench_depth_m = io_tr.live_trench_depth_m;
 
     if (total_carved > 1e-6f) {
         io_tr.spoil_transit_m3 = minf(io_tr.spoil_transit_m3 + total_carved * kSoilSwellFactor, 0.85f);
@@ -1010,32 +1263,117 @@ inline TrencherStepResult step_tx240_trenching(
         }
     }
 
-    // 3. Tactile Dig Resistance, Gentle Trench-Wall Guidance & Hydrostatic Governor Load
+    // 3. Tactile Hardness-Driven Dig Resistance, Plunge Modulation, Concrete Refusal & Trench-Wall Guidance
     const float inst_rate = total_carved / dt;
     io_tr.spoil_rate_m3_s = exp_smooth(io_tr.spoil_rate_m3_s, inst_rate, 8.0f, dt);
 
-    float target_load = 0.0f;
-    if (!hydraulics_interlocked && absf(io_tr.chain_speed_mps) > 0.15f) {
-        target_load = 0.18f * clampf(absf(io_tr.chain_speed_mps) / tx240_cfg::kChainCutSpeedMps, 0.0f, 1.0f);
-        if (max_pen > 0.02f) {
-            const float vol_load = clampf(io_tr.spoil_rate_m3_s / 0.22f, 0.0f, 0.82f);
-            const float depth_load = clampf(max_pen / 2.0f, 0.0f, 1.0f) * 0.35f;
-            target_load = maxf(target_load, clampf(0.22f + vol_load + depth_load * 0.35f, 0.0f, 1.0f));
-            if (any_rock) target_load = maxf(target_load, 0.88f);
-        }
-    }
-    io_tr.cut_load_norm = exp_smooth(io_tr.cut_load_norm, target_load, 10.0f, dt);
-
-    // Bounded tactile dig drag (<= 0.12x machine weight — gives authentic bite, never stalls on hills!)
     const float veh_weight_n = tx240_cfg::kOperatingMassKg * 9.81f;
-    io_tr.dig_drag_n = (max_pen > 0.02f)
-        ? clampf(io_tr.cut_load_norm * veh_weight_n * 0.11f, 0.0f, veh_weight_n * 0.12f)
-        : 0.0f;
+    const float sub_frac = clampf(io_tr.live_trench_depth_m / 2.20f, 0.0f, 1.0f);
+    const float drive_speed = sqrtf_fast(veh_vel.x * veh_vel.x + veh_vel.z * veh_vel.z);
+    const float engagement_frac = clampf(
+        (static_cast<float>(engaged_samples) / static_cast<float>(kSamples)) * 0.55f + sub_frac * 0.45f,
+        0.0f, 1.0f);
+    const float avg_hardness = (cuttable_samples > 0u)
+        ? clampf(sum_hardness / static_cast<float>(cuttable_samples), 0.28f, 0.95f)
+        : (any_refused ? 1.0f : 0.48f);
+    const float avg_plunge_scale = (cuttable_samples > 0u)
+        ? clampf(sum_plunge_scale / static_cast<float>(cuttable_samples), 0.35f, 1.18f)
+        : 1.0f;
 
-    // Gentle trench-wall lateral yaw guidance (keeps trenches crisp & straight while allowing curved utility runs)
-    const float sub_frac = clampf(io_tr.live_trench_depth_m / 2.10f, 0.0f, 1.0f);
-    io_tr.yaw_wall_damp_nm_per_rad = sub_frac * (tx240_cfg::kOperatingMassKg * 2.05f * 2.05f) * 1.4f;
+    ExcavationLoadFeedback ex{};
+    ex.submerged_frac = sub_frac;
+    ex.suppress_cutting_edge_drag = true;
 
+    const bool has_lever = (lever_weight_sum > 1e-5f);
+    const Vec3 tooth_lever_w = has_lever ? (lever_acc * (1.0f / lever_weight_sum)) : Vec3{};
+
+    if (!can_cut && engaged_samples > 0u) {
+        // Stopped rock chain contacting ground -> physically blocks further boom lowering!
+        res.boom_ground_blocked = true;
+        res.plunge_rate_scale = 0.0f;
+        res.max_cut_m_out = 0.0f;
+        io_tr.cut_load_norm = exp_smooth(io_tr.cut_load_norm, 0.0f, 10.0f, dt);
+        res.chain_bog_factor = 1.0f;
+        if (has_lever) {
+            ex.drag_lever_world = tooth_lever_w;
+            ex.has_drag_lever = true;
+            ex.vertical_reaction_n = clampf(max_pen * 35000.0f, 0.0f, 32000.0f);
+        }
+        if (sub_frac > 0.02f) {
+            ex.drag_force_n = clampf(sub_frac * avg_hardness * veh_weight_n * 0.16f, 0.0f, veh_weight_n * 0.22f);
+            ex.lateral_wall_resist_n_per_mps = sub_frac * lerpf(12000.0f, 42000.0f, avg_hardness);
+            ex.yaw_wall_damp_nm_per_rad = sub_frac * lerpf(45000.0f, 160000.0f, avg_hardness);
+        }
+    } else if (can_cut && any_refused && cuttable_samples == 0u) {
+        // Concrete / asphalt (>= 8 MPa) refusal: hydraulic stall + upward boom pushback!
+        res.boom_refused = true;
+        res.plunge_rate_scale = 0.0f;
+        res.max_cut_m_out = 0.0f;
+        io_tr.cut_load_norm = 1.0f;
+        res.chain_bog_factor = lerpf(1.0f, 0.56f, io_tr.cut_load_norm);
+        ex.cut_load_norm = 1.0f;
+        ex.drag_force_n = veh_weight_n * 0.30f;
+        ex.vertical_reaction_n = 42000.0f;
+        if (refusal_samples > 0u) {
+            ex.drag_lever_world = refusal_lever_acc * (1.0f / static_cast<float>(refusal_samples));
+            ex.has_drag_lever = true;
+        } else if (has_lever) {
+            ex.drag_lever_world = tooth_lever_w;
+            ex.has_drag_lever = true;
+        }
+        ex.lateral_wall_resist_n_per_mps = maxf(0.25f, sub_frac) * 42000.0f;
+        ex.yaw_wall_damp_nm_per_rad = maxf(0.25f, sub_frac) * 160000.0f;
+    } else if (can_cut && engaged_samples > 0u) {
+        // Active cutting: load strictly increases with material hardness x engagement x advance speed!
+        const float depth_engage = 0.48f + 0.52f * engagement_frac;
+        const float advance_factor = 0.62f + 0.38f * clampf(drive_speed / 1.25f, 0.0f, 1.0f);
+        float target_load = clampf(0.14f * chain_norm + avg_hardness * depth_engage * advance_factor * 0.95f, 0.0f, 1.0f);
+        if (any_rock) {
+            target_load = maxf(target_load, clampf(0.84f + 0.12f * engagement_frac, 0.84f, 0.96f));
+        }
+        io_tr.cut_load_norm = exp_smooth(io_tr.cut_load_norm, target_load, 10.0f, dt);
+
+        res.plunge_rate_scale = avg_plunge_scale;
+        res.max_cut_m_out = kBasePlungeCutM * avg_plunge_scale;
+        res.chain_bog_factor = lerpf(1.0f, 0.56f, io_tr.cut_load_norm);
+
+        ex.cut_load_norm = io_tr.cut_load_norm;
+        // Tactile dig drag up to 0.32x machine weight (~75 kN on 24t TX240) applied at submerged tooth centroid
+        const float drag_depth_w = 0.35f + 0.65f * sub_frac;
+        ex.drag_force_n = clampf(io_tr.cut_load_norm * drag_depth_w * veh_weight_n * 0.32f, 0.0f, veh_weight_n * 0.32f);
+        if (has_lever) {
+            ex.drag_lever_world = tooth_lever_w;
+            ex.has_drag_lever = true;
+        }
+        ex.lateral_wall_resist_n_per_mps = sub_frac * lerpf(12000.0f, 42000.0f, avg_hardness);
+        ex.yaw_wall_damp_nm_per_rad = sub_frac * lerpf(45000.0f, 160000.0f, avg_hardness);
+        if (any_rock) {
+            ex.vertical_reaction_n = 6500.0f * sub_frac;
+        }
+    } else {
+        // Boom clear of ground (idle or spinning chain in air)
+        const float air_load = (!hydraulics_interlocked && absf(io_tr.chain_speed_mps) > 0.15f)
+            ? (0.14f * clampf(absf(io_tr.chain_speed_mps) / tx240_cfg::kChainCutSpeedMps, 0.0f, 1.0f))
+            : 0.0f;
+        io_tr.cut_load_norm = exp_smooth(io_tr.cut_load_norm, air_load, 10.0f, dt);
+        res.plunge_rate_scale = 1.0f;
+        res.max_cut_m_out = kBasePlungeCutM;
+        res.chain_bog_factor = lerpf(1.0f, 0.56f, io_tr.cut_load_norm);
+        ex.cut_load_norm = io_tr.cut_load_norm;
+    }
+
+    io_tr.dig_drag_n = ex.drag_force_n;
+    io_tr.yaw_wall_damp_nm_per_rad = ex.yaw_wall_damp_nm_per_rad;
+    io_tr.last_excavation = ex;
+    io_tr.plunge_rate_scale = res.plunge_rate_scale;
+    io_tr.chain_bog_factor = res.chain_bog_factor;
+    io_tr.boom_refused = res.boom_refused ? 1u : 0u;
+    io_tr.boom_ground_blocked = res.boom_ground_blocked ? 1u : 0u;
+
+    res.excavation = ex;
+    res.dig_drag_n = io_tr.dig_drag_n;
+    res.yaw_wall_damp_nm = io_tr.yaw_wall_damp_nm_per_rad;
+    res.cut_load_norm = io_tr.cut_load_norm;
     return res;
 }
 

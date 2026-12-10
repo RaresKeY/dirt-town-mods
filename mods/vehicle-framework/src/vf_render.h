@@ -20,6 +20,7 @@
 #include "dt_heavy_shaders_api.h"
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_opt_api.h"
+#include "vf_lights.h"
 #include "vf_math.h"
 #include "vf_mesh_format.h"
 #include "vf_world.h"
@@ -164,6 +165,7 @@ static constexpr uint32_t kLoadOpLoad = 0u;
 static constexpr uint32_t kLoadOpDontCare = 2u;
 static constexpr uint32_t kStoreOpStore = 0u;
 static constexpr uint32_t kStoreOpDontCare = 1u;
+static constexpr uint32_t kBlendZero = 1u;
 static constexpr uint32_t kBlendOne = 2u;
 static constexpr uint32_t kBlendSrcAlpha = 7u;
 static constexpr uint32_t kBlendOneMinusSrcAlpha = 8u;
@@ -387,6 +389,39 @@ inline float vehicle_display_wheel_comp(const VehicleT& v, uint32_t idx) {
     }
 }
 
+/* Pack bits 0..7 indicator flags + bits 8..21 blueprint redline RPM (clamped 500..16000) for vf_cab_display.hlsl. */
+inline float pack_cab_display_flags_and_redline(uint32_t low8_flags, const dt_vf::VehicleBlueprint& bp) {
+    const float rl_f = (bp.cab_display.redline_rpm > 100.0f) ? bp.cab_display.redline_rpm : bp.redline_rpm;
+    const uint32_t redline_u = static_cast<uint32_t>(dt_vf::clampf(rl_f, 500.0f, 16000.0f) + 0.5f);
+    const uint32_t packed = (low8_flags & 0xFFu) | ((redline_u & 0x3FFFu) << 8u);
+    return static_cast<float>(packed);
+}
+
+/* Build declarative VfLightEvalInput from live VehicleInstance + VehicleBlueprint state.
+ * Shared by vf_render.h (volumetric cones / lens glows) and plugin_main.cpp (Lights_0 collector). */
+inline dt_vf::VfLightEvalInput build_vehicle_light_eval_input(
+    const dt_vf::VehicleInstance& v,
+    const dt_vf::VehicleBlueprint& bp,
+    bool occupied_local,
+    float night_factor
+) {
+    dt_vf::VfLightEvalInput in{};
+    in.light_mode = v.op.light_mode;
+    in.high_beam_on = (bp.meta.has_cap(dt_vf::kCapRoofLightbar)
+                       && ((v.pose.module_mask & 0x04u) != 0u)) ? 1u : 0u;
+    in.engine_running = v.engine_flooded ? 0u : 1u;
+    in.braking = (v.controls.brake > 0.12f || v.controls.handbrake > 0.50f) ? 1u : 0u;
+    in.reversing = (v.controls.reverse_gear != 0u) ? 1u : 0u;
+    in.door_open = (bp.meta.has_cap(dt_vf::kCapCabDoor) && v.op.door_open_target != 0u) ? 1u : 0u;
+    in.cab_camera = (occupied_local && v.cab_camera) ? 1u : 0u;
+    in.module_mask = v.pose.module_mask;
+    in.night_factor = dt_vf::clampf(night_factor, 0.0f, 1.0f);
+    in.beacon_clock_s = v.op.beacon_clock_s;
+    in.beacon_phase_rad = v.op.beacon_phase_rad;
+    in.has_to_eye = 0u;
+    return in;
+}
+
 /* Pack live S70 telemetry into CabDisplayPS for both the Right A-Pillar Digital Monitor (panel 0)
  * and Left A-Pillar Analog Gauge Pod (panel 1). Freestanding & host unit-tested! */
 inline CabDisplayPS compute_s70_cab_display_uniform(
@@ -439,7 +474,7 @@ inline CabDisplayPS compute_s70_cab_display_uniform(
     u.disp1[2] = boom_norm;
     u.disp1[3] = bkt_pitch;
     u.disp2[0] = static_cast<float>(v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u);
-    u.disp2[1] = static_cast<float>(flags);
+    u.disp2[1] = pack_cab_display_flags_and_redline(flags, bp);
     u.disp2[2] = 0.82f;
     u.disp2[3] = dt_vf::clampf(0.46f + 0.18f * rpm_norm + 0.14f * hyd_load, 0.25f, 0.88f);
     u.disp3[0] = dt_vf::lerpf(1.18f, 1.48f, dt_vf::clampf(night, 0.0f, 1.0f));
@@ -460,8 +495,8 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
 ) {
     CabDisplayPS u{};
     const float rpm_span = dt_vf::maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
-    const float rpm_raw  = dt_vf::clampf(v.current_rpm, 0.0f, bp.redline_rpm * 1.05f);
-    const float rpm_norm = dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
+    const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, bp.redline_rpm * 1.05f);
+    const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
     const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 99.0f);
     const float cut_load = dt_vf::clampf(v.trencher.cut_load_norm, 0.0f, 1.0f);
     const float hyd_load = dt_vf::clampf(
@@ -491,7 +526,7 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
     u.disp1[2] = boom_norm;
     u.disp1[3] = depth_norm;
     u.disp2[0] = static_cast<float>(v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u);
-    u.disp2[1] = static_cast<float>(flags);
+    u.disp2[1] = pack_cab_display_flags_and_redline(flags, bp);
     u.disp2[2] = 0.86f;
     u.disp2[3] = dt_vf::clampf(0.48f + 0.16f * rpm_norm + 0.22f * cut_load, 0.25f, 0.92f);
     u.disp3[0] = dt_vf::lerpf(1.18f, 1.48f, dt_vf::clampf(night, 0.0f, 1.0f));
@@ -499,6 +534,21 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
     u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
     u.disp3[3] = aspect_ratio;
     return u;
+}
+
+/* Unified cab display uniform dispatcher driven by blueprint capability. */
+inline CabDisplayPS compute_cab_display_uniform(
+    const dt_vf::VehicleInstance& v,
+    const dt_vf::VehicleBlueprint& bp,
+    float panel_mode,
+    float aspect_ratio,
+    float night,
+    uint32_t sim_tick
+) {
+    if (bp.meta.has_cap(dt_vf::kCapDepthHold)) {
+        return compute_tx240_cab_display_uniform(v, bp, panel_mode, aspect_ratio, night, sim_tick);
+    }
+    return compute_s70_cab_display_uniform(v, bp, panel_mode, aspect_ratio, night, sim_tick);
 }
 
 enum MeshLoadState : uint32_t {
@@ -606,9 +656,17 @@ using FreeAssetFileFn = void (*)(void* ptr, void* user_ctx);
 
 struct VehicleFrameworkRenderer {
     static constexpr uint32_t kMaxCachedMeshes = 16u;
+    static constexpr uint32_t kMaxCabInstSlots = 8u;
     static constexpr uint32_t kWinchCableVertCount = 12u;
     static constexpr uint32_t kWinchCableIdxCount = 36u;
-    // S70 cab instrumentation mesh slices (in rops_cab part 12 local coords):
+    // Shared unit volumetric light cone (dual sheath: outer 4x16 + inner 3x16 = 112 verts, 480 idxs)
+    // and unit camera-facing radial lens glow quad (4 verts, 6 idxs).
+    static constexpr uint32_t kLightConeSegs = 16u;
+    static constexpr uint32_t kLightConeVertCount = (4u + 3u) * kLightConeSegs;
+    static constexpr uint32_t kLightConeIdxCount = (3u + 2u) * kLightConeSegs * 6u;
+    static constexpr uint32_t kLightGlowVertCount = 4u;
+    static constexpr uint32_t kLightGlowIdxCount = 6u;
+    // Cab instrumentation mesh slices (in bp.cab_display.parent_part_idx local coords):
     //   2 oriented boxes for Left A-Pillar Analog Pod + Strut (48 verts / 72 idxs)
     //   + 2 quads for Right Digital Monitor & Left Analog Gauge Face (8 verts / 12 idxs)
     static constexpr uint32_t kCabPodIdxOffset    = 0u;
@@ -620,6 +678,14 @@ struct VehicleFrameworkRenderer {
     static constexpr uint32_t kCabInstVertCount   = 56u;
     static constexpr uint32_t kCabInstIdxCount    = 84u;
 
+    struct CabInstGpuSlot {
+        uint32_t bp_id_hash = 0u;
+        void* vb = nullptr;
+        void* ib = nullptr;
+        float right_aspect = 0.0f; // Keep all-zero so g_vf_renderer stays in .bss (0 bytes on disk!)
+        float left_aspect = 0.0f;
+    };
+
     SdlGpuApi gpu{};
     Qh4mCpuMesh meshes[kMaxCachedMeshes]{};
     uint32_t mesh_count = 0u;
@@ -629,13 +695,17 @@ struct VehicleFrameworkRenderer {
     uint32_t renderer_tail_delta = 0u; // Set in dt_mod_init (0x48 on 27184849, 0x0 on 27140130)
     void* pipe_opaque = nullptr;
     void* pipe_transparent = nullptr;
+    void* pipe_light_fx = nullptr;
     void* pipe_cab_display = nullptr;
     void* winch_cable_vb = nullptr;
     void* winch_cable_ib = nullptr;
-    void* cab_inst_vb = nullptr;
-    void* cab_inst_ib = nullptr;
-    void* tx240_cab_inst_vb = nullptr;
-    void* tx240_cab_inst_ib = nullptr;
+    void* light_cone_vb = nullptr;
+    void* light_cone_ib = nullptr;
+    void* light_glow_vb = nullptr;
+    void* light_glow_ib = nullptr;
+    CabInstGpuSlot cab_inst_slots[kMaxCabInstSlots]{};
+    uint32_t cab_inst_slot_count = 0u;
+    bool empty_lights0_ready = false;
     bool init_failed = false;
     uint64_t frames_drawn = 0u;
     uint64_t vehicles_drawn = 0u;
@@ -657,11 +727,16 @@ struct VehicleFrameworkRenderer {
     void* on_mesh_queued_ctx = nullptr;
 
     // Pre-allocated .bss scratch (keeps stack frames tiny under -mno-stack-arg-probe!)
+    dt_vf::DtLights0Cbuf empty_lights0_cbuf{};
     PartVS scratch_part_vs[dt_vf_mesh::kMaxParts]{};
     TyreDefVS scratch_tyre_vs[dt_vf_mesh::kMaxParts]{};
     uint8_t scratch_part_vis[dt_vf_mesh::kMaxParts]{};
     dt_vf_mesh::Vertex32 winch_cable_verts[kWinchCableVertCount]{};
     uint32_t winch_cable_idxs[kWinchCableIdxCount]{};
+    dt_vf_mesh::Vertex32 light_cone_verts[kLightConeVertCount]{};
+    uint32_t light_cone_idxs[kLightConeIdxCount]{};
+    dt_vf_mesh::Vertex32 light_glow_verts[kLightGlowVertCount]{};
+    uint32_t light_glow_idxs[kLightGlowIdxCount]{};
     dt_vf_mesh::Vertex32 cab_inst_verts[kCabInstVertCount]{};
     uint32_t cab_inst_idxs[kCabInstIdxCount]{};
 
@@ -736,22 +811,30 @@ struct VehicleFrameworkRenderer {
         if (!dev || dev != device) return;
         if (pipe_opaque && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque);
         if (pipe_transparent && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_transparent);
+        if (pipe_light_fx && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_light_fx);
         if (pipe_cab_display && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_cab_display);
         pipe_opaque = nullptr;
         pipe_transparent = nullptr;
+        pipe_light_fx = nullptr;
         pipe_cab_display = nullptr;
         if (winch_cable_vb && gpu.release_buffer) gpu.release_buffer(dev, winch_cable_vb);
         if (winch_cable_ib && gpu.release_buffer) gpu.release_buffer(dev, winch_cable_ib);
         winch_cable_vb = nullptr;
         winch_cable_ib = nullptr;
-        if (cab_inst_vb && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_vb);
-        if (cab_inst_ib && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_ib);
-        cab_inst_vb = nullptr;
-        cab_inst_ib = nullptr;
-        if (tx240_cab_inst_vb && gpu.release_buffer) gpu.release_buffer(dev, tx240_cab_inst_vb);
-        if (tx240_cab_inst_ib && gpu.release_buffer) gpu.release_buffer(dev, tx240_cab_inst_ib);
-        tx240_cab_inst_vb = nullptr;
-        tx240_cab_inst_ib = nullptr;
+        if (light_cone_vb && gpu.release_buffer) gpu.release_buffer(dev, light_cone_vb);
+        if (light_cone_ib && gpu.release_buffer) gpu.release_buffer(dev, light_cone_ib);
+        light_cone_vb = nullptr;
+        light_cone_ib = nullptr;
+        if (light_glow_vb && gpu.release_buffer) gpu.release_buffer(dev, light_glow_vb);
+        if (light_glow_ib && gpu.release_buffer) gpu.release_buffer(dev, light_glow_ib);
+        light_glow_vb = nullptr;
+        light_glow_ib = nullptr;
+        for (uint32_t i = 0u; i < cab_inst_slot_count && i < kMaxCabInstSlots; ++i) {
+            if (cab_inst_slots[i].vb && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_slots[i].vb);
+            if (cab_inst_slots[i].ib && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_slots[i].ib);
+            cab_inst_slots[i] = CabInstGpuSlot{};
+        }
+        cab_inst_slot_count = 0u;
         for (uint32_t i = 0u; i < mesh_count; ++i) {
             if (meshes[i].vb && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].vb);
             if (meshes[i].ib && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].ib);
@@ -870,6 +953,10 @@ struct VehicleFrameworkRenderer {
 
     bool ensure_pipelines(void* dev, uint32_t cur_depth_fmt) {
         if (!dev) return false;
+        if (!empty_lights0_ready) {
+            dt_vf::init_empty_lights0_cbuf(empty_lights0_cbuf);
+            empty_lights0_ready = true;
+        }
         if (init_failed && dev == device) return false;
         if (device != dev || depth_format != cur_depth_fmt) {
             if (device) release_gpu_resources(device);
@@ -877,7 +964,7 @@ struct VehicleFrameworkRenderer {
             depth_format = cur_depth_fmt;
             init_failed = false;
         }
-        if (pipe_opaque && pipe_transparent) return true;
+        if (pipe_opaque && pipe_transparent && pipe_light_fx) return true;
         if (!create_pipelines(dev, cur_depth_fmt)) {
             init_failed = true;
             return false;
@@ -887,7 +974,8 @@ struct VehicleFrameworkRenderer {
 
     void draw_world_vehicles(void* renderer, void* cmd, const void* view_ptr,
                              const dt_vf::VehicleFrameworkWorld& world,
-                             int32_t hover_vehicle_slot = -1) {
+                             int32_t hover_vehicle_slot = -1,
+                             const dt_vf::DtLights0Cbuf* lights0_cbuf = nullptr) {
         if (!renderer || !cmd || !view_ptr) return;
 
         // Fast check: any active non-external QH4M vehicle?
@@ -993,13 +1081,12 @@ struct VehicleFrameworkRenderer {
             && temporal_mv_svc->is_active && temporal_mv_svc->submit_rigid_draw
             && (temporal_mv_svc->is_active() != 0u);
 
-        // Pre-upload any needed meshes + winch cable BEFORE beginning render passes (D3D12 copy pass must be outside render pass!)
+        // Pre-upload any needed meshes + winch cable + light FX + cab displays BEFORE render passes!
         Qh4mCpuMesh* veh_meshes[dt_vf::kMaxActiveVehicles]{};
         float veh_dist_sq[dt_vf::kMaxActiveVehicles]{};
         bool veh_culled[dt_vf::kMaxActiveVehicles]{};
         bool any_winch_visible = false;
-        bool any_s70_visible = false;
-        bool any_tx240_visible = false;
+        bool any_light_fx_visible = false;
         uint32_t visible_count = 0u;
         for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
             veh_culled[vi] = true;
@@ -1048,20 +1135,21 @@ struct VehicleFrameworkRenderer {
             veh_meshes[vi] = mesh;
             veh_culled[vi] = false;
             if (v.chain.winch_attached != 0u) any_winch_visible = true;
-            if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact")) any_s70_visible = true;
-            if (dt_vf::cstr_eq(bp.id, "dt_trencher_tx240")) any_tx240_visible = true;
+            if (bp.lights.emitter_count > 0u) any_light_fx_visible = true;
+            if (bp.meta.has_cap(dt_vf::kCapCabDisplays)
+                && (bp.cab_display.has_right_digital || bp.cab_display.has_left_analog)) {
+                ensure_cab_inst_mesh(dev, cmd, bp);
+            }
             ++visible_count;
         }
         if (visible_count == 0u) return;
         if (any_winch_visible && (!winch_cable_vb || !winch_cable_ib)) {
             ensure_winch_cable_mesh(dev, cmd);
         }
-        if (any_s70_visible && (!cab_inst_vb || !cab_inst_ib)) {
-            ensure_s70_cab_inst_mesh(dev, cmd);
+        if (any_light_fx_visible && (!light_cone_vb || !light_glow_vb)) {
+            ensure_light_fx_meshes(dev, cmd);
         }
-        if (any_tx240_visible && (!tx240_cab_inst_vb || !tx240_cab_inst_ib)) {
-            ensure_tx240_cab_inst_mesh(dev, cmd);
-        }
+        const dt_vf::DtLights0Cbuf* active_lights0 = lights0_cbuf ? lights0_cbuf : &empty_lights0_cbuf;
 
         const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         const Rect scissor{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
@@ -1126,7 +1214,7 @@ struct VehicleFrameworkRenderer {
                         const uint32_t widx = (wheel_ordinal < 4u) ? wheel_ordinal : 3u;
                         ++wheel_ordinal;
                         if (v.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
-                            const float nom_bar = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick") ? 1.15f : 2.20f;
+                            const float nom_bar = (bp.nominal_tire_bar > 0.35f) ? bp.nominal_tire_bar : 2.20f;
                             scratch_tyre_vs[p] = compute_wheel_tyre_uniform(
                                 wr,
                                 v.undercarriage.wheel_radius_m,
@@ -1159,19 +1247,27 @@ struct VehicleFrameworkRenderer {
             }
 
             LightPS veh_light = base_light;
-            const bool is_skid_veh = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
-            const bool is_tx240_veh = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
             veh_light.warm_tint[3] = (static_cast<int32_t>(vi) == hover_vehicle_slot) ? 1.5f : 1.0f;
             const bool occupied_local = (v.auth.find_player_seat(world.local_player_slot) >= 0);
             veh_light.air_tint[3] = (occupied_local && v.cab_camera) ? 1.25f : 0.50f;
-            const dt_vf::Vec3 dome_local = is_tx240_veh
-                ? dt_vf::Vec3{0.55f, 3.15f + v.display_cab_elev_m(), -0.45f}
-                : dt_vf::Vec3{0.0f, is_skid_veh ? 1.48f : 1.65f, is_skid_veh ? -0.04f : 0.0f};
+            dt_vf::Vec3 dome_local{0.0f, 1.55f, 0.0f};
+            bool has_dome_def = false;
+            for (uint32_t li = 0u; li < bp.lights.emitter_count && li < dt_vf::kMaxLightEmitters; ++li) {
+                const auto& em = bp.lights.emitters[li];
+                if (em.circuit == dt_vf::VfLightCircuit::CabDome) {
+                    dome_local = v.pose.point_in_vehicle_space(
+                        em.part_idx, {em.local_pos[0], em.local_pos[1], em.local_pos[2]});
+                    has_dome_def = true;
+                    break;
+                }
+            }
             const dt_vf::Vec3 dome_rel = veh_rel + veh_basis.mul(dome_local);
             veh_light.dome_light_pos[0] = dome_rel.x;
             veh_light.dome_light_pos[1] = dome_rel.y;
             veh_light.dome_light_pos[2] = dome_rel.z;
-            veh_light.dome_light_pos[3] = (occupied_local && v.cab_camera) ? 1.45f : (night * 0.48f);
+            veh_light.dome_light_pos[3] = (occupied_local && v.cab_camera)
+                ? 1.45f
+                : ((has_dome_def && bp.meta.has_cap(dt_vf::kCapCabDoor) && v.op.door_open_target != 0u) ? 0.95f : (night * 0.48f));
 
             const BufferBinding vb_bind{mesh.vb, 0u};
             const BufferBinding ib_bind{mesh.ib, 0u};
@@ -1188,6 +1284,7 @@ struct VehicleFrameworkRenderer {
                 void* pass = gpu.begin_render(cmd, targets, 2u, &dt);
                 if (pass) {
                     gpu.bind_pipeline(pass, pipe_opaque);
+                    gpu.push_ps_uniform(cmd, 1u, active_lights0, sizeof(dt_vf::DtLights0Cbuf));
                     gpu.set_viewport(pass, &vp);
                     gpu.set_scissor(pass, &scissor);
                     gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
@@ -1285,103 +1382,12 @@ struct VehicleFrameworkRenderer {
                             cam_world, veh_light, far_lod, veh_dist_sq[vi], mv_active);
                     }
 
-                    // Render S70 live 3D cab instrumentation (Left A-Pillar Analog Gauge Pod + Right A-Pillar Digital Monitor)
-                    if (is_skid_veh && !far_lod && cab_inst_vb && cab_inst_ib && pipe_cab_display
-                        && mesh.part_count > 12u && scratch_part_vis[12u]) {
-                        const BufferBinding cvb{cab_inst_vb, 0u};
-                        const BufferBinding cib{cab_inst_ib, 0u};
-                        const TyreDefVS zero_tyre{};
-                        gpu.bind_vertex(pass, 0u, &cvb, 1u);
-                        gpu.bind_index(pass, &cib, kIndex32Bit);
-                        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[12u], sizeof(PartVS));
-                        gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
-
-                        // Slice 0: Solid 3D Left A-Pillar Analog Gauge Pod housing + pillar mount (pipe_opaque)
-                        gpu.push_ps_uniform(cmd, 0u, &veh_light, sizeof(LightPS));
-                        gpu.draw_indexed(pass, kCabPodIdxCount, 1u, kCabPodIdxOffset, 0, 0u);
-
-                        // Slice 1 & 2: Live GPU SDF Digital Screen (right) + Illuminated Analog Gauges (left)
-                        gpu.bind_pipeline(pass, pipe_cab_display);
-                        const CabDisplayPS dig_u = compute_s70_cab_display_uniform(
-                            v, bp, 0.0f, 1.3929f, night, world.sim_tick);
-                        gpu.push_ps_uniform(cmd, 0u, &dig_u, sizeof(CabDisplayPS));
-                        gpu.draw_indexed(pass, kCabScreenIdxCount, 1u, kCabScreenIdxOffset, 0, 0u);
-
-                        const CabDisplayPS ana_u = compute_s70_cab_display_uniform(
-                            v, bp, 1.0f, 1.3600f, night, world.sim_tick);
-                        gpu.push_ps_uniform(cmd, 0u, &ana_u, sizeof(CabDisplayPS));
-                        gpu.draw_indexed(pass, kCabGaugeIdxCount, 1u, kCabGaugeIdxOffset, 0, 0u);
-
-                        // Submit S70 cab gauge pod + live display quads for zero-ghosting DLSS/FSR motion vectors
-                        if (mv_active) {
-                            DtTemporalRigidDraw mvd{};
-                            mvd.vertex_buffer = cab_inst_vb;
-                            mvd.index_buffer = cab_inst_ib;
-                            mvd.vertex_stride = sizeof(dt_vf_mesh::Vertex32);
-                            mvd.index_size = kIndex32Bit;
-                            mvd.index_count = kCabInstIdxCount;
-                            mvd.first_index = 0u;
-                            mvd.base_vertex = 0;
-                            mvd.owner_id = v.instance_uid;
-                            mvd.part_id = 0x1000u;
-                            for (int k = 0; k < 16; ++k) mvd.mvp[k] = scratch_part_vs[12u].mvp[k];
-                            for (int k = 0; k < 12; ++k) mvd.model_basis[k] = scratch_part_vs[12u].model[k];
-                            mvd.anchor[0] = static_cast<double>(cam_world[0]);
-                            mvd.anchor[1] = static_cast<double>(cam_world[1]);
-                            mvd.anchor[2] = static_cast<double>(cam_world[2]);
-                            temporal_mv_svc->submit_rigid_draw(&mvd);
-                        }
-
-                        gpu.bind_pipeline(pass, pipe_opaque);
-                    }
-
-                    // Render TX240 live 3D cab instrumentation (Right-Front Digital Monitor + Left-Front Analog Gauge Pod)
-                    if (is_tx240_veh && !far_lod && tx240_cab_inst_vb && tx240_cab_inst_ib && pipe_cab_display
-                        && mesh.part_count > dt_vf::tx240_cfg::kPartRopsCab
-                        && scratch_part_vis[dt_vf::tx240_cfg::kPartRopsCab]) {
-                        const uint32_t cab_p = dt_vf::tx240_cfg::kPartRopsCab;
-                        const BufferBinding cvb{tx240_cab_inst_vb, 0u};
-                        const BufferBinding cib{tx240_cab_inst_ib, 0u};
-                        const TyreDefVS zero_tyre{};
-                        gpu.bind_vertex(pass, 0u, &cvb, 1u);
-                        gpu.bind_index(pass, &cib, kIndex32Bit);
-                        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[cab_p], sizeof(PartVS));
-                        gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
-
-                        gpu.push_ps_uniform(cmd, 0u, &veh_light, sizeof(LightPS));
-                        gpu.draw_indexed(pass, kCabPodIdxCount, 1u, kCabPodIdxOffset, 0, 0u);
-
-                        gpu.bind_pipeline(pass, pipe_cab_display);
-                        const CabDisplayPS dig_u = compute_tx240_cab_display_uniform(
-                            v, bp, 0.0f, 1.3636f, night, world.sim_tick);
-                        gpu.push_ps_uniform(cmd, 0u, &dig_u, sizeof(CabDisplayPS));
-                        gpu.draw_indexed(pass, kCabScreenIdxCount, 1u, kCabScreenIdxOffset, 0, 0u);
-
-                        const CabDisplayPS ana_u = compute_tx240_cab_display_uniform(
-                            v, bp, 1.0f, 1.3500f, night, world.sim_tick);
-                        gpu.push_ps_uniform(cmd, 0u, &ana_u, sizeof(CabDisplayPS));
-                        gpu.draw_indexed(pass, kCabGaugeIdxCount, 1u, kCabGaugeIdxOffset, 0, 0u);
-
-                        if (mv_active) {
-                            DtTemporalRigidDraw mvd{};
-                            mvd.vertex_buffer = tx240_cab_inst_vb;
-                            mvd.index_buffer = tx240_cab_inst_ib;
-                            mvd.vertex_stride = sizeof(dt_vf_mesh::Vertex32);
-                            mvd.index_size = kIndex32Bit;
-                            mvd.index_count = kCabInstIdxCount;
-                            mvd.first_index = 0u;
-                            mvd.base_vertex = 0;
-                            mvd.owner_id = v.instance_uid;
-                            mvd.part_id = 0x1001u;
-                            for (int k = 0; k < 16; ++k) mvd.mvp[k] = scratch_part_vs[cab_p].mvp[k];
-                            for (int k = 0; k < 12; ++k) mvd.model_basis[k] = scratch_part_vs[cab_p].model[k];
-                            mvd.anchor[0] = static_cast<double>(cam_world[0]);
-                            mvd.anchor[1] = static_cast<double>(cam_world[1]);
-                            mvd.anchor[2] = static_cast<double>(cam_world[2]);
-                            temporal_mv_svc->submit_rigid_draw(&mvd);
-                        }
-
-                        gpu.bind_pipeline(pass, pipe_opaque);
+                    // Render declarative live 3D cab instrumentation (Digital Monitor + Analog Gauge Pod)
+                    if (bp.meta.has_cap(dt_vf::kCapCabDisplays) && !far_lod && pipe_cab_display
+                        && bp.cab_display.parent_part_idx < mesh.part_count
+                        && scratch_part_vis[bp.cab_display.parent_part_idx]) {
+                        draw_vehicle_cab_displays(
+                            pass, cmd, v, bp, veh_light, active_lights0, cam_world, night, world.sim_tick, mv_active);
                     }
 
                     // Render visible 3D taut steel winch cable (4 catenary segments) when winch is attached!
@@ -1512,6 +1518,13 @@ struct VehicleFrameworkRenderer {
                         gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
                         gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
                     }
+
+                    // 2b) ADDITIVE HDR LIGHT FX PASS (authored BUCKET_LIGHT_FX + declarative beam cones & lens glows)
+                    if (pipe_light_fx) {
+                        draw_vehicle_light_fx(
+                            pass, cmd, mesh, v, bp, draw_pos, veh_basis, veh_rel,
+                            view_proj, view_mat, cam_world, veh_light, occupied_local, far_lod, night);
+                    }
                     gpu.end_render(pass);
                 }
             }
@@ -1534,7 +1547,7 @@ private:
         };
         const ShaderInfo ps_opq_info{
             vf_shaders::ps_opaque_dxil_len, vf_shaders::ps_opaque_dxil, "ps_opaque",
-            kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+            kFormatDxil, 1u, 0u, 0u, 0u, 2u, 0u // 2 PS uniform buffers: LightPS (b0) + Lights0 (b1)
         };
         const ShaderInfo ps_trn_info{
             vf_shaders::ps_transparent_dxil_len, vf_shaders::ps_transparent_dxil, "ps_transparent",
@@ -1617,11 +1630,39 @@ private:
             pipe_transparent = gpu.create_pipeline(dev, &info);
         }
 
+        // Additive HDR Light FX pipeline (volumetric headlight/worklight cones + lens glows + beacon flashes)
+        {
+            ColorBlend add_blend{};
+            add_blend.src_rgb = kBlendSrcAlpha;
+            add_blend.dst_rgb = kBlendOne;
+            add_blend.rgb = kBlendOpAdd;
+            add_blend.src_alpha = kBlendZero;
+            add_blend.dst_alpha = kBlendOne;
+            add_blend.alpha = kBlendOpAdd;
+            add_blend.write_mask = 0xFu;
+            add_blend.blend = true;
+            add_blend.use_mask = true;
+
+            const ColorFormat colors[1]{{kTexRgba16F, add_blend}};
+            GraphicsPipelineInfo info{};
+            info.vertex_shader = vs;
+            info.pixel_shader = ps_trn;
+            info.input = {&vlayout, 1u, vattrs, 4u};
+            info.topology = 0u;
+            info.raster.cull = 0u;
+            info.depth.compare = kCompareGeq;
+            info.depth.test = true;
+            info.depth.write = false;
+            info.targets = {colors, 1u, cur_depth_fmt, true};
+            pipe_light_fx = gpu.create_pipeline(dev, &info);
+        }
+
         gpu.release_shader(dev, ps_cab);
         gpu.release_shader(dev, ps_trn);
         gpu.release_shader(dev, ps_opq);
         gpu.release_shader(dev, vs);
-        return (pipe_opaque != nullptr) && (pipe_transparent != nullptr) && (pipe_cab_display != nullptr);
+        return (pipe_opaque != nullptr) && (pipe_transparent != nullptr)
+            && (pipe_light_fx != nullptr) && (pipe_cab_display != nullptr);
 #endif
     }
 
@@ -1750,16 +1791,78 @@ private:
         return true;
     }
 
-    /* Build S70 3D Cab Instrumentation VB/IB in rops_cab (part 12) local space:
-     *   - Slice 0: Left A-Pillar Analog Gauge Pod 3D housing + pillar support bracket (pipe_opaque)
-     *   - Slice 1: Right A-Pillar Live Digital Operator Screen quad aligned +2.5 mm over cab.py monitor face
-     *   - Slice 2: Left A-Pillar Live Analog Gauge Cluster quad aligned +1.8 mm over left pod face */
-    bool ensure_s70_cab_inst_mesh(void* dev, void* cmd) {
-        if (cab_inst_vb && cab_inst_ib) return true;
+    bool upload_static_vb_ib(void* dev, void* cmd,
+                             const void* verts, uint32_t vb_bytes,
+                             const void* idxs, uint32_t ib_bytes,
+                             void*& out_vb, void*& out_ib) const {
         if (!gpu.create_buffer || !gpu.create_xfer || !gpu.map_xfer || !gpu.unmap_xfer
             || !gpu.begin_copy || !gpu.upload_buf || !gpu.end_copy || !gpu.release_xfer) {
             return false;
         }
+        const BufferCreateInfo vb_ci{kBufUsageVertex, vb_bytes, 0u};
+        const BufferCreateInfo ib_ci{kBufUsageIndex, ib_bytes, 0u};
+        void* vb = gpu.create_buffer(dev, &vb_ci);
+        void* ib = gpu.create_buffer(dev, &ib_ci);
+        if (!vb || !ib) {
+            if (vb && gpu.release_buffer) gpu.release_buffer(dev, vb);
+            if (ib && gpu.release_buffer) gpu.release_buffer(dev, ib);
+            return false;
+        }
+        const TransferBufferCreateInfo xfer_ci{kXferUpload, vb_bytes + ib_bytes, 0u};
+        void* xfer = gpu.create_xfer(dev, &xfer_ci);
+        if (!xfer) {
+            if (gpu.release_buffer) { gpu.release_buffer(dev, vb); gpu.release_buffer(dev, ib); }
+            return false;
+        }
+        void* mapped = gpu.map_xfer(dev, xfer, false);
+        if (!mapped) {
+            gpu.release_xfer(dev, xfer);
+            if (gpu.release_buffer) { gpu.release_buffer(dev, vb); gpu.release_buffer(dev, ib); }
+            return false;
+        }
+        __builtin_memcpy(mapped, verts, vb_bytes);
+        __builtin_memcpy(static_cast<uint8_t*>(mapped) + vb_bytes, idxs, ib_bytes);
+        gpu.unmap_xfer(dev, xfer);
+        void* cpass = gpu.begin_copy(cmd);
+        if (!cpass) {
+            gpu.release_xfer(dev, xfer);
+            if (gpu.release_buffer) { gpu.release_buffer(dev, vb); gpu.release_buffer(dev, ib); }
+            return false;
+        }
+        const TransferBufferLocation vloc{xfer, 0u};
+        const BufferRegion vreg{vb, 0u, vb_bytes};
+        gpu.upload_buf(cpass, &vloc, &vreg, false);
+        const TransferBufferLocation iloc{xfer, vb_bytes};
+        const BufferRegion ireg{ib, 0u, ib_bytes};
+        gpu.upload_buf(cpass, &iloc, &ireg, false);
+        gpu.end_copy(cpass);
+        gpu.release_xfer(dev, xfer);
+        out_vb = vb;
+        out_ib = ib;
+        return true;
+    }
+
+    const CabInstGpuSlot* find_cab_inst_slot(uint32_t bp_id_hash) const {
+        for (uint32_t i = 0u; i < cab_inst_slot_count && i < kMaxCabInstSlots; ++i) {
+            if (cab_inst_slots[i].bp_id_hash == bp_id_hash && cab_inst_slots[i].vb && cab_inst_slots[i].ib) {
+                return &cab_inst_slots[i];
+            }
+        }
+        return nullptr;
+    }
+
+    /* Build declarative 3D Cab Instrumentation VB/IB in bp.cab_display.parent_part_idx local space:
+     *   - Slice 0: Left A-Pillar Analog Gauge Pod 3D housing + pillar mounting bracket (pipe_opaque)
+     *   - Slice 1: Right Digital Operator Screen quad (pipe_cab_display mode 0)
+     *   - Slice 2: Left Analog Gauge Cluster Face quad (pipe_cab_display mode 1) */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    bool ensure_cab_inst_mesh(void* dev, void* cmd, const dt_vf::VehicleBlueprint& bp) {
+        if (find_cab_inst_slot(bp.id_hash) != nullptr) return true;
+        if (cab_inst_slot_count >= kMaxCabInstSlots) return false;
+        const auto& cd = bp.cab_display;
+        if (!cd.has_right_digital && !cd.has_left_analog) return false;
 
         uint32_t vc = 0u;
         uint32_t ic = 0u;
@@ -1790,84 +1893,384 @@ private:
         auto emit_box = [&](const dt_vf::Vec3& c, const dt_vf::Vec3& u_ax, const dt_vf::Vec3& v_ax,
                             const dt_vf::Vec3& w_ax, float hx, float hy, float hz,
                             const uint8_t rgba[4], const uint8_t pbr[4]) {
-            emit_quad(c + w_ax *  hz, u_ax,       v_ax,       w_ax,       hx, hy, rgba, pbr, false);
-            emit_quad(c + w_ax * -hz, u_ax * -1.f, v_ax,      w_ax * -1.f, hx, hy, rgba, pbr, false);
-            emit_quad(c + u_ax *  hx, w_ax * -1.f, v_ax,      u_ax,       hz, hy, rgba, pbr, false);
-            emit_quad(c + u_ax * -hx, w_ax,       v_ax,       u_ax * -1.f, hz, hy, rgba, pbr, false);
-            emit_quad(c + v_ax *  hy, u_ax,       w_ax * -1.f, v_ax,      hx, hz, rgba, pbr, false);
-            emit_quad(c + v_ax * -hy, u_ax,       w_ax,       v_ax * -1.f, hx, hz, rgba, pbr, false);
+            emit_quad(c + w_ax *  hz, u_ax,        v_ax,       w_ax,        hx, hy, rgba, pbr, false);
+            emit_quad(c + w_ax * -hz, u_ax * -1.f, v_ax,       w_ax * -1.f, hx, hy, rgba, pbr, false);
+            emit_quad(c + u_ax *  hx, w_ax * -1.f, v_ax,       u_ax,        hz, hy, rgba, pbr, false);
+            emit_quad(c + u_ax * -hx, w_ax,        v_ax,       u_ax * -1.f, hz, hy, rgba, pbr, false);
+            emit_quad(c + v_ax *  hy, u_ax,        w_ax * -1.f, v_ax,       hx, hz, rgba, pbr, false);
+            emit_quad(c + v_ax * -hy, u_ax,        w_ax,       v_ax * -1.f, hx, hz, rgba, pbr, false);
         };
 
-        // Exact orthonormal bases converted from cab.py monitor (rx=66 deg, rz=-12/+12 deg) -> Dirt Town rops_cab frame:
-        //   +X left, +Y up, +Z forward, scaled by kS70Scale = 0.86f
-        const dt_vf::Vec3 u_r{-0.978148f, 0.000000f, -0.207912f};
-        const dt_vf::Vec3 v_r{-0.084565f, 0.913545f,  0.397849f};
-        const dt_vf::Vec3 w_r{ 0.189937f, 0.406737f, -0.893582f};
+        const bool large_cab = bp.meta.has_cap(dt_vf::kCapDepthHold);
+        const dt_vf::Vec3 u_r = cd.right_right;
+        const dt_vf::Vec3 v_r = cd.right_up;
+        const dt_vf::Vec3 w_r = cd.right_fwd;
+        const dt_vf::Vec3 u_l = cd.left_right;
+        const dt_vf::Vec3 v_l = cd.left_up;
+        const dt_vf::Vec3 w_l = cd.left_fwd;
+        const dt_vf::Vec3 left_housing_c = cd.left_origin;
+        const dt_vf::Vec3 right_screen_c = cd.right_origin;
 
-        const dt_vf::Vec3 u_l{-0.978148f, 0.000000f,  0.207912f};
-        const dt_vf::Vec3 v_l{ 0.084565f, 0.913545f,  0.397849f};
-        const dt_vf::Vec3 w_l{-0.189937f, 0.406737f, -0.893582f};
+        const uint8_t pod_rgba[4] = {44u, 48u, 54u, 255u};
+        const uint8_t pod_pbr[4]  = {232u, 132u, 82u, 1u};
+        const float pod_hx = large_cab ? 0.0880f : 0.0796f;
+        const float pod_hy = large_cab ? 0.0660f : 0.0602f;
+        const float pod_hz = large_cab ? 0.0150f : 0.0129f;
+        emit_box(left_housing_c, u_l, v_l, w_l, pod_hx, pod_hy, pod_hz, pod_rgba, pod_pbr);
 
-        // Slice 0: Left A-Pillar Analog Gauge Pod 3D housing + pillar mounting bracket (charcoal powder-coat, isCab=1)
-        const uint8_t pod_rgba[4] = {46u, 50u, 56u, 255u};
-        const uint8_t pod_pbr[4]  = {232u, 132u, 82u, 1u}; // isCab bit set
-        const dt_vf::Vec3 left_housing_c{0.3380f, 0.5573f, 0.2993f};
-        emit_box(left_housing_c, u_l, v_l, w_l, 0.0796f, 0.0602f, 0.0129f, pod_rgba, pod_pbr);
-
-        // Support bracket from left console up to left analog gauge pod (mirrors cab.py Display support)
-        const dt_vf::Vec3 st_a{0.3440f, 0.2494f, 0.2322f};
-        const dt_vf::Vec3 st_b{0.3440f, 0.5418f, 0.3182f};
+        // Support bracket connecting left analog pod to cab pillar/console
+        const dt_vf::Vec3 st_a = large_cab ? (left_housing_c + dt_vf::Vec3{0.060f, 0.0f, 0.040f})
+                                           : (left_housing_c + dt_vf::Vec3{0.006f, -0.3079f, -0.0671f});
+        const dt_vf::Vec3 st_b = large_cab ? (left_housing_c + dt_vf::Vec3{0.005f, 0.0f, 0.010f})
+                                           : (left_housing_c + dt_vf::Vec3{0.006f, -0.0155f,  0.0189f});
         const dt_vf::Vec3 st_dir = dt_vf::normalize_or(st_b - st_a, {0.0f, 1.0f, 0.0f});
-        const float st_half = dt_vf::length(st_b - st_a) * 0.5f;
-        const dt_vf::Vec3 st_u{1.0f, 0.0f, 0.0f};
-        const dt_vf::Vec3 st_w = dt_vf::normalize_or(dt_vf::cross(st_u, st_dir), {0.0f, 0.0f, 1.0f});
-        emit_box((st_a + st_b) * 0.5f, st_u, st_dir, st_w, 0.0103f, st_half, 0.0125f, pod_rgba, pod_pbr);
+        const float st_half = dt_vf::maxf(0.01f, dt_vf::length(st_b - st_a) * 0.5f);
+        const dt_vf::Vec3 st_ref = (dt_vf::absf(st_dir.x) < 0.85f) ? dt_vf::Vec3{1.0f, 0.0f, 0.0f} : dt_vf::Vec3{0.0f, 1.0f, 0.0f};
+        const dt_vf::Vec3 st_w = dt_vf::normalize_or(dt_vf::cross(st_ref, st_dir), {0.0f, 0.0f, 1.0f});
+        const dt_vf::Vec3 st_u = dt_vf::cross(st_dir, st_w);
+        emit_box((st_a + st_b) * 0.5f, st_u, st_dir, st_w,
+                 large_cab ? 0.0120f : 0.0103f, st_half, large_cab ? 0.0140f : 0.0125f, pod_rgba, pod_pbr);
 
-        // Slice 1: Right A-Pillar Digital Monitor Live Screen quad (flush +2.5 mm over cab.py static bars)
         const uint8_t scr_rgba[4] = {0u, 0u, 0u, 255u};
         const uint8_t scr_pbr[4]  = {255u, 48u, 0u, 1u};
-        const dt_vf::Vec3 right_screen_c{-0.334141f, 0.565500f, 0.281221f};
-        emit_quad(right_screen_c, u_r, v_r, w_r, 0.06708f, 0.04816f, scr_rgba, scr_pbr, true);
+        const float r_hw = large_cab ? 0.1440f : 0.06708f;
+        const float r_hh = large_cab ? 0.0960f : 0.04816f;
+        emit_quad(right_screen_c, u_r, v_r, w_r, r_hw, r_hh, scr_rgba, scr_pbr, true);
 
-        // Slice 2: Left A-Pillar Analog Gauge Cluster Live Face quad (flush +1.8 mm over left housing face)
         const uint8_t gau_rgba[4] = {0u, 0u, 255u, 255u};
-        const dt_vf::Vec3 left_gauge_c = left_housing_c + w_l * 0.0148f;
-        emit_quad(left_gauge_c, u_l, v_l, w_l, 0.0680f, 0.0500f, gau_rgba, scr_pbr, true);
+        const float l_hw = large_cab ? 0.0740f : 0.0680f;
+        const float l_hh = large_cab ? 0.0540f : 0.0500f;
+        const dt_vf::Vec3 left_gauge_c = left_housing_c + w_l * (pod_hz + 0.0019f);
+        emit_quad(left_gauge_c, u_l, v_l, w_l, l_hw, l_hh, gau_rgba, scr_pbr, true);
 
         if (vc != kCabInstVertCount || ic != kCabInstIdxCount) return false;
 
-        const uint32_t vb_bytes = sizeof(cab_inst_verts);
-        const uint32_t ib_bytes = sizeof(cab_inst_idxs);
-        const BufferCreateInfo vb_ci{kBufUsageVertex, vb_bytes, 0u};
-        const BufferCreateInfo ib_ci{kBufUsageIndex, ib_bytes, 0u};
-        cab_inst_vb = gpu.create_buffer(dev, &vb_ci);
-        cab_inst_ib = gpu.create_buffer(dev, &ib_ci);
-        if (!cab_inst_vb || !cab_inst_ib) {
-            if (cab_inst_vb && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_vb);
-            if (cab_inst_ib && gpu.release_buffer) gpu.release_buffer(dev, cab_inst_ib);
-            cab_inst_vb = nullptr;
-            cab_inst_ib = nullptr;
+        void* vb = nullptr;
+        void* ib = nullptr;
+        if (!upload_static_vb_ib(dev, cmd, cab_inst_verts, sizeof(cab_inst_verts),
+                                 cab_inst_idxs, sizeof(cab_inst_idxs), vb, ib)) {
             return false;
         }
-        const TransferBufferCreateInfo xfer_ci{kXferUpload, vb_bytes + ib_bytes, 0u};
-        void* xfer = gpu.create_xfer(dev, &xfer_ci);
-        if (!xfer) return false;
-        void* mapped = gpu.map_xfer(dev, xfer, false);
-        if (!mapped) { gpu.release_xfer(dev, xfer); return false; }
-        __builtin_memcpy(mapped, cab_inst_verts, vb_bytes);
-        __builtin_memcpy(static_cast<uint8_t*>(mapped) + vb_bytes, cab_inst_idxs, ib_bytes);
-        gpu.unmap_xfer(dev, xfer);
-        void* cpass = gpu.begin_copy(cmd);
-        if (!cpass) { gpu.release_xfer(dev, xfer); return false; }
-        const TransferBufferLocation vloc{xfer, 0u};
-        const BufferRegion vreg{cab_inst_vb, 0u, vb_bytes};
-        gpu.upload_buf(cpass, &vloc, &vreg, false);
-        const TransferBufferLocation iloc{xfer, vb_bytes};
-        const BufferRegion ireg{cab_inst_ib, 0u, ib_bytes};
-        gpu.upload_buf(cpass, &iloc, &ireg, false);
-        gpu.end_copy(cpass);
-        gpu.release_xfer(dev, xfer);
+        auto& slot = cab_inst_slots[cab_inst_slot_count++];
+        slot.bp_id_hash = bp.id_hash;
+        slot.vb = vb;
+        slot.ib = ib;
+        slot.right_aspect = large_cab ? 1.3636f : 1.3929f;
+        slot.left_aspect  = large_cab ? 1.3500f : 1.3600f;
         return true;
+    }
+
+    /* Build shared unit GPU volumetric dual-sheath beam cone (z in [0..1]) and radial glow billboard quad (xy in [-1..+1]). */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    bool ensure_light_fx_meshes(void* dev, void* cmd) {
+        if (!light_cone_vb || !light_cone_ib) {
+            uint32_t vc = 0u;
+            uint32_t ic = 0u;
+            auto add_sheath = [&](const float* zs, const float* rs, const uint8_t* as, uint32_t rings) {
+                const uint32_t base_v = vc;
+                for (uint32_t ri = 0u; ri < rings; ++ri) {
+                    const float z = zs[ri];
+                    const float rad = rs[ri];
+                    const uint8_t a8 = as[ri];
+                    for (uint32_t s = 0u; s < kLightConeSegs; ++s) {
+                        const float ang = static_cast<float>(s) * (dt_vf::kTwoPi / static_cast<float>(kLightConeSegs));
+                        const float cx = dt_vf::cosf_fast(ang);
+                        const float sy = dt_vf::sinf_fast(ang);
+                        auto& vt = light_cone_verts[vc++];
+                        vt.pos[0] = cx * rad;
+                        vt.pos[1] = sy * rad;
+                        vt.pos[2] = z;
+                        // Pure radial normal preserves unit direction under non-uniform {beam_r1, beam_r1, beam_len} scale
+                        vt.normal[0] = cx;
+                        vt.normal[1] = sy;
+                        vt.normal[2] = 0.0f;
+                        vt.rgba[0] = 255u; vt.rgba[1] = 255u; vt.rgba[2] = 255u; vt.rgba[3] = a8;
+                        vt.pbr[0]  = 255u; vt.pbr[1]  = 255u; vt.pbr[2]  = 0u;   vt.pbr[3]  = 0u;
+                    }
+                }
+                for (uint32_t ri = 0u; ri + 1u < rings; ++ri) {
+                    const uint32_t r0 = base_v + ri * kLightConeSegs;
+                    const uint32_t r1 = base_v + (ri + 1u) * kLightConeSegs;
+                    for (uint32_t s = 0u; s < kLightConeSegs; ++s) {
+                        const uint32_t sn = (s + 1u) % kLightConeSegs;
+                        light_cone_idxs[ic++] = r0 + s;
+                        light_cone_idxs[ic++] = r0 + sn;
+                        light_cone_idxs[ic++] = r1 + sn;
+                        light_cone_idxs[ic++] = r0 + s;
+                        light_cone_idxs[ic++] = r1 + sn;
+                        light_cone_idxs[ic++] = r1 + s;
+                    }
+                }
+            };
+            static constexpr float kOuterZ[4]   = {0.00f, 0.25f, 0.65f, 1.00f};
+            static constexpr float kOuterR[4]   = {0.06f, 0.295f, 0.671f, 1.00f};
+            static constexpr uint8_t kOuterA[4] = {195u,  112u,   38u,    0u};
+            static constexpr float kInnerZ[3]   = {0.00f, 0.30f, 0.72f};
+            static constexpr float kInnerR[3]   = {0.035f, 0.165f, 0.340f};
+            static constexpr uint8_t kInnerA[3] = {245u,  105u,   0u};
+            add_sheath(kOuterZ, kOuterR, kOuterA, 4u);
+            add_sheath(kInnerZ, kInnerR, kInnerA, 3u);
+            if (vc == kLightConeVertCount && ic == kLightConeIdxCount) {
+                upload_static_vb_ib(dev, cmd, light_cone_verts, sizeof(light_cone_verts),
+                                    light_cone_idxs, sizeof(light_cone_idxs), light_cone_vb, light_cone_ib);
+            }
+        }
+        if (!light_glow_vb || !light_glow_ib) {
+            static constexpr float kQx[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
+            static constexpr float kQy[4] = {-1.0f, -1.0f,  1.0f,  1.0f};
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                auto& vt = light_glow_verts[k];
+                vt.pos[0] = kQx[k]; vt.pos[1] = kQy[k]; vt.pos[2] = 0.0f;
+                vt.normal[0] = 0.0f; vt.normal[1] = 0.0f; vt.normal[2] = 1.0f;
+                vt.rgba[0] = 255u; vt.rgba[1] = 255u; vt.rgba[2] = 255u; vt.rgba[3] = 255u;
+                vt.pbr[0]  = 255u; vt.pbr[1]  = 255u; vt.pbr[2]  = 0u;   vt.pbr[3]  = 0u;
+            }
+            light_glow_idxs[0] = 0u; light_glow_idxs[1] = 1u; light_glow_idxs[2] = 2u;
+            light_glow_idxs[3] = 0u; light_glow_idxs[4] = 2u; light_glow_idxs[5] = 3u;
+            upload_static_vb_ib(dev, cmd, light_glow_verts, sizeof(light_glow_verts),
+                                light_glow_idxs, sizeof(light_glow_idxs), light_glow_vb, light_glow_ib);
+        }
+        return (light_cone_vb != nullptr) && (light_glow_vb != nullptr);
+    }
+
+    /* Unified opaque-pass cab instrumentation renderer (re-pushes Lights0 after rebinding pipe_opaque). */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void draw_vehicle_cab_displays(
+        void* pass, void* cmd,
+        const dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
+        const LightPS& veh_light, const dt_vf::DtLights0Cbuf* active_lights0,
+        const float cam_world[3], float night, uint32_t sim_tick, bool mv_active
+    ) const {
+        const CabInstGpuSlot* slot = find_cab_inst_slot(bp.id_hash);
+        if (!slot) return;
+        const uint32_t cab_p = bp.cab_display.parent_part_idx;
+        const BufferBinding cvb{slot->vb, 0u};
+        const BufferBinding cib{slot->ib, 0u};
+        const TyreDefVS zero_tyre{};
+        gpu.bind_vertex(pass, 0u, &cvb, 1u);
+        gpu.bind_index(pass, &cib, kIndex32Bit);
+        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[cab_p], sizeof(PartVS));
+        gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
+
+        // Slice 0: Solid 3D Analog Gauge Pod housing + mounting bracket (pipe_opaque)
+        gpu.push_ps_uniform(cmd, 0u, &veh_light, sizeof(LightPS));
+        gpu.draw_indexed(pass, kCabPodIdxCount, 1u, kCabPodIdxOffset, 0, 0u);
+
+        // Slice 1 & 2: Live GPU SDF Digital Monitor + Illuminated Analog Gauge Cluster
+        gpu.bind_pipeline(pass, pipe_cab_display);
+        if (bp.cab_display.has_right_digital) {
+            const float r_asp = (slot->right_aspect > 0.01f) ? slot->right_aspect : 1.38f;
+            const CabDisplayPS dig_u = compute_cab_display_uniform(
+                v, bp, 0.0f, r_asp, night, sim_tick);
+            gpu.push_ps_uniform(cmd, 0u, &dig_u, sizeof(CabDisplayPS));
+            gpu.draw_indexed(pass, kCabScreenIdxCount, 1u, kCabScreenIdxOffset, 0, 0u);
+        }
+        if (bp.cab_display.has_left_analog) {
+            const float l_asp = (slot->left_aspect > 0.01f) ? slot->left_aspect : 1.35f;
+            const CabDisplayPS ana_u = compute_cab_display_uniform(
+                v, bp, 1.0f, l_asp, night, sim_tick);
+            gpu.push_ps_uniform(cmd, 0u, &ana_u, sizeof(CabDisplayPS));
+            gpu.draw_indexed(pass, kCabGaugeIdxCount, 1u, kCabGaugeIdxOffset, 0, 0u);
+        }
+
+        if (mv_active) {
+            DtTemporalRigidDraw mvd{};
+            mvd.vertex_buffer = slot->vb;
+            mvd.index_buffer = slot->ib;
+            mvd.vertex_stride = sizeof(dt_vf_mesh::Vertex32);
+            mvd.index_size = kIndex32Bit;
+            mvd.index_count = kCabInstIdxCount;
+            mvd.first_index = 0u;
+            mvd.base_vertex = 0;
+            mvd.owner_id = v.instance_uid;
+            mvd.part_id = 0x1000u + (bp.id_hash & 0x0FFFu);
+            for (int k = 0; k < 16; ++k) mvd.mvp[k] = scratch_part_vs[cab_p].mvp[k];
+            for (int k = 0; k < 12; ++k) mvd.model_basis[k] = scratch_part_vs[cab_p].model[k];
+            mvd.anchor[0] = static_cast<double>(cam_world[0]);
+            mvd.anchor[1] = static_cast<double>(cam_world[1]);
+            mvd.anchor[2] = static_cast<double>(cam_world[2]);
+            temporal_mv_svc->submit_rigid_draw(&mvd);
+        }
+
+        gpu.bind_pipeline(pass, pipe_opaque);
+        gpu.push_ps_uniform(cmd, 1u, active_lights0, sizeof(dt_vf::DtLights0Cbuf));
+    }
+
+    /* Render authored BUCKET_LIGHT_FX submeshes + declarative volumetric light cones & radial lens glows. */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void draw_vehicle_light_fx(
+        void* pass, void* cmd, const Qh4mCpuMesh& mesh,
+        const dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
+        const dt_vf::Vec3d& draw_pos, const dt_vf::Mat3& veh_basis, const dt_vf::Vec3& veh_rel,
+        const float view_proj[16], const float view_mat[16], const float cam_world[3],
+        const LightPS& veh_light, bool occupied_local, bool far_lod, float night
+    ) const {
+        bool bound_fx_pipe = false;
+        const TyreDefVS zero_tyre{};
+
+        // 1) Authored BUCKET_LIGHT_FX chunks in the vehicle's QH4M mesh (if any)
+        if (v.light_mode >= 1u) {
+            for (uint32_t ci = 0u; ci < mesh.chunk_count; ++ci) {
+                const auto& ch = mesh.chunks[ci];
+                if (ch.bucket != dt_vf_mesh::BUCKET_LIGHT_FX) continue;
+                if (ch.part_id >= mesh.part_count || ch.index_count == 0u || !scratch_part_vis[ch.part_id]) continue;
+                if (!bound_fx_pipe) {
+                    gpu.bind_pipeline(pass, pipe_light_fx);
+                    bound_fx_pipe = true;
+                }
+                LightPS lp = veh_light;
+                lp.sky_horizon[3] = 2.0f;
+                lp.mach_param[2] = 1.6f;
+                lp.mach_param[3] = dt_vf::lerpf(0.16f, 0.52f, night);
+                gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+                gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
+                gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+            }
+        }
+
+        // 2) Declarative volumetric beam cones (Mode 2) + radial lens glow / directional beacon flares (Mode 4)
+        if (bp.lights.emitter_count == 0u || !light_cone_vb || !light_cone_ib || !light_glow_vb || !light_glow_ib) {
+            return;
+        }
+        const dt_vf::Vec3d cam_world_d{
+            static_cast<double>(cam_world[0]),
+            static_cast<double>(cam_world[1]),
+            static_cast<double>(cam_world[2]),
+        };
+        const dt_vf::Vec3 cam_right = dt_vf::normalize_or({view_mat[0], view_mat[4], view_mat[8]}, {1.0f, 0.0f, 0.0f});
+        const dt_vf::Vec3 cam_up    = dt_vf::normalize_or({view_mat[1], view_mat[5], view_mat[9]}, {0.0f, 1.0f, 0.0f});
+        const dt_vf::Vec3 cam_back  = dt_vf::normalize_or({view_mat[2], view_mat[6], view_mat[10]}, {0.0f, 0.0f, 1.0f});
+        dt_vf::Mat3 bill_rot{};
+        bill_rot.m[0] = cam_right.x; bill_rot.m[1] = cam_up.x; bill_rot.m[2] = cam_back.x;
+        bill_rot.m[3] = cam_right.y; bill_rot.m[4] = cam_up.y; bill_rot.m[5] = cam_back.y;
+        bill_rot.m[6] = cam_right.z; bill_rot.m[7] = cam_up.z; bill_rot.m[8] = cam_back.z;
+
+        const dt_vf::VfLightEvalInput eval_in = build_vehicle_light_eval_input(v, bp, occupied_local, night);
+        uint32_t bound_mesh_kind = 0u; // 1 = cone, 2 = glow
+
+        for (uint32_t ei = 0u; ei < bp.lights.emitter_count && ei < dt_vf::kMaxLightEmitters; ++ei) {
+            const auto& def = bp.lights.emitters[ei];
+            if ((def.flags & (dt_vf::kLightEmitBeamCone | dt_vf::kLightEmitLensGlow)) == 0u) continue;
+            if (def.part_idx < mesh.part_count && !scratch_part_vis[def.part_idx]) continue;
+
+            const dt_vf::VfLightEvalOut ev = dt_vf::evaluate_light_emitter(def, eval_in);
+            if (!ev.active) continue;
+
+            dt_vf::Vec3d em_world_pos{};
+            dt_vf::Vec3 em_world_aim{};
+            dt_vf::compute_emitter_world_pose(def, ev, v.pose, draw_pos, veh_basis, em_world_pos, em_world_aim);
+            const dt_vf::Vec3 em_rel{
+                static_cast<float>(em_world_pos.x - cam_world_d.x),
+                static_cast<float>(em_world_pos.y - cam_world_d.y),
+                static_cast<float>(em_world_pos.z - cam_world_d.z),
+            };
+            const float dist = dt_vf::length(em_rel);
+            const float dist_fade = 1.0f - dt_vf::clampf((dist - 120.0f) / 180.0f, 0.0f, 1.0f);
+            if (dist_fade < 0.02f) continue;
+
+            if (!bound_fx_pipe) {
+                gpu.bind_pipeline(pass, pipe_light_fx);
+                gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
+                bound_fx_pipe = true;
+            }
+
+            // Volumetric beam cone (Mode 2)
+            if ((def.flags & dt_vf::kLightEmitBeamCone) != 0u && !far_lod
+                && def.beam_len_m > 0.05f && def.beam_r1_m > 0.02f) {
+                const float cab_soft = (occupied_local && v.cab_camera && dist < 1.8f) ? 0.45f : 1.0f;
+                const dt_vf::Vec3 b_fwd = em_world_aim;
+                const dt_vf::Vec3 ref_u = (dt_vf::absf(b_fwd.y) < 0.92f)
+                    ? dt_vf::Vec3{0.0f, 1.0f, 0.0f} : dt_vf::Vec3{1.0f, 0.0f, 0.0f};
+                const dt_vf::Vec3 b_rgt = dt_vf::normalize_or(dt_vf::cross(ref_u, b_fwd), {1.0f, 0.0f, 0.0f});
+                const dt_vf::Vec3 b_up  = dt_vf::cross(b_fwd, b_rgt);
+                dt_vf::Mat3 b_rot{};
+                b_rot.m[0] = b_rgt.x; b_rot.m[1] = b_up.x; b_rot.m[2] = b_fwd.x;
+                b_rot.m[3] = b_rgt.y; b_rot.m[4] = b_up.y; b_rot.m[5] = b_fwd.y;
+                b_rot.m[6] = b_rgt.z; b_rot.m[7] = b_up.z; b_rot.m[8] = b_fwd.z;
+
+                PartVS pvs{};
+                build_col_major_model(b_rot, {def.beam_r1_m, def.beam_r1_m, def.beam_len_m}, em_rel, pvs.model);
+                mul_col_major_mat4(view_proj, pvs.model, pvs.mvp);
+                for (int k = 0; k < 16; ++k) pvs.view_rot[k] = view_mat[k];
+                pvs.veh_params[0] = veh_rel.y;
+
+                LightPS lp = veh_light;
+                lp.sky_horizon[3] = 2.0f;
+                lp.paint_target[0] = def.color_rgb[0];
+                lp.paint_target[1] = def.color_rgb[1];
+                lp.paint_target[2] = def.color_rgb[2];
+                lp.paint_target[3] = 1.0f;
+                lp.mach_param[2] = dt_vf::clampf(1.0f + ev.intensity * 0.22f, 1.0f, 2.8f);
+                lp.mach_param[3] = dt_vf::clampf(
+                    ev.circuit_gain * dt_vf::lerpf(0.032f, 0.165f, night) * dist_fade * cab_soft, 0.0f, 0.30f);
+
+                if (bound_mesh_kind != 1u) {
+                    const BufferBinding cvb{light_cone_vb, 0u};
+                    const BufferBinding cib{light_cone_ib, 0u};
+                    gpu.bind_vertex(pass, 0u, &cvb, 1u);
+                    gpu.bind_index(pass, &cib, kIndex32Bit);
+                    bound_mesh_kind = 1u;
+                }
+                gpu.push_vs_uniform(cmd, 0u, &pvs, sizeof(PartVS));
+                gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                gpu.draw_indexed(pass, kLightConeIdxCount, 1u, 0u, 0, 0u);
+            }
+
+            // Camera-facing radial lens glow / directional beacon flash (Mode 4)
+            if ((def.flags & dt_vf::kLightEmitLensGlow) != 0u && def.glow_size_m > 0.01f) {
+                float flare_gain = ev.flare_gain;
+                float dir_flash = 0.35f;
+                if ((def.flags & dt_vf::kLightEmitDirectionalFlare) != 0u) {
+                    dir_flash = dt_vf::evaluate_emitter_world_directional_flash(em_world_aim, em_world_pos, cam_world_d);
+                    flare_gain = ev.intensity * (0.15f + 0.85f * dir_flash);
+                } else {
+                    const dt_vf::Vec3 to_eye = dt_vf::normalize_or(cam_world_d - em_world_pos, cam_back);
+                    const float facing = dt_vf::dot(em_world_aim, to_eye);
+                    if (facing < -0.15f) continue;
+                    const float f_vis = dt_vf::clampf((facing + 0.15f) / 0.55f, 0.0f, 1.0f);
+                    flare_gain *= f_vis;
+                    dir_flash = f_vis * 0.55f;
+                }
+                if (flare_gain <= 0.02f) continue;
+                const float half_sz = def.glow_size_m * 0.5f * dt_vf::lerpf(0.85f, 1.65f, dir_flash);
+                const dt_vf::Vec3 glow_pos = em_rel + cam_back * 0.035f;
+
+                PartVS pvs{};
+                build_col_major_model(bill_rot, {half_sz, half_sz, 1.0f}, glow_pos, pvs.model);
+                mul_col_major_mat4(view_proj, pvs.model, pvs.mvp);
+                for (int k = 0; k < 16; ++k) pvs.view_rot[k] = view_mat[k];
+                pvs.veh_params[0] = veh_rel.y;
+
+                LightPS lp = veh_light;
+                lp.sky_horizon[3] = 4.0f;
+                lp.paint_target[0] = def.color_rgb[0];
+                lp.paint_target[1] = def.color_rgb[1];
+                lp.paint_target[2] = def.color_rgb[2];
+                lp.paint_target[3] = 1.0f;
+                lp.mach_param[2] = dt_vf::clampf(1.0f + flare_gain * 0.60f, 1.0f, 5.2f);
+                lp.mach_param[3] = dt_vf::clampf(
+                    dt_vf::lerpf(0.32f, 0.84f, night) * dt_vf::clampf(flare_gain / 1.4f, 0.15f, 1.0f) * dist_fade,
+                    0.0f, 0.95f);
+
+                if (bound_mesh_kind != 2u) {
+                    const BufferBinding gvb{light_glow_vb, 0u};
+                    const BufferBinding gib{light_glow_ib, 0u};
+                    gpu.bind_vertex(pass, 0u, &gvb, 1u);
+                    gpu.bind_index(pass, &gib, kIndex32Bit);
+                    bound_mesh_kind = 2u;
+                }
+                gpu.push_vs_uniform(cmd, 0u, &pvs, sizeof(PartVS));
+                gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(LightPS));
+                gpu.draw_indexed(pass, kLightGlowIdxCount, 1u, 0u, 0, 0u);
+            }
+        }
     }
 
     /* Render all enabled SplineLoopDef repeated belts/tracks/chains/conveyors in the opaque pass.
@@ -1977,122 +2380,6 @@ private:
                 }
             }
         }
-    }
-
-    /* Build TX240 3D Cab Instrumentation VB/IB in rops_cab (part 33) local space:
-     *   - Slice 0: Front-Left Analog Gauge Pod housing + dash mounting strut (pipe_opaque)
-     *   - Slice 1: Front-Right Angled Digital Trencher Monitor quad (pipe_cab_display mode 0)
-     *   - Slice 2: Front-Left Analog Gauge Cluster Face quad (pipe_cab_display mode 1) */
-    bool ensure_tx240_cab_inst_mesh(void* dev, void* cmd) {
-        if (tx240_cab_inst_vb && tx240_cab_inst_ib) return true;
-        if (!gpu.create_buffer || !gpu.create_xfer || !gpu.map_xfer || !gpu.unmap_xfer
-            || !gpu.begin_copy || !gpu.upload_buf || !gpu.end_copy || !gpu.release_xfer) {
-            return false;
-        }
-
-        uint32_t vc = 0u;
-        uint32_t ic = 0u;
-        auto emit_quad = [&](const dt_vf::Vec3& c, const dt_vf::Vec3& u_ax, const dt_vf::Vec3& v_ax,
-                             const dt_vf::Vec3& nrm, float hw, float hh,
-                             const uint8_t rgba[4], const uint8_t pbr[4], bool uv_in_rg) {
-            const uint32_t base = vc;
-            const float su[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
-            const float sv[4] = {-1.0f, -1.0f,  1.0f,  1.0f};
-            const uint8_t u8[4] = {0u, 255u, 255u, 0u};
-            const uint8_t v8[4] = {0u, 0u, 255u, 255u};
-            for (int k = 0; k < 4; ++k) {
-                auto& vt = cab_inst_verts[vc++];
-                const dt_vf::Vec3 p = c + u_ax * (su[k] * hw) + v_ax * (sv[k] * hh);
-                vt.pos[0] = p.x; vt.pos[1] = p.y; vt.pos[2] = p.z;
-                vt.normal[0] = nrm.x; vt.normal[1] = nrm.y; vt.normal[2] = nrm.z;
-                if (uv_in_rg) {
-                    vt.rgba[0] = u8[k]; vt.rgba[1] = v8[k]; vt.rgba[2] = rgba[2]; vt.rgba[3] = 255u;
-                } else {
-                    for (int j = 0; j < 4; ++j) vt.rgba[j] = rgba[j];
-                }
-                for (int j = 0; j < 4; ++j) vt.pbr[j] = pbr[j];
-            }
-            cab_inst_idxs[ic++] = base + 0u; cab_inst_idxs[ic++] = base + 1u; cab_inst_idxs[ic++] = base + 2u;
-            cab_inst_idxs[ic++] = base + 0u; cab_inst_idxs[ic++] = base + 2u; cab_inst_idxs[ic++] = base + 3u;
-        };
-
-        auto emit_box = [&](const dt_vf::Vec3& c, const dt_vf::Vec3& u_ax, const dt_vf::Vec3& v_ax,
-                            const dt_vf::Vec3& w_ax, float hx, float hy, float hz,
-                            const uint8_t rgba[4], const uint8_t pbr[4]) {
-            emit_quad(c + w_ax *  hz, u_ax,        v_ax,       w_ax,        hx, hy, rgba, pbr, false);
-            emit_quad(c + w_ax * -hz, u_ax * -1.f, v_ax,       w_ax * -1.f, hx, hy, rgba, pbr, false);
-            emit_quad(c + u_ax *  hx, w_ax * -1.f, v_ax,       u_ax,        hz, hy, rgba, pbr, false);
-            emit_quad(c + u_ax * -hx, w_ax,        v_ax,       u_ax * -1.f, hz, hy, rgba, pbr, false);
-            emit_quad(c + v_ax *  hy, u_ax,        w_ax * -1.f, v_ax,       hx, hz, rgba, pbr, false);
-            emit_quad(c + v_ax * -hy, u_ax,        w_ax,       v_ax * -1.f, hx, hz, rgba, pbr, false);
-        };
-
-        // Front-Right Digital Trencher Monitor aligned +3 mm proud of 3D Cab.Dashboard.LCD bezel in tx240_trencher.qh4m,
-        // plus Front-Left A-Pillar Dual Analog Gauge Pod tucked cleanly clear of left door glass.
-        const dt_vf::Vec3 u_r{-0.962374f, 0.000000f, -0.271729f};
-        const dt_vf::Vec3 v_r{-0.127649f, 0.882791f,  0.452090f};
-        const dt_vf::Vec3 w_r{ 0.239880f, 0.469765f, -0.849575f};
-
-        const dt_vf::Vec3 u_l{-0.939693f, 0.000000f,  0.342020f};
-        const dt_vf::Vec3 v_l{ 0.105690f, 0.951057f,  0.290381f};
-        const dt_vf::Vec3 w_l{-0.325280f, 0.309017f, -0.893701f};
-
-        const uint8_t pod_rgba[4] = {42u, 46u, 52u, 255u};
-        const uint8_t pod_pbr[4]  = {232u, 132u, 82u, 1u};
-        const dt_vf::Vec3 left_housing_c{0.465f, 0.940f, 0.615f};
-        emit_box(left_housing_c, u_l, v_l, w_l, 0.088f, 0.066f, 0.015f, pod_rgba, pod_pbr);
-
-        const dt_vf::Vec3 st_a{0.525f, 0.940f, 0.655f};
-        const dt_vf::Vec3 st_b{0.470f, 0.940f, 0.625f};
-        const dt_vf::Vec3 st_dir = dt_vf::normalize_or(st_b - st_a, {-1.0f, 0.0f, 0.0f});
-        const float st_half = dt_vf::length(st_b - st_a) * 0.5f;
-        const dt_vf::Vec3 st_u{0.0f, 1.0f, 0.0f};
-        const dt_vf::Vec3 st_w = dt_vf::normalize_or(dt_vf::cross(st_u, st_dir), {0.0f, 0.0f, 1.0f});
-        emit_box((st_a + st_b) * 0.5f, st_u, st_dir, st_w, 0.012f, st_half, 0.014f, pod_rgba, pod_pbr);
-
-        const uint8_t scr_rgba[4] = {0u, 0u, 0u, 255u};
-        const uint8_t scr_pbr[4]  = {255u, 48u, 0u, 1u};
-        const dt_vf::Vec3 right_screen_c{-0.135381f, 0.585837f, 0.599088f};
-        emit_quad(right_screen_c, u_r, v_r, w_r, 0.144f, 0.096f, scr_rgba, scr_pbr, true);
-
-        const uint8_t gau_rgba[4] = {0u, 0u, 255u, 255u};
-        const dt_vf::Vec3 left_gauge_c = left_housing_c + w_l * 0.0168f;
-        emit_quad(left_gauge_c, u_l, v_l, w_l, 0.074f, 0.054f, gau_rgba, scr_pbr, true);
-
-        if (vc != kCabInstVertCount || ic != kCabInstIdxCount) return false;
-
-        const uint32_t vb_bytes = sizeof(cab_inst_verts);
-        const uint32_t ib_bytes = sizeof(cab_inst_idxs);
-        const BufferCreateInfo vb_ci{kBufUsageVertex, vb_bytes, 0u};
-        const BufferCreateInfo ib_ci{kBufUsageIndex, ib_bytes, 0u};
-        tx240_cab_inst_vb = gpu.create_buffer(dev, &vb_ci);
-        tx240_cab_inst_ib = gpu.create_buffer(dev, &ib_ci);
-        if (!tx240_cab_inst_vb || !tx240_cab_inst_ib) {
-            if (tx240_cab_inst_vb && gpu.release_buffer) gpu.release_buffer(dev, tx240_cab_inst_vb);
-            if (tx240_cab_inst_ib && gpu.release_buffer) gpu.release_buffer(dev, tx240_cab_inst_ib);
-            tx240_cab_inst_vb = nullptr;
-            tx240_cab_inst_ib = nullptr;
-            return false;
-        }
-        const TransferBufferCreateInfo xfer_ci{kXferUpload, vb_bytes + ib_bytes, 0u};
-        void* xfer = gpu.create_xfer(dev, &xfer_ci);
-        if (!xfer) return false;
-        void* mapped = gpu.map_xfer(dev, xfer, false);
-        if (!mapped) { gpu.release_xfer(dev, xfer); return false; }
-        __builtin_memcpy(mapped, cab_inst_verts, vb_bytes);
-        __builtin_memcpy(static_cast<uint8_t*>(mapped) + vb_bytes, cab_inst_idxs, ib_bytes);
-        gpu.unmap_xfer(dev, xfer);
-        void* cpass = gpu.begin_copy(cmd);
-        if (!cpass) { gpu.release_xfer(dev, xfer); return false; }
-        const TransferBufferLocation vloc{xfer, 0u};
-        const BufferRegion vreg{tx240_cab_inst_vb, 0u, vb_bytes};
-        gpu.upload_buf(cpass, &vloc, &vreg, false);
-        const TransferBufferLocation iloc{xfer, vb_bytes};
-        const BufferRegion ireg{tx240_cab_inst_ib, 0u, ib_bytes};
-        gpu.upload_buf(cpass, &iloc, &ireg, false);
-        gpu.end_copy(cpass);
-        gpu.release_xfer(dev, xfer);
-        return true;
     }
 };
 

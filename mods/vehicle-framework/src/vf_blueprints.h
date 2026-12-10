@@ -15,8 +15,10 @@
 #include "vf_arrangement.h"
 #include "vf_chain_hooks.h"
 #include "vf_collision.h"
+#include "vf_lights.h"
 #include "vf_locomotion.h"
 #include "vf_paint.h"
+#include "vf_trees.h"
 #include <stdint.h>
 
 namespace dt_vf {
@@ -67,6 +69,14 @@ struct VehicleBlueprint {
     CollisionProfileDef collision;
     ChainHookProfileDef hooks;
     PaintProfileDef paint;
+    VehicleMetaDef meta{};
+    SpeedRangeConfig speed_ranges{};
+    CabLiftDef cab_lift{};
+    PowertrainAudioProfile powertrain_audio{};
+    VehicleLightBankDef lights{};
+    TreeInteractionSpec tree_interaction{};
+    CabDisplayPanelDef cab_display{};
+    float nominal_tire_bar = 0.0f; /* Nominal tire pressure reference (bar) for TyreDefVS squash/bulge */
     float camera_default_pitch_rad[kMaxCamerasPerVehicle]; /* Per-camera default pitch (0 => solver default) */
 
     float camera_default_pitch(uint32_t cam_idx, float fallback_rad = 0.0f) const {
@@ -85,6 +95,17 @@ struct VehicleBlueprint {
 
 inline void clear_blueprint(VehicleBlueprint& bp) {
     __builtin_memset(&bp, 0, sizeof(bp));
+    bp.meta = {};
+    bp.speed_ranges = {};
+    bp.cab_lift = {};
+    bp.powertrain_audio = {};
+    bp.lights.clear();
+    bp.tree_interaction = {};
+    bp.cab_display = {};
+    bp.nominal_tire_bar = 0.0f;
+    bp.undercarriage.safety = PhysicsSafetyDef{};
+    bp.stock_undercarriage.safety = PhysicsSafetyDef{};
+    bp.custom_undercarriage.safety = PhysicsSafetyDef{};
 }
 
 /* 1. Quartz QH-400 Utility Helicopter Blueprint (bridges mods/qh400-helicopter) */
@@ -102,6 +123,9 @@ inline void init_qh400_helicopter_blueprint(VehicleBlueprint& bp) {
     bp.is_external_plugin = 1u;
     bp.valid = 1u;
     bp.default_contact_kind = DT_ENG_CONTACT_NONE;
+    cstr_copy(bp.meta.short_title, sizeof(bp.meta.short_title), "Quartz QH-400");
+    cstr_copy(bp.meta.pack_slug, sizeof(bp.meta.pack_slug), "qh400-helicopter");
+    bp.meta.cap_flags = kCapCabDoor | kCapBeacon;
 
     bp.custom_undercarriage.locomotion_kind = DT_VF_LOCO_EXTERNAL;
     bp.custom_undercarriage.source = DT_VF_UNDER_CUSTOM_MESH;
@@ -236,6 +260,33 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.is_external_plugin = 0u;
     bp.valid = 1u;
     bp.default_contact_kind = DT_ENG_CONTACT_HEAVY_TIRES;
+    bp.nominal_tire_bar = 2.20f;
+
+    cstr_copy(bp.meta.short_title, sizeof(bp.meta.short_title), "S70 SKID-STEER");
+    cstr_copy(bp.meta.pack_slug, sizeof(bp.meta.pack_slug), "s70-skidsteer");
+    cstr_copy(bp.meta.audio_toml_rel, sizeof(bp.meta.audio_toml_rel), "assets/audio/skidsteer_audio.toml");
+    bp.meta.cap_flags = kCapCabDoor | kCapBicsInterlock | kCapWiper | kCapAirRideSeat
+        | kCapSpeedRanges | kCapTyrePressure | kCapBoomFloat | kCapAutoLevel
+        | kCapQuickAttach | kCapExcavation | kCapTreeFelling | kCapCabDisplays | kCapBeacon;
+
+    bp.speed_ranges.count = 3u;
+    bp.speed_ranges.default_idx = 1u;
+    bp.speed_ranges.scales[0] = 0.35f;
+    bp.speed_ranges.scales[1] = 0.68f;
+    bp.speed_ranges.scales[2] = 1.00f;
+    bp.speed_ranges.smart_creep_min_scale = 1.0f;
+    bp.speed_ranges.smart_creep_load_start = 0.35f;
+    bp.speed_ranges.pivot_range_bias = 0.15f;
+    bp.speed_ranges.pivot_range_min = 0.45f;
+
+    bp.powertrain_audio.idle_rpm = 950.0f;
+    bp.powertrain_audio.engage_rpm = 1250.0f;
+    bp.powertrain_audio.redline_rpm = 2600.0f;
+    bp.powertrain_audio.load_rpm_surge = 260.0f;
+    bp.powertrain_audio.max_boost_psi = 14.5f;
+    bp.powertrain_audio.steer_throttle_weight = 0.30f;
+    bp.powertrain_audio.hyd_throttle_weight = 0.65f;
+    bp.powertrain_audio.tool_throttle_weight = 0.85f;
 
     constexpr float S = kS70Scale;
     auto sv = [](float x, float y, float z) -> Vec3 { return {x * S, y * S, z * S}; };
@@ -330,10 +381,26 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
 
     // Operator seat (61.6 mm static / 33.6 mm peak-heave cab roof clearance) & 4 authored cameras
     bp.arrangement.add_seat("operator", p_seat, sv(0.0f, 0.115f, 0.125f), {0.0f, 0.0f, 1.45f}, true, true);
+    {
+        auto& ik = bp.arrangement.seats[0].ik;
+        ik.configured = true;
+        cstr_copy(ik.anim_clip, sizeof(ik.anim_clip), "Drive_Excavator");
+        ik.left_hand_part = 16u;
+        ik.right_hand_part = 17u;
+        ik.left_foot_part = 19u;
+        ik.right_foot_part = 20u;
+        ik.left_hand_offset = {-0.008f, 0.115f, 0.025f};
+        ik.right_hand_offset = {0.008f, 0.115f, 0.025f};
+        ik.left_foot_offset = {0.0f, 0.055f, 0.105f};
+        ik.right_foot_offset = {0.0f, 0.055f, 0.105f};
+        ik.elbow_pole_l = {0.72f, -0.52f, -0.46f};
+        ik.elbow_pole_r = {-0.72f, -0.52f, -0.46f};
+        ik.grip_radius_m = 0.019f;
+    }
     bp.arrangement.add_camera("chase",        p_root, sv(0.0f, 1.85f,  0.00f), 66.0f, 5.4f, 1.85f, false);
-    bp.arrangement.add_camera("cab",          p_cab,  sv(0.0f, 0.66f, -0.07f), 80.0f, 0.0f, 0.0f, true);
+    bp.arrangement.add_camera("cab",          p_cab,  sv(0.0f, 0.66f, -0.07f), 80.0f, 0.0f, 0.0f, true, 0.0f, 0.0f, true, false);
     bp.arrangement.add_camera("cutting_edge", p_cab,  sv(0.0f, 1.32f,  0.54f), 74.0f, 0.0f, 0.0f, false);
-    bp.arrangement.add_camera("rear_cam",     p_root, sv(0.0f, 1.62f, -1.56f), 92.0f, 0.0f, 0.0f, false);
+    bp.arrangement.add_camera("rear_cam",     p_root, sv(0.0f, 1.62f, -1.56f), 92.0f, 0.0f, 0.0f, false, 0.0f, 0.0f, false, true);
     bp.camera_default_pitch_rad[2] = -0.48f; // Cutting-edge brow cam pitched down onto bucket lip
     bp.camera_default_pitch_rad[3] = -0.18f; // Rear cam clear of rear tailgate
 
@@ -384,7 +451,7 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.collision.add_box("rops_cage",          p_cab,  { 0.000f,  0.538f, -0.010f}, {0.515f, 0.538f, 0.690f});
     bp.collision.add_box("lift_boom_l",        p_arms, { 0.660f, -0.370f,  0.960f}, {0.080f, 0.125f, 1.050f}, rx_deg(21.0f));
     bp.collision.add_box("lift_boom_r",        p_arms, {-0.660f, -0.370f,  0.960f}, {0.080f, 0.125f, 1.050f}, rx_deg(21.0f));
-    bp.collision.add_box("qa_coupler",         p_qa,   sv( 0.000f, -0.096f,  0.040f), sv(0.710f, 0.220f, 0.045f), rx_deg(8.6f));
+    bp.collision.add_box("qa_coupler",         p_qa,   sv( 0.000f, -0.096f,  0.040f), sv(0.710f, 0.220f, 0.045f), rx_deg(8.6f), false, kGrainToolObbBody, true);
     // 4 solid wheel cylinders (hidden automatically with modular_group 5 when tracks are mounted)
     bp.collision.add_cylinder("wheel_fl",      p_wfl,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
     bp.collision.add_cylinder("wheel_fr",      p_wfr,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
@@ -443,10 +510,70 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.paint.add_area("lift_arms",     0.86f, 0.62f, 0.12f);
     bp.paint.add_area("bucket",        0.16f, 0.18f, 0.19f);
     bp.paint.add_area("undercarriage", 0.12f, 0.13f, 0.14f);
+
+    // Declarative cab display panels (mounted in rops_cab local space)
+    bp.cab_display.parent_part_idx = static_cast<uint8_t>(p_cab);
+    bp.cab_display.redline_rpm = 2600.0f;
+    bp.cab_display.has_right_digital = true;
+    bp.cab_display.has_left_analog = true;
+    bp.cab_display.right_origin = {-0.334141f, 0.565500f, 0.281221f};
+    bp.cab_display.right_right  = {-0.978148f, 0.000000f, -0.207912f};
+    bp.cab_display.right_up     = {-0.084565f, 0.913545f,  0.397849f};
+    bp.cab_display.right_fwd    = { 0.189937f, 0.406737f, -0.893582f};
+    bp.cab_display.left_origin  = { 0.338000f, 0.557300f,  0.299300f};
+    bp.cab_display.left_right   = {-0.978148f, 0.000000f,  0.207912f};
+    bp.cab_display.left_up      = { 0.084565f, 0.913545f,  0.397849f};
+    bp.cab_display.left_fwd     = {-0.189937f, 0.406737f, -0.893582f};
+
+    // Tree pushing capability (Channel 1 only; no rotary tree saw cutter)
+    bp.tree_interaction.can_push_trees = true;
+    bp.tree_interaction.min_push_mass_kg = 2500.0f;
+    bp.tree_interaction.push_wake_margin_m = 0.45f;
+    bp.tree_interaction.push_assist_force_n = 7500.0f;
+    bp.tree_interaction.push_tear_rate_per_s = 0.08f;
+    bp.tree_interaction.push_drag_weight_frac = 0.24f;
+    bp.tree_interaction.cutter.enabled = false;
+
+    // Declarative lighting bank (exact skidsteer_compact.qh4m coordinates; beacon anchored on rops_cab for 1x sweep)
+    const uint8_t kWorkFlags  = kLightEmitWorldLight | kLightEmitBeamCone | kLightEmitLensGlow;
+    const uint8_t kTailFlags  = kLightEmitWorldLight | kLightEmitLensGlow;
+    const uint8_t kBeacFlags  = kLightEmitWorldLight | kLightEmitLensGlow | kLightEmitRotatingSweep | kLightEmitDirectionalFlare;
+    const uint8_t cab_p       = static_cast<uint8_t>(p_cab);
+    const uint8_t root_p      = static_cast<uint8_t>(p_root);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::Headlight, kWorkFlags,
+                          { 0.370f, 0.980f, 0.476f}, {0.0f, -0.25f, 1.0f}, {0.96f, 0.98f, 1.0f},
+                          4.6f, 0.45f, 26.0f, 18.0f, 42.0f, 0.14f, 7.5f, 0.08f, 1.45f);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::Headlight, kWorkFlags,
+                          {-0.370f, 0.980f, 0.476f}, {0.0f, -0.25f, 1.0f}, {0.96f, 0.98f, 1.0f},
+                          4.6f, 0.45f, 26.0f, 18.0f, 42.0f, 0.14f, 7.5f, 0.08f, 1.45f);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::WorklightRear, kWorkFlags,
+                          { 0.380f, 0.968f, -0.714f}, {0.0f, -0.35f, -1.0f}, {0.96f, 0.98f, 1.0f},
+                          3.6f, 0.35f, 20.0f, 24.0f, 50.0f, 0.13f, 6.0f, 0.07f, 1.40f);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::WorklightRear, kWorkFlags,
+                          {-0.380f, 0.968f, -0.714f}, {0.0f, -0.35f, -1.0f}, {0.96f, 0.98f, 1.0f},
+                          3.6f, 0.35f, 20.0f, 24.0f, 50.0f, 0.13f, 6.0f, 0.07f, 1.40f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::Taillight, kTailFlags,
+                          { 0.452f, 1.239f, -1.281f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.08f, 0.04f},
+                          1.2f, 0.25f, 7.0f, 35.0f, 72.0f, 0.11f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::Taillight, kTailFlags,
+                          {-0.452f, 1.239f, -1.281f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.08f, 0.04f},
+                          1.2f, 0.25f, 7.0f, 35.0f, 72.0f, 0.11f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::BrakeLight, kTailFlags,
+                          { 0.452f, 1.239f, -1.281f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.06f, 0.03f},
+                          2.8f, 1.10f, 10.5f, 35.0f, 75.0f, 0.15f);
+    bp.lights.add_emitter(root_p, VfLightCircuit::BrakeLight, kTailFlags,
+                          {-0.452f, 1.239f, -1.281f}, {0.0f, -0.15f, -1.0f}, {1.0f, 0.06f, 0.03f},
+                          2.8f, 1.10f, 10.5f, 35.0f, 75.0f, 0.15f);
+    const Vec3 s70_beacon_pos = sv(0.440f, 1.231f, -0.600f) + Vec3{0.0f, 0.048f, 0.0f};
+    bp.lights.add_emitter(cab_p, VfLightCircuit::RotatingBeacon, kBeacFlags,
+                          s70_beacon_pos, {0.0f, 0.0f, 1.0f}, {1.0f, 0.56f, 0.08f},
+                          4.5f, 1.80f, 14.0f, 16.0f, 46.0f, 0.22f, 0.0f, 0.0f, 0.0f, 18.0f);
+    bp.lights.add_emitter(cab_p, VfLightCircuit::CabDome, kLightEmitNone,
+                          {0.0f, 0.750f, -0.040f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.92f, 0.78f},
+                          1.0f, 0.55f, 2.2f, 180.0f, 180.0f);
 }
 
-/* 3. Class-1 Baja 1-Seater Turbo Buggy Blueprint (reconciled to authored CAD/rig in
- *    dirt-town-vehicles/rigs/buggy_dirt_town_rig.json; preserves blueprint ID "dt_buggy_maverick"
+/* 3. Class-1 Baja 1-Seater Turbo Buggy Blueprint (preserves blueprint ID "dt_buggy_maverick"
  *    for save/MP compatibility; canonical right-handed frame +X left, +Y up, +Z forward). */
 inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = true) {
     clear_blueprint(bp);
@@ -456,12 +583,34 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     cstr_copy(bp.engine_profile_id, sizeof(bp.engine_profile_id), "utv_turbo_i3"); // 900cc Turbo I3 CVT + BOV!
     bp.category = DT_VF_CAT_OFFROAD;
     bp.price_credits = 0u;
-    bp.idle_rpm = 1350.0f;
-    bp.redline_rpm = 8800.0f;
+    bp.idle_rpm = 1150.0f;
+    bp.redline_rpm = 8100.0f;
     bp.starts_unlocked = 1u;
     bp.is_external_plugin = 0u;
     bp.valid = 1u;
     bp.default_contact_kind = DT_ENG_CONTACT_OFFROAD_TIRES;
+    bp.nominal_tire_bar = 1.15f;
+
+    cstr_copy(bp.meta.short_title, sizeof(bp.meta.short_title), "BAJA BUGGY");
+    cstr_copy(bp.meta.pack_slug, sizeof(bp.meta.pack_slug), "baja-buggy");
+    cstr_copy(bp.meta.audio_toml_rel, sizeof(bp.meta.audio_toml_rel), "assets/audio/buggy_audio.toml");
+    bp.meta.cap_flags = kCapTyrePressure | kCapRoofLightbar | kCapWinch
+        | kCapAckermann | kCapAutoGearSfx | kCapSuspSfx;
+
+    bp.powertrain_audio.idle_rpm = 1150.0f;
+    bp.powertrain_audio.engage_rpm = 2200.0f;
+    bp.powertrain_audio.redline_rpm = 8100.0f;
+    bp.powertrain_audio.load_rpm_surge = 0.0f;
+    bp.powertrain_audio.max_boost_psi = 18.0f;
+    bp.powertrain_audio.steer_throttle_weight = 0.0f;
+    bp.powertrain_audio.hyd_throttle_weight = 0.0f;
+    bp.powertrain_audio.tool_throttle_weight = 0.0f;
+    bp.powertrain_audio.virtual_gear_count = 4u;
+    bp.powertrain_audio.virtual_gear_speeds_mps[0] = 6.5f;
+    bp.powertrain_audio.virtual_gear_speeds_mps[1] = 14.0f;
+    bp.powertrain_audio.virtual_gear_speeds_mps[2] = 22.0f;
+    bp.powertrain_audio.virtual_gear_speeds_mps[3] = 35.0f;
+    bp.powertrain_audio.has_bov = true;
 
     auto fill_base = [](UndercarriageSpec& u) {
         u.mass_kg = 760.0f;
@@ -501,7 +650,7 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     // Exact 43-part Class-1 Baja articulated DAG (indices 0..42 match buggy_1seater.qh4m 1:1; +X left, +Y up, +Z forward)
     int32_t p_tub   = bp.arrangement.add_part("tub_chassis",    -1,    PartRole::Chassis,       { 0.000f, 0.000f,  0.000f}, quat_identity(), 1u, 0u, 1u, kMatFlagPaintable);
     bp.arrangement.add_part("body_panels",                      p_tub, PartRole::Custom,        { 0.000f, 0.000f,  0.000f}, quat_identity(), 0u, 0u, 1u, kMatFlagPaintable | kMatFlagGlass);
-    bp.arrangement.add_part("roof_lightbar",                    p_tub, PartRole::Light,         { 0.000f, 1.485f,  0.175f}, quat_identity(), 4u, 2u, 1u, kMatFlagEmissiveHeadlight);
+    int32_t p_bar   = bp.arrangement.add_part("roof_lightbar",  p_tub, PartRole::Light,         { 0.000f, 1.485f,  0.175f}, quat_identity(), 4u, 2u, 1u, kMatFlagEmissiveHeadlight);
     int32_t p_sw    = bp.arrangement.add_part("steering_wheel", p_tub, PartRole::SteeringWheel, { 0.000f, 0.775f,  0.320f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
     bp.arrangement.add_part("shifter_lever",                    p_tub, PartRole::Custom,        {-0.205f, 0.536f,  0.280f}, quat_identity(), 4u, 0u, 1u, kMatFlagNone);
     int32_t p_grpm  = bp.arrangement.add_part("gauge_rpm",      p_tub, PartRole::GaugeNeedle,   { 0.228f, 0.718f,  0.426f}, quat_identity(), 0xFFu, 0u, 1u, kMatFlagNone);
@@ -555,6 +704,19 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
 
     // 1-seater center-drive cockpit (seat X = 0.0, exit +X left = +1.35m)
     bp.arrangement.add_seat("driver",   p_tub, {0.0f, 0.54f, -0.05f}, {1.35f, 0.0f, 0.0f}, true, false);
+    {
+        auto& ik = bp.arrangement.seats[0].ik;
+        ik.configured = true;
+        cstr_copy(ik.anim_clip, sizeof(ik.anim_clip), "Drive_Truck");
+        ik.steering_wheel_part = static_cast<uint8_t>(p_sw);
+        ik.steering_wheel_axis = {0.0f, -0.379f, -0.925f};
+        ik.steering_wheel_radius = 0.148f;
+        ik.left_hand_offset = {0.148f, 0.012f, -0.030f};
+        ik.right_hand_offset = {-0.148f, 0.012f, -0.030f};
+        ik.grip_radius_m = 0.018f;
+        ik.left_foot_offset = {0.16f, 0.34f, 0.64f};
+        ik.right_foot_offset = {-0.16f, 0.34f, 0.64f};
+    }
     bp.arrangement.add_camera("chase",  p_tub, {0.0f, 1.45f,  0.00f}, 70.0f, 5.6f, 1.85f, false);
     bp.arrangement.add_camera("cockpit", p_tub, {0.0f, 1.06f, -0.08f}, 78.0f, 0.0f, 0.00f, true);
 
@@ -619,6 +781,44 @@ inline void init_buggy_blueprint(VehicleBlueprint& bp, bool use_custom_wheels = 
     bp.paint.add_area("susp_arms",     0.34f, 0.36f, 0.40f);
     bp.paint.add_area("beadlock_rims", 0.46f, 0.38f, 0.25f);
     bp.paint.add_area("trim_accents",  0.85f, 0.68f, 0.12f);
+
+    // Lightweight sport buggy does not push or saw trees
+    bp.tree_interaction.can_push_trees = false;
+    bp.tree_interaction.cutter.enabled = false;
+
+    // Declarative lighting bank (exact buggy_1seater.qh4m millimeter coordinates)
+    const uint8_t kBeamFlags = kLightEmitWorldLight | kLightEmitBeamCone | kLightEmitLensGlow;
+    const uint8_t kTailFlags = kLightEmitWorldLight | kLightEmitLensGlow;
+    const uint8_t tub_p      = static_cast<uint8_t>(p_tub);
+    const uint8_t bar_p      = static_cast<uint8_t>(p_bar);
+    const uint8_t bar_grp    = bp.arrangement.parts[p_bar].modular_group;
+    bp.lights.add_emitter(tub_p, VfLightCircuit::Headlight, kBeamFlags,
+                          { 0.260f, 0.720f, 1.455f}, {0.0f, -0.14f, 1.0f}, {1.0f, 0.96f, 0.88f},
+                          5.2f, 0.50f, 32.0f, 16.0f, 38.0f, 0.14f, 9.5f, 0.07f, 1.65f);
+    bp.lights.add_emitter(tub_p, VfLightCircuit::Headlight, kBeamFlags,
+                          {-0.260f, 0.720f, 1.455f}, {0.0f, -0.14f, 1.0f}, {1.0f, 0.96f, 0.88f},
+                          5.2f, 0.50f, 32.0f, 16.0f, 38.0f, 0.14f, 9.5f, 0.07f, 1.65f);
+    bp.lights.add_emitter(bar_p, VfLightCircuit::HighBeamBar, kBeamFlags,
+                          { 0.160f, 0.000f, 0.038f}, {0.0f, -0.10f, 1.0f}, {0.94f, 0.98f, 1.0f},
+                          6.6f, 0.65f, 48.0f, 14.0f, 30.0f, 0.14f, 14.0f, 0.09f, 2.10f, 0.0f, bar_grp);
+    bp.lights.add_emitter(bar_p, VfLightCircuit::HighBeamBar, kBeamFlags,
+                          {-0.160f, 0.000f, 0.038f}, {0.0f, -0.10f, 1.0f}, {0.94f, 0.98f, 1.0f},
+                          6.6f, 0.65f, 48.0f, 14.0f, 30.0f, 0.14f, 14.0f, 0.09f, 2.10f, 0.0f, bar_grp);
+    bp.lights.add_emitter(tub_p, VfLightCircuit::Taillight, kTailFlags,
+                          { 0.260f, 0.650f, -1.310f}, {0.0f, -0.12f, -1.0f}, {1.0f, 0.08f, 0.04f},
+                          1.2f, 0.25f, 7.0f, 35.0f, 72.0f, 0.11f);
+    bp.lights.add_emitter(tub_p, VfLightCircuit::Taillight, kTailFlags,
+                          {-0.260f, 0.650f, -1.310f}, {0.0f, -0.12f, -1.0f}, {1.0f, 0.08f, 0.04f},
+                          1.2f, 0.25f, 7.0f, 35.0f, 72.0f, 0.11f);
+    bp.lights.add_emitter(tub_p, VfLightCircuit::BrakeLight, kTailFlags,
+                          { 0.260f, 0.650f, -1.310f}, {0.0f, -0.12f, -1.0f}, {1.0f, 0.06f, 0.03f},
+                          2.8f, 1.10f, 10.5f, 35.0f, 75.0f, 0.15f);
+    bp.lights.add_emitter(tub_p, VfLightCircuit::BrakeLight, kTailFlags,
+                          {-0.260f, 0.650f, -1.310f}, {0.0f, -0.12f, -1.0f}, {1.0f, 0.06f, 0.03f},
+                          2.8f, 1.10f, 10.5f, 35.0f, 75.0f, 0.15f);
+    bp.lights.add_emitter(tub_p, VfLightCircuit::CabDome, kLightEmitNone,
+                          {0.0f, 1.320f, 0.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.92f, 0.78f},
+                          1.0f, 0.55f, 2.2f, 180.0f, 180.0f);
 }
 
 } // namespace dt_vf
