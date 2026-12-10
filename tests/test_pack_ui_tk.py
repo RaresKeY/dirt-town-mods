@@ -109,7 +109,10 @@ def _make_synthetic_mod(
     scope: str = "all_players",
     kind: str = "plugin",
     requires: tuple[str, ...] = (),
+    root_dir: Path | None = None,
 ) -> core.ModPackage:
+    base_dir = root_dir if root_dir is not None else Path(f"/tmp/{mod_id}")
+    dll_name = f"{mod_id.replace('-', '_')}.dll" if kind == "plugin" else ""
     return core.ModPackage(
         id=mod_id,
         name=name,
@@ -118,13 +121,13 @@ def _make_synthetic_mod(
         steam_app_id="5275590",
         steam_build_id="27184849",
         stock_exe_sha256="a" * 64,
-        plugin_dll=Path(f"/tmp/{mod_id}.dll") if kind == "plugin" else None,
-        plugin_dll_name=f"{mod_id}.dll" if kind == "plugin" else "",
+        plugin_dll=(base_dir / dll_name) if kind == "plugin" else None,
+        plugin_dll_name=dll_name,
         abi_version=1,
         default_priority=50,
         conflicts=(),
         providers=(),
-        root_dir=Path(f"/tmp/{mod_id}"),
+        root_dir=base_dir,
         requires=requires,
         kind=kind,
         multiplayer=core.MultiplayerCompat(scope=scope, declared=True),
@@ -503,14 +506,21 @@ class TestPackUITk(unittest.TestCase):
                 self.assertFalse(dlg.set_code("not-a-valid-code"))
                 self.assertEqual(str(dlg.confirm_btn["state"]), "disabled")
 
-                # Generate a real share code if packs.py is available; otherwise test prefix validation.
+                # Generate a real share code from an on-disk mod directory.
                 valid_code = "DTPACK1:eJzLSM3JyQcAA5cBZg"
-                try:
-                    import packs  # type: ignore[import-not-found]
-                    mod = _make_synthetic_mod("vehicle-framework", "Vehicle Framework", scope="all_players")
-                    valid_code = packs.export_share_code("Test", [mod], ["vehicle-framework"]).share_code
-                except ImportError:
-                    pass
+                with tempfile.TemporaryDirectory() as td:
+                    mod_root = Path(td) / "vehicle-framework"
+                    mod_root.mkdir(parents=True)
+                    (mod_root / "mod.json").write_text('{"id": "vehicle-framework"}\n', encoding="utf-8")
+                    (mod_root / "vehicle_framework.dll").write_bytes(_make_win64_dll(b"vehicle-framework"))
+                    try:
+                        import packs  # type: ignore[import-not-found]
+                        mod = _make_synthetic_mod(
+                            "vehicle-framework", "Vehicle Framework", scope="all_players", root_dir=mod_root,
+                        )
+                        valid_code = packs.export_share_code("Test", [mod], ["vehicle-framework"]).share_code
+                    except ImportError:
+                        pass
 
                 # Chat-wrapped multi-line paste is normalized and validated cleanly.
                 wrapped = valid_code[:12] + "\n  " + valid_code[12:]
