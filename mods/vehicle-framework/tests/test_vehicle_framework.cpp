@@ -580,10 +580,11 @@ int main() {
     assert(reload_w.player_owns_blueprint(0, 0u));  // starts_unlocked QH-400 preserved!
     assert(reload_w.player_owns_blueprint(0, 1u));  // starts_unlocked S70 preserved!
 
-    // Fallback RPM without engine-sounds attached keeps cooling fan & RPM gauges active (M5)
+    // Fallback RPM without engine-sounds attached keeps cooling fan & RPM gauges active while seated (M5)
     reload_w.audio.svc = nullptr;
     const uint32_t fb_uid = reload_w.spawn_vehicle(0, "dt_buggy_maverick", {20.0, 10.2, 20.0}, 0.0f, false, false);
     assert(fb_uid != 0u);
+    assert(reload_w.enter_seat(fb_uid, 0, false));
     auto& fb_v = reload_w.vehicles[reload_w.find_vehicle_slot_by_uid(fb_uid)];
     fb_v.controls.throttle = 0.8f;
     for (int f = 0; f < 30; ++f) reload_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &terrain);
@@ -1864,6 +1865,7 @@ int main() {
         // Buggy straight-line cruise -> OffroadTires (no track audio!) and zero false lateral skid
         const uint32_t bu = cw.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.1, 0.0}, 0.0f, true, false);
         assert(bu != 0u);
+        assert(cw.enter_seat(bu, 0, false));
         const int32_t bslot = cw.find_vehicle_slot_by_uid(bu);
         assert(bslot >= 0 && cw.vehicles[bslot].audio_voice_handle != 0u);
         cw.vehicles[bslot].controls.throttle = 0.85f;
@@ -1887,6 +1889,8 @@ int main() {
         // S70 Skidsteer defaults to HeavyTires on wheels, then live-swaps cleanly to SteelTracks (dozer) & RubberTracks (bandvagn)!
         const uint32_t su = cw.spawn_vehicle(0, "dt_skidsteer_compact", {25.0, 10.1, 0.0}, 0.0f, true, false);
         assert(su != 0u);
+        assert(cw.exit_seat(bu, 0, false));
+        assert(cw.enter_seat(su, 0, false));
         const int32_t sslot = cw.find_vehicle_slot_by_uid(su);
         assert(sslot >= 0 && cw.vehicles[sslot].audio_voice_handle != 0u);
         uint32_t sv_slot = 0u, sv_gen = 0u;
@@ -3015,6 +3019,7 @@ int main() {
         assert(et_v.audio_voice_handle != 0u && !dt_vf::VehicleAudioBridge::is_external_handle(et_v.audio_voice_handle));
         assert(local_pool.count_in_use_voices() == 3u);
 
+        assert(emb_w.enter_seat(eb_u, 0, false));
         assert(emb_w.enter_seat(es_u, 0, false));
         eb_v.controls.throttle = 0.85f;
         es_v.controls.throttle = 0.65f;
@@ -3022,6 +3027,7 @@ int main() {
         for (int f = 0; f < 45; ++f) emb_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_emb);
         assert(eb_v.current_rpm > 2400.0f && es_v.current_rpm > 1100.0f && et_v.current_rpm > 750.0f);
         assert(emb_w.exit_seat(es_u, 0, false));
+        assert(emb_w.exit_seat(eb_u, 0, false));
 
         // Now attach optional external stock-bank fallback (g_test_eng_api) and verify unknown stock profile falls back!
         emb_w.audio.attach_service(&g_test_eng_api);
@@ -4650,6 +4656,7 @@ int main() {
             MockTerrain flat34r{10.0f, 0.0f, -50.0f};
             const uint32_t su = rw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.1, 0.0}, 0.0f, false, false);
             const uint32_t bu = rw.spawn_vehicle(0, "dt_buggy_maverick", {10.0, 10.1, 0.0}, 0.0f, false, false);
+            assert(rw.enter_seat(bu, 0, false));
             auto& vs = rw.vehicles[rw.find_vehicle_slot_by_uid(su)];
             auto& vb = rw.vehicles[rw.find_vehicle_slot_by_uid(bu)];
 
@@ -4813,6 +4820,334 @@ int main() {
         }
 
         std::printf("[PASS] Wave 0+5 VFSV v3/v2, 16p MP fidelity, Host attachment economy, render-rate interp, Baja 15.5psi BoostNorm & 4-veh SFX/cab LPF\n");
+    }
+
+    // 41) Vanilla-Matched Seat-Driven Engine Start/Stop: Cold Spawn, Seat Enter/Exit Coast-Down,
+    //     Flood Shutdown, Render/Light/Cab-Display State & 16-Player Remote Replication
+    {
+        struct EngExitSpy {
+            dt_eng_mod::EngineVoicePool pool{};
+            uint32_t start_shots[dt_eng_mod::kMaxEngineVoices + 1u]{};
+            uint32_t stop_shots[dt_eng_mod::kMaxEngineVoices + 1u]{};
+            DtEngineVoiceInput last_in[dt_eng_mod::kMaxEngineVoices + 1u]{};
+            uint32_t update_cnt[dt_eng_mod::kMaxEngineVoices + 1u]{};
+        };
+        static EngExitSpy g_ee_local{};
+        static EngExitSpy g_ee_remote{};
+        g_ee_local = EngExitSpy{};
+        g_ee_remote = EngExitSpy{};
+        g_ee_local.pool.init_builtin_profiles();
+        g_ee_remote.pool.init_builtin_profiles();
+
+        static int16_t ee_tone[4800]{};
+        for (uint32_t i = 0u; i < 4800u; ++i) {
+            ee_tone[i] = static_cast<int16_t>(10000.0 * std::sin(2.0 * 3.14159265 * 140.0 * static_cast<double>(i) / 48000.0));
+        }
+        dt_eng_mod::EngineWavBank ee_bank{};
+        ee_bank.idle_ext = {ee_tone, 4800u};
+        ee_bank.idle_cab = {ee_tone, 4800u};
+        ee_bank.mid_ext  = {ee_tone, 4800u};
+        ee_bank.mid_cab  = {ee_tone, 4800u};
+        ee_bank.high_ext = {ee_tone, 4800u};
+        ee_bank.high_cab = {ee_tone, 4800u};
+        ee_bank.start_shot = {ee_tone, 2400u};
+        ee_bank.stop_shot  = {ee_tone, 2400u};
+        ee_bank.loaded = true;
+        for (uint32_t p = 0u; p < g_ee_local.pool.profile_count; ++p) {
+            g_ee_local.pool.profiles[p].bank = ee_bank;
+            g_ee_local.pool.profiles[p].load_state = dt_eng_mod::kBankLoaded;
+            g_ee_remote.pool.profiles[p].bank = ee_bank;
+            g_ee_remote.pool.profiles[p].load_state = dt_eng_mod::kBankLoaded;
+        }
+        g_ee_local.pool.register_custom_profile("skidsteer_diesel_i4", "s70", dt_vf::kSkidSteerDieselI4Config, &ee_bank);
+        g_ee_local.pool.register_custom_profile("tx240_diesel_i6", "tx", dt_vf::kTx240DieselI6Config, &ee_bank);
+        g_ee_remote.pool.register_custom_profile("skidsteer_diesel_i4", "s70", dt_vf::kSkidSteerDieselI4Config, &ee_bank);
+        g_ee_remote.pool.register_custom_profile("tx240_diesel_i6", "tx", dt_vf::kTx240DieselI6Config, &ee_bank);
+
+        auto bind_spy_api = [](EngExitSpy* spy, DtEngineSoundsApi& api) {
+            api = DtEngineSoundsApi{};
+            api.api_version = DT_ENGINE_SOUNDS_API_VERSION;
+            api.struct_size = sizeof(DtEngineSoundsApi);
+            if (spy == &g_ee_local) {
+                api.acquire_voice = [](const char* id) { return g_ee_local.pool.acquire_voice(id); };
+                api.release_voice = [](uint32_t h) { g_ee_local.pool.release_voice(h); };
+                api.set_voice_profile = [](uint32_t h, const char* id) -> uint8_t { return g_ee_local.pool.set_voice_profile(h, id) ? 1u : 0u; };
+                api.update_voice = [](uint32_t h, const DtEngineVoiceInput* in) {
+                    if (!in) return;
+                    uint32_t slot = 0u, gen = 0u;
+                    if (dt_eng_mod::EngineVoicePool::decode_handle(h, slot, gen)) {
+                        g_ee_local.last_in[slot] = *in;
+                        ++g_ee_local.update_cnt[slot];
+                    }
+                    g_ee_local.pool.update_voice(h, *in);
+                };
+                api.trigger_oneshot = [](uint32_t h, uint32_t k, float s) {
+                    uint32_t slot = 0u, gen = 0u;
+                    if (dt_eng_mod::EngineVoicePool::decode_handle(h, slot, gen)) {
+                        if (k == DT_ENG_SHOT_START) ++g_ee_local.start_shots[slot];
+                        if (k == DT_ENG_SHOT_STOP)  ++g_ee_local.stop_shots[slot];
+                    }
+                    g_ee_local.pool.trigger_oneshot(h, k, s);
+                };
+                api.get_voice_telemetry = [](uint32_t h, DtEngineVoiceTelemetry* o) -> uint8_t {
+                    return (o && g_ee_local.pool.get_voice_telemetry(h, *o)) ? 1u : 0u;
+                };
+            } else {
+                api.acquire_voice = [](const char* id) { return g_ee_remote.pool.acquire_voice(id); };
+                api.release_voice = [](uint32_t h) { g_ee_remote.pool.release_voice(h); };
+                api.set_voice_profile = [](uint32_t h, const char* id) -> uint8_t { return g_ee_remote.pool.set_voice_profile(h, id) ? 1u : 0u; };
+                api.update_voice = [](uint32_t h, const DtEngineVoiceInput* in) {
+                    if (!in) return;
+                    uint32_t slot = 0u, gen = 0u;
+                    if (dt_eng_mod::EngineVoicePool::decode_handle(h, slot, gen)) {
+                        g_ee_remote.last_in[slot] = *in;
+                        ++g_ee_remote.update_cnt[slot];
+                    }
+                    g_ee_remote.pool.update_voice(h, *in);
+                };
+                api.trigger_oneshot = [](uint32_t h, uint32_t k, float s) {
+                    uint32_t slot = 0u, gen = 0u;
+                    if (dt_eng_mod::EngineVoicePool::decode_handle(h, slot, gen)) {
+                        if (k == DT_ENG_SHOT_START) ++g_ee_remote.start_shots[slot];
+                        if (k == DT_ENG_SHOT_STOP)  ++g_ee_remote.stop_shots[slot];
+                    }
+                    g_ee_remote.pool.trigger_oneshot(h, k, s);
+                };
+                api.get_voice_telemetry = [](uint32_t h, DtEngineVoiceTelemetry* o) -> uint8_t {
+                    return (o && g_ee_remote.pool.get_voice_telemetry(h, *o)) ? 1u : 0u;
+                };
+            }
+        };
+
+        static DtEngineSoundsApi ee_api_l{}, ee_api_r{};
+        bind_spy_api(&g_ee_local, ee_api_l);
+        bind_spy_api(&g_ee_remote, ee_api_r);
+
+        // 41a. Cold spawn, seat enter -> start, seat exit -> immediate stop + smooth RPM coast to 0, silence check
+        {
+            auto ew = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            ew->init_defaults();
+            ew->audio.attach_local_service(&ee_api_l);
+            MockTerrain dry_t{10.0f, 0.0f, -50.0f};
+
+            const uint32_t bu = ew->spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.1, 0.0}, 0.0f, false, false);
+            const uint32_t su = ew->spawn_vehicle(0, "dt_skidsteer_compact", {8.0, 10.1, 0.0}, 0.0f, false, false);
+            assert(bu != 0u && su != 0u);
+            auto& bv = ew->vehicles[ew->find_vehicle_slot_by_uid(bu)];
+            auto& sv = ew->vehicles[ew->find_vehicle_slot_by_uid(su)];
+            const auto& bbp = ew->blueprints[bv.blueprint_idx];
+            const auto& sbp = ew->blueprints[sv.blueprint_idx];
+            uint32_t bslot = 0u, bgen = 0u, sslot = 0u, sgen = 0u;
+            assert(dt_eng_mod::EngineVoicePool::decode_handle(bv.audio_voice_handle, bslot, bgen));
+            assert(dt_eng_mod::EngineVoicePool::decode_handle(sv.audio_voice_handle, sslot, sgen));
+
+            // Immediately upon spawn (unoccupied): cold, silent, ZERO start shots, net_flags bit 0 == 0!
+            assert(!bv.engine_running && !sv.engine_running);
+            assert((bv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert((sv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert(bv.current_rpm == 0.0f && sv.current_rpm == 0.0f);
+            assert(g_ee_local.start_shots[bslot] == 0u && g_ee_local.stop_shots[bslot] == 0u);
+            assert(g_ee_local.start_shots[sslot] == 0u && g_ee_local.stop_shots[sslot] == 0u);
+            assert(!g_ee_local.pool.has_active_output());
+
+            // Step 30 ticks while unoccupied -> remains cold and silent; render/light/dash see engine_running == 0!
+            for (int f = 0; f < 30; ++f) ew->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(!bv.engine_running && !sv.engine_running);
+            assert(g_ee_local.last_in[bslot].running_hint == 0u);
+            assert(g_ee_local.last_in[sslot].running_hint == 0u);
+            assert(bv.current_rpm == 0.0f && sv.current_rpm == 0.0f);
+            assert(!g_ee_local.pool.voices[bslot].sim.running && g_ee_local.pool.voices[bslot].mixer.crank_env == 0.0f);
+            assert(!g_ee_local.pool.has_active_output());
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(bv, bbp, false, 0.5f).engine_running == 0u);
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(sv, sbp, false, 0.5f).engine_running == 0u);
+            assert(dt_vf_gpu::compute_baja_cab_display_uniform(bv, bbp, 2.0f, 0.5f, 30u).disp3[2] == 0.0f);
+            assert(dt_vf_gpu::compute_s70_cab_display_uniform(sv, sbp, 0.0f, 1.39f, 0.5f, 30u).disp3[2] == 0.0f);
+
+            // Enter Buggy seat -> engine starts cleanly, fires DT_ENG_SHOT_START ONCE, sets net_flags bit 0!
+            assert(ew->enter_seat(bu, 0, false));
+            assert(bv.engine_running && (bv.net_flags & dt_vf::kVfStateFlagRunning) != 0u);
+            assert(g_ee_local.start_shots[bslot] == 1u && g_ee_local.stop_shots[bslot] == 0u);
+            for (int f = 0; f < 30; ++f) ew->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(g_ee_local.start_shots[bslot] == 1u); // Never double-fired!
+            assert(g_ee_local.last_in[bslot].running_hint == 1u);
+            assert(bv.current_rpm >= bbp.idle_rpm * 0.90f);
+            assert(g_ee_local.pool.voices[bslot].sim.running);
+            assert(g_ee_local.pool.voices[bslot].mixer.crank_env > 0.50f);
+            assert(g_ee_local.pool.has_active_output());
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(bv, bbp, true, 0.5f).engine_running == 1u);
+            assert(dt_vf_gpu::compute_baja_cab_display_uniform(bv, bbp, 2.0f, 0.5f, 60u).disp3[2] == 1.0f);
+            // Unoccupied S70 stays cold & silent alongside running Buggy!
+            assert(!sv.engine_running && sv.current_rpm == 0.0f && g_ee_local.start_shots[sslot] == 0u);
+
+            // Exit Buggy seat -> engine immediately turns OFF, fires DT_ENG_SHOT_STOP ONCE, clears net_flags bit 0,
+            // and coasts RPM smoothly down to 0 and full silence!
+            const float rpm_before_exit = bv.current_rpm;
+            assert(ew->exit_seat(bu, 0, false));
+            assert(!bv.engine_running && (bv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert(g_ee_local.stop_shots[bslot] == 1u);
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(bv, bbp, false, 0.5f).engine_running == 0u);
+            assert(dt_vf_gpu::compute_baja_cab_display_uniform(bv, bbp, 2.0f, 0.5f, 61u).disp3[2] == 0.0f);
+
+            ew->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(g_ee_local.last_in[bslot].running_hint == 0u);
+            assert(bv.current_rpm > 100.0f && bv.current_rpm < rpm_before_exit); // Smooth coast, not instant snap!
+            float prev_rpm = bv.current_rpm;
+            for (int f = 0; f < 180; ++f) {
+                ew->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+                assert(bv.current_rpm <= prev_rpm + 1e-3f); // Monotonic smooth coast-down!
+                prev_rpm = bv.current_rpm;
+            }
+            assert(g_ee_local.stop_shots[bslot] == 1u); // Never double-fired!
+            assert(bv.current_rpm == 0.0f);
+            assert(!g_ee_local.pool.voices[bslot].sim.running);
+            assert(g_ee_local.pool.voices[bslot].mixer.crank_env <= 0.001f);
+            // Render audio blocks to drain stop_shot & LoopVoice smooth fade-out -> total silence!
+            float ml[1024]{}, mr[1024]{};
+            for (int b = 0; b < 8; ++b) g_ee_local.pool.mix_float_stereo(ml, mr, 1024u);
+            assert(!g_ee_local.pool.has_active_output());
+
+            // Re-enter seat -> cleanly cranks/starts again!
+            assert(ew->enter_seat(bu, 0, false));
+            assert(bv.engine_running && g_ee_local.start_shots[bslot] == 2u);
+            for (int f = 0; f < 25; ++f) ew->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(bv.current_rpm >= bbp.idle_rpm * 0.90f && g_ee_local.pool.voices[bslot].sim.running);
+
+            // 41b. Flooding while seated shuts engine OFF cleanly and coasts RPM down to 0!
+            MockTerrain flood_t{10.0f, 0.0f, 15.0f}; // Water at Y=15m submerges intake!
+            for (int f = 0; f < 180; ++f) ew->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flood_t);
+            assert(bv.engine_flooded);
+            assert(!bv.engine_running && (bv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert(g_ee_local.last_in[bslot].running_hint == 0u);
+            assert(g_ee_local.stop_shots[bslot] == 2u);
+            assert(bv.current_rpm == 0.0f);
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(bv, bbp, true, 0.5f).engine_running == 0u);
+            assert(dt_vf_gpu::compute_baja_cab_display_uniform(bv, bbp, 2.0f, 0.5f, 300u).disp3[2] == 0.0f);
+
+            // Exiting and re-entering while STILL flooded MUST NOT restart engine or fire DT_ENG_SHOT_START!
+            assert(ew->exit_seat(bu, 0, false));
+            assert(ew->enter_seat(bu, 0, false));
+            assert(!bv.engine_running && g_ee_local.start_shots[bslot] == 2u);
+            assert((bv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+
+            // 41c. Fallback no-audio path also starts cold and coasts smoothly down to 0 on exit!
+            auto fw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            fw->init_defaults();
+            const uint32_t fu = fw->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.1, 0.0}, 0.0f, false, false);
+            auto& fv = fw->vehicles[fw->find_vehicle_slot_by_uid(fu)];
+            assert(!fv.engine_running && fv.current_rpm == 0.0f);
+            for (int f = 0; f < 20; ++f) fw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(!fv.engine_running && fv.current_rpm == 0.0f);
+            assert(fw->enter_seat(fu, 0, false));
+            for (int f = 0; f < 40; ++f) fw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(fv.engine_running && fv.current_rpm > 850.0f);
+            assert(fw->exit_seat(fu, 0, false));
+            assert(!fv.engine_running);
+            fw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(fv.current_rpm > 100.0f); // Smooth coast, not instant snap!
+            for (int f = 0; f < 180; ++f) fw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &dry_t);
+            assert(fv.current_rpm == 0.0f);
+        }
+
+        // 41d. 16-Player Remote Replication: net_flags bit 0, remote start/stop shots, render state & late-join snapshot
+        {
+            g_ee_local = EngExitSpy{};
+            g_ee_remote = EngExitSpy{};
+            g_ee_local.pool.init_builtin_profiles();
+            g_ee_remote.pool.init_builtin_profiles();
+            for (uint32_t p = 0u; p < g_ee_local.pool.profile_count; ++p) {
+                g_ee_local.pool.profiles[p].bank = ee_bank;
+                g_ee_local.pool.profiles[p].load_state = dt_eng_mod::kBankLoaded;
+                g_ee_remote.pool.profiles[p].bank = ee_bank;
+                g_ee_remote.pool.profiles[p].load_state = dt_eng_mod::kBankLoaded;
+            }
+            auto host = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            auto peer5 = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            auto late9 = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            host->init_defaults(); peer5->init_defaults(); late9->init_defaults();
+            host->local_player_slot = 0; peer5->local_player_slot = 5; late9->local_player_slot = 9;
+            host->audio.attach_local_service(&ee_api_l);
+            peer5->audio.attach_local_service(&ee_api_r);
+
+            NetHub hub41{};
+            hub41.star_only = true;
+            hub41.peers = {{0, host.get()}, {5, peer5.get()}};
+            HubSender hs0{&hub41, 0}, hs5{&hub41, 5}, hs9{&hub41, 9};
+            host->net_send_fn = &hub_send_fn; host->net_send_ctx = &hs0;
+            peer5->net_send_fn = &hub_send_fn; peer5->net_send_ctx = &hs5;
+            late9->net_send_fn = &hub_send_fn; late9->net_send_ctx = &hs9;
+
+            MockTerrain mp_t{10.0f, 0.0f, -50.0f};
+            const uint32_t hu = host->spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.1, 0.0}, 0.0f, false, true);
+            assert(hu != 0u && peer5->find_vehicle_slot_by_uid(hu) >= 0);
+            auto& hv = host->vehicles[host->find_vehicle_slot_by_uid(hu)];
+            auto& pv = peer5->vehicles[peer5->find_vehicle_slot_by_uid(hu)];
+            const auto& pbp = peer5->blueprints[pv.blueprint_idx];
+            uint32_t pslot = 0u, pgen = 0u;
+            assert(dt_eng_mod::EngineVoicePool::decode_handle(pv.audio_voice_handle, pslot, pgen));
+
+            // Both Host and remote Peer 5 start cold & silent with net_flags bit 0 == 0!
+            for (int f = 0; f < 10; ++f) {
+                host->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+                peer5->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+            }
+            assert(!hv.engine_running && !pv.engine_running);
+            assert((pv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert(g_ee_remote.last_in[pslot].running_hint == 0u);
+            assert(g_ee_remote.start_shots[pslot] == 0u && g_ee_remote.stop_shots[pslot] == 0u);
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(pv, pbp, false, 0.5f).engine_running == 0u);
+
+            // Host enters seat -> 0xF4 replicates net_flags bit 0 == 1 -> remote Peer 5 hears start & sees running!
+            assert(host->enter_seat(hu, 0, true));
+            for (int f = 0; f < 20; ++f) {
+                host->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+                peer5->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+            }
+            assert(hv.engine_running && pv.engine_running);
+            assert((pv.net_flags & dt_vf::kVfStateFlagRunning) != 0u);
+            assert(g_ee_remote.start_shots[pslot] == 1u && g_ee_remote.stop_shots[pslot] == 0u);
+            assert(g_ee_remote.last_in[pslot].running_hint == 1u);
+            assert(pv.current_rpm >= pbp.idle_rpm * 0.90f);
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(pv, pbp, false, 0.5f).engine_running == 1u);
+
+            // Late-join Peer 9 requests snapshot while Host is seated -> sees engine_running == true!
+            hub41.peers.push_back({9, late9.get()});
+            late9->request_full_sync_from_host();
+            assert(late9->find_vehicle_slot_by_uid(hu) >= 0);
+            const auto& lv = late9->vehicles[late9->find_vehicle_slot_by_uid(hu)];
+            assert(lv.engine_running && (lv.net_flags & dt_vf::kVfStateFlagRunning) != 0u);
+
+            // Host exits seat -> Peer 5 receives shutdown, clears net_flags bit 0, fires stop ONCE & coasts to 0!
+            assert(host->exit_seat(hu, 0, true));
+            for (int f = 0; f < 180; ++f) {
+                host->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+                peer5->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+            }
+            assert(!hv.engine_running && !pv.engine_running);
+            assert((pv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert(g_ee_remote.stop_shots[pslot] == 1u);
+            assert(g_ee_remote.last_in[pslot].running_hint == 0u);
+            assert(pv.current_rpm == 0.0f);
+            assert(dt_vf_gpu::build_vehicle_light_eval_input(pv, pbp, false, 0.5f).engine_running == 0u);
+
+            // Non-owner Peer 5 enters Host's vehicle, drives, then exits -> BOTH peers start & stop cleanly!
+            assert(peer5->enter_seat(hu, 5, true));
+            for (int f = 0; f < 20; ++f) {
+                peer5->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+                host->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+            }
+            assert(pv.engine_running && hv.engine_running);
+            assert((hv.net_flags & dt_vf::kVfStateFlagRunning) != 0u);
+            assert(peer5->exit_seat(hu, 5, true));
+            for (int f = 0; f < 180; ++f) {
+                peer5->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+                host->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &mp_t);
+            }
+            assert(!pv.engine_running && !hv.engine_running);
+            assert((hv.net_flags & dt_vf::kVfStateFlagRunning) == 0u && (pv.net_flags & dt_vf::kVfStateFlagRunning) == 0u);
+            assert(hv.current_rpm == 0.0f && pv.current_rpm == 0.0f);
+        }
+
+        std::printf("[PASS] Vanilla-matched seat-driven engine start/stop, cold spawn, flood shutoff, smooth coast-down & 16p replication\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

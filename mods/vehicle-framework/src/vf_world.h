@@ -92,6 +92,8 @@ struct VehicleInstance {
     float current_speed_mps;
     bool cab_camera;
     bool engine_flooded;
+    bool engine_running;             /* True iff ground engine is running (local: seat occupied && !flooded; remote: net_flags & 1) */
+    uint8_t prev_engine_running;     /* Previous running state for clean DT_ENG_SHOT_START / DT_ENG_SHOT_STOP edge triggers */
     uint8_t adopted_from_disconnect; /* 1 = quota-exempt orphan adopted by Host on peer disconnect */
     uint16_t config_seq;             /* Monotonic config sequence for 0xF3 ordering */
     uint8_t light_mode;              /* 0=Off, 1=WorkLights, 2=WorkLights+Beacon */
@@ -212,6 +214,19 @@ struct VehicleInstance {
         is_sleeping = 0u;
         sleep_timer_s = 0.0f;
         sleep_terrain_probe_div = 0u;
+    }
+
+    /* True iff the driver seat (seat 0) is occupied by any player (local or remote). */
+    bool is_seat_occupied() const {
+        return auth.driver_slot >= 0;
+    }
+
+    /* Desired engine running state for ground vehicles:
+     *   - local_auth: driver seat occupied AND not flooded
+     *   - remote proxy: replicated kVfStateFlagRunning (net_flags bit 0) AND not flooded */
+    bool compute_engine_running(bool local_auth) const {
+        if (engine_flooded) return false;
+        return local_auth ? is_seat_occupied() : ((net_flags & kVfStateFlagRunning) != 0u);
     }
 
     void snap_render_pose() {
@@ -1149,8 +1164,14 @@ struct VehicleFrameworkWorld {
         constexpr uint32_t kPktAct = static_cast<uint32_t>(sizeof(pkt.actuators) / sizeof(pkt.actuators[0]));
         for (uint32_t a = 0u; a < kPktAct && a < kMaxActuators; ++a) pkt.actuators[a] = v.anim.actuator_val[a];
         pkt.gear = v.controls.reverse_gear ? 3u : (v.controls.low_range ? 1u : 2u);
+        const bool is_local_ctrl = (controller == local_player_slot);
+        const bool is_ext = (bp.undercarriage.locomotion_kind == DT_VF_LOCO_EXTERNAL);
+        const bool running_flag = is_ext
+            ? (!v.engine_flooded && (v.current_rpm > 50.0f || v.auth.driver_slot >= 0))
+            : v.compute_engine_running(is_local_ctrl);
         pkt.flags = (v.cab_camera ? kVfStateFlagCabCam : 0u)
-                  | (v.engine_flooded ? kVfStateFlagFlooded : kVfStateFlagRunning)
+                  | (v.engine_flooded ? kVfStateFlagFlooded : 0u)
+                  | (running_flag ? kVfStateFlagRunning : 0u)
                   | (is_snapshot ? kVfStateFlagSnapshot : 0u);
         pkt.op_packed_bits = pack_operator_bits(v.op, v.chain.winch_attached != 0u);
 
@@ -1335,9 +1356,21 @@ struct VehicleFrameworkWorld {
         if (bp.engine_profile_id[0] != '\0') {
             v.audio_voice_handle = audio.acquire(bp.engine_profile_id);
             if (v.audio_voice_handle != 0u) {
-                audio.trigger(v.audio_voice_handle, DT_ENG_SHOT_START, 0.85f);
+                // Unoccupied spawned/restored ground vehicles start cold and silent (matching vanilla Dirt Town).
+                DtEngineVoiceInput cold_in{};
+                cold_in.dt = 1.0f / 60.0f;
+                cold_in.world_pos[0] = static_cast<float>(v.pos.x);
+                cold_in.world_pos[1] = static_cast<float>(v.pos.y);
+                cold_in.world_pos[2] = static_cast<float>(v.pos.z);
+                cold_in.running_hint = 0u;
+                cold_in.active = 1u;
+                cold_in.contact_kind = infer_engine_contact_kind(v.undercarriage, bp.default_contact_kind);
+                audio.update(v.audio_voice_handle, cold_in);
             }
         }
+        v.engine_running = false;
+        v.prev_engine_running = 0u;
+        v.current_rpm = 0.0f;
         if (broadcast_net) emit_spawn_packet(v, true);
         return v.instance_uid;
     }
@@ -1691,6 +1724,22 @@ struct VehicleFrameworkWorld {
         return true;
     }
 
+    /* Update a ground vehicle's engine_running state and fire DT_ENG_SHOT_START / DT_ENG_SHOT_STOP once on edges. */
+    void sync_vehicle_engine_running_edge(VehicleInstance& v, bool want_running) {
+        v.engine_running = want_running;
+        const uint8_t next_run = want_running ? 1u : 0u;
+        if (next_run != v.prev_engine_running) {
+            v.prev_engine_running = next_run;
+            if (v.audio_voice_handle != 0u) {
+                audio.trigger(v.audio_voice_handle,
+                              want_running ? DT_ENG_SHOT_START : DT_ENG_SHOT_STOP,
+                              0.85f);
+            }
+            // Promptly broadcast updated kVfStateFlagRunning on the next 0xF4 tick.
+            v.mp_send_accum_s = 1.0f / 30.0f;
+        }
+    }
+
     /* Multi-seat boarding: seat 0 = driver/pilot, seats 1..3 = passengers. Returns seat index or -1. */
     int32_t enter_seat_ex(uint32_t uid, int32_t player_slot, int32_t preferred_seat = -1, bool broadcast_net = true) {
         const int32_t slot = find_vehicle_slot_by_uid(uid);
@@ -1717,6 +1766,18 @@ struct VehicleFrameworkWorld {
                 if (v.op.lap_bar_up_target != 0u) v.sfx_oneshot_mask |= kSfxEvtLapBarLatch;
                 v.op.lap_bar_up_target = 0u;
             }
+            if (bp.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
+                const bool local_auth = (v.auth.active_controller() == local_player_slot);
+                const bool want_run = v.compute_engine_running(local_auth);
+                if (local_auth) {
+                    if (want_run) v.net_flags |= kVfStateFlagRunning;
+                    else v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+                }
+                sync_vehicle_engine_running_edge(v, want_run);
+            }
+        } else if (prev_seat == 0 && assigned != 0 && bp.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
+            v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+            sync_vehicle_engine_running_edge(v, false);
         }
         if (broadcast_net && assigned != prev_seat) emit_ownership_packet(v);
         return assigned;
@@ -1746,6 +1807,10 @@ struct VehicleFrameworkWorld {
             if (bp.meta.has_cap(kCapDepthHold)) {
                 v.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Off);
                 v.trencher.depth_hold_enabled = 0u;
+            }
+            if (bp.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
+                v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+                sync_vehicle_engine_running_edge(v, false);
             }
         }
         if (bp.ext_seat && prev_seat >= 0) bp.ext_seat(v.instance_uid, static_cast<uint32_t>(prev_seat), -1, bp.ext_user_data);
@@ -1793,7 +1858,14 @@ struct VehicleFrameworkWorld {
             const int32_t seat_idx = v.auth.find_player_seat(slot);
             if (seat_idx >= 0) {
                 v.auth.try_exit_seat(slot);
-                if (seat_idx == 0) v.controls = DriveControls{};
+                if (seat_idx == 0) {
+                    v.controls = DriveControls{};
+                    if (v.blueprint_idx < blueprint_count
+                        && blueprints[v.blueprint_idx].undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
+                        v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+                        sync_vehicle_engine_running_edge(v, false);
+                    }
+                }
                 if (v.blueprint_idx < blueprint_count && blueprints[v.blueprint_idx].ext_seat) {
                     blueprints[v.blueprint_idx].ext_seat(
                         v.instance_uid, static_cast<uint32_t>(seat_idx), -1,
@@ -1977,6 +2049,15 @@ struct VehicleFrameworkWorld {
                 v.cab_camera = false;
             }
             v.engine_flooded = (pkt.flags & kVfStateFlagFlooded) != 0u;
+            if (bp.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
+                const bool rem_run = v.compute_engine_running(false);
+                if (is_snapshot) {
+                    v.engine_running = rem_run;
+                    v.prev_engine_running = rem_run ? 1u : 0u;
+                } else {
+                    sync_vehicle_engine_running_edge(v, rem_run);
+                }
+            }
             constexpr uint32_t kPktAct = static_cast<uint32_t>(sizeof(pkt.actuators) / sizeof(pkt.actuators[0]));
             for (uint32_t a = 0u; a < kMaxActuators; ++a) {
                 if (a < kPktAct && a < bp.anim_rig.actuator_count) {
@@ -2145,6 +2226,20 @@ struct VehicleFrameworkWorld {
             if (res != OwnershipApplyResult::Rejected) {
                 if (prev_seats[0] != v.auth.seat_occupants[0]) {
                     v.controls = DriveControls{};
+                    if (bp.undercarriage.locomotion_kind != DT_VF_LOCO_EXTERNAL) {
+                        const bool local_auth = (v.auth.active_controller() == local_player_slot);
+                        if (local_auth) {
+                            const bool want_run = v.compute_engine_running(true);
+                            if (want_run) v.net_flags |= kVfStateFlagRunning;
+                            else v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+                            sync_vehicle_engine_running_edge(v, want_run);
+                        } else if (v.auth.driver_slot < 0) {
+                            // Remote driver just exited seat 0: immediately clear local running flag so
+                            // spectators hear shutdown cleanly without waiting for an extra round-trip.
+                            v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+                            sync_vehicle_engine_running_edge(v, false);
+                        }
+                    }
                 }
                 if (bp.ext_seat) {
                     for (uint32_t s = 0; s < seat_cap; ++s) {
@@ -3534,12 +3629,19 @@ struct VehicleFrameworkWorld {
             const float tool_thr = tool_load * clampf(pta.tool_throttle_weight, 0.0f, 1.0f);
             const float eff_audio_thr = clampf(maxf(maxf(eff_ctrl.throttle, steer_thr), maxf(hyd_thr, tool_thr)), 0.0f, 1.0f);
 
+            const bool want_engine_running = v.compute_engine_running(local_auth);
+            if (local_auth) {
+                if (want_engine_running) v.net_flags |= kVfStateFlagRunning;
+                else v.net_flags &= static_cast<uint8_t>(~kVfStateFlagRunning);
+            }
+            sync_vehicle_engine_running_edge(v, want_engine_running);
+
             if (v.audio_voice_handle != 0u) {
                 DtEngineVoiceInput ein{};
                 ein.dt = dt;
-                ein.throttle = v.engine_flooded ? 0.0f : eff_audio_thr;
+                ein.throttle = want_engine_running ? eff_audio_thr : 0.0f;
                 ein.brake = local_auth ? eff_ctrl.brake : 0.0f;
-                ein.external_load = combined_load;
+                ein.external_load = want_engine_running ? combined_load : 0.0f;
                 const float contact_spd = (v.was_grounded != 0u)
                     ? maxf(v.current_speed_mps, 0.5f * (absf(loco.wheel_speed_l) + absf(loco.wheel_speed_r)))
                     : v.current_speed_mps;
@@ -3553,7 +3655,7 @@ struct VehicleFrameworkWorld {
                 ein.world_pos[0] = static_cast<float>(v.pos.x);
                 ein.world_pos[1] = static_cast<float>(v.pos.y);
                 ein.world_pos[2] = static_cast<float>(v.pos.z);
-                ein.override_rpm = (!local_auth && v.current_rpm > 1.0f) ? v.current_rpm : 0.0f;
+                ein.override_rpm = (!local_auth && want_engine_running && v.current_rpm > 1.0f) ? v.current_rpm : 0.0f;
                 ein.override_speed_mps = contact_spd;
                 if (local_auth) {
                     const bool is_neutral =
@@ -3575,14 +3677,14 @@ struct VehicleFrameworkWorld {
                 }
                 const bool local_player_seated = (v.auth.find_player_seat(local_player_slot) >= 0);
                 ein.cab_camera = (local_player_seated && v.cab_camera) ? 1u : 0u;
-                ein.running_hint = local_auth ? (v.engine_flooded ? 0u : 1u) : ((v.net_flags & 1u) ? 1u : 0u);
+                ein.running_hint = want_engine_running ? 1u : 0u;
                 ein.active = 1u;
                 ein.contact_kind = infer_engine_contact_kind(v.undercarriage, bp.default_contact_kind);
                 audio.update(v.audio_voice_handle, ein);
 
                 DtEngineVoiceTelemetry etel{};
                 if (audio.read_telemetry(v.audio_voice_handle, etel)) {
-                    if (local_auth || v.current_rpm <= 1.0f) v.current_rpm = etel.rpm;
+                    if (local_auth || !want_engine_running || v.current_rpm <= 1.0f) v.current_rpm = etel.rpm;
                     asig.engine_rpm_norm = clampf((v.current_rpm - eff_idle_rpm) / rpm_span, 0.0f, 1.0f);
                     float max_boost = (pta.max_boost_psi > 1.0f) ? pta.max_boost_psi : 15.5f;
                     if (is_buggy && max_boost > 15.5f) max_boost = 15.5f;
@@ -3591,7 +3693,7 @@ struct VehicleFrameworkWorld {
             } else {
                 if (local_auth) {
                     float target_rpm = 0.0f;
-                    if (!v.engine_flooded) {
+                    if (want_engine_running) {
                         if (bp.meta.has_cap(kCapSmartCreep) && pta.engage_rpm > eff_idle_rpm + 50.0f) {
                             const float w_s = eff_audio_thr * eff_audio_thr * (3.0f - 2.0f * eff_audio_thr);
                             const float work_base = lerpf(eff_idle_rpm, pta.engage_rpm, w_s);
@@ -3604,10 +3706,16 @@ struct VehicleFrameworkWorld {
                                                            eff_hyd_load * 0.55f), 0.0f, 1.0f));
                         }
                     }
-                    v.current_rpm = exp_smooth(v.current_rpm, target_rpm, 6.0f, dt);
+                    v.current_rpm = exp_smooth(v.current_rpm, target_rpm, want_engine_running ? 6.0f : 3.6f, dt);
+                    if (!want_engine_running && v.current_rpm < 1.0f) v.current_rpm = 0.0f;
+                } else if (!want_engine_running) {
+                    v.current_rpm = exp_smooth(v.current_rpm, 0.0f, 3.6f, dt);
+                    if (v.current_rpm < 1.0f) v.current_rpm = 0.0f;
                 }
                 asig.engine_rpm_norm = clampf((v.current_rpm - eff_idle_rpm) / rpm_span, 0.0f, 1.0f);
-                asig.boost_norm = clampf(maxf(eff_audio_thr, tool_load) * asig.engine_rpm_norm, 0.0f, 1.0f);
+                asig.boost_norm = want_engine_running
+                    ? clampf(maxf(eff_audio_thr, tool_load) * asig.engine_rpm_norm, 0.0f, 1.0f)
+                    : 0.0f;
             }
             v.last_boost_norm = asig.boost_norm;
             if (pta.has_bov && local_auth && v.audio_voice_handle == 0u

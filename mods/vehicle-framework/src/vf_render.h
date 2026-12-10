@@ -526,6 +526,12 @@ inline float pack_cab_display_flags_and_redline(uint32_t low8_flags, const dt_vf
     return static_cast<float>(packed);
 }
 
+/* Render-side engine running check matching seat-driven local state and replicated net_flags bit 0 remotely. */
+inline bool is_vehicle_engine_running_for_render(const dt_vf::VehicleInstance& v) {
+    if (v.engine_flooded) return false;
+    return v.engine_running || ((v.net_flags & dt_vf::kVfStateFlagRunning) != 0u);
+}
+
 /* Build declarative VfLightEvalInput from live VehicleInstance + VehicleBlueprint state.
  * Shared by vf_render.h (volumetric cones / lens glows) and plugin_main.cpp (Lights_0 collector). */
 inline dt_vf::VfLightEvalInput build_vehicle_light_eval_input(
@@ -538,7 +544,7 @@ inline dt_vf::VfLightEvalInput build_vehicle_light_eval_input(
     in.light_mode = v.op.light_mode;
     in.high_beam_on = (bp.meta.has_cap(dt_vf::kCapRoofLightbar)
                        && ((v.pose.module_mask & 0x04u) != 0u)) ? 1u : 0u;
-    in.engine_running = v.engine_flooded ? 0u : 1u;
+    in.engine_running = is_vehicle_engine_running_for_render(v) ? 1u : 0u;
     in.braking = (v.controls.brake > 0.12f || v.controls.handbrake > 0.50f) ? 1u : 0u;
     in.reversing = (v.controls.reverse_gear != 0u) ? 1u : 0u;
     in.door_open = (bp.meta.has_cap(dt_vf::kCapCabDoor) && v.op.door_open_target != 0u) ? 1u : 0u;
@@ -566,10 +572,12 @@ inline CabDisplayPS compute_s70_cab_display_uniform(
     uint32_t sim_tick
 ) {
     CabDisplayPS u{};
+    const bool eng_on = is_vehicle_engine_running_for_render(v);
     const float rpm_span = dt_vf::maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
     const float rpm_cap  = dt_vf::maxf(bp.redline_rpm * 1.15f, 3200.0f);
     const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, rpm_cap);
-    const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
+    const float rpm_norm = (eng_on || rpm_raw > 1.0f)
+        ? dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f) : 0.0f;
     const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 99.0f);
 
     const bool has_bucket = (v.pose.module_mask & 0x04u) != 0u;
@@ -613,7 +621,7 @@ inline CabDisplayPS compute_s70_cab_display_uniform(
     u.disp2[3] = dt_vf::clampf(0.46f + 0.18f * rpm_norm + 0.14f * hyd_load, 0.25f, 0.88f);
     u.disp3[0] = dt_vf::lerpf(1.18f, 1.48f, dt_vf::clampf(night, 0.0f, 1.0f));
     u.disp3[1] = static_cast<float>(sim_tick) * (1.0f / 60.0f);
-    u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
+    u.disp3[2] = eng_on ? 1.0f : 0.0f;
     u.disp3[3] = aspect_ratio;
     return u;
 }
@@ -634,9 +642,11 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
         : ((panel_mode >= 0.5f) ? kCabPanelTx240Analog : kCabPanelTx240Digital);
     const bool is_digital = (eff_mode < 2.5f);
 
+    const bool eng_on = is_vehicle_engine_running_for_render(v);
     const float rpm_span = dt_vf::maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
     const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, bp.redline_rpm * 1.05f);
-    const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
+    const float rpm_norm = (eng_on || rpm_raw > 1.0f)
+        ? dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f) : 0.0f;
     const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 99.0f);
     const float cut_load = dt_vf::clampf(v.trencher.cut_load_norm, 0.0f, 1.0f);
     const float hyd_load = dt_vf::clampf(
@@ -694,7 +704,7 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
 
     u.disp3[0] = dt_vf::lerpf(1.18f, 1.48f, dt_vf::clampf(night, 0.0f, 1.0f));
     u.disp3[1] = static_cast<float>(sim_tick) * (1.0f / 60.0f);
-    u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
+    u.disp3[2] = eng_on ? 1.0f : 0.0f;
     u.disp3[3] = aspect_ratio;
     return u;
 }
@@ -708,13 +718,15 @@ inline CabDisplayPS compute_baja_cab_display_uniform(
     uint32_t sim_tick
 ) {
     CabDisplayPS u{};
+    const bool eng_on = is_vehicle_engine_running_for_render(v);
     const float idle_rpm = (bp.idle_rpm > 100.0f) ? bp.idle_rpm : 1150.0f;
     const float redline  = (bp.redline_rpm > idle_rpm + 100.0f) ? bp.redline_rpm : 8100.0f;
     const float rpm_span = dt_vf::maxf(100.0f, redline - idle_rpm);
     const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, redline * 1.05f);
-    const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - idle_rpm) / rpm_span, 0.0f, 1.0f);
+    const float rpm_norm = (eng_on || rpm_raw > 1.0f)
+        ? dt_vf::clampf((rpm_raw - idle_rpm) / rpm_span, 0.0f, 1.0f) : 0.0f;
     const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 199.0f);
-    const float boost_norm = v.engine_flooded ? 0.0f : dt_vf::clampf(v.last_boost_norm, 0.0f, 1.0f);
+    const float boost_norm = eng_on ? dt_vf::clampf(v.last_boost_norm, 0.0f, 1.0f) : 0.0f;
     const float tyre_kpa = dt_vf::clampf(v.undercarriage.tyre_pressure_bar * 100.0f, 0.0f, 350.0f);
 
     const bool winch_on = (v.chain.winch_attached != 0u);
@@ -767,7 +779,7 @@ inline CabDisplayPS compute_baja_cab_display_uniform(
     u.disp2[3] = winch_len_m;
     u.disp3[0] = dt_vf::lerpf(1.15f, 1.52f, dt_vf::clampf(night, 0.0f, 1.0f));
     u.disp3[1] = static_cast<float>(sim_tick) * (1.0f / 60.0f);
-    u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
+    u.disp3[2] = eng_on ? 1.0f : 0.0f;
     u.disp3[3] = aspect_ratio;
     return u;
 }
@@ -1866,6 +1878,7 @@ struct VehicleFrameworkRenderer {
                         if (far_lod && is_interior) continue;
 
                         LightPS lp = veh_light;
+                        const bool eng_on = is_vehicle_engine_running_for_render(v);
                         if (ch.bucket == dt_vf_mesh::BUCKET_LAMP) {
                             const bool is_beacon = (ch.part_id < bp.arrangement.part_count)
                                 && ((bp.arrangement.parts[ch.part_id].material_flags & dt_vf::kMatFlagEmissiveBeacon) != 0u);
@@ -1882,7 +1895,7 @@ struct VehicleFrameworkRenderer {
                                 lp.mach_param[2] = (v.op.roof_lightbar_on != 0u) ? dt_vf::lerpf(1.65f, 3.10f, night) : 0.0f;
                             } else if (is_interior_lamp) {
                                 // Keep cab interior lamps/rocker backlights softly illuminated whenever engine is running!
-                                lp.mach_param[2] = (!v.engine_flooded) ? dt_vf::lerpf(0.75f, 1.35f, night) : 0.0f;
+                                lp.mach_param[2] = eng_on ? dt_vf::lerpf(0.75f, 1.35f, night) : 0.0f;
                             } else {
                                 lp.mach_param[2] = (v.light_mode >= 1u) ? dt_vf::lerpf(1.35f, 2.65f, night) : 0.0f;
                             }
@@ -1890,7 +1903,7 @@ struct VehicleFrameworkRenderer {
                             // Subtle backlit night readability for physical PartRole::GaugeNeedle (e.g. Baja p5/p6)
                             const bool is_gauge_needle = (ch.part_id < bp.arrangement.part_count)
                                 && (bp.arrangement.parts[ch.part_id].role == dt_vf::PartRole::GaugeNeedle);
-                            if (is_gauge_needle && (!v.engine_flooded || v.op.light_mode >= 1u)) {
+                            if (is_gauge_needle && (eng_on || v.op.light_mode >= 1u)) {
                                 const float l_boost = (v.op.light_mode >= 1u) ? 1.25f : 0.85f;
                                 lp.mach_param[2] = dt_vf::lerpf(0.14f, 0.52f, night) * l_boost;
                             }
