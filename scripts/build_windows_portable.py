@@ -280,8 +280,19 @@ def build_portable_zip(
 
     loader_dir = ROOT / "loader"
     for fname in (
-        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "packs.py", "verify.py", "steam.py", "theme.py",
-        "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
+        "ui.py",
+        "core.py",
+        "diagnostics.py",
+        "dxilpatch.py",
+        "main.py",
+        "packs.py",
+        "steam.py",
+        "theme.py",
+        "verify.py",
+        "win_dnd.py",
+        "ui_tk.py",
+        "stock-files.sha256",
+        "stock-files-27140130.sha256",
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
     loader_media_dir = loader_dir / "media"
