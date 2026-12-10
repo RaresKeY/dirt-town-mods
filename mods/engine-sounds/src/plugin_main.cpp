@@ -1,7 +1,7 @@
 /* Dirt Town Engine Sounds Mod — Standalone Native Runtime Plugin (engine_sounds.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
- * Supports Steam App 5275590 Builds 27184849 and 27140130.
+ * Supports Steam App 5275590 Builds 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Loads 12 original clean-room 48 kHz mono PCM16 engine WAV banks (204 WAVs + 5 shared
@@ -12,8 +12,8 @@
  *      stereo SDL3 AudioStream (zero CRT, zero audio-thread allocs).
  *   3. Publishes versioned C service "dt.engine_sounds" v1 via DtHostApi::register_service so
  *      vehicle-framework and custom vehicle mods (Buggy, Skidsteer, Helicopter) attach live engines.
- *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on both Steam
- *      builds 27184849 & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
+ *   4. Optional stock vehicle audio integration (Custom Only / Blend / Replace Stock) on Steam
+ *      builds 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
  */
 
 #include "dt_engine_sounds_api.h"
@@ -93,6 +93,7 @@ namespace {
 #define WIN_ABI __attribute__((ms_abi))
 #endif
 
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 constexpr char kLogTag[] = "engine-sounds";
@@ -122,7 +123,7 @@ struct EngineSoundsBuildTable {
     uint32_t get_settings;
     uint32_t off_settings_volume;
     uint32_t menu_open_flag;
-    uint32_t sdl_thunk_delta;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t ui_draw_label;
     uint32_t ui_paper_button;
@@ -134,6 +135,32 @@ struct EngineSoundsBuildTable {
     uint32_t off_audio_mutex;
     uint32_t off_audio_voices;
     uint32_t voice_stride;
+    uint32_t off_audio_any_in_cab;
+    uint32_t off_audio_cab_voice_idx;
+    uint32_t off_voice_aim_l;
+    uint32_t off_voice_aim_r;
+    uint32_t off_voice_rpm;
+    uint32_t off_voice_load;
+    uint32_t off_voice_running;
+    uint32_t off_voice_cab_res_a;
+    uint32_t off_voice_cab_res_b;
+};
+
+constexpr EngineSoundsBuildTable kBuild27267753 = {
+    0x869676u, 0x8517E0u,
+    0xBB3EC4u, 0xB997B0u,
+    0xAD24A4u, 0x130B2E0u,
+    0xA9BB63u, 0xA974E0u,
+    0xA94C50u, {0xA98E38u, 0xA990AFu, 0xA9944Au},
+    0x18A3670u, 0x18A38A0u,
+    0x6F6870u, 0xA7DF40u, 0x14u, 0x1B7F450u,
+    -0x53AE0, 0x8AE20u,
+    0x1225B40u, 0x124CF30u, 0x171B080u,
+    0x171B150u, 0x171B170u, 0x1715D70u,
+    0x1AD0u, 0x1AF0u, 0x1B78u, 0x1B00u,
+    0xEFCCu, 0xEFD0u,
+    0x54u, 0x60u, 0x68u, 0x74u, 0xE4u,
+    0x1A1Cu, 0x1A20u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27184849 = {
@@ -144,10 +171,13 @@ constexpr EngineSoundsBuildTable kBuild27184849 = {
     0xA53A40u, {0xA5A358u, 0xA5A920u, 0xA5AABBu},
     0x18D40C0u, 0x18D42F0u,
     0x647610u, 0xA22CB0u, 0x14u, 0x1B6AFF0u,
-    0x73200u, 0x780E0u,
+    0x73200, 0x780E0u,
     0x12DDBA0u, 0x1308B90u, 0x17E1D00u,
     0x17E1DD0u, 0x17E1DF0u, 0x17DC9F0u,
     0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
+    0xEF0Cu, 0xEF10u,
+    0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u,
+    0x19FCu, 0x1A00u,
 };
 
 constexpr EngineSoundsBuildTable kBuild27140130 = {
@@ -158,10 +188,13 @@ constexpr EngineSoundsBuildTable kBuild27140130 = {
     0xA17080u, {0xA1D998u, 0xA1DF60u, 0xA1E0FBu},
     0x1860D40u, 0x1860F70u,
     0x617550u, 0x9E6C90u, 0x0Cu, 0x1AF2E90u,
-    0x0u, 0x0u,
+    0, 0x0u,
     0x126B6E0u, 0x1296150u, 0x176E9C0u,
     0x176EA90u, 0x176EAB0u, 0x17696B0u,
     0x1A98u, 0x1AB8u, 0x1B40u, 0x1AE0u,
+    0xEF0Cu, 0xEF10u,
+    0x40u, 0x4Cu, 0x54u, 0x60u, 0xD0u,
+    0x19FCu, 0x1A00u,
 };
 
 struct DtCamera {
@@ -879,17 +912,20 @@ float WIN_ABI hook_sample_engine(void* audio_obj, void* voice) {
         const auto vp = reinterpret_cast<uintptr_t>(voice);
         const auto bp = reinterpret_cast<uintptr_t>(g_mix_voices_base);
         if (vp >= bp) {
-            constexpr size_t kStockVoiceStride = 0x1AE0u;
+            constexpr size_t kStockVoiceStride2726 = 0x1B00u;
+            constexpr size_t kStockVoiceStride2718 = 0x1AE0u;
             const size_t stride = g_build->voice_stride;
             const size_t diff = static_cast<size_t>(vp - bp);
-            const size_t idx = (stride == kStockVoiceStride) ? (diff / kStockVoiceStride) : (diff / stride);
+            const size_t idx = (stride == kStockVoiceStride2726) ? (diff / kStockVoiceStride2726)
+                             : (stride == kStockVoiceStride2718) ? (diff / kStockVoiceStride2718)
+                             : (diff / stride);
             if (idx < g_mix_voice_count &&
                 idx * stride == diff &&
                 ((g_mix_matched_mask >> idx) & 1u) != 0u) {
                 s *= mul;
                 auto* vraw = static_cast<uint8_t*>(voice);
-                *reinterpret_cast<float*>(vraw + 0x19FCu) *= mul;
-                *reinterpret_cast<float*>(vraw + 0x1A00u) *= mul;
+                *reinterpret_cast<float*>(vraw + g_build->off_voice_cab_res_a) *= mul;
+                *reinterpret_cast<float*>(vraw + g_build->off_voice_cab_res_b) *= mul;
             }
         }
     }
@@ -990,8 +1026,8 @@ void sync_stock_mirror_voices(float dt) {
         if (dt_eng::isfinite_f(dr) && dr > 0.5f && dr < 200.0f) stock_dist_ref = dr;
         if (dt_eng::isfinite_f(pw) && pw > 0.05f && pw <= 1.0f) stock_pan_width = pw;
 
-        const bool any_in_cab = (base[0xEF0Cu] != 0u);
-        const int32_t cab_voice_idx = *reinterpret_cast<const int32_t*>(base + 0xEF10u);
+        const bool any_in_cab = (base[g_build->off_audio_any_in_cab] != 0u);
+        const int32_t cab_voice_idx = *reinterpret_cast<const int32_t*>(base + g_build->off_audio_cab_voice_idx);
 
         auto* v_beg = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices);
         auto* v_end = *reinterpret_cast<uint8_t**>(base + g_build->off_audio_voices + 8u);
@@ -1003,11 +1039,11 @@ void sync_stock_mirror_voices(float dt) {
                 const char* prof_id = read_voice_profile_locked(v);
                 if (!prof_id) continue;
                 const uintptr_t key = *reinterpret_cast<const uintptr_t*>(v + 0x00u);
-                const float rpm = *reinterpret_cast<const float*>(v + 0x54u);
-                const float load = *reinterpret_cast<const float*>(v + 0x60u);
-                const float running_f = *reinterpret_cast<const float*>(v + 0xD0u);
-                const float aim_l = *reinterpret_cast<const float*>(v + 0x40u);
-                const float aim_r = *reinterpret_cast<const float*>(v + 0x4Cu);
+                const float rpm = *reinterpret_cast<const float*>(v + g_build->off_voice_rpm);
+                const float load = *reinterpret_cast<const float*>(v + g_build->off_voice_load);
+                const float running_f = *reinterpret_cast<const float*>(v + g_build->off_voice_running);
+                const float aim_l = *reinterpret_cast<const float*>(v + g_build->off_voice_aim_l);
+                const float aim_r = *reinterpret_cast<const float*>(v + g_build->off_voice_aim_r);
                 const bool in_cab = any_in_cab && (cab_voice_idx == static_cast<int32_t>(i));
                 const bool running = dt_eng::isfinite_f(running_f) && (running_f > 0.5f);
                 const float atten_sq = aim_l * aim_l + aim_r * aim_r;
@@ -1501,7 +1537,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
     g_api = api;
 
-    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27267753Sha)) {
+        g_build = &kBuild27267753;
+    } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27184849Sha)) {
         g_build = &kBuild27184849;
     } else if (api->exe_sha256 && dt_eng_mod::str_eq(api->exe_sha256, kBuild27140130Sha)) {
         g_build = &kBuild27140130;
