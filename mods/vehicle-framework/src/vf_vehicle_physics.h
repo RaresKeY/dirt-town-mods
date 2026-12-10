@@ -241,10 +241,109 @@ inline float compute_effective_mass_along(
     return 1.0f / maxf(1e-8f, inv_mass + ang_term);
 }
 
+/* Result of post-step dynamic rigid-body safety clamping / under-terrain rescue. */
+struct DynamicBodySafetyResult {
+    bool pos_rescued = false;
+    bool vel_clamped = false;
+    bool ang_vel_clamped = false;
+    bool non_finite_sanitized = false;
+
+    bool any_changed() const {
+        return pos_rescued || vel_clamped || ang_vel_clamped || non_finite_sanitized;
+    }
+};
+
+/* Sanitize & bound a Jolt Dynamic body's kinematics (fall speed, angular speed, NaN/Inf, and
+ * under-terrain tunneling rescue) using the vehicle's PhysicsSafetyDef envelope. */
+inline DynamicBodySafetyResult clamp_dynamic_body_safety(
+    const PhysicsSafetyDef& safety,
+    Vec3d& io_pos,
+    Quat& io_rot,
+    Vec3& io_vel,
+    Vec3& io_ang_vel,
+    bool has_terrain_y = false,
+    float terrain_y = 0.0f
+) {
+    DynamicBodySafetyResult out{};
+    if (!isfinite_f(io_vel.x) || !isfinite_f(io_vel.y) || !isfinite_f(io_vel.z)) {
+        io_vel = {};
+        out.non_finite_sanitized = true;
+        out.vel_clamped = true;
+    }
+    if (!isfinite_f(io_ang_vel.x) || !isfinite_f(io_ang_vel.y) || !isfinite_f(io_ang_vel.z)) {
+        io_ang_vel = {};
+        out.non_finite_sanitized = true;
+        out.ang_vel_clamped = true;
+    }
+    if (!isfinite_f(io_rot.x) || !isfinite_f(io_rot.y) || !isfinite_f(io_rot.z) || !isfinite_f(io_rot.w)) {
+        io_rot = quat_identity();
+        out.non_finite_sanitized = true;
+    } else {
+        io_rot = quat_normalize(io_rot);
+    }
+
+    const float max_fall = safety.effective_max_fall_speed();
+    if (io_vel.y < -max_fall) {
+        io_vel.y = -max_fall;
+        out.vel_clamped = true;
+    }
+    const float max_lin = maxf(65.0f, max_fall * 1.4f);
+    const float lin_spd = length(io_vel);
+    if (lin_spd > max_lin && lin_spd > 1e-4f) {
+        io_vel = io_vel * (max_lin / lin_spd);
+        out.vel_clamped = true;
+    }
+
+    const float max_w = safety.effective_max_ang_vel();
+    const float ang_spd = length(io_ang_vel);
+    if (ang_spd > max_w && ang_spd > 1e-4f) {
+        io_ang_vel = io_ang_vel * (max_w / ang_spd);
+        out.ang_vel_clamped = true;
+    }
+
+    if (safety.effective_under_terrain_rescue()
+        && has_terrain_y && isfinite_f(terrain_y)
+        && isfinite_d(io_pos.x) && isfinite_d(io_pos.y) && isfinite_d(io_pos.z)) {
+        const float sink_limit = safety.effective_rescue_sink_m();
+        if (static_cast<float>(io_pos.y) < terrain_y - sink_limit) {
+            io_pos.y = static_cast<double>(terrain_y) + 0.35;
+            if (io_vel.y < 0.0f) io_vel.y = 0.0f;
+            io_vel.x *= 0.5f;
+            io_vel.z *= 0.5f;
+            io_ang_vel = io_ang_vel * 0.25f;
+            out.pos_rescued = true;
+            out.vel_clamped = true;
+            out.ang_vel_clamped = true;
+        }
+    }
+    return out;
+}
+
+inline DynamicBodySafetyResult clamp_dynamic_body_safety(
+    const PhysicsSafetyDef& safety,
+    Vec3d& io_pos,
+    Quat& io_rot,
+    Vec3& io_vel,
+    Vec3& io_ang_vel,
+    TerrainHeightFn terrain_fn,
+    void* terrain_ctx
+) {
+    bool has_gy = false;
+    float gy = 0.0f;
+    if (terrain_fn && isfinite_d(io_pos.x) && isfinite_d(io_pos.y) && isfinite_d(io_pos.z)) {
+        const float qy = terrain_fn(io_pos.x, io_pos.z, static_cast<float>(io_pos.y) + 4.0f, terrain_ctx);
+        if (isfinite_f(qy)) {
+            has_gy = true;
+            gy = qy;
+        }
+    }
+    return clamp_dynamic_body_safety(safety, io_pos, io_rot, io_vel, io_ang_vel, has_gy, gy);
+}
+
 /* Cast a single wheel/track contact ray against BOTH the full Jolt world (bridges, ramps, slabs,
  * trailers, rocks, terrain heightfield) and Dirt Town's analytic terrain heightfield safety net.
- * Uses a 3-point longitudinal contact-patch feeler on wheeled/front stations so tyres roll cleanly
- * over curbs, bridge seams, and heightfield steps without snagging! */
+ * Uses a 3-point longitudinal contact-patch feeler on wheeled/front stations and optional lateral
+ * feelers on wide crawler pads so tracks straddle trench edges smoothly without cliff-snapping! */
 inline bool sample_station_surface_contact(
     const Vec3d& ray_origin,
     const Vec3& ray_down,
@@ -258,7 +357,9 @@ inline bool sample_station_surface_contact(
     void* surface_ctx,
     TerrainHeightFn terrain_fn,
     void* terrain_ctx,
-    SurfaceContactHit& out_hit
+    SurfaceContactHit& out_hit,
+    const Vec3& veh_right = {1.0f, 0.0f, 0.0f},
+    float lateral_feeler_half_width_m = 0.0f
 ) {
     out_hit = SurfaceContactHit{};
     float best_dist = max_ray_len + 1.0f;
@@ -267,23 +368,48 @@ inline bool sample_station_surface_contact(
         SurfaceContactHit jhit{};
         if (surface_fn && surface_fn(org, ray_down, max_ray_len, ignore_body_a, ignore_body_b, jhit, surface_ctx) && jhit.hit) {
             const float eff_d = jhit.dist_m + len_bias;
-            if (eff_d < best_dist && jhit.hit_normal.y > 0.25f) {
+            if (eff_d < best_dist && jhit.hit_normal.y > 0.25f && dot(jhit.hit_normal, ray_down) < -0.15f) {
                 best_dist = eff_d;
                 out_hit = jhit;
                 out_hit.dist_m = maxf(0.0f, eff_d);
             }
         }
-        if (terrain_fn) {
-            // Intersect ray with terrain heightfield along ray_down (fast vertical/tilted projection)
-            const float est_d = clampf(max_ray_len * 0.65f, 0.1f, max_ray_len);
-            const double tx = org.x + static_cast<double>(ray_down.x * est_d);
-            const double tz = org.z + static_cast<double>(ray_down.z * est_d);
-            const float gy = terrain_fn(tx, tz, static_cast<float>(org.y) + 0.5f, terrain_ctx);
-            if (isfinite_f(gy)) {
-                const float dy_down = maxf(0.25f, -ray_down.y);
-                const float td = (static_cast<float>(org.y) - gy) / dy_down;
+        // Reject heightfield fallback when vehicle is tilted past ~81 deg or inverted (-ray_down.y <= 0.15)
+        // so rolled/upside-down chassis never receive phantom upward wheel suspension or traction!
+        if (terrain_fn && -ray_down.y > 0.15f) {
+            // 3-iteration fixed-point refinement along org + ray_down * t for accurate steep-slope & trench-lip contact
+            const float dy_down = -ray_down.y;
+            const bool nearly_vertical = (ray_down.x * ray_down.x + ray_down.z * ray_down.z) < 1e-4f;
+            float t = clampf(max_ray_len * 0.5f, 0.0f, max_ray_len);
+            float gy = 0.0f;
+            double tx = org.x, tz = org.z;
+            bool valid_hf = false;
+            for (int iter = 0; iter < 3; ++iter) {
+                const float t_sample = clampf(t, 0.0f, max_ray_len);
+                tx = org.x + static_cast<double>(ray_down.x * t_sample);
+                tz = org.z + static_cast<double>(ray_down.z * t_sample);
+                const float ref_y = static_cast<float>(org.y) - dy_down * t_sample + 0.5f;
+                const float h = terrain_fn(tx, tz, ref_y, terrain_ctx);
+                if (!isfinite_f(h)) {
+                    valid_hf = false;
+                    break;
+                }
+                gy = h;
+                valid_hf = true;
+                const float t_next = (static_cast<float>(org.y) - gy) / dy_down;
+                if (nearly_vertical || absf(t_next - t) < 0.002f || iter == 2) {
+                    t = t_next;
+                    break;
+                }
+                t = (iter == 0) ? t_next : lerpf(t, t_next, 0.75f);
+            }
+            if (valid_hf) {
+                const float td = t;
                 const float eff_d = td + len_bias;
                 if (td >= -0.35f && td <= max_ray_len && eff_d < best_dist) {
+                    const float t_hit = maxf(0.0f, td);
+                    tx = org.x + static_cast<double>(ray_down.x * t_hit);
+                    tz = org.z + static_cast<double>(ray_down.z * t_hit);
                     // Recover smoothed local terrain normal across +/-0.18 m
                     constexpr double kStep = 0.18;
                     float hpx = terrain_fn(tx + kStep, tz, gy + 0.5f, terrain_ctx);
@@ -300,9 +426,9 @@ inline bool sample_station_surface_contact(
                     out_hit.hit = true;
                     out_hit.dist_m = maxf(0.0f, eff_d);
                     out_hit.hit_pos = {
-                        static_cast<float>(org.x + static_cast<double>(ray_down.x * maxf(0.0f, td))),
+                        static_cast<float>(tx),
                         gy,
-                        static_cast<float>(org.z + static_cast<double>(ray_down.z * maxf(0.0f, td))),
+                        static_cast<float>(tz),
                     };
                     out_hit.hit_normal = nrm;
                     out_hit.hit_body_id = 0xFFFFFFFFu;
@@ -333,13 +459,31 @@ inline bool sample_station_surface_contact(
         eval_single_ray(back_org, arc_bias);
     }
 
+    // Optional inner/outer lateral pad feelers for wide crawler tracks (straddles trench edges cleanly)
+    if (lateral_feeler_half_width_m > 0.02f) {
+        const float lat_off = clampf(lateral_feeler_half_width_m * 0.85f, 0.02f, 0.55f);
+        const Vec3d left_org{
+            ray_origin.x + static_cast<double>(veh_right.x * lat_off),
+            ray_origin.y + static_cast<double>(veh_right.y * lat_off),
+            ray_origin.z + static_cast<double>(veh_right.z * lat_off),
+        };
+        const Vec3d right_org{
+            ray_origin.x - static_cast<double>(veh_right.x * lat_off),
+            ray_origin.y - static_cast<double>(veh_right.y * lat_off),
+            ray_origin.z - static_cast<double>(veh_right.z * lat_off),
+        };
+        // Tiny 4 mm tie-break bias keeps center ray authoritative on flat ground while pad edges catch trench lips
+        eval_single_ray(left_org, 0.004f);
+        eval_single_ray(right_org, 0.004f);
+    }
+
     return out_hit.hit;
 }
 
 /* Main Vehicle Framework 2.0 Dynamic Rigid-Body Solver (60 Hz lockstep, pre-Jolt step).
  * Reads live Jolt body kinematics (pos, rot, vel, ang_vel) and applies all suspension, traction,
- * braking, steering, anti-roll, cutting-edge, trencher dig-drag, GPU grain, winch, and water
- * impulses cleanly to the Jolt Dynamic Body through `sink`! Zero position teleportation! */
+ * braking, steering, anti-roll, cutting-edge, generalized excavation drag/wall/vertical reactions,
+ * GPU grain, winch, and water impulses cleanly to the Jolt Dynamic Body through `sink`! */
 inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
     uint32_t jolt_solid_body_id,
     uint32_t jolt_walk_body_id,
@@ -357,9 +501,7 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
     const Vec3& grain_drag_force_world,
     const Vec3& winch_force_world,
     const Vec3& winch_torque_world,
-    float external_dig_drag_n,
-    float external_yaw_wall_damp_nm,
-    bool is_trencher,
+    const ExcavationLoadFeedback& ex,
     bool allow_dynamic_tool_submerge,
     float dt,
     WorldSurfaceProbeFn surface_fn, void* surface_ctx,
@@ -475,6 +617,8 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
         zeta_comp = 0.90f; // Planted steel-track crawler (TX240 / S70 tracked)
         zeta_reb = 1.22f;
     }
+    if (spec.susp_zeta_comp > 0.05f) zeta_comp = clampf(spec.susp_zeta_comp, 0.15f, 2.0f);
+    if (spec.susp_zeta_reb  > 0.05f) zeta_reb  = clampf(spec.susp_zeta_reb,  0.15f, 2.5f);
 
     // ------------------------------------------------------------------------
     // Pass 1: Cast all wheel/track stations against the FULL Jolt world + terrain
@@ -491,24 +635,34 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
     float sum_jn = 0.0f;
     float comp_l_sum = 0.0f, comp_r_sum = 0.0f;
     uint32_t n_l = 0u, n_r = 0u;
+    const float lat_feeler_hw = (is_tracked && spec.track_pad_half_width_m > 0.02f)
+        ? spec.track_pad_half_width_m
+        : 0.0f;
 
     for (uint32_t i = 0u; i < st_count; ++i) {
         const auto& st = stations[i];
         const Vec3 mount_w = basis.mul(st.mount_local);
-        // Start ray slightly above top-of-travel so high compression never starts inside ground!
-        const float start_margin = minf(0.18f, st.wheel_radius_m * 0.45f);
+        const Vec3 r_mount_com = mount_w - com_w;
+        const Vec3 mount_vel = vel + cross(ang_vel, r_mount_com);
+        const float v_up_st = dot(mount_vel, up);
+        // Scale start margin upward with downward station velocity so high-speed drops never start below thin decks!
+        const float base_margin = minf(0.18f, st.wheel_radius_m * 0.45f);
+        const float fall_margin = clampf(-v_up_st * dt * 1.5f, 0.0f, 0.65f);
+        const float start_margin = maxf(base_margin, fall_margin);
         const Vec3d ray_org{
             pos.x + static_cast<double>(mount_w.x + up.x * start_margin),
             pos.y + static_cast<double>(mount_w.y + up.y * start_margin),
             pos.z + static_cast<double>(mount_w.z + up.z * start_margin),
         };
         const float max_cast = start_margin + st.rest_length_m + st.wheel_radius_m;
-        // Use 3-point tyre arc feeler on wheeled stations and front/rear track end stations
+        // Use 3-point tyre arc feeler on wheeled stations and front/rear track end stations;
+        // add lateral pad feelers across wide crawler tracks to straddle trench lips cleanly.
         const bool feeler = !is_tracked || (i < 2u || i + 2u >= st_count);
         if (!sample_station_surface_contact(
                 ray_org, ray_down, fwd, max_cast, st.wheel_radius_m, feeler,
                 jolt_solid_body_id, jolt_walk_body_id,
-                surface_fn, surface_ctx, terrain_fn, world_ctx, hits[i])) {
+                surface_fn, surface_ctx, terrain_fn, world_ctx, hits[i],
+                right, lat_feeler_hw)) {
             continue;
         }
 
@@ -543,8 +697,11 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
         };
         st_r_com[i] = r_com;
 
-        // Suspension support axis blends chassis up + surface normal cleanly
-        const Vec3 susp_axis = normalize_or(up * 0.55f + nrm * 0.45f, up);
+        // Suspension support axis shifts smoothly from 0.55/0.45 (flat) to 0.35/0.65 on steep banks (>= 15 deg)
+        constexpr float kCos15 = 0.965926f;
+        const float slope_t = clampf((1.0f - clampf(nrm.y, 0.0f, 1.0f)) / (1.0f - kCos15), 0.0f, 1.0f);
+        const float nrm_w = lerpf(0.45f, 0.65f, slope_t);
+        const Vec3 susp_axis = normalize_or(up * (1.0f - nrm_w) + nrm * nrm_w, up);
         const Vec3 pt_vel = vel + cross(ang_vel, r_com);
         const float v_n = dot(pt_vel, susp_axis);
         if (cn > 0.85f && -v_n > res.max_impact_speed_mps) {
@@ -561,15 +718,19 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
         const float zeta = (v_n > 0.0f) ? zeta_reb : zeta_comp;
         const float c_i = 2.0f * zeta * omega_i * m_i;
 
-        // Progressive bump-stop stiffness when > 85% compressed (smooth bottom-out, zero launch!)
-        const float bump_comp = maxf(0.0f, comp - st.rest_length_m * 0.85f);
-        const float f_spring = (comp * k_i) + (bump_comp * k_i * 2.2f);
+        // Progressive bump-stop stiffness in last 25% of travel (smooth bottom-out cushion, zero launch!)
+        const float bump_start = st.rest_length_m * 0.75f;
+        const float bump_comp = maxf(0.0f, comp - bump_start);
+        const float bump_frac = clampf(bump_comp / maxf(st.rest_length_m * 0.25f, 0.02f), 0.0f, 2.0f);
+        const float f_spring = (comp * k_i) + (bump_comp * k_i * (1.2f + 1.8f * bump_frac));
         const float j_spring = f_spring * dt;
 
-        // Scale per-station effective mass by its weight share so 60 Hz multi-station damping NEVER overshoots or rings!
+        // Tempered per-station 1-tick damping cap (0.55..0.65 instead of 0.85 across 8 stations) so heavy
+        // landings compress suspension organically instead of freezing in 1 tick while remaining oscillation-free!
         const float eff_m_n = compute_effective_mass_along(r_com, susp_axis, basis, inv_mass, inv_inertia_local);
         const float eff_m_n_share = minf(eff_m_n, m_i * 1.15f);
-        const float max_damp = 0.85f * eff_m_n_share * absf(v_n);
+        const float damp_cap_frac = is_wheeled_ack ? 0.55f : (is_tracked ? 0.65f : 0.62f);
+        const float max_damp = damp_cap_frac * eff_m_n_share * absf(v_n);
         const float j_damp = clampf(-v_n * c_i * dt, -max_damp, max_damp);
 
         // Cap peak per-station normal impulse so sudden terrain seams never catapult the rigid body
@@ -602,9 +763,10 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
     res.sum_normal_impulse = sum_jn;
 
     // ------------------------------------------------------------------------
-    // Pass 2: Cutting-Edge / Bucket Contact + Trencher Dig Drag + Grain/Winch Forces
+    // Pass 2: Cutting-Edge / Bucket Contact + Generalized Excavation + Grain/Winch Forces
     // ------------------------------------------------------------------------
     float tool_dig_load = 0.0f;
+    float applied_drag_n = 0.0f;
     if (terrain_fn && col.cutting_edge.enabled
         && col.cutting_edge.parent_part_idx >= 0
         && static_cast<uint32_t>(col.cutting_edge.parent_part_idx) < kMaxPartsPerVehicle
@@ -672,9 +834,10 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
         if (avg_pen > 0.004f) {
             const float v_h = sqrtf_fast(vel.x * vel.x + vel.z * vel.z);
             tool_dig_load = clampf(avg_pen * 6.0f * (0.28f + 0.72f * clampf(v_h / 2.2f, 0.0f, 1.0f)), 0.0f, 1.0f);
-            if (v_h > 0.05f) {
+            if (!ex.suppress_cutting_edge_drag && v_h > 0.05f) {
                 const float j_drag = minf(tool_dig_load * veh_weight_n * 0.36f * dt, v_h * mass * 0.55f);
                 sink.push_point_impulse(jolt_solid_body_id, {-(vel.x / v_h) * j_drag, 0.0f, -(vel.z / v_h) * j_drag}, com_world);
+                applied_drag_n += j_drag / dt;
             }
         }
     } else if (terrain_fn && !allow_dynamic_tool_submerge) {
@@ -698,32 +861,91 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
             }
         }
     }
-    res.tool_dig_load = tool_dig_load;
+    const float ex_cut_load = clampf(ex.cut_load_norm, 0.0f, 1.0f);
+    const float ex_sub_frac = clampf(ex.submerged_frac, 0.0f, 1.0f);
+    const float eff_dig_load = clampf(maxf(ex.suppress_cutting_edge_drag ? 0.0f : tool_dig_load, ex_cut_load), 0.0f, 1.0f);
+    res.tool_dig_load = maxf(tool_dig_load, ex_cut_load);
 
-    // Apply GPU grain drag, powered winch pull, and TX240 tactile trench dig drag cleanly through CoM
-    Vec3 ext_force = grain_drag_force_world + winch_force_world;
-    Vec3 ext_torque = winch_torque_world;
-    if (is_trencher && external_dig_drag_n > 1.0f) {
-        const float vf = dot(vel, fwd);
-        if (absf(vf) > 0.02f) {
-            const float max_drag_n = mass * absf(vf) / maxf(dt * 2.0f, 0.01f);
-            const float drag_n = minf(external_dig_drag_n, max_drag_n);
-            ext_force -= fwd * ((vf > 0.0f ? 1.0f : -1.0f) * drag_n);
-        }
-    }
-    if (is_trencher && external_yaw_wall_damp_nm > 1.0f) {
-        const float yaw_w = dot(ang_vel, up);
-        if (absf(yaw_w) > 1e-4f) {
-            const float max_t = I_yaw * absf(yaw_w) / maxf(dt * 2.0f, 0.01f);
-            const float damp_t = minf(absf(yaw_w) * external_yaw_wall_damp_nm, max_t);
-            ext_torque -= up * ((yaw_w > 0.0f ? 1.0f : -1.0f) * damp_t);
-        }
-    }
+    // Apply GPU grain drag & powered winch pull through CoM
+    const Vec3 ext_force = grain_drag_force_world + winch_force_world;
+    const Vec3 ext_torque = winch_torque_world;
+    const float grain_oppose = maxf(0.0f, -dot(grain_drag_force_world, fwd * dir_sign));
+    applied_drag_n += grain_oppose;
     if (length_sq(ext_force) > 1e-4f) {
         sink.push_point_impulse(jolt_solid_body_id, ext_force * dt, com_world);
     }
     if (length_sq(ext_torque) > 1e-4f) {
         sink.push_angular_impulse(jolt_solid_body_id, ext_torque * dt);
+    }
+
+    // Apply generalized excavation resistance (trencher boom, blade, ripper, etc.) at drag_lever_world when provided!
+    Vec3d ex_pt_world = com_world;
+    Vec3 r_ex_com{};
+    if (ex.has_drag_lever
+        && isfinite_f(ex.drag_lever_world.x)
+        && isfinite_f(ex.drag_lever_world.y)
+        && isfinite_f(ex.drag_lever_world.z)) {
+        const Vec3 cand{
+            static_cast<float>(static_cast<double>(ex.drag_lever_world.x) - com_world.x),
+            static_cast<float>(static_cast<double>(ex.drag_lever_world.y) - com_world.y),
+            static_cast<float>(static_cast<double>(ex.drag_lever_world.z) - com_world.z),
+        };
+        if (length_sq(cand) <= 64.0f) {
+            ex_pt_world = {
+                static_cast<double>(ex.drag_lever_world.x),
+                static_cast<double>(ex.drag_lever_world.y),
+                static_cast<double>(ex.drag_lever_world.z),
+            };
+            r_ex_com = cand;
+        }
+    }
+    const Vec3 tool_vel = vel + cross(ang_vel, r_ex_com);
+    if (ex.drag_force_n > 1.0f && isfinite_f(ex.drag_force_n)) {
+        const float vf_com = dot(vel, fwd);
+        const float vf_tool = dot(tool_vel, fwd);
+        const float move_v = (absf(vf_com) > 0.02f) ? vf_com : vf_tool;
+        if (absf(move_v) > 0.02f) {
+            const float m_eff_ex_fwd = compute_effective_mass_along(r_ex_com, fwd, basis, inv_mass, inv_inertia_local);
+            const float max_j_drag = 0.65f * m_eff_ex_fwd * absf(move_v);
+            const float j_drag = minf(ex.drag_force_n * dt, max_j_drag);
+            const float sign_f = (move_v > 0.0f) ? 1.0f : -1.0f;
+            sink.push_point_impulse(jolt_solid_body_id, fwd * (-sign_f * j_drag), ex_pt_world);
+            applied_drag_n += j_drag / dt;
+        }
+    }
+    // Vertical refusal / plunge-bite reaction at drag_lever_world (active even during stationary plunging!)
+    if (absf(ex.vertical_reaction_n) > 1.0f && isfinite_f(ex.vertical_reaction_n)) {
+        const Vec3 v_dir{0.0f, 1.0f, 0.0f};
+        const float m_eff_v = compute_effective_mass_along(r_ex_com, v_dir, basis, inv_mass, inv_inertia_local);
+        const float max_vert_n = veh_weight_n * 0.75f;
+        const float vert_n = clampf(ex.vertical_reaction_n, -max_vert_n, max_vert_n);
+        const float sign_v = (vert_n >= 0.0f) ? 1.0f : -1.0f;
+        const float v_along = tool_vel.y * sign_v;
+        const float vel_taper = clampf(1.0f - maxf(0.0f, v_along) * 1.25f, 0.15f, 1.0f);
+        const float j_raw = vert_n * vel_taper * dt;
+        const float j_cap = m_eff_v * (maxf(-v_along, 0.0f) + 9.81f * dt * 1.5f);
+        const float j_vert = clampf(j_raw, -j_cap, j_cap);
+        sink.push_point_impulse(jolt_solid_body_id, {0.0f, j_vert, 0.0f}, ex_pt_world);
+    }
+    // Lateral trench-wall restoring impulse at drag_lever_world (opposes sideways sweeping of buried boom/ripper!)
+    if (ex.lateral_wall_resist_n_per_mps > 1.0f && isfinite_f(ex.lateral_wall_resist_n_per_mps)) {
+        const float v_lat_tool = dot(tool_vel, right);
+        if (absf(v_lat_tool) > 1e-4f) {
+            const float m_eff_lat_tool = compute_effective_mass_along(r_ex_com, right, basis, inv_mass, inv_inertia_local);
+            const float j_lat_raw = -v_lat_tool * ex.lateral_wall_resist_n_per_mps * dt;
+            const float j_lat_cap = 0.65f * m_eff_lat_tool * absf(v_lat_tool);
+            const float j_lat_wall = clampf(j_lat_raw, -j_lat_cap, j_lat_cap);
+            sink.push_point_impulse(jolt_solid_body_id, right * j_lat_wall, ex_pt_world);
+        }
+    }
+    // Direct yaw trench-wall damping around body up axis
+    if (ex.yaw_wall_damp_nm_per_rad > 1.0f && isfinite_f(ex.yaw_wall_damp_nm_per_rad)) {
+        const float yaw_w = dot(ang_vel, up);
+        if (absf(yaw_w) > 1e-4f) {
+            const float max_j_yaw = 0.65f * I_yaw * absf(yaw_w);
+            const float j_yaw_wall = clampf(-yaw_w * ex.yaw_wall_damp_nm_per_rad * dt, -max_j_yaw, max_j_yaw);
+            sink.push_angular_impulse(jolt_solid_body_id, up * j_yaw_wall);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -735,22 +957,34 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
 
     if (res.grounded_stations > 0u && sum_jn > 1e-4f) {
         const float inv_ng = 1.0f / static_cast<float>(res.grounded_stations);
+        const bool is_heavy_tracked = is_tracked && (base_mass >= 8000.0f);
 
         // Power-limited drive force ceiling
         float avail_drive_n = spec.drive_force_n;
         if (spec.power_kw > 1.0f) {
             const float p_watts = spec.power_kw * 1000.0f;
-            const float v_floor = is_tracked ? 0.65f : 1.40f;
+            const float v_floor = (spec.power_v_floor_mps > 0.05f)
+                ? spec.power_v_floor_mps
+                : (is_tracked ? 0.65f : 1.40f);
             avail_drive_n = minf(avail_drive_n, p_watts / maxf(absf(v_fwd), v_floor));
         }
-        const float dig_pen = is_trencher ? 1.0f : (1.0f - 0.35f * tool_dig_load);
+        // Generalized excavation drive penalty (applies to ALL digging/trenching machines without bypass)
+        const float dig_pen = clampf(1.0f - 0.55f * eff_dig_load, 0.30f, 1.0f);
         const float max_drive_imp_per_st = avail_drive_n * traction_mult * dig_pen * dt * inv_ng;
         const float max_brake_imp_per_st = maxf(spec.brake_force_n, veh_weight_n * 1.15f) * dt * inv_ng;
 
+        // Tempered diff-drive velocity servo & hydrostatic drag droop so Pass 3 never erases earth dig drag!
+        const float base_drive_servo = (spec.drive_servo_gain > 0.0f)
+            ? clampf(spec.drive_servo_gain, 0.08f, 0.88f)
+            : (is_heavy_tracked ? 0.42f : 0.68f);
+        const float k_drive_servo = base_drive_servo * lerpf(1.0f, 0.35f, eff_dig_load);
+        const float drag_droop = clampf((applied_drag_n / maxf(1.0f, avail_drive_n * traction_mult * dig_pen)) * 0.35f, 0.0f, 0.45f);
+
         // Target left/right track/wheel speeds for hydrostatic tracked & skid-steer drivetrains
         const float half_track = maxf(0.45f, spec.track_width_m * 0.5f);
-        const float v_lin_cmd = dir_sign * thr * max_spd;
-        const float turn_damp = is_trencher ? 1.0f : (1.0f - 0.30f * tool_dig_load);
+        const float v_lin_cmd = dir_sign * thr * max_spd * (1.0f - drag_droop);
+        const float turn_damp = clampf(1.0f - 0.65f * ex_sub_frac - 0.30f * eff_dig_load, 0.22f, 1.0f);
+        const float yaw_assist_sub_scale = clampf(1.0f - 0.78f * ex_sub_frac, 0.15f, 1.0f);
         const float pivot_yaw_cmd = str * spec.pivot_turn_rate_rad * turn_damp
                                   * (0.55f + 0.45f * maxf(thr, absf(str)));
         // Canonical frame (+X left, +Y up, +Z forward): +str turns LEFT (+Y yaw) => Right speeds up, Left slows/reverses!
@@ -806,21 +1040,42 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
             const float m_eff_fwd = compute_effective_mass_along(r_h, w_fwd, basis, inv_mass, inv_inertia_local) * inv_ng;
             const float m_eff_lat = compute_effective_mass_along(r_h, w_lat, basis, inv_mass, inv_inertia_local) * inv_ng;
 
-            // Longitudinal impulse: drive, hydrostatic neutral hold, service brake, or rolling resistance
+            // Longitudinal impulse: drive, hydrostatic neutral coast/hold, service brake, or rolling resistance
             float j_fwd = 0.0f;
             if (is_diff_drive) {
                 if (hbrk > 0.5f || (brk > 0.05f && thr < 0.05f) || hydro_neutral_hold) {
-                    // Crisp hydrostatic / parking brake + zero-creep gravity compensation on slopes!
                     const float g_slope_imp = mass * 9.81f * (-dot({0.0f, 1.0f, 0.0f}, w_fwd)) * dt * st.weight_share;
-                    const float hold_strength = (hbrk > 0.5f || hydro_neutral_hold) ? 0.88f : clampf(brk * 0.85f, 0.15f, 0.88f);
-                    const float j_stop = -v_pt_fwd * m_eff_fwd * hold_strength - g_slope_imp;
-                    j_fwd = clampf(j_stop, -max_brake_imp_per_st, max_brake_imp_per_st);
+                    const float roll_imp = (spec.rolling_drag * drag_mult * mass * 0.65f) * dt * inv_ng;
+                    const bool active_braking = (hbrk > 0.5f) || (brk > 0.05f && thr < 0.05f);
+                    float hold_strength = 0.68f;
+                    float stop_cap = max_brake_imp_per_st;
+                    if (active_braking) {
+                        const float brk_gain = (spec.brake_servo_gain > 0.0f)
+                            ? clampf(spec.brake_servo_gain, 0.15f, 0.88f)
+                            : (is_heavy_tracked ? 0.68f : 0.78f);
+                        hold_strength = (hbrk > 0.5f) ? maxf(brk_gain, 0.75f) : clampf(brk * brk_gain, 0.15f, brk_gain);
+                        stop_cap = max_brake_imp_per_st;
+                    } else {
+                        // Neutral hydrostatic coast-down: honor spec.rolling_drag + softer retarding cap
+                        // so heavy crawlers settle with authentic mass while still holding slopes at standstill!
+                        const float coast_gain = (spec.brake_servo_gain > 0.0f)
+                            ? clampf(spec.brake_servo_gain, 0.10f, 0.85f)
+                            : (is_heavy_tracked ? 0.38f : 0.58f);
+                        hold_strength = coast_gain;
+                        const float coast_scale = is_heavy_tracked ? 0.42f : 0.65f;
+                        stop_cap = minf(max_brake_imp_per_st, max_brake_imp_per_st * coast_scale + roll_imp);
+                    }
+                    float j_stop = -v_pt_fwd * m_eff_fwd * hold_strength - g_slope_imp;
+                    if (!active_braking && absf(v_pt_fwd) > 0.02f) {
+                        const float sign_v = (v_pt_fwd > 0.0f) ? 1.0f : -1.0f;
+                        j_stop -= sign_v * minf(roll_imp, absf(v_pt_fwd) * m_eff_fwd * 0.35f);
+                    }
+                    j_fwd = clampf(j_stop, -stop_cap, stop_cap);
                 } else {
                     const float v_target = (st.side < 0) ? v_cmd_l : v_cmd_r;
                     const float v_err = v_target - v_pt_fwd;
-                    // Smooth proportional velocity tracking impulse bounded by engine/hydrostatic rimpull
-                    const float gain = is_tracked ? 0.82f : 0.78f;
-                    j_fwd = clampf(v_err * m_eff_fwd * gain, -max_drive_imp_per_st, max_drive_imp_per_st);
+                    // Tempered proportional velocity tracking impulse bounded by engine/hydrostatic rimpull
+                    j_fwd = clampf(v_err * m_eff_fwd * k_drive_servo, -max_drive_imp_per_st, max_drive_imp_per_st);
                 }
             } else {
                 // Wheeled Ackermann vehicle (Baja Buggy)
@@ -884,13 +1139,18 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
             }
         }
 
-        // Differential steering assist torque (tracks & 4-wheel skid-steer) for planted, responsive pivots
-        // regardless of terrain bumps or single-roller unloading, plus clean straight-tracking yaw damping!
+        // Differential steering assist torque (tracks & 4-wheel skid-steer), scaled by undercarriage
+        // mass/tuning AND submerged-tool resistance so buried trencher booms resist turning out of walls!
         if (is_diff_drive) {
             const float target_yaw = (hbrk > 0.5f) ? 0.0f : pivot_yaw_cmd;
             const float yaw_err = target_yaw - body_yaw_rate;
-            const float yaw_gain = (absf(str) > 0.02f) ? (is_tracked ? 0.48f : 0.42f) : 0.55f;
-            const float max_yaw_imp = I_yaw * (is_tracked ? 4.5f : 5.5f) * dt;
+            const float base_yaw_gain = (spec.yaw_assist_gain > 0.0f)
+                ? clampf(spec.yaw_assist_gain, 0.05f, 0.65f)
+                : (is_heavy_tracked ? 0.24f : (is_tracked ? 0.36f : 0.40f));
+            const float straight_yaw_damp = is_heavy_tracked ? 0.30f : 0.48f;
+            const float yaw_gain = ((absf(str) > 0.02f) ? base_yaw_gain : straight_yaw_damp) * yaw_assist_sub_scale;
+            const float max_yaw_accel = (is_heavy_tracked ? 2.6f : (is_tracked ? 4.0f : 5.2f)) * yaw_assist_sub_scale;
+            const float max_yaw_imp = I_yaw * max_yaw_accel * dt;
             const float j_yaw = clampf(yaw_err * I_yaw * yaw_gain, -max_yaw_imp, max_yaw_imp);
             sink.push_angular_impulse(jolt_solid_body_id, up * j_yaw);
             res.loco.wheel_speed_l = v_fwd - body_yaw_rate * half_track;
@@ -924,9 +1184,11 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
             sink.push_angular_impulse(jolt_solid_body_id, fwd * j_arb);
         }
 
-        // Subtle grounded pitch/roll rate damper (damps residual bounce on rough dirt without fighting slopes!)
+        // Rate-based dt-scaled grounded pitch/roll damper (natural inertia on rough dirt, cliffs, and landings!)
+        const float default_pr_rate = is_wheeled_ack ? 1.4f : 2.2f;
+        const float pr_rate = (spec.grounded_pr_damp_rate > 0.0f) ? spec.grounded_pr_damp_rate : default_pr_rate;
+        const float pr_damp = clampf(pr_rate * dt, 0.0f, 0.35f);
         const Vec3 ang_local = basis.mul_transpose(ang_vel);
-        const float pr_damp = is_wheeled_ack ? 0.12f : 0.22f;
         const Vec3 damp_local{
             -ang_local.x * I_pitch * pr_damp,
             0.0f,
@@ -934,12 +1196,18 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
         };
         sink.push_angular_impulse(jolt_solid_body_id, basis.mul(damp_local));
     } else {
-        // Airborne: gentle gyroscopic pitch/roll air damping + free wheel spin under throttle
+        // Airborne: rate-based dt-scaled gentle gyro damping (genuine fall/jump/rollover inertia) + free wheel spin
+        const float air_pr_rate = (spec.airborne_ang_damp_rate > 0.0f) ? spec.airborne_ang_damp_rate : 0.45f;
+        const float air_yaw_rate = (spec.airborne_ang_damp_rate > 0.0f)
+            ? (spec.airborne_ang_damp_rate * (0.35f / 0.45f))
+            : 0.35f;
+        const float air_pr_damp = clampf(air_pr_rate * dt, 0.0f, 0.35f);
+        const float air_yaw_damp = clampf(air_yaw_rate * dt, 0.0f, 0.35f);
         const Vec3 ang_local = basis.mul_transpose(ang_vel);
         const Vec3 air_damp_local{
-            -ang_local.x * I_pitch * 0.04f,
-            -ang_local.y * I_yaw * 0.03f,
-            -ang_local.z * I_roll * 0.04f,
+            -ang_local.x * I_pitch * air_pr_damp,
+            -ang_local.y * I_yaw * air_yaw_damp,
+            -ang_local.z * I_roll * air_pr_damp,
         };
         sink.push_angular_impulse(jolt_solid_body_id, basis.mul(air_damp_local));
         const float free_spin = (thr > 0.05f) ? (dir_sign * thr * max_spd * 0.55f) : (v_fwd * 0.85f);
@@ -950,7 +1218,7 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
     // Engine sound load, gravel scrub & lateral skid telemetry
     const float slope_load = clampf(maxf(0.0f, fwd.y * dir_sign) * 2.4f, 0.0f, 0.7f);
     const float pivot_load = is_diff_drive ? (absf(str) * 0.35f) : 0.0f;
-    res.loco.effective_load = clampf(slope_load + tool_dig_load * 0.85f + pivot_load, 0.0f, 1.0f);
+    res.loco.effective_load = clampf(slope_load + eff_dig_load * 0.85f + pivot_load, 0.0f, 1.0f);
     if (res.grounded_stations > 0u) {
         const float wheel_contact_spd = 0.5f * (absf(res.loco.wheel_speed_l) + absf(res.loco.wheel_speed_r));
         const float contact_spd = maxf(absf(v_fwd) + absf(v_lat) * 1.6f, wheel_contact_spd);
@@ -965,6 +1233,60 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
         res.loco.lateral_skid = clampf(maxf(lat_slip, maxf(drift_slip, brake_slip)), 0.0f, 1.0f);
     }
     return res;
+}
+
+/* Backwards-compatible scalar overload forwarding to the generalized ExcavationLoadFeedback solver. */
+inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
+    uint32_t jolt_solid_body_id,
+    uint32_t jolt_walk_body_id,
+    const CollisionProfileDef& col,
+    const ArrangementPose& pose,
+    const UndercarriageSpec& spec,
+    const DriveControls& ctrl,
+    const Vec3d& pos,
+    const Quat& rot,
+    const Vec3& vel,
+    const Vec3& ang_vel,
+    const Vec3& com_local,
+    float payload_mass_kg,
+    float tyre_spring_scale,
+    const Vec3& grain_drag_force_world,
+    const Vec3& winch_force_world,
+    const Vec3& winch_torque_world,
+    float external_dig_drag_n,
+    float external_yaw_wall_damp_nm,
+    bool is_trencher,
+    bool allow_dynamic_tool_submerge,
+    float dt,
+    WorldSurfaceProbeFn surface_fn, void* surface_ctx,
+    TerrainHeightFn terrain_fn, TerrainHeightFn water_fn, void* world_ctx,
+    const JoltDynamicImpulseSink& sink
+) {
+    ExcavationLoadFeedback ex{};
+    if (is_trencher) {
+        ex.drag_force_n = maxf(0.0f, external_dig_drag_n);
+        ex.yaw_wall_damp_nm_per_rad = maxf(0.0f, external_yaw_wall_damp_nm);
+        ex.suppress_cutting_edge_drag = true;
+        const float w_n = maxf(250.0f, spec.mass_kg) * 9.81f;
+        if (ex.drag_force_n > 1.0f) {
+            ex.cut_load_norm = clampf(ex.drag_force_n / maxf(1.0f, w_n * 0.12f), 0.0f, 1.0f);
+        }
+        if (ex.yaw_wall_damp_nm_per_rad > 1.0f) {
+            const float ry = (spec.inertia_radius_m.y > 0.1f) ? spec.inertia_radius_m.y : 2.05f;
+            const float ref_damp = maxf(1.0f, maxf(250.0f, spec.mass_kg) * ry * ry * 1.4f);
+            ex.submerged_frac = clampf(ex.yaw_wall_damp_nm_per_rad / ref_damp, 0.0f, 1.0f);
+        }
+    }
+    return step_dynamic_vehicle_impulses(
+        jolt_solid_body_id, jolt_walk_body_id,
+        col, pose, spec, ctrl,
+        pos, rot, vel, ang_vel,
+        com_local, payload_mass_kg, tyre_spring_scale,
+        grain_drag_force_world, winch_force_world, winch_torque_world,
+        ex, allow_dynamic_tool_submerge, dt,
+        surface_fn, surface_ctx,
+        terrain_fn, water_fn, world_ctx, sink
+    );
 }
 
 } // namespace dt_vf

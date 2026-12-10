@@ -21,6 +21,52 @@
 
 namespace dt_vf {
 
+/* Per-vehicle rigid-body safety envelope (clamps extreme fall/spin and rescues under-terrain tunneling).
+ * Zero-initialized blueprints (clear_blueprint memset) resolve cleanly to safe defaults via effective_*(). */
+struct PhysicsSafetyDef {
+    float max_fall_speed_mps = 48.0f;          /* <= 0 => default 48.0 m/s */
+    float max_ang_vel_rad_s = 12.0f;           /* <= 0 => default 12.0 rad/s */
+    float under_terrain_rescue_sink_m = 1.25f; /* <= 0 => default 1.25 m */
+    bool  enable_under_terrain_rescue = true;
+    bool  disable_under_terrain_rescue = false; /* Explicit opt-out surviving memset-zeroed blueprints */
+    uint8_t default_init_tag = 1u;              /* 1 when value-initialized, 0 when memset-zeroed */
+    uint8_t pad_safety = 0u;
+
+    float effective_max_fall_speed() const {
+        return (isfinite_f(max_fall_speed_mps) && max_fall_speed_mps > 0.0f)
+            ? clampf(max_fall_speed_mps, 5.0f, 150.0f)
+            : 48.0f;
+    }
+    float effective_max_ang_vel() const {
+        return (isfinite_f(max_ang_vel_rad_s) && max_ang_vel_rad_s > 0.0f)
+            ? clampf(max_ang_vel_rad_s, 1.0f, 40.0f)
+            : 12.0f;
+    }
+    float effective_rescue_sink_m() const {
+        return (isfinite_f(under_terrain_rescue_sink_m) && under_terrain_rescue_sink_m > 0.0f)
+            ? clampf(under_terrain_rescue_sink_m, 0.25f, 10.0f)
+            : 1.25f;
+    }
+    bool effective_under_terrain_rescue() const {
+        if (disable_under_terrain_rescue) return false;
+        return (default_init_tag == 0u) ? true : enable_under_terrain_rescue;
+    }
+};
+
+/* Generalized tactile earth-engagement feedback passed from any digging/ripping/trenching/grading tool
+ * into the dynamic or standalone vehicle physics step (zero-initialized = inactive). */
+struct ExcavationLoadFeedback {
+    float cut_load_norm = 0.0f;                /* Normalized cutting/dig load [0..1] */
+    float drag_force_n = 0.0f;                 /* Longitudinal/resisting earth drag magnitude (N) */
+    Vec3  drag_lever_world{};                  /* World application point of buried boom/blade/ripper */
+    bool  has_drag_lever = false;              /* true => apply drag/wall/vertical impulses at drag_lever_world */
+    float lateral_wall_resist_n_per_mps = 0.0f;/* Opposes sideways sweeping of buried boom/ripper (N / (m/s)) */
+    float yaw_wall_damp_nm_per_rad = 0.0f;     /* Trench-wall yaw damping (N*m / (rad/s)) */
+    float submerged_frac = 0.0f;               /* Fraction of tool buried in earth [0..1] */
+    float vertical_reaction_n = 0.0f;          /* Upward/bite reaction at drag_lever_world (e.g. concrete refusal or plunge) */
+    bool  suppress_cutting_edge_drag = false;  /* Replaces vehicle-specific bypass: suppress generic lip drag */
+};
+
 struct UndercarriageSpec {
     uint32_t locomotion_kind;     /* DtVfLocomotionKind */
     uint32_t source;              /* DtVfUndercarriageSource: StockReuse or CustomMesh */
@@ -49,6 +95,18 @@ struct UndercarriageSpec {
     float throttle_rise_s;        /* Throttle/hydrostatic stroke ramp time constant (s) */
     float steer_rise_s;           /* Steering/counter-rotation ramp time constant (s) */
     float brake_rise_s;           /* Brake ramp time constant (s) */
+
+    // Generalized dynamic-body tuning (0 => automatic class defaults)
+    float drive_servo_gain = 0.0f;        /* Diff-drive proportional velocity gain (default 0.42 heavy tracked, 0.68 compact) */
+    float brake_servo_gain = 0.0f;        /* Diff-drive coast/brake hold gain (default 0.38 coast / 0.68 brake heavy tracked) */
+    float yaw_assist_gain = 0.0f;         /* Diff-drive yaw assist gain (default 0.24 heavy tracked, 0.36/0.40 compact) */
+    float grounded_pr_damp_rate = 0.0f;   /* Grounded pitch/roll damping rate in 1/s (default 2.2 tracked/skid, 1.4 wheeled) */
+    float airborne_ang_damp_rate = 0.0f;  /* Airborne pitch/roll gyro damping rate in 1/s (default 0.45; yaw 0.35 ratio) */
+    float track_pad_half_width_m = 0.0f;  /* >0 adds inner/outer lateral pad feelers on crawler tracks */
+    float power_v_floor_mps = 0.0f;       /* Power-curve speed floor (default 0.65 tracked, 1.40 wheeled/skid) */
+    float susp_zeta_comp = 0.0f;          /* Compression damping ratio override (0 => class default) */
+    float susp_zeta_reb = 0.0f;           /* Rebound damping ratio override (0 => class default) */
+    PhysicsSafetyDef safety{};            /* Speed/spin clamp & under-terrain rescue envelope */
 };
 
 /* Stable wire IDs for Dirt Town stock undercarriage donors (0 = blueprint default). */
@@ -266,7 +324,8 @@ inline LocomotionStepOut step_ground_locomotion(
     Vec3& io_ang_vel,
     float tyre_spring_scale = 1.0f,
     float payload_mass_kg = 0.0f,
-    const Vec3& support_normal_w = {0.0f, 1.0f, 0.0f}
+    const Vec3& support_normal_w = {0.0f, 1.0f, 0.0f},
+    const ExcavationLoadFeedback* excavation = nullptr
 ) {
     LocomotionStepOut out{};
     if (!isfinite_f(dt) || dt <= 0.0f) return out;
@@ -320,6 +379,67 @@ inline LocomotionStepOut step_ground_locomotion(
     const float I_yaw   = mass * ry * ry;
     const float I_roll  = mass * rz * rz;
 
+    const float ex_cut_load = excavation ? clampf(excavation->cut_load_norm, 0.0f, 1.0f) : 0.0f;
+    const float ex_sub_frac = excavation ? clampf(excavation->submerged_frac, 0.0f, 1.0f) : 0.0f;
+    const float eff_dig_load = clampf(
+        maxf((excavation && excavation->suppress_cutting_edge_drag) ? 0.0f : tool_dig_load, ex_cut_load),
+        0.0f, 1.0f);
+
+    // Apply generalized excavation resistance (lever-arm drag, vertical bite/refusal, lateral wall, yaw damp)
+    if (excavation) {
+        const Vec3 base_com = compute_effective_com_local(spec, payload_mass_kg);
+        const Vec3 com_w = basis.mul(base_com);
+        const Vec3d com_world{io_pos.x + com_w.x, io_pos.y + com_w.y, io_pos.z + com_w.z};
+        Vec3 r_ex{};
+        if (excavation->has_drag_lever
+            && isfinite_f(excavation->drag_lever_world.x)
+            && isfinite_f(excavation->drag_lever_world.y)
+            && isfinite_f(excavation->drag_lever_world.z)) {
+            const Vec3 cand{
+                static_cast<float>(static_cast<double>(excavation->drag_lever_world.x) - com_world.x),
+                static_cast<float>(static_cast<double>(excavation->drag_lever_world.y) - com_world.y),
+                static_cast<float>(static_cast<double>(excavation->drag_lever_world.z) - com_world.z),
+            };
+            if (length_sq(cand) <= 64.0f) r_ex = cand;
+        }
+        const Vec3 tool_vel = io_vel + cross(io_ang_vel, r_ex);
+        if (excavation->drag_force_n > 1.0f && isfinite_f(excavation->drag_force_n)) {
+            const float vf_ex = (absf(v_fwd) > 0.02f) ? v_fwd : dot(tool_vel, fwd);
+            if (absf(vf_ex) > 0.02f) {
+                const float max_drag = mass * absf(vf_ex) / maxf(dt * 2.0f, 0.01f);
+                const float drag_mag = minf(excavation->drag_force_n, max_drag);
+                const Vec3 f_drag = fwd * (-((vf_ex > 0.0f) ? 1.0f : -1.0f) * drag_mag);
+                total_force += f_drag;
+                total_torque += cross(r_ex, f_drag);
+            }
+        }
+        if (absf(excavation->vertical_reaction_n) > 1.0f && isfinite_f(excavation->vertical_reaction_n)) {
+            const float max_vert = mass * 9.81f * 0.75f;
+            const float fv = clampf(excavation->vertical_reaction_n, -max_vert, max_vert);
+            const Vec3 f_vert{0.0f, fv, 0.0f};
+            total_force += f_vert;
+            total_torque += cross(r_ex, f_vert);
+        }
+        if (excavation->lateral_wall_resist_n_per_mps > 1.0f && isfinite_f(excavation->lateral_wall_resist_n_per_mps)) {
+            const float v_lat_t = dot(tool_vel, right);
+            if (absf(v_lat_t) > 1e-4f) {
+                const float max_lat = (0.65f * mass * absf(v_lat_t)) / dt;
+                const float f_lat_mag = clampf(-v_lat_t * excavation->lateral_wall_resist_n_per_mps, -max_lat, max_lat);
+                const Vec3 f_lat = right * f_lat_mag;
+                total_force += f_lat;
+                total_torque += cross(r_ex, f_lat);
+            }
+        }
+        if (excavation->yaw_wall_damp_nm_per_rad > 1.0f && isfinite_f(excavation->yaw_wall_damp_nm_per_rad)) {
+            const float yaw_w = dot(io_ang_vel, up);
+            if (absf(yaw_w) > 1e-4f) {
+                const float max_t = (0.65f * I_yaw * absf(yaw_w)) / dt;
+                const float damp_t = minf(absf(yaw_w) * excavation->yaw_wall_damp_nm_per_rad, max_t);
+                total_torque -= up * (((yaw_w > 0.0f) ? 1.0f : -1.0f) * damp_t);
+            }
+        }
+    }
+
     float net_long_drive_n = 0.0f;
     if (grounded_probes > 0u) {
         // Power-limited hydrostatic / drivetrain rimpull curve:
@@ -332,11 +452,16 @@ inline LocomotionStepOut step_ground_locomotion(
         float avail_force = spec.drive_force_n;
         if (spec.power_kw > 1.0f) {
             const float p_watts = spec.power_kw * 1000.0f;
-            const float v_floor = (spec.locomotion_kind == DT_VF_LOCO_TRACKED) ? 0.65f : 1.45f;
+            const float v_floor = (spec.power_v_floor_mps > 0.05f)
+                ? spec.power_v_floor_mps
+                : ((spec.locomotion_kind == DT_VF_LOCO_TRACKED) ? 0.65f : 1.45f);
             const float eff_v = maxf(absf(v_fwd), v_floor);
             avail_force = minf(avail_force, p_watts / eff_v);
         }
-        const float drive_n = dir_sign * thr * avail_force * traction_mult * gov_curve * (1.0f - 0.42f * tool_dig_load);
+        const float dig_pen = excavation
+            ? clampf(1.0f - 0.55f * eff_dig_load, 0.30f, 1.0f)
+            : (1.0f - 0.42f * tool_dig_load);
+        const float drive_n = dir_sign * thr * avail_force * traction_mult * gov_curve * dig_pen;
         total_force += fwd * drive_n;
         net_long_drive_n += drive_n;
 
@@ -382,11 +507,14 @@ inline LocomotionStepOut step_ground_locomotion(
         // Steering yaw dynamics using body-up angular velocity (remains sign-correct on steep slopes/rolls)
         const float body_yaw_rate = dot(io_ang_vel, up);
         if (spec.locomotion_kind == DT_VF_LOCO_TRACKED || spec.locomotion_kind == DT_VF_LOCO_SKIDSTEER_WHEEL) {
-            const float load_turn_damp = 1.0f - 0.35f * tool_dig_load;
+            const float load_turn_damp = excavation
+                ? clampf(1.0f - 0.65f * ex_sub_frac - 0.30f * eff_dig_load, 0.22f, 1.0f)
+                : (1.0f - 0.35f * tool_dig_load);
             const float target_yaw_rate = str * spec.pivot_turn_rate_rad * load_turn_damp
                                         * (0.50f + 0.50f * maxf(thr, absf(str)));
             const float yaw_err = target_yaw_rate - body_yaw_rate;
-            const float yaw_gain = (spec.locomotion_kind == DT_VF_LOCO_TRACKED) ? 6.2f : 4.2f;
+            const float sub_yaw_scale = clampf(1.0f - 0.78f * ex_sub_frac, 0.15f, 1.0f);
+            const float yaw_gain = ((spec.locomotion_kind == DT_VF_LOCO_TRACKED) ? 6.2f : 4.2f) * sub_yaw_scale;
             total_torque += up * (yaw_err * I_yaw * yaw_gain);
             const float half_track = maxf(0.45f, spec.track_width_m * 0.5f);
             // Canonical right-handed frame (+X left, +Y up, +Z forward):
@@ -421,7 +549,15 @@ inline LocomotionStepOut step_ground_locomotion(
     } else {
         // Airborne angular damping + preserve steering angle and unloaded wheel coast/throttle spin
         const Vec3 ang_local = basis.mul_transpose(io_ang_vel);
-        total_torque -= basis.mul({ang_local.x * I_pitch * 0.8f, ang_local.y * I_yaw * 0.6f, ang_local.z * I_roll * 0.8f});
+        const float air_pr_rate = (spec.airborne_ang_damp_rate > 0.0f) ? spec.airborne_ang_damp_rate : 0.45f;
+        const float air_yaw_rate = (spec.airborne_ang_damp_rate > 0.0f)
+            ? (spec.airborne_ang_damp_rate * (0.35f / 0.45f))
+            : 0.35f;
+        total_torque -= basis.mul({
+            ang_local.x * I_pitch * air_pr_rate,
+            ang_local.y * I_yaw * air_yaw_rate,
+            ang_local.z * I_roll * air_pr_rate,
+        });
         out.steer_rad = (spec.locomotion_kind == DT_VF_LOCO_WHEELED) ? (str * spec.max_steer_rad) : (str * 0.45f);
         const float free_spin = (thr > 0.05f) ? (dir_sign * thr * max_spd * 0.55f) : (v_fwd * 0.85f);
         out.wheel_speed_l = free_spin;
@@ -439,10 +575,14 @@ inline LocomotionStepOut step_ground_locomotion(
     io_ang_vel += basis.mul(alpha_local) * dt;
 
     // Clamp extreme velocities for numerical stability
+    const float max_fall = spec.safety.effective_max_fall_speed();
+    const float max_spd_cap = maxf(65.0f, max_fall * 1.4f);
+    if (io_vel.y < -max_fall) io_vel.y = -max_fall;
     const float spd = length(io_vel);
-    if (spd > 65.0f) io_vel = io_vel * (65.0f / spd);
+    if (spd > max_spd_cap) io_vel = io_vel * (max_spd_cap / spd);
+    const float max_w = spec.safety.effective_max_ang_vel();
     const float aspd = length(io_ang_vel);
-    if (aspd > 6.5f) io_ang_vel = io_ang_vel * (6.5f / aspd);
+    if (aspd > max_w) io_ang_vel = io_ang_vel * (max_w / aspd);
 
     io_pos.x += io_vel.x * dt;
     io_pos.y += io_vel.y * dt;
@@ -458,7 +598,7 @@ inline LocomotionStepOut step_ground_locomotion(
     // Grade + dig + turn resistance for engine sounds
     const float slope_load = clampf(maxf(0.0f, fwd.y * dir_sign) * 2.4f, 0.0f, 0.7f);
     const float pivot_load = (spec.locomotion_kind != DT_VF_LOCO_WHEELED) ? (absf(str) * 0.35f) : 0.0f;
-    out.effective_load = clampf(slope_load + tool_dig_load * 0.85f + pivot_load, 0.0f, 1.0f);
+    out.effective_load = clampf(slope_load + eff_dig_load * 0.85f + pivot_load, 0.0f, 1.0f);
     if (grounded_probes > 0u) {
         // Rolling/pivot ground-contact factor [0..1]; speed-dependent pitch & gain curve is handled per ContactKind in engine-sounds.
         const float wheel_contact_spd = 0.5f * (absf(out.wheel_speed_l) + absf(out.wheel_speed_r));

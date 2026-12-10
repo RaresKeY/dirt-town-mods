@@ -52,7 +52,8 @@ struct ColliderShapeDef {
     float convex_radius;
     uint8_t is_dynamic_tool;  /* 1 = bucket/blade tool that scrapes terrain and reports dig load */
     uint8_t grain_tool_mode;  /* GrainToolMode: 0=none, 1=obb_body, 2=bucket_shell, 3=wheel_cyl */
-    uint8_t pad[2];
+    bool skip_when_cutting_edge_active = false; /* true => omit from chassis terrain contact when cutting_edge handles tool */
+    uint8_t pad_col = 0u;
 };
 
 struct GroundProbeDef {
@@ -95,10 +96,11 @@ struct CollisionProfileDef {
     FloodBoxDef flood_box;
     ToolCuttingEdgeDef cutting_edge;
     float bounding_radius_m;
+    float min_hull_bottom_y = 0.0f; /* Dynamic hull underbody clearance clamp (0 => default 0.20 m; clamped [0.14, 0.40] when > 0) */
 
     bool add_box(const char* name, int32_t part, Vec3 pos, Vec3 half_ext,
                  Quat rot = quat_identity(), bool dynamic_tool = false,
-                 uint8_t grain_mode = 0xFFu) {
+                 uint8_t grain_mode = 0xFFu, bool skip_on_cutting_edge = false) {
         if (shape_count >= kMaxCollidersPerVehicle) return false;
         auto& s = shapes[shape_count++];
         cstr_copy(s.name, sizeof(s.name), name);
@@ -112,6 +114,7 @@ struct CollisionProfileDef {
         s.grain_tool_mode = (grain_mode != 0xFFu)
             ? grain_mode
             : static_cast<uint8_t>(dynamic_tool ? kGrainToolBucketShell : kGrainToolObbBody);
+        s.skip_when_cutting_edge_active = skip_on_cutting_edge;
         return true;
     }
 
@@ -125,7 +128,9 @@ struct CollisionProfileDef {
         s.local_rot = quat_normalize(rot);
         s.half_extents = {half_len, radius, radius};
         s.convex_radius = 0.0f;
+        s.is_dynamic_tool = 0u;
         s.grain_tool_mode = kGrainToolObbBody;
+        s.skip_when_cutting_edge_active = false;
         return true;
     }
 
@@ -139,7 +144,9 @@ struct CollisionProfileDef {
         s.local_rot = quat_identity();
         s.half_extents = {radius, radius, radius};
         s.convex_radius = radius;
+        s.is_dynamic_tool = 0u;
         s.grain_tool_mode = kGrainToolObbBody;
+        s.skip_when_cutting_edge_active = false;
         return true;
     }
 
@@ -154,7 +161,9 @@ struct CollisionProfileDef {
         s.local_rot = quat_normalize(rot);
         s.half_extents = {half_height, radius, radius};
         s.convex_radius = minf(radius * 0.25f, 0.04f);
+        s.is_dynamic_tool = 0u;
         s.grain_tool_mode = grain_mode;
+        s.skip_when_cutting_edge_active = false;
         return true;
     }
 
@@ -169,7 +178,9 @@ struct CollisionProfileDef {
         s.local_rot = quat_normalize(rot);
         s.half_extents = half_ext;
         s.convex_radius = maxf(0.01f, conv_radius);
+        s.is_dynamic_tool = 0u;
         s.grain_tool_mode = kGrainToolObbBody;
+        s.skip_when_cutting_edge_active = false;
         return true;
     }
 
@@ -182,7 +193,9 @@ struct CollisionProfileDef {
         s.local_pos = pos;
         s.local_rot = quat_normalize(rot);
         s.half_extents = half_ext;
+        s.is_dynamic_tool = 0u;
         s.grain_tool_mode = kGrainToolNone;
+        s.skip_when_cutting_edge_active = false;
         return true;
     }
 
@@ -195,7 +208,9 @@ struct CollisionProfileDef {
         s.local_pos = pos;
         s.local_rot = quat_normalize(rot);
         s.half_extents = half_ext;
+        s.is_dynamic_tool = 0u;
         s.grain_tool_mode = kGrainToolNone;
+        s.skip_when_cutting_edge_active = false;
         return true;
     }
 
@@ -255,12 +270,15 @@ struct CollisionProfileDef {
             }
             Vec3 ext = s.half_extents;
             if (for_dynamic_hull && s.kind == DT_VF_COL_BOX && s.is_dynamic_tool == 0u) {
-                // Keep all non-tool structural chassis & track-frame hulls >= 0.20 m clear of static ground plane
+                // Keep all non-tool structural chassis & track-frame hulls clear of static ground plane
                 // so wheels/tracks ride purely on our critically-damped suspension probes (hull acts as bump-stop).
+                // Per-profile min_hull_bottom_y (when > 0, clamped >= 0.14 m) avoids oversized gaps on heavy crawlers.
                 const float bottom_y = vp.y - ext.y;
-                constexpr float kMinHullBottomY = 0.20f;
-                if (bottom_y < kMinHullBottomY && ext.y > 0.14f) {
-                    const float trim = minf(kMinHullBottomY - bottom_y, ext.y - 0.10f);
+                const float min_hull_bottom = (isfinite_f(min_hull_bottom_y) && min_hull_bottom_y > 0.0f)
+                    ? clampf(min_hull_bottom_y, 0.14f, 0.40f)
+                    : 0.20f;
+                if (bottom_y < min_hull_bottom && ext.y > 0.14f) {
+                    const float trim = minf(min_hull_bottom - bottom_y, ext.y - 0.10f);
                     ext.y -= trim * 0.5f;
                     vp.y  += trim * 0.5f;
                 }
@@ -339,6 +357,12 @@ struct CollisionProfileDef {
 };
 
 using TerrainHeightFn = float (*)(double x, double z, float ref_y, void* ctx);
+
+/* Generic terrain excavation cut parameters (shared across buckets, blades, rippers, and trenchers). */
+struct TerrainDigParams {
+    float max_cut_m = 0.026f;
+    float hardness_scale = 1.0f;
+};
 
 constexpr uint32_t kToolEdgeSampleCount = 5u;
 
@@ -476,7 +500,8 @@ inline CollisionContactResult evaluate_terrain_and_water(
         constexpr double kPatchStepM = 0.16;
         constexpr float kInvTwoPatch = 1.0f / static_cast<float>(2.0 * kPatchStepM);
 
-        for (uint32_t i = 0; i < col.probe_count && i < kMaxGroundProbes; ++i) {
+        // Reject wheel/track ground probes when rolled past ~81 deg or inverted so roof/side rests on chassis hulls only!
+        for (uint32_t i = 0; veh_up.y > 0.15f && i < col.probe_count && i < kMaxGroundProbes; ++i) {
             const auto& pr = col.probes[i];
             const Vec3 r_w = basis.mul(pr.local_pos);
             const Vec3 r_com = r_w - com_w;
@@ -738,8 +763,8 @@ inline CollisionContactResult evaluate_terrain_and_water(
                 && pose.visible[s.parent_part_idx] == 0u) {
                 continue;
             }
-            // When explicit cutting edge handles front boom/bucket contact, skip quick-attach coupler from double-bouncing
-            if (use_explicit_edge && cstr_eq(s.name, "qa_coupler")) continue;
+            // When explicit cutting edge handles front boom/bucket contact, skip flagged couplers/brackets from double-bouncing
+            if (use_explicit_edge && (s.skip_when_cutting_edge_active || cstr_eq(s.name, "qa_coupler"))) continue;
 
             const Vec3 vp = (s.parent_part_idx >= 0)
                 ? pose.point_in_vehicle_space(static_cast<uint32_t>(s.parent_part_idx), s.local_pos)
