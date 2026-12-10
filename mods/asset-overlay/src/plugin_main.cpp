@@ -10,8 +10,10 @@
  *     MOD SETTINGS -> ASSET OVERLAY telemetry + rescan section.
  *   - Unknown future builds (allow_unknown_build = true): fail-closed AOB scanner locates the
  *     unique ReadPackOrFile prologue in .text and installs a 19-byte stolen-prologue trampoline
- *     redirecting matching data-relative reads to loose disk override files without touching
- *     stock data.pack or requiring build-specific allocator RVAs.
+ *     (or chains through a pre-chainloaded loader's FF 25 / E9 detour) supporting fast loose
+ *     disk file redirects plus full key-level TOML merges (.toml.patch & merge_toml=true),
+ *     [[site_edit]] patching, and MemoryBuffer service overrides materialized via per-process
+ *     scratch files outside data/ with zero build-specific allocator RVAs.
  *   - Publishes the backwards-compatible "dt.asset_overlay" v1 C service API (with additive
  *     struct_size-gated tail including rescan_overlays).
  */
@@ -110,10 +112,13 @@ struct UiVec2 {
 };
 
 constexpr DWORD kGenericRead = 0x80000000u;
+constexpr DWORD kGenericWrite = 0x40000000u;
 constexpr DWORD kFileShareRead = 1u;
+constexpr DWORD kCreateAlways = 2u;
 constexpr DWORD kOpenExisting = 3u;
 constexpr DWORD kFileAttrDir = 0x10u;
 constexpr DWORD kFileAttrNormal = 0x80u;
+constexpr DWORD kFileAttrTemporary = 0x100u;
 constexpr DWORD kInvalidFileAttr = 0xFFFFFFFFu;
 constexpr DWORD kMemCommit = 0x1000u;
 constexpr DWORD kMemReserve = 0x2000u;
@@ -137,10 +142,14 @@ inline HANDLE invalid_handle() {
 
 #define K32_IMPORT extern "C" __declspec(dllimport)
 K32_IMPORT BOOL __stdcall DisableThreadLibraryCalls(HMODULE);
+K32_IMPORT BOOL __stdcall CreateDirectoryW(const char16_t*, void*);
 K32_IMPORT HANDLE __stdcall CreateFileW(const char16_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
 K32_IMPORT BOOL __stdcall GetFileSizeEx(HANDLE, int64_t*);
 K32_IMPORT BOOL __stdcall ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
+K32_IMPORT BOOL __stdcall WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
+K32_IMPORT BOOL __stdcall DeleteFileW(const char16_t*);
 K32_IMPORT BOOL __stdcall CloseHandle(HANDLE);
+K32_IMPORT DWORD __stdcall GetCurrentProcessId(void);
 K32_IMPORT HANDLE __stdcall FindFirstFileExW(const char16_t*, DWORD, void*, DWORD, void*, DWORD);
 K32_IMPORT BOOL __stdcall FindNextFileW(HANDLE, void*);
 K32_IMPORT BOOL __stdcall FindClose(HANDLE);
@@ -277,6 +286,9 @@ bool g_aob_survival_mode = false;
 uint32_t g_aob_read_rva = 0;
 AobReadSiteKind g_aob_site_kind = AobReadSiteKind::None;
 ReadPackOrFileFn g_aob_chain_next = nullptr;
+volatile uint32_t g_survival_scratch_seq = 0u;
+volatile uint32_t g_survival_cache_used = 0u;
+char g_survival_cache_dir[kMaxDiskPath]{};
 
 Win32CriticalSection g_lock{};
 bool g_lock_initialized = false;
@@ -490,6 +502,124 @@ bool file_exists_u8(const char* path_u8) {
     utf8_to_wide(path_u8, path_w, kMaxDiskPath);
     const DWORD attrs = GetFileAttributesW(path_w);
     return attrs != kInvalidFileAttr && (attrs & kFileAttrDir) == 0;
+}
+
+__attribute__((noinline))
+bool write_disk_file_u8(const char* path_u8, const void* data, size_t size) {
+    if (!path_u8 || !path_u8[0] || (!data && size > 0))
+        return false;
+    char16_t path_w[kMaxDiskPath];
+    utf8_to_wide(path_u8, path_w, kMaxDiskPath);
+    HANDLE h = CreateFileW(
+        path_w,
+        kGenericWrite,
+        0u,
+        nullptr,
+        kCreateAlways,
+        kFileAttrNormal | kFileAttrTemporary,
+        nullptr
+    );
+    if (!h || h == invalid_handle())
+        return false;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    size_t done = 0;
+    while (done < size) {
+        DWORD wrote = 0;
+        const size_t rem = size - done;
+        const DWORD chunk = rem > (1u << 24) ? (1u << 24) : static_cast<DWORD>(rem);
+        if (!WriteFile(h, bytes + done, chunk, &wrote, nullptr) || wrote == 0) {
+            CloseHandle(h);
+            DeleteFileW(path_w);
+            return false;
+        }
+        done += wrote;
+    }
+    CloseHandle(h);
+    return true;
+}
+
+__attribute__((noinline))
+void delete_disk_file_u8(const char* path_u8) {
+    if (!path_u8 || !path_u8[0])
+        return;
+    char16_t path_w[kMaxDiskPath];
+    utf8_to_wide(path_u8, path_w, kMaxDiskPath);
+    DeleteFileW(path_w);
+}
+
+__attribute__((noinline))
+bool ensure_survival_cache_dir(const char* game_dir, const char* cache_dir_u8) {
+    if (!game_dir || !cache_dir_u8 || !cache_dir_u8[0])
+        return false;
+    if (dir_exists_u8(cache_dir_u8))
+        return true;
+    char parent_u8[kMaxDiskPath];
+    if (!format_survival_overlay_dir(game_dir, parent_u8, sizeof(parent_u8)))
+        return false;
+    char16_t dir_w[kMaxDiskPath];
+    utf8_to_wide(parent_u8, dir_w, kMaxDiskPath);
+    CreateDirectoryW(dir_w, nullptr);
+    utf8_to_wide(cache_dir_u8, dir_w, kMaxDiskPath);
+    CreateDirectoryW(dir_w, nullptr);
+    return dir_exists_u8(cache_dir_u8);
+}
+
+struct SweepCacheScratch {
+    Win32FindDataW fd;
+    char path_u8[kMaxDiskPath];
+    char16_t path_w[kMaxDiskPath];
+    char entry_name[260];
+};
+
+/* Sweep leftover `<16-hex>_<8-hex>_<8-hex>.tmp` scratch files in `<game_dir>\dt_overlays\.cache`.
+ * When `pid_filter != 0`, deletes only files belonging to that PID (used on DLL_PROCESS_DETACH). */
+__attribute__((noinline))
+void sweep_survival_cache_dir(const char* cache_dir_u8, uint32_t pid_filter) {
+    if (!cache_dir_u8 || !cache_dir_u8[0] || !dir_exists_u8(cache_dir_u8))
+        return;
+    auto* sc = static_cast<SweepCacheScratch*>(
+        VirtualAlloc(nullptr, sizeof(SweepCacheScratch), kMemCommit | kMemReserve, kPageReadWrite)
+    );
+    if (!sc)
+        return;
+
+    str_copy(sc->path_u8, sizeof(sc->path_u8), cache_dir_u8);
+    append_str(sc->path_u8, sizeof(sc->path_u8), "\\*.tmp");
+    utf8_to_wide(sc->path_u8, sc->path_w, kMaxDiskPath);
+
+    HANDLE h = FindFirstFileExW(sc->path_w, 1u, &sc->fd, 0u, nullptr, 0u);
+    if (h && h != invalid_handle()) {
+        do {
+            if ((sc->fd.attributes & kFileAttrDir) != 0)
+                continue;
+            wide_to_utf8(sc->fd.file_name, sc->entry_name, sizeof(sc->entry_name));
+            uint32_t file_pid = 0;
+            if (!parse_survival_scratch_filename(sc->entry_name, &file_pid))
+                continue;
+            if (pid_filter != 0u && file_pid != pid_filter)
+                continue;
+            str_copy(sc->path_u8, sizeof(sc->path_u8), cache_dir_u8);
+            append_str(sc->path_u8, sizeof(sc->path_u8), "\\");
+            append_str(sc->path_u8, sizeof(sc->path_u8), sc->entry_name);
+            utf8_to_wide(sc->path_u8, sc->path_w, kMaxDiskPath);
+            DeleteFileW(sc->path_w);
+        } while (FindNextFileW(h, &sc->fd));
+        FindClose(h);
+    }
+    VirtualFree(sc, 0, kMemRelease);
+}
+
+inline void init_readonly_gcc_string(GccString& dst, char* buf, size_t len) {
+    if (len <= 15u) {
+        dst.ptr = dst.local_buf;
+        for (size_t i = 0; i <= len; ++i)
+            dst.local_buf[i] = buf[i];
+        dst.size = len;
+    } else {
+        dst.ptr = buf;
+        dst.size = len;
+        dst.capacity = len;
+    }
 }
 
 const char* skip_reason_label(uint8_t reason) {
@@ -961,15 +1091,25 @@ void on_post_init(void*) {
 }
 
 // ============================================================================
-// Hooked Pack::readEntry / findEntry / isDir / listDir Call Sites (Known Builds)
+// Shared Snapshot & Pipeline Helpers (Known-Build & AOB Survival Mode)
 // ============================================================================
 
 struct ReadScratch {
     FileOverrideEntry file_copy;
     TomlPatchEntry patch_copies[kMaxPatchesPerFile];
     uint8_t* mem_patch_copies[kMaxPatchesPerFile];
+    uint32_t patch_indices[kMaxPatchesPerFile];
+    uint32_t se_indices[kMaxSiteEditsPerFile];
     TomlMergeScratch merge_scratch;
     char key_copy[kMaxPackPath];
+    uint8_t* mem_file_copy;
+    size_t mem_file_size;
+    SiteEditEntry* se_copies;
+    size_t p_count;
+    size_t se_count;
+    bool has_file;
+    bool patches_truncated;
+    bool site_edits_truncated;
 };
 
 struct TomlWarnCtx {
@@ -988,6 +1128,188 @@ void toml_merge_warn_cb(const char* detail, void* ctx_ptr) {
     log_msg(DT_LOG_WARN, msg);
 }
 
+void* plugin_valloc_cb(size_t bytes, void*) {
+    return VirtualAlloc(nullptr, bytes ? bytes : 1u, kMemCommit | kMemReserve, kPageReadWrite);
+}
+
+void plugin_vfree_cb(void* ptr, void*) {
+    if (ptr)
+        VirtualFree(ptr, 0, kMemRelease);
+}
+
+uint8_t* plugin_read_disk_cb(const char* disk_path, size_t max_bytes, size_t& out_size, void*) {
+    return read_disk_file_alloc(disk_path, max_bytes, out_size);
+}
+
+__attribute__((noinline))
+ReadScratch* capture_slot_snapshot_locked(const HashSlot* slot, const char* norm_path, size_t norm_len) {
+    auto* scratch = static_cast<ReadScratch*>(
+        VirtualAlloc(nullptr, sizeof(ReadScratch), kMemCommit | kMemReserve, kPageReadWrite)
+    );
+    if (!scratch)
+        return nullptr;
+
+    str_copy_n(scratch->key_copy, sizeof(scratch->key_copy), norm_path, norm_len);
+    scratch->has_file = (slot->file_index != kEmptySlot);
+    const bool has_patches = (slot->patch_count > 0);
+    const bool has_site_edits = (slot->site_edit_count > 0);
+    scratch->mem_file_copy = nullptr;
+    scratch->mem_file_size = 0;
+
+    if (scratch->has_file) {
+        scratch->file_copy = g_index.files[slot->file_index];
+        // Snapshot MemoryBuffer bytes while holding g_lock so concurrent rescan/eviction is 100% safe.
+        if (scratch->file_copy.kind == SourceKind::MemoryBuffer) {
+            scratch->mem_file_size = scratch->file_copy.mem_size;
+            if (scratch->mem_file_size > 0 && scratch->file_copy.mem_data) {
+                scratch->mem_file_copy = static_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, scratch->mem_file_size, kMemCommit | kMemReserve, kPageReadWrite)
+                );
+                if (scratch->mem_file_copy)
+                    memcpy(scratch->mem_file_copy, scratch->file_copy.mem_data, scratch->mem_file_size);
+            }
+        }
+    }
+
+    scratch->p_count = 0;
+    scratch->patches_truncated = false;
+    if (has_patches) {
+        scratch->p_count = g_index.collect_patches_ordered(
+            norm_path, norm_len, scratch->patch_indices, kMaxPatchesPerFile, &scratch->patches_truncated
+        );
+    }
+    for (size_t i = 0; i < scratch->p_count; ++i) {
+        scratch->patch_copies[i] = g_index.patches[scratch->patch_indices[i]];
+        scratch->mem_patch_copies[i] = nullptr;
+        const auto& pe = scratch->patch_copies[i];
+        if (pe.kind == SourceKind::MemoryBuffer && pe.mem_data && pe.mem_size > 0) {
+            auto* copy = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, pe.mem_size, kMemCommit | kMemReserve, kPageReadWrite)
+            );
+            if (copy) {
+                memcpy(copy, pe.mem_data, pe.mem_size);
+                scratch->mem_patch_copies[i] = copy;
+            }
+        }
+    }
+
+    scratch->se_copies = nullptr;
+    scratch->se_count = 0;
+    scratch->site_edits_truncated = false;
+    if (has_site_edits) {
+        scratch->se_count = g_index.collect_site_edits_ordered(
+            norm_path, norm_len, scratch->se_indices, kMaxSiteEditsPerFile, &scratch->site_edits_truncated
+        );
+        if (scratch->se_count > 0) {
+            scratch->se_copies = static_cast<SiteEditEntry*>(
+                VirtualAlloc(nullptr, scratch->se_count * sizeof(SiteEditEntry), kMemCommit | kMemReserve, kPageReadWrite)
+            );
+            if (scratch->se_copies) {
+                for (size_t i = 0; i < scratch->se_count; ++i)
+                    scratch->se_copies[i] = g_index.site_edits[scratch->se_indices[i]];
+            } else {
+                scratch->se_count = 0;
+            }
+        }
+    }
+
+    if (scratch->patches_truncated || scratch->site_edits_truncated)
+        ++g_index.cap_warnings;
+    ++g_index.read_hits;
+    return scratch;
+}
+
+__attribute__((noinline))
+void log_snapshot_truncations(const ReadScratch* scratch) {
+    if (!scratch)
+        return;
+    if (scratch->patches_truncated) {
+        char wmsg[256];
+        str_copy(wmsg, sizeof(wmsg), "TOML patch list truncated at 64 patches for '");
+        append_str(wmsg, sizeof(wmsg), scratch->key_copy);
+        append_str(wmsg, sizeof(wmsg), "'");
+        log_msg(DT_LOG_WARN, wmsg);
+    }
+    if (scratch->site_edits_truncated) {
+        char wmsg[256];
+        str_copy(wmsg, sizeof(wmsg), "Site edit list truncated at 64 edits for '");
+        append_str(wmsg, sizeof(wmsg), scratch->key_copy);
+        append_str(wmsg, sizeof(wmsg), "'");
+        log_msg(DT_LOG_WARN, wmsg);
+    }
+}
+
+__attribute__((noinline))
+void release_read_snapshot(ReadScratch* scratch) {
+    if (!scratch)
+        return;
+    if (scratch->mem_file_copy)
+        VirtualFree(scratch->mem_file_copy, 0, kMemRelease);
+    for (size_t i = 0; i < scratch->p_count; ++i) {
+        if (scratch->mem_patch_copies[i])
+            VirtualFree(scratch->mem_patch_copies[i], 0, kMemRelease);
+    }
+    if (scratch->se_copies)
+        VirtualFree(scratch->se_copies, 0, kMemRelease);
+    VirtualFree(scratch, 0, kMemRelease);
+}
+
+void commit_pipeline_telemetry(const OverlayPipelineResult& res) {
+    if (res.toml_merges_applied == 0 && res.site_edits_applied == 0 && res.cap_warnings == 0)
+        return;
+    EnterCriticalSection(&g_lock);
+    g_index.toml_merges += res.toml_merges_applied;
+    g_index.site_edits_applied += res.site_edits_applied;
+    g_index.cap_warnings += res.cap_warnings;
+    LeaveCriticalSection(&g_lock);
+}
+
+/* Resolve lowest-priority `allow_as_base` fallback `.toml` patch bytes into a read-only view
+ * (setting `out_owned` if loaded from disk and `out_disk_path` when backed by a disk file). */
+bool load_fallback_base_patch(
+    const ReadScratch* scratch,
+    const char*& out_ptr,
+    size_t& out_len,
+    uint8_t*& out_owned,
+    size_t& out_consumed_idx,
+    const char*& out_disk_path
+) {
+    out_ptr = nullptr;
+    out_len = 0;
+    out_owned = nullptr;
+    out_consumed_idx = kPatternNotFound;
+    out_disk_path = nullptr;
+    for (size_t i = 0; i < scratch->p_count; ++i) {
+        const auto& pe = scratch->patch_copies[i];
+        if (!pe.allow_as_base)
+            continue;
+        if (pe.kind == SourceKind::MemoryBuffer) {
+            if (scratch->mem_patch_copies[i]) {
+                out_ptr = reinterpret_cast<const char*>(scratch->mem_patch_copies[i]);
+                out_len = pe.mem_size;
+                out_consumed_idx = i;
+                return true;
+            }
+        } else if (pe.kind == SourceKind::DiskFile) {
+            size_t fsz = 0;
+            uint8_t* bytes = read_disk_file_alloc(pe.disk_path, kMaxTomlMergeBytes, fsz);
+            if (bytes) {
+                out_ptr = reinterpret_cast<const char*>(bytes);
+                out_len = fsz;
+                out_owned = bytes;
+                out_consumed_idx = i;
+                out_disk_path = pe.disk_path;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Hooked Pack::readEntry / findEntry / isDir / listDir Call Sites (Known Builds)
+// ============================================================================
+
 uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* out) {
     if (!norm_key || !norm_key->ptr || !out)
         return g_orig_read_entry(pack, norm_key, out);
@@ -1003,242 +1325,101 @@ uint8_t hook_pack_read_entry(void* pack, const GccString* norm_key, GccString* o
         LeaveCriticalSection(&g_lock);
         return g_orig_read_entry(pack, norm_key, out);
     }
-
-    auto* scratch = static_cast<ReadScratch*>(
-        VirtualAlloc(nullptr, sizeof(ReadScratch), kMemCommit | kMemReserve, kPageReadWrite)
-    );
-    if (!scratch) {
-        LeaveCriticalSection(&g_lock);
-        return g_orig_read_entry(pack, norm_key, out);
-    }
-    str_copy_n(scratch->key_copy, sizeof(scratch->key_copy), norm_key->ptr, norm_key->size);
-
-    const bool has_file = (slot->file_index != kEmptySlot);
-    const bool has_patches = (slot->patch_count > 0);
-    const bool has_site_edits = (slot->site_edit_count > 0);
-    uint8_t* mem_file_copy = nullptr;
-    size_t mem_file_size = 0;
-    if (has_file) {
-        scratch->file_copy = g_index.files[slot->file_index];
-        // Snapshot MemoryBuffer bytes while holding g_lock so concurrent rescan/eviction is 100% safe.
-        if (scratch->file_copy.kind == SourceKind::MemoryBuffer) {
-            mem_file_size = scratch->file_copy.mem_size;
-            if (mem_file_size > 0 && scratch->file_copy.mem_data) {
-                mem_file_copy = static_cast<uint8_t*>(
-                    VirtualAlloc(nullptr, mem_file_size, kMemCommit | kMemReserve, kPageReadWrite)
-                );
-                if (mem_file_copy)
-                    memcpy(mem_file_copy, scratch->file_copy.mem_data, mem_file_size);
-            }
-        }
-    }
-
-    uint32_t patch_indices[kMaxPatchesPerFile]{};
-    size_t p_count = 0;
-    bool patches_truncated = false;
-    if (has_patches) {
-        p_count = g_index.collect_patches_ordered(
-            norm_key->ptr, norm_key->size, patch_indices, kMaxPatchesPerFile, &patches_truncated
-        );
-    }
-    for (size_t i = 0; i < p_count; ++i) {
-        scratch->patch_copies[i] = g_index.patches[patch_indices[i]];
-        scratch->mem_patch_copies[i] = nullptr;
-        const auto& pe = scratch->patch_copies[i];
-        if (pe.kind == SourceKind::MemoryBuffer && pe.mem_data && pe.mem_size > 0) {
-            auto* copy = static_cast<uint8_t*>(
-                VirtualAlloc(nullptr, pe.mem_size, kMemCommit | kMemReserve, kPageReadWrite)
-            );
-            if (copy) {
-                memcpy(copy, pe.mem_data, pe.mem_size);
-                scratch->mem_patch_copies[i] = copy;
-            }
-        }
-    }
-
-    SiteEditEntry* se_copies = nullptr;
-    size_t se_count = 0;
-    bool site_edits_truncated = false;
-    if (has_site_edits) {
-        uint32_t se_indices[kMaxSiteEditsPerFile]{};
-        se_count = g_index.collect_site_edits_ordered(
-            norm_key->ptr, norm_key->size, se_indices, kMaxSiteEditsPerFile, &site_edits_truncated
-        );
-        if (se_count > 0) {
-            se_copies = static_cast<SiteEditEntry*>(
-                VirtualAlloc(nullptr, se_count * sizeof(SiteEditEntry), kMemCommit | kMemReserve, kPageReadWrite)
-            );
-            if (se_copies) {
-                for (size_t i = 0; i < se_count; ++i)
-                    se_copies[i] = g_index.site_edits[se_indices[i]];
-            } else {
-                se_count = 0;
-            }
-        }
-    }
-
-    if (patches_truncated || site_edits_truncated)
-        ++g_index.cap_warnings;
-    ++g_index.read_hits;
+    ReadScratch* scratch = capture_slot_snapshot_locked(slot, norm_key->ptr, norm_key->size);
     LeaveCriticalSection(&g_lock);
+    if (!scratch)
+        return g_orig_read_entry(pack, norm_key, out);
 
-    if (patches_truncated) {
-        char wmsg[256];
-        str_copy(wmsg, sizeof(wmsg), "TOML patch list truncated at 64 patches for '");
-        append_str(wmsg, sizeof(wmsg), scratch->key_copy);
-        append_str(wmsg, sizeof(wmsg), "'");
-        log_msg(DT_LOG_WARN, wmsg);
-    }
-    if (site_edits_truncated) {
-        char wmsg[256];
-        str_copy(wmsg, sizeof(wmsg), "Site edit list truncated at 64 edits for '");
-        append_str(wmsg, sizeof(wmsg), scratch->key_copy);
-        append_str(wmsg, sizeof(wmsg), "'");
-        log_msg(DT_LOG_WARN, wmsg);
-    }
+    log_snapshot_truncations(scratch);
 
-    // Step A: Populate base bytes from direct file override, stock data.pack, or (if absent
+    // Step A: Obtain base bytes from direct file override, stock data.pack, or (if absent
     // from stock data.pack) the lowest-priority merge_toml=true fallback .toml file.
-    uint8_t ok = 0;
+    const char* base_ptr = nullptr;
+    size_t base_len = 0;
+    uint8_t* base_owned = nullptr;
+    bool have_base = false;
+    bool out_already_populated = false;
     size_t consumed_base_patch = kPatternNotFound;
-    if (has_file) {
+    const char* unused_disk_path = nullptr;
+
+    if (scratch->has_file) {
         if (scratch->file_copy.kind == SourceKind::MemoryBuffer) {
-            if (mem_file_size == 0 || mem_file_copy != nullptr) {
-                ok = gcc_string_assign(out, mem_file_copy, mem_file_size, g_game_new, g_game_delete) ? 1u : 0u;
+            if (scratch->mem_file_size == 0 || scratch->mem_file_copy != nullptr) {
+                base_ptr = reinterpret_cast<const char*>(scratch->mem_file_copy);
+                base_len = scratch->mem_file_size;
+                have_base = true;
             }
         } else if (scratch->file_copy.kind == SourceKind::DiskFile) {
             size_t fsz = 0;
-            uint8_t* bytes = read_disk_file_alloc(scratch->file_copy.disk_path, kMaxAssetFileBytes, fsz);
-            if (bytes) {
-                ok = gcc_string_assign(out, bytes, fsz, g_game_new, g_game_delete) ? 1u : 0u;
-                VirtualFree(bytes, 0, kMemRelease);
+            base_owned = read_disk_file_alloc(scratch->file_copy.disk_path, kMaxAssetFileBytes, fsz);
+            if (base_owned) {
+                base_ptr = reinterpret_cast<const char*>(base_owned);
+                base_len = fsz;
+                have_base = true;
             }
         }
-        if (!ok)
-            ok = g_orig_read_entry(pack, norm_key, out);
+        if (!have_base && g_orig_read_entry(pack, norm_key, out)) {
+            base_ptr = out->ptr;
+            base_len = out->size;
+            out_already_populated = true;
+            have_base = true;
+        }
     } else {
-        ok = g_orig_read_entry(pack, norm_key, out);
-        if (!ok && p_count > 0) {
-            for (size_t i = 0; i < p_count; ++i) {
-                const auto& pe = scratch->patch_copies[i];
-                if (!pe.allow_as_base)
-                    continue;
-                if (pe.kind == SourceKind::MemoryBuffer) {
-                    if (scratch->mem_patch_copies[i]
-                        && gcc_string_assign(out, scratch->mem_patch_copies[i], pe.mem_size, g_game_new, g_game_delete)) {
-                        ok = 1u;
-                        consumed_base_patch = i;
-                        break;
-                    }
-                } else if (pe.kind == SourceKind::DiskFile) {
-                    size_t fsz = 0;
-                    uint8_t* bytes = read_disk_file_alloc(pe.disk_path, kMaxTomlMergeBytes, fsz);
-                    if (bytes) {
-                        if (gcc_string_assign(out, bytes, fsz, g_game_new, g_game_delete)) {
-                            ok = 1u;
-                            consumed_base_patch = i;
-                        }
-                        VirtualFree(bytes, 0, kMemRelease);
-                        if (ok)
-                            break;
-                    }
-                }
-            }
+        if (g_orig_read_entry(pack, norm_key, out)) {
+            base_ptr = out->ptr;
+            base_len = out->size;
+            out_already_populated = true;
+            have_base = true;
+        } else if (scratch->p_count > 0) {
+            have_base = load_fallback_base_patch(
+                scratch, base_ptr, base_len, base_owned, consumed_base_patch, unused_disk_path
+            );
         }
     }
 
-    if (mem_file_copy)
-        VirtualFree(mem_file_copy, 0, kMemRelease);
-
-    if (!ok) {
-        for (size_t i = 0; i < p_count; ++i) {
-            if (scratch->mem_patch_copies[i])
-                VirtualFree(scratch->mem_patch_copies[i], 0, kMemRelease);
-        }
-        if (se_copies)
-            VirtualFree(se_copies, 0, kMemRelease);
-        VirtualFree(scratch, 0, kMemRelease);
+    if (!have_base) {
+        if (base_owned)
+            VirtualFree(base_owned, 0, kMemRelease);
+        release_read_snapshot(scratch);
         return 0u;
     }
 
-    // Step B: Apply composable key-level TOML patches in ascending (priority, sequence) order.
-    TomlWarnCtx warn_ctx{scratch->key_copy};
-    for (size_t i = 0; i < p_count; ++i) {
-        if (consumed_base_patch != kPatternNotFound && i <= consumed_base_patch)
-            continue;
-        const auto& pe = scratch->patch_copies[i];
-        const char* patch_text = nullptr;
-        size_t patch_len = 0;
-        uint8_t* disk_patch_buf = nullptr;
+    // Steps B & C: Run shared key-level TOML merge & [[site_edit]] pipeline.
+    OverlayPipelineResult pipe_res{};
+    if (scratch->p_count > 0 || scratch->se_count > 0) {
+        TomlWarnCtx warn_ctx{scratch->key_copy};
+        OverlayPipelineOps pipe_ops{};
+        pipe_ops.alloc_fn = &plugin_valloc_cb;
+        pipe_ops.free_fn = &plugin_vfree_cb;
+        pipe_ops.read_disk_fn = &plugin_read_disk_cb;
+        pipe_ops.warn_fn = &toml_merge_warn_cb;
+        pipe_ops.warn_ctx = &warn_ctx;
+        pipe_ops.max_merge_bytes = kMaxTomlMergeBytes;
 
-        if (pe.kind == SourceKind::MemoryBuffer) {
-            patch_text = reinterpret_cast<const char*>(scratch->mem_patch_copies[i]);
-            patch_len = pe.mem_size;
-        } else if (pe.kind == SourceKind::DiskFile) {
-            disk_patch_buf = read_disk_file_alloc(pe.disk_path, kMaxTomlMergeBytes, patch_len);
-            patch_text = reinterpret_cast<const char*>(disk_patch_buf);
-        }
-        if (!patch_text || patch_len == 0) {
-            if (disk_patch_buf)
-                VirtualFree(disk_patch_buf, 0, kMemRelease);
-            continue;
-        }
-
-        const size_t merged_cap = out->size + patch_len + 4096u;
-        if (merged_cap <= kMaxTomlMergeBytes) {
-            auto* merged = static_cast<char*>(VirtualAlloc(nullptr, merged_cap, kMemCommit | kMemReserve, kPageReadWrite));
-            if (merged) {
-                size_t merged_len = 0;
-                if (merge_toml_text(out->ptr, out->size, patch_text, patch_len,
-                                    merged, merged_cap, merged_len, &scratch->merge_scratch,
-                                    &toml_merge_warn_cb, &warn_ctx)) {
-                    gcc_string_assign(out, merged, merged_len, g_game_new, g_game_delete);
-                    EnterCriticalSection(&g_lock);
-                    ++g_index.toml_merges;
-                    LeaveCriticalSection(&g_lock);
-                } else if (scratch->merge_scratch.ops_truncated
-                           || scratch->merge_scratch.appends_truncated
-                           || scratch->merge_scratch.norm_pool_overflow
-                           || scratch->merge_scratch.buffer_overflow) {
-                    EnterCriticalSection(&g_lock);
-                    ++g_index.cap_warnings;
-                    LeaveCriticalSection(&g_lock);
-                }
-                VirtualFree(merged, 0, kMemRelease);
-            }
-        }
-        if (disk_patch_buf)
-            VirtualFree(disk_patch_buf, 0, kMemRelease);
+        apply_overlay_merge_and_edits(
+            base_ptr, base_len,
+            scratch->patch_copies, scratch->mem_patch_copies, scratch->p_count, consumed_base_patch,
+            scratch->se_copies, scratch->se_count,
+            &scratch->merge_scratch, pipe_ops, pipe_res
+        );
+        commit_pipeline_telemetry(pipe_res);
     }
 
-    for (size_t i = 0; i < p_count; ++i) {
-        if (scratch->mem_patch_copies[i])
-            VirtualFree(scratch->mem_patch_copies[i], 0, kMemRelease);
+    uint8_t ok = 0;
+    if (pipe_res.modified) {
+        ok = gcc_string_assign(out, pipe_res.owned_buf, pipe_res.len, g_game_new, g_game_delete) ? 1u : 0u;
+    } else if (out_already_populated) {
+        ok = 1u;
+    } else {
+        ok = gcc_string_assign(out, base_ptr, base_len, g_game_new, g_game_delete) ? 1u : 0u;
     }
 
-    // Step C: Apply matching in-memory [[site_edit]] records in declared order.
-    for (size_t i = 0; i < se_count; ++i) {
-        const auto& edit = se_copies[i];
-        const size_t edit_cap = out->size + edit.replace_len + edit.append_len + 64u;
-        if (edit_cap <= kMaxTomlMergeBytes) {
-            auto* edited = static_cast<char*>(VirtualAlloc(nullptr, edit_cap, kMemCommit | kMemReserve, kPageReadWrite));
-            if (edited) {
-                size_t edited_len = 0;
-                if (apply_site_edit(out->ptr, out->size, edit, edited, edit_cap, edited_len)) {
-                    gcc_string_assign(out, edited, edited_len, g_game_new, g_game_delete);
-                    EnterCriticalSection(&g_lock);
-                    ++g_index.site_edits_applied;
-                    LeaveCriticalSection(&g_lock);
-                }
-                VirtualFree(edited, 0, kMemRelease);
-            }
-        }
-    }
-
-    if (se_copies)
-        VirtualFree(se_copies, 0, kMemRelease);
-    VirtualFree(scratch, 0, kMemRelease);
-    return 1u;
+    if (pipe_res.owned_buf)
+        VirtualFree(pipe_res.owned_buf, 0, kMemRelease);
+    if (base_owned)
+        VirtualFree(base_owned, 0, kMemRelease);
+    release_read_snapshot(scratch);
+    return ok;
 }
 
 const void* hook_is_file_find(void* pack, const GccString* norm_key) {
@@ -1313,7 +1494,7 @@ GccStringVec* hook_list_dir(GccStringVec* sret_out, void* pack, const GccString*
 }
 
 // ============================================================================
-// Unknown-Build AOB Survival Hook (ReadPackOrFile Loose-File Path Redirect)
+// Unknown-Build AOB Survival Hook (Disk Redirect + Full TOML Merge / Site Edits / MemoryBuffer)
 // ============================================================================
 
 inline uint64_t call_aob_read_orig(
@@ -1325,6 +1506,51 @@ inline uint64_t call_aob_read_orig(
     if (g_aob_chain_next)
         return g_aob_chain_next(path, out, arg3, arg4);
     return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+}
+
+/* Materialize transformed/in-memory bytes into a per-process, per-read scratch file outside
+ * `data/` (`<game_dir>\dt_overlays\.cache\<fnv64>_<pid>_<seq>.tmp`), let the game's own
+ * ReadPackOrFile disk path allocate & populate `out`, then delete the scratch file immediately. */
+__attribute__((noinline))
+bool materialize_and_read_survival_scratch(
+    const char* norm_key,
+    const void* data,
+    size_t size,
+    void* out,
+    uint64_t arg3,
+    uint64_t arg4,
+    uint64_t& out_rc
+) {
+    out_rc = 0;
+    const char* game_dir = g_api ? g_api->game_dir : nullptr;
+    if (!game_dir || !game_dir[0] || !norm_key || !norm_key[0])
+        return false;
+
+    char cache_dir[kMaxDiskPath];
+    if (!format_survival_cache_dir(game_dir, cache_dir, sizeof(cache_dir)))
+        return false;
+    if (!ensure_survival_cache_dir(game_dir, cache_dir))
+        return false;
+
+    const uint32_t pid = GetCurrentProcessId();
+    const uint32_t seq = __atomic_add_fetch(&g_survival_scratch_seq, 1u, __ATOMIC_RELAXED);
+    char scratch_path[kMaxDiskPath];
+    size_t scratch_len = 0;
+    if (!format_survival_scratch_path(
+            game_dir, norm_key, str_len(norm_key), pid, seq,
+            scratch_path, sizeof(scratch_path), &scratch_len)) {
+        return false;
+    }
+
+    __atomic_store_n(&g_survival_cache_used, 1u, __ATOMIC_RELEASE);
+    if (!write_disk_file_u8(scratch_path, data, size))
+        return false;
+
+    GccString temp_gcc_str{};
+    init_readonly_gcc_string(temp_gcc_str, scratch_path, scratch_len);
+    out_rc = call_aob_read_orig(&temp_gcc_str, out, arg3, arg4);
+    delete_disk_file_u8(scratch_path);
+    return true;
 }
 
 uint64_t hook_aob_read_pack_or_file(
@@ -1342,43 +1568,172 @@ uint64_t hook_aob_read_pack_or_file(
 
     char norm[kMaxPackPath];
     size_t nlen = 0;
-    // Accept relative pack paths and absolute <game_dir>\data\... paths; reject overlay/mods/profile paths cleanly.
+    // Accept relative pack paths and absolute <game_dir>\data\... paths; reject overlay/mods/cache/profile paths cleanly.
     if (!extract_aob_pack_path(path->ptr, path->size, g_api ? g_api->game_dir : nullptr, norm, sizeof(norm), &nlen))
         return call_aob_read_orig(path, out, arg3, arg4);
 
     char disk_override[kMaxDiskPath];
-    bool use_override = false;
+    bool use_fast_disk_swap = false;
+    ReadScratch* scratch = nullptr;
+
     EnterCriticalSection(&g_lock);
     const HashSlot* slot = g_index.find_path_slot(norm, nlen);
-    if (slot && slot->file_index != kEmptySlot) {
-        const auto& f = g_index.files[slot->file_index];
-        if (f.kind == SourceKind::DiskFile && f.disk_path[0]) {
-            str_copy(disk_override, sizeof(disk_override), f.disk_path);
-            use_override = true;
-            ++g_index.read_hits;
-        }
-    } else {
+    if (!slot) {
         ++g_index.read_misses;
+        LeaveCriticalSection(&g_lock);
+        return call_aob_read_orig(path, out, arg3, arg4);
     }
-    LeaveCriticalSection(&g_lock);
 
-    if (!use_override || !file_exists_u8(disk_override))
+    const bool has_file = (slot->file_index != kEmptySlot);
+    const bool needs_pipeline = (slot->patch_count > 0 || slot->site_edit_count > 0)
+        || (has_file && g_index.files[slot->file_index].kind == SourceKind::MemoryBuffer);
+
+    if (!needs_pipeline) {
+        if (has_file) {
+            const auto& f = g_index.files[slot->file_index];
+            if (f.kind == SourceKind::DiskFile && f.disk_path[0]) {
+                str_copy(disk_override, sizeof(disk_override), f.disk_path);
+                use_fast_disk_swap = true;
+                ++g_index.read_hits;
+            }
+        }
+        LeaveCriticalSection(&g_lock);
+        if (!use_fast_disk_swap || !file_exists_u8(disk_override))
+            return call_aob_read_orig(path, out, arg3, arg4);
+        GccString swapped{};
+        init_readonly_gcc_string(swapped, disk_override, str_len(disk_override));
+        return call_aob_read_orig(&swapped, out, arg3, arg4);
+    }
+
+    if (!out) {
+        LeaveCriticalSection(&g_lock);
+        return call_aob_read_orig(path, out, arg3, arg4);
+    }
+
+    scratch = capture_slot_snapshot_locked(slot, norm, nlen);
+    LeaveCriticalSection(&g_lock);
+    if (!scratch)
         return call_aob_read_orig(path, out, arg3, arg4);
 
-    // Construct a read-only local GccString view (const std::string& callee never frees it).
-    GccString swapped{};
-    const size_t dlen = str_len(disk_override);
-    if (dlen <= 15u) {
-        swapped.ptr = swapped.local_buf;
-        for (size_t i = 0; i <= dlen; ++i)
-            swapped.local_buf[i] = disk_override[i];
-        swapped.size = dlen;
+    log_snapshot_truncations(scratch);
+
+    // Step A: Obtain base bytes from DiskFile / MemoryBuffer override, stock ReadPackOrFile,
+    // or (when absent from stock data.pack) the lowest-priority allow_as_base .toml patch.
+    auto* out_str = static_cast<GccString*>(out);
+    const char* base_ptr = nullptr;
+    size_t base_len = 0;
+    uint8_t* base_owned = nullptr;
+    bool have_base = false;
+    bool out_already_populated = false;
+    uint64_t orig_rc = 0;
+    size_t consumed_base_patch = kPatternNotFound;
+    const char* unmodified_disk_path = nullptr;
+
+    if (scratch->has_file) {
+        if (scratch->file_copy.kind == SourceKind::MemoryBuffer) {
+            if (scratch->mem_file_size == 0 || scratch->mem_file_copy != nullptr) {
+                base_ptr = reinterpret_cast<const char*>(scratch->mem_file_copy);
+                base_len = scratch->mem_file_size;
+                have_base = true;
+            }
+        } else if (scratch->file_copy.kind == SourceKind::DiskFile) {
+            size_t fsz = 0;
+            base_owned = read_disk_file_alloc(scratch->file_copy.disk_path, kMaxAssetFileBytes, fsz);
+            if (base_owned) {
+                base_ptr = reinterpret_cast<const char*>(base_owned);
+                base_len = fsz;
+                unmodified_disk_path = scratch->file_copy.disk_path;
+                have_base = true;
+            }
+        }
+        if (!have_base) {
+            orig_rc = call_aob_read_orig(path, out, arg3, arg4);
+            if ((orig_rc & 0xFFu) != 0u && out_str->ptr && out_str->size <= kMaxAssetFileBytes) {
+                base_ptr = out_str->ptr;
+                base_len = out_str->size;
+                out_already_populated = true;
+                have_base = true;
+            }
+        }
     } else {
-        swapped.ptr = disk_override;
-        swapped.size = dlen;
-        swapped.capacity = dlen;
+        orig_rc = call_aob_read_orig(path, out, arg3, arg4);
+        if ((orig_rc & 0xFFu) != 0u && out_str->ptr && out_str->size <= kMaxAssetFileBytes) {
+            base_ptr = out_str->ptr;
+            base_len = out_str->size;
+            out_already_populated = true;
+            have_base = true;
+        } else if (scratch->p_count > 0) {
+            have_base = load_fallback_base_patch(
+                scratch, base_ptr, base_len, base_owned, consumed_base_patch, unmodified_disk_path
+            );
+        }
     }
-    return call_aob_read_orig(&swapped, out, arg3, arg4);
+
+    if (!have_base) {
+        if (base_owned)
+            VirtualFree(base_owned, 0, kMemRelease);
+        release_read_snapshot(scratch);
+        return orig_rc;
+    }
+
+    // Steps B & C: Run shared key-level TOML merge & [[site_edit]] pipeline in VirtualAlloc buffers.
+    OverlayPipelineResult pipe_res{};
+    if (scratch->p_count > 0 || scratch->se_count > 0) {
+        TomlWarnCtx warn_ctx{scratch->key_copy};
+        OverlayPipelineOps pipe_ops{};
+        pipe_ops.alloc_fn = &plugin_valloc_cb;
+        pipe_ops.free_fn = &plugin_vfree_cb;
+        pipe_ops.read_disk_fn = &plugin_read_disk_cb;
+        pipe_ops.warn_fn = &toml_merge_warn_cb;
+        pipe_ops.warn_ctx = &warn_ctx;
+        pipe_ops.max_merge_bytes = kMaxTomlMergeBytes;
+
+        apply_overlay_merge_and_edits(
+            base_ptr, base_len,
+            scratch->patch_copies, scratch->mem_patch_copies, scratch->p_count, consumed_base_patch,
+            scratch->se_copies, scratch->se_count,
+            &scratch->merge_scratch, pipe_ops, pipe_res
+        );
+        commit_pipeline_telemetry(pipe_res);
+    }
+
+    // Step D: Deliver final bytes into `out` via the game's own ReadPackOrFile disk path.
+    uint64_t final_rc = orig_rc;
+    if (!pipe_res.modified && out_already_populated) {
+        final_rc = orig_rc;
+    } else if (!pipe_res.modified && unmodified_disk_path && unmodified_disk_path[0]) {
+        str_copy(disk_override, sizeof(disk_override), unmodified_disk_path);
+        GccString swapped{};
+        init_readonly_gcc_string(swapped, disk_override, str_len(disk_override));
+        final_rc = call_aob_read_orig(&swapped, out, arg3, arg4);
+    } else {
+        const void* final_data = pipe_res.modified ? static_cast<const void*>(pipe_res.owned_buf) : static_cast<const void*>(base_ptr);
+        const size_t final_len = pipe_res.modified ? pipe_res.len : base_len;
+        if (!materialize_and_read_survival_scratch(scratch->key_copy, final_data, final_len, out, arg3, arg4, final_rc)) {
+            char wmsg[256];
+            str_copy(wmsg, sizeof(wmsg), "AOB survival mode: failed to materialize scratch file for '");
+            append_str(wmsg, sizeof(wmsg), scratch->key_copy);
+            append_str(wmsg, sizeof(wmsg), "'; falling back to unpatched read");
+            log_msg(DT_LOG_WARN, wmsg);
+            if (out_already_populated) {
+                final_rc = orig_rc;
+            } else if (unmodified_disk_path && unmodified_disk_path[0]) {
+                str_copy(disk_override, sizeof(disk_override), unmodified_disk_path);
+                GccString swapped{};
+                init_readonly_gcc_string(swapped, disk_override, str_len(disk_override));
+                final_rc = call_aob_read_orig(&swapped, out, arg3, arg4);
+            } else {
+                final_rc = call_aob_read_orig(path, out, arg3, arg4);
+            }
+        }
+    }
+
+    if (pipe_res.owned_buf)
+        VirtualFree(pipe_res.owned_buf, 0, kMemRelease);
+    if (base_owned)
+        VirtualFree(base_owned, 0, kMemRelease);
+    release_read_snapshot(scratch);
+    return final_rc;
 }
 
 // Separate helper taking `host` so static offset verifiers auditing fixed known-build RVAs
@@ -1742,6 +2097,14 @@ void on_mod_settings_ui(float row_height, void*) {
 }
 
 void cleanup_on_detach() {
+    if (g_aob_survival_mode
+        && __atomic_load_n(&g_survival_cache_used, __ATOMIC_ACQUIRE) != 0u
+        && g_survival_cache_dir[0] != '\0') {
+        sweep_survival_cache_dir(g_survival_cache_dir, GetCurrentProcessId());
+    }
+    __atomic_store_n(&g_survival_cache_used, 0u, __ATOMIC_RELEASE);
+    g_survival_cache_dir[0] = '\0';
+
     for (size_t i = 0; i < g_svc_mem_file_count; ++i) {
         if (g_svc_mem_files[i].data) {
             VirtualFree(g_svc_mem_files[i].data, 0, kMemRelease);
@@ -1811,6 +2174,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_aob_read_rva = 0;
     g_aob_site_kind = AobReadSiteKind::None;
     g_aob_chain_next = nullptr;
+    __atomic_store_n(&g_survival_scratch_seq, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_survival_cache_used, 0u, __ATOMIC_RELEASE);
+    g_survival_cache_dir[0] = '\0';
 
     if (g_profile != nullptr) {
         const auto& p = *g_profile;
@@ -1898,6 +2264,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_aob_survival_mode = true;
         g_aob_read_rva = fn_rva;
         g_aob_site_kind = aob_match.kind;
+        if (api->game_dir && format_survival_cache_dir(api->game_dir, g_survival_cache_dir, sizeof(g_survival_cache_dir))) {
+            sweep_survival_cache_dir(g_survival_cache_dir, 0u);
+        }
     }
 
     EnterCriticalSection(&g_lock);
@@ -1925,7 +2294,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         api->register_post_init(&on_post_init, nullptr);
     }
 
-    char msg[256];
+    char msg[320];
     if (g_aob_survival_mode) {
         str_copy(msg, sizeof(msg), "Asset Overlay active via AOB survival mode (ReadPackOrFile=");
         append_hex32(msg, sizeof(msg), g_aob_read_rva);
@@ -1933,11 +2302,15 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
             append_str(msg, sizeof(msg), " [chained-ff25]");
         else if (g_aob_site_kind == AobReadSiteKind::ChainedE9)
             append_str(msg, sizeof(msg), " [chained-e9]");
-        append_str(msg, sizeof(msg), ", loose_files=");
+        append_str(msg, sizeof(msg), ", files=");
         append_u32(msg, sizeof(msg), g_index.file_count);
+        append_str(msg, sizeof(msg), " patches=");
+        append_u32(msg, sizeof(msg), g_index.patch_count);
+        append_str(msg, sizeof(msg), " site_edits=");
+        append_u32(msg, sizeof(msg), g_index.site_edit_count);
         append_str(msg, sizeof(msg), " roots=");
         append_u32(msg, sizeof(msg), g_index.disk_root_count);
-        append_str(msg, sizeof(msg), "; loose disk overrides active, TOML merges/site_edits require known build)");
+        append_str(msg, sizeof(msg), "; overrides/TOML merges/site_edits active, virtual dir discovery requires known build)");
     } else {
         str_copy(msg, sizeof(msg), "Asset & TOML Overlay active (files=");
         append_u32(msg, sizeof(msg), g_index.file_count);

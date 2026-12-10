@@ -1171,14 +1171,318 @@ static void test_aob_read_site_chaining() {
     std::printf("[PASS] test_aob_read_site_chaining\n");
 }
 
+struct MockPipeAllocState {
+    size_t allocs = 0;
+    size_t frees = 0;
+    const char* disk_path_a = nullptr;
+    const char* disk_body_a = nullptr;
+    const char* disk_path_b = nullptr;
+    const char* disk_body_b = nullptr;
+    size_t warn_count = 0;
+};
+
+static void* mock_pipe_alloc(size_t bytes, void* ctx) {
+    auto* st = static_cast<MockPipeAllocState*>(ctx);
+    ++st->allocs;
+    return std::malloc(bytes ? bytes : 1u);
+}
+
+static void mock_pipe_free(void* ptr, void* ctx) {
+    if (!ptr)
+        return;
+    auto* st = static_cast<MockPipeAllocState*>(ctx);
+    ++st->frees;
+    std::free(ptr);
+}
+
+static uint8_t* mock_pipe_read_disk(const char* disk_path, size_t max_bytes, size_t& out_size, void* ctx) {
+    out_size = 0;
+    auto* st = static_cast<MockPipeAllocState*>(ctx);
+    const char* body = nullptr;
+    if (st->disk_path_a && str_eq(disk_path, st->disk_path_a))
+        body = st->disk_body_a;
+    else if (st->disk_path_b && str_eq(disk_path, st->disk_path_b))
+        body = st->disk_body_b;
+    if (!body)
+        return nullptr;
+    const size_t len = std::strlen(body);
+    if (len > max_bytes)
+        return nullptr;
+    auto* buf = static_cast<uint8_t*>(mock_pipe_alloc(len ? len : 1u, ctx));
+    if (!buf)
+        return nullptr;
+    if (len > 0)
+        std::memcpy(buf, body, len);
+    out_size = len;
+    return buf;
+}
+
+static void mock_pipe_warn(const char*, void* ctx) {
+    auto* st = static_cast<MockPipeAllocState*>(ctx);
+    ++st->warn_count;
+}
+
+static void test_shared_merge_and_site_edit_pipeline() {
+    auto idx = std::make_unique<OverlayIndex>();
+    auto mscratch = std::make_unique<TomlMergeScratch>();
+
+    const char* base =
+        "# Stock shop\n"
+        "[prices]\n"
+        "bucket = 2500\n"
+        "breaker = 8000\n"
+        "dup = 1\n"
+        "dup = 1\n";
+
+    const char* disk_patch_low =
+        "[prices]\n"
+        "bucket = 1500\n"
+        "winch = 3000\n";
+
+    const char* mem_patch_high =
+        "[prices]\n"
+        "bucket = 999\n"
+        "\n"
+        "[[catalog]]\n"
+        "id = \"survival_test_truck\"\n";
+
+    MockPipeAllocState st{};
+    st.disk_path_a = "C:\\Games\\Dirt Town\\dt_overlays\\low\\shop.toml";
+    st.disk_body_a = disk_patch_low;
+    st.disk_path_b = "C:\\Games\\Dirt Town\\dt_overlays\\missing\\shop.toml";
+    st.disk_body_b = nullptr;
+
+    OverlayPipelineOps ops{};
+    ops.alloc_fn = &mock_pipe_alloc;
+    ops.free_fn = &mock_pipe_free;
+    ops.read_disk_fn = &mock_pipe_read_disk;
+    ops.warn_fn = &mock_pipe_warn;
+    ops.alloc_ctx = &st;
+    ops.warn_ctx = &st;
+    ops.max_merge_bytes = 256u * 1024u;
+
+    // 1. Disk patch (prio 10) + Memory patch (prio 50) + chained [[site_edit]] (unique replace,
+    //    skipped missing find, skipped ambiguous >1 find, and append).
+    idx->reset();
+    assert(idx->register_disk_toml_patch("shop.toml", st.disk_path_a, 10, true));
+    assert(idx->register_memory_toml_patch("shop.toml", mem_patch_high, std::strlen(mem_patch_high), 50, false));
+    assert(idx->register_site_edit("shop.toml", "bucket = 999", 12, "bucket = 777", 12, true, "", 0));
+    assert(idx->register_site_edit("shop.toml", "not_present = 0", 15, "not_present = 1", 15, true, "", 0));
+    assert(idx->register_site_edit("shop.toml", "dup = 1", 7, "dup = 2", 7, true, "", 0));
+    assert(idx->register_site_edit("shop.toml", "", 0, "", 0, false, "[survival]\nactive = true\n", 25));
+
+    uint32_t p_idx[8]{};
+    const size_t p_cnt = idx->collect_patches_ordered("shop.toml", 9, p_idx, 8);
+    assert(p_cnt == 2u);
+    TomlPatchEntry patches[2] = {idx->patches[p_idx[0]], idx->patches[p_idx[1]]};
+    const uint8_t* mem_copies[2] = {nullptr, reinterpret_cast<const uint8_t*>(mem_patch_high)};
+
+    uint32_t se_idx[8]{};
+    const size_t se_cnt = idx->collect_site_edits_ordered("shop.toml", 9, se_idx, 8);
+    assert(se_cnt == 4u);
+    SiteEditEntry edits[4] = {
+        idx->site_edits[se_idx[0]],
+        idx->site_edits[se_idx[1]],
+        idx->site_edits[se_idx[2]],
+        idx->site_edits[se_idx[3]],
+    };
+
+    OverlayPipelineResult res{};
+    apply_overlay_merge_and_edits(
+        base, std::strlen(base),
+        patches, mem_copies, p_cnt, kPatternNotFound,
+        edits, se_cnt,
+        mscratch.get(), ops, res
+    );
+    assert(res.modified);
+    assert(res.owned_buf != nullptr);
+    assert(res.toml_merges_applied == 2u);
+    assert(res.site_edits_applied == 2u);
+    assert(res.cap_warnings == 0u);
+    std::string out_s(res.owned_buf, res.len);
+    assert(out_s.find("# Stock shop") != std::string::npos);
+    assert(out_s.find("bucket = 777") != std::string::npos);
+    assert(out_s.find("bucket = 999") == std::string::npos);
+    assert(out_s.find("bucket = 2500") == std::string::npos);
+    assert(out_s.find("winch = 3000") != std::string::npos);
+    assert(out_s.find("breaker = 8000") != std::string::npos);
+    assert(out_s.find("dup = 1") != std::string::npos);
+    assert(out_s.find("dup = 2") == std::string::npos);
+    assert(out_s.find("id = \"survival_test_truck\"") != std::string::npos);
+    assert(out_s.find("[survival]\nactive = true") != std::string::npos);
+    mock_pipe_free(res.owned_buf, &st);
+    assert(st.allocs == st.frees);
+
+    // 2. skip_up_to_patch = 0 (simulating allow_as_base fallback consuming patch 0 as base).
+    OverlayPipelineResult res_fb{};
+    apply_overlay_merge_and_edits(
+        disk_patch_low, std::strlen(disk_patch_low),
+        patches, mem_copies, p_cnt, 0u,
+        nullptr, 0u,
+        mscratch.get(), ops, res_fb
+    );
+    assert(res_fb.modified);
+    assert(res_fb.owned_buf != nullptr);
+    assert(res_fb.toml_merges_applied == 1u);
+    assert(res_fb.site_edits_applied == 0u);
+    std::string fb_s(res_fb.owned_buf, res_fb.len);
+    assert(fb_s.find("bucket = 999") != std::string::npos);
+    assert(fb_s.find("winch = 3000") != std::string::npos);
+    assert(fb_s.find("id = \"survival_test_truck\"") != std::string::npos);
+    mock_pipe_free(res_fb.owned_buf, &st);
+    assert(st.allocs == st.frees);
+
+    // 3. No-op pipeline (missing disk patch + non-matching site_edit) -> unmodified, zero leaks.
+    TomlPatchEntry missing_patch{};
+    missing_patch.kind = SourceKind::DiskFile;
+    str_copy(missing_patch.disk_path, sizeof(missing_patch.disk_path), st.disk_path_b);
+    OverlayPipelineResult res_noop{};
+    apply_overlay_merge_and_edits(
+        base, std::strlen(base),
+        &missing_patch, nullptr, 1u, kPatternNotFound,
+        &edits[1], 1u, // "not_present = 0"
+        mscratch.get(), ops, res_noop
+    );
+    assert(!res_noop.modified);
+    assert(res_noop.owned_buf == nullptr);
+    assert(res_noop.toml_merges_applied == 0u);
+    assert(res_noop.site_edits_applied == 0u);
+    assert(st.allocs == st.frees);
+
+    // 4. Empty output result (full replacement with empty string) -> modified=true, len=0, zero leaks.
+    idx->reset();
+    assert(idx->register_site_edit("tiny.toml", "only = 1", 8, "", 0, true, "", 0));
+    OverlayPipelineResult res_empty{};
+    apply_overlay_merge_and_edits(
+        "only = 1", 8u,
+        nullptr, nullptr, 0u, kPatternNotFound,
+        &idx->site_edits[0], 1u,
+        mscratch.get(), ops, res_empty
+    );
+    assert(res_empty.modified);
+    assert(res_empty.owned_buf != nullptr);
+    assert(res_empty.len == 0u);
+    assert(res_empty.site_edits_applied == 1u);
+    mock_pipe_free(res_empty.owned_buf, &st);
+    assert(st.allocs == st.frees);
+
+    // 5. Cap warning propagation when TOML patch exceeds kMaxTomlOps (zero leaks).
+    std::string huge_patch = "[bulk]\n";
+    for (size_t i = 0; i < kMaxTomlOps + 4u; ++i)
+        huge_patch += "k" + std::to_string(i) + " = " + std::to_string(i) + "\n";
+    TomlPatchEntry overflow_patch{};
+    overflow_patch.kind = SourceKind::MemoryBuffer;
+    overflow_patch.mem_data = huge_patch.c_str();
+    overflow_patch.mem_size = huge_patch.size();
+    OverlayPipelineResult res_cap{};
+    apply_overlay_merge_and_edits(
+        "[bulk]\nk0 = 0\n", 14u,
+        &overflow_patch, nullptr, 1u, kPatternNotFound,
+        nullptr, 0u,
+        mscratch.get(), ops, res_cap
+    );
+    assert(!res_cap.modified);
+    assert(res_cap.owned_buf == nullptr);
+    assert(res_cap.cap_warnings == 1u);
+    assert(st.warn_count == 1u);
+    assert(st.allocs == st.frees);
+
+    std::printf("[PASS] test_shared_merge_and_site_edit_pipeline\n");
+}
+
+static void test_survival_scratch_path_safety() {
+    char dir_buf[kMaxDiskPath];
+    size_t dir_len = 0;
+
+    // Basic overlay/cache directory formatting & trailing slash normalization.
+    assert(format_survival_overlay_dir("C:\\Games\\Dirt Town", dir_buf, sizeof(dir_buf), &dir_len));
+    assert(str_eq(dir_buf, "C:\\Games\\Dirt Town\\dt_overlays"));
+    assert(dir_len == std::strlen(dir_buf));
+
+    assert(format_survival_cache_dir("C:\\Games\\Dirt Town\\\\", dir_buf, sizeof(dir_buf), &dir_len));
+    assert(str_eq(dir_buf, "C:\\Games\\Dirt Town\\dt_overlays\\.cache"));
+    assert(dir_len == std::strlen(dir_buf));
+
+    // Reject empty/null, control chars, traversal segments, and undersized buffers.
+    assert(!format_survival_cache_dir(nullptr, dir_buf, sizeof(dir_buf)));
+    assert(!format_survival_cache_dir("", dir_buf, sizeof(dir_buf)));
+    assert(!format_survival_cache_dir("\\\\\\", dir_buf, sizeof(dir_buf)));
+    assert(!format_survival_cache_dir("C:\\Games\\..\\Evil", dir_buf, sizeof(dir_buf)));
+    assert(!format_survival_cache_dir("C:\\Games\\Dirt\nTown", dir_buf, sizeof(dir_buf)));
+    char tiny[24];
+    assert(!format_survival_cache_dir("C:\\Games\\Dirt Town", tiny, sizeof(tiny)));
+
+    // Scratch path formatting + filename parsing + PID round-trip + collision freedom.
+    char p1[kMaxDiskPath];
+    char p2[kMaxDiskPath];
+    char p3[kMaxDiskPath];
+    size_t p1_len = 0;
+    assert(format_survival_scratch_path("C:\\Games\\Dirt Town\\", "shop.toml", 9u, 0x00001A2Bu, 1u, p1, sizeof(p1), &p1_len));
+    assert(p1_len == std::strlen(p1));
+    assert(format_survival_scratch_path("C:\\Games\\Dirt Town", "shop.toml", 9u, 0x00001A2Bu, 2u, p2, sizeof(p2)));
+    assert(format_survival_scratch_path("C:\\Games\\Dirt Town", "machines/excavator.toml", 23u, 0x00001A2Bu, 1u, p3, sizeof(p3)));
+    assert(!str_eq(p1, p2)); // Distinct seq -> distinct scratch file for concurrent reads.
+    assert(!str_eq(p1, p3)); // Distinct pack path -> distinct FNV-1a hash prefix.
+
+    const char* slash = std::strrchr(p1, '\\');
+    assert(slash != nullptr);
+    uint32_t parsed_pid = 0;
+    assert(parse_survival_scratch_filename(slash + 1, &parsed_pid));
+    assert(parsed_pid == 0x00001A2Bu);
+
+    // Filename parser must reject anything outside our exact <16-hex>_<8-hex>_<8-hex>.tmp format.
+    assert(!parse_survival_scratch_filename(nullptr));
+    assert(!parse_survival_scratch_filename("user.tmp"));
+    assert(!parse_survival_scratch_filename("0123456789abcdef_00001a2b_00000001.toml"));
+    assert(!parse_survival_scratch_filename("0123456789abcdeg_00001a2b_00000001.tmp"));
+    assert(!parse_survival_scratch_filename("0123456789abcdef-00001a2b_00000001.tmp"));
+    assert(!parse_survival_scratch_filename("0123456789abcdef_00001a2b_00000001.tmp.bak"));
+    assert(!parse_survival_scratch_filename("../0123456789abcdef_00001a2b_00000001.tmp"));
+
+    // Reject invalid inputs / buffer overflow on scratch path builder (never silently truncate).
+    assert(!format_survival_scratch_path("C:\\Games\\Dirt Town", "", 0u, 1u, 1u, p1, sizeof(p1)));
+    assert(!format_survival_scratch_path("C:\\Games\\Dirt Town", "shop.toml", 9u, 1u, 1u, p1, 48u));
+
+    // Recursion safety: extract_aob_pack_path MUST reject every generated scratch path across
+    // drive-qualified, trailing-slash, forward-slash, UNC, and relative game_dir forms!
+    const char* gdirs[] = {
+        "C:\\Games\\Dirt Town",
+        "C:\\Games\\Dirt Town\\",
+        "Z:/SteamLibrary/steamapps/common/Dirt Town/",
+        "\\\\fileserver\\games\\Dirt Town",
+        "DirtTown",
+    };
+    char extracted[kMaxPackPath];
+    for (const char* gd : gdirs) {
+        char sp[kMaxDiskPath];
+        size_t slen = 0;
+        assert(format_survival_scratch_path(gd, "sites/valley/valley.toml", 24u, 4242u, 7u, sp, sizeof(sp), &slen));
+        assert(!extract_aob_pack_path(sp, slen, gd, extracted, sizeof(extracted)));
+    }
+    // Also reject direct relative or data-prefixed cache paths, while still accepting UNC <game_dir>\data\...
+    const char* rel_cache = "dt_overlays/.cache/0123456789abcdef_00001092_00000007.tmp";
+    assert(!extract_aob_pack_path(rel_cache, std::strlen(rel_cache), "C:\\Games\\Dirt Town", extracted, sizeof(extracted)));
+    const char* data_cache = "data/dt_overlays/.cache/0123456789abcdef_00001092_00000007.tmp";
+    assert(!extract_aob_pack_path(data_cache, std::strlen(data_cache), "C:\\Games\\Dirt Town", extracted, sizeof(extracted)));
+    const char* unc_data = "\\\\fileserver\\games\\Dirt Town\\data\\shop.toml";
+    assert(extract_aob_pack_path(unc_data, std::strlen(unc_data), "\\\\fileserver\\games\\Dirt Town", extracted, sizeof(extracted)));
+    assert(str_eq(extracted, "shop.toml"));
+    const char* unc_other = "\\\\other\\share\\data\\shop.toml";
+    assert(!extract_aob_pack_path(unc_other, std::strlen(unc_other), "C:\\Games\\Dirt Town", extracted, sizeof(extracted)));
+
+    std::printf("[PASS] test_survival_scratch_path_safety\n");
+}
+
 int main() {
     test_path_normalization_and_safety();
     test_extract_aob_pack_path();
+    test_survival_scratch_path_safety();
     test_overlay_index_priority_and_virtual_dirs();
     test_key_level_toml_merge_and_array_append();
     test_order_toml_parsing_and_escape_rejection();
     test_multi_mod_full_toml_key_level_merge();
     test_site_edits_parsing_and_application();
+    test_shared_merge_and_site_edit_pipeline();
     test_find_unique_pattern_and_pe_section();
     test_aob_read_site_chaining();
     test_gcc_string_sso_and_vec_growth();

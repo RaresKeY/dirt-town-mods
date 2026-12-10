@@ -352,13 +352,38 @@ DT_OVERLAY_NOINLINE inline bool normalize_pack_path(const char* src, size_t src_
     return true;
 }
 
+/* Reject any normalized pack path under dt_overlays/.cache/ so survival-mode scratch
+ * files can never recurse back into the overlay hook even for non-drive-qualified roots. */
+inline bool contains_overlay_cache_segment(const char* norm, size_t len) {
+    static constexpr char kSeg[] = "dt_overlays/.cache/";
+    static constexpr size_t kSegLen = sizeof(kSeg) - 1u;
+    if (!norm || len < kSegLen)
+        return false;
+    for (size_t i = 0; i + kSegLen <= len; ++i) {
+        if (i > 0 && norm[i - 1] != '/')
+            continue;
+        bool match = true;
+        for (size_t k = 0; k < kSegLen; ++k) {
+            if (ascii_lower(norm[i + k]) != kSeg[k]) {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+            return true;
+    }
+    return false;
+}
+
 /* Extract and normalize a data.pack key from a ReadPackOrFile path argument in unknown-build
  * AOB survival mode:
- *  - Relative paths without ':' delegate directly to normalize_pack_path().
- *  - Absolute/drive-qualified paths (containing ':') are accepted ONLY when they start with
+ *  - Relative paths without ':' (and not UNC `\\...`) delegate to normalize_pack_path() while
+ *    rejecting any `dt_overlays/.cache/` survival scratch path.
+ *  - Absolute drive-qualified or UNC paths are accepted ONLY when they start with
  *    `<game_dir>/data/` or `<game_dir>\data\` (case-insensitive, '/' == '\', ignoring trailing
  *    slashes on `game_dir`), preventing accidental interception of `<game_dir>\overlay\...`,
- *    `<game_dir>\mods\...`, profile/save directories, or arbitrary drive paths. */
+ *    `<game_dir>\dt_overlays\.cache\...`, `<game_dir>\mods\...`, profile/save directories,
+ *    or arbitrary drive/UNC paths. */
 DT_OVERLAY_NOINLINE inline bool extract_aob_pack_path(
     const char* raw,
     size_t raw_len,
@@ -380,8 +405,21 @@ DT_OVERLAY_NOINLINE inline bool extract_aob_pack_path(
     if (eff_len == 0)
         return false;
 
-    if (!has_colon)
-        return normalize_pack_path(raw, eff_len, out, out_cap, out_len);
+    const bool is_unc = (eff_len >= 2u && raw[0] == '\\' && raw[1] == '\\');
+    if (!has_colon && !is_unc) {
+        size_t nlen = 0;
+        if (!normalize_pack_path(raw, eff_len, out, out_cap, &nlen))
+            return false;
+        if (contains_overlay_cache_segment(out, nlen)) {
+            out[0] = '\0';
+            if (out_len)
+                *out_len = 0;
+            return false;
+        }
+        if (out_len)
+            *out_len = nlen;
+        return true;
+    }
 
     if (!game_dir || game_dir[0] == '\0')
         return false;
@@ -430,7 +468,213 @@ DT_OVERLAY_NOINLINE inline bool extract_aob_pack_path(
         return false;
     }
 
-    return normalize_pack_path(rem, rem_len, out, out_cap, out_len);
+    size_t nlen = 0;
+    if (!normalize_pack_path(rem, rem_len, out, out_cap, &nlen))
+        return false;
+    if (contains_overlay_cache_segment(out, nlen)) {
+        out[0] = '\0';
+        if (out_len)
+            *out_len = 0;
+        return false;
+    }
+    if (out_len)
+        *out_len = nlen;
+    return true;
+}
+
+/* Validate and trim a base `game_dir` path for survival-mode cache directory construction.
+ * Rejects empty strings, control characters, and any `..` path segment. */
+inline bool validate_and_trim_game_dir(const char* game_dir, size_t& out_trimmed_len) {
+    out_trimmed_len = 0;
+    if (!game_dir || game_dir[0] == '\0')
+        return false;
+    size_t len = str_len(game_dir);
+    while (len > 0 && (game_dir[len - 1] == '/' || game_dir[len - 1] == '\\'))
+        --len;
+    if (len == 0)
+        return false;
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= len; ++i) {
+        const char c = (i < len) ? game_dir[i] : '/';
+        if (i < len && static_cast<uint8_t>(c) < 0x20u)
+            return false;
+        if (c == '/' || c == '\\') {
+            const size_t seg_len = i - seg_start;
+            if (seg_len == 2u && game_dir[seg_start] == '.' && game_dir[seg_start + 1] == '.')
+                return false;
+            seg_start = i + 1u;
+        }
+    }
+    out_trimmed_len = len;
+    return true;
+}
+
+/* Format `<game_dir>\dt_overlays` with strict bounds and path sanitization. */
+DT_OVERLAY_NOINLINE inline bool format_survival_overlay_dir(
+    const char* game_dir,
+    char* out,
+    size_t out_cap,
+    size_t* out_len = nullptr
+) {
+    static constexpr char kSuffix[] = "\\dt_overlays";
+    static constexpr size_t kSuffixLen = sizeof(kSuffix) - 1u;
+    if (out_len)
+        *out_len = 0;
+    if (!out || out_cap == 0)
+        return false;
+    out[0] = '\0';
+    size_t base_len = 0;
+    if (!validate_and_trim_game_dir(game_dir, base_len))
+        return false;
+    const size_t total = base_len + kSuffixLen;
+    if (total + 1u > out_cap)
+        return false;
+    for (size_t i = 0; i < base_len; ++i)
+        out[i] = game_dir[i];
+    for (size_t i = 0; i < kSuffixLen; ++i)
+        out[base_len + i] = kSuffix[i];
+    out[total] = '\0';
+    if (out_len)
+        *out_len = total;
+    return true;
+}
+
+/* Format `<game_dir>\dt_overlays\.cache` with strict bounds and path sanitization. */
+DT_OVERLAY_NOINLINE inline bool format_survival_cache_dir(
+    const char* game_dir,
+    char* out,
+    size_t out_cap,
+    size_t* out_len = nullptr
+) {
+    static constexpr char kSuffix[] = "\\dt_overlays\\.cache";
+    static constexpr size_t kSuffixLen = sizeof(kSuffix) - 1u;
+    if (out_len)
+        *out_len = 0;
+    if (!out || out_cap == 0)
+        return false;
+    out[0] = '\0';
+    size_t base_len = 0;
+    if (!validate_and_trim_game_dir(game_dir, base_len))
+        return false;
+    const size_t total = base_len + kSuffixLen;
+    if (total + 1u > out_cap)
+        return false;
+    for (size_t i = 0; i < base_len; ++i)
+        out[i] = game_dir[i];
+    for (size_t i = 0; i < kSuffixLen; ++i)
+        out[base_len + i] = kSuffix[i];
+    out[total] = '\0';
+    if (out_len)
+        *out_len = total;
+    return true;
+}
+
+inline void write_hex_lower(char* dst, uint64_t val, size_t digits) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (size_t i = 0; i < digits; ++i) {
+        const size_t shift = (digits - 1u - i) * 4u;
+        dst[i] = kHex[(val >> shift) & 0xFu];
+    }
+}
+
+/* Format a collision-free per-process, per-read survival scratch path outside `data/`:
+ *   `<game_dir>\dt_overlays\.cache\<fnv64_hex16>_<pid_hex8>_<seq_hex8>.tmp`
+ * Fails closed on invalid `game_dir`, empty `norm_pack_path`, or insufficient capacity. */
+DT_OVERLAY_NOINLINE inline bool format_survival_scratch_path(
+    const char* game_dir,
+    const char* norm_pack_path,
+    size_t norm_len,
+    uint32_t pid,
+    uint32_t seq,
+    char* out,
+    size_t out_cap,
+    size_t* out_len = nullptr
+) {
+    if (out_len)
+        *out_len = 0;
+    if (!out || out_cap == 0 || !norm_pack_path || norm_len == 0)
+        return false;
+    size_t dir_len = 0;
+    if (!format_survival_cache_dir(game_dir, out, out_cap, &dir_len))
+        return false;
+    // "\" + 16 + "_" + 8 + "_" + 8 + ".tmp" = 39 chars
+    constexpr size_t kFileTailLen = 39u;
+    if (dir_len + kFileTailLen + 1u > out_cap) {
+        out[0] = '\0';
+        return false;
+    }
+    const uint64_t hash = fnv1a_64(norm_pack_path, norm_len);
+    char* p = out + dir_len;
+    *p++ = '\\';
+    write_hex_lower(p, hash, 16u);
+    p += 16u;
+    *p++ = '_';
+    write_hex_lower(p, pid, 8u);
+    p += 8u;
+    *p++ = '_';
+    write_hex_lower(p, seq, 8u);
+    p += 8u;
+    p[0] = '.';
+    p[1] = 't';
+    p[2] = 'm';
+    p[3] = 'p';
+    p[4] = '\0';
+    if (out_len)
+        *out_len = dir_len + kFileTailLen;
+    return true;
+}
+
+inline bool parse_hex_nibble(char c, uint32_t& out_nib) {
+    if (c >= '0' && c <= '9') {
+        out_nib = static_cast<uint32_t>(c - '0');
+        return true;
+    }
+    if (c >= 'a' && c <= 'f') {
+        out_nib = 10u + static_cast<uint32_t>(c - 'a');
+        return true;
+    }
+    if (c >= 'A' && c <= 'F') {
+        out_nib = 10u + static_cast<uint32_t>(c - 'A');
+        return true;
+    }
+    return false;
+}
+
+/* Validate a basename inside `<game_dir>\dt_overlays\.cache\` matches our exact
+ * `<16-hex>_<8-hex>_<8-hex>.tmp` scratch naming scheme before deleting stale files. */
+DT_OVERLAY_NOINLINE inline bool parse_survival_scratch_filename(
+    const char* name,
+    uint32_t* out_pid = nullptr
+) {
+    if (out_pid)
+        *out_pid = 0;
+    if (!name)
+        return false;
+    constexpr size_t kExpectedLen = 38u; // 16 + 1 + 8 + 1 + 8 + 4
+    if (str_len(name) != kExpectedLen)
+        return false;
+    if (name[16] != '_' || name[25] != '_' || name[34] != '.')
+        return false;
+    if (ascii_lower(name[35]) != 't' || ascii_lower(name[36]) != 'm' || ascii_lower(name[37]) != 'p')
+        return false;
+    uint32_t nib = 0;
+    for (size_t i = 0; i < 16u; ++i) {
+        if (!parse_hex_nibble(name[i], nib))
+            return false;
+    }
+    uint32_t pid = 0;
+    for (size_t i = 17u; i < 25u; ++i) {
+        if (!parse_hex_nibble(name[i], nib))
+            return false;
+        pid = (pid << 4) | nib;
+    }
+    for (size_t i = 26u; i < 34u; ++i) {
+        if (!parse_hex_nibble(name[i], nib))
+            return false;
+    }
+    if (out_pid)
+        *out_pid = pid;
+    return true;
 }
 
 /* Normalize a relative filesystem subpath under <game_dir> (e.g. from dt_overlays/order.toml):
@@ -2659,6 +2903,150 @@ DT_OVERLAY_NOINLINE inline bool apply_site_edit(
 
     out_len = wpos;
     return true;
+}
+
+// ============================================================================
+// Shared Overlay Merge & Site-Edit Pipeline (Known-Build & AOB Survival Mode)
+// ============================================================================
+
+using OverlayAllocFn = void* (*)(size_t bytes, void* ctx);
+using OverlayFreeFn = void (*)(void* ptr, void* ctx);
+using OverlayReadDiskFn = uint8_t* (*)(const char* disk_path, size_t max_bytes, size_t& out_size, void* ctx);
+
+struct OverlayPipelineOps {
+    OverlayAllocFn alloc_fn = nullptr;
+    OverlayFreeFn free_fn = nullptr;
+    OverlayReadDiskFn read_disk_fn = nullptr; // Required when any patch has SourceKind::DiskFile
+    TomlWarnFn warn_fn = nullptr;             // Optional TOML cap-warning callback
+    void* alloc_ctx = nullptr;
+    void* warn_ctx = nullptr;
+    size_t max_merge_bytes = 4u * 1024u * 1024u;
+};
+
+struct OverlayPipelineResult {
+    char* owned_buf = nullptr; // Non-null iff modified; caller releases via ops.free_fn
+    size_t len = 0;
+    uint32_t toml_merges_applied = 0;
+    uint32_t site_edits_applied = 0;
+    uint32_t cap_warnings = 0;
+    bool modified = false;
+};
+
+/* Run Steps B (ascending key-level TOML merges) and C (declared-order [[site_edit]] records)
+ * on `base_data[0..base_len)` purely in allocator-owned scratch buffers.
+ * Never mutates `base_data`; when `out_res.modified == true`, `out_res.owned_buf[0..out_res.len)`
+ * holds the final bytes (caller frees via `ops.free_fn`). Shared verbatim by both known-build
+ * `hook_pack_read_entry()` and unknown-build survival `hook_aob_read_pack_or_file()`. */
+DT_OVERLAY_NOINLINE inline void apply_overlay_merge_and_edits(
+    const char* base_data,
+    size_t base_len,
+    const TomlPatchEntry* patches,
+    const uint8_t* const* mem_patch_copies,
+    size_t patch_count,
+    size_t skip_up_to_patch,
+    const SiteEditEntry* site_edits,
+    size_t site_edit_count,
+    TomlMergeScratch* merge_scratch,
+    const OverlayPipelineOps& ops,
+    OverlayPipelineResult& out_res
+) {
+    out_res = {};
+    if (!ops.alloc_fn || !ops.free_fn || (!base_data && base_len > 0))
+        return;
+
+    const char* cur_ptr = base_data;
+    size_t cur_len = base_len;
+    char* cur_owned = nullptr;
+
+    // Step B: Apply composable key-level TOML patches in ascending (priority, sequence) order.
+    if (patches && patch_count > 0 && merge_scratch) {
+        for (size_t i = 0; i < patch_count; ++i) {
+            if (skip_up_to_patch != kPatternNotFound && i <= skip_up_to_patch)
+                continue;
+            const auto& pe = patches[i];
+            const char* patch_text = nullptr;
+            size_t patch_len = 0;
+            uint8_t* disk_patch_buf = nullptr;
+
+            if (pe.kind == SourceKind::MemoryBuffer) {
+                patch_text = mem_patch_copies
+                    ? reinterpret_cast<const char*>(mem_patch_copies[i])
+                    : pe.mem_data;
+                patch_len = pe.mem_size;
+            } else if (pe.kind == SourceKind::DiskFile && ops.read_disk_fn) {
+                disk_patch_buf = ops.read_disk_fn(pe.disk_path, ops.max_merge_bytes, patch_len, ops.alloc_ctx);
+                patch_text = reinterpret_cast<const char*>(disk_patch_buf);
+            }
+
+            if (!patch_text || patch_len == 0) {
+                if (disk_patch_buf)
+                    ops.free_fn(disk_patch_buf, ops.alloc_ctx);
+                continue;
+            }
+
+            if (cur_len <= ops.max_merge_bytes && patch_len <= ops.max_merge_bytes) {
+                const size_t merged_cap = cur_len + patch_len + 4096u;
+                if (merged_cap <= ops.max_merge_bytes) {
+                    auto* merged = static_cast<char*>(ops.alloc_fn(merged_cap, ops.alloc_ctx));
+                    if (merged) {
+                        size_t merged_len = 0;
+                        if (merge_toml_text(cur_ptr, cur_len, patch_text, patch_len,
+                                            merged, merged_cap, merged_len, merge_scratch,
+                                            ops.warn_fn, ops.warn_ctx)) {
+                            if (cur_owned)
+                                ops.free_fn(cur_owned, ops.alloc_ctx);
+                            cur_owned = merged;
+                            cur_ptr = merged;
+                            cur_len = merged_len;
+                            ++out_res.toml_merges_applied;
+                            out_res.modified = true;
+                        } else {
+                            if (merge_scratch->ops_truncated
+                                || merge_scratch->appends_truncated
+                                || merge_scratch->norm_pool_overflow
+                                || merge_scratch->buffer_overflow) {
+                                ++out_res.cap_warnings;
+                            }
+                            ops.free_fn(merged, ops.alloc_ctx);
+                        }
+                    }
+                }
+            }
+
+            if (disk_patch_buf)
+                ops.free_fn(disk_patch_buf, ops.alloc_ctx);
+        }
+    }
+
+    // Step C: Apply matching in-memory [[site_edit]] records in declared order.
+    if (site_edits && site_edit_count > 0) {
+        for (size_t i = 0; i < site_edit_count; ++i) {
+            const auto& edit = site_edits[i];
+            if (cur_len <= ops.max_merge_bytes) {
+                const size_t edit_cap = cur_len + edit.replace_len + edit.append_len + 64u;
+                if (edit_cap <= ops.max_merge_bytes) {
+                    auto* edited = static_cast<char*>(ops.alloc_fn(edit_cap, ops.alloc_ctx));
+                    if (edited) {
+                        size_t edited_len = 0;
+                        if (apply_site_edit(cur_ptr, cur_len, edit, edited, edit_cap, edited_len)) {
+                            if (cur_owned)
+                                ops.free_fn(cur_owned, ops.alloc_ctx);
+                            cur_owned = edited;
+                            cur_ptr = edited;
+                            cur_len = edited_len;
+                            ++out_res.site_edits_applied;
+                            out_res.modified = true;
+                        } else {
+                            ops.free_fn(edited, ops.alloc_ctx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out_res.owned_buf = cur_owned;
+    out_res.len = cur_len;
 }
 
 // ============================================================================

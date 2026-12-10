@@ -1,10 +1,14 @@
 LIBRARY kernel32.dll
 EXPORTS
     DisableThreadLibraryCalls
+    CreateDirectoryW
     CreateFileW
     GetFileSizeEx
     ReadFile
+    WriteFile
+    DeleteFileW
     CloseHandle
+    GetCurrentProcessId
     FindFirstFileExW
     FindNextFileW
     FindClose
