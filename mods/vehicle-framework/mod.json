@@ -36,6 +36,7 @@
     "assets/audio/undercarriage/steel_tracks.wav"
   ],
   "requires": [],
+  "after": ["engine-sounds"],
   "recommended": [
     "multiplayer-optimizations"
   ],

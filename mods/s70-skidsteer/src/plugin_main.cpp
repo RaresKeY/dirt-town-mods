@@ -38,26 +38,6 @@ namespace {
 constexpr char kLogTag[] = "s70-skidsteer";
 constexpr char kBlueprintId[] = "dt_skidsteer_compact";
 
-const DtHostApi* g_api = nullptr;
-bool g_registered = false;
-
-void try_register_pack(void*) {
-    if (g_registered || !g_api || !g_api->mod_dir || !g_api->mod_dir[0]) return;
-    if (!DT_HOST_HAS_FIELD(g_api, query_service) || !g_api->query_service) return;
-
-    uint32_t ver = 0u;
-    const auto* vf = static_cast<const DtVehicleFrameworkApi*>(
-        g_api->query_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &ver));
-    if (!vf || !DT_VF_HAS_FIELD(vf, register_vehicle_pack) || !vf->register_vehicle_pack) return;
-
-    if (vf->register_vehicle_pack(kBlueprintId, g_api->mod_dir) != 0u) {
-        g_registered = true;
-        if (g_api->log) {
-            g_api->log(DT_LOG_INFO, kLogTag, "Registered S70 Compact Skid-Steer pack with dt.vehicle_framework");
-        }
-    }
-}
-
 } // namespace
 
 extern "C" {
@@ -69,12 +49,19 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
 
 __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (!api || api->api_version != DT_HOST_API_VERSION) return DT_MOD_ERR_INVALID_ARG;
-    g_api = api;
+    if (!api->mod_dir || !api->mod_dir[0] || !DT_HOST_HAS_FIELD(api, query_service) || !api->query_service)
+        return DT_MOD_ERR_MISSING_REQUIREMENT;
 
-    try_register_pack(nullptr);
-    if (!g_registered && DT_HOST_HAS_FIELD(api, register_post_init) && api->register_post_init) {
-        api->register_post_init(&try_register_pack, nullptr);
+    uint32_t version = 0u;
+    const auto* vf = static_cast<const DtVehicleFrameworkApi*>(
+        api->query_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &version));
+    if (!DT_VF_HAS_FIELD(vf, register_vehicle_pack) || !vf->register_vehicle_pack)
+        return DT_MOD_ERR_MISSING_REQUIREMENT;
+    if (!vf->register_vehicle_pack(kBlueprintId, api->mod_dir)) {
+        if (api->log) api->log(DT_LOG_ERROR, kLogTag, "Vehicle Framework rejected the pack blueprint");
+        return DT_MOD_ERR_INVALID_ARG;
     }
+    if (api->log) api->log(DT_LOG_INFO, kLogTag, "Registered S70 Compact Skid-Steer pack with dt.vehicle_framework");
     return DT_MOD_OK;
 }
 
