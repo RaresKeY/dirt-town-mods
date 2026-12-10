@@ -79,6 +79,42 @@ structs and mid-function register allocations (`Settings`, `Renderer +0x48`,
 `BedDepositApply` `R13 → R12`, and `LookupSteamIdBySlot` control flow). Planned
 next steps:
 
+- **Forward-looking update policy & Staging (`27267753+`) dual-generation compatibility (TODO).**
+  > **Note for all future `staging` and public update ports:** When a new Dirt Town
+  > update rewrites an engine subsystem (such as Steam `staging` build `27267753` /
+  > commit `48a77946f76f` replacing the legacy tow-chain solver with a unified
+  > tow-chain & winch solver), **do not backport or override the new stock design
+  > with legacy hooks**. Instead, **layer forward-looking optimizations on top of
+  > the new architecture** while keeping **dual/multi-generation support** inside
+  > the same plugin (e.g., Gen-1 active on `27140130`/`27184849` alongside Gen-2
+  > on `27267753+`) until older public builds retire. Prefer whole-function entry
+  > hooks and unique AOB signatures over fragile mid-function register/offset sites
+  > so rapid `staging` hotfixes survive with minimal churn.
+  - **`tow-optimization` (Gen-1 + Gen-2 dual backend):** Keep the existing Gen-1
+    backend intact for `27140130` & `27184849`. For `staging` (`27267753+`) and
+    newer builds, first profile stock's remade unified tow/winch solver live on
+    heavy multi-chain and winch-around-tree fixtures, then build a **Gen-2
+    backend layered on top of stock's 4×4 block-tridiagonal mixed-KKT + Jolt
+    `SolveVelocityConstraint` architecture** rather than replacing it:
+    1. Pure-math AVX2+FMA 4×4 block-tridiagonal factor/solve (symmetry +
+       slack-edge 3×3 fast path; zero game-struct offsets).
+    2. Reusable narrowphase & contact acceleration layered onto the new node
+       collision pass (zero-div heightfield decoding + Voronoi triangle
+       closest-point, analytic primitive closest-point / bounded GJK cache, and
+       zero-alloc AVX2 cycle-permuted stable contact sort).
+    3. Assembly fast path skipping `P_i(M_i + K_i)P_i` triple products on free
+       (`0`-contact) nodes plus AVX2+FMA geometric stiffness assembly.
+  - **`core-optimizations` & `multiplayer-optimizations` (staging profile + live verification):**
+    Most targeted GPU timestamp/grain/ground/CPU-sim and MP terrain-diff /
+    dirty-block / ghost / 16-slot functions carry forward structurally on
+    `27267753`; add a `27267753+` profile alongside `27184849` & `27140130` in
+    the same DLLs after auditing net-struct offsets around official Luau mod-sync
+    handshake changes and verifying live.
+  - **All other native plugins & host (`version.dll`, `dlss`, `fsr`, `outlines`, `resolution-picker`, `materials`, `qh400-helicopter`, `vehicle-framework`):**
+    Keep update-safe survival active while `staging` iterates; once a target
+    staging/public build stabilizes, run `scripts/verify_plugin_offsets.py`,
+    retire any hooks superseded by upstream changes, and layer new build profiles
+    cleanly alongside existing supported builds so one release works across both.
 - **Shared AOB/symbol resolver in `DtHostApi` v2 (TODO).** Expose a verified,
   unique-match signature & string-xref resolver in `version.dll` for stable
   SDL3 dynapi thunks/slots, ImGui/miniz helpers, and simple call-site hooks so
