@@ -218,11 +218,19 @@ inline bool light_ps_equal(const LightPS& a, const LightPS& b) {
     return true;
 }
 
-// Live S70 cab instrumentation cbuffer matching vf_cab_display.hlsl (64 bytes, 16-byte aligned)
+// Multi-vehicle cab display panel_mode values packed into CabDisplayPS::disp0[3] (profile * 2 + subpanel):
+// avoids float32 mantissa bit-packing pressure while keeping redline_rpm_u14 exact in disp2[1] bits 8..21.
+static constexpr float kCabPanelS70Digital   = 0.0f;
+static constexpr float kCabPanelS70Analog    = 1.0f;
+static constexpr float kCabPanelTx240Digital = 2.0f;
+static constexpr float kCabPanelTx240Analog  = 3.0f;
+static constexpr float kCabPanelBajaDigital  = 4.0f;
+
+// Live cab instrumentation cbuffer matching vf_cab_display.hlsl (64 bytes, 16-byte aligned)
 struct CabDisplayPS {
-    float disp0[4]; // x=rpm_norm, y=rpm_raw, z=speed_kmh, w=panel_mode (0=digital, 1=analog)
-    float disp1[4]; // x=bucket_load_frac, y=hyd_pressure_norm, z=boom_norm, w=bucket_pitch_rad
-    float disp2[4]; // x=range_idx, y=flags_mask, z=fuel_frac, w=coolant_norm
+    float disp0[4]; // x=rpm_norm, y=rpm_raw, z=speed_kmh, w=panel_mode (0/1=S70, 2/3=TX240, 4=Baja)
+    float disp1[4]; // S70: bkt/hyd/boom/pitch; TX240: cut/hyd/boom/depth; Baja: boost/tyre_kpa/winch_frac/tension
+    float disp2[4]; // x=range_or_gear, y=flags_u8|(redline_u14<<8), z=fuel_or_conv, w=coolant_or_elev_or_winch_m
     float disp3[4]; // x=backlight_gain, y=time_s, z=engine_running, w=aspect_ratio
 };
 static_assert(sizeof(CabDisplayPS) == 64);
@@ -391,7 +399,9 @@ inline float vehicle_display_wheel_comp(const VehicleT& v, uint32_t idx) {
 
 /* Pack bits 0..7 indicator flags + bits 8..21 blueprint redline RPM (clamped 500..16000) for vf_cab_display.hlsl. */
 inline float pack_cab_display_flags_and_redline(uint32_t low8_flags, const dt_vf::VehicleBlueprint& bp) {
-    const float rl_f = (bp.cab_display.redline_rpm > 100.0f) ? bp.cab_display.redline_rpm : bp.redline_rpm;
+    const bool has_panel_rl = (bp.cab_display.has_right_digital || bp.cab_display.has_left_analog)
+        && (bp.cab_display.redline_rpm > 100.0f);
+    const float rl_f = has_panel_rl ? bp.cab_display.redline_rpm : bp.redline_rpm;
     const uint32_t redline_u = static_cast<uint32_t>(dt_vf::clampf(rl_f, 500.0f, 16000.0f) + 0.5f);
     const uint32_t packed = (low8_flags & 0xFFu) | ((redline_u & 0x3FFFu) << 8u);
     return static_cast<float>(packed);
@@ -422,6 +432,10 @@ inline dt_vf::VfLightEvalInput build_vehicle_light_eval_input(
     return in;
 }
 
+inline bool is_baja_cab_display_bp(const dt_vf::VehicleBlueprint& bp) {
+    return dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
+}
+
 /* Pack live S70 telemetry into CabDisplayPS for both the Right A-Pillar Digital Monitor (panel 0)
  * and Left A-Pillar Analog Gauge Pod (panel 1). Freestanding & host unit-tested! */
 inline CabDisplayPS compute_s70_cab_display_uniform(
@@ -434,7 +448,8 @@ inline CabDisplayPS compute_s70_cab_display_uniform(
 ) {
     CabDisplayPS u{};
     const float rpm_span = dt_vf::maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
-    const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, 3200.0f);
+    const float rpm_cap  = dt_vf::maxf(bp.redline_rpm * 1.15f, 3200.0f);
+    const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, rpm_cap);
     const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
     const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 99.0f);
 
@@ -484,7 +499,7 @@ inline CabDisplayPS compute_s70_cab_display_uniform(
     return u;
 }
 
-/* Build live 64-byte CabDisplayPS uniform for STRATA TX240 digital monitor & analog gauge pod. */
+/* Build live 64-byte CabDisplayPS uniform for STRATA TX240 digital monitor (panel 2) & analog pod (panel 3). */
 inline CabDisplayPS compute_tx240_cab_display_uniform(
     const dt_vf::VehicleInstance& v,
     const dt_vf::VehicleBlueprint& bp,
@@ -494,6 +509,12 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
     uint32_t sim_tick
 ) {
     CabDisplayPS u{};
+    // Accept either subpanel (0=dig, 1=ana) or explicit profile-encoded mode (2=TX240 dig, 3=TX240 ana).
+    const float eff_mode = (panel_mode >= 1.5f)
+        ? panel_mode
+        : ((panel_mode >= 0.5f) ? kCabPanelTx240Analog : kCabPanelTx240Digital);
+    const bool is_digital = (eff_mode < 2.5f);
+
     const float rpm_span = dt_vf::maxf(100.0f, bp.redline_rpm - bp.idle_rpm);
     const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, bp.redline_rpm * 1.05f);
     const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - bp.idle_rpm) / rpm_span, 0.0f, 1.0f);
@@ -508,27 +529,50 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
     const float depth_norm = dt_vf::clampf(v.trencher.live_trench_depth_m / 2.20f, 0.0f, 1.0f);
 
     uint32_t flags = 0u;
-    if (v.op.hydraulics_interlocked != 0u) flags |= (1u << 0);
-    if (v.trencher.depth_hold_enabled != 0u) flags |= (1u << 1);
-    if (v.trencher.conveyor_dir != 0 && dt_vf::absf(v.trencher.conveyor_speed_mps) > 0.15f) flags |= (1u << 2);
-    if (v.controls.handbrake > 0.5f)       flags |= (1u << 3);
-    if (v.trencher.chain_mode != 0u)       flags |= (1u << 4);
-    if (v.controls.reverse_gear != 0u)     flags |= (1u << 5);
-    if (v.trencher.sawing_rock != 0u)      flags |= (1u << 6);
-    if (v.op.light_mode >= 2u)             flags |= (1u << 7);
+    if (v.op.hydraulics_interlocked != 0u)   flags |= (1u << 0); // LOCK
+    if (v.trencher.depth_hold_enabled != 0u) flags |= (1u << 1); // DEPTH
+    if (v.trencher.chain_mode != 0u)         flags |= (1u << 2); // CHAIN active (Cut or Reverse)
+    if (v.controls.handbrake > 0.5f)         flags |= (1u << 3); // Park brake
+    if (v.op.light_mode >= 1u)               flags |= (1u << 4); // Worklights ON
+    if (v.controls.reverse_gear != 0u)       flags |= (1u << 5); // Reverse gear
+    if (v.trencher.sawing_rock != 0u)        flags |= (1u << 6); // Rock-sawing active
+    if (v.op.light_mode >= 2u)               flags |= (1u << 7); // Roof amber beacon active
 
     u.disp0[0] = rpm_norm;
     u.disp0[1] = rpm_raw;
     u.disp0[2] = speed_kmh;
-    u.disp0[3] = panel_mode;
+    u.disp0[3] = eff_mode;
     u.disp1[0] = cut_load;
     u.disp1[1] = hyd_load;
     u.disp1[2] = boom_norm;
     u.disp1[3] = depth_norm;
     u.disp2[0] = static_cast<float>(v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u);
     u.disp2[1] = pack_cab_display_flags_and_redline(flags, bp);
-    u.disp2[2] = 0.86f;
-    u.disp2[3] = dt_vf::clampf(0.48f + 0.16f * rpm_norm + 0.22f * cut_load, 0.25f, 0.92f);
+
+    if (is_digital) {
+        // Pack conveyor direction (0=OFF, 1=LEFT +X, 2=RIGHT -X), running state, and +/-0.55m shift into disp2[2].
+        const uint32_t conv_code = (v.trencher.conveyor_dir > 0) ? 1u
+                                 : ((v.trencher.conveyor_dir < 0) ? 2u : 0u);
+        const bool conv_running = (v.trencher.conveyor_dir != 0)
+            && (dt_vf::absf(v.trencher.conveyor_speed_mps) > 0.15f);
+        // Vehicle +X is driver-left, so +0.55 m maps to 0.0 (screen left) and -0.55 m maps to 1.0 (screen right).
+        const float shift_lim = dt_vf::maxf(dt_vf::tx240_cfg::kConveyorShiftLimitM, 0.10f);
+        const float conv_shift_01 = dt_vf::clampf(0.5f - v.anim.actuator_val[4] / (2.0f * shift_lim), 0.0f, 1.0f);
+        u.disp2[2] = (conv_running ? 16.0f : 0.0f) + static_cast<float>(conv_code) * 4.0f + conv_shift_01;
+
+        // Pack cab elevation [0..1] + crumber stowed (+2) + chain reverse (+4) + boom refused (+8) into disp2[3].
+        const float cab_elev_01 = dt_vf::clampf(
+            v.display_cab_elev_m() / dt_vf::maxf(dt_vf::tx240_cfg::kCabElevationMaxM, 0.10f), 0.0f, 1.0f);
+        const bool chain_rev = (v.trencher.chain_mode == static_cast<uint8_t>(dt_vf::TrencherChainMode::Reverse));
+        u.disp2[3] = (v.trencher.boom_refused != 0u ? 8.0f : 0.0f)
+                   + (chain_rev ? 4.0f : 0.0f)
+                   + (v.trencher.crumber_stowed != 0u ? 2.0f : 0.0f)
+                   + cab_elev_01;
+    } else {
+        u.disp2[2] = 0.86f;
+        u.disp2[3] = dt_vf::clampf(0.48f + 0.16f * rpm_norm + 0.22f * cut_load, 0.25f, 0.92f);
+    }
+
     u.disp3[0] = dt_vf::lerpf(1.18f, 1.48f, dt_vf::clampf(night, 0.0f, 1.0f));
     u.disp3[1] = static_cast<float>(sim_tick) * (1.0f / 60.0f);
     u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
@@ -536,7 +580,80 @@ inline CabDisplayPS compute_tx240_cab_display_uniform(
     return u;
 }
 
-/* Unified cab display uniform dispatcher driven by blueprint capability. */
+/* Build live 64-byte CabDisplayPS uniform for Class-1 Baja Buggy Motorsport Digital Dash (panel 4). */
+inline CabDisplayPS compute_baja_cab_display_uniform(
+    const dt_vf::VehicleInstance& v,
+    const dt_vf::VehicleBlueprint& bp,
+    float aspect_ratio,
+    float night,
+    uint32_t sim_tick
+) {
+    CabDisplayPS u{};
+    const float idle_rpm = (bp.idle_rpm > 100.0f) ? bp.idle_rpm : 1150.0f;
+    const float redline  = (bp.redline_rpm > idle_rpm + 100.0f) ? bp.redline_rpm : 8100.0f;
+    const float rpm_span = dt_vf::maxf(100.0f, redline - idle_rpm);
+    const float rpm_raw  = v.engine_flooded ? 0.0f : dt_vf::clampf(v.current_rpm, 0.0f, redline * 1.05f);
+    const float rpm_norm = v.engine_flooded ? 0.0f : dt_vf::clampf((rpm_raw - idle_rpm) / rpm_span, 0.0f, 1.0f);
+    const float speed_kmh = dt_vf::clampf(v.current_speed_mps * 3.6f, 0.0f, 199.0f);
+    const float boost_norm = v.engine_flooded ? 0.0f : dt_vf::clampf(v.last_boost_norm, 0.0f, 1.0f);
+    const float tyre_kpa = dt_vf::clampf(v.undercarriage.tyre_pressure_bar * 100.0f, 0.0f, 350.0f);
+
+    const bool winch_on = (v.chain.winch_attached != 0u);
+    const float winch_len_m = winch_on ? dt_vf::clampf(v.chain.winch_cable_len_m, 0.0f, 99.0f) : 0.0f;
+    const float winch_frac  = winch_on ? dt_vf::clampf(v.chain.winch_cable_len_m / 20.0f, 0.0f, 1.0f) : 0.0f;
+    const float winch_tens  = winch_on ? dt_vf::clampf(v.chain.last_tension_n / 16000.0f, 0.0f, 1.0f) : 0.0f;
+
+    uint32_t gear_code = 0u; // 0=N, 1..4=Virtual Gears, 5=LO, 6=R
+    if (v.controls.reverse_gear != 0u) {
+        gear_code = 6u;
+    } else if (v.controls.low_range != 0u) {
+        gear_code = 5u;
+    } else if (v.current_speed_mps < 0.20f && v.controls.throttle < 0.05f) {
+        gear_code = 0u;
+    } else if (v.prev_buggy_vgear >= 1u && v.prev_buggy_vgear <= 4u) {
+        gear_code = v.prev_buggy_vgear;
+    } else {
+        const float g1 = (bp.powertrain_audio.virtual_gear_speeds_mps[0] > 0.5f)
+            ? bp.powertrain_audio.virtual_gear_speeds_mps[0] : 6.5f;
+        const float g2 = (bp.powertrain_audio.virtual_gear_speeds_mps[1] > g1)
+            ? bp.powertrain_audio.virtual_gear_speeds_mps[1] : 14.0f;
+        const float g3 = (bp.powertrain_audio.virtual_gear_speeds_mps[2] > g2)
+            ? bp.powertrain_audio.virtual_gear_speeds_mps[2] : 22.0f;
+        gear_code = (v.current_speed_mps < g1) ? 1u
+                  : ((v.current_speed_mps < g2) ? 2u
+                  : ((v.current_speed_mps < g3) ? 3u : 4u));
+    }
+
+    uint32_t flags = 0u;
+    if (v.controls.brake > 0.12f || v.controls.handbrake > 0.50f) flags |= (1u << 0); // BRK
+    if (v.op.light_mode >= 1u)                                    flags |= (1u << 1); // LGT
+    if (v.op.roof_lightbar_on != 0u)                              flags |= (1u << 2); // BAR
+    if (winch_on)                                                 flags |= (1u << 3); // WNC
+    if (v.controls.low_range != 0u)                               flags |= (1u << 4); // LO
+    if (v.controls.reverse_gear != 0u)                            flags |= (1u << 5); // R
+    if (rpm_raw >= redline * 0.91f)                               flags |= (1u << 6); // Shift flash
+    if (v.controls.handbrake > 0.50f)                             flags |= (1u << 7); // Handbrake
+
+    u.disp0[0] = rpm_norm;
+    u.disp0[1] = rpm_raw;
+    u.disp0[2] = speed_kmh;
+    u.disp0[3] = kCabPanelBajaDigital;
+    u.disp1[0] = boost_norm;
+    u.disp1[1] = tyre_kpa;
+    u.disp1[2] = winch_frac;
+    u.disp1[3] = winch_tens;
+    u.disp2[0] = static_cast<float>(gear_code);
+    u.disp2[1] = pack_cab_display_flags_and_redline(flags, bp);
+    u.disp2[2] = 0.84f;
+    u.disp2[3] = winch_len_m;
+    u.disp3[0] = dt_vf::lerpf(1.15f, 1.52f, dt_vf::clampf(night, 0.0f, 1.0f));
+    u.disp3[1] = static_cast<float>(sim_tick) * (1.0f / 60.0f);
+    u.disp3[2] = v.engine_flooded ? 0.0f : 1.0f;
+    u.disp3[3] = aspect_ratio;
+    return u;
+}
+
+/* Unified cab display uniform dispatcher driven by blueprint capability / vehicle profile. */
 inline CabDisplayPS compute_cab_display_uniform(
     const dt_vf::VehicleInstance& v,
     const dt_vf::VehicleBlueprint& bp,
@@ -547,6 +664,9 @@ inline CabDisplayPS compute_cab_display_uniform(
 ) {
     if (bp.meta.has_cap(dt_vf::kCapDepthHold)) {
         return compute_tx240_cab_display_uniform(v, bp, panel_mode, aspect_ratio, night, sim_tick);
+    }
+    if (is_baja_cab_display_bp(bp) || panel_mode >= 3.5f) {
+        return compute_baja_cab_display_uniform(v, bp, aspect_ratio, night, sim_tick);
     }
     return compute_s70_cab_display_uniform(v, bp, panel_mode, aspect_ratio, night, sim_tick);
 }
@@ -677,6 +797,12 @@ struct VehicleFrameworkRenderer {
     static constexpr uint32_t kCabGaugeIdxCount   = 6u;
     static constexpr uint32_t kCabInstVertCount   = 56u;
     static constexpr uint32_t kCabInstIdxCount    = 84u;
+    // Baja center dash overlay quad (verified from buggy_1seater.qh4m p0 ch42 v133958..v133961)
+    static constexpr uint32_t kBajaCabVertCount   = 4u;
+    static constexpr uint32_t kBajaCabIdxCount    = 6u;
+    static constexpr float    kBajaDashHalfW      = 0.1125f;
+    static constexpr float    kBajaDashHalfH      = 0.0475f;
+    static constexpr float    kBajaDashAspect     = kBajaDashHalfW / kBajaDashHalfH; // 2.368421f
 
     struct CabInstGpuSlot {
         uint32_t bp_id_hash = 0u;
@@ -705,6 +831,8 @@ struct VehicleFrameworkRenderer {
     void* light_glow_ib = nullptr;
     CabInstGpuSlot cab_inst_slots[kMaxCabInstSlots]{};
     uint32_t cab_inst_slot_count = 0u;
+    void* baja_cab_vb = nullptr;
+    void* baja_cab_ib = nullptr;
     bool empty_lights0_ready = false;
     bool init_failed = false;
     uint64_t frames_drawn = 0u;
@@ -739,6 +867,8 @@ struct VehicleFrameworkRenderer {
     uint32_t light_glow_idxs[kLightGlowIdxCount]{};
     dt_vf_mesh::Vertex32 cab_inst_verts[kCabInstVertCount]{};
     uint32_t cab_inst_idxs[kCabInstIdxCount]{};
+    dt_vf_mesh::Vertex32 baja_cab_verts[kBajaCabVertCount]{};
+    uint32_t baja_cab_idxs[kBajaCabIdxCount]{};
 
     /* Upload an RGBA8 UI card thumbnail as an SDL3 GPU 2D texture with mipmaps (matches Dirt Town ui_create_gpu_tex). */
     void* upload_rgba8_ui_texture(void* dev, const uint8_t* rgba, uint32_t w, uint32_t h) const {
@@ -835,6 +965,10 @@ struct VehicleFrameworkRenderer {
             cab_inst_slots[i] = CabInstGpuSlot{};
         }
         cab_inst_slot_count = 0u;
+        if (baja_cab_vb && gpu.release_buffer) gpu.release_buffer(dev, baja_cab_vb);
+        if (baja_cab_ib && gpu.release_buffer) gpu.release_buffer(dev, baja_cab_ib);
+        baja_cab_vb = nullptr;
+        baja_cab_ib = nullptr;
         for (uint32_t i = 0u; i < mesh_count; ++i) {
             if (meshes[i].vb && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].vb);
             if (meshes[i].ib && gpu.release_buffer) gpu.release_buffer(dev, meshes[i].ib);
@@ -1136,8 +1270,10 @@ struct VehicleFrameworkRenderer {
             veh_culled[vi] = false;
             if (v.chain.winch_attached != 0u) any_winch_visible = true;
             if (bp.lights.emitter_count > 0u) any_light_fx_visible = true;
-            if (bp.meta.has_cap(dt_vf::kCapCabDisplays)
-                && (bp.cab_display.has_right_digital || bp.cab_display.has_left_analog)) {
+            if (is_baja_cab_display_bp(bp)) {
+                ensure_baja_cab_inst_mesh(dev, cmd);
+            } else if (bp.meta.has_cap(dt_vf::kCapCabDisplays)
+                       && (bp.cab_display.has_right_digital || bp.cab_display.has_left_analog)) {
                 ensure_cab_inst_mesh(dev, cmd, bp);
             }
             ++visible_count;
@@ -1174,7 +1310,11 @@ struct VehicleFrameworkRenderer {
             uint32_t wheel_ordinal = 0u;
             for (uint32_t p = 0u; p < mesh.part_count; ++p) {
                 const bool in_arr = (p < bp.arrangement.part_count);
-                scratch_part_vis[p] = in_arr ? v.pose.visible[p] : 1u;
+                // Keep kCapRoofLightbar housing visible when switched off (B toggles emissive LED lenses cleanly)
+                const bool is_roof_lightbar_part = in_arr && bp.meta.has_cap(dt_vf::kCapRoofLightbar)
+                    && (bp.arrangement.parts[p].role == dt_vf::PartRole::Light)
+                    && ((bp.arrangement.parts[p].material_flags & dt_vf::kMatFlagEmissiveHeadlight) != 0u);
+                scratch_part_vis[p] = in_arr ? (is_roof_lightbar_part ? 1u : v.pose.visible[p]) : 1u;
                 scratch_tyre_vs[p] = TyreDefVS{};
 
                 dt_vf::Mat3 wr{};
@@ -1261,6 +1401,21 @@ struct VehicleFrameworkRenderer {
                     break;
                 }
             }
+            if (!has_dome_def) {
+                if (is_baja_cab_display_bp(bp)) {
+                    dome_local = {0.0f, 1.32f, 0.08f};
+                } else {
+                    for (uint32_t ci = 0u; ci < bp.arrangement.camera_count && ci < dt_vf::kMaxCamerasPerVehicle; ++ci) {
+                        const auto& cam = bp.arrangement.cameras[ci];
+                        if (cam.is_cab != 0u && cam.parent_part_idx >= 0) {
+                            dome_local = v.pose.point_in_vehicle_space(
+                                static_cast<uint32_t>(cam.parent_part_idx),
+                                cam.local_pos + dt_vf::Vec3{0.0f, 0.26f, 0.16f});
+                            break;
+                        }
+                    }
+                }
+            }
             const dt_vf::Vec3 dome_rel = veh_rel + veh_basis.mul(dome_local);
             veh_light.dome_light_pos[0] = dome_rel.x;
             veh_light.dome_light_pos[1] = dome_rel.y;
@@ -1312,10 +1467,17 @@ struct VehicleFrameworkRenderer {
                         if (ch.bucket == dt_vf_mesh::BUCKET_LAMP) {
                             const bool is_beacon = (ch.part_id < bp.arrangement.part_count)
                                 && ((bp.arrangement.parts[ch.part_id].material_flags & dt_vf::kMatFlagEmissiveBeacon) != 0u);
+                            const bool is_roof_lightbar = (ch.part_id < bp.arrangement.part_count)
+                                && bp.meta.has_cap(dt_vf::kCapRoofLightbar)
+                                && (bp.arrangement.parts[ch.part_id].role == dt_vf::PartRole::Light)
+                                && ((bp.arrangement.parts[ch.part_id].material_flags & dt_vf::kMatFlagEmissiveHeadlight) != 0u);
                             const bool is_interior_lamp = is_interior;
                             if (is_beacon) {
                                 const float pulse = 0.5f + 0.5f * dt_vf::sinf_fast(v.op.beacon_clock_s * 14.4f);
                                 lp.mach_param[2] = (v.light_mode >= 2u) ? (0.4f + 2.4f * pulse * pulse) : 0.0f;
+                            } else if (is_roof_lightbar) {
+                                // Independent roof LED lightbar switch (B), gated strictly from roof_lightbar_on
+                                lp.mach_param[2] = (v.op.roof_lightbar_on != 0u) ? dt_vf::lerpf(1.65f, 3.10f, night) : 0.0f;
                             } else if (is_interior_lamp) {
                                 // Keep cab interior lamps/rocker backlights softly illuminated whenever engine is running!
                                 lp.mach_param[2] = (!v.engine_flooded) ? dt_vf::lerpf(0.75f, 1.35f, night) : 0.0f;
@@ -1323,6 +1485,13 @@ struct VehicleFrameworkRenderer {
                                 lp.mach_param[2] = (v.light_mode >= 1u) ? dt_vf::lerpf(1.35f, 2.65f, night) : 0.0f;
                             }
                         } else {
+                            // Subtle backlit night readability for physical PartRole::GaugeNeedle (e.g. Baja p5/p6)
+                            const bool is_gauge_needle = (ch.part_id < bp.arrangement.part_count)
+                                && (bp.arrangement.parts[ch.part_id].role == dt_vf::PartRole::GaugeNeedle);
+                            if (is_gauge_needle && (!v.engine_flooded || v.op.light_mode >= 1u)) {
+                                const float l_boost = (v.op.light_mode >= 1u) ? 1.25f : 0.85f;
+                                lp.mach_param[2] = dt_vf::lerpf(0.14f, 0.52f, night) * l_boost;
+                            }
                             const uint8_t pa = (ch.part_id < bp.arrangement.part_count)
                                 ? bp.arrangement.parts[ch.part_id].paint_area
                                 : dt_vf_mesh::part_flags_paint_area(mesh.parts[ch.part_id].flags);
@@ -1382,10 +1551,14 @@ struct VehicleFrameworkRenderer {
                             cam_world, veh_light, far_lod, veh_dist_sq[vi], mv_active);
                     }
 
-                    // Render declarative live 3D cab instrumentation (Digital Monitor + Analog Gauge Pod)
-                    if (bp.meta.has_cap(dt_vf::kCapCabDisplays) && !far_lod && pipe_cab_display
-                        && bp.cab_display.parent_part_idx < mesh.part_count
-                        && scratch_part_vis[bp.cab_display.parent_part_idx]) {
+                    // Render live 3D cab instrumentation (Baja Digital Center Dash or S70/TX240 Dual Panels)
+                    if (is_baja_cab_display_bp(bp) && !far_lod && pipe_cab_display
+                        && baja_cab_vb && baja_cab_ib && mesh.part_count > 0u && scratch_part_vis[0u]) {
+                        draw_baja_cab_display(
+                            pass, cmd, v, bp, active_lights0, cam_world, night, world.sim_tick, mv_active);
+                    } else if (bp.meta.has_cap(dt_vf::kCapCabDisplays) && !far_lod && pipe_cab_display
+                               && bp.cab_display.parent_part_idx < mesh.part_count
+                               && scratch_part_vis[bp.cab_display.parent_part_idx]) {
                         draw_vehicle_cab_displays(
                             pass, cmd, v, bp, veh_light, active_lights0, cam_world, night, world.sim_tick, mv_active);
                     }
@@ -1955,9 +2128,46 @@ private:
         slot.bp_id_hash = bp.id_hash;
         slot.vb = vb;
         slot.ib = ib;
-        slot.right_aspect = large_cab ? 1.3636f : 1.3929f;
-        slot.left_aspect  = large_cab ? 1.3500f : 1.3600f;
+        // Exact geometric aspect ratios matching emitted quad half-extents:
+        //   TX240: 0.1440 / 0.0960 = 1.5000f (digital), 0.0740 / 0.0540 = 1.3704f (analog)
+        //   S70:   0.06708 / 0.04816 = 1.3929f (digital), 0.0680 / 0.0500 = 1.3600f (analog)
+        slot.right_aspect = r_hw / r_hh;
+        slot.left_aspect  = l_hw / l_hh;
         return true;
+    }
+
+    /* Build Class-1 Baja Buggy center digital dash overlay quad in p0 (tub_chassis) local space.
+     * Verified front face of buggy_1seater.qh4m p0 ch42 (v133958..v133961):
+     *   X in [-0.112, +0.112], bottom (Y=0.759614, Z=0.421035), top (Y=0.849013, Z=0.450083),
+     *   tilted 18 deg toward cockpit camera; offset +2.5 mm along face normal to eliminate Z-fighting. */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    bool ensure_baja_cab_inst_mesh(void* dev, void* cmd) {
+        if (baja_cab_vb && baja_cab_ib) return true;
+        const dt_vf::Vec3 u_ax{-1.0f, 0.0f, 0.0f};                  // Driver screen-right (-X)
+        const dt_vf::Vec3 v_ax{ 0.0f, 0.951057f,  0.309017f};       // Screen-up along 18 deg dash tilt
+        const dt_vf::Vec3 w_ax{ 0.0f, 0.309017f, -0.951057f};       // Outward normal facing cockpit camera
+        const dt_vf::Vec3 base_c{0.0f, 0.804314f, 0.435559f};
+        const dt_vf::Vec3 c = base_c + w_ax * 0.0025f;              // +2.5 mm toward cockpit eye
+
+        static constexpr float su[4] = {-1.0f,  1.0f,  1.0f, -1.0f};
+        static constexpr float sv[4] = {-1.0f, -1.0f,  1.0f,  1.0f};
+        static constexpr uint8_t u8[4] = {0u, 255u, 255u, 0u};
+        static constexpr uint8_t v8[4] = {0u, 0u, 255u, 255u};
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            auto& vt = baja_cab_verts[k];
+            const dt_vf::Vec3 p = c + u_ax * (su[k] * kBajaDashHalfW) + v_ax * (sv[k] * kBajaDashHalfH);
+            vt.pos[0] = p.x; vt.pos[1] = p.y; vt.pos[2] = p.z;
+            vt.normal[0] = w_ax.x; vt.normal[1] = w_ax.y; vt.normal[2] = w_ax.z;
+            vt.rgba[0] = u8[k]; vt.rgba[1] = v8[k]; vt.rgba[2] = 0u; vt.rgba[3] = 255u;
+            vt.pbr[0]  = 255u;  vt.pbr[1]  = 48u;   vt.pbr[2]  = 0u; vt.pbr[3]  = 1u;
+        }
+        baja_cab_idxs[0] = 0u; baja_cab_idxs[1] = 1u; baja_cab_idxs[2] = 2u;
+        baja_cab_idxs[3] = 0u; baja_cab_idxs[4] = 2u; baja_cab_idxs[5] = 3u;
+
+        return upload_static_vb_ib(dev, cmd, baja_cab_verts, sizeof(baja_cab_verts),
+                                   baja_cab_idxs, sizeof(baja_cab_idxs), baja_cab_vb, baja_cab_ib);
     }
 
     /* Build shared unit GPU volumetric dual-sheath beam cone (z in [0..1]) and radial glow billboard quad (xy in [-1..+1]). */
@@ -2061,18 +2271,19 @@ private:
         gpu.draw_indexed(pass, kCabPodIdxCount, 1u, kCabPodIdxOffset, 0, 0u);
 
         // Slice 1 & 2: Live GPU SDF Digital Monitor + Illuminated Analog Gauge Cluster
+        const bool is_tx240 = bp.meta.has_cap(dt_vf::kCapDepthHold);
         gpu.bind_pipeline(pass, pipe_cab_display);
         if (bp.cab_display.has_right_digital) {
-            const float r_asp = (slot->right_aspect > 0.01f) ? slot->right_aspect : 1.38f;
+            const float r_asp = (slot->right_aspect > 0.01f) ? slot->right_aspect : (is_tx240 ? 1.5000f : 1.3929f);
             const CabDisplayPS dig_u = compute_cab_display_uniform(
-                v, bp, 0.0f, r_asp, night, sim_tick);
+                v, bp, is_tx240 ? kCabPanelTx240Digital : kCabPanelS70Digital, r_asp, night, sim_tick);
             gpu.push_ps_uniform(cmd, 0u, &dig_u, sizeof(CabDisplayPS));
             gpu.draw_indexed(pass, kCabScreenIdxCount, 1u, kCabScreenIdxOffset, 0, 0u);
         }
         if (bp.cab_display.has_left_analog) {
-            const float l_asp = (slot->left_aspect > 0.01f) ? slot->left_aspect : 1.35f;
+            const float l_asp = (slot->left_aspect > 0.01f) ? slot->left_aspect : (is_tx240 ? 1.3704f : 1.3600f);
             const CabDisplayPS ana_u = compute_cab_display_uniform(
-                v, bp, 1.0f, l_asp, night, sim_tick);
+                v, bp, is_tx240 ? kCabPanelTx240Analog : kCabPanelS70Analog, l_asp, night, sim_tick);
             gpu.push_ps_uniform(cmd, 0u, &ana_u, sizeof(CabDisplayPS));
             gpu.draw_indexed(pass, kCabGaugeIdxCount, 1u, kCabGaugeIdxOffset, 0, 0u);
         }
@@ -2090,6 +2301,53 @@ private:
             mvd.part_id = 0x1000u + (bp.id_hash & 0x0FFFu);
             for (int k = 0; k < 16; ++k) mvd.mvp[k] = scratch_part_vs[cab_p].mvp[k];
             for (int k = 0; k < 12; ++k) mvd.model_basis[k] = scratch_part_vs[cab_p].model[k];
+            mvd.anchor[0] = static_cast<double>(cam_world[0]);
+            mvd.anchor[1] = static_cast<double>(cam_world[1]);
+            mvd.anchor[2] = static_cast<double>(cam_world[2]);
+            temporal_mv_svc->submit_rigid_draw(&mvd);
+        }
+
+        gpu.bind_pipeline(pass, pipe_opaque);
+        gpu.push_ps_uniform(cmd, 1u, active_lights0, sizeof(dt_vf::DtLights0Cbuf));
+    }
+
+    /* Render Baja Buggy live digital center dash overlay quad (parented to p0 tub_chassis, MV part_id = 0x1002u). */
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void draw_baja_cab_display(
+        void* pass, void* cmd,
+        const dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
+        const dt_vf::DtLights0Cbuf* active_lights0,
+        const float cam_world[3], float night, uint32_t sim_tick, bool mv_active
+    ) const {
+        if (!baja_cab_vb || !baja_cab_ib) return;
+        const BufferBinding cvb{baja_cab_vb, 0u};
+        const BufferBinding cib{baja_cab_ib, 0u};
+        const TyreDefVS zero_tyre{};
+        gpu.bind_vertex(pass, 0u, &cvb, 1u);
+        gpu.bind_index(pass, &cib, kIndex32Bit);
+        gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[0u], sizeof(PartVS));
+        gpu.push_vs_uniform(cmd, 1u, &zero_tyre, sizeof(TyreDefVS));
+
+        gpu.bind_pipeline(pass, pipe_cab_display);
+        const CabDisplayPS dash_u = compute_baja_cab_display_uniform(v, bp, kBajaDashAspect, night, sim_tick);
+        gpu.push_ps_uniform(cmd, 0u, &dash_u, sizeof(CabDisplayPS));
+        gpu.draw_indexed(pass, kBajaCabIdxCount, 1u, 0u, 0, 0u);
+
+        if (mv_active) {
+            DtTemporalRigidDraw mvd{};
+            mvd.vertex_buffer = baja_cab_vb;
+            mvd.index_buffer = baja_cab_ib;
+            mvd.vertex_stride = sizeof(dt_vf_mesh::Vertex32);
+            mvd.index_size = kIndex32Bit;
+            mvd.index_count = kBajaCabIdxCount;
+            mvd.first_index = 0u;
+            mvd.base_vertex = 0;
+            mvd.owner_id = v.instance_uid;
+            mvd.part_id = 0x1002u;
+            for (int k = 0; k < 16; ++k) mvd.mvp[k] = scratch_part_vs[0u].mvp[k];
+            for (int k = 0; k < 12; ++k) mvd.model_basis[k] = scratch_part_vs[0u].model[k];
             mvd.anchor[0] = static_cast<double>(cam_world[0]);
             mvd.anchor[1] = static_cast<double>(cam_world[1]);
             mvd.anchor[2] = static_cast<double>(cam_world[2]);

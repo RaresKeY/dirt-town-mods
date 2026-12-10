@@ -604,11 +604,20 @@ OpaqueOut ps_opaque(VSOutput inp)
     float  dynVis  = lerp(0.35, 1.05, saturate(sunColor.w)) * lerp(1.0, 0.45, isCab);
     col = col * nightDim + dynSurf * lampAccum * dynVis;
 
-    // Strictly gate lamp emissive on machParam.z so unpowered lenses stay genuinely dark/glassy at night
-    if (machParam.z > 0.001)
+    // Strictly gate lamp emissive on machParam.z so unpowered lenses stay genuinely dark/glassy at night.
+    // Suppress raw HDR white glare on Baja's blank interior dash screen backing (isCab=1, high white em)
+    // without touching exterior headlights/taillights/lightbars (isCab=0).
+    bool isBlankWhiteDashBacking = (isCab > 0.5 && emissiveRaw > 0.50 && satS < 0.12 && lumaS > 0.75);
+    if (isBlankWhiteDashBacking)
+    {
+        col *= 0.14;
+    }
+    else if (machParam.z > 0.001)
     {
         float emBoost = max(emissiveRaw, 0.65);
-        col += rawLin * emBoost * machParam.z * 2.4;
+        // Keep backlit metallic gauge hub caps subtle while letting coloured gauge needles read crisply at night
+        float cabChromeDamp = (isCab > 0.5 && emissiveRaw < 0.01) ? lerp(1.0, 0.35, isChrome) : 1.0;
+        col += rawLin * emBoost * machParam.z * 2.4 * cabChromeDamp;
     }
 
     float dist = length(inp.relPos);
