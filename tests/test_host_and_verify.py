@@ -137,6 +137,7 @@ class TestHostAndVerify(unittest.TestCase):
             dll_bytes = out_dll.read_bytes()
             self.assertIn(b"Dirt Town Native Mod Loader runtime host", dll_bytes)
             self.assertIn(b"Dirt Town Native Mod Loader runtime host v0.6.1 (ABI v1) starting", dll_bytes)
+            self.assertIn(b"Built-in MODS menu active", dll_bytes)
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")
             self.assertEqual(len(exports), 21, f"Expected 21 exports, got {len(exports)}: {exports}")
@@ -195,6 +196,12 @@ class TestHostAndVerify(unittest.TestCase):
                 "test_mod_settings_pagination",
                 "test_exe_hash_cache_and_pe_invalidation",
                 "test_own_host_signature_and_instance_event_name",
+                "test_chainload_autodiscover_dual_abi_and_external_call_gate",
+                "test_ui_config_hotkeys_and_ingame_control_supersession",
+                "test_multiplayer_scope_coop_summary_and_filtering",
+                "test_resolve_missing_dependencies_atomic",
+                "test_ingame_toml_roundtrip_chainload_and_stale_hash",
+                "test_diagnostics_report_completeness_and_privacy",
                 "ALL HOST CORE TESTS PASSED!",
             ):
                 self.assertIn(expected, proc.stdout)

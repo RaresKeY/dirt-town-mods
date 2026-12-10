@@ -1074,6 +1074,391 @@ static void test_chainload_autodiscover_dual_abi_and_external_call_gate() {
     std::printf("[PASS] test_chainload_autodiscover_dual_abi_and_external_call_gate\n");
 }
 
+static void test_ui_config_hotkeys_and_ingame_control_supersession() {
+    HostUiConfig ui{};
+    assert(ui.mods_menu);
+    assert(ui.hotkey == UiHotkeyMode::Auto);
+
+    const char* cfg1 =
+        "[ui]\n"
+        "mods_menu = false # use legacy ingame-control\n"
+        "hotkey = \"f8\" # custom key\n";
+    parse_dt_mods_toml(cfg1, nullptr, 0u, nullptr, &ui);
+    assert(!ui.mods_menu);
+    assert(ui.hotkey == UiHotkeyMode::F8);
+
+    const char* cfg2 =
+        "[ui]\n"
+        "mods_menu = true\n"
+        "hotkey = F7\n";
+    parse_dt_mods_toml(cfg2, nullptr, 0u, nullptr, &ui);
+    assert(ui.mods_menu);
+    assert(ui.hotkey == UiHotkeyMode::F7);
+
+    // Invalid values must be ignored safely, preserving prior config; single-quoted 'none' accepted.
+    const char* cfg3 =
+        "[ui]\n"
+        "mods_menu = maybe\n"
+        "hotkey = \"f99\"\n";
+    parse_dt_mods_toml(cfg3, nullptr, 0u, nullptr, &ui);
+    assert(ui.mods_menu);
+    assert(ui.hotkey == UiHotkeyMode::F7);
+
+    parse_dt_mods_toml("[ui]\nhotkey = 'none'\n", nullptr, 0u, nullptr, &ui);
+    assert(ui.hotkey == UiHotkeyMode::None);
+    parse_dt_mods_toml("[ui]\nhotkey = \"auto\"\n", nullptr, 0u, nullptr, &ui);
+    assert(ui.hotkey == UiHotkeyMode::Auto);
+
+    // Auto hotkey avoidance: F6 standalone, F7 when third-party chainload DLL loaded.
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::Auto, false) == kVkF6);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::Auto, true) == kVkF7);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::F6, true) == kVkF6);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::F7, false) == kVkF7);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::F8, false) == kVkF8);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::None, false) == 0);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::None, true) == 0);
+
+    assert(cstr_eq(hotkey_vk_label(kVkF6), "F6"));
+    assert(cstr_eq(hotkey_vk_label(kVkF7), "F7"));
+    assert(cstr_eq(hotkey_vk_label(kVkF8), "F8"));
+    assert(cstr_eq(hotkey_vk_label(0), "None"));
+
+    // Legacy ingame-control supersession gate.
+    assert(should_skip_superseded_plugin("ingame-control", true));
+    assert(should_skip_superseded_plugin("INGAME-CONTROL", true));
+    assert(!should_skip_superseded_plugin("ingame-control", false));
+    assert(!should_skip_superseded_plugin("dlss", true));
+    assert(!should_skip_superseded_plugin(nullptr, true));
+
+    std::printf("[PASS] test_ui_config_hotkeys_and_ingame_control_supersession\n");
+}
+
+static void test_multiplayer_scope_coop_summary_and_filtering() {
+    DiscoveredPlugin mods[7]{};
+    // 0: client_only object with short note
+    assert(parse_plugin_manifest(
+        R"({"name":"DLSS","multiplayer":{"scope":"client_only","note":"Local upscaling only."},"plugin":{"dll":"dlss.dll"}})",
+        "dlss", mods[0]));
+    assert(mods[0].mp_scope == MultiplayerScope::ClientOnly);
+    assert(cstr_eq(mods[0].mp_note, "Local upscaling only."));
+
+    // 1: string shorthand all_players
+    assert(parse_plugin_manifest(
+        R"({"name":"Vehicle Framework","multiplayer":"all_players","plugin":{"dll":"vf.dll"}})",
+        "vehicle-framework", mods[1]));
+    assert(mods[1].mp_scope == MultiplayerScope::AllPlayers);
+
+    // 2: legacy host_or_all + long UTF-8 note (>127 bytes with en-dash) -> normalized AllPlayers + clean UTF-8 truncation
+    assert(parse_plugin_manifest(
+        "{\"name\":\"MP Opt\",\"multiplayer\":{\"scope\":\"HOST_OR_ALL\",\"note\":\"Works host-only or client-side in standard 2\xE2\x80\x93"
+        "4 player lobbies (stock-safe wire format); all players must install it for 5\xE2\x80\x93"
+        "16 player co-op sessions.\"},\"plugin\":{\"dll\":\"mp.dll\"}}",
+        "mp-opt", mods[2]));
+    assert(mods[2].mp_scope == MultiplayerScope::AllPlayers);
+    assert(cstr_len(mods[2].mp_note) > 100u && cstr_len(mods[2].mp_note) < sizeof(mods[2].mp_note));
+    assert(std::strstr(mods[2].mp_note, "...") != nullptr);
+
+    // 3: legacy may_desync -> AllPlayers
+    assert(parse_plugin_manifest(
+        R"({"name":"Tow Opt","multiplayer":{"scope":"May_Desync"},"plugin":{"dll":"tow.dll"}})",
+        "tow-opt", mods[3]));
+    assert(mods[3].mp_scope == MultiplayerScope::AllPlayers);
+
+    // 4: legacy host_only -> AllPlayers
+    assert(parse_plugin_manifest(
+        R"({"name":"Host Mod","multiplayer":"host_only","plugin":{"dll":"h.dll"}})",
+        "host-mod", mods[4]));
+    assert(mods[4].mp_scope == MultiplayerScope::AllPlayers);
+
+    // 5: legacy unsynced -> SoloOnly
+    assert(parse_plugin_manifest(
+        R"({"name":"Glider","multiplayer":{"scope":"UNSYNCED","note":"Local flight only."},"plugin":{"dll":"g.dll"}})",
+        "glider", mods[5]));
+    assert(mods[5].mp_scope == MultiplayerScope::SoloOnly);
+
+    // 6: missing multiplayer metadata -> Unknown
+    assert(parse_plugin_manifest(
+        R"({"name":"Mystery","plugin":{"dll":"m.dll"}})",
+        "mystery", mods[6]));
+    assert(mods[6].mp_scope == MultiplayerScope::Unknown);
+    assert(parse_multiplayer_scope("solo_only") == MultiplayerScope::SoloOnly);
+    assert(parse_multiplayer_scope("depends") == MultiplayerScope::Unknown);
+
+    // Co-op loadout summary precedence: AllPlayers > SoloOnly > ClientOnly > Unknown.
+    uint8_t none_on[7] = {0, 0, 0, 0, 0, 0, 0};
+    CoopLoadoutSummary s0 = summarize_coop_loadout(mods, 7, none_on);
+    assert(s0.total_enabled == 0u && s0.worst_scope == MultiplayerScope::Unknown);
+
+    uint8_t unk_only[7] = {0, 0, 0, 0, 0, 0, 1};
+    CoopLoadoutSummary s_unk = summarize_coop_loadout(mods, 7, unk_only);
+    assert(s_unk.total_enabled == 1u && s_unk.unknown == 1u && s_unk.worst_scope == MultiplayerScope::Unknown);
+
+    uint8_t client_plus_unk[7] = {1, 0, 0, 0, 0, 0, 1};
+    CoopLoadoutSummary s_cli = summarize_coop_loadout(mods, 7, client_plus_unk);
+    assert(s_cli.total_enabled == 2u && s_cli.client_only == 1u && s_cli.unknown == 1u);
+    assert(s_cli.worst_scope == MultiplayerScope::ClientOnly);
+
+    uint8_t solo_plus_client[7] = {1, 0, 0, 0, 0, 1, 0};
+    CoopLoadoutSummary s_solo = summarize_coop_loadout(mods, 7, solo_plus_client);
+    assert(s_solo.total_enabled == 2u && s_solo.solo_only == 1u && s_solo.client_only == 1u);
+    assert(s_solo.worst_scope == MultiplayerScope::SoloOnly);
+
+    uint8_t all_plus_solo[7] = {1, 1, 1, 0, 0, 1, 1};
+    CoopLoadoutSummary s_all = summarize_coop_loadout(mods, 7, all_plus_solo);
+    assert(s_all.total_enabled == 5u && s_all.all_players == 2u && s_all.solo_only == 1u
+           && s_all.client_only == 1u && s_all.unknown == 1u);
+    assert(s_all.worst_scope == MultiplayerScope::AllPlayers);
+
+    char sum_buf[192]{};
+    format_coop_loadout_summary(s0, sum_buf, sizeof(sum_buf));
+    assert(std::strstr(sum_buf, "Vanilla") != nullptr);
+    format_coop_loadout_summary(s_cli, sum_buf, sizeof(sum_buf));
+    assert(std::strstr(sum_buf, "Client-safe") != nullptr);
+    format_coop_loadout_summary(s_all, sum_buf, sizeof(sum_buf));
+    assert(std::strstr(sum_buf, "All Players") != nullptr);
+
+    // Filter cycle and issue matching without mutating hidden rows.
+    assert(next_mod_list_filter(ModListFilter::All) == ModListFilter::ClientOnly);
+    assert(next_mod_list_filter(ModListFilter::ClientOnly) == ModListFilter::AllPlayers);
+    assert(next_mod_list_filter(ModListFilter::AllPlayers) == ModListFilter::SoloOnly);
+    assert(next_mod_list_filter(ModListFilter::SoloOnly) == ModListFilter::Issues);
+    assert(next_mod_list_filter(ModListFilter::Issues) == ModListFilter::All);
+
+    mods[0].skip_reason = SkipReason::MissingProvider;
+    mods[1].skip_reason = SkipReason::None;
+    mods[6].skip_reason = SkipReason::Disabled;
+    assert(mod_matches_filter(mods[0], ModListFilter::ClientOnly, false));
+    assert(!mod_matches_filter(mods[1], ModListFilter::ClientOnly, false));
+    assert(mod_matches_filter(mods[0], ModListFilter::Issues, false));
+    assert(!mod_matches_filter(mods[1], ModListFilter::Issues, false));
+    assert(mod_matches_filter(mods[1], ModListFilter::Issues, true));
+    assert(!mod_matches_filter(mods[6], ModListFilter::Issues, false));
+
+    std::printf("[PASS] test_multiplayer_scope_coop_summary_and_filtering\n");
+}
+
+static void test_resolve_missing_dependencies_atomic() {
+    // Multi-hop closure: buggy -> vf -> core; also fsr conflicts with core; orphan -> missing-mod.
+    DiscoveredPlugin mods[5] = {
+        make_plugin("core", 90, "", ""),
+        make_plugin("vf", 80, "\"core\"", ""),
+        make_plugin("buggy", 70, "\"vf\"", ""),
+        make_plugin("fsr", 60, "", "\"core\""),
+        make_plugin("orphan", 50, "\"vf\",\"not-installed\"", ""),
+    };
+
+    char msg[256]{};
+
+    // 1. Multi-hop resolve: buggy checked, vf & core unchecked -> enables BOTH vf and core.
+    uint8_t d1[5] = {0, 0, 1, 0, 0};
+    assert(has_missing_installed_dependency(mods, 5, d1));
+    FixDepsResult r1 = resolve_missing_dependencies(mods, 5, d1, msg, sizeof(msg));
+    assert(r1.status == FixDepsStatus::Resolved && r1.added_count == 2u);
+    assert(d1[0] == 1u && d1[1] == 1u && d1[2] == 1u && d1[3] == 0u && d1[4] == 0u);
+    assert(!has_missing_installed_dependency(mods, 5, d1));
+    assert(std::strstr(msg, "core") != nullptr && std::strstr(msg, "vf") != nullptr);
+
+    // 2. Re-running on already-satisfied selection is NoOp.
+    FixDepsResult r2 = resolve_missing_dependencies(mods, 5, d1, msg, sizeof(msg));
+    assert(r2.status == FixDepsStatus::NoOp && r2.added_count == 0u);
+
+    // 3. Conflict refusal MUST be atomic (draft[] completely unchanged!).
+    uint8_t d3[5] = {0, 0, 1, 1, 0}; // buggy -> vf -> core, but fsr conflicts with core!
+    FixDepsResult r3 = resolve_missing_dependencies(mods, 5, d3, msg, sizeof(msg));
+    assert(r3.status == FixDepsStatus::Conflict && r3.added_count == 0u);
+    assert(d3[0] == 0u && d3[1] == 0u && d3[2] == 1u && d3[3] == 1u && d3[4] == 0u);
+    assert(std::strstr(msg, "conflicts with") != nullptr);
+
+    // 4. Uninstalled dependency refusal MUST be atomic (vf must NOT be left toggled on!).
+    uint8_t d4[5] = {0, 0, 0, 0, 1}; // orphan requires vf (installed) AND not-installed
+    FixDepsResult r4 = resolve_missing_dependencies(mods, 5, d4, msg, sizeof(msg));
+    assert(r4.status == FixDepsStatus::MissingUninstalled && r4.added_count == 0u);
+    assert(d4[0] == 0u && d4[1] == 0u && d4[4] == 1u);
+    assert(std::strstr(msg, "not-installed") != nullptr);
+
+    // 5. Mutual requires cycle terminates cleanly without hanging.
+    DiscoveredPlugin cyc[2] = {
+        make_plugin("x", 60, "\"y\"", ""),
+        make_plugin("y", 50, "\"x\"", ""),
+    };
+    uint8_t dc[2] = {1, 0};
+    FixDepsResult rc = resolve_missing_dependencies(cyc, 2, dc, msg, sizeof(msg));
+    assert(rc.status == FixDepsStatus::Resolved && rc.added_count == 1u && dc[0] == 1u && dc[1] == 1u);
+
+    // 6. analyze_mod_draft_issue matches conflict and missing requirement cleanly.
+    uint8_t d_bad[5] = {0, 0, 1, 0, 0};
+    assert(analyze_mod_draft_issue(mods, 5, d_bad, 2, msg, sizeof(msg)) == 2u);
+    assert(std::strstr(msg, "Requires: vf") != nullptr);
+    uint8_t d_conf[5] = {1, 0, 0, 1, 0};
+    assert(analyze_mod_draft_issue(mods, 5, d_conf, 3, msg, sizeof(msg)) == 2u);
+    assert(std::strstr(msg, "Conflicts with: core") != nullptr);
+
+    std::printf("[PASS] test_resolve_missing_dependencies_atomic\n");
+}
+
+static void test_ingame_toml_roundtrip_chainload_and_stale_hash() {
+    constexpr char kHashA[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    constexpr char kHashB[] = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    DiscoveredPlugin mods[2] = {
+        make_plugin("alpha", 60),
+        make_plugin("beta", 50),
+    };
+    uint8_t mod_sel[2] = {1u, 0u};
+
+    ChainloadEntry entries[kMaxChainloadInventory]{};
+    size_t entry_count = 0u;
+    assert(upsert_chainload_entry(entries, entry_count, "foo.dll", true, false, ChainloadEntryStatus::Loaded, "Loaded") == 0u);
+    assert(upsert_chainload_entry(entries, entry_count, "bar.dll", false, false, ChainloadEntryStatus::Disabled) == 1u);
+    assert(upsert_chainload_entry(entries, entry_count, "dt_chainload_keem.dll", true, true, ChainloadEntryStatus::Loaded) == 2u);
+    // Case-insensitive dedup + unsafe rejection.
+    assert(upsert_chainload_entry(entries, entry_count, "FOO.DLL", true, false, ChainloadEntryStatus::Loaded) == 0u);
+    assert(upsert_chainload_entry(entries, entry_count, "version.dll", true, false, ChainloadEntryStatus::Failed) == kMaxChainloadInventory);
+    assert(entry_count == 3u);
+
+    // User disables foo.dll and dt_chainload_keem.dll, enables bar.dll.
+    uint8_t chain_sel[3] = {0u, 1u, 0u};
+    char toml_buf[1024]{};
+    assert(serialize_ingame_toml(kHashA, mods, 2, mod_sel, entries, entry_count, chain_sel, toml_buf, sizeof(toml_buf)));
+    assert(match_ingame_toml_base_hash(toml_buf, kHashA) != nullptr);
+    assert(match_ingame_toml_base_hash(toml_buf, kHashB) == nullptr);
+
+    // Simulate next launch Phase 1: base dt_mods.toml has foo=true, bar=false; ingame overrides flip them
+    // AND veto dt_chainload_keem.dll BEFORE auto_discover runs!
+    ChainloadList chain{};
+    chain.reset();
+    parse_dt_mods_toml("[chainload]\n\"foo.dll\" = true\n\"bar.dll\" = false\n", nullptr, 0u, &chain);
+    assert(chain.count == 1u && cstr_eq(chain.names[0], "foo.dll"));
+    assert(chain.is_disabled("bar.dll"));
+
+    // Stale base hash MUST be rejected without mutating chain!
+    assert(!parse_ingame_toml_chainload(toml_buf, kHashB, chain));
+    assert(chain.count == 1u && cstr_eq(chain.names[0], "foo.dll"));
+
+    // Matching base hash applies overrides cleanly!
+    assert(parse_ingame_toml_chainload(toml_buf, kHashA, chain));
+    assert(chain.count == 1u && cstr_eq(chain.names[0], "bar.dll"));
+    assert(chain.is_disabled("foo.dll"));
+    assert(chain.is_disabled("dt_chainload_keem.dll"));
+    // Auto-discovery MUST respect the persisted in-game veto for dt_chainload_keem.dll!
+    assert(!chain.add_auto_discovered("dt_chainload_keem.dll"));
+    assert(chain.add_auto_discovered("dt_chainload_other.dll"));
+    assert(chain.count == 2u && cstr_eq(chain.names[1], "dt_chainload_other.dll"));
+
+    // Phase 2 [enabled] parsing from the same serialized file works cleanly.
+    const char* body = match_ingame_toml_base_hash(toml_buf, kHashA);
+    assert(body != nullptr);
+    mods[0].enabled = false;
+    mods[1].enabled = true;
+    parse_dt_mods_toml(body, mods, 2, nullptr, nullptr);
+    assert(mods[0].enabled && !mods[1].enabled);
+
+    // Standalone 0-mods + chainload serialization succeeds; tiny buffer fails closed.
+    char zero_mods_buf[512]{};
+    assert(serialize_ingame_toml(kHashA, nullptr, 0u, nullptr, entries, entry_count, chain_sel, zero_mods_buf, sizeof(zero_mods_buf)));
+    assert(std::strstr(zero_mods_buf, "[chainload]") != nullptr);
+    char tiny[32]{};
+    assert(!serialize_ingame_toml(kHashA, mods, 2, mod_sel, entries, entry_count, chain_sel, tiny, sizeof(tiny)));
+    assert(tiny[0] == '\0');
+
+    std::printf("[PASS] test_ingame_toml_roundtrip_chainload_and_stale_hash\n");
+}
+
+static void test_diagnostics_report_completeness_and_privacy() {
+    assert(is_zip_filename("mod_pack.zip"));
+    assert(is_zip_filename("MOD.ZIP"));
+    assert(!is_zip_filename(".zip"));
+    assert(!is_zip_filename("mod.zip.bak"));
+    assert(!is_zip_filename("plugin.dll"));
+    assert(!is_zip_filename(""));
+
+    DiscoveredPlugin mods[3]{};
+    assert(parse_plugin_manifest(
+        R"({"name":"Core Opt","multiplayer":"client_only","plugin":{"dll":"core.dll","priority":80}})",
+        "core-optimizations", mods[0], PluginRoot::DtMods));
+    mods[0].runtime_active = true;
+    mods[0].skip_reason = SkipReason::None;
+
+    assert(parse_plugin_manifest(
+        R"({"name":"DLSS","multiplayer":"client_only","conflicts":["fsr"],"requires":["core-optimizations"],"plugin":{"dll":"dlss.dll","priority":50}})",
+        "dlss", mods[1], PluginRoot::Mods));
+    mods[1].runtime_active = false;
+    mods[1].skip_reason = SkipReason::MissingProvider;
+    cstr_copy(mods[1].skip_detail, sizeof(mods[1].skip_detail), "nvngx_dlss.dll");
+
+    // Deliberately inject path/username and Steam64 ID into skip_detail to verify privacy scrubber strips them!
+    assert(parse_plugin_manifest(
+        R"({"name":"Broken","multiplayer":"all_players","plugin":{"dll":"broken.dll","priority":40}})",
+        "broken-mod", mods[2], PluginRoot::Mods));
+    mods[2].runtime_active = false;
+    mods[2].skip_reason = SkipReason::InitFailed;
+    cstr_copy(mods[2].skip_detail, sizeof(mods[2].skip_detail), "C:\\Users\\Alice\\76561198012345678\\fail.dll");
+
+    ChainloadEntry chains[2]{};
+    size_t chain_n = 0u;
+    upsert_chainload_entry(chains, chain_n, "dt_chainload_community.dll", true, true, ChainloadEntryStatus::Loaded, "ModLoaderApi");
+    upsert_chainload_entry(chains, chain_n, "disabled_helper.dll", false, false, ChainloadEntryStatus::Disabled, "/opt/private/secret");
+
+    DiagnosticsSnapshot snap{};
+    snap.host_version = kHostVersion;
+    snap.build_id = "27184849";
+    snap.exe_sha256 = kStockBuild27184849Sha;
+    snap.active_hotkey_vk = kVkF7;
+    snap.builtin_mods_menu_enabled = true;
+    snap.ui_hooks_installed = true;
+    snap.ep_bounced = true;
+    snap.unextracted_zip_count = 2u;
+    snap.call_hook_count = 129u;
+    snap.jump_hook_count = 49u;
+    snap.sdl_hook_count = 17u;
+    snap.patch_count = 4u;
+    snap.graphics_row_count = 4u;
+    snap.mod_settings_count = 3u;
+    snap.service_count = 2u;
+    snap.post_init_count = 5u;
+    snap.mods = mods;
+    snap.mod_count = 3u;
+    snap.chainloads = chains;
+    snap.chainload_count = chain_n;
+
+    char report[4096]{};
+    const size_t n = format_diagnostics_report(snap, report, sizeof(report));
+    assert(n > 200u && n < sizeof(report));
+
+    // Completeness assertions.
+    assert(std::strstr(report, "host_version: 0.6.1") != nullptr);
+    assert(std::strstr(report, "build_id: 27184849") != nullptr);
+    assert(std::strstr(report, kStockBuild27184849Sha) != nullptr);
+    assert(std::strstr(report, "active_hotkey: F7") != nullptr);
+    assert(std::strstr(report, "unextracted_zips_in_mod_roots: 2") != nullptr);
+    assert(std::strstr(report, "call=129 jump=49 sdl=17 patch=4") != nullptr);
+    assert(std::strstr(report, "services=2 post_init=5") != nullptr);
+    assert(std::strstr(report, "dt_chainload_community.dll | source=auto | enabled=true | state=Loaded | detail=ModLoaderApi") != nullptr);
+    assert(std::strstr(report, "core-optimizations | root=dt_mods | mp=client_only | enabled=true | loaded=true | skip=none") != nullptr);
+    assert(std::strstr(report, "dlss | root=mods | mp=client_only | enabled=true | loaded=false | skip=missing_provider") != nullptr);
+    assert(std::strstr(report, "requires=core-optimizations") != nullptr);
+    assert(std::strstr(report, "conflicts=fsr") != nullptr);
+    assert(std::strstr(report, "missing_provider=nvngx_dlss.dll") != nullptr);
+
+    // Privacy assertions: ZERO filesystem paths, drive letters, usernames, or Steam64 IDs!
+    assert(std::strstr(report, "C:\\") == nullptr);
+    assert(std::strstr(report, "Users") == nullptr);
+    assert(std::strstr(report, "Alice") == nullptr);
+    assert(std::strstr(report, "/opt/private") == nullptr);
+    assert(std::strstr(report, "secret") == nullptr);
+    assert(std::strstr(report, "76561198012345678") == nullptr);
+
+    // Privacy helper unit assertions.
+    assert(!is_privacy_safe_token("76561198012345678"));
+    assert(!is_privacy_safe_token("D:\\SteamLibrary\\dirttown"));
+    assert(!is_privacy_safe_token("/var/log/test"));
+    assert(is_privacy_safe_token("nvngx_dlss.dll"));
+    assert(is_hex_sha256(kStockBuild27184849Sha));
+    assert(!is_hex_sha256("not-a-sha"));
+
+    std::printf("[PASS] test_diagnostics_report_completeness_and_privacy\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -1092,6 +1477,11 @@ int main() {
     test_exe_hash_cache_and_pe_invalidation();
     test_own_host_signature_and_instance_event_name();
     test_chainload_autodiscover_dual_abi_and_external_call_gate();
+    test_ui_config_hotkeys_and_ingame_control_supersession();
+    test_multiplayer_scope_coop_summary_and_filtering();
+    test_resolve_missing_dependencies_atomic();
+    test_ingame_toml_roundtrip_chainload_and_stale_hash();
+    test_diagnostics_report_completeness_and_privacy();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

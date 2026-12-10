@@ -3,13 +3,13 @@
 ## Status & Scope
 
 - **Version**: `0.6.1` (`DT_HOST_API_VERSION = 1`)
-- **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host_core.h](../host/host_core.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py), [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp).
+- **Owning sources**: [sdk/dt_mod_api.h](../sdk/dt_mod_api.h), [host/host_core.h](../host/host_core.h), [host/host_mods_menu.h](../host/host_mods_menu.h), [host/host.cpp](../host/host.cpp), [host/version_proxy.S](../host/version_proxy.S), [host/sha256.h](../host/sha256.h), [host/version.def](../host/version.def), [host/kernel32.def](../host/kernel32.def), [host/build.py](../host/build.py), [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp).
 - **Purpose**: Provide a single lightweight DLL-proxy runtime host owned by Dirt Town Native Mod Loader so stock `dirttown.exe` is never modified on disk, any number of independent native plugins (`dt_mods/<id>/*.dll` or `mods/<id>/*.dll`) can load and compose cleanly at startup, and chainloaded third-party `version.dll` loaders retain full compatibility.
 
 ## Why `version.dll`
 
 - `dirttown.exe` imports `VERSION.dll` directly (`GetFileVersionInfoA`, `GetFileVersionInfoSizeA`, `VerQueryValueA`), and `version.dll` is not a Windows `KnownDLL`.
-- The compiled `version.dll` (~96 KiB) is freestanding Win64 C++20/x86-64 (`-Wframe-larger-than=3072`, 64-bit word `memcpy`/`memset`/`memmove`) with **zero CRT** and **zero network imports** (`kernel32.dll` is its sole import DLL).
+- The compiled `version.dll` is freestanding Win64 C++20/x86-64 (`-Wframe-larger-than=3072`, 64-bit word `memcpy`/`memset`/`memmove`) with **zero CRT** and **zero network imports** (`kernel32.dll` is its sole import DLL).
 - The DLL exports **21** symbols:
   - `@1..@17`: All 17 standard Windows `version.dll` exports, transparently forwarded to `%SystemRoot%\System32\version.dll` via tail-jump stubs in [host/version_proxy.S](../host/version_proxy.S).
   - `@18..@21`: Dynamic chainload compatibility forwarders (`ModLoaderApi`, `ModLoaderNoticeBottom`, `ModLoaderVersion`, `ModLoaderMachineDisplay`) implemented directly in freestanding `host/host.cpp` so third-party code mods querying `<game_dir>\version.dll` via `GetProcAddress` bind seamlessly to a chainloaded third-party mod loader. Each forwarder scans loaded `[chainload]` handles (with a race-free `GetModuleHandleW` fallback across configured `[chainload]` names while a module's `LoadLibraryExW` is still in flight, and self-module/self-pointer rejection to prevent recursion), returning `nullptr` / `0.0f` / `nullptr` / `0` when no chainloaded DLL exports that symbol. During `LoadLibraryExW` of a native `mod.json` plugin on the bootstrap thread (`g_native_load_tid == current_win64_tid()`), `ModLoaderApi` temporarily returns `nullptr` so dual-ABI plugins bind cleanly via `dt_mod_init()` and participate in `DtHostApi` hook chaining/rollback while third-party loader worker threads continue receiving the forwarded `ModLoaderApi`.
@@ -21,12 +21,12 @@
    - **Phase 1 (`dt_host_bootstrap_phase1`)**:
      - Pre-warms all 17 `System32\version.dll` function pointers and verifies that if another `version.dll` module is already loaded (`primary != g_self_module`) and carries our host signature (`"Dirt Town Native Mod Loader runtime host"`), this secondary copy restores `AddressOfEntryPoint` and exits cleanly without touching `dt_mod_loader.log` or re-initializing plugins.
      - Opens `<game_dir>/dt_mod_loader.log` (and mirrors entries to `OutputDebugStringA`) and computes the SHA-256 of `dirttown.exe` on disk using the verified sidecar cache (`<game_dir>/.dt_exe_hash.cache`, `<2 ms` cache hit).
-     - Parses optional `<game_dir>/dt_mods.toml` `[chainload]` (`"foo.dll" = true`, `"foo.dll" = false` explicit veto, and `auto_discover = true|false`) and deterministically auto-discovers standalone `<game_dir>/dt_chainload_*.dll` drop-in files (case-insensitive sorted, honoring explicit `= false` vetoes and up to 8 slots, while streaming-scanning every candidate for `kOwnHostSignature` and refusing to load another copy of our own runtime host).
+     - Parses optional `<game_dir>/dt_mods.toml` `[chainload]` (`"foo.dll" = true`, `"foo.dll" = false` explicit veto, and `auto_discover = true|false`) and `[ui]` (`mods_menu = true|false`, `hotkey = "auto"|"f6"|"f7"|"f8"|"none"`), applies base-hash-matched `<game_dir>/dt_mods.ingame.toml` `[chainload]` overrides **before** auto-discovery, and deterministically auto-discovers standalone `<game_dir>/dt_chainload_*.dll` drop-in files (case-insensitive sorted, honoring explicit `= false` vetoes and up to 8 active slots while tracking all discovered/configured/disabled/failed entries for the in-game `Chainload` tab, streaming-scanning every candidate for `kOwnHostSignature` and refusing to load another copy of our own runtime host).
      - When no `[chainload]` DLLs are active, immediately restores `AddressOfEntryPoint` and falls directly into Phase 2.
      - When one or more `[chainload]` DLLs are active, writes a 14-byte jump to `dt_host_ep_phase2_trampoline` at `AddressOfEntryPoint` and pre-chainloads all configured/auto-discovered sibling DLLs **first** on 100% pristine `dirttown.exe` `.text` memory (logging all 4 forwarded exports: `ModLoaderApi`, `ModLoaderNoticeBottom`, `ModLoaderVersion`, `ModLoaderMachineDisplay`). If any chainloaded DLL installed its own PE EntryPoint hook (modifying `AddressOfEntryPoint`), Phase 1 returns `1` so `dt_host_ep_trampoline` bounces through `dt_ep_address` — executing the third-party loader's EP hook(s) on pristine `.text`, which then restore `dt_host_ep_phase2_trampoline` and transfer control back into Phase 2.
    - **Phase 2 (`dt_host_bootstrap_phase2`)**:
      - Immediately restores the original 14 bytes of `AddressOfEntryPoint` and flushes the instruction cache.
-     - Allocates the 128 KiB W^X near-exe trampoline slab (`kMaxHooks = 512`, `kMaxMods = 64`), discovers native plugins in `<game_dir>/dt_mods/<id>/mod.json` then `<game_dir>/mods/<id>/mod.json`, applies `dt_mods.toml` `[enabled]`/`[priority]` and `dt_mods.ingame.toml`, resolves conflicts/dependencies/topological order, wraps `LoadLibraryExW` with `g_native_load_tid`, invokes `dt_mod_init(&api)` inside a `HookTransaction`, locks the trampoline slab RX (W^X), fires `post_init` callbacks, flushes `dt_mod_loader.log`, and jumps cleanly to the restored `dirttown.exe` entry point.
+     - Allocates the 128 KiB W^X near-exe trampoline slab (`kMaxHooks = 512`, `kMaxMods = 64`), discovers native plugins in `<game_dir>/dt_mods/<id>/mod.json` then `<game_dir>/mods/<id>/mod.json` (performing read-only detection of loose unextracted `*.zip` files directly inside either root and skipping superseded legacy `ingame-control` plugins when `[ui] mods_menu = true`), installs the shared host UI hooks cleanly on verified known builds (`27184849`, `27140130`) whenever `[ui] mods_menu = true` (even with 0 plugins or 0 `MOD SETTINGS` sections; logging a single `DT_LOG_WARN` on unknown builds while keeping plugins and chainloading active), applies `dt_mods.toml` `[enabled]`/`[priority]` and `dt_mods.ingame.toml`, resolves conflicts/dependencies/topological order, wraps `LoadLibraryExW` with `g_native_load_tid`, invokes `dt_mod_init(&api)` inside a `HookTransaction`, locks the trampoline slab RX (W^X), initializes the built-in **MODS** panel with its resolved hotkey, fires `post_init` callbacks, flushes `dt_mod_loader.log`, and jumps cleanly to the restored `dirttown.exe` entry point.
 
 ## Plugin ABI v1 ([sdk/dt_mod_api.h](../sdk/dt_mod_api.h))
 
@@ -54,12 +54,25 @@ The ABI v1 optional tail exposes `read_mod_choice(index, out)`, `save_mod_choice
 Check `struct_size` / `DT_HOST_HAS_FIELD` before using these callbacks.
 The host owns the installed mod list and validates the complete checkbox selection
 against symmetric manifest conflicts (`DT_MOD_ERR_CONFLICT = 4`) and missing required
-dependencies (`DT_MOD_ERR_MISSING_REQUIREMENT = 9`). The saved selection lives in `dt_mods.ingame.toml` and
-is linked to the SHA-256 of the desktop configuration (if `dt_mods.toml` could not be read at startup,
-in-game choice saving fails safely with `DT_MOD_ERR_STALE_CONFIGURATION` instead of writing an empty hash).
+dependencies (`DT_MOD_ERR_MISSING_REQUIREMENT = 9`). The saved selection lives in `dt_mods.ingame.toml`
+(both `[enabled]` and optional `[chainload]` overrides) and is linked to the SHA-256 of the desktop
+configuration (if `dt_mods.toml` could not be read at startup, in-game choice saving fails safely with
+`DT_MOD_ERR_STALE_CONFIGURATION` instead of writing an empty hash).
 This keeps priorities and manual configuration intact and prevents an older running game from replacing
-choices from a newer desktop deployment. Native hooks are installed during game
+choices from a newer desktop deployment. Native hooks and chainloads are installed during game
 startup, so saved checkbox changes take effect on the next launch.
+
+## Built-in MODS Menu & Standalone Loader Controls ([host/host_mods_menu.h](../host/host_mods_menu.h))
+
+- **Unified UI Hooks & Mutual Exclusivity**: The built-in **MODS** panel and native **MOD SETTINGS** submenu share a single set of 6 UI call hooks (`render_sites[0..3]` respecting `should_hook_mod_settings_render_site()` to preserve `dirttown-vr.dll`'s site-1 caller check, `title_site`, and `pause_end_card_site`). Hooks are never installed twice, and opening either modal automatically closes the other.
+- **`[ui]` Configuration & Conflict-Free Hotkey**: Optional `[ui]` keys in `dt_mods.toml` control built-in UI behavior:
+  - `mods_menu = true | false` (default `true`): When `true`, `version.dll` provides the **MODS** button in the Main Menu and ESC Pause Menu plus the toggle hotkey, and supersedes legacy `dt_mods/ingame-control/` / `mods/ingame-control/` plugins via `should_skip_superseded_plugin()` (logged at `DT_LOG_INFO`) to avoid duplicate **MODS** buttons or a self-uncheck trap. When `false`, built-in **MODS** hooks are omitted unless a plugin registers `MOD SETTINGS`, and legacy `ingame-control` plugins load normally with full ABI v1 compatibility.
+  - `hotkey = "auto" | "f6" | "f7" | "f8" | "none"` (default `"auto"`): In `auto` mode, `resolve_mods_menu_hotkey_vk()` selects **`F7`** (`0x76`) whenever any third-party chainload DLL loaded successfully (preventing collisions with community loaders that bind `F6`) and **`F6`** (`0x75`) when running standalone; `"none"` disables the keyboard shortcut (buttons only). The resolved hotkey is logged at startup and shown in the MODS panel hint bar.
+- **Multiplayer Badges, Co-op Loadout Summary & Filtering**: `parse_plugin_manifest()` parses `"multiplayer"` (`{"scope", "note"}` or string shorthand, normalizing legacy `host_only`/`host_or_all`/`may_desync` to `AllPlayers` and `unsynced` to `SoloOnly`). Each mod row shows a calm MP badge (`Client`, `All Players`, `Solo`) alongside its live runtime status badge, a compact **Co-op Loadout** bar summarizes the live draft selection (`AllPlayers > SoloOnly > ClientOnly > Unknown`), and a **Filter** cycle button (`All` / `Client` / `All Players` / `Solo` / `Issues`) filters visible rows without mutating checkboxes of hidden mods.
+- **One-Click `Fix Deps`**: When any checked mod has an installed unchecked dependency, the **Fix Deps** button calls `resolve_missing_dependencies()` to compute the transitive `requires` closure on a temporary copy, atomically verifying zero symmetric conflicts and zero uninstalled dependencies before updating the draft selection.
+- **Interactive `Chainload` Tab**: Switches between `Mods` and `Chainload`, listing every auto-discovered `dt_chainload_*.dll` and configured `[chainload]` sibling DLL with its live status (`Loaded`, `Disabled`, `Failed`) and a checkbox saved to `[chainload]` in `dt_mods.ingame.toml` (loaded in Phase 1 before `auto_discover_chainload_dlls()`).
+- **`No Provider` Guidance & Unextracted ZIP Warning**: Plugins skipped with `SkipReason::MissingProvider` display a distinct **`No Provider`** badge and actionable detail (`Place <filename> beside dirttown.exe`). During Phase 2 discovery, read-only `FindFirstFileExW` scanning counts loose `*.zip` files directly inside `dt_mods/` or `mods/` (`g_unextracted_zip_count`, never opening or executing ZIPs) and displays a warning in `dt_mod_loader.log` and the MODS panel banner.
+- **One-Click `Export Diag` (`dt_diagnostics.txt`)**: Formats a bounded, privacy-scrubbed diagnostics report via `format_diagnostics_report()` (host version, build ID, `dirttown.exe` SHA-256, active hotkey, hook/service counts, Co-op summary, chainload entries and states, unextracted ZIP count, and per-plugin ID, root, MP scope, enabled/loaded/skip status, requires, conflicts, and missing provider — strictly scrubbing filesystem paths, drive letters, usernames, and Steam account IDs) and writes `<game_dir>/dt_diagnostics.txt` atomically (`dt_diagnostics.txt.tmp` -> `MoveFileExW`).
 
 ## Platform Notes
 
@@ -76,9 +89,11 @@ The GitHub release supplies the desktop manager and its importable packages.
 Nexus uses one Runtime Only download and one manual-install ZIP per plugin.
 Players put the runtime DLL next to `dirttown.exe` once, then copy the included
 `mods/<id>/` folders into the game. Plugins are enabled by default unless a
-saved selection disables them. In-game Mod Control provides the MODS/F6 menu
-for changing the selection on the next launch. The desktop ZIP remains an option
-for players using GitHub Releases.
+saved selection disables them. The built-in MODS menu is now built directly into
+`version.dll` (`Runtime Only`) — accessible from the Main Menu, ESC Pause Menu,
+or F6 (auto-F7 with chainload) — for changing mod and chainload selections for
+the next launch without requiring a separate menu plugin. The desktop ZIP remains
+an option for players using GitHub Releases.
 
 DLSS and FSR each declare the other as a conflict. Install only one of them
 for a manual setup. The menu rejects conflicting checkbox selections when

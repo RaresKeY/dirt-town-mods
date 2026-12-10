@@ -16,6 +16,7 @@
 
 #include "../sdk/dt_mod_api.h"
 #include "host_core.h"
+#include "host_mods_menu.h"
 #include "sha256.h"
 
 #include <stddef.h>
@@ -205,10 +206,7 @@ struct GraphicsRowRecord {
     void* user_data;
 };
 
-struct UiPoint {
-    float x;
-    float y;
-};
+using UiPoint = dt_host_ui::UiPoint;
 
 struct ModSettingsSectionRecord {
     char title[64];
@@ -238,6 +236,14 @@ struct ModSettingsBuildTable {
     uint32_t header;
     uint32_t close_icon;
     uint32_t set_size_constraints;
+    uint32_t checkbox;
+    uint32_t get_io;
+    uint32_t get_window_drawlist;
+    uint32_t add_rect_filled;
+    uint32_t add_rect;
+    uint32_t add_text;
+    uint32_t calc_text_size;
+    uint32_t dummy;
 };
 
 constexpr ModSettingsBuildTable kModSettings27184849 = {
@@ -251,6 +257,8 @@ constexpr ModSettingsBuildTable kModSettings27184849 = {
     0x12D8120u, 0x1803750u, 0x1810070u,
     0x1306BF0u, 0x1307AC0u, 0x12DDD50u, 0x13095E0u,
     0x17DC800u,
+    0x1882560u, 0x17D8D20u, 0x17DC990u, 0x183BE20u,
+    0x183BD10u, 0x1851640u, 0x17D92C0u, 0x18720D0u,
 };
 
 constexpr ModSettingsBuildTable kModSettings27140130 = {
@@ -264,6 +272,8 @@ constexpr ModSettingsBuildTable kModSettings27140130 = {
     0x1266500u, 0x1790410u, 0x179CD30u,
     0x12941B0u, 0x1295080u, 0x126B890u, 0x1296BA0u,
     0x17694C0u,
+    0x180F220u, 0x17659E0u, 0x1769650u, 0x17C8AE0u,
+    0x17C89D0u, 0x17DE300u, 0x1765F80u, 0x17FED90u,
 };
 
 HMODULE g_self_module = nullptr;
@@ -337,26 +347,16 @@ ChainloadList g_chainloads{};
 HMODULE g_chainload_handles[kMaxChainloads]{};
 uint8_t g_chainload_states[kMaxChainloads]{};
 size_t g_chainload_ready_count = 0;
+ChainloadEntry g_chainload_entries[kMaxChainloadInventory]{};
+size_t g_chainload_entry_count = 0;
+HostUiConfig g_ui_config{};
+dt_host_ui::ModsMenuState g_mods_menu{};
+uint32_t g_unextracted_zip_count = 0u;
 
 void (*g_ms_render_chain[4])() = {};
 void (*g_ms_title_same_line_chain)(float, float) = nullptr;
 void (*g_ms_pause_end_card_chain)(void*) = nullptr;
-int16_t (* const* g_ms_async_key_state)(int32_t) = nullptr;
-void (*g_ms_same_line)(float, float) = nullptr;
-UiPoint (*g_ms_cursor)() = nullptr;
-void (*g_ms_set_cursor)(const UiPoint&) = nullptr;
-UiPoint (*g_ms_available)() = nullptr;
-float (*g_ms_font_size)() = nullptr;
-void (*g_ms_draw_label)(int, UiPoint, const char*, float, int) = nullptr;
-bool (*g_ms_paper_button)(const char*, uint32_t, uint8_t, float, const char*) = nullptr;
-uint32_t (*g_ms_modal_setup)() = nullptr;
-bool (*g_ms_begin_window)(const char*, bool*, uint32_t) = nullptr;
-void (*g_ms_end_window)() = nullptr;
-void (*g_ms_begin_card)(void*, uint32_t, float, uint8_t, uint8_t) = nullptr;
-void (*g_ms_end_card)(void*) = nullptr;
-void (*g_ms_header)(const char*, float, const char*, uint32_t, float, uint32_t) = nullptr;
-bool (*g_ms_close_icon)(const char*) = nullptr;
-void (*g_ms_set_size_constraints)(const UiPoint&, const UiPoint&, void*, void*) = nullptr;
+dt_host_ui::UiFuncs g_ui_funcs{};
 
 HookTransaction g_tx{};
 
@@ -365,10 +365,11 @@ size_t g_plugin_count = 0;
 DtHostApi g_plugin_apis[kMaxMods]{};
 char g_plugin_mod_dirs[kMaxMods][kMaxPath]{};
 
-constexpr char kChoiceHeader[] = "# Base SHA-256: ";
 char g_base_config_hash[65]{};
 bool g_base_config_valid = false;
 char g_config_buffer[kConfigCapacity]{};
+char g_ingame_config_buffer[kConfigCapacity]{};
+char g_diag_buffer[kConfigCapacity]{};
 
 void wide_to_utf8(const char16_t* src, char* dst, size_t cap) {
     if (!cap)
@@ -1073,9 +1074,32 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
     return DT_MOD_OK;
 }
 
+uint32_t save_ingame_config(
+    const uint8_t* mod_enabled,
+    size_t mod_count,
+    const uint8_t* chain_enabled,
+    size_t chain_count,
+    char* detail_out,
+    size_t detail_cap
+);
+bool export_diagnostics_file(char* detail_out, size_t detail_cap);
+
+void close_mod_settings_only() {
+    g_mod_settings_open = false;
+    g_mod_settings_esc_down = false;
+}
+
 void set_mod_settings_open_state(bool open) {
-    if (open && !g_mod_settings_open)
-        g_mod_settings_esc_down = true; // Require a fresh ESC press after opening.
+    if (open) {
+        if (g_mods_menu.open) {
+            dt_host_ui::close_mods_menu_discard(
+                g_mods_menu, g_plugins, g_plugin_count,
+                g_chainload_entries, g_chainload_entry_count
+            );
+        }
+        if (!g_mod_settings_open)
+            g_mod_settings_esc_down = true; // Require a fresh ESC press after opening.
+    }
     g_mod_settings_open = open;
     if (!open)
         g_mod_settings_esc_down = false;
@@ -1120,38 +1144,49 @@ bool is_game_foreground() {
     return true;
 }
 
+dt_host_ui::ModsMenuCallbacks host_mods_menu_callbacks() {
+    return {
+        is_game_foreground,
+        close_mod_settings_only,
+        save_ingame_config,
+        export_diagnostics_file,
+    };
+}
+
+__attribute__((noinline))
 void draw_mod_settings_menu() {
-    if (!g_ms_modal_setup || !g_ms_begin_window || !g_ms_end_window
-        || !g_ms_begin_card || !g_ms_end_card || !g_ms_header
-        || !g_ms_cursor || !g_ms_set_cursor || !g_ms_available
-        || !g_ms_font_size || !g_ms_draw_label || !g_ms_paper_button) {
+    const auto& ui = g_ui_funcs;
+    if (!ui.modal_setup || !ui.begin_window || !ui.end_window
+        || !ui.begin_card || !ui.end_card || !ui.header
+        || !ui.cursor || !ui.set_cursor || !ui.available
+        || !ui.font_size || !ui.draw_label || !ui.paper_button) {
         return;
     }
 
-    const uint32_t flags = g_ms_modal_setup();
-    const float unit = g_ms_font_size();
+    const uint32_t flags = ui.modal_setup();
+    const float unit = ui.font_size();
     const float safe_unit = (unit > 1.0f) ? unit : 16.0f;
-    if (g_ms_set_size_constraints) {
+    if (ui.set_size_constraints) {
         const float w = safe_unit * 37.0f;
-        g_ms_set_size_constraints({w, 0.0f}, {w, safe_unit * 46.0f}, nullptr, nullptr);
+        ui.set_size_constraints({w, 0.0f}, {w, safe_unit * 46.0f}, nullptr, nullptr);
     }
-    if (!g_ms_begin_window("dt_mod_settings", nullptr, flags)) {
-        g_ms_end_window();
+    if (!ui.begin_window("dt_mod_settings", nullptr, flags)) {
+        ui.end_window();
         return;
     }
 
     alignas(16) unsigned char card[64]{};
-    g_ms_begin_card(card, 0u, 0.6f, 1u, 0u);
-    const float width = g_ms_available().x;
-    const UiPoint top = g_ms_cursor();
-    g_ms_header("MOD SETTINGS", width, "Live settings for installed mods. Changes save automatically.", 0u, safe_unit * 1.4f, 4u);
-    const UiPoint first_row = g_ms_cursor();
-    if (g_ms_close_icon) {
-        g_ms_set_cursor({top.x + width - safe_unit * 1.4f, top.y});
-        if (g_ms_close_icon("##close_mod_settings"))
+    ui.begin_card(card, 0u, 0.6f, 1u, 0u);
+    const float width = ui.available().x;
+    const UiPoint top = ui.cursor();
+    ui.header("MOD SETTINGS", width, "Live settings for installed mods. Changes save automatically.", 0u, safe_unit * 1.4f, 4u);
+    const UiPoint first_row = ui.cursor();
+    if (ui.close_icon) {
+        ui.set_cursor({top.x + width - safe_unit * 1.4f, top.y});
+        if (ui.close_icon("##close_mod_settings"))
             set_mod_settings_open_state(false);
     }
-    g_ms_set_cursor(first_row);
+    ui.set_cursor(first_row);
 
     // Reserve header, card/window padding, and pager+Close footer inside the 46-unit max height.
     const float header_units = (first_row.y > top.y) ? ((first_row.y - top.y) / safe_unit) : 5.0f;
@@ -1169,24 +1204,24 @@ void draw_mod_settings_menu() {
         const float row_height = safe_unit * 2.1f;
 
         for (size_t i = range.start; i < range.end; ++i) {
-            UiPoint cur = g_ms_cursor();
+            UiPoint cur = ui.cursor();
             if (i > range.start) {
                 // Guard first-frame overshoot if an earlier unmeasured section turned out taller than estimated.
                 const float used_units = (cur.y - first_row.y) / safe_unit;
                 if (used_units >= body_budget_units - 2.0f)
                     break;
                 cur.y += safe_unit * kModSettingsSectionGapUnits;
-                g_ms_set_cursor(cur);
+                ui.set_cursor(cur);
             }
             const float sec_start_y = cur.y;
             const auto& sec = g_mod_settings_sections[i];
             if (sec.title[0] != '\0') {
-                g_ms_draw_label(1, {cur.x, cur.y + row_height * 0.12f}, sec.title, 0.0f, 0);
-                g_ms_set_cursor({cur.x, cur.y + row_height * 0.85f});
+                ui.draw_label(1, {cur.x, cur.y + row_height * 0.12f}, sec.title, 0.0f, 0);
+                ui.set_cursor({cur.x, cur.y + row_height * 0.85f});
             }
             sec.fn(row_height, sec.user_data);
 
-            const float sec_end_y = g_ms_cursor().y;
+            const float sec_end_y = ui.cursor().y;
             if (sec_end_y > sec_start_y) {
                 float measured = (sec_end_y - sec_start_y) / safe_unit;
                 if (measured < 1.0f)
@@ -1201,62 +1236,111 @@ void draw_mod_settings_menu() {
         }
     }
 
-    UiPoint footer = g_ms_cursor();
-    g_ms_set_cursor({first_row.x, footer.y + safe_unit * 0.35f});
+    UiPoint footer = ui.cursor();
+    ui.set_cursor({first_row.x, footer.y + safe_unit * 0.35f});
     if (layout.page_count > 1u) {
-        if (g_ms_paper_button("Prev###dt_ms_prev", 0u, 0u, 0.7f, nullptr) && g_mod_settings_page > 0u)
+        if (ui.paper_button("Prev###dt_ms_prev", 0u, 0u, 0.7f, nullptr) && g_mod_settings_page > 0u)
             --g_mod_settings_page;
-        if (g_ms_same_line)
-            g_ms_same_line(0.0f, safe_unit * 0.35f);
+        if (ui.same_line)
+            ui.same_line(0.0f, safe_unit * 0.35f);
 
         char page_buf[32]{};
         cstr_copy(page_buf, sizeof(page_buf), "Page ");
         cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(g_mod_settings_page + 1u));
         cstr_append(page_buf, sizeof(page_buf), " / ");
         cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(layout.page_count));
-        const UiPoint page_pos = g_ms_cursor();
-        g_ms_draw_label(0, {page_pos.x, page_pos.y + safe_unit * 0.25f}, page_buf, 0.0f, 0);
+        const UiPoint page_pos = ui.cursor();
+        ui.draw_label(0, {page_pos.x, page_pos.y + safe_unit * 0.25f}, page_buf, 0.0f, 0);
         const float page_lbl_w = safe_unit * 0.56f * static_cast<float>(cstr_len(page_buf)) + safe_unit * 0.5f;
-        g_ms_set_cursor({page_pos.x + page_lbl_w, page_pos.y});
+        ui.set_cursor({page_pos.x + page_lbl_w, page_pos.y});
 
-        if (g_ms_paper_button("Next###dt_ms_next", 0u, 0u, 0.7f, nullptr)
+        if (ui.paper_button("Next###dt_ms_next", 0u, 0u, 0.7f, nullptr)
             && g_mod_settings_page + 1u < layout.page_count) {
             ++g_mod_settings_page;
         }
-        if (g_ms_same_line)
-            g_ms_same_line(0.0f, safe_unit * 0.75f);
+        if (ui.same_line)
+            ui.same_line(0.0f, safe_unit * 0.75f);
     }
-    if (g_ms_paper_button("Close", 0u, 1u, 0.9f, nullptr))
+    if (ui.paper_button("Close", 0u, 1u, 0.9f, nullptr))
         set_mod_settings_open_state(false);
 
-    g_ms_end_card(card);
-    g_ms_end_window();
+    ui.end_card(card);
+    ui.end_window();
 }
 
 void mod_settings_title_hook(float offset, float spacing) {
     g_ms_title_same_line_chain(offset, spacing);
-    if (g_mod_settings_count == 0 || !g_ms_paper_button || !g_ms_same_line)
+    const auto& ui = g_ui_funcs;
+    if (!ui.paper_button || !ui.same_line)
         return;
-    if (g_ms_paper_button("MOD SETTINGS", 0u, 0u, 1.1f, nullptr))
-        set_mod_settings_open_state(!g_mod_settings_open);
-    g_ms_same_line(offset, spacing);
+    if (g_mods_menu.ready) {
+        if (ui.paper_button("MODS", 0u, 0u, 1.1f, nullptr)) {
+            if (g_mods_menu.open) {
+                dt_host_ui::close_mods_menu_discard(
+                    g_mods_menu, g_plugins, g_plugin_count,
+                    g_chainload_entries, g_chainload_entry_count
+                );
+            } else {
+                dt_host_ui::open_mods_menu(
+                    g_mods_menu, host_mods_menu_callbacks(),
+                    g_plugins, g_plugin_count,
+                    g_chainload_entries, g_chainload_entry_count
+                );
+            }
+        }
+        ui.same_line(offset, spacing);
+    }
+    if (g_mod_settings_count > 0) {
+        if (ui.paper_button("MOD SETTINGS", 0u, 0u, 1.1f, nullptr))
+            set_mod_settings_open_state(!g_mod_settings_open);
+        ui.same_line(offset, spacing);
+    }
 }
 
 void mod_settings_pause_footer_hook(void* card) {
-    if (g_mod_settings_count > 0 && g_ms_same_line && g_ms_paper_button && g_ms_font_size) {
-        g_ms_same_line(0.0f, g_ms_font_size() * 0.65f);
-        if (g_ms_paper_button("MOD SETTINGS", 1u, 0u, 1.1f, nullptr))
-            set_mod_settings_open_state(!g_mod_settings_open);
+    const auto& ui = g_ui_funcs;
+    if (ui.same_line && ui.paper_button && ui.font_size) {
+        const float gap = ui.font_size() * 0.65f;
+        if (g_mods_menu.ready) {
+            ui.same_line(0.0f, gap);
+            if (ui.paper_button("MODS", 1u, 0u, 1.1f, nullptr)) {
+                if (g_mods_menu.open) {
+                    dt_host_ui::close_mods_menu_discard(
+                        g_mods_menu, g_plugins, g_plugin_count,
+                        g_chainload_entries, g_chainload_entry_count
+                    );
+                } else {
+                    dt_host_ui::open_mods_menu(
+                        g_mods_menu, host_mods_menu_callbacks(),
+                        g_plugins, g_plugin_count,
+                        g_chainload_entries, g_chainload_entry_count
+                    );
+                }
+            }
+        }
+        if (g_mod_settings_count > 0) {
+            ui.same_line(0.0f, gap);
+            if (ui.paper_button("MOD SETTINGS", 1u, 0u, 1.1f, nullptr))
+                set_mod_settings_open_state(!g_mod_settings_open);
+        }
     }
     g_ms_pause_end_card_chain(card);
 }
 
 template <size_t Site>
 void mod_settings_render_hook() {
-    if (g_mod_settings_count > 0 && g_mod_settings_open) {
-        if (g_ms_async_key_state && *g_ms_async_key_state) {
+    if (g_mods_menu.ready) {
+        dt_host_ui::tick_and_draw_mods_menu(
+            g_mods_menu, g_ui_funcs, host_mods_menu_callbacks(),
+            g_plugins, g_plugin_count,
+            g_chainload_entries, g_chainload_entry_count,
+            g_unextracted_zip_count
+        );
+    }
+    if (!g_mods_menu.open && g_mod_settings_count > 0 && g_mod_settings_open) {
+        if (g_ui_funcs.async_key_state && *g_ui_funcs.async_key_state) {
             const bool fg = is_game_foreground();
-            const bool esc_down = fg && (((*g_ms_async_key_state)(0x1B) & 0x8000) != 0); // VK_ESCAPE
+            const bool esc_down = fg && (((*g_ui_funcs.async_key_state)(0x1B) & 0x8000) != 0); // VK_ESCAPE
             if (esc_down && !g_mod_settings_esc_down)
                 set_mod_settings_open_state(false);
             else
@@ -1268,6 +1352,95 @@ void mod_settings_render_hook() {
     g_ms_render_chain[Site]();
 }
 
+__attribute__((noinline))
+uint32_t ensure_host_ui_hooks_installed() {
+    if (g_mod_settings_hooked)
+        return DT_MOD_OK;
+
+    const ModSettingsBuildTable* tbl = nullptr;
+    if (cstr_eq(g_build_id, "27184849"))
+        tbl = &kModSettings27184849;
+    else if (cstr_eq(g_build_id, "27140130"))
+        tbl = &kModSettings27140130;
+    else {
+        if (!g_mod_settings_unsupported_logged) {
+            g_mod_settings_unsupported_logged = true;
+            char msg[240];
+            cstr_copy(msg, sizeof(msg), "Skipping built-in MODS / MOD SETTINGS UI hooks on unknown build '");
+            cstr_append(msg, sizeof(msg), g_build_id[0] ? g_build_id : "unknown");
+            cstr_append(msg, sizeof(msg), "' (no verified UI RVAs; plugins and chainload remain active)");
+            host_log(DT_LOG_WARN, "host", msg);
+        }
+        return DT_MOD_ERR_UNSUPPORTED_BUILD;
+    }
+
+    auto& ui = g_ui_funcs;
+    ui.async_key_state = reinterpret_cast<decltype(ui.async_key_state)>(resolve_rva(tbl->async_key_state));
+    ui.same_line = reinterpret_cast<decltype(ui.same_line)>(resolve_rva(tbl->stock_same_line));
+    ui.cursor = reinterpret_cast<decltype(ui.cursor)>(resolve_rva(tbl->cursor));
+    ui.set_cursor = reinterpret_cast<decltype(ui.set_cursor)>(resolve_rva(tbl->set_cursor));
+    ui.available = reinterpret_cast<decltype(ui.available)>(resolve_rva(tbl->available));
+    ui.font_size = reinterpret_cast<decltype(ui.font_size)>(resolve_rva(tbl->font_size));
+    ui.draw_label = reinterpret_cast<decltype(ui.draw_label)>(resolve_rva(tbl->draw_label));
+    ui.paper_button = reinterpret_cast<decltype(ui.paper_button)>(resolve_rva(tbl->paper_button));
+    ui.modal_setup = reinterpret_cast<decltype(ui.modal_setup)>(resolve_rva(tbl->modal_setup));
+    ui.begin_window = reinterpret_cast<decltype(ui.begin_window)>(resolve_rva(tbl->begin_window));
+    ui.end_window = reinterpret_cast<decltype(ui.end_window)>(resolve_rva(tbl->end_window));
+    ui.begin_card = reinterpret_cast<decltype(ui.begin_card)>(resolve_rva(tbl->begin_card));
+    ui.end_card = reinterpret_cast<decltype(ui.end_card)>(resolve_rva(tbl->end_card));
+    ui.header = reinterpret_cast<decltype(ui.header)>(resolve_rva(tbl->header));
+    ui.close_icon = reinterpret_cast<decltype(ui.close_icon)>(resolve_rva(tbl->close_icon));
+    ui.set_size_constraints = reinterpret_cast<decltype(ui.set_size_constraints)>(resolve_rva(tbl->set_size_constraints));
+    ui.checkbox = reinterpret_cast<decltype(ui.checkbox)>(resolve_rva(tbl->checkbox));
+    ui.get_io = reinterpret_cast<decltype(ui.get_io)>(resolve_rva(tbl->get_io));
+    ui.get_window_drawlist = reinterpret_cast<decltype(ui.get_window_drawlist)>(resolve_rva(tbl->get_window_drawlist));
+    ui.add_rect_filled = reinterpret_cast<decltype(ui.add_rect_filled)>(resolve_rva(tbl->add_rect_filled));
+    ui.add_rect = reinterpret_cast<decltype(ui.add_rect)>(resolve_rva(tbl->add_rect));
+    ui.add_text = reinterpret_cast<decltype(ui.add_text)>(resolve_rva(tbl->add_text));
+    ui.calc_text_size = reinterpret_cast<decltype(ui.calc_text_size)>(resolve_rva(tbl->calc_text_size));
+    ui.dummy = reinterpret_cast<decltype(ui.dummy)>(resolve_rva(tbl->dummy));
+
+    const bool ecke101_vr_loaded = (GetModuleHandleW(u"dirttown-vr.dll") != nullptr);
+    constexpr void (*kRenderHooks[4])() = {
+        mod_settings_render_hook<0>, mod_settings_render_hook<1>,
+        mod_settings_render_hook<2>, mod_settings_render_hook<3>,
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        if (!should_hook_mod_settings_render_site(ecke101_vr_loaded, i)) {
+            host_log(
+                DT_LOG_INFO,
+                "host",
+                "dirttown-vr.dll detected; skipping UI render site 1 to preserve VR UI caller check"
+            );
+            continue;
+        }
+        const uint32_t rc = api_hook_call(
+            tbl->render_sites[i], tbl->stock_render,
+            reinterpret_cast<void*>(kRenderHooks[i]),
+            reinterpret_cast<void**>(&g_ms_render_chain[i])
+        );
+        if (rc != DT_MOD_OK)
+            return rc;
+    }
+    uint32_t rc = api_hook_call(
+        tbl->title_site, tbl->stock_same_line,
+        reinterpret_cast<void*>(&mod_settings_title_hook),
+        reinterpret_cast<void**>(&g_ms_title_same_line_chain)
+    );
+    if (rc != DT_MOD_OK)
+        return rc;
+    rc = api_hook_call(
+        tbl->pause_end_card_site, tbl->stock_end_card_body,
+        reinterpret_cast<void*>(&mod_settings_pause_footer_hook),
+        reinterpret_cast<void**>(&g_ms_pause_end_card_chain)
+    );
+    if (rc != DT_MOD_OK)
+        return rc;
+
+    g_mod_settings_hooked = true;
+    return DT_MOD_OK;
+}
+
 uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSectionFn cb, void* user_data) {
     if (!g_tx.active)
         return DT_MOD_ERR_INVALID_ARG;
@@ -1277,78 +1450,9 @@ uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSecti
         return DT_MOD_ERR_LIMIT_REACHED;
 
     if (!g_mod_settings_hooked) {
-        const ModSettingsBuildTable* tbl = nullptr;
-        if (cstr_eq(g_build_id, "27184849"))
-            tbl = &kModSettings27184849;
-        else if (cstr_eq(g_build_id, "27140130"))
-            tbl = &kModSettings27140130;
-        else {
-            if (!g_mod_settings_unsupported_logged) {
-                g_mod_settings_unsupported_logged = true;
-                char msg[240];
-                cstr_copy(msg, sizeof(msg), "Skipping MOD SETTINGS submenu hooks on unknown build '");
-                cstr_append(msg, sizeof(msg), g_build_id[0] ? g_build_id : "unknown");
-                cstr_append(msg, sizeof(msg), "' (no verified UI RVAs; plugins remain active without MOD SETTINGS)");
-                host_log(DT_LOG_WARN, "host", msg);
-            }
-            return DT_MOD_ERR_UNSUPPORTED_BUILD;
-        }
-
-        g_ms_async_key_state = reinterpret_cast<decltype(g_ms_async_key_state)>(resolve_rva(tbl->async_key_state));
-        g_ms_same_line = reinterpret_cast<decltype(g_ms_same_line)>(resolve_rva(tbl->stock_same_line));
-        g_ms_cursor = reinterpret_cast<decltype(g_ms_cursor)>(resolve_rva(tbl->cursor));
-        g_ms_set_cursor = reinterpret_cast<decltype(g_ms_set_cursor)>(resolve_rva(tbl->set_cursor));
-        g_ms_available = reinterpret_cast<decltype(g_ms_available)>(resolve_rva(tbl->available));
-        g_ms_font_size = reinterpret_cast<decltype(g_ms_font_size)>(resolve_rva(tbl->font_size));
-        g_ms_draw_label = reinterpret_cast<decltype(g_ms_draw_label)>(resolve_rva(tbl->draw_label));
-        g_ms_paper_button = reinterpret_cast<decltype(g_ms_paper_button)>(resolve_rva(tbl->paper_button));
-        g_ms_modal_setup = reinterpret_cast<decltype(g_ms_modal_setup)>(resolve_rva(tbl->modal_setup));
-        g_ms_begin_window = reinterpret_cast<decltype(g_ms_begin_window)>(resolve_rva(tbl->begin_window));
-        g_ms_end_window = reinterpret_cast<decltype(g_ms_end_window)>(resolve_rva(tbl->end_window));
-        g_ms_begin_card = reinterpret_cast<decltype(g_ms_begin_card)>(resolve_rva(tbl->begin_card));
-        g_ms_end_card = reinterpret_cast<decltype(g_ms_end_card)>(resolve_rva(tbl->end_card));
-        g_ms_header = reinterpret_cast<decltype(g_ms_header)>(resolve_rva(tbl->header));
-        g_ms_close_icon = reinterpret_cast<decltype(g_ms_close_icon)>(resolve_rva(tbl->close_icon));
-        g_ms_set_size_constraints = reinterpret_cast<decltype(g_ms_set_size_constraints)>(resolve_rva(tbl->set_size_constraints));
-
-        const bool ecke101_vr_loaded = (GetModuleHandleW(u"dirttown-vr.dll") != nullptr);
-        constexpr void (*kRenderHooks[4])() = {
-            mod_settings_render_hook<0>, mod_settings_render_hook<1>,
-            mod_settings_render_hook<2>, mod_settings_render_hook<3>,
-        };
-        for (size_t i = 0; i < 4; ++i) {
-            if (!should_hook_mod_settings_render_site(ecke101_vr_loaded, i)) {
-                host_log(
-                    DT_LOG_INFO,
-                    "host",
-                    "dirttown-vr.dll detected; skipping MOD SETTINGS render site 1 to preserve VR UI caller check"
-                );
-                continue;
-            }
-            const uint32_t rc = api_hook_call(
-                tbl->render_sites[i], tbl->stock_render,
-                reinterpret_cast<void*>(kRenderHooks[i]),
-                reinterpret_cast<void**>(&g_ms_render_chain[i])
-            );
-            if (rc != DT_MOD_OK)
-                return rc;
-        }
-        uint32_t rc = api_hook_call(
-            tbl->title_site, tbl->stock_same_line,
-            reinterpret_cast<void*>(&mod_settings_title_hook),
-            reinterpret_cast<void**>(&g_ms_title_same_line_chain)
-        );
+        const uint32_t rc = ensure_host_ui_hooks_installed();
         if (rc != DT_MOD_OK)
             return rc;
-        rc = api_hook_call(
-            tbl->pause_end_card_site, tbl->stock_end_card_body,
-            reinterpret_cast<void*>(&mod_settings_pause_footer_hook),
-            reinterpret_cast<void**>(&g_ms_pause_end_card_chain)
-        );
-        if (rc != DT_MOD_OK)
-            return rc;
-
-        g_mod_settings_hooked = true;
         host_log(DT_LOG_INFO, "host", "MOD SETTINGS submenu active in Main Menu and ESC Pause Menu");
     }
 
@@ -1593,17 +1697,28 @@ bool api_read_mod_status(size_t index, DtModStatus* out_status) {
     return true;
 }
 
-uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_out, size_t detail_cap) {
+__attribute__((noinline))
+uint32_t save_ingame_config(
+    const uint8_t* mod_enabled,
+    size_t mod_count,
+    const uint8_t* chain_enabled,
+    size_t chain_count,
+    char* detail_out,
+    size_t detail_cap
+) {
     if (detail_out && detail_cap)
         detail_out[0] = '\0';
-    if (!enabled || count != g_plugin_count) {
+    if ((mod_count > 0u && !mod_enabled) || mod_count != g_plugin_count
+        || (chain_count > 0u && !chain_enabled) || chain_count != g_chainload_entry_count) {
         if (detail_out && detail_cap)
-            cstr_copy(detail_out, detail_cap, "Invalid mod choice selection.");
+            cstr_copy(detail_out, detail_cap, "Invalid mod or chainload choice selection.");
         return DT_MOD_ERR_INVALID_ARG;
     }
-    const uint32_t val_rc = validate_mod_choices_ex(g_plugins, g_plugin_count, enabled, detail_out, detail_cap);
-    if (val_rc != DT_MOD_OK)
-        return val_rc;
+    if (mod_count > 0u) {
+        const uint32_t val_rc = validate_mod_choices_ex(g_plugins, g_plugin_count, mod_enabled, detail_out, detail_cap);
+        if (val_rc != DT_MOD_OK)
+            return val_rc;
+    }
 
     if (!g_base_config_valid || !g_base_config_hash[0]) {
         if (detail_out && detail_cap)
@@ -1619,22 +1734,18 @@ uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_
 
     // Keep desktop priorities and manual configuration intact. The hash binds
     // these choices to the desktop deployment from which the menu was opened.
-    g_config_buffer[0] = '\0';
-    bool fit = cstr_append(g_config_buffer, sizeof(g_config_buffer), kChoiceHeader)
-            && cstr_append(g_config_buffer, sizeof(g_config_buffer), current_hash)
-            && cstr_append(g_config_buffer, sizeof(g_config_buffer), "\n[enabled]\n");
-    for (size_t i = 0; i < count && fit; ++i) {
-        fit = cstr_append(g_config_buffer, sizeof(g_config_buffer), "\"")
-           && cstr_append(g_config_buffer, sizeof(g_config_buffer), g_plugins[i].id)
-           && cstr_append(g_config_buffer, sizeof(g_config_buffer), enabled[i] ? "\" = true\n" : "\" = false\n");
-    }
-    if (!fit) {
+    if (!serialize_ingame_toml(
+            current_hash,
+            g_plugins, mod_count, mod_enabled,
+            g_chainload_entries, chain_count, chain_enabled,
+            g_ingame_config_buffer, sizeof(g_ingame_config_buffer))) {
         if (detail_out && detail_cap)
-            cstr_copy(detail_out, detail_cap, "Mod choices configuration exceeded 16 KiB buffer limit.");
+            cstr_copy(detail_out, detail_cap, "In-game configuration exceeded 16 KiB buffer limit.");
         return DT_MOD_ERR_LIMIT_REACHED;
     }
 
-    char16_t path[kMaxPath], temp[kMaxPath];
+    static char16_t path[kMaxPath];
+    static char16_t temp[kMaxPath];
     config_path("\\dt_mods.ingame.toml", path);
     config_path("\\dt_mods.ingame.toml.tmp", temp);
     HANDLE file = CreateFileW(temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
@@ -1643,9 +1754,9 @@ uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_
             cstr_copy(detail_out, detail_cap, "Could not open dt_mods.ingame.toml.tmp for writing.");
         return DT_MOD_ERR_PROTECT_FAILED;
     }
-    const auto size = static_cast<DWORD>(cstr_len(g_config_buffer));
+    const auto size = static_cast<DWORD>(cstr_len(g_ingame_config_buffer));
     DWORD written = 0;
-    const bool ok = WriteFile(file, g_config_buffer, size, &written, nullptr) && written == size;
+    const bool ok = WriteFile(file, g_ingame_config_buffer, size, &written, nullptr) && written == size;
     CloseHandle(file);
     if (!ok || !MoveFileExW(temp, path, 0x9u)) { // Replace existing, write through.
         DeleteFileW(temp);
@@ -1653,35 +1764,107 @@ uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_
             cstr_copy(detail_out, detail_cap, "Could not save dt_mods.ingame.toml atomically.");
         return DT_MOD_ERR_PROTECT_FAILED;
     }
-    for (size_t i = 0; i < count; ++i)
-        g_plugins[i].enabled = (enabled[i] != 0u);
+    for (size_t i = 0; i < mod_count; ++i)
+        g_plugins[i].enabled = (mod_enabled[i] != 0u);
+    for (size_t i = 0; i < chain_count; ++i)
+        g_chainload_entries[i].enabled = (chain_enabled[i] != 0u);
     return DT_MOD_OK;
+}
+
+__attribute__((noinline))
+bool export_diagnostics_file(char* detail_out, size_t detail_cap) {
+    if (detail_out && detail_cap)
+        detail_out[0] = '\0';
+
+    DiagnosticsSnapshot snap{};
+    snap.host_version = kHostVersion;
+    snap.build_id = g_build_id;
+    snap.exe_sha256 = g_exe_sha256;
+    snap.active_hotkey_vk = g_mods_menu.hotkey_vk;
+    snap.builtin_mods_menu_enabled = g_ui_config.mods_menu;
+    snap.ui_hooks_installed = g_mod_settings_hooked;
+    snap.ep_bounced = g_ep_bounced;
+    snap.unextracted_zip_count = g_unextracted_zip_count;
+    snap.call_hook_count = g_call_hook_count;
+    snap.jump_hook_count = g_jump_hook_count;
+    snap.sdl_hook_count = g_sdl_hook_count;
+    snap.patch_count = g_patch_count;
+    snap.graphics_row_count = g_graphics_row_count;
+    snap.mod_settings_count = g_mod_settings_count;
+    snap.service_count = g_services.count;
+    snap.post_init_count = g_post_init.count;
+    snap.mods = g_plugins;
+    snap.mod_count = g_plugin_count;
+    snap.chainloads = g_chainload_entries;
+    snap.chainload_count = g_chainload_entry_count;
+
+    const size_t report_len = format_diagnostics_report(snap, g_diag_buffer, sizeof(g_diag_buffer));
+    if (report_len == 0u) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Could not format diagnostics report.");
+        return false;
+    }
+
+    static char16_t path[kMaxPath];
+    static char16_t temp[kMaxPath];
+    config_path("\\dt_diagnostics.txt", path);
+    config_path("\\dt_diagnostics.txt.tmp", temp);
+    HANDLE file = CreateFileW(temp, kGenericWrite, 0, nullptr, kCreateAlways, kFileAttrNormal, nullptr);
+    if (file == invalid_handle() || !file) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Could not open dt_diagnostics.txt.tmp for writing.");
+        return false;
+    }
+    const auto size = static_cast<DWORD>(report_len);
+    DWORD written = 0u;
+    const bool ok = WriteFile(file, g_diag_buffer, size, &written, nullptr) && written == size;
+    CloseHandle(file);
+    if (!ok || !MoveFileExW(temp, path, 0x9u)) {
+        DeleteFileW(temp);
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Could not save dt_diagnostics.txt atomically.");
+        return false;
+    }
+    host_log(DT_LOG_INFO, "host", "Exported privacy-scrubbed diagnostics report to dt_diagnostics.txt");
+    if (detail_out && detail_cap)
+        cstr_copy(detail_out, detail_cap, "Exported dt_diagnostics.txt beside dirttown.exe.");
+    return true;
+}
+
+uint32_t save_mod_choices_ex(const uint8_t* enabled, size_t count, char* detail_out, size_t detail_cap) {
+    if (!enabled || count != g_plugin_count) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Invalid mod choice selection.");
+        return DT_MOD_ERR_INVALID_ARG;
+    }
+    uint8_t cur_chain[kMaxChainloadInventory]{};
+    for (size_t i = 0; i < g_chainload_entry_count && i < kMaxChainloadInventory; ++i)
+        cur_chain[i] = g_chainload_entries[i].enabled ? 1u : 0u;
+    return save_ingame_config(enabled, count, cur_chain, g_chainload_entry_count, detail_out, detail_cap);
 }
 
 uint32_t save_mod_choices(const uint8_t* enabled, size_t count) {
     return save_mod_choices_ex(enabled, count, nullptr, 0);
 }
 
+__attribute__((noinline))
 void apply_ingame_choices() {
-    if (!g_base_config_valid || !g_base_config_hash[0])
+    if (!g_base_config_valid || !g_base_config_hash[0] || g_plugin_count == 0u)
         return;
     static DiscoveredPlugin choices[kMaxMods];
-    char16_t path[kMaxPath];
+    static char16_t path[kMaxPath];
     config_path("\\dt_mods.ingame.toml", path);
     size_t size = 0;
-    if (!read_file_text_w(path, g_config_buffer, sizeof(g_config_buffer), size)
-        || size <= sizeof(kChoiceHeader) + 64 || size == sizeof(g_config_buffer) - 1)
+    if (!read_file_text_w(path, g_ingame_config_buffer, sizeof(g_ingame_config_buffer), size)
+        || size == 0u || size >= sizeof(g_ingame_config_buffer) - 1u)
         return;
-    char header[sizeof(kChoiceHeader) + 65];
-    cstr_copy(header, sizeof(header), kChoiceHeader);
-    cstr_append(header, sizeof(header), g_base_config_hash);
-    const size_t header_len = cstr_len(header);
-    if (!bytes_equal(g_config_buffer, header, header_len) || g_config_buffer[header_len] != '\n')
+    const char* body = match_ingame_toml_base_hash(g_ingame_config_buffer, g_base_config_hash);
+    if (!body)
         return;
 
     memcpy(choices, g_plugins, g_plugin_count * sizeof(DiscoveredPlugin));
-    parse_dt_mods_toml(g_config_buffer + header_len + 1, choices, g_plugin_count);
-    uint8_t enabled[kMaxMods];
+    parse_dt_mods_toml(body, choices, g_plugin_count, nullptr, nullptr);
+    uint8_t enabled[kMaxMods]{};
     for (size_t i = 0; i < g_plugin_count; ++i)
         enabled[i] = choices[i].enabled ? 1u : 0u;
     const uint32_t vrc = validate_mod_choices(g_plugins, g_plugin_count, enabled);
@@ -1694,6 +1877,20 @@ void apply_ingame_choices() {
     }
     for (size_t i = 0; i < g_plugin_count; ++i)
         g_plugins[i].enabled = enabled[i] != 0;
+}
+
+__attribute__((noinline))
+void load_ingame_chainload_overrides() {
+    if (!g_base_config_valid || !g_base_config_hash[0])
+        return;
+    static char16_t path[kMaxPath];
+    config_path("\\dt_mods.ingame.toml", path);
+    size_t size = 0u;
+    if (!read_file_text_w(path, g_ingame_config_buffer, sizeof(g_ingame_config_buffer), size)
+        || size == 0u || size >= sizeof(g_ingame_config_buffer) - 1u)
+        return;
+    if (parse_ingame_toml_chainload(g_ingame_config_buffer, g_base_config_hash, g_chainloads))
+        host_log(DT_LOG_INFO, "host", "Applied [chainload] overrides from dt_mods.ingame.toml");
 }
 
 void load_real_version_dll() {
@@ -1785,8 +1982,13 @@ void discover_plugins_in_root(PluginRoot root) {
     static char16_t mpath_w[kMaxPath];
     static DiscoveredPlugin parsed{};
     do {
-        if ((fd.attributes & kFileAttrDir) == 0)
+        if ((fd.attributes & kFileAttrDir) == 0) {
+            char fname[128];
+            wide_to_utf8(fd.file_name, fname, sizeof(fname));
+            if (is_zip_filename(fname))
+                ++g_unextracted_zip_count;
             continue;
+        }
         char dir_id[64];
         wide_to_utf8(fd.file_name, dir_id, sizeof(dir_id));
         if (!is_safe_segment(dir_id))
@@ -1815,6 +2017,17 @@ void discover_plugins_in_root(PluginRoot root) {
 
         if (!parse_plugin_manifest(json_buf, dir_id, parsed, root))
             continue;
+
+        if (should_skip_superseded_plugin(parsed.id, g_ui_config.mods_menu)) {
+            char msg[240];
+            cstr_copy(msg, sizeof(msg), "Skipping superseded legacy plugin '");
+            cstr_append(msg, sizeof(msg), parsed.id);
+            cstr_append(msg, sizeof(msg), "' in ");
+            cstr_append(msg, sizeof(msg), root_name);
+            cstr_append(msg, sizeof(msg), "/ (built-in MODS menu active; set [ui] mods_menu = false to use legacy plugin)");
+            host_log(DT_LOG_INFO, "host", msg);
+            continue;
+        }
 
         const PluginAddResult add_res = add_discovered_plugin(g_plugins, g_plugin_count, parsed, kMaxMods);
         if (add_res == PluginAddResult::SkippedDuplicate) {
@@ -1868,8 +2081,6 @@ bool file_has_own_host_signature_w(const char16_t* path_w) {
 }
 
 void auto_discover_chainload_dlls() {
-    if (!g_chainloads.auto_discover)
-        return;
     static char pat_u8[kMaxPath];
     static char16_t pat_w[kMaxPath];
     cstr_copy(pat_u8, sizeof(pat_u8), g_game_dir);
@@ -1911,12 +2122,60 @@ void auto_discover_chainload_dlls() {
     }
 
     for (size_t i = 0u; i < cand_count; ++i) {
+        bool already_enabled = false;
+        for (size_t k = 0; k < g_chainloads.count; ++k) {
+            if (cstr_eq_ci(g_chainloads.names[k], candidates[i])) {
+                already_enabled = true;
+                break;
+            }
+        }
+        if (already_enabled) {
+            upsert_chainload_entry(
+                g_chainload_entries, g_chainload_entry_count,
+                candidates[i], true, true, ChainloadEntryStatus::Pending
+            );
+            continue;
+        }
+        if (!g_chainloads.auto_discover) {
+            upsert_chainload_entry(
+                g_chainload_entries, g_chainload_entry_count,
+                candidates[i], false, true, ChainloadEntryStatus::Disabled, "auto_discover = false"
+            );
+            continue;
+        }
+        if (g_chainloads.is_disabled(candidates[i])) {
+            upsert_chainload_entry(
+                g_chainload_entries, g_chainload_entry_count,
+                candidates[i], false, true, ChainloadEntryStatus::Disabled, "Disabled for this launch"
+            );
+            continue;
+        }
         const size_t prev_count = g_chainloads.count;
         if (g_chainloads.add_auto_discovered(candidates[i]) && g_chainloads.count > prev_count) {
+            upsert_chainload_entry(
+                g_chainload_entries, g_chainload_entry_count,
+                candidates[i], true, true, ChainloadEntryStatus::Pending
+            );
             char msg[200];
             cstr_copy(msg, sizeof(msg), "Auto-discovered chainload DLL: ");
             cstr_append(msg, sizeof(msg), candidates[i]);
             host_log(DT_LOG_INFO, "host", msg);
+        } else {
+            upsert_chainload_entry(
+                g_chainload_entries, g_chainload_entry_count,
+                candidates[i], false, true, ChainloadEntryStatus::Disabled, "Chainload slot capacity reached"
+            );
+        }
+    }
+}
+
+void set_chainload_inventory_status(const char* name, ChainloadEntryStatus status, const char* detail) {
+    for (size_t i = 0; i < g_chainload_entry_count; ++i) {
+        if (cstr_eq_ci(g_chainload_entries[i].name, name)) {
+            g_chainload_entries[i].status = status;
+            if (detail)
+                cstr_copy(g_chainload_entries[i].detail, sizeof(g_chainload_entries[i].detail), detail);
+            return;
         }
     }
 }
@@ -2083,8 +2342,11 @@ uint32_t dt_host_bootstrap_phase1() {
         );
     }
 
-    // 5. Read dt_mods.toml [chainload] directives and auto-discover standalone dt_chainload_*.dll.
+    // 5. Read dt_mods.toml [chainload]/[ui] directives, apply base-hash-matched
+    //    dt_mods.ingame.toml [chainload] overrides, and auto-discover dt_chainload_*.dll.
     g_chainloads.reset();
+    g_ui_config.reset();
+    g_chainload_entry_count = 0u;
     for (size_t i = 0; i < kMaxChainloads; ++i) {
         __atomic_store_n(&g_chainload_handles[i], nullptr, __ATOMIC_RELAXED);
         __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Pending), __ATOMIC_RELAXED);
@@ -2092,9 +2354,22 @@ uint32_t dt_host_bootstrap_phase1() {
     g_base_config_hash[0] = '\0';
     g_base_config_valid = read_base_config(g_base_config_hash);
     if (g_base_config_valid) {
-        parse_dt_mods_toml(g_config_buffer, nullptr, 0u, &g_chainloads);
+        parse_dt_mods_toml(g_config_buffer, nullptr, 0u, &g_chainloads, &g_ui_config);
+        load_ingame_chainload_overrides();
     } else {
         host_log(DT_LOG_WARN, "host", "Could not read dt_mods.toml (oversized or locked); using manifest defaults and disabling in-game choice saving");
+    }
+    for (size_t i = 0; i < g_chainloads.count; ++i) {
+        upsert_chainload_entry(
+            g_chainload_entries, g_chainload_entry_count,
+            g_chainloads.names[i], true, false, ChainloadEntryStatus::Pending
+        );
+    }
+    for (size_t i = 0; i < g_chainloads.disabled_count; ++i) {
+        upsert_chainload_entry(
+            g_chainload_entries, g_chainload_entry_count,
+            g_chainloads.disabled_names[i], false, false, ChainloadEntryStatus::Disabled, "Disabled in config"
+        );
     }
     auto_discover_chainload_dlls();
     __atomic_store_n(&g_chainload_ready_count, g_chainloads.count, __ATOMIC_RELEASE);
@@ -2133,6 +2408,7 @@ uint32_t dt_host_bootstrap_phase1() {
         utf8_to_wide(chain_u8, chain_w, kMaxPath);
         if (file_has_own_host_signature_w(chain_w)) {
             __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
+            set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Failed, "Skipped: duplicate runtime host");
             char smsg[256];
             cstr_copy(smsg, sizeof(smsg), "Skipping self-host chainload DLL (another copy of Dirt Town Native Mod Loader runtime host): ");
             cstr_append(smsg, sizeof(smsg), g_chainloads.names[i]);
@@ -2146,8 +2422,10 @@ uint32_t dt_host_bootstrap_phase1() {
                 ++g_chainload_ok_count;
                 __atomic_store_n(&g_chainload_handles[i], ch, __ATOMIC_RELEASE);
                 __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Loaded), __ATOMIC_RELEASE);
+                set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Loaded, "Loaded");
             } else {
                 __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
+                set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Failed, "Skipped: self module");
             }
             cstr_copy(cmsg, sizeof(cmsg), "Pre-chainloaded sibling DLL: ");
             cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
@@ -2158,27 +2436,31 @@ uint32_t dt_host_bootstrap_phase1() {
                 const bool has_ver = GetProcAddress(ch, "ModLoaderVersion") != nullptr;
                 const bool has_disp = GetProcAddress(ch, "ModLoaderMachineDisplay") != nullptr;
                 if (has_api || has_notice || has_ver || has_disp) {
-                    char fmsg[256];
-                    cstr_copy(fmsg, sizeof(fmsg), "Forwarding third-party chainload exports via ");
-                    cstr_append(fmsg, sizeof(fmsg), g_chainloads.names[i]);
-                    cstr_append(fmsg, sizeof(fmsg), " (");
+                    char syms[96]{};
                     bool need_comma = false;
                     auto append_sym = [&](const char* sym) {
                         if (need_comma)
-                            cstr_append(fmsg, sizeof(fmsg), ", ");
-                        cstr_append(fmsg, sizeof(fmsg), sym);
+                            cstr_append(syms, sizeof(syms), ", ");
+                        cstr_append(syms, sizeof(syms), sym);
                         need_comma = true;
                     };
                     if (has_api) append_sym("ModLoaderApi");
                     if (has_notice) append_sym("ModLoaderNoticeBottom");
                     if (has_ver) append_sym("ModLoaderVersion");
                     if (has_disp) append_sym("ModLoaderMachineDisplay");
+                    set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Loaded, syms);
+                    char fmsg[256];
+                    cstr_copy(fmsg, sizeof(fmsg), "Forwarding third-party chainload exports via ");
+                    cstr_append(fmsg, sizeof(fmsg), g_chainloads.names[i]);
+                    cstr_append(fmsg, sizeof(fmsg), " (");
+                    cstr_append(fmsg, sizeof(fmsg), syms);
                     cstr_append(fmsg, sizeof(fmsg), ")");
                     host_log(DT_LOG_INFO, "host", fmsg);
                 }
             }
         } else {
             __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Failed), __ATOMIC_RELEASE);
+            set_chainload_inventory_status(g_chainloads.names[i], ChainloadEntryStatus::Failed, "LoadLibraryExW failed");
             cstr_copy(cmsg, sizeof(cmsg), "Failed to chainload sibling DLL: ");
             cstr_append(cmsg, sizeof(cmsg), g_chainloads.names[i]);
             host_log(DT_LOG_WARN, "host", cmsg);
@@ -2228,12 +2510,42 @@ void dt_host_bootstrap_phase2() {
     // 2. Discover native plugins in dual roots: dt_mods/<id>/mod.json first, then mods/<id>/mod.json.
     //    Deduplicates by id with dt_mods/ taking precedence while preserving legacy mods/ manual installs.
     g_plugin_count = 0;
+    g_unextracted_zip_count = 0u;
     discover_plugins_in_root(PluginRoot::DtMods);
     discover_plugins_in_root(PluginRoot::Mods);
+    if (g_unextracted_zip_count > 0u) {
+        char zmsg[200];
+        cstr_copy(zmsg, sizeof(zmsg), "Found ");
+        cstr_append_u32(zmsg, sizeof(zmsg), g_unextracted_zip_count);
+        cstr_append(zmsg, sizeof(zmsg), " unextracted .zip file(s) directly inside dt_mods/ or mods/. Extract ZIPs so each mod folder contains mod.json.");
+        host_log(DT_LOG_WARN, "host", zmsg);
+    }
+
+    // 2b. Install shared UI hooks cleanly on known builds when the built-in MODS menu is enabled,
+    //     even if 0 plugins or 0 MOD SETTINGS sections are installed.
+    if (slab_ok && g_ui_config.mods_menu && !g_mod_settings_hooked) {
+        g_tx.begin(g_call_hook_count, g_sdl_hook_count, g_jump_hook_count, g_patch_count,
+                   g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
+                   dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
+                   g_services.count, g_post_init.count);
+        const uint32_t ui_rc = ensure_host_ui_hooks_installed();
+        if (ui_rc == DT_MOD_OK) {
+            g_tx.commit();
+        } else {
+            rollback_plugin_transaction();
+            if (ui_rc != DT_MOD_ERR_UNSUPPORTED_BUILD) {
+                char umsg[180];
+                cstr_copy(umsg, sizeof(umsg), "Built-in MODS UI hook installation failed (rc=");
+                cstr_append_u32(umsg, sizeof(umsg), ui_rc);
+                cstr_append(umsg, sizeof(umsg), "); plugins remain active without built-in MODS menu");
+                host_log(DT_LOG_WARN, "host", umsg);
+            }
+        }
+    }
 
     // 3. Apply dt_mods.toml [enabled]/[priority] overrides + in-game overlay choices if present.
     if (g_base_config_valid) {
-        parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count, nullptr);
+        parse_dt_mods_toml(g_config_buffer, g_plugins, g_plugin_count, nullptr, nullptr);
         apply_ingame_choices();
     }
 
@@ -2449,6 +2761,23 @@ void dt_host_bootstrap_phase2() {
             FlushInstructionCache(GetCurrentProcess(), g_trampoline_slab, g_trampoline_used);
     }
 
+    // Initialize built-in MODS menu state with finalized plugin/chainload status and conflict-free hotkey.
+    const int32_t active_hotkey_vk = resolve_mods_menu_hotkey_vk(g_ui_config.hotkey, g_chainload_ok_count > 0u);
+    if (g_ui_config.mods_menu && g_mod_settings_hooked) {
+        dt_host_ui::init_mods_menu(
+            g_mods_menu, active_hotkey_vk,
+            g_plugins, g_plugin_count,
+            g_chainload_entries, g_chainload_entry_count
+        );
+        char mmsg[224];
+        cstr_copy(mmsg, sizeof(mmsg), "Built-in MODS menu active (Main Menu MODS, ESC Pause Menu MODS, hotkey=");
+        cstr_append(mmsg, sizeof(mmsg), hotkey_vk_label(active_hotkey_vk));
+        if (g_ui_config.hotkey == UiHotkeyMode::Auto && g_chainload_ok_count > 0u)
+            cstr_append(mmsg, sizeof(mmsg), " [auto-shifted from F6 for chainload]");
+        cstr_append(mmsg, sizeof(mmsg), ")");
+        host_log(DT_LOG_INFO, "host", mmsg);
+    }
+
     // Fire post-init callbacks after all active plugins have registered services
     // and trampoline memory is locked RX. Flush startup logs first so plugin
     // diagnostics are durable before post_init runs.
@@ -2473,6 +2802,10 @@ void dt_host_bootstrap_phase2() {
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_graphics_row_count));
     cstr_append(done_msg, sizeof(done_msg), " mod_settings=");
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_mod_settings_count));
+    if (g_mods_menu.ready) {
+        cstr_append(done_msg, sizeof(done_msg), " mods_ui=");
+        cstr_append(done_msg, sizeof(done_msg), hotkey_vk_label(active_hotkey_vk));
+    }
     cstr_append(done_msg, sizeof(done_msg), " svc=");
     cstr_append_u32(done_msg, sizeof(done_msg), static_cast<uint32_t>(g_services.count));
     if (g_post_init.count > 0) {

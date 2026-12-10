@@ -25,6 +25,7 @@ constexpr size_t kMaxModSettingsSections = 32;
 constexpr size_t kMaxServices = 32;
 constexpr size_t kMaxPostInit = 32;
 constexpr size_t kMaxChainloads = 8;
+constexpr size_t kMaxChainloadInventory = 16;
 constexpr size_t kMaxChainloadName = 128;
 constexpr size_t kMaxMods = 64;
 constexpr size_t kMaxPath = 512;
@@ -32,6 +33,12 @@ constexpr size_t kMaxJsonBytes = 65536;
 constexpr size_t kConfigCapacity = 16384;
 constexpr size_t kMaxTxWrites = 256;
 constexpr size_t kMaxTxChainUpdates = 128;
+
+constexpr char kHostVersion[] = "0.6.1";
+constexpr char kIngameChoiceHeader[] = "# Base SHA-256: ";
+constexpr int32_t kVkF6 = 0x75;
+constexpr int32_t kVkF7 = 0x76;
+constexpr int32_t kVkF8 = 0x77;
 
 constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
@@ -56,6 +63,46 @@ enum class ChainloadState : uint8_t {
     Pending = 0u,
     Loaded = 1u,
     Failed = 2u,
+};
+
+enum class ChainloadEntryStatus : uint8_t {
+    Disabled = 0u,
+    Pending = 1u,
+    Loaded = 2u,
+    Failed = 3u,
+};
+
+enum class MultiplayerScope : uint8_t {
+    Unknown = 0u,
+    ClientOnly = 1u,
+    AllPlayers = 2u,
+    SoloOnly = 3u,
+};
+
+enum class UiHotkeyMode : uint8_t {
+    Auto = 0u,
+    F6 = 1u,
+    F7 = 2u,
+    F8 = 3u,
+    None = 4u,
+};
+
+struct HostUiConfig {
+    bool mods_menu = true;
+    UiHotkeyMode hotkey = UiHotkeyMode::Auto;
+
+    void reset() {
+        mods_menu = true;
+        hotkey = UiHotkeyMode::Auto;
+    }
+};
+
+enum class ModListFilter : uint8_t {
+    All = 0u,
+    ClientOnly = 1u,
+    AllPlayers = 2u,
+    SoloOnly = 3u,
+    Issues = 4u,
 };
 
 enum class SkipReason : uint8_t {
@@ -93,11 +140,13 @@ struct DiscoveredPlugin {
     char conflicts_csv[256];
     int32_t priority;
     PluginRoot root;          // Discovery root (dt_mods/ takes precedence over mods/)
-    bool enabled;             // Configured choice (preserved for F6 UI)
+    bool enabled;             // Configured choice (preserved for in-game MODS UI)
     bool allow_unknown_build;
     bool runtime_active;      // True only after dt_mod_init returns DT_MOD_OK
     SkipReason skip_reason;
     char skip_detail[96];     // Conflicting/missing mod id, missing provider DLL, or init error detail
+    MultiplayerScope mp_scope;
+    char mp_note[128];
 };
 
 inline size_t cstr_len(const char* s) {
@@ -153,6 +202,28 @@ inline bool cstr_eq_ci(const char* a, const char* b) {
     return a[i] == b[i];
 }
 
+inline bool cstr_contains_ci(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0])
+        return false;
+    for (size_t i = 0; haystack[i]; ++i) {
+        size_t j = 0;
+        while (needle[j] && haystack[i + j]
+               && to_lower(haystack[i + j]) == to_lower(needle[j])) {
+            ++j;
+        }
+        if (!needle[j])
+            return true;
+    }
+    return false;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define DT_HOST_NOINLINE __attribute__((noinline))
+#else
+#define DT_HOST_NOINLINE
+#endif
+
+DT_HOST_NOINLINE
 inline void cstr_copy(char* dst, size_t cap, const char* src) {
     if (!cap)
         return;
@@ -166,6 +237,7 @@ inline void cstr_copy(char* dst, size_t cap, const char* src) {
     dst[i] = '\0';
 }
 
+DT_HOST_NOINLINE
 inline bool cstr_append(char* dst, size_t cap, const char* src) {
     size_t pos = cstr_len(dst);
     for (size_t i = 0; src && src[i]; ++i) {
@@ -179,6 +251,23 @@ inline bool cstr_append(char* dst, size_t cap, const char* src) {
     return true;
 }
 
+DT_HOST_NOINLINE
+inline bool cstr_append_n(char* dst, size_t cap, const char* src, size_t n) {
+    if (!cap)
+        return false;
+    size_t pos = cstr_len(dst);
+    for (size_t i = 0; src && i < n && src[i]; ++i) {
+        if (pos + 1 >= cap) {
+            dst[pos] = '\0';
+            return false;
+        }
+        dst[pos++] = src[i];
+    }
+    dst[pos] = '\0';
+    return true;
+}
+
+DT_HOST_NOINLINE
 inline void cstr_append_u32(char* dst, size_t cap, uint32_t v) {
     char tmp[16];
     size_t n = 0;
@@ -350,6 +439,102 @@ inline bool extract_json_string_in(const char* obj_start, const char* key, char*
     }
     out[length] = '\0';
     return true;
+}
+
+/* Extract a JSON string member, truncating cleanly on a valid UTF-8 codepoint boundary
+ * with "..." when the note exceeds `cap - 1` bytes (used for advisory display notes). */
+inline bool extract_json_string_trunc_in(const char* obj_start, const char* key, char* out, size_t cap) {
+    if (!cap)
+        return false;
+    out[0] = '\0';
+    const char* value = find_json_member(obj_start, key);
+    if (!value || *value != '"')
+        return false;
+    ++value;
+    size_t length = 0u;
+    bool truncated = false;
+    while (*value && *value != '"') {
+        char ch = *value++;
+        if (ch == '\\') {
+            if (!*value) {
+                out[0] = '\0';
+                return false;
+            }
+            const char esc = *value++;
+            if (esc == 'n' || esc == 't') ch = ' ';
+            else if (esc == 'r') continue;
+            else ch = esc;
+        }
+        if (length + 1u < cap)
+            out[length++] = ch;
+        else
+            truncated = true;
+    }
+    if (*value != '"') {
+        out[0] = '\0';
+        return false;
+    }
+    if (truncated && cap >= 4u) {
+        size_t cut = cap - 4u;
+        while (cut > 0u && (static_cast<uint8_t>(out[cut]) & 0xC0u) == 0x80u)
+            --cut;
+        out[cut] = '.';
+        out[cut + 1u] = '.';
+        out[cut + 2u] = '.';
+        out[cut + 3u] = '\0';
+    } else {
+        out[length] = '\0';
+    }
+    return true;
+}
+
+inline const char* multiplayer_scope_label(MultiplayerScope scope) {
+    switch (scope) {
+    case MultiplayerScope::ClientOnly: return "Client";
+    case MultiplayerScope::AllPlayers: return "All Players";
+    case MultiplayerScope::SoloOnly:   return "Solo";
+    case MultiplayerScope::Unknown:
+    default:                           return "Unknown";
+    }
+}
+
+inline const char* multiplayer_scope_token(MultiplayerScope scope) {
+    switch (scope) {
+    case MultiplayerScope::ClientOnly: return "client_only";
+    case MultiplayerScope::AllPlayers: return "all_players";
+    case MultiplayerScope::SoloOnly:   return "solo_only";
+    case MultiplayerScope::Unknown:
+    default:                           return "unknown";
+    }
+}
+
+inline MultiplayerScope parse_multiplayer_scope(const char* raw) {
+    if (!raw || !raw[0])
+        return MultiplayerScope::Unknown;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n')
+        ++raw;
+    size_t len = cstr_len(raw);
+    while (len > 0u && (raw[len - 1u] == ' ' || raw[len - 1u] == '\t'
+                        || raw[len - 1u] == '\r' || raw[len - 1u] == '\n'))
+        --len;
+    if (len == 0u || len >= 32u)
+        return MultiplayerScope::Unknown;
+    char norm[32]{};
+    for (size_t i = 0; i < len; ++i)
+        norm[i] = to_lower(raw[i]);
+    norm[len] = '\0';
+
+    if (cstr_eq(norm, "client_only") || cstr_eq(norm, "client-only") || cstr_eq(norm, "client"))
+        return MultiplayerScope::ClientOnly;
+    if (cstr_eq(norm, "all_players") || cstr_eq(norm, "all-players") || cstr_eq(norm, "all")
+        || cstr_eq(norm, "host_only") || cstr_eq(norm, "host-only")
+        || cstr_eq(norm, "host_or_all") || cstr_eq(norm, "host-or-all")
+        || cstr_eq(norm, "may_desync") || cstr_eq(norm, "may-desync"))
+        return MultiplayerScope::AllPlayers;
+    if (cstr_eq(norm, "solo_only") || cstr_eq(norm, "solo-only") || cstr_eq(norm, "solo")
+        || cstr_eq(norm, "unsynced"))
+        return MultiplayerScope::SoloOnly;
+    return MultiplayerScope::Unknown;
 }
 
 inline bool extract_json_bool_in(const char* obj_start, const char* key, bool& out_val) {
@@ -699,6 +884,21 @@ inline bool parse_plugin_manifest(
     json_string_array_to_csv(out.requires_list, out.requires_csv, sizeof(out.requires_csv));
     json_string_array_to_csv(out.conflicts, out.conflicts_csv, sizeof(out.conflicts_csv));
     extract_required_providers_csv(json_text, out.required_providers_csv, sizeof(out.required_providers_csv));
+
+    out.mp_scope = MultiplayerScope::Unknown;
+    out.mp_note[0] = '\0';
+    const char* mp_val = find_json_member(json_text, "multiplayer");
+    if (mp_val) {
+        char scope_buf[32]{};
+        if (*mp_val == '"') {
+            if (extract_json_string_in(json_text, "multiplayer", scope_buf, sizeof(scope_buf)))
+                out.mp_scope = parse_multiplayer_scope(scope_buf);
+        } else if (*mp_val == '{') {
+            if (extract_json_string_in(mp_val, "scope", scope_buf, sizeof(scope_buf)))
+                out.mp_scope = parse_multiplayer_scope(scope_buf);
+            extract_json_string_trunc_in(mp_val, "note", out.mp_note, sizeof(out.mp_note));
+        }
+    }
 
     int32_t prio = 50;
     if (!extract_json_int32_in(plugin_obj, "priority", prio))
@@ -1268,9 +1468,10 @@ inline void parse_dt_mods_toml(
     const char* text,
     DiscoveredPlugin* mods,
     size_t count,
-    ChainloadList* chainloads = nullptr
+    ChainloadList* chainloads = nullptr,
+    HostUiConfig* ui_config = nullptr
 ) {
-    enum Sec { sec_none, sec_enabled, sec_priority, sec_chainload };
+    enum Sec { sec_none, sec_enabled, sec_priority, sec_chainload, sec_ui };
     Sec sec = sec_none;
     size_t pos = 0;
     while (text && text[pos]) {
@@ -1309,6 +1510,8 @@ inline void parse_dt_mods_toml(
                 sec = sec_priority;
             else if (cstr_eq(header, "chainload"))
                 sec = sec_chainload;
+            else if (cstr_eq(header, "ui"))
+                sec = sec_ui;
             else
                 sec = sec_none;
             continue;
@@ -1343,6 +1546,45 @@ inline void parse_dt_mods_toml(
         for (size_t k = 0; k < il; ++k)
             id[k] = text[ks + k];
         id[il] = '\0';
+
+        if (sec == sec_ui) {
+            if (ui_config) {
+                size_t uvs = vs, uve = ve;
+                if (uve >= uvs + 2u
+                    && ((text[uvs] == '"' && text[uve - 1u] == '"')
+                        || (text[uvs] == '\'' && text[uve - 1u] == '\''))) {
+                    ++uvs;
+                    --uve;
+                }
+                char uval[32]{};
+                const size_t uvl = uve - uvs;
+                if (uvl > 0u && uvl < sizeof(uval)) {
+                    for (size_t k = 0; k < uvl; ++k)
+                        uval[k] = text[uvs + k];
+                    uval[uvl] = '\0';
+                    if (cstr_eq_ci(id, "mods_menu")) {
+                        if (cstr_eq_ci(uval, "true"))
+                            ui_config->mods_menu = true;
+                        else if (cstr_eq_ci(uval, "false"))
+                            ui_config->mods_menu = false;
+                    } else if (cstr_eq_ci(id, "hotkey")) {
+                        if (cstr_eq_ci(uval, "auto"))
+                            ui_config->hotkey = UiHotkeyMode::Auto;
+                        else if (cstr_eq_ci(uval, "f6"))
+                            ui_config->hotkey = UiHotkeyMode::F6;
+                        else if (cstr_eq_ci(uval, "f7"))
+                            ui_config->hotkey = UiHotkeyMode::F7;
+                        else if (cstr_eq_ci(uval, "f8"))
+                            ui_config->hotkey = UiHotkeyMode::F8;
+                        else if (cstr_eq_ci(uval, "none") || cstr_eq_ci(uval, "off")
+                                 || cstr_eq_ci(uval, "disabled"))
+                            ui_config->hotkey = UiHotkeyMode::None;
+                    }
+                }
+            }
+            continue;
+        }
+
         char val[32];
         const size_t vl = ve - vs;
         if (vl == 0 || vl >= sizeof(val))
@@ -2031,6 +2273,767 @@ inline bool exe_hash_cache_matches(const ExeHashCacheRecord& cached, const ExeHa
             return false;
     }
     return true;
+}
+
+// ============================================================================
+// Built-in MODS Menu Core: Supersession, Hotkeys, Co-op Summary, Fix Deps,
+// Chainload Inventory, dt_mods.ingame.toml Round-Trip, & Privacy-Safe Diag
+// ============================================================================
+
+/* Skip legacy `ingame-control` plugin discovery/loading whenever the built-in
+ * MODS menu is active so players never get duplicate MODS buttons or a self-disable trap. */
+inline bool should_skip_superseded_plugin(const char* id, bool builtin_mods_menu_enabled) {
+    return builtin_mods_menu_enabled && id && cstr_eq_ci(id, "ingame-control");
+}
+
+/* Resolve active virtual-key toggle hotkey for the built-in MODS panel.
+ * In Auto mode, shifts from F6 to F7 whenever a third-party chainload DLL loaded
+ * successfully so community loaders using F6 do not collide. */
+inline int32_t resolve_mods_menu_hotkey_vk(UiHotkeyMode mode, bool has_third_party_chainload) {
+    switch (mode) {
+    case UiHotkeyMode::Auto: return has_third_party_chainload ? kVkF7 : kVkF6;
+    case UiHotkeyMode::F6:   return kVkF6;
+    case UiHotkeyMode::F7:   return kVkF7;
+    case UiHotkeyMode::F8:   return kVkF8;
+    case UiHotkeyMode::None:
+    default:                 return 0;
+    }
+}
+
+inline const char* hotkey_vk_label(int32_t vk) {
+    switch (vk) {
+    case kVkF6: return "F6";
+    case kVkF7: return "F7";
+    case kVkF8: return "F8";
+    default:    return "None";
+    }
+}
+
+struct CoopLoadoutSummary {
+    size_t total_enabled;
+    size_t client_only;
+    size_t all_players;
+    size_t solo_only;
+    size_t unknown;
+    MultiplayerScope worst_scope;
+};
+
+/* Summarize checked/enabled mods' multiplayer compatibility.
+ * Worst-scope precedence: AllPlayers > SoloOnly > ClientOnly > Unknown. */
+inline CoopLoadoutSummary summarize_coop_loadout(
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* enabled = nullptr
+) {
+    CoopLoadoutSummary out{};
+    out.worst_scope = MultiplayerScope::Unknown;
+    if (!mods || count == 0u)
+        return out;
+    for (size_t i = 0; i < count; ++i) {
+        const bool is_on = enabled ? (enabled[i] != 0u) : mods[i].enabled;
+        if (!is_on)
+            continue;
+        ++out.total_enabled;
+        switch (mods[i].mp_scope) {
+        case MultiplayerScope::ClientOnly: ++out.client_only; break;
+        case MultiplayerScope::AllPlayers: ++out.all_players; break;
+        case MultiplayerScope::SoloOnly:   ++out.solo_only;   break;
+        case MultiplayerScope::Unknown:
+        default:                           ++out.unknown;     break;
+        }
+    }
+    if (out.all_players > 0u)
+        out.worst_scope = MultiplayerScope::AllPlayers;
+    else if (out.solo_only > 0u)
+        out.worst_scope = MultiplayerScope::SoloOnly;
+    else if (out.client_only > 0u)
+        out.worst_scope = MultiplayerScope::ClientOnly;
+    else
+        out.worst_scope = MultiplayerScope::Unknown;
+    return out;
+}
+
+inline void format_coop_loadout_summary(const CoopLoadoutSummary& s, char* out, size_t cap) {
+    if (!out || !cap)
+        return;
+    out[0] = '\0';
+    if (s.total_enabled == 0u) {
+        cstr_copy(out, cap, "Co-op Loadout: Vanilla (0 mods checked)");
+        return;
+    }
+    switch (s.worst_scope) {
+    case MultiplayerScope::AllPlayers:
+        cstr_copy(out, cap, "Co-op Loadout: All Players must match (");
+        break;
+    case MultiplayerScope::SoloOnly:
+        cstr_copy(out, cap, "Co-op Loadout: Solo-only active (");
+        break;
+    case MultiplayerScope::ClientOnly:
+        cstr_copy(out, cap, "Co-op Loadout: Client-safe (");
+        break;
+    case MultiplayerScope::Unknown:
+    default:
+        cstr_copy(out, cap, "Co-op Loadout: Unverified (");
+        break;
+    }
+    bool need_comma = false;
+    auto add_part = [&](size_t n, const char* label) {
+        if (n == 0u)
+            return;
+        if (need_comma)
+            cstr_append(out, cap, ", ");
+        cstr_append_u32(out, cap, static_cast<uint32_t>(n));
+        cstr_append(out, cap, " ");
+        cstr_append(out, cap, label);
+        need_comma = true;
+    };
+    add_part(s.all_players, "all-players");
+    add_part(s.solo_only, "solo");
+    add_part(s.client_only, "client");
+    add_part(s.unknown, "unknown");
+    cstr_append(out, cap, ")");
+}
+
+inline ModListFilter next_mod_list_filter(ModListFilter f) {
+    switch (f) {
+    case ModListFilter::All:        return ModListFilter::ClientOnly;
+    case ModListFilter::ClientOnly: return ModListFilter::AllPlayers;
+    case ModListFilter::AllPlayers: return ModListFilter::SoloOnly;
+    case ModListFilter::SoloOnly:   return ModListFilter::Issues;
+    case ModListFilter::Issues:
+    default:                        return ModListFilter::All;
+    }
+}
+
+inline const char* mod_list_filter_label(ModListFilter f) {
+    switch (f) {
+    case ModListFilter::All:        return "All";
+    case ModListFilter::ClientOnly: return "Client";
+    case ModListFilter::AllPlayers: return "All Players";
+    case ModListFilter::SoloOnly:   return "Solo";
+    case ModListFilter::Issues:     return "Issues";
+    default:                        return "All";
+    }
+}
+
+inline bool mod_has_runtime_issue(const DiscoveredPlugin& p) {
+    return p.skip_reason == SkipReason::Conflict
+        || p.skip_reason == SkipReason::MissingRequirement
+        || p.skip_reason == SkipReason::MissingProvider
+        || p.skip_reason == SkipReason::UnsupportedBuild
+        || p.skip_reason == SkipReason::Cycle
+        || p.skip_reason == SkipReason::InitFailed;
+}
+
+inline bool mod_matches_filter(const DiscoveredPlugin& p, ModListFilter f, bool has_draft_issue) {
+    switch (f) {
+    case ModListFilter::All:        return true;
+    case ModListFilter::ClientOnly: return p.mp_scope == MultiplayerScope::ClientOnly;
+    case ModListFilter::AllPlayers: return p.mp_scope == MultiplayerScope::AllPlayers;
+    case ModListFilter::SoloOnly:   return p.mp_scope == MultiplayerScope::SoloOnly;
+    case ModListFilter::Issues:     return has_draft_issue || mod_has_runtime_issue(p);
+    default:                        return true;
+    }
+}
+
+/* Analyze draft conflicts or missing required dependencies for `mods[idx]`.
+ * Returns 2 on hard conflict/missing requirement (with human-readable text in `out`), 0 if clean. */
+inline uint8_t analyze_mod_draft_issue(
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* draft,
+    size_t idx,
+    char* out = nullptr,
+    size_t out_cap = 0
+) {
+    if (out && out_cap)
+        out[0] = '\0';
+    if (!mods || !draft || idx >= count || draft[idx] == 0u)
+        return 0u;
+
+    bool has_conflict = false;
+    for (size_t j = 0; j < count; ++j) {
+        if (j != idx && draft[j] != 0u && plugins_conflict(mods[idx], mods[j])) {
+            if (!has_conflict) {
+                if (out && out_cap)
+                    cstr_copy(out, out_cap, "Conflicts with: ");
+                has_conflict = true;
+            } else if (out && out_cap) {
+                cstr_append(out, out_cap, ", ");
+            }
+            if (out && out_cap)
+                cstr_append(out, out_cap, mods[j].id);
+        }
+    }
+    if (has_conflict)
+        return 2u;
+
+    const char* cursor = mods[idx].requires_list;
+    bool has_missing = false;
+    while (cursor && *cursor) {
+        if (*cursor++ != '"')
+            continue;
+        const char* start = cursor;
+        while (*cursor && *cursor != '"')
+            ++cursor;
+        if (*cursor != '"')
+            break;
+        const size_t len = static_cast<size_t>(cursor - start);
+        ++cursor;
+        if (len == 0u || len >= 64u)
+            continue;
+        char dep[64];
+        for (size_t b = 0; b < len; ++b)
+            dep[b] = start[b];
+        dep[len] = '\0';
+        bool installed = false;
+        bool satisfied = false;
+        for (size_t k = 0; k < count; ++k) {
+            if (cstr_eq(mods[k].id, dep)) {
+                installed = true;
+                satisfied = (draft[k] != 0u);
+                break;
+            }
+        }
+        if (!installed || !satisfied) {
+            if (!has_missing) {
+                if (out && out_cap)
+                    cstr_copy(out, out_cap, "Requires: ");
+                has_missing = true;
+            } else if (out && out_cap) {
+                cstr_append(out, out_cap, ", ");
+            }
+            if (out && out_cap) {
+                cstr_append(out, out_cap, dep);
+                if (!installed)
+                    cstr_append(out, out_cap, " (not installed)");
+            }
+        }
+    }
+    return has_missing ? 2u : 0u;
+}
+
+inline bool has_missing_installed_dependency(
+    const DiscoveredPlugin* mods,
+    size_t count,
+    const uint8_t* draft
+) {
+    if (!mods || !draft)
+        return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!draft[i])
+            continue;
+        const char* cursor = mods[i].requires_list;
+        while (cursor && *cursor) {
+            if (*cursor++ != '"')
+                continue;
+            const char* start = cursor;
+            while (*cursor && *cursor != '"')
+                ++cursor;
+            if (*cursor != '"')
+                break;
+            const size_t len = static_cast<size_t>(cursor - start);
+            ++cursor;
+            if (len == 0u || len >= 64u)
+                continue;
+            char dep[64];
+            for (size_t b = 0; b < len; ++b)
+                dep[b] = start[b];
+            dep[len] = '\0';
+            for (size_t k = 0; k < count; ++k) {
+                if (cstr_eq(mods[k].id, dep) && !draft[k])
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+enum class FixDepsStatus : uint8_t {
+    NoOp = 0u,
+    Resolved = 1u,
+    MissingUninstalled = 2u,
+    Conflict = 3u,
+    InvalidArg = 4u,
+};
+
+struct FixDepsResult {
+    FixDepsStatus status;
+    size_t added_count;
+};
+
+/* Atomically compute the transitive `requires` closure for checked mods in `draft[]`.
+ * Works on a temporary copy and refuses to mutate `draft[]` if any required mod is
+ * uninstalled or if the resulting selection has any symmetric conflict. */
+inline FixDepsResult resolve_missing_dependencies(
+    const DiscoveredPlugin* mods,
+    size_t count,
+    uint8_t* draft,
+    char* detail_out = nullptr,
+    size_t detail_cap = 0
+) {
+    if (detail_out && detail_cap)
+        detail_out[0] = '\0';
+    if (!draft || (count > 0u && !mods) || count > kMaxMods) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "Invalid dependency resolution request.");
+        return {FixDepsStatus::InvalidArg, 0u};
+    }
+
+    uint8_t work[kMaxMods]{};
+    for (size_t i = 0; i < count; ++i)
+        work[i] = draft[i] ? 1u : 0u;
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!work[i])
+                continue;
+            const char* cursor = mods[i].requires_list;
+            while (cursor && *cursor) {
+                if (*cursor++ != '"')
+                    continue;
+                const char* start = cursor;
+                while (*cursor && *cursor != '"')
+                    ++cursor;
+                if (*cursor != '"') {
+                    if (detail_out && detail_cap) {
+                        cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
+                        append_plugin_label(detail_out, detail_cap, mods[i]);
+                        cstr_append(detail_out, detail_cap, " has malformed requires metadata.");
+                    }
+                    return {FixDepsStatus::MissingUninstalled, 0u};
+                }
+                const size_t len = static_cast<size_t>(cursor - start);
+                ++cursor;
+                if (len == 0u || len >= 64u) {
+                    if (detail_out && detail_cap) {
+                        cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
+                        append_plugin_label(detail_out, detail_cap, mods[i]);
+                        cstr_append(detail_out, detail_cap, " has invalid dependency ID.");
+                    }
+                    return {FixDepsStatus::MissingUninstalled, 0u};
+                }
+                char dep[64];
+                for (size_t b = 0; b < len; ++b)
+                    dep[b] = start[b];
+                dep[len] = '\0';
+                size_t found_idx = count;
+                for (size_t k = 0; k < count; ++k) {
+                    if (cstr_eq(mods[k].id, dep)) {
+                        found_idx = k;
+                        break;
+                    }
+                }
+                if (found_idx >= count) {
+                    if (detail_out && detail_cap) {
+                        cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
+                        append_plugin_label(detail_out, detail_cap, mods[i]);
+                        cstr_append(detail_out, detail_cap, " requires '");
+                        cstr_append(detail_out, detail_cap, dep);
+                        cstr_append(detail_out, detail_cap, "' (not installed).");
+                    }
+                    return {FixDepsStatus::MissingUninstalled, 0u};
+                }
+                if (!work[found_idx]) {
+                    work[found_idx] = 1u;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Verify zero symmetric conflicts on the full candidate closure before mutating `draft[]`.
+    char conflict_msg[224]{};
+    const uint32_t vrc = validate_mod_choices_ex(mods, count, work, conflict_msg, sizeof(conflict_msg));
+    if (vrc == DT_MOD_ERR_CONFLICT) {
+        if (detail_out && detail_cap) {
+            cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
+            cstr_append(detail_out, detail_cap, conflict_msg);
+        }
+        return {FixDepsStatus::Conflict, 0u};
+    }
+    if (vrc != DT_MOD_OK) {
+        if (detail_out && detail_cap) {
+            cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
+            cstr_append(detail_out, detail_cap, conflict_msg[0] ? conflict_msg : "unresolved requirement.");
+        }
+        return {FixDepsStatus::MissingUninstalled, 0u};
+    }
+
+    size_t added = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        if (work[i] && !draft[i])
+            ++added;
+    }
+    if (added == 0u) {
+        if (detail_out && detail_cap)
+            cstr_copy(detail_out, detail_cap, "All required dependencies are already enabled.");
+        return {FixDepsStatus::NoOp, 0u};
+    }
+
+    if (detail_out && detail_cap) {
+        cstr_copy(detail_out, detail_cap, "Enabled ");
+        cstr_append_u32(detail_out, detail_cap, static_cast<uint32_t>(added));
+        cstr_append(detail_out, detail_cap, added == 1u ? " required dependency: " : " required dependencies: ");
+        bool first = true;
+        for (size_t i = 0; i < count; ++i) {
+            if (work[i] && !draft[i]) {
+                if (!first)
+                    cstr_append(detail_out, detail_cap, ", ");
+                cstr_append(detail_out, detail_cap, mods[i].id);
+                first = false;
+            }
+        }
+        cstr_append(detail_out, detail_cap, ". Click Apply to save.");
+    }
+    for (size_t i = 0; i < count; ++i)
+        draft[i] = work[i];
+    return {FixDepsStatus::Resolved, added};
+}
+
+struct ChainloadEntry {
+    char name[kMaxChainloadName];
+    bool enabled;
+    bool auto_discovered;
+    ChainloadEntryStatus status;
+    char detail[96];
+};
+
+inline const char* chainload_entry_status_label(ChainloadEntryStatus st) {
+    switch (st) {
+    case ChainloadEntryStatus::Loaded:   return "Loaded";
+    case ChainloadEntryStatus::Failed:   return "Failed";
+    case ChainloadEntryStatus::Pending:  return "Pending";
+    case ChainloadEntryStatus::Disabled:
+    default:                             return "Disabled";
+    }
+}
+
+/* Insert or update a chainload inventory entry (deduplicated case-insensitively by DLL name).
+ * Returns index in `entries[0..count-1]`, or `capacity` if invalid or full. */
+inline size_t upsert_chainload_entry(
+    ChainloadEntry* entries,
+    size_t& count,
+    const char* name,
+    bool enabled,
+    bool auto_discovered,
+    ChainloadEntryStatus status,
+    const char* detail = nullptr,
+    size_t capacity = kMaxChainloadInventory
+) {
+    if (!entries || !is_safe_chainload_dll(name))
+        return capacity;
+    for (size_t i = 0; i < count; ++i) {
+        if (cstr_eq_ci(entries[i].name, name)) {
+            entries[i].enabled = enabled;
+            if (auto_discovered)
+                entries[i].auto_discovered = true;
+            entries[i].status = status;
+            if (detail && detail[0])
+                cstr_copy(entries[i].detail, sizeof(entries[i].detail), detail);
+            return i;
+        }
+    }
+    if (count >= capacity)
+        return capacity;
+    ChainloadEntry& e = entries[count];
+    cstr_copy(e.name, sizeof(e.name), name);
+    e.enabled = enabled;
+    e.auto_discovered = auto_discovered;
+    e.status = status;
+    cstr_copy(e.detail, sizeof(e.detail), detail ? detail : "");
+    return count++;
+}
+
+/* Verify `# Base SHA-256: <64-hex>\n` header on dt_mods.ingame.toml and return pointer
+ * to the TOML body, or nullptr if missing, malformed, or stale against `expected_base_hash`. */
+inline const char* match_ingame_toml_base_hash(const char* ingame_text, const char* expected_base_hash) {
+    if (!ingame_text || !expected_base_hash || cstr_len(expected_base_hash) != 64u)
+        return nullptr;
+    constexpr size_t kPrefixLen = sizeof(kIngameChoiceHeader) - 1u;
+    for (size_t i = 0; i < kPrefixLen; ++i) {
+        if (ingame_text[i] != kIngameChoiceHeader[i])
+            return nullptr;
+    }
+    for (size_t i = 0; i < 64u; ++i) {
+        if (ingame_text[kPrefixLen + i] != expected_base_hash[i])
+            return nullptr;
+    }
+    const char* after = ingame_text + kPrefixLen + 64u;
+    if (*after == '\r')
+        ++after;
+    if (*after != '\n')
+        return nullptr;
+    return after + 1u;
+}
+
+/* Parse `[chainload]` overrides from a base-hash-verified `dt_mods.ingame.toml` buffer.
+ * Returns true if the base hash matched and overrides were applied; false if stale/invalid. */
+inline bool parse_ingame_toml_chainload(
+    const char* ingame_text,
+    const char* expected_base_hash,
+    ChainloadList& chainloads
+) {
+    const char* body = match_ingame_toml_base_hash(ingame_text, expected_base_hash);
+    if (!body)
+        return false;
+    parse_dt_mods_toml(body, nullptr, 0u, &chainloads, nullptr);
+    return true;
+}
+
+/* Serialize base-hash-bound `dt_mods.ingame.toml` containing `[enabled]` mod choices and
+ * optional `[chainload]` overrides without modifying desktop-owned `dt_mods.toml`. */
+inline bool serialize_ingame_toml(
+    const char* base_hash,
+    const DiscoveredPlugin* mods,
+    size_t mod_count,
+    const uint8_t* mod_enabled,
+    const ChainloadEntry* chainloads,
+    size_t chainload_count,
+    const uint8_t* chainload_enabled,
+    char* out,
+    size_t out_cap
+) {
+    if (!base_hash || cstr_len(base_hash) != 64u || !out || !out_cap)
+        return false;
+    if (mod_count > 0u && (!mods || !mod_enabled))
+        return false;
+    if (chainload_count > 0u && (!chainloads || !chainload_enabled))
+        return false;
+    out[0] = '\0';
+    bool fit = cstr_append(out, out_cap, kIngameChoiceHeader)
+            && cstr_append(out, out_cap, base_hash)
+            && cstr_append(out, out_cap, "\n[enabled]\n");
+    for (size_t i = 0; i < mod_count && fit; ++i) {
+        fit = cstr_append(out, out_cap, "\"")
+           && cstr_append(out, out_cap, mods[i].id)
+           && cstr_append(out, out_cap, mod_enabled[i] ? "\" = true\n" : "\" = false\n");
+    }
+    if (chainload_count > 0u && fit) {
+        fit = cstr_append(out, out_cap, "\n[chainload]\n");
+        for (size_t i = 0; i < chainload_count && fit; ++i) {
+            if (!is_safe_chainload_dll(chainloads[i].name))
+                continue;
+            fit = cstr_append(out, out_cap, "\"")
+               && cstr_append(out, out_cap, chainloads[i].name)
+               && cstr_append(out, out_cap, chainload_enabled[i] ? "\" = true\n" : "\" = false\n");
+        }
+    }
+    if (!fit)
+        out[0] = '\0';
+    return fit;
+}
+
+inline bool is_zip_filename(const char* name) {
+    if (!name || !name[0])
+        return false;
+    const size_t n = cstr_len(name);
+    if (n < 5u)
+        return false;
+    return cstr_eq_ci(name + (n - 4u), ".zip");
+}
+
+inline const char* skip_reason_token(SkipReason r) {
+    switch (r) {
+    case SkipReason::None:               return "none";
+    case SkipReason::Disabled:           return "disabled";
+    case SkipReason::UnsupportedBuild:   return "unsupported_build";
+    case SkipReason::Conflict:           return "conflict";
+    case SkipReason::MissingRequirement: return "missing_requirement";
+    case SkipReason::Cycle:              return "cycle";
+    case SkipReason::InitFailed:         return "init_failed";
+    case SkipReason::MissingProvider:    return "missing_provider";
+    default:                             return "unknown";
+    }
+}
+
+inline bool is_hex_sha256(const char* s) {
+    if (!s)
+        return false;
+    for (size_t i = 0; i < 64u; ++i) {
+        const char c = s[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex)
+            return false;
+    }
+    return s[64u] == '\0';
+}
+
+/* Reject filesystem paths, drive prefixes, and 15+ digit numeric account IDs (e.g. Steam64) from diagnostics output. */
+inline bool is_privacy_safe_token(const char* s) {
+    if (!s || !s[0])
+        return false;
+    size_t digits_run = 0u;
+    for (size_t i = 0; s[i]; ++i) {
+        const char c = s[i];
+        if (c == '\\' || c == '/' || c == ':' || c == '\r' || c == '\n')
+            return false;
+        if (c >= '0' && c <= '9') {
+            ++digits_run;
+            if (digits_run >= 15u)
+                return false;
+        } else {
+            digits_run = 0u;
+        }
+    }
+    return true;
+}
+
+struct DiagnosticsSnapshot {
+    const char* host_version;
+    const char* build_id;
+    const char* exe_sha256;
+    int32_t active_hotkey_vk;
+    bool builtin_mods_menu_enabled;
+    bool ui_hooks_installed;
+    bool ep_bounced;
+    uint32_t unextracted_zip_count;
+    size_t call_hook_count;
+    size_t jump_hook_count;
+    size_t sdl_hook_count;
+    size_t patch_count;
+    size_t graphics_row_count;
+    size_t mod_settings_count;
+    size_t service_count;
+    size_t post_init_count;
+    const DiscoveredPlugin* mods;
+    size_t mod_count;
+    const ChainloadEntry* chainloads;
+    size_t chainload_count;
+};
+
+/* Format a bounded, privacy-scrubbed `dt_diagnostics.txt` report.
+ * Never emits full filesystem paths, drive letters, usernames, or Steam account IDs. */
+inline size_t format_diagnostics_report(
+    const DiagnosticsSnapshot& snap,
+    char* out,
+    size_t out_cap
+) {
+    if (!out || !out_cap)
+        return 0u;
+    out[0] = '\0';
+
+    auto put = [&](const char* s) { cstr_append(out, out_cap, s); };
+    auto put_u32 = [&](uint32_t v) { cstr_append_u32(out, out_cap, v); };
+
+    put("Dirt Town Native Mod Loader Diagnostics Report\n");
+    put("==============================================\n");
+    put("host_version: ");
+    put((snap.host_version && is_privacy_safe_token(snap.host_version)) ? snap.host_version : kHostVersion);
+    put("\nbuild_id: ");
+    put((snap.build_id && is_privacy_safe_token(snap.build_id)) ? snap.build_id : "unknown");
+    put("\nexe_sha256: ");
+    put(is_hex_sha256(snap.exe_sha256) ? snap.exe_sha256 : "unavailable");
+    put("\nmods_menu_enabled: ");
+    put(snap.builtin_mods_menu_enabled ? "true" : "false");
+    put("\nui_hooks_installed: ");
+    put(snap.ui_hooks_installed ? "true" : "false");
+    put("\nactive_hotkey: ");
+    put(hotkey_vk_label(snap.active_hotkey_vk));
+    put("\nep_bounced: ");
+    put(snap.ep_bounced ? "true" : "false");
+    put("\nunextracted_zips_in_mod_roots: ");
+    put_u32(snap.unextracted_zip_count);
+    put("\nhooks: call=");
+    put_u32(static_cast<uint32_t>(snap.call_hook_count));
+    put(" jump=");
+    put_u32(static_cast<uint32_t>(snap.jump_hook_count));
+    put(" sdl=");
+    put_u32(static_cast<uint32_t>(snap.sdl_hook_count));
+    put(" patch=");
+    put_u32(static_cast<uint32_t>(snap.patch_count));
+    put(" gfx_rows=");
+    put_u32(static_cast<uint32_t>(snap.graphics_row_count));
+    put(" mod_settings=");
+    put_u32(static_cast<uint32_t>(snap.mod_settings_count));
+    put(" services=");
+    put_u32(static_cast<uint32_t>(snap.service_count));
+    put(" post_init=");
+    put_u32(static_cast<uint32_t>(snap.post_init_count));
+
+    const CoopLoadoutSummary coop = summarize_coop_loadout(snap.mods, snap.mod_count, nullptr);
+    put("\ncoop_loadout: worst=");
+    put(multiplayer_scope_token(coop.worst_scope));
+    put(" enabled=");
+    put_u32(static_cast<uint32_t>(coop.total_enabled));
+    put(" client=");
+    put_u32(static_cast<uint32_t>(coop.client_only));
+    put(" all_players=");
+    put_u32(static_cast<uint32_t>(coop.all_players));
+    put(" solo=");
+    put_u32(static_cast<uint32_t>(coop.solo_only));
+    put(" unknown=");
+    put_u32(static_cast<uint32_t>(coop.unknown));
+
+    put("\n\n[chainload] (");
+    put_u32(static_cast<uint32_t>(snap.chainload_count));
+    put(")\n");
+    if (snap.chainload_count == 0u || !snap.chainloads) {
+        put("  (none)\n");
+    } else {
+        for (size_t i = 0; i < snap.chainload_count; ++i) {
+            const ChainloadEntry& c = snap.chainloads[i];
+            if (!is_safe_chainload_dll(c.name))
+                continue;
+            put("  - ");
+            put(c.name);
+            put(" | source=");
+            put(c.auto_discovered ? "auto" : "config");
+            put(" | enabled=");
+            put(c.enabled ? "true" : "false");
+            put(" | state=");
+            put(chainload_entry_status_label(c.status));
+            if (c.detail[0] && is_privacy_safe_token(c.detail)) {
+                put(" | detail=");
+                put(c.detail);
+            }
+            put("\n");
+        }
+    }
+
+    put("\n[plugins] (");
+    put_u32(static_cast<uint32_t>(snap.mod_count));
+    put(")\n");
+    if (snap.mod_count == 0u || !snap.mods) {
+        put("  (none)\n");
+    } else {
+        for (size_t i = 0; i < snap.mod_count; ++i) {
+            const DiscoveredPlugin& p = snap.mods[i];
+            if (!is_safe_segment(p.id))
+                continue;
+            put("  - ");
+            put(p.id);
+            put(" | root=");
+            put(plugin_root_dirname(p.root));
+            put(" | mp=");
+            put(multiplayer_scope_token(p.mp_scope));
+            put(" | enabled=");
+            put(p.enabled ? "true" : "false");
+            put(" | loaded=");
+            put(p.runtime_active ? "true" : "false");
+            put(" | skip=");
+            put(skip_reason_token(p.skip_reason));
+            if (p.requires_csv[0] && is_privacy_safe_token(p.requires_csv)) {
+                put(" | requires=");
+                put(p.requires_csv);
+            }
+            if (p.conflicts_csv[0] && is_privacy_safe_token(p.conflicts_csv)) {
+                put(" | conflicts=");
+                put(p.conflicts_csv);
+            }
+            if (p.skip_reason == SkipReason::MissingProvider && is_safe_segment(p.skip_detail)) {
+                put(" | missing_provider=");
+                put(p.skip_detail);
+            } else if (p.skip_detail[0] && is_privacy_safe_token(p.skip_detail)) {
+                put(" | detail=");
+                put(p.skip_detail);
+            }
+            put("\n");
+        }
+    }
+    return cstr_len(out);
 }
 
 } // namespace dt_host
