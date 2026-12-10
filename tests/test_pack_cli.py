@@ -120,7 +120,7 @@ def _make_fake_kit(kit_dir: Path) -> Path:
 class TestOpenGuiForwarding(unittest.TestCase):
     def test_open_forwards_multiple_paths_to_run_gui(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-open-cli-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             p1 = root / "friday.dtpack.zip"
             p2 = root / "friends.dtpreset.json"
             with patch.object(loader_main, "run_gui", return_value=0) as mock_gui:
@@ -136,7 +136,7 @@ class TestOpenGuiForwarding(unittest.TestCase):
 
     def test_open_repeatable_flag_flattens_paths(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-open-rep-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             p1 = root / "first.dtpack.zip"
             p2 = root / "second.zip"
             with patch.object(loader_main, "run_gui", return_value=0) as mock_gui:
@@ -154,7 +154,7 @@ class TestOpenGuiForwarding(unittest.TestCase):
 
     def test_default_launch_without_open_passes_empty_initial_paths(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-open-none-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             with patch.object(loader_main, "run_gui", return_value=0) as mock_gui:
                 rc = loader_main.main([
                     "--kit", str(root / "kit"),
@@ -357,7 +357,7 @@ class TestPackCliEndToEnd(unittest.TestCase):
 
     def test_pack_subcommand_help(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-pack-help-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             for args in (
                 ("pack", "--help"),
                 ("pack", "export", "--help"),
@@ -370,7 +370,7 @@ class TestPackCliEndToEnd(unittest.TestCase):
 
     def test_pack_export_zip_preset_code_profile_and_media_flag(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-pack-export-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             kit_dir = _make_fake_kit(root / "kit")
             data_dir = root / "src_data"
             game_dir = _make_fake_game(root / "steamapps", build_id="27184849")
@@ -537,7 +537,7 @@ class TestPackCliEndToEnd(unittest.TestCase):
 
     def test_pack_inspect_text_and_json_with_statuses_dll_and_build_mismatch(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-pack-inspect-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             kit_dir = _make_fake_kit(root / "kit")
             src_data = root / "src_data"
             dst_data = root / "dst_data"
@@ -671,7 +671,7 @@ class TestPackCliEndToEnd(unittest.TestCase):
 
     def test_pack_import_zip_preset_code_flags_configs_and_apply(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-pack-import-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             kit_dir = _make_fake_kit(root / "kit")
             src_data = root / "src_data"
             dst_data = root / "dst_data"
@@ -851,7 +851,7 @@ class TestPackCliEndToEnd(unittest.TestCase):
 
     def test_import_command_auto_routes_pack_vs_single_mod_zip(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dt-import-route-") as td:
-            root = Path(td)
+            root = Path(td).resolve()
             kit_dir = _make_fake_kit(root / "kit")
             src_data = root / "src_data"
             dst_data = root / "dst_data"
