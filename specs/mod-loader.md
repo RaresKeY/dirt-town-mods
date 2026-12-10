@@ -121,6 +121,13 @@ The loader hashes the complete DLL and checks its offline first-party catalog on
 - The Tk dialog used by Windows Portable opens at the measured height of its wrapped warning and DLL details. Its footer keeps **Cancel** and the confirmation button visible at high display scaling and after resizing. Scroll the content pane to inspect details when space is limited.
 - CLI commands (`loader/main.py`) remain strictly non-interactive: they print clear third-party DLL trust warning lines on `import`, `pack import`, `apply`, and `profile load --game` without ever blocking on `stdin`.
 
+- [ ] Ship default trust for the STRATA MG190 Motor Grader and its companion
+  Vehicle Framework build. Pin the full SHA-256 hashes of `motor_grader.dll`
+  and `vehicle_framework.dll` from the verified release archives in the offline
+  first-party catalog shipped with each loader distribution. With no saved
+  trust acknowledgments, verify that ZIP import, modpack preview, and Apply
+  recognize those builds and still warn for an unrecognized hash.
+
 ### 11. UI, Portable Windows Bundle, CLI & Privacy-Scrubbed Diagnostics
 - CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `health`, `apply`/`install` with repeatable `--mod`/`--order`/`--chainload`/`--chainload-mods-dir` and `--profile-dir`/`--no-survival`/`--no-save-backup`, `uninstall`/`restore` with `--no-save-backup`/`--restore-vanilla-saves`, `saves status|backup|restore`, `profile list|save|load|delete`, `order`, `export-diagnostics`, `--smoke-test`).
 - Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation, automatically uncheck mutually exclusive conflicting mods, and provide an **"Export diagnostics…"** button backed by [loader/diagnostics.py](../loader/diagnostics.py) that saves a 100% offline, privacy-scrubbed support ZIP (`SUMMARY.txt`, `environment.json`, `game_and_mods.json`, `REDACTION_REPORT.txt`, scrubbed `dt_*.toml`, `dt_mods.ingame.toml`, `dt_overlays/*.toml`, and `SettingsDir()` plugin `settings.*.toml` configs, plus scrubbed runtime/crash logs) including mod kinds, `shaders_procedural/*.dxil`, `vehicles_baked.dtbak`, `*.qh4m`, declared `assets` presence, missing DLSS/FSR vendor DLL findings, branch status, and health issues after passing a built-in zero-PII self-audit that strictly redacts `%APPDATA%` paths and numeric Steam account IDs (never bundling saves, Steam account files, screenshots, or vendor DLLs).
