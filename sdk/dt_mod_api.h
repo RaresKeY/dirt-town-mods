@@ -195,6 +195,35 @@ typedef struct DtHostApi {
     );
     bool (*is_mod_settings_open)(void);
     void (*set_mod_settings_open)(uint8_t open);
+
+    /* Optional ABI v1 tail (after set_mod_settings_open). Check DT_HOST_HAS_FIELD before using it.
+     * Read-only embedded build commit ID (12-hex string extracted from .rdata, or "" if absent)
+     * plus fail-closed unique-match AOB and .rdata string-xref scanners for build-tolerant plugins. */
+    const char* exe_commit_id;
+
+    /* Fail-closed unique-match byte pattern scanner within a named PE section (e.g. ".text", ".rdata").
+     * mask == NULL requires exact match on every byte; otherwise mask[i] == 0 treats byte i as a wildcard
+     * and non-zero requires an exact byte match.
+     * Returns DT_MOD_OK iff exactly 1 match exists (writing its RVA to *out_rva),
+     * DT_MOD_ERR_BYTES_MISMATCH on 0 matches, and DT_MOD_ERR_CONFLICT on >=2 matches. */
+    uint32_t (*find_pattern)(
+        const char* section_name,
+        const uint8_t* bytes,
+        const uint8_t* mask,
+        size_t length,
+        uint32_t* out_rva
+    );
+
+    /* Fail-closed unique-match .rdata NUL-terminated string + .text RIP-relative LEA xref resolver.
+     * Finds a unique NUL-terminated ASCII literal in .rdata and a unique 7-byte RIP-relative LEA
+     * (48 8D ?? disp32 or 4C 8D ?? disp32) referencing it in .text.
+     * Returns DT_MOD_OK iff both the string and xref match uniquely, DT_MOD_ERR_BYTES_MISMATCH on
+     * 0 hits, and DT_MOD_ERR_CONFLICT on >=2 hits. */
+    uint32_t (*find_rdata_string_xref)(
+        const char* ascii_literal,
+        uint32_t* out_ins_rva,
+        uint32_t* out_str_rva
+    );
 } DtHostApi;
 
 #undef DT_ENUM_U32

@@ -193,6 +193,10 @@ constexpr const char* kVersionNames[17] = {
     "VerQueryValueW",
 };
 
+constexpr uint32_t kGraphicsTailCall27267753Rva = 0x1222C57u;
+constexpr uint32_t kGraphicsTailTarget27267753Rva = 0x124E650u;
+constexpr uint32_t kGraphicsRowHeightOff27267753 = 0xBCu;
+
 constexpr uint32_t kGraphicsTailCall27184849Rva = 0x12D99E7u;
 constexpr uint32_t kGraphicsTailTarget27184849Rva = 0x130A2A0u;
 constexpr uint32_t kGraphicsRowHeightOff27184849 = 0xC4u;
@@ -246,6 +250,21 @@ struct ModSettingsBuildTable {
     uint32_t dummy;
 };
 
+constexpr ModSettingsBuildTable kModSettings27267753 = {
+    0x174E670u,
+    {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u},
+    0x11E564Eu, 0x171B080u,
+    0x11BE564u, 0x124BE60u,
+    0x20ED858u,
+    0x171B150u, 0x171B170u, 0x171BCB0u, 0x1715D70u,
+    0x1225B40u, 0x124CF30u,
+    0x12211D0u, 0x173CAD0u, 0x17493F0u,
+    0x124AF80u, 0x124BE40u, 0x1225CF0u, 0x124D990u,
+    0x1715B80u,
+    0x17BB8E0u, 0x17120A0u, 0x1715D10u, 0x17751A0u,
+    0x1775090u, 0x178A9C0u, 0x1712640u, 0x17AB450u,
+};
+
 constexpr ModSettingsBuildTable kModSettings27184849 = {
     0x18152F0u,
     {0x7BF612u, 0x7CB05Au, 0x82FF5Eu, 0x842363u},
@@ -285,6 +304,7 @@ bool g_ep_hooked = false;
 uintptr_t g_exe_base = 0;
 uint32_t g_exe_image_size = 0;
 char g_exe_sha256[65]{};
+char g_exe_commit_id[16]{};
 char g_build_id[32]{};
 char g_game_dir[kMaxPath]{};
 char16_t g_game_dir_w[kMaxPath]{};
@@ -696,7 +716,7 @@ uint32_t api_hook_call(uint32_t call_rva, uint32_t expected_target_rva, void* re
         if (matches_stock) {
             prev_target = reinterpret_cast<void*>(exp_target);
         } else {
-            const bool known_build = g_build_id[0] != '\0' && !cstr_eq(g_build_id, "unknown");
+            const bool known_build = is_known_build_id(g_build_id);
             const uintptr_t slab_lo = reinterpret_cast<uintptr_t>(g_trampoline_slab);
             const bool in_own_slab = g_trampoline_slab != nullptr
                 && cur_target >= slab_lo && cur_target < slab_lo + kTrampolineCapacity;
@@ -879,6 +899,7 @@ uint32_t api_hook_jump(uint32_t site_rva, const uint8_t* expected, size_t len, v
 }
 
 extern "C" void dt_host_graphics_row_trampoline();
+extern "C" void dt_host_graphics_row_trampoline_rbx();
 extern "C" void* dt_host_stock_graphics_tail = nullptr;
 
 void rollback_plugin_transaction() {
@@ -914,53 +935,58 @@ void rollback_plugin_transaction() {
 }
 
 bool find_pe_section(const char* sec_name, uint32_t& out_va, uint32_t& out_size) {
-    out_va = 0;
-    out_size = 0;
+    return find_pe_section_in_image(
+        reinterpret_cast<const uint8_t*>(g_exe_base), g_exe_image_size, sec_name, out_va, out_size
+    );
+}
+
+uint32_t api_find_pattern(
+    const char* section_name,
+    const uint8_t* bytes,
+    const uint8_t* mask,
+    size_t length,
+    uint32_t* out_rva
+) {
+    if (!out_rva)
+        return DT_MOD_ERR_INVALID_ARG;
+    *out_rva = 0u;
+    if (!section_name || !section_name[0] || cstr_len(section_name) > 8u || !bytes || length == 0u)
+        return DT_MOD_ERR_INVALID_ARG;
+    uint32_t sec_va = 0u, sec_sz = 0u;
+    if (!find_pe_section(section_name, sec_va, sec_sz))
+        return DT_MOD_ERR_BYTES_MISMATCH;
     const auto* base = reinterpret_cast<const uint8_t*>(g_exe_base);
-    if (!base || g_exe_image_size < 0x200u)
-        return false;
-    uint32_t pe_off = 0;
-    memcpy(&pe_off, base + 0x3C, 4);
-    if (pe_off + 24u > g_exe_image_size)
-        return false;
-    uint16_t num_sections = 0;
-    uint16_t opt_size = 0;
-    memcpy(&num_sections, base + pe_off + 6u, 2);
-    memcpy(&opt_size, base + pe_off + 20u, 2);
-    const size_t sec_table = static_cast<size_t>(pe_off) + 24u + opt_size;
-    if (sec_table + static_cast<size_t>(num_sections) * 40u > g_exe_image_size)
-        return false;
-    const size_t want_len = cstr_len(sec_name);
-    for (uint16_t i = 0; i < num_sections; ++i) {
-        const uint8_t* sh = base + sec_table + static_cast<size_t>(i) * 40u;
-        bool match = true;
-        for (size_t k = 0; k < 8u; ++k) {
-            const char c = (k < want_len) ? sec_name[k] : '\0';
-            if (static_cast<char>(sh[k]) != c) {
-                match = false;
-                break;
-            }
-        }
-        if (!match)
-            continue;
-        uint32_t vsize = 0, vaddr = 0;
-        memcpy(&vsize, sh + 8u, 4);
-        memcpy(&vaddr, sh + 12u, 4);
-        if (vaddr >= g_exe_image_size)
-            return false;
-        if (vsize > g_exe_image_size - vaddr)
-            vsize = g_exe_image_size - vaddr;
-        out_va = vaddr;
-        out_size = vsize;
-        return true;
-    }
-    return false;
+    return find_unique_pattern_in_region(base + sec_va, sec_sz, sec_va, bytes, mask, length, out_rva);
+}
+
+uint32_t api_find_rdata_string_xref(
+    const char* ascii_literal,
+    uint32_t* out_ins_rva,
+    uint32_t* out_str_rva
+) {
+    if (out_ins_rva)
+        *out_ins_rva = 0u;
+    if (out_str_rva)
+        *out_str_rva = 0u;
+    if (!ascii_literal || !ascii_literal[0] || (!out_ins_rva && !out_str_rva))
+        return DT_MOD_ERR_INVALID_ARG;
+    uint32_t text_va = 0u, text_sz = 0u, rdata_va = 0u, rdata_sz = 0u;
+    if (!find_pe_section(".text", text_va, text_sz) || !find_pe_section(".rdata", rdata_va, rdata_sz))
+        return DT_MOD_ERR_BYTES_MISMATCH;
+    const auto* base = reinterpret_cast<const uint8_t*>(g_exe_base);
+    return find_unique_rdata_string_xref(
+        base + text_va, text_sz, text_va,
+        base + rdata_va, rdata_sz, rdata_va,
+        ascii_literal, out_ins_rva, out_str_rva
+    );
 }
 
 /* Forwards-compatible fail-closed scanner for the Settings -> Graphics tail call on unknown builds.
- * Anchors on unique "\0Mirrors\0" in .rdata and unique "E8 rel32; 48 8D 0D disp32" referencing it. */
+ * Anchors on unique "\0Mirrors\0" in .rdata and unique "E8 rel32; 48 8D 0D disp32" referencing it,
+ * and classifies the preceding `movl %eax, disp8(%rsi|%rbx)` instruction to select the safe trampoline. */
 bool scan_graphics_tail_hook(uint32_t& out_call_rva, uint32_t& out_target_rva,
-                             uint32_t& out_row_off, bool& out_indirect) {
+                             uint32_t& out_row_off, bool& out_indirect, bool& out_use_rbx) {
+    out_use_rbx = false;
     uint32_t text_va = 0, text_sz = 0, rdata_va = 0, rdata_sz = 0;
     if (!find_pe_section(".text", text_va, text_sz) || !find_pe_section(".rdata", rdata_va, rdata_sz))
         return false;
@@ -1006,6 +1032,10 @@ bool scan_graphics_tail_hook(uint32_t& out_call_rva, uint32_t& out_target_rva,
     if (call_hits != 1u)
         return false;
 
+    bool use_rbx = false;
+    if (call_rva < text_va + 3u || !detect_graphics_settings_reg(base + call_rva - 3u, use_rbx))
+        return false;
+
     // Look within 96 bytes after lea rcx, ["Mirrors"] for:
     //   48 8B 84 24 <u32 ptr_slot>  (mov rax, [rsp+ptr_slot])
     //   C4 E3 79 21 00 10           (vinsertps $0x10, (%rax), %xmm0, %xmm0)
@@ -1023,6 +1053,7 @@ bool scan_graphics_tail_hook(uint32_t& out_call_rva, uint32_t& out_target_rva,
                 out_target_rva = target_rva;
                 out_row_off = slot_off;
                 out_indirect = true;
+                out_use_rbx = use_rbx;
                 return true;
             }
         }
@@ -1042,28 +1073,43 @@ uint32_t api_register_graphics_row(DtGraphicsRowFn cb, void* user_data) {
         uint32_t target_rva = 0;
         uint32_t row_off = 0;
         bool indirect = false;
-        if (cstr_eq(g_build_id, "27184849")) {
+        bool use_rbx = false;
+        if (cstr_eq(g_build_id, "27267753")) {
+            call_rva = kGraphicsTailCall27267753Rva;
+            target_rva = kGraphicsTailTarget27267753Rva;
+            row_off = kGraphicsRowHeightOff27267753;
+            indirect = false;
+            use_rbx = true;
+        } else if (cstr_eq(g_build_id, "27184849")) {
             call_rva = kGraphicsTailCall27184849Rva;
             target_rva = kGraphicsTailTarget27184849Rva;
             row_off = kGraphicsRowHeightOff27184849;
             indirect = false;
+            use_rbx = false;
         } else if (cstr_eq(g_build_id, "27140130")) {
             call_rva = kGraphicsTailCall27140130Rva;
             target_rva = kGraphicsTailTarget27140130Rva;
             row_off = kGraphicsRowHeightOff27140130;
             indirect = false;
-        } else if (scan_graphics_tail_hook(call_rva, target_rva, row_off, indirect)) {
-            host_log(DT_LOG_INFO, "host", "Resolved Settings -> Graphics tail hook via signature fallback on unknown build");
+            use_rbx = false;
+        } else if (scan_graphics_tail_hook(call_rva, target_rva, row_off, indirect, use_rbx)) {
+            host_log(DT_LOG_INFO, "host",
+                     use_rbx
+                         ? "Resolved Settings -> Graphics tail hook via signature fallback on unknown build (RBX)"
+                         : "Resolved Settings -> Graphics tail hook via signature fallback on unknown build (RSI)");
         } else {
             host_log(DT_LOG_WARN, "host", "Unsupported build for register_graphics_row (signature scan did not uniquely match)");
             return DT_MOD_ERR_UNSUPPORTED_BUILD;
         }
         g_graphics_row_height_off = row_off;
         g_graphics_row_height_indirect = indirect;
+        void* trampoline = use_rbx
+            ? reinterpret_cast<void*>(&dt_host_graphics_row_trampoline_rbx)
+            : reinterpret_cast<void*>(&dt_host_graphics_row_trampoline);
         const uint32_t rc = api_hook_call(
             call_rva,
             target_rva,
-            reinterpret_cast<void*>(&dt_host_graphics_row_trampoline),
+            trampoline,
             &dt_host_stock_graphics_tail
         );
         if (rc != DT_MOD_OK)
@@ -1144,12 +1190,25 @@ bool is_game_foreground() {
     return true;
 }
 
+void host_set_suppress_trust_warning(bool suppress) {
+    g_ui_config.suppress_trust_warning = suppress;
+    g_mods_menu.suppress_trust_warning = suppress;
+    uint8_t cur_mods[kMaxMods]{};
+    for (size_t i = 0; i < g_plugin_count && i < kMaxMods; ++i)
+        cur_mods[i] = g_plugins[i].enabled ? 1u : 0u;
+    uint8_t cur_chain[kMaxChainloadInventory]{};
+    for (size_t i = 0; i < g_chainload_entry_count && i < kMaxChainloadInventory; ++i)
+        cur_chain[i] = g_chainload_entries[i].enabled ? 1u : 0u;
+    save_ingame_config(cur_mods, g_plugin_count, cur_chain, g_chainload_entry_count, nullptr, 0u);
+}
+
 dt_host_ui::ModsMenuCallbacks host_mods_menu_callbacks() {
     return {
         is_game_foreground,
         close_mod_settings_only,
         save_ingame_config,
         export_diagnostics_file,
+        host_set_suppress_trust_warning,
     };
 }
 
@@ -1274,7 +1333,7 @@ void mod_settings_title_hook(float offset, float spacing) {
     if (!ui.paper_button || !ui.same_line)
         return;
     if (g_mods_menu.ready) {
-        if (ui.paper_button("MODS", 0u, 0u, 1.1f, nullptr)) {
+        if (ui.paper_button(title_mods_button_label(g_build_id), 0u, 0u, 1.1f, nullptr)) {
             if (g_mods_menu.open) {
                 dt_host_ui::close_mods_menu_discard(
                     g_mods_menu, g_plugins, g_plugin_count,
@@ -1358,7 +1417,9 @@ uint32_t ensure_host_ui_hooks_installed() {
         return DT_MOD_OK;
 
     const ModSettingsBuildTable* tbl = nullptr;
-    if (cstr_eq(g_build_id, "27184849"))
+    if (cstr_eq(g_build_id, "27267753"))
+        tbl = &kModSettings27267753;
+    else if (cstr_eq(g_build_id, "27184849"))
         tbl = &kModSettings27184849;
     else if (cstr_eq(g_build_id, "27140130"))
         tbl = &kModSettings27140130;
@@ -1738,7 +1799,8 @@ uint32_t save_ingame_config(
             current_hash,
             g_plugins, mod_count, mod_enabled,
             g_chainload_entries, chain_count, chain_enabled,
-            g_ingame_config_buffer, sizeof(g_ingame_config_buffer))) {
+            g_ingame_config_buffer, sizeof(g_ingame_config_buffer),
+            g_ui_config.suppress_trust_warning)) {
         if (detail_out && detail_cap)
             cstr_copy(detail_out, detail_cap, "In-game configuration exceeded 64 KiB buffer limit.");
         return DT_MOD_ERR_LIMIT_REACHED;
@@ -1780,6 +1842,7 @@ bool export_diagnostics_file(char* detail_out, size_t detail_cap) {
     snap.host_version = kHostVersion;
     snap.build_id = g_build_id;
     snap.exe_sha256 = g_exe_sha256;
+    snap.exe_commit_id = g_exe_commit_id;
     snap.active_hotkey_vk = g_mods_menu.hotkey_vk;
     snap.builtin_mods_menu_enabled = g_ui_config.mods_menu;
     snap.ui_hooks_installed = g_mod_settings_hooked;
@@ -1889,8 +1952,8 @@ void load_ingame_chainload_overrides() {
     if (!read_file_text_w(path, g_ingame_config_buffer, sizeof(g_ingame_config_buffer), size)
         || size == 0u || size >= sizeof(g_ingame_config_buffer) - 1u)
         return;
-    if (parse_ingame_toml_chainload(g_ingame_config_buffer, g_base_config_hash, g_chainloads))
-        host_log(DT_LOG_INFO, "host", "Applied [chainload] overrides from dt_mods.ingame.toml");
+    if (parse_ingame_toml_chainload(g_ingame_config_buffer, g_base_config_hash, g_chainloads, &g_ui_config))
+        host_log(DT_LOG_INFO, "host", "Applied [chainload]/[ui] overrides from dt_mods.ingame.toml");
 }
 
 void load_real_version_dll() {
@@ -2314,14 +2377,28 @@ uint32_t dt_host_bootstrap_phase1() {
 
     // 4. Verify running dirttown.exe hash so mismatched Steam updates safely skip pinned plugins
     //    while allowing allow_unknown_build plugins, post_init callbacks, and [chainload] DLLs.
+    g_exe_commit_id[0] = '\0';
+    {
+        uint32_t rdata_va = 0u, rdata_sz = 0u;
+        if (find_pe_section(".rdata", rdata_va, rdata_sz)) {
+            char commit_buf[13]{};
+            if (extract_embedded_commit_id(
+                    reinterpret_cast<const uint8_t*>(g_exe_base) + rdata_va, rdata_sz, commit_buf)) {
+                cstr_copy(g_exe_commit_id, sizeof(g_exe_commit_id), commit_buf);
+            }
+        }
+    }
+
     bool exe_hash_cached = false;
     if (compute_exe_sha256_cached(g_exe_path_w, g_exe_sha256, exe_hash_cached)) {
         cstr_copy(g_build_id, sizeof(g_build_id), resolve_known_build_id(g_exe_sha256));
-        char msg[176];
+        char msg[208];
         cstr_copy(msg, sizeof(msg), "dirttown.exe SHA-256=");
         cstr_append(msg, sizeof(msg), g_exe_sha256);
         cstr_append(msg, sizeof(msg), " build=");
         cstr_append(msg, sizeof(msg), g_build_id);
+        cstr_append(msg, sizeof(msg), " commit=");
+        cstr_append(msg, sizeof(msg), g_exe_commit_id[0] ? g_exe_commit_id : "unavailable");
         if (exe_hash_cached)
             cstr_append(msg, sizeof(msg), " (cached)");
         host_log(DT_LOG_INFO, "host", msg);
@@ -2687,6 +2764,9 @@ void dt_host_bootstrap_phase2() {
         api.save_mod_choices_ex = save_mod_choices_ex;
         api.is_mod_settings_open = api_is_mod_settings_open;
         api.set_mod_settings_open = api_set_mod_settings_open;
+        api.exe_commit_id = g_exe_commit_id;
+        api.find_pattern = api_find_pattern;
+        api.find_rdata_string_xref = api_find_rdata_string_xref;
 
         static char dll_u8[kMaxPath];
         if (!format_plugin_dll_path(mod_dir, p, dll_u8, sizeof(dll_u8))) {
@@ -2769,7 +2849,8 @@ void dt_host_bootstrap_phase2() {
         dt_host_ui::init_mods_menu(
             g_mods_menu, active_hotkey_vk,
             g_plugins, g_plugin_count,
-            g_chainload_entries, g_chainload_entry_count
+            g_chainload_entries, g_chainload_entry_count,
+            g_ui_config.suppress_trust_warning
         );
         char mmsg[224];
         cstr_copy(mmsg, sizeof(mmsg), "Built-in MODS menu active (Main Menu MODS, ESC Pause Menu MODS, hotkey=");

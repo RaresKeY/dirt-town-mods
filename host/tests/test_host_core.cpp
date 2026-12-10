@@ -476,9 +476,29 @@ static void test_dual_root_discovery_and_paths() {
 }
 
 static void test_unknown_build_survival() {
-    // Known vs unknown build ID resolution
+    // Known vs unknown build ID resolution (including Staging 27267753)
+    assert(cstr_eq(resolve_known_build_id(kStockBuild27267753Sha), "27267753"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27184849Sha), "27184849"));
     assert(cstr_eq(resolve_known_build_id(kStockBuild27140130Sha), "27140130"));
+    assert(is_known_build_id("27267753"));
+    assert(is_known_build_id("27184849"));
+    assert(is_known_build_id("27140130"));
+    assert(!is_known_build_id("unknown"));
+    assert(!is_known_build_id(nullptr));
+    assert(cstr_eq(title_mods_button_label("27267753"), "NATIVE MODS"));
+    assert(cstr_eq(title_mods_button_label("27184849"), "MODS"));
+    assert(cstr_eq(title_mods_button_label("27140130"), "MODS"));
+    {
+        bool use_rbx = false;
+        const uint8_t rsi_mov[3] = {0x89u, 0x46u, 0x2Cu};
+        const uint8_t rbx_mov[3] = {0x89u, 0x43u, 0x2Cu};
+        const uint8_t rdi_mov[3] = {0x89u, 0x47u, 0x2Cu};
+        const uint8_t bad_op[3] = {0x90u, 0x43u, 0x2Cu};
+        assert(detect_graphics_settings_reg(rsi_mov, use_rbx) && !use_rbx);
+        assert(detect_graphics_settings_reg(rbx_mov, use_rbx) && use_rbx);
+        assert(!detect_graphics_settings_reg(rdi_mov, use_rbx));
+        assert(!detect_graphics_settings_reg(bad_op, use_rbx));
+    }
     constexpr char kFutureUnknownSha[] = "6567e33bb70c0000000000000000000000000000000000000000000000000000";
     assert(cstr_eq(resolve_known_build_id(kFutureUnknownSha), "unknown"));
     assert(cstr_eq(resolve_known_build_id(""), "unknown"));
@@ -1079,40 +1099,47 @@ static void test_ui_config_hotkeys_and_ingame_control_supersession() {
     HostUiConfig ui{};
     assert(ui.mods_menu);
     assert(ui.hotkey == UiHotkeyMode::Auto);
+    assert(!ui.suppress_trust_warning);
 
     const char* cfg1 =
         "[ui]\n"
         "mods_menu = false # use legacy ingame-control\n"
-        "hotkey = \"f8\" # custom key\n";
+        "hotkey = \"f8\" # custom key\n"
+        "suppress_trust_warning = true\n";
     parse_dt_mods_toml(cfg1, nullptr, 0u, nullptr, &ui);
     assert(!ui.mods_menu);
     assert(ui.hotkey == UiHotkeyMode::F8);
+    assert(ui.suppress_trust_warning);
 
     const char* cfg2 =
         "[ui]\n"
         "mods_menu = true\n"
-        "hotkey = F7\n";
+        "hotkey = F7\n"
+        "suppress_trust_warning = false\n";
     parse_dt_mods_toml(cfg2, nullptr, 0u, nullptr, &ui);
     assert(ui.mods_menu);
     assert(ui.hotkey == UiHotkeyMode::F7);
+    assert(!ui.suppress_trust_warning);
 
     // Invalid values must be ignored safely, preserving prior config; single-quoted 'none' accepted.
     const char* cfg3 =
         "[ui]\n"
         "mods_menu = maybe\n"
-        "hotkey = \"f99\"\n";
+        "hotkey = \"f99\"\n"
+        "suppress_trust_warning = invalid\n";
     parse_dt_mods_toml(cfg3, nullptr, 0u, nullptr, &ui);
     assert(ui.mods_menu);
     assert(ui.hotkey == UiHotkeyMode::F7);
+    assert(!ui.suppress_trust_warning);
 
     parse_dt_mods_toml("[ui]\nhotkey = 'none'\n", nullptr, 0u, nullptr, &ui);
     assert(ui.hotkey == UiHotkeyMode::None);
     parse_dt_mods_toml("[ui]\nhotkey = \"auto\"\n", nullptr, 0u, nullptr, &ui);
     assert(ui.hotkey == UiHotkeyMode::Auto);
 
-    // Auto hotkey avoidance: F6 standalone, F7 when third-party chainload DLL loaded.
+    // Auto hotkey avoidance: F6 standalone, F8 when third-party chainload DLL loaded.
     assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::Auto, false) == kVkF6);
-    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::Auto, true) == kVkF7);
+    assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::Auto, true) == kVkF8);
     assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::F6, true) == kVkF6);
     assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::F7, false) == kVkF7);
     assert(resolve_mods_menu_hotkey_vk(UiHotkeyMode::F8, false) == kVkF8);
@@ -1317,30 +1344,36 @@ static void test_ingame_toml_roundtrip_chainload_and_stale_hash() {
     assert(upsert_chainload_entry(entries, entry_count, "version.dll", true, false, ChainloadEntryStatus::Failed) == kMaxChainloadInventory);
     assert(entry_count == 3u);
 
-    // User disables foo.dll and dt_chainload_keem.dll, enables bar.dll.
+    // User disables foo.dll and dt_chainload_keem.dll, enables bar.dll, and suppresses trust warning.
     uint8_t chain_sel[3] = {0u, 1u, 0u};
     char toml_buf[1024]{};
-    assert(serialize_ingame_toml(kHashA, mods, 2, mod_sel, entries, entry_count, chain_sel, toml_buf, sizeof(toml_buf)));
+    assert(serialize_ingame_toml(kHashA, mods, 2, mod_sel, entries, entry_count, chain_sel, toml_buf, sizeof(toml_buf), true));
+    assert(std::strstr(toml_buf, "[ui]\nsuppress_trust_warning = true") != nullptr);
     assert(match_ingame_toml_base_hash(toml_buf, kHashA) != nullptr);
     assert(match_ingame_toml_base_hash(toml_buf, kHashB) == nullptr);
 
     // Simulate next launch Phase 1: base dt_mods.toml has foo=true, bar=false; ingame overrides flip them
-    // AND veto dt_chainload_keem.dll BEFORE auto_discover runs!
+    // AND veto dt_chainload_keem.dll BEFORE auto_discover runs, and apply [ui] suppress_trust_warning!
     ChainloadList chain{};
     chain.reset();
-    parse_dt_mods_toml("[chainload]\n\"foo.dll\" = true\n\"bar.dll\" = false\n", nullptr, 0u, &chain);
+    HostUiConfig ui_cfg{};
+    ui_cfg.reset();
+    parse_dt_mods_toml("[chainload]\n\"foo.dll\" = true\n\"bar.dll\" = false\n", nullptr, 0u, &chain, &ui_cfg);
     assert(chain.count == 1u && cstr_eq(chain.names[0], "foo.dll"));
     assert(chain.is_disabled("bar.dll"));
+    assert(!ui_cfg.suppress_trust_warning);
 
-    // Stale base hash MUST be rejected without mutating chain!
-    assert(!parse_ingame_toml_chainload(toml_buf, kHashB, chain));
+    // Stale base hash MUST be rejected without mutating chain or ui_cfg!
+    assert(!parse_ingame_toml_chainload(toml_buf, kHashB, chain, &ui_cfg));
     assert(chain.count == 1u && cstr_eq(chain.names[0], "foo.dll"));
+    assert(!ui_cfg.suppress_trust_warning);
 
     // Matching base hash applies overrides cleanly!
-    assert(parse_ingame_toml_chainload(toml_buf, kHashA, chain));
+    assert(parse_ingame_toml_chainload(toml_buf, kHashA, chain, &ui_cfg));
     assert(chain.count == 1u && cstr_eq(chain.names[0], "bar.dll"));
     assert(chain.is_disabled("foo.dll"));
     assert(chain.is_disabled("dt_chainload_keem.dll"));
+    assert(ui_cfg.suppress_trust_warning);
     // Auto-discovery MUST respect the persisted in-game veto for dt_chainload_keem.dll!
     assert(!chain.add_auto_discovered("dt_chainload_keem.dll"));
     assert(chain.add_auto_discovered("dt_chainload_other.dll"));
@@ -1402,9 +1435,10 @@ static void test_diagnostics_report_completeness_and_privacy() {
 
     DiagnosticsSnapshot snap{};
     snap.host_version = kHostVersion;
-    snap.build_id = "27184849";
-    snap.exe_sha256 = kStockBuild27184849Sha;
-    snap.active_hotkey_vk = kVkF7;
+    snap.build_id = "27267753";
+    snap.exe_sha256 = kStockBuild27267753Sha;
+    snap.exe_commit_id = "48a77946f76f";
+    snap.active_hotkey_vk = kVkF8;
     snap.builtin_mods_menu_enabled = true;
     snap.ui_hooks_installed = true;
     snap.ep_bounced = true;
@@ -1428,9 +1462,10 @@ static void test_diagnostics_report_completeness_and_privacy() {
 
     // Completeness assertions.
     assert(std::strstr(report, "host_version: 0.6.1") != nullptr);
-    assert(std::strstr(report, "build_id: 27184849") != nullptr);
-    assert(std::strstr(report, kStockBuild27184849Sha) != nullptr);
-    assert(std::strstr(report, "active_hotkey: F7") != nullptr);
+    assert(std::strstr(report, "build_id: 27267753") != nullptr);
+    assert(std::strstr(report, kStockBuild27267753Sha) != nullptr);
+    assert(std::strstr(report, "exe_commit_id: 48a77946f76f") != nullptr);
+    assert(std::strstr(report, "active_hotkey: F8") != nullptr);
     assert(std::strstr(report, "unextracted_zips_in_mod_roots: 2") != nullptr);
     assert(std::strstr(report, "call=129 jump=49 sdl=17 patch=4") != nullptr);
     assert(std::strstr(report, "services=2 post_init=5") != nullptr);
@@ -1455,7 +1490,10 @@ static void test_diagnostics_report_completeness_and_privacy() {
     assert(!is_privacy_safe_token("/var/log/test"));
     assert(is_privacy_safe_token("nvngx_dlss.dll"));
     assert(is_hex_sha256(kStockBuild27184849Sha));
+    assert(is_hex_sha256(kStockBuild27267753Sha));
     assert(!is_hex_sha256("not-a-sha"));
+    assert(is_hex_commit_id("48a77946f76f"));
+    assert(!is_hex_commit_id("C:\\secret\\id"));
 
     std::printf("[PASS] test_diagnostics_report_completeness_and_privacy\n");
 }
@@ -1616,6 +1654,150 @@ static void test_scaled_capacity_16_chainloads_and_256_mods() {
     std::printf("[PASS] test_scaled_capacity_16_chainloads_and_256_mods\n");
 }
 
+static void test_aob_pattern_string_xref_and_commit_id() {
+    // 0. ABI v1 backwards-compatible optional tail checks.
+    static_assert(DT_HOST_API_VERSION == 1u);
+    DtHostApi api{};
+    api.struct_size = sizeof(DtHostApi);
+    assert(DT_HOST_HAS_FIELD(&api, exe_commit_id));
+    assert(DT_HOST_HAS_FIELD(&api, find_pattern));
+    assert(DT_HOST_HAS_FIELD(&api, find_rdata_string_xref));
+
+    // 1. PE section lookup on a minimal synthetic PE image.
+    uint8_t pe[0x3000]{};
+    pe[0] = 'M'; pe[1] = 'Z';
+    const uint32_t pe_off = 0x80u;
+    write_le32(pe + 0x3Cu, pe_off);
+    pe[pe_off] = 'P'; pe[pe_off + 1] = 'E';
+    const uint16_t nsec = 2u;
+    const uint16_t opt_sz = 0xF0u;
+    std::memcpy(pe + pe_off + 6u, &nsec, 2u);
+    std::memcpy(pe + pe_off + 20u, &opt_sz, 2u);
+    const size_t sh0 = pe_off + 24u + opt_sz;
+    std::memcpy(pe + sh0, ".text", 5u);
+    write_le32(pe + sh0 + 8u, 0x800u);
+    write_le32(pe + sh0 + 12u, 0x1000u);
+    const size_t sh1 = sh0 + 40u;
+    std::memcpy(pe + sh1, ".rdata", 6u);
+    write_le32(pe + sh1 + 8u, 0x800u);
+    write_le32(pe + sh1 + 12u, 0x2000u);
+
+    uint32_t sec_va = 0u, sec_sz = 0u;
+    assert(find_pe_section_in_image(pe, sizeof(pe), ".text", sec_va, sec_sz) && sec_va == 0x1000u && sec_sz == 0x800u);
+    assert(find_pe_section_in_image(pe, sizeof(pe), ".rdata", sec_va, sec_sz) && sec_va == 0x2000u && sec_sz == 0x800u);
+    assert(!find_pe_section_in_image(pe, sizeof(pe), ".missing", sec_va, sec_sz));
+    assert(!find_pe_section_in_image(pe, sizeof(pe), ".too_long_name", sec_va, sec_sz));
+
+    // 2. find_unique_pattern_in_region: exact, wildcard, 0-hit, multi-hit, invalid-arg.
+    uint8_t region[64]{};
+    // Unique sequence at +10: 48 89 5C 24 08 57
+    const uint8_t seq1[6] = {0x48u, 0x89u, 0x5Cu, 0x24u, 0x08u, 0x57u};
+    std::memcpy(region + 10u, seq1, sizeof(seq1));
+    // Duplicate sequence at +30 and +44: E8 11 22 33 44
+    const uint8_t dup[5] = {0xE8u, 0x11u, 0x22u, 0x33u, 0x44u};
+    std::memcpy(region + 30u, dup, sizeof(dup));
+    std::memcpy(region + 44u, dup, sizeof(dup));
+
+    uint32_t found_rva = 0xDEADu;
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, seq1, nullptr, sizeof(seq1), &found_rva) == DT_MOD_OK);
+    assert(found_rva == 0x100Au);
+
+    const uint8_t masked_pat[6] = {0x48u, 0x00u, 0x5Cu, 0x24u, 0xFFu, 0x57u};
+    const uint8_t mask[6] = {1u, 0u, 0xFFu, 1u, 0u, 1u};
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, masked_pat, mask, sizeof(masked_pat), &found_rva) == DT_MOD_OK);
+    assert(found_rva == 0x100Au);
+
+    const uint8_t absent[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, absent, nullptr, sizeof(absent), &found_rva) == DT_MOD_ERR_BYTES_MISMATCH);
+    assert(found_rva == 0u);
+
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, dup, nullptr, sizeof(dup), &found_rva) == DT_MOD_ERR_CONFLICT);
+    assert(found_rva == 0u);
+
+    const uint8_t all_wild[3] = {0u, 0u, 0u};
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, dup, all_wild, 3u, &found_rva) == DT_MOD_ERR_INVALID_ARG);
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, dup, nullptr, 0u, &found_rva) == DT_MOD_ERR_INVALID_ARG);
+    assert(find_unique_pattern_in_region(region, sizeof(region), 0x1000u, dup, nullptr, 5u, nullptr) == DT_MOD_ERR_INVALID_ARG);
+
+    // 3. find_unique_rdata_string_xref: unique 48/4C LEA, suffix trap, 0-xref, multi-xref, dup string.
+    uint8_t rdata[256]{};
+    // Put "FooMirrors\0" at +4, "\0Mirrors\0" at +20, "\0UniqueR8\0" at +40,
+    // "\0DupStr\0" twice at +60 and +80, "\0Orphan\0" at +100, "\0TwoXrefs\0" at +120.
+    std::memcpy(rdata + 4u, "FooMirrors", 11u);
+    std::memcpy(rdata + 20u, "Mirrors", 8u);
+    std::memcpy(rdata + 40u, "UniqueR8", 9u);
+    std::memcpy(rdata + 60u, "DupStr", 7u);
+    std::memcpy(rdata + 80u, "DupStr", 7u);
+    std::memcpy(rdata + 100u, "Orphan", 7u);
+    std::memcpy(rdata + 120u, "TwoXrefs", 9u);
+
+    uint8_t text[128]{};
+    const uint32_t text_va = 0x1000u;
+    const uint32_t rdata_va = 0x2000u;
+    auto emit_lea = [&](size_t off, uint8_t rex, uint8_t modrm, uint32_t target_rva) {
+        text[off + 0u] = rex;
+        text[off + 1u] = 0x8Du;
+        text[off + 2u] = modrm;
+        const int32_t disp = static_cast<int32_t>(static_cast<int64_t>(target_rva) - static_cast<int64_t>(text_va + off + 7u));
+        write_le32(text + off + 3u, static_cast<uint32_t>(disp));
+    };
+    // Non-RIP-relative decoy `48 8D 45 00` at +2
+    text[2] = 0x48u; text[3] = 0x8Du; text[4] = 0x45u; text[5] = 0x00u;
+    // Unique `lea rcx, [rip+disp]` -> "Mirrors" (0x2014) at +16
+    emit_lea(16u, 0x48u, 0x0Du, rdata_va + 20u);
+    // Unique `lea r8, [rip+disp]` -> "UniqueR8" (0x2028) at +32
+    emit_lea(32u, 0x4Cu, 0x05u, rdata_va + 40u);
+    // Two xrefs to "TwoXrefs" (0x2078) at +48 and +64
+    emit_lea(48u, 0x48u, 0x15u, rdata_va + 120u);
+    emit_lea(64u, 0x4Cu, 0x0Du, rdata_va + 120u);
+
+    uint32_t ins_rva = 0u, str_rva = 0u;
+    assert(find_unique_rdata_string_xref(text, sizeof(text), text_va, rdata, sizeof(rdata), rdata_va,
+                                         "Mirrors", &ins_rva, &str_rva) == DT_MOD_OK);
+    assert(ins_rva == text_va + 16u && str_rva == rdata_va + 20u);
+
+    assert(find_unique_rdata_string_xref(text, sizeof(text), text_va, rdata, sizeof(rdata), rdata_va,
+                                         "UniqueR8", &ins_rva, nullptr) == DT_MOD_OK);
+    assert(ins_rva == text_va + 32u);
+
+    // Duplicate string in .rdata -> DT_MOD_ERR_CONFLICT
+    assert(find_unique_rdata_string_xref(text, sizeof(text), text_va, rdata, sizeof(rdata), rdata_va,
+                                         "DupStr", &ins_rva, &str_rva) == DT_MOD_ERR_CONFLICT);
+    // String with 0 xrefs -> DT_MOD_ERR_BYTES_MISMATCH
+    assert(find_unique_rdata_string_xref(text, sizeof(text), text_va, rdata, sizeof(rdata), rdata_va,
+                                         "Orphan", &ins_rva, &str_rva) == DT_MOD_ERR_BYTES_MISMATCH);
+    // String with 2 xrefs -> DT_MOD_ERR_CONFLICT
+    assert(find_unique_rdata_string_xref(text, sizeof(text), text_va, rdata, sizeof(rdata), rdata_va,
+                                         "TwoXrefs", &ins_rva, &str_rva) == DT_MOD_ERR_CONFLICT);
+    // Absent string -> DT_MOD_ERR_BYTES_MISMATCH
+    assert(find_unique_rdata_string_xref(text, sizeof(text), text_va, rdata, sizeof(rdata), rdata_va,
+                                         "NoSuchLiteral", &ins_rva, &str_rva) == DT_MOD_ERR_BYTES_MISMATCH);
+
+    // 4. Embedded 12-hex commit ID extraction from .rdata.
+    char commit[13]{};
+    const uint8_t rdata_staging[] = "Close\0dirttown.log\0--version\0" "48a77946f76f\0" "0.2.0\0";
+    assert(extract_embedded_commit_id(rdata_staging, sizeof(rdata_staging), commit));
+    assert(cstr_eq(commit, "48a77946f76f"));
+
+    const uint8_t rdata_pub[] = "--version\0" "9b728dc85f75\0" "0.1.0\0";
+    assert(extract_embedded_commit_id(rdata_pub, sizeof(rdata_pub), commit));
+    assert(cstr_eq(commit, "9b728dc85f75"));
+
+    const uint8_t rdata_paren_fallback[] = "0.2.0\0 (\0" "abcdef012345\0)\0tail";
+    assert(extract_embedded_commit_id(rdata_paren_fallback, sizeof(rdata_paren_fallback), commit));
+    assert(cstr_eq(commit, "abcdef012345"));
+
+    const uint8_t rdata_ambiguous[] = "\0--version\0" "111111111111\0--version\0" "222222222222\0";
+    assert(!extract_embedded_commit_id(rdata_ambiguous, sizeof(rdata_ambiguous), commit));
+    assert(commit[0] == '\0');
+
+    const uint8_t rdata_bad_hex[] = "\0--version\0zzzzzzzzzzzz\0";
+    assert(!extract_embedded_commit_id(rdata_bad_hex, sizeof(rdata_bad_hex), commit));
+    assert(commit[0] == '\0');
+
+    std::printf("[PASS] test_aob_pattern_string_xref_and_commit_id\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -1640,6 +1822,7 @@ int main() {
     test_ingame_toml_roundtrip_chainload_and_stale_hash();
     test_diagnostics_report_completeness_and_privacy();
     test_scaled_capacity_16_chainloads_and_256_mods();
+    test_aob_pattern_string_xref_and_commit_id();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

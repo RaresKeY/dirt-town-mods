@@ -40,6 +40,7 @@ constexpr int32_t kVkF6 = 0x75;
 constexpr int32_t kVkF7 = 0x76;
 constexpr int32_t kVkF8 = 0x77;
 
+constexpr char kStockBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kStockBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kStockBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
@@ -90,10 +91,12 @@ enum class UiHotkeyMode : uint8_t {
 struct HostUiConfig {
     bool mods_menu = true;
     UiHotkeyMode hotkey = UiHotkeyMode::Auto;
+    bool suppress_trust_warning = false;
 
     void reset() {
         mods_menu = true;
         hotkey = UiHotkeyMode::Auto;
+        suppress_trust_warning = false;
     }
 };
 
@@ -969,11 +972,44 @@ inline bool format_plugin_dll_path(
 inline const char* resolve_known_build_id(const char* exe_sha256) {
     if (!exe_sha256 || !exe_sha256[0])
         return "unknown";
+    if (cstr_eq(exe_sha256, kStockBuild27267753Sha))
+        return "27267753";
     if (cstr_eq(exe_sha256, kStockBuild27184849Sha))
         return "27184849";
     if (cstr_eq(exe_sha256, kStockBuild27140130Sha))
         return "27140130";
     return "unknown";
+}
+
+inline bool is_known_build_id(const char* build_id) {
+    return build_id != nullptr
+        && (cstr_eq(build_id, "27267753")
+            || cstr_eq(build_id, "27184849")
+            || cstr_eq(build_id, "27140130"));
+}
+
+/* Staging 27267753 added a stock "mods" button on the title screen right before "quit",
+ * so label our title-screen button "NATIVE MODS" on 27267753 while keeping "MODS" on earlier builds. */
+inline const char* title_mods_button_label(const char* build_id) {
+    return (build_id && cstr_eq(build_id, "27267753")) ? "NATIVE MODS" : "MODS";
+}
+
+/* Classify the 3-byte instruction immediately preceding the Settings -> Graphics tail call
+ * (`movl %eax, disp8(%rsi)` = `89 46 ??` vs `movl %eax, disp8(%rbx)` = `89 43 ??`).
+ * Fails closed on any other register allocation so unknown future builds never pass a bogus settings_ptr. */
+inline bool detect_graphics_settings_reg(const uint8_t prev3[3], bool& out_use_rbx) {
+    out_use_rbx = false;
+    if (!prev3 || prev3[0] != 0x89u)
+        return false;
+    if (prev3[1] == 0x46u) {
+        out_use_rbx = false;
+        return true;
+    }
+    if (prev3[1] == 0x43u) {
+        out_use_rbx = true;
+        return true;
+    }
+    return false;
 }
 
 inline bool plugin_supports_exe(const DiscoveredPlugin& p, const char* exe_sha256) {
@@ -1579,6 +1615,11 @@ inline void parse_dt_mods_toml(
                         else if (cstr_eq_ci(uval, "none") || cstr_eq_ci(uval, "off")
                                  || cstr_eq_ci(uval, "disabled"))
                             ui_config->hotkey = UiHotkeyMode::None;
+                    } else if (cstr_eq_ci(id, "suppress_trust_warning")) {
+                        if (cstr_eq_ci(uval, "true"))
+                            ui_config->suppress_trust_warning = true;
+                        else if (cstr_eq_ci(uval, "false"))
+                            ui_config->suppress_trust_warning = false;
                     }
                 }
             }
@@ -2287,11 +2328,11 @@ inline bool should_skip_superseded_plugin(const char* id, bool builtin_mods_menu
 }
 
 /* Resolve active virtual-key toggle hotkey for the built-in MODS panel.
- * In Auto mode, shifts from F6 to F7 whenever a third-party chainload DLL loaded
- * successfully so community loaders using F6 do not collide. */
+ * In Auto mode, shifts from F6 to F8 whenever a third-party chainload DLL loaded
+ * successfully so community loaders using F6/F7/F5/F10/Insert do not collide. */
 inline int32_t resolve_mods_menu_hotkey_vk(UiHotkeyMode mode, bool has_third_party_chainload) {
     switch (mode) {
-    case UiHotkeyMode::Auto: return has_third_party_chainload ? kVkF7 : kVkF6;
+    case UiHotkeyMode::Auto: return has_third_party_chainload ? kVkF8 : kVkF6;
     case UiHotkeyMode::F6:   return kVkF6;
     case UiHotkeyMode::F7:   return kVkF7;
     case UiHotkeyMode::F8:   return kVkF8;
@@ -2769,22 +2810,24 @@ inline const char* match_ingame_toml_base_hash(const char* ingame_text, const ch
     return after + 1u;
 }
 
-/* Parse `[chainload]` overrides from a base-hash-verified `dt_mods.ingame.toml` buffer.
+/* Parse `[chainload]` (and optional `[ui]`) overrides from a base-hash-verified `dt_mods.ingame.toml` buffer.
  * Returns true if the base hash matched and overrides were applied; false if stale/invalid. */
 inline bool parse_ingame_toml_chainload(
     const char* ingame_text,
     const char* expected_base_hash,
-    ChainloadList& chainloads
+    ChainloadList& chainloads,
+    HostUiConfig* ui_config = nullptr
 ) {
     const char* body = match_ingame_toml_base_hash(ingame_text, expected_base_hash);
     if (!body)
         return false;
-    parse_dt_mods_toml(body, nullptr, 0u, &chainloads, nullptr);
+    parse_dt_mods_toml(body, nullptr, 0u, &chainloads, ui_config);
     return true;
 }
 
-/* Serialize base-hash-bound `dt_mods.ingame.toml` containing `[enabled]` mod choices and
- * optional `[chainload]` overrides without modifying desktop-owned `dt_mods.toml`. */
+/* Serialize base-hash-bound `dt_mods.ingame.toml` containing `[enabled]` mod choices,
+ * optional `[chainload]` overrides, and optional `[ui]` preferences without modifying
+ * desktop-owned `dt_mods.toml`. */
 inline bool serialize_ingame_toml(
     const char* base_hash,
     const DiscoveredPlugin* mods,
@@ -2794,7 +2837,8 @@ inline bool serialize_ingame_toml(
     size_t chainload_count,
     const uint8_t* chainload_enabled,
     char* out,
-    size_t out_cap
+    size_t out_cap,
+    bool suppress_trust_warning = false
 ) {
     if (!base_hash || cstr_len(base_hash) != 64u || !out || !out_cap)
         return false;
@@ -2820,6 +2864,9 @@ inline bool serialize_ingame_toml(
                && cstr_append(out, out_cap, chainloads[i].name)
                && cstr_append(out, out_cap, chainload_enabled[i] ? "\" = true\n" : "\" = false\n");
         }
+    }
+    if (suppress_trust_warning && fit) {
+        fit = cstr_append(out, out_cap, "\n[ui]\nsuppress_trust_warning = true\n");
     }
     if (!fit)
         out[0] = '\0';
@@ -2861,6 +2908,285 @@ inline bool is_hex_sha256(const char* s) {
     return s[64u] == '\0';
 }
 
+inline bool is_hex_commit_id(const char* s) {
+    if (!s)
+        return false;
+    for (size_t i = 0; i < 12u; ++i) {
+        const char c = s[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex)
+            return false;
+    }
+    return s[12u] == '\0';
+}
+
+// ============================================================================
+// PE Section Lookup, Unique-Match AOB Scanner, .rdata String-Xref & Commit ID
+// ============================================================================
+
+inline bool find_pe_section_in_image(
+    const uint8_t* base,
+    uint32_t image_size,
+    const char* sec_name,
+    uint32_t& out_va,
+    uint32_t& out_size
+) {
+    out_va = 0u;
+    out_size = 0u;
+    if (!base || image_size < 0x200u || !sec_name || !sec_name[0])
+        return false;
+    const size_t want_len = cstr_len(sec_name);
+    if (want_len > 8u)
+        return false;
+    if (base[0] != 'M' || base[1] != 'Z')
+        return false;
+    const uint32_t pe_off = read_le32(base + 0x3Cu);
+    if (pe_off > image_size || image_size - pe_off < 24u)
+        return false;
+    if (base[pe_off] != 'P' || base[pe_off + 1] != 'E' || base[pe_off + 2] != 0u || base[pe_off + 3] != 0u)
+        return false;
+    const uint16_t num_sections = read_le16(base + pe_off + 6u);
+    const uint16_t opt_size = read_le16(base + pe_off + 20u);
+    const size_t sec_table = static_cast<size_t>(pe_off) + 24u + static_cast<size_t>(opt_size);
+    if (sec_table > image_size || (image_size - sec_table) / 40u < static_cast<size_t>(num_sections))
+        return false;
+    for (uint16_t i = 0u; i < num_sections; ++i) {
+        const uint8_t* sh = base + sec_table + static_cast<size_t>(i) * 40u;
+        bool match = true;
+        for (size_t k = 0u; k < 8u; ++k) {
+            const char c = (k < want_len) ? sec_name[k] : '\0';
+            if (static_cast<char>(sh[k]) != c) {
+                match = false;
+                break;
+            }
+        }
+        if (!match)
+            continue;
+        uint32_t vsize = read_le32(sh + 8u);
+        const uint32_t vaddr = read_le32(sh + 12u);
+        if (vaddr >= image_size)
+            return false;
+        if (vsize > image_size - vaddr)
+            vsize = image_size - vaddr;
+        out_va = vaddr;
+        out_size = vsize;
+        return true;
+    }
+    return false;
+}
+
+/* Fail-closed unique-match AOB scanner within a contiguous PE section buffer.
+ * `mask == nullptr` requires exact match on every byte; otherwise `mask[i] == 0` is a wildcard.
+ * Returns DT_MOD_OK iff exactly 1 match exists, DT_MOD_ERR_BYTES_MISMATCH on 0, DT_MOD_ERR_CONFLICT on >=2. */
+inline uint32_t find_unique_pattern_in_region(
+    const uint8_t* region,
+    size_t region_size,
+    uint32_t region_va,
+    const uint8_t* bytes,
+    const uint8_t* mask,
+    size_t length,
+    uint32_t* out_rva
+) {
+    if (!out_rva)
+        return DT_MOD_ERR_INVALID_ARG;
+    *out_rva = 0u;
+    if (!region || !bytes || length == 0u)
+        return DT_MOD_ERR_INVALID_ARG;
+
+    size_t first_lit = length;
+    if (!mask) {
+        first_lit = 0u;
+    } else {
+        for (size_t i = 0u; i < length; ++i) {
+            if (mask[i] != 0u) {
+                first_lit = i;
+                break;
+            }
+        }
+    }
+    if (first_lit >= length)
+        return DT_MOD_ERR_INVALID_ARG;
+    if (length > region_size)
+        return DT_MOD_ERR_BYTES_MISMATCH;
+
+    const uint8_t anchor = bytes[first_lit];
+    const size_t last_off = region_size - length;
+    uint32_t hits = 0u;
+    uint32_t match_rva = 0u;
+    for (size_t off = 0u; off <= last_off; ++off) {
+        if (region[off + first_lit] != anchor)
+            continue;
+        bool ok = true;
+        if (!mask) {
+            for (size_t i = 0u; i < length; ++i) {
+                if (region[off + i] != bytes[i]) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            for (size_t i = 0u; i < length; ++i) {
+                if (mask[i] != 0u && region[off + i] != bytes[i]) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            ++hits;
+            if (hits > 1u)
+                return DT_MOD_ERR_CONFLICT;
+            match_rva = region_va + static_cast<uint32_t>(off);
+        }
+    }
+    if (hits == 0u)
+        return DT_MOD_ERR_BYTES_MISMATCH;
+    *out_rva = match_rva;
+    return DT_MOD_OK;
+}
+
+/* Fail-closed unique-match .rdata NUL-terminated string + .text RIP-relative LEA xref resolver.
+ * Matches 7-byte x86-64 RIP-relative LEA instructions (`48 8D ?? disp32` or `4C 8D ?? disp32`
+ * with ModRM mod=00, rm=101). Returns DT_MOD_OK iff both string and xref match uniquely. */
+inline uint32_t find_unique_rdata_string_xref(
+    const uint8_t* text,
+    size_t text_size,
+    uint32_t text_va,
+    const uint8_t* rdata,
+    size_t rdata_size,
+    uint32_t rdata_va,
+    const char* ascii_literal,
+    uint32_t* out_ins_rva,
+    uint32_t* out_str_rva
+) {
+    if (out_ins_rva)
+        *out_ins_rva = 0u;
+    if (out_str_rva)
+        *out_str_rva = 0u;
+    if (!text || !rdata || !ascii_literal || !ascii_literal[0] || (!out_ins_rva && !out_str_rva))
+        return DT_MOD_ERR_INVALID_ARG;
+
+    const size_t lit_len = cstr_len(ascii_literal);
+    if (lit_len + 1u > rdata_size)
+        return DT_MOD_ERR_BYTES_MISMATCH;
+
+    uint32_t str_hits = 0u;
+    uint32_t str_rva = 0u;
+    const size_t last_str_off = rdata_size - (lit_len + 1u);
+    for (size_t off = 0u; off <= last_str_off; ++off) {
+        if (off > 0u && rdata[off - 1u] != 0u)
+            continue;
+        if (rdata[off + lit_len] != 0u)
+            continue;
+        if (!bytes_equal(reinterpret_cast<const char*>(rdata + off), ascii_literal, lit_len))
+            continue;
+        ++str_hits;
+        if (str_hits > 1u)
+            return DT_MOD_ERR_CONFLICT;
+        str_rva = rdata_va + static_cast<uint32_t>(off);
+    }
+    if (str_hits == 0u)
+        return DT_MOD_ERR_BYTES_MISMATCH;
+    if (text_size < 7u)
+        return DT_MOD_ERR_BYTES_MISMATCH;
+
+    uint32_t xref_hits = 0u;
+    uint32_t ins_rva = 0u;
+    const size_t last_text_off = text_size - 7u;
+    for (size_t off = 0u; off <= last_text_off; ++off) {
+        const uint8_t rex = text[off];
+        if ((rex != 0x48u && rex != 0x4Cu) || text[off + 1u] != 0x8Du || (text[off + 2u] & 0xC7u) != 0x05u)
+            continue;
+        const int32_t disp = static_cast<int32_t>(read_le32(text + off + 3u));
+        const int64_t cur_rva = static_cast<int64_t>(text_va) + static_cast<int64_t>(off);
+        const int64_t target = cur_rva + 7 + static_cast<int64_t>(disp);
+        if (target != static_cast<int64_t>(str_rva))
+            continue;
+        ++xref_hits;
+        if (xref_hits > 1u)
+            return DT_MOD_ERR_CONFLICT;
+        ins_rva = static_cast<uint32_t>(cur_rva);
+    }
+    if (xref_hits == 0u)
+        return DT_MOD_ERR_BYTES_MISMATCH;
+
+    if (out_ins_rva)
+        *out_ins_rva = ins_rva;
+    if (out_str_rva)
+        *out_str_rva = str_rva;
+    return DT_MOD_OK;
+}
+
+inline bool is_lower_hex_byte(uint8_t c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+inline bool is_12_lower_hex_nul(const uint8_t* p, size_t avail) {
+    if (!p || avail < 13u || p[12] != 0u)
+        return false;
+    for (size_t i = 0u; i < 12u; ++i) {
+        if (!is_lower_hex_byte(p[i]))
+            return false;
+    }
+    return true;
+}
+
+/* Extract the read-only 12-hex embedded build commit ID from dirttown.exe `.rdata`
+ * (e.g. `48a77946f76f` on staging 27267753, `9b728dc85f75` on 27184849).
+ * Anchors on `\0--version\0<12-hex>\0` first, with `\0 (\0<12-hex>\0)\0` fallback.
+ * Fails closed (`out_commit[0] = '\0'`, returns false) if absent or ambiguous. */
+inline bool extract_embedded_commit_id(const uint8_t* rdata, size_t rdata_size, char out_commit[13]) {
+    if (!out_commit)
+        return false;
+    out_commit[0] = '\0';
+    if (!rdata || rdata_size < 16u)
+        return false;
+
+    auto scan_anchor = [&](const char* prefix, size_t prefix_len, const char* suffix, size_t suffix_len) -> bool {
+        const size_t total = prefix_len + 13u + suffix_len;
+        if (rdata_size < total)
+            return false;
+        bool found = false;
+        char candidate[13]{};
+        const size_t last = rdata_size - total;
+        for (size_t off = 0u; off <= last; ++off) {
+            if (off > 0u && rdata[off - 1u] != 0u)
+                continue;
+            if (!bytes_equal(reinterpret_cast<const char*>(rdata + off), prefix, prefix_len))
+                continue;
+            const uint8_t* hex_ptr = rdata + off + prefix_len;
+            if (!is_12_lower_hex_nul(hex_ptr, rdata_size - (off + prefix_len)))
+                continue;
+            if (suffix_len > 0u
+                && !bytes_equal(reinterpret_cast<const char*>(hex_ptr + 13u), suffix, suffix_len))
+                continue;
+            if (!found) {
+                for (size_t k = 0u; k < 12u; ++k)
+                    candidate[k] = static_cast<char>(hex_ptr[k]);
+                candidate[12] = '\0';
+                found = true;
+            } else if (!bytes_equal(candidate, reinterpret_cast<const char*>(hex_ptr), 12u)) {
+                return false;
+            }
+        }
+        if (!found)
+            return false;
+        cstr_copy(out_commit, 13u, candidate);
+        return true;
+    };
+
+    constexpr char kVerAnchor[] = "--version\0";
+    if (scan_anchor(kVerAnchor, sizeof(kVerAnchor) - 1u, "", 0u))
+        return true;
+
+    constexpr char kParenPrefix[] = " (\0";
+    constexpr char kParenSuffix[] = ")\0";
+    if (scan_anchor(kParenPrefix, sizeof(kParenPrefix) - 1u, kParenSuffix, sizeof(kParenSuffix) - 1u))
+        return true;
+
+    return false;
+}
+
 /* Reject filesystem paths, drive prefixes, and 15+ digit numeric account IDs (e.g. Steam64) from diagnostics output. */
 inline bool is_privacy_safe_token(const char* s) {
     if (!s || !s[0])
@@ -2885,6 +3211,7 @@ struct DiagnosticsSnapshot {
     const char* host_version;
     const char* build_id;
     const char* exe_sha256;
+    const char* exe_commit_id;
     int32_t active_hotkey_vk;
     bool builtin_mods_menu_enabled;
     bool ui_hooks_installed;
@@ -2926,6 +3253,8 @@ inline size_t format_diagnostics_report(
     put((snap.build_id && is_privacy_safe_token(snap.build_id)) ? snap.build_id : "unknown");
     put("\nexe_sha256: ");
     put(is_hex_sha256(snap.exe_sha256) ? snap.exe_sha256 : "unavailable");
+    put("\nexe_commit_id: ");
+    put(is_hex_commit_id(snap.exe_commit_id) ? snap.exe_commit_id : "unavailable");
     put("\nmods_menu_enabled: ");
     put(snap.builtin_mods_menu_enabled ? "true" : "false");
     put("\nui_hooks_installed: ");

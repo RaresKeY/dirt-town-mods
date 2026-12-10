@@ -58,6 +58,7 @@ struct ModsMenuCallbacks {
         size_t detail_cap
     );
     bool (*export_diagnostics)(char* detail_out, size_t detail_cap);
+    void (*set_suppress_trust_warning)(bool suppress);
 };
 
 enum class ModsMenuTab : uint8_t {
@@ -81,6 +82,8 @@ struct BadgeStyle {
 
 constexpr size_t kModsRowsPerPage = 7u;
 constexpr char kDefaultStatus[] = "Changes take effect the next time you launch Dirt Town.";
+constexpr char kChainloadTrustWarning[] =
+    "Third-party DLLs run with full access on your PC. Only enable DLLs from trusted sources.";
 
 constexpr uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return static_cast<uint32_t>(r)
@@ -92,6 +95,7 @@ constexpr uint32_t abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 struct ModsMenuState {
     bool ready;
     bool open;
+    bool suppress_trust_warning;
     int32_t hotkey_vk;
     ModsMenuTab tab;
     dt_host::ModListFilter filter;
@@ -154,9 +158,11 @@ inline void init_mods_menu(
     const dt_host::DiscoveredPlugin* mods,
     size_t mod_count,
     const dt_host::ChainloadEntry* chainloads,
-    size_t chain_count
+    size_t chain_count,
+    bool suppress_trust_warning = false
 ) {
     st.open = false;
+    st.suppress_trust_warning = suppress_trust_warning;
     st.hotkey_vk = hotkey_vk;
     st.tab = ModsMenuTab::Mods;
     st.filter = dt_host::ModListFilter::All;
@@ -821,6 +827,7 @@ __attribute__((noinline))
 inline void draw_chainload_tab_content(
     ModsMenuState& st,
     const UiFuncs& ui,
+    const ModsMenuCallbacks& cb,
     void* dl,
     float width,
     float unit,
@@ -829,6 +836,33 @@ inline void draw_chainload_tab_content(
     const dt_host::ChainloadEntry* chainloads,
     size_t chain_count
 ) {
+    if (!st.suppress_trust_warning) {
+        draw_tinted_banner(
+            ui, dl, width, unit,
+            abgr(250, 234, 198, 230), abgr(194, 128, 28, 235), abgr(132, 74, 8, 255),
+            kChainloadTrustWarning, 2u
+        );
+        if (ui.checkbox) {
+            const UiPoint cp = ui.cursor();
+            bool hide_warn = false;
+            ui.set_cursor({cp.x + unit * 0.25f, cp.y});
+            if (ui.checkbox("Don't warn again###chain_suppress_trust", &hide_warn) && hide_warn) {
+                st.any_widget_activated = true;
+                st.suppress_trust_warning = true;
+                if (st.status_kind == StatusKind::Warn
+                    && dt_host::cstr_eq(st.status_buf, kChainloadTrustWarning)) {
+                    dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kDefaultStatus);
+                    st.status_kind = StatusKind::Normal;
+                }
+                if (cb.set_suppress_trust_warning)
+                    cb.set_suppress_trust_warning(true);
+            }
+            ui.set_cursor({cp.x, cp.y + unit * 1.55f});
+            if (ui.dummy)
+                ui.dummy({width, 1.0f});
+        }
+    }
+
     const size_t total_pages = (chain_count == 0u) ? 1u : ((chain_count + kModsRowsPerPage - 1u) / kModsRowsPerPage);
     if (st.chain_page >= total_pages)
         st.chain_page = total_pages - 1u;
@@ -873,13 +907,19 @@ inline void draw_chainload_tab_content(
         dt_host::cstr_append(st.label_buf, sizeof(st.label_buf), c.name);
 
         ui.set_cursor({rp.x + unit * 0.35f, rp.y + unit * 0.10f});
-        bool enabled = (st.chain_draft[i] != 0u);
+        const bool was_enabled = (st.chain_draft[i] != 0u);
+        bool enabled = was_enabled;
         if (ui.checkbox && ui.checkbox(st.label_buf, &enabled)) {
             st.any_widget_activated = true;
             st.chain_draft[i] = enabled ? 1u : 0u;
             st.chain_selected_idx = i;
-            dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kDefaultStatus);
-            st.status_kind = StatusKind::Normal;
+            if (!was_enabled && enabled && !st.suppress_trust_warning) {
+                dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kChainloadTrustWarning);
+                st.status_kind = StatusKind::Warn;
+            } else {
+                dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kDefaultStatus);
+                st.status_kind = StatusKind::Normal;
+            }
         }
 
         float pill_right = rp.x + width - unit * 0.25f;
@@ -1110,7 +1150,7 @@ inline void draw_mods_menu(
     if (st.tab == ModsMenuTab::Mods) {
         draw_mods_tab_content(st, ui, dl, width, unit, mx, my, mods, mod_count);
     } else {
-        draw_chainload_tab_content(st, ui, dl, width, unit, mx, my, chainloads, chain_count);
+        draw_chainload_tab_content(st, ui, cb, dl, width, unit, mx, my, chainloads, chain_count);
     }
 
     // Action row: Apply | [Fix Deps] | Reset | Export Diag | Cancel
@@ -1306,9 +1346,16 @@ inline void tick_and_draw_mods_menu(
                     refresh_draft_status(st, mods, mod_count, st.mod_selected_idx);
                 }
             } else if (st.chain_selected_idx < chain_count) {
-                st.chain_draft[st.chain_selected_idx] = st.chain_draft[st.chain_selected_idx] ? 0u : 1u;
-                dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kDefaultStatus);
-                st.status_kind = StatusKind::Normal;
+                const bool was_enabled = (st.chain_draft[st.chain_selected_idx] != 0u);
+                const bool now_enabled = !was_enabled;
+                st.chain_draft[st.chain_selected_idx] = now_enabled ? 1u : 0u;
+                if (!was_enabled && now_enabled && !st.suppress_trust_warning) {
+                    dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kChainloadTrustWarning);
+                    st.status_kind = StatusKind::Warn;
+                } else {
+                    dt_host::cstr_copy(st.status_buf, sizeof(st.status_buf), kDefaultStatus);
+                    st.status_kind = StatusKind::Normal;
+                }
             }
         }
     }

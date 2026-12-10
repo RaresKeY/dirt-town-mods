@@ -106,13 +106,16 @@ dt_host_ep_phase2_trampoline:
     popq %rbp
     jmp *dt_ep_address(%rip)
 
-/* Shared Settings -> Graphics tail hook (27184849: 0x12D99E7 -> 0x130A2A0; 27140130: 0x12675AE -> 0x1297860).
+/* Shared Settings -> Graphics tail hook:
+ *   - 27184849 (0x12D99E7 -> 0x130A2A0) & 27140130 (0x12675AE -> 0x1297860): settings_ptr in RSI
+ *   - 27267753 (0x1222C57 -> 0x124E650): settings_ptr in RBX
  * Preserves all volatile Win64 argument registers (rcx, rdx, r8, r9, xmm0..xmm5) for the
- * stock tail call, invokes registered plugin UI rows with (RSI = settings_ptr, caller_rsp),
+ * stock tail call, invokes registered plugin UI rows with (settings_ptr, caller_rsp),
  * then tail-calls stock.
  */
-.globl dt_host_graphics_row_trampoline
-dt_host_graphics_row_trampoline:
+.macro GRAPHICS_ROW_TRAMPOLINE sym, settings_reg
+.globl \sym
+\sym:
     pushq %rcx
     pushq %rdx
     pushq %r8
@@ -126,7 +129,7 @@ dt_host_graphics_row_trampoline:
     movups %xmm3, 0x50(%rsp)
     movups %xmm4, 0x60(%rsp)
     movups %xmm5, 0x70(%rsp)
-    movq %rsi, %rcx
+    movq \settings_reg, %rcx
     leaq 0xB0(%rsp), %rdx
     call dt_host_dispatch_graphics_rows
     movups 0x70(%rsp), %xmm5
@@ -141,3 +144,7 @@ dt_host_graphics_row_trampoline:
     popq %rdx
     popq %rcx
     jmp *dt_host_stock_graphics_tail(%rip)
+.endm
+
+GRAPHICS_ROW_TRAMPOLINE dt_host_graphics_row_trampoline, %rsi
+GRAPHICS_ROW_TRAMPOLINE dt_host_graphics_row_trampoline_rbx, %rbx

@@ -203,6 +203,7 @@ class TestHostAndVerify(unittest.TestCase):
                 "test_ingame_toml_roundtrip_chainload_and_stale_hash",
                 "test_diagnostics_report_completeness_and_privacy",
                 "test_scaled_capacity_16_chainloads_and_256_mods",
+                "test_aob_pattern_string_xref_and_commit_id",
                 "ALL HOST CORE TESTS PASSED!",
             ):
                 self.assertIn(expected, proc.stdout)

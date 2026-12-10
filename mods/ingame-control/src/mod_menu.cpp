@@ -26,6 +26,7 @@ namespace {
 struct Point { float x, y; };
 
 constexpr char kPluginId[] = "ingame-control";
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 constexpr char kDefaultStatus[] = "Changes take effect the next time you launch Dirt Town.";
@@ -60,6 +61,16 @@ struct MenuBuildTable {
     uint32_t add_text;
     uint32_t calc_text_size;
     uint32_t dummy;
+};
+
+constexpr MenuBuildTable kBuild27267753 = {
+    0x174E670u, 0x171B080u, 0x11E564Eu,
+    {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u},
+    0x11BE564u, 0x124BE60u,
+    0x20ED858u, 0x171B150u, 0x171BCB0u, 0x171B170u, 0x1715D70u,
+    0x1225B40u, 0x124CF30u, 0x12211D0u, 0x173CAD0u, 0x17493F0u, 0x124AF80u,
+    0x124BE40u, 0x1225CF0u, 0x124D990u, 0x17BB8E0u, 0x1715B80u,
+    0x17120A0u, 0x1715D10u, 0x17751A0u, 0x1775090u, 0x178A9C0u, 0x1712640u, 0x17AB450u,
 };
 
 constexpr MenuBuildTable kBuild27184849 = {
@@ -390,6 +401,7 @@ void (*dummy)(const Point&) = nullptr;
 
 bool open = false;
 bool ready = false;
+const char* g_title_mods_label = "MODS";
 bool prev_focused = false;
 bool key_f6_down = false;
 bool key_esc_down = false;
@@ -1112,7 +1124,7 @@ void title_hook(float offset, float spacing) {
     same_line_chain(offset, spacing);
     if (!ready)
         return;
-    if (paper_button("MODS", 0, 0, 1.1f, nullptr)) {
+    if (paper_button(g_title_mods_label, 0, 0, 1.1f, nullptr)) {
         if (open)
             close_menu_discard();
         else
@@ -1216,10 +1228,15 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_INVALID_ARG;
 
     const MenuBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+        tbl = &kBuild27267753;
+        g_title_mods_label = "NATIVE MODS";
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
+        g_title_mods_label = "MODS";
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
+        g_title_mods_label = "MODS";
     } else {
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
