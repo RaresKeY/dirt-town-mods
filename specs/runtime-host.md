@@ -92,6 +92,9 @@ startup, so saved checkbox changes take effect on the next launch.
   fixed height so switching between short and long dependency or multiplayer
   notes cannot resize or recenter the panel. Hover across rows with different
   amounts of detail and verify the card, pager, and Close button stay in place.
+- [ ] **Rename the bottom main-menu button to Universal Mods.** Replace the
+  `NATIVE MODS` label on builds that also show Dirt Town's built-in Mods button.
+  Verify the new label fits and opens the mod loader's in-game panel.
 
 ## Platform Notes
 

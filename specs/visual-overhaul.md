@@ -85,3 +85,10 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
   repeat switches to and from Full Heavy. Profile shader reloads, atlas
   uploads, and geometry preparation. Verify that faster switches still apply
   the selected look and update GPU resource usage correctly.
+- [ ] **Complete and visually verify the Visual Overhaul port on Steam
+  Staging.** Check all three shader lanes against the target build's stock
+  shaders. Finish any missing shader deltas or runtime bindings and verify
+  the material atlas and post-processing passes load. Compare matched in-game
+  views against the Public branch with Full Heavy, 1K Clean, and Procedural.
+  Check vehicles, terrain, soil particles, foliage and grass, and lighting for
+  missing materials, shader artifacts, or unexpected stock fallbacks.
