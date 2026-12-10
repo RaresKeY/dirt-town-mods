@@ -27,6 +27,7 @@ MOD_ID = "materials"
 DLL_NAME = "materials.dll"
 BUILD_ID = "27184849"
 KNOWN_EXE_SHAS = {
+    "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f": "27267753",
     "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140": "27184849",
     "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee": "27140130",
 }
@@ -158,7 +159,8 @@ def install(game_dir: Path) -> None:
     exe_sha = sha256_file(exe)
     build_id = KNOWN_EXE_SHAS.get(exe_sha)
     if build_id is None:
-        raise ValueError(f"Expected stock Dirt Town build {BUILD_ID} or 27140130 dirttown.exe")
+        builds = ", ".join(dict.fromkeys(KNOWN_EXE_SHAS.values()))
+        raise ValueError(f"Expected stock Dirt Town build ({builds}) dirttown.exe")
 
     dll = HERE / DLL_NAME
     manifest = HERE / "mod.json"

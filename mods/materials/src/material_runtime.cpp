@@ -185,12 +185,13 @@ struct SdlGpuTextureSamplerBinding {
 };
 static_assert(sizeof(SdlGpuTextureSamplerBinding) == 16);
 
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
 struct MaterialBuildTable {
     uint32_t reload_scene_shaders;
-    uint32_t sdl_thunk_delta;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t get_settings_rva;
     uint32_t off_settings_graphics;
@@ -216,8 +217,19 @@ struct MaterialBuildTable {
     uint32_t renderer_gpu_ctx_off;
 };
 
+constexpr MaterialBuildTable kBuild27267753 = {
+    0xBA1CC0u, -0x53AE0, 0x8AE20u,
+    0xA7DF40u, 0x28u, 0x934u,
+    0x6F6870u, 0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
+    0x171B3F0u, 0x17ACCE0u, 0x17AD340u, 0x17BC1D0u, 0x171C620u,
+    0x12975E7u, 0x129771Du, 0x1296C90u,
+    0xBB3EC4u, 0xB997B0u,
+    {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
+    0xB88u,
+};
+
 constexpr MaterialBuildTable kBuild27184849 = {
-    0xC19E80u, 0x73200u, 0x780E0u,
+    0xC19E80u, 0x73200, 0x780E0u,
     0xA22CB0u, 0x28u, 0x934u,
     0x647610u, 0x134D3B0u, 0x17E1DD0u, 0x17E1DF0u, 0x17E2930u, 0x12DDBA0u,
     0x17E2070u, 0x1873960u, 0x1873FC0u, 0x1882E50u, 0x17E32A0u,
@@ -228,7 +240,7 @@ constexpr MaterialBuildTable kBuild27184849 = {
 };
 
 constexpr MaterialBuildTable kBuild27140130 = {
-    0xBD4040u, 0x0u, 0x0u,
+    0xBD4040u, 0, 0x0u,
     0x9E6C90u, 0x20u, 0x900u,
     0x617550u, 0x12DA670u, 0x176EA90u, 0x176EAB0u, 0x176F5F0u, 0x126B6E0u,
     0x176ED30u, 0x1800620u, 0x1800C80u, 0x180FB10u, 0x176FF60u,
@@ -1927,12 +1939,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         || api->struct_size < offsetof(DtHostApi, register_graphics_row) + sizeof(api->register_graphics_row))
         return DT_MOD_ERR_INVALID_ARG;
     const MaterialBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+        tbl = &kBuild27267753;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
     g_renderer_gpu_ctx_off = tbl->renderer_gpu_ctx_off;

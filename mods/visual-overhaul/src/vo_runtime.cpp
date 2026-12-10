@@ -1,7 +1,7 @@
 /* Dirt Town Visual Overhaul — Unified Runtime Plugin (visual_overhaul.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1 (priority 38).
- * Supports Steam App 5275590 Builds 27184849 and 27140130.
+ * Supports Steam App 5275590 Builds 27267753, 27184849, and 27140130.
  *
  * Capabilities:
  *   1. Multi-lane shader composer routing shaders/ (Heavy PBR + GeoVert8), shaders_clean/
@@ -117,6 +117,7 @@ using namespace dt_vo;
 #endif
 
 constexpr char kTag[] = "visual-overhaul";
+constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f";
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 
@@ -134,7 +135,7 @@ constexpr uint32_t kPageReadWrite = 0x04u;
 constexpr uint32_t kMemRelease = 0x8000u;
 constexpr uint32_t kWaitInfinite = 0xFFFFFFFFu;
 
-// Verified shared Renderer LookConfig & quality offsets (identical on Builds 27184849 & 27140130).
+// Verified shared Renderer LookConfig & quality offsets (identical on Builds 27267753, 27184849 & 27140130).
 constexpr uint32_t kOffRendererGrassNear = 0x598u;
 constexpr uint32_t kOffRendererGrassRadius = 0x5B8u;
 constexpr uint32_t kOffRendererTerrainLodScale = 0x780u;
@@ -421,7 +422,7 @@ static_assert(sizeof(PostApplyCB) == 32);
 
 struct VisualBuildTable {
     uint32_t reload_scene_shaders;
-    uint32_t sdl_thunk_delta;
+    int32_t sdl_thunk_delta;
     uint32_t sdl_slot_delta;
     uint32_t renderer_tail_delta;
     uint32_t get_settings_rva;
@@ -449,8 +450,19 @@ struct VisualBuildTable {
     uint32_t ui_default_focus;
 };
 
+constexpr VisualBuildTable kBuild27267753 = {
+    0xBA1CC0u, -0x53AE0, 0x8AE20u, 0x60u,
+    0xA7DF40u, 0x28u, 0x934u,
+    0xB7CC2Eu, 0xB7CC54u, 0x1295990u,
+    0x12975E7u, 0x129771Du, 0x1296C90u,
+    0xBB3EC4u, 0xB997B0u,
+    {0x8509A9u, 0x86B476u, 0x8D22E3u, 0x8E9420u}, 0x174E670u,
+    0x128C830u, 0x171B150u, 0x171B170u, 0x171BCB0u, 0x1225B40u,
+    0x171B3F0u, 0x17ACCE0u, 0x17AD340u, 0x17BC1D0u, 0x171C620u,
+};
+
 constexpr VisualBuildTable kBuild27184849 = {
-    0xC19E80u, 0x73200u, 0x780E0u, 0x48u,
+    0xC19E80u, 0x73200, 0x780E0u, 0x48u,
     0xA22CB0u, 0x28u, 0x934u,
     0xBF6AEEu, 0xBF6B14u, 0x13563C0u,
     0x1358117u, 0x135824Du, 0x13577C0u,
@@ -461,7 +473,7 @@ constexpr VisualBuildTable kBuild27184849 = {
 };
 
 constexpr VisualBuildTable kBuild27140130 = {
-    0xBD4040u, 0x0u, 0x0u, 0x0u,
+    0xBD4040u, 0, 0x0u, 0x0u,
     0x9E6C90u, 0x20u, 0x900u,
     0xBB0F6Eu, 0xBB0F94u, 0x12E3580u,
     0x12E5137u, 0x12E525Du, 0x12E47E0u,
@@ -4066,12 +4078,14 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     const VisualBuildTable* tbl = nullptr;
-    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
+    if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27267753Sha)) {
+        tbl = &kBuild27267753;
+    } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27184849Sha)) {
         tbl = &kBuild27184849;
     } else if (api->exe_sha256 && str_eq(api->exe_sha256, kBuild27140130Sha)) {
         tbl = &kBuild27140130;
     } else {
-        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27184849 or 27140130); skipping");
+        api->log(DT_LOG_WARN, kTag, "Unsupported Dirt Town build (requires Steam build 27267753, 27184849, or 27140130); skipping");
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
