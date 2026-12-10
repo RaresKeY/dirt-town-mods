@@ -223,6 +223,15 @@ lets loaders coexist. Each foreign loader still needs its own build support.
 
 ### Vanilla and modded save switching
 
+- [ ] **Verify save recovery in the Windows All-in-One Bundle.** A player
+  reported missing saves after installing the GitHub bundle. Reproduce on a
+  copy of an existing vanilla profile with the published bundle and repeat
+  with the next bundle to confirm it includes the save-handling updates.
+  Check that compatible saves still load after Apply and Uninstall (Vanilla).
+  For a refused save, check that the game's `backup/` copy is preserved and
+  the loader offers the matching backup. Verify that restoring with the game
+  closed and a compatible loadout preserves any current save before restoring
+  progress.
 - [ ] Look into using the existing save checks and snapshots to switch both the
   mod loadout and its saves together. Keep the active save when it is compatible
   with both modes. For mods that change sites or require their own save data,
