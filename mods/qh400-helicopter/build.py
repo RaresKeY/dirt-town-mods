@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -18,6 +19,14 @@ import tempfile
 MOD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = MOD_DIR.parent.parent
 SRC_DIR = MOD_DIR / "src"
+
+
+def _make_stub_dxil(stage: int) -> bytes:
+    """Minimal syntactically valid DXBC/DXIL 6.2 container for freestanding stub builds."""
+    part = b"DXIL" + struct.pack("<I", 4) + bytes((0x62, 0, stage, 0))
+    total_size = 32 + 4 + len(part)
+    header = b"DXBC" + (b"\x00" * 16) + struct.pack("<III", 1, total_size, 1) + struct.pack("<I", 36)
+    return header + part
 
 
 def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
@@ -38,21 +47,23 @@ def dxil_parts(shader: bytes) -> dict[bytes, bytes]:
 
 
 def compile_qh400_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> dict[str, Path]:
-    """Compile the three clean-room QH-400 HLSL shaders to DXIL 6.2 using DXC."""
+    """Compile the clean-room QH-400 HLSL shaders (including CSM receive & shadow-cast PS) to DXIL 6.2 using DXC."""
     jobs = (
-        ("vs_main", "vs_6_2", "vs_main", "qh400.hlsl", "qh400_vs.dxil"),
-        ("ps_opaque", "ps_6_2", "ps_opaque", "qh400.hlsl", "qh400_ps_opaque.dxil"),
-        ("ps_transparent", "ps_6_2", "ps_transparent", "qh400.hlsl", "qh400_ps_transparent.dxil"),
+        ("vs_main", "vs_6_2", "vs_main", "qh400.hlsl", "qh400_vs.dxil", ()),
+        ("ps_opaque", "ps_6_2", "ps_opaque", "qh400.hlsl", "qh400_ps_opaque.dxil", ()),
+        ("ps_opaque_shadow", "ps_6_2", "ps_opaque", "qh400.hlsl", "qh400_ps_opaque_shadow.dxil", ("-DQH400_ENABLE_CSM_SHADOW=1",)),
+        ("ps_transparent", "ps_6_2", "ps_transparent", "qh400.hlsl", "qh400_ps_transparent.dxil", ()),
+        ("ps_shadow", "ps_6_2", "ps_shadow", "qh400.hlsl", "qh400_ps_shadow.dxil", ()),
     )
     env = os.environ.copy()
     dxc_lib = dxc.parent.parent / "lib"
     if dxc_lib.is_dir():
         env["LD_LIBRARY_PATH"] = f"{dxc_lib}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
     outputs: dict[str, Path] = {}
-    for key, target, entry, source, dest_name in jobs:
+    for key, target, entry, source, dest_name, extra_args in jobs:
         dest = out_dir / dest_name
         subprocess.run(
-            [str(dxc), "-T", target, "-E", entry, "-O3", "-Fo", str(dest), str(src_dir / source)],
+            [str(dxc), "-T", target, "-E", entry, "-O3", *extra_args, "-Fo", str(dest), str(src_dir / source)],
             env=env,
             check=True,
         )
@@ -61,21 +72,35 @@ def compile_qh400_shaders(dxc: Path, out_dir: Path, src_dir: Path = SRC_DIR) -> 
 
 
 def emit_embedded_shaders_header(shaders: dict[str, Path], out_header: Path) -> None:
-    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays."""
+    """Emit a temporary C++ header embedding the verified DXIL 6.2 shader byte arrays.
+
+    Optional CSM shader keys (`ps_opaque_shadow`, `ps_shadow`) gracefully fall back to a
+    minimal valid DXIL 6.2 PS stub when callers pass only the legacy 3-shader dictionary.
+    """
     specs = (
-        (shaders["vs_main"], "vs_main_dxil", 1),
-        (shaders["ps_opaque"], "ps_opaque_dxil", 0),
-        (shaders["ps_transparent"], "ps_transparent_dxil", 0),
+        ("vs_main", "vs_main_dxil", 1, True),
+        ("ps_opaque", "ps_opaque_dxil", 0, True),
+        ("ps_opaque_shadow", "ps_opaque_shadow_dxil", 0, False),
+        ("ps_transparent", "ps_transparent_dxil", 0, True),
+        ("ps_shadow", "ps_shadow_dxil", 0, False),
     )
     lines = [
         "#pragma once",
         "#include <stdint.h>",
         "namespace qh400_shaders {",
     ]
-    for path, sym, stage in specs:
-        blob = path.read_bytes()
+    for key, sym, stage, required in specs:
+        path = shaders.get(key)
+        if path is not None:
+            blob = path.read_bytes()
+            src_label = str(path)
+        elif required:
+            raise KeyError(f"Missing required shader key: {key}")
+        else:
+            blob = _make_stub_dxil(stage)
+            src_label = f"<stub:{key}>"
         if dxil_parts(blob).get(b"DXIL", b"")[:4] != bytes((0x62, 0, stage, 0)):
-            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {path}")
+            raise ValueError(f"Unexpected DXIL 6.2 shader stage in {src_label}")
         lines.append(f"static constexpr uint32_t {sym}_len = {len(blob)}u;")
         lines.append(f"alignas(16) static constexpr uint8_t {sym}[{len(blob)}] = {{")
         for off in range(0, len(blob), 16):
@@ -139,11 +164,22 @@ def build_qh400_dll(output_dll: Path, shaders: dict[str, Path]) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dxc", type=Path, required=True, help="Path to DXC v1.10.2611 binary")
+    parser.add_argument(
+        "--dxc",
+        type=Path,
+        default=None,
+        help="Path to DXC v1.10.2611 binary (falls back to $DXC, $DIRTTOWN_DXC, or PATH)",
+    )
     parser.add_argument("--out", type=Path, required=True, help="Output path for qh400_heli.dll")
     args = parser.parse_args()
+    dxc_path = args.dxc
+    if dxc_path is None:
+        env_dxc = os.environ.get("DXC") or os.environ.get("DIRTTOWN_DXC") or shutil.which("dxc")
+        if not env_dxc:
+            parser.error("--dxc is required when DXC/DIRTTOWN_DXC is not set and dxc is not on PATH")
+        dxc_path = Path(env_dxc)
     with tempfile.TemporaryDirectory(prefix="dt-qh400-shaders-") as td:
-        shaders = compile_qh400_shaders(args.dxc.expanduser().resolve(), Path(td))
+        shaders = compile_qh400_shaders(dxc_path.expanduser().resolve(), Path(td))
         built = build_qh400_dll(args.out, shaders)
     print(f"Built {built} ({built.stat().st_size} bytes)")
     return 0

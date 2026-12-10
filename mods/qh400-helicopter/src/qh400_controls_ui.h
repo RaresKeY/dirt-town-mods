@@ -2,8 +2,14 @@
 // Native Dirt Town Paper-UI Helicopter sections injected inside the game's CONTROLS menu.
 // Uses Dirt Town's own clipped window drawlist, fonts, paper buttons, checkboxes, and headers.
 
+#include <stddef.h>
 #include <stdint.h>
 
+#if __has_include("dt_controls_ui_api.h")
+#include "dt_controls_ui_api.h"
+#else
+#include "../../../sdk/dt_controls_ui_api.h"
+#endif
 #include "qh400_bindings.h"
 #include "qh400_hud.h"
 
@@ -19,7 +25,10 @@ struct CaptureState {
 };
 
 struct ControlsUiContext {
-    bool heli_filter_only = false;
+    static constexpr const char* kFilterId = "qh400_helicopter";
+    static constexpr const char* kFilterLabel = "helicopter";
+
+    bool heli_filter_only = false; // Local fallback when "dt.controls_ui" v1 is absent
     bool in_showing_combo = false;
     bool state_masked_14 = false;
     void* active_state = nullptr;
@@ -28,6 +37,145 @@ struct ControlsUiContext {
 
     bool sec_open[qh::SecCount] = {true, true, false};
     CaptureState capture{};
+
+    static bool has_valid_coord(const DtControlsUiApi* svc) {
+        return svc != nullptr
+            && svc->api_version == DT_CONTROLS_UI_API_VERSION
+            && DT_CONTROLS_UI_HAS_FIELD(svc, clear_if_vanilla_changed)
+            && svc->set_active_filter != nullptr
+            && svc->get_active_filter != nullptr
+            && svc->is_filter_active != nullptr
+            && svc->clear_if_vanilla_changed != nullptr;
+    }
+
+    bool is_mine(const DtControlsUiApi* svc) const {
+        if (has_valid_coord(svc)) {
+            return svc->is_filter_active(kFilterId) != 0u;
+        }
+        return heli_filter_only;
+    }
+
+    bool any_mod_filter_active(const DtControlsUiApi* svc) const {
+        if (has_valid_coord(svc)) {
+            const char* active = svc->get_active_filter();
+            return active != nullptr && active[0] != '\0';
+        }
+        return heli_filter_only;
+    }
+
+    void select_mine(const DtControlsUiApi* svc) {
+        if (has_valid_coord(svc)) {
+            svc->set_active_filter(kFilterId);
+        }
+        heli_filter_only = true;
+    }
+
+    void clear_active_filter(const DtControlsUiApi* svc) {
+        if (has_valid_coord(svc)) {
+            svc->set_active_filter(nullptr);
+        }
+        heli_filter_only = false;
+    }
+
+    void open_all_sections() {
+        for (int s = 0; s < qh::SecCount; ++s) sec_open[s] = true;
+    }
+
+    // Step 1a: Entry of hook_controls_panel — clear active mod filter if vanilla category changed.
+    void on_panel_begin(void* state, const DtControlsUiApi* svc) {
+        active_state = state;
+        in_showing_combo = false;
+        state_masked_14 = false;
+        auto* showing_ptr = state ? static_cast<int32_t*>(state) : nullptr;
+        if (showing_ptr) {
+            if (has_valid_coord(svc)) {
+                svc->clear_if_vanilla_changed(*showing_ptr);
+            } else if (heli_filter_only && *showing_ptr >= 0 && *showing_ptr != DT_CONTROLS_UI_SHOWING_MOD_MASK) {
+                heli_filter_only = false;
+            }
+        }
+    }
+
+    // Step 1b: Exit of hook_controls_panel — restore temporary 14 / -2 sentinel back to -1.
+    void on_panel_end(void* state) {
+        auto* showing_ptr = state ? static_cast<int32_t*>(state) : nullptr;
+        if (showing_ptr && (state_masked_14
+                            || *showing_ptr == DT_CONTROLS_UI_SHOWING_MOD_MASK
+                            || *showing_ptr == DT_CONTROLS_UI_SHOWING_COMBO_GUARD)) {
+            *showing_ptr = DT_CONTROLS_UI_SHOWING_EVERYTHING;
+            state_masked_14 = false;
+        }
+        active_state = nullptr;
+    }
+
+    // Step 2a: Replace "##view" combo preview label when our filter is active.
+    const char* on_showing_begin_preview(const char* preview, const DtControlsUiApi* svc) const {
+        return is_mine(svc) ? kFilterLabel : preview;
+    }
+
+    // Step 2b: When "##view" combo opens and ANY mod filter is active while *showing_ptr == -1,
+    // guard with -2 so vanilla's "everything" item is not highlighted.
+    void on_showing_combo_opened(const DtControlsUiApi* svc) {
+        in_showing_combo = true;
+        auto* showing_ptr = active_state ? static_cast<int32_t*>(active_state) : nullptr;
+        if (showing_ptr && any_mod_filter_active(svc)
+            && *showing_ptr == DT_CONTROLS_UI_SHOWING_EVERYTHING) {
+            *showing_ptr = DT_CONTROLS_UI_SHOWING_COMBO_GUARD;
+        }
+    }
+
+    // Step 3: Process "helicopter" selectable click inside "##view" without clobbering sibling mods' -2 pick.
+    void on_showing_end_result(bool picked_heli, const DtControlsUiApi* svc) {
+        in_showing_combo = false;
+        auto* showing_ptr = active_state ? static_cast<int32_t*>(active_state) : nullptr;
+        if (picked_heli) {
+            select_mine(svc);
+            if (showing_ptr) *showing_ptr = DT_CONTROLS_UI_SHOWING_COMBO_GUARD;
+            open_all_sections();
+        } else if (showing_ptr && *showing_ptr >= DT_CONTROLS_UI_SHOWING_EVERYTHING) {
+            if (any_mod_filter_active(svc)) {
+                clear_active_filter(svc);
+            }
+        }
+    }
+
+    // Step 4: Temporarily mask *showing_ptr = 14 before vanilla's category filter loop when ANY mod filter is active.
+    void on_before_filter(const DtControlsUiApi* svc) {
+        auto* showing_ptr = active_state ? static_cast<int32_t*>(active_state) : nullptr;
+        if (!showing_ptr) return;
+        if (any_mod_filter_active(svc)
+            && (*showing_ptr == DT_CONTROLS_UI_SHOWING_EVERYTHING
+                || *showing_ptr == DT_CONTROLS_UI_SHOWING_COMBO_GUARD)) {
+            *showing_ptr = DT_CONTROLS_UI_SHOWING_MOD_MASK;
+            state_masked_14 = true;
+        }
+    }
+
+    // Step 5: Restore 14 / -2 -> -1 and decide whether QH-400 sections render in scroll_end.
+    bool on_scroll_end_should_draw(const DtControlsUiApi* svc) {
+        auto* showing_ptr = active_state ? static_cast<int32_t*>(active_state) : nullptr;
+        if (showing_ptr && (state_masked_14
+                            || *showing_ptr == DT_CONTROLS_UI_SHOWING_MOD_MASK
+                            || *showing_ptr == DT_CONTROLS_UI_SHOWING_COMBO_GUARD)) {
+            *showing_ptr = DT_CONTROLS_UI_SHOWING_EVERYTHING;
+            state_masked_14 = false;
+        }
+        const int32_t showing = showing_ptr ? *showing_ptr : DT_CONTROLS_UI_SHOWING_EVERYTHING;
+        return is_mine(svc) || (!any_mod_filter_active(svc) && showing == DT_CONTROLS_UI_SHOWING_EVERYTHING);
+    }
+
+    // Step 6: Auto-showing hook — select "qh400_helicopter" when flying, and ONLY clear if ours was active.
+    int32_t on_auto_showing(bool in_heli, int32_t stock_res, const DtControlsUiApi* svc) {
+        if (in_heli) {
+            select_mine(svc);
+            open_all_sections();
+            return DT_CONTROLS_UI_SHOWING_EVERYTHING;
+        }
+        if (is_mine(svc)) {
+            clear_active_filter(svc);
+        }
+        return stock_res;
+    }
 };
 
 inline const char* section_title(uint8_t sec) {
@@ -98,7 +246,8 @@ inline bool draw_helicopter_controls_sections(
     const qh_hud::ImGuiApi& ui,
     ControlsUiContext& ctx,
     qh::HeliBindings& bindings,
-    qh::ControlLayout& heli_layout)
+    qh::ControlLayout& heli_layout,
+    const DtControlsUiApi* svc = nullptr)
 {
     if (!ui.cursor || !ui.set_cursor || !ui.available || !ui.font_size || !ui.draw_label
         || !ui.paper_button || !ui.dummy || !ui.push_id || !ui.pop_id) {
@@ -132,7 +281,7 @@ inline bool draw_helicopter_controls_sections(
     }
 
     // Small breathing space after vanilla sections when in Everything view
-    if (!ctx.heli_filter_only) {
+    if (!ctx.is_mine(svc)) {
         ui.dummy({avail_w, unit * 0.55f});
     }
 

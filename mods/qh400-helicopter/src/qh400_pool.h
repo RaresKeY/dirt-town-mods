@@ -367,12 +367,13 @@ struct HeliPool {
             if (is_finite_f(io_state->throttle)) {
                 h.collective = qh::clampf(io_state->throttle, 0.0f, 1.0f);
             }
-            // Optional auxiliary flag channel (values >= 2.0 encode bitmask: 1=doors, 2=lights, 4=wipers)
+            // Auxiliary flag channel (values >= 2.0 encode bitmask: 1=doors, 2=lights, 4=wipers, 8=crashed)
             if (is_finite_f(io_state->external_load) && io_state->external_load >= 2.0f) {
                 const uint32_t flags = static_cast<uint32_t>(io_state->external_load - 2.0f + 0.5f);
                 h.doors_open = (flags & 1u) != 0u;
                 h.landing_lights = (flags & 2u) != 0u;
                 h.wipers_on = (flags & 4u) != 0u;
+                h.crashed = (flags & 8u) != 0u;
             } else if (s.remote_occupied || !h.grounded) {
                 h.doors_open = false;
             }
@@ -398,6 +399,14 @@ struct HeliPool {
                     h.was_grounded = false;
                 }
             }
+            if (is_finite_f(io_state->external_load) && io_state->external_load >= 2.0f) {
+                const uint32_t flags = static_cast<uint32_t>(io_state->external_load - 2.0f + 0.5f);
+                h.doors_open = (flags & 1u) != 0u;
+                h.door_frac = h.doors_open ? 1.0f : 0.0f;
+                h.landing_lights = (flags & 2u) != 0u;
+                h.wipers_on = (flags & 4u) != 0u;
+                h.crashed = (flags & 8u) != 0u;
+            }
         }
 
         // Stage VF chain/winch forces so per-slot sling physics adds them AFTER zeroing!
@@ -420,7 +429,11 @@ struct HeliPool {
         io_state->ang_vel[2] = h.ang_vel.z;
         io_state->rpm = h.rotor_rpm;
         io_state->throttle = h.collective;
-        io_state->external_load = qh::clampf(h.torque_pct * 0.01f, 0.0f, 1.0f);
+        const uint32_t aux_flags = (h.doors_open ? 1u : 0u)
+                                 | (h.landing_lights ? 2u : 0u)
+                                 | (h.wipers_on ? 4u : 0u)
+                                 | (h.crashed ? 8u : 0u);
+        io_state->external_load = 2.0f + static_cast<float>(aux_flags);
         io_state->occupied = (h.occupied || s.seat_occupants[0] >= 0) ? 1u : 0u;
         io_state->spawned = h.spawned ? 1u : 0u;
         io_state->cab_camera = h.cab_camera ? 1u : 0u;

@@ -135,6 +135,12 @@ struct BufferBinding {
 };
 static_assert(sizeof(BufferBinding) == 16);
 
+struct TextureSamplerBinding {
+    void* texture;
+    void* sampler;
+};
+static_assert(sizeof(TextureSamplerBinding) == 16);
+
 struct BufferCreateInfo {
     uint32_t usage;
     uint32_t size;
@@ -178,6 +184,7 @@ static constexpr uint32_t kTexRgba16F = 29u;
 static constexpr uint32_t kTexD32F = 60u;
 static constexpr uint32_t kVfFloat3 = 11u;
 static constexpr uint32_t kVfUbyte4Norm = 20u;
+static constexpr uint32_t kCompareLess = 2u;      // Standard non-reversed-Z [0, 1] for shadow atlas
 static constexpr uint32_t kCompareGeq = 7u;       // Reversed-Z!
 static constexpr uint32_t kLoadOpLoad = 0u;
 static constexpr uint32_t kLoadOpDontCare = 2u;
@@ -221,6 +228,74 @@ struct LightPS {
 };
 static_assert(sizeof(LightPS) == 256);
 static_assert(offsetof(LightPS, paint_primary) == 192);
+
+// Fragment cbuffer (b1, space3) for Dirt Town's 3-cascade CSM shadow atlas (Cab -> Main -> Far).
+struct ShadowPS {
+    float light_view_proj[16];     // View_0 +0x080 (col-major, camera-relative)
+    float cab_light_view_proj[16]; // View_0 +0x5F0 (col-major)
+    float far_light_view_proj[16]; // View_0 +0x650 (col-major)
+    float shadow_params[4];        // x=main_const_bias, y=main_slope_bias, z=texel_step (+0x11C), w=shadow_strength (+0x12C)
+    float cab_shadow[4];           // View_0 +0x630 (x=main_u_scale, y=cab_enabled, z=cab_const_bias, w=cab_slope_bias)
+    float cab_shadow_b[4];         // View_0 +0x640 (x=cab_z_center, y=cab_z_half_range, z=cab_main_extra_bias, w=0)
+    float far_shadow[4];           // View_0 +0x690 (x=far_enabled, y=far_const_bias, z=far_slope_bias, w=far_u_scale)
+};
+static_assert(sizeof(ShadowPS) == 256);
+static_assert(offsetof(ShadowPS, cab_light_view_proj) == 64);
+static_assert(offsetof(ShadowPS, far_light_view_proj) == 128);
+static_assert(offsetof(ShadowPS, shadow_params) == 192);
+static_assert(offsetof(ShadowPS, cab_shadow) == 208);
+static_assert(offsetof(ShadowPS, cab_shadow_b) == 224);
+static_assert(offsetof(ShadowPS, far_shadow) == 240);
+
+inline bool is_finite_f(float x) {
+    uint32_t u = 0u;
+    __builtin_memcpy(&u, &x, sizeof(u));
+    return (u & 0x7F800000u) != 0x7F800000u;
+}
+
+// Parse Dirt Town View_0 CSM uniforms into ShadowPS (identical View_0 layout on builds 27184849 & 27140130).
+inline bool extract_shadow_ps_from_view(const void* view_ptr, ShadowPS& out) {
+    out = {};
+    if (!view_ptr) return false;
+    const auto* v = static_cast<const uint8_t*>(view_ptr);
+
+    const float* lvp = reinterpret_cast<const float*>(v + 0x080u);
+    const float* clvp = reinterpret_cast<const float*>(v + 0x5F0u);
+    const float* flvp = reinterpret_cast<const float*>(v + 0x650u);
+    for (int i = 0; i < 16; ++i) {
+        if (!is_finite_f(lvp[i])) {
+            out = {};
+            return false;
+        }
+        out.light_view_proj[i] = lvp[i];
+        out.cab_light_view_proj[i] = is_finite_f(clvp[i]) ? clvp[i] : 0.0f;
+        out.far_light_view_proj[i] = is_finite_f(flvp[i]) ? flvp[i] : 0.0f;
+    }
+
+    const float* shadow_0 = reinterpret_cast<const float*>(v + 0x180u);
+    const float texel_step = *reinterpret_cast<const float*>(v + 0x11Cu);
+    const float shadow_str = *reinterpret_cast<const float*>(v + 0x12Cu); // light_0.w
+    const float* cab_sh = reinterpret_cast<const float*>(v + 0x630u);
+    const float* cab_sh_b = reinterpret_cast<const float*>(v + 0x640u);
+    const float* far_sh = reinterpret_cast<const float*>(v + 0x690u);
+
+    out.shadow_params[0] = is_finite_f(shadow_0[0]) ? shadow_0[0] : 0.0005f;
+    out.shadow_params[1] = is_finite_f(shadow_0[1]) ? shadow_0[1] : 0.0010f;
+    out.shadow_params[2] = (is_finite_f(texel_step) && texel_step > 1e-6f && texel_step < 0.25f)
+        ? texel_step : (1.0f / 2048.0f);
+    out.shadow_params[3] = is_finite_f(shadow_str) ? qh::clampf(shadow_str, 0.0f, 1.0f) : 0.0f;
+
+    for (int i = 0; i < 4; ++i) {
+        out.cab_shadow[i] = is_finite_f(cab_sh[i]) ? cab_sh[i] : 0.0f;
+        out.cab_shadow_b[i] = is_finite_f(cab_sh_b[i]) ? cab_sh_b[i] : 0.0f;
+        out.far_shadow[i] = is_finite_f(far_sh[i]) ? far_sh[i] : 0.0f;
+    }
+    out.cab_shadow_b[3] = 0.0f;
+    if (out.cab_shadow[0] <= 0.01f || out.cab_shadow[0] > 1.0f) {
+        out.cab_shadow[0] = 0.5f;
+    }
+    return true;
+}
 
 // Cockpit avionics bus power [0..1]: 0 when cold & dark, smoothly ramps to 1 when turbine/N2/searchlights active.
 inline float compute_avionics_power(const qh::HeliState& heli) {
@@ -397,6 +472,7 @@ struct SdlGpuApi {
     void  (QH_WIN_ABI *set_scissor)(void* pass, const Rect*);
     void  (QH_WIN_ABI *push_vs_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
     void  (QH_WIN_ABI *push_ps_uniform)(void* cmd, uint32_t slot, const void* data, uint32_t len);
+    void  (QH_WIN_ABI *bind_fragment_samplers)(void* pass, uint32_t first_slot, const TextureSamplerBinding*, uint32_t count);
     void  (QH_WIN_ABI *draw_indexed)(void* pass, uint32_t num_idx, uint32_t num_inst, uint32_t first_idx, int32_t v_off, uint32_t first_inst);
 };
 
@@ -457,11 +533,14 @@ struct HeliRenderer {
 
     void* device = nullptr;
     uint32_t depth_format = 0;
+    uint32_t shadow_depth_format = 0;
     uint32_t renderer_tail_delta = 0u; // Initialized from build table in dt_mod_init (0x48 on 27184849, 0x0 on 27140130)
     void* vb = nullptr;
     void* ib = nullptr;
     void* pipe_opaque = nullptr;
+    void* pipe_opaque_shadow = nullptr;
     void* pipe_transparent = nullptr;
+    void* pipe_shadow = nullptr;
     bool buffers_uploaded = false;
     bool init_failed = false;
     uint64_t frames_drawn = 0;
@@ -502,31 +581,37 @@ struct HeliRenderer {
     void release_gpu_resources(void* dev) {
         if (!dev || dev != device) return;
         if (pipe_opaque && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque);
+        if (pipe_opaque_shadow && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_opaque_shadow);
         if (pipe_transparent && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_transparent);
+        if (pipe_shadow && gpu.release_pipeline) gpu.release_pipeline(dev, pipe_shadow);
         if (vb && gpu.release_buffer) gpu.release_buffer(dev, vb);
         if (ib && gpu.release_buffer) gpu.release_buffer(dev, ib);
         pipe_opaque = nullptr;
+        pipe_opaque_shadow = nullptr;
         pipe_transparent = nullptr;
+        pipe_shadow = nullptr;
         vb = nullptr;
         ib = nullptr;
         buffers_uploaded = false;
         device = nullptr;
         depth_format = 0;
+        shadow_depth_format = 0;
         init_failed = false;
     }
 
-    bool ensure_ready(void* dev, void* cmd, uint32_t cur_depth_fmt) {
+    bool ensure_ready(void* dev, void* cmd, uint32_t cur_depth_fmt, uint32_t cur_shadow_depth_fmt) {
         if (!mesh.loaded || !dev || !cmd) return false;
         if (init_failed && dev == device) return false;
-        if (device != dev || depth_format != cur_depth_fmt) {
+        if (device != dev || depth_format != cur_depth_fmt || shadow_depth_format != cur_shadow_depth_fmt) {
             if (device) release_gpu_resources(device);
             device = dev;
             depth_format = cur_depth_fmt;
+            shadow_depth_format = cur_shadow_depth_fmt;
             init_failed = false;
         }
 
         if (!pipe_opaque || !pipe_transparent) {
-            if (!create_pipelines(dev, cur_depth_fmt)) {
+            if (!create_pipelines(dev, cur_depth_fmt, cur_shadow_depth_fmt)) {
                 init_failed = true;
                 return false;
             }
@@ -558,13 +643,17 @@ struct HeliRenderer {
         void* depth_tex = *reinterpret_cast<void* const*>(r + 0xb30 + rd);
         void* scene_tex = *reinterpret_cast<void* const*>(r + 0xb38 + rd);
         void* nrm_tex = *reinterpret_cast<void* const*>(r + 0xb40 + rd);
+        void* shadow_tex = *reinterpret_cast<void* const*>(r + 0xb78 + rd);
+        void* shadow_sampler = *reinterpret_cast<void* const*>(r + 0xb88 + rd);
         uint32_t width = *reinterpret_cast<const uint32_t*>(r + 0x140);
         uint32_t height = *reinterpret_cast<const uint32_t*>(r + 0x144);
         uint32_t cur_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb0 + rd);
+        uint32_t cur_shadow_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb4 + rd);
         if (cur_depth_fmt == 0u) cur_depth_fmt = kTexD32F;
+        if (cur_shadow_depth_fmt == 0u) cur_shadow_depth_fmt = kTexD32F;
         if (!depth_tex || !scene_tex || !nrm_tex || width == 0u || height == 0u) return;
 
-        if (!ensure_ready(dev, cmd, cur_depth_fmt)) return;
+        if (!ensure_ready(dev, cmd, cur_depth_fmt, cur_shadow_depth_fmt)) return;
 
         // Read Dirt Town's live View_0 camera matrices & stylized vehicle shading uniforms!
         const auto* v = static_cast<const uint8_t*>(view_ptr);
@@ -773,11 +862,23 @@ struct HeliRenderer {
 
             void* pass = gpu.begin_render(cmd, targets, 2u, &dt);
             if (pass) {
-                gpu.bind_pipeline(pass, pipe_opaque);
+                ShadowPS shadow_ps{};
+                const bool use_csm = (pipe_opaque_shadow != nullptr)
+                    && (shadow_tex != nullptr)
+                    && (shadow_sampler != nullptr)
+                    && (gpu.bind_fragment_samplers != nullptr)
+                    && extract_shadow_ps_from_view(view_ptr, shadow_ps);
+
+                gpu.bind_pipeline(pass, use_csm ? pipe_opaque_shadow : pipe_opaque);
                 gpu.set_viewport(pass, &vp);
                 gpu.set_scissor(pass, &scissor);
                 gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
                 gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+                if (use_csm) {
+                    const TextureSamplerBinding tsb{shadow_tex, shadow_sampler};
+                    gpu.bind_fragment_samplers(pass, 0u, &tsb, 1u);
+                    gpu.push_ps_uniform(cmd, 1u, &shadow_ps, sizeof(ShadowPS));
+                }
 
                 const bool submit_mv = (temporal_mv != nullptr)
                     && DT_TEMPORAL_MV_HAS_FIELD(temporal_mv, submit_rigid_draw)
@@ -902,15 +1003,73 @@ struct HeliRenderer {
         ++frames_drawn;
     }
 
+    // Cast real 3D shadows into Dirt Town's active Main / Cab shadow pass (non-reversed-Z [0, 1]).
+    // Preserves Dirt Town's active shadow atlas viewport & scissor on `pass` and never opens copy passes.
+    void draw_helicopter_shadow_pass(void* renderer, void* cmd, void* pass,
+                                     const float* light_vp, const double* cam_pos,
+                                     const qh::HeliState& heli) {
+        if (!heli.spawned || !mesh.loaded || !buffers_uploaded || !vb || !ib || !pipe_shadow) return;
+        if (!renderer || !cmd || !pass || !light_vp || !cam_pos) return;
+        if (!gpu.bind_pipeline || !gpu.bind_vertex || !gpu.bind_index || !gpu.push_vs_uniform || !gpu.draw_indexed) return;
+
+        const auto* r = static_cast<const uint8_t*>(renderer);
+        const size_t rd = renderer_tail_delta;
+        const auto* owner = *reinterpret_cast<const uint8_t* const*>(r + 0xb28 + rd);
+        if (!owner) return;
+        void* dev = *reinterpret_cast<void* const*>(owner + 0x00);
+        uint32_t cur_shadow_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xbb4 + rd);
+        if (cur_shadow_depth_fmt == 0u) cur_shadow_depth_fmt = kTexD32F;
+        if (!dev || dev != device || cur_shadow_depth_fmt != shadow_depth_format) return;
+
+        const qh::Vec3d draw_pos = heli.display_pos();
+        const qh::Mat3 draw_basis = heli.display_basis();
+        const qh::Vec3 heli_rel{
+            static_cast<float>(draw_pos.x - cam_pos[0]),
+            static_cast<float>(draw_pos.y - cam_pos[1]),
+            static_cast<float>(draw_pos.z - cam_pos[2]),
+        };
+        if (!is_finite_f(heli_rel.x) || !is_finite_f(heli_rel.y) || !is_finite_f(heli_rel.z)) return;
+        if (qh::dot(heli_rel, heli_rel) > 650.0f * 650.0f) return;
+
+        heli.compute_part_matrices(mesh.parts, mesh.part_count, scratch_part_rot, scratch_part_pos);
+        for (uint32_t i = 0; i < mesh.part_count; ++i) {
+            if (i == qh_mesh::PART_GROUND_SHADOW) continue;
+            const qh::Mat3 wr = draw_basis.mul(scratch_part_rot[i]);
+            const qh::Vec3 wp = heli_rel + draw_basis.mul(scratch_part_pos[i]);
+            const qh::Mat4 model = qh::Mat4::from_rt(wr, wp);
+            const qh::Mat4 mvp = qh::Mat4::mul(light_vp, model.m);
+            for (int k = 0; k < 16; ++k) {
+                scratch_part_vs[i].mvp[k] = mvp.m[k];
+                scratch_part_vs[i].model[k] = model.m[k];
+                scratch_part_vs[i].view_rot[k] = (k % 5 == 0) ? 1.0f : 0.0f;
+            }
+        }
+
+        const BufferBinding vb_bind{vb, 0u};
+        const BufferBinding ib_bind{ib, 0u};
+        gpu.bind_pipeline(pass, pipe_shadow);
+        gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+        gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+
+        for (uint32_t ci = 0; ci < mesh.chunk_count; ++ci) {
+            const auto& ch = mesh.chunks[ci];
+            if (ch.bucket != qh_mesh::BUCKET_OPAQUE && ch.bucket != qh_mesh::BUCKET_LAMP) continue;
+            if (ch.part_id >= mesh.part_count || ch.part_id == qh_mesh::PART_GROUND_SHADOW || ch.index_count == 0u) continue;
+            gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
+            gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
+        }
+    }
+
 private:
     static float lamp_emissive_scale(uint32_t part_id, const qh::HeliState& heli) {
         return compute_lamp_emissive_scale(part_id, heli);
     }
 
-    bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {
+    bool create_pipelines(void* dev, uint32_t cur_depth_fmt, uint32_t cur_shadow_depth_fmt) {
 #ifdef QH400_NO_EMBEDDED_SHADERS
         (void)dev;
         (void)cur_depth_fmt;
+        (void)cur_shadow_depth_fmt;
         return false;
 #else
         const ShaderInfo vs_info{
@@ -921,9 +1080,17 @@ private:
             qh400_shaders::ps_opaque_dxil_len, qh400_shaders::ps_opaque_dxil, "ps_opaque",
             kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
         };
+        const ShaderInfo ps_opq_sh_info{
+            qh400_shaders::ps_opaque_shadow_dxil_len, qh400_shaders::ps_opaque_shadow_dxil, "ps_opaque",
+            kFormatDxil, 1u, 1u /*g_shadowAtlas*/, 0u, 0u, 2u /*LightPS + ShadowPS*/, 0u
+        };
         const ShaderInfo ps_trn_info{
             qh400_shaders::ps_transparent_dxil_len, qh400_shaders::ps_transparent_dxil, "ps_transparent",
             kFormatDxil, 1u, 0u, 0u, 0u, 1u, 0u
+        };
+        const ShaderInfo ps_sh_info{
+            qh400_shaders::ps_shadow_dxil_len, qh400_shaders::ps_shadow_dxil, "ps_shadow",
+            kFormatDxil, 1u, 0u, 0u, 0u, 0u, 0u
         };
 
         void* vs = gpu.create_shader(dev, &vs_info);
@@ -935,6 +1102,9 @@ private:
             if (vs) gpu.release_shader(dev, vs);
             return false;
         }
+        // Optional CSM shadow-receiving & depth-only shadow-casting shaders (graceful fallback to pipe_opaque).
+        void* ps_opq_sh = gpu.create_shader(dev, &ps_opq_sh_info);
+        void* ps_sh = gpu.create_shader(dev, &ps_sh_info);
 
         const VertexBufferLayout vlayout{0u, sizeof(qh_mesh::Vertex32), 0u, 0u};
         const VertexAttribute vattrs[4]{
@@ -944,7 +1114,7 @@ private:
             {3u, 0u, kVfUbyte4Norm, 28u},
         };
 
-        // Opaque dual-MRT pipeline (scene + normal_depth, reversed-Z depth test + write)
+        // Opaque dual-MRT pipelines (scene + normal_depth, reversed-Z depth test + write)
         {
             ColorBlend opq_blend{};
             opq_blend.write_mask = 0xFu;
@@ -965,6 +1135,11 @@ private:
             info.depth.write = true;
             info.targets = {colors, 2u, cur_depth_fmt, true};
             pipe_opaque = gpu.create_pipeline(dev, &info);
+
+            if (ps_opq_sh) {
+                info.pixel_shader = ps_opq_sh;
+                pipe_opaque_shadow = gpu.create_pipeline(dev, &info);
+            }
         }
 
         // Transparent alpha-blended pipeline (scene only, reversed-Z depth test, no depth write)
@@ -994,6 +1169,23 @@ private:
             pipe_transparent = gpu.create_pipeline(dev, &info);
         }
 
+        // Depth-only shadow caster pipeline (0 color targets, standard non-reversed-Z [0, 1], LESS = 2)
+        if (ps_sh) {
+            GraphicsPipelineInfo info{};
+            info.vertex_shader = vs;
+            info.pixel_shader = ps_sh;
+            info.input = {&vlayout, 1u, vattrs, 4u};
+            info.topology = 0u;
+            info.raster.cull = 0u; // NONE so rotor blades, open doors & thin struts cast solid shadows
+            info.depth.compare = kCompareLess;
+            info.depth.test = true;
+            info.depth.write = true;
+            info.targets = {nullptr, 0u, cur_shadow_depth_fmt, true};
+            pipe_shadow = gpu.create_pipeline(dev, &info);
+        }
+
+        if (ps_sh) gpu.release_shader(dev, ps_sh);
+        if (ps_opq_sh) gpu.release_shader(dev, ps_opq_sh);
         gpu.release_shader(dev, ps_trn);
         gpu.release_shader(dev, ps_opq);
         gpu.release_shader(dev, vs);

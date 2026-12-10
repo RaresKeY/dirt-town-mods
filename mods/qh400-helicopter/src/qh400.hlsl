@@ -30,6 +30,22 @@ cbuffer LightPS : register(b0, space3)
     float4 paintMode;    // x = mode (0..4), y = modVisualBoost [0..1], z = avionicsPower [0..1], w = reserved
 };
 
+#ifdef QH400_ENABLE_CSM_SHADOW
+Texture2D<float> g_shadowAtlas : register(t0, space2);
+SamplerState     g_shadowSamp  : register(s0, space2);
+
+cbuffer ShadowPS : register(b1, space3)
+{
+    float4 lightViewProj[4];    // View_0 +0x080 (col-major, camera-relative world_pos - cam_pos)
+    float4 cabLightViewProj[4]; // View_0 +0x5F0 (col-major)
+    float4 farLightViewProj[4]; // View_0 +0x650 (col-major)
+    float4 shadowParams;        // x=main_const_bias, y=main_slope_bias, z=texel_step (+0x11C), w=shadow_strength (+0x12C)
+    float4 cabShadow;           // View_0 +0x630 (x=main_u_scale, y=cab_enabled, z=cab_const_bias, w=cab_slope_bias)
+    float4 cabShadowB;          // View_0 +0x640 (x=cab_z_center, y=cab_z_half_range, z=cab_main_extra_bias, w=reserved)
+    float4 farShadow;           // View_0 +0x690 (x=far_enabled, y=far_const_bias, z=far_slope_bias, w=far_u_scale)
+};
+#endif
+
 struct VSInput
 {
     float3 pos    : TEXCOORD0;
@@ -144,6 +160,131 @@ float3 qhEvalSkyEnv(float3 R, float rough, float3 sHigh, float3 sLow, float3 amb
     env += sunCol * sunSpot;
     return max(env, 0.0);
 }
+
+#ifdef QH400_ENABLE_CSM_SHADOW
+// Column-major matrix-vector multiply matching vs_main (mvp[0]*x + mvp[1]*y + mvp[2]*z + mvp[3]).
+float4 qhMulColMat4(float4 m[4], float3 p)
+{
+    float4 r = m[0] * p.x;
+    r = mad(m[1], p.y, r);
+    r = mad(m[2], p.z, r);
+    return r + m[3];
+}
+
+// 2x2 bilinear PCF over Dirt Town's non-reversed-Z [0, 1] shadow atlas (lit when sampled_depth > zRef).
+float qhSampleCascadePcf2x2(float2 uv, float zRef, float stepUv, float uOffset, float uScale, float vOffset, float vScale)
+{
+    float2 tc = uv / stepUv - 0.5;
+    float2 f = frac(tc);
+    float2 base = floor(tc) + 0.5;
+    float halfStep = stepUv * 0.5;
+    float vis = 0.0;
+    [unroll]
+    for (int y = 0; y < 2; ++y)
+    {
+        float wy = (y == 0) ? (1.0 - f.y) : f.y;
+        [unroll]
+        for (int x = 0; x < 2; ++x)
+        {
+            float wx = (x == 0) ? (1.0 - f.x) : f.x;
+            float2 suv = clamp((base + float2((float)x, (float)y)) * stepUv, halfStep, 1.0 - halfStep);
+            float2 auv = float2(uOffset + suv.x * uScale, vOffset + suv.y * vScale);
+            float d = g_shadowAtlas.SampleLevel(g_shadowSamp, auv, 0.0);
+            vis += (d > zRef) ? (wx * wy) : 0.0;
+        }
+    }
+    return vis;
+}
+
+float qhEvalFarCascade(float3 relPos, float slope, float texel, float mainUScale)
+{
+    if (farShadow.x <= 0.5 || farShadow.w <= 0.01) return 1.0;
+    float4 fc = qhMulColMat4(farLightViewProj, relPos);
+    if (abs(fc.w) <= 1e-6) return 1.0;
+    float3 ndc = fc.xyz / fc.w;
+    float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (ndc.z < 0.0 || ndc.z > 1.0 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
+    float farStep = max(texel * mainUScale / farShadow.w, 1.0 / 4096.0);
+    float zRef = ndc.z - farShadow.y - farShadow.z * slope;
+    float vis = qhSampleCascadePcf2x2(uv, zRef, farStep, 1.0 - farShadow.w, farShadow.w, 0.5, 0.5);
+    float edge = smoothstep(0.90, 1.0, max(abs(ndc.x), abs(ndc.y)));
+    return lerp(vis, 1.0, edge);
+}
+
+float qhEvalMainCascade(float3 relPos, float slope, float texel, float mainUScale, bool cabActive, out float outEdge, out bool outValid)
+{
+    outEdge = 1.0;
+    outValid = false;
+    float4 mc = qhMulColMat4(lightViewProj, relPos);
+    if (abs(mc.w) <= 1e-6) return 1.0;
+    float3 ndc = mc.xyz / mc.w;
+    float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (ndc.z < 0.0 || ndc.z > 1.0 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 1.0;
+    outValid = true;
+    outEdge = max(abs(ndc.x), abs(ndc.y));
+    float extraBias = cabActive ? cabShadowB.z : 0.0;
+    float zRef = ndc.z - shadowParams.x - extraBias - shadowParams.y * slope;
+    return qhSampleCascadePcf2x2(uv, zRef, texel, 0.0, mainUScale, 0.0, 1.0);
+}
+
+// Evaluate Dirt Town 3-cascade CSM (Cab -> Main -> Far) returning direct-sun visibility [1-strength .. 1].
+float qhEvalCsmShadow(float3 relPos, float NoL_geo)
+{
+    float shadowStrength = saturate(shadowParams.w);
+    if (shadowStrength <= 0.001 || shadowParams.z <= 1e-7) return 1.0;
+
+    float slope = clamp(sqrt(saturate(1.0 - NoL_geo * NoL_geo)) / max(NoL_geo, 0.15), 0.0, 8.0);
+    float texel = max(shadowParams.z, 1.0 / 4096.0);
+    float mainUScale = (cabShadow.x > 0.01) ? cabShadow.x : 0.5;
+    bool cabActive = (cabShadow.y > 0.5);
+
+    // 1) Cab high-resolution cascade (atlas U in [mainUScale, 2 * mainUScale], V in [0, 1])
+    if (cabActive)
+    {
+        float4 cc = qhMulColMat4(cabLightViewProj, relPos);
+        if (abs(cc.w) > 1e-6)
+        {
+            float3 ndc = cc.xyz / cc.w;
+            float dz = abs(ndc.z - cabShadowB.x) / max(cabShadowB.y, 1e-4);
+            float cabEdge = max(max(abs(ndc.x), abs(ndc.y)), dz);
+            if (cabEdge < 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0)
+            {
+                float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                float zRef = ndc.z - cabShadow.z - cabShadow.w * slope;
+                float vis = qhSampleCascadePcf2x2(uv, zRef, texel, mainUScale, mainUScale, 0.0, 1.0);
+                if (cabEdge > 0.85)
+                {
+                    float mainEdge = 1.0;
+                    bool mainValid = false;
+                    float mainVis = qhEvalMainCascade(relPos, slope, texel, mainUScale, true, mainEdge, mainValid);
+                    if (!mainValid) mainVis = qhEvalFarCascade(relPos, slope, texel, mainUScale);
+                    vis = lerp(vis, mainVis, smoothstep(0.85, 1.0, cabEdge));
+                }
+                return lerp(1.0, vis, shadowStrength);
+            }
+        }
+    }
+
+    // 2) Main cascade (atlas U in [0, mainUScale], V in [0, 1]) with smooth border blend to Far
+    float mainEdge = 1.0;
+    bool mainValid = false;
+    float mainVis = qhEvalMainCascade(relPos, slope, texel, mainUScale, cabActive, mainEdge, mainValid);
+    if (mainValid)
+    {
+        float vis = mainVis;
+        if (mainEdge > 0.90)
+        {
+            float farVis = qhEvalFarCascade(relPos, slope, texel, mainUScale);
+            vis = lerp(mainVis, farVis, smoothstep(0.90, 1.0, mainEdge));
+        }
+        return lerp(1.0, vis, shadowStrength);
+    }
+
+    // 3) Far cascade (atlas U in [1 - farUScale, 1], V in [0.5, 1.0])
+    float farVis = qhEvalFarCascade(relPos, slope, texel, mainUScale);
+    return lerp(1.0, farVis, shadowStrength);
+}
+#endif
 
 // Live Vehicle Framework multi-zone paint remapping (zero-op when all active weights == 0).
 float3 applyAirframePaint(float3 srgbCol, float3 localPos, float rough, float metal, float isCab, float emissiveRaw)
@@ -431,10 +572,18 @@ OpaqueOut ps_opaque(VSOutput inp)
     float3 R = reflect(-V, N);
     float ndotl = dot(N, L);
     float NoL = saturate(ndotl);
+    float NoL_geo = saturate(dot(N_geo, L));
     float NoV = max(dot(N, V), 0.05);
     float NoH = saturate(dot(N, H));
     float VoH = saturate(dot(V, H));
     float hemi = saturate(N.y * 0.5 + 0.5);
+
+    float shadowFactor = 1.0;
+#ifdef QH400_ENABLE_CSM_SHADOW
+    shadowFactor = qhEvalCsmShadow(inp.relPos, NoL_geo);
+#else
+    (void)NoL_geo;
+#endif
 
     float3 ambSkyCol = max(ambSky.rgb, float3(0.55, 0.64, 0.78));
     float3 ambGndCol = max(ambGround.rgb, float3(0.42, 0.40, 0.36));
@@ -456,7 +605,7 @@ OpaqueOut ps_opaque(VSOutput inp)
     cLit   = lerp(cLit,   base * float3(1.00, 0.99, 0.96), 0.65 * isCab);
 
     float halfL = 0.5 * ndotl + 0.5;
-    float lit = halfL * ao;
+    float lit = halfL * shadowFactor * ao;
 
     float cut0 = (bandParam.x > 0.02 && bandParam.x < 0.85) ? bandParam.x : 0.36;
     float cut1 = (bandParam.y > cut0 + 0.02 && bandParam.y < 0.98) ? bandParam.y : 0.70;
@@ -482,7 +631,7 @@ OpaqueOut ps_opaque(VSOutput inp)
     float sstep = smoothstep(0.35, 0.48, sraw);
     float spec = sstep * specStr * saturate(ndotl * 3.5);
 
-    colVanilla += (rim + spec) * colLit;
+    colVanilla += (rim + spec) * shadowFactor * colLit;
 
     // 3) Subtle sky-bounce specular on polished exterior metal
     float3 skyEnv = lerp(sLow, sHigh, saturate(R.y * 0.5 + 0.5));
@@ -501,21 +650,21 @@ OpaqueOut ps_opaque(VSOutput inp)
         float3 gndBounce = lerp(float3(0.45, 0.42, 0.34), ambGndCol * 0.95, 0.45);
         float3 skyFill   = lerp(gndBounce, float3(0.50, 0.54, 0.60), hemi) * amb;
         float3 aoMb      = qhAOMultiBounce(cavAo, base);
-        float3 diffIrr   = skyFill * aoMb + keyCol * (0.94 * keyTerm) * lerp(0.68, 1.0, cavAo);
+        float3 diffIrr   = skyFill * aoMb + keyCol * (0.94 * keyTerm * shadowFactor) * lerp(0.68, 1.0, cavAo);
 
         float3 F0        = lerp(float3(0.04, 0.04, 0.04), base, surfMetal);
         float3 F_dir     = qhF_Schlick(VoH, F0);
         float  D_base    = qhD_GGX(NoH, surfRough);
         float  V_base    = qhV_SmithGGX(NoV, max(NoL, 0.02), surfRough);
         float  dirCap    = lerp(0.52, 1.25, surfMetal);
-        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.08, float3(dirCap, dirCap, dirCap));
+        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.08, float3(dirCap, dirCap, dirCap)) * shadowFactor;
 
         // Aviation satin polyurethane clearcoat on painted hull/doors/tail
         float  coatW     = isGlossEnamel * 0.52;
         float  D_coat    = qhD_GGX(NoH, 0.20);
         float  V_coat    = qhV_SmithGGX(NoV, max(NoL, 0.02), 0.20);
         float  F_coat    = qhF_Schlick(VoH, float3(0.04, 0.04, 0.04)).x;
-        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.85, float3(0.32, 0.32, 0.32));
+        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.85, float3(0.32, 0.32, 0.32)) * shadowFactor;
 
         float3 envRaw    = qhEvalSkyEnv(R, surfRough, sHigh, sLow, ambGndCol, L, sunHdr);
         float  envLuma   = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
@@ -633,4 +782,9 @@ float4 ps_transparent(VSOutput inp) : SV_Target0
     float3 col = base * 0.42 + skyRefl * (0.24 + 0.60 * fresnel) + max(sunColor.rgb, float3(0.8, 0.78, 0.72)) * sunGlint;
     float alpha = clamp(inp.rgba.a * machParam.w + fresnel * 0.28 * machParam.w, 0.04, 0.70);
     return float4(col, alpha);
+}
+
+// Depth-only shadow caster pixel shader (0 color outputs, 0 samplers, 0 fragment uniforms)
+void ps_shadow(VSOutput inp)
+{
 }

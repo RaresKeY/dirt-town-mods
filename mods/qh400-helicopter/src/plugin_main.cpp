@@ -4,6 +4,7 @@
  * Targets Steam App 5275590, Builds 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
+#include "dt_controls_ui_api.h"
 #include "dt_heavy_shaders_api.h"
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
@@ -201,6 +202,9 @@ struct Qh400BuildTable {
     uint32_t off_avatar_anim_timer;
     uint32_t jolt_get_body_interface;
     uint32_t jolt_body_is_active;
+    uint32_t mesh_draw_main_shadow_site;
+    uint32_t mesh_draw_cab_shadow_site;
+    uint32_t mesh_draw_target;
 };
 
 constexpr Qh400BuildTable kBuild27184849 = {
@@ -226,6 +230,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0xD987B0u, {0xD9942Cu, 0xD995D2u, 0xD995E9u, 0xD9C15Cu, 0xDB72A7u, 0xDB72BEu, 0xDB8B3Cu, 0xDBF5E3u, 0xDBF671u, 0xDC3968u},
     0x1B596A0u, 0x1B6B050u, 0x1518u,
     0x3005C0u, 0x1692B20u,
+    0xC2A0EBu, 0xC2F30Fu, 0xC02D70u,
 };
 
 constexpr Qh400BuildTable kBuild27140130 = {
@@ -251,6 +256,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0xD4E870u, {0xD4F48Cu, 0xD4F632u, 0xD4F649u, 0xD528CCu, 0xD584E8u, 0xD5C7A4u, 0xD5C7BBu, 0xD5E1F1u, 0xD61713u, 0xD617A1u},
     0x1AE1680u, 0x1AF2EF0u, 0x14F8u,
     0x2E3040u, 0x161F7E0u,
+    0xBE376Au, 0xBE7819u, 0xBBD230u,
 };
 
 const Qh400BuildTable* g_build = &kBuild27184849;
@@ -308,6 +314,7 @@ static_assert(sizeof(SdlAudioSpec) == 12);
 
 using UpdateCameraFn = void (WIN_ABI *)(void*, void*, DtCamera*, void*, float, void*, uint8_t);
 using ScenePostFn = void (WIN_ABI *)(void*, void*, void*);
+using MeshDrawFn = void (WIN_ABI *)(void*, void*, void*, void*, const float*, const double*, uint64_t, float, void*, uint64_t);
 using ImGuiRenderFn = void (WIN_ABI *)();
 using SerializeSaveFn = void* (WIN_ABI *)(const uint8_t*, void*);
 using WorldComputeSiteSigFn = uint64_t (WIN_ABI *)(void*);
@@ -457,6 +464,8 @@ qh_assets::AsyncAssetLoader g_async_assets{};
 
 void* g_orig_update_camera = nullptr;
 void* g_orig_scene_post = nullptr;
+void* g_orig_mesh_draw_main_shadow = nullptr;
+void* g_orig_mesh_draw_cab_shadow = nullptr;
 void* g_orig_imgui_render[4]{};
 void* g_orig_serialize_save = nullptr;
 void* g_orig_destroy_device = nullptr;
@@ -522,6 +531,7 @@ void* g_heli_walk_shape = nullptr; // Layer 8 walkable decks (skid_step_l + skid
 // Inter-mod service bindings (optional; zero impact when absent)
 const DtVehicleFrameworkApi* g_vf_api = nullptr;
 const DtTemporalMvApi* g_temporal_mv_api = nullptr;
+const DtControlsUiApi* g_controls_ui_svc = nullptr;
 
 // Standalone sidecar persistence state (used only when vehicle-framework is absent)
 uint32_t g_active_site_hash = 0u;
@@ -2638,23 +2648,12 @@ uint64_t WIN_ABI hook_controls_panel(void* state, uint64_t a2, uint64_t a3, uint
                                      uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
     load_config_once();
     g_controls_panel_frame = g_ui_frame_seq;
-    g_ctrl_ui.active_state = state;
-    g_ctrl_ui.in_showing_combo = false;
-    g_ctrl_ui.state_masked_14 = false;
-
-    auto* showing_ptr = state ? static_cast<int32_t*>(state) : nullptr;
-    if (showing_ptr && g_ctrl_ui.heli_filter_only && *showing_ptr != -1) {
-        g_ctrl_ui.heli_filter_only = false;
-    }
+    g_ctrl_ui.on_panel_begin(state, g_controls_ui_svc);
 
     auto orig = reinterpret_cast<ControlsPanelFn>(g_orig_controls_panel);
     uint64_t rc = orig ? orig(state, a2, a3, a4, a5, a6, a7, a8, a9) : 0ull;
 
-    if (showing_ptr && g_ctrl_ui.state_masked_14) {
-        *showing_ptr = -1;
-        g_ctrl_ui.state_masked_14 = false;
-    }
-    g_ctrl_ui.active_state = nullptr;
+    g_ctrl_ui.on_panel_end(state);
     return rc;
 }
 
@@ -2663,14 +2662,10 @@ bool WIN_ABI hook_controls_showing_begin(const char* label, const char* preview,
     if (!orig) return false;
 
     if (label && str_eq(label, "##view")) {
-        auto* showing_ptr = g_ctrl_ui.active_state ? static_cast<int32_t*>(g_ctrl_ui.active_state) : nullptr;
-        if (g_ctrl_ui.heli_filter_only) preview = "helicopter";
+        preview = g_ctrl_ui.on_showing_begin_preview(preview, g_controls_ui_svc);
         bool open = orig(label, preview, flags);
         if (open) {
-            g_ctrl_ui.in_showing_combo = true;
-            if (showing_ptr && g_ctrl_ui.heli_filter_only && *showing_ptr == -1) {
-                *showing_ptr = -2;
-            }
+            g_ctrl_ui.on_showing_combo_opened(g_controls_ui_svc);
         }
         return open;
     }
@@ -2680,20 +2675,9 @@ bool WIN_ABI hook_controls_showing_begin(const char* label, const char* preview,
 void WIN_ABI hook_controls_showing_end() {
     auto orig = reinterpret_cast<EndComboFn>(g_orig_controls_showing_end);
     if (g_ctrl_ui.in_showing_combo && g_ui.selectable) {
-        auto* showing_ptr = g_ctrl_ui.active_state ? static_cast<int32_t*>(g_ctrl_ui.active_state) : nullptr;
-        bool picked_heli = g_ui.selectable("helicopter", g_ctrl_ui.heli_filter_only, 0, {});
-        if (picked_heli) {
-            g_ctrl_ui.heli_filter_only = true;
-            if (showing_ptr) *showing_ptr = -1;
-            for (int s = 0; s < qh::SecCount; ++s) g_ctrl_ui.sec_open[s] = true;
-        } else if (showing_ptr) {
-            if (*showing_ptr >= -1) {
-                g_ctrl_ui.heli_filter_only = false;
-            } else if (*showing_ptr == -2) {
-                *showing_ptr = -1;
-            }
-        }
-        g_ctrl_ui.in_showing_combo = false;
+        const bool is_mine = g_ctrl_ui.is_mine(g_controls_ui_svc);
+        const bool picked_heli = g_ui.selectable(qh_ui::ControlsUiContext::kFilterLabel, is_mine, 0, {});
+        g_ctrl_ui.on_showing_end_result(picked_heli, g_controls_ui_svc);
     }
     if (orig) orig();
 }
@@ -2702,13 +2686,7 @@ void WIN_ABI hook_controls_before_filter(const qh_hud::Vec2& pos) {
     auto orig = reinterpret_cast<SetCursorFn>(g_orig_controls_before_filter);
     if (orig) orig(pos);
 
-    if (g_ctrl_ui.active_state) {
-        auto* showing_ptr = static_cast<int32_t*>(g_ctrl_ui.active_state);
-        if (g_ctrl_ui.heli_filter_only && *showing_ptr == -1) {
-            *showing_ptr = 14;
-            g_ctrl_ui.state_masked_14 = true;
-        }
-    }
+    g_ctrl_ui.on_before_filter(g_controls_ui_svc);
 }
 
 // Runs only when the user actually confirms "Reset all controls" (never while the modal is open or on Cancel).
@@ -2722,15 +2700,9 @@ void WIN_ABI hook_controls_reset_confirm(void* bindings_mgr) {
 }
 
 void WIN_ABI hook_controls_scroll_end(void* text_str) {
-    auto* showing_ptr = g_ctrl_ui.active_state ? static_cast<int32_t*>(g_ctrl_ui.active_state) : nullptr;
-    if (showing_ptr && g_ctrl_ui.state_masked_14) {
-        *showing_ptr = -1;
-        g_ctrl_ui.state_masked_14 = false;
-    }
-    int32_t showing = showing_ptr ? *showing_ptr : -1;
-    if (g_ctrl_ui.heli_filter_only || showing == -1) {
+    if (g_ctrl_ui.on_scroll_end_should_draw(g_controls_ui_svc)) {
         qh::ControlLayout cur_lay = g_bindings.layout;
-        if (qh_ui::draw_helicopter_controls_sections(g_ui, g_ctrl_ui, g_bindings, cur_lay)) {
+        if (qh_ui::draw_helicopter_controls_sections(g_ui, g_ctrl_ui, g_bindings, cur_lay, g_controls_ui_svc)) {
             g_pool.set_all_layouts(g_bindings.layout);
             save_config();
         }
@@ -2742,13 +2714,7 @@ void WIN_ABI hook_controls_scroll_end(void* text_str) {
 int32_t WIN_ABI hook_controls_auto_showing(void* world) {
     auto orig = reinterpret_cast<ControlsAutoShowingFn>(g_orig_controls_auto_showing);
     int32_t res = orig ? orig(world) : 0;
-    if (local_in_heli()) {
-        g_ctrl_ui.heli_filter_only = true;
-        for (int s = 0; s < qh::SecCount; ++s) g_ctrl_ui.sec_open[s] = true;
-        return -1;
-    }
-    g_ctrl_ui.heli_filter_only = false;
-    return res;
+    return g_ctrl_ui.on_auto_showing(local_in_heli(), res, g_controls_ui_svc);
 }
 
 bool WIN_ABI hook_sdl_poll_event(void* ev) {
@@ -3186,6 +3152,40 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     }
 }
 
+void draw_active_helicopters_shadow_pass(void* renderer, void* cmd, void* pass,
+                                         const float* light_vp, const double* cam_pos) {
+    if (!g_in_gameplay || g_pool.active_count() == 0u) return;
+    if (!g_renderer.mesh.loaded || !g_renderer.buffers_uploaded) return;
+    const float engine_alpha = read_engine_interp_alpha();
+    const bool need_pose = !g_poses_updated_this_frame || (qh::absf(engine_alpha - g_last_pose_alpha) > 1e-6f);
+    for (uint32_t i = 0u; i < qh_pool::kMaxHelis; ++i) {
+        auto& s = g_pool.slots[i];
+        if (!s.active || !s.heli.spawned) continue;
+        if (need_pose) s.heli.update_render_pose(engine_alpha);
+        g_renderer.draw_helicopter_shadow_pass(renderer, cmd, pass, light_vp, cam_pos, s.heli);
+    }
+}
+
+void WIN_ABI hook_mesh_draw_main_shadow(void* renderer, void* cmd, void* pass, void* world,
+                                        const float* light_vp, const double* cam_pos,
+                                        uint64_t is_shadow, float max_dist, void* stats, uint64_t allow_coarse) {
+    auto orig = reinterpret_cast<MeshDrawFn>(g_orig_mesh_draw_main_shadow);
+    if (orig) orig(renderer, cmd, pass, world, light_vp, cam_pos, is_shadow, max_dist, stats, allow_coarse);
+    if ((is_shadow & 0xFFu) == 1u && pass && light_vp && cam_pos) {
+        draw_active_helicopters_shadow_pass(renderer, cmd, pass, light_vp, cam_pos);
+    }
+}
+
+void WIN_ABI hook_mesh_draw_cab_shadow(void* renderer, void* cmd, void* pass, void* world,
+                                       const float* light_vp, const double* cam_pos,
+                                       uint64_t is_shadow, float max_dist, void* stats, uint64_t allow_coarse) {
+    auto orig = reinterpret_cast<MeshDrawFn>(g_orig_mesh_draw_cab_shadow);
+    if (orig) orig(renderer, cmd, pass, world, light_vp, cam_pos, is_shadow, max_dist, stats, allow_coarse);
+    if ((is_shadow & 0xFFu) == 1u && pass && light_vp && cam_pos) {
+        draw_active_helicopters_shadow_pass(renderer, cmd, pass, light_vp, cam_pos);
+    }
+}
+
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
     if (g_in_gameplay && qh_assets::is_aligned_user_ptr(view, 8u)) {
         const float night = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(view) + 0x52Cu);
@@ -3500,9 +3500,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     gpu.bind_index       = reinterpret_cast<decltype(gpu.bind_index)>(api->resolve_rva(0x135BE30u + td));
     gpu.set_viewport     = reinterpret_cast<decltype(gpu.set_viewport)>(api->resolve_rva(0x135EF00u + td));
     gpu.set_scissor      = reinterpret_cast<decltype(gpu.set_scissor)>(api->resolve_rva(0x135EEC0u + td));
-    gpu.push_vs_uniform  = reinterpret_cast<decltype(gpu.push_vs_uniform)>(api->resolve_rva(0x135E720u + td));
-    gpu.push_ps_uniform  = reinterpret_cast<decltype(gpu.push_ps_uniform)>(api->resolve_rva(0x135E710u + td));
-    gpu.draw_indexed     = reinterpret_cast<decltype(gpu.draw_indexed)>(api->resolve_rva(0x135C550u + td));
+    gpu.push_vs_uniform        = reinterpret_cast<decltype(gpu.push_vs_uniform)>(api->resolve_rva(0x135E720u + td));
+    gpu.push_ps_uniform        = reinterpret_cast<decltype(gpu.push_ps_uniform)>(api->resolve_rva(0x135E710u + td));
+    gpu.bind_fragment_samplers = reinterpret_cast<decltype(gpu.bind_fragment_samplers)>(api->resolve_rva(0x135BDF0u + td));
+    gpu.draw_indexed           = reinterpret_cast<decltype(gpu.draw_indexed)>(api->resolve_rva(0x135C550u + td));
 
     g_sdl_get_gamepads     = reinterpret_cast<SdlGetGamepadsFn>(api->resolve_rva(0x135D180u + td));
     g_sdl_open_gamepad     = reinterpret_cast<SdlOpenGamepadFn>(api->resolve_rva(0x135E580u + td));
@@ -3559,6 +3560,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     CHECK_OK(api->hook_call(g_build->update_camera_site, g_build->update_camera_target, reinterpret_cast<void*>(&hook_update_camera), &g_orig_update_camera), "update_camera");
     CHECK_OK(api->hook_call(g_build->scene_post_site, g_build->scene_post_target, reinterpret_cast<void*>(&hook_scene_post), &g_orig_scene_post), "scene_post");
+    CHECK_OK(api->hook_call(g_build->mesh_draw_main_shadow_site, g_build->mesh_draw_target, reinterpret_cast<void*>(&hook_mesh_draw_main_shadow), &g_orig_mesh_draw_main_shadow), "mesh_draw_main_shadow");
+    CHECK_OK(api->hook_call(g_build->mesh_draw_cab_shadow_site, g_build->mesh_draw_target, reinterpret_cast<void*>(&hook_mesh_draw_cab_shadow), &g_orig_mesh_draw_cab_shadow), "mesh_draw_cab_shadow");
     constexpr ImGuiRenderFn kImGuiRenderHooks[4] = {
         &hook_imgui_render_site<0>,
         &hook_imgui_render_site<1>,
@@ -3640,6 +3643,17 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
             if (mv && DT_TEMPORAL_MV_HAS_FIELD(mv, submit_rigid_draw) && mv->is_active && mv->submit_rigid_draw) {
                 g_temporal_mv_api = mv;
                 host->log(DT_LOG_INFO, kLogTag, "Bound dt.temporal_mv v1 for per-pixel rigid motion vector replay");
+            }
+        }
+
+        // 1a) Shared Controls UI coordinator ("dt.controls_ui" v1)
+        if (!g_controls_ui_svc) {
+            uint32_t cui_ver = 0u;
+            const auto* cui = static_cast<const DtControlsUiApi*>(
+                host->query_service(DT_CONTROLS_UI_SERVICE_NAME, DT_CONTROLS_UI_API_VERSION, &cui_ver));
+            if (qh_ui::ControlsUiContext::has_valid_coord(cui)) {
+                g_controls_ui_svc = cui;
+                host->log(DT_LOG_INFO, kLogTag, "Bound dt.controls_ui v1 coordinator for multi-mod CONTROLS coexistence");
             }
         }
 

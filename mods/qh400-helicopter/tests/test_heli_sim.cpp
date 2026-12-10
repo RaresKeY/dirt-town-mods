@@ -1759,6 +1759,293 @@ int main() {
         check(click_pk > 40, "Procedural cockpit switch/door latch clicks render audible transients");
     }
 
+    // 29) Batch 2: CSM ShadowPS View_0 offset parsing & shadow-caster pass verification
+    {
+        static_assert(sizeof(qh_gpu::ShadowPS) == 256, "ShadowPS cbuffer must be 256 bytes");
+        alignas(16) uint8_t view_buf[2128]{};
+        auto put_f = [&](size_t off, float val) {
+            std::memcpy(view_buf + off, &val, sizeof(float));
+        };
+        for (int i = 0; i < 16; ++i) {
+            put_f(0x080u + i * 4u, 1.0f + 0.1f * i);
+            put_f(0x5F0u + i * 4u, 2.0f + 0.1f * i);
+            put_f(0x650u + i * 4u, 3.0f + 0.1f * i);
+        }
+        put_f(0x11Cu, 1.0f / 2048.0f); // shadow_texel_step
+        put_f(0x12Cu, 0.82f);          // light_0.w = shadow strength
+        put_f(0x180u, 0.0007f);        // shadow_0.x = main const bias
+        put_f(0x184u, 0.0019f);        // shadow_0.y = main slope bias
+        put_f(0x630u, 0.40f);          // cabShadow_0.x = main_u_scale
+        put_f(0x634u, 1.0f);           // cabShadow_0.y = cab_enabled
+        put_f(0x638u, 0.0003f);        // cabShadow_0.z = cab_const_bias
+        put_f(0x63Cu, 0.0009f);        // cabShadow_0.w = cab_slope_bias
+        put_f(0x640u, 0.50f);          // cabShadowB_0.x = cab_z_center
+        put_f(0x644u, 0.48f);          // cabShadowB_0.y = cab_z_half_range
+        put_f(0x648u, 0.0004f);        // cabShadowB_0.z = cab_main_extra_bias
+        put_f(0x690u, 1.0f);           // farShadow_0.x = far_enabled
+        put_f(0x694u, 0.0012f);        // farShadow_0.y = far_const_bias
+        put_f(0x698u, 0.0028f);        // farShadow_0.z = far_slope_bias
+        put_f(0x69Cu, 0.20f);          // farShadow_0.w = far_u_scale
+
+        qh_gpu::ShadowPS sps{};
+        check(qh_gpu::extract_shadow_ps_from_view(view_buf, sps), "extract_shadow_ps_from_view parses valid View_0");
+        check(std::fabs(sps.light_view_proj[15] - 2.5f) < 1e-5f, "lightViewProj_0 +0x080 parsed");
+        check(std::fabs(sps.cab_light_view_proj[15] - 3.5f) < 1e-5f, "cabLightViewProj_0 +0x5F0 parsed");
+        check(std::fabs(sps.far_light_view_proj[15] - 4.5f) < 1e-5f, "farLightViewProj_0 +0x650 parsed");
+        check(std::fabs(sps.shadow_params[0] - 0.0007f) < 1e-6f && std::fabs(sps.shadow_params[1] - 0.0019f) < 1e-6f,
+              "shadow_0 +0x180 biases parsed");
+        check(std::fabs(sps.shadow_params[2] - (1.0f / 2048.0f)) < 1e-7f, "shadow_texel_step +0x11C parsed");
+        check(std::fabs(sps.shadow_params[3] - 0.82f) < 1e-5f, "light_0.w +0x12C shadow strength parsed");
+        check(std::fabs(sps.cab_shadow[0] - 0.40f) < 1e-5f && std::fabs(sps.cab_shadow[1] - 1.0f) < 1e-5f
+              && std::fabs(sps.cab_shadow[2] - 0.0003f) < 1e-6f && std::fabs(sps.cab_shadow[3] - 0.0009f) < 1e-6f,
+              "cabShadow_0 +0x630 parsed");
+        check(std::fabs(sps.cab_shadow_b[0] - 0.50f) < 1e-5f && std::fabs(sps.cab_shadow_b[1] - 0.48f) < 1e-5f
+              && std::fabs(sps.cab_shadow_b[2] - 0.0004f) < 1e-6f,
+              "cabShadowB_0 +0x640 parsed");
+        check(std::fabs(sps.far_shadow[0] - 1.0f) < 1e-5f && std::fabs(sps.far_shadow[1] - 0.0012f) < 1e-6f
+              && std::fabs(sps.far_shadow[2] - 0.0028f) < 1e-6f && std::fabs(sps.far_shadow[3] - 0.20f) < 1e-5f,
+              "farShadow_0 +0x690 parsed");
+
+        // NaN matrix element must fail cleanly and leave shadow strength zeroed
+        put_f(0x080u, std::nanf(""));
+        check(!qh_gpu::extract_shadow_ps_from_view(view_buf, sps) && sps.shadow_params[3] == 0.0f,
+              "extract_shadow_ps_from_view rejects NaN lightViewProj cleanly");
+        check(!qh_gpu::extract_shadow_ps_from_view(nullptr, sps), "extract_shadow_ps_from_view rejects null view");
+
+        // Verify draw_helicopter_shadow_pass binds pipe_shadow, skips transparent/ground-shadow chunks,
+        // preserves viewport/scissor, and computes camera-relative light_vp * model.
+        struct MockShadowRecorder {
+            void* bound_pipe = nullptr;
+            uint32_t draw_calls = 0u;
+            uint32_t vp_calls = 0u;
+            uint32_t sc_calls = 0u;
+            std::vector<uint32_t> first_indices;
+            qh_gpu::PartVS last_vs{};
+        };
+        static MockShadowRecorder s_sh_rec{};
+        s_sh_rec = {};
+
+        qh_gpu::HeliRenderer hr{};
+        hr.renderer_tail_delta = 0x48u;
+        hr.gpu.bind_pipeline = +[](void*, void* pipe) QH_WIN_ABI { s_sh_rec.bound_pipe = pipe; };
+        hr.gpu.bind_vertex = +[](void*, uint32_t, const qh_gpu::BufferBinding*, uint32_t) QH_WIN_ABI {};
+        hr.gpu.bind_index = +[](void*, const qh_gpu::BufferBinding*, uint32_t) QH_WIN_ABI {};
+        hr.gpu.set_viewport = +[](void*, const qh_gpu::Viewport*) QH_WIN_ABI { ++s_sh_rec.vp_calls; };
+        hr.gpu.set_scissor = +[](void*, const qh_gpu::Rect*) QH_WIN_ABI { ++s_sh_rec.sc_calls; };
+        hr.gpu.push_vs_uniform = +[](void*, uint32_t slot, const void* data, uint32_t len) QH_WIN_ABI {
+            if (slot == 0u && len == sizeof(qh_gpu::PartVS)) {
+                std::memcpy(&s_sh_rec.last_vs, data, sizeof(qh_gpu::PartVS));
+            }
+        };
+        hr.gpu.draw_indexed = +[](void*, uint32_t, uint32_t, uint32_t first_idx, int32_t, uint32_t) QH_WIN_ABI {
+            ++s_sh_rec.draw_calls;
+            s_sh_rec.first_indices.push_back(first_idx);
+        };
+
+        int dummy_dev = 1, dummy_vb = 2, dummy_ib = 3, dummy_pipe = 4, dummy_cmd = 5, dummy_pass = 6;
+        alignas(16) uint8_t mock_owner[0x40]{};
+        void* dev_ptr = &dummy_dev;
+        std::memcpy(mock_owner + 0x00u, &dev_ptr, sizeof(void*));
+        alignas(16) uint8_t mock_renderer[0xC40]{};
+        void* owner_ptr = mock_owner;
+        std::memcpy(mock_renderer + 0xB28u + 0x48u, &owner_ptr, sizeof(void*));
+        uint32_t sh_fmt = qh_gpu::kTexD32F;
+        std::memcpy(mock_renderer + 0xBB4u + 0x48u, &sh_fmt, sizeof(uint32_t));
+
+        hr.device = &dummy_dev;
+        hr.shadow_depth_format = qh_gpu::kTexD32F;
+        hr.vb = &dummy_vb;
+        hr.ib = &dummy_ib;
+        hr.pipe_shadow = &dummy_pipe;
+        hr.buffers_uploaded = true;
+        hr.mesh.loaded = true;
+        hr.mesh.part_count = qh_mesh::PART_GROUND_SHADOW + 1u;
+        for (uint32_t p = 0u; p < hr.mesh.part_count; ++p) {
+            hr.mesh.parts[p].parent_id = -1;
+        }
+        hr.mesh.chunk_count = 6u;
+        hr.mesh.chunks[0] = {qh_mesh::PART_BODY, qh_mesh::BUCKET_OPAQUE, 100u, 36u};
+        hr.mesh.chunks[1] = {qh_mesh::PART_LAMP_TOP_BEACON, qh_mesh::BUCKET_LAMP, 200u, 12u};
+        hr.mesh.chunks[2] = {qh_mesh::PART_BODY, qh_mesh::BUCKET_GLASS, 300u, 18u};
+        hr.mesh.chunks[3] = {qh_mesh::PART_SWEPT_MAIN_DISC, qh_mesh::BUCKET_ROTOR_BLUR, 400u, 24u};
+        hr.mesh.chunks[4] = {qh_mesh::PART_GROUND_SHADOW, qh_mesh::BUCKET_SHADOW, 500u, 6u};
+        hr.mesh.chunks[5] = {qh_mesh::PART_GROUND_SHADOW, qh_mesh::BUCKET_OPAQUE, 600u, 6u}; // Explicitly excluded part_id!
+
+        qh::HeliState sh_heli{};
+        sh_heli.place_on_pad(110.0, 205.0, 0.0f, flat_terrain, nullptr);
+        sh_heli.update_render_pose(1.0f);
+        const double cam_d[3] = {100.0, 5.0, 200.0};
+        const float id_vp[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+        hr.draw_helicopter_shadow_pass(mock_renderer, &dummy_cmd, &dummy_pass, id_vp, cam_d, sh_heli);
+        check(s_sh_rec.bound_pipe == &dummy_pipe, "Shadow pass binds pipe_shadow");
+        check(s_sh_rec.vp_calls == 0u && s_sh_rec.sc_calls == 0u, "Shadow pass preserves Dirt Town shadow viewport & scissor");
+        check(s_sh_rec.draw_calls == 2u && s_sh_rec.first_indices.size() == 2u
+              && s_sh_rec.first_indices[0] == 100u && s_sh_rec.first_indices[1] == 200u,
+              "Shadow pass draws ONLY opaque + lamp chunks and skips glass/blur/ground-shadow");
+        check(std::fabs(s_sh_rec.last_vs.mvp[12] - 10.0f) < 0.05f && std::fabs(s_sh_rec.last_vs.mvp[14] - 5.0f) < 0.05f,
+              "Shadow pass computes double-precision camera-relative MVP");
+    }
+
+    // 30) Batch 2: Extended QH-400 <-> VF auxiliary flag sync (doors, lights, wipers, crashed)
+    {
+        qh_pool::HeliPool auth_pool{};
+        qh_pool::HeliPool remote_pool{};
+        auth_pool.reset_all(qh::ControlLayout::DualHand);
+        remote_pool.reset_all(qh::ControlLayout::DualHand);
+
+        const uint32_t uid = 0x10000007u;
+        const double spawn_p[3] = {40.0, 10.0, -25.0};
+        check(auth_pool.on_vf_spawn(uid, spawn_p, 0.5f, qh::ControlLayout::DualHand, flat_terrain, nullptr) == 1u,
+              "Authoritative helicopter spawned for flag sync test");
+        const int32_t aidx = auth_pool.find_by_uid(uid);
+        check(aidx >= 0, "Authoritative slot found");
+
+        // Test first-sync VFSV v3 restore unpacking of auxiliary flags (doors=1 | wipers=4 | crashed=8 = 13)
+        DtVfExternalSimState restore_st{};
+        restore_st.pos[0] = spawn_p[0]; restore_st.pos[1] = spawn_p[1]; restore_st.pos[2] = spawn_p[2];
+        qh_pool::basis_to_vf_row_major(qh::Mat3::rot_y(0.5f), restore_st.basis);
+        restore_st.external_load = 2.0f + 13.0f;
+        restore_st.spawned = 1u;
+        restore_st.is_remote_proxy = 0u;
+        auth_pool.on_vf_sync(uid, &restore_st, qh::ControlLayout::DualHand);
+        auto& ah = auth_pool.slots[aidx].heli;
+        check(ah.doors_open && !ah.landing_lights && ah.wipers_on && ah.crashed,
+              "First authoritative on_vf_sync unpacks restored VFSV v3 flags including crashed");
+        check(std::fabs(restore_st.external_load - 15.0f) < 1e-4f,
+              "Authoritative on_vf_sync re-encodes 2.0 + 13.0 = 15.0 into external_load");
+
+        // Exhaustively round-trip all 16 combinations of (doors_open | landing_lights | wipers_on | crashed)
+        for (uint32_t mask = 0u; mask < 16u; ++mask) {
+            ah.doors_open = (mask & 1u) != 0u;
+            ah.landing_lights = (mask & 2u) != 0u;
+            ah.wipers_on = (mask & 4u) != 0u;
+            ah.crashed = (mask & 8u) != 0u;
+
+            DtVfExternalSimState wire{};
+            wire.spawned = 1u;
+            wire.is_remote_proxy = 0u;
+            auth_pool.on_vf_sync(uid, &wire, qh::ControlLayout::DualHand);
+            check(std::fabs(wire.external_load - (2.0f + static_cast<float>(mask))) < 1e-4f,
+                  "Local authoritative on_vf_sync encodes exact 4-bit auxiliary flag mask into external_load");
+
+            // Deliver wire payload to remote proxy pool
+            wire.is_remote_proxy = 1u;
+            remote_pool.on_vf_sync(uid, &wire, qh::ControlLayout::DualHand);
+            const int32_t ridx = remote_pool.find_by_uid(uid);
+            check(ridx >= 0, "Remote proxy slot allocated");
+            const auto& rh = remote_pool.slots[ridx].heli;
+            check(rh.doors_open == ah.doors_open && rh.landing_lights == ah.landing_lights
+                  && rh.wipers_on == ah.wipers_on && rh.crashed == ah.crashed,
+                  "Remote proxy on_vf_sync unpacks all 4 auxiliary flags including crashed identically");
+        }
+    }
+
+    // 31) Batch 2: Shared "dt.controls_ui" v1 multi-mod coexistence & standalone fallback
+    {
+        static std::string s_coord_active{};
+        s_coord_active.clear();
+        const DtControlsUiApi coord_vtable{
+            DT_CONTROLS_UI_API_VERSION,
+            sizeof(DtControlsUiApi),
+            +[](const char* fid) { s_coord_active = (fid && fid[0]) ? fid : ""; },
+            +[]() -> const char* { return s_coord_active.empty() ? nullptr : s_coord_active.c_str(); },
+            +[](const char* fid) -> uint8_t {
+                return (fid && fid[0] && s_coord_active == fid) ? 1u : 0u;
+            },
+            +[](int32_t showing_val) {
+                if (showing_val >= 0 && showing_val != DT_CONTROLS_UI_SHOWING_MOD_MASK) {
+                    s_coord_active.clear();
+                }
+            },
+        };
+        const DtControlsUiApi* svc = &coord_vtable;
+        check(qh_ui::ControlsUiContext::has_valid_coord(svc), "Valid dt.controls_ui v1 coordinator recognized");
+
+        qh_ui::ControlsUiContext qh_ctx{};
+        int32_t showing = DT_CONTROLS_UI_SHOWING_EVERYTHING; // -1
+
+        // A) Sibling mod ("vehicle_framework") is active -> QH-400 must not clobber or draw
+        svc->set_active_filter("vehicle_framework");
+        qh_ctx.on_panel_begin(&showing, svc);
+        check(std::string(qh_ctx.on_showing_begin_preview("mod vehicles", svc)) == "mod vehicles",
+              "QH-400 leaves sibling preview untouched when vehicle_framework is active");
+        qh_ctx.on_showing_combo_opened(svc);
+        check(showing == DT_CONTROLS_UI_SHOWING_COMBO_GUARD, "Opening combo with any mod filter sets -2 guard");
+        // User does not pick helicopter while combo stays at -2 (sibling selected or closed without vanilla click)
+        qh_ctx.on_showing_end_result(false, svc);
+        check(svc->is_filter_active("vehicle_framework") == 1u,
+              "QH-400 showing_end never clobbers sibling's -2 selection");
+        qh_ctx.on_before_filter(svc);
+        check(showing == DT_CONTROLS_UI_SHOWING_MOD_MASK, "before_filter masks -2 -> 14 when any mod filter active");
+        check(!qh_ctx.on_scroll_end_should_draw(svc),
+              "scroll_end hides QH-400 sections while vehicle_framework filter is active");
+        check(showing == DT_CONTROLS_UI_SHOWING_EVERYTHING, "scroll_end restores 14 -> -1");
+        qh_ctx.on_panel_end(&showing);
+        check(showing == DT_CONTROLS_UI_SHOWING_EVERYTHING, "panel_end preserves -1");
+
+        // B) auto_showing when NOT in heli must NOT clear sibling's "vehicle_framework" filter!
+        check(qh_ctx.on_auto_showing(false, 2, svc) == 2 && svc->is_filter_active("vehicle_framework") == 1u,
+              "auto_showing(false) preserves sibling vehicle_framework filter");
+
+        // C) User picks "helicopter" in combo -> switches cleanly from VF to QH-400
+        qh_ctx.on_panel_begin(&showing, svc);
+        qh_ctx.on_showing_combo_opened(svc);
+        qh_ctx.on_showing_end_result(true, svc);
+        check(svc->is_filter_active("qh400_helicopter") == 1u && showing == DT_CONTROLS_UI_SHOWING_COMBO_GUARD,
+              "Clicking helicopter selects qh400_helicopter and sets -2 guard");
+        check(std::string(qh_ctx.on_showing_begin_preview("everything", svc)) == "helicopter",
+              "Preview becomes 'helicopter' when qh400_helicopter is active");
+        for (int s = 0; s < qh::SecCount; ++s) check(qh_ctx.sec_open[s], "Picking helicopter opens all sections");
+        qh_ctx.on_before_filter(svc);
+        check(showing == DT_CONTROLS_UI_SHOWING_MOD_MASK, "before_filter masks -2 -> 14 for qh400_helicopter");
+        check(qh_ctx.on_scroll_end_should_draw(svc) && showing == DT_CONTROLS_UI_SHOWING_EVERYTHING,
+              "scroll_end restores -1 and draws QH-400 sections when qh400_helicopter is active");
+        qh_ctx.on_panel_end(&showing);
+
+        // D) Vanilla category switch (e.g. showing = 3) clears mod filter via clear_if_vanilla_changed
+        showing = 3;
+        qh_ctx.on_panel_begin(&showing, svc);
+        check(svc->get_active_filter() == nullptr, "Vanilla category change clears active mod filter");
+        check(!qh_ctx.on_scroll_end_should_draw(svc), "QH-400 stays hidden on vanilla category 3");
+        qh_ctx.on_panel_end(&showing);
+
+        // E) Vanilla Everything (-1) draws QH-400 sections when no mod filter is active
+        showing = DT_CONTROLS_UI_SHOWING_EVERYTHING;
+        qh_ctx.on_panel_begin(&showing, svc);
+        check(qh_ctx.on_scroll_end_should_draw(svc), "Everything (-1) draws QH-400 sections when no mod filter active");
+        qh_ctx.on_panel_end(&showing);
+
+        // F) auto_showing(true) selects qh400_helicopter and auto_showing(false) clears ONLY ours
+        check(qh_ctx.on_auto_showing(true, 0, svc) == DT_CONTROLS_UI_SHOWING_EVERYTHING
+              && svc->is_filter_active("qh400_helicopter") == 1u,
+              "auto_showing(true) selects qh400_helicopter");
+        check(qh_ctx.on_auto_showing(false, 4, svc) == 4 && svc->get_active_filter() == nullptr,
+              "auto_showing(false) clears qh400_helicopter when ours was active");
+
+        // G) Seamless fallback when dt.controls_ui service is absent (svc == nullptr)
+        qh_ui::ControlsUiContext fb{};
+        showing = DT_CONTROLS_UI_SHOWING_EVERYTHING;
+        fb.on_panel_begin(&showing, nullptr);
+        fb.on_showing_combo_opened(nullptr);
+        fb.on_showing_end_result(true, nullptr);
+        check(fb.heli_filter_only && showing == DT_CONTROLS_UI_SHOWING_COMBO_GUARD,
+              "Fallback mode selects heli_filter_only and sets -2");
+        fb.on_before_filter(nullptr);
+        check(showing == DT_CONTROLS_UI_SHOWING_MOD_MASK, "Fallback mode masks 14");
+        check(fb.on_scroll_end_should_draw(nullptr) && showing == DT_CONTROLS_UI_SHOWING_EVERYTHING,
+              "Fallback mode restores -1 and draws QH-400");
+        fb.on_panel_end(&showing);
+        showing = 2;
+        fb.on_panel_begin(&showing, nullptr);
+        check(!fb.heli_filter_only && !fb.on_scroll_end_should_draw(nullptr),
+              "Fallback mode clears heli_filter_only on vanilla category change");
+    }
+
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
     std::printf("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED! (audio peak=%d)\n", peak);
     return 0;
