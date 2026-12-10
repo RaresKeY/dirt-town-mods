@@ -571,6 +571,7 @@ float g_on_foot_cooldown = 0.0f;
 uint32_t g_on_foot_stable_ticks = 0u;
 bool g_poses_updated_this_frame = false;
 float g_last_pose_alpha = 1.0f;
+float g_last_night_factor = 0.0f;
 int32_t g_board_seat_hint = 0;
 void* g_last_world = nullptr;
 uint64_t g_ui_frame_seq = 0u;
@@ -1002,6 +1003,129 @@ void destroy_slot_jolt_bodies(qh_pool::HeliSlot& s, void* world_hint) {
     s.jolt_world = nullptr;
 }
 
+void clear_qh400_dynamic_lights() {
+    if (!g_vf_api || !DT_VF_HAS_FIELD(g_vf_api, submit_external_dynamic_lights)
+        || !g_vf_api->submit_external_dynamic_lights) {
+        return;
+    }
+    g_vf_api->submit_external_dynamic_lights("qh400_helicopter", nullptr, 0u);
+}
+
+// Submit active QH-400 searchlights, top beacon, and belly strobe into Dirt Town's clustered Forward+
+// lighting pipeline via dt.vehicle_framework v1.4 (no-op when standalone or running against < v1.4).
+__attribute__((noinline)) void submit_qh400_dynamic_lights() {
+    if (!g_vf_api || !DT_VF_HAS_FIELD(g_vf_api, submit_external_dynamic_lights)
+        || !g_vf_api->submit_external_dynamic_lights) {
+        return;
+    }
+    if (!g_in_gameplay || g_pool.active_count() == 0u) {
+        g_vf_api->submit_external_dynamic_lights("qh400_helicopter", nullptr, 0u);
+        return;
+    }
+
+    constexpr uint32_t kMaxSubmittedLights = 16u;
+    DtVfDynamicLight lights[kMaxSubmittedLights]{};
+    uint32_t count = 0u;
+
+    const float searchlight_int = qh::lerpf(2.8f, 6.2f, g_last_night_factor);
+    const qh::Vec3 searchlight_aim_local = qh::normalize(qh::Vec3{0.0f, -0.38f, -1.0f});
+    const int32_t occ_idx = (g_pool.occupied() != nullptr) ? g_pool.occupied_slot : -1;
+    const int32_t near_idx = g_pool.nearest_slot;
+
+    auto emit_slot = [&](uint32_t slot_idx) {
+        if (count >= kMaxSubmittedLights || slot_idx >= qh_pool::kMaxHelis) return;
+        const auto& s = g_pool.slots[slot_idx];
+        if (!s.active || !s.heli.spawned) return;
+
+        const auto& heli = s.heli;
+        const bool is_hero = (static_cast<int32_t>(slot_idx) == occ_idx);
+        const uint8_t hero_flag = is_hero ? static_cast<uint8_t>(DT_VF_DYN_LIGHT_HERO) : 0u;
+        // Lock emitters to the interpolated render pose so world cones track the rendered fuselage 1:1.
+        const qh::Vec3d draw_pos = heli.display_pos();
+        const qh::Mat3 draw_basis = heli.display_basis();
+
+        auto push_spot = [&](const qh::Vec3& local_pos, const qh::Vec3& world_dir,
+                             float r, float g, float b, float range_m,
+                             float cos_inner, float cos_outer, uint8_t priority) {
+            if (count >= kMaxSubmittedLights) return;
+            const qh::Vec3 off = draw_basis.mul(local_pos);
+            DtVfDynamicLight& l = lights[count++];
+            l.world_pos[0] = draw_pos.x + static_cast<double>(off.x);
+            l.world_pos[1] = draw_pos.y + static_cast<double>(off.y);
+            l.world_pos[2] = draw_pos.z + static_cast<double>(off.z);
+            l.world_dir[0] = world_dir.x;
+            l.world_dir[1] = world_dir.y;
+            l.world_dir[2] = world_dir.z;
+            l.color_rgb[0] = r;
+            l.color_rgb[1] = g;
+            l.color_rgb[2] = b;
+            l.range_m = range_m;
+            l.cos_inner = cos_inner;
+            l.cos_outer = cos_outer;
+            l.priority = priority;
+            l.flags = hero_flag;
+        };
+
+        auto push_omni = [&](const qh::Vec3& local_pos, float r, float g, float b,
+                             float range_m, uint8_t priority) {
+            if (count >= kMaxSubmittedLights) return;
+            const qh::Vec3 off = draw_basis.mul(local_pos);
+            DtVfDynamicLight& l = lights[count++];
+            l.world_pos[0] = draw_pos.x + static_cast<double>(off.x);
+            l.world_pos[1] = draw_pos.y + static_cast<double>(off.y);
+            l.world_pos[2] = draw_pos.z + static_cast<double>(off.z);
+            l.world_dir[0] = 0.0f;
+            l.world_dir[1] = -1.0f;
+            l.world_dir[2] = 0.0f;
+            l.color_rgb[0] = r;
+            l.color_rgb[1] = g;
+            l.color_rgb[2] = b;
+            l.range_m = range_m;
+            l.cos_inner = -1.0f;
+            l.cos_outer = -1.1f;
+            l.priority = priority;
+            l.flags = static_cast<uint8_t>(hero_flag | DT_VF_DYN_LIGHT_OMNI);
+        };
+
+        // Twin chin searchlights (-Z nose forward, +X starboard, +Y up; matches PART_BEAM_CONE_L/R)
+        if (heli.landing_lights) {
+            const qh::Vec3 aim_world = qh::normalize(draw_basis.mul(searchlight_aim_local));
+            const uint8_t prio = is_hero ? 220u : 140u;
+            const float sr = 1.0f * searchlight_int;
+            const float sg = 0.96f * searchlight_int;
+            const float sb = 0.85f * searchlight_int;
+            push_spot({-0.23f, 0.94f, -2.646f}, aim_world, sr, sg, sb, 75.0f, 0.970296f, 0.882948f, prio);
+            push_spot({ 0.23f, 0.94f, -2.646f}, aim_world, sr, sg, sb, 75.0f, 0.970296f, 0.882948f, prio);
+        }
+
+        // Top red rotating beacon (matches PART_LAMP_TOP_BEACON / PART_HALO_TOP_BEACON)
+        const float beacon = heli.beacon_pulse();
+        if (beacon > 0.05f) {
+            const float b_int = 3.2f * beacon;
+            push_omni({0.0f, 3.62f, 5.44f}, 1.0f * b_int, 0.12f * b_int, 0.08f * b_int,
+                      14.0f, is_hero ? 190u : 110u);
+        }
+
+        // Belly double-flash white strobe (matches PART_LAMP_BELLY_STROBE / PART_HALO_BELLY_STROBE)
+        const float strobe = heli.strobe_flash();
+        if (strobe > 0.05f) {
+            const float s_int = 4.5f * strobe;
+            push_omni({0.0f, 0.57f, 0.36f}, 0.95f * s_int, 0.98f * s_int, 1.0f * s_int,
+                      24.0f, is_hero ? 180u : 100u);
+        }
+    };
+
+    // Pack the local player's occupied hero helicopter and nearest helicopter first under the 16-light cap.
+    if (occ_idx >= 0) emit_slot(static_cast<uint32_t>(occ_idx));
+    if (near_idx >= 0 && near_idx != occ_idx) emit_slot(static_cast<uint32_t>(near_idx));
+    for (uint32_t i = 0u; i < qh_pool::kMaxHelis && count < kMaxSubmittedLights; ++i) {
+        if (static_cast<int32_t>(i) == occ_idx || static_cast<int32_t>(i) == near_idx) continue;
+        emit_slot(i);
+    }
+
+    g_vf_api->submit_external_dynamic_lights("qh400_helicopter", count ? lights : nullptr, count);
+}
+
 // Clear world-bound runtime state when returning to the main menu or switching worlds/saves.
 void reset_world_session() {
     g_in_gameplay = false;
@@ -1020,6 +1144,7 @@ void reset_world_session() {
     g_on_foot_cooldown = 0.0f;
     g_on_foot_stable_ticks = 0u;
     g_poses_updated_this_frame = false;
+    g_last_night_factor = 0.0f;
     g_board_seat_hint = 0;
     g_have_prev_listener_pos = false;
     g_acc_mouse_dx = 0.0f;
@@ -1033,6 +1158,7 @@ void reset_world_session() {
     g_edges = {};
     for (uint32_t i = 0u; i < qh_pool::kMaxHelis; ++i) g_pending_audio[i] = {};
     g_pool.reset_all(g_bindings.layout);
+    clear_qh400_dynamic_lights();
     g_audio.stop_all();
     if (g_audio_stream && g_sdl_clear_audio) {
         g_sdl_clear_audio(g_audio_stream);
@@ -2692,6 +2818,8 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     }
     g_poses_updated_this_frame = true;
     g_last_pose_alpha = engine_alpha;
+    // Submit before the pause/photo-mode early return so lights stay active while paused.
+    submit_qh400_dynamic_lights();
 
     auto make_listener = [&](float step_dt) -> qh_audio::Listener3D {
         qh_audio::Listener3D lst{};
@@ -2796,6 +2924,12 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
 }
 
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
+    if (g_in_gameplay && qh_assets::is_aligned_user_ptr(view, 8u)) {
+        const float night = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(view) + 0x52Cu);
+        if (qh_pool::is_finite_f(night)) {
+            g_last_night_factor = qh::clampf(night, 0.0f, 1.0f);
+        }
+    }
     // Skip asset adoption and GPU pipeline compilation completely when no QH-400 is active!
     if (g_in_gameplay && g_pool.active_count() > 0u) {
         adopt_staged_assets_if_ready();
@@ -3267,6 +3401,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         };
         auto on_vf_despawn = +[](uint32_t uid, void*) {
             g_pool.on_vf_despawn(uid, g_bindings.layout, &destroy_slot_jolt_bodies, g_last_world);
+            if (g_in_gameplay && g_pool.active_count() == 0u) clear_qh400_dynamic_lights();
         };
         auto on_vf_seat = +[](uint32_t uid, uint32_t seat_idx, int32_t player_slot, void*) {
             const int32_t local_slot = read_local_player_slot(g_last_world);
@@ -3301,7 +3436,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         if (vf->register_external_vehicle(&reg)) {
             g_vf_api = vf;
             s_vf_registered = true;
-            host->log(DT_LOG_INFO, kLogTag, "Registered multi-instance Quartz QH-400 adapter with dt.vehicle_framework v1.1");
+            if (DT_VF_HAS_FIELD(vf, submit_external_dynamic_lights) && vf->submit_external_dynamic_lights) {
+                host->log(DT_LOG_INFO, kLogTag, "Registered multi-instance Quartz QH-400 adapter with dt.vehicle_framework v1.4 (dynamic lights)");
+            } else {
+                host->log(DT_LOG_INFO, kLogTag, "Registered multi-instance Quartz QH-400 adapter with dt.vehicle_framework v1.1");
+            }
         }
     };
     bind_services(&g_host_api);
