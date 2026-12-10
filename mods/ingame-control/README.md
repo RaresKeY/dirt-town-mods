@@ -1,62 +1,50 @@
 # In-game Mod Control
 
-Optional standalone plugin for Dirt Town Steam builds `27184849` and `27140130`.
-It requires the Native Mod Loader runtime host (`version.dll`, ABI v1) from the
-same or a newer build (gracefully falling back to basic checkboxes on older hosts).
+> [!IMPORTANT]
+> **Built into `Dirt Town Native Mod Loader` (`runtime/version.dll`) — standalone install no longer needed.**
+>
+> **In-game Mod Control** is now built directly into `Dirt Town Native Mod Loader` (`runtime/version.dll`). Players using the current **Runtime Only** or **Desktop Mod Loader** do **not** need to download or install this standalone plugin anymore.
+>
+> The built-in host **MODS** menu (accessible from the **Main Menu**, **ESC Pause Menu**, and conflict-free **F6** standalone / **F7** automatically when chainloading — configurable via `[ui]` in `dt_mods.toml`) supersedes this package and adds built-in **MOD SETTINGS** coordination, Co-op compatibility tags/summary, a **Chainload** manager tab, one-click **Fix Deps**, missing-provider guidance, unextracted-ZIP hints, and one-click privacy-scrubbed **Export Diag** (`dt_diagnostics.txt`).
+>
+> When running a current `version.dll`, any leftover `dt_mods/ingame-control/` or `mods/ingame-control/` folder is **automatically skipped** while the built-in menu is active. Only if you explicitly want to disable the built-in host menu and fall back to this legacy plugin, set the following in `dt_mods.toml` beside `dirttown.exe`:
+>
+> ```toml
+> [ui]
+> mods_menu = false
+> ```
 
-## Features
+---
+
+## Legacy Compatibility (Older Runtime Hosts)
+
+This standalone plugin (`ingame_control.dll`) is retained only for backwards compatibility with older Dirt Town Native Mod Loader runtime hosts (`version.dll`, ABI v1) on Steam builds `27184849` and `27140130` that predate the built-in host **MODS** menu.
+
+### Legacy Features
 
 - **Main Menu & ESC Pause Menu access + focus-gated F6:** Click **MODS** on the
   title screen or in the **ESC** pause menu footer, or press **F6** while Dirt Town
-  is the active foreground window (pressing F6 in another application never toggles
-  the menu).
-- **Live runtime status badges:** Each installed mod displays its current runtime
-  status (`Active`, `Off`, `Conflict`, `Missing Req`, `No DLL`, `Unsupported`, or
-  `Failed`) alongside a detail strip showing its ID, `Requires`, `Conflicts`, and
-  host skip detail on hover or selection.
-- **Interactive conflict & dependency diagnostics:** Toggling a checkbox immediately
-  highlights and names exact conflicting or required mods (for example,
-  `Conflicts with: fsr` or `Requires: vehicle-framework`), warns clearly if you
-  uncheck **In-game Mod Control** itself, and displays the host's exact named
-  validation error message from `save_mod_choices_ex()` if **Apply** is rejected.
-- **Full keyboard navigation & clean modal handling:** Use **Up/Down** to select
-  mods, **Left/Right** to flip pages (`Page X / Y`), **Space/Enter** to toggle,
-  and **ESC** (or **X** / **Cancel** / **F6**) to close and discard unsaved edits.
-  **Reset** reverts unsaved changes in place, and **MODS** automatically
-  de-conflicts with the native **MOD SETTINGS** modal so the two panels never stack.
+  is the active foreground window.
+- **Live runtime status badges:** Displays per-mod runtime status (`Active`, `Off`,
+  `Conflict`, `Missing Req`, `No DLL`, `Unsupported`, or `Failed`) alongside a
+  detail strip showing ID, `Requires`, `Conflicts`, and host skip detail.
+- **Conflict & dependency diagnostics:** Highlights conflicting or required mods
+  on toggle and displays the host's named validation error from
+  `save_mod_choices_ex()` if **Apply** is rejected.
+- **Keyboard navigation & modal coordination:** Supports **Up/Down**, **Left/Right**
+  pagination, **Space/Enter** toggle, **Reset**, **ESC** cancel, and de-conflicts
+  with **MOD SETTINGS**.
 
-## Installation
+### Legacy Manual Installation (Older `version.dll` Only)
 
-1. In the desktop loader, import the In-game Mod Control ZIP, check
-   **In-game Mod Control**, and click **Apply to Steam**.
-2. In Dirt Town, click **MODS** on the title screen or ESC pause menu, or press
-   **F6**.
-3. Check or uncheck individual mods, review any inline conflict/requirement notes,
-   and click **Apply**. Restart Dirt Town to run with those choices.
-
-## Manual installation
-
-1. With Dirt Town closed, copy `runtime/version.dll` from the matching Runtime
-   Only ZIP into the Steam game folder, beside `dirttown.exe`.
-2. Copy `mod.json` and `ingame_control.dll` from this ZIP into
-   `dt_mods/ingame-control/` (or legacy `mods/ingame-control/`) inside that game
-   folder.
-3. For each other plugin, copy its `mod.json` and DLL into `dt_mods/<id>/` (or
-   `mods/<id>/`), using the `id` in its manifest as the folder name. Follow the
-   plugin's instructions for any local vendor DLL it needs. Install only one
-   upscaler at a time.
-4. On Linux or Steam Deck with Proton, set the game's Steam launch option to
-   `WINEDLLOVERRIDES="version=n,b" %command%`. Launch the game and use **MODS**
-   or **F6** to choose which installed plugins to run after the next restart.
-
-The panel manages installed plugins. Add or remove plugin files with the game
-closed. If you turn off In-game Mod Control, re-enable it from the desktop loader
-or remove its saved choice from `dt_mods.ingame.toml` with the game closed.
-
-The host saves choices for the next game launch in `dt_mods.ingame.toml`. Applying
-a selection from the desktop creates a new deployment, which supersedes choices
-from an older deployment. The runtime installs the selected plugins and their
-native hooks at game startup.
-
-To install from the CLI, use `loader/main.py import` on the release ZIP and
-include `--mod ingame-control` along with your other checked mods when you apply.
+1. Close Dirt Town and ensure an older `runtime/version.dll` is beside `dirttown.exe`
+   (or set `[ui] mods_menu = false` in `dt_mods.toml` on a current host).
+2. Copy `mod.json` and `ingame_control.dll` into `dt_mods/ingame-control/` (or
+   `mods/ingame-control/`).
+3. On Linux or Steam Deck with Proton, ensure `WINEDLLOVERRIDES="version=n,b" %command%`
+   is set if launching manually.
+4. Use **MODS** or **F6** to toggle installed plugins, click **Apply**, and restart
+   Dirt Town. Saved choices are stored in `dt_mods.ingame.toml` and superseded by a
+   newer desktop loader deployment. If you turn off this legacy plugin from within
+   the menu, re-enable it from the desktop loader or remove its entry from
+   `dt_mods.ingame.toml` with the game closed.

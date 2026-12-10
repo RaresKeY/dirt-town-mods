@@ -14,6 +14,8 @@ Stock `dirttown.exe` is **never modified on disk**. A lightweight `version.dll` 
 > Open the **newest release or pre-release** at the top of the [Releases](https://github.com/RaresKeY/dirt-town-mods/releases) page, expand **Assets**, and grab the top **All-in-One Bundle** (includes the Mod Loader + **19 pre-loaded mods**, with **Visual Overhaul** enabled by default):
 > - **Windows x64 (Recommended — portable, no Python needed):** `dirt-town-all-mods-bundle-*-windows-x64.zip` *(asset #1)*
 > - **Linux / Steam Deck (Proton, Python 3.10+):** `dirt-town-all-mods-bundle-*.zip` *(asset #2)*
+>
+> **Nexus Mods vs. GitHub Releases:** Nexus Mods distributes **ONLY** the clean DLL-only **Runtime Only** package (`dirt-town-native-mod-loader-runtime-*.zip` containing `runtime/version.dll`, `README.md`, and `SHA256SUMS` — zero `.exe`/`.cmd`/`.sh`/`.py` files), which already has the full in-game **MODS** manager menu and **MOD SETTINGS** built directly into `version.dll`. The optional **Desktop GUI Mod Loader** and **All-in-One Bundles** are distributed on [GitHub Releases](https://github.com/RaresKeY/dirt-town-mods/releases).
 
 [![Download the All-in-One Bundle from GitHub Releases](docs/download-bundle-guide.png)](https://github.com/RaresKeY/dirt-town-mods/releases)
 
@@ -34,7 +36,7 @@ Only needed if you want to enable **NVIDIA DLSS & DLAA** *or* **AMD Temporal FSR
    - **Adding extra mods:** Click **`Import Mod ZIP…`** (or drag & drop `.zip` files directly onto the window) for additional native mods, Official `0.2.0` packs, custom maps, TOML overlays, community packs, or third-party `version.dll` / `winmm.dll` proxies.
    - **Profiles, Co-op & Configs:** Use the top-left profile bar (**`Save…` / `Delete`**) to save mod presets, the **`Co-op`** dropdown to filter by multiplayer compatibility, and the right inspector to preview screenshots/comparisons, click **`Edit Config…`**, or adjust overlay priority (**`▲ Up` / `▼ Down`**).
 3. **Confirm Steam folder & apply** — Verify **`Steam game`** points to your `Dirt Town` folder (auto-detected; click **`Browse`** if Steam is in a custom location). If an unmanaged third-party `version.dll` or `winmm.dll` is detected, click **`Import & Chainload`** in the health banner so both run together. Click **`Apply to Steam`** to deploy cleanly without modifying `dirttown.exe`.
-4. **Launch & configure in-game** — Click **`Launch via Steam`** (or start Dirt Town normally from Steam; Linux/Proton configures `version=native,builtin` automatically). In-game, open **MOD SETTINGS** from the **Main Menu** or **ESC Pause Menu** (and **Settings → Graphics** for DLSS/FSR, Outlines, and Resolution) — Visual Overhaul presets (`Full Heavy`, `Clean 1K (Light)`, `Procedural (0 VRAM)`, `Performance (No Grass)`) can be switched live without restarting.
+4. **Launch & configure in-game** — Click **`Launch via Steam`** (or start Dirt Town normally from Steam; Linux/Proton configures `version=native,builtin` automatically). In-game, open the built-in **MODS** menu (Main Menu, ESC Pause Menu, or **`F6`** standalone / **`F7`** auto when chainloading) to toggle mods, manage chainloads, run **Fix Deps**, inspect Co-op tags, or export `dt_diagnostics.txt`, and open **MOD SETTINGS** from the **Main Menu** or **ESC Pause Menu** (plus **Settings → Graphics** for DLSS/FSR, Outlines, and Resolution) — Visual Overhaul presets (`Full Heavy`, `Clean 1K (Light)`, `Procedural (0 VRAM)`, `Performance (No Grass)`) can be switched live without restarting.
 
 > **Useful footer controls:** Click **`Uninstall (Vanilla)`** anytime to remove all loader-managed files and restore any preserved third-party DLLs, or **`Export diagnostics…`** to save a 100% offline, privacy-scrubbed support ZIP.
 
@@ -44,7 +46,7 @@ Only needed if you want to enable **NVIDIA DLSS & DLAA** *or* **AMD Temporal FSR
 
 Windows (and Proton) only loads one `version.dll` from your `Dirt Town` folder. **Dirt Town Native Mod Loader** is designed to sit in the primary `version.dll` slot and **chainload** up to **8** other Win64 `version.dll` modloaders or standalone `version.dll` mods alongside your native plugins:
 
-- **Keep Dirt Town Native Mod Loader as `version.dll`** (not the reverse). Its freestanding `version.dll` proxies all 17 Windows `version.dll` exports **and** dynamically forwards third-party `ModLoaderApi`, `ModLoaderNoticeBottom`, and `ModLoaderVersion` exports (`@18..@20`) so third-party code mods querying `<game_dir>\version.dll` bind seamlessly to a chainloaded community loader.
+- **Keep Dirt Town Native Mod Loader as `version.dll`** (not the reverse). Its freestanding `version.dll` proxies all 17 Windows `version.dll` exports **and** dynamically forwards third-party `ModLoaderApi`, `ModLoaderNoticeBottom`, `ModLoaderVersion`, and `ModLoaderMachineDisplay` exports (`@18..@21`) so third-party code mods querying `<game_dir>\version.dll` bind seamlessly to a chainloaded community loader.
 - **Automatic `dt_mods/` namespace isolation:** Whenever chainloading is active, the desktop Mod Loader deploys our native `mod.json` plugins into `<game_dir>/dt_mods/<id>/` instead of `<game_dir>/mods/<id>/` so third-party `mods/` scanners never double-load or warn on our plugins.
 - **Loader-lock & update safe:** Our host restores `dirttown.exe`'s entry point before loading `[chainload]` DLLs (so both entry-point-hooking and `DllMain`/worker-thread loaders initialize cleanly) and keeps `[chainload]` DLLs active even in **update-safe survival mode** on newer/unrecognized Steam builds.
 - **Self-chainload guard:** Both the loader and `version.dll` reject chainloading another copy of Dirt Town Native Mod Loader's own `version.dll` so plugins never bootstrap twice.
@@ -66,23 +68,28 @@ Choose whichever matches your setup:
    - Under **`STEAM INSTALLATION`**, click **`▸ Advanced`**, then click **`Add DLL`** next to **`Chainload`** (or enter a comma-separated list such as `community_modloader.dll, mod_menu.dll`), and click **`Apply to Steam`**.
    - Named profiles (**`Save…`** in the top-left bar) store your enabled mods, overlay order, and **`Chainload`** list together.
 
-### Option B — Manual / Runtime-Only Setup (No Desktop Loader)
+### Option B — Manual / Runtime-Only Setup (Nexus Mods / No Desktop Loader)
 
-If you use the standalone **Runtime Only** `version.dll` download without the desktop Mod Loader:
+If you use the DLL-only **Runtime Only** download (`dirt-town-native-mod-loader-runtime-*.zip`, distributed on Nexus Mods and GitHub Releases — contains only `runtime/version.dll`, `README.md`, and `SHA256SUMS` with zero `.exe`/`.cmd`/`.sh`/`.py` files):
 
 1. Close Dirt Town and open the game folder in Steam (**Manage → Browse local files**).
-2. Rename the other modloader/mod's `version.dll` beside `dirttown.exe` to a safe filename **without spaces** (for example `dt_chainload_version.dll`).
+2. *(Only if you already have another `version.dll` loader)* Rename the existing `version.dll` beside `dirttown.exe` to `dt_chainload_<name>.dll` with no spaces (for example `dt_chainload_community.dll` or `dt_chainload_version.dll`). Our runtime automatically discovers and pre-chainloads `dt_chainload_*.dll` files in alphabetical order on pristine game code.
 3. Copy Dirt Town Native Mod Loader's `runtime/version.dll` beside `dirttown.exe`.
-4. Place our native `mod.json` plugins inside **`dt_mods/<id>/`** (instead of `mods/<id>/`) so the chainloaded loader's `mods/` scanner never sees them. Leave the third-party loader's own mods in `mods/`.
-5. Create or edit `dt_mods.toml` beside `dirttown.exe` (`< 16 KiB`, UTF-8) with a `[chainload]` section (quote filenames containing `.dll`):
+4. Extract each native `mod.json` plugin into **`dt_mods/<id>/`** (recommended whenever chainloading so third-party `mods/` scanners never see them) or **`mods/<id>/`** when running standalone, using the manifest's `id` as the folder name. Leave any third-party loader's own mods in `mods/`. You do **not** need to install `In-game Mod Control` separately — the **MODS** menu and **MOD SETTINGS** are built right into `runtime/version.dll`.
+5. *(Optional)* Create or edit `dt_mods.toml` beside `dirttown.exe` (`< 16 KiB`, UTF-8) to customize the built-in **MODS** menu or set explicit `[chainload]` ordering/toggles (quote filenames containing `.dll`):
    ```toml
+   [ui]
+   mods_menu = true          # true (default) or false to disable the built-in MODS menu
+   hotkey = "auto"           # "auto" (F6 standalone / F7 chainload), "f6", "f7", "f8", or "none"
+
    [chainload]
    "dt_chainload_version.dll" = true
    # Optional: list up to 8 Win64 DLLs placed beside dirttown.exe (no spaces or subfolders)
    # "mod_menu.dll" = true
    ```
-   *(All discovered native plugins default to enabled; `[enabled]` and `[priority]` are optional. If you use **In-game Mod Control** (`MODS` / `F6`), saving choices writes `dt_mods.ingame.toml` and preserves `[chainload]`.)*
+   *(All discovered native plugins default to enabled; `[enabled]` and `[priority]` are optional. Saving choices in the built-in **MODS** menu writes `dt_mods.ingame.toml` and preserves `[chainload]`; you can also manage chainloaded DLLs directly from the in-game **MODS → Chainload** tab.)*
 6. **Linux / Steam Deck (Proton) only:** Set Steam Launch Options once to `WINEDLLOVERRIDES="version=n,b" %command%`. No extra override is needed for `dt_chainload_*.dll` because `version.dll` loads chainloaded DLLs by full path.
+7. Launch Dirt Town and open **MODS** from the **Main Menu**, **ESC Pause Menu**, or **`F6`** standalone (**`F7`** automatically when chainloading) to toggle plugins, view **Co-op** compatibility badges/summary, click **Fix Deps**, check inline missing-provider or unextracted-ZIP hints, or click **Export Diag** to write a privacy-scrubbed `dt_diagnostics.txt` beside `dirttown.exe`.
 
 ### Option C — CLI (`loader/main.py` or `"Start Loader.cmd"`)
 
@@ -130,7 +137,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 4. **Shared hook-site conflicts & live-testing note:**
    - Dynamic chainload forwarding (`ModLoaderApi` / `ModLoaderNoticeBottom` / `ModLoaderVersion`) and `dt_mods/` isolation are verified in automated tests, while full-stack live testing of every third-party `version.dll` + code-mod combination alongside all 21 native plugins is ongoing.
    - Because two loaders patching the exact same internal function without chaining can conflict (especially around camera updates, the Forward Station board, or unknown-build AOB file-read hooks), if something stops working: first test **`Apply to Steam`** with **0 native plugins checked** + your chainloaded DLL to confirm chainloading alone works, then re-enable native plugins in groups to isolate any shared hook conflict.
-   - Click **`Export diagnostics…`** to generate a 100% offline, privacy-scrubbed support ZIP (`dt_mod_loader.log`, `dt_mods.toml`, and root DLL inventory) when reporting coexistence issues.
+   - Click **`Export diagnostics…`** in the desktop loader (or **Export Diag** inside the in-game **MODS** menu to write `dt_diagnostics.txt`) to generate a 100% offline, privacy-scrubbed support report (`dt_mod_loader.log`, `dt_mods.toml`, and root DLL inventory) when reporting coexistence issues.
 
 ---
 
@@ -138,7 +145,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 
 | Component | Directory | Description |
 |---|---|---|
-| **Runtime Plugin Host & SDK** | [host/](host/), [sdk/](sdk/) | Clean-room freestanding Win64 `version.dll` (~35–68 KiB, `kernel32.dll` import only, exact 20 exports: 17 Windows `version.dll` proxies + dynamic `ModLoaderApi`, `ModLoaderNoticeBottom`, and `ModLoaderVersion` chainload forwarders) with `DtHostApi` v1: multi-build SHA-256 guard (`27184849` + `27140130`, `supported_exe_sha256`, `allow_unknown_build` survival), dual-root `dt_mods/` + `mods/` discovery for clean namespace isolation during chainload, fail-closed **Settings → Graphics** tail-hook scanner, native **MOD SETTINGS** submenu in both **ESC Pause Menu** and **Main Menu** (`register_mod_settings_section`), transactional inter-mod service registry (`register_service` / `query_service` / `register_post_init`), ASLR-safe chainable `hook_call` (`E8`/`E9`) & `hook_sdl_thunk`, conflict-checked `hook_jump`, transitive `requires` + priority-guided topological load order, `[chainload]`, `dt_mods.toml`, and `dt_mod_loader.log`. |
+| **Runtime Plugin Host & SDK** | [host/](host/), [sdk/](sdk/) | Clean-room freestanding Win64 `version.dll` (`kernel32.dll` import only, exact 21 exports: 17 Windows `version.dll` proxies + dynamic `ModLoaderApi`, `ModLoaderNoticeBottom`, `ModLoaderVersion`, and `ModLoaderMachineDisplay` chainload forwarders) with `DtHostApi` v1: multi-build SHA-256 guard (`27184849` + `27140130`, `supported_exe_sha256`, `allow_unknown_build` survival), dual-root `dt_mods/` + `mods/` discovery for clean namespace isolation during chainload, fail-closed **Settings → Graphics** tail-hook scanner, built-in in-game **MODS** manager menu (Main Menu, ESC Pause Menu, conflict-free `F6` standalone / `F7` chainload hotkey configurable via `[ui]` in `dt_mods.toml`, Co-op compatibility tags/summary, Chainload manager tab, one-click Fix Deps, missing-provider guidance, unextracted-ZIP hints, and one-click privacy-scrubbed `dt_diagnostics.txt` export) alongside built-in **MOD SETTINGS** (`register_mod_settings_section`), transactional inter-mod service registry (`register_service` / `query_service` / `register_post_init`), ASLR-safe chainable `hook_call` (`E8`/`E9`) & `hook_sdl_thunk`, conflict-checked `hook_jump`, transitive `requires` + priority-guided topological load order, auto-discovered `dt_chainload_*.dll` + `[chainload]`, `dt_mods.toml`, and `dt_mod_loader.log`. |
 | **Unified Dirt Town Mod Loader** | [loader/](loader/) | Cross-platform desktop GUI (PySide6 or zero-dependency `tkinter`) and stdlib CLI for Windows & Linux/Proton Steam installations: universal drag-and-drop & multi-ZIP import classifying **Native**, **Native Shaders**, **Official 0.2.0** (`<profile>/mods/`), **Custom Maps** (`<profile>/sites/`), **Overlay / TOML** (`dt_overlays/`), **Community** (`mods/`), **Chainload DLL** (`version.dll`), and **Proxy DLL** (`winmm.dll`) packages; contextual install-health & migration banner with 1-click foreign `version.dll` / `winmm.dll` import; Steam branch/build & `%APPDATA%` profile auto-detection with update-safe survival deploy; `▲`/`▼` overlay load ordering with key-level TOML conflict checks; named profiles (`Save…` / `Delete`); inline config editor (`Edit Config…`); offline privacy-scrubbed diagnostics (**Export diagnostics…**); and clean vanilla uninstall. |
 | **Dirt Town DLSS & DLAA** | [mods/dlss/](mods/dlss/) | Standalone native D3D12 NVIDIA DLSS & DLAA plugin (`dlss.dll`, ~113 KiB) with `R16G16_FLOAT` camera, rigid mesh, and 16-player avatar motion vectors, Halton jitter fix, negative texture mip LOD bias (`DT_DLSS_MIP_BIAS=0`), steady-state `fxaa_fs` bypass with on-demand readback materialization (`DT_DLSS_SKIP_FXAA=0`), `MAILBOX + 3` swapchain fix, Windows DCH `_nvngx.dll` DriverStore discovery + D3D12 descriptor-heap restore, and live-switchable **DLSS Preset** (`Auto` → Preset K on RTX 20/30, Preset M on RTX 40/50) in **Settings → Graphics** and **MOD SETTINGS**. *(Exclusive with FSR; requires local `nvngx_dlss.dll`.)* |
 | **Dirt Town Temporal FSR** | [mods/fsr/](mods/fsr/) | Standalone native D3D12 AMD FidelityFX FSR plugin (`fsr.dll`, ~59 KiB) with the same motion-vector pipeline, Halton jitter fix, `MAILBOX + 3` swapchain fix, and persistent Graphics controls for AMD, Intel, and NVIDIA GPUs. *(Exclusive with DLSS; requires local `amd_fidelityfx_upscaler_dx12.dll`.)* |
@@ -148,7 +155,7 @@ python3 loader/main.py apply --game "/path/to/Dirt Town" --mod <imported-id> --m
 | **Dirt Town Heavy Shaders & Materials** | [mods/heavy-shaders/](mods/heavy-shaders/) | Lighter standalone heavy graphics & materials runtime (`heavy_shaders.dll` + 1K BC7 PBR atlas `materials.dtmat` via `DTDP0001` `.dxilpatch` deltas) featuring on-the-fly CPU geometry analysis (welded inward convexity, 3-face corners, crevice cavity AO, smooth bent normals), screen-space GTAO + sun contact shadows + colored diffuse bounce, and live `HeavyParams` controls & presets. *(Available as a standalone release download; exclusive with `visual-overhaul` and `materials`.)* |
 | **Dirt Town Outline Toggle** | [mods/outlines/](mods/outlines/) | Standalone plugin (`outlines.dll`, ~8 KiB) adding a live **Outlines** (`On`/`Off`) toggle in both **Settings → Graphics** and **MOD SETTINGS** persisted to `settings.outlines.toml` while preserving hover rings & 3D aim dot. |
 | **Dirt Town Resolution Picker** | [mods/resolution-picker/](mods/resolution-picker/) | Standalone plugin (`resolution_picker.dll`, ~13 KiB) adding a **Resolution** selector in both **Settings → Graphics** and **MOD SETTINGS** supporting fullscreen display modes (`settings.fullscreen.dat`) and centered windowed presets. |
-| **In-game Mod Control** | [mods/ingame-control/](mods/ingame-control/) | Optional standalone plugin (`ingame_control.dll`, ~6 KiB). The title-screen **MODS** button and **F6** open a list of installed mods with a checkbox for each (`dt_mods.ingame.toml`). Apply changes before restarting Dirt Town. |
+| **In-game Mod Control *(Legacy)*** | [mods/ingame-control/](mods/ingame-control/) | Legacy compatibility plugin (`ingame_control.dll`) for older runtime hosts. **Now built directly into `runtime/version.dll`** — players on the current Mod Loader or Runtime Only package do not need to install this standalone plugin (and `version.dll` automatically skips any leftover `ingame-control` folder unless `[ui] mods_menu = false`). |
 | **Dirt Town Core Optimizations** | [mods/core-optimizations/](mods/core-optimizations/) | Standalone non-chain core GPU, PSO compiler & CPU simulation optimization plugin (`core_optimizations.dll` v0.4.0): Layer C race-free multi-threaded D3D12 parallel async graphics & compute PSO compilation (LPT scheduling + demand work-stealing + top-15 compute pre-warming) + exact deep-hash PSO deduplication cache, per-command-buffer GPU timestamp scope coalescing (`170–440 → 2` queries/tick), dynamic grain high-water tail-shrink + lowest-slot-first free stack, scratch-pooled hull-plane dedup, branchless AVX2 ground flag pack, Ground fastdiv + O(1) SoA shadow edit index, 512-slot epoch-keyed soil-stencil cache, cached model part-name lookup, and pre-reserved save buffers. *(Required by Multiplayer Optimizations & 16-Player Co-op; pair with Tow-Chain Optimization as the second optimization.)* |
 | **Dirt Town Tow-Chain Optimization** | [mods/tow-optimization/](mods/tow-optimization/) | Standalone AVX2+FMA tow-chain physics optimization plugin (`tow_optimization.dll`, ~179 KiB): native `BuildBase`/`SolveActiveSet` + prefix-chunked Schur/SYRK solver, O(1) triangle + cached wrap solver, analytic vehicle contacts + Voronoi/GJK cache, zero-alloc sort, adaptive build gate, and 40-step vehicle velocity early-skip (auto-skips safely on pre-AVX2 CPUs). *(Second optimization for co-op tow chains.)* |
 | **Dirt Town Stock Vehicle Optimization** | [mods/vehicle-optimization/](mods/vehicle-optimization/) | Standalone stock vehicle multi-LOD & baked surface-detail plugin (`vehicle_optimization.dll`): distance-based multi-LOD with 16-player adaptive LOD scaling, dynamic `.coarse`/`.dtuv` streaming, BC7/RGBA8 baked bevel/AO `Texture2DArray` streaming, auto-growing companion UV+tangent vertex buffer, and `"dt.vehicle_opt"` v2 inter-mod service API. |
@@ -182,12 +189,14 @@ Only if you have never launched Dirt Town once yet or use a custom Proton prefix
 WINEDLLOVERRIDES="version=n,b" %command%
 ```
 
-### In-game Mod Control
+### Built-in In-Game MODS Menu & Settings
 
-Import the separate **In-game Mod Control** ZIP (`dirt-town-ingame-control-0.4.0-b27184849.zip`, or enable it in the bundle), check its box, and apply from the desktop.
-Use **MODS** or **F6** to change the selection in Dirt Town, then click **Apply**.
-Changes take effect when Dirt Town restarts. Mods that still need a local vendor DLL
-require desktop setup before they can appear in the in-game list.
+Both the **MODS** manager menu and **MOD SETTINGS** are built directly into `runtime/version.dll` — you no longer need to install the legacy standalone **In-game Mod Control** plugin (any leftover `dt_mods/ingame-control/` or `mods/ingame-control/` folder is automatically skipped while the built-in menu is active):
+
+- **Open in-game:** Click **MODS** on the **Main Menu** or **ESC Pause Menu**, or press **`F6`** standalone (automatically switches to **`F7`** when chainloading another `version.dll` loader so hotkeys never collide).
+- **Manage mods & chainloads:** Toggle plugins, review **Co-op** compatibility badges & summary, switch to the **Chainload** tab to manage sibling `dt_chainload_*.dll` loaders, click **Fix Deps** to resolve dependencies/conflicts in one click, follow inline missing-provider guidance (for local DLSS/FSR vendor DLLs) or unextracted-ZIP hints, and click **Apply** (changes take effect on the next launch and save to `dt_mods.ingame.toml`).
+- **One-click diagnostics:** Click **Export Diag** inside the **MODS** menu to write a privacy-scrubbed `dt_diagnostics.txt` report beside `dirttown.exe`.
+- **Optional `[ui]` config in `dt_mods.toml`:** Set `mods_menu = false` to disable the built-in menu (or fall back to legacy `ingame-control`), or override the hotkey with `hotkey = "auto" | "f6" | "f7" | "f8" | "none"`.
 
 ### CLI Usage (Zero External Dependencies)
 ```bash
