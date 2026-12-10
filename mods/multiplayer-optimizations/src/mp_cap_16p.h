@@ -155,16 +155,24 @@ inline bool client_should_accept_relayed_16(bool p2p_relayable, uint16_t local_d
     return ((local_direct_mask >> src_slot) & 1u) == 0u;
 }
 
-// Rewrite stock single-char ASCII overflow ("avatar :".."avatar @") to "avatar 10".."avatar 16" in-place.
+// Rewrite stock single-char ASCII overflow ("avatar :".."avatar @" on 27140130/27184849,
+// or "walker_:".."walker_@" on Staging 27267753+) to 2-digit "10".."16" in-place.
 // Caller guarantees buffer has at least 16 bytes (MinGW libstdc++ SSO capacity).
 inline bool fix_avatar_name_sso(char* buf, size_t& len) {
     if (!buf || len != 8u)
         return false;
-    constexpr char kPrefix[7] = {'a', 'v', 'a', 't', 'a', 'r', ' '};
+    constexpr char kAvatarPrefix[7] = {'a', 'v', 'a', 't', 'a', 'r', ' '};
+    constexpr char kWalkerPrefix[7] = {'w', 'a', 'l', 'k', 'e', 'r', '_'};
+    bool is_avatar = true;
+    bool is_walker = true;
     for (size_t i = 0; i < 7u; ++i) {
-        if (buf[i] != kPrefix[i])
-            return false;
+        if (buf[i] != kAvatarPrefix[i])
+            is_avatar = false;
+        if (buf[i] != kWalkerPrefix[i])
+            is_walker = false;
     }
+    if (!is_avatar && !is_walker)
+        return false;
     const unsigned char ch = static_cast<unsigned char>(buf[7]);
     if (ch < static_cast<unsigned char>(':') || ch > static_cast<unsigned char>('@'))
         return false;

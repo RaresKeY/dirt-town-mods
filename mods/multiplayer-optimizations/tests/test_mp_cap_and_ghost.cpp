@@ -309,6 +309,21 @@ void test_16p_tables_and_routing() {
     char ok9[16] = "avatar 9";
     size_t len9 = 8u;
     assert(!fix_avatar_name_sso(ok9, len9) && std::strcmp(ok9, "avatar 9") == 0);
+    // Staging 27267753+ renamed "avatar " -> "walker_".
+    const char* exp_walkers[7] = {
+        "walker_10", "walker_11", "walker_12", "walker_13", "walker_14", "walker_15", "walker_16"
+    };
+    for (int i = 0; i < 7; ++i) {
+        char sso[16]{};
+        std::memcpy(sso, "walker_", 7u);
+        sso[7] = static_cast<char>(':' + i);
+        size_t len = 8u;
+        assert(fix_avatar_name_sso(sso, len));
+        assert(len == 9u && std::strcmp(sso, exp_walkers[i]) == 0);
+    }
+    char okw9[16] = "walker_9";
+    size_t lenw9 = 8u;
+    assert(!fix_avatar_name_sso(okw9, lenw9) && std::strcmp(okw9, "walker_9") == 0);
 
     ExtendedTables tbl{};
     tbl.clear_all();
