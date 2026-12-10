@@ -76,6 +76,14 @@ startup, so saved checkbox changes take effect on the next launch.
 - **`No Provider` Guidance & Unextracted ZIP Warning**: Plugins skipped with `SkipReason::MissingProvider` display a distinct **`No Provider`** badge and actionable detail (`Place <filename> beside dirttown.exe`). During Phase 2 discovery, read-only `FindFirstFileExW` scanning counts loose `*.zip` files directly inside `dt_mods/` or `mods/` (`g_unextracted_zip_count`, never opening or executing ZIPs) and displays a warning in `dt_mod_loader.log` and the MODS panel banner.
 - **One-Click `Export Diag` (`dt_diagnostics.txt`)**: Formats a bounded, privacy-scrubbed diagnostics report via `format_diagnostics_report()` (host version, build ID, `dirttown.exe` SHA-256, embedded 12-hex `exe_commit_id`, active hotkey, hook/service counts, Co-op summary, chainload entries and states including relative `iat_mods_dir` / `iat_slots` when active, unextracted ZIP count, and per-plugin ID, root, MP scope, enabled/loaded/skip status, requires, conflicts, and missing provider — strictly scrubbing filesystem paths, drive letters, usernames, and Steam account IDs) and writes `<game_dir>/dt_diagnostics.txt` atomically (`dt_diagnostics.txt.tmp` -> `MoveFileExW`).
 
+### Mod Settings usability
+
+- [ ] **Improve the in-game Mod Settings screen.** Make it easier to find a
+  mod's settings and move between sections when several mods are enabled.
+  Review section labels, grouping, and page navigation. Verify from both the
+  main and pause menus that long sections remain readable and the Close button
+  is reachable at small window sizes.
+
 ## Platform Notes
 
 - **Windows**: `version.dll` beside `dirttown.exe` loads automatically via standard Windows DLL search order.
