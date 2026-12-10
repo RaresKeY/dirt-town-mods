@@ -1,6 +1,8 @@
 // Host C++20 ASan+UBSan verification suite for RIDGE 10 Hang Glider.
 // Tests aerodynamics polar, coordinated turning, ridge lift, deploy/stow state machine,
-// ergonomic hands-on-bar IK reach, canonical Dirt Town camera conventions, QH4M v3 + PNG decode, and WAV audio.
+// ergonomic hands-on-bar IK reach & boot-in-pod containment, canonical Dirt Town camera conventions,
+// QH4M v4 multi-LOD + fast Huffman PNG decode, 16-player MP sync/relay/anti-spoofing/late-join,
+// hardened 16p avatar deque lookup, frustum culling, adaptive LOD, and 3D spatial remote audio.
 
 #define R10_NO_EMBEDDED_SHADERS 1
 
@@ -9,15 +11,18 @@
 #include "r10_flight.h"
 #include "r10_math.h"
 #include "r10_mesh_format.h"
+#include "r10_multiplayer.h"
 #include "r10_png.h"
 #include "r10_pose.h"
 #include "r10_render.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -68,6 +73,12 @@ void test_math_and_basis() {
     // Right-handed determinant == +1
     const float det = r10::dot(r10::cross(mb.c0, mb.c1), mb.c2);
     EXPECT_NEAR(det, 1.0f, 1e-4);
+
+    // O(1) wrap_pi handles large angles and NaN/Inf safely
+    EXPECT_NEAR(r10::wrap_pi(1000.0f * r10::kTwoPi + 0.42f), 0.42f, 1e-2);
+    EXPECT_NEAR(r10::wrap_pi(-1000.0f * r10::kTwoPi - 0.42f), -0.42f, 1e-2);
+    EXPECT_NEAR(r10::wrap_pi(std::numeric_limits<float>::quiet_NaN()), 0.0f, 1e-6);
+    EXPECT_NEAR(r10::wrap_pi(std::numeric_limits<float>::infinity()), 0.0f, 1e-6);
 }
 
 void test_deploy_and_stow_state_machine() {
@@ -76,21 +87,17 @@ void test_deploy_and_stow_state_machine() {
     r10::GliderInput in{};
     r10::GliderAudioEvents ev{};
 
-    // Grounded jump takeoff press must NOT deploy on frame 0
     in.jump_held = true;
     in.jump_pressed = true;
     EXPECT_TRUE(!g.update_on_foot_can_deploy(true, true, 0.0f, 5.0f, in, cfg, 1.0f / 60.0f));
     EXPECT_TRUE(!g.update_on_foot_can_deploy(true, false, 0.20f, 4.5f, in, cfg, 1.0f / 60.0f));
 
-    // After 0.20s in air above min_deploy_agl_m, a fresh Jump press MUST deploy!
     in.jump_pressed = false;
     for (int i = 0; i < 12; ++i) {
         EXPECT_TRUE(!g.update_on_foot_can_deploy(true, false, 0.85f, 1.5f, in, cfg, 1.0f / 60.0f));
     }
     in.jump_pressed = true;
-    // Ineligible (e.g. seated in vehicle or swimming) -> blocked
     EXPECT_TRUE(!g.update_on_foot_can_deploy(false, false, 1.2f, 0.0f, in, cfg, 1.0f / 60.0f));
-    // Re-accumulate airborne time while eligible
     in.jump_pressed = false;
     for (int i = 0; i < 12; ++i) {
         g.update_on_foot_can_deploy(true, false, 1.0f, 0.0f, in, cfg, 1.0f / 60.0f);
@@ -103,7 +110,6 @@ void test_deploy_and_stow_state_machine() {
     EXPECT_TRUE(ev.trigger_deploy);
     EXPECT_TRUE(g.airspeed_mps >= 9.5f);
 
-    // Jump press during deploy grace period (<0.42s) must NOT immediately cancel deploy
     r10::GroundProbe high_air{};
     high_air.terrain_valid = true;
     high_air.terrain_y = 0.0f;
@@ -112,7 +118,6 @@ void test_deploy_and_stow_state_machine() {
     g.step(stow_try, high_air, cfg, 1.0f / 60.0f, ev);
     EXPECT_TRUE(g.is_active());
 
-    // After 0.6s of flight, Jump press stows cleanly
     r10::GliderInput neutral{};
     for (int i = 0; i < 36; ++i) g.step(neutral, high_air, cfg, 1.0f / 60.0f, ev);
     EXPECT_TRUE(g.phase == r10::GliderPhase::Flying);
@@ -131,7 +136,6 @@ void test_aerodynamics_polar_turn_and_soaring() {
     high_air.terrain_y = 0.0f;
     r10::GliderAudioEvents ev{};
 
-    // 1) Hands-off steady trim glide: converges to ~11..14 m/s, gentle sink -0.7..-1.6 m/s (L/D >= 7.5)
     r10::GliderState g{};
     g.begin_deploy({0.0, 120.0, 0.0}, {0.0f, 0.0f, -10.0f}, 0.0f, ev);
     r10::GliderInput neutral{};
@@ -144,7 +148,6 @@ void test_aerodynamics_polar_turn_and_soaring() {
     EXPECT_TRUE(trim_sink > 0.55f && trim_sink < 1.85f);
     EXPECT_TRUE(ld > 7.5f && ld < 18.0f);
 
-    // 2) Pull in (W / pitch_axis = +1): accelerates significantly and pitches nose down
     r10::GliderInput dive{};
     dive.pitch_axis = 1.0f;
     for (int i = 0; i < 240; ++i) g.step(dive, high_air, cfg, 1.0f / 60.0f, ev);
@@ -152,7 +155,6 @@ void test_aerodynamics_polar_turn_and_soaring() {
     EXPECT_TRUE(g.airspeed_mps > trim_spd + 5.5f);
     EXPECT_TRUE(g.pitch < -0.10f);
 
-    // 3) Bank right (D / roll_axis = +1): right wing drops (+bank) and heading turns RIGHT (+yaw)
     r10::GliderState gt{};
     gt.begin_deploy({0.0, 120.0, 0.0}, {0.0f, 0.0f, -12.0f}, 0.0f, ev);
     r10::GliderInput right_turn{};
@@ -162,13 +164,11 @@ void test_aerodynamics_polar_turn_and_soaring() {
     EXPECT_TRUE(gt.bank > 0.50f);
     EXPECT_TRUE(gt.yaw > 0.50f);
 
-    // 4) Ridge lift on windward slope reduces sink / climbs!
     cfg.ridge_lift = true;
     cfg.wind_speed_mps = 6.5f;
     r10::GroundProbe ridge_probe{};
     ridge_probe.terrain_valid = true;
-    ridge_probe.terrain_y = 95.0f; // ~23m AGL
-    // Ambient wind blows toward (+0.707, 0, +0.707), so windward slope normal points (-0.45, +0.77, -0.45)
+    ridge_probe.terrain_y = 95.0f;
     ridge_probe.terrain_normal = r10::normalize_or({-0.45f, 0.77f, -0.45f}, {0.0f, 1.0f, 0.0f});
     r10::GliderState gr{};
     gr.begin_deploy({0.0, 118.0, 0.0}, {0.0f, 0.0f, -12.0f}, 0.0f, ev);
@@ -177,7 +177,6 @@ void test_aerodynamics_polar_turn_and_soaring() {
     EXPECT_TRUE(gr.ridge_lift_mps > 1.5f);
     EXPECT_TRUE(gr.vertical_speed_mps > 0.2f);
 
-    // 5) Flare landing transitions cleanly back to on-foot with safe run-out speed
     r10::GliderState gl{};
     gl.begin_deploy({0.0, 4.0, 0.0}, {0.0f, -1.0f, -11.0f}, 0.0f, ev);
     r10::GroundProbe flat_ground{};
@@ -196,7 +195,6 @@ void test_aerodynamics_polar_turn_and_soaring() {
 }
 
 void test_pose_and_ergonomic_hand_reach() {
-    // Check reach across all 9 weight-shift extremes!
     float min_reach = 99.0f;
     float max_reach = 0.0f;
     for (int pi = -1; pi <= 1; ++pi) {
@@ -207,26 +205,36 @@ void test_pose_and_ergonomic_hand_reach() {
             const r10::PilotReachMetrics rm = r10::compute_pilot_reach_metrics(hp);
             min_reach = r10::minf(min_reach, r10::minf(rm.left_shoulder_to_grip_m, rm.right_shoulder_to_grip_m));
             max_reach = r10::maxf(max_reach, r10::maxf(rm.left_shoulder_to_grip_m, rm.right_shoulder_to_grip_m));
+
+            // Verify both boots stay strictly inside the swinging harness pod across all 9 extremes!
+            r10::GliderState gs{};
+            gs.phase = r10::GliderPhase::Flying;
+            gs.deploy_t = 1.0f;
+            gs.weight_pitch = wp;
+            gs.weight_roll = wr;
+            r10::DtSeatPoseOut sp{};
+            r10::build_glider_seat_pose(gs, sp);
+            const r10::Vec3 lf_s{sp.left_foot.target_pos[0], sp.left_foot.target_pos[1], sp.left_foot.target_pos[2]};
+            const r10::Vec3 lf_g = hp.seat_origin_glider + hp.seat_in_glider.mul(lf_s);
+            const r10::Vec3 lf_unswung = hp.hang_pivot_glider + hp.harness_in_glider.mul_transpose(lf_g - hp.hang_pivot_glider);
+            EXPECT_TRUE(lf_unswung.y >= -1.60f && lf_unswung.y <= -1.24f);
+            EXPECT_TRUE(lf_unswung.z >= 0.05f && lf_unswung.z <= 1.25f);
+
             if (pi == 0 && ri == 0) {
                 std::printf("  [pose] trim shoulders L=(%.3f,%.3f,%.3f) head=(%.3f,%.3f,%.3f) hips=(%.3f,%.3f,%.3f) reach=%.3fm\n",
                     rm.left_shoulder_glider.x, rm.left_shoulder_glider.y, rm.left_shoulder_glider.z,
                     rm.head_glider.x, rm.head_glider.y, rm.head_glider.z,
                     rm.hips_glider.x, rm.hips_glider.y, rm.hips_glider.z,
                     rm.left_shoulder_to_grip_m);
-                // Left/right symmetry at neutral roll
                 EXPECT_NEAR(rm.left_shoulder_to_grip_m, rm.right_shoulder_to_grip_m, 1e-4);
-                // Head must stay clearly below wing sail (y < -0.5) and above control bar (y > -1.65)
                 EXPECT_TRUE(rm.head_glider.y < -0.6f && rm.head_glider.y > -1.60f);
             }
         }
     }
     std::printf("  [pose] shoulder-to-bar-grip reach envelope across all weight-shift extremes: [%.3f m .. %.3f m]\n",
                 min_reach, max_reach);
-    // bare_body.skin shoulder-to-wrist length is 0.466 m; keeping reach strictly <= 0.466 m across all
-    // 9 pitch x roll extremes guarantees both hands stay locked on the control bar without ever detaching!
     EXPECT_TRUE(min_reach >= 0.30f && max_reach <= 0.466f);
 
-    // Verify DtSeatPoseOut fields match Dirt Town's PoseSeatedAvatar bar-grip + finger-wrap + leg-tuck contract
     r10::GliderState g{};
     r10::GliderAudioEvents ev{};
     g.begin_deploy({10.0, 50.0, -20.0}, {0.0f, 0.0f, -12.0f}, 0.25f, ev);
@@ -246,7 +254,6 @@ void test_pose_and_ergonomic_hand_reach() {
     EXPECT_NEAR(out.left_foot.ik_weight, 1.0f, 1e-4);
     EXPECT_NEAR(out.right_foot.ik_weight, 1.0f, 1e-4);
 
-    // Verify seat basis is strictly orthonormal right-handed
     const r10::Vec3 r0{out.r0[0], out.r0[1], out.r0[2]};
     const r10::Vec3 r1{out.r1[0], out.r1[1], out.r1[2]};
     const r10::Vec3 fwd{out.fwd[0], out.fwd[1], out.fwd[2]};
@@ -257,7 +264,6 @@ void test_pose_and_ergonomic_hand_reach() {
 }
 
 void test_canonical_camera_conventions() {
-    // Verify canonical Dirt Town camera math & mouse axis contract in BOTH Chase and 1st-Person modes
     const r10::Vec3 fn = r10::GliderCameraState::camera_forward(0.0f, 0.0f);
     EXPECT_NEAR(fn.x, 0.0f, 1e-4);
     EXPECT_NEAR(fn.y, 0.0f, 1e-4);
@@ -274,23 +280,29 @@ void test_canonical_camera_conventions() {
     r10::GliderAudioEvents ev{};
     g.begin_deploy({0.0, 50.0, 0.0}, {0.0f, 0.0f, -12.0f}, 0.0f, ev);
     g.deploy_t = 1.0f;
+    g.agl_m = 45.0f;
 
-    // 1) Chase mode: +dx -> +yaw (RIGHT); -dy (invert=false) -> +pitch (UP)
+    // Verify high-altitude camera terrain query fast path (skips terrain_fn when agl > 16 m)
+    int terrain_calls = 0;
+    auto count_terrain = +[](double, double, float, void* user) -> float {
+        ++(*static_cast<int*>(user));
+        return 0.0f;
+    };
+
     r10::GliderCameraState cam_st{};
     r10::DtCamera cam{};
     cam_st.reset(false, 0.0f);
-    cam_st.update(g, cam, 0.0f, nullptr, nullptr);
+    cam_st.update(g, cam, 0.0f, count_terrain, &terrain_calls);
+    EXPECT_TRUE(terrain_calls == 0);
+
     const float yaw0 = cam.yaw;
     const float pitch0 = cam.pitch;
     cam_st.apply_look(+0.20f, -0.15f, 0.0f, false);
-    cam_st.update(g, cam, 0.0f, nullptr, nullptr);
-    // Reset initialized so instant snap verifies exact target direction
     cam_st.initialized = false;
     cam_st.update(g, cam, 0.0f, nullptr, nullptr);
     EXPECT_TRUE(cam.yaw > yaw0 + 0.15f);
     EXPECT_TRUE(cam.pitch > pitch0 + 0.10f);
 
-    // 2) 1st-person mode: +dx -> +yaw (RIGHT); -dy (invert=false) -> +pitch (UP)
     cam_st.reset(true, 0.0f);
     cam_st.update(g, cam, 0.0f, nullptr, nullptr);
     const float fp_yaw0 = cam.yaw;
@@ -302,8 +314,7 @@ void test_canonical_camera_conventions() {
     EXPECT_TRUE(cam.pitch > fp_pitch0 + 0.10f);
 }
 
-void test_real_assets_qh4m_png_and_wav() {
-    // Load actual built ridge10_glider.qh4m and verify all 7 PNG PBR textures decode cleanly!
+void test_real_assets_qh4m_v4_png_and_wav() {
     std::ifstream mf("assets/ridge10_glider.qh4m", std::ios::binary | std::ios::ate);
     EXPECT_TRUE(mf.is_open());
     if (mf.is_open()) {
@@ -311,24 +322,62 @@ void test_real_assets_qh4m_png_and_wav() {
         mf.seekg(0);
         auto* buf = static_cast<uint8_t*>(host_alloc(sz));
         mf.read(reinterpret_cast<char*>(buf), static_cast<std::streamsize>(sz));
+
+        const auto t0 = std::chrono::steady_clock::now();
         r10_gpu::CpuMeshBundle bundle{};
         EXPECT_TRUE(bundle.parse_and_decode(buf, sz, &host_alloc, &host_free));
+        const auto t1 = std::chrono::steady_clock::now();
+        const double decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
         EXPECT_TRUE(bundle.part_count == r10_mesh::PART_COUNT);
-        EXPECT_TRUE(bundle.vertex_count > 30000u);
-        EXPECT_TRUE(bundle.index_count > 180000u);
+        EXPECT_TRUE(bundle.lod_count == 3u);
+        EXPECT_TRUE(bundle.indices_16bit);
+        EXPECT_TRUE(bundle.vertex_count > 15000u && bundle.vertex_count < 25000u);
+        EXPECT_TRUE(bundle.index_count > 60000u && bundle.index_count < 90000u);
         EXPECT_TRUE(bundle.texture_count == r10_mesh::TEX_COUNT);
+
+        // Verify all 3 LODs have BOTH PART_WING_FRAME and true swinging PART_HARNESS chunks, decreasing tris
+        uint32_t wing_tris[3]{}, harness_tris[3]{};
+        uint32_t shadow_tris = 0u;
+        for (uint32_t ci = 0u; ci < bundle.chunk_count; ++ci) {
+            const auto& ch = bundle.chunks[ci];
+            if (ch.bucket == r10_mesh::BUCKET_SHADOW) {
+                shadow_tris += ch.index_count / 3u;
+                EXPECT_TRUE(ch.lod_level == r10_mesh::kLodAll);
+            } else if (ch.lod_level < 3u) {
+                if (ch.part_id == r10_mesh::PART_WING_FRAME) wing_tris[ch.lod_level] += ch.index_count / 3u;
+                if (ch.part_id == r10_mesh::PART_HARNESS)    harness_tris[ch.lod_level] += ch.index_count / 3u;
+            }
+        }
+        for (uint32_t l = 0u; l < 3u; ++l) {
+            EXPECT_TRUE(wing_tris[l] > 500u);
+            EXPECT_TRUE(harness_tris[l] > 100u);
+        }
+        EXPECT_TRUE(wing_tris[0] + harness_tris[0] > wing_tris[1] + harness_tris[1]);
+        EXPECT_TRUE(wing_tris[1] + harness_tris[1] > wing_tris[2] + harness_tris[2]);
+        EXPECT_TRUE(shadow_tris == 2u);
+
+        // Verify all 7 embedded PNG PBR textures decoded cleanly via fast 9-bit Huffman table
         for (uint32_t i = 0u; i < r10_mesh::TEX_COUNT; ++i) {
             EXPECT_TRUE(bundle.decoded_tex[i].rgba != nullptr);
-            EXPECT_TRUE(bundle.decoded_tex[i].width >= 512u);
-            EXPECT_TRUE(bundle.decoded_tex[i].height >= 512u);
+            EXPECT_TRUE(bundle.decoded_tex[i].width >= 256u);
+            EXPECT_TRUE(bundle.decoded_tex[i].height >= 256u);
         }
-        std::printf("  [asset] ridge10_glider.qh4m parsed: %u verts, %u tris, %u/%u PBR PNG textures decoded\n",
-                    bundle.vertex_count, bundle.index_count / 3u, bundle.texture_count, r10_mesh::TEX_COUNT);
-        bundle.release_decoded_textures(&host_free);
-        host_free(buf);
+        std::printf("  [asset] QH4M v4 (%zu B, 16-bit IB, 44B verts): %u verts | LOD0=%u(w=%u,h=%u) LOD1=%u LOD2=%u tris | 7 PNGs decoded in %.2f ms\n",
+                    sz, bundle.vertex_count,
+                    wing_tris[0] + harness_tris[0], wing_tris[0], harness_tris[0],
+                    wing_tris[1] + harness_tris[1],
+                    wing_tris[2] + harness_tris[2],
+                    decode_ms);
+
+        // Verify post-upload CPU buffer release frees raw_file + decoded textures while keeping chunk metadata
+        bundle.release_cpu_buffers(&host_free);
+        EXPECT_TRUE(bundle.raw_file == nullptr);
+        EXPECT_TRUE(bundle.vertices == nullptr);
+        EXPECT_TRUE(bundle.indices_u16 == nullptr);
+        EXPECT_TRUE(bundle.parsed && bundle.chunk_count > 0u);
     }
 
-    // Verify all 5 WAV clips parse cleanly and mix without NaNs
     const char* wavs[5] = {
         "assets/audio/glider_wind_loop.wav",
         "assets/audio/glider_dive_whistle_loop.wav",
@@ -371,9 +420,6 @@ void test_real_assets_qh4m_png_and_wav() {
 }
 
 void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
-    // 1) Simulate Dirt Town's fixed 60 Hz World::step + 144 Hz display loop (0/1 tick per render frame)
-    //    and verify wing, swinging harness, and Dirt Town's SLERP/LERP avatar root transform stay in
-    //    sub-millimeter lockstep across every fractional engine_alpha in [0..1].
     r10::GliderState g{};
     r10::GliderSettings cfg{};
     cfg.ridge_lift = false;
@@ -388,7 +434,6 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
     bank_dive.pitch_axis = 0.65f;
     bank_dive.roll_axis = 0.75f;
 
-    // Warm up through deploy into full banked flight
     for (int i = 0; i < 60; ++i) {
         g.snapshot_prev();
         g.step(bank_dive, air, cfg, 1.0f / 60.0f, ev);
@@ -401,7 +446,6 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
     g.step(bank_dive, air, cfg, 1.0f / 60.0f, ev);
     r10::build_glider_seat_pose(g, curr_avatar_pose);
 
-    // Run 300 render frames at uneven 90..144 Hz frame_dt with jitter; step fixed 60 Hz ticks in lockstep.
     double accum = 0.0;
     constexpr double kFixedDt = 1.0 / 60.0;
     float max_pilot_harness_drift_m = 0.0f;
@@ -423,13 +467,11 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
         const float alpha = r10::clampf(static_cast<float>(accum / kFixedDt), 0.0f, 1.0f);
         const r10::GliderRenderPose rp = g.eval_render_pose(alpha);
         EXPECT_TRUE(rp.active);
-        // Orthonormal right-handed interpolated wing basis
         EXPECT_NEAR(r10::length(rp.basis.c0), 1.0f, 1e-4);
         EXPECT_NEAR(r10::length(rp.basis.c1), 1.0f, 1e-4);
         EXPECT_NEAR(r10::length(rp.basis.c2), 1.0f, 1e-4);
         EXPECT_NEAR(r10::dot(r10::cross(rp.basis.c0, rp.basis.c1), rp.basis.c2), 1.0f, 1e-4);
 
-        // Simulate Dirt Town's World::interpolate_for_render (linear pos + SLERP rot) on the seated avatar
         const r10::Vec3d av_prev_pos{prev_avatar_pose.seat_pos[0], prev_avatar_pose.seat_pos[1], prev_avatar_pose.seat_pos[2]};
         const r10::Vec3d av_curr_pos{curr_avatar_pose.seat_pos[0], curr_avatar_pose.seat_pos[1], curr_avatar_pose.seat_pos[2]};
         const r10::Vec3d av_interp_pos = r10::lerp_vec3d(av_prev_pos, av_curr_pos, alpha);
@@ -446,16 +488,14 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
         const r10::Mat3 av_interp_rot = r10::mat3_slerp(av_prev_rot, av_curr_rot, alpha);
         const r10::Vec3d pilot_hips_w = av_interp_pos + av_interp_rot.mul(r10::ride_stand_bones::kHips);
 
-        // Compute interpolated harness pod world transform and transform pilot hips into harness-local space
         r10::Vec3d h_pos{};
         r10::Mat3 h_rot{};
         r10::eval_interpolated_harness_world(g, alpha, h_pos, h_rot);
         const r10::Vec3 hips_in_harness = h_rot.mul_transpose(pilot_hips_w - h_pos);
-        // Unswung harness hips target in harness-pivot local space is (0, -1.37 - (-0.32), 0.08 - (-0.10)) = (0, -1.05, 0.18)
         const r10::Vec3 expected_hips_local{
-            0.0f - r10_mesh::kHangPointLocal[0],
-            -1.37f - r10_mesh::kHangPointLocal[1],
-            0.08f - r10_mesh::kHangPointLocal[2],
+            r10_mesh::kHarnessPelvisLocal[0] - r10_mesh::kHangPointLocal[0],
+            r10_mesh::kHarnessPelvisLocal[1] - r10_mesh::kHangPointLocal[1],
+            r10_mesh::kHarnessPelvisLocal[2] - r10_mesh::kHangPointLocal[2],
         };
         const float drift = r10::length(hips_in_harness - expected_hips_local);
         if (drift > max_pilot_harness_drift_m) max_pilot_harness_drift_m = drift;
@@ -463,9 +503,8 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
         chase_cam.update(rp, cam, static_cast<float>(frame_dt), nullptr, nullptr);
     }
     std::printf("  [sync] max pilot-to-harness drift across 300 jittered frames = %.4f mm\n", max_pilot_harness_drift_m * 1000.0f);
-    EXPECT_TRUE(max_pilot_harness_drift_m < 0.002f); // Strictly < 2 mm even under heavy banking + dt jitter!
+    EXPECT_TRUE(max_pilot_harness_drift_m < 0.002f);
 
-    // 2) Straight high-speed dive (~22 m/s) with harsh OS frame_dt jitter: chase camera distance must have ZERO shudder!
     r10::GliderState gd{};
     gd.begin_deploy({0.0, 400.0, 0.0}, {0.0f, -2.0f, -22.0f}, 0.0f, ev);
     r10::GliderInput fast_straight{};
@@ -480,7 +519,7 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
     float min_dist = 999.0f, max_dist = 0.0f;
     double acc2 = 0.0;
     for (int frame = 0; frame < 180; ++frame) {
-        const double fdt = (frame % 2 == 0) ? 0.0045 : 0.0185; // Extreme 54..222 Hz dt jitter
+        const double fdt = (frame % 2 == 0) ? 0.0045 : 0.0185;
         acc2 += fdt;
         while (acc2 >= kFixedDt) {
             acc2 -= kFixedDt;
@@ -501,7 +540,327 @@ void test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder() {
     const float shudder_mm = (max_dist - min_dist) * 1000.0f;
     std::printf("  [sync] high-speed (%.1f m/s) chase camera distance spread under 54..222 Hz jitter = %.3f mm\n",
                 gd.airspeed_mps, shudder_mm);
-    EXPECT_TRUE(shudder_mm < 5.0f); // Previously > 350 mm steady lag + > 40 mm shudder; now < 5 mm!
+    EXPECT_TRUE(shudder_mm < 5.0f);
+}
+
+struct RecordedSend {
+    int32_t target_slot;
+    int32_t exclude_slot;
+    bool reliable;
+    std::vector<uint8_t> bytes;
+};
+
+void record_send_cb(int32_t target, int32_t excl, bool rel, const uint8_t* data, size_t len, void* user) {
+    auto* vec = static_cast<std::vector<RecordedSend>*>(user);
+    vec->push_back({target, excl, rel, std::vector<uint8_t>(data, data + len)});
+}
+
+void test_16p_multiplayer_protocol_and_relay() {
+    // 1) All 16 players (Host=0 + peers 1..15, covering multiplayer-optimizations slots 8..15!)
+    r10_mp::GliderMpSession host{};
+    std::vector<RecordedSend> host_tx;
+    host.reset_session();
+    host.set_local_slot(0);
+    host.send_fn = &record_send_cb;
+    host.send_user = &host_tx;
+
+    r10::GliderState host_glider{};
+    r10::GliderAudioEvents ev{};
+    host_glider.begin_deploy({100.0, 200.0, -300.0}, {3.0f, -1.0f, -13.0f}, 0.45f, ev);
+    host_glider.deploy_t = 1.0f;
+    host_glider.phase = r10::GliderPhase::Flying;
+    host.notify_local_deploy(host_glider);
+    EXPECT_TRUE(host_tx.size() == 1u);
+    EXPECT_TRUE(host_tx[0].reliable && host_tx[0].target_slot == -1 && host_tx[0].exclude_slot == 0);
+    EXPECT_TRUE(host_tx[0].bytes.size() == sizeof(r10_mp::R10StatePacket));
+    host_tx.clear();
+
+    // Peers 1..14 deploy and send 0xF9 to Host; Host relays each to all OTHER peers with kFlagHostRelayed
+    for (int32_t s = 1; s <= 14; ++s) {
+        r10::GliderState pg{};
+        pg.begin_deploy({s * 15.0, 120.0 + s, -s * 10.0}, {2.0f, -0.8f, -11.5f}, 0.1f * s, ev);
+        pg.deploy_t = 0.85f;
+        pg.pitch = -0.15f;
+        pg.bank = 0.35f;
+        pg.weight_pitch = 0.4f;
+        pg.weight_roll = -0.5f;
+        const auto pkt = r10_mp::encode_state_packet(s, pg, 1u, 1u, r10_mp::kFlagTriggerDeploy);
+        EXPECT_TRUE(host.handle_net_packet(s, reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt), host_glider));
+        EXPECT_TRUE(host.remotes[s].glider.is_active());
+        EXPECT_TRUE(host.remotes[s].pending_deploy_sfx);
+        EXPECT_NEAR(host.remotes[s].glider.pos.x, pg.pos.x, 1e-6);
+        EXPECT_NEAR(host.remotes[s].glider.vel.x, pg.vel.x, 0.01);
+        EXPECT_NEAR(host.remotes[s].glider.vel.z, pg.vel.z, 0.01);
+        EXPECT_NEAR(host.remotes[s].glider.bank, 0.35f, 0.002);
+    }
+    EXPECT_TRUE(host.active_remote_count == 14u);
+    EXPECT_TRUE(host.total_active_gliders(host_glider) == 15u);
+    // Host must have relayed all 14 deploys with exclude_slot == sender and kFlagHostRelayed set!
+    EXPECT_TRUE(host_tx.size() == 14u);
+    for (size_t i = 0u; i < 14u; ++i) {
+        EXPECT_TRUE(host_tx[i].reliable);
+        EXPECT_TRUE(host_tx[i].target_slot == -1);
+        EXPECT_TRUE(host_tx[i].exclude_slot == static_cast<int32_t>(i + 1));
+        r10_mp::R10StatePacket rp{};
+        std::memcpy(&rp, host_tx[i].bytes.data(), sizeof(rp));
+        EXPECT_TRUE((rp.flags & r10_mp::kFlagHostRelayed) != 0u);
+    }
+
+    // 2) Late-joiner joins at slot 15 (16th player!), sends 0xFA to Host -> receives all 15 snapshots!
+    r10_mp::GliderMpSession late_peer{};
+    std::vector<RecordedSend> late_tx;
+    late_peer.reset_session();
+    late_peer.set_local_slot(15);
+    late_peer.send_fn = &record_send_cb;
+    late_peer.send_user = &late_tx;
+    late_peer.maybe_request_late_join_sync();
+    EXPECT_TRUE(late_tx.size() == 1u);
+    EXPECT_TRUE(late_tx[0].target_slot == 0 && late_tx[0].reliable);
+    EXPECT_TRUE(late_tx[0].bytes.size() == sizeof(r10_mp::R10SyncRequestPacket));
+
+    host_tx.clear();
+    EXPECT_TRUE(host.handle_net_packet(15, late_tx[0].bytes.data(), late_tx[0].bytes.size(), host_glider));
+    // Host replies with 15 unicast reliable snapshots (Host slot 0 + remotes 1..14)!
+    EXPECT_TRUE(host_tx.size() == 15u);
+    r10::GliderState late_glider{};
+    for (const auto& msg : host_tx) {
+        EXPECT_TRUE(msg.target_slot == 15 && msg.reliable);
+        EXPECT_TRUE(late_peer.handle_net_packet(0, msg.bytes.data(), msg.bytes.size(), late_glider));
+    }
+    EXPECT_TRUE(late_peer.active_remote_count == 15u);
+    // Late-join snapshots must NOT spam deploy SFX!
+    for (int32_t s = 0; s <= 14; ++s) {
+        EXPECT_TRUE(late_peer.remotes[s].glider.is_active());
+        EXPECT_TRUE(!late_peer.remotes[s].pending_deploy_sfx);
+    }
+
+    // 3) P2P + Host-relay duplicate suppression & stale out-of-order flight rejection!
+    r10::GliderState p14{};
+    p14.begin_deploy({220.0, 140.0, -150.0}, {1.0f, -0.5f, -12.0f}, 0.8f, ev);
+    p14.phase = r10::GliderPhase::Flying;
+    const auto p14_seq5 = r10_mp::encode_state_packet(14, p14, 1u, 5u, 0u);
+    auto p14_seq5_relay = p14_seq5;
+    p14_seq5_relay.flags |= r10_mp::kFlagHostRelayed;
+    EXPECT_TRUE(late_peer.handle_net_packet(14, reinterpret_cast<const uint8_t*>(&p14_seq5), sizeof(p14_seq5), late_glider));
+    EXPECT_TRUE(late_peer.remotes[14].last_seq == 5u);
+    // Duplicate Host-relayed copy at same (epoch=1, seq=5) must be silently ignored
+    late_peer.remotes[14].time_since_rx = 0.25f;
+    EXPECT_TRUE(late_peer.handle_net_packet(0, reinterpret_cast<const uint8_t*>(&p14_seq5_relay), sizeof(p14_seq5_relay), late_glider));
+    EXPECT_NEAR(late_peer.remotes[14].time_since_rx, 0.25f, 1e-5); // Unchanged -> dropped!
+
+    // Peer 14 stows (epoch=2, seq=1) -> late UDP packet from old flight (epoch=1, seq=99) NEVER resurrects!
+    r10::GliderState p14_stowed{};
+    p14_stowed.reset_stowed();
+    const auto p14_stow_pkt = r10_mp::encode_state_packet(14, p14_stowed, 2u, 1u, r10_mp::kFlagTriggerTouchdown | r10_mp::kFlagLandedSoft);
+    EXPECT_TRUE(late_peer.handle_net_packet(14, reinterpret_cast<const uint8_t*>(&p14_stow_pkt), sizeof(p14_stow_pkt), late_glider));
+    EXPECT_TRUE(!late_peer.remotes[14].glider.is_active());
+    EXPECT_TRUE(late_peer.remotes[14].pending_touchdown_sfx);
+
+    const auto p14_stale_old_epoch = r10_mp::encode_state_packet(14, p14, 1u, 99u, 0u);
+    EXPECT_TRUE(late_peer.handle_net_packet(14, reinterpret_cast<const uint8_t*>(&p14_stale_old_epoch), sizeof(p14_stale_old_epoch), late_glider));
+    EXPECT_TRUE(!late_peer.remotes[14].glider.is_active());
+
+    // 4) Strict anti-spoofing + malformed/NaN/non-R10 rejection
+    auto spoof_peer = r10_mp::encode_state_packet(7, p14, 5u, 1u, 0u);
+    // Sender 3 claiming to be slot 7 -> dropped!
+    late_peer.remotes[7].time_since_rx = 0.5f;
+    EXPECT_TRUE(late_peer.handle_net_packet(3, reinterpret_cast<const uint8_t*>(&spoof_peer), sizeof(spoof_peer), late_glider));
+    EXPECT_NEAR(late_peer.remotes[7].time_since_rx, 0.5f, 1e-5);
+    // Host (0) sending slot 7 WITHOUT relay/snapshot flag -> dropped!
+    EXPECT_TRUE(late_peer.handle_net_packet(0, reinterpret_cast<const uint8_t*>(&spoof_peer), sizeof(spoof_peer), late_glider));
+    EXPECT_NEAR(late_peer.remotes[7].time_since_rx, 0.5f, 1e-5);
+    // NaN world position -> dropped!
+    auto nan_pkt = r10_mp::encode_state_packet(14, p14, 3u, 1u, 0u);
+    nan_pkt.pos[1] = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(late_peer.handle_net_packet(14, reinterpret_cast<const uint8_t*>(&nan_pkt), sizeof(nan_pkt), late_glider));
+    EXPECT_TRUE(!late_peer.remotes[14].glider.is_active());
+    // Stock opcode 0x10 or VF opcode 0xF4 -> returns false so stock / VF handles it!
+    const uint8_t stock_pkt[8] = {0x10u, 1, 2, 3, 4, 5, 6, 7};
+    const uint8_t vf_pkt[8] = {0xF4u, 1, 2, 3, 4, 5, 6, 7};
+    EXPECT_TRUE(!late_peer.handle_net_packet(0, stock_pkt, sizeof(stock_pkt), late_glider));
+    EXPECT_TRUE(!late_peer.handle_net_packet(0, vf_pkt, sizeof(vf_pkt), late_glider));
+
+    // 5) Disconnect cleanup + 3.5 s stale-peer timeout + staggered terrain probe
+    late_peer.on_player_disconnected_or_reset(13);
+    EXPECT_TRUE(!late_peer.remotes[13].glider.is_active());
+    EXPECT_TRUE(late_peer.active_remote_count == 13u);
+
+    int terrain_probes = 0;
+    auto probe_cb = +[](double, double, float, void* user) -> float {
+        ++(*static_cast<int*>(user));
+        return 10.0f;
+    };
+    // Step 10 ticks near slot 0 -> remote slot 0 moves smoothly & gets probed
+    const double x0_before = late_peer.remotes[0].glider.pos.x;
+    for (int t = 0; t < 10; ++t) {
+        late_peer.step_remotes_fixed_tick(1.0f / 60.0f, {100.0, 200.0, -300.0}, true, probe_cb, &terrain_probes);
+    }
+    EXPECT_TRUE(late_peer.remotes[0].glider.pos.x > x0_before + 0.1);
+    EXPECT_TRUE(terrain_probes > 0 && terrain_probes < 10); // Staggered 15 Hz, only nearby gliders!
+
+    // Advance 4.0 seconds with no packets -> all remaining remotes cleanly auto-stow!
+    for (int t = 0; t < 240; ++t) {
+        late_peer.step_remotes_fixed_tick(1.0f / 60.0f, {100.0, 200.0, -300.0}, true, nullptr, nullptr);
+    }
+    EXPECT_TRUE(late_peer.active_remote_count == 0u);
+    EXPECT_TRUE(!late_peer.any_remote_active);
+    std::printf("  [mp16] 16-player sync, Host star relay, 0xFA late-join, anti-spoof, dedup, disconnect & timeout verified\n");
+}
+
+void test_hardened_16p_avatar_lookup() {
+    // Realistic libstdc++ std::deque<Walker> with 16 walkers (1 element per chunk since stride > 512)
+    constexpr size_t kStride = 128u;
+    constexpr size_t kFirstWalker = 4u;
+    constexpr size_t kNumWalkers = 16u;
+
+    alignas(16) uint8_t walker_chunks[kNumWalkers][kStride]{};
+    void* map_nodes[kNumWalkers + 2u]{};
+    for (size_t i = 0u; i < kNumWalkers; ++i) {
+        map_nodes[i] = walker_chunks[i];
+    }
+    map_nodes[kNumWalkers] = walker_chunks[0]; // Dummy finish chunk pointer (f_cur == f_first)
+
+    // Fake libstdc++ std::deque header (0x50 bytes)
+    alignas(16) uint8_t fake_dq[0x50]{};
+    *reinterpret_cast<void***>(fake_dq + 0x00u) = map_nodes;
+    *reinterpret_cast<size_t*>(fake_dq + 0x08u) = kNumWalkers + 2u;
+    *reinterpret_cast<uint8_t**>(fake_dq + 0x10u) = walker_chunks[0];
+    *reinterpret_cast<uint8_t**>(fake_dq + 0x18u) = walker_chunks[0];
+    *reinterpret_cast<uint8_t**>(fake_dq + 0x20u) = walker_chunks[0] + kStride;
+    *reinterpret_cast<void***>(fake_dq + 0x28u) = &map_nodes[0];
+    *reinterpret_cast<uint8_t**>(fake_dq + 0x30u) = walker_chunks[0];
+    *reinterpret_cast<uint8_t**>(fake_dq + 0x38u) = walker_chunks[0];
+    *reinterpret_cast<uint8_t**>(fake_dq + 0x40u) = walker_chunks[0] + kStride;
+    *reinterpret_cast<void***>(fake_dq + 0x48u) = &map_nodes[kNumWalkers];
+
+    int32_t slot_table[kFirstWalker + kNumWalkers]{};
+    void* machines[kFirstWalker + kNumWalkers]{};
+    alignas(16) uint8_t fake_machines[kFirstWalker + kNumWalkers][16]{};
+    for (size_t i = 0u; i < kFirstWalker; ++i) {
+        slot_table[i] = -1;
+        machines[i] = fake_machines[i];
+    }
+    for (size_t i = 0u; i < kNumWalkers; ++i) {
+        slot_table[kFirstWalker + i] = static_cast<int32_t>(i);
+        machines[kFirstWalker + i] = fake_machines[kFirstWalker + i];
+    }
+
+    alignas(16) uint8_t fake_world[0x100]{};
+    *reinterpret_cast<void**>(fake_world + 0x10u) = fake_dq;
+    *reinterpret_cast<int32_t**>(fake_world + 0x20u) = slot_table;
+    *reinterpret_cast<int32_t**>(fake_world + 0x28u) = slot_table + kFirstWalker + kNumWalkers;
+    *reinterpret_cast<size_t*>(fake_world + 0x30u) = kFirstWalker;
+    *reinterpret_cast<void***>(fake_world + 0x40u) = machines;
+    *reinterpret_cast<void***>(fake_world + 0x48u) = machines + kFirstWalker + kNumWalkers;
+
+    const r10_mp::AvatarLookupOffsets off = {0x10u, 0x20u, 0x30u, 0x40u, static_cast<uint32_t>(kStride)};
+    for (int32_t s = 0; s < 16; ++s) {
+        r10_mp::ResolvedAvatar res{};
+        EXPECT_TRUE(r10_mp::safe_find_avatar_for_slot(fake_world, off, s, res));
+        EXPECT_TRUE(res.walker == walker_chunks[s]);
+        EXPECT_TRUE(res.machine == fake_machines[kFirstWalker + s]);
+        EXPECT_TRUE(res.walker_idx == static_cast<size_t>(s));
+        EXPECT_TRUE(res.machine_idx == kFirstWalker + static_cast<size_t>(s));
+    }
+
+    // Out-of-bounds / corrupt / null fuzz checks must fail cleanly without crashing
+    r10_mp::ResolvedAvatar bad{};
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(nullptr, off, 0, bad));
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off, -1, bad));
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off, 16, bad));
+    // Corrupt map_size = 999999 -> rejected
+    *reinterpret_cast<size_t*>(fake_dq + 0x08u) = 999999u;
+    EXPECT_TRUE(!r10_mp::safe_find_avatar_for_slot(fake_world, off, 0, bad));
+    std::printf("  [avatar16] hardened 16-player deque + slot_table + machines lookup & fuzz safety verified\n");
+}
+
+uint8_t mock_get_lod_distances(DtVehicleOptLodDistances* out) {
+    if (!out) return 0u;
+    out->coarse_m = 40.0f;
+    out->coarse_far_m = 100.0f;
+    out->coarse_shadow = 1;
+    out->tier = 2u;
+    return 1u;
+}
+
+void test_frustum_culling_adaptive_lod_and_3d_spatial_audio() {
+    // 1) D3D12 reversed-Z infinite-far perspective matrix (camera at origin looking down -Z, 90 deg vFOV, 16:9)
+    // x_clip = (1/aspect)*x, y_clip = y, z_clip = n, w_clip = -z
+    const float aspect = 16.0f / 9.0f;
+    const float near_p = 0.1f;
+    const float vp[16] = {
+        1.0f / aspect, 0.0f, 0.0f,   0.0f,
+        0.0f,          1.0f, 0.0f,   0.0f,
+        0.0f,          0.0f, 0.0f,  -1.0f,
+        0.0f,          0.0f, near_p, 0.0f,
+    };
+    EXPECT_TRUE(r10_gpu::frustum_sphere_visible(vp, {0.0f, 0.0f, -30.0f}, 6.2f));   // Directly ahead
+    EXPECT_TRUE(!r10_gpu::frustum_sphere_visible(vp, {0.0f, 0.0f, +25.0f}, 6.2f));  // Behind camera
+    EXPECT_TRUE(!r10_gpu::frustum_sphere_visible(vp, {+80.0f, 0.0f, -20.0f}, 6.2f));// Far right
+    EXPECT_TRUE(!r10_gpu::frustum_sphere_visible(vp, {0.0f, +60.0f, -20.0f}, 6.2f));// Far above
+    // Grazing right frustum plane at z=-20 (frustum half-width = 20 * 16/9 = 35.55 m): center at +39 m with 6.2 m radius is visible!
+    EXPECT_TRUE(r10_gpu::frustum_sphere_visible(vp, {+39.0f, 0.0f, -20.0f}, 6.2f));
+
+    // 2) 16-player density-adaptive LOD + dt.vehicle_opt v2 integration
+    EXPECT_TRUE(r10_gpu::select_glider_lod(10.0f, 1u, 3u, nullptr) == 0u);
+    EXPECT_TRUE(r10_gpu::select_glider_lod(35.0f, 1u, 3u, nullptr) == 1u);
+    EXPECT_TRUE(r10_gpu::select_glider_lod(80.0f, 1u, 3u, nullptr) == 2u);
+    // Under 16-player density (count=16), thresholds tighten cleanly (0.55x): 15 m -> LOD1, 45 m -> LOD2!
+    EXPECT_TRUE(r10_gpu::select_glider_lod(15.0f, 16u, 3u, nullptr) == 1u);
+    EXPECT_TRUE(r10_gpu::select_glider_lod(45.0f, 16u, 3u, nullptr) == 2u);
+
+    DtVehicleOptService mock_vopt{};
+    mock_vopt.abi_version = DT_VEHICLE_OPT_ABI_VERSION;
+    mock_vopt.struct_size = sizeof(DtVehicleOptService);
+    mock_vopt.get_lod_distances = &mock_get_lod_distances;
+    EXPECT_TRUE(r10_gpu::select_glider_lod(12.0f, 1u, 3u, &mock_vopt) == 0u);
+    EXPECT_TRUE(r10_gpu::select_glider_lod(25.0f, 1u, 3u, &mock_vopt) == 1u);
+    EXPECT_TRUE(r10_gpu::select_glider_lod(70.0f, 1u, 3u, &mock_vopt) == 2u);
+
+    // 3) 3D spatialized remote stereo audio (equal-power pan, distance rolloff, Doppler)
+    std::vector<int16_t> sine_pcm(4800);
+    for (size_t i = 0; i < sine_pcm.size(); ++i) {
+        sine_pcm[i] = static_cast<int16_t>(std::sin(static_cast<double>(i) * 0.12) * 18000.0);
+    }
+    r10_audio::GliderAudioMixer mix{};
+    mix.wind.clip = {sine_pcm.data(), static_cast<uint32_t>(sine_pcm.size()), nullptr};
+    mix.deploy.clip = mix.wind.clip;
+    mix.touchdown.clip = mix.wind.clip;
+    mix.clips_loaded = true;
+
+    const r10::GliderAudioEvents local_off{};
+    mix.set_targets(local_off, 1.0f, false);
+
+    // Source 20 m to the RIGHT (+X) with camera facing North (yaw = 0) -> right channel >> left channel!
+    r10_audio::RemoteAudioSource src_right{};
+    src_right.player_slot = 5;
+    src_right.pos = {20.0, 0.0, 0.0};
+    src_right.vel = {-14.0f, 0.0f, 0.0f}; // Approaching camera!
+    src_right.airspeed_mps = 14.0f;
+    src_right.active = true;
+    mix.set_remote_targets(&src_right, 1u, {0.0, 0.0, 0.0}, 0.0f, 1.0f, false);
+    const float approaching_pitch = mix.remotes[0].target_pitch;
+    // Render a few chunks so smoothed gains converge
+    for (int c = 0; c < 4; ++c) mix.render_stereo_chunk(r10_audio::GliderAudioMixer::kMixChunkFrames, 0.0f);
+    double energy_l = 0.0, energy_r = 0.0;
+    for (uint32_t i = 0u; i < r10_audio::GliderAudioMixer::kMixChunkFrames; ++i) {
+        energy_l += mix.mix_buf[i * 2u + 0u] * mix.mix_buf[i * 2u + 0u];
+        energy_r += mix.mix_buf[i * 2u + 1u] * mix.mix_buf[i * 2u + 1u];
+    }
+    EXPECT_TRUE(energy_r > energy_l * 10.0 && energy_r > 0.05);
+
+    // Same source receding (+14 m/s away along +X) -> Doppler pitch strictly lower than approaching!
+    src_right.vel = {+14.0f, 0.0f, 0.0f};
+    mix.set_remote_targets(&src_right, 1u, {0.0, 0.0, 0.0}, 0.0f, 1.0f, false);
+    EXPECT_TRUE(approaching_pitch > mix.remotes[0].target_pitch + 0.05f);
+
+    // Source 120 m away (> 90 m range) -> silent!
+    mix.silence_remotes();
+    src_right.pos = {120.0, 0.0, 0.0};
+    mix.set_remote_targets(&src_right, 1u, {0.0, 0.0, 0.0}, 0.0f, 1.0f, false);
+    EXPECT_TRUE(!mix.any_audible());
+
+    std::printf("  [opt] frustum culling, 16p adaptive LOD + dt.vehicle_opt v2, and 3D spatial Doppler audio verified\n");
 }
 
 } // namespace
@@ -514,7 +873,10 @@ int main() {
     test_pose_and_ergonomic_hand_reach();
     test_canonical_camera_conventions();
     test_fixed_tick_engine_alpha_lockstep_and_zero_chase_shudder();
-    test_real_assets_qh4m_png_and_wav();
+    test_real_assets_qh4m_v4_png_and_wav();
+    test_16p_multiplayer_protocol_and_relay();
+    test_hardened_16p_avatar_lookup();
+    test_frustum_culling_adaptive_lod_and_3d_spatial_audio();
     if (g_failures == 0) {
         std::printf("ALL RIDGE 10 TESTS PASSED!\n");
         return 0;

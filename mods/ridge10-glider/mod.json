@@ -2,11 +2,11 @@
   "schema": 2,
   "id": "ridge10-glider",
   "name": "RIDGE 10 Hang Glider",
-  "version": "0.1.0",
-  "summary": "Standalone non-vehicle player hang glider mod featuring the 10.1 m RIDGE 10 wing with PBR Dacron sail, aluminum frame, and prone harness. Press Jump mid-air on any control scheme to deploy and glide with full hands-on-control-bar IK posing, weight-shift aerodynamics, ridge lift, and flare landings.",
+  "version": "0.2.0",
+  "summary": "Standalone 16-player co-op non-vehicle player hang glider mod featuring the multi-LOD 10.1 m RIDGE 10 wing with PBR Dacron sail, aluminum frame, and swinging prone harness. Press Jump mid-air on any control scheme to deploy and glide with full hands-on-control-bar IK posing, weight-shift aerodynamics, ridge lift, flare landings, and 3D spatial flyby audio.",
   "multiplayer": {
-    "scope": "solo_only",
-    "note": "Local-only player flight with no remote glider sync yet — works solo, but other players won't see your wing or harness in co-op even if they install it."
+    "scope": "all_players",
+    "note": "Fully synchronized for up to 16 players (compatible with stock 8p and multiplayer-optimizations 16p) over stock-safe out-of-band opcodes 0xF9/0xFA with Host relay, late-join snapshots, per-player prone posing, and 3D spatial audio. All players need this mod to see and hear each other's gliders; vanilla peers silently ignore 0xF9/0xFA without errors."
   },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",

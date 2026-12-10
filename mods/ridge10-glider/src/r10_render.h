@@ -1,7 +1,8 @@
 #pragma once
-// RIDGE 10 Hang Glider — Direct SDL3 GPU / D3D12 Textured PBR Renderer for Dirt Town.
-// Draws into Dirt Town's HDR scene (R16G16B16A16_FLOAT) + normal_depth MRT + reversed-Z D32_FLOAT
-// chained on scene_post_site, with GPU mipmapped PBR textures and dt.temporal_mv rigid motion vectors.
+// RIDGE 10 Hang Glider — Direct SDL3 GPU / D3D12 Multi-LOD Batched Textured PBR Renderer for Dirt Town.
+// Draws up to 16 simultaneous co-op gliders in ONE opaque dual-MRT pass + ONE shadow pass,
+// with QH4M v4 44-byte vertices, 16-bit indices, frustum culling, 16-player adaptive LOD,
+// coalesced single-transfer texture upload, and per-slot dt.temporal_mv rigid motion vectors.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -10,6 +11,12 @@
 #include "dt_temporal_mv_api.h"
 #else
 #include "../../../sdk/dt_temporal_mv_api.h"
+#endif
+
+#if __has_include("dt_vehicle_opt_api.h")
+#include "dt_vehicle_opt_api.h"
+#else
+#include "../../../sdk/dt_vehicle_opt_api.h"
 #endif
 
 #include "r10_flight.h"
@@ -174,16 +181,17 @@ struct Viewport { float x, y, w, h, min_depth, max_depth; };
 struct Rect { int32_t x, y, w, h; };
 
 static constexpr uint32_t kFormatDxil = 8u;
-static constexpr uint32_t kTexRgba8Unorm = 4u;  // SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+static constexpr uint32_t kTexRgba8Unorm = 4u;        // SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
 static constexpr uint32_t kTexRgba16F = 29u;
 static constexpr uint32_t kTexD32F = 60u;
 static constexpr uint32_t kTexUsageSampler = 1u;
-static constexpr uint32_t kTexUsageColorTarget = 2u; // Required for SDL_GenerateMipmapsForGPUTexture
+static constexpr uint32_t kTexUsageColorTarget = 2u;  // Required for SDL_GenerateMipmapsForGPUTexture
 static constexpr uint32_t kVfFloat2 = 10u;
 static constexpr uint32_t kVfFloat3 = 11u;
 static constexpr uint32_t kVfFloat4 = 12u;
-static constexpr uint32_t kVfUbyte4Norm = 20u;
-static constexpr uint32_t kCompareGeq = 7u;     // Reversed-Z
+static constexpr uint32_t kVfByte4Norm = 18u;         // SDL_GPU_VERTEXELEMENTFORMAT_BYTE4_NORM
+static constexpr uint32_t kVfUbyte4Norm = 20u;        // SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM
+static constexpr uint32_t kCompareGeq = 7u;           // Reversed-Z
 static constexpr uint32_t kLoadOpLoad = 0u;
 static constexpr uint32_t kLoadOpDontCare = 2u;
 static constexpr uint32_t kStoreOpStore = 0u;
@@ -191,10 +199,15 @@ static constexpr uint32_t kStoreOpDontCare = 1u;
 static constexpr uint32_t kBlendSrcAlpha = 7u;
 static constexpr uint32_t kBlendOneMinusSrcAlpha = 8u;
 static constexpr uint32_t kBlendOpAdd = 1u;
+static constexpr uint32_t kIndex16Bit = 0u;
 static constexpr uint32_t kIndex32Bit = 1u;
 static constexpr uint32_t kBufUsageVertex = 1u;
 static constexpr uint32_t kBufUsageIndex = 2u;
 static constexpr uint32_t kXferUpload = 0u;
+
+static constexpr uint32_t kMaxDrawGliders = 16u;
+static constexpr float kGliderCullRadiusM = 6.2f;
+static constexpr float kGliderFarCullDistM = 650.0f;
 
 struct PartVS {
     float mvp[16];
@@ -251,6 +264,18 @@ struct SdlGpuApi {
     void  (R10_WIN_ABI *generate_mipmaps)(void* cmd, void* tex);
 };
 
+inline void copy_bytes_fast(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    size_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t w = 0ull;
+        __builtin_memcpy_inline(&w, s + i, sizeof(w));
+        __builtin_memcpy_inline(d + i, &w, sizeof(w));
+    }
+    for (; i < n; ++i) d[i] = s[i];
+}
+
 inline void build_col_major_model(const r10::Mat3& r, const r10::Vec3& s, const r10::Vec3& t, float out[16]) {
     out[0]  = r.c0.x * s.x; out[1]  = r.c0.y * s.x; out[2]  = r.c0.z * s.x; out[3]  = 0.0f;
     out[4]  = r.c1.x * s.y; out[5]  = r.c1.y * s.y; out[6]  = r.c1.z * s.y; out[7]  = 0.0f;
@@ -270,6 +295,70 @@ inline void mul_col_major_mat4(const float a[16], const float b[16], float out[1
     }
 }
 
+// Gribb-Hartmann D3D12 clip-space [0..w] frustum sphere visibility test on column-major view_proj.
+// Safe for both finite and infinite reversed-Z projections (degenerate zero-normal planes are skipped).
+inline bool frustum_sphere_visible(const float vp[16], const r10::Vec3& rel_center, float radius) {
+    // Row vectors of column-major 4x4 matrix vp
+    const float r0x = vp[0], r0y = vp[4], r0z = vp[8],  r0w = vp[12];
+    const float r1x = vp[1], r1y = vp[5], r1z = vp[9],  r1w = vp[13];
+    const float r2x = vp[2], r2y = vp[6], r2z = vp[10], r2w = vp[14];
+    const float r3x = vp[3], r3y = vp[7], r3z = vp[11], r3w = vp[15];
+
+    const float planes[6][4] = {
+        { r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w }, // Left:   x + w >= 0
+        { r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w }, // Right:  w - x >= 0
+        { r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w }, // Bottom: y + w >= 0
+        { r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w }, // Top:    w - y >= 0
+        { r2x,       r2y,       r2z,       r2w       }, // D3D Z>=0 (far in rev-Z, near in std-Z)
+        { r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w }, // D3D Z<=w (near in rev-Z, far in std-Z)
+    };
+    for (int i = 0; i < 6; ++i) {
+        const float a = planes[i][0];
+        const float b = planes[i][1];
+        const float c = planes[i][2];
+        const float d = planes[i][3];
+        const float len_sq = a * a + b * b + c * c;
+        if (len_sq <= 1e-10f) continue;
+        const float signed_d = a * rel_center.x + b * rel_center.y + c * rel_center.z + d;
+        if (signed_d < -radius * r10::sqrtf_fast(len_sq)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 16-player density-adaptive LOD selector (integrates optionally with dt.vehicle_opt v2).
+inline uint32_t select_glider_lod(
+    float dist_m,
+    uint32_t active_glider_count,
+    uint32_t avail_lods,
+    const DtVehicleOptService* vopt_svc) {
+    if (avail_lods <= 1u) return 0u;
+    float lod1_m = 22.0f;
+    float lod2_m = 65.0f;
+
+    if (vopt_svc && DT_VOPT_SVC_HAS_FIELD(vopt_svc, get_lod_distances) && vopt_svc->get_lod_distances) {
+        DtVehicleOptLodDistances ld{};
+        if (vopt_svc->get_lod_distances(&ld) != 0u && r10::isfinite_f(ld.coarse_m) && ld.coarse_m > 4.0f) {
+            lod1_m = r10::clampf(ld.coarse_m * 0.45f, 12.0f, 38.0f);
+            const float far_src = (r10::isfinite_f(ld.coarse_far_m) && ld.coarse_far_m > ld.coarse_m)
+                ? ld.coarse_far_m : (ld.coarse_m * 2.5f);
+            lod2_m = r10::clampf(far_src * 0.60f, lod1_m + 14.0f, 110.0f);
+        }
+    }
+
+    float density_scale = 1.0f;
+    if (active_glider_count >= 11u) density_scale = 0.55f;
+    else if (active_glider_count >= 6u) density_scale = 0.75f;
+
+    lod1_m *= density_scale;
+    lod2_m *= density_scale;
+
+    if (dist_m < lod1_m) return 0u;
+    if (dist_m < lod2_m || avail_lods <= 2u) return (avail_lods > 1u) ? 1u : 0u;
+    return avail_lods - 1u;
+}
+
 struct DecodedTex {
     uint32_t width = 0u;
     uint32_t height = 0u;
@@ -283,11 +372,15 @@ struct CpuMeshBundle {
     uint32_t vertex_count = 0u;
     uint32_t index_count = 0u;
     uint32_t texture_count = 0u;
+    uint32_t flags = 0u;
+    uint32_t lod_count = 1u;
+    bool indices_16bit = false;
     r10_mesh::PartDesc parts[r10_mesh::kMaxParts]{};
     r10_mesh::ChunkDesc chunks[r10_mesh::kMaxChunks]{};
     r10_mesh::TextureBlobDesc tex_descs[r10_mesh::kMaxTextures]{};
-    const r10_mesh::Vertex56* vertices = nullptr;
-    const uint32_t* indices = nullptr;
+    const r10_mesh::Vertex44* vertices = nullptr;
+    const uint16_t* indices_u16 = nullptr;
+    const uint32_t* indices_u32 = nullptr;
     DecodedTex decoded_tex[r10_mesh::kMaxTextures]{};
     uint8_t* raw_file = nullptr;
     size_t raw_size = 0u;
@@ -305,11 +398,17 @@ struct CpuMeshBundle {
         if (hdr->texture_count > r10_mesh::kMaxTextures) return false;
         if (hdr->vertex_count == 0u || hdr->index_count == 0u) return false;
 
+        const uint32_t hdr_flags = hdr->flags_and_lods & 0xFFFFu;
+        const uint32_t hdr_lods = hdr->flags_and_lods >> 16u;
+        if ((hdr_flags & r10_mesh::kFlagVertex44) == 0u) return false;
+        const bool is_u16 = (hdr_flags & r10_mesh::kFlagIndices16Bit) != 0u;
+        if (is_u16 && hdr->vertex_count > 65535u) return false;
+
         const size_t parts_sz  = static_cast<size_t>(hdr->part_count) * sizeof(r10_mesh::PartDesc);
         const size_t chunks_sz = static_cast<size_t>(hdr->chunk_count) * sizeof(r10_mesh::ChunkDesc);
         const size_t tdesc_sz  = static_cast<size_t>(hdr->texture_count) * sizeof(r10_mesh::TextureBlobDesc);
-        const size_t verts_sz  = static_cast<size_t>(hdr->vertex_count) * sizeof(r10_mesh::Vertex56);
-        const size_t idxs_sz   = static_cast<size_t>(hdr->index_count) * sizeof(uint32_t);
+        const size_t verts_sz  = static_cast<size_t>(hdr->vertex_count) * sizeof(r10_mesh::Vertex44);
+        const size_t idxs_sz   = static_cast<size_t>(hdr->index_count) * (is_u16 ? sizeof(uint16_t) : sizeof(uint32_t));
         size_t off = sizeof(r10_mesh::FileHeader);
         if (off + parts_sz + chunks_sz + tdesc_sz + verts_sz + idxs_sz > file_size) return false;
 
@@ -318,19 +417,30 @@ struct CpuMeshBundle {
         vertex_count = hdr->vertex_count;
         index_count = hdr->index_count;
         texture_count = hdr->texture_count;
+        flags = hdr_flags;
+        lod_count = (hdr_lods >= 1u && hdr_lods <= r10_mesh::kMaxLods) ? hdr_lods : 1u;
+        indices_16bit = is_u16;
 
         for (uint32_t i = 0u; i < part_count; ++i)
             parts[i] = reinterpret_cast<const r10_mesh::PartDesc*>(file_data + off)[i];
         off += parts_sz;
-        for (uint32_t i = 0u; i < chunk_count; ++i)
+        for (uint32_t i = 0u; i < chunk_count; ++i) {
             chunks[i] = reinterpret_cast<const r10_mesh::ChunkDesc*>(file_data + off)[i];
+            if (static_cast<uint64_t>(chunks[i].first_index) + chunks[i].index_count > index_count) return false;
+        }
         off += chunks_sz;
         for (uint32_t i = 0u; i < texture_count; ++i)
             tex_descs[i] = reinterpret_cast<const r10_mesh::TextureBlobDesc*>(file_data + off)[i];
         off += tdesc_sz;
-        vertices = reinterpret_cast<const r10_mesh::Vertex56*>(file_data + off);
+        vertices = reinterpret_cast<const r10_mesh::Vertex44*>(file_data + off);
         off += verts_sz;
-        indices = reinterpret_cast<const uint32_t*>(file_data + off);
+        if (is_u16) {
+            indices_u16 = reinterpret_cast<const uint16_t*>(file_data + off);
+            indices_u32 = nullptr;
+        } else {
+            indices_u32 = reinterpret_cast<const uint32_t*>(file_data + off);
+            indices_u16 = nullptr;
+        }
         raw_file = file_data;
         raw_size = file_size;
 
@@ -380,6 +490,26 @@ struct CpuMeshBundle {
             }
         }
     }
+
+    void release_cpu_buffers(FreeFn free_fn) {
+        release_decoded_textures(free_fn);
+        if (free_fn && raw_file) {
+            free_fn(raw_file);
+            raw_file = nullptr;
+            raw_size = 0u;
+            vertices = nullptr;
+            indices_u16 = nullptr;
+            indices_u32 = nullptr;
+        }
+    }
+};
+
+struct GliderDrawItem {
+    const r10::GliderState* glider = nullptr;
+    uint32_t player_slot = 0u;
+    float ground_y = 0.0f;
+    bool ground_valid = false;
+    bool is_local = false;
 };
 
 struct GliderRenderer {
@@ -399,12 +529,32 @@ struct GliderRenderer {
     bool init_failed = false;
 
     const DtTemporalMvApi* temporal_mv_svc = nullptr;
+    const DtVehicleOptService* vehicle_opt_svc = nullptr;
+
+    // Pre-computed per-frame batch table kept in GliderRenderer (.bss) so render-thread stack stays < 1 KB!
+    struct PreparedGlider {
+        PartVS wing_pvs;
+        PartVS harness_pvs;
+        PartVS shadow_pvs;
+        r10::Vec3d wing_pos;
+        r10::Vec3d harness_pos;
+        uint32_t player_slot;
+        uint32_t lod;
+        float deploy_t;
+        float shadow_alpha;
+        bool draw_shadow;
+    };
+    PreparedGlider prep_[kMaxDrawGliders]{};
 
     static uint32_t mip_levels_for(uint32_t w, uint32_t h) {
         uint32_t m = (w > h) ? w : h;
         uint32_t lv = 1u;
         while (m > 1u) { m >>= 1u; ++lv; }
         return lv;
+    }
+
+    static uint32_t align_up_512(uint32_t v) {
+        return (v + 511u) & ~511u;
     }
 
     bool ensure_pipelines(void* dev, uint32_t dfmt) {
@@ -455,17 +605,17 @@ struct GliderRenderer {
             return false;
         }
 
-        const VertexBufferLayout vbl = {0u, sizeof(r10_mesh::Vertex56), 0u, 0u};
+        const VertexBufferLayout vbl = {0u, sizeof(r10_mesh::Vertex44), 0u, 0u};
         const VertexAttribute attrs[6] = {
-            {0u, 0u, kVfFloat3,     0u},
-            {1u, 0u, kVfFloat3,    12u},
-            {2u, 0u, kVfFloat4,    24u},
-            {3u, 0u, kVfFloat2,    40u},
-            {4u, 0u, kVfUbyte4Norm,48u},
-            {5u, 0u, kVfUbyte4Norm,52u},
+            {0u, 0u, kVfFloat3,      0u},
+            {1u, 0u, kVfFloat3,     12u},
+            {2u, 0u, kVfByte4Norm,  24u},
+            {3u, 0u, kVfFloat2,     28u},
+            {4u, 0u, kVfUbyte4Norm, 36u},
+            {5u, 0u, kVfUbyte4Norm, 40u},
         };
 
-        // Opaque pipeline: double-sided (cull=0) because thin sail fabric & harness lining are double-sided!
+        // Opaque pipeline: double-sided (cull=0) for thin Dacron sail & harness lining
         ColorFormat op_cols[2]{};
         op_cols[0].format = kTexRgba16F;
         op_cols[1].format = kTexRgba16F;
@@ -482,7 +632,7 @@ struct GliderRenderer {
         op_pi.targets = {op_cols, 2u, dfmt, true};
         pipe_opaque = gpu.create_pipeline(dev, &op_pi);
 
-        // Ground shadow alpha-blended pipeline (single HDR color target, depth test on, depth write off)
+        // Ground shadow alpha-blended pipeline
         ColorFormat sh_col{};
         sh_col.format = kTexRgba16F;
         sh_col.blend.blend = true;
@@ -533,11 +683,15 @@ struct GliderRenderer {
 
     bool ensure_gpu_assets(void* dev, void* cmd, CpuMeshBundle& cpu, CpuMeshBundle::FreeFn free_fn) {
         if (gpu_uploaded) return true;
-        if (!cpu.parsed || !dev || !cmd || !gpu.create_buffer || !gpu.create_xfer) return false;
+        if (!cpu.parsed || !cpu.vertices || !dev || !cmd || !gpu.create_buffer || !gpu.create_xfer) return false;
+        const void* idx_src = cpu.indices_16bit
+            ? static_cast<const void*>(cpu.indices_u16)
+            : static_cast<const void*>(cpu.indices_u32);
+        if (!idx_src) return false;
 
-        const uint32_t vb_sz = cpu.vertex_count * sizeof(r10_mesh::Vertex56);
+        const uint32_t vb_sz = cpu.vertex_count * sizeof(r10_mesh::Vertex44);
         const uint32_t mv_vb_sz = cpu.vertex_count * 32u;
-        const uint32_t ib_sz = cpu.index_count * sizeof(uint32_t);
+        const uint32_t ib_sz = cpu.index_count * (cpu.indices_16bit ? sizeof(uint16_t) : sizeof(uint32_t));
         const BufferCreateInfo vb_ci = {kBufUsageVertex, vb_sz, 0u};
         const BufferCreateInfo mv_ci = {kBufUsageVertex, mv_vb_sz, 0u};
         const BufferCreateInfo ib_ci = {kBufUsageIndex, ib_sz, 0u};
@@ -546,7 +700,7 @@ struct GliderRenderer {
         ib = gpu.create_buffer(dev, &ib_ci);
         if (!vb || !mv_vb || !ib) { init_failed = true; return false; }
 
-        // Upload PBR VB (56B/vert), temporal-MV VB (32B/vert), and IB in one transfer buffer
+        // 1) Upload PBR VB (44 B/vert), temporal-MV VB (32 B/vert), and IB (uint16/uint32) in ONE copy pass
         {
             const uint32_t total = vb_sz + mv_vb_sz + ib_sz;
             const TransferBufferCreateInfo xci = {kXferUpload, total, 0u};
@@ -554,9 +708,7 @@ struct GliderRenderer {
             if (!xfer) { init_failed = true; return false; }
             auto* mapped = static_cast<uint8_t*>(gpu.map_xfer(dev, xfer, false));
             if (mapped) {
-                const auto* vs = reinterpret_cast<const uint8_t*>(cpu.vertices);
-                const auto* is = reinterpret_cast<const uint8_t*>(cpu.indices);
-                for (uint32_t i = 0u; i < vb_sz; ++i) mapped[i] = vs[i];
+                copy_bytes_fast(mapped, cpu.vertices, vb_sz);
                 uint8_t* mv_dst = mapped + vb_sz;
                 for (uint32_t v = 0u; v < cpu.vertex_count; ++v) {
                     const auto& sv = cpu.vertices[v];
@@ -565,7 +717,7 @@ struct GliderRenderer {
                     f[3] = sv.normal[0]; f[4] = sv.normal[1]; f[5] = sv.normal[2];
                     f[6] = 0.0f; f[7] = 0.0f;
                 }
-                for (uint32_t i = 0u; i < ib_sz; ++i) mapped[vb_sz + mv_vb_sz + i] = is[i];
+                copy_bytes_fast(mapped + vb_sz + mv_vb_sz, idx_src, ib_sz);
                 gpu.unmap_xfer(dev, xfer);
                 void* cp = gpu.begin_copy(cmd);
                 if (cp) {
@@ -584,72 +736,93 @@ struct GliderRenderer {
             gpu.release_xfer(dev, xfer);
         }
 
-        // Upload 4x4 neutral fallback texture (128, 128, 255, 255) plus all 7 decoded PBR textures with GPU mipmaps!
-        auto upload_rgba_tex = [&](uint32_t w, uint32_t h, const uint8_t* rgba) -> void* {
-            if (!gpu.create_texture || !gpu.upload_to_texture) return nullptr;
-            const uint32_t mips = (w >= 4u && h >= 4u && gpu.generate_mipmaps) ? mip_levels_for(w, h) : 1u;
-            TextureCreateInfo tci{};
-            tci.type = 0u; // 2D
-            tci.format = kTexRgba8Unorm;
-            tci.usage = kTexUsageSampler | ((mips > 1u) ? kTexUsageColorTarget : 0u);
-            tci.width = w;
-            tci.height = h;
-            tci.layer_count_or_depth = 1u;
-            tci.num_levels = mips;
-            void* tex = gpu.create_texture(dev, &tci);
-            if (!tex) return nullptr;
+        // 2) Coalesce 4x4 fallback white + all decoded PBR textures into ONE transfer buffer & ONE copy pass
+        if (gpu.create_texture && gpu.upload_to_texture) {
+            struct TexJob {
+                void* tex;
+                const uint8_t* rgba;
+                uint32_t w, h, mips, offset, bytes;
+            };
+            TexJob jobs[r10_mesh::kMaxTextures + 1u]{};
+            uint32_t n_jobs = 0u;
+            uint32_t xfer_cursor = 0u;
 
-            const uint32_t bytes = w * h * 4u;
-            const TransferBufferCreateInfo xci = {kXferUpload, bytes, 0u};
-            void* xfer = gpu.create_xfer(dev, &xci);
-            if (!xfer) { gpu.release_texture(dev, tex); return nullptr; }
-            auto* mapped = static_cast<uint8_t*>(gpu.map_xfer(dev, xfer, false));
-            if (mapped) {
-                for (uint32_t i = 0u; i < bytes; ++i) mapped[i] = rgba[i];
-                gpu.unmap_xfer(dev, xfer);
-                void* cp = gpu.begin_copy(cmd);
-                if (cp) {
-                    const TextureTransferInfo tti = {xfer, 0u, w, h};
-                    const TextureRegion tr = {tex, 0u, 0u, 0u, 0u, 0u, w, h, 1u};
-                    gpu.upload_to_texture(cp, &tti, &tr, false);
-                    gpu.end_copy(cp);
-                }
-                if (mips > 1u && gpu.generate_mipmaps) {
-                    gpu.generate_mipmaps(cmd, tex);
+            uint8_t white_4x4[64];
+            for (int i = 0; i < 64; ++i) white_4x4[i] = 255u;
+
+            auto queue_tex = [&](uint32_t w, uint32_t h, const uint8_t* rgba) -> void* {
+                const uint32_t mips = (w >= 4u && h >= 4u && gpu.generate_mipmaps) ? mip_levels_for(w, h) : 1u;
+                TextureCreateInfo tci{};
+                tci.type = 0u; // 2D
+                tci.format = kTexRgba8Unorm;
+                tci.usage = kTexUsageSampler | ((mips > 1u) ? kTexUsageColorTarget : 0u);
+                tci.width = w;
+                tci.height = h;
+                tci.layer_count_or_depth = 1u;
+                tci.num_levels = mips;
+                void* tex = gpu.create_texture(dev, &tci);
+                if (!tex) return nullptr;
+                const uint32_t bytes = w * h * 4u;
+                const uint32_t off = align_up_512(xfer_cursor);
+                jobs[n_jobs++] = {tex, rgba, w, h, mips, off, bytes};
+                xfer_cursor = off + bytes;
+                return tex;
+            };
+
+            fallback_white_tex = queue_tex(4u, 4u, white_4x4);
+            for (uint32_t i = 0u; i < r10_mesh::kMaxTextures; ++i) {
+                if (cpu.decoded_tex[i].rgba && cpu.decoded_tex[i].width > 0u) {
+                    gpu_tex[i] = queue_tex(cpu.decoded_tex[i].width, cpu.decoded_tex[i].height, cpu.decoded_tex[i].rgba);
                 }
             }
-            gpu.release_xfer(dev, xfer);
-            return tex;
-        };
 
-        uint8_t white_4x4[4 * 4 * 4];
-        for (int i = 0; i < 64; ++i) white_4x4[i] = 255u;
-        fallback_white_tex = upload_rgba_tex(4u, 4u, white_4x4);
-
-        for (uint32_t i = 0u; i < r10_mesh::kMaxTextures; ++i) {
-            if (cpu.decoded_tex[i].rgba && cpu.decoded_tex[i].width > 0u) {
-                gpu_tex[i] = upload_rgba_tex(cpu.decoded_tex[i].width, cpu.decoded_tex[i].height, cpu.decoded_tex[i].rgba);
+            if (n_jobs > 0u && xfer_cursor > 0u) {
+                const TransferBufferCreateInfo xci = {kXferUpload, xfer_cursor, 0u};
+                void* xfer = gpu.create_xfer(dev, &xci);
+                if (xfer) {
+                    auto* mapped = static_cast<uint8_t*>(gpu.map_xfer(dev, xfer, false));
+                    if (mapped) {
+                        for (uint32_t j = 0u; j < n_jobs; ++j) {
+                            copy_bytes_fast(mapped + jobs[j].offset, jobs[j].rgba, jobs[j].bytes);
+                        }
+                        gpu.unmap_xfer(dev, xfer);
+                        void* cp = gpu.begin_copy(cmd);
+                        if (cp) {
+                            for (uint32_t j = 0u; j < n_jobs; ++j) {
+                                const TextureTransferInfo tti = {xfer, jobs[j].offset, jobs[j].w, jobs[j].h};
+                                const TextureRegion tr = {jobs[j].tex, 0u, 0u, 0u, 0u, 0u, jobs[j].w, jobs[j].h, 1u};
+                                gpu.upload_to_texture(cp, &tti, &tr, false);
+                            }
+                            gpu.end_copy(cp);
+                        }
+                        if (gpu.generate_mipmaps) {
+                            for (uint32_t j = 0u; j < n_jobs; ++j) {
+                                if (jobs[j].mips > 1u) gpu.generate_mipmaps(cmd, jobs[j].tex);
+                            }
+                        }
+                    }
+                    gpu.release_xfer(dev, xfer);
+                }
             }
         }
-        // Free CPU RGBA pixel buffers once queued onto GPU command buffer
-        cpu.release_decoded_textures(free_fn);
+
+        // Immediately reclaim decoded RGBA buffers + raw 2.46 MB QH4M file RAM after queuing GPU uploads!
+        cpu.release_cpu_buffers(free_fn);
         gpu_uploaded = true;
         return true;
     }
 
-    void draw_glider(
+    void draw_gliders_batched(
         void* renderer_ptr,
         void* cmd,
         const void* view_ptr,
-        const r10::GliderState& g,
+        const GliderDrawItem* items,
+        uint32_t item_count,
         float engine_alpha,
-        float ground_y,
-        bool ground_valid,
         CpuMeshBundle& cpu,
         CpuMeshBundle::FreeFn free_fn) {
-        if (!g.is_active() || !renderer_ptr || !cmd || !view_ptr || !cpu.parsed) return;
-        const r10::GliderRenderPose rp = g.eval_render_pose(engine_alpha);
-        if (!rp.active) return;
+        if (!renderer_ptr || !cmd || !view_ptr || !items || item_count == 0u || !cpu.parsed) return;
+        if (item_count > kMaxDrawGliders) item_count = kMaxDrawGliders;
 
         // Read Dirt Town Renderer live render targets & View_0 lighting (verified across 27184849 & 27140130)
         const auto* rb = static_cast<const uint8_t*>(renderer_ptr);
@@ -691,13 +864,74 @@ struct GliderRenderer {
         const float night      = *reinterpret_cast<const float*>(v0 + 0x52Cu);
 
         const r10::Vec3d cam_pos{static_cast<double>(cam_w[0]), static_cast<double>(cam_w[1]), static_cast<double>(cam_w[2])};
-        const r10::Mat3 wing_rot = rp.basis;
-        const r10::Vec3 wing_scale = rp.wing_scale;
-        const r10::Vec3d wing_pos = rp.pos;
 
-        r10::Vec3d harness_pos{};
-        r10::Mat3 harness_rot{};
-        r10::eval_interpolated_harness_world(g, engine_alpha, harness_pos, harness_rot);
+        // Frustum-cull & precompute PartVS transforms ONCE per visible glider
+        uint32_t vis_count = 0u;
+        uint32_t shadow_count = 0u;
+        for (uint32_t i = 0u; i < item_count; ++i) {
+            const auto& it = items[i];
+            if (!it.glider || !it.glider->is_active()) continue;
+            const r10::GliderRenderPose rp = it.glider->eval_render_pose(engine_alpha);
+            if (!rp.active) continue;
+
+            const r10::Vec3 wing_rel = rp.pos - cam_pos;
+            const float dist_sq = r10::length_sq(wing_rel);
+            if (!it.is_local && dist_sq > kGliderFarCullDistM * kGliderFarCullDistM) continue;
+            if (!it.is_local && !frustum_sphere_visible(view_proj, wing_rel, kGliderCullRadiusM)) continue;
+
+            const float dist_m = r10::sqrtf_fast(dist_sq);
+            const uint32_t lod = select_glider_lod(dist_m, item_count, cpu.lod_count, vehicle_opt_svc);
+
+            r10::Vec3d harness_pos{};
+            r10::Mat3 harness_rot{};
+            r10::eval_interpolated_harness_world(*it.glider, engine_alpha, harness_pos, harness_rot);
+            const r10::Vec3 harness_rel = harness_pos - cam_pos;
+
+            auto& pg = prep_[vis_count++];
+            pg.wing_pos = rp.pos;
+            pg.harness_pos = harness_pos;
+            pg.player_slot = it.player_slot;
+            pg.lod = lod;
+            pg.deploy_t = rp.deploy_t;
+
+            for (int k = 0; k < 16; ++k) {
+                pg.wing_pvs.view_rot[k] = view_mat[k];
+                pg.harness_pvs.view_rot[k] = view_mat[k];
+            }
+            build_col_major_model(rp.basis, rp.wing_scale, wing_rel, pg.wing_pvs.model);
+            mul_col_major_mat4(view_proj, pg.wing_pvs.model, pg.wing_pvs.mvp);
+            pg.wing_pvs.aero_flex[0] = r10::clampf((rp.lift_g - 0.6f) * 0.14f, -0.05f, 0.24f) * rp.deploy_t;
+            pg.wing_pvs.aero_flex[1] = (0.005f + 0.032f * rp.stall_factor) * rp.deploy_t;
+            pg.wing_pvs.aero_flex[2] = rp.sail_billow_phase;
+            pg.wing_pvs.aero_flex[3] = 1.0f;
+
+            build_col_major_model(harness_rot, {1.0f, 1.0f, 1.0f}, harness_rel, pg.harness_pvs.model);
+            mul_col_major_mat4(view_proj, pg.harness_pvs.model, pg.harness_pvs.mvp);
+            pg.harness_pvs.aero_flex[0] = 0.0f;
+            pg.harness_pvs.aero_flex[1] = 0.0f;
+            pg.harness_pvs.aero_flex[2] = 0.0f;
+            pg.harness_pvs.aero_flex[3] = 0.0f;
+
+            pg.draw_shadow = false;
+            pg.shadow_alpha = 0.0f;
+            if (it.ground_valid && rp.agl_m < 38.0f && (it.is_local || dist_m < 75.0f)) {
+                const float sh_alpha = (1.0f - r10::smoothstep(1.5f, 36.0f, rp.agl_m)) * 0.44f * rp.deploy_t;
+                if (sh_alpha > 0.01f) {
+                    const float sh_scale = r10::lerpf(0.95f, 1.55f, r10::smoothstep(0.0f, 28.0f, rp.agl_m));
+                    const r10::Mat3 flat_yaw = r10::basis_from_ypb(rp.yaw, 0.0f, 0.0f);
+                    const r10::Vec3d sh_pos{rp.pos.x, static_cast<double>(it.ground_y) + 0.08, rp.pos.z};
+                    const r10::Vec3 sh_rel = sh_pos - cam_pos;
+                    for (int k = 0; k < 16; ++k) pg.shadow_pvs.view_rot[k] = view_mat[k];
+                    build_col_major_model(flat_yaw, {sh_scale * rp.wing_scale.x, 1.0f, sh_scale * rp.wing_scale.z}, sh_rel, pg.shadow_pvs.model);
+                    mul_col_major_mat4(view_proj, pg.shadow_pvs.model, pg.shadow_pvs.mvp);
+                    pg.shadow_pvs.aero_flex[0] = pg.shadow_pvs.aero_flex[1] = pg.shadow_pvs.aero_flex[2] = pg.shadow_pvs.aero_flex[3] = 0.0f;
+                    pg.shadow_alpha = sh_alpha;
+                    pg.draw_shadow = true;
+                    ++shadow_count;
+                }
+            }
+        }
+        if (vis_count == 0u) return;
 
         // Build base LightPS from live Dirt Town View_0
         LightPS lp{};
@@ -715,14 +949,15 @@ struct GliderRenderer {
         }
         lp.sun_color[3]  = r10::clampf(night, 0.0f, 1.0f);
         lp.amb_ground[3] = r10::clampf(ground_0[0], 0.0f, 0.02f); // Fog density
-        lp.warm_tint[3]  = rp.deploy_t;
+        lp.warm_tint[3]  = 1.0f;
 
         const Viewport vp = {0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f};
         const Rect sc = {0, 0, static_cast<int32_t>(rw), static_cast<int32_t>(rh)};
         const BufferBinding vb_bind = {vb, 0u};
         const BufferBinding ib_bind = {ib, 0u};
+        const uint32_t idx_size = cpu.indices_16bit ? kIndex16Bit : kIndex32Bit;
 
-        // 1) Opaque dual-MRT pass (HDR scene + normal_depth + reversed-Z depth)
+        // 1) SINGLE batched opaque dual-MRT render pass for ALL visible gliders!
         {
             ColorTarget cts[2]{};
             cts[0].texture = hdr_tex; cts[0].load = kLoadOpLoad; cts[0].store = kStoreOpStore;
@@ -737,141 +972,140 @@ struct GliderRenderer {
                 gpu.set_viewport(pass, &vp);
                 gpu.set_scissor(pass, &sc);
                 gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
-                gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+                gpu.bind_index(pass, &ib_bind, idx_size);
 
-                for (uint32_t ci = 0u; ci < cpu.chunk_count; ++ci) {
-                    const auto& ch = cpu.chunks[ci];
-                    if (ch.bucket != r10_mesh::BUCKET_OPAQUE || ch.index_count == 0u) continue;
+                uint32_t bound_mat_set = 0xFFFFFFFFu;
+                for (uint32_t gi = 0u; gi < vis_count; ++gi) {
+                    const auto& pg = prep_[gi];
+                    uint32_t pushed_part = 0xFFFFFFFFu;
 
-                    PartVS pvs{};
-                    for (int i = 0; i < 16; ++i) pvs.view_rot[i] = view_mat[i];
-                    if (ch.part_id == r10_mesh::PART_HARNESS) {
-                        const r10::Vec3 rel = harness_pos - cam_pos;
-                        build_col_major_model(harness_rot, {1.0f, 1.0f, 1.0f}, rel, pvs.model);
-                        pvs.aero_flex[3] = 0.0f;
-                    } else {
-                        const r10::Vec3 rel = wing_pos - cam_pos;
-                        build_col_major_model(wing_rot, wing_scale, rel, pvs.model);
-                        // Gentle upward wingtip bend proportional to G-load & airspeed + stall luffing flutter
-                        pvs.aero_flex[0] = r10::clampf((rp.lift_g - 0.6f) * 0.14f, -0.05f, 0.24f) * rp.deploy_t;
-                        pvs.aero_flex[1] = (0.005f + 0.032f * rp.stall_factor) * rp.deploy_t;
-                        pvs.aero_flex[2] = rp.sail_billow_phase;
-                        pvs.aero_flex[3] = 1.0f;
+                    for (uint32_t ci = 0u; ci < cpu.chunk_count; ++ci) {
+                        const auto& ch = cpu.chunks[ci];
+                        if (ch.bucket != r10_mesh::BUCKET_OPAQUE || ch.index_count == 0u) continue;
+                        if (ch.lod_level != pg.lod && ch.lod_level != r10_mesh::kLodAll) continue;
+
+                        if (ch.part_id != pushed_part) {
+                            pushed_part = ch.part_id;
+                            const PartVS& pvs = (ch.part_id == r10_mesh::PART_HARNESS) ? pg.harness_pvs : pg.wing_pvs;
+                            gpu.push_vs_uniform(cmd, 0u, &pvs, sizeof(pvs));
+                        }
+
+                        if (ch.mat_set != bound_mat_set) {
+                            bound_mat_set = ch.mat_set;
+                            lp.mach_param[2] = static_cast<float>(ch.mat_set);
+                            gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(lp));
+
+                            void* t0 = fallback_white_tex;
+                            void* t1 = fallback_white_tex;
+                            void* t2 = fallback_white_tex;
+                            if (ch.mat_set == r10_mesh::MAT_WING_SAIL) {
+                                if (gpu_tex[r10_mesh::TEX_WING_BASECOLOR]) t0 = gpu_tex[r10_mesh::TEX_WING_BASECOLOR];
+                                if (gpu_tex[r10_mesh::TEX_WING_NORMAL])    t1 = gpu_tex[r10_mesh::TEX_WING_NORMAL];
+                                if (gpu_tex[r10_mesh::TEX_WING_ORM])       t2 = gpu_tex[r10_mesh::TEX_WING_ORM];
+                            } else if (ch.mat_set == r10_mesh::MAT_NYLON) {
+                                if (gpu_tex[r10_mesh::TEX_NYLON_NORMAL])   t1 = gpu_tex[r10_mesh::TEX_NYLON_NORMAL];
+                                if (gpu_tex[r10_mesh::TEX_NYLON_ORM])      t2 = gpu_tex[r10_mesh::TEX_NYLON_ORM];
+                            } else if (ch.mat_set == r10_mesh::MAT_ALUMINUM) {
+                                if (gpu_tex[r10_mesh::TEX_ALUMINUM_NORMAL]) t1 = gpu_tex[r10_mesh::TEX_ALUMINUM_NORMAL];
+                                if (gpu_tex[r10_mesh::TEX_ALUMINUM_ORM])    t2 = gpu_tex[r10_mesh::TEX_ALUMINUM_ORM];
+                            }
+                            const TextureSamplerBinding tsb[3] = {
+                                {t0, sampler_repeat},
+                                {t1, sampler_repeat},
+                                {t2, sampler_repeat},
+                            };
+                            gpu.bind_frag_samplers(pass, 0u, tsb, 3u);
+                        }
+                        gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
                     }
-                    mul_col_major_mat4(view_proj, pvs.model, pvs.mvp);
-                    gpu.push_vs_uniform(cmd, 0u, &pvs, sizeof(pvs));
-
-                    lp.mach_param[2] = static_cast<float>(ch.mat_set);
-                    gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(lp));
-
-                    // Bind matching 3 PBR texture slots (t0=base, t1=normal, t2=orm)
-                    void* t0 = fallback_white_tex;
-                    void* t1 = fallback_white_tex;
-                    void* t2 = fallback_white_tex;
-                    if (ch.mat_set == r10_mesh::MAT_WING_SAIL) {
-                        if (gpu_tex[r10_mesh::TEX_WING_BASECOLOR]) t0 = gpu_tex[r10_mesh::TEX_WING_BASECOLOR];
-                        if (gpu_tex[r10_mesh::TEX_WING_NORMAL])    t1 = gpu_tex[r10_mesh::TEX_WING_NORMAL];
-                        if (gpu_tex[r10_mesh::TEX_WING_ORM])       t2 = gpu_tex[r10_mesh::TEX_WING_ORM];
-                    } else if (ch.mat_set == r10_mesh::MAT_NYLON) {
-                        if (gpu_tex[r10_mesh::TEX_NYLON_NORMAL])   t1 = gpu_tex[r10_mesh::TEX_NYLON_NORMAL];
-                        if (gpu_tex[r10_mesh::TEX_NYLON_ORM])      t2 = gpu_tex[r10_mesh::TEX_NYLON_ORM];
-                    } else if (ch.mat_set == r10_mesh::MAT_ALUMINUM) {
-                        if (gpu_tex[r10_mesh::TEX_ALUMINUM_NORMAL]) t1 = gpu_tex[r10_mesh::TEX_ALUMINUM_NORMAL];
-                        if (gpu_tex[r10_mesh::TEX_ALUMINUM_ORM])    t2 = gpu_tex[r10_mesh::TEX_ALUMINUM_ORM];
-                    }
-                    const TextureSamplerBinding tsb[3] = {
-                        {t0, sampler_repeat},
-                        {t1, sampler_repeat},
-                        {t2, sampler_repeat},
-                    };
-                    gpu.bind_frag_samplers(pass, 0u, tsb, 3u);
-                    gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
                 }
                 gpu.end_render(pass);
             }
         }
 
-        // 2) Soft delta-wing ground shadow quad (when within 38 m of terrain for clean landing height cues)
-        if (ground_valid && rp.agl_m < 38.0f) {
-            const float sh_alpha = (1.0f - r10::smoothstep(1.5f, 36.0f, rp.agl_m)) * 0.44f * rp.deploy_t;
-            if (sh_alpha > 0.01f) {
-                ColorTarget ct{};
-                ct.texture = hdr_tex; ct.load = kLoadOpLoad; ct.store = kStoreOpStore;
-                DepthTarget dt{};
-                dt.texture = d_tex; dt.load = kLoadOpLoad; dt.store = kStoreOpStore;
-                dt.stencil_load = kLoadOpDontCare; dt.stencil_store = kStoreOpDontCare;
+        // 2) SINGLE batched ground shadow pass for all nearby low-altitude gliders!
+        if (shadow_count > 0u) {
+            ColorTarget ct{};
+            ct.texture = hdr_tex; ct.load = kLoadOpLoad; ct.store = kStoreOpStore;
+            DepthTarget dt{};
+            dt.texture = d_tex; dt.load = kLoadOpLoad; dt.store = kStoreOpStore;
+            dt.stencil_load = kLoadOpDontCare; dt.stencil_store = kStoreOpDontCare;
 
-                void* pass = gpu.begin_render(cmd, &ct, 1u, &dt);
-                if (pass) {
-                    gpu.bind_pipeline(pass, pipe_shadow);
-                    gpu.set_viewport(pass, &vp);
-                    gpu.set_scissor(pass, &sc);
-                    gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
-                    gpu.bind_index(pass, &ib_bind, kIndex32Bit);
+            void* pass = gpu.begin_render(cmd, &ct, 1u, &dt);
+            if (pass) {
+                gpu.bind_pipeline(pass, pipe_shadow);
+                gpu.set_viewport(pass, &vp);
+                gpu.set_scissor(pass, &sc);
+                gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
+                gpu.bind_index(pass, &ib_bind, idx_size);
 
-                    // Project shadow slightly along sun direction onto terrain surface
-                    const float sh_scale = r10::lerpf(0.95f, 1.55f, r10::smoothstep(0.0f, 28.0f, rp.agl_m));
-                    const r10::Mat3 flat_yaw = r10::basis_from_ypb(rp.yaw, 0.0f, 0.0f);
-                    const r10::Vec3d sh_pos{rp.pos.x, static_cast<double>(ground_y) + 0.08, rp.pos.z};
-                    const r10::Vec3 rel = sh_pos - cam_pos;
-
-                    PartVS pvs{};
-                    for (int i = 0; i < 16; ++i) pvs.view_rot[i] = view_mat[i];
-                    build_col_major_model(flat_yaw, {sh_scale * wing_scale.x, 1.0f, sh_scale * wing_scale.z}, rel, pvs.model);
-                    mul_col_major_mat4(view_proj, pvs.model, pvs.mvp);
-                    gpu.push_vs_uniform(cmd, 0u, &pvs, sizeof(pvs));
-
-                    lp.sky_horizon[3] = sh_alpha;
+                for (uint32_t gi = 0u; gi < vis_count; ++gi) {
+                    const auto& pg = prep_[gi];
+                    if (!pg.draw_shadow) continue;
+                    gpu.push_vs_uniform(cmd, 0u, &pg.shadow_pvs, sizeof(pg.shadow_pvs));
+                    lp.sky_horizon[3] = pg.shadow_alpha;
                     gpu.push_ps_uniform(cmd, 0u, &lp, sizeof(lp));
-
                     for (uint32_t ci = 0u; ci < cpu.chunk_count; ++ci) {
                         const auto& ch = cpu.chunks[ci];
                         if (ch.bucket == r10_mesh::BUCKET_SHADOW && ch.index_count > 0u) {
                             gpu.draw_indexed(pass, ch.index_count, 1u, ch.first_index, 0, 0u);
                         }
                     }
-                    gpu.end_render(pass);
                 }
+                gpu.end_render(pass);
             }
         }
 
-        // 3) Submit rigid motion vectors to dt.temporal_mv (DLSS/FSR crispness with zero ghosting!)
+        // 3) Submit per-slot LOD-matched rigid motion vectors to dt.temporal_mv (DLSS/FSR zero-ghosting!)
         if (temporal_mv_svc && temporal_mv_svc->is_active && temporal_mv_svc->submit_rigid_draw
             && temporal_mv_svc->is_active() && mv_vb) {
-            auto submit_part_mv = [&](uint32_t part_id, const r10::Vec3d& cur_p, const r10::Mat3& cur_r, const r10::Vec3& cur_s) {
-                float model_m[16]{};
-                float mvp_m[16]{};
-                const r10::Vec3 rel = cur_p - cam_pos;
-                build_col_major_model(cur_r, cur_s, rel, model_m);
-                mul_col_major_mat4(view_proj, model_m, mvp_m);
+            for (uint32_t gi = 0u; gi < vis_count; ++gi) {
+                const auto& pg = prep_[gi];
+                const uint32_t owner_uid = 0x52313000u | (pg.player_slot & 0xFFu); // "R10\xNN" unique per player slot!
                 for (uint32_t ci = 0u; ci < cpu.chunk_count; ++ci) {
                     const auto& ch = cpu.chunks[ci];
-                    if (ch.bucket != r10_mesh::BUCKET_OPAQUE || ch.part_id != part_id || ch.index_count == 0u) continue;
+                    if (ch.bucket != r10_mesh::BUCKET_OPAQUE || ch.index_count == 0u) continue;
+                    if (ch.lod_level != pg.lod && ch.lod_level != r10_mesh::kLodAll) continue;
+                    const bool is_h = (ch.part_id == r10_mesh::PART_HARNESS);
+                    const PartVS& pvs = is_h ? pg.harness_pvs : pg.wing_pvs;
+                    const r10::Vec3d& anchor = is_h ? pg.harness_pos : pg.wing_pos;
+
                     DtTemporalRigidDraw dmv{};
                     dmv.vertex_buffer = mv_vb;
                     dmv.index_buffer = ib;
                     dmv.vertex_offset = 0u;
                     dmv.index_offset = 0u;
                     dmv.vertex_stride = 32u;
-                    dmv.index_size = 1u; // 32-bit
+                    dmv.index_size = idx_size;
                     dmv.index_count = ch.index_count;
                     dmv.first_index = ch.first_index;
                     dmv.base_vertex = 0;
-                    dmv.owner_id = 0x52313047u; // "R10G" stable UID
-                    dmv.part_id = (part_id << 8u) | ci;
+                    dmv.owner_id = owner_uid;
+                    dmv.part_id = (ch.part_id << 8u) | (ch.mat_set & 0xFFu);
                     dmv.flags = 0u;
-                    for (int i = 0; i < 16; ++i) dmv.mvp[i] = mvp_m[i];
-                    for (int i = 0; i < 12; ++i) dmv.model_basis[i] = model_m[i];
-                    dmv.anchor[0] = cur_p.x;
-                    dmv.anchor[1] = cur_p.y;
-                    dmv.anchor[2] = cur_p.z;
+                    for (int k = 0; k < 16; ++k) dmv.mvp[k] = pvs.mvp[k];
+                    for (int k = 0; k < 12; ++k) dmv.model_basis[k] = pvs.model[k];
+                    dmv.anchor[0] = anchor.x;
+                    dmv.anchor[1] = anchor.y;
+                    dmv.anchor[2] = anchor.z;
                     temporal_mv_svc->submit_rigid_draw(&dmv);
                 }
-            };
-            const r10::Vec3 unit{1.0f, 1.0f, 1.0f};
-            submit_part_mv(r10_mesh::PART_WING_FRAME, wing_pos, wing_rot, wing_scale);
-            submit_part_mv(r10_mesh::PART_HARNESS, harness_pos, harness_rot, unit);
+            }
         }
+    }
+
+    void draw_glider(
+        void* renderer_ptr,
+        void* cmd,
+        const void* view_ptr,
+        const r10::GliderState& g,
+        float engine_alpha,
+        float ground_y,
+        bool ground_valid,
+        CpuMeshBundle& cpu,
+        CpuMeshBundle::FreeFn free_fn) {
+        const GliderDrawItem item = {&g, 0u, ground_y, ground_valid, true};
+        draw_gliders_batched(renderer_ptr, cmd, view_ptr, &item, 1u, engine_alpha, cpu, free_fn);
     }
 
     void reset_motion_history() {}

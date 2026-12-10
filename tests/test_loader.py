@@ -2627,7 +2627,7 @@ class TestLoader(unittest.TestCase):
             "outlines": "client_only",
             "qh400-helicopter": "all_players",
             "resolution-picker": "client_only",
-            "ridge10-glider": "solo_only",
+            "ridge10-glider": "all_players",
             "s70-skidsteer": "all_players",
             "tow-optimization": "all_players",
             "tx240-trencher": "all_players",

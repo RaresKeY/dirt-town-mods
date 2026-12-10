@@ -1,6 +1,6 @@
 #pragma once
 // Freestanding RFC-1950/1951 PNG -> RGBA8 decoder for embedded RIDGE 10 PBR textures.
-// Pure C++20, zero CRT/STL, bounded stack usage (< 512 B per frame).
+// Pure C++20, zero CRT/STL, bounded stack usage (< 512 B per frame), 9-bit Huffman fast table.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -15,11 +15,17 @@ struct PngImageInfo {
     uint8_t bpp = 0u;
 };
 
+static constexpr uint32_t kFastHuffBits = 9u;
+static constexpr uint32_t kFastHuffSize = 1u << kFastHuffBits;
+static constexpr uint32_t kFastHuffMask = kFastHuffSize - 1u;
+
 struct PngDecoderScratch {
     uint16_t lit_cnt[16];
     uint16_t lit_sym[288];
+    uint16_t lit_fast[kFastHuffSize];
     uint16_t dist_cnt[16];
     uint16_t dist_sym[32];
+    uint16_t dist_fast[kFastHuffSize];
     uint16_t cl_cnt[16];
     uint16_t cl_sym[19];
     uint8_t lengths[288 + 32];
@@ -39,13 +45,22 @@ inline bool tag_eq(const uint8_t* p, const char t[4]) {
         && p[2] == static_cast<uint8_t>(t[2]) && p[3] == static_cast<uint8_t>(t[3]);
 }
 
+inline uint32_t bitrev_n(uint32_t code, uint32_t len) {
+    uint32_t rev = 0u;
+    for (uint32_t i = 0u; i < len; ++i) {
+        rev = (rev << 1u) | (code & 1u);
+        code >>= 1u;
+    }
+    return rev;
+}
+
 struct IdatBitStream {
     const uint8_t* file = nullptr;
     size_t file_len = 0u;
     size_t chunk_pos = 0u;
     size_t data_pos = 0u;
     size_t data_end = 0u;
-    uint32_t bitbuf = 0u;
+    uint64_t bitbuf = 0ull;
     int32_t bitcnt = 0;
     bool eof = false;
 
@@ -78,14 +93,35 @@ struct IdatBitStream {
         return static_cast<int32_t>(file[data_pos++]);
     }
 
-    int32_t bits(int32_t need) {
-        while (bitcnt < need) {
+    inline void refill_fast() {
+        // Refill bit buffer opportunistically up to >= 32 bits (never fails on EOF).
+        while (bitcnt <= 32) {
+            if (data_pos + 4u <= data_end) {
+                uint32_t word = 0u;
+                __builtin_memcpy_inline(&word, file + data_pos, sizeof(word));
+                bitbuf |= static_cast<uint64_t>(word) << static_cast<uint32_t>(bitcnt);
+                bitcnt += 32;
+                data_pos += 4u;
+                return;
+            }
             const int32_t b = next_byte();
-            if (b < 0) return -1;
-            bitbuf |= static_cast<uint32_t>(b) << static_cast<uint32_t>(bitcnt);
+            if (b < 0) return;
+            bitbuf |= static_cast<uint64_t>(static_cast<uint32_t>(b)) << static_cast<uint32_t>(bitcnt);
             bitcnt += 8;
         }
-        const int32_t val = static_cast<int32_t>(bitbuf & ((1u << static_cast<uint32_t>(need)) - 1u));
+    }
+
+    inline int32_t bits(int32_t need) {
+        if (bitcnt < need) {
+            refill_fast();
+            while (bitcnt < need) {
+                const int32_t b = next_byte();
+                if (b < 0) return -1;
+                bitbuf |= static_cast<uint64_t>(static_cast<uint32_t>(b)) << static_cast<uint32_t>(bitcnt);
+                bitcnt += 8;
+            }
+        }
+        const int32_t val = static_cast<int32_t>(bitbuf & ((1ull << static_cast<uint32_t>(need)) - 1ull));
         bitbuf >>= static_cast<uint32_t>(need);
         bitcnt -= need;
         return val;
@@ -99,18 +135,18 @@ struct IdatBitStream {
 
     int32_t aligned_byte() {
         if (bitcnt >= 8) {
-            const int32_t v = static_cast<int32_t>(bitbuf & 0xFFu);
+            const int32_t v = static_cast<int32_t>(bitbuf & 0xFFull);
             bitbuf >>= 8u;
             bitcnt -= 8;
             return v;
         }
-        bitbuf = 0u;
+        bitbuf = 0ull;
         bitcnt = 0;
         return next_byte();
     }
 };
 
-inline bool build_huff(const uint8_t* lens, uint32_t n, uint16_t* cnt, uint16_t* sym) {
+inline bool build_huff(const uint8_t* lens, uint32_t n, uint16_t* cnt, uint16_t* sym, uint16_t* fast_lut) {
     for (uint32_t i = 0u; i < 16u; ++i) cnt[i] = 0u;
     for (uint32_t i = 0u; i < n; ++i) {
         if (lens[i] > 15u) return false;
@@ -127,10 +163,30 @@ inline bool build_huff(const uint8_t* lens, uint32_t n, uint16_t* cnt, uint16_t*
         const uint8_t l = lens[i];
         if (l != 0u) sym[offs[l]++] = static_cast<uint16_t>(i);
     }
+
+    if (fast_lut) {
+        for (uint32_t i = 0u; i < kFastHuffSize; ++i) fast_lut[i] = 0u;
+        uint32_t code = 0u;
+        uint32_t idx = 0u;
+        for (uint32_t l = 1u; l <= kFastHuffBits; ++l) {
+            const uint32_t c = cnt[l];
+            const uint32_t step = 1u << l;
+            for (uint32_t k = 0u; k < c; ++k) {
+                const uint32_t s = sym[idx++];
+                const uint16_t entry = static_cast<uint16_t>((s << 4u) | l);
+                const uint32_t rev = bitrev_n(code, l);
+                for (uint32_t pos = rev; pos < kFastHuffSize; pos += step) {
+                    fast_lut[pos] = entry;
+                }
+                ++code;
+            }
+            code <<= 1u;
+        }
+    }
     return true;
 }
 
-inline int32_t decode_huff(IdatBitStream& bs, const uint16_t* cnt, const uint16_t* sym) {
+inline int32_t decode_huff_slow(IdatBitStream& bs, const uint16_t* cnt, const uint16_t* sym) {
     int32_t code = 0;
     int32_t first = 0;
     int32_t idx = 0;
@@ -145,6 +201,21 @@ inline int32_t decode_huff(IdatBitStream& bs, const uint16_t* cnt, const uint16_
         code <<= 1;
     }
     return -1;
+}
+
+inline int32_t decode_huff_fast(IdatBitStream& bs, const uint16_t* cnt, const uint16_t* sym, const uint16_t* fast_lut) {
+    if (bs.bitcnt < static_cast<int32_t>(kFastHuffBits)) {
+        bs.refill_fast();
+    }
+    const uint16_t entry = fast_lut[bs.bitbuf & kFastHuffMask];
+    if (entry != 0u) {
+        const int32_t len = static_cast<int32_t>(entry & 0xFu);
+        if (bs.bitcnt < len) return -1;
+        bs.bitbuf >>= static_cast<uint32_t>(len);
+        bs.bitcnt -= len;
+        return static_cast<int32_t>(entry >> 4u);
+    }
+    return decode_huff_slow(bs, cnt, sym);
 }
 
 inline bool inflate_zlib(IdatBitStream& bs, uint8_t* out, size_t out_cap, size_t& out_written, PngDecoderScratch& sc) {
@@ -202,8 +273,8 @@ inline bool inflate_zlib(IdatBitStream& bs, uint8_t* out, size_t out_cap, size_t
             for (uint32_t i = 256u; i < 280u; ++i) sc.lengths[i] = 7u;
             for (uint32_t i = 280u; i < 288u; ++i) sc.lengths[i] = 8u;
             for (uint32_t i = 0u; i < 32u; ++i) sc.lengths[288u + i] = 5u;
-            if (!build_huff(sc.lengths, 288u, sc.lit_cnt, sc.lit_sym)) return false;
-            if (!build_huff(sc.lengths + 288u, 32u, sc.dist_cnt, sc.dist_sym)) return false;
+            if (!build_huff(sc.lengths, 288u, sc.lit_cnt, sc.lit_sym, sc.lit_fast)) return false;
+            if (!build_huff(sc.lengths + 288u, 32u, sc.dist_cnt, sc.dist_sym, sc.dist_fast)) return false;
         } else {
             const int32_t hlit = bs.bits(5);
             const int32_t hdist = bs.bits(5);
@@ -220,12 +291,12 @@ inline bool inflate_zlib(IdatBitStream& bs, uint8_t* out, size_t out_cap, size_t
                 if (v < 0) return false;
                 cl_lens[kClOrder[i]] = static_cast<uint8_t>(v);
             }
-            if (!build_huff(cl_lens, 19u, sc.cl_cnt, sc.cl_sym)) return false;
+            if (!build_huff(cl_lens, 19u, sc.cl_cnt, sc.cl_sym, nullptr)) return false;
 
             const uint32_t total = nlit + ndist;
             uint32_t idx = 0u;
             while (idx < total) {
-                const int32_t s = decode_huff(bs, sc.cl_cnt, sc.cl_sym);
+                const int32_t s = decode_huff_slow(bs, sc.cl_cnt, sc.cl_sym);
                 if (s < 0) return false;
                 if (s < 16) {
                     sc.lengths[idx++] = static_cast<uint8_t>(s);
@@ -253,12 +324,12 @@ inline bool inflate_zlib(IdatBitStream& bs, uint8_t* out, size_t out_cap, size_t
                     for (uint32_t r = 0u; r < rep_cnt; ++r) sc.lengths[idx++] = rep_val;
                 }
             }
-            if (!build_huff(sc.lengths, nlit, sc.lit_cnt, sc.lit_sym)) return false;
-            if (!build_huff(sc.lengths + nlit, ndist, sc.dist_cnt, sc.dist_sym)) return false;
+            if (!build_huff(sc.lengths, nlit, sc.lit_cnt, sc.lit_sym, sc.lit_fast)) return false;
+            if (!build_huff(sc.lengths + nlit, ndist, sc.dist_cnt, sc.dist_sym, sc.dist_fast)) return false;
         }
 
         for (;;) {
-            const int32_t sym = decode_huff(bs, sc.lit_cnt, sc.lit_sym);
+            const int32_t sym = decode_huff_fast(bs, sc.lit_cnt, sc.lit_sym, sc.lit_fast);
             if (sym < 0) return false;
             if (sym < 256) {
                 if (out_written >= out_cap) return false;
@@ -275,7 +346,7 @@ inline bool inflate_zlib(IdatBitStream& bs, uint8_t* out, size_t out_cap, size_t
                 }
                 const uint32_t mlen = static_cast<uint32_t>(kLenBase[li]) + static_cast<uint32_t>(extra);
 
-                const int32_t ds = decode_huff(bs, sc.dist_cnt, sc.dist_sym);
+                const int32_t ds = decode_huff_fast(bs, sc.dist_cnt, sc.dist_sym, sc.dist_fast);
                 if (ds < 0 || ds >= 30) return false;
                 int32_t dex = 0;
                 if (kDistExtra[ds] != 0u) {
@@ -284,10 +355,23 @@ inline bool inflate_zlib(IdatBitStream& bs, uint8_t* out, size_t out_cap, size_t
                 }
                 const size_t dist = static_cast<size_t>(kDistBase[ds]) + static_cast<size_t>(dex);
                 if (dist == 0u || dist > out_written || out_written + mlen > out_cap) return false;
-                for (uint32_t k = 0u; k < mlen; ++k) {
-                    out[out_written] = out[out_written - dist];
-                    ++out_written;
+                uint8_t* dst = out + out_written;
+                const uint8_t* src = dst - dist;
+                if (dist == 1u) {
+                    const uint8_t v = src[0];
+                    for (uint32_t k = 0u; k < mlen; ++k) dst[k] = v;
+                } else if (dist >= 8u) {
+                    uint32_t k = 0u;
+                    for (; k + 8u <= mlen; k += 8u) {
+                        uint64_t w = 0ull;
+                        __builtin_memcpy_inline(&w, src + k, sizeof(w));
+                        __builtin_memcpy_inline(dst + k, &w, sizeof(w));
+                    }
+                    for (; k < mlen; ++k) dst[k] = src[k];
+                } else {
+                    for (uint32_t k = 0u; k < mlen; ++k) dst[k] = src[k];
                 }
+                out_written += mlen;
             }
         }
     } while (bfinal == 0);
@@ -372,17 +456,22 @@ inline bool decode_to_rgba8(
                 for (size_t i = 0u; i < stride; ++i) cur[i] = static_cast<uint8_t>(cur[i] + prev[i]);
             }
         } else if (ftype == 3u) {
-            for (size_t i = 0u; i < stride; ++i) {
-                const uint32_t a = (i >= bpp) ? cur[i - bpp] : 0u;
-                const uint32_t b = prev ? prev[i] : 0u;
-                cur[i] = static_cast<uint8_t>(cur[i] + ((a + b) >> 1u));
+            if (prev) {
+                for (size_t i = 0u; i < bpp; ++i) cur[i] = static_cast<uint8_t>(cur[i] + (prev[i] >> 1u));
+                for (size_t i = bpp; i < stride; ++i) {
+                    cur[i] = static_cast<uint8_t>(cur[i] + ((static_cast<uint32_t>(cur[i - bpp]) + prev[i]) >> 1u));
+                }
+            } else {
+                for (size_t i = bpp; i < stride; ++i) cur[i] = static_cast<uint8_t>(cur[i] + (cur[i - bpp] >> 1u));
             }
         } else if (ftype == 4u) {
-            for (size_t i = 0u; i < stride; ++i) {
-                const uint8_t a = (i >= bpp) ? cur[i - bpp] : 0u;
-                const uint8_t b = prev ? prev[i] : 0u;
-                const uint8_t c = (prev && i >= bpp) ? prev[i - bpp] : 0u;
-                cur[i] = static_cast<uint8_t>(cur[i] + detail::paeth_predictor(a, b, c));
+            if (prev) {
+                for (size_t i = 0u; i < bpp; ++i) cur[i] = static_cast<uint8_t>(cur[i] + prev[i]);
+                for (size_t i = bpp; i < stride; ++i) {
+                    cur[i] = static_cast<uint8_t>(cur[i] + detail::paeth_predictor(cur[i - bpp], prev[i], prev[i - bpp]));
+                }
+            } else {
+                for (size_t i = bpp; i < stride; ++i) cur[i] = static_cast<uint8_t>(cur[i] + cur[i - bpp]);
             }
         } else if (ftype != 0u) {
             return false;
@@ -390,29 +479,41 @@ inline bool decode_to_rgba8(
 
         uint8_t* dst = out_rgba + static_cast<size_t>(y) * static_cast<size_t>(info.width) * 4u;
         if (info.color_type == 6u) {
-            for (size_t i = 0u; i < stride; ++i) dst[i] = cur[i];
+            size_t i = 0u;
+            for (; i + 8u <= stride; i += 8u) {
+                uint64_t w = 0ull;
+                __builtin_memcpy_inline(&w, cur + i, sizeof(w));
+                __builtin_memcpy_inline(dst + i, &w, sizeof(w));
+            }
+            for (; i < stride; ++i) dst[i] = cur[i];
         } else if (info.color_type == 2u) {
+            const uint8_t* s = cur;
+            uint8_t* d = dst;
             for (uint32_t x = 0u; x < info.width; ++x) {
-                dst[x * 4u + 0u] = cur[x * 3u + 0u];
-                dst[x * 4u + 1u] = cur[x * 3u + 1u];
-                dst[x * 4u + 2u] = cur[x * 3u + 2u];
-                dst[x * 4u + 3u] = 255u;
+                const uint32_t px = static_cast<uint32_t>(s[0])
+                                  | (static_cast<uint32_t>(s[1]) << 8u)
+                                  | (static_cast<uint32_t>(s[2]) << 16u)
+                                  | 0xFF000000u;
+                __builtin_memcpy_inline(d, &px, sizeof(px));
+                s += 3u;
+                d += 4u;
             }
         } else if (info.color_type == 0u) {
+            uint8_t* d = dst;
             for (uint32_t x = 0u; x < info.width; ++x) {
-                const uint8_t g = cur[x];
-                dst[x * 4u + 0u] = g;
-                dst[x * 4u + 1u] = g;
-                dst[x * 4u + 2u] = g;
-                dst[x * 4u + 3u] = 255u;
+                const uint32_t g = cur[x];
+                const uint32_t px = g | (g << 8u) | (g << 16u) | 0xFF000000u;
+                __builtin_memcpy_inline(d, &px, sizeof(px));
+                d += 4u;
             }
         } else {
+            uint8_t* d = dst;
             for (uint32_t x = 0u; x < info.width; ++x) {
-                const uint8_t g = cur[x * 2u + 0u];
-                dst[x * 4u + 0u] = g;
-                dst[x * 4u + 1u] = g;
-                dst[x * 4u + 2u] = g;
-                dst[x * 4u + 3u] = cur[x * 2u + 1u];
+                const uint32_t g = cur[x * 2u + 0u];
+                const uint32_t a = cur[x * 2u + 1u];
+                const uint32_t px = g | (g << 8u) | (g << 16u) | (a << 24u);
+                __builtin_memcpy_inline(d, &px, sizeof(px));
+                d += 4u;
             }
         }
     }

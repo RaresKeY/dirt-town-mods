@@ -47,8 +47,14 @@ inline float sqrtf_fast(float x) {
 }
 
 inline float wrap_pi(float a) {
-    while (a > kPi) a -= kTwoPi;
-    while (a < -kPi) a += kTwoPi;
+    if (!isfinite_f(a)) return 0.0f;
+    if (a >= -kPi && a <= kPi) return a;
+    constexpr float kInvTwoPi = 1.0f / kTwoPi;
+    const float turns = (a + kPi) * kInvTwoPi;
+    const int32_t k = static_cast<int32_t>(turns) - ((turns < 0.0f && turns != static_cast<float>(static_cast<int32_t>(turns))) ? 1 : 0);
+    a -= static_cast<float>(k) * kTwoPi;
+    if (a > kPi) a -= kTwoPi;
+    if (a < -kPi) a += kTwoPi;
     return a;
 }
 

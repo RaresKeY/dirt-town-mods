@@ -166,8 +166,9 @@ struct GliderCameraState {
             };
 
             // Smoothly clear terrain without ever introducing world-XYZ velocity drag
+            // Fast path: skip render-frame terrain lookup at safe high altitude (AGL > 16 m) when unlifted!
             float needed_lift = 0.0f;
-            if (terrain_fn) {
+            if (terrain_fn && (rp.agl_m <= 16.0f || smooth_terrain_lift > 0.001f)) {
                 const float ty = terrain_fn(desired_pos.x, desired_pos.z, static_cast<float>(desired_pos.y) + 4.0f, terrain_user);
                 if (isfinite_f(ty)) {
                     const double min_y = static_cast<double>(ty) + 0.65;

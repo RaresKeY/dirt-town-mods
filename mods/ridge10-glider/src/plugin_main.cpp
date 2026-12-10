@@ -1,24 +1,31 @@
-/* Dirt Town RIDGE 10 Hang Glider — Standalone Non-Vehicle Ability Plugin (ridge10_glider.dll)
+/* Dirt Town RIDGE 10 Hang Glider — Standalone 16-Player Co-op Non-Vehicle Ability Plugin (ridge10_glider.dll)
  *
  * Loaded by Dirt Town Native Mod Loader (version.dll) via DtHostApi v1.
  * Targets Steam App 5275590, Builds 27267753, 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  *
- * Non-vehicle design:
+ * Design:
  *   - Reads Dirt Town's resolved native WalkerInput (player.jump, player.walk_fwd, player.walk_side,
  *     sprint) so Spacebar, Gamepad A, Dual-Stick, and custom key rebinds all work automatically.
- *   - Press Jump while airborne on foot to deploy RIDGE 10; steer and trim pitch with movement
- *     controls; press Jump again to stow, or flare onto terrain/water for a smooth landing.
- *   - Coexists cleanly with vehicle-framework, qh400-helicopter, dlss, fsr, materials, and heavy-shaders.
+ *   - Full 16-player co-op synchronization (stock 8p + multiplayer-optimizations 16p) over stock-safe
+ *     out-of-band opcodes 0xF9 (StateSync) and 0xFA (SyncRequest), with Host star-topology relay,
+ *     late-join full snapshot sync, per-player prone harness IK posing, and 3D spatial remote audio.
+ *   - Multi-LOD QH4M v4 mesh (44-byte vertices, 16-bit indices, true swinging PART_HARNESS split),
+ *     single-pass batched 16-glider PBR rendering, frustum culling, 16p density-adaptive LOD +
+ *     dt.vehicle_opt v2 integration, lazy async asset streaming, and per-slot dt.temporal_mv vectors.
+ *   - Coexists cleanly with vehicle-framework, qh400-helicopter, multiplayer-optimizations, dlss,
+ *     fsr, materials, and heavy-shaders.
  */
 
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
+#include "dt_vehicle_opt_api.h"
 #include "r10_audio.h"
 #include "r10_camera.h"
 #include "r10_flight.h"
 #include "r10_hud.h"
 #include "r10_math.h"
 #include "r10_mesh_format.h"
+#include "r10_multiplayer.h"
 #include "r10_pose.h"
 #include "r10_render.h"
 
@@ -85,7 +92,6 @@ __declspec(dllimport) int32_t __stdcall ReadFile(void*, void*, uint32_t, uint32_
 __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
 __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
-__declspec(dllimport) uint32_t __stdcall GetEnvironmentVariableA(const char*, char*, uint32_t);
 __declspec(dllimport) void* __stdcall CreateThread(void*, size_t, uint32_t (__stdcall *)(void*), void*, uint32_t, uint32_t*);
 __declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
 
@@ -112,6 +118,9 @@ constexpr uint32_t kFileAttrNormal = 0x80u;
 constexpr uint32_t kMemCommitReserve = 0x3000u;
 constexpr uint32_t kPageReadWrite = 0x04u;
 constexpr uint32_t kMemRelease = 0x8000u;
+
+// Canonical Dirt Town mouse look scale (radians per pixel at Settings::mouse == 1.0)
+constexpr float kLookRadPerPx = 0.002443461f;
 
 struct GliderBuildTable {
     uint32_t depth_store_rva;
@@ -152,6 +161,12 @@ struct GliderBuildTable {
     uint32_t walker_local2_site;
     uint32_t walker_step_target;
     uint32_t avatar_jolt_active_site;
+    uint32_t net_recv_sites[3];
+    uint32_t net_recv_target;
+    uint32_t clear_hold_sites[4];
+    uint32_t clear_hold_target;
+    uint32_t off_net_peers_begin;
+    uint32_t off_net_peers_end;
     uint32_t off_world_physics;
     uint32_t off_world_walker_pool;
     uint32_t off_world_first_walker;
@@ -187,6 +202,9 @@ constexpr GliderBuildTable kBuild27267753 = {
     0x10C2CBFu, 0xCCF100u, 0x10C2CC7u, 0xCD1500u,
     0x10C4140u, 0xD98070u, 0x10C2EA8u, 0xC438C0u,
     0xC43AD2u, 0x4F49A0u, 0x4F7B76u, 0x4F33F0u, 0xC43B1Cu,
+    {0xB23183u, 0xB231F1u, 0u}, 0xB165E0u,
+    {0xB0E11Fu, 0xB0F864u, 0xB17BD0u, 0xB1899Au}, 0x1178610u,
+    0x1440u, 0x1448u,
     0x49E0u, 0x12630u, 0x15680u, 0x15750u, 0x15958u, 0x15B3Cu, 0x15B40u, 0x15B50u, 0x15BF4u, 0x15BF8u, 0x15D48u,
     0x71C0u, 0x418u, 0xFC0u, 0x10A0u, 0x10C0u, 0x10F0u, 0x1160u, 0x1738u, 0x1800u, 0x1820u, 0x6E8Du,
     0x60u,
@@ -202,6 +220,9 @@ constexpr GliderBuildTable kBuild27184849 = {
     0x1151FBEu, 0xD47B80u, 0x1151FC6u, 0xD49F80u,
     0x1152FF7u, 0xE06A80u, 0x1152343u, 0xCBE030u,
     0xCBE242u, 0x456370u, 0x459596u, 0x454E00u, 0xCBE28Cu,
+    {0xB9CF6Eu, 0xB9D523u, 0xB9D591u}, 0xB91780u,
+    {0xB89C9Fu, 0xB8B314u, 0xB92070u, 0xB92A4Au}, 0x1219010u,
+    0x1440u, 0x1448u,
     0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x15108u, 0x152ECu, 0x152F0u, 0x15300u, 0x153B4u, 0x153B8u, 0x15508u,
     0x6F80u, 0x418u, 0xDA0u, 0xE80u, 0xEA0u, 0xED0u, 0xF40u, 0x1518u, 0x15E0u, 0x1600u, 0x6C4Du,
     0x48u,
@@ -217,6 +238,9 @@ constexpr GliderBuildTable kBuild27140130 = {
     0x10F39A2u, 0xCFA6C0u, 0x10F39AAu, 0xCFCAC0u,
     0x10F4C2Au, 0xDB3E00u, 0x10F3F60u, 0xC74C30u,
     0xC74E32u, 0x433EB0u, 0x4370D6u, 0x432940u, 0xC74E7Cu,
+    {0xB5BF8Eu, 0xB5C543u, 0xB5C5B1u}, 0xB50DB0u,
+    {0xB4A604u, 0xB4AA4Au, 0xB515F0u, 0xB51FAAu}, 0x11B0010u,
+    0x1418u, 0x1420u,
     0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x14E88u, 0x1506Cu, 0x15070u, 0x15080u, 0x15134u, 0x15138u, 0x15288u,
     0x6F60u, 0x418u, 0xD80u, 0xE60u, 0xE80u, 0xEB0u, 0xF20u, 0x14F8u, 0x15C0u, 0x15E0u, 0x6C2Du,
     0x0u,
@@ -253,38 +277,59 @@ struct DtRawVec {
     T* cap;
 };
 
-using TerrainQueryFn     = float (WIN_ABI *)(const void* world, float x, float z, float hint_y);
-using JoltSetActiveFn    = void (WIN_ABI *)(void* physics, uint32_t body_id, uint8_t active);
-using JoltGetBiFn        = void* (WIN_ABI *)(void* physics);
-using JoltBodyIsActiveFn = uint8_t (WIN_ABI *)(void* body_iface, const uint32_t* body_id);
-using AvatarSeatSyncFn   = void (WIN_ABI *)(void* avatar, void* physics, float dt, const DtSeatXform* xf);
-using PhysRaycastWorldFn = uint8_t (WIN_ABI *)(void* physics, const double origin[4], const float dir[4], float max_dist,
-                                               const DtRawVec<uint32_t>* ignore_list, uint32_t ignore_body);
-using SettingsDirFn      = const StockPath* (WIN_ABI *)();
-using GetSettingsFn      = const void* (WIN_ABI *)();
-using UpdateCameraFn     = void (WIN_ABI *)(void* world, void* input_state, r10::DtCamera* camera,
-                                            void* cam_rig, float dt, void* override_machine, uint8_t paused);
-using ScenePostFn        = void (WIN_ABI *)(void* renderer, void* cmd, void* view);
-using ImGuiRenderFn      = void (WIN_ABI *)();
-using AvatarWorldFn      = void (WIN_ABI *)(void* world);
-using WalkerStepFn       = void (WIN_ABI *)(void* avatar, float dt, uint8_t flag);
+struct LookSettings {
+    float mouse_sensitivity = 1.0f;
+    bool invert_mouse_y = false;
+    bool invert_stick_y = false;
+};
+
+struct GliderPoseSlotEntry {
+    void* avatar = nullptr;
+    void* machine = nullptr;
+    void** orig_vt = nullptr;
+    int32_t* riding_ptr = nullptr;
+    uint8_t* machine_active_ptr = nullptr;
+    const r10::GliderState* glider = nullptr;
+    size_t machine_idx = 0u;
+    int32_t saved_riding = -1;
+    uint8_t saved_machine_active = 0u;
+    bool is_local = false;
+};
+
+using TerrainQueryFn       = float (WIN_ABI *)(const void* world, float x, float z, float hint_y);
+using JoltSetActiveFn      = void (WIN_ABI *)(void* physics, uint32_t body_id, uint8_t active);
+using JoltGetBiFn          = void* (WIN_ABI *)(void* physics);
+using JoltBodyIsActiveFn   = uint8_t (WIN_ABI *)(void* body_iface, const uint32_t* body_id);
+using AvatarSeatSyncFn     = void (WIN_ABI *)(void* avatar, void* physics, float dt, const DtSeatXform* xf);
+using PhysRaycastWorldFn   = uint8_t (WIN_ABI *)(void* physics, const double origin[4], const float dir[4], float max_dist,
+                                                 const DtRawVec<uint32_t>* ignore_list, uint32_t ignore_body);
+using SettingsDirFn        = const StockPath* (WIN_ABI *)();
+using GetSettingsFn        = const void* (WIN_ABI *)();
+using UpdateCameraFn       = void (WIN_ABI *)(void* world, void* input_state, r10::DtCamera* camera,
+                                              void* cam_rig, float dt, void* override_machine, uint8_t paused);
+using ScenePostFn          = void (WIN_ABI *)(void* renderer, void* cmd, void* view);
+using ImGuiRenderFn        = void (WIN_ABI *)();
+using AvatarWorldFn        = void (WIN_ABI *)(void* world);
+using WalkerStepFn         = void (WIN_ABI *)(void* avatar, float dt, uint8_t flag);
 using MachineGetSeatPoseFn = uint8_t (WIN_ABI *)(void* machine, r10::DtSeatPoseOut* out);
-using DestroyDeviceFn    = void (WIN_ABI *)(void* dev);
-using SdlPollEventFn     = bool (WIN_ABI *)(void* ev);
-using SdlGetKbdStateFn   = const bool* (WIN_ABI *)(int* numkeys);
-using SdlGetGamepadsFn   = uint32_t* (WIN_ABI *)(int* count);
-using SdlOpenGamepadFn   = void* (WIN_ABI *)(uint32_t instance_id);
-using SdlGetGamepadAxisFn= int16_t (WIN_ABI *)(void* gp, int axis);
-using SdlGetGamepadBtnFn = bool (WIN_ABI *)(void* gp, int btn);
+using NetRecvDispatchFn    = void (WIN_ABI *)(uint8_t* net, uint8_t* world, uint8_t* peer, const DtRawVec<uint8_t>* pkt);
+using ClearHoldFn          = void (WIN_ABI *)(void* world, int32_t slot);
+using ConnSendFn           = void (WIN_ABI *)(void* conn, uint8_t lane, const uint8_t* data, size_t len);
+using DestroyDeviceFn      = void (WIN_ABI *)(void* dev);
+using SdlPollEventFn       = bool (WIN_ABI *)(void* ev);
+using SdlGetGamepadsFn     = uint32_t* (WIN_ABI *)(int* count);
+using SdlOpenGamepadFn     = void* (WIN_ABI *)(uint32_t instance_id);
+using SdlGetGamepadAxisFn  = int16_t (WIN_ABI *)(void* gp, int axis);
+using SdlGetGamepadBtnFn   = bool (WIN_ABI *)(void* gp, int btn);
 using SdlOpenAudioStreamFn = void* (WIN_ABI *)(uint32_t dev_id, const SdlAudioSpec* spec, void* cb, void* userdata);
-using SdlPutAudioDataFn  = bool (WIN_ABI *)(void* stream, const void* buf, int len);
-using SdlResumeAudioFn   = bool (WIN_ABI *)(void* stream);
-using SdlGetAudioQueuedFn= int (WIN_ABI *)(void* stream);
-using SdlClearAudioFn    = bool (WIN_ABI *)(void* stream);
-using SdlDestroyAudioFn  = void (WIN_ABI *)(void* stream);
-using SdlSaveFileFn      = bool (WIN_ABI *)(const char* path, const void* data, size_t len);
-using SdlLoadFileFn      = void* (WIN_ABI *)(const char* path, size_t* out_size);
-using SdlFreeFn          = void (WIN_ABI *)(void* ptr);
+using SdlPutAudioDataFn    = bool (WIN_ABI *)(void* stream, const void* buf, int len);
+using SdlResumeAudioFn     = bool (WIN_ABI *)(void* stream);
+using SdlGetAudioQueuedFn  = int (WIN_ABI *)(void* stream);
+using SdlClearAudioFn      = bool (WIN_ABI *)(void* stream);
+using SdlDestroyAudioFn    = void (WIN_ABI *)(void* stream);
+using SdlSaveFileFn        = bool (WIN_ABI *)(const char* path, const void* data, size_t len);
+using SdlLoadFileFn        = void* (WIN_ABI *)(const char* path, size_t* out_size);
+using SdlFreeFn            = void (WIN_ABI *)(void* ptr);
 
 // Host & game function pointers
 DtHostApi g_host_api{};
@@ -329,24 +374,36 @@ void* g_orig_walker_step = nullptr;
 void* g_orig_walker_local1 = nullptr;
 void* g_orig_walker_local2 = nullptr;
 void* g_orig_avatar_jolt_active = nullptr;
+void* g_orig_net_recv[3]{};
+void* g_orig_clear_hold[4]{};
 void* g_orig_destroy_device = nullptr;
 void* g_orig_poll_event = nullptr;
 
-// Temporary vtable proxy for machine[0] during hook_avatar_pose_prep
-void* g_glider_machine_vtable[64]{};
-void** g_glider_orig_machine_vtable = nullptr;
-MachineGetSeatPoseFn g_orig_machine_get_seat_pose = nullptr;
-void* g_glider_pose_machine_override = nullptr;
+// Temporary per-player Walker machine vtable proxy during hook_avatar_pose_prep
+// (Never touches World::machines[0], so zero conflict with vehicle-framework / qh400!)
+constexpr size_t kWalkerVtableSlots = 128u;
+void* g_glider_walker_vtable[kWalkerVtableSlots]{};
+void** g_glider_orig_walker_vtable = nullptr;
+MachineGetSeatPoseFn g_orig_walker_get_seat_pose = nullptr;
+GliderPoseSlotEntry g_pose_entries[r10_mp::kMaxPlayers16]{};
+uint32_t g_pose_entry_count = 0u;
+GliderPoseSlotEntry g_draw_entries[r10_mp::kMaxPlayers16]{};
 
 // Core runtime state
 r10::GliderSettings g_cfg{};
 r10::GliderState g_glider{};
 r10::GliderCameraState g_cam{};
+r10_mp::GliderMpSession g_mp{};
 r10_gpu::GliderRenderer g_renderer{};
 r10_gpu::CpuMeshBundle g_cpu_mesh{};
 r10_audio::GliderAudioMixer g_audio{};
 r10_hud::ImGuiApi g_ui{};
 
+// Scratch arrays kept in .bss so render/audio/step stack frames remain well under 3.5 KB
+r10_gpu::GliderDrawItem g_draw_items[r10_gpu::kMaxDrawGliders]{};
+r10_audio::RemoteAudioSource g_remote_audio_src[r10_mp::kMaxPlayers16]{};
+
+uint8_t* g_active_net = nullptr;
 void* g_audio_stream = nullptr;
 void* g_gamepad = nullptr;
 uint32_t g_gp_scan_counter = 0u;
@@ -366,6 +423,8 @@ bool g_config_loaded = false;
 bool g_prev_native_jump = false;
 float g_last_cam_yaw = 0.0f;
 bool g_have_cam_yaw = false;
+r10::Vec3d g_last_cam_pos{0.0, 0.0, 0.0};
+bool g_have_cam_pos = false;
 float g_acc_mouse_dx = 0.0f;
 float g_acc_mouse_dy = 0.0f;
 float g_acc_mouse_wheel = 0.0f;
@@ -374,12 +433,12 @@ bool g_edge_cam_toggle = false;
 // Fixed-tick audio event accumulator (populated in World::step, consumed & pumped in update_camera)
 r10::GliderAudioEvents g_step_audio_ev{};
 
-// Previous & current fixed-tick terrain elevation under glider (interpolated at engine alpha for shadow)
+// Previous & current fixed-tick terrain elevation under local glider (interpolated at engine alpha for shadow)
 float g_prev_ground_y = 0.0f;
 float g_last_ground_y = 0.0f;
 bool g_last_ground_valid = false;
 
-// Async background asset loader state (zero hitch on startup or deploy)
+// Lazy async background asset loader state (zero hitch on startup or unused worlds)
 enum AssetState : uint32_t { kAssetsIdle = 0u, kAssetsLoading = 1u, kAssetsReady = 2u, kAssetsFailed = 3u };
 volatile uint32_t g_asset_state = kAssetsIdle;
 void* g_asset_thread = nullptr;
@@ -469,7 +528,6 @@ uint32_t __stdcall asset_loader_thread(void*) {
         if (!ok) vm_free(mesh_raw);
     }
 
-    // Load 5 synthesized glider WAV clips (best-effort; glider still flies if audio files are missing)
     auto load_wav = [&](const char* rel, r10_audio::WavClip& clip) {
         char wp[640]{};
         cstr_copy(wp, sizeof(wp), g_mod_dir_copy);
@@ -492,7 +550,7 @@ uint32_t __stdcall asset_loader_thread(void*) {
 
     __atomic_store_n(&g_asset_state, ok ? kAssetsReady : kAssetsFailed, __ATOMIC_RELEASE);
     host_log(ok ? DT_LOG_INFO : DT_LOG_WARN,
-             ok ? "Loaded assets/ridge10_glider.qh4m + PBR textures + 48kHz glider audio"
+             ok ? "Loaded multi-LOD QH4M v4 assets/ridge10_glider.qh4m + PBR textures + 48kHz glider audio"
                 : "Failed to load assets/ridge10_glider.qh4m");
     return 0u;
 }
@@ -523,7 +581,53 @@ void request_assets_async() {
     }
 }
 
-// Dirt Town world/avatar helpers (bounds-checked libstdc++ std::deque<Walker> + slot_table)
+// Send out-of-band 0xF9/0xFA packets directly over Peer::conn->vtable[0x10/8] (never BroadcastAll!)
+void send_r10_net_packet(int32_t target_slot, int32_t exclude_slot, bool reliable,
+                         const uint8_t* data, size_t len, void*) {
+    if (!r10::is_aligned_user_ptr(g_active_net) || !data || len == 0u) return;
+    auto* const* beg = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_begin);
+    auto* const* end = *reinterpret_cast<uint8_t* const* const*>(g_active_net + g_build->off_net_peers_end);
+    if (!r10::is_aligned_user_ptr(beg) || !r10::is_aligned_user_ptr(end) || end <= beg) return;
+    const size_t n_peers = static_cast<size_t>(end - beg);
+    if (n_peers == 0u || n_peers > 64u) return;
+
+    const uint8_t lane = reliable ? 0u : 1u;
+    for (size_t i = 0u; i < n_peers; ++i) {
+        uint8_t* peer = beg[i];
+        if (!r10::is_aligned_user_ptr(peer)) continue;
+        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (!r10_mp::is_valid_slot(slot)) continue;
+        if (target_slot >= 0) {
+            if (slot != target_slot) continue;
+        } else {
+            if (slot == exclude_slot) continue;
+        }
+        void* conn = *reinterpret_cast<void**>(peer);
+        if (!r10::is_aligned_user_ptr(conn)) continue;
+        auto* const* vtable = *reinterpret_cast<void* const* const*>(conn);
+        if (!r10::is_aligned_user_ptr(vtable)) continue;
+        auto send_fn = reinterpret_cast<ConnSendFn>(vtable[0x10u / 8u]);
+        if (send_fn) send_fn(conn, lane, data, len);
+    }
+}
+
+// Dirt Town world/avatar helpers (hardened 8p/16p std::deque<Walker> + slot_table)
+r10_mp::AvatarLookupOffsets make_avatar_offsets() {
+    return {
+        g_build->off_world_walker_pool,
+        g_build->off_world_slot_table,
+        g_build->off_world_first_walker,
+        g_build->off_world_machines,
+        g_build->walker_stride,
+    };
+}
+
+int32_t read_world_local_slot(const void* world) {
+    if (!r10::is_aligned_user_ptr(world)) return 0;
+    const int32_t s = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
+    return r10_mp::is_valid_slot(s) ? s : 0;
+}
+
 void* world_physics(void* world) {
     if (!g_build || !r10::is_aligned_user_ptr(world)) return nullptr;
     uint8_t* physics = static_cast<uint8_t*>(world) + g_build->off_world_physics;
@@ -534,73 +638,15 @@ void* world_physics(void* world) {
     return physics;
 }
 
-void* find_local_avatar(void* world) {
-    if (!r10::is_aligned_user_ptr(world) || g_build->off_world_walker_pool == 0u || g_build->walker_stride < 64u) {
-        return nullptr;
-    }
-    const auto* w = static_cast<const uint8_t*>(world);
-    const auto* dq = *reinterpret_cast<const uint8_t* const*>(w + g_build->off_world_walker_pool);
-    const auto* slot_beg = *reinterpret_cast<const int32_t* const*>(w + g_build->off_world_slot_table);
-    const auto* slot_end = *reinterpret_cast<const int32_t* const*>(w + g_build->off_world_slot_table + 8u);
-    const size_t first_walker = *reinterpret_cast<const size_t*>(w + g_build->off_world_first_walker);
-    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + g_build->off_world_local_slot);
+bool find_local_avatar_resolved(const void* world, r10_mp::ResolvedAvatar& out) {
+    if (!r10::is_aligned_user_ptr(world)) { out = {}; return false; }
+    const int32_t local_slot = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(world) + g_build->off_world_local_slot);
+    return r10_mp::safe_find_avatar_for_slot(world, make_avatar_offsets(), local_slot, out);
+}
 
-    if (!r10::is_aligned_user_ptr(dq, 8u) || !r10::is_aligned_user_ptr(slot_beg, 4u) || !r10::is_aligned_user_ptr(slot_end, 4u)) {
-        return nullptr;
-    }
-    if (slot_end <= slot_beg || local_slot < 0 || local_slot >= 64) {
-        return nullptr;
-    }
-    const size_t slot_count = static_cast<size_t>(slot_end - slot_beg);
-    if (slot_count == 0u || slot_count > 4096u || first_walker >= slot_count) {
-        return nullptr;
-    }
-
-    const auto* map_ptr = *reinterpret_cast<void* const* const*>(dq + 0x00u);
-    const size_t map_size = *reinterpret_cast<const size_t*>(dq + 0x08u);
-    const uintptr_t s_cur   = *reinterpret_cast<const uintptr_t*>(dq + 0x10u);
-    const uintptr_t s_first = *reinterpret_cast<const uintptr_t*>(dq + 0x18u);
-    const uintptr_t s_last  = *reinterpret_cast<const uintptr_t*>(dq + 0x20u);
-    void* const* const s_node = *reinterpret_cast<void* const* const*>(dq + 0x28u);
-    const uintptr_t f_cur   = *reinterpret_cast<const uintptr_t*>(dq + 0x30u);
-    const uintptr_t f_first = *reinterpret_cast<const uintptr_t*>(dq + 0x38u);
-    const uintptr_t f_last  = *reinterpret_cast<const uintptr_t*>(dq + 0x40u);
-    void* const* const f_node = *reinterpret_cast<void* const* const*>(dq + 0x48u);
-
-    if (!r10::is_aligned_user_ptr(map_ptr, 8u) || map_size == 0u || map_size > 65536u) return nullptr;
-    if (!r10::is_aligned_user_ptr(s_node, 8u) || !r10::is_aligned_user_ptr(f_node, 8u)) return nullptr;
-    if (s_node < map_ptr || f_node < s_node || f_node >= map_ptr + map_size) return nullptr;
-    if (s_cur < s_first || s_last < s_cur || f_cur < f_first || f_last < f_cur) return nullptr;
-
-    const size_t stride = g_build->walker_stride;
-    const size_t buf_elems = (s_last > s_first) ? ((s_last - s_first) / stride) : 0u;
-    if (buf_elems == 0u || buf_elems > 64u) return nullptr;
-
-    const size_t node_span = static_cast<size_t>(f_node - s_node);
-    if (node_span > 512u || (node_span == 0u && f_cur <= s_cur)) return nullptr;
-    const size_t count = (node_span == 0u)
-        ? static_cast<size_t>((f_cur - s_cur) / stride)
-        : (static_cast<size_t>(node_span - 1u) * buf_elems
-           + static_cast<size_t>((f_cur - f_first) / stride)
-           + static_cast<size_t>((s_last - s_cur) / stride));
-    if (count == 0u || count > 512u) return nullptr;
-
-    const size_t max_scan = (first_walker + count <= slot_count) ? count : (slot_count - first_walker);
-    const size_t start_off = static_cast<size_t>((s_cur - s_first) / stride);
-
-    for (size_t i = 0u; i < max_scan; ++i) {
-        if (slot_beg[first_walker + i] == local_slot) {
-            const size_t elem_off = start_off + i;
-            const size_t node_off = elem_off / buf_elems;
-            const size_t in_node = elem_off % buf_elems;
-            if (node_off > node_span) return nullptr;
-            auto* base = static_cast<uint8_t*>(s_node[node_off]);
-            if (!r10::is_aligned_user_ptr(base, 8u)) return nullptr;
-            void* walker = base + in_node * stride;
-            return r10::is_aligned_user_ptr(walker, 8u) ? walker : nullptr;
-        }
-    }
-    return nullptr;
+void* find_local_avatar(const void* world) {
+    r10_mp::ResolvedAvatar res{};
+    return find_local_avatar_resolved(world, res) ? res.walker : nullptr;
 }
 
 float query_terrain_cb(double x, double z, float hint_y, void* user) {
@@ -634,9 +680,7 @@ float read_engine_fixed_dt() {
     return (r10::isfinite_f(dt) && dt > 0.001f && dt < 0.1f) ? dt : (1.0f / 60.0f);
 }
 
-// Live Jolt capsule active check (exact match to stock avatar_world_step):
-// returns true ONLY when the player walker's Jolt body is active (on foot); returns false whenever
-// seated in a stock vehicle, Vehicle Framework vehicle, QH-400 helicopter, or any custom rideable mod.
+// Live Jolt capsule active check (exact match to stock avatar_world_step)
 bool is_avatar_jolt_body_active(void* physics, const void* av) {
     if (!physics || !r10::is_aligned_user_ptr(av) || !g_jolt_get_bi || !g_jolt_body_is_active) return false;
     void* bi_owner = g_jolt_get_bi(physics);
@@ -665,6 +709,20 @@ float read_game_master_volume() {
     if (!r10::is_aligned_user_ptr(s)) return 1.0f;
     const float v = *reinterpret_cast<const float*>(s + g_build->off_settings_volume);
     return r10::isfinite_f(v) ? r10::clampf(v, 0.0f, 1.0f) : 1.0f;
+}
+
+LookSettings read_game_look_settings() {
+    LookSettings cfg{};
+    if (!g_get_settings || !g_build) return cfg;
+    const auto* s = static_cast<const uint8_t*>(g_get_settings());
+    if (!r10::is_aligned_user_ptr(s)) return cfg;
+    const float sens = *reinterpret_cast<const float*>(s + g_build->off_settings_volume + 0x0Cu);
+    const uint8_t inv_m = s[g_build->off_settings_volume + 0x10u];
+    const uint8_t inv_s = s[g_build->off_settings_volume + 0x11u];
+    if (r10::isfinite_f(sens) && sens >= 0.05f && sens <= 10.0f) cfg.mouse_sensitivity = sens;
+    if (inv_m <= 1u) cfg.invert_mouse_y = (inv_m != 0u);
+    if (inv_s <= 1u) cfg.invert_stick_y = (inv_s != 0u);
+    return cfg;
 }
 
 // Config persistence (settings.ridge10_glider.toml in Dirt Town's settings directory)
@@ -798,7 +856,6 @@ void save_config() {
 }
 
 // Read Dirt Town's resolved control-scheme-independent WalkerInput for the local player!
-// Dirt Town indexes world->inputs[] by active_machine (= first_walker + local_walker_idx when on foot).
 r10::GliderInput read_native_walker_input(void* world, float ref_cam_yaw) {
     r10::GliderInput out{};
     if (!r10::is_aligned_user_ptr(world)) return out;
@@ -817,12 +874,9 @@ r10::GliderInput read_native_walker_input(void* world, float ref_cam_yaw) {
     const uint8_t dev_run = inp[0x65u];
     const uint8_t jump_now = inp[0x66u];
 
-    // Dirt Town projects player.walk_fwd / player.walk_side into world XZ using camera->yaw.
-    // Projecting back onto (cam_fwd, cam_right) recovers clean pitch/roll across ALL control schemes!
     if (r10::isfinite_f(move_wx) && r10::isfinite_f(move_wz)) {
         const float sy = r10::sinf_fast(ref_cam_yaw);
         const float cy = r10::cosf_fast(ref_cam_yaw);
-        // cam_fwd = (+sy, -cy), cam_right = (+cy, +sy)
         out.pitch_axis = r10::clampf(move_wx * sy - move_wz * cy, -1.0f, 1.0f);
         out.roll_axis  = r10::clampf(move_wx * cy + move_wz * sy, -1.0f, 1.0f);
     }
@@ -833,8 +887,7 @@ r10::GliderInput read_native_walker_input(void* world, float ref_cam_yaw) {
     return out;
 }
 
-// Poll gamepad right-stick look & RS-click camera toggle while flying (left stick & jump come natively from WalkerInput!)
-void poll_gamepad_camera(float dt, float& out_dx_rad, float& out_dy_rad) {
+void poll_gamepad_camera(float dt, bool invert_stick_y, float& out_dx_rad, float& out_dy_rad) {
     out_dx_rad = 0.0f;
     out_dy_rad = 0.0f;
     if (!g_sdl_get_gamepads || !g_sdl_open_gamepad || !g_sdl_get_gp_axis || !g_sdl_get_gp_btn) return;
@@ -850,7 +903,7 @@ void poll_gamepad_camera(float dt, float& out_dx_rad, float& out_dy_rad) {
     const float rx = static_cast<float>(g_sdl_get_gp_axis(g_gamepad, 2 /*RIGHTX*/)) / 32767.0f;
     const float ry = static_cast<float>(g_sdl_get_gp_axis(g_gamepad, 3 /*RIGHTY*/)) / 32767.0f;
     if (r10::absf(rx) > 0.14f) out_dx_rad = rx * 2.2f * dt;
-    if (r10::absf(ry) > 0.14f) out_dy_rad = ry * 1.6f * dt;
+    if (r10::absf(ry) > 0.14f) out_dy_rad = ry * 1.6f * dt * (invert_stick_y ? -1.0f : 1.0f);
     const bool rs_click = g_sdl_get_gp_btn(g_gamepad, 8 /*RIGHT_STICK*/);
     if (rs_click && !g_prev_gp_rs_click && g_glider.is_active()) {
         g_edge_cam_toggle = true;
@@ -858,10 +911,33 @@ void poll_gamepad_camera(float dt, float& out_dx_rad, float& out_dy_rad) {
     g_prev_gp_rs_click = rs_click;
 }
 
-void pump_glider_audio(const r10::GliderAudioEvents& ev, bool paused) {
+void pump_glider_audio(const r10::GliderAudioEvents& ev, const r10::Vec3d& cam_pos, float cam_yaw, bool paused) {
     const bool eff_muted = paused || g_window_minimized;
     const float vol = g_window_minimized ? 0.0f : (read_game_master_volume() * g_cfg.audio_volume);
     g_audio.set_targets(ev, vol, eff_muted);
+
+    // Gather up to 15 remote glider 3D spatial audio sources (wind flyby + deploy/touchdown one-shots)
+    uint32_t rcount = 0u;
+    for (uint32_t s = 0u; s < r10_mp::kMaxPlayers16; ++s) {
+        if (static_cast<int32_t>(s) == g_mp.local_slot) continue;
+        auto& r = g_mp.remotes[s];
+        const bool active = r.glider.is_active();
+        const bool dep = r.pending_deploy_sfx;
+        const bool td = r.pending_touchdown_sfx;
+        r.pending_deploy_sfx = false;
+        r.pending_touchdown_sfx = false;
+        if (!active && !dep && !td) continue;
+        auto& dst = g_remote_audio_src[rcount++];
+        dst.player_slot = static_cast<int32_t>(s);
+        dst.pos = active ? r.glider.pos : r.net_pos;
+        dst.vel = r.glider.vel;
+        dst.airspeed_mps = r.glider.airspeed_mps;
+        dst.trigger_deploy = dep;
+        dst.trigger_touchdown = td;
+        dst.active = active;
+    }
+    g_audio.set_remote_targets(g_remote_audio_src, rcount, cam_pos, cam_yaw, vol, eff_muted);
+
     if (eff_muted && g_audio_stream && g_sdl_clear_audio
         && (!g_sdl_get_audio_queued || g_sdl_get_audio_queued(g_audio_stream) > 0)) {
         g_sdl_clear_audio(g_audio_stream);
@@ -879,7 +955,7 @@ void pump_glider_audio(const r10::GliderAudioEvents& ev, bool paused) {
     constexpr int kTargetQueuedBytes = static_cast<int>(r10_audio::GliderAudioMixer::kSampleRate * 2u * sizeof(float) / 15u);
     int safety = 0;
     while (g_sdl_get_audio_queued(g_audio_stream) < kTargetQueuedBytes && safety < 4) {
-        g_audio.render_stereo_chunk(r10_audio::GliderAudioMixer::kMixChunkFrames, g_glider.bank);
+        g_audio.render_stereo_chunk(r10_audio::GliderAudioMixer::kMixChunkFrames, g_glider.is_active() ? g_glider.bank : 0.0f);
         g_sdl_put_audio(g_audio_stream, g_audio.mix_buf, static_cast<int>(sizeof(g_audio.mix_buf)));
         ++safety;
     }
@@ -887,7 +963,9 @@ void pump_glider_audio(const r10::GliderAudioEvents& ev, bool paused) {
 
 void suppress_held_tool_vis(void* av) {
     if (!r10::is_aligned_user_ptr(av)) return;
-    auto* p = static_cast<uint8_t*>(av);
+    // Tool visual fields track Avatar's build delta (+0x220 in 27267753, 0 in 27184849, -0x20 in 27140130)
+    const intptr_t d = static_cast<intptr_t>(g_build->off_avatar_riding) - static_cast<intptr_t>(0xF40u);
+    auto* p = static_cast<uint8_t*>(av) + d;
     *reinterpret_cast<float*>(p + 0x1198u) = 0.0f;
     p[0x119Cu] = 0u;
     *reinterpret_cast<float*>(p + 0x11A0u) = 0.0f;
@@ -899,130 +977,286 @@ void suppress_held_tool_vis(void* av) {
     *reinterpret_cast<int32_t*>(p + 0x14ECu) = 0;
 }
 
+// Gather all active gliding players (local + up to 15 remote peers) into out_entries.
+uint32_t gather_active_gliding_avatars(
+    void* world,
+    GliderPoseSlotEntry* out_entries,
+    uint32_t max_entries,
+    size_t& out_local_m_idx,
+    bool& out_local_gliding) {
+    out_local_m_idx = 0u;
+    out_local_gliding = false;
+    if ((!g_glider.is_active() && !g_mp.any_remote_active) || !r10::is_aligned_user_ptr(world) || max_entries == 0u) {
+        return 0u;
+    }
+
+    const auto* wb = static_cast<const uint8_t*>(world);
+    const int32_t local_slot = read_world_local_slot(world);
+    const r10_mp::AvatarLookupOffsets off = make_avatar_offsets();
+
+    const uintptr_t act_beg = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machine_active);
+    const uintptr_t act_end = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machine_active + 8u);
+    const size_t act_count = (r10::is_aligned_user_ptr(act_beg, 1u) && r10::is_aligned_user_ptr(act_end, 1u) && act_end > act_beg)
+        ? static_cast<size_t>(act_end - act_beg) : 0u;
+
+    uint32_t n = 0u;
+    auto try_add = [&](int32_t slot, const r10::GliderState* gs, bool is_local) {
+        if (n >= max_entries || !gs || !gs->is_active()) return;
+        r10_mp::ResolvedAvatar res{};
+        if (!r10_mp::safe_find_avatar_for_slot(world, off, slot, res) || !res.walker) return;
+        auto* avb = static_cast<uint8_t*>(res.walker);
+        auto* riding_ptr = reinterpret_cast<int32_t*>(avb + g_build->off_avatar_riding);
+        if (!is_local) {
+            const uint8_t ragdoll = avb[g_build->off_avatar_ragdoll];
+            if (*riding_ptr >= 0 || ragdoll != 0u) return;
+        }
+        auto& e = out_entries[n++];
+        e = {};
+        e.avatar = res.walker;
+        e.machine = res.machine;
+        e.riding_ptr = riding_ptr;
+        e.machine_active_ptr = (res.machine_idx < act_count) ? reinterpret_cast<uint8_t*>(act_beg + res.machine_idx) : nullptr;
+        e.glider = gs;
+        e.machine_idx = res.machine_idx;
+        e.is_local = is_local;
+        if (is_local) {
+            out_local_m_idx = res.machine_idx;
+            out_local_gliding = true;
+        }
+    };
+
+    if (g_glider.is_active()) {
+        try_add(local_slot, &g_glider, true);
+    }
+    if (g_mp.any_remote_active) {
+        for (uint32_t s = 0u; s < r10_mp::kMaxPlayers16; ++s) {
+            if (static_cast<int32_t>(s) == local_slot) continue;
+            if (g_mp.remotes[s].glider.is_active()) {
+                try_add(static_cast<int32_t>(s), &g_mp.remotes[s].glider, false);
+            }
+        }
+    }
+    return n;
+}
+
 // ---------- Hooks ----------
 
+uint32_t WIN_ABI hook_walker_seat_count(void*) {
+    return 0u;
+}
+
 uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, r10::DtSeatPoseOut* out) {
-    if (g_glider.is_active() && machine && machine == g_glider_pose_machine_override && out) {
-        r10::build_glider_seat_pose(g_glider, *out);
-        return 1u;
+    if (machine && out) {
+        for (uint32_t i = 0u; i < g_pose_entry_count; ++i) {
+            if (g_pose_entries[i].machine == machine && g_pose_entries[i].glider) {
+                r10::build_glider_seat_pose(*g_pose_entries[i].glider, *out);
+                return 1u;
+            }
+        }
     }
-    return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
+    return g_orig_walker_get_seat_pose ? g_orig_walker_get_seat_pose(machine, out) : 0u;
 }
 
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
-    if (!g_glider.is_active() || !r10::is_aligned_user_ptr(world)) {
-        if (orig) orig(world);
-        return;
-    }
-    void* av = find_local_avatar(world);
-    void* m0 = nullptr;
-    uint8_t* m0_active_ptr = nullptr;
-    if (r10::is_aligned_user_ptr(av)) {
-        const auto* wb = static_cast<const uint8_t*>(world);
-        const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machines);
-        const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machines + 8u);
-        if (r10::is_aligned_user_ptr(mbeg) && mend > mbeg) {
-            void* cand = *reinterpret_cast<void* const*>(mbeg);
-            if (r10::is_aligned_user_ptr(cand)) m0 = cand;
-        }
-        const uintptr_t act_arr = *reinterpret_cast<const uintptr_t*>(wb + g_build->off_world_machine_active);
-        if (r10::is_aligned_user_ptr(act_arr)) {
-            m0_active_ptr = reinterpret_cast<uint8_t*>(act_arr);
-        }
-    }
-    if (!av || !m0) {
+    if ((!g_glider.is_active() && !g_mp.any_remote_active) || !r10::is_aligned_user_ptr(world)) {
         if (orig) orig(world);
         return;
     }
 
-    auto* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding);
-    auto* mode_ptr   = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
-    auto* fp_ptr     = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_fp_machine);
-    const int32_t saved_riding = *riding_ptr;
+    size_t local_m_idx = 0u;
+    bool local_gliding = false;
+    const uint32_t count = gather_active_gliding_avatars(
+        world, g_pose_entries, r10_mp::kMaxPlayers16, local_m_idx, local_gliding);
+    if (count == 0u) {
+        if (orig) orig(world);
+        return;
+    }
+
+    auto* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
+    auto* fp_ptr   = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_fp_machine);
     const int32_t saved_mode = *mode_ptr;
     const int32_t saved_fp = *fp_ptr;
-    const uint8_t saved_m0_act = m0_active_ptr ? *m0_active_ptr : 1u;
 
-    if (saved_riding < 0) *riding_ptr = 0;
-    if (saved_mode == 2) *mode_ptr = 1;
-    // Set fp_machine to 1 in 1st-person glider view so Dirt Town hides the pilot's head cleanly while keeping arms/hands visible!
-    *fp_ptr = g_cam.first_person ? 1 : 0;
-    if (m0_active_ptr) *m0_active_ptr = 1u;
+    if (local_gliding) {
+        if (saved_mode == 2) *mode_ptr = 1;
+        // Hide ONLY the local pilot's head in 1st-person while keeping all remote pilots' heads visible!
+        *fp_ptr = g_cam.first_person ? static_cast<int32_t>(local_m_idx + 1u) : 0;
+    }
 
-    void** orig_vt = *reinterpret_cast<void***>(m0);
-    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
-    if (r10::is_aligned_user_ptr(orig_vt) && orig_vt != g_glider_machine_vtable) {
-        if (g_glider_orig_machine_vtable != orig_vt) {
-            for (size_t i = 0u; i < 64u; ++i) g_glider_machine_vtable[i] = orig_vt[i];
-            g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
-            g_glider_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
-            g_glider_orig_machine_vtable = orig_vt;
+    constexpr size_t kGetSeatPoseSlot  = 0x118u / sizeof(void*);
+    constexpr size_t kGetSeatCountSlot = 0x140u / sizeof(void*);
+
+    g_pose_entry_count = count;
+    for (uint32_t i = 0u; i < count; ++i) {
+        auto& e = g_pose_entries[i];
+        e.saved_riding = *e.riding_ptr;
+        if (e.saved_riding < 0) *e.riding_ptr = static_cast<int32_t>(e.machine_idx);
+        if (e.machine_active_ptr) {
+            e.saved_machine_active = *e.machine_active_ptr;
+            *e.machine_active_ptr = 1u;
         }
-        *reinterpret_cast<void***>(m0) = g_glider_machine_vtable;
-        g_glider_pose_machine_override = m0;
+        if (r10::is_aligned_user_ptr(e.machine)) {
+            void** orig_vt = *reinterpret_cast<void***>(e.machine);
+            if (r10::is_aligned_user_ptr(orig_vt) && orig_vt != g_glider_walker_vtable) {
+                if (g_glider_orig_walker_vtable == nullptr) {
+                    for (size_t k = 0u; k < kWalkerVtableSlots; ++k) g_glider_walker_vtable[k] = orig_vt[k];
+                    g_orig_walker_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
+                    g_glider_walker_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+                    g_glider_walker_vtable[kGetSeatCountSlot] = reinterpret_cast<void*>(&hook_walker_seat_count);
+                    g_glider_orig_walker_vtable = orig_vt;
+                }
+                if (orig_vt == g_glider_orig_walker_vtable) {
+                    e.orig_vt = orig_vt;
+                    *reinterpret_cast<void***>(e.machine) = g_glider_walker_vtable;
+                }
+            }
+        }
     }
 
     if (orig) orig(world);
 
-    g_glider_pose_machine_override = nullptr;
-    if (orig_vt) *reinterpret_cast<void***>(m0) = orig_vt;
-    if (m0_active_ptr) *m0_active_ptr = saved_m0_act;
-    *fp_ptr = saved_fp;
-    *mode_ptr = saved_mode;
-    *riding_ptr = saved_riding;
+    for (uint32_t idx = count; idx > 0u; --idx) {
+        auto& e = g_pose_entries[idx - 1u];
+        if (e.machine && e.orig_vt) *reinterpret_cast<void***>(e.machine) = e.orig_vt;
+        if (e.machine_active_ptr) *e.machine_active_ptr = e.saved_machine_active;
+        *e.riding_ptr = e.saved_riding;
+    }
+    g_pose_entry_count = 0u;
+    if (local_gliding) {
+        *fp_ptr = saved_fp;
+        *mode_ptr = saved_mode;
+    }
 }
 
 void WIN_ABI hook_avatar_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_draw_prep);
-    if (!g_glider.is_active() || !r10::is_aligned_user_ptr(world)) {
+    if ((!g_glider.is_active() && !g_mp.any_remote_active) || !r10::is_aligned_user_ptr(world)) {
         if (orig) orig(world);
         return;
     }
-    void* av = find_local_avatar(world);
-    auto* riding_ptr = r10::is_aligned_user_ptr(av)
-        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
+    size_t local_m_idx = 0u;
+    bool local_gliding = false;
+    const uint32_t count = gather_active_gliding_avatars(
+        world, g_draw_entries, r10_mp::kMaxPlayers16, local_m_idx, local_gliding);
+    if (count == 0u) {
+        if (orig) orig(world);
+        return;
+    }
     auto* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
-    const int32_t saved_riding = riding_ptr ? *riding_ptr : -1;
     const int32_t saved_mode = *mode_ptr;
-    if (riding_ptr && saved_riding < 0) *riding_ptr = 0;
-    if (saved_mode == 2) *mode_ptr = 1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        g_draw_entries[i].saved_riding = *g_draw_entries[i].riding_ptr;
+        if (g_draw_entries[i].saved_riding < 0) {
+            *g_draw_entries[i].riding_ptr = static_cast<int32_t>(g_draw_entries[i].machine_idx);
+        }
+    }
+    if (local_gliding && saved_mode == 2) *mode_ptr = 1;
     if (orig) orig(world);
-    *mode_ptr = saved_mode;
-    if (riding_ptr) *riding_ptr = saved_riding;
+    if (local_gliding) *mode_ptr = saved_mode;
+    for (uint32_t i = count; i > 0u; --i) {
+        *g_draw_entries[i - 1u].riding_ptr = g_draw_entries[i - 1u].saved_riding;
+    }
 }
 
 void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_tool_draw_prep);
-    if (!g_glider.is_active() || !r10::is_aligned_user_ptr(world)) {
+    if ((!g_glider.is_active() && !g_mp.any_remote_active) || !r10::is_aligned_user_ptr(world)) {
         if (orig) orig(world);
         return;
     }
-    void* av = find_local_avatar(world);
-    auto* riding_ptr = r10::is_aligned_user_ptr(av)
-        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
+    size_t local_m_idx = 0u;
+    bool local_gliding = false;
+    const uint32_t count = gather_active_gliding_avatars(
+        world, g_draw_entries, r10_mp::kMaxPlayers16, local_m_idx, local_gliding);
+    if (count == 0u) {
+        if (orig) orig(world);
+        return;
+    }
     auto* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
-    const int32_t saved_riding = riding_ptr ? *riding_ptr : -1;
     const int32_t saved_mode = *mode_ptr;
-    if (riding_ptr && saved_riding < 0) *riding_ptr = 0;
-    if (saved_mode == 2) *mode_ptr = 1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        g_draw_entries[i].saved_riding = *g_draw_entries[i].riding_ptr;
+        if (g_draw_entries[i].saved_riding < 0) {
+            *g_draw_entries[i].riding_ptr = static_cast<int32_t>(g_draw_entries[i].machine_idx);
+        }
+    }
+    if (local_gliding && saved_mode == 2) *mode_ptr = 1;
     if (orig) orig(world);
-    suppress_held_tool_vis(av);
-    *mode_ptr = saved_mode;
-    if (riding_ptr) *riding_ptr = saved_riding;
+    for (uint32_t i = 0u; i < count; ++i) {
+        suppress_held_tool_vis(g_draw_entries[i].avatar);
+    }
+    if (local_gliding) *mode_ptr = saved_mode;
+    for (uint32_t i = count; i > 0u; --i) {
+        *g_draw_entries[i - 1u].riding_ptr = g_draw_entries[i - 1u].saved_riding;
+    }
+}
+
+template <size_t Site>
+void WIN_ABI hook_net_recv_dispatch_call(uint8_t* net, uint8_t* world, uint8_t* peer, const DtRawVec<uint8_t>* pkt) {
+    g_active_net = net;
+    if (r10::is_aligned_user_ptr(world)) {
+        g_mp.set_local_slot(read_world_local_slot(world));
+    }
+    if (r10::is_aligned_user_ptr(peer) && pkt && pkt->begin && pkt->end > pkt->begin) {
+        const size_t len = static_cast<size_t>(pkt->end - pkt->begin);
+        const int32_t slot = *reinterpret_cast<const int32_t*>(peer + 0x08u);
+        if (g_mp.handle_net_packet(slot, pkt->begin, len, g_glider)) {
+            if (g_mp.any_remote_active) request_assets_async();
+            return; // Consumed 0xF9 / 0xFA cleanly; never touches stock or other mods!
+        }
+    }
+    auto orig = reinterpret_cast<NetRecvDispatchFn>(g_orig_net_recv[Site]);
+    if (orig) orig(net, world, peer, pkt);
+}
+
+template <size_t Site>
+void WIN_ABI hook_clear_hold_pairs(void* world, int32_t slot) {
+    if (slot < 0) {
+        g_active_net = nullptr;
+    }
+    g_mp.on_player_disconnected_or_reset(slot);
+    auto orig = reinterpret_cast<ClearHoldFn>(g_orig_clear_hold[Site]);
+    if (orig) orig(world, slot);
 }
 
 void reset_glider_for_world(void* world) {
     g_glider.reset_stowed();
+    g_mp.reset_session();
+    g_audio.silence_remotes();
     g_cam.initialized = false;
     g_renderer.reset_motion_history();
     g_last_world = world;
     g_prev_native_jump = false;
     g_have_cam_yaw = false;
+    g_have_cam_pos = false;
     g_step_audio_ev = {};
     g_prev_ground_y = 0.0f;
     g_last_ground_y = 0.0f;
     g_last_ground_valid = false;
+}
+
+void step_remote_gliders_in_world(void* world, float fixed_dt, const r10::Vec3d& ref_pos, bool have_ref) {
+    if (!g_mp.any_remote_active) return;
+    g_mp.step_remotes_fixed_tick(fixed_dt, ref_pos, have_ref, &query_terrain_cb, world);
+
+    // Safety reconciliation: if a remote player entered a stock vehicle or ragdolled before a stow packet arrived, stow cleanly
+    const r10_mp::AvatarLookupOffsets off = make_avatar_offsets();
+    bool cleared = false;
+    for (uint32_t s = 0u; s < r10_mp::kMaxPlayers16; ++s) {
+        if (static_cast<int32_t>(s) == g_mp.local_slot || !g_mp.remotes[s].glider.is_active()) continue;
+        r10_mp::ResolvedAvatar res{};
+        if (r10_mp::safe_find_avatar_for_slot(world, off, static_cast<int32_t>(s), res) && res.walker) {
+            const auto* avb = static_cast<const uint8_t*>(res.walker);
+            const int32_t riding = *reinterpret_cast<const int32_t*>(avb + g_build->off_avatar_riding);
+            const uint8_t ragdoll = avb[g_build->off_avatar_ragdoll];
+            if (riding >= 0 || ragdoll != 0u) {
+                g_mp.remotes[s].stow_keep_epoch();
+                cleared = true;
+            }
+        }
+    }
+    if (cleared) g_mp.recount_active_remotes();
 }
 
 void WIN_ABI hook_avatar_world_step(void* world) {
@@ -1037,6 +1271,11 @@ void WIN_ABI hook_avatar_world_step(void* world) {
 
     g_in_gameplay = true;
     const float fixed_dt = read_engine_fixed_dt();
+    g_mp.set_local_slot(read_world_local_slot(world));
+    if (g_active_net) {
+        g_mp.maybe_request_late_join_sync();
+    }
+
     void* av = find_local_avatar(world);
     g_current_local_avatar = av;
     void* physics = world_physics(world);
@@ -1045,9 +1284,11 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     if (!r10::is_aligned_user_ptr(av)) {
         if (g_glider.is_active()) {
             g_glider.reset_stowed();
+            g_mp.notify_local_stow(g_glider, false);
             g_step_audio_ev.active = false;
         }
         if (orig) orig(world);
+        step_remote_gliders_in_world(world, fixed_dt, g_last_cam_pos, g_have_cam_pos);
         return;
     }
 
@@ -1062,25 +1303,25 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     auto* av_vel = reinterpret_cast<float*>(avb + g_build->off_avatar_vel);
     const float av_yaw_now = *reinterpret_cast<const float*>(avb + g_build->off_avatar_yaw);
     const float ref_yaw = g_have_cam_yaw ? g_last_cam_yaw : av_yaw_now;
+    const r10::Vec3d ref_pos = g_have_cam_pos ? g_last_cam_pos : r10::Vec3d{av_pos[0], av_pos[1], av_pos[2]};
 
-    // 1) If already gliding at tick start: step fixed-timestep physics and move avatar via stock
-    //    avatar_seat_sync inside World::step (exact 1:1 tick lockstep with stock avatar_pose_prep!).
+    // 1) If already gliding at tick start: step fixed-timestep physics and move avatar via stock avatar_seat_sync
     if (g_glider.is_active()) {
         if (ctrl_mode != 2 || riding >= 0 || ragdoll != 0u || climb != 0) {
             g_glider.reset_stowed();
+            g_mp.notify_local_stow(g_glider, false);
             g_step_audio_ev.active = false;
             if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
                 g_jolt_set_active(physics, jolt_id, 1u);
             }
             if (orig) orig(world);
+            step_remote_gliders_in_world(world, fixed_dt, ref_pos, true);
             return;
         }
 
         if (!menu_open) {
             const r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
 
-            // Snapshot tick-(T-1) pose before advancing to tick-T so engine render_interp_alpha
-            // interpolates wing, harness, and seated avatar across the exact same (T-1 -> T) interval.
             g_glider.snapshot_prev();
             g_prev_ground_y = g_last_ground_y;
 
@@ -1096,13 +1337,16 @@ void WIN_ABI hook_avatar_world_step(void* world) {
                     if (!g_last_ground_valid) g_prev_ground_y = h0;
                     g_last_ground_y = h0;
                     g_last_ground_valid = true;
-                    constexpr float kSpanSample = 4.5f;
-                    const float hx = g_query_terrain(world, gx + kSpanSample, gz, h0 + 8.0f);
-                    const float hz = g_query_terrain(world, gx, gz + kSpanSample, h0 + 8.0f);
-                    if (r10::isfinite_f(hx) && r10::isfinite_f(hz)) {
-                        const float dhdx = (hx - h0) / kSpanSample;
-                        const float dhdz = (hz - h0) / kSpanSample;
-                        probe.terrain_normal = r10::normalize_or({-dhdx, 1.0f, -dhdz}, {0.0f, 1.0f, 0.0f});
+                    // Skip the 2 slope queries when ridge lift is disabled (cuts terrain queries by 66%)
+                    if (g_cfg.ridge_lift) {
+                        constexpr float kSpanSample = 4.5f;
+                        const float hx = g_query_terrain(world, gx + kSpanSample, gz, h0 + 8.0f);
+                        const float hz = g_query_terrain(world, gx, gz + kSpanSample, h0 + 8.0f);
+                        if (r10::isfinite_f(hx) && r10::isfinite_f(hz)) {
+                            const float dhdx = (hx - h0) / kSpanSample;
+                            const float dhdz = (hz - h0) / kSpanSample;
+                            probe.terrain_normal = r10::normalize_or({-dhdx, 1.0f, -dhdz}, {0.0f, 1.0f, 0.0f});
+                        }
                     }
                 }
             }
@@ -1136,7 +1380,6 @@ void WIN_ABI hook_avatar_world_step(void* world) {
             g_step_audio_ev.active = step_ev.active;
 
             if (g_glider.is_active()) {
-                // Move seated character WITH glider at fixed_dt inside World::step (matches stock avatar_world_step)
                 if (physics && jolt_id != 0xFFFFFFFFu && g_jolt_set_active) {
                     g_jolt_set_active(physics, jolt_id, 0u);
                 }
@@ -1145,6 +1388,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
                 const r10::Vec3d hips_w = g_glider.pos + basis.mul(hp.pilot_hips_glider);
                 sync_avatar_to_world_pos(av, physics, fixed_dt, hips_w.x, hips_w.y, hips_w.z, g_glider.yaw);
                 *reinterpret_cast<float*>(avb + g_build->off_avatar_anim_timer) += fixed_dt;
+                g_mp.maybe_send_local_tick(g_glider);
             } else if (g_glider.just_stowed) {
                 const double exit_y = probe.terrain_valid && g_glider.landed_soft
                     ? static_cast<double>(probe.terrain_y + 0.08f)
@@ -1158,6 +1402,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
                     g_jolt_set_active(physics, jolt_id, 1u);
                 }
                 g_renderer.reset_motion_history();
+                g_mp.notify_local_stow(g_glider, g_glider.landed_soft);
                 host_log(DT_LOG_INFO, g_glider.landed_soft ? "RIDGE 10 Hang Glider landed" : "RIDGE 10 Hang Glider stowed");
             }
         }
@@ -1170,6 +1415,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         g_in_glider_avatar_step = false;
         g_step_local_avatar = nullptr;
         g_step_avatar_jolt_id = 0xFFFFFFFFu;
+        step_remote_gliders_in_world(world, fixed_dt, ref_pos, true);
         return;
     }
 
@@ -1178,13 +1424,13 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     g_step_local_avatar = nullptr;
     g_step_avatar_jolt_id = 0xFFFFFFFFu;
     if (orig) orig(world);
+    step_remote_gliders_in_world(world, fixed_dt, ref_pos, true);
 
     if (menu_open) return;
 
     const r10::GliderInput g_in = read_native_walker_input(world, ref_yaw);
     const uint8_t* gptr = *reinterpret_cast<const uint8_t* const*>(avb + g_build->off_avatar_ground_ptr);
     const bool on_ground = r10::is_aligned_user_ptr(gptr, 1u) && (gptr[0] != 0u);
-    // Fast-path: when grounded or glider disabled, skip Jolt body-interface lookup and terrain query completely.
     if (on_ground || !g_cfg.enabled) {
         g_glider.update_on_foot_can_deploy(false, true, 0.0f, av_vel[1], g_in, g_cfg, fixed_dt);
         return;
@@ -1194,8 +1440,6 @@ void WIN_ABI hook_avatar_world_step(void* world) {
     const int32_t active_idx = *reinterpret_cast<const int32_t*>(wb + g_build->off_world_active_machine);
     const size_t first_walker = *reinterpret_cast<const size_t*>(wb + g_build->off_world_first_walker);
     const bool is_walker_active_machine = (active_idx >= 0) && (static_cast<size_t>(active_idx) >= first_walker);
-    // Live Jolt capsule active check guarantees clean coexistence with Vehicle Framework, QH-400, and stock vehicles
-    // even though custom vehicles now move the seated avatar with real vehicle velocity via avatar_seat_sync!
     const bool stock_eligible = (ctrl_mode == 2) && is_walker_active_machine && (riding < 0)
         && (in_water == 0u) && (climb == 0) && (ragdoll == 0u);
     const bool eligible = stock_eligible && is_avatar_jolt_body_active(physics, av);
@@ -1203,6 +1447,10 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         g_glider.update_on_foot_can_deploy(false, false, 0.0f, av_vel[1], g_in, g_cfg, fixed_dt);
         return;
     }
+
+    // Lazy async asset pre-warm on first airborne eligible frame (0 ms startup cost when never used!)
+    request_assets_async();
+
     const float ty = g_query_terrain
         ? g_query_terrain(world, static_cast<float>(av_pos[0]), static_cast<float>(av_pos[2]), static_cast<float>(av_pos[1]) + 2.0f)
         : 0.0f;
@@ -1234,6 +1482,7 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         const r10::HarnessPose hp = r10::compute_harness_pose(g_glider.weight_pitch, g_glider.weight_roll, g_glider.deploy_t);
         const r10::Vec3d hips_w = g_glider.pos + basis.mul(hp.pilot_hips_glider);
         sync_avatar_to_world_pos(av, physics, fixed_dt, hips_w.x, hips_w.y, hips_w.z, g_glider.yaw);
+        g_mp.notify_local_deploy(g_glider);
         host_log(DT_LOG_INFO, "RIDGE 10 Hang Glider deployed");
     }
 }
@@ -1278,13 +1527,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, r10::DtCamera* c
     g_in_gameplay = true;
     g_last_paused = (paused != 0u);
     load_config_once();
-    request_assets_async();
 
     if (!r10::is_aligned_user_ptr(world) || !camera) return;
 
-    // Render-frame hook ONLY: evaluate smooth glider pose at Dirt Town's live engine render_interp_alpha,
-    // apply full-refresh-rate mouse/gamepad camera look, and pump spatial audio.
-    // All physics stepping and avatar_seat_sync run at fixed_dt inside hook_avatar_world_step (World::step).
     const float render_dt = (dt > 0.0f && dt < 0.1f) ? dt : (1.0f / 60.0f);
     const bool menu_open = (g_menu_open_flag && *g_menu_open_flag != 0u) || (paused != 0u);
     const float engine_alpha = read_engine_interp_alpha();
@@ -1298,45 +1543,53 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, r10::DtCamera* c
             g_glider.update_render_pose(engine_alpha);
             g_cam.update(g_glider.render_pose, *camera, 0.0f, &query_terrain_cb, world);
         }
+        const r10::Vec3d cam_p{camera->pos_x, camera->pos_y, camera->pos_z};
         r10::GliderAudioEvents silent{};
-        pump_glider_audio(silent, true);
+        pump_glider_audio(silent, cam_p, camera->yaw, true);
         g_last_cam_yaw = camera->yaw;
         g_have_cam_yaw = true;
+        g_last_cam_pos = cam_p;
+        g_have_cam_pos = true;
         return;
     }
 
     if (g_glider.is_active()) {
         g_glider.update_render_pose(engine_alpha);
 
-        // Camera controls at full monitor refresh rate (mouse + gamepad right-stick + [C]/RS view toggle)
+        const LookSettings look = read_game_look_settings();
         float gp_dx = 0.0f, gp_dy = 0.0f;
-        poll_gamepad_camera(render_dt, gp_dx, gp_dy);
+        poll_gamepad_camera(render_dt, look.invert_stick_y, gp_dx, gp_dy);
         if (g_edge_cam_toggle) {
             g_cam.toggle_view();
             g_edge_cam_toggle = false;
         }
-        constexpr float kMouseSens = 0.0026f;
-        g_cam.apply_look(g_acc_mouse_dx * kMouseSens + gp_dx, g_acc_mouse_dy * kMouseSens + gp_dy, g_acc_mouse_wheel, false);
+        const float sens = kLookRadPerPx * look.mouse_sensitivity;
+        const float m_dy = g_acc_mouse_dy * sens * (look.invert_mouse_y ? -1.0f : 1.0f);
+        g_cam.apply_look(g_acc_mouse_dx * sens + gp_dx, m_dy + gp_dy, g_acc_mouse_wheel, false);
         g_acc_mouse_dx = 0.0f;
         g_acc_mouse_dy = 0.0f;
         g_acc_mouse_wheel = 0.0f;
         g_cam.update(g_glider.render_pose, *camera, render_dt, &query_terrain_cb, world);
     }
 
+    const r10::Vec3d cam_p{camera->pos_x, camera->pos_y, camera->pos_z};
     r10::GliderAudioEvents audio_ev = g_step_audio_ev;
     g_step_audio_ev.trigger_deploy = false;
     g_step_audio_ev.trigger_touchdown = false;
     if (!g_glider.is_active()) {
         audio_ev.active = false;
     }
-    pump_glider_audio(audio_ev, false);
+    pump_glider_audio(audio_ev, cam_p, camera->yaw, false);
     g_last_cam_yaw = camera->yaw;
     g_have_cam_yaw = true;
+    g_last_cam_pos = cam_p;
+    g_have_cam_pos = true;
 }
 
 void reset_world_session() {
     g_in_gameplay = false;
     g_last_paused = false;
+    g_active_net = nullptr;
     g_current_local_avatar = nullptr;
     g_step_local_avatar = nullptr;
     g_step_avatar_jolt_id = 0xFFFFFFFFu;
@@ -1352,14 +1605,36 @@ void reset_world_session() {
 }
 
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
-    if (g_in_gameplay && g_glider.is_active() && __atomic_load_n(&g_asset_state, __ATOMIC_ACQUIRE) == kAssetsReady) {
+    if (g_in_gameplay && (g_glider.is_active() || g_mp.any_remote_active)
+        && __atomic_load_n(&g_asset_state, __ATOMIC_ACQUIRE) == kAssetsReady) {
         const float engine_alpha = read_engine_interp_alpha();
-        const float interp_ground_y = r10::lerpf(g_prev_ground_y, g_last_ground_y, engine_alpha);
-        g_renderer.draw_glider(renderer, cmd, view, g_glider, engine_alpha, interp_ground_y, g_last_ground_valid, g_cpu_mesh, &vm_free);
-        static bool s_logged_first_draw = false;
-        if (!s_logged_first_draw && g_renderer.gpu_uploaded && g_renderer.pipe_opaque) {
-            s_logged_first_draw = true;
-            host_log(DT_LOG_INFO, "First live RIDGE 10 D3D12 PBR frame rendered into HDR scene + normal_depth + depth");
+        uint32_t n_items = 0u;
+        if (g_glider.is_active()) {
+            const float interp_ground_y = r10::lerpf(g_prev_ground_y, g_last_ground_y, engine_alpha);
+            g_draw_items[n_items++] = {
+                &g_glider,
+                static_cast<uint32_t>(g_mp.local_slot),
+                interp_ground_y,
+                g_last_ground_valid,
+                true,
+            };
+        }
+        if (g_mp.any_remote_active) {
+            for (uint32_t s = 0u; s < r10_mp::kMaxPlayers16 && n_items < r10_gpu::kMaxDrawGliders; ++s) {
+                if (static_cast<int32_t>(s) == g_mp.local_slot) continue;
+                const auto& r = g_mp.remotes[s];
+                if (!r.glider.is_active()) continue;
+                const float r_gy = r10::lerpf(r.prev_ground_y, r.last_ground_y, engine_alpha);
+                g_draw_items[n_items++] = {&r.glider, s, r_gy, r.ground_valid, false};
+            }
+        }
+        if (n_items > 0u) {
+            g_renderer.draw_gliders_batched(renderer, cmd, view, g_draw_items, n_items, engine_alpha, g_cpu_mesh, &vm_free);
+            static bool s_logged_first_draw = false;
+            if (!s_logged_first_draw && g_renderer.gpu_uploaded && g_renderer.pipe_opaque) {
+                s_logged_first_draw = true;
+                host_log(DT_LOG_INFO, "First live RIDGE 10 multi-LOD D3D12 PBR frame rendered (batched 16p ready)");
+            }
         }
     }
     auto orig = reinterpret_cast<ScenePostFn>(g_orig_scene_post);
@@ -1450,7 +1725,10 @@ void on_mod_settings_ui(float row_height, void*) {
 
     if (g_ui.paper_button(g_cfg.enabled ? "Glider: ON###r10_en" : "Glider: OFF###r10_en", 0u, g_cfg.enabled ? 0u : 1u, 0.85f, nullptr)) {
         g_cfg.enabled = !g_cfg.enabled;
-        if (!g_cfg.enabled && g_glider.is_active()) g_glider.reset_stowed();
+        if (!g_cfg.enabled && g_glider.is_active()) {
+            g_glider.reset_stowed();
+            g_mp.notify_local_stow(g_glider, false);
+        }
         dirty = true;
     }
     g_ui.same_line(0.0f, unit * 0.4f);
@@ -1505,8 +1783,7 @@ int32_t __stdcall DllMain(void* mod, uint32_t reason, void*) {
         DisableThreadLibraryCalls(mod);
     } else if (reason == 0u) {
         if (!g_asset_thread) {
-            g_cpu_mesh.release_decoded_textures(&vm_free);
-            if (g_cpu_mesh.raw_file) { vm_free(g_cpu_mesh.raw_file); g_cpu_mesh.raw_file = nullptr; }
+            g_cpu_mesh.release_cpu_buffers(&vm_free);
             if (g_audio.wind.clip.raw_alloc) vm_free(g_audio.wind.clip.raw_alloc);
             if (g_audio.dive.clip.raw_alloc) vm_free(g_audio.dive.clip.raw_alloc);
             if (g_audio.luff.clip.raw_alloc) vm_free(g_audio.luff.clip.raw_alloc);
@@ -1535,6 +1812,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_host_api = *api;
     g_glider.reset_stowed();
+    g_mp.reset_session();
+    g_mp.send_fn = &send_r10_net_packet;
+    g_mp.send_user = nullptr;
     g_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
 
     // Preserve scene depth buffer (STORE=0) even when dlss.dll / qh400 is not installed
@@ -1654,6 +1934,31 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     CHECK_OK(api->hook_call(g_build->walker_local1_site, g_build->walker_step_target, reinterpret_cast<void*>(&hook_walker_local1), &g_orig_walker_local1), "walker_local1");
     CHECK_OK(api->hook_call(g_build->walker_local2_site, g_build->walker_step_target, reinterpret_cast<void*>(&hook_walker_local2), &g_orig_walker_local2), "walker_local2");
     CHECK_OK(api->hook_call(g_build->avatar_jolt_active_site, g_build->jolt_set_active, reinterpret_cast<void*>(&hook_avatar_jolt_active), &g_orig_avatar_jolt_active), "avatar_jolt_active");
+
+    constexpr NetRecvDispatchFn kNetRecvHooks[3] = {
+        &hook_net_recv_dispatch_call<0>,
+        &hook_net_recv_dispatch_call<1>,
+        &hook_net_recv_dispatch_call<2>,
+    };
+    for (size_t i = 0u; i < 3u; ++i) {
+        if (g_build->net_recv_sites[i] != 0u) {
+            CHECK_OK(api->hook_call(g_build->net_recv_sites[i], g_build->net_recv_target,
+                                    reinterpret_cast<void*>(kNetRecvHooks[i]), &g_orig_net_recv[i]), "net_recv");
+        }
+    }
+    constexpr ClearHoldFn kClearHoldHooks[4] = {
+        &hook_clear_hold_pairs<0>,
+        &hook_clear_hold_pairs<1>,
+        &hook_clear_hold_pairs<2>,
+        &hook_clear_hold_pairs<3>,
+    };
+    for (size_t i = 0u; i < 4u; ++i) {
+        if (g_build->clear_hold_sites[i] != 0u) {
+            CHECK_OK(api->hook_call(g_build->clear_hold_sites[i], g_build->clear_hold_target,
+                                    reinterpret_cast<void*>(kClearHoldHooks[i]), &g_orig_clear_hold[i]), "clear_hold");
+        }
+    }
+
     CHECK_OK(api->hook_sdl_thunk(0x135C410u + td, 0x1AE53A8u + sd, reinterpret_cast<void*>(&hook_destroy_device), &g_orig_destroy_device), "destroy_device");
     CHECK_OK(api->hook_sdl_thunk(0x135E690u + td, 0x1AE6488u + sd, reinterpret_cast<void*>(&hook_sdl_poll_event), &g_orig_poll_event), "poll_event");
 
@@ -1670,7 +1975,16 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                 host->query_service(DT_TEMPORAL_MV_SERVICE_NAME, DT_TEMPORAL_MV_API_VERSION, &ver));
             if (mv && DT_TEMPORAL_MV_HAS_FIELD(mv, submit_rigid_draw) && mv->is_active && mv->submit_rigid_draw) {
                 g_renderer.temporal_mv_svc = mv;
-                host->log(DT_LOG_INFO, kLogTag, "Bound dt.temporal_mv v1 for RIDGE 10 rigid motion vectors");
+                host->log(DT_LOG_INFO, kLogTag, "Bound dt.temporal_mv v1 for per-slot RIDGE 10 rigid motion vectors");
+            }
+        }
+        if (!g_renderer.vehicle_opt_svc) {
+            uint32_t ver = 0u;
+            const auto* vopt = static_cast<const DtVehicleOptService*>(
+                host->query_service(DT_VEHICLE_OPT_SERVICE_NAME, DT_VEHICLE_OPT_ABI_VERSION, &ver));
+            if (vopt && DT_VOPT_SVC_HAS_FIELD(vopt, get_lod_distances) && vopt->get_lod_distances) {
+                g_renderer.vehicle_opt_svc = vopt;
+                host->log(DT_LOG_INFO, kLogTag, "Bound dt.vehicle_opt v2 for 16-player adaptive RIDGE 10 LOD distances");
             }
         }
     };
@@ -1680,7 +1994,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         bind_services(&g_host_api);
     }
 
-    api->log(DT_LOG_INFO, kLogTag, "RIDGE 10 Hang Glider initialized (press Jump mid-air on any control scheme)");
+    api->log(DT_LOG_INFO, kLogTag, "RIDGE 10 Hang Glider initialized (16-player co-op synced, multi-LOD, press Jump mid-air)");
     return DT_MOD_OK;
 }
 

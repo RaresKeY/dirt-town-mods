@@ -37,7 +37,7 @@ struct VSInput
 {
     float3 pos     : TEXCOORD0;
     float3 normal  : TEXCOORD1;
-    float4 tangent : TEXCOORD2;
+    float4 tangent : TEXCOORD2; // BYTE4_NORM unpacked to [-1..+1] (xyz = tangent, w = sign)
     float2 uv      : TEXCOORD3;
     float4 rgba    : TEXCOORD4;
     float4 pbr     : TEXCOORD5; // x=ao, y=roughness, z=metallic, w=matSet/255
@@ -55,12 +55,13 @@ struct VSOutput
     float2 uv        : TEXCOORD6;
     float4 rgba      : TEXCOORD7;
     float4 pbr       : TEXCOORD8;
-    float3 localPos  : TEXCOORD9;
 };
 
+// Accurate 3-FMA sRGB->linear approximation (max error < 0.0005, zero SFU pow/log/exp ops)
 float3 srgbToLinear(float3 c)
 {
-    return pow(max(c, 0.0), 2.2);
+    c = max(c, 0.0);
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
 VSOutput vs_main(VSInput inp)
@@ -71,10 +72,8 @@ VSOutput vs_main(VSInput inp)
     // Subtle aeroelastic wingtip flex & trailing-edge sail billow/luff on PART_WING_FRAME
     if (aeroFlex.w > 0.5 && lp.y > -0.15)
     {
-        float spanNorm = saturate(abs(lp.x) / 5.05);
-        // Parabolic dihedral wingtip flex under G-load
+        float spanNorm = saturate(abs(lp.x) * (1.0 / 5.05));
         lp.y += aeroFlex.x * spanNorm * spanNorm;
-        // High-frequency trailing-edge Dacron sail flutter when approaching stall
         float aftMask = smoothstep(-0.3, 1.35, lp.z) * smoothstep(0.15, 0.85, spanNorm);
         lp.y += sin(aeroFlex.z + abs(lp.x) * 4.2 + lp.z * 6.5) * aeroFlex.y * aftMask;
     }
@@ -84,7 +83,7 @@ VSOutput vs_main(VSInput inp)
     clip = mad(mvp[2], lp.z, clip);
     o.clipPos = clip + mvp[3];
 
-    float3 rel = model[0].xyz * lp.x + model[1].xyz * lp.y + model[2].xyz * lp.z + model[3].xyz;
+    float3 rel = mad(model[0].xyz, lp.x, mad(model[1].xyz, lp.y, mad(model[2].xyz, lp.z, model[3].xyz)));
     float3 wn = normalize(model[0].xyz * inp.normal.x + model[1].xyz * inp.normal.y + model[2].xyz * inp.normal.z);
     float3 wt = normalize(model[0].xyz * inp.tangent.x + model[1].xyz * inp.tangent.y + model[2].xyz * inp.tangent.z);
     float3 vn = normalize(viewRot[0].xyz * wn.x + viewRot[1].xyz * wn.y + viewRot[2].xyz * wn.z);
@@ -93,13 +92,12 @@ VSOutput vs_main(VSInput inp)
     o.relPos   = rel;
     o.worldNrm = wn;
     o.worldTan = wt;
-    o.tanSign  = inp.tangent.w;
+    o.tanSign  = (inp.tangent.w >= 0.0) ? 1.0 : -1.0;
     o.viewNrm  = vn;
     o.linDepth = max(-vz, 0.05);
     o.uv       = inp.uv;
     o.rgba     = inp.rgba;
     o.pbr      = inp.pbr;
-    o.localPos = lp;
     return o;
 }
 
@@ -116,53 +114,66 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
 
     float3 N = normalize(inp.worldNrm);
     if (!isFrontFace) N = -N;
-    float3 T = normalize(inp.worldTan - N * dot(inp.worldTan, N));
-    float3 B = cross(N, T) * (isFrontFace ? inp.tanSign : -inp.tanSign);
 
-    float3 albedo = srgbToLinear(inp.rgba.rgb);
+    float3 albedo;
     float ao = inp.pbr.x;
     float rough = clamp(inp.pbr.y, 0.06, 0.98);
     float metal = saturate(inp.pbr.z);
     bool isSail = false;
 
-    if (matId > 0.5 && matId < 1.5)
+    if (matId > 0.5)
     {
-        // MAT_WING_SAIL: full 1024^2 basecolor + tangent normal + ORM
-        isSail = true;
-        float3 bc = srgbToLinear(texBase.Sample(smpBase, inp.uv).rgb);
-        float3 tn = texNormal.Sample(smpNormal, inp.uv).xyz * 2.0 - 1.0;
-        float3 orm = texOrm.Sample(smpOrm, inp.uv).rgb;
-        albedo = bc;
-        ao = lerp(0.55, 1.0, orm.r);
-        rough = clamp(orm.g, 0.22, 0.92);
-        metal = orm.b * 0.15;
-        // OpenGL +Y tangent normal
-        N = normalize(T * (tn.x * 0.85) + B * (tn.y * 0.85) + N * max(tn.z, 0.25));
+        // Only construct Gram-Schmidt TBN for normal-mapped material sets (skip for MAT_CONST_PBR)
+        float3 T = normalize(inp.worldTan - N * dot(inp.worldTan, N));
+        float3 B = cross(N, T) * (isFrontFace ? inp.tanSign : -inp.tanSign);
+
+        if (matId < 1.5)
+        {
+            // MAT_WING_SAIL: full 1024^2 basecolor + tangent normal + ORM
+            isSail = true;
+            albedo = srgbToLinear(texBase.Sample(smpBase, inp.uv).rgb);
+            float3 tn = texNormal.Sample(smpNormal, inp.uv).xyz * 2.0 - 1.0;
+            float3 orm = texOrm.Sample(smpOrm, inp.uv).rgb;
+            ao = lerp(0.55, 1.0, orm.r);
+            rough = clamp(orm.g, 0.22, 0.92);
+            metal = orm.b * 0.15;
+            N = normalize(T * (tn.x * 0.85) + B * (tn.y * 0.85) + N * max(tn.z, 0.25));
+        }
+        else if (matId < 2.5)
+        {
+            // MAT_NYLON: flat linear albedo + tiling nylon weave normal & ORM
+            albedo = srgbToLinear(inp.rgba.rgb);
+            float2 tuv = inp.uv * 4.0;
+            float3 tn = texNormal.Sample(smpNormal, tuv).xyz * 2.0 - 1.0;
+            float3 orm = texOrm.Sample(smpOrm, tuv).rgb;
+            ao = lerp(0.65, 1.0, orm.r);
+            rough = clamp(lerp(rough, orm.g, 0.65), 0.35, 0.96);
+            metal = 0.0;
+            N = normalize(T * (tn.x * 0.70) + B * (tn.y * 0.70) + N * max(tn.z, 0.35));
+        }
+        else
+        {
+            // MAT_ALUMINUM: brushed satin aluminum frame tubes
+            albedo = srgbToLinear(inp.rgba.rgb);
+            float2 tuv = inp.uv * 3.0;
+            float3 tn = texNormal.Sample(smpNormal, tuv).xyz * 2.0 - 1.0;
+            float3 orm = texOrm.Sample(smpOrm, tuv).rgb;
+            ao = lerp(0.75, 1.0, orm.r);
+            rough = clamp(orm.g * 0.85, 0.16, 0.45);
+            metal = clamp(max(orm.b, 0.86), 0.78, 0.96);
+            N = normalize(T * (tn.x * 0.45) + B * (tn.y * 0.45) + N * max(tn.z, 0.55));
+        }
     }
-    else if (matId > 1.5 && matId < 2.5)
+    else
     {
-        // MAT_NYLON: flat linear albedo + tiling nylon weave normal & ORM
-        float2 tuv = inp.uv * 4.0;
-        float3 tn = texNormal.Sample(smpNormal, tuv).xyz * 2.0 - 1.0;
-        float3 orm = texOrm.Sample(smpOrm, tuv).rgb;
-        ao = lerp(0.65, 1.0, orm.r);
-        rough = clamp(lerp(rough, orm.g, 0.65), 0.35, 0.96);
-        metal = 0.0;
-        N = normalize(T * (tn.x * 0.70) + B * (tn.y * 0.70) + N * max(tn.z, 0.35));
-    }
-    else if (matId > 2.5 && matId < 3.5)
-    {
-        // MAT_ALUMINUM: brushed satin aluminum frame tubes
-        float2 tuv = inp.uv * 3.0;
-        float3 tn = texNormal.Sample(smpNormal, tuv).xyz * 2.0 - 1.0;
-        float3 orm = texOrm.Sample(smpOrm, tuv).rgb;
-        ao = lerp(0.75, 1.0, orm.r);
-        rough = clamp(orm.g * 0.85, 0.16, 0.45);
-        metal = clamp(max(orm.b, 0.86), 0.78, 0.96);
-        N = normalize(T * (tn.x * 0.45) + B * (tn.y * 0.45) + N * max(tn.z, 0.55));
+        albedo = srgbToLinear(inp.rgba.rgb);
     }
 
-    float3 V = normalize(-inp.relPos);
+    // Single rsqrt computes both view unit vector V and camera distance for aerial perspective
+    float distSq = dot(inp.relPos, inp.relPos);
+    float invDist = rsqrt(max(distSq, 1e-8));
+    float dist = distSq * invDist;
+    float3 V = -inp.relPos * invDist;
     float3 L = normalize(sunDirInt.xyz);
     float3 H = normalize(L + V);
 
@@ -180,13 +191,15 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
     float upMix = N.y * 0.5 + 0.5;
     float3 hemi = lerp(ambGround.rgb, ambSky.rgb, upMix) * max(ambSky.w, 0.35);
 
-    // GGX-like specular lobe calibrated to Dirt Town's HDR range
+    // GGX specular lobe with 3-mul Schlick Fresnel
     float a = rough * rough;
     float a2 = max(a * a, 0.002);
     float denom = ndh * ndh * (a2 - 1.0) + 1.0;
     float D = a2 / (3.14159265 * denom * denom + 1e-5);
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), albedo, metal);
-    float3 F = F0 + (1.0 - F0) * pow(1.0 - vdh, 5.0);
+    float om = 1.0 - vdh;
+    float om2 = om * om;
+    float3 F = F0 + (1.0 - F0) * (om2 * om2 * om);
     float3 spec = (D * 0.22) * F * sunColor.rgb * lit * max(machParam.x, 0.55);
 
     // Sky/ground reflection bounce on satin aluminum & steel cables
@@ -198,12 +211,11 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
     // Subtle Dirt Town sun rim
     float rim = pow(1.0 - ndv, max(bandParam.w, 2.2)) * saturate(ndl * 0.5 + 0.5) * bandParam.z * 0.35;
 
-    // Backlit Dacron sail sun translucency (glowing warm light when viewing underside against sun!)
+    // Backlit Dacron sail sun translucency
     float3 sss = float3(0.0, 0.0, 0.0);
     if (isSail)
     {
         float backLit = saturate(-ndl * 0.7 + 0.35) * saturate(dot(-L, V) * 0.55 + 0.55);
-        // Stronger glow through ivory/orange panels, darker across batten seams via AO
         float panelTrans = lerp(0.18, 0.52, ao);
         sss = albedo * sunColor.rgb * backLit * panelTrans * (1.0 - sunColor.w * 0.8);
     }
@@ -211,7 +223,6 @@ OpaqueOut ps_opaque(VSOutput inp, bool isFrontFace : SV_IsFrontFace)
     float3 col = (albedo * (1.0 - metal * 0.85) * (diffuseLight + hemi) + spec + envSpec + sss + rim * sunColor.rgb) * ao;
 
     // Atmospheric distance aerial perspective matching Dirt Town View::ground_0.x
-    float dist = length(inp.relPos);
     float fogFactor = 1.0 - exp(-dist * max(ambGround.w, 0.00015));
     float3 fogCol = lerp(skyHorizon.rgb, skyZenith.rgb, saturate(V.y * -0.5 + 0.35)) * lerp(float3(1.0, 1.0, 1.0), airTint.rgb, 0.35);
     col = lerp(col, fogCol, saturate(fogFactor * 0.85));
@@ -229,8 +240,7 @@ float4 ps_shadow(VSOutput inp) : SV_Target0
     // Delta-wing soft contact shadow in quad UV [0..1]^2 (v=0 is nose, v=1 is trailing edge)
     float u = (inp.uv.x - 0.5) * 2.0; // -1..+1 span
     float v = inp.uv.y;               //  0..1 chord (nose to tail)
-    // Swept delta wing silhouette mask
-    float halfSpan = lerp(0.08, 0.96, saturate(v / 0.72));
+    float halfSpan = lerp(0.08, 0.96, saturate(v * (1.0 / 0.72)));
     float sweepBack = smoothstep(0.0, 0.14, v) * (1.0 - smoothstep(0.68, 0.98, v - abs(u) * 0.22));
     float spanMask = 1.0 - smoothstep(halfSpan * 0.65, halfSpan, abs(u));
     float bodyBlob = exp(-((u * 4.0) * (u * 4.0) + ((v - 0.52) * 3.0) * ((v - 0.52) * 3.0)));

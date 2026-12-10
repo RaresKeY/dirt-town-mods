@@ -107,12 +107,11 @@ inline HarnessPose compute_harness_pose(float weight_pitch, float weight_roll, f
     const float u = smoothstep(0.0f, 1.0f, deploy_t);
 
     // Real hang glider pendulum weight-shift around SOCKET_Hang_Point (0, -0.32, -0.10):
-    //   Trim forward hang angle = +26.0 deg places shoulders ~0.37 m behind the control bar
-    //   while keeping hips & legs squarely inside the horizontal nylon harness pod!
-    //   Pull-in (weight_pitch = +1) swings body forward +3.2 deg; push-out (-1) swings back -3.2 deg
-    //   Lateral shift (weight_roll = +/-1) swings body +/-4.5 deg left/right so BOTH hands stay
-    //   firmly locked on the rubber control bar (<= 0.436 m shoulder-to-grip reach at all extremes)!
-    const float swing_pitch_deg = lerpf(6.0f, 26.0f, u) + 3.2f * clampf(weight_pitch, -1.0f, 1.0f);
+    //   PART_HARNESS is authored in its neutral horizontal hang trim (0 deg) so it hangs cleanly
+    //   behind the control bar with taut suspension webbing; dynamic weight-shift swings BOTH the
+    //   harness pod mesh AND the prone pilot rigidly together by +/-3.2 deg pitch & +/-4.5 deg roll!
+    //   (Brief -10 -> 0 deg unfold swing during deploy smoothly settles the pilot into flight trim.)
+    const float swing_pitch_deg = lerpf(-10.0f, 0.0f, u) + 3.2f * clampf(weight_pitch, -1.0f, 1.0f);
     const float swing_roll_deg  = 4.5f * clampf(weight_roll, -1.0f, 1.0f);
     hp.swing_pitch_rad = swing_pitch_deg * kDeg2Rad;
     hp.swing_roll_rad  = swing_roll_deg  * kDeg2Rad;
@@ -120,10 +119,11 @@ inline HarnessPose compute_harness_pose(float weight_pitch, float weight_roll, f
     // rot_x(+a) swings points below hang point forward (-Z); rot_z(+b) swings points below right (+X)
     hp.harness_in_glider = rot_z(hp.swing_roll_rad).mul_mat(rot_x(hp.swing_pitch_rad));
 
-    // Prone pitch of Ride_Stand inside the unswung harness pod:
-    // Pitching Ride_Stand forward by 90 deg lays hips, thighs & boots horizontally inside the
-    // nylon pod (y in [-1.64, -1.185], z in [-0.07, +1.45]) without drooping below the pod!
-    const float prone_rad = lerpf(32.0f, 90.0f, u) * kDeg2Rad;
+    // Prone pitch of Ride_Stand inside the neutral horizontal harness pod:
+    // 64 deg prone torso pitch puts chest/shoulders cleanly forward of the open collar (reach <= 0.446 m
+    // across all 9 pitch x roll weight-shift extremes!) while hips & tucked boots stay strictly inside
+    // the nylon pod (pod y in [-1.63, -1.19], z in [-0.07, +1.44])!
+    const float prone_rad = lerpf(32.0f, 64.0f, u) * kDeg2Rad;
     const float cp = cosf_fast(prone_rad);
     const float sp = sinf_fast(prone_rad);
 
@@ -138,8 +138,9 @@ inline HarnessPose compute_harness_pose(float weight_pitch, float weight_roll, f
         { 0.0f,  -sp,  -cp},
     };
 
-    // Place pilot Hips squarely inside the harness pod (pod y=[-1.64, -1.185], z=[-0.07, +1.45]).
-    const Vec3 desired_hips_unswung{0.0f, -1.37f, 0.08f};
+    // Place pilot pelvis right at the harness collar/pelvis line so chest & arms reach the bar cleanly
+    // while legs & boots tuck horizontally inside the harness pod.
+    const Vec3 desired_hips_unswung{0.0f, -1.35f, -0.38f};
     const Vec3 hips_offset_unswung = seat_in_harness.mul(ride_stand_bones::kHips);
     const Vec3 seat_origin_unswung = desired_hips_unswung - hips_offset_unswung;
 
@@ -260,8 +261,8 @@ inline void build_glider_seat_pose(const GliderState& g, DtSeatPoseOut& out) {
     auto fill_foot_tuck = [&](DtIkTarget& ik, bool is_left) {
         init_ik_defaults(ik);
         const Vec3 rest_s = is_left ? ride_stand_bones::kLeftFoot : ride_stand_bones::kRightFoot;
-        // Unswung boot pocket inside harness tail -> transform through swinging harness into glider space -> seat space
-        const Vec3 boot_unswung{is_left ? -0.075f : 0.075f, -1.42f, 0.88f};
+        // Unswung boot pocket dead center inside the horizontal harness pod (at z=+0.44, pod y in [-1.62, -1.23])
+        const Vec3 boot_unswung{is_left ? -0.075f : 0.075f, -1.43f, 0.44f};
         const Vec3 boot_glider = hp.hang_pivot_glider + hp.harness_in_glider.mul(boot_unswung - hp.hang_pivot_glider);
         const Vec3 boot_s = pt_to_seat(boot_glider);
 
