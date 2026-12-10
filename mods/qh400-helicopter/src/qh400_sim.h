@@ -84,6 +84,29 @@ struct ObstacleHit {
 
 using ObstacleRayFn = ObstacleHit (*)(const Vec3d& origin, const Vec3& dir, float max_dist, void* user);
 
+// Fast 5-step binary search refiner for boolean Jolt obstacle raycasts (~3.1% interval precision,
+// max 6 total ray probes on hit and only 1 probe on normal clear-air miss).
+template <typename ProbeFn>
+inline ObstacleHit refine_obstacle_ray_fraction(ProbeFn&& probe_hits, float max_dist, const Vec3& ndir) {
+    ObstacleHit out{};
+    if (max_dist <= 0.01f) return out;
+    if (!probe_hits(max_dist)) return out;
+    float lo = 0.0f;
+    float hi = 1.0f;
+    for (int step = 0; step < 5; ++step) {
+        const float mid = 0.5f * (lo + hi);
+        if (probe_hits(max_dist * mid)) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    out.hit = true;
+    out.fraction = 0.5f * (lo + hi);
+    out.normal = -ndir;
+    return out;
+}
+
 struct HeliState {
     // Authoritative world pose (right-handed Y-up, -Z nose forward — identical to Dirt Town & Godot!)
     Vec3d pos{0.0, 0.0, 0.0};
@@ -166,9 +189,14 @@ struct HeliState {
     float wiper_phase = 0.0f;
     float wiper_sweep = 0.0f;
     float dome_level = 0.0f;
+    float avionics_level = 0.0f;      // Smoothly ramped cockpit avionics/backlighting bus [0..1]
+    bool avionics_initialized = false;
     float last_touchdown_speed = 0.0f; // > 0 on touchdown frame for audio one-shot
     bool trig_sound_start = false;
     bool trig_sound_stop = false;
+    bool trig_sound_switch = false;   // Crisp cockpit toggle switch click one-shot
+    bool trig_sound_door = false;     // Crew door mechanical latch click/thump one-shot
+    bool trig_sound_wiper = false;    // Subtle cab wiper sweep/toggle click one-shot
     uint32_t idle_ground_tick = 0u;
 
     // Chase / Cab camera state (Dirt Town controls.toml feel!)
@@ -198,6 +226,15 @@ struct HeliState {
     float prev_cyclic_roll = 0.0f;
     float prev_collective = 0.0f;
     float prev_pedal_cmd = 0.0f;
+    float prev_airspeed = 0.0f;
+    float prev_climb_rate = 0.0f;
+    float prev_rotor_nr = 0.0f;
+    float prev_torque_pct = 0.0f;
+    float prev_fuel_pct = 86.0f;
+    float prev_itt_c = 210.0f;
+    float prev_yaw_rate = 0.0f;
+    float prev_lateral_slip = 0.0f;
+    float prev_avionics_level = 0.0f;
     bool has_prev_pose = false;
 
     Vec3d render_pos{0.0, 0.0, 0.0};
@@ -217,7 +254,28 @@ struct HeliState {
     float render_cyclic_roll = 0.0f;
     float render_collective = 0.0f;
     float render_pedal_cmd = 0.0f;
+    float render_airspeed = 0.0f;
+    float render_climb_rate = 0.0f;
+    float render_rotor_nr = 0.0f;
+    float render_torque_pct = 0.0f;
+    float render_fuel_pct = 86.0f;
+    float render_itt_c = 210.0f;
+    float render_yaw_rate = 0.0f;
+    float render_lateral_slip = 0.0f;
+    float render_avionics_level = 0.0f;
     bool has_render_pose = false;
+
+    float body_yaw_rate() const {
+        return basis.mul_transpose(ang_vel).y;
+    }
+
+    float body_lateral_slip() const {
+        return basis.mul_transpose(vel).x;
+    }
+
+    float target_avionics_power() const {
+        return (!crashed && (turbine_running || turbine_n2 > 0.08f || landing_lights)) ? 1.0f : 0.0f;
+    }
 
     void snapshot_prev() {
         prev_pos = pos;
@@ -237,6 +295,15 @@ struct HeliState {
         prev_cyclic_roll = cyclic_roll;
         prev_collective = collective;
         prev_pedal_cmd = pedal_cmd;
+        prev_airspeed = airspeed;
+        prev_climb_rate = climb_rate;
+        prev_rotor_nr = rotor_nr;
+        prev_torque_pct = torque_pct;
+        prev_fuel_pct = fuel_pct;
+        prev_itt_c = itt_c;
+        prev_yaw_rate = body_yaw_rate();
+        prev_lateral_slip = body_lateral_slip();
+        prev_avionics_level = avionics_initialized ? avionics_level : target_avionics_power();
         has_prev_pose = true;
     }
 
@@ -261,6 +328,9 @@ struct HeliState {
             static_cast<float>(pos.y - prev_pos.y),
             static_cast<float>(pos.z - prev_pos.z),
         };
+        const float curr_yaw_rate = body_yaw_rate();
+        const float curr_lat_slip = body_lateral_slip();
+        const float curr_avionics = avionics_initialized ? avionics_level : target_avionics_power();
         const bool snap = !has_prev_pose || a >= 1.0f || dot(dp, dp) > 9.0f;
         if (snap) {
             render_pos = pos;
@@ -280,6 +350,15 @@ struct HeliState {
             render_cyclic_roll = cyclic_roll;
             render_collective = collective;
             render_pedal_cmd = pedal_cmd;
+            render_airspeed = airspeed;
+            render_climb_rate = climb_rate;
+            render_rotor_nr = rotor_nr;
+            render_torque_pct = torque_pct;
+            render_fuel_pct = fuel_pct;
+            render_itt_c = itt_c;
+            render_yaw_rate = curr_yaw_rate;
+            render_lateral_slip = curr_lat_slip;
+            render_avionics_level = curr_avionics;
             has_render_pose = true;
             return;
         }
@@ -300,6 +379,15 @@ struct HeliState {
         render_cyclic_roll = lerpf(prev_cyclic_roll, cyclic_roll, a);
         render_collective = lerpf(prev_collective, collective, a);
         render_pedal_cmd = lerpf(prev_pedal_cmd, pedal_cmd, a);
+        render_airspeed = lerpf(prev_airspeed, airspeed, a);
+        render_climb_rate = lerpf(prev_climb_rate, climb_rate, a);
+        render_rotor_nr = lerpf(prev_rotor_nr, rotor_nr, a);
+        render_torque_pct = lerpf(prev_torque_pct, torque_pct, a);
+        render_fuel_pct = lerpf(prev_fuel_pct, fuel_pct, a);
+        render_itt_c = lerpf(prev_itt_c, itt_c, a);
+        render_yaw_rate = lerpf(prev_yaw_rate, curr_yaw_rate, a);
+        render_lateral_slip = lerpf(prev_lateral_slip, curr_lat_slip, a);
+        render_avionics_level = lerpf(prev_avionics_level, curr_avionics, a);
         has_render_pose = true;
     }
 
@@ -312,6 +400,18 @@ struct HeliState {
     float display_main_rotor_phase() const { return has_render_pose ? render_main_rotor_phase : main_rotor_phase; }
     float display_tail_rotor_phase() const { return has_render_pose ? render_tail_rotor_phase : tail_rotor_phase; }
     float display_pedal_cmd() const { return has_render_pose ? render_pedal_cmd : pedal_cmd; }
+    float display_airspeed() const { return has_render_pose ? render_airspeed : airspeed; }
+    float display_climb_rate() const { return has_render_pose ? render_climb_rate : climb_rate; }
+    float display_rotor_nr() const { return has_render_pose ? render_rotor_nr : rotor_nr; }
+    float display_torque_pct() const { return has_render_pose ? render_torque_pct : torque_pct; }
+    float display_fuel_pct() const { return has_render_pose ? render_fuel_pct : fuel_pct; }
+    float display_itt_c() const { return has_render_pose ? render_itt_c : itt_c; }
+    float display_yaw_rate() const { return has_render_pose ? render_yaw_rate : body_yaw_rate(); }
+    float display_lateral_slip() const { return has_render_pose ? render_lateral_slip : body_lateral_slip(); }
+    float display_avionics_level() const {
+        if (has_render_pose) return render_avionics_level;
+        return avionics_initialized ? avionics_level : target_avionics_power();
+    }
 
     Vec3d display_local_to_world(const Vec3& local_pt) const {
         const Vec3d dp = display_pos();
@@ -322,7 +422,7 @@ struct HeliState {
     // Apply full-refresh-rate camera orbit & zoom in hook_update_camera (decoupled from 60 Hz physics tick!).
     void apply_render_camera_look(float mouse_dx, float mouse_dy, float mouse_wheel,
                                   float orbit_x, float orbit_y, bool allow_mouse_orbit,
-                                  bool invert_mouse_y, float dt) {
+                                  bool invert_mouse_y, float dt, float pad_zoom = 0.0f) {
         if (!occupied) return;
         const float rdt = clampf(dt, 0.0f, 0.05f);
         if (allow_mouse_orbit) {
@@ -346,6 +446,9 @@ struct HeliState {
         }
         if (!cab_camera && absf(mouse_wheel) > 0.01f) {
             chase_distance = clampf(chase_distance * (1.0f - mouse_wheel * 0.10f), 6.5f, 34.0f);
+        }
+        if (!cab_camera && absf(pad_zoom) > 0.05f) {
+            chase_distance = clampf(chase_distance * (1.0f - pad_zoom * rdt * 1.6f), 6.5f, 34.0f);
         }
     }
 
@@ -413,6 +516,8 @@ struct HeliState {
         refueling = false;
         refuel_latch = false;
         airspeed = horizontal_speed = climb_rate = altitude_agl = 0.0f;
+        avionics_level = target_avionics_power();
+        avionics_initialized = true;
         spawned = true;
         cam_initialized = false;
         extract_angles();
@@ -452,6 +557,8 @@ struct HeliState {
         altitude_agl = maxf(0.0f, static_cast<float>(pos.y) - surf_y);
         grounded = (altitude_agl < 0.25f);
         was_grounded = grounded;
+        avionics_level = target_avionics_power();
+        avionics_initialized = true;
         spawned = true;
         cam_initialized = false;
         extract_angles();
@@ -511,13 +618,16 @@ struct HeliState {
         trig_sound_start = false;
         trig_sound_stop = false;
         trig_sound_strike = false;
+        trig_sound_switch = false;
+        trig_sound_door = false;
+        trig_sound_wiper = false;
         refueling = false;
         if (rotor_strike_timer > 0.0f) rotor_strike_timer = maxf(0.0f, rotor_strike_timer - dt);
         if (strike_cooldown > 0.0f) strike_cooldown = maxf(0.0f, strike_cooldown - dt);
 
         const bool pilot_active = occupied && !controls_locked_passenger;
 
-        // Edge-triggered cockpit controls (camera/doors/help available to both seats; flight systems to pilot)
+        // Edge-triggered cockpit controls (camera/help available to both seats; airframe systems strictly to pilot)
         if (occupied) {
             if (in.trig_help) help_open = !help_open;
             if (in.trig_camera) {
@@ -531,24 +641,37 @@ struct HeliState {
                 cab_look_yaw = 0.0f;
                 cab_look_pitch = -0.10f;
             }
-            if (in.trig_lights) landing_lights = !landing_lights;
+        }
+        if (pilot_active) {
+            if (in.trig_lights) {
+                landing_lights = !landing_lights;
+                trig_sound_switch = true;
+            }
             if (in.trig_doors) {
                 doors_open = !doors_open;
                 door_handle_frac = 1.0f;
+                trig_sound_door = true;
             }
-            if (in.trig_wipers) wipers_on = !wipers_on;
-        }
-        if (pilot_active) {
+            if (in.trig_wipers) {
+                wipers_on = !wipers_on;
+                trig_sound_switch = true;
+                trig_sound_wiper = true;
+            }
             if (in.trig_layout_cycle) {
                 layout = static_cast<ControlLayout>((static_cast<uint32_t>(layout) + 1u) % static_cast<uint32_t>(ControlLayout::Count));
                 virtual_stick_x = virtual_stick_y = 0.0f;
             }
-            if (in.trig_sas_toggle && !crashed) sas_enabled = !sas_enabled;
+            if (in.trig_sas_toggle && !crashed) {
+                sas_enabled = !sas_enabled;
+                trig_sound_switch = true;
+            }
             if (in.trig_hover_toggle && !crashed && !grounded) {
                 hover_lock_toggle = !hover_lock_toggle;
                 if (hover_lock_toggle) hover_hold_y = static_cast<float>(pos.y);
+                trig_sound_switch = true;
             }
             if (in.trig_ignition && !crashed) {
+                trig_sound_switch = true;
                 if (turbine_running) {
                     turbine_running = false;
                 } else if (fuel_pct > 0.01f) {
@@ -560,10 +683,13 @@ struct HeliState {
                 }
             }
             if (in.trig_rotor_brake && !crashed) {
-                if (!turbine_running && grounded && rotor_nr <= 0.55f)
+                if (!turbine_running && grounded && rotor_nr <= 0.55f) {
                     rotor_brake = !rotor_brake;
-                else
+                    trig_sound_switch = true;
+                } else {
+                    if (rotor_brake) trig_sound_switch = true;
                     rotor_brake = false;
+                }
             }
             // Allow Backspace recovery anytime while seated (matches Dirt Town's vehicle respawn key,
             // even when wedged/stuck upright or mildly tilted).
@@ -740,7 +866,7 @@ struct HeliState {
                     cab_look_pitch = clampf(cab_look_pitch + orbit_y * dt * 1.4f, -0.85f, 0.75f);
                 } else {
                     chase_yaw_offset = wrap_pi(chase_yaw_offset + orbit_x * dt * 1.9f);
-                    chase_pitch_rad = clampf(chase_pitch_rad + orbit_y * dt * 1.4f, -0.18f, 1.28f);
+                    chase_pitch_rad = clampf(chase_pitch_rad - orbit_y * dt * 1.4f, -0.18f, 1.28f);
                 }
             }
             if (absf(in.mouse_wheel) > 0.01f && !cab_camera) {
@@ -790,7 +916,7 @@ struct HeliState {
                         cab_look_pitch = clampf(cab_look_pitch + orbit_y * dt * 1.4f, -0.85f, 0.75f);
                     } else {
                         chase_yaw_offset = wrap_pi(chase_yaw_offset + orbit_x * dt * 1.9f);
-                        chase_pitch_rad = clampf(chase_pitch_rad + orbit_y * dt * 1.4f, -0.18f, 1.28f);
+                        chase_pitch_rad = clampf(chase_pitch_rad - orbit_y * dt * 1.4f, -0.18f, 1.28f);
                     }
                 }
                 if (absf(in.mouse_wheel) > 0.01f && !cab_camera) {
@@ -865,13 +991,20 @@ struct HeliState {
         door_frac = move_toward(door_frac, doors_open ? 1.0f : 0.0f, dt * 1.15f);
         door_handle_frac = move_toward(door_handle_frac, 0.0f, dt * 3.8f);
         if (wipers_on) {
+            const float prev_wp = wiper_phase;
             wiper_phase = fposmod(wiper_phase + dt * 0.78f, 1.0f);
             wiper_sweep = 0.5f * (1.0f - cosf_fast(wiper_phase * kTau));
+            if (occupied && cab_camera && ((prev_wp < 0.5f && wiper_phase >= 0.5f) || wiper_phase < prev_wp)) {
+                trig_sound_wiper = true;
+            }
         } else if (wiper_sweep > 0.002f) {
             wiper_sweep = move_toward(wiper_sweep, 0.0f, dt * 1.4f);
             wiper_phase = 0.0f;
         }
-        float dome_target = doors_open ? 1.0f : ((occupied && grounded && !turbine_running) ? 0.55f : 0.14f);
+        const float avionics_tgt = target_avionics_power();
+        avionics_level = move_toward(avionics_level, avionics_tgt, dt * (avionics_tgt > avionics_level ? 4.5f : 2.8f));
+        avionics_initialized = true;
+        float dome_target = doors_open ? 1.0f : ((occupied && (turbine_running || landing_lights)) ? 0.25f : 0.0f);
         dome_level = move_toward(dome_level, dome_target, dt * 2.2f);
     }
 
@@ -885,6 +1018,9 @@ struct HeliState {
         trig_sound_start = false;
         trig_sound_stop = false;
         trig_sound_strike = false;
+        trig_sound_switch = false;
+        trig_sound_door = false;
+        trig_sound_wiper = false;
         refueling = false;
         if (rotor_strike_timer > 0.0f) rotor_strike_timer = maxf(0.0f, rotor_strike_timer - dt);
         if (strike_cooldown > 0.0f) strike_cooldown = maxf(0.0f, strike_cooldown - dt);
@@ -954,7 +1090,10 @@ struct HeliState {
             wiper_sweep = move_toward(wiper_sweep, 0.0f, dt * 1.4f);
             wiper_phase = 0.0f;
         }
-        float dome_target = doors_open ? 1.0f : ((remote_occupied && grounded && !turbine_running) ? 0.55f : 0.14f);
+        const float avionics_tgt = target_avionics_power();
+        avionics_level = move_toward(avionics_level, avionics_tgt, dt * (avionics_tgt > avionics_level ? 4.5f : 2.8f));
+        avionics_initialized = true;
+        float dome_target = doors_open ? 1.0f : ((remote_occupied && (turbine_running || landing_lights)) ? 0.25f : 0.0f);
         dome_level = move_toward(dome_level, dome_target, dt * 2.2f);
     }
 
@@ -1060,9 +1199,10 @@ struct HeliState {
         Mat3 col_r = Mat3::rot_x(clampf(collective, 0.0f, 1.0f) * 0.50f);
         if (seat == 1) {
             // Co-pilot (+X seat): right hand on PART_COPILOT_CYCLIC (+0.44, 0.87, -1.16),
-            // left hand on center-console collective grip (+0.13, 0.94, -0.44),
+            // left hand anchored statically on the center-console upper grab edge (cleanly clear of PART_BODY,
+            // since qh400_mesh.qh4m has no PART_COPILOT_COLLECTIVE),
             // feet on PART_COPEDAL_LEFT (+0.30) & PART_COPEDAL_RIGHT (+0.56) front pads (Z=-1.50).
-            out_left_hand  = Vec3{0.13f, 0.94f, -0.44f} + col_r.mul(Vec3{0.0f, 0.28f, -0.52f});
+            out_left_hand  = Vec3{0.14f, 1.32f, -1.02f};
             out_right_hand = Vec3{0.44f, 0.87f, -1.16f} + cyc_r.mul(Vec3{0.0f, 0.56f, 0.10f});
             out_left_foot  = Vec3{0.30f, 0.98f, -1.50f + pedal_cmd * 0.045f};
             out_right_foot = Vec3{0.56f, 0.98f, -1.50f - pedal_cmd * 0.045f};
@@ -1107,22 +1247,22 @@ struct HeliState {
         Mat3 col_r = Mat3::rot_x(clampf(use_coll, 0.0f, 1.0f) * 0.50f);
 
         // Live 3D gauge needle angles around dash_nrm (+angle = CCW left, -angle = CW right),
-        // matching CRS cockpit_faces.py (-135..+135 deg CW scale on 270-deg dials; 360-deg CW on ALT & HDG!).
+        // render-interpolated across all 9 signals so needles never step at 60 Hz on high-refresh monitors!
         auto dial_ang = [&](float frac) -> float {
             return (135.0f - clampf(frac, 0.0f, 1.0f) * 270.0f) * kDegToRad;
         };
-        float ias_kmh = airspeed * 3.6f;
-        float spd_ang  = dial_ang(ias_kmh / 240.0f);
-        float alt_m    = maxf(0.0f, static_cast<float>(use_pos.y));
-        float alt_10m  = -(alt_m / 100.0f) * kTau;
-        float alt_100m = -(alt_m / 1000.0f) * kTau;
-        float hdg_deg  = -use_heading / kDegToRad;
-        float hdg_ang  = -hdg_deg * kDegToRad;
-        float vsi_ang  = dial_ang((clampf(climb_rate, -12.0f, 12.0f) + 12.0f) / 24.0f);
-        float nr_ang   = dial_ang((rotor_nr * 100.0f) / 120.0f);
-        float trq_ang  = dial_ang(torque_pct / 120.0f);
-        float fuel_ang = dial_ang(fuel_pct / 100.0f);
-        float itt_ang  = dial_ang((itt_c - 200.0f) / 700.0f);
+        const float ias_kmh = display_airspeed() * 3.6f;
+        const float spd_ang  = dial_ang(ias_kmh / 240.0f);
+        const float alt_m    = maxf(0.0f, static_cast<float>(use_pos.y));
+        const float alt_10m  = -(alt_m / 100.0f) * kTau;
+        const float alt_100m = -(alt_m / 1000.0f) * kTau;
+        const float hdg_deg  = -use_heading / kDegToRad;
+        const float hdg_ang  = -hdg_deg * kDegToRad;
+        const float vsi_ang  = dial_ang((clampf(display_climb_rate(), -12.0f, 12.0f) + 12.0f) / 24.0f);
+        const float nr_ang   = dial_ang((display_rotor_nr() * 100.0f) / 120.0f);
+        const float trq_ang  = dial_ang(display_torque_pct() / 120.0f);
+        const float fuel_ang = dial_ang(display_fuel_pct() / 100.0f);
+        const float itt_ang  = dial_ang((display_itt_c() - 200.0f) / 700.0f);
 
         for (uint32_t i = 0; i < part_count && i < kMaxParts; ++i) {
             Vec3 orig{parts[i].origin[0], parts[i].origin[1], parts[i].origin[2]};

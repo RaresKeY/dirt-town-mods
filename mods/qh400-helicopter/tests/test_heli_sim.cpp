@@ -1349,6 +1349,416 @@ int main() {
                     max_pilot_drift_m * 1000.0f, (max_d - min_d) * 1000.0f);
     }
 
+    // 27) Interpolated 9-needle cockpit gauges, Turn Coord yaw/slip, night avionics gating & dash lamps
+    {
+        std::ifstream mf("assets/qh400_mesh.qh4m", std::ios::binary);
+        if (!mf.is_open()) mf.open("mods/qh400-helicopter/assets/qh400_mesh.qh4m", std::ios::binary);
+        std::vector<uint8_t> mbytes((std::istreambuf_iterator<char>(mf)), {});
+        const auto* hdr = reinterpret_cast<const qh_mesh::FileHeader*>(mbytes.data());
+        const auto* parts = reinterpret_cast<const qh_mesh::PartDesc*>(mbytes.data() + sizeof(qh_mesh::FileHeader));
+
+        qh::HeliState gh{};
+        gh.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        gh.pos.y = 20.0;
+        gh.heading_rad = 0.0f;
+        gh.airspeed = 10.0f;
+        gh.climb_rate = -4.0f;
+        gh.rotor_nr = 0.40f;
+        gh.torque_pct = 20.0f;
+        gh.fuel_pct = 30.0f;
+        gh.itt_c = 320.0f;
+        gh.ang_vel = {0.0f, 0.0f, 0.0f};
+        gh.vel = {0.0f, 0.0f, 0.0f};
+        gh.snapshot_prev();
+
+        // Advance all 9 needle channels + yaw rate + lateral slip for tick T
+        gh.pos.y = 21.5; // within <3m snap threshold
+        gh.heading_rad = 0.35f;
+        gh.airspeed = 45.0f;
+        gh.climb_rate = 6.0f;
+        gh.rotor_nr = 0.98f;
+        gh.torque_pct = 88.0f;
+        gh.fuel_pct = 80.0f;
+        gh.itt_c = 710.0f;
+        gh.ang_vel = {0.0f, -0.80f, 0.0f}; // Right yaw turn
+        gh.vel = {3.6f, 0.0f, -15.0f};     // Right lateral sideslip
+
+        qh::Mat3 r0[qh_mesh::kMaxParts]{}, rhalf[qh_mesh::kMaxParts]{}, r1[qh_mesh::kMaxParts]{};
+        qh::Vec3 ptmp[qh_mesh::kMaxParts]{};
+        gh.update_render_pose(0.0f);
+        gh.compute_part_matrices(parts, hdr->part_count, r0, ptmp);
+        gh.update_render_pose(0.5f);
+        gh.compute_part_matrices(parts, hdr->part_count, rhalf, ptmp);
+        const float mid_yaw_rate = gh.display_yaw_rate();
+        const float mid_lat_slip = gh.display_lateral_slip();
+        gh.update_render_pose(1.0f);
+        gh.compute_part_matrices(parts, hdr->part_count, r1, ptmp);
+
+        const uint32_t needles[9] = {
+            qh_mesh::PART_NEEDLE_RPM, qh_mesh::PART_NEEDLE_SPEED, qh_mesh::PART_NEEDLE_ALT,
+            qh_mesh::PART_NEEDLE_ALT100, qh_mesh::PART_NEEDLE_HDG, qh_mesh::PART_NEEDLE_VSI,
+            qh_mesh::PART_NEEDLE_TRQ, qh_mesh::PART_NEEDLE_FUEL, qh_mesh::PART_NEEDLE_ITT,
+        };
+        auto rot_diff = [](const qh::Mat3& a, const qh::Mat3& b) -> float {
+            return qh::length(a.c0 - b.c0) + qh::length(a.c1 - b.c1);
+        };
+        for (uint32_t nid : needles) {
+            const float d01 = rot_diff(r0[nid], r1[nid]);
+            const float d0m = rot_diff(r0[nid], rhalf[nid]);
+            const float dm1 = rot_diff(rhalf[nid], r1[nid]);
+            check(d01 > 0.005f && d0m > 0.001f && dm1 > 0.001f && d0m < d01 && dm1 < d01,
+                  "All 9 cockpit 3D needles render-interpolate smoothly between T-1 and T");
+        }
+        check(std::fabs(mid_yaw_rate - (-0.40f)) < 0.02f && std::fabs(mid_lat_slip - 1.8f) < 0.05f,
+              "Turn Coordinator yaw rate & lateral slip render-interpolate smoothly");
+
+        // Turn Coordinator: banked with zero yaw rate & zero lateral slip -> centered airplane & slip ball
+        qh::HeliState tc{};
+        tc.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        tc.basis = qh::Mat3::rot_z(-0.45f);
+        tc.extract_angles();
+        tc.ang_vel = {0.0f, 0.0f, 0.0f};
+        tc.vel = {0.0f, 0.0f, 0.0f};
+        tc.pedal_cmd = 1.0f; // Must NOT synthetically move slip ball when lateral sideslip is zero!
+        float tilt = 99.0f, slip = 99.0f;
+        qh_gpu::compute_turn_coord_params(tc, tilt, slip);
+        check(std::fabs(tilt) < 1e-4f && std::fabs(slip) < 1e-4f,
+              "Turn Coordinator uses actual yaw rate & lateral slip (not bank_rad or synthetic pedal_cmd)");
+
+        tc.basis = qh::Mat3::identity();
+        tc.ang_vel = {0.0f, -0.70f, 0.0f}; // Right turn
+        tc.vel = {3.0f, 0.0f, -12.0f};     // +3 m/s starboard slip
+        qh_gpu::compute_turn_coord_params(tc, tilt, slip);
+        check(tilt > 0.30f && slip > 0.45f && slip < 0.55f,
+              "Turn Coordinator tilts right on right yaw rate and deflects slip ball with local_v.x");
+
+        // Night avionics power gating & dash annunciators
+        qh::HeliState cold{};
+        cold.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        cold.occupied = true;
+        cold.doors_open = false;
+        for (int i = 0; i < 60; ++i) cold.step(1.0f / 60.0f, idle, flat_terrain, nullptr);
+        check(qh_gpu::compute_avionics_power(cold) < 0.01f && cold.dome_level < 0.01f,
+              "Cold & dark helicopter has zero avionics power and dark closed-door cockpit");
+        check(qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_ENG, cold) == 0.0f &&
+              qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_WARN, cold) == 0.0f &&
+              qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_HOVER, cold) == 0.0f &&
+              qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_LIGHTS, cold) == 0.0f,
+              "Cold & dark cockpit keeps all 4 dash annunciator lamps off");
+
+        // Rotor brake lights HOVER/BRAKE amber lamp even while turbine is off
+        cold.rotor_brake = true;
+        check(qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_HOVER, cold) > 0.50f,
+              "Rotor brake drives PART_DASH_LAMP_HOVER annunciator");
+        cold.rotor_brake = false;
+
+        // Powering avionics ramps smoothly and differentiates SAS vs Float vs Searchlights on PART_DASH_LAMP_LIGHTS
+        cold.turbine_running = true;
+        for (int i = 0; i < 30; ++i) cold.step(1.0f / 60.0f, idle, flat_terrain, nullptr);
+        check(qh_gpu::compute_avionics_power(cold) > 0.95f, "Powered turbine ramps avionics power to 1.0");
+        cold.landing_lights = false;
+        cold.sas_enabled = true;
+        const float sas_lamp = qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_LIGHTS, cold);
+        cold.sas_enabled = false;
+        cold.sim_clock = qh::kHalfPi / 5.0f; // peak of Float pulse
+        const float float_lamp = qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_LIGHTS, cold);
+        cold.landing_lights = true;
+        const float lgt_lamp = qh_gpu::compute_lamp_emissive_scale(qh_mesh::PART_DASH_LAMP_LIGHTS, cold);
+        check(sas_lamp > 0.45f && sas_lamp < 0.60f && float_lamp > sas_lamp + 0.25f && lgt_lamp > float_lamp + 0.25f,
+              "PART_DASH_LAMP_LIGHTS distinguishes SAS, Float, and Searchlights");
+
+        // LightPS packing preserves paint_mode[1] (modVisualBoost) and paint_mode[2] (avionicsPower)
+        qh_gpu::LightPS lp{};
+        lp.paint_mode[1] = 0.92f;
+        lp.paint_mode[2] = 0.65f;
+        qh_gpu::PaintSlot ps[5]{};
+        ps[0] = {0.15f, 0.40f, 0.78f, 1.0f};
+        qh_gpu::apply_paint_to_light_ps(lp, qh_mesh::PART_BODY, qh_mesh::BUCKET_OPAQUE, ps);
+        check(std::fabs(lp.paint_mode[1] - 0.92f) < 1e-5f && std::fabs(lp.paint_mode[2] - 0.65f) < 1e-5f,
+              "apply_paint_to_light_ps preserves modVisualBoost and avionicsPower in 256-byte LightPS");
+    }
+
+    // 28) Co-pilot toggle gating, static console left-hand grip, camera pitch signs & pad zoom
+    {
+        qh::HeliState cp{};
+        cp.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        cp.occupied = true;
+        cp.local_seat = 1;
+        cp.controls_locked_passenger = true;
+
+        qh::ControlSnapshot tog{};
+        tog.trig_lights = true;
+        tog.trig_doors = true;
+        tog.trig_wipers = true;
+        tog.trig_camera = true;
+        tog.trig_help = true;
+        cp.step(1.0f / 60.0f, tog, flat_terrain, nullptr);
+        check(!cp.landing_lights && !cp.doors_open && !cp.wipers_on,
+              "Co-pilot passenger cannot locally toggle lights, doors, or wipers out of sync");
+        check(cp.cab_camera && cp.help_open,
+              "Co-pilot passenger retains local camera and help toggles");
+
+        // Unlocking co-pilot restores pilot system toggles and emits switch/door/wiper SFX triggers
+        cp.controls_locked_passenger = false;
+        cp.step(1.0f / 60.0f, tog, flat_terrain, nullptr);
+        check(cp.landing_lights && cp.doors_open && cp.wipers_on &&
+              cp.trig_sound_switch && cp.trig_sound_door && cp.trig_sound_wiper,
+              "Active pilot toggles lights/doors/wipers and emits tactile cockpit audio triggers");
+
+        // Co-pilot left-hand anchor is static (invariant to collective) and comfortably clear of center console
+        qh::Vec3 lh0{}, rh0{}, lf0{}, rf0{}, lh1{}, rh1{}, lf1{}, rf1{};
+        cp.collective = 0.0f;
+        cp.compute_control_grips(lh0, rh0, lf0, rf0, 1);
+        qh_pose::DtSeatPoseOut p0{}, p1{};
+        qh_pose::build_heli_seat_pose(cp, 1, p0);
+        cp.collective = 1.0f;
+        cp.compute_control_grips(lh1, rh1, lf1, rf1, 1);
+        qh_pose::build_heli_seat_pose(cp, 1, p1);
+        check(qh::length(lh1 - lh0) < 1e-5f, "Co-pilot left hand is statically anchored (does not wave with collective)");
+        check(std::fabs(p0.left_hand.bar_axis[1] - p1.left_hand.bar_axis[1]) < 1e-5f && p0.left_hand.finger_curl_weight < 0.75f,
+              "Co-pilot left-hand pose axis stays static with relaxed console grip");
+
+        // Canonical Dirt Town camera pitch sign: -mouse_dy (invert=false) & orbit_y>0 look UP in BOTH cab & chase!
+        for (bool is_cab : {false, true}) {
+            auto make_air_cam = [&]() {
+                qh::HeliState cam{};
+                cam.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+                cam.pos.y = 60.0; // Clear of ground floor clamp
+                cam.grounded = false;
+                cam.was_grounded = false;
+                cam.occupied = true;
+                cam.cab_camera = is_cab;
+                cam.chase_pitch_rad = 0.45f;
+                cam.cab_look_pitch = 0.0f;
+                cam.snap_render_pose();
+                return cam;
+            };
+            double ppos[3]{};
+            float yaw0 = 0.0f, pitch0 = 0.0f, roll0 = 0.0f, fov0 = 0.0f;
+
+            // 1) step() pilot orbit_y > 0 (Up)
+            {
+                qh::HeliState cam = make_air_cam();
+                cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw0, pitch0, roll0, fov0);
+                qh::ControlSnapshot orb_up{};
+                orb_up.use_logical_axes = true;
+                orb_up.pad_orbit_y = 1.0f;
+                for (int f = 0; f < 10; ++f) cam.step(1.0f / 60.0f, orb_up, flat_terrain, nullptr);
+                float yaw1 = 0.0f, pitch1 = 0.0f, roll1 = 0.0f, fov1 = 0.0f;
+                for (int f = 0; f < 25; ++f) cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw1, pitch1, roll1, fov1);
+                check(pitch1 > pitch0 + 0.04f, "step() orbit_y > 0 tilts camera UP in both cab and chase");
+            }
+
+            // 2) Passenger step() orbit_y > 0 (Up)
+            {
+                qh::HeliState cam = make_air_cam();
+                cam.controls_locked_passenger = true;
+                cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw0, pitch0, roll0, fov0);
+                qh::ControlSnapshot orb_up{};
+                orb_up.use_logical_axes = true;
+                orb_up.pad_orbit_y = 1.0f;
+                for (int f = 0; f < 10; ++f) cam.step(1.0f / 60.0f, orb_up, flat_terrain, nullptr);
+                float yaw1 = 0.0f, pitch1 = 0.0f, roll1 = 0.0f, fov1 = 0.0f;
+                for (int f = 0; f < 25; ++f) cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw1, pitch1, roll1, fov1);
+                check(pitch1 > pitch0 + 0.04f, "Passenger step() orbit_y > 0 also tilts camera UP");
+            }
+
+            // 3) apply_render_camera_look() mouse up (-dy, invert=false) tilts UP & mouse down (+dy) tilts DOWN
+            {
+                qh::HeliState cam = make_air_cam();
+                cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw0, pitch0, roll0, fov0);
+                cam.apply_render_camera_look(0.0f, -90.0f, 0.0f, 0.0f, 0.0f, true, false, 1.0f / 60.0f);
+                float yaw1 = 0.0f, p_up = 0.0f, roll1 = 0.0f, fov1 = 0.0f;
+                for (int f = 0; f < 25; ++f) cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw1, p_up, roll1, fov1);
+                check(p_up > pitch0 + 0.04f, "Mouse up (-dy) tilts camera UP in both cab and chase");
+                cam.apply_render_camera_look(0.0f, +180.0f, 0.0f, 0.0f, 0.0f, true, false, 1.0f / 60.0f);
+                float p_dn = 0.0f;
+                for (int f = 0; f < 25; ++f) cam.compute_camera(1.0f / 60.0f, flat_terrain, nullptr, ppos, yaw1, p_dn, roll1, fov1);
+                check(p_dn < pitch0 - 0.04f, "Mouse down (+dy) tilts camera DOWN in both cab and chase");
+            }
+        }
+        // Gamepad chase zoom (LB + D-Up/Down)
+        qh::HeliState zc{};
+        zc.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        zc.occupied = true;
+        zc.cab_camera = false;
+        const float d0 = zc.chase_distance;
+        zc.apply_render_camera_look(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false, false, 0.05f, 1.0f);
+        check(zc.chase_distance < d0 - 0.5f, "Gamepad positive zoom pulls chase camera closer");
+        zc.apply_render_camera_look(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false, false, 0.05f, -1.0f);
+        zc.apply_render_camera_look(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false, false, 0.05f, -1.0f);
+        check(zc.chase_distance > d0 + 0.3f, "Gamepad negative zoom pushes chase camera farther");
+    }
+
+    // 29) Multi-slot 16p avatar lookup, new gamepad defaults/LB chords & 5-step binary-search obstacle raycast
+    {
+        // A) Multi-slot 16p safe_find_avatar_for_slot (returns exact walker + machine_idx for all 16 players)
+        constexpr uint32_t kStride = 0x6F80u;
+        struct FakeDeque {
+            void** map;
+            size_t map_size;
+            uintptr_t s_cur, s_first, s_last;
+            void** s_node;
+            uintptr_t f_cur, f_first, f_last;
+            void** f_node;
+        };
+        struct FakeWorld {
+            uint64_t pad0;
+            FakeDeque* walker_pool;
+            int32_t* slot_beg;
+            int32_t* slot_end;
+            size_t first_walker;
+            int32_t local_slot;
+        };
+        const qh_assets::AvatarLookupOffsets off{
+            static_cast<uint32_t>(offsetof(FakeWorld, walker_pool)),
+            static_cast<uint32_t>(offsetof(FakeWorld, slot_beg)),
+            static_cast<uint32_t>(offsetof(FakeWorld, first_walker)),
+            static_cast<uint32_t>(offsetof(FakeWorld, local_slot)),
+            kStride,
+        };
+        std::vector<std::vector<uint8_t>> nodes(17u, std::vector<uint8_t>(kStride, 0u));
+        std::vector<void*> map(20u, nullptr);
+        for (size_t i = 0u; i < 17u; ++i) map[1u + i] = nodes[i].data();
+        FakeDeque dq{
+            map.data(), map.size(),
+            reinterpret_cast<uintptr_t>(nodes[0].data()), reinterpret_cast<uintptr_t>(nodes[0].data()),
+            reinterpret_cast<uintptr_t>(nodes[0].data()) + kStride, &map[1],
+            reinterpret_cast<uintptr_t>(nodes[16].data()), reinterpret_cast<uintptr_t>(nodes[16].data()),
+            reinterpret_cast<uintptr_t>(nodes[16].data()) + kStride, &map[1 + 16],
+        };
+        std::vector<int32_t> slot_tbl(24u, -1);
+        for (int32_t p = 0; p < 16; ++p) slot_tbl[6u + static_cast<size_t>(p)] = p;
+        FakeWorld fw{0u, &dq, slot_tbl.data(), slot_tbl.data() + slot_tbl.size(), 6u, 0};
+        for (int32_t p : {0, 4, 11, 15}) {
+            const auto m = qh_assets::safe_find_avatar_for_slot(&fw, off, p);
+            check(m.walker == nodes[static_cast<size_t>(p)].data() && m.machine_idx == static_cast<uint32_t>(6 + p),
+                  "Multi-slot 16p lookup returns exact remote/local Walker* and machine_idx");
+        }
+        check(qh_assets::safe_find_avatar_for_slot(&fw, off, -1).walker == nullptr &&
+              qh_assets::safe_find_avatar_for_slot(&fw, off, 30).walker == nullptr,
+              "Invalid player slots rejected cleanly");
+
+        // B) New default gamepad bindings, LB+ chords & TOML round-trip
+        qh::HeliBindings gb{};
+        gb.reset_all(qh::ControlLayout::DualHand);
+        check(gb.actions[qh::ActCamSnap].pad[0] == qh::pad_btn(8), "ActCamSnap defaults to RS click");
+        check(gb.actions[qh::ActHoverToggle].pad[0] == qh::pad_btn(7), "ActHoverToggle defaults to LS click");
+        check(gb.actions[qh::ActDoors].pad[0] == qh::pad_chord_lb(3), "ActDoors defaults to LB + Y");
+        check(gb.actions[qh::ActWipers].pad[0] == qh::pad_chord_lb(2), "ActWipers defaults to LB + X");
+        check(gb.actions[qh::ActRotorBrake].pad[0] == qh::pad_chord_lb(1), "ActRotorBrake defaults to LB + B");
+        check(gb.actions[qh::ActRefuel].pad[0] == qh::pad_chord_lb(0), "ActRefuel defaults to LB + A");
+
+        char disp[32]{};
+        qh::format_bind(gb.actions[qh::ActWipers].pad[0], disp, sizeof(disp));
+        check(std::string(disp) == "LB + X", "LB chord formats cleanly for Controls UI");
+        char tbuf[4096]{};
+        const size_t tlen = gb.write_toml(tbuf, sizeof(tbuf));
+        qh::HeliBindings rt{};
+        rt.load_from_toml(tbuf, tlen);
+        check(rt.actions[qh::ActDoors].pad[0] == qh::pad_chord_lb(3) &&
+              rt.actions[qh::ActWipers].pad[0] == qh::pad_chord_lb(2) &&
+              rt.actions[qh::ActRotorBrake].pad[0] == qh::pad_chord_lb(1) &&
+              rt.actions[qh::ActRefuel].pad[0] == qh::pad_chord_lb(0) &&
+              rt.actions[qh::ActCamSnap].pad[0] == qh::pad_btn(8) &&
+              rt.actions[qh::ActHoverToggle].pad[0] == qh::pad_btn(7),
+              "All new gamepad defaults & LB chords round-trip through settings.qh400.toml");
+
+        // LB chord exclusivity: LB + X fires Wipers, NOT Lights or Ignition; clean LB tap fires Ignition
+        const uint32_t kBtnX = 1u << 2u;
+        const uint32_t kBtnA = 1u << 0u;
+        const uint32_t held_lb_x = qh::kPadLbBit | kBtnX;
+        check(gb.action_matches_pad_btn(qh::ActWipers, kBtnX, held_lb_x, 0u), "LB + X triggers ActWipers");
+        check(!gb.action_matches_pad_btn(qh::ActLights, kBtnX, held_lb_x, 0u), "LB + X suppresses plain X Lights");
+        check(!gb.action_matches_pad_btn(qh::ActIgnition, qh::kPadLbBit, qh::kPadLbBit, 0u),
+              "Holding LB defers ActIgnition until clean tap release");
+        check(gb.action_matches_pad_btn(qh::ActIgnition, 0u, 0u, qh::kPadLbBit),
+              "Clean LB tap release fires ActIgnition");
+        const float zaxes[6]{};
+        check(gb.eval_action_held(qh::ActRefuel, nullptr, 0, 0u, zaxes, qh::kPadLbBit | kBtnA) &&
+              !gb.eval_action_held(qh::ActHoverHold, nullptr, 0, 0u, zaxes, qh::kPadLbBit | kBtnA),
+              "Holding LB + A triggers ActRefuel while suppressing plain A HoverHold");
+
+        // C) 5-step binary search obstacle ray refiner (~3.1% interval width, <= 6 probes on hit, 1 on miss)
+        int probes = 0;
+        const auto miss = qh::refine_obstacle_ray_fraction(
+            [&](float) { ++probes; return false; }, 4.65f, {0.0f, 0.0f, -1.0f});
+        check(!miss.hit && probes == 1, "Clear-air obstacle ray exits in 1 probe");
+
+        for (float true_frac : {0.13f, 0.47f, 0.89f}) {
+            probes = 0;
+            const auto hit = qh::refine_obstacle_ray_fraction(
+                [&](float d) { ++probes; return d >= 4.65f * true_frac; }, 4.65f, {0.0f, 0.0f, -1.0f});
+            check(hit.hit && probes == 6 && std::fabs(hit.fraction - true_frac) <= 0.02f,
+                  "5-step binary search refines obstacle hit distance within ~2% in 6 probes");
+        }
+    }
+
+    // 30) Procedural cockpit warning horn, metallic rotor-strike crunch & tactile switch/door/wiper clicks
+    {
+        // Zero WAV clips loaded: all procedural cues must still synthesize cleanly and obey mute!
+        qh_audio::HeliAudioMixer pmix{};
+        qh::HeliState ph{};
+        ph.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        ph.occupied = true;
+        ph.cab_camera = true;
+        ph.grounded = false;
+        ph.pos.y = 40.0;
+        ph.turbine_running = true;
+        ph.rotor_nr = 0.72f; // Low airborne RPM -> triggers warning horn!
+
+        pmix.update_params(ph, 0.0f, false, 0.70f);
+        check(pmix.has_active_output(ph) && pmix.low_rpm_horn.is_audible(),
+              "Airborne low-RPM activates procedural cockpit warning horn");
+        std::vector<int16_t> hbuf(2400 * 2);
+        pmix.render_pcm16_stereo(hbuf.data(), 2400u);
+        int horn_cab_pk = 0;
+        for (int16_t s : hbuf) horn_cab_pk = std::max(horn_cab_pk, std::abs(static_cast<int>(s)));
+        check(horn_cab_pk > 120, "Procedural low-RPM horn generates audible cab warning waveform");
+
+        // Chase camera softens warning horn vs cab
+        ph.cab_camera = false;
+        pmix.update_params(ph, 12.0f, false, 0.70f);
+        pmix.render_pcm16_stereo(hbuf.data(), 2400u); // settle
+        pmix.render_pcm16_stereo(hbuf.data(), 2400u);
+        int horn_chase_pk = 0;
+        for (int16_t s : hbuf) horn_chase_pk = std::max(horn_chase_pk, std::abs(static_cast<int>(s)));
+        check(horn_chase_pk > 30 && horn_chase_pk < horn_cab_pk,
+              "Procedural low-RPM horn is louder in cab than chase view");
+
+        // Muting silences procedural horn to exact 0
+        pmix.update_params(ph, 0.0f, true, 0.70f);
+        pmix.render_pcm16_stereo(hbuf.data(), 512u);
+        int muted_pk = 0;
+        for (size_t i = 0; i < 512u * 2u; ++i) muted_pk = std::max(muted_pk, std::abs(static_cast<int>(hbuf[i])));
+        check(muted_pk == 0, "Muted mixer silences procedural warning horn to exact zero");
+
+        // Procedural metallic rotor-strike crunch & tactile cockpit switch/door/wiper clicks
+        qh::HeliState cue_h{};
+        cue_h.place_on_pad(0.0, 0.0, 0.0f, flat_terrain, nullptr);
+        cue_h.occupied = true;
+        cue_h.cab_camera = true;
+        cue_h.trig_sound_strike = true;
+        cue_h.last_strike_intensity = 0.85f;
+        pmix.update_params(cue_h, 0.0f, false, 0.70f);
+        check(pmix.strike_crunch.is_playing(), "Rotor strike triggers procedural metallic crunch voice");
+        pmix.render_pcm16_stereo(hbuf.data(), 1024u);
+        int crunch_pk = 0;
+        for (size_t i = 0; i < 1024u * 2u; ++i) crunch_pk = std::max(crunch_pk, std::abs(static_cast<int>(hbuf[i])));
+        check(crunch_pk > 100, "Procedural rotor-strike crunch produces metallic impact transient");
+
+        pmix.stop_all();
+        cue_h.trig_sound_strike = false;
+        cue_h.trig_sound_switch = true;
+        cue_h.trig_sound_door = true;
+        pmix.update_params(cue_h, 0.0f, false, 0.70f);
+        check(pmix.cockpit_click.is_playing(), "Switch/door triggers activate procedural cockpit click synthesizer");
+        pmix.render_pcm16_stereo(hbuf.data(), 1024u);
+        int click_pk = 0;
+        for (size_t i = 0; i < 1024u * 2u; ++i) click_pk = std::max(click_pk, std::abs(static_cast<int>(hbuf[i])));
+        check(click_pk > 40, "Procedural cockpit switch/door latch clicks render audible transients");
+    }
+
     std::printf("ALL QH-400 BINDINGS TESTS PASSED!\n");
     std::printf("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED! (audio peak=%d)\n", peak);
     return 0;

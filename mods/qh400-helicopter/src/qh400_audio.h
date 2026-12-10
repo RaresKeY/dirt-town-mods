@@ -153,6 +153,187 @@ struct OneShotVoice {
     }
 };
 
+// Clean-room procedural cockpit caution horn (intermittent 4 Hz dual-tone aviation buzzer @ 48 kHz).
+struct LowRpmHornVoice {
+    static constexpr double kSampleRate = 48000.0;
+    double tone_phase = 0.0;
+    double pulse_phase = 0.0;
+    float gain = 0.0f;
+    float cur_gain = 0.0f;
+
+    void hard_silence() {
+        gain = 0.0f;
+        cur_gain = 0.0f;
+        pulse_phase = 0.0;
+    }
+
+    bool is_audible() const {
+        return gain > 0.0002f || cur_gain > 0.0002f;
+    }
+
+    float sample_step() {
+        cur_gain += (gain - cur_gain) * 0.008f;
+        if (cur_gain <= 0.0002f) {
+            if (gain <= 0.0002f) {
+                cur_gain = 0.0f;
+                pulse_phase = 0.0;
+            }
+            return 0.0f;
+        }
+        const float p = static_cast<float>(pulse_phase);
+        const float gate = qh::smoothstep(0.0f, 0.025f, p) * (1.0f - qh::smoothstep(0.50f, 0.54f, p));
+        const float th = static_cast<float>(tone_phase) * qh::kTau;
+        const float wave = 0.62f * qh::sinf_fast(th)
+                         + 0.28f * qh::sinf_fast(th * 2.0f)
+                         + 0.10f * qh::sinf_fast(th * 3.0f);
+        tone_phase += 840.0 / kSampleRate;
+        if (tone_phase >= 1.0) tone_phase -= 1.0;
+        pulse_phase += 4.0 / kSampleRate;
+        if (pulse_phase >= 1.0) pulse_phase -= 1.0;
+        return wave * gate * cur_gain;
+    }
+};
+
+// Procedural metallic rotor-strike crunch & resonance (zero external WAVs).
+struct MetallicCrunchVoice {
+    static constexpr uint32_t kDurationSamples = 16320u; // 340 ms @ 48 kHz
+    uint32_t sample_idx = 0u;
+    uint32_t rng = 0x51484352u;
+    float gain = 0.0f;
+    float pitch = 1.0f;
+    float lp_noise = 0.0f;
+    bool active = false;
+
+    void hard_stop() {
+        active = false;
+        sample_idx = 0u;
+        gain = 0.0f;
+        lp_noise = 0.0f;
+    }
+
+    bool is_playing() const { return active; }
+
+    void trigger(float intensity, float p = 1.0f) {
+        sample_idx = 0u;
+        gain = qh::clampf(intensity, 0.15f, 1.0f);
+        pitch = qh::clampf(p, 0.75f, 1.35f);
+        lp_noise = 0.0f;
+        rng = 0x51484352u ^ static_cast<uint32_t>(gain * 65535.0f);
+        active = true;
+    }
+
+    float sample_step() {
+        if (!active) return 0.0f;
+        if (sample_idx >= kDurationSamples) {
+            active = false;
+            return 0.0f;
+        }
+        const float t = static_cast<float>(sample_idx) * (1.0f / 48000.0f);
+        ++sample_idx;
+        const float atk = qh::minf(1.0f, t * 500.0f);
+        const float scrape_env = atk * qh::expf_fast(-t * 15.0f);
+        const float ring_env = atk * qh::expf_fast(-t * 8.5f);
+
+        rng = rng * 1664525u + 1013904223u;
+        const float white = (static_cast<float>((rng >> 8) & 0xFFFFu) * (1.0f / 32768.0f)) - 1.0f;
+        lp_noise += (white - lp_noise) * 0.36f;
+        const float hp_grit = white - lp_noise * 0.65f;
+
+        const float base_w = t * qh::kTau * pitch;
+        const float clang = 0.36f * qh::sinf_fast(base_w * 392.0f)
+                          + 0.30f * qh::sinf_fast(base_w * 718.0f)
+                          + 0.22f * qh::sinf_fast(base_w * 1285.0f)
+                          + 0.12f * qh::sinf_fast(base_w * 2130.0f);
+        return (hp_grit * 0.55f * scrape_env + clang * 0.50f * ring_env) * gain * 0.42f;
+    }
+};
+
+enum class ClickCueKind : uint8_t {
+    None = 0u,
+    Switch = 1u,
+    Door = 2u,
+    Wiper = 3u,
+};
+
+// Subtle 2-slot procedural cockpit mechanical click / door latch / wiper tick one-shot synthesizer.
+struct CockpitClickVoice {
+    struct Slot {
+        ClickCueKind kind = ClickCueKind::None;
+        uint32_t idx = 0u;
+        uint32_t len = 0u;
+        uint32_t rng = 0x13579BDFu;
+        float gain = 0.0f;
+    };
+    Slot slots[2]{};
+
+    void hard_stop() {
+        for (int i = 0; i < 2; ++i) {
+            slots[i].kind = ClickCueKind::None;
+            slots[i].idx = 0u;
+            slots[i].len = 0u;
+            slots[i].gain = 0.0f;
+        }
+    }
+
+    bool is_playing() const {
+        return slots[0].kind != ClickCueKind::None || slots[1].kind != ClickCueKind::None;
+    }
+
+    void trigger(ClickCueKind kind, float gain) {
+        if (kind == ClickCueKind::None || gain <= 0.001f) return;
+        int pick = 0;
+        if (slots[0].kind == ClickCueKind::None || slots[0].kind == kind) pick = 0;
+        else if (slots[1].kind == ClickCueKind::None || slots[1].kind == kind) pick = 1;
+        else pick = (slots[0].idx >= slots[1].idx) ? 0 : 1;
+
+        auto& s = slots[pick];
+        s.kind = kind;
+        s.idx = 0u;
+        s.gain = qh::clampf(gain, 0.0f, 0.50f);
+        s.rng = 0x13579BDFu ^ (static_cast<uint32_t>(kind) * 2654435761u);
+        if (kind == ClickCueKind::Switch) s.len = 720u;      // 15 ms crisp toggle click
+        else if (kind == ClickCueKind::Door) s.len = 4320u;  // 90 ms solid latch clunk
+        else s.len = 1152u;                                  // 24 ms subtle wiper tick
+    }
+
+    float sample_step() {
+        float sum = 0.0f;
+        for (int i = 0; i < 2; ++i) {
+            auto& s = slots[i];
+            if (s.kind == ClickCueKind::None) continue;
+            if (s.idx >= s.len) {
+                s.kind = ClickCueKind::None;
+                continue;
+            }
+            const float t = static_cast<float>(s.idx) * (1.0f / 48000.0f);
+            ++s.idx;
+            s.rng = s.rng * 1664525u + 1013904223u;
+            const float noise = (static_cast<float>((s.rng >> 8) & 0xFFFFu) * (1.0f / 32768.0f)) - 1.0f;
+            float v = 0.0f;
+            if (s.kind == ClickCueKind::Switch) {
+                const float e1 = qh::expf_fast(-t * 420.0f);
+                const float t2 = t - 0.0055f;
+                const float e2 = (t2 > 0.0f) ? (0.65f * qh::expf_fast(-t2 * 520.0f)) : 0.0f;
+                const float tick = qh::sinf_fast(t * qh::kTau * 2350.0f) * 0.65f + noise * 0.35f;
+                v = tick * (e1 + e2);
+            } else if (s.kind == ClickCueKind::Door) {
+                const float atk = qh::minf(1.0f, t * 700.0f);
+                const float thump = qh::sinf_fast(t * qh::kTau * 165.0f) * atk * qh::expf_fast(-t * 36.0f);
+                const float t2 = t - 0.018f;
+                const float latch = (t2 > 0.0f)
+                    ? ((qh::sinf_fast(t2 * qh::kTau * 840.0f) * 0.6f + noise * 0.4f) * qh::expf_fast(-t2 * 130.0f))
+                    : 0.0f;
+                v = thump * 0.72f + latch * 0.45f;
+            } else {
+                const float env = qh::minf(1.0f, t * 600.0f) * qh::expf_fast(-t * 170.0f);
+                v = (qh::sinf_fast(t * qh::kTau * 620.0f) * 0.55f + noise * 0.25f) * env;
+            }
+            sum += v * s.gain;
+        }
+        return sum;
+    }
+};
+
 inline bool parse_pcm16_wav(const uint8_t* bytes, uint32_t len, WavClip& out) {
     if (!bytes || len < 44u) return false;
     if (bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F') return false;
@@ -235,6 +416,7 @@ struct AuxHeliVoice {
     LoopVoice turb_ext, turb_cab;
     LoopVoice tail_ext;
     OneShotVoice start_shot, stop_shot, touch_shot;
+    MetallicCrunchVoice strike_crunch;
     uint32_t source_id = 0u;
     bool active = false;
     float last_shot_atten = 1.0f;
@@ -252,6 +434,7 @@ struct AuxHeliVoice {
         start_shot.hard_stop();
         stop_shot.hard_stop();
         touch_shot.hard_stop();
+        strike_crunch.hard_stop();
         active = false;
     }
 
@@ -261,7 +444,8 @@ struct AuxHeliVoice {
             || slap_ext.is_audible() || slap_cab.is_audible()
             || turb_ext.is_audible() || turb_cab.is_audible()
             || tail_ext.is_audible()
-            || start_shot.is_playing() || stop_shot.is_playing() || touch_shot.is_playing();
+            || start_shot.is_playing() || stop_shot.is_playing() || touch_shot.is_playing()
+            || strike_crunch.is_playing();
     }
 };
 
@@ -283,6 +467,9 @@ struct HeliAudioMixer {
     LoopVoice turb_ext, turb_cab;
     LoopVoice tail_ext;
     OneShotVoice start_shot, stop_shot, touch_shot;
+    LowRpmHornVoice low_rpm_horn;
+    MetallicCrunchVoice strike_crunch;
+    CockpitClickVoice cockpit_click;
 
     // Auxiliary distance-prioritized channels for simultaneous multi-helicopter co-op audio
     AuxHeliVoice aux[kMaxSources - 1u]{};
@@ -322,6 +509,9 @@ struct HeliAudioMixer {
         start_shot.hard_stop();
         stop_shot.hard_stop();
         touch_shot.hard_stop();
+        low_rpm_horn.hard_silence();
+        strike_crunch.hard_stop();
+        cockpit_click.hard_stop();
         primary_active = false;
         primary_source_id = 0u;
         for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
@@ -336,17 +526,24 @@ struct HeliAudioMixer {
         smooth_doppler = 1.0f;
     }
 
+    static bool is_low_rpm_horn_active(const qh::HeliState& h) {
+        return h.spawned && h.occupied && !h.crashed && !h.grounded
+            && (h.rotor_nr < 0.86f || h.fuel_exhausted || (!h.turbine_running && h.rotor_nr < 0.92f));
+    }
+
     static bool state_has_sound(const qh::HeliState& h) {
         return h.spawned && (h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
             || h.trig_sound_start || h.trig_sound_stop || h.trig_sound_strike
-            || h.last_touchdown_speed > 0.5f);
+            || h.trig_sound_switch || h.trig_sound_door || h.trig_sound_wiper
+            || h.last_touchdown_speed > 0.5f || is_low_rpm_horn_active(h));
     }
 
     bool has_active_output(const qh::HeliState& h) const {
         if (output_muted) return false;
         if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
         if (h.spawned && (h.turbine_running || h.rotor_nr > 0.005f || h.turbine_n2 > 0.005f
-            || start_shot.active || stop_shot.active || touch_shot.active)) {
+            || start_shot.active || stop_shot.active || touch_shot.active
+            || low_rpm_horn.is_audible() || strike_crunch.is_playing() || cockpit_click.is_playing())) {
             return true;
         }
         for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
@@ -362,7 +559,8 @@ struct HeliAudioMixer {
             || slap_ext.gain > 0.0005f || slap_cab.gain > 0.0005f
             || turb_ext.gain > 0.0005f || turb_cab.gain > 0.0005f
             || tail_ext.gain > 0.0005f
-            || start_shot.active || stop_shot.active || touch_shot.active)) {
+            || start_shot.active || stop_shot.active || touch_shot.active
+            || low_rpm_horn.is_audible() || strike_crunch.is_playing() || cockpit_click.is_playing())) {
             return true;
         }
         for (uint32_t i = 0; i < kMaxSources - 1u; ++i) {
@@ -398,10 +596,14 @@ struct HeliAudioMixer {
 
         apply_voice_params(h, safe_dist, eff_muted, smooth_doppler,
                            thump_ext, thump_cab, slap_ext, slap_cab, turb_ext, turb_cab, tail_ext,
-                           start_shot, stop_shot, touch_shot, last_shot_atten);
+                           start_shot, stop_shot, touch_shot, strike_crunch, last_shot_atten);
+        update_primary_cockpit_cues(h, safe_dist, eff_muted);
         primary_active = !eff_muted;
 
         if (eff_muted) {
+            low_rpm_horn.hard_silence();
+            cockpit_click.hard_stop();
+            strike_crunch.hard_stop();
             target_master_gain = 0.0f;
             current_master_gain = 0.0f;
             return;
@@ -472,6 +674,7 @@ struct HeliAudioMixer {
             primary_active = false;
             thump_ext.gain = thump_cab.gain = slap_ext.gain = slap_cab.gain = 0.0f;
             turb_ext.gain = turb_cab.gain = tail_ext.gain = 0.0f;
+            low_rpm_horn.gain = 0.0f;
             for (uint32_t i = 0; i < kMaxSources - 1u; ++i) aux[i].silence();
             target_master_gain = 0.0f;
             return;
@@ -491,7 +694,8 @@ struct HeliAudioMixer {
             smooth_doppler = qh::lerpf(smooth_doppler, r0.sp.doppler, 0.25f);
             apply_voice_params(*r0.heli, r0.sp.dist_m, false, smooth_doppler,
                                thump_ext, thump_cab, slap_ext, slap_cab, turb_ext, turb_cab, tail_ext,
-                               start_shot, stop_shot, touch_shot, last_shot_atten);
+                               start_shot, stop_shot, touch_shot, strike_crunch, last_shot_atten);
+            update_primary_cockpit_cues(*r0.heli, r0.sp.dist_m, false);
             primary_active = true;
         }
 
@@ -527,7 +731,7 @@ struct HeliAudioMixer {
             apply_voice_params(*rk.heli, rk.sp.dist_m, false, ch.smooth_doppler,
                                ch.thump_ext, ch.thump_cab, ch.slap_ext, ch.slap_cab,
                                ch.turb_ext, ch.turb_cab, ch.tail_ext,
-                               ch.start_shot, ch.stop_shot, ch.touch_shot, ch.last_shot_atten);
+                               ch.start_shot, ch.stop_shot, ch.touch_shot, ch.strike_crunch, ch.last_shot_atten);
             ch.active = true;
         }
         for (uint32_t ai = 0; ai < kMaxSources - 1u; ++ai) {
@@ -571,6 +775,31 @@ struct HeliAudioMixer {
     }
 
 private:
+    void update_primary_cockpit_cues(const qh::HeliState& h, float safe_dist, bool eff_muted) {
+        if (eff_muted) {
+            low_rpm_horn.hard_silence();
+            cockpit_click.hard_stop();
+            return;
+        }
+        if (is_low_rpm_horn_active(h)) {
+            low_rpm_horn.gain = h.cab_camera ? 0.16f : 0.065f;
+        } else {
+            low_rpm_horn.gain = 0.0f;
+        }
+        const float cab_focus = (h.occupied && h.cab_camera)
+            ? 1.0f
+            : (h.occupied ? 0.42f : (1.0f / (1.0f + safe_dist * safe_dist * 0.012f)));
+        if (h.trig_sound_door && cab_focus > 0.04f) {
+            cockpit_click.trigger(ClickCueKind::Door, 0.22f * cab_focus);
+        }
+        if (h.trig_sound_switch && h.occupied) {
+            cockpit_click.trigger(ClickCueKind::Switch, 0.14f * (h.cab_camera ? 1.0f : 0.45f));
+        }
+        if (h.trig_sound_wiper && h.occupied && h.cab_camera) {
+            cockpit_click.trigger(ClickCueKind::Wiper, 0.065f);
+        }
+    }
+
     static void apply_voice_params(
         const qh::HeliState& h, float safe_dist, bool eff_muted, float doppler,
         LoopVoice& v_thump_ext, LoopVoice& v_thump_cab,
@@ -578,6 +807,7 @@ private:
         LoopVoice& v_turb_ext, LoopVoice& v_turb_cab,
         LoopVoice& v_tail_ext,
         OneShotVoice& v_start, OneShotVoice& v_stop, OneShotVoice& v_touch,
+        MetallicCrunchVoice& v_crunch,
         float& io_shot_atten)
     {
         float dist_atten = 1.0f;
@@ -600,6 +830,7 @@ private:
         if (h.trig_sound_strike && !eff_muted) {
             v_touch.trigger(qh::clampf(0.32f + h.last_strike_intensity * 0.48f, 0.32f, 0.80f),
                             qh::clampf(1.16f * doppler, 0.85f, 1.45f));
+            v_crunch.trigger(qh::clampf(0.38f + h.last_strike_intensity * 0.62f, 0.38f, 1.0f), doppler);
         } else if (h.last_touchdown_speed > 0.5f && !eff_muted) {
             v_touch.trigger(qh::clampf(h.last_touchdown_speed * 0.11f, 0.14f, 0.48f), doppler);
         }
@@ -646,7 +877,8 @@ private:
         float sum_l = 0.0f;
         float sum_r = 0.0f;
 
-        if (primary_active || start_shot.is_playing() || stop_shot.is_playing() || touch_shot.is_playing()) {
+        if (primary_active || start_shot.is_playing() || stop_shot.is_playing() || touch_shot.is_playing()
+            || low_rpm_horn.is_audible() || strike_crunch.is_playing() || cockpit_click.is_playing()) {
             float loops = 0.0f;
             loops += thump_ext.sample_step();
             loops += thump_cab.sample_step();
@@ -659,14 +891,20 @@ private:
             shots += start_shot.sample_step();
             shots += stop_shot.sample_step();
             shots += touch_shot.sample_step();
+            shots += strike_crunch.sample_step();
             const float ch0 = loops + shots * last_shot_atten;
             sum_l += ch0 * cur_pan_l;
             sum_r += ch0 * cur_pan_r;
+            // Centered cockpit warning horn & tactile switch/door/wiper cues
+            const float cab_cues = (low_rpm_horn.sample_step() + cockpit_click.sample_step()) * 0.70710678f;
+            sum_l += cab_cues;
+            sum_r += cab_cues;
         }
 
         for (uint32_t k = 0; k < kMaxSources - 1u; ++k) {
             auto& c = aux[k];
-            if (!c.active && !c.start_shot.is_playing() && !c.stop_shot.is_playing() && !c.touch_shot.is_playing()) continue;
+            if (!c.active && !c.start_shot.is_playing() && !c.stop_shot.is_playing()
+                && !c.touch_shot.is_playing() && !c.strike_crunch.is_playing()) continue;
             c.cur_pan_l += (c.target_pan_l - c.cur_pan_l) * 0.004f;
             c.cur_pan_r += (c.target_pan_r - c.cur_pan_r) * 0.004f;
             float loops = 0.0f;
@@ -681,6 +919,7 @@ private:
             shots += c.start_shot.sample_step();
             shots += c.stop_shot.sample_step();
             shots += c.touch_shot.sample_step();
+            shots += c.strike_crunch.sample_step();
             const float ck = loops + shots * c.last_shot_atten;
             sum_l += ck * c.cur_pan_l;
             sum_r += ck * c.cur_pan_r;

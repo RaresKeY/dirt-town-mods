@@ -6,6 +6,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if __has_include("dt_heavy_shaders_api.h")
+#include "dt_heavy_shaders_api.h"
+#else
+#include "../../../sdk/dt_heavy_shaders_api.h"
+#endif
 #if __has_include("dt_temporal_mv_api.h")
 #include "dt_temporal_mv_api.h"
 #else
@@ -212,10 +217,72 @@ struct LightPS {
     float paint_primary[4]; // rgb = primary zone sRGB override, w = active weight [0..1]
     float paint_accent[4];  // rgb = accent/secondary zone sRGB override, w = active weight [0..1]
     float paint_detail[4];  // rgb = detail/skids-mast zone sRGB override, w = active weight [0..1]
-    float paint_mode[4];    // x = mode (0=body, 1=door, 2=mainRotor, 3=tailRotor/disc, 4=solidPart)
+    float paint_mode[4];    // x = mode (0..4), y = modVisualBoost [0..1], z = avionicsPower [0..1], w = reserved
 };
 static_assert(sizeof(LightPS) == 256);
 static_assert(offsetof(LightPS, paint_primary) == 192);
+
+// Cockpit avionics bus power [0..1]: 0 when cold & dark, smoothly ramps to 1 when turbine/N2/searchlights active.
+inline float compute_avionics_power(const qh::HeliState& heli) {
+    return qh::clampf(heli.display_avionics_level(), 0.0f, 1.0f);
+}
+
+// Physically grounded Turn Coordinator inputs:
+//   - Miniature airplane tilt tracks actual body yaw rate (-yaw_rate: right turn = positive tilt)
+//   - Curved inclinometer slip ball tracks actual body-frame lateral sideslip velocity (local_v.x)
+inline void compute_turn_coord_params(const qh::HeliState& heli, float& out_tilt_rad, float& out_slip_norm) {
+    out_tilt_rad = qh::clampf(-heli.display_yaw_rate() * 0.65f, -0.68f, 0.68f);
+    out_slip_norm = qh::clampf(heli.display_lateral_slip() / 6.0f, -1.0f, 1.0f);
+}
+
+// Emissive brightness for exterior lamps and 4 cockpit annunciators (strictly zero when cold & dark).
+inline float compute_lamp_emissive_scale(uint32_t part_id, const qh::HeliState& heli) {
+    const float avionics = compute_avionics_power(heli);
+    switch (part_id) {
+        case qh_mesh::PART_LAMP_LANDING_L:
+        case qh_mesh::PART_LAMP_LANDING_R:
+            return heli.landing_lights ? 2.4f : 0.0f;
+        case qh_mesh::PART_LAMP_NAV_RED:
+        case qh_mesh::PART_LAMP_NAV_GREEN:
+        case qh_mesh::PART_LAMP_TAIL_NAV:
+            return heli.nav_lights_on() ? 1.35f : 0.0f;
+        case qh_mesh::PART_LAMP_TOP_BEACON:
+            return heli.beacon_pulse() * 2.2f;
+        case qh_mesh::PART_LAMP_BELLY_STROBE:
+            return heli.strobe_flash() * 3.0f;
+        case qh_mesh::PART_LAMP_DOME_LIGHT:
+            return heli.dome_level * 1.15f;
+        case qh_mesh::PART_DASH_LAMP_ENG:
+            return heli.turbine_running ? (heli.rotor_nr >= 0.88f ? 1.4f : 0.65f) : 0.0f;
+        case qh_mesh::PART_DASH_LAMP_WARN: {
+            const bool active_warn = heli.low_rpm_warning || heli.crashed || heli.rotor_strike_timer > 0.01f
+                || heli.fuel_exhausted || heli.fuel_pct < 12.0f;
+            const float gate = qh::maxf(avionics, heli.crashed ? 0.65f : 0.0f);
+            return (active_warn && gate > 0.05f)
+                ? (0.4f + 1.4f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 12.0f))) * gate
+                : 0.0f;
+        }
+        case qh_mesh::PART_DASH_LAMP_HOVER:
+            // HOVER / BRAKE amber annunciator: solid bright on Hover Hold, pulsing amber on Rotor Brake.
+            if (heli.hover_trim_active) return 1.35f;
+            if (heli.rotor_brake) {
+                return 0.55f + 0.80f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 6.0f));
+            }
+            return 0.0f;
+        case qh_mesh::PART_DASH_LAMP_LIGHTS:
+            // LIGHTS / SAS annunciator: bright on searchlights, steady on SAS when powered, pulsing on Float/Manual.
+            if (heli.landing_lights) return 1.35f;
+            if (avionics > 0.05f) {
+                if (!heli.sas_enabled) {
+                    return (0.22f + 0.72f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 5.0f))) * avionics;
+                }
+                return 0.52f * avionics;
+            }
+            return 0.0f;
+        default:
+            return 0.0f;
+    }
+}
 
 // Per-area Vehicle Framework paint override slot (5 areas: fuselage, accent_stripe, skids_mast, rotor_tips, cargo_hook).
 struct PaintSlot {
@@ -244,13 +311,14 @@ inline bool is_stock_default_paint(uint32_t area_idx, float r, float g, float b)
 }
 
 // Routes the 5 Vehicle Framework paint slots into per-draw LightPS cbuffer uniforms.
+// Preserves paint_mode[1..3] (modVisualBoost & avionicsPower).
 inline void apply_paint_to_light_ps(LightPS& lp, uint32_t part_id, uint32_t bucket, const PaintSlot* paint_slots) {
     for (int i = 0; i < 4; ++i) {
         lp.paint_primary[i] = 0.0f;
         lp.paint_accent[i] = 0.0f;
         lp.paint_detail[i] = 0.0f;
-        lp.paint_mode[i] = 0.0f;
     }
+    lp.paint_mode[0] = 0.0f;
     if (!paint_slots) return;
 
     auto set_slot = [](float dst[4], const PaintSlot& src) {
@@ -397,6 +465,8 @@ struct HeliRenderer {
     bool buffers_uploaded = false;
     bool init_failed = false;
     uint64_t frames_drawn = 0;
+    const DtHeavyShadersService* heavy_shaders_svc = nullptr;
+    float mod_visual_boost = 0.0f; // 0.0 vanilla -> 0.72 materials -> 0.92..1.0 heavy-shaders/visual-overhaul
 
     // Pre-allocated scratch in .bss (avoids >4KB stack frame under -mno-stack-arg-probe on Win64!)
     qh::Mat3 scratch_part_rot[qh_mesh::kMaxParts]{};
@@ -646,10 +716,25 @@ struct HeliRenderer {
         base_light.warm_tint[2] = warm_0[2];
         base_light.warm_tint[3] = hover_highlight ? 1.5f : 1.0f; // 1.5 triggers native white vehicle hover outline!
 
+        const float n_fac = qh::clampf(night, 0.0f, 1.0f);
+        const float avionics_pwr = compute_avionics_power(heli);
+        float active_visual_boost = mod_visual_boost;
+        if (heavy_shaders_svc && heavy_shaders_svc->is_outline_polish_active) {
+            active_visual_boost = heavy_shaders_svc->is_outline_polish_active()
+                ? 1.0f
+                : qh::maxf(active_visual_boost, 0.85f);
+        }
+
         base_light.air_tint[0] = air_0[0];
         base_light.air_tint[1] = air_0[1];
         base_light.air_tint[2] = air_0[2];
-        base_light.air_tint[3] = (heli.occupied && heli.cab_camera) ? 1.0f : 0.45f; // cab interior readability boost
+        const float base_cab_fill = (heli.occupied && heli.cab_camera) ? 1.0f : 0.45f;
+        base_light.air_tint[3] = base_cab_fill * qh::lerpf(1.0f, qh::lerpf(0.08f, 0.45f, avionics_pwr), n_fac);
+
+        base_light.paint_mode[0] = 0.0f;
+        base_light.paint_mode[1] = qh::clampf(active_visual_boost, 0.0f, 1.0f);
+        base_light.paint_mode[2] = avionics_pwr;
+        base_light.paint_mode[3] = 0.0f;
 
         qh::Vec3 dome_local{0.0f, 2.02f, -0.42f};
         if (mesh.part_count > qh_mesh::PART_LAMP_DOME_LIGHT) {
@@ -659,8 +744,10 @@ struct HeliRenderer {
         base_light.dome_light_pos[0] = dome_rel.x;
         base_light.dome_light_pos[1] = dome_rel.y;
         base_light.dome_light_pos[2] = dome_rel.z;
-        float cab_boost = (heli.occupied && heli.cab_camera) ? 0.85f : 0.0f;
-        base_light.dome_light_pos[3] = qh::maxf(heli.dome_level * qh::lerpf(0.45f, 1.25f, qh::clampf(night, 0.0f, 1.0f)), cab_boost);
+        const float cab_boost = (heli.occupied && heli.cab_camera)
+            ? qh::lerpf(0.85f, 0.28f * avionics_pwr, n_fac)
+            : 0.0f;
+        base_light.dome_light_pos[3] = qh::maxf(heli.dome_level * qh::lerpf(0.45f, 1.15f, n_fac), cab_boost);
 
         const Viewport vp{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
         const Rect scissor{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
@@ -710,14 +797,16 @@ struct HeliRenderer {
                         lp.gauge_param[2] = 0.0f;
                         lp.gauge_param[3] = 1.0f;
                     } else if (ch.part_id == qh_mesh::PART_TURN_COORD) {
-                        const float rb = heli.display_bank_rad();
+                        float tc_tilt = 0.0f;
+                        float tc_slip = 0.0f;
+                        compute_turn_coord_params(heli, tc_tilt, tc_slip);
                         lp.gauge_param[0] = 0.0f;
-                        lp.gauge_param[1] = rb;
-                        lp.gauge_param[2] = qh::clampf(heli.display_pedal_cmd() * 0.85f - rb * 0.22f, -1.0f, 1.0f);
+                        lp.gauge_param[1] = tc_tilt;
+                        lp.gauge_param[2] = tc_slip;
                         lp.gauge_param[3] = 2.0f;
                     }
                     if (ch.bucket == qh_mesh::BUCKET_LAMP) {
-                        lp.mach_param[2] = lamp_emissive_scale(ch.part_id, heli);
+                        lp.mach_param[2] = compute_lamp_emissive_scale(ch.part_id, heli);
                     }
                     apply_paint_to_light_ps(lp, ch.part_id, ch.bucket, paint_slots);
                     gpu.push_vs_uniform(cmd, 0u, &scratch_part_vs[ch.part_id], sizeof(PartVS));
@@ -755,7 +844,6 @@ struct HeliRenderer {
                 gpu.bind_vertex(pass, 0u, &vb_bind, 1u);
                 gpu.bind_index(pass, &ib_bind, kIndex32Bit);
 
-                float n_fac = qh::clampf(night, 0.0f, 1.0f);
                 float blur_alpha = qh::smoothstep(0.45f, 0.90f, heli.rotor_nr);
 
                 for (uint32_t ci = 0; ci < mesh.chunk_count; ++ci) {
@@ -816,34 +904,7 @@ struct HeliRenderer {
 
 private:
     static float lamp_emissive_scale(uint32_t part_id, const qh::HeliState& heli) {
-        switch (part_id) {
-            case qh_mesh::PART_LAMP_LANDING_L:
-            case qh_mesh::PART_LAMP_LANDING_R:
-                return heli.landing_lights ? 2.4f : 0.0f;
-            case qh_mesh::PART_LAMP_NAV_RED:
-            case qh_mesh::PART_LAMP_NAV_GREEN:
-            case qh_mesh::PART_LAMP_TAIL_NAV:
-                return heli.nav_lights_on() ? 1.35f : 0.0f;
-            case qh_mesh::PART_LAMP_TOP_BEACON:
-                return heli.beacon_pulse() * 2.2f;
-            case qh_mesh::PART_LAMP_BELLY_STROBE:
-                return heli.strobe_flash() * 3.0f;
-            case qh_mesh::PART_LAMP_DOME_LIGHT:
-                return heli.dome_level * 1.15f;
-            case qh_mesh::PART_DASH_LAMP_ENG:
-                return heli.turbine_running ? (heli.rotor_nr >= 0.88f ? 1.4f : 0.65f) : 0.0f;
-            case qh_mesh::PART_DASH_LAMP_WARN:
-                return (heli.low_rpm_warning || heli.crashed || heli.rotor_strike_timer > 0.01f
-                        || heli.fuel_exhausted || heli.fuel_pct < 12.0f)
-                    ? (0.4f + 1.4f * (0.5f + 0.5f * qh::sinf_fast(heli.sim_clock * 12.0f)))
-                    : 0.0f;
-            case qh_mesh::PART_DASH_LAMP_HOVER:
-                return heli.hover_trim_active ? 1.35f : 0.0f;
-            case qh_mesh::PART_DASH_LAMP_LIGHTS:
-                return heli.landing_lights ? 1.25f : 0.0f;
-            default:
-                return 0.0f;
-        }
+        return compute_lamp_emissive_scale(part_id, heli);
     }
 
     bool create_pipelines(void* dev, uint32_t cur_depth_fmt) {

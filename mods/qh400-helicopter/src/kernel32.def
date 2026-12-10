@@ -9,6 +9,7 @@ EXPORTS
     GetFileSize
     GetModuleFileNameA
     GetModuleFileNameW
+    GetModuleHandleA
     GetProcAddress
     LoadLibraryExW
     OutputDebugStringA

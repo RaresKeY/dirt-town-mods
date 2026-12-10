@@ -192,15 +192,21 @@ inline void build_heli_seat_pose(const qh::HeliState& h, int32_t seat, DtSeatPos
     const qh::Vec3 lf_s = pt_h_to_seat(lf_h);
     const qh::Vec3 rf_s = pt_h_to_seat(rf_h);
 
-    // Collective handle points forward/upward from pivot; cyclic stick rises vertically between knees.
+    // Pilot (seat=0) left hand tracks articulated collective lever; co-pilot (seat=1) left hand
+    // rests naturally on the static center-console upper grab edge (no PART_COPILOT_COLLECTIVE mesh).
     const qh::Mat3 col_r = qh::Mat3::rot_x(qh::clampf(h.collective, 0.0f, 1.0f) * 0.50f);
     const qh::Mat3 cyc_r = qh::Mat3::rot_x(h.cyclic_pitch * 0.24f).mul(qh::Mat3::rot_z(-h.cyclic_roll * 0.24f));
-    const qh::Vec3 col_axis_s = s2h(col_r.mul(qh::Vec3{0.0f, 0.35f, -0.94f}));
+    const qh::Vec3 col_axis_s = (seat == 1)
+        ? s2h(qh::Vec3{0.0f, 0.10f, -0.995f})
+        : s2h(col_r.mul(qh::Vec3{0.0f, 0.35f, -0.94f}));
     const qh::Vec3 cyc_axis_s = s2h(cyc_r.mul(qh::Vec3{0.0f, 1.0f, 0.0f}));
     const qh::Vec3 col_back_s = drive_truck_bones::kLeftShoulder - lh_s;
     const qh::Vec3 cyc_back_s = drive_truck_bones::kRightShoulder - rh_s;
 
     fill_hand_grip_ik(out.left_hand,  lh_s, col_axis_s, col_back_s, { 0.72f, -0.45f, -0.52f}, 0.022f);
+    if (seat == 1) {
+        out.left_hand.finger_curl_weight = 0.55f;
+    }
     fill_hand_grip_ik(out.right_hand, rh_s, cyc_axis_s, cyc_back_s, {-0.65f, -0.50f, -0.56f}, 0.020f);
     fill_foot_pedal_ik(out.left_foot,  drive_truck_bones::kLeftFoot,  lf_s);
     fill_foot_pedal_ik(out.right_foot, drive_truck_bones::kRightFoot, rf_s);

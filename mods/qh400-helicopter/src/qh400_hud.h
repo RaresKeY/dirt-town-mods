@@ -111,6 +111,22 @@ struct StrBuf {
         }
         while (n > 0) put(tmp[--n]);
     }
+    void put_fixed1_signed(float v) {
+        const int32_t tenths = static_cast<int32_t>(v >= 0.0f ? (v * 10.0f + 0.5f) : (v * 10.0f - 0.5f));
+        if (tenths > 0) put('+');
+        else if (tenths < 0) put('-');
+        const int32_t mag = (tenths < 0) ? -tenths : tenths;
+        put_int(mag / 10);
+        put('.');
+        put(static_cast<char>('0' + (mag % 10)));
+    }
+    void put_hdg3(int32_t deg) {
+        int32_t d = deg % 360;
+        if (d < 0) d += 360;
+        put(static_cast<char>('0' + ((d / 100) % 10)));
+        put(static_cast<char>('0' + ((d / 10) % 10)));
+        put(static_cast<char>('0' + (d % 10)));
+    }
 };
 
 // Vanilla Dirt Town cream-paper card with subtle drop shadow & crisp dark-ink border
@@ -208,16 +224,26 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         return;
     }
 
-    // 2) Minimal bottom-left paper tag (mirrors Dirt Town's bottom-right "Balance" tag;
-    //    leaves the entire center viewport and 1st-person 3D dashboard completely clean!)
-    // Format only the 1-2 keycaps needed for the status strip; defer full 19-key formatting to [H] help card.
+    // 2) Compact bottom-left vanilla paper card (mirrors Dirt Town's bottom-right "Balance" tag;
+    //    leaves the entire center viewport and 1st-person 3D dashboard completely unobstructed!)
     char k_hlp[20]{};
     bindings.format_primary_kb(qh::ActHelpToggle, k_hlp, sizeof(k_hlp));
 
     StrBuf sb{};
     sb.clear();
+    StrBuf sb2{};
+    sb2.clear();
     bool show_red_accent = false;
     float spool_frac = -1.0f;
+
+    const int32_t ias_kmh = static_cast<int32_t>(heli.display_airspeed() * 3.6f + 0.5f);
+    const int32_t agl_m   = static_cast<int32_t>(qh::maxf(0.0f, heli.display_altitude_agl()) + 0.5f);
+    const int32_t nr_pct  = static_cast<int32_t>(heli.display_rotor_nr() * 100.0f + 0.5f);
+    const int32_t trq_pct = static_cast<int32_t>(heli.display_torque_pct() + 0.5f);
+    const int32_t fuel_p  = static_cast<int32_t>(qh::clampf(heli.display_fuel_pct(), 0.0f, 100.0f) + 0.5f);
+    const int32_t hdg_deg = static_cast<int32_t>(qh::fposmod(-heli.display_heading_rad() * qh::kRadToDeg, 360.0f) + 0.5f);
+    const float vsi_ms    = heli.display_climb_rate();
+    bool help_shown_row1  = false;
 
     if (heli.crashed) {
         char k_rec[20]{};
@@ -228,19 +254,19 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         show_red_accent = true;
     } else if (heli.refueling) {
         sb.puts("Refueling ");
-        sb.put_int(static_cast<int32_t>(heli.fuel_pct + 0.5f));
-        sb.puts("%   |   Jet-A");
+        sb.put_int(fuel_p);
+        sb.puts("%  |  Jet-A");
         spool_frac = qh::clampf(heli.fuel_pct * 0.01f, 0.0f, 1.0f);
     } else if (heli.rotor_strike_timer > 0.01f) {
         sb.puts(heli.turbine_running ? "ROTOR STRIKE" : "ROTOR STRIKE  -  AUTOROTATE");
-        sb.puts("   |   NR ");
-        sb.put_int(static_cast<int32_t>(heli.rotor_nr * 100.0f + 0.5f));
+        sb.puts("  |  NR ");
+        sb.put_int(nr_pct);
         sb.puts("%");
         show_red_accent = true;
     } else if (heli.fuel_pct <= 0.05f) {
         if (!heli.grounded) {
-            sb.puts("FUEL EMPTY  -  AUTOROTATE   |   ");
-            sb.put_int(static_cast<int32_t>(qh::maxf(0.0f, heli.altitude_agl) + 0.5f));
+            sb.puts("FUEL EMPTY  -  AUTOROTATE  |  ");
+            sb.put_int(agl_m);
             sb.puts(" m");
         } else {
             char k_ref[20]{};
@@ -252,7 +278,7 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         show_red_accent = true;
     } else if (!heli.turbine_running && heli.rotor_nr < 0.08f) {
         if (heli.controls_locked_passenger) {
-            sb.puts("Co-Pilot   |   ");
+            sb.puts("Co-Pilot  |  ");
             sb.puts(k_hlp);
             sb.puts(" Controls");
         } else {
@@ -260,48 +286,87 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
             bindings.format_primary_kb(qh::ActCollectiveUp, k_up, sizeof(k_up));
             sb.puts("Hold ");
             sb.puts(k_up);
-            sb.puts(" to start   |   ");
+            sb.puts(" to start  |  ");
             sb.puts(k_hlp);
             sb.puts(" Controls");
         }
+        help_shown_row1 = true;
     } else if (heli.rotor_nr < 0.86f) {
         sb.puts("Rotor ");
-        sb.put_int(static_cast<int32_t>(heli.rotor_nr * 100.0f + 0.5f));
-        sb.puts("%   |   Spooling");
+        sb.put_int(nr_pct);
+        sb.puts("%  |  Spooling  |  HDG ");
+        sb.put_hdg3(hdg_deg);
         spool_frac = qh::clampf(heli.rotor_nr / 0.88f, 0.0f, 1.0f);
     } else {
         if (heli.local_seat == 1 && heli.controls_locked_passenger) {
-            sb.puts("Co-Pilot   |   ");
+            sb.puts("Co-Pilot  |  ");
         }
-        sb.put_int(static_cast<int32_t>(heli.airspeed * 3.6f + 0.5f));
-        sb.puts(" km/h   |   ");
-        sb.put_int(static_cast<int32_t>(qh::maxf(0.0f, heli.altitude_agl) + 0.5f));
-        sb.puts(" m");
+        sb.put_int(ias_kmh);
+        sb.puts(" km/h  |  ");
+        sb.put_int(agl_m);
+        sb.puts(" m  |  VSI ");
+        sb.put_fixed1_signed(vsi_ms);
+        sb.puts("  |  HDG ");
+        sb.put_hdg3(hdg_deg);
         if (heli.low_rpm_warning) {
-            sb.puts("   |   LOW RPM");
+            sb.puts("  |  LOW RPM");
             show_red_accent = true;
         } else if (heli.fuel_pct < 12.0f) {
-            sb.puts("   |   LOW FUEL ");
-            sb.put_int(static_cast<int32_t>(heli.fuel_pct + 0.5f));
-            sb.puts("%");
+            sb.puts("  |  LOW FUEL");
             show_red_accent = true;
         } else if (heli.hover_trim_active) {
-            sb.puts("   |   HOVER");
+            sb.puts("  |  HOVER");
             show_red_accent = true;
-        } else {
-            sb.puts("   |   ");
-            sb.puts(k_hlp);
-            sb.puts(" Help");
+        }
+    }
+
+    // Concise second telemetry line (powertrain, fuel, SAS/FLOAT, sling load when hooked)
+    if (!heli.crashed) {
+        sb2.puts("NR ");
+        sb2.put_int(nr_pct);
+        sb2.puts("%  TRQ ");
+        sb2.put_int(trq_pct);
+        sb2.puts("%  |  FUEL ");
+        sb2.put_int(fuel_p);
+        sb2.puts("%  |  ");
+        sb2.puts(heli.sas_enabled ? "SAS" : "FLOAT");
+        if (heli.rotor_brake) {
+            sb2.puts("  BRAKE");
+        }
+        if (heli.sling_tension_n > 50.0f) {
+            const int32_t load_kg = static_cast<int32_t>(heli.sling_tension_n / 9.81f + 0.5f);
+            const int32_t kn_tenths = static_cast<int32_t>(heli.sling_tension_n * 0.01f + 0.5f);
+            sb2.puts("  |  SLING ");
+            sb2.put_int(load_kg);
+            sb2.puts(" kg (");
+            sb2.put_int(kn_tenths / 10);
+            sb2.put('.');
+            sb2.put(static_cast<char>('0' + (kn_tenths % 10)));
+            sb2.puts(" kN)");
+        }
+        if (!help_shown_row1) {
+            sb2.puts("  |  ");
+            sb2.puts(k_hlp);
+            sb2.puts(" Help");
         }
     }
 
     const Vec2 sb_sz = measure_text(ui, sb.data, fs);
-    const float tag_w = qh::clampf(qh::maxf(200.0f * ui_s, sb_sz.x + pad_x * 2.0f), 160.0f, sw - margin * 2.0f);
-    const float tag_h = card_h;
+    const bool has_row2 = (sb2.len > 0);
+    const Vec2 sb2_sz = has_row2 ? measure_text(ui, sb2.data, fs) : Vec2{0.0f, 0.0f};
+    const float row_gap = 4.0f * ui_s;
+    const float content_w = qh::maxf(sb_sz.x, sb2_sz.x);
+    const float tag_w = qh::clampf(qh::maxf(200.0f * ui_s, content_w + pad_x * 2.0f), 160.0f, sw - margin * 2.0f);
+    const float tag_h = has_row2 ? (pad_y * 2.0f + line_h * 2.0f + row_gap) : card_h;
     const float tx = margin;
     const float ty = sh - tag_h - 18.0f;
     draw_paper_card(ui, dl, tx, ty, tag_w, tag_h, show_red_accent ? kRedPen : kBorder);
-    ui.add_text(dl, {tx + pad_x, ty + (tag_h - sb_sz.y) * 0.5f}, show_red_accent ? kRedPen : kInk, sb.data, nullptr);
+    if (has_row2) {
+        ui.add_text(dl, {tx + pad_x, ty + pad_y}, show_red_accent ? kRedPen : kInk, sb.data, nullptr);
+        ui.add_text(dl, {tx + pad_x, ty + pad_y + line_h + row_gap}, kInkMuted, sb2.data, nullptr);
+    } else {
+        ui.add_text(dl, {tx + pad_x, ty + (tag_h - sb_sz.y) * 0.5f}, show_red_accent ? kRedPen : kInk, sb.data, nullptr);
+    }
 
     // Signature Dirt Town red-pen underline accent (matches "$16 211" underline on Balance card!)
     if (spool_frac >= 0.0f) {
@@ -317,12 +382,14 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
                     kRedPen, 2.2f);
     }
 
-    // 3) Optional [H] Controls Clipboard Note (scaled accurately at every UI size 100%..200%)
+    // 3) Optional [H] Controls Clipboard Note (complete keyset, scaled accurately at every UI size 100%..200%)
     if (heli.help_open) {
-        char k_up[20]{}, k_dn[20]{}, k_yl[20]{}, k_yr[20]{};
-        char k_pf[20]{}, k_pb[20]{}, k_rl[20]{}, k_rr[20]{};
-        char k_hov[20]{}, k_htog[20]{}, k_cam[20]{}, k_snap[20]{};
-        char k_lgt[20]{}, k_dor[20]{}, k_ex[20]{}, k_tab[20]{}, k_sum[20]{};
+        char k_up[16]{}, k_dn[16]{}, k_yl[16]{}, k_yr[16]{};
+        char k_pf[16]{}, k_pb[16]{}, k_rl[16]{}, k_rr[16]{};
+        char k_hov[16]{}, k_htog[16]{}, k_ign[16]{}, k_brk[16]{};
+        char k_sas[16]{}, k_ref[16]{}, k_cam[16]{}, k_snap[16]{};
+        char k_lgt[16]{}, k_dor[16]{}, k_wip[16]{}, k_ex[16]{};
+        char k_rec[16]{}, k_tab[16]{}, k_sum[16]{};
         bindings.format_primary_kb(qh::ActCollectiveUp, k_up, sizeof(k_up));
         bindings.format_primary_kb(qh::ActCollectiveDown, k_dn, sizeof(k_dn));
         bindings.format_primary_kb(qh::ActYawLeft, k_yl, sizeof(k_yl));
@@ -333,40 +400,62 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         bindings.format_primary_kb(qh::ActRollRight, k_rr, sizeof(k_rr));
         bindings.format_primary_kb(qh::ActHoverHold, k_hov, sizeof(k_hov));
         bindings.format_primary_kb(qh::ActHoverToggle, k_htog, sizeof(k_htog));
+        bindings.format_primary_kb(qh::ActIgnition, k_ign, sizeof(k_ign));
+        bindings.format_primary_kb(qh::ActRotorBrake, k_brk, sizeof(k_brk));
+        bindings.format_primary_kb(qh::ActSasToggle, k_sas, sizeof(k_sas));
+        bindings.format_primary_kb(qh::ActRefuel, k_ref, sizeof(k_ref));
         bindings.format_primary_kb(qh::ActCamToggle, k_cam, sizeof(k_cam));
         bindings.format_primary_kb(qh::ActCamSnap, k_snap, sizeof(k_snap));
         bindings.format_primary_kb(qh::ActLights, k_lgt, sizeof(k_lgt));
         bindings.format_primary_kb(qh::ActDoors, k_dor, sizeof(k_dor));
+        bindings.format_primary_kb(qh::ActWipers, k_wip, sizeof(k_wip));
         bindings.format_primary_kb(qh::ActBoardExit, k_ex, sizeof(k_ex));
+        bindings.format_primary_kb(qh::ActRecover, k_rec, sizeof(k_rec));
         bindings.format_primary_kb(qh::ActLayoutCycle, k_tab, sizeof(k_tab));
         bindings.format_primary_kb(qh::ActSummon, k_sum, sizeof(k_sum));
 
-        auto pair_txt = [](const char* a, const char* b, StrBuf& out) {
+        struct KeyCap {
+            char data[48];
+            int len = 0;
+            void clear() { len = 0; data[0] = '\0'; }
+            void puts(const char* s) {
+                if (!s) return;
+                while (*s && len < 46) data[len++] = *s++;
+                data[len] = '\0';
+            }
+        };
+        auto pair_txt = [](const char* a, const char* b, KeyCap& out) {
             out.clear();
             out.puts(a);
             out.puts(" / ");
             out.puts(b);
         };
+        auto triple_txt = [](const char* a, const char* b, const char* c, KeyCap& out) {
+            out.clear();
+            out.puts(a); out.puts(" / "); out.puts(b); out.puts(" / "); out.puts(c);
+        };
         struct HelpRow {
-            StrBuf key;
+            KeyCap key;
             const char* desc;
         };
-        HelpRow rows[7]{};
-        pair_txt(k_up, k_dn, rows[0].key);   rows[0].desc = "Lift up / down";
-        pair_txt(k_yl, k_yr, rows[1].key);   rows[1].desc = "Turn left / right";
+        constexpr int kHelpRows = 10;
+        HelpRow rows[kHelpRows]{};
+        pair_txt(k_up, k_dn, rows[0].key);            rows[0].desc = "Lift up / down";
+        pair_txt(k_yl, k_yr, rows[1].key);            rows[1].desc = "Turn left / right";
         rows[2].key.clear();
         rows[2].key.puts(k_pf); rows[2].key.puts(" "); rows[2].key.puts(k_pb);
         rows[2].key.puts(" "); rows[2].key.puts(k_rl); rows[2].key.puts(" "); rows[2].key.puts(k_rr);
         if (bindings.mouse_cyclic != qh::MouseCyclicMode::Off) rows[2].key.puts(" / Mouse");
         rows[2].desc = "Tilt & fly";
-        pair_txt(k_hov, k_htog, rows[3].key); rows[3].desc = "Hover hold / lock";
-        pair_txt(k_cam, k_snap, rows[4].key); rows[4].desc = "Cab view / center cam";
-        rows[5].key.clear();
-        rows[5].key.puts(k_lgt); rows[5].key.puts(" / "); rows[5].key.puts(k_dor); rows[5].key.puts(" / "); rows[5].key.puts(k_ex);
-        rows[5].desc = "Lights / doors / exit";
-        pair_txt(k_tab, k_sum, rows[6].key); rows[6].desc = "Preset / summon (Esc Controls)";
+        pair_txt(k_hov, k_htog, rows[3].key);         rows[3].desc = "Hover hold / lock";
+        pair_txt(k_ign, k_brk, rows[4].key);          rows[4].desc = "Ignition / rotor brake";
+        pair_txt(k_sas, k_ref, rows[5].key);          rows[5].desc = "SAS-Float / refuel";
+        pair_txt(k_cam, k_snap, rows[6].key);         rows[6].desc = "Cab view / center cam";
+        triple_txt(k_lgt, k_dor, k_wip, rows[7].key); rows[7].desc = "Lights / doors / wipers";
+        pair_txt(k_ex, k_rec, rows[8].key);           rows[8].desc = "Exit / recover heli";
+        pair_txt(k_tab, k_sum, rows[9].key);          rows[9].desc = "Preset / summon (Esc Controls)";
 
-        StrBuf hsb{};
+        KeyCap hsb{};
         hsb.clear();
         hsb.puts("["); hsb.puts(k_hlp); hsb.puts("] Hide");
 
@@ -376,7 +465,7 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
 
         float max_key_w = 0.0f;
         float max_desc_w = 0.0f;
-        for (int r = 0; r < 7; ++r) {
+        for (int r = 0; r < kHelpRows; ++r) {
             max_key_w = qh::maxf(max_key_w, measure_text(ui, rows[r].key.data, fs).x);
             max_desc_w = qh::maxf(max_desc_w, measure_text(ui, rows[r].desc, fs).x);
         }
@@ -388,10 +477,10 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         const float cw = qh::minf(sw - margin * 2.0f, qh::maxf(header_min_w, body_min_w));
 
         const float cy0 = qh::clampf(76.0f * qh::maxf(1.0f, ui_s * 0.88f), 56.0f, 118.0f);
-        const float max_avail_h = qh::maxf(140.0f, ty - cy0 - 12.0f);
+        const float max_avail_h = qh::maxf(160.0f, ty - cy0 - 12.0f);
         const float hdr_h = line_h + 16.0f * ui_s;
-        const float row_h = qh::minf(line_h * 1.32f, (max_avail_h - hdr_h - pad_y) / 7.0f);
-        const float ch = hdr_h + 7.0f * row_h + pad_y * 0.9f;
+        const float row_h = qh::minf(line_h * 1.26f, (max_avail_h - hdr_h - pad_y) / static_cast<float>(kHelpRows));
+        const float ch = hdr_h + static_cast<float>(kHelpRows) * row_h + pad_y * 0.9f;
         const float cx0 = margin;
 
         draw_paper_card(ui, dl, cx0, cy0, cw, ch, kBorder);
@@ -401,7 +490,7 @@ inline void draw_hud(const ImGuiApi& ui, const qh::HeliState& heli, const qh::He
         ui.add_line(dl, {cx0 + pad_x * 0.85f, rule_y}, {cx0 + cw - pad_x * 0.85f, rule_y}, kRule, 1.4f);
 
         float ly = cy0 + hdr_h + 2.0f * ui_s;
-        for (int r = 0; r < 7; ++r) {
+        for (int r = 0; r < kHelpRows; ++r) {
             ui.add_text(dl, {cx0 + pad_x, ly}, kInk, rows[r].key.data, nullptr);
             ui.add_text(dl, {cx0 + desc_rel_x, ly}, kInkMuted, rows[r].desc, nullptr);
             ly += row_h;

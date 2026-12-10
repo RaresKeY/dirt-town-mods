@@ -49,7 +49,11 @@ enum class BindKind : uint8_t {
     PadAxisNeg = 4, // SDL gamepad axis 0..3 (< -deadzone)
     PadAxisPos = 5, // SDL gamepad axis 0..3 (> +deadzone)
     PadTrigger = 6, // SDL gamepad trigger axis 4 (LT) or 5 (RT)
+    PadChordLb = 7, // SDL gamepad LB (btn 9) + secondary button (0..14)
 };
+
+static constexpr uint16_t kPadLbButton = 9u;
+static constexpr uint32_t kPadLbBit = 1u << kPadLbButton;
 
 struct BindSlot {
     BindKind kind = BindKind::None;
@@ -67,6 +71,7 @@ constexpr BindSlot pad_btn(uint16_t btn) { return {BindKind::PadBtn, btn}; }
 constexpr BindSlot pad_axis_neg(uint16_t ax) { return {BindKind::PadAxisNeg, ax}; }
 constexpr BindSlot pad_axis_pos(uint16_t ax) { return {BindKind::PadAxisPos, ax}; }
 constexpr BindSlot pad_trig(uint16_t ax) { return {BindKind::PadTrigger, ax}; }
+constexpr BindSlot pad_chord_lb(uint16_t btn) { return {BindKind::PadChordLb, btn}; }
 
 enum ActionId : uint8_t {
     // Section 0: Flight controls
@@ -314,6 +319,11 @@ inline void format_bind(BindSlot b, char* out, int cap) {
             else if (b.code == 5) sc.puts("RT");
             else { sc.puts("Trig"); sc.put_u32(b.code); }
             return;
+        case BindKind::PadChordLb:
+            sc.puts("LB + ");
+            if (b.code < 15) sc.puts(detail::kPadBtnDisp[b.code]);
+            else { sc.puts("Pad"); sc.put_u32(b.code); }
+            return;
     }
 }
 
@@ -369,6 +379,11 @@ inline void encode_bind(BindSlot b, char* out, int cap) {
             else if (b.code == 5) sc.puts("trig:RT");
             else { sc.puts("trig:"); sc.put_u32(b.code); }
             return;
+        case BindKind::PadChordLb:
+            sc.puts("pad:LB+");
+            if (b.code < 15) sc.puts(detail::kPadBtnTok[b.code]);
+            else sc.put_u32(b.code);
+            return;
     }
 }
 
@@ -407,6 +422,17 @@ inline BindSlot decode_bind(const char* s, size_t n) {
     if (detail::starts_with_range(s, n, "pad:", plen)) {
         const char* sub = s + plen;
         size_t sn = n - plen;
+        size_t lb_p = 0;
+        if (detail::starts_with_range(sub, sn, "LB+", lb_p)) {
+            const char* csub = sub + lb_p;
+            size_t csn = sn - lb_p;
+            for (uint16_t i = 0; i < 15; ++i) {
+                if (detail::ieq_range(csub, csn, detail::kPadBtnTok[i])) return pad_chord_lb(i);
+            }
+            uint16_t cidx = 0;
+            if (detail::parse_u16(csub, csn, cidx) && cidx < 16) return pad_chord_lb(cidx);
+            return kNoBind;
+        }
         for (uint16_t i = 0; i < 15; ++i) {
             if (detail::ieq_range(sub, sn, detail::kPadBtnTok[i])) return pad_btn(i);
         }
@@ -498,30 +524,36 @@ struct HeliBindings {
             actions[i] = ActionBind{};
         }
         // Switches & Systems defaults
-        actions[ActBoardExit].kb[0]   = key_bind(9);    // F
-        actions[ActBoardExit].pad[0]  = pad_btn(3);     // Y
-        actions[ActIgnition].kb[0]    = key_bind(12);   // I
-        actions[ActIgnition].pad[0]   = pad_btn(9);     // LB
-        actions[ActRotorBrake].kb[0]  = key_bind(5);    // B
-        actions[ActHoverHold].kb[0]   = key_bind(44);   // Space
-        actions[ActHoverHold].pad[0]  = pad_btn(0);     // A
-        actions[ActHoverToggle].kb[0] = key_bind(13);   // J
-        actions[ActSasToggle].kb[0]   = key_bind(17);   // N
-        actions[ActSasToggle].pad[0]  = pad_btn(1);     // B
-        actions[ActLights].kb[0]      = key_bind(15);   // L
-        actions[ActLights].pad[0]     = pad_btn(2);     // X
-        actions[ActDoors].kb[0]       = key_bind(18);   // O
-        actions[ActWipers].kb[0]      = key_bind(19);   // P
-        actions[ActRefuel].kb[0]      = key_bind(21);   // R
+        actions[ActBoardExit].kb[0]   = key_bind(9);     // F
+        actions[ActBoardExit].pad[0]  = pad_btn(3);      // Y
+        actions[ActIgnition].kb[0]    = key_bind(12);    // I
+        actions[ActIgnition].pad[0]   = pad_btn(9);      // LB (clean tap)
+        actions[ActRotorBrake].kb[0]  = key_bind(5);     // B
+        actions[ActRotorBrake].pad[0] = pad_chord_lb(1); // LB + B
+        actions[ActHoverHold].kb[0]   = key_bind(44);    // Space
+        actions[ActHoverHold].pad[0]  = pad_btn(0);      // A
+        actions[ActHoverToggle].kb[0] = key_bind(13);    // J
+        actions[ActHoverToggle].pad[0]= pad_btn(7);      // LS click
+        actions[ActSasToggle].kb[0]   = key_bind(17);    // N
+        actions[ActSasToggle].pad[0]  = pad_btn(1);      // B
+        actions[ActLights].kb[0]      = key_bind(15);    // L
+        actions[ActLights].pad[0]     = pad_btn(2);      // X
+        actions[ActDoors].kb[0]       = key_bind(18);    // O
+        actions[ActDoors].pad[0]      = pad_chord_lb(3); // LB + Y
+        actions[ActWipers].kb[0]      = key_bind(19);    // P
+        actions[ActWipers].pad[0]     = pad_chord_lb(2); // LB + X
+        actions[ActRefuel].kb[0]      = key_bind(21);    // R
+        actions[ActRefuel].pad[0]     = pad_chord_lb(0); // LB + A
 
         // Camera & Setup defaults
-        actions[ActCamToggle].kb[0]   = key_bind(6);    // C
-        actions[ActCamToggle].pad[0]  = pad_btn(10);    // RB
-        actions[ActCamSnap].kb[0]     = key_bind(25);   // V
-        actions[ActOrbitUp].pad[0]    = pad_btn(11);    // D-Up
-        actions[ActOrbitDown].pad[0]  = pad_btn(12);    // D-Down
-        actions[ActOrbitLeft].pad[0]  = pad_btn(13);    // D-Left
-        actions[ActOrbitRight].pad[0] = pad_btn(14);    // D-Right
+        actions[ActCamToggle].kb[0]   = key_bind(6);     // C
+        actions[ActCamToggle].pad[0]  = pad_btn(10);     // RB
+        actions[ActCamSnap].kb[0]     = key_bind(25);    // V
+        actions[ActCamSnap].pad[0]    = pad_btn(8);      // RS click
+        actions[ActOrbitUp].pad[0]    = pad_btn(11);     // D-Up
+        actions[ActOrbitDown].pad[0]  = pad_btn(12);     // D-Down
+        actions[ActOrbitLeft].pad[0]  = pad_btn(13);     // D-Left
+        actions[ActOrbitRight].pad[0] = pad_btn(14);     // D-Right
         actions[ActLayoutCycle].kb[0] = key_bind(43);   // Tab
         actions[ActHelpToggle].kb[0]  = key_bind(11);   // H
         actions[ActRecover].kb[0]     = key_bind(42);   // Backspace
@@ -632,11 +664,34 @@ struct HeliBindings {
                (b.kb[1].kind == BindKind::MouseBtn && b.kb[1].code == btn);
     }
 
-    bool action_matches_pad_btn(ActionId id, uint32_t pressed_mask) const {
+    bool has_any_lb_chord() const {
+        for (int a = 0; a < ActionCount; ++a) {
+            for (int s = 0; s < 2; ++s) {
+                if (actions[a].pad[s].kind == BindKind::PadChordLb) return true;
+            }
+        }
+        return false;
+    }
+
+    bool action_matches_pad_btn(ActionId id, uint32_t pressed_mask,
+                                uint32_t held_mask = 0u, uint32_t lb_tap_mask = 0u) const {
         const auto& b = actions[id];
+        const bool lb_held = (held_mask & kPadLbBit) != 0u;
         for (int s = 0; s < 2; ++s) {
-            if (b.pad[s].kind == BindKind::PadBtn && b.pad[s].code < 32u) {
-                if ((pressed_mask & (1u << b.pad[s].code)) != 0u) return true;
+            const BindSlot sl = b.pad[s];
+            if (sl.kind == BindKind::PadChordLb && sl.code < 32u) {
+                if (lb_held && (pressed_mask & (1u << sl.code)) != 0u) return true;
+            } else if (sl.kind == BindKind::PadBtn && sl.code < 32u) {
+                if (sl.code == kPadLbButton) {
+                    // When caller tracks LB hold/tap (held_mask or lb_tap_mask supplied), defer plain LB
+                    // until clean release so LB+button chords and LB+RS camera orbit never misfire ignition.
+                    if (lb_held) continue;
+                    const uint32_t src = (lb_tap_mask != 0u) ? lb_tap_mask : pressed_mask;
+                    if ((src & kPadLbBit) != 0u) return true;
+                } else {
+                    if (lb_held) continue;
+                    if ((pressed_mask & (1u << sl.code)) != 0u) return true;
+                }
             }
         }
         return false;
@@ -644,13 +699,17 @@ struct HeliBindings {
 
     bool eval_slot_held(BindSlot sl, const bool* kbd, int kcount, uint32_t mouse_mask,
                         const float axes[6], uint32_t pad_btn_mask) const {
+        const bool lb_held = (pad_btn_mask & kPadLbBit) != 0u;
         switch (sl.kind) {
             case BindKind::Key:
                 return kbd && sl.code < static_cast<uint32_t>(kcount) && kbd[sl.code];
             case BindKind::MouseBtn:
                 return sl.code >= 1 && sl.code <= 8 && (mouse_mask & (1u << (sl.code - 1u))) != 0u;
             case BindKind::PadBtn:
+                if (lb_held && sl.code != kPadLbButton) return false;
                 return sl.code < 32 && (pad_btn_mask & (1u << sl.code)) != 0u;
+            case BindKind::PadChordLb:
+                return lb_held && sl.code < 32 && sl.code != kPadLbButton && (pad_btn_mask & (1u << sl.code)) != 0u;
             case BindKind::PadAxisNeg:
                 return axes && sl.code < 4 && axes[sl.code] < -0.5f;
             case BindKind::PadAxisPos:
@@ -666,6 +725,7 @@ struct HeliBindings {
                              const float axes[6], uint32_t pad_btn_mask) const {
         float best = 0.0f;
         const auto& ab = actions[id];
+        const bool lb_held = (pad_btn_mask & kPadLbBit) != 0u;
         for (int pass = 0; pass < 4; ++pass) {
             BindSlot sl = (pass < 2) ? ab.kb[pass] : ab.pad[pass - 2];
             float v = 0.0f;
@@ -677,7 +737,10 @@ struct HeliBindings {
                     if (sl.code >= 1 && sl.code <= 8 && (mouse_mask & (1u << (sl.code - 1u))) != 0u) v = 1.0f;
                     break;
                 case BindKind::PadBtn:
-                    if (sl.code < 32 && (pad_btn_mask & (1u << sl.code)) != 0u) v = 1.0f;
+                    if ((!lb_held || sl.code == kPadLbButton) && sl.code < 32 && (pad_btn_mask & (1u << sl.code)) != 0u) v = 1.0f;
+                    break;
+                case BindKind::PadChordLb:
+                    if (lb_held && sl.code < 32 && sl.code != kPadLbButton && (pad_btn_mask & (1u << sl.code)) != 0u) v = 1.0f;
                     break;
                 case BindKind::PadAxisNeg:
                     if (axes && sl.code < 4 && axes[sl.code] < -0.10f) v = clampf(-axes[sl.code], 0.0f, 1.0f);

@@ -294,27 +294,35 @@ struct AvatarLookupOffsets {
     uint32_t walker_stride;
 };
 
-// Bounds-checked libstdc++ std::deque<Walker> + slot_table [begin, end) lookup for 8p and 16p sessions.
-inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets& off) {
+struct WalkerSlotMatch {
+    void* walker = nullptr;
+    uint32_t machine_idx = 0xFFFFFFFFu;
+};
+
+// Bounds-checked libstdc++ std::deque<Walker> + slot_table [begin, end) lookup for any player slot (8p and 16p).
+inline WalkerSlotMatch safe_find_avatar_for_slot(const void* world, const AvatarLookupOffsets& off, int32_t target_slot) {
+    WalkerSlotMatch none{};
     if (!is_aligned_user_ptr(world, 8u) || off.off_world_walker_pool == 0u || off.walker_stride < 64u) {
-        return nullptr;
+        return none;
+    }
+    if (target_slot < 0 || target_slot >= 64) {
+        return none;
     }
     const auto* w = static_cast<const uint8_t*>(world);
     const auto* dq = *reinterpret_cast<const uint8_t* const*>(w + off.off_world_walker_pool);
     const auto* slot_beg = *reinterpret_cast<const int32_t* const*>(w + off.off_world_slot_table);
     const auto* slot_end = *reinterpret_cast<const int32_t* const*>(w + off.off_world_slot_table + 8u);
     const size_t first_walker = *reinterpret_cast<const size_t*>(w + off.off_world_first_walker);
-    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + off.off_world_local_slot);
 
     if (!is_aligned_user_ptr(dq, 8u) || !is_aligned_user_ptr(slot_beg, 4u) || !is_aligned_user_ptr(slot_end, 4u)) {
-        return nullptr;
+        return none;
     }
-    if (slot_end <= slot_beg || local_slot < 0 || local_slot >= 64) {
-        return nullptr;
+    if (slot_end <= slot_beg) {
+        return none;
     }
     const size_t slot_count = static_cast<size_t>(slot_end - slot_beg);
     if (slot_count == 0u || slot_count > 4096u || first_walker >= slot_count) {
-        return nullptr;
+        return none;
     }
 
     const auto* map_ptr = *reinterpret_cast<void* const* const*>(dq + 0x00u);
@@ -329,36 +337,36 @@ inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets
     void* const* const f_node = *reinterpret_cast<void* const* const*>(dq + 0x48u);
 
     if (!is_aligned_user_ptr(map_ptr, 8u) || map_size == 0u || map_size > 65536u) {
-        return nullptr;
+        return none;
     }
     if (!is_aligned_user_ptr(s_node, 8u) || !is_aligned_user_ptr(f_node, 8u)) {
-        return nullptr;
+        return none;
     }
     if (s_node < map_ptr || f_node < s_node || f_node >= map_ptr + map_size) {
-        return nullptr;
+        return none;
     }
     if (!is_canonical_user_ptr(reinterpret_cast<const void*>(s_first))
         || !is_canonical_user_ptr(reinterpret_cast<const void*>(s_cur))
         || !is_canonical_user_ptr(reinterpret_cast<const void*>(f_first))
         || !is_canonical_user_ptr(reinterpret_cast<const void*>(f_cur))) {
-        return nullptr;
+        return none;
     }
     if (s_cur < s_first || s_last < s_cur || f_cur < f_first || f_last < f_cur) {
-        return nullptr;
+        return none;
     }
 
     const size_t stride = off.walker_stride;
     const size_t buf_elems = (s_last > s_first) ? ((s_last - s_first) / stride) : 0u;
     if (buf_elems == 0u || buf_elems > 64u) {
-        return nullptr;
+        return none;
     }
 
     const size_t node_span = static_cast<size_t>(f_node - s_node);
     if (node_span > 512u) {
-        return nullptr;
+        return none;
     }
     if (node_span == 0u && f_cur <= s_cur) {
-        return nullptr;
+        return none;
     }
     const size_t count = (node_span == 0u)
         ? static_cast<size_t>((f_cur - s_cur) / stride)
@@ -366,25 +374,33 @@ inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets
            + static_cast<size_t>((f_cur - f_first) / stride)
            + static_cast<size_t>((s_last - s_cur) / stride));
     if (count == 0u || count > 512u) {
-        return nullptr;
+        return none;
     }
 
     const size_t max_scan = (first_walker + count <= slot_count) ? count : (slot_count - first_walker);
     const size_t start_off = static_cast<size_t>((s_cur - s_first) / stride);
 
     for (size_t i = 0u; i < max_scan; ++i) {
-        if (slot_beg[first_walker + i] == local_slot) {
+        if (slot_beg[first_walker + i] == target_slot) {
             const size_t elem_off = start_off + i;
             const size_t node_off = elem_off / buf_elems;
             const size_t in_node = elem_off % buf_elems;
-            if (node_off > node_span) return nullptr;
+            if (node_off > node_span) return none;
             uint8_t* base = static_cast<uint8_t*>(s_node[node_off]);
-            if (!is_aligned_user_ptr(base, 8u)) return nullptr;
+            if (!is_aligned_user_ptr(base, 8u)) return none;
             void* walker = base + in_node * stride;
-            return is_aligned_user_ptr(walker, 8u) ? walker : nullptr;
+            if (!is_aligned_user_ptr(walker, 8u)) return none;
+            return {walker, static_cast<uint32_t>(first_walker + i)};
         }
     }
-    return nullptr;
+    return none;
+}
+
+inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets& off) {
+    if (!is_aligned_user_ptr(world, 8u)) return nullptr;
+    const auto* w = static_cast<const uint8_t*>(world);
+    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + off.off_world_local_slot);
+    return safe_find_avatar_for_slot(world, off, local_slot).walker;
 }
 
 } // namespace qh_assets

@@ -4,6 +4,7 @@
  * Targets Steam App 5275590, Builds 27184849 & 27140130 (stock dirttown.exe SHA-256 verified at load).
  */
 
+#include "dt_heavy_shaders_api.h"
 #include "dt_mod_api.h"
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_framework_api.h"
@@ -81,6 +82,7 @@ void* memmove(void* dst, const void* src, size_t n) {
 
 // Direct Win32 kernel32 imports
 __declspec(dllimport) int32_t __stdcall DisableThreadLibraryCalls(void*);
+__declspec(dllimport) void* __stdcall GetModuleHandleA(const char*);
 __declspec(dllimport) uint32_t __stdcall GetModuleFileNameA(void*, char*, uint32_t);
 __declspec(dllimport) void* __stdcall CreateFileA(const char*, uint32_t, uint32_t, void*, uint32_t, uint32_t, void*);
 __declspec(dllimport) uint32_t __stdcall GetFileSize(void*, uint32_t*);
@@ -162,6 +164,8 @@ struct Qh400BuildTable {
     uint32_t off_world_machines;
     uint32_t off_world_active_machine;
     uint32_t off_world_control_mode;
+    uint32_t off_world_fp_machine;
+    uint32_t off_world_machine_active;
     uint32_t off_world_local_slot;
     uint32_t off_world_slot_table;
     uint32_t walker_stride;
@@ -210,7 +214,7 @@ constexpr Qh400BuildTable kBuild27184849 = {
     0x1251010u, 0x1245410u, 0x12459ABu, 0x1245A40u, 0x1245E3Au,
     0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u,
     0x1251740u, 0x19550u,
-    0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x153B4u, 0x153B8u, 0x6F80u,
+    0x48C0u, 0x12010u, 0x14E10u, 0x14EE0u, 0x152ECu, 0x152F0u, 0x15300u, 0x15508u, 0x153B4u, 0x153B8u, 0x6F80u,
     0xDA0u, 0xE80u, 0xF40u, 0x48u,
     0x10E70u, 0xBE0u,
     0x2FAB00u, 0x2FC3C0u, 0x2FCF70u, 0x302580u, 0x308BC0u, 0x3040D0u,
@@ -235,7 +239,7 @@ constexpr Qh400BuildTable kBuild27140130 = {
     0x11E68D0u, 0x11DAE20u, 0x11DB3BEu, 0x11DB458u, 0x11DB85Cu,
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u,
     0x11E7028u, 0x19520u,
-    0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15134u, 0x15138u, 0x6F60u,
+    0x4890u, 0x11DD0u, 0x14B90u, 0x14C60u, 0x1506Cu, 0x15070u, 0x15080u, 0x15288u, 0x15134u, 0x15138u, 0x6F60u,
     0xD80u, 0xE60u, 0xF20u, 0x0u,
     0x10CD0u, 0xBC0u,
     0x2DD580u, 0x2DEE40u, 0x2DF9F0u, 0x2E5000u, 0x2EB640u, 0x2E6B50u,
@@ -329,6 +333,7 @@ using SdlPollEventFn = bool (WIN_ABI *)(void*);
 using SdlGetKbdStateFn = const bool* (WIN_ABI *)(int*);
 using SdlGetGamepadsFn = uint32_t* (WIN_ABI *)(int*);
 using SdlOpenGamepadFn = void* (WIN_ABI *)(uint32_t);
+using SdlCloseGamepadFn = void (WIN_ABI *)(void*);
 using SdlGetGamepadAxisFn = int16_t (WIN_ABI *)(void*, int);
 using SdlGetGamepadBtnFn = bool (WIN_ABI *)(void*, int);
 using SdlOpenAudioStreamFn = void* (WIN_ABI *)(uint32_t, const SdlAudioSpec*, void*, void*);
@@ -461,7 +466,21 @@ void* g_orig_avatar_draw_prep = nullptr;
 void* g_orig_avatar_tool_draw_prep = nullptr;
 void* g_orig_avatar_pose_prep = nullptr;
 void* g_orig_avatar_world_step = nullptr;
-void* g_heli_pose_machine_override = nullptr;
+struct SeatedPoseBinding {
+    void* walker = nullptr;
+    uint32_t machine_idx = 0xFFFFFFFFu;
+    uint32_t heli_slot = 0u;
+    int32_t seat_idx = 0;
+    int32_t player_slot = -1;
+    void** orig_vtable = nullptr;
+    int32_t saved_riding = -1;
+    uint8_t saved_active = 0u;
+    bool vtable_swapped = false;
+};
+constexpr uint32_t kMaxSeatedCrew = qh_pool::kMaxHelis * 2u;
+SeatedPoseBinding g_active_pose_crew[kMaxSeatedCrew]{};
+uint32_t g_active_pose_crew_count = 0u;
+SeatedPoseBinding g_draw_prep_crew[kMaxSeatedCrew]{};
 MachineGetSeatPoseFn g_orig_machine_get_seat_pose = nullptr;
 void** g_heli_orig_machine_vtable = nullptr;
 void* g_heli_machine_vtable[64]{};
@@ -497,8 +516,8 @@ ExeAlignedAllocFn g_exe_aligned_alloc = nullptr;
 ExeAlignedFreeFn g_exe_aligned_free = nullptr;
 
 // Shared permanent Jolt shapes (refcount = 1 for plugin lifetime)
-void* g_heli_jolt_shape = nullptr; // Layer 2 solid compound (4 skids + belly + cabin)
-void* g_heli_walk_shape = nullptr; // Layer 8 walkable deck (skid_step_l)
+void* g_heli_jolt_shape = nullptr; // Layer 2 solid compound (skids + belly + cabin + roof + tail boom + fin)
+void* g_heli_walk_shape = nullptr; // Layer 8 walkable decks (skid_step_l + skid_step_r)
 
 // Inter-mod service bindings (optional; zero impact when absent)
 const DtVehicleFrameworkApi* g_vf_api = nullptr;
@@ -545,6 +564,7 @@ float read_engine_fixed_dt() {
 
 SdlGetGamepadsFn g_sdl_get_gamepads = nullptr;
 SdlOpenGamepadFn g_sdl_open_gamepad = nullptr;
+SdlCloseGamepadFn g_sdl_close_gamepad = nullptr;
 SdlGetGamepadAxisFn g_sdl_get_gp_axis = nullptr;
 SdlGetGamepadBtnFn g_sdl_get_gp_btn = nullptr;
 SdlOpenAudioStreamFn g_sdl_open_audio = nullptr;
@@ -583,8 +603,11 @@ void* g_asset_thread = nullptr;
 bool g_audio_attempted = false;
 void* g_audio_stream = nullptr;
 void* g_gamepad = nullptr;
+uint32_t g_gamepad_id = 0u;
 uint32_t g_gp_scan_counter = 0;
 uint32_t g_prev_gp_buttons = 0;
+bool g_pad_lb_used_as_mod = false;
+bool g_capture_lb_pending = false;
 bool g_logged_first_render = false;
 void* g_owned_allocs[16]{};
 size_t g_owned_alloc_count = 0u;
@@ -607,6 +630,9 @@ struct PendingAudioLatch {
     bool trig_start = false;
     bool trig_stop = false;
     bool trig_strike = false;
+    bool trig_switch = false;
+    bool trig_door = false;
+    bool trig_wiper = false;
     float touchdown_speed = 0.0f;
     float strike_intensity = 0.0f;
 };
@@ -1202,18 +1228,15 @@ qh::ObstacleHit query_world_obstacle_cb(const qh::Vec3d& origin, const qh::Vec3&
     const qh::Vec3 ndir = qh::normalize(dir);
 
     // 1) Jolt narrow-phase raycast against static buildings/trees/rocks/walls & stock vehicles (excludes terrain heightfield & self!)
+    // Uses a fast 5-step binary search (~3.1% interval precision, max 6 probes on hit, 1 on clear-air miss).
     if (ctx->physics && g_phys_raycast_world) {
         static const DtRawVec<uint32_t> kEmptyBodies{nullptr, nullptr, nullptr};
         const double orig_d4[4] = {origin.x, origin.y, origin.z, 0.0};
         const float dir_f4[4] = {ndir.x, ndir.y, ndir.z, 0.0f};
-        if (g_phys_raycast_world(ctx->physics, orig_d4, dir_f4, max_dist, &kEmptyBodies, ctx->self_jolt_body) != 0u) {
-            // Single refinement probe distinguishes deep inner-disc strikes from outer grazes
-            const bool inner = g_phys_raycast_world(
-                ctx->physics, orig_d4, dir_f4, max_dist * 0.62f, &kEmptyBodies, ctx->self_jolt_body) != 0u;
-            out.hit = true;
-            out.fraction = inner ? 0.35f : 0.78f;
-            out.normal = -ndir;
-        }
+        auto probe_hits = [&](float dist) -> bool {
+            return g_phys_raycast_world(ctx->physics, orig_d4, dir_f4, dist, &kEmptyBodies, ctx->self_jolt_body) != 0u;
+        };
+        out = qh::refine_obstacle_ray_fraction(probe_hits, max_dist, ndir);
     }
 
     // 2) Airframe-to-airframe separation against other active helicopters in the 16-slot co-op pool
@@ -1372,6 +1395,18 @@ bool is_flight_scancode(uint32_t sc) {
     return g_bindings.masks_scancode(sc);
 }
 
+void close_active_gamepad() {
+    if (g_gamepad && g_sdl_close_gamepad) {
+        g_sdl_close_gamepad(g_gamepad);
+    }
+    g_gamepad = nullptr;
+    g_gamepad_id = 0u;
+    g_prev_gp_buttons = 0u;
+    g_live_pad_buttons = 0u;
+    g_pad_lb_used_as_mod = false;
+    g_capture_lb_pending = false;
+}
+
 void sample_gamepad_state() {
     g_live_pad_buttons = 0u;
     for (int i = 0; i < 6; ++i) g_live_pad_axes[i] = 0.0f;
@@ -1380,7 +1415,10 @@ void sample_gamepad_state() {
         int count = 0;
         uint32_t* ids = g_sdl_get_gamepads(&count);
         if (ids) {
-            if (count > 0) g_gamepad = g_sdl_open_gamepad(ids[0]);
+            if (count > 0) {
+                g_gamepad = g_sdl_open_gamepad(ids[0]);
+                g_gamepad_id = g_gamepad ? ids[0] : 0u;
+            }
             sdl_free(ids);
         }
     }
@@ -1405,24 +1443,40 @@ void sample_gamepad_state() {
 }
 
 void process_gamepad_capture() {
-    if (!g_ctrl_ui.capture.active) return;
+    if (!g_ctrl_ui.capture.active) {
+        g_capture_lb_pending = false;
+        return;
+    }
     if (g_ctrl_ui.capture.debounce_frames > 0) {
         --g_ctrl_ui.capture.debounce_frames;
         for (int i = 0; i < 6; ++i) g_ctrl_ui.capture.prev_pad_axes[i] = g_live_pad_axes[i];
         g_prev_gp_buttons = g_live_pad_buttons;
+        g_capture_lb_pending = false;
         return;
     }
     if (g_ctrl_ui.capture.column != 1) return;
 
-    uint32_t pressed = g_live_pad_buttons & ~g_prev_gp_buttons;
+    const uint32_t pressed = g_live_pad_buttons & ~g_prev_gp_buttons;
+    const uint32_t released = g_prev_gp_buttons & ~g_live_pad_buttons;
+    const bool lb_held = (g_live_pad_buttons & qh::kPadLbBit) != 0u;
     g_prev_gp_buttons = g_live_pad_buttons;
 
     qh::BindSlot captured = qh::kNoBind;
+    if ((pressed & qh::kPadLbBit) != 0u) {
+        g_capture_lb_pending = true;
+    }
     for (int b = 0; b < 15; ++b) {
+        if (b == static_cast<int>(qh::kPadLbButton)) continue;
         if ((pressed & (1u << b)) != 0u) {
-            captured = qh::pad_btn(static_cast<uint16_t>(b));
+            captured = lb_held ? qh::pad_chord_lb(static_cast<uint16_t>(b))
+                               : qh::pad_btn(static_cast<uint16_t>(b));
+            g_capture_lb_pending = false;
             break;
         }
+    }
+    if (captured.is_empty() && g_capture_lb_pending && (released & qh::kPadLbBit) != 0u) {
+        captured = qh::pad_btn(qh::kPadLbButton);
+        g_capture_lb_pending = false;
     }
     if (captured.is_empty()) {
         for (int ax = 4; ax <= 5; ++ax) {
@@ -1449,33 +1503,50 @@ void process_gamepad_capture() {
     if (!captured.is_empty() && g_ctrl_ui.capture.action < qh::ActionCount && g_ctrl_ui.capture.slot < 2) {
         g_bindings.set_pad_bind(g_ctrl_ui.capture.action, g_ctrl_ui.capture.slot, captured);
         g_ctrl_ui.capture.active = false;
+        g_capture_lb_pending = false;
         save_config();
     }
 }
 
 void poll_gamepad_triggers() {
     sample_gamepad_state();
-    uint32_t pressed = g_live_pad_buttons & ~g_prev_gp_buttons;
+    const uint32_t pressed = g_live_pad_buttons & ~g_prev_gp_buttons;
+    const uint32_t released = g_prev_gp_buttons & ~g_live_pad_buttons;
     g_prev_gp_buttons = g_live_pad_buttons;
 
-    if (pressed == 0u) return;
+    if ((pressed & qh::kPadLbBit) != 0u) {
+        g_pad_lb_used_as_mod = false;
+    }
+    if ((g_live_pad_buttons & qh::kPadLbBit) != 0u) {
+        const bool rs_moved = (qh::absf(g_live_pad_axes[2]) > 0.14f || qh::absf(g_live_pad_axes[3]) > 0.14f);
+        const bool any_other_btn = (g_live_pad_buttons & ~qh::kPadLbBit) != 0u;
+        if (rs_moved || any_other_btn) {
+            g_pad_lb_used_as_mod = true;
+        }
+    }
+    const uint32_t lb_tap = ((released & qh::kPadLbBit) != 0u && !g_pad_lb_used_as_mod) ? qh::kPadLbBit : 0u;
+    if ((released & qh::kPadLbBit) != 0u) {
+        g_pad_lb_used_as_mod = false;
+    }
+
+    if (pressed == 0u && lb_tap == 0u) return;
     const bool in_heli = local_in_heli();
-    if (g_bindings.action_matches_pad_btn(qh::ActBoardExit, pressed)
+    if (g_bindings.action_matches_pad_btn(qh::ActBoardExit, pressed, g_live_pad_buttons, lb_tap)
         && (in_heli || can_board_heli_now())) {
         g_edges.act[qh::ActBoardExit] = true;
     }
-    if (g_bindings.action_matches_pad_btn(qh::ActDoors, pressed)
+    if (g_bindings.action_matches_pad_btn(qh::ActDoors, pressed, g_live_pad_buttons, lb_tap)
         && (in_heli || can_board_heli_now())) {
         g_edges.act[qh::ActDoors] = true;
     }
-    if (g_bindings.action_matches_pad_btn(qh::ActSummon, pressed)) {
+    if (g_bindings.action_matches_pad_btn(qh::ActSummon, pressed, g_live_pad_buttons, lb_tap)) {
         g_edges.act[qh::ActSummon] = true;
     }
     if (!in_heli) return;
     for (int a = 0; a < qh::ActionCount; ++a) {
         if (!qh::kActionDefs[a].edge_action) continue;
         if (a == qh::ActBoardExit || a == qh::ActDoors || a == qh::ActSummon) continue;
-        if (g_bindings.action_matches_pad_btn(static_cast<qh::ActionId>(a), pressed)) {
+        if (g_bindings.action_matches_pad_btn(static_cast<qh::ActionId>(a), pressed, g_live_pad_buttons, lb_tap)) {
             g_edges.act[a] = true;
         }
     }
@@ -1495,19 +1566,90 @@ void suppress_local_walker_vis(void* av) {
     *reinterpret_cast<int32_t*>(p + 0x14ECu) = 0;
 }
 
+// Collect all seated QH-400 crew members (local + remote MP pilots & co-pilots across all 16 pool slots).
+// Resolves each player's own Walker* and its machine_idx in world->machines[] via hardened 16p deque lookup.
+uint32_t collect_seated_pose_crew(void* world, SeatedPoseBinding* out_list, uint32_t max_count, int32_t& out_local_idx) {
+    out_local_idx = -1;
+    if (!world || !out_list || max_count == 0u || !g_build) return 0u;
+
+    const auto* wbytes = static_cast<const uint8_t*>(world);
+    auto* const m_begin = *reinterpret_cast<void* const* const*>(wbytes + g_build->off_world_machines);
+    auto* const m_end = *reinterpret_cast<void* const* const*>(wbytes + g_build->off_world_machines + 8u);
+    if (!qh_assets::is_aligned_user_ptr(m_begin, 8u) || !qh_assets::is_aligned_user_ptr(m_end, 8u) || m_end <= m_begin) {
+        return 0u;
+    }
+    const size_t machine_count = static_cast<size_t>(m_end - m_begin);
+    if (machine_count == 0u || machine_count > 4096u) return 0u;
+
+    const int32_t local_slot = read_local_player_slot(world);
+    const qh_assets::AvatarLookupOffsets off{
+        g_build->off_world_walker_pool,
+        g_build->off_world_slot_table,
+        g_build->off_world_first_walker,
+        g_build->off_world_local_slot,
+        g_build->walker_stride,
+    };
+
+    uint32_t count = 0u;
+    for (uint32_t si = 0u; si < qh_pool::kMaxHelis && count < max_count; ++si) {
+        const auto& s = g_pool.slots[si];
+        if (!s.active || !s.heli.spawned) continue;
+        for (int32_t seat = 0; seat < 2 && count < max_count; ++seat) {
+            int32_t pslot = s.seat_occupants[seat];
+            if (pslot < 0 && s.heli.occupied && s.heli.local_seat == seat
+                && static_cast<int32_t>(si) == g_pool.occupied_slot) {
+                pslot = local_slot;
+            }
+            if (pslot < 0) continue;
+
+            const qh_assets::WalkerSlotMatch match = qh_assets::safe_find_avatar_for_slot(world, off, pslot);
+            if (!match.walker || match.machine_idx >= machine_count) continue;
+            if (m_begin[match.machine_idx] != match.walker) continue;
+
+            bool duplicate = false;
+            for (uint32_t k = 0u; k < count; ++k) {
+                if (out_list[k].walker == match.walker) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+
+            void** vt = *reinterpret_cast<void***>(match.walker);
+            if (!qh_assets::is_aligned_user_ptr(vt, 8u)) continue;
+
+            auto& b = out_list[count];
+            b = {};
+            b.walker = match.walker;
+            b.machine_idx = match.machine_idx;
+            b.heli_slot = si;
+            b.seat_idx = seat;
+            b.player_slot = pslot;
+            b.orig_vtable = vt;
+            if (pslot == local_slot) {
+                out_local_idx = static_cast<int32_t>(count);
+            }
+            ++count;
+        }
+    }
+    return count;
+}
+
 void WIN_ABI hook_avatar_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_draw_prep);
-    const bool in_heli = local_in_heli();
-    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
-    int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (in_heli && world)
+    int32_t local_idx = -1;
+    const uint32_t crew_n = world ? collect_seated_pose_crew(world, g_draw_prep_crew, kMaxSeatedCrew, local_idx) : 0u;
+    int32_t* mode_ptr = (local_idx >= 0 && world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
-    int32_t saved_riding = -1;
     int32_t saved_mode = 2;
-    if (riding_ptr) {
-        saved_riding = *riding_ptr;
-        if (saved_riding < 0) *riding_ptr = 0;
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        auto* riding_ptr = reinterpret_cast<int32_t*>(
+            static_cast<uint8_t*>(g_draw_prep_crew[i].walker) + g_build->off_avatar_riding);
+        g_draw_prep_crew[i].saved_riding = *riding_ptr;
+        if (g_draw_prep_crew[i].saved_riding < 0) {
+            *riding_ptr = static_cast<int32_t>(g_draw_prep_crew[i].machine_idx);
+        }
     }
     if (mode_ptr) {
         saved_mode = *mode_ptr;
@@ -1515,88 +1657,145 @@ void WIN_ABI hook_avatar_draw_prep(void* world) {
     }
     if (orig) orig(world);
     if (mode_ptr) *mode_ptr = saved_mode;
-    if (riding_ptr) *riding_ptr = saved_riding;
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        auto* riding_ptr = reinterpret_cast<int32_t*>(
+            static_cast<uint8_t*>(g_draw_prep_crew[i].walker) + g_build->off_avatar_riding);
+        *riding_ptr = g_draw_prep_crew[i].saved_riding;
+    }
 }
 
 void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_tool_draw_prep);
-    const bool in_heli = local_in_heli();
-    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
-    int32_t* riding_ptr = av ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (in_heli && world)
+    int32_t local_idx = -1;
+    const uint32_t crew_n = world ? collect_seated_pose_crew(world, g_draw_prep_crew, kMaxSeatedCrew, local_idx) : 0u;
+    int32_t* mode_ptr = (local_idx >= 0 && world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
-    int32_t saved_riding = -1;
     int32_t saved_mode = 2;
-    if (riding_ptr) {
-        saved_riding = *riding_ptr;
-        if (saved_riding < 0) *riding_ptr = 0;
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        auto* riding_ptr = reinterpret_cast<int32_t*>(
+            static_cast<uint8_t*>(g_draw_prep_crew[i].walker) + g_build->off_avatar_riding);
+        g_draw_prep_crew[i].saved_riding = *riding_ptr;
+        if (g_draw_prep_crew[i].saved_riding < 0) {
+            *riding_ptr = static_cast<int32_t>(g_draw_prep_crew[i].machine_idx);
+        }
     }
     if (mode_ptr) {
         saved_mode = *mode_ptr;
         if (saved_mode == 2) *mode_ptr = 1;
     }
     if (orig) orig(world);
-    if (in_heli && av) {
-        suppress_local_walker_vis(av);
+    // Clear only held hand-tool visibility (never hides seated pilot body/arms in 1st-person cab view).
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        suppress_local_walker_vis(g_draw_prep_crew[i].walker);
     }
     if (mode_ptr) *mode_ptr = saved_mode;
-    if (riding_ptr) *riding_ptr = saved_riding;
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        auto* riding_ptr = reinterpret_cast<int32_t*>(
+            static_cast<uint8_t*>(g_draw_prep_crew[i].walker) + g_build->off_avatar_riding);
+        *riding_ptr = g_draw_prep_crew[i].saved_riding;
+    }
 }
 
 uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, qh_pose::DtSeatPoseOut* out) {
-    qh_pool::HeliSlot* occ = g_pool.occupied();
-    if (occ && machine && machine == g_heli_pose_machine_override && out) {
-        qh_pose::build_heli_seat_pose(occ->heli, occ->heli.local_seat, *out);
-        return 1u;
+    if (machine && out) {
+        for (uint32_t i = 0u; i < g_active_pose_crew_count; ++i) {
+            const auto& e = g_active_pose_crew[i];
+            if (e.walker == machine && e.heli_slot < qh_pool::kMaxHelis) {
+                const auto& s = g_pool.slots[e.heli_slot];
+                if (s.active && s.heli.spawned) {
+                    qh_pose::build_heli_seat_pose(s.heli, e.seat_idx, *out);
+                    return 1u;
+                }
+            }
+        }
     }
     return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
 }
 
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
-    const bool in_heli = local_in_heli();
-    void* av = (in_heli && world) ? find_local_avatar(world) : nullptr;
-    void* m0 = nullptr;
-    if (av) {
-        const auto* wbytes = static_cast<const uint8_t*>(world);
-        const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
-        const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
-        if (mbeg != 0u && mend > mbeg) {
-            m0 = *reinterpret_cast<void* const*>(mbeg);
-        }
-    }
-    if (!av || !m0) {
+    if (!world || !g_build) {
         if (orig) orig(world);
         return;
     }
 
-    int32_t* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding);
-    int32_t* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
-    const int32_t saved_riding = *riding_ptr;
-    const int32_t saved_mode = *mode_ptr;
-    if (saved_riding < 0) *riding_ptr = 0;
-    if (saved_mode == 2) *mode_ptr = 1;
-
-    void** orig_vt = *reinterpret_cast<void***>(m0);
-    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
-    if (orig_vt && orig_vt != g_heli_machine_vtable) {
-        if (g_heli_orig_machine_vtable != orig_vt) {
-            for (size_t i = 0; i < 64u; ++i) g_heli_machine_vtable[i] = orig_vt[i];
-            g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
-            g_heli_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
-            g_heli_orig_machine_vtable = orig_vt;
-        }
-        *reinterpret_cast<void***>(m0) = g_heli_machine_vtable;
-        g_heli_pose_machine_override = m0;
+    int32_t local_idx = -1;
+    const uint32_t crew_n = collect_seated_pose_crew(world, g_active_pose_crew, kMaxSeatedCrew, local_idx);
+    if (crew_n == 0u) {
+        if (orig) orig(world);
+        return;
     }
 
-    if (orig) orig(world);
+    auto* wbytes = static_cast<uint8_t*>(world);
+    auto* active_beg = *reinterpret_cast<uint8_t**>(wbytes + g_build->off_world_machine_active);
+    auto* active_end = *reinterpret_cast<uint8_t**>(wbytes + g_build->off_world_machine_active + 8u);
+    const size_t active_cnt = (qh_assets::is_canonical_user_ptr(active_beg)
+                               && qh_assets::is_canonical_user_ptr(active_end)
+                               && active_end > active_beg)
+        ? static_cast<size_t>(active_end - active_beg)
+        : 0u;
 
-    g_heli_pose_machine_override = nullptr;
-    if (orig_vt) *reinterpret_cast<void***>(m0) = orig_vt;
-    *mode_ptr = saved_mode;
-    *riding_ptr = saved_riding;
+    int32_t* mode_ptr = reinterpret_cast<int32_t*>(wbytes + g_build->off_world_control_mode);
+    int32_t* fp_ptr = reinterpret_cast<int32_t*>(wbytes + g_build->off_world_fp_machine);
+    const int32_t saved_mode = *mode_ptr;
+    const int32_t saved_fp = *fp_ptr;
+
+    if (local_idx >= 0) {
+        const auto& le = g_active_pose_crew[local_idx];
+        const bool local_cab_camera = (le.heli_slot < qh_pool::kMaxHelis)
+            && g_pool.slots[le.heli_slot].heli.cab_camera;
+        if (saved_mode == 2) *mode_ptr = 1;
+        // Native head-only 1st-person hide: hides ONLY the local pilot/co-pilot head in cab view
+        // while keeping hands/arms on cyclic & collective visible and keeping all remote crew heads visible!
+        *fp_ptr = local_cab_camera ? static_cast<int32_t>(le.machine_idx + 1u) : 0;
+    }
+
+    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        auto& e = g_active_pose_crew[i];
+        auto* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding);
+        e.saved_riding = *riding_ptr;
+        if (e.saved_riding < 0) {
+            *riding_ptr = static_cast<int32_t>(e.machine_idx);
+        }
+        if (e.machine_idx < active_cnt) {
+            e.saved_active = active_beg[e.machine_idx];
+            active_beg[e.machine_idx] = 1u;
+        }
+        if (e.orig_vtable && e.orig_vtable != g_heli_machine_vtable) {
+            if (g_heli_orig_machine_vtable == nullptr) {
+                for (size_t s = 0u; s < 64u; ++s) g_heli_machine_vtable[s] = e.orig_vtable[s];
+                g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(e.orig_vtable[kGetSeatPoseSlot]);
+                g_heli_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+                g_heli_orig_machine_vtable = e.orig_vtable;
+            }
+            if (e.orig_vtable == g_heli_orig_machine_vtable) {
+                *reinterpret_cast<void***>(e.walker) = g_heli_machine_vtable;
+                e.vtable_swapped = true;
+            }
+        }
+    }
+
+    g_active_pose_crew_count = crew_n;
+    if (orig) orig(world);
+    g_active_pose_crew_count = 0u;
+
+    for (uint32_t i = 0u; i < crew_n; ++i) {
+        auto& e = g_active_pose_crew[i];
+        if (e.vtable_swapped && e.orig_vtable) {
+            *reinterpret_cast<void***>(e.walker) = e.orig_vtable;
+        }
+        if (e.machine_idx < active_cnt) {
+            active_beg[e.machine_idx] = e.saved_active;
+        }
+        auto* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding);
+        *riding_ptr = e.saved_riding;
+    }
+    if (local_idx >= 0) {
+        *fp_ptr = saved_fp;
+        *mode_ptr = saved_mode;
+    }
 }
 
 void sync_all_jolt_bodies(void* world);
@@ -1698,18 +1897,28 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
 
     const bool refuel_held = g_bindings.eval_action_held(
         qh::ActRefuel, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
+    if (refuel_held && (g_live_pad_buttons & qh::kPadLbBit) != 0u) {
+        g_pad_lb_used_as_mod = true;
+    }
 
     if (local_in_heli()) {
+        // When LB camera/chord modifier is held, suppress right-stick cyclic so LB+RS orbits smoothly.
+        float flight_pad_axes[6]{};
+        for (int i = 0; i < 6; ++i) flight_pad_axes[i] = g_live_pad_axes[i];
+        if ((g_live_pad_buttons & qh::kPadLbBit) != 0u) {
+            flight_pad_axes[2] = 0.0f;
+            flight_pad_axes[3] = 0.0f;
+        }
         auto axis_pair = [&](qh::ActionId pos, qh::ActionId neg) -> float {
-            float vp = g_bindings.eval_action_analog(pos, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
-            float vn = g_bindings.eval_action_analog(neg, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
+            float vp = g_bindings.eval_action_analog(pos, kbd, kcount, g_live_mouse_mask, flight_pad_axes, g_live_pad_buttons);
+            float vn = g_bindings.eval_action_analog(neg, kbd, kcount, g_live_mouse_mask, flight_pad_axes, g_live_pad_buttons);
             return qh::clampf(vp - vn, -1.0f, 1.0f);
         };
         in.act_collective = axis_pair(qh::ActCollectiveUp, qh::ActCollectiveDown);
         in.act_yaw        = axis_pair(qh::ActYawRight, qh::ActYawLeft);
         in.act_pitch      = axis_pair(qh::ActPitchBack, qh::ActPitchFwd);
         in.act_roll       = axis_pair(qh::ActRollRight, qh::ActRollLeft);
-        in.act_hover_hold = g_bindings.eval_action_held(qh::ActHoverHold, kbd, kcount, g_live_mouse_mask, g_live_pad_axes, g_live_pad_buttons);
+        in.act_hover_hold = g_bindings.eval_action_held(qh::ActHoverHold, kbd, kcount, g_live_mouse_mask, flight_pad_axes, g_live_pad_buttons);
         in.act_refuel     = refuel_held;
         in.mouse_lmb = g_mouse_lmb;
         in.mouse_rmb = g_mouse_rmb;
@@ -1747,6 +1956,7 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
         auto& ns = g_pool.slots[g_pool.nearest_slot];
         ns.heli.doors_open = !ns.heli.doors_open;
         ns.heli.door_handle_frac = 1.0f;
+        g_pending_audio[g_pool.nearest_slot].trig_door = true;
         in.trig_doors = false;
     }
 
@@ -1816,6 +2026,7 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
                     g_pool.occupied_slot = idx;
                     s.heli.doors_open = false;
                     s.heli.door_handle_frac = 1.0f;
+                    g_pending_audio[idx].trig_door = true;
                     s.heli.cam_initialized = false;
                     s.heli.chase_yaw_offset = 0.0f;
                     if (avatar && physics) {
@@ -1836,6 +2047,9 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
             occ->heli.controls_locked_passenger = false;
             occ->heli.doors_open = true;
             occ->heli.door_handle_frac = 1.0f;
+            if (g_pool.occupied_slot >= 0 && static_cast<uint32_t>(g_pool.occupied_slot) < qh_pool::kMaxHelis) {
+                g_pending_audio[g_pool.occupied_slot].trig_door = true;
+            }
             occ->heli.hover_lock_toggle = false;
             if (prev_seat >= 0 && prev_seat < 2 && occ->seat_occupants[prev_seat] == lslot) {
                 occ->seat_occupants[prev_seat] = -1;
@@ -1915,10 +2129,16 @@ void step_qh400_world_fixed_tick(void* world, float fixed_dt) {
             pa.trig_strike = true;
             if (s.heli.last_strike_intensity > pa.strike_intensity) pa.strike_intensity = s.heli.last_strike_intensity;
         }
+        if (s.heli.trig_sound_switch) pa.trig_switch = true;
+        if (s.heli.trig_sound_door) pa.trig_door = true;
+        if (s.heli.trig_sound_wiper) pa.trig_wiper = true;
         if (s.heli.last_touchdown_speed > pa.touchdown_speed) pa.touchdown_speed = s.heli.last_touchdown_speed;
         s.heli.trig_sound_start = false;
         s.heli.trig_sound_stop = false;
         s.heli.trig_sound_strike = false;
+        s.heli.trig_sound_switch = false;
+        s.heli.trig_sound_door = false;
+        s.heli.trig_sound_wiper = false;
         s.heli.last_touchdown_speed = 0.0f;
         s.heli.last_strike_intensity = 0.0f;
     }
@@ -2104,7 +2324,7 @@ void* build_jolt_static_compound(const DtChildShapeDesc* parts, uint32_t part_co
 void* ensure_heli_jolt_shape() {
     if (g_heli_jolt_shape) return g_heli_jolt_shape;
     constexpr float kSqHalf = 0.70710678f;
-    DtChildShapeDesc parts[6]{};
+    DtChildShapeDesc parts[9]{};
     // 0: Left skid tube along Z (capsule input is X-axis; rot_y(90 deg) -> Z-axis)
     parts[0].pos[0] = -1.120f; parts[0].pos[1] = 0.064f; parts[0].pos[2] = -0.050f;
     parts[0].quat[1] = kSqHalf; parts[0].quat[3] = kSqHalf;
@@ -2129,20 +2349,38 @@ void* ensure_heli_jolt_shape() {
     parts[5].pos[0] = 0.0f; parts[5].pos[1] = 1.150f; parts[5].pos[2] = -0.100f;
     parts[5].quat[3] = 1.0f;
     parts[5].extents[0] = 0.740f; parts[5].extents[1] = 0.560f; parts[5].extents[2] = 1.500f;
+    // 6: Upper cabin roof & turbine cowling box (measured against qh400_mesh.qh4m PART_BODY)
+    parts[6].pos[0] = 0.0f; parts[6].pos[1] = 2.150f; parts[6].pos[2] = 0.150f;
+    parts[6].quat[3] = 1.0f;
+    parts[6].extents[0] = 0.660f; parts[6].extents[1] = 0.480f; parts[6].extents[2] = 1.200f;
+    // 7: Tail boom hull box (Z = 1.70..5.20 m)
+    parts[7].pos[0] = 0.0f; parts[7].pos[1] = 1.820f; parts[7].pos[2] = 3.450f;
+    parts[7].quat[3] = 1.0f;
+    parts[7].extents[0] = 0.220f; parts[7].extents[1] = 0.220f; parts[7].extents[2] = 1.750f;
+    // 8: Vertical tail fin box (Z = 4.80..5.68 m, Y = 1.54..3.50 m)
+    parts[8].pos[0] = 0.020f; parts[8].pos[1] = 2.520f; parts[8].pos[2] = 5.240f;
+    parts[8].quat[3] = 1.0f;
+    parts[8].extents[0] = 0.110f; parts[8].extents[1] = 0.980f; parts[8].extents[2] = 0.440f;
 
-    g_heli_jolt_shape = build_jolt_static_compound(parts, 6u);
+    g_heli_jolt_shape = build_jolt_static_compound(parts, 9u);
     return g_heli_jolt_shape;
 }
 
-// Walkable skid_step_l deck collision box (ObjectLayer 8, matching vf_blueprints.h:124).
+// Walkable skid_step_l and skid_step_r deck collision boxes (ObjectLayer 8).
 void* ensure_heli_walk_shape() {
     if (g_heli_walk_shape) return g_heli_walk_shape;
-    DtChildShapeDesc deck{};
-    deck.pos[0] = -1.120f; deck.pos[1] = 0.100f; deck.pos[2] = -0.100f;
-    deck.quat[3] = 1.0f;
-    deck.extents[0] = 0.140f; deck.extents[1] = 0.040f; deck.extents[2] = 1.300f;
-    deck.is_capsule = 0u;
-    g_heli_walk_shape = build_jolt_static_compound(&deck, 1u);
+    DtChildShapeDesc decks[2]{};
+    // 0: Left skid step (skid_step_l)
+    decks[0].pos[0] = -1.120f; decks[0].pos[1] = 0.100f; decks[0].pos[2] = -0.100f;
+    decks[0].quat[3] = 1.0f;
+    decks[0].extents[0] = 0.140f; decks[0].extents[1] = 0.040f; decks[0].extents[2] = 1.300f;
+    decks[0].is_capsule = 0u;
+    // 1: Right skid step (skid_step_r)
+    decks[1].pos[0] =  1.120f; decks[1].pos[1] = 0.100f; decks[1].pos[2] = -0.100f;
+    decks[1].quat[3] = 1.0f;
+    decks[1].extents[0] = 0.140f; decks[1].extents[1] = 0.040f; decks[1].extents[2] = 1.300f;
+    decks[1].is_capsule = 0u;
+    g_heli_walk_shape = build_jolt_static_compound(decks, 2u);
     return g_heli_walk_shape;
 }
 
@@ -2537,11 +2775,12 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             return true;
         }
 
-        // Handle gamepad hotplug/disconnect cleanly so g_gamepad never becomes a stale handle.
+        // Handle gamepad hotplug/disconnect cleanly without leaking the SDL_Gamepad handle.
         if (type == 1620u /*SDL_EVENT_GAMEPAD_REMOVED*/) {
-            g_gamepad = nullptr;
-            g_prev_gp_buttons = 0u;
-            g_live_pad_buttons = 0u;
+            const uint32_t which = *reinterpret_cast<const uint32_t*>(bytes + 16);
+            if (g_gamepad && (g_gamepad_id == 0u || which == 0u || which == g_gamepad_id)) {
+                close_active_gamepad();
+            }
             return true;
         }
         if (type == 1619u /*SDL_EVENT_GAMEPAD_ADDED*/) {
@@ -2879,13 +3118,31 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         };
         orbit_x = axis_pair(qh::ActOrbitRight, qh::ActOrbitLeft);
         orbit_y = axis_pair(qh::ActOrbitUp, qh::ActOrbitDown);
+        float pad_zoom = 0.0f;
+        if ((g_live_pad_buttons & qh::kPadLbBit) != 0u) {
+            // LB + RS: smooth analog chase/cab camera orbit (+X right, -Y up matching Dirt Town camera conventions)
+            const float rs_x = g_live_pad_axes[2];
+            const float rs_y = eff_invert_y ? g_live_pad_axes[3] : -g_live_pad_axes[3];
+            if (qh::absf(rs_x) > 0.11f || qh::absf(rs_y) > 0.11f) {
+                orbit_x = qh::clampf(orbit_x + rs_x, -1.0f, 1.0f);
+                orbit_y = qh::clampf(orbit_y + rs_y, -1.0f, 1.0f);
+                g_pad_lb_used_as_mod = true;
+            }
+            // LB + D-Up / D-Down: smooth gamepad chase camera zoom in/out
+            const bool dup = (g_live_pad_buttons & (1u << 11u)) != 0u;
+            const bool ddn = (g_live_pad_buttons & (1u << 12u)) != 0u;
+            if (dup != ddn) {
+                pad_zoom = dup ? 1.0f : -1.0f;
+                g_pad_lb_used_as_mod = true;
+            }
+        }
 
         occ->heli.apply_render_camera_look(
             g_acc_cam_mouse_dx * game_mouse_sens,
             g_acc_cam_mouse_dy * game_mouse_sens,
             g_acc_mouse_wheel,
             orbit_x, orbit_y,
-            !mouse_cyclic_active, eff_invert_y, render_dt);
+            !mouse_cyclic_active, eff_invert_y, render_dt, pad_zoom);
 
         double cpos[3]{};
         occ->heli.compute_camera(render_dt, &query_ground_cb, world, cpos, camera->yaw, camera->pitch, camera->roll, camera->fov_y_deg);
@@ -2907,6 +3164,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
             s.heli.trig_sound_start = pa.trig_start;
             s.heli.trig_sound_stop = pa.trig_stop;
             s.heli.trig_sound_strike = pa.trig_strike;
+            s.heli.trig_sound_switch = pa.trig_switch;
+            s.heli.trig_sound_door = pa.trig_door;
+            s.heli.trig_sound_wiper = pa.trig_wiper;
             s.heli.last_touchdown_speed = pa.touchdown_speed;
             s.heli.last_strike_intensity = pa.strike_intensity;
         }
@@ -2918,6 +3178,9 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
         s.heli.trig_sound_start = false;
         s.heli.trig_sound_stop = false;
         s.heli.trig_sound_strike = false;
+        s.heli.trig_sound_switch = false;
+        s.heli.trig_sound_door = false;
+        s.heli.trig_sound_wiper = false;
         s.heli.last_touchdown_speed = 0.0f;
         s.heli.last_strike_intensity = 0.0f;
     }
@@ -3003,6 +3266,7 @@ void WIN_ABI hook_destroy_device(void* dev) {
     reset_world_session();
     shutdown_asset_loader();
     g_renderer.release_gpu_resources(dev);
+    close_active_gamepad();
     if (g_audio_stream && g_sdl_destroy_audio) {
         g_sdl_destroy_audio(g_audio_stream);
         g_audio_stream = nullptr;
@@ -3242,6 +3506,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
 
     g_sdl_get_gamepads     = reinterpret_cast<SdlGetGamepadsFn>(api->resolve_rva(0x135D180u + td));
     g_sdl_open_gamepad     = reinterpret_cast<SdlOpenGamepadFn>(api->resolve_rva(0x135E580u + td));
+    g_sdl_close_gamepad    = reinterpret_cast<SdlCloseGamepadFn>(api->resolve_rva(0x135BFC0u + td));
     g_sdl_get_gp_axis      = reinterpret_cast<SdlGetGamepadAxisFn>(api->resolve_rva(0x135CEB0u + td));
     g_sdl_get_gp_btn       = reinterpret_cast<SdlGetGamepadBtnFn>(api->resolve_rva(0x135CEE0u + td));
     g_sdl_open_audio       = reinterpret_cast<SdlOpenAudioStreamFn>(api->resolve_rva(0x135E550u + td));
@@ -3375,6 +3640,27 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
             if (mv && DT_TEMPORAL_MV_HAS_FIELD(mv, submit_rigid_draw) && mv->is_active && mv->submit_rigid_draw) {
                 g_temporal_mv_api = mv;
                 host->log(DT_LOG_INFO, kLogTag, "Bound dt.temporal_mv v1 for per-pixel rigid motion vector replay");
+            }
+        }
+
+        // 1b) Visual-mod PBR calibration (heavy_shaders / visual_overhaul / materials)
+        {
+            uint32_t hs_ver = 0u;
+            const auto* hs_svc = static_cast<const DtHeavyShadersService*>(
+                host->query_service(DT_HEAVY_SHADERS_SERVICE_NAME, DT_HEAVY_SHADERS_ABI_VERSION, &hs_ver));
+            if (hs_svc && hs_svc->struct_size >= sizeof(DtHeavyShadersService)) {
+                g_renderer.heavy_shaders_svc = hs_svc;
+            }
+            const bool has_heavy = (g_renderer.heavy_shaders_svc != nullptr)
+                || (GetModuleHandleA("heavy_shaders.dll") != nullptr)
+                || (GetModuleHandleA("visual_overhaul.dll") != nullptr);
+            const bool has_materials = (GetModuleHandleA("materials.dll") != nullptr);
+            const float boost = has_heavy ? 0.92f : (has_materials ? 0.72f : 0.0f);
+            if (boost > g_renderer.mod_visual_boost) {
+                g_renderer.mod_visual_boost = boost;
+                host->log(DT_LOG_INFO, kLogTag,
+                          has_heavy ? "Visual mod detected (heavy_shaders/visual_overhaul): enabled Cook-Torrance PBR + clearcoat"
+                                    : "Visual mod detected (materials): enabled calibrated PBR micro-detail");
             }
         }
 
