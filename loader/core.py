@@ -219,8 +219,8 @@ KNOWN_MOD_MULTIPLAYER: dict[str, tuple[str, str]] = {
         "Local display resolution and refresh-rate selector only; safe in any lobby.",
     ),
     "ridge10-glider": (
-        "solo_only",
-        "Local-only player flight with no remote glider sync yet — works solo, but other players won't see your wing or harness in co-op even if they install it.",
+        "all_players",
+        "Fully synchronized for up to 16 players over stock-safe opcodes 0xF9/0xFA with Host relay, late-join snapshots, per-player prone posing, and 3D spatial audio; all players need this mod to see and hear each other's gliders.",
     ),
     "s70-skidsteer": (
         "all_players",
