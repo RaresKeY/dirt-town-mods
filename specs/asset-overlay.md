@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Boundary
 - **Owning sources**: [sdk/dt_asset_overlay_api.h](../sdk/dt_asset_overlay_api.h), [mods/asset-overlay/src/overlay_core.h](../mods/asset-overlay/src/overlay_core.h), [mods/asset-overlay/src/plugin_main.cpp](../mods/asset-overlay/src/plugin_main.cpp), [mods/asset-overlay/build.py](../mods/asset-overlay/build.py), [mods/asset-overlay/mod.json](../mods/asset-overlay/mod.json), [mods/asset-overlay/tests/test_asset_overlay.cpp](../mods/asset-overlay/tests/test_asset_overlay.cpp).
-- **Separation rule**: Lives as an optional standalone freestanding Win64 plugin (`asset_overlay.dll`, version `0.2.0`, priority `75`), keeping `version.dll` small and free of VFS/TOML-merge bloat.
+- **Separation rule**: Lives as an optional standalone freestanding Win64 plugin (`asset_overlay.dll`, version `0.2.1`, priority `75`), keeping `version.dll` small and free of VFS/TOML-merge bloat.
 - **Target builds**: Full hook surface on Steam Builds `27184849` and `27140130`, plus `allow_unknown_build: true` fail-closed AOB survival mode for future builds (`kernel32.dll`-only imports, `dt_mod_init`-only export).
 
 ## 2. Hook Surface

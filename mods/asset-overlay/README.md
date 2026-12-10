@@ -1,6 +1,6 @@
 # Dirt Town Asset & TOML Overlay (`mods/asset-overlay/`)
 
-Optional standalone freestanding Win64 plugin (`asset_overlay.dll`, v0.2.0, priority `75`) loaded by **Dirt Town Native Mod Loader (`version.dll`, ABI v1)** for Steam Builds `27184849` and `27140130`, with fail-closed unknown-build survival (`allow_unknown_build: true`) for future updates.
+Optional standalone freestanding Win64 plugin (`asset_overlay.dll`, v0.2.1, priority `75`) loaded by **Dirt Town Native Mod Loader (`version.dll`, ABI v1)** for Steam Builds `27184849` and `27140130`, with fail-closed unknown-build survival (`allow_unknown_build: true`) for future updates.
 
 ## What It Does
 - **Ordered overlay roots (`<game_dir>/dt_overlays/order.toml`):** Mounts declared `[[overlay]]` roots (`id`, safe relative `path`, `priority`, `merge_toml = true|false`, optional `enabled`) in ascending priority order without modifying `data.pack` on disk.

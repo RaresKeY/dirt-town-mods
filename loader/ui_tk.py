@@ -1,4 +1,4 @@
-"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.6.0)."""
+"""Zero-dependency tkinter multi-mod desktop GUI for portable Windows and standard Python installs (v0.6.1)."""
 
 from __future__ import annotations
 

@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.0` (Universal Multi-Kind Loader Core)
+- **Version**: `0.6.1` (Universal Multi-Kind Loader Core)
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with backwards compatibility for Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`) and update-safe survival support for newer Steam builds (including Staging `0.2.0+` official mods and maps).
 - **Owning sources**: [loader/core.py](../loader/core.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/diagnostics.py](../loader/diagnostics.py), [loader/ui.py](../loader/ui.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/theme.py](../loader/theme.py), [loader/media/media.json](../loader/media/media.json), [loader/stock-files.sha256](../loader/stock-files.sha256), [loader/stock-files-27140130.sha256](../loader/stock-files-27140130.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
 

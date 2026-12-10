@@ -2004,9 +2004,9 @@ class TestLoader(unittest.TestCase):
         br = load_script("dt_build_release_check", "scripts/build_release.py")
         bwp = load_script("dt_build_win_portable_check", "scripts/build_windows_portable.py")
 
-        self.assertEqual(br.VERSION, "0.6.0")
-        self.assertEqual(bwp.VERSION, "0.6.0")
-        self.assertEqual(core.LOADER_VERSION, "0.6.0")
+        self.assertEqual(br.VERSION, "0.6.1")
+        self.assertEqual(bwp.VERSION, "0.6.1")
+        self.assertEqual(core.LOADER_VERSION, "0.6.1")
         self.assertEqual(br.KNOWN_SHADER_SUBDIRS.get("heavy-shaders"), "heavy-shaders")
 
         plugins, packs = br.discover_release_specs(ROOT)
