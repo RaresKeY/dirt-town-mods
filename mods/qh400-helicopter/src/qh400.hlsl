@@ -534,17 +534,19 @@ OpaqueOut ps_opaque(VSOutput inp)
     float isGlossEnamel = (1.0 - smoothstep(0.42, 0.54, rough)) * (1.0 - smoothstep(0.22, 0.36, metal)) * (1.0 - isCab);
     if (modBoost > 0.01)
     {
-        float detailFade = 1.0 - smoothstep(14.0, 48.0, inp.linDepth);
+        float detailFade = 1.0 - smoothstep(6.0, 24.0, inp.linDepth);
         float3 ln = normalize(inp.localNrm);
         float3 triW = pow(abs(ln), 4.0);
         triW /= max(triW.x + triW.y + triW.z, 1e-4);
 
         float isBrushed = smoothstep(0.32, 0.62, metal) * (1.0 - isCab);
-        float grainFreq = lerp(22.0, 30.0, isBrushed);
+        float grainFreq = lerp(42.0, 46.0, isBrushed);
         float2 aniso = lerp(float2(1.0, 1.0), float2(0.38, 3.40), isBrushed);
         float fineGrain = qhTriplanarField(inp.localPos, triW, float2(grainFreq, grainFreq), aniso);
         float macroVar  = qhTriplanarField(inp.localPos, triW, float2(2.4, 2.4), float2(1.0, 1.0));
 
+        // Scale-consistent cotangent-plane micro-normal perturbation: smooth aviation enamel stays sleek,
+        // while bare brushed metal retains restrained directional grain without wavy ripple artifacts.
         float3 w_dpx = ddx_fine(inp.relPos);
         float3 w_dpy = ddy_fine(inp.relPos);
         float  h_dx  = ddx_fine(fineGrain);
@@ -552,16 +554,21 @@ OpaqueOut ps_opaque(VSOutput inp)
         float3 dp2p  = cross(w_dpy, N_geo);
         float3 dp1p  = cross(N_geo, w_dpx);
         float3 surfG = dp2p * h_dx + dp1p * h_dy;
-        float  invMax = rsqrt(max(dot(surfG, surfG), 1e-6));
-        float  gradMag = clamp(sqrt(h_dx * h_dx + h_dy * h_dy) * 14.0, 0.0, 1.0);
-        float  bumpGain = lerp(0.055, 0.125, isBrushed) * modBoost * detailFade * lerp(1.0, 0.45, isCab);
-        N = normalize(N_geo - surfG * (invMax * gradMag * bumpGain));
+        float  det   = dot(w_dpx, dp2p);
+        float  absD  = abs(det);
+        float3 gradW = (absD > 1e-8) ? (surfG * ((det >= 0.0 ? 1.0 : -1.0) / max(absD, 1e-6))) : float3(0.0, 0.0, 0.0);
+        float3 normSlope = gradW * (0.28 / max(grainFreq, 1.0));
+        float  slopeLen  = length(normSlope);
+        float3 softSlope = (slopeLen > 1e-5) ? (normSlope / (1.0 + slopeLen)) : float3(0.0, 0.0, 0.0);
+        float  bumpGain = lerp(0.007, 0.050, isBrushed) * modBoost * detailFade * lerp(1.0, 0.45, isCab);
+        N = normalize(N_geo - softSlope * bumpGain);
 
         float grainC = (fineGrain - 0.5) * 2.0;
         float macroC = (macroVar  - 0.5) * 2.0;
-        float albAmp = lerp(0.045, 0.095, isBrushed) * modBoost * detailFade * lerp(1.0, 0.40, isCab);
-        baseModLin = rawLin * (1.0 + grainC * albAmp + macroC * (0.032 * modBoost * detailFade * (1.0 - isCab)));
-        surfRough = clamp(rough + grainC * lerp(0.035, 0.075, isBrushed) * modBoost * detailFade, 0.08, 0.94);
+        float albAmp = lerp(0.012, 0.042, isBrushed) * modBoost * detailFade * lerp(1.0, 0.40, isCab);
+        float macAmp = lerp(0.012, 0.026, isBrushed) * modBoost * detailFade * (1.0 - isCab);
+        baseModLin = rawLin * (1.0 + grainC * albAmp + macroC * macAmp);
+        surfRough = clamp(rough + grainC * lerp(0.010, 0.028, isBrushed) * modBoost * detailFade, 0.08, 0.94);
     }
 
     // Keep dark matte enamel dial faces deep charcoal while outer metals stay slate
@@ -660,21 +667,22 @@ OpaqueOut ps_opaque(VSOutput inp)
         float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.08, float3(dirCap, dirCap, dirCap)) * shadowFactor;
 
         // Aviation satin polyurethane clearcoat on painted hull/doors/tail
-        float  coatW     = isGlossEnamel * 0.52;
-        float  D_coat    = qhD_GGX(NoH, 0.20);
-        float  V_coat    = qhV_SmithGGX(NoV, max(NoL, 0.02), 0.20);
+        float  coatW     = isGlossEnamel * 0.40;
+        float  D_coat    = qhD_GGX(NoH, 0.26);
+        float  V_coat    = qhV_SmithGGX(NoV, max(NoL, 0.02), 0.26);
         float  F_coat    = qhF_Schlick(VoH, float3(0.04, 0.04, 0.04)).x;
-        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.85, float3(0.32, 0.32, 0.32)) * shadowFactor;
+        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.78, float3(0.20, 0.20, 0.20)) * shadowFactor;
 
         float3 envRaw    = qhEvalSkyEnv(R, surfRough, sHigh, sLow, ambGndCol, L, sunHdr);
         float  envLuma   = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
         float3 envCol    = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.38 * (1.0 - surfMetal));
         float3 F_env     = qhF_SchlickRough(NoV, F0, surfRough);
         float  specAo    = saturate(pow(max(NoV + cavAo, 1e-5), exp2(-16.0 * surfRough - 1.0)) - 1.0 + cavAo);
-        float  envScale  = lerp(0.42, 0.88, surfMetal) * lerp(1.0, 0.45, isCab);
+        float  envScale  = lerp(0.32, 0.85, surfMetal) * lerp(1.0, 0.45, isCab);
         float3 specIbl   = envCol * F_env * specAo * envScale * lerp(1.0, 0.35, nightFac);
-        float3 coatIbl   = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.36)
-                         * qhF_SchlickRough(NoV, float3(0.04, 0.04, 0.04), 0.20) * coatW * specAo * 0.30 * lerp(1.0, 0.35, nightFac);
+        float3 coatIbl   = min(lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.36)
+                         * qhF_SchlickRough(NoV, float3(0.04, 0.04, 0.04), 0.26) * coatW * specAo * 0.24 * lerp(1.0, 0.35, nightFac),
+                         float3(0.16, 0.16, 0.16));
 
         float3 kD        = (1.0 - F_env) * (1.0 - surfMetal);
         float3 colPbr    = kD * base * diffIrr + specDir + specCoat + specIbl + coatIbl;

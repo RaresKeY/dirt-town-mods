@@ -535,6 +535,27 @@ OpaqueOut ps_opaque(VSOutput inp)
 
     float wheelRadFrac = (inp.partMeta.y > 0.01) ? (length(inp.localPos.yz) / inp.partMeta.y) : 0.0;
     float3 paintedSrgb = applyVehiclePaint(inp.rgba.rgb, rough, metal, isCab, emissiveRaw, wheelRadFrac);
+    float maxC0 = max(paintedSrgb.r, max(paintedSrgb.g, paintedSrgb.b));
+    float minC0 = min(paintedSrgb.r, min(paintedSrgb.g, paintedSrgb.b));
+    float sat0  = (maxC0 > 1e-4) ? ((maxC0 - minC0) / maxC0) : 0.0;
+
+    // Subtle warm amber-yellow nudge on unpainted stock industrial orange (TX240 & S70) so it
+    // sits naturally beside Dirt Town's vanilla construction yellow/orange fleet while keeping
+    // user-selected custom paint swatches (paintTarget.w > 0) and Baja crimson panels exact.
+    if (paintTarget.w <= 0.001 && isCab < 0.5 && emissiveRaw <= 0.01)
+    {
+        float gr = paintedSrgb.g / max(paintedSrgb.r, 1e-4);
+        float isStockOrange = smoothstep(0.58, 0.74, paintedSrgb.r)
+                            * smoothstep(0.46, 0.58, gr)
+                            * (1.0 - smoothstep(0.75, 0.84, gr))
+                            * (1.0 - smoothstep(0.18, 0.30, paintedSrgb.b))
+                            * smoothstep(0.45, 0.65, sat0);
+        float targetR = min(paintedSrgb.r * 1.05, 0.96);
+        float targetG = max(paintedSrgb.g, min(paintedSrgb.g + paintedSrgb.r * 0.095, targetR * 0.80));
+        float targetB = min(paintedSrgb.b + 0.016, 0.22);
+        paintedSrgb = lerp(paintedSrgb, float3(targetR, targetG, targetB), isStockOrange);
+    }
+
     float lumaS = dot(paintedSrgb, float3(0.299, 0.587, 0.114));
     float maxC  = max(paintedSrgb.r, max(paintedSrgb.g, paintedSrgb.b));
     float minC  = min(paintedSrgb.r, min(paintedSrgb.g, paintedSrgb.b));
@@ -558,18 +579,21 @@ OpaqueOut ps_opaque(VSOutput inp)
     float3 triW = pow(abs(ln), 4.0);
     triW /= max(triW.x + triW.y + triW.z, 1e-4);
 
-    float detailFade = 1.0 - smoothstep(12.0, 42.0, inp.linDepth);
+    // Fade procedural micro-detail cleanly at medium range so flat painted roofs & decks stay silky smooth
+    float detailFade = 1.0 - smoothstep(6.0, 22.0, inp.linDepth);
 
     // Dual-scale seamless procedural micro-fields:
-    //   - fineGrain: industrial paint orange-peel, iron powder-coat stipple, vulcanized rubber texture
-    //   - brushed:   anisotropic directional brushed grain for steel cutting edges/linkages/pins
-    //   - macroVar:  subtle factory panel variation & realistic lower-body work dust
-    float  grainFreq  = lerp(lerp(18.0, 26.0, isPowder), 30.0, isRubber);
+    //   - fineGrain: fine satin paint sheen, tight powder-coat stipple, vulcanized rubber micro-grain
+    //   - brushed:   anisotropic directional brushed grain for bare steel cutting edges/linkages/pins
+    //   - macroVar:  subtle panel variation & realistic lower-body work dust
+    float  grainFreq  = lerp(lerp(42.0, 46.0, isPowder), 44.0, isRubber);
     float2 anisoScale = lerp(float2(1.0, 1.0), float2(0.35, 3.60), isSteel + isChrome * 0.45);
     float  fineGrain  = vfTriplanarField(lp, triW, float2(grainFreq, grainFreq), anisoScale);
     float  macroVar   = vfTriplanarField(lp, triW, float2(2.4, 2.4), float2(1.0, 1.0));
 
-    // Screen-space micro-normal bump from procedural height field (zero UV seams, zero articulation swim!)
+    // Scale-consistent cotangent-plane micro-normal perturbation (zero crinkled-foil saturation!):
+    // Enamel & chrome stay virtually flat like factory sheet steel; powder-coat stays calm satin;
+    // bare brushed steel and vulcanized rubber retain subtle tactile surface grain.
     float3 w_dpx = ddx_fine(inp.relPos);
     float3 w_dpy = ddy_fine(inp.relPos);
     float  h_dx  = ddx_fine(fineGrain);
@@ -577,19 +601,25 @@ OpaqueOut ps_opaque(VSOutput inp)
     float3 dp2p  = cross(w_dpy, N_geo);
     float3 dp1p  = cross(N_geo, w_dpx);
     float3 surfG = dp2p * h_dx + dp1p * h_dy;
-    float  invMax = rsqrt(max(dot(surfG, surfG), 1e-6));
-    float  gradMag = clamp(sqrt(h_dx * h_dx + h_dy * h_dy) * 14.0, 0.0, 1.0);
-    float  bumpGain = (0.045 * isEnamel + 0.105 * isPowder + 0.145 * isRubber + 0.140 * isSteel + 0.030 * isChrome)
-                    * lerp(0.75, 1.25, modBoost) * detailFade * lerp(1.0, 0.72, isCab);
-    float3 N = normalize(N_geo - surfG * (invMax * gradMag * bumpGain));
+    float  det   = dot(w_dpx, dp2p);
+    float  absD  = abs(det);
+    float3 gradW = (absD > 1e-8) ? (surfG * ((det >= 0.0 ? 1.0 : -1.0) / max(absD, 1e-6))) : float3(0.0, 0.0, 0.0);
+    float3 normSlope = gradW * (0.28 / max(grainFreq, 1.0));
+    float  slopeLen  = length(normSlope);
+    float3 softSlope = (slopeLen > 1e-5) ? (normSlope / (1.0 + slopeLen)) : float3(0.0, 0.0, 0.0);
+    float  bumpGain = (0.008 * isEnamel + 0.026 * isPowder + 0.095 * isRubber + 0.052 * isSteel + 0.004 * isChrome)
+                    * lerp(0.75, 1.15, modBoost) * detailFade * lerp(1.0, 0.60, isCab);
+    float3 N = normalize(N_geo - softSlope * bumpGain);
 
-    // Surface albedo enrichment (crisp tactile character in vanilla AND full PBR range under visual mods!)
+    // Surface albedo enrichment (silky clean factory paint & powder-coat, tactile steel & rubber)
     float3 rawLin = srgbToLinear(paintedSrgb);
     float  grainCentered = (fineGrain - 0.5) * 2.0; // [-1..+1]
     float  macroCentered = (macroVar  - 0.5) * 2.0;
-    float  albedoAmp = (0.055 * isEnamel + 0.105 * isPowder + 0.115 * isRubber + 0.125 * isSteel + 0.040 * isChrome)
-                     * lerp(0.85, 1.20, modBoost) * detailFade;
-    float  albedoMod = 1.0 + grainCentered * albedoAmp + macroCentered * (0.045 * detailFade);
+    float  albedoAmp = (0.012 * isEnamel + 0.026 * isPowder + 0.052 * isRubber + 0.044 * isSteel + 0.008 * isChrome)
+                     * lerp(0.85, 1.15, modBoost) * detailFade;
+    float  macroAmp  = (0.014 * isEnamel + 0.022 * isPowder + 0.036 * isRubber + 0.028 * isSteel + 0.008 * isChrome)
+                     * detailFade;
+    float  albedoMod = 1.0 + grainCentered * albedoAmp + macroCentered * macroAmp;
 
     // Tasteful light work-site dust along lower chassis/tyre height (vehicle vertical space, never part-local lp.y!)
     float vehHeight = inp.partMeta.x;
@@ -615,7 +645,7 @@ OpaqueOut ps_opaque(VSOutput inp)
 
     // Per-role calibrated effective roughness & metalness
     float surfRough = clamp(
-        rough + grainCentered * (0.04 * isEnamel + 0.08 * isPowder + 0.07 * isRubber + 0.09 * isSteel) * detailFade
+        rough + grainCentered * (0.010 * isEnamel + 0.022 * isPowder + 0.030 * isRubber + 0.032 * isSteel) * detailFade
         + dustMask * 0.25 - edgeBurnish * 0.12,
         0.09, 0.94);
     float surfMetal = clamp(
@@ -712,24 +742,27 @@ OpaqueOut ps_opaque(VSOutput inp)
         float3 F_dir     = vfF_Schlick(VoH, F0);
         float  D_base    = vfD_GGX(NoH, surfRough);
         float  V_base    = vfV_SmithGGX(NoV, max(NoL, 0.02), surfRough);
-        float  dirCap    = lerp(0.48, 1.25, saturate(isChrome + isSteel * 0.40));
-        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.10, float3(dirCap, dirCap, dirCap)) * sunVis;
+        float  dirCap    = isRubber * 0.020 + isPowder * 0.11 + isEnamel * 0.24 + isSteel * 0.34 + isChrome * 1.25;
+        float3 specDir   = min(D_base * V_base * F_dir * NoL * keyCol * 1.05, float3(dirCap, dirCap, dirCap)) * sunVis;
 
-        float  coatW     = (isEnamel * 0.44 + isPowder * 0.20) * (1.0 - dustMask * 0.80) * lerp(1.0, 0.65, isCab);
-        float  D_coat    = vfD_GGX(NoH, 0.24);
-        float  V_coat    = vfV_SmithGGX(NoV, max(NoL, 0.02), 0.24);
+        float  coatW     = (isEnamel * 0.30 + isPowder * 0.10) * (1.0 - dustMask * 0.80) * lerp(1.0, 0.65, isCab);
+        float  D_coat    = vfD_GGX(NoH, 0.30);
+        float  V_coat    = vfV_SmithGGX(NoV, max(NoL, 0.02), 0.30);
         float  F_coat    = vfF_Schlick(VoH, float3(0.04, 0.04, 0.04)).x;
-        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.80, float3(0.28, 0.28, 0.28)) * sunVis;
+        float3 specCoat  = min(D_coat * V_coat * F_coat * coatW * NoL * keyCol * 0.72, float3(0.15, 0.15, 0.15)) * sunVis;
 
         float3 envRaw    = vfEvalSkyEnv(R, surfRough, sHigh, sLow, ambGndCol, L, sunHdr * sunVis);
         float  envLuma   = dot(envRaw, float3(0.2126, 0.7152, 0.0722));
-        float3 envCol    = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.42 * (1.0 - isChrome));
+        float3 envCol    = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.44 * (1.0 - isChrome));
         float3 F_env     = vfF_SchlickRough(NoV, F0, surfRough);
         float  specAo    = saturate(pow(max(NoV + cavAo, 1e-5), exp2(-16.0 * surfRough - 1.0)) - 1.0 + cavAo);
-        float  envScale  = lerp(lerp(0.42, 0.88, surfMetal), 0.14, isRubber) * lerp(1.0, 0.72, isCab);
-        float3 specIbl   = envCol * F_env * specAo * envScale;
-        float3 coatIbl   = lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.40)
-                         * vfF_SchlickRough(NoV, float3(0.04, 0.04, 0.04), 0.24) * coatW * specAo * 0.28;
+        float  envScale  = (isRubber * 0.08 + isPowder * 0.16 + isEnamel * 0.28 + isSteel * 0.36 + isChrome * 0.90)
+                         * lerp(1.0, 0.72, isCab);
+        float  iblCap    = isRubber * 0.025 + isPowder * 0.09 + isEnamel * 0.20 + isSteel * 0.24 + isChrome * 1.35;
+        float3 specIbl   = min(envCol * F_env * specAo * envScale, float3(iblCap, iblCap, iblCap));
+        float3 coatIbl   = min(lerp(envRaw, float3(envLuma, envLuma, envLuma), 0.40)
+                         * vfF_SchlickRough(NoV, float3(0.04, 0.04, 0.04), 0.30) * coatW * specAo * 0.22,
+                         float3(0.12, 0.12, 0.12));
 
         float3 tyreLift  = float3(0.032, 0.029, 0.025) * (1.0 - keyTerm * 0.72) * cavAo * isRubber;
         float  tyreSheen = pow(max(1.0 - NoV, 1e-5), 3.6) * (0.35 + 0.65 * hemi) * 0.030 * isRubber;
