@@ -19,6 +19,7 @@ GENERIC_FORBIDDEN_EXTENSIONS = {
 }
 FORBIDDEN_LOCAL_ONLY_PATHS = ("laws/", "AGENTS.md", "CLAUDE.md")
 DOCUMENTATION_PNGS = {
+    "docs/download-bundle-guide.png",
     "mods/core-optimizations/core-optimizations-benchmarks.png",
     "mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png",
     "mods/outlines/outlines-benchmarks.png",
