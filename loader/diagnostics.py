@@ -163,35 +163,40 @@ class PrivacyScrubber:
 
         # Collect path replacements longest-first so specific roots win over <USER_HOME>.
         path_pairs: list[tuple[str, str, str]] = []
-        if profile_dir is not None:
-            path_pairs.append((str(profile_dir), "<PROFILE_DIR>", "profile_path"))
-            self._audit_forbidden.append((str(profile_dir), "profile_path"))
+
+        def _add_path_variants(p: Path, repl: str, label: str, *, audit: bool = False) -> None:
+            cands: list[str] = [str(p)]
             try:
-                rp = str(profile_dir.resolve())
-                path_pairs.append((rp, "<PROFILE_DIR>", "profile_path"))
-                self._audit_forbidden.append((rp, "profile_path"))
+                cands.append(str(p.resolve()))
             except OSError:
                 pass
+            if sys.platform == "win32":
+                # Also scrub Windows 8.3 short-path aliases (e.g. RUNNER~1 vs runneradmin).
+                try:
+                    import ctypes
+                    buf = ctypes.create_unicode_buffer(4096)
+                    for base in list(cands):
+                        n = ctypes.windll.kernel32.GetShortPathNameW(base, buf, len(buf))
+                        if 0 < n < len(buf):
+                            cands.append(buf.value)
+                except Exception:
+                    pass
+            for s in cands:
+                if s:
+                    path_pairs.append((s, repl, label))
+                    if audit:
+                        self._audit_forbidden.append((s, label))
+
+        if profile_dir is not None:
+            _add_path_variants(profile_dir, "<PROFILE_DIR>", "profile_path", audit=True)
             if re.fullmatch(r"[0-9]{5,14}", profile_dir.name):
                 self._audit_forbidden.append((profile_dir.name, "steam_account_id"))
         if game_dir is not None:
-            path_pairs.append((str(game_dir), "<GAME_DIR>", "game_path"))
-            try:
-                path_pairs.append((str(game_dir.resolve()), "<GAME_DIR>", "game_path"))
-            except OSError:
-                pass
+            _add_path_variants(game_dir, "<GAME_DIR>", "game_path")
         if kit_dir is not None:
-            path_pairs.append((str(kit_dir), "<KIT_DIR>", "kit_path"))
-            try:
-                path_pairs.append((str(kit_dir.resolve()), "<KIT_DIR>", "kit_path"))
-            except OSError:
-                pass
+            _add_path_variants(kit_dir, "<KIT_DIR>", "kit_path")
         if data_dir is not None:
-            path_pairs.append((str(data_dir), "<DATA_DIR>", "data_path"))
-            try:
-                path_pairs.append((str(data_dir.resolve()), "<DATA_DIR>", "data_path"))
-            except OSError:
-                pass
+            _add_path_variants(data_dir, "<DATA_DIR>", "data_path")
 
         for env_key, repl in (("APPDATA", "<APPDATA>"), ("LOCALAPPDATA", "<LOCALAPPDATA>")):
             raw_app = os.environ.get(env_key)
@@ -1058,26 +1063,33 @@ def export_diagnostics_bundle(
     extra_hostnames: tuple[str, ...] = (),
 ) -> ExportResult:
     """Collect, scrub, self-audit, and write an offline diagnostic ZIP bundle."""
-    game_dir = game_dir.expanduser().resolve()
-    kit_dir = kit_dir.expanduser().resolve()
-    data_dir = data_dir.expanduser().resolve()
+    raw_game_dir = game_dir.expanduser()
+    raw_kit_dir = kit_dir.expanduser()
+    raw_data_dir = data_dir.expanduser()
+    raw_profile_dir = profile_dir.expanduser() if profile_dir is not None else None
+    game_dir = raw_game_dir.resolve()
+    kit_dir = raw_kit_dir.resolve()
+    data_dir = raw_data_dir.resolve()
     out_zip = out_zip.expanduser().resolve()
 
     resolved_profile: Path | None = None
-    if profile_dir is not None:
-        cand = profile_dir.expanduser().resolve()
+    scrubber_profile: Path | None = None
+    if raw_profile_dir is not None:
+        cand = raw_profile_dir.resolve()
         if cand.is_dir() and not cand.is_symlink():
             resolved_profile = cand
+            scrubber_profile = raw_profile_dir
     else:
         profs = steam.discover_profile_dirs(game_dir)
         if profs:
             resolved_profile = profs[0]
+            scrubber_profile = resolved_profile
 
     scrubber = PrivacyScrubber(
-        game_dir=game_dir,
-        kit_dir=kit_dir,
-        data_dir=data_dir,
-        profile_dir=resolved_profile,
+        game_dir=raw_game_dir,
+        kit_dir=raw_kit_dir,
+        data_dir=raw_data_dir,
+        profile_dir=scrubber_profile,
         extra_usernames=extra_usernames,
         extra_hostnames=extra_hostnames,
     )
