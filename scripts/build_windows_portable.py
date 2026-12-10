@@ -280,7 +280,7 @@ def build_portable_zip(
 
     loader_dir = ROOT / "loader"
     for fname in (
-        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "packs.py", "verify.py", "steam.py", "theme.py",
         "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)

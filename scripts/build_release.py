@@ -292,7 +292,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
     for name in (
-        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "packs.py", "verify.py", "steam.py", "theme.py",
         "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
@@ -305,16 +305,35 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
         "@echo off\r\n"
         "setlocal\r\n"
         'cd /d "%~dp0"\r\n'
+        'if "%~1"=="" goto run_normal\r\n'
+        'if /i "%~x1"==".zip" goto run_open\r\n'
+        'if /i "%~x1"==".json" goto run_open\r\n'
+        "goto run_normal\r\n"
+        ":run_open\r\n"
         "where py >nul 2>nul\r\n"
-        "if %errorlevel%==0 (\r\n"
-        "    py -3 loader\\main.py %*\r\n"
-        "    exit /b %errorlevel%\r\n"
-        ")\r\n"
+        "if %errorlevel%==0 goto py_open\r\n"
         "where python >nul 2>nul\r\n"
-        "if %errorlevel%==0 (\r\n"
-        "    python loader\\main.py %*\r\n"
-        "    exit /b %errorlevel%\r\n"
-        ")\r\n"
+        "if %errorlevel%==0 goto python_open\r\n"
+        "goto missing\r\n"
+        ":py_open\r\n"
+        "py -3 loader\\main.py --open %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":python_open\r\n"
+        "python loader\\main.py --open %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":run_normal\r\n"
+        "where py >nul 2>nul\r\n"
+        "if %errorlevel%==0 goto py_normal\r\n"
+        "where python >nul 2>nul\r\n"
+        "if %errorlevel%==0 goto python_normal\r\n"
+        "goto missing\r\n"
+        ":py_normal\r\n"
+        "py -3 loader\\main.py %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":python_normal\r\n"
+        "python loader\\main.py %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":missing\r\n"
         "echo Dirt Town Native Mod Loader requires Python 3.10 or later.\r\n"
         "echo Or download the Windows Portable ZIP which needs no Python installation.\r\n"
         "pause\r\n"
@@ -895,7 +914,7 @@ def build_all_mods_bundle_zip(
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
     for name in (
-        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "verify.py", "steam.py", "theme.py",
+        "main.py", "core.py", "diagnostics.py", "dxilpatch.py", "packs.py", "verify.py", "steam.py", "theme.py",
         "ui.py", "ui_tk.py", "win_dnd.py", "stock-files.sha256", "stock-files-27140130.sha256",
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
@@ -908,16 +927,35 @@ def build_all_mods_bundle_zip(
         "@echo off\r\n"
         "setlocal\r\n"
         'cd /d "%~dp0"\r\n'
+        'if "%~1"=="" goto run_normal\r\n'
+        'if /i "%~x1"==".zip" goto run_open\r\n'
+        'if /i "%~x1"==".json" goto run_open\r\n'
+        "goto run_normal\r\n"
+        ":run_open\r\n"
         "where py >nul 2>nul\r\n"
-        "if %errorlevel%==0 (\r\n"
-        "    py -3 loader\\main.py %*\r\n"
-        "    exit /b %errorlevel%\r\n"
-        ")\r\n"
+        "if %errorlevel%==0 goto py_open\r\n"
         "where python >nul 2>nul\r\n"
-        "if %errorlevel%==0 (\r\n"
-        "    python loader\\main.py %*\r\n"
-        "    exit /b %errorlevel%\r\n"
-        ")\r\n"
+        "if %errorlevel%==0 goto python_open\r\n"
+        "goto missing\r\n"
+        ":py_open\r\n"
+        "py -3 loader\\main.py --open %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":python_open\r\n"
+        "python loader\\main.py --open %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":run_normal\r\n"
+        "where py >nul 2>nul\r\n"
+        "if %errorlevel%==0 goto py_normal\r\n"
+        "where python >nul 2>nul\r\n"
+        "if %errorlevel%==0 goto python_normal\r\n"
+        "goto missing\r\n"
+        ":py_normal\r\n"
+        "py -3 loader\\main.py %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":python_normal\r\n"
+        "python loader\\main.py %*\r\n"
+        "exit /b %errorlevel%\r\n"
+        ":missing\r\n"
         "echo Dirt Town Native Mod Loader requires Python 3.10 or later.\r\n"
         "echo Or download the Windows Portable All-in-One Bundle ZIP which needs no Python installation.\r\n"
         "pause\r\n"
