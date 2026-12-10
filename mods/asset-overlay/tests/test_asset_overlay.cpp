@@ -1012,6 +1012,61 @@ static void run_microbenchmarks() {
 #endif
 }
 
+static void test_aob_read_site_chaining() {
+    static constexpr uint8_t kPristine[30] = {
+        0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+        0x55u, 0x57u, 0x56u, 0x53u,
+        0x48u, 0x81u, 0xECu, 0x28u, 0x04u, 0x00u, 0x00u,
+        0x48u, 0x8Du, 0xBCu, 0x24u, 0x80u, 0x00u, 0x00u, 0x00u,
+        0x49u, 0x89u, 0xCCu,
+    };
+    static constexpr uint8_t kTail[29] = {
+        0x48u, 0x8Du, 0xBCu, 0x24u, 0x80u, 0x00u, 0x00u, 0x00u,
+        0x49u, 0x89u, 0xCCu,
+        0x48u, 0x8Du, 0x74u, 0x24u, 0x70u,
+        0x48u, 0x89u, 0xD3u,
+        0x48u, 0x89u, 0x7Cu, 0x24u, 0x70u,
+        0xC6u, 0x84u, 0x24u, 0x80u, 0x00u,
+    };
+
+    // 1. Pristine site -> Pristine.
+    uint8_t buf[256]{};
+    std::memcpy(buf + 32, kPristine, 19);
+    std::memcpy(buf + 32 + 19, kTail, sizeof(kTail));
+    auto m1 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m1.kind == AobReadSiteKind::Pristine && m1.offset == 32u);
+
+    // 2. Veilednet FF 25 00 00 00 00 <abs64> 90*5 prefix -> ChainedFf25 with exact target.
+    uint8_t ff25[19] = {0xFFu, 0x25u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u};
+    const uint64_t target_ptr = 0x00007FF812345678ull;
+    std::memcpy(ff25 + 6, &target_ptr, 8);
+    std::memcpy(buf + 32, ff25, sizeof(ff25));
+    auto m2 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m2.kind == AobReadSiteKind::ChainedFf25 && m2.offset == 32u && m2.existing_target == target_ptr);
+
+    // 3. Componentopierce retour E9 <rel32> prefix -> ChainedE9 with signed rel32.
+    std::memcpy(buf + 32, kPristine, 19);
+    buf[32] = 0xE9u;
+    const int32_t rel = -0x12345;
+    std::memcpy(buf + 33, &rel, 4);
+    auto m3 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m3.kind == AobReadSiteKind::ChainedE9 && m3.offset == 32u);
+    assert(static_cast<int64_t>(m3.existing_target) == static_cast<int64_t>(rel));
+
+    // 4. Duplicate tail -> fail closed (None).
+    std::memcpy(buf + 140 + 19, kTail, sizeof(kTail));
+    auto m4 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m4.kind == AobReadSiteKind::None);
+
+    // 5. Unknown corrupted prefix (single tail match) -> fail closed (None).
+    std::memset(buf + 140, 0, 64);
+    buf[32] = 0xCCu;
+    auto m5 = find_unique_aob_read_site(buf, sizeof(buf), kPristine, sizeof(kPristine), kTail, sizeof(kTail), 19u);
+    assert(m5.kind == AobReadSiteKind::None);
+
+    std::printf("[PASS] test_aob_read_site_chaining\n");
+}
+
 int main() {
     test_path_normalization_and_safety();
     test_overlay_index_priority_and_virtual_dirs();
@@ -1020,6 +1075,7 @@ int main() {
     test_multi_mod_full_toml_key_level_merge();
     test_site_edits_parsing_and_application();
     test_find_unique_pattern_and_pe_section();
+    test_aob_read_site_chaining();
     test_gcc_string_sso_and_vec_growth();
     test_multiline_toml_arrays_and_strings();
     test_array_table_subtables_normalized_keys_and_delete();

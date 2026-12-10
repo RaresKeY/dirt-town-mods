@@ -953,6 +953,44 @@ inline bool is_safe_chainload_dll(const char* s) {
     return true;
 }
 
+inline char chainload_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+/* Standalone Runtime-Only drop-in naming convention: `dt_chainload_<stem>.dll`
+ * (requires a non-empty stem after `dt_chainload_` and strict segment safety). */
+inline bool is_auto_chainload_filename(const char* s) {
+    if (!is_safe_chainload_dll(s))
+        return false;
+    constexpr char kPrefix[] = "dt_chainload_";
+    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
+    const size_t n = cstr_len(s);
+    if (n <= kPrefixLen + 4u)
+        return false;
+    for (size_t i = 0; i < kPrefixLen; ++i) {
+        if (chainload_ascii_lower(s[i]) != kPrefix[i])
+            return false;
+    }
+    return true;
+}
+
+inline int cstr_cmp_ci(const char* a, const char* b) {
+    if (!a)
+        a = "";
+    if (!b)
+        b = "";
+    while (*a && *b) {
+        const unsigned char ca = static_cast<unsigned char>(chainload_ascii_lower(*a));
+        const unsigned char cb = static_cast<unsigned char>(chainload_ascii_lower(*b));
+        if (ca != cb)
+            return static_cast<int>(ca) - static_cast<int>(cb);
+        ++a;
+        ++b;
+    }
+    return static_cast<int>(static_cast<unsigned char>(chainload_ascii_lower(*a)))
+        - static_cast<int>(static_cast<unsigned char>(chainload_ascii_lower(*b)));
+}
+
 constexpr char kOwnHostSignature[] = "Dirt Town Native Mod Loader runtime host";
 constexpr size_t kOwnHostSignatureLen = sizeof(kOwnHostSignature) - 1u;
 
@@ -1012,10 +1050,39 @@ inline bool format_host_instance_event_name(uint32_t pid, char16_t* out, size_t 
 struct ChainloadList {
     char names[kMaxChainloads][kMaxChainloadName];
     size_t count;
+    char disabled_names[kMaxChainloads][kMaxChainloadName];
+    size_t disabled_count;
+    bool auto_discover;
+
+    void reset() {
+        count = 0u;
+        disabled_count = 0u;
+        auto_discover = true;
+    }
+
+    bool is_disabled(const char* name) const {
+        if (!name || !name[0])
+            return false;
+        for (size_t i = 0; i < disabled_count; ++i) {
+            if (cstr_eq_ci(disabled_names[i], name))
+                return true;
+        }
+        return false;
+    }
 
     bool add(const char* name) {
         if (!is_safe_chainload_dll(name))
             return false;
+        // Clear any prior explicit disable for this filename.
+        for (size_t i = 0; i < disabled_count; ++i) {
+            if (cstr_eq_ci(disabled_names[i], name)) {
+                for (size_t j = i + 1; j < disabled_count; ++j)
+                    cstr_copy(disabled_names[j - 1], sizeof(disabled_names[j - 1]), disabled_names[j]);
+                --disabled_count;
+                disabled_names[disabled_count][0] = '\0';
+                break;
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
             if (cstr_eq_ci(names[i], name))
                 return true;
@@ -1040,7 +1107,127 @@ struct ChainloadList {
             }
         }
     }
+
+    bool add_disabled(const char* name) {
+        remove(name);
+        if (!is_safe_chainload_dll(name))
+            return false;
+        if (is_disabled(name))
+            return true;
+        if (disabled_count >= kMaxChainloads)
+            return false;
+        cstr_copy(disabled_names[disabled_count], sizeof(disabled_names[disabled_count]), name);
+        ++disabled_count;
+        return true;
+    }
+
+    bool add_auto_discovered(const char* name) {
+        if (!auto_discover || !is_auto_chainload_filename(name) || is_disabled(name))
+            return false;
+        return add(name);
+    }
 };
+
+/* Suppress forwarded ModLoaderApi ONLY on the bootstrap thread while LoadLibraryExW
+ * loads a native mod.json plugin, so dual-ABI plugins bind via dt_mod_init while
+ * third-party loader worker threads still receive the real forwarded ModLoaderApi. */
+inline bool should_forward_mod_loader_api(uint32_t native_load_tid, uint32_t caller_tid) {
+    return native_load_tid == 0u || native_load_tid != caller_tid;
+}
+
+/* Committed executable page check (rejects PAGE_GUARD / non-exec pages). */
+inline bool is_exec_mem_protect(uint32_t protect) {
+    if (protect & 0x100u) // PAGE_GUARD
+        return false;
+    const uint32_t base = protect & 0xFFu;
+    return base == 0x10u || base == 0x20u || base == 0x40u || base == 0x80u;
+}
+
+/* Map an in-image RVA to its on-disk PE file offset using the mapped PE section headers. */
+inline bool rva_to_pe_file_offset(const uint8_t* pe_image, size_t image_size, uint32_t rva, uint32_t& out_file_off) {
+    out_file_off = 0u;
+    if (!pe_image || image_size < 0x200u || rva >= image_size)
+        return false;
+    if (pe_image[0] != 'M' || pe_image[1] != 'Z')
+        return false;
+    uint32_t pe_off = 0u;
+    for (int i = 0; i < 4; ++i)
+        pe_off |= static_cast<uint32_t>(pe_image[0x3C + i]) << (i * 8);
+    if (pe_off + 24u > image_size || pe_image[pe_off] != 'P' || pe_image[pe_off + 1] != 'E')
+        return false;
+    const uint16_t num_sections = static_cast<uint16_t>(
+        static_cast<uint16_t>(pe_image[pe_off + 6u])
+        | (static_cast<uint16_t>(pe_image[pe_off + 7u]) << 8)
+    );
+    const uint16_t opt_size = static_cast<uint16_t>(
+        static_cast<uint16_t>(pe_image[pe_off + 20u])
+        | (static_cast<uint16_t>(pe_image[pe_off + 21u]) << 8)
+    );
+    const size_t sec_table = static_cast<size_t>(pe_off) + 24u + opt_size;
+    if (sec_table + static_cast<size_t>(num_sections) * 40u > image_size)
+        return false;
+    for (uint16_t i = 0; i < num_sections; ++i) {
+        const uint8_t* sh = pe_image + sec_table + static_cast<size_t>(i) * 40u;
+        uint32_t vsize = 0u, vaddr = 0u, raw_size = 0u, raw_ptr = 0u;
+        for (int b = 0; b < 4; ++b) {
+            vsize |= static_cast<uint32_t>(sh[8 + b]) << (b * 8);
+            vaddr |= static_cast<uint32_t>(sh[12 + b]) << (b * 8);
+            raw_size |= static_cast<uint32_t>(sh[16 + b]) << (b * 8);
+            raw_ptr |= static_cast<uint32_t>(sh[20 + b]) << (b * 8);
+        }
+        const uint32_t span = (vsize < raw_size) ? vsize : raw_size;
+        if (rva >= vaddr && rva - vaddr < span) {
+            out_file_off = raw_ptr + (rva - vaddr);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Verify that 5 bytes read from the verified stock PE on disk are `opcode rel32` targeting expected_target_rva. */
+inline bool pe_disk_bytes_match_call_target(
+    const uint8_t disk_bytes[5],
+    uint32_t call_rva,
+    uint8_t expected_opcode,
+    uint32_t expected_target_rva
+) {
+    if (!disk_bytes || (expected_opcode != 0xE8u && expected_opcode != 0xE9u))
+        return false;
+    if (disk_bytes[0] != expected_opcode)
+        return false;
+    uint32_t rel_u = 0u;
+    for (int i = 0; i < 4; ++i)
+        rel_u |= static_cast<uint32_t>(disk_bytes[1 + i]) << (i * 8);
+    const int32_t rel = static_cast<int32_t>(rel_u);
+    const int64_t target = static_cast<int64_t>(call_rva) + 5 + static_cast<int64_t>(rel);
+    return target == static_cast<int64_t>(expected_target_rva);
+}
+
+enum class ExternalCallDecision : uint8_t {
+    HookStock = 0,
+    HookChainExternal = 1,
+    Reject = 2,
+};
+
+inline ExternalCallDecision decide_external_call_hook(
+    bool matches_stock_live,
+    bool pre_chainload_loaded,
+    bool known_build,
+    bool disk_target_matches,
+    bool live_target_exec,
+    bool in_own_slab
+) {
+    if (matches_stock_live)
+        return ExternalCallDecision::HookStock;
+    if (pre_chainload_loaded && known_build && disk_target_matches && live_target_exec && !in_own_slab)
+        return ExternalCallDecision::HookChainExternal;
+    return ExternalCallDecision::Reject;
+}
+
+/* Preserve ecke101 dirttown-vr.dll finalizeUi caller-address verification (0x7CB05A == site 1). */
+inline bool should_hook_mod_settings_render_site(bool ecke101_vr_loaded, size_t site_index) {
+    return !(ecke101_vr_loaded && site_index == 1u);
+}
 
 /* Pure chainload symbol lookup shared by version.dll dynamic forwarders and native unit tests.
  * Uses stored handles when available and falls back to `fallback_get_module` only while an
@@ -1166,10 +1353,16 @@ inline void parse_dt_mods_toml(
 
         if (sec == sec_chainload) {
             if (chainloads) {
-                if (cstr_eq_ci(val, "true"))
+                if (cstr_eq_ci(id, "auto_discover")) {
+                    if (cstr_eq_ci(val, "true"))
+                        chainloads->auto_discover = true;
+                    else if (cstr_eq_ci(val, "false"))
+                        chainloads->auto_discover = false;
+                } else if (cstr_eq_ci(val, "true")) {
                     chainloads->add(id);
-                else if (cstr_eq_ci(val, "false"))
-                    chainloads->remove(id);
+                } else if (cstr_eq_ci(val, "false")) {
+                    chainloads->add_disabled(id);
+                }
             }
             continue;
         }

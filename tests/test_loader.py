@@ -3015,6 +3015,130 @@ class TestLoader(unittest.TestCase):
             self.assertIn("materials", readme_text)
             self.assertIn("heavy-shaders", readme_text)
 
+    def test_multi_loader_chainload_classification_isolation_and_runtime_only_readme(self) -> None:
+        import importlib.util
+
+        stock_exe = b"FAKE_STOCK_EXE_MULTI_CHAINLOAD"
+        stock_exe_sha = sha256_bytes(stock_exe)
+        stock_pack = b"STOCK_DATA_PACK_BYTES"
+        modified_pack = b"MODIFIED_DATA_PACK_BYTES"
+        own_host = make_synthetic_win64_dll(
+            b"ModLoaderApi\x00ModLoaderMachineDisplay\x00" + core.OWN_HOST_SIGNATURE + b" v0.6.0"
+        )
+        veilednet_dll = make_synthetic_win64_dll(
+            b"ModLoaderApi\x00ModLoaderMachineDisplay\x00DT-MOD-LOADER-VERSION=2.3.1;\x00"
+        )
+        cp_dll = make_synthetic_win64_dll(b"DT_PROTECTED_PACKS\x00sideloader\x00")
+        jewaldt_dll = make_synthetic_win64_dll(b"Mod Menu Files\\mod-menu-settings.ini\x00")
+        generic_dll = make_synthetic_win64_dll(b"SOME_OTHER_PROXY\x00")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game_dir = root / "Dirt Town"
+            kit_dir = root / "kit"
+            data_dir = root / "data"
+            loader_dir = root / "loader"
+            profile_dir = root / "profile"
+            for d in (game_dir, kit_dir / "runtime", data_dir, loader_dir, profile_dir / "mods"):
+                d.mkdir(parents=True)
+
+            (game_dir / "dirttown.exe").write_bytes(stock_exe)
+            (game_dir / "data.pack").write_bytes(modified_pack)
+            (kit_dir / "runtime/version.dll").write_bytes(own_host)
+            (loader_dir / core.STOCK_MANIFEST).write_text(
+                f"{stock_exe_sha}  dirttown.exe\n{sha256_bytes(stock_pack)}  data.pack\n",
+                encoding="utf-8",
+            )
+
+            # 1. Foreign version.dll classification across all 5 categories.
+            p_own = root / "own.dll"
+            p_vl = root / "vl.dll"
+            p_cp = root / "cp.dll"
+            p_jw = root / "jw.dll"
+            p_gen = root / "gen.dll"
+            p_own.write_bytes(own_host)
+            p_vl.write_bytes(veilednet_dll)
+            p_cp.write_bytes(cp_dll)
+            p_jw.write_bytes(jewaldt_dll)
+            p_gen.write_bytes(generic_dll)
+            self.assertEqual(core._inspect_foreign_host_dll(p_own), ("own-runtime-host", None))
+            self.assertEqual(core._inspect_foreign_host_dll(p_vl), ("modloader-api", "2.3.1"))
+            self.assertEqual(core._inspect_foreign_host_dll(p_cp), ("componentopierce-sideloader", None))
+            self.assertEqual(core._inspect_foreign_host_dll(p_jw), ("jewaldt-mod-menu", None))
+            self.assertEqual(core._inspect_foreign_host_dll(p_gen), ("foreign-version-dll", None))
+
+            # 2. Standalone Runtime-Only dt_chainload_*.dll auto-discovery + explicit `= false` veto +
+            #    third-party launcher / dxgi.dll / vrprobe.dll / Componentopierce stock data.pack health checks.
+            (game_dir / "dt_chainload_cp.dll").write_bytes(cp_dll)
+            (game_dir / "dt_chainload_blocked.dll").write_bytes(jewaldt_dll)
+            (game_dir / "dt_mods.toml").write_text(
+                '[chainload]\n"dt_chainload_blocked.dll" = false\n', encoding="utf-8"
+            )
+            (game_dir / "DirtTownLauncher.exe").write_bytes(b"MZ")
+            (game_dir / "modloader_dt.exe").write_bytes(b"MZ")
+            (game_dir / "dxgi.dll").write_bytes(b"MZ")
+            (game_dir / "vrprobe.dll").write_bytes(b"MZ")
+
+            with patch.object(core, "KNOWN_STOCK_BUILDS", {stock_exe_sha: ("27184849", core.STOCK_MANIFEST)}):
+                st = core.inspect_game(game_dir, kit_dir, loader_dir, profile_dir=profile_dir)
+                self.assertEqual(st.chainload_dlls, ("dt_chainload_cp.dll",))
+                codes = {issue.code for issue in st.health_issues}
+                self.assertIn("coexisting_dirttown_launcher", codes)
+                self.assertIn("coexisting_modloader_dt", codes)
+                self.assertIn("coexisting_dxgi", codes)
+                self.assertIn("coexisting_vr_shim", codes)
+                self.assertIn("componentopierce_requires_stock_datapack", codes)
+
+                # 3. deploy_to_steam isolates native plugins in dt_mods/ when modloader_dt.exe / DirtTownLauncher.exe
+                #    is present (even with no chainload selected) AND vetoes unmanaged dt_chainload_*.dll files.
+                pkg_zip = root / "sample.zip"
+                make_synthetic_plugin_zip(pkg_zip, "sample-mod", "Sample Mod", "sample.dll", stock_exe_sha)
+                pkg = core.import_mod_zip(pkg_zip, data_dir)
+
+                # Also deploy an official mod whose profile dir later gets a `.modloader` marker (veilednet-owned).
+                off_zip = root / "official_mod.zip"
+                with zipfile.ZipFile(off_zip, "w") as zf:
+                    zf.writestr("mod.toml", 'format = 1\nname = "Sample Official"\n')
+                pkg_off = core.import_mod_zip(off_zip, data_dir)
+
+                dep = core.deploy_to_steam(
+                    game_dir,
+                    [pkg, pkg_off],
+                    kit_dir,
+                    data_dir,
+                    loader_dir,
+                    verify_depot=True,
+                    profile_dir=profile_dir,
+                )
+                self.assertEqual(dep["native_mods_dir"], "dt_mods")
+                self.assertTrue((game_dir / "dt_mods/sample-mod/mod.json").is_file())
+                cfg_text = (game_dir / core.CONFIG_FILENAME).read_text(encoding="utf-8")
+                self.assertIn('"dt_chainload_cp.dll" = false', cfg_text)
+                self.assertIn('"dt_chainload_blocked.dll" = false', cfg_text)
+
+                # Mark profile official folder with veilednet `.modloader` sentinel -> uninstall must NOT delete it!
+                off_id = dep["managed_official_mods"][0]
+                off_dir = profile_dir / "mods" / off_id
+                self.assertTrue(off_dir.is_dir())
+                (off_dir / ".modloader").write_text("veilednet\n", encoding="utf-8")
+
+                core.uninstall_from_steam(game_dir, data_dir, profile_dir=profile_dir)
+                self.assertTrue(off_dir.is_dir(), "Uninstall must preserve %APPDATA% folders carrying .modloader")
+
+            # 4. Runtime Only ZIP README documents standalone rename-to-dt_chainload_*.dll + dt_mods/ + 4 exports.
+            spec = importlib.util.spec_from_file_location("dt_build_release_rt", ROOT / "scripts/build_release.py")
+            assert spec and spec.loader
+            br = importlib.util.module_from_spec(spec)
+            sys.modules["dt_build_release_rt"] = br
+            spec.loader.exec_module(br)
+            rt_zip = br.build_runtime_only_zip(root / "rt-out", kit_dir / "runtime/version.dll", version="0.6.0")
+            with zipfile.ZipFile(rt_zip, "r") as zf:
+                rt_readme = zf.read("README.md").decode("utf-8")
+            self.assertIn("dt_chainload_<name>.dll", rt_readme)
+            self.assertIn("dt_mods/<id>/", rt_readme)
+            self.assertIn("ModLoaderMachineDisplay", rt_readme)
+            self.assertIn("[chainload]", rt_readme)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

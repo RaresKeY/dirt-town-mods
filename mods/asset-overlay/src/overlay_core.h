@@ -2812,4 +2812,75 @@ inline bool gcc_string_vec_append_unique(
     return true;
 }
 
+enum class AobReadSiteKind : uint8_t {
+    None = 0,
+    Pristine = 1,       // Bytes [0..19) match stock prologue -> hook_jump
+    ChainedFf25 = 2,    // Bytes [0..19) are FF 25 00 00 00 00 <abs64> 90*5 -> atomic ptr swap at +6
+    ChainedE9 = 3,      // Byte 0 is E9 <rel32> -> hook_jump(5) chaining through E9 target
+};
+
+struct AobReadSiteMatch {
+    AobReadSiteKind kind = AobReadSiteKind::None;
+    size_t offset = kPatternNotFound;
+    uint64_t existing_target = 0; // Absolute pointer for ChainedFf25; signed rel32 cast to u64 for ChainedE9
+};
+
+/* Locate ReadPackOrFile uniquely in `.text`, tolerating a pre-chainloaded loader's
+ * FF 25 00 00 00 00 <abs64> 90*5 or E9 <rel32> detour when the post-prologue tail
+ * [19..19+tail_len) matches uniquely (exactly 1 match; fails closed on 0 or >1). */
+inline AobReadSiteMatch find_unique_aob_read_site(
+    const uint8_t* text,
+    size_t text_size,
+    const uint8_t* pristine_sig,
+    size_t pristine_len,
+    const uint8_t* tail_sig,
+    size_t tail_len,
+    size_t prologue_len = 19u
+) {
+    AobReadSiteMatch res{};
+    if (!text || text_size == 0u)
+        return res;
+    if (pristine_sig && pristine_len > 0u) {
+        const size_t off = find_unique_pattern(text, text_size, pristine_sig, pristine_len);
+        if (off != kPatternNotFound) {
+            res.kind = AobReadSiteKind::Pristine;
+            res.offset = off;
+            return res;
+        }
+    }
+    if (!tail_sig || tail_len == 0u || text_size < prologue_len + tail_len)
+        return res;
+    const size_t tail_off = find_unique_pattern(text, text_size, tail_sig, tail_len);
+    if (tail_off == kPatternNotFound || tail_off < prologue_len)
+        return res;
+    const size_t fn_off = tail_off - prologue_len;
+    const uint8_t* p = text + fn_off;
+    // Veilednet / 14-byte indirect absolute jump + 5 NOPs.
+    if (prologue_len >= 19u
+        && p[0] == 0xFFu && p[1] == 0x25u
+        && p[2] == 0x00u && p[3] == 0x00u && p[4] == 0x00u && p[5] == 0x00u
+        && p[14] == 0x90u && p[15] == 0x90u && p[16] == 0x90u && p[17] == 0x90u && p[18] == 0x90u) {
+        uint64_t ptr = 0u;
+        for (int i = 0; i < 8; ++i)
+            ptr |= static_cast<uint64_t>(p[6 + i]) << (i * 8);
+        if (ptr != 0u) {
+            res.kind = AobReadSiteKind::ChainedFf25;
+            res.offset = fn_off;
+            res.existing_target = ptr;
+            return res;
+        }
+    }
+    // 5-byte relative jump (e.g. retour::RawDetour / MinHook).
+    if (p[0] == 0xE9u) {
+        uint32_t rel_u = 0u;
+        for (int i = 0; i < 4; ++i)
+            rel_u |= static_cast<uint32_t>(p[1 + i]) << (i * 8);
+        res.kind = AobReadSiteKind::ChainedE9;
+        res.offset = fn_off;
+        res.existing_target = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(rel_u)));
+        return res;
+    }
+    return res;
+}
+
 } // namespace dt_overlay

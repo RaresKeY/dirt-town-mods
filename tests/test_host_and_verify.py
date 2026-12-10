@@ -39,12 +39,14 @@ EXPECTED_VERSION_EXPORTS = {
     "ModLoaderApi",
     "ModLoaderNoticeBottom",
     "ModLoaderVersion",
+    "ModLoaderMachineDisplay",
 }
 
 EXPECTED_CHAINLOAD_ORDINALS = {
     "ModLoaderApi": 18,
     "ModLoaderNoticeBottom": 19,
     "ModLoaderVersion": 20,
+    "ModLoaderMachineDisplay": 21,
 }
 
 
@@ -137,7 +139,7 @@ class TestHostAndVerify(unittest.TestCase):
             self.assertIn(b"Dirt Town Native Mod Loader runtime host v0.6.0 (ABI v1) starting", dll_bytes)
             imports, exports = parse_pe_imports_and_exports(out_dll)
             self.assertEqual(imports, {"kernel32.dll"}, f"Unexpected host imports: {imports}")
-            self.assertEqual(len(exports), 20, f"Expected 20 exports, got {len(exports)}: {exports}")
+            self.assertEqual(len(exports), 21, f"Expected 21 exports, got {len(exports)}: {exports}")
             self.assertEqual(set(exports.keys()), EXPECTED_VERSION_EXPORTS, f"Host exports mismatch: {exports}")
             for name, ordinal in EXPECTED_CHAINLOAD_ORDINALS.items():
                 self.assertEqual(exports.get(name), ordinal, f"Export {name} ordinal mismatch: {exports}")

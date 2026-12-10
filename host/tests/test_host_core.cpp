@@ -964,6 +964,116 @@ void test_own_host_signature_and_instance_event_name() {
     std::printf("[PASS] test_own_host_signature_and_instance_event_name\n");
 }
 
+static void test_chainload_autodiscover_dual_abi_and_external_call_gate() {
+    // 1. Auto-discovery filename validation + explicit `= false` veto + `auto_discover = false`.
+    assert(is_auto_chainload_filename("dt_chainload_keem.dll"));
+    assert(is_auto_chainload_filename("DT_CHAINLOAD_CP.DLL"));
+    assert(!is_auto_chainload_filename("dt_chainload_.dll"));
+    assert(!is_auto_chainload_filename("version.dll"));
+    assert(!is_auto_chainload_filename("other.dll"));
+    assert(!is_auto_chainload_filename("../dt_chainload_x.dll"));
+
+    ChainloadList list{};
+    list.reset();
+    const char* cfg =
+        "[chainload]\n"
+        "\"dt_chainload_keem.dll\" = true\n"
+        "\"dt_chainload_blocked.dll\" = false\n";
+    parse_dt_mods_toml(cfg, nullptr, 0u, &list);
+    assert(list.count == 1u && cstr_eq(list.names[0], "dt_chainload_keem.dll"));
+    assert(list.is_disabled("dt_chainload_blocked.dll"));
+    assert(!list.add_auto_discovered("dt_chainload_blocked.dll"));
+    assert(list.add_auto_discovered("dt_chainload_jewaldt.dll"));
+    assert(list.count == 2u && cstr_eq(list.names[1], "dt_chainload_jewaldt.dll"));
+
+    ChainloadList no_auto{};
+    no_auto.reset();
+    parse_dt_mods_toml("[chainload]\nauto_discover = false\n", nullptr, 0u, &no_auto);
+    assert(!no_auto.auto_discover);
+    assert(!no_auto.add_auto_discovered("dt_chainload_keem.dll"));
+
+    // 2. Dual-ABI ModLoaderApi suppression only on active native-load TID.
+    assert(should_forward_mod_loader_api(0u, 100u));
+    assert(!should_forward_mod_loader_api(100u, 100u));
+    assert(should_forward_mod_loader_api(100u, 200u));
+
+    // 3. Executable memory protection predicate rejects non-exec and PAGE_GUARD.
+    assert(is_exec_mem_protect(0x10u));
+    assert(is_exec_mem_protect(0x20u));
+    assert(is_exec_mem_protect(0x40u));
+    assert(is_exec_mem_protect(0x80u));
+    assert(!is_exec_mem_protect(0x04u));
+    assert(!is_exec_mem_protect(0x120u)); // PAGE_EXECUTE_READ | PAGE_GUARD
+
+    // 4. RVA -> PE file offset + on-disk E8/E9 stock call target verification.
+    uint8_t pe[0x3000]{};
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    const uint32_t pe_off = 0x80u;
+    std::memcpy(pe + 0x3C, &pe_off, 4);
+    pe[pe_off] = 'P';
+    pe[pe_off + 1] = 'E';
+    const uint16_t nsec = 1u;
+    const uint16_t opt_sz = 0xF0u;
+    std::memcpy(pe + pe_off + 6, &nsec, 2);
+    std::memcpy(pe + pe_off + 20, &opt_sz, 2);
+    const size_t sh = pe_off + 24u + opt_sz;
+    const uint32_t vsize = 0x2000u, vaddr = 0x1000u, rsize = 0x1800u, rptr = 0x400u;
+    std::memcpy(pe + sh + 8, &vsize, 4);
+    std::memcpy(pe + sh + 12, &vaddr, 4);
+    std::memcpy(pe + sh + 16, &rsize, 4);
+    std::memcpy(pe + sh + 20, &rptr, 4);
+
+    uint32_t foff = 0u;
+    assert(rva_to_pe_file_offset(pe, sizeof(pe), 0x1234u, foff));
+    assert(foff == 0x634u);
+    assert(!rva_to_pe_file_offset(pe, sizeof(pe), 0x3000u, foff));
+
+    // E8 from 0x7C9336 -> 0x7A1160: rel = 0x7A1160 - (0x7C9336 + 5) = -0x281DB.
+    uint8_t call_bytes[5] = {0xE8u, 0, 0, 0, 0};
+    const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(0x7A1160u) - static_cast<int64_t>(0x7C9336u + 5u));
+    std::memcpy(call_bytes + 1, &rel, 4);
+    assert(pe_disk_bytes_match_call_target(call_bytes, 0x7C9336u, 0xE8u, 0x7A1160u));
+    assert(!pe_disk_bytes_match_call_target(call_bytes, 0x7C9336u, 0xE8u, 0x7A1164u));
+    assert(!pe_disk_bytes_match_call_target(call_bytes, 0x7C9336u, 0xE9u, 0x7A1160u));
+
+    // 5. Fail-closed external E8/E9 hook_call decision gate.
+    assert(decide_external_call_hook(true, false, false, false, false, true) == ExternalCallDecision::HookStock);
+    assert(decide_external_call_hook(false, true, true, true, true, false) == ExternalCallDecision::HookChainExternal);
+    assert(decide_external_call_hook(false, false, true, true, true, false) == ExternalCallDecision::Reject);
+    assert(decide_external_call_hook(false, true, false, true, true, false) == ExternalCallDecision::Reject);
+    assert(decide_external_call_hook(false, true, true, false, true, false) == ExternalCallDecision::Reject);
+    assert(decide_external_call_hook(false, true, true, true, false, false) == ExternalCallDecision::Reject);
+    assert(decide_external_call_hook(false, true, true, true, true, true) == ExternalCallDecision::Reject);
+
+    // 6. ecke101 dirttown-vr.dll site-1 preservation.
+    assert(should_hook_mod_settings_render_site(false, 1u));
+    assert(!should_hook_mod_settings_render_site(true, 1u));
+    assert(should_hook_mod_settings_render_site(true, 0u));
+    assert(should_hook_mod_settings_render_site(true, 2u));
+    assert(should_hook_mod_settings_render_site(true, 3u));
+
+    // 7. ModLoaderMachineDisplay symbol forwarding resolution.
+    int disp_tag = 7;
+    int mod_tag = 9;
+    void* resolved = resolve_chainload_symbol(
+        list,
+        list.count,
+        nullptr,
+        "ModLoaderMachineDisplay",
+        nullptr,
+        [](size_t) { return ChainloadState::Loaded; },
+        [&](size_t i) -> void* { return i == 0u ? &mod_tag : nullptr; },
+        [](const char*) -> void* { return nullptr; },
+        [&](void* m, const char* s) -> void* {
+            return (m == &mod_tag && cstr_eq(s, "ModLoaderMachineDisplay")) ? &disp_tag : nullptr;
+        }
+    );
+    assert(resolved == &disp_tag);
+
+    std::printf("[PASS] test_chainload_autodiscover_dual_abi_and_external_call_gate\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -981,6 +1091,7 @@ int main() {
     test_mod_settings_pagination();
     test_exe_hash_cache_and_pe_invalidation();
     test_own_host_signature_and_instance_event_name();
+    test_chainload_autodiscover_dual_abi_and_external_call_gate();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

@@ -6,7 +6,8 @@
 .extern dt_version_procs
 .extern dt_resolve_version_export
 .extern dt_ep_address
-.extern dt_host_bootstrap
+.extern dt_host_bootstrap_phase1
+.extern dt_host_bootstrap_phase2
 .extern dt_host_dispatch_graphics_rows
 .extern dt_host_stock_graphics_tail
 
@@ -55,8 +56,11 @@ VERSION_PROXY 14
 VERSION_PROXY 15
 VERSION_PROXY 16
 
-/* Entry-point bootstrap trampoline: runs on the main thread AFTER Windows releases
+/* Entry-point bootstrap phase 1: runs on the main thread AFTER Windows releases
  * the DLL loader lock and BEFORE dirttown.exe executes its first instruction.
+ * Loads pre-chainloaded third-party DLLs on pristine .text; if any chainloaded DLL
+ * hooked dirttown.exe's PE EntryPoint, bounces through dt_ep_address and re-enters
+ * dt_host_ep_phase2_trampoline before jumping to the restored game entry point.
  */
 .globl dt_host_ep_trampoline
 dt_host_ep_trampoline:
@@ -68,7 +72,31 @@ dt_host_ep_trampoline:
     pushq %r8
     pushq %r9
     subq $32, %rsp
-    call dt_host_bootstrap
+    call dt_host_bootstrap_phase1
+    testl %eax, %eax
+    jnz .Lep_bounce_to_chainload
+    call dt_host_bootstrap_phase2
+.Lep_bounce_to_chainload:
+    addq $32, %rsp
+    popq %r9
+    popq %r8
+    popq %rdx
+    popq %rcx
+    movq %rbp, %rsp
+    popq %rbp
+    jmp *dt_ep_address(%rip)
+
+.globl dt_host_ep_phase2_trampoline
+dt_host_ep_phase2_trampoline:
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    pushq %rcx
+    pushq %rdx
+    pushq %r8
+    pushq %r9
+    subq $32, %rsp
+    call dt_host_bootstrap_phase2
     addq $32, %rsp
     popq %r9
     popq %r8

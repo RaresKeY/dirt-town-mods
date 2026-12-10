@@ -513,10 +513,12 @@ def parse_chainload_csv(raw: str) -> list[str]:
     return out
 
 
-def parse_chainload_toml(text: str) -> tuple[str, ...]:
-    """Read enabled sibling DLL names from a [chainload] section in dt_mods.toml."""
+def parse_chainload_toml_ex(text: str) -> tuple[tuple[str, ...], frozenset[str], bool]:
+    """Read `[chainload]` entries into (enabled_names, disabled_lower_names, auto_discover)."""
     in_chain = False
     items: list[str] = []
+    disabled: set[str] = set()
+    auto_discover = True
     for raw_line in text.splitlines():
         line = raw_line.split("#", 1)[0].strip()
         if not line:
@@ -529,15 +531,63 @@ def parse_chainload_toml(text: str) -> tuple[str, ...]:
         left, right = line.split("=", 1)
         key = left.strip().strip('"')
         val = right.strip().lower()
+        if key.lower() == "auto_discover":
+            if val == "true":
+                auto_discover = True
+            elif val == "false":
+                auto_discover = False
+            continue
         try:
             norm = normalize_chainload_name(key)
         except ValueError:
             continue
         if val == "true":
+            disabled.discard(norm.lower())
             if not any(x.lower() == norm.lower() for x in items):
                 items.append(norm)
         elif val == "false":
+            disabled.add(norm.lower())
             items = [x for x in items if x.lower() != norm.lower()]
+    return tuple(items), frozenset(disabled), auto_discover
+
+
+def parse_chainload_toml(text: str) -> tuple[str, ...]:
+    """Read enabled sibling DLL names from a [chainload] section in dt_mods.toml."""
+    enabled, _, _ = parse_chainload_toml_ex(text)
+    return enabled
+
+
+def _discover_auto_chainloads(
+    game_dir: Path,
+    existing: tuple[str, ...],
+    disabled_lower: frozenset[str] = frozenset(),
+    *,
+    auto_discover: bool = True,
+) -> tuple[str, ...]:
+    """Append standalone Runtime-Only `dt_chainload_*.dll` files in deterministic order."""
+    if not auto_discover:
+        return existing
+    items = list(existing)
+    seen = {x.lower() for x in items}
+    try:
+        entries = sorted(game_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return tuple(items)
+    for cand in entries:
+        if cand.is_symlink() or not cand.is_file():
+            continue
+        cname = cand.name
+        clow = cname.lower()
+        if not (clow.startswith("dt_chainload_") and clow.endswith(".dll") and len(cname) > len("dt_chainload_.dll")):
+            continue
+        if clow in disabled_lower or clow in seen:
+            continue
+        try:
+            norm = normalize_chainload_name(cname)
+        except ValueError:
+            continue
+        items.append(norm)
+        seen.add(clow)
     return tuple(items)
 
 
@@ -554,6 +604,12 @@ def detect_third_party_items(
         found.append(WINMM_DLL_NAME)
     if (game_dir / "modloader_dt.exe").is_file() and not (game_dir / "modloader_dt.exe").is_symlink():
         found.append("modloader_dt.exe")
+    if (game_dir / "DirtTownLauncher.exe").is_file() and not (game_dir / "DirtTownLauncher.exe").is_symlink():
+        found.append("DirtTownLauncher.exe")
+    if (game_dir / "dxgi.dll").is_file() and not (game_dir / "dxgi.dll").is_symlink():
+        found.append("dxgi.dll")
+    if (game_dir / "vrprobe.dll").is_file() and not (game_dir / "vrprobe.dll").is_symlink():
+        found.append("vrprobe.dll")
     mods_dir = game_dir / "mods"
     if mods_dir.is_dir() and not mods_dir.is_symlink():
         try:
@@ -792,7 +848,7 @@ def is_our_runtime_host_dll(path: Path) -> bool:
 
 
 def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
-    """Safely inspect a Win64 version.dll binary for known community ModLoaderApi markers."""
+    """Safely inspect a Win64 version.dll binary for known community loader markers."""
     try:
         if not path.is_file() or path.is_symlink():
             return None, None
@@ -804,7 +860,7 @@ def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
         return None, None
     if OWN_HOST_SIGNATURE in raw:
         return "own-runtime-host", None
-    has_api = b"ModLoaderApi" in raw
+    has_api = (b"ModLoaderApi" in raw) or (b"ModLoaderMachineDisplay" in raw)
     ver_marker: str | None = None
     marker = b"DT-MOD-LOADER-VERSION="
     pos = raw.find(marker)
@@ -812,7 +868,7 @@ def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
         tail = raw[pos + len(marker):pos + len(marker) + 32]
         chars: list[str] = []
         for b in tail:
-            if 0x21 <= b <= 0x7E:
+            if 0x21 <= b <= 0x7E and b != ord(";"):
                 chars.append(chr(b))
             else:
                 break
@@ -820,6 +876,10 @@ def _inspect_foreign_host_dll(path: Path) -> tuple[str | None, str | None]:
             ver_marker = "".join(chars)
     if has_api or ver_marker is not None:
         return "modloader-api", ver_marker
+    if b"DT_PROTECTED_PACKS" in raw:
+        return "componentopierce-sideloader", None
+    if b"Mod Menu Files" in raw or b"mod-menu-settings.ini" in raw:
+        return "jewaldt-mod-menu", None
     return "foreign-version-dll", None
 
 
@@ -3134,11 +3194,17 @@ def inspect_game(
 
     chainloads: tuple[str, ...] = tuple(state_chainloads)
     cfg_path = game_dir / CONFIG_FILENAME
-    if not chainloads and cfg_path.is_file() and not cfg_path.is_symlink():
-        try:
-            chainloads = parse_chainload_toml(cfg_path.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            chainloads = ()
+    if not chainloads:
+        disabled_cl: frozenset[str] = frozenset()
+        auto_cl = True
+        if cfg_path.is_file() and not cfg_path.is_symlink():
+            try:
+                chainloads, disabled_cl, auto_cl = parse_chainload_toml_ex(
+                    cfg_path.read_text(encoding="utf-8", errors="replace")
+                )
+            except OSError:
+                chainloads = ()
+        chainloads = _discover_auto_chainloads(game_dir, chainloads, disabled_cl, auto_discover=auto_cl)
 
     data_pack_modified = False
     missing: list[str] = []
@@ -3254,8 +3320,73 @@ def inspect_game(
             severity="info",
             code="coexisting_modloader_dt",
             title="Coexisting modloader_dt.exe detected",
-            detail="A separate custom launcher (modloader_dt.exe) was detected and will coexist untouched.",
+            detail=(
+                "A separate custom launcher (modloader_dt.exe) was detected; native plugins will isolate "
+                "into dt_mods/ automatically to avoid mods/ directory conflicts."
+            ),
             action="",
+        ))
+
+    if "DirtTownLauncher.exe" in third_party:
+        health_issues.append(GameHealthIssue(
+            severity="warn",
+            code="coexisting_dirttown_launcher",
+            title="Coexisting DirtTownLauncher.exe detected",
+            detail=(
+                "Launching Dirt Town through DirtTownLauncher.exe can overwrite version.dll unless "
+                "keep_installed_sideloader is enabled. Launch via Steam or this loader once chainloading is configured."
+            ),
+            action="",
+        ))
+
+    if "dxgi.dll" in third_party:
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="coexisting_dxgi",
+            title="Coexisting dxgi.dll proxy detected",
+            detail=(
+                "A third-party dxgi.dll proxy is present beside dirttown.exe and coexists cleanly with "
+                "this loader's version.dll host."
+            ),
+            action="",
+        ))
+
+    if "vrprobe.dll" in third_party:
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="coexisting_vr_shim",
+            title="Coexisting VR shim detected (vrprobe.dll)",
+            detail=(
+                "An SDL3_DYNAMIC_API VR shim (vrprobe.dll) was detected alongside dirttown.exe. "
+                "It coexists with version.dll; launch through your VR launcher or keep SDL3_DYNAMIC_API set."
+            ),
+            action="",
+        ))
+
+    has_cp_sideloader = (foreign_host_kind == "componentopierce-sideloader")
+    if not has_cp_sideloader:
+        for cand_name in ([preserved_foreign] if preserved_foreign else []) + list(chainloads):
+            if not cand_name:
+                continue
+            try:
+                cand_rel = _safe_relpath(cand_name)
+            except ValueError:
+                continue
+            ckind, _ = _inspect_foreign_host_dll(game_dir / cand_rel)
+            if ckind == "componentopierce-sideloader":
+                has_cp_sideloader = True
+                break
+    if has_cp_sideloader and data_pack_modified:
+        health_issues.append(GameHealthIssue(
+            severity="warn",
+            code="componentopierce_requires_stock_datapack",
+            title="Chainloaded sideloader requires unmodified stock data.pack",
+            detail=(
+                "A detected third-party sideloader checks the SHA-256 of data.pack on disk and refuses to load "
+                "when data.pack has been modified. Restore stock data.pack via Steam verification and use "
+                "non-destructive overlays instead."
+            ),
+            action="verify_steam_files",
         ))
 
     unmanaged_mods_items = [item for item in third_party if item.startswith("mods/")]
@@ -3299,6 +3430,7 @@ def _format_dt_mods_toml(
     enabled_ids: set[str],
     priorities: dict[str, int],
     chainload_dlls: tuple[str, ...] | list[str] = (),
+    disabled_chainload_dlls: tuple[str, ...] | list[str] = (),
 ) -> str:
     # Invalidate choices made from a game session that predates this deployment.
     lines = ["# Dirt Town Native Mod Loader plugin configuration",
@@ -3309,10 +3441,12 @@ def _format_dt_mods_toml(
     lines.extend(["", "[priority]"])
     for mod in mods:
         lines.append(f'"{mod.id}" = {priorities.get(mod.id, mod.default_priority)}')
-    if chainload_dlls:
+    if chainload_dlls or disabled_chainload_dlls:
         lines.extend(["", "[chainload]"])
         for dll_name in chainload_dlls:
             lines.append(f'"{dll_name}" = true')
+        for dll_name in disabled_chainload_dlls:
+            lines.append(f'"{dll_name}" = false')
     lines.append("")
     return "\n".join(lines)
 
@@ -4404,9 +4538,34 @@ def deploy_to_steam(
                             "and enabled [chainload] coexistence."
                         )
 
-        # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading is active.
-        native_dir_name = NATIVE_ISOLATED_MODS_DIR if effective_chainloads else "mods"
+        # Namespace isolation: isolate native mod.json plugins in dt_mods/ whenever chainloading or
+        # any external mods/-scanning launcher (modloader_dt.exe / DirtTownLauncher.exe) is present.
+        has_external_mods_scanner = (
+            ((game_dir / "modloader_dt.exe").is_file() and not (game_dir / "modloader_dt.exe").is_symlink())
+            or ((game_dir / "DirtTownLauncher.exe").is_file() and not (game_dir / "DirtTownLauncher.exe").is_symlink())
+        )
+        native_dir_name = NATIVE_ISOLATED_MODS_DIR if (effective_chainloads or has_external_mods_scanner) else "mods"
         new_deployed_fps: dict[str, list[Any]] = {}
+
+        if data_pack_modified:
+            for cl_name in effective_chainloads:
+                try:
+                    cl_rel = _safe_relpath(cl_name)
+                except ValueError:
+                    continue
+                cl_path = game_dir / cl_rel
+                cl_kind, _ = _inspect_foreign_host_dll(cl_path)
+                if cl_kind is None:
+                    for tname, src_dll, _ in proxy_version_payloads:
+                        if tname.lower() == cl_name.lower():
+                            cl_kind, _ = _inspect_foreign_host_dll(src_dll)
+                            break
+                if cl_kind == "componentopierce-sideloader":
+                    warnings.append(
+                        f"Chainloaded sideloader '{cl_name}' requires an unmodified stock data.pack "
+                        "and will skip loading until stock data.pack is restored."
+                    )
+                    break
 
         # 1. Deploy (or clean in survival-without-host mode) version.dll runtime host.
         if need_host:
@@ -4823,7 +4982,7 @@ def deploy_to_steam(
             for stale_off in prev_official_mods - new_official_ids:
                 if SAFE_DIRNAME_RE.fullmatch(stale_off) and ".." not in stale_off:
                     sdir = old_prof_mods / stale_off
-                    if sdir.is_dir() and not sdir.is_symlink():
+                    if sdir.is_dir() and not sdir.is_symlink() and not (sdir / ".modloader").exists():
                         shutil.rmtree(sdir)
             if old_prof_mods.is_dir() and not old_prof_mods.is_symlink():
                 try:
@@ -4858,9 +5017,27 @@ def deploy_to_steam(
 
         cfg_path = game_dir / CONFIG_FILENAME
         if need_host:
+            active_chain_lower = {c.lower() for c in effective_chainloads}
+            disabled_chainloads: list[str] = []
+            try:
+                for cand in sorted(game_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if cand.is_symlink() or not cand.is_file():
+                        continue
+                    cname = cand.name
+                    clow = cname.lower()
+                    if clow.startswith("dt_chainload_") and clow.endswith(".dll") and clow not in active_chain_lower:
+                        disabled_chainloads.append(cname)
+            except OSError:
+                pass
             atomic_write(
                 cfg_path,
-                _format_dt_mods_toml(native_plugins, enabled_native_ids, priorities, effective_chainloads).encode("utf-8"),
+                _format_dt_mods_toml(
+                    native_plugins,
+                    enabled_native_ids,
+                    priorities,
+                    effective_chainloads,
+                    disabled_chainloads,
+                ).encode("utf-8"),
             )
         elif cfg_path.is_file() and not cfg_path.is_symlink():
             cfg_path.unlink()
@@ -5105,7 +5282,7 @@ def uninstall_from_steam(game_dir: Path, data_dir: Path, profile_dir: Path | Non
             for off_id in managed_official_mods:
                 if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
                     odir = prof_mods / off_id
-                    if odir.is_dir() and not odir.is_symlink():
+                    if odir.is_dir() and not odir.is_symlink() and not (odir / ".modloader").exists():
                         shutil.rmtree(odir)
             if prof_mods.is_dir() and not prof_mods.is_symlink():
                 try:

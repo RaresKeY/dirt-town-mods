@@ -20,3 +20,4 @@ EXPORTS
     ModLoaderApi @18
     ModLoaderNoticeBottom @19
     ModLoaderVersion @20
+    ModLoaderMachineDisplay @21

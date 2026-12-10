@@ -18,9 +18,11 @@
 | `Pack::listDir` | `0x13422A1 -> 0x1340870` | `0x12CF561 -> 0x12CDB50` | Appends deduplicated immediate child names from virtual/loose directories using the game's libstdc++ `operator new`/`operator delete`. |
 
 ### Unknown Builds (`allow_unknown_build: true` — Fail-Closed AOB Survival Mode)
-- Locates `.text` via a bounds-checked PE header walk (`find_pe_section`) and scans with `find_unique_pattern` for the unique 30-byte `ReadPackOrFile` prologue signature (`41 57 41 56 41 55 41 54 55 57 56 53 48 81 EC 28 04 00 00 48 8D BC 24 80 00 00 00 49 89 CC`).
-- **Fail-closed contract**: requires **exact single match** in `.text`; if `0` or `> 1` matches occur, logs a warning and returns `DT_MOD_ERR_UNSUPPORTED_BUILD` without patching any bytes.
-- Installs a 19-byte stolen-prologue trampoline (`dt_overlay_read_pack_or_file_orig`, living in the DLL's RX `.text` section with zero RWX allocations) via `DtHostApi::hook_jump` to redirect data-relative lookups to matching loose disk override files using a read-only local `GccString` (ABI-safe without requiring build-specific allocator RVAs), and logs clearly that loose-file overrides are active in AOB survival mode.
+- Locates `.text` via a bounds-checked PE header walk (`find_pe_section`) and scans via `find_unique_aob_read_site()`:
+  1. **Pristine**: exact unique match of the 30-byte `ReadPackOrFile` prologue signature (`41 57 41 56 ... 49 89 CC`) -> installs the 19-byte stolen-prologue trampoline (`dt_overlay_read_pack_or_file_orig`) via `DtHostApi::hook_jump`.
+  2. **Chained `FF 25` (pre-chainloaded loader)**: when a pre-chainloaded loader already patched `[0..19)` with `FF 25 00 00 00 00 <abs64> 90 90 90 90 90`, matches the untouched 29-byte post-prologue tail `[19..48)` uniquely and swaps the 8-byte target pointer at `+6` via `DtHostApi::patch_bytes` to chain through the prior handler.
+  3. **Chained `E9` (pre-chainloaded detour)**: when a pre-chainloaded loader wrote `E9 <rel32>` at `+0`, matches `[19..48)` uniquely and chains via `DtHostApi::hook_jump(fn_rva, live_5b, 5, ...)` through the existing jump target.
+- **Fail-closed contract**: requires **exact single match** in `.text`; if `0` or `> 1` matches occur (or the prefix is unrecognized), logs a warning and returns `DT_MOD_ERR_UNSUPPORTED_BUILD` without patching any bytes.
 
 ## 3. Discovery, Ordered Roots, Composable TOML Merging, `[[site_edit]]`, Hot Rescan & Public Service ABI v1
 - **Ordered overlay roots (`<game_dir>/dt_overlays/order.toml`)**: Parses `[[overlay]]` entries (`id`, `path`, `priority`, `merge_toml`, optional `enabled`), rejecting any `..` traversal, drive letter, UNC, or absolute path escape via `normalize_rel_subpath`, and mounts valid enabled roots in ascending `(priority, sequence)` order.

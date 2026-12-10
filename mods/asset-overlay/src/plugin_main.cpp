@@ -203,7 +203,17 @@ constexpr uint8_t kReadPackOrFileSig[30] = {
     0x48u, 0x8Du, 0xBCu, 0x24u, 0x80u, 0x00u, 0x00u, 0x00u,
     0x49u, 0x89u, 0xCCu,
 };
+// Untouched post-prologue tail [19..48) used when a pre-chainloaded loader already hooked [0..19).
+constexpr uint8_t kReadPackOrFileTailSig[29] = {
+    0x48u, 0x8Du, 0xBCu, 0x24u, 0x80u, 0x00u, 0x00u, 0x00u,
+    0x49u, 0x89u, 0xCCu,
+    0x48u, 0x8Du, 0x74u, 0x24u, 0x70u,
+    0x48u, 0x89u, 0xD3u,
+    0x48u, 0x89u, 0x7Cu, 0x24u, 0x70u,
+    0xC6u, 0x84u, 0x24u, 0x80u, 0x00u,
+};
 constexpr size_t kReadPackOrFilePrologueLen = 19u;
+using ReadPackOrFileFn = uint64_t (*)(const GccString*, void*, uint64_t, uint64_t);
 
 using PackReadEntryFn = uint8_t (*)(void* pack, const GccString* norm_key, GccString* out);
 using PackFindEntryFn = const void* (*)(void* pack, const GccString* norm_key);
@@ -265,6 +275,8 @@ PackListDirFn g_orig_list_dir = nullptr;
 
 bool g_aob_survival_mode = false;
 uint32_t g_aob_read_rva = 0;
+AobReadSiteKind g_aob_site_kind = AobReadSiteKind::None;
+ReadPackOrFileFn g_aob_chain_next = nullptr;
 
 Win32CriticalSection g_lock{};
 bool g_lock_initialized = false;
@@ -1304,6 +1316,17 @@ GccStringVec* hook_list_dir(GccStringVec* sret_out, void* pack, const GccString*
 // Unknown-Build AOB Survival Hook (ReadPackOrFile Loose-File Path Redirect)
 // ============================================================================
 
+inline uint64_t call_aob_read_orig(
+    const GccString* path,
+    void* out,
+    uint64_t arg3,
+    uint64_t arg4
+) {
+    if (g_aob_chain_next)
+        return g_aob_chain_next(path, out, arg3, arg4);
+    return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+}
+
 uint64_t hook_aob_read_pack_or_file(
     const GccString* path,
     void* out,
@@ -1311,17 +1334,17 @@ uint64_t hook_aob_read_pack_or_file(
     uint64_t arg4
 ) {
     if (!path || !path->ptr || path->size == 0)
-        return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+        return call_aob_read_orig(path, out, arg3, arg4);
     if (__atomic_load_n(&g_active_rule_count, __ATOMIC_ACQUIRE) == 0u) {
         __atomic_add_fetch(&g_fast_read_misses, 1ull, __ATOMIC_RELAXED);
-        return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+        return call_aob_read_orig(path, out, arg3, arg4);
     }
 
     char norm[kMaxPackPath];
     size_t nlen = 0;
     // Absolute paths (e.g. C:\...) contain ':' and are rejected cleanly, leaving profile/save reads untouched.
     if (!normalize_pack_path(path->ptr, path->size, norm, sizeof(norm), &nlen))
-        return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+        return call_aob_read_orig(path, out, arg3, arg4);
 
     char disk_override[kMaxDiskPath];
     bool use_override = false;
@@ -1340,7 +1363,7 @@ uint64_t hook_aob_read_pack_or_file(
     LeaveCriticalSection(&g_lock);
 
     if (!use_override || !file_exists_u8(disk_override))
-        return dt_overlay_read_pack_or_file_orig(path, out, arg3, arg4);
+        return call_aob_read_orig(path, out, arg3, arg4);
 
     // Construct a read-only local GccString view (const std::string& callee never frees it).
     GccString swapped{};
@@ -1355,21 +1378,60 @@ uint64_t hook_aob_read_pack_or_file(
         swapped.size = dlen;
         swapped.capacity = dlen;
     }
-    return dt_overlay_read_pack_or_file_orig(&swapped, out, arg3, arg4);
+    return call_aob_read_orig(&swapped, out, arg3, arg4);
 }
 
 // Separate helper taking `host` so static offset verifiers auditing fixed known-build RVAs
 // do not treat the runtime-scanned unknown-build RVA as a pinned build table entry.
-uint32_t install_aob_read_hook(const DtHostApi* host, uint32_t fn_rva) {
-    if (!host || !host->hook_jump)
+uint32_t install_aob_read_hook(const DtHostApi* host, uint32_t fn_rva, const AobReadSiteMatch& match) {
+    if (!host)
         return DT_MOD_ERR_INVALID_ARG;
-    return host->hook_jump(
-        fn_rva,
-        kReadPackOrFileSig,
-        kReadPackOrFilePrologueLen,
-        reinterpret_cast<void*>(&hook_aob_read_pack_or_file),
-        &dt_overlay_aob_read_cont
-    );
+    g_aob_chain_next = nullptr;
+    if (match.kind == AobReadSiteKind::Pristine) {
+        if (!host->hook_jump)
+            return DT_MOD_ERR_INVALID_ARG;
+        return host->hook_jump(
+            fn_rva,
+            kReadPackOrFileSig,
+            kReadPackOrFilePrologueLen,
+            reinterpret_cast<void*>(&hook_aob_read_pack_or_file),
+            &dt_overlay_aob_read_cont
+        );
+    }
+    if (match.kind == AobReadSiteKind::ChainedFf25) {
+        if (!host->patch_bytes)
+            return DT_MOD_ERR_INVALID_ARG;
+        uint8_t exp_ptr[8]{};
+        uint8_t new_ptr[8]{};
+        const uint64_t prev_val = match.existing_target;
+        const uint64_t next_val = reinterpret_cast<uint64_t>(&hook_aob_read_pack_or_file);
+        memcpy(exp_ptr, &prev_val, 8u);
+        memcpy(new_ptr, &next_val, 8u);
+        g_aob_chain_next = reinterpret_cast<ReadPackOrFileFn>(static_cast<uintptr_t>(prev_val));
+        const uint32_t rc = host->patch_bytes(fn_rva + 6u, exp_ptr, new_ptr, 8u);
+        if (rc != DT_MOD_OK)
+            g_aob_chain_next = nullptr;
+        return rc;
+    }
+    if (match.kind == AobReadSiteKind::ChainedE9) {
+        if (!host->hook_jump)
+            return DT_MOD_ERR_INVALID_ARG;
+        const auto* site = reinterpret_cast<const uint8_t*>(host->exe_base + fn_rva);
+        const int64_t rel = static_cast<int64_t>(match.existing_target);
+        const uintptr_t prev_va = static_cast<uintptr_t>(static_cast<int64_t>(host->exe_base + fn_rva + 5u) + rel);
+        g_aob_chain_next = reinterpret_cast<ReadPackOrFileFn>(prev_va);
+        const uint32_t rc = host->hook_jump(
+            fn_rva,
+            site,
+            5u,
+            reinterpret_cast<void*>(&hook_aob_read_pack_or_file),
+            nullptr
+        );
+        if (rc != DT_MOD_OK)
+            g_aob_chain_next = nullptr;
+        return rc;
+    }
+    return DT_MOD_ERR_UNSUPPORTED_BUILD;
 }
 
 // ============================================================================
@@ -1747,6 +1809,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_rescan_count = 0;
     g_aob_survival_mode = false;
     g_aob_read_rva = 0;
+    g_aob_site_kind = AobReadSiteKind::None;
+    g_aob_chain_next = nullptr;
 
     if (g_profile != nullptr) {
         const auto& p = *g_profile;
@@ -1810,26 +1874,30 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
                      "Unknown build: failed to locate PE .text section; skipping overlay safely.");
             return DT_MOD_ERR_UNSUPPORTED_BUILD;
         }
-        const size_t match_off = find_unique_pattern(
+        const AobReadSiteMatch aob_match = find_unique_aob_read_site(
             exe_bytes + text_va,
             text_sz,
             kReadPackOrFileSig,
-            sizeof(kReadPackOrFileSig)
+            sizeof(kReadPackOrFileSig),
+            kReadPackOrFileTailSig,
+            sizeof(kReadPackOrFileTailSig),
+            kReadPackOrFilePrologueLen
         );
-        if (match_off == kPatternNotFound) {
+        if (aob_match.kind == AobReadSiteKind::None || aob_match.offset == kPatternNotFound) {
             api->log(DT_LOG_WARN, "asset-overlay",
                      "Unknown build: ReadPackOrFile AOB signature had 0 or >1 matches in .text; failing closed.");
             return DT_MOD_ERR_UNSUPPORTED_BUILD;
         }
-        const uint32_t fn_rva = text_va + static_cast<uint32_t>(match_off);
-        const uint32_t rc = install_aob_read_hook(api, fn_rva);
+        const uint32_t fn_rva = text_va + static_cast<uint32_t>(aob_match.offset);
+        const uint32_t rc = install_aob_read_hook(api, fn_rva, aob_match);
         if (rc != DT_MOD_OK) {
             api->log(DT_LOG_WARN, "asset-overlay",
-                     "Unknown build: failed to install ReadPackOrFile stolen-prologue trampoline; failing closed.");
+                     "Unknown build: failed to install ReadPackOrFile survival hook; failing closed.");
             return rc;
         }
         g_aob_survival_mode = true;
         g_aob_read_rva = fn_rva;
+        g_aob_site_kind = aob_match.kind;
     }
 
     EnterCriticalSection(&g_lock);
@@ -1861,6 +1929,10 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (g_aob_survival_mode) {
         str_copy(msg, sizeof(msg), "Asset Overlay active via AOB survival mode (ReadPackOrFile=");
         append_hex32(msg, sizeof(msg), g_aob_read_rva);
+        if (g_aob_site_kind == AobReadSiteKind::ChainedFf25)
+            append_str(msg, sizeof(msg), " [chained-ff25]");
+        else if (g_aob_site_kind == AobReadSiteKind::ChainedE9)
+            append_str(msg, sizeof(msg), " [chained-e9]");
         append_str(msg, sizeof(msg), ", loose_files=");
         append_u32(msg, sizeof(msg), g_index.file_count);
         append_str(msg, sizeof(msg), " roots=");
