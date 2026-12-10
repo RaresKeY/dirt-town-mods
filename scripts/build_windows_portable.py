@@ -281,6 +281,7 @@ def build_portable_zip(
     loader_dir = ROOT / "loader"
     for fname in (
         "ui.py",
+        "ui_pack_qt.py",
         "core.py",
         "diagnostics.py",
         "dxilpatch.py",

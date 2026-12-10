@@ -293,6 +293,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
     loader_dir = ROOT / "loader"
     for name in (
         "ui.py",
+        "ui_pack_qt.py",
         "core.py",
         "diagnostics.py",
         "dxilpatch.py",
@@ -928,6 +929,7 @@ def build_all_mods_bundle_zip(
     loader_dir = ROOT / "loader"
     for name in (
         "ui.py",
+        "ui_pack_qt.py",
         "core.py",
         "diagnostics.py",
         "dxilpatch.py",
