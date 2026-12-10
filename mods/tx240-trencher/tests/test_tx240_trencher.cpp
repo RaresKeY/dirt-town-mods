@@ -156,10 +156,34 @@ int main() {
     assert(std::fabs(bp.undercarriage.power_kw - 225.0f) < 0.1f);
     assert(std::fabs(bp.undercarriage.max_speed_mps - 2.85f) < 1e-4f);
     assert(std::fabs(bp.undercarriage.max_reverse_mps - 2.45f) < 1e-4f);
-    assert(std::fabs(bp.undercarriage.pivot_turn_rate_rad - 1.32f) < 1e-4f);
+    assert(std::fabs(bp.undercarriage.pivot_turn_rate_rad - 0.68f) < 1e-4f);
+    assert(std::fabs(bp.stock_undercarriage.pivot_turn_rate_rad - 0.68f) < 1e-4f);
     assert(std::fabs(bp.anim_rig.actuators[0].max_rate_per_s - 0.56f) < 1e-4f);
     assert(bp.default_contact_kind == DT_ENG_CONTACT_STEEL_TRACKS);
-    assert(bp.collision.probe_count == 8u);
+    assert(bp.collision.probe_count == 10u); // 5x2 lower road-roller probes matching specs/tx240-trencher.md
+    {
+        float sum_k = 0.0f, sum_kz = 0.0f;
+        for (uint32_t pi = 0u; pi < 5u; ++pi) {
+            const auto& pl = bp.collision.probes[pi * 2u + 0u];
+            const auto& pr = bp.collision.probes[pi * 2u + 1u];
+            assert(std::fabs(pl.local_pos.x - tx240_cfg::kTrackHalfSpanX) < 1e-4f);
+            assert(std::fabs(pr.local_pos.x + tx240_cfg::kTrackHalfSpanX) < 1e-4f);
+            assert(std::fabs(pl.local_pos.z - tx240_cfg::kRoadRollerZ[4u - pi]) < 1e-4f);
+            assert(std::fabs(pr.local_pos.z - tx240_cfg::kRoadRollerZ[4u - pi]) < 1e-4f);
+            sum_k += pl.spring_k + pr.spring_k;
+            sum_kz += pl.spring_k * pl.local_pos.z + pr.spring_k * pr.local_pos.z;
+        }
+        assert(std::fabs((sum_kz / sum_k) - bp.undercarriage.com_local.z) < 1e-3f);
+    }
+    assert(std::fabs(bp.idle_rpm - 820.0f) < 1e-3f);
+    assert(std::fabs(bp.redline_rpm - 2200.0f) < 1e-3f);
+    assert(std::fabs(bp.speed_ranges.smart_creep_min_scale - 0.32f) < 1e-4f);
+    assert(std::fabs(bp.speed_ranges.smart_creep_load_start - 0.25f) < 1e-4f);
+    assert(std::fabs(bp.powertrain_audio.idle_rpm - 820.0f) < 1e-3f);
+    assert(std::fabs(bp.powertrain_audio.engage_rpm - 1520.0f) < 1e-3f);
+    assert(std::fabs(bp.powertrain_audio.load_rpm_surge - 580.0f) < 1e-3f);
+    assert(std::fabs(bp.powertrain_audio.redline_rpm - 2200.0f) < 1e-3f);
+    assert(std::fabs(bp.powertrain_audio.max_boost_psi - 24.0f) < 1e-3f);
     assert(bp.collision.flood_box.enabled);
     assert(bp.hooks.hook_count == 4u);
     assert(bp.paint.area_count == 5u);
@@ -359,7 +383,7 @@ int main() {
         assert((mw.sum_spawn_vy / static_cast<float>(mw.spawned_grains)) > 0.50f); // Upward rooster-tail arc!
         assert(mw.min_spawn_vy > 0.15f);                                           // Every grain launches UP (vy > 0)!
         assert(tr.cut_load_norm > 0.25f);
-        assert(tr.dig_drag_n > 1000.0f && tr.dig_drag_n <= tx240_cfg::kOperatingMassKg * 9.81f * 0.121f);
+        assert(tr.dig_drag_n > 2000.0f && tr.dig_drag_n <= tx240_cfg::kOperatingMassKg * 9.81f * 0.325f);
         assert(tr.yaw_wall_damp_nm_per_rad > 10000.0f);
 
         // 4b. Reversible Right (-X) rooster-tail conveyor discharge on topsoil (mat 10)
@@ -397,7 +421,7 @@ int main() {
         assert(mw_fb.total_deposited_m3 > 0.05f);
         assert(mw_fb.last_deposit_x < -2.5);
 
-        // 4d. Real Dirt Town rock (mat 6) & quartz (mat 13): 0.35x carbide rock-saw + sawing_rock flag + high load!
+        // 4d. Real Dirt Town rock (mat 6) & quartz (mat 13) at 5 MPa: carbide rock-saw + sawing_rock + high load (NOT refused)!
         for (uint32_t rmat : {6u, 13u}) {
             MockTrenchWorld mw_rock{};
             mw_rock.material_id = rmat;
@@ -408,24 +432,34 @@ int main() {
             tr_rock.chain_speed_mps = tx240_cfg::kChainCutSpeedMps;
             tr_rock.conveyor_dir = 1;
             tr_rock.conveyor_speed_mps = tx240_cfg::kConveyorSpeedMps;
+            TrencherStepResult last_r{};
             for (int step = 0; step < 30; ++step) {
-                step_tx240_trenching(
+                last_r = step_tx240_trenching(
                     bp, pose, {0.0, 0.0, 0.0}, quat_identity(), {0.0f, 0.0f, 0.30f}, false, 1.0f / 60.0f,
                     &flat_terrain, nullptr, &mock_dig_cb, &mw_rock, &mock_grain_spawn_cb, &mw_rock,
                     &mock_deposit_cb, &mw_rock, &mock_mat_query_cb, &mw_rock, tr_rock
                 );
             }
+            assert(!last_r.boom_refused && tr_rock.boom_refused == 0u);
             assert(tr_rock.sawing_rock == 1u);
+            assert(std::fabs(last_r.plunge_rate_scale - 0.35f) < 1e-4f);
             assert(mw_rock.total_carved_m3 > 0.02f);
             assert(mw_rock.total_carved_m3 < mw.total_carved_m3 * 0.50f);
             assert(tr_rock.cut_load_norm > 0.80f);
+            assert(last_r.chain_bog_factor < 0.70f);
         }
 
-        // 4e. Protected asphalt (mat 3) & concrete (mat 8) -> strictly REFUSED!
-        for (uint32_t hard_mat : {3u, 8u}) {
+        // 4e. Protected asphalt (mat 3), concrete (mat 8), & explicit >= 8 MPa slab -> strictly REFUSED with upward pushback!
+        struct RefusalCase { uint32_t mat; float pa; };
+        const RefusalCase refusal_cases[] = {
+            { 3u, 3000000.0f}, // Asphalt
+            { 8u, 5000000.0f}, // Concrete
+            {12u, 8500000.0f}, // Explicit >= 8 MPa hard slab override
+        };
+        for (const auto& rcase : refusal_cases) {
             MockTrenchWorld mw_conc{};
-            mw_conc.material_id = hard_mat;
-            mw_conc.cut_pa = 5000000.0f;
+            mw_conc.material_id = rcase.mat;
+            mw_conc.cut_pa = rcase.pa;
             TrencherState tr_c{};
             tr_c.reset_defaults();
             tr_c.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
@@ -435,8 +469,12 @@ int main() {
                 &flat_terrain, nullptr, &mock_dig_cb, &mw_conc, &mock_grain_spawn_cb, &mw_conc,
                 &mock_deposit_cb, &mw_conc, &mock_mat_query_cb, &mw_conc, tr_c
             );
-            assert(rc.carved_m3 == 0.0f);
-            assert(mw_conc.dig_calls == 0u);
+            assert(rc.boom_refused && tr_c.boom_refused == 1u);
+            assert(rc.carved_m3 == 0.0f && mw_conc.dig_calls == 0u);
+            assert(std::fabs(rc.cut_load_norm - 1.0f) < 1e-4f && std::fabs(tr_c.cut_load_norm - 1.0f) < 1e-4f);
+            assert(rc.plunge_rate_scale == 0.0f && tr_c.plunge_rate_scale == 0.0f);
+            assert(rc.excavation.vertical_reaction_n > 10000.0f);
+            assert(rc.excavation.has_drag_lever);
         }
 
         // 4f. Hydraulic safety lockout & terrain lock refusal
@@ -458,6 +496,88 @@ int main() {
             &mock_deposit_cb, &mw_lock, &mock_mat_query_cb, &mw_lock, tr_l
         );
         assert(rl2.carved_m3 == 0.0f);
+
+        // 4g. Monotonic tactile dirt resistance across sand/topsoil < clay/moraine < rock/quartz
+        {
+            auto eval_mat = [&](uint32_t mat_id, float cut_pa) -> TrencherStepResult {
+                MockTrenchWorld m{};
+                m.material_id = mat_id;
+                m.cut_pa = cut_pa;
+                TrencherState ts{};
+                ts.reset_defaults();
+                ts.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+                ts.chain_speed_mps = tx240_cfg::kChainCutSpeedMps;
+                ts.conveyor_dir = 1;
+                ts.conveyor_speed_mps = tx240_cfg::kConveyorSpeedMps;
+                TrencherStepResult last{};
+                for (int s = 0; s < 40; ++s) {
+                    last = step_tx240_trenching(
+                        bp, pose, {0.0, 0.0, 0.0}, quat_identity(), {0.0f, 0.0f, 0.50f}, false, 1.0f / 60.0f,
+                        &flat_terrain, nullptr, &mock_dig_cb, &m, &mock_grain_spawn_cb, &m,
+                        &mock_deposit_cb, &m, &mock_mat_query_cb, &m, ts
+                    );
+                }
+                return last;
+            };
+            const TrencherStepResult r_sand    = eval_mat( 0u, -1.0f);      // 50 kPa
+            const TrencherStepResult r_topsoil = eval_mat(10u, -1.0f);      // 60 kPa
+            const TrencherStepResult r_clay    = eval_mat( 2u, -1.0f);      // 100 kPa
+            const TrencherStepResult r_moraine = eval_mat(11u, -1.0f);      // 270 kPa
+            const TrencherStepResult r_rock    = eval_mat( 6u, 5000000.0f); // 5 MPa carbide rock-saw
+            const TrencherStepResult r_quartz  = eval_mat(13u, 5000000.0f); // 5 MPa carbide rock-saw
+
+            // Monotonic cut_load_norm & excavation.drag_force_n
+            assert(r_sand.cut_load_norm < r_topsoil.cut_load_norm);
+            assert(r_topsoil.cut_load_norm < r_clay.cut_load_norm);
+            assert(r_clay.cut_load_norm < r_moraine.cut_load_norm);
+            assert(r_moraine.cut_load_norm < r_rock.cut_load_norm);
+            assert(std::fabs(r_rock.cut_load_norm - r_quartz.cut_load_norm) < 1e-4f);
+
+            const float max_drag_w = tx240_cfg::kOperatingMassKg * 9.81f * 0.325f;
+            assert(r_sand.excavation.drag_force_n > 2000.0f);
+            assert(r_sand.excavation.drag_force_n < r_topsoil.excavation.drag_force_n);
+            assert(r_topsoil.excavation.drag_force_n < r_clay.excavation.drag_force_n);
+            assert(r_clay.excavation.drag_force_n < r_moraine.excavation.drag_force_n);
+            assert(r_moraine.excavation.drag_force_n < r_rock.excavation.drag_force_n);
+            assert(r_rock.excavation.drag_force_n <= max_drag_w);
+            assert(std::fabs(r_rock.excavation.drag_force_n - r_quartz.excavation.drag_force_n) < 1.0f);
+
+            // Monotonic decreasing plunge_rate_scale on harder ground
+            assert(r_sand.plunge_rate_scale > r_topsoil.plunge_rate_scale);
+            assert(r_topsoil.plunge_rate_scale > r_clay.plunge_rate_scale);
+            assert(r_clay.plunge_rate_scale > r_moraine.plunge_rate_scale);
+            assert(r_moraine.plunge_rate_scale > r_rock.plunge_rate_scale);
+            assert(std::fabs(r_rock.plunge_rate_scale - 0.35f) < 1e-4f);
+            assert(std::fabs(r_quartz.plunge_rate_scale - 0.35f) < 1e-4f);
+
+            // Chain bog factor < 1.0f and strictly stronger under harder material
+            assert(r_sand.chain_bog_factor < 1.0f);
+            assert(r_sand.chain_bog_factor > r_clay.chain_bog_factor);
+            assert(r_clay.chain_bog_factor > r_moraine.chain_bog_factor);
+            assert(r_moraine.chain_bog_factor > r_rock.chain_bog_factor);
+            assert(r_rock.chain_bog_factor < 0.70f);
+        }
+
+        // 4h. Stopped-boom ground stop: chain OFF contacting ground blocks further downward plunge!
+        {
+            MockTrenchWorld mw_stop{};
+            mw_stop.material_id = 12u;
+            mw_stop.cut_pa = 100000.0f;
+            TrencherState tr_stop{};
+            tr_stop.reset_defaults();
+            tr_stop.chain_mode = static_cast<uint8_t>(TrencherChainMode::Off);
+            tr_stop.chain_speed_mps = 0.0f;
+            const TrencherStepResult rs = step_tx240_trenching(
+                bp, pose, {0.0, 0.0, 0.0}, quat_identity(), {0.0f, 0.0f, 0.0f}, false, 1.0f / 60.0f,
+                &flat_terrain, nullptr, &mock_dig_cb, &mw_stop, &mock_grain_spawn_cb, &mw_stop,
+                &mock_deposit_cb, &mw_stop, &mock_mat_query_cb, &mw_stop, tr_stop
+            );
+            assert(rs.boom_ground_blocked && tr_stop.boom_ground_blocked == 1u);
+            assert(!rs.boom_refused && tr_stop.boom_refused == 0u);
+            assert(rs.plunge_rate_scale == 0.0f && tr_stop.plunge_rate_scale == 0.0f);
+            assert(rs.carved_m3 == 0.0f && mw_stop.dig_calls == 0u);
+            assert(rs.excavation.vertical_reaction_n > 0.0f);
+        }
     }
 
     // 5) 24-tonne tracked physics stability, speed ranges, zero-turn pivot, & save/MP wire roundtrip
@@ -477,14 +597,14 @@ int main() {
         assert(std::fabs(v.pos.y) < 0.08);
         assert(quat_to_mat3(v.rot).up().y > 0.998f); // Dead level, zero tilt/flip!
 
-        // Range 1 (Creep = 0.90 m/s) forward drive + throaty 1,780..2,200 RPM diesel governor!
+        // Range 1 (Creep = 0.90 m/s) forward drive + muscular 1,520..2,200 RPM diesel governor!
         world.set_speed_range(uid, 0u);
         v.controls.throttle = 1.0f;
         for (int s = 0; s < 120; ++s) {
             world.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
         }
         assert(v.current_speed_mps > 0.72f && v.current_speed_mps < 1.02f);
-        assert(v.current_rpm >= 1760.0f && v.current_rpm <= 2205.0f);
+        assert(v.current_rpm >= 1500.0f && v.current_rpm <= 2205.0f);
         assert(quat_to_mat3(v.rot).up().y > 0.995f);
 
         // Range 2 (Work = 1.75 m/s) forward drive
@@ -502,10 +622,40 @@ int main() {
         assert(v.current_speed_mps > 2.35f && v.current_speed_mps < 3.05f);
         assert(quat_to_mat3(v.rot).up().y > 0.990f);
 
-        // Unstoppable 380 kN uphill + heavy trenching load test (15.6 deg climb + full cut load NEVER stalls!)
+        // SmartTEC tightened creep (smart_creep_min_scale = 0.32f) + unstoppable uphill digging climb + chain bog!
         {
+            // 5a. Flat-ground SmartTEC speed trimming: heavy load (0.90) trims travel speed sharply vs light load (0.05)
+            auto measure_flat_work_speed = [](float fixed_cut_load, float& out_chain_spd) -> float {
+                static VehicleFrameworkWorld sw{};
+                sw.init_defaults();
+                sw.grain_system_live = true; // Keep externally supplied cut_load_norm & chain_bog_factor stable
+                const uint32_t su = sw.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.05, 0.0}, 0.0f, false, false);
+                assert(su != 0u);
+                assert(sw.enter_seat(su, 0, false));
+                auto& sv = sw.vehicles[sw.find_vehicle_slot_by_uid(su)];
+                sw.set_speed_range(su, 1u); // Range 2 Work (1.75 m/s)
+                sv.controls.throttle = 1.0f;
+                sv.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+                for (int s = 0; s < 150; ++s) {
+                    sv.trencher.cut_load_norm = fixed_cut_load;
+                    sv.trencher.chain_bog_factor = lerpf(1.0f, 0.56f, fixed_cut_load);
+                    sw.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+                }
+                out_chain_spd = sv.trencher.chain_speed_mps;
+                return dot(sv.vel, quat_to_mat3(sv.rot).forward());
+            };
+            float chain_light = 0.0f, chain_heavy = 0.0f;
+            const float spd_light = measure_flat_work_speed(0.05f, chain_light);
+            const float spd_heavy = measure_flat_work_speed(0.90f, chain_heavy);
+            assert(spd_light > 1.45f && spd_light < 1.92f);
+            // At cut_load=0.90, load_t = (0.90-0.25)/0.75 = 0.867 -> scale = lerpf(1.0, 0.32, 0.867) = 0.411 -> ~0.72 m/s
+            assert(spd_heavy > 0.50f && spd_heavy < spd_light * 0.55f);
+            assert(chain_heavy < chain_light * 0.72f); // Heavy load visibly bogs spinning rock chain!
+
+            // 5b. Unstoppable 380 kN uphill + heavy trenching load test (15.6 deg climb + SmartTEC NEVER stalls!)
             static VehicleFrameworkWorld hill_world{};
             hill_world.init_defaults();
+            hill_world.grain_system_live = true;
             const uint32_t huid = hill_world.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.05, 0.0}, 0.0f, false, false);
             assert(huid != 0u);
             assert(hill_world.enter_seat(huid, 0, false));
@@ -516,23 +666,63 @@ int main() {
             hv.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
             for (int s = 0; s < 180; ++s) {
                 hv.trencher.cut_load_norm = 0.95f;
-                hv.trencher.dig_drag_n = tx240_cfg::kOperatingMassKg * 9.81f * 0.12f;
+                hv.trencher.chain_bog_factor = lerpf(1.0f, 0.56f, 0.95f);
+                hv.trencher.dig_drag_n = tx240_cfg::kOperatingMassKg * 9.81f * 0.25f;
                 hill_world.step_all(1.0f / 60.0f, &uphill_terrain, &deep_water, nullptr);
             }
             const float up_spd = dot(hv.vel, quat_to_mat3(hv.rot).forward());
-            assert(up_spd > 0.85f);          // Steady unstoppable uphill trenching feed!
-            assert(hv.pos.z > 2.0);          // Actually climbed well uphill!
-            assert(hv.current_rpm >= 1950.0f && hv.current_rpm <= 2205.0f); // Full throaty diesel surge!
+            assert(up_spd > 0.22f && up_spd < 0.78f); // Steady SmartTEC-metered uphill feed without stalling!
+            assert(hv.pos.z > 0.65);                  // Actually climbed uphill under heavy 25% weight drag!
+            assert(hv.current_rpm >= 1950.0f && hv.current_rpm <= 2205.0f); // Full throaty diesel governor surge!
+            assert(hv.trencher.chain_speed_mps < tx240_cfg::kChainCutSpeedMps * 0.68f);
+
+            // 5c. Stopped-boom ground block & refusal block prevent further boom lowering while allowing raise!
+            {
+                static VehicleFrameworkWorld blk_w{};
+                blk_w.init_defaults();
+                blk_w.grain_system_live = true;
+                const uint32_t bu = blk_w.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.05, 0.0}, 0.0f, false, false);
+                assert(bu != 0u && blk_w.enter_seat(bu, 0, false));
+                auto& bv = blk_w.vehicles[blk_w.find_vehicle_slot_by_uid(bu)];
+                bv.anim.actuator_val[0] = -0.35f;
+                bv.trencher.boom_ground_blocked = 1u;
+                bv.trencher.plunge_rate_scale = 0.0f;
+                bv.controls.actuator_cmd[0] = -1.0f;
+                for (int s = 0; s < 20; ++s) blk_w.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+                assert(std::fabs(bv.anim.actuator_val[0] - (-0.35f)) < 1e-4f); // Stopped boom MUST NOT plunge into terrain!
+
+                // Refusal triggers hydraulic relief stall while blocking downward plunge
+                bv.trencher.boom_ground_blocked = 0u;
+                bv.trencher.boom_refused = 1u;
+                blk_w.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+                assert(std::fabs(bv.anim.actuator_val[0] - (-0.35f)) < 1e-4f);
+                assert(bv.hyd_relief_active == 1u);
+
+                // Raising boom (+1.0) still lifts cleanly even while blocked/refused!
+                bv.controls.actuator_cmd[0] = 1.0f;
+                for (int s = 0; s < 25; ++s) blk_w.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+                assert(bv.anim.actuator_val[0] > -0.25f);
+            }
         }
 
-        // 0.13 s smooth hydraulic spool-valve ramp + crumber auto-deploy & manual B fold
+        // 0.13 s smooth hydraulic spool-valve ramp + stopped-boom ground stop + powered plunge & crumber auto-deploy / B fold
         {
             v.controls.throttle = 0.0f;
             v.vel = {};
+            v.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Off);
             v.controls.actuator_cmd[0] = -1.0f;
             world.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
             assert(v.trencher.smooth_boom_cmd < -0.10f && v.trencher.smooth_boom_cmd > -0.55f); // Smooth start, NOT binary!
-            for (int s = 0; s < 140; ++s) {
+            for (int s = 0; s < 100; ++s) {
+                world.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+            }
+            // With chain OFF, boom stops cleanly on ground contact instead of clipping underground!
+            assert(v.trencher.boom_ground_blocked == 1u);
+            assert(v.anim.actuator_val[0] > -35.0f * kDegToRad);
+
+            // Engage rock-cutter chain (Cut mode) -> boom plunges smoothly past -45 deg & crumber auto-deploys!
+            v.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+            for (int s = 0; s < 160; ++s) {
                 world.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
             }
             assert(v.trencher.smooth_boom_cmd < -0.95f);
@@ -549,6 +739,17 @@ int main() {
             assert(std::fabs(v.trencher.crumber_angle_rad) < 0.02f);
             assert(std::fabs(v.trencher.smooth_boom_cmd) < 0.02f);
             v.trencher.crumber_stowed = 0u;
+
+            // Lift boom back to transport pitch & disengage chain for subsequent dry cab-lift / pivot tests
+            v.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Off);
+            v.anim.actuator_val[0] = tx240_cfg::kBoomPitchDefaultRad;
+            v.anim.actuator_val[1] = 0.0f;
+            v.trencher.chain_speed_mps = 0.0f;
+            v.trencher.live_trench_depth_m = 0.0f;
+            v.trencher.last_excavation = ExcavationLoadFeedback{};
+            v.trencher.dig_drag_n = 0.0f;
+            v.trencher.yaw_wall_damp_nm_per_rad = 0.0f;
+            v.trencher.boom_ground_blocked = 0u;
         }
 
         // +0.72 m Elevating Cab (T toggle): carries rops_cab, seat, seated avatar & 1st-person cab cam with ZERO drift!
@@ -601,7 +802,7 @@ int main() {
             assert(v.trencher.cab_elev_m < 1e-4f);
         }
 
-        // Zero-turn pivot at standstill (hits full authoritative tracked yaw rate cleanly!)
+        // Zero-turn pivot at standstill (realistic 24t hydrostatic crawler yaw rate at 0.68 rad/s!)
         v.controls.throttle = 0.0f;
         v.vel = {};
         v.controls.steer = 1.0f;
@@ -609,7 +810,8 @@ int main() {
         for (int s = 0; s < 60; ++s) {
             world.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
         }
-        assert(std::fabs(wrap_pi(v.yaw - yaw_before)) > 0.45f);
+        const float pivot_delta = std::fabs(wrap_pi(v.yaw - yaw_before));
+        assert(pivot_delta > 0.30f && pivot_delta < 0.72f);
         assert(quat_to_mat3(v.rot).up().y > 0.990f);
 
         // Wire compatibility & VFSV v2 save/load roundtrip
@@ -757,9 +959,10 @@ int main() {
             assert(m3.bucket_cmd > 0.5f);
         }
 
-        // 9) TX240 Streamlined 5-Row Vanilla Cream-Paper HUD View Model (KB+M and PAD) + CAB UP / LOCKED badge
+        // 9) TX240 Streamlined 6-Row Vanilla Cream-Paper HUD View Model (KB+M and PAD) + LIGHTS + CAB UP / LOCKED badge
         {
             v.op.hydraulics_interlocked = 0u;
+            v.op.light_mode = 0u;
             v.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
             v.trencher.live_trench_depth_m = 1.35f;
             v.trencher.depth_hold_enabled = 1u;
@@ -772,15 +975,30 @@ int main() {
             build_vehicle_hud_model(v, bp, false, vm_kb);
             build_vehicle_hud_model(v, bp, true, vm_pad);
             assert(cstr_eq(vm_kb.title, "STRATA TX240"));
-            assert(vm_kb.status_count == 5u);
+            assert(vm_kb.status_count == 6u);
+            assert(vm_pad.status_count == 6u);
             assert(cstr_eq(vm_kb.status[0].label, "RANGE"));
             assert(cstr_eq(vm_kb.status[1].label, "DEPTH"));
             assert(cstr_eq(vm_kb.status[2].label, "CHAIN"));
             assert(cstr_eq(vm_kb.status[3].label, "CONV"));
             assert(cstr_eq(vm_kb.status[4].label, "LOAD"));
+            assert(cstr_eq(vm_kb.status[5].label, "LIGHTS"));
+            assert(cstr_eq(vm_kb.status[5].value, "off") && vm_kb.status[5].tone == VfHudBadgeTone::Muted);
+            assert(cstr_eq(vm_kb.status[5].keycap, "L"));
+            assert(cstr_eq(vm_pad.status[5].keycap, "X"));
             assert(std::strstr(vm_kb.status[4].value, "CAB UP") != nullptr);
             assert(vm_kb.control_count == 8u);
             assert(vm_pad.control_count == 8u);
+            assert(cstr_eq(vm_kb.controls[7].action, "Cam / Lights") && cstr_eq(vm_kb.controls[7].keycap, "C / L"));
+            assert(cstr_eq(vm_pad.controls[7].action, "Cam / Lights") && cstr_eq(vm_pad.controls[7].keycap, "RS Clk / X"));
+
+            // Verify LIGHTS transitions cleanly: off (0) -> WORK (1) -> BEACON (2)
+            v.op.light_mode = 1u;
+            build_vehicle_hud_model(v, bp, false, vm_kb);
+            assert(cstr_eq(vm_kb.status[5].value, "WORK") && vm_kb.status[5].tone == VfHudBadgeTone::Good);
+            v.op.light_mode = 2u;
+            build_vehicle_hud_model(v, bp, false, vm_kb);
+            assert(cstr_eq(vm_kb.status[5].value, "BEACON") && vm_kb.status[5].tone == VfHudBadgeTone::Active);
 
             // Safety-lock badge check
             v.op.hydraulics_interlocked = 1u;
@@ -791,10 +1009,13 @@ int main() {
         }
     }
 
-    // 10) TX240 v2 Engine Governor Config (1780..2200 RPM), Smooth 0.14s/0.50s Envelopes, TOML & 14-WAV Mixer!
+    // 10) TX240 Engine Governor Config (820..2200 RPM, 1520 engage, +580 load surge, 24 psi), Smooth Envelopes, TOML & 14-WAV Mixer!
     {
-        assert(std::fabs(kTx240DieselI6Config.engage_rpm - 1780.0f) < 1e-3f);
-        assert(std::fabs(kTx240DieselI6Config.load_rpm_surge - 440.0f) < 1e-3f);
+        assert(std::fabs(kTx240DieselI6Config.idle_rpm - 820.0f) < 1e-3f);
+        assert(std::fabs(kTx240DieselI6Config.engage_rpm - 1520.0f) < 1e-3f);
+        assert(std::fabs(kTx240DieselI6Config.load_rpm_surge - 580.0f) < 1e-3f);
+        assert(std::fabs(kTx240DieselI6Config.redline_rpm - 2200.0f) < 1e-3f);
+        assert(std::fabs(kTx240DieselI6Config.max_boost_psi - 24.0f) < 1e-3f);
         assert(std::fabs(kTx240DieselI6Config.top_speed_mps - 2.85f) < 1e-3f);
 
         // Verify 0.14 s attack / 0.50 s release exponential envelope behavior
@@ -814,8 +1035,11 @@ int main() {
         assert(cstr_eq(acfg.vehicle_id, "dt_trencher_tx240"));
         assert(cstr_eq(acfg.engine_profile_id, "tx240_diesel_i6"));
         assert(acfg.contact_kind == DT_ENG_CONTACT_STEEL_TRACKS);
-        assert(std::fabs(acfg.engine_cfg.idle_rpm - 850.0f) < 1.0f);
+        assert(std::fabs(acfg.engine_cfg.idle_rpm - 820.0f) < 1.0f);
+        assert(std::fabs(acfg.engine_cfg.engage_rpm - 1520.0f) < 1.0f);
+        assert(std::fabs(acfg.engine_cfg.load_rpm_surge - 580.0f) < 1.0f);
         assert(std::fabs(acfg.engine_cfg.redline_rpm - 2200.0f) < 1.0f);
+        assert(std::fabs(acfg.engine_cfg.max_boost_psi - 24.0f) < 1.0f);
         assert(acfg.sfx_count == kTx240SfxCount);
 
         FileLoadCtx fctx{tx_dir};
@@ -849,6 +1073,291 @@ int main() {
         mixer.release_clips();
     }
 
-    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (10/10 suites)!\n");
+    // 11) Jolt Boom Collider Cutting-Mode Safety (Cut-only, plunge-gated, buried-exit refusal!)
+    {
+        static VehicleFrameworkWorld jw{};
+        jw.init_defaults();
+        jw.grain_system_live = true;
+        const uint32_t juid = jw.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false);
+        assert(juid != 0u && jw.enter_seat(juid, 0, false));
+        auto& jv = jw.vehicles[jw.find_vehicle_slot_by_uid(juid)];
+        jv.jolt_dynamic_active = 1u;
+        jv.jolt_solid_body_id = 777u;
+        jv.jolt_boom_cutting_mode = 0u;
+        jv.jolt_shapes_dirty = 0u;
+
+        // 11a. Reverse mode MUST NOT engage boom cutting mode even when plunged deep!
+        jv.anim.actuator_val[0] = -0.55f;
+        jv.anim.actuator_val[1] = -0.40f;
+        jv.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Reverse);
+        jv.trencher.chain_speed_mps = tx240_cfg::kChainRevSpeedMps;
+        jv.trencher.live_trench_depth_m = 0.90f;
+        jw.step_fixed_tick(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+        assert(jv.jolt_boom_cutting_mode == 0u);
+
+        // 11b. Forward Cut above -0.18 rad MUST NOT engage boom cutting mode!
+        jv.anim.actuator_val[0] = -0.10f;
+        jv.anim.actuator_val[1] = 1.0f;
+        jv.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+        jv.trencher.chain_speed_mps = tx240_cfg::kChainCutSpeedMps;
+        jv.trencher.live_trench_depth_m = 0.0f;
+        jw.step_fixed_tick(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+        assert(jv.jolt_boom_cutting_mode == 0u);
+
+        // 11c. Forward Cut + plunged below -0.18 rad engages cutting mode cleanly (0 -> 1) & marks shapes dirty!
+        jv.anim.actuator_val[0] = -0.50f;
+        jv.anim.actuator_val[1] = 1.0f;
+        jv.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+        jv.trencher.live_trench_depth_m = 0.85f;
+        jv.jolt_shapes_dirty = 0u;
+        jw.step_fixed_tick(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+        assert(jv.jolt_boom_cutting_mode == 1u);
+        assert(jv.jolt_shapes_dirty == 1u);
+
+        // 11d. Turning chain OFF while buried underground (depth > 0.02 & pitch < -0.10) REFUSES 1 -> 0 exit!
+        jv.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Off);
+        jv.anim.actuator_val[1] = 0.0f;
+        jv.trencher.chain_speed_mps = 0.0f;
+        jv.trencher.live_trench_depth_m = 0.80f;
+        jv.anim.actuator_val[0] = -0.45f;
+        jv.jolt_shapes_dirty = 0u;
+        jw.step_fixed_tick(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+        assert(jv.jolt_boom_cutting_mode == 1u); // Safely holds exclusion while buried!
+
+        // 11e. Lifting boom clear above -0.10 rad exits cutting mode cleanly (1 -> 0) & marks shapes dirty!
+        jv.anim.actuator_val[0] = -0.04f;
+        jv.trencher.live_trench_depth_m = 0.0f;
+        jv.jolt_shapes_dirty = 0u;
+        jw.step_fixed_tick(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+        assert(jv.jolt_boom_cutting_mode == 0u);
+        assert(jv.jolt_shapes_dirty == 1u);
+    }
+
+    // 12) TX240 15-Emitter Lighting Bank & Tree Felling / Log Bucking Capabilities
+    {
+        // 12a. Verify all 15 declarative bp.lights emitters & rops_cab beacon anchoring
+        assert(bp.lights.emitter_count == 15u);
+        uint32_t nose_hl = 0u, cab_hl = 0u, gantry_wl = 0u, cab_wl = 0u;
+        uint32_t beacon_cnt = 0u, tail_cnt = 0u, brake_cnt = 0u, rev_cnt = 0u, dome_cnt = 0u;
+        int32_t beacon_idx = -1;
+        for (uint32_t i = 0u; i < bp.lights.emitter_count; ++i) {
+            const auto& e = bp.lights.emitters[i];
+            if (e.circuit == VfLightCircuit::Headlight) {
+                if (e.part_idx == tx240_cfg::kPartChassis) ++nose_hl;
+                else if (e.part_idx == tx240_cfg::kPartRopsCab) ++cab_hl;
+            } else if (e.circuit == VfLightCircuit::WorklightRear) {
+                if (e.part_idx == tx240_cfg::kPartChassis) ++gantry_wl;
+                else if (e.part_idx == tx240_cfg::kPartRopsCab) ++cab_wl;
+            } else if (e.circuit == VfLightCircuit::RotatingBeacon) {
+                ++beacon_cnt;
+                beacon_idx = static_cast<int32_t>(i);
+                assert(e.part_idx == tx240_cfg::kPartRopsCab);
+                assert((e.flags & kLightEmitRotatingSweep) != 0u);
+                assert((e.flags & kLightEmitDirectionalFlare) != 0u);
+                assert((e.flags & kLightEmitWorldLight) != 0u);
+                assert((e.flags & kLightEmitLensGlow) != 0u);
+            } else if (e.circuit == VfLightCircuit::Taillight) {
+                assert(e.part_idx == tx240_cfg::kPartChassis);
+                ++tail_cnt;
+            } else if (e.circuit == VfLightCircuit::BrakeLight) {
+                assert(e.part_idx == tx240_cfg::kPartChassis);
+                ++brake_cnt;
+            } else if (e.circuit == VfLightCircuit::ReverseLight) {
+                assert(e.part_idx == tx240_cfg::kPartChassis);
+                ++rev_cnt;
+            } else if (e.circuit == VfLightCircuit::CabDome) {
+                assert(e.part_idx == tx240_cfg::kPartRopsCab);
+                ++dome_cnt;
+            }
+        }
+        assert(nose_hl == 2u && cab_hl == 2u && gantry_wl == 2u && cab_wl == 2u);
+        assert(beacon_cnt == 1u && beacon_idx >= 0);
+        assert(tail_cnt == 2u && brake_cnt == 2u && rev_cnt == 1u && dome_cnt == 1u);
+
+        // Verify cab elevation (+0.72 m) carries rops_cab beacon emitter cleanly in world space
+        ArrangementPose p_lo{}, p_hi{};
+        p_lo.reset(bp.arrangement);
+        p_hi.reset(bp.arrangement);
+        VehicleOperatorState op_l{};
+        op_l.reset_defaults();
+        apply_tx240_articulation_pose(bp.arrangement, 0.0f, op_l, p_lo, nullptr, 0.0f);
+        apply_tx240_articulation_pose(bp.arrangement, 0.0f, op_l, p_hi, nullptr, tx240_cfg::kCabElevationMaxM);
+        VfLightEvalInput lin{};
+        lin.light_mode = 2u;
+        lin.engine_running = 1u;
+        lin.night_factor = 1.0f;
+        lin.beacon_clock_s = 0.29f;
+        lin.beacon_phase_rad = 0.0f;
+        const VfLightEvalOut bev = evaluate_light_emitter(bp.lights.emitters[beacon_idx], lin);
+        assert(bev.active && bev.intensity > 0.5f);
+        Vec3d wp_lo{}, wp_hi{};
+        Vec3 wa_lo{}, wa_hi{};
+        compute_emitter_world_pose(bp.lights.emitters[beacon_idx], bev, p_lo, {0.0, 0.0, 0.0}, quat_to_mat3(quat_identity()), wp_lo, wa_lo);
+        compute_emitter_world_pose(bp.lights.emitters[beacon_idx], bev, p_hi, {0.0, 0.0, 0.0}, quat_to_mat3(quat_identity()), wp_hi, wa_hi);
+        assert(std::fabs((wp_hi.y - wp_lo.y) - tx240_cfg::kCabElevationMaxM) < 1e-3);
+
+        // 12b. Verify TX240 bp.tree_interaction & end-to-end driving push + active rock-chain sawing + log bucking!
+        assert(bp.tree_interaction.can_push_trees);
+        assert(bp.tree_interaction.cutter.enabled);
+        assert(bp.tree_interaction.cutter.can_buck_logs);
+        assert(bp.tree_interaction.cutter.requires_powered_tool);
+        assert(bp.tree_interaction.cutter.parent_part_idx == tx240_cfg::kPartBoomAssembly);
+
+        struct MockTreeWorld {
+            std::vector<TreeSnapshot> trees;
+            uint32_t wakes = 0u;
+            uint32_t cuts = 0u;
+            uint32_t impulses = 0u;
+            uint32_t splits = 0u;
+            uint32_t removes = 0u;
+            float last_cut_lo = 0.0f;
+            float last_cut_hi = 0.0f;
+        } tw{};
+
+        // Tree 0: Standing tree right in front of TX240 nose (Channel 1 driving push)
+        {
+            TreeSnapshot t{};
+            t.root_pos = {0.0, 0.0, 2.75};
+            t.trunk_radius = 0.22f;
+            t.height = 10.0f;
+            t.standing = 1u;
+            t.jolt_body_id = 5001u;
+            t.log_origin = t.root_pos;
+            t.log_axis = {0.0f, 1.0f, 0.0f};
+            t.has_body_pose = true;
+            tw.trees.push_back(t);
+        }
+        // Tree 1: Standing tree intersecting TX240 trailing boom (Channel 2 powered rock-chain saw)
+        {
+            TreeSnapshot t{};
+            t.root_pos = {0.0, 0.0, -4.60};
+            t.trunk_radius = 0.24f;
+            t.height = 12.0f;
+            t.standing = 1u;
+            t.jolt_body_id = 5002u;
+            t.log_origin = t.root_pos;
+            t.log_axis = {0.0f, 1.0f, 0.0f};
+            t.has_body_pose = true;
+            tw.trees.push_back(t);
+        }
+        // Tree 2: Felled 10 m long log lying across TX240 boom at z = -4.60, y = 0.85 (Channel 2 split_buck_log)
+        {
+            TreeSnapshot t{};
+            t.root_pos = {-5.0, 0.85, -4.60};
+            t.trunk_radius = 0.20f;
+            t.height = 10.0f;
+            t.standing = 0u;
+            t.is_log = 1u;
+            t.log_t0 = 0.0f;
+            t.log_t1 = 1.0f;
+            t.jolt_body_id = 5003u;
+            t.log_origin = t.root_pos;
+            t.log_axis = {1.0f, 0.0f, 0.0f};
+            t.has_body_pose = true;
+            tw.trees.push_back(t);
+        }
+
+        TreeHostCallbacks tcb{};
+        tcb.user = &tw;
+        tcb.get_tree_count = [](void* u) -> uint32_t {
+            return static_cast<uint32_t>(static_cast<MockTreeWorld*>(u)->trees.size());
+        };
+        tcb.read_tree = [](void* u, uint32_t idx, TreeSnapshot* out) -> bool {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx >= m->trees.size() || !out) return false;
+            *out = m->trees[idx];
+            return true;
+        };
+        tcb.wake_tree_on_roots = [](void* u, uint32_t idx, bool) -> bool {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx >= m->trees.size()) return false;
+            m->trees[idx].awake_on_roots = 1u;
+            ++m->wakes;
+            return true;
+        };
+        tcb.cut_tree_roots_through = [](void* u, uint32_t idx) -> bool {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx >= m->trees.size()) return false;
+            m->trees[idx].standing = 0u;
+            m->trees[idx].log_axis = {0.0f, 0.0f, 0.0f}; // Prevent immediate re-buck in same spot
+            ++m->cuts;
+            return true;
+        };
+        tcb.set_tree_torn = [](void* u, uint32_t idx, float v) {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx < m->trees.size()) m->trees[idx].torn = v;
+        };
+        tcb.set_tree_crush = [](void* u, uint32_t idx, float v) {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx < m->trees.size()) m->trees[idx].crush_progress = v;
+        };
+        tcb.activate_body = [](void*, uint32_t) {};
+        tcb.apply_impulse_at_point = [](void* u, uint32_t, const Vec3&, const Vec3&) {
+            ++static_cast<MockTreeWorld*>(u)->impulses;
+        };
+        tcb.split_buck_log = [](void* u, uint32_t idx, float lo, float hi) -> bool {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx >= m->trees.size()) return false;
+            m->last_cut_lo = lo;
+            m->last_cut_hi = hi;
+            m->trees[idx].jolt_body_id = kInvalidTreeBodyId;
+            ++m->splits;
+            return true;
+        };
+        tcb.remove_whole_log = [](void* u, uint32_t idx) -> bool {
+            auto* m = static_cast<MockTreeWorld*>(u);
+            if (idx >= m->trees.size()) return false;
+            m->trees[idx].jolt_body_id = kInvalidTreeBodyId;
+            ++m->removes;
+            return true;
+        };
+
+        // Compute TX240 lowered boom cutter world segment (-25 deg -> intersects y ~ 0.85 m at z = -4.60 m!)
+        ArrangementPose tpose{};
+        tpose.reset(bp.arrangement);
+        const float saw_pitch = -25.0f * kDegToRad;
+        tpose.local_delta[tx240_cfg::kPartBoomAssembly].rot = quat_from_axis_angle({1.0f, 0.0f, 0.0f}, saw_pitch);
+        apply_tx240_articulation_pose(bp.arrangement, saw_pitch, op_l, tpose);
+        Vec3d seg_s{}, seg_e{};
+        assert(compute_tool_cutter_world_segment(
+            bp.tree_interaction.cutter, tpose, {0.0, 0.0, 0.0}, quat_to_mat3(quat_identity()), seg_s, seg_e));
+
+        TreeInteractionInput tin{};
+        tin.spec = bp.tree_interaction;
+        tin.veh_pos = {0.0, 0.0, 0.0};
+        tin.veh_vel = {0.0f, 0.0f, 1.2f};
+        tin.veh_fwd = {0.0f, 0.0f, 1.0f};
+        tin.veh_mass_kg = bp.undercarriage.mass_kg;
+        tin.throttle_mag = 1.0f;
+        tin.veh_aabb_min = {-1.35f, 0.0f, -2.40f};
+        tin.veh_aabb_max = { 1.35f, 3.2f,  2.55f};
+        tin.tool_active = true;
+        tin.tool_start_world = seg_s;
+        tin.tool_end_world = seg_e;
+        tin.dt = 0.10f;
+
+        TreeInteractionResult tres{};
+        uint32_t total_felled = 0u, total_bucked = 0u;
+        bool saw_chassis_push = false, saw_tool_saw = false;
+        for (int step = 0; step < 40; ++step) {
+            step_vehicle_tree_interaction(tin, tcb, tres);
+            if (tres.touching_tree_chassis) saw_chassis_push = true;
+            if (tres.sawing_tree_tool) saw_tool_saw = true;
+            total_felled += tres.trees_felled;
+            total_bucked += tres.logs_bucked;
+            if (step == 0) {
+                assert(tres.active_load > 0.50f);
+                assert(tres.drag_force_n > 5000.0f);
+            }
+        }
+        assert(saw_chassis_push && saw_tool_saw);
+        assert(tw.wakes == 2u);    // Woke both Tree 0 (push) & Tree 1 (boom saw)!
+        assert(total_felled == 2u && tw.cuts == 2u);
+        assert(total_bucked == 1u && tw.splits == 1u && tw.removes == 0u);
+        assert(tw.last_cut_lo > 0.40f && tw.last_cut_hi < 0.60f && tw.last_cut_hi > tw.last_cut_lo);
+        assert(tw.impulses > 2u);
+    }
+
+    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (12/12 suites)!\n");
     return 0;
 }

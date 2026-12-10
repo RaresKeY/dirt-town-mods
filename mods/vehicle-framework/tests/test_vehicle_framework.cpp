@@ -3048,6 +3048,1224 @@ int main() {
         std::printf("[PASS] Embedded VF engine synth (0 ext deps), pack-owned Baja utv_turbo_i3, dual bridge & single-stream mix (peak=%d)\n", comb_peak);
     }
 
+    // 34) Falling, Rollover, Anti-Tunneling & Safety Envelope Physics (vf_vehicle_physics.h / vf_locomotion.h)
+    {
+        struct PureBody6D {
+            dt_vf::Vec3d pos{};
+            dt_vf::Quat rot{0.0f, 0.0f, 0.0f, 1.0f};
+            dt_vf::Vec3 vel{};
+            dt_vf::Vec3 ang_vel{};
+            dt_vf::Vec3 com_local{};
+            float mass = 1000.0f;
+            dt_vf::Vec3 I_local{1000.0f, 1000.0f, 1000.0f};
+
+            void init_from(const dt_vf::UndercarriageSpec& uc, const dt_vf::Vec3d& p, const dt_vf::Quat& q) {
+                pos = p;
+                rot = q;
+                vel = {};
+                ang_vel = {};
+                com_local = uc.com_local;
+                mass = uc.mass_kg;
+                I_local = {
+                    mass * uc.inertia_radius_m.x * uc.inertia_radius_m.x,
+                    mass * uc.inertia_radius_m.y * uc.inertia_radius_m.y,
+                    mass * uc.inertia_radius_m.z * uc.inertia_radius_m.z,
+                };
+            }
+            void apply_pt_imp(const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt) {
+                vel += imp * (1.0f / mass);
+                const dt_vf::Mat3 b = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3d com_w = pos + b.mul(com_local);
+                const dt_vf::Vec3 r{
+                    static_cast<float>(pt.x - com_w.x),
+                    static_cast<float>(pt.y - com_w.y),
+                    static_cast<float>(pt.z - com_w.z),
+                };
+                apply_ang_imp(dt_vf::cross(r, imp));
+            }
+            void apply_ang_imp(const dt_vf::Vec3& aimp) {
+                const dt_vf::Mat3 b = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3 il = b.mul_transpose(aimp);
+                const dt_vf::Vec3 dw{il.x / I_local.x, il.y / I_local.y, il.z / I_local.z};
+                ang_vel += b.mul(dw);
+            }
+            void integrate(float dt, bool gravity = true) {
+                if (gravity) vel.y -= 9.81f * dt;
+                const dt_vf::Mat3 b0 = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3d com0 = pos + b0.mul(com_local);
+                const dt_vf::Vec3d com1{
+                    com0.x + static_cast<double>(vel.x * dt),
+                    com0.y + static_cast<double>(vel.y * dt),
+                    com0.z + static_cast<double>(vel.z * dt),
+                };
+                const float wl = dt_vf::length(ang_vel);
+                if (wl > 1e-6f) {
+                    const dt_vf::Quat dq = dt_vf::quat_from_axis_angle(ang_vel * (1.0f / wl), wl * dt);
+                    rot = dt_vf::quat_normalize(dt_vf::quat_mul(dq, rot));
+                }
+                const dt_vf::Mat3 b1 = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3 coff = b1.mul(com_local);
+                pos = {
+                    com1.x - static_cast<double>(coff.x),
+                    com1.y - static_cast<double>(coff.y),
+                    com1.z - static_cast<double>(coff.z),
+                };
+            }
+        };
+
+        auto make_sink = [](PureBody6D* b) {
+            dt_vf::JoltDynamicImpulseSink s{};
+            s.ctx = b;
+            s.add_impulse_at_point = [](uint32_t, const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt, void* ctx) {
+                static_cast<PureBody6D*>(ctx)->apply_pt_imp(imp, pt);
+            };
+            s.add_angular_impulse = [](uint32_t, const dt_vf::Vec3& aimp, void* ctx) {
+                static_cast<PureBody6D*>(ctx)->apply_ang_imp(aimp);
+            };
+            return s;
+        };
+
+        auto flat_zero = [](double, double, float, void*) -> float { return 0.0f; };
+        auto buggy_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        dt_vf::init_buggy_blueprint(*buggy_bp, true);
+        dt_vf::ArrangementPose buggy_pose{};
+        buggy_pose.reset(buggy_bp->arrangement);
+        const dt_vf::DriveControls neutral_ctrl{};
+        const dt_vf::ExcavationLoadFeedback no_ex{};
+
+        // 34a. Framerate-invariant * dt airborne AND grounded angular damping (60 Hz vs 120 Hz over same duration)
+        {
+            auto run_airborne = [&](int steps, float dt) -> float {
+                PureBody6D b{};
+                b.init_from(buggy_bp->undercarriage, {0.0, 40.0, 0.0}, dt_vf::quat_identity());
+                b.ang_vel = {1.6f, 1.0f, -1.2f};
+                auto sink = make_sink(&b);
+                for (int i = 0; i < steps; ++i) {
+                    const auto dr = dt_vf::step_dynamic_vehicle_impulses(
+                        1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                        b.pos, b.rot, b.vel, b.ang_vel, b.com_local, 0.0f, 1.0f, {}, {}, {}, no_ex, false,
+                        dt, nullptr, nullptr, flat_zero, nullptr, nullptr, sink);
+                    assert(dr.grounded_stations == 0u);
+                    b.integrate(dt, false);
+                }
+                return dt_vf::length(b.ang_vel);
+            };
+            const float w0_air = dt_vf::length(dt_vf::Vec3{1.6f, 1.0f, -1.2f});
+            const float air_60  = run_airborne(30, 1.0f / 60.0f);  // 0.50 s
+            const float air_120 = run_airborne(60, 1.0f / 120.0f); // 0.50 s
+            assert(air_60 < w0_air * 0.90f && air_60 > w0_air * 0.65f);   // Gentle gyro decay, never instant freeze!
+            assert(air_120 < w0_air * 0.90f && air_120 > w0_air * 0.65f);
+            assert(std::fabs(air_60 - air_120) / w0_air < 0.03f);         // Framerate-invariant * dt!
+
+            auto run_grounded = [&](int steps, float dt, float& out_after_one_tick) -> float {
+                PureBody6D b{};
+                b.init_from(buggy_bp->undercarriage, {0.0, 0.01, 0.0}, dt_vf::quat_identity());
+                auto sink = make_sink(&b);
+                for (int i = 0; i < 60; ++i) {
+                    dt_vf::step_dynamic_vehicle_impulses(
+                        1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                        b.pos, b.rot, b.vel, b.ang_vel, b.com_local, 0.0f, 1.0f, {}, {}, {}, no_ex, false,
+                        1.0f / 60.0f, nullptr, nullptr, flat_zero, nullptr, nullptr, sink);
+                    b.integrate(1.0f / 60.0f, true);
+                }
+                b.ang_vel = {0.80f, 0.0f, 0.60f};
+                out_after_one_tick = 0.0f;
+                for (int i = 0; i < steps; ++i) {
+                    const auto dr = dt_vf::step_dynamic_vehicle_impulses(
+                        1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                        b.pos, b.rot, b.vel, b.ang_vel, b.com_local, 0.0f, 1.0f, {}, {}, {}, no_ex, false,
+                        dt, nullptr, nullptr, flat_zero, nullptr, nullptr, sink);
+                    assert(dr.grounded_stations >= 2u);
+                    b.integrate(dt, true);
+                    if (i == 0) out_after_one_tick = dt_vf::length(b.ang_vel);
+                }
+                return dt_vf::length(b.ang_vel);
+            };
+            const float w0_gnd = dt_vf::length(dt_vf::Vec3{0.80f, 0.0f, 0.60f});
+            float tick1_60 = 0.0f, tick1_120 = 0.0f;
+            const float gnd_60  = run_grounded(12, 1.0f / 60.0f, tick1_60);  // 0.20 s
+            const float gnd_120 = run_grounded(24, 1.0f / 120.0f, tick1_120); // 0.20 s
+            assert(tick1_60 > w0_gnd * 0.45f && tick1_120 > w0_gnd * 0.65f); // Never 1-tick angular freeze!
+            assert(gnd_60 < w0_gnd * 0.85f && gnd_120 < w0_gnd * 0.85f);
+            assert(std::fabs(gnd_60 - gnd_120) / w0_gnd < 0.14f);
+        }
+
+        // 34b. Inverted & rollover (up().y <= 0.15f) produces ZERO phantom ground contact and never hovers!
+        {
+            auto floor_probe = [](const dt_vf::Vec3d& org, const dt_vf::Vec3& dir, float max_d,
+                                  uint32_t, uint32_t, dt_vf::SurfaceContactHit& hit, void*) -> bool {
+                if (dir.y < -1e-4f) {
+                    const float d = static_cast<float>(org.y) / (-dir.y);
+                    if (d >= 0.0f && d <= max_d) {
+                        hit.hit = true;
+                        hit.dist_m = d;
+                        hit.hit_pos = {static_cast<float>(org.x), 0.0f, static_cast<float>(org.z)};
+                        hit.hit_normal = {0.0f, 1.0f, 0.0f};
+                        hit.hit_body_id = 42u;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const dt_vf::Quat bad_rots[2] = {
+                dt_vf::quat_from_axis_angle({0.0f, 0.0f, 1.0f}, dt_vf::kPi),                 // 180 deg inverted (up.y = -1.0)
+                dt_vf::quat_from_axis_angle({0.0f, 0.0f, 1.0f}, 86.0f * dt_vf::kDegToRad),   // 86 deg rolled (up.y ~ 0.07 <= 0.15)
+            };
+            for (const auto& q : bad_rots) {
+                assert(dt_vf::quat_to_mat3(q).up().y <= 0.15f);
+                PureBody6D inv{};
+                inv.init_from(buggy_bp->undercarriage, {0.0, 0.45, 0.0}, q);
+                auto sink = make_sink(&inv);
+                const auto dr = dt_vf::step_dynamic_vehicle_impulses(
+                    1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                    inv.pos, inv.rot, inv.vel, inv.ang_vel, inv.com_local, 0.0f, 1.0f, {}, {}, {}, no_ex, false,
+                    1.0f / 60.0f, floor_probe, nullptr, flat_zero, nullptr, nullptr, sink);
+                assert(dr.grounded_stations == 0u);
+                assert(dr.sum_normal_impulse == 0.0f);
+            }
+            // Verify inverted chassis accelerates downward under gravity rather than hovering upside-down
+            PureBody6D fall_inv{};
+            fall_inv.init_from(buggy_bp->undercarriage, {0.0, 2.0, 0.0}, dt_vf::quat_from_axis_angle({0.0f, 0.0f, 1.0f}, dt_vf::kPi));
+            auto sink = make_sink(&fall_inv);
+            for (int t = 0; t < 20; ++t) {
+                const auto dr = dt_vf::step_dynamic_vehicle_impulses(
+                    1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                    fall_inv.pos, fall_inv.rot, fall_inv.vel, fall_inv.ang_vel, fall_inv.com_local, 0.0f, 1.0f,
+                    {}, {}, {}, no_ex, false, 1.0f / 60.0f, floor_probe, nullptr, flat_zero, nullptr, nullptr, sink);
+                assert(dr.grounded_stations == 0u);
+                fall_inv.integrate(1.0f / 60.0f, true);
+            }
+            assert(fall_inv.pos.y < 1.5 && fall_inv.vel.y < -2.5f);
+        }
+
+        // 34c. Fast-fall (-20 m/s) onto thin elevated bridge slab + 3 m drop organic multi-tick compression!
+        {
+            // Thin 0.15 m bridge slab at Y = 10.0 m above Y = 0.0 terrain
+            auto thin_bridge_probe = [](const dt_vf::Vec3d& org, const dt_vf::Vec3& dir, float max_d,
+                                        uint32_t, uint32_t, dt_vf::SurfaceContactHit& hit, void*) -> bool {
+                if (org.y >= 9.85 && dir.y < -0.15f) {
+                    const float d = static_cast<float>(org.y - 10.0) / (-dir.y);
+                    if (d >= 0.0f && d <= max_d) {
+                        hit.hit = true;
+                        hit.dist_m = d;
+                        hit.hit_pos = {static_cast<float>(org.x), 10.0f, static_cast<float>(org.z)};
+                        hit.hit_normal = {0.0f, 1.0f, 0.0f};
+                        hit.hit_body_id = 888u;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            PureBody6D fast{};
+            fast.init_from(buggy_bp->undercarriage, {0.0, 10.40, 0.0}, dt_vf::quat_identity());
+            fast.vel = {0.0f, -20.0f, 0.0f};
+            auto sink_f = make_sink(&fast);
+            uint32_t hit_bridge_ticks = 0u;
+            for (int t = 0; t < 150; ++t) {
+                const auto dr = dt_vf::step_dynamic_vehicle_impulses(
+                    1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                    fast.pos, fast.rot, fast.vel, fast.ang_vel, fast.com_local, 0.0f, 1.0f, {}, {}, {}, no_ex, false,
+                    1.0f / 60.0f, thin_bridge_probe, nullptr, flat_zero, nullptr, nullptr, sink_f);
+                if (dr.grounded_stations > 0u && dr.first_hit_body_id == 888u) ++hit_bridge_ticks;
+                fast.integrate(1.0f / 60.0f, true);
+            }
+            assert(hit_bridge_ticks > 60u);
+            assert(fast.pos.y > 9.75 && fast.pos.y < 10.30); // Caught cleanly on thin elevated slab, zero tunneling!
+
+            // 3 m drop onto flat ground -> organic multi-tick coilover stroke (NOT a 1-tick slam!)
+            PureBody6D drop{};
+            drop.init_from(buggy_bp->undercarriage, {0.0, 3.0, 0.0}, dt_vf::quat_identity());
+            auto sink_d = make_sink(&drop);
+            bool touched = false;
+            bool bottomed = false;
+            uint32_t compress_ticks = 0u;
+            float peak_comp = 0.0f;
+            double max_rebound_y = -1.0;
+            for (int t = 0; t < 180; ++t) {
+                const auto dr = dt_vf::step_dynamic_vehicle_impulses(
+                    1u, 0xFFFFFFFFu, buggy_bp->collision, buggy_pose, buggy_bp->undercarriage, neutral_ctrl,
+                    drop.pos, drop.rot, drop.vel, drop.ang_vel, drop.com_local, 0.0f, 1.0f, {}, {}, {}, no_ex, false,
+                    1.0f / 60.0f, nullptr, nullptr, flat_zero, nullptr, nullptr, sink_d);
+                drop.integrate(1.0f / 60.0f, true);
+                for (int w = 0; w < 4; ++w) peak_comp = std::max(peak_comp, dr.wheel_comp[w]);
+                if (dr.grounded_stations > 0u) {
+                    if (!touched) touched = true;
+                    if (!bottomed) {
+                        ++compress_ticks;
+                        if (drop.vel.y >= 0.0f) bottomed = true;
+                    }
+                }
+                if (bottomed && drop.pos.y > max_rebound_y) max_rebound_y = drop.pos.y;
+            }
+            assert(touched && bottomed);
+            assert(compress_ticks >= 3u); // Multi-tick organic suspension compression, never 1-tick slam!
+            assert(peak_comp > 0.60f);
+            assert(max_rebound_y < 0.75);
+            assert(drop.pos.y > -0.05 && drop.pos.y < 0.06 && std::fabs(drop.vel.y) < 0.06f);
+        }
+
+        // 34d. clamp_dynamic_body_safety() & apply_jolt_dynamic_post_step() safety envelope
+        {
+            dt_vf::PhysicsSafetyDef zeroed{};
+            std::memset(&zeroed, 0, sizeof(zeroed));
+            assert(std::fabs(zeroed.effective_max_fall_speed() - 48.0f) < 1e-4f);
+            assert(std::fabs(zeroed.effective_max_ang_vel() - 12.0f) < 1e-4f);
+            assert(std::fabs(zeroed.effective_rescue_sink_m() - 1.25f) < 1e-4f);
+            assert(zeroed.effective_under_terrain_rescue());
+
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float infv = std::numeric_limits<float>::infinity();
+            dt_vf::Vec3d p{5.0, 2.0, 3.0};
+            dt_vf::Quat q{qnan, 0.0f, 0.0f, 1.0f};
+            dt_vf::Vec3 v{infv, -99.0f, 0.0f};
+            dt_vf::Vec3 w{0.0f, qnan, 0.0f};
+            auto sr0 = dt_vf::clamp_dynamic_body_safety(zeroed, p, q, v, w, true, 0.0f);
+            assert(sr0.non_finite_sanitized && sr0.vel_clamped && sr0.ang_vel_clamped);
+            assert(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(w.y) && std::isfinite(q.x) && q.w == 1.0f);
+
+            // Extreme velocity & spin clamping
+            p = {0.0, 5.0, 0.0};
+            q = dt_vf::quat_identity();
+            v = {0.0f, -140.0f, 0.0f};
+            w = {30.0f, -40.0f, 25.0f};
+            auto sr1 = dt_vf::clamp_dynamic_body_safety(zeroed, p, q, v, w, true, 0.0f);
+            assert(!sr1.pos_rescued && sr1.vel_clamped && sr1.ang_vel_clamped);
+            assert(std::fabs(v.y - (-48.0f)) < 1e-3f);
+            assert(dt_vf::length(w) <= 12.01f);
+
+            // Under-terrain tunneling rescue
+            p = {0.0, -4.0, 0.0};
+            v = {4.0f, -10.0f, 2.0f};
+            w = {4.0f, 0.0f, 0.0f};
+            auto sr2 = dt_vf::clamp_dynamic_body_safety(zeroed, p, q, v, w, true, 0.0f);
+            assert(sr2.pos_rescued && sr2.vel_clamped && sr2.ang_vel_clamped);
+            assert(std::fabs(p.y - 0.35) < 1e-4);
+            assert(v.y == 0.0f && std::fabs(v.x - 2.0f) < 1e-4f && std::fabs(v.z - 1.0f) < 1e-4f);
+            assert(std::fabs(w.x - 1.0f) < 1e-4f);
+
+            // Explicit opt-out survives
+            dt_vf::PhysicsSafetyDef no_rescue{};
+            no_rescue.disable_under_terrain_rescue = true;
+            p = {0.0, -4.0, 0.0};
+            v = {0.0f, -2.0f, 0.0f};
+            w = {};
+            auto sr3 = dt_vf::clamp_dynamic_body_safety(no_rescue, p, q, v, w, true, 0.0f);
+            assert(!sr3.pos_rescued && std::fabs(p.y - (-4.0)) < 1e-4);
+
+            // End-to-end apply_jolt_dynamic_post_step() rescues under-terrain & NaN positions
+            auto sw_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            sw_ptr->init_defaults();
+            const uint32_t suid = sw_ptr->spawn_vehicle(0, "dt_buggy_maverick", {0.0, 1.0, 0.0}, 0.0f, false, false);
+            const int32_t sslot = sw_ptr->find_vehicle_slot_by_uid(suid);
+            assert(sslot >= 0);
+            sw_ptr->vehicles[sslot].jolt_dynamic_active = 1u;
+            const auto psr = sw_ptr->apply_jolt_dynamic_post_step(
+                static_cast<uint32_t>(sslot), {0.0, -5.0, 0.0}, dt_vf::quat_identity(),
+                {2.0f, -90.0f, 0.0f}, {20.0f, 0.0f, 0.0f}, 1.0f / 60.0f, flat_zero, nullptr);
+            assert(psr.pos_rescued && psr.vel_clamped && psr.ang_vel_clamped);
+            assert(std::fabs(sw_ptr->vehicles[sslot].pos.y - 0.35) < 1e-4);
+        }
+        std::printf("[PASS] Falling, rollover zero-contact, thin-bridge anti-tunneling, 3m organic drop & safety envelope\n");
+    }
+
+    // 35) Generalized ExcavationLoadFeedback on Jolt Dynamic Crawler (TX240)
+    {
+        struct CrawlerBody {
+            dt_vf::Vec3d pos{};
+            dt_vf::Quat rot{0.0f, 0.0f, 0.0f, 1.0f};
+            dt_vf::Vec3 vel{};
+            dt_vf::Vec3 ang_vel{};
+            dt_vf::Vec3 com_local{};
+            float mass = 24000.0f;
+            dt_vf::Vec3 I_local{};
+
+            void init(const dt_vf::UndercarriageSpec& uc, const dt_vf::Vec3d& p) {
+                pos = p;
+                rot = dt_vf::quat_identity();
+                vel = {};
+                ang_vel = {};
+                com_local = uc.com_local;
+                mass = uc.mass_kg;
+                I_local = {
+                    mass * uc.inertia_radius_m.x * uc.inertia_radius_m.x,
+                    mass * uc.inertia_radius_m.y * uc.inertia_radius_m.y,
+                    mass * uc.inertia_radius_m.z * uc.inertia_radius_m.z,
+                };
+            }
+            void apply_pt(const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt) {
+                vel += imp * (1.0f / mass);
+                const dt_vf::Mat3 b = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3d com_w = pos + b.mul(com_local);
+                const dt_vf::Vec3 r{
+                    static_cast<float>(pt.x - com_w.x),
+                    static_cast<float>(pt.y - com_w.y),
+                    static_cast<float>(pt.z - com_w.z),
+                };
+                apply_ang(dt_vf::cross(r, imp));
+            }
+            void apply_ang(const dt_vf::Vec3& aimp) {
+                const dt_vf::Mat3 b = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3 il = b.mul_transpose(aimp);
+                ang_vel += b.mul({il.x / I_local.x, il.y / I_local.y, il.z / I_local.z});
+            }
+            void integrate(float dt) {
+                vel.y -= 9.81f * dt;
+                const dt_vf::Mat3 b0 = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3d com0 = pos + b0.mul(com_local);
+                const dt_vf::Vec3d com1{
+                    com0.x + static_cast<double>(vel.x * dt),
+                    com0.y + static_cast<double>(vel.y * dt),
+                    com0.z + static_cast<double>(vel.z * dt),
+                };
+                const float wl = dt_vf::length(ang_vel);
+                if (wl > 1e-6f) {
+                    rot = dt_vf::quat_normalize(dt_vf::quat_mul(
+                        dt_vf::quat_from_axis_angle(ang_vel * (1.0f / wl), wl * dt), rot));
+                }
+                const dt_vf::Vec3 coff = dt_vf::quat_to_mat3(rot).mul(com_local);
+                pos = {
+                    com1.x - static_cast<double>(coff.x),
+                    com1.y - static_cast<double>(coff.y),
+                    com1.z - static_cast<double>(coff.z),
+                };
+            }
+        };
+        auto make_csink = [](CrawlerBody* b) {
+            dt_vf::JoltDynamicImpulseSink s{};
+            s.ctx = b;
+            s.add_impulse_at_point = [](uint32_t, const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt, void* ctx) {
+                static_cast<CrawlerBody*>(ctx)->apply_pt(imp, pt);
+            };
+            s.add_angular_impulse = [](uint32_t, const dt_vf::Vec3& aimp, void* ctx) {
+                static_cast<CrawlerBody*>(ctx)->apply_ang(aimp);
+            };
+            return s;
+        };
+
+        auto flat_zero = [](double, double, float, void*) -> float { return 0.0f; };
+        auto tx_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        dt_vf::init_tx240_trencher_blueprint(*tx_bp);
+        dt_vf::ArrangementPose tx_pose{};
+        tx_pose.reset(tx_bp->arrangement);
+        constexpr float kDt = 1.0f / 60.0f;
+
+        auto settle_crawler = [&](CrawlerBody& b) {
+            b.init(tx_bp->undercarriage, {0.0, 0.02, 0.0});
+            auto s = make_csink(&b);
+            const dt_vf::DriveControls nc{};
+            const dt_vf::ExcavationLoadFeedback ne{};
+            for (int t = 0; t < 90; ++t) {
+                dt_vf::step_dynamic_vehicle_impulses(
+                    10u, 0xFFFFFFFFu, tx_bp->collision, tx_pose, tx_bp->undercarriage, nc,
+                    b.pos, b.rot, b.vel, b.ang_vel, b.com_local, 0.0f, 1.0f, {}, {}, {}, ne, false,
+                    kDt, nullptr, nullptr, flat_zero, nullptr, nullptr, s);
+                b.integrate(kDt);
+            }
+        };
+
+        // 35a. Forward drag slows crawler & rear boom drag lever induces realistic rear pitch squat
+        CrawlerBody dry_b{}, bur_b{};
+        settle_crawler(dry_b);
+        settle_crawler(bur_b);
+        auto dry_s = make_csink(&dry_b);
+        auto bur_s = make_csink(&bur_b);
+        dt_vf::DriveControls fwd_ctrl{};
+        fwd_ctrl.throttle = 1.0f;
+        const dt_vf::ExcavationLoadFeedback dry_ex{};
+        for (int t = 0; t < 90; ++t) {
+            dt_vf::step_dynamic_vehicle_impulses(
+                10u, 0xFFFFFFFFu, tx_bp->collision, tx_pose, tx_bp->undercarriage, fwd_ctrl,
+                dry_b.pos, dry_b.rot, dry_b.vel, dry_b.ang_vel, dry_b.com_local, 0.0f, 1.0f, {}, {}, {},
+                dry_ex, false, kDt, nullptr, nullptr, flat_zero, nullptr, nullptr, dry_s);
+            dry_b.integrate(kDt);
+
+            const dt_vf::Mat3 bb = dt_vf::quat_to_mat3(bur_b.rot);
+            const dt_vf::Vec3d lever_w = bur_b.pos + bb.mul({0.0f, 1.35f, -3.20f});
+            dt_vf::ExcavationLoadFeedback bur_ex{};
+            bur_ex.cut_load_norm = 0.85f;
+            bur_ex.drag_force_n = 65000.0f;
+            bur_ex.drag_lever_world = {static_cast<float>(lever_w.x), static_cast<float>(lever_w.y), static_cast<float>(lever_w.z)};
+            bur_ex.has_drag_lever = true;
+            bur_ex.lateral_wall_resist_n_per_mps = 36000.0f;
+            bur_ex.yaw_wall_damp_nm_per_rad = 140000.0f;
+            bur_ex.submerged_frac = 0.75f;
+            bur_ex.suppress_cutting_edge_drag = true;
+            dt_vf::step_dynamic_vehicle_impulses(
+                11u, 0xFFFFFFFFu, tx_bp->collision, tx_pose, tx_bp->undercarriage, fwd_ctrl,
+                bur_b.pos, bur_b.rot, bur_b.vel, bur_b.ang_vel, bur_b.com_local, 0.0f, 1.0f, {}, {}, {},
+                bur_ex, true, kDt, nullptr, nullptr, flat_zero, nullptr, nullptr, bur_s);
+            bur_b.integrate(kDt);
+        }
+        const float vf_dry = dt_vf::dot(dry_b.vel, dt_vf::quat_to_mat3(dry_b.rot).forward());
+        const float vf_bur = dt_vf::dot(bur_b.vel, dt_vf::quat_to_mat3(bur_b.rot).forward());
+        assert(vf_dry > 2.0f && vf_bur > 0.30f && vf_bur < vf_dry * 0.75f);
+        // Rear boom drag lever produces realistic rear pitch squat (nose up -> forward().y > dry)
+        const float dry_pitch_fy = dt_vf::quat_to_mat3(dry_b.rot).forward().y;
+        const float bur_pitch_fy = dt_vf::quat_to_mat3(bur_b.rot).forward().y;
+        assert(bur_pitch_fy > dry_pitch_fy + 0.004f);
+
+        // 35b. Buried boom strongly damps yaw rotation & opposes sideways sweep via lateral_wall_resist
+        CrawlerBody yaw_dry{}, yaw_bur{};
+        settle_crawler(yaw_dry);
+        settle_crawler(yaw_bur);
+        auto yd_s = make_csink(&yaw_dry);
+        auto yb_s = make_csink(&yaw_bur);
+        dt_vf::DriveControls steer_ctrl{};
+        steer_ctrl.steer = 1.0f;
+        for (int t = 0; t < 60; ++t) {
+            dt_vf::step_dynamic_vehicle_impulses(
+                12u, 0xFFFFFFFFu, tx_bp->collision, tx_pose, tx_bp->undercarriage, steer_ctrl,
+                yaw_dry.pos, yaw_dry.rot, yaw_dry.vel, yaw_dry.ang_vel, yaw_dry.com_local, 0.0f, 1.0f, {}, {}, {},
+                dry_ex, false, kDt, nullptr, nullptr, flat_zero, nullptr, nullptr, yd_s);
+            yaw_dry.integrate(kDt);
+
+            const dt_vf::Mat3 yb = dt_vf::quat_to_mat3(yaw_bur.rot);
+            const dt_vf::Vec3d lever_w = yaw_bur.pos + yb.mul({0.0f, -0.35f, -4.00f});
+            dt_vf::ExcavationLoadFeedback bur_ex{};
+            bur_ex.cut_load_norm = 0.80f;
+            bur_ex.drag_force_n = 40000.0f;
+            bur_ex.drag_lever_world = {static_cast<float>(lever_w.x), static_cast<float>(lever_w.y), static_cast<float>(lever_w.z)};
+            bur_ex.has_drag_lever = true;
+            bur_ex.lateral_wall_resist_n_per_mps = 38000.0f;
+            bur_ex.yaw_wall_damp_nm_per_rad = 150000.0f;
+            bur_ex.submerged_frac = 0.80f;
+            bur_ex.suppress_cutting_edge_drag = true;
+            dt_vf::step_dynamic_vehicle_impulses(
+                13u, 0xFFFFFFFFu, tx_bp->collision, tx_pose, tx_bp->undercarriage, steer_ctrl,
+                yaw_bur.pos, yaw_bur.rot, yaw_bur.vel, yaw_bur.ang_vel, yaw_bur.com_local, 0.0f, 1.0f, {}, {}, {},
+                bur_ex, true, kDt, nullptr, nullptr, flat_zero, nullptr, nullptr, yb_s);
+            yaw_bur.integrate(kDt);
+        }
+        const dt_vf::Vec3 fd_yaw = dt_vf::quat_to_mat3(yaw_dry.rot).forward();
+        const dt_vf::Vec3 fb_yaw = dt_vf::quat_to_mat3(yaw_bur.rot).forward();
+        const float deg_dry = std::fabs(dt_vf::atan2f_fast(fd_yaw.x, fd_yaw.z));
+        const float deg_bur = std::fabs(dt_vf::atan2f_fast(fb_yaw.x, fb_yaw.z));
+        assert(deg_dry > 0.35f);
+        assert(deg_bur < deg_dry * 0.50f); // Buried trench wall strongly resists yaw turn!
+
+        std::printf("[PASS] Generalized ExcavationLoadFeedback on Jolt Dynamic Crawler (dry=%.2f vs bur=%.2f m/s, yaw %.2f vs %.2f rad)\n",
+                    vf_dry, vf_bur, deg_dry, deg_bur);
+    }
+
+    // 36) Generalized Tree Felling & Log Bucking (vf_trees.h)
+    {
+        struct MockForest {
+            std::vector<dt_vf::TreeSnapshot> trees;
+            uint32_t wakes = 0u;
+            uint32_t activations = 0u;
+            uint32_t cuts = 0u;
+            uint32_t impulses = 0u;
+            uint32_t splits = 0u;
+            uint32_t removes = 0u;
+            dt_vf::Vec3 last_impulse{};
+            float last_cut_lo = 0.0f;
+            float last_cut_hi = 0.0f;
+
+            dt_vf::TreeHostCallbacks callbacks() {
+                dt_vf::TreeHostCallbacks cb{};
+                cb.user = this;
+                cb.get_tree_count = [](void* u) -> uint32_t {
+                    return static_cast<uint32_t>(static_cast<MockForest*>(u)->trees.size());
+                };
+                cb.read_tree = [](void* u, uint32_t idx, dt_vf::TreeSnapshot* out) -> bool {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx >= f->trees.size() || !out) return false;
+                    *out = f->trees[idx];
+                    return true;
+                };
+                cb.wake_tree_on_roots = [](void* u, uint32_t idx, bool) -> bool {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx >= f->trees.size()) return false;
+                    f->trees[idx].awake_on_roots = 1u;
+                    ++f->wakes;
+                    return true;
+                };
+                cb.cut_tree_roots_through = [](void* u, uint32_t idx) -> bool {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx >= f->trees.size()) return false;
+                    f->trees[idx].standing = 0u;
+                    f->trees[idx].log_axis = {0.0f, 0.0f, 0.0f};
+                    ++f->cuts;
+                    return true;
+                };
+                cb.set_tree_torn = [](void* u, uint32_t idx, float v) {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx < f->trees.size()) f->trees[idx].torn = v;
+                };
+                cb.set_tree_crush = [](void* u, uint32_t idx, float v) {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx < f->trees.size()) f->trees[idx].crush_progress = v;
+                };
+                cb.activate_body = [](void* u, uint32_t) {
+                    ++static_cast<MockForest*>(u)->activations;
+                };
+                cb.apply_impulse_at_point = [](void* u, uint32_t, const dt_vf::Vec3& imp, const dt_vf::Vec3&) {
+                    auto* f = static_cast<MockForest*>(u);
+                    f->last_impulse = imp;
+                    ++f->impulses;
+                };
+                cb.split_buck_log = [](void* u, uint32_t idx, float lo, float hi) -> bool {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx >= f->trees.size()) return false;
+                    f->last_cut_lo = lo;
+                    f->last_cut_hi = hi;
+                    f->trees[idx].jolt_body_id = dt_vf::kInvalidTreeBodyId;
+                    ++f->splits;
+                    return true;
+                };
+                cb.remove_whole_log = [](void* u, uint32_t idx) -> bool {
+                    auto* f = static_cast<MockForest*>(u);
+                    if (idx >= f->trees.size()) return false;
+                    f->trees[idx].jolt_body_id = dt_vf::kInvalidTreeBodyId;
+                    ++f->removes;
+                    return true;
+                };
+                return cb;
+            }
+        };
+
+        auto make_standing = [](double x, double z, float r, float h, uint32_t bid) {
+            dt_vf::TreeSnapshot t{};
+            t.root_pos = {x, 0.0, z};
+            t.trunk_radius = r;
+            t.height = h;
+            t.standing = 1u;
+            t.jolt_body_id = bid;
+            t.log_origin = t.root_pos;
+            t.log_axis = {0.0f, 1.0f, 0.0f};
+            t.has_body_pose = true;
+            return t;
+        };
+
+        auto tx_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        auto s70_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        auto bug_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        dt_vf::init_tx240_trencher_blueprint(*tx_bp);
+        dt_vf::init_skidsteer_blueprint(*s70_bp, false);
+        dt_vf::init_buggy_blueprint(*bug_bp, true);
+
+        // 36a. Channel 1 Driving/Ramming: TX240 (24t) fells, S70 (2.95t) pushes light tree, Buggy untouched!
+        {
+            MockForest f{};
+            f.trees.push_back(make_standing(0.0, 2.70, 0.25f, 11.0f, 1001u));
+            auto cb = f.callbacks();
+
+            // Baja Buggy: can_push_trees == false -> completely untouched!
+            dt_vf::TreeInteractionInput in_b{};
+            in_b.spec = bug_bp->tree_interaction;
+            in_b.veh_pos = {0.0, 0.0, 0.0};
+            in_b.veh_vel = {0.0f, 0.0f, 8.0f};
+            in_b.veh_fwd = {0.0f, 0.0f, 1.0f};
+            in_b.veh_mass_kg = bug_bp->undercarriage.mass_kg;
+            in_b.throttle_mag = 1.0f;
+            in_b.veh_aabb_min = {-1.0f, 0.0f, -1.5f};
+            in_b.veh_aabb_max = { 1.0f, 1.6f,  2.8f};
+            in_b.dt = 0.10f;
+            dt_vf::TreeInteractionResult rb{};
+            dt_vf::step_vehicle_tree_interaction(in_b, cb, rb);
+            assert(!rb.touching_tree_chassis && rb.trees_woken == 0u && rb.trees_felled == 0u);
+            assert(rb.drag_force_n == 0.0f && rb.active_load == 0.0f && f.wakes == 0u);
+
+            // TX240 (24t): wakes on roots, accumulates tear while pressing, returns drag + load, fells cleanly!
+            dt_vf::TreeInteractionInput in_tx = in_b;
+            in_tx.spec = tx_bp->tree_interaction;
+            in_tx.veh_vel = {0.0f, 0.0f, 1.0f};
+            in_tx.veh_mass_kg = tx_bp->undercarriage.mass_kg;
+            in_tx.veh_aabb_min = {-1.35f, 0.0f, -2.40f};
+            in_tx.veh_aabb_max = { 1.35f, 3.20f, 2.55f};
+            dt_vf::TreeInteractionResult rtx{};
+            float prev_torn = 0.0f;
+            uint32_t tx_felled = 0u;
+            for (int step = 0; step < 30; ++step) {
+                dt_vf::step_vehicle_tree_interaction(in_tx, cb, rtx);
+                if (step == 0) {
+                    assert(rtx.trees_woken == 1u && rtx.touching_tree_chassis);
+                    assert(rtx.drag_force_n > 3000.0f && rtx.active_load > 0.30f);
+                    assert(f.trees[0].torn > 0.0f);
+                }
+                if (f.trees[0].standing != 0u) {
+                    assert(f.trees[0].torn >= prev_torn);
+                    prev_torn = f.trees[0].torn;
+                }
+                tx_felled += rtx.trees_felled;
+                if (tx_felled > 0u) break;
+            }
+            assert(tx_felled == 1u && f.cuts == 1u && f.impulses > 1u && f.last_impulse.z > 0.0f);
+
+            // S70 (2.95t): wakes & pushes light standing tree cleanly!
+            MockForest fs{};
+            fs.trees.push_back(make_standing(0.0, 1.80, 0.14f, 6.5f, 1002u));
+            auto cbs = fs.callbacks();
+            dt_vf::TreeInteractionInput in_s{};
+            in_s.spec = s70_bp->tree_interaction;
+            in_s.veh_pos = {0.0, 0.0, 0.0};
+            in_s.veh_vel = {0.0f, 0.0f, 1.5f};
+            in_s.veh_fwd = {0.0f, 0.0f, 1.0f};
+            in_s.veh_mass_kg = s70_bp->undercarriage.mass_kg;
+            in_s.throttle_mag = 1.0f;
+            in_s.veh_aabb_min = {-0.85f, 0.0f, -1.50f};
+            in_s.veh_aabb_max = { 0.85f, 1.85f, 1.70f};
+            in_s.dt = 0.20f;
+            dt_vf::TreeInteractionResult rs{};
+            uint32_t s70_felled = 0u;
+            for (int step = 0; step < 110 && s70_felled == 0u; ++step) {
+                dt_vf::step_vehicle_tree_interaction(in_s, cbs, rs);
+                if (step == 0) {
+                    assert(rs.trees_woken == 1u && rs.touching_tree_chassis);
+                    assert(rs.drag_force_n > 500.0f && rs.active_load > 0.20f);
+                }
+                s70_felled += rs.trees_felled;
+            }
+            assert(s70_felled == 1u && fs.cuts == 1u);
+        }
+
+        // 36b. Channel 2 Boom Sawing (cross-sectional area scaling) & Log Bucking (>= 3 m split vs < 3 m remove)
+        {
+            // Verify inactive tool does nothing
+            MockForest f2{};
+            f2.trees.push_back(make_standing(0.0, -3.50, 0.15f, 8.0f, 2001u));  // Thin trunk
+            f2.trees.push_back(make_standing(0.0, -5.00, 0.35f, 14.0f, 2002u)); // Thick trunk
+            auto cb2 = f2.callbacks();
+
+            dt_vf::TreeInteractionInput in_c{};
+            in_c.spec = tx_bp->tree_interaction;
+            in_c.spec.can_push_trees = false; // Isolate Channel 2
+            in_c.veh_pos = {0.0, 0.0, 0.0};
+            in_c.veh_fwd = {0.0f, 0.0f, 1.0f};
+            in_c.veh_mass_kg = tx_bp->undercarriage.mass_kg;
+            in_c.tool_start_world = {0.0, 1.0, -2.5};
+            in_c.tool_end_world   = {0.0, 1.0, -6.0};
+            in_c.tool_active = false;
+            in_c.dt = 0.10f;
+            dt_vf::TreeInteractionResult r_off{};
+            dt_vf::step_vehicle_tree_interaction(in_c, cb2, r_off);
+            assert(!r_off.sawing_tree_tool && f2.wakes == 0u && f2.trees[0].torn == 0.0f && f2.trees[1].torn == 0.0f);
+
+            // Active tool saws thin trunk strictly faster than thick trunk (inverse cross-sectional area!)
+            in_c.tool_active = true;
+            dt_vf::TreeInteractionResult r_on{};
+            dt_vf::step_vehicle_tree_interaction(in_c, cb2, r_on);
+            assert(r_on.sawing_tree_tool && r_on.trees_woken == 2u);
+            assert(f2.trees[0].torn > f2.trees[1].torn * 4.0f); // (0.35/0.15)^2 = 5.44x faster on thin trunk!
+
+            // Step until both standing trees fell with directional fall impulse away from vehicle (-Z)
+            uint32_t felled_c2 = r_on.trees_felled;
+            for (int step = 0; step < 60 && felled_c2 < 2u; ++step) {
+                dt_vf::step_vehicle_tree_interaction(in_c, cb2, r_on);
+                felled_c2 += r_on.trees_felled;
+            }
+            assert(felled_c2 == 2u && f2.cuts == 2u && f2.last_impulse.z < 0.0f);
+
+            // Log bucking: long felled log (9.0 m >= 3.0 m) -> split_buck_log; short stub (2.4 m < 3.0 m) -> remove_whole_log!
+            MockForest fl{};
+            dt_vf::TreeSnapshot long_log{};
+            long_log.root_pos = {-4.5, 1.0, -4.0};
+            long_log.trunk_radius = 0.18f;
+            long_log.height = 9.0f;
+            long_log.standing = 0u;
+            long_log.is_log = 1u;
+            long_log.log_t0 = 0.0f;
+            long_log.log_t1 = 1.0f;
+            long_log.jolt_body_id = 3001u;
+            long_log.log_origin = long_log.root_pos;
+            long_log.log_axis = {1.0f, 0.0f, 0.0f};
+            long_log.has_body_pose = true;
+            fl.trees.push_back(long_log);
+
+            dt_vf::TreeSnapshot short_stub = long_log;
+            short_stub.root_pos = {-1.2, 1.0, -5.2};
+            short_stub.log_origin = short_stub.root_pos;
+            short_stub.height = 10.0f;
+            short_stub.log_t0 = 0.0f;
+            short_stub.log_t1 = 0.24f; // 2.4 m < kMinBuckableLogLenM (3.0 m)
+            short_stub.jolt_body_id = 3002u;
+            fl.trees.push_back(short_stub);
+
+            auto cbl = fl.callbacks();
+            dt_vf::TreeInteractionResult r_log{};
+            uint32_t bucked = 0u;
+            for (int step = 0; step < 30 && bucked < 2u; ++step) {
+                dt_vf::step_vehicle_tree_interaction(in_c, cbl, r_log);
+                bucked += r_log.logs_bucked;
+            }
+            assert(bucked == 2u && fl.splits == 1u && fl.removes == 1u);
+            assert(fl.last_cut_lo > 0.42f && fl.last_cut_hi < 0.58f && fl.last_cut_hi > fl.last_cut_lo);
+        }
+
+        // 36c. Strict MP fail-closed (mp_is_client == true) & terrain_locked Channel 2 block & live layout helpers
+        {
+            MockForest fmp{};
+            fmp.trees.push_back(make_standing(0.0, 2.50, 0.16f, 8.0f, 4001u));
+            fmp.trees.push_back(make_standing(0.0, -4.00, 0.16f, 8.0f, 4002u));
+            auto cbmp = fmp.callbacks();
+
+            dt_vf::TreeInteractionInput in_mp{};
+            in_mp.spec = tx_bp->tree_interaction;
+            in_mp.veh_pos = {0.0, 0.0, 0.0};
+            in_mp.veh_vel = {0.0f, 0.0f, 1.5f};
+            in_mp.veh_fwd = {0.0f, 0.0f, 1.0f};
+            in_mp.veh_mass_kg = tx_bp->undercarriage.mass_kg;
+            in_mp.throttle_mag = 1.0f;
+            in_mp.veh_aabb_min = {-1.35f, 0.0f, -2.40f};
+            in_mp.veh_aabb_max = { 1.35f, 3.20f, 2.55f};
+            in_mp.tool_active = true;
+            in_mp.tool_start_world = {0.0, 1.0, -2.5};
+            in_mp.tool_end_world   = {0.0, 1.0, -5.5};
+            in_mp.mp_is_client = true;
+            in_mp.dt = 0.25f;
+            dt_vf::TreeInteractionResult rmp{};
+            dt_vf::step_vehicle_tree_interaction(in_mp, cbmp, rmp);
+            assert(rmp.trees_woken == 0u && rmp.trees_felled == 0u && rmp.logs_bucked == 0u);
+            assert(!rmp.touching_tree_chassis && !rmp.sawing_tree_tool);
+            assert(fmp.wakes == 0u && fmp.cuts == 0u && fmp.impulses == 0u && fmp.activations == 0u);
+
+            // terrain_locked == true blocks Channel 2 sawing/bucking completely while host Channel 1 still works
+            in_mp.mp_is_client = false;
+            in_mp.terrain_locked = true;
+            dt_vf::step_vehicle_tree_interaction(in_mp, cbmp, rmp);
+            assert(rmp.touching_tree_chassis && !rmp.sawing_tree_tool);
+            assert(fmp.trees[0].awake_on_roots == 1u && fmp.trees[1].awake_on_roots == 0u && fmp.trees[1].torn == 0.0f);
+
+            // Verify DtTreeMemoryLayout byte-buffer read/write + mp_is_client fail-closed guards
+            alignas(16) uint8_t mock_world[256]{};
+            alignas(16) uint8_t mock_species[dt_vf::DtTreeMemoryLayout::kSpeciesStride]{};
+            alignas(16) uint8_t mock_tree[dt_vf::DtTreeMemoryLayout::kTreeStride]{};
+            const float sp_r = 0.25f, sp_h = 10.0f;
+            std::memcpy(mock_species + dt_vf::DtTreeMemoryLayout::kOffSpecTrunkRadius, &sp_r, sizeof(sp_r));
+            std::memcpy(mock_species + dt_vf::DtTreeMemoryLayout::kOffSpecHeight, &sp_h, sizeof(sp_h));
+            const int32_t sidx = 0;
+            const float tscale = 1.2f;
+            const double rpos[4] = {10.0, 2.0, -5.0, 0.0};
+            const uint32_t bid = 777u;
+            std::memcpy(mock_tree + dt_vf::DtTreeMemoryLayout::kOffSpeciesIdx, &sidx, sizeof(sidx));
+            std::memcpy(mock_tree + dt_vf::DtTreeMemoryLayout::kOffScale, &tscale, sizeof(tscale));
+            std::memcpy(mock_tree + dt_vf::DtTreeMemoryLayout::kOffRootWorldPos, rpos, sizeof(rpos));
+            mock_tree[dt_vf::DtTreeMemoryLayout::kOffStanding] = 1u;
+            std::memcpy(mock_tree + dt_vf::DtTreeMemoryLayout::kOffJoltBodyId, &bid, sizeof(bid));
+
+            const uintptr_t tbeg = reinterpret_cast<uintptr_t>(mock_tree);
+            const uintptr_t tend = tbeg + dt_vf::DtTreeMemoryLayout::kTreeStride;
+            const uintptr_t sp_ptr = reinterpret_cast<uintptr_t>(mock_species);
+            std::memcpy(mock_world + 0x20u, &tbeg, sizeof(tbeg));
+            std::memcpy(mock_world + 0x28u, &tend, sizeof(tend));
+            std::memcpy(mock_world + 0x40u, &sp_ptr, sizeof(sp_ptr));
+            mock_world[0x60u] = 0u; // mp_is_client = false
+            mock_world[0x61u] = 0u; // terrain_locked = false
+
+            dt_vf::DtTreeMemoryLayout lay{};
+            lay.off_world_trees = 0x20u;
+            lay.off_world_species = 0x40u;
+            lay.off_world_mp_is_client = 0x60u;
+            lay.off_world_terrain_lock = 0x61u;
+            assert(dt_vf::get_live_tree_count(mock_world, lay) == 1u);
+            bool mp_c = true, t_lock = true;
+            assert(dt_vf::read_live_world_tree_flags(mock_world, lay, mp_c, t_lock) && !mp_c && !t_lock);
+            dt_vf::TreeSnapshot snap{};
+            assert(dt_vf::read_live_tree_snapshot(mock_world, lay, 0u, &snap));
+            assert(std::fabs(snap.trunk_radius - 0.30f) < 1e-4f && std::fabs(snap.height - 12.0f) < 1e-4f);
+            assert(dt_vf::write_live_tree_torn(mock_world, lay, 0u, 0.65f));
+            assert(dt_vf::write_live_tree_crush(mock_world, lay, 0u, 0.40f));
+            assert(dt_vf::mark_live_tree_local_pushed(mock_world, lay, 0u, 2));
+            assert(dt_vf::read_live_tree_snapshot(mock_world, lay, 0u, &snap));
+            assert(std::fabs(snap.torn - 0.65f) < 1e-4f && std::fabs(snap.crush_progress - 0.40f) < 1e-4f && snap.local_pushed == 1u);
+
+            // Fail-closed live writes when mp_is_client == 1
+            mock_world[0x60u] = 1u;
+            assert(!dt_vf::write_live_tree_torn(mock_world, lay, 0u, 1.0f));
+            assert(!dt_vf::write_live_tree_crush(mock_world, lay, 0u, 1.0f));
+            assert(!dt_vf::mark_live_tree_local_pushed(mock_world, lay, 0u, 3));
+        }
+        std::printf("[PASS] Generalized Tree Felling & Log Bucking (Ch1 push, Ch2 area-scaled saw/buck, MP/lock fail-closed)\n");
+    }
+
+    // 37) Declarative Vehicle Lights, Lights_0 Collector, External Mod Lights & Dynamic Cab Redline (vf_lights.h / vf_render.h)
+    {
+        static_assert(sizeof(dt_vf::DtLights0Cbuf) == 0x5C10u);
+        static_assert(sizeof(dt_vf::DtClusterLamp) == 0x30u);
+
+        auto s70_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        auto bug_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        auto tx_bp  = std::make_unique<dt_vf::VehicleBlueprint>();
+        dt_vf::init_skidsteer_blueprint(*s70_bp, false);
+        dt_vf::init_buggy_blueprint(*bug_bp, true);
+        dt_vf::init_tx240_trencher_blueprint(*tx_bp);
+
+        // 37a. Emitter counts & Baja roof_lightbar module_group_gate = 2
+        assert(s70_bp->lights.emitter_count == 10u);
+        assert(bug_bp->lights.emitter_count == 9u);
+        assert(tx_bp->lights.emitter_count == 15u);
+
+        int32_t bar_part_idx = bug_bp->arrangement.find_part("roof_lightbar");
+        assert(bar_part_idx >= 0 && bug_bp->arrangement.parts[bar_part_idx].modular_group == 2u);
+        dt_vf::ArrangementPose bpose{};
+        bpose.reset(bug_bp->arrangement);
+        uint32_t hb_count = 0u;
+        for (uint32_t i = 0u; i < bug_bp->lights.emitter_count; ++i) {
+            const auto& e = bug_bp->lights.emitters[i];
+            if (e.circuit == dt_vf::VfLightCircuit::HighBeamBar) {
+                ++hb_count;
+                assert(e.module_group_gate == 2u);
+                // Lightbar installed (mask 0x04) + light_mode 1 + high_beam_on 1 -> ON
+                dt_vf::VfLightEvalInput in_on{};
+                in_on.light_mode = 1u;
+                in_on.high_beam_on = 1u;
+                in_on.module_mask = bpose.module_mask;
+                in_on.night_factor = 1.0f;
+                assert(dt_vf::evaluate_light_emitter(e, in_on).active);
+                // Remove roof lightbar module (group 2 off) -> both part visibility AND high-beam emitter OFF!
+                bpose.set_module_group_visible(bug_bp->arrangement, 2u, false);
+                assert(bpose.visible[bar_part_idx] == 0u);
+                in_on.module_mask = bpose.module_mask;
+                assert(!dt_vf::evaluate_light_emitter(e, in_on).active);
+                bpose.set_module_group_visible(bug_bp->arrangement, 2u, true);
+                assert(bpose.visible[bar_part_idx] == 1u);
+            }
+        }
+        assert(hb_count == 2u);
+
+        // Evaluate circuits across modes 0/1/2, brake, reverse, door-open cab dome, day vs night, waveforms & directional flare
+        {
+            const auto& tx_hl   = tx_bp->lights.emitters[0];  // Headlight
+            const auto& tx_beac = tx_bp->lights.emitters[8];  // RotatingBeacon
+            const auto& tx_brk  = tx_bp->lights.emitters[11]; // BrakeLight
+            const auto& tx_rev  = tx_bp->lights.emitters[13]; // ReverseLight
+            const auto& tx_dome = tx_bp->lights.emitters[14]; // CabDome
+            assert(tx_beac.circuit == dt_vf::VfLightCircuit::RotatingBeacon);
+            assert(tx_brk.circuit == dt_vf::VfLightCircuit::BrakeLight);
+            assert(tx_rev.circuit == dt_vf::VfLightCircuit::ReverseLight);
+            assert(tx_dome.circuit == dt_vf::VfLightCircuit::CabDome);
+
+            dt_vf::VfLightEvalInput in{};
+            in.light_mode = 0u;
+            in.engine_running = 1u;
+            in.night_factor = 1.0f;
+            assert(!dt_vf::evaluate_light_emitter(tx_hl, in).active);
+            assert(!dt_vf::evaluate_light_emitter(tx_beac, in).active);
+            assert(!dt_vf::evaluate_light_emitter(tx_brk, in).active);
+            assert(!dt_vf::evaluate_light_emitter(tx_rev, in).active);
+
+            in.braking = 1u;
+            in.reversing = 1u;
+            in.door_open = 1u;
+            assert(dt_vf::evaluate_light_emitter(tx_brk, in).active);
+            assert(dt_vf::evaluate_light_emitter(tx_rev, in).active);
+            assert(std::fabs(dt_vf::evaluate_light_emitter(tx_dome, in).circuit_gain - 1.0f) < 1e-4f);
+            in.engine_running = 0u;
+            assert(!dt_vf::evaluate_light_emitter(tx_rev, in).active); // Reverse light requires engine running!
+            in.engine_running = 1u;
+
+            // Day vs Night intensity scaling on headlights
+            in.light_mode = 1u;
+            in.night_factor = 0.0f;
+            const auto hl_day = dt_vf::evaluate_light_emitter(tx_hl, in);
+            in.night_factor = 1.0f;
+            const auto hl_night = dt_vf::evaluate_light_emitter(tx_hl, in);
+            assert(hl_day.active && hl_night.active && hl_night.intensity > hl_day.intensity * 4.0f);
+            assert(!dt_vf::evaluate_light_emitter(tx_beac, in).active); // Mode 1 does NOT turn on beacon!
+
+            // Mode 2: QH-400 cubic beacon envelope in [0.18..1.00] & stock pow(max(0, dot), 6) directional flare!
+            in.light_mode = 2u;
+            float b_min = 9.0f, b_max = 0.0f;
+            for (int k = 0; k < 200; ++k) {
+                const float g = dt_vf::beacon_cubic_envelope(static_cast<float>(k) * 0.01f);
+                b_min = std::min(b_min, g);
+                b_max = std::max(b_max, g);
+            }
+            assert(b_min >= 0.179f && b_min <= 0.195f);
+            assert(b_max >= 0.995f && b_max <= 1.001f);
+
+            // Aviation double-flash strobe: active in [0..0.065) and [0.155..0.220) mod 1.35 s
+            assert(dt_vf::strobe_double_flash(0.02f) == 1.0f);
+            assert(dt_vf::strobe_double_flash(0.10f) == 0.0f);
+            assert(dt_vf::strobe_double_flash(0.18f) == 1.0f);
+            assert(dt_vf::strobe_double_flash(0.50f) == 0.0f);
+            assert(dt_vf::strobe_double_flash(1.37f) == 1.0f); // Wraps cleanly mod 1.35 s!
+
+            // Directional beacon flare: exact pow(max(0, dot(aim, to_eye)), 6.0f)
+            in.beacon_clock_s = 0.29f;
+            in.beacon_phase_rad = 0.0f;
+            const dt_vf::Vec3 sweep_aim = dt_vf::rotating_sweep_local_dir(in.beacon_phase_rad, tx_beac.sweep_tilt_deg);
+            in.has_to_eye = 1u;
+            in.to_eye_local = sweep_aim; // Directly in beam
+            const auto ev_direct = dt_vf::evaluate_light_emitter(tx_beac, in);
+            assert(ev_direct.active && std::fabs(ev_direct.directional_flash - 1.0f) < 1e-3f);
+            // 60 deg off-axis: cos(60 deg)^6 = 0.5^6 = 0.015625
+            const dt_vf::Vec3 perp = dt_vf::normalize_or(dt_vf::cross(sweep_aim, {0.0f, 1.0f, 0.0f}), {1.0f, 0.0f, 0.0f});
+            in.to_eye_local = dt_vf::normalize_or(sweep_aim * 0.5f + perp * 0.8660254f);
+            const auto ev_60 = dt_vf::evaluate_light_emitter(tx_beac, in);
+            assert(std::fabs(ev_60.directional_flash - 0.015625f) < 2e-3f);
+            // Behind beam: 0.0f
+            in.to_eye_local = sweep_aim * -1.0f;
+            const auto ev_back = dt_vf::evaluate_light_emitter(tx_beac, in);
+            assert(ev_back.directional_flash == 0.0f);
+            assert(ev_direct.flare_gain > ev_60.flare_gain * 4.0f && ev_60.flare_gain > ev_back.flare_gain);
+        }
+
+        // 37b. ExternalLightBank (QH-400 searchlights, TTL expiration, count==0 clear) + DynamicLightCollector 128-lamp cap!
+        {
+            auto ext_bank = std::make_unique<dt_vf::ExternalLightBank>();
+            ext_bank->clear();
+
+            DtVfDynamicLight qh_lights[3]{};
+            // Valid hero searchlight
+            qh_lights[0].world_pos[0] = 0.0; qh_lights[0].world_pos[1] = 8.0; qh_lights[0].world_pos[2] = 20.0;
+            qh_lights[0].world_dir[0] = 0.0f; qh_lights[0].world_dir[1] = -0.7f; qh_lights[0].world_dir[2] = 0.7f;
+            qh_lights[0].color_rgb[0] = 8.0f; qh_lights[0].color_rgb[1] = 7.8f; qh_lights[0].color_rgb[2] = 7.2f;
+            qh_lights[0].range_m = 65.0f; qh_lights[0].cos_inner = 0.94f; qh_lights[0].cos_outer = 0.82f;
+            qh_lights[0].priority = 220u; qh_lights[0].flags = DT_VF_DYN_LIGHT_HERO;
+            // Valid omni beacon
+            qh_lights[1].world_pos[0] = 0.0; qh_lights[1].world_pos[1] = 9.0; qh_lights[1].world_pos[2] = 20.0;
+            qh_lights[1].color_rgb[0] = 4.0f; qh_lights[1].color_rgb[1] = 0.6f; qh_lights[1].color_rgb[2] = 0.1f;
+            qh_lights[1].range_m = 18.0f; qh_lights[1].priority = 180u; qh_lights[1].flags = DT_VF_DYN_LIGHT_OMNI;
+            // Invalid NaN light -> rejected cleanly
+            qh_lights[2].world_pos[0] = std::numeric_limits<double>::quiet_NaN();
+            qh_lights[2].color_rgb[0] = 5.0f; qh_lights[2].range_m = 20.0f;
+
+            assert(ext_bank->submit("qh400_helicopter", qh_lights, 3u, 100u) == 2u);
+            assert(ext_bank->active_light_count() == 2u);
+            ext_bank->expire_stale(102u, 2u); // Age 2 <= 2: alive
+            assert(ext_bank->active_light_count() == 2u);
+            ext_bank->expire_stale(103u, 2u); // Age 3 > 2: expired!
+            assert(ext_bank->active_light_count() == 0u);
+
+            assert(ext_bank->submit("qh400_helicopter", qh_lights, 2u, 105u) == 2u);
+            assert(ext_bank->submit("qh400_helicopter", nullptr, 0u, 106u) == 0u); // Clear on count == 0!
+            assert(ext_bank->active_light_count() == 0u);
+            assert(ext_bank->submit("qh400_helicopter", qh_lights, 2u, 110u) == 2u);
+
+            auto col = std::make_unique<dt_vf::DynamicLightCollector>();
+            col->begin_frame({0.0, 2.0, 0.0}, 260.0f);
+            // Unoccupied high-priority near light (priority 240, dist 5 m)
+            assert(col->add_candidate({0.0, 2.0, 5.0}, {0.0f, 0.0f, 1.0f}, {2.0f, 2.0f, 2.0f}, 20.0f, 0.9f, 0.8f, 240u, false, 0u));
+            // Occupied hero light further away with lower priority (must STILL rank #1 because occupied hero!)
+            assert(col->add_candidate({0.0, 2.0, 50.0}, {0.0f, 0.0f, 1.0f}, {5.0f, 5.0f, 5.0f}, 30.0f, 0.9f, 0.8f, 100u, true, DT_VF_DYN_LIGHT_HERO));
+            // External QH-400 hero (priority 220, hero=true) + non-hero beacon (priority 180)
+            assert(col->add_external_bank(*ext_bank, 111u, 2u) == 2u);
+            // Overflow pool with 140 extra low-priority background lamps
+            for (uint32_t k = 0u; k < 140u; ++k) {
+                col->add_candidate({static_cast<double>(10.0 + k), 2.0, 10.0}, {0.0f, -1.0f, 0.0f},
+                                   {1.0f, 1.0f, 1.0f}, 12.0f, -1.0f, -1.1f, 50u, false, DT_VF_DYN_LIGHT_OMNI);
+            }
+            assert(col->candidate_count == dt_vf::kMaxLightCandidates);
+            col->sort_candidates();
+            // Rank 0: QH-400 occupied/hero priority 220; Rank 1: occupied/hero priority 100; Rank 2: non-occupied priority 240!
+            assert(col->candidates[0].is_local_occupied == 1u && col->candidates[0].priority == 220u);
+            assert(col->candidates[1].is_local_occupied == 1u && col->candidates[1].priority == 100u);
+            assert(col->candidates[2].is_local_occupied == 0u && col->candidates[2].priority == 240u);
+
+            auto cbuf = std::make_unique<dt_vf::DtLights0Cbuf>();
+            dt_vf::init_empty_lights0_cbuf(*cbuf);
+            std::vector<dt_vf::DtClusterLamp> clamps(dt_vf::kDtMaxClusterLamps);
+            // Pre-populate 120 stock lamps -> strict 128-lamp cap allows exactly 8 merged lamps!
+            cbuf->lampPos[119][3] = 77.0f;
+            uint32_t added = 0u;
+            const uint32_t total = col->merge_into_lights0(cbuf.get(), clamps.data(), 120u, &added);
+            assert(total == 128u && added == 8u);
+            assert(cbuf->lampN[0] == 128.0f);
+            assert(cbuf->lampPos[119][3] == 77.0f); // Stock lamps preserved untouched!
+            assert(std::fabs(cbuf->lampPos[120][3] - 65.0f) < 1e-3f); // Highest-ranked hero searchlight at slot 120!
+            assert(std::fabs(clamps[120].range_m - 65.0f) < 1e-3f);
+            // Already at 128 stock lamps -> merges 0
+            const uint32_t total_full = col->merge_into_lights0(cbuf.get(), clamps.data(), 128u, &added);
+            assert(total_full == 128u && added == 0u);
+        }
+
+        // 37c. CabDisplayPS per-vehicle redline RPM packing (S70 = 2600, TX240 = 2200) & S70 render-rate seat heave interp
+        {
+            auto rw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            rw->init_defaults();
+            const uint32_t su = rw->spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.02, 0.0}, 0.0f, false, false);
+            const uint32_t tu = rw->spawn_vehicle(0, "dt_trencher_tx240", {10.0, 0.02, 0.0}, 0.0f, false, false);
+            auto& sv = rw->vehicles[rw->find_vehicle_slot_by_uid(su)];
+            auto& tv = rw->vehicles[rw->find_vehicle_slot_by_uid(tu)];
+            sv.op.light_mode = 2u;
+            sv.op.auto_level = 1u;
+            tv.op.light_mode = 2u;
+            tv.trencher.chain_mode = static_cast<uint8_t>(dt_vf::TrencherChainMode::Cut);
+
+            const auto u_s70 = dt_vf_gpu::compute_cab_display_uniform(sv, *s70_bp, 0.0f, 1.4f, 0.5f, 120u);
+            const auto u_tx  = dt_vf_gpu::compute_cab_display_uniform(tv, *tx_bp,  0.0f, 1.4f, 0.5f, 120u);
+            const uint32_t p_s70 = static_cast<uint32_t>(std::lround(u_s70.disp2[1]));
+            const uint32_t p_tx  = static_cast<uint32_t>(std::lround(u_tx.disp2[1]));
+            assert(((p_s70 >> 8u) & 0x3FFFu) == 2600u);
+            assert(((p_tx  >> 8u) & 0x3FFFu) == 2200u);
+            assert((p_s70 & (1u << 2)) != 0u && (p_s70 & (1u << 7)) != 0u); // Auto-level + beacon flags intact!
+            assert((p_tx  & (1u << 4)) != 0u && (p_tx  & (1u << 7)) != 0u); // Chain + beacon flags intact!
+
+            // S70 render-rate interpolated air-ride seat heave across update_render_poses(alpha)
+            sv.snap_render_pose();
+            sv.prev_seat_heave_m = 0.000f;
+            sv.op.seat_heave_m   = 0.040f;
+            rw->update_render_poses(0.25f, 1.0f / 120.0f);
+            assert(std::fabs(sv.display_seat_heave_m() - 0.010f) < 1e-4f);
+            rw->update_render_poses(0.50f, 1.0f / 120.0f);
+            assert(std::fabs(sv.display_seat_heave_m() - 0.020f) < 1e-4f);
+            rw->update_render_poses(0.75f, 1.0f / 120.0f);
+            assert(std::fabs(sv.display_seat_heave_m() - 0.030f) < 1e-4f);
+            const float disp_h = sv.display_seat_heave_m();
+            dt_vf::ArrangementPose sp_lo{}, sp_mid{};
+            sp_lo.reset(s70_bp->arrangement);
+            sp_mid.reset(s70_bp->arrangement);
+            const float h0 = 0.0f;
+            dt_vf::apply_skidsteer_articulation_pose(s70_bp->arrangement, 0.06f, 0.0f, sv.op, sp_lo, &h0);
+            dt_vf::apply_skidsteer_articulation_pose(s70_bp->arrangement, 0.06f, 0.0f, sv.op, sp_mid, &disp_h);
+            const int32_t seat_p = s70_bp->arrangement.find_part("cab_seat");
+            assert(seat_p >= 0);
+            assert(std::fabs((sp_mid.model_space[seat_p].pos.y - sp_lo.model_space[seat_p].pos.y) - 0.030f) < 1e-4f);
+        }
+        std::printf("[PASS] Declarative Lights (S70/Baja/TX240), ExternalLightBank TTL, 128-lamp Lights_0 & CabDisplay redline/seat heave\n");
+    }
+
+    // 38) Declarative Metadata, Seat IK & Powertrain Audio Generalizations
+    {
+        auto s70_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        auto bug_bp = std::make_unique<dt_vf::VehicleBlueprint>();
+        auto tx_bp  = std::make_unique<dt_vf::VehicleBlueprint>();
+        dt_vf::init_skidsteer_blueprint(*s70_bp, false);
+        dt_vf::init_buggy_blueprint(*bug_bp, true);
+        dt_vf::init_tx240_trencher_blueprint(*tx_bp);
+
+        // 38a. Verify bp.meta, bp.meta.cap_flags, SeatIkDef::configured & unified RPM specs
+        assert(dt_vf::cstr_eq(s70_bp->meta.short_title, "S70 SKID-STEER"));
+        assert(dt_vf::cstr_eq(s70_bp->meta.pack_slug, "s70-skidsteer"));
+        const uint32_t s70_req_caps = dt_vf::kCapCabDoor | dt_vf::kCapBicsInterlock | dt_vf::kCapWiper
+            | dt_vf::kCapAirRideSeat | dt_vf::kCapSpeedRanges | dt_vf::kCapTyrePressure
+            | dt_vf::kCapBoomFloat | dt_vf::kCapAutoLevel | dt_vf::kCapQuickAttach
+            | dt_vf::kCapExcavation | dt_vf::kCapTreeFelling | dt_vf::kCapCabDisplays | dt_vf::kCapBeacon;
+        assert((s70_bp->meta.cap_flags & s70_req_caps) == s70_req_caps);
+        assert(!s70_bp->meta.has_cap(dt_vf::kCapCabLift) && !s70_bp->meta.has_cap(dt_vf::kCapRoofLightbar));
+        assert(s70_bp->arrangement.seats[0].ik.configured && dt_vf::cstr_eq(s70_bp->arrangement.seats[0].ik.anim_clip, "Drive_Excavator"));
+        assert(std::fabs(s70_bp->idle_rpm - 950.0f) < 1e-3f && std::fabs(s70_bp->redline_rpm - 2600.0f) < 1e-3f);
+
+        assert(dt_vf::cstr_eq(bug_bp->meta.short_title, "BAJA BUGGY"));
+        assert(dt_vf::cstr_eq(bug_bp->meta.pack_slug, "baja-buggy"));
+        const uint32_t bug_req_caps = dt_vf::kCapTyrePressure | dt_vf::kCapRoofLightbar | dt_vf::kCapWinch
+            | dt_vf::kCapAckermann | dt_vf::kCapAutoGearSfx | dt_vf::kCapSuspSfx;
+        assert((bug_bp->meta.cap_flags & bug_req_caps) == bug_req_caps);
+        assert(!bug_bp->meta.has_cap(dt_vf::kCapTreeFelling) && !bug_bp->meta.has_cap(dt_vf::kCapBeacon));
+        assert(bug_bp->arrangement.seats[0].ik.configured && dt_vf::cstr_eq(bug_bp->arrangement.seats[0].ik.anim_clip, "Drive_Truck"));
+        assert(bug_bp->arrangement.seats[0].ik.steering_wheel_part != 0xFFu);
+        assert(std::fabs(bug_bp->idle_rpm - 1150.0f) < 1e-3f && std::fabs(bug_bp->redline_rpm - 8100.0f) < 1e-3f);
+        assert(std::fabs(bug_bp->powertrain_audio.idle_rpm - dt_vf::kBajaUtvTurboI3Config.idle_rpm) < 1e-3f);
+        assert(std::fabs(bug_bp->powertrain_audio.redline_rpm - dt_vf::kBajaUtvTurboI3Config.redline_rpm) < 1e-3f);
+
+        assert(dt_vf::cstr_eq(tx_bp->meta.short_title, "STRATA TX240"));
+        assert(dt_vf::cstr_eq(tx_bp->meta.pack_slug, "tx240-trencher"));
+        const uint32_t tx_req_caps = dt_vf::kCapCabDoor | dt_vf::kCapBicsInterlock | dt_vf::kCapWiper
+            | dt_vf::kCapAirRideSeat | dt_vf::kCapCabLift | dt_vf::kCapSpeedRanges
+            | dt_vf::kCapDepthHold | dt_vf::kCapAutoLevel | dt_vf::kCapExcavation
+            | dt_vf::kCapTreeFelling | dt_vf::kCapCabDisplays | dt_vf::kCapSmartCreep | dt_vf::kCapBeacon;
+        assert((tx_bp->meta.cap_flags & tx_req_caps) == tx_req_caps);
+        assert(tx_bp->arrangement.seats[0].ik.configured && dt_vf::cstr_eq(tx_bp->arrangement.seats[0].ik.anim_clip, "Drive_Dozer"));
+        assert(std::fabs(tx_bp->idle_rpm - 820.0f) < 1e-3f && std::fabs(tx_bp->redline_rpm - 2200.0f) < 1e-3f);
+        assert(std::fabs(tx_bp->powertrain_audio.idle_rpm - dt_vf::kTx240DieselI6Config.idle_rpm) < 1e-3f);
+        assert(std::fabs(tx_bp->powertrain_audio.engage_rpm - dt_vf::kTx240DieselI6Config.engage_rpm) < 1e-3f);
+        assert(std::fabs(tx_bp->powertrain_audio.load_rpm_surge - dt_vf::kTx240DieselI6Config.load_rpm_surge) < 1e-3f);
+        assert(std::fabs(tx_bp->powertrain_audio.redline_rpm - dt_vf::kTx240DieselI6Config.redline_rpm) < 1e-3f);
+
+        // 38b. Capturing EngineSoundsApi stub verifying |steer|*steer_throttle_weight, tree_contact_load & tracked surface_gravel!
+        struct AudioSpy {
+            uint32_t next_h = 1u;
+            DtEngineVoiceInput last_in[8]{};
+            uint32_t updates[8]{};
+        };
+        static AudioSpy g_spy{};
+        g_spy = AudioSpy{};
+
+        static DtEngineSoundsApi spy_api{};
+        spy_api.api_version = DT_ENGINE_SOUNDS_API_VERSION;
+        spy_api.struct_size = sizeof(DtEngineSoundsApi);
+        spy_api.acquire_voice = [](const char*) -> uint32_t {
+            return (g_spy.next_h < 8u) ? g_spy.next_h++ : 0u;
+        };
+        spy_api.release_voice = [](uint32_t) {};
+        spy_api.update_voice = [](uint32_t h, const DtEngineVoiceInput* in) {
+            if (h > 0u && h < 8u && in) {
+                g_spy.last_in[h] = *in;
+                ++g_spy.updates[h];
+            }
+        };
+        spy_api.trigger_oneshot = [](uint32_t, uint32_t, float) {};
+        spy_api.get_voice_telemetry = [](uint32_t, DtEngineVoiceTelemetry* out) -> uint8_t {
+            if (!out) return 0u;
+            out->rpm = 1200.0f;
+            out->boost_psi = 6.0f;
+            out->running = 1u;
+            return 1u;
+        };
+
+        auto aw = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+        aw->init_defaults();
+        aw->audio.attach_local_service(&spy_api);
+        MockTerrain flat_a{0.0f, 0.0f, -50.0f};
+        const uint32_t tx_u = aw->spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.02, 0.0}, 0.0f, false, false);
+        const uint32_t bg_u = aw->spawn_vehicle(0, "dt_buggy_maverick", {15.0, 0.02, 0.0}, 0.0f, false, false);
+        assert(tx_u != 0u && bg_u != 0u);
+        assert(aw->enter_seat(tx_u, 0, false));
+        auto& txv = aw->vehicles[aw->find_vehicle_slot_by_uid(tx_u)];
+        auto& bgv = aw->vehicles[aw->find_vehicle_slot_by_uid(bg_u)];
+        assert(txv.audio_voice_handle > 0u && txv.audio_voice_handle < 8u);
+        assert(bgv.audio_voice_handle > 0u && bgv.audio_voice_handle < 8u);
+
+        // Settle stationary -> throttle ~0, external_load ~0, tracked surface_gravel == 0.0f
+        for (int i = 0; i < 60; ++i) aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        assert(g_spy.last_in[txv.audio_voice_handle].throttle < 0.02f);
+        assert(g_spy.last_in[txv.audio_voice_handle].surface_gravel == 0.0f);
+
+        // |steer| * steer_throttle_weight (0.55 on TX240) loads diesel audio during standstill pivot in BOTH +/- directions!
+        txv.controls.throttle = 0.0f;
+        txv.controls.steer = 1.0f;
+        for (int i = 0; i < 45; ++i) aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        assert(g_spy.last_in[txv.audio_voice_handle].throttle >= 0.48f);
+        // Tracked vehicle moving/pivoting grounded -> binary 1.0f surface_gravel (no double attenuation!)
+        assert(g_spy.last_in[txv.audio_voice_handle].surface_gravel == 1.0f);
+
+        txv.controls.steer = -1.0f;
+        for (int i = 0; i < 60; ++i) aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        assert(g_spy.last_in[txv.audio_voice_handle].throttle >= 0.48f);
+
+        // tree_contact_load loads diesel audio external_load & throttle even at zero drive throttle/steer!
+        txv.controls.steer = 0.0f;
+        txv.controls.throttle = 0.0f;
+        txv.vel = {};
+        for (int i = 0; i < 45; ++i) {
+            txv.tree_contact_load = 0.85f;
+            aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        }
+        assert(g_spy.last_in[txv.audio_voice_handle].external_load >= 0.84f);
+        assert(g_spy.last_in[txv.audio_voice_handle].throttle >= 0.72f); // 0.85 * 0.90 = 0.765
+        txv.tree_contact_load = 0.0f;
+
+        // Tracked slow creep grounded (0.12 m/s -> gravel_scrub would be ~0.17) STILL feeds binary 1.0f surface_gravel!
+        txv.pos = {0.0, 0.01, 0.0};
+        txv.vel = {0.0f, 0.0f, 0.12f};
+        txv.controls.throttle = 0.10f;
+        aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        assert(txv.was_grounded == 1u);
+        assert(txv.last_gravel_scrub < 0.60f);
+        assert(g_spy.last_in[txv.audio_voice_handle].surface_gravel == 1.0f);
+
+        // Tracked airborne -> surface_gravel == 0.0f even while moving fast!
+        txv.pos = {0.0, 10.0, 0.0};
+        txv.vel = {0.0f, 0.0f, 2.0f};
+        aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        assert(txv.was_grounded == 0u);
+        assert(g_spy.last_in[txv.audio_voice_handle].surface_gravel == 0.0f);
+
+        // Wheeled vehicle (Baja Buggy) feeds continuous gravel_scrub (< 1.0 at slow roll)
+        assert(aw->exit_seat(tx_u, 0, false));
+        assert(aw->enter_seat(bg_u, 0, false));
+        bgv.pos = {15.0, 0.01, 0.0};
+        bgv.vel = {0.0f, 0.0f, 1.0f};
+        aw->step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_a);
+        assert(bgv.was_grounded == 1u);
+        assert(g_spy.last_in[bgv.audio_voice_handle].surface_gravel > 0.05f
+            && g_spy.last_in[bgv.audio_voice_handle].surface_gravel < 0.80f);
+        assert(std::fabs(g_spy.last_in[bgv.audio_voice_handle].surface_gravel - bgv.last_gravel_scrub) < 1e-4f);
+
+        std::printf("[PASS] Declarative meta/cap_flags/SeatIkDef, steer+tree diesel audio load & tracked binary surface_gravel\n");
+    }
+
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
     return 0;
 }
