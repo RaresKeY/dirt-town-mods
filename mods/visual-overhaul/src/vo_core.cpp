@@ -932,7 +932,7 @@ VisualParams build_visual_params(const VisualConfig& cfg, uint32_t live_quality,
         default:            p.wear_strength = 1.0f;  break;
         }
     }
-    p.glass_strength = (cfg.vehicles != veh_stock && cfg.glass_enable != 0u) ? 1.0f : 0.0f;
+    p.glass_strength = (cfg.vehicles == veh_heavy && cfg.glass_enable != 0u) ? 1.0f : 0.0f;
     p.pbr_relight = (cfg.vehicles != veh_stock) ? 1.0f : 0.0f;
     p.world_strength = (cfg.ground == ground_pbr || cfg.particles == part_pbr || cfg.foliage == foliage_pbr) ? 1.0f : 0.0f;
     p.outline_interior = is_outline_polish_active(cfg, live_quality) ? 0.45f : 1.0f;
@@ -1384,6 +1384,8 @@ bool import_heavy_shaders_config(const char* text, size_t len, VisualConfig& cfg
     bool saw_world = false;
     bool saw_grass = false;
     bool world_was_cohesive = true;
+    bool saw_pbr_relight = false;
+    bool pbr_relight_val = true;
 
     size_t pos = 0;
     while (pos < len) {
@@ -1415,6 +1417,8 @@ bool import_heavy_shaders_config(const char* text, size_t len, VisualConfig& cfg
             }
         } else if (slice_eq_ci(key, "pbr_relight") || slice_eq_ci(key, "vehicle_pbr")) {
             if (parse_bool_token(vbuf, bval)) {
+                saw_pbr_relight = true;
+                pbr_relight_val = bval;
                 next.vehicles = bval ? veh_heavy : veh_stock;
                 parsed_any = true;
             }
@@ -1488,24 +1492,32 @@ bool import_heavy_shaders_config(const char* text, size_t len, VisualConfig& cfg
     }
     if (!parsed_any)
         return false;
+    if (saw_pbr_relight && !pbr_relight_val) {
+        // In legacy heavy-shaders, pbr_relight=false still kept wear & optical glass active on shaders/.
+        next.vehicles = (next.wear_mode != wear_off || next.glass_enable != 0u) ? veh_heavy : veh_stock;
+    }
     if (saw_world && !saw_grass)
         next.grass = world_was_cohesive ? grass_v5_blades : grass_stock;
     cfg = next;
     return true;
 }
 
-bool import_materials_config(const char* text, size_t len, VisualConfig& cfg) {
+bool import_materials_config(const char* text, size_t len, VisualConfig& cfg,
+                             char* out_external_pack, size_t ext_pack_cap) {
+    if (out_external_pack && ext_pack_cap > 0)
+        out_external_pack[0] = '\0';
     if (!text || len == 0)
         return false;
     VisualConfig next{};
     next.quality_scaling = qs_auto;
     apply_preset(next, preset_clean_1k);
 
-    enum Section { sec_root, sec_toggles, sec_other };
+    enum Section { sec_root, sec_toggles, sec_enabled, sec_other };
     Section sec = sec_root;
     bool parsed_any = false;
     bool saw_foliage = false;
     bool saw_grass = false;
+    bool found_ext_pack = false;
 
     size_t pos = 0;
     while (pos < len) {
@@ -1521,6 +1533,7 @@ bool import_materials_config(const char* text, size_t len, VisualConfig& cfg) {
         if (line.data[0] == '[' && line.data[line.len - 1] == ']') {
             const Slice s = trim_slice(line.data + 1u, line.len - 2u);
             if (slice_eq_ci(s, "toggles")) sec = sec_toggles;
+            else if (slice_eq_ci(s, "enabled")) sec = sec_enabled;
             else sec = sec_other;
             continue;
         }
@@ -1534,9 +1547,23 @@ bool import_materials_config(const char* text, size_t len, VisualConfig& cfg) {
             continue;
         const Slice key = trim_slice(line.data, eq);
         const Slice val = trim_slice(line.data + eq + 1u, line.len - eq - 1u);
-        char vbuf[32];
+        char vbuf[kMaxNameLen];
         if (!extract_value_token(val, vbuf, sizeof(vbuf)))
             continue;
+
+        if (sec == sec_enabled) {
+            bool en = false;
+            if (parse_bool_token(vbuf, en) && en && !found_ext_pack) {
+                char pid[kMaxNameLen];
+                if (extract_value_token(key, pid, sizeof(pid)) && is_safe_id(pid) && !is_skipped_plugin_dir(pid)) {
+                    if (out_external_pack && ext_pack_cap > 0)
+                        str_copy(out_external_pack, ext_pack_cap, pid);
+                    found_ext_pack = true;
+                    parsed_any = true;
+                }
+            }
+            continue;
+        }
 
         if (slice_eq_ci(key, "quality_scaling") || slice_eq_ci(key, "quality_scale")) {
             if (str_eq_ci(vbuf, "auto")) { next.quality_scaling = qs_auto; parsed_any = true; }
@@ -1546,31 +1573,35 @@ bool import_materials_config(const char* text, size_t len, VisualConfig& cfg) {
         if (sec != sec_toggles)
             continue;
 
+        const bool is_pbr = str_eq_ci(vbuf, "pbr") || str_eq_ci(vbuf, "1k") || str_eq_ci(vbuf, "on") || str_eq_ci(vbuf, "true");
+        const bool is_proc = str_eq_ci(vbuf, "procedural") || str_eq_ci(vbuf, "proc") || str_eq_ci(vbuf, "shader") || str_eq_ci(vbuf, "shaders");
+        const bool is_off = str_eq_ci(vbuf, "off") || str_eq_ci(vbuf, "stock") || str_eq_ci(vbuf, "false");
+
         if (slice_eq_ci(key, "terrain")) {
-            if (str_eq_ci(vbuf, "pbr")) { next.ground = ground_pbr; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "procedural")) { next.ground = ground_procedural; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "off")) { next.ground = ground_stock; parsed_any = true; }
+            if (is_pbr) { next.ground = ground_pbr; parsed_any = true; }
+            else if (is_proc) { next.ground = ground_procedural; parsed_any = true; }
+            else if (is_off) { next.ground = ground_stock; parsed_any = true; }
         } else if (slice_eq_ci(key, "vehicles")) {
-            if (str_eq_ci(vbuf, "pbr")) { next.vehicles = veh_clean; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "off")) { next.vehicles = veh_stock; parsed_any = true; }
+            if (is_pbr) { next.vehicles = veh_clean; parsed_any = true; }
+            else if (is_off) { next.vehicles = veh_stock; parsed_any = true; }
         } else if (slice_eq_ci(key, "foliage")) {
-            if (str_eq_ci(vbuf, "pbr")) { next.foliage = foliage_pbr; saw_foliage = true; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "off")) { next.foliage = foliage_stock; saw_foliage = true; parsed_any = true; }
+            if (is_pbr) { next.foliage = foliage_pbr; saw_foliage = true; parsed_any = true; }
+            else if (is_off) { next.foliage = foliage_stock; saw_foliage = true; parsed_any = true; }
         } else if (slice_eq_ci(key, "grass")) {
-            if (str_eq_ci(vbuf, "pbr")) { next.grass = grass_v5_blades; saw_grass = true; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "off")) { next.grass = grass_stock; saw_grass = true; parsed_any = true; }
+            if (is_pbr) { next.grass = grass_v5_blades; saw_grass = true; parsed_any = true; }
+            else if (is_off) { next.grass = grass_stock; saw_grass = true; parsed_any = true; }
         } else if (slice_eq_ci(key, "particles")) {
-            if (str_eq_ci(vbuf, "pbr")) { next.particles = part_pbr; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "procedural")) { next.particles = part_procedural; parsed_any = true; }
-            else if (str_eq_ci(vbuf, "off")) { next.particles = part_stock; parsed_any = true; }
+            if (is_pbr) { next.particles = part_pbr; parsed_any = true; }
+            else if (is_proc) { next.particles = part_procedural; parsed_any = true; }
+            else if (is_off) { next.particles = part_stock; parsed_any = true; }
         }
     }
     if (!parsed_any)
         return false;
     if (saw_foliage && !saw_grass)
         next.grass = (next.foliage == foliage_pbr) ? grass_v5_blades : grass_stock;
-    if (next.vehicles == veh_stock && next.ground == ground_stock && next.particles == part_stock
-        && next.foliage == foliage_stock && next.grass == grass_stock) {
+    if (!found_ext_pack && next.vehicles == veh_stock && next.ground == ground_stock
+        && next.particles == part_stock && next.foliage == foliage_stock && next.grass == grass_stock) {
         next.master_enable = 0u;
     } else {
         next.master_enable = 1u;
@@ -1907,10 +1938,10 @@ bool resolve_visual_shader_override_for_pack(const VisualConfig& cfg, const char
     if (!extract_shader_stem(stock_path, stem, sizeof(stem)))
         return false;
 
-    // 1. Active external user pack (mods/<pack>/shaders/<stem>.dxil) takes precedence when present.
+    // 1. Active external user pack (dt_mods/<pack>/ or mods/<pack>/shaders/<stem>.dxil) takes precedence when present.
     if (active_pack && active_pack->has_shaders != 0u && game_dir && game_dir[0] != '\0') {
         char rel[kMaxNameLen * 2u + 32u];
-        str_copy(rel, sizeof(rel), "mods/");
+        str_copy(rel, sizeof(rel), active_pack->in_dt_mods != 0u ? "dt_mods/" : "mods/");
         if (str_append(rel, sizeof(rel), active_pack->id)
             && str_append(rel, sizeof(rel), "/shaders/")
             && str_append(rel, sizeof(rel), stem)
@@ -1968,7 +1999,7 @@ bool resolve_visual_atlas_path(const char* mod_dir, const char* game_dir,
         const ExternalPackEntry* active = get_active_external_pack(*ext_packs);
         if (active && active->has_atlas != 0u) {
             char rel[kMaxNameLen + 32u];
-            str_copy(rel, sizeof(rel), "mods/");
+            str_copy(rel, sizeof(rel), active->in_dt_mods != 0u ? "dt_mods/" : "mods/");
             if (str_append(rel, sizeof(rel), active->id)
                 && str_append(rel, sizeof(rel), "/materials.dtmat")
                 && append_joined_path(game_dir, rel, out_path, out_cap)
@@ -2057,8 +2088,14 @@ bool parse_dxil_psv0_resources(const uint8_t* dxbc, size_t size, Psv0Resources& 
     return false;
 }
 
-bool detect_vs_geo_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out) {
-    out = {0u, 0u, 0u, 0u, 0u, 0u};
+namespace {
+
+bool parse_vs_isg_texcoords(const uint8_t* dxbc, size_t size,
+                            uint32_t& out_mask, uint32_t (&out_comp_type)[12], bool& out_has_instance_id) {
+    out_mask = 0u;
+    for (uint32_t i = 0; i < 12u; ++i)
+        out_comp_type[i] = 0u;
+    out_has_instance_id = false;
     if (!dxbc || size < 32u)
         return false;
     if (read_u32_le(dxbc) != 0x43425844u) // "DXBC"
@@ -2092,9 +2129,6 @@ bool detect_vs_geo_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out) {
         if (8u + static_cast<size_t>(elem_count) * stride > psize)
             return false;
 
-        uint32_t texcoord_mask = 0u;
-        uint32_t tc_comp_type[12]{};
-        bool has_instance_id = false;
         for (uint32_t e = 0; e < elem_count; ++e) {
             const uint8_t* elem = base + 8u + static_cast<size_t>(e) * stride;
             const uint32_t name_off = read_u32_le(elem + (is_isg1 ? 4u : 0u));
@@ -2106,46 +2140,87 @@ bool detect_vs_geo_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out) {
             const uint8_t* sptr = base + name_off;
             const size_t smax = psize - name_off;
             if (sys_val == 8u || cstr_eq_ci_bounded(sptr, smax, "SV_InstanceID")) {
-                has_instance_id = true;
+                out_has_instance_id = true;
             } else if (cstr_eq_ci_bounded(sptr, smax, "TEXCOORD") && sem_idx < 32u) {
-                texcoord_mask |= (1u << sem_idx);
+                out_mask |= (1u << sem_idx);
                 if (sem_idx < 12u)
-                    tc_comp_type[sem_idx] = comp_type;
+                    out_comp_type[sem_idx] = comp_type;
             }
         }
-
-        // Patched Heavy part_vs: SV_InstanceID + FLOAT32 TEXCOORD6 & TEXCOORD7 (geo slot 3);
-        // optionally also declares FLOAT32 TEXCOORD4 & TEXCOORD5 (vopt slot 2).
-        if (has_instance_id && (texcoord_mask & 0xC0u) == 0xC0u
-            && tc_comp_type[6] == 3u && tc_comp_type[7] == 3u) {
-            out.geo_slot = 3u;
-            out.geo_attr0_loc = 6u;
-            out.geo_attr1_loc = 7u;
-            if ((texcoord_mask & 0x30u) == 0x30u && tc_comp_type[4] == 3u && tc_comp_type[5] == 3u) {
-                out.vopt_slot = 2u;
-                out.vopt_uv_loc = 4u;
-                out.vopt_tan_loc = 5u;
-            }
-            return true;
-        }
-
-        // Patched Heavy mesh_vs: no SV_InstanceID + FLOAT32 TEXCOORD5 & TEXCOORD6 (geo slot 2);
-        // optionally also declares FLOAT32 TEXCOORD3 & TEXCOORD4 (vopt slot 1).
-        if (!has_instance_id && (texcoord_mask & 0x60u) == 0x60u
-            && tc_comp_type[5] == 3u && tc_comp_type[6] == 3u) {
-            out.geo_slot = 2u;
-            out.geo_attr0_loc = 5u;
-            out.geo_attr1_loc = 6u;
-            if ((texcoord_mask & 0x18u) == 0x18u && tc_comp_type[3] == 3u && tc_comp_type[4] == 3u) {
-                out.vopt_slot = 1u;
-                out.vopt_uv_loc = 3u;
-                out.vopt_tan_loc = 4u;
-            }
-            return true;
-        }
-
-        return false;
+        return true;
     }
+    return false;
+}
+
+} // namespace
+
+bool detect_vs_geo_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out) {
+    out = {0u, 0u, 0u, 0u, 0u, 0u};
+    uint32_t texcoord_mask = 0u;
+    uint32_t tc_comp_type[12]{};
+    bool has_instance_id = false;
+    if (!parse_vs_isg_texcoords(dxbc, size, texcoord_mask, tc_comp_type, has_instance_id))
+        return false;
+
+    // Patched Heavy part_vs: SV_InstanceID + FLOAT32 TEXCOORD6 & TEXCOORD7 (geo slot 3);
+    // optionally also declares FLOAT32 TEXCOORD4 & TEXCOORD5 (vopt slot 2).
+    if (has_instance_id && (texcoord_mask & 0xC0u) == 0xC0u
+        && tc_comp_type[6] == 3u && tc_comp_type[7] == 3u) {
+        out.geo_slot = 3u;
+        out.geo_attr0_loc = 6u;
+        out.geo_attr1_loc = 7u;
+        if ((texcoord_mask & 0x30u) == 0x30u && tc_comp_type[4] == 3u && tc_comp_type[5] == 3u) {
+            out.vopt_slot = 2u;
+            out.vopt_uv_loc = 4u;
+            out.vopt_tan_loc = 5u;
+        }
+        return true;
+    }
+
+    // Patched Heavy mesh_vs: no SV_InstanceID + FLOAT32 TEXCOORD5 & TEXCOORD6 (geo slot 2);
+    // optionally also declares FLOAT32 TEXCOORD3 & TEXCOORD4 (vopt slot 1).
+    if (!has_instance_id && (texcoord_mask & 0x60u) == 0x60u
+        && tc_comp_type[5] == 3u && tc_comp_type[6] == 3u) {
+        out.geo_slot = 2u;
+        out.geo_attr0_loc = 5u;
+        out.geo_attr1_loc = 6u;
+        if ((texcoord_mask & 0x18u) == 0x18u && tc_comp_type[3] == 3u && tc_comp_type[4] == 3u) {
+            out.vopt_slot = 1u;
+            out.vopt_uv_loc = 3u;
+            out.vopt_tan_loc = 4u;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool detect_vs_vopt_only_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out) {
+    out = {0u, 0u, 0u, 0u, 0u, 0u};
+    uint32_t texcoord_mask = 0u;
+    uint32_t tc_comp_type[12]{};
+    bool has_instance_id = false;
+    if (!parse_vs_isg_texcoords(dxbc, size, texcoord_mask, tc_comp_type, has_instance_id))
+        return false;
+
+    // Clean 1K part_vs: SV_InstanceID + FLOAT32 TEXCOORD4 & TEXCOORD5 (vopt slot 2), NO GeoVert8 (6/7).
+    if (has_instance_id && (texcoord_mask & 0x30u) == 0x30u && (texcoord_mask & 0xC0u) == 0u
+        && tc_comp_type[4] == 3u && tc_comp_type[5] == 3u) {
+        out.vopt_slot = 2u;
+        out.vopt_uv_loc = 4u;
+        out.vopt_tan_loc = 5u;
+        return true;
+    }
+
+    // Clean 1K mesh_vs: no SV_InstanceID + FLOAT32 TEXCOORD3 & TEXCOORD4 (vopt slot 1), NO GeoVert8 (5/6).
+    if (!has_instance_id && (texcoord_mask & 0x18u) == 0x18u && (texcoord_mask & 0x60u) == 0u
+        && tc_comp_type[3] == 3u && tc_comp_type[4] == 3u) {
+        out.vopt_slot = 1u;
+        out.vopt_uv_loc = 3u;
+        out.vopt_tan_loc = 4u;
+        return true;
+    }
+
     return false;
 }
 
@@ -2156,20 +2231,22 @@ bool extend_vertex_input_state_geo(const SdlVertexBufferDesc* src_vbs, uint32_t 
                                    SdlVertexAttribute (&dst_attrs)[kMaxPipelineAttrs], uint32_t& dst_attr_count) {
     dst_vb_count = 0u;
     dst_attr_count = 0u;
-    if (layout.geo_slot == 0u)
+    const bool want_geo = (layout.geo_slot != 0u);
+    const bool want_vopt = include_dummy_vopt_slot && (layout.vopt_slot != 0u);
+    if (!want_geo && !want_vopt)
         return false;
     if ((src_vb_count > 0u && !src_vbs) || (src_attr_count > 0u && !src_attrs))
         return false;
 
     bool has_vopt_already = false;
     for (uint32_t i = 0; i < src_vb_count; ++i) {
-        if (src_vbs[i].slot == layout.geo_slot)
+        if (want_geo && src_vbs[i].slot == layout.geo_slot)
             return false;
         if (layout.vopt_slot != 0u && src_vbs[i].slot == layout.vopt_slot)
             has_vopt_already = true;
     }
     for (uint32_t i = 0; i < src_attr_count; ++i) {
-        if (src_attrs[i].location == layout.geo_attr0_loc || src_attrs[i].location == layout.geo_attr1_loc)
+        if (want_geo && (src_attrs[i].location == layout.geo_attr0_loc || src_attrs[i].location == layout.geo_attr1_loc))
             return false;
         if (layout.vopt_slot != 0u
             && (src_attrs[i].location == layout.vopt_uv_loc || src_attrs[i].location == layout.vopt_tan_loc)) {
@@ -2177,9 +2254,11 @@ bool extend_vertex_input_state_geo(const SdlVertexBufferDesc* src_vbs, uint32_t 
         }
     }
 
-    const bool add_vopt = include_dummy_vopt_slot && layout.vopt_slot != 0u && !has_vopt_already;
-    const uint32_t extra_vbs = add_vopt ? 2u : 1u;
-    const uint32_t extra_attrs = add_vopt ? 4u : 2u;
+    const bool add_vopt = want_vopt && !has_vopt_already;
+    if (!want_geo && !add_vopt)
+        return false;
+    const uint32_t extra_vbs = (want_geo ? 1u : 0u) + (add_vopt ? 1u : 0u);
+    const uint32_t extra_attrs = extra_vbs * 2u;
     if (src_vb_count + extra_vbs > kMaxPipelineVbs || src_attr_count + extra_attrs > kMaxPipelineAttrs)
         return false;
 
@@ -2197,9 +2276,11 @@ bool extend_vertex_input_state_geo(const SdlVertexBufferDesc* src_vbs, uint32_t 
         dst_attrs[attr_n++] = {layout.vopt_tan_loc, layout.vopt_slot, kSdlVertexFmtByte4Norm, 4u};
     }
 
-    dst_vbs[vb_n++] = {layout.geo_slot, kGeoStrideBytes, kSdlVertexInputRateVertex, 0u};
-    dst_attrs[attr_n++] = {layout.geo_attr0_loc, layout.geo_slot, kSdlVertexFmtUbyte4Norm, 0u};
-    dst_attrs[attr_n++] = {layout.geo_attr1_loc, layout.geo_slot, kSdlVertexFmtByte4Norm, 4u};
+    if (want_geo) {
+        dst_vbs[vb_n++] = {layout.geo_slot, kGeoStrideBytes, kSdlVertexInputRateVertex, 0u};
+        dst_attrs[attr_n++] = {layout.geo_attr0_loc, layout.geo_slot, kSdlVertexFmtUbyte4Norm, 0u};
+        dst_attrs[attr_n++] = {layout.geo_attr1_loc, layout.geo_slot, kSdlVertexFmtByte4Norm, 4u};
+    }
 
     dst_vb_count = vb_n;
     dst_attr_count = attr_n;
@@ -2320,7 +2401,7 @@ void generate_blue_noise_64x64_rgba8(uint8_t* out_rgba, size_t out_bytes) {
 void PassBindTracker::clear() {
     clock = 0u;
     for (uint32_t i = 0; i < kMaxTrackedPasses; ++i)
-        slots[i] = {nullptr, 0u, 0u, nullptr, 0u, 0u, 0u, {0u, 0u, 0u}};
+        slots[i] = {nullptr, 0u, 0u, nullptr, 0u, nullptr, 0u, 0u, 0u, 0u, {0u, 0u}};
 }
 
 PassBindState* PassBindTracker::touch_pass(void* pass) {
@@ -2342,7 +2423,7 @@ PassBindState* PassBindTracker::touch_pass(void* pass) {
             victim = i;
         }
     }
-    slots[victim] = {pass, 0u, 0u, nullptr, 0u, clock, 0u, {0u, 0u, 0u}};
+    slots[victim] = {pass, 0u, 0u, nullptr, 0u, nullptr, 0u, clock, 0u, 0u, {0u, 0u}};
     return &slots[victim];
 }
 
@@ -2355,7 +2436,10 @@ void PassBindTracker::on_begin_render_pass(void* pass) {
         st->dummy_vopt_slot = 0u;
         st->slot0_vb = nullptr;
         st->slot0_offset = 0u;
+        st->slot1_vb = nullptr;
+        st->slot1_offset = 0u;
         st->is_grass_pipeline = 0u;
+        st->slot1_clobbered_by_vo = 0u;
     }
 }
 
@@ -2367,7 +2451,21 @@ void PassBindTracker::on_release_buffer(void* vb) {
             slots[i].slot0_vb = nullptr;
             slots[i].slot0_offset = 0u;
         }
+        if (slots[i].slot1_vb == vb) {
+            slots[i].slot1_vb = nullptr;
+            slots[i].slot1_offset = 0u;
+            slots[i].slot1_clobbered_by_vo = 0u;
+        }
     }
+}
+
+void PassBindTracker::on_bind_slot1_vb(void* pass, void* slot1_vb, uint32_t slot1_offset) {
+    PassBindState* st = touch_pass(pass);
+    if (!st)
+        return;
+    st->slot1_vb = slot1_vb;
+    st->slot1_offset = slot1_offset;
+    st->slot1_clobbered_by_vo = 0u;
 }
 
 bool PassBindTracker::is_grass_bound(void* pass) const {
@@ -2380,20 +2478,55 @@ bool PassBindTracker::is_grass_bound(void* pass) const {
     return false;
 }
 
+void PassBindTracker::sync_grass_fast_state(void*& out_single_pass, uint32_t& out_count) const {
+    void* single = nullptr;
+    uint32_t count = 0u;
+    for (uint32_t i = 0; i < kMaxTrackedPasses; ++i) {
+        if (slots[i].pass != nullptr && slots[i].is_grass_pipeline != 0u) {
+            if (count == 0u)
+                single = slots[i].pass;
+            ++count;
+        }
+    }
+    out_single_pass = (count == 1u) ? single : nullptr;
+    out_count = count;
+}
+
 GeoBindDecision PassBindTracker::on_bind_pipeline(
     void* pass, uint32_t geo_slot, uint32_t dummy_vopt_slot, uint8_t is_grass_pipeline,
     const HandleMap<kGeoMapCap, MeshGeoBinding>& mesh_geo_map,
     void* dummy_vb) {
+    GeoBindDecision dec{};
     PassBindState* st = touch_pass(pass);
     if (!st)
-        return {};
+        return dec;
     st->geo_slot = geo_slot;
     st->dummy_vopt_slot = dummy_vopt_slot;
     st->is_grass_pipeline = is_grass_pipeline;
+    // Restore the game's slot-1 VB (e.g. part_vs mesh_prims) when leaving a standalone mesh_vs
+    // pipeline whose dummy_vopt_slot clobbered slot 1.
+    if (dummy_vopt_slot != 1u && st->slot1_clobbered_by_vo != 0u) {
+        if (st->slot1_vb != nullptr) {
+            dec.restore_slot1 = true;
+            dec.restore_slot1_buffer = st->slot1_vb;
+            dec.restore_slot1_offset = st->slot1_offset;
+        }
+        st->slot1_clobbered_by_vo = 0u;
+    }
     if (geo_slot == 0u && dummy_vopt_slot == 0u)
-        return {};
-    return resolve_geo_binding(geo_slot, dummy_vopt_slot, st->slot0_vb, st->slot0_offset,
-                               mesh_geo_map, dummy_vb);
+        return dec;
+    const GeoBindDecision b = resolve_geo_binding(geo_slot, dummy_vopt_slot, st->slot0_vb, st->slot0_offset,
+                                                  mesh_geo_map, dummy_vb);
+    dec.bind_geo = b.bind_geo;
+    dec.geo_slot = b.geo_slot;
+    dec.geo_buffer = b.geo_buffer;
+    dec.geo_offset = b.geo_offset;
+    dec.bind_dummy_vopt = b.bind_dummy_vopt;
+    dec.dummy_vopt_slot = b.dummy_vopt_slot;
+    dec.dummy_vopt_buffer = b.dummy_vopt_buffer;
+    if (dec.bind_dummy_vopt && dec.dummy_vopt_slot == 1u)
+        st->slot1_clobbered_by_vo = 1u;
+    return dec;
 }
 
 GeoBindDecision PassBindTracker::on_bind_slot0_vb(
@@ -2407,8 +2540,11 @@ GeoBindDecision PassBindTracker::on_bind_slot0_vb(
     st->slot0_offset = slot0_offset;
     if (st->geo_slot == 0u && st->dummy_vopt_slot == 0u)
         return {};
-    return resolve_geo_binding(st->geo_slot, st->dummy_vopt_slot, st->slot0_vb, st->slot0_offset,
-                               mesh_geo_map, dummy_vb);
+    GeoBindDecision dec = resolve_geo_binding(st->geo_slot, st->dummy_vopt_slot, st->slot0_vb, st->slot0_offset,
+                                              mesh_geo_map, dummy_vb);
+    if (dec.bind_dummy_vopt && dec.dummy_vopt_slot == 1u)
+        st->slot1_clobbered_by_vo = 1u;
+    return dec;
 }
 
 } // namespace dt_vo

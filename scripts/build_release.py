@@ -126,7 +126,11 @@ def discover_release_specs(root: Path = ROOT) -> tuple[tuple[PluginReleaseSpec, 
                     source_subdir=KNOWN_SHADER_SUBDIRS.get(slug, slug),
                     has_atlas=bool(sp.get("atlas")),
                     has_plugin=isinstance(raw.get("plugin"), dict),
-                    procedural_subdir="shaders-v2" if sp.get("procedural_patches_dir") else None,
+                    procedural_subdir=(
+                        ("shaders_procedural" if slug == "visual-overhaul" else "shaders-v2")
+                        if sp.get("procedural_patches_dir")
+                        else None
+                    ),
                     clean_subdir="shaders_clean" if sp.get("clean_patches_dir") else None,
                     presets_dir=str(sp["presets_dir"]).strip("/") if sp.get("presets_dir") else None,
                     needs_dxc=_plugin_needs_dxc(child),

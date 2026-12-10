@@ -213,7 +213,8 @@ struct ExternalPackEntry {
     uint32_t shader_count;
     uint8_t has_shaders;
     uint8_t has_atlas;
-    uint8_t pad[2];
+    uint8_t in_dt_mods; // 0 = mods/<id>, 1 = dt_mods/<id>
+    uint8_t pad;
 };
 
 struct ExternalPackList {
@@ -420,9 +421,12 @@ struct PassBindState {
     uint32_t dummy_vopt_slot;
     void* slot0_vb;
     uint32_t slot0_offset;
+    void* slot1_vb;
+    uint32_t slot1_offset;
     uint32_t age;
     uint8_t is_grass_pipeline;
-    uint8_t pad[3];
+    uint8_t slot1_clobbered_by_vo;
+    uint8_t pad[2];
 };
 
 struct GeoBindDecision {
@@ -433,6 +437,9 @@ struct GeoBindDecision {
     bool bind_dummy_vopt;
     uint32_t dummy_vopt_slot;
     void* dummy_vopt_buffer;
+    bool restore_slot1;
+    void* restore_slot1_buffer;
+    uint32_t restore_slot1_offset;
 };
 
 struct GtaoCameraParams {
@@ -499,7 +506,8 @@ bool parse_visual_config(const char* text, size_t len, VisualConfig& cfg,
                          char* out_external_pack = nullptr, size_t ext_pack_cap = 0);
 size_t serialize_visual_config(const VisualConfig& cfg, const char* external_pack, char* out, size_t cap);
 bool import_heavy_shaders_config(const char* text, size_t len, VisualConfig& cfg);
-bool import_materials_config(const char* text, size_t len, VisualConfig& cfg);
+bool import_materials_config(const char* text, size_t len, VisualConfig& cfg,
+                             char* out_external_pack = nullptr, size_t ext_pack_cap = 0);
 
 void reset_user_presets(UserPresetList& list);
 bool parse_user_preset(const char* text, size_t len, const char* file_stem, UserPreset& out);
@@ -539,6 +547,7 @@ bool resolve_visual_atlas_path(const char* mod_dir, const char* game_dir,
 
 bool parse_dxil_psv0_resources(const uint8_t* dxbc, size_t size, Psv0Resources& out);
 bool detect_vs_geo_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out);
+bool detect_vs_vopt_only_layout(const uint8_t* dxbc, size_t size, VsGeoLayout& out);
 
 bool extend_vertex_input_state_geo(const SdlVertexBufferDesc* src_vbs, uint32_t src_vb_count,
                                    const SdlVertexAttribute* src_attrs, uint32_t src_attr_count,
@@ -717,8 +726,10 @@ struct PassBindTracker {
     void clear();
     void on_begin_render_pass(void* pass);
     void on_release_buffer(void* vb);
+    void on_bind_slot1_vb(void* pass, void* slot1_vb, uint32_t slot1_offset);
     PassBindState* touch_pass(void* pass);
     bool is_grass_bound(void* pass) const;
+    void sync_grass_fast_state(void*& out_single_pass, uint32_t& out_count) const;
 
     GeoBindDecision on_bind_pipeline(void* pass, uint32_t geo_slot, uint32_t dummy_vopt_slot,
                                      uint8_t is_grass_pipeline,

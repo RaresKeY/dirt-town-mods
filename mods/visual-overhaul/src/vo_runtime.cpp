@@ -496,6 +496,23 @@ struct PendingVbEntry {
     uint32_t active;
 };
 
+constexpr uint32_t kMaxDeferredRawBytes = 64u * 1024u * 1024u;
+
+struct DeferredRawMesh {
+    void* verts_copy;
+    void* indices_copy;
+    uint32_t vert_count;
+    uint32_t idx_count;
+    uint32_t total_bytes;
+};
+
+struct MeshGeoKey {
+    uint64_t vb_hash;
+    uint64_t ib_hash;
+    uint32_t vert_count;
+    uint32_t idx_count;
+};
+
 struct GpuAtlasState {
     void* device;
     void* albedo_tex;
@@ -550,6 +567,9 @@ struct GpuState {
     void* device;
     void* dummy_vb;
     HandleMap<kGeoMapCap, MeshGeoBinding> mesh_geo;
+    HandleMap<kGeoMapCap, MeshGeoKey> mesh_geo_keys;
+    HandleMap<kGeoMapCap, DeferredRawMesh> deferred_raw;
+    uint32_t deferred_raw_bytes;
     HandleMap<kShaderMapCap, VsGeoLayout> vs_shaders;
     HandleMap<kShaderMapCap, uint32_t> fs_atlas_shaders;
     HandleMap<kShaderMapCap, uint8_t> grass_vs_shaders;
@@ -982,14 +1002,14 @@ void scan_user_presets() {
 }
 
 __attribute__((noinline))
-void scan_external_packs() {
-    reset_external_packs(g_rt.ext_packs);
-    if (g_rt.game_dir[0] == '\0')
-        return;
+void scan_external_packs_in_root(const char* root_sub, uint8_t in_dt_mods) {
     char pattern[kMaxPathLen];
     str_copy(pattern, sizeof(pattern), g_rt.game_dir);
-    if (!str_append(pattern, sizeof(pattern), "\\mods\\*"))
+    if (!str_append(pattern, sizeof(pattern), "\\")
+        || !str_append(pattern, sizeof(pattern), root_sub)
+        || !str_append(pattern, sizeof(pattern), "\\*")) {
         return;
+    }
     char16_t wpat[kMaxPathLen];
     if (!utf8_to_wide(pattern, wpat, kMaxPathLen))
         return;
@@ -1009,10 +1029,12 @@ void scan_external_packs() {
         if (is_skipped_plugin_dir(dir_id) || is_sibling_mod_disabled(dir_id))
             continue;
 
-        // Strictly require mods/<pack>/mod.toml (never absorb mod.json-only plugin folders).
+        // Strictly require <root_sub>/<pack>/mod.toml (never absorb mod.json-only plugin folders).
         char probe[kMaxPathLen];
         str_copy(probe, sizeof(probe), g_rt.game_dir);
-        if (!str_append(probe, sizeof(probe), "\\mods\\")
+        if (!str_append(probe, sizeof(probe), "\\")
+            || !str_append(probe, sizeof(probe), root_sub)
+            || !str_append(probe, sizeof(probe), "\\")
             || !str_append(probe, sizeof(probe), dir_id)
             || !str_append(probe, sizeof(probe), "\\mod.toml")
             || !win_file_exists(probe, nullptr)) {
@@ -1023,13 +1045,17 @@ void scan_external_packs() {
             continue;
 
         str_copy(probe, sizeof(probe), g_rt.game_dir);
-        const bool has_sdir = str_append(probe, sizeof(probe), "\\mods\\")
+        const bool has_sdir = str_append(probe, sizeof(probe), "\\")
+            && str_append(probe, sizeof(probe), root_sub)
+            && str_append(probe, sizeof(probe), "\\")
             && str_append(probe, sizeof(probe), dir_id)
             && str_append(probe, sizeof(probe), "\\shaders");
         const uint32_t shader_count = has_sdir ? win_count_dxil_shaders(probe) : 0u;
 
         str_copy(probe, sizeof(probe), g_rt.game_dir);
-        const bool has_atlas = str_append(probe, sizeof(probe), "\\mods\\")
+        const bool has_atlas = str_append(probe, sizeof(probe), "\\")
+            && str_append(probe, sizeof(probe), root_sub)
+            && str_append(probe, sizeof(probe), "\\")
             && str_append(probe, sizeof(probe), dir_id)
             && str_append(probe, sizeof(probe), "\\materials.dtmat")
             && win_file_exists(probe, nullptr);
@@ -1043,9 +1069,46 @@ void scan_external_packs() {
         entry.shader_count = shader_count;
         entry.has_shaders = shader_count > 0u ? 1u : 0u;
         entry.has_atlas = has_atlas ? 1u : 0u;
+        entry.in_dt_mods = in_dt_mods;
         add_external_pack(g_rt.ext_packs, entry);
     } while (FindNextFileW(find, &fd) != 0);
     FindClose(find);
+}
+
+bool path_has_dt_mods_segment(const char* p) {
+    if (!p)
+        return false;
+    const size_t len = str_len(p);
+    constexpr char kTok[] = "dt_mods";
+    for (size_t i = 0; i + 7u <= len; ++i) {
+        const bool start_ok = (i == 0u || p[i - 1u] == '/' || p[i - 1u] == '\\');
+        const bool end_ok = (i + 7u == len || p[i + 7u] == '/' || p[i + 7u] == '\\');
+        if (!start_ok || !end_ok)
+            continue;
+        bool match = true;
+        for (size_t j = 0; j < 7u; ++j) {
+            char c = p[i + j];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            if (c != kTok[j]) { match = false; break; }
+        }
+        if (match)
+            return true;
+    }
+    return false;
+}
+
+__attribute__((noinline))
+void scan_external_packs() {
+    reset_external_packs(g_rt.ext_packs);
+    if (g_rt.game_dir[0] == '\0')
+        return;
+    if (path_has_dt_mods_segment(g_rt.mod_dir)) {
+        scan_external_packs_in_root("dt_mods", 1u);
+        scan_external_packs_in_root("mods", 0u);
+    } else {
+        scan_external_packs_in_root("mods", 0u);
+        scan_external_packs_in_root("dt_mods", 1u);
+    }
     sort_external_packs(g_rt.ext_packs);
 }
 
@@ -1280,7 +1343,10 @@ void load_initial_config_files() {
     str_copy(cfg_path, sizeof(cfg_path), g_rt.game_dir);
     if (str_append(cfg_path, sizeof(cfg_path), "\\dt_materials.toml")
         && win_read_text_file(cfg_path, g_cfg_io_buf, sizeof(g_cfg_io_buf), cfg_len)) {
-        if (import_materials_config(g_cfg_io_buf, cfg_len, g_rt.cfg)) {
+        char ext_pack[kMaxNameLen]{};
+        if (import_materials_config(g_cfg_io_buf, cfg_len, g_rt.cfg, ext_pack, sizeof(ext_pack))) {
+            if (ext_pack[0] != '\0')
+                select_external_pack(g_rt.ext_packs, ext_pack);
             log_msg(DT_LOG_INFO, "Migrated initial settings from dt_materials.toml");
             return;
         }
@@ -1403,6 +1469,42 @@ void release_atlas_gpu(GpuAtlasState& atlas, bool release_aux) {
     atlas.loaded_path[0] = '\0';
 }
 
+void sync_grass_fast_locked() {
+    void* single = nullptr;
+    uint32_t count = 0u;
+    g_rt.gpu.passes.sync_grass_fast_state(single, count);
+    __atomic_store_n(&g_grass_bound_pass_fast, single, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_grass_bound_count_fast, count, __ATOMIC_RELEASE);
+}
+
+void release_all_deferred_raw_meshes() {
+    while (true) {
+        DeferredRawMesh raw{};
+        bool found = false;
+        {
+            SpinGuard guard(g_state_lock);
+            for (uint32_t i = 0; i < kGeoMapCap; ++i) {
+                if (g_rt.gpu.deferred_raw.entries[i].active) {
+                    void* key = g_rt.gpu.deferred_raw.entries[i].handle;
+                    g_rt.gpu.deferred_raw.remove(key, &raw);
+                    if (g_rt.gpu.deferred_raw_bytes >= raw.total_bytes)
+                        g_rt.gpu.deferred_raw_bytes -= raw.total_bytes;
+                    else
+                        g_rt.gpu.deferred_raw_bytes = 0u;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                g_rt.gpu.deferred_raw_bytes = 0u;
+        }
+        if (!found)
+            break;
+        if (raw.verts_copy) win_free(raw.verts_copy);
+        if (raw.indices_copy) win_free(raw.indices_copy);
+    }
+}
+
 __attribute__((noinline))
 void release_all_gpu_resources_for_device(void* target_device) {
     void* old_geo_vbs[kGeoMapCap]{};
@@ -1411,6 +1513,7 @@ void release_all_gpu_resources_for_device(void* target_device) {
     void* old_dev = nullptr;
     GpuAtlasState old_atlas{};
     GtaoGpuState old_gtao{};
+    bool clear_deferred = false;
 
     {
         SpinGuard guard(g_state_lock);
@@ -1431,12 +1534,15 @@ void release_all_gpu_resources_for_device(void* target_device) {
             gpu.device = nullptr;
             gpu.dummy_vb = nullptr;
             gpu.mesh_geo.clear();
+            gpu.mesh_geo_keys.clear();
+            clear_deferred = true;
             gpu.vs_shaders.clear();
             gpu.fs_atlas_shaders.clear();
             gpu.grass_vs_shaders.clear();
             gpu.grass_tuft_fs_shaders.clear();
             gpu.pipelines.clear();
             gpu.passes.clear();
+            sync_grass_fast_locked();
             __atomic_store_n(&g_params_cache_reset, 1u, __ATOMIC_RELEASE);
         }
         if (match_atlas) {
@@ -1448,6 +1554,9 @@ void release_all_gpu_resources_for_device(void* target_device) {
             zero_bytes(&gpu.gtao, sizeof(gpu.gtao));
         }
     }
+
+    if (clear_deferred)
+        release_all_deferred_raw_meshes();
 
     {
         SpinGuard bake_guard(g_bake_lock);
@@ -2121,6 +2230,297 @@ void push_visual_params_to_cmd(void* cmd, bool force) {
     g_sdl_push_fragment_uniform(cmd, 3u, &vp, sizeof(vp));
 }
 
+bool bake_or_upload_geo_for_vb(void* device, void* vb_handle,
+                               const uint8_t* verts_ptr, uint32_t vert_count,
+                               const uint32_t* indices_ptr, uint32_t idx_count) {
+    if (!device || !vb_handle || !verts_ptr || !indices_ptr || vert_count == 0u || idx_count < 3u)
+        return false;
+    ensure_geo_dummy_vb(device);
+
+    const uint32_t geo_bytes = vert_count * kGeoStrideBytes;
+    const uint64_t vb_hash = geo_content_hash64(
+        verts_ptr, static_cast<size_t>(vert_count) * kVertexStrideBytes);
+    const uint64_t ib_hash = geo_content_hash64(indices_ptr, static_cast<size_t>(idx_count) * 4u);
+
+    void* geo_vb = nullptr;
+    {
+        SpinGuard bake_guard(g_bake_lock);
+        if (const GeoVert8* cached = g_geo_cache.lookup(vb_hash, ib_hash, vert_count, idx_count)) {
+            geo_vb = upload_vertex_buffer_bytes(device, cached, geo_bytes);
+        } else if (g_geo_out_buf.ensure(geo_bytes, false, true, &win_alloc, &win_free)) {
+            auto* geo_cpu = static_cast<GeoVert8*>(g_geo_out_buf.ptr);
+            const bool baked = bake_mesh_geometry(
+                verts_ptr, vert_count, indices_ptr, idx_count,
+                geo_cpu, &win_alloc, &win_free, &g_geo_scratch);
+            if (baked) {
+                g_geo_cache.insert_copy(vb_hash, ib_hash, vert_count, idx_count,
+                                        geo_cpu, geo_bytes, &win_alloc, &win_free);
+                geo_vb = upload_vertex_buffer_bytes(device, geo_cpu, geo_bytes);
+            }
+        }
+    }
+    if (!geo_vb)
+        return false;
+
+    MeshGeoBinding prev{};
+    bool had_prev = false;
+    bool stored = false;
+    DeferredRawMesh stale_raw{};
+    bool had_stale_raw = false;
+    {
+        SpinGuard guard(g_state_lock);
+        stored = g_rt.gpu.mesh_geo.insert(vb_handle, {geo_vb, vert_count}, &prev, &had_prev);
+        if (stored) {
+            g_rt.gpu.mesh_geo_keys.insert(vb_handle, {vb_hash, ib_hash, vert_count, idx_count});
+            if (g_rt.gpu.deferred_raw.remove(vb_handle, &stale_raw)) {
+                had_stale_raw = true;
+                if (g_rt.gpu.deferred_raw_bytes >= stale_raw.total_bytes)
+                    g_rt.gpu.deferred_raw_bytes -= stale_raw.total_bytes;
+                else
+                    g_rt.gpu.deferred_raw_bytes = 0u;
+            }
+        }
+    }
+    if (had_stale_raw) {
+        if (stale_raw.verts_copy) win_free(stale_raw.verts_copy);
+        if (stale_raw.indices_copy) win_free(stale_raw.indices_copy);
+    }
+    if (!stored) {
+        g_orig_release_buffer(device, geo_vb);
+        if (!g_rt.logged_geo_overflow) {
+            g_rt.logged_geo_overflow = 1u;
+            log_msg(DT_LOG_WARN, "GeoVert8 companion map full (128 meshes); using dummy fallback for excess");
+        }
+        return false;
+    }
+    if (had_prev && prev.geo_vb && prev.geo_vb != geo_vb)
+        g_orig_release_buffer(device, prev.geo_vb);
+
+    g_rt.bake_count++;
+    if (!g_rt.logged_first_bake) {
+        g_rt.logged_first_bake = 1u;
+        char msg[160];
+        str_copy(msg, sizeof(msg), "On-the-fly CPU geometry bake active (first mesh: ");
+        str_append_uint(msg, sizeof(msg), vert_count);
+        str_append(msg, sizeof(msg), " verts, ");
+        str_append_uint(msg, sizeof(msg), idx_count / 3u);
+        str_append(msg, sizeof(msg), " tris)");
+        log_msg(DT_LOG_INFO, msg);
+    }
+    return true;
+}
+
+void stash_deferred_raw_mesh(void* vb_handle, const uint8_t* verts_ptr, uint32_t vert_count,
+                             const uint32_t* indices_ptr, uint32_t idx_count) {
+    if (!vb_handle || !verts_ptr || !indices_ptr || vert_count == 0u || idx_count < 3u)
+        return;
+    const size_t vb_bytes = static_cast<size_t>(vert_count) * kVertexStrideBytes;
+    const size_t ib_bytes = static_cast<size_t>(idx_count) * 4u;
+    const size_t total = vb_bytes + ib_bytes;
+    if (total == 0u || total > kMaxDeferredRawBytes)
+        return;
+
+    size_t cur_bytes = 0u;
+    size_t prev_bytes = 0u;
+    {
+        SpinGuard guard(g_state_lock);
+        cur_bytes = g_rt.gpu.deferred_raw_bytes;
+        DeferredRawMesh existing{};
+        if (g_rt.gpu.deferred_raw.lookup(vb_handle, existing))
+            prev_bytes = existing.total_bytes;
+    }
+    const size_t adj_cur = (prev_bytes <= cur_bytes) ? (cur_bytes - prev_bytes) : 0u;
+    if (adj_cur + total > kMaxDeferredRawBytes)
+        return;
+
+    auto* verts_copy = static_cast<uint8_t*>(win_alloc(vb_bytes));
+    auto* indices_copy = static_cast<uint32_t*>(win_alloc(ib_bytes));
+    if (!verts_copy || !indices_copy) {
+        if (verts_copy) win_free(verts_copy);
+        if (indices_copy) win_free(indices_copy);
+        return;
+    }
+    memcpy(verts_copy, verts_ptr, vb_bytes);
+    memcpy(indices_copy, indices_ptr, ib_bytes);
+
+    const uint32_t total_u32 = static_cast<uint32_t>(total);
+    DeferredRawMesh prev{};
+    bool had_prev = false;
+    bool stored = false;
+    {
+        SpinGuard guard(g_state_lock);
+        DeferredRawMesh existing{};
+        const size_t old_b = g_rt.gpu.deferred_raw.lookup(vb_handle, existing) ? existing.total_bytes : 0u;
+        const size_t base_b = (old_b <= g_rt.gpu.deferred_raw_bytes) ? (g_rt.gpu.deferred_raw_bytes - old_b) : 0u;
+        if (base_b + total <= kMaxDeferredRawBytes) {
+            stored = g_rt.gpu.deferred_raw.insert(
+                vb_handle, {verts_copy, indices_copy, vert_count, idx_count, total_u32}, &prev, &had_prev);
+            if (stored) {
+                g_rt.gpu.deferred_raw_bytes = static_cast<uint32_t>(base_b + total);
+                g_rt.gpu.mesh_geo_keys.remove(vb_handle);
+            }
+        }
+    }
+    if (!stored) {
+        win_free(verts_copy);
+        win_free(indices_copy);
+        return;
+    }
+    if (had_prev) {
+        if (prev.verts_copy) win_free(prev.verts_copy);
+        if (prev.indices_copy) win_free(prev.indices_copy);
+    }
+}
+
+__attribute__((noinline))
+void materialize_deferred_geo_meshes(void* device) {
+    if (!device)
+        return;
+    ensure_geo_dummy_vb(device);
+
+    uint32_t restored = 0u;
+    uint32_t baked_now = 0u;
+
+    // 1. Fast-path: re-upload previously baked meshes from CPU g_geo_cache if GPU VBs were unloaded.
+    for (uint32_t i = 0; i < kGeoMapCap; ++i) {
+        void* vb_handle = nullptr;
+        MeshGeoKey key{};
+        {
+            SpinGuard guard(g_state_lock);
+            const auto& e = g_rt.gpu.mesh_geo_keys.entries[i];
+            if (e.active) {
+                MeshGeoBinding existing{};
+                if (!g_rt.gpu.mesh_geo.lookup(e.handle, existing)) {
+                    vb_handle = e.handle;
+                    key = e.value;
+                }
+            }
+        }
+        if (!vb_handle || key.vert_count == 0u)
+            continue;
+
+        void* geo_vb = nullptr;
+        {
+            SpinGuard bake_guard(g_bake_lock);
+            if (const GeoVert8* cached = g_geo_cache.lookup(key.vb_hash, key.ib_hash, key.vert_count, key.idx_count))
+                geo_vb = upload_vertex_buffer_bytes(device, cached, key.vert_count * kGeoStrideBytes);
+        }
+        if (!geo_vb)
+            continue;
+
+        bool keep = false;
+        {
+            SpinGuard guard(g_state_lock);
+            MeshGeoKey check_key{};
+            MeshGeoBinding existing{};
+            if (g_rt.gpu.mesh_geo_keys.lookup(vb_handle, check_key)
+                && !g_rt.gpu.mesh_geo.lookup(vb_handle, existing)) {
+                keep = g_rt.gpu.mesh_geo.insert(vb_handle, {geo_vb, key.vert_count});
+            }
+        }
+        if (keep)
+            ++restored;
+        else
+            g_orig_release_buffer(device, geo_vb);
+    }
+
+    // 2. Bake & upload raw vehicle meshes that were loaded while in Clean/Procedural/Stock mode.
+    while (true) {
+        void* vb_handle = nullptr;
+        DeferredRawMesh raw{};
+        {
+            SpinGuard guard(g_state_lock);
+            for (uint32_t i = 0; i < kGeoMapCap; ++i) {
+                if (g_rt.gpu.deferred_raw.entries[i].active) {
+                    vb_handle = g_rt.gpu.deferred_raw.entries[i].handle;
+                    g_rt.gpu.deferred_raw.remove(vb_handle, &raw);
+                    if (g_rt.gpu.deferred_raw_bytes >= raw.total_bytes)
+                        g_rt.gpu.deferred_raw_bytes -= raw.total_bytes;
+                    else
+                        g_rt.gpu.deferred_raw_bytes = 0u;
+                    break;
+                }
+            }
+            if (!vb_handle)
+                g_rt.gpu.deferred_raw_bytes = 0u;
+        }
+        if (!vb_handle)
+            break;
+        if (bake_or_upload_geo_for_vb(device, vb_handle,
+                                      static_cast<const uint8_t*>(raw.verts_copy), raw.vert_count,
+                                      static_cast<const uint32_t*>(raw.indices_copy), raw.idx_count)) {
+            ++baked_now;
+        }
+        if (raw.verts_copy) win_free(raw.verts_copy);
+        if (raw.indices_copy) win_free(raw.indices_copy);
+    }
+
+    if (restored > 0u || baked_now > 0u) {
+        char msg[160];
+        str_copy(msg, sizeof(msg), "Materialized GeoVert8 GPU buffers (");
+        str_append_uint(msg, sizeof(msg), baked_now);
+        str_append(msg, sizeof(msg), " baked, ");
+        str_append_uint(msg, sizeof(msg), restored);
+        str_append(msg, sizeof(msg), " restored from cache)");
+        log_msg(DT_LOG_INFO, msg);
+    }
+}
+
+__attribute__((noinline))
+void release_geo_vbs_for_non_heavy(void* device) {
+    if (!device)
+        return;
+    uint32_t released = 0u;
+    while (true) {
+        void* geo_vb = nullptr;
+        {
+            SpinGuard guard(g_state_lock);
+            for (uint32_t i = 0; i < kGeoMapCap; ++i) {
+                if (g_rt.gpu.mesh_geo.entries[i].active) {
+                    MeshGeoBinding removed{};
+                    void* key = g_rt.gpu.mesh_geo.entries[i].handle;
+                    g_rt.gpu.mesh_geo.remove(key, &removed);
+                    geo_vb = removed.geo_vb;
+                    break;
+                }
+            }
+        }
+        if (!geo_vb)
+            break;
+        g_orig_release_buffer(device, geo_vb);
+        ++released;
+    }
+
+    void* old_dummy = nullptr;
+    {
+        SpinGuard guard(g_state_lock);
+        bool any_pipe_needs_dummy = false;
+        for (uint32_t i = 0; i < kPipelineMapCap; ++i) {
+            if (g_rt.gpu.pipelines.entries[i].active) {
+                const auto& p = g_rt.gpu.pipelines.entries[i].value;
+                if (p.geo_slot != 0u || p.dummy_vopt_slot != 0u) {
+                    any_pipe_needs_dummy = true;
+                    break;
+                }
+            }
+        }
+        if (!any_pipe_needs_dummy && g_rt.gpu.dummy_vb != nullptr) {
+            old_dummy = g_rt.gpu.dummy_vb;
+            g_rt.gpu.dummy_vb = nullptr;
+        }
+    }
+    if (old_dummy)
+        g_orig_release_buffer(device, old_dummy);
+
+    if (released > 0u) {
+        char msg[128];
+        str_copy(msg, sizeof(msg), "Released ");
+        str_append_uint(msg, sizeof(msg), released);
+        str_append(msg, sizeof(msg), " GeoVert8 companion VBs (0 MiB VRAM)");
+        log_msg(DT_LOG_INFO, msg);
+    }
+}
+
 void perform_safe_frame_boundary_reload() {
     void* renderer = g_vo_renderer;
     if (!renderer || !g_reload_scene_shaders)
@@ -2134,6 +2534,7 @@ void perform_safe_frame_boundary_reload() {
         ext_atlas = has_active_external_atlas(g_rt.ext_packs);
     }
     const bool need_atlas = any_atlas_category_active(cfg, ext_atlas);
+    const bool need_geo = is_geo_bake_active(cfg);
 
     void* device = g_rt.gpu.device;
     if (!device)
@@ -2149,14 +2550,16 @@ void perform_safe_frame_boundary_reload() {
         g_sdl_wait_gpu(device);
         if (need_atlas)
             ensure_gpu_atlas_loaded(device, true);
+        if (need_geo)
+            materialize_deferred_geo_meshes(device);
     }
 
     g_rt.override_hits = 0u;
     const bool ok = g_reload_scene_shaders(renderer) != 0u;
     g_rt.pending_reload = 0u;
 
-    // True dynamic GPU VRAM unloading: after shaders have reloaded off the atlas, release atlas textures immediately.
-    if (!need_atlas) {
+    // True dynamic GPU VRAM unloading: only release atlas / GeoVert8 GPU buffers after reload succeeded.
+    if (!need_atlas && ok) {
         bool released = false;
         {
             SpinGuard init_guard(g_init_lock);
@@ -2170,6 +2573,8 @@ void perform_safe_frame_boundary_reload() {
         if (released)
             log_msg(DT_LOG_INFO, "Released GPU material atlas (0 MiB VRAM)");
     }
+    if (!need_geo && ok && device)
+        release_geo_vbs_for_non_heavy(device);
 
     if (ok) {
         char msg[160];
@@ -2197,8 +2602,6 @@ void WIN_ABI upload_mesh_vb_hook(void* gpu_ctx, void* gpu_buffer, const void* sr
         return;
 
     SpinGuard guard(g_state_lock);
-    if (!is_geo_bake_active(g_rt.cfg))
-        return;
     int slot = -1;
     for (int i = 0; i < 4; ++i) {
         if (g_rt.vb_stash[i].active && g_rt.vb_stash[i].gpu_ctx == gpu_ctx) {
@@ -2233,70 +2636,22 @@ void WIN_ABI upload_mesh_ib_hook(void* gpu_ctx, void* gpu_buffer, const void* sr
             }
         }
     }
-    if (!geo_active || !stashed.active || !stashed.vb_handle || !stashed.verts_ptr || stashed.vert_count == 0u)
+    if (!stashed.active || !stashed.vb_handle || !stashed.verts_ptr || stashed.vert_count == 0u)
         return;
+
+    const uint32_t idx_count = static_cast<uint32_t>(byte_size / 4u);
+    if (!geo_active) {
+        // Defer CPU bake & GPU upload until Heavy PBR is enabled, keeping Clean/Procedural/Off at 0 bake cost & 0 VRAM.
+        stash_deferred_raw_mesh(stashed.vb_handle, stashed.verts_ptr, stashed.vert_count,
+                                static_cast<const uint32_t*>(src_ptr), idx_count);
+        return;
+    }
 
     void* device = *static_cast<void* const*>(gpu_ctx);
     if (!device)
         return;
-    ensure_geo_dummy_vb(device);
-
-    const uint32_t idx_count = static_cast<uint32_t>(byte_size / 4u);
-    const uint32_t geo_bytes = stashed.vert_count * kGeoStrideBytes;
-    const uint64_t vb_hash = geo_content_hash64(
-        stashed.verts_ptr, static_cast<size_t>(stashed.vert_count) * kVertexStrideBytes);
-    const uint64_t ib_hash = geo_content_hash64(src_ptr, byte_size);
-
-    void* geo_vb = nullptr;
-    {
-        SpinGuard bake_guard(g_bake_lock);
-        if (const GeoVert8* cached = g_geo_cache.lookup(vb_hash, ib_hash, stashed.vert_count, idx_count)) {
-            geo_vb = upload_vertex_buffer_bytes(device, cached, geo_bytes);
-        } else if (g_geo_out_buf.ensure(geo_bytes, false, true, &win_alloc, &win_free)) {
-            auto* geo_cpu = static_cast<GeoVert8*>(g_geo_out_buf.ptr);
-            const bool baked = bake_mesh_geometry(
-                stashed.verts_ptr, stashed.vert_count,
-                static_cast<const uint32_t*>(src_ptr), idx_count,
-                geo_cpu, &win_alloc, &win_free, &g_geo_scratch);
-            if (baked) {
-                g_geo_cache.insert_copy(vb_hash, ib_hash, stashed.vert_count, idx_count,
-                                        geo_cpu, geo_bytes, &win_alloc, &win_free);
-                geo_vb = upload_vertex_buffer_bytes(device, geo_cpu, geo_bytes);
-            }
-        }
-    }
-    if (!geo_vb)
-        return;
-
-    MeshGeoBinding prev{};
-    bool had_prev = false;
-    bool stored = false;
-    {
-        SpinGuard guard(g_state_lock);
-        stored = g_rt.gpu.mesh_geo.insert(stashed.vb_handle, {geo_vb, stashed.vert_count}, &prev, &had_prev);
-    }
-    if (!stored) {
-        g_orig_release_buffer(device, geo_vb);
-        if (!g_rt.logged_geo_overflow) {
-            g_rt.logged_geo_overflow = 1u;
-            log_msg(DT_LOG_WARN, "GeoVert8 companion map full (128 meshes); using dummy fallback for excess");
-        }
-        return;
-    }
-    if (had_prev && prev.geo_vb && prev.geo_vb != geo_vb)
-        g_orig_release_buffer(device, prev.geo_vb);
-
-    g_rt.bake_count++;
-    if (!g_rt.logged_first_bake) {
-        g_rt.logged_first_bake = 1u;
-        char msg[160];
-        str_copy(msg, sizeof(msg), "On-the-fly CPU geometry bake active (first mesh: ");
-        str_append_uint(msg, sizeof(msg), stashed.vert_count);
-        str_append(msg, sizeof(msg), " verts, ");
-        str_append_uint(msg, sizeof(msg), idx_count / 3u);
-        str_append(msg, sizeof(msg), " tris)");
-        log_msg(DT_LOG_INFO, msg);
-    }
+    bake_or_upload_geo_for_vb(device, stashed.vb_handle, stashed.verts_ptr, stashed.vert_count,
+                              static_cast<const uint32_t*>(src_ptr), idx_count);
 }
 
 template <size_t Site>
@@ -2358,21 +2713,29 @@ void* WIN_ABI create_shader_hook(void* device, const SdlGpuShaderCreateInfo* inf
         if (info->stage == kSdlShaderStageVertex) {
             const uint8_t is_grass_vs = __atomic_exchange_n(&g_pending_grass_vs, 0u, __ATOMIC_ACQ_REL);
             bool geo_active = false;
+            bool clean_active = false;
+            bool has_ext_pack = false;
             {
                 SpinGuard guard(g_state_lock);
                 geo_active = is_geo_bake_active(g_rt.cfg);
+                clean_active = (g_rt.cfg.master_enable != 0u && g_rt.cfg.vehicles == veh_clean);
+                has_ext_pack = (g_rt.cfg.master_enable != 0u && get_active_external_pack(g_rt.ext_packs) != nullptr);
             }
             VsGeoLayout layout{};
-            const bool has_geo = geo_active && detect_vs_geo_layout(info->code, info->code_size, layout);
-            if (has_geo)
+            bool has_vs_layout = false;
+            if (geo_active || has_ext_pack)
+                has_vs_layout = detect_vs_geo_layout(info->code, info->code_size, layout);
+            if (!has_vs_layout && (geo_active || clean_active || has_ext_pack))
+                has_vs_layout = detect_vs_vopt_only_layout(info->code, info->code_size, layout);
+            if (has_vs_layout && layout.geo_slot != 0u)
                 ensure_geo_dummy_vb(device);
 
             void* shader = g_orig_create_shader(device, info);
-            if (shader && (has_geo || is_grass_vs != 0u)) {
+            if (shader && (has_vs_layout || is_grass_vs != 0u)) {
                 SpinGuard guard(g_state_lock);
                 if (!g_rt.gpu.device)
                     g_rt.gpu.device = device;
-                if (has_geo)
+                if (has_vs_layout)
                     g_rt.gpu.vs_shaders.insert(shader, layout);
                 if (is_grass_vs != 0u)
                     g_rt.gpu.grass_vs_shaders.insert(shader, 1u);
@@ -2456,6 +2819,15 @@ void* WIN_ABI create_pipeline_hook(void* device, const SdlGpuGraphicsPipelineCre
     if (has_vs && info) {
         resolve_vehicle_opt_service();
         const bool standalone_vopt = (vs_layout.vopt_slot != 0u) && (g_vehicle_opt_svc == nullptr);
+        bool src_has_vopt = false;
+        if (vs_layout.vopt_slot != 0u && info->vertex_input_state.vertex_buffer_descriptions) {
+            for (uint32_t i = 0; i < info->vertex_input_state.num_vertex_buffers; ++i) {
+                if (info->vertex_input_state.vertex_buffer_descriptions[i].slot == vs_layout.vopt_slot) {
+                    src_has_vopt = true;
+                    break;
+                }
+            }
+        }
         uint32_t new_vb_count = 0u;
         uint32_t new_attr_count = 0u;
         if (extend_vertex_input_state_geo(
@@ -2472,12 +2844,14 @@ void* WIN_ABI create_pipeline_hook(void* device, const SdlGpuGraphicsPipelineCre
             mod_info.vertex_input_state.num_vertex_attributes = new_attr_count;
             create_ptr = &mod_info;
             geo_slot = vs_layout.geo_slot;
-            if (standalone_vopt)
+            if (standalone_vopt && !src_has_vopt)
                 dummy_vopt_slot = vs_layout.vopt_slot;
+            if (geo_slot != 0u || dummy_vopt_slot != 0u)
+                ensure_geo_dummy_vb(device);
         }
         pipeline = g_orig_create_pipeline(device, create_ptr);
 
-        if (!pipeline && !standalone_vopt && vs_layout.vopt_slot != 0u) {
+        if (!pipeline && !standalone_vopt && !src_has_vopt && vs_layout.vopt_slot != 0u) {
             if (extend_vertex_input_state_geo(
                     info->vertex_input_state.vertex_buffer_descriptions,
                     info->vertex_input_state.num_vertex_buffers,
@@ -2491,8 +2865,10 @@ void* WIN_ABI create_pipeline_hook(void* device, const SdlGpuGraphicsPipelineCre
                 mod_info.vertex_input_state.vertex_attributes = attrs;
                 mod_info.vertex_input_state.num_vertex_attributes = new_attr_count;
                 pipeline = g_orig_create_pipeline(device, &mod_info);
-                if (pipeline)
+                if (pipeline) {
                     dummy_vopt_slot = vs_layout.vopt_slot;
+                    ensure_geo_dummy_vb(device);
+                }
             }
         }
     } else {
@@ -2525,11 +2901,7 @@ void* WIN_ABI begin_render_pass_hook(void* cmd, const void* color_targets, uint3
     if (pass) {
         SpinGuard guard(g_state_lock);
         g_rt.gpu.passes.on_begin_render_pass(pass);
-        if (__atomic_load_n(&g_grass_bound_pass_fast, __ATOMIC_RELAXED) == pass) {
-            __atomic_store_n(&g_grass_bound_pass_fast, nullptr, __ATOMIC_RELEASE);
-            const uint32_t c = __atomic_load_n(&g_grass_bound_count_fast, __ATOMIC_RELAXED);
-            if (c > 0u) __atomic_store_n(&g_grass_bound_count_fast, c - 1u, __ATOMIC_RELEASE);
-        }
+        sync_grass_fast_locked();
     }
     return pass;
 }
@@ -2554,7 +2926,6 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
         SpinGuard guard(g_state_lock);
         PipelineTrackInfo info{};
         const bool tracked = pipeline ? g_rt.gpu.pipelines.lookup(pipeline, info) : false;
-        const bool was_grass = g_rt.gpu.passes.is_grass_bound(pass);
         const bool now_grass = tracked && (info.is_grass_pipeline != 0u);
         dec = g_rt.gpu.passes.on_bind_pipeline(
             pass,
@@ -2563,16 +2934,7 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
             now_grass ? 1u : 0u,
             g_rt.gpu.mesh_geo,
             g_rt.gpu.dummy_vb);
-        if (now_grass && !was_grass) {
-            const uint32_t c = __atomic_load_n(&g_grass_bound_count_fast, __ATOMIC_RELAXED) + 1u;
-            __atomic_store_n(&g_grass_bound_pass_fast, pass, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_grass_bound_count_fast, c, __ATOMIC_RELEASE);
-        } else if (!now_grass && was_grass) {
-            const uint32_t c = __atomic_load_n(&g_grass_bound_count_fast, __ATOMIC_RELAXED);
-            if (__atomic_load_n(&g_grass_bound_pass_fast, __ATOMIC_RELAXED) == pass)
-                __atomic_store_n(&g_grass_bound_pass_fast, nullptr, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_grass_bound_count_fast, c > 0u ? (c - 1u) : 0u, __ATOMIC_RELEASE);
-        }
+        sync_grass_fast_locked();
         if (tracked && info.has_atlas != 0u) {
             const auto& atlas = g_rt.gpu.atlas;
             const uint32_t aniso_idx = __atomic_load_n(&g_live_aniso_idx, __ATOMIC_ACQUIRE) & 3u;
@@ -2591,6 +2953,10 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
         }
     }
 
+    if (dec.restore_slot1) {
+        SdlGpuBufferBinding b{dec.restore_slot1_buffer, dec.restore_slot1_offset};
+        g_orig_bind_vertex_buffers(pass, 1u, &b, 1u);
+    }
     if (dec.bind_geo) {
         SdlGpuBufferBinding b{dec.geo_buffer, dec.geo_offset};
         g_orig_bind_vertex_buffers(pass, dec.geo_slot, &b, 1u);
@@ -2627,15 +2993,26 @@ void WIN_ABI bind_pipeline_hook(void* pass, void* pipeline) {
 void WIN_ABI bind_vertex_buffers_hook(void* pass, uint32_t first_slot,
                                       const SdlGpuBufferBinding* bindings, uint32_t num_bindings) {
     g_orig_bind_vertex_buffers(pass, first_slot, bindings, num_bindings);
-    if (!pass || !bindings || first_slot != 0u || num_bindings == 0u)
+    if (!pass || !bindings || num_bindings == 0u)
+        return;
+    const bool has_slot0 = (first_slot == 0u);
+    const bool has_slot1 = (first_slot <= 1u && first_slot + num_bindings > 1u);
+    if (!has_slot0 && !has_slot1)
         return;
 
     GeoBindDecision dec{};
     {
         SpinGuard guard(g_state_lock);
-        dec = g_rt.gpu.passes.on_bind_slot0_vb(
-            pass, bindings[0].buffer, bindings[0].offset,
-            g_rt.gpu.mesh_geo, g_rt.gpu.dummy_vb);
+        if (has_slot1) {
+            const auto& b1 = bindings[1u - first_slot];
+            g_rt.gpu.passes.on_bind_slot1_vb(pass, b1.buffer, b1.offset);
+        }
+        if (has_slot0) {
+            dec = g_rt.gpu.passes.on_bind_slot0_vb(
+                pass, bindings[0].buffer, bindings[0].offset,
+                g_rt.gpu.mesh_geo, g_rt.gpu.dummy_vb);
+        }
+        sync_grass_fast_locked();
     }
     if (dec.bind_geo) {
         SdlGpuBufferBinding b{dec.geo_buffer, dec.geo_offset};
@@ -2692,12 +3069,26 @@ void WIN_ABI draw_primitives_indirect_hook(void* pass, void* buffer, uint32_t of
 
 void WIN_ABI release_buffer_hook(void* device, void* buffer) {
     void* companion = nullptr;
+    DeferredRawMesh removed_raw{};
+    bool had_raw = false;
     if (buffer) {
         SpinGuard guard(g_state_lock);
         MeshGeoBinding removed{};
         if (g_rt.gpu.mesh_geo.remove(buffer, &removed))
             companion = removed.geo_vb;
+        g_rt.gpu.mesh_geo_keys.remove(buffer);
+        if (g_rt.gpu.deferred_raw.remove(buffer, &removed_raw)) {
+            had_raw = true;
+            if (g_rt.gpu.deferred_raw_bytes >= removed_raw.total_bytes)
+                g_rt.gpu.deferred_raw_bytes -= removed_raw.total_bytes;
+            else
+                g_rt.gpu.deferred_raw_bytes = 0u;
+        }
         g_rt.gpu.passes.on_release_buffer(buffer);
+    }
+    if (had_raw) {
+        if (removed_raw.verts_copy) win_free(removed_raw.verts_copy);
+        if (removed_raw.indices_copy) win_free(removed_raw.indices_copy);
     }
     g_orig_release_buffer(device, buffer);
     if (companion && device)
@@ -3051,12 +3442,25 @@ void draw_preset_row(Point& origin, float width, float row_height, float preset_
                 }
                 if (sel) g_ui_default_focus();
             }
-            if (g_rt.user_presets.count > 0u) {
+            bool any_custom_preset = false;
+            for (uint32_t i = 0; i < g_rt.user_presets.count; ++i) {
+                if (detect_preset(g_rt.user_presets.presets[i].cfg) == preset_custom) {
+                    any_custom_preset = true;
+                    break;
+                }
+            }
+            if (any_custom_preset) {
                 g_ui_selectable("-- Custom Presets --", false, kSelectableDisabled, {});
                 for (uint32_t i = 0; i < g_rt.user_presets.count; ++i) {
                     const auto& up = g_rt.user_presets.presets[i];
+                    if (detect_preset(up.cfg) != preset_custom)
+                        continue;
+                    char item_lbl[kMaxNameLen * 2u + 16u];
+                    str_copy(item_lbl, sizeof(item_lbl), up.name);
+                    str_append(item_lbl, sizeof(item_lbl), "##DtVO_UP_");
+                    str_append(item_lbl, sizeof(item_lbl), up.id);
                     const bool sel = (cur_user == static_cast<int32_t>(i));
-                    if (g_ui_selectable(up.name, sel, 0, {}) && !sel) {
+                    if (g_ui_selectable(item_lbl, sel, 0, {}) && !sel) {
                         VisualConfig next = up.cfg;
                         commit_config_change(next, ext_idx);
                         cfg = next;
@@ -3091,7 +3495,8 @@ void draw_master_row(Point& origin, float width, float row_height, float combo_w
                 next.master_enable = 1u;
                 if (next.vehicles == veh_stock && next.ground == ground_stock
                     && next.particles == part_stock && next.foliage == foliage_stock
-                    && next.grass == grass_stock && next.gtao_mode == gtao_off) {
+                    && next.grass == grass_stock && next.gtao_mode == gtao_off
+                    && next.outline_mode == outline_stock && ext_idx < 0) {
                     apply_preset(next, preset_full_heavy);
                 }
                 commit_config_change(next, ext_idx);
@@ -3296,13 +3701,19 @@ void draw_wear_row(Point& origin, float width, float row_height, float combo_w,
                    const char* id_prefix, VisualConfig& cfg, int32_t ext_idx, bool locked) {
     char cid[64];
     make_combo_id(cid, id_prefix, "Wear");
+    char preview[64];
+    str_copy(preview, sizeof(preview), wear_mode_label(cfg.wear_mode));
+    if (cfg.vehicles != veh_heavy)
+        str_append(preview, sizeof(preview), " (Heavy only)");
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Edge Wear", 0, 0);
     g_ui_set_cursor({origin.x + width - combo_w, origin.y + row_height * 0.09f});
     g_ui_set_item_width(combo_w);
-    if (g_ui_begin_combo(cid, wear_mode_label(cfg.wear_mode), kComboHeightRegular)) {
+    if (g_ui_begin_combo(cid, preview, kComboHeightRegular)) {
         if (locked) {
             g_ui_selectable("Locked by DT_VISUAL_OVERHAUL", false, kSelectableDisabled, {});
         } else {
+            if (cfg.vehicles != veh_heavy)
+                g_ui_selectable("Active when Vehicles = Heavy PBR + Wear", false, kSelectableDisabled, {});
             constexpr WearMode kWears[4] = {wear_off, wear_subtle, wear_standard, wear_heavy};
             for (WearMode w : kWears) {
                 const bool sel = (cfg.wear_mode == w);
@@ -3327,13 +3738,19 @@ void draw_glass_row(Point& origin, float width, float row_height, float combo_w,
                     VisualConfig& cfg, int32_t ext_idx, bool locked) {
     char cid[64];
     make_combo_id(cid, id_prefix, "Glass");
+    char preview[64];
+    str_copy(preview, sizeof(preview), cfg.glass_enable ? on_lbl : off_lbl);
+    if (cfg.vehicles != veh_heavy)
+        str_append(preview, sizeof(preview), " (Heavy only)");
     g_ui_draw_label(2, {origin.x, origin.y + row_height * 0.15f}, "Glass Polish", 0, 0);
     g_ui_set_cursor({origin.x + width - combo_w, origin.y + row_height * 0.09f});
     g_ui_set_item_width(combo_w);
-    if (g_ui_begin_combo(cid, cfg.glass_enable ? on_lbl : off_lbl, kComboHeightRegular)) {
+    if (g_ui_begin_combo(cid, preview, kComboHeightRegular)) {
         if (locked) {
             g_ui_selectable("Locked by DT_VISUAL_OVERHAUL", false, kSelectableDisabled, {});
         } else {
+            if (cfg.vehicles != veh_heavy)
+                g_ui_selectable("Active when Vehicles = Heavy PBR + Wear", false, kSelectableDisabled, {});
             const bool is_on = (cfg.glass_enable != 0u);
             if (g_ui_selectable(on_lbl, is_on, 0, {}) && !is_on) {
                 VisualConfig next = cfg;
@@ -3374,6 +3791,7 @@ void draw_outline_row(Point& origin, float width, float row_height, float combo_
                 if (g_ui_selectable(outline_mode_label(o), sel, 0, {}) && !sel) {
                     VisualConfig next = cfg;
                     next.outline_mode = o;
+                    if (o != outline_stock) next.master_enable = 1u;
                     commit_config_change(next, ext_idx);
                     cfg = next;
                 }

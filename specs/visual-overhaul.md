@@ -10,14 +10,14 @@ Unified freestanding Win64 runtime plugin + multi-lane shader pack (`mods/visual
 ## 2. Shared Interface Contracts
 
 ### `VisualParams` (`cb3, space3`, 64 bytes)
-Byte-for-byte identical layout to `HeavyParams` (`hp_weights`, `hp_extra`, `hp_fade_world`, `hp_fade_detail`) pushed to fragment uniform slot `3` via a lock-free seqlock `LiveParamsSnapshot` + per-command-buffer `ParamsPushCache`, so both `shaders/` (Heavy) and `shaders_clean/` (1K Clean) share one uniform buffer:
+Byte-for-byte identical layout to `HeavyParams` (`hp_weights`, `hp_extra`, `hp_fade_world`, `hp_fade_detail`) pushed to fragment uniform slot `3` via a lock-free seqlock `LiveParamsSnapshot` + per-command-buffer `ParamsPushCache`, so all three lanes — `shaders/` (Heavy), `shaders_clean/` (1K Clean), and `shaders_procedural/` (Procedural, compiled with `DT_USE_HEAVY_PARAMS=1`) — share one uniform buffer:
 
 | Offset | Field | Meaning |
 |---|---|---|
 | `0` | `master_enable` | `0.0` (Off) or `1.0` (On) |
 | `4` | `wear_strength` | `0.0` (Off or non-Heavy vehicles), `0.55` (Subtle), `1.0` (Standard), `1.45` (Heavy) |
-| `8` | `glass_strength` | `0.0` (Off or Stock vehicles) or `1.0` (On) |
-| `12` | `pbr_relight` | `0.0` (Off or Stock vehicles) or `1.0` (Heavy or 1K Clean vehicles) |
+| `8` | `glass_strength` | `0.0` (Off or non-Heavy vehicles) or `1.0` (Heavy vehicles + Glass On) |
+| `12` | `pbr_relight` | `0.0` (Off or Stock vehicles) or `1.0` (Heavy or 1K Clean vehicles, including `skin_tex_fs` / `skin_tex_fade_fs`) |
 | `16` | `world_strength` | `0.0` (Stock/Procedural world) or `1.0` (any 1K PBR ground/particles/foliage active) |
 | `20` | `outline_interior` | `1.0` (Stock or Low + Auto quality scaling) or `0.45` (Editorial Polish) |
 | `24` | `spec_strength` | User-tunable specular strength `[0.0..1.5]`, `1.0` default |
@@ -32,31 +32,31 @@ Byte-for-byte identical layout to `HeavyParams` (`hp_weights`, `hp_extra`, `hp_f
 
 ### Per-Category Routing (`resolve_shader_lane`)
 When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When `master_enable != 0`:
-- **Vehicles** (`mesh*`, `part*`, `skin_vs`, `tube_vs`, `skin_tex*`, `mesh_glass*`): `Heavy PBR + Wear` → `shaders/` (+ GeoVert8), `1K Clean PBR` → `shaders_clean/` (no GeoVert8), `Stock` → Stock.
+- **Vehicles** (`mesh*`, `part*`, `skin_vs`, `tube_vs`, `skin_tex*`, `mesh_glass*`): `Heavy PBR + Wear` → `shaders/` (+ GeoVert8), `1K Clean PBR` → `shaders_clean/` (no GeoVert8; standalone `vopt_slot` fallback + slot-1 `mesh_prims` save/restore when `vehicle-optimization` is absent), `Stock` → Stock.
 - **Ground & Terrain** (`terrain*`, `rock_fs`, `sheet_fs`): `1K PBR` → `shaders/` (smooth 3-axis triplanar world/local projection with C1 branch-tapered plane blending, unlit surface-albedo classification with illumination-chroma-preserving transfer, symmetric top-3 height-interlocked blending across independent dry-earth/damp-earth/gravel/rock/needle-litter slots, smooth cliff-lip normals replacing flat per-triangle slope snaps, C1-feathered 2×2 grid-cell material boundaries, and attenuated low-poly cliff-facet normal shards), `Procedural` → `shaders_procedural/` (smooth biplanar X/Z cliff walls, true 3-axis triplanar rock, unlit classification, and the same smooth cliff-lip and cell-transition geometry passes), `Stock` → Stock.
 - **Particles & Soil** (`clod*`, `clump_vs`, `grain*`, `g_grain_fs`, `dust_fs`): `1K PBR` → `shaders/`, `Procedural` → `shaders_procedural/`, `Stock` → Stock.
 - **Foliage & Trees** (`tree*`, `log_fs`): `1K PBR` → `shaders/`, `Stock` → Stock.
 - **Grass** (`grass_vs`, `grass_fs`, `grass_tuft_fs`): `v5 3D Blades` → `shaders/` (`grass_vs` + `grass_fs` + `grass_tuft_fs`), `Tileable 1K` → `shaders_clean/` (`grass_fs` + `grass_tuft_fs`, keeping stock `grass_vs`), `Stock` → Stock, `Disabled (Hidden / +FPS)` → Stock shaders + draw-skip.
 - **Outline Polish** (`outline_fs`): `Editorial` → `shaders/outline_fs.dxil`, `Stock` → Stock.
-- **External User Packs**: scans `<game_dir>/mods/<pack>/mod.toml` (strictly skipping `materials`, `heavy-shaders`, `vehicle-optimization`, `visual-overhaul`, disabled sibling mods, and `mod.json`-only folders).
+- **External User Packs**: scans both `<game_dir>/dt_mods/<pack>/mod.toml` (v0.5.0+ isolated layout) and `<game_dir>/mods/<pack>/mod.toml` (strictly skipping `materials`, `heavy-shaders`, `vehicle-optimization`, `visual-overhaul`, disabled sibling mods, and `mod.json`-only folders).
 
 ### Built-In & Custom Presets
 - Built-in presets: `Full Heavy` *(default)*, `Clean 1K (Light)`, `Target Look`, `Vehicles + AO`, `Procedural (0 VRAM)`, `Performance (No Grass)`, `Stock (Off)`, `Custom`.
-- Dynamic user presets: loads up to 16 custom `.toml` files from `<mod_dir>/presets/*.toml` (ships with `clean-meadow.toml`, `heavy-industrial.toml`, `performance-no-grass.toml`, `procedural-zero-vram.toml`).
-- Atomic persistence to `<game_dir>/dt_visual_overhaul.toml` with automatic one-way fallback import from `dt_heavy_shaders.toml` or `dt_materials.toml` when `dt_visual_overhaul.toml` is absent, and `DT_VISUAL_OVERHAUL=<preset>` launch lock.
+- Dynamic user presets: loads up to 16 custom `.toml` files from `<mod_dir>/presets/*.toml` (ships with `clean-meadow.toml`, `heavy-industrial.toml`, `performance-no-grass.toml`, `procedural-zero-vram.toml`). Dropdown deduplicates templates whose config currently matches a built-in preset while keeping all `.toml` stems usable via `DT_VISUAL_OVERHAUL=<stem>` and showing them immediately once edited.
+- Atomic persistence to `<game_dir>/dt_visual_overhaul.toml` with automatic one-way fallback import from `dt_heavy_shaders.toml` (preserving `veh_heavy` when wear/glass are active even if `pbr_relight = false`) or `dt_materials.toml` (supporting legacy aliases and `[enabled]` external packs) when `dt_visual_overhaul.toml` is absent, and `DT_VISUAL_OVERHAUL=<preset>` launch lock.
 
 ## 4. True Dynamic VRAM & GPU Unloading
 
-- **Material Atlas (`materials.dtmat`)**: `any_atlas_category_active(cfg, external_atlas)` gates startup background prefetch (`start_atlas_prefetch`). During frame-boundary shader reloads (`perform_safe_frame_boundary_reload`), after `SDL_WaitForGPUIdle` and `ReloadSceneShaders`, if `!any_atlas_category_active(...)`, GPU atlas textures and samplers are released immediately (`release_atlas_gpu(atlas, false)`) and `"Released GPU material atlas (0 MiB VRAM)"` is logged. Re-enabling any 1K PBR category lazily re-uploads `materials.dtmat`.
+- **Material Atlas (`materials.dtmat`)**: `any_atlas_category_active(cfg, external_atlas)` gates startup background prefetch (`start_atlas_prefetch`). During frame-boundary shader reloads (`perform_safe_frame_boundary_reload`), after `SDL_WaitForGPUIdle` and a successful `ReloadSceneShaders`, if `!any_atlas_category_active(...)`, GPU atlas textures and samplers are released immediately (`release_atlas_gpu(atlas, false)`) and `"Released GPU material atlas (0 MiB VRAM)"` is logged. Re-enabling any 1K PBR category lazily re-uploads `materials.dtmat`.
 - **GTAO Render Targets**: whenever `resolve_gtao_mode(cfg, live_q) == gtao_off` (or all Pass D strengths are zero), all 5 `RGBA16F` render targets are immediately released (`release_gtao_targets`) and `"Released GTAO render targets (0 MiB VRAM)"` is logged (0.00 ms Pass D).
-- **GeoVert8 Geometry Analysis**: `upload_mesh_ib_hook` and `create_shader_hook` skip CPU geometry baking, dummy GeoVert8 VB allocation, and vertex input slot extension whenever `!is_geo_bake_active(cfg)` (`master_enable == 0 || vehicles != veh_heavy`).
+- **GeoVert8 Geometry Analysis & Deferred Materialization**: while `!is_geo_bake_active(cfg)` (`master_enable == 0 || vehicles != veh_heavy`), `upload_mesh_ib_hook` performs zero CPU geometry baking and allocates zero GPU GeoVert8 VBs, instead stashing a bounded CPU copy (≤ 64 MiB) of raw uploaded meshes (`deferred_raw`). Switching into `Heavy PBR + Wear` mid-session materializes and uploads GeoVert8 for all already-loaded meshes at the frame boundary before `ReloadSceneShaders`; leaving `Heavy PBR + Wear` releases all GeoVert8 GPU companion VBs (`release_geo_vbs_for_non_heavy`, keeping CPU cache keys for instant re-upload). Standalone `Clean 1K` (without `vehicle-optimization`) extends only the `vopt` vertex input slot (`detect_vs_vopt_only_layout`) and saves/restores the game's slot-1 `mesh_prims` VB in `PassBindTracker` whenever `dummy_vopt_slot == 1` is bound.
 
 ## 5. Grass: Disabled (Hidden / +FPS) Draw-Skip Invariants
 
 - `read_shader_hook` classifies stems via `classify_pending_grass_stem()`: sets `g_pending_grass_vs = 1` on `"grass_vs"` (clears on any other `*_vs` such as `"scrub_vs"`), and sets `g_pending_grass_tuft_fs = 1` on `"grass_tuft_fs"` (clears on any other `*_fs` such as `"grass_fs"`).
 - `create_shader_hook` consumes the respective pending flag into `grass_vs_shaders` / `grass_tuft_fs_shaders`.
 - `create_pipeline_hook` sets `PipelineTrackInfo::is_grass_pipeline = (vs_is_grass || fs_is_grass_tuft) ? 1 : 0`. Because `scrub_vs + grass_fs` has neither flag set, bushes, shrubs, and flowers are never hidden.
-- `bind_pipeline_hook` records `is_grass_pipeline` on the active pass entry in `PassBindTracker`.
+- `bind_pipeline_hook`, `begin_render_pass_hook`, and `bind_vertex_buffers_hook` synchronize the lock-free grass fast-path (`g_grass_bound_count_fast`, `g_grass_bound_pass_fast`) directly from `PassBindTracker::sync_grass_fast_state()` so multi-pass transitions, pass reuse, and LRU eviction never desync draw skipping.
 - Hooked `SDL_DrawGPUPrimitives`, `SDL_DrawGPUIndexedPrimitives`, and `SDL_DrawGPUPrimitivesIndirect` check `g_grass_hidden_live` (relaxed atomic fast path) and `passes.is_grass_bound(pass)`, skipping tracked grass draw calls at `0.00 ms` GPU cost. The embedded GTAO composite calls `g_orig_draw_primitives` directly.
 - Switching `Stock <-> Disabled (Hidden / +FPS)` requires zero shader reload (`needs_shader_reload == false`).
 

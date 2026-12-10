@@ -91,6 +91,8 @@ class TestVisualOverhaul(unittest.TestCase):
             text = (presets_dir / name).read_text(encoding="utf-8")
             self.assertIn("[visual_overhaul]", text)
             self.assertIn("name =", text)
+        self.assertIn("glass = false", (presets_dir / "clean-meadow.toml").read_text(encoding="utf-8"))
+        self.assertTrue((vo_dir / "install.py").is_file())
 
     def test_loader_clean_patches_and_presets_reconstruct_deploy_uninstall(self) -> None:
         stock_exe = b"SYNTH_STOCK_EXE_VO_" + bytes(range(64))
@@ -219,7 +221,7 @@ class TestVisualOverhaul(unittest.TestCase):
         self.assertTrue(vo.has_plugin)
         self.assertTrue(vo.needs_dxc)
         self.assertEqual(vo.clean_subdir, "shaders_clean")
-        self.assertEqual(vo.procedural_subdir, "shaders-v2")
+        self.assertEqual(vo.procedural_subdir, "shaders_procedural")
         self.assertEqual(vo.presets_dir, "presets")
 
         # Verify build_shader_pack_zip packages patches/, clean_patches/, procedural_patches/, presets/, and atlas.
@@ -269,6 +271,7 @@ class TestVisualOverhaul(unittest.TestCase):
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = set(zf.namelist())
                 self.assertIn("visual_overhaul.dll", names)
+                self.assertIn("install.py", names)
                 self.assertIn("materials.dtmat", names)
                 self.assertIn("patches/mesh_fs.dxilpatch", names)
                 self.assertIn("clean_patches/mesh_fs.dxilpatch", names)
@@ -277,6 +280,90 @@ class TestVisualOverhaul(unittest.TestCase):
                 self.assertIn("presets/heavy-industrial.toml", names)
                 self.assertIn("presets/performance-no-grass.toml", names)
                 self.assertIn("presets/procedural-zero-vram.toml", names)
+
+    def test_standalone_installer_dual_build_and_optional_legacy_shaders(self) -> None:
+        installer = build_release._load_module(
+            "vo_installer_test", ROOT / "mods/visual-overhaul/install.py"
+        )
+        stock_exe_new = b"SYNTH_EXE_27184849_" + bytes(range(64))
+        stock_exe_old = b"SYNTH_EXE_27140130_" + bytes(range(64))
+        stock_mesh = b"DXBC" + bytes((i * 19 + 3) & 0xFF for i in range(256))
+        stock_glass = b"DXBC" + bytes((i * 31 + 7) & 0xFF for i in range(256))
+        stock_terr = b"DXBC" + bytes((i * 43 + 11) & 0xFF for i in range(256))
+        heavy_mesh = b"DXBC" + b"HVY_" + stock_mesh[8:]
+        heavy_glass = b"DXBC" + b"GLS_" + stock_glass[8:]
+        clean_mesh = b"DXBC" + b"CLN_" + stock_mesh[8:]
+        proc_terr = b"DXBC" + b"PRC_" + stock_terr[8:]
+        atlas_bytes = _make_synthetic_dtmat(width=16, layers=16, version=2)
+
+        fake_shas = {
+            sha256_bytes(stock_exe_new): "27184849",
+            sha256_bytes(stock_exe_old): "27140130",
+        }
+        with tempfile.TemporaryDirectory() as td, patch.object(installer, "KNOWN_EXE_SHAS", fake_shas):
+            root = Path(td)
+            pkg_dir = root / "pkg"
+            (pkg_dir / "patches").mkdir(parents=True)
+            (pkg_dir / "clean_patches").mkdir(parents=True)
+            (pkg_dir / "procedural_patches").mkdir(parents=True)
+            (pkg_dir / "presets").mkdir(parents=True)
+            (pkg_dir / "mod.json").write_text('{"id": "visual-overhaul"}', encoding="utf-8")
+            (pkg_dir / "visual_overhaul.dll").write_bytes(_make_win64_dll(b"VO_INST"))
+            (pkg_dir / "materials.dtmat").write_bytes(atlas_bytes)
+            (pkg_dir / "patches/mesh_fs.dxilpatch").write_bytes(dxilpatch.build_dxil_patch(stock_mesh, heavy_mesh))
+            (pkg_dir / "patches/mesh_glass_paint_fs.dxilpatch").write_bytes(
+                dxilpatch.build_dxil_patch(stock_glass, heavy_glass)
+            )
+            (pkg_dir / "clean_patches/mesh_fs.dxilpatch").write_bytes(dxilpatch.build_dxil_patch(stock_mesh, clean_mesh))
+            (pkg_dir / "procedural_patches/terrain_fs.dxilpatch").write_bytes(
+                dxilpatch.build_dxil_patch(stock_terr, proc_terr)
+            )
+            (pkg_dir / "presets/clean-meadow.toml").write_text('name = "Clean Meadow"\n', encoding="utf-8")
+
+            # Build 27184849: installs all 3 lanes including mesh_glass_paint_fs + presets + atlas
+            game_new = root / "game_27184849"
+            (game_new / "shaders").mkdir(parents=True)
+            (game_new / "dirttown.exe").write_bytes(stock_exe_new)
+            (game_new / "shaders/mesh_fs.dxil").write_bytes(stock_mesh)
+            (game_new / "shaders/mesh_glass_paint_fs.dxil").write_bytes(stock_glass)
+            (game_new / "shaders/terrain_fs.dxil").write_bytes(stock_terr)
+
+            installer.install(game_new, source_dir=pkg_dir)
+            dst_new = game_new / "mods/visual-overhaul"
+            self.assertEqual((dst_new / "shaders/mesh_fs.dxil").read_bytes(), heavy_mesh)
+            self.assertEqual((dst_new / "shaders/mesh_glass_paint_fs.dxil").read_bytes(), heavy_glass)
+            self.assertEqual((dst_new / "shaders_clean/mesh_fs.dxil").read_bytes(), clean_mesh)
+            self.assertEqual((dst_new / "shaders_procedural/terrain_fs.dxil").read_bytes(), proc_terr)
+            self.assertTrue((dst_new / "presets/clean-meadow.toml").is_file())
+            self.assertEqual((dst_new / "materials.dtmat").read_bytes(), atlas_bytes)
+
+            # Preserves user-created custom presets across re-install
+            user_preset = dst_new / "presets/my-own.toml"
+            user_preset.write_text('name = "My Own"\n', encoding="utf-8")
+            installer.install(game_new, source_dir=pkg_dir)
+            self.assertTrue(user_preset.is_file())
+            installer.status(game_new)
+            installer.uninstall(game_new)
+            self.assertFalse(dst_new.exists())
+
+            # Build 27140130: skips Build-27184849-only mesh_glass_paint_fs cleanly without failing
+            game_old = root / "game_27140130"
+            (game_old / "shaders").mkdir(parents=True)
+            (game_old / "dirttown.exe").write_bytes(stock_exe_old)
+            (game_old / "shaders/mesh_fs.dxil").write_bytes(stock_mesh)
+            (game_old / "shaders/terrain_fs.dxil").write_bytes(stock_terr)
+
+            installer.install(game_old, source_dir=pkg_dir)
+            dst_old = game_old / "mods/visual-overhaul"
+            self.assertEqual((dst_old / "shaders/mesh_fs.dxil").read_bytes(), heavy_mesh)
+            self.assertFalse((dst_old / "shaders/mesh_glass_paint_fs.dxil").exists())
+            self.assertEqual((dst_old / "shaders_clean/mesh_fs.dxil").read_bytes(), clean_mesh)
+            self.assertEqual((dst_old / "shaders_procedural/terrain_fs.dxil").read_bytes(), proc_terr)
+
+            # Missing required shader STILL fails loudly on Build 27140130
+            (game_old / "shaders/mesh_fs.dxil").unlink()
+            with self.assertRaises(FileNotFoundError):
+                installer.install(game_old, source_dir=pkg_dir)
 
 
 if __name__ == "__main__":

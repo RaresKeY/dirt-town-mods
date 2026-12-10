@@ -210,6 +210,14 @@ void test_presets_and_visual_params() {
     EXPECT_NEAR(vp.outline_interior, 1.0f, 1e-6);
     EXPECT_NEAR(vp.grass_strength, 1.0f, 1e-6);
 
+    // Clean 1K forces glass_strength == 0.0f even if glass_enable == 1 (Law 8: optical glass is Heavy-only).
+    cfg.glass_enable = 1u;
+    vp = build_visual_params(cfg);
+    EXPECT_NEAR(vp.glass_strength, 0.0f, 1e-6);
+    cfg.vehicles = veh_heavy;
+    vp = build_visual_params(cfg);
+    EXPECT_NEAR(vp.glass_strength, 1.0f, 1e-6);
+
     // Target Look: heavy vehicles + 1K world + v5 grass + GTAO High.
     apply_preset(cfg, preset_target_look);
     EXPECT_EQ(detect_preset(cfg), preset_target_look);
@@ -310,10 +318,12 @@ void test_shader_lanes_atlas_and_reload_logic() {
     EXPECT_EQ(resolve_shader_lane(cfg, "outline_fs"), lane_heavy);
     EXPECT_EQ(resolve_shader_lane(cfg, "scrub_vs"), lane_stock);
 
-    // Clean 1K: vehicles -> shaders_clean/, world/foliage/grass -> shaders/, outline -> Stock
+    // Clean 1K: vehicles (including skinned hoses) -> shaders_clean/, world/foliage/grass -> shaders/, outline -> Stock
     apply_preset(cfg, preset_clean_1k);
     EXPECT_EQ(resolve_shader_lane(cfg, "mesh_vs"), lane_clean);
     EXPECT_EQ(resolve_shader_lane(cfg, "part_fs"), lane_clean);
+    EXPECT_EQ(resolve_shader_lane(cfg, "skin_tex_fs"), lane_clean);
+    EXPECT_EQ(resolve_shader_lane(cfg, "skin_tex_fade_fs"), lane_clean);
     EXPECT_EQ(resolve_shader_lane(cfg, "terrain_fs"), lane_heavy);
     EXPECT_EQ(resolve_shader_lane(cfg, "grass_vs"), lane_heavy);
     EXPECT_EQ(resolve_shader_lane(cfg, "outline_fs"), lane_stock);
@@ -418,6 +428,29 @@ void test_shader_lanes_atlas_and_reload_logic() {
                                           out, sizeof(out), match_in_list, &files));
     EXPECT_TRUE(str_eq(out, "C:/Game/mods/retro-pack/materials.dtmat"));
 
+    // External pack under dt_mods/ (v0.5.0+ isolated loader layout)
+    ExternalPackList dt_packs{};
+    reset_external_packs(dt_packs);
+    ExternalPackEntry dtp{};
+    const char* dt_toml = "id = \"desert-pack\"\nname = \"Desert Pack\"\npriority = 80\n";
+    EXPECT_TRUE(parse_external_pack_manifest(dt_toml, std::strlen(dt_toml), "desert-pack", dtp));
+    dtp.has_shaders = 1u;
+    dtp.has_atlas = 1u;
+    dtp.in_dt_mods = 1u;
+    EXPECT_TRUE(add_external_pack(dt_packs, dtp));
+    EXPECT_TRUE(select_external_pack(dt_packs, "desert-pack"));
+    std::vector<std::string> dt_files = {
+        "C:/Game/dt_mods/desert-pack/shaders/terrain_fs.dxil",
+        "C:/Game/dt_mods/desert-pack/materials.dtmat",
+    };
+    EXPECT_TRUE(resolve_visual_shader_override(cfg, "C:/Game/dt_mods/visual-overhaul", "C:/Game",
+                                               &dt_packs, "shaders/terrain_fs.dxil",
+                                               out, sizeof(out), match_in_list, &dt_files));
+    EXPECT_TRUE(str_eq(out, "C:/Game/dt_mods/desert-pack/shaders/terrain_fs.dxil"));
+    EXPECT_TRUE(resolve_visual_atlas_path("C:/Game/dt_mods/visual-overhaul", "C:/Game", &dt_packs,
+                                          out, sizeof(out), match_in_list, &dt_files));
+    EXPECT_TRUE(str_eq(out, "C:/Game/dt_mods/desert-pack/materials.dtmat"));
+
     // Skipped plugin dirs
     EXPECT_TRUE(is_skipped_plugin_dir("materials"));
     EXPECT_TRUE(is_skipped_plugin_dir("heavy-shaders"));
@@ -513,23 +546,49 @@ void test_config_presets_and_migration() {
     EXPECT_EQ(migrated.gtao_mode, gtao_high);
     EXPECT_NEAR(migrated.ao_strength, 1.25f, 1e-6);
 
-    // 4. One-way migration from dt_materials.toml (procedural + clean vehicles + legacy foliage->grass)
+    // Heavy migration with pbr_relight = false but wear/glass still active keeps veh_heavy!
+    const char* legacy_heavy_wear_only =
+        "[heavy_shaders]\n"
+        "master = true\n"
+        "pbr_relight = false\n"
+        "wear = \"subtle\"\n"
+        "glass = false\n";
+    EXPECT_TRUE(import_heavy_shaders_config(legacy_heavy_wear_only, std::strlen(legacy_heavy_wear_only), migrated));
+    EXPECT_EQ(migrated.vehicles, veh_heavy);
+    EXPECT_EQ(migrated.wear_mode, wear_subtle);
+
+    const char* legacy_heavy_veh_off =
+        "[heavy_shaders]\n"
+        "master = true\n"
+        "pbr_relight = false\n"
+        "wear = \"off\"\n"
+        "glass = false\n";
+    EXPECT_TRUE(import_heavy_shaders_config(legacy_heavy_veh_off, std::strlen(legacy_heavy_veh_off), migrated));
+    EXPECT_EQ(migrated.vehicles, veh_stock);
+
+    // 4. One-way migration from dt_materials.toml (aliases + [enabled] external pack + legacy foliage->grass)
     const char* legacy_mat =
         "[toggles]\n"
-        "terrain = \"procedural\"\n"
-        "vehicles = \"pbr\"\n"
-        "foliage = \"pbr\"\n"
-        "particles = \"procedural\"\n"
-        "quality_scaling = \"ultra\"\n";
-    EXPECT_TRUE(import_materials_config(legacy_mat, std::strlen(legacy_mat), migrated));
+        "terrain = \"shader\"\n"
+        "vehicles = \"1k\"\n"
+        "foliage = \"on\"\n"
+        "particles = \"proc\"\n"
+        "quality_scaling = \"ultra\"\n"
+        "[enabled]\n"
+        "\"materials\" = true\n"
+        "\"retro-pack\" = true\n";
+    char imported_ext[kMaxNameLen]{};
+    EXPECT_TRUE(import_materials_config(legacy_mat, std::strlen(legacy_mat), migrated,
+                                        imported_ext, sizeof(imported_ext)));
     EXPECT_EQ(migrated.master_enable, 1u);
     EXPECT_EQ(migrated.vehicles, veh_clean);
     EXPECT_EQ(migrated.ground, ground_procedural);
     EXPECT_EQ(migrated.particles, part_procedural);
     EXPECT_EQ(migrated.foliage, foliage_pbr);
-    EXPECT_EQ(migrated.grass, grass_v5_blades); // inherited from foliage=pbr
+    EXPECT_EQ(migrated.grass, grass_v5_blades); // inherited from foliage=on (1K PBR)
     EXPECT_EQ(migrated.gtao_mode, gtao_off);
     EXPECT_EQ(migrated.quality_scaling, qs_ultra);
+    EXPECT_TRUE(str_eq(imported_ext, "retro-pack"));
 
     const char* legacy_mat_off =
         "[toggles]\n"
@@ -605,6 +664,65 @@ void test_grass_vs_scrub_draw_skip_tracking() {
     // Re-beginning pass1 clears its grass state cleanly
     tracker.on_begin_render_pass(pass1);
     EXPECT_TRUE(!tracker.is_grass_bound(pass1));
+
+    // 3. Multi-pass grass fast-state sync (0 -> 1 -> 2 -> 1 -> 0 + LRU eviction)
+    void* fast_single = nullptr;
+    uint32_t fast_count = 99u;
+    tracker.sync_grass_fast_state(fast_single, fast_count);
+    EXPECT_EQ(fast_count, 0u);
+    EXPECT_TRUE(fast_single == nullptr);
+
+    tracker.on_bind_pipeline(pass1, 0u, 0u, 1u, geo_map, dummy_vb);
+    tracker.sync_grass_fast_state(fast_single, fast_count);
+    EXPECT_EQ(fast_count, 1u);
+    EXPECT_EQ(fast_single, pass1);
+
+    tracker.on_bind_pipeline(pass2, 0u, 0u, 1u, geo_map, dummy_vb);
+    tracker.sync_grass_fast_state(fast_single, fast_count);
+    EXPECT_EQ(fast_count, 2u);
+    EXPECT_TRUE(fast_single == nullptr);
+
+    // Leaving grass on pass1 while pass2 stays grass MUST repopulate fast_single = pass2!
+    tracker.on_bind_pipeline(pass1, 0u, 0u, 0u, geo_map, dummy_vb);
+    tracker.sync_grass_fast_state(fast_single, fast_count);
+    EXPECT_EQ(fast_count, 1u);
+    EXPECT_EQ(fast_single, pass2);
+
+    // Evicting pass2 via >8 newer passes must drop fast_count back to 0!
+    for (uintptr_t k = 1; k <= kMaxTrackedPasses + 2u; ++k)
+        tracker.on_begin_render_pass(reinterpret_cast<void*>(0x3000 + k * 0x100));
+    tracker.sync_grass_fast_state(fast_single, fast_count);
+    EXPECT_EQ(fast_count, 0u);
+    EXPECT_TRUE(fast_single == nullptr);
+
+    // 4. Slot-1 mesh_prims save/restore when standalone mesh_vs dummy_vopt_slot==1 clobbers slot 1
+    void* pass3 = reinterpret_cast<void*>(0x5000);
+    void* mesh_vb = reinterpret_cast<void*>(0xA000);
+    void* prims_vb = reinterpret_cast<void*>(0xB000);
+    tracker.on_begin_render_pass(pass3);
+    tracker.on_bind_slot1_vb(pass3, prims_vb, 64u);
+    GeoBindDecision d_mesh = tracker.on_bind_pipeline(pass3, 0u, 1u, 0u, geo_map, dummy_vb);
+    EXPECT_TRUE(d_mesh.bind_dummy_vopt);
+    EXPECT_EQ(d_mesh.dummy_vopt_slot, 1u);
+    EXPECT_EQ(d_mesh.dummy_vopt_buffer, dummy_vb);
+    EXPECT_TRUE(!d_mesh.restore_slot1);
+
+    GeoBindDecision d_vb0 = tracker.on_bind_slot0_vb(pass3, mesh_vb, 0u, geo_map, dummy_vb);
+    EXPECT_TRUE(!d_vb0.bind_geo);
+    EXPECT_TRUE(d_vb0.bind_dummy_vopt);
+    EXPECT_EQ(d_vb0.dummy_vopt_slot, 1u);
+
+    // Switching to part_vs (dummy_vopt_slot==2) or stock pipeline MUST restore prims_vb on slot 1!
+    GeoBindDecision d_part = tracker.on_bind_pipeline(pass3, 0u, 2u, 0u, geo_map, dummy_vb);
+    EXPECT_TRUE(d_part.restore_slot1);
+    EXPECT_EQ(d_part.restore_slot1_buffer, prims_vb);
+    EXPECT_EQ(d_part.restore_slot1_offset, 64u);
+    EXPECT_TRUE(d_part.bind_dummy_vopt);
+    EXPECT_EQ(d_part.dummy_vopt_slot, 2u);
+
+    // Subsequent bind should NOT spuriously restore slot 1 again
+    GeoBindDecision d_next = tracker.on_bind_pipeline(pass3, 0u, 0u, 0u, geo_map, dummy_vb);
+    EXPECT_TRUE(!d_next.restore_slot1);
 }
 
 void test_psv0_isg1_and_dtmat() {
@@ -634,12 +752,59 @@ void test_psv0_isg1_and_dtmat() {
     EXPECT_EQ(layout.geo_slot, 2u);
     EXPECT_EQ(layout.vopt_slot, 1u);
 
-    // ISG1: Clean 1K mesh_vs (only TEXCOORD0..4, NO GeoVert8) -> returns false!
+    // ISG1: Clean 1K mesh_vs (only TEXCOORD0..4 float, NO GeoVert8) -> geo=false, vopt_only=true (slot 1)!
     std::vector<IsgElem> clean_mesh_elems;
     for (uint32_t i = 0; i <= 4u; ++i)
         clean_mesh_elems.push_back({"TEXCOORD", i, 0u, 3u});
     auto clean_mesh_dxbc = make_dxbc_isg(clean_mesh_elems, true);
     EXPECT_TRUE(!detect_vs_geo_layout(clean_mesh_dxbc.data(), clean_mesh_dxbc.size(), layout));
+    EXPECT_TRUE(detect_vs_vopt_only_layout(clean_mesh_dxbc.data(), clean_mesh_dxbc.size(), layout));
+    EXPECT_EQ(layout.geo_slot, 0u);
+    EXPECT_EQ(layout.vopt_slot, 1u);
+    EXPECT_EQ(layout.vopt_uv_loc, 3u);
+    EXPECT_EQ(layout.vopt_tan_loc, 4u);
+
+    // Extend Clean 1K mesh_vs standalone (no vehicle-optimization) adds slot 1; with vehicle-optimization returns false.
+    {
+        SdlVertexBufferDesc m_src_vbs[1] = {{0u, 28u, 0u, 0u}};
+        SdlVertexAttribute m_src_attrs[3] = {{0u, 0u, 1u, 0u}, {1u, 0u, 1u, 12u}, {2u, 0u, 20u, 24u}};
+        SdlVertexBufferDesc m_dst_vbs[kMaxPipelineVbs]{};
+        SdlVertexAttribute m_dst_attrs[kMaxPipelineAttrs]{};
+        uint32_t m_nvb = 0u, m_nattr = 0u;
+        EXPECT_TRUE(!extend_vertex_input_state_geo(m_src_vbs, 1u, m_src_attrs, 3u, layout, false,
+                                                   m_dst_vbs, m_nvb, m_dst_attrs, m_nattr));
+        EXPECT_TRUE(extend_vertex_input_state_geo(m_src_vbs, 1u, m_src_attrs, 3u, layout, true,
+                                                  m_dst_vbs, m_nvb, m_dst_attrs, m_nattr));
+        EXPECT_EQ(m_nvb, 2u);
+        EXPECT_EQ(m_nattr, 5u);
+        EXPECT_EQ(m_dst_vbs[1].slot, 1u);
+    }
+
+    // ISG1: Clean 1K part_vs (SV_InstanceID + TEXCOORD0..5, TEXCOORD3=uint, 4/5=float) -> vopt_only slot 2!
+    std::vector<IsgElem> clean_part_elems;
+    clean_part_elems.push_back({"TEXCOORD", 0u, 0u, 3u});
+    clean_part_elems.push_back({"TEXCOORD", 1u, 0u, 3u});
+    clean_part_elems.push_back({"TEXCOORD", 2u, 0u, 3u});
+    clean_part_elems.push_back({"TEXCOORD", 3u, 0u, 1u});
+    clean_part_elems.push_back({"SV_InstanceID", 0u, 8u, 1u});
+    clean_part_elems.push_back({"TEXCOORD", 4u, 0u, 3u});
+    clean_part_elems.push_back({"TEXCOORD", 5u, 0u, 3u});
+    auto clean_part_dxbc = make_dxbc_isg(clean_part_elems, true);
+    EXPECT_TRUE(!detect_vs_geo_layout(clean_part_dxbc.data(), clean_part_dxbc.size(), layout));
+    EXPECT_TRUE(detect_vs_vopt_only_layout(clean_part_dxbc.data(), clean_part_dxbc.size(), layout));
+    EXPECT_EQ(layout.geo_slot, 0u);
+    EXPECT_EQ(layout.vopt_slot, 2u);
+    EXPECT_EQ(layout.vopt_uv_loc, 4u);
+    EXPECT_EQ(layout.vopt_tan_loc, 5u);
+
+    // ISG1: Stock skin_vs (TEXCOORD3=uint, TEXCOORD4=float) MUST NOT false-match Clean 1K mesh_vs!
+    std::vector<IsgElem> skin_elems = {
+        {"TEXCOORD", 0u, 0u, 3u}, {"TEXCOORD", 1u, 0u, 3u}, {"TEXCOORD", 2u, 0u, 3u},
+        {"TEXCOORD", 3u, 0u, 1u}, {"TEXCOORD", 4u, 0u, 3u},
+    };
+    auto skin_dxbc = make_dxbc_isg(skin_elems, true);
+    EXPECT_TRUE(!detect_vs_vopt_only_layout(skin_dxbc.data(), skin_dxbc.size(), layout));
+    EXPECT_TRUE(!detect_vs_vopt_only_layout(heavy_mesh_dxbc.data(), heavy_mesh_dxbc.size(), layout));
 
     // ISG1: Heavy part_vs (SV_InstanceID + TEXCOORD0..7) -> geo slot 3 + vopt slot 2
     std::vector<IsgElem> heavy_part_elems;

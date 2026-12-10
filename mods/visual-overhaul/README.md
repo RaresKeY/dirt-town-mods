@@ -14,8 +14,8 @@ Combines Heavy PBR + on-the-fly CPU GeoVert8 vehicle wear, 1K Clean PBR vehicles
 | **Foliage & Trees** | `1K PBR` / `Stock` | `shaders/` / Stock | 1K BC7 / 0 |
 | **Grass** | `v5 3D Blades` / `Tileable 1K` / `Stock` / `Disabled (Hidden / +FPS)` | `shaders/` (`grass_vs`+`grass_fs`+`grass_tuft_fs`) / `shaders_clean/` (`grass_fs`+`grass_tuft_fs`, stock `grass_vs`) / Stock / Draw-Skip (`0.00 ms`) | 1K BC7 / 1K BC7 / 0 / 0 |
 | **GTAO & Contact** | `Auto (Follow Graphics)` / `Fast (Half-Res)` / `High (Half-Res)` / `Ultra (Full-Res)` / `Off` | Embedded SM 6.2 Compute + Composite | 0 MiB when Off |
-| **Edge Wear** | `Off` / `Subtle` / `Standard` / `Heavy` | Live `cb3` (`VisualParams`) | — |
-| **Glass Polish** | `On` / `Off` | Live `cb3` (`VisualParams`) | — |
+| **Edge Wear** | `Off` / `Subtle` / `Standard` / `Heavy` | Live `cb3` (`VisualParams`, Heavy vehicles only) | — |
+| **Glass Polish** | `On` / `Off` | Live `cb3` (`VisualParams`, Heavy vehicles only) | — |
 | **Outline Polish** | `Editorial` / `Stock` | `shaders/outline_fs.dxil` / Stock (cooperates live with `outlines.dll` via `"dt.heavy_shaders"` v1) | 0 |
 | **Quality Scaling** | `Auto (Follow Graphics)` / `Full (Ultra)` | Live `cb3` fades, hex-LOD, aniso tier, and Auto GTAO | — |
 
@@ -42,7 +42,7 @@ Drop up to 16 `.toml` files into `mods/visual-overhaul/presets/` to add custom s
 
 - **Material Atlas (`materials.dtmat`)**: Background prefetch only starts when at least one atlas-backed category (or external atlas pack) is active. Switching to a zero-atlas preset (`Procedural (0 VRAM)`, `Performance (No Grass)`, or `Stock (Off)`) waits for GPU idle, reloads shaders, and immediately frees `albedo_tex` and `normal_tex` (**0 MiB VRAM**). Re-enabling any 1K PBR category lazily re-uploads `materials.dtmat`.
 - **GTAO Render Targets**: Whenever resolved GTAO is `Off` (manual `Off`, `Master = Off`, or `Auto` on Low graphics), all 5 `RGBA16F` render targets are immediately released (**0 MiB VRAM**, `0.00 ms` Pass D).
-- **GeoVert8 Geometry Analysis**: Skipped completely when `Vehicles` is not `Heavy PBR + Wear` — no companion VB slots extended and no dummy GeoVert8 VB allocated unless a GeoVert8 vertex shader actually loads.
+- **GeoVert8 Geometry Analysis**: Skipped completely when `Vehicles` is not `Heavy PBR + Wear` (0 CPU bake cost and 0 MiB GeoVert8 VRAM; leaving Heavy releases companion GPU VBs immediately while switching into Heavy mid-session materializes GeoVert8 for all already-loaded meshes cleanly). Standalone `1K Clean PBR` works with or without `vehicle-optimization`.
 
 ## Grass: Disabled (Hidden / +FPS)
 
@@ -59,7 +59,15 @@ Tracks `grass_vs` and `grass_tuft_fs` shader handles at creation time and flags 
 - **Conflicts**: `materials`, `heavy-shaders` (Visual Overhaul supersedes both).
 - **Recommended**: `vehicle-optimization` (cooperates automatically via `"dt.vehicle_opt"` v1/v2 baked-bevel service and priority-independent shader routing).
 - **Outlines**: Publishes `"dt.heavy_shaders"` v1 so `outlines.dll` switches live between Editorial polish and fast 0-copy pipelines without restarting.
-- **External Packs**: Discovers third-party `mods/<pack>/mod.toml` shader/atlas packs (strictly skipping plugin directories and `mod.json`-only folders).
+- **External Packs**: Discovers third-party `dt_mods/<pack>/mod.toml` and `mods/<pack>/mod.toml` shader/atlas packs (strictly skipping plugin directories and `mod.json`-only folders).
+
+## Standalone Installation
+
+```bash
+python3 install.py install --game "/path/to/Dirt Town"
+python3 install.py status --game "/path/to/Dirt Town"
+python3 install.py uninstall --game "/path/to/Dirt Town"
+```
 
 ## Building from Source
 
