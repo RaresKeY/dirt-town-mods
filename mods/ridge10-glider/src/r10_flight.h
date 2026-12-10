@@ -116,6 +116,14 @@ struct GliderState {
     float flare_factor = 0.0f;     // 0..1 ground-flare cushion active
     float sail_billow_phase = 0.0f;
 
+    // Extended soaring telemetry (updated each fixed step, reset cleanly in reset_stowed())
+    float last_ridge_lift_mps = 0.0f;
+    float last_thermal_lift_mps = 0.0f;
+    bool speed_tuck_active = false;
+    float glide_ratio = 0.0f;      // Clamped [0..99.9]: horizontal groundspeed / sink rate (99.9 when climbing)
+    float wind_speed_mps = 0.0f;   // Active ambient wind speed (m/s)
+    float wind_dir_deg = 0.0f;     // Meteorological wind-from compass bearing in [0..360) deg (0=N, 90=E, 315=NW)
+
     // On-foot jump tracking (detects clean mid-air jump rising edge without hijacking normal jump)
     bool was_grounded = true;
     float airborne_time = 0.0f;
@@ -147,6 +155,22 @@ struct GliderState {
     GliderRenderPose render_pose{};
 
     bool is_active() const { return phase != GliderPhase::Stowed; }
+
+    static float bearing_deg_from_rad(float rad) {
+        if (!isfinite_f(rad) || absf(rad) > 1e5f) return 0.0f;
+        float d = wrap_pi(rad) * kRad2Deg;
+        if (d < 0.0f) d += 360.0f;
+        if (d >= 360.0f) d -= 360.0f;
+        return d;
+    }
+
+    static float compute_glide_ratio(const Vec3& v) {
+        const float horiz_spd = sqrtf_fast(v.x * v.x + v.z * v.z);
+        if (v.y >= 0.0f) return 99.9f;
+        const float sink_mps = -v.y;
+        if (sink_mps <= 1e-4f) return 99.9f;
+        return clampf(horiz_spd / sink_mps, 0.0f, 99.9f);
+    }
 
     void snapshot_prev() {
         prev_pos = pos;
@@ -189,6 +213,12 @@ struct GliderState {
         lift_g = 1.0f;
         ridge_lift_mps = 0.0f;
         thermal_lift_mps = 0.0f;
+        last_ridge_lift_mps = 0.0f;
+        last_thermal_lift_mps = 0.0f;
+        speed_tuck_active = false;
+        glide_ratio = 0.0f;
+        wind_speed_mps = 0.0f;
+        wind_dir_deg = 0.0f;
         stall_factor = 0.0f;
         flare_factor = 0.0f;
         was_grounded = true;
@@ -272,6 +302,14 @@ struct GliderState {
         airspeed_mps = length(vel);
         vertical_speed_mps = vel.y;
         lift_g = 1.0f;
+        ridge_lift_mps = 0.0f;
+        thermal_lift_mps = 0.0f;
+        last_ridge_lift_mps = 0.0f;
+        last_thermal_lift_mps = 0.0f;
+        speed_tuck_active = false;
+        glide_ratio = compute_glide_ratio(vel);
+        wind_speed_mps = 0.0f;
+        wind_dir_deg = 0.0f;
         stall_factor = 0.0f;
         flare_factor = 0.0f;
         snap_prev_to_curr();
@@ -294,6 +332,7 @@ struct GliderState {
         phase = GliderPhase::Stowed;
         deploy_t = 0.0f;
         stow_cooldown = 0.32f;
+        speed_tuck_active = false;
         just_stowed = true;
         landed_soft = soft_landing;
         stow_exit_vel = exit_v;
@@ -339,9 +378,11 @@ struct GliderState {
         agl_m = probe.terrain_valid ? maxf(0.0f, pilot_feet_y - probe.terrain_y) : 25.0f;
 
         // Ambient steady valley breeze blowing from NW (+0.707, 0, +0.707 -> SE)
-        const Vec3 wind_vel = cfg.ridge_lift
-            ? Vec3{0.7071f * cfg.wind_speed_mps, 0.0f, 0.7071f * cfg.wind_speed_mps}
-            : Vec3{0.0f, 0.0f, 0.0f};
+        const float eff_wind_spd = (cfg.ridge_lift && cfg.wind_speed_mps > 0.0f) ? cfg.wind_speed_mps : 0.0f;
+        const Vec3 wind_vel{0.7071f * eff_wind_spd, 0.0f, 0.7071f * eff_wind_spd};
+        wind_speed_mps = eff_wind_spd;
+        // Meteorological wind-from bearing (0=N, 90=E, 180=S, 270=W): breeze moving SE (+X,+Z) blows FROM NW (315 deg).
+        wind_dir_deg = (eff_wind_spd > 0.01f) ? bearing_deg_from_rad(atan2f_fast(-wind_vel.x, wind_vel.z)) : 0.0f;
 
         // Hillside ridge updraft: wind blowing into an upslope terrain face creates smooth rising air
         ridge_lift_mps = 0.0f;
@@ -354,6 +395,8 @@ struct GliderState {
             }
         }
         thermal_lift_mps = sample_thermal_mps(pos.x, pos.z, agl_m, cfg.thermals);
+        last_ridge_lift_mps = ridge_lift_mps;
+        last_thermal_lift_mps = thermal_lift_mps;
         const float updraft_y = ridge_lift_mps + thermal_lift_mps;
 
         // Wing roll dynamics (weight-shift bank up to +/- 52 deg, with mild dihedral self-leveling)
@@ -383,7 +426,8 @@ struct GliderState {
         //   weight_pitch = +1 (pull bar in):   nose pitches down, accelerates to 22-26 m/s
         //   weight_pitch = -1 (push bar out):  nose pitches up, slows to min-sink (~9.2 m/s),
         //                                      flare cushion near ground, or gentle stall buffet high up!
-        const float vg_bonus = raw_in.speed_tuck ? 1.0f : 0.0f;
+        speed_tuck_active = raw_in.speed_tuck;
+        const float vg_bonus = speed_tuck_active ? 1.0f : 0.0f;
         // Authentic flex-wing weight-shift AoA:
         //   trim (0):    6.2 deg -> CL ~ 0.62 -> 1.0 G @ 12.2 m/s, L/D ~ 11:1
         //   pull in (+1): 1.0 deg -> CL ~ 0.22 -> fast 21-24 m/s dive (-15 deg pitch)
@@ -468,6 +512,7 @@ struct GliderState {
         vel.z = fwd_h.z * new_v_fwd + right_h.z * new_v_lat + wind_vel.z * 0.25f;
         vertical_speed_mps = vel.y;
         airspeed_mps = length(vel);
+        glide_ratio = compute_glide_ratio(vel);
 
         // Visual wing pitch attitude = flight path angle + angle of attack offset + gentle stall nose-drop
         const float flight_gamma = atan2f_fast(vel.y, maxf(new_v_fwd, 4.0f));
@@ -514,23 +559,29 @@ struct GliderState {
         }
 
         // 3) Forward obstacle impact (cliff wall / building / tree trunk) -> safe deflect/stow!
-        if (probe.forward_blocked && probe.forward_hit_dist_m < 1.35f) {
-            const float vn = dot(vel, probe.forward_hit_normal);
+        // plugin_main.cpp reports inner raycast hits (<= 2.2 m) at 1.5 m and outer warning hits (<= 4.5 m) at 3.5 m.
+        // Trigger impact/scrape strictly at <= 1.65 m so 1.5 m inner hits execute reliably while 3.5 m ridge-soaring stays smooth.
+        if (probe.forward_blocked && probe.forward_hit_dist_m <= 1.65f) {
+            const Vec3 hit_n = normalize_or(probe.forward_hit_normal, -normalize_or(vel, fwd_h));
+            const float vn = dot(vel, hit_n);
             if (vn < -4.2f) {
                 // Hard head-on obstacle collision -> stow cleanly with mild bounce back
                 const Vec3 bounce_v{
-                    clampf(probe.forward_hit_normal.x * 3.0f, -5.0f, 5.0f),
+                    clampf(hit_n.x * 3.0f, -5.0f, 5.0f),
                     clampf(vel.y * 0.3f, -3.5f, 1.5f),
-                    clampf(probe.forward_hit_normal.z * 3.0f, -5.0f, 5.0f),
+                    clampf(hit_n.z * 3.0f, -5.0f, 5.0f),
                 };
                 stow_now(false, bounce_v, ev);
                 return;
             }
             // Glancing scrape: slide smoothly along obstacle normal
             if (vn < 0.0f) {
-                vel = vel - probe.forward_hit_normal * (vn * 1.15f);
-                pos.x += static_cast<double>(probe.forward_hit_normal.x * 0.15f);
-                pos.z += static_cast<double>(probe.forward_hit_normal.z * 0.15f);
+                vel = vel - hit_n * (vn * 1.15f);
+                pos.x += static_cast<double>(hit_n.x * 0.15f);
+                pos.z += static_cast<double>(hit_n.z * 0.15f);
+                vertical_speed_mps = vel.y;
+                airspeed_mps = length(vel);
+                glide_ratio = compute_glide_ratio(vel);
             }
         }
 
@@ -615,5 +666,29 @@ struct GliderState {
         render_pose = eval_render_pose(engine_alpha);
     }
 };
+
+// Pure-math soaring variometer signal mapper ready for audio oscillator synthesis.
+//   climb_mps >= +0.15 m/s  : rising lift tone (620..1500 Hz) with rhythmic beep cadence (1.5..6.5 Hz)
+//   -2.0 < climb_mps < +0.15: silent deadband so steady trim glide stays quiet
+//   climb_mps <= -2.0 m/s   : continuous low sink tone (360..180 Hz, out_duty_hz = 0)
+inline void compute_vario_signal(float climb_mps, float& out_freq_hz, float& out_duty_hz) {
+    if (!isfinite_f(climb_mps)) {
+        out_freq_hz = 0.0f;
+        out_duty_hz = 0.0f;
+        return;
+    }
+    if (climb_mps >= 0.15f) {
+        const float t = clampf((climb_mps - 0.15f) / 4.85f, 0.0f, 1.0f);
+        out_freq_hz = lerpf(620.0f, 1500.0f, t);
+        out_duty_hz = lerpf(1.5f, 6.5f, t);
+    } else if (climb_mps <= -2.0f) {
+        const float t = clampf((-climb_mps - 2.0f) / 6.0f, 0.0f, 1.0f);
+        out_freq_hz = lerpf(360.0f, 180.0f, t);
+        out_duty_hz = 0.0f;
+    } else {
+        out_freq_hz = 0.0f;
+        out_duty_hz = 0.0f;
+    }
+}
 
 } // namespace r10
