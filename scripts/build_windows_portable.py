@@ -293,6 +293,7 @@ def build_portable_zip(
         "verify.py",
         "win_dnd.py",
         "ui_tk.py",
+        "ui_pack_tk.py",
         "stock-files.sha256",
         "stock-files-27140130.sha256",
         "stock-files-27267753.sha256",
