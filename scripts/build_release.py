@@ -28,7 +28,7 @@ from core import load_mod_manifest, read_checksums  # noqa: E402
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {

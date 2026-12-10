@@ -1,4 +1,4 @@
-"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.6.1)."""
+"""PySide6 multi-mod desktop GUI for Dirt Town Native Mod Loader (v0.6.2)."""
 
 from __future__ import annotations
 

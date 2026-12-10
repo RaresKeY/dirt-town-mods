@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.1` (Universal Multi-Kind Loader Core)
+- **Version**: `0.6.2` (Universal Multi-Kind Loader Core)
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with full Staging `0.2.0` Build `27267753` (`dirttown.exe` SHA-256 `bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f`, official `format = 2` mods & maps), backwards compatibility for Legacy Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`), and update-safe survival support for newer unrecognized Steam builds (`verify.format_build_label()` renders clean labels such as `Public 27184849`, `Legacy 27140130`, and `Staging 27267753`).
 - **Owning sources**: [loader/core.py](../loader/core.py), [loader/saves.py](../loader/saves.py), [loader/packs.py](../loader/packs.py), [loader/win_dnd.py](../loader/win_dnd.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/diagnostics.py](../loader/diagnostics.py), [loader/ui.py](../loader/ui.py), [loader/ui_pack_qt.py](../loader/ui_pack_qt.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/ui_pack_tk.py](../loader/ui_pack_tk.py), [loader/theme.py](../loader/theme.py), [loader/media/media.json](../loader/media/media.json), [loader/stock-files.sha256](../loader/stock-files.sha256), [loader/stock-files-27140130.sha256](../loader/stock-files-27140130.sha256), [loader/stock-files-27267753.sha256](../loader/stock-files-27267753.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
 
