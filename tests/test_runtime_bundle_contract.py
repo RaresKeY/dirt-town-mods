@@ -177,7 +177,7 @@ class TestRuntimeBundleContract(unittest.TestCase):
             "Fix Deps",
             "Chainload",
             "F6",
-            "F7",
+            "F8",
         ):
             self.assertIn(expected, root_readme, f"Root README.md missing {expected!r}")
         self.assertNotIn("Import the separate **In-game Mod Control** ZIP", root_readme)

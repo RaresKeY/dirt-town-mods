@@ -78,6 +78,7 @@ struct EngineVoiceSlot {
     bool active_in_mix;
     bool is_stock_mirror;
     bool has_prev_pos;
+    bool has_received_update;
     uint32_t generation;
     uint32_t profile_index;
     uintptr_t stock_machine_key;
@@ -961,13 +962,20 @@ struct EngineVoicePool {
             ? static_cast<dt_eng::ContactKind>(in.contact_kind)
             : dt_eng::ContactKind::Auto;
 
+        const bool first_update = !v.has_received_update;
+        v.has_received_update = true;
         if (in.running_hint) {
             if (!v.sim.running && !v.sim.cranking && !ctrl.trig_ignition) {
                 v.sim.running = true;
                 v.sim.rpm = dt_eng::maxf(v.sim.rpm, v.sim.cfg.idle_rpm);
             }
         } else if (!ctrl.trig_ignition && !ctrl.auto_start_on_throttle) {
-            if (v.sim.running || v.sim.cranking) {
+            if (first_update) {
+                // First update reports a cold/off vehicle: initialize cleanly at 0 RPM & silent
+                // instead of coasting down from acquire_voice()'s default idle RPM.
+                v.sim.reset(false);
+                v.mixer.crank_env = 0.0f;
+            } else if (v.sim.running || v.sim.cranking) {
                 v.sim.running = false;
                 v.sim.cranking = false;
                 v.sim.crank_timer = 0.0f;
@@ -977,6 +985,9 @@ struct EngineVoicePool {
         // Keep per-voice mixer unattenuated so mix_pcm16_stereo applies uniform 1/d^2 rolloff ONCE across loops & one-shots.
         v.sim.listener_dist_m = 0.0f;
         v.sim.step(dt, ctrl);
+        if (!v.sim.running && !v.sim.cranking && v.sim.rpm < 1.0f) {
+            v.sim.rpm = 0.0f;
+        }
 
         if (dt_eng::isfinite_f(in.override_rpm) && in.override_rpm > 1.0f && (v.sim.running || in.running_hint)) {
             v.sim.rpm = dt_eng::clampf(in.override_rpm, v.sim.cfg.idle_rpm * 0.6f, v.sim.cfg.redline_rpm * 1.08f);
