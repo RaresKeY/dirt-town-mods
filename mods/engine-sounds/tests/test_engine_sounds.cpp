@@ -1,6 +1,7 @@
 // Host-side C++20 ASan+UBSan unit & stress test suite for Dirt Town Engine Sounds Mod.
 
 #include "../src/engine_voice_pool.h"
+#include "../src/stock_fallback.h"
 
 #include <algorithm>
 #include <atomic>
@@ -803,6 +804,375 @@ int main() {
         for (uint32_t f = 0u; f < 1024u; ++f) assert(fl[f] == 0.0f && fr[f] == 0.0f);
         cust.release_voice(hc);
         std::printf("[PASS] Custom-only pool & mix_float_stereo verified (peak=%.4f)\n", fpk);
+    }
+
+    // 18) Replace Stock readiness gating, stock fallback, live drop-out/recovery, mode switches,
+    //     bounded-rate logging, SDL3 window events & concurrent lock-free safety
+    {
+        // 18a) SDL3 window event classification: RESIZED (0x206) must NEVER trigger minimize mute!
+        {
+            bool min = false;
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowShown, min);
+            assert(!min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowFocusGained, min);
+            assert(!min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowResized, min);
+            assert(!min); // Regression check: 0x206 is RESIZED, NOT MINIMIZED!
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized, min);
+            assert(min);  // 0x209 is true SDL_EVENT_WINDOW_MINIMIZED
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(0x208u /* METAL_VIEW_RESIZED */, min);
+            assert(min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowRestored, min);
+            assert(!min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized, min);
+            assert(min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowMaximized, min);
+            assert(!min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowMinimized, min);
+            assert(min);
+            min = dt_eng_fallback::update_window_minimized_from_sdl_event(dt_eng_fallback::kSdlEventWindowFocusGained, min);
+            assert(!min);
+            std::printf("[PASS] SDL3 window minimize/restore event classification verified (0x206 RESIZED != 0x209 MINIMIZED)\n");
+        }
+
+        // 18b) Bounded-rate failure & recovery log gate (no spam on repeated failures)
+        {
+            dt_eng_fallback::BoundedLogGate gate{};
+            gate.reset(1800u, 5u);
+            assert(gate.allow_failure(dt_eng_fallback::kOutOpenFailed, 10u));
+            for (uint32_t t = 11u; t < 1809u; ++t) {
+                assert(!gate.allow_failure(dt_eng_fallback::kOutOpenFailed, t));
+            }
+            // Different stage transitions immediately
+            assert(gate.allow_failure(dt_eng_fallback::kOutResumeFailed, 100u));
+            // Same stage suppressed until cooldown
+            assert(!gate.allow_failure(dt_eng_fallback::kOutResumeFailed, 500u));
+            // Cooldown elapsed -> allowed once
+            assert(gate.allow_failure(dt_eng_fallback::kOutResumeFailed, 1900u));
+            // Recovery emits once then suppresses repeat recovery notifications
+            assert(gate.notify_recovered(1950u));
+            assert(!gate.notify_recovered(1951u));
+            // New failure after recovery logs immediately (emit #5 = session cap)
+            assert(gate.allow_failure(dt_eng_fallback::kOutStalled, 2000u));
+            // Session cap reached -> further failures & recoveries suppressed
+            assert(!gate.allow_failure(dt_eng_fallback::kOutPutFailed, 5000u));
+            assert(!gate.notify_recovered(6000u));
+            assert(gate.total_emitted == 5u);
+            std::printf("[PASS] Bounded-rate failure & recovery logging guard verified\n");
+        }
+
+        // 18c) Per-voice readiness gating across Loading, Failed, Missing mirror, Culled mirror,
+        //      SDL stream failures/stalls, full readiness, live drop-out/recovery & mode switches
+        {
+            static dt_eng_mod::EngineVoicePool fb_pool{};
+            fb_pool.init_builtin_profiles();
+            fb_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+
+            dt_eng_fallback::StockReadinessTable readiness{};
+            dt_eng_fallback::StockMixAttenuator atten{};
+            dt_eng_fallback::SdlOutputHealth health{};
+            readiness.clear_all();
+            atten.reset();
+            health.reset();
+
+            const uintptr_t kKeyHauler = 0x100100u;
+            const uintptr_t kKeyDozer  = 0x100200u;
+            const uintptr_t kKeyTruck  = 0x100300u;
+
+            const auto run_mix_blocks = [&](uint32_t mode, const uintptr_t* keys, uint32_t count,
+                                            uint32_t matched_mask, int blocks,
+                                            float* out_sample_scales, float* out_cab_scales) {
+                for (int b = 0; b < blocks; ++b) {
+                    atten.begin_block(mode, readiness, keys, count, matched_mask, 32);
+                    for (int s = 0; s < 32; ++s) {
+                        for (uint32_t i = 0u; i < count; ++i) {
+                            float smp = 1.0f, cab_a = 1.0f, cab_b = 1.0f;
+                            atten.apply_to_voice_sample(i, smp, cab_a, cab_b);
+                            assert(std::fabs(smp - cab_a) < 1e-6f && std::fabs(smp - cab_b) < 1e-6f);
+                            if (b == blocks - 1 && s == 31) {
+                                out_sample_scales[i] = smp;
+                                out_cab_scales[i] = cab_a;
+                            }
+                        }
+                    }
+                    atten.end_block();
+                }
+            };
+
+            const auto publish_from_mirrors = [&](const uint32_t handles[3], const uintptr_t keys[3], uint32_t n) {
+                const bool out_ok = (fb_pool.settings.stock_mode != DT_ENG_STOCK_CUSTOM_ONLY)
+                    && !fb_pool.settings.muted
+                    && !fb_pool.runtime_muted
+                    && fb_pool.has_active_output()
+                    && health.is_producing_audio();
+                if (!out_ok) {
+                    readiness.clear_all();
+                    return;
+                }
+                uintptr_t rkeys[dt_eng_fallback::kMaxStockVoices]{};
+                uint32_t rmask = 0u;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    if (dt_eng_fallback::is_mirror_voice_playable(fb_pool, handles[i], keys[i])) {
+                        rkeys[i] = keys[i];
+                        rmask |= (1u << i);
+                    }
+                }
+                readiness.publish(out_ok, rkeys, rmask);
+            };
+
+            DtEngineVoiceInput vi{};
+            vi.dt = 1.0f / 60.0f;
+            vi.throttle = 0.55f;
+            vi.external_load = 0.35f;
+            vi.override_speed_mps = -1.0f;
+            vi.gear_mode = 2u;
+            vi.running_hint = 1u;
+            vi.active = 1u;
+            vi.cab_camera = 1u;
+
+            const int32_t hauler_idx = fb_pool.find_profile_index("hauler_diesel");
+            const int32_t dozer_idx  = fb_pool.find_profile_index("dozer_diesel");
+            assert(hauler_idx >= 0 && dozer_idx >= 0);
+
+            // Queue hauler bank (Loading) and acquire mirror voice for hauler; dozer has Failed bank; truck has NO mirror!
+            assert(fb_pool.request_profile_bank_load(static_cast<uint32_t>(hauler_idx)));
+            assert(fb_pool.profile_bank_state(static_cast<uint32_t>(hauler_idx)) == dt_eng_mod::kBankLoading);
+            assert(fb_pool.request_profile_bank_load(static_cast<uint32_t>(dozer_idx)));
+            assert(fb_pool.pop_next_bank_request() == hauler_idx);
+            assert(fb_pool.pop_next_bank_request() == dozer_idx);
+            fb_pool.publish_bank_load_result(static_cast<uint32_t>(dozer_idx), false);
+            assert(fb_pool.profile_bank_state(static_cast<uint32_t>(dozer_idx)) == dt_eng_mod::kBankFailed);
+
+            const uint32_t h_hauler = fb_pool.acquire_voice("hauler_diesel", true, kKeyHauler);
+            const uint32_t h_dozer  = fb_pool.acquire_voice("dozer_diesel", true, kKeyDozer);
+            assert(h_hauler != 0u && h_dozer != 0u);
+            const uint32_t mirror_handles[3] = {h_hauler, h_dozer, 0u}; // truck mirror intentionally missing!
+            const uintptr_t stock_keys[3]    = {kKeyHauler, kKeyDozer, kKeyTruck};
+
+            for (int k = 0; k < 10; ++k) {
+                fb_pool.update_voice(h_hauler, vi);
+                fb_pool.update_voice(h_dozer, vi);
+            }
+            int16_t spcm[2048]{};
+            fb_pool.mix_pcm16_stereo(spcm, 1024u);
+
+            // Case 1: Bank still Loading / Failed / Missing mirror -> Replace Stock MUST preserve stock (1.0)!
+            health.on_stream_opened();
+            assert(health.observe_queued_before_push(0, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(20480, 20480);
+            assert(!health.is_producing_audio()); // Drain not observed yet!
+            assert(health.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(24576, 8192);
+            assert(health.is_producing_audio());
+
+            assert(!dt_eng_fallback::is_mirror_voice_playable(fb_pool, h_hauler, kKeyHauler)); // Loading!
+            assert(!dt_eng_fallback::is_mirror_voice_playable(fb_pool, h_dozer, kKeyDozer));   // Failed!
+            assert(!dt_eng_fallback::is_mirror_voice_playable(fb_pool, 0u, kKeyTruck));        // Missing mirror!
+
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            float ssc[3]{}, csc[3]{};
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && csc[0] == 1.0f); // Hauler bank Loading -> preserved
+            assert(ssc[1] == 1.0f && csc[1] == 1.0f); // Dozer bank Failed -> preserved
+            assert(ssc[2] == 1.0f && csc[2] == 1.0f); // Truck mirror missing -> preserved
+
+            // Case 2: Hauler bank finishes loading, BUT SDL stream fails to open / resume -> STILL preserves stock!
+            fb_pool.profiles[hauler_idx].bank = pool.profiles[hauler_idx].bank;
+            fb_pool.publish_bank_load_result(static_cast<uint32_t>(hauler_idx), true);
+            for (int k = 0; k < 10; ++k) fb_pool.update_voice(h_hauler, vi);
+            fb_pool.mix_pcm16_stereo(spcm, 1024u);
+            int rep_peak = 0;
+            for (int16_t s : spcm) rep_peak = std::max(rep_peak, std::abs(static_cast<int>(s)));
+            assert(rep_peak > 300); // Replacement audio is actually generated!
+            assert(dt_eng_fallback::is_mirror_voice_playable(fb_pool, h_hauler, kKeyHauler));
+
+            // Simulate SDL open failure -> output not producing -> stock preserved!
+            health.on_failure(dt_eng_fallback::kOutOpenFailed);
+            assert(!health.is_producing_audio());
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+
+            // Simulate SDL resume failure -> stock preserved!
+            health.on_failure(dt_eng_fallback::kOutResumeFailed);
+            assert(!health.is_producing_audio());
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+
+            // Simulate SDL open+resume ok, pushed frame 1, NOT yet draining -> STILL preserves stock!
+            health.on_stream_opened();
+            assert(health.observe_queued_before_push(0, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(20480, 20480);
+            assert(!health.is_producing_audio());
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+
+            // Case 3: SDL drains -> Hauler is fully ready (0.0f), while Dozer (Failed bank) & Truck (missing mirror) stay 1.0f!
+            assert(health.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(24576, 8192);
+            assert(health.is_producing_audio());
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            // Smooth ramp: after 1 block (32 samples) hauler is mid-ramp (no abrupt 1.0 -> 0.0 click!)
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 1, ssc, csc);
+            assert(ssc[0] < 0.95f && ssc[0] > 0.70f);
+            assert(ssc[1] == 1.0f && ssc[2] == 1.0f);
+            // After 10 blocks (320 samples > 288 ramp) hauler reaches exact 0.0f (zero stock & cab bleed)!
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 10, ssc, csc);
+            assert(ssc[0] == 0.0f && csc[0] == 0.0f);
+            assert(ssc[1] == 1.0f && csc[1] == 1.0f);
+            assert(ssc[2] == 1.0f && csc[2] == 1.0f);
+
+            // Case 4: Live mode switches Replace (0.0) -> Blend (0.55 ready / 1.0 unready) -> Off (1.0) -> Replace (0.0)
+            fb_pool.settings.stock_mode = DT_ENG_STOCK_BLEND;
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_BLEND, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(std::fabs(ssc[0] - 0.55f) < 1e-5f && std::fabs(csc[0] - 0.55f) < 1e-5f);
+            assert(ssc[1] == 1.0f && ssc[2] == 1.0f); // Unready voices preserve 100% stock in Blend too!
+
+            fb_pool.settings.stock_mode = DT_ENG_STOCK_CUSTOM_ONLY;
+            readiness.clear_all();
+            run_mix_blocks(DT_ENG_STOCK_CUSTOM_ONLY, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+            assert(!atten.has_any_attenuated());
+
+            fb_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 0.0f && ssc[1] == 1.0f && ssc[2] == 1.0f);
+
+            // Case 5: AudioVoice vector reorder preserves cur_scale by Machine* key; new vehicle starts at 1.0f!
+            const uintptr_t shifted_keys[3] = {kKeyDozer, kKeyHauler, 0x999900u};
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, shifted_keys, 3u, 0x7u, 1, ssc, csc);
+            assert(ssc[0] == 1.0f); // Dozer moved to slot 0: stays 1.0f (did NOT inherit old slot 0's 0.0f!)
+            assert(ssc[1] == 0.0f); // Hauler moved to slot 1: stays 0.0f seamlessly (no stock blip!)
+            assert(ssc[2] == 1.0f); // Brand-new unready machine in slot 2: starts at 1.0f!
+
+            // Restore original ordering for drop-out tests
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 1, ssc, csc);
+            assert(ssc[0] == 0.0f);
+
+            // Case 6: Live drop-out mid-play (SDL push error, get_queued < 0, muted) -> restores stock cleanly, then recovers!
+            assert(health.observe_queued_before_push(-1, 1.0f / 60.0f) == dt_eng_fallback::kOutGetQueuedFailed);
+            health.on_failure(dt_eng_fallback::kOutPutFailed);
+            readiness.clear_all();
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && csc[0] == 1.0f);
+
+            // Stream recovers: opens, resumes, pushes, drains -> Replace re-engages!
+            health.on_stream_opened();
+            assert(health.observe_queued_before_push(0, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(20480, 20480);
+            assert(health.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(24576, 8192);
+            assert(health.is_producing_audio());
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 0.0f && csc[0] == 0.0f);
+
+            // Runtime or user mute clears readiness so stock audio is never suppressed while muted
+            fb_pool.runtime_muted = true;
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && csc[0] == 1.0f);
+            fb_pool.runtime_muted = false;
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 0.0f && csc[0] == 0.0f);
+
+            // Culled mirror voice (beyond closest-12 mix budget) is NOT marked playable -> stock preserved!
+            {
+                std::vector<uint32_t> crowd;
+                for (uint32_t c = 0u; c < dt_eng_mod::kMaxMixedVoices; ++c) {
+                    uint32_t hc = fb_pool.acquire_voice("hauler_diesel", true, static_cast<uintptr_t>(0x200000u + c * 0x10u));
+                    assert(hc != 0u);
+                    crowd.push_back(hc);
+                    DtEngineVoiceInput ci = vi;
+                    ci.cab_camera = 0u;
+                    ci.world_pos[0] = 2.0f + static_cast<float>(c);
+                    for (int k = 0; k < 5; ++k) fb_pool.update_voice(hc, ci);
+                }
+                const uintptr_t kKeyFar = 0x20FF00u;
+                uint32_t h_far = fb_pool.acquire_voice("hauler_diesel", true, kKeyFar);
+                assert(h_far != 0u);
+                DtEngineVoiceInput fi = vi;
+                fi.cab_camera = 0u;
+                fi.world_pos[0] = 95.0f; // Further than all 12 closer voices -> culled from top-12 mix!
+                for (int k = 0; k < 5; ++k) fb_pool.update_voice(h_far, fi);
+                fb_pool.mix_pcm16_stereo(spcm, 1024u);
+                assert(!dt_eng_fallback::is_mirror_voice_playable(fb_pool, h_far, kKeyFar));
+                fb_pool.release_voice(h_far);
+                for (uint32_t hc : crowd) fb_pool.release_voice(hc);
+                // Re-mix original hauler back into active_in_mix
+                fb_pool.update_voice(h_hauler, vi);
+                fb_pool.mix_pcm16_stereo(spcm, 1024u);
+                assert(dt_eng_fallback::is_mirror_voice_playable(fb_pool, h_hauler, kKeyHauler));
+            }
+
+            // Case 7: Silent SDL stall mid-play (queued stuck at 24576 for >= 0.50s) -> detected & stock restored!
+            dt_eng_fallback::OutputFailStage st_rc = dt_eng_fallback::kOutOk;
+            for (int f = 0; f < 35; ++f) {
+                st_rc = health.observe_queued_before_push(24576, 1.0f / 60.0f);
+                if (st_rc != dt_eng_fallback::kOutOk) break;
+                health.record_after_push(24576, 0);
+            }
+            assert(st_rc == dt_eng_fallback::kOutStalled);
+            health.on_failure(st_rc);
+            readiness.clear_all();
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 1.0f && csc[0] == 1.0f);
+
+            // Case 8: Audio-thread stale-pump watchdog (main thread stops publishing for > 500 ms -> auto-restores stock!)
+            health.on_stream_opened();
+            assert(health.observe_queued_before_push(0, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(20480, 20480);
+            assert(health.observe_queued_before_push(16384, 1.0f / 60.0f) == dt_eng_fallback::kOutOk);
+            health.record_after_push(24576, 8192);
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 0.0f);
+            // Advance 800 blocks * 32 frames = 25600 frames (> 24000 watchdog) with ZERO publish() calls!
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 800, ssc, csc);
+            assert(ssc[0] == 1.0f && csc[0] == 1.0f);
+            // Fresh main-thread publish immediately re-engages Replace Stock!
+            publish_from_mirrors(mirror_handles, stock_keys, 3u);
+            run_mix_blocks(DT_ENG_STOCK_REPLACE, stock_keys, 3u, 0x7u, 12, ssc, csc);
+            assert(ssc[0] == 0.0f && csc[0] == 0.0f);
+
+            // Case 9: Concurrent main-thread writer & audio-thread reader stress test (ASan+UBSan race check)
+            {
+                std::atomic<bool> stop_reader{false};
+                std::thread audio_reader([&]() {
+                    dt_eng_fallback::StockMixAttenuator local_atten{};
+                    local_atten.reset();
+                    while (!stop_reader.load(std::memory_order_acquire)) {
+                        local_atten.begin_block(DT_ENG_STOCK_REPLACE, readiness, stock_keys, 3u, 0x7u, 32);
+                        for (int s = 0; s < 32; ++s) {
+                            float smp = 0.5f, ca = 0.25f, cb = -0.25f;
+                            local_atten.apply_to_voice_sample(0u, smp, ca, cb);
+                            assert(std::isfinite(smp) && smp >= 0.0f && smp <= 0.5f + 1e-6f);
+                        }
+                        local_atten.end_block();
+                    }
+                });
+                for (int iter = 0; iter < 2000; ++iter) {
+                    if ((iter & 1) == 0) {
+                        publish_from_mirrors(mirror_handles, stock_keys, 3u);
+                    } else {
+                        readiness.clear_all();
+                    }
+                }
+                stop_reader.store(true, std::memory_order_release);
+                audio_reader.join();
+            }
+
+            fb_pool.release_voice(h_hauler);
+            fb_pool.release_voice(h_dozer);
+            std::printf("[PASS] Replace Stock per-voice & SDL output readiness gating, fallback, recovery & lock-free stress verified\n");
+        }
     }
 
     std::printf("ALL ENGINE SOUNDS MOD UNIT & 40-VOICE STEREO STRESS TESTS PASSED! (mix_peak=%d dist35m_peak=%d)\n", peak, dist_peak);
