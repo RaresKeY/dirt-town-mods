@@ -7,6 +7,7 @@
  * qh400-helicopter, engine-sounds, core-optimizations, tow-optimization, dlss/fsr, and materials!
  */
 
+#include "dt_controls_ui_api.h"
 #include "dt_engine_sounds_api.h"
 #include "dt_heavy_shaders_api.h"
 #include "dt_mod_api.h"
@@ -15,7 +16,10 @@
 #include "dt_vehicle_opt_api.h"
 #include "engine_voice_pool.h"
 #include "vf_avatar_safety.h"
+#include "vf_bindings.h"
 #include "vf_camera.h"
+#include "vf_controls_ui.h"
+#include "vf_grade_grid.h"
 #include "vf_hud.h"
 #include "vf_input_map.h"
 #include "vf_lights.h"
@@ -93,7 +97,18 @@ __declspec(dllimport) void* __stdcall GetModuleHandleA(const char*);
 
 } // extern "C"
 
+struct VfPlaceTag {};
+inline void* operator new(size_t, VfPlaceTag, void* p) noexcept { return p; }
+inline void operator delete(void*, VfPlaceTag, void*) noexcept {}
+
 namespace {
+
+template <typename T>
+struct BssStorage {
+    alignas(T) uint8_t bytes[sizeof(T)];
+    T& get() { return *reinterpret_cast<T*>(bytes); }
+    __attribute__((noinline)) void construct() { ::new (VfPlaceTag{}, bytes) T(); }
+};
 
 #ifdef _WIN32
 #define WIN_ABI
@@ -249,6 +264,31 @@ struct VehicleFrameworkBuildTable {
     uint32_t cut_tree_roots_through;
     uint32_t split_buck_log;
     uint32_t remove_whole_log;
+    /* 16-player remote seated avatar posing */
+    uint32_t off_world_machine_active;
+    /* Native Settings -> Controls -> EDIT (shared "dt.controls_ui" v1 coexistence) */
+    uint32_t controls_panel_site;
+    uint32_t controls_panel_target;
+    uint32_t controls_showing_begin_site;
+    uint32_t controls_showing_end_site;
+    uint32_t controls_before_filter_site;
+    uint32_t controls_scroll_end_site;
+    uint32_t controls_scroll_end_target;
+    uint32_t controls_auto_showing_site;
+    uint32_t controls_auto_showing_target;
+    uint32_t controls_reset_confirm_site;
+    uint32_t controls_reset_confirm_target;
+    /* Wave 4 Blueprint / Laser Grade-Grid Follow */
+    uint32_t world_sample_grade_area;
+    uint32_t off_world_grade_areas;
+    uint32_t off_world_grade_surfaces;
+    uint32_t off_world_grade_revision;
+    uint32_t off_world_grade_cfg;
+    uint32_t off_world_on_grade_tol;
+    /* Wave 4 3-Cascade CSM Shadow Casting */
+    uint32_t shadow_mesh_draw_target;
+    uint32_t main_shadow_draw_site;
+    uint32_t cab_shadow_draw_site;
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -287,6 +327,11 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x1697DE0u, 0x16981A0u, 0x169AEB0u, 0x169B400u, 0x16ECA50u,
     0xC286CDu, 0xC07F20u, 0x8F98u, 0x9000u,
     0x10860u, 0x10728u, 0x11CD120u, 0x11CDBC0u, 0x11BFA20u, 0x11BED40u,
+    0x15508u,
+    0x1251010u, 0x1245410u, 0x12459ABu, 0x1245A40u, 0x1245E3Au,
+    0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u, 0x1251740u, 0x19550u,
+    0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
+    0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -325,6 +370,11 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x1624AA0u, 0x1624E60u, 0x1627B70u, 0x16280C0u, 0x1679710u,
     0xBE1E4Fu, 0xBC2680u, 0x8F30u, 0x8F90u,
     0x106C0u, 0x10588u, 0x116DEC0u, 0x116E960u, 0x1160AC0u, 0x115FE40u,
+    0x15288u,
+    0x11E68D0u, 0x11DAE20u, 0x11DB3BEu, 0x11DB458u, 0x11DB85Cu,
+    0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u, 0x11E7028u, 0x19520u,
+    0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
+    0xBBD230u, 0xBE376Au, 0xBE7819u,
 };
 
 struct DtCamera {
@@ -334,7 +384,7 @@ struct DtCamera {
 
 struct StockPath { const char* data; size_t length; };
 struct StdVecU8 { const uint8_t* begin; const uint8_t* end; const uint8_t* cap; };
-struct UiVec2 { float x; float y; };
+using UiVec2 = dt_vf::VfUiVec2;
 
 template <typename T>
 struct DtRawVec { T* begin; T* end; T* cap; };
@@ -473,8 +523,21 @@ using UiInvisibleButtonFn = bool (WIN_ABI *)(const char*, const UiVec2&, int);
 using UiIsItemHoveredFn = bool (WIN_ABI *)(int);
 using SdlGetGamepadsFn = uint32_t* (WIN_ABI *)(int*);
 using SdlOpenGamepadFn = void* (WIN_ABI *)(uint32_t);
+using SdlCloseGamepadFn = void (WIN_ABI *)(void*);
 using SdlGetGamepadAxisFn = int16_t (WIN_ABI *)(void*, int);
 using SdlGetGamepadButtonFn = bool (WIN_ABI *)(void*, int);
+using ControlsPanelFn = uint64_t (WIN_ABI *)(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+using ControlsScrollEndFn = void (WIN_ABI *)(void*);
+using ControlsAutoShowingFn = int32_t (WIN_ABI *)(void*);
+using ControlsResetConfirmFn = void (WIN_ABI *)(void*);
+using UiBeginComboFn = bool (WIN_ABI *)(const char*, const char*, int);
+using UiEndComboFn = void (WIN_ABI *)();
+using UiSelectableFn = bool (WIN_ABI *)(const char*, bool, int, const UiVec2&);
+using UiPushIdFn = void (WIN_ABI *)(const char*);
+using UiPopIdFn = void (WIN_ABI *)();
+using MeshDrawFn = void (WIN_ABI *)(void* renderer, void* cmd, void* pass, void* world,
+                                    const float* light_vp, const double* cam_pos,
+                                    uint64_t is_shadow, float max_dist, void* stats, uint64_t allow_coarse);
 using PhysNpqCastRayFn = bool (WIN_ABI *)(void*, const JphRRayCast*, JphRayCastResult*, const void*, const void*, const void*);
 using PhysRaycastFn = bool (WIN_ABI *)(void*, const double[4], const float[4], float, double[4], float[4]);
 using GroundReadCellFn = const GroundCell* (WIN_ABI *)(void*, uint32_t);
@@ -540,10 +603,26 @@ void* g_orig_avatar_draw_prep = nullptr;
 void* g_orig_avatar_tool_draw_prep = nullptr;
 void* g_orig_avatar_pose_prep = nullptr;
 void* g_orig_avatar_world_step = nullptr;
-void* g_vf_pose_machine_override = nullptr;
-MachineGetSeatPoseFn g_orig_machine_get_seat_pose = nullptr;
-void** g_vf_orig_machine_vtable = nullptr;
-void* g_vf_machine_vtable[64]{};
+constexpr uint32_t kMaxSeatedVfCrew = dt_vf::kMaxActiveVehicles * dt_vf::kMaxSeatsPerVehicle;
+struct VfSeatedCrewEntry {
+    void* walker;
+    uint32_t veh_slot;
+    int32_t seat_idx;
+    int32_t player_slot;
+    uint32_t machine_idx;
+    bool is_local;
+    int32_t saved_riding;
+    uint8_t saved_active;
+    bool active_patched;
+    void** orig_vtable;
+    bool vt_patched;
+};
+VfSeatedCrewEntry g_active_pose_crew[kMaxSeatedVfCrew]{};
+uint32_t g_active_pose_crew_count = 0u;
+VfSeatedCrewEntry g_draw_prep_crew[kMaxSeatedVfCrew]{};
+void** g_vf_pose_orig_vtable[2]{};
+MachineGetSeatPoseFn g_orig_machine_get_seat_pose_slot[2]{};
+void* g_vf_pose_shadow_vtable[2][97]{};
 using WalkerVtableStepFn = void(WIN_ABI*)(void* self, void* physics, float dt, const void* input);
 void* g_vf_walker_vtable_buf[97]{}; /* [0] = RTTI CompleteObjectLocator (orig[-1]), [1..96] = vtable slots */
 void** g_vf_orig_walker_vtable = nullptr;
@@ -555,6 +634,18 @@ void* g_orig_walker_local2 = nullptr;
 void* g_orig_avatar_jolt_active = nullptr;
 void* g_orig_grain_set_tools = nullptr;
 void* g_orig_build_light_clusters = nullptr;
+void* g_orig_main_shadow_draw = nullptr;
+void* g_orig_cab_shadow_draw = nullptr;
+void* g_orig_controls_panel = nullptr;
+void* g_orig_controls_showing_begin = nullptr;
+void* g_orig_controls_showing_end = nullptr;
+void* g_orig_controls_before_filter = nullptr;
+void* g_orig_controls_scroll_end = nullptr;
+void* g_orig_controls_auto_showing = nullptr;
+void* g_orig_controls_reset_confirm = nullptr;
+dt_vf::GradeSampleAreaFn g_world_sample_grade_area = nullptr;
+float g_vf_grade_offset_m = 0.0f;
+dt_vf::GradeSampleResult g_last_grade_sample{};
 GrainSpawnDedupFn g_grain_spawn_dedup = nullptr;
 GrainSpawnRawFn g_grain_spawn_raw = nullptr;
 WakeTreeOnRootsFn g_wake_tree_on_roots = nullptr;
@@ -564,7 +655,8 @@ RemoveWholeLogFn g_remove_whole_log = nullptr;
 dt_vf::DtGrainTool g_grain_tools_scratch[dt_vf::kMaxGrainTools]{};
 uint8_t g_grain_flags_scratch[dt_vf::kMaxGrainTools]{};
 dt_vf::DtClusterLamp g_merged_cluster_lamps[dt_vf::kDtMaxClusterLamps]{};
-dt_vf::DynamicLightCollector g_light_collector{};
+BssStorage<dt_vf::DynamicLightCollector> g_light_collector_store{};
+#define g_light_collector (g_light_collector_store.get())
 dt_vf::ExternalLightBank g_ext_light_bank{};
 uint32_t g_light_frame_stamp = 0u;
 float g_last_night_factor = 0.0f;
@@ -632,7 +724,25 @@ UiAddTextFn g_ui_add_text = nullptr;
 UiCalcTextSizeFn g_ui_calc_text_size = nullptr;
 UiInvisibleButtonFn g_ui_invisible_button = nullptr;
 UiIsItemHoveredFn g_ui_is_item_hovered = nullptr;
+UiSelectableFn g_ui_selectable = nullptr;
+UiPushIdFn g_ui_push_id = nullptr;
+UiPopIdFn g_ui_pop_id = nullptr;
 void* g_ui_gpu_device = nullptr;
+
+// Shared "dt.controls_ui" v1 coordinator + VF Controls UI & rebindable action state (strictly .bss / minimal)
+dt_vf::VfControlsUiCoordinator g_vf_controls_coord{};
+const DtControlsUiApi* g_controls_ui_svc = nullptr;
+dt_vf::VfBindings g_vf_bindings{};
+dt_vf::VfBindings g_vf_default_bindings{};
+BssStorage<dt_vf::VfControlsUiContext> g_vf_ctrl_ui_store{};
+#define g_vf_ctrl_ui (g_vf_ctrl_ui_store.get())
+dt_vf::VfControlsImGuiApi g_vf_ctrl_imgui{};
+uint64_t g_ui_frame_seq = 0u;
+uint64_t g_controls_panel_frame = 0u;
+uint64_t g_latched_action_mask = 0ull;
+bool g_prev_kbd_state[512]{};
+uint32_t g_live_mouse_mask = 0u;
+uint32_t g_prev_mouse_mask = 0u;
 
 struct UiCardTexSlot {
     void* tex = nullptr;
@@ -654,7 +764,6 @@ const float* g_render_interp_alpha = nullptr;
 const float* g_fixed_dt = nullptr;
 bool g_last_paused = false;
 bool g_last_menu_open = false;
-uint32_t g_latched_key_edges = 0u;
 uint32_t g_on_foot_stable_ticks = 0u;
 bool g_poses_updated_this_frame = false;
 float g_last_pose_alpha = 1.0f;
@@ -672,30 +781,6 @@ uint32_t g_skid_cue_cached_gen = 0xFFFFFFFFu;
 uint32_t g_buggy_cue_cached_gen = 0xFFFFFFFFu;
 uint32_t g_tx240_cue_cached_gen = 0xFFFFFFFFu;
 
-enum VfKeyEdgeBit : uint32_t {
-    kEdgeF     = 1u << 0,
-    kEdgeQ     = 1u << 1,
-    kEdgeC     = 1u << 2,
-    kEdgeV     = 1u << 3,
-    kEdgeB     = 1u << 4,
-    kEdgeO     = 1u << 5,
-    kEdgeP     = 1u << 6,
-    kEdgeK     = 1u << 7,
-    kEdgeN     = 1u << 8,
-    kEdgeJ     = 1u << 9,
-    kEdgeI     = 1u << 10,
-    kEdgeL     = 1u << 11,
-    kEdgeM     = 1u << 12,
-    kEdgeShift = 1u << 13,
-    kEdge1     = 1u << 14,
-    kEdge2     = 1u << 15,
-    kEdge3     = 1u << 16,
-    kEdgeSpace = 1u << 17,
-    kEdgeH     = 1u << 18,
-    kEdgeG     = 1u << 19,
-    kEdgeT     = 1u << 20,
-};
-
 float read_engine_interp_alpha() {
     if (!g_render_interp_alpha) return 1.0f;
     const float a = *g_render_interp_alpha;
@@ -707,6 +792,7 @@ float read_engine_fixed_dt() {
     const float dt = *g_fixed_dt;
     return (dt_vf::isfinite_f(dt) && dt > 0.001f && dt < 0.1f) ? dt : (1.0f / 60.0f);
 }
+
 SdlOpenAudioStreamFn g_sdl_open_audio = nullptr;
 SdlPutAudioDataFn g_sdl_put_audio = nullptr;
 SdlResumeAudioFn g_sdl_resume_audio = nullptr;
@@ -715,10 +801,18 @@ SdlClearAudioFn g_sdl_clear_audio = nullptr;
 SdlDestroyAudioFn g_sdl_destroy_audio = nullptr;
 SdlGetGamepadsFn g_sdl_get_gamepads = nullptr;
 SdlOpenGamepadFn g_sdl_open_gamepad = nullptr;
+SdlCloseGamepadFn g_sdl_close_gamepad = nullptr;
 SdlGetGamepadAxisFn g_sdl_get_gamepad_axis = nullptr;
 SdlGetGamepadButtonFn g_sdl_get_gamepad_button = nullptr;
 void* g_sdl_gamepad = nullptr;
 uint32_t g_gamepad_scan_ticks = 0u;
+
+void close_sdl_gamepad() {
+    if (g_sdl_gamepad) {
+        if (g_sdl_close_gamepad) g_sdl_close_gamepad(g_sdl_gamepad);
+        g_sdl_gamepad = nullptr;
+    }
+}
 PhysNpqCastRayFn g_phys_npq_cast_ray = nullptr;
 PhysRaycastFn g_phys_raycast = nullptr;
 GroundReadCellFn g_ground_read_cell = nullptr;
@@ -727,11 +821,15 @@ WorldOnGroundModifiedFn g_world_on_ground_modified = nullptr;
 GroundCellSetCompactFn g_ground_cell_set_compact = nullptr;
 WorldDepositCircleFn g_world_deposit_circle = nullptr;
 
-// Large runtime state kept in .bss (Win64 stack frames must stay < 4 KiB)
+// Large runtime state kept in .bss (Win64 stack frames must stay < 4 KiB; non-zero default
+// structs use BssStorage + placement-new in dt_mod_init so they occupy 0 bytes in .data on disk)
 dt_vf::VehicleFrameworkWorld g_vf{};
 dt_vf_gpu::VehicleFrameworkRenderer g_vf_renderer{};
-dt_vf_audio::VehicleSfxMixer g_vf_sfx{};
-dt_eng_mod::EngineVoicePool g_vf_engine_pool{};
+BssStorage<dt_vf_audio::VehicleSfxMixer> g_vf_sfx_store{};
+BssStorage<dt_eng_mod::EngineVoicePool> g_vf_engine_pool_store{};
+bool g_bss_objects_constructed = false;
+#define g_vf_sfx (g_vf_sfx_store.get())
+#define g_vf_engine_pool (g_vf_engine_pool_store.get())
 float g_audio_mix_l[1024]{};
 float g_audio_mix_r[1024]{};
 int16_t g_sfx_mix_buf[2048]{}; // 1024 stereo frames (2048 int16 samples @ 48 kHz)
@@ -746,7 +844,7 @@ uint32_t g_eng_volume_pct = 90u;
 bool g_eng_muted = false;
 uint8_t g_skid_layout_pref = 0u; // Persisted SkidControlLayout (0..4)
 bool g_window_minimized = false;
-char g_sfx_toml_tmp[512]{};
+char g_sfx_toml_tmp[16384]{};
 bool g_logged_first_vf_render = false;
 dt_vf::VfSaveSnapshot g_save_snap{};
 uint8_t g_save_io_buf[dt_vf::kVfSaveIoBufCap]{};
@@ -800,7 +898,6 @@ char g_ui_btn[96]{};
 char g_hud_line0[160]{};
 dt_vf::VfHudViewModel g_hud_vm{};
 dt_vf::GamepadRawState g_pad_prev{};
-bool g_key_h_was_down = false;
 bool g_hud_show_controls = true;
 bool g_last_input_was_gamepad = false;
 char g_toast_msg[128]{};
@@ -819,26 +916,7 @@ void* g_local_avatar_ptr = nullptr;
 uint32_t g_local_avatar_jolt_id = 0xFFFFFFFFu;
 bool g_in_local_vf_avatar_step = false;
 float g_dismount_cooldown_s = 0.0f;
-bool g_key_f_was_down = false;
-bool g_key_q_was_down = false;
-bool g_key_c_was_down = false;
-bool g_key_v_was_down = false;
-bool g_key_b_was_down = false;
-bool g_key_o_was_down = false;
-bool g_key_p_was_down = false;
-bool g_key_k_was_down = false;
-bool g_key_n_was_down = false;
-bool g_key_j_was_down = false;
-bool g_key_i_was_down = false;
-bool g_key_l_was_down = false;
-bool g_key_m_was_down = false;
-bool g_key_shift_was_down = false;
-bool g_key_1_was_down = false;
-bool g_key_2_was_down = false;
-bool g_key_3_was_down = false;
-bool g_key_spc_was_down = false;
-bool g_key_g_was_down = false;
-bool g_key_t_was_down = false;
+uint32_t g_selected_paint_veh_slot = 0u;
 // Mouse orbit / cab free-look / FarmSimMouse state (canonical Dirt Town convention via vf_camera.h)
 float g_mouse_dx_accum = 0.0f;
 float g_mouse_dy_accum = 0.0f;
@@ -2112,7 +2190,12 @@ void apply_live_chain_solver_forces(void* world) {
                 }
                 if (tension > v.chain.last_tension_n) {
                     v.chain.last_tension_n = tension;
-                    v.chain.sling_pull_local = basis.mul_transpose(dir);
+                    if (v.blueprint_idx < g_vf.blueprint_count) {
+                        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+                        if (dt_vf::local_anchor_matches_sling_ring(bp.hooks, bp.arrangement, v.pose, {lp[0], lp[1], lp[2]})) {
+                            v.chain.sling_pull_local = basis.mul_transpose(dir);
+                        }
+                    }
                 }
             }
         }
@@ -2287,49 +2370,117 @@ void WIN_ABI hook_avatar_draw_prep(void* world) {
     if (riding_ptr) *riding_ptr = saved_riding;
 }
 
+uint32_t collect_seated_vf_crew(void* world, VfSeatedCrewEntry* out_list, uint32_t max_count, int32_t* out_local_idx) {
+    if (out_local_idx) *out_local_idx = -1;
+    if (!out_list || max_count == 0u || !dt_vf::is_aligned_user_ptr(world) || g_build->off_world_walker_pool == 0u) {
+        return 0u;
+    }
+    const auto* wbytes = static_cast<const uint8_t*>(world);
+    const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
+    const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
+    if (!dt_vf::is_aligned_user_ptr(mbeg) || !dt_vf::is_aligned_user_ptr(mend) || mend <= mbeg) return 0u;
+    const size_t m_count = static_cast<size_t>(mend - mbeg) / sizeof(void*);
+    if (m_count == 0u || m_count > 4096u) return 0u;
+    auto* const m_begin = reinterpret_cast<void* const*>(mbeg);
+
+    const dt_vf::AvatarLookupOffsets off{
+        g_build->off_world_walker_pool,
+        g_build->off_world_slot_table,
+        g_build->off_world_first_walker,
+        g_build->off_world_local_slot,
+        g_build->walker_stride,
+    };
+    const int32_t local_slot = g_vf.local_player_slot;
+    uint32_t count = 0u;
+    for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles && count < max_count; ++vi) {
+        const auto& v = g_vf.vehicles[vi];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        const auto& bp = g_vf.blueprints[v.blueprint_idx];
+        if (bp.is_external_plugin) continue;
+        const uint32_t seat_lim = (bp.arrangement.seat_count > 0u && bp.arrangement.seat_count <= dt_vf::kMaxSeatsPerVehicle)
+            ? bp.arrangement.seat_count : dt_vf::kMaxSeatsPerVehicle;
+        for (uint32_t si = 0u; si < seat_lim && count < max_count; ++si) {
+            const int32_t pslot = v.auth.seat_occupants[si];
+            if (!dt_vf::is_valid_player_slot(pslot)) continue;
+            int32_t m_idx = -1;
+            void* walker = dt_vf::safe_find_avatar_for_slot(world, off, pslot, &m_idx);
+            if (!dt_vf::is_aligned_user_ptr(walker) || m_idx < 0 || static_cast<size_t>(m_idx) >= m_count) continue;
+            if (m_begin[m_idx] != walker) continue;
+            bool dup = false;
+            for (uint32_t k = 0u; k < count; ++k) {
+                if (out_list[k].walker == walker) { dup = true; break; }
+            }
+            if (dup) continue;
+            auto& e = out_list[count];
+            e = VfSeatedCrewEntry{};
+            e.walker = walker;
+            e.veh_slot = vi;
+            e.seat_idx = static_cast<int32_t>(si);
+            e.player_slot = pslot;
+            e.machine_idx = static_cast<uint32_t>(m_idx);
+            e.is_local = (pslot == local_slot);
+            if (e.is_local && out_local_idx) *out_local_idx = static_cast<int32_t>(count);
+            ++count;
+        }
+    }
+    return count;
+}
+
 void WIN_ABI hook_avatar_tool_draw_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_tool_draw_prep);
     const bool hide_av = should_hide_local_avatar_in_seat();
     const bool valid_world = dt_vf::is_aligned_user_ptr(world);
-    void* av = (g_local_driving_vf_builtin && valid_world) ? find_local_avatar(world) : nullptr;
-    int32_t* riding_ptr = dt_vf::is_aligned_user_ptr(av)
-        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding) : nullptr;
-    int32_t* mode_ptr = (g_local_driving_vf_builtin && valid_world)
+    int32_t local_idx = -1;
+    const uint32_t cnt = valid_world ? collect_seated_vf_crew(world, g_draw_prep_crew, kMaxSeatedVfCrew, &local_idx) : 0u;
+    if (cnt == 0u) {
+        if (orig) orig(world);
+        return;
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        auto& e = g_draw_prep_crew[i];
+        auto* rptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding);
+        e.saved_riding = *rptr;
+        if (e.saved_riding < 0) *rptr = static_cast<int32_t>(e.machine_idx);
+    }
+    int32_t* mode_ptr = (local_idx >= 0 && valid_world)
         ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode)
         : nullptr;
-    int32_t saved_riding = -1;
     int32_t saved_mode = 2;
-    if (riding_ptr) {
-        saved_riding = *riding_ptr;
-        if (saved_riding < 0) *riding_ptr = 0;
-    }
     if (mode_ptr) {
         saved_mode = *mode_ptr;
         if (saved_mode == 2) *mode_ptr = 1;
     }
     if (orig) orig(world);
-    if (hide_av && av) {
-        suppress_local_walker_vis(av);
+    if (hide_av && local_idx >= 0) {
+        suppress_local_walker_vis(g_draw_prep_crew[local_idx].walker);
     }
     if (mode_ptr) *mode_ptr = saved_mode;
-    if (riding_ptr) *riding_ptr = saved_riding;
+    for (uint32_t i = cnt; i > 0u; --i) {
+        const auto& e = g_draw_prep_crew[i - 1u];
+        *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding) = e.saved_riding;
+    }
 }
 
 uint8_t WIN_ABI hook_machine_get_seat_pose(void* machine, dt_vf::DtSeatPoseOut* out) {
-    if (g_local_driving_vf_builtin && machine && machine == g_vf_pose_machine_override && out) {
-        const int32_t pslot = g_vf.local_player_slot;
-        for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
-            const auto& v = g_vf.vehicles[i];
-            if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
-            const auto& bp = g_vf.blueprints[v.blueprint_idx];
-            if (bp.is_external_plugin) continue;
-            const int32_t seat_idx = v.auth.find_player_seat(pslot);
-            if (seat_idx < 0) continue;
-            dt_vf::build_vehicle_seat_pose(v, bp, seat_idx, *out);
-            return 1u;
+    if (machine && out) {
+        for (uint32_t i = 0u; i < g_active_pose_crew_count && i < kMaxSeatedVfCrew; ++i) {
+            const auto& e = g_active_pose_crew[i];
+            if (e.walker == machine && e.veh_slot < dt_vf::kMaxActiveVehicles) {
+                const auto& v = g_vf.vehicles[e.veh_slot];
+                if (v.active && v.blueprint_idx < g_vf.blueprint_count) {
+                    dt_vf::build_vehicle_seat_pose(v, g_vf.blueprints[v.blueprint_idx], e.seat_idx, *out);
+                    return 1u;
+                }
+            }
+        }
+        void** cur_vt = *reinterpret_cast<void***>(machine);
+        for (int s = 0; s < 2; ++s) {
+            if (cur_vt == &g_vf_pose_shadow_vtable[s][1] && g_orig_machine_get_seat_pose_slot[s]) {
+                return g_orig_machine_get_seat_pose_slot[s](machine, out);
+            }
         }
     }
-    return g_orig_machine_get_seat_pose ? g_orig_machine_get_seat_pose(machine, out) : 0u;
+    return g_orig_machine_get_seat_pose_slot[0] ? g_orig_machine_get_seat_pose_slot[0](machine, out) : 0u;
 }
 
 void poll_local_vehicle_controls(void* world, float dt);
@@ -2338,54 +2489,99 @@ void save_sfx_config();
 
 void WIN_ABI hook_avatar_pose_prep(void* world) {
     auto orig = reinterpret_cast<AvatarWorldFn>(g_orig_avatar_pose_prep);
-    void* av = (g_local_driving_vf_builtin && dt_vf::is_aligned_user_ptr(world)) ? find_local_avatar(world) : nullptr;
-    void* m0 = nullptr;
-    if (dt_vf::is_aligned_user_ptr(av)) {
-        const auto* wbytes = static_cast<const uint8_t*>(world);
-        const uintptr_t mbeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines);
-        const uintptr_t mend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machines + 8u);
-        if (dt_vf::is_aligned_user_ptr(mbeg) && dt_vf::is_aligned_user_ptr(mend) && mend > mbeg) {
-            void* cand = *reinterpret_cast<void* const*>(mbeg);
-            if (dt_vf::is_aligned_user_ptr(cand)) m0 = cand;
-        }
+    if (!dt_vf::is_aligned_user_ptr(world)) {
+        if (orig) orig(world);
+        return;
     }
-    if (!av || !m0) {
+    int32_t local_idx = -1;
+    const uint32_t cnt = collect_seated_vf_crew(world, g_active_pose_crew, kMaxSeatedVfCrew, &local_idx);
+    if (cnt == 0u) {
         if (orig) orig(world);
         return;
     }
 
-    int32_t* riding_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(av) + g_build->off_avatar_riding);
-    int32_t* mode_ptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_control_mode);
-    int32_t* fp_ptr = (g_build->off_world_fp_machine != 0u)
-        ? reinterpret_cast<int32_t*>(static_cast<uint8_t*>(world) + g_build->off_world_fp_machine)
-        : nullptr;
-    const int32_t saved_riding = *riding_ptr;
-    const int32_t saved_mode = *mode_ptr;
-    const int32_t saved_fp = fp_ptr ? *fp_ptr : 0;
-    if (saved_riding < 0) *riding_ptr = 0;
-    if (saved_mode == 2) *mode_ptr = 1;
-    if (fp_ptr) *fp_ptr = should_hide_head_only_in_cab() ? 1 : 0;
-
-    void** orig_vt = *reinterpret_cast<void***>(m0);
-    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
-    if (dt_vf::is_aligned_user_ptr(orig_vt) && orig_vt != g_vf_machine_vtable) {
-        if (g_vf_orig_machine_vtable != orig_vt) {
-            for (size_t i = 0u; i < 64u; ++i) g_vf_machine_vtable[i] = orig_vt[i];
-            g_orig_machine_get_seat_pose = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
-            g_vf_machine_vtable[kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
-            g_vf_orig_machine_vtable = orig_vt;
+    auto* wbytes = static_cast<uint8_t*>(world);
+    uint8_t* active_beg = nullptr;
+    size_t active_cnt = 0u;
+    if (g_build->off_world_machine_active != 0u) {
+        const uintptr_t abeg = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active);
+        const uintptr_t aend = *reinterpret_cast<const uintptr_t*>(wbytes + g_build->off_world_machine_active + 8u);
+        if (dt_vf::is_canonical_user_ptr(abeg) && dt_vf::is_canonical_user_ptr(aend) && aend > abeg) {
+            const size_t n = static_cast<size_t>(aend - abeg);
+            if (n <= 4096u) {
+                active_beg = reinterpret_cast<uint8_t*>(abeg);
+                active_cnt = n;
+            }
         }
-        *reinterpret_cast<void***>(m0) = g_vf_machine_vtable;
-        g_vf_pose_machine_override = m0;
     }
 
-    if (orig) orig(world);
+    // Proxy each seated crew member's own Walker* (NEVER touching machines[0]!) so up to 16
+    // local + remote VF drivers & passengers pose concurrently with their live vehicle controls.
+    constexpr size_t kGetSeatPoseSlot = 0x118u / sizeof(void*);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        auto& e = g_active_pose_crew[i];
+        auto* rptr = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding);
+        e.saved_riding = *rptr;
+        if (e.saved_riding < 0) *rptr = static_cast<int32_t>(e.machine_idx);
+        if (active_beg && e.machine_idx < active_cnt) {
+            e.saved_active = active_beg[e.machine_idx];
+            active_beg[e.machine_idx] = 1u;
+            e.active_patched = true;
+        }
+        void** orig_vt = *reinterpret_cast<void***>(e.walker);
+        if (dt_vf::is_aligned_user_ptr(orig_vt)
+            && orig_vt != &g_vf_pose_shadow_vtable[0][1]
+            && orig_vt != &g_vf_pose_shadow_vtable[1][1]) {
+            int slot = -1;
+            for (int s = 0; s < 2; ++s) {
+                if (g_vf_pose_orig_vtable[s] == orig_vt) { slot = s; break; }
+            }
+            if (slot < 0) {
+                for (int s = 0; s < 2; ++s) {
+                    if (g_vf_pose_orig_vtable[s] == nullptr) { slot = s; break; }
+                }
+                if (slot < 0) slot = 0;
+                g_vf_pose_shadow_vtable[slot][0] = orig_vt[-1];
+                for (size_t k = 0u; k < 88u; ++k) g_vf_pose_shadow_vtable[slot][1u + k] = orig_vt[k];
+                g_orig_machine_get_seat_pose_slot[slot] = reinterpret_cast<MachineGetSeatPoseFn>(orig_vt[kGetSeatPoseSlot]);
+                g_vf_pose_shadow_vtable[slot][1u + kGetSeatPoseSlot] = reinterpret_cast<void*>(&hook_machine_get_seat_pose);
+                g_vf_pose_orig_vtable[slot] = orig_vt;
+            }
+            e.orig_vtable = orig_vt;
+            *reinterpret_cast<void***>(e.walker) = &g_vf_pose_shadow_vtable[slot][1];
+            e.vt_patched = true;
+        }
+    }
 
-    g_vf_pose_machine_override = nullptr;
-    if (orig_vt) *reinterpret_cast<void***>(m0) = orig_vt;
+    int32_t* mode_ptr = (local_idx >= 0)
+        ? reinterpret_cast<int32_t*>(wbytes + g_build->off_world_control_mode) : nullptr;
+    int32_t* fp_ptr = (local_idx >= 0 && g_build->off_world_fp_machine != 0u)
+        ? reinterpret_cast<int32_t*>(wbytes + g_build->off_world_fp_machine) : nullptr;
+    const int32_t saved_mode = mode_ptr ? *mode_ptr : 2;
+    const int32_t saved_fp = fp_ptr ? *fp_ptr : 0;
+    if (mode_ptr && saved_mode == 2) *mode_ptr = 1;
+    // Local player ONLY hides head in 1st-person cab; remote players remain full-body!
+    if (fp_ptr) {
+        const auto& le = g_active_pose_crew[local_idx];
+        *fp_ptr = should_hide_head_only_in_cab() ? static_cast<int32_t>(le.machine_idx + 1u) : 0;
+    }
+
+    g_active_pose_crew_count = cnt;
+    if (orig) orig(world);
+    g_active_pose_crew_count = 0u;
+
     if (fp_ptr) *fp_ptr = saved_fp;
-    *mode_ptr = saved_mode;
-    *riding_ptr = saved_riding;
+    if (mode_ptr) *mode_ptr = saved_mode;
+    for (uint32_t i = cnt; i > 0u; --i) {
+        const auto& e = g_active_pose_crew[i - 1u];
+        if (e.vt_patched && e.orig_vtable) {
+            *reinterpret_cast<void***>(e.walker) = e.orig_vtable;
+        }
+        if (e.active_patched && active_beg && e.machine_idx < active_cnt) {
+            active_beg[e.machine_idx] = e.saved_active;
+        }
+        *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(e.walker) + g_build->off_avatar_riding) = e.saved_riding;
+    }
 }
 
 bool live_terrain_mat_query_cb(double x, double z, uint32_t* out_mat_id, float* out_cut_pa, void*) {
@@ -2420,7 +2616,7 @@ bool live_terrain_mat_query_cb(double x, double z, uint32_t* out_mat_id, float* 
 
 bool live_grain_spawn_cb(void* ctx, const float pos[3], const float vel[3], uint32_t mat_id) {
     if (!ctx) return false;
-    const uint32_t clamped_mat = (mat_id < 16u) ? mat_id : 0u;
+    const uint32_t clamped_mat = (mat_id < 18u) ? mat_id : 0u;
     if (g_grain_spawn_dedup) {
         if (g_grain_spawn_dedup(ctx, pos, vel, clamped_mat) != 0u) return true;
         // On tight dedup spacing inside a filling bucket, stack cleanly upward by 1..2 grain diameters (0.105 m)
@@ -2801,7 +2997,9 @@ const bool* WIN_ABI hook_sdl_get_kbd_state(int* numkeys) {
     if (!raw || !g_local_driving_vf_builtin || g_last_paused || ui_or_menu_captures_keyboard() || count <= 0) return raw;
     const int copy_n = (count > 512) ? 512 : count;
     for (int i = 0; i < copy_n; ++i) {
-        g_masked_kbd[i] = is_vf_masked_scancode(static_cast<uint32_t>(i)) ? false : raw[i];
+        const uint32_t sc = static_cast<uint32_t>(i);
+        const bool masked = (sc != 41u) && (is_vf_masked_scancode(sc) || g_vf_bindings.masks_scancode(sc));
+        g_masked_kbd[i] = masked ? false : raw[i];
     }
     return g_masked_kbd;
 }
@@ -2917,6 +3115,7 @@ dt_vf::GamepadRawState poll_sdl_gamepad() {
     st.btn_b      = g_sdl_get_gamepad_button(g_sdl_gamepad, 1  /* EAST */);
     st.btn_x      = g_sdl_get_gamepad_button(g_sdl_gamepad, 2  /* WEST */);
     st.btn_y      = g_sdl_get_gamepad_button(g_sdl_gamepad, 3  /* NORTH */);
+    st.btn_back   = g_sdl_get_gamepad_button(g_sdl_gamepad, 4  /* BACK / VIEW */);
     st.ls_click   = g_sdl_get_gamepad_button(g_sdl_gamepad, 7  /* LEFT_STICK */);
     st.rs_click   = g_sdl_get_gamepad_button(g_sdl_gamepad, 8  /* RIGHT_STICK */);
     st.lb         = g_sdl_get_gamepad_button(g_sdl_gamepad, 9  /* LEFT_SHOULDER */);
@@ -2981,7 +3180,7 @@ bool toggle_vehicle_winch(dt_vf::VehicleInstance& v, const dt_vf::VehicleBluepri
         attach_dist = dt_vf::length(anchor_w - fair_w);
         found = (attach_dist >= 1.0f && attach_dist <= max_len);
     }
-    if (found && v.chain.attach_winch(bp.hooks, static_cast<uint32_t>(hidx), v.pose, v.pos, basis, anchor_w)) {
+    if (found && v.chain.attach_winch(bp.hooks, static_cast<uint32_t>(hidx), v.pose, v.pos, basis, anchor_w, &bp.arrangement)) {
         v.sfx_oneshot_mask |= dt_vf::kSfxEvtQaLock;
         g_ui_tmp[0] = '\0';
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Winch attached (");
@@ -2994,12 +3193,136 @@ bool toggle_vehicle_winch(dt_vf::VehicleInstance& v, const dt_vf::VehicleBluepri
     return false;
 }
 
+bool vf_pad_is_custom(dt_vf::VfActionId id) {
+    if (id >= dt_vf::VfActionCount) return false;
+    const auto& cur = g_vf_bindings.actions[id].pad;
+    const auto& def = g_vf_default_bindings.actions[id].pad;
+    return !(cur[0] == def[0] && cur[1] == def[1]);
+}
+
+bool vf_eval_kb_down(dt_vf::VfActionId id, const bool* kbd, int kcount, uint32_t mouse_mask) {
+    if (id >= dt_vf::VfActionCount) return false;
+    const auto& ab = g_vf_bindings.actions[id];
+    for (int s = 0; s < 2; ++s) {
+        if (g_vf_bindings.eval_slot_down(ab.kb[s], kbd, kcount, mouse_mask, nullptr, 0u)) return true;
+    }
+    return false;
+}
+
+bool vf_eval_kb_pressed(dt_vf::VfActionId id, const bool* kbd, int kcount,
+                        uint32_t mouse_mask, uint32_t prev_mouse_mask, uint64_t latched_mask) {
+    if (id >= dt_vf::VfActionCount) return false;
+    if ((latched_mask & (1ull << static_cast<uint8_t>(id))) != 0ull) return true;
+    const auto& ab = g_vf_bindings.actions[id];
+    for (int s = 0; s < 2; ++s) {
+        if (g_vf_bindings.eval_slot_pressed(ab.kb[s], kbd, g_prev_kbd_state, kcount,
+                                            mouse_mask, prev_mouse_mask, nullptr, nullptr, 0u, 0u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool vf_eval_pad_custom_down(dt_vf::VfActionId id, const float axes[6], uint32_t pad_mask) {
+    const auto& ab = g_vf_bindings.actions[id];
+    for (int s = 0; s < 2; ++s) {
+        if (g_vf_bindings.eval_slot_down(ab.pad[s], nullptr, 0, 0u, axes, pad_mask)) return true;
+    }
+    return false;
+}
+
+bool vf_eval_pad_custom_pressed(dt_vf::VfActionId id, const float axes[6], const float prev_axes[6],
+                                uint32_t pad_mask, uint32_t prev_pad_mask) {
+    const auto& ab = g_vf_bindings.actions[id];
+    for (int s = 0; s < 2; ++s) {
+        if (g_vf_bindings.eval_slot_pressed(ab.pad[s], nullptr, nullptr, 0, 0u, 0u,
+                                            axes, prev_axes, pad_mask, prev_pad_mask)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+dt_vf::GradeLookupOffsets make_grade_lookup_offsets() {
+    dt_vf::GradeLookupOffsets off{};
+    if (!g_build) return off;
+    off.off_world_grade_areas    = g_build->off_world_grade_areas;
+    off.off_world_grade_surfaces = g_build->off_world_grade_surfaces;
+    off.off_world_grade_revision = g_build->off_world_grade_revision;
+    off.off_world_grade_cfg      = g_build->off_world_grade_cfg;
+    off.off_world_on_grade_tol   = g_build->off_world_on_grade_tol;
+    return off;
+}
+
+__attribute__((noinline))
+void update_vehicle_grade_grid_follow(void* world, dt_vf::VehicleInstance& v, const dt_vf::VehicleBlueprint& bp,
+                                      bool is_skid, bool is_trencher, float manual_boom_cmd) {
+    g_last_grade_sample = dt_vf::GradeSampleResult{};
+    if ((!is_skid && !is_trencher) || !g_world_sample_grade_area || !dt_vf::is_aligned_user_ptr(world)) return;
+
+    const dt_vf::GradeLookupOffsets goff = make_grade_lookup_offsets();
+    const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(v.rot);
+
+    if (is_skid && bp.collision.cutting_edge.enabled && bp.collision.cutting_edge.parent_part_idx >= 0) {
+        const auto& ce = bp.collision.cutting_edge;
+        const bool tool_mounted = (ce.required_module_bit == 0u)
+            || ((v.pose.module_mask & ce.required_module_bit) != 0u);
+        if (!tool_mounted) return;
+        const dt_vf::Vec3 lip_veh = v.pose.point_in_vehicle_space(
+            static_cast<uint32_t>(ce.parent_part_idx), ce.lip_center_local);
+        const dt_vf::Vec3d lip_w = v.pos + basis.mul(lip_veh);
+        g_last_grade_sample = dt_vf::query_world_grade_surface(
+            world, goff, g_world_sample_grade_area,
+            static_cast<float>(lip_w.x), static_cast<float>(lip_w.z),
+            static_cast<float>(lip_w.y), g_vf_grade_offset_m);
+        if (v.op.auto_level != 0u && g_last_grade_sample.valid && bp.anim_rig.actuator_count > 0u) {
+            const auto& a0 = bp.anim_rig.actuators[0];
+            const float grade_boom = dt_vf::compute_s70_grade_follow_boom_cmd(
+                g_last_grade_sample, v.anim.actuator_val[0], a0.min_val, a0.max_val, manual_boom_cmd);
+            if (dt_vf::absf(manual_boom_cmd) < 0.05f && dt_vf::absf(grade_boom) > 1e-4f) {
+                v.controls.actuator_cmd[0] = grade_boom;
+            }
+        }
+    } else if (is_trencher && dt_vf::tx240_cfg::kPartBoomAssembly < bp.arrangement.part_count) {
+        const dt_vf::Vec3 tip_boom = dt_vf::tx240_cfg::kBoomTipIdlerLocal
+            + dt_vf::Vec3{0.0f, -dt_vf::tx240_cfg::kChainPitchRadius, 0.0f};
+        const dt_vf::Vec3 tip_veh = v.pose.point_in_vehicle_space(dt_vf::tx240_cfg::kPartBoomAssembly, tip_boom);
+        const dt_vf::Vec3d tip_w = v.pos + basis.mul(tip_veh);
+        g_last_grade_sample = dt_vf::query_world_grade_surface(
+            world, goff, g_world_sample_grade_area,
+            static_cast<float>(tip_w.x), static_cast<float>(tip_w.z),
+            static_cast<float>(tip_w.y), g_vf_grade_offset_m);
+        if (v.trencher.depth_hold_enabled != 0u && g_last_grade_sample.valid) {
+            const float gy = live_terrain_cb(tip_w.x, tip_w.z, static_cast<float>(tip_w.y) + 2.5f, world);
+            if (dt_vf::isfinite_f(gy)) {
+                v.trencher.depth_hold_target_m = dt_vf::compute_tx240_grade_follow_target_depth(
+                    g_last_grade_sample, gy);
+            }
+        }
+    }
+}
+
+void format_grade_offset_toast(float off_m, char* out, size_t cap) {
+    out[0] = '\0';
+    cstr_append(out, cap, "Grade Offset: ");
+    if (off_m >= 0.005f) cstr_append(out, cap, "+");
+    else if (off_m <= -0.005f) cstr_append(out, cap, "-");
+    const uint32_t cm = static_cast<uint32_t>(dt_vf::absf(off_m) * 100.0f + 0.5f);
+    append_u32(out, cap, cm / 100u);
+    cstr_append(out, cap, ".");
+    const uint32_t frac = cm % 100u;
+    if (frac < 10u) cstr_append(out, cap, "0");
+    append_u32(out, cap, frac);
+    cstr_append(out, cap, "m");
+}
+
 void poll_local_vehicle_controls(void* world, float dt) {
     if (g_dismount_cooldown_s > 0.0f) g_dismount_cooldown_s = dt_vf::maxf(0.0f, g_dismount_cooldown_s - dt);
     if (g_toast_timer_s > 0.0f) g_toast_timer_s = dt_vf::maxf(0.0f, g_toast_timer_s - dt);
     if (!dt_vf::is_aligned_user_ptr(world)) {
         g_local_driving_vf_builtin = false;
         g_current_local_avatar = nullptr;
+        g_last_grade_sample = dt_vf::GradeSampleResult{};
         return;
     }
     const int32_t pslot = g_vf.local_player_slot;
@@ -3048,31 +3371,14 @@ void poll_local_vehicle_controls(void* world, float dt) {
         return (kbd != nullptr && sc >= 0 && sc < kcount) ? kbd[sc] : false;
     };
 
-    const bool suppressed = ui_or_menu_captures_keyboard() || (kbd == nullptr);
-    const uint32_t latched = g_latched_key_edges;
-    g_latched_key_edges = 0u;
+    const bool suppressed = ui_or_menu_captures_keyboard() || g_vf_ctrl_ui.capture.active || (kbd == nullptr);
+    const uint64_t latched = g_latched_action_mask;
+    g_latched_action_mask = 0ull;
+    const uint32_t cur_mouse = g_live_mouse_mask;
+    const uint32_t prev_mouse = g_prev_mouse_mask;
+    g_prev_mouse_mask = cur_mouse;
     if (suppressed) {
-        g_key_f_was_down = false;
-        g_key_q_was_down = false;
-        g_key_c_was_down = false;
-        g_key_v_was_down = false;
-        g_key_b_was_down = false;
-        g_key_o_was_down = false;
-        g_key_p_was_down = false;
-        g_key_k_was_down = false;
-        g_key_n_was_down = false;
-        g_key_j_was_down = false;
-        g_key_i_was_down = false;
-        g_key_l_was_down = false;
-        g_key_m_was_down = false;
-        g_key_shift_was_down = false;
-        g_key_1_was_down = false;
-        g_key_2_was_down = false;
-        g_key_3_was_down = false;
-        g_key_spc_was_down = false;
-        g_key_h_was_down = false;
-        g_key_g_was_down = false;
-        g_key_t_was_down = false;
+        for (int i = 0; i < 512; ++i) g_prev_kbd_state[i] = false;
         g_pad_prev = dt_vf::GamepadRawState{};
         g_mouse_dx_accum = 0.0f;
         g_mouse_dy_accum = 0.0f;
@@ -3096,12 +3402,39 @@ void poll_local_vehicle_controls(void* world, float dt) {
         return;
     }
 
-    // Boarding / Exit uses F (matching vanilla Dirt Town & QH-400!) with dismount grace cooldown
-    const bool f_down = sc_down(9 /* SDL_SCANCODE_F */);
-    const bool f_pressed = (f_down && !g_key_f_was_down) || ((latched & kEdgeF) != 0u);
-    g_key_f_was_down = f_down;
+    const dt_vf::GamepadRawState pad = poll_sdl_gamepad();
+    const dt_vf::GamepadRawState prev_pad = g_pad_prev;
+    g_pad_prev = pad;
 
-    if (f_pressed && g_dismount_cooldown_s <= 0.0f) {
+    float pad_axes[6]{};
+    float prev_pad_axes[6]{};
+    dt_vf::pad_raw_to_axes(pad, pad_axes);
+    dt_vf::pad_raw_to_axes(prev_pad, prev_pad_axes);
+    const uint32_t pad_btn_mask = dt_vf::pad_raw_to_btn_mask(pad);
+    const uint32_t prev_pad_btn_mask = dt_vf::pad_raw_to_btn_mask(prev_pad);
+
+    auto act_down = [&](dt_vf::VfActionId id, bool default_pad_down) -> bool {
+        if (vf_eval_kb_down(id, kbd, kcount, cur_mouse)) return true;
+        return vf_pad_is_custom(id)
+            ? vf_eval_pad_custom_down(id, pad_axes, pad_btn_mask)
+            : default_pad_down;
+    };
+    auto act_pressed = [&](dt_vf::VfActionId id, bool default_pad_edge) -> bool {
+        if (vf_eval_kb_pressed(id, kbd, kcount, cur_mouse, prev_mouse, latched)) return true;
+        return vf_pad_is_custom(id)
+            ? vf_eval_pad_custom_pressed(id, pad_axes, prev_pad_axes, pad_btn_mask, prev_pad_btn_mask)
+            : default_pad_edge;
+    };
+    auto save_prev_kbd = [&]() {
+        const int copy_n = (kcount > 512) ? 512 : kcount;
+        for (int i = 0; i < copy_n; ++i) g_prev_kbd_state[i] = kbd[i];
+    };
+
+    // Universal Boarding / Exit: VfBindings BoardExit (default F) OR Gamepad Y (!LB)
+    const bool pad_enter_exit = pad.connected && !pad.lb && pad.btn_y && !prev_pad.btn_y;
+    const bool board_exit_pressed = act_pressed(dt_vf::BoardExit, pad_enter_exit);
+
+    if (board_exit_pressed && g_dismount_cooldown_s <= 0.0f) {
         if (driven_slot >= 0) {
             const auto& exiting_v = g_vf.vehicles[driven_slot];
             const auto& exiting_bp = g_vf.blueprints[exiting_v.blueprint_idx];
@@ -3127,6 +3460,8 @@ void poll_local_vehicle_controls(void* world, float dt) {
             driven_slot = -1;
             g_active_camera_idx = 0u;
             g_cam_rig.reset_for_boarding();
+            g_vf_grade_offset_m = 0.0f;
+            g_last_grade_sample = dt_vf::GradeSampleResult{};
             g_dismount_cooldown_s = 0.35f;
         } else if (on_foot_now && g_on_foot_stable_ticks >= 3u) {
             // Board nearest built-in framework vehicle whose TriggerZone encloses avatar or camera position
@@ -3144,6 +3479,8 @@ void poll_local_vehicle_controls(void* world, float dt) {
                         driven_slot = static_cast<int32_t>(i);
                         g_active_camera_idx = 0u;
                         g_cam_rig.reset_for_boarding();
+                        g_vf_grade_offset_m = 0.0f;
+                        g_last_grade_sample = dt_vf::GradeSampleResult{};
                         g_vf.vehicles[i].op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
                         g_dismount_cooldown_s = 0.35f;
                         if (avatar && physics) {
@@ -3168,100 +3505,6 @@ void poll_local_vehicle_controls(void* world, float dt) {
         }
     }
 
-    const bool q_down = sc_down(20 /* Q */);
-    const bool q_pressed = (q_down && !g_key_q_was_down) || ((latched & kEdgeQ) != 0u);
-    g_key_q_was_down = q_down;
-
-    const bool c_down = sc_down(6 /* C */);
-    const bool c_pressed = (c_down && !g_key_c_was_down) || ((latched & kEdgeC) != 0u);
-    g_key_c_was_down = c_down;
-
-    const bool v_down = sc_down(25 /* V = Powered Winch attach/detach */);
-    const bool v_pressed = (v_down && !g_key_v_was_down) || ((latched & kEdgeV) != 0u);
-    g_key_v_was_down = v_down;
-
-    const bool b_down = sc_down(5 /* B = Buggy roof LED lightbar toggle */);
-    const bool b_pressed = (b_down && !g_key_b_was_down) || ((latched & kEdgeB) != 0u);
-    g_key_b_was_down = b_down;
-
-    const bool o_down = sc_down(18 /* O */);
-    const bool o_pressed = (o_down && !g_key_o_was_down) || ((latched & kEdgeO) != 0u);
-    g_key_o_was_down = o_down;
-
-    const bool p_down = sc_down(19 /* P */);
-    const bool p_pressed = (p_down && !g_key_p_was_down) || ((latched & kEdgeP) != 0u);
-    g_key_p_was_down = p_down;
-
-    const bool k_down = sc_down(14 /* K */);
-    const bool k_pressed = (k_down && !g_key_k_was_down) || ((latched & kEdgeK) != 0u);
-    g_key_k_was_down = k_down;
-
-    const bool n_down = sc_down(17 /* N */);
-    const bool n_pressed = (n_down && !g_key_n_was_down) || ((latched & kEdgeN) != 0u);
-    g_key_n_was_down = n_down;
-
-    const bool j_down = sc_down(13 /* J */);
-    const bool j_pressed = (j_down && !g_key_j_was_down) || ((latched & kEdgeJ) != 0u);
-    g_key_j_was_down = j_down;
-
-    const bool i_down = sc_down(12 /* I */);
-    const bool i_pressed = (i_down && !g_key_i_was_down) || ((latched & kEdgeI) != 0u);
-    g_key_i_was_down = i_down;
-
-    const bool l_down = sc_down(15 /* L */);
-    const bool l_pressed = (l_down && !g_key_l_was_down) || ((latched & kEdgeL) != 0u);
-    g_key_l_was_down = l_down;
-
-    const bool m_down = sc_down(16 /* M */);
-    const bool m_pressed = (m_down && !g_key_m_was_down) || ((latched & kEdgeM) != 0u);
-    g_key_m_was_down = m_down;
-
-    const bool sh_down = sc_down(225 /* LShift */);
-    const bool sh_pressed = (sh_down && !g_key_shift_was_down) || ((latched & kEdgeShift) != 0u);
-    g_key_shift_was_down = sh_down;
-
-    const bool k1_down = sc_down(30 /* 1 */);
-    const bool k1_pressed = (k1_down && !g_key_1_was_down) || ((latched & kEdge1) != 0u);
-    g_key_1_was_down = k1_down;
-
-    const bool k2_down = sc_down(31 /* 2 */);
-    const bool k2_pressed = (k2_down && !g_key_2_was_down) || ((latched & kEdge2) != 0u);
-    g_key_2_was_down = k2_down;
-
-    const bool k3_down = sc_down(32 /* 3 */);
-    const bool k3_pressed = (k3_down && !g_key_3_was_down) || ((latched & kEdge3) != 0u);
-    g_key_3_was_down = k3_down;
-
-    const bool spc_down = sc_down(44 /* Space */);
-    const bool spc_pressed = (spc_down && !g_key_spc_was_down) || ((latched & kEdgeSpace) != 0u);
-    g_key_spc_was_down = spc_down;
-
-    const bool h_down = sc_down(11 /* H = Toggle Controls HUD Card */);
-    const bool h_pressed = (h_down && !g_key_h_was_down) || ((latched & kEdgeH) != 0u);
-    g_key_h_was_down = h_down;
-
-    const bool g_down = sc_down(10 /* G = Conveyor Dir / Bucket Curl */);
-    const bool g_pressed = (g_down && !g_key_g_was_down) || ((latched & kEdgeG) != 0u);
-    g_key_g_was_down = g_down;
-
-    const bool t_down = sc_down(23 /* T = TX240 Elevating Cab Lift / S70 Bucket Dump */);
-    const bool t_pressed = (t_down && !g_key_t_was_down) || ((latched & kEdgeT) != 0u);
-    g_key_t_was_down = t_down;
-
-    const dt_vf::GamepadRawState pad = poll_sdl_gamepad();
-    const bool pad_a_pressed   = pad.connected && pad.btn_a      && !g_pad_prev.btn_a;
-    const bool pad_b_pressed   = pad.connected && pad.btn_b      && !g_pad_prev.btn_b;
-    const bool pad_x_pressed   = pad.connected && pad.btn_x      && !g_pad_prev.btn_x;
-    const bool pad_y_pressed   = pad.connected && pad.btn_y      && !g_pad_prev.btn_y;
-    const bool pad_rb_pressed  = pad.connected && pad.rb         && !g_pad_prev.rb;
-    const bool pad_rs_pressed  = pad.connected && pad.rs_click   && !g_pad_prev.rs_click;
-    const bool pad_ls_pressed  = pad.connected && pad.ls_click   && !g_pad_prev.ls_click;
-    const bool pad_du_pressed  = pad.connected && pad.dpad_up    && !g_pad_prev.dpad_up;
-    const bool pad_dd_pressed  = pad.connected && pad.dpad_down  && !g_pad_prev.dpad_down;
-    const bool pad_dl_pressed  = pad.connected && pad.dpad_left  && !g_pad_prev.dpad_left;
-    const bool pad_dr_pressed  = pad.connected && pad.dpad_right && !g_pad_prev.dpad_right;
-    g_pad_prev = pad;
-
     const bool was_driving = g_local_driving_vf_builtin;
     g_local_driving_vf_builtin = (driven_slot >= 0);
     if (was_driving && !g_local_driving_vf_builtin) {
@@ -3272,7 +3515,8 @@ void poll_local_vehicle_controls(void* world, float dt) {
     }
     if (driven_slot < 0) {
         // Allow on-foot operator to open/close S70 & TX240 cab door when standing in boarding trigger zone!
-        if (o_pressed && on_foot_now && g_on_foot_stable_ticks >= 3u) {
+        const bool pad_door_on_foot = pad.connected && pad.lb && pad.btn_x && !prev_pad.btn_x;
+        if (act_pressed(dt_vf::CabDoor, pad_door_on_foot) && on_foot_now && g_on_foot_stable_ticks >= 3u) {
             for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
                 auto& v = g_vf.vehicles[i];
                 if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
@@ -3288,6 +3532,8 @@ void poll_local_vehicle_controls(void* world, float dt) {
                 }
             }
         }
+        g_last_grade_sample = dt_vf::GradeSampleResult{};
+        save_prev_kbd();
         return;
     }
 
@@ -3295,85 +3541,115 @@ void poll_local_vehicle_controls(void* world, float dt) {
     const auto& bp = g_vf.blueprints[v.blueprint_idx];
     const bool is_skid = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
     const bool is_trencher = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
-    if (h_pressed) {
+    const dt_vf::VfPadActions pad_act = dt_vf::map_gamepad_actions(pad, prev_pad, is_skid, is_trencher);
+
+    if (act_pressed(dt_vf::ControlsHud, pad_act.toggle_hud)) {
         g_hud_show_controls = !g_hud_show_controls;
     }
-    if ((c_pressed || pad_rs_pressed) && bp.arrangement.camera_count > 1u) {
+    if (act_pressed(dt_vf::CameraCycle, pad_act.cycle_camera) && bp.arrangement.camera_count > 1u) {
         g_active_camera_idx = (g_active_camera_idx + 1u) % bp.arrangement.camera_count;
         g_cam_rig.reset_cab_look();
     }
-    if (pad_ls_pressed) {
+    if (act_pressed(dt_vf::CameraRecenter, pad_act.recenter_camera)) {
         g_cam_rig.snap_chase_behind();
         g_cam_rig.reset_cab_look();
     }
-    if (o_pressed && bp.meta.has_cap(dt_vf::kCapCabDoor) && bp.anim_rig.actuator_count > 2u) {
+    if (act_pressed(dt_vf::CabDoor, pad_act.cab_door) && bp.meta.has_cap(dt_vf::kCapCabDoor) && bp.anim_rig.actuator_count > 2u) {
         v.op.door_open_target = v.op.door_open_target ? 0u : 1u;
         v.sfx_oneshot_mask |= v.op.door_open_target ? dt_vf::kSfxEvtDoorOpen : dt_vf::kSfxEvtDoorClose;
     }
-    if (v.auth.driver_slot != pslot) return;
+    if (v.auth.driver_slot != pslot) {
+        save_prev_kbd();
+        return;
+    }
 
-    if ((p_pressed || pad_y_pressed) && bp.meta.has_cap(dt_vf::kCapTyrePressure)
+    // Baja LB+D-Left winch reset when winch is attached (otherwise falls through to cycle_layout on excavation rigs)
+    const bool pad_dl_edge = pad.connected && pad.dpad_left && !prev_pad.dpad_left;
+    const bool pad_dr_edge = pad.connected && pad.dpad_right && !prev_pad.dpad_right;
+    if (!is_skid && !is_trencher && v.chain.winch_attached != 0u && pad.connected && pad.lb && pad_dl_edge) {
+        v.chain.detach_winch();
+        set_toast("Winch detached");
+    }
+
+    if (act_pressed(dt_vf::TyrePressure, pad_act.tyre_pressure) && bp.meta.has_cap(dt_vf::kCapTyrePressure)
         && v.undercarriage.locomotion_kind != DT_VF_LOCO_TRACKED) {
         g_vf.cycle_tyre_pressure(v.instance_uid);
     }
-    if (l_pressed || (is_trencher ? pad_x_pressed : pad_rb_pressed)) {
-        v.op.light_mode = static_cast<uint8_t>((v.op.light_mode + 1u) % 3u);
+    if (act_pressed(dt_vf::LightsBeacon, pad_act.lights)) {
+        const uint32_t modes = bp.meta.has_cap(dt_vf::kCapBeacon) ? 3u : 2u;
+        v.op.light_mode = static_cast<uint8_t>((v.op.light_mode + 1u) % modes);
         v.light_mode = v.op.light_mode;
     }
-    if (b_pressed && bp.meta.has_cap(dt_vf::kCapRoofLightbar)) {
+    if (act_pressed(dt_vf::RoofLightbar, pad_act.roof_lightbar) && bp.meta.has_cap(dt_vf::kCapRoofLightbar)) {
         g_vf.toggle_roof_lightbar(v.instance_uid, pslot, true);
         set_toast(v.op.roof_lightbar_on ? "Roof LED lightbar: ON" : "Roof LED lightbar: OFF");
     }
-    if ((v_pressed || (!bp.meta.has_cap(dt_vf::kCapSpeedRanges) && pad_x_pressed)) && bp.hooks.find_winch_hook() >= 0) {
+    if (act_pressed(dt_vf::WinchToggle, pad_act.winch_toggle) && bp.hooks.find_winch_hook() >= 0) {
         toggle_vehicle_winch(v, bp, world);
     }
-    if (m_pressed || (!is_trencher && pad_dr_pressed)) v.sfx_oneshot_mask |= dt_vf::kSfxEvtHorn;
-    v.op.horn_active = (m_down || (!is_trencher && pad.connected && pad.dpad_right)) ? 1u : 0u;
-    if (spc_pressed || (is_trencher ? pad_a_pressed : (pad_dl_pressed || (!is_skid && pad_b_pressed)))) {
+    if (act_pressed(dt_vf::Horn, pad_act.horn_pressed)) v.sfx_oneshot_mask |= dt_vf::kSfxEvtHorn;
+    v.op.horn_active = act_down(dt_vf::Horn, pad_act.horn_held) ? 1u : 0u;
+    if (act_pressed(dt_vf::Handbrake, pad_act.handbrake_pressed)) {
         v.sfx_oneshot_mask |= dt_vf::kSfxEvtHandbrake;
     }
 
-    // Powered winch reel in/out: [ / ] always, plus R / T on non-excavation vehicles (e.g. Baja Buggy)
-    const bool winch_in = sc_down(47 /* [ */) || (!bp.meta.has_cap(dt_vf::kCapExcavation) && sc_down(21 /* R */));
-    const bool winch_out = sc_down(48 /* ] */) || (!bp.meta.has_cap(dt_vf::kCapExcavation) && sc_down(23 /* T */));
-    v.controls.winch_reel = (winch_out ? 1.0f : 0.0f) - (winch_in ? 1.0f : 0.0f);
-
     if (bp.meta.has_cap(dt_vf::kCapExcavation)) {
         v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
+        const bool kb_cycle_layout = (is_trencher || bp.hooks.find_winch_hook() < 0)
+            && vf_eval_kb_pressed(dt_vf::CycleLayout, kbd, kcount, cur_mouse, prev_mouse, latched);
+        const bool pad_cycle_layout = vf_pad_is_custom(dt_vf::CycleLayout)
+            ? vf_eval_pad_custom_pressed(dt_vf::CycleLayout, pad_axes, prev_pad_axes, pad_btn_mask, prev_pad_btn_mask)
+            : pad_act.cycle_layout;
+        if (kb_cycle_layout || pad_cycle_layout) {
+            g_skid_layout_pref = static_cast<uint8_t>((g_skid_layout_pref + 1u) % 5u);
+            v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref);
+            g_vf_bindings.apply_layout_preset(v.op.layout);
+            save_sfx_config();
+            set_toast(dt_vf::skid_layout_name(v.op.layout));
+        }
     }
     if (bp.meta.has_cap(dt_vf::kCapSpeedRanges) && bp.speed_ranges.count > 0u) {
         const uint8_t r_cnt = (bp.speed_ranges.count <= 3u) ? bp.speed_ranges.count : 3u;
-        if (k1_pressed && r_cnt >= 1u) g_vf.set_speed_range(v.instance_uid, 0u);
-        if (k2_pressed && r_cnt >= 2u) g_vf.set_speed_range(v.instance_uid, 1u);
-        if (k3_pressed && r_cnt >= 3u) g_vf.set_speed_range(v.instance_uid, 2u);
-        if (!is_trencher && sh_pressed) {
+        if (vf_eval_kb_pressed(dt_vf::Range1, kbd, kcount, cur_mouse, prev_mouse, latched) && r_cnt >= 1u) {
+            g_vf.set_speed_range(v.instance_uid, 0u);
+        }
+        if (vf_eval_kb_pressed(dt_vf::Range2, kbd, kcount, cur_mouse, prev_mouse, latched) && r_cnt >= 2u) {
+            g_vf.set_speed_range(v.instance_uid, 1u);
+        }
+        if (vf_eval_kb_pressed(dt_vf::Range3, kbd, kcount, cur_mouse, prev_mouse, latched) && r_cnt >= 3u) {
+            g_vf.set_speed_range(v.instance_uid, 2u);
+        }
+        if (!is_trencher && vf_eval_kb_pressed(dt_vf::RangeCycle, kbd, kcount, cur_mouse, prev_mouse, latched)) {
             g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>((v.op.speed_range_idx + 1u) % r_cnt));
         }
-        if (!pad.lb && pad_du_pressed && (v.op.speed_range_idx + 1u) < r_cnt) {
+        if (pad_act.range_up && (v.op.speed_range_idx + 1u) < r_cnt) {
             g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>(v.op.speed_range_idx + 1u));
         }
-        if (!pad.lb && pad_dd_pressed && v.op.speed_range_idx > 0u) {
+        if (pad_act.range_down && v.op.speed_range_idx > 0u) {
             g_vf.set_speed_range(v.instance_uid, static_cast<uint8_t>(v.op.speed_range_idx - 1u));
         }
     }
-    if (bp.meta.has_cap(dt_vf::kCapBicsInterlock) && k_pressed) {
+    if (bp.meta.has_cap(dt_vf::kCapBicsInterlock) && act_pressed(dt_vf::BicsLapBar, pad_act.safety_lock)) {
         v.op.lap_bar_up_target = v.op.lap_bar_up_target ? 0u : 1u;
         v.sfx_oneshot_mask |= dt_vf::kSfxEvtLapBarLatch;
     }
-    if (bp.meta.has_cap(dt_vf::kCapWiper) && i_pressed) {
+    if (bp.meta.has_cap(dt_vf::kCapWiper) && act_pressed(dt_vf::Wiper, pad_act.wiper)) {
         v.op.wiper_mode = static_cast<uint8_t>((v.op.wiper_mode + 1u) % 3u);
     }
-    if (bp.meta.has_cap(dt_vf::kCapBoomFloat) && !bp.meta.has_cap(dt_vf::kCapDepthHold) && (n_pressed || pad_b_pressed)) {
+    if (bp.meta.has_cap(dt_vf::kCapBoomFloat) && !bp.meta.has_cap(dt_vf::kCapDepthHold)
+        && act_pressed(dt_vf::BoomFloat, pad_act.boom_float)) {
         v.op.boom_float = v.op.boom_float ? 0u : 1u;
     }
-    if (bp.meta.has_cap(dt_vf::kCapAutoLevel) && !is_trencher && (j_pressed || pad_a_pressed)) {
+    if (bp.meta.has_cap(dt_vf::kCapAutoLevel) && !is_trencher
+        && act_pressed(dt_vf::AutoLevel, pad_act.auto_level)) {
         v.op.auto_level = v.op.auto_level ? 0u : 1u;
     }
-    if (bp.meta.has_cap(dt_vf::kCapCabLift) && bp.cab_lift.enabled && t_pressed) {
+    if (bp.meta.has_cap(dt_vf::kCapCabLift) && bp.cab_lift.enabled
+        && act_pressed(dt_vf::CabLift, pad_act.cab_lift)) {
         v.trencher.cab_elev_target = v.trencher.cab_elev_target ? 0u : 1u;
         set_toast(v.trencher.cab_elev_target ? "Cab Lift: ELEVATED (+0.72 m)" : "Cab Lift: LOWERED");
     }
-    if (bp.meta.has_cap(dt_vf::kCapDepthHold) && (n_pressed || pad_b_pressed)) {
+    if (bp.meta.has_cap(dt_vf::kCapDepthHold) && act_pressed(dt_vf::DepthHold, pad_act.depth_hold)) {
         v.trencher.depth_hold_enabled = v.trencher.depth_hold_enabled ? 0u : 1u;
         if (v.trencher.depth_hold_enabled != 0u) {
             v.trencher.depth_hold_target_m = (v.trencher.live_trench_depth_m > 0.12f)
@@ -3384,15 +3660,23 @@ void poll_local_vehicle_controls(void* world, float dt) {
             set_toast("Boom Depth Hold: OFF");
         }
     }
-    if (is_trencher) {
-        if (v_pressed) {
-            g_skid_layout_pref = static_cast<uint8_t>((g_skid_layout_pref + 1u) % 5u);
-            v.op.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref);
-            save_sfx_config();
-            set_toast(dt_vf::skid_layout_name(v.op.layout));
+    // Blueprint / Laser Grade-Grid elevation offset nudge (, / . or S70 LB+D-Left/Right)
+    if (is_skid || is_trencher) {
+        const bool pad_grade_up = is_skid && pad.connected && pad.lb && pad_dr_edge;
+        const bool pad_grade_dn = is_skid && pad.connected && pad.lb && pad_dl_edge;
+        const bool g_up = act_pressed(dt_vf::GradeNudgeUp, pad_grade_up);
+        const bool g_dn = act_pressed(dt_vf::GradeNudgeDown, pad_grade_dn);
+        if (g_up != g_dn) {
+            const float step_m = dt_vf::safe_read_grade_step_m(world, make_grade_lookup_offsets());
+            g_vf_grade_offset_m = dt_vf::nudge_grade_offset_m(g_vf_grade_offset_m, g_up ? +1 : -1, step_m);
+            format_grade_offset_toast(g_vf_grade_offset_m, g_ui_tmp, sizeof(g_ui_tmp));
+            set_toast(g_ui_tmp, 2.2f);
         }
-        if (q_pressed || pad_rb_pressed) {
-            v.trencher.cycle_chain_mode(sh_down);
+    }
+    if (is_trencher) {
+        const bool shift_held = sc_down(225 /* LShift */);
+        if (act_pressed(dt_vf::ChainToggle, pad_act.chain_clutch)) {
+            v.trencher.cycle_chain_mode(shift_held);
             v.sfx_oneshot_mask |= dt_vf::kSfxEvtChainClutch;
             const char* cm = (v.trencher.chain_mode == static_cast<uint8_t>(dt_vf::TrencherChainMode::Cut))
                 ? "Rock Chain: CUT 100%"
@@ -3400,20 +3684,22 @@ void poll_local_vehicle_controls(void* world, float dt) {
                     ? "Rock Chain: REVERSE UNCLOG" : "Rock Chain: OFF");
             set_toast(cm);
         }
-        if (g_pressed) {
+        if (vf_eval_kb_pressed(dt_vf::ConveyorDir, kbd, kcount, cur_mouse, prev_mouse, latched)
+            || (vf_pad_is_custom(dt_vf::ConveyorDir)
+                && vf_eval_pad_custom_pressed(dt_vf::ConveyorDir, pad_axes, prev_pad_axes, pad_btn_mask, prev_pad_btn_mask))) {
             v.trencher.cycle_conveyor_dir();
             set_toast(v.trencher.conveyor_dir > 0 ? "Spoil Conveyor: LEFT (+X)"
                     : (v.trencher.conveyor_dir < 0 ? "Spoil Conveyor: RIGHT (-X)" : "Spoil Conveyor: PAUSED"));
         }
-        if (pad_dl_pressed) {
+        if (!vf_pad_is_custom(dt_vf::ConveyorDir) && pad_act.conveyor_left) {
             v.trencher.conveyor_dir = (v.trencher.conveyor_dir > 0) ? 0 : 1;
             set_toast(v.trencher.conveyor_dir > 0 ? "Spoil Conveyor: LEFT (+X)" : "Spoil Conveyor: PAUSED");
         }
-        if (pad_dr_pressed) {
+        if (!vf_pad_is_custom(dt_vf::ConveyorDir) && pad_act.conveyor_right) {
             v.trencher.conveyor_dir = (v.trencher.conveyor_dir < 0) ? 0 : -1;
             set_toast(v.trencher.conveyor_dir < 0 ? "Spoil Conveyor: RIGHT (-X)" : "Spoil Conveyor: PAUSED");
         }
-        if (b_pressed) {
+        if (act_pressed(dt_vf::CrumberFold, pad_act.crumber_fold)) {
             v.trencher.crumber_stowed = v.trencher.crumber_stowed ? 0u : 1u;
             set_toast(v.trencher.crumber_stowed ? "Crumber Shoe: FOLDED UP" : "Crumber Shoe: AUTO-DEPLOY");
         }
@@ -3442,7 +3728,7 @@ void poll_local_vehicle_controls(void* world, float dt) {
     kb.u = sc_down(24 /* U */);
     kb.comma = sc_down(54 /* Comma */);
     kb.period = sc_down(55 /* Period */);
-    kb.space = spc_down;
+    kb.space = vf_eval_kb_down(dt_vf::Handbrake, kbd, kcount, cur_mouse);
     kb.lmb = g_mouse_lmb_down;
     kb.rmb = g_mouse_rmb_down;
     kb.ui_wants_mouse = ui_wants_mouse;
@@ -3452,8 +3738,7 @@ void poll_local_vehicle_controls(void* world, float dt) {
     g_farm_mouse_dy_accum = 0.0f;
 
     const bool any_kb_input = kb.w || kb.s || kb.a || kb.d || kb.up || kb.down || kb.left || kb.right
-        || kb.r || kb.e || kb.t || kb.g || kb.space || q_pressed || c_pressed || v_pressed || n_pressed || j_pressed
-        || b_pressed || t_pressed
+        || kb.r || kb.e || kb.t || kb.g || kb.space || (latched != 0ull)
         || (dt_vf::absf(kb.mouse_dx) + dt_vf::absf(kb.mouse_dy) > 3.0f);
     if (pad.has_any_activity()) {
         g_last_input_was_gamepad = true;
@@ -3465,6 +3750,20 @@ void poll_local_vehicle_controls(void* world, float dt) {
     g_pad_look_x = mapped.cam_stick_x;
     g_pad_look_y = mapped.cam_stick_y;
 
+    // Powered winch reel in/out: VfBindings WinchReelIn/Out (default [ / ] + R/T on non-excavation) + Gamepad LB+D-Up/Down
+    const bool winch_kb_in = bp.meta.has_cap(dt_vf::kCapExcavation)
+        ? sc_down(47 /* [ */)
+        : vf_eval_kb_down(dt_vf::WinchReelIn, kbd, kcount, cur_mouse);
+    const bool winch_kb_out = bp.meta.has_cap(dt_vf::kCapExcavation)
+        ? sc_down(48 /* ] */)
+        : vf_eval_kb_down(dt_vf::WinchReelOut, kbd, kcount, cur_mouse);
+    const float winch_kb_cmd = (winch_kb_out ? 1.0f : 0.0f) - (winch_kb_in ? 1.0f : 0.0f);
+    const float winch_pad_cmd = (vf_pad_is_custom(dt_vf::WinchReelIn) || vf_pad_is_custom(dt_vf::WinchReelOut))
+        ? ((vf_eval_pad_custom_down(dt_vf::WinchReelOut, pad_axes, pad_btn_mask) ? 1.0f : 0.0f)
+           - (vf_eval_pad_custom_down(dt_vf::WinchReelIn, pad_axes, pad_btn_mask) ? 1.0f : 0.0f))
+        : mapped.winch_reel;
+    v.controls.winch_reel = dt_vf::clampf(winch_kb_cmd + winch_pad_cmd, -1.0f, 1.0f);
+
     const dt_vf::Vec3 fwd_w = dt_vf::quat_to_mat3(v.rot).forward();
     const float signed_fwd_mps = dt_vf::dot(v.vel, fwd_w);
     // Signed forward-speed reverse gate with hysteresis: never oscillates while reversing at any speed!
@@ -3472,13 +3771,28 @@ void poll_local_vehicle_controls(void* world, float dt) {
         && (signed_fwd_mps < 0.60f || (v.controls.reverse_gear != 0u && signed_fwd_mps < 1.25f));
     v.controls.reverse_gear = want_rev ? 1u : 0u;
     // Vehicles with explicit SpeedRangeConfig use speed_range_idx directly; do NOT double-scale via low_range!
-    v.controls.low_range = (!bp.meta.has_cap(dt_vf::kCapSpeedRanges) && (sh_down || (pad.connected && pad.dpad_up))) ? 1u : 0u;
+    v.controls.low_range = (!bp.meta.has_cap(dt_vf::kCapSpeedRanges)
+                            && act_down(dt_vf::LowRangeHold, pad_act.low_range_held)) ? 1u : 0u;
     v.controls.throttle = (mapped.drive_cmd > 0.05f) ? mapped.drive_cmd : (want_rev ? dt_vf::absf(mapped.drive_cmd) : 0.0f);
     v.controls.brake = (mapped.drive_cmd < -0.05f && !want_rev) ? dt_vf::absf(mapped.drive_cmd) : 0.0f;
     v.controls.steer = mapped.steer_cmd;
-    v.controls.handbrake = mapped.handbrake;
-    v.controls.actuator_cmd[0] = mapped.boom_cmd;
-    v.controls.actuator_cmd[1] = is_trencher ? 0.0f : mapped.bucket_cmd;
+    v.controls.handbrake = (mapped.handbrake > 0.05f || act_down(dt_vf::Handbrake, false)) ? 1.0f : 0.0f;
+
+    // Allow custom KB/Mouse rebinds for BoomRaise/Lower & BucketDump/Curl alongside layout presets
+    float eff_boom_cmd = mapped.boom_cmd;
+    if (dt_vf::absf(eff_boom_cmd) < 0.05f) {
+        const float custom_boom = (vf_eval_kb_down(dt_vf::BoomRaise, kbd, kcount, cur_mouse) ? 1.0f : 0.0f)
+            - (vf_eval_kb_down(dt_vf::BoomLower, kbd, kcount, cur_mouse) ? 1.0f : 0.0f);
+        if (dt_vf::absf(custom_boom) > 0.05f) eff_boom_cmd = custom_boom;
+    }
+    float eff_bucket_cmd = mapped.bucket_cmd;
+    if (dt_vf::absf(eff_bucket_cmd) < 0.05f && !is_trencher) {
+        const float custom_bkt = (vf_eval_kb_down(dt_vf::BucketDump, kbd, kcount, cur_mouse) ? 1.0f : 0.0f)
+            - (vf_eval_kb_down(dt_vf::BucketCurl, kbd, kcount, cur_mouse) ? 1.0f : 0.0f);
+        if (dt_vf::absf(custom_bkt) > 0.05f) eff_bucket_cmd = custom_bkt;
+    }
+    v.controls.actuator_cmd[0] = eff_boom_cmd;
+    v.controls.actuator_cmd[1] = is_trencher ? 0.0f : eff_bucket_cmd;
     if (bp.anim_rig.actuator_count > 2u) {
         const float goal = (v.op.door_open_target != 0u) ? bp.anim_rig.actuators[2].max_val : bp.anim_rig.actuators[2].min_val;
         const float err = goal - v.anim.actuator_val[2];
@@ -3492,7 +3806,10 @@ void poll_local_vehicle_controls(void* world, float dt) {
         v.controls.actuator_cmd[4] = -mapped.bucket_cmd;
     }
 
-    if ((q_pressed || (is_skid && pad_x_pressed)) && bp.arrangement.exclusive_mask_count > 0u) {
+    // Wave 4 Blueprint / Laser Grade-Grid Follow (S70 auto-grade boom assist + TX240 depth-hold grade target)
+    update_vehicle_grade_grid_follow(world, v, bp, is_skid, is_trencher, eff_boom_cmd);
+
+    if (act_pressed(dt_vf::QuickAttach, is_skid && pad_act.quick_attach) && bp.arrangement.exclusive_mask_count > 0u) {
         if (g_vf.cycle_owned_attachment(v.instance_uid, pslot, true)) {
             const char* equipped_name = ((v.pose.module_mask & 0x04u) != 0u) ? "Digging Bucket" : "Pallet Forks";
             for (uint32_t ai = 0u; ai < g_vf.attachment_count; ++ai) {
@@ -3514,6 +3831,7 @@ void poll_local_vehicle_controls(void* world, float dt) {
             set_toast("Buy attachments in Trailer -> SHOP -> ATTACHMENTS");
         }
     }
+    save_prev_kbd();
 }
 
 dt_vf::CameraLookSettings read_game_look_settings() {
@@ -4178,6 +4496,8 @@ void load_sfx_config_once() {
             g_skid_layout_pref = static_cast<uint8_t>(val < 5u ? val : 0u);
         }
     }
+    dt_vf::parse_bindings_toml(g_vf_bindings, raw, sz);
+    g_skid_layout_pref = static_cast<uint8_t>(g_vf_bindings.layout);
     (*g_sdl_free_slot)(const_cast<char*>(raw));
 }
 
@@ -4193,6 +4513,7 @@ void save_sfx_config() {
     g_path_tmp1[sp->length] = '\0';
     cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.vehicle_framework.toml");
     cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "/settings.vehicle_framework.toml.tmp");
+    g_vf_bindings.layout = static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
     g_sfx_toml_tmp[0] = '\0';
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "# Dirt Town Vehicle Framework audio & control settings\nsfx_volume_pct = ");
     append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_sfx_volume_pct > 150u ? 150u : g_sfx_volume_pct);
@@ -4205,8 +4526,13 @@ void save_sfx_config() {
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\nskid_control_layout = ");
     append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\n");
-    size_t len = 0u;
-    while (g_sfx_toml_tmp[len]) ++len;
+    size_t hdr_len = 0u;
+    while (g_sfx_toml_tmp[hdr_len]) ++hdr_len;
+    const size_t bind_len = (hdr_len + 1u < sizeof(g_sfx_toml_tmp))
+        ? dt_vf::serialize_bindings_toml(g_vf_bindings, g_sfx_toml_tmp + hdr_len,
+                                         sizeof(g_sfx_toml_tmp) - hdr_len, /*include_layout_line=*/false)
+        : 0u;
+    const size_t len = hdr_len + bind_len;
     if ((*g_sdl_save_file_slot)(g_path_tmp1, g_sfx_toml_tmp, len)) {
         (*g_sdl_rename_path_slot)(g_path_tmp1, g_path_tmp0);
     }
@@ -4228,9 +4554,9 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             g_window_minimized = false;
             return true;
         }
-        // Handle gamepad hotplug/disconnect cleanly so g_sdl_gamepad never becomes a dangling handle.
+        // Handle gamepad hotplug/disconnect cleanly without leaking the SDL_Gamepad handle.
         if (type == 1620u /* SDL_EVENT_GAMEPAD_REMOVED */) {
-            g_sdl_gamepad = nullptr;
+            close_sdl_gamepad();
             g_pad_prev = dt_vf::GamepadRawState{};
             return true;
         }
@@ -4238,35 +4564,54 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
             g_gamepad_scan_ticks = 0u;
             return true;
         }
+        // Track live mouse buttons 1..8 regardless of driving state (supports rebound mouse actions).
+        if (type == 0x401u || type == 0x402u) {
+            const uint8_t btn = raw[0x18u];
+            const bool down = (type == 0x401u);
+            if (btn >= 1u && btn <= 8u) {
+                const uint32_t bit = 1u << (btn - 1u);
+                if (down) g_live_mouse_mask |= bit;
+                else g_live_mouse_mask &= ~bit;
+            }
+            if (btn == 1u) g_mouse_lmb_down = down;
+            else if (btn == 3u) g_mouse_rmb_down = down;
+        }
+        // Live KB / Mouse rebind capture inside native Settings -> Controls -> EDIT
+        if (g_vf_ctrl_ui.capture.active) {
+            if (type == 0x300u /* SDL_EVENT_KEY_DOWN */) {
+                const uint32_t sc = *reinterpret_cast<const uint32_t*>(raw + 0x18u);
+                const auto cres = dt_vf::vf_process_key_capture(g_vf_ctrl_ui, g_vf_bindings, sc, raw[0x25u] != 0u);
+                if (cres == dt_vf::VfCaptureResult::Bound) save_sfx_config();
+                continue;
+            }
+            if (type == 0x401u /* SDL_EVENT_MOUSE_BUTTON_DOWN */) {
+                const uint8_t btn = raw[0x18u];
+                const auto cres = dt_vf::vf_process_mouse_capture(g_vf_ctrl_ui, g_vf_bindings, btn);
+                if (cres == dt_vf::VfCaptureResult::Bound) {
+                    save_sfx_config();
+                    continue;
+                }
+            }
+        }
         if (type == 0x300u /* SDL_EVENT_KEY_DOWN */ && raw[0x25u] == 0u /* non-repeat */ && !ui_or_menu_captures_keyboard()) {
             const uint32_t sc = *reinterpret_cast<const uint32_t*>(raw + 0x18u);
-            // Latch single-press edge keys even on 0-tick high-FPS frames so World::step never misses a tap!
-            if (sc == 9u /*F*/ && (g_local_driving_vf_builtin || g_on_foot_stable_ticks >= 3u)) {
-                g_latched_key_edges |= kEdgeF;
-            }
+            const uint64_t m = g_vf_bindings.match_key_action_mask(sc);
             if (g_local_driving_vf_builtin) {
-                switch (sc) {
-                    case 20u: g_latched_key_edges |= kEdgeQ; break;
-                    case 6u:  g_latched_key_edges |= kEdgeC; break;
-                    case 25u: g_latched_key_edges |= kEdgeV; break;
-                    case 5u:  g_latched_key_edges |= kEdgeB; break;
-                    case 18u: g_latched_key_edges |= kEdgeO; break;
-                    case 19u: g_latched_key_edges |= kEdgeP; break;
-                    case 14u: g_latched_key_edges |= kEdgeK; break;
-                    case 17u: g_latched_key_edges |= kEdgeN; break;
-                    case 13u: g_latched_key_edges |= kEdgeJ; break;
-                    case 12u: g_latched_key_edges |= kEdgeI; break;
-                    case 15u: g_latched_key_edges |= kEdgeL; break;
-                    case 16u: g_latched_key_edges |= kEdgeM; break;
-                    case 225u: g_latched_key_edges |= kEdgeShift; break;
-                    case 30u: g_latched_key_edges |= kEdge1; break;
-                    case 31u: g_latched_key_edges |= kEdge2; break;
-                    case 32u: g_latched_key_edges |= kEdge3; break;
-                    case 44u: g_latched_key_edges |= kEdgeSpace; break;
-                    case 11u: g_latched_key_edges |= kEdgeH; break;
-                    case 10u: g_latched_key_edges |= kEdgeG; break;
-                    case 23u: g_latched_key_edges |= kEdgeT; break;
-                    default: break;
+                g_latched_action_mask |= m;
+            } else if (g_on_foot_stable_ticks >= 3u) {
+                constexpr uint64_t kOnFootMask = (1ull << dt_vf::BoardExit) | (1ull << dt_vf::CabDoor);
+                g_latched_action_mask |= (m & kOnFootMask);
+            }
+        }
+        if (type == 0x401u /* SDL_EVENT_MOUSE_BUTTON_DOWN */ && !ui_or_menu_captures_mouse()) {
+            const uint8_t btn = raw[0x18u];
+            if (btn >= 2u && btn <= 8u) {
+                const uint64_t m = g_vf_bindings.match_mouse_action_mask(btn);
+                if (g_local_driving_vf_builtin) {
+                    g_latched_action_mask |= m;
+                } else if (g_on_foot_stable_ticks >= 3u) {
+                    constexpr uint64_t kOnFootMask = (1ull << dt_vf::BoardExit) | (1ull << dt_vf::CabDoor);
+                    g_latched_action_mask |= (m & kOnFootMask);
                 }
             }
         }
@@ -4279,8 +4624,9 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         //   SDL_MouseWheelEvent  (0x403):       +0x1C float y
         if (type == 0x300u /* SDL_EVENT_KEY_DOWN */) {
             const uint32_t sc = *reinterpret_cast<const uint32_t*>(raw + 0x18u);
-            // Swallow driving & range/hotbar KEY_DOWN events while seated (never swallow KEY_UP, Escape, Tab, or F-keys!)
-            if (sc != 41u /*Escape*/ && !ui_or_menu_captures_keyboard() && is_vf_masked_scancode(sc)) {
+            // Swallow driving & bound KEY_DOWN events while seated (never swallow KEY_UP or Escape!)
+            if (sc != 41u /*Escape*/ && !ui_or_menu_captures_keyboard()
+                && (is_vf_masked_scancode(sc) || g_vf_bindings.masks_scancode(sc))) {
                 continue;
             }
             return true;
@@ -4303,8 +4649,6 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
         if (type == 0x401u || type == 0x402u) {
             const uint8_t btn = raw[0x18u];
             const bool down = (type == 0x401u);
-            if (btn == 1u) g_mouse_lmb_down = down;
-            else if (btn == 3u) g_mouse_rmb_down = down;
             // Swallow LMB/RMB button-down while driving (never swallow button-up or UI clicks!)
             if (down && (btn == 1u || btn == 3u) && !ui_or_menu_captures_mouse()) {
                 continue;
@@ -4397,7 +4741,17 @@ void pump_vf_sfx(bool muted) {
         g_pending_vf_audio_dt
     );
 
-    g_vf_sfx.begin_frame_targets();
+    bool listener_in_any_cab = false;
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        if (g_vf.blueprints[v.blueprint_idx].is_external_plugin) continue;
+        if (v.auth.find_player_seat(g_vf.local_player_slot) >= 0 && v.cab_camera) {
+            listener_in_any_cab = true;
+            break;
+        }
+    }
+    g_vf_sfx.begin_frame_targets(listener_in_any_cab);
     bool any_non_ext = false;
     for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
         auto& v = g_vf.vehicles[i];
@@ -4439,7 +4793,7 @@ void pump_vf_sfx(bool muted) {
                 float d = 0.0f, pan = 0.0f;
                 cue_spatial(id, d, pan);
                 const float att = dt_vf_audio::sfx_distance_atten(d, g_vf_sfx.skid_min_d_ovr[id], g_vf_sfx.skid_max_d_ovr[id], in_cab);
-                g_vf_sfx.accumulate_loop(ch, g_vf_sfx.skid_gain_ovr[id] * att * lvl, pitch, pan);
+                g_vf_sfx.accumulate_loop_for_vehicle(v.instance_uid, d, ch, g_vf_sfx.skid_gain_ovr[id] * att * lvl, pitch, pan, false);
             };
             auto trig_skid = [&](dt_vf_audio::SkidSfxId id, float intensity = 1.0f, float pitch = 1.0f) {
                 float d = 0.0f, pan = 0.0f;
@@ -4502,7 +4856,7 @@ void pump_vf_sfx(bool muted) {
                 float d = 0.0f, pan = 0.0f;
                 cue_spatial(id, d, pan);
                 const float att = dt_vf_audio::sfx_distance_atten(d, g_vf_sfx.buggy_min_d_ovr[id], g_vf_sfx.buggy_max_d_ovr[id], in_cab);
-                g_vf_sfx.accumulate_loop(ch, g_vf_sfx.buggy_gain_ovr[id] * att * lvl, pitch, pan);
+                g_vf_sfx.accumulate_loop_for_vehicle(v.instance_uid, d, ch, g_vf_sfx.buggy_gain_ovr[id] * att * lvl, pitch, pan, false);
             };
             auto trig_buggy = [&](dt_vf_audio::BuggySfxId id, float intensity = 1.0f, float pitch = 1.0f) {
                 float d = 0.0f, pan = 0.0f;
@@ -4551,7 +4905,7 @@ void pump_vf_sfx(bool muted) {
                 float d = 0.0f, pan = 0.0f;
                 cue_spatial(id, d, pan);
                 const float att = dt_vf_audio::sfx_distance_atten(d, g_vf_sfx.tx240_min_d_ovr[id], g_vf_sfx.tx240_max_d_ovr[id], in_cab);
-                g_vf_sfx.accumulate_loop(ch, g_vf_sfx.tx240_gain_ovr[id] * att * lvl, pitch, pan);
+                g_vf_sfx.accumulate_loop_for_vehicle(v.instance_uid, d, ch, g_vf_sfx.tx240_gain_ovr[id] * att * lvl, pitch, pan, false);
             };
             auto trig_tx = [&](dt_vf_audio::Tx240SfxId id, float intensity = 1.0f, float pitch = 1.0f) {
                 float d = 0.0f, pan = 0.0f;
@@ -4672,6 +5026,7 @@ void draw_trailer_vehicles_section(float width, float unit);
 void draw_trailer_owned_attachments_section(float width, float unit);
 void draw_trailer_shop_attachments_section(float width, float unit);
 void draw_trailer_shop_machines_section(float width, float unit);
+void draw_trailer_paint_section(float width, float unit);
 void on_mod_settings_ui(float row_height, void*);
 
 inline constexpr uint32_t ui_abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) {
@@ -4732,7 +5087,7 @@ void draw_vf_hud() {
             const auto& v = g_vf.vehicles[hov];
             if (v.active && v.blueprint_idx < g_vf.blueprint_count) {
                 g_hud_line0[0] = '\0';
-                cstr_append(g_hud_line0, sizeof(g_hud_line0), "[F] Enter ");
+                cstr_append(g_hud_line0, sizeof(g_hud_line0), g_last_input_was_gamepad ? "[Y] Enter " : "[F] Enter ");
                 cstr_append(g_hud_line0, sizeof(g_hud_line0), g_vf.blueprints[v.blueprint_idx].display_name);
                 const float tw = measure_w(g_hud_line0);
                 const float pw = tw + 30.0f;
@@ -4761,6 +5116,16 @@ void draw_vf_hud() {
     const auto& v = g_vf.vehicles[dslot];
     const auto& bp = g_vf.blueprints[v.blueprint_idx];
     dt_vf::build_vehicle_hud_model(v, bp, g_last_input_was_gamepad, g_hud_vm);
+    if (g_last_grade_sample.valid
+        && (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact") || dt_vf::cstr_eq(bp.id, "dt_trencher_tx240"))) {
+        dt_vf::format_grade_cut_fill_text(g_last_grade_sample, g_hud_line0, sizeof(g_hud_line0));
+        const dt_vf::VfHudBadgeTone gtone = (g_last_grade_sample.status == 0)
+            ? dt_vf::VfHudBadgeTone::Good
+            : ((g_last_grade_sample.status > 0) ? dt_vf::VfHudBadgeTone::Active : dt_vf::VfHudBadgeTone::Warn);
+        const char* ghint = (g_last_input_was_gamepad && dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact"))
+            ? "LB+D-L/R" : ", / .";
+        dt_vf::vf_hud_add_status(g_hud_vm, "GRADE", g_hud_line0, ghint, gtone);
+    }
 
     struct HudMeasureCtx { float fs; };
     HudMeasureCtx mctx{fs};
@@ -4813,7 +5178,16 @@ void reset_world_session_dead() {
     g_dismount_cooldown_s = 0.0f;
     g_last_paused = false;
     g_last_menu_open = false;
-    g_latched_key_edges = 0u;
+    g_latched_action_mask = 0ull;
+    for (int i = 0; i < 512; ++i) g_prev_kbd_state[i] = false;
+    g_active_pose_crew_count = 0u;
+    g_vf_pose_orig_vtable[0] = nullptr;
+    g_vf_pose_orig_vtable[1] = nullptr;
+    g_orig_machine_get_seat_pose_slot[0] = nullptr;
+    g_orig_machine_get_seat_pose_slot[1] = nullptr;
+    g_vf_grade_offset_m = 0.0f;
+    g_last_grade_sample = dt_vf::GradeSampleResult{};
+    g_vf_ctrl_ui.capture.cancel();
     g_on_foot_stable_ticks = 0u;
     g_poses_updated_this_frame = false;
     g_pending_vf_sfx_pump = false;
@@ -5021,6 +5395,45 @@ void WIN_ABI hook_build_light_clusters(void* renderer, const float* arg2, const 
     }
 }
 
+__attribute__((noinline))
+void handle_shadow_mesh_draw(void* renderer, void* cmd, void* pass,
+                             const float* light_vp, const double* cam_pos, uint64_t is_shadow) {
+    if ((is_shadow & 0xFFu) != 1u || !g_active_world || g_last_paused
+        || !pass || !light_vp || !cam_pos || !dt_vf::is_aligned_user_ptr(renderer) || !g_build) {
+        return;
+    }
+    const float engine_alpha = read_engine_interp_alpha();
+    if (!g_poses_updated_this_frame || dt_vf::absf(engine_alpha - g_last_pose_alpha) > 1e-6f) {
+        g_vf.update_render_poses(engine_alpha, 0.0f);
+        g_poses_updated_this_frame = true;
+        g_last_pose_alpha = engine_alpha;
+    }
+    const auto* r = static_cast<const uint8_t*>(renderer);
+    const size_t rd = g_build->renderer_tail_delta;
+    const auto* owner = *reinterpret_cast<const uint8_t* const*>(r + 0xB28u + rd);
+    if (!dt_vf::is_aligned_user_ptr(owner)) return;
+    void* dev = *reinterpret_cast<void* const*>(owner + 0x00u);
+    if (!dt_vf::is_aligned_user_ptr(dev)) return;
+    const uint32_t shadow_depth_fmt = *reinterpret_cast<const uint32_t*>(r + 0xBB4u + rd);
+    g_vf_renderer.draw_world_vehicles_shadow_pass(dev, cmd, pass, shadow_depth_fmt, light_vp, cam_pos, g_vf);
+}
+
+void WIN_ABI hook_main_shadow_draw(void* renderer, void* cmd, void* pass, void* world,
+                                   const float* light_vp, const double* cam_pos,
+                                   uint64_t is_shadow, float max_dist, void* stats, uint64_t allow_coarse) {
+    auto orig = reinterpret_cast<MeshDrawFn>(g_orig_main_shadow_draw);
+    if (orig) orig(renderer, cmd, pass, world, light_vp, cam_pos, is_shadow, max_dist, stats, allow_coarse);
+    handle_shadow_mesh_draw(renderer, cmd, pass, light_vp, cam_pos, is_shadow);
+}
+
+void WIN_ABI hook_cab_shadow_draw(void* renderer, void* cmd, void* pass, void* world,
+                                  const float* light_vp, const double* cam_pos,
+                                  uint64_t is_shadow, float max_dist, void* stats, uint64_t allow_coarse) {
+    auto orig = reinterpret_cast<MeshDrawFn>(g_orig_cab_shadow_draw);
+    if (orig) orig(renderer, cmd, pass, world, light_vp, cam_pos, is_shadow, max_dist, stats, allow_coarse);
+    handle_shadow_mesh_draw(renderer, cmd, pass, light_vp, cam_pos, is_shadow);
+}
+
 void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
     if (view) {
         const auto* vp = static_cast<const uint8_t*>(view);
@@ -5056,7 +5469,19 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
         const dt_vf::DtLights0Cbuf* lights0_cbuf = (dt_vf::is_aligned_user_ptr(renderer) && g_build && g_build->off_lights0_cbuf != 0u)
             ? reinterpret_cast<const dt_vf::DtLights0Cbuf*>(static_cast<const uint8_t*>(renderer) + g_build->off_lights0_cbuf)
             : nullptr;
-        g_vf_renderer.draw_world_vehicles(renderer, cmd, view, g_vf, hover_slot, lights0_cbuf);
+        void* shadow_tex = nullptr;
+        void* shadow_sampler = nullptr;
+        if (dt_vf::is_aligned_user_ptr(renderer) && g_build) {
+            const auto* rbytes = static_cast<const uint8_t*>(renderer);
+            const size_t rd = g_build->renderer_tail_delta;
+            void* st = *reinterpret_cast<void* const*>(rbytes + 0xB78u + rd);
+            void* ss = *reinterpret_cast<void* const*>(rbytes + 0xB88u + rd);
+            if (dt_vf::is_aligned_user_ptr(st) && dt_vf::is_aligned_user_ptr(ss)) {
+                shadow_tex = st;
+                shadow_sampler = ss;
+            }
+        }
+        g_vf_renderer.draw_world_vehicles(renderer, cmd, view, g_vf, hover_slot, lights0_cbuf, shadow_tex, shadow_sampler);
         if (!g_logged_first_vf_render && g_vf_renderer.vehicles_drawn > 0u) {
             g_logged_first_vf_render = true;
             if (g_api && g_api->log) {
@@ -5069,8 +5494,104 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
     if (orig) orig(renderer, cmd, view);
 }
 
+// ============================================================================
+// Native Settings -> Controls -> EDIT Hooks (Shared "dt.controls_ui" v1)
+// ============================================================================
+void ctrl_svc_set_active_filter(const char* filter_id) { g_vf_controls_coord.set_active_filter(filter_id); }
+const char* ctrl_svc_get_active_filter() { return g_vf_controls_coord.get_active_filter(); }
+uint8_t ctrl_svc_is_filter_active(const char* filter_id) { return g_vf_controls_coord.is_filter_active(filter_id); }
+void ctrl_svc_clear_if_vanilla_changed(int32_t showing_val) { g_vf_controls_coord.clear_if_vanilla_changed(showing_val); }
+
+const DtControlsUiApi g_vf_controls_ui_vtable = {
+    DT_CONTROLS_UI_API_VERSION,
+    sizeof(DtControlsUiApi),
+    ctrl_svc_set_active_filter,
+    ctrl_svc_get_active_filter,
+    ctrl_svc_is_filter_active,
+    ctrl_svc_clear_if_vanilla_changed,
+};
+
+uint64_t WIN_ABI hook_controls_panel(void* state, uint64_t a2, uint64_t a3, uint64_t a4,
+                                     uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, uint64_t a9) {
+    load_sfx_config_once();
+    g_controls_panel_frame = g_ui_frame_seq;
+    g_vf_ctrl_ui.on_panel_begin(state, g_controls_ui_svc);
+    auto orig = reinterpret_cast<ControlsPanelFn>(g_orig_controls_panel);
+    const uint64_t ret = orig ? orig(state, a2, a3, a4, a5, a6, a7, a8, a9) : 0ull;
+    g_vf_ctrl_ui.on_panel_end(state);
+    return ret;
+}
+
+bool WIN_ABI hook_controls_showing_begin(const char* label, const char* preview, int flags) {
+    auto orig = reinterpret_cast<UiBeginComboFn>(g_orig_controls_showing_begin);
+    if (!orig) return false;
+    if (label && dt_vf::cstr_eq(label, "##view")) {
+        preview = g_vf_ctrl_ui.on_showing_combo_begin(preview, g_controls_ui_svc);
+        const bool open = orig(label, preview, flags);
+        if (open) g_vf_ctrl_ui.on_showing_combo_opened(g_controls_ui_svc);
+        return open;
+    }
+    return orig(label, preview, flags);
+}
+
+void WIN_ABI hook_controls_showing_end() {
+    g_vf_ctrl_ui.on_showing_combo_end(g_vf_ctrl_imgui, g_controls_ui_svc);
+    auto orig = reinterpret_cast<UiEndComboFn>(g_orig_controls_showing_end);
+    if (orig) orig();
+}
+
+void WIN_ABI hook_controls_before_filter(const UiVec2& pos) {
+    auto orig = reinterpret_cast<UiSetCursorFn>(g_orig_controls_before_filter);
+    if (orig) orig(pos);
+    g_vf_ctrl_ui.on_before_filter(g_controls_ui_svc);
+}
+
+void WIN_ABI hook_controls_scroll_end(void* text_str) {
+    if (g_vf_ctrl_ui.on_scroll_end_should_draw(g_controls_ui_svc)) {
+        if (dt_vf::draw_vf_controls_sections(g_vf_ctrl_imgui, g_vf_ctrl_ui, g_vf_bindings, g_controls_ui_svc)) {
+            g_skid_layout_pref = static_cast<uint8_t>(g_vf_bindings.layout);
+            for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+                auto& vv = g_vf.vehicles[i];
+                if (vv.active && vv.blueprint_idx < g_vf.blueprint_count
+                    && g_vf.blueprints[vv.blueprint_idx].meta.has_cap(dt_vf::kCapExcavation)) {
+                    vv.op.layout = g_vf_bindings.layout;
+                }
+            }
+            save_sfx_config();
+        }
+    }
+    auto orig = reinterpret_cast<ControlsScrollEndFn>(g_orig_controls_scroll_end);
+    if (orig) orig(text_str);
+}
+
+int32_t WIN_ABI hook_controls_auto_showing(void* world) {
+    auto orig = reinterpret_cast<ControlsAutoShowingFn>(g_orig_controls_auto_showing);
+    const int32_t stock_ret = orig ? orig(world) : DT_CONTROLS_UI_SHOWING_EVERYTHING;
+    return g_vf_ctrl_ui.on_auto_showing(g_local_driving_vf_builtin, stock_ret, g_controls_ui_svc);
+}
+
+void WIN_ABI hook_controls_reset_confirm(void* bindings_mgr) {
+    auto orig = reinterpret_cast<ControlsResetConfirmFn>(g_orig_controls_reset_confirm);
+    if (orig) orig(bindings_mgr);
+    g_vf_bindings.reset_all(dt_vf::SkidControlLayout::ClassicKb);
+    g_skid_layout_pref = 0u;
+    g_vf_ctrl_ui.capture.cancel();
+    save_sfx_config();
+}
+
 template <size_t Site>
 void WIN_ABI hook_imgui_render() {
+    ++g_ui_frame_seq;
+    if (g_vf_ctrl_ui.capture.active) {
+        if (g_ui_frame_seq > g_controls_panel_frame + 2u) {
+            g_vf_ctrl_ui.capture.cancel();
+        } else {
+            const dt_vf::GamepadRawState cpad = poll_sdl_gamepad();
+            if (dt_vf::vf_process_gamepad_capture(g_vf_ctrl_ui, g_vf_bindings, cpad) == dt_vf::VfCaptureResult::Bound) {
+                save_sfx_config();
+            }
+        }
+    }
     if (Site != 1u && g_active_world != nullptr) {
         // Sites 0/2/3 run on Title/Main Menu -> clean session reset (Host/SP saves only!)
         // The gameplay World and its Jolt PhysicsSystem are already destroyed here.
@@ -5146,21 +5667,21 @@ void WIN_ABI hook_shop_end_child() {
         const uint8_t in_paint = st[0xD0u];
         g_shop_injected_this_frame = true;
 
-        if (in_paint == 0u) {
-            const float unit = g_ui_font_size();
-            const float width = g_ui_available().x;
-            if (in_shop == 0u) {
-                if (board_tab == 0u) {
-                    draw_trailer_vehicles_section(width, unit);
-                } else if (board_tab == 1u) {
-                    draw_trailer_owned_attachments_section(width, unit);
-                }
-            } else {
-                if (shop_tab == 0u) {
-                    draw_trailer_shop_attachments_section(width, unit);
-                } else if (shop_tab == 1u) {
-                    draw_trailer_shop_machines_section(width, unit);
-                }
+        const float unit = g_ui_font_size();
+        const float width = g_ui_available().x;
+        if (in_paint != 0u) {
+            draw_trailer_paint_section(width, unit);
+        } else if (in_shop == 0u) {
+            if (board_tab == 0u) {
+                draw_trailer_vehicles_section(width, unit);
+            } else if (board_tab == 1u) {
+                draw_trailer_owned_attachments_section(width, unit);
+            }
+        } else {
+            if (shop_tab == 0u) {
+                draw_trailer_shop_attachments_section(width, unit);
+            } else if (shop_tab == 1u) {
+                draw_trailer_shop_machines_section(width, unit);
             }
         }
     }
@@ -5209,6 +5730,7 @@ void WIN_ABI hook_destroy_gpu_device(void* dev) {
         g_sdl_destroy_audio(g_sfx_audio_stream);
         g_sfx_audio_stream = nullptr;
     }
+    close_sdl_gamepad();
     g_audio_open_retry_cd = 0u;
     g_audio_last_l = 0;
     g_audio_last_r = 0;
@@ -5739,9 +6261,17 @@ void draw_trailer_shop_attachments_section(float width, float unit) {
             append_u32(g_ui_btn, sizeof(g_ui_btn), a);
             if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, nullptr)
                 && dt_vf::isfinite_d(*credits_ptr)) {
-                const auto res = g_vf.buy_attachment(pslot, att.id, *credits_ptr);
-                if (res.status == dt_vf::PurchaseStatus::Ok && pslot == 0) {
-                    save_sidecar_to_disk(g_active_site_hash);
+                double local_cr = *credits_ptr;
+                bool sent_host = false;
+                const auto res = g_vf.request_buy_attachment(pslot, att.id, local_cr, &sent_host);
+                if (sent_host) {
+                    set_toast("Requested purchase from host...");
+                } else if (res.status == dt_vf::PurchaseStatus::Ok) {
+                    *credits_ptr = local_cr;
+                    if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+                    set_toast("Custom attachment purchased!");
+                } else if (res.status == dt_vf::PurchaseStatus::InsufficientCredits) {
+                    set_toast("Not enough money");
                 }
             }
         } else if (carrier_slot >= 0 && !fitted) {
@@ -5828,8 +6358,13 @@ void draw_trailer_shop_machines_section(float width, float unit) {
             owned, false, g_ui_btn);
 
         if (act.card_clicked && !owned && dt_vf::isfinite_d(*credits_ptr)) {
-            const auto res = g_vf.buy_blueprint(pslot, bp.id, *credits_ptr);
-            if (res.status == dt_vf::PurchaseStatus::Ok) {
+            double local_cr = *credits_ptr;
+            bool sent_host = false;
+            const auto res = g_vf.request_buy_blueprint(pslot, bp.id, local_cr, &sent_host);
+            if (sent_host) {
+                set_toast("Requested purchase from host...");
+            } else if (res.status == dt_vf::PurchaseStatus::Ok) {
+                *credits_ptr = local_cr;
                 if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
                 set_toast("Custom vehicle purchased!");
             } else if (res.status == dt_vf::PurchaseStatus::InsufficientCredits) {
@@ -5842,6 +6377,104 @@ void draw_trailer_shop_machines_section(float width, float unit) {
     const uint32_t rows = (card_ord + cols - 1u) / cols;
     g_ui_set_cursor({grid_origin.x, grid_origin.y + static_cast<float>(rows) * (card_h + gap_y)});
     if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.4f});
+}
+
+void try_buy_vehicle_paint(uint32_t uid, uint32_t area, DtVfColorRgb rgb, bool is_custom) {
+    if (!g_active_world) return;
+    const int32_t pslot = g_vf.local_player_slot;
+    auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
+    double cr = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
+    bool sent_host = false;
+    if (g_vf.request_buy_paint(uid, area, rgb, is_custom, pslot, cr, &sent_host)) {
+        if (sent_host) {
+            set_toast("Requested paint from host...");
+        } else {
+            *credits_ptr = cr;
+            if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+            set_toast(is_custom ? "Applied custom RGB paint!" : "Painted zone!");
+        }
+    } else {
+        set_toast(is_custom ? "Insufficient credits ($200 required)" : "Insufficient credits ($300 required)");
+    }
+}
+
+__attribute__((noinline))
+void draw_trailer_paint_section(float width, float unit) {
+    const int32_t pslot = g_vf.local_player_slot;
+    uint32_t owned_slots[dt_vf::kMaxActiveVehicles]{};
+    uint32_t owned_cnt = 0u;
+    for (uint32_t i = 0u; i < dt_vf::kMaxActiveVehicles; ++i) {
+        const auto& v = g_vf.vehicles[i];
+        if (!v.active || v.auth.owner_slot != pslot || v.blueprint_idx >= g_vf.blueprint_count) continue;
+        if (g_vf.blueprints[v.blueprint_idx].is_external_plugin) continue;
+        owned_slots[owned_cnt++] = i;
+    }
+    if (owned_cnt == 0u) return;
+
+    g_ui_header("CUSTOM VEHICLE PAINT", width, "Select a deployed custom vehicle, zone, and color swatch.", 0u, unit * 0.85f, 4u);
+    if (g_selected_paint_veh_slot >= owned_cnt) g_selected_paint_veh_slot = 0u;
+    const auto& tv = g_vf.vehicles[owned_slots[g_selected_paint_veh_slot]];
+    const auto& bp = g_vf.blueprints[tv.blueprint_idx];
+    const uint32_t area_cnt = (bp.paint.area_count > 0u) ? bp.paint.area_count : 1u;
+    if (g_selected_paint_area_ui >= area_cnt) g_selected_paint_area_ui = 0u;
+    if (g_selected_swatch_ui >= dt_vf::kStockSwatchCount) g_selected_swatch_ui = 0u;
+
+    const float line_h = unit * 1.95f;
+    const UiVec2 r0 = g_ui_cursor();
+    if (owned_cnt > 1u) {
+        if (g_ui_paper_button("< Veh###vf_pt_vp", 0u, 0u, 0.82f, nullptr)) {
+            g_selected_paint_veh_slot = (g_selected_paint_veh_slot + owned_cnt - 1u) % owned_cnt;
+        }
+        g_ui_same_line(0.0f, unit * 0.25f);
+        if (g_ui_paper_button("Veh >###vf_pt_vn", 0u, 0u, 0.82f, nullptr)) {
+            g_selected_paint_veh_slot = (g_selected_paint_veh_slot + 1u) % owned_cnt;
+        }
+        g_ui_same_line(0.0f, unit * 0.40f);
+    }
+    if (g_ui_paper_button("Zone >###vf_pt_zn", 0u, 0u, 0.82f, nullptr)) {
+        g_selected_paint_area_ui = (g_selected_paint_area_ui + 1u) % area_cnt;
+    }
+    g_ui_same_line(0.0f, unit * 0.45f);
+    g_ui_tmp[0] = '\0';
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.display_name);
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), " - ");
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), bp.paint.areas[g_selected_paint_area_ui].name);
+    const UiVec2 l0 = g_ui_cursor();
+    g_ui_draw_label(2, {l0.x, l0.y + unit * 0.24f}, g_ui_tmp, 0.0f, 0);
+    g_ui_set_cursor({r0.x, r0.y + line_h});
+
+    const UiVec2 r1 = g_ui_cursor();
+    if (g_ui_paper_button("< Swatch###vf_pt_sp", 0u, 0u, 0.80f, nullptr)) {
+        g_selected_swatch_ui = (g_selected_swatch_ui + dt_vf::kStockSwatchCount - 1u) % dt_vf::kStockSwatchCount;
+    }
+    g_ui_same_line(0.0f, unit * 0.25f);
+    if (g_ui_paper_button("Swatch >###vf_pt_sn", 0u, 0u, 0.80f, nullptr)) {
+        g_selected_swatch_ui = (g_selected_swatch_ui + 1u) % dt_vf::kStockSwatchCount;
+    }
+    g_ui_same_line(0.0f, unit * 0.35f);
+    const auto& sw = dt_vf::kStockSwatches[g_selected_swatch_ui];
+    draw_inline_color_swatch(sw.rgb.r, sw.rgb.g, sw.rgb.b, unit * 1.15f);
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Paint ($300)###vf_pt_go", 0u, 0u, 0.84f, nullptr)) {
+        try_buy_vehicle_paint(tv.instance_uid, g_selected_paint_area_ui, sw.rgb, false);
+    }
+    g_ui_same_line(0.0f, unit * 0.45f);
+    const UiVec2 l1 = g_ui_cursor();
+    g_ui_draw_label(2, {l1.x, l1.y + unit * 0.24f}, sw.name, 0.0f, 0);
+    g_ui_set_cursor({r1.x, r1.y + line_h});
+
+    if (g_ui_slider_float) {
+        g_ui_slider_float("R###vf_pt_r", &g_custom_paint_rgb[0], 0.0f, 1.0f, 0.0f);
+        g_ui_slider_float("G###vf_pt_g", &g_custom_paint_rgb[1], 0.0f, 1.0f, 0.0f);
+        g_ui_slider_float("B###vf_pt_b", &g_custom_paint_rgb[2], 0.0f, 1.0f, 0.0f);
+    }
+    draw_inline_color_swatch(g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2], unit * 1.15f);
+    g_ui_same_line(0.0f, unit * 0.35f);
+    if (g_ui_paper_button("Custom RGB ($200)###vf_pt_rgb", 0u, 0u, 0.84f, nullptr)) {
+        const DtVfColorRgb custom_rgb{g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2]};
+        try_buy_vehicle_paint(tv.instance_uid, g_selected_paint_area_ui, custom_rgb, true);
+    }
+    if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.55f});
 }
 
 // ============================================================================
@@ -6063,21 +6696,7 @@ void on_mod_settings_ui(float row_height, void*) {
         if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
             set_toast("Spawn vehicle first to paint it");
         } else {
-            auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
-            double cr = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
-            bool sent_host = false;
-            const uint32_t uid = g_vf.vehicles[target_veh_slot].instance_uid;
-            if (g_vf.request_buy_paint(uid, g_selected_paint_area_ui, cur_sw.rgb, false, pslot, cr, &sent_host)) {
-                if (sent_host) {
-                    set_toast("Paint request sent to Host...");
-                } else {
-                    *credits_ptr = cr;
-                    if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
-                    set_toast("Painted zone!");
-                }
-            } else {
-                set_toast("Insufficient credits ($300 required)");
-            }
+            try_buy_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui, cur_sw.rgb, false);
         }
     }
     g_ui_same_line(0.0f, unit * 0.45f);
@@ -6101,22 +6720,8 @@ void on_mod_settings_ui(float row_height, void*) {
         if (target_veh_slot < 0 || !g_vf.vehicles[target_veh_slot].active) {
             set_toast("Spawn vehicle first to paint it");
         } else {
-            auto* credits_ptr = reinterpret_cast<double*>(static_cast<uint8_t*>(g_active_world) + g_build->off_world_credits);
-            double cr = dt_vf::isfinite_d(*credits_ptr) ? *credits_ptr : 0.0;
-            bool sent_host = false;
-            const uint32_t uid = g_vf.vehicles[target_veh_slot].instance_uid;
             const DtVfColorRgb custom_rgb{g_custom_paint_rgb[0], g_custom_paint_rgb[1], g_custom_paint_rgb[2]};
-            if (g_vf.request_buy_paint(uid, g_selected_paint_area_ui, custom_rgb, true, pslot, cr, &sent_host)) {
-                if (sent_host) {
-                    set_toast("Custom paint request sent to Host...");
-                } else {
-                    *credits_ptr = cr;
-                    if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
-                    set_toast("Applied custom RGB paint!");
-                }
-            } else {
-                set_toast("Insufficient credits ($200 required)");
-            }
+            try_buy_vehicle_paint(g_vf.vehicles[target_veh_slot].instance_uid, g_selected_paint_area_ui, custom_rgb, true);
         }
     }
     g_ui_same_line(0.0f, unit * 0.35f);
@@ -6138,6 +6743,7 @@ void on_mod_settings_ui(float row_height, void*) {
     };
     if (g_ui_paper_button(kLayoutLabels[g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u], 0u, 0u, 0.82f, nullptr)) {
         g_skid_layout_pref = static_cast<uint8_t>((g_skid_layout_pref + 1u) % 5u);
+        g_vf_bindings.apply_layout_preset(static_cast<dt_vf::SkidControlLayout>(g_skid_layout_pref));
         cfg_dirty = true;
     }
     g_ui_same_line(0.0f, unit * 0.35f);
@@ -6612,6 +7218,14 @@ void on_post_init_bind_services(void*) {
             if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound dt.heavy_shaders v1 service");
         }
     }
+    {
+        uint32_t ver = 0u;
+        const auto* ctrl_svc = static_cast<const DtControlsUiApi*>(
+            g_api->query_service(DT_CONTROLS_UI_SERVICE_NAME, DT_CONTROLS_UI_API_VERSION, &ver));
+        if (ctrl_svc && ctrl_svc->api_version >= DT_CONTROLS_UI_API_VERSION) {
+            g_controls_ui_svc = ctrl_svc;
+        }
+    }
     // Detect active visual material/shader mods so custom vehicles seamlessly match both vanilla & modded stock machines
     if (g_vf_renderer.heavy_shaders_svc != nullptr
         || GetModuleHandleA("heavy_shaders.dll") != nullptr
@@ -6665,7 +7279,7 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
         // Never wait on worker threads inside DllMain loader lock; free buffers only if worker already joined.
         if (!g_asset_worker_thread) {
             g_vf_renderer.release_cpu_meshes();
-            g_vf_sfx.release_clips();
+            if (g_bss_objects_constructed) g_vf_sfx.release_clips();
             free_vf_eng_owned_allocs();
         }
     }
@@ -6685,7 +7299,16 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         return DT_MOD_ERR_UNSUPPORTED_BUILD;
     }
 
+    if (!g_bss_objects_constructed) {
+        g_vf_sfx_store.construct();
+        g_vf_engine_pool_store.construct();
+        g_light_collector_store.construct();
+        g_vf_ctrl_ui_store.construct();
+        g_bss_objects_constructed = true;
+    }
     g_vf.init_defaults();
+    g_vf_bindings.apply_defaults(dt_vf::SkidControlLayout::ClassicKb);
+    g_vf_default_bindings.apply_defaults(dt_vf::SkidControlLayout::ClassicKb);
     g_vf_engine_pool.init_custom_only_pool();
     g_vf.audio.attach_local_service(&g_vf_engine_svc_vtable);
     init_default_bp_engine_banks();
@@ -6823,6 +7446,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     gpu.bind_pipeline    = reinterpret_cast<decltype(gpu.bind_pipeline)>(api->resolve_rva(0x135BE20u + td));
     gpu.bind_vertex      = reinterpret_cast<decltype(gpu.bind_vertex)>(api->resolve_rva(0x135BE40u + td));
     gpu.bind_index       = reinterpret_cast<decltype(gpu.bind_index)>(api->resolve_rva(0x135BE30u + td));
+    gpu.bind_fragment_samplers = reinterpret_cast<decltype(gpu.bind_fragment_samplers)>(api->resolve_rva(0x135BDF0u + td));
     gpu.set_viewport     = reinterpret_cast<decltype(gpu.set_viewport)>(api->resolve_rva(0x135EF00u + td));
     gpu.set_scissor      = reinterpret_cast<decltype(gpu.set_scissor)>(api->resolve_rva(0x135EEC0u + td));
     gpu.push_vs_uniform  = reinterpret_cast<decltype(gpu.push_vs_uniform)>(api->resolve_rva(0x135E720u + td));
@@ -6845,8 +7469,11 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_sdl_destroy_audio    = reinterpret_cast<SdlDestroyAudioFn>(api->resolve_rva(0x135C3D0u + td));
     g_sdl_get_gamepads     = reinterpret_cast<SdlGetGamepadsFn>(api->resolve_rva(0x135D180u + td));
     g_sdl_open_gamepad     = reinterpret_cast<SdlOpenGamepadFn>(api->resolve_rva(0x135E580u + td));
+    g_sdl_close_gamepad    = reinterpret_cast<SdlCloseGamepadFn>(api->resolve_rva(0x135BFC0u + td));
     g_sdl_get_gamepad_axis = reinterpret_cast<SdlGetGamepadAxisFn>(api->resolve_rva(0x135CEB0u + td));
     g_sdl_get_gamepad_button = reinterpret_cast<SdlGetGamepadButtonFn>(api->resolve_rva(0x135CEE0u + td));
+    g_world_sample_grade_area = g_build->world_sample_grade_area
+        ? reinterpret_cast<dt_vf::GradeSampleAreaFn>(api->resolve_rva(g_build->world_sample_grade_area)) : nullptr;
 
     g_phys_npq_cast_ray = g_build->phys_npq_cast_ray
         ? reinterpret_cast<PhysNpqCastRayFn>(api->resolve_rva(g_build->phys_npq_cast_ray)) : nullptr;
@@ -6905,6 +7532,24 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui_dummy             = reinterpret_cast<UiDummyFn>(api->resolve_rva(0x17FED90u + id));
     g_ui_invisible_button  = reinterpret_cast<UiInvisibleButtonFn>(api->resolve_rva(0x17FB700u + id));
     g_ui_is_item_hovered   = reinterpret_cast<UiIsItemHoveredFn>(api->resolve_rva(0x1799020u + id));
+    g_ui_selectable        = reinterpret_cast<UiSelectableFn>(api->resolve_rva(0x180FB10u + id));
+    g_ui_push_id           = reinterpret_cast<UiPushIdFn>(api->resolve_rva(0x178A7F0u + id));
+    g_ui_pop_id            = reinterpret_cast<UiPopIdFn>(api->resolve_rva(0x1799CB0u + id));
+    g_vf_ctrl_imgui.get_window_drawlist = g_ui_get_win_drawlist;
+    g_vf_ctrl_imgui.add_line            = g_ui_add_line;
+    g_vf_ctrl_imgui.add_rect            = g_ui_add_rect;
+    g_vf_ctrl_imgui.add_rect_filled     = g_ui_add_rect_filled;
+    g_vf_ctrl_imgui.cursor              = g_ui_cursor;
+    g_vf_ctrl_imgui.set_cursor          = g_ui_set_cursor;
+    g_vf_ctrl_imgui.available           = g_ui_available;
+    g_vf_ctrl_imgui.draw_label          = g_ui_draw_label;
+    g_vf_ctrl_imgui.font_size           = g_ui_font_size;
+    g_vf_ctrl_imgui.push_id             = g_ui_push_id;
+    g_vf_ctrl_imgui.pop_id              = g_ui_pop_id;
+    g_vf_ctrl_imgui.dummy               = g_ui_dummy;
+    g_vf_ctrl_imgui.paper_button        = g_ui_paper_button;
+    g_vf_ctrl_imgui.selectable          = g_ui_selectable;
+    g_vf_ctrl_imgui.calc_text_size      = g_ui_calc_text_size;
     g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
     g_render_interp_alpha = static_cast<const float*>(api->resolve_rva(g_build->render_interp_alpha));
     g_fixed_dt = static_cast<const float*>(api->resolve_rva(g_build->fixed_dt));
@@ -7061,12 +7706,61 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         if (rc != DT_MOD_OK) return rc;
     }
 
+    if (g_build->main_shadow_draw_site != 0u && g_build->shadow_mesh_draw_target != 0u) {
+        rc = api->hook_call(g_build->main_shadow_draw_site, g_build->shadow_mesh_draw_target,
+                            reinterpret_cast<void*>(&hook_main_shadow_draw), &g_orig_main_shadow_draw);
+        if (rc != DT_MOD_OK) return rc;
+    }
+    if (g_build->cab_shadow_draw_site != 0u && g_build->shadow_mesh_draw_target != 0u) {
+        rc = api->hook_call(g_build->cab_shadow_draw_site, g_build->shadow_mesh_draw_target,
+                            reinterpret_cast<void*>(&hook_cab_shadow_draw), &g_orig_cab_shadow_draw);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
+    if (g_build->controls_panel_site != 0u && g_build->controls_panel_target != 0u) {
+        rc = api->hook_call(g_build->controls_panel_site, g_build->controls_panel_target,
+                            reinterpret_cast<void*>(&hook_controls_panel), &g_orig_controls_panel);
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(g_build->controls_showing_begin_site, 0x1800620u + id,
+                            reinterpret_cast<void*>(&hook_controls_showing_begin), &g_orig_controls_showing_begin);
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(g_build->controls_showing_end_site, 0x1800C80u + id,
+                            reinterpret_cast<void*>(&hook_controls_showing_end), &g_orig_controls_showing_end);
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(g_build->controls_before_filter_site, 0x176EAB0u + id,
+                            reinterpret_cast<void*>(&hook_controls_before_filter), &g_orig_controls_before_filter);
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(g_build->controls_scroll_end_site, g_build->controls_scroll_end_target,
+                            reinterpret_cast<void*>(&hook_controls_scroll_end), &g_orig_controls_scroll_end);
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(g_build->controls_auto_showing_site, g_build->controls_auto_showing_target,
+                            reinterpret_cast<void*>(&hook_controls_auto_showing), &g_orig_controls_auto_showing);
+        if (rc != DT_MOD_OK) return rc;
+        rc = api->hook_call(g_build->controls_reset_confirm_site, g_build->controls_reset_confirm_target,
+                            reinterpret_cast<void*>(&hook_controls_reset_confirm), &g_orig_controls_reset_confirm);
+        if (rc != DT_MOD_OK) return rc;
+    }
+
     if (DT_HOST_HAS_FIELD(api, register_mod_settings_section) && api->register_mod_settings_section) {
         api->register_mod_settings_section("VEHICLE FRAMEWORK", &on_mod_settings_ui, nullptr);
     }
     if (DT_HOST_HAS_FIELD(api, register_service) && api->register_service) {
         rc = api->register_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &g_vf_service_vtable);
         if (rc != DT_MOD_OK) return rc;
+        // Register or bind shared "dt.controls_ui" v1 coordinator for N-mod coexistence in Controls -> EDIT.
+        {
+            uint32_t existing_ver = 0u;
+            const auto* existing_ctrl = (DT_HOST_HAS_FIELD(api, query_service) && api->query_service)
+                ? static_cast<const DtControlsUiApi*>(
+                    api->query_service(DT_CONTROLS_UI_SERVICE_NAME, DT_CONTROLS_UI_API_VERSION, &existing_ver))
+                : nullptr;
+            if (existing_ctrl && existing_ctrl->api_version >= DT_CONTROLS_UI_API_VERSION) {
+                g_controls_ui_svc = existing_ctrl;
+            } else {
+                (void)api->register_service(DT_CONTROLS_UI_SERVICE_NAME, DT_CONTROLS_UI_API_VERSION, &g_vf_controls_ui_vtable);
+                g_controls_ui_svc = &g_vf_controls_ui_vtable;
+            }
+        }
         // If standalone engine-sounds (priority 45) is not loaded, publish VF's embedded engine synth
         // under "dt.engine_sounds" v1 so third-party vehicle/audio plugins can register custom banks too.
         if (g_vf.audio.svc == nullptr) {

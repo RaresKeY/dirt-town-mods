@@ -63,13 +63,15 @@ class TestVehicleAndAudioMods(unittest.TestCase):
         src = (
             '#include "sdk/dt_mod_api.h"\n'
             '#include "sdk/dt_asset_overlay_api.h"\n'
+            '#include "sdk/dt_controls_ui_api.h"\n'
             '#include "sdk/dt_engine_sounds_api.h"\n'
             '#include "sdk/dt_temporal_mv_api.h"\n'
             '#include "sdk/dt_vehicle_framework_api.h"\n'
             '#include "sdk/dt_vehicle_opt_api.h"\n'
             'int check_c11(void) {\n'
-            '    return DT_HOST_API_VERSION + DT_ASSET_OVERLAY_API_VERSION + DT_ENGINE_SOUNDS_API_VERSION\n'
-            '         + DT_TEMPORAL_MV_API_VERSION + DT_VEHICLE_FRAMEWORK_API_VERSION + DT_VEHICLE_OPT_ABI_VERSION;\n'
+            '    return DT_HOST_API_VERSION + DT_ASSET_OVERLAY_API_VERSION + DT_CONTROLS_UI_API_VERSION\n'
+            '         + DT_ENGINE_SOUNDS_API_VERSION + DT_TEMPORAL_MV_API_VERSION\n'
+            '         + DT_VEHICLE_FRAMEWORK_API_VERSION + DT_VEHICLE_OPT_ABI_VERSION;\n'
             '}\n'
         )
         proc = subprocess.run(

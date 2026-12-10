@@ -1252,6 +1252,49 @@ def verify_disassembly_struct_contracts(
             ],
         )
 
+    # 26. Vehicle Framework 16p remote avatar machine_active offset in avatar_pose_prep
+    if vf_prof and "off_world_machine_active" in vf_prof:
+        ma_off = int(vf_prof["off_world_machine_active"])  # type: ignore[arg-type]
+        expect_dis(
+            f"AvatarPosePrep World::machine_active=+0x{ma_off:X}",
+            int(vf_prof["avatar_pose_prep_target"]),  # type: ignore[arg-type]
+            0x5200,
+            [(f"World::machine_active +0x{ma_off:x}", rf"0x{ma_off:x}\(")],
+        )
+
+    # 27. Vehicle Framework Wave 4 Grade-Grid evaluator & on_grade_tol layout contracts
+    if vf_prof and "world_sample_grade_area" in vf_prof:
+        ga_off = int(vf_prof["off_world_grade_areas"])  # type: ignore[arg-type]
+        gs_off = int(vf_prof["off_world_grade_surfaces"])  # type: ignore[arg-type]
+        gc_off = int(vf_prof["off_world_grade_cfg"])  # type: ignore[arg-type]
+        tol_off = int(vf_prof["off_world_on_grade_tol"])  # type: ignore[arg-type]
+        expect_dis(
+            f"World::sampleGradeArea areas=+0x{ga_off:X} surf=+0x{gs_off:X} cfg=+0x{gc_off:X} tol=+0x{tol_off:X}",
+            int(vf_prof["world_sample_grade_area"]),  # type: ignore[arg-type]
+            0x460,
+            [
+                (f"grade_areas.sticks +0x{ga_off + 8:x}", rf"0x{ga_off + 8:x}\("),
+                (f"grade_surfaces +0x{gs_off:x}", rf"0x{gs_off:x}\("),
+                (f"grade_cfg +0x{gc_off:x}", rf"0x{gc_off:x}\("),
+                (f"on_grade_tol +0x{tol_off:x}", rf"0x{tol_off:x}\("),
+            ],
+        )
+
+    # 28. Vehicle Framework Wave 4 Main/Cab Shadow MeshDraw call-site stack ABI contract
+    if vf_prof and "main_shadow_draw_site" in vf_prof and "cab_shadow_draw_site" in vf_prof:
+        for lbl, fld in (("MainShadow MeshDraw", "main_shadow_draw_site"), ("CabShadow MeshDraw", "cab_shadow_draw_site")):
+            site = int(vf_prof[fld])  # type: ignore[arg-type]
+            expect_dis(
+                f"{lbl} call-site stack ABI @ 0x{site:X}",
+                site - 0x60,
+                0x68,
+                [
+                    ("arg5 light_vp +0x20(%rsp)", r"0x20\(%rsp\)"),
+                    ("arg6 cam_pos +0x28(%rsp)", r"0x28\(%rsp\)"),
+                    ("arg7 is_shadow=1 +0x30(%rsp)", r"\$0x1,\s*0x30\(%rsp\)"),
+                ],
+            )
+
     return errors, [f"Verified {len(passed)} disassembly struct contracts"]
 
 
@@ -1404,23 +1447,43 @@ def run_self_test() -> int:
                 "off_world_trees", "off_world_species",
                 "wake_tree_on_roots", "cut_tree_roots_through",
                 "split_buck_log", "remove_whole_log",
+                "off_world_machine_active",
+                "controls_panel_site", "controls_panel_target",
+                "controls_showing_begin_site", "controls_showing_end_site",
+                "controls_before_filter_site", "controls_scroll_end_site",
+                "controls_scroll_end_target", "controls_auto_showing_site",
+                "controls_auto_showing_target", "controls_reset_confirm_site",
+                "controls_reset_confirm_target",
+                "world_sample_grade_area", "off_world_grade_areas",
+                "off_world_grade_surfaces", "off_world_grade_revision",
+                "off_world_grade_cfg", "off_world_on_grade_tol",
+                "shadow_mesh_draw_target", "main_shadow_draw_site", "cab_shadow_draw_site",
             )
             missing_vf = [f for f in req_vf_fields if int(vf_prof.get(f, 0)) == 0]  # type: ignore[arg-type]
             if missing_vf:
                 errs.append(f"Missing/zero VF fields for {build_id}: {missing_vf}")
             else:
-                blc_site = int(vf_prof["build_light_clusters_site"])  # type: ignore[arg-type]
-                blc_tgt = int(vf_prof["build_light_clusters_target"])  # type: ignore[arg-type]
-                if not any(
-                    o.mod == "vehicle-framework"
-                    and o.kind == "hook_call"
-                    and o.rva == blc_site
-                    and o.expected_target == blc_tgt
-                    for o in ops
+                for site_f, tgt_f in (
+                    ("build_light_clusters_site", "build_light_clusters_target"),
+                    ("main_shadow_draw_site", "shadow_mesh_draw_target"),
+                    ("cab_shadow_draw_site", "shadow_mesh_draw_target"),
+                    ("controls_panel_site", "controls_panel_target"),
+                    ("controls_scroll_end_site", "controls_scroll_end_target"),
+                    ("controls_auto_showing_site", "controls_auto_showing_target"),
+                    ("controls_reset_confirm_site", "controls_reset_confirm_target"),
                 ):
-                    errs.append(
-                        f"Missing VF hook_call op for build_light_clusters_site 0x{blc_site:X}->0x{blc_tgt:X} ({build_id})"
-                    )
+                    s_rva = int(vf_prof[site_f])  # type: ignore[arg-type]
+                    t_rva = int(vf_prof[tgt_f])  # type: ignore[arg-type]
+                    if not any(
+                        o.mod == "vehicle-framework"
+                        and o.kind == "hook_call"
+                        and o.rva == s_rva
+                        and o.expected_target == t_rva
+                        for o in ops
+                    ):
+                        errs.append(
+                            f"Missing VF hook_call op for {site_f} 0x{s_rva:X}->0x{t_rva:X} ({build_id})"
+                        )
         if errs:
             print(f"[FAIL] self-test build {build_id}:")
             for e in errs:

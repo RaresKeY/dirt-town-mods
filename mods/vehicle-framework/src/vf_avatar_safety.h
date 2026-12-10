@@ -34,13 +34,20 @@ struct AvatarLookupOffsets {
     uint32_t walker_stride;
 };
 
-/* Hardened lookup of local player's Walker* in World's libstdc++ std::deque<Walker> + slot_table.
- * Safe under both stock 8-player and multiplayer-optimizations 16-player tables.
+/* Hardened lookup of any player slot's Walker* (0..63) in World's libstdc++ std::deque<Walker>
+ * + slot_table. Safe under both stock 8-player and multiplayer-optimizations 16-player tables.
  * Checks canonical user-space pointers BEFORE every dereference, bounds first_walker + i against
- * slot_table's [begin, end) vector range, and bounds deque node indexing against [_M_map, _M_map + _M_map_size). */
-inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets& off) {
+ * slot_table's [begin, end) vector range, and bounds deque node indexing against
+ * [_M_map, _M_map + _M_map_size). Optionally writes the matching World::machines index
+ * (first_walker + i) to out_machine_idx (-1 on miss). */
+inline void* safe_find_avatar_for_slot(const void* world, const AvatarLookupOffsets& off,
+                                       int32_t target_slot, int32_t* out_machine_idx = nullptr) {
+    if (out_machine_idx) *out_machine_idx = -1;
     if (!is_aligned_user_ptr(world) || off.off_world_walker_pool == 0u
         || off.off_world_slot_table == 0u || off.walker_stride == 0u) {
+        return nullptr;
+    }
+    if (target_slot < 0 || target_slot >= 64) {
         return nullptr;
     }
 
@@ -49,14 +56,10 @@ inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets
     const uintptr_t slot_beg = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table);
     const uintptr_t slot_end = *reinterpret_cast<const uintptr_t*>(w + off.off_world_slot_table + 8u);
     const size_t first_walker = *reinterpret_cast<const size_t*>(w + off.off_world_first_walker);
-    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + off.off_world_local_slot);
 
     // Validate all root pointers & indices BEFORE dereferencing dq or slot_table.
     if (!is_aligned_user_ptr(dq_addr) || !is_aligned_user_ptr(slot_beg, 4u)
         || !is_aligned_user_ptr(slot_end, 4u) || slot_end <= slot_beg) {
-        return nullptr;
-    }
-    if (local_slot < 0 || local_slot >= 64) {
         return nullptr;
     }
     const size_t slot_bytes = static_cast<size_t>(slot_end - slot_beg);
@@ -128,7 +131,7 @@ inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets
     auto* const* s_node = reinterpret_cast<void* const*>(s_node_a);
 
     for (size_t i = 0u; i < check_count; ++i) {
-        if (slot_table[first_walker + i] == local_slot) {
+        if (slot_table[first_walker + i] == target_slot) {
             const size_t total_off = start_elem + i;
             const size_t node_off = total_off / buf_elems;
             const size_t elem_off = total_off % buf_elems;
@@ -140,10 +143,22 @@ inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets
             if (!is_canonical_user_ptr(node_buf)) return nullptr;
             const uintptr_t walker_addr = node_buf + elem_off * stride;
             if (!is_canonical_user_ptr(walker_addr)) return nullptr;
+            if (out_machine_idx) *out_machine_idx = static_cast<int32_t>(first_walker + i);
             return reinterpret_cast<void*>(walker_addr);
         }
     }
     return nullptr;
+}
+
+/* Hardened lookup of local player's Walker* (implemented via safe_find_avatar_for_slot). */
+inline void* safe_find_local_avatar(const void* world, const AvatarLookupOffsets& off) {
+    if (!is_aligned_user_ptr(world) || off.off_world_walker_pool == 0u
+        || off.off_world_slot_table == 0u || off.walker_stride == 0u) {
+        return nullptr;
+    }
+    const auto* w = static_cast<const uint8_t*>(world);
+    const int32_t local_slot = *reinterpret_cast<const int32_t*>(w + off.off_world_local_slot);
+    return safe_find_avatar_for_slot(world, off, local_slot, nullptr);
 }
 
 } // namespace dt_vf
