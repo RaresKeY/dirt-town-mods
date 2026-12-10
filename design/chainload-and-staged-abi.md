@@ -43,12 +43,12 @@ If we lock into one loader ecosystem before things mature, we risk bottlenecking
 
 ## Proposal: staged intake into a shared repo and official support
 
-Set up a repository under a dev-backed GitHub org for a shared mod loader, ABI, and documentation, maintained with trusted community modders as an unofficial/semi-official modding foundation.
+Set up a shared repository for a common mod loader, ABI, and documentation, maintained by trusted community modders as an unofficial modding foundation. This can be **purely community-driven without official dev support or hosting**—a community collective achieves essentially the same effect while keeping unsandboxed native DLL maintenance, security trust, and governance off the game developers' plate (a dev-backed GitHub org is optional, not required).
 
 As mods, loader ABIs, and subsystems prove themselves in the wild, we intake the best ones into that shared repo. Official vanilla mod support (building on what is already happening with `format = 1` on staging) can then be informed by that repository, gradually trickling the most urgent, foundational core systems into the game's own architecture while native loaders keep covering areas outside the official sandbox.
 
 In short:
-`competition in uncharted areas -> intake proven winners into the shared repo -> trickle core winners into official game modding support`
+`competition in uncharted areas -> intake proven winners into the shared community repo -> trickle core winners into official game modding support`
 
 ## How this aligns with the current SDK and official `format = 1`
 
