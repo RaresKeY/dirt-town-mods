@@ -814,22 +814,78 @@ int main() {
         assert(pivot_delta > 0.30f && pivot_delta < 0.72f);
         assert(quat_to_mat3(v.rot).up().y > 0.990f);
 
-        // Wire compatibility & VFSV v2 save/load roundtrip
-        static_assert(sizeof(VfStateSyncPacket) <= 128u);
-        static_assert(sizeof(VfSavedVehicleRecord) == 160u);
+        // Wire compatibility & full VFSV v3 (plus legacy VFSV v2) save/load roundtrip
+        static_assert(sizeof(VfStateSyncPacket) == 128u);
+        static_assert(sizeof(VfSavedVehicleRecordV2) == 160u);
+        static_assert(sizeof(VfSavedVehicleRecord) == 232u);
+        static_assert(kMaxVfSaveBytes <= kVfSaveIoBufCap);
         static VfSaveSnapshot snap{};
+        static VfSaveSnapshot snap_dec{};
+        static uint8_t io_buf[kVfSaveIoBufCap]{};
         v.anim.actuator_val[0] = -0.45f;
+        v.anim.actuator_val[1] = 1.0f;
+        v.anim.actuator_val[3] = -1.0f;
+        v.anim.actuator_val[4] = 0.42f;  // Lateral conveyor shift (+0.42 m)
+        v.anim.actuator_val[5] = 0.0f;   // Safety lock lowered
+        v.trencher.cab_elev_m = 0.58f;
+        v.trencher.cab_elev_target = 1u;
+        v.trencher.crumber_stowed = 1u;
+        v.trencher.depth_hold_enabled = 1u;
+        v.trencher.depth_hold_target_m = 1.65f;
+        v.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+        v.trencher.conveyor_dir = -1;
         world.export_save_snapshot(0x12345678u, snap);
         assert(snap.vehicle_count == 1u);
         assert(std::fabs(snap.vehicles[0].actuators[0] - (-0.45f)) < 1e-4f);
+        assert(std::fabs(snap.vehicles[0].actuators[4] - 0.42f) < 1e-4f);
+        assert(std::fabs(snap.vehicles[0].actuators[5] - 0.0f) < 1e-4f);
+        assert((snap.vehicles[0].v3_flags & kVfSaveV3FlagHasTrencher) != 0u);
+
+        const size_t n_v3 = serialize_vf_save(snap, io_buf, sizeof(io_buf));
+        assert(n_v3 > sizeof(VfSaveHeader));
+        assert(deserialize_vf_save(io_buf, n_v3, 0x12345678u, snap_dec));
 
         static VehicleFrameworkWorld world2{};
         world2.init_defaults();
-        const uint32_t restored = world2.import_save_snapshot(snap, &flat_terrain, nullptr);
+        const uint32_t restored = world2.import_save_snapshot(snap_dec, &flat_terrain, nullptr);
         assert(restored == 1u);
         const int32_t s2 = world2.find_vehicle_slot_by_uid(uid);
         assert(s2 >= 0);
-        assert(std::fabs(world2.vehicles[s2].anim.actuator_val[0] - (-0.45f)) < 1e-4f);
+        const auto& v2 = world2.vehicles[s2];
+        assert(std::fabs(v2.anim.actuator_val[0] - (-0.45f)) < 1e-4f);
+        assert(std::fabs(v2.anim.actuator_val[4] - 0.42f) < 1e-4f);
+        assert(std::fabs(v2.anim.actuator_val[5] - 0.0f) < 1e-4f);
+        assert(std::fabs(v2.trencher.cab_elev_m - 0.58f) < 1e-4f);
+        assert(v2.trencher.cab_elev_target == 1u);
+        assert(v2.trencher.crumber_stowed == 1u);
+        assert(v2.trencher.depth_hold_enabled == 1u);
+        assert(std::fabs(v2.trencher.depth_hold_target_m - 1.65f) < 1e-4f);
+        assert(v2.trencher.chain_mode == static_cast<uint8_t>(TrencherChainMode::Cut));
+        assert(v2.trencher.conveyor_dir == -1);
+        // Immediate post-load pose check: conveyor shifted +0.42 m X, ROPS cab elevated +0.58 m Y, crumber stowed!
+        assert(std::fabs(v2.pose.model_space[tx240_cfg::kPartConveyorFrame].pos.x - 0.42f) < 0.01f);
+        assert(std::fabs(v2.pose.model_space[tx240_cfg::kPartRopsCab].pos.y - (tx240_cfg::kCabPivot.y + 0.58f)) < 0.01f);
+        assert(std::fabs(v2.trencher.crumber_angle_rad) < 1e-4f);
+
+        // Legacy VFSV v2 binary file compatibility check
+        const size_t n_v2 = serialize_vf_save_v2(snap, io_buf, sizeof(io_buf));
+        assert(n_v2 > sizeof(VfSaveHeader) && n_v2 < n_v3);
+        assert(deserialize_vf_save(io_buf, n_v2, 0x12345678u, snap_dec));
+        assert(snap_dec.vehicles[0].v3_flags == 0u);
+        world2.init_defaults();
+        assert(world2.import_save_snapshot(snap_dec, &flat_terrain, nullptr) == 1u);
+        const int32_t s2_leg = world2.find_vehicle_slot_by_uid(uid);
+        assert(s2_leg >= 0);
+        assert(std::fabs(world2.vehicles[s2_leg].anim.actuator_val[0] - (-0.45f)) < 1e-4f);
+        assert(std::fabs(world2.vehicles[s2_leg].anim.actuator_val[4]) < 1e-4f); // Default centered conveyor
+        assert(std::fabs(world2.vehicles[s2_leg].anim.actuator_val[5] - bp.anim_rig.actuators[5].default_val) < 1e-4f);
+
+        // Reset test vehicle state back to clean defaults for subsequent suites
+        v.anim.actuator_val[4] = 0.0f;
+        v.trencher.cab_elev_m = 0.0f;
+        v.trencher.cab_elev_target = 0u;
+        v.trencher.crumber_stowed = 0u;
+        v.trencher.depth_hold_enabled = 0u;
 
         // 6) Drive_Dozer seat pose & full-sweep dual-joystick + pedal IK
         const float sweep_vals[3] = {-1.0f, 0.0f, 1.0f};
@@ -987,10 +1043,12 @@ int main() {
             assert(cstr_eq(vm_kb.status[5].keycap, "L"));
             assert(cstr_eq(vm_pad.status[5].keycap, "X"));
             assert(std::strstr(vm_kb.status[4].value, "CAB UP") != nullptr);
-            assert(vm_kb.control_count == 8u);
-            assert(vm_pad.control_count == 8u);
-            assert(cstr_eq(vm_kb.controls[7].action, "Cam / Lights") && cstr_eq(vm_kb.controls[7].keycap, "C / L"));
-            assert(cstr_eq(vm_pad.controls[7].action, "Cam / Lights") && cstr_eq(vm_pad.controls[7].keycap, "RS Clk / X"));
+            assert(vm_kb.control_count == 10u);
+            assert(vm_pad.control_count == 10u);
+            assert(cstr_eq(vm_kb.controls[7].action, "Lights / Wpr / Horn") && cstr_eq(vm_kb.controls[7].keycap, "L  /  I  /  M"));
+            assert(cstr_eq(vm_kb.controls[9].action, "Camera / Exit") && cstr_eq(vm_kb.controls[9].keycap, "C  /  F"));
+            assert(cstr_eq(vm_pad.controls[3].action, "Chain / Lights") && cstr_eq(vm_pad.controls[3].keycap, "RB  /  X"));
+            assert(cstr_eq(vm_pad.controls[9].action, "Cam / Exit / HUD") && cstr_eq(vm_pad.controls[9].keycap, "RS Clk / Y / Back"));
 
             // Verify LIGHTS transitions cleanly: off (0) -> WORK (1) -> BEACON (2)
             v.op.light_mode = 1u;
@@ -1000,11 +1058,13 @@ int main() {
             build_vehicle_hud_model(v, bp, false, vm_kb);
             assert(cstr_eq(vm_kb.status[5].value, "BEACON") && vm_kb.status[5].tone == VfHudBadgeTone::Active);
 
-            // Safety-lock badge check
+            // Safety-lock badge check (KB [K] and Gamepad [LB+Y] banner parity)
             v.op.hydraulics_interlocked = 1u;
             build_vehicle_hud_model(v, bp, false, vm_kb);
+            build_vehicle_hud_model(v, bp, true, vm_pad);
             assert(cstr_eq(vm_kb.status[4].value, "LOCKED"));
-            assert(vm_kb.alert_banner[0] != '\0');
+            assert(std::strstr(vm_kb.alert_banner, "[K]") != nullptr);
+            assert(std::strstr(vm_pad.alert_banner, "[LB+Y]") != nullptr);
             v.op.hydraulics_interlocked = 0u;
         }
     }
@@ -1048,6 +1108,11 @@ int main() {
         mixer.free_fn = &host_free_sfx;
         mixer.file_ctx = &fctx;
         mixer.apply_tx240_toml_config(acfg);
+        // Verify TOML emitter_part and emitter_offset_m overrides applied cleanly
+        assert(cstr_eq(mixer.tx240_cue(dt_vf_audio::TX240_CHAIN_DIG_EARTH).emitter_part, "boom_assembly"));
+        assert(std::fabs(mixer.tx240_cue(dt_vf_audio::TX240_CHAIN_DIG_EARTH).emitter_offset_m[2] - (-3.10f)) < 1e-3f);
+        assert(cstr_eq(mixer.tx240_cue(dt_vf_audio::TX240_CONVEYOR_BELT).emitter_part, "conveyor_frame"));
+        assert(std::fabs(mixer.tx240_cue(dt_vf_audio::TX240_CONVEYOR_BELT).emitter_offset_m[1] - 0.34f) < 1e-3f);
         mixer.ensure_tx240_loaded();
         assert(mixer.tx240_loaded);
         for (uint32_t i = 0u; i < kTx240SfxCount; ++i) {
@@ -1358,6 +1423,115 @@ int main() {
         assert(tw.impulses > 2u);
     }
 
-    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (12/12 suites)!\n");
+    // 13) TX240 Full 16-Player MP (0xF4 Live + 0xF7 Late-Join Snapshot) Replication & Remote Dig SFX
+    {
+        struct TxNetHub {
+            VehicleFrameworkWorld* peers[3]{};
+            int32_t sender_slot = 0;
+        };
+        static VehicleFrameworkWorld host_w{}, peer1_w{}, peer2_w{};
+        host_w.init_defaults();  host_w.local_player_slot = 0;
+        peer1_w.init_defaults(); peer1_w.local_player_slot = 1;
+        peer2_w.init_defaults(); peer2_w.local_player_slot = 2;
+
+        TxNetHub hub{};
+        hub.peers[0] = &host_w;
+        hub.peers[1] = &peer1_w;
+        hub.peers[2] = &peer2_w;
+
+        struct TxSendCtx { TxNetHub* hub; int32_t self; };
+        TxSendCtx ctx0{&hub, 0}, ctx1{&hub, 1}, ctx2{&hub, 2};
+        auto send_cb = [](int32_t target, int32_t exclude, bool /*rel*/,
+                          const uint8_t* data, size_t len, void* uctx) {
+            auto* sc = static_cast<TxSendCtx*>(uctx);
+            for (int32_t p = 0; p < 3; ++p) {
+                if (!sc->hub->peers[p]) continue;
+                if (target >= 0 && p != target) continue;
+                if (target < 0 && p == exclude) continue;
+                if (p == sc->self) continue;
+                sc->hub->peers[p]->handle_net_packet(sc->self, data, len);
+            }
+        };
+        host_w.net_send_fn = send_cb;  host_w.net_send_ctx = &ctx0;
+        peer1_w.net_send_fn = send_cb; peer1_w.net_send_ctx = &ctx1;
+        peer2_w.net_send_fn = send_cb; peer2_w.net_send_ctx = &ctx2;
+
+        // Disconnect peer2 initially to simulate late join on 0xF7!
+        hub.peers[2] = nullptr;
+
+        const uint32_t uid = host_w.spawn_vehicle(0, "dt_trencher_tx240", {5.0, 0.05, 5.0}, 0.25f, false, true);
+        assert(uid != 0u);
+        assert(host_w.enter_seat(uid, 0, true));
+        const int32_t hs = host_w.find_vehicle_slot_by_uid(uid);
+        const int32_t p1s = peer1_w.find_vehicle_slot_by_uid(uid);
+        assert(hs >= 0 && p1s >= 0);
+
+        auto& vh = host_w.vehicles[hs];
+        vh.anim.actuator_val[0] = -0.62f;
+        vh.anim.actuator_val[1] = 0.95f;
+        vh.anim.actuator_val[3] = 0.90f;
+        vh.anim.actuator_val[4] = -0.38f;
+        vh.trencher.cab_elev_m = 0.64f;
+        vh.trencher.cab_elev_target = 1u;
+        vh.trencher.crumber_stowed = 1u;
+        vh.trencher.depth_hold_enabled = 1u;
+        vh.trencher.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+        vh.trencher.conveyor_dir = 1;
+        vh.trencher.sawing_rock = 1u;
+        vh.trencher.cut_load_norm = 0.78f;
+        vh.trencher.live_trench_depth_m = 1.45f;
+        vh.push_sfx_event(kSfxEvtChainClutch | kSfxEvtBoomGroundThud);
+
+        // Emit live 0xF4 packet from Host -> Peer 1
+        ++host_w.sim_tick;
+        host_w.emit_state_packet(vh, 0.0f, 0.45f, 0.45f, -1, -2, false, false);
+        vh.mp_pending_sfx_mask = 0u;
+
+        auto& vp1 = peer1_w.vehicles[p1s];
+        assert(std::fabs(vp1.anim.actuator_val[4] - (-0.38f)) < 0.005f);
+        assert(std::fabs(vp1.trencher.cab_elev_m - 0.64f) < 0.01f);
+        assert(vp1.trencher.cab_elev_target == 1u);
+        assert(vp1.trencher.crumber_stowed == 1u);
+        assert(vp1.trencher.depth_hold_enabled == 1u);
+        assert(vp1.trencher.chain_mode == static_cast<uint8_t>(TrencherChainMode::Cut));
+        assert(vp1.trencher.conveyor_dir == 1);
+        assert(vp1.trencher.sawing_rock == 1u);
+        assert(std::fabs(vp1.trencher.cut_load_norm - 0.78f) < 0.01f);
+        assert(std::fabs(vp1.trencher.live_trench_depth_m - 1.45f) < 0.02f);
+        assert((vp1.sfx_oneshot_mask & kSfxEvtChainClutch) != 0u);
+        assert((vp1.sfx_oneshot_mask & kSfxEvtBoomGroundThud) != 0u);
+
+        // Step remote Peer 1 -> verify chain_dig_earth SFX envelope ramps UP and cab/conveyor visual pose matches!
+        for (int s = 0; s < 25; ++s) {
+            peer1_w.step_all(1.0f / 60.0f, &flat_terrain, &deep_water, nullptr);
+        }
+        assert(vp1.trencher.sfx_env_chain_dig > 0.45f);
+        assert(std::fabs(vp1.pose.model_space[tx240_cfg::kPartConveyorFrame].pos.x - (-0.38f)) < 0.02f);
+        assert(std::fabs(vp1.pose.model_space[tx240_cfg::kPartRopsCab].pos.y - (tx240_cfg::kCabPivot.y + 0.64f)) < 0.03f);
+
+        // Late-join Peer 2 requests full 0xF7 snapshot from Host!
+        hub.peers[2] = &peer2_w;
+        vh.push_sfx_event(kSfxEvtHorn); // Must NOT replay on 0xF7 snapshot!
+        peer2_w.request_full_sync_from_host();
+        const int32_t p2s = peer2_w.find_vehicle_slot_by_uid(uid);
+        assert(p2s >= 0);
+        const auto& vp2 = peer2_w.vehicles[p2s];
+        assert(std::fabs(vp2.anim.actuator_val[4] - (-0.38f)) < 0.005f);
+        assert(std::fabs(vp2.trencher.cab_elev_m - 0.64f) < 0.01f);
+        assert(vp2.trencher.cab_elev_target == 1u);
+        assert(vp2.trencher.crumber_stowed == 1u);
+        assert(vp2.trencher.depth_hold_enabled == 1u);
+        assert(vp2.trencher.chain_mode == static_cast<uint8_t>(TrencherChainMode::Cut));
+        assert(vp2.trencher.conveyor_dir == 1);
+        assert(vp2.trencher.sawing_rock == 1u);
+        assert(std::fabs(vp2.trencher.cut_load_norm - 0.78f) < 0.01f);
+        assert(std::fabs(vp2.trencher.live_trench_depth_m - 1.45f) < 0.02f);
+        assert((vp2.sfx_oneshot_mask & kSfxEvtHorn) == 0u);
+        // Immediate snapshot pose check on frame 0 without stepping!
+        assert(std::fabs(vp2.pose.model_space[tx240_cfg::kPartConveyorFrame].pos.x - (-0.38f)) < 0.02f);
+        assert(std::fabs(vp2.pose.model_space[tx240_cfg::kPartRopsCab].pos.y - (tx240_cfg::kCabPivot.y + 0.64f)) < 0.02f);
+    }
+
+    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (13/13 suites)!\n");
     return 0;
 }

@@ -33,7 +33,7 @@ constexpr uint8_t kVfOpOwnershipSeat = 0xF5u;
 constexpr uint8_t kVfOpPaintConfig = 0xF6u;
 constexpr uint8_t kVfOpSyncRequest = 0xF7u; /* Late-joiner full-state snapshot request */
 constexpr uint8_t kVfOpEconomyReq = 0xF8u;  /* Non-host -> Host authoritative buy/paint request & unlock ack */
-constexpr uint8_t kVfProtoVer = 3u;
+constexpr uint8_t kVfProtoVer = 4u;
 constexpr uint16_t kVfProtoMagic = 0x5444u; /* "DT" */
 
 constexpr uint8_t kVfStateFlagRunning = 0x01u;
@@ -83,8 +83,99 @@ inline bool unpack_operator_bits(uint16_t bits, VehicleOperatorState& op, bool* 
 enum VfEconomyAction : uint8_t {
     kVfEconBuyBlueprint = 1u,
     kVfEconBuyPaint = 2u,
-    kVfEconAckUnlock = 3u, /* Host -> client confirmation of unlocked blueprint ownership */
+    kVfEconBuyAttachment = 3u, /* Non-host -> Host authoritative attachment purchase */
+    kVfEconAckUnlock = 4u,     /* Host -> client confirmation of unlocked blueprint or attachment ownership */
 };
+
+enum VfSyncAuxKind : uint8_t {
+    kVfSyncAuxNone     = 0u,
+    kVfSyncAuxBaja     = 1u, /* Wheeled/winch: wheel_comp[4] + winch target/len */
+    kVfSyncAuxSkid     = 2u, /* Skid-steer/loader: wheel_comp[4] + bucket_load + cab cmds + dig_load */
+    kVfSyncAuxTx240    = 3u, /* Trencher: act[4] conveyor_shift + cab_elev + tx_flags + cut_load + depth */
+    kVfSyncAuxExternal = 4u, /* External plugin (QH-400): ang_vel + ext_fuel + ext_flags */
+};
+
+constexpr uint8_t kVfAuxFlagSfxHiMask   = 0x03u; /* Bits 0..1 carry VfSfxEventBits bits 16..17 */
+constexpr uint8_t kVfAuxFlagHydRelief   = 0x04u; /* Hydraulic relief stall active */
+constexpr uint8_t kVfAuxFlagGrounded    = 0x08u; /* Vehicle grounded on surface */
+constexpr uint8_t kVfAuxFlagBraking     = 0x10u; /* Service brake or handbrake active */
+
+/* TX240 packed tx_flags_u8 bitfield (replicated in VfStateSyncPacket::aux.tx240). */
+constexpr uint8_t kVfTxFlagCrumberStowed  = 0x01u;
+constexpr uint8_t kVfTxFlagDepthHold      = 0x02u;
+constexpr uint8_t kVfTxFlagChainModeShift = 2u;    /* 2 bits: 0=Off, 1=Cut, 2=Reverse */
+constexpr uint8_t kVfTxFlagConvDirShift   = 4u;    /* 2 bits: 0=Off, 1=Left (+1), 2=Right (-1) */
+constexpr uint8_t kVfTxFlagSawingRock     = 0x40u;
+constexpr uint8_t kVfTxFlagCabElevTarget  = 0x80u;
+
+/* External plugin (QH-400) packed flags shared by VfStateSyncPacket & VFSV v3 persistence. */
+constexpr uint8_t kVfExtFlagDoorsOpen     = 0x01u;
+constexpr uint8_t kVfExtFlagLandingLights = 0x02u;
+constexpr uint8_t kVfExtFlagWipersOn      = 0x04u;
+constexpr uint8_t kVfExtFlagCrashed       = 0x08u;
+constexpr uint8_t kVfExtFlagValid         = 0x80u; /* Set in wire ext_flags_u8 when ext state is populated */
+
+inline uint8_t pack_unit_u8(float f) {
+    const float c = clampf(isfinite_f(f) ? f : 0.0f, 0.0f, 1.0f);
+    return static_cast<uint8_t>(c * 255.0f + 0.5f);
+}
+
+inline float unpack_unit_u8(uint8_t b) {
+    return static_cast<float>(b) * (1.0f / 255.0f);
+}
+
+inline int8_t pack_signed_i8(float f) {
+    const float c = clampf(isfinite_f(f) ? f : 0.0f, -1.0f, 1.0f) * 127.0f;
+    return static_cast<int8_t>(c >= 0.0f ? (c + 0.5f) : (c - 0.5f));
+}
+
+inline float unpack_signed_i8(int8_t b) {
+    return clampf(static_cast<float>(b) * (1.0f / 127.0f), -1.0f, 1.0f);
+}
+
+inline int16_t pack_scaled_i16(float f, float scale, float min_v, float max_v) {
+    const float c = clampf(isfinite_f(f) ? f : 0.0f, min_v, max_v) * scale;
+    const float clamped = clampf(c, -32767.0f, 32767.0f);
+    return static_cast<int16_t>(clamped >= 0.0f ? (clamped + 0.5f) : (clamped - 0.5f));
+}
+
+inline uint16_t pack_scaled_u16(float f, float scale, float max_v) {
+    const float c = clampf(isfinite_f(f) ? f : 0.0f, 0.0f, max_v) * scale;
+    const float clamped = clampf(c, 0.0f, 65535.0f);
+    return static_cast<uint16_t>(clamped + 0.5f);
+}
+
+inline uint8_t pack_tx240_flags_u8(
+    bool crumber_stowed, bool depth_hold, uint8_t chain_mode, int8_t conveyor_dir,
+    bool sawing_rock, bool cab_elev_target
+) {
+    const uint8_t cm = (chain_mode <= 2u) ? chain_mode : 0u;
+    const uint8_t cd = (conveyor_dir > 0) ? 1u : ((conveyor_dir < 0) ? 2u : 0u);
+    uint8_t bits = 0u;
+    if (crumber_stowed)  bits |= kVfTxFlagCrumberStowed;
+    if (depth_hold)      bits |= kVfTxFlagDepthHold;
+    bits |= static_cast<uint8_t>((cm & 0x3u) << kVfTxFlagChainModeShift);
+    bits |= static_cast<uint8_t>((cd & 0x3u) << kVfTxFlagConvDirShift);
+    if (sawing_rock)     bits |= kVfTxFlagSawingRock;
+    if (cab_elev_target) bits |= kVfTxFlagCabElevTarget;
+    return bits;
+}
+
+inline void unpack_tx240_flags_u8(
+    uint8_t bits,
+    uint8_t& out_crumber_stowed, uint8_t& out_depth_hold,
+    uint8_t& out_chain_mode, int8_t& out_conveyor_dir,
+    uint8_t& out_sawing_rock, uint8_t& out_cab_elev_target
+) {
+    out_crumber_stowed  = ((bits & kVfTxFlagCrumberStowed) != 0u) ? 1u : 0u;
+    out_depth_hold      = ((bits & kVfTxFlagDepthHold) != 0u) ? 1u : 0u;
+    const uint8_t cm    = static_cast<uint8_t>((bits >> kVfTxFlagChainModeShift) & 0x3u);
+    out_chain_mode      = (cm <= 2u) ? cm : 0u;
+    const uint8_t cd    = static_cast<uint8_t>((bits >> kVfTxFlagConvDirShift) & 0x3u);
+    out_conveyor_dir    = (cd == 1u) ? 1 : ((cd == 2u) ? -1 : 0);
+    out_sawing_rock     = ((bits & kVfTxFlagSawingRock) != 0u) ? 1u : 0u;
+    out_cab_elev_target = ((bits & kVfTxFlagCabElevTarget) != 0u) ? 1u : 0u;
+}
 
 enum class OwnershipApplyResult : uint8_t {
     Rejected = 0u,
@@ -390,6 +481,49 @@ struct VfSpawnPacket {
     uint8_t paint_rgb8[kMaxPaintAreas][3];
 };
 
+struct VfStateSyncAuxBaja {
+    uint8_t wheel_comp_u8[4];         /* [0..255] -> normalized suspension compression [0..1] */
+    int16_t winch_target_rel_i16[3];  /* cm relative to vehicle pos (+/-320 m range) */
+    uint16_t winch_len_u16;           /* cm taut cable length (0 = detached) */
+};
+
+struct VfStateSyncAuxSkid {
+    uint8_t wheel_comp_u8[4];         /* [0..255] -> normalized suspension compression [0..1] */
+    uint8_t bucket_load_u8;           /* [0..255] -> [0..1] bucket fill fraction */
+    int8_t steer_cmd_i8;              /* [-127..+127] -> [-1..+1] steer command */
+    int8_t boom_cmd_i8;               /* [-127..+127] -> [-1..+1] boom command */
+    int8_t bucket_cmd_i8;             /* [-127..+127] -> [-1..+1] bucket tilt command */
+    uint8_t dig_load_u8;              /* [0..255] -> [0..1] cutting-edge scrape load */
+    uint8_t pad[3];
+};
+
+struct VfStateSyncAuxTx240 {
+    int16_t conveyor_shift_i16;       /* mm actuator_val[4] conveyor lateral shift */
+    uint8_t cab_elev_u8;              /* [0..255] -> [0..1.0 m] cab elevation */
+    uint8_t tx_flags_u8;              /* kVfTxFlag*: crumber|depth_hold|chain|conv|rock|cab_target */
+    uint8_t cut_load_u8;              /* [0..255] -> [0..1.0] rock-chain cut load */
+    uint8_t trench_depth_u8;          /* [0..255] -> [0..2.55 m] live trench depth */
+    int8_t steer_cmd_i8;              /* [-127..+127] -> [-1..+1] steer command */
+    int8_t boom_cmd_i8;               /* [-127..+127] -> [-1..+1] boom command */
+    int8_t conv_shift_cmd_i8;         /* [-127..+127] -> [-1..+1] conveyor shift command */
+    uint8_t pad[3];
+};
+
+struct VfStateSyncAuxExt {
+    int16_t ang_vel_i16[3];           /* millirad/s angular velocity (+/-32.7 rad/s) */
+    uint8_t ext_fuel_u8;              /* [0..255] -> [0..100%] external fuel */
+    uint8_t ext_flags_u8;             /* kVfExtFlag*: doors|landing_lights|wipers|crashed | bit7=valid */
+    uint8_t pad[4];
+};
+
+union VfStateSyncAuxPayload {
+    uint8_t raw[12];
+    VfStateSyncAuxBaja baja;
+    VfStateSyncAuxSkid skid;
+    VfStateSyncAuxTx240 tx240;
+    VfStateSyncAuxExt ext;
+};
+
 struct VfStateSyncPacket {
     VfPacketHeader hdr;
     uint32_t instance_uid;
@@ -406,8 +540,12 @@ struct VfStateSyncPacket {
     float wheel_speed_r;
     float actuators[4];
     uint8_t gear;
-    uint8_t flags; /* bit0=running, bit1=cab_cam, bit2=flooded, bit7=Host snapshot */
-    uint16_t op_packed_bits; /* Packed VehicleOperatorState + winch state (kVfOpPackedValid bit15) */
+    uint8_t flags;                  /* bit0=running, bit1=cab_cam, bit2=flooded, bit7=Host snapshot */
+    uint16_t op_packed_bits;        /* Packed VehicleOperatorState + winch state (kVfOpPackedValid bit15) */
+    uint16_t sfx_oneshot_mask;      /* Edge-triggered VfSfxEventBits [0..15] for remote 3D SFX playback */
+    uint8_t aux_kind;               /* VfSyncAuxKind (0..4) */
+    uint8_t aux_flags;              /* kVfAuxFlag*: sfx_hi[16..17] | hyd_relief | grounded | braking */
+    VfStateSyncAuxPayload aux;      /* 12-byte vehicle-class auxiliary telemetry payload */
 };
 
 struct VfOwnershipPacket {
@@ -451,6 +589,8 @@ struct VfEconomyReqPacket {
 
 static_assert(sizeof(VfPacketHeader) == 4);
 static_assert(sizeof(VfSpawnPacket) <= 96);
+static_assert(sizeof(VfStateSyncAuxPayload) == 12);
+static_assert(sizeof(VfStateSyncPacket) == 128);
 static_assert(sizeof(VfStateSyncPacket) <= 128);
 static_assert(sizeof(VfOwnershipPacket) == 24);
 static_assert(sizeof(VfPaintPacket) == 16);

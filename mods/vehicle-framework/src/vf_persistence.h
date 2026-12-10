@@ -11,6 +11,7 @@
  *     mod vehicle, gently resettles the vehicle onto the live terrain surface (never buried or falling).
  */
 
+#include "vf_animation.h"
 #include "vf_collision.h"
 #include "vf_math.h"
 #include "vf_multiplayer.h"
@@ -20,9 +21,22 @@
 namespace dt_vf {
 
 constexpr uint32_t kVfSaveMagic = 0x56534656u; /* "VFSV" */
-constexpr uint32_t kVfSaveVersion = 2u;
+constexpr uint32_t kVfSaveVersionV2 = 2u;      /* Legacy 160-byte vehicle record format (read-compatible) */
+constexpr uint32_t kVfSaveVersion = 3u;        /* Extended 232-byte vehicle record format */
 constexpr uint32_t kMaxSavedBlueprints = 32u;
 constexpr size_t kVfSaveIoBufCap = 16384u;
+
+constexpr uint8_t kVfSaveV3FlagValid       = 0x01u; /* Set in VFSV v3 records; 0 when upconverted from v2 */
+constexpr uint8_t kVfSaveV3FlagHasTrencher = 0x02u; /* TX240 tx_* fields populated */
+constexpr uint8_t kVfSaveV3FlagHasWinch    = 0x04u; /* Baja/winch anchor & cable length populated */
+constexpr uint8_t kVfSaveV3FlagHasBucket   = 0x08u; /* S70/excavation bucket payload populated */
+constexpr uint8_t kVfSaveV3FlagHasExtState = 0x10u; /* External plugin (QH-400) fuel & flags populated */
+
+constexpr uint8_t kVfSaveTxFlagCabElevTarget = 0x01u;
+constexpr uint8_t kVfSaveTxFlagCrumberStowed = 0x02u;
+constexpr uint8_t kVfSaveTxFlagDepthHold     = 0x04u;
+
+static_assert(kMaxActuators == 6u, "VFSV v3 persists all 6 framework actuators!");
 
 #pragma pack(push, 1)
 
@@ -42,7 +56,8 @@ struct VfSavedOwnedBlueprint {
     uint8_t pad[3];
 };
 
-struct VfSavedVehicleRecord {
+/* Legacy VFSV v2 vehicle record (exact 160-byte layout retained for 100% backwards-compatible loading). */
+struct VfSavedVehicleRecordV2 {
     uint32_t instance_uid;
     uint32_t blueprint_hash;
     int32_t owner_slot;
@@ -62,16 +77,78 @@ struct VfSavedVehicleRecord {
     uint8_t paint_rgb8[kMaxPaintAreas][3];
 };
 
+/* VFSV v3 vehicle record (exact 232-byte layout preserving all 6 actuators + TX240/Baja/S70/QH-400 state). */
+struct VfSavedVehicleRecord {
+    uint32_t instance_uid;
+    uint32_t blueprint_hash;
+    int32_t owner_slot;
+    uint8_t undercarriage_source;
+    uint8_t locomotion_kind;
+    uint8_t module_mask;
+    uint8_t paint_count;
+    uint8_t was_grounded;
+    uint8_t adopted_from_disconnect;
+    uint16_t op_packed_bits; /* Packed VehicleOperatorState + winch state (kVfOpPackedValid bit15; 0 in legacy saves) */
+    char stock_donor_class[24];
+    char custom_mesh_tag[32];
+    double pos[3];
+    float saved_ground_y;
+    float quat[4];
+    float actuators[kMaxActuators]; /* All 6 actuators (incl. TX240 act[4] conveyor_shift & act[5] safety_lock) */
+    uint8_t paint_rgb8[kMaxPaintAreas][3];
+    // --- VFSV v3 extended vehicle state (64 bytes) ---
+    uint8_t v3_flags;               /* kVfSaveV3Flag* */
+    uint8_t tx_chain_mode;          /* TrencherChainMode: 0=Off, 1=Cut, 2=Reverse */
+    int8_t tx_conveyor_dir;         /* TrencherConveyorDir: -1=Right, 0=Off, +1=Left */
+    uint8_t tx_flags;               /* kVfSaveTxFlag*: cab_elev_target | crumber_stowed | depth_hold_enabled */
+    float tx_cab_elev_m;            /* TX240 cab elevation (m) */
+    float tx_depth_hold_target_m;   /* TX240 depth-hold target (m) */
+    double winch_target_world[3];   /* Baja / winch world anchor point (m) */
+    float winch_cable_len_m;        /* Baja / winch active cable length (m) */
+    float bucket_load_m3;           /* S70 bucket soil volume (m^3) */
+    float bucket_load_kg;           /* S70 bucket GPU payload mass (kg) */
+    uint32_t bucket_mat_id;         /* S70 excavated Dirt Town material ID */
+    float ext_fuel_pct;             /* QH-400 external fuel level [0..100] */
+    uint8_t ext_flags;              /* QH-400 kVfExtFlag*: doors_open | landing_lights | wipers_on | crashed */
+    uint8_t winch_hook_idx;         /* Winch fairlead hook index (0..7) */
+    uint8_t v3_reserved[6];         /* Zero-filled for deterministic CRC32 */
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(VfSaveHeader) == 24);
 static_assert(sizeof(VfSavedOwnedBlueprint) == 12);
-static_assert(sizeof(VfSavedVehicleRecord) == 160);
+static_assert(sizeof(VfSavedVehicleRecordV2) == 160);
+static_assert(alignof(VfSavedVehicleRecordV2) == 1);
+static_assert(sizeof(VfSavedVehicleRecord) == 232);
+static_assert(alignof(VfSavedVehicleRecord) == 1);
 constexpr size_t kMaxVfSaveBytes =
     sizeof(VfSaveHeader)
     + (kMaxSavedBlueprints * kMaxPlayers16) * sizeof(VfSavedOwnedBlueprint)
     + kMaxActiveVehicles * sizeof(VfSavedVehicleRecord);
 static_assert(kMaxVfSaveBytes <= kVfSaveIoBufCap, "Worst-case VFSV snapshot must fit inside g_save_io_buf!");
+
+inline void upconvert_vf_record_v2_to_v3(const VfSavedVehicleRecordV2& v2, VfSavedVehicleRecord& out) {
+    out = VfSavedVehicleRecord{};
+    out.instance_uid = v2.instance_uid;
+    out.blueprint_hash = v2.blueprint_hash;
+    out.owner_slot = v2.owner_slot;
+    out.undercarriage_source = v2.undercarriage_source;
+    out.locomotion_kind = v2.locomotion_kind;
+    out.module_mask = v2.module_mask;
+    out.paint_count = v2.paint_count;
+    out.was_grounded = v2.was_grounded;
+    out.adopted_from_disconnect = v2.adopted_from_disconnect;
+    out.op_packed_bits = v2.op_packed_bits;
+    __builtin_memcpy(out.stock_donor_class, v2.stock_donor_class, sizeof(out.stock_donor_class));
+    __builtin_memcpy(out.custom_mesh_tag, v2.custom_mesh_tag, sizeof(out.custom_mesh_tag));
+    for (int k = 0; k < 3; ++k) out.pos[k] = v2.pos[k];
+    out.saved_ground_y = v2.saved_ground_y;
+    for (int k = 0; k < 4; ++k) out.quat[k] = v2.quat[k];
+    for (int k = 0; k < 4; ++k) out.actuators[k] = v2.actuators[k];
+    __builtin_memcpy(out.paint_rgb8, v2.paint_rgb8, sizeof(out.paint_rgb8));
+    out.v3_flags = 0u; /* Marks upconverted v2 record so importer keeps defaults for v3-only fields */
+}
 
 struct VfSaveSnapshot {
     uint32_t site_hash;
@@ -87,7 +164,7 @@ struct VfSaveSnapshot {
     }
 };
 
-/* Serialize snapshot into caller buffer. Returns bytes written, or 0 on capacity overflow. */
+/* Serialize VFSV v3 snapshot into caller buffer. Returns bytes written, or 0 on capacity overflow. */
 inline size_t serialize_vf_save(const VfSaveSnapshot& snap, uint8_t* out_buf, size_t cap) {
     if (!out_buf) return 0u;
     if (snap.owned_count > kMaxSavedBlueprints * kMaxPlayers16 || snap.vehicle_count > kMaxActiveVehicles)
@@ -112,19 +189,69 @@ inline size_t serialize_vf_save(const VfSaveSnapshot& snap, uint8_t* out_buf, si
     return total;
 }
 
-/* Strictly validate magic, version, bounds, site_hash (if expected_site != 0), payload checksum,
+/* Serialize legacy VFSV v2 blob (used by compatibility tests to verify authentic v2 file loading). */
+inline size_t serialize_vf_save_v2(const VfSaveSnapshot& snap, uint8_t* out_buf, size_t cap) {
+    if (!out_buf) return 0u;
+    if (snap.owned_count > kMaxSavedBlueprints * kMaxPlayers16 || snap.vehicle_count > kMaxActiveVehicles)
+        return 0u;
+    const size_t owned_bytes = static_cast<size_t>(snap.owned_count) * sizeof(VfSavedOwnedBlueprint);
+    const size_t veh_bytes = static_cast<size_t>(snap.vehicle_count) * sizeof(VfSavedVehicleRecordV2);
+    const size_t total = sizeof(VfSaveHeader) + owned_bytes + veh_bytes;
+    if (total > cap) return 0u;
+
+    uint8_t* payload = out_buf + sizeof(VfSaveHeader);
+    if (owned_bytes) __builtin_memcpy(payload, snap.owned, owned_bytes);
+    for (uint32_t i = 0u; i < snap.vehicle_count; ++i) {
+        const auto& src = snap.vehicles[i];
+        VfSavedVehicleRecordV2 v2{};
+        v2.instance_uid = src.instance_uid;
+        v2.blueprint_hash = src.blueprint_hash;
+        v2.owner_slot = src.owner_slot;
+        v2.undercarriage_source = src.undercarriage_source;
+        v2.locomotion_kind = src.locomotion_kind;
+        v2.module_mask = src.module_mask;
+        v2.paint_count = src.paint_count;
+        v2.was_grounded = src.was_grounded;
+        v2.adopted_from_disconnect = src.adopted_from_disconnect;
+        v2.op_packed_bits = src.op_packed_bits;
+        __builtin_memcpy(v2.stock_donor_class, src.stock_donor_class, sizeof(v2.stock_donor_class));
+        __builtin_memcpy(v2.custom_mesh_tag, src.custom_mesh_tag, sizeof(v2.custom_mesh_tag));
+        for (int k = 0; k < 3; ++k) v2.pos[k] = src.pos[k];
+        v2.saved_ground_y = src.saved_ground_y;
+        for (int k = 0; k < 4; ++k) v2.quat[k] = src.quat[k];
+        for (int k = 0; k < 4; ++k) v2.actuators[k] = src.actuators[k];
+        __builtin_memcpy(v2.paint_rgb8, src.paint_rgb8, sizeof(v2.paint_rgb8));
+        __builtin_memcpy(payload + owned_bytes + i * sizeof(VfSavedVehicleRecordV2), &v2, sizeof(v2));
+    }
+
+    VfSaveHeader hdr{};
+    hdr.magic = kVfSaveMagic;
+    hdr.version = kVfSaveVersionV2;
+    hdr.site_hash = snap.site_hash;
+    hdr.owned_count = snap.owned_count;
+    hdr.vehicle_count = snap.vehicle_count;
+    hdr.payload_crc32 = fnv1a_32(payload, owned_bytes + veh_bytes);
+    __builtin_memcpy(out_buf, &hdr, sizeof(hdr));
+    return total;
+}
+
+/* Strictly validate magic, version (v2 or v3), bounds, site_hash (if expected_site != 0), payload checksum,
  * numeric finiteness, string NUL-termination, owned[] slots, and UID uniqueness.
  * Atomic: on ANY error, leaves `out_snap` untouched and returns false! */
 inline bool deserialize_vf_save(const uint8_t* data, size_t len, uint32_t expected_site_hash, VfSaveSnapshot& out_snap) {
     if (!data || len < sizeof(VfSaveHeader)) return false;
     VfSaveHeader hdr{};
     __builtin_memcpy(&hdr, data, sizeof(hdr));
-    if (hdr.magic != kVfSaveMagic || hdr.version != kVfSaveVersion) return false;
+    if (hdr.magic != kVfSaveMagic) return false;
+    const bool is_v2 = (hdr.version == kVfSaveVersionV2);
+    const bool is_v3 = (hdr.version == kVfSaveVersion);
+    if (!is_v2 && !is_v3) return false;
     if (expected_site_hash != 0u && hdr.site_hash != expected_site_hash) return false;
     if (hdr.owned_count > kMaxSavedBlueprints * kMaxPlayers16 || hdr.vehicle_count > kMaxActiveVehicles) return false;
 
     const size_t owned_bytes = static_cast<size_t>(hdr.owned_count) * sizeof(VfSavedOwnedBlueprint);
-    const size_t veh_bytes = static_cast<size_t>(hdr.vehicle_count) * sizeof(VfSavedVehicleRecord);
+    const size_t rec_size = is_v2 ? sizeof(VfSavedVehicleRecordV2) : sizeof(VfSavedVehicleRecord);
+    const size_t veh_bytes = static_cast<size_t>(hdr.vehicle_count) * rec_size;
     if (len != sizeof(VfSaveHeader) + owned_bytes + veh_bytes) return false;
 
     const uint8_t* payload = data + sizeof(VfSaveHeader);
@@ -142,7 +269,13 @@ inline bool deserialize_vf_save(const uint8_t* data, size_t len, uint32_t expect
     uint32_t seen_uids[kMaxActiveVehicles]{};
     for (uint32_t i = 0; i < hdr.vehicle_count; ++i) {
         VfSavedVehicleRecord rec{};
-        __builtin_memcpy(&rec, payload + owned_bytes + i * sizeof(VfSavedVehicleRecord), sizeof(rec));
+        if (is_v2) {
+            VfSavedVehicleRecordV2 v2{};
+            __builtin_memcpy(&v2, payload + owned_bytes + i * sizeof(VfSavedVehicleRecordV2), sizeof(v2));
+            upconvert_vf_record_v2_to_v3(v2, rec);
+        } else {
+            __builtin_memcpy(&rec, payload + owned_bytes + i * sizeof(VfSavedVehicleRecord), sizeof(rec));
+        }
         if (rec.instance_uid == 0u || rec.blueprint_hash == 0u) return false;
         if (!is_valid_player_slot(rec.owner_slot) || rec.paint_count > kMaxPaintAreas) return false;
         if (rec.undercarriage_source > DT_VF_UNDER_CUSTOM_MESH || rec.locomotion_kind > DT_VF_LOCO_EXTERNAL) return false;
@@ -155,10 +288,31 @@ inline bool deserialize_vf_save(const uint8_t* data, size_t len, uint32_t expect
         if (!isfinite_f(rec.saved_ground_y) || absf(rec.saved_ground_y) > 1e6f) return false;
         float qnorm2 = 0.0f;
         for (int k = 0; k < 4; ++k) {
-            if (!isfinite_f(rec.quat[k]) || !isfinite_f(rec.actuators[k])) return false;
+            if (!isfinite_f(rec.quat[k])) return false;
             qnorm2 += rec.quat[k] * rec.quat[k];
         }
         if (qnorm2 < 1e-4f || qnorm2 > 16.0f) return false;
+        const uint32_t act_n = is_v2 ? 4u : kMaxActuators;
+        for (uint32_t a = 0u; a < act_n; ++a) {
+            if (!isfinite_f(rec.actuators[a]) || absf(rec.actuators[a]) > 1e4f) return false;
+        }
+        if (is_v3) {
+            if (rec.tx_chain_mode > 2u) return false;
+            if (rec.tx_conveyor_dir < -1 || rec.tx_conveyor_dir > 1) return false;
+            if (!isfinite_f(rec.tx_cab_elev_m) || rec.tx_cab_elev_m < 0.0f || rec.tx_cab_elev_m > 2.5f) return false;
+            if (!isfinite_f(rec.tx_depth_hold_target_m) || rec.tx_depth_hold_target_m < 0.0f
+                || rec.tx_depth_hold_target_m > 10.0f) return false;
+            for (int k = 0; k < 3; ++k) {
+                if (!isfinite_d(rec.winch_target_world[k]) || absd(rec.winch_target_world[k]) > 1e7) return false;
+            }
+            if (!isfinite_f(rec.winch_cable_len_m) || rec.winch_cable_len_m < 0.0f
+                || rec.winch_cable_len_m > 200.0f) return false;
+            if (rec.winch_hook_idx >= 8u) return false;
+            if (!isfinite_f(rec.bucket_load_m3) || rec.bucket_load_m3 < 0.0f || rec.bucket_load_m3 > 20.0f) return false;
+            if (!isfinite_f(rec.bucket_load_kg) || rec.bucket_load_kg < 0.0f || rec.bucket_load_kg > 100000.0f) return false;
+            if (rec.bucket_mat_id >= 64u) return false;
+            if (!isfinite_f(rec.ext_fuel_pct) || rec.ext_fuel_pct < 0.0f || rec.ext_fuel_pct > 100.0f) return false;
+        }
         for (uint32_t prev = 0; prev < i; ++prev) {
             if (seen_uids[prev] == rec.instance_uid) return false;
         }
@@ -169,7 +323,15 @@ inline bool deserialize_vf_save(const uint8_t* data, size_t len, uint32_t expect
     out_snap.owned_count = hdr.owned_count;
     out_snap.vehicle_count = hdr.vehicle_count;
     if (owned_bytes) __builtin_memcpy(out_snap.owned, payload, owned_bytes);
-    if (veh_bytes) __builtin_memcpy(out_snap.vehicles, payload + owned_bytes, veh_bytes);
+    if (is_v2) {
+        for (uint32_t i = 0; i < hdr.vehicle_count; ++i) {
+            VfSavedVehicleRecordV2 v2{};
+            __builtin_memcpy(&v2, payload + owned_bytes + i * sizeof(VfSavedVehicleRecordV2), sizeof(v2));
+            upconvert_vf_record_v2_to_v3(v2, out_snap.vehicles[i]);
+        }
+    } else if (veh_bytes) {
+        __builtin_memcpy(out_snap.vehicles, payload + owned_bytes, veh_bytes);
+    }
     return true;
 }
 

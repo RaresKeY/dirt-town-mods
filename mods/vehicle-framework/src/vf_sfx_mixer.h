@@ -147,8 +147,23 @@ inline float sample_loop_cubic_vf(const WavClip& c, double phase) {
     return ((c3 * t + c2) * t + c1) * t + c0;
 }
 
+// Interior cab cue classifiers: when listener is inside this vehicle's cab (in_cab && dist < 3 m),
+// switches, latches, doors, wipers & levers bypass the exterior cab-occlusion low-pass filter!
+inline bool is_interior_skid_sfx(SkidSfxId id) {
+    return id == SKID_DOOR_OPEN || id == SKID_DOOR_CLOSE
+        || id == SKID_LAP_BAR_LATCH || id == SKID_WIPER_SWEEP;
+}
+
+inline bool is_interior_buggy_sfx(BuggySfxId id) {
+    return id == BUGGY_HANDBRAKE_CLICK || id == BUGGY_GEAR_SHIFT;
+}
+
+inline bool is_interior_tx240_sfx(Tx240SfxId id) {
+    return id == TX240_DOOR_OPEN || id == TX240_DOOR_CLOSE
+        || id == TX240_SAFETY_LOCK_LATCH || id == TX240_WIPER_SWEEP;
+}
+
 struct LoopVoice {
-    WavClip clip{};
     double phase = 0.0;
     float cur_gain = 0.0f;
     float target_gain = 0.0f;
@@ -160,6 +175,8 @@ struct LoopVoice {
     float cur_pan_r = 0.70710678f;
     float target_pan_l = 0.70710678f;
     float target_pan_r = 0.70710678f;
+    uint8_t is_exterior = 1u;
+    uint8_t pad[3]{};
 
     void prepare_block() {
         const float clamped_pan = dt_vf::clampf(target_pan, -1.0f, 1.0f);
@@ -173,13 +190,17 @@ struct LoopVoice {
         }
     }
 
-    void step_stereo(float& out_l, float& out_r) {
+    void step_stereo(const WavClip& clip, float& ext_l, float& ext_r,
+                     float& int_l, float& int_r, float start_phase_frac = 0.0f) {
         const float tgt_p = dt_vf::clampf(pitch, 0.45f, 1.85f);
         if (cur_gain <= 0.00005f && target_gain > 0.00005f) {
             cur_pitch = tgt_p;
             cur_pan = target_pan;
             cur_pan_l = target_pan_l;
             cur_pan_r = target_pan_r;
+            if (phase == 0.0 && start_phase_frac > 0.0f && clip.count >= 4u) {
+                phase = static_cast<double>(clip.count) * static_cast<double>(start_phase_frac);
+            }
         } else {
             cur_pitch += (tgt_p - cur_pitch) * 0.008f; // ~2.6 ms pitch smoothing eliminates block pitch zipper
             cur_pan   += (target_pan - cur_pan) * 0.0045f;
@@ -198,8 +219,15 @@ struct LoopVoice {
             phase -= static_cast<double>(clip.count);
         }
         const float sample = raw_s * cur_gain;
-        out_l += sample * cur_pan_l;
-        out_r += sample * cur_pan_r;
+        const float sl = sample * cur_pan_l;
+        const float sr = sample * cur_pan_r;
+        if (is_exterior != 0u) {
+            ext_l += sl;
+            ext_r += sr;
+        } else {
+            int_l += sl;
+            int_r += sr;
+        }
     }
 };
 
@@ -211,6 +239,9 @@ struct OneShotVoice {
     float gain_l = 0.7071f;
     float gain_r = 0.7071f;
     uint8_t active = 0u;
+    uint8_t is_exterior = 1u;
+    uint8_t tail_is_exterior = 1u;
+    uint8_t pad = 0u;
 
     // 2.7 ms overlapping tail avoids hard pops when stealing/retriggering an active one-shot slot
     WavClip tail_clip{};
@@ -226,7 +257,7 @@ struct OneShotVoice {
         tail_clip = {};
     }
 
-    void start(const WavClip& c, float g, float p = 1.0f, float pan = 0.0f) {
+    void start(const WavClip& c, float g, float p = 1.0f, float pan = 0.0f, bool exterior = true) {
         if (!c.samples || c.count < 2u || g <= 0.001f) return;
         if (active && clip.samples && static_cast<uint32_t>(phase) + 1u < clip.count) {
             tail_clip = clip;
@@ -235,6 +266,7 @@ struct OneShotVoice {
             tail_l = gain_l;
             tail_r = gain_r;
             tail_fade = 1.0f;
+            tail_is_exterior = is_exterior;
         }
         clip = c;
         phase = 0.0;
@@ -243,6 +275,7 @@ struct OneShotVoice {
         const float a = (dt_vf::clampf(pan, -1.0f, 1.0f) + 1.0f) * (dt_vf::kHalfPi * 0.5f);
         gain_l = gain * dt_vf::cosf_fast(a);
         gain_r = gain * dt_vf::sinf_fast(a);
+        is_exterior = exterior ? 1u : 0u;
         active = 1u;
     }
 
@@ -263,23 +296,56 @@ struct OneShotVoice {
         return (s0 + (s1 - s0) * frac) * env;
     }
 
-    void step_stereo(float& out_l, float& out_r) {
+    void step_stereo(float& ext_l, float& ext_r, float& int_l, float& int_r) {
         if (active && clip.samples) {
             const float s = sample_edge_safe(clip, phase, pitch, active);
-            out_l += s * gain_l;
-            out_r += s * gain_r;
+            if (is_exterior != 0u) {
+                ext_l += s * gain_l;
+                ext_r += s * gain_r;
+            } else {
+                int_l += s * gain_l;
+                int_r += s * gain_r;
+            }
         }
         if (tail_fade > 0.0005f && tail_clip.samples) {
             uint8_t alive = 1u;
             const float ts = sample_edge_safe(tail_clip, tail_phase, tail_pitch, alive);
-            out_l += ts * tail_l * tail_fade;
-            out_r += ts * tail_r * tail_fade;
+            if (tail_is_exterior != 0u) {
+                ext_l += ts * tail_l * tail_fade;
+                ext_r += ts * tail_r * tail_fade;
+            } else {
+                int_l += ts * tail_l * tail_fade;
+                int_r += ts * tail_r * tail_fade;
+            }
             tail_fade -= (1.0f / 128.0f);
             if (!alive || tail_fade <= 0.0f) {
                 tail_fade = 0.0f;
                 tail_clip = {};
             }
         }
+    }
+};
+
+struct VehicleLoopBank {
+    uint32_t vehicle_uid = 0u;       /* 0 = free; kLegacyVehicleUid = legacy unkeyed accumulate_loop() */
+    float dist_m = 1e6f;             /* Nearest listener distance for this vehicle in current frame */
+    uint8_t touched_this_frame = 0u; /* 1 if updated via accumulate_loop_for_vehicle this frame */
+    uint8_t pad[3]{};
+    LoopVoice voices[LOOP_COUNT]{};
+
+    bool is_silent() const {
+        for (uint32_t c = 0u; c < LOOP_COUNT; ++c) {
+            if (voices[c].cur_gain > 0.00002f || voices[c].target_gain > 0.00005f) return false;
+        }
+        return true;
+    }
+
+    float peak_cur_gain() const {
+        float pk = 0.0f;
+        for (uint32_t c = 0u; c < LOOP_COUNT; ++c) {
+            if (voices[c].cur_gain > pk) pk = voices[c].cur_gain;
+        }
+        return pk;
     }
 };
 
@@ -333,6 +399,8 @@ struct RuntimeSfxCue {
 };
 
 struct VehicleSfxMixer {
+    static constexpr uint32_t kMaxConcurrentSfxVehicles = 4u;
+    static constexpr uint32_t kLegacyVehicleUid = 0xFFFFFFFFu;
     static constexpr uint32_t kMaxOneShots = 10u;
     // Calibrates the -23 LUFS authored mono SFX cues for mono-to-stereo (+3 dB) upmix
     // before applying Dirt Town's live Settings::volume and per-mod SFX trim.
@@ -487,7 +555,7 @@ struct VehicleSfxMixer {
         else apply_buggy_toml_config(cfg);
     }
 
-    LoopVoice loops[LOOP_COUNT]{};
+    VehicleLoopBank banks[kMaxConcurrentSfxVehicles]{};
     OneShotVoice oneshots[kMaxOneShots]{};
     uint32_t next_oneshot_slot = 0u;
     bool output_muted = false;
@@ -495,6 +563,57 @@ struct VehicleSfxMixer {
     float current_master_gain = 0.0f;
     int16_t last_out_l = 0;
     int16_t last_out_r = 0;
+
+    // Freestanding cab-occlusion DSP filter state (1-pole LPF ~1150 Hz + subtle 195 Hz cabin resonance)
+    float target_cab_blend = 0.0f;
+    float cur_cab_blend = 0.0f;
+    float cab_lp_l = 0.0f;
+    float cab_lp_r = 0.0f;
+    float cab_res_bp_l = 0.0f;
+    float cab_res_bp_r = 0.0f;
+    float cab_res_lp_l = 0.0f;
+    float cab_res_lp_r = 0.0f;
+
+    const WavClip& clip_for_loop(LoopChannel ch) const {
+        switch (ch) {
+        case LOOP_SKID_BOOM_UP:     return skid_clips[SKID_HYD_BOOM_RAISE];
+        case LOOP_SKID_BOOM_DN:     return skid_clips[SKID_HYD_BOOM_LOWER];
+        case LOOP_SKID_TILT:        return skid_clips[SKID_HYD_BUCKET_TILT];
+        case LOOP_SKID_RELIEF:      return skid_clips[SKID_HYD_RELIEF_STALL];
+        case LOOP_SKID_SCRAPE:      return skid_clips[SKID_BUCKET_SCRAPE_DIRT];
+        case LOOP_SKID_BACKUP:      return skid_clips[SKID_BACKUP_ALARM];
+        case LOOP_BUGGY_GRAVEL:     return buggy_clips[BUGGY_SKID_GRAVEL];
+        case LOOP_BUGGY_DIRT:       return buggy_clips[BUGGY_SKID_DIRT];
+        case LOOP_BUGGY_FAN:        return buggy_clips[BUGGY_RADIATOR_FAN];
+        case LOOP_TX240_CHAIN_IDLE: return tx240_clips[TX240_CHAIN_SPIN_IDLE];
+        case LOOP_TX240_CHAIN_DIG:  return tx240_clips[TX240_CHAIN_DIG_EARTH];
+        case LOOP_TX240_CONVEYOR:   return tx240_clips[TX240_CONVEYOR_BELT];
+        case LOOP_TX240_BOOM_UP:    return tx240_clips[TX240_HYD_BOOM_RAISE];
+        case LOOP_TX240_BOOM_DN:    return tx240_clips[TX240_HYD_BOOM_LOWER];
+        case LOOP_TX240_RELIEF:     return tx240_clips[TX240_HYD_RELIEF_STALL];
+        case LOOP_TX240_BACKUP:     return tx240_clips[TX240_BACKUP_ALARM];
+        default:                    return skid_clips[0];
+        }
+    }
+
+    void reset_cab_filter_state() {
+        cab_lp_l = cab_lp_r = 0.0f;
+        cab_res_bp_l = cab_res_bp_r = 0.0f;
+        cab_res_lp_l = cab_res_lp_r = 0.0f;
+    }
+
+    static float flush_denormal(float x) {
+        return (dt_vf::absf(x) < 1e-18f) ? 0.0f : x;
+    }
+
+    static float soft_clip_bus(float x) {
+        const float ax = dt_vf::absf(x);
+        constexpr float kKnee = 0.65f;
+        if (ax <= kKnee) return x;
+        const float over = ax - kKnee;
+        const float comp = kKnee + (0.33f * over) / (0.33f + over);
+        return (x < 0.0f) ? -comp : comp;
+    }
 
     LoadSfxFileFn load_fn = nullptr;
     FreeSfxFileFn free_fn = nullptr;
@@ -590,12 +709,6 @@ struct VehicleSfxMixer {
                 skid_clips[i] = skid_staging[i];
                 skid_staging[i] = WavClip{};
             }
-            loops[LOOP_SKID_BOOM_UP].clip = skid_clips[SKID_HYD_BOOM_RAISE];
-            loops[LOOP_SKID_BOOM_DN].clip = skid_clips[SKID_HYD_BOOM_LOWER];
-            loops[LOOP_SKID_TILT].clip    = skid_clips[SKID_HYD_BUCKET_TILT];
-            loops[LOOP_SKID_RELIEF].clip  = skid_clips[SKID_HYD_RELIEF_STALL];
-            loops[LOOP_SKID_SCRAPE].clip  = skid_clips[SKID_BUCKET_SCRAPE_DIRT];
-            loops[LOOP_SKID_BACKUP].clip  = skid_clips[SKID_BACKUP_ALARM];
             skid_loaded = true;
         }
         if (!buggy_loaded && __atomic_load_n(&buggy_async_state, __ATOMIC_ACQUIRE) == kSfxReady) {
@@ -603,9 +716,6 @@ struct VehicleSfxMixer {
                 buggy_clips[i] = buggy_staging[i];
                 buggy_staging[i] = WavClip{};
             }
-            loops[LOOP_BUGGY_GRAVEL].clip = buggy_clips[BUGGY_SKID_GRAVEL];
-            loops[LOOP_BUGGY_DIRT].clip   = buggy_clips[BUGGY_SKID_DIRT];
-            loops[LOOP_BUGGY_FAN].clip    = buggy_clips[BUGGY_RADIATOR_FAN];
             buggy_loaded = true;
         }
         if (!tx240_loaded && __atomic_load_n(&tx240_async_state, __ATOMIC_ACQUIRE) == kSfxReady) {
@@ -613,13 +723,6 @@ struct VehicleSfxMixer {
                 tx240_clips[i] = tx240_staging[i];
                 tx240_staging[i] = WavClip{};
             }
-            loops[LOOP_TX240_CHAIN_IDLE].clip = tx240_clips[TX240_CHAIN_SPIN_IDLE];
-            loops[LOOP_TX240_CHAIN_DIG].clip  = tx240_clips[TX240_CHAIN_DIG_EARTH];
-            loops[LOOP_TX240_CONVEYOR].clip   = tx240_clips[TX240_CONVEYOR_BELT];
-            loops[LOOP_TX240_BOOM_UP].clip    = tx240_clips[TX240_HYD_BOOM_RAISE];
-            loops[LOOP_TX240_BOOM_DN].clip    = tx240_clips[TX240_HYD_BOOM_LOWER];
-            loops[LOOP_TX240_RELIEF].clip     = tx240_clips[TX240_HYD_RELIEF_STALL];
-            loops[LOOP_TX240_BACKUP].clip     = tx240_clips[TX240_BACKUP_ALARM];
             tx240_loaded = true;
         }
     }
@@ -645,12 +748,6 @@ struct VehicleSfxMixer {
                 }
             }
         }
-        loops[LOOP_SKID_BOOM_UP].clip = skid_clips[SKID_HYD_BOOM_RAISE];
-        loops[LOOP_SKID_BOOM_DN].clip = skid_clips[SKID_HYD_BOOM_LOWER];
-        loops[LOOP_SKID_TILT].clip    = skid_clips[SKID_HYD_BUCKET_TILT];
-        loops[LOOP_SKID_RELIEF].clip  = skid_clips[SKID_HYD_RELIEF_STALL];
-        loops[LOOP_SKID_SCRAPE].clip  = skid_clips[SKID_BUCKET_SCRAPE_DIRT];
-        loops[LOOP_SKID_BACKUP].clip  = skid_clips[SKID_BACKUP_ALARM];
         __atomic_store_n(&skid_async_state, kSfxReady, __ATOMIC_RELEASE);
     }
 
@@ -675,9 +772,6 @@ struct VehicleSfxMixer {
                 }
             }
         }
-        loops[LOOP_BUGGY_GRAVEL].clip = buggy_clips[BUGGY_SKID_GRAVEL];
-        loops[LOOP_BUGGY_DIRT].clip   = buggy_clips[BUGGY_SKID_DIRT];
-        loops[LOOP_BUGGY_FAN].clip    = buggy_clips[BUGGY_RADIATOR_FAN];
         __atomic_store_n(&buggy_async_state, kSfxReady, __ATOMIC_RELEASE);
     }
 
@@ -702,13 +796,6 @@ struct VehicleSfxMixer {
                 }
             }
         }
-        loops[LOOP_TX240_CHAIN_IDLE].clip = tx240_clips[TX240_CHAIN_SPIN_IDLE];
-        loops[LOOP_TX240_CHAIN_DIG].clip  = tx240_clips[TX240_CHAIN_DIG_EARTH];
-        loops[LOOP_TX240_CONVEYOR].clip   = tx240_clips[TX240_CONVEYOR_BELT];
-        loops[LOOP_TX240_BOOM_UP].clip    = tx240_clips[TX240_HYD_BOOM_RAISE];
-        loops[LOOP_TX240_BOOM_DN].clip    = tx240_clips[TX240_HYD_BOOM_LOWER];
-        loops[LOOP_TX240_RELIEF].clip     = tx240_clips[TX240_HYD_RELIEF_STALL];
-        loops[LOOP_TX240_BACKUP].clip     = tx240_clips[TX240_BACKUP_ALARM];
         __atomic_store_n(&tx240_async_state, kSfxReady, __ATOMIC_RELEASE);
     }
 
@@ -731,8 +818,11 @@ struct VehicleSfxMixer {
             tx240_clips[i] = WavClip{};
             tx240_staging[i] = WavClip{};
         }
-        for (uint32_t i = 0u; i < LOOP_COUNT; ++i) loops[i] = LoopVoice{};
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) banks[b] = VehicleLoopBank{};
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) oneshots[i] = OneShotVoice{};
+        reset_cab_filter_state();
+        target_cab_blend = 0.0f;
+        cur_cab_blend = 0.0f;
         skid_loaded = false;
         buggy_loaded = false;
         tx240_loaded = false;
@@ -741,22 +831,134 @@ struct VehicleSfxMixer {
         __atomic_store_n(&tx240_async_state, kSfxUnloaded, __ATOMIC_RELAXED);
     }
 
+    void set_listener_cab_mode(bool in_cab) {
+        target_cab_blend = in_cab ? 1.0f : 0.0f;
+    }
+
     void begin_frame_targets() {
         ensure_cue_defaults();
-        for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
-            loops[i].target_gain = 0.0f;
-            loops[i].pitch = 1.0f;
-            loops[i].target_pan = 0.0f;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            banks[b].touched_this_frame = 0u;
+            banks[b].dist_m = 1e6f;
+            bool any_live = false;
+            for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
+                banks[b].voices[i].target_gain = 0.0f;
+                banks[b].voices[i].pitch = 1.0f;
+                banks[b].voices[i].target_pan = 0.0f;
+                if (banks[b].voices[i].cur_gain > 0.00002f) any_live = true;
+            }
+            if (!any_live) {
+                banks[b].vehicle_uid = 0u;
+            }
         }
     }
 
-    void accumulate_loop(LoopChannel ch, float gain, float pitch = 1.0f, float pan = 0.0f) {
-        if (ch >= LOOP_COUNT || gain <= 0.001f) return;
-        if (gain > loops[ch].target_gain) {
-            loops[ch].target_gain = dt_vf::clampf(gain, 0.0f, 1.0f);
-            loops[ch].pitch = pitch;
-            loops[ch].target_pan = dt_vf::clampf(pan, -1.0f, 1.0f);
+    void begin_frame_targets(bool listener_in_cab) {
+        set_listener_cab_mode(listener_in_cab);
+        begin_frame_targets();
+    }
+
+    int32_t find_or_acquire_vehicle_bank(uint32_t vehicle_uid, float dist_m) {
+        const uint32_t key = (vehicle_uid != 0u) ? vehicle_uid : kLegacyVehicleUid;
+        const float safe_d = dt_vf::isfinite_f(dist_m) ? dt_vf::maxf(0.0f, dist_m) : 100.0f;
+
+        // 1. Existing bank already bound to this vehicle
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].vehicle_uid == key) {
+                banks[b].touched_this_frame = 1u;
+                if (safe_d < banks[b].dist_m) banks[b].dist_m = safe_d;
+                return static_cast<int32_t>(b);
+            }
         }
+        // 2. Free or untouched silent bank
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].touched_this_frame == 0u && banks[b].is_silent()) {
+                banks[b].vehicle_uid = key;
+                banks[b].dist_m = safe_d;
+                banks[b].touched_this_frame = 1u;
+                return static_cast<int32_t>(b);
+            }
+        }
+        // 3. Untouched bank currently fading out from a previous frame (steal quietest)
+        int32_t best_idle = -1;
+        float best_gain = 1e9f;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].touched_this_frame == 0u) {
+                const float pk = banks[b].peak_cur_gain();
+                if (pk < best_gain) {
+                    best_gain = pk;
+                    best_idle = static_cast<int32_t>(b);
+                }
+            }
+        }
+        if (best_idle >= 0) {
+            auto& bk = banks[best_idle];
+            for (uint32_t i = 0u; i < LOOP_COUNT; ++i) bk.voices[i].target_gain = 0.0f;
+            bk.vehicle_uid = key;
+            bk.dist_m = safe_d;
+            bk.touched_this_frame = 1u;
+            return best_idle;
+        }
+        // 4. All 4 banks active this frame: distance-prioritize by evicting strictly farther vehicle
+        int32_t farthest_idx = -1;
+        float farthest_d = -1.0f;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].dist_m > farthest_d) {
+                farthest_d = banks[b].dist_m;
+                farthest_idx = static_cast<int32_t>(b);
+            }
+        }
+        if (farthest_idx >= 0 && safe_d < farthest_d - 0.05f) {
+            auto& bk = banks[farthest_idx];
+            for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
+                bk.voices[i].target_gain = 0.0f;
+                bk.voices[i].cur_gain = 0.0f;
+                bk.voices[i].phase = 0.0;
+            }
+            bk.vehicle_uid = key;
+            bk.dist_m = safe_d;
+            bk.touched_this_frame = 1u;
+            return farthest_idx;
+        }
+        return -1;
+    }
+
+    /* Multi-vehicle distance-prioritized concurrent loop accumulation (up to 4 nearby vehicles). */
+    void accumulate_loop_for_vehicle(uint32_t vehicle_uid, float dist_m, LoopChannel ch,
+                                     float gain, float pitch = 1.0f, float pan = 0.0f,
+                                     bool is_interior_cue = false) {
+        if (ch >= LOOP_COUNT || gain <= 0.001f) return;
+        const int32_t b = find_or_acquire_vehicle_bank(vehicle_uid, dist_m);
+        if (b < 0) return;
+        auto& v = banks[b].voices[ch];
+        const float clamped_g = dt_vf::clampf(gain, 0.0f, 1.0f);
+        if (clamped_g > v.target_gain) {
+            v.target_gain = clamped_g;
+            v.pitch = pitch;
+            v.target_pan = dt_vf::clampf(pan, -1.0f, 1.0f);
+            v.is_exterior = is_interior_cue ? 0u : 1u;
+        }
+    }
+
+    /* Backwards-compatible single-bus loop accumulation (routes to legacy vehicle slot). */
+    void accumulate_loop(LoopChannel ch, float gain, float pitch = 1.0f, float pan = 0.0f) {
+        accumulate_loop_for_vehicle(kLegacyVehicleUid, 0.0f, ch, gain, pitch, pan, false);
+    }
+
+    uint32_t active_loop_vehicle_count() const {
+        uint32_t n = 0u;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].vehicle_uid != 0u && !banks[b].is_silent()) ++n;
+        }
+        return n;
+    }
+
+    bool is_vehicle_in_loop_pool(uint32_t vehicle_uid) const {
+        if (vehicle_uid == 0u) return false;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].vehicle_uid == vehicle_uid && !banks[b].is_silent()) return true;
+        }
+        return false;
     }
 
     uint32_t pick_oneshot_slot() {
@@ -778,10 +980,11 @@ struct VehicleSfxMixer {
         if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kSkidSteerSfxCount) return;
         ensure_cue_defaults();
         ensure_skid_loaded();
-        const float atten = sfx_distance_atten(dist_m, skid_min_d_ovr[id], skid_max_d_ovr[id], in_cab);
+        const bool is_int = in_cab && (dist_m < 3.0f) && is_interior_skid_sfx(id);
+        const float atten = sfx_distance_atten(dist_m, skid_min_d_ovr[id], skid_max_d_ovr[id], in_cab && !is_int);
         const float g = skid_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[pick_oneshot_slot()].start(skid_clips[id], g, pitch, pan);
+        oneshots[pick_oneshot_slot()].start(skid_clips[id], g, pitch, pan, !is_int);
     }
 
     void trigger_buggy_oneshot(BuggySfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
@@ -789,10 +992,11 @@ struct VehicleSfxMixer {
         if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kBuggySfxCount) return;
         ensure_cue_defaults();
         ensure_buggy_loaded();
-        const float atten = sfx_distance_atten(dist_m, buggy_min_d_ovr[id], buggy_max_d_ovr[id], in_cab);
+        const bool is_int = in_cab && (dist_m < 3.0f) && is_interior_buggy_sfx(id);
+        const float atten = sfx_distance_atten(dist_m, buggy_min_d_ovr[id], buggy_max_d_ovr[id], in_cab && !is_int);
         const float g = buggy_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[pick_oneshot_slot()].start(buggy_clips[id], g, pitch, pan);
+        oneshots[pick_oneshot_slot()].start(buggy_clips[id], g, pitch, pan, !is_int);
     }
 
     void trigger_tx240_oneshot(Tx240SfxId id, float dist_m, bool in_cab, float intensity = 1.0f,
@@ -800,10 +1004,11 @@ struct VehicleSfxMixer {
         if (output_muted || static_cast<uint32_t>(id) >= dt_vf::kTx240SfxCount) return;
         ensure_cue_defaults();
         ensure_tx240_loaded();
-        const float atten = sfx_distance_atten(dist_m, tx240_min_d_ovr[id], tx240_max_d_ovr[id], in_cab);
+        const bool is_int = in_cab && (dist_m < 3.0f) && is_interior_tx240_sfx(id);
+        const float atten = sfx_distance_atten(dist_m, tx240_min_d_ovr[id], tx240_max_d_ovr[id], in_cab && !is_int);
         const float g = tx240_gain_ovr[id] * atten * dt_vf::clampf(intensity, 0.1f, 1.4f);
         if (g <= 0.005f) return;
-        oneshots[pick_oneshot_slot()].start(tx240_clips[id], g, pitch, pan);
+        oneshots[pick_oneshot_slot()].start(tx240_clips[id], g, pitch, pan, !is_int);
     }
 
     void set_master_volume(float master_vol, bool muted) {
@@ -821,13 +1026,19 @@ struct VehicleSfxMixer {
     }
 
     void stop_all() {
-        for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
-            loops[i].cur_gain = 0.0f;
-            loops[i].target_gain = 0.0f;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            banks[b].vehicle_uid = 0u;
+            banks[b].dist_m = 1e6f;
+            banks[b].touched_this_frame = 0u;
+            for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
+                banks[b].voices[i].cur_gain = 0.0f;
+                banks[b].voices[i].target_gain = 0.0f;
+            }
         }
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) {
             oneshots[i].hard_stop();
         }
+        reset_cab_filter_state();
         output_muted = true;
         target_master_gain = 0.0f;
         current_master_gain = 0.0f;
@@ -838,13 +1049,74 @@ struct VehicleSfxMixer {
     bool has_active_output() const {
         if (output_muted) return false;
         if (target_master_gain <= 0.0001f && current_master_gain <= 0.0001f) return false;
-        for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
-            if (loops[i].target_gain > 0.0002f || loops[i].cur_gain > 0.0002f) return true;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            for (uint32_t i = 0u; i < LOOP_COUNT; ++i) {
+                if (banks[b].voices[i].target_gain > 0.0002f || banks[b].voices[i].cur_gain > 0.0002f) return true;
+            }
         }
         for (uint32_t i = 0u; i < kMaxOneShots; ++i) {
             if (oneshots[i].active || oneshots[i].tail_fade > 0.0005f) return true;
         }
         return false;
+    }
+
+    void prepare_all_banks() {
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            if (banks[b].vehicle_uid == 0u && banks[b].is_silent()) continue;
+            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) {
+                banks[b].voices[l].prepare_block();
+            }
+        }
+    }
+
+    void mix_sample_stereo(float& out_l, float& out_r) {
+        float ext_l = 0.0f;
+        float ext_r = 0.0f;
+        float int_l = 0.0f;
+        float int_r = 0.0f;
+        for (uint32_t b = 0u; b < kMaxConcurrentSfxVehicles; ++b) {
+            auto& bk = banks[b];
+            if (bk.vehicle_uid == 0u && bk.is_silent()) continue;
+            const float phase_seed = (b > 0u) ? (0.23f * static_cast<float>(b)) : 0.0f;
+            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) {
+                auto& v = bk.voices[l];
+                if (v.cur_gain <= 0.00002f && v.target_gain <= 0.00005f) continue;
+                v.step_stereo(clip_for_loop(static_cast<LoopChannel>(l)), ext_l, ext_r, int_l, int_r, phase_seed);
+            }
+        }
+        for (uint32_t o = 0u; o < kMaxOneShots; ++o) {
+            oneshots[o].step_stereo(ext_l, ext_r, int_l, int_r);
+        }
+
+        cur_cab_blend += (target_cab_blend - cur_cab_blend) * 0.0045f;
+        if (cur_cab_blend > 0.0005f || target_cab_blend > 0.0005f) {
+            // 1-pole LPF (~1150 Hz @ 48 kHz) + passive Chamberlin SVF cabin warmth (~195 Hz, Q~1.8)
+            cab_lp_l += 0.140f * (ext_l - cab_lp_l);
+            cab_lp_r += 0.140f * (ext_r - cab_lp_r);
+            const float hp_l = cab_lp_l - cab_res_lp_l - 0.55f * cab_res_bp_l;
+            const float hp_r = cab_lp_r - cab_res_lp_r - 0.55f * cab_res_bp_r;
+            cab_res_bp_l += 0.025525f * hp_l;
+            cab_res_bp_r += 0.025525f * hp_r;
+            cab_res_lp_l += 0.025525f * cab_res_bp_l;
+            cab_res_lp_r += 0.025525f * cab_res_bp_r;
+            const float cab_ext_l = cab_lp_l * 0.86f + cab_res_bp_l * 0.22f;
+            const float cab_ext_r = cab_lp_r * 0.86f + cab_res_bp_r * 0.22f;
+            out_l = ext_l + (cab_ext_l - ext_l) * cur_cab_blend + int_l;
+            out_r = ext_r + (cab_ext_r - ext_r) * cur_cab_blend + int_r;
+        } else {
+            cur_cab_blend = 0.0f;
+            out_l = ext_l + int_l;
+            out_r = ext_r + int_r;
+        }
+    }
+
+    void flush_cab_denormals() {
+        cab_lp_l = flush_denormal(cab_lp_l);
+        cab_lp_r = flush_denormal(cab_lp_r);
+        cab_res_bp_l = flush_denormal(cab_res_bp_l);
+        cab_res_bp_r = flush_denormal(cab_res_bp_r);
+        cab_res_lp_l = flush_denormal(cab_res_lp_l);
+        cab_res_lp_r = flush_denormal(cab_res_lp_r);
     }
 
     /* Accumulate unquantized spatial SFX into caller-provided stereo float buffers (`io_l`, `io_r`)
@@ -856,16 +1128,16 @@ struct VehicleSfxMixer {
             current_master_gain = 0.0f;
             return;
         }
-        for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].prepare_block();
+        prepare_all_banks();
         for (uint32_t i = 0u; i < frames; ++i) {
             current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
             float mix_l = 0.0f;
             float mix_r = 0.0f;
-            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].step_stereo(mix_l, mix_r);
-            for (uint32_t o = 0u; o < kMaxOneShots; ++o) oneshots[o].step_stereo(mix_l, mix_r);
-            io_l[i] += mix_l * current_master_gain;
-            io_r[i] += mix_r * current_master_gain;
+            mix_sample_stereo(mix_l, mix_r);
+            io_l[i] += soft_clip_bus(mix_l * current_master_gain);
+            io_r[i] += soft_clip_bus(mix_r * current_master_gain);
         }
+        flush_cab_denormals();
     }
 
     void render_pcm16_stereo(int16_t* out_lr, uint32_t frames) {
@@ -877,14 +1149,13 @@ struct VehicleSfxMixer {
             last_out_r = 0;
             return;
         }
-        for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].prepare_block();
+        prepare_all_banks();
         for (uint32_t i = 0u; i < frames; ++i) {
             // Smooth master gain transitions (~3.5 ms @ 48 kHz) to prevent clicks.
             current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
             float mix_l = 0.0f;
             float mix_r = 0.0f;
-            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].step_stereo(mix_l, mix_r);
-            for (uint32_t o = 0u; o < kMaxOneShots; ++o) oneshots[o].step_stereo(mix_l, mix_r);
+            mix_sample_stereo(mix_l, mix_r);
             mix_l *= current_master_gain;
             mix_r *= current_master_gain;
             // Soft tanh-like limiter preventing hard digital clipping
@@ -893,6 +1164,7 @@ struct VehicleSfxMixer {
             out_lr[i * 2u + 0u] = static_cast<int16_t>(dt_vf::clampf(mix_l, -0.98f, 0.98f) * 32767.0f);
             out_lr[i * 2u + 1u] = static_cast<int16_t>(dt_vf::clampf(mix_r, -0.98f, 0.98f) * 32767.0f);
         }
+        flush_cab_denormals();
         last_out_l = out_lr[(frames - 1u) * 2u + 0u];
         last_out_r = out_lr[(frames - 1u) * 2u + 1u];
     }
@@ -904,17 +1176,17 @@ struct VehicleSfxMixer {
             current_master_gain = 0.0f;
             return;
         }
-        for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].prepare_block();
+        prepare_all_banks();
         for (uint32_t i = 0u; i < frames; ++i) {
             current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
             float mix_l = 0.0f;
             float mix_r = 0.0f;
-            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].step_stereo(mix_l, mix_r);
-            for (uint32_t o = 0u; o < kMaxOneShots; ++o) oneshots[o].step_stereo(mix_l, mix_r);
+            mix_sample_stereo(mix_l, mix_r);
             float mix = (mix_l + mix_r) * 0.70710678f * current_master_gain;
             mix = mix / (1.0f + dt_vf::absf(mix) * 0.35f);
             out[i] = static_cast<int16_t>(dt_vf::clampf(mix, -0.98f, 0.98f) * 32767.0f);
         }
+        flush_cab_denormals();
     }
 };
 

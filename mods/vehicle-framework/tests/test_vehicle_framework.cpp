@@ -40,6 +40,24 @@
 #include <thread>
 #include <vector>
 
+static std::string resolve_vf_test_path(const std::string& p) {
+    {
+        std::ifstream f(p, std::ios::binary);
+        if (f.is_open()) return p;
+    }
+    const std::string from_root = std::string("mods/vehicle-framework/") + p;
+    {
+        std::ifstream f(from_root, std::ios::binary);
+        if (f.is_open()) return from_root;
+    }
+    if (p.rfind("../", 0) == 0) {
+        const std::string from_mods = std::string("mods/") + p.substr(3);
+        std::ifstream f(from_mods, std::ios::binary);
+        if (f.is_open()) return from_mods;
+    }
+    return p;
+}
+
 struct MockTerrain {
     float base_y = 10.0f;
     float slope_x = 0.0f;
@@ -1218,13 +1236,13 @@ int main() {
             assert(w_bug.set_undercarriage_mode(s_und, DT_VF_UNDER_CUSTOM_MESH, "skid_hd_tires_10x16.5", 0, false));
             assert(su_v.pose.visible[22] == 1u && su_v.pose.visible[28] == 0u);
 
-            // 13e. Buggy roof_lightbar toggle, Buggy gear-shift SFX & double-BOV suppression
+            // 13e. Buggy roof_lightbar toggle (LEDs & beam toggle while 3D frame stays mounted!), gear-shift SFX & double-BOV suppression
             const int32_t p_bar = w_bug.blueprints[bf.blueprint_idx].arrangement.find_part("roof_lightbar");
             assert(p_bar >= 0 && bf.pose.visible[p_bar] == 1u);
             assert(w_bug.toggle_roof_lightbar(b_firm_u));
-            assert(bf.op.roof_lightbar_on == 0u && bf.pose.visible[p_bar] == 0u);
+            assert(bf.op.roof_lightbar_on == 0u && bf.pose.visible[p_bar] == 1u && (bf.pose.module_mask & 0x04u) != 0u);
             assert(w_bug.toggle_roof_lightbar(b_firm_u));
-            assert(bf.op.roof_lightbar_on == 1u && bf.pose.visible[p_bar] == 1u);
+            assert(bf.op.roof_lightbar_on == 1u && bf.pose.visible[p_bar] == 1u && (bf.pose.module_mask & 0x04u) != 0u);
 
             // Gear shift SFX on Buggy + BOV suppression when engine-sounds voice active vs fallback when absent
             bf.controls.throttle = 1.0f;
@@ -1806,7 +1824,7 @@ int main() {
         // Load shared undercarriage WAVs into g_test_audio_pool so full end-to-end clip routing is verified
         static std::vector<std::vector<uint8_t>> under_storage;
         auto load_under = [&](const char* rel, dt_eng::ContactKind kind) {
-            std::ifstream f(rel, std::ios::binary);
+            std::ifstream f(resolve_vf_test_path(rel), std::ios::binary);
             assert(f.is_open());
             under_storage.emplace_back((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             dt_audio::WavClip clip{};
@@ -2090,7 +2108,7 @@ int main() {
             "../qh400-helicopter/media/card.png",
         };
         for (const char* path : card_paths) {
-            std::ifstream f(path, std::ios::binary);
+            std::ifstream f(resolve_vf_test_path(path), std::ios::binary);
             assert(f.is_open());
             std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             dt_vf::PngImageInfo info{};
@@ -2888,7 +2906,7 @@ int main() {
     {
         // 33a. Verify Baja Buggy's buggy_audio.toml points to its own self-contained utv_turbo_i3 WAV bank
         {
-            std::ifstream tf("../baja-buggy/assets/audio/buggy_audio.toml", std::ios::binary);
+            std::ifstream tf(resolve_vf_test_path("../baja-buggy/assets/audio/buggy_audio.toml"), std::ios::binary);
             assert(tf.is_open());
             std::string tstr((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
             dt_vf::VfPackAudioConfig bcfg{};
@@ -2911,7 +2929,7 @@ int main() {
         // Load VF's own 5 shared undercarriage WAVs + pack-owned Baja utv_turbo_i3 & S70 skidsteer_diesel_i4 banks
         static std::vector<std::vector<uint8_t>> emb_storage;
         auto load_wav = [&](const std::string& path, dt_audio::WavClip& dst) {
-            std::ifstream f(path, std::ios::binary);
+            std::ifstream f(resolve_vf_test_path(path), std::ios::binary);
             assert(f.is_open());
             emb_storage.emplace_back((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             assert(dt_audio::parse_pcm16_wav(emb_storage.back().data(),
@@ -3890,35 +3908,41 @@ int main() {
         dt_vf::init_buggy_blueprint(*bug_bp, true);
         dt_vf::init_tx240_trencher_blueprint(*tx_bp);
 
-        // 37a. Emitter counts & Baja roof_lightbar module_group_gate = 2
+        // 37a. Emitter counts & Baja permanent roof_lightbar (modular_group == 0) + HighBeamBar gating
         assert(s70_bp->lights.emitter_count == 10u);
         assert(bug_bp->lights.emitter_count == 9u);
         assert(tx_bp->lights.emitter_count == 15u);
 
         int32_t bar_part_idx = bug_bp->arrangement.find_part("roof_lightbar");
-        assert(bar_part_idx >= 0 && bug_bp->arrangement.parts[bar_part_idx].modular_group == 2u);
+        assert(bar_part_idx >= 0 && bug_bp->arrangement.parts[bar_part_idx].modular_group == 0u);
         dt_vf::ArrangementPose bpose{};
         bpose.reset(bug_bp->arrangement);
+        assert(bpose.visible[bar_part_idx] == 1u);
         uint32_t hb_count = 0u;
         for (uint32_t i = 0u; i < bug_bp->lights.emitter_count; ++i) {
             const auto& e = bug_bp->lights.emitters[i];
             if (e.circuit == dt_vf::VfLightCircuit::HighBeamBar) {
                 ++hb_count;
-                assert(e.module_group_gate == 2u);
-                // Lightbar installed (mask 0x04) + light_mode 1 + high_beam_on 1 -> ON
+                assert(e.module_group_gate == 0u);
+                // Permanent bar mesh + light_mode 1 + high_beam_on 1 -> ON
                 dt_vf::VfLightEvalInput in_on{};
                 in_on.light_mode = 1u;
                 in_on.high_beam_on = 1u;
                 in_on.module_mask = bpose.module_mask;
                 in_on.night_factor = 1.0f;
                 assert(dt_vf::evaluate_light_emitter(e, in_on).active);
-                // Remove roof lightbar module (group 2 off) -> both part visibility AND high-beam emitter OFF!
-                bpose.set_module_group_visible(bug_bp->arrangement, 2u, false);
-                assert(bpose.visible[bar_part_idx] == 0u);
-                in_on.module_mask = bpose.module_mask;
+                // Switch high_beam_on off -> beam OFF while 3D lightbar mesh remains visible!
+                in_on.high_beam_on = 0u;
                 assert(!dt_vf::evaluate_light_emitter(e, in_on).active);
-                bpose.set_module_group_visible(bug_bp->arrangement, 2u, true);
                 assert(bpose.visible[bar_part_idx] == 1u);
+                // Also verify generic modular_group_gate suppression for modular third-party bars
+                dt_vf::VfLightEmitterDef e_mod = e;
+                e_mod.module_group_gate = 2u;
+                in_on.high_beam_on = 1u;
+                in_on.module_mask = (1u << 2u);
+                assert(dt_vf::evaluate_light_emitter(e_mod, in_on).active);
+                in_on.module_mask = 0u;
+                assert(!dt_vf::evaluate_light_emitter(e_mod, in_on).active);
             }
         }
         assert(hb_count == 2u);
@@ -4264,6 +4288,531 @@ int main() {
         assert(std::fabs(g_spy.last_in[bgv.audio_voice_handle].surface_gravel - bgv.last_gravel_scrub) < 1e-4f);
 
         std::printf("[PASS] Declarative meta/cap_flags/SeatIkDef, steer+tree diesel audio load & tracked binary surface_gravel\n");
+    }
+
+    // 40) Wave 0 + Wave 5: VFSV v3/v2 Persistence, 16p MP Replication Fidelity, Host Attachment Economy,
+    //     Render-Rate Pose Interp, Baja 15.5 psi BoostNorm, & 4-Vehicle Concurrent Spatial SFX + Cab Occlusion
+    {
+        // 34a. Backwards-compatible VFSV v2 legacy load + full VFSV v3 roundtrip (S70 bucket, Baja winch, QH-400 ext)
+        {
+            static_assert(sizeof(dt_vf::VfSavedVehicleRecordV2) == 160u);
+            static_assert(sizeof(dt_vf::VfSavedVehicleRecord) == 232u);
+            static_assert(dt_vf::kMaxVfSaveBytes <= dt_vf::kVfSaveIoBufCap);
+            static_assert(sizeof(dt_vf::VfStateSyncPacket) == 128u);
+
+            static dt_vf::VehicleFrameworkWorld sw{}, lw{};
+            sw.init_defaults();
+            lw.init_defaults();
+            auto dummy_ext_sync = [](uint32_t, DtVfExternalSimState* io, void*) {
+                if (io) io->spawned = 1u;
+            };
+            DtVfExternalRegistration qreg{};
+            qreg.struct_size = sizeof(qreg);
+            qreg.blueprint_id = "dt_heli_qh400";
+            qreg.display_name = "Quartz QH-400";
+            qreg.seat_count = 2u;
+            qreg.paint_area_count = 5u;
+            qreg.hook_count = 3u;
+            qreg.on_sync = dummy_ext_sync;
+            assert(sw.register_external(qreg));
+            assert(lw.register_external(qreg));
+            sw.activate_vehicle_pack("dt_skidsteer_compact");
+            sw.activate_vehicle_pack("dt_buggy_maverick");
+            lw.activate_vehicle_pack("dt_skidsteer_compact");
+            lw.activate_vehicle_pack("dt_buggy_maverick");
+
+            MockTerrain flat34{10.0f, 0.0f, -50.0f};
+            const uint32_t s70_u = sw.spawn_vehicle(0, "dt_skidsteer_compact", {2.0, 10.1, 2.0}, 0.1f, false, false);
+            const uint32_t baj_u = sw.spawn_vehicle(0, "dt_buggy_maverick", {16.0, 10.1, 2.0}, 0.2f, false, false);
+            const uint32_t qh_u  = sw.spawn_vehicle(1, "dt_heli_qh400", {32.0, 10.2, 2.0}, 0.3f, false, false);
+            assert(s70_u != 0u && baj_u != 0u && qh_u != 0u);
+
+            auto& vs = sw.vehicles[sw.find_vehicle_slot_by_uid(s70_u)];
+            vs.bucket_load_m3 = 0.29f;
+            vs.bucket_load_kg = 482.0f;
+            vs.bucket_mat_id = 12u;
+
+            auto& vb = sw.vehicles[sw.find_vehicle_slot_by_uid(baj_u)];
+            const auto& bp_b = sw.blueprints[vb.blueprint_idx];
+            const int32_t wh = bp_b.hooks.find_winch_hook();
+            assert(wh >= 0);
+            assert(vb.chain.attach_winch(bp_b.hooks, static_cast<uint32_t>(wh), vb.pose, vb.pos,
+                                         dt_vf::quat_to_mat3(vb.rot), {16.0, 10.6, 10.0}));
+            vb.chain.winch_cable_len_m = 6.25f;
+            assert(sw.toggle_roof_lightbar(baj_u, 0, false)); // OFF while 3D frame remains mounted!
+
+            const uint8_t q_flags = dt_vf::kVfExtFlagDoorsOpen | dt_vf::kVfExtFlagLandingLights | dt_vf::kVfExtFlagWipersOn;
+            assert(sw.set_external_vehicle_state(qh_u, 42.5f, q_flags));
+
+            static dt_vf::VfSaveSnapshot snap_out{}, snap_in{};
+            static uint8_t blob[dt_vf::kVfSaveIoBufCap]{};
+            sw.export_save_snapshot(0xCAFEBABEu, snap_out);
+            const size_t n3 = dt_vf::serialize_vf_save(snap_out, blob, sizeof(blob));
+            assert(n3 > sizeof(dt_vf::VfSaveHeader));
+            assert(dt_vf::deserialize_vf_save(blob, n3, 0xCAFEBABEu, snap_in));
+            assert(lw.import_save_snapshot(snap_in, mock_terrain_fn, &flat34) == 3u);
+
+            const auto& rs = lw.vehicles[lw.find_vehicle_slot_by_uid(s70_u)];
+            assert(std::fabs(rs.bucket_load_m3 - 0.29f) < 1e-4f);
+            assert(std::fabs(rs.bucket_load_kg - 482.0f) < 1e-2f);
+            assert(rs.bucket_mat_id == 12u);
+
+            const auto& rb = lw.vehicles[lw.find_vehicle_slot_by_uid(baj_u)];
+            assert(rb.chain.winch_attached);
+            assert(std::fabs(rb.chain.winch_target_world.x - 16.0) < 1e-3);
+            assert(std::fabs(rb.chain.winch_target_world.y - 10.6) < 1e-3);
+            assert(std::fabs(rb.chain.winch_target_world.z - 10.0) < 1e-3);
+            assert(std::fabs(rb.chain.winch_cable_len_m - 6.25f) < 1e-3f);
+            const int32_t pbar = lw.blueprints[rb.blueprint_idx].arrangement.find_part("roof_lightbar");
+            assert(rb.op.roof_lightbar_on == 0u && pbar >= 0 && rb.pose.visible[pbar] == 1u);
+
+            float q_fuel = 0.0f;
+            uint8_t q_rf = 0u;
+            assert(lw.get_external_vehicle_state(qh_u, q_fuel, q_rf));
+            assert(std::fabs(q_fuel - 42.5f) < 1e-3f && q_rf == q_flags);
+
+            // Authentic legacy VFSV v2 binary blob loads seamlessly with zero data corruption
+            const size_t n2 = dt_vf::serialize_vf_save_v2(snap_out, blob, sizeof(blob));
+            assert(n2 > sizeof(dt_vf::VfSaveHeader) && n2 < n3);
+            static dt_vf::VfSaveSnapshot snap_v2{};
+            assert(dt_vf::deserialize_vf_save(blob, n2, 0xCAFEBABEu, snap_v2));
+            assert(snap_v2.vehicle_count == 3u && snap_v2.vehicles[0].v3_flags == 0u);
+            assert(lw.import_save_snapshot(snap_v2, mock_terrain_fn, &flat34) == 3u);
+
+            // Atomic rejection of corrupted v3 float fields (even with recomputed CRC!)
+            static dt_vf::VfSaveSnapshot bad_snap = snap_out;
+            bad_snap.vehicles[0].bucket_load_m3 = std::numeric_limits<float>::quiet_NaN();
+            const size_t n_bad = dt_vf::serialize_vf_save(bad_snap, blob, sizeof(blob));
+            assert(n_bad > 0u);
+            dt_vf::VfSaveSnapshot keep = snap_in;
+            assert(!dt_vf::deserialize_vf_save(blob, n_bad, 0xCAFEBABEu, keep));
+            assert(keep.vehicle_count == snap_in.vehicle_count);
+        }
+
+        // 34b & 34c. Full 16p MP Replication (Baja susp/Ackermann/winch, S70 bucket/cmds/oneshots, QH-400 ang_vel/fuel/flags)
+        //            + Host-Authoritative MP Attachment Economy (kVfEconBuyAttachment = 3u + 0xF7 late-join unlock sync)
+        {
+            struct ExtCapture {
+                float last_ang_vel[3]{};
+                float last_ext_load = 0.0f;
+                uint32_t remote_calls = 0u;
+            };
+            ExtCapture qh_cap_p1{};
+            auto ext_sync_cap = [](uint32_t, DtVfExternalSimState* io, void* u) {
+                if (!io) return;
+                if (io->is_remote_proxy != 0u && u) {
+                    auto* c = static_cast<ExtCapture*>(u);
+                    c->last_ang_vel[0] = io->ang_vel[0];
+                    c->last_ang_vel[1] = io->ang_vel[1];
+                    c->last_ang_vel[2] = io->ang_vel[2];
+                    c->last_ext_load = io->external_load;
+                    ++c->remote_calls;
+                } else {
+                    io->spawned = 1u;
+                }
+            };
+
+            struct Hub34 {
+                dt_vf::VehicleFrameworkWorld* w[3]{};
+            };
+            static dt_vf::VehicleFrameworkWorld h0{}, p1{}, p2{};
+            h0.init_defaults(); h0.local_player_slot = 0;
+            p1.init_defaults(); p1.local_player_slot = 1;
+            p2.init_defaults(); p2.local_player_slot = 2;
+
+            auto reg_qh = [&](dt_vf::VehicleFrameworkWorld& w, void* uctx) {
+                DtVfExternalRegistration r{};
+                r.struct_size = sizeof(r);
+                r.blueprint_id = "dt_heli_qh400";
+                r.display_name = "Quartz QH-400";
+                r.seat_count = 2u;
+                r.paint_area_count = 5u;
+                r.hook_count = 3u;
+                r.on_sync = ext_sync_cap;
+                r.user_data = uctx;
+                assert(w.register_external(r));
+                w.activate_vehicle_pack("dt_skidsteer_compact");
+                w.activate_vehicle_pack("dt_buggy_maverick");
+            };
+            reg_qh(h0, nullptr);
+            reg_qh(p1, &qh_cap_p1);
+            reg_qh(p2, nullptr);
+
+            Hub34 hub{};
+            hub.w[0] = &h0;
+            hub.w[1] = &p1;
+            hub.w[2] = nullptr; // Peer 2 joins late via 0xF7!
+
+            struct SendCtx34 { Hub34* hub; int32_t self; };
+            SendCtx34 sc0{&hub, 0}, sc1{&hub, 1}, sc2{&hub, 2};
+            auto net_cb = [](int32_t target, int32_t exclude, bool /*rel*/,
+                             const uint8_t* data, size_t len, void* uctx) {
+                auto* sc = static_cast<SendCtx34*>(uctx);
+                for (int32_t k = 0; k < 3; ++k) {
+                    if (!sc->hub->w[k] || k == sc->self) continue;
+                    if (target >= 0 && k != target) continue;
+                    if (target < 0 && k == exclude) continue;
+                    sc->hub->w[k]->handle_net_packet(sc->self, data, len);
+                }
+            };
+            h0.net_send_fn = net_cb; h0.net_send_ctx = &sc0;
+            p1.net_send_fn = net_cb; p1.net_send_ctx = &sc1;
+            p2.net_send_fn = net_cb; p2.net_send_ctx = &sc2;
+
+            // Host authoritative credits bank for 16 players
+            double host_bank[16]{};
+            host_bank[0] = 50000.0;
+            host_bank[1] = 10000.0;
+            host_bank[2] = 100.0; // Too poor for $2500 Pallet Forks!
+            h0.host_economy_fn = [](int32_t slot, double cost, void* u) -> bool {
+                auto* bank = static_cast<double*>(u);
+                if (slot < 0 || slot >= 16 || bank[slot] + 1e-6 < cost) return false;
+                bank[slot] -= cost;
+                return true;
+            };
+            h0.host_economy_ctx = host_bank;
+
+            // Spawn Baja & S70 for Host (slot 0, quota = 2) and QH-400 for slot 3 piloted by Host (slot 0)!
+            const uint32_t bu = h0.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.1, 0.0}, 0.0f, false, true);
+            const uint32_t su = h0.spawn_vehicle(0, "dt_skidsteer_compact", {12.0, 10.1, 0.0}, 0.0f, false, true);
+            const uint32_t qu = h0.spawn_vehicle(3, "dt_heli_qh400", {24.0, 12.0, 0.0}, 0.0f, false, true);
+            assert(bu != 0u && su != 0u && qu != 0u);
+            assert(h0.enter_seat(qu, 0, true));
+            assert(p1.find_vehicle_slot_by_uid(bu) >= 0);
+            assert(p1.find_vehicle_slot_by_uid(su) >= 0);
+            assert(p1.find_vehicle_slot_by_uid(qu) >= 0);
+
+            // Baja: dynamic wheel_comp[4], Ackermann steer, taut winch cable, lightbar OFF (frame mounted!), oneshot SFX
+            auto& hb = h0.vehicles[h0.find_vehicle_slot_by_uid(bu)];
+            hb.last_wheel_comp[0] = 0.52f;
+            hb.last_wheel_comp[1] = 0.31f;
+            hb.last_wheel_comp[2] = 0.74f;
+            hb.last_wheel_comp[3] = 0.18f;
+            hb.was_grounded = 1u;
+            const int32_t bwh = h0.blueprints[hb.blueprint_idx].hooks.find_winch_hook();
+            assert(bwh >= 0);
+            assert(hb.chain.attach_winch(h0.blueprints[hb.blueprint_idx].hooks, static_cast<uint32_t>(bwh),
+                                         hb.pose, hb.pos, dt_vf::quat_to_mat3(hb.rot), {2.5, 10.6, 9.2}));
+            hb.chain.winch_cable_len_m = 7.40f;
+            assert(h0.toggle_roof_lightbar(bu, 0, true));
+            hb.push_sfx_event(dt_vf::kSfxEvtHorn | dt_vf::kSfxEvtSuspBottomOut | dt_vf::kSfxEvtTurboBov | dt_vf::kSfxEvtGearShift);
+            ++h0.sim_tick;
+            h0.emit_state_packet(hb, 0.38f, 6.0f, 6.0f, -1, -2, false, false);
+            hb.mp_pending_sfx_mask = 0u;
+
+            auto& pb = p1.vehicles[p1.find_vehicle_slot_by_uid(bu)];
+            assert(std::fabs(pb.last_wheel_comp[0] - 0.52f) < 0.008f);
+            assert(std::fabs(pb.last_wheel_comp[1] - 0.31f) < 0.008f);
+            assert(std::fabs(pb.last_wheel_comp[2] - 0.74f) < 0.008f);
+            assert(std::fabs(pb.last_wheel_comp[3] - 0.18f) < 0.008f);
+            assert(pb.last_wheel_steer_l_rad > pb.last_wheel_steer_r_rad + 0.02f); // True remote Ackermann!
+            assert(pb.chain.winch_attached);
+            assert(std::fabs(pb.chain.winch_target_world.x - 2.5) < 0.02);
+            assert(std::fabs(pb.chain.winch_target_world.z - 9.2) < 0.02);
+            assert(std::fabs(pb.chain.winch_cable_len_m - 7.40f) < 0.02f);
+            const int32_t pb_bar = p1.blueprints[pb.blueprint_idx].arrangement.find_part("roof_lightbar");
+            assert(pb.op.roof_lightbar_on == 0u && pb_bar >= 0 && pb.pose.visible[pb_bar] == 1u);
+            assert((pb.sfx_oneshot_mask & dt_vf::kSfxEvtHorn) != 0u);
+            assert((pb.sfx_oneshot_mask & dt_vf::kSfxEvtSuspBottomOut) != 0u);
+            assert((pb.sfx_oneshot_mask & dt_vf::kSfxEvtTurboBov) != 0u);
+            assert((pb.sfx_oneshot_mask & dt_vf::kSfxEvtGearShift) != 0u);
+
+            // S70: bucket_load_u8, remote joystick cmds, one-shot SFX
+            auto& hs = h0.vehicles[h0.find_vehicle_slot_by_uid(su)];
+            hs.bucket_load_m3 = 0.28f;
+            hs.controls.steer = -0.65f;
+            hs.controls.actuator_cmd[0] = 0.80f;
+            hs.controls.actuator_cmd[1] = -0.45f;
+            hs.push_sfx_event(dt_vf::kSfxEvtDoorOpen | dt_vf::kSfxEvtLapBarLatch | dt_vf::kSfxEvtChassisImpact);
+            ++h0.sim_tick;
+            h0.emit_state_packet(hs, 0.0f, 1.2f, 1.2f, -1, -2, false, false);
+            hs.mp_pending_sfx_mask = 0u;
+
+            auto& ps = p1.vehicles[p1.find_vehicle_slot_by_uid(su)];
+            assert(std::fabs(ps.bucket_load_m3 - 0.28f) < 0.005f);
+            assert(std::fabs(ps.controls.steer - (-0.65f)) < 0.02f);
+            assert(std::fabs(ps.controls.actuator_cmd[0] - 0.80f) < 0.02f);
+            assert(std::fabs(ps.controls.actuator_cmd[1] - (-0.45f)) < 0.02f);
+            assert((ps.sfx_oneshot_mask & dt_vf::kSfxEvtDoorOpen) != 0u);
+            assert((ps.sfx_oneshot_mask & dt_vf::kSfxEvtLapBarLatch) != 0u);
+            assert((ps.sfx_oneshot_mask & dt_vf::kSfxEvtChassisImpact) != 0u);
+
+            // QH-400: ang_vel_i16[3], ext_fuel_u8, ext_flags_u8 cleanly delivered to remote proxy
+            auto& hq = h0.vehicles[h0.find_vehicle_slot_by_uid(qu)];
+            hq.ang_vel = {0.42f, -1.15f, 0.28f};
+            const uint8_t qf = dt_vf::kVfExtFlagDoorsOpen | dt_vf::kVfExtFlagLandingLights | dt_vf::kVfExtFlagWipersOn | dt_vf::kVfExtFlagCrashed;
+            assert(h0.set_external_vehicle_state(qu, 61.0f, qf));
+            ++h0.sim_tick;
+            h0.emit_state_packet(hq, 0.0f, 0.0f, 0.0f, -1, -2, false, false);
+
+            auto& pq = p1.vehicles[p1.find_vehicle_slot_by_uid(qu)];
+            assert(std::fabs(pq.ang_vel.x - 0.42f) < 0.003f);
+            assert(std::fabs(pq.ang_vel.y - (-1.15f)) < 0.003f);
+            assert(std::fabs(pq.ang_vel.z - 0.28f) < 0.003f);
+            float pq_fuel = 0.0f;
+            uint8_t pq_flags = 0u;
+            assert(p1.get_external_vehicle_state(qu, pq_fuel, pq_flags));
+            assert(std::fabs(pq_fuel - 61.0f) < 0.6f && pq_flags == qf);
+
+            // Step Peer 1 -> remote QH-400 callback receives ang_vel & encoded flags; remote Baja renders compressed suspension!
+            MockTerrain flat34m{10.0f, 0.0f, -50.0f};
+            for (int f = 0; f < 10; ++f) p1.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat34m);
+            assert(qh_cap_p1.remote_calls >= 10u);
+            assert(std::fabs(qh_cap_p1.last_ang_vel[1] - (-1.15f)) < 0.01f);
+            assert(std::fabs(qh_cap_p1.last_ext_load - (2.0f + static_cast<float>(qf))) < 0.01f);
+            // Remote Baja FL knuckle Y must reflect live 0.52 compression, NOT 0.0 full-droop (-0.14 m)!
+            assert(pb.pose.local_delta[16].pos.y > 0.01f);
+
+            // 34c. Host MP Attachment Economy (kVfEconBuyAttachment = 3u) + anti-spoof + 0xF7 late-join unlock sync
+            const int32_t forks_idx = h0.find_attachment_index("s70_pallet_forks");
+            assert(forks_idx >= 0);
+            assert(!h0.player_owns_attachment(1, static_cast<uint32_t>(forks_idx)));
+            assert(!p1.player_owns_attachment(1, static_cast<uint32_t>(forks_idx)));
+
+            double client_dummy_cr = 99999.0;
+            bool sent_to_host = false;
+            const auto ares = p1.request_buy_attachment(1, "s70_pallet_forks", client_dummy_cr, &sent_to_host);
+            assert(ares.status == dt_vf::PurchaseStatus::Ok && sent_to_host);
+            assert(h0.player_owns_attachment(1, static_cast<uint32_t>(forks_idx)));
+            assert(p1.player_owns_attachment(1, static_cast<uint32_t>(forks_idx)));
+            assert(std::fabs(host_bank[1] - (10000.0 - static_cast<double>(h0.attachments[forks_idx].price_credits))) < 1e-3);
+            assert(h0.economy_dirty_for_save);
+
+            // Spoof attempt: Peer 1 sends kVfEconBuyAttachment claiming player_slot = 2 -> Host ignores slot 2!
+            {
+                dt_vf::VfEconomyReqPacket spoof{};
+                spoof.hdr = {dt_vf::kVfOpEconomyReq, dt_vf::kVfProtoVer, dt_vf::kVfProtoMagic};
+                spoof.action = dt_vf::kVfEconBuyAttachment;
+                spoof.player_slot = 2;
+                spoof.target_id = h0.attachments[forks_idx].id_hash;
+                h0.handle_net_packet(1, reinterpret_cast<const uint8_t*>(&spoof), sizeof(spoof));
+                assert(!h0.player_owns_attachment(2, static_cast<uint32_t>(forks_idx)));
+                assert(std::fabs(host_bank[2] - 100.0) < 1e-6);
+            }
+
+            // Peer 2 joins late -> insufficient funds buy fails; 0xF7 snapshot delivers Baja/S70/QH-400 + attachment unlocks!
+            hub.w[2] = &p2;
+            {
+                bool p2_sent = false;
+                double p2_cr = 100.0;
+                p2.request_buy_attachment(2, "s70_pallet_forks", p2_cr, &p2_sent);
+                assert(p2_sent && !h0.player_owns_attachment(2, static_cast<uint32_t>(forks_idx)));
+                assert(!p2.player_owns_attachment(2, static_cast<uint32_t>(forks_idx)));
+            }
+            // Also verify 0xF7 late-join snapshot restores Peer 1's owned attachment mask on fresh reconnect!
+            p1.reset_player_ownership_defaults();
+            assert(!p1.player_owns_attachment(1, static_cast<uint32_t>(forks_idx)));
+            p1.request_full_sync_from_host();
+            assert(p1.player_owns_attachment(1, static_cast<uint32_t>(forks_idx)));
+
+            hb.push_sfx_event(dt_vf::kSfxEvtHorn); // Must NOT replay on 0xF7 snapshot to Peer 2!
+            p2.request_full_sync_from_host();
+            const int32_t p2b = p2.find_vehicle_slot_by_uid(bu);
+            const int32_t p2s = p2.find_vehicle_slot_by_uid(su);
+            const int32_t p2q = p2.find_vehicle_slot_by_uid(qu);
+            assert(p2b >= 0 && p2s >= 0 && p2q >= 0);
+            assert(std::fabs(p2.vehicles[p2b].last_wheel_comp[0] - 0.52f) < 0.008f);
+            assert(p2.vehicles[p2b].chain.winch_attached && std::fabs(p2.vehicles[p2b].chain.winch_cable_len_m - 7.40f) < 0.02f);
+            assert((p2.vehicles[p2b].sfx_oneshot_mask & dt_vf::kSfxEvtHorn) == 0u);
+            assert(std::fabs(p2.vehicles[p2s].bucket_load_m3 - 0.28f) < 0.005f);
+            float p2q_fuel = 0.0f;
+            uint8_t p2q_flags = 0u;
+            assert(p2.get_external_vehicle_state(qu, p2q_fuel, p2q_flags));
+            assert(std::fabs(p2q_fuel - 61.0f) < 0.6f && p2q_flags == qf);
+        }
+
+        // 34d. Render-rate update_render_poses() (S70 seat heave + Baja wishbones/coilovers) & Baja 15.5 psi BoostNorm sweep
+        {
+            static dt_vf::VehicleFrameworkWorld rw{};
+            rw.init_defaults();
+            rw.activate_vehicle_pack("dt_skidsteer_compact");
+            rw.activate_vehicle_pack("dt_buggy_maverick");
+
+            static float g_mock_boost_psi = 15.5f;
+            static DtEngineSoundsApi mock_boost_api{};
+            mock_boost_api.api_version = DT_ENGINE_SOUNDS_API_VERSION;
+            mock_boost_api.struct_size = sizeof(mock_boost_api);
+            mock_boost_api.acquire_voice = [](const char*) -> uint32_t { return 99u; };
+            mock_boost_api.release_voice = [](uint32_t) {};
+            mock_boost_api.set_voice_profile = [](uint32_t, const char*) -> uint8_t { return 1u; };
+            mock_boost_api.update_voice = [](uint32_t, const DtEngineVoiceInput*) {};
+            mock_boost_api.trigger_oneshot = [](uint32_t, uint32_t, float) {};
+            mock_boost_api.get_voice_telemetry = [](uint32_t, DtEngineVoiceTelemetry* out) -> uint8_t {
+                if (!out) return 0u;
+                *out = DtEngineVoiceTelemetry{};
+                out->rpm = 7200.0f;
+                out->boost_psi = g_mock_boost_psi;
+                out->running = 1u;
+                return 1u;
+            };
+            rw.audio.attach_local_service(&mock_boost_api);
+
+            MockTerrain flat34r{10.0f, 0.0f, -50.0f};
+            const uint32_t su = rw.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 10.1, 0.0}, 0.0f, false, false);
+            const uint32_t bu = rw.spawn_vehicle(0, "dt_buggy_maverick", {10.0, 10.1, 0.0}, 0.0f, false, false);
+            auto& vs = rw.vehicles[rw.find_vehicle_slot_by_uid(su)];
+            auto& vb = rw.vehicles[rw.find_vehicle_slot_by_uid(bu)];
+
+            // Baja BoostNorm reaches exact 1.0f at 15.5 psi (matching utv_turbo_i3) and ~0.50f at 7.75 psi!
+            g_mock_boost_psi = 15.5f;
+            rw.step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat34r);
+            assert(vb.last_boost_norm >= 0.999f);
+            g_mock_boost_psi = 7.75f;
+            rw.step_fixed_tick(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat34r);
+            assert(std::fabs(vb.last_boost_norm - 0.50f) < 0.01f);
+
+            // S70 seat heave interpolates smoothly at alpha = 0.0 -> 0.5 -> 1.0 inside update_render_poses()!
+            const int32_t p_seat = rw.blueprints[vs.blueprint_idx].arrangement.find_part("cab_seat");
+            assert(p_seat >= 0);
+            vs.prev_seat_heave_m = -0.024f;
+            vs.op.seat_heave_m   = +0.024f;
+            rw.update_render_poses(0.0f, 0.0f);
+            const float seat_y0 = vs.pose.model_space[p_seat].pos.y;
+            rw.update_render_poses(1.0f, 0.0f);
+            const float seat_y1 = vs.pose.model_space[p_seat].pos.y;
+            rw.update_render_poses(0.5f, 0.0f);
+            const float seat_ym = vs.pose.model_space[p_seat].pos.y;
+            assert(seat_y1 > seat_y0 + 0.040f);
+            assert(std::fabs(seat_ym - 0.5f * (seat_y0 + seat_y1)) < 0.002f);
+
+            // Baja wishbones, knuckles & coilovers interpolate smoothly at alpha = 0.0 -> 0.5 -> 1.0!
+            for (int w = 0; w < 4; ++w) {
+                vb.prev_wheel_comp[w] = 0.10f;
+                vb.last_wheel_comp[w] = 0.80f;
+            }
+            rw.update_render_poses(0.0f, 0.0f);
+            const float kn_y0 = vb.pose.model_space[16].pos.y;
+            const float sh_y0 = vb.pose.model_space[14].pos.y;
+            rw.update_render_poses(1.0f, 0.0f);
+            const float kn_y1 = vb.pose.model_space[16].pos.y;
+            const float sh_y1 = vb.pose.model_space[14].pos.y;
+            rw.update_render_poses(0.5f, 0.0f);
+            const float kn_ym = vb.pose.model_space[16].pos.y;
+            const float sh_ym = vb.pose.model_space[14].pos.y;
+            assert(kn_y1 > kn_y0 + 0.18f && sh_y1 > sh_y0 + 0.10f);
+            assert(std::fabs(kn_ym - 0.5f * (kn_y0 + kn_y1)) < 0.005f);
+            assert(std::fabs(sh_ym - 0.5f * (sh_y0 + sh_y1)) < 0.015f);
+        }
+
+        // 34e. 4-Vehicle Concurrent Spatial SFX Pool, Distance Prioritization, Cab Occlusion LPF & TOML Emitters
+        {
+            static int16_t sine_440[4800]{};
+            static int16_t sine_7k[4800]{};
+            static int16_t sine_200[4800]{};
+            for (uint32_t i = 0u; i < 4800u; ++i) {
+                const float t = static_cast<float>(i) / 48000.0f;
+                sine_440[i] = static_cast<int16_t>(std::sin(2.0f * 3.14159265f * 440.0f  * t) * 20000.0f);
+                sine_7k[i]  = static_cast<int16_t>(std::sin(2.0f * 3.14159265f * 7000.0f * t) * 20000.0f);
+                sine_200[i] = static_cast<int16_t>(std::sin(2.0f * 3.14159265f * 200.0f  * t) * 20000.0f);
+            }
+
+            static dt_vf_audio::VehicleSfxMixer mix{};
+            mix.release_clips();
+            mix.skid_loaded = true;
+            mix.skid_clips[dt_vf_audio::SKID_HYD_BOOM_RAISE] = {sine_440, 4800u, nullptr};
+            mix.skid_clips[dt_vf_audio::SKID_LAP_BAR_LATCH]  = {sine_7k,  4800u, nullptr};
+            mix.set_master_volume(1.0f, false);
+
+            // Two side-by-side S70s on the SAME LOOP_SKID_BOOM_UP channel: BOTH left AND right stay audible!
+            float buf_l[2048]{}, buf_r[2048]{};
+            mix.begin_frame_targets(false);
+            mix.accumulate_loop_for_vehicle(101u, 3.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.55f, 1.0f, -0.90f);
+            mix.accumulate_loop_for_vehicle(102u, 5.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.45f, 1.05f, +0.90f);
+            assert(mix.active_loop_vehicle_count() == 2u);
+            mix.add_float_stereo(buf_l, buf_r, 2048u);
+            double sum_l2 = 0.0, sum_r2 = 0.0;
+            for (uint32_t i = 512u; i < 2048u; ++i) {
+                sum_l2 += static_cast<double>(buf_l[i]) * buf_l[i];
+                sum_r2 += static_cast<double>(buf_r[i]) * buf_r[i];
+            }
+            const float rms_l = static_cast<float>(std::sqrt(sum_l2 / 1536.0));
+            const float rms_r = static_cast<float>(std::sqrt(sum_r2 / 1536.0));
+            assert(rms_l > 0.12f && rms_r > 0.10f); // Farther right machine NOT muted!
+
+            // 5-vehicle distance prioritization (submitted farthest-first): 4 closest win, farthest evicted, soft-clip < 1.0!
+            mix.release_clips();
+            mix.skid_loaded = true;
+            mix.skid_clips[dt_vf_audio::SKID_HYD_BOOM_RAISE] = {sine_440, 4800u, nullptr};
+            mix.set_master_volume(1.5f, false);
+            mix.begin_frame_targets(false);
+            mix.accumulate_loop_for_vehicle(205u, 25.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.85f, 1.0f, 0.0f);
+            mix.accumulate_loop_for_vehicle(204u, 18.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.85f, 1.0f, 0.0f);
+            mix.accumulate_loop_for_vehicle(203u, 12.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.85f, 1.0f, 0.0f);
+            mix.accumulate_loop_for_vehicle(202u,  5.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.85f, 1.0f, 0.0f);
+            mix.accumulate_loop_for_vehicle(201u,  3.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.85f, 1.0f, 0.0f);
+            assert(mix.active_loop_vehicle_count() == 4u);
+            assert(mix.is_vehicle_in_loop_pool(201u) && mix.is_vehicle_in_loop_pool(202u));
+            assert(mix.is_vehicle_in_loop_pool(203u) && mix.is_vehicle_in_loop_pool(204u));
+            assert(!mix.is_vehicle_in_loop_pool(205u));
+            std::memset(buf_l, 0, sizeof(buf_l));
+            std::memset(buf_r, 0, sizeof(buf_r));
+            mix.add_float_stereo(buf_l, buf_r, 2048u);
+            float max_abs = 0.0f;
+            for (uint32_t i = 0u; i < 2048u; ++i) {
+                assert(std::isfinite(buf_l[i]) && std::isfinite(buf_r[i]));
+                max_abs = std::max(max_abs, std::max(std::fabs(buf_l[i]), std::fabs(buf_r[i])));
+            }
+            assert(max_abs > 0.50f && max_abs < 0.99f); // Soft-clip guard protects 4-vehicle bus!
+
+            // Cab occlusion 1-pole LPF + 195 Hz warmth: muffles 7 kHz exterior, preserves 200 Hz warmth & crisp interior cues!
+            auto measure_rms = [&](const int16_t* tone, bool in_cab_mode, bool is_interior_oneshot) -> float {
+                static dt_vf_audio::VehicleSfxMixer cm{};
+                cm.release_clips();
+                cm.skid_loaded = true;
+                cm.skid_clips[dt_vf_audio::SKID_HYD_BOOM_RAISE] = {tone, 4800u, nullptr};
+                cm.skid_clips[dt_vf_audio::SKID_LAP_BAR_LATCH]  = {tone, 4800u, nullptr};
+                cm.set_master_volume(1.0f, false);
+                cm.set_listener_cab_mode(in_cab_mode);
+                float fl[3072]{}, fr[3072]{};
+                if (is_interior_oneshot) {
+                    // Warm up cur_cab_blend to steady state first
+                    cm.add_float_stereo(fl, fr, 2048u);
+                    std::memset(fl, 0, sizeof(fl));
+                    std::memset(fr, 0, sizeof(fr));
+                    cm.trigger_skid_oneshot(dt_vf_audio::SKID_LAP_BAR_LATCH, 0.8f, in_cab_mode, 1.0f, 1.0f, 0.0f);
+                } else {
+                    cm.begin_frame_targets(in_cab_mode);
+                    cm.accumulate_loop_for_vehicle(301u, 3.0f, dt_vf_audio::LOOP_SKID_BOOM_UP, 0.50f, 1.0f, 0.0f);
+                }
+                cm.add_float_stereo(fl, fr, 3072u);
+                double s2 = 0.0;
+                const uint32_t start = is_interior_oneshot ? 256u : 1536u;
+                for (uint32_t i = start; i < 3072u; ++i) s2 += static_cast<double>(fl[i]) * fl[i];
+                return static_cast<float>(std::sqrt(s2 / static_cast<double>(3072u - start)));
+            };
+            const float ext_7k  = measure_rms(sine_7k,  false, false);
+            const float cab_7k  = measure_rms(sine_7k,  true,  false);
+            const float ext_200 = measure_rms(sine_200, false, false);
+            const float cab_200 = measure_rms(sine_200, true,  false);
+            const float int_out = measure_rms(sine_7k,  false, true);
+            const float int_cab = measure_rms(sine_7k,  true,  true);
+            assert(ext_7k > 0.08f && cab_7k < ext_7k * 0.30f);  // >10 dB high-freq cab attenuation!
+            assert(ext_200 > 0.08f && cab_200 > ext_200 * 0.90f); // Warm 200 Hz cabin lows preserved/boosted!
+            assert(int_out > 0.08f && int_cab > int_out * 0.90f); // Interior cab latch stays crisp!
+
+            // Verify apply_pack_sfx_overrides honors emitter_part & emitter_offset_m across S70, Baja & TX240 TOMLs
+            auto load_toml = [&](const char* rel, dt_vf::VfPackAudioConfig& out_cfg) {
+                std::ifstream f(resolve_vf_test_path(rel), std::ios::binary);
+                assert(f.is_open());
+                std::string txt((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                assert(dt_vf::parse_pack_audio_toml(txt.data(), txt.size(), out_cfg));
+            };
+            dt_vf::VfPackAudioConfig s70_cfg{}, baj_cfg{}, tx_cfg{};
+            load_toml("../s70-skidsteer/assets/audio/skidsteer_audio.toml", s70_cfg);
+            load_toml("../baja-buggy/assets/audio/buggy_audio.toml", baj_cfg);
+            load_toml("../tx240-trencher/assets/audio/tx240_audio.toml", tx_cfg);
+            mix.apply_skidsteer_toml_config(s70_cfg);
+            mix.apply_buggy_toml_config(baj_cfg);
+            mix.apply_tx240_toml_config(tx_cfg);
+            assert(dt_vf::cstr_eq(mix.skid_cue(dt_vf_audio::SKID_HYD_BOOM_RAISE).emitter_part, "lift_arms"));
+            assert(std::fabs(mix.skid_cue(dt_vf_audio::SKID_HYD_BOOM_RAISE).emitter_offset_m[2] - 0.301f) < 1e-3f);
+            assert(dt_vf::cstr_eq(mix.buggy_cue(dt_vf_audio::BUGGY_RADIATOR_FAN).emitter_part, "fan_left"));
+            assert(std::fabs(mix.buggy_cue(dt_vf_audio::BUGGY_TURBO_BOV).emitter_offset_m[2] - (-0.82f)) < 1e-3f);
+            assert(dt_vf::cstr_eq(mix.tx240_cue(dt_vf_audio::TX240_CHAIN_DIG_EARTH).emitter_part, "boom_assembly"));
+            assert(std::fabs(mix.tx240_cue(dt_vf_audio::TX240_CHAIN_DIG_EARTH).emitter_offset_m[2] - (-3.10f)) < 1e-3f);
+        }
+
+        std::printf("[PASS] Wave 0+5 VFSV v3/v2, 16p MP fidelity, Host attachment economy, render-rate interp, Baja 15.5psi BoostNorm & 4-veh SFX/cab LPF\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");
