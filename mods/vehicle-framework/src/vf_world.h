@@ -172,7 +172,7 @@ struct VehicleInstance {
     // Vehicle Framework 2.0: true Jolt Dynamic Rigid-Body state & Ackermann/high-Hz spline interpolation
     uint8_t jolt_dynamic_active;      /* 1 = driven by true Jolt Dynamic Body (Layer 1) + Wheel/Track impulses */
     uint8_t jolt_teleport_dirty;      /* 1 = push authoritative pos/rot + zero vel into Jolt on next pre-step */
-    uint8_t jolt_boom_cutting_mode;   /* 1 = TX240 spinning cutter boom submerged; omit boom OBB from Jolt terrain contact */
+    uint8_t jolt_boom_cutting_mode;   /* 1 = submerging cutting tool (TX240 boom / S70 bucket cutting edge) omitted from Jolt terrain OBBs */
     uint8_t jolt_pad_0;
     float jolt_pre_vel_y;             /* Pre-Jolt vertical velocity for exact post-Jolt seat suspension accel */
     float render_interp_alpha;        /* Live engine render_interp_alpha [0..1] for smooth spline belt rendering */
@@ -352,6 +352,8 @@ struct VehicleFrameworkWorld {
     TerrainDigFn terrain_dig_fn = nullptr;
     TerrainDepositFn terrain_deposit_fn = nullptr;
     void* terrain_edit_ctx = nullptr;
+    GrainMatQueryFn terrain_mat_query_fn = nullptr;
+    void* terrain_mat_query_ctx = nullptr;
     HostEconomyChargeFn host_economy_fn = nullptr;
     void* host_economy_ctx = nullptr;
     bool economy_dirty_for_save = false;
@@ -3457,18 +3459,60 @@ struct VehicleFrameworkWorld {
                 v.dig_fallback_accum_s += dt;
                 if (v.dig_fallback_accum_s >= 0.05f) {
                     v.dig_fallback_accum_s = wrap_mod(v.dig_fallback_accum_s, 0.05f);
-                    const float v_fwd_now = dot(v.vel, basis.forward());
+                    const Vec3 veh_fwd_w = basis.forward();
+                    const float v_fwd_now = dot(v.vel, veh_fwd_w);
                     const float cap_m3 = (bp.collision.cutting_edge.enabled && bp.collision.cutting_edge.bucket_capacity_m3 > 0.05f)
                         ? bp.collision.cutting_edge.bucket_capacity_m3
                         : 0.38f;
-                    const float bkt_pitch = v.last_has_cutting_edge ? v.last_bucket_world_pitch_rad
-                                                                    : (v.anim.actuator_val[1] - v.anim.actuator_val[0]);
+                    const CuttingEdgeTerrainSample cs = sample_cutting_edge_terrain(
+                        bp, v.pose, v.pos, basis, terrain_fn, world_ctx
+                    );
+                    const float bkt_pitch = cs.valid ? cs.bkt_pitch
+                        : (v.last_has_cutting_edge ? v.last_bucket_world_pitch_rad
+                                                   : (v.anim.actuator_val[1] - v.anim.actuator_val[0]));
+                    const float bkt_pitch_rel = cs.valid ? cs.bkt_pitch_rel : bkt_pitch;
+                    const bool edge_leads_heel = !cs.valid || (cs.lip_pen >= cs.heel_pen - 0.025f);
+
+                    float v_rigid_lip_fwd = v_fwd_now;
+                    float v_lip_up = v.vel.y;
+                    if (bp.collision.cutting_edge.enabled && bp.collision.cutting_edge.parent_part_idx >= 0) {
+                        Vec3 lip_vp{}, lip_v_rel_v{}, lip_w_rel_v{};
+                        compute_part_kinematics_in_vehicle(
+                            bp.arrangement, bp.anim_rig, v.pose, v.last_actuator_vel,
+                            v.last_loco.wheel_speed_l, v.last_loco.wheel_speed_r, v.undercarriage.wheel_radius_m,
+                            bp.collision.cutting_edge.parent_part_idx, bp.collision.cutting_edge.lip_center_local,
+                            lip_vp, lip_v_rel_v, lip_w_rel_v
+                        );
+                        const Vec3 com_w = basis.mul(eff_com_local);
+                        const Vec3 lip_r_w = basis.mul(lip_vp);
+                        const Vec3 lip_rigid_vel_w = v.vel + cross(v.ang_vel, lip_r_w - com_w);
+                        const Vec3 lip_vel_w = lip_rigid_vel_w + basis.mul(lip_v_rel_v);
+                        const Vec3 bkt_fwd = cs.valid ? cs.bucket_fwd_w : veh_fwd_w;
+                        const Vec3 bkt_fwd_h = normalize_or(
+                            {bkt_fwd.x, 0.0f, bkt_fwd.z},
+                            normalize_or({veh_fwd_w.x, 0.0f, veh_fwd_w.z}, {0.0f, 0.0f, 1.0f})
+                        );
+                        v_rigid_lip_fwd = dot(lip_rigid_vel_w, bkt_fwd_h);
+                        v_lip_up = lip_vel_w.y;
+                    }
+
+                    bool mat_diggable = true;
+                    if (terrain_mat_query_fn && cs.valid) {
+                        uint32_t q_mat = v.bucket_mat_id;
+                        float q_pa = -1.0f;
+                        if (terrain_mat_query_fn(cs.lip_w.x, cs.lip_w.z, &q_mat, &q_pa, terrain_mat_query_ctx)) {
+                            mat_diggable = (soil_cut_rate_scale(q_mat, nullptr, 0u, q_pa) > 0.0f);
+                        }
+                    }
+
                     const bool edge_engaged = (v.last_tool_contact_pen_m > 0.008f);
-                    const bool scoop_angle = (bkt_pitch >= -0.32f && bkt_pitch <= 0.38f);
-                    const bool active_scoop = edge_engaged && scoop_angle
-                        && (v_fwd_now > 0.12f || eff_ctrl.actuator_cmd[1] < -0.10f || eff_ctrl.actuator_cmd[0] < -0.10f);
-                    const bool active_backdrag = edge_engaged && !active_scoop
-                        && (v_fwd_now < -0.15f) && (bkt_pitch >= -0.05f && bkt_pitch <= 0.95f);
+                    const bool digging_angle = (bkt_pitch_rel >= -0.06f && bkt_pitch_rel <= 0.55f)
+                        && (bkt_pitch >= -0.35f && bkt_pitch <= 0.70f);
+                    const bool active_scoop = edge_engaged && mat_diggable && digging_angle && edge_leads_heel
+                        && (v_fwd_now > 0.10f) && (v_rigid_lip_fwd > 0.08f) && (v_lip_up < 0.22f);
+                    const bool active_backdrag = edge_engaged && mat_diggable && !active_scoop
+                        && (bkt_pitch_rel >= 0.12f && bkt_pitch_rel <= 1.05f)
+                        && (v_fwd_now < -0.10f) && (v_rigid_lip_fwd < -0.08f) && (v_lip_up < 0.22f);
 
                     const float room_m3 = maxf(0.0f, cap_m3 - v.bucket_load_m3);
                     if (active_scoop && terrain_dig_fn && room_m3 > 0.002f) {
@@ -3852,16 +3896,19 @@ struct VehicleFrameworkWorld {
                 apply_undercarriage_visuals(v, bp);
             }
 
-            // Decoupled Jolt compound shape dirty check: >= 0.20 s cadence and ONLY on articulated
-            // actuator changes > 0.08 rad/m (wheel-compression triggers removed completely!).
+            // Decoupled Jolt compound shape dirty check: 0.08 s / 0.04 rad for cutting-edge loaders/buckets
+            // (keeps solid underside & concrete contact crisp during active boom/tilt slewing), 0.20 s / 0.08 rad
+            // otherwise (wheel-compression triggers removed completely!).
             {
                 v.jolt_rebuild_accum_s += dt;
-                if (v.jolt_rebuild_accum_s >= 0.20f) {
+                const float rebuild_cadence_s = bp.collision.cutting_edge.enabled ? 0.08f : 0.20f;
+                const float rebuild_thresh = bp.collision.cutting_edge.enabled ? 0.04f : 0.08f;
+                if (v.jolt_rebuild_accum_s >= rebuild_cadence_s) {
                     bool moved = false;
                     const uint32_t jolt_act_lim = is_trencher ? 5u : 3u;
                     for (uint32_t a = 0u; a < bp.anim_rig.actuator_count && a < jolt_act_lim; ++a) {
                         if (is_trencher && (a == 1u || a == 3u)) continue; // Spin speeds don't move Jolt OBBs
-                        if (absf(v.anim.actuator_val[a] - v.last_jolt_actuators[a]) > 0.08f) {
+                        if (absf(v.anim.actuator_val[a] - v.last_jolt_actuators[a]) > rebuild_thresh) {
                             moved = true;
                             break;
                         }
@@ -3879,8 +3926,11 @@ struct VehicleFrameworkWorld {
                         }
                     }
                 }
-                // Guarded Jolt boom cutting-mode toggle: enter ONLY in forward Cut mode with boom buried;
-                // hold exclusion until boom clears the trench so SetShape never re-inserts an OBB inside terrain!
+                // Guarded Jolt cutting-mode toggle:
+                //  - TX240 rock trencher: enter ONLY in forward Cut mode with boom buried; hold until boom clears trench.
+                //  - Cutting-edge buckets (e.g. S70): enter ONLY at a valid digging/backdrag angle with active drive,
+                //    cutting lip near/entering diggable soil ahead of heel, and no elevated static Jolt slab above terrain.
+                //    All 6 GrainSystem DtGrainTool bucket shell panels remain 100% active throughout so carved grains stay inside!
                 if (is_trencher && v.jolt_dynamic_active != 0u) {
                     const bool cut_cmd = (v.trencher.chain_mode == static_cast<uint8_t>(TrencherChainMode::Cut))
                         && (v.op.hydraulics_interlocked == 0u);
@@ -3894,6 +3944,78 @@ struct VehicleFrameworkWorld {
                         const bool still_cutting = cut_cmd && (v.trencher.chain_speed_mps > 0.15f)
                             && (v.anim.actuator_val[0] < -0.10f);
                         if (!still_cutting && boom_clear) {
+                            next_cut_mode = 0u;
+                        }
+                    }
+                    if (next_cut_mode != v.jolt_boom_cutting_mode) {
+                        v.jolt_boom_cutting_mode = next_cut_mode;
+                        v.jolt_shapes_dirty = 1u;
+                    }
+                } else if (bp.collision.cutting_edge.enabled && v.jolt_dynamic_active != 0u) {
+                    const auto& ce = bp.collision.cutting_edge;
+                    const bool ce_active = ce.parent_part_idx >= 0
+                        && static_cast<uint32_t>(ce.parent_part_idx) < bp.arrangement.part_count
+                        && v.pose.visible[ce.parent_part_idx] != 0u
+                        && (ce.required_module_bit == 0u || ((v.pose.module_mask & ce.required_module_bit) != 0u));
+                    uint8_t next_cut_mode = v.jolt_boom_cutting_mode;
+                    if (!ce_active) {
+                        next_cut_mode = 0u;
+                    } else if (terrain_fn) {
+                        const CuttingEdgeTerrainSample cs = sample_cutting_edge_terrain(
+                            bp, v.pose, v.pos, basis, terrain_fn, world_ctx
+                        );
+                        if (cs.valid) {
+                            const float v_veh_fwd = dot(v.vel, basis.forward());
+                            const bool fwd_dig = (cs.bkt_pitch_rel >= -0.06f && cs.bkt_pitch_rel <= 0.55f)
+                                && (cs.bkt_pitch >= -0.35f && cs.bkt_pitch <= 0.70f)
+                                && (v_veh_fwd > 0.05f || eff_ctrl.signed_drive > 0.05f);
+                            const bool rev_drag = (cs.bkt_pitch_rel >= 0.12f && cs.bkt_pitch_rel <= 1.05f)
+                                && (v_veh_fwd < -0.05f || eff_ctrl.signed_drive < -0.05f);
+                            const float lip_above = static_cast<float>(cs.lip_w.y) - cs.gy_lip;
+                            const bool near_terrain = (lip_above < 0.14f);
+                            const bool edge_leads = (cs.lip_pen >= cs.heel_pen - 0.04f);
+
+                            bool mat_diggable = true;
+                            if (terrain_mat_query_fn) {
+                                uint32_t mat_id = v.bucket_mat_id;
+                                float cut_pa = -1.0f;
+                                if (terrain_mat_query_fn(cs.lip_w.x, cs.lip_w.z, &mat_id, &cut_pa, terrain_mat_query_ctx)) {
+                                    mat_diggable = (soil_cut_rate_scale(mat_id, nullptr, 0u, cut_pa) > 0.0f);
+                                }
+                            }
+
+                            bool elevated_static_surface = false;
+                            if (surface_probe_fn && near_terrain && (mat_diggable || v.jolt_boom_cutting_mode != 0u)) {
+                                const double top_y = ((cs.lip_w.y > static_cast<double>(cs.gy_lip))
+                                    ? cs.lip_w.y : static_cast<double>(cs.gy_lip)) + 0.30;
+                                const float max_d = clampf(
+                                    static_cast<float>(top_y - static_cast<double>(cs.gy_lip)) + 0.15f,
+                                    0.25f, 1.25f
+                                );
+                                SurfaceContactHit shit{};
+                                if (surface_probe_fn({cs.lip_w.x, top_y, cs.lip_w.z}, {0.0f, -1.0f, 0.0f}, max_d,
+                                                     v.jolt_solid_body_id, v.jolt_walk_body_id,
+                                                     shit, surface_probe_ctx)
+                                    && shit.hit && isfinite_f(shit.hit_pos.y)
+                                    && shit.hit_pos.y > cs.gy_lip + 0.03f) {
+                                    elevated_static_surface = true;
+                                }
+                            }
+
+                            const bool want_cut = (fwd_dig || rev_drag)
+                                && near_terrain && edge_leads && mat_diggable && !elevated_static_surface;
+                            const bool clear_of_ground = (static_cast<float>(cs.lip_w.y) > cs.gy_lip + 0.03f)
+                                && (static_cast<float>(cs.heel_w.y) > cs.gy_heel + 0.03f);
+                            const bool not_deeply_buried = (cs.lip_pen < 0.05f) && (cs.heel_pen < 0.05f);
+
+                            if (v.jolt_boom_cutting_mode == 0u) {
+                                if (want_cut) next_cut_mode = 1u;
+                            } else if (!want_cut) {
+                                if (clear_of_ground || ((!mat_diggable || elevated_static_surface) && not_deeply_buried)) {
+                                    next_cut_mode = 0u;
+                                }
+                            }
+                        } else {
                             next_cut_mode = 0u;
                         }
                     }
@@ -4124,6 +4246,8 @@ struct VehicleFrameworkWorld {
     ) {
         grain_system_live = true;
         if (!terrain_fn || !terrain_dig_fn || !spawn_fn) return 0u;
+        GrainMatQueryFn eff_mat_q = mat_query_fn ? mat_query_fn : terrain_mat_query_fn;
+        void* eff_mat_ctx = mat_query_fn ? mat_query_ctx : terrain_mat_query_ctx;
         uint32_t total_spawned = 0u;
         for (uint32_t i = 0u; i < kMaxActiveVehicles; ++i) {
             auto& v = vehicles[i];
@@ -4139,7 +4263,7 @@ struct VehicleFrameworkWorld {
                     bp, v.pose, v.pos, v.rot, v.vel, v.op.hydraulics_interlocked != 0u, 1.0f / 60.0f,
                     terrain_fn, terrain_ctx, terrain_dig_fn, terrain_edit_ctx,
                     spawn_fn, spawn_ctx, terrain_deposit_fn, terrain_edit_ctx,
-                    mat_query_fn, mat_query_ctx, v.trencher, &active_dig_max_cut_m
+                    eff_mat_q, eff_mat_ctx, v.trencher, &active_dig_max_cut_m
                 );
                 active_dig_max_cut_m = prev_max_cut;
                 v.last_tool_dig_load = maxf(v.last_tool_dig_load, v.trencher.cut_load_norm);
@@ -4166,7 +4290,7 @@ struct VehicleFrameworkWorld {
                 v.undercarriage.wheel_radius_m,
                 terrain_fn, terrain_ctx, terrain_dig_fn, terrain_edit_ctx,
                 spawn_fn, spawn_ctx, gs, v.bucket_load_m3, v.bucket_mat_id,
-                mat_cut_pa_override, override_count, mat_query_fn, mat_query_ctx
+                mat_cut_pa_override, override_count, eff_mat_q, eff_mat_ctx
             );
 
             for (uint32_t m = 0u; m < 16u; ++m) v.cut_rem_m3[m] = gs.cut_rem_m3[m];

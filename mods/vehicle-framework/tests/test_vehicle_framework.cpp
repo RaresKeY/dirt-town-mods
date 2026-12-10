@@ -2573,6 +2573,8 @@ int main() {
         gw.terrain_edit_ctx = &cctx;
         sv->pos = {0.0, 0.0, 0.0};
         sv->vel = {0.0f, 0.0f, 1.4f};
+        sv->last_actuator_vel[0] = 0.0f; // Clear boom-raise velocity from 31a (lifting boom suppresses soil cutting!)
+        sv->last_actuator_vel[1] = 0.0f;
         sv->anim.actuator_val[0] = -0.14f;
         sv->anim.actuator_val[1] = 0.05f;
         dt_vf::apply_skidsteer_articulation_pose(sbp.arrangement, sv->anim.actuator_val[0], sv->anim.actuator_val[1], sv->op, sv->pose);
@@ -5488,6 +5490,592 @@ int main() {
         }
 
         std::printf("[PASS] S70 boom priority / Float / Grade-Follow / Auto-Level decoupling & vanilla Chase/Cab camera parity\n");
+    }
+
+    // 43) S70 Bucket Cutting (Stationary Boom Down/Up, Curled Underside, Solid-OBB Digging/Hard-Surface Gating)
+    //     + S70 Wheeled & Tracked 20 cm Bump / 20 cm Rut / 55 cm Wall + Undercarriage Loose-Dirt Grain Drag Isolation
+    {
+        // Shared 6-DOF dynamic rigid body + solid DtJoltChildShapeDesc OBB-vs-heightfield non-penetration harness
+        struct SolidJoltBody {
+            uint32_t id = 0xFFFFFFFFu;
+            dt_vf::Vec3d pos{};
+            dt_vf::Quat rot{0.0f, 0.0f, 0.0f, 1.0f};
+            dt_vf::Vec3 vel{};
+            dt_vf::Vec3 ang_vel{};
+            dt_vf::Vec3 com_local{};
+            float mass = 1000.0f;
+            dt_vf::Vec3 I_local{1000.0f, 1000.0f, 1000.0f};
+            float hull_friction = 0.14f;
+
+            void init_from(const dt_vf::VehicleInstance& v, uint32_t bid) {
+                id = bid;
+                pos = v.pos;
+                rot = v.rot;
+                vel = v.vel;
+                ang_vel = v.ang_vel;
+                com_local = v.undercarriage.com_local;
+                mass = v.undercarriage.mass_kg;
+                I_local = {
+                    mass * v.undercarriage.inertia_radius_m.x * v.undercarriage.inertia_radius_m.x,
+                    mass * v.undercarriage.inertia_radius_m.y * v.undercarriage.inertia_radius_m.y,
+                    mass * v.undercarriage.inertia_radius_m.z * v.undercarriage.inertia_radius_m.z,
+                };
+            }
+            void add_pt_imp(const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt) {
+                vel += imp * (1.0f / mass);
+                const dt_vf::Mat3 b = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3d com_w = pos + b.mul(com_local);
+                const dt_vf::Vec3 r{
+                    static_cast<float>(pt.x - com_w.x),
+                    static_cast<float>(pt.y - com_w.y),
+                    static_cast<float>(pt.z - com_w.z),
+                };
+                add_ang_imp(dt_vf::cross(r, imp));
+            }
+            void add_ang_imp(const dt_vf::Vec3& aimp) {
+                const dt_vf::Mat3 b = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3 il = b.mul_transpose(aimp);
+                const dt_vf::Vec3 dw{il.x / I_local.x, il.y / I_local.y, il.z / I_local.z};
+                ang_vel += b.mul(dw);
+            }
+            void integrate(float dt) {
+                vel.y -= 9.81f * dt;
+                vel = vel * (1.0f - 0.05f * dt);
+                ang_vel = ang_vel * (1.0f - 0.25f * dt);
+                const dt_vf::Mat3 b0 = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3d com0 = pos + b0.mul(com_local);
+                const dt_vf::Vec3d com1{
+                    com0.x + static_cast<double>(vel.x * dt),
+                    com0.y + static_cast<double>(vel.y * dt),
+                    com0.z + static_cast<double>(vel.z * dt),
+                };
+                const float wl = dt_vf::length(ang_vel);
+                if (wl > 1e-6f) {
+                    const dt_vf::Quat dq = dt_vf::quat_from_axis_angle(ang_vel * (1.0f / wl), wl * dt);
+                    rot = dt_vf::quat_normalize(dt_vf::quat_mul(dq, rot));
+                }
+                const dt_vf::Mat3 b1 = dt_vf::quat_to_mat3(rot);
+                const dt_vf::Vec3 coff = b1.mul(com_local);
+                pos = {
+                    com1.x - static_cast<double>(coff.x),
+                    com1.y - static_cast<double>(coff.y),
+                    com1.z - static_cast<double>(coff.z),
+                };
+            }
+            void resolve_solid_obbs_vs_heightfield(
+                const dt_vf::DtJoltChildShapeDesc* shapes, uint32_t shape_cnt,
+                dt_vf::TerrainHeightFn tf, void* tctx
+            ) {
+                const float inv_m = 1.0f / mass;
+                const dt_vf::Vec3 inv_I{1.0f / I_local.x, 1.0f / I_local.y, 1.0f / I_local.z};
+                static constexpr float kSamp3[3] = {-1.0f, 0.0f, 1.0f};
+                for (int iter = 0; iter < 4; ++iter) {
+                    const dt_vf::Mat3 basis = dt_vf::quat_to_mat3(rot);
+                    const dt_vf::Vec3d com_w = pos + basis.mul(com_local);
+                    for (uint32_t si = 0u; si < shape_cnt; ++si) {
+                        const auto& s = shapes[si];
+                        const dt_vf::Vec3 c_v{s.pos[0], s.pos[1], s.pos[2]};
+                        const dt_vf::Quat q_v = dt_vf::quat_normalize({s.quat[0], s.quat[1], s.quat[2], s.quat[3]});
+                        const dt_vf::Mat3 sm = dt_vf::quat_to_mat3(q_v);
+                        const dt_vf::Vec3 ax = basis.mul(sm.right());
+                        const dt_vf::Vec3 ay = basis.mul(sm.up());
+                        const dt_vf::Vec3 az = basis.mul(sm.forward());
+                        const dt_vf::Vec3d c_w = pos + basis.mul(c_v);
+
+                        for (float su : kSamp3) {
+                            for (float sv : kSamp3) {
+                                for (float sw : kSamp3) {
+                                    if (su == 0.0f && sv == 0.0f && sw == 0.0f) continue;
+                                    const dt_vf::Vec3 off = ax * (su * s.extents[0])
+                                                          + ay * (sv * s.extents[1])
+                                                          + az * (sw * s.extents[2]);
+                                    const dt_vf::Vec3d p_w = c_w + off;
+                                    const float gy = tf(p_w.x, p_w.z, static_cast<float>(p_w.y) + 1.0f, tctx);
+                                    if (!dt_vf::isfinite_f(gy)) continue;
+                                    const float vpen = gy - static_cast<float>(p_w.y);
+                                    if (vpen <= 0.0005f) continue;
+
+                                    dt_vf::Vec3 nrm{0.0f, 1.0f, 0.0f};
+                                    float depth = vpen;
+
+                                    // Detect horizontal impact into a steep vertical face (step/wall) vs ground surface
+                                    const dt_vf::Vec3 to_c_h{
+                                        static_cast<float>(c_w.x - p_w.x), 0.0f, static_cast<float>(c_w.z - p_w.z)
+                                    };
+                                    const float hlen = dt_vf::length(to_c_h);
+                                    bool side_wall = false;
+                                    if (hlen > 0.05f && vpen > 0.04f) {
+                                        const dt_vf::Vec3 dir_h = to_c_h * (1.0f / hlen);
+                                        const float back_d = dt_vf::minf(0.20f, hlen);
+                                        const float gy_back = tf(p_w.x + static_cast<double>(dir_h.x * back_d),
+                                                                 p_w.z + static_cast<double>(dir_h.z * back_d),
+                                                                 static_cast<float>(p_w.y) + 1.0f, tctx);
+                                        if (dt_vf::isfinite_f(gy_back) && (gy - gy_back) > 0.12f && (gy_back < static_cast<float>(p_w.y) + 0.04f)) {
+                                            side_wall = true;
+                                            // Binary-search horizontal penetration into the vertical step face
+                                            float lo = 0.0f, hi = back_d;
+                                            for (int b = 0; b < 6; ++b) {
+                                                const float mid = 0.5f * (lo + hi);
+                                                const float gm = tf(p_w.x + static_cast<double>(dir_h.x * mid),
+                                                                    p_w.z + static_cast<double>(dir_h.z * mid),
+                                                                    static_cast<float>(p_w.y) + 1.0f, tctx);
+                                                if (dt_vf::isfinite_f(gm) && gm > static_cast<float>(p_w.y) + 0.04f) lo = mid;
+                                                else hi = mid;
+                                            }
+                                            nrm = dir_h;
+                                            depth = hi;
+                                        }
+                                    }
+                                    if (!side_wall) {
+                                        constexpr double kEps = 0.04;
+                                        float hx1 = tf(p_w.x + kEps, p_w.z, gy + 0.5f, tctx);
+                                        float hx0 = tf(p_w.x - kEps, p_w.z, gy + 0.5f, tctx);
+                                        float hz1 = tf(p_w.x, p_w.z + kEps, gy + 0.5f, tctx);
+                                        float hz0 = tf(p_w.x, p_w.z - kEps, gy + 0.5f, tctx);
+                                        if (!dt_vf::isfinite_f(hx1)) hx1 = gy;
+                                        if (!dt_vf::isfinite_f(hx0)) hx0 = gy;
+                                        if (!dt_vf::isfinite_f(hz1)) hz1 = gy;
+                                        if (!dt_vf::isfinite_f(hz0)) hz0 = gy;
+                                        const float inv2e = 1.0f / static_cast<float>(2.0 * kEps);
+                                        nrm = dt_vf::normalize_or({-(hx1 - hx0) * inv2e, 1.0f, -(hz1 - hz0) * inv2e}, {0.0f, 1.0f, 0.0f});
+                                        if (nrm.y < 0.45f) nrm = dt_vf::normalize_or({nrm.x, 0.45f, nrm.z}, {0.0f, 1.0f, 0.0f});
+                                        depth = vpen * nrm.y;
+                                    }
+
+                                    const dt_vf::Vec3 r{
+                                        static_cast<float>(p_w.x - com_w.x),
+                                        static_cast<float>(p_w.y - com_w.y),
+                                        static_cast<float>(p_w.z - com_w.z),
+                                    };
+                                    const dt_vf::Vec3 pt_vel = vel + dt_vf::cross(ang_vel, r);
+                                    const float vn = dt_vf::dot(pt_vel, nrm);
+                                    const float m_eff = dt_vf::compute_effective_mass_along(r, nrm, basis, inv_m, inv_I);
+                                    if (vn < 0.0f) {
+                                        const float jn = -vn * m_eff;
+                                        add_pt_imp(nrm * jn, p_w);
+                                        // Coulomb hull friction (0.14)
+                                        const dt_vf::Vec3 vt = pt_vel - nrm * vn;
+                                        const float vt_len = dt_vf::length(vt);
+                                        if (vt_len > 1e-4f) {
+                                            const dt_vf::Vec3 tdir = vt * (1.0f / vt_len);
+                                            const float mt = dt_vf::compute_effective_mass_along(r, tdir, basis, inv_m, inv_I);
+                                            const float jt = dt_vf::minf(vt_len * mt, hull_friction * jn);
+                                            add_pt_imp(tdir * (-jt), p_w);
+                                        }
+                                    }
+                                    if (depth > 0.001f) {
+                                        const float corr = (depth - 0.001f) * 0.65f;
+                                        pos.x += static_cast<double>(nrm.x * corr);
+                                        pos.y += static_cast<double>(nrm.y * corr);
+                                        pos.z += static_cast<double>(nrm.z * corr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // 42a. S70 Blueprint hull clearance, lateral track feelers & suspension invariants
+        {
+            static dt_vf::VehicleFrameworkWorld w_inv{};
+            w_inv.init_defaults();
+            const auto& sbp = w_inv.blueprints[w_inv.find_blueprint_index("dt_skidsteer_compact")];
+            assert(sbp.collision.shape_count == 23u);
+            assert(std::fabs(sbp.collision.min_hull_bottom_y - 0.26f) < 1e-4f);
+            assert(std::fabs(sbp.stock_undercarriage.track_pad_half_width_m - 0.15f) < 1e-4f);
+            assert(std::fabs(sbp.collision.probes[0].rest_length_m - 0.175f) < 1e-4f);
+            assert(std::fabs(sbp.collision.probes[0].local_pos.y - 0.4755f) < 1e-4f);
+        }
+
+        // 42b. Bucket cutting (a): Stationary boom DOWN & boom UP with bucket penetrating ground
+        //      at 0 deg and -12 deg, auto_level = 0 and 1 -> ZERO grains spawned, ZERO dig calls!
+        {
+            struct Spy42 { uint32_t digs = 0u; uint32_t spawns = 0u; };
+            const float pitches_rad[2] = {0.0f, -12.0f * dt_vf::kDegToRad};
+            const float boom_cmds[2]   = {-1.0f, +1.0f};
+            for (int auto_lvl = 0; auto_lvl <= 1; ++auto_lvl) {
+                for (float target_pitch : pitches_rad) {
+                    for (float bcmd : boom_cmds) {
+                        auto w_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+                        auto& w = *w_ptr;
+                        w.init_defaults();
+                        Spy42 spy{};
+                        w.terrain_dig_fn = [](double, double, float, float, uint32_t* om, void* ctx) -> float {
+                            ++static_cast<Spy42*>(ctx)->digs;
+                            if (om) *om = 10u;
+                            return 0.008f;
+                        };
+                        w.terrain_edit_ctx = &spy;
+                        auto spawn_cb = [](void* ctx, const float[3], const float[3], uint32_t) -> bool {
+                            ++static_cast<Spy42*>(ctx)->spawns;
+                            return true;
+                        };
+                        auto flat_high = [](double, double, float, void*) -> float { return 0.12f; };
+
+                        const uint32_t uid = w.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.0, 0.0}, 0.0f, false, false);
+                        assert(uid != 0u && w.enter_seat(uid, 0, false));
+                        auto& v = w.vehicles[w.find_vehicle_slot_by_uid(uid)];
+                        const auto& bp = w.blueprints[v.blueprint_idx];
+                        v.jolt_dynamic_active = 1u;
+                        v.jolt_solid_body_id = 4201u;
+                        v.op.auto_level = static_cast<uint8_t>(auto_lvl);
+                        v.anim.actuator_val[0] = (bcmd < 0.0f) ? 0.02f : -0.14f;
+                        v.anim.actuator_val[1] = v.anim.actuator_val[0] + target_pitch;
+                        v.controls.actuator_cmd[0] = bcmd;
+                        v.controls.throttle = 0.0f;
+                        v.vel = {};
+                        v.ang_vel = {};
+
+                        for (int step = 0; step < 20; ++step) {
+                            // Keep vehicle stationary (locked wheels) while boom slews up/down through ground!
+                            v.pos = {0.0, 0.0, 0.0};
+                            v.rot = dt_vf::quat_identity();
+                            v.vel = {};
+                            v.ang_vel = {};
+                            w.grain_system_live = false;
+                            w.step_fixed_tick(1.0f / 60.0f, flat_high, nullptr, nullptr);
+                            assert(v.jolt_boom_cutting_mode == 0u);
+                            const uint32_t sp = w.step_all_soil_cutting_grains(flat_high, nullptr, spawn_cb, &spy);
+                            assert(sp == 0u);
+                            (void)bp;
+                        }
+                        assert(spy.digs == 0u && spy.spawns == 0u);
+                    }
+                }
+            }
+        }
+
+        // 42c. Bucket cutting (b): Curled underside forward pass (-10..-20 deg, v_z = +1.5 m/s) ->
+        //      0 grains spawned, 0 dig calls, jolt_boom_cutting_mode == 0u!
+        {
+            struct Spy42c { uint32_t digs = 0u; uint32_t spawns = 0u; };
+            const float curled_deg[3] = {-10.0f, -15.0f, -20.0f};
+            for (float cdeg : curled_deg) {
+                auto w_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+                auto& w = *w_ptr;
+                w.init_defaults();
+                Spy42c spy{};
+                w.terrain_dig_fn = [](double, double, float, float, uint32_t* om, void* ctx) -> float {
+                    ++static_cast<Spy42c*>(ctx)->digs;
+                    if (om) *om = 10u;
+                    return 0.008f;
+                };
+                w.terrain_edit_ctx = &spy;
+                auto spawn_cb = [](void* ctx, const float[3], const float[3], uint32_t) -> bool {
+                    ++static_cast<Spy42c*>(ctx)->spawns;
+                    return true;
+                };
+                auto flat_high = [](double, double, float, void*) -> float { return 0.14f; };
+
+                const uint32_t uid = w.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.0, 0.0}, 0.0f, false, false);
+                assert(uid != 0u && w.enter_seat(uid, 0, false));
+                auto& v = w.vehicles[w.find_vehicle_slot_by_uid(uid)];
+                v.jolt_dynamic_active = 1u;
+                v.jolt_solid_body_id = 4202u;
+                v.anim.actuator_val[0] = -0.12f;
+                v.anim.actuator_val[1] = v.anim.actuator_val[0] + (cdeg * dt_vf::kDegToRad);
+                v.controls.throttle = 0.80f;
+                for (int step = 0; step < 15; ++step) {
+                    v.vel = {0.0f, 0.0f, 1.5f};
+                    v.ang_vel = {};
+                    w.grain_system_live = false;
+                    w.step_fixed_tick(1.0f / 60.0f, flat_high, nullptr, nullptr);
+                    assert(v.jolt_boom_cutting_mode == 0u);
+                    const uint32_t sp = w.step_all_soil_cutting_grains(flat_high, nullptr, spawn_cb, &spy);
+                    assert(sp == 0u);
+                }
+                assert(spy.digs == 0u && spy.spawns == 0u);
+            }
+        }
+
+        // 42d. Bucket cutting (c): Forward pass at digging angle (+8..+18 deg) WITH solid DtJoltChildShapeDesc
+        //      OBB-vs-heightfield projection -> enters jolt_boom_cutting_mode == 1u on topsoil (mat=10),
+        //      penetrates 1.5-6 cm, carves & spawns 3D grains (all 6 bucket DtGrainTool panels remain active);
+        //      stays jolt_boom_cutting_mode == 0u with 0 digs on rock (mat=6), concrete (mat=8), and elevated slab!
+        {
+            struct DigHarCtx {
+                uint32_t mat_id = 10u;
+                float cut_pa = -1.0f;
+                bool elevated_slab = false;
+                uint32_t digs = 0u;
+                uint32_t spawns = 0u;
+            };
+            auto run_solid_dig_pass = [&](uint32_t mat_id, float cut_pa, bool elevated_slab,
+                                          bool& out_entered_cut, float& out_max_lip_pen,
+                                          uint32_t& out_digs, uint32_t& out_spawns,
+                                          uint32_t& out_bucket_grain_panels,
+                                          bool& out_exited_cleanly) {
+                auto w_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+                auto& w = *w_ptr;
+                w.init_defaults();
+                w.grain_system_live = true;
+                DigHarCtx dctx{mat_id, cut_pa, elevated_slab, 0u, 0u};
+                w.terrain_dig_fn = [](double, double, float, float, uint32_t* om, void* ctx) -> float {
+                    auto* c = static_cast<DigHarCtx*>(ctx);
+                    ++c->digs;
+                    if (om) *om = c->mat_id;
+                    return 0.006f;
+                };
+                w.terrain_edit_ctx = &dctx;
+                w.terrain_mat_query_fn = [](double, double, uint32_t* om, float* opa, void* ctx) -> bool {
+                    auto* c = static_cast<DigHarCtx*>(ctx);
+                    if (om) *om = c->mat_id;
+                    if (opa) *opa = c->cut_pa;
+                    return true;
+                };
+                w.terrain_mat_query_ctx = &dctx;
+                if (elevated_slab) {
+                    w.surface_probe_fn = [](const dt_vf::Vec3d& org, const dt_vf::Vec3& dir, float max_d,
+                                            uint32_t, uint32_t, dt_vf::SurfaceContactHit& hit, void*) -> bool {
+                        if (dir.y >= -0.2f) return false;
+                        const float slab_y = 0.08f; // Elevated concrete slab 8 cm above heightfield
+                        const float d = static_cast<float>(org.y - slab_y) / (-dir.y);
+                        if (d >= 0.0f && d <= max_d) {
+                            hit.hit = true;
+                            hit.dist_m = d;
+                            hit.hit_pos = {static_cast<float>(org.x), slab_y, static_cast<float>(org.z)};
+                            hit.hit_normal = {0.0f, 1.0f, 0.0f};
+                            hit.hit_body_id = 888u;
+                            return true;
+                        }
+                        return false;
+                    };
+                }
+
+                const uint32_t uid = w.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.0, 0.0}, 0.0f, false, false);
+                assert(uid != 0u && w.enter_seat(uid, 0, false));
+                const int32_t slot = w.find_vehicle_slot_by_uid(uid);
+                auto& v = w.vehicles[slot];
+                const auto& bp = w.blueprints[v.blueprint_idx];
+
+                SolidJoltBody body{};
+                body.init_from(v, 4210u);
+                v.jolt_solid_body_id = body.id;
+                v.jolt_dynamic_active = 1u;
+                v.jolt_com_local = body.com_local;
+                w.jolt_impulse_sink.ctx = &body;
+                w.jolt_impulse_sink.add_impulse_at_point = [](uint32_t, const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt, void* ctx) {
+                    static_cast<SolidJoltBody*>(ctx)->add_pt_imp(imp, pt);
+                };
+                w.jolt_impulse_sink.add_angular_impulse = [](uint32_t, const dt_vf::Vec3& aimp, void* ctx) {
+                    static_cast<SolidJoltBody*>(ctx)->add_ang_imp(aimp);
+                };
+
+                // Position boom & bucket at +12 deg digging pitch with lip pressing ~3-4 cm into flat ground (y=0)
+                v.anim.actuator_val[0] = 0.055f;
+                v.anim.actuator_val[1] = 0.265f; // world pitch ~ +0.21 rad (~+12 deg) -> lip_y ~ -0.035 m!
+                v.controls.throttle = 0.85f;
+                auto flat_zero = [](double, double, float, void*) -> float { return 0.0f; };
+                auto spawn_cb = [](void* ctx, const float[3], const float[3], uint32_t) -> bool {
+                    ++static_cast<DigHarCtx*>(ctx)->spawns;
+                    return true;
+                };
+
+                out_entered_cut = false;
+                out_max_lip_pen = -1.0f;
+                out_bucket_grain_panels = 0u;
+                dt_vf::DtJoltChildShapeDesc shapes[dt_vf::kMaxCollidersPerVehicle]{};
+                dt_vf::DtGrainTool gtools[64]{};
+                uint8_t gflags[64]{};
+
+                for (int step = 0; step < 90; ++step) {
+                    v.pos = body.pos; v.rot = body.rot; v.vel = body.vel; v.ang_vel = body.ang_vel;
+                    w.step_fixed_tick(1.0f / 60.0f, flat_zero, nullptr, nullptr);
+                    if (v.jolt_boom_cutting_mode == 1u) out_entered_cut = true;
+
+                    const uint32_t sn = bp.collision.export_jolt_solid_shapes(
+                        v.pose, shapes, dt_vf::kMaxCollidersPerVehicle, true, v.jolt_boom_cutting_mode != 0u);
+                    body.integrate(1.0f / 60.0f);
+                    body.resolve_solid_obbs_vs_heightfield(shapes, sn, flat_zero, nullptr);
+                    w.apply_jolt_dynamic_post_step(static_cast<uint32_t>(slot), body.pos, body.rot, body.vel, body.ang_vel, 1.0f / 60.0f);
+
+                    const dt_vf::CuttingEdgeTerrainSample cs = dt_vf::sample_cutting_edge_terrain(
+                        bp, v.pose, v.pos, dt_vf::quat_to_mat3(v.rot), flat_zero, nullptr);
+                    if (cs.valid && cs.lip_pen > out_max_lip_pen) out_max_lip_pen = cs.lip_pen;
+
+                    w.emit_all_grain_tools(gtools, gflags, 0u, 64u);
+                    out_bucket_grain_panels = v.bucket_grain_end - v.bucket_grain_start;
+                    w.step_all_soil_cutting_grains(flat_zero, nullptr, spawn_cb, &dctx);
+                }
+                out_digs = dctx.digs;
+                out_spawns = dctx.spawns;
+
+                // Lift bucket clear and stop driving -> must cleanly exit cutting mode (1 -> 0)!
+                v.controls.throttle = 0.0f;
+                v.controls.actuator_cmd[0] = 1.0f;
+                for (int step = 0; step < 40; ++step) {
+                    v.pos = body.pos; v.rot = body.rot; v.vel = body.vel; v.ang_vel = body.ang_vel;
+                    w.step_fixed_tick(1.0f / 60.0f, flat_zero, nullptr, nullptr);
+                    const uint32_t sn = bp.collision.export_jolt_solid_shapes(
+                        v.pose, shapes, dt_vf::kMaxCollidersPerVehicle, true, v.jolt_boom_cutting_mode != 0u);
+                    body.integrate(1.0f / 60.0f);
+                    body.resolve_solid_obbs_vs_heightfield(shapes, sn, flat_zero, nullptr);
+                    w.apply_jolt_dynamic_post_step(static_cast<uint32_t>(slot), body.pos, body.rot, body.vel, body.ang_vel, 1.0f / 60.0f);
+                }
+                out_exited_cleanly = (v.jolt_boom_cutting_mode == 0u);
+            };
+
+            bool entered = false, exited = false;
+            float max_pen = 0.0f;
+            uint32_t digs = 0u, spawns = 0u, bkt_panels = 0u;
+
+            // Topsoil (mat=10): enters cutting mode, penetrates 1.5-6 cm, carves & spawns 3D grains, keeps all 6 grain panels!
+            run_solid_dig_pass(10u, -1.0f, false, entered, max_pen, digs, spawns, bkt_panels, exited);
+            assert(entered && exited);
+            assert(max_pen >= 0.015f && max_pen <= 0.060f);
+            assert(digs > 20u && spawns > 20u);
+            assert(bkt_panels == 6u);
+
+            // Rock (mat=6): stays solid (0u), solid OBB blocks penetration, zero digs, zero spawns!
+            run_solid_dig_pass(6u, 5000000.0f, false, entered, max_pen, digs, spawns, bkt_panels, exited);
+            assert(!entered && digs == 0u && spawns == 0u && max_pen < 0.015f);
+
+            // Concrete (mat=8): stays solid (0u), solid OBB blocks penetration, zero digs, zero spawns!
+            run_solid_dig_pass(8u, 5000000.0f, false, entered, max_pen, digs, spawns, bkt_panels, exited);
+            assert(!entered && digs == 0u && spawns == 0u && max_pen < 0.015f);
+
+            // Elevated static concrete pad above topsoil: stays solid (0u)!
+            run_solid_dig_pass(10u, -1.0f, true, entered, max_pen, digs, spawns, bkt_panels, exited);
+            assert(!entered);
+        }
+
+        // 42e. S70 Wheeled AND S70 Tracked (bucket raised lift=+0.35):
+        //      20 cm bump (fwd & rev), 20 cm deep longitudinal & transverse ruts (fwd & rev), and 55 cm solid wall block!
+        {
+            auto bump_20cm = [](double, double z, float, void*) -> float {
+                // Smooth-topped 20 cm raised bump across z in [3.0, 4.6] (25 cm ramp edges)
+                if (z < 2.85 || z > 4.75) return 0.0f;
+                if (z < 3.10) return static_cast<float>((z - 2.85) / 0.25) * 0.20f;
+                if (z > 4.50) return static_cast<float>((4.75 - z) / 0.25) * 0.20f;
+                return 0.20f;
+            };
+            auto rut_long_20cm = [](double x, double z, float, void*) -> float {
+                // 20 cm deep wheel-track ruts along z in [2.0, 9.0] at |x| in [0.45, 0.95] with 0.0 m center ridge!
+                if (z < 1.8 || z > 9.2) return 0.0f;
+                const float z_env = (z < 2.2) ? static_cast<float>((z - 1.8) / 0.4)
+                                  : ((z > 8.8) ? static_cast<float>((9.2 - z) / 0.4) : 1.0f);
+                const float ax = static_cast<float>(std::fabs(x));
+                if (ax >= 0.48f && ax <= 0.92f) return -0.20f * z_env;
+                if (ax > 0.36f && ax < 0.48f) return -0.20f * z_env * ((ax - 0.36f) / 0.12f);
+                if (ax > 0.92f && ax < 1.04f) return -0.20f * z_env * ((1.04f - ax) / 0.12f);
+                return 0.0f;
+            };
+            auto rut_cross_20cm = [](double, double z, float, void*) -> float {
+                // 20 cm deep transverse rut across z in [3.0, 4.2] (20 cm steep banks)
+                if (z < 2.85 || z > 4.35) return 0.0f;
+                if (z < 3.05) return -0.20f * static_cast<float>((z - 2.85) / 0.20);
+                if (z > 4.15) return -0.20f * static_cast<float>((4.35 - z) / 0.20);
+                return -0.20f;
+            };
+            auto wall_55cm = [](double, double z, float, void*) -> float {
+                return (z >= 3.0) ? 0.55f : 0.0f;
+            };
+
+            auto run_s70_obstacle = [&](bool tracked, bool reverse_dir, dt_vf::TerrainHeightFn tf,
+                                        double start_z, int ticks) -> dt_vf::Vec3d {
+                auto w_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+                auto& w = *w_ptr;
+                w.init_defaults();
+                const uint32_t uid = w.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.02, start_z}, 0.0f, false, false);
+                assert(uid != 0u && w.enter_seat(uid, 0, false));
+                if (tracked) {
+                    assert(w.set_undercarriage_mode(uid, DT_VF_UNDER_STOCK_REUSE, "bandvagn", 0, false));
+                }
+                const int32_t slot = w.find_vehicle_slot_by_uid(uid);
+                auto& v = w.vehicles[slot];
+                const auto& bp = w.blueprints[v.blueprint_idx];
+
+                SolidJoltBody body{};
+                body.init_from(v, 4220u);
+                v.jolt_solid_body_id = body.id;
+                v.jolt_dynamic_active = 1u;
+                v.jolt_com_local = body.com_local;
+                w.jolt_impulse_sink.ctx = &body;
+                w.jolt_impulse_sink.add_impulse_at_point = [](uint32_t, const dt_vf::Vec3& imp, const dt_vf::Vec3d& pt, void* ctx) {
+                    static_cast<SolidJoltBody*>(ctx)->add_pt_imp(imp, pt);
+                };
+                w.jolt_impulse_sink.add_angular_impulse = [](uint32_t, const dt_vf::Vec3& aimp, void* ctx) {
+                    static_cast<SolidJoltBody*>(ctx)->add_ang_imp(aimp);
+                };
+
+                v.anim.actuator_val[0] = 0.35f; // Bucket raised cleanly clear of terrain
+                v.anim.actuator_val[1] = 0.00f;
+                v.op.speed_range_idx = 1u;      // Normal work range
+                v.controls.throttle = 0.90f;
+                v.controls.reverse_gear = reverse_dir ? 1u : 0u;
+                dt_vf::DtJoltChildShapeDesc shapes[dt_vf::kMaxCollidersPerVehicle]{};
+
+                for (int step = 0; step < ticks; ++step) {
+                    v.pos = body.pos; v.rot = body.rot; v.vel = body.vel; v.ang_vel = body.ang_vel;
+                    w.step_fixed_tick(1.0f / 60.0f, tf, nullptr, nullptr);
+                    const uint32_t sn = bp.collision.export_jolt_solid_shapes(
+                        v.pose, shapes, dt_vf::kMaxCollidersPerVehicle, true, v.jolt_boom_cutting_mode != 0u);
+                    body.integrate(1.0f / 60.0f);
+                    body.resolve_solid_obbs_vs_heightfield(shapes, sn, tf, nullptr);
+                    w.apply_jolt_dynamic_post_step(static_cast<uint32_t>(slot), body.pos, body.rot, body.vel, body.ang_vel, 1.0f / 60.0f);
+                    assert(dt_vf::quat_to_mat3(v.rot).up().y > 0.78f); // Never flips!
+                }
+                return v.pos;
+            };
+
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool trk = (mode == 1);
+                // 20 cm bump: crosses cleanly in BOTH forward (+Z) and reverse (-Z)
+                assert(run_s70_obstacle(trk, false, bump_20cm, 0.0, 240).z > 5.8);
+                assert(run_s70_obstacle(trk, true,  bump_20cm, 7.6, 240).z < 1.8);
+                // 20 cm deep longitudinal rut (with 0 m center ridge): drives right through in fwd & rev!
+                assert(run_s70_obstacle(trk, false, rut_long_20cm, 0.0, 260).z > 6.5);
+                assert(run_s70_obstacle(trk, true,  rut_long_20cm, 10.5, 260).z < 3.5);
+                // 20 cm deep transverse rut: crosses cleanly in fwd & rev!
+                assert(run_s70_obstacle(trk, false, rut_cross_20cm, 0.0, 240).z > 5.5);
+                assert(run_s70_obstacle(trk, true,  rut_cross_20cm, 7.2, 240).z < 1.8);
+                // 55 cm solid vertical wall: solidly blocked!
+                assert(run_s70_obstacle(trk, false, wall_55cm, 0.0, 180).z < 2.6);
+            }
+        }
+
+        // 42f. S70 raised-bucket loose-dirt GPU grain drag isolation:
+        //      large GPU force on undercarriage tools capped at <= 0.065*W (and vert <= 0);
+        //      large GPU force on bucket panels retains full tactile dig drag (~0.38*W)!
+        {
+            auto w_ptr = std::make_unique<dt_vf::VehicleFrameworkWorld>();
+            auto& w = *w_ptr;
+            w.init_defaults();
+            const uint32_t uid = w.spawn_vehicle(0, "dt_skidsteer_compact", {0.0, 0.0, 0.0}, 0.0f, false, false);
+            assert(uid != 0u);
+            auto& v = w.vehicles[w.find_vehicle_slot_by_uid(uid)];
+            v.anim.actuator_val[0] = 0.45f; // Raised bucket
+            dt_vf::DtGrainTool tools[64]{};
+            uint8_t flags[64]{};
+            const uint32_t n_tools = w.emit_all_grain_tools(tools, flags, 0u, 64u);
+            assert(v.bucket_grain_end - v.bucket_grain_start == 6u);
+            assert(v.grain_tool_end > v.bucket_grain_end);
+            const float W = v.undercarriage.mass_kg * 9.81f;
+
+            // Case 1: huge GPU force on undercarriage tools ONLY -> capped <= 0.065*W horiz, <= 0 vert!
+            dt_vf::DtGrainToolForce forces[64]{};
+            forces[v.bucket_grain_end].fz = -50000.0f;
+            forces[v.bucket_grain_end].fy = +30000.0f;
+            for (int s = 0; s < 90; ++s) w.consume_all_grain_forces(forces, n_tools, 1.0f / 60.0f);
+            const float body_drag_h = dt_vf::sqrtf_fast(
+                v.grain_drag_force_world.x * v.grain_drag_force_world.x
+                + v.grain_drag_force_world.z * v.grain_drag_force_world.z);
+            assert(body_drag_h > 0.050f * W && body_drag_h <= 0.065f * W);
+            assert(v.grain_drag_force_world.y <= 1e-3f);
+
+            // Case 2: huge GPU force on bucket shell panels ONLY -> full ~0.38*W tactile dig drag!
+            dt_vf::DtGrainToolForce bkt_forces[64]{};
+            bkt_forces[v.bucket_grain_start].fz = -50000.0f;
+            for (int s = 0; s < 90; ++s) w.consume_all_grain_forces(bkt_forces, n_tools, 1.0f / 60.0f);
+            const float bkt_drag_h = dt_vf::sqrtf_fast(
+                v.grain_drag_force_world.x * v.grain_drag_force_world.x
+                + v.grain_drag_force_world.z * v.grain_drag_force_world.z);
+            assert(bkt_drag_h > 0.34f * W && bkt_drag_h <= 0.39f * W);
+        }
+
+        std::printf("[PASS] S70 bucket cutting gates, solid-OBB digging/rock refusal, S70 wheeled/tracked bump/rut/wall & loose-dirt drag isolation\n");
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

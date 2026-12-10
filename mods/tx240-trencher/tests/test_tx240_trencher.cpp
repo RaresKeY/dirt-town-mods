@@ -160,7 +160,7 @@ int main() {
     assert(std::fabs(bp.stock_undercarriage.pivot_turn_rate_rad - 0.68f) < 1e-4f);
     assert(std::fabs(bp.anim_rig.actuators[0].max_rate_per_s - 0.56f) < 1e-4f);
     assert(bp.default_contact_kind == DT_ENG_CONTACT_STEEL_TRACKS);
-    assert(bp.collision.probe_count == 10u); // 5x2 lower road-roller probes matching specs/tx240-trencher.md
+    assert(bp.collision.probe_count == 10u); // 5x2 full-span idler-to-sprocket track probes (+/-1.440 m)
     {
         float sum_k = 0.0f, sum_kz = 0.0f;
         for (uint32_t pi = 0u; pi < 5u; ++pi) {
@@ -168,11 +168,12 @@ int main() {
             const auto& pr = bp.collision.probes[pi * 2u + 1u];
             assert(std::fabs(pl.local_pos.x - tx240_cfg::kTrackHalfSpanX) < 1e-4f);
             assert(std::fabs(pr.local_pos.x + tx240_cfg::kTrackHalfSpanX) < 1e-4f);
-            assert(std::fabs(pl.local_pos.z - tx240_cfg::kRoadRollerZ[4u - pi]) < 1e-4f);
-            assert(std::fabs(pr.local_pos.z - tx240_cfg::kRoadRollerZ[4u - pi]) < 1e-4f);
+            assert(std::fabs(pl.local_pos.z - tx240_cfg::kTrackProbeZ[pi]) < 1e-4f);
+            assert(std::fabs(pr.local_pos.z - tx240_cfg::kTrackProbeZ[pi]) < 1e-4f);
             sum_k += pl.spring_k + pr.spring_k;
             sum_kz += pl.spring_k * pl.local_pos.z + pr.spring_k * pr.local_pos.z;
         }
+        assert(std::fabs(sum_k - 3924000.0f) < 1.0f);
         assert(std::fabs((sum_kz / sum_k) - bp.undercarriage.com_local.z) < 1e-3f);
     }
     assert(std::fabs(bp.idle_rpm - 820.0f) < 1e-3f);
@@ -1532,6 +1533,258 @@ int main() {
         assert(std::fabs(vp2.pose.model_space[tx240_cfg::kPartRopsCab].pos.y - (tx240_cfg::kCabPivot.y + 0.64f)) < 0.02f);
     }
 
-    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (13/13 suites)!\n");
+    // 14) TX240 Bumps & Barriers (Solid Jolt OBB-vs-Heightfield):
+    //     Range 1 Creep (0.90 m/s), boom at +4 deg -> crosses 16 cm & 25 cm terrain lips in BOTH forward & reverse,
+    //     while a 60 cm solid vertical barrier blocks cleanly!
+    {
+        struct TxSolidBody {
+            uint32_t id = 0xFFFFFFFFu;
+            Vec3d pos{};
+            Quat rot{0.0f, 0.0f, 0.0f, 1.0f};
+            Vec3 vel{};
+            Vec3 ang_vel{};
+            Vec3 com_local{};
+            float mass = 24000.0f;
+            Vec3 I_local{100000.0f, 100000.0f, 100000.0f};
+
+            void init_from(const VehicleInstance& v, uint32_t bid) {
+                id = bid;
+                pos = v.pos; rot = v.rot; vel = v.vel; ang_vel = v.ang_vel;
+                com_local = v.undercarriage.com_local;
+                mass = v.undercarriage.mass_kg;
+                I_local = {
+                    mass * v.undercarriage.inertia_radius_m.x * v.undercarriage.inertia_radius_m.x,
+                    mass * v.undercarriage.inertia_radius_m.y * v.undercarriage.inertia_radius_m.y,
+                    mass * v.undercarriage.inertia_radius_m.z * v.undercarriage.inertia_radius_m.z,
+                };
+            }
+            void add_pt_imp(const Vec3& imp, const Vec3d& pt) {
+                vel += imp * (1.0f / mass);
+                const Mat3 b = quat_to_mat3(rot);
+                const Vec3d com_w = pos + b.mul(com_local);
+                const Vec3 r{
+                    static_cast<float>(pt.x - com_w.x),
+                    static_cast<float>(pt.y - com_w.y),
+                    static_cast<float>(pt.z - com_w.z),
+                };
+                add_ang_imp(cross(r, imp));
+            }
+            void add_ang_imp(const Vec3& aimp) {
+                const Mat3 b = quat_to_mat3(rot);
+                const Vec3 il = b.mul_transpose(aimp);
+                const Vec3 dw{il.x / I_local.x, il.y / I_local.y, il.z / I_local.z};
+                ang_vel += b.mul(dw);
+            }
+            void integrate(float dt) {
+                vel.y -= 9.81f * dt;
+                vel = vel * (1.0f - 0.05f * dt);
+                ang_vel = ang_vel * (1.0f - 0.25f * dt);
+                const Mat3 b0 = quat_to_mat3(rot);
+                const Vec3d com0 = pos + b0.mul(com_local);
+                const Vec3d com1{
+                    com0.x + static_cast<double>(vel.x * dt),
+                    com0.y + static_cast<double>(vel.y * dt),
+                    com0.z + static_cast<double>(vel.z * dt),
+                };
+                const float wl = length(ang_vel);
+                if (wl > 1e-6f) {
+                    const Quat dq = quat_from_axis_angle(ang_vel * (1.0f / wl), wl * dt);
+                    rot = quat_normalize(quat_mul(dq, rot));
+                }
+                const Mat3 b1 = quat_to_mat3(rot);
+                const Vec3 coff = b1.mul(com_local);
+                pos = {
+                    com1.x - static_cast<double>(coff.x),
+                    com1.y - static_cast<double>(coff.y),
+                    com1.z - static_cast<double>(coff.z),
+                };
+            }
+            void resolve_solid_obbs_vs_heightfield(
+                const DtJoltChildShapeDesc* shapes, uint32_t shape_cnt,
+                TerrainHeightFn tf, void* tctx
+            ) {
+                const float inv_m = 1.0f / mass;
+                const Vec3 inv_I{1.0f / I_local.x, 1.0f / I_local.y, 1.0f / I_local.z};
+                static constexpr float kSamp3[3] = {-1.0f, 0.0f, 1.0f};
+                for (int iter = 0; iter < 4; ++iter) {
+                    const Mat3 basis = quat_to_mat3(rot);
+                    const Vec3d com_w = pos + basis.mul(com_local);
+                    for (uint32_t si = 0u; si < shape_cnt; ++si) {
+                        const auto& s = shapes[si];
+                        const Vec3 c_v{s.pos[0], s.pos[1], s.pos[2]};
+                        const Quat q_v = quat_normalize({s.quat[0], s.quat[1], s.quat[2], s.quat[3]});
+                        const Mat3 sm = quat_to_mat3(q_v);
+                        const Vec3 ax = basis.mul(sm.right());
+                        const Vec3 ay = basis.mul(sm.up());
+                        const Vec3 az = basis.mul(sm.forward());
+                        const Vec3d c_w = pos + basis.mul(c_v);
+
+                        for (float su : kSamp3) {
+                            for (float sv : kSamp3) {
+                                for (float sw : kSamp3) {
+                                    if (su == 0.0f && sv == 0.0f && sw == 0.0f) continue;
+                                    const Vec3 off = ax * (su * s.extents[0])
+                                                   + ay * (sv * s.extents[1])
+                                                   + az * (sw * s.extents[2]);
+                                    const Vec3d p_w = c_w + off;
+                                    const float gy = tf(p_w.x, p_w.z, static_cast<float>(p_w.y) + 1.0f, tctx);
+                                    if (!isfinite_f(gy)) continue;
+                                    const float vpen = gy - static_cast<float>(p_w.y);
+                                    if (vpen <= 0.0005f) continue;
+
+                                    Vec3 nrm{0.0f, 1.0f, 0.0f};
+                                    float depth = vpen;
+                                    const Vec3 to_c_h{
+                                        static_cast<float>(c_w.x - p_w.x), 0.0f, static_cast<float>(c_w.z - p_w.z)
+                                    };
+                                    const float hlen = length(to_c_h);
+                                    bool side_wall = false;
+                                    if (hlen > 0.05f && vpen > 0.04f) {
+                                        const Vec3 dir_h = to_c_h * (1.0f / hlen);
+                                        const float back_d = minf(0.25f, hlen);
+                                        const float gy_back = tf(p_w.x + static_cast<double>(dir_h.x * back_d),
+                                                                 p_w.z + static_cast<double>(dir_h.z * back_d),
+                                                                 static_cast<float>(p_w.y) + 1.0f, tctx);
+                                        if (isfinite_f(gy_back) && (gy - gy_back) > 0.12f && (gy_back < static_cast<float>(p_w.y) + 0.04f)) {
+                                            side_wall = true;
+                                            float lo = 0.0f, hi = back_d;
+                                            for (int b = 0; b < 6; ++b) {
+                                                const float mid = 0.5f * (lo + hi);
+                                                const float gm = tf(p_w.x + static_cast<double>(dir_h.x * mid),
+                                                                    p_w.z + static_cast<double>(dir_h.z * mid),
+                                                                    static_cast<float>(p_w.y) + 1.0f, tctx);
+                                                if (isfinite_f(gm) && gm > static_cast<float>(p_w.y) + 0.04f) lo = mid;
+                                                else hi = mid;
+                                            }
+                                            nrm = dir_h;
+                                            depth = hi;
+                                        }
+                                    }
+                                    if (!side_wall) {
+                                        constexpr double kEps = 0.04;
+                                        float hx1 = tf(p_w.x + kEps, p_w.z, gy + 0.5f, tctx);
+                                        float hx0 = tf(p_w.x - kEps, p_w.z, gy + 0.5f, tctx);
+                                        float hz1 = tf(p_w.x, p_w.z + kEps, gy + 0.5f, tctx);
+                                        float hz0 = tf(p_w.x, p_w.z - kEps, gy + 0.5f, tctx);
+                                        if (!isfinite_f(hx1)) hx1 = gy;
+                                        if (!isfinite_f(hx0)) hx0 = gy;
+                                        if (!isfinite_f(hz1)) hz1 = gy;
+                                        if (!isfinite_f(hz0)) hz0 = gy;
+                                        const float inv2e = 1.0f / static_cast<float>(2.0 * kEps);
+                                        nrm = normalize_or({-(hx1 - hx0) * inv2e, 1.0f, -(hz1 - hz0) * inv2e}, {0.0f, 1.0f, 0.0f});
+                                        if (nrm.y < 0.45f) nrm = normalize_or({nrm.x, 0.45f, nrm.z}, {0.0f, 1.0f, 0.0f});
+                                        depth = vpen * nrm.y;
+                                    }
+
+                                    const Vec3 r{
+                                        static_cast<float>(p_w.x - com_w.x),
+                                        static_cast<float>(p_w.y - com_w.y),
+                                        static_cast<float>(p_w.z - com_w.z),
+                                    };
+                                    const Vec3 pt_vel = vel + cross(ang_vel, r);
+                                    const float vn = dot(pt_vel, nrm);
+                                    const float m_eff = compute_effective_mass_along(r, nrm, basis, inv_m, inv_I);
+                                    if (vn < 0.0f) {
+                                        const float jn = -vn * m_eff;
+                                        add_pt_imp(nrm * jn, p_w);
+                                        const Vec3 vt = pt_vel - nrm * vn;
+                                        const float vt_len = length(vt);
+                                        if (vt_len > 1e-4f) {
+                                            const Vec3 tdir = vt * (1.0f / vt_len);
+                                            const float mt = compute_effective_mass_along(r, tdir, basis, inv_m, inv_I);
+                                            const float jt = minf(vt_len * mt, 0.14f * jn);
+                                            add_pt_imp(tdir * (-jt), p_w);
+                                        }
+                                    }
+                                    if (depth > 0.001f) {
+                                        const float corr = (depth - 0.001f) * 0.65f;
+                                        pos.x += static_cast<double>(nrm.x * corr);
+                                        pos.y += static_cast<double>(nrm.y * corr);
+                                        pos.z += static_cast<double>(nrm.z * corr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        auto run_tx_lip_test = [](float step_h, bool reverse_dir, int ticks) -> Vec3d {
+            struct LipCtx { float h; bool rev; } lctx{step_h, reverse_dir};
+            auto lip_fn = [](double, double z, float, void* ctx) -> float {
+                const auto* c = static_cast<const LipCtx*>(ctx);
+                if (!c->rev) return (z >= 3.0) ? c->h : 0.0f;
+                return (z <= -3.0) ? c->h : 0.0f;
+            };
+            static VehicleFrameworkWorld tw{};
+            tw.init_defaults();
+            tw.grain_system_live = true;
+            const uint32_t uid = tw.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.02, 0.0}, 0.0f, false, false);
+            assert(uid != 0u && tw.enter_seat(uid, 0, false));
+            const int32_t slot = tw.find_vehicle_slot_by_uid(uid);
+            auto& tv = tw.vehicles[slot];
+            const auto& tbp = tw.blueprints[tv.blueprint_idx];
+
+            assert(std::fabs(tbp.collision.min_hull_bottom_y - 0.22f) < 1e-4f);
+            assert(tbp.collision.shape_count <= kMaxCollidersPerVehicle);
+
+            TxSolidBody body{};
+            body.init_from(tv, 9400u);
+            tv.jolt_solid_body_id = body.id;
+            tv.jolt_dynamic_active = 1u;
+            tv.jolt_com_local = body.com_local;
+            tw.jolt_impulse_sink.ctx = &body;
+            tw.jolt_impulse_sink.add_impulse_at_point = [](uint32_t, const Vec3& imp, const Vec3d& pt, void* ctx) {
+                static_cast<TxSolidBody*>(ctx)->add_pt_imp(imp, pt);
+            };
+            tw.jolt_impulse_sink.add_angular_impulse = [](uint32_t, const Vec3& aimp, void* ctx) {
+                static_cast<TxSolidBody*>(ctx)->add_ang_imp(aimp);
+            };
+
+            // Boom at +4 deg default transport pitch, Range 1 Creep (0.90 m/s)
+            tw.set_speed_range(uid, 0u);
+            tv.anim.actuator_val[0] = tx240_cfg::kBoomPitchDefaultRad;
+            tv.controls.throttle = 1.0f;
+            tv.controls.reverse_gear = reverse_dir ? 1u : 0u;
+            DtJoltChildShapeDesc shapes[kMaxCollidersPerVehicle]{};
+
+            for (int step = 0; step < ticks; ++step) {
+                tv.pos = body.pos; tv.rot = body.rot; tv.vel = body.vel; tv.ang_vel = body.ang_vel;
+                tw.step_fixed_tick(1.0f / 60.0f, lip_fn, &deep_water, &lctx);
+                const uint32_t sn = tbp.collision.export_jolt_solid_shapes(
+                    tv.pose, shapes, kMaxCollidersPerVehicle, true, tv.jolt_boom_cutting_mode != 0u);
+                body.integrate(1.0f / 60.0f);
+                body.resolve_solid_obbs_vs_heightfield(shapes, sn, lip_fn, &lctx);
+                tw.apply_jolt_dynamic_post_step(static_cast<uint32_t>(slot), body.pos, body.rot, body.vel, body.ang_vel, 1.0f / 60.0f);
+                assert(quat_to_mat3(tv.rot).up().y > 0.85f);
+            }
+            return tv.pos;
+        };
+
+        // 16 cm terrain lip: crosses cleanly in Range 1 Creep BOTH forward (+Z) and reverse (-Z)
+        {
+            const Vec3d p_fwd = run_tx_lip_test(0.16f, false, 480);
+            assert(p_fwd.z > 4.6 && p_fwd.y > 0.12);
+            const Vec3d p_rev = run_tx_lip_test(0.16f, true, 480);
+            assert(p_rev.z < -4.6 && p_rev.y > 0.12);
+        }
+        // 25 cm terrain lip: crosses cleanly in Range 1 Creep BOTH forward (+Z) and reverse (-Z)
+        {
+            const Vec3d p_fwd = run_tx_lip_test(0.25f, false, 540);
+            assert(p_fwd.z > 4.6 && p_fwd.y > 0.20);
+            const Vec3d p_rev = run_tx_lip_test(0.25f, true, 540);
+            assert(p_rev.z < -4.6 && p_rev.y > 0.20);
+        }
+        // 60 cm solid vertical barrier: solidly blocks BOTH forward and reverse!
+        {
+            const Vec3d b_fwd = run_tx_lip_test(0.60f, false, 360);
+            assert(b_fwd.z < 1.35 && b_fwd.y < 0.25);
+            const Vec3d b_rev = run_tx_lip_test(0.60f, true, 360);
+            assert(b_rev.z > -1.35 && b_rev.y < 0.25);
+        }
+    }
+
+    std::printf("ALL STRATA TX240 TRENCHER TESTS PASSED (14/14 suites)!\n");
     return 0;
 }

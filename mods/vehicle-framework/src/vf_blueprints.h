@@ -312,6 +312,7 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     // Preserve S70 ride-height wheel/sprocket radius so switching to tracks never drops the chassis 8.55 cm!
     bp.stock_undercarriage.wheel_radius_m = 0.425f * S;
     bp.stock_undercarriage.pivot_turn_rate_rad = 1.45f;
+    bp.stock_undercarriage.track_pad_half_width_m = 0.15f;
     cstr_copy(bp.stock_undercarriage.custom_mesh_tag, sizeof(bp.stock_undercarriage.custom_mesh_tag), "stock_bandvagn_track");
 
     fill_base(bp.custom_undercarriage);
@@ -446,7 +447,9 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     const float wr_s = 0.425f * S;        // 0.3655 m
     auto rx_deg = [](float deg) { return quat_from_axis_angle({1.0f, 0.0f, 0.0f}, deg * kDegToRad); };
     bp.collision.bounding_radius_m = 2.20f * S;
-    bp.collision.add_box("lower_tub",          p_root, sv( 0.000f,  0.480f, -0.040f), sv(0.560f, 0.250f, 1.280f));
+    bp.collision.min_hull_bottom_y = 0.26f;
+    // Lower tub matched to real visual steel belly (Y >= +0.270 m) & inside approach/departure clearance (Z in [-0.78, +0.78])
+    bp.collision.add_box("lower_tub",          p_root, { 0.000f,  0.465f,  0.000f}, {0.480f, 0.195f, 0.780f});
     bp.collision.add_box("rear_engine",        p_root, { 0.000f,  0.980f, -0.985f}, {0.580f, 0.520f, 0.320f});
     bp.collision.add_box("rops_cage",          p_cab,  { 0.000f,  0.538f, -0.010f}, {0.515f, 0.538f, 0.690f});
     bp.collision.add_box("lift_boom_l",        p_arms, { 0.660f, -0.370f,  0.960f}, {0.080f, 0.125f, 1.050f}, rx_deg(21.0f));
@@ -457,9 +460,9 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.collision.add_cylinder("wheel_fr",      p_wfr,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
     bp.collision.add_cylinder("wheel_rl",      p_wrl,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
     bp.collision.add_cylinder("wheel_rr",      p_wrr,  {0.0f, 0.0f, 0.0f}, 0.139f, wr_s, quat_identity(), kGrainToolWheelCyl);
-    // 2 tracked undercarriage side-guards (modular_group 4 via shoe_l0/shoe_r0; active in Jolt & GrainSystem when tracks are mounted)
-    bp.collision.add_box("track_frame_l",      shoe_l[0], {0.0f, 0.340f, 0.0f}, {0.160f, 0.240f, 0.780f}, quat_identity(), false, kGrainToolObbBody);
-    bp.collision.add_box("track_frame_r",      shoe_r[0], {0.0f, 0.340f, 0.0f}, {0.160f, 0.240f, 0.780f}, quat_identity(), false, kGrainToolObbBody);
+    // 2 tracked undercarriage side-guards (modular_group 4 via shoe_l0/shoe_r0; Y in [0.260, 0.580], Z in [-0.68, +0.68])
+    bp.collision.add_box("track_frame_l",      shoe_l[0], {0.0f, 0.420f, 0.0f}, {0.160f, 0.160f, 0.680f}, quat_identity(), false, kGrainToolObbBody);
+    bp.collision.add_box("track_frame_r",      shoe_r[0], {0.0f, 0.420f, 0.0f}, {0.160f, 0.160f, 0.680f}, quat_identity(), false, kGrainToolObbBody);
     // 6-panel watertight hollow bucket (interior cavity 100% open; heel raised +0.042 m to match mesh bottom -0.3904)
     bp.collision.add_box("bucket_mouth_floor", p_bkt,  sv( 0.000f, -0.42177f, 0.6575f), sv(0.942f, 0.42762f, 0.024f), rx_deg(-88.660f), true, kGrainToolBucketShell);
     bp.collision.add_box("bucket_heel_curve",  p_bkt,  {0.000f, -0.31477f * S + 0.042f, 0.1880f * S}, sv(0.905f, 0.24500f, 0.024f), rx_deg(-45.000f), true, kGrainToolBucketShell);
@@ -489,13 +492,13 @@ inline void init_skidsteer_blueprint(VehicleBlueprint& bp, bool use_stock_tracks
     bp.collision.cutting_edge.enabled = true;
 
     // 4 Ground suspension/tyre probes calibrated to forward-balanced low CoG (+0.06 m) & 2,950 kg:
-    //   55.6% front / 44.4% rear -> exact 0.055 m static sag at rest_len = 0.135 m -> dead-level Y = 0.000 m,
-    //   zeta_comp ~0.85 / zeta_rebound ~1.08, keeping all 4 wheels planted on rough dirt & 15 deg slopes!
-    const float probe_y = wr_s + 0.080f;  // 0.4455 m (rest_len 0.135 - sag 0.055 = 0.080 clearance)
-    bp.collision.add_probe({ 0.785f * S, probe_y,  0.625f * S}, 0.135f, 146200.0f, 18600.0f, wr_s, 0);
-    bp.collision.add_probe({-0.785f * S, probe_y,  0.625f * S}, 0.135f, 146200.0f, 18600.0f, wr_s, 1);
-    bp.collision.add_probe({ 0.785f * S, probe_y, -0.625f * S}, 0.135f, 116900.0f, 14900.0f, wr_s, 2);
-    bp.collision.add_probe({-0.785f * S, probe_y, -0.625f * S}, 0.135f, 116900.0f, 14900.0f, wr_s, 3);
+    //   55.6% front / 44.4% rear -> exact 0.065 m static sag at rest_len = 0.175 m -> dead-level Y = 0.000 m,
+    //   zeta_comp ~0.85 / zeta_rebound ~1.08, with 11.0 cm bump travel keeping tyres/tracks planted over ruts & bumps!
+    const float probe_y = wr_s + 0.110f;  // 0.4755 m (rest_len 0.175 - sag 0.065 = 0.110 clearance)
+    bp.collision.add_probe({ 0.785f * S, probe_y,  0.625f * S}, 0.175f, 123700.0f, 17100.0f, wr_s, 0);
+    bp.collision.add_probe({-0.785f * S, probe_y,  0.625f * S}, 0.175f, 123700.0f, 17100.0f, wr_s, 1);
+    bp.collision.add_probe({ 0.785f * S, probe_y, -0.625f * S}, 0.175f,  98900.0f, 13700.0f, wr_s, 2);
+    bp.collision.add_probe({-0.785f * S, probe_y, -0.625f * S}, 0.175f,  98900.0f, 13700.0f, wr_s, 3);
     bp.collision.flood_box = {sv(0.0f, 1.22f, -1.07f), sv(0.38f, 0.22f, 0.30f), true};
 
     // 4 Chain hooks scaled cleanly with kS70Scale

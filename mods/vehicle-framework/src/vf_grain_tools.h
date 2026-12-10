@@ -453,34 +453,131 @@ inline void consume_vehicle_grain_forces_core(
     }
     io_bucket_load_m3 = clampf(io_grain.bucket_load_kg / density, 0.0f, cap_m3);
 
-    // Bounded horizontal + dynamic vertical grain resistance across all active vehicle grain tools.
-    // Subtract static payload gravity (-bucket_load_kg * g) so payload weight is never double-counted.
-    Vec3 total_f{};
-    if (forces && io_grain.grain_tool_start < io_grain.grain_tool_end) {
+    // Isolate bucket shell dig drag from undercarriage rolling drag in loose dirt:
+    //  - Bucket shell panels [bucket_grain_start, bucket_grain_end): full tactile dig drag (0.38*W horiz, +/-0.25*W vert),
+    //    subtracting static payload gravity (-bucket_load_kg * g) so payload weight is never double-counted.
+    //  - Undercarriage / chassis tools [bucket_grain_end, grain_tool_end): bounded loose-dirt rolling drag
+    //    (0.06*W horiz, [-0.05*W, 0.0] vert) so driving through spilled dirt piles never bogs or buoys the chassis.
+    Vec3 body_f{};
+    if (forces && io_grain.bucket_grain_end < io_grain.grain_tool_end) {
+        const uint32_t start = io_grain.bucket_grain_end;
         const uint32_t end = (io_grain.grain_tool_end < force_count) ? io_grain.grain_tool_end : force_count;
-        for (uint32_t i = io_grain.grain_tool_start; i < end; ++i) {
+        for (uint32_t i = start; i < end; ++i) {
             if (isfinite_f(forces[i].fx) && isfinite_f(forces[i].fy) && isfinite_f(forces[i].fz)) {
-                total_f.x += forces[i].fx;
-                total_f.y += forces[i].fy;
-                total_f.z += forces[i].fz;
+                body_f.x += forces[i].fx;
+                body_f.y += forces[i].fy;
+                body_f.z += forces[i].fz;
             }
         }
     }
+
     const float veh_weight_n = maxf(250.0f, base_mass_kg) * 9.81f;
-    const float max_horiz_n = veh_weight_n * 0.38f;
-    const float max_vert_n = veh_weight_n * 0.25f;
-    Vec3 target_drag{total_f.x, total_f.y + io_grain.bucket_load_kg * 9.81f, total_f.z};
-    const float h_mag = sqrtf_fast(target_drag.x * target_drag.x + target_drag.z * target_drag.z);
-    if (h_mag > max_horiz_n && h_mag > 1e-4f) {
-        const float sc = max_horiz_n / h_mag;
-        target_drag.x *= sc;
-        target_drag.z *= sc;
+    const float max_bkt_horiz_n = veh_weight_n * 0.38f;
+    const float max_bkt_vert_n = veh_weight_n * 0.25f;
+    Vec3 clamped_bucket{bucket_f.x, bucket_f.y + io_grain.bucket_load_kg * 9.81f, bucket_f.z};
+    const float bh_mag = sqrtf_fast(clamped_bucket.x * clamped_bucket.x + clamped_bucket.z * clamped_bucket.z);
+    if (bh_mag > max_bkt_horiz_n && bh_mag > 1e-4f) {
+        const float sc = max_bkt_horiz_n / bh_mag;
+        clamped_bucket.x *= sc;
+        clamped_bucket.z *= sc;
     }
-    target_drag.y = clampf(target_drag.y, -max_vert_n, max_vert_n);
+    clamped_bucket.y = clampf(clamped_bucket.y, -max_bkt_vert_n, max_bkt_vert_n);
+
+    const float max_body_horiz_n = veh_weight_n * 0.06f;
+    const float max_body_down_n = veh_weight_n * 0.05f;
+    Vec3 clamped_body{body_f.x, body_f.y, body_f.z};
+    const float yh_mag = sqrtf_fast(clamped_body.x * clamped_body.x + clamped_body.z * clamped_body.z);
+    if (yh_mag > max_body_horiz_n && yh_mag > 1e-4f) {
+        const float sc = max_body_horiz_n / yh_mag;
+        clamped_body.x *= sc;
+        clamped_body.z *= sc;
+    }
+    clamped_body.y = clampf(clamped_body.y, -max_body_down_n, 0.0f);
+
+    const Vec3 target_drag = clamped_bucket + clamped_body;
 
     io_grain.grain_drag_force_world.x = exp_smooth(io_grain.grain_drag_force_world.x, target_drag.x, 12.0f, sdt);
     io_grain.grain_drag_force_world.y = exp_smooth(io_grain.grain_drag_force_world.y, target_drag.y, 12.0f, sdt);
     io_grain.grain_drag_force_world.z = exp_smooth(io_grain.grain_drag_force_world.z, target_drag.z, 12.0f, sdt);
+}
+
+/* Shared cutting-edge lip & heel terrain sample used identically by 3D grain excavation,
+ * legacy heightfield dig fallback, and dynamic Jolt bucket cutting-mode gating. */
+struct CuttingEdgeTerrainSample {
+    bool valid = false;
+    Vec3d lip_w{};
+    Vec3d heel_w{};
+    Vec3 bucket_fwd_w{};
+    Vec3 bucket_left_w{};
+    Vec3 bucket_up_w{};
+    float gy_lip = 0.0f;
+    float gy_heel = 0.0f;
+    float bkt_pitch = 0.0f;
+    float bkt_pitch_rel = 0.0f;
+    float lip_pen = 0.0f;
+    float heel_pen = 0.0f;
+};
+
+inline CuttingEdgeTerrainSample sample_cutting_edge_terrain(
+    const VehicleBlueprint& bp,
+    const ArrangementPose& pose,
+    const Vec3d& veh_pos,
+    const Mat3& basis,
+    TerrainHeightFn terrain_fn,
+    void* terrain_ctx
+) {
+    CuttingEdgeTerrainSample out{};
+    const auto& ce = bp.collision.cutting_edge;
+    if (!terrain_fn || !ce.enabled || ce.parent_part_idx < 0) return out;
+    const uint32_t bpid = static_cast<uint32_t>(ce.parent_part_idx);
+    if (bpid >= bp.arrangement.part_count || bpid >= kMaxPartsPerVehicle) return out;
+    if (pose.visible[bpid] == 0u) return out;
+    if (ce.required_module_bit != 0u && (pose.module_mask & ce.required_module_bit) == 0u) return out;
+
+    const Vec3 lip_v = pose.point_in_vehicle_space(bpid, ce.lip_center_local);
+    const Vec3 heel_v = pose.point_in_vehicle_space(bpid, ce.heel_center_local);
+    const Vec3 lip_r_w = basis.mul(lip_v);
+    const Vec3 heel_r_w = basis.mul(heel_v);
+
+    out.lip_w = {
+        veh_pos.x + static_cast<double>(lip_r_w.x),
+        veh_pos.y + static_cast<double>(lip_r_w.y),
+        veh_pos.z + static_cast<double>(lip_r_w.z),
+    };
+    out.heel_w = {
+        veh_pos.x + static_cast<double>(heel_r_w.x),
+        veh_pos.y + static_cast<double>(heel_r_w.y),
+        veh_pos.z + static_cast<double>(heel_r_w.z),
+    };
+
+    out.bucket_fwd_w = normalize_or(basis.mul(lip_v - heel_v), basis.forward());
+    out.bucket_left_w = normalize_or(basis.mul(pose.dir_in_vehicle_space(bpid, {1.0f, 0.0f, 0.0f})), basis.right());
+    // Canonical right-handed frame (+X left, +Y up, +Z forward): cross(+Z fwd, +X left) = +Y up
+    out.bucket_up_w = normalize_or(cross(out.bucket_fwd_w, out.bucket_left_w), basis.up());
+
+    const float f_horiz = sqrtf_fast(out.bucket_fwd_w.x * out.bucket_fwd_w.x + out.bucket_fwd_w.z * out.bucket_fwd_w.z);
+    out.bkt_pitch = -atan2f_fast(out.bucket_fwd_w.y, maxf(f_horiz, 1e-4f));
+
+    const float gy_lip_c = terrain_fn(out.lip_w.x, out.lip_w.z, static_cast<float>(out.lip_w.y) + 0.5f, terrain_ctx);
+    if (!isfinite_f(gy_lip_c)) return out;
+    float gy_heel_c = terrain_fn(out.heel_w.x, out.heel_w.z, static_cast<float>(out.heel_w.y) + 0.5f, terrain_ctx);
+    if (!isfinite_f(gy_heel_c)) gy_heel_c = gy_lip_c;
+
+    const float dx_lh = static_cast<float>(out.lip_w.x - out.heel_w.x);
+    const float dz_lh = static_cast<float>(out.lip_w.z - out.heel_w.z);
+    const float horiz_lh = sqrtf_fast(dx_lh * dx_lh + dz_lh * dz_lh);
+    // Same sign convention as bkt_pitch: +ve when terrain drops from heel to lip (downhill), -ve when uphill
+    const float terrain_slope_pitch = (horiz_lh > 0.05f)
+        ? -atan2f_fast(gy_lip_c - gy_heel_c, horiz_lh)
+        : 0.0f;
+
+    out.gy_lip = gy_lip_c;
+    out.gy_heel = gy_heel_c;
+    out.bkt_pitch_rel = out.bkt_pitch - terrain_slope_pitch;
+    out.lip_pen = gy_lip_c - static_cast<float>(out.lip_w.y);
+    out.heel_pen = gy_heel_c - static_cast<float>(out.heel_w.y);
+    out.valid = true;
+    return out;
 }
 
 /* Fixed 60 Hz 7-point soil cutting -> real 3D physical grain spawning into the hollow bucket cavity.
@@ -523,17 +620,20 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
     const Mat3 basis = quat_to_mat3(veh_rot);
     const Vec3 com_w = basis.mul(com_local);
 
-    const Vec3 lip_v = pose.point_in_vehicle_space(bpid, ce.lip_center_local);
-    const Vec3 heel_v = pose.point_in_vehicle_space(bpid, ce.heel_center_local);
-    const Vec3 bucket_fwd_w = normalize_or(basis.mul(lip_v - heel_v), basis.forward());
-    const Vec3 bucket_left_w = normalize_or(basis.mul(pose.dir_in_vehicle_space(bpid, {1.0f, 0.0f, 0.0f})), basis.right());
-    // Canonical right-handed frame (+X left, +Y up, +Z forward): cross(+Z fwd, +X left) = +Y up
-    const Vec3 bucket_up_w = normalize_or(cross(bucket_fwd_w, bucket_left_w), basis.up());
+    const CuttingEdgeTerrainSample cs = sample_cutting_edge_terrain(
+        bp, pose, veh_pos, basis, terrain_fn, terrain_ctx
+    );
+    if (!cs.valid) return 0u;
+    const Vec3& bucket_fwd_w = cs.bucket_fwd_w;
+    const Vec3& bucket_left_w = cs.bucket_left_w;
+    const Vec3& bucket_up_w = cs.bucket_up_w;
+    const float bkt_pitch = cs.bkt_pitch;
+    const float bkt_pitch_rel = cs.bkt_pitch_rel;
+    const float lip_pen_c = cs.lip_pen;
+    const float heel_pen_c = cs.heel_pen;
 
-    const float f_horiz = sqrtf_fast(bucket_fwd_w.x * bucket_fwd_w.x + bucket_fwd_w.z * bucket_fwd_w.z);
-    const float bkt_pitch = -atan2f_fast(bucket_fwd_w.y, maxf(f_horiz, 1e-4f));
-
-    // Exact cutting-lip world velocity (rigid body + articulated boom/bucket rotation)
+    // Separate rigid-body lip travel from articulated boom/tilt arc velocity so raising/lowering the
+    // boom while stationary never masquerades as forward soil cutting!
     Vec3 lip_vp{};
     Vec3 lip_v_rel_v{};
     Vec3 lip_w_rel_v{};
@@ -543,17 +643,26 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
         ce.parent_part_idx, ce.lip_center_local, lip_vp, lip_v_rel_v, lip_w_rel_v
     );
     const Vec3 lip_r_w = basis.mul(lip_vp);
-    const Vec3 lip_vel_w = veh_vel + cross(veh_ang_vel, lip_r_w - com_w) + basis.mul(lip_v_rel_v);
+    const Vec3 lip_rigid_vel_w = veh_vel + cross(veh_ang_vel, lip_r_w - com_w);
+    const Vec3 lip_vel_w = lip_rigid_vel_w + basis.mul(lip_v_rel_v);
 
-    const float v_lip_fwd = dot(lip_vel_w, bucket_fwd_w);
-    const float v_lip_down = -lip_vel_w.y;
-    const float v_veh_fwd = dot(veh_vel, basis.forward());
+    const Vec3 veh_fwd_w = basis.forward();
+    const Vec3 bucket_fwd_horiz = normalize_or(
+        {bucket_fwd_w.x, 0.0f, bucket_fwd_w.z},
+        normalize_or({veh_fwd_w.x, 0.0f, veh_fwd_w.z}, {0.0f, 0.0f, 1.0f})
+    );
+    const float v_rigid_lip_fwd = dot(lip_rigid_vel_w, bucket_fwd_horiz);
+    const float v_lip_up = lip_vel_w.y;
+    const float v_veh_fwd = dot(veh_vel, veh_fwd_w);
 
-    const bool scooping = (bkt_pitch >= -0.45f && bkt_pitch <= 0.62f)
-        && (v_lip_fwd > 0.08f || v_veh_fwd > 0.10f || v_lip_down > 0.08f);
+    const bool digging_angle = (bkt_pitch_rel >= -0.06f && bkt_pitch_rel <= 0.55f)
+        && (bkt_pitch >= -0.35f && bkt_pitch <= 0.70f);
+    const bool edge_leads_heel = (lip_pen_c >= heel_pen_c - 0.025f);
+    const bool scooping = digging_angle && edge_leads_heel
+        && (v_veh_fwd > 0.10f) && (v_rigid_lip_fwd > 0.08f) && (v_lip_up < 0.22f);
     const bool backdrag = !scooping
-        && (bkt_pitch >= -0.08f && bkt_pitch <= 1.05f)
-        && (v_veh_fwd < -0.10f || v_lip_fwd < -0.10f);
+        && (bkt_pitch_rel >= 0.12f && bkt_pitch_rel <= 1.05f)
+        && (v_veh_fwd < -0.10f) && (v_rigid_lip_fwd < -0.08f) && (v_lip_up < 0.22f);
     if (!scooping && !backdrag) return 0u;
 
     const float hw = maxf(0.12f, ce.half_width_m * 0.96f); // Spacing <= 0.25 m across 1.62 m S70 lip

@@ -363,12 +363,16 @@ inline bool sample_station_surface_contact(
 ) {
     out_hit = SurfaceContactHit{};
     float best_dist = max_ray_len + 1.0f;
+    bool has_center_hit = false;
+    float center_raw_d = max_ray_len;
 
-    auto eval_single_ray = [&](const Vec3d& org, float len_bias) {
+    auto eval_single_ray = [&](const Vec3d& org, float len_bias, bool is_arc_feeler) {
         SurfaceContactHit jhit{};
         if (surface_fn && surface_fn(org, ray_down, max_ray_len, ignore_body_a, ignore_body_b, jhit, surface_ctx) && jhit.hit) {
+            const bool wall_too_tall = is_arc_feeler && has_center_hit
+                && ((center_raw_d - jhit.dist_m) > wheel_radius_m * 0.92f);
             const float eff_d = jhit.dist_m + len_bias;
-            if (eff_d < best_dist && jhit.hit_normal.y > 0.25f && dot(jhit.hit_normal, ray_down) < -0.15f) {
+            if (!wall_too_tall && eff_d < best_dist && jhit.hit_normal.y > 0.25f && dot(jhit.hit_normal, ray_down) < -0.15f) {
                 best_dist = eff_d;
                 out_hit = jhit;
                 out_hit.dist_m = maxf(0.0f, eff_d);
@@ -405,8 +409,10 @@ inline bool sample_station_surface_contact(
             }
             if (valid_hf) {
                 const float td = t;
+                const bool wall_too_tall = is_arc_feeler && has_center_hit
+                    && ((center_raw_d - td) > wheel_radius_m * 0.92f);
                 const float eff_d = td + len_bias;
-                if (td >= -0.35f && td <= max_ray_len && eff_d < best_dist) {
+                if (!wall_too_tall && td >= -0.35f && td <= max_ray_len && eff_d < best_dist) {
                     const float t_hit = maxf(0.0f, td);
                     tx = org.x + static_cast<double>(ray_down.x * t_hit);
                     tz = org.z + static_cast<double>(ray_down.z * t_hit);
@@ -438,9 +444,13 @@ inline bool sample_station_surface_contact(
     };
 
     // Center ray (exact hub centerline)
-    eval_single_ray(ray_origin, 0.0f);
+    eval_single_ray(ray_origin, 0.0f, false);
+    if (out_hit.hit) {
+        has_center_hit = true;
+        center_raw_d = best_dist;
+    }
 
-    // Optional front/rear circular tyre-arc feelers so wheels climb curbs, rocks, and ramp lips smoothly
+    // Optional front/rear circular tyre-arc feelers so wheels/tracks climb curbs, berms, and ramp lips smoothly
     if (use_patch_feeler && wheel_radius_m > 0.12f) {
         const float dx_arc = wheel_radius_m * 0.42f;
         // Circle sagitta: r - sqrt(r^2 - dx^2) = r * (1 - sqrt(1 - 0.42^2)) ~= 0.0925 * r
@@ -455,8 +465,25 @@ inline bool sample_station_surface_contact(
             ray_origin.y - static_cast<double>(veh_fwd.y * dx_arc),
             ray_origin.z - static_cast<double>(veh_fwd.z * dx_arc),
         };
-        eval_single_ray(fwd_org, arc_bias);
-        eval_single_ray(back_org, arc_bias);
+        eval_single_ray(fwd_org, arc_bias, true);
+        eval_single_ray(back_org, arc_bias, true);
+
+        // 2nd outer circular-arc climber feeler at 0.72*r (sagitta r*(1 - sqrt(1 - 0.72^2)) ~= 0.3060*r):
+        // smoothly climbs 12-35 cm terrain steps & berms forward/reverse with zero effect on flat ground.
+        const float dx_arc2 = wheel_radius_m * 0.72f;
+        const float arc_bias2 = wheel_radius_m * 0.3060f;
+        const Vec3d fwd_org2{
+            ray_origin.x + static_cast<double>(veh_fwd.x * dx_arc2),
+            ray_origin.y + static_cast<double>(veh_fwd.y * dx_arc2),
+            ray_origin.z + static_cast<double>(veh_fwd.z * dx_arc2),
+        };
+        const Vec3d back_org2{
+            ray_origin.x - static_cast<double>(veh_fwd.x * dx_arc2),
+            ray_origin.y - static_cast<double>(veh_fwd.y * dx_arc2),
+            ray_origin.z - static_cast<double>(veh_fwd.z * dx_arc2),
+        };
+        eval_single_ray(fwd_org2, arc_bias2, true);
+        eval_single_ray(back_org2, arc_bias2, true);
     }
 
     // Optional inner/outer lateral pad feelers for wide crawler tracks (straddles trench edges cleanly)
@@ -473,8 +500,8 @@ inline bool sample_station_surface_contact(
             ray_origin.z - static_cast<double>(veh_right.z * lat_off),
         };
         // Tiny 4 mm tie-break bias keeps center ray authoritative on flat ground while pad edges catch trench lips
-        eval_single_ray(left_org, 0.004f);
-        eval_single_ray(right_org, 0.004f);
+        eval_single_ray(left_org, 0.004f, false);
+        eval_single_ray(right_org, 0.004f, false);
     }
 
     return out_hit.hit;
@@ -814,6 +841,33 @@ inline DynamicVehicleStepResult step_dynamic_vehicle_impulses(
                 const float eff_m = compute_effective_mass_along(r_com, {0.0f, 1.0f, 0.0f}, basis, inv_mass, inv_inertia_local);
                 const float j_raw = (pen * 9000.0f - pt_vel.y * 950.0f) * dt;
                 const float j_i = clampf(j_raw, 0.0f, minf(veh_weight_n * 0.20f * dt, eff_m * (maxf(-pt_vel.y, 0.0f) + 9.81f * dt)));
+                sum_tool_jn += j_i;
+                tool_imp_f.y += j_i;
+                tool_imp_t += cross(r_com * 0.55f, {0.0f, j_i, 0.0f});
+            }
+        }
+        // 2 rear heel support points mirror vf_collision.h so cutting-mode buckets penetrate soil 2-6 cm cleanly
+        // without ever letting the bucket floor/heel sink through terrain while jolt_boom_cutting_mode == 1u.
+        static constexpr float kHeelFrac[2] = {-0.75f, 0.75f};
+        for (int k = 0; k < 2; ++k) {
+            const Vec3 p_loc{
+                col.cutting_edge.heel_center_local.x + kHeelFrac[k] * hw,
+                col.cutting_edge.heel_center_local.y,
+                col.cutting_edge.heel_center_local.z,
+            };
+            const Vec3 r_w = basis.mul(pose.point_in_vehicle_space(bpid, p_loc));
+            const Vec3 r_com = r_w - com_w;
+            const double wx = pos.x + r_w.x;
+            const double wy = pos.y + r_w.y;
+            const double wz = pos.z + r_w.z;
+            const float gy = terrain_fn(wx, wz, static_cast<float>(wy) + 0.5f, world_ctx);
+            if (!isfinite_f(gy)) continue;
+            const float pen = gy - static_cast<float>(wy);
+            if (pen > 0.0f) {
+                const Vec3 pt_vel = vel + cross(ang_vel, r_com);
+                const float eff_m = compute_effective_mass_along(r_com, {0.0f, 1.0f, 0.0f}, basis, inv_mass, inv_inertia_local);
+                const float j_raw = (pen * 14000.0f - pt_vel.y * 1600.0f) * dt;
+                const float j_i = clampf(j_raw, 0.0f, minf(veh_weight_n * 0.30f * dt, eff_m * (maxf(-pt_vel.y, 0.0f) + 9.81f * dt)));
                 sum_tool_jn += j_i;
                 tool_imp_f.y += j_i;
                 tool_imp_t += cross(r_com * 0.55f, {0.0f, j_i, 0.0f});

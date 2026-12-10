@@ -47,6 +47,7 @@ constexpr float kTrackPitchRadius     =  0.528f; /* Bottom run y = 0.104 m (grou
 constexpr float kRoadRollerY          =  0.305f;
 constexpr float kRoadRollerRadius     =  0.155f;
 constexpr float kRoadRollerZ[5]       = {-0.800f, -0.400f, 0.000f, 0.400f, 0.800f};
+constexpr float kTrackProbeZ[5]       = { 1.440f,  0.720f, 0.000f, -0.720f, -1.440f}; /* Full idler-to-sprocket ground footprint */
 constexpr float kRetRollerY           =  0.995f;
 constexpr float kRetRollerRadius      =  0.115f;
 constexpr float kRetRollerZ[2]        = {-0.720f, 0.720f};
@@ -739,12 +740,16 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_cdrm_l), AnimKind::Spin, AnimSignal::ConveyorSpeed, {0.0f, 0.0f, 1.0f}, -inv_cnv_r);
     bp.anim_rig.add_channel(static_cast<uint32_t>(p_cdrm_r), AnimKind::Spin, AnimSignal::ConveyorSpeed, {0.0f, 0.0f, 1.0f}, -inv_cnv_r);
 
-    // Solid Jolt Compound (8 shapes) + Walkable Decks (7) + Boarding Trigger (1) = 16 <= 24 shapes
+    // Solid Jolt Compound (10 shapes) + Walkable Decks (7) + Boarding Trigger (1) = 18 <= 24 shapes
     bp.collision.bounding_radius_m = 5.60f;
-    bp.collision.min_hull_bottom_y = 0.14f;
-    // Track colliders clamped >= 0.14 m so 10 road-roller probes carry 24t smoothly at Y = 0.000 m without double bounce
-    bp.collision.add_box("track_l",        p_root, { kTrackHalfSpanX, 0.632f,  0.000f}, {0.315f, 0.520f, 1.980f});
-    bp.collision.add_box("track_r",        p_root, {-kTrackHalfSpanX, 0.632f,  0.000f}, {0.315f, 0.520f, 1.980f});
+    bp.collision.min_hull_bottom_y = 0.22f;
+    // 2-tier stadium-matched track hull:
+    //   - Lower core track_l/r (Y in [0.240, 1.120], Z in [-1.440, +1.440]) stays inside outer probes & climber feelers
+    //   - Upper full-length track_upper_l/r (Y in [0.450, 1.150], Z in [-1.980, +1.980]) solidly blocks >= 45 cm barriers
+    bp.collision.add_box("track_l",        p_root, { kTrackHalfSpanX, 0.680f,  0.000f}, {0.315f, 0.440f, 1.440f});
+    bp.collision.add_box("track_r",        p_root, {-kTrackHalfSpanX, 0.680f,  0.000f}, {0.315f, 0.440f, 1.440f});
+    bp.collision.add_box("track_upper_l",  p_root, { kTrackHalfSpanX, 0.800f,  0.000f}, {0.315f, 0.350f, 1.980f});
+    bp.collision.add_box("track_upper_r",  p_root, {-kTrackHalfSpanX, 0.800f,  0.000f}, {0.315f, 0.350f, 1.980f});
     bp.collision.add_box("chassis_frame",  p_root, { 0.000f,          1.240f,  0.060f}, {0.740f, 0.360f, 2.240f});
     bp.collision.add_box("engine_hood",    p_root, { 0.000f,          1.960f,  1.340f}, {1.020f, 0.380f, 0.960f});
     bp.collision.add_box("hydraulic_tank", p_root, {-0.620f,          1.842f, -0.510f}, {0.430f, 0.270f, 0.830f});
@@ -764,16 +769,16 @@ inline void init_tx240_trencher_blueprint(VehicleBlueprint& bp) {
     // Boarding trigger volume around left cab ladder & door
     bp.collision.add_trigger("board_zone", p_root, {0.850f, 1.600f, -0.250f}, {1.850f, 1.600f, 2.250f});
 
-    // 10 Ground Suspension Probes (5x2 at all 5 kRoadRollerZ stations, front-to-rear):
-    // CoG-balanced linear weights (sum(k_i * z_i) / sum(k_i) == +0.200 m == com_local.z => 0.00 deg static pitch!),
+    // 10 Ground Suspension Probes (5x2 spanning full idler-to-sprocket footprint +/-1.440 m, front-to-rear):
+    // CoG-balanced linear weights (sum(k_i * z_i) / sum(k_i) ~= +0.200 m == com_local.z => 0.00 deg static pitch!),
     // total sum(k_i) = 3,924,000 N/m => exact 0.060 m static sag at rest_len = 0.160 m, probe_y = 0.628 m -> Y = 0.000 m flush!
     constexpr float kProbeY = kTrackPitchRadius + 0.100f;
     constexpr float kRestL  = 0.160f;
     static constexpr float kProbeZ[5] = {
-        kRoadRollerZ[4], kRoadRollerZ[3], kRoadRollerZ[2], kRoadRollerZ[1], kRoadRollerZ[0]
+        kTrackProbeZ[0], kTrackProbeZ[1], kTrackProbeZ[2], kTrackProbeZ[3], kTrackProbeZ[4]
     };
-    static constexpr float kProbeK[5] = {588600.0f, 490500.0f, 392400.0f, 294300.0f, 196200.0f};
-    static constexpr float kProbeC[5] = { 82860.0f,  69050.0f,  55240.0f,  41430.0f,  27620.0f};
+    static constexpr float kProbeK[5] = {501641.0f, 447021.0f, 392400.0f, 337779.0f, 283159.0f};
+    static constexpr float kProbeC[5] = { 70618.0f,  62929.0f,  55240.0f,  47551.0f,  39862.0f};
     for (int i = 0; i < 5; ++i) {
         bp.collision.add_probe({ kTrackHalfSpanX, kProbeY, kProbeZ[i]}, kRestL, kProbeK[i], kProbeC[i], kTrackPitchRadius, static_cast<int8_t>(i * 2));
         bp.collision.add_probe({-kTrackHalfSpanX, kProbeY, kProbeZ[i]}, kRestL, kProbeK[i], kProbeC[i], kTrackPitchRadius, static_cast<int8_t>(i * 2 + 1));

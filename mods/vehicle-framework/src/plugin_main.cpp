@@ -1757,7 +1757,7 @@ uint32_t spawn_jolt_dynamic_body(void* physics, void* shape, const dt_vf::Vec3d&
     *reinterpret_cast<uint64_t*>(bcs.data + 0x70) = 0x0000010000003F02ull; // Dynamic(2), AllowedDOFs(0x3F), UseManifoldReduction(1)
     bcs.data[0x78] = 1u;                                       // mEnhancedInternalEdgeRemoval (smooth heightfield/mesh seams)
     // Byte +0x79 (mAllowSleeping) kept 0 so suspension & slope-hold impulses stay continuously responsive
-    reinterpret_cast<float*>(bcs.data + 0x7C)[0] = 0.20f;      // mFriction (matches vanilla Dirt Town chassis 0.20)
+    reinterpret_cast<float*>(bcs.data + 0x7C)[0] = 0.14f;      // mFriction (glides cleanly over rut bellies while walls/rocks collide normally)
     reinterpret_cast<float*>(bcs.data + 0x80)[0] = 0.0f;       // mRestitution
     reinterpret_cast<float*>(bcs.data + 0x84)[0] = 0.05f;      // mLinearDamping
     reinterpret_cast<float*>(bcs.data + 0x88)[0] = 0.25f;      // mAngularDamping
@@ -7544,6 +7544,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_vf.terrain_dig_fn = &live_terrain_dig_cb;
     g_vf.terrain_deposit_fn = &live_terrain_deposit_cb;
     g_vf.terrain_edit_ctx = nullptr;
+    g_vf.terrain_mat_query_fn = &live_terrain_mat_query_cb;
+    g_vf.terrain_mat_query_ctx = nullptr;
     g_vf.host_economy_fn = &live_host_economy_charge_cb;
     g_vf.host_economy_ctx = nullptr;
     g_vf_renderer.renderer_tail_delta = g_build->renderer_tail_delta;
