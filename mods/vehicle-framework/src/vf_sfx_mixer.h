@@ -847,6 +847,27 @@ struct VehicleSfxMixer {
         return false;
     }
 
+    /* Accumulate unquantized spatial SFX into caller-provided stereo float buffers (`io_l`, `io_r`)
+     * so Vehicle Framework can mix engine synthesis + spatial SFX together in float and apply ONE
+     * soft limiter & PCM16 quantization pass onto its single unified SDL3 AudioStream. */
+    void add_float_stereo(float* io_l, float* io_r, uint32_t frames) {
+        if (!io_l || !io_r || frames == 0u) return;
+        if (output_muted) {
+            current_master_gain = 0.0f;
+            return;
+        }
+        for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].prepare_block();
+        for (uint32_t i = 0u; i < frames; ++i) {
+            current_master_gain += (target_master_gain - current_master_gain) * 0.006f;
+            float mix_l = 0.0f;
+            float mix_r = 0.0f;
+            for (uint32_t l = 0u; l < LOOP_COUNT; ++l) loops[l].step_stereo(mix_l, mix_r);
+            for (uint32_t o = 0u; o < kMaxOneShots; ++o) oneshots[o].step_stereo(mix_l, mix_r);
+            io_l[i] += mix_l * current_master_gain;
+            io_r[i] += mix_r * current_master_gain;
+        }
+    }
+
     void render_pcm16_stereo(int16_t* out_lr, uint32_t frames) {
         if (!out_lr || frames == 0u) return;
         if (output_muted) {

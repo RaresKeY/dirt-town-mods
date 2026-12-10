@@ -776,6 +776,35 @@ int main() {
         std::printf("[PASS] Click-free rapid 3D panning, voice fade-out, ContactKind swap & limiter retriggers verified\n");
     }
 
+    // 17) Verify init_custom_only_pool() & mix_float_stereo() parity for embedded Vehicle Framework mixing
+    {
+        static dt_eng_mod::EngineVoicePool cust{};
+        cust.init_custom_only_pool();
+        assert(cust.profile_count == 0u);
+        assert(cust.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY);
+        assert(cust.register_custom_profile("cust_v8", "dir", custom_cfg, &pool.profiles[6].bank));
+        assert(cust.profile_count == 1u);
+        uint32_t hc = cust.acquire_voice("cust_v8");
+        assert(hc != 0u);
+        DtEngineVoiceInput ci{};
+        ci.dt = 1.0f / 60.0f; ci.throttle = 0.70f; ci.gear_mode = 2u; ci.running_hint = 1u; ci.active = 1u;
+        ci.override_speed_mps = -1.0f; ci.world_pos[0] = 4.0f;
+        for (int k = 0; k < 25; ++k) cust.update_voice(hc, ci);
+        float fl[1024]{}, fr[1024]{};
+        assert(cust.mix_float_stereo(fl, fr, 1024u));
+        float fpk = 0.0f;
+        for (uint32_t f = 0u; f < 1024u; ++f) {
+            assert(std::isfinite(fl[f]) && std::isfinite(fr[f]));
+            fpk = std::max(fpk, std::max(std::fabs(fl[f]), std::fabs(fr[f])));
+        }
+        assert(fpk > 0.005f && fpk < 2.0f);
+        cust.runtime_muted = true;
+        assert(!cust.mix_float_stereo(fl, fr, 1024u));
+        for (uint32_t f = 0u; f < 1024u; ++f) assert(fl[f] == 0.0f && fr[f] == 0.0f);
+        cust.release_voice(hc);
+        std::printf("[PASS] Custom-only pool & mix_float_stereo verified (peak=%.4f)\n", fpk);
+    }
+
     std::printf("ALL ENGINE SOUNDS MOD UNIT & 40-VOICE STEREO STRESS TESTS PASSED! (mix_peak=%d dist35m_peak=%d)\n", peak, dist_peak);
     return 0;
 }

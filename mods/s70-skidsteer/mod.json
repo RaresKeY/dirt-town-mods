@@ -65,9 +65,7 @@
   "requires": [
     "vehicle-framework"
   ],
-  "recommended": [
-    "engine-sounds"
-  ],
+  "recommended": [],
   "conflicts": [],
   "providers": [],
   "media": {

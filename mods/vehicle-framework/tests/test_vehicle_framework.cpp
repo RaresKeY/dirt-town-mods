@@ -14,7 +14,7 @@
 //  10. Vanilla <-> Modded VFSV v2 sidecar round-trip (worst-case 32-veh/512-owned sizing, elevated pad vs 25m deep pit,
 //      cross-save ownership reset, pose.visible sync, NaN/duplicate-UID/non-NUL corruption atomic rejection)
 
-#include "../../engine-sounds/src/engine_voice_pool.h"
+#include "../src/engine_voice_pool.h"
 #define VF_NO_EMBEDDED_SHADERS 1
 #include "../src/vf_avatar_safety.h"
 #include "../src/vf_camera.h"
@@ -1806,7 +1806,7 @@ int main() {
         // Load shared undercarriage WAVs into g_test_audio_pool so full end-to-end clip routing is verified
         static std::vector<std::vector<uint8_t>> under_storage;
         auto load_under = [&](const char* rel, dt_eng::ContactKind kind) {
-            std::ifstream f(std::string("../engine-sounds/") + rel, std::ios::binary);
+            std::ifstream f(rel, std::ios::binary);
             assert(f.is_open());
             under_storage.emplace_back((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             dt_audio::WavClip clip{};
@@ -2881,6 +2881,171 @@ int main() {
         assert(w_rev < 0.05f || w_rev > 9.95f);
 
         std::printf("[PASS] Vehicle Framework 2.0 Jolt Dynamic Chassis, Ackermann, S70 22-Link Tracks, Bridge & Spline Interp\n");
+    }
+
+    // 33) Embedded VF Engine Synth (Zero external engine-sounds), Pack-Owned Baja utv_turbo_i3,
+    //     Dual Local+External Bridge Routing & Single-Stream Engine+SFX Float Mix!
+    {
+        // 33a. Verify Baja Buggy's buggy_audio.toml points to its own self-contained utv_turbo_i3 WAV bank
+        {
+            std::ifstream tf("../baja-buggy/assets/audio/buggy_audio.toml", std::ios::binary);
+            assert(tf.is_open());
+            std::string tstr((std::istreambuf_iterator<char>(tf)), std::istreambuf_iterator<char>());
+            dt_vf::VfPackAudioConfig bcfg{};
+            assert(dt_vf::parse_pack_audio_toml(tstr.data(), tstr.size(), bcfg));
+            assert(std::strcmp(bcfg.vehicle_id, "dt_buggy_maverick") == 0);
+            assert(std::strcmp(bcfg.engine_profile_id, "utv_turbo_i3") == 0);
+            assert(std::strcmp(bcfg.engine_bank_dir, "assets/audio/banks/utv_turbo_i3") == 0);
+            assert(bcfg.contact_kind == DT_ENG_CONTACT_OFFROAD_TIRES);
+            assert(bcfg.engine_cfg.drivetrain_kind == DT_ENG_DT_CVT);
+            assert(std::fabs(bcfg.engine_cfg.idle_rpm - 1150.0f) < 1.0f);
+            assert(std::fabs(bcfg.engine_cfg.redline_rpm - 8100.0f) < 1.0f);
+        }
+
+        // 33b. Standalone VF embedded custom-only engine pool (zero built-in stock profiles, zero external engine-sounds)
+        static dt_eng_mod::EngineVoicePool local_pool{};
+        local_pool.init_custom_only_pool();
+        assert(local_pool.profile_count == 0u);
+        assert(local_pool.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY);
+
+        // Load VF's own 5 shared undercarriage WAVs + pack-owned Baja utv_turbo_i3 & S70 skidsteer_diesel_i4 banks
+        static std::vector<std::vector<uint8_t>> emb_storage;
+        auto load_wav = [&](const std::string& path, dt_audio::WavClip& dst) {
+            std::ifstream f(path, std::ios::binary);
+            assert(f.is_open());
+            emb_storage.emplace_back((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            assert(dt_audio::parse_pcm16_wav(emb_storage.back().data(),
+                                             static_cast<uint32_t>(emb_storage.back().size()), dst));
+            assert(dst.samples != nullptr && dst.count > 0u);
+        };
+        auto load_bank = [&](const std::string& dir, dt_eng_mod::EngineWavBank& b) {
+            load_wav(dir + "/engine_idle_ext.wav", b.idle_ext);
+            load_wav(dir + "/engine_idle_cab.wav", b.idle_cab);
+            load_wav(dir + "/engine_mid_ext.wav", b.mid_ext);
+            load_wav(dir + "/engine_mid_cab.wav", b.mid_cab);
+            load_wav(dir + "/engine_high_ext.wav", b.high_ext);
+            load_wav(dir + "/engine_high_cab.wav", b.high_cab);
+            load_wav(dir + "/engine_overrun_ext.wav", b.overrun_ext);
+            load_wav(dir + "/engine_overrun_cab.wav", b.overrun_cab);
+            load_wav(dir + "/turbo_whine_ext.wav", b.turbo_ext);
+            load_wav(dir + "/turbo_whine_cab.wav", b.turbo_cab);
+            load_wav(dir + "/cvt_belt_ext.wav", b.cvt_ext);
+            load_wav(dir + "/cvt_belt_cab.wav", b.cvt_cab);
+            load_wav(dir + "/tire_gravel.wav", b.gravel);
+            load_wav(dir + "/engine_start.wav", b.start_shot);
+            load_wav(dir + "/engine_stop.wav", b.stop_shot);
+            load_wav(dir + "/turbo_bov.wav", b.bov_shot);
+            load_wav(dir + "/rev_limiter_pop.wav", b.limiter_shot);
+            b.loaded = true;
+        };
+
+        {
+            dt_audio::WavClip uc{};
+            load_wav("assets/audio/undercarriage/offroad_tires.wav", uc);
+            local_pool.set_undercarriage_clip(dt_eng::ContactKind::OffroadTires, uc);
+            load_wav("assets/audio/undercarriage/heavy_tires.wav", uc);
+            local_pool.set_undercarriage_clip(dt_eng::ContactKind::HeavyTires, uc);
+            load_wav("assets/audio/undercarriage/steel_tracks.wav", uc);
+            local_pool.set_undercarriage_clip(dt_eng::ContactKind::SteelTracks, uc);
+        }
+
+        dt_eng_mod::EngineWavBank baja_bank{}, skid_bank{}, tx_bank{};
+        load_bank("../baja-buggy/assets/audio/banks/utv_turbo_i3", baja_bank);
+        load_bank("../s70-skidsteer/assets/audio/banks/skidsteer_diesel_i4", skid_bank);
+        load_bank("../tx240-trencher/assets/audio/banks/tx240_diesel_i6", tx_bank);
+        assert(local_pool.register_custom_profile("utv_turbo_i3", "baja", dt_vf::kBajaUtvTurboI3Config, &baja_bank));
+        assert(local_pool.register_custom_profile("skidsteer_diesel_i4", "s70", dt_vf::kSkidSteerDieselI4Config, &skid_bank));
+        assert(local_pool.register_custom_profile("tx240_diesel_i6", "tx240", dt_vf::kTx240DieselI6Config, &tx_bank));
+        assert(local_pool.profile_count == 3u);
+
+        static DtEngineSoundsApi local_api{};
+        local_api.api_version = DT_ENGINE_SOUNDS_API_VERSION;
+        local_api.struct_size = sizeof(DtEngineSoundsApi);
+        local_api.acquire_voice = [](const char* id) { return local_pool.acquire_voice(id); };
+        local_api.release_voice = [](uint32_t h) { local_pool.release_voice(h); };
+        local_api.set_voice_profile = [](uint32_t h, const char* id) -> uint8_t { return local_pool.set_voice_profile(h, id) ? 1u : 0u; };
+        local_api.update_voice = [](uint32_t h, const DtEngineVoiceInput* in) { if (in) local_pool.update_voice(h, *in); };
+        local_api.trigger_oneshot = [](uint32_t h, uint32_t k, float s) { local_pool.trigger_oneshot(h, k, s); };
+        local_api.get_voice_telemetry = [](uint32_t h, DtEngineVoiceTelemetry* o) -> uint8_t { return (o && local_pool.get_voice_telemetry(h, *o)) ? 1u : 0u; };
+
+        // 33c. Dual-routing bridge: local_svc serves pack vehicles (svc = nullptr); optional ext svc serves stock banks
+        static dt_vf::VehicleFrameworkWorld emb_w{};
+        emb_w.init_defaults();
+        emb_w.audio.attach_local_service(&local_api);
+        emb_w.audio.attach_service(nullptr); // No standalone engine-sounds installed!
+        assert(emb_w.audio.available() && emb_w.audio.local_available());
+        emb_w.activate_vehicle_pack("dt_buggy_maverick");
+        emb_w.activate_vehicle_pack("dt_skidsteer_compact");
+        emb_w.activate_vehicle_pack("dt_trencher_tx240");
+        // Apply pack-owned engine_profile_id from *_audio.toml (matching svc_register_vehicle_pack -> load_pack_audio_toml)
+        const int32_t s70_bp = emb_w.find_blueprint_index("dt_skidsteer_compact");
+        const int32_t tx_bp  = emb_w.find_blueprint_index("dt_trencher_tx240");
+        assert(s70_bp >= 0 && tx_bp >= 0);
+        dt_vf::cstr_copy(emb_w.blueprints[s70_bp].engine_profile_id, sizeof(emb_w.blueprints[s70_bp].engine_profile_id), "skidsteer_diesel_i4");
+        dt_vf::cstr_copy(emb_w.blueprints[tx_bp].engine_profile_id, sizeof(emb_w.blueprints[tx_bp].engine_profile_id), "tx240_diesel_i6");
+
+        MockTerrain flat_emb{10.0f, 0.0f, -50.0f};
+        const uint32_t eb_u = emb_w.spawn_vehicle(0, "dt_buggy_maverick", {0.0, 10.1, 0.0}, 0.0f, true, false);
+        const uint32_t es_u = emb_w.spawn_vehicle(0, "dt_skidsteer_compact", {6.0, 10.1, 0.0}, 0.0f, true, false);
+        const uint32_t et_u = emb_w.spawn_vehicle(2, "dt_trencher_tx240", {14.0, 10.1, 0.0}, 0.0f, true, false);
+        assert(eb_u != 0u && es_u != 0u && et_u != 0u);
+        auto& eb_v = emb_w.vehicles[emb_w.find_vehicle_slot_by_uid(eb_u)];
+        auto& es_v = emb_w.vehicles[emb_w.find_vehicle_slot_by_uid(es_u)];
+        auto& et_v = emb_w.vehicles[emb_w.find_vehicle_slot_by_uid(et_u)];
+        assert(eb_v.audio_voice_handle != 0u && !dt_vf::VehicleAudioBridge::is_external_handle(eb_v.audio_voice_handle));
+        assert(es_v.audio_voice_handle != 0u && !dt_vf::VehicleAudioBridge::is_external_handle(es_v.audio_voice_handle));
+        assert(et_v.audio_voice_handle != 0u && !dt_vf::VehicleAudioBridge::is_external_handle(et_v.audio_voice_handle));
+        assert(local_pool.count_in_use_voices() == 3u);
+
+        assert(emb_w.enter_seat(es_u, 0, false));
+        eb_v.controls.throttle = 0.85f;
+        es_v.controls.throttle = 0.65f;
+        et_v.net_flags = 1u; // Remote TX240 engine running!
+        for (int f = 0; f < 45; ++f) emb_w.step_all(1.0f / 60.0f, mock_terrain_fn, mock_water_fn, &flat_emb);
+        assert(eb_v.current_rpm > 2400.0f && es_v.current_rpm > 1100.0f && et_v.current_rpm > 750.0f);
+        assert(emb_w.exit_seat(es_u, 0, false));
+
+        // Now attach optional external stock-bank fallback (g_test_eng_api) and verify unknown stock profile falls back!
+        emb_w.audio.attach_service(&g_test_eng_api);
+        const uint32_t h_local = emb_w.audio.acquire("utv_turbo_i3");
+        const uint32_t h_ext   = emb_w.audio.acquire("hauler_diesel");
+        assert(h_local != 0u && !dt_vf::VehicleAudioBridge::is_external_handle(h_local));
+        assert(h_ext != 0u && dt_vf::VehicleAudioBridge::is_external_handle(h_ext));
+        DtEngineVoiceTelemetry ext_tel{};
+        assert(emb_w.audio.read_telemetry(h_ext, ext_tel) && ext_tel.running == 1u);
+        uint32_t h_local_m = h_local, h_ext_m = h_ext;
+        emb_w.audio.release(h_local_m);
+        emb_w.audio.release(h_ext_m);
+        assert(h_local_m == 0u && h_ext_m == 0u);
+
+        // 33d. Single-stream float summation (EngineVoicePool::mix_float_stereo + VehicleSfxMixer::add_float_stereo)
+        static dt_vf_audio::VehicleSfxMixer sfx_mix{};
+        sfx_mix.set_master_volume(0.70f, false);
+        dt_audio::WavClip horn_c{};
+        load_wav("../baja-buggy/assets/audio/sfx/buggy/buggy_horn.wav", horn_c);
+        sfx_mix.buggy_loaded = true;
+        sfx_mix.buggy_clips[dt_vf_audio::BUGGY_HORN] = {horn_c.samples, horn_c.count, nullptr};
+        sfx_mix.trigger_buggy_oneshot(dt_vf_audio::BUGGY_HORN, 3.0f, false, 1.0f, 1.0f, 0.25f);
+
+        local_pool.set_listener_pose(0.0f, 10.5f, -4.0f, 0.0f, 1.0f / 60.0f);
+        float ml[1024]{}, mr[1024]{};
+        assert(local_pool.mix_float_stereo(ml, mr, 1024u));
+        sfx_mix.add_float_stereo(ml, mr, 1024u);
+        int comb_peak = 0;
+        for (uint32_t f = 0u; f < 1024u; ++f) {
+            assert(std::isfinite(ml[f]) && std::isfinite(mr[f]));
+            float xl = ml[f] / (1.0f + std::fabs(ml[f]) * 0.35f);
+            float xr = mr[f] / (1.0f + std::fabs(mr[f]) * 0.35f);
+            const int16_t pl = static_cast<int16_t>(dt_vf::clampf(xl, -0.98f, 0.98f) * 32767.0f);
+            const int16_t pr = static_cast<int16_t>(dt_vf::clampf(xr, -0.98f, 0.98f) * 32767.0f);
+            comb_peak = std::max(comb_peak, std::max(std::abs(static_cast<int>(pl)), std::abs(static_cast<int>(pr))));
+        }
+        assert(comb_peak > 400 && comb_peak <= 32767);
+        assert(emb_w.despawn_vehicle(eb_u, 0, false));
+        assert(emb_w.despawn_vehicle(es_u, 0, false));
+        assert(emb_w.despawn_vehicle(et_u, 2, false));
+        assert(local_pool.count_in_use_voices() == 0u);
+        std::printf("[PASS] Embedded VF engine synth (0 ext deps), pack-owned Baja utv_turbo_i3, dual bridge & single-stream mix (peak=%d)\n", comb_peak);
     }
 
     std::printf("ALL VEHICLE FRAMEWORK C++20 TESTS PASSED!\n");

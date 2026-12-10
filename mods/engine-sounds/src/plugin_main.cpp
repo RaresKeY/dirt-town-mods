@@ -1258,7 +1258,7 @@ void on_mod_settings_ui(float row_height, void*) {
     } else {
         const char* mode_txt = (g_pool.settings.stock_mode == DT_ENG_STOCK_REPLACE)
             ? "Stock Mode: Replace###eng_mode"
-            : (g_pool.settings.stock_mode == DT_ENG_STOCK_BLEND ? "Stock Mode: Blend###eng_mode" : "Stock Mode: Custom Only###eng_mode");
+            : (g_pool.settings.stock_mode == DT_ENG_STOCK_BLEND ? "Stock Mode: Blend###eng_mode" : "Stock Mode: Off (API Only)###eng_mode");
         if (g_ui_paper_button(mode_txt, 0u, 0u, 0.85f, nullptr)) {
             g_pool.settings.stock_mode = (g_pool.settings.stock_mode + 1u) % 3u;
             __atomic_store_n(&g_stock_mode_atomic, g_pool.settings.stock_mode, __ATOMIC_RELEASE);
@@ -1511,6 +1511,13 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_pool.init_builtin_profiles();
+    // Custom vehicle packs run engine synthesis natively inside vehicle-framework; enabling
+    // standalone engine-sounds defaults to Replace Stock on supported builds (overridable via
+    // settings.engine_sounds.toml and MOD SETTINGS, still with 0 eager startup disk I/O).
+    if (g_build->audio_mix_block_site != 0u) {
+        g_pool.settings.stock_mode = DT_ENG_STOCK_REPLACE;
+        __atomic_store_n(&g_stock_mode_atomic, DT_ENG_STOCK_REPLACE, __ATOMIC_RELEASE);
+    }
 
     const uint32_t td = g_build->sdl_thunk_delta;
     const uint32_t sd = g_build->sdl_slot_delta;
@@ -1607,7 +1614,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     if (api->log) {
-        api->log(DT_LOG_INFO, kLogTag, "Dirt Town Engine Sounds Mod v0.2.0 initialized (11 profiles, 40 stereo 3D voices, dt.engine_sounds v1)");
+        api->log(DT_LOG_INFO, kLogTag, "Dirt Town Engine Sounds Mod v0.2.0 initialized (13 profiles / 12 banks, 40 stereo 3D voices, Replace Stock default, dt.engine_sounds v1)");
     }
     return DT_MOD_OK;
 }

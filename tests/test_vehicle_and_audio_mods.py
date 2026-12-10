@@ -221,10 +221,39 @@ class TestVehicleAndAudioMods(unittest.TestCase):
             self.assertTrue(vf_dll.is_file() and vf_dll.stat().st_size > 100_000)
 
     def test_vehicle_framework_bundled_assets_qh4m_and_wav_integrity(self):
-        """Verify vehicle-framework is asset-free while s70-skidsteer & baja-buggy carry all QH4M/WAV/TOML assets."""
+        """Verify vehicle-framework bundles the 5 shared undercarriage WAVs + byte-identical DSP headers,
+        while s70-skidsteer, baja-buggy, and tx240-trencher each ship their own complete QH4M/WAV/TOML assets."""
         import struct
-        vf_meta = json.loads((ROOT / "mods/vehicle-framework/mod.json").read_text(encoding="utf-8"))
-        self.assertEqual(vf_meta.get("assets", []), [])
+        vf_dir = ROOT / "mods/vehicle-framework"
+        es_dir = ROOT / "mods/engine-sounds"
+        vf_meta = json.loads((vf_dir / "mod.json").read_text(encoding="utf-8"))
+        expected_under = [
+            "assets/audio/undercarriage/heavy_tires.wav",
+            "assets/audio/undercarriage/moto_tires.wav",
+            "assets/audio/undercarriage/offroad_tires.wav",
+            "assets/audio/undercarriage/rubber_tracks.wav",
+            "assets/audio/undercarriage/steel_tracks.wav",
+        ]
+        self.assertEqual(vf_meta.get("assets", []), expected_under)
+        self.assertNotIn("engine-sounds", vf_meta.get("requires", []))
+        self.assertNotIn("engine-sounds", vf_meta.get("recommended", []))
+        for rel in expected_under:
+            wav_path = vf_dir / rel
+            self.assertTrue(wav_path.is_file(), f"vehicle-framework: missing shared undercarriage WAV {rel}")
+            with wave.open(str(wav_path), "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 1, f"vehicle-framework/{rel}: must be mono")
+                self.assertEqual(wf.getsampwidth(), 2, f"vehicle-framework/{rel}: must be PCM16")
+                self.assertEqual(wf.getframerate(), 48000, f"vehicle-framework/{rel}: must be 48000 Hz")
+                self.assertGreater(wf.getnframes(), 0, f"vehicle-framework/{rel}: empty WAV")
+
+        # Keep shared freestanding engine DSP headers byte-identical between vehicle-framework and engine-sounds
+        # so both standalone release ZIPs rebuild reproducibly with zero header drift.
+        for hdr in ("dt_engine_math.h", "dt_engine_sim.h", "dt_engine_audio.h", "engine_voice_pool.h"):
+            self.assertEqual(
+                (vf_dir / "src" / hdr).read_bytes(),
+                (es_dir / "src" / hdr).read_bytes(),
+                f"Shared engine DSP header drifted between vehicle-framework/src/{hdr} and engine-sounds/src/{hdr}",
+            )
 
         expected_packs = {
             "s70-skidsteer": {
@@ -233,14 +262,21 @@ class TestVehicleAndAudioMods(unittest.TestCase):
                 "qh4m": ("skidsteer_compact.qh4m", (36, 43)),
             },
             "baja-buggy": {
-                "asset_count": 16,
-                "wav_count": 12,
+                "asset_count": 33,
+                "wav_count": 29,
                 "qh4m": ("buggy_1seater.qh4m", (43, 46)),
+            },
+            "tx240-trencher": {
+                "asset_count": 35,
+                "wav_count": 31,
+                "qh4m": ("tx240_trencher.qh4m", (47, 52)),
             },
         }
         for slug, spec in expected_packs.items():
             mod_dir = ROOT / "mods" / slug
             meta = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+            self.assertNotIn("engine-sounds", meta.get("requires", []), f"{slug}: must not require engine-sounds")
+            self.assertNotIn("engine-sounds", meta.get("recommended", []), f"{slug}: must not recommend engine-sounds")
             assets = meta["assets"]
             self.assertEqual(len(assets), spec["asset_count"], f"{slug}: unexpected asset count")
             self.assertIn("media/card.png", assets, f"{slug}: missing vanilla-style card thumbnail asset")

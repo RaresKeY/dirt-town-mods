@@ -443,6 +443,23 @@ struct EngineVoicePool {
         return out_gen != 0u;
     }
 
+    void init_custom_only_pool() {
+        profile_count = 0u;
+        __atomic_store_n(&bank_request_mask, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&loader_shutdown, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&undercarriage_loaded, 0u, __ATOMIC_RELAXED);
+        for (uint32_t i = 0; i < dt_audio::EngineAudioMixer::kUndercarriageSlots; ++i) {
+            undercarriage_clips[i] = dt_audio::WavClip{};
+        }
+        for (uint32_t i = 0; i < kMaxEngineProfiles; ++i) {
+            profiles[i] = EngineProfileEntry{};
+        }
+        for (uint32_t i = 0; i < kMaxEngineVoices; ++i) {
+            voices[i] = EngineVoiceSlot{};
+        }
+        settings.stock_mode = DT_ENG_STOCK_CUSTOM_ONLY;
+    }
+
     void init_builtin_profiles() {
         profile_count = 0u;
         __atomic_store_n(&bank_request_mask, 0u, __ATOMIC_RELAXED);
@@ -1039,11 +1056,13 @@ struct EngineVoicePool {
         return false;
     }
 
-    /* Select up to kMaxMixedVoices closest active voices (cab-occupied voices always win priority)
-     * and mix into 48 kHz interleaved stereo PCM16 (2 * frames samples) with per-sample smoothed
-     * equal-power 3D panning, smooth voice cull fade-out, single-stage float soft limiting & live game-volume sync. */
-    void mix_pcm16_stereo(int16_t* out_interleaved, uint32_t frames) {
-        if (!out_interleaved || frames == 0u) return;
+    /* Mix up to kMaxMixedVoices closest active voices into unquantized 32-bit stereo float
+     * buffers (`out_l`, `out_r`, each `frames` samples) scaled by `smoothed_master_gain`, without
+     * soft-limiting or PCM16 quantization so callers like vehicle-framework can sum engine audio
+     * and spatial SFX in float and soft-limit ONCE on a single SDL3 AudioStream.
+     * Returns true when active audio was mixed, or false when muted/silent (buffers zeroed). */
+    bool mix_float_stereo(float* out_l, float* out_r, uint32_t frames) {
+        if (!out_l || !out_r || frames == 0u) return false;
         if (frames > 1024u) frames = 1024u;
 
         const float safe_gvol = dt_eng::isfinite_f(game_master_volume)
@@ -1057,11 +1076,12 @@ struct EngineVoicePool {
                 voices[i].cur_gain_l = 0.0f;
                 voices[i].cur_gain_r = 0.0f;
             }
-            for (uint32_t f = 0; f < frames * 2u; ++f) out_interleaved[f] = 0;
+            for (uint32_t f = 0; f < frames; ++f) {
+                out_l[f] = 0.0f;
+                out_r[f] = 0.0f;
+            }
             smoothed_master_gain = 0.0f;
-            last_out_l = 0;
-            last_out_r = 0;
-            return;
+            return false;
         }
 
         // Build candidate list sorted by effective distance (cab voice gets 0.0 priority)
@@ -1095,8 +1115,8 @@ struct EngineVoicePool {
         }
 
         for (uint32_t f = 0; f < frames; ++f) {
-            mix_accum_l[f] = 0.0f;
-            mix_accum_r[f] = 0.0f;
+            out_l[f] = 0.0f;
+            out_r[f] = 0.0f;
         }
 
         const uint32_t mix_n = (cand_n < kMaxMixedVoices) ? cand_n : kMaxMixedVoices;
@@ -1142,8 +1162,8 @@ struct EngineVoicePool {
                 gl += (tgt_l - gl) * 0.008f; // ~2.6 ms zipper-free stereo pan & cull ramp
                 gr += (tgt_r - gr) * 0.008f;
                 const float s = voice_float_scratch[f];
-                mix_accum_l[f] += s * gl;
-                mix_accum_r[f] += s * gr;
+                out_l[f] += s * gl;
+                out_r[f] += s * gr;
             }
             if (!is_active_mix && gl < 0.0002f && gr < 0.0002f) {
                 gl = 0.0f;
@@ -1156,8 +1176,29 @@ struct EngineVoicePool {
         for (uint32_t f = 0; f < frames; ++f) {
             // Smooth master gain (~3.5 ms @ 48 kHz) to avoid clicks on volume/mute changes.
             smoothed_master_gain += (mg - smoothed_master_gain) * 0.006f;
-            float xl = mix_accum_l[f] * smoothed_master_gain;
-            float xr = mix_accum_r[f] * smoothed_master_gain;
+            out_l[f] *= smoothed_master_gain;
+            out_r[f] *= smoothed_master_gain;
+        }
+        return true;
+    }
+
+    /* Select up to kMaxMixedVoices closest active voices (cab-occupied voices always win priority)
+     * and mix into 48 kHz interleaved stereo PCM16 (2 * frames samples) with per-sample smoothed
+     * equal-power 3D panning, smooth voice cull fade-out, single-stage float soft limiting & live game-volume sync. */
+    void mix_pcm16_stereo(int16_t* out_interleaved, uint32_t frames) {
+        if (!out_interleaved || frames == 0u) return;
+        if (frames > 1024u) frames = 1024u;
+
+        if (!mix_float_stereo(mix_accum_l, mix_accum_r, frames)) {
+            for (uint32_t f = 0; f < frames * 2u; ++f) out_interleaved[f] = 0;
+            last_out_l = 0;
+            last_out_r = 0;
+            return;
+        }
+
+        for (uint32_t f = 0; f < frames; ++f) {
+            float xl = mix_accum_l[f];
+            float xr = mix_accum_r[f];
             xl = xl / (1.0f + dt_eng::absf(xl) * 0.35f);
             xr = xr / (1.0f + dt_eng::absf(xr) * 0.35f);
             xl = dt_eng::clampf(xl, -0.98f, 0.98f);

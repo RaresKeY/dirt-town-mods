@@ -1,6 +1,6 @@
 # Dirt Town Engine Sounds Mod (`engine-sounds`)
 
-Clean-room 48 kHz stereo 3D polyphonic engine & drivetrain audio synthesizer for Dirt Town (Steam builds `27184849` & `27140130`).
+Standalone `client_only` 48 kHz stereo 3D polyphonic stock-vehicle engine audio overhaul & clean-room WAV bank library for Dirt Town (Steam builds `27184849` & `27140130`). Safe to run alone in vanilla or modded multiplayer lobbies without installing `vehicle-framework`. *(Custom Vehicle Framework vehicles such as S70 Skid-Steer, Baja Buggy, and STRATA TX240 now run 48 kHz engine synthesis natively inside `vehicle-framework` with zero dependency on this mod.)*
 
 **Direct Download (Latest Release ZIP):** <https://github.com/RaresKeY/dirt-town-mods/releases/latest>
 
@@ -8,7 +8,7 @@ Clean-room 48 kHz stereo 3D polyphonic engine & drivetrain audio synthesizer for
 
 - **Audio format:** 209 **48 kHz mono PCM16 WAVs** (`12` engine banks × `17` stems = `204` WAVs + `5` shared undercarriage loops in `assets/audio/undercarriage/`).
 - **100% clean-room synthesized:** Every WAV in `assets/audio/` is procedurally synthesized from scratch (**no vanilla game audio**).
-- **Usage:** Drop the raw WAVs directly from `assets/audio/` into your own mods, or drive them dynamically through the `dt.engine_sounds` plugin API (built-in RPM crossfader, turbo/drivetrain/undercarriage mixer, spatial panning/Doppler, and custom WAV bank registration).
+- **Usage:** Drop the raw WAVs directly from `assets/audio/` into your own mods, or reference built-in stock profiles through the `dt.engine_sounds` v1 plugin API (automatically used as an optional stock-bank fallback by `vehicle-framework` if a third-party vehicle pack borrows a built-in stock profile without bundling its own WAV bank).
 - **Reuse terms:** **Free to reuse and redistribute in your mods with credit** (credit `Dirt Town Mods` / `RaresKeY`).
 
 ## Included Sound Banks (12 Engine Banks, 13 Profiles, 209 WAVs)
@@ -43,5 +43,5 @@ Clean-room 48 kHz stereo 3D polyphonic engine & drivetrain audio synthesizer for
 ## Runtime Features
 
 - **40-Voice Stereo 3D Polyphonic Mixer** with closest-12 distance priority, equal-power stereo panning from `DtCamera::yaw` (centered in cab), smooth bounded Doppler (`+/- 12%`), decoupled wheeled/tracked undercarriage contact loops (`moto_tires`, `offroad_tires`, `heavy_tires`, `rubber_tracks`, `steel_tracks`), stationary hydrostatic pump whine pitch tracking, single-stage inverse-square rolloff, cab/exterior crossfade, turbo spool/BOV, flooded-engine shutoff, O(1) NaN-safe DSP math, calibrated stock-matched loudness synced live to **Settings → Sound → Volume** (plus immediate `SDL_ClearAudioStream` flush on pause/menu/minimize/mute), and soft limiting (zero heap allocation in the mix path).
-- **Inter-Mod Service ABI (`dt.engine_sounds` v1)** via `DtHostApi::register_service`, enabling `vehicle-framework` and custom vehicle mods to bind voices, tune global `DtEngineLayerMix` trims, or register custom WAV banks (with atomic failure rollback and placeholder upgrade).
-- **Dual-Build Stock Vehicle Modes** (`Custom Only` / `Blend` / `Replace Stock`) hooked across `AudioManager::MixBlock` and all 3 `SampleEngine` call sites on BOTH Steam builds (`27184849` & `27140130`) with zero reflection/reverb bleed, 32-voice mirror parity, true cab detection, and start/stop edge detection — toggled live in **MOD SETTINGS** and persisted cleanly to `<settings_dir>/settings.engine_sounds.toml` (never modifies vanilla save files).
+- **Inter-Mod Stock-Bank Service ABI (`dt.engine_sounds` v1)** via `DtHostApi::register_service`, letting third-party vehicle mods borrow any of the 12 built-in stock WAV banks or tune global `DtEngineLayerMix` trims.
+- **Dual-Build Stock Vehicle Modes** (`Replace Stock` default / `Blend` / `Off (API Only)`) hooked across `AudioManager::MixBlock` and all 3 `SampleEngine` call sites on BOTH Steam builds (`27184849` & `27140130`) with zero reflection/reverb bleed, 32-voice mirror parity, true cab detection, on-demand background WAV loading (zero startup disk I/O), and start/stop edge detection — toggled live in **MOD SETTINGS** and persisted cleanly to `<settings_dir>/settings.engine_sounds.toml` (never modifies vanilla save files).

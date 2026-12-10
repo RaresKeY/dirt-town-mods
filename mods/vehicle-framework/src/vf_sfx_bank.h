@@ -2,9 +2,9 @@
 /* Dirt Town Vehicle Framework — Authored Audio Bank & Spatial SFX Descriptors (vf_sfx_bank.h)
  *
  * Freestanding Win64-safe descriptors (no STL headers) for:
- *   - S70 Compact Skid-Steer: custom 17-WAV `skidsteer_diesel_i4` engine bank + 15 spatial SFX
- *   - Class-1 Baja 1-Seater Buggy: built-in `utv_turbo_i3` engine bank + 12 spatial off-road SFX
- *   - STRATA TX240 Tracked Rock Trencher: custom 17-WAV `tx240_diesel_i6` engine bank + 14 spatial SFX
+ *   - S70 Compact Skid-Steer: pack-owned 17-WAV `skidsteer_diesel_i4` engine bank + 15 spatial SFX
+ *   - Class-1 Baja 1-Seater Buggy: pack-owned 17-WAV `utv_turbo_i3` engine bank + 12 spatial off-road SFX
+ *   - STRATA TX240 Tracked Rock Trencher: pack-owned 17-WAV `tx240_diesel_i6` engine bank + 14 spatial SFX
  */
 
 #include "dt_engine_sounds_api.h"
@@ -36,6 +36,31 @@ inline constexpr DtEngineVoiceConfig kSkidSteerDieselI4Config = {
     1u,       /* has_cvt -> twin-pump hydrostatic whine layer (cvt_belt_ext/cab.wav) */
     1u,       /* has_turbo */
     DT_ENG_CONTACT_HEAVY_TIRES,
+    0u,
+};
+
+inline constexpr DtEngineVoiceConfig kBajaUtvTurboI3Config = {
+    1150.0f,  /* idle_rpm */
+    3600.0f,  /* mid_anchor_rpm */
+    7200.0f,  /* high_anchor_rpm */
+    8100.0f,  /* redline_rpm (matches utv_turbo_i3 & Baja blueprint) */
+    430.0f,   /* crank_rpm */
+    2150.0f,  /* engage_rpm */
+    6800.0f,  /* shift_rpm */
+    35.0f,    /* top_speed_mps */
+    15.5f,    /* max_boost_psi */
+    6.2f,     /* turbo_spool_rate */
+    10.5f,    /* spool_up_rate */
+    3.4f,     /* engine_brake_rate */
+    DT_ENG_DT_CVT,
+    1u,
+    {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+    0.92f,    /* shift_up_frac */
+    0.18f,    /* shift_cut_s */
+    0.0f,     /* load_rpm_surge */
+    1u,       /* has_cvt */
+    1u,       /* has_turbo */
+    DT_ENG_CONTACT_OFFROAD_TIRES,
     0u,
 };
 
@@ -293,6 +318,8 @@ inline bool parse_pack_audio_toml(const char* text, size_t len, VfPackAudioConfi
                             detail_toml::parse_quoted_str(vb, e, out.vehicle_id, sizeof(out.vehicle_id));
                             if (cstr_eq(out.vehicle_id, "dt_trencher_tx240")) {
                                 out.engine_cfg = kTx240DieselI6Config;
+                            } else if (cstr_eq(out.vehicle_id, "dt_buggy_maverick")) {
+                                out.engine_cfg = kBajaUtvTurboI3Config;
                             }
                         }
                     } else if (sec == SecEngine) {

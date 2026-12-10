@@ -9,10 +9,179 @@
     "peak_guard_db": 0.2,
     "human_listening_approved": false
   },
-  "total_wavs": 12,
-  "buggy_engine_bank_existing": "engine-sounds/assets/audio/utv_turbo_i3",
+  "total_wavs": 29,
   "elapsed_seconds": 24.77,
   "files": [
+    {
+      "file": "banks/utv_turbo_i3/cvt_belt_cab.wav",
+      "role": "cvt_belt_cab",
+      "loop": true,
+      "duration_s": 2.0,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "808de39acf3bc093"
+    },
+    {
+      "file": "banks/utv_turbo_i3/cvt_belt_ext.wav",
+      "role": "cvt_belt_ext",
+      "loop": true,
+      "duration_s": 2.0,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "9299de38a3c0eccc"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_high_cab.wav",
+      "role": "engine_high_cab",
+      "loop": true,
+      "duration_s": 1.95,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "e59da56c500d5e82"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_high_ext.wav",
+      "role": "engine_high_ext",
+      "loop": true,
+      "duration_s": 1.95,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "7839b080fb437d0c"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_idle_cab.wav",
+      "role": "engine_idle_cab",
+      "loop": true,
+      "duration_s": 2.296,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "336e0430eb03203b"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_idle_ext.wav",
+      "role": "engine_idle_ext",
+      "loop": true,
+      "duration_s": 2.296,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "60f3d76da2b5f121"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_mid_cab.wav",
+      "role": "engine_mid_cab",
+      "loop": true,
+      "duration_s": 1.933,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "4ccd7e7c9f15b76d"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_mid_ext.wav",
+      "role": "engine_mid_ext",
+      "loop": true,
+      "duration_s": 1.933,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "f9fa455188bff330"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_overrun_cab.wav",
+      "role": "engine_overrun_cab",
+      "loop": true,
+      "duration_s": 1.964,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "79af4dcdf121d272"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_overrun_ext.wav",
+      "role": "engine_overrun_ext",
+      "loop": true,
+      "duration_s": 1.964,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "4a1a314647c1cc81"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_start.wav",
+      "role": "engine_start",
+      "loop": false,
+      "duration_s": 1.45,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "ad946b857f209d77"
+    },
+    {
+      "file": "banks/utv_turbo_i3/engine_stop.wav",
+      "role": "engine_stop",
+      "loop": false,
+      "duration_s": 1.15,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "328678745358ca32"
+    },
+    {
+      "file": "banks/utv_turbo_i3/rev_limiter_pop.wav",
+      "role": "rev_limiter_pop",
+      "loop": false,
+      "duration_s": 0.28,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "ab569be63dd6c29c"
+    },
+    {
+      "file": "banks/utv_turbo_i3/tire_gravel.wav",
+      "role": "tire_gravel",
+      "loop": true,
+      "duration_s": 2.4,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "dfc329e6671a1f3e"
+    },
+    {
+      "file": "banks/utv_turbo_i3/turbo_bov.wav",
+      "role": "turbo_bov",
+      "loop": false,
+      "duration_s": 0.52,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "442cc475369fdbed"
+    },
+    {
+      "file": "banks/utv_turbo_i3/turbo_whine_cab.wav",
+      "role": "turbo_whine_cab",
+      "loop": true,
+      "duration_s": 2.0,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "d5d72f31191e808e"
+    },
+    {
+      "file": "banks/utv_turbo_i3/turbo_whine_ext.wav",
+      "role": "turbo_whine_ext",
+      "loop": true,
+      "duration_s": 2.0,
+      "sample_rate": 48000,
+      "channels": 1,
+      "bits_per_sample": 16,
+      "sha256": "b2af034314707bbf"
+    },
     {
       "file": "sfx/buggy/buggy_susp_compress_light.wav",
       "role": "susp_compress",
@@ -181,5 +350,6 @@
       "loop_seam_delta_db": null,
       "sha256": "f69404a6a3a7c355"
     }
-  ]
+  ],
+  "buggy_engine_bank": "banks/utv_turbo_i3"
 }

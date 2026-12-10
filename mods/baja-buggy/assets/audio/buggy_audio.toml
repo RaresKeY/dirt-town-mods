@@ -1,10 +1,11 @@
 # ============================================================================
-# Dirt Town Class-1 Baja 1-Seater Buggy — Authored Off-Road SFX Routing
+# Dirt Town Class-1 Baja 1-Seater Buggy — Authored Engine Bank & Off-Road SFX
 # ============================================================================
-# Pairs directly with the built-in `utv_turbo_i3` engine bank in `engine-sounds`
-# (`dirt-town-mods/mods/engine-sounds/assets/audio/utv_turbo_i3/`) and supplies
-# all 12 dedicated Baja long-travel suspension, turbo flutter, gravel/dirt drift,
-# radiator fan, chassis impact, handbrake, gear-shift, horn, and tyre-air SFX.
+# Bundles its own self-contained 17-WAV `utv_turbo_i3` engine bank under
+# `assets/audio/banks/utv_turbo_i3/` (driven directly by Vehicle Framework's
+# embedded 48 kHz engine synthesizer) plus all 12 dedicated Baja long-travel
+# suspension, turbo flutter, gravel/dirt drift, radiator fan, chassis impact,
+# handbrake, gear-shift, horn, and tyre-air SFX.
 # ============================================================================
 
 schema = "dirt-town-vehicle-audio/v1"
@@ -13,7 +14,23 @@ vehicle_id = "dt_buggy_maverick"
 [engine_bank]
 profile_id = "utv_turbo_i3"
 contact_kind = "offroad_tires"
-bank_source = "built-in (dirt-town-mods/mods/engine-sounds/assets/audio/utv_turbo_i3)"
+bank_dir = "assets/audio/banks/utv_turbo_i3"
+registration = "vehicle-framework::embedded_engine_pool"
+drivetrain_kind = "DT_ENG_DT_CVT"
+idle_rpm = 1150.0
+mid_anchor_rpm = 3600.0
+high_anchor_rpm = 7200.0
+redline_rpm = 8100.0
+crank_rpm = 430.0
+engage_rpm = 2150.0
+shift_rpm = 6800.0
+top_speed_mps = 35.0
+max_boost_psi = 15.5
+turbo_spool_rate = 6.2
+spool_up_rate = 10.5
+engine_brake_rate = 3.4
+has_cvt = true
+has_turbo = true
 emitter_part = "tub_chassis"
 emitter_offset_m = [0.0, 0.58, -0.78]
 

@@ -5,7 +5,7 @@ Committed implementation specification for the standalone **STRATA TX240 Tracked
 ## Architecture & Packaging
 
 - **Mod ID / Plugin:** `tx240-trencher` -> freestanding Win64 DLL `tx240_trencher.dll` (`priority: 23`, imports `kernel32.dll` only, exports `dt_mod_init` only).
-- **Dependencies:** `requires: ["vehicle-framework"]`, `recommended: ["engine-sounds"]`.
+- **Dependencies:** `requires: ["vehicle-framework"]`, `recommended: []` (engine synthesis runs natively inside `vehicle-framework`).
 - **Blueprint Registration:** `vehicle-framework` builds `dt_trencher_tx240` inside `vf_trencher.h` (`init_tx240_trencher_blueprint`) and gates it (`valid = 0`) until `tx240_trencher.dll` calls `dt.vehicle_framework::register_vehicle_pack("dt_trencher_tx240", mod_dir)`.
 
 ## 47-Part Rig, Kinematics & Generalized Framework Extensions
@@ -30,7 +30,7 @@ Committed implementation specification for the standalone **STRATA TX240 Tracked
 
 ## Audio, Cameras, Live Cab Instrumentation & HUD
 
-- **Engine Bank (`tx240_diesel_i6`, 17 WAVs):** 6.8L turbo-diesel I6 (`850..2200 RPM`, `1780 RPM` working governor engage, `22 psi` boost, `440 RPM` load surge, `top_speed_mps = 2.85`, `DT_ENG_CONTACT_STEEL_TRACKS`) registered lazily via `dt.engine_sounds::register_custom_bank`.
+- **Engine Bank (`tx240_diesel_i6`, 17 WAVs):** 6.8L turbo-diesel I6 (`820..2200 RPM`, `1520 RPM` working governor engage, `24 psi` boost, `580 RPM` load surge, `top_speed_mps = 2.85`, `DT_ENG_CONTACT_STEEL_TRACKS`) registered lazily into `vehicle-framework`'s embedded 48 kHz engine synthesizer (zero dependency on `engine-sounds`).
 - **Spatial SFX (`assets/audio/sfx/tx240/`, 14 WAVs):** Driven at 48 kHz stereo by `VehicleSfxMixer` with 7 continuous loop channels (`chain_spin_idle`, `chain_dig_earth`, `conveyor_belt`, `hyd_boom_raise`, `hyd_boom_lower`, `hyd_relief_stall`, `backup_alarm_beep`) using smooth `0.14 s` attack / `0.50 s` release exponential envelopes (including smooth hydraulic audio during `+0.72 m` cab lift and crumber swing) and 7 spatial one-shots (`chain_clutch_engage`, `boom_ground_thud`, `cab_door_open/close`, `safety_lock_latch`, `wiper_sweep`, `tx240_horn`), tuned via `assets/audio/tx240_audio.toml`.
 - **Cameras, Controls & HUD:** Vanilla-matched Chase (`11.4 m / 4.6 m / 68°`), elevating 1st-person Cab (`80°` FOV, `±145°` look), and Rear-Left Trench Work cameras; one-handed KB+M controls (`R`/`E` boom alongside `Up`/`Down`/`KP8`/`KP2`, `T` cab lift, `B` crumber fold, `Q` chain, `G` conveyor dir, `1`/`2`/`3` ranges); streamlined 5-row cream-paper status card (`RANGE`, `DEPTH`, `CHAIN`, `CONV`, `LOAD` + compact `CAB UP` / `LOCKED` badge) and concise toggleable `[H]` controls card in `vf_hud.h`; live right digital monitor & left analog gauge pod inside `rops_cab` via `vf_cab_display.hlsl`.
 

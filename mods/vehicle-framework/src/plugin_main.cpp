@@ -13,6 +13,7 @@
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_framework_api.h"
 #include "dt_vehicle_opt_api.h"
+#include "engine_voice_pool.h"
 #include "vf_avatar_safety.h"
 #include "vf_camera.h"
 #include "vf_hud.h"
@@ -625,6 +626,7 @@ uint32_t g_on_foot_stable_ticks = 0u;
 bool g_poses_updated_this_frame = false;
 float g_last_pose_alpha = 1.0f;
 bool g_pending_vf_sfx_pump = false;
+float g_pending_vf_audio_dt = 1.0f / 60.0f;
 int32_t g_frame_hover_slot = -1;
 bool g_frame_hover_valid = false;
 int16_t g_skid_cue_part_idx[15]{};
@@ -693,37 +695,54 @@ WorldDepositCircleFn g_world_deposit_circle = nullptr;
 dt_vf::VehicleFrameworkWorld g_vf{};
 dt_vf_gpu::VehicleFrameworkRenderer g_vf_renderer{};
 dt_vf_audio::VehicleSfxMixer g_vf_sfx{};
+dt_eng_mod::EngineVoicePool g_vf_engine_pool{};
+float g_audio_mix_l[1024]{};
+float g_audio_mix_r[1024]{};
 int16_t g_sfx_mix_buf[2048]{}; // 1024 stereo frames (2048 int16 samples @ 48 kHz)
+int16_t g_audio_last_l = 0;
+int16_t g_audio_last_r = 0;
 void* g_sfx_audio_stream = nullptr;
-bool g_sfx_audio_attempted = false;
+uint32_t g_audio_open_retry_cd = 0u;
 bool g_sfx_cfg_loaded = false;
 uint32_t g_sfx_volume_pct = 100u;
 bool g_sfx_muted = false;
+uint32_t g_eng_volume_pct = 90u;
+bool g_eng_muted = false;
 uint8_t g_skid_layout_pref = 0u; // Persisted SkidControlLayout (0..4)
 bool g_window_minimized = false;
-char g_sfx_toml_tmp[320]{};
+char g_sfx_toml_tmp[512]{};
 bool g_logged_first_vf_render = false;
 dt_vf::VfSaveSnapshot g_save_snap{};
 uint8_t g_save_io_buf[dt_vf::kVfSaveIoBufCap]{};
 static_assert(sizeof(g_save_io_buf) >= dt_vf::kMaxVfSaveBytes, "g_save_io_buf must hold worst-case VFSV!");
 dt_vf::DtJoltChildShapeDesc g_shape_scratch[dt_vf::kMaxCollidersPerVehicle]{};
 dt_vf::VfPackAudioConfig g_pack_audio_scratch{};
-DtEngineVoiceConfig g_skid_engine_cfg_runtime = dt_vf::kSkidSteerDieselI4Config;
-char g_skid_bank_rel_dir[128] = "assets/audio/banks/skidsteer_diesel_i4";
-char g_skid_profile_id[32] = "skidsteer_diesel_i4";
-DtEngineVoiceConfig g_tx240_engine_cfg_runtime = dt_vf::kTx240DieselI6Config;
-char g_tx240_bank_rel_dir[128] = "assets/audio/banks/tx240_diesel_i6";
-char g_tx240_profile_id[32] = "tx240_diesel_i6";
+
+struct VfBlueprintEngineBankInfo {
+    char profile_id[40];
+    char bank_rel_dir[128];
+    DtEngineVoiceConfig cfg;
+    bool has_bank_dir;
+    bool registered;
+};
+VfBlueprintEngineBankInfo g_bp_engine_banks[dt_vf::kMaxBlueprints]{};
+
+constexpr uint32_t kMaxEngOwnedAllocs = 384u; // Up to 20 banks * 17 WAVs + 5 shared undercarriage WAVs
+void* g_eng_owned_allocs[kMaxEngOwnedAllocs]{};
+uint32_t g_eng_owned_alloc_count = 0u;
+bool g_eng_undercarriage_attempted = false;
+char g_eng_worker_dir[512]{};
+char g_eng_worker_log[256]{};
+char16_t g_main_wpath_tmp[512]{};
+
 bool g_masked_kbd[512]{};
 char g_path_tmp0[512]{};
 char g_path_tmp1[512]{};
 char g_path_tmp2[512]{};
 char g_asset_path_tmp[512]{};
-bool g_skid_bank_registered = false;
-bool g_tx240_bank_registered = false;
 uint32_t g_preloaded_bp_mask = 0u;
 
-// Persistent background Win32 worker for non-blocking .qh4m mesh & 41-WAV SFX CPU loading
+// Persistent background Win32 worker for non-blocking .qh4m mesh, engine WAV bank & spatial SFX CPU loading
 void* g_asset_worker_thread = nullptr;
 void* g_asset_worker_event = nullptr;
 uint32_t g_asset_worker_stop = 0u;
@@ -737,9 +756,10 @@ char16_t g_worker_wpath_tmp[512]{};
 void preload_blueprint_assets_idx(uint32_t bp_idx);
 void preload_blueprint_assets_by_id(const char* bp_id);
 void preload_active_vehicles_assets();
-void try_register_skidsteer_engine_bank();
-void try_register_tx240_engine_bank();
+void try_register_blueprint_engine_bank(uint32_t bp_idx);
+void request_vf_engine_bank_async_by_id(const char* profile_id);
 void shutdown_vf_asset_worker();
+void free_vf_eng_owned_allocs();
 char g_ui_tmp[256]{};
 char g_ui_btn[96]{};
 char g_hud_line0[160]{};
@@ -3501,14 +3521,201 @@ void* worker_load_sfx_cb(const char* rel_path, size_t* out_size, void*) {
     return worker_load_pack_asset_file(nullptr, rel_path, out_size);
 }
 
+void rollback_eng_owned_allocs(uint32_t mark) {
+    while (g_eng_owned_alloc_count > mark) {
+        --g_eng_owned_alloc_count;
+        if (g_eng_owned_allocs[g_eng_owned_alloc_count]) {
+            VirtualFree(g_eng_owned_allocs[g_eng_owned_alloc_count], 0, 0x8000u /* MEM_RELEASE */);
+            g_eng_owned_allocs[g_eng_owned_alloc_count] = nullptr;
+        }
+    }
+}
+
+void free_vf_eng_owned_allocs() {
+    g_vf_engine_pool.stop_all_voices();
+    for (uint32_t i = 0u; i < dt_eng_mod::kMaxEngineVoices; ++i) {
+        g_vf_engine_pool.voices[i].mixer.clear_clip_references();
+    }
+    rollback_eng_owned_allocs(0u);
+    g_eng_undercarriage_attempted = false;
+    g_vf_engine_pool.init_custom_only_pool();
+}
+
+bool load_eng_wav_file_worker(const char* path, dt_audio::WavClip& out_clip) {
+    out_clip = dt_audio::WavClip{};
+    if (!path || !path[0] || g_eng_owned_alloc_count >= kMaxEngOwnedAllocs) return false;
+    utf8_to_wide(path, g_worker_wpath_tmp, sizeof(g_worker_wpath_tmp) / sizeof(g_worker_wpath_tmp[0]));
+    constexpr uint32_t kGenericRead = 0x80000000u;
+    constexpr uint32_t kFileShareRead = 0x00000001u;
+    constexpr uint32_t kOpenExisting = 3u;
+    constexpr uint32_t kFileAttrNormal = 0x80u;
+    constexpr uint32_t kMemCommitReserve = 0x3000u;
+    constexpr uint32_t kPageReadWrite = 0x04u;
+    constexpr uint32_t kMemRelease = 0x8000u;
+
+    void* h = CreateFileW(g_worker_wpath_tmp, kGenericRead, kFileShareRead, nullptr, kOpenExisting, kFileAttrNormal, nullptr);
+    if (!h || h == reinterpret_cast<void*>(~uintptr_t{0})) return false;
+    uint32_t hi = 0u;
+    const uint32_t sz = GetFileSize(h, &hi);
+    if (hi != 0u || sz < 44u || sz > 4u * 1024u * 1024u) {
+        CloseHandle(h);
+        return false;
+    }
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, sz, kMemCommitReserve, kPageReadWrite));
+    if (!mem) {
+        CloseHandle(h);
+        return false;
+    }
+    uint32_t got = 0u;
+    const int32_t ok = ReadFile(h, mem, sz, &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got != sz || !dt_audio::parse_pcm16_wav(mem, sz, out_clip)) {
+        VirtualFree(mem, 0, kMemRelease);
+        return false;
+    }
+    g_eng_owned_allocs[g_eng_owned_alloc_count++] = mem;
+    return true;
+}
+
+bool load_eng_bank_from_dir_worker(const char* dir_path, dt_eng_mod::EngineWavBank& out_bank) {
+    out_bank = dt_eng_mod::EngineWavBank{};
+    if (!dir_path || !dir_path[0]) return false;
+
+    struct SlotSpec {
+        const char* rel;
+        dt_audio::WavClip* dst;
+    };
+    const SlotSpec specs[17] = {
+        {"\\engine_idle_ext.wav", &out_bank.idle_ext},
+        {"\\engine_idle_cab.wav", &out_bank.idle_cab},
+        {"\\engine_mid_ext.wav", &out_bank.mid_ext},
+        {"\\engine_mid_cab.wav", &out_bank.mid_cab},
+        {"\\engine_high_ext.wav", &out_bank.high_ext},
+        {"\\engine_high_cab.wav", &out_bank.high_cab},
+        {"\\engine_overrun_ext.wav", &out_bank.overrun_ext},
+        {"\\engine_overrun_cab.wav", &out_bank.overrun_cab},
+        {"\\turbo_whine_ext.wav", &out_bank.turbo_ext},
+        {"\\turbo_whine_cab.wav", &out_bank.turbo_cab},
+        {"\\cvt_belt_ext.wav", &out_bank.cvt_ext},
+        {"\\cvt_belt_cab.wav", &out_bank.cvt_cab},
+        {"\\tire_gravel.wav", &out_bank.gravel},
+        {"\\engine_start.wav", &out_bank.start_shot},
+        {"\\engine_stop.wav", &out_bank.stop_shot},
+        {"\\turbo_bov.wav", &out_bank.bov_shot},
+        {"\\rev_limiter_pop.wav", &out_bank.limiter_shot},
+    };
+
+    const uint32_t alloc_mark = g_eng_owned_alloc_count;
+    uint32_t loaded_n = 0u;
+    for (int i = 0; i < 17; ++i) {
+        if (g_vf_engine_pool.is_loader_shutting_down()
+            || __atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) {
+            rollback_eng_owned_allocs(alloc_mark);
+            out_bank = dt_eng_mod::EngineWavBank{};
+            return false;
+        }
+        g_worker_path_tmp[0] = '\0';
+        cstr_append(g_worker_path_tmp, sizeof(g_worker_path_tmp), dir_path);
+        cstr_append(g_worker_path_tmp, sizeof(g_worker_path_tmp), specs[i].rel);
+        if (load_eng_wav_file_worker(g_worker_path_tmp, *specs[i].dst)) {
+            ++loaded_n;
+        }
+    }
+    if (loaded_n < 6u) {
+        rollback_eng_owned_allocs(alloc_mark);
+        out_bank = dt_eng_mod::EngineWavBank{};
+        return false;
+    }
+    out_bank.loaded = true;
+    return true;
+}
+
+void load_vf_undercarriage_worker() {
+    if (g_eng_undercarriage_attempted || g_worker_mod_dir[0] == '\0') return;
+    g_eng_undercarriage_attempted = true;
+    struct UnderSpec {
+        const char* rel;
+        dt_eng::ContactKind kind;
+    };
+    const UnderSpec specs[5] = {
+        {"\\assets\\audio\\undercarriage\\moto_tires.wav", dt_eng::ContactKind::MotoTires},
+        {"\\assets\\audio\\undercarriage\\offroad_tires.wav", dt_eng::ContactKind::OffroadTires},
+        {"\\assets\\audio\\undercarriage\\heavy_tires.wav", dt_eng::ContactKind::HeavyTires},
+        {"\\assets\\audio\\undercarriage\\rubber_tracks.wav", dt_eng::ContactKind::RubberTracks},
+        {"\\assets\\audio\\undercarriage\\steel_tracks.wav", dt_eng::ContactKind::SteelTracks},
+    };
+    dt_audio::WavClip staged[dt_audio::EngineAudioMixer::kUndercarriageSlots]{};
+    uint32_t loaded_u = 0u;
+    for (int i = 0; i < 5; ++i) {
+        if (g_vf_engine_pool.is_loader_shutting_down()
+            || __atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) return;
+        g_worker_path_tmp[0] = '\0';
+        cstr_append(g_worker_path_tmp, sizeof(g_worker_path_tmp), g_worker_mod_dir);
+        cstr_append(g_worker_path_tmp, sizeof(g_worker_path_tmp), specs[i].rel);
+        dt_audio::WavClip clip{};
+        if (load_eng_wav_file_worker(g_worker_path_tmp, clip)) {
+            staged[static_cast<uint32_t>(specs[i].kind)] = clip;
+            ++loaded_u;
+        }
+    }
+    if (loaded_u > 0u) {
+        g_vf_engine_pool.publish_undercarriage_clips_worker(staged);
+    }
+    if (g_api && g_api->log) {
+        g_eng_worker_log[0] = '\0';
+        cstr_append(g_eng_worker_log, sizeof(g_eng_worker_log), "Loaded VF shared undercarriage clips on demand: ");
+        append_u32(g_eng_worker_log, sizeof(g_eng_worker_log), loaded_u);
+        cstr_append(g_eng_worker_log, sizeof(g_eng_worker_log), "/5");
+        g_api->log(DT_LOG_INFO, kLogTag, g_eng_worker_log);
+    }
+}
+
+void process_single_vf_engine_bank_request(uint32_t owner_idx) {
+    if (owner_idx >= dt_eng_mod::kMaxEngineProfiles) return;
+    load_vf_undercarriage_worker();
+    auto& p = g_vf_engine_pool.profiles[owner_idx];
+    if (!p.valid || !p.bank_dir[0]) {
+        g_vf_engine_pool.publish_bank_load_result(owner_idx, false);
+        return;
+    }
+    g_eng_worker_dir[0] = '\0';
+    cstr_append(g_eng_worker_dir, sizeof(g_eng_worker_dir), p.bank_dir);
+    const bool ok = load_eng_bank_from_dir_worker(g_eng_worker_dir, p.bank);
+    g_vf_engine_pool.publish_bank_load_result(owner_idx, ok);
+    if (g_api && g_api->log) {
+        g_eng_worker_log[0] = '\0';
+        cstr_append(g_eng_worker_log, sizeof(g_eng_worker_log),
+                    ok ? "Loaded embedded VF engine bank on demand: " : "Failed to load embedded VF engine bank: ");
+        cstr_append(g_eng_worker_log, sizeof(g_eng_worker_log), p.id);
+        g_api->log(ok ? DT_LOG_INFO : DT_LOG_WARN, kLogTag, g_eng_worker_log);
+    }
+}
+
+bool quick_check_vf_bank_dir_main(const char* dir_path) {
+    if (!dir_path || !dir_path[0]) return false;
+    g_path_tmp0[0] = '\0';
+    if (!cstr_append(g_path_tmp0, sizeof(g_path_tmp0), dir_path)) return false;
+    if (!cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "\\engine_idle_ext.wav")) return false;
+    utf8_to_wide(g_path_tmp0, g_main_wpath_tmp, sizeof(g_main_wpath_tmp) / sizeof(g_main_wpath_tmp[0]));
+    void* h = CreateFileW(g_main_wpath_tmp, 0x80000000u, 0x00000001u, nullptr, 3u, 0x80u, nullptr);
+    if (!h || h == reinterpret_cast<void*>(~uintptr_t{0})) return false;
+    CloseHandle(h);
+    return true;
+}
+
 void drain_one_vf_asset_job() {
-    // Prioritize .qh4m mesh jobs first so spawned vehicles appear immediately, then spatial SFX WAVs.
+    // Prioritize .qh4m mesh jobs first so spawned vehicles appear immediately, then engine banks, then spatial SFX WAVs.
     const int32_t midx = g_vf_renderer.pop_next_mesh_request();
     if (midx >= 0 && static_cast<uint32_t>(midx) < dt_vf_gpu::VehicleFrameworkRenderer::kMaxCachedMeshes) {
         const auto& slot = g_vf_renderer.meshes[midx];
         size_t sz = 0u;
         void* raw = worker_load_pack_asset_file(slot.req_pack_dir, slot.req_rel_path, &sz);
         g_vf_renderer.worker_complete_mesh(static_cast<uint32_t>(midx), raw, sz);
+        return;
+    }
+    const int32_t eidx = g_vf_engine_pool.pop_next_bank_request();
+    if (eidx >= 0 && static_cast<uint32_t>(eidx) < dt_eng_mod::kMaxEngineProfiles) {
+        process_single_vf_engine_bank_request(static_cast<uint32_t>(eidx));
         return;
     }
     uint32_t smask = __atomic_load_n(&g_sfx_worker_req_mask, __ATOMIC_ACQUIRE);
@@ -3536,8 +3743,9 @@ uint32_t __stdcall vf_asset_worker_proc(void*) {
     for (;;) {
         if (__atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) break;
         const bool has_mesh = __atomic_load_n(&g_vf_renderer.mesh_request_mask, __ATOMIC_ACQUIRE) != 0u;
+        const bool has_eng  = __atomic_load_n(&g_vf_engine_pool.bank_request_mask, __ATOMIC_ACQUIRE) != 0u;
         const bool has_sfx  = __atomic_load_n(&g_sfx_worker_req_mask, __ATOMIC_ACQUIRE) != 0u;
-        if (has_mesh || has_sfx) {
+        if (has_mesh || has_eng || has_sfx) {
             drain_one_vf_asset_job();
             continue;
         }
@@ -3574,10 +3782,24 @@ void wake_vf_asset_worker() {
     } else {
         // Fallback if thread creation fails: drain synchronously.
         while (__atomic_load_n(&g_vf_renderer.mesh_request_mask, __ATOMIC_ACQUIRE) != 0u
+               || __atomic_load_n(&g_vf_engine_pool.bank_request_mask, __ATOMIC_ACQUIRE) != 0u
                || __atomic_load_n(&g_sfx_worker_req_mask, __ATOMIC_ACQUIRE) != 0u) {
             drain_one_vf_asset_job();
         }
     }
+}
+
+void request_vf_engine_bank_async_idx(uint32_t pidx) {
+    if (g_vf_engine_pool.is_loader_shutting_down()
+        || __atomic_load_n(&g_asset_worker_stop, __ATOMIC_ACQUIRE) != 0u) return;
+    uint32_t owner_idx = 0u;
+    if (!g_vf_engine_pool.request_profile_bank_load(pidx, &owner_idx)) return;
+    wake_vf_asset_worker();
+}
+
+void request_vf_engine_bank_async_by_id(const char* profile_id) {
+    const int32_t pidx = g_vf_engine_pool.find_profile_index(profile_id);
+    if (pidx >= 0) request_vf_engine_bank_async_idx(static_cast<uint32_t>(pidx));
 }
 
 void on_vf_mesh_queued_cb(void*) { wake_vf_asset_worker(); }
@@ -3593,6 +3815,7 @@ void on_vf_tx240_sfx_queued_cb(void*) {
 }
 
 void shutdown_vf_asset_worker() {
+    g_vf_engine_pool.request_loader_shutdown();
     __atomic_store_n(&g_asset_worker_stop, 1u, __ATOMIC_RELEASE);
     if (g_asset_worker_event) SetEvent(g_asset_worker_event);
     if (g_asset_worker_thread) {
@@ -3609,17 +3832,18 @@ void shutdown_vf_asset_worker() {
 void preload_blueprint_assets_idx(uint32_t bp_idx) {
     if (bp_idx >= g_vf.blueprint_count || !g_vf.blueprints[bp_idx].valid) return;
     const auto& bp = g_vf.blueprints[bp_idx];
+    // Deferred out of post_init: register pack-owned engine bank metadata only on first vehicle demand!
+    if (!bp.is_external_plugin) {
+        try_register_blueprint_engine_bank(bp_idx);
+    }
     const bool is_skid   = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
     const bool is_buggy  = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
     const bool is_tx240  = dt_vf::cstr_eq(bp.id, "dt_trencher_tx240");
     if (is_skid) {
-        // Deferred out of post_init: register S70 custom engine bank metadata only on first S70 demand!
-        try_register_skidsteer_engine_bank();
         g_vf_sfx.request_sfx_async(true);
     } else if (is_buggy) {
         g_vf_sfx.request_sfx_async(false);
     } else if (is_tx240) {
-        try_register_tx240_engine_bank();
         g_vf_sfx.request_tx240_sfx_async();
     }
     if (!bp.is_external_plugin && bp.arrangement.mesh_asset.format == dt_vf::MeshPackFormat::Qh4mV2
@@ -3719,6 +3943,10 @@ void load_sfx_config_once() {
             g_sfx_volume_pct = (val > 150u) ? 150u : val;
         } else if (parse_u32_key("sfx_muted", val)) {
             g_sfx_muted = (val != 0u);
+        } else if (parse_u32_key("engine_volume_pct", val)) {
+            g_eng_volume_pct = (val > 150u) ? 150u : val;
+        } else if (parse_u32_key("engine_muted", val)) {
+            g_eng_muted = (val != 0u);
         } else if (parse_u32_key("skid_control_layout", val)) {
             g_skid_layout_pref = static_cast<uint8_t>(val < 5u ? val : 0u);
         }
@@ -3739,10 +3967,14 @@ void save_sfx_config() {
     cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.vehicle_framework.toml");
     cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "/settings.vehicle_framework.toml.tmp");
     g_sfx_toml_tmp[0] = '\0';
-    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "# Dirt Town Vehicle Framework SFX settings\nsfx_volume_pct = ");
+    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "# Dirt Town Vehicle Framework audio & control settings\nsfx_volume_pct = ");
     append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_sfx_volume_pct > 150u ? 150u : g_sfx_volume_pct);
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\nsfx_muted = ");
     append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_sfx_muted ? 1u : 0u);
+    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\nengine_volume_pct = ");
+    append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_eng_volume_pct > 150u ? 150u : g_eng_volume_pct);
+    cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\nengine_muted = ");
+    append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_eng_muted ? 1u : 0u);
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\nskid_control_layout = ");
     append_u32(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), g_skid_layout_pref < 5u ? g_skid_layout_pref : 0u);
     cstr_append(g_sfx_toml_tmp, sizeof(g_sfx_toml_tmp), "\n");
@@ -3866,12 +4098,19 @@ bool WIN_ABI hook_sdl_poll_event(void* ev) {
 }
 
 void ensure_vf_sfx_stream() {
-    if (g_sfx_audio_stream || g_sfx_audio_attempted || !g_sdl_open_audio || !g_sdl_resume_audio) return;
-    g_sfx_audio_attempted = true;
-    // Stereo (2-channel) 48 kHz S16 stream for 3D camera-yaw spatialization!
+    if (g_sfx_audio_stream || !g_sdl_open_audio || !g_sdl_resume_audio) return;
+    if (g_audio_open_retry_cd > 0u) {
+        --g_audio_open_retry_cd;
+        return;
+    }
+    // Single unified stereo (2-channel) 48 kHz S16 stream for BOTH embedded engine synthesis AND spatial SFX!
     const SdlAudioSpec spec{0x8010u /* SDL_AUDIO_S16 */, 2, 48000};
     g_sfx_audio_stream = g_sdl_open_audio(0xFFFFFFFFu /* DEFAULT_PLAYBACK */, &spec, nullptr, nullptr);
-    if (g_sfx_audio_stream) g_sdl_resume_audio(g_sfx_audio_stream);
+    if (g_sfx_audio_stream) {
+        g_sdl_resume_audio(g_sfx_audio_stream);
+    } else {
+        g_audio_open_retry_cd = 120u; // Retry cleanly after ~2s if audio device was momentarily unavailable
+    }
 }
 
 /* Evaluate real world-space 3D emitter position using cached part_idx + emitter_offset_m! */
@@ -3886,17 +4125,26 @@ dt_vf::Vec3d compute_cue_world_pos_cached(const dt_vf::VehicleInstance& v, const
 
 void pump_vf_sfx(bool muted) {
     load_sfx_config_once();
+    const bool hard_muted = muted || g_window_minimized;
     const float game_vol = read_game_master_volume();
-    const uint32_t pct = (g_sfx_volume_pct > 150u) ? 150u : g_sfx_volume_pct;
-    const float user_vol = static_cast<float>(pct) * 0.01f;
-    g_vf_sfx.set_master_volume(game_vol * user_vol, muted || g_sfx_muted || g_window_minimized);
-    if (g_vf_sfx.output_muted) {
+    const uint32_t sfx_pct = (g_sfx_volume_pct > 150u) ? 150u : g_sfx_volume_pct;
+    const uint32_t eng_pct = (g_eng_volume_pct > 150u) ? 150u : g_eng_volume_pct;
+    const float sfx_user_vol = static_cast<float>(sfx_pct) * 0.01f;
+    const float eng_user_vol = static_cast<float>(eng_pct) * 0.01f;
+
+    g_vf_sfx.set_master_volume(game_vol * sfx_user_vol, hard_muted || g_sfx_muted);
+    g_vf_engine_pool.game_master_volume = game_vol;
+    g_vf_engine_pool.settings.master_gain = eng_user_vol;
+    g_vf_engine_pool.settings.muted = g_eng_muted;
+    g_vf_engine_pool.runtime_muted = hard_muted;
+
+    if (hard_muted || (g_sfx_muted && g_eng_muted) || game_vol <= 0.0001f) {
         if (g_sfx_audio_stream && g_sdl_clear_audio &&
             (!g_sdl_get_audio_queued || g_sdl_get_audio_queued(g_sfx_audio_stream) > 0)) {
             g_sdl_clear_audio(g_sfx_audio_stream);
-            if (g_sdl_put_audio && (g_vf_sfx.last_out_l != 0 || g_vf_sfx.last_out_r != 0)) {
-                const float sl = static_cast<float>(g_vf_sfx.last_out_l);
-                const float sr = static_cast<float>(g_vf_sfx.last_out_r);
+            if (g_sdl_put_audio && (g_audio_last_l != 0 || g_audio_last_r != 0)) {
+                const float sl = static_cast<float>(g_audio_last_l);
+                const float sr = static_cast<float>(g_audio_last_r);
                 constexpr uint32_t kFadeFrames = 128u;
                 for (uint32_t f = 0u; f < kFadeFrames; ++f) {
                     const float t = static_cast<float>(f + 1u) * (1.0f / static_cast<float>(kFadeFrames));
@@ -3908,8 +4156,19 @@ void pump_vf_sfx(bool muted) {
             }
         }
         g_vf_sfx.stop_all();
+        g_vf_engine_pool.stop_all_voices();
+        g_audio_last_l = 0;
+        g_audio_last_r = 0;
         return;
     }
+
+    g_vf_engine_pool.set_listener_pose(
+        static_cast<float>(g_last_cam_pos.x),
+        static_cast<float>(g_last_cam_pos.y),
+        static_cast<float>(g_last_cam_pos.z),
+        g_last_cam_yaw,
+        g_pending_vf_audio_dt
+    );
 
     g_vf_sfx.begin_frame_targets();
     bool any_non_ext = false;
@@ -4111,13 +4370,36 @@ void pump_vf_sfx(bool muted) {
         }
     }
 
-    if (!any_non_ext || !g_vf_sfx.has_active_output()) return;
+    const bool eng_active = g_vf_engine_pool.has_active_output();
+    const bool sfx_active = any_non_ext && g_vf_sfx.has_active_output();
+    if (!eng_active && !sfx_active) return;
     if (!g_sfx_audio_stream) ensure_vf_sfx_stream();
     if (!g_sfx_audio_stream || !g_sdl_get_audio_queued || !g_sdl_put_audio) return;
     int32_t queued = g_sdl_get_audio_queued(g_sfx_audio_stream);
     constexpr int32_t kTargetBytes = 4096 * 6; // ~128 ms cushion at 48 kHz stereo S16 (survives frame hitches)
     for (int iter = 0; iter < 5 && queued < kTargetBytes; ++iter) {
-        g_vf_sfx.render_pcm16_stereo(g_sfx_mix_buf, 1024u);
+        constexpr uint32_t kFrames = 1024u;
+        if (eng_active) {
+            g_vf_engine_pool.mix_float_stereo(g_audio_mix_l, g_audio_mix_r, kFrames);
+        } else {
+            for (uint32_t f = 0u; f < kFrames; ++f) {
+                g_audio_mix_l[f] = 0.0f;
+                g_audio_mix_r[f] = 0.0f;
+            }
+        }
+        if (sfx_active) {
+            g_vf_sfx.add_float_stereo(g_audio_mix_l, g_audio_mix_r, kFrames);
+        }
+        for (uint32_t f = 0u; f < kFrames; ++f) {
+            float xl = g_audio_mix_l[f];
+            float xr = g_audio_mix_r[f];
+            xl = xl / (1.0f + dt_vf::absf(xl) * 0.35f);
+            xr = xr / (1.0f + dt_vf::absf(xr) * 0.35f);
+            g_sfx_mix_buf[f * 2u + 0u] = static_cast<int16_t>(dt_vf::clampf(xl, -0.98f, 0.98f) * 32767.0f);
+            g_sfx_mix_buf[f * 2u + 1u] = static_cast<int16_t>(dt_vf::clampf(xr, -0.98f, 0.98f) * 32767.0f);
+        }
+        g_audio_last_l = g_sfx_mix_buf[(kFrames - 1u) * 2u + 0u];
+        g_audio_last_r = g_sfx_mix_buf[(kFrames - 1u) * 2u + 1u];
         g_sdl_put_audio(g_sfx_audio_stream, g_sfx_mix_buf, static_cast<int32_t>(sizeof(g_sfx_mix_buf)));
         queued += static_cast<int32_t>(sizeof(g_sfx_mix_buf));
     }
@@ -4312,6 +4594,10 @@ void reset_world_session_dead() {
         g_sdl_clear_audio(g_sfx_audio_stream);
     }
     g_vf_sfx.stop_all();
+    g_vf_engine_pool.stop_all_voices();
+    g_vf_engine_pool.reset_listener_velocity();
+    g_audio_last_l = 0;
+    g_audio_last_r = 0;
     g_vf.on_player_disconnected_or_reset(-1, /*destroy_live_jolt=*/false);
 }
 
@@ -4407,6 +4693,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
             pump_vf_sfx(true);
         } else {
             g_pending_vf_sfx_pump = true;
+            g_pending_vf_audio_dt = render_dt;
         }
     } else {
         // Drain mouse/wheel accumulators while paused and hold frozen vehicle camera pose (zero unpause whip/snap!)
@@ -4600,14 +4887,18 @@ void WIN_ABI hook_destroy_gpu_device(void* dev) {
     if (g_active_world && g_vf.local_player_slot == 0 && g_active_site_hash != 0u) {
         save_sidecar_to_disk(g_active_site_hash);
     }
+    g_vf_engine_pool.stop_all_voices();
     shutdown_vf_asset_worker();
+    free_vf_eng_owned_allocs();
     release_ui_card_textures(dev);
     g_vf_renderer.release_gpu_resources(dev);
     if (g_sfx_audio_stream && g_sdl_destroy_audio) {
         g_sdl_destroy_audio(g_sfx_audio_stream);
         g_sfx_audio_stream = nullptr;
     }
-    g_sfx_audio_attempted = false;
+    g_audio_open_retry_cd = 0u;
+    g_audio_last_l = 0;
+    g_audio_last_r = 0;
     reset_world_session_dead();
     auto orig = reinterpret_cast<DestroyGpuDevFn>(g_orig_destroy_gpu);
     if (orig) orig(dev);
@@ -5568,13 +5859,41 @@ void on_mod_settings_ui(float row_height, void*) {
     cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "SFX ");
     append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_sfx_volume_pct > 150u ? 150u : g_sfx_volume_pct);
     cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "%");
+    const UiVec2 row4_lbl = g_ui_cursor();
+    g_ui_draw_label(0, {row4_lbl.x, row4_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+    if (g_ui_set_cursor) g_ui_set_cursor({row4_origin.x, row4_origin.y + line_h});
+
+    // Row 5: Embedded Vehicle Engine Volume Trim & Mute + Toast Readout (persisted in settings.vehicle_framework.toml)
+    const UiVec2 row5_origin = g_ui_cursor();
+    if (g_ui_paper_button("Engine -10%###vf_evdn", 0u, 0u, 0.80f, nullptr)) {
+        g_eng_volume_pct = (g_eng_volume_pct > 10u) ? (g_eng_volume_pct - 10u) : 0u;
+        cfg_dirty = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.30f);
+    if (g_ui_paper_button("Engine +10%###vf_evup", 0u, 0u, 0.80f, nullptr)) {
+        g_eng_volume_pct = (g_eng_volume_pct + 10u <= 150u) ? (g_eng_volume_pct + 10u) : 150u;
+        cfg_dirty = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.30f);
+    const char* eng_mute_lbl = g_eng_muted ? "Engine: MUTED###vf_emute" : "Engine: ACTIVE###vf_emute";
+    if (g_ui_paper_button(eng_mute_lbl, 0u, g_eng_muted ? 1u : 0u, 0.80f, nullptr)) {
+        g_eng_muted = !g_eng_muted;
+        cfg_dirty = true;
+    }
+    g_ui_same_line(0.0f, unit * 0.45f);
+    g_ui_tmp[0] = '\0';
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Engine ");
+    append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_eng_volume_pct > 150u ? 150u : g_eng_volume_pct);
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "% (Voices ");
+    append_u32(g_ui_tmp, sizeof(g_ui_tmp), g_vf_engine_pool.count_in_use_voices());
+    cstr_append(g_ui_tmp, sizeof(g_ui_tmp), ")");
     if (g_toast_timer_s > 0.0f && g_toast_msg[0] != '\0') {
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "  |  ");
         cstr_append(g_ui_tmp, sizeof(g_ui_tmp), g_toast_msg);
     }
-    const UiVec2 row4_lbl = g_ui_cursor();
-    g_ui_draw_label(0, {row4_lbl.x, row4_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
-    if (g_ui_set_cursor) g_ui_set_cursor({row4_origin.x, row4_origin.y + line_h});
+    const UiVec2 row5_lbl = g_ui_cursor();
+    g_ui_draw_label(0, {row5_lbl.x, row5_lbl.y + unit * 0.25f}, g_ui_tmp, 0.0f, 0);
+    if (g_ui_set_cursor) g_ui_set_cursor({row5_origin.x, row5_origin.y + line_h});
     if (g_ui_dummy) g_ui_dummy({1.0f, unit * 0.25f});
     if (cfg_dirty) save_sfx_config();
 }
@@ -5694,9 +6013,128 @@ void svc_request_mp_sync() {
     g_vf.request_full_sync_from_host();
 }
 
+// ============================================================================
+// Embedded Vehicle Engine Audio Service ("dt.engine_sounds" v1 compatible)
+// ============================================================================
+uint32_t vf_eng_acquire_voice(const char* profile_id) {
+    request_vf_engine_bank_async_by_id(profile_id);
+    return g_vf_engine_pool.acquire_voice(profile_id, false, 0u);
+}
+
+void vf_eng_release_voice(uint32_t handle) {
+    g_vf_engine_pool.release_voice(handle);
+}
+
+uint8_t vf_eng_set_voice_profile(uint32_t handle, const char* profile_id) {
+    request_vf_engine_bank_async_by_id(profile_id);
+    return g_vf_engine_pool.set_voice_profile(handle, profile_id) ? 1u : 0u;
+}
+
+uint8_t vf_eng_register_custom_bank(const char* profile_id, const char* bank_dir_utf8, const DtEngineVoiceConfig* cfg) {
+    if (!profile_id || !profile_id[0] || !bank_dir_utf8 || !bank_dir_utf8[0] || !cfg) return 0u;
+    if (!quick_check_vf_bank_dir_main(bank_dir_utf8)) return 0u;
+    return g_vf_engine_pool.register_custom_profile(profile_id, bank_dir_utf8, *cfg, nullptr) ? 1u : 0u;
+}
+
+void vf_eng_update_voice(uint32_t handle, const DtEngineVoiceInput* input) {
+    if (!input) return;
+    g_vf_engine_pool.update_voice(handle, *input);
+}
+
+void vf_eng_trigger_oneshot(uint32_t handle, uint32_t shot_kind, float strength) {
+    g_vf_engine_pool.trigger_oneshot(handle, shot_kind, strength);
+}
+
+uint8_t vf_eng_get_voice_telemetry(uint32_t handle, DtEngineVoiceTelemetry* out_tel) {
+    if (!out_tel) return 0u;
+    return g_vf_engine_pool.get_voice_telemetry(handle, *out_tel) ? 1u : 0u;
+}
+
+uint32_t vf_eng_get_profile_count() { return g_vf_engine_pool.profile_count; }
+
+const char* vf_eng_get_profile_id(uint32_t index) {
+    return (index < g_vf_engine_pool.profile_count) ? g_vf_engine_pool.profiles[index].id : nullptr;
+}
+
+void vf_eng_set_master_gain(float gain) {
+    const float clamped = dt_eng::clampf(gain, 0.0f, 1.5f);
+    g_vf_engine_pool.settings.master_gain = clamped;
+    g_eng_volume_pct = static_cast<uint32_t>(clamped * 100.0f + 0.5f);
+}
+
+float vf_eng_get_master_gain() { return g_vf_engine_pool.settings.master_gain; }
+
+void vf_eng_set_stock_mode(uint32_t) {}
+
+uint32_t vf_eng_get_stock_mode() { return DT_ENG_STOCK_CUSTOM_ONLY; }
+
+uint32_t vf_eng_get_active_voice_count() { return g_vf_engine_pool.count_in_use_voices(); }
+
+void vf_eng_set_layer_mix(const DtEngineLayerMix* mix) {
+    if (mix) g_vf_engine_pool.set_layer_mix(*mix);
+}
+
+void vf_eng_get_layer_mix(DtEngineLayerMix* out_mix) {
+    if (out_mix) *out_mix = g_vf_engine_pool.get_layer_mix();
+}
+
+void vf_eng_set_track_gain(float gain) { g_vf_engine_pool.set_track_gain(gain); }
+
+float vf_eng_get_track_gain() { return g_vf_engine_pool.get_track_gain(); }
+
+const DtEngineSoundsApi g_vf_engine_svc_vtable = {
+    DT_ENGINE_SOUNDS_API_VERSION,
+    sizeof(DtEngineSoundsApi),
+    vf_eng_acquire_voice,
+    vf_eng_release_voice,
+    vf_eng_set_voice_profile,
+    vf_eng_register_custom_bank,
+    vf_eng_update_voice,
+    vf_eng_trigger_oneshot,
+    vf_eng_get_voice_telemetry,
+    vf_eng_get_profile_count,
+    vf_eng_get_profile_id,
+    vf_eng_set_master_gain,
+    vf_eng_get_master_gain,
+    vf_eng_set_stock_mode,
+    vf_eng_get_stock_mode,
+    vf_eng_get_active_voice_count,
+    vf_eng_set_layer_mix,
+    vf_eng_get_layer_mix,
+    vf_eng_set_track_gain,
+    vf_eng_get_track_gain,
+};
+
+void init_default_bp_engine_banks() {
+    for (uint32_t i = 0u; i < dt_vf::kMaxBlueprints; ++i) {
+        g_bp_engine_banks[i] = VfBlueprintEngineBankInfo{};
+    }
+    for (uint32_t i = 0u; i < g_vf.blueprint_count && i < dt_vf::kMaxBlueprints; ++i) {
+        const auto& bp = g_vf.blueprints[i];
+        auto& info = g_bp_engine_banks[i];
+        dt_vf::cstr_copy(info.profile_id, sizeof(info.profile_id), bp.engine_profile_id);
+        if (dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact")) {
+            dt_vf::cstr_copy(info.profile_id, sizeof(info.profile_id), "skidsteer_diesel_i4");
+            dt_vf::cstr_copy(info.bank_rel_dir, sizeof(info.bank_rel_dir), "assets/audio/banks/skidsteer_diesel_i4");
+            info.cfg = dt_vf::kSkidSteerDieselI4Config;
+            info.has_bank_dir = true;
+        } else if (dt_vf::cstr_eq(bp.id, "dt_buggy_maverick")) {
+            dt_vf::cstr_copy(info.profile_id, sizeof(info.profile_id), "utv_turbo_i3");
+            dt_vf::cstr_copy(info.bank_rel_dir, sizeof(info.bank_rel_dir), "assets/audio/banks/utv_turbo_i3");
+            info.cfg = dt_vf::kBajaUtvTurboI3Config;
+            info.has_bank_dir = true;
+        } else if (dt_vf::cstr_eq(bp.id, "dt_trencher_tx240")) {
+            dt_vf::cstr_copy(info.profile_id, sizeof(info.profile_id), "tx240_diesel_i6");
+            dt_vf::cstr_copy(info.bank_rel_dir, sizeof(info.bank_rel_dir), "assets/audio/banks/tx240_diesel_i6");
+            info.cfg = dt_vf::kTx240DieselI6Config;
+            info.has_bank_dir = true;
+        }
+    }
+}
+
 // Load and apply pack's runtime <pack>_audio.toml overrides (engine bank config + per-SFX gain/distance).
 void load_pack_audio_toml(uint32_t bp_idx, const char* pack_dir) {
-    if (bp_idx >= g_vf.blueprint_count || !pack_dir || !pack_dir[0]) return;
+    if (bp_idx >= g_vf.blueprint_count || bp_idx >= dt_vf::kMaxBlueprints || !pack_dir || !pack_dir[0]) return;
     const auto& bp = g_vf.blueprints[bp_idx];
     const bool is_skid = dt_vf::cstr_eq(bp.id, "dt_skidsteer_compact");
     const bool is_buggy = dt_vf::cstr_eq(bp.id, "dt_buggy_maverick");
@@ -5714,109 +6152,69 @@ void load_pack_audio_toml(uint32_t bp_idx, const char* pack_dir) {
     free_sdl_asset_file(raw);
     if (!ok) return;
 
+    auto& bank_info = g_bp_engine_banks[bp_idx];
     if (g_pack_audio_scratch.engine_profile_id[0] != '\0') {
         dt_vf::cstr_copy(g_vf.blueprints[bp_idx].engine_profile_id,
                          sizeof(g_vf.blueprints[bp_idx].engine_profile_id),
                          g_pack_audio_scratch.engine_profile_id);
-        if (is_skid) {
-            dt_vf::cstr_copy(g_skid_profile_id, sizeof(g_skid_profile_id), g_pack_audio_scratch.engine_profile_id);
-        } else if (is_tx240) {
-            dt_vf::cstr_copy(g_tx240_profile_id, sizeof(g_tx240_profile_id), g_pack_audio_scratch.engine_profile_id);
-        }
+        dt_vf::cstr_copy(bank_info.profile_id, sizeof(bank_info.profile_id), g_pack_audio_scratch.engine_profile_id);
+    }
+    if (g_pack_audio_scratch.engine_bank_dir[0] != '\0') {
+        dt_vf::cstr_copy(bank_info.bank_rel_dir, sizeof(bank_info.bank_rel_dir), g_pack_audio_scratch.engine_bank_dir);
+        bank_info.has_bank_dir = true;
+    }
+    if (g_pack_audio_scratch.has_engine_cfg != 0u) {
+        bank_info.cfg = g_pack_audio_scratch.engine_cfg;
     }
     if (g_pack_audio_scratch.contact_kind != DT_ENG_CONTACT_AUTO) {
         g_vf.blueprints[bp_idx].default_contact_kind = g_pack_audio_scratch.contact_kind;
     }
     if (is_skid) {
-        if (g_pack_audio_scratch.engine_bank_dir[0] != '\0') {
-            dt_vf::cstr_copy(g_skid_bank_rel_dir, sizeof(g_skid_bank_rel_dir), g_pack_audio_scratch.engine_bank_dir);
-        }
-        if (g_pack_audio_scratch.has_engine_cfg != 0u) {
-            g_skid_engine_cfg_runtime = g_pack_audio_scratch.engine_cfg;
-        }
         g_vf_sfx.apply_toml_config(true, g_pack_audio_scratch);
     } else if (is_buggy) {
         g_vf_sfx.apply_toml_config(false, g_pack_audio_scratch);
     } else if (is_tx240) {
-        if (g_pack_audio_scratch.engine_bank_dir[0] != '\0') {
-            dt_vf::cstr_copy(g_tx240_bank_rel_dir, sizeof(g_tx240_bank_rel_dir), g_pack_audio_scratch.engine_bank_dir);
-        }
-        if (g_pack_audio_scratch.has_engine_cfg != 0u) {
-            g_tx240_engine_cfg_runtime = g_pack_audio_scratch.engine_cfg;
-        }
         g_vf_sfx.apply_tx240_toml_config(g_pack_audio_scratch);
     }
 }
 
-void try_register_skidsteer_engine_bank() {
-    if (g_skid_bank_registered || !g_vf.audio.svc || !g_vf.audio.svc->register_custom_bank) return;
-    // Locate S70 pack directory strictly from the registered vehicle pack table (NEVER fall back to vehicle-framework dir!).
-    int32_t skid_bp_idx = -1;
-    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
-        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_skidsteer_compact")) {
-            skid_bp_idx = static_cast<int32_t>(i);
-            break;
-        }
-    }
-    if (skid_bp_idx < 0) return;
-    const char* pack_dir = g_vf.get_blueprint_pack_dir(static_cast<uint32_t>(skid_bp_idx));
-    if (!pack_dir || pack_dir[0] == '\0') return; // Wait until s70-skidsteer registers its real pack dir!
+void try_register_blueprint_engine_bank(uint32_t bp_idx) {
+    if (bp_idx >= g_vf.blueprint_count || bp_idx >= dt_vf::kMaxBlueprints) return;
+    auto& info = g_bp_engine_banks[bp_idx];
+    if (info.registered || !info.has_bank_dir || info.profile_id[0] == '\0' || info.bank_rel_dir[0] == '\0') return;
+    const char* pack_dir = g_vf.get_blueprint_pack_dir(bp_idx);
+    if (!pack_dir || pack_dir[0] == '\0') return; // Wait until pack registers its own directory!
 
-    static char s_skid_bank_dir[512];
-    dt_vf::cstr_copy(s_skid_bank_dir, sizeof(s_skid_bank_dir), pack_dir);
-    if (!cstr_append(s_skid_bank_dir, sizeof(s_skid_bank_dir), "\\")) return;
-    for (size_t i = 0u; g_skid_bank_rel_dir[i]; ++i) {
-        char ch[2] = {(g_skid_bank_rel_dir[i] == '/') ? '\\' : g_skid_bank_rel_dir[i], '\0'};
-        if (!cstr_append(s_skid_bank_dir, sizeof(s_skid_bank_dir), ch)) return;
+    static char s_bp_bank_dir[512];
+    dt_vf::cstr_copy(s_bp_bank_dir, sizeof(s_bp_bank_dir), pack_dir);
+    if (!cstr_append(s_bp_bank_dir, sizeof(s_bp_bank_dir), "\\")) return;
+    for (size_t i = 0u; info.bank_rel_dir[i]; ++i) {
+        char ch[2] = {(info.bank_rel_dir[i] == '/') ? '\\' : info.bank_rel_dir[i], '\0'};
+        if (!cstr_append(s_bp_bank_dir, sizeof(s_bp_bank_dir), ch)) return;
     }
-    if (g_vf.audio.svc->register_custom_bank(g_skid_profile_id, s_skid_bank_dir, &g_skid_engine_cfg_runtime) != 0u) {
-        g_skid_bank_registered = true;
-        dt_vf::cstr_copy(g_vf.blueprints[skid_bp_idx].engine_profile_id,
-                         sizeof(g_vf.blueprints[skid_bp_idx].engine_profile_id),
-                         g_skid_profile_id);
-        // Acquire custom voice for any already-spawned S70 that started before bank registration completed
+
+    if (vf_eng_register_custom_bank(info.profile_id, s_bp_bank_dir, &info.cfg) != 0u) {
+        info.registered = true;
+        dt_vf::cstr_copy(g_vf.blueprints[bp_idx].engine_profile_id,
+                         sizeof(g_vf.blueprints[bp_idx].engine_profile_id),
+                         info.profile_id);
+        request_vf_engine_bank_async_by_id(info.profile_id);
+        // Acquire embedded voice for any already-spawned vehicle of this blueprint (e.g. sidecar or MP remote spawn),
+        // migrating away from any temporary external fallback handle so all pack vehicles mix on VF's single stream.
         for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
             auto& v = g_vf.vehicles[vi];
-            if (v.active && v.blueprint_idx == static_cast<uint32_t>(skid_bp_idx) && v.audio_voice_handle == 0u) {
-                v.audio_voice_handle = g_vf.audio.acquire(g_skid_profile_id);
+            if (v.active && v.blueprint_idx == bp_idx
+                && (v.audio_voice_handle == 0u || dt_vf::VehicleAudioBridge::is_external_handle(v.audio_voice_handle))) {
+                if (v.audio_voice_handle != 0u) g_vf.audio.release(v.audio_voice_handle);
+                v.audio_voice_handle = g_vf.audio.acquire(info.profile_id);
             }
         }
-        if (g_api && g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Registered custom S70 engine bank 'skidsteer_diesel_i4'");
-    }
-}
-
-void try_register_tx240_engine_bank() {
-    if (g_tx240_bank_registered || !g_vf.audio.svc || !g_vf.audio.svc->register_custom_bank) return;
-    int32_t tx_bp_idx = -1;
-    for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
-        if (dt_vf::cstr_eq(g_vf.blueprints[i].id, "dt_trencher_tx240")) {
-            tx_bp_idx = static_cast<int32_t>(i);
-            break;
+        if (g_api && g_api->log) {
+            g_ui_tmp[0] = '\0';
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), "Registered embedded VF engine bank: ");
+            cstr_append(g_ui_tmp, sizeof(g_ui_tmp), info.profile_id);
+            g_api->log(DT_LOG_INFO, kLogTag, g_ui_tmp);
         }
-    }
-    if (tx_bp_idx < 0) return;
-    const char* pack_dir = g_vf.get_blueprint_pack_dir(static_cast<uint32_t>(tx_bp_idx));
-    if (!pack_dir || pack_dir[0] == '\0') return;
-
-    static char s_tx_bank_dir[512];
-    dt_vf::cstr_copy(s_tx_bank_dir, sizeof(s_tx_bank_dir), pack_dir);
-    if (!cstr_append(s_tx_bank_dir, sizeof(s_tx_bank_dir), "\\")) return;
-    for (size_t i = 0u; g_tx240_bank_rel_dir[i]; ++i) {
-        char ch[2] = {(g_tx240_bank_rel_dir[i] == '/') ? '\\' : g_tx240_bank_rel_dir[i], '\0'};
-        if (!cstr_append(s_tx_bank_dir, sizeof(s_tx_bank_dir), ch)) return;
-    }
-    if (g_vf.audio.svc->register_custom_bank(g_tx240_profile_id, s_tx_bank_dir, &g_tx240_engine_cfg_runtime) != 0u) {
-        g_tx240_bank_registered = true;
-        dt_vf::cstr_copy(g_vf.blueprints[tx_bp_idx].engine_profile_id,
-                         sizeof(g_vf.blueprints[tx_bp_idx].engine_profile_id),
-                         g_tx240_profile_id);
-        for (uint32_t vi = 0u; vi < dt_vf::kMaxActiveVehicles; ++vi) {
-            auto& v = g_vf.vehicles[vi];
-            if (v.active && v.blueprint_idx == static_cast<uint32_t>(tx_bp_idx) && v.audio_voice_handle == 0u) {
-                v.audio_voice_handle = g_vf.audio.acquire(g_tx240_profile_id);
-            }
-        }
-        if (g_api && g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Registered custom TX240 engine bank 'tx240_diesel_i6'");
     }
 }
 
@@ -5878,9 +6276,9 @@ void on_post_init_bind_services(void*) {
         uint32_t ver = 0u;
         const auto* eng_svc = static_cast<const DtEngineSoundsApi*>(
             g_api->query_service(DT_ENGINE_SOUNDS_SERVICE_NAME, DT_ENGINE_SOUNDS_API_VERSION, &ver));
-        if (eng_svc) {
+        if (eng_svc && eng_svc != &g_vf_engine_svc_vtable) {
             g_vf.audio.attach_service(eng_svc);
-            if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound dt.engine_sounds v1 service");
+            if (g_api->log) g_api->log(DT_LOG_INFO, kLogTag, "Post-init bound optional external dt.engine_sounds v1 stock-bank fallback");
         }
     }
     if (g_vf_renderer.temporal_mv_svc == nullptr) {
@@ -5963,6 +6361,7 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
         if (!g_asset_worker_thread) {
             g_vf_renderer.release_cpu_meshes();
             g_vf_sfx.release_clips();
+            free_vf_eng_owned_allocs();
         }
     }
     return 1;
@@ -5982,6 +6381,9 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     }
 
     g_vf.init_defaults();
+    g_vf_engine_pool.init_custom_only_pool();
+    g_vf.audio.attach_local_service(&g_vf_engine_svc_vtable);
+    init_default_bp_engine_banks();
     // Gate built-in S70, Baja Buggy & TX240 blueprints on their standalone vehicle pack mods
     // (mods/s70-skidsteer, mods/baja-buggy, mods/tx240-trencher) calling register_vehicle_pack().
     for (uint32_t i = 0u; i < g_vf.blueprint_count; ++i) {
@@ -6348,11 +6750,22 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     if (DT_HOST_HAS_FIELD(api, register_service) && api->register_service) {
         rc = api->register_service(DT_VEHICLE_FRAMEWORK_SERVICE_NAME, DT_VEHICLE_FRAMEWORK_API_VERSION, &g_vf_service_vtable);
         if (rc != DT_MOD_OK) return rc;
+        // If standalone engine-sounds (priority 45) is not loaded, publish VF's embedded engine synth
+        // under "dt.engine_sounds" v1 so third-party vehicle/audio plugins can register custom banks too.
+        if (g_vf.audio.svc == nullptr) {
+            uint32_t existing_ver = 0u;
+            const void* existing_eng = (DT_HOST_HAS_FIELD(api, query_service) && api->query_service)
+                ? api->query_service(DT_ENGINE_SOUNDS_SERVICE_NAME, DT_ENGINE_SOUNDS_API_VERSION, &existing_ver)
+                : nullptr;
+            if (!existing_eng) {
+                (void)api->register_service(DT_ENGINE_SOUNDS_SERVICE_NAME, DT_ENGINE_SOUNDS_API_VERSION, &g_vf_engine_svc_vtable);
+            }
+        }
     }
 
     if (api->log) {
         api->log(DT_LOG_INFO, kLogTag,
-                 "Dirt Town Vehicle Framework v2.0.0 initialized (Jolt Dynamic Chassis, Multi-Roller Tracks, Ackermann, 16p MP)");
+                 "Dirt Town Vehicle Framework v2.0.0 initialized (Jolt Dynamic Chassis, Embedded 48 kHz Engine+SFX Mixer, Multi-Roller Tracks, 16p MP)");
     }
     return DT_MOD_OK;
 }
