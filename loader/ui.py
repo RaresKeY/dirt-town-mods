@@ -95,6 +95,7 @@ from core import (
     expected_official_format_for_build,
     filter_unacknowledged_dll_entries,
     format_build_label,
+    format_chainload_mods_dir_csv,
     format_game_status,
     format_mod_summary,
     format_untrusted_dll_lines,
@@ -110,6 +111,7 @@ from core import (
     load_trust_prefs,
     mod_matches_mp_filter,
     parse_chainload_csv,
+    parse_chainload_mods_dir_csv,
     read_config_text,
     reconcile_mod_selection,
     record_acknowledged_dlls,
@@ -2625,6 +2627,19 @@ class Window(QMainWindow):
         cl.addWidget(add_chain)
         adv_form.addRow(self._make_form_label("Chainload"), chain_row)
 
+        saved_iso_mods = str(self.prefs.value("chainload_mods_dirs", ""))
+        self.chainload_iso_edit = QLineEdit(saved_iso_mods)
+        self.chainload_iso_edit.setFixedHeight(26)
+        self.chainload_iso_edit.setPlaceholderText(
+            "Opt-in IAT mods/ per DLL (e.g. dt_chainload_comp.dll=dt_loader_mods/comp)"
+        )
+        self.chainload_iso_edit.setToolTip(
+            "Optional opt-in per-DLL IAT mods/ virtualization ([chainload_mods_dir] in dt_mods.toml). "
+            "Maps comma-separated DLL=relative_dir pairs so multiple mods/-scanning loaders can stay isolated. "
+            "Leave empty for untouched black-box chainloading; keep DllMain-sync loaders on default mods/."
+        )
+        adv_form.addRow(self._make_form_label("Isolated mods/"), self.chainload_iso_edit)
+
         trust_row = QWidget(objectName="transparent")
         trust_row.setFixedHeight(26)
         trl = QHBoxLayout(trust_row)
@@ -2643,7 +2658,7 @@ class Window(QMainWindow):
         self._refresh_trust_status()
 
         fields.addWidget(self.advanced_box)
-        self._advanced_expanded = bool(saved_chainload.strip())
+        self._advanced_expanded = bool(saved_chainload.strip() or saved_iso_mods.strip())
         self._apply_advanced_visibility()
 
         log_rule = QFrame(objectName="subRule")
@@ -3398,7 +3413,10 @@ class Window(QMainWindow):
         chain_text = ", ".join(rec.get("chainload_dlls", ()))
         self.chainload_edit.setText(chain_text)
         self.prefs.setValue("chainload", chain_text)
-        if chain_text.strip():
+        iso_text = format_chainload_mods_dir_csv(rec.get("chainload_mods_dirs"))
+        self.chainload_iso_edit.setText(iso_text)
+        self.prefs.setValue("chainload_mods_dirs", iso_text)
+        if chain_text.strip() or iso_text.strip():
             self._advanced_expanded = True
             self._apply_advanced_visibility()
 
@@ -3438,6 +3456,12 @@ class Window(QMainWindow):
         except ValueError as err:
             self._set_status_msg(f"Invalid chainload list: {err}", "error")
             return False
+        raw_iso = self.chainload_iso_edit.text().strip()
+        try:
+            iso_dirs = parse_chainload_mods_dir_csv(raw_iso) if raw_iso else {}
+        except ValueError as err:
+            self._set_status_msg(f"Invalid isolated mods/ mapping: {err}", "error")
+            return False
         enabled_ids = [m.id for m in self.enabled_mods()]
         order = self._effective_overlay_order()
         try:
@@ -3447,6 +3471,7 @@ class Window(QMainWindow):
                 enabled_ids,
                 overlay_order=order,
                 chainload_dlls=chainloads,
+                chainload_mods_dirs=iso_dirs or None,
             )
         except Exception as err:
             self.append_log(f"Failed to save profile '{clean}': {err}")
@@ -3802,6 +3827,10 @@ class Window(QMainWindow):
 
             if st.chainload_dlls and not self.chainload_edit.text().strip():
                 self.chainload_edit.setText(", ".join(st.chainload_dlls))
+                self._advanced_expanded = True
+                self._apply_advanced_visibility()
+            if st.chainload_mods_dirs and not self.chainload_iso_edit.text().strip():
+                self.chainload_iso_edit.setText(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
                 self._advanced_expanded = True
                 self._apply_advanced_visibility()
             self._rebuild_health_banner(st)
@@ -4337,12 +4366,16 @@ class Window(QMainWindow):
             raw_chain = self.chainload_edit.text().strip()
             self.prefs.setValue("chainload", raw_chain)
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
+            raw_iso = self.chainload_iso_edit.text().strip()
+            self.prefs.setValue("chainload_mods_dirs", raw_iso)
+            iso_dirs = parse_chainload_mods_dir_csv(raw_iso) if raw_iso else {}
             entries = collect_untrusted_dll_entries(
                 game_dir=game,
                 enabled_mods=selected,
                 chainload_dlls=chainloads,
                 preserve_foreign_host=True,
                 kit_dir=self.kit_dir,
+                data_dir=self.data_dir,
                 loader_dir=self.loader_dir,
             )
             if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
@@ -4356,6 +4389,7 @@ class Window(QMainWindow):
                 self.loader_dir,
                 provider_paths=self._provider_map(),
                 chainload_dlls=chainloads,
+                chainload_mods_dirs=iso_dirs or None,
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
             )
@@ -4373,6 +4407,11 @@ class Window(QMainWindow):
             self.prefs.setValue("chainload", chain_str)
             if chain_list:
                 self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
+            iso_applied = state.get("chainload_mods_dirs") or {}
+            if iso_applied:
+                iso_str = format_chainload_mods_dir_csv(iso_applied)
+                self.prefs.setValue("chainload_mods_dirs", iso_str)
+                self.append_log(f"Opt-in IAT mods/ isolation active via [chainload_mods_dir]: {iso_str}")
             if state.get("save_backup_id"):
                 self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']} (saves untouched).")
             if state.get("stashed_modded_backup_id"):

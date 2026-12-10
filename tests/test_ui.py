@@ -419,19 +419,22 @@ class TestQtUI(unittest.TestCase):
 
                 # Named profiles: save, mutate selection, reload profile, then delete profile.
                 win.chainload_edit.setText("extra_chain.dll")
+                win.chainload_iso_edit.setText("extra_chain.dll=dt_loader_mods/extra")
                 self.assertTrue(win.save_current_profile("TweakRun"))
                 self.assertEqual(win.profile_combo.currentText(), "TweakRun")
                 self.assertTrue(win.delete_profile_btn.isEnabled())
 
-                # Uncheck ov-b and clear chainload, then switch back to TweakRun.
+                # Uncheck ov-b and clear chainload + isolated mods, then switch back to TweakRun.
                 ov_b_row = next(i for i, m in enumerate(win.mods) if m.id == "ov-b")
                 win.mod_list.item(ov_b_row).setCheckState(Qt.CheckState.Unchecked)
                 win.chainload_edit.setText("")
+                win.chainload_iso_edit.setText("")
                 self.assertNotIn("ov-b", {m.id for m in win.enabled_mods()})
 
                 self.assertTrue(win.apply_profile_by_name("TweakRun"))
                 self.assertIn("ov-b", {m.id for m in win.enabled_mods()})
                 self.assertEqual(win.chainload_edit.text(), "extra_chain.dll")
+                self.assertEqual(win.chainload_iso_edit.text(), "extra_chain.dll=dt_loader_mods/extra")
                 self.assertEqual(win._effective_overlay_order(), ["ov-b", "ov-a"])
 
                 self.assertTrue(win.delete_active_profile())
@@ -467,8 +470,10 @@ class TestQtUI(unittest.TestCase):
 
                 # Apply passes overlay_order cleanly into dt_overlays/order.toml.
                 win.chainload_edit.setText("")
+                win.chainload_iso_edit.setText("")
                 win.profile_edit.setText(str(profile_dir))
-                win.on_apply()
+                with patch.object(core, "FIRST_PARTY_DLL_DIGESTS", {sha256_bytes(_make_win64_dll(b"asset-overlay"))}):
+                    win.on_apply()
                 # Re-verify using deploy_to_steam with verify_depot=False or check state:
                 # Since our synthetic fixture lacks all 138 stock depot files, test deploy wiring directly via mock.
             finally:
@@ -492,6 +497,8 @@ class TestQtUI(unittest.TestCase):
             win = self._new_window(kit_dir, data_dir, game_dir)
             try:
                 win.profile_edit.setText(str(profile_dir))
+                win.chainload_edit.setText("dt_chainload_comp.dll")
+                win.chainload_iso_edit.setText("dt_chainload_comp.dll=dt_loader_mods/comp")
                 captured_deploy = {}
                 captured_uninstall = {}
 
@@ -504,13 +511,15 @@ class TestQtUI(unittest.TestCase):
                     return {"restored_foreign_host": False, "restored_foreign_winmm": False}
 
                 import ui
-                with patch.object(ui, "deploy_to_steam", side_effect=fake_deploy), \
+                with patch.object(win, "confirm_untrusted_dlls", return_value=True), \
+                     patch.object(ui, "deploy_to_steam", side_effect=fake_deploy), \
                      patch.object(ui, "uninstall_from_steam", side_effect=fake_uninstall):
                     win.on_apply()
                     win.on_uninstall()
 
                 self.assertEqual(captured_deploy["overlay_order"], ["ov2", "ov1"])
                 self.assertEqual(captured_deploy["profile_dir"], profile_dir)
+                self.assertEqual(captured_deploy["chainload_mods_dirs"], {"dt_chainload_comp.dll": "dt_loader_mods/comp"})
                 self.assertEqual(captured_uninstall["profile_dir"], profile_dir)
             finally:
                 win.close()
@@ -1153,7 +1162,8 @@ class TestTkUI(unittest.TestCase):
                 self.assertIn("community-modloader", [m.id for m in app.mods])
 
                 # Multi-ZIP import in Tk (including conflicting dlss/fsr pair).
-                imported, errors = app.import_zip_paths([z_ao, z_dlss, z_fsr, z_ov1, z_ov2])
+                with patch.object(app, "confirm_untrusted_dlls", return_value=True):
+                    imported, errors = app.import_zip_paths([z_ao, z_dlss, z_fsr, z_ov1, z_ov2])
                 self.assertEqual(len(imported), 5)
                 self.assertEqual(errors, [])
 
@@ -1187,11 +1197,15 @@ class TestTkUI(unittest.TestCase):
                 self.assertEqual(app._effective_overlay_order(), ["ov-b", "ov-a"])
                 self.assertTrue(any(c["resolution"] == "same-key override" for c in app._overlay_conflict_items))
 
-                # Named profile save / load / delete in Tk.
+                # Named profile save / load / delete in Tk (including opt-in isolated mods/).
+                app.chainload_var.set("dt_chainload_comp.dll")
+                app.chainload_iso_var.set("dt_chainload_comp.dll=dt_loader_mods/comp")
                 self.assertTrue(app.save_current_profile("TkPreset"))
                 app.mod_check_vars["ov-b"].set(False)
+                app.chainload_iso_var.set("")
                 self.assertTrue(app.apply_profile_by_name("TkPreset"))
                 self.assertTrue(app.mod_check_vars["ov-b"].get())
+                self.assertEqual(app.chainload_iso_var.get(), "dt_chainload_comp.dll=dt_loader_mods/comp")
                 self.assertTrue(app.delete_active_profile())
                 self.assertNotIn("TkPreset", core.load_profiles(data_dir))
 

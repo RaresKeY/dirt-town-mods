@@ -1022,7 +1022,7 @@ class PackModRow(QFrame):
         if mp_note:
             lines.append(mp_note)
         if self.contains_dll:
-            lines.append("Warning: contains native Win64 .dll executable code.")
+            lines.append("Contains native Win64 .dll executable code.")
         if getattr(self.mod_insp, "local_from_kit", False):
             lines.append("Local copy comes from the loader kit (bundled kit mods are not overwritten).")
         hint = str(getattr(entry, "source_hint", "") or "").strip()
@@ -1116,8 +1116,8 @@ class PackImportPreviewDialog(QDialog):
         root.addLayout(hdr_col)
 
         # Prominent Amber DLL Trust Warning Banner (when any mod contains native Win64 .dll code)
-        dll_ids = tuple(getattr(inspection, "dll_mod_ids", ()) or ())
-        if not dll_ids:
+        dll_ids = tuple(getattr(inspection, "untrusted_dll_mod_ids", getattr(inspection, "dll_mod_ids", ())) or ())
+        if not hasattr(inspection, "untrusted_dll_mod_ids") and not dll_ids:
             dll_ids = tuple(
                 str(mi.entry.id)
                 for mi in mods_tuple

@@ -367,6 +367,16 @@ class TestPackUIQt(unittest.TestCase):
         finally:
             self._dispose(dlg)
 
+        insp.untrusted_dll_mod_ids = ()
+        verified = ui_pack_qt.PackImportPreviewDialog(insp)
+        try:
+            verified.show()
+            self.app.processEvents()
+            self.assertTrue(verified.mod_rows["vehicle-framework"].dll_badge.isVisible())
+            self.assertFalse(verified.dll_warning_banner.isVisible())
+        finally:
+            self._dispose(verified)
+
         # Preset with no DLLs and no configs hides trust banner, disables config checkbox, uses Preset button text
         insp_preset = _make_synthetic_inspection(with_dll=False, with_configs=False, mode="preset")
         dlg2 = ui_pack_qt.PackImportPreviewDialog(insp_preset)

@@ -244,6 +244,7 @@ def build_portable_zip(
     lock: dict,
     out_dir: Path,
     *,
+    dll_catalog: bytes | None = None,
     extra_entries: dict[str, tuple[bytes, int]] | None = None,
     extra_file_entries: dict[str, tuple[Path, int]] | None = None,
     dest_name: str | None = None,
@@ -297,6 +298,7 @@ def build_portable_zip(
         *sorted({manifest for _, manifest in KNOWN_STOCK_BUILDS.values()}),
     ):
         entries[f"loader/{fname}"] = ((loader_dir / fname).read_bytes(), 0o644)
+    entries["loader/first-party-dlls.sha256"] = (dll_catalog if dll_catalog is not None else (loader_dir / "first-party-dlls.sha256").read_bytes(), 0o644)
     loader_media_dir = loader_dir / "media"
     if loader_media_dir.is_dir() and not loader_media_dir.is_symlink():
         for mfile in sorted(loader_media_dir.iterdir()):

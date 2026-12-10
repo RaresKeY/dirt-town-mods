@@ -612,7 +612,7 @@ class TkPackImportPreviewDialog(tk.Toplevel):
         body.pack(fill="both", expand=True)
 
         # Prominent Amber Trust Warning Banner for Win64 .dll executables
-        dll_ids = tuple(getattr(inspection, "dll_mod_ids", ()) or ())
+        dll_ids = tuple(getattr(inspection, "untrusted_dll_mod_ids", getattr(inspection, "dll_mod_ids", ())) or ())
         self.dll_warning_frame = tk.Frame(
             body, bg="#2b2214", highlightbackground="#7d5d28", highlightthickness=1, padx=10, pady=8,
         )

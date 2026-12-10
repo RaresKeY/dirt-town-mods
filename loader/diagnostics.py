@@ -682,6 +682,7 @@ def _collect_game_and_mods(
             "active_mods": list(st.active_mods),
             "active_non_native": list(st.active_non_native),
             "chainload_dlls": list(st.chainload_dlls),
+            "chainload_mods_dirs": {dll: rel for dll, rel in st.chainload_mods_dirs},
             "third_party_items": list(st.third_party_items),
             "health_issues": [
                 {

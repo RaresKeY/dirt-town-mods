@@ -932,6 +932,16 @@ inline void draw_chainload_tab_content(
             : BadgeStyle{"Config", abgr(230, 224, 208, 220), abgr(142, 132, 114, 190), abgr(82, 74, 62, 255)};
         draw_pill(ui, dl, pill_right - unit * 0.26f, row_mid_y, unit, src_badge, pill_right);
 
+        if (c.isolated_mods_dir[0]) {
+            const BadgeStyle iat_badge = {
+                "IAT",
+                abgr(218, 232, 224, 225),
+                abgr(92, 146, 122, 200),
+                abgr(32, 86, 62, 255)
+            };
+            draw_pill(ui, dl, pill_right - unit * 0.26f, row_mid_y, unit, iat_badge, pill_right);
+        }
+
         ui.set_cursor({rp.x, rp.y + row_h + unit * 0.12f});
         if (ui.dummy)
             ui.dummy({width, 1.0f});
@@ -959,6 +969,10 @@ inline void draw_chainload_tab_content(
     if (dc.detail[0]) {
         dt_host::cstr_append(st.detail_line2, sizeof(st.detail_line2), "  |  ");
         dt_host::cstr_append(st.detail_line2, sizeof(st.detail_line2), dc.detail);
+    }
+    if (dc.isolated_mods_dir[0]) {
+        dt_host::cstr_append(st.detail_line2, sizeof(st.detail_line2), "  |  IAT mods/ -> ");
+        dt_host::cstr_append(st.detail_line2, sizeof(st.detail_line2), dc.isolated_mods_dir);
     }
 
     const UiPoint dp = ui.cursor();

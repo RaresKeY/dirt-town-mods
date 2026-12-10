@@ -452,6 +452,14 @@ class TestPackUITk(unittest.TestCase):
             finally:
                 dlg.destroy()
 
+            inspection.untrusted_dll_mod_ids = ()
+            verified = TkPackImportPreviewDialog(root_tk, inspection)
+            try:
+                self.assertIsNotNone(verified._mod_rows["vehicle-framework"]["dll_lbl"])
+                self.assertFalse(verified.dll_warning_frame.winfo_manager())
+            finally:
+                verified.destroy()
+
             # Non-DLL pack with bundled configs hides DLL banner and enables configs toggle (default False).
             clean_insp = SimpleNamespace(
                 source_kind="zip",
@@ -572,7 +580,8 @@ class TestPackUITk(unittest.TestCase):
                 self.assertIs(app._dnd_uninstall, cleanup_spy)
 
                 # Run queued initial_paths callback via root.update().
-                root_tk.update()
+                with patch.object(core, "FIRST_PARTY_DLL_DIGESTS", {sha256_bytes(_make_win64_dll(b"outlines"))}):
+                    root_tk.update()
                 self.assertIn("outlines", [m.id for m in app.mods])
 
                 # Route mixed drop: pack & preset -> open_pack_import, regular zip -> import_zip_paths, txt ignored.
@@ -766,7 +775,8 @@ class TestPackUITk(unittest.TestCase):
                 # Dropped files routing with real packs.is_pack_file: pack vs single-mod ZIP.
                 routed_packs: list[Path] = []
                 with patch.object(guest_app, "open_pack_import", side_effect=lambda p: routed_packs.append(Path(p))):
-                    guest_app.on_dropped_files([pack_out, z_extra_mod])
+                    with patch.object(guest_app, "confirm_untrusted_dlls", return_value=True):
+                        guest_app.on_dropped_files([pack_out, z_extra_mod])
                 self.assertEqual(routed_packs, [pack_out])
                 self.assertIn("extra-mod", [m.id for m in guest_app.mods])
             finally:

@@ -124,6 +124,7 @@ struct ByHandleFileInfo {
 };
 static_assert(sizeof(ByHandleFileInfo) == 52);
 
+constexpr DWORD kPageReadWrite = 0x04u;
 constexpr DWORD kPageExecuteRead = 0x20u;
 constexpr DWORD kPageExecuteReadWrite = 0x40u;
 constexpr DWORD kMemCommit = 0x1000u;
@@ -158,6 +159,7 @@ K32_IMPORT HANDLE __stdcall GetCurrentProcess(void);
 K32_IMPORT DWORD __stdcall GetCurrentProcessId(void);
 K32_IMPORT DWORD __stdcall GetLastError(void);
 K32_IMPORT HANDLE __stdcall CreateEventW(void*, BOOL, BOOL, const char16_t*);
+K32_IMPORT BOOL __stdcall CreateDirectoryW(const char16_t*, void*);
 K32_IMPORT BOOL __stdcall FlushInstructionCache(HANDLE, const void*, size_t);
 K32_IMPORT void __stdcall OutputDebugStringA(const char*);
 K32_IMPORT HANDLE __stdcall CreateFileW(const char16_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
@@ -388,6 +390,493 @@ uint8_t g_chainload_states[kMaxChainloads]{};
 size_t g_chainload_ready_count = 0;
 ChainloadEntry g_chainload_entries[kMaxChainloadInventory]{};
 size_t g_chainload_entry_count = 0;
+
+struct VfsSlotState {
+    bool active;
+    char target_rel_a[kMaxIsolatedModsDir];
+    char16_t target_rel_w[kMaxIsolatedModsDir];
+    void* orig[kVfsApiCount];
+    uint32_t patched_slots;
+    uint32_t patched_modules;
+};
+VfsSlotState g_vfs_slots[kMaxChainloads]{};
+
+size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot);
+
+template <size_t Slot>
+struct VfsThunks {
+    static inline void* load_orig(VfsApiId id) {
+        return __atomic_load_n(&g_vfs_slots[Slot].orig[static_cast<size_t>(id)], __ATOMIC_ACQUIRE);
+    }
+
+    static HANDLE __stdcall hk_CreateFileW(
+        const char16_t* path, DWORD access, DWORD share, void* sa, DWORD disp, DWORD flags, HANDLE tmpl
+    ) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char16_t*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE)>(
+            load_orig(VfsApiId::CreateFileW)
+        );
+        if (!fn)
+            return invalid_handle();
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, access, share, sa, disp, flags, tmpl);
+    }
+
+    static HANDLE __stdcall hk_CreateFileA(
+        const char* path, DWORD access, DWORD share, void* sa, DWORD disp, DWORD flags, HANDLE tmpl
+    ) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE)>(
+            load_orig(VfsApiId::CreateFileA)
+        );
+        if (!fn)
+            return invalid_handle();
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, access, share, sa, disp, flags, tmpl);
+    }
+
+    static HANDLE __stdcall hk_CreateFile2(
+        const char16_t* path, DWORD access, DWORD share, DWORD disp, void* ext_params
+    ) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char16_t*, DWORD, DWORD, DWORD, void*)>(
+            load_orig(VfsApiId::CreateFile2)
+        );
+        if (!fn)
+            return invalid_handle();
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, access, share, disp, ext_params);
+    }
+
+    static HANDLE __stdcall hk_FindFirstFileW(const char16_t* path, void* find_data) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char16_t*, void*)>(load_orig(VfsApiId::FindFirstFileW));
+        if (!fn)
+            return invalid_handle();
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, find_data);
+    }
+
+    static HANDLE __stdcall hk_FindFirstFileA(const char* path, void* find_data) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char*, void*)>(load_orig(VfsApiId::FindFirstFileA));
+        if (!fn)
+            return invalid_handle();
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, find_data);
+    }
+
+    static HANDLE __stdcall hk_FindFirstFileExW(
+        const char16_t* path, DWORD info_lvl, void* find_data, DWORD search_op, void* filter, DWORD flags
+    ) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char16_t*, DWORD, void*, DWORD, void*, DWORD)>(
+            load_orig(VfsApiId::FindFirstFileExW)
+        );
+        if (!fn)
+            return invalid_handle();
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, info_lvl, find_data, search_op, filter, flags);
+    }
+
+    static HANDLE __stdcall hk_FindFirstFileExA(
+        const char* path, DWORD info_lvl, void* find_data, DWORD search_op, void* filter, DWORD flags
+    ) {
+        auto fn = reinterpret_cast<HANDLE(__stdcall*)(const char*, DWORD, void*, DWORD, void*, DWORD)>(
+            load_orig(VfsApiId::FindFirstFileExA)
+        );
+        if (!fn)
+            return invalid_handle();
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, info_lvl, find_data, search_op, filter, flags);
+    }
+
+    static DWORD __stdcall hk_GetFileAttributesW(const char16_t* path) {
+        auto fn = reinterpret_cast<DWORD(__stdcall*)(const char16_t*)>(load_orig(VfsApiId::GetFileAttributesW));
+        if (!fn)
+            return 0xFFFFFFFFu;
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff);
+    }
+
+    static DWORD __stdcall hk_GetFileAttributesA(const char* path) {
+        auto fn = reinterpret_cast<DWORD(__stdcall*)(const char*)>(load_orig(VfsApiId::GetFileAttributesA));
+        if (!fn)
+            return 0xFFFFFFFFu;
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff);
+    }
+
+    static BOOL __stdcall hk_GetFileAttributesExW(const char16_t* path, DWORD info_lvl, void* info) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*, DWORD, void*)>(
+            load_orig(VfsApiId::GetFileAttributesExW)
+        );
+        if (!fn)
+            return 0;
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, info_lvl, info);
+    }
+
+    static BOOL __stdcall hk_GetFileAttributesExA(const char* path, DWORD info_lvl, void* info) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*, DWORD, void*)>(
+            load_orig(VfsApiId::GetFileAttributesExA)
+        );
+        if (!fn)
+            return 0;
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, info_lvl, info);
+    }
+
+    static BOOL __stdcall hk_CreateDirectoryW(const char16_t* path, void* sa) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*, void*)>(load_orig(VfsApiId::CreateDirectoryW));
+        if (!fn)
+            return 0;
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, sa);
+    }
+
+    static BOOL __stdcall hk_CreateDirectoryA(const char* path, void* sa) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*, void*)>(load_orig(VfsApiId::CreateDirectoryA));
+        if (!fn)
+            return 0;
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff, sa);
+    }
+
+    static BOOL __stdcall hk_RemoveDirectoryW(const char16_t* path) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*)>(load_orig(VfsApiId::RemoveDirectoryW));
+        if (!fn)
+            return 0;
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff);
+    }
+
+    static BOOL __stdcall hk_RemoveDirectoryA(const char* path) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*)>(load_orig(VfsApiId::RemoveDirectoryA));
+        if (!fn)
+            return 0;
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff);
+    }
+
+    static BOOL __stdcall hk_DeleteFileW(const char16_t* path) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*)>(load_orig(VfsApiId::DeleteFileW));
+        if (!fn)
+            return 0;
+        char16_t buf[kVfsMaxPath];
+        const char16_t* eff = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff);
+    }
+
+    static BOOL __stdcall hk_DeleteFileA(const char* path) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*)>(load_orig(VfsApiId::DeleteFileA));
+        if (!fn)
+            return 0;
+        char buf[kVfsMaxPath];
+        const char* eff = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath)
+            ? buf : path;
+        return fn(eff);
+    }
+
+    static BOOL __stdcall hk_MoveFileW(const char16_t* src, const char16_t* dst) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*, const char16_t*)>(load_orig(VfsApiId::MoveFileW));
+        if (!fn)
+            return 0;
+        char16_t buf_a[kVfsMaxPath];
+        char16_t buf_b[kVfsMaxPath];
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed);
+    }
+
+    static BOOL __stdcall hk_MoveFileA(const char* src, const char* dst) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*, const char*)>(load_orig(VfsApiId::MoveFileA));
+        if (!fn)
+            return 0;
+        char buf_a[kVfsMaxPath];
+        char buf_b[kVfsMaxPath];
+        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed);
+    }
+
+    static BOOL __stdcall hk_MoveFileExW(const char16_t* src, const char16_t* dst, DWORD flags) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*, const char16_t*, DWORD)>(
+            load_orig(VfsApiId::MoveFileExW)
+        );
+        if (!fn)
+            return 0;
+        char16_t buf_a[kVfsMaxPath];
+        char16_t buf_b[kVfsMaxPath];
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed, flags);
+    }
+
+    static BOOL __stdcall hk_MoveFileExA(const char* src, const char* dst, DWORD flags) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*, const char*, DWORD)>(
+            load_orig(VfsApiId::MoveFileExA)
+        );
+        if (!fn)
+            return 0;
+        char buf_a[kVfsMaxPath];
+        char buf_b[kVfsMaxPath];
+        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed, flags);
+    }
+
+    static BOOL __stdcall hk_CopyFileW(const char16_t* src, const char16_t* dst, BOOL fail_if_exists) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char16_t*, const char16_t*, BOOL)>(
+            load_orig(VfsApiId::CopyFileW)
+        );
+        if (!fn)
+            return 0;
+        char16_t buf_a[kVfsMaxPath];
+        char16_t buf_b[kVfsMaxPath];
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed, fail_if_exists);
+    }
+
+    static BOOL __stdcall hk_CopyFileA(const char* src, const char* dst, BOOL fail_if_exists) {
+        auto fn = reinterpret_cast<BOOL(__stdcall*)(const char*, const char*, BOOL)>(
+            load_orig(VfsApiId::CopyFileA)
+        );
+        if (!fn)
+            return 0;
+        char buf_a[kVfsMaxPath];
+        char buf_b[kVfsMaxPath];
+        const char* es = rewrite_isolated_mods_path_a(src, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char* ed = rewrite_isolated_mods_path_a(dst, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed, fail_if_exists);
+    }
+
+    static int32_t __stdcall hk_CopyFile2(const char16_t* src, const char16_t* dst, void* ext_params) {
+        auto fn = reinterpret_cast<int32_t(__stdcall*)(const char16_t*, const char16_t*, void*)>(
+            load_orig(VfsApiId::CopyFile2)
+        );
+        if (!fn)
+            return static_cast<int32_t>(0x80004005u);
+        char16_t buf_a[kVfsMaxPath];
+        char16_t buf_b[kVfsMaxPath];
+        const char16_t* es = rewrite_isolated_mods_path_w(src, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_a, kVfsMaxPath)
+            ? buf_a : src;
+        const char16_t* ed = rewrite_isolated_mods_path_w(dst, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf_b, kVfsMaxPath)
+            ? buf_b : dst;
+        return fn(es, ed, ext_params);
+    }
+
+    static HMODULE __stdcall hk_LoadLibraryW(const char16_t* path) {
+        auto fn = reinterpret_cast<HMODULE(__stdcall*)(const char16_t*)>(load_orig(VfsApiId::LoadLibraryW));
+        if (!fn)
+            return nullptr;
+        char16_t buf[kVfsMaxPath];
+        const bool rw = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath);
+        const char16_t* eff = rw ? buf : path;
+        HMODULE child = fn(eff);
+        if (child && (rw || is_path_under_isolated_dir_w(eff, g_game_dir_w, g_vfs_slots[Slot].target_rel_w)))
+            patch_module_iat_for_vfs_slot(child, Slot);
+        return child;
+    }
+
+    static HMODULE __stdcall hk_LoadLibraryA(const char* path) {
+        auto fn = reinterpret_cast<HMODULE(__stdcall*)(const char*)>(load_orig(VfsApiId::LoadLibraryA));
+        if (!fn)
+            return nullptr;
+        char buf[kVfsMaxPath];
+        const bool rw = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath);
+        const char* eff = rw ? buf : path;
+        HMODULE child = fn(eff);
+        if (child && (rw || is_path_under_isolated_dir_a(eff, g_game_dir, g_vfs_slots[Slot].target_rel_a)))
+            patch_module_iat_for_vfs_slot(child, Slot);
+        return child;
+    }
+
+    static HMODULE __stdcall hk_LoadLibraryExW(const char16_t* path, HANDLE file, DWORD flags) {
+        auto fn = reinterpret_cast<HMODULE(__stdcall*)(const char16_t*, HANDLE, DWORD)>(
+            load_orig(VfsApiId::LoadLibraryExW)
+        );
+        if (!fn)
+            return nullptr;
+        char16_t buf[kVfsMaxPath];
+        const bool rw = rewrite_isolated_mods_path_w(path, g_game_dir_w, g_vfs_slots[Slot].target_rel_w, buf, kVfsMaxPath);
+        const char16_t* eff = rw ? buf : path;
+        HMODULE child = fn(eff, file, flags);
+        if (child && (flags & 0x62u) == 0u
+            && (rw || is_path_under_isolated_dir_w(eff, g_game_dir_w, g_vfs_slots[Slot].target_rel_w)))
+            patch_module_iat_for_vfs_slot(child, Slot);
+        return child;
+    }
+
+    static HMODULE __stdcall hk_LoadLibraryExA(const char* path, HANDLE file, DWORD flags) {
+        auto fn = reinterpret_cast<HMODULE(__stdcall*)(const char*, HANDLE, DWORD)>(
+            load_orig(VfsApiId::LoadLibraryExA)
+        );
+        if (!fn)
+            return nullptr;
+        char buf[kVfsMaxPath];
+        const bool rw = rewrite_isolated_mods_path_a(path, g_game_dir, g_vfs_slots[Slot].target_rel_a, buf, kVfsMaxPath);
+        const char* eff = rw ? buf : path;
+        HMODULE child = fn(eff, file, flags);
+        if (child && (flags & 0x62u) == 0u
+            && (rw || is_path_under_isolated_dir_a(eff, g_game_dir, g_vfs_slots[Slot].target_rel_a)))
+            patch_module_iat_for_vfs_slot(child, Slot);
+        return child;
+    }
+};
+
+#define DT_VFS_SLOT_ROW(S) { \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CreateFileW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CreateFileA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CreateFile2), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_FindFirstFileW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_FindFirstFileA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_FindFirstFileExW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_FindFirstFileExA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_GetFileAttributesW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_GetFileAttributesA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_GetFileAttributesExW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_GetFileAttributesExA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CreateDirectoryW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CreateDirectoryA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_RemoveDirectoryW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_RemoveDirectoryA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_DeleteFileW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_DeleteFileA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_MoveFileW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_MoveFileA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_MoveFileExW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_MoveFileExA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CopyFileW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CopyFileA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_CopyFile2), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_LoadLibraryW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_LoadLibraryA), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_LoadLibraryExW), \
+    reinterpret_cast<void*>(&VfsThunks<S>::hk_LoadLibraryExA), \
+}
+
+void* const kVfsThunkTable[kMaxChainloads][kVfsApiCount] = {
+    DT_VFS_SLOT_ROW(0),  DT_VFS_SLOT_ROW(1),  DT_VFS_SLOT_ROW(2),  DT_VFS_SLOT_ROW(3),
+    DT_VFS_SLOT_ROW(4),  DT_VFS_SLOT_ROW(5),  DT_VFS_SLOT_ROW(6),  DT_VFS_SLOT_ROW(7),
+    DT_VFS_SLOT_ROW(8),  DT_VFS_SLOT_ROW(9),  DT_VFS_SLOT_ROW(10), DT_VFS_SLOT_ROW(11),
+    DT_VFS_SLOT_ROW(12), DT_VFS_SLOT_ROW(13), DT_VFS_SLOT_ROW(14), DT_VFS_SLOT_ROW(15),
+};
+#undef DT_VFS_SLOT_ROW
+
+bool is_own_vfs_thunk(const void* fn) {
+    if (!fn)
+        return false;
+    for (size_t s = 0u; s < kMaxChainloads; ++s) {
+        for (size_t k = 0u; k < kVfsApiCount; ++k) {
+            if (kVfsThunkTable[s][k] == fn)
+                return true;
+        }
+    }
+    return false;
+}
+
+void ensure_isolated_mods_dir_w(const char16_t* game_dir_w, const char16_t* target_rel_w) {
+    if (!game_dir_w || !game_dir_w[0] || !target_rel_w || !target_rel_w[0])
+        return;
+    static char16_t cur[kVfsMaxPath];
+    size_t len = 0u;
+    while (game_dir_w[len] && len + 2u < kVfsMaxPath) {
+        cur[len] = game_dir_w[len];
+        ++len;
+    }
+    if (len == 0u || len + 2u >= kVfsMaxPath)
+        return;
+    if (cur[len - 1u] != u'\\' && cur[len - 1u] != u'/')
+        cur[len++] = u'\\';
+    size_t i = 0u;
+    while (target_rel_w[i] && len + 1u < kVfsMaxPath) {
+        while (target_rel_w[i] && target_rel_w[i] != u'\\' && target_rel_w[i] != u'/' && len + 1u < kVfsMaxPath) {
+            cur[len++] = target_rel_w[i++];
+        }
+        cur[len] = 0;
+        CreateDirectoryW(cur, nullptr);
+        if (target_rel_w[i] == u'\\' || target_rel_w[i] == u'/') {
+            if (len + 1u < kVfsMaxPath)
+                cur[len++] = u'\\';
+            ++i;
+        }
+    }
+}
+
+size_t patch_module_iat_for_vfs_slot(HMODULE mod, size_t slot) {
+    if (slot >= kMaxChainloads || !g_vfs_slots[slot].active)
+        return 0u;
+    if (!mod || mod == g_self_module || mod == reinterpret_cast<HMODULE>(g_exe_base))
+        return 0u;
+    const size_t patched = patch_pe64_iat_for_vfs(
+        reinterpret_cast<uint8_t*>(mod),
+        0u,
+        [slot](VfsApiId id) -> void* {
+            return kVfsThunkTable[slot][static_cast<size_t>(id)];
+        },
+        [](const void* p) -> bool {
+            return is_own_vfs_thunk(p);
+        },
+        [slot](VfsApiId id, void** iat_slot, void* cur, void* thunk) -> bool {
+            const size_t idx = static_cast<size_t>(id);
+            void* expected = nullptr;
+            __atomic_compare_exchange_n(
+                &g_vfs_slots[slot].orig[idx], &expected, cur, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE
+            );
+            DWORD old_prot = 0u;
+            if (!VirtualProtect(iat_slot, sizeof(void*), kPageReadWrite, &old_prot))
+                return false;
+            __atomic_store_n(iat_slot, thunk, __ATOMIC_RELEASE);
+            DWORD tmp_prot = 0u;
+            VirtualProtect(iat_slot, sizeof(void*), old_prot, &tmp_prot);
+            return true;
+        }
+    );
+    if (patched > 0u) {
+        __atomic_add_fetch(&g_vfs_slots[slot].patched_slots, static_cast<uint32_t>(patched), __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_vfs_slots[slot].patched_modules, 1u, __ATOMIC_RELAXED);
+    }
+    return patched;
+}
 HostUiConfig g_ui_config{};
 dt_host_ui::ModsMenuState g_mods_menu{};
 uint32_t g_unextracted_zip_count = 0u;
@@ -2453,6 +2942,13 @@ uint32_t dt_host_bootstrap_phase1() {
     for (size_t i = 0; i < kMaxChainloads; ++i) {
         __atomic_store_n(&g_chainload_handles[i], nullptr, __ATOMIC_RELAXED);
         __atomic_store_n(&g_chainload_states[i], static_cast<uint8_t>(ChainloadState::Pending), __ATOMIC_RELAXED);
+        g_vfs_slots[i].active = false;
+        g_vfs_slots[i].target_rel_a[0] = '\0';
+        g_vfs_slots[i].target_rel_w[0] = 0;
+        g_vfs_slots[i].patched_slots = 0u;
+        g_vfs_slots[i].patched_modules = 0u;
+        for (size_t k = 0; k < kVfsApiCount; ++k)
+            __atomic_store_n(&g_vfs_slots[i].orig[k], nullptr, __ATOMIC_RELAXED);
     }
     g_base_config_hash[0] = '\0';
     g_base_config_valid = read_base_config(g_base_config_hash);
@@ -2518,6 +3014,25 @@ uint32_t dt_host_bootstrap_phase1() {
             host_log(DT_LOG_WARN, "host", smsg);
             continue;
         }
+        const char* iso_mods_dir = g_chainloads.find_isolated_mods_dir(g_chainloads.names[i]);
+        if (iso_mods_dir) {
+            size_t k = 0u;
+            while (iso_mods_dir[k] && k + 1u < kMaxIsolatedModsDir) {
+                const char c = (iso_mods_dir[k] == '/') ? '\\' : iso_mods_dir[k];
+                g_vfs_slots[i].target_rel_a[k] = c;
+                g_vfs_slots[i].target_rel_w[k] = static_cast<char16_t>(static_cast<uint8_t>(c));
+                ++k;
+            }
+            g_vfs_slots[i].target_rel_a[k] = '\0';
+            g_vfs_slots[i].target_rel_w[k] = 0;
+            g_vfs_slots[i].active = (k > 0u);
+            if (g_vfs_slots[i].active) {
+                ensure_isolated_mods_dir_w(g_game_dir_w, g_vfs_slots[i].target_rel_w);
+                set_chainload_entry_isolation(
+                    g_chainload_entries, g_chainload_entry_count, g_chainloads.names[i], iso_mods_dir, 0u
+                );
+            }
+        }
         HMODULE ch = LoadLibraryExW(chain_w, nullptr, kLoadWithAlteredSearchPath);
         char cmsg[240];
         if (ch) {
@@ -2559,6 +3074,44 @@ uint32_t dt_host_bootstrap_phase1() {
                     cstr_append(fmsg, sizeof(fmsg), syms);
                     cstr_append(fmsg, sizeof(fmsg), ")");
                     host_log(DT_LOG_INFO, "host", fmsg);
+                }
+                if (iso_mods_dir && g_vfs_slots[i].active) {
+                    const size_t patched_iat = patch_module_iat_for_vfs_slot(ch, i);
+                    set_chainload_entry_isolation(
+                        g_chainload_entries,
+                        g_chainload_entry_count,
+                        g_chainloads.names[i],
+                        iso_mods_dir,
+                        static_cast<uint32_t>(patched_iat)
+                    );
+                    if (!has_api && !has_notice && !has_ver && !has_disp) {
+                        set_chainload_inventory_status(
+                            g_chainloads.names[i],
+                            ChainloadEntryStatus::Loaded,
+                            patched_iat > 0u ? "Loaded (IAT isolated)" : "Loaded (no IAT file imports)"
+                        );
+                    }
+                    char imsg[256];
+                    cstr_copy(imsg, sizeof(imsg), "Opt-in IAT mods/ virtualization for ");
+                    cstr_append(imsg, sizeof(imsg), g_chainloads.names[i]);
+                    cstr_append(imsg, sizeof(imsg), " -> ");
+                    cstr_append(imsg, sizeof(imsg), iso_mods_dir);
+                    cstr_append(imsg, sizeof(imsg), " (");
+                    cstr_append_u32(imsg, sizeof(imsg), static_cast<uint32_t>(patched_iat));
+                    cstr_append(imsg, sizeof(imsg), " IAT slots patched)");
+                    host_log(DT_LOG_INFO, "host", imsg);
+                    if (has_api) {
+                        char wmsg[256];
+                        cstr_copy(wmsg, sizeof(wmsg), "Note: ");
+                        cstr_append(wmsg, sizeof(wmsg), g_chainloads.names[i]);
+                        cstr_append(
+                            wmsg,
+                            sizeof(wmsg),
+                            " exports ModLoaderApi; DllMain-sync loaders scan mods/ before post-load IAT patching "
+                            "(prefer keeping DllMain-sync loaders on default mods/ and isolating EP-hooking loaders)"
+                        );
+                        host_log(DT_LOG_WARN, "host", wmsg);
+                    }
                 }
             }
         } else {

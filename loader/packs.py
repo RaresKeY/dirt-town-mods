@@ -43,6 +43,8 @@ from core import (
     discover_mod_config_files,
     discover_mods,
     import_mod_zip,
+    is_first_party_dll_digest,
+    collect_untrusted_dll_entries,
     load_mod_manifest,
     load_pkg_metadata,
     load_profiles,
@@ -176,6 +178,7 @@ class PackInspection:
     mods: tuple[PackModInspection, ...]
     configs: tuple[PackConfigEntry, ...]
     dll_mod_ids: tuple[str, ...]
+    untrusted_dll_mod_ids: tuple[str, ...]
     solo_only_ids: tuple[str, ...]
     provider_mod_ids: tuple[str, ...]
     warnings: tuple[str, ...]
@@ -1431,6 +1434,7 @@ def _scan_pack_zip(
     tuple[PackModEntry, ...],
     tuple[PackConfigEntry, ...],
     dict[str, bool],
+    set[str],
     dict[str, int],
     dict[str, str],
 ]:
@@ -1520,6 +1524,7 @@ def _scan_pack_zip(
         # Single streaming pass over all members to verify size, magic, own-host sig, hashes, and DLLs.
         actual_sums: dict[str, str] = {}
         mod_member_hashes: dict[str, list[tuple[str, str]]] = {mid: [] for mid in bundled_mod_ids}
+        untrusted_ids: set[str] = set()
         mod_has_dll: dict[str, bool] = {mid: False for mid in bundled_mod_ids}
         mod_bytes: dict[str, int] = {mid: 0 for mid in bundled_mod_ids}
         total_streamed = 0
@@ -1584,6 +1589,8 @@ def _scan_pack_zip(
                 mod_bytes[mid] += member_bytes
                 if sub_rel.suffix.lower() == ".dll":
                     mod_has_dll[mid] = True
+                    if not is_first_party_dll_digest(digest):
+                        untrusted_ids.add(mid)
                 if not _should_skip_mod_content_rel(sub_rel):
                     mod_member_hashes[mid].append((sub_rel.as_posix(), digest))
 
@@ -1615,7 +1622,7 @@ def _scan_pack_zip(
                 )
             computed_mod_hashes[entry.id] = computed
 
-    return manifest, mod_entries, config_entries, mod_has_dll, mod_bytes, computed_mod_hashes
+    return manifest, mod_entries, config_entries, mod_has_dll, untrusted_ids, mod_bytes, computed_mod_hashes
 
 
 def inspect_pack(
@@ -1626,6 +1633,7 @@ def inspect_pack(
     current_game_build: str = "",
 ) -> PackInspection:
     """Read-only inspection and trust preview for a pack ZIP, preset JSON, or share code."""
+    untrusted_ids: set[str] = set()
     mod_has_dll: dict[str, bool] = {}
     mod_bytes: dict[str, int] = {}
     computed_mod_hashes: dict[str, str] = {}
@@ -1646,7 +1654,7 @@ def inspect_pack(
 
         if src_resolved.suffix.lower() == ".zip" or zipfile.is_zipfile(src_resolved):
             source_kind = "pack_zip"
-            manifest, mod_entries, config_entries, mod_has_dll, mod_bytes, computed_mod_hashes = _scan_pack_zip(
+            manifest, mod_entries, config_entries, mod_has_dll, untrusted_ids, mod_bytes, computed_mod_hashes = _scan_pack_zip(
                 src_resolved
             )
         else:
@@ -1674,10 +1682,12 @@ def inspect_pack(
         effective_dll = entry.contains_dll or mod_has_dll.get(entry.id, False)
         effective_sha = entry.content_sha256 or computed_mod_hashes.get(entry.id, "")
         b_bytes = mod_bytes.get(entry.id, 0)
-        if effective_dll and entry.bundled:
+        if entry.bundled and entry.id in untrusted_ids:
             bundled_dll_ids.append(entry.id)
 
         local = local_by_id.get(entry.id)
+        if not entry.bundled and effective_dll and (local is None or collect_untrusted_dll_entries(enabled_mods=[local])):
+            untrusted_ids.add(entry.id)
         if local is not None:
             local_ver = local.version
             local_sha = compute_mod_content_sha256(local.root_dir)
@@ -1780,6 +1790,7 @@ def inspect_pack(
         mods=tuple(inspected_mods),
         configs=config_entries,
         dll_mod_ids=dll_mod_ids,
+        untrusted_dll_mod_ids=tuple(mid for mid in dll_mod_ids if mid in untrusted_ids),
         solo_only_ids=solo_only_ids,
         provider_mod_ids=provider_mod_ids,
         warnings=tuple(warnings),

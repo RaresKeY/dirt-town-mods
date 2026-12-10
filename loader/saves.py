@@ -778,7 +778,7 @@ def _sanitize_reason_slug(reason: str) -> str:
     return (slug or "backup")[:40]
 
 
-def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS) -> list[str]:
+def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS, *, keep: tuple[str, ...] = ()) -> list[str]:
     """Prune oldest unpinned automatic snapshots beyond `max_auto`; never deletes pinned baselines or manual backups."""
     records = list_loader_backups(profile_dir)
     manifest = _load_backup_manifest(profile_dir)
@@ -795,7 +795,13 @@ def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS) -> l
         and rec.backup_id != baseline_id
     ]
     removed: list[str] = []
-    for stale in unpinned_auto[max_auto:]:
+    remaining = max(0, len(unpinned_auto) - max_auto)
+    for stale in reversed(unpinned_auto):
+        if not remaining:
+            break
+        if stale.backup_id in keep:
+            continue
+        remaining -= 1
         if stale.path.is_dir() and not stale.path.is_symlink():
             shutil.rmtree(stale.path, ignore_errors=True)
             removed.append(stale.backup_id)
@@ -811,6 +817,7 @@ def create_save_backup(
     active_mods: list[str] | tuple[str, ...] = (),
     dedupe: bool = True,
     record_as_vanilla_baseline: bool = False,
+    keep_during_prune: tuple[str, ...] = (),
 ) -> LoaderBackupRecord | None:
     """Create an atomic snapshot of `<profile_dir>/saves/`, `player/`, and `.vfsave` sidecars.
 
@@ -893,7 +900,7 @@ def create_save_backup(
     elif not _manifest_path(profile_dir).is_file():
         _save_backup_manifest(profile_dir, manifest)
 
-    prune_auto_backups(profile_dir)
+    prune_auto_backups(profile_dir, keep=(*keep_during_prune, backup_id))
 
     return LoaderBackupRecord(
         backup_id=backup_id,
@@ -1031,54 +1038,95 @@ def restore_loader_backup(
     if bdir.is_symlink() or not bdir.is_dir() or not (bdir / BACKUP_META_NAME).is_file():
         raise ValueError(f"Save backup not found: {backup_id}")
 
+    meta = json.loads((bdir / BACKUP_META_NAME).read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid snapshot metadata for {backup_id}")
+    restore_groups = [
+        ("saves", "save_count", profile_dir / "saves", _SAFE_SAVE_NAME_RE.fullmatch),
+    ]
+    if restore_player_files:
+        restore_groups.append(("player", "player_file_count", profile_dir / "player", PLAYER_PROFILE_FILES.__contains__))
+    if restore_vf_sidecars:
+        restore_groups.append(("sidecars", "vf_sidecar_count", profile_dir, _VF_SIDECAR_RE.fullmatch))
+    files = {}
+    for directory, count_key, _, matches in restore_groups:
+        folder = bdir / directory
+        members = []
+        if folder.is_dir() and not folder.is_symlink():
+            members = sorted(
+                (p for p in folder.iterdir() if p.is_file() and not p.is_symlink()
+                 and p.name.lower() not in STEAM_CLOUD_IGNORED and matches(p.name)),
+                key=lambda p: p.name.lower(),
+            )
+        if count_key in meta and len(members) != meta[count_key]:
+            raise ValueError(f"Incomplete backup {backup_id}: expected {meta[count_key]} files in {directory}, found {len(members)}")
+        files[directory] = members
+
     pre_backup = create_save_backup(
         profile_dir,
         reason=pre_restore_reason,
         kind=pre_restore_kind,
         pinned=pre_restore_pinned,
         dedupe=(not pre_restore_pinned),
+        keep_during_prune=(backup_id,),
     )
 
-    restored_saves: list[str] = []
-    restored_player: list[str] = []
-    restored_sidecars: list[str] = []
-
-    b_saves = bdir / "saves"
-    if b_saves.is_dir() and not b_saves.is_symlink():
-        for src in sorted(b_saves.iterdir(), key=lambda p: p.name.lower()):
-            if src.is_symlink() or not src.is_file():
-                continue
-            if src.name.lower() in STEAM_CLOUD_IGNORED or not _SAFE_SAVE_NAME_RE.fullmatch(src.name):
-                continue
-            _atomic_copy_file(src, profile_dir / "saves" / src.name, set_mtime_now=True)
-            restored_saves.append(src.name)
-
-    if restore_player_files:
-        b_player = bdir / "player"
-        if b_player.is_dir() and not b_player.is_symlink():
-            for fname in PLAYER_PROFILE_FILES:
-                src = b_player / fname
-                if src.is_file() and not src.is_symlink():
-                    _atomic_copy_file(src, profile_dir / "player" / fname, set_mtime_now=True)
-                    restored_player.append(fname)
-
-    if restore_vf_sidecars:
-        b_sidecars = bdir / "sidecars"
-        if b_sidecars.is_dir() and not b_sidecars.is_symlink():
-            for src in sorted(b_sidecars.iterdir(), key=lambda p: p.name.lower()):
-                if src.is_symlink() or not src.is_file():
-                    continue
-                if _VF_SIDECAR_RE.fullmatch(src.name):
-                    _atomic_copy_file(src, profile_dir / src.name, set_mtime_now=True)
-                    restored_sidecars.append(src.name)
+    for directory, _, dest, _ in restore_groups:
+        for src in files[directory]:
+            _atomic_copy_file(src, dest / src.name, set_mtime_now=True)
 
     return {
         "backup_id": backup_id,
-        "restored_saves": restored_saves,
-        "restored_player_files": restored_player,
-        "restored_vf_sidecars": restored_sidecars,
+        "restored_saves": [p.name for p in files["saves"]],
+        "restored_player_files": [p.name for p in files.get("player", ())],
+        "restored_vf_sidecars": [p.name for p in files.get("sidecars", ())],
         "pre_restore_backup_id": pre_backup.backup_id if pre_backup else None,
     }
+
+
+def modified_site_files(
+    profile_dir: Path,
+    site_name: str,
+    site_dir: Path,
+    deployed_fingerprints: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return site files the loader cannot identify as its unchanged output."""
+    if not site_dir.is_dir() or site_dir.is_symlink():
+        return []
+    fps = deployed_fingerprints if isinstance(deployed_fingerprints, dict) else {}
+    prefix_variants = (
+        f"profile:{profile_dir}/sites/{site_name}/",
+        f"profile:{profile_dir.resolve()}/sites/{site_name}/",
+    )
+
+    # Index deployed output stats (dst_size, dst_mtime_ns, dst_ino) for this site if available.
+    deployed_rel_stats: dict[str, tuple[int, int, int]] = {}
+    for key, val in fps.items():
+        if not isinstance(key, str) or not isinstance(val, list) or len(val) < 6:
+            continue
+        for pref in prefix_variants:
+            if key.startswith(pref):
+                rel = key[len(pref) :]
+                if isinstance(val[3], int) and isinstance(val[4], int):
+                    deployed_rel_stats[rel] = (val[3], val[4], val[5])
+                break
+
+    # Old receipts may have no fingerprints. Preserve every file we cannot identify.
+    modified = []
+
+    def fail_walk(exc: OSError) -> None:
+        raise exc
+
+    for directory, _, names in os.walk(site_dir, onerror=fail_walk):
+        for name in sorted(names):
+            item = Path(directory) / name
+            if item.is_symlink() or name.lower() in STEAM_CLOUD_IGNORED:
+                continue
+            st = item.stat()
+            rel = item.relative_to(site_dir).as_posix()
+            if (st.st_size, st.st_mtime_ns, st.st_ino) != deployed_rel_stats.get(rel):
+                modified.append(rel)
+    return sorted(modified)
 
 
 def preserve_modified_site_files(
@@ -1091,43 +1139,7 @@ def preserve_modified_site_files(
 
     Returns relative paths of preserved files (empty list when the site matches deployed state).
     """
-    if not site_dir.is_dir() or site_dir.is_symlink():
-        return []
-    fps = deployed_fingerprints if isinstance(deployed_fingerprints, dict) else {}
-    prefix_variants = (
-        f"profile:{profile_dir}/sites/{site_name}/",
-        f"profile:{profile_dir.resolve()}/sites/{site_name}/",
-    )
-
-    # Index deployed output stats (dst_size, dst_mtime_ns, dst_ino) for this site if available.
-    deployed_rel_stats: dict[str, tuple[int, int]] = {}
-    for key, val in fps.items():
-        if not isinstance(key, str) or not isinstance(val, list) or len(val) < 6:
-            continue
-        for pref in prefix_variants:
-            if key.startswith(pref):
-                rel = key[len(pref) :]
-                if isinstance(val[3], int) and isinstance(val[4], int):
-                    deployed_rel_stats[rel] = (val[3], val[4])
-                break
-
-    if not deployed_rel_stats:
-        # Without fingerprint records from deploy time we cannot safely tell whether files were edited;
-        # skip blind copies so ordinary uninstall stays clean and deterministic.
-        return []
-
-    modified: list[tuple[str, Path]] = []
-    for item in sorted(site_dir.rglob("*")):
-        if item.is_symlink() or not item.is_file():
-            continue
-        if item.name.lower() in STEAM_CLOUD_IGNORED:
-            continue
-        rel = item.relative_to(site_dir).as_posix()
-        st = item.stat()
-        expected = deployed_rel_stats.get(rel)
-        if expected is None or (st.st_size, st.st_mtime_ns) != expected:
-            modified.append((rel, item))
-
+    modified = modified_site_files(profile_dir, site_name, site_dir, deployed_fingerprints)
     if not modified:
         return []
 
@@ -1141,8 +1153,8 @@ def preserve_modified_site_files(
         dest_root = root / f"{stamp}-site-edits-{_sanitize_reason_slug(site_name)}-{suffix}"
 
     preserved: list[str] = []
-    for rel, src in modified:
-        _atomic_copy_file(src, dest_root / site_name / rel, set_mtime_now=False)
+    for rel in modified:
+        _atomic_copy_file(site_dir / rel, dest_root / site_name / rel, set_mtime_now=False)
         preserved.append(f"{site_name}/{rel}")
     return preserved
 

@@ -52,3 +52,7 @@ On Nexus, individual mods install under `mods/<manifest-id>/`. Their packages co
 - `python3 -m unittest tests.test_public_hygiene` validates the repository tree and committed spec index.
 - `python3 -m unittest tests.test_runtime_bundle_contract` verifies the 3-file DLL-only Runtime Only ZIP (`runtime/version.dll`, `README.md`, `SHA256SUMS`), zero forbidden executable/script extensions or nested archives, built-in MODS UI / `[ui]` / `dt_diagnostics.txt` documentation, and `mods/ingame-control/README.md` legacy supersession notice.
 - `.github/workflows/ci.yml` runs unit tests, compiles and links freestanding Win64 `version.dll` and `dlss.dll` (verifying `kernel32.dll`-only imports and exact export tables), builds and audits the portable Windows x64 ZIP with `runtime/version.dll`, and smoke-tests the portable Windows ZIP on `windows-latest` with no host Python on `PATH`.
+
+## Shader package verification
+
+Release packaging checks every shipped shader stem in each declared main, clean and procedural patch directory against the stock SHA-256 receipts for every supported build. A delta can cover multiple builds with identical stock bytes. Build-specific optional shaders can be absent from older depots. Apply reconstructs changed shaders and checks target hashes before replacing the runtime host or writing a mod directory.

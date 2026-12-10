@@ -54,10 +54,10 @@ The loader makes zero network requests, performs no auto-updates, and never down
     * **Stock depot verification cache** (`stock_fingerprints` + in-memory `_HASH_CACHE`): reuses `(size, mtime_ns, ino, sha256)` ONLY when a stock file's `st_mtime_ns` is strictly older than `now - 2 s` (classic `git`/`make` racily-clean guard), guaranteeing zero false positives when files are modified within filesystem timestamp granularity.
   - Passing `full_verify=True` (and `--full-verify` on `status`/`health`) bypasses all stat caches to unconditionally re-hash every stock depot file, re-verify providers, re-reconstruct all `.dxil` shaders, and atomically rewrite managed outputs.
 - **Update-safe survival mode (`allow_unknown_build_survival=True`)**: On unrecognized/newer Steam builds, when at least one survival-eligible mod (`allow_unknown_build` native plugin, `overlay`, `official`, `map`, `community`, `proxy_version`, `proxy_winmm`, or explicit `chainload_dlls`) is selected, pinned native plugins (`not allow_unknown_build`) are skipped cleanly with warnings while `version.dll` (when needed) and all compatible mods deploy normally. When no survival-eligible mods are selected, deployment still fails closed without mutating `<game_dir>`.
-- **Namespace isolation**: Whenever any `proxy_version` mod, preserved foreign `version.dll`, explicit `[chainload]` DLL, or external `mods/`-scanning launcher (`modloader_dt.exe`, `DirtTownLauncher.exe`) is active, native `mod.json` plugins deploy into `<game_dir>/dt_mods/<id>/` (cleaning any legacy loader-managed `<game_dir>/mods/<id>/` copies cleanly) so third-party `mods/` scanners never double-load or warn on native plugins. Unselected `dt_chainload_*.dll` files in `<game_dir>` receive explicit `"<dll>" = false` entries in `dt_mods.toml` `[chainload]` so desktop choices override Runtime Only auto-discovery. Without chainloading or external `mods/` scanners, native plugins deploy to `<game_dir>/mods/<id>/`. Profile cleanup preserves third-party `%APPDATA%/Dirt Town/<id>/mods/<folder>` directories carrying a `.modloader` ownership marker.
+- **Namespace isolation & opt-in multi-loader IAT `mods/` virtualization**: Whenever any `proxy_version` mod, preserved foreign `version.dll`, explicit `[chainload]` DLL, or external `mods/`-scanning launcher (`modloader_dt.exe`, `DirtTownLauncher.exe`) is active, native `mod.json` plugins deploy into `<game_dir>/dt_mods/<id>/` (cleaning any legacy loader-managed `<game_dir>/mods/<id>/` copies cleanly) so third-party `mods/` scanners never double-load or warn on native plugins. Unselected `dt_chainload_*.dll` files in `<game_dir>` receive explicit `"<dll>" = false` entries in `dt_mods.toml` `[chainload]` so desktop choices override Runtime Only auto-discovery. When 2+ third-party `mods/`-scanning chainload loaders coexist, `inspect_game()` surfaces an informational `multi_loader_mods_collision` health note and players can optionally assign per-DLL isolated relative folders (`dt_loader_mods/<slug>`, validated fail-closed against traversal, symlinks, device names, and reserved `mods`/`dt_mods`/`dt_overlays` roots) via `[chainload_mods_dir]` in `dt_mods.toml`, `--chainload-mods-dir DLL[=REL_DIR]` on CLI `apply`/`profile save`, or the Advanced `Isolated mods/` field in both GUIs. Targeting a detected `modloader-api` (`DllMain`-sync) loader emits a clear `iat_isolation_dllmain_sync` warning recommending keeping `DllMain`-sync loaders on default `mods/` and isolating EP-hooking loaders (such as `componentopierce-sideloader`) instead. Without opt-in `[chainload_mods_dir]` entries, chainloaded DLLs remain untouched black boxes. Without chainloading or external `mods/` scanners, native plugins deploy to `<game_dir>/mods/<id>/`. Profile cleanup preserves third-party `%APPDATA%/Dirt Town/<id>/mods/<folder>` directories carrying a `.modloader` ownership marker, and uninstall removes managed isolated `dt_loader_mods/...` directories only when empty so user-placed third-party mods are never deleted.
 - **Never modifies `dirttown.exe` on disk** (no EXE patching and no EXE backup mutation required).
 - `deploy_to_steam()` enforces symmetric `conflicts` (including implicit mutual exclusion between any two `proxy_winmm` mods) and `requires` dependency checks (with `reconcile_mod_selection()` maintaining transitive closure), validates all Win64 PE32+ DLLs and required provider SHA-256 digests before touching `<game_dir>`, and atomically (`*.dt-tmp` + `os.replace()`) deploys:
-  1. `<game_dir>/version.dll` (when needed), `<game_dir>/dt_mods.toml` (`[enabled]`, `[priority]`, `[chainload]`), and `<game_dir>/dt_materials.toml` (when standalone shader packs are active or when suppressing staged disabled hybrid shader packs such as `heavy-shaders` from being auto-discovered by `materials.dll`), while removing any stale `<game_dir>/dt_mods.ingame.toml` superseded by the new desktop deployment.
+  1. `<game_dir>/version.dll` (when needed), `<game_dir>/dt_mods.toml` (`[enabled]`, `[priority]`, `[chainload]`, optional `[chainload_mods_dir]`), and `<game_dir>/dt_materials.toml` (when standalone shader packs are active or when suppressing staged disabled hybrid shader packs such as `heavy-shaders` from being auto-discovered by `materials.dll`), while removing any stale `<game_dir>/dt_mods.ingame.toml` superseded by the new desktop deployment.
   2. Native plugins & shader packs into `<game_dir>/dt_mods/<id>/` (with chainload) or `<game_dir>/mods/<id>/` (without chainload), streaming declared `assets` atomically via `atomic_copy_file()` for both plugins and shader packs and pruning removed files inside retained `assets/` directories on re-deploy, plus validated provider DLLs beside `dirttown.exe`.
   3. `proxy_version` mods as `<game_dir>/dt_chainload_<id>.dll` registered in `[chainload]` (avoiding duplicate preservation when matching an existing `<game_dir>/version.dll` hash).
   4. `proxy_winmm` mod as `<game_dir>/winmm.dll` plus tracked companion files (preserving any different pre-existing unmanaged `winmm.dll` as `dt_backup_winmm.dll`).
@@ -70,7 +70,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 ### 6. Overlay Conflict Checks, Config Editor & Named Profiles
 - `detect_overlay_conflicts(mods, enabled_ids, overlay_order)` reports overlapping overlay file paths and parses overlapping `.toml` files at `[section].key` granularity, distinguishing `"key-merged"` (disjoint keys, info), `"same-key override"` (colliding keys with explicit winner, warn), and `"file-override"` (binary/asset replacement, warn), plus overlapping `[[site_edit]]` targets.
 - `discover_mod_config_files(mod, game_dir, profile_dir)` locates editable `.toml`/`.ini`/`.cfg` files for any mod kind; `read_config_text()` and `write_config_text()` perform bounded (`<= 1 MiB`), UTF-8, atomic text I/O while rejecting symlinks, traversal (`..`), binary NUL bytes, and disallowed extensions.
-- `load_profiles()`, `save_profile()`, and `delete_profile()` persist named mod sets (`enabled_ids`, `overlay_order`, `chainload_dlls`) atomically in `<data_dir>/profiles.json`.
+- `load_profiles()`, `save_profile()`, and `delete_profile()` persist named mod sets (`enabled_ids`, `overlay_order`, `chainload_dlls`, optional `chainload_mods_dirs`) atomically in `<data_dir>/profiles.json`.
 
 ### 7. Offline Mod Media (`media` Schema, Banner, Gallery & Comparison Slider)
 - Native `mod.json` (schema v2, backwards-compatible) and `.dt-pkg.json` packages support an optional `"media"` object describing 100% offline local imagery stored under `mods/<id>/media/` (plus `loader/media/media.json` for the Native Mod Loader's own empty-state showcase):
@@ -101,6 +101,8 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - **Automatic snapshots (`<profile>/dt_save_backups/`)**:
   - Before a profile's first modded `deploy_to_steam()`, captures a permanent pinned `auto-vanilla-baseline` snapshot of `saves/*.save`, `player/*.toml` (`owned.toml`, `paint.toml`, `logbook.toml`, `briefed.toml`, `bindings.toml`), and `dt_vf_*.vfsave` sidecars alongside each save's read-only parsed `DIGSAVEG` `(site_path, site_stamp)` baseline.
   - Before deploying site/catalog-altering mods (`overlay` with `[[site_edit]]`/`sites/`, `official`, `community`, `proxy_version`, `proxy_winmm`, or `[chainload]`) and before `uninstall_from_steam()`, captures a content-deduplicated rolling automatic snapshot (`MAX_AUTO_BACKUPS = 12`; never prunes pinned `auto-vanilla-baseline`, `manual`, or `modded-before-vanilla-swap` snapshots).
+  - Apply and Uninstall bind cleanup to the profile recorded by the previous deployment. Reapply keeps player-modified and added map files in place while updating untouched package files. A failed preservation copy aborts removal and leaves the receipt available for retry.
+  - Restore protects the chosen snapshot during creation and pruning of the pre-restore backup. It checks available file counts for the selected categories before copying into the live profile.
   - Before removing a managed custom map directory from `<profile>/sites/<map>/` (on uncheck or uninstall), backs up any player-modified or player-added site files whose stats differ from `deployed_fingerprints` into `<profile>/dt_save_backups/<stamp>-site-edits-<map>/`.
 - **Per-mod Save Safety classification (`classify_mod_save_impact`)**: Surfaces clear save impact in Mod Inspector (`format_mod_summary`) across `Vanilla-Save Safe` (native plugins/shaders, presentation overlays, and Vehicle Framework `.vfsave` sidecar isolation), `Custom Map Save` (`map`), and `Modifies Site / Game Data` (`overlay` site edits, `official`, `community`, proxy DLLs).
 - **Smart `Uninstall (Vanilla)` transfer (`inspect_uninstall_plan`)**: Parses active `DIGSAVEG` save headers read-only before uninstall:
@@ -110,6 +112,9 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - **Diagnostics privacy invariant**: `game_and_mods.json` records strictly numeric/boolean `save_summary` counts only — save files, backup trees, profile paths, and Steam IDs are never bundled.
 
 ### 10. Third-Party DLL Trust Confirmation & Shared Preferences
+
+The loader hashes the complete DLL and checks its offline first-party catalog on ZIP import, modpack preview and Apply. A verified project DLL produces no executable trust warning. Each additional DLL is checked separately. A package's ID, author name and bundled checksums establish no first-party identity. The catalog ships with the source, lightweight loader and both portable layouts. Project release builds extend it with hashes of DLLs compiled from the checkout. [First-party DLL hashes](../loader/first-party-dlls.sha256)
+
 - `<data_dir>/trust-prefs.json` (shared between PySide6 `ui.py` and Tkinter `ui_tk.py` via `core.load_trust_prefs()`, `save_trust_prefs()`, `record_acknowledged_dlls()`, and `reset_trust_prefs()`) persists `suppress_unknown_dll_warning: bool` (default `False`) and `acknowledged_dll_hashes: list[str]` (lowercase 64-hex SHA-256 digests so repeat deployments of an already-confirmed DLL do not re-prompt).
 - `core.collect_untrusted_dll_entries()` performs read-only archive inspection and game-folder/loadout scanning across third-party `Chainload DLL`, `Proxy DLL`, `Community` code `.dll`, `.dtpack.zip` bundled DLLs, explicit Advanced `[chainload]` DLLs, and auto-preserved unmanaged `version.dll` / `winmm.dll` files (skipping our own runtime host and managed files).
 - Both GUIs show a modal **Trust Confirmation Dialog** (`TrustWarningDialog` in `ui.py`, `TkTrustWarningDialog` in `ui_tk.py`) before finalizing third-party executable imports (`Import Mod ZIP…` / drag-and-drop), Install Health banner 1-click foreign DLL imports (`Import & Chainload` / `Import winmm.dll`), Advanced `Add DLL`, or `Apply to Steam` with unacknowledged third-party DLLs. The dialog lists exact filenames, classifications, sources, and short SHA-256 prefixes, warns that native DLLs run with full computer access and should only be added/run from trusted sources, defaults safely to **Cancel** (aborting cleanly without leaving files in `mods/` or changing preferences), provides **Allow & Continue** and **"Don't show this warning again"**, and exposes **Reset trust warnings** under **Advanced**.
@@ -117,14 +122,14 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - CLI commands (`loader/main.py`) remain strictly non-interactive: they print clear third-party DLL trust warning lines on `import`, `pack import`, `apply`, and `profile load --game` without ever blocking on `stdin`.
 
 ### 11. UI, Portable Windows Bundle, CLI & Privacy-Scrubbed Diagnostics
-- CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `health`, `apply`/`install` with repeatable `--mod`/`--order`/`--chainload` and `--profile-dir`/`--no-survival`/`--no-save-backup`, `uninstall`/`restore` with `--no-save-backup`/`--restore-vanilla-saves`, `saves status|backup|restore`, `profile list|save|load|delete`, `order`, `export-diagnostics`, `--smoke-test`).
+- CLI requires only Python 3.10+ stdlib (`discover`, `list`, `import`, `status`, `health`, `apply`/`install` with repeatable `--mod`/`--order`/`--chainload`/`--chainload-mods-dir` and `--profile-dir`/`--no-survival`/`--no-save-backup`, `uninstall`/`restore` with `--no-save-backup`/`--restore-vanilla-saves`, `saves status|backup|restore`, `profile list|save|load|delete`, `order`, `export-diagnostics`, `--smoke-test`).
 - Desktop GUI prefers `PySide6` ([loader/ui.py](../loader/ui.py)) and automatically falls back to stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), with Windows DPI awareness); both present multi-mod checkboxes for simultaneous activation, automatically uncheck mutually exclusive conflicting mods, and provide an **"Export diagnostics…"** button backed by [loader/diagnostics.py](../loader/diagnostics.py) that saves a 100% offline, privacy-scrubbed support ZIP (`SUMMARY.txt`, `environment.json`, `game_and_mods.json`, `REDACTION_REPORT.txt`, scrubbed `dt_*.toml`, `dt_mods.ingame.toml`, `dt_overlays/*.toml`, and `SettingsDir()` plugin `settings.*.toml` configs, plus scrubbed runtime/crash logs) including mod kinds, `shaders_procedural/*.dxil`, `vehicles_baked.dtbak`, `*.qh4m`, declared `assets` presence, missing DLSS/FSR vendor DLL findings, branch status, and health issues after passing a built-in zero-PII self-audit that strictly redacts `%APPDATA%` paths and numeric Steam account IDs (never bundling saves, Steam account files, screenshots, or vendor DLLs).
 - The Qt Status row sits below the game fields and wraps across the details pane.
 - **In-game Mod Control** is a separate import and starts unchecked. The graphics
   settings remain with their owning mods. This plugin adds a title-screen **MODS**
   button and F6 menu with a checkbox per installed mod and an Apply action.
   The loader uses saved in-game choices (up to `16384` B, matching host-safe IDs and validating symmetric conflicts) when the desktop app opens. A new desktop
-  deployment unlinks and takes precedence over previous in-game changes.
+  deployment regenerates the selection, preserves the current built-in menu preferences and accepts UI overrides from the overlay matching the base file digest.
 - `scripts/build_windows_portable.py` bundles hash-verified CPython 3.12 + `tkinter` (`vendored/windows-runtime.lock.json`) with unpacked `Lib/` (zero nested archives, zero LGPLv3 libraries), `loader/media/`, `runtime/version.dll`, all `sdk/*.h` headers, and `Start Loader.cmd` (`python\pythonw.exe -I` for GUI / `python\python.exe -I` for CLI args).
 - `scripts/build_release.py` auto-discovers every plugin and shader pack under `mods/*/mod.json`, packages each mod's `media/` directory (and `loader/media/` in loader/bundle archives) under `SHA256SUMS`, builds mandatory all-in-one bundle ZIPs (`dirt-town-all-mods-bundle-*-windows-x64.zip` and cross-platform `dirt-town-all-mods-bundle-*.zip`) by default on full release/pre-release builds with mods pre-staged under `mods/<id>/` (strictly rejecting nested archives, stock game files, and vendor DLLs), and verifies fail-closed via `verify_release_bundle_at_top()` that the bundle archives occupy the top of the GitHub Release downloads list. When `visual-overhaul` is present among the candidate mod ZIPs, `stage_mod_zips_for_bundle()` automatically excludes `BUNDLE_SUPERSEDED_BY_VISUAL_OVERHAUL` (`materials`, `heavy-shaders`) from the All-in-One Bundles while keeping `flowing-water` in the bundles and continuing to publish standalone `materials` and `heavy-shaders` as individual lighter release ZIPs. `default_enabled_for_mod(mod, kit_dir, enabled_so_far=None, available_mods=None)` scopes bundle conflict checks to mods actually present in `available_mods` (falling back to `bool(mod.conflicts)` when `available_mods is None`), so `visual-overhaul` starts checked/enabled by default in the v0.6.0 All-in-One Bundle when `materials` and `heavy-shaders` are absent, while mutually conflicting present pairs (`dlss`, `fsr`), vendor-DLL mods, and `ingame-control` remain unchecked and selectable by default in both GUIs (`loader/ui.py`, `loader/ui_tk.py`) and default CLI `apply` (`loader/main.py`).
 
@@ -141,9 +146,102 @@ The loader makes zero network requests, performs no auto-updates, and never down
   - `inspect_pack()` never mutates `data_dir` or `game_dir`; it verifies archive integrity/`SHA256SUMS`, scans bundled subtrees directly for Win64 `.dll` executables (`dll_mod_ids`) independent of manifest claims, and classifies every mod against local installs as `exact_match`, `version_mismatch` (distinguishing `different_version`, `same_version_diff_hash`, and `kit_shadow`), `new_bundled`, or `missing`.
   - `apply_pack_import()` validates every bundled mod through `import_mod_zip()` (enforcing PE32+ verification, `OWN_HOST_SIGNATURE` rejection, anti-spoofing ID/kind verification, and `.dt-pkg.json` metadata creation), skips exact matches, protects existing different-version mods unless `overwrite_existing=True`, optionally preserves local `client_only` picks when `include_client_only=False` (`preserve_local_client_only`), writes opt-in configs safely via `write_config_text()`, and saves a deduplicated named profile via `save_profile()` without clobbering existing profiles.
 - **Desktop GUI, Windows Portable DnD & CLI**:
-  - Both PySide6 ([loader/ui.py](../loader/ui.py), [loader/ui_pack_qt.py](../loader/ui_pack_qt.py)) and stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), [loader/ui_pack_tk.py](../loader/ui_pack_tk.py)) add a **`Share…`** menu on the profile bar (`Export Modpack / Preset…`, `Copy Share Code`, `Import Pack / Preset File…`, `Paste Share Code…`), accept `.zip` and `.json` on drag-and-drop and `Import`, and show an explicit Trust & Diff Preview dialog with prominent amber native-DLL warnings before importing or enabling anything.
+  - Both PySide6 ([loader/ui.py](../loader/ui.py), [loader/ui_pack_qt.py](../loader/ui_pack_qt.py)) and stdlib `tkinter` ([loader/ui_tk.py](../loader/ui_tk.py), [loader/ui_pack_tk.py](../loader/ui_pack_tk.py)) add a **`Share…`** menu on the profile bar (`Export Modpack / Preset…`, `Copy Share Code`, `Import Pack / Preset File…`, `Paste Share Code…`), accept `.zip` and `.json` on drag-and-drop and `Import`, and show an explicit Trust & Diff Preview dialog with amber warnings for DLLs whose hashes are unknown to the loader.
   - [loader/win_dnd.py](../loader/win_dnd.py) provides a zero-dependency `ctypes` Win32 `WM_DROPFILES` drag-and-drop bridge for `tkinter` on Windows (clean no-op on Linux/macOS), while `Start Loader.cmd` (both lightweight and portable) uses parenthesis-safe `goto` dispatch to open dropped `.zip`/`.json` files via `loader/main.py --open %*`.
   - CLI (`loader/main.py`) adds `pack export`, `pack inspect` (with `--json`), `pack import` (with `--coop-only`, `--overwrite-mods`, `--import-configs`, `--mod`, `--apply`), `pack code` (with `--raw`), `--open`, and automatic pack detection in `import`.
+
+## Planned legacy mod compatibility on Staging
+
+Use the first-party ports as references for what the loader can reuse. The
+loader and host know Legacy `27140130`, Public `27184849`, and Staging
+`27267753` and `27290801` by executable SHA-256. First-party native mods still
+select their own build profiles, and shader deltas bind to exact stock shader
+hashes. On a recognized build, Apply currently rejects a selected native mod
+whose manifest excludes that executable. On an unrecognized build, survival
+mode can skip a pinned mod if another selected component qualifies. Chainloading
+lets loaders coexist. Each foreign loader still needs its own build support.
+[Deployment contract](#5-non-destructive-multi-kind-deployment-namespace-isolation--clean-uninstall) · [Port verifier](../scripts/verify_plugin_offsets.py) · [Chainloading design](../design/chainload-and-staged-abi.md)
+
+| Work | What the loader can do |
+| --- | --- |
+| **Clean candidate — translate an address the host receives** | For an exact third-party mod revision, map a known Legacy or Public address to its verified Staging equivalent when the mod passes it to the host. A simple `hook_call` is a good first case because the host receives both the call site and its expected target. [Host SDK](../sdk/dt_mod_api.h) |
+| **Clean — reuse existing data and deltas** | Resolve compatible variants at Apply time. For a data-only overlay, verify the destination exists, the asset or TOML contract still matches, and the overlay order resolves any collisions. For a shader pack, select a delta with the exact local stock shader hash and verify its reconstructed output. Assess any bundled native DLL separately. |
+| **Clean with author opt-in — use a shared host contract** | Let plugins use versioned `DtHostApi` services with `DT_HOST_HAS_FIELD` guards or declare the exact build profiles they support. Extract shared mappings where multiple ports use the same verified contract. Existing unique-match scanners can help a participating plugin locate a verified entry point. A match alone establishes neither its calling contract nor game behavior. [Host SDK](../sdk/dt_mod_api.h) |
+| **Likely dirty — port and test per mod** | A DLL that computes `exe_base + offset` itself or patches memory directly gives the host no address to translate. Self-imposed executable hash checks, embedded struct layouts, mid-function trampolines, and opaque proxies also need individual review. Declarative `[[byte_patch]]` records expose their addresses, but each replacement still needs review of what the new instructions do. The Staging tow/winch solver rewrite needed its own backend. Changed shader interfaces and official format 1 to 2 item-schema changes need content work. |
+
+- [ ] Add a shared, read-only compatibility plan to Health and the Apply
+  preview in both desktop UIs and the CLI. Report each selected mod as supported,
+  eligible for a specific adapter, requiring an author port, or unverified,
+  with the reason and any blocked dependents. Let players proceed with the
+  compatible subset without losing their saved selection for the older build.
+- [ ] Pilot a per-mod address adapter with one legacy third-party plugin whose
+  patching goes through `DtHostApi::hook_call` during initialization. Use the
+  first-party profiles and verifier to find the equivalent call site and target
+  on both known Staging builds. Check the stock instruction and target, the
+  function signature and behavior, and any game data the callback reads.
+  Match the exact DLL and the source and target executable SHA-256s. Let only
+  that adapter satisfy the build gate for that package. Keep the actual build
+  identity visible to the plugin and scope translation to its reviewed hook
+  requests. Reject unmapped requests or contract mismatches and roll back any
+  hooks from the failed initialization using the existing host transaction.
+  [Host SDK](../sdk/dt_mod_api.h) · [Runtime host](runtime-host.md)
+- [ ] Pilot one data-only adapter and one exact-hash shader variant. Match each
+  reviewed adapter to the input package's content SHA-256, the target executable
+  SHA-256, and affected stock input hashes. Apply only after opt-in and recheck
+  the inputs before writing. Keep derived files in the loader's managed output
+  and preserve the imported ZIP, stock game files and existing DLL trust checks.
+  Unknown or changed inputs leave the mod inactive with a reason. Require
+  evidence from the DLL or its author before extending native build eligibility.
+  Verify a derived mod's effective content in co-op.
+- [ ] Verify the preview and pilot on both known Staging builds and verify that
+  switching back to Public or Legacy selects the original variant. Cover a
+  mismatched hash, an unmapped or conflicting hook, transaction rollback, an
+  unsupported DLL with dependents, an overlay conflict, repeated Apply and clean
+  removal. Compare the legacy mod's behavior on its original build and on
+  Staging alongside a first-party mod using the same host. Check boot, save/reload
+  and a two-player session for any adapter that changes gameplay or co-op content
+  before marking it compatible.
+
+## More universal loader support
+
+- [ ] Look into importing extracted folders, loose DLLs, and `.7z` or `.rar`
+  packages through the same validation and preview as ZIPs.
+- [ ] Look into recognizing installed Workshop items and mods installed manually
+  or by other managers, with a clear record of who owns each file.
+- [ ] Look into adapters that deploy a third-party loader with its companion
+  DLLs, configs, and assets together and can remove them as a unit.
+- [ ] Look into versioned dependencies and shared capabilities so mods can
+  ask for a compatible library or service version.
+- [ ] Look into keeping multiple versions of a mod installed and choosing the
+  right one per profile and game build.
+- [ ] Look into showing which mod wins a file, settings key, or known hook
+  conflict and whether changing load order would help.
+- [ ] Look into restoring the last working loadout after a failed Apply or
+  a game update, including a way to start with recently added mods disabled.
+- [ ] Look into a package checker mod authors can run before publishing to catch
+  missing files, unsupported dependencies, and build compatibility gaps.
+
+### Vanilla and modded save switching
+
+- [ ] Look into using the existing save checks and snapshots to switch both the
+  mod loadout and its saves together. Keep the active save when it is compatible
+  with both modes. For mods that change sites or require their own save data,
+  preserve the latest vanilla and modded progress separately and offer to resume
+  the matching save set when switching back. Include mod sidecars and edited map
+  files. Check repeated round trips, a missing or changed mod, and Steam Cloud
+  syncing before calling the switch seamless.
+
+### Update from a bundle or local downloads
+
+- [ ] Look into an **Update…** button that opens the official All-in-One Bundle
+  downloads in the browser or accepts a bundle ZIP, an extracted bundle, or a
+  folder of individual mod ZIPs, including a selected `mods/` folder.
+- [ ] Look into automatically finding completed bundle and mod ZIPs in the
+  system Downloads folder or a folder the player chooses. List candidates in
+  the update preview, with the matching installed mod and detected version.
+- [ ] Look into previewing loader, runtime, and mod changes together. Check
+  versions, game build compatibility, and available checksums before the
+  player approves an update. Preserve profiles, configs, and third-party mods.
 
 ## Qualification Limits
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.

@@ -53,6 +53,7 @@ from core import (
     expected_official_format_for_build,
     filter_unacknowledged_dll_entries,
     format_build_label,
+    format_chainload_mods_dir_csv,
     format_game_status,
     format_mod_summary,
     format_untrusted_dll_lines,
@@ -68,6 +69,7 @@ from core import (
     load_trust_prefs,
     mod_matches_mp_filter,
     parse_chainload_csv,
+    parse_chainload_mods_dir_csv,
     read_config_text,
     reconcile_mod_selection,
     record_acknowledged_dlls,
@@ -1981,7 +1983,10 @@ class TkLoaderApp:
         install_hdr = tk.Frame(install_wrap, bg=INSTALL_BG)
         install_hdr.pack(fill="x", pady=(0, 6))
         tk.Label(install_hdr, text="STEAM INSTALLATION", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(side="left")
-        self._advanced_expanded = bool(str(self.prefs.get("chainload", "")).strip())
+        self._advanced_expanded = bool(
+            str(self.prefs.get("chainload", "")).strip()
+            or str(self.prefs.get("chainload_mods_dirs", "")).strip()
+        )
         self.advanced_toggle_btn = tk.Button(
             install_hdr, text="▾ Advanced" if self._advanced_expanded else "▸ Advanced",
             bg=INSTALL_BG, fg=MUTED, activebackground="#242424", activeforeground=FG,
@@ -2059,6 +2064,16 @@ class TkLoaderApp:
             padx=10, pady=2, cursor="hand2", command=self.browse_chainload,
         ).pack(side="left")
 
+        self.chainload_iso_var = tk.StringVar(value=str(self.prefs.get("chainload_mods_dirs", "")))
+        self._chain_iso_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        tk.Label(
+            self._chain_iso_row, text="Isolated mods/", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w"
+        ).pack(side="left")
+        tk.Entry(
+            self._chain_iso_row, textvariable=self.chainload_iso_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
+            highlightbackground=BORDER, highlightthickness=1, relief="flat",
+        ).pack(side="left", fill="x", expand=True, ipady=3)
+
         self.trust_status_var = tk.StringVar(value="")
         self._trust_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
         tk.Label(self._trust_row, text="Trust warnings", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
@@ -2075,6 +2090,7 @@ class TkLoaderApp:
 
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
+            self._chain_iso_row.pack(fill="x", pady=(0, 5))
             self._trust_row.pack(fill="x", pady=(0, 5))
 
         tk.Frame(install_wrap, bg=BORDER, height=1).pack(fill="x", pady=(4, 5))
@@ -2369,9 +2385,11 @@ class TkLoaderApp:
         self._advanced_expanded = not self._advanced_expanded
         self.advanced_toggle_btn.configure(text="▾ Advanced" if self._advanced_expanded else "▸ Advanced")
         self._chain_row.pack_forget()
+        self._chain_iso_row.pack_forget()
         self._trust_row.pack_forget()
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
+            self._chain_iso_row.pack(fill="x", pady=(0, 5))
             self._trust_row.pack(fill="x", pady=(0, 5))
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
@@ -2844,6 +2862,11 @@ class TkLoaderApp:
         chain_text = ", ".join(rec.get("chainload_dlls", ()))
         self.chainload_var.set(chain_text)
         self.prefs["chainload"] = chain_text
+        iso_text = format_chainload_mods_dir_csv(rec.get("chainload_mods_dirs"))
+        self.chainload_iso_var.set(iso_text)
+        self.prefs["chainload_mods_dirs"] = iso_text
+        if (chain_text.strip() or iso_text.strip()) and not self._advanced_expanded:
+            self._toggle_advanced_section()
 
         known_ids = {m.id for m in self.mods}
         requested = list(rec.get("enabled_ids", ()))
@@ -2880,6 +2903,12 @@ class TkLoaderApp:
         except ValueError as err:
             self._set_status_msg(f"Invalid chainload list: {err}", "error")
             return False
+        raw_iso = self.chainload_iso_var.get().strip()
+        try:
+            iso_dirs = parse_chainload_mods_dir_csv(raw_iso) if raw_iso else {}
+        except ValueError as err:
+            self._set_status_msg(f"Invalid isolated mods/ mapping: {err}", "error")
+            return False
         enabled_ids = [m.id for m in self.enabled_mods()]
         order = self._effective_overlay_order()
         try:
@@ -2889,6 +2918,7 @@ class TkLoaderApp:
                 enabled_ids,
                 overlay_order=order,
                 chainload_dlls=chainloads,
+                chainload_mods_dirs=iso_dirs or None,
             )
         except Exception as err:
             self.append_log(f"Failed to save profile '{clean}': {err}")
@@ -3204,6 +3234,10 @@ class TkLoaderApp:
 
             if st.chainload_dlls and not self.chainload_var.get().strip():
                 self.chainload_var.set(", ".join(st.chainload_dlls))
+                if not self._advanced_expanded:
+                    self._toggle_advanced_section()
+            if st.chainload_mods_dirs and not self.chainload_iso_var.get().strip():
+                self.chainload_iso_var.set(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
                 if not self._advanced_expanded:
                     self._toggle_advanced_section()
             self._rebuild_health_banner(st)
@@ -3757,14 +3791,18 @@ class TkLoaderApp:
             selected = self.enabled_mods()
             raw_chain = self.chainload_var.get().strip()
             self.prefs["chainload"] = raw_chain
+            raw_iso = self.chainload_iso_var.get().strip()
+            self.prefs["chainload_mods_dirs"] = raw_iso
             self._save_prefs()
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
+            iso_dirs = parse_chainload_mods_dir_csv(raw_iso) if raw_iso else {}
             entries = collect_untrusted_dll_entries(
                 game_dir=game,
                 enabled_mods=selected,
                 chainload_dlls=chainloads,
                 preserve_foreign_host=True,
                 kit_dir=self.kit_dir,
+                data_dir=self.data_dir,
                 loader_dir=self.loader_dir,
             )
             if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
@@ -3778,6 +3816,7 @@ class TkLoaderApp:
                 self.loader_dir,
                 provider_paths=self._provider_map(),
                 chainload_dlls=chainloads,
+                chainload_mods_dirs=iso_dirs or None,
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
             )
@@ -3796,6 +3835,12 @@ class TkLoaderApp:
             self._save_prefs()
             if chain_list:
                 self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
+            iso_applied = state.get("chainload_mods_dirs") or {}
+            if iso_applied:
+                iso_str = format_chainload_mods_dir_csv(iso_applied)
+                self.prefs["chainload_mods_dirs"] = iso_str
+                self._save_prefs()
+                self.append_log(f"Opt-in IAT mods/ isolation active via [chainload_mods_dir]: {iso_str}")
             if state.get("save_backup_id"):
                 self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']} (saves untouched).")
             if state.get("stashed_modded_backup_id"):

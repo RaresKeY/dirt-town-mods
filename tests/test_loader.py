@@ -3428,6 +3428,32 @@ class TestLoader(unittest.TestCase):
             self.assertIn("Public 27184849", core.format_game_status(pub_info))
             self.assertTrue(any(i.code == "official_format_guidance" for i in pub_info.health_issues))
 
+    def test_native_dll_digest_shared_by_import_apply_and_pack_preview(self):
+        import packs
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            library = root / "data"
+            path = root / "ours.zip"
+            make_synthetic_plugin_zip(path, "ours", "Ours", "ours.dll", "0" * 64)
+            mod = core.import_mod_zip(path, library)
+            dll = mod.plugin_dll
+            digest = sha256_bytes(dll.read_bytes())
+            pack = root / "share.dtpack.zip"
+            with patch.object(core, "FIRST_PARTY_DLL_DIGESTS", {digest}):
+                self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[path], enabled_mods=[mod]), [])
+                packs.export_pack_zip(pack, "Test pack", [mod], [mod.id])
+                inspected = packs.inspect_pack(pack, root / "kit", library)
+                self.assertEqual(inspected.dll_mod_ids, ("ours",))
+                self.assertEqual(inspected.untrusted_dll_mod_ids, ())
+                self.assertFalse(any("executable DLL" in warning for warning in inspected.warnings))
+                self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[pack]), [])
+                dll.write_bytes(dll.read_bytes() + b"changed")
+                changed = sha256_bytes(dll.read_bytes())
+                self.assertEqual([e.sha256 for e in core.collect_untrusted_dll_entries(enabled_mods=[mod])], [changed])
+                packs.export_pack_zip(pack, "Test pack", [mod], [mod.id])
+                self.assertEqual(packs.inspect_pack(pack, root / "kit", library).untrusted_dll_mod_ids, ("ours",))
+                self.assertEqual([e.sha256 for e in core.collect_untrusted_dll_entries(archive_paths=[pack])], [changed])
+
     def test_trust_prefs_persistence_untrusted_dll_collection_and_cli_non_interactive(self) -> None:
         stock_bytes = b"SYNTH_STOCK_TRUST_CLI_" + b"\x55" * 256
         stock_sha = sha256_bytes(stock_bytes)
@@ -3488,8 +3514,18 @@ class TestLoader(unittest.TestCase):
                 "mods/extra/extra_mod.dll": pack_dll_bytes,
             })
 
-            self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[z_native]), [])
-            self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[z_own]), [])
+            with zipfile.ZipFile(z_native) as zf:
+                native_bytes = zf.read("native_ok.dll")
+            with patch.object(core, "FIRST_PARTY_DLL_DIGESTS", {sha256_bytes(native_bytes), sha256_bytes(own_host_bytes)}):
+                self.assertEqual(core.collect_untrusted_dll_entries(archive_paths=[z_native, z_own]), [])
+                altered = write_zip(root / "altered.zip", {
+                    "mods/native-ok/mod.json": b"{}",
+                    "mods/native-ok/native_ok.dll": native_bytes + b"changed",
+                    "mods/native-ok/companion.dll": native_bytes,
+                })
+                reported = core.collect_untrusted_dll_entries(archive_paths=[altered])
+                self.assertEqual([item.sha256 for item in reported], [sha256_bytes(native_bytes + b"changed")])
+            self.assertEqual(len(core.collect_untrusted_dll_entries(archive_paths=[z_native, z_own])), 2)
 
             e_ver = core.collect_untrusted_dll_entries(archive_paths=[z_proxy_v])
             self.assertEqual(len(e_ver), 1)
@@ -3598,6 +3634,162 @@ class TestLoader(unittest.TestCase):
             (game_27140130 / "shaders" / "mesh_fs.dxil").unlink()
             with self.assertRaisesRegex(ValueError, "mesh_fs.dxil"):
                 core._select_shader_patches_from_list(mod, rel_patches, game_27140130, "27140130")
+
+    def test_opt_in_iat_mods_virtualization_and_multi_loader_isolation(self) -> None:
+        # 1. Pure path normalization, shorthand derivation, and rejection guards.
+        self.assertEqual(
+            core.normalize_chainload_mods_dir(r"dt_loader_mods\componentopierce"),
+            "dt_loader_mods/componentopierce",
+        )
+        self.assertEqual(
+            core.default_isolated_mods_dir("dt_chainload_componentopierce.dll"),
+            "dt_loader_mods/componentopierce",
+        )
+        self.assertEqual(
+            core.parse_chainload_mods_dir_csv("dt_chainload_cp.dll=dt_loader_mods/cp; other.dll"),
+            {"dt_chainload_cp.dll": "dt_loader_mods/cp", "other.dll": "dt_loader_mods/other"},
+        )
+        self.assertEqual(
+            core.format_chainload_mods_dir_csv({"dt_chainload_cp.dll": "dt_loader_mods/cp"}),
+            "dt_chainload_cp.dll=dt_loader_mods/cp",
+        )
+        for bad in (
+            "",
+            "mods",
+            "MODS/sub",
+            "dt_mods",
+            "dt_overlays/a",
+            "/dt_loader_mods/a",
+            "dt_loader_mods/a/",
+            "dt_loader_mods/../escape",
+            "C:/dt_loader_mods/a",
+            "dt_loader_mods/CON",
+            "dt_loader_mods/76561198000000001",
+            "a/b/c/d/e",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}"):
+                core.normalize_chainload_mods_dir(bad)
+
+        # 2. End-to-end multi-loader deployment, health detection, diagnostics, profiles, and safe uninstall.
+        stock_bytes = b"SYNTH_STOCK_IAT_ISO_" + b"\x33" * 256
+        stock_sha = sha256_bytes(stock_bytes)
+        own_host = make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE + b"\0HOST_IAT")
+        veiled_dll = make_synthetic_win64_dll(b"ModLoaderApi\0DT-MOD-LOADER-VERSION=2.3.1\0")
+        comp_dll = make_synthetic_win64_dll(b"DT_PROTECTED_PACKS\0dirttown_loader.log\0")
+
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha), patch.dict(
+            core.KNOWN_STOCK_BUILDS, {stock_sha: ("27184849", core.STOCK_MANIFEST)}, clear=True
+        ):
+            root = Path(td)
+            kit_dir = root / "kit"
+            (kit_dir / "runtime").mkdir(parents=True)
+            (kit_dir / "runtime/version.dll").write_bytes(own_host)
+            data_dir = root / "data"
+            game_dir = root / "Dirt Town"
+            game_dir.mkdir()
+            (game_dir / "dirttown.exe").write_bytes(stock_bytes)
+            (game_dir / "dt_chainload_veilednet.dll").write_bytes(veiled_dll)
+            (game_dir / "dt_chainload_comp.dll").write_bytes(comp_dll)
+
+            # Default (opt-in OFF): zero [chainload_mods_dir] emitted; health flags 2 unisolated mods/ scanners.
+            st0 = core.deploy_to_steam(
+                game_dir, [], kit_dir, data_dir, LOADER_DIR,
+                verify_depot=False,
+                chainload_dlls=["dt_chainload_veilednet.dll", "dt_chainload_comp.dll"],
+                backup_saves=False,
+            )
+            self.assertEqual(st0["chainload_mods_dirs"], {})
+            toml0 = (game_dir / core.CONFIG_FILENAME).read_text(encoding="utf-8")
+            self.assertNotIn("[chainload_mods_dir]", toml0)
+            insp0 = core.inspect_game(game_dir, kit_dir, LOADER_DIR)
+            self.assertEqual(insp0.chainload_mods_dirs, ())
+            self.assertTrue(any(h.code == "multi_loader_mods_collision" for h in insp0.health_issues))
+
+            # Opt-in ON for EP-hooking loader (Componentopierce) while keeping veilednet on default mods/.
+            st1 = core.deploy_to_steam(
+                game_dir, [], kit_dir, data_dir, LOADER_DIR,
+                verify_depot=False,
+                chainload_dlls=["dt_chainload_veilednet.dll", "dt_chainload_comp.dll"],
+                chainload_mods_dirs={"dt_chainload_comp.dll": "dt_loader_mods/componentopierce"},
+                backup_saves=False,
+            )
+            self.assertEqual(
+                st1["chainload_mods_dirs"],
+                {"dt_chainload_comp.dll": "dt_loader_mods/componentopierce"},
+            )
+            toml1 = (game_dir / core.CONFIG_FILENAME).read_text(encoding="utf-8")
+            self.assertIn("[chainload_mods_dir]", toml1)
+            self.assertIn('"dt_chainload_comp.dll" = "dt_loader_mods/componentopierce"', toml1)
+            self.assertEqual(
+                core.parse_chainload_mods_dir_toml(toml1),
+                {"dt_chainload_comp.dll": "dt_loader_mods/componentopierce"},
+            )
+            iso_dir = game_dir / "dt_loader_mods" / "componentopierce"
+            self.assertTrue(iso_dir.is_dir())
+
+            # Health collision clears once only 1 unisolated mods/ scanner remains.
+            insp1 = core.inspect_game(game_dir, kit_dir, LOADER_DIR)
+            self.assertEqual(
+                insp1.chainload_mods_dirs,
+                (("dt_chainload_comp.dll", "dt_loader_mods/componentopierce"),),
+            )
+            self.assertFalse(any(h.code == "multi_loader_mods_collision" for h in insp1.health_issues))
+            self.assertFalse(any(h.code == "iat_isolation_dllmain_sync" for h in insp1.health_issues))
+            self.assertIn("IAT mods/ isolation", core.format_game_status(insp1))
+
+            # Explicitly targeting a ModLoaderApi (DllMain-sync) loader emits clear timing warning.
+            st_warn = core.deploy_to_steam(
+                game_dir, [], kit_dir, data_dir, LOADER_DIR,
+                verify_depot=False,
+                chainload_dlls=["dt_chainload_veilednet.dll", "dt_chainload_comp.dll"],
+                chainload_mods_dirs={
+                    "dt_chainload_veilednet.dll": "dt_loader_mods/veilednet",
+                    "dt_chainload_comp.dll": "dt_loader_mods/componentopierce",
+                },
+                backup_saves=False,
+            )
+            self.assertTrue(any("DllMain" in w for w in st_warn["warnings"]))
+            insp_warn = core.inspect_game(game_dir, kit_dir, LOADER_DIR)
+            self.assertTrue(any(h.code == "iat_isolation_dllmain_sync" for h in insp_warn.health_issues))
+
+            # Place a user mod file inside dt_loader_mods/componentopierce; leave veilednet dir empty.
+            user_file = iso_dir / "user_pack.txt"
+            user_file.write_text("keep-me\n", encoding="utf-8")
+            empty_veiled_dir = game_dir / "dt_loader_mods" / "veilednet"
+            self.assertTrue(empty_veiled_dir.is_dir())
+
+            # Profiles round-trip chainload_mods_dirs cleanly.
+            core.save_profile(
+                data_dir,
+                "multi-loader",
+                [],
+                chainload_dlls=["dt_chainload_veilednet.dll", "dt_chainload_comp.dll"],
+                chainload_mods_dirs=["dt_chainload_comp.dll=dt_loader_mods/componentopierce"],
+            )
+            profs = core.load_profiles(data_dir)
+            self.assertEqual(
+                profs["multi-loader"]["chainload_mods_dirs"],
+                {"dt_chainload_comp.dll": "dt_loader_mods/componentopierce"},
+            )
+
+            # Uninstall removes empty managed isolated dir but NEVER deletes user-placed files.
+            core.uninstall_from_steam(game_dir, data_dir, backup_saves=False)
+            self.assertFalse(empty_veiled_dir.exists())
+            self.assertTrue(user_file.is_file())
+
+            # Symlinked isolated mods target fails closed before touching game_dir.
+            outside = root / "outside_dir"
+            outside.mkdir()
+            sym_iso = game_dir / "dt_loader_mods" / "evil_sym"
+            sym_iso.symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                core.deploy_to_steam(
+                    game_dir, [], kit_dir, data_dir, LOADER_DIR,
+                    verify_depot=False,
+                    chainload_dlls=["dt_chainload_comp.dll"],
+                    chainload_mods_dirs={"dt_chainload_comp.dll": "dt_loader_mods/evil_sym"},
+                    backup_saves=False,
+                )
 
 
 if __name__ == "__main__":

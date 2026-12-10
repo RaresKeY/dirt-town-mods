@@ -204,6 +204,7 @@ class TestHostAndVerify(unittest.TestCase):
                 "test_diagnostics_report_completeness_and_privacy",
                 "test_scaled_capacity_16_chainloads_and_256_mods",
                 "test_aob_pattern_string_xref_and_commit_id",
+                "test_iat_mods_virtualization_and_pe64_patching",
                 "ALL HOST CORE TESTS PASSED!",
             ):
                 self.assertIn(expected, proc.stdout)

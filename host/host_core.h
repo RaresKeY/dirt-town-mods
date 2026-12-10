@@ -27,6 +27,8 @@ constexpr size_t kMaxPostInit = 256;
 constexpr size_t kMaxChainloads = 16;
 constexpr size_t kMaxChainloadInventory = 32;
 constexpr size_t kMaxChainloadName = 128;
+constexpr size_t kMaxIsolatedModsDir = 128;
+constexpr size_t kVfsMaxPath = 520;
 constexpr size_t kMaxMods = 256;
 constexpr size_t kMaxPath = 512;
 constexpr size_t kMaxJsonBytes = 65536;
@@ -88,6 +90,41 @@ enum class UiHotkeyMode : uint8_t {
     F8 = 3u,
     None = 4u,
 };
+
+/* Win32 filesystem / DLL-loading APIs intercepted via opt-in per-DLL IAT patching
+ * when a chainloaded loader is assigned an isolated relative mods directory. */
+enum class VfsApiId : uint8_t {
+    CreateFileW = 0u,
+    CreateFileA = 1u,
+    CreateFile2 = 2u,
+    FindFirstFileW = 3u,
+    FindFirstFileA = 4u,
+    FindFirstFileExW = 5u,
+    FindFirstFileExA = 6u,
+    GetFileAttributesW = 7u,
+    GetFileAttributesA = 8u,
+    GetFileAttributesExW = 9u,
+    GetFileAttributesExA = 10u,
+    CreateDirectoryW = 11u,
+    CreateDirectoryA = 12u,
+    RemoveDirectoryW = 13u,
+    RemoveDirectoryA = 14u,
+    DeleteFileW = 15u,
+    DeleteFileA = 16u,
+    MoveFileW = 17u,
+    MoveFileA = 18u,
+    MoveFileExW = 19u,
+    MoveFileExA = 20u,
+    CopyFileW = 21u,
+    CopyFileA = 22u,
+    CopyFile2 = 23u,
+    LoadLibraryW = 24u,
+    LoadLibraryA = 25u,
+    LoadLibraryExW = 26u,
+    LoadLibraryExA = 27u,
+};
+
+constexpr size_t kVfsApiCount = 28u;
 
 struct HostUiConfig {
     bool mods_menu = true;
@@ -1288,17 +1325,162 @@ inline bool format_host_instance_event_name(uint32_t pid, char16_t* out, size_t 
     return true;
 }
 
+/* Validate and normalize a safe relative subdirectory under <game_dir> for opt-in
+ * per-DLL IAT `mods/` virtualization (e.g. "dt_loader_mods/componentopierce").
+ * Rejects empty/oversized strings, drive letters, leading/trailing slashes, `.` / `..`,
+ * >4 segments, reserved Windows device names, 15+ digit IDs, and reserved roots
+ * (`mods`, `dt_mods`, `dt_overlays`). Outputs POSIX `/`-separated relative path. */
+inline bool is_windows_reserved_stem_ci(const char* seg, size_t len) {
+    if (!seg || len == 0u)
+        return true;
+    size_t stem = len;
+    for (size_t i = 0u; i < len; ++i) {
+        if (seg[i] == '.') {
+            stem = i;
+            break;
+        }
+    }
+    if (stem == 0u)
+        return true;
+    char low[8]{};
+    if (stem >= sizeof(low))
+        return false;
+    for (size_t i = 0u; i < stem; ++i)
+        low[i] = chainload_ascii_lower(seg[i]);
+    low[stem] = '\0';
+    if (cstr_eq(low, "con") || cstr_eq(low, "prn") || cstr_eq(low, "aux") || cstr_eq(low, "nul"))
+        return true;
+    if (stem == 4u && (low[3] >= '1' && low[3] <= '9')) {
+        if ((low[0] == 'c' && low[1] == 'o' && low[2] == 'm')
+            || (low[0] == 'l' && low[1] == 'p' && low[2] == 't'))
+            return true;
+    }
+    return false;
+}
+
+inline bool normalize_isolated_mods_dir(const char* raw, char* out, size_t out_cap) {
+    if (!raw || !raw[0] || !out || out_cap < 2u)
+        return false;
+    out[0] = '\0';
+    size_t out_len = 0u;
+    size_t seg_count = 0u;
+    size_t digits_run = 0u;
+    size_t i = 0u;
+    char first_seg[32]{};
+    size_t first_seg_len = 0u;
+
+    while (raw[i]) {
+        if (raw[i] == '/' || raw[i] == '\\')
+            return false; // Reject leading or consecutive slashes.
+        const size_t seg_start = i;
+        while (raw[i] && raw[i] != '/' && raw[i] != '\\') {
+            const char c = raw[i];
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            if (!ok)
+                return false;
+            if (c >= '0' && c <= '9') {
+                ++digits_run;
+                if (digits_run >= 15u)
+                    return false;
+            } else {
+                digits_run = 0u;
+            }
+            ++i;
+        }
+        const size_t seg_len = i - seg_start;
+        if (seg_len == 0u || seg_len > 63u)
+            return false;
+        if (raw[seg_start] == '.' || raw[seg_start + seg_len - 1u] == '.')
+            return false;
+        if (is_windows_reserved_stem_ci(raw + seg_start, seg_len))
+            return false;
+        ++seg_count;
+        if (seg_count > 4u)
+            return false;
+        if (seg_count == 1u) {
+            if (seg_len < sizeof(first_seg)) {
+                for (size_t k = 0u; k < seg_len; ++k)
+                    first_seg[k] = chainload_ascii_lower(raw[seg_start + k]);
+                first_seg[seg_len] = '\0';
+                first_seg_len = seg_len;
+            }
+        }
+        const size_t need = (seg_count > 1u ? 1u : 0u) + seg_len;
+        if (out_len + need >= out_cap || out_len + need >= kMaxIsolatedModsDir)
+            return false;
+        if (seg_count > 1u)
+            out[out_len++] = '/';
+        for (size_t k = 0u; k < seg_len; ++k)
+            out[out_len++] = raw[seg_start + k];
+        if (raw[i] == '/' || raw[i] == '\\') {
+            ++i;
+            if (!raw[i])
+                return false; // Reject trailing slash.
+        }
+    }
+    if (seg_count == 0u)
+        return false;
+    out[out_len] = '\0';
+    // Never redirect into `mods` (would recurse/no-op) or loader-reserved roots.
+    if (first_seg_len > 0u
+        && (cstr_eq(first_seg, "mods") || cstr_eq(first_seg, "dt_mods") || cstr_eq(first_seg, "dt_overlays"))) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+inline bool is_safe_isolated_mods_dir(const char* raw) {
+    char tmp[kMaxIsolatedModsDir]{};
+    return normalize_isolated_mods_dir(raw, tmp, sizeof(tmp));
+}
+
 struct ChainloadList {
     char names[kMaxChainloads][kMaxChainloadName];
     size_t count;
     char disabled_names[kMaxChainloadInventory][kMaxChainloadName];
     size_t disabled_count;
+    char isolated_dlls[kMaxChainloads][kMaxChainloadName];
+    char isolated_dirs[kMaxChainloads][kMaxIsolatedModsDir];
+    size_t isolated_count;
     bool auto_discover;
 
     void reset() {
         count = 0u;
         disabled_count = 0u;
+        isolated_count = 0u;
         auto_discover = true;
+    }
+
+    bool set_isolated_mods_dir(const char* dll_name, const char* rel_dir) {
+        if (!is_safe_chainload_dll(dll_name))
+            return false;
+        char norm[kMaxIsolatedModsDir]{};
+        if (!normalize_isolated_mods_dir(rel_dir, norm, sizeof(norm)))
+            return false;
+        for (size_t i = 0u; i < isolated_count; ++i) {
+            if (cstr_eq_ci(isolated_dlls[i], dll_name)) {
+                cstr_copy(isolated_dirs[i], sizeof(isolated_dirs[i]), norm);
+                return true;
+            }
+        }
+        if (isolated_count >= kMaxChainloads)
+            return false;
+        cstr_copy(isolated_dlls[isolated_count], sizeof(isolated_dlls[isolated_count]), dll_name);
+        cstr_copy(isolated_dirs[isolated_count], sizeof(isolated_dirs[isolated_count]), norm);
+        ++isolated_count;
+        return true;
+    }
+
+    const char* find_isolated_mods_dir(const char* dll_name) const {
+        if (!dll_name || !dll_name[0])
+            return nullptr;
+        for (size_t i = 0u; i < isolated_count; ++i) {
+            if (cstr_eq_ci(isolated_dlls[i], dll_name))
+                return isolated_dirs[i];
+        }
+        return nullptr;
     }
 
     bool is_disabled(const char* name) const {
@@ -1512,7 +1694,7 @@ inline void parse_dt_mods_toml(
     ChainloadList* chainloads = nullptr,
     HostUiConfig* ui_config = nullptr
 ) {
-    enum Sec { sec_none, sec_enabled, sec_priority, sec_chainload, sec_ui };
+    enum Sec { sec_none, sec_enabled, sec_priority, sec_chainload, sec_chainload_mods_dir, sec_ui };
     Sec sec = sec_none;
     size_t pos = 0;
     while (text && text[pos]) {
@@ -1551,6 +1733,8 @@ inline void parse_dt_mods_toml(
                 sec = sec_priority;
             else if (cstr_eq(header, "chainload"))
                 sec = sec_chainload;
+            else if (cstr_eq(header, "chainload_mods_dir"))
+                sec = sec_chainload_mods_dir;
             else if (cstr_eq(header, "ui"))
                 sec = sec_ui;
             else
@@ -1587,6 +1771,27 @@ inline void parse_dt_mods_toml(
         for (size_t k = 0; k < il; ++k)
             id[k] = text[ks + k];
         id[il] = '\0';
+
+        if (sec == sec_chainload_mods_dir) {
+            if (chainloads) {
+                size_t mvs = vs, mve = ve;
+                if (mve >= mvs + 2u
+                    && ((text[mvs] == '"' && text[mve - 1u] == '"')
+                        || (text[mvs] == '\'' && text[mve - 1u] == '\''))) {
+                    ++mvs;
+                    --mve;
+                }
+                char mval[kMaxIsolatedModsDir]{};
+                const size_t mvl = mve - mvs;
+                if (mvl > 0u && mvl < sizeof(mval)) {
+                    for (size_t k = 0u; k < mvl; ++k)
+                        mval[k] = text[mvs + k];
+                    mval[mvl] = '\0';
+                    chainloads->set_isolated_mods_dir(id, mval);
+                }
+            }
+            continue;
+        }
 
         if (sec == sec_ui) {
             if (ui_config) {
@@ -2745,6 +2950,8 @@ struct ChainloadEntry {
     bool auto_discovered;
     ChainloadEntryStatus status;
     char detail[96];
+    char isolated_mods_dir[kMaxIsolatedModsDir];
+    uint32_t iat_hooks_patched;
 };
 
 inline const char* chainload_entry_status_label(ChainloadEntryStatus st) {
@@ -2790,7 +2997,30 @@ inline size_t upsert_chainload_entry(
     e.auto_discovered = auto_discovered;
     e.status = status;
     cstr_copy(e.detail, sizeof(e.detail), detail ? detail : "");
+    e.isolated_mods_dir[0] = '\0';
+    e.iat_hooks_patched = 0u;
     return count++;
+}
+
+inline void set_chainload_entry_isolation(
+    ChainloadEntry* entries,
+    size_t count,
+    const char* name,
+    const char* isolated_mods_dir,
+    uint32_t iat_hooks_patched
+) {
+    if (!entries || !name || !name[0])
+        return;
+    for (size_t i = 0u; i < count; ++i) {
+        if (cstr_eq_ci(entries[i].name, name)) {
+            if (isolated_mods_dir && is_safe_isolated_mods_dir(isolated_mods_dir))
+                cstr_copy(entries[i].isolated_mods_dir, sizeof(entries[i].isolated_mods_dir), isolated_mods_dir);
+            else
+                entries[i].isolated_mods_dir[0] = '\0';
+            entries[i].iat_hooks_patched = iat_hooks_patched;
+            return;
+        }
+    }
 }
 
 /* Verify `# Base SHA-256: <64-hex>\n` header on dt_mods.ingame.toml and return pointer
@@ -3323,6 +3553,12 @@ inline size_t format_diagnostics_report(
                 put(" | detail=");
                 put(c.detail);
             }
+            if (c.isolated_mods_dir[0] && is_safe_isolated_mods_dir(c.isolated_mods_dir)) {
+                put(" | iat_mods_dir=");
+                put(c.isolated_mods_dir);
+                put(" | iat_slots=");
+                put_u32(c.iat_hooks_patched);
+            }
             put("\n");
         }
     }
@@ -3368,6 +3604,446 @@ inline size_t format_diagnostics_report(
         }
     }
     return cstr_len(out);
+}
+
+/* ============================================================================
+ * Opt-in Per-DLL IAT `mods/` Virtualization (Path Rewriting & PE32+ IAT Patch)
+ * ============================================================================ */
+
+template <typename CharT>
+inline bool vfs_is_slash(CharT c) {
+    return c == static_cast<CharT>('\\') || c == static_cast<CharT>('/');
+}
+
+template <typename CharT>
+inline CharT vfs_ascii_lower(CharT c) {
+    if (c >= static_cast<CharT>('A') && c <= static_cast<CharT>('Z'))
+        return static_cast<CharT>(c - static_cast<CharT>('A') + static_cast<CharT>('a'));
+    return c;
+}
+
+template <typename CharT>
+inline bool vfs_char_eq_path(CharT a, CharT b) {
+    if (vfs_is_slash(a) && vfs_is_slash(b))
+        return true;
+    return vfs_ascii_lower(a) == vfs_ascii_lower(b);
+}
+
+template <typename CharT>
+inline size_t vfs_len(const CharT* s) {
+    size_t n = 0u;
+    if (!s)
+        return 0u;
+    while (s[n] != static_cast<CharT>(0))
+        ++n;
+    return n;
+}
+
+template <typename CharT>
+inline bool vfs_match_lit_ci(const CharT* s, const char* lit, size_t& out_next) {
+    size_t i = 0u;
+    while (lit[i]) {
+        if (s[i] == static_cast<CharT>(0) || !vfs_char_eq_path(s[i], static_cast<CharT>(static_cast<uint8_t>(lit[i]))))
+            return false;
+        ++i;
+    }
+    out_next = i;
+    return true;
+}
+
+/* Match `prefix` against `input[pos..]` treating `/` and `\` identically and collapsing
+ * consecutive slashes. Returns true iff `prefix` matches up to a clean boundary. */
+template <typename CharT>
+inline bool vfs_match_path_prefix(const CharT* input, size_t start, const CharT* prefix, size_t prefix_start, size_t& out_after) {
+    size_t p = prefix_start;
+    size_t i = start;
+    // Strip trailing slashes from prefix logically.
+    size_t p_end = vfs_len(prefix);
+    while (p_end > p && vfs_is_slash(prefix[p_end - 1u]))
+        --p_end;
+    if (p >= p_end)
+        return false;
+    while (p < p_end) {
+        if (vfs_is_slash(prefix[p])) {
+            while (p < p_end && vfs_is_slash(prefix[p]))
+                ++p;
+            if (input[i] == static_cast<CharT>(0) || !vfs_is_slash(input[i]))
+                return false;
+            while (input[i] != static_cast<CharT>(0) && vfs_is_slash(input[i]))
+                ++i;
+            continue;
+        }
+        if (input[i] == static_cast<CharT>(0) || !vfs_char_eq_path(input[i], prefix[p]))
+            return false;
+        ++i;
+        ++p;
+    }
+    if (input[i] != static_cast<CharT>(0) && !vfs_is_slash(input[i]))
+        return false;
+    out_after = i;
+    return true;
+}
+
+/* Rewrite `<game_dir>\mods[\...]`, `\\?\<game_dir>\mods[\...]`, `\\?\UNC\...\mods[\...]`,
+ * or relative `[.\]*mods[\...]` to point at `<target_rel>` (with `\` separators).
+ * Leaves unrelated paths (`mods_backup`, `modsettings.toml`, other directories) untouched. */
+template <typename CharT>
+inline bool rewrite_isolated_mods_path_t(
+    const CharT* input,
+    const CharT* game_dir,
+    const CharT* target_rel,
+    CharT* out,
+    size_t out_cap
+) {
+    if (!input || !input[0] || !game_dir || !game_dir[0] || !target_rel || !target_rel[0] || !out || out_cap < 2u)
+        return false;
+    out[0] = static_cast<CharT>(0);
+
+    size_t mods_pos = 0u;
+    bool has_abs_prefix = false;
+    size_t abs_prefix_len = 0u; // Exact prefix length in `input` before `mods` (including separator).
+
+    // 1. Check `\\?\UNC\...` (only when game_dir is a UNC path `\\server\share...`).
+    size_t unc_len = 0u;
+    size_t ext_len = 0u;
+    if (vfs_is_slash(game_dir[0]) && vfs_is_slash(game_dir[1]) && !vfs_is_slash(game_dir[2])
+        && vfs_match_lit_ci(input, "\\\\?\\UNC\\", unc_len)) {
+        size_t after_gd = 0u;
+        if (vfs_match_path_prefix(input, unc_len, game_dir, 2u, after_gd) && vfs_is_slash(input[after_gd])) {
+            size_t scan = after_gd;
+            while (vfs_is_slash(input[scan]))
+                ++scan;
+            has_abs_prefix = true;
+            abs_prefix_len = scan;
+            mods_pos = scan;
+        } else {
+            return false;
+        }
+    } else if (vfs_match_lit_ci(input, "\\\\?\\", ext_len)) {
+        size_t after_gd = 0u;
+        if (vfs_match_path_prefix(input, ext_len, game_dir, 0u, after_gd) && vfs_is_slash(input[after_gd])) {
+            size_t scan = after_gd;
+            while (vfs_is_slash(input[scan]))
+                ++scan;
+            has_abs_prefix = true;
+            abs_prefix_len = scan;
+            mods_pos = scan;
+        } else {
+            return false;
+        }
+    } else {
+        size_t after_gd = 0u;
+        if (vfs_match_path_prefix(input, 0u, game_dir, 0u, after_gd) && vfs_is_slash(input[after_gd])) {
+            size_t scan = after_gd;
+            while (vfs_is_slash(input[scan]))
+                ++scan;
+            has_abs_prefix = true;
+            abs_prefix_len = scan;
+            mods_pos = scan;
+        } else {
+            // Check relative `[.\]*mods([\/...]|$)`. Reject rooted or drive-qualified paths.
+            if (vfs_is_slash(input[0]))
+                return false;
+            if (input[1] == static_cast<CharT>(':'))
+                return false;
+            size_t scan = 0u;
+            while (input[scan] == static_cast<CharT>('.') && vfs_is_slash(input[scan + 1u])) {
+                scan += 2u;
+                while (vfs_is_slash(input[scan]))
+                    ++scan;
+            }
+            mods_pos = scan;
+        }
+    }
+
+    // Verify exact segment `mods` followed strictly by NUL or slash.
+    size_t mods_len = 0u;
+    if (!vfs_match_lit_ci(input + mods_pos, "mods", mods_len))
+        return false;
+    const size_t suffix_pos = mods_pos + mods_len;
+    if (input[suffix_pos] != static_cast<CharT>(0) && !vfs_is_slash(input[suffix_pos]))
+        return false;
+
+    const size_t target_len = vfs_len(target_rel);
+    const size_t suffix_len = vfs_len(input + suffix_pos);
+    const size_t prefix_copy = has_abs_prefix ? abs_prefix_len : 0u;
+    if (prefix_copy + target_len + suffix_len >= out_cap)
+        return false;
+
+    size_t w = 0u;
+    for (size_t k = 0u; k < prefix_copy; ++k)
+        out[w++] = input[k];
+    for (size_t k = 0u; k < target_len; ++k) {
+        const CharT tc = target_rel[k];
+        out[w++] = (tc == static_cast<CharT>('/')) ? static_cast<CharT>('\\') : tc;
+    }
+    for (size_t k = 0u; k < suffix_len; ++k)
+        out[w++] = input[suffix_pos + k];
+    out[w] = static_cast<CharT>(0);
+    return true;
+}
+
+inline bool rewrite_isolated_mods_path_w(
+    const char16_t* input,
+    const char16_t* game_dir,
+    const char16_t* target_rel,
+    char16_t* out,
+    size_t out_cap
+) {
+    return rewrite_isolated_mods_path_t<char16_t>(input, game_dir, target_rel, out, out_cap);
+}
+
+inline bool rewrite_isolated_mods_path_a(
+    const char* input,
+    const char* game_dir,
+    const char* target_rel,
+    char* out,
+    size_t out_cap
+) {
+    return rewrite_isolated_mods_path_t<char>(input, game_dir, target_rel, out, out_cap);
+}
+
+/* Return true iff `input` points inside `<game_dir>\<target_rel>` (or relative `<target_rel>`),
+ * used by LoadLibrary* IAT thunks to propagate isolation to child DLLs from that folder. */
+template <typename CharT>
+inline bool is_path_under_isolated_dir_t(
+    const CharT* input,
+    const CharT* game_dir,
+    const CharT* target_rel
+) {
+    if (!input || !input[0] || !game_dir || !game_dir[0] || !target_rel || !target_rel[0])
+        return false;
+    size_t rel_pos = 0u;
+    size_t unc_len = 0u;
+    size_t ext_len = 0u;
+    if (vfs_is_slash(game_dir[0]) && vfs_is_slash(game_dir[1]) && !vfs_is_slash(game_dir[2])
+        && vfs_match_lit_ci(input, "\\\\?\\UNC\\", unc_len)) {
+        size_t after_gd = 0u;
+        if (!vfs_match_path_prefix(input, unc_len, game_dir, 2u, after_gd) || !vfs_is_slash(input[after_gd]))
+            return false;
+        rel_pos = after_gd;
+        while (vfs_is_slash(input[rel_pos]))
+            ++rel_pos;
+    } else if (vfs_match_lit_ci(input, "\\\\?\\", ext_len)) {
+        size_t after_gd = 0u;
+        if (!vfs_match_path_prefix(input, ext_len, game_dir, 0u, after_gd) || !vfs_is_slash(input[after_gd]))
+            return false;
+        rel_pos = after_gd;
+        while (vfs_is_slash(input[rel_pos]))
+            ++rel_pos;
+    } else {
+        size_t after_gd = 0u;
+        if (vfs_match_path_prefix(input, 0u, game_dir, 0u, after_gd) && vfs_is_slash(input[after_gd])) {
+            rel_pos = after_gd;
+            while (vfs_is_slash(input[rel_pos]))
+                ++rel_pos;
+        } else {
+            if (vfs_is_slash(input[0]) || input[1] == static_cast<CharT>(':'))
+                return false;
+            size_t scan = 0u;
+            while (input[scan] == static_cast<CharT>('.') && vfs_is_slash(input[scan + 1u])) {
+                scan += 2u;
+                while (vfs_is_slash(input[scan]))
+                    ++scan;
+            }
+            rel_pos = scan;
+        }
+    }
+    size_t after_target = 0u;
+    return vfs_match_path_prefix(input, rel_pos, target_rel, 0u, after_target);
+}
+
+inline bool is_path_under_isolated_dir_w(const char16_t* input, const char16_t* game_dir, const char16_t* target_rel) {
+    return is_path_under_isolated_dir_t<char16_t>(input, game_dir, target_rel);
+}
+
+inline bool is_path_under_isolated_dir_a(const char* input, const char* game_dir, const char* target_rel) {
+    return is_path_under_isolated_dir_t<char>(input, game_dir, target_rel);
+}
+
+inline bool cstr_starts_with_ci(const char* s, const char* prefix) {
+    if (!s || !prefix)
+        return false;
+    for (size_t i = 0u; prefix[i]; ++i) {
+        if (!s[i] || chainload_ascii_lower(s[i]) != chainload_ascii_lower(prefix[i]))
+            return false;
+    }
+    return true;
+}
+
+inline bool is_vfs_target_import_dll(const char* dll_name) {
+    if (!dll_name || !dll_name[0])
+        return false;
+    return cstr_eq_ci(dll_name, "kernel32.dll")
+        || cstr_eq_ci(dll_name, "kernelbase.dll")
+        || cstr_starts_with_ci(dll_name, "api-ms-win-core-file-")
+        || cstr_starts_with_ci(dll_name, "api-ms-win-core-libraryloader-");
+}
+
+inline bool match_vfs_api_name(const char* fn_name, VfsApiId& out_id) {
+    if (!fn_name || !fn_name[0])
+        return false;
+    struct Entry { const char* name; VfsApiId id; };
+    static constexpr Entry kTable[kVfsApiCount] = {
+        { "CreateFileW",          VfsApiId::CreateFileW },
+        { "CreateFileA",          VfsApiId::CreateFileA },
+        { "CreateFile2",          VfsApiId::CreateFile2 },
+        { "FindFirstFileW",       VfsApiId::FindFirstFileW },
+        { "FindFirstFileA",       VfsApiId::FindFirstFileA },
+        { "FindFirstFileExW",     VfsApiId::FindFirstFileExW },
+        { "FindFirstFileExA",     VfsApiId::FindFirstFileExA },
+        { "GetFileAttributesW",   VfsApiId::GetFileAttributesW },
+        { "GetFileAttributesA",   VfsApiId::GetFileAttributesA },
+        { "GetFileAttributesExW", VfsApiId::GetFileAttributesExW },
+        { "GetFileAttributesExA", VfsApiId::GetFileAttributesExA },
+        { "CreateDirectoryW",     VfsApiId::CreateDirectoryW },
+        { "CreateDirectoryA",     VfsApiId::CreateDirectoryA },
+        { "RemoveDirectoryW",     VfsApiId::RemoveDirectoryW },
+        { "RemoveDirectoryA",     VfsApiId::RemoveDirectoryA },
+        { "DeleteFileW",          VfsApiId::DeleteFileW },
+        { "DeleteFileA",          VfsApiId::DeleteFileA },
+        { "MoveFileW",            VfsApiId::MoveFileW },
+        { "MoveFileA",            VfsApiId::MoveFileA },
+        { "MoveFileExW",          VfsApiId::MoveFileExW },
+        { "MoveFileExA",          VfsApiId::MoveFileExA },
+        { "CopyFileW",            VfsApiId::CopyFileW },
+        { "CopyFileA",            VfsApiId::CopyFileA },
+        { "CopyFile2",            VfsApiId::CopyFile2 },
+        { "LoadLibraryW",         VfsApiId::LoadLibraryW },
+        { "LoadLibraryA",         VfsApiId::LoadLibraryA },
+        { "LoadLibraryExW",       VfsApiId::LoadLibraryExW },
+        { "LoadLibraryExA",       VfsApiId::LoadLibraryExA },
+    };
+    for (size_t i = 0u; i < kVfsApiCount; ++i) {
+        if (cstr_eq(fn_name, kTable[i].name)) {
+            out_id = kTable[i].id;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool read_bounded_pe_cstr(
+    const uint8_t* image_base,
+    size_t image_size,
+    uint64_t rva,
+    char* out,
+    size_t out_cap
+) {
+    if (!image_base || !out || out_cap < 2u || rva >= image_size)
+        return false;
+    size_t n = 0u;
+    while (n + 1u < out_cap && rva + n < image_size) {
+        const uint8_t ch = image_base[rva + n];
+        if (ch == 0u) {
+            out[n] = '\0';
+            return n > 0u;
+        }
+        out[n++] = static_cast<char>(ch);
+    }
+    out[0] = '\0';
+    return false;
+}
+
+/* Bounds-checked PE32+ Import Address Table (IAT) patcher for opt-in per-DLL `mods/`
+ * virtualization. Walks only `kernel32.dll` / `kernelbase.dll` / `api-ms-win-core-file-*` /
+ * `api-ms-win-core-libraryloader-*` descriptors, skips ordinal and already-hooked slots,
+ * and invokes `write_slot(VfsApiId, void** iat_slot, void* orig_ptr, void* thunk_ptr)`. */
+template <typename ResolveThunkFn, typename IsOwnThunkFn, typename WriteSlotFn>
+inline size_t patch_pe64_iat_for_vfs(
+    uint8_t* image_base,
+    size_t image_size_hint,
+    ResolveThunkFn&& resolve_thunk,
+    IsOwnThunkFn&& is_own_thunk,
+    WriteSlotFn&& write_slot
+) {
+    if (!image_base)
+        return 0u;
+    if (image_size_hint != 0u && image_size_hint < 0x100u)
+        return 0u;
+    if (image_base[0] != 'M' || image_base[1] != 'Z')
+        return 0u;
+    const uint32_t pe_off = read_le32(image_base + 0x3Cu);
+    if (pe_off < 0x40u || pe_off > 0x100000u)
+        return 0u;
+    const size_t min_pe_end = static_cast<size_t>(pe_off) + 24u + 128u;
+    if (image_size_hint != 0u && min_pe_end > image_size_hint)
+        return 0u;
+    if (image_base[pe_off] != 'P' || image_base[pe_off + 1u] != 'E'
+        || image_base[pe_off + 2u] != 0u || image_base[pe_off + 3u] != 0u)
+        return 0u;
+    const uint16_t machine = read_le16(image_base + pe_off + 4u);
+    if (machine != 0x8664u)
+        return 0u;
+    const uint8_t* opt = image_base + pe_off + 24u;
+    const uint16_t magic = read_le16(opt);
+    if (magic != 0x020Bu) // PE32+
+        return 0u;
+    const uint32_t size_of_image = read_le32(opt + 56u);
+    if (size_of_image < min_pe_end)
+        return 0u;
+    const size_t img_size = (image_size_hint != 0u && image_size_hint < size_of_image)
+        ? image_size_hint
+        : static_cast<size_t>(size_of_image);
+    const uint32_t num_dirs = read_le32(opt + 108u);
+    if (num_dirs <= 1u)
+        return 0u;
+    const uint32_t imp_rva = read_le32(opt + 112u + 8u);
+    const uint32_t imp_size = read_le32(opt + 112u + 12u);
+    if (imp_rva == 0u || imp_size < 20u || static_cast<uint64_t>(imp_rva) + 20u > img_size)
+        return 0u;
+
+    size_t patched = 0u;
+    constexpr size_t kMaxDescriptors = 256u;
+    constexpr size_t kMaxThunksPerDll = 4096u;
+
+    for (size_t d = 0u; d < kMaxDescriptors; ++d) {
+        const uint64_t desc_off = static_cast<uint64_t>(imp_rva) + d * 20u;
+        if (desc_off + 20u > img_size)
+            break;
+        const uint8_t* desc = image_base + desc_off;
+        const uint32_t orig_first_thunk = read_le32(desc + 0u);
+        const uint32_t name_rva = read_le32(desc + 12u);
+        const uint32_t first_thunk = read_le32(desc + 16u);
+        if (orig_first_thunk == 0u && name_rva == 0u && first_thunk == 0u)
+            break;
+        if (orig_first_thunk == 0u || name_rva == 0u || first_thunk == 0u)
+            continue;
+
+        char dll_name[64]{};
+        if (!read_bounded_pe_cstr(image_base, img_size, name_rva, dll_name, sizeof(dll_name)))
+            continue;
+        if (!is_vfs_target_import_dll(dll_name))
+            continue;
+
+        for (size_t k = 0u; k < kMaxThunksPerDll; ++k) {
+            const uint64_t ilt_off = static_cast<uint64_t>(orig_first_thunk) + k * 8u;
+            const uint64_t iat_off = static_cast<uint64_t>(first_thunk) + k * 8u;
+            if (ilt_off + 8u > img_size || iat_off + 8u > img_size)
+                break;
+            const uint64_t ilt_val = read_le64(image_base + ilt_off);
+            if (ilt_val == 0u)
+                break;
+            if ((ilt_val & (1ULL << 63)) != 0u)
+                continue; // Ordinal import; skip cleanly.
+
+            char fn_name[64]{};
+            if (!read_bounded_pe_cstr(image_base, img_size, ilt_val + 2u, fn_name, sizeof(fn_name)))
+                continue;
+            VfsApiId api_id{};
+            if (!match_vfs_api_name(fn_name, api_id))
+                continue;
+
+            auto* iat_slot = reinterpret_cast<void**>(image_base + iat_off);
+            void* cur = *iat_slot;
+            void* thunk = resolve_thunk(api_id);
+            if (!cur || !thunk || cur == thunk || is_own_thunk(cur))
+                continue;
+            if (write_slot(api_id, iat_slot, cur, thunk))
+                ++patched;
+        }
+    }
+    return patched;
 }
 
 } // namespace dt_host

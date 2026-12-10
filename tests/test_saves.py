@@ -221,6 +221,79 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             unpinned = [r for r in all_recs if not r.pinned]
             self.assertLessEqual(len(unpinned), saves.MAX_AUTO_BACKUPS)
 
+    def test_apply_preserves_base_and_matching_ingame_ui_preferences(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game, loader, exe_sha = make_fake_stock_game(root)
+            base = b'[ui]\nhotkey="F7"\nmods_menu=false\n'
+            (game / core.CONFIG_FILENAME).write_bytes(base)
+            overlay = core.INGAME_HEADER + core.sha256_bytes(base) + "\n[ui]\nsuppress_trust_warning=true\n"
+            (game / core.INGAME_CONFIG_FILENAME).write_text(overlay)
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {exe_sha: (BUILD_ID, core.STOCK_MANIFEST)}):
+                core.deploy_to_steam(game, [], root / "kit", root / "data", loader, profile_dir=make_fake_profile(root))
+            ui = core._parse_toml_tolerant((game / core.CONFIG_FILENAME).read_text())["ui"]
+            self.assertEqual(ui, {"hotkey": "f7", "mods_menu": False, "suppress_trust_warning": True})
+
+    def test_restore_protects_selected_snapshot_and_rejects_missing_payload(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = make_fake_profile(Path(td))
+            live = profile / "player/owned.toml"
+            for i in range(saves.MAX_AUTO_BACKUPS):
+                live.write_text(str(i))
+                saves.create_save_backup(profile, reason=f"save-{i:02}", kind="auto-pre-apply", dedupe=False)
+            oldest = saves.list_loader_backups(profile)[-1]
+            expected = (oldest.path / "player/owned.toml").read_bytes()
+            live.write_text("latest")
+            saves.restore_loader_backup(profile, oldest.backup_id, check_running=False)
+            self.assertEqual(live.read_bytes(), expected)
+            self.assertTrue(oldest.path.is_dir())
+            live.write_text("keep")
+            (oldest.path / "player/owned.toml").unlink()
+            with self.assertRaisesRegex(ValueError, "Incomplete backup"):
+                saves.restore_loader_backup(profile, oldest.backup_id, check_running=False)
+            self.assertEqual(live.read_text(), "keep")
+
+    def test_map_ownership_reapply_profile_switch_and_backup_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game, loader, exe_sha = make_fake_stock_game(root)
+            first, second = (make_fake_profile(root, n) for n in ("10001", "10002"))
+            data = root / "data"
+            with zipfile.ZipFile(root / "map.zip", "w") as zf:
+                zf.writestr("sites/quarry/quarry.toml", "version=1")
+                zf.writestr("sites/quarry/index.txt", "first")
+            mod = core.import_mod_zip(root / "map.zip", data)
+            def apply(mods, profile):
+                return core.deploy_to_steam(game, mods, root / "kit", data, loader, profile_dir=profile)
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {exe_sha: (BUILD_ID, core.STOCK_MANIFEST)}):
+                apply([mod], first)
+                active = first / "sites/quarry"
+                (active / "quarry.toml").write_text("edited")
+                (active / "notes.txt").write_text("mine")
+                (mod.root_dir / "sites/quarry/index.txt").write_text("updated")
+                apply([mod], first)
+                self.assertEqual((active / "quarry.toml").read_text(), "edited")
+                self.assertEqual((active / "index.txt").read_text(), "updated")
+                self.assertEqual((active / "notes.txt").read_text(), "mine")
+                other = second / "sites/quarry"
+                other.mkdir(parents=True)
+                (other / "notes.txt").write_text("independent")
+                with patch.object(saves, "preserve_modified_site_files", side_effect=OSError("disk full")):
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        apply([], second)
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        core.uninstall_from_steam(game, data, profile_dir=second)
+                self.assertTrue((game / core.STATE_FILENAME).is_file())
+                self.assertEqual((active / "notes.txt").read_text(), "mine")
+                apply([], second)
+                self.assertFalse(active.exists())
+                self.assertEqual((other / "notes.txt").read_text(), "independent")
+                self.assertEqual(next((first / saves.SAVE_BACKUP_DIR_NAME).rglob("notes.txt")).read_text(), "mine")
+                (game / "version.dll").write_bytes(b"independent runtime")
+                core.uninstall_from_steam(game, data, profile_dir=second)
+                core.uninstall_from_steam(game, data, profile_dir=second)
+                self.assertEqual((game / "version.dll").read_bytes(), b"independent runtime")
+
     def test_refused_save_detection_and_steam_cloud_safe_restore(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

@@ -276,6 +276,7 @@ def _pack_inspection_to_dict(insp: Any) -> dict[str, Any]:
         "config_count": len(insp.configs),
         "configs": _serialize_json_item(insp.configs),
         "dll_mod_ids": list(insp.dll_mod_ids),
+        "untrusted_dll_mod_ids": list(getattr(insp, "untrusted_dll_mod_ids", insp.dll_mod_ids)),
         "solo_only_ids": list(insp.solo_only_ids),
         "provider_mod_ids": list(insp.provider_mod_ids),
         "warnings": list(insp.warnings),
@@ -511,6 +512,13 @@ def _handle_pack_import(args: argparse.Namespace, kit_dir: Path, data_dir: Path)
             providers["ngx"] = args.ngx
         if args.fsr:
             providers["fsr"] = args.fsr
+        _print_cli_trust_warnings(
+            collect_untrusted_dll_entries(
+                game_dir=game_dir, enabled_mods=chosen, chainload_dlls=res.chainload_dlls,
+                preserve_foreign_host=True, kit_dir=kit_dir, data_dir=data_dir, loader_dir=LOADER_DIR,
+            ),
+            "Apply",
+        )
         state = deploy_to_steam(
             game_dir,
             chosen,
@@ -641,6 +649,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--fsr", type=Path, help="Shortcut for --provider fsr=PATH (amd_fidelityfx_upscaler_dx12.dll)")
     p_inst.add_argument("--provider", action="append", help="Provider DLL mapping id=PATH")
     p_inst.add_argument("--chainload", action="append", default=[], help="Sibling DLL beside dirttown.exe to chainload via [chainload] (repeatable)")
+    p_inst.add_argument(
+        "--chainload-mods-dir",
+        action="append",
+        default=[],
+        help="Opt-in per-DLL IAT mods/ isolation mapping DLL=REL_DIR (or DLL for dt_loader_mods/<slug>; repeatable)",
+    )
     p_inst.add_argument("--no-preserve-foreign-host", action="store_true", help="Overwrite an existing third-party version.dll instead of preserving and chainloading it")
     p_inst.add_argument("--no-survival", action="store_true", help="Fail instead of using update-safe survival mode on unrecognized builds")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
@@ -685,6 +699,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_psave.add_argument("--mod", action="append", default=[], help="Mod ID to include (repeatable)")
     p_psave.add_argument("--order", action="append", default=[], help="Overlay mod ID in priority order (repeatable)")
     p_psave.add_argument("--chainload", action="append", default=[], help="Sibling DLL to chainload (repeatable)")
+    p_psave.add_argument(
+        "--chainload-mods-dir",
+        action="append",
+        default=[],
+        help="Opt-in per-DLL IAT mods/ isolation mapping DLL=REL_DIR (or DLL for dt_loader_mods/<slug>; repeatable)",
+    )
 
     p_pload = prof_sub.add_parser("load", help="Inspect or apply a saved mod profile")
     p_pload.add_argument("name", help="Profile name")
@@ -844,6 +864,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Non-native  : {', '.join(st.active_non_native)}")
             if st.chainload_dlls:
                 print(f"Chainload   : {', '.join(st.chainload_dlls)}")
+            if st.chainload_mods_dirs:
+                print(f"IAT mods/   : {', '.join(f'{d} -> {r}' for d, r in st.chainload_mods_dirs)}")
             if st.data_pack_modified:
                 print("data.pack   : modified (compatible — stock dirttown.exe verified)")
             if st.third_party_items:
@@ -894,6 +916,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     chainload_dlls=args.chainload,
                     preserve_foreign_host=not args.no_preserve_foreign_host,
                     kit_dir=kit_dir,
+                    data_dir=data_dir,
                     loader_dir=LOADER_DIR,
                 ),
                 "Apply",
@@ -902,6 +925,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                 provider_paths=providers, verify_depot=not args.skip_depot_verify,
                 chainload_dlls=args.chainload,
+                chainload_mods_dirs=args.chainload_mods_dir or None,
                 preserve_foreign_host=not args.no_preserve_foreign_host,
                 overlay_order=eff_order,
                 profile_dir=args.profile_dir,
@@ -919,6 +943,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Skipped    : {', '.join(state['skipped_mods'])}")
             if state.get("chainload_dlls"):
                 print(f"Chainload  : {', '.join(state['chainload_dlls'])}")
+            if state.get("chainload_mods_dirs"):
+                iso_str = ", ".join(f"{d} -> {r}" for d, r in sorted(state["chainload_mods_dirs"].items()))
+                print(f"IAT mods/  : {iso_str}")
             for note in state.get("warnings", ()):
                 print(f"Notice     : {note}")
             if sys.platform.startswith("linux") and state.get("host_dll"):
@@ -1027,6 +1054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.mod,
                     overlay_order=args.order,
                     chainload_dlls=args.chainload,
+                    chainload_mods_dirs=args.chainload_mods_dir or None,
                 )
                 print(f"Saved profile '{args.name}' ({len(rec['enabled_ids'])} mod(s)).")
             elif args.profile_action == "load":
@@ -1049,6 +1077,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             chainload_dlls=rec["chainload_dlls"],
                             preserve_foreign_host=True,
                             kit_dir=kit_dir,
+                            data_dir=data_dir,
                             loader_dir=LOADER_DIR,
                         ),
                         f"Profile load ({args.name})",
@@ -1058,6 +1087,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         provider_paths=providers,
                         verify_depot=not args.skip_depot_verify,
                         chainload_dlls=rec["chainload_dlls"],
+                        chainload_mods_dirs=rec.get("chainload_mods_dirs") or None,
                         overlay_order=rec["overlay_order"] or None,
                         profile_dir=args.profile_dir,
                     )
@@ -1067,6 +1097,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"Enabled mods: {', '.join(rec['enabled_ids']) or 'none'}")
                     print(f"Overlay ord : {', '.join(rec['overlay_order']) or '(default)'}")
                     print(f"Chainload   : {', '.join(rec['chainload_dlls']) or 'none'}")
+                    if rec.get("chainload_mods_dirs"):
+                        iso_str = ", ".join(f"{d} -> {r}" for d, r in sorted(rec["chainload_mods_dirs"].items()))
+                        print(f"IAT mods/   : {iso_str}")
             elif args.profile_action == "delete":
                 if not delete_profile(data_dir, args.name):
                     raise ValueError(f"Profile not found: {args.name}")
@@ -1100,6 +1133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         rec["enabled_ids"],
                         overlay_order=args.mod_ids,
                         chainload_dlls=rec["chainload_dlls"],
+                        chainload_mods_dirs=rec.get("chainload_mods_dirs") or None,
                     )
                     current_order = list(args.mod_ids)
                 else:

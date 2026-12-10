@@ -1803,6 +1803,258 @@ static void test_aob_pattern_string_xref_and_commit_id() {
     std::printf("[PASS] test_aob_pattern_string_xref_and_commit_id\n");
 }
 
+static void test_iat_mods_virtualization_and_pe64_patching() {
+    // 1. Safe isolated relative directory normalization & rejection guards.
+    char norm[kMaxIsolatedModsDir]{};
+    assert(normalize_isolated_mods_dir("dt_loader_mods/componentopierce", norm, sizeof(norm)));
+    assert(cstr_eq(norm, "dt_loader_mods/componentopierce"));
+    assert(normalize_isolated_mods_dir("dt_loader_mods\\comp_1", norm, sizeof(norm)));
+    assert(cstr_eq(norm, "dt_loader_mods/comp_1"));
+    assert(is_safe_isolated_mods_dir("custom-loaders/a/b/c"));
+
+    // Reject reserved roots, traversal, drive letters, leading/trailing slashes, device names, 15+ digits, >4 segs.
+    assert(!is_safe_isolated_mods_dir(""));
+    assert(!is_safe_isolated_mods_dir("mods"));
+    assert(!is_safe_isolated_mods_dir("MODS/sub"));
+    assert(!is_safe_isolated_mods_dir("dt_mods"));
+    assert(!is_safe_isolated_mods_dir("dt_mods/sub"));
+    assert(!is_safe_isolated_mods_dir("dt_overlays"));
+    assert(!is_safe_isolated_mods_dir("/dt_loader_mods/a"));
+    assert(!is_safe_isolated_mods_dir("dt_loader_mods/a/"));
+    assert(!is_safe_isolated_mods_dir("dt_loader_mods/../other"));
+    assert(!is_safe_isolated_mods_dir("C:/dt_loader_mods/a"));
+    assert(!is_safe_isolated_mods_dir("dt_loader_mods/CON"));
+    assert(!is_safe_isolated_mods_dir("dt_loader_mods/com1.txt"));
+    assert(!is_safe_isolated_mods_dir("dt_loader_mods/76561198000000001"));
+    assert(!is_safe_isolated_mods_dir("a/b/c/d/e"));
+
+    // 2. TOML `[chainload_mods_dir]` parsing + preservation across ingame overrides.
+    const char* toml =
+        "[chainload]\n"
+        "\"dt_chainload_comp.dll\" = true\n"
+        "\"dt_chainload_veiled.dll\" = true\n"
+        "\n"
+        "[chainload_mods_dir]\n"
+        "\"dt_chainload_comp.dll\" = \"dt_loader_mods/componentopierce\"\n"
+        "\"dt_chainload_bad.dll\" = \"../escape\"\n"
+        "\"dt_chainload_mods.dll\" = \"mods\"\n";
+    ChainloadList cl{};
+    cl.reset();
+    parse_dt_mods_toml(toml, nullptr, 0u, &cl);
+    assert(cl.count == 2u);
+    assert(cl.isolated_count == 1u);
+    assert(cl.find_isolated_mods_dir("DT_CHAINLOAD_COMP.DLL") != nullptr);
+    assert(cstr_eq(cl.find_isolated_mods_dir("dt_chainload_comp.dll"), "dt_loader_mods/componentopierce"));
+    assert(cl.find_isolated_mods_dir("dt_chainload_veiled.dll") == nullptr);
+    assert(cl.find_isolated_mods_dir("dt_chainload_bad.dll") == nullptr);
+    assert(cl.find_isolated_mods_dir("dt_chainload_mods.dll") == nullptr);
+
+    // Base-hash-verified dt_mods.ingame.toml preserves desktop [chainload_mods_dir].
+    const char* hash64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char* ingame =
+        "# Base SHA-256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+        "[chainload]\n"
+        "\"dt_chainload_veiled.dll\" = false\n";
+    assert(parse_ingame_toml_chainload(ingame, hash64, cl));
+    assert(cl.count == 1u);
+    assert(cl.find_isolated_mods_dir("dt_chainload_comp.dll") != nullptr);
+
+    // 3. Wide and narrow path rewriters (absolute, \\?\, \\?\UNC\, relative, mixed case/slash, boundaries).
+    auto eq_w = [](const char16_t* a, const char16_t* b) -> bool {
+        size_t i = 0u;
+        while (a[i] || b[i]) {
+            if (a[i] != b[i])
+                return false;
+            ++i;
+        }
+        return true;
+    };
+    const char16_t* gd_w = u"C:\\Games\\Dirt Town";
+    const char16_t* tgt_w = u"dt_loader_mods\\comp";
+    char16_t out_w[kVfsMaxPath]{};
+
+    assert(rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\mods\\foo\\mod.toml", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\foo\\mod.toml"));
+
+    assert(rewrite_isolated_mods_path_w(u"C:/games/dirt town/MODS", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"C:/games/dirt town/dt_loader_mods\\comp"));
+
+    assert(rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\mods\\", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\"));
+
+    assert(rewrite_isolated_mods_path_w(u"\\\\?\\C:\\Games\\Dirt Town\\mods\\loadorder.toml", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"\\\\?\\C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\loadorder.toml"));
+
+    const char16_t* unc_gd_w = u"\\\\filesrv\\share\\Dirt Town";
+    assert(rewrite_isolated_mods_path_w(u"\\\\?\\UNC\\filesrv\\share\\Dirt Town\\mods\\pack\\a.dtenc", unc_gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"\\\\?\\UNC\\filesrv\\share\\Dirt Town\\dt_loader_mods\\comp\\pack\\a.dtenc"));
+
+    assert(rewrite_isolated_mods_path_w(u"mods\\foo.dll", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"dt_loader_mods\\comp\\foo.dll"));
+
+    assert(rewrite_isolated_mods_path_w(u".\\./MODS/bar", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(eq_w(out_w, u"dt_loader_mods\\comp/bar"));
+
+    // Non-matching paths must NEVER rewrite.
+    assert(!rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\mods_backup\\a", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(!rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\modsettings.toml", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(!rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\data.pack", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(!rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\a", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(!rewrite_isolated_mods_path_w(u"C:\\Other\\Dirt Town\\mods\\a", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(!rewrite_isolated_mods_path_w(u"mods_2\\a", gd_w, tgt_w, out_w, kVfsMaxPath));
+    assert(!rewrite_isolated_mods_path_w(u"\\mods\\a", gd_w, tgt_w, out_w, kVfsMaxPath));
+
+    // Tiny buffer overflow fails closed.
+    char16_t tiny_w[12]{};
+    assert(!rewrite_isolated_mods_path_w(u"C:\\Games\\Dirt Town\\mods\\foo", gd_w, tgt_w, tiny_w, 12u));
+    assert(tiny_w[0] == 0);
+
+    // Narrow path rewriter & child-path detection.
+    char out_a[kVfsMaxPath]{};
+    assert(rewrite_isolated_mods_path_a("C:\\Games\\Dirt Town\\mods\\sub\\x.dll", "C:\\Games\\Dirt Town", "dt_loader_mods\\comp", out_a, sizeof(out_a)));
+    assert(cstr_eq(out_a, "C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\sub\\x.dll"));
+    assert(is_path_under_isolated_dir_w(u"C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\sub\\x.dll", gd_w, tgt_w));
+    assert(is_path_under_isolated_dir_w(u"\\\\?\\C:\\Games\\Dirt Town\\dt_loader_mods\\comp\\x.dll", gd_w, tgt_w));
+    assert(is_path_under_isolated_dir_a("dt_loader_mods/comp/x.dll", "C:\\Games\\Dirt Town", "dt_loader_mods\\comp"));
+    assert(!is_path_under_isolated_dir_w(u"C:\\Games\\Dirt Town\\dt_loader_mods\\comp_other\\x.dll", gd_w, tgt_w));
+    assert(!is_path_under_isolated_dir_w(u"C:\\Windows\\System32\\kernel32.dll", gd_w, tgt_w));
+
+    // 4. Synthetic PE32+ image IAT patching (KERNEL32 + api-ms-win-core-file + USER32 + ordinal + idempotency).
+    auto put_le16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    auto put_le64 = [](uint8_t* p, uint64_t v) {
+        for (int b = 0; b < 8; ++b)
+            p[b] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
+    };
+    alignas(16) uint8_t pe[0x2000]{};
+    pe[0] = 'M'; pe[1] = 'Z';
+    const uint32_t pe_off = 0x80u;
+    write_le32(pe + 0x3Cu, pe_off);
+    pe[pe_off] = 'P'; pe[pe_off + 1u] = 'E';
+    put_le16(pe + pe_off + 4u, 0x8664u);
+    uint8_t* opt = pe + pe_off + 24u;
+    put_le16(opt, 0x020Bu);               // PE32+
+    write_le32(opt + 56u, sizeof(pe));     // SizeOfImage
+    write_le32(opt + 108u, 16u);           // NumberOfRvaAndSizes
+    const uint32_t imp_rva = 0x400u;
+    write_le32(opt + 112u + 8u, imp_rva);  // Import Directory RVA
+    write_le32(opt + 112u + 12u, 80u);     // Import Directory Size (3 descriptors + terminator)
+
+    // String pool starting at 0x800
+    uint32_t sp = 0x800u;
+    auto put_str = [&](const char* s) -> uint32_t {
+        const uint32_t rva = sp;
+        const size_t n = cstr_len(s) + 1u;
+        std::memcpy(pe + sp, s, n);
+        sp += static_cast<uint32_t>((n + 3u) & ~size_t{3u});
+        return rva;
+    };
+    auto put_ibn = [&](const char* fn) -> uint32_t {
+        const uint32_t rva = sp;
+        put_le16(pe + sp, 0u);
+        const size_t n = cstr_len(fn) + 1u;
+        std::memcpy(pe + sp + 2u, fn, n);
+        sp += static_cast<uint32_t>((n + 5u) & ~size_t{3u});
+        return rva;
+    };
+    auto write_desc = [&](size_t idx, uint32_t ilt, uint32_t name, uint32_t iat) {
+        uint8_t* d = pe + imp_rva + idx * 20u;
+        write_le32(d + 0u, ilt);
+        write_le32(d + 12u, name);
+        write_le32(d + 16u, iat);
+    };
+
+    const uint32_t k32_name = put_str("KERNEL32.dll");
+    const uint32_t api_name = put_str("api-ms-win-core-file-l1-1-0.dll");
+    const uint32_t u32_name = put_str("USER32.dll");
+
+    // Descriptor 0: KERNEL32.dll (CreateFileW, FindFirstFileExW, LoadLibraryW, GetTickCount64, ordinal @42)
+    const uint32_t k32_ilt = 0x500u, k32_iat = 0x600u;
+    write_desc(0u, k32_ilt, k32_name, k32_iat);
+    uint64_t k32_ilts[6] = {
+        put_ibn("CreateFileW"),
+        put_ibn("FindFirstFileExW"),
+        put_ibn("LoadLibraryW"),
+        put_ibn("GetTickCount64"),
+        (1ULL << 63) | 42ULL,
+        0ULL,
+    };
+    uint64_t k32_iats[6] = { 0x1001ULL, 0x1002ULL, 0x1003ULL, 0x1004ULL, 0x1005ULL, 0ULL };
+    for (size_t k = 0u; k < 6u; ++k) {
+        put_le64(pe + k32_ilt + k * 8u, k32_ilts[k]);
+        put_le64(pe + k32_iat + k * 8u, k32_iats[k]);
+    }
+
+    // Descriptor 1: api-ms-win-core-file-l1-1-0.dll (GetFileAttributesExW, CreateDirectoryW)
+    const uint32_t api_ilt = 0x540u, api_iat = 0x640u;
+    write_desc(1u, api_ilt, api_name, api_iat);
+    uint64_t api_ilts[3] = { put_ibn("GetFileAttributesExW"), put_ibn("CreateDirectoryW"), 0ULL };
+    uint64_t api_iats[3] = { 0x2001ULL, 0x2002ULL, 0ULL };
+    for (size_t k = 0u; k < 3u; ++k) {
+        put_le64(pe + api_ilt + k * 8u, api_ilts[k]);
+        put_le64(pe + api_iat + k * 8u, api_iats[k]);
+    }
+
+    // Descriptor 2: USER32.dll (MessageBoxW — must be ignored)
+    const uint32_t u32_ilt = 0x580u, u32_iat = 0x680u;
+    write_desc(2u, u32_ilt, u32_name, u32_iat);
+    put_le64(pe + u32_ilt, put_ibn("MessageBoxW"));
+    put_le64(pe + u32_iat, 0x3001ULL);
+
+    static uint8_t fake_thunks[kVfsApiCount]{};
+    void* captured_orig[kVfsApiCount]{};
+    auto resolve_fn = [&](VfsApiId id) -> void* { return &fake_thunks[static_cast<size_t>(id)]; };
+    auto is_own_fn = [&](const void* p) -> bool {
+        return p >= &fake_thunks[0] && p < &fake_thunks[kVfsApiCount];
+    };
+    auto write_fn = [&](VfsApiId id, void** slot, void* cur, void* thunk) -> bool {
+        captured_orig[static_cast<size_t>(id)] = cur;
+        *slot = thunk;
+        return true;
+    };
+
+    const size_t n1 = patch_pe64_iat_for_vfs(pe, sizeof(pe), resolve_fn, is_own_fn, write_fn);
+    assert(n1 == 5u);
+    assert(captured_orig[static_cast<size_t>(VfsApiId::CreateFileW)] == reinterpret_cast<void*>(uintptr_t{0x1001}));
+    assert(captured_orig[static_cast<size_t>(VfsApiId::FindFirstFileExW)] == reinterpret_cast<void*>(uintptr_t{0x1002}));
+    assert(captured_orig[static_cast<size_t>(VfsApiId::LoadLibraryW)] == reinterpret_cast<void*>(uintptr_t{0x1003}));
+    assert(captured_orig[static_cast<size_t>(VfsApiId::GetFileAttributesExW)] == reinterpret_cast<void*>(uintptr_t{0x2001}));
+    assert(captured_orig[static_cast<size_t>(VfsApiId::CreateDirectoryW)] == reinterpret_cast<void*>(uintptr_t{0x2002}));
+    // Untouched entries remain intact.
+    assert(read_le64(pe + k32_iat + 3u * 8u) == 0x1004ULL);
+    assert(read_le64(pe + k32_iat + 4u * 8u) == 0x1005ULL);
+    assert(read_le64(pe + u32_iat) == 0x3001ULL);
+
+    // Second pass is strictly idempotent (returns 0, never overwrites captured origs with thunks).
+    const size_t n2 = patch_pe64_iat_for_vfs(pe, sizeof(pe), resolve_fn, is_own_fn, write_fn);
+    assert(n2 == 0u);
+
+    // Truncated / malformed PE fails closed.
+    uint8_t bad_pe[64]{'M', 'Z'};
+    assert(patch_pe64_iat_for_vfs(bad_pe, sizeof(bad_pe), resolve_fn, is_own_fn, write_fn) == 0u);
+
+    // 5. Diagnostics report exposes relative `iat_mods_dir` and `iat_slots` without PII.
+    ChainloadEntry ce{};
+    size_t ce_count = 0u;
+    upsert_chainload_entry(&ce, ce_count, "dt_chainload_comp.dll", true, false, ChainloadEntryStatus::Loaded, "Loaded (IAT isolated)", 1u);
+    set_chainload_entry_isolation(&ce, ce_count, "dt_chainload_comp.dll", "dt_loader_mods/componentopierce", 5u);
+    DiagnosticsSnapshot snap{};
+    snap.host_version = kHostVersion;
+    snap.build_id = "27184849";
+    snap.exe_sha256 = kStockBuild27184849Sha;
+    snap.exe_commit_id = "9b728dc85f75";
+    snap.chainloads = &ce;
+    snap.chainload_count = ce_count;
+    char diag[4096]{};
+    assert(format_diagnostics_report(snap, diag, sizeof(diag)) > 0u);
+    assert(cstr_contains_ci(diag, "iat_mods_dir=dt_loader_mods/componentopierce"));
+    assert(cstr_contains_ci(diag, "iat_slots=5"));
+
+    std::printf("[PASS] test_iat_mods_virtualization_and_pe64_patching\n");
+}
+
 int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
@@ -1828,6 +2080,7 @@ int main() {
     test_diagnostics_report_completeness_and_privacy();
     test_scaled_capacity_16_chainloads_and_256_mods();
     test_aob_pattern_string_xref_and_commit_id();
+    test_iat_mods_virtualization_and_pe64_patching();
     std::printf("ALL HOST CORE TESTS PASSED!\n");
     return 0;
 }

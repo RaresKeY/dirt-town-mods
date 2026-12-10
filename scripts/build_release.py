@@ -288,7 +288,7 @@ def _add_mod_media_entries(mod_dir: Path, manifest: dict, entries: dict[str, tup
         entries[rel.as_posix()] = (src.read_bytes(), 0o644)
 
 
-def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -> Path:
+def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION, dll_catalog: bytes | None = None) -> Path:
     verify_win64_dll(host_dll)
     entries: dict[str, tuple[bytes, int]] = {}
     loader_dir = ROOT / "loader"
@@ -310,6 +310,7 @@ def build_loader_zip(out_dir: Path, host_dll: Path, *, version: str = VERSION) -
         *sorted({manifest for _, manifest in KNOWN_STOCK_BUILDS.values()}),
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
+    entries["loader/first-party-dlls.sha256"] = (dll_catalog if dll_catalog is not None else (loader_dir / "first-party-dlls.sha256").read_bytes(), 0o644)
     _add_loader_media_entries(loader_dir, entries)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries.update(collect_sdk_headers(ROOT))
@@ -936,6 +937,7 @@ def build_all_mods_bundle_zip(
     *,
     version: str = VERSION,
     exclude_mod_ids: frozenset[str] | set[str] | tuple[str, ...] | None = None,
+    dll_catalog: bytes | None = None,
 ) -> tuple[Path, dict[str, tuple[bytes, int]], dict[str, tuple[Path, int]], list[tuple[str, str]]]:
     """Build cross-platform all-in-one loader + all-mods ZIP (mods pre-staged in mods/<id>/)."""
     verify_win64_dll(host_dll)
@@ -963,6 +965,7 @@ def build_all_mods_bundle_zip(
         *sorted({manifest for _, manifest in KNOWN_STOCK_BUILDS.values()}),
     ):
         entries[f"loader/{name}"] = read_entry(loader_dir / name)
+    entries["loader/first-party-dlls.sha256"] = (dll_catalog if dll_catalog is not None else (loader_dir / "first-party-dlls.sha256").read_bytes(), 0o644)
     _add_loader_media_entries(loader_dir, entries)
     entries["runtime/version.dll"] = (host_dll.read_bytes(), 0o644)
     entries.update(collect_sdk_headers(ROOT))
@@ -1196,8 +1199,6 @@ def main() -> int:
             host_dll = host_builder.build_host_dll(work / "version.dll")
         print(f"Built {'version.dll':22s}: {host_dll.stat().st_size:6d} B")
 
-        loader_zip = build_loader_zip(out_dir, host_dll, version=rel_ver)
-        print(f"Built {loader_zip.name} ({loader_zip.stat().st_size} B)")
         runtime_zip = build_runtime_only_zip(out_dir, host_dll, source_revision=args.source_revision, version=rel_ver)
         print(f"Built {runtime_zip.name} ({runtime_zip.stat().st_size} B)")
 
@@ -1265,6 +1266,22 @@ def main() -> int:
                     )
                 )
 
+        # Extend the offline catalog only with DLLs compiled here from this checkout.
+        # Prebuilt shader packs and externally supplied hosts keep their existing trust status.
+        pin_lines = set((ROOT / "loader/first-party-dlls.sha256").read_text(encoding="ascii").splitlines())
+        if not args.host_dll:
+            pin_lines.add(f"{sha256_file_stream(host_dll)}  version.dll")
+        for path in built_mod_zips:
+            with zipfile.ZipFile(path) as archive:
+                meta = json.loads(archive.read("mod.json"))
+                dll = meta.get("plugin", {}).get("dll")
+                if dll and not (meta.get("shader_pack") and args.prebuilt_shader_packs):
+                    digest = hashlib.sha256(archive.read(dll)).hexdigest()
+                    pin_lines.add(f"{digest}  {dll}")
+        catalog = ("\n".join(sorted(pin_lines)) + "\n").encode("ascii")
+        loader_zip = build_loader_zip(out_dir, host_dll, version=rel_ver, dll_catalog=catalog)
+        print(f"Built {loader_zip.name} ({loader_zip.stat().st_size} B)")
+
         win_tarball: Path | None = None
         win_portable_mod = None
         win_lock = None
@@ -1277,12 +1294,12 @@ def main() -> int:
                 args.windows_runtime_cache,
                 args.fetch_windows_runtime,
             )
-            win_loader = win_portable_mod.build_portable_zip(win_tarball, host_dll, win_lock, out_dir, version=rel_ver)
+            win_loader = win_portable_mod.build_portable_zip(win_tarball, host_dll, win_lock, out_dir, version=rel_ver, dll_catalog=catalog)
             print(f"Built {win_loader.name} ({win_loader.stat().st_size} B)")
 
         if build_bundle:
             _, mod_mem, mod_files, bundled_mods = build_all_mods_bundle_zip(
-                out_dir, host_dll, built_mod_zips, work, version=rel_ver
+                out_dir, host_dll, built_mod_zips, work, version=rel_ver, dll_catalog=catalog
             )
             if win_tarball is not None and win_portable_mod is not None and win_lock is not None:
                 win_bundle = win_portable_mod.build_portable_zip(
@@ -1290,6 +1307,7 @@ def main() -> int:
                     host_dll,
                     win_lock,
                     out_dir,
+                    dll_catalog=catalog,
                     extra_entries=mod_mem,
                     extra_file_entries=mod_files,
                     dest_name=f"dirt-town-all-mods-bundle-{rel_ver}-b{BUILD_ID}-windows-x64.zip",

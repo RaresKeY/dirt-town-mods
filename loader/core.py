@@ -89,7 +89,15 @@ PRESERVED_FOREIGN_HOST_NAME = "dt_chainload_version.dll"
 PRESERVED_FOREIGN_WINMM_NAME = "dt_backup_winmm.dll"
 OWN_HOST_SIGNATURE = b"Dirt Town Native Mod Loader runtime host"
 NATIVE_ISOLATED_MODS_DIR = "dt_mods"
+LOADER_ISOLATED_MODS_ROOT = "dt_loader_mods"
 OVERLAYS_DIR_NAME = "dt_overlays"
+_ISOLATED_MODS_RESERVED_ROOTS = frozenset({"mods", NATIVE_ISOLATED_MODS_DIR, OVERLAYS_DIR_NAME})
+_ISOLATED_MODS_SEG_RE = re.compile(r"^[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9_-])?$")
+_WIN_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
 LOG_FILENAME = "dt_mod_loader.log"
 EXE_HASH_CACHE_FILENAME = ".dt_exe_hash.cache"
 RACILY_CLEAN_WINDOW_NS = 2_000_000_000  # Classic git/make 2s racily-clean guard for stock stat cache
@@ -457,6 +465,7 @@ class GameStatus:
     foreign_host_kind: str | None = None
     health_issues: tuple[GameHealthIssue, ...] = ()
     active_non_native: tuple[str, ...] = ()
+    chainload_mods_dirs: tuple[tuple[str, str], ...] = ()
 
 
 def _stat_is_settled(st: os.stat_result, now_ns: int) -> bool:
@@ -596,6 +605,123 @@ def parse_chainload_toml(text: str) -> tuple[str, ...]:
     return enabled
 
 
+def default_isolated_mods_dir(dll_name: str) -> str:
+    """Derive the default relative isolated mods directory (`dt_loader_mods/<slug>`) for a chainload DLL."""
+    norm = normalize_chainload_name(dll_name)
+    stem = norm[:-4] if norm.lower().endswith(".dll") else norm
+    if stem.lower().startswith("dt_chainload_"):
+        stem = stem[len("dt_chainload_"):]
+    slug = re.sub(r"[^a-z0-9_-]+", "_", stem.lower()).strip("._-") or "loader"
+    slug = slug[:48]
+    if slug in _WIN_RESERVED_STEMS or re.search(r"\d{15,}", slug):
+        slug = f"loader_{slug}"[:48]
+    return f"{LOADER_ISOLATED_MODS_ROOT}/{slug}"
+
+
+def normalize_chainload_mods_dir(raw: str) -> str:
+    """Validate and normalize a safe relative subdirectory under game_dir for opt-in IAT `mods/` isolation."""
+    text = (raw or "").strip()
+    if not text or len(text) >= 128 or ":" in text:
+        raise ValueError(f"Invalid isolated mods directory (must be a safe relative path under game_dir): {raw!r}")
+    if text.startswith(("/", "\\")) or text.endswith(("/", "\\")):
+        raise ValueError(f"Isolated mods directory must not start or end with a slash: {raw!r}")
+    if re.search(r"\d{15,}", text):
+        raise ValueError(f"Isolated mods directory must not contain 15+ digit IDs: {raw!r}")
+    segs = re.split(r"[/\\]", text)
+    if not segs or len(segs) > 4:
+        raise ValueError(f"Isolated mods directory must have 1 to 4 path segments: {raw!r}")
+    for seg in segs:
+        if not seg or seg in (".", "..") or not _ISOLATED_MODS_SEG_RE.fullmatch(seg):
+            raise ValueError(f"Invalid path segment {seg!r} in isolated mods directory: {raw!r}")
+        stem = seg.split(".", 1)[0].lower()
+        if stem in _WIN_RESERVED_STEMS:
+            raise ValueError(f"Reserved Windows name {seg!r} not allowed in isolated mods directory: {raw!r}")
+    if segs[0].lower() in _ISOLATED_MODS_RESERVED_ROOTS:
+        raise ValueError(
+            f"Isolated mods directory cannot target reserved folder '{segs[0]}' "
+            f"(use e.g. '{LOADER_ISOLATED_MODS_ROOT}/<loader>'): {raw!r}"
+        )
+    return "/".join(segs)
+
+
+def parse_chainload_mods_dir_toml(text: str) -> dict[str, str]:
+    """Read `[chainload_mods_dir]` relative folder mappings from dt_mods.toml."""
+    in_sec = False
+    out: dict[str, str] = {}
+    seen_lower: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_sec = line[1:-1].strip() == "chainload_mods_dir"
+            continue
+        if not in_sec or "=" not in line:
+            continue
+        left, right = line.split("=", 1)
+        key = left.strip().strip('"').strip("'")
+        val = right.strip().strip('"').strip("'")
+        try:
+            dll = normalize_chainload_name(key)
+            rel_dir = normalize_chainload_mods_dir(val)
+        except ValueError:
+            continue
+        low = dll.lower()
+        if low in seen_lower:
+            out.pop(seen_lower[low], None)
+        seen_lower[low] = dll
+        out[dll] = rel_dir
+    return out
+
+
+def parse_chainload_mods_dir_specs(
+    raw: dict[str, str] | Sequence[str] | None,
+) -> dict[str, str]:
+    """Normalize opt-in per-DLL IAT `mods/` isolation mappings from a dict or `DLL[=DIR]` specs."""
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    seen_lower: dict[str, str] = {}
+    if isinstance(raw, dict):
+        pairs = list(raw.items())
+    else:
+        pairs = []
+        for item in raw:
+            token = str(item).strip()
+            if not token:
+                continue
+            if "=" in token:
+                k, v = token.split("=", 1)
+                pairs.append((k.strip(), v.strip()))
+            else:
+                pairs.append((token, default_isolated_mods_dir(token)))
+    for raw_dll, raw_dir in pairs:
+        dll = normalize_chainload_name(str(raw_dll))
+        rel_dir = normalize_chainload_mods_dir(str(raw_dir)) if str(raw_dir).strip() else default_isolated_mods_dir(dll)
+        low = dll.lower()
+        if low in seen_lower:
+            out.pop(seen_lower[low], None)
+        seen_lower[low] = dll
+        out[dll] = rel_dir
+    return out
+
+
+def parse_chainload_mods_dir_csv(raw: str) -> dict[str, str]:
+    """Parse comma- or semicolon-separated GUI `DLL=DIR` (or `DLL`) IAT isolation specs."""
+    tokens = [part.strip() for part in re.split(r"[,;]", raw or "") if part.strip()]
+    return parse_chainload_mods_dir_specs(tokens)
+
+
+def format_chainload_mods_dir_csv(
+    mapping: dict[str, str] | Sequence[tuple[str, str]] | None,
+) -> str:
+    """Format isolated `mods/` mappings as a compact comma-separated `dll=dir` string."""
+    if not mapping:
+        return ""
+    items = list(mapping.items()) if isinstance(mapping, dict) else list(mapping)
+    return ", ".join(f"{dll}={rel}" for dll, rel in items)
+
+
 def _discover_auto_chainloads(
     game_dir: Path,
     existing: tuple[str, ...],
@@ -697,6 +823,9 @@ def format_game_status(st: GameStatus) -> str:
         parts.append("Vanilla (host not installed)")
     if st.chainload_dlls:
         parts.append(f"Chainload: {', '.join(st.chainload_dlls)}")
+    if st.chainload_mods_dirs:
+        iso_preview = ", ".join(f"{dll} -> {rel}" for dll, rel in st.chainload_mods_dirs)
+        parts.append(f"IAT mods/ isolation: {iso_preview}")
     if st.data_pack_modified:
         parts.append("Modified data.pack (compatible)")
     if st.third_party_items:
@@ -967,6 +1096,7 @@ def _sync_directory_atomic(
     prev_fps: dict[str, Any] | None = None,
     out_fps: dict[str, list[Any]] | None = None,
     key_prefix: str = "",
+    preserve_paths: frozenset[str] = frozenset(),
     full_verify: bool = False,
 ) -> None:
     """Atomically mirror regular files from src_dir to dst_dir without clobbering symlinks."""
@@ -986,6 +1116,8 @@ def _sync_directory_atomic(
         if not path.resolve().is_relative_to(src_resolved):
             raise ValueError(f"Unsafe file path inside mod package: {rel.as_posix()}")
         desired.add(rel)
+        if rel.as_posix() in preserve_paths:
+            continue
         target = dst_dir / rel
         if target.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink: {target}")
@@ -1007,7 +1139,7 @@ def _sync_directory_atomic(
         if existing.is_symlink():
             continue
         rel = PurePosixPath(existing.relative_to(dst_dir).as_posix())
-        if existing.is_file() and rel not in desired:
+        if existing.is_file() and rel not in desired and rel.as_posix() not in preserve_paths:
             existing.unlink()
         elif existing.is_dir():
             try:
@@ -3218,6 +3350,29 @@ def _read_installed_mod_manifest_relations(
     return [], []
 
 
+def _preserved_ui_preferences(game_dir: Path) -> list[str]:
+    cfg = game_dir / CONFIG_FILENAME
+    base = cfg.read_bytes() if cfg.is_file() and not cfg.is_symlink() else b""
+    ui = _parse_toml_tolerant(base.decode("utf-8", errors="replace")).get("ui", {})
+    ui = dict(ui) if isinstance(ui, dict) else {}
+    overlay = game_dir / INGAME_CONFIG_FILENAME
+    if overlay.is_file() and not overlay.is_symlink() and overlay.stat().st_size < INGAME_CONFIG_MAX_BYTES:
+        text = overlay.read_text(encoding="utf-8", errors="replace")
+        header, _, body = text.partition("\n")
+        if header == INGAME_HEADER + sha256_bytes(base):
+            override = _parse_toml_tolerant(body).get("ui", {})
+            if isinstance(override, dict):
+                ui.update(override)
+    lines = []
+    for key in ("mods_menu", "hotkey", "suppress_trust_warning"):
+        value = ui.get(key)
+        if key == "hotkey" and isinstance(value, str) and value.lower() in ("auto", "f6", "f7", "f8", "none", "off", "disabled"):
+            lines.append(f'{key} = "{value.lower()}"')
+        elif key != "hotkey" and isinstance(value, bool):
+            lines.append(f"{key} = {str(value).lower()}")
+    return lines
+
+
 def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
     """Read the choices for this deployment, ignoring a previous game's stale or conflicting overlay."""
     config = game_dir / CONFIG_FILENAME
@@ -3233,6 +3388,10 @@ def saved_ingame_choices(game_dir: Path) -> dict[str, bool]:
         return {}
     enabled: dict[str, bool] = {}
     for line in choices:
+        if not line.strip():
+            continue
+        if line in ("[chainload]", "[chainload_disabled]", "[chainload_mods_dir]", "[ui]"):
+            break
         match = re.fullmatch(r'"([^"]+)" = (true|false)', line)
         if not match:
             return {}
@@ -3286,6 +3445,7 @@ def inspect_game(
     managed_winmm_files: list[str] = []
     state_host_sha: str | None = None
     state_chainloads: list[str] = []
+    state_chainload_mods_dirs: dict[str, str] = {}
     preserved_foreign: str | None = None
     native_mods_dir_name = "mods"
     state_path = game_dir / STATE_FILENAME
@@ -3299,6 +3459,12 @@ def inspect_game(
             managed_winmm_files = [f for f in meta.get("managed_winmm_files", []) if isinstance(f, str)]
             state_host_sha = meta.get("host_sha256")
             state_chainloads = [c for c in meta.get("chainload_dlls", []) if isinstance(c, str)]
+            raw_iso = meta.get("chainload_mods_dirs")
+            if isinstance(raw_iso, dict):
+                try:
+                    state_chainload_mods_dirs = parse_chainload_mods_dir_specs(raw_iso)
+                except ValueError:
+                    state_chainload_mods_dirs = {}
             nmd = meta.get("native_mods_dir")
             if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
                 native_mods_dir_name = nmd
@@ -3378,18 +3544,22 @@ def inspect_game(
             foreign_host_kind, _ = _inspect_foreign_host_dll(installed_host)
 
     chainloads: tuple[str, ...] = tuple(state_chainloads)
+    chainload_mods_dirs_map: dict[str, str] = dict(state_chainload_mods_dirs)
     cfg_path = game_dir / CONFIG_FILENAME
+    cfg_text_cached: str | None = None
+    if cfg_path.is_file() and not cfg_path.is_symlink():
+        try:
+            cfg_text_cached = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            cfg_text_cached = None
     if not chainloads:
         disabled_cl: frozenset[str] = frozenset()
         auto_cl = True
-        if cfg_path.is_file() and not cfg_path.is_symlink():
-            try:
-                chainloads, disabled_cl, auto_cl = parse_chainload_toml_ex(
-                    cfg_path.read_text(encoding="utf-8", errors="replace")
-                )
-            except OSError:
-                chainloads = ()
+        if cfg_text_cached is not None:
+            chainloads, disabled_cl, auto_cl = parse_chainload_toml_ex(cfg_text_cached)
         chainloads = _discover_auto_chainloads(game_dir, chainloads, disabled_cl, auto_discover=auto_cl)
+    if not chainload_mods_dirs_map and cfg_text_cached is not None:
+        chainload_mods_dirs_map = parse_chainload_mods_dir_toml(cfg_text_cached)
 
     data_pack_modified = False
     missing: list[str] = []
@@ -3621,18 +3791,21 @@ def inspect_game(
         ))
 
     has_cp_sideloader = (foreign_host_kind == "componentopierce-sideloader")
-    if not has_cp_sideloader:
-        for cand_name in ([preserved_foreign] if preserved_foreign else []) + list(chainloads):
-            if not cand_name:
-                continue
-            try:
-                cand_rel = _safe_relpath(cand_name)
-            except ValueError:
-                continue
-            ckind, _ = _inspect_foreign_host_dll(game_dir / cand_rel)
-            if ckind == "componentopierce-sideloader":
-                has_cp_sideloader = True
-                break
+    chainload_kinds: dict[str, str | None] = {}
+    for cand_name in ([preserved_foreign] if preserved_foreign else []) + list(chainloads):
+        if not cand_name:
+            continue
+        low_cand = cand_name.lower()
+        if low_cand in chainload_kinds:
+            continue
+        try:
+            cand_rel = _safe_relpath(cand_name)
+        except ValueError:
+            continue
+        ckind, _ = _inspect_foreign_host_dll(game_dir / cand_rel)
+        chainload_kinds[low_cand] = ckind
+        if ckind == "componentopierce-sideloader":
+            has_cp_sideloader = True
     if has_cp_sideloader and data_pack_modified:
         health_issues.append(GameHealthIssue(
             severity="warn",
@@ -3645,6 +3818,39 @@ def inspect_game(
             ),
             action="verify_steam_files",
         ))
+
+    iso_lower_map = {k.lower(): (k, v) for k, v in chainload_mods_dirs_map.items()}
+    mods_scanners = [
+        name for name in chainloads
+        if chainload_kinds.get(name.lower()) in ("modloader-api", "componentopierce-sideloader")
+    ]
+    unisolated_scanners = [name for name in mods_scanners if name.lower() not in iso_lower_map]
+    if len(unisolated_scanners) >= 2:
+        joined_scanners = ", ".join(unisolated_scanners[:4])
+        health_issues.append(GameHealthIssue(
+            severity="info",
+            code="multi_loader_mods_collision",
+            title=f"Multiple mods/-scanning chainload loaders share mods/ ({len(unisolated_scanners)})",
+            detail=(
+                f"{joined_scanners} all scan <game_dir>/mods/. Configure opt-in per-DLL IAT mods/ isolation "
+                "([chainload_mods_dir] / --chainload-mods-dir) for EP-hooking loaders (such as "
+                "componentopierce-sideloader) while keeping DllMain-sync loaders on default mods/."
+            ),
+            action="",
+        ))
+    for iso_low, (iso_dll, iso_dir) in sorted(iso_lower_map.items()):
+        if chainload_kinds.get(iso_low) == "modloader-api":
+            health_issues.append(GameHealthIssue(
+                severity="warn",
+                code="iat_isolation_dllmain_sync",
+                title=f"IAT mods/ isolation targets DllMain-sync loader ({iso_dll})",
+                detail=(
+                    f"{iso_dll} -> {iso_dir}: this loader exports ModLoaderApi and scans mods/ synchronously "
+                    "during DllMain before post-load IAT patching takes effect. Keep DllMain-sync loaders on "
+                    "default mods/ and isolate EP-hooking loaders instead."
+                ),
+                action="",
+            ))
 
     unmanaged_mods_items = [item for item in third_party if item.startswith("mods/")]
     if unmanaged_mods_items:
@@ -3696,6 +3902,7 @@ def inspect_game(
         foreign_host_kind=foreign_host_kind,
         health_issues=tuple(health_issues),
         active_non_native=tuple(active_non_native),
+        chainload_mods_dirs=tuple(sorted(chainload_mods_dirs_map.items(), key=lambda kv: kv[0].lower())),
     )
 
 
@@ -3705,6 +3912,7 @@ def _format_dt_mods_toml(
     priorities: dict[str, int],
     chainload_dlls: tuple[str, ...] | list[str] = (),
     disabled_chainload_dlls: tuple[str, ...] | list[str] = (),
+    chainload_mods_dirs: dict[str, str] | None = None,
 ) -> str:
     # Invalidate choices made from a game session that predates this deployment.
     lines = ["# Dirt Town Native Mod Loader plugin configuration",
@@ -3721,6 +3929,11 @@ def _format_dt_mods_toml(
             lines.append(f'"{dll_name}" = true')
         for dll_name in disabled_chainload_dlls:
             lines.append(f'"{dll_name}" = false')
+    if chainload_mods_dirs:
+        lines.extend(["", "[chainload_mods_dir]"])
+        for dll_name in sorted(chainload_mods_dirs, key=str.lower):
+            rel_dir = chainload_mods_dirs[dll_name]
+            lines.append(f'"{dll_name}" = "{rel_dir}"')
     lines.append("")
     return "\n".join(lines)
 
@@ -3937,40 +4150,21 @@ def _select_shader_patches(
     )
 
 
-def _reconstruct_patch_set(
-    mod: ModPackage,
-    rel_patches: tuple[str, ...],
-    game_dir: Path,
-    shaders_dst: Path,
-    build_id: str | None,
-    *,
-    preselected: dict[str, Path] | None = None,
-    prev_deployed_fps: dict[str, Any] | None = None,
-    out_deployed_fps: dict[str, list[Any]] | None = None,
-    full_verify: bool = False,
-    stock_digests: dict[str, str] | None = None,
-    prev_stock_fps: dict[str, Any] | None = None,
-    out_stock_fps: dict[str, list[Any]] | None = None,
-    now_ns: int | None = None,
-    stock_bytes_cache: dict[str, bytes] | None = None,
-) -> None:
+@dataclass
+class _ShaderWrites:
+    directory: Path
+    names: set[str]
+    files: dict[str, tuple[bytes, str, str, os.stat_result, os.stat_result]]
+    unchanged: dict[str, list[Any]]
+
+
+def _prepare_shader_writes(
+    mod: ModPackage, selected: dict[str, Path], game_dir: Path, shaders_dst: Path,
+    prev_map: dict[str, Any], stock_bytes_cache: dict[str, bytes], full_verify: bool,
+) -> _ShaderWrites:
+    if shaders_dst.is_symlink():
+        raise ValueError(f"Refusing to deploy to symlink: {shaders_dst}")
     stock_shaders_dir = game_dir / "shaders"
-    selected = (
-        preselected
-        if preselected is not None
-        else _select_shader_patches_from_list(
-            mod,
-            rel_patches,
-            game_dir,
-            build_id,
-            stock_digests=stock_digests,
-            prev_stock_fps=prev_stock_fps,
-            out_stock_fps=out_stock_fps,
-            now_ns=now_ns,
-            full_verify=full_verify,
-        )
-    )
-    prev_map = prev_deployed_fps if isinstance(prev_deployed_fps, dict) else {}
     desired_names: set[str] = set()
     skipped_fps: dict[str, list[Any]] = {}
     to_write: dict[str, tuple[bytes, str, str, os.stat_result, os.stat_result]] = {}
@@ -4018,115 +4212,56 @@ def _reconstruct_patch_set(
             skipped_fps[rel_key] = list(prev_fp)
             continue
 
-        if stock_bytes_cache is not None:
-            stock_bytes = stock_bytes_cache.get(fname)
-            if stock_bytes is None:
-                stock_bytes = stock_shader.read_bytes()
-                stock_bytes_cache[fname] = stock_bytes
-        else:
+        stock_bytes = stock_bytes_cache.get(fname)
+        if stock_bytes is None:
             stock_bytes = stock_shader.read_bytes()
+            stock_bytes_cache[fname] = stock_bytes
         reconstructed_bytes = dxilpatch.apply_dxil_patch(
             stock_bytes, patch_path.read_bytes()
         )
         to_write[fname] = (reconstructed_bytes, rel_key, patch_id, patch_st, stock_st)
 
+    return _ShaderWrites(shaders_dst, desired_names, to_write, skipped_fps)
+
+
+def _commit_shader_writes(plan: _ShaderWrites, out_fps: dict[str, list[Any]]) -> None:
+    shaders_dst = plan.directory
     shaders_dst.mkdir(parents=True, exist_ok=True)
     with os.scandir(shaders_dst) as it:
         for entry in it:
-            if entry.name.endswith(".dxil") and entry.name not in desired_names and not entry.is_symlink():
+            if entry.name.endswith(".dxil") and entry.name not in plan.names and not entry.is_symlink():
                 os.unlink(entry.path)
-    if out_deployed_fps is not None:
-        out_deployed_fps.update(skipped_fps)
-    for fname, (dxil_bytes, rel_key, patch_id, patch_st, stock_st) in to_write.items():
+    out_fps.update(plan.unchanged)
+    for fname, (dxil_bytes, rel_key, patch_id, patch_st, stock_st) in plan.files.items():
         target = shaders_dst / fname
         atomic_write(target, dxil_bytes)
-        if out_deployed_fps is not None:
-            after_st = os.lstat(target)
-            out_deployed_fps[rel_key] = [
-                "dxil",
-                patch_id,
-                patch_st.st_size,
-                patch_st.st_mtime_ns,
-                patch_st.st_ino,
-                stock_st.st_size,
-                stock_st.st_mtime_ns,
-                stock_st.st_ino,
-                after_st.st_size,
-                after_st.st_mtime_ns,
-                after_st.st_ino,
-            ]
+        after_st = os.lstat(target)
+        out_fps[rel_key] = [
+            "dxil",
+            patch_id,
+            patch_st.st_size,
+            patch_st.st_mtime_ns,
+            patch_st.st_ino,
+            stock_st.st_size,
+            stock_st.st_mtime_ns,
+            stock_st.st_ino,
+            after_st.st_size,
+            after_st.st_mtime_ns,
+            after_st.st_ino,
+        ]
 
 
 def _deploy_shader_pack(
     mod: ModPackage,
     game_dir: Path,
     dst: Path,
-    build_id: str | None = None,
     *,
-    preselected_main: dict[str, Path] | None = None,
-    preselected_clean: dict[str, Path] | None = None,
-    preselected_proc: dict[str, Path] | None = None,
-    prev_deployed_fps: dict[str, Any] | None = None,
-    out_deployed_fps: dict[str, list[Any]] | None = None,
-    full_verify: bool = False,
-    stock_digests: dict[str, str] | None = None,
-    prev_stock_fps: dict[str, Any] | None = None,
-    out_stock_fps: dict[str, list[Any]] | None = None,
-    now_ns: int | None = None,
-    stock_bytes_cache: dict[str, bytes] | None = None,
+    prev_deployed_fps: dict[str, Any],
+    out_deployed_fps: dict[str, list[Any]],
+    full_verify: bool,
 ) -> None:
-    assert mod.shader_pack is not None
     sp = mod.shader_pack
-    _reconstruct_patch_set(
-        mod,
-        sp.patch_files,
-        game_dir,
-        dst / "shaders",
-        build_id,
-        preselected=preselected_main,
-        prev_deployed_fps=prev_deployed_fps,
-        out_deployed_fps=out_deployed_fps,
-        full_verify=full_verify,
-        stock_digests=stock_digests,
-        prev_stock_fps=prev_stock_fps,
-        out_stock_fps=out_stock_fps,
-        now_ns=now_ns,
-        stock_bytes_cache=stock_bytes_cache,
-    )
-    if sp.clean_patch_files:
-        _reconstruct_patch_set(
-            mod,
-            sp.clean_patch_files,
-            game_dir,
-            dst / "shaders_clean",
-            build_id,
-            preselected=preselected_clean,
-            prev_deployed_fps=prev_deployed_fps,
-            out_deployed_fps=out_deployed_fps,
-            full_verify=full_verify,
-            stock_digests=stock_digests,
-            prev_stock_fps=prev_stock_fps,
-            out_stock_fps=out_stock_fps,
-            now_ns=now_ns,
-            stock_bytes_cache=stock_bytes_cache,
-        )
-    if sp.procedural_patch_files:
-        _reconstruct_patch_set(
-            mod,
-            sp.procedural_patch_files,
-            game_dir,
-            dst / "shaders_procedural",
-            build_id,
-            preselected=preselected_proc,
-            prev_deployed_fps=prev_deployed_fps,
-            out_deployed_fps=out_deployed_fps,
-            full_verify=full_verify,
-            stock_digests=stock_digests,
-            prev_stock_fps=prev_stock_fps,
-            out_stock_fps=out_stock_fps,
-            now_ns=now_ns,
-            stock_bytes_cache=stock_bytes_cache,
-        )
+    assert sp is not None
     if sp.preset_files:
         presets_dst = dst / "presets"
         if presets_dst.is_symlink():
@@ -4388,12 +4523,14 @@ def deploy_to_steam(
     allow_unknown_build_survival: bool = True,
     full_verify: bool = False,
     backup_saves: bool = True,
+    chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
 ) -> dict:
     """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     provider_paths = provider_paths or {}
     priorities = priorities or {}
+    requested_iso_dirs = parse_chainload_mods_dir_specs(chainload_mods_dirs)
     warnings: list[str] = []
     skipped_mods: list[str] = []
 
@@ -4411,6 +4548,7 @@ def deploy_to_steam(
         prev_native_dir_name = "mods"
         prev_providers: set[str] = set()
         prev_proxy_version_dlls: set[str] = set()
+        prev_managed_iso_dirs: set[str] = set()
         prev_winmm_files: list[str] = []
         prev_overlays: set[str] = set()
         prev_community_mods: set[str] = set()
@@ -4419,7 +4557,6 @@ def deploy_to_steam(
         prev_profile_dir: Path | None = None
         prev_host_sha: str | None = None
         preserved_foreign_host: str | None = None
-        foreign_backup_bytes: bytes | None = None
         preserved_foreign_sha: str | None = None
         preserved_foreign_winmm: str | None = None
         prev_stock_fps: dict[str, Any] = {}
@@ -4435,6 +4572,7 @@ def deploy_to_steam(
                     prev_native_dir_name = nmd
                 prev_providers = set(old.get("managed_providers", []))
                 prev_proxy_version_dlls = {d for d in old.get("managed_proxy_version_dlls", []) if isinstance(d, str)}
+                prev_managed_iso_dirs = {d for d in old.get("managed_isolated_mods_dirs", []) if isinstance(d, str)}
                 prev_winmm_files = [f for f in old.get("managed_winmm_files", []) if isinstance(f, str)]
                 prev_overlays = {o for o in old.get("managed_overlays", []) if isinstance(o, str)}
                 prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
@@ -4803,6 +4941,7 @@ def deploy_to_steam(
         host_sha: str | None = None
         host_src_st: os.stat_result | None = None
         host_src_resolved = ""
+        foreign_backup_bytes: bytes | None = None
         host_skip_write = False
         prev_host_fp = prev_deployed_fps.get(HOST_DLL_NAME)
         if need_host:
@@ -4877,27 +5016,82 @@ def deploy_to_steam(
         native_dir_name = NATIVE_ISOLATED_MODS_DIR if (effective_chainloads or has_external_mods_scanner) else "mods"
         new_deployed_fps: dict[str, list[Any]] = {}
 
-        if data_pack_modified:
-            for cl_name in effective_chainloads:
-                try:
-                    cl_rel = _safe_relpath(cl_name)
-                except ValueError:
+        # Resolve opt-in per-DLL IAT `mods/` isolation mappings against active effective_chainloads
+        # and validate every target directory component (rejecting symlinks) BEFORE mutating game_dir.
+        effective_chain_by_low = {c.lower(): c for c in effective_chainloads}
+        effective_iso_dirs: dict[str, str] = {}
+        for req_dll, rel_dir in requested_iso_dirs.items():
+            canon_dll = effective_chain_by_low.get(req_dll.lower())
+            if canon_dll is None:
+                warnings.append(
+                    f"Ignored opt-in isolated mods_dir mapping for inactive chainload DLL '{req_dll}'."
+                )
+                continue
+            cur_p = game_dir
+            for seg in rel_dir.split("/"):
+                cur_p = cur_p / seg
+                if cur_p.is_symlink() or (cur_p.exists() and not cur_p.is_dir()):
+                    raise ValueError(f"Refusing to use symlink or non-directory for isolated mods_dir: {cur_p}")
+            effective_iso_dirs[canon_dll] = rel_dir
+
+        for cl_name in effective_chainloads:
+            try:
+                cl_rel = _safe_relpath(cl_name)
+            except ValueError:
+                continue
+            cl_path = game_dir / cl_rel
+            cl_kind, _ = _inspect_foreign_host_dll(cl_path)
+            if cl_kind is None:
+                for tname, src_dll, _ in proxy_version_payloads:
+                    if tname.lower() == cl_name.lower():
+                        cl_kind, _ = _inspect_foreign_host_dll(src_dll)
+                        break
+            if data_pack_modified and cl_kind == "componentopierce-sideloader":
+                warnings.append(
+                    f"Chainloaded sideloader '{cl_name}' requires an unmodified stock data.pack "
+                    "and will skip loading until stock data.pack is restored."
+                )
+            if cl_kind == "modloader-api" and cl_name in effective_iso_dirs:
+                warnings.append(
+                    f"Opt-in IAT mods/ isolation on '{cl_name}' -> '{effective_iso_dirs[cl_name]}': "
+                    "ModLoaderApi loaders scan mods/ synchronously during DllMain before post-load IAT patching; "
+                    "keep DllMain-sync loaders on default mods/ and isolate EP-hooking loaders instead."
+                )
+
+        # Decode every selected lane before the first installation write. Reuse the
+        # prepared bytes at commit so a later pack cannot invalidate an earlier one.
+        shader_plans: dict[str, list[_ShaderWrites]] = {}
+        stock_bytes_cache: dict[str, bytes] = {}
+        for (mod_id, lane), selected in preselected_patches.items():
+            subdir = {"main": "shaders", "clean": "shaders_clean", "procedural": "shaders_procedural"}[lane]
+            dst = game_dir / native_dir_name / mod_id / subdir
+            mod = next(m for m in installed_native if m.id == mod_id)
+            plan = _prepare_shader_writes(mod, selected, game_dir, dst, prev_deployed_fps, stock_bytes_cache, full_verify)
+            shader_plans.setdefault(mod_id, []).append(plan)
+
+        cleanup_profile = prev_profile_dir
+        same_profile = cleanup_profile == effective_profile_dir
+        requested_maps = {str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())}
+        requested_official = {str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods}
+        if effective_profile_dir is not None:
+            for folder, names, owned in (("sites", requested_maps, prev_maps), ("mods", requested_official, prev_official_mods)):
+                for name in names:
+                    if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
+                        raise ValueError(f"Invalid profile directory name: {name!r}")
+                    target = effective_profile_dir / folder / name
+                    if target.is_symlink() or (target.exists() and (not same_profile or name not in owned)):
+                        raise ValueError(f"An unmanaged profile directory already exists at {target}")
+
+        stale_maps = prev_maps - (requested_maps if same_profile else set())
+        if cleanup_profile is not None:
+            for name in sorted(stale_maps):
+                if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
                     continue
-                cl_path = game_dir / cl_rel
-                if foreign_backup_bytes is not None and cl_name.lower() == PRESERVED_FOREIGN_HOST_NAME.lower():
-                    cl_path = game_dir / HOST_DLL_NAME
-                cl_kind, _ = _inspect_foreign_host_dll(cl_path)
-                if cl_kind is None:
-                    for tname, src_dll, _ in proxy_version_payloads:
-                        if tname.lower() == cl_name.lower():
-                            cl_kind, _ = _inspect_foreign_host_dll(src_dll)
-                            break
-                if cl_kind == "componentopierce-sideloader":
-                    warnings.append(
-                        f"Chainloaded sideloader '{cl_name}' requires an unmodified stock data.pack "
-                        "and will skip loading until stock data.pack is restored."
-                    )
-                    break
+                kept = saves.preserve_modified_site_files(
+                    cleanup_profile, name, cleanup_profile / "sites" / name, deployed_fingerprints=prev_deployed_fps,
+                )
+                if kept:
+                    warnings.append(f"Backed up {len(kept)} edited file(s) from map '{name}'.")
 
         # 0. Automatic save safety snapshot BEFORE mutating game_dir or profile_dir.
         site_altering_active = saves.mods_have_site_or_runtime_save_impact(effective_enabled, effective_chainloads)
@@ -5070,7 +5264,6 @@ def deploy_to_steam(
             except OSError:
                 pass
 
-        stock_bytes_cache: dict[str, bytes] = {}
         for mod in installed_native:
             dst = native_dst_root / mod.id
             if dst.is_symlink():
@@ -5079,22 +5272,11 @@ def deploy_to_steam(
             mod_rel_prefix = f"{native_dir_name}/{mod.id}"
             mod_root_str = str(mod.root_dir)
             if mod.is_shader_pack:
+                for plan in shader_plans.get(mod.id, ()):
+                    _commit_shader_writes(plan, new_deployed_fps)
                 _deploy_shader_pack(
-                    mod,
-                    game_dir,
-                    dst,
-                    build_id=active_build,
-                    preselected_main=preselected_patches.get((mod.id, "main")),
-                    preselected_clean=preselected_patches.get((mod.id, "clean")),
-                    preselected_proc=preselected_patches.get((mod.id, "procedural")),
-                    prev_deployed_fps=prev_deployed_fps,
-                    out_deployed_fps=new_deployed_fps,
-                    full_verify=full_verify,
-                    stock_digests=stock_digests,
-                    prev_stock_fps=prev_stock_fps,
-                    out_stock_fps=stock_fps_out,
-                    now_ns=now_ns,
-                    stock_bytes_cache=stock_bytes_cache,
+                    mod, game_dir, dst, prev_deployed_fps=prev_deployed_fps,
+                    out_deployed_fps=new_deployed_fps, full_verify=full_verify,
                 )
             if mod.is_plugin:
                 assert mod.plugin_dll is not None
@@ -5312,8 +5494,6 @@ def deploy_to_steam(
         # 8. Deploy official 0.2.0+ mods & custom site maps into <profile_dir>/{mods,sites}/.
         new_official_ids: set[str] = set()
         new_map_names: set[str] = set()
-        cleanup_profile = effective_profile_dir or prev_profile_dir
-
         if effective_profile_dir is not None:
             prof_mods_root = effective_profile_dir / "mods"
             for omod in official_mods:
@@ -5349,6 +5529,8 @@ def deploy_to_steam(
                         f"{STAGING_BUILD_27267753}+ (detected {format_build_label(active_build, steam_branch)} reads format = 1)."
                     )
             for subid, sub_src in hybrid_official_syncs:
+                if (prof_mods_root / subid).exists() and (not same_profile or subid not in prev_official_mods):
+                    raise ValueError(f"An unmanaged official mod already exists at {prof_mods_root / subid}")
                 _sync_directory_atomic(
                     sub_src,
                     prof_mods_root / subid,
@@ -5371,9 +5553,16 @@ def deploy_to_steam(
                         site_src = mmod.root_dir / "sites" / sname
                     else:
                         site_src = mmod.root_dir
+                    site_dst = prof_sites_root / sname
+                    player_edits: frozenset[str] = frozenset()
+                    if site_dst.exists():
+                        player_edits = frozenset(saves.modified_site_files(
+                            effective_profile_dir, sname, site_dst, prev_deployed_fps,
+                        ))
                     _sync_directory_atomic(
                         site_src,
-                        prof_sites_root / sname,
+                        site_dst,
+                        preserve_paths=player_edits,
                         exclude_names=frozenset({PKG_META_FILENAME, "SHA256SUMS"}),
                         prev_fps=prev_deployed_fps,
                         out_fps=new_deployed_fps,
@@ -5384,7 +5573,7 @@ def deploy_to_steam(
 
         if cleanup_profile is not None:
             old_prof_mods = cleanup_profile / "mods"
-            for stale_off in prev_official_mods - new_official_ids:
+            for stale_off in prev_official_mods - (new_official_ids if same_profile else set()):
                 if SAFE_DIRNAME_RE.fullmatch(stale_off) and ".." not in stale_off:
                     sdir = old_prof_mods / stale_off
                     if sdir.is_dir() and not sdir.is_symlink() and not (sdir / ".modloader").exists():
@@ -5396,23 +5585,10 @@ def deploy_to_steam(
                     pass
 
             old_prof_sites = cleanup_profile / "sites"
-            for stale_map in prev_maps - new_map_names:
+            for stale_map in stale_maps:
                 if SAFE_DIRNAME_RE.fullmatch(stale_map) and ".." not in stale_map:
                     sdir = old_prof_sites / stale_map
                     if sdir.is_dir() and not sdir.is_symlink():
-                        try:
-                            kept = saves.preserve_modified_site_files(
-                                cleanup_profile,
-                                stale_map,
-                                sdir,
-                                deployed_fingerprints=prev_deployed_fps,
-                            )
-                            if kept:
-                                warnings.append(
-                                    f"Backed up {len(kept)} player-modified file(s) from map '{stale_map}' before removing it."
-                                )
-                        except (OSError, ValueError):
-                            pass
                         shutil.rmtree(sdir)
             if old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
                 try:
@@ -5447,18 +5623,38 @@ def deploy_to_steam(
                         disabled_chainloads.append(cname)
             except OSError:
                 pass
-            atomic_write(
-                cfg_path,
-                _format_dt_mods_toml(
-                    native_plugins,
-                    enabled_native_ids,
-                    priorities,
-                    effective_chainloads,
-                    disabled_chainloads,
-                ).encode("utf-8"),
+            ui_lines = _preserved_ui_preferences(game_dir)
+            config = _format_dt_mods_toml(
+                native_plugins,
+                enabled_native_ids,
+                priorities,
+                effective_chainloads,
+                disabled_chainloads,
+                chainload_mods_dirs=effective_iso_dirs,
             )
+            if ui_lines:
+                config += "\n[ui]\n" + "\n".join(ui_lines) + "\n"
+            atomic_write(cfg_path, config.encode("utf-8"))
+            for rel_dir in sorted(set(effective_iso_dirs.values())):
+                iso_path = game_dir / Path(*rel_dir.split("/"))
+                iso_path.mkdir(parents=True, exist_ok=True)
         elif cfg_path.is_file() and not cfg_path.is_symlink():
             cfg_path.unlink()
+
+        # Remove stale managed isolated directories ONLY if empty (never delete user-placed mods).
+        active_iso_dir_set = set(effective_iso_dirs.values()) if need_host else set()
+        for stale_iso in sorted(prev_managed_iso_dirs - active_iso_dir_set):
+            try:
+                norm_stale = normalize_chainload_mods_dir(stale_iso)
+            except ValueError:
+                continue
+            s_path = game_dir / Path(*norm_stale.split("/"))
+            if s_path.is_dir() and not s_path.is_symlink():
+                try:
+                    s_path.rmdir()
+                    _remove_empty_parents(s_path.parent, game_dir)
+                except OSError:
+                    pass
 
         # Desktop Apply supersedes any previous in-game overlay file; remove stale files cleanly.
         for stale_ingame in (INGAME_CONFIG_FILENAME, INGAME_CONFIG_FILENAME + ".tmp"):
@@ -5515,6 +5711,8 @@ def deploy_to_steam(
             "managed_official_mods": sorted(new_official_ids),
             "managed_maps": sorted(new_map_names),
             "chainload_dlls": effective_chainloads,
+            "chainload_mods_dirs": effective_iso_dirs if need_host else {},
+            "managed_isolated_mods_dirs": sorted(active_iso_dir_set),
             "data_pack_modified": data_pack_modified,
             "site_altering_mods_active": site_altering_active,
             "warnings": warnings,
@@ -5583,6 +5781,7 @@ def uninstall_from_steam(
         managed_native_mods: list[str] = []
         managed_providers: list[str] = []
         managed_proxy_version_dlls: list[str] = []
+        managed_isolated_mods_dirs: list[str] = []
         managed_winmm_files: list[str] = []
         managed_overlays: list[str] = []
         managed_community_mods: list[str] = []
@@ -5602,6 +5801,7 @@ def uninstall_from_steam(
                 managed_native_mods = [m for m in meta.get("managed_native_mods", managed_mods) if isinstance(m, str)]
                 managed_providers = [p for p in meta.get("managed_providers", []) if isinstance(p, str)]
                 managed_proxy_version_dlls = [d for d in meta.get("managed_proxy_version_dlls", []) if isinstance(d, str)]
+                managed_isolated_mods_dirs = [d for d in meta.get("managed_isolated_mods_dirs", []) if isinstance(d, str)]
                 managed_winmm_files = [f for f in meta.get("managed_winmm_files", []) if isinstance(f, str)]
                 managed_overlays = [o for o in meta.get("managed_overlays", []) if isinstance(o, str)]
                 managed_community_mods = [c for c in meta.get("managed_community_mods", []) if isinstance(c, str)]
@@ -5672,8 +5872,41 @@ def uninstall_from_steam(
             except (OSError, ValueError):
                 pass
 
+        # Clean managed official 0.2.0 mods & custom maps in user profile dir.
+        if saved_profile_dir is not None:
+            prof_mods = saved_profile_dir / "mods"
+            for off_id in managed_official_mods:
+                if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
+                    odir = prof_mods / off_id
+                    if odir.is_dir() and not odir.is_symlink() and not (odir / ".modloader").exists():
+                        shutil.rmtree(odir)
+            if prof_mods.is_dir() and not prof_mods.is_symlink():
+                try:
+                    prof_mods.rmdir()
+                except OSError:
+                    pass
+
+            prof_sites = saved_profile_dir / "sites"
+            for sname in managed_maps:
+                if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
+                    sdir = prof_sites / sname
+                    if sdir.is_dir() and not sdir.is_symlink():
+                        preserved_site_edits.extend(saves.preserve_modified_site_files(
+                            saved_profile_dir, sname, sdir, deployed_fingerprints=saved_deployed_fps,
+                        ))
+                        shutil.rmtree(sdir)
+            if prof_sites.is_dir() and not prof_sites.is_symlink():
+                try:
+                    prof_sites.rmdir()
+                except OSError:
+                    pass
+
+        host = game_dir / HOST_DLL_NAME
+        owned_host = host.is_file() and not host.is_symlink() and (
+            is_our_runtime_host_dll(host) or sha256_file(host) == saved_meta.get("host_sha256")
+        )
         for fname in (
-            HOST_DLL_NAME,
+            *((HOST_DLL_NAME,) if owned_host else ()),
             CONFIG_FILENAME,
             MATERIALS_CONFIG_FILENAME,
             MATERIALS_CONFIG_FILENAME + ".tmp",
@@ -5690,7 +5923,6 @@ def uninstall_from_steam(
             LOG_FILENAME,
             EXE_HASH_CACHE_FILENAME,
             EXE_HASH_CACHE_FILENAME + ".tmp",
-            STATE_FILENAME,
             *managed_providers,
             *managed_proxy_version_dlls,
         ):
@@ -5727,7 +5959,7 @@ def uninstall_from_steam(
                 if is_our_runtime_host_dll(backup):
                     backup.unlink()
                     removed_self_chainload_host = True
-                else:
+                elif not host.exists():
                     os.replace(backup, game_dir / HOST_DLL_NAME)
                     restored_foreign_host = True
         fallback_self_backup = game_dir / PRESERVED_FOREIGN_HOST_NAME
@@ -5774,48 +6006,27 @@ def uninstall_from_steam(
             except OSError:
                 pass
 
-        # Clean managed official 0.2.0 mods & custom maps in user profile dir.
-        if target_profile is not None:
-            prof_mods = target_profile / "mods"
-            for off_id in managed_official_mods:
-                if SAFE_DIRNAME_RE.fullmatch(off_id) and ".." not in off_id:
-                    odir = prof_mods / off_id
-                    if odir.is_dir() and not odir.is_symlink() and not (odir / ".modloader").exists():
-                        shutil.rmtree(odir)
-            if prof_mods.is_dir() and not prof_mods.is_symlink():
+        # Clean managed isolated loader mods/ directories ONLY if empty (preserves user-placed mods).
+        for iso_rel in managed_isolated_mods_dirs:
+            try:
+                norm_iso = normalize_chainload_mods_dir(iso_rel)
+            except ValueError:
+                continue
+            iso_path = game_dir / Path(*norm_iso.split("/"))
+            if iso_path.is_dir() and not iso_path.is_symlink():
                 try:
-                    prof_mods.rmdir()
+                    iso_path.rmdir()
+                    _remove_empty_parents(iso_path.parent, game_dir)
                 except OSError:
                     pass
 
-            prof_sites = target_profile / "sites"
-            for sname in managed_maps:
-                if SAFE_DIRNAME_RE.fullmatch(sname) and ".." not in sname:
-                    sdir = prof_sites / sname
-                    if sdir.is_dir() and not sdir.is_symlink():
-                        try:
-                            preserved_site_edits.extend(
-                                saves.preserve_modified_site_files(
-                                    target_profile,
-                                    sname,
-                                    sdir,
-                                    deployed_fingerprints=saved_deployed_fps,
-                                )
-                            )
-                        except (OSError, ValueError):
-                            pass
-                        shutil.rmtree(sdir)
-            if prof_sites.is_dir() and not prof_sites.is_symlink():
-                try:
-                    prof_sites.rmdir()
-                except OSError:
-                    pass
-
-        if sys.platform.startswith("linux") and not restored_foreign_host:
+        if sys.platform.startswith("linux") and not host.exists():
             try:
                 remove_proton_dll_override(game_dir)
             except (OSError, ValueError):
                 pass
+        if state_path.is_file() and not state_path.is_symlink():
+            state_path.unlink()
     return {
         "restored_foreign_host": restored_foreign_host,
         "restored_foreign_winmm": restored_foreign_winmm,
@@ -6121,10 +6332,18 @@ def load_profiles(data_dir: Path) -> dict[str, dict[str, Any]]:
         entry = profiles_raw[name]
         if not isinstance(name, str) or not isinstance(entry, dict):
             continue
+        raw_iso_p = entry.get("chainload_mods_dirs")
+        clean_iso_p: dict[str, str] = {}
+        if isinstance(raw_iso_p, dict):
+            try:
+                clean_iso_p = parse_chainload_mods_dir_specs(raw_iso_p)
+            except ValueError:
+                clean_iso_p = {}
         out[name] = {
             "enabled_ids": [x for x in entry.get("enabled_ids", []) if isinstance(x, str)],
             "overlay_order": [x for x in entry.get("overlay_order", []) if isinstance(x, str)],
             "chainload_dlls": [x for x in entry.get("chainload_dlls", []) if isinstance(x, str)],
+            "chainload_mods_dirs": clean_iso_p,
         }
     return out
 
@@ -6135,6 +6354,7 @@ def save_profile(
     enabled_ids: list[str] | set[str] | tuple[str, ...],
     overlay_order: list[str] | tuple[str, ...] | None = None,
     chainload_dlls: list[str] | tuple[str, ...] | None = None,
+    chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Save or update a named mod profile atomically in `<data_dir>/profiles.json`."""
     clean_name = (name or "").strip()
@@ -6162,10 +6382,13 @@ def save_profile(
         if not any(x.lower() == norm.lower() for x in clean_chain):
             clean_chain.append(norm)
 
+    clean_iso_dirs = parse_chainload_mods_dir_specs(chainload_mods_dirs)
+
     record = {
         "enabled_ids": clean_enabled,
         "overlay_order": clean_order,
         "chainload_dlls": clean_chain,
+        "chainload_mods_dirs": clean_iso_dirs,
     }
     with operation_lock(data_dir):
         profiles = load_profiles(data_dir)
@@ -6292,151 +6515,66 @@ def filter_unacknowledged_dll_entries(
     return pending
 
 
-def _stream_zip_member_digest_and_own_host(
-    archive: zipfile.ZipFile,
-    info: zipfile.ZipInfo,
-    *,
-    max_bytes: int = 64 << 20,
-) -> tuple[str, bool, bytes]:
-    """Stream a ZIP member safely to compute its SHA-256, detect OWN_HOST_SIGNATURE, and capture header/marker bytes."""
-    hasher = hashlib.sha256()
-    sig = OWN_HOST_SIGNATURE
-    overlap = len(sig)
-    tail = b""
-    is_own = False
-    total = 0
-    captured = bytearray()
-    capture_limit = 4 << 20
-    with archive.open(info, "r") as stream:
-        while True:
-            chunk = stream.read(1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                break
-            hasher.update(chunk)
-            if len(captured) < capture_limit:
-                need = capture_limit - len(captured)
-                captured.extend(chunk[:need])
-            if not is_own:
-                window = tail + chunk
-                if sig in window:
-                    is_own = True
-                tail = window[-overlap:] if overlap > 0 else b""
-    return hasher.hexdigest(), is_own, bytes(captured)
+def _load_first_party_digests() -> frozenset[str]:
+    catalog = Path(__file__).with_name("first-party-dlls.sha256")
+    try:
+        lines = catalog.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        return frozenset()
+    return frozenset(line[:64] for line in lines if re.fullmatch(r"[0-9a-f]{64}  .+", line))
+
+
+FIRST_PARTY_DLL_DIGESTS = _load_first_party_digests()
+
+
+def is_first_party_dll_digest(digest: str) -> bool:
+    return digest in FIRST_PARTY_DLL_DIGESTS
 
 
 def _inspect_archive_untrusted_dlls(zip_path: Path) -> list[UntrustedDllEntry]:
-    """Read-only inspection of a mod ZIP or `.dtpack.zip` for third-party executable DLLs before extraction."""
-    try:
-        resolved = zip_path.expanduser().resolve()
-    except OSError:
+    """Classify DLLs using their complete contents before extraction."""
+    if not zip_path.is_file() or zip_path.is_symlink() or not zipfile.is_zipfile(zip_path):
         return []
-    if not resolved.is_file() or resolved.is_symlink():
-        return []
-    try:
-        with zipfile.ZipFile(resolved, "r") as archive:
-            return _archive_untrusted_dlls(archive, resolved.name)
-    except (OSError, zipfile.BadZipFile, ValueError):
-        return []
+    with zipfile.ZipFile(zip_path) as archive:
+        return _archive_untrusted_dlls(archive, zip_path.name)
 
 
 def _archive_untrusted_dlls(archive: zipfile.ZipFile, archive_name: str) -> list[UntrustedDllEntry]:
-    all_infos = archive.infolist()
-    members: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
-    for info in all_infos:
-        mode = (info.external_attr >> 16) & 0o170000
-        if mode == 0o120000 or info.is_dir():
+    found: list[UntrustedDllEntry] = []
+    members = [(info, _safe_relpath(info.filename)) for info in archive.infolist()
+               if not info.is_dir() and (info.external_attr >> 16) & 0o170000 != 0o120000]
+    names = {rel.name.lower() for _, rel in members}
+    is_pack = "dt-pack.json" in names or archive_name.lower().endswith(".dtpack.zip")
+    total = 0
+    for info, rel in sorted(members, key=lambda item: (item[1].name.lower() != WINMM_DLL_NAME, item[1].as_posix())):
+        if rel.suffix.lower() != ".dll" or _is_archive_junk(rel):
             continue
-        try:
-            rel = _safe_relpath(info.filename)
-        except ValueError:
-            return []
-        if not _is_archive_junk(rel):
-            members.append((info, rel))
-    if not members:
-        return []
-
-    rels = [rel for _, rel in members]
-    is_pack = archive_name.lower().endswith(".dtpack.zip") or any(
-        rel == PurePosixPath("dt-pack.json") for rel in rels
-    )
-    if is_pack:
-        found_pack: list[UntrustedDllEntry] = []
-        for info, rel in sorted(members, key=lambda pair: pair[1].as_posix().lower()):
-            if rel.suffix.lower() != ".dll":
-                continue
-            digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
-            if is_own:
-                continue
-            found_pack.append(UntrustedDllEntry(
-                filename=rel.as_posix(),
-                classification="Mod Pack DLL",
-                source=archive_name,
-                sha256=digest,
-            ))
-        return found_pack
-
-    # Native schema v2 `mod.json` archives are not third-party proxy/community DLLs.
-    if any(rel == PurePosixPath("mod.json") for rel in rels):
-        return []
-    for rel in rels:
-        if rel.name == "mod.json" and len(rel.parts) in (2, 3, 4):
-            pref = rel.parts[:-1]
-            if all(r.parts[:len(pref)] == pref for r in rels):
-                if len(pref) == 1 or (len(pref) == 2 and pref[0].lower() == "mods") or (len(pref) == 3 and pref[1].lower() == "mods"):
-                    return []
-
-    dll_members = [(info, rel) for info, rel in members if rel.suffix.lower() == ".dll"]
-    if not dll_members:
-        return []
-
-    lower_names = {rel.name.lower() for _, rel in dll_members}
-    entries: list[UntrustedDllEntry] = []
-    if HOST_DLL_NAME in lower_names:
-        ver_pair = sorted(
-            [(info, rel) for info, rel in dll_members if rel.name.lower() == HOST_DLL_NAME],
-            key=lambda pair: (len(pair[1].parts), pair[1].as_posix()),
-        )[0]
-        digest, is_own, sample = _stream_zip_member_digest_and_own_host(archive, ver_pair[0])
-        if is_own:
-            return []
-        fkind, _ = _inspect_foreign_host_bytes(sample)
-        entries.append(UntrustedDllEntry(
-            filename=ver_pair[1].name,
-            classification=f"Chainload DLL ({fkind})",
-            source=archive_name,
-            sha256=digest,
-        ))
-        return entries
-
-    if WINMM_DLL_NAME in lower_names:
-        for info, rel in sorted(dll_members, key=lambda pair: (pair[1].name.lower() != WINMM_DLL_NAME, pair[1].as_posix())):
-            digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
-            if is_own:
-                continue
-            cls = "Proxy DLL (winmm.dll)" if rel.name.lower() == WINMM_DLL_NAME else "Proxy DLL companion"
-            entries.append(UntrustedDllEntry(
-                filename=rel.as_posix(),
-                classification=cls,
-                source=archive_name,
-                sha256=digest,
-            ))
-        return entries
-
-    # Community mod.toml or third-party archive containing code DLL(s).
-    for info, rel in sorted(dll_members, key=lambda pair: pair[1].as_posix().lower()):
-        digest, is_own, _sample = _stream_zip_member_digest_and_own_host(archive, info)
-        if is_own:
+        total += info.file_size
+        if total > (2 << 30 if is_pack else MAX_IMPORT_BYTES):
+            raise ValueError("Archive DLL payload exceeds import size limit")
+        with archive.open(info) as stream:
+            sample = stream.read(64 << 10)
+            hasher = hashlib.sha256(sample)
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+        if is_first_party_dll_digest(digest):
             continue
-        entries.append(UntrustedDllEntry(
-            filename=rel.as_posix(),
-            classification="Community mod DLL",
-            source=archive_name,
-            sha256=digest,
-        ))
-    return entries
+        if is_pack:
+            kind = "Mod Pack DLL"
+        elif "mod.json" in names:
+            kind = "Native mod DLL"
+        elif rel.name.lower() == HOST_DLL_NAME:
+            foreign_kind, _ = _inspect_foreign_host_bytes(sample)
+            kind = f"Chainload DLL ({foreign_kind})"
+        elif rel.name.lower() == WINMM_DLL_NAME:
+            kind = "Proxy DLL (winmm.dll)"
+        elif WINMM_DLL_NAME in names:
+            kind = "Proxy DLL companion"
+        else:
+            kind = "Community mod DLL"
+        found.append(UntrustedDllEntry(rel.as_posix(), kind, archive_name, digest))
+    return found
 
 
 def collect_untrusted_dll_entries(
@@ -6444,6 +6582,7 @@ def collect_untrusted_dll_entries(
     archive_paths: Sequence[Path] | None = None,
     game_dir: Path | None = None,
     foreign_dll_names: Sequence[str] | None = None,
+    data_dir: Path | None = None,
     enabled_mods: Sequence[ModPackage] | None = None,
     chainload_dlls: Sequence[str] | None = None,
     preserve_foreign_host: bool = False,
@@ -6471,9 +6610,7 @@ def collect_untrusted_dll_entries(
         try:
             if not target.is_file() or target.is_symlink():
                 continue
-            if is_our_runtime_host_dll(target):
-                continue
-            digest = cached_sha256_file(target)
+            digest = sha256_file(target)
         except OSError:
             continue
         low_name = target.name.lower()
@@ -6493,13 +6630,25 @@ def collect_untrusted_dll_entries(
 
     managed_proxy_version_shas: set[str] = set()
     managed_proxy_winmm_shas: set[str] = set()
-    for mod in enabled_mods or ():
-        if mod.kind == "proxy_version":
+    candidates = list(enabled_mods or ())
+    if kit_dir is not None and data_dir is not None and any(mod.id == INGAME_CONTROL_ID for mod in candidates):
+        selected = {mod.id for mod in candidates}
+        candidates.extend(mod for mod in discover_mods(kit_dir, data_dir)
+                          if mod.id not in selected and mod.is_native and mod.is_plugin)
+    for mod in candidates:
+        if mod.is_native:
+            files = [mod.root_dir / _safe_relpath(asset) for asset in mod.assets if asset.lower().endswith(".dll")]
+            if mod.plugin_dll is not None:
+                files.insert(0, mod.plugin_dll)
+            for path in files:
+                digest = sha256_file(path)
+                collected.append(UntrustedDllEntry(path.name, "Native mod DLL", mod.name, digest))
+        elif mod.kind == "proxy_version":
             try:
                 dll_rel = _safe_relpath(str(mod.deploy_meta.get("dll_rel", HOST_DLL_NAME)))
                 dll_path = mod.root_dir / dll_rel
-                if dll_path.is_file() and not dll_path.is_symlink() and not is_our_runtime_host_dll(dll_path):
-                    digest = cached_sha256_file(dll_path)
+                if dll_path.is_file() and not dll_path.is_symlink():
+                    digest = sha256_file(dll_path)
                     managed_proxy_version_shas.add(digest)
                     fkind = str(mod.deploy_meta.get("foreign_kind") or "foreign-version-dll")
                     collected.append(UntrustedDllEntry(
@@ -6515,7 +6664,7 @@ def collect_untrusted_dll_entries(
                 dll_rel = _safe_relpath(str(mod.deploy_meta.get("dll_rel", WINMM_DLL_NAME)))
                 dll_path = mod.root_dir / dll_rel
                 if dll_path.is_file() and not dll_path.is_symlink():
-                    digest = cached_sha256_file(dll_path)
+                    digest = sha256_file(dll_path)
                     managed_proxy_winmm_shas.add(digest)
                     collected.append(UntrustedDllEntry(
                         filename=dll_path.name,
@@ -6533,7 +6682,7 @@ def collect_untrusted_dll_entries(
                             filename=c_rel.as_posix(),
                             classification="Proxy DLL companion",
                             source=f"Mod: {mod.name} ({mod.id})",
-                            sha256=cached_sha256_file(c_path),
+                            sha256=sha256_file(c_path),
                         ))
             except (OSError, ValueError):
                 continue
@@ -6542,12 +6691,12 @@ def collect_untrusted_dll_entries(
                 try:
                     c_rel = _safe_relpath(str(raw_dll))
                     c_path = mod.root_dir / c_rel
-                    if c_path.is_file() and not c_path.is_symlink() and not is_our_runtime_host_dll(c_path):
+                    if c_path.is_file() and not c_path.is_symlink():
                         collected.append(UntrustedDllEntry(
                             filename=c_rel.as_posix(),
                             classification="Community mod DLL",
                             source=f"Mod: {mod.name} ({mod.id})",
-                            sha256=cached_sha256_file(c_path),
+                            sha256=sha256_file(c_path),
                         ))
                 except (OSError, ValueError):
                     continue
@@ -6560,9 +6709,9 @@ def collect_untrusted_dll_entries(
                 continue
             cand = resolved_game / norm
             try:
-                if not cand.is_file() or cand.is_symlink() or is_our_runtime_host_dll(cand):
+                if not cand.is_file() or cand.is_symlink():
                     continue
-                digest = cached_sha256_file(cand)
+                digest = sha256_file(cand)
             except OSError:
                 continue
             collected.append(UntrustedDllEntry(
@@ -6573,14 +6722,11 @@ def collect_untrusted_dll_entries(
             ))
 
         if preserve_foreign_host:
-            state_host_sha: str | None = None
             managed_winmm_files: set[str] = set()
             state_path = resolved_game / STATE_FILENAME
             if state_path.is_file() and not state_path.is_symlink():
                 try:
                     old = json.loads(state_path.read_text(encoding="utf-8"))
-                    if isinstance(old.get("host_sha256"), str):
-                        state_host_sha = old["host_sha256"]
                     managed_winmm_files = {
                         str(f).lower() for f in old.get("managed_winmm_files", ()) if isinstance(f, str)
                     }
@@ -6592,18 +6738,17 @@ def collect_untrusted_dll_entries(
                 bhost = find_host_dll(kit_dir, loader_dir)
                 if bhost is not None:
                     try:
-                        bundled_sha = cached_sha256_file(bhost)
+                        bundled_sha = sha256_file(bhost)
                     except OSError:
                         bundled_sha = None
 
             existing_host = resolved_game / HOST_DLL_NAME
             if existing_host.is_file() and not existing_host.is_symlink():
                 try:
-                    existing_sha = cached_sha256_file(existing_host)
+                    existing_sha = sha256_file(existing_host)
                     is_ours = (
                         (bundled_sha is not None and existing_sha == bundled_sha)
-                        or (state_host_sha is not None and existing_sha == state_host_sha)
-                        or is_our_runtime_host_dll(existing_host)
+                        or is_first_party_dll_digest(existing_sha)
                     )
                     if not is_ours and existing_sha not in managed_proxy_version_shas:
                         fkind, _ = _inspect_foreign_host_dll(existing_host)
@@ -6619,7 +6764,7 @@ def collect_untrusted_dll_entries(
             existing_winmm = resolved_game / WINMM_DLL_NAME
             if existing_winmm.is_file() and not existing_winmm.is_symlink() and WINMM_DLL_NAME not in managed_winmm_files:
                 try:
-                    winmm_sha = cached_sha256_file(existing_winmm)
+                    winmm_sha = sha256_file(existing_winmm)
                     if winmm_sha not in managed_proxy_winmm_shas:
                         collected.append(UntrustedDllEntry(
                             filename=WINMM_DLL_NAME,
@@ -6635,7 +6780,7 @@ def collect_untrusted_dll_entries(
     seen: set[tuple[str, str]] = set()
     for entry in collected:
         key = ((entry.sha256 or "").lower(), entry.filename.lower())
-        if key in seen:
+        if is_first_party_dll_digest(key[0]) or key in seen:
             continue
         seen.add(key)
         deduped.append(entry)
