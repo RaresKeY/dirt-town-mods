@@ -95,6 +95,93 @@ inline void hud_append_f2(char* dst, size_t cap, float v) {
     hud_append_u32(dst, cap, frac);
 }
 
+namespace detail_hud {
+
+template <typename BpT>
+inline const char* blueprint_short_title(const BpT& bp) {
+    if constexpr (requires(const BpT& b) { b.meta.short_title; }) {
+        if (bp.meta.short_title[0] != '\0') return bp.meta.short_title;
+    } else {
+        (void)bp;
+    }
+    return nullptr;
+}
+
+template <typename BpT>
+inline uint32_t blueprint_cap_flags(const BpT& bp) {
+    if constexpr (requires(const BpT& b) { b.meta.cap_flags; }) {
+        return bp.meta.cap_flags;
+    } else {
+        (void)bp;
+        return 0u;
+    }
+}
+
+} // namespace detail_hud
+
+inline VfHudBadgeTone vf_hud_lights_tone(uint8_t light_mode) {
+    return (light_mode >= 2u) ? VfHudBadgeTone::Active
+         : ((light_mode == 1u) ? VfHudBadgeTone::Good : VfHudBadgeTone::Muted);
+}
+
+inline const char* vf_hud_lights_label(uint8_t light_mode, bool has_beacon = true) {
+    if (light_mode == 0u) return "off";
+    if (light_mode == 1u) return "WORK";
+    return has_beacon ? "BEACON" : "WORK";
+}
+
+inline bool vf_hud_add_status(VfHudViewModel& out, const char* lbl, const char* val,
+                              const char* key, VfHudBadgeTone tone) {
+    if (out.status_count >= 8u) return false;
+    auto& r = out.status[out.status_count++];
+    cstr_copy(r.label, sizeof(r.label), lbl);
+    cstr_copy(r.value, sizeof(r.value), val);
+    cstr_copy(r.keycap, sizeof(r.keycap), key);
+    r.tone = tone;
+    return true;
+}
+
+/* Capability-aware Lights/Beacon status row (supports OFF / WORK / BEACON across all vehicles). */
+inline bool vf_hud_add_lights_badge(VfHudViewModel& out, const VehicleInstance& v,
+                                    uint32_t cap_flags, const char* keycap) {
+    const uint8_t lmode = (v.op.light_mode < 3u) ? v.op.light_mode : 0u;
+    const bool has_beacon = (cap_flags == 0u) || ((cap_flags & kCapBeacon) != 0u);
+    const uint8_t eff_mode = (!has_beacon && lmode >= 2u) ? 1u : lmode;
+    return vf_hud_add_status(out, "LIGHTS", vf_hud_lights_label(eff_mode, has_beacon),
+                             keycap, vf_hud_lights_tone(eff_mode));
+}
+
+/* Capability-aware Hydraulic/BICS safety-interlock status row. */
+inline bool vf_hud_add_lock_badge(VfHudViewModel& out, const VehicleInstance& v,
+                                  uint32_t cap_flags, const char* keycap) {
+    if ((cap_flags & kCapBicsInterlock) == 0u) return false;
+    const bool locked = (v.op.hydraulics_interlocked != 0u);
+    return vf_hud_add_status(out, "LOCK", locked ? "LOCKED" : "ready", keycap,
+                             locked ? VfHudBadgeTone::Warn : VfHudBadgeTone::Muted);
+}
+
+/* Capability-aware elevating-cab status row (UP / DOWN). */
+inline bool vf_hud_add_cab_lift_badge(VfHudViewModel& out, const VehicleInstance& v,
+                                      uint32_t cap_flags, const char* keycap) {
+    if ((cap_flags & kCapCabLift) == 0u) return false;
+    const bool cab_up = (v.trencher.cab_elev_target != 0u) || (v.trencher.cab_elev_m > 0.10f);
+    return vf_hud_add_status(out, "CAB", cab_up ? "CAB UP" : "lowered", keycap,
+                             cab_up ? VfHudBadgeTone::Good : VfHudBadgeTone::Muted);
+}
+
+/* Emit capability-driven lights/lightbar/cab-lift/interlock badges for generic/third-party vehicle mods. */
+inline void vf_hud_add_cap_badges(VfHudViewModel& out, const VehicleInstance& v,
+                                  uint32_t cap_flags, bool use_gamepad_prompts,
+                                  bool include_lightbar = false) {
+    vf_hud_add_lights_badge(out, v, cap_flags, use_gamepad_prompts ? "RB" : "L");
+    if (include_lightbar || (cap_flags & kCapRoofLightbar) != 0u) {
+        vf_hud_add_status(out, "LIGHTBAR", v.op.roof_lightbar_on ? "ON" : "off", "B",
+                          v.op.roof_lightbar_on ? VfHudBadgeTone::Active : VfHudBadgeTone::Muted);
+    }
+    vf_hud_add_cab_lift_badge(out, v, cap_flags, use_gamepad_prompts ? "" : "T");
+    vf_hud_add_lock_badge(out, v, cap_flags, use_gamepad_prompts ? "" : "K");
+}
+
 /* Build the structured Bottom-Left + Bottom-Right HUD model for any active framework vehicle. */
 inline void build_vehicle_hud_model(
     const VehicleInstance& v,
@@ -106,14 +193,10 @@ inline void build_vehicle_hud_model(
     const bool is_skid     = cstr_eq(bp.id, "dt_skidsteer_compact");
     const bool is_buggy    = cstr_eq(bp.id, "dt_buggy_maverick");
     const bool is_trencher = cstr_eq(bp.id, "dt_trencher_tx240");
+    const uint32_t cap_flags = detail_hud::blueprint_cap_flags(bp);
 
     auto add_status = [&](const char* lbl, const char* val, const char* key, VfHudBadgeTone tone) {
-        if (out.status_count >= 8u) return;
-        auto& r = out.status[out.status_count++];
-        cstr_copy(r.label, sizeof(r.label), lbl);
-        cstr_copy(r.value, sizeof(r.value), val);
-        cstr_copy(r.keycap, sizeof(r.keycap), key);
-        r.tone = tone;
+        vf_hud_add_status(out, lbl, val, key, tone);
     };
     auto add_ctrl = [&](const char* act, const char* key) {
         if (out.control_count >= 9u) return;
@@ -122,7 +205,10 @@ inline void build_vehicle_hud_model(
         cstr_copy(r.keycap, sizeof(r.keycap), key);
     };
 
-    if (is_skid) {
+    const char* meta_title = detail_hud::blueprint_short_title(bp);
+    if (meta_title) {
+        cstr_copy(out.title, sizeof(out.title), meta_title);
+    } else if (is_skid) {
         cstr_copy(out.title, sizeof(out.title), "S70 SKID-STEER");
     } else if (is_buggy) {
         cstr_copy(out.title, sizeof(out.title), "BAJA BUGGY");
@@ -143,12 +229,10 @@ inline void build_vehicle_hud_model(
         cstr_copy(out.alert_banner, sizeof(out.alert_banner), "ENGINE FLOODED - RECOVERY NEEDED");
     } else if (is_skid && v.op.hydraulics_interlocked != 0u) {
         cstr_copy(out.alert_banner, sizeof(out.alert_banner), "BICS LOCKED - PRESS [K] TO LOWER LAP BAR");
-    } else if (is_trencher && v.op.hydraulics_interlocked != 0u) {
+    } else if ((is_trencher || (cap_flags & kCapBicsInterlock) != 0u) && v.op.hydraulics_interlocked != 0u) {
         cstr_copy(out.alert_banner, sizeof(out.alert_banner), "HYD LOCKED - PRESS [K] TO LOWER LOCK BAR");
     }
 
-    static constexpr const char* kLightLbl[3] = {"off", "WORK", "BEACON"};
-    const uint8_t lmode = (v.op.light_mode < 3u) ? v.op.light_mode : 0u;
     const bool brake_set = (v.controls.handbrake > 0.5f);
     const uint32_t kpa = static_cast<uint32_t>(v.undercarriage.tyre_pressure_bar * 100.0f + 0.5f);
 
@@ -172,9 +256,7 @@ inline void build_vehicle_hud_model(
                    use_gamepad_prompts ? "A" : "J",
                    v.op.auto_level ? VfHudBadgeTone::Good : VfHudBadgeTone::Muted);
 
-        add_status("LIGHTS", kLightLbl[lmode],
-                   use_gamepad_prompts ? "RB" : "L",
-                   (lmode >= 2u) ? VfHudBadgeTone::Active : ((lmode == 1u) ? VfHudBadgeTone::Good : VfHudBadgeTone::Muted));
+        vf_hud_add_lights_badge(out, v, cap_flags, use_gamepad_prompts ? "RB" : "L");
 
         add_status("BRAKE", brake_set ? "HOLD" : "released",
                    use_gamepad_prompts ? "D-Left" : "Space",
@@ -250,7 +332,7 @@ inline void build_vehicle_hud_model(
             add_ctrl("Tool / Cam / Exit", "Q / C / F");
         }
     } else if (is_trencher) {
-        // STRATA TX240 v2 Streamlined Vanilla-Style 5-Row Status Card (RANGE, DEPTH, CHAIN, CONV, LOAD + CAB UP / LOCKED)
+        // STRATA TX240 Streamlined Vanilla-Style 6-Row Status Card (RANGE, DEPTH, CHAIN, CONV, LOAD, LIGHTS)
         char range_val[28]{};
         if (v.controls.reverse_gear != 0u) {
             cstr_copy(range_val, sizeof(range_val), "REV");
@@ -315,6 +397,8 @@ inline void build_vehicle_hud_model(
         }
         add_status("LOAD", load_val, load_key, load_tone);
 
+        vf_hud_add_lights_badge(out, v, cap_flags, use_gamepad_prompts ? "X" : "L");
+
         cstr_copy(out.controls_title, sizeof(out.controls_title),
                   use_gamepad_prompts ? "CONTROLS  [PAD]" : "CONTROLS  [KB+M]");
         if (use_gamepad_prompts) {
@@ -334,21 +418,27 @@ inline void build_vehicle_hud_model(
             add_ctrl("Conv. Shift",    "Left / Right");
             add_ctrl("Range / Hold",   "1 2 3 / N");
             add_ctrl("Brake / Lock",   "Space / K");
-            add_ctrl("Cam / Door",     "C / O / F");
+            add_ctrl("Cam / Lights",   "C / L");
         }
     } else {
-        // Baja Buggy & generic framework vehicles
-        const char* gear_val = v.controls.reverse_gear ? "REV" : (v.controls.low_range ? "LOW" : "DRIVE");
-        add_status("GEAR", gear_val, use_gamepad_prompts ? "D-Up" : "Shift",
-                   v.controls.reverse_gear ? VfHudBadgeTone::Warn : VfHudBadgeTone::Normal);
-
-        add_status("LIGHTS", kLightLbl[lmode], use_gamepad_prompts ? "RB" : "L",
-                   (lmode >= 2u) ? VfHudBadgeTone::Active : ((lmode == 1u) ? VfHudBadgeTone::Good : VfHudBadgeTone::Muted));
-
-        if (is_buggy) {
-            add_status("LIGHTBAR", v.op.roof_lightbar_on ? "ON" : "off", "B",
-                       v.op.roof_lightbar_on ? VfHudBadgeTone::Active : VfHudBadgeTone::Muted);
+        // Baja Buggy & generic framework vehicles (capability-aware badges for third-party mods)
+        if ((cap_flags & kCapSpeedRanges) != 0u) {
+            char range_val[28]{};
+            if (v.controls.reverse_gear != 0u) {
+                cstr_copy(range_val, sizeof(range_val), "REV");
+            } else {
+                static constexpr const char* kGenRange[3] = {"1  CREEP", "2  WORK", "3  TRAVEL"};
+                cstr_copy(range_val, sizeof(range_val), kGenRange[v.op.speed_range_idx < 3u ? v.op.speed_range_idx : 1u]);
+            }
+            add_status("RANGE", range_val, use_gamepad_prompts ? "D-U/D" : "1 2 3",
+                       v.controls.reverse_gear ? VfHudBadgeTone::Warn : VfHudBadgeTone::Normal);
+        } else {
+            const char* gear_val = v.controls.reverse_gear ? "REV" : (v.controls.low_range ? "LOW" : "DRIVE");
+            add_status("GEAR", gear_val, use_gamepad_prompts ? "D-Up" : "Shift",
+                       v.controls.reverse_gear ? VfHudBadgeTone::Warn : VfHudBadgeTone::Normal);
         }
+
+        vf_hud_add_cap_badges(out, v, cap_flags, use_gamepad_prompts, is_buggy);
 
         if (bp.hooks.find_winch_hook() >= 0) {
             char wval[28]{};
@@ -364,10 +454,14 @@ inline void build_vehicle_hud_model(
                        v.chain.winch_attached ? VfHudBadgeTone::Active : VfHudBadgeTone::Muted);
         }
 
-        char tyre_val[28]{};
-        hud_append_u32(tyre_val, sizeof(tyre_val), kpa);
-        hud_append(tyre_val, sizeof(tyre_val), " kPa");
-        add_status("TYRES", tyre_val, use_gamepad_prompts ? "Y" : "P", VfHudBadgeTone::Normal);
+        if (v.undercarriage.locomotion_kind == DT_VF_LOCO_TRACKED) {
+            add_status("TRACKS", "ENGAGED", "", VfHudBadgeTone::Normal);
+        } else if (cap_flags == 0u || (cap_flags & kCapTyrePressure) != 0u || kpa > 0u) {
+            char tyre_val[28]{};
+            hud_append_u32(tyre_val, sizeof(tyre_val), kpa);
+            hud_append(tyre_val, sizeof(tyre_val), " kPa");
+            add_status("TYRES", tyre_val, use_gamepad_prompts ? "Y" : "P", VfHudBadgeTone::Normal);
+        }
 
         add_status("BRAKE", brake_set ? "HOLD" : "released",
                    use_gamepad_prompts ? "B" : "Space",

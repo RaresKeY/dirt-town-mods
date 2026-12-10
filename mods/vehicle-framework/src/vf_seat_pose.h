@@ -180,22 +180,40 @@ inline void fill_hand_grip_ik(
     ik.force_enable = 1u;
 }
 
+inline const ClipSeatAnchors& resolve_seat_clip_anchors(const char* clip_name) {
+    if (clip_name && clip_name[0] != '\0') {
+        if (cstr_eq(clip_name, "Drive_Truck")) return kClipDriveTruck;
+        if (cstr_eq(clip_name, "Drive_Excavator")) return kClipDriveExcavator;
+        if (cstr_eq(clip_name, "Drive_Dozer")) return kClipDriveDozer;
+        if (cstr_eq(clip_name, "Drive")) return kClipDriveDefault;
+    }
+    return kClipDriveDefault;
+}
+
 inline void fill_foot_pedal_ik(
     DtIkTarget& ik,
     const Vec3& rest_foot_s,
     const Vec3& pedal_s,
-    float ik_weight = 1.0f) {
+    float ik_weight = 1.0f,
+    const Vec3* knee_pole_s = nullptr) {
     init_ik_defaults(ik);
     ik.rest_anchor[0] = rest_foot_s.x; ik.rest_anchor[1] = rest_foot_s.y; ik.rest_anchor[2] = rest_foot_s.z;
     ik.target_pos[0]  = pedal_s.x;     ik.target_pos[1]  = pedal_s.y;     ik.target_pos[2]  = pedal_s.z;
     ik.grip_style_flag = 1u;
     ik.ik_weight = clampf(ik_weight, 0.0f, 1.0f);
+    if (knee_pole_s && length_sq(*knee_pole_s) > 1e-6f) {
+        const Vec3 kp = normalize_or(*knee_pole_s, {0.0f, 0.0f, 1.0f});
+        ik.elbow_pole_dir[0] = kp.x;
+        ik.elbow_pole_dir[1] = kp.y;
+        ik.elbow_pole_dir[2] = kp.z;
+        ik.elbow_pole_weight = 0.65f;
+    }
     ik.force_enable = 1u;
 }
 
-/* Populate Dirt Town's exact DtSeatPoseOut for any Vehicle Framework built-in vehicle.
- * Verified right-handed det([r0, r1, fwd]) == +1, Hips-compensated seat origin, valid clip,
- * and seat-local float DtIkTarget hand/foot contacts matching the physical QH4M meshes. */
+/* Populate Dirt Town's exact DtSeatPoseOut for any Vehicle Framework vehicle.
+ * Drives IK directly from SeatDef::ik when configured; falls back to legacy S70/Buggy/TX240
+ * lookup when !seat.ik.configured for backwards compatibility. */
 inline void build_vehicle_seat_pose(
     const VehicleInstance& v,
     const VehicleBlueprint& bp,
@@ -216,20 +234,25 @@ inline void build_vehicle_seat_pose(
     out.fwd[0] = vf.x; out.fwd[1] = vf.y; out.fwd[2] = vf.z; out.fwd[3] = 0.0f;
     out.r3[3]  = 1.0f;
 
+    const SeatDef* seat_def = (seat_idx >= 0 && static_cast<uint32_t>(seat_idx) < bp.arrangement.seat_count)
+        ? &bp.arrangement.seats[seat_idx] : nullptr;
+    const bool use_declarative_ik = (seat_def != nullptr && seat_def->ik.configured);
+
     const bool is_buggy    = cstr_eq(bp.id, "dt_buggy_maverick");
     const bool is_skid     = cstr_eq(bp.id, "dt_skidsteer_compact");
     const bool is_trencher = cstr_eq(bp.id, "dt_trencher_tx240");
-    const ClipSeatAnchors& clip = is_buggy ? kClipDriveTruck
-                                : (is_skid ? kClipDriveExcavator
-                                : (is_trencher ? kClipDriveDozer : kClipDriveDefault));
+    const ClipSeatAnchors& clip = use_declarative_ik
+        ? resolve_seat_clip_anchors(seat_def->ik.anim_clip)
+        : (is_buggy ? kClipDriveTruck
+          : (is_skid ? kClipDriveExcavator
+          : (is_trencher ? kClipDriveDozer : kClipDriveDefault)));
 
-    // Desired Hips position in vehicle space (tracks air-ride cab_seat heave on S70 automatically).
+    // Desired Hips position in vehicle space (tracks air-ride cab_seat heave & elevating cab automatically).
     Vec3 desired_hips_v{0.0f, 0.70f, 0.0f};
-    if (seat_idx >= 0 && static_cast<uint32_t>(seat_idx) < bp.arrangement.seat_count) {
-        const auto& sd = bp.arrangement.seats[seat_idx];
-        desired_hips_v = (sd.parent_part_idx >= 0)
-            ? v.pose.point_in_vehicle_space(static_cast<uint32_t>(sd.parent_part_idx), sd.local_pos)
-            : sd.local_pos;
+    if (seat_def != nullptr) {
+        desired_hips_v = (seat_def->parent_part_idx >= 0)
+            ? v.pose.point_in_vehicle_space(static_cast<uint32_t>(seat_def->parent_part_idx), seat_def->local_pos)
+            : seat_def->local_pos;
     }
 
     // Compensate for clip frame-0 Hips offset so pelvis sits flush on the cushion and crown clears the roof.
@@ -248,9 +271,71 @@ inline void build_vehicle_seat_pose(
     Vec3 bar_ax_l{0.0f, 1.0f, 0.0f}, bar_ax_r{0.0f, 1.0f, 0.0f};
     Vec3 back_l{0.0f, 0.0f, -1.0f},  back_r{0.0f, 0.0f, -1.0f};
     Vec3 pole_l{ 0.65f, -0.50f, -0.56f}, pole_r{-0.65f, -0.50f, -0.56f};
+    const Vec3* knee_pole_l_ptr = nullptr;
+    const Vec3* knee_pole_r_ptr = nullptr;
     float grip_rad = 0.020f;
 
-    if (is_buggy && bp.arrangement.part_count > 3u) {
+    if (use_declarative_ik) {
+        const auto& ik = seat_def->ik;
+        const uint32_t pcount = bp.arrangement.part_count;
+        if (ik.steering_wheel_part != 0xFFu && ik.steering_wheel_part < pcount) {
+            const Vec3 wheel_axis = normalize_or(ik.steering_wheel_axis, {0.0f, 0.0f, -1.0f});
+            const float hand_turn = clampf(v.controls.steer * -1.45f, -0.85f, 0.85f);
+            const Quat q_hand = quat_from_axis_angle(wheel_axis, hand_turn);
+            const Vec3 pivot_w = v.pose.model_space[ik.steering_wheel_part].pos;
+            const float sw_r = (isfinite_f(ik.steering_wheel_radius) && ik.steering_wheel_radius > 0.02f)
+                ? ik.steering_wheel_radius : 0.18f;
+            const Vec3 l_off = (length_sq(ik.left_hand_offset) > 1e-6f)
+                ? ik.left_hand_offset : Vec3{ sw_r, 0.0f, 0.0f};
+            const Vec3 r_off = (length_sq(ik.right_hand_offset) > 1e-6f)
+                ? ik.right_hand_offset : Vec3{-sw_r, 0.0f, 0.0f};
+            lh_v = pivot_w + quat_rotate(q_hand, l_off);
+            rh_v = pivot_w + quat_rotate(q_hand, r_off);
+            Vec3 tang0 = normalize_or(cross(Vec3{1.0f, 0.0f, 0.0f}, wheel_axis), Vec3{0.0f, 1.0f, 0.0f});
+            if (tang0.y < 0.0f) tang0 = tang0 * -1.0f;
+            bar_ax_l = normalize_or(quat_rotate(q_hand, tang0), {0.0f, 1.0f, 0.0f});
+            bar_ax_r = bar_ax_l;
+            grip_rad = (isfinite_f(ik.grip_radius_m) && ik.grip_radius_m > 0.004f) ? ik.grip_radius_m : 0.018f;
+        } else {
+            if (ik.left_hand_part != 0xFFu && ik.left_hand_part < pcount) {
+                lh_v = v.pose.point_in_vehicle_space(ik.left_hand_part, ik.left_hand_offset);
+                bar_ax_l = normalize_or(v.pose.dir_in_vehicle_space(ik.left_hand_part, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
+            } else if (length_sq(ik.left_hand_offset) > 1e-6f) {
+                lh_v = ik.left_hand_offset;
+            }
+            if (ik.right_hand_part != 0xFFu && ik.right_hand_part < pcount) {
+                rh_v = v.pose.point_in_vehicle_space(ik.right_hand_part, ik.right_hand_offset);
+                bar_ax_r = normalize_or(v.pose.dir_in_vehicle_space(ik.right_hand_part, {0.0f, 1.0f, 0.0f}), {0.0f, 1.0f, 0.0f});
+            } else if (length_sq(ik.right_hand_offset) > 1e-6f) {
+                rh_v = ik.right_hand_offset;
+            }
+            grip_rad = (isfinite_f(ik.grip_radius_m) && ik.grip_radius_m > 0.004f) ? ik.grip_radius_m : 0.020f;
+        }
+
+        back_l = (length_sq(ik.grip_back_l) > 1e-6f)
+            ? normalize_or(ik.grip_back_l, back_l)
+            : normalize_or((seat_origin_v + clip.left_shoulder) - lh_v, {0.25f, 0.0f, -0.96f});
+        back_r = (length_sq(ik.grip_back_r) > 1e-6f)
+            ? normalize_or(ik.grip_back_r, back_r)
+            : normalize_or((seat_origin_v + clip.right_shoulder) - rh_v, {-0.25f, 0.0f, -0.96f});
+        if (length_sq(ik.elbow_pole_l) > 1e-6f) pole_l = normalize_or(ik.elbow_pole_l, pole_l);
+        if (length_sq(ik.elbow_pole_r) > 1e-6f) pole_r = normalize_or(ik.elbow_pole_r, pole_r);
+
+        if (ik.left_foot_part != 0xFFu && ik.left_foot_part < pcount) {
+            lf_v = v.pose.point_in_vehicle_space(ik.left_foot_part, ik.left_foot_offset);
+        } else if (length_sq(ik.left_foot_offset) > 1e-6f) {
+            lf_v = ik.left_foot_offset;
+            lf_v.z -= clampf(v.controls.brake, 0.0f, 1.0f) * 0.04f;
+        }
+        if (ik.right_foot_part != 0xFFu && ik.right_foot_part < pcount) {
+            rf_v = v.pose.point_in_vehicle_space(ik.right_foot_part, ik.right_foot_offset);
+        } else if (length_sq(ik.right_foot_offset) > 1e-6f) {
+            rf_v = ik.right_foot_offset;
+            rf_v.z += clampf(v.controls.throttle, 0.0f, 1.0f) * 0.05f;
+        }
+        if (length_sq(ik.knee_pole_l) > 1e-6f) knee_pole_l_ptr = &ik.knee_pole_l;
+        if (length_sq(ik.knee_pole_r) > 1e-6f) knee_pole_r_ptr = &ik.knee_pole_r;
+    } else if (is_buggy && bp.arrangement.part_count > 3u) {
         // Baja Buggy steering wheel (part 3, pivot {0, 0.775, 0.320}, axis {0, -0.379, -0.925}).
         // Clamp hand follow angle to +/-0.85 rad (~49 deg) so 9-and-3 hands track turns naturally
         // without overstretching shoulders at full +/-2.5 rad wheel lock.
@@ -301,8 +386,8 @@ inline void build_vehicle_seat_pose(
 
     fill_hand_grip_ik(out.left_hand,  lh_v - seat_origin_v, bar_ax_l, back_l, pole_l, grip_rad, 1.0f);
     fill_hand_grip_ik(out.right_hand, rh_v - seat_origin_v, bar_ax_r, back_r, pole_r, grip_rad, 1.0f);
-    fill_foot_pedal_ik(out.left_foot,  clip.left_foot,  lf_v - seat_origin_v, 1.0f);
-    fill_foot_pedal_ik(out.right_foot, clip.right_foot, rf_v - seat_origin_v, 1.0f);
+    fill_foot_pedal_ik(out.left_foot,  clip.left_foot,  lf_v - seat_origin_v, 1.0f, knee_pole_l_ptr);
+    fill_foot_pedal_ik(out.right_foot, clip.right_foot, rf_v - seat_origin_v, 1.0f, knee_pole_r_ptr);
 
     out.seat_pelvis_offset[0] = clip.hips.x;
     out.seat_pelvis_offset[1] = clip.hips.y;

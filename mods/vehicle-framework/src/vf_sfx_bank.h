@@ -40,24 +40,24 @@ inline constexpr DtEngineVoiceConfig kSkidSteerDieselI4Config = {
 };
 
 inline constexpr DtEngineVoiceConfig kTx240DieselI6Config = {
-    850.0f,   /* idle_rpm */
-    1480.0f,  /* mid_anchor_rpm */
-    2120.0f,  /* high_anchor_rpm */
+    820.0f,   /* idle_rpm */
+    1420.0f,  /* mid_anchor_rpm */
+    2050.0f,  /* high_anchor_rpm */
     2200.0f,  /* redline_rpm (unified with TX240 blueprint & cab tachometer) */
     240.0f,   /* crank_rpm */
-    1780.0f,  /* engage_rpm (throaty 1,780..2,200 RPM working diesel governor!) */
+    1520.0f,  /* engage_rpm (muscular mid-range working diesel rumble leaving ~650 RPM load band) */
     2150.0f,  /* shift_rpm */
     2.85f,    /* top_speed_mps (TX240 v2 crawler Travel range max speed) */
-    22.0f,    /* max_boost_psi */
-    4.2f,     /* turbo_spool_rate */
-    5.2f,     /* spool_up_rate */
-    3.6f,     /* engine_brake_rate */
+    24.0f,    /* max_boost_psi */
+    3.4f,     /* turbo_spool_rate */
+    3.6f,     /* spool_up_rate */
+    2.8f,     /* engine_brake_rate */
     DT_ENG_DT_HYDROSTATIC,
-    3u,
+    2u,       /* num_gears = 2 so HydrostaticGovernor (gear 1/2) activates rev_limiter_pop governor bark */
     {2.85f, 1.47f, 1.00f, 0.0f, 0.0f, 0.0f},
     0.92f,    /* shift_up_frac */
     0.04f,    /* shift_cut_s */
-    440.0f,   /* load_rpm_surge (pushes working diesel to full 2,200 RPM roar under cut/hyd load) */
+    580.0f,   /* load_rpm_surge (unmistakable governor roar up to 2,200 RPM under clay/rock/tree cut load) */
     1u,       /* has_cvt -> twin-pump hydrostatic whine layer (cvt_belt_ext/cab.wav) */
     1u,       /* has_turbo */
     DT_ENG_CONTACT_STEEL_TRACKS,
@@ -113,14 +113,14 @@ inline constexpr VfSfxCueDesc kBuggySfxCues[kBuggySfxCount] = {
 
 inline constexpr uint32_t kTx240SfxCount = 14u;
 inline constexpr VfSfxCueDesc kTx240SfxCues[kTx240SfxCount] = {
-    {"chain_spin_idle",     "assets/audio/sfx/tx240/chain_spin_idle_loop.wav",     "boom_assembly",      { 0.000f, -0.350f, -1.800f}, 0.44f, 2.5f, 42.0f, 1u},
-    {"chain_dig_earth",     "assets/audio/sfx/tx240/chain_dig_earth_loop.wav",     "boom_assembly",      { 0.000f, -0.580f, -2.950f}, 0.58f, 3.0f, 56.0f, 1u},
+    {"chain_spin_idle",     "assets/audio/sfx/tx240/chain_spin_idle_loop.wav",     "boom_assembly",      { 0.000f,  0.000f, -1.950f}, 0.44f, 2.5f, 42.0f, 1u},
+    {"chain_dig_earth",     "assets/audio/sfx/tx240/chain_dig_earth_loop.wav",     "boom_assembly",      { 0.000f, -0.100f, -3.100f}, 0.58f, 3.0f, 56.0f, 1u},
     {"chain_clutch_engage", "assets/audio/sfx/tx240/chain_clutch_engage.wav",      "boom_head_sprocket", { 0.000f,  0.000f,  0.000f}, 0.80f, 2.5f, 42.0f, 0u},
-    {"conveyor_belt",       "assets/audio/sfx/tx240/conveyor_belt_loop.wav",       "conveyor_frame",     { 0.000f,  0.120f,  0.000f}, 0.42f, 2.5f, 38.0f, 1u},
-    {"hyd_boom_raise",      "assets/audio/sfx/tx240/hyd_boom_raise_loop.wav",      "lift_cyl_barrel_l",  { 0.000f, -0.120f, -0.550f}, 0.42f, 2.0f, 30.0f, 1u},
-    {"hyd_boom_lower",      "assets/audio/sfx/tx240/hyd_boom_lower_loop.wav",      "lift_cyl_barrel_l",  { 0.000f, -0.120f, -0.550f}, 0.36f, 2.0f, 26.0f, 1u},
+    {"conveyor_belt",       "assets/audio/sfx/tx240/conveyor_belt_loop.wav",       "conveyor_frame",     { 0.000f,  0.340f,  0.000f}, 0.42f, 2.5f, 38.0f, 1u},
+    {"hyd_boom_raise",      "assets/audio/sfx/tx240/hyd_boom_raise_loop.wav",      "lift_cyl_barrel_l",  { 0.000f, -0.150f, -0.550f}, 0.42f, 2.0f, 30.0f, 1u},
+    {"hyd_boom_lower",      "assets/audio/sfx/tx240/hyd_boom_lower_loop.wav",      "lift_cyl_barrel_l",  { 0.000f, -0.150f, -0.550f}, 0.36f, 2.0f, 26.0f, 1u},
     {"hyd_relief_stall",    "assets/audio/sfx/tx240/hyd_relief_stall_loop.wav",    "chassis",            {-0.620f,  1.920f, -1.290f}, 0.48f, 2.5f, 34.0f, 1u},
-    {"boom_ground_thud",    "assets/audio/sfx/tx240/boom_ground_thud.wav",         "boom_assembly",      { 0.000f, -0.650f, -3.400f}, 0.88f, 3.5f, 62.0f, 0u},
+    {"boom_ground_thud",    "assets/audio/sfx/tx240/boom_ground_thud.wav",         "boom_assembly",      { 0.000f, -0.150f, -3.650f}, 0.88f, 3.5f, 62.0f, 0u},
     {"cab_door_open",       "assets/audio/sfx/tx240/cab_door_open.wav",            "cab_door",           { 0.000f,  0.000f, -0.550f}, 0.65f, 1.5f, 18.0f, 0u},
     {"cab_door_close",      "assets/audio/sfx/tx240/cab_door_close.wav",           "cab_door",           { 0.000f,  0.000f, -0.550f}, 0.72f, 1.5f, 20.0f, 0u},
     {"safety_lock_latch",   "assets/audio/sfx/tx240/safety_lock_latch.wav",        "safety_lock_bar",    { 0.000f,  0.000f,  0.200f}, 0.58f, 1.0f, 12.0f, 0u},
@@ -149,6 +149,10 @@ struct VfPackAudioConfig {
     char vehicle_id[32];
     char engine_profile_id[32];
     char engine_bank_dir[128];
+    char engine_emitter_part[32];
+    float engine_emitter_offset_m[3];
+    uint8_t has_engine_emitter_part;
+    uint8_t has_engine_emitter_offset;
     DtEngineVoiceConfig engine_cfg;
     uint8_t has_engine_cfg;
     uint8_t contact_kind;
@@ -327,6 +331,34 @@ inline bool parse_pack_audio_toml(const char* text, size_t len, VfPackAudioConfi
                             out.engine_cfg.has_cvt = (vb < e && *vb == 't') ? 1u : 0u; out.has_engine_cfg = 1u;
                         } else if (detail_toml::key_eq(p, ke, "has_turbo")) {
                             out.engine_cfg.has_turbo = (vb < e && *vb == 't') ? 1u : 0u; out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "drivetrain_kind")) {
+                            char dt_buf[32]{};
+                            if (detail_toml::parse_quoted_str(vb, e, dt_buf, sizeof(dt_buf))) {
+                                if (cstr_eq(dt_buf, "DT_ENG_DT_HYDROSTATIC") || cstr_eq(dt_buf, "hydrostatic")) {
+                                    out.engine_cfg.drivetrain_kind = DT_ENG_DT_HYDROSTATIC;
+                                    out.has_engine_cfg = 1u;
+                                } else if (cstr_eq(dt_buf, "DT_ENG_DT_CVT") || cstr_eq(dt_buf, "cvt")) {
+                                    out.engine_cfg.drivetrain_kind = DT_ENG_DT_CVT;
+                                    out.has_engine_cfg = 1u;
+                                } else if (cstr_eq(dt_buf, "DT_ENG_DT_POWERSHIFT") || cstr_eq(dt_buf, "DT_ENG_DT_MANUAL")
+                                           || cstr_eq(dt_buf, "DT_ENG_DT_AUTO") || cstr_eq(dt_buf, "powershift")
+                                           || cstr_eq(dt_buf, "manual") || cstr_eq(dt_buf, "auto")) {
+                                    out.engine_cfg.drivetrain_kind = DT_ENG_DT_POWERSHIFT;
+                                    out.has_engine_cfg = 1u;
+                                }
+                            }
+                        } else if (detail_toml::key_eq(p, ke, "num_gears") && detail_toml::parse_float_lit(vb, e, fv)) {
+                            const uint32_t ng = static_cast<uint32_t>(clampf(fv, 1.0f, 6.0f) + 0.5f);
+                            out.engine_cfg.num_gears = ng;
+                            out.has_engine_cfg = 1u;
+                        } else if (detail_toml::key_eq(p, ke, "emitter_part")) {
+                            if (detail_toml::parse_quoted_str(vb, e, out.engine_emitter_part, sizeof(out.engine_emitter_part))) {
+                                out.has_engine_emitter_part = 1u;
+                            }
+                        } else if (detail_toml::key_eq(p, ke, "emitter_offset_m")) {
+                            if (detail_toml::parse_vec3_lit(vb, e, out.engine_emitter_offset_m)) {
+                                out.has_engine_emitter_offset = 1u;
+                            }
                         } else if (detail_toml::key_eq(p, ke, "contact_kind")) {
                             char ck_buf[24]{};
                             if (detail_toml::parse_quoted_str(vb, e, ck_buf, sizeof(ck_buf))) {
@@ -367,7 +399,8 @@ inline bool parse_pack_audio_toml(const char* text, size_t len, VfPackAudioConfi
         }
         pos = (line_end < len) ? (line_end + 1u) : len;
     }
-    return out.vehicle_id[0] != '\0' || out.engine_profile_id[0] != '\0' || out.sfx_count > 0u;
+    return out.vehicle_id[0] != '\0' || out.engine_profile_id[0] != '\0'
+        || out.has_engine_cfg != 0u || out.sfx_count > 0u;
 }
 
 } // namespace dt_vf

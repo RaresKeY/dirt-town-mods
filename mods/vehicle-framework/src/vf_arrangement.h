@@ -77,6 +77,30 @@ struct PartDef {
     Vec3 rest_scale;
 };
 
+struct SeatIkDef {
+    char anim_clip[32]{};
+    uint8_t left_hand_part = 0xFFu;
+    uint8_t right_hand_part = 0xFFu;
+    uint8_t left_foot_part = 0xFFu;
+    uint8_t right_foot_part = 0xFFu;
+    uint8_t steering_wheel_part = 0xFFu;
+    Vec3 left_hand_offset{};
+    Vec3 right_hand_offset{};
+    Vec3 left_foot_offset{};
+    Vec3 right_foot_offset{};
+    Vec3 steering_wheel_axis{0.0f, 0.0f, 1.0f};
+    float steering_wheel_radius = 0.18f;
+    Vec3 elbow_pole_l{};
+    Vec3 elbow_pole_r{};
+    Vec3 knee_pole_l{};
+    Vec3 knee_pole_r{};
+    bool configured = false;
+    // Optional explicit grip-back & bar-radius overrides (zero = derive from shoulder vector / default radius)
+    Vec3 grip_back_l{};
+    Vec3 grip_back_r{};
+    float grip_radius_m = 0.0f;
+};
+
 struct SeatDef {
     char name[24];
     int32_t parent_part_idx;
@@ -86,6 +110,7 @@ struct SeatDef {
     uint8_t hide_avatar_in_cab;
     uint8_t hide_head_only_in_cab;
     uint8_t pad;
+    SeatIkDef ik{};
 };
 
 struct CameraRigDef {
@@ -97,6 +122,109 @@ struct CameraRigDef {
     float chase_height_m;
     uint8_t is_cab;
     uint8_t pad[3];
+    float max_look_yaw_rad = 0.0f;    /* 0 = use default look yaw clamp; e.g. TX240 sets 2.5307 rad (145 deg) */
+    float work_yaw_offset_rad = 0.0f; /* Optional yaw offset for mounted work cameras (e.g. TX240 trench_work) */
+    bool apply_seat_heave = false;    /* Apply air-ride cab seat vertical heave to eye position */
+    bool is_rear_cam = false;         /* Rear-facing mounted camera (+pi yaw flip) */
+};
+using CameraDef = CameraRigDef;
+
+// Declarative vehicle capabilities & subsystem metadata (POD, zero-safe defaults for .bss / clear_blueprint).
+enum VehicleCapBits : uint32_t {
+    kCapNone          = 0u,
+    kCapCabDoor       = 1u << 0,
+    kCapBicsInterlock = 1u << 1,
+    kCapWiper         = 1u << 2,
+    kCapAirRideSeat   = 1u << 3,
+    kCapCabLift       = 1u << 4,
+    kCapSpeedRanges   = 1u << 5,
+    kCapTyrePressure  = 1u << 6,
+    kCapBoomFloat     = 1u << 7,
+    kCapDepthHold     = 1u << 8,
+    kCapAutoLevel     = 1u << 9,
+    kCapQuickAttach   = 1u << 10,
+    kCapRoofLightbar  = 1u << 11,
+    kCapWinch         = 1u << 12,
+    kCapExcavation    = 1u << 13,
+    kCapTreeFelling   = 1u << 14,
+    kCapCabDisplays   = 1u << 15,
+    kCapAckermann     = 1u << 16,
+    kCapSmartCreep    = 1u << 17,
+    kCapAutoGearSfx   = 1u << 18,
+    kCapSuspSfx       = 1u << 19,
+    kCapBeacon        = 1u << 20,
+};
+
+struct VehicleMetaDef {
+    char short_title[28]{};
+    char pack_slug[32]{};
+    char audio_toml_rel[64]{};
+    uint32_t cap_flags = 0u;
+
+    bool has_cap(uint32_t bit) const { return (cap_flags & bit) != 0u; }
+};
+
+struct SpeedRangeConfig {
+    uint8_t count = 0u;
+    uint8_t default_idx = 0u;
+    float scales[3]{1.0f, 1.0f, 1.0f};
+    float smart_creep_min_scale = 1.0f;
+    float smart_creep_load_start = 0.35f;
+    float pivot_range_bias = 0.15f;
+    float pivot_range_min = 0.45f;
+
+    float scale_for(uint8_t idx) const {
+        if (count == 0u) return 1.0f;
+        const uint8_t lim = (count > 3u) ? 3u : count;
+        const uint8_t clamped = (idx < lim) ? idx : ((default_idx < lim) ? default_idx : 0u);
+        const float s = scales[clamped];
+        return (isfinite_f(s) && s > 0.0f) ? s : 1.0f;
+    }
+};
+
+struct CabLiftDef {
+    bool enabled = false;
+    uint8_t cab_part_idx = 0xFFu;
+    float max_elev_m = 0.0f;
+    float rate_mps = 0.45f;
+    float hyd_load_weight = 0.25f;
+    bool require_interlock_clear = true;
+};
+
+struct PowertrainAudioProfile {
+    float idle_rpm = 0.0f;
+    float engage_rpm = 0.0f;
+    float redline_rpm = 0.0f;
+    float load_rpm_surge = 0.0f;
+    float max_boost_psi = 22.0f;
+    float steer_throttle_weight = 0.0f;
+    float hyd_throttle_weight = 0.65f;
+    float tool_throttle_weight = 0.85f;
+    uint8_t virtual_gear_count = 0u;
+    float virtual_gear_speeds_mps[4]{};
+    bool has_bov = false;
+};
+
+struct CoaxialCylinderDef {
+    uint8_t anchor_a_part = 0u;
+    Vec3 anchor_a_local{};
+    uint8_t anchor_b_part = 0u;
+    Vec3 anchor_b_local{};
+    uint8_t barrel_part_idx = 0xFFu;
+    uint8_t rod_part_idx = 0xFFu;
+    Vec3 rod_base_local{};
+    float axis_sign = 1.0f;
+    float barrel_len_m = 1.0f;
+    float rod_len_m = 1.0f;
+};
+
+struct CabDisplayPanelDef {
+    uint8_t parent_part_idx = 0xFFu;
+    float redline_rpm = 2600.0f;
+    bool has_right_digital = false;
+    bool has_left_analog = false;
+    Vec3 right_origin{}, right_right{}, right_up{}, right_fwd{};
+    Vec3 left_origin{}, left_right{}, left_up{}, left_fwd{};
 };
 
 struct ArrangementDef {
@@ -163,10 +291,13 @@ struct ArrangementDef {
         s.hide_avatar_in_cab = hide_cab ? 1u : 0u;
         s.hide_head_only_in_cab = hide_head_only ? 1u : 0u;
         s.pad = 0u;
+        s.ik = SeatIkDef{};
         return true;
     }
 
-    bool add_camera(const char* name, int32_t parent_part, Vec3 pos, float fov, float chase_d, float chase_h, bool is_cab) {
+    bool add_camera(const char* name, int32_t parent_part, Vec3 pos, float fov, float chase_d, float chase_h, bool is_cab,
+                    float max_look_yaw_rad = 0.0f, float work_yaw_offset_rad = 0.0f,
+                    bool apply_seat_heave = false, bool is_rear_cam = false) {
         if (camera_count >= kMaxCamerasPerVehicle) return false;
         if (parent_part < 0 || static_cast<uint32_t>(parent_part) >= part_count) return false;
         auto& c = cameras[camera_count++];
@@ -177,6 +308,13 @@ struct ArrangementDef {
         c.chase_dist_m = chase_d;
         c.chase_height_m = chase_h;
         c.is_cab = is_cab ? 1u : 0u;
+        c.pad[0] = 0u;
+        c.pad[1] = 0u;
+        c.pad[2] = 0u;
+        c.max_look_yaw_rad = max_look_yaw_rad;
+        c.work_yaw_offset_rad = work_yaw_offset_rad;
+        c.apply_seat_heave = apply_seat_heave;
+        c.is_rear_cam = is_rear_cam;
         return true;
     }
 
@@ -195,6 +333,14 @@ struct ArrangementDef {
         for (uint32_t i = 0; i < seat_count; ++i) {
             if (seats[i].parent_part_idx < 0 || static_cast<uint32_t>(seats[i].parent_part_idx) >= part_count)
                 return false;
+            if (seats[i].ik.configured) {
+                const auto& ik = seats[i].ik;
+                if (ik.left_hand_part != 0xFFu && ik.left_hand_part >= part_count) return false;
+                if (ik.right_hand_part != 0xFFu && ik.right_hand_part >= part_count) return false;
+                if (ik.left_foot_part != 0xFFu && ik.left_foot_part >= part_count) return false;
+                if (ik.right_foot_part != 0xFFu && ik.right_foot_part >= part_count) return false;
+                if (ik.steering_wheel_part != 0xFFu && ik.steering_wheel_part >= part_count) return false;
+            }
         }
         for (uint32_t i = 0; i < camera_count; ++i) {
             if (cameras[i].parent_part_idx < 0 || static_cast<uint32_t>(cameras[i].parent_part_idx) >= part_count)

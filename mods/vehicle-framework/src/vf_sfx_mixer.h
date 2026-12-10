@@ -324,6 +324,14 @@ enum SfxBankLoadState : uint32_t {
     kSfxFailed   = 3u,
 };
 
+struct RuntimeSfxCue {
+    char emitter_part[32]{};
+    float emitter_offset_m[3]{0.0f, 0.0f, 0.0f};
+    float gain = 1.0f;
+    float min_dist_m = 2.0f;
+    float max_dist_m = 30.0f;
+};
+
 struct VehicleSfxMixer {
     static constexpr uint32_t kMaxOneShots = 10u;
     // Calibrates the -23 LUFS authored mono SFX cues for mono-to-stereo (+3 dB) upmix
@@ -355,72 +363,128 @@ struct VehicleSfxMixer {
     float tx240_gain_ovr[dt_vf::kTx240SfxCount]{};
     float tx240_min_d_ovr[dt_vf::kTx240SfxCount]{};
     float tx240_max_d_ovr[dt_vf::kTx240SfxCount]{};
+    RuntimeSfxCue skid_cues[dt_vf::kSkidSteerSfxCount]{};
+    RuntimeSfxCue buggy_cues[dt_vf::kBuggySfxCount]{};
+    RuntimeSfxCue tx240_cues[dt_vf::kTx240SfxCount]{};
+    uint32_t skid_cue_gen = 0u;
+    uint32_t buggy_cue_gen = 0u;
+    uint32_t tx240_cue_gen = 0u;
     bool cue_ovr_init = false;
     bool skid_loaded = false;
     bool buggy_loaded = false;
     bool tx240_loaded = false;
 
-    void ensure_cue_defaults() {
-        if (cue_ovr_init) return;
-        cue_ovr_init = true;
-        for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
-            skid_gain_ovr[i]  = dt_vf::kSkidSteerSfxCues[i].gain;
-            skid_min_d_ovr[i] = dt_vf::kSkidSteerSfxCues[i].min_dist_m;
-            skid_max_d_ovr[i] = dt_vf::kSkidSteerSfxCues[i].max_dist_m;
-        }
-        for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
-            buggy_gain_ovr[i]  = dt_vf::kBuggySfxCues[i].gain;
-            buggy_min_d_ovr[i] = dt_vf::kBuggySfxCues[i].min_dist_m;
-            buggy_max_d_ovr[i] = dt_vf::kBuggySfxCues[i].max_dist_m;
-        }
-        for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
-            tx240_gain_ovr[i]  = dt_vf::kTx240SfxCues[i].gain;
-            tx240_min_d_ovr[i] = dt_vf::kTx240SfxCues[i].min_dist_m;
-            tx240_max_d_ovr[i] = dt_vf::kTx240SfxCues[i].max_dist_m;
+    template <uint32_t N>
+    static void init_pack_sfx_defaults(
+        const dt_vf::VfSfxCueDesc (&defs)[N],
+        RuntimeSfxCue (&rt)[N],
+        float (&gain_ovr)[N],
+        float (&min_d_ovr)[N],
+        float (&max_d_ovr)[N]
+    ) {
+        for (uint32_t i = 0u; i < N; ++i) {
+            dt_vf::cstr_copy(rt[i].emitter_part, sizeof(rt[i].emitter_part),
+                             defs[i].emitter_part ? defs[i].emitter_part : "");
+            rt[i].emitter_offset_m[0] = defs[i].emitter_offset_m[0];
+            rt[i].emitter_offset_m[1] = defs[i].emitter_offset_m[1];
+            rt[i].emitter_offset_m[2] = defs[i].emitter_offset_m[2];
+            rt[i].gain = defs[i].gain;
+            rt[i].min_dist_m = defs[i].min_dist_m;
+            rt[i].max_dist_m = defs[i].max_dist_m;
+            gain_ovr[i] = defs[i].gain;
+            min_d_ovr[i] = defs[i].min_dist_m;
+            max_d_ovr[i] = defs[i].max_dist_m;
         }
     }
 
-    /* Apply runtime gain & distance attenuation overrides parsed from tx240_audio.toml. */
-    void apply_tx240_toml_config(const dt_vf::VfPackAudioConfig& cfg) {
-        ensure_cue_defaults();
+    /* Shared generic helper applying gain, distance, emitter_part, and emitter_offset_m TOML overrides. */
+    template <uint32_t N>
+    static void apply_pack_sfx_overrides(
+        const dt_vf::VfSfxCueDesc (&defs)[N],
+        const dt_vf::VfPackAudioConfig& cfg,
+        RuntimeSfxCue (&rt)[N],
+        float (&gain_ovr)[N],
+        float (&min_d_ovr)[N],
+        float (&max_d_ovr)[N],
+        uint32_t& io_gen
+    ) {
         for (uint32_t oi = 0u; oi < cfg.sfx_count && oi < dt_vf::VfPackAudioConfig::kMaxSfxOverrides; ++oi) {
             const auto& ov = cfg.sfx[oi];
-            for (uint32_t i = 0u; i < dt_vf::kTx240SfxCount; ++i) {
-                if (dt_vf::cstr_eq(ov.id, dt_vf::kTx240SfxCues[i].id)) {
-                    if (ov.has_gain) tx240_gain_ovr[i] = ov.gain;
-                    if (ov.has_min_dist) tx240_min_d_ovr[i] = ov.min_dist_m;
-                    if (ov.has_max_dist) tx240_max_d_ovr[i] = ov.max_dist_m;
+            for (uint32_t i = 0u; i < N; ++i) {
+                if (dt_vf::cstr_eq(ov.id, defs[i].id)) {
+                    if (ov.has_gain) {
+                        rt[i].gain = ov.gain;
+                        gain_ovr[i] = ov.gain;
+                    }
+                    if (ov.has_min_dist) {
+                        rt[i].min_dist_m = ov.min_dist_m;
+                        min_d_ovr[i] = ov.min_dist_m;
+                    }
+                    if (ov.has_max_dist) {
+                        rt[i].max_dist_m = ov.max_dist_m;
+                        max_d_ovr[i] = ov.max_dist_m;
+                    }
+                    if (ov.has_emitter_part && ov.emitter_part[0] != '\0') {
+                        dt_vf::cstr_copy(rt[i].emitter_part, sizeof(rt[i].emitter_part), ov.emitter_part);
+                    }
+                    if (ov.has_emitter_offset) {
+                        rt[i].emitter_offset_m[0] = ov.emitter_offset_m[0];
+                        rt[i].emitter_offset_m[1] = ov.emitter_offset_m[1];
+                        rt[i].emitter_offset_m[2] = ov.emitter_offset_m[2];
+                    }
                     break;
                 }
             }
         }
+        ++io_gen;
     }
 
-    /* Apply runtime gain & distance attenuation overrides parsed from pack *_audio.toml. */
-    void apply_toml_config(bool is_skid, const dt_vf::VfPackAudioConfig& cfg) {
+    void ensure_cue_defaults() {
+        if (cue_ovr_init) return;
+        cue_ovr_init = true;
+        init_pack_sfx_defaults(dt_vf::kSkidSteerSfxCues, skid_cues, skid_gain_ovr, skid_min_d_ovr, skid_max_d_ovr);
+        init_pack_sfx_defaults(dt_vf::kBuggySfxCues, buggy_cues, buggy_gain_ovr, buggy_min_d_ovr, buggy_max_d_ovr);
+        init_pack_sfx_defaults(dt_vf::kTx240SfxCues, tx240_cues, tx240_gain_ovr, tx240_min_d_ovr, tx240_max_d_ovr);
+    }
+
+    const RuntimeSfxCue& skid_cue(uint32_t idx) {
         ensure_cue_defaults();
-        for (uint32_t oi = 0u; oi < cfg.sfx_count && oi < dt_vf::VfPackAudioConfig::kMaxSfxOverrides; ++oi) {
-            const auto& ov = cfg.sfx[oi];
-            if (is_skid) {
-                for (uint32_t i = 0u; i < dt_vf::kSkidSteerSfxCount; ++i) {
-                    if (dt_vf::cstr_eq(ov.id, dt_vf::kSkidSteerSfxCues[i].id)) {
-                        if (ov.has_gain) skid_gain_ovr[i] = ov.gain;
-                        if (ov.has_min_dist) skid_min_d_ovr[i] = ov.min_dist_m;
-                        if (ov.has_max_dist) skid_max_d_ovr[i] = ov.max_dist_m;
-                        break;
-                    }
-                }
-            } else {
-                for (uint32_t i = 0u; i < dt_vf::kBuggySfxCount; ++i) {
-                    if (dt_vf::cstr_eq(ov.id, dt_vf::kBuggySfxCues[i].id)) {
-                        if (ov.has_gain) buggy_gain_ovr[i] = ov.gain;
-                        if (ov.has_min_dist) buggy_min_d_ovr[i] = ov.min_dist_m;
-                        if (ov.has_max_dist) buggy_max_d_ovr[i] = ov.max_dist_m;
-                        break;
-                    }
-                }
-            }
-        }
+        return skid_cues[(idx < dt_vf::kSkidSteerSfxCount) ? idx : 0u];
+    }
+    const RuntimeSfxCue& buggy_cue(uint32_t idx) {
+        ensure_cue_defaults();
+        return buggy_cues[(idx < dt_vf::kBuggySfxCount) ? idx : 0u];
+    }
+    const RuntimeSfxCue& tx240_cue(uint32_t idx) {
+        ensure_cue_defaults();
+        return tx240_cues[(idx < dt_vf::kTx240SfxCount) ? idx : 0u];
+    }
+
+    /* Apply runtime gain, attenuation & 3D emitter overrides parsed from skidsteer_audio.toml. */
+    void apply_skidsteer_toml_config(const dt_vf::VfPackAudioConfig& cfg) {
+        ensure_cue_defaults();
+        apply_pack_sfx_overrides(dt_vf::kSkidSteerSfxCues, cfg, skid_cues,
+                                 skid_gain_ovr, skid_min_d_ovr, skid_max_d_ovr, skid_cue_gen);
+    }
+
+    /* Apply runtime gain, attenuation & 3D emitter overrides parsed from buggy_audio.toml. */
+    void apply_buggy_toml_config(const dt_vf::VfPackAudioConfig& cfg) {
+        ensure_cue_defaults();
+        apply_pack_sfx_overrides(dt_vf::kBuggySfxCues, cfg, buggy_cues,
+                                 buggy_gain_ovr, buggy_min_d_ovr, buggy_max_d_ovr, buggy_cue_gen);
+    }
+
+    /* Apply runtime gain, attenuation & 3D emitter overrides parsed from tx240_audio.toml. */
+    void apply_tx240_toml_config(const dt_vf::VfPackAudioConfig& cfg) {
+        ensure_cue_defaults();
+        apply_pack_sfx_overrides(dt_vf::kTx240SfxCues, cfg, tx240_cues,
+                                 tx240_gain_ovr, tx240_min_d_ovr, tx240_max_d_ovr, tx240_cue_gen);
+    }
+
+    /* Backwards-compatible dispatcher for Skid-Steer (true) vs Baja Buggy (false). */
+    void apply_toml_config(bool is_skid, const dt_vf::VfPackAudioConfig& cfg) {
+        if (is_skid) apply_skidsteer_toml_config(cfg);
+        else apply_buggy_toml_config(cfg);
     }
 
     LoopVoice loops[LOOP_COUNT]{};
