@@ -858,6 +858,212 @@ class TestPackUIQt(unittest.TestCase):
             finally:
                 self._dispose(win_recv)
 
+    def test_export_dialog_clean_install_dtpack_zip_guidance(self):
+        import ui_pack_qt
+
+        stock_bytes = b"SYNTH_STOCK_EXPORT_TIP" + b"\x77" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, _ = _make_steam_fixture(root, stock_bytes)
+            data_dir = root / "data"
+            core.import_mod_zip(
+                _make_native_zip(
+                    root / "vf.zip", "vehicle-framework", "Vehicle Framework", stock_sha,
+                    multiplayer={"scope": "all_players"},
+                ),
+                data_dir,
+            )
+            mods = core.discover_mods(kit_dir, data_dir)
+            dlg = ui_pack_qt.PackExportDialog(mods, ["vehicle-framework"], initial_mode="share_code")
+            try:
+                dlg.show()
+                self.app.processEvents()
+                self.assertTrue(dlg.sharing_tip_box.isVisible())
+                tip = dlg.sharing_tip_lbl.text().lower()
+                self.assertIn("share code", tip)
+                self.assertIn(".dtpack.zip", tip)
+                self.assertIn("clean install", tip)
+                self.assertIn(".dtpack.zip", dlg.mode_hint_lbl.text().lower())
+                dlg.set_mode("zip")
+                self.app.processEvents()
+                self.assertIn("clean install", dlg.mode_hint_lbl.text().lower())
+            finally:
+                self._dispose(dlg)
+
+    def test_missing_mods_preview_partial_gating_and_first_party_popup(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+        import packs
+        import ui_pack_qt
+
+        stock_bytes = b"SYNTH_STOCK_MISSING_QT" + b"\x88" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+            root = Path(td)
+            kit_dir, _ = _make_steam_fixture(root, stock_bytes)
+            host_data = root / "host"
+            recv_partial = root / "recv_partial"
+            recv_empty = root / "recv_empty"
+            recv_opt_only = root / "recv_opt_only"
+
+            z_vf = _make_native_zip(
+                root / "vf.zip", "vehicle-framework", "Dirt Town Vehicle Framework", stock_sha,
+                version="0.2.0", multiplayer={"scope": "all_players"},
+            )
+            z_outlines = _make_native_zip(
+                root / "outlines.zip", "outlines", "Dirt Town Outline Toggle", stock_sha,
+                version="0.5.0", multiplayer={"scope": "client_only"},
+            )
+            z_tp = _make_native_zip(
+                root / "custom-truck.zip", "custom-truck", "Custom Truck", stock_sha,
+                version="1.4.0", multiplayer={"scope": "all_players"},
+            )
+            z_tp_nosrc = _make_native_zip(
+                root / "mystery-map.zip", "mystery-map", "Mystery Map", stock_sha,
+                version="0.3.0", multiplayer={"scope": "client_only"},
+            )
+            for zp in (z_vf, z_outlines, z_tp, z_tp_nosrc):
+                core.import_mod_zip(zp, host_data)
+
+            host_mods = core.discover_mods(kit_dir, host_data)
+            share_code = packs.export_share_code(
+                "Friday Convoy",
+                host_mods,
+                ["vehicle-framework", "outlines", "custom-truck", "mystery-map"],
+                source_hints={"custom-truck": "https://example.invalid/custom-truck"},
+            ).share_code
+
+            # Case 1: Partial receiver has outlines installed; vehicle-framework (1st party coop) & custom-truck (3rd party coop) missing.
+            core.import_mod_zip(z_outlines, recv_partial)
+            insp_partial = packs.inspect_pack(share_code, kit_dir, recv_partial)
+            dlg = ui_pack_qt.PackImportPreviewDialog(insp_partial)
+            try:
+                dlg.show()
+                self.app.processEvents()
+
+                self.assertTrue(dlg.missing_mods_banner.isVisible())
+                self.assertIn("required for co-op", dlg.missing_banner_title_lbl.text().lower())
+                self.assertIn(".dtpack.zip", dlg.missing_banner_detail_lbl.text().lower())
+                self.assertTrue(dlg.download_first_party_btn.isVisible())
+
+                # Per-mod missing display: ID + required version + Co-op Required vs Client-only / Optional + source
+                vf_row = dlg.mod_rows["vehicle-framework"]
+                self.assertTrue(vf_row.coop_badge.isVisible())
+                self.assertEqual(vf_row.coop_badge.text(), "Co-op Required")
+                self.assertIn("vehicle-framework", vf_row.sub_lbl.text())
+                self.assertIn("0.2.0", vf_row.sub_lbl.text())
+                self.assertIn(packs.ALL_IN_ONE_BUNDLE_URL, vf_row.source_lbl.text())
+
+                tp_row = dlg.mod_rows["custom-truck"]
+                self.assertEqual(tp_row.coop_badge.text(), "Co-op Required")
+                self.assertIn("https://example.invalid/custom-truck", tp_row.source_lbl.text())
+                with patch.object(ui_pack_qt.webbrowser, "open", return_value=True) as mock_open:
+                    tp_row.source_lbl.linkActivated.emit("https://example.invalid/custom-truck")
+                    mock_open.assert_called_once_with("https://example.invalid/custom-truck")
+
+                unk_row = dlg.mod_rows["mystery-map"]
+                self.assertEqual(unk_row.coop_badge.text(), "Client-only / Optional")
+                self.assertIn("Unknown source", unk_row.source_lbl.text())
+
+                # Co-op missing requires explicit allow_partial opt-in before enabling Import!
+                self.assertTrue(dlg.allow_partial_cb.isVisible())
+                self.assertTrue(dlg.allow_partial_cb.isEnabled())
+                self.assertFalse(dlg.allow_partial_cb.isChecked())
+                self.assertFalse(dlg.import_btn.isEnabled())
+                self.assertFalse(dlg.import_options()["allow_partial"])
+
+                dlg.allow_partial_cb.setChecked(True)
+                self.app.processEvents()
+                self.assertTrue(dlg.import_btn.isEnabled())
+                self.assertTrue(dlg.import_options()["allow_partial"])
+
+                # Dedicated Missing First-Party Dirt Town Mods Pop-Up rendering & link clicks
+                fp_dlg = dlg.create_missing_first_party_dialog()
+                try:
+                    fp_dlg.show()
+                    self.app.processEvents()
+                    self.assertEqual(len(fp_dlg.mod_rows), 1)
+                    self.assertIn("vehicle-framework", fp_dlg.summary_text)
+                    self.assertIn("0.2.0", fp_dlg.summary_text)
+                    self.assertIn("Co-op Required", fp_dlg.summary_text)
+                    self.assertIn(packs.ALL_IN_ONE_BUNDLE_URL, fp_dlg.all_in_one_link_lbl.text())
+                    self.assertIn(packs.GITHUB_RELEASES_URL, fp_dlg.releases_link_lbl.text())
+                    with patch.object(ui_pack_qt.webbrowser, "open", return_value=True) as mock_open:
+                        fp_dlg.all_in_one_btn.click()
+                        fp_dlg.releases_btn.click()
+                        self.assertEqual(mock_open.call_count, 2)
+                        mock_open.assert_any_call(packs.ALL_IN_ONE_BUNDLE_URL)
+                        mock_open.assert_any_call(packs.GITHUB_RELEASES_URL)
+                    fp_dlg.copy_all_in_one_btn.click()
+                    cb = QApplication.clipboard()
+                    if cb is not None:
+                        self.assertEqual(cb.text(), packs.ALL_IN_ONE_BUNDLE_URL)
+                    fp_dlg.resize(460, 380)
+                    self.app.processEvents()
+                    self.assertTrue(fp_dlg.close_btn.isVisible())
+                finally:
+                    self._dispose(fp_dlg)
+            finally:
+                self._dispose(dlg)
+
+            # Auto-popup fires once cleanly when exec() runs interactively with missing first-party mods
+            dlg_auto = ui_pack_qt.PackImportPreviewDialog(insp_partial)
+            popup_calls: list[str] = []
+            try:
+                def fake_popup():
+                    popup_calls.append("shown")
+                    dlg_auto._first_party_popup_shown = True
+                    dlg_auto.reject()
+                    return None
+
+                with patch.object(dlg_auto, "show_missing_first_party_popup", side_effect=fake_popup):
+                    QTimer.singleShot(500, dlg_auto.reject)
+                    dlg_auto.exec()
+                self.assertEqual(popup_calls, ["shown"])
+            finally:
+                self._dispose(dlg_auto)
+
+            # Case 2: All mods missing (can_import_partial=False) disables allow_partial and import_btn.
+            insp_empty = packs.inspect_pack(share_code, kit_dir, recv_empty)
+            dlg_empty = ui_pack_qt.PackImportPreviewDialog(insp_empty)
+            try:
+                dlg_empty.show()
+                self.app.processEvents()
+                self.assertFalse(dlg_empty.allow_partial_cb.isEnabled())
+                self.assertFalse(dlg_empty.allow_partial_cb.isChecked())
+                self.assertFalse(dlg_empty.import_btn.isEnabled())
+            finally:
+                self._dispose(dlg_empty)
+
+            # Case 3: Only optional/client-only mods missing -> allow_partial defaults checked, import enabled.
+            core.import_mod_zip(z_vf, recv_opt_only)
+            core.import_mod_zip(z_tp, recv_opt_only)
+            insp_opt = packs.inspect_pack(share_code, kit_dir, recv_opt_only)
+            dlg_opt = ui_pack_qt.PackImportPreviewDialog(insp_opt)
+            try:
+                dlg_opt.show()
+                self.app.processEvents()
+                self.assertTrue(dlg_opt.missing_mods_banner.isVisible())
+                self.assertTrue(dlg_opt.download_first_party_btn.isVisible())
+                self.assertTrue(dlg_opt.allow_partial_cb.isChecked())
+                self.assertTrue(dlg_opt.import_btn.isEnabled())
+                self.assertEqual(dlg_opt.mod_rows["outlines"].coop_badge.text(), "Client-only / Optional")
+            finally:
+                self._dispose(dlg_opt)
+
+            # Case 4: Third-party only missing -> no first-party button, no auto-popup.
+            tp_only_code = packs.export_share_code("Third Party Only", host_mods, ["custom-truck"]).share_code
+            insp_tp = packs.inspect_pack(tp_only_code, kit_dir, recv_partial)
+            dlg_tp = ui_pack_qt.PackImportPreviewDialog(insp_tp)
+            try:
+                dlg_tp.show()
+                self.app.processEvents()
+                self.assertFalse(dlg_tp.download_first_party_btn.isVisible())
+                self.assertFalse(dlg_tp._should_auto_popup_first_party())
+            finally:
+                self._dispose(dlg_tp)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

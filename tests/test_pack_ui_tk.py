@@ -782,6 +782,219 @@ class TestPackUITk(unittest.TestCase):
             finally:
                 guest_root.destroy()
 
+    def test_export_dialog_clean_install_tip_and_high_dpi_footer(self):
+        from ui_pack_tk import TkPackExportDialog
+
+        root_tk = _new_hidden_tk(self)
+        try:
+            root_tk.tk.call("tk", "scaling", 2.0)
+            mods = [_make_synthetic_mod("vehicle-framework", "Vehicle Framework", scope="all_players")]
+            dlg = TkPackExportDialog(root_tk, mods, {"vehicle-framework"}, default_mode="share_code")
+            try:
+                tip_txt = dlg.sharing_tip_lbl.cget("text").lower()
+                self.assertIn("share code", tip_txt)
+                self.assertIn(".dtpack.zip", tip_txt)
+                self.assertIn("clean install", tip_txt)
+                self.assertIn("clean install", dlg.mode_buttons["zip"].cget("text").lower())
+
+                for size in (None, "500x380"):
+                    if size:
+                        dlg.geometry(size)
+                    dlg.update()
+                    bottom = dlg.winfo_rooty() + dlg.winfo_height()
+                    for btn in (dlg.cancel_btn, dlg.export_btn):
+                        self.assertTrue(btn.winfo_ismapped())
+                        self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom)
+            finally:
+                if dlg.winfo_exists():
+                    dlg.destroy()
+        finally:
+            root_tk.destroy()
+
+    def test_missing_mods_preview_partial_gating_first_party_popup_and_high_dpi(self):
+        import packs
+        import ui_pack_tk
+        from ui_pack_tk import TkMissingFirstPartyModsDialog, TkPackImportPreviewDialog
+
+        root_tk = _new_hidden_tk(self)
+        stock_bytes = b"SYNTH_STOCK_MISSING_TK" + b"\x99" * 512
+        stock_sha = sha256_bytes(stock_bytes)
+        try:
+            with tempfile.TemporaryDirectory() as td, patch.object(core, "STOCK_EXE_SHA256", stock_sha):
+                root = Path(td)
+                kit_dir, _ = _make_steam_fixture(root, stock_bytes)
+                host_data = root / "host"
+                recv_partial = root / "recv_partial"
+                recv_empty = root / "recv_empty"
+                recv_opt = root / "recv_opt"
+
+                z_vf = _make_native_zip(
+                    root / "vf.zip", "vehicle-framework", "Dirt Town Vehicle Framework", stock_sha,
+                    version="0.2.0", multiplayer={"scope": "all_players"},
+                )
+                z_outlines = _make_native_zip(
+                    root / "outlines.zip", "outlines", "Dirt Town Outline Toggle", stock_sha,
+                    version="0.5.0", multiplayer={"scope": "client_only"},
+                )
+                z_tp = _make_native_zip(
+                    root / "custom-truck.zip", "custom-truck", "Custom Truck", stock_sha,
+                    version="1.4.0", multiplayer={"scope": "all_players"},
+                )
+                z_unk = _make_native_zip(
+                    root / "mystery-hud.zip", "mystery-hud", "Mystery HUD", stock_sha,
+                    version="0.4.0", multiplayer={"scope": "client_only"},
+                )
+                for zp in (z_vf, z_outlines, z_tp, z_unk):
+                    core.import_mod_zip(zp, host_data)
+
+                host_mods = core.discover_mods(kit_dir, host_data)
+                share_code = packs.export_share_code(
+                    "Convoy Share",
+                    host_mods,
+                    ["vehicle-framework", "outlines", "custom-truck", "mystery-hud"],
+                    source_hints={"custom-truck": "https://example.invalid/custom-truck"},
+                ).share_code
+
+                # 1. Partial receiver: outlines installed, co-op mods missing -> explicit allow_partial required.
+                core.import_mod_zip(z_outlines, recv_partial)
+                insp_partial = packs.inspect_pack(share_code, kit_dir, recv_partial)
+                dlg = TkPackImportPreviewDialog(root_tk, insp_partial)
+                dlg.withdraw()
+                root_tk.update_idletasks()
+                try:
+                    self.assertTrue(bool(dlg.missing_mods_frame.winfo_manager()))
+                    self.assertIn("required for co-op", dlg.missing_banner_title_var.get().lower())
+                    self.assertIn(".dtpack.zip", dlg.missing_banner_detail_var.get().lower())
+                    self.assertTrue(bool(dlg.download_first_party_btn.winfo_manager()))
+
+                    # Missing mod badges & resolved sources
+                    self.assertEqual(dlg._mod_rows["vehicle-framework"]["coop_lbl"].cget("text"), "Co-op Required")
+                    self.assertEqual(dlg._mod_rows["vehicle-framework"]["source_url"], packs.ALL_IN_ONE_BUNDLE_URL)
+                    self.assertEqual(dlg._mod_rows["custom-truck"]["coop_lbl"].cget("text"), "Co-op Required")
+                    self.assertEqual(dlg._mod_rows["custom-truck"]["source_url"], "https://example.invalid/custom-truck")
+                    self.assertEqual(dlg._mod_rows["mystery-hud"]["coop_lbl"].cget("text"), "Client-only / Optional")
+                    self.assertIn("Unknown source", dlg._mod_rows["mystery-hud"]["source_label"])
+
+                    # Co-op missing blocks confirm() until allow_partial is explicitly checked
+                    self.assertFalse(dlg.allow_partial_var.get())
+                    self.assertEqual(str(dlg.import_btn["state"]), "disabled")
+                    self.assertFalse(dlg.confirm())
+                    self.assertTrue(dlg.winfo_exists())
+
+                    dlg.allow_partial_var.set(True)
+                    root_tk.update_idletasks()
+                    self.assertEqual(str(dlg.import_btn["state"]), "normal")
+                    self.assertTrue(dlg.import_options()["allow_partial"])
+                    self.assertTrue(dlg.confirm())
+                    self.assertTrue(dlg.accepted)
+                    self.assertTrue(dlg.result["allow_partial"])
+                finally:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+
+                # 2. All mods missing -> can_import_partial=False disables checkbox and blocks confirm().
+                insp_empty = packs.inspect_pack(share_code, kit_dir, recv_empty)
+                dlg_empty = TkPackImportPreviewDialog(root_tk, insp_empty)
+                dlg_empty.withdraw()
+                root_tk.update_idletasks()
+                try:
+                    self.assertEqual(str(dlg_empty.allow_partial_cb["state"]), "disabled")
+                    self.assertEqual(str(dlg_empty.import_btn["state"]), "disabled")
+                    self.assertFalse(dlg_empty.confirm())
+                finally:
+                    if dlg_empty.winfo_exists():
+                        dlg_empty.destroy()
+
+                # 3. Only optional/client-only mods missing -> allow_partial defaults True and import enabled.
+                core.import_mod_zip(z_vf, recv_opt)
+                core.import_mod_zip(z_tp, recv_opt)
+                insp_opt = packs.inspect_pack(share_code, kit_dir, recv_opt)
+                dlg_opt = TkPackImportPreviewDialog(root_tk, insp_opt)
+                dlg_opt.withdraw()
+                root_tk.update_idletasks()
+                try:
+                    self.assertTrue(dlg_opt.allow_partial_var.get())
+                    self.assertEqual(str(dlg_opt.import_btn["state"]), "normal")
+                    self.assertEqual(dlg_opt._mod_rows["outlines"]["coop_lbl"].cget("text"), "Client-only / Optional")
+                finally:
+                    if dlg_opt.winfo_exists():
+                        dlg_opt.destroy()
+
+                # 4. Auto-popup fires cleanly when show_modal() runs interactively with missing first-party mods.
+                dlg_auto = TkPackImportPreviewDialog(root_tk, insp_partial)
+                popup_hits: list[str] = []
+                try:
+                    def fake_popup():
+                        popup_hits.append("shown")
+                        dlg_auto._first_party_popup_shown = True
+                        dlg_auto._on_cancel()
+                        return None
+
+                    with patch.object(dlg_auto, "show_missing_first_party_popup", side_effect=fake_popup):
+                        dlg_auto.after(500, dlg_auto._on_cancel)
+                        dlg_auto.show_modal()
+                    self.assertEqual(popup_hits, ["shown"])
+                finally:
+                    if dlg_auto.winfo_exists():
+                        dlg_auto.destroy()
+
+                # 5. Dedicated TkMissingFirstPartyModsDialog + TkPackImportPreviewDialog high-DPI visibility (100%, 150%, 200%).
+                for scale in (1.0, 1.5, 2.0):
+                    with self.subTest(tk_scaling=scale):
+                        root_tk.tk.call("tk", "scaling", scale)
+                        fp_dlg = TkMissingFirstPartyModsDialog(
+                            root_tk,
+                            insp_empty.missing_first_party_mods,
+                            pack_name="Convoy Share " + ("LongTitle " * 4),
+                            other_missing_count=2,
+                        )
+                        try:
+                            self.assertEqual(len(fp_dlg.mod_rows), 2)
+                            self.assertIn("vehicle-framework", fp_dlg.summary_text)
+                            self.assertIn("outlines", fp_dlg.summary_text)
+                            self.assertIn("0.2.0", fp_dlg.summary_text)
+                            self.assertIn("Co-op Required", fp_dlg.summary_text)
+                            self.assertIn("Client-only / Optional", fp_dlg.summary_text)
+                            self.assertEqual(fp_dlg.all_in_one_link_lbl.cget("text"), packs.ALL_IN_ONE_BUNDLE_URL)
+                            self.assertEqual(fp_dlg.releases_link_lbl.cget("text"), packs.GITHUB_RELEASES_URL)
+
+                            with patch.object(ui_pack_tk.webbrowser, "open", return_value=True) as mock_open:
+                                fp_dlg.all_in_one_btn.invoke()
+                                fp_dlg.releases_btn.invoke()
+                                self.assertEqual(mock_open.call_count, 2)
+                                mock_open.assert_any_call(packs.ALL_IN_ONE_BUNDLE_URL)
+                                mock_open.assert_any_call(packs.GITHUB_RELEASES_URL)
+
+                            for size in (None, "480x340"):
+                                if size:
+                                    fp_dlg.geometry(size)
+                                fp_dlg.update()
+                                bottom = fp_dlg.winfo_rooty() + fp_dlg.winfo_height()
+                                self.assertTrue(fp_dlg.close_btn.winfo_ismapped())
+                                self.assertLessEqual(
+                                    fp_dlg.close_btn.winfo_rooty() + fp_dlg.close_btn.winfo_height(),
+                                    bottom,
+                                )
+                        finally:
+                            if fp_dlg.winfo_exists():
+                                fp_dlg.destroy()
+
+                        prev_dpi = TkPackImportPreviewDialog(root_tk, insp_partial)
+                        try:
+                            for size in (None, "540x400"):
+                                if size:
+                                    prev_dpi.geometry(size)
+                                prev_dpi.update()
+                                bottom = prev_dpi.winfo_rooty() + prev_dpi.winfo_height()
+                                for btn in (prev_dpi.cancel_btn, prev_dpi.import_btn):
+                                    self.assertTrue(btn.winfo_ismapped())
+                                    self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom)
+                        finally:
+                            if prev_dpi.winfo_exists():
+                                prev_dpi.destroy()
+        finally:
+            root_tk.destroy()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

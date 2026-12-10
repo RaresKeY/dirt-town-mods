@@ -933,5 +933,278 @@ class TestPackCliEndToEnd(unittest.TestCase):
             self.assertIn("ViaPreset", core.load_profiles(dst_data))
 
 
+class TestMissingModsAndPendingShareResume(unittest.TestCase):
+    def test_first_party_catalog_matches_repo_mods_and_source_resolution(self) -> None:
+        import packs
+
+        repo_mod_ids = {
+            json.loads(p.read_text(encoding="utf-8"))["id"]
+            for p in sorted((ROOT / "mods").glob("*/mod.json"))
+        }
+        self.assertEqual(len(repo_mod_ids), 21)
+        self.assertEqual(packs.FIRST_PARTY_MOD_IDS, frozenset(repo_mod_ids))
+        self.assertEqual(packs.FIRST_PARTY_MOD_IDS, frozenset(core.KNOWN_MOD_MULTIPLAYER.keys()))
+        self.assertEqual(
+            packs.ALL_IN_ONE_BUNDLE_URL,
+            "https://github.com/RaresKeY/dirt-town-mods/releases/latest",
+        )
+        self.assertEqual(
+            packs.GITHUB_RELEASES_URL,
+            "https://github.com/RaresKeY/dirt-town-mods/releases/latest",
+        )
+
+        # First-party mod resolves to canonical official links even if an untrusted hint is supplied.
+        self.assertTrue(packs.is_first_party_mod("vehicle-framework"))
+        self.assertTrue(packs.is_first_party_mod("  TX240-Trencher "))
+        self.assertFalse(packs.is_first_party_mod("custom-third-party"))
+
+        fp_src = packs.resolve_mod_download_source("vehicle-framework", "https://evil.invalid/phish")
+        self.assertEqual(fp_src.label, packs.FIRST_PARTY_SOURCE_LABEL)
+        self.assertEqual(fp_src.url, packs.ALL_IN_ONE_BUNDLE_URL)
+
+        # Third-party mod with safe HTTPS source hint extracts URL; unsafe schemes are stripped from URL.
+        tp_https = packs.resolve_mod_download_source("custom-map", "Download at https://example.invalid/mods/map.")
+        self.assertIn("https://example.invalid/mods/map", tp_https.label)
+        self.assertEqual(tp_https.url, "https://example.invalid/mods/map")
+
+        tp_unsafe = packs.resolve_mod_download_source("custom-map", "file:///etc/passwd")
+        self.assertEqual(tp_unsafe.label, "file:///etc/passwd")
+        self.assertEqual(tp_unsafe.url, "")
+
+        tp_js = packs.resolve_mod_download_source("custom-map", "javascript:alert(1)")
+        self.assertEqual(tp_js.url, "")
+
+        tp_unknown = packs.resolve_mod_download_source("custom-map", "")
+        self.assertEqual(tp_unknown.label, packs.UNKNOWN_SOURCE_LABEL)
+        self.assertEqual(tp_unknown.url, "")
+
+    def test_inspect_missing_metadata_coop_classification_and_partial_eligibility(self) -> None:
+        import packs
+
+        with tempfile.TemporaryDirectory(prefix="dt-share-missing-meta-") as td:
+            root = Path(td).resolve()
+            kit_dir = _make_fake_kit(root / "kit")
+            host_data = root / "host_data"
+            zips_dir = root / "zips"
+            zips_dir.mkdir()
+
+            z_vf = _write_plugin_zip(
+                zips_dir / "vf.zip",
+                "vehicle-framework",
+                "Dirt Town Vehicle Framework",
+                "vehicle_framework.dll",
+                version="0.2.0",
+                mp_scope="all_players",
+            )
+            z_outlines = _write_plugin_zip(
+                zips_dir / "outlines.zip",
+                "outlines",
+                "Dirt Town Outline Toggle",
+                "outlines.dll",
+                version="0.5.0",
+                mp_scope="client_only",
+            )
+            z_tp_coop = _write_plugin_zip(
+                zips_dir / "custom-hauler.zip",
+                "custom-hauler",
+                "Custom Hauler",
+                "custom_hauler.dll",
+                version="1.3.0",
+                mp_scope="all_players",
+            )
+            z_tp_client = _write_plugin_zip(
+                zips_dir / "custom-ui.zip",
+                "custom-ui",
+                "Custom UI",
+                "custom_ui.dll",
+                version="0.9.1",
+                mp_scope="client_only",
+            )
+            for zp in (z_vf, z_outlines, z_tp_coop, z_tp_client):
+                core.import_mod_zip(zp, host_data)
+
+            host_mods = core.discover_mods(kit_dir, host_data)
+            code_res = packs.export_share_code(
+                "Friday Haul",
+                host_mods,
+                ["vehicle-framework", "outlines", "custom-hauler", "custom-ui"],
+                source_hints={"custom-hauler": "https://example.invalid/custom-hauler"},
+            )
+            share_code = code_res.share_code
+
+            # Clean receiver (nonexistent data_dir): inspect_pack stays read-only and can_import_partial=False.
+            clean_data = root / "clean_nonexistent"
+            insp_clean = packs.inspect_pack(share_code, kit_dir, clean_data)
+            self.assertFalse(clean_data.exists())
+            self.assertEqual(insp_clean.share_code, share_code)
+            self.assertFalse(insp_clean.can_import_partial)
+            self.assertTrue(insp_clean.requires_partial_confirmation)
+            self.assertEqual(
+                {mi.entry.id for mi in insp_clean.missing_mods},
+                {"vehicle-framework", "outlines", "custom-hauler", "custom-ui"},
+            )
+            self.assertEqual(
+                {mi.entry.id for mi in insp_clean.missing_first_party_mods},
+                {"vehicle-framework", "outlines"},
+            )
+            self.assertEqual(
+                {mi.entry.id for mi in insp_clean.missing_coop_required_mods},
+                {"vehicle-framework", "custom-hauler"},
+            )
+            by_id = {mi.entry.id: mi for mi in insp_clean.mods}
+            self.assertTrue(by_id["vehicle-framework"].is_first_party)
+            self.assertTrue(by_id["vehicle-framework"].required_for_coop)
+            self.assertEqual(by_id["vehicle-framework"].source_url, packs.ALL_IN_ONE_BUNDLE_URL)
+            self.assertFalse(by_id["custom-hauler"].is_first_party)
+            self.assertTrue(by_id["custom-hauler"].required_for_coop)
+            self.assertEqual(by_id["custom-hauler"].source_url, "https://example.invalid/custom-hauler")
+            self.assertEqual(by_id["custom-ui"].source_label, packs.UNKNOWN_SOURCE_LABEL)
+            self.assertEqual(by_id["custom-ui"].source_url, "")
+            self.assertFalse(by_id["custom-ui"].required_for_coop)
+            self.assertTrue(any(packs.ALL_IN_ONE_BUNDLE_URL in w for w in insp_clean.warnings))
+            self.assertTrue(any("required for co-op" in w.lower() for w in insp_clean.warnings))
+
+            # Receiver with only optional client-only mods missing: can_import_partial=True, no co-op gate!
+            coop_ready_data = root / "coop_ready"
+            core.import_mod_zip(z_vf, coop_ready_data)
+            core.import_mod_zip(z_tp_coop, coop_ready_data)
+            insp_opt = packs.inspect_pack(share_code, kit_dir, coop_ready_data)
+            self.assertTrue(insp_opt.can_import_partial)
+            self.assertFalse(insp_opt.requires_partial_confirmation)
+            self.assertEqual(insp_opt.missing_coop_required_mods, ())
+            self.assertEqual({mi.entry.id for mi in insp_opt.missing_mods}, {"outlines", "custom-ui"})
+            self.assertEqual({mi.entry.id for mi in insp_opt.missing_first_party_mods}, {"outlines"})
+
+    def test_partial_import_gating_and_pending_share_resume_lifecycle(self) -> None:
+        import packs
+
+        with tempfile.TemporaryDirectory(prefix="dt-share-resume-") as td:
+            root = Path(td).resolve()
+            kit_dir = _make_fake_kit(root / "kit")
+            host_data = root / "host_data"
+            recv_data = root / "recv_data"
+            zips_dir = root / "zips"
+            zips_dir.mkdir()
+
+            z_vf = _write_plugin_zip(
+                zips_dir / "vf.zip",
+                "vehicle-framework",
+                "Dirt Town Vehicle Framework",
+                "vehicle_framework.dll",
+                version="0.2.0",
+                mp_scope="all_players",
+            )
+            z_outlines = _write_plugin_zip(
+                zips_dir / "outlines.zip",
+                "outlines",
+                "Dirt Town Outline Toggle",
+                "outlines.dll",
+                version="0.5.0",
+                mp_scope="client_only",
+            )
+            z_tp = _write_plugin_zip(
+                zips_dir / "custom-hauler.zip",
+                "custom-hauler",
+                "Custom Hauler",
+                "custom_hauler.dll",
+                version="1.3.0",
+                mp_scope="all_players",
+            )
+            for zp in (z_vf, z_outlines, z_tp):
+                core.import_mod_zip(zp, host_data)
+            # Receiver starts with outlines only
+            core.import_mod_zip(z_outlines, recv_data)
+
+            host_mods = core.discover_mods(kit_dir, host_data)
+            share_code = packs.export_share_code(
+                "Convoy Night",
+                host_mods,
+                ["vehicle-framework", "outlines", "custom-hauler"],
+            ).share_code
+
+            # 1. allow_partial=False rejects cleanly before touching profiles or pending state.
+            with self.assertRaisesRegex(ValueError, r"allow_partial=False.*vehicle-framework"):
+                packs.apply_pack_import(
+                    share_code, kit_dir, recv_data, profile_name="Convoy Night", allow_partial=False,
+                )
+            self.assertEqual(core.load_profiles(recv_data), {})
+            self.assertEqual(packs.load_pending_share_imports(recv_data), {})
+
+            # 2. Partial import saves profile AND persists pending-share-imports.json automatically.
+            partial_res = packs.apply_pack_import(
+                share_code, kit_dir, recv_data, profile_name="Convoy Night", allow_partial=True,
+            )
+            self.assertTrue(partial_res.partial_import)
+            self.assertTrue(partial_res.pending_resume_saved)
+            self.assertEqual(partial_res.enabled_ids, ("outlines",))
+            self.assertEqual(set(partial_res.missing_ids), {"vehicle-framework", "custom-hauler"})
+
+            pending_file = recv_data / packs.PENDING_SHARE_IMPORTS_FILENAME
+            self.assertTrue(pending_file.is_file())
+            loaded = packs.load_pending_share_imports(recv_data)
+            self.assertIn("Convoy Night", loaded)
+            self.assertEqual(set(loaded["Convoy Night"]["missing_ids"]), {"vehicle-framework", "custom-hauler"})
+            self.assertEqual(set(loaded["Convoy Night"]["missing_coop_ids"]), {"vehicle-framework", "custom-hauler"})
+            self.assertEqual(loaded["Convoy Night"]["missing_first_party_ids"], ["vehicle-framework"])
+            self.assertTrue(loaded["Convoy Night"]["created_at"])
+
+            # 3. check_pending_share_resumes detects progress step-by-step as missing mods are added.
+            resumes0 = packs.check_pending_share_resumes(recv_data, core.discover_mods(kit_dir, recv_data))
+            self.assertEqual(len(resumes0), 1)
+            self.assertFalse(resumes0[0].has_progress)
+            self.assertFalse(resumes0[0].ready_to_complete)
+
+            core.import_mod_zip(z_vf, recv_data)
+            resumes1 = packs.check_pending_share_resumes(recv_data, core.discover_mods(kit_dir, recv_data))
+            self.assertTrue(resumes1[0].has_progress)
+            self.assertFalse(resumes1[0].ready_to_complete)
+            self.assertEqual(resumes1[0].newly_installed_ids, ("vehicle-framework",))
+            self.assertEqual(resumes1[0].still_missing_ids, ("custom-hauler",))
+
+            core.import_mod_zip(z_tp, recv_data)
+            resumes2 = packs.check_pending_share_resumes(recv_data, core.discover_mods(kit_dir, recv_data))
+            self.assertTrue(resumes2[0].has_progress)
+            self.assertTrue(resumes2[0].ready_to_complete)
+            self.assertEqual(set(resumes2[0].newly_installed_ids), {"vehicle-framework", "custom-hauler"})
+            self.assertEqual(resumes2[0].still_missing_ids, ())
+
+            # 4. Resuming updates the profile in-place with all 3 mods and clears pending-share-imports.json!
+            done_res = packs.resume_pending_share_import(recv_data, kit_dir, "Convoy Night", allow_partial=False)
+            self.assertFalse(done_res.partial_import)
+            self.assertFalse(done_res.pending_resume_saved)
+            self.assertEqual(done_res.missing_ids, ())
+            self.assertEqual(set(done_res.enabled_ids), {"vehicle-framework", "outlines", "custom-hauler"})
+            self.assertEqual(packs.load_pending_share_imports(recv_data), {})
+            self.assertEqual(
+                set(core.load_profiles(recv_data)["Convoy Night"]["enabled_ids"]),
+                {"vehicle-framework", "outlines", "custom-hauler"},
+            )
+
+            # 5. GUI-style partial import (selected_mod_ids omits missing rows) still records pending resume.
+            gui_data = root / "gui_data"
+            core.import_mod_zip(z_outlines, gui_data)
+            gui_res = packs.apply_pack_import(
+                share_code,
+                kit_dir,
+                gui_data,
+                profile_name="GuiPartial",
+                selected_mod_ids=["outlines"],
+            )
+            self.assertTrue(gui_res.partial_import)
+            self.assertTrue(gui_res.pending_resume_saved)
+            self.assertIn("GuiPartial", packs.load_pending_share_imports(gui_data))
+            self.assertTrue(packs.clear_pending_share_import(gui_data, "GuiPartial"))
+            self.assertFalse(packs.clear_pending_share_import(gui_data, "GuiPartial"))
+
+            # 6. Manual postpone via save_pending_share_import + clear_pending_share_import.
+            saved = packs.save_pending_share_import(
+                gui_data, "Postponed", share_code, ["vehicle-framework"], pack_name="Convoy Night",
+            )
+            self.assertEqual(saved["missing_first_party_ids"], ["vehicle-framework"])
+            self.assertIn("Postponed", packs.load_pending_share_imports(gui_data))
+            self.assertTrue(packs.clear_pending_share_import(gui_data, "Postponed"))
+            self.assertEqual(packs.load_pending_share_imports(gui_data), {})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
@@ -23,7 +24,8 @@ from pathlib import Path, PurePosixPath
 import re
 import secrets
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 import zipfile
 import zlib
 
@@ -65,6 +67,39 @@ PACK_MANIFEST_FILENAME = "dt-pack.json"
 PRESET_FILE_SUFFIX = ".dtpreset.json"
 PACK_ZIP_SUFFIX = ".dtpack.zip"
 SHARE_CODE_PREFIX = "DTPACK1:"
+PENDING_SHARE_IMPORTS_FILENAME = "pending-share-imports.json"
+
+ALL_IN_ONE_BUNDLE_URL = "https://github.com/RaresKeY/dirt-town-mods/releases/latest"
+GITHUB_RELEASES_URL = "https://github.com/RaresKeY/dirt-town-mods/releases/latest"
+FIRST_PARTY_SOURCE_LABEL = "Dirt Town Mods (All-in-One Bundle / GitHub Releases)"
+UNKNOWN_SOURCE_LABEL = "Unknown source — ask the pack creator or use a bundled .dtpack.zip"
+
+# Canonical catalog of all 21 official first-party Dirt Town mods (`mods/*/mod.json`).
+FIRST_PARTY_MOD_IDS: frozenset[str] = frozenset({
+    "asset-overlay",
+    "baja-buggy",
+    "core-optimizations",
+    "dlss",
+    "engine-sounds",
+    "flowing-water",
+    "fsr",
+    "heavy-shaders",
+    "ingame-control",
+    "materials",
+    "multiplayer-optimizations",
+    "outlines",
+    "qh400-helicopter",
+    "resolution-picker",
+    "ridge10-glider",
+    "s70-skidsteer",
+    "tow-optimization",
+    "tx240-trencher",
+    "vehicle-framework",
+    "vehicle-optimization",
+    "visual-overhaul",
+})
+
+_SAFE_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 
 MAX_PACK_IMPORT_BYTES = 2 << 30  # 2 GiB
 MAX_PACK_IMPORT_FILES = 16384
@@ -148,6 +183,11 @@ class PackConfigEntry:
     text: str | None = None
 
 
+class ModDownloadSource(NamedTuple):
+    label: str
+    url: str
+
+
 @dataclass(frozen=True)
 class PackModInspection:
     entry: PackModEntry
@@ -158,6 +198,13 @@ class PackModInspection:
     overwrite_risk: str = "none"  # "none" | "different_version" | "same_version_diff_hash" | "kit_shadow"
     contains_dll: bool = False
     bundled_bytes: int = 0
+    is_first_party: bool = False
+    source_label: str = ""
+    source_url: str = ""
+    required_for_coop: bool = False
+
+
+PackModStatus = PackModInspection
 
 
 @dataclass(frozen=True)
@@ -183,6 +230,28 @@ class PackInspection:
     provider_mod_ids: tuple[str, ...]
     warnings: tuple[str, ...]
     manifest: dict[str, Any] = field(hash=False)
+    missing_mods: tuple[PackModInspection, ...] = ()
+    missing_first_party_mods: tuple[PackModInspection, ...] = ()
+    missing_coop_required_mods: tuple[PackModInspection, ...] = ()
+    can_import_partial: bool = True
+    requires_partial_confirmation: bool = False
+    share_code: str = ""
+
+
+@dataclass(frozen=True)
+class PendingShareResume:
+    profile_name: str
+    pack_name: str
+    share_code: str
+    original_missing_ids: tuple[str, ...]
+    newly_installed_ids: tuple[str, ...]
+    still_missing_ids: tuple[str, ...]
+    still_missing_coop_ids: tuple[str, ...]
+    still_missing_first_party_ids: tuple[str, ...]
+    ready_to_complete: bool
+    has_progress: bool
+    include_client_only: bool = True
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -214,6 +283,44 @@ class PackImportResult:
     chainload_dlls: tuple[str, ...]
     configs_written: tuple[str, ...]
     warnings: tuple[str, ...]
+    partial_import: bool = False
+    pending_resume_saved: bool = False
+
+
+def is_first_party_mod(mod_id: str) -> bool:
+    """Return True if `mod_id` is in the canonical first-party Dirt Town mods catalog."""
+    return str(mod_id or "").strip().lower() in FIRST_PARTY_MOD_IDS
+
+
+def _extract_safe_http_url(text: str) -> str:
+    """Extract a validated http/https URL from display text, or return empty string."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    match = _SAFE_HTTP_URL_RE.search(raw)
+    if not match:
+        return ""
+    cand = match.group(0).rstrip(".,);]")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cand):
+        return ""
+    parsed = urlsplit(cand)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return cand
+
+
+def resolve_mod_download_source(mod_id: str, explicit_source: str | None = None) -> ModDownloadSource:
+    """Resolve a safe display source label and optional clickable http(s) URL for a mod.
+
+    First-party Dirt Town mods always resolve to the canonical official GitHub Releases URL
+    so untrusted share codes cannot redirect official mod downloads to third-party sites.
+    """
+    if is_first_party_mod(mod_id):
+        return ModDownloadSource(FIRST_PARTY_SOURCE_LABEL, ALL_IN_ONE_BUNDLE_URL)
+    hint = " ".join(str(explicit_source or "").split())[:_MAX_HINT_CHARS]
+    if hint:
+        return ModDownloadSource(hint, _extract_safe_http_url(hint))
+    return ModDownloadSource(UNKNOWN_SOURCE_LABEL, "")
 
 
 def canonical_mp_scope(scope: str) -> str:
@@ -1637,12 +1744,15 @@ def inspect_pack(
     mod_has_dll: dict[str, bool] = {}
     mod_bytes: dict[str, int] = {}
     computed_mod_hashes: dict[str, str] = {}
+    normalized_share_code = ""
 
     if isinstance(source, str) and is_share_code(source):
         source_kind = "share_code"
         source_label = "share code"
         raw_manifest = decode_share_code(source)
         manifest, mod_entries, config_entries = _validate_manifest(raw_manifest, require_mode="preset")
+        compact_payload = re.sub(r"\s+", "", source.strip()[len(SHARE_CODE_PREFIX):])
+        normalized_share_code = f"{SHARE_CODE_PREFIX}{compact_payload}"
     else:
         src_path = Path(source).expanduser()
         if src_path.is_symlink():
@@ -1724,6 +1834,10 @@ def inspect_pack(
                 status = "missing"
                 missing_ids.append(entry.id)
 
+        is_fp = is_first_party_mod(entry.id)
+        dl_source = resolve_mod_download_source(entry.id, entry.source_hint)
+        req_coop = canonical_mp_scope(entry.multiplayer_scope) == "all_players"
+
         inspected_mods.append(
             PackModInspection(
                 entry=entry,
@@ -1734,6 +1848,10 @@ def inspect_pack(
                 overwrite_risk=overwrite_risk,
                 contains_dll=effective_dll,
                 bundled_bytes=b_bytes,
+                is_first_party=is_fp,
+                source_label=dl_source.label,
+                source_url=dl_source.url,
+                required_for_coop=req_coop,
             )
         )
 
@@ -1742,6 +1860,17 @@ def inspect_pack(
         mi.entry.id for mi in inspected_mods if canonical_mp_scope(mi.entry.multiplayer_scope) == "solo_only"
     )
     provider_mod_ids = tuple(mi.entry.id for mi in inspected_mods if mi.entry.needs_provider)
+    missing_mods = tuple(mi for mi in inspected_mods if mi.status == "missing")
+    missing_first_party_mods = tuple(mi for mi in missing_mods if mi.is_first_party)
+    missing_coop_required_mods = tuple(mi for mi in missing_mods if mi.required_for_coop)
+    has_non_missing = any(mi.status != "missing" for mi in inspected_mods)
+    can_import_partial = bool(
+        has_non_missing
+        or config_entries
+        or manifest["overlay_order"]
+        or manifest["chainload_dlls"]
+    )
+    requires_partial_confirmation = bool(missing_coop_required_mods)
 
     warnings: list[str] = []
     if bundled_dll_ids:
@@ -1758,8 +1887,21 @@ def inspect_pack(
             f"Requires local vendor DLL(s) (never bundled) for: {', '.join(provider_mod_ids)}."
         )
     if missing_ids:
+        if missing_coop_required_mods:
+            coop_ids = ", ".join(mi.entry.id for mi in missing_coop_required_mods)
+            warnings.append(
+                f"{len(missing_ids)} mod(s) are not installed locally and not bundled "
+                f"({len(missing_coop_required_mods)} required for co-op: {coop_ids}): {', '.join(missing_ids)}."
+            )
+        else:
+            warnings.append(
+                f"{len(missing_ids)} mod(s) are not installed locally and not bundled: {', '.join(missing_ids)}."
+            )
+    if missing_first_party_mods:
+        fp_ids = ", ".join(mi.entry.id for mi in missing_first_party_mods)
         warnings.append(
-            f"{len(missing_ids)} mod(s) are not installed locally and not bundled: {', '.join(missing_ids)}."
+            f"Missing first-party Dirt Town mod(s) ({fp_ids}) — download the All-in-One Bundle or "
+            f"individual mod releases at {ALL_IN_ONE_BUNDLE_URL}."
         )
     if mismatched_ids:
         warnings.append(
@@ -1795,6 +1937,236 @@ def inspect_pack(
         provider_mod_ids=provider_mod_ids,
         warnings=tuple(warnings),
         manifest=manifest,
+        missing_mods=missing_mods,
+        missing_first_party_mods=missing_first_party_mods,
+        missing_coop_required_mods=missing_coop_required_mods,
+        can_import_partial=can_import_partial,
+        requires_partial_confirmation=requires_partial_confirmation,
+        share_code=normalized_share_code,
+    )
+
+
+def _pending_share_imports_path(data_dir: Path) -> Path:
+    return Path(data_dir).expanduser().resolve() / PENDING_SHARE_IMPORTS_FILENAME
+
+
+def load_pending_share_imports(data_dir: Path) -> dict[str, dict[str, Any]]:
+    """Read-only load of pending share-code resume records from `<data_dir>/pending-share-imports.json`."""
+    path = _pending_share_imports_path(data_dir)
+    if path.is_symlink():
+        raise ValueError(f"Pending share imports file must not be a symlink: {path}")
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    pending_raw = raw.get("pending", {}) if isinstance(raw, dict) else {}
+    if not isinstance(pending_raw, dict):
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for prof_name in sorted(pending_raw):
+        entry = pending_raw[prof_name]
+        if not isinstance(prof_name, str) or not PROFILE_NAME_RE.fullmatch(prof_name) or not isinstance(entry, dict):
+            continue
+        code = str(entry.get("share_code", "") or "").strip()
+        if not is_share_code(code) or len(code) > MAX_SHARE_CODE_CHARS:
+            continue
+        raw_missing = entry.get("missing_ids", [])
+        if not isinstance(raw_missing, list):
+            continue
+        missing_ids = [
+            mid for mid in dict.fromkeys(raw_missing)
+            if isinstance(mid, str) and ID_PATTERN.fullmatch(mid)
+        ]
+        if not missing_ids:
+            continue
+        missing_set = set(missing_ids)
+        raw_coop = entry.get("missing_coop_ids", [])
+        missing_coop_ids = [
+            mid for mid in dict.fromkeys(raw_coop if isinstance(raw_coop, list) else [])
+            if isinstance(mid, str) and mid in missing_set
+        ]
+        raw_fp = entry.get("missing_first_party_ids")
+        if isinstance(raw_fp, list):
+            missing_fp_ids = [
+                mid for mid in dict.fromkeys(raw_fp)
+                if isinstance(mid, str) and mid in missing_set
+            ]
+        else:
+            missing_fp_ids = [mid for mid in missing_ids if is_first_party_mod(mid)]
+        pack_name = str(entry.get("pack_name", prof_name) or prof_name).strip()[:_MAX_NAME_CHARS] or prof_name
+        created_at = str(entry.get("created_at", "") or "").strip()[:64]
+        out[prof_name] = {
+            "profile_name": prof_name,
+            "pack_name": pack_name,
+            "share_code": code,
+            "missing_ids": missing_ids,
+            "missing_coop_ids": missing_coop_ids,
+            "missing_first_party_ids": missing_fp_ids,
+            "include_client_only": bool(entry.get("include_client_only", True)),
+            "created_at": created_at,
+        }
+    return out
+
+
+def save_pending_share_import(
+    data_dir: Path,
+    profile_name: str,
+    share_code: str,
+    missing_ids: Sequence[str],
+    *,
+    pack_name: str = "",
+    missing_coop_ids: Sequence[str] = (),
+    missing_first_party_ids: Sequence[str] | None = None,
+    include_client_only: bool = True,
+    created_at: str = "",
+) -> dict[str, Any]:
+    """Atomically record a pending share-code resume checklist under `<data_dir>/pending-share-imports.json`."""
+    clean_name = (profile_name or "").strip()
+    if not clean_name or not PROFILE_NAME_RE.fullmatch(clean_name):
+        raise ValueError(f"Invalid profile name for pending share import: {profile_name!r}")
+
+    decode_share_code(share_code)
+    compact_code = f"{SHARE_CODE_PREFIX}{re.sub(r'\s+', '', share_code.strip()[len(SHARE_CODE_PREFIX):])}"
+
+    clean_missing: list[str] = []
+    for mid in missing_ids:
+        if not isinstance(mid, str) or not ID_PATTERN.fullmatch(mid):
+            raise ValueError(f"Invalid mod id in pending share import: {mid!r}")
+        if mid not in clean_missing:
+            clean_missing.append(mid)
+    if not clean_missing:
+        raise ValueError("Pending share import requires at least one missing mod id")
+
+    missing_set = set(clean_missing)
+    clean_coop = [
+        mid for mid in dict.fromkeys(missing_coop_ids)
+        if isinstance(mid, str) and mid in missing_set
+    ]
+    if missing_first_party_ids is None:
+        clean_fp = [mid for mid in clean_missing if is_first_party_mod(mid)]
+    else:
+        clean_fp = [
+            mid for mid in dict.fromkeys(missing_first_party_ids)
+            if isinstance(mid, str) and mid in missing_set
+        ]
+
+    clean_pack_name = " ".join((pack_name or clean_name).split())[:_MAX_NAME_CHARS] or clean_name
+    clean_created = (created_at or "").strip()[:64] or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    data_dir_resolved = Path(data_dir).expanduser().resolve()
+    path = data_dir_resolved / PENDING_SHARE_IMPORTS_FILENAME
+    record = {
+        "profile_name": clean_name,
+        "pack_name": clean_pack_name,
+        "share_code": compact_code,
+        "missing_ids": clean_missing,
+        "missing_coop_ids": clean_coop,
+        "missing_first_party_ids": clean_fp,
+        "include_client_only": bool(include_client_only),
+        "created_at": clean_created,
+    }
+
+    with operation_lock(data_dir_resolved):
+        existing = load_pending_share_imports(data_dir_resolved)
+        existing[clean_name] = record
+        payload = (json.dumps({"schema": 1, "pending": existing}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        atomic_write(path, payload)
+    return dict(record)
+
+
+def clear_pending_share_import(data_dir: Path, profile_name: str) -> bool:
+    """Remove a saved pending share-code resume entry if present; returns True when removed."""
+    clean_name = (profile_name or "").strip()
+    if not clean_name:
+        return False
+    data_dir_resolved = Path(data_dir).expanduser().resolve()
+    path = data_dir_resolved / PENDING_SHARE_IMPORTS_FILENAME
+    if path.is_symlink():
+        raise ValueError(f"Pending share imports file must not be a symlink: {path}")
+    if not path.is_file():
+        return False
+
+    with operation_lock(data_dir_resolved):
+        existing = load_pending_share_imports(data_dir_resolved)
+        if clean_name not in existing:
+            return False
+        del existing[clean_name]
+        payload = (json.dumps({"schema": 1, "pending": existing}, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        atomic_write(path, payload)
+    return True
+
+
+def check_pending_share_resumes(
+    data_dir: Path,
+    available_mods: Sequence[ModPackage] | Sequence[str] | set[str],
+) -> list[PendingShareResume]:
+    """Compare pending share-code imports against currently installed mods to detect ready resumes."""
+    pending = load_pending_share_imports(data_dir)
+    if not pending:
+        return []
+    avail_ids = {m.id if hasattr(m, "id") else str(m) for m in available_mods}
+    results: list[PendingShareResume] = []
+    for prof_name, entry in pending.items():
+        orig = tuple(entry["missing_ids"])
+        newly = tuple(mid for mid in orig if mid in avail_ids)
+        still = tuple(mid for mid in orig if mid not in avail_ids)
+        still_set = set(still)
+        still_coop = tuple(mid for mid in entry["missing_coop_ids"] if mid in still_set)
+        still_fp = tuple(mid for mid in entry["missing_first_party_ids"] if mid in still_set)
+        results.append(
+            PendingShareResume(
+                profile_name=prof_name,
+                pack_name=entry["pack_name"],
+                share_code=entry["share_code"],
+                original_missing_ids=orig,
+                newly_installed_ids=newly,
+                still_missing_ids=still,
+                still_missing_coop_ids=still_coop,
+                still_missing_first_party_ids=still_fp,
+                ready_to_complete=(len(still) == 0),
+                has_progress=bool(newly),
+                include_client_only=bool(entry.get("include_client_only", True)),
+                created_at=entry["created_at"],
+            )
+        )
+    results.sort(key=lambda r: (not r.ready_to_complete, not r.has_progress, r.profile_name.lower()))
+    return results
+
+
+def resume_pending_share_import(
+    data_dir: Path,
+    kit_dir: Path,
+    profile_name: str,
+    *,
+    allow_partial: bool = True,
+    overwrite_existing: bool = False,
+    import_configs: bool = False,
+    preserve_local_client_only: set[str] | tuple[str, ...] | list[str] | None = None,
+    game_dir: Path | None = None,
+    profile_dir: Path | None = None,
+) -> PackImportResult:
+    """Re-apply a saved pending share-code import into its profile, clearing the checklist when complete."""
+    clean_name = (profile_name or "").strip()
+    pending = load_pending_share_imports(data_dir)
+    entry = pending.get(clean_name)
+    if entry is None:
+        raise ValueError(f"No pending share import found for profile '{clean_name}'")
+    return apply_pack_import(
+        entry["share_code"],
+        kit_dir,
+        data_dir,
+        profile_name=clean_name,
+        overwrite_profile=True,
+        include_client_only=bool(entry.get("include_client_only", True)),
+        preserve_local_client_only=preserve_local_client_only,
+        overwrite_existing=overwrite_existing,
+        import_configs=import_configs,
+        allow_partial=allow_partial,
+        game_dir=game_dir,
+        profile_dir=profile_dir,
     )
 
 
@@ -1990,6 +2362,7 @@ def apply_pack_import(
     overwrite_existing: bool = False,
     import_configs: bool = False,
     selected_mod_ids: set[str] | tuple[str, ...] | list[str] | None = None,
+    allow_partial: bool = True,
     game_dir: Path | None = None,
     profile_dir: Path | None = None,
 ) -> PackImportResult:
@@ -2007,6 +2380,7 @@ def apply_pack_import(
 
     if include_client_only:
         desired_set = set(base_ids)
+        scope_missing_ids = {mi.entry.id for mi in inspection.missing_mods}
     else:
         # Keep non-client-only mods plus any transitive requires dependency they need (e.g. asset-overlay).
         allowed_pool = set(base_ids) if selected_filter is not None else set(entry_by_id)
@@ -2023,6 +2397,21 @@ def apply_pack_import(
             for dep in entry_by_id[cur].requires:
                 if dep in allowed_pool and dep not in desired_set:
                     stack.append(dep)
+
+        full_scope_set: set[str] = set()
+        full_stack = [
+            mi.entry.id for mi in inspection.mods
+            if canonical_mp_scope(mi.entry.multiplayer_scope) != "client_only"
+        ]
+        while full_stack:
+            cur = full_stack.pop()
+            if cur in full_scope_set:
+                continue
+            full_scope_set.add(cur)
+            for dep in entry_by_id[cur].requires:
+                if dep in entry_by_id and dep not in full_scope_set:
+                    full_stack.append(dep)
+        scope_missing_ids = {mi.entry.id for mi in inspection.missing_mods if mi.entry.id in full_scope_set}
 
     imported_mods: list[ModPackage] = []
     skipped_existing_ids: list[str] = []
@@ -2051,6 +2440,17 @@ def apply_pack_import(
         elif mi.status == "missing":
             missing_ids.append(mid)
             warnings.append(f"Mod '{mid}' is not installed locally and not bundled in this preset.")
+
+    if not allow_partial and missing_ids:
+        missing_desc = ", ".join(
+            f"{mid} (co-op required)"
+            if canonical_mp_scope(entry_by_id[mid].multiplayer_scope) == "all_players"
+            else mid
+            for mid in missing_ids
+        )
+        raise ValueError(
+            f"Cannot import pack '{inspection.name}' while mods are missing (allow_partial=False): {missing_desc}"
+        )
 
     pack_zip_path: Path | None = None
     pack_zip_prefix: tuple[str, ...] = ()
@@ -2117,6 +2517,50 @@ def apply_pack_import(
         overlay_order=list(final_overlay_order),
         chainload_dlls=list(final_chainload),
     )
+
+    # Track or clear pending share-code resume state for partial preset/share-code imports.
+    if missing_ids:
+        pending_missing_entries = [mi for mi in inspection.missing_mods if mi.entry.id in missing_ids]
+    elif (
+        selected_filter is not None
+        and inspection.mode == "preset"
+        and scope_missing_ids
+        and not any(mid in selected_filter for mid in scope_missing_ids)
+    ):
+        # Preview dialogs disable checkboxes for missing mods so selected_mod_ids omits them;
+        # still persist the share-code resume checklist so the player can finish after installing.
+        pending_missing_entries = [mi for mi in inspection.missing_mods if mi.entry.id in scope_missing_ids]
+    else:
+        pending_missing_entries = []
+
+    resume_code = inspection.share_code
+    if not resume_code and inspection.mode == "preset":
+        try:
+            resume_code = encode_share_code(inspection.manifest)
+        except ValueError:
+            resume_code = ""
+
+    pending_resume_saved = False
+    if pending_missing_entries and resume_code:
+        save_pending_share_import(
+            data_dir_resolved,
+            target_profile_name,
+            resume_code,
+            [mi.entry.id for mi in pending_missing_entries],
+            pack_name=inspection.name,
+            missing_coop_ids=[mi.entry.id for mi in pending_missing_entries if mi.required_for_coop],
+            missing_first_party_ids=[mi.entry.id for mi in pending_missing_entries if mi.is_first_party],
+            include_client_only=include_client_only,
+        )
+        pending_resume_saved = True
+        miss_csv = ", ".join(mi.entry.id for mi in pending_missing_entries)
+        warnings.append(
+            f"Saved pending resume checklist for profile '{target_profile_name}' "
+            f"({len(pending_missing_entries)} missing mod(s): {miss_csv}); "
+            "re-import or resume after installing them."
+        )
+    elif not pending_missing_entries:
+        clear_pending_share_import(data_dir_resolved, target_profile_name)
 
     configs_written: list[str] = []
     if import_configs and inspection.configs:
@@ -2200,4 +2644,6 @@ def apply_pack_import(
         chainload_dlls=final_chainload,
         configs_written=tuple(configs_written),
         warnings=tuple(warnings),
+        partial_import=bool(missing_ids or pending_missing_entries),
+        pending_resume_saved=pending_resume_saved,
     )

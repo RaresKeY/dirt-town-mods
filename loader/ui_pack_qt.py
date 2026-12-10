@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import html
 from pathlib import Path
 import re
 from typing import Any
+import webbrowser
 
-from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt
+from PySide6.QtCore import QEvent, QObject, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QApplication,
@@ -36,6 +38,9 @@ from core import (
     ModPackage,
 )
 from packs import (
+    ALL_IN_ONE_BUNDLE_URL,
+    FIRST_PARTY_MOD_IDS,
+    GITHUB_RELEASES_URL,
     PACK_ZIP_SUFFIX,
     PRESET_FILE_SUFFIX,
     SHARE_CODE_PREFIX,
@@ -50,8 +55,10 @@ from packs import (
     export_preset_json,
     export_share_code,
     inspect_pack,
+    is_first_party_mod,
     is_pack_file,
     is_share_code,
+    resolve_mod_download_source,
 )
 from theme import COLORS, KIND_BADGE_COLORS, MP_BADGE_COLORS, STYLE
 
@@ -127,6 +134,52 @@ QLabel#packHint {{
     color: {COLORS['muted']};
     font-size: 11.5px;
 }}
+QFrame#packTipBox {{
+    background: #1a222b;
+    border: 1px solid #2e4359;
+    border-radius: 4px;
+}}
+QLabel#packTipText {{
+    color: #c2d6ea;
+    font-size: 11.5px;
+}}
+QFrame#packMissingBanner {{
+    background: #281b1a;
+    border: 1px solid #6b3b36;
+    border-radius: 4px;
+}}
+QFrame#packMissingBanner[bannerTone="optional"] {{
+    background: #241f17;
+    border: 1px solid #594626;
+}}
+QLabel#packMissingTitle {{
+    color: #f3c4be;
+    font-size: 12.5px;
+    font-weight: 700;
+}}
+QLabel#packMissingTitle[bannerTone="optional"] {{
+    color: #efd4a5;
+}}
+QLabel#packMissingDetail {{
+    color: #d9c3c0;
+    font-size: 11.5px;
+}}
+QLabel#packMissingDetail[bannerTone="optional"] {{
+    color: #d6c8ad;
+}}
+QLabel#packSourceLink {{
+    color: {COLORS['info']};
+    font-size: 11px;
+}}
+QFrame#packLinkCard {{
+    background: #1c1c1c;
+    border: 1px solid #303030;
+    border-radius: 4px;
+}}
+QLabel#packLinkUrl {{
+    color: {COLORS['info']};
+    font-size: 11px;
+}}
 """
 
 PACK_MENU_STYLE = f"""
@@ -177,10 +230,96 @@ _STATUS_BADGE_META: dict[str, tuple[str, str, str, str]] = {
 }
 
 _MODE_HINTS: dict[str, str] = {
-    "zip": "Self-contained archive bundling enabled mods for friends to import in one step.",
-    "preset": "Lightweight JSON modlist (no mod binaries) — friends install listed mods locally.",
-    "share_code": "Compact DTPACK1: text string to paste in Discord or chat (no mod binaries).",
+    "zip": "Recommended for friends starting from a clean install — bundles selected mod packages into one .dtpack.zip for one-step offline import.",
+    "preset": "Lightweight JSON modlist only (no mod files). Receivers install listed mods locally — use a bundled .dtpack.zip for clean installs.",
+    "share_code": "Compact DTPACK1: text code referencing mods already installed locally (no mod files). For groups starting from a clean install, export a bundled .dtpack.zip instead.",
 }
+
+_CLEAN_INSTALL_TIP_TEXT = (
+    "Tip: Share Codes & Presets only reference mods already installed locally. "
+    "Export a bundled .dtpack.zip for friends or groups starting from a clean install."
+)
+
+
+def _open_external_url(url: str) -> bool:
+    """Open an explicit user-clicked http(s) URL in the default browser (zero background network calls)."""
+    clean = str(url or "").strip()
+    if not (clean.startswith("https://") or clean.startswith("http://")):
+        return False
+    return bool(webbrowser.open(clean))
+
+
+def _mod_is_first_party(mi: Any) -> bool:
+    val = getattr(mi, "is_first_party", None)
+    if val is not None:
+        return bool(val)
+    entry = getattr(mi, "entry", None)
+    return is_first_party_mod(str(getattr(entry, "id", "") or ""))
+
+
+def _mod_required_for_coop(mi: Any) -> bool:
+    val = getattr(mi, "required_for_coop", None)
+    if val is not None:
+        return bool(val)
+    entry = getattr(mi, "entry", None)
+    return canonical_mp_scope(str(getattr(entry, "multiplayer_scope", "") or "")) == "all_players"
+
+
+def _mod_source_info(mi: Any) -> tuple[str, str]:
+    lbl = getattr(mi, "source_label", None)
+    url = getattr(mi, "source_url", None)
+    if lbl is not None and str(lbl).strip():
+        return str(lbl).strip(), str(url or "").strip()
+    entry = getattr(mi, "entry", None)
+    mid = str(getattr(entry, "id", "") or "")
+    hint = str(getattr(entry, "source_hint", "") or "")
+    src = resolve_mod_download_source(mid, hint)
+    return src.label, src.url
+
+
+def _extract_missing_groups(
+    inspection: Any,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], bool]:
+    mods_tuple = tuple(getattr(inspection, "mods", ()) or ())
+    raw_missing = getattr(inspection, "missing_mods", None)
+    if raw_missing is None:
+        missing = tuple(mi for mi in mods_tuple if str(getattr(mi, "status", "")) == "missing")
+    else:
+        missing = tuple(raw_missing)
+
+    raw_fp = getattr(inspection, "missing_first_party_mods", None)
+    if raw_fp is None:
+        missing_fp = tuple(mi for mi in missing if _mod_is_first_party(mi))
+    else:
+        missing_fp = tuple(raw_fp)
+
+    raw_coop = getattr(inspection, "missing_coop_required_mods", None)
+    if raw_coop is None:
+        missing_coop = tuple(mi for mi in missing if _mod_required_for_coop(mi))
+    else:
+        missing_coop = tuple(raw_coop)
+
+    can_partial = getattr(inspection, "can_import_partial", None)
+    if can_partial is None:
+        has_avail = any(str(getattr(mi, "status", "")) != "missing" for mi in mods_tuple)
+        has_extra = bool(
+            getattr(inspection, "configs", ())
+            or getattr(inspection, "overlay_order", ())
+            or getattr(inspection, "chainload_dlls", ())
+        )
+        can_partial = has_avail or has_extra or not missing
+    return missing, missing_fp, missing_coop, bool(can_partial)
+
+
+def _missing_coop_badge_meta(mi: Any) -> tuple[str, str, str, str]:
+    """Return (text, bg, border, fg) for a missing mod's co-op requirement badge."""
+    if _mod_required_for_coop(mi):
+        return ("Co-op Required", "#3a231e", "#7d4338", "#f0a38b")
+    entry = getattr(mi, "entry", None)
+    scope = canonical_mp_scope(str(getattr(entry, "multiplayer_scope", "") or ""))
+    if scope == "client_only":
+        return ("Client-only / Optional", "#202730", "#3a495c", "#a3bdd6")
+    return ("Optional (Solo Only)", "#262626", "#3e3e3e", "#a8a8a8")
 
 
 def style_pack_menu(menu: QMenu) -> None:
@@ -583,6 +722,15 @@ class PackExportDialog(QDialog):
         self.mode_hint_lbl.setWordWrap(True)
         root.addWidget(self.mode_hint_lbl)
 
+        self.sharing_tip_box = QFrame(objectName="packTipBox")
+        tip_lay = QHBoxLayout(self.sharing_tip_box)
+        tip_lay.setContentsMargins(9, 6, 9, 6)
+        tip_lay.setSpacing(6)
+        self.sharing_tip_lbl = QLabel(_CLEAN_INSTALL_TIP_TEXT, objectName="packTipText")
+        self.sharing_tip_lbl.setWordWrap(True)
+        tip_lay.addWidget(self.sharing_tip_lbl, 1)
+        root.addWidget(self.sharing_tip_box)
+
         root.addWidget(QFrame(objectName="subRule"))
 
         # Export Options
@@ -892,8 +1040,288 @@ class PackExportDialog(QDialog):
         self.accept()
 
 
+class MissingFirstPartyModsDialog(QDialog):
+    """Modal dark dialog listing missing first-party Dirt Town mods with official download links."""
+
+    def __init__(
+        self,
+        missing_mods: Sequence[PackModInspection | Any],
+        *,
+        pack_name: str = "",
+        other_missing_count: int = 0,
+        all_in_one_url: str = ALL_IN_ONE_BUNDLE_URL,
+        releases_url: str = GITHUB_RELEASES_URL,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("packDialog")
+        self.setWindowTitle("Missing Dirt Town Mods")
+        self.setModal(True)
+        self.resize(620, 560)
+        self.setMinimumSize(460, 380)
+        self.setStyleSheet(STYLE + PACK_DIALOG_STYLE)
+        _apply_dark_palette(self)
+
+        self.missing_mods: tuple[Any, ...] = tuple(missing_mods)
+        self.pack_name = (pack_name or "").strip()
+        self.other_missing_count = max(0, int(other_missing_count))
+        self.all_in_one_url = str(all_in_one_url or ALL_IN_ONE_BUNDLE_URL)
+        self.releases_url = str(releases_url or GITHUB_RELEASES_URL)
+        self._scroll_filters: list[_QuietScrollFilter] = []
+        self.mod_rows: list[dict[str, Any]] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        # Header
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        badge = QLabel("FIRST-PARTY MODS", objectName="severityTag")
+        badge.setProperty("severity", "warn")
+        badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        hdr_row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.title_lbl = QLabel("Missing Official Dirt Town Mods", objectName="modTitle")
+        self.title_lbl.setWordWrap(True)
+        hdr_row.addWidget(self.title_lbl, 1)
+        root.addLayout(hdr_row)
+
+        # Scrollable main body so long lists and wrapped text never clip footer buttons at high DPI
+        self.content_scroll = QScrollArea(objectName="packModScroll")
+        self.content_scroll.setWidgetResizable(True)
+        self.content_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.content_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_filters.append(_QuietScrollFilter(self.content_scroll, self.content_scroll.verticalScrollBar()))
+
+        scroll_body = QWidget(objectName="packModListBody")
+        body = QVBoxLayout(scroll_body)
+        body.setContentsMargins(10, 10, 10, 10)
+        body.setSpacing(8)
+
+        coop_cnt = sum(1 for mi in self.missing_mods if _mod_required_for_coop(mi))
+        if self.pack_name:
+            intro = (
+                f"Share code / pack '{self.pack_name}' references {len(self.missing_mods)} official "
+                f"Dirt Town mod(s) that are not installed locally"
+            )
+        else:
+            intro = (
+                f"This share code references {len(self.missing_mods)} official Dirt Town mod(s) "
+                "that are not installed locally"
+            )
+        if coop_cnt:
+            intro += f" ({coop_cnt} required for co-op)."
+        else:
+            intro += "."
+        intro += (
+            " The loader stays 100% offline — open an official download link below in your browser, "
+            "import the downloaded ZIP(s), then re-import or resume this share code."
+        )
+        self.intro_lbl = QLabel(intro, objectName="summaryText")
+        self.intro_lbl.setWordWrap(True)
+        body.addWidget(self.intro_lbl)
+
+        body.addWidget(QLabel(f"MISSING FIRST-PARTY MODS ({len(self.missing_mods)})", objectName="section"))
+
+        list_frame = QFrame(objectName="packLinkCard")
+        list_lay = QVBoxLayout(list_frame)
+        list_lay.setContentsMargins(8, 6, 8, 6)
+        list_lay.setSpacing(5)
+        summary_lines: list[str] = []
+        for mi in self.missing_mods:
+            entry = getattr(mi, "entry", mi)
+            mid = str(getattr(entry, "id", "") or "")
+            mname = str(getattr(entry, "name", mid) or mid)
+            mver = str(getattr(entry, "version", "") or "").strip()
+            ver_part = f"v{mver}" if mver else "version unspecified"
+            req_coop = _mod_required_for_coop(mi)
+            c_label, c_bg, c_bd, c_fg = _missing_coop_badge_meta(mi)
+
+            row_w = QWidget()
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(2, 2, 2, 2)
+            row_l.setSpacing(8)
+            info_lbl = QLabel(f"{mname} ({mid}) — {ver_part}", objectName="packModName")
+            info_lbl.setWordWrap(True)
+            row_l.addWidget(info_lbl, 1)
+
+            c_badge = QLabel(c_label, objectName="packBadge")
+            c_badge.setStyleSheet(
+                f"background: {c_bg}; border: 1px solid {c_bd}; color: {c_fg}; "
+                "font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 3px;"
+            )
+            c_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            row_l.addWidget(c_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+            list_lay.addWidget(row_w)
+
+            self.mod_rows.append({
+                "id": mid,
+                "name": mname,
+                "version": mver,
+                "required_for_coop": req_coop,
+                "coop_badge_text": c_label,
+                "label": info_lbl,
+                "coop_badge": c_badge,
+            })
+            summary_lines.append(f"{mname} ({mid}) {ver_part} [{c_label}]")
+        self._summary_text = "\n".join(summary_lines)
+        body.addWidget(list_frame)
+
+        if self.other_missing_count > 0:
+            extra_lbl = QLabel(
+                f"Note: {self.other_missing_count} additional third-party mod(s) are also missing — "
+                "check the preview list for their sources.",
+                objectName="packHint",
+            )
+            extra_lbl.setWordWrap(True)
+            body.addWidget(extra_lbl)
+
+        body.addWidget(QLabel("OFFICIAL DOWNLOAD LINKS", objectName="section"))
+
+        # Card 1: All-in-One Bundle
+        aio_card = QFrame(objectName="packLinkCard")
+        aio_lay = QVBoxLayout(aio_card)
+        aio_lay.setContentsMargins(10, 8, 10, 8)
+        aio_lay.setSpacing(4)
+        aio_title = QLabel("All-in-One Bundle (Recommended — 1 download)", objectName="packModName")
+        aio_title.setWordWrap(True)
+        aio_lay.addWidget(aio_title)
+        aio_desc = QLabel(
+            "Includes all official Dirt Town mods pre-staged together so you can get every missing first-party mod at once.",
+            objectName="packHint",
+        )
+        aio_desc.setWordWrap(True)
+        aio_lay.addWidget(aio_desc)
+        esc_aio = html.escape(self.all_in_one_url, quote=True)
+        self.all_in_one_link_lbl = QLabel(
+            f'<a href="{esc_aio}" style="color: #8cb4d6;">{esc_aio}</a>',
+            objectName="packLinkUrl",
+        )
+        self.all_in_one_link_lbl.setWordWrap(True)
+        self.all_in_one_link_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.all_in_one_link_lbl.setOpenExternalLinks(False)
+        self.all_in_one_link_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.all_in_one_link_lbl.linkActivated.connect(lambda _u: self.open_all_in_one_bundle())
+        aio_lay.addWidget(self.all_in_one_link_lbl)
+        aio_btns = QHBoxLayout()
+        aio_btns.setContentsMargins(0, 2, 0, 0)
+        aio_btns.setSpacing(6)
+        self.all_in_one_btn = QPushButton("Open All-in-One Bundle", objectName="launch")
+        self.all_in_one_btn.setFixedHeight(28)
+        self.all_in_one_btn.clicked.connect(self.open_all_in_one_bundle)
+        aio_btns.addWidget(self.all_in_one_btn)
+        self.copy_all_in_one_btn = QPushButton("Copy URL", objectName="compactBtn")
+        self.copy_all_in_one_btn.setFixedHeight(28)
+        self.copy_all_in_one_btn.clicked.connect(
+            lambda: self.copy_url(self.all_in_one_url, "All-in-One Bundle")
+        )
+        aio_btns.addWidget(self.copy_all_in_one_btn)
+        aio_btns.addStretch(1)
+        aio_lay.addLayout(aio_btns)
+        body.addWidget(aio_card)
+
+        # Card 2: Individual Mod Downloads (Latest GitHub Releases)
+        rel_card = QFrame(objectName="packLinkCard")
+        rel_lay = QVBoxLayout(rel_card)
+        rel_lay.setContentsMargins(10, 8, 10, 8)
+        rel_lay.setSpacing(4)
+        rel_title = QLabel("Latest GitHub Releases (Individual Mod Downloads)", objectName="packModName")
+        rel_title.setWordWrap(True)
+        rel_lay.addWidget(rel_title)
+        rel_desc = QLabel(
+            "Download standalone ZIP archives for only the specific first-party mods listed above.",
+            objectName="packHint",
+        )
+        rel_desc.setWordWrap(True)
+        rel_lay.addWidget(rel_desc)
+        esc_rel = html.escape(self.releases_url, quote=True)
+        self.releases_link_lbl = QLabel(
+            f'<a href="{esc_rel}" style="color: #8cb4d6;">{esc_rel}</a>',
+            objectName="packLinkUrl",
+        )
+        self.releases_link_lbl.setWordWrap(True)
+        self.releases_link_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.releases_link_lbl.setOpenExternalLinks(False)
+        self.releases_link_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.releases_link_lbl.linkActivated.connect(lambda _u: self.open_github_releases())
+        rel_lay.addWidget(self.releases_link_lbl)
+        rel_btns = QHBoxLayout()
+        rel_btns.setContentsMargins(0, 2, 0, 0)
+        rel_btns.setSpacing(6)
+        self.releases_btn = QPushButton("Open GitHub Releases (Individual Mods)")
+        self.releases_btn.setFixedHeight(28)
+        self.releases_btn.clicked.connect(self.open_github_releases)
+        rel_btns.addWidget(self.releases_btn)
+        self.copy_releases_btn = QPushButton("Copy URL", objectName="compactBtn")
+        self.copy_releases_btn.setFixedHeight(28)
+        self.copy_releases_btn.clicked.connect(
+            lambda: self.copy_url(self.releases_url, "GitHub Releases")
+        )
+        rel_btns.addWidget(self.copy_releases_btn)
+        rel_btns.addStretch(1)
+        rel_lay.addLayout(rel_btns)
+        body.addWidget(rel_card)
+
+        body.addStretch(1)
+        self.content_scroll.setWidget(scroll_body)
+        root.addWidget(self.content_scroll, 1)
+
+        # Always-visible footer
+        self.status_lbl = QLabel("", objectName="dialogStatus")
+        self.status_lbl.setWordWrap(True)
+        root.addWidget(self.status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        btn_row.addStretch(1)
+        self.close_btn = QPushButton("Close")
+        self.close_btn.setFixedHeight(30)
+        self.close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.close_btn)
+        root.addLayout(btn_row)
+
+    @property
+    def summary_text(self) -> str:
+        return self._summary_text
+
+    def _set_dialog_status(self, text: str, severity: str = "info") -> None:
+        self.status_lbl.setText(text)
+        if self.status_lbl.property("severity") != severity:
+            self.status_lbl.setProperty("severity", severity)
+            _repolish(self.status_lbl)
+
+    def open_all_in_one_bundle(self) -> bool:
+        opened = _open_external_url(self.all_in_one_url)
+        self._set_dialog_status(
+            "Opened All-in-One Bundle release page in your browser."
+            if opened
+            else f"Could not open browser automatically — copy URL: {self.all_in_one_url}",
+            "ok" if opened else "warning",
+        )
+        return opened
+
+    def open_github_releases(self) -> bool:
+        opened = _open_external_url(self.releases_url)
+        self._set_dialog_status(
+            "Opened latest GitHub Releases page in your browser."
+            if opened
+            else f"Could not open browser automatically — copy URL: {self.releases_url}",
+            "ok" if opened else "warning",
+        )
+        return opened
+
+    def copy_url(self, url: str, label: str) -> bool:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(url)
+            self._set_dialog_status(f"Copied {label} URL to clipboard.", "ok")
+            return True
+        return False
+
+
 class PackModRow(QFrame):
-    """Single mod review row inside PackImportPreviewDialog showing status, MP scope, and DLL tag."""
+    """Single mod review row inside PackImportPreviewDialog showing status, MP scope, source, and DLL tag."""
 
     def __init__(self, mod_insp: PackModInspection, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -905,6 +1333,9 @@ class PackModRow(QFrame):
         self.canonical_scope: str = canonical_mp_scope(str(getattr(entry, "multiplayer_scope", "") or ""))
         self.contains_dll: bool = bool(getattr(mod_insp, "contains_dll", False) or getattr(entry, "contains_dll", False))
         self._is_missing: bool = self.status == "missing"
+        self.is_first_party: bool = _mod_is_first_party(mod_insp)
+        self.required_for_coop: bool = _mod_required_for_coop(mod_insp)
+        self.source_label, self.source_url = _mod_source_info(mod_insp)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
@@ -923,7 +1354,7 @@ class PackModRow(QFrame):
         # Center text block
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(1)
+        text_col.setSpacing(2)
 
         top_line = QHBoxLayout()
         top_line.setContentsMargins(0, 0, 0, 0)
@@ -952,9 +1383,27 @@ class PackModRow(QFrame):
         self.sub_lbl.setWordWrap(True)
         self.sub_lbl.setVisible(bool(self._base_sub_text))
         text_col.addWidget(self.sub_lbl)
+
+        self.source_lbl = QLabel("", objectName="packSourceLink" if self.source_url else "packModSub")
+        self.source_lbl.setWordWrap(True)
+        if self._is_missing and self.source_label:
+            if self.source_url:
+                esc_url = html.escape(self.source_url, quote=True)
+                esc_lbl = html.escape(self.source_label)
+                self.source_lbl.setTextFormat(Qt.TextFormat.RichText)
+                self.source_lbl.setOpenExternalLinks(False)
+                self.source_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+                self.source_lbl.setText(f'Source: <a href="{esc_url}" style="color: #8cb4d6;">{esc_lbl} ↗</a>')
+                self.source_lbl.linkActivated.connect(lambda url: _open_external_url(url))
+            else:
+                self.source_lbl.setText(f"Source: {self.source_label}")
+            self.source_lbl.setVisible(True)
+        else:
+            self.source_lbl.setVisible(False)
+        text_col.addWidget(self.source_lbl)
         lay.addLayout(text_col, 1)
 
-        # Right badge strip: [DLL] (if any) + MP Scope + Status
+        # Right badge strip: [DLL] (if any) + Co-op Req (when missing) + MP Scope + Status
         badges = QHBoxLayout()
         badges.setContentsMargins(0, 0, 0, 0)
         badges.setSpacing(5)
@@ -963,6 +1412,15 @@ class PackModRow(QFrame):
         self.dll_badge.setToolTip("Contains a native Win64 .dll executable.")
         self.dll_badge.setVisible(self.contains_dll)
         badges.addWidget(self.dll_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        c_label, c_bg, c_bd, c_fg = _missing_coop_badge_meta(mod_insp)
+        self.coop_badge = QLabel(c_label, objectName="packBadge")
+        self.coop_badge.setStyleSheet(
+            f"background: {c_bg}; border: 1px solid {c_bd}; color: {c_fg}; "
+            "font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 3px;"
+        )
+        self.coop_badge.setVisible(self._is_missing)
+        badges.addWidget(self.coop_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         mp_text = _CANONICAL_MP_LABELS.get(
             self.canonical_scope,
@@ -1005,8 +1463,10 @@ class PackModRow(QFrame):
             else:
                 parts.append("Content hash differs from local install")
         elif self.status == "missing":
-            hint = str(getattr(entry, "source_hint", "") or "").strip()
-            parts.append(f"Install manually ({hint})" if hint else "Not installed locally")
+            ver_req = f"v{entry.version}" if getattr(entry, "version", "") else "any version"
+            parts.append(f"ID: {entry.id} · Required: {ver_req}")
+            if self.is_first_party:
+                parts.append("Official Dirt Town mod")
         needs_prov = getattr(entry, "needs_provider", False)
         if needs_prov:
             if isinstance(needs_prov, (list, tuple, set)):
@@ -1025,9 +1485,10 @@ class PackModRow(QFrame):
             lines.append("Contains native Win64 .dll executable code.")
         if getattr(self.mod_insp, "local_from_kit", False):
             lines.append("Local copy comes from the loader kit (bundled kit mods are not overwritten).")
-        hint = str(getattr(entry, "source_hint", "") or "").strip()
-        if hint:
-            lines.append(f"Source: {hint}")
+        if self.source_label:
+            lines.append(f"Source: {self.source_label}")
+        if self.source_url:
+            lines.append(f"URL: {self.source_url}")
         return "\n".join(lines)
 
     def set_excluded_by_client_filter(self, excluded: bool) -> None:
@@ -1055,13 +1516,14 @@ class PackImportPreviewDialog(QDialog):
         inspection: PackInspection,
         *,
         existing_profiles: Sequence[str] | set[str] | None = None,
+        auto_popup_first_party: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("packDialog")
         self.setWindowTitle(f"Import Preview — {inspection.name}")
         self.setModal(True)
-        self.resize(700, 680)
+        self.resize(740, 720)
         self.setMinimumSize(560, 520)
         self.setStyleSheet(STYLE + PACK_DIALOG_STYLE)
         _apply_dark_palette(self)
@@ -1069,9 +1531,19 @@ class PackImportPreviewDialog(QDialog):
         self.inspection = inspection
         self._existing_profiles: set[str] = set(existing_profiles or ())
         self._is_bundled = _is_bundled_inspection(inspection)
+        self._auto_popup_first_party = auto_popup_first_party
+        self._first_party_popup_shown = False
+        self._last_first_party_dialog: MissingFirstPartyModsDialog | None = None
         self._scroll_filters: list[_QuietScrollFilter] = []
         self.mod_rows: dict[str, PackModRow] = {}
         self.mod_checkboxes: dict[str, QCheckBox] = {}
+
+        (
+            self._missing_mods,
+            self._missing_first_party_mods,
+            self._missing_coop_required_mods,
+            self._can_import_partial,
+        ) = _extract_missing_groups(inspection)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -1154,7 +1626,84 @@ class PackImportPreviewDialog(QDialog):
         self.dll_warning_banner.setVisible(bool(dll_ids))
         root.addWidget(self.dll_warning_banner)
 
-        # Secondary Warnings List (missing, mismatches, solo_only, provider DLLs, build warnings)
+        # Prominent Missing Mods Summary Banner (co-op warning, partial profile & resume guidance, first-party download action)
+        has_missing = bool(self._missing_mods)
+        has_coop_missing = bool(self._missing_coop_required_mods)
+        banner_tone = "coop" if has_coop_missing else "optional"
+
+        self.missing_mods_banner = QFrame(objectName="packMissingBanner")
+        self.missing_mods_banner.setProperty("bannerTone", banner_tone)
+        mbl = QVBoxLayout(self.missing_mods_banner)
+        mbl.setContentsMargins(10, 8, 10, 8)
+        mbl.setSpacing(5)
+
+        mb_top = QHBoxLayout()
+        mb_top.setContentsMargins(0, 0, 0, 0)
+        mb_top.setSpacing(8)
+        miss_tag = QLabel("MISSING MODS", objectName="severityTag")
+        miss_tag.setProperty("severity", "error" if has_coop_missing else "warn")
+        miss_tag.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        mb_top.addWidget(miss_tag, 0, Qt.AlignmentFlag.AlignTop)
+
+        if has_coop_missing:
+            miss_title = (
+                f"{len(self._missing_mods)} missing mod(s) — "
+                f"{len(self._missing_coop_required_mods)} required for co-op"
+            )
+        else:
+            miss_title = f"{len(self._missing_mods)} optional mod(s) not installed locally"
+        self.missing_banner_title_lbl = QLabel(miss_title, objectName="packMissingTitle")
+        self.missing_banner_title_lbl.setProperty("bannerTone", banner_tone)
+        self.missing_banner_title_lbl.setWordWrap(True)
+        mb_top.addWidget(self.missing_banner_title_lbl, 1)
+        mbl.addLayout(mb_top)
+
+        if has_coop_missing:
+            if self._can_import_partial:
+                miss_detail = (
+                    "Co-op will not match the host until all Co-op Required mods are installed. "
+                    "Check 'Allow partial profile' below to import available mods now and save a resume checklist; "
+                    "after installing the missing mods, re-import or resume this share code to complete the profile. "
+                    "For groups starting from a clean install, ask the host for a bundled .dtpack.zip."
+                )
+            else:
+                miss_detail = (
+                    "Co-op will not match the host until all Co-op Required mods are installed, and none of this "
+                    "pack's mods are installed locally yet. Install the missing mods first, then re-import this "
+                    "share code — or ask the host for a bundled .dtpack.zip."
+                )
+        elif has_missing:
+            if self._can_import_partial:
+                miss_detail = (
+                    "Missing mods are Client-only / Optional, so co-op sync is unaffected. "
+                    "Importing will skip them and save a resume checklist so you can complete the profile after adding them."
+                )
+            else:
+                miss_detail = (
+                    "None of the mods in this pack are installed locally yet. Install them first or ask the "
+                    "pack creator for a bundled .dtpack.zip."
+                )
+        else:
+            miss_detail = ""
+        self.missing_banner_detail_lbl = QLabel(miss_detail, objectName="packMissingDetail")
+        self.missing_banner_detail_lbl.setProperty("bannerTone", banner_tone)
+        self.missing_banner_detail_lbl.setWordWrap(True)
+        mbl.addWidget(self.missing_banner_detail_lbl)
+
+        self.download_first_party_btn = QPushButton("Download Missing First-Party Mods…", objectName="launch")
+        self.download_first_party_btn.setFixedHeight(26)
+        self.download_first_party_btn.clicked.connect(self.show_missing_first_party_popup)
+        self.download_first_party_btn.setVisible(bool(self._missing_first_party_mods))
+        fp_btn_row = QHBoxLayout()
+        fp_btn_row.setContentsMargins(0, 2, 0, 0)
+        fp_btn_row.addWidget(self.download_first_party_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        fp_btn_row.addStretch(1)
+        mbl.addLayout(fp_btn_row)
+
+        self.missing_mods_banner.setVisible(has_missing)
+        root.addWidget(self.missing_mods_banner)
+
+        # Secondary Warnings List (mismatches, solo_only, provider DLLs, build warnings)
         warning_lines = self._collect_warnings(mods_tuple)
         self.warnings_box = QFrame(objectName="packWarningsBox")
         wbl = QVBoxLayout(self.warnings_box)
@@ -1190,7 +1739,7 @@ class PackImportPreviewDialog(QDialog):
         self.mod_scroll = QScrollArea(objectName="packModScroll")
         self.mod_scroll.setWidgetResizable(True)
         self.mod_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.mod_scroll.setMinimumHeight(150)
+        self.mod_scroll.setMinimumHeight(130)
         self._scroll_filters.append(_QuietScrollFilter(self.mod_scroll, self.mod_scroll.verticalScrollBar()))
 
         body = QWidget(objectName="packModListBody")
@@ -1226,6 +1775,32 @@ class PackImportPreviewDialog(QDialog):
         self.profile_name_edit.textChanged.connect(self._sync_action_state)
         prof_row.addWidget(self.profile_name_edit, 1)
         root.addLayout(prof_row)
+
+        self.allow_partial_cb = _PackCheckBox("Allow partial profile (skip missing mods and save resume checklist)")
+        self.allow_partial_cb.setVisible(has_missing)
+        if not has_missing:
+            self.allow_partial_cb.setChecked(True)
+            self.allow_partial_cb.setEnabled(False)
+        elif not self._can_import_partial:
+            self.allow_partial_cb.setChecked(False)
+            self.allow_partial_cb.setEnabled(False)
+            self.allow_partial_cb.setToolTip(
+                "Partial import requires at least one installed mod, config, or overlay order entry."
+            )
+        elif has_coop_missing:
+            self.allow_partial_cb.setChecked(False)
+            self.allow_partial_cb.setEnabled(True)
+            self.allow_partial_cb.setToolTip(
+                "Explicit confirmation required because one or more Co-op Required mods are missing."
+            )
+        else:
+            self.allow_partial_cb.setChecked(True)
+            self.allow_partial_cb.setEnabled(True)
+            self.allow_partial_cb.setToolTip(
+                "Skips missing optional/client-only mods and saves a resume checklist so you can add them later."
+            )
+        self.allow_partial_cb.toggled.connect(self._sync_action_state)
+        root.addWidget(self.allow_partial_cb)
 
         self.include_client_only_cb = _PackCheckBox("Include Client-Only mods from pack")
         self.include_client_only_cb.setChecked(True)
@@ -1299,6 +1874,40 @@ class PackImportPreviewDialog(QDialog):
         self._on_include_client_only_toggled(self.include_client_only_cb.isChecked())
         self._sync_selection_counts()
 
+    def _should_auto_popup_first_party(self) -> bool:
+        if not self._missing_first_party_mods:
+            return False
+        return self._auto_popup_first_party is not False
+
+    def create_missing_first_party_dialog(self) -> MissingFirstPartyModsDialog:
+        return MissingFirstPartyModsDialog(
+            self._missing_first_party_mods,
+            pack_name=str(getattr(self.inspection, "name", "") or ""),
+            other_missing_count=max(0, len(self._missing_mods) - len(self._missing_first_party_mods)),
+            parent=self,
+        )
+
+    def show_missing_first_party_popup(self) -> MissingFirstPartyModsDialog | None:
+        if not self._missing_first_party_mods:
+            return None
+        self._first_party_popup_shown = True
+        dlg = self.create_missing_first_party_dialog()
+        self._last_first_party_dialog = dlg
+        dlg.exec()
+        return dlg
+
+    def _maybe_auto_show_first_party_popup(self) -> None:
+        if self._first_party_popup_shown or not self._should_auto_popup_first_party():
+            return
+        if not self.isVisible():
+            return
+        self.show_missing_first_party_popup()
+
+    def exec(self) -> int:  # noqa: A003
+        if self._should_auto_popup_first_party() and not self._first_party_popup_shown:
+            QTimer.singleShot(0, self._maybe_auto_show_first_party_popup)
+        return super().exec()
+
     def _collect_warnings(self, mods_tuple: tuple[PackModInspection, ...]) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
@@ -1361,6 +1970,23 @@ class PackImportPreviewDialog(QDialog):
             self.status_lbl.setProperty("severity", severity)
             _repolish(self.status_lbl)
 
+    def _partial_gate_error(self) -> str:
+        if not self._missing_mods:
+            return ""
+        if not self._can_import_partial:
+            return (
+                "None of the mods in this pack are installed locally yet — install them first "
+                "or ask the host for a bundled .dtpack.zip."
+            )
+        if not self.allow_partial_cb.isChecked():
+            if self._missing_coop_required_mods:
+                return (
+                    "Missing co-op required mod(s) — install them first, or check "
+                    "'Allow partial profile' to skip them and save a resume checklist."
+                )
+            return "Check 'Allow partial profile' above to import while mods are missing."
+        return ""
+
     def _sync_action_state(self) -> None:
         name = self.profile_name_edit.text().strip()
         if not name or name == "Default" or not PROFILE_NAME_RE.match(name):
@@ -1369,6 +1995,11 @@ class PackImportPreviewDialog(QDialog):
                 "Enter a valid profile name (letters, digits, spaces, ., _, -; not 'Default').",
                 "warning",
             )
+            return
+        partial_err = self._partial_gate_error()
+        if partial_err:
+            self.import_btn.setEnabled(False)
+            self._set_dialog_status(partial_err, "warning")
             return
         if name in self._existing_profiles:
             self._set_dialog_status(
@@ -1399,6 +2030,7 @@ class PackImportPreviewDialog(QDialog):
             "include_client_only": self.include_client_only_cb.isChecked(),
             "overwrite_existing": self.overwrite_existing_cb.isChecked() and self.overwrite_existing_cb.isEnabled(),
             "import_configs": self.import_configs_cb.isChecked() and self.import_configs_cb.isEnabled(),
+            "allow_partial": bool(self.allow_partial_cb.isChecked()) if self._missing_mods else True,
             "selected_mod_ids": self.selected_mod_ids(),
         }
 
@@ -1409,6 +2041,10 @@ class PackImportPreviewDialog(QDialog):
                 "Enter a valid profile name (letters, digits, spaces, ., _, -; not 'Default').",
                 "error",
             )
+            return
+        partial_err = self._partial_gate_error()
+        if partial_err:
+            self._set_dialog_status(partial_err, "error")
             return
         self.accept()
 

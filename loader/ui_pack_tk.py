@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import sys
 import tkinter as tk
+from tkinter import ttk
 from typing import Any, Callable
+import webbrowser
 
 from core import (
     MOD_KIND_LABELS,
@@ -42,6 +44,20 @@ MONO_FONT = "Consolas" if sys.platform == "win32" else "TkFixedFont"
 PACK_ZIP_SUFFIX = getattr(_packs_mod, "PACK_ZIP_SUFFIX", ".dtpack.zip")
 PRESET_FILE_SUFFIX = getattr(_packs_mod, "PRESET_FILE_SUFFIX", ".dtpreset.json")
 SHARE_CODE_PREFIX = getattr(_packs_mod, "SHARE_CODE_PREFIX", "DTPACK1:")
+ALL_IN_ONE_BUNDLE_URL = getattr(
+    _packs_mod,
+    "ALL_IN_ONE_BUNDLE_URL",
+    "https://github.com/RaresKeY/dirt-town-mods/releases/latest",
+)
+GITHUB_RELEASES_URL = getattr(
+    _packs_mod,
+    "GITHUB_RELEASES_URL",
+    "https://github.com/RaresKeY/dirt-town-mods/releases/latest",
+)
+_CLEAN_INSTALL_TIP_TEXT = (
+    "Tip: Share Codes & Presets only reference mods already installed locally. "
+    "Export a bundled .dtpack.zip for friends or groups starting from a clean install."
+)
 
 _PACK_MP_LABELS: dict[str, str] = {
     **MULTIPLAYER_SHORT_LABELS,
@@ -112,6 +128,96 @@ def _sanitize_profile_default(raw: str) -> str:
     return cleaned[:64]
 
 
+def _open_external_url(url: str) -> bool:
+    """Open an explicit user-clicked http(s) URL in the default browser (zero background network calls)."""
+    clean = str(url or "").strip()
+    if not (clean.startswith("https://") or clean.startswith("http://")):
+        return False
+    return bool(webbrowser.open(clean))
+
+
+def _mod_is_first_party(mi: Any) -> bool:
+    val = getattr(mi, "is_first_party", None)
+    if val is not None:
+        return bool(val)
+    entry = getattr(mi, "entry", mi)
+    mod_id = str(getattr(entry, "id", "") or "")
+    mod = _get_packs_module()
+    if mod is not None and hasattr(mod, "is_first_party_mod"):
+        return bool(mod.is_first_party_mod(mod_id))
+    return False
+
+
+def _mod_required_for_coop(mi: Any) -> bool:
+    val = getattr(mi, "required_for_coop", None)
+    if val is not None:
+        return bool(val)
+    entry = getattr(mi, "entry", mi)
+    return _canonical_mp_scope(str(getattr(entry, "multiplayer_scope", "") or "")) == "all_players"
+
+
+def _mod_source_info(mi: Any) -> tuple[str, str]:
+    lbl = getattr(mi, "source_label", None)
+    url = getattr(mi, "source_url", None)
+    if lbl is not None and str(lbl).strip():
+        return str(lbl).strip(), str(url or "").strip()
+    entry = getattr(mi, "entry", mi)
+    mod_id = str(getattr(entry, "id", "") or "")
+    hint = str(getattr(entry, "source_hint", "") or "")
+    mod = _get_packs_module()
+    if mod is not None and hasattr(mod, "resolve_mod_download_source"):
+        src = mod.resolve_mod_download_source(mod_id, hint)
+        return str(src.label), str(src.url)
+    if hint:
+        return hint, hint if hint.startswith(("http://", "https://")) else ""
+    return "Unknown source — ask the pack creator or use a bundled .dtpack.zip", ""
+
+
+def _extract_missing_groups(
+    inspection: Any,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], bool]:
+    mods_seq = tuple(getattr(inspection, "mods", ()) or ())
+    raw_missing = getattr(inspection, "missing_mods", None)
+    if raw_missing is None:
+        missing = tuple(mi for mi in mods_seq if str(getattr(mi, "status", "")) == "missing")
+    else:
+        missing = tuple(raw_missing)
+
+    raw_fp = getattr(inspection, "missing_first_party_mods", None)
+    if raw_fp is None:
+        missing_fp = tuple(mi for mi in missing if _mod_is_first_party(mi))
+    else:
+        missing_fp = tuple(raw_fp)
+
+    raw_coop = getattr(inspection, "missing_coop_required_mods", None)
+    if raw_coop is None:
+        missing_coop = tuple(mi for mi in missing if _mod_required_for_coop(mi))
+    else:
+        missing_coop = tuple(raw_coop)
+
+    can_partial = getattr(inspection, "can_import_partial", None)
+    if can_partial is None:
+        has_avail = any(str(getattr(mi, "status", "")) != "missing" for mi in mods_seq)
+        has_extra = bool(
+            getattr(inspection, "configs", ())
+            or getattr(inspection, "overlay_order", ())
+            or getattr(inspection, "chainload_dlls", ())
+        )
+        can_partial = has_avail or has_extra or not missing
+    return missing, missing_fp, missing_coop, bool(can_partial)
+
+
+def _missing_coop_badge_meta(mi: Any) -> tuple[str, str, str]:
+    """Return (label, bg, fg) for a missing mod's co-op requirement badge."""
+    if _mod_required_for_coop(mi):
+        return ("Co-op Required", "#3a231e", "#f0a38b")
+    entry = getattr(mi, "entry", mi)
+    scope = _canonical_mp_scope(str(getattr(entry, "multiplayer_scope", "") or ""))
+    if scope == "client_only":
+        return ("Client-only / Optional", "#202730", "#a3bdd6")
+    return ("Optional (Solo Only)", "#262626", "#a8a8a8")
+
+
 def _bind_canvas_mousewheel(canvas: tk.Canvas, *widgets: tk.Misc) -> None:
     def _on_wheel(event) -> str:
         top, bottom = canvas.yview()
@@ -163,15 +269,15 @@ class TkPackExportDialog(tk.Toplevel):
         self.result: dict[str, Any] | None = None
         self.last_share_code: str = ""
 
+        self.withdraw()
         self.title("Export Modpack / Preset")
-        self.geometry("600x500")
-        self.minsize(520, 440)
+        self.minsize(500, 380)
         self.configure(bg=BG)
         self.transient(parent)
 
-        # Header
+        # Header (pinned top)
         hdr = tk.Frame(self, bg=HEADER, padx=14, pady=10)
-        hdr.pack(fill="x")
+        hdr.pack(side="top", fill="x")
         tk.Label(
             hdr, text="Export Modpack / Preset", bg=HEADER, fg=FG,
             font=(UI_FONT, 11, "bold"), anchor="w",
@@ -186,10 +292,44 @@ class TkPackExportDialog(tk.Toplevel):
                 hdr, text=" · ".join(meta_parts), bg=HEADER, fg=MUTED,
                 font=(UI_FONT, 8), anchor="e",
             ).pack(side="right")
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(side="top", fill="x")
 
-        body = tk.Frame(self, bg=BG, padx=14, pady=12)
-        body.pack(fill="both", expand=True)
+        # Footer (pinned bottom BEFORE scrollable body so buttons stay visible at 100%-200% scaling)
+        footer = tk.Frame(self, bg=HEADER, padx=14, pady=10)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(side="bottom", fill="x")
+
+        self.cancel_btn = tk.Button(
+            footer, text="Cancel", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=12, pady=4, cursor="hand2", command=self._on_cancel,
+        )
+        self.cancel_btn.pack(side="right", padx=(6, 0))
+
+        self.export_btn = tk.Button(
+            footer, text="Export Modpack ZIP…", bg=ACCENT, fg=ACCENT_FG,
+            activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=4, cursor="hand2",
+            command=self.confirm,
+        )
+        self.export_btn.pack(side="right")
+
+        # Scrollable viewport for body content
+        viewport = tk.Frame(self, bg=BG)
+        viewport.pack(fill="both", expand=True)
+        self._body_canvas = tk.Canvas(viewport, bg=BG, highlightthickness=0, bd=0, width=1, height=1)
+        self._body_scroll = ttk.Scrollbar(viewport, orient="vertical", command=self._body_canvas.yview)
+        self._body_scroll.pack(side="right", fill="y")
+        self._body_canvas.pack(side="left", fill="both", expand=True)
+        self._body_canvas.configure(yscrollcommand=self._body_scroll.set)
+
+        body = tk.Frame(self._body_canvas, bg=BG, padx=14, pady=12)
+        self._body_win_id = self._body_canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind(
+            "<Configure>",
+            lambda _e: self._body_canvas.configure(scrollregion=self._body_canvas.bbox("all")),
+        )
+        _bind_canvas_mousewheel(self._body_canvas, self, self._body_canvas, body)
 
         # Format selection
         tk.Label(
@@ -200,16 +340,16 @@ class TkPackExportDialog(tk.Toplevel):
         mode_box = tk.Frame(
             body, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=8,
         )
-        mode_box.pack(fill="x", pady=(0, 10))
+        mode_box.pack(fill="x", pady=(0, 8))
 
         init_mode = default_mode if default_mode in ("zip", "preset", "share_code") else "zip"
         self.mode_var = tk.StringVar(value=init_mode)
         self.mode_var.trace_add("write", lambda *_: self._sync_ui())
 
         mode_specs = (
-            ("zip", f"Modpack ZIP ({PACK_ZIP_SUFFIX}) — bundles selected mods for offline sharing"),
-            ("preset", f"Modlist Preset ({PRESET_FILE_SUFFIX}) — lightweight manifest, no bundled files"),
-            ("share_code", f"Share Code ({SHARE_CODE_PREFIX}...) — compact text code copied to clipboard"),
+            ("zip", f"Modpack ZIP ({PACK_ZIP_SUFFIX}) — recommended for clean installs; bundles mod packages"),
+            ("preset", f"Modlist Preset ({PRESET_FILE_SUFFIX}) — lightweight modlist only (no mod files)"),
+            ("share_code", f"Share Code ({SHARE_CODE_PREFIX}...) — references locally installed mods (no mod files)"),
         )
         self.mode_buttons: dict[str, tk.Radiobutton] = {}
         for key, label in mode_specs:
@@ -225,12 +365,29 @@ class TkPackExportDialog(tk.Toplevel):
                 activeforeground=FG,
                 font=(UI_FONT, 9),
                 anchor="w",
+                justify="left",
                 highlightthickness=0,
                 bd=0,
                 cursor="hand2",
             )
             rb.pack(fill="x", pady=1)
             self.mode_buttons[key] = rb
+
+        self.sharing_tip_frame = tk.Frame(
+            body, bg="#1a222b", highlightbackground="#2e4359", highlightthickness=1, padx=10, pady=6,
+        )
+        self.sharing_tip_frame.pack(fill="x", pady=(0, 10))
+        self.sharing_tip_lbl = tk.Label(
+            self.sharing_tip_frame,
+            text=_CLEAN_INSTALL_TIP_TEXT,
+            bg="#1a222b",
+            fg="#c2d6ea",
+            font=(UI_FONT, 8),
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        )
+        self.sharing_tip_lbl.pack(fill="x")
 
         # Metadata fields
         form = tk.Frame(body, bg=BG)
@@ -321,11 +478,12 @@ class TkPackExportDialog(tk.Toplevel):
             font=(UI_FONT, 8), anchor="w", justify="left", wraplength=540,
         )
         self.preview_detail_lbl.pack(fill="x", pady=(2, 0))
-        tk.Label(
+        self.preview_note_lbl = tk.Label(
             self.preview_frame,
             text="Configs are privacy-scrubbed before export. Vendor DLLs (e.g. DLSS/FSR) are never bundled.",
             bg=SURFACE, fg="#7c7c7c", font=(UI_FONT, 8), anchor="w", justify="left", wraplength=540,
-        ).pack(fill="x", pady=(4, 0))
+        )
+        self.preview_note_lbl.pack(fill="x", pady=(4, 0))
 
         # Inline Share Code output strip (shown in share_code mode)
         self.share_code_frame = tk.Frame(body, bg=BG)
@@ -351,28 +509,28 @@ class TkPackExportDialog(tk.Toplevel):
         self.status_lbl = tk.Label(body, textvariable=self.status_var, bg=BG, fg=MUTED, font=(UI_FONT, 8), anchor="w")
         self.status_lbl.pack(fill="x", pady=(6, 0))
 
-        # Footer
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
-        footer = tk.Frame(self, bg=HEADER, padx=14, pady=10)
-        footer.pack(fill="x")
+        def _fit_export_body(width: int) -> None:
+            inner = max(120, width - 28)
+            self._body_canvas.itemconfigure(self._body_win_id, width=width)
+            wrap = max(120, inner - 24)
+            self.sharing_tip_lbl.configure(wraplength=wrap)
+            self.preview_detail_lbl.configure(wraplength=wrap)
+            self.preview_note_lbl.configure(wraplength=wrap)
+            for rb in self.mode_buttons.values():
+                rb.configure(wraplength=max(120, wrap - 24))
 
-        self.cancel_btn = tk.Button(
-            footer, text="Cancel", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=12, pady=4, cursor="hand2", command=self._on_cancel,
-        )
-        self.cancel_btn.pack(side="right", padx=(6, 0))
-
-        self.export_btn = tk.Button(
-            footer, text="Export Modpack ZIP…", bg=ACCENT, fg=ACCENT_FG,
-            activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
-            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=4, cursor="hand2",
-            command=self.confirm,
-        )
-        self.export_btn.pack(side="right")
-
+        self._body_canvas.bind("<Configure>", lambda e: _fit_export_body(e.width))
         self.bind("<Escape>", lambda _e: self._on_cancel())
         self._sync_ui()
+
+        width = 620
+        self.update_idletasks()
+        _fit_export_body(width - self._body_scroll.winfo_reqwidth())
+        self.update_idletasks()
+        req_h = hdr.winfo_reqheight() + body.winfo_reqheight() + footer.winfo_reqheight() + 20
+        max_h = max(440, self.maxsize()[1] - 48)
+        self.geometry(f"{width}x{min(max(500, req_h), max_h)}")
+        self.deiconify()
 
     def included_mods(self) -> tuple[list[ModPackage], list[ModPackage]]:
         """Return (included, excluded) enabled mods under the current co-op filter setting."""
@@ -529,6 +687,327 @@ class TkPackExportDialog(tk.Toplevel):
         return self.accepted
 
 
+class TkMissingFirstPartyModsDialog(tk.Toplevel):
+    """Modal dark dialog listing missing first-party Dirt Town mods with official download links.
+
+    Pins its footer at the bottom and scrolls wrapped copy/lists so Close stays visible at 100%-200% Tk scaling.
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        missing_mods: list[Any] | tuple[Any, ...],
+        *,
+        pack_name: str = "",
+        other_missing_count: int = 0,
+        all_in_one_url: str = ALL_IN_ONE_BUNDLE_URL,
+        releases_url: str = GITHUB_RELEASES_URL,
+    ) -> None:
+        super().__init__(parent)
+        self.win = self
+        self.missing_mods: tuple[Any, ...] = tuple(missing_mods)
+        self.pack_name = (pack_name or "").strip()
+        self.other_missing_count = max(0, int(other_missing_count))
+        self.all_in_one_url = str(all_in_one_url or ALL_IN_ONE_BUNDLE_URL)
+        self.releases_url = str(releases_url or GITHUB_RELEASES_URL)
+        self.mod_rows: list[dict[str, Any]] = []
+        self._wrap_labels: list[tuple[tk.Label, int]] = []
+
+        self.withdraw()
+        self.title("Missing Dirt Town Mods")
+        self.minsize(480, 340)
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+
+        # Footer packed bottom FIRST so Close stays visible at 100%-200% Tk scaling and after resizing.
+        footer = tk.Frame(self, bg=HEADER, padx=14, pady=10)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(side="bottom", fill="x")
+
+        self.status_var = tk.StringVar(value="")
+        self.status_lbl = tk.Label(
+            footer, textvariable=self.status_var, bg=HEADER, fg=MUTED,
+            font=(UI_FONT, 8), anchor="w", justify="left",
+        )
+        self.status_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.close_btn = tk.Button(
+            footer, text="Close", bg=ACCENT, fg=ACCENT_FG,
+            activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=4,
+            cursor="hand2", command=self._on_close,
+        )
+        self.close_btn.pack(side="right")
+
+        # Scrollable main viewport
+        viewport = tk.Frame(self, bg=BG)
+        viewport.pack(fill="both", expand=True)
+        self._canvas = tk.Canvas(viewport, bg=BG, highlightthickness=0, bd=0, width=1, height=1)
+        self._scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=self._canvas.yview)
+        self._scrollbar.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._canvas.configure(yscrollcommand=self._scrollbar.set)
+
+        content = tk.Frame(self._canvas, bg=BG, padx=14, pady=12)
+        self._content_win_id = self._canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind("<Configure>", lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
+        _bind_canvas_mousewheel(self._canvas, self, self._canvas, content)
+
+        # Header row inside scroll area so long titles wrap safely at 200% scaling
+        hdr = tk.Frame(content, bg=BG)
+        hdr.pack(fill="x", pady=(0, 6))
+        badge = tk.Label(
+            hdr, text="FIRST-PARTY MODS", bg="#332a1b", fg=WARN,
+            font=(UI_FONT, 7, "bold"), padx=6, pady=2,
+        )
+        badge.pack(side="left", padx=(0, 8))
+        self.title_lbl = tk.Label(
+            hdr, text="Missing Official Dirt Town Mods", bg=BG, fg=FG,
+            font=(UI_FONT, 10, "bold"), anchor="w", justify="left",
+        )
+        self.title_lbl.pack(side="left", fill="x", expand=True)
+        self._wrap_labels.append((self.title_lbl, 120))
+
+        coop_cnt = sum(1 for mi in self.missing_mods if _mod_required_for_coop(mi))
+        if self.pack_name:
+            intro = (
+                f"Share code / pack '{self.pack_name}' references {len(self.missing_mods)} official "
+                f"Dirt Town mod(s) not installed locally"
+            )
+        else:
+            intro = (
+                f"This share code references {len(self.missing_mods)} official Dirt Town mod(s) "
+                "not installed locally"
+            )
+        intro += f" ({coop_cnt} required for co-op)." if coop_cnt else "."
+        intro += (
+            " The loader stays 100% offline — open an official download link below in your browser, "
+            "import the downloaded ZIP(s), then re-import or resume this share code."
+        )
+        self.intro_lbl = tk.Label(
+            content, text=intro, bg=BG, fg="#cfcfcf", font=(UI_FONT, 9), anchor="w", justify="left",
+        )
+        self.intro_lbl.pack(fill="x", pady=(0, 8))
+        self._wrap_labels.append((self.intro_lbl, 0))
+
+        tk.Label(
+            content,
+            text=f"MISSING FIRST-PARTY MODS ({len(self.missing_mods)})",
+            bg=BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        list_box = tk.Frame(content, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=8, pady=6)
+        list_box.pack(fill="x", pady=(0, 8))
+
+        summary_lines: list[str] = []
+        for idx, mi in enumerate(self.missing_mods):
+            entry = getattr(mi, "entry", mi)
+            mid = str(getattr(entry, "id", "") or "")
+            mname = str(getattr(entry, "name", mid) or mid)
+            mver = str(getattr(entry, "version", "") or "").strip()
+            ver_part = f"v{mver}" if mver else "version unspecified"
+            req_coop = _mod_required_for_coop(mi)
+            c_label, c_bg, c_fg = _missing_coop_badge_meta(mi)
+
+            row_bg = "#222222" if idx % 2 == 0 else SURFACE
+            row_f = tk.Frame(list_box, bg=row_bg, padx=6, pady=4)
+            row_f.pack(fill="x", pady=1)
+
+            c_badge = tk.Label(
+                row_f, text=c_label, bg=c_bg, fg=c_fg,
+                font=(UI_FONT, 7, "bold"), padx=6, pady=1,
+            )
+            c_badge.pack(side="right", padx=(6, 0))
+
+            info_lbl = tk.Label(
+                row_f, text=f"{mname} ({mid}) — {ver_part}", bg=row_bg, fg=FG,
+                font=(UI_FONT, 9), anchor="w", justify="left",
+            )
+            info_lbl.pack(side="left", fill="x", expand=True)
+            self._wrap_labels.append((info_lbl, 160))
+            _bind_canvas_mousewheel(self._canvas, row_f, c_badge, info_lbl)
+
+            self.mod_rows.append({
+                "id": mid,
+                "name": mname,
+                "version": mver,
+                "required_for_coop": req_coop,
+                "coop_badge_text": c_label,
+                "label": info_lbl,
+                "coop_badge": c_badge,
+            })
+            summary_lines.append(f"{mname} ({mid}) {ver_part} [{c_label}]")
+        self._summary_text = "\n".join(summary_lines)
+
+        if self.other_missing_count > 0:
+            extra_lbl = tk.Label(
+                content,
+                text=(
+                    f"Note: {self.other_missing_count} additional third-party mod(s) are also missing — "
+                    "check the preview list for their sources."
+                ),
+                bg=BG, fg=MUTED, font=(UI_FONT, 8), anchor="w", justify="left",
+            )
+            extra_lbl.pack(fill="x", pady=(0, 8))
+            self._wrap_labels.append((extra_lbl, 0))
+
+        tk.Label(
+            content, text="OFFICIAL DOWNLOAD LINKS", bg=BG, fg=MUTED,
+            font=(UI_FONT, 8, "bold"), anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        # Card 1: All-in-One Bundle
+        aio_card = tk.Frame(content, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=8)
+        aio_card.pack(fill="x", pady=(0, 8))
+        aio_title = tk.Label(
+            aio_card, text="All-in-One Bundle (Recommended — 1 download)",
+            bg=SURFACE, fg=FG, font=(UI_FONT, 9, "bold"), anchor="w", justify="left",
+        )
+        aio_title.pack(fill="x")
+        self._wrap_labels.append((aio_title, 24))
+        aio_desc = tk.Label(
+            aio_card,
+            text="Includes all official Dirt Town mods pre-staged together so you can get every missing first-party mod at once.",
+            bg=SURFACE, fg=MUTED, font=(UI_FONT, 8), anchor="w", justify="left",
+        )
+        aio_desc.pack(fill="x", pady=(2, 4))
+        self._wrap_labels.append((aio_desc, 24))
+        self.all_in_one_link_lbl = tk.Label(
+            aio_card, text=self.all_in_one_url, bg=SURFACE, fg=INFO,
+            font=(MONO_FONT, 8, "underline"), anchor="w", justify="left", cursor="hand2",
+        )
+        self.all_in_one_link_lbl.pack(fill="x", pady=(0, 6))
+        self.all_in_one_link_lbl.bind("<Button-1>", lambda _e: self.open_all_in_one_bundle())
+        self._wrap_labels.append((self.all_in_one_link_lbl, 24))
+        aio_btns = tk.Frame(aio_card, bg=SURFACE)
+        aio_btns.pack(fill="x")
+        self.all_in_one_btn = tk.Button(
+            aio_btns, text="Open All-in-One Bundle", bg=ACCENT, fg=ACCENT_FG,
+            activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", padx=10, pady=3,
+            cursor="hand2", command=self.open_all_in_one_bundle,
+        )
+        self.all_in_one_btn.pack(side="left", padx=(0, 6))
+        self.copy_all_in_one_btn = tk.Button(
+            aio_btns, text="Copy URL", bg=BTN, fg=FG,
+            activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=8, pady=3, cursor="hand2",
+            command=lambda: self.copy_url(self.all_in_one_url, "All-in-One Bundle"),
+        )
+        self.copy_all_in_one_btn.pack(side="left")
+
+        # Card 2: Latest GitHub Releases (Individual Mod Downloads)
+        rel_card = tk.Frame(content, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1, padx=10, pady=8)
+        rel_card.pack(fill="x")
+        rel_title = tk.Label(
+            rel_card, text="Latest GitHub Releases (Individual Mod Downloads)",
+            bg=SURFACE, fg=FG, font=(UI_FONT, 9, "bold"), anchor="w", justify="left",
+        )
+        rel_title.pack(fill="x")
+        self._wrap_labels.append((rel_title, 24))
+        rel_desc = tk.Label(
+            rel_card,
+            text="Download standalone ZIP archives for only the specific first-party mods listed above.",
+            bg=SURFACE, fg=MUTED, font=(UI_FONT, 8), anchor="w", justify="left",
+        )
+        rel_desc.pack(fill="x", pady=(2, 4))
+        self._wrap_labels.append((rel_desc, 24))
+        self.releases_link_lbl = tk.Label(
+            rel_card, text=self.releases_url, bg=SURFACE, fg=INFO,
+            font=(MONO_FONT, 8, "underline"), anchor="w", justify="left", cursor="hand2",
+        )
+        self.releases_link_lbl.pack(fill="x", pady=(0, 6))
+        self.releases_link_lbl.bind("<Button-1>", lambda _e: self.open_github_releases())
+        self._wrap_labels.append((self.releases_link_lbl, 24))
+        rel_btns = tk.Frame(rel_card, bg=SURFACE)
+        rel_btns.pack(fill="x")
+        self.releases_btn = tk.Button(
+            rel_btns, text="Open GitHub Releases (Individual Mods)", bg=BTN, fg=FG,
+            activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=3, cursor="hand2", command=self.open_github_releases,
+        )
+        self.releases_btn.pack(side="left", padx=(0, 6))
+        self.copy_releases_btn = tk.Button(
+            rel_btns, text="Copy URL", bg=BTN, fg=FG,
+            activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=8, pady=3, cursor="hand2",
+            command=lambda: self.copy_url(self.releases_url, "GitHub Releases"),
+        )
+        self.copy_releases_btn.pack(side="left")
+
+        _bind_canvas_mousewheel(
+            self._canvas,
+            hdr, badge, self.title_lbl, self.intro_lbl, list_box,
+            aio_card, aio_title, aio_desc, self.all_in_one_link_lbl, aio_btns,
+            rel_card, rel_title, rel_desc, self.releases_link_lbl, rel_btns,
+        )
+
+        def _fit_content(width: int) -> None:
+            self._canvas.itemconfigure(self._content_win_id, width=width)
+            inner = max(140, width - 28)
+            for lbl, margin in self._wrap_labels:
+                lbl.configure(wraplength=max(100, inner - margin))
+
+        self._canvas.bind("<Configure>", lambda e: _fit_content(e.width))
+
+        width = 600
+        self.update_idletasks()
+        _fit_content(width - self._scrollbar.winfo_reqwidth())
+        self.update_idletasks()
+        req_h = content.winfo_reqheight() + footer.winfo_reqheight() + 24
+        max_h = max(360, self.maxsize()[1] - 48)
+        self.geometry(f"{width}x{min(max(420, req_h), max_h)}")
+        self.deiconify()
+        self.close_btn.focus_set()
+
+    @property
+    def summary_text(self) -> str:
+        return self._summary_text
+
+    def open_all_in_one_bundle(self) -> bool:
+        opened = _open_external_url(self.all_in_one_url)
+        self.status_var.set(
+            "Opened All-in-One Bundle release page in your browser."
+            if opened
+            else f"Could not open browser — copy URL: {self.all_in_one_url}"
+        )
+        self.status_lbl.configure(fg=GOOD if opened else WARN)
+        return opened
+
+    def open_github_releases(self) -> bool:
+        opened = _open_external_url(self.releases_url)
+        self.status_var.set(
+            "Opened latest GitHub Releases page in your browser."
+            if opened
+            else f"Could not open browser — copy URL: {self.releases_url}"
+        )
+        self.status_lbl.configure(fg=GOOD if opened else WARN)
+        return opened
+
+    def copy_url(self, url: str, label: str) -> bool:
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(url)
+            self.update_idletasks()
+            self.status_var.set(f"Copied {label} URL to clipboard.")
+            self.status_lbl.configure(fg=GOOD)
+            return True
+        except tk.TclError:
+            return False
+
+    def _on_close(self) -> None:
+        self.destroy()
+
+    def show_modal(self) -> None:
+        self.grab_set()
+        self.master.wait_window(self)
+
+
 class TkPackImportPreviewDialog(tk.Toplevel):
     """Modal dark Trust & Diff Preview dialog shown before importing any modpack, preset, or share code."""
 
@@ -538,28 +1017,40 @@ class TkPackImportPreviewDialog(tk.Toplevel):
         inspection: Any,
         *,
         existing_profiles: set[str] | list[str] | None = None,
+        auto_popup_first_party: bool | None = None,
     ) -> None:
         super().__init__(parent)
         self.win = self
         self.inspection = inspection
         self._existing_profiles = set(existing_profiles or ())
+        self._auto_popup_first_party = auto_popup_first_party
+        self._first_party_popup_shown = False
+        self._last_first_party_dialog: TkMissingFirstPartyModsDialog | None = None
 
         self.accepted: bool = False
         self.result: dict[str, Any] | None = None
         self.mod_vars: dict[str, tk.BooleanVar] = {}
         self._mod_rows: dict[str, dict[str, Any]] = {}
         self._auto_unchecked_client_ids: set[str] = set()
+        self._wrap_labels: list[tuple[tk.Label, int]] = []
+
+        (
+            self._missing_mods,
+            self._missing_first_party_mods,
+            self._missing_coop_required_mods,
+            self._can_import_partial,
+        ) = _extract_missing_groups(inspection)
 
         pack_name = getattr(inspection, "name", "") or "Modpack"
+        self.withdraw()
         self.title(f"Import Modpack — {pack_name}")
-        self.geometry("760x620")
-        self.minsize(620, 480)
+        self.minsize(540, 400)
         self.configure(bg=BG)
         self.transient(parent)
 
-        # Header metadata
+        # Header metadata (pinned top)
         hdr = tk.Frame(self, bg=HEADER, padx=14, pady=10)
-        hdr.pack(fill="x")
+        hdr.pack(side="top", fill="x")
         top_row = tk.Frame(hdr, bg=HEADER)
         top_row.pack(fill="x")
         self.title_lbl = tk.Label(
@@ -601,15 +1092,58 @@ class TkPackImportPreviewDialog(tk.Toplevel):
 
         description = str(getattr(inspection, "description", "") or "").strip()
         if description:
-            tk.Label(
+            desc_lbl = tk.Label(
                 hdr, text=description, bg=HEADER, fg="#bdbdbd",
                 font=(UI_FONT, 8), anchor="w", justify="left", wraplength=720,
-            ).pack(fill="x", pady=(4, 0))
+            )
+            desc_lbl.pack(fill="x", pady=(4, 0))
+            self._wrap_labels.append((desc_lbl, 28))
 
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(side="top", fill="x")
 
-        body = tk.Frame(self, bg=BG, padx=14, pady=10)
-        body.pack(fill="both", expand=True)
+        # Footer (pinned bottom BEFORE scrollable body so Cancel/Import never clip at 100%-200% Tk scaling)
+        footer = tk.Frame(self, bg=HEADER, padx=14, pady=10)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(side="bottom", fill="x")
+
+        self.status_var = tk.StringVar(value="")
+        self.status_lbl = tk.Label(
+            footer, textvariable=self.status_var, bg=HEADER, fg=MUTED,
+            font=(UI_FONT, 8), anchor="w", justify="left", wraplength=460,
+        )
+        self.status_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.cancel_btn = tk.Button(
+            footer, text="Cancel", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=12, pady=4, cursor="hand2", command=self._on_cancel,
+        )
+        self.cancel_btn.pack(side="right", padx=(6, 0))
+
+        self.import_btn = tk.Button(
+            footer, text="Import Pack", bg=ACCENT, fg=ACCENT_FG,
+            activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=4, cursor="hand2",
+            command=self.confirm,
+        )
+        self.import_btn.pack(side="right")
+
+        # Scrollable main viewport so long warnings, banners, mod rows, and options all scroll smoothly
+        viewport = tk.Frame(self, bg=BG)
+        viewport.pack(fill="both", expand=True)
+        self._mods_canvas = tk.Canvas(viewport, bg=BG, highlightthickness=0, bd=0, width=1, height=1)
+        self._mods_scroll = ttk.Scrollbar(viewport, orient="vertical", command=self._mods_canvas.yview)
+        self._mods_scroll.pack(side="right", fill="y")
+        self._mods_canvas.pack(side="left", fill="both", expand=True)
+        self._mods_canvas.configure(yscrollcommand=self._mods_scroll.set)
+
+        body = tk.Frame(self._mods_canvas, bg=BG, padx=14, pady=10)
+        self._mods_win_id = self._mods_canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind(
+            "<Configure>",
+            lambda _e: self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all")),
+        )
+        _bind_canvas_mousewheel(self._mods_canvas, self, self._mods_canvas, body)
 
         # Prominent Amber Trust Warning Banner for Win64 .dll executables
         dll_ids = tuple(getattr(inspection, "untrusted_dll_mod_ids", getattr(inspection, "dll_mod_ids", ())) or ())
@@ -639,9 +1173,93 @@ class TkPackImportPreviewDialog(tk.Toplevel):
                 anchor="w", justify="left", wraplength=700,
             )
             self.dll_warning_lbl.pack(fill="x", pady=(4, 0))
+            self._wrap_labels.append((self.dll_warning_lbl, 28))
             self.dll_warning_frame.pack(fill="x", pady=(0, 8))
         else:
             self.dll_warning_lbl = tk.Label(self.dll_warning_frame, textvariable=self.dll_warning_var)
+
+        # Prominent Missing Mods Summary Banner
+        has_missing = bool(self._missing_mods)
+        has_coop_missing = bool(self._missing_coop_required_mods)
+        miss_bg = "#281b1a" if has_coop_missing else "#241f17"
+        miss_bd = "#6b3b36" if has_coop_missing else "#594626"
+        miss_title_fg = "#f3c4be" if has_coop_missing else "#efd4a5"
+        miss_detail_fg = "#d9c3c0" if has_coop_missing else "#d6c8ad"
+
+        self.missing_mods_frame = tk.Frame(
+            body, bg=miss_bg, highlightbackground=miss_bd, highlightthickness=1, padx=10, pady=8,
+        )
+        self.missing_banner_title_var = tk.StringVar(value="")
+        self.missing_banner_detail_var = tk.StringVar(value="")
+        self.download_first_party_btn = tk.Button(
+            self.missing_mods_frame,
+            text="Download Missing First-Party Mods…",
+            bg=ACCENT, fg=ACCENT_FG, activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", padx=10, pady=3,
+            cursor="hand2", command=self.show_missing_first_party_popup,
+        )
+        if has_missing:
+            miss_hdr = tk.Frame(self.missing_mods_frame, bg=miss_bg)
+            miss_hdr.pack(fill="x")
+            tk.Label(
+                miss_hdr, text="MISSING MODS",
+                bg="#472220" if has_coop_missing else "#3d2f18",
+                fg=ERR if has_coop_missing else WARN,
+                font=(UI_FONT, 7, "bold"), padx=6, pady=1,
+            ).pack(side="left", padx=(0, 8))
+            if has_coop_missing:
+                m_title = (
+                    f"{len(self._missing_mods)} missing mod(s) — "
+                    f"{len(self._missing_coop_required_mods)} required for co-op"
+                )
+            else:
+                m_title = f"{len(self._missing_mods)} optional mod(s) not installed locally"
+            self.missing_banner_title_var.set(m_title)
+            self.missing_banner_title_lbl = tk.Label(
+                miss_hdr, textvariable=self.missing_banner_title_var,
+                bg=miss_bg, fg=miss_title_fg, font=(UI_FONT, 9, "bold"), anchor="w", justify="left",
+            )
+            self.missing_banner_title_lbl.pack(side="left", fill="x", expand=True)
+            self._wrap_labels.append((self.missing_banner_title_lbl, 120))
+
+            if has_coop_missing:
+                if self._can_import_partial:
+                    m_detail = (
+                        "Co-op will not match the host until all Co-op Required mods are installed. "
+                        "Check 'Allow partial profile' below to import available mods now and save a resume checklist; "
+                        "after installing the missing mods, re-import or resume this share code to complete the profile. "
+                        "For groups starting from a clean install, ask the host for a bundled .dtpack.zip."
+                    )
+                else:
+                    m_detail = (
+                        "Co-op will not match the host until all Co-op Required mods are installed, and none of this "
+                        "pack's mods are installed locally yet. Install the missing mods first, then re-import this "
+                        "share code — or ask the host for a bundled .dtpack.zip."
+                    )
+            elif self._can_import_partial:
+                m_detail = (
+                    "Missing mods are Client-only / Optional, so co-op sync is unaffected. "
+                    "Importing will skip them and save a resume checklist so you can complete the profile after adding them."
+                )
+            else:
+                m_detail = (
+                    "None of the mods in this pack are installed locally yet. Install them first or ask the "
+                    "pack creator for a bundled .dtpack.zip."
+                )
+            self.missing_banner_detail_var.set(m_detail)
+            self.missing_banner_detail_lbl = tk.Label(
+                self.missing_mods_frame, textvariable=self.missing_banner_detail_var,
+                bg=miss_bg, fg=miss_detail_fg, font=(UI_FONT, 8), anchor="w", justify="left", wraplength=700,
+            )
+            self.missing_banner_detail_lbl.pack(fill="x", pady=(4, 0))
+            self._wrap_labels.append((self.missing_banner_detail_lbl, 28))
+
+            if self._missing_first_party_mods:
+                self.download_first_party_btn.pack(anchor="w", pady=(6, 0))
+            self.missing_mods_frame.pack(fill="x", pady=(0, 8))
+        else:
+            self.missing_banner_title_lbl = tk.Label(self.missing_mods_frame, textvariable=self.missing_banner_title_var)
+            self.missing_banner_detail_lbl = tk.Label(self.missing_mods_frame, textvariable=self.missing_banner_detail_var)
 
         # Warnings summary block (missing, mismatches, solo_only, providers, build mismatch)
         self.warnings_lines = self._build_warning_lines(inspection)
@@ -654,10 +1272,12 @@ class TkPackImportPreviewDialog(tk.Toplevel):
                 font=(UI_FONT, 7, "bold"), anchor="w",
             ).pack(fill="x", pady=(0, 2))
             for line in self.warnings_lines[:6]:
-                tk.Label(
+                wlbl = tk.Label(
                     self.warnings_frame, text=f"• {line}", bg="#201d18", fg="#d6c5a3",
                     font=(UI_FONT, 8), anchor="w", justify="left", wraplength=700,
-                ).pack(fill="x", pady=1)
+                )
+                wlbl.pack(fill="x", pady=1)
+                self._wrap_labels.append((wlbl, 28))
             if len(self.warnings_lines) > 6:
                 tk.Label(
                     self.warnings_frame, text=f"+{len(self.warnings_lines) - 6} more warning(s)",
@@ -691,28 +1311,12 @@ class TkPackImportPreviewDialog(tk.Toplevel):
         )
         self.select_all_btn.pack(side="right")
 
-        # Scrollable per-mod checkbox list
+        # Per-mod review list container inside the scrollable preview body
         list_outer = tk.Frame(body, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1)
-        list_outer.pack(fill="both", expand=True)
-        self._mods_canvas = tk.Canvas(list_outer, bg=SURFACE, highlightthickness=0, bd=0)
-        self._mods_scroll = tk.Scrollbar(
-            list_outer, orient="vertical", command=self._mods_canvas.yview,
-            bg=SURFACE, troughcolor=SURFACE, activebackground="#666666", width=8, relief="flat", bd=0,
-        )
-        self.mods_list_frame = tk.Frame(self._mods_canvas, bg=SURFACE, padx=6, pady=4)
-        self._mods_win_id = self._mods_canvas.create_window((0, 0), window=self.mods_list_frame, anchor="nw")
-        self._mods_canvas.configure(yscrollcommand=self._mods_scroll.set)
-        self._mods_canvas.pack(side="left", fill="both", expand=True)
-        self._mods_scroll.pack(side="right", fill="y")
-        self.mods_list_frame.bind(
-            "<Configure>",
-            lambda _e: self._mods_canvas.configure(scrollregion=self._mods_canvas.bbox("all")),
-        )
-        self._mods_canvas.bind(
-            "<Configure>",
-            lambda e: self._mods_canvas.itemconfigure(self._mods_win_id, width=e.width),
-        )
-        _bind_canvas_mousewheel(self._mods_canvas, self._mods_canvas, self.mods_list_frame)
+        list_outer.pack(fill="x")
+        self.mods_list_frame = tk.Frame(list_outer, bg=SURFACE, padx=6, pady=4)
+        self.mods_list_frame.pack(fill="x")
+        _bind_canvas_mousewheel(self._mods_canvas, list_outer, self.mods_list_frame)
 
         self._populate_mod_rows(mods_seq)
 
@@ -741,6 +1345,23 @@ class TkPackImportPreviewDialog(tk.Toplevel):
         )
         self.profile_hint_lbl.pack(side="left", padx=(6, 0))
 
+        # Explicit Partial Profile Opt-In Checkbox (shown when mods are missing)
+        default_allow_partial = (not has_missing) or (self._can_import_partial and not has_coop_missing)
+        self.allow_partial_var = tk.BooleanVar(value=default_allow_partial)
+        self.allow_partial_var.trace_add("write", lambda *_: self._refresh_selected_count())
+        self.allow_partial_cb = tk.Checkbutton(
+            opts_frame,
+            text="Allow partial profile (skip missing mods and save resume checklist)",
+            variable=self.allow_partial_var,
+            bg=BG, fg=FG, selectcolor=CHECK_BG, activebackground=BG, activeforeground=FG,
+            disabledforeground="#666666",
+            font=(UI_FONT, 9), anchor="w", justify="left", highlightthickness=0, bd=0,
+            cursor="hand2" if (has_missing and self._can_import_partial) else "arrow",
+            state="normal" if (has_missing and self._can_import_partial) else "disabled",
+        )
+        if has_missing:
+            self.allow_partial_cb.pack(fill="x", pady=1)
+
         self.include_client_only_var = tk.BooleanVar(value=True)
         self.include_client_only_var.trace_add("write", lambda *_: self._on_include_client_only_changed())
         self.include_client_only_cb = tk.Checkbutton(
@@ -748,7 +1369,7 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             text="Include Client-Only mods from pack (uncheck to keep your local client-only visuals/audio)",
             variable=self.include_client_only_var,
             bg=BG, fg=FG, selectcolor=CHECK_BG, activebackground=BG, activeforeground=FG,
-            font=(UI_FONT, 9), anchor="w", highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), anchor="w", justify="left", highlightthickness=0, bd=0, cursor="hand2",
         )
         self.include_client_only_cb.pack(fill="x", pady=1)
 
@@ -758,7 +1379,7 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             text="Overwrite existing mods when version/hash differs",
             variable=self.overwrite_existing_var,
             bg=BG, fg=FG, selectcolor=CHECK_BG, activebackground=BG, activeforeground=FG,
-            font=(UI_FONT, 9), anchor="w", highlightthickness=0, bd=0, cursor="hand2",
+            font=(UI_FONT, 9), anchor="w", justify="left", highlightthickness=0, bd=0, cursor="hand2",
         )
         self.overwrite_existing_cb.pack(fill="x", pady=1)
 
@@ -775,39 +1396,76 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             variable=self.import_configs_var,
             bg=BG, fg=FG, selectcolor=CHECK_BG, activebackground=BG, activeforeground=FG,
             disabledforeground="#666666",
-            font=(UI_FONT, 9), anchor="w", highlightthickness=0, bd=0,
+            font=(UI_FONT, 9), anchor="w", justify="left", highlightthickness=0, bd=0,
             cursor="hand2" if has_configs else "arrow",
             state="normal" if has_configs else "disabled",
         )
         self.import_configs_cb.pack(fill="x", pady=1)
 
-        # Footer
-        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
-        footer = tk.Frame(self, bg=HEADER, padx=14, pady=10)
-        footer.pack(fill="x")
+        def _fit_preview_body(width: int) -> None:
+            self._mods_canvas.itemconfigure(self._mods_win_id, width=width)
+            inner = max(160, width - 28)
+            for lbl, margin in self._wrap_labels:
+                lbl.configure(wraplength=max(100, inner - margin))
+            cb_wrap = max(140, inner - 24)
+            for cb in (
+                self.allow_partial_cb,
+                self.include_client_only_cb,
+                self.overwrite_existing_cb,
+                self.import_configs_cb,
+            ):
+                cb.configure(wraplength=cb_wrap)
+            self.status_lbl.configure(wraplength=max(140, width - 220))
 
-        self.status_var = tk.StringVar(value="")
-        self.status_lbl = tk.Label(footer, textvariable=self.status_var, bg=HEADER, fg=MUTED, font=(UI_FONT, 8), anchor="w")
-        self.status_lbl.pack(side="left", fill="x", expand=True)
-
-        self.cancel_btn = tk.Button(
-            footer, text="Cancel", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
-            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
-            padx=12, pady=4, cursor="hand2", command=self._on_cancel,
-        )
-        self.cancel_btn.pack(side="right", padx=(6, 0))
-
-        self.import_btn = tk.Button(
-            footer, text="Import Pack", bg=ACCENT, fg=ACCENT_FG,
-            activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
-            font=(UI_FONT, 9, "bold"), relief="flat", padx=14, pady=4, cursor="hand2",
-            command=self.confirm,
-        )
-        self.import_btn.pack(side="right")
-
+        self._mods_canvas.bind("<Configure>", lambda e: _fit_preview_body(e.width))
         self.bind("<Escape>", lambda _e: self._on_cancel())
         self._sync_profile_hint()
         self._refresh_selected_count()
+
+        width = 760
+        self.update_idletasks()
+        _fit_preview_body(width - self._mods_scroll.winfo_reqwidth())
+        self.update_idletasks()
+        req_h = hdr.winfo_reqheight() + body.winfo_reqheight() + footer.winfo_reqheight() + 24
+        max_h = max(480, self.maxsize()[1] - 48)
+        self.geometry(f"{width}x{min(max(560, req_h), max_h)}")
+        self.deiconify()
+
+    def _should_auto_popup_first_party(self) -> bool:
+        if not self._missing_first_party_mods:
+            return False
+        return self._auto_popup_first_party is not False
+
+    def create_missing_first_party_dialog(self) -> TkMissingFirstPartyModsDialog:
+        return TkMissingFirstPartyModsDialog(
+            self,
+            self._missing_first_party_mods,
+            pack_name=str(getattr(self.inspection, "name", "") or ""),
+            other_missing_count=max(0, len(self._missing_mods) - len(self._missing_first_party_mods)),
+        )
+
+    def show_missing_first_party_popup(self) -> TkMissingFirstPartyModsDialog | None:
+        if not self._missing_first_party_mods:
+            return None
+        self._first_party_popup_shown = True
+        dlg = self.create_missing_first_party_dialog()
+        self._last_first_party_dialog = dlg
+        dlg.show_modal()
+        if self.winfo_exists():
+            try:
+                self.grab_set()
+                self.lift()
+                self.focus_set()
+            except tk.TclError:
+                pass
+        return dlg
+
+    def _maybe_auto_show_first_party_popup(self) -> None:
+        if self._first_party_popup_shown or not self._should_auto_popup_first_party():
+            return
+        if not self.winfo_exists():
+            return
+        self.show_missing_first_party_popup()
 
     @staticmethod
     def _build_warning_lines(inspection: Any) -> list[str]:
@@ -861,6 +1519,9 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             has_dll = bool(getattr(mod_insp, "contains_dll", False) or getattr(entry, "contains_dll", False))
             mp_scope = str(getattr(entry, "multiplayer_scope", "unknown") or "unknown")
             canonical_scope = _canonical_mp_scope(mp_scope)
+            is_first_party = _mod_is_first_party(mod_insp)
+            required_for_coop = _mod_required_for_coop(mod_insp)
+            source_label, source_url = _mod_source_info(mod_insp)
 
             var = tk.BooleanVar(value=not is_missing)
             self.mod_vars[mod_id] = var
@@ -882,7 +1543,7 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             )
             cb.pack(side="left", anchor="center")
 
-            # Pack right-side status, [DLL], and MP pills before expanding name so badges never clip.
+            # Pack right-side status, [DLL], MP, and Co-op Req pills before expanding name so badges never clip.
             status_text, st_bg, st_fg = _STATUS_BADGE_META.get(status, (status, "#252525", MUTED))
             status_lbl = tk.Label(
                 top, text=status_text, bg=st_bg, fg=st_fg,
@@ -906,6 +1567,15 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             )
             mp_lbl.pack(side="right", padx=(4, 0))
 
+            coop_lbl: tk.Label | None = None
+            if is_missing:
+                c_text, c_bg, c_fg = _missing_coop_badge_meta(mod_insp)
+                coop_lbl = tk.Label(
+                    top, text=c_text, bg=c_bg, fg=c_fg,
+                    font=(UI_FONT, 7, "bold"), padx=5, pady=1,
+                )
+                coop_lbl.pack(side="right", padx=(4, 0))
+
             kind_raw = str(getattr(entry, "kind", "plugin") or "plugin")
             kind_label = MOD_KIND_LABELS.get(kind_raw, kind_raw)
             ver = str(getattr(entry, "version", "") or "")
@@ -918,6 +1588,11 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             name_lbl.pack(side="left", fill="x", expand=True, padx=(4, 6))
 
             sub_parts: list[str] = []
+            if is_missing:
+                req_ver = f"v{ver}" if ver else "any version"
+                sub_parts.append(f"ID: {mod_id}  ·  Required: {req_ver}")
+                if is_first_party:
+                    sub_parts.append("Official Dirt Town mod")
             local_ver = str(getattr(mod_insp, "local_version", "") or "")
             if status == "version_mismatch" and local_ver:
                 sub_parts.append(f"Local: v{local_ver}")
@@ -930,20 +1605,37 @@ class TkPackImportPreviewDialog(tk.Toplevel):
                     sub_parts.append(f"Needs vendor DLL: {', '.join(str(x) for x in needs_prov)}")
                 else:
                     sub_parts.append("Needs user-supplied vendor DLL")
-            source_hint = str(getattr(entry, "source_hint", "") or "").strip()
-            if is_missing and source_hint:
-                sub_parts.append(f"Source: {source_hint}")
 
             wheel_widgets: list[tk.Misc] = [row_outer, top, cb, name_lbl, mp_lbl, status_lbl]
             if dll_lbl is not None:
                 wheel_widgets.append(dll_lbl)
+            if coop_lbl is not None:
+                wheel_widgets.append(coop_lbl)
             if sub_parts:
                 sub_lbl = tk.Label(
                     row_outer, text="  ·  ".join(sub_parts), bg=row_bg, fg="#8c8c8c",
-                    font=(UI_FONT, 7), anchor="w", padx=22,
+                    font=(UI_FONT, 7), anchor="w", justify="left", padx=22,
                 )
                 sub_lbl.pack(fill="x", pady=(1, 0))
+                self._wrap_labels.append((sub_lbl, 64))
                 wheel_widgets.append(sub_lbl)
+
+            source_lbl: tk.Label | None = None
+            if is_missing and source_label:
+                if source_url:
+                    source_lbl = tk.Label(
+                        row_outer, text=f"Source: {source_label} ↗", bg=row_bg, fg=INFO,
+                        font=(UI_FONT, 7, "underline"), anchor="w", justify="left", padx=22, cursor="hand2",
+                    )
+                    source_lbl.bind("<Button-1>", lambda _e, u=source_url: _open_external_url(u))
+                else:
+                    source_lbl = tk.Label(
+                        row_outer, text=f"Source: {source_label}", bg=row_bg, fg="#8c8c8c",
+                        font=(UI_FONT, 7), anchor="w", justify="left", padx=22,
+                    )
+                source_lbl.pack(fill="x", pady=(1, 0))
+                self._wrap_labels.append((source_lbl, 64))
+                wheel_widgets.append(source_lbl)
 
             _bind_canvas_mousewheel(self._mods_canvas, *wheel_widgets)
             self._mod_rows[mod_id] = {
@@ -951,11 +1643,17 @@ class TkPackImportPreviewDialog(tk.Toplevel):
                 "checkbox": cb,
                 "name_lbl": name_lbl,
                 "mp_lbl": mp_lbl,
+                "coop_lbl": coop_lbl,
+                "source_lbl": source_lbl,
+                "source_label": source_label,
+                "source_url": source_url,
                 "status_lbl": status_lbl,
                 "dll_lbl": dll_lbl,
                 "status": status,
                 "canonical_scope": canonical_scope,
                 "contains_dll": has_dll,
+                "is_first_party": is_first_party,
+                "required_for_coop": required_for_coop,
             }
 
     def _on_include_client_only_changed(self) -> None:
@@ -1002,6 +1700,25 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             self.profile_hint_lbl.configure(fg=WARN)
         else:
             self.profile_hint_var.set("")
+        if hasattr(self, "import_btn"):
+            self._refresh_selected_count()
+
+    def _partial_gate_error(self) -> str:
+        if not self._missing_mods:
+            return ""
+        if not self._can_import_partial:
+            return (
+                "None of the mods in this pack are installed locally — install them first "
+                "or ask the host for a bundled .dtpack.zip."
+            )
+        if not self.allow_partial_var.get():
+            if self._missing_coop_required_mods:
+                return (
+                    "Missing co-op required mod(s) — install them first, or check "
+                    "'Allow partial profile' to skip them and save a resume checklist."
+                )
+            return "Check 'Allow partial profile' to import while mods are missing."
+        return ""
 
     def _refresh_selected_count(self) -> None:
         total = len(self._mod_rows)
@@ -1011,12 +1728,25 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             if mv.get() and self._mod_rows[mid]["status"] != "missing"
         )
         self.selected_count_var.set(f"{checked} / {total} selected")
-        if available == 0 and total > 0:
+
+        name = self.profile_name_var.get().strip()
+        partial_err = self._partial_gate_error()
+        if not name:
+            self.status_var.set("Enter a target profile name.")
+            self.status_lbl.configure(fg=ERR)
+            self.import_btn.configure(state="disabled")
+        elif partial_err:
+            self.status_var.set(partial_err)
+            self.status_lbl.configure(fg=WARN)
+            self.import_btn.configure(state="disabled")
+        elif available == 0 and total > 0:
             self.status_var.set("No mods in this pack are installed or bundled locally.")
             self.status_lbl.configure(fg=WARN)
+            self.import_btn.configure(state="normal")
         else:
             self.status_var.set(f"{checked} mod(s) ready to import into profile.")
             self.status_lbl.configure(fg=MUTED)
+            self.import_btn.configure(state="normal")
 
     def import_options(self) -> dict[str, Any]:
         """Return chosen import options cleanly for callers and headless tests."""
@@ -1035,10 +1765,17 @@ class TkPackImportPreviewDialog(tk.Toplevel):
             "include_client_only": bool(self.include_client_only_var.get()),
             "overwrite_existing": bool(self.overwrite_existing_var.get()),
             "import_configs": bool(self.import_configs_var.get()) and bool(configs_seq),
+            "allow_partial": bool(self.allow_partial_var.get()) if self._missing_mods else True,
             "selected_mod_ids": selected,
         }
 
     def confirm(self) -> bool:
+        if not self.profile_name_var.get().strip():
+            self._refresh_selected_count()
+            return False
+        if self._partial_gate_error():
+            self._refresh_selected_count()
+            return False
         self.accepted = True
         self.result = self.import_options()
         self.destroy()
@@ -1050,6 +1787,8 @@ class TkPackImportPreviewDialog(tk.Toplevel):
 
     def show_modal(self) -> bool:
         self.grab_set()
+        if self._should_auto_popup_first_party() and not self._first_party_popup_shown:
+            self.after(10, self._maybe_auto_show_first_party_popup)
         self.master.wait_window(self)
         return self.accepted
 
