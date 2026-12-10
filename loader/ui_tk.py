@@ -73,8 +73,21 @@ from core import (
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
+try:
+    import packs
+except ImportError:  # pragma: no cover - optional while packs.py merges
+    packs = None  # type: ignore[assignment]
 import steam
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
+from ui_pack_tk import (
+    TkPackExportDialog,
+    TkPackImportPreviewDialog,
+    TkShareCodeDialog,
+)
+try:
+    import win_dnd
+except ImportError:  # pragma: no cover - optional while win_dnd.py merges
+    win_dnd = None  # type: ignore[assignment]
 
 
 BG = "#181818"
@@ -1494,11 +1507,20 @@ class _TkTooltip:
 
 
 class TkLoaderApp:
-    def __init__(self, root: tk.Tk, kit_dir: Path, data_dir: Path, loader_dir: Path):
+    def __init__(
+        self,
+        root: tk.Tk,
+        kit_dir: Path,
+        data_dir: Path,
+        loader_dir: Path,
+        initial_paths: list[Path] | None = None,
+    ):
         self.root = root
         self.kit_dir = kit_dir
         self.data_dir = data_dir
         self.loader_dir = loader_dir
+        self._initial_paths: list[Path] = [Path(p) for p in (initial_paths or ())]
+        self._dnd_uninstall = None
         self.prefs_path = data_dir / "loader-prefs.json"
         self.prefs = self._load_prefs()
         self.mods: list[ModPackage] = []
@@ -1572,6 +1594,23 @@ class TkLoaderApp:
             padx=7, pady=2, cursor="hand2", state="disabled", command=self.on_delete_profile,
         )
         self.delete_profile_btn.pack(side="left")
+
+        self.share_pack_btn = tk.Menubutton(
+            prof_bar, text="Share…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=6, pady=2, cursor="hand2", direction="below",
+        )
+        self.share_pack_menu = tk.Menu(
+            self.share_pack_btn, tearoff=0, bg=BTN, fg=FG,
+            activebackground=BTN_ACTIVE, activeforeground=FG, font=(UI_FONT, 8),
+        )
+        self.share_pack_menu.add_command(label="Export Modpack / Preset…", command=self.on_export_pack)
+        self.share_pack_menu.add_command(label="Copy Share Code", command=self.on_copy_share_code)
+        self.share_pack_menu.add_separator()
+        self.share_pack_menu.add_command(label="Import Pack / Preset File…", command=self.on_import_pack_file)
+        self.share_pack_menu.add_command(label="Paste Share Code…", command=self.on_paste_share_code)
+        self.share_pack_btn.configure(menu=self.share_pack_menu)
+        self.share_pack_btn.pack(side="left", padx=(4, 0))
 
         # Compact Multiplayer Scope Filter Strip
         mp_filter_bar = tk.Frame(left, bg=BG)
@@ -1911,6 +1950,22 @@ class TkLoaderApp:
         self.refresh_profiles()
         self.reload_mods(restore_ingame=True)
         self.refresh_state()
+
+        dnd_mod = win_dnd
+        if dnd_mod is None:
+            try:
+                import win_dnd as dnd_mod  # type: ignore[import-not-found]
+            except ImportError:
+                dnd_mod = None
+        self._dnd_uninstall = (
+            dnd_mod.install_tk_file_drop(self.root, self.on_dropped_files)
+            if dnd_mod is not None
+            else None
+        )
+        if self._dnd_uninstall is not None:
+            self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        if self._initial_paths:
+            self.root.after(0, lambda paths=list(self._initial_paths): self.on_dropped_files(paths))
 
     def _sync_right_scrollregion(self) -> None:
         """Clamp top-right details canvas scrollregion strictly to actual content height."""
@@ -2967,13 +3022,431 @@ class TkLoaderApp:
                 )
         return imported, errors
 
+    def _on_root_destroy(self, event) -> None:
+        if getattr(event, "widget", None) is self.root and self._dnd_uninstall is not None:
+            uninstall = self._dnd_uninstall
+            self._dnd_uninstall = None
+            try:
+                uninstall()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _packs_module():
+        global packs
+        if packs is None:
+            try:
+                import packs as loaded  # type: ignore[import-not-found]
+                packs = loaded
+            except ImportError:
+                return None
+        return packs
+
+    def _require_packs(self):
+        mod = self._packs_module()
+        if mod is None:
+            raise RuntimeError("Modpack support (packs.py) is not available.")
+        return mod
+
+    def _is_pack_file_path(self, path: Path) -> bool:
+        mod = self._packs_module()
+        if mod is not None and hasattr(mod, "is_pack_file"):
+            try:
+                return bool(mod.is_pack_file(path))
+            except Exception:
+                return False
+        low = path.name.lower()
+        return low.endswith(".dtpack.zip") or low.endswith(".dtpreset.json")
+
+    def _current_game_build(self) -> str:
+        if self._last_status is not None:
+            return str(self._last_status.steam_manifest_build or self._last_status.build_id or steam.BUILD)
+        return str(steam.BUILD)
+
+    def _current_steam_branch(self) -> str:
+        if self._last_status is not None and self._last_status.steam_branch:
+            return str(self._last_status.steam_branch)
+        return ""
+
+    def _parsed_chainload_list(self) -> list[str]:
+        raw_chain = self.chainload_var.get().strip()
+        return parse_chainload_csv(raw_chain) if raw_chain else []
+
+    def _handle_incoming_files(self, paths: list[Path], *, show_error_dialog: bool = False) -> None:
+        candidates = [Path(p) for p in paths if Path(p).suffix.lower() in (".zip", ".json")]
+        if not candidates:
+            if paths:
+                self._set_status_msg(
+                    "Drop or select a .zip mod, .dtpack.zip modpack, or .dtpreset.json preset.",
+                    "warning",
+                )
+            return
+
+        pack_paths: list[Path] = []
+        mod_zips: list[Path] = []
+        other_jsons: list[Path] = []
+        for path in candidates:
+            if self._is_pack_file_path(path):
+                pack_paths.append(path)
+            elif path.suffix.lower() == ".zip":
+                mod_zips.append(path)
+            else:
+                other_jsons.append(path)
+
+        if mod_zips:
+            imported, errors = self.import_zip_paths(mod_zips)
+            if show_error_dialog and errors and not imported:
+                messagebox.showerror("Import Failed", "\n".join(f"{name}: {msg}" for name, msg in errors[:5]))
+
+        for pack_path in pack_paths:
+            self.open_pack_import(pack_path)
+
+        if other_jsons and not pack_paths and not mod_zips:
+            msg = f"Not a Dirt Town modpack or preset: {other_jsons[0].name}"
+            self.append_log(msg)
+            self._set_status_msg(msg, "warning")
+            if show_error_dialog:
+                messagebox.showwarning("Unrecognized File", msg, parent=self.root)
+
+    def on_dropped_files(self, paths: list[Path]) -> None:
+        self._handle_incoming_files(paths, show_error_dialog=False)
+
     def on_import(self) -> None:
-        chosen = filedialog.askopenfilenames(title="Import Dirt Town Mod ZIPs", filetypes=[("Mod ZIP", "*.zip")])
+        chosen = filedialog.askopenfilenames(
+            title="Import Dirt Town Mods & Packs",
+            filetypes=[
+                ("Mods & Packs", "*.zip *.json"),
+                ("ZIP Archives", "*.zip"),
+                ("Modlist Presets", "*.dtpreset.json *.json"),
+            ],
+        )
         if not chosen:
             return
-        imported, errors = self.import_zip_paths([Path(p) for p in chosen])
-        if errors and not imported:
-            messagebox.showerror("Import Failed", "\n".join(f"{name}: {msg}" for name, msg in errors[:5]))
+        self._handle_incoming_files([Path(p) for p in chosen], show_error_dialog=True)
+
+    def export_pack_to_file(
+        self,
+        out_path: Path | str,
+        name: str,
+        *,
+        mode: str = "zip",
+        coop_only: bool = False,
+        omit_media: bool = True,
+        include_configs: bool = False,
+        description: str = "",
+        author: str = "",
+    ):
+        packs_mod = self._require_packs()
+        dest = Path(out_path)
+        enabled_ids = [m.id for m in self.enabled_mods()]
+        eff_order = self._effective_overlay_order() or None
+        chainloads = self._parsed_chainload_list()
+        common_kwargs = {
+            "overlay_order": eff_order,
+            "chainload_dlls": chainloads,
+            "coop_only": coop_only,
+            "include_configs": include_configs,
+            "game_dir": self._active_game_dir(),
+            "profile_dir": self._active_profile_dir(),
+            "kit_dir": self.kit_dir,
+            "data_dir": self.data_dir,
+            "game_build": self._current_game_build(),
+            "steam_branch": self._current_steam_branch(),
+            "description": description,
+            "author": author,
+        }
+        mode_norm = (mode or "zip").strip().lower()
+        if mode_norm in ("zip", "bundled", "pack"):
+            res = packs_mod.export_pack_zip(
+                dest, name, self.mods, enabled_ids, omit_media=omit_media, **common_kwargs,
+            )
+        elif mode_norm in ("preset", "json"):
+            res = packs_mod.export_preset_json(dest, name, self.mods, enabled_ids, **common_kwargs)
+        else:
+            raise ValueError(f"Unsupported pack export mode: {mode!r}")
+
+        self.append_log(
+            f"Exported {res.mode} pack '{res.name}' ({res.mod_count} mod(s), {res.total_bytes} bytes): {res.out_path}"
+        )
+        for note in res.warnings:
+            self.append_log(f"Pack export notice: {note}")
+        self._set_status_msg(f"Exported '{res.name}' ({res.mod_count} mod(s)).", "ok")
+        return res
+
+    def export_current_share_code(
+        self,
+        name: str | None = None,
+        *,
+        coop_only: bool = False,
+        include_configs: bool = False,
+        description: str = "",
+        author: str = "",
+    ):
+        packs_mod = self._require_packs()
+        active_prof = self.profile_var.get().strip()
+        pack_name = (name or "").strip() or (
+            active_prof if active_prof and active_prof != DEFAULT_PROFILE_LABEL else "Dirt Town Modlist"
+        )
+        enabled_ids = [m.id for m in self.enabled_mods()]
+        return packs_mod.export_share_code(
+            pack_name,
+            self.mods,
+            enabled_ids,
+            overlay_order=self._effective_overlay_order() or None,
+            chainload_dlls=self._parsed_chainload_list(),
+            coop_only=coop_only,
+            include_configs=include_configs,
+            game_dir=self._active_game_dir(),
+            profile_dir=self._active_profile_dir(),
+            kit_dir=self.kit_dir,
+            data_dir=self.data_dir,
+            game_build=self._current_game_build(),
+            steam_branch=self._current_steam_branch(),
+            description=description,
+            author=author,
+        )
+
+    def import_pack_source(
+        self,
+        source: Path | str,
+        *,
+        profile_name: str | None = None,
+        overwrite_profile: bool = False,
+        include_client_only: bool = True,
+        overwrite_existing: bool = False,
+        import_configs: bool = False,
+        selected_mod_ids=None,
+    ):
+        packs_mod = self._require_packs()
+        preserve_local: list[str] | None = None
+        if not include_client_only:
+            preserve_local = [
+                m.id
+                for m in self.enabled_mods()
+                if packs_mod.canonical_mp_scope(m.multiplayer.scope) == "client_only"
+            ]
+
+        res = packs_mod.apply_pack_import(
+            source,
+            self.kit_dir,
+            self.data_dir,
+            profile_name=profile_name,
+            overwrite_profile=overwrite_profile,
+            include_client_only=include_client_only,
+            preserve_local_client_only=preserve_local,
+            overwrite_existing=overwrite_existing,
+            import_configs=import_configs,
+            selected_mod_ids=selected_mod_ids,
+            game_dir=self._active_game_dir(),
+            profile_dir=self._active_profile_dir(),
+        )
+
+        first_select_id: str | None = None
+        if res.imported_mods:
+            last_imp = res.imported_mods[-1]
+            first_select_id = last_imp.id if hasattr(last_imp, "id") else str(last_imp)
+        elif res.enabled_ids:
+            first_select_id = str(res.enabled_ids[0])
+
+        self.reload_mods(select_id=first_select_id)
+        self.refresh_profiles(select_name=res.profile_name)
+        if res.profile_name:
+            self.apply_profile_by_name(res.profile_name)
+
+        self.append_log(
+            f"Imported pack profile '{res.profile_name}' "
+            f"({len(res.enabled_ids)} enabled, {len(res.imported_mods)} bundled imported, "
+            f"{len(res.exact_match_ids)} matched, {len(res.missing_ids)} missing)."
+        )
+        for note in res.warnings:
+            self.append_log(f"Pack import notice: {note}")
+        sev = "warning" if (res.missing_ids or res.warnings) else "ok"
+        self._set_status_msg(
+            f"Imported pack profile '{res.profile_name}' ({len(res.enabled_ids)} mod(s) enabled).",
+            sev,
+        )
+        return res
+
+    def open_pack_import(self, source: Path | str):
+        packs_mod = self._require_packs()
+        try:
+            inspection = packs_mod.inspect_pack(
+                source,
+                self.kit_dir,
+                self.data_dir,
+                current_game_build=self._current_game_build(),
+            )
+        except Exception as err:
+            label = source.name if isinstance(source, Path) else "share code"
+            self.append_log(f"Pack inspection failed ({label}): {err}")
+            self._set_status_msg(f"Pack import failed: {err}", "error")
+            messagebox.showerror("Modpack Import Failed", str(err), parent=self.root)
+            return None
+
+        existing_profiles = set(load_profiles(self.data_dir).keys())
+        dlg = TkPackImportPreviewDialog(
+            self.root,
+            inspection,
+            existing_profiles=existing_profiles,
+        )
+        if not dlg.show_modal():
+            return None
+
+        opts = dlg.result or dlg.import_options()
+        try:
+            return self.import_pack_source(
+                source,
+                profile_name=opts["profile_name"],
+                include_client_only=opts["include_client_only"],
+                overwrite_existing=opts["overwrite_existing"],
+                import_configs=opts["import_configs"],
+                selected_mod_ids=opts["selected_mod_ids"],
+            )
+        except Exception as err:
+            self.append_log(f"Pack import failed: {err}")
+            self._set_status_msg(f"Pack import failed: {err}", "error")
+            messagebox.showerror("Modpack Import Failed", str(err), parent=self.root)
+            return None
+
+    def _generate_share_code_from_dialog(self, opts: dict) -> str:
+        res = self.export_current_share_code(
+            opts["name"],
+            coop_only=opts["coop_only"],
+            include_configs=opts["include_configs"],
+            description=opts["description"],
+            author=opts["author"],
+        )
+        self.append_log(
+            f"Generated share code for '{res.name}' ({res.mod_count} mod(s), {len(res.share_code)} chars)."
+        )
+        self._set_status_msg(
+            f"Copied Share Code ({res.mod_count} mod(s), {len(res.share_code)} chars).",
+            "ok",
+        )
+        return res.share_code
+
+    def on_export_pack(self) -> None:
+        if not self.enabled_mods():
+            msg = "Enable at least one mod before exporting a modpack or preset."
+            self._set_status_msg(msg, "warning")
+            messagebox.showwarning("Export Modpack", msg, parent=self.root)
+            return
+        active_prof = self.profile_var.get().strip()
+        default_name = active_prof if active_prof and active_prof != DEFAULT_PROFILE_LABEL else "Dirt Town Modpack"
+        dlg = TkPackExportDialog(
+            self.root,
+            self.mods,
+            {m.id for m in self.enabled_mods()},
+            default_name=default_name,
+            game_build=self._current_game_build(),
+            steam_branch=self._current_steam_branch(),
+            on_copy_share_code=self._generate_share_code_from_dialog,
+        )
+        if not dlg.show_modal():
+            return
+        opts = dlg.result or dlg.export_options()
+        if opts["mode"] == "share_code":
+            if not dlg.last_share_code:
+                try:
+                    code = self._generate_share_code_from_dialog(opts)
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(code)
+                    self.root.update_idletasks()
+                except Exception as err:
+                    self.append_log(f"Share code export failed: {err}")
+                    self._set_status_msg(f"Share code export failed: {err}", "error")
+                    messagebox.showerror("Share Code Export Failed", str(err), parent=self.root)
+            return
+
+        try:
+            packs_mod = self._require_packs()
+            is_zip = opts["mode"] == "zip"
+            suggested = packs_mod.default_pack_filename(opts["name"], bundled=is_zip)
+            if is_zip:
+                dest = filedialog.asksaveasfilename(
+                    title="Export Dirt Town Modpack ZIP",
+                    initialfile=suggested,
+                    defaultextension=".dtpack.zip",
+                    filetypes=[("Dirt Town Modpack ZIP", "*.dtpack.zip"), ("ZIP Archives", "*.zip")],
+                )
+            else:
+                dest = filedialog.asksaveasfilename(
+                    title="Export Dirt Town Modlist Preset",
+                    initialfile=suggested,
+                    defaultextension=".dtpreset.json",
+                    filetypes=[("Dirt Town Modlist Preset", "*.dtpreset.json"), ("JSON Files", "*.json")],
+                )
+            if not dest:
+                return
+            out_path = Path(dest)
+            if is_zip and not out_path.name.lower().endswith(".zip"):
+                out_path = out_path.with_name(out_path.name + packs_mod.PACK_ZIP_SUFFIX)
+            elif not is_zip and not out_path.name.lower().endswith(".json"):
+                out_path = out_path.with_name(out_path.name + packs_mod.PRESET_FILE_SUFFIX)
+
+            res = self.export_pack_to_file(
+                out_path,
+                opts["name"],
+                mode=opts["mode"],
+                coop_only=opts["coop_only"],
+                omit_media=opts["omit_media"],
+                include_configs=opts["include_configs"],
+                description=opts["description"],
+                author=opts["author"],
+            )
+            warn_block = "\n\nNotices:\n" + "\n".join(f"• {w}" for w in res.warnings[:6]) if res.warnings else ""
+            messagebox.showinfo(
+                "Modpack Exported",
+                f"Saved '{res.name}' to:\n{res.out_path}\n\n"
+                f"Mods included: {res.mod_count} | Bundled: {res.bundled_mod_count} | Configs: {res.config_count}"
+                f"{warn_block}",
+                parent=self.root,
+            )
+        except Exception as err:
+            self.append_log(f"Pack export failed: {err}")
+            self._set_status_msg(f"Pack export failed: {err}", "error")
+            messagebox.showerror("Modpack Export Failed", str(err), parent=self.root)
+
+    def on_copy_share_code(self) -> None:
+        if not self.enabled_mods():
+            self._set_status_msg("Enable at least one mod before copying a share code.", "warning")
+            return
+        try:
+            res = self.export_current_share_code()
+            self.root.clipboard_clear()
+            self.root.clipboard_append(res.share_code)
+            self.root.update_idletasks()
+            self.append_log(
+                f"Copied share code for '{res.name}' ({res.mod_count} mod(s), {len(res.share_code)} chars) to clipboard."
+            )
+            self._set_status_msg(
+                f"Copied Share Code ({res.mod_count} mod(s), {len(res.share_code)} chars) to clipboard.",
+                "ok",
+            )
+        except Exception as err:
+            self.append_log(f"Share code export failed: {err}")
+            self._set_status_msg(f"Share code export failed: {err}", "error")
+            messagebox.showerror("Copy Share Code Failed", str(err), parent=self.root)
+
+    def on_import_pack_file(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Import Dirt Town Modpack or Preset",
+            filetypes=[
+                ("Modpacks & Presets", "*.dtpack.zip *.dtpreset.json *.zip *.json"),
+                ("Modpack ZIP", "*.dtpack.zip *.zip"),
+                ("Modlist Preset", "*.dtpreset.json *.json"),
+            ],
+        )
+        if not chosen:
+            return
+        self.open_pack_import(Path(chosen))
+
+    def on_paste_share_code(self) -> None:
+        dlg = TkShareCodeDialog(self.root)
+        code = dlg.show_modal()
+        if not code:
+            return
+        self.open_pack_import(code)
 
     def on_apply(self) -> None:
         try:
@@ -3212,9 +3685,14 @@ def smoke_test(kit_dir: Path, data_dir: Path, loader_dir: Path) -> int:
     return 0
 
 
-def run(kit_dir: Path, data_dir: Path, loader_dir: Path) -> int:
+def run(
+    kit_dir: Path,
+    data_dir: Path,
+    loader_dir: Path,
+    initial_paths: list[Path] | None = None,
+) -> int:
     _enable_windows_dpi()
     root = tk.Tk()
-    TkLoaderApp(root, kit_dir, data_dir, loader_dir)
+    TkLoaderApp(root, kit_dir, data_dir, loader_dir, initial_paths=initial_paths)
     root.mainloop()
     return 0
