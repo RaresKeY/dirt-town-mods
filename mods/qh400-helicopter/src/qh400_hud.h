@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dt_paper_button.h"
+
 #include "qh400_sim.h"
 
 namespace qh_hud {
@@ -53,7 +55,7 @@ struct ImGuiApi {
     void  (QH_HUD_ABI *push_id)(const char*);
     void  (QH_HUD_ABI *pop_id)();
     void  (QH_HUD_ABI *dummy)(const Vec2&);
-    bool  (QH_HUD_ABI *paper_button)(const char*, uint32_t, uint8_t, float, const char*);
+    DtPaperButton paper_button;
     void  (QH_HUD_ABI *header)(const char*, float, const char*, uint32_t, float, uint32_t);
     bool  (QH_HUD_ABI *checkbox)(const char*, bool*);
     Vec2  (QH_HUD_ABI *calc_text_size)(const char*, const char*, bool, float);

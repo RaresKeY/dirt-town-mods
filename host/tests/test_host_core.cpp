@@ -787,6 +787,31 @@ static void test_validate_mod_choices_ex_and_patch_overlap() {
     std::printf("[PASS] test_validate_mod_choices_ex_and_patch_overlap\n");
 }
 
+static bool __attribute__((ms_abi)) capture_staging_button(
+    const char* label, uint32_t style, uint8_t active, float padding, const char* help, float extra_width
+) {
+    assert(cstr_eq(label, "Close"));
+    assert(style == 3u);
+    assert(active == 1u);
+    assert(padding == 0.75f);
+    assert(cstr_eq(help, "Close the menu"));
+    assert(extra_width == 0.0f);
+    return true;
+}
+
+static void test_paper_button_call_contract() {
+    const DtPaperButton staging = DtPaperButton::resolve(reinterpret_cast<void*>(&capture_staging_button), true);
+    assert(staging);
+    assert(staging("Close", 3u, 1u, 0.75f, "Close the menu"));
+
+    const DtPaperButton legacy{+[](const char* label, uint32_t, uint8_t, float, const char*)
+        __attribute__((ms_abi)) { return cstr_eq(label, "Close"); }};
+    assert(legacy);
+    assert(legacy("Close", 0u, 1u, 0.75f, nullptr));
+    assert(!DtPaperButton{});
+    std::printf("[PASS] test_paper_button_call_contract\n");
+}
+
 static void test_mod_hover_keeps_pager_position() {
     using namespace dt_host_ui;
     static UiPoint cursor{};
@@ -2115,6 +2140,7 @@ int main() {
     test_chainload_forwarding_resolution();
     test_mod_status_provider_checks_and_large_manifest();
     test_validate_mod_choices_ex_and_patch_overlap();
+    test_paper_button_call_contract();
     test_mod_hover_keeps_pager_position();
     test_mod_settings_pagination();
     test_exe_hash_cache_and_pe_invalidation();

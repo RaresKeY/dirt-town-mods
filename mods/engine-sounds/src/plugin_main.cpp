@@ -18,6 +18,7 @@
 
 #include "dt_engine_sounds_api.h"
 #include "dt_mod_api.h"
+#include "dt_paper_button.h"
 #include "engine_voice_pool.h"
 #include "stock_fallback.h"
 
@@ -267,7 +268,6 @@ using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
 using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
 using SdlFreeFn = void (WIN_ABI *)(void*);
 using UiDrawLabelFn = void (WIN_ABI *)(int, UiVec2, const char*, float, int);
-using UiPaperButtonFn = bool (WIN_ABI *)(const char*, uint32_t, uint8_t, float, const char*);
 using UiSameLineFn = void (WIN_ABI *)(float, float);
 using UiCursorFn = UiVec2 (WIN_ABI *)();
 using UiSetCursorFn = void (WIN_ABI *)(const UiVec2&);
@@ -321,7 +321,7 @@ GetSettingsFn g_get_settings = nullptr;
 const uint8_t* g_menu_open_flag = nullptr;
 bool g_window_minimized = false;
 UiDrawLabelFn g_ui_draw_label = nullptr;
-UiPaperButtonFn g_ui_paper_button = nullptr;
+DtPaperButton g_ui_paper_button;
 UiSameLineFn g_ui_same_line = nullptr;
 UiCursorFn g_ui_cursor = nullptr;
 UiSetCursorFn g_ui_set_cursor = nullptr;
@@ -1797,7 +1797,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_menu_open_flag = static_cast<const uint8_t*>(api->resolve_rva(g_build->menu_open_flag));
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
-    g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(g_build->ui_paper_button));
+    g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
+        g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
     g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));

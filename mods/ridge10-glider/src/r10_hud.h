@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dt_paper_button.h"
+
 namespace r10_hud {
 
 #ifdef _WIN32
@@ -32,7 +34,7 @@ struct ImGuiApi {
     void  (R10_HUD_ABI *draw_label)(int, Vec2, const char*, float, int);
     void  (R10_HUD_ABI *same_line)(float offset_from_start_x, float spacing);
     float (R10_HUD_ABI *font_size)();
-    bool  (R10_HUD_ABI *paper_button)(const char*, uint32_t, uint8_t, float, const char*);
+    DtPaperButton paper_button;
     Vec2  (R10_HUD_ABI *calc_text_size)(const char*, const char*, bool, float);
     void* (R10_HUD_ABI *get_win_drawlist)();
     void  (R10_HUD_ABI *dummy)(const Vec2&);

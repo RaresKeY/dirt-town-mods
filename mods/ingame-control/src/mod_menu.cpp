@@ -1,6 +1,7 @@
 // Optional in-game MODS menu using Dirt Town's existing ImGui frame and widgets.
 // Freestanding Win64 DLL: zero DLL imports, dt_mod_init-only export, zero CRT.
 #include "dt_mod_api.h"
+#include "dt_paper_button.h"
 
 extern "C" {
 int _fltused = 0;
@@ -392,7 +393,7 @@ Point (*available)() = nullptr;
 void (*set_cursor)(const Point&) = nullptr;
 float (*font_size)() = nullptr;
 void (*draw_label)(int, Point, const char*, float, int) = nullptr;
-bool (*paper_button)(const char*, uint32_t, uint8_t, float, const char*) = nullptr;
+DtPaperButton paper_button;
 uint32_t (*modal_setup)() = nullptr;
 bool (*begin_window)(const char*, bool*, uint32_t) = nullptr;
 void (*end_window)() = nullptr;
@@ -1283,7 +1284,8 @@ extern "C" __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     set_cursor = resolve<decltype(set_cursor)>(api, tbl->set_cursor);
     font_size = resolve<decltype(font_size)>(api, tbl->font_size);
     draw_label = resolve<decltype(draw_label)>(api, tbl->draw_label);
-    paper_button = resolve<decltype(paper_button)>(api, tbl->paper_button);
+    paper_button = DtPaperButton::resolve(api->resolve_rva(tbl->paper_button),
+        tbl == &kBuild27290801 || tbl == &kBuild27267753);
     modal_setup = resolve<decltype(modal_setup)>(api, tbl->modal_setup);
     begin_window = resolve<decltype(begin_window)>(api, tbl->begin_window);
     end_window = resolve<decltype(end_window)>(api, tbl->end_window);

@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "dt_controls_ui_api.h"
+#include "dt_paper_button.h"
 #include "vf_bindings.h"
 #include "vf_math.h"
 
@@ -44,7 +45,7 @@ struct VfControlsImGuiApi {
     void     (VF_CTRL_UI_ABI *push_id)(const char*) = nullptr;
     void     (VF_CTRL_UI_ABI *pop_id)() = nullptr;
     void     (VF_CTRL_UI_ABI *dummy)(const VfUiVec2&) = nullptr;
-    bool     (VF_CTRL_UI_ABI *paper_button)(const char*, uint32_t, uint8_t, float, const char*) = nullptr;
+    DtPaperButton paper_button;
     bool     (VF_CTRL_UI_ABI *selectable)(const char*, bool, int, const VfUiVec2&) = nullptr;
     VfUiVec2 (VF_CTRL_UI_ABI *calc_text_size)(const char*, const char*, bool, float) = nullptr;
 };

@@ -88,6 +88,10 @@ so hovering entries does not move their controls. The Staging title screen
 uses **Universal Mods** for the loader button alongside the game's built-in
 Mods button.
 
+Paper buttons pass a zero extra-width adjustment on Staging builds
+`27267753` and `27290801`. Public `27184849` and Legacy `27140130` use
+the five-argument call.
+
 - [ ] Verify the controls and footer at small game window sizes from both the
   main menu and pause menu. Check that the label fits and opens Universal Mods,
   and that the pager and Close button stay in place when hovering varied notes.
@@ -136,10 +140,23 @@ launching with a replacement. Vendor DLLs are supplied locally.
 ## Verification
 
 Run automated in-game UI and Proton tests in a headless compositor with a
-private game profile. Use its private display for input and capture. [Desktop
-loader verification](mod-loader.md#verification)
+private game profile. Capture the private display. Follow the desktop loader's
+permission requirement for mouse and keyboard input. [Desktop loader
+verification](mod-loader.md#verification)
 
 - `tests/test_host_and_verify.py` compiles and runs [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp) under ASan+UBSan and builds `version.dll` from source via `host/build.py` (`-Wframe-larger-than=3072`), asserting `kernel32.dll`-only static imports and all 21 exports (`17` Windows `version.dll` exports `@1..@17` plus `ModLoaderApi @18`, `ModLoaderNoticeBottom @19`, `ModLoaderVersion @20`, `ModLoaderMachineDisplay @21`).
+- On Staging `27290801` in headless Proton at 1920×1080 and 125% UI scale,
+  **Universal Mods** opened from the title screen. The Mods pager stayed put
+  when hovering different entries. The Vehicle Framework SFX control changed
+  from 60% to 50% and back. The settings pager could reach QH-400, and its
+  auto-spawn explanation and Close button were both visible. A copied
+  Flower Hill save loaded with Vehicle Framework, S70, QH-400, and RIDGE 10
+  enabled. A small viewport and an active QH-400 sidecar remain unchecked.
+- On Public `27184849` in headless Proton, Flower Hill restored saved custom
+  vehicles with Core Optimizations, Vehicle Framework, S70, and TX240
+  active. Leave Site returned to the main menu and the game exited with no
+  new crash report. Core recorded 130 graphics cache hits, zero graphics
+  worker calls, 37 compute worker calls, and 15 completed prewarm jobs.
 - Live offscreen Steam Proton RTX 2080 Ti full-modded verification confirmed `version.dll` v0.4.2 loading all 9 active plugins simultaneously (`core-optimizations`, `materials`, `multiplayer-optimizations`, `dlss`, `ingame-control`, `resolution-picker`, `outlines`, `tow-optimization`, `qh400-helicopter`: `call=129/512`, `jump=49/512`, `sdl=17/512`, `gfx_rows=4/64`, `mod_settings=3`) with zero errors against unmodified Build `27184849` `dirttown.exe`.
 - On Steam Proton with an RTX 2080 Ti, the optional plugin opened the checkbox panel
   from the title-screen MODS button and F6. Applying choices enabled Resolution

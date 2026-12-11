@@ -12,6 +12,7 @@
 #include "dt_ground_query.h"
 #include "dt_heavy_shaders_api.h"
 #include "dt_mod_api.h"
+#include "dt_paper_button.h"
 #include "dt_temporal_mv_api.h"
 #include "dt_vehicle_framework_api.h"
 #include "dt_vehicle_opt_api.h"
@@ -593,7 +594,6 @@ using SdlSaveFileFn = bool (WIN_ABI *)(const char*, const void*, size_t);
 using SdlRenamePathFn = bool (WIN_ABI *)(const char*, const char*);
 using SdlFreeFn = void (WIN_ABI *)(void*);
 using UiDrawLabelFn = void (WIN_ABI *)(int, UiVec2, const char*, float, int);
-using UiPaperButtonFn = bool (WIN_ABI *)(const char*, uint32_t, uint8_t, float, const char*);
 using UiSameLineFn = void (WIN_ABI *)(float, float);
 using UiCursorFn = UiVec2 (WIN_ABI *)();
 using UiSetCursorFn = void (WIN_ABI *)(const UiVec2&);
@@ -796,7 +796,7 @@ SdlSaveFileFn* g_sdl_save_file_slot = nullptr;
 SdlRenamePathFn* g_sdl_rename_path_slot = nullptr;
 SdlFreeFn* g_sdl_free_slot = nullptr;
 UiDrawLabelFn g_ui_draw_label = nullptr;
-UiPaperButtonFn g_ui_paper_button = nullptr;
+DtPaperButton g_ui_paper_button;
 UiSameLineFn g_ui_same_line = nullptr;
 UiCursorFn g_ui_cursor = nullptr;
 UiSetCursorFn g_ui_set_cursor = nullptr;
@@ -7770,7 +7770,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         ? reinterpret_cast<RemoveWholeLogFn>(api->resolve_rva(g_build->remove_whole_log)) : nullptr;
 
     g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(g_build->ui_draw_label));
-    g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(g_build->ui_paper_button));
+    g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
+        g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(g_build->ui_same_line));
     g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(g_build->ui_cursor));
     g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(g_build->ui_set_cursor));

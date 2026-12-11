@@ -20,6 +20,7 @@
 
 #include "dt_asset_overlay_api.h"
 #include "dt_mod_api.h"
+#include "dt_paper_button.h"
 #include "overlay_core.h"
 
 #include <stddef.h>
@@ -254,7 +255,6 @@ using PackIsDirFn = uint8_t (*)(void* pack, const GccString* norm_key);
 using PackListDirFn = GccStringVec* (*)(GccStringVec* sret_out, void* pack, const GccString* norm_key);
 
 using UiDrawLabelFn = void (*)(int, UiVec2, const char*, float, int);
-using UiPaperButtonFn = bool (*)(const char*, uint32_t, uint8_t, float, const char*);
 using UiSameLineFn = void (*)(float, float);
 using UiCursorFn = UiVec2 (*)();
 using UiSetCursorFn = void (*)(const UiVec2&);
@@ -293,7 +293,7 @@ GameOpNewFn g_game_new = nullptr;
 GameOpDeleteFn g_game_delete = nullptr;
 
 UiDrawLabelFn g_ui_draw_label = nullptr;
-UiPaperButtonFn g_ui_paper_button = nullptr;
+DtPaperButton g_ui_paper_button;
 UiSameLineFn g_ui_same_line = nullptr;
 UiCursorFn g_ui_cursor = nullptr;
 UiSetCursorFn g_ui_set_cursor = nullptr;
@@ -2213,7 +2213,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
         g_game_new = reinterpret_cast<GameOpNewFn>(api->resolve_rva(p.op_new));
         g_game_delete = reinterpret_cast<GameOpDeleteFn>(api->resolve_rva(p.op_delete));
         g_ui_draw_label = reinterpret_cast<UiDrawLabelFn>(api->resolve_rva(p.ui_draw_label));
-        g_ui_paper_button = reinterpret_cast<UiPaperButtonFn>(api->resolve_rva(p.ui_paper_button));
+        g_ui_paper_button = DtPaperButton::resolve(api->resolve_rva(p.ui_paper_button),
+            g_profile == &kOverlay27290801 || g_profile == &kOverlay27267753);
         g_ui_same_line = reinterpret_cast<UiSameLineFn>(api->resolve_rva(p.ui_same_line));
         g_ui_cursor = reinterpret_cast<UiCursorFn>(api->resolve_rva(p.ui_cursor));
         g_ui_set_cursor = reinterpret_cast<UiSetCursorFn>(api->resolve_rva(p.ui_set_cursor));

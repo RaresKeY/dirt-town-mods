@@ -1881,7 +1881,6 @@ void on_mod_settings_ui(float row_height, void*) {
                 dirty = true;
             }
         }
-        g_ui.same_line(0.0f, unit * 0.40f);
         char slot_val[24]{};
         r10::format_paint_slot_value(g_paint.slots[g_paint_zone_ui], slot_val, sizeof(slot_val));
         g_paint_ui_tmp[0] = '\0';
@@ -1891,12 +1890,11 @@ void on_mod_settings_ui(float row_height, void*) {
         cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), " [");
         cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), slot_val);
         cstr_append(g_paint_ui_tmp, sizeof(g_paint_ui_tmp), "]");
-        const r10_hud::Vec2 p_lbl = g_ui.cursor();
-        g_ui.draw_label(0, {p_lbl.x, p_lbl.y + unit * 0.24f}, g_paint_ui_tmp, 0.0f, 0);
-        if (g_ui.dummy) g_ui.dummy({0.0f, 0.0f});
+        const float paint_label_y = origin.y + line_h * 3.0f;
+        g_ui.draw_label(0, {origin.x, paint_label_y}, g_paint_ui_tmp, 0.0f, 0);
 
         // Row 4: Optional Custom RGB sliders + Apply RGB + Reset Zone / Reset All to Stock
-        g_ui.set_cursor({origin.x, origin.y + line_h * 3.0f});
+        g_ui.set_cursor({origin.x, paint_label_y + unit * 1.3f});
         if (g_ui.slider_float) {
             g_ui.slider_float("R###r10_pr", &g_paint_custom_rgb[0], 0.0f, 1.0f, 0.0f);
             g_ui.slider_float("G###r10_pg", &g_paint_custom_rgb[1], 0.0f, 1.0f, 0.0f);
@@ -2058,7 +2056,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.draw_label        = reinterpret_cast<decltype(g_ui.draw_label)>(api->resolve_rva(g_build->ui_draw_label));
     g_ui.same_line         = reinterpret_cast<decltype(g_ui.same_line)>(api->resolve_rva(0x176E9C0u + id));
     g_ui.font_size         = reinterpret_cast<decltype(g_ui.font_size)>(api->resolve_rva(0x17696B0u + id));
-    g_ui.paper_button      = reinterpret_cast<decltype(g_ui.paper_button)>(api->resolve_rva(g_build->ui_paper_button));
+    g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
+        g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.calc_text_size    = reinterpret_cast<decltype(g_ui.calc_text_size)>(api->resolve_rva(0x1765F80u + id));
     g_ui.get_win_drawlist  = reinterpret_cast<decltype(g_ui.get_win_drawlist)>(api->resolve_rva(0x1769650u + id));
     g_ui.dummy             = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));

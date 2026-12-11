@@ -3623,7 +3623,8 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_ui.push_id             = reinterpret_cast<decltype(g_ui.push_id)>(api->resolve_rva(0x178A7F0u + id));
     g_ui.pop_id              = reinterpret_cast<decltype(g_ui.pop_id)>(api->resolve_rva(0x1799CB0u + id));
     g_ui.dummy               = reinterpret_cast<decltype(g_ui.dummy)>(api->resolve_rva(0x17FED90u + id));
-    g_ui.paper_button        = reinterpret_cast<decltype(g_ui.paper_button)>(api->resolve_rva(g_build->ui_paper_button));
+    g_ui.paper_button = DtPaperButton::resolve(api->resolve_rva(g_build->ui_paper_button),
+        g_build == &kBuild27290801 || g_build == &kBuild27267753);
     g_ui.header              = reinterpret_cast<decltype(g_ui.header)>(api->resolve_rva(g_build->ui_header));
     g_ui.checkbox            = reinterpret_cast<decltype(g_ui.checkbox)>(api->resolve_rva(0x180F220u + id));
     g_ui.calc_text_size      = reinterpret_cast<decltype(g_ui.calc_text_size)>(api->resolve_rva(0x1765F80u + id));

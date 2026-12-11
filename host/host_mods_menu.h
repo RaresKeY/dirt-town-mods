@@ -8,6 +8,7 @@
  */
 
 #include "host_core.h"
+#include "../sdk/dt_paper_button.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -27,7 +28,7 @@ struct UiFuncs {
     UiPoint (*available)();
     float (*font_size)();
     void (*draw_label)(int, UiPoint, const char*, float, int);
-    bool (*paper_button)(const char*, uint32_t, uint8_t, float, const char*);
+    DtPaperButton paper_button;
     uint32_t (*modal_setup)();
     bool (*begin_window)(const char*, bool*, uint32_t);
     void (*end_window)();

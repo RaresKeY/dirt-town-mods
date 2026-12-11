@@ -1838,8 +1838,14 @@ void draw_mod_settings_menu() {
         cstr_append(page_buf, sizeof(page_buf), " / ");
         cstr_append_u32(page_buf, sizeof(page_buf), static_cast<uint32_t>(layout.page_count));
         const UiPoint page_pos = ui.cursor();
-        ui.draw_label(0, {page_pos.x, page_pos.y + safe_unit * 0.25f}, page_buf, 0.0f, 0);
-        const float page_lbl_w = dt_host_ui::measure_text(ui, page_buf, safe_unit).x;
+        const UiPoint page_text{page_pos.x, page_pos.y + safe_unit * 0.25f};
+        float page_lbl_w = dt_host_ui::measure_text(ui, page_buf, safe_unit).x;
+        if (dl && ui.add_text) {
+            ui.add_text(dl, page_text, dt_host_ui::abgr(74, 66, 54, 255), page_buf, nullptr);
+        } else {
+            ui.draw_label(0, page_text, page_buf, 0.0f, 0);
+            page_lbl_w += safe_unit;
+        }
         if (ui.dummy) {
             ui.dummy({page_lbl_w, safe_unit * 1.45f});
             if (ui.same_line)
@@ -1983,7 +1989,8 @@ uint32_t ensure_host_ui_hooks_installed() {
     ui.available = reinterpret_cast<decltype(ui.available)>(resolve_rva(tbl->available));
     ui.font_size = reinterpret_cast<decltype(ui.font_size)>(resolve_rva(tbl->font_size));
     ui.draw_label = reinterpret_cast<decltype(ui.draw_label)>(resolve_rva(tbl->draw_label));
-    ui.paper_button = reinterpret_cast<decltype(ui.paper_button)>(resolve_rva(tbl->paper_button));
+    ui.paper_button = DtPaperButton::resolve(resolve_rva(tbl->paper_button),
+        tbl == &kModSettings27290801 || tbl == &kModSettings27267753);
     ui.modal_setup = reinterpret_cast<decltype(ui.modal_setup)>(resolve_rva(tbl->modal_setup));
     ui.begin_window = reinterpret_cast<decltype(ui.begin_window)>(resolve_rva(tbl->begin_window));
     ui.end_window = reinterpret_cast<decltype(ui.end_window)>(resolve_rva(tbl->end_window));
