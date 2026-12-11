@@ -60,6 +60,7 @@ from core import (  # noqa: E402
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
 from install_inventory import inspect_install_inventory  # noqa: E402
+from library import InboxReplacementRequired, import_inbox_entry, list_inbox_entries, mod_inbox_path  # noqa: E402
 from package_check import check_package, known_build_ids  # noqa: E402
 try:
     from packs import (  # noqa: E402
@@ -491,6 +492,15 @@ def _print_cli_trust_warnings(entries: Sequence[UntrustedDllEntry], action_label
         print(f"  {line}")
 
 
+def _confirm_cli_import(
+    entries: list[UntrustedDllEntry], override: bool, *, label: str, allow_override: bool,
+) -> bool:
+    _print_cli_trust_warnings(entries, label)
+    if override and not allow_override:
+        raise ValueError("Use --load-dll-anyway to approve importing this DLL for chainloading.")
+    return True
+
+
 def _print_save_switch(state: dict[str, Any]) -> None:
     result = state.get("save_switch")
     if not result:
@@ -671,6 +681,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--import-configs", action="store_true", help="Apply included privacy-scrubbed configs when importing a pack")
     p_imp.add_argument("--game", type=Path, help="Steam Dirt Town folder (optional; used for pack build checks/configs)")
     p_imp.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (optional; used with --import-configs)")
+
+    p_inbox = sub.add_parser("import-inbox", help="List the mod inbox or import one selected package")
+    p_inbox.add_argument("entry", nargs="?", help="Exact filename or folder name in the mod inbox")
+    p_inbox.add_argument("--create", action="store_true", help="Create the inbox before listing it")
+    p_inbox.add_argument("--replace", action="store_true", help="Approve replacing a different package with the same ID")
+    p_inbox.add_argument("--load-dll-anyway", action="store_true", help="Approve a loose or unclassified DLL for chainloading")
 
     p_check = sub.add_parser("check-package", help="Validate a mod package before publishing")
     p_check.add_argument("path", type=Path, help="Path to the mod archive, extracted folder or loose DLL")
@@ -949,10 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _print_pack_import_result(res)
             else:
                 def confirm_import(entries: list[UntrustedDllEntry], override: bool) -> bool:
-                    _print_cli_trust_warnings(entries, label)
-                    if override and not args.load_dll_anyway:
-                        raise ValueError("Use --load-dll-anyway to approve importing this DLL for chainloading.")
-                    return True
+                    return _confirm_cli_import(entries, override, label=label, allow_override=args.load_dll_anyway)
 
                 pkg = import_mod_source(src_path, data_dir, confirm_dlls=confirm_import)
                 kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
@@ -962,6 +975,39 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  Summary : {pkg.summary}")
                 if pkg.requires:
                     print(f"  Requires: {', '.join(pkg.requires)}")
+        elif args.command == "import-inbox":
+            if args.entry is None:
+                if args.replace or args.load_dll_anyway:
+                    raise ValueError("Select an inbox entry before passing import options.")
+                sources = list_inbox_entries(data_dir, create=args.create)
+                _print_console_report(f"Mod inbox at {mod_inbox_path(data_dir)}")
+                for source in sources:
+                    _print_console_report(f"  {source.name}")
+                if not sources:
+                    print("No mod packages in the inbox.")
+            else:
+                if args.create:
+                    raise ValueError("Use --create when listing the inbox.")
+
+                def confirm_inbox(entries: list[UntrustedDllEntry], override: bool) -> bool:
+                    return _confirm_cli_import(
+                        entries, override, label=f"Import ({args.entry})", allow_override=args.load_dll_anyway,
+                    )
+
+                try:
+                    result = import_inbox_entry(
+                        kit_dir, data_dir, args.entry, confirm_dlls=confirm_inbox, replace_existing=args.replace,
+                    )
+                except InboxReplacementRequired as error:
+                    raise ValueError(f"{error} Use --replace to approve the replacement.") from error
+                package = result.package
+                label = f"{package.name} v{package.version} ({package.id})"
+                if result.status == "unchanged":
+                    _print_console_report(f"{label} is already in the library.")
+                elif result.status == "archived":
+                    _print_console_report(f"{label} is already in Archived Mods.")
+                else:
+                    _print_console_report(f"Imported {label} into {package.root_dir}.")
         elif args.command == "check-package":
             report = check_package(args.path, args.dependency, args.build, LOADER_DIR)
             if args.json:

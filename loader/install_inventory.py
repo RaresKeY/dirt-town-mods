@@ -12,7 +12,7 @@ from typing import Iterator
 
 import core
 from deployment_journal import JOURNAL_DIR_NAME
-from library import ARCHIVED_MODS_DIR_NAME
+from library import ARCHIVED_MODS_DIR_NAME, MOD_INBOX_DIR_NAME
 from revisions import REVISION_STORE_NAME
 from save_sets import SAVE_SET_DIR_NAME
 from saves import SAVE_BACKUP_DIR_NAME, VEHICLE_SIDECAR_RE
@@ -346,7 +346,8 @@ def _collect_storage(
         )),
         ("kit", kit, (("kit_directory", ""), ("bundled_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME))),
         ("loader", data, (
-            ("loader_data", ""), ("imported_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME),
+            ("loader_data", ""), ("mod_inbox", MOD_INBOX_DIR_NAME), ("imported_mods", "mods"),
+            ("archived_mods", ARCHIVED_MODS_DIR_NAME),
             ("retained_revisions", REVISION_STORE_NAME), ("loadout_profiles", core.PROFILES_FILENAME),
             ("overlay_order", core.OVERLAY_ORDER_FILENAME), ("trust_preferences", core.TRUST_PREFS_FILENAME),
             ("deployment_journals", JOURNAL_DIR_NAME),

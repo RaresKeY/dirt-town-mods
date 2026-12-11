@@ -32,6 +32,29 @@ mods and saved profiles, preservation of local edits during replacement,
 managed deployment cleanup, and rollback after failed moves or import
 validation.
 
+## Mod Inbox
+
+Open **Library… → Mod Inbox…** to create or find the loader's `inbox`
+folder. Put a mod ZIP, an extracted mod folder, or a loose DLL there,
+then select the item to import. The loader validates the package and
+reviews third-party DLLs through its usual import controls. A newly
+imported mod starts unchecked. Use **Apply to Steam** to deploy a selection.
+Modpacks and presets use **Import Mod / Pack…**.
+
+The CLI lists the folder with `import-inbox`. Use
+`import-inbox --create` to create it or `import-inbox <entry>` to select
+one exact filename or folder name. The inbox follows the current loader
+data directory, including a supplied `--data`. **Storage Locations…**
+also shows its path. Reuse the same data directory when updating the
+kit to keep the inbox, imported mods, and saved revision pins. On
+Windows, extract 7z and RAR files first.
+
+Importing from the inbox preserves the source package. An exact match
+with the library or an archived copy leaves that copy in place.
+Replacing different files for the same mod ID requires approval
+(`--replace` in the CLI) and archives the previous imported copy.
+Retained revisions and saved profile pins remain available.
+
 ## Exact package revisions in profiles
 
 Use `profile revisions <mod-id>` to list retained revisions and archived

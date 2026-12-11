@@ -406,9 +406,9 @@ It skips discovered linked directories. The command is read-only.
 Open **Steam Installation → Advanced → Storage Locations…** in either
 desktop loader or run `installed-mods --storage --game <folder>` to locate
 where the installation keeps mods and saved data. The view shows the kit
-and loader library (`--kit` and `--data`), deployment and recovery paths,
-and the selected profile's saves, player settings, backup folders, and save
-sets. It also lists runtime settings and Vehicle Framework and standalone
+and loader library (`--kit` and `--data`), mod inbox, deployment and
+recovery paths, and the selected profile's saves, player settings, backup
+folders, and save sets. It also lists runtime settings and Vehicle Framework and standalone
 QH-400 sidecars, including their `.bak` recovery copies. The current stock builds
 normally use the numeric account profile when Steam is available. The
 game can fall back to a profile inside the installation when its usual
