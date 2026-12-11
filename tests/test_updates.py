@@ -116,6 +116,36 @@ class TestUpdatePreview(unittest.TestCase):
                     preview_updates(source, root, data, LOADER_DIR)
             self.assertFalse(data.exists())
 
+    def test_single_wrapper_previews_an_extracted_official_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads, data = root / "Downloads", root / "data"
+            wrapper = downloads / "Tracked S70"
+            source = wrapper / "s70_tracked"
+            source.mkdir(parents=True)
+            manifest = b'format = 2\nid = "s70_tracked"\nname = "Tracked S70"\nversion = 2\n'
+            (source / "mod.toml").write_bytes(manifest)
+            receipt = f"{sha256_bytes(manifest)}  mod.toml\n"
+            (source / "SHA256SUMS").write_text(receipt, encoding="utf-8")
+
+            inner = preview_updates(source, root, data, LOADER_DIR)
+            outer = preview_updates(wrapper, root, data, LOADER_DIR)
+            self.assertEqual(outer.splitlines()[1:], inner.splitlines()[1:])
+            self.assertIn("Tracked S70 (s70_tracked) · Not in library → 2", outer)
+            self.assertIn("Provided mod checksums checked", outer)
+            self.assertEqual((source / "mod.toml").read_bytes(), manifest)
+
+            with self.assertRaisesRegex(ValueError, "No completed supported archives"):
+                preview_updates(downloads, root, data, LOADER_DIR)
+            (wrapper / "notes.txt").write_text("Another entry", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "No completed supported archives"):
+                preview_updates(wrapper, root, data, LOADER_DIR)
+            write_zip(wrapper / "example.zip", plugin_entries("0.2.0", "a" * 64))
+            archive_scan = preview_updates(wrapper, root, data, LOADER_DIR)
+            self.assertIn("Example Mod (example)", archive_scan)
+            self.assertNotIn("Tracked S70 (s70_tracked)", archive_scan)
+            self.assertFalse(data.exists())
+
     def test_extracted_folder_reports_malformed_root_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -123,12 +153,16 @@ class TestUpdatePreview(unittest.TestCase):
             (source / "mods").mkdir(parents=True)
             manifest = source / "mod.json"
             manifest.write_text('{"schema": 1}', encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Unsupported mod.json schema 1"):
-                preview_updates(source, root, data, LOADER_DIR)
+            for selected in (source, root):
+                with self.subTest(selected=selected):
+                    with self.assertRaisesRegex(ValueError, "Unsupported mod.json schema 1"):
+                        preview_updates(selected, root, data, LOADER_DIR)
             manifest.unlink()
             manifest.mkdir()
-            with self.assertRaisesRegex(ValueError, "Missing or non-regular file.*mod.json"):
-                preview_updates(source, root, data, LOADER_DIR)
+            for selected in (source, root):
+                with self.subTest(selected=selected):
+                    with self.assertRaisesRegex(ValueError, "Missing or non-regular file.*mod.json"):
+                        preview_updates(selected, root, data, LOADER_DIR)
             self.assertFalse(data.exists())
 
     def test_downloads_scan_ignores_partial_files_and_reports_bad_zips(self):

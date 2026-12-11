@@ -223,6 +223,20 @@ def _standalone_folder_marker(source: Path) -> str | None:
     return None
 
 
+def _wrapped_folder_marker(source: Path) -> str | None:
+    children = source.iterdir()
+    child = next(children, None)
+    if child is None or next(children, None) is not None:
+        return None
+    info = child.lstat()
+    if (not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (child / _LOADER).is_file() or (child / _RUNTIME).is_file()):
+        return None
+    marker = _standalone_folder_marker(child)
+    return PurePosixPath(child.name, marker).as_posix() if marker is not None else None
+
+
 def _version(text: str) -> tuple[int, ...] | None:
     match = _NUMERIC_VERSION.fullmatch(text)
     return tuple(int(item) for item in (match[1].split(".") + ["0"] * 4)[:4]) if match else None
@@ -327,6 +341,15 @@ def _imported_mod_lines(
     ]
 
 
+def _folder_lines(
+    source: Path, marker: str, installed: dict[str, core.ModPackage], loader_dir: Path, game_dir: Path | None,
+) -> list[str]:
+    _directory_member(source, marker)
+    with tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp:
+        mod = core.import_mod_source(source, Path(tmp))
+        return _imported_mod_lines(mod, installed, loader_dir, game_dir)
+
+
 def preview_updates(
     source: Path, kit_dir: Path, data_dir: Path, loader_dir: Path, game_dir: Path | None = None,
 ) -> str:
@@ -339,10 +362,7 @@ def preview_updates(
         sums = _validate_directory_receipt(source)
         lines.extend(_bundle_lines(source, installed, kit_dir, loader_dir, game_dir, set(sums)))
     elif source.is_dir() and (marker := _standalone_folder_marker(source)) is not None:
-        _directory_member(source, marker)
-        with tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp:
-            mod = core.import_mod_source(source, Path(tmp))
-            lines.extend(_imported_mod_lines(mod, installed, loader_dir, game_dir))
+        lines.extend(_folder_lines(source, marker, installed, loader_dir, game_dir))
     elif source.is_dir() and (source.name.lower() == "mods" or (source / "mods").is_dir()):
         root = source if source.name.lower() == "mods" else source / "mods"
         mods, _ = _candidate_mods(root)
@@ -364,7 +384,10 @@ def preview_updates(
         if sum(path.stat().st_size for path in archives) > _MAX_BYTES:
             raise ValueError("Archives in this folder exceed the preview size limit. Select one archive.")
         if not archives:
-            raise ValueError("No completed supported archives found in the selected folder")
+            marker = _wrapped_folder_marker(source)
+            if marker is None:
+                raise ValueError("No completed supported archives found in the selected folder")
+            lines.extend(_folder_lines(source, marker, installed, loader_dir, game_dir))
         for archive in archives:
             lines.extend(("", archive.name))
             try:
