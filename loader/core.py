@@ -7090,6 +7090,8 @@ def deploy_to_steam(
         save_switch = None
         save_set_key = None
         vanilla_key = None
+        if effective_profile_dir is not None:
+            saves.require_no_pending_loader_restore(effective_profile_dir)
         if switch_saves:
             import save_sets
             from packs import compute_mod_content_sha256
@@ -7102,6 +7104,7 @@ def deploy_to_steam(
             if backup_root.is_symlink():
                 raise ValueError("Save set switching rejects a symlinked backup folder.")
             locks.enter_context(operation_lock(backup_root))
+            saves.require_no_pending_loader_restore(effective_profile_dir)
             if survival_mode or data_pack_modified or not stock_manifest or not manifest_name:
                 raise ValueError("Separate save sets require an unmodified, recognized stock build.")
             if effective_chainloads or proxy_version_mods or proxy_winmm_mods or community_mods or has_external_mods_scanner:
@@ -7962,6 +7965,8 @@ def uninstall_from_steam(
 
         save_switch = None
         stock_manifest: dict[str, str] = {}
+        if target_profile is not None:
+            saves.require_no_pending_loader_restore(target_profile)
         if switch_saves:
             import save_sets
 
@@ -7973,6 +7978,7 @@ def uninstall_from_steam(
             if backup_root.is_symlink():
                 raise ValueError("Save set switching rejects a symlinked backup folder.")
             locks.enter_context(operation_lock(backup_root))
+            saves.require_no_pending_loader_restore(target_profile)
             recorded = saved_meta.get("save_set_context")
             if not isinstance(recorded, dict):
                 raise ValueError("This deployment has no verified save-set identity.")

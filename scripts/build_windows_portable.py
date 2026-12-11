@@ -288,6 +288,7 @@ def build_portable_zip(
         "ui.py",
         "ui_pack_qt.py",
         "archive_reader.py",
+        "backup_restore.py",
         "core.py",
         "deployment_journal.py",
         "diagnostics.py",

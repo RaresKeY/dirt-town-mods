@@ -26,6 +26,7 @@ from core import (  # noqa: E402
     ModPackage,
     UntrustedDllEntry,
     _order_overlay_mods,
+    _resolve_deployment_profile,
     collect_untrusted_dll_entries,
     compatible_mod_subset,
     create_save_backup,
@@ -775,7 +776,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sstat.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_sstat.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
 
-    p_sback = saves_sub.add_parser("backup", help="Create a pinned manual backup of saves, player progress, and .vfsave sidecars")
+    p_sback = saves_sub.add_parser("backup", help="Create a pinned backup of saves, player progress, and vehicle sidecars")
     p_sback.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_sback.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory")
     p_sback.add_argument("--reason", default="manual", help="Short label for the backup folder")
@@ -786,7 +787,9 @@ def build_parser() -> argparse.ArgumentParser:
     rest_grp = p_srest.add_mutually_exclusive_group(required=True)
     rest_grp.add_argument("--backup", help="Loader backup ID under dt_save_backups/ to restore")
     rest_grp.add_argument("--game-backup", help="Filename under profile backup/ (e.g. flower_hill-20261206-112645.save) to restore")
-    p_srest.add_argument("--with-vf-sidecars", action="store_true", help="Also restore Vehicle Framework .vfsave sidecars from loader backup")
+    sidecars = p_srest.add_mutually_exclusive_group()
+    sidecars.add_argument("--with-vf-sidecars", action="store_true", help="Also restore Vehicle Framework primaries from loader backup")
+    sidecars.add_argument("--with-vehicle-sidecars", action="store_true", help="Also restore vehicle sidecars and their recovery copies from loader backup")
 
     p_prof = sub.add_parser("profile", help="Manage named mod profiles")
     prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
@@ -1256,6 +1259,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "saves":
             st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=False, profile_dir=args.profile_dir)
             prof = st.profile_dir
+            if args.profile_dir is not None and args.saves_action in ("backup", "restore"):
+                _resolve_deployment_profile(args.game.expanduser().resolve(), args.profile_dir, explicit=True)
+                prof = args.profile_dir
             if prof is None:
                 raise ValueError(
                     "Dirt Town profile folder not found. Launch Dirt Town once to create it, or pass --profile-dir."
@@ -1273,7 +1279,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Loader backups  : {len(ov.loader_backups)} (vanilla baseline: {ov.vanilla_baseline_id or 'none yet'})")
                 for rec in ov.loader_backups[:10]:
                     pin_txt = " [pinned]" if rec.pinned else ""
-                    print(f"  {rec.backup_id}\t{rec.kind}{pin_txt}\t{rec.save_count} save(s)\t{format_bytes(rec.total_bytes)}")
+                    print(
+                        f"  {rec.backup_id}\t{rec.kind}{pin_txt}\t{rec.save_count} save(s)\t"
+                        f"{rec.vehicle_sidecar_count} vehicle sidecar file(s)\t{format_bytes(rec.total_bytes)}"
+                    )
                 print(f"Game backups    : {len(ov.game_backups)} (in profile backup/)")
                 for gb in ov.game_backups[:10]:
                     print(f"  {gb.filename}\t-> {gb.target_save_name}\t{gb.timestamp_display}\t{format_bytes(gb.size_bytes)}")
@@ -1285,24 +1294,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif args.saves_action == "backup":
                 rec = create_save_backup(prof, reason=args.reason, kind="manual", pinned=True, dedupe=False)
                 if rec is None:
-                    print("No saves or player progression files found to back up.")
+                    print("No saves, player files, or vehicle sidecars found to back up.")
                 else:
                     print(
                         f"Created manual save backup {rec.backup_id} "
-                        f"({rec.save_count} save(s), {rec.player_file_count} player file(s), {format_bytes(rec.total_bytes)})."
+                        f"({rec.save_count} save(s), {rec.player_file_count} player file(s), "
+                        f"{rec.vehicle_sidecar_count} vehicle sidecar file(s), {format_bytes(rec.total_bytes)})."
                     )
             elif args.saves_action == "restore":
+                if args.game_backup and args.with_vehicle_sidecars:
+                    raise ValueError("--with-vehicle-sidecars requires --backup.")
                 if args.backup:
                     res = restore_loader_backup(
                         prof,
                         args.backup,
                         restore_player_files=True,
                         restore_vf_sidecars=args.with_vf_sidecars,
+                        restore_vehicle_sidecars=args.with_vehicle_sidecars,
                     )
+                    if res["restored_vehicle_sidecars"]:
+                        print(f"Restored {len(res['restored_vehicle_sidecars'])} vehicle sidecar file(s).")
+                    timestamp_note = " (mtime updated for Steam Cloud)" if res["restored_saves"] else ""
                     print(
                         f"Restored {len(res['restored_saves'])} save(s) and "
-                        f"{len(res['restored_player_files'])} player file(s) from {res['backup_id']} "
-                        "(mtime updated for Steam Cloud)."
+                        f"{len(res['restored_player_files'])} player file(s) from {res['backup_id']}{timestamp_note}."
                     )
                     if res.get("pre_restore_backup_id"):
                         print(f"Previous saves backed up as {res['pre_restore_backup_id']}.")

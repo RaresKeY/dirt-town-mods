@@ -32,7 +32,7 @@ import struct
 import sys
 import tempfile
 import time
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 
 DIGSAVEG_MAGIC = b"DIGSAVEG"
@@ -748,7 +748,7 @@ def _collect_profile_snapshot_files(
     *,
     include_player_files: bool = True,
     include_vehicle_sidecars: bool = True,
-) -> tuple[list[tuple[str, Path]], dict[str, list[str]], str, dict[str, tuple[int, str]]]:
+) -> tuple[list[tuple[str, Path]], dict[str, list[str]], str, dict[str, tuple[int, str]], bool]:
     """Collect snapshotable files, DIGSAVEG stamp map, and deterministic content fingerprint."""
     items: list[tuple[str, Path]] = []
     stamps: dict[str, set[str]] = {}
@@ -767,10 +767,14 @@ def _collect_profile_snapshot_files(
                 if cand.is_file() and not cand.is_symlink():
                     items.append((f"player/{fname}", cand.resolve()))
 
+    sidecar_coverage_complete = include_vehicle_sidecars
     if include_vehicle_sidecars:
         names: set[str] = set()
         for sidecar in profile_dir.iterdir():
-            if not VEHICLE_SIDECAR_RE.fullmatch(sidecar.name) or not _is_plain_sidecar(sidecar.lstat()):
+            if not VEHICLE_SIDECAR_RE.fullmatch(sidecar.name):
+                continue
+            if not _is_plain_sidecar(sidecar.lstat()):
+                sidecar_coverage_complete = False
                 continue
             folded = sidecar.name.casefold()
             if folded in names:
@@ -802,7 +806,9 @@ def _collect_profile_snapshot_files(
         fp_hasher.update(f"{rel}|{size}|{file_sha}\n".encode("utf-8"))
 
     norm_stamps = {k: sorted(v) for k, v in sorted(stamps.items())}
-    return items, norm_stamps, fp_hasher.hexdigest(), vehicle_sidecars
+    if not sidecar_coverage_complete:
+        fp_hasher.update(b"incomplete vehicle sidecar coverage\n")
+    return items, norm_stamps, fp_hasher.hexdigest(), vehicle_sidecars, sidecar_coverage_complete
 
 
 def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
@@ -910,8 +916,10 @@ def create_save_backup(
     if not _is_plain_directory(profile_dir):
         return None
     profile_dir = profile_dir.resolve()
+    root = _checked_backup_root(profile_dir)
+    require_no_pending_loader_restore(profile_dir)
 
-    items, stamps, fingerprint, sidecars = _collect_profile_snapshot_files(profile_dir)
+    items, stamps, fingerprint, sidecars, sidecar_coverage_complete = _collect_profile_snapshot_files(profile_dir)
     save_items = [p for p in items if p[0].startswith("saves/")]
     player_items = [p for p in items if p[0].startswith("player/")]
     baseline = record_as_vanilla_baseline or kind == "auto-vanilla-baseline"
@@ -920,7 +928,6 @@ def create_save_backup(
     vf_sidecar_count = sum(bool(_VF_SIDECAR_RE.fullmatch(PurePosixPath(rel).name)) for rel in sidecars)
 
     is_pinned = pinned if pinned is not None else (kind in ("manual", "auto-vanilla-baseline", "modded-before-vanilla-swap"))
-    root = _checked_backup_root(profile_dir)
     manifest = _load_backup_manifest(profile_dir)
 
     if dedupe and kind not in ("manual", "modded-before-vanilla-swap") and not record_as_vanilla_baseline:
@@ -965,6 +972,7 @@ def create_save_backup(
             "vf_sidecar_count": vf_sidecar_count,
             "vehicle_sidecar_count": len(sidecars),
             "vehicle_sidecar_sha256": {PurePosixPath(rel).name: digest for rel, (_, digest) in sidecars.items()},
+            "vehicle_sidecar_coverage_complete": sidecar_coverage_complete,
             "total_bytes": total_bytes,
             "content_fingerprint": fingerprint,
             "active_mods": sorted({str(m) for m in active_mods if isinstance(m, str) and m}),
@@ -1055,6 +1063,124 @@ def get_vanilla_baseline_info(profile_dir: Path) -> tuple[str | None, dict[str, 
     return bid, stamps_out
 
 
+def _restore_profile(profile: Path, *, check_running: bool) -> Path:
+    selected = profile.expanduser()
+    if not _is_plain_directory(selected):
+        raise ValueError(f"Choose a regular profile directory: {selected}")
+    if check_running and is_dirt_town_running():
+        raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
+    return selected.resolve()
+
+
+def _restore_directory(path: Path, *, allow_missing: bool = False) -> bool:
+    if _is_plain_directory(path):
+        return True
+    if allow_missing and not os.path.lexists(path):
+        return False
+    raise ValueError(f"Expected a regular restore directory: {path}")
+
+
+def require_no_pending_loader_restore(profile: Path) -> None:
+    from backup_restore import has_pending
+
+    if has_pending(profile):
+        raise ValueError("Retry the pending restore with the same loader backup before changing this profile.")
+
+
+@contextmanager
+def _restore_lock(profile: Path) -> Iterator[Path]:
+    from deployment_journal import _exclusive_lock
+    from save_sets import has_pending_save_switch
+
+    root = _checked_backup_root(profile)
+    root.mkdir(exist_ok=True)
+    lock = root / "loader.lock"
+    if os.path.lexists(lock) and not _is_plain_sidecar(lock.lstat()):
+        raise ValueError(f"Expected a regular local save operation lock: {lock}")
+    with _exclusive_lock(lock):
+        if has_pending_save_switch(profile):
+            raise ValueError("Finish the pending save switch before restoring a backup.")
+        yield root
+
+
+def _backup_members(
+    directory: Path, matches: Callable[[str], bool | re.Match[str] | None], expected: Any, *, sidecars: bool = False,
+) -> list[Path]:
+    files = []
+    names: set[str] = set()
+    if _restore_directory(directory, allow_missing=True):
+        for path in sorted(directory.iterdir(), key=lambda entry: entry.name.casefold()):
+            if not matches(path.name) or path.name.casefold() in STEAM_CLOUD_IGNORED:
+                continue
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or _is_link(info) or (sidecars and not _is_plain_sidecar(info)):
+                raise ValueError(f"Backup member must be a regular, unlinked file: {path}")
+            folded = path.name.casefold()
+            if folded in names:
+                raise ValueError(f"Backup filenames collide by case: {path.name}")
+            names.add(folded)
+            files.append(path)
+    if expected is not None and (type(expected) is not int or expected != len(files)):
+        raise ValueError(f"Incomplete backup in {directory}: expected {expected} files, found {len(files)}")
+    return files
+
+
+def _check_restore_target(path: Path) -> None:
+    _restore_directory(path.parent, allow_missing=True)
+    if os.path.lexists(path) and not _is_plain_sidecar(path.lstat()):
+        raise ValueError(f"Restore target must be a regular, unlinked file: {path}")
+
+
+def _vehicle_restore_changes(
+    profile: Path, backup: Path, meta: dict[str, Any],
+) -> dict[str, tuple[Path | None, str | None]]:
+    has_digests = "vehicle_sidecar_sha256" in meta or "vehicle_sidecar_count" in meta
+    coverage = meta.get("vehicle_sidecar_coverage_complete", False)
+    if type(coverage) is not bool or (coverage and not has_digests):
+        raise ValueError("Invalid vehicle sidecar coverage in the backup.")
+    digests: dict[str, str] = {}
+    if has_digests:
+        raw = meta.get("vehicle_sidecar_sha256")
+        count = meta.get("vehicle_sidecar_count")
+        if (not isinstance(raw, dict) or type(count) is not int or count != len(raw)
+                or any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in raw.values())):
+            raise ValueError("Invalid vehicle sidecar hashes or count in the backup.")
+        digests = raw
+        members = _backup_members(backup / "sidecars", VEHICLE_SIDECAR_RE.fullmatch, count, sidecars=True)
+        if {path.name for path in members} != digests.keys():
+            raise ValueError("Vehicle sidecar names do not match the backup hashes.")
+        for path in members:
+            with _open_vehicle_sidecar(path) as stream:
+                digest = _sha256_stream(stream)
+            if digest != digests[path.name]:
+                raise ValueError(f"Vehicle sidecar hash does not match the backup: {path.name}")
+    else:
+        members = _backup_members(backup / "sidecars", _VF_SIDECAR_RE.fullmatch,
+                                  meta.get("vf_sidecar_count"), sidecars=True)
+
+    desired = {path.name.casefold(): path for path in members}
+    affected = set(desired)
+    if coverage:
+        for name in desired:
+            affected.add(name.removesuffix(".bak") if name.endswith(".bak") else name + ".bak")
+
+    existing: dict[str, str] = {}
+    for path in profile.iterdir():
+        folded = path.name.casefold()
+        if folded in affected:
+            if folded in existing:
+                raise ValueError(f"Live vehicle sidecar names collide by case: {path.name}")
+            existing[folded] = path.name
+
+    changes: dict[str, tuple[Path | None, str | None]] = {}
+    for folded, source in sorted(desired.items()):
+        changes[existing.get(folded, source.name)] = (source, digests.get(source.name))
+    for folded in sorted(affected - desired.keys()):
+        if folded in existing:
+            changes[existing[folded]] = (None, None)
+    return changes
+
+
 def restore_game_backup(
     profile_dir: Path,
     backup_filename: str,
@@ -1066,11 +1192,7 @@ def restore_game_backup(
     Backs up the current active saves first, copies atomically, and bumps mtime to `now`
     so Steam Cloud treats the restored save as authoritative.
     """
-    profile_dir = profile_dir.expanduser().resolve()
-    if not profile_dir.is_dir() or profile_dir.is_symlink():
-        raise ValueError(f"Profile folder not found: {profile_dir}")
-    if check_running and is_dirt_town_running():
-        raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
+    profile_dir = _restore_profile(profile_dir, check_running=check_running)
 
     clean_name = Path(backup_filename).name
     if clean_name != backup_filename or ".." in backup_filename:
@@ -1082,19 +1204,21 @@ def restore_game_backup(
     if not _SAFE_SAVE_NAME_RE.fullmatch(target_save_name):
         raise ValueError(f"Unsafe target save filename: {target_save_name!r}")
 
-    src = profile_dir / "backup" / clean_name
-    if src.is_symlink() or not src.is_file():
-        raise ValueError(f"Game backup file not found: {clean_name}")
-
-    pre_backup = create_save_backup(
-        profile_dir,
-        reason="before-restore",
-        kind="auto-pre-restore",
-        pinned=False,
-        dedupe=True,
-    )
-    dst = profile_dir / "saves" / target_save_name
-    size = _atomic_copy_file(src, dst, set_mtime_now=True)
+    with _restore_lock(profile_dir):
+        require_no_pending_loader_restore(profile_dir)
+        src = profile_dir / "backup" / clean_name
+        if not _restore_directory(src.parent, allow_missing=True) or not src.is_file() or _is_link(src.lstat()):
+            raise ValueError(f"Game backup file not found: {clean_name}")
+        dst = profile_dir / "saves" / target_save_name
+        _check_restore_target(dst)
+        pre_backup = create_save_backup(
+            profile_dir,
+            reason="before-restore",
+            kind="auto-pre-restore",
+            pinned=False,
+            dedupe=True,
+        )
+        size = _atomic_copy_file(src, dst, set_mtime_now=True)
     return {
         "source_backup": clean_name,
         "restored_save": target_save_name,
@@ -1110,6 +1234,7 @@ def restore_loader_backup(
     restore_player_files: bool = True,
     restore_bindings: bool = True,
     restore_vf_sidecars: bool = False,
+    restore_vehicle_sidecars: bool = False,
     pre_restore_reason: str = "before-restore",
     pre_restore_kind: str = "auto-pre-restore",
     pre_restore_pinned: bool = False,
@@ -1121,64 +1246,87 @@ def restore_loader_backup(
     (for Steam Cloud), and never touches `steam_autocloud.vdf`.
     With `restore_bindings=False`, preserves current controls and still snapshots them.
     """
-    profile_dir = profile_dir.expanduser().resolve()
-    if not profile_dir.is_dir() or profile_dir.is_symlink():
-        raise ValueError(f"Profile folder not found: {profile_dir}")
-    if check_running and is_dirt_town_running():
-        raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
+    import backup_restore
+
+    profile_dir = _restore_profile(profile_dir, check_running=check_running)
     if not _SAFE_BACKUP_ID_RE.fullmatch(backup_id) or ".." in backup_id:
         raise ValueError(f"Invalid backup ID: {backup_id!r}")
-
-    bdir = _backup_root(profile_dir) / backup_id
-    if bdir.is_symlink() or not bdir.is_dir() or not (bdir / BACKUP_META_NAME).is_file():
-        raise ValueError(f"Save backup not found: {backup_id}")
-
-    meta = json.loads((bdir / BACKUP_META_NAME).read_text(encoding="utf-8"))
-    if not isinstance(meta, dict):
-        raise ValueError(f"Invalid snapshot metadata for {backup_id}")
-    restore_groups = [
-        ("saves", "save_count", profile_dir / "saves", _SAFE_SAVE_NAME_RE.fullmatch),
-    ]
-    if restore_player_files:
-        restore_groups.append(("player", "player_file_count", profile_dir / "player", PLAYER_PROFILE_FILES.__contains__))
-    if restore_vf_sidecars:
-        restore_groups.append(("sidecars", "vf_sidecar_count", profile_dir, _VF_SIDECAR_RE.fullmatch))
-    files = {}
-    for directory, count_key, _, matches in restore_groups:
-        folder = bdir / directory
-        members = []
-        if folder.is_dir() and not folder.is_symlink():
-            members = sorted(
-                (p for p in folder.iterdir() if p.is_file() and not p.is_symlink()
-                 and p.name.lower() not in STEAM_CLOUD_IGNORED and matches(p.name)),
-                key=lambda p: p.name.lower(),
-            )
-        if count_key in meta and len(members) != meta[count_key]:
-            raise ValueError(f"Incomplete backup {backup_id}: expected {meta[count_key]} files in {directory}, found {len(members)}")
-        if directory == "player" and not restore_bindings:
-            members = [p for p in members if p.name != "bindings.toml"]
-        files[directory] = members
-
-    pre_backup = create_save_backup(
-        profile_dir,
-        reason=pre_restore_reason,
-        kind=pre_restore_kind,
-        pinned=pre_restore_pinned,
-        dedupe=(not pre_restore_pinned),
-        keep_during_prune=(backup_id,),
-    )
-
-    for directory, _, dest, _ in restore_groups:
-        for src in files[directory]:
-            _atomic_copy_file(src, dest / src.name, set_mtime_now=True)
-
-    return {
+    if restore_vehicle_sidecars and restore_vf_sidecars:
+        raise ValueError("Choose all captured vehicle sidecars or Vehicle Framework primaries.")
+    request = {
         "backup_id": backup_id,
-        "restored_saves": [p.name for p in files["saves"]],
-        "restored_player_files": [p.name for p in files.get("player", ())],
-        "restored_vf_sidecars": [p.name for p in files.get("sidecars", ())],
-        "pre_restore_backup_id": pre_backup.backup_id if pre_backup else None,
+        "restore_player_files": restore_player_files,
+        "restore_bindings": restore_bindings,
+        "restore_vehicle_sidecars": restore_vehicle_sidecars,
     }
+    with _restore_lock(profile_dir) as root:
+        if check_running and is_dirt_town_running():
+            raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
+        if restore_vehicle_sidecars:
+            resumed = backup_restore.resume(profile_dir, request)
+            if resumed is not None:
+                return resumed
+        else:
+            require_no_pending_loader_restore(profile_dir)
+
+        bdir = root / backup_id
+        if not _restore_directory(bdir, allow_missing=True):
+            raise ValueError(f"Save backup not found: {backup_id}")
+        meta_path = bdir / BACKUP_META_NAME
+        if not meta_path.is_file() or _is_link(meta_path.lstat()):
+            raise ValueError(f"Save backup metadata not found: {backup_id}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid snapshot metadata for {backup_id}")
+
+        save_files = _backup_members(bdir / "saves", _SAFE_SAVE_NAME_RE.fullmatch, meta.get("save_count"))
+        player_files = (
+            _backup_members(bdir / "player", PLAYER_PROFILE_FILES.__contains__, meta.get("player_file_count"))
+            if restore_player_files else []
+        )
+        if not restore_bindings:
+            player_files = [path for path in player_files if path.name != "bindings.toml"]
+        vehicle_changes: dict[str, tuple[Path | None, str | None]] = {}
+        if restore_vehicle_sidecars:
+            vehicle_changes = _vehicle_restore_changes(profile_dir, bdir, meta)
+        elif restore_vf_sidecars:
+            primaries = _backup_members(bdir / "sidecars", _VF_SIDECAR_RE.fullmatch,
+                                        meta.get("vf_sidecar_count"), sidecars=True)
+            vehicle_changes = {path.name: (path, None) for path in primaries}
+
+        changes: dict[str, tuple[Path | None, str | None]] = {
+            **{f"saves/{path.name}": (path, None) for path in save_files},
+            **{f"player/{path.name}": (path, None) for path in player_files},
+            **vehicle_changes,
+        }
+        for relative in changes:
+            _check_restore_target(profile_dir / relative)
+
+        pinned = pre_restore_pinned or restore_vehicle_sidecars
+        pre_backup = create_save_backup(
+            profile_dir,
+            reason=pre_restore_reason,
+            kind=pre_restore_kind,
+            pinned=pinned,
+            dedupe=not pinned,
+            keep_during_prune=(backup_id,),
+        )
+        restored_vehicles = [name for name, (source, _) in vehicle_changes.items() if source is not None]
+        result = {
+            "backup_id": backup_id,
+            "restored_saves": [path.name for path in save_files],
+            "restored_player_files": [path.name for path in player_files],
+            "restored_vf_sidecars": [name for name in restored_vehicles if _VF_SIDECAR_RE.fullmatch(name)],
+            "restored_vehicle_sidecars": restored_vehicles,
+            "removed_vehicle_sidecars": [name for name, (source, _) in vehicle_changes.items() if source is None],
+            "pre_restore_backup_id": pre_backup.backup_id if pre_backup else None,
+        }
+        if restore_vehicle_sidecars and changes:
+            return backup_restore.restore(profile_dir, request, changes, result)
+        for relative, (source, _) in changes.items():
+            assert source is not None
+            _atomic_copy_file(source, profile_dir / relative, set_mtime_now=True)
+        return result
 
 
 def modified_site_files(

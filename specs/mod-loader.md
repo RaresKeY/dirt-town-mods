@@ -513,9 +513,21 @@ sidecar files in place. A later snapshot records them in the active mode.
 
 Ordinary loader backups also capture these account-local sidecars and
 verify each copy by SHA-256. A profile with only sidecars can have a
-manual or rolling backup. The existing loader backup restore option
-covers Vehicle Framework primaries. Additional sidecars are stored in the
-backup's `sidecars` directory for manual recovery.
+manual or rolling backup. In **Saves & Backups…**, opt in to restoring
+vehicle sidecars and recovery copies, or use
+`saves restore --backup <id> --with-vehicle-sidecars`. The loader checks
+the archived bytes and pins a backup of the current profile first. For
+each site and vehicle type represented in a complete snapshot, it
+restores the recorded pair and parks a live counterpart the snapshot
+recorded as absent. Files for other vehicles or sites stay in place.
+Older archives can restore the files they recorded and preserve unknown
+counterparts. The CLI's `--with-vf-sidecars` option still restores only
+Vehicle Framework primaries.
+
+If a full vehicle-sidecar restore is interrupted, retry the same backup
+with the same options while the game is closed. The loader verifies the
+staged files and preserves live files that changed outside the restore
+before allowing further save changes.
 
 The Windows v0.6.9 CLI created legacy snapshots on copied Public
 installations. Under Proton, the updated loader resumed those snapshots,
