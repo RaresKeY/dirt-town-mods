@@ -26,7 +26,6 @@ from core import (  # noqa: E402
     ModPackage,
     UntrustedDllEntry,
     _order_overlay_mods,
-    _resolve_deployment_profile,
     collect_untrusted_dll_entries,
     compatible_mod_subset,
     create_save_backup,
@@ -51,6 +50,7 @@ from core import (  # noqa: E402
     mod_build_compatibility,
     reconcile_mod_selection,
     resolve_profile_revisions,
+    resolve_save_operation_profile,
     restore_game_backup,
     restore_loader_backup,
     save_overlay_order,
@@ -1355,15 +1355,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             if res.get("vf_sidecar_count"):
                 print(f"Preserved {res['vf_sidecar_count']} Vehicle Framework .vfsave sidecar(s) for future mod reinstalls.")
         elif args.command == "saves":
-            st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=False, profile_dir=args.profile_dir)
-            prof = st.profile_dir
-            if args.profile_dir is not None and args.saves_action in ("backup", "restore"):
-                _resolve_deployment_profile(args.game.expanduser().resolve(), args.profile_dir, explicit=True)
-                prof = args.profile_dir
-            if prof is None:
-                raise ValueError(
-                    "Dirt Town profile folder not found. Launch Dirt Town once to create it, or pass --profile-dir."
-                )
+            if args.saves_action == "status":
+                st = inspect_game(args.game, kit_dir, LOADER_DIR, check_all_files=False, profile_dir=args.profile_dir)
+                prof = st.profile_dir
+                if prof is None:
+                    raise ValueError(
+                        "Dirt Town profile folder not found. Launch Dirt Town once to create it, or pass --profile-dir."
+                    )
+            else:
+                game = args.game.expanduser().resolve()
+                exe = game / "dirttown.exe"
+                if not exe.is_file() or exe.is_symlink():
+                    raise ValueError(f"dirttown.exe not found in {game}")
+                try:
+                    prof = resolve_save_operation_profile(game, args.profile_dir)
+                except ValueError as error:
+                    if args.profile_dir is not None:
+                        raise
+                    raise ValueError("Could not select a single Dirt Town profile. Pass --profile-dir PATH.") from error
+
             if args.saves_action == "status":
                 ov = inspect_save_overview(prof, include_map_edit_backups=True)
                 plan = inspect_uninstall_plan(args.game, profile_dir=prof)
