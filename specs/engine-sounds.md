@@ -103,6 +103,13 @@ CRC-32 reduced that part of the work from 5.87 ms to 2.71 ms. Both variants
 reproduced all PCM bytes and rejected all 442 malformed inputs under ASan
 and UBSan. Inflation accounts for 75.2% of the optimized decode time.
 
+A freestanding Win64 fixture used the in-tree inflater and ran under Proton
+in a private offscreen session. All 209 packed clips matched the original
+36,017,060 PCM bytes. The decoder staged PCM until the stream and checksums
+passed. It rejected 442 malformed inputs and 418 mismatched output lengths
+with the caller buffer unchanged, and decoded the original clips again
+after the malformed cases. This exercised serial, standalone decoding.
+
 Keep WAV packaging until native Windows bank readiness and live stock
 fallback are verified. The Windows check includes a first load with shared
 undercarriage assets and a delayed worker start.
