@@ -362,6 +362,86 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(primary.read_bytes(), payload)
         self.assertFalse(backup.exists())
 
+    def test_preserved_chainload_disable_is_sticky_and_keeps_the_restore_copy(self) -> None:
+        original = make_synthetic_win64_dll(b"original third-party version proxy")
+        primary = _write(self.game, core.HOST_DLL_NAME, original)
+        name = core.PRESERVED_FOREIGN_HOST_NAME
+        manual = _write(self.game, "manual.dll", make_synthetic_win64_dll(b"manual proxy"))
+        state = self._apply(load_preserved_chainload=False, chainload_dlls=[manual.name])
+        self.assertFalse(state["load_preserved_chainload"])
+        self.assertEqual(state["chainload_dlls"], [manual.name])
+        backup = self.game / name
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(state["preserved_foreign_host_sha256"], sha256_file(backup))
+
+        cfg = self.game / core.CONFIG_FILENAME
+        enabled, disabled, _ = core.parse_chainload_toml_ex(cfg.read_text(encoding="utf-8"))
+        self.assertNotIn(name, enabled)
+        self.assertIn(name, disabled)
+        selected = core.inspect_game(self.game, self.kit, LOADER_DIR, profile_dir=self.profile)
+        self.assertFalse(selected.load_preserved_chainload)
+        self.assertIn(f"{name} · Preserved · Retained for restore", core.format_chainload_sources(selected))
+        self.assertIn(f"{manual.name} · Manual · Configured", core.format_chainload_sources(selected))
+
+        override = _write(self.game, core.INGAME_CONFIG_FILENAME, f'[chainload]\n"{name}" = true\n'.encode())
+        for i in range(40):
+            _write(self.game, f"dt_chainload_other_{i:02d}.dll", b"user file")
+        state = self._apply(chainload_dlls=[manual.name, name])
+        self.assertEqual(state["chainload_dlls"], [manual.name])
+        self.assertFalse(state["load_preserved_chainload"])
+        self.assertFalse(override.exists())
+        disabled_lines = [line for line in cfg.read_text(encoding="utf-8").splitlines() if line.endswith(" = false")]
+        self.assertEqual(disabled_lines[0], f'"{name}" = false')
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual((self.game / "dt_chainload_other_00.dll").read_bytes(), b"user file")
+
+        state = self._apply(load_preserved_chainload=True, chainload_dlls=[manual.name])
+        self.assertEqual(state["chainload_dlls"], [name, manual.name])
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue(result["restored_foreign_host"])
+        self.assertEqual(primary.read_bytes(), original)
+        self.assertFalse(backup.exists())
+        self.assertTrue(manual.exists())
+
+    def test_legacy_explicit_preserved_alias_cannot_duplicate_a_managed_copy(self) -> None:
+        original = make_synthetic_win64_dll(b"original third-party version proxy")
+        primary = _write(self.game, core.HOST_DLL_NAME, original)
+        package = core.import_foreign_dll_from_game(self.game, self.data, primary.name)
+        name = core.PRESERVED_FOREIGN_HOST_NAME
+        self.assertEqual(self._apply()["chainload_dlls"], [name])
+        for _ in range(2):
+            result = self._apply(package, chainload_dlls=[name])
+            alias, = result["managed_proxy_version_dlls"]
+            self.assertEqual(result["chainload_dlls"], [alias])
+            self.assertEqual((self.game / alias).read_bytes(), original)
+            self.assertEqual((self.game / name).read_bytes(), original)
+            configured = (self.game / core.CONFIG_FILENAME).read_text(encoding="utf-8")
+            self.assertIn(name, core.parse_chainload_toml_ex(configured)[1])
+        status = core.inspect_game(self.game, self.kit, LOADER_DIR, profile_dir=self.profile)
+        self.assertIn(f"{alias} · Library · Configured", core.format_chainload_sources(status))
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertTrue(result["restored_foreign_host"])
+        self.assertEqual(primary.read_bytes(), original)
+
+    def test_chainload_disable_rolls_back_the_config_and_receipt_if_apply_fails(self) -> None:
+        original = make_synthetic_win64_dll(b"original third-party version proxy")
+        _write(self.game, core.HOST_DLL_NAME, original)
+        self._apply()
+        _write(self.game, core.INGAME_CONFIG_FILENAME, b"[ui]\nvisible = true\n")
+        previous = _image(self.game)
+        write = core.atomic_write
+
+        def fail_at_receipt(path, payload):
+            write(path, payload)
+            if path == self.game / core.STATE_FILENAME:
+                raise OSError("simulated receipt failure")
+
+        with patch.object(core, "atomic_write", side_effect=fail_at_receipt):
+            with self.assertRaisesRegex(OSError, "simulated receipt failure"):
+                self._apply(load_preserved_chainload=False)
+        self.assertEqual(_image(self.game), previous)
+        self.assertFalse(pending_deployment(self.data, self.game))
+
     def test_changed_foreign_version_backup_stays_inactive_and_is_kept(self) -> None:
         _write(self.game, core.HOST_DLL_NAME, make_synthetic_win64_dll(b"original third-party version proxy"))
         self._apply()

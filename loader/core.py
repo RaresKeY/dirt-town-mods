@@ -540,6 +540,33 @@ class GameStatus:
     health_issues: tuple[GameHealthIssue, ...] = ()
     active_non_native: tuple[str, ...] = ()
     chainload_mods_dirs: tuple[tuple[str, str], ...] = ()
+    load_preserved_chainload: bool = True
+    managed_chainload_dlls: tuple[str, ...] = ()
+    manual_chainload_dlls: tuple[str, ...] = ()
+
+
+def format_chainload_sources(status: GameStatus) -> str:
+    """Summarize the root and configured chainloads without assuming a runtime load."""
+    lines = []
+    if status.host_installed:
+        lines.append("version.dll · Dirt Town Native Mod Loader host")
+    elif status.foreign_host_dll:
+        lines.append("version.dll · Third-party loader")
+
+    managed = {name.casefold() for name in status.managed_chainload_dlls}
+    manual = {name.casefold() for name in status.manual_chainload_dlls}
+    preserved = status.preserved_foreign_host
+    if preserved is not None:
+        active = any(name.casefold() == preserved.casefold() for name in status.chainload_dlls)
+        role = "Configured" if active else "Retained for restore"
+        lines.append(f"{preserved} · Preserved · {role}")
+    for name in status.chainload_dlls:
+        key = name.casefold()
+        if preserved is not None and key == preserved.casefold():
+            continue
+        source = "Library" if key in managed else ("Manual" if key in manual else "Detected")
+        lines.append(f"{name} · {source} · Configured")
+    return "\n".join(lines)
 
 
 def _stat_is_settled(st: os.stat_result, now_ns: int) -> bool:
@@ -1024,7 +1051,7 @@ def format_game_status(st: GameStatus) -> str:
         parts.append(f"Host active ({mods_txt})")
     elif st.foreign_host_dll:
         kind_note = f" [{st.foreign_host_kind}]" if st.foreign_host_kind else ""
-        parts.append(f"Third-party version.dll detected{kind_note} (auto-chainloads on Apply)")
+        parts.append(f"Third-party version.dll detected{kind_note}")
     elif st.active_non_native:
         shown = ", ".join(st.active_non_native[:3])
         extra = f" +{len(st.active_non_native) - 3}" if len(st.active_non_native) > 3 else ""
@@ -4455,7 +4482,7 @@ def inspect_game(
             if nmd in ("mods", NATIVE_ISOLATED_MODS_DIR):
                 native_mods_dir_name = nmd
             pf = meta.get("preserved_foreign_host")
-            if isinstance(pf, str) and (game_dir / pf).is_file():
+            if pf in (PRESERVED_FOREIGN_HOST_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME) and os.path.lexists(game_dir / pf):
                 preserved_foreign = pf
             if resolved_profile is None and isinstance(meta.get("profile_dir"), str):
                 saved_prof = Path(meta["profile_dir"])
@@ -4712,8 +4739,8 @@ def inspect_game(
             code="foreign_version_dll",
             title=f"Unmanaged third-party version.dll detected ({kind_desc})",
             detail=(
-                "Import it in one click to manage it as a chainloaded proxy mod, or click Apply "
-                "to preserve and chainload it automatically alongside this host."
+                "Import it to manage it as a library proxy, or use Apply to preserve the original DLL. "
+                "Advanced controls whether the preserved copy loads."
             ),
             action="import_foreign_version_dll",
         ))
@@ -4894,6 +4921,11 @@ def inspect_game(
                 action="open_saves",
             ))
 
+    managed_chainloads = _recorded_proxy_version_aliases(meta)
+    recorded_aliases = {name.casefold() for name in managed_chainloads}
+    if preserved_foreign:
+        recorded_aliases.add(preserved_foreign.casefold())
+    manual_chainloads = tuple(name for name in state_chainloads if name.casefold() not in recorded_aliases)
     return GameStatus(
         game_dir=game_dir,
         exe_sha256=exe_hash,
@@ -4916,6 +4948,9 @@ def inspect_game(
         health_issues=tuple(health_issues),
         active_non_native=tuple(active_non_native),
         chainload_mods_dirs=tuple(sorted(chainload_mods_dirs_map.items(), key=lambda kv: kv[0].lower())),
+        load_preserved_chainload=meta.get("load_preserved_chainload") is not False,
+        managed_chainload_dlls=managed_chainloads,
+        manual_chainload_dlls=manual_chainloads,
     )
 
 
@@ -5722,6 +5757,20 @@ def _proxy_version_target_name(mod_id: str) -> str:
     return normalize_chainload_name(cand)
 
 
+def _recorded_proxy_version_aliases(state: dict) -> tuple[str, ...]:
+    raw = state.get("managed_proxy_version_dlls")
+    if not isinstance(raw, list):
+        return ()
+    names = []
+    for name in raw:
+        if not isinstance(name, str):
+            continue
+        mod_id = name.removeprefix("dt_chainload_").removesuffix(".dll")
+        if ID_PATTERN.fullmatch(mod_id) and name == _proxy_version_target_name(mod_id):
+            names.append(name)
+    return tuple(names)
+
+
 def _require_foreign_backup_slot(path: Path) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink: {path}")
@@ -6494,6 +6543,7 @@ def deploy_to_steam(
     omitted_mod_ids: Collection[str] = (),
     switch_saves: bool = False,
     expected_profile_exe_sha256: str | None = None,
+    load_preserved_chainload: bool | None = None,
 ) -> dict:
     """Deploy the selected loadout and undo recorded installation writes if Apply fails."""
     game_dir = game_dir.expanduser().resolve()
@@ -6938,21 +6988,26 @@ def deploy_to_steam(
             preserved_foreign_sha = None
 
         managed_proxy_shas = {sha for _, _, sha in proxy_version_payloads}
+        previous_load_choice = old.get("load_preserved_chainload") if isinstance(old, dict) else None
+        load_preserved = previous_load_choice is not False if load_preserved_chainload is None else load_preserved_chainload
         effective_chainloads: list[str] = []
         unverified_host_backup = preserved_foreign_host is not None and not _foreign_backup_matches(
             game_dir / preserved_foreign_host, preserved_foreign_sha,
         )
         if unverified_host_backup:
             warnings.append(f"Kept unverified version.dll backup {preserved_foreign_host} inactive.")
-        if (preserved_foreign_host == PRESERVED_FOREIGN_HOST_NAME and not unverified_host_backup
-                and preserved_foreign_sha not in managed_proxy_shas):
+        use_preserved = (load_preserved and preserved_foreign_host == PRESERVED_FOREIGN_HOST_NAME
+                         and not unverified_host_backup and preserved_foreign_sha not in managed_proxy_shas)
+        if use_preserved:
             effective_chainloads.append(preserved_foreign_host)
         for target_dll_name, _, _ in proxy_version_payloads:
             if not any(x.lower() == target_dll_name.lower() for x in effective_chainloads):
                 effective_chainloads.append(target_dll_name)
         for raw_dll in chainload_dlls or ():
             norm = normalize_chainload_name(raw_dll)
-            if unverified_host_backup and preserved_foreign_host is not None and norm.lower() == preserved_foreign_host.lower():
+            if (not use_preserved and preserved_foreign_host is not None
+                    and norm.lower() == preserved_foreign_host.lower()):
+                warnings.append(f"Kept {preserved_foreign_host} as a restore copy with its chainload inactive.")
                 continue
             if any(x.lower() == norm.lower() for x in stale_self_hosts_to_remove):
                 continue
@@ -7037,7 +7092,7 @@ def deploy_to_steam(
                             _require_foreign_backup_slot(game_dir / preserved_foreign_host)
                         _require_foreign_backup_slot(game_dir / backup_name)
                         preserved_foreign_host = backup_name
-                        if backup_name == PRESERVED_FOREIGN_HOST_NAME:
+                        if load_preserved and backup_name == PRESERVED_FOREIGN_HOST_NAME:
                             effective_chainloads.insert(0, backup_name)
                         warnings.append(f"Preserved existing third-party version.dll as {backup_name}.")
 
@@ -7310,7 +7365,7 @@ def deploy_to_steam(
             cur_host = game_dir / HOST_DLL_NAME
             if cur_host.is_file() and not cur_host.is_symlink() and cached_sha256_file(cur_host, now_ns=now_ns) == prev_host_sha:
                 _deployment_unlink(cur_host)
-                if preserved_foreign_host is not None and _restore_foreign_proxy(
+                if load_preserved and preserved_foreign_host is not None and _restore_foreign_proxy(
                     game_dir / preserved_foreign_host, cur_host, preserved_foreign_sha,
                 ):
                     preserved_foreign_host = None
@@ -7772,21 +7827,22 @@ def deploy_to_steam(
         cfg_path = game_dir / CONFIG_FILENAME
         if need_host:
             active_chain_lower = {c.lower() for c in effective_chainloads}
+            preserved_alias = preserved_foreign_host.lower() if preserved_foreign_host else ""
             disabled_chainloads: list[str] = []
+            if preserved_foreign_host is not None and preserved_alias not in active_chain_lower:
+                # The host keeps a bounded veto list. Keep the restore copy first even if the scan fails.
+                disabled_chainloads.append(preserved_foreign_host)
             try:
                 for cand in sorted(game_dir.iterdir(), key=lambda p: p.name.lower()):
                     if cand.is_symlink() or not cand.is_file():
                         continue
                     cname = cand.name
                     clow = cname.lower()
-                    if clow.startswith("dt_chainload_") and clow.endswith(".dll") and clow not in active_chain_lower:
+                    if (clow.startswith("dt_chainload_") and clow.endswith(".dll")
+                            and clow not in active_chain_lower and clow != preserved_alias):
                         disabled_chainloads.append(cname)
             except OSError:
                 pass
-            if unverified_host_backup and preserved_foreign_host == PRESERVED_FOREIGN_HOST_NAME and not any(
-                name.lower() == PRESERVED_FOREIGN_HOST_NAME for name in disabled_chainloads
-            ):
-                disabled_chainloads.append(PRESERVED_FOREIGN_HOST_NAME)
             ui_lines = _preserved_ui_preferences(game_dir)
             config = _format_dt_mods_toml(
                 native_plugins,
@@ -7913,6 +7969,8 @@ def deploy_to_steam(
             state["preserved_foreign_host"] = preserved_foreign_host
             if preserved_foreign_sha is not None:
                 state["preserved_foreign_host_sha256"] = preserved_foreign_sha
+        if preserved_foreign_host is not None or load_preserved_chainload is not None or isinstance(previous_load_choice, bool):
+            state["load_preserved_chainload"] = load_preserved
         if preserved_foreign_winmm is not None:
             state["preserved_foreign_winmm"] = preserved_foreign_winmm
             if preserved_foreign_winmm_sha is not None:

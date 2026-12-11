@@ -755,6 +755,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt-in per-DLL IAT mods/ isolation mapping DLL=REL_DIR (or DLL for dt_loader_mods/<slug>; repeatable)",
     )
     p_inst.add_argument("--no-preserve-foreign-host", action="store_true", help="Overwrite an existing third-party version.dll instead of preserving and chainloading it")
+    p_inst.add_argument("--preserved-chainload", choices=("enable", "disable"),
+                        help="Enable or disable loading the preserved version.dll while keeping its restore copy")
     p_inst.add_argument("--no-survival", action="store_true", help="Fail instead of using update-safe survival mode on unrecognized builds")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
     apply_saves = p_inst.add_mutually_exclusive_group()
@@ -1266,6 +1268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 omitted_mod_ids=omitted,
                 switch_saves=args.switch_saves,
                 expected_profile_exe_sha256=expected_exe,
+                **({"load_preserved_chainload": args.preserved_chainload == "enable"} if args.preserved_chainload else {}),
             )
             host_label = "version.dll host + " if state.get("host_dll") else ""
             print(f"Deployed {host_label}{len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")

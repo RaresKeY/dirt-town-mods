@@ -128,6 +128,12 @@ class TestLoadoutRecoveryCLI(unittest.TestCase):
         self.assertEqual(self.deploy.call_args.kwargs["chainload_mods_dirs"], {})
         self.assertTrue(self.deploy.call_args.kwargs["switch_saves"])
 
+    def test_preserved_chainload_flag_changes_loading_but_keeps_preservation(self):
+        code, _, error = self._invoke("apply", "--without-recent", "--preserved-chainload", "disable")
+        self.assertEqual((code, error), (0, ""))
+        self.assertFalse(self.deploy.call_args.kwargs["load_preserved_chainload"])
+        self.assertTrue(self.deploy.call_args.kwargs["preserve_foreign_host"])
+
     def test_refuses_same_build_or_missing_recent_history_before_trust(self):
         for plan in (
             replace(self.plan, build_changed=False, blockers=("The game build has not changed.",)),
