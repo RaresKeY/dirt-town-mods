@@ -167,11 +167,24 @@ static_assert(static_cast<uint32_t>(SkipReason::InitFailed) == DT_MOD_SKIP_INIT_
 static_assert(static_cast<uint32_t>(SkipReason::MissingProvider) == DT_MOD_SKIP_MISSING_PROVIDER);
 
 constexpr size_t kMaxVersionedRequires = 16;
+constexpr size_t kMaxDeclaredServices = 16;
 constexpr size_t kVersionedModIdCapacity = 49;
+constexpr size_t kServiceNameCapacity = 64;
 
 struct RequiredModVersion {
     char id[kVersionedModIdCapacity];
     uint64_t minimum;
+};
+
+struct ProvidedService {
+    char name[kServiceNameCapacity];
+    uint32_t version;
+};
+
+struct RequiredService {
+    char provider[kVersionedModIdCapacity];
+    char name[kServiceNameCapacity];
+    uint32_t minimum;
 };
 
 struct DiscoveredPlugin {
@@ -193,12 +206,16 @@ struct DiscoveredPlugin {
     bool allow_unknown_build;
     bool runtime_active;      // True only after dt_mod_init returns DT_MOD_OK
     SkipReason skip_reason;
-    char skip_detail[96];     // Conflicting/missing mod id, missing provider DLL, or init error detail
+    char skip_detail[256];    // Conflicting/missing mod id, missing provider, or init error detail
     MultiplayerScope mp_scope;
     char mp_note[128];
     uint64_t package_version;
     size_t requires_version_count;
     RequiredModVersion requires_versions[kMaxVersionedRequires];
+    size_t provided_service_count;
+    ProvidedService provided_services[kMaxDeclaredServices];
+    size_t required_service_count;
+    RequiredService required_services[kMaxDeclaredServices];
 };
 
 inline size_t cstr_len(const char* s) {
@@ -1032,29 +1049,12 @@ inline bool normalize_versioned_requires(const char* requires_value, DiscoveredP
     return false;
 }
 
-inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& out) {
-    bool unique = true;
-    const char* version = find_json_member(json_text, "version", &unique);
-    if (!unique)
-        return false;
-    char text[18];
-    if (version && read_json_ascii_string(version, text, sizeof(text)))
-        out.package_version = parse_mod_package_version(text);
-
-    const char* floors = find_json_member(json_text, "requires_versions", &unique);
-    if (!unique)
-        return false;
+inline bool parse_package_version_floors(const char* floors, DiscoveredPlugin& out) {
     if (!floors)
         return true;
-    const char* schema = find_json_member(json_text, "schema", &unique);
-    if (!unique || !schema || schema[0] != '2' || !is_json_delim(schema[1]))
-        return false;
     if (*floors++ != '{')
         return false;
     skip_json_space(floors);
-    const char* requires_value = find_json_member(json_text, "requires", &unique);
-    if (!unique || (requires_value && !normalize_versioned_requires(requires_value, out)))
-        return false;
     if (*floors == '}')
         return true;
     do {
@@ -1074,6 +1074,7 @@ inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& 
         if (*floors++ != ':')
             return false;
         skip_json_space(floors);
+        char text[18];
         if (!read_json_ascii_string(floors, text, sizeof(text)))
             return false;
         requirement.minimum = parse_mod_package_version(text);
@@ -1085,6 +1086,149 @@ inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& 
             return true;
     } while (*floors++ == ',');
     return false;
+}
+
+inline bool valid_declared_service_name(const char* name) {
+    if (*name < 'a' || *name > 'z')
+        return false;
+    for (++name; *name; ++name) {
+        const char c = *name;
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+inline bool read_service_version(const char*& cursor, uint32_t& version) {
+    if (*cursor < '1' || *cursor > '9')
+        return false;
+    uint64_t parsed = 0;
+    do {
+        parsed = parsed * 10u + static_cast<uint32_t>(*cursor++ - '0');
+        if (parsed > UINT32_MAX)
+            return false;
+    } while (*cursor >= '0' && *cursor <= '9');
+    version = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+template <typename Accept>
+inline bool read_declared_service_map(const char*& cursor, bool allow_empty, Accept accept) {
+    if (*cursor++ != '{')
+        return false;
+    skip_json_space(cursor);
+    if (*cursor == '}') {
+        ++cursor;
+        return allow_empty;
+    }
+    do {
+        skip_json_space(cursor);
+        char name[kServiceNameCapacity];
+        if (!read_json_ascii_string(cursor, name, sizeof(name)) || !valid_declared_service_name(name))
+            return false;
+        skip_json_space(cursor);
+        if (*cursor++ != ':')
+            return false;
+        skip_json_space(cursor);
+        uint32_t version = 0;
+        if (!read_service_version(cursor, version) || !accept(name, version))
+            return false;
+        skip_json_space(cursor);
+        if (*cursor == '}') {
+            ++cursor;
+            return true;
+        }
+    } while (*cursor++ == ',');
+    return false;
+}
+
+inline bool parse_provided_services(const char* provided, DiscoveredPlugin& out) {
+    return !provided || read_declared_service_map(provided, true, [&](const char* name, uint32_t version) {
+        if (out.provided_service_count == kMaxDeclaredServices)
+            return false;
+        for (size_t i = 0; i < out.provided_service_count; ++i) {
+            if (cstr_eq(out.provided_services[i].name, name))
+                return false;
+        }
+        auto& service = out.provided_services[out.provided_service_count++];
+        cstr_copy(service.name, sizeof(service.name), name);
+        service.version = version;
+        return true;
+    });
+}
+
+inline bool parse_required_services(const char* required, DiscoveredPlugin& out) {
+    if (!required)
+        return true;
+    if (*required++ != '{')
+        return false;
+    skip_json_space(required);
+    if (*required == '}')
+        return true;
+    do {
+        skip_json_space(required);
+        char provider[kVersionedModIdCapacity];
+        if (!read_json_ascii_string(required, provider, sizeof(provider)) || !valid_versioned_mod_id(provider)
+                || !json_array_contains_string(out.requires_list, provider))
+            return false;
+        for (size_t i = 0; i < out.required_service_count; ++i) {
+            if (cstr_eq(out.required_services[i].provider, provider))
+                return false;
+        }
+        skip_json_space(required);
+        if (*required++ != ':')
+            return false;
+        skip_json_space(required);
+        if (!read_declared_service_map(required, false, [&](const char* name, uint32_t minimum) {
+            if (out.required_service_count == kMaxDeclaredServices)
+                return false;
+            for (size_t i = 0; i < out.required_service_count; ++i) {
+                if (cstr_eq(out.required_services[i].name, name))
+                    return false;
+            }
+            auto& service = out.required_services[out.required_service_count++];
+            cstr_copy(service.provider, sizeof(service.provider), provider);
+            cstr_copy(service.name, sizeof(service.name), name);
+            service.minimum = minimum;
+            return true;
+        }))
+            return false;
+        skip_json_space(required);
+        if (*required == '}')
+            return true;
+    } while (*required++ == ',');
+    return false;
+}
+
+inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& out) {
+    bool unique = true;
+    const char* version = find_json_member(json_text, "version", &unique);
+    if (!unique)
+        return false;
+    char text[18];
+    if (version && read_json_ascii_string(version, text, sizeof(text)))
+        out.package_version = parse_mod_package_version(text);
+
+    const char* floors = find_json_member(json_text, "requires_versions", &unique);
+    if (!unique)
+        return false;
+    const char* provided = find_json_member(json_text, "provides_services", &unique);
+    if (!unique)
+        return false;
+    const char* required = find_json_member(json_text, "requires_services", &unique);
+    if (!unique)
+        return false;
+    if (!floors && !provided && !required)
+        return true;
+    const char* schema = find_json_member(json_text, "schema", &unique);
+    if (!unique || !schema || schema[0] != '2' || !is_json_delim(schema[1]))
+        return false;
+    const char* requires_value = find_json_member(json_text, "requires", &unique);
+    if (!unique || (requires_value && !normalize_versioned_requires(requires_value, out)))
+        return false;
+    return parse_package_version_floors(floors, out)
+        && parse_provided_services(provided, out)
+        && parse_required_services(required, out);
 }
 
 /* Parse a discovered plugin's mod.json into `out`. Returns false if not a native plugin
@@ -1287,8 +1431,30 @@ inline uint64_t required_package_version(const DiscoveredPlugin& plugin, const c
     return 0;
 }
 
-inline bool meets_package_version(const DiscoveredPlugin& plugin, const DiscoveredPlugin& provider) {
-    return provider.package_version >= required_package_version(plugin, provider.id);
+inline uint32_t provided_service_version(const DiscoveredPlugin* provider, const char* name) {
+    if (provider) {
+        for (size_t i = 0; i < provider->provided_service_count; ++i) {
+            if (cstr_eq(provider->provided_services[i].name, name))
+                return provider->provided_services[i].version;
+        }
+    }
+    return 0;
+}
+
+inline const RequiredService* missing_service_declaration(
+    const DiscoveredPlugin& plugin, const char* id, const DiscoveredPlugin* provider
+) {
+    for (size_t i = 0; i < plugin.required_service_count; ++i) {
+        const auto& service = plugin.required_services[i];
+        if (cstr_eq(service.provider, id) && provided_service_version(provider, service.name) < service.minimum)
+            return &service;
+    }
+    return nullptr;
+}
+
+inline bool meets_static_dependency(const DiscoveredPlugin& plugin, const DiscoveredPlugin& provider) {
+    return provider.package_version >= required_package_version(plugin, provider.id)
+        && !missing_service_declaration(plugin, provider.id, &provider);
 }
 
 inline void append_package_version(char* out, size_t cap, uint64_t version) {
@@ -1319,7 +1485,30 @@ inline void append_requirement_version(
     }
 }
 
-/* Require enabled providers for all IDs in `plugin.requires_list`, with declared version floors.
+inline void append_requirement_constraints(
+    char* out, size_t cap, const DiscoveredPlugin& plugin, const char* id, const DiscoveredPlugin* provider
+) {
+    append_requirement_version(out, cap, plugin, id, provider);
+    const RequiredService* service = missing_service_declaration(plugin, id, provider);
+    if (!cap || !service)
+        return;
+    cstr_append(out, cap, " service ");
+    cstr_append(out, cap, service->name);
+    cstr_append(out, cap, " >= ");
+    cstr_append_u32(out, cap, service->minimum);
+    if (provider) {
+        const uint32_t advertised = provided_service_version(provider, service->name);
+        if (advertised) {
+            cstr_append(out, cap, " (advertised: ");
+            cstr_append_u32(out, cap, advertised);
+            cstr_append(out, cap, ")");
+        } else {
+            cstr_append(out, cap, " (not advertised)");
+        }
+    }
+}
+
+/* Require enabled providers for all hard dependencies, including declared version and service floors.
  * Rejects malformed or oversized (>63 byte) dependency tokens fail-closed. */
 inline bool requires_satisfied_against(
     const DiscoveredPlugin& plugin,
@@ -1354,7 +1543,7 @@ inline bool requires_satisfied_against(
         bool found = false;
         for (size_t k = 0; k < count; ++k) {
             const bool is_on = flags ? (flags[k] != 0) : mods[k].enabled;
-            if (is_on && cstr_eq(mods[k].id, dep) && meets_package_version(plugin, mods[k])) {
+            if (is_on && cstr_eq(mods[k].id, dep) && meets_static_dependency(plugin, mods[k])) {
                 found = true;
                 break;
             }
@@ -1423,7 +1612,7 @@ inline uint32_t validate_mod_choices_ex(
                 }
                 if (!installed)
                     cstr_append(detail_out, detail_cap, missing[0] ? missing : "<unknown>");
-                append_requirement_version(detail_out, detail_cap, mods[i], missing, installed);
+                append_requirement_constraints(detail_out, detail_cap, mods[i], missing, installed);
                 cstr_append(detail_out, detail_cap, ".");
             }
             return DT_MOD_ERR_MISSING_REQUIREMENT;
@@ -2267,7 +2456,7 @@ inline size_t plan_plugin_load_order(
                         break;
                     }
                 }
-                append_requirement_version(
+                append_requirement_constraints(
                     mods[i].skip_detail, sizeof(mods[i].skip_detail), mods[i], missing, installed
                 );
                 changed = true;
@@ -2390,48 +2579,71 @@ struct TxChainUpdate {
 };
 
 struct ServiceRecord {
-    char name[64];
+    char name[kServiceNameCapacity];
     uint32_t version;
     const void* ptr;
+    uint32_t owner_slot;
 };
+
+// Zero means no active provider. The low word is the one-based planner slot.
+inline uint64_t service_registration_context(uint32_t thread_id, size_t plugin_index) {
+    if (!thread_id || plugin_index >= kMaxMods)
+        return 0;
+    return (static_cast<uint64_t>(thread_id) << 32u) | (plugin_index + 1u);
+}
+
+inline uint32_t service_registration_owner(uint64_t context, uint32_t thread_id) {
+    return thread_id && static_cast<uint32_t>(context >> 32u) == thread_id
+        ? static_cast<uint32_t>(context) : 0u;
+}
 
 struct ServiceRegistry {
     ServiceRecord records[kMaxServices];
     size_t count;
 
-    uint32_t register_service(const char* name, uint32_t version, const void* ptr) {
+    const ServiceRecord* find_service(const char* name, size_t visible_count) const {
+        if (!name || !name[0] || visible_count > kMaxServices)
+            return nullptr;
+        for (size_t i = 0; i < visible_count; ++i) {
+            if (cstr_eq(records[i].name, name))
+                return &records[i];
+        }
+        return nullptr;
+    }
+
+    uint32_t register_service(const char* name, uint32_t version, const void* ptr, uint32_t owner_slot = 0u) {
         if (!name || !name[0] || !ptr || version == 0u)
             return DT_MOD_ERR_INVALID_ARG;
         if (cstr_len(name) >= sizeof(records[0].name))
             return DT_MOD_ERR_INVALID_ARG;
-        for (size_t i = 0; i < count; ++i) {
-            if (cstr_eq(records[i].name, name))
-                return DT_MOD_ERR_CONFLICT;
-        }
+        if (find_service(name, count))
+            return DT_MOD_ERR_CONFLICT;
         if (count >= kMaxServices)
             return DT_MOD_ERR_LIMIT_REACHED;
-        auto& rec = records[count++];
+        auto& rec = records[count];
         cstr_copy(rec.name, sizeof(rec.name), name);
         rec.version = version;
         rec.ptr = ptr;
+        rec.owner_slot = owner_slot;
+        ++count;
         return DT_MOD_OK;
     }
 
-    const void* query_service(const char* name, uint32_t min_version, uint32_t* out_version) const {
+    const void* query_service(
+        const char* name, uint32_t min_version, uint32_t* out_version, size_t visible_count
+    ) const {
         if (out_version)
             *out_version = 0u;
-        if (!name || !name[0])
+        const ServiceRecord* service = find_service(name, visible_count);
+        if (!service || service->version < min_version)
             return nullptr;
-        for (size_t i = 0; i < count; ++i) {
-            if (cstr_eq(records[i].name, name)) {
-                if (records[i].version < min_version)
-                    return nullptr;
-                if (out_version)
-                    *out_version = records[i].version;
-                return records[i].ptr;
-            }
-        }
-        return nullptr;
+        if (out_version)
+            *out_version = service->version;
+        return service->ptr;
+    }
+
+    const void* query_service(const char* name, uint32_t min_version, uint32_t* out_version) const {
+        return query_service(name, min_version, out_version, count);
     }
 
     void rollback_to(size_t saved_count) {
@@ -2440,11 +2652,55 @@ struct ServiceRegistry {
                 records[i].name[0] = '\0';
                 records[i].version = 0u;
                 records[i].ptr = nullptr;
+                records[i].owner_slot = 0u;
             }
             count = saved_count;
         }
     }
 };
+
+inline bool runtime_services_satisfied(
+    const DiscoveredPlugin& plugin, const DiscoveredPlugin* mods, size_t count, const uint8_t* initialized,
+    const ServiceRegistry& registry, size_t committed_count, char* detail, size_t capacity
+) {
+    if (detail && capacity)
+        detail[0] = '\0';
+    for (size_t i = 0; i < plugin.required_service_count; ++i) {
+        const auto& requirement = plugin.required_services[i];
+        uint32_t active_provider_slot = 0;
+        for (size_t index = 0; index < count; ++index) {
+            if (initialized[index] && cstr_eq(mods[index].id, requirement.provider)) {
+                active_provider_slot = static_cast<uint32_t>(index + 1u);
+                break;
+            }
+        }
+        const ServiceRecord* actual = registry.find_service(requirement.name, committed_count);
+        if (active_provider_slot && actual && actual->owner_slot == active_provider_slot
+                && actual->version >= requirement.minimum)
+            continue;
+        if (detail && capacity) {
+            cstr_copy(detail, capacity, requirement.provider);
+            cstr_append(detail, capacity, " service ");
+            cstr_append(detail, capacity, requirement.name);
+            cstr_append(detail, capacity, " >= ");
+            cstr_append_u32(detail, capacity, requirement.minimum);
+            if (actual) {
+                cstr_append(detail, capacity, " (registered: ");
+                cstr_append_u32(detail, capacity, actual->version);
+                cstr_append(detail, capacity, " by ");
+                cstr_append(detail, capacity, actual->owner_slot && actual->owner_slot <= count
+                            ? mods[actual->owner_slot - 1u].id : "unknown owner");
+                cstr_append(detail, capacity, ")");
+            } else {
+                cstr_append(detail, capacity, " (not registered)");
+            }
+            if (!active_provider_slot)
+                cstr_append(detail, capacity, ". Provider failed to initialize");
+        }
+        return false;
+    }
+    return true;
+}
 
 struct PostInitRecord {
     DtPostInitFn fn;
@@ -2998,7 +3254,7 @@ inline uint8_t analyze_mod_draft_issue(
         for (size_t k = 0; k < count; ++k) {
             if (cstr_eq(mods[k].id, dep)) {
                 installed = &mods[k];
-                satisfied = draft[k] != 0u && meets_package_version(mods[idx], mods[k]);
+                satisfied = draft[k] != 0u && meets_static_dependency(mods[idx], mods[k]);
                 break;
             }
         }
@@ -3012,7 +3268,7 @@ inline uint8_t analyze_mod_draft_issue(
             }
             if (out && out_cap) {
                 cstr_append(out, out_cap, dep);
-                append_requirement_version(out, out_cap, mods[idx], dep, installed);
+                append_requirement_constraints(out, out_cap, mods[idx], dep, installed);
                 if (!installed)
                     cstr_append(out, out_cap, " (not installed)");
             }
@@ -3049,7 +3305,7 @@ inline bool has_missing_installed_dependency(
                 dep[b] = start[b];
             dep[len] = '\0';
             for (size_t k = 0; k < count; ++k) {
-                if (cstr_eq(mods[k].id, dep) && !draft[k] && meets_package_version(mods[i], mods[k]))
+                if (cstr_eq(mods[k].id, dep) && !draft[k] && meets_static_dependency(mods[i], mods[k]))
                     return true;
             }
         }
@@ -3141,18 +3397,18 @@ inline FixDepsResult resolve_missing_dependencies(
                         cstr_append(detail_out, detail_cap, " requires '");
                         cstr_append(detail_out, detail_cap, dep);
                         cstr_append(detail_out, detail_cap, "'");
-                        append_requirement_version(detail_out, detail_cap, mods[i], dep, nullptr);
+                        append_requirement_constraints(detail_out, detail_cap, mods[i], dep, nullptr);
                         cstr_append(detail_out, detail_cap, " (not installed).");
                     }
                     return {FixDepsStatus::MissingUninstalled, 0u};
                 }
-                if (!meets_package_version(mods[i], mods[found_idx])) {
+                if (!meets_static_dependency(mods[i], mods[found_idx])) {
                     if (detail_out && detail_cap) {
                         cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
                         append_plugin_label(detail_out, detail_cap, mods[i]);
                         cstr_append(detail_out, detail_cap, " requires ");
                         append_plugin_label(detail_out, detail_cap, mods[found_idx]);
-                        append_requirement_version(detail_out, detail_cap, mods[i], dep, &mods[found_idx]);
+                        append_requirement_constraints(detail_out, detail_cap, mods[i], dep, &mods[found_idx]);
                         cstr_append(detail_out, detail_cap, ".");
                     }
                     return {FixDepsStatus::MissingUninstalled, 0u};

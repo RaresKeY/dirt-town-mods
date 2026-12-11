@@ -161,7 +161,9 @@ typedef struct DtHostApi {
     /* Optional ABI v1 tail (after register_mod_settings_section). Check struct_size before using it.
      * Transactional inter-mod service registry: lets runtime/framework plugins publish versioned
      * C vtables (e.g. "dt.engine_sounds", "dt.vehicle_framework") without breaking dt_mod_init-only
-     * PE export hygiene. Services registered during a failed dt_mod_init() are rolled back. */
+     * PE export hygiene. Register synchronously on the thread executing dt_mod_init().
+     * That thread can query its staged registrations. Other callers see committed services.
+     * Services registered during a failed dt_mod_init() are rolled back. */
     uint32_t (*register_service)(
         const char* name,
         uint32_t version,

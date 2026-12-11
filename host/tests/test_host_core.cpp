@@ -194,6 +194,154 @@ static void test_versioned_dependency_planning_and_choices() {
     std::printf("[PASS] test_versioned_dependency_planning_and_choices\n");
 }
 
+static void test_declared_service_manifest() {
+    DiscoveredPlugin mod{};
+    assert(parse_version_test_mod("vehicle", R"(
+        "requires":["co\u0072e","overlay"],
+        "provides\u005fservices":{"dt.a_1-z":4294967295},
+        "requires_services":{"co\u0072e":{"dt.api\u002dv1":2},"overlay":{"dt.overlay":1}}
+    )", mod));
+    assert(mod.provided_service_count == 1 && provided_service_version(&mod, "dt.a_1-z") == UINT32_MAX);
+    assert(mod.required_service_count == 2);
+    assert(cstr_eq(mod.required_services[0].provider, "core"));
+    assert(cstr_eq(mod.required_services[0].name, "dt.api-v1") && mod.required_services[0].minimum == 2);
+    assert(parse_version_test_mod("vehicle", R"("provides_services":{},"requires_services":{})", mod));
+    assert(mod.provided_service_count == 0 && mod.required_service_count == 0);
+
+    const char* invalid_fields[] = {
+        R"("provides_services":null)",
+        R"("provides_services":[],"requires_services":{})",
+        R"("provides_services":{"dt.api":0})",
+        R"("provides_services":{"dt.api":-1})",
+        R"("provides_services":{"dt.api":01})",
+        R"("provides_services":{"dt.api":4294967296})",
+        R"("provides_services":{"dt.api":1.0})",
+        R"("provides_services":{"dt.api":1e0})",
+        R"("provides_services":{"dt.api":"1"})",
+        R"("provides_services":{"dt.api":true})",
+        R"("provides_services":{"Dt.api":1})",
+        R"("provides_services":{".api":1})",
+        R"("provides_services":{"dt/api":1})",
+        R"("provides_services":{"dt.api":1,"dt.a\u0070i":2})",
+        R"("provides_services":{},"provides\u005fservices":{"dt.api":1})",
+        R"("requires_services":null)",
+        R"("requires":["core"],"requires_services":{"core":{}})",
+        R"("requires":["core"],"requires_services":{"core":{"dt.x":0}})",
+        R"("requires":["core"],"requires_services":{"core":{"dt.x":1,"dt.\u0078":2}})",
+        R"("requires":["core"],"requires_services":{"core":{"dt.x":1},"co\u0072e":{"dt.y":1}})",
+        R"("requires":["core","other"],"requires_services":{"core":{"dt.x":1},"other":{"dt.x":1}})",
+        R"("requires":["vehicle"],"requires_services":{"vehicle":{"dt.self":1}})",
+        R"("requires":["core"],"requires_services":{"other":{"dt.x":1}})",
+        R"("requires":[["core"]],"provides_services":{})",
+    };
+    for (const char* fields : invalid_fields)
+        assert(!parse_version_test_mod("vehicle", fields, mod));
+
+    const std::string max_name(63, 'a');
+    assert(parse_version_test_mod("vehicle", "\"provides_services\":{\"" + max_name + "\":1}", mod));
+    assert(!parse_version_test_mod("vehicle", "\"provides_services\":{\"" + max_name + "a\":1}", mod));
+    std::string services;
+    for (size_t i = 0; i <= kMaxDeclaredServices; ++i) {
+        if (i)
+            services += ",";
+        services += "\"dt.s" + std::to_string(i) + "\":1";
+        if (i + 1 >= kMaxDeclaredServices) {
+            const bool within_limit = i + 1 == kMaxDeclaredServices;
+            assert(parse_version_test_mod("vehicle", "\"provides_services\":{" + services + "}", mod) == within_limit);
+            assert(parse_version_test_mod(
+                "vehicle", "\"requires\":[\"core\"],\"requires_services\":{\"core\":{" + services + "}}", mod
+            ) == within_limit);
+            assert(!parse_version_test_mod(
+                "vehicle", "\"requires\":[\"core\",\"other\"],\"requires_services\":{\"core\":{" + services
+                    + "},\"other\":{\"dt.more\":1}}", mod
+            ));
+        }
+    }
+    std::printf("[PASS] test_declared_service_manifest\n");
+}
+
+static void test_declared_service_planning_and_runtime() {
+    DiscoveredPlugin mods[4]{};
+    assert(parse_version_test_mod("a", R"(
+        "requires":["b"],"requires_versions":{"b":"0.2.0"},"requires_services":{"b":{"dt.fleet":2}}
+    )", mods[0]));
+    assert(parse_version_test_mod("b", R"("version":"0.2.0","provides_services":{"dt.fleet":1})", mods[1]));
+    assert(parse_version_test_mod("c", R"("version":"0.2.0")", mods[2]));
+    assert(parse_version_test_mod("d", R"("requires":["a"])", mods[3]));
+    for (auto& mod : mods)
+        mod.enabled = true;
+
+    size_t order[4]{};
+    assert(plan_plugin_load_order(mods, 4, "known", order, 4) == 2u);
+    assert(mods[0].skip_reason == SkipReason::MissingRequirement);
+    assert(cstr_contains_ci(mods[0].skip_detail, "b >= 0.2.0 service dt.fleet >= 2 (advertised: 1)"));
+    assert(mods[3].skip_reason == SkipReason::MissingRequirement && cstr_eq(mods[3].skip_detail, "a"));
+
+    char detail[256]{};
+    uint8_t draft[4]{1, 0, 0, 0};
+    assert(!has_missing_installed_dependency(mods, 4, draft));
+    assert(resolve_missing_dependencies(mods, 4, draft, detail, sizeof(detail)).status == FixDepsStatus::MissingUninstalled);
+    assert(draft[0] == 1 && draft[1] == 0);
+    assert(cstr_contains_ci(detail, "dt.fleet >= 2 (advertised: 1)"));
+
+    assert(parse_version_test_mod("b", R"("version":"0.2.0")", mods[1]));
+    uint8_t enabled[4]{1, 1, 1, 1};
+    assert(analyze_mod_draft_issue(mods, 4, enabled, 0, detail, sizeof(detail)) == 2u);
+    assert(cstr_contains_ci(detail, "dt.fleet >= 2 (not advertised)"));
+    assert(parse_version_test_mod("b", R"("version":"0.2.0","provides_services":{"dt.fleet":2})", mods[1]));
+    mods[1].enabled = true;
+    assert(has_missing_installed_dependency(mods, 4, draft));
+    assert(resolve_missing_dependencies(mods, 4, draft, detail, sizeof(detail)).status == FixDepsStatus::Resolved);
+    assert(draft[1] == 1 && draft[2] == 0);
+    assert(plan_plugin_load_order(mods, 4, "known", order, 4) == 4u);
+    assert(cstr_eq(mods[order[0]].id, "b") && cstr_eq(mods[order[1]].id, "a"));
+
+    ServiceRegistry registry{};
+    int service_object = 0;
+    const uint8_t initialized[4]{0, 1, 1, 0};
+    assert(registry.register_service("dt.unrelated", 5, &service_object, 3u) == DT_MOD_OK);
+    const size_t saved_count = registry.count;
+    const uint64_t init_context = service_registration_context(24, 1);
+    assert(service_registration_owner(init_context, 24) == 2u);
+    assert(service_registration_owner(init_context, 25) == 0u);
+    assert(service_registration_owner(0, 24) == 0u);
+    const auto satisfies = [&](size_t committed) {
+        return runtime_services_satisfied(mods[0], mods, 4, initialized, registry, committed, detail, sizeof(detail));
+    };
+    assert(!satisfies(saved_count));
+    assert(cstr_eq(detail, "b service dt.fleet >= 2 (not registered)"));
+
+    assert(registry.register_service("dt.fleet", 2, &service_object, service_registration_owner(init_context, 24)) == DT_MOD_OK);
+    uint32_t queried_version = 99;
+    assert(registry.query_service("dt.fleet", 2, &queried_version, saved_count) == nullptr && queried_version == 0);
+    assert(registry.query_service("dt.fleet", 2, &queried_version) == &service_object && queried_version == 2);
+    assert(registry.query_service("dt.unrelated", 5, nullptr, saved_count) == &service_object);
+    assert(!satisfies(saved_count));
+    assert(satisfies(registry.count));
+    registry.rollback_to(saved_count);
+    assert(registry.records[saved_count].owner_slot == 0u && !satisfies(registry.count));
+    assert(registry.query_service("dt.unrelated", 5, nullptr) == &service_object);
+
+    assert(registry.register_service("dt.fleet", 1, &service_object, 2u) == DT_MOD_OK);
+    assert(!satisfies(registry.count));
+    assert(cstr_eq(detail, "b service dt.fleet >= 2 (registered: 1 by b)"));
+    registry.rollback_to(saved_count);
+    assert(registry.register_service("dt.fleet", 3, &service_object, 3u) == DT_MOD_OK);
+    assert(!satisfies(registry.count));
+    assert(cstr_eq(detail, "b service dt.fleet >= 2 (registered: 3 by c)"));
+    assert(registry.register_service("dt.fleet", 3, &service_object, 2u) == DT_MOD_ERR_CONFLICT);
+    registry.rollback_to(saved_count);
+    assert(registry.register_service("dt.fleet", 3, &service_object, 2u) == DT_MOD_OK);
+    const uint8_t failed_provider[4]{0, 0, 1, 0};
+    assert(!runtime_services_satisfied(
+        mods[0], mods, 4, failed_provider, registry, registry.count, detail, sizeof(detail)
+    ));
+    assert(cstr_contains_ci(detail, "provider failed to initialize"));
+    assert(satisfies(registry.count));
+    assert(runtime_services_satisfied(mods[2], mods, 4, failed_provider, registry, saved_count, detail, sizeof(detail)));
+    std::printf("[PASS] test_declared_service_planning_and_runtime\n");
+}
+
 static void test_toml_and_int_overflow_safety() {
     DiscoveredPlugin mods[2]{};
     cstr_copy(mods[0].id, sizeof(mods[0].id), "alpha");
@@ -2280,6 +2428,8 @@ int main() {
     test_json_scoped_manifest_parsing();
     test_versioned_requires_manifest();
     test_versioned_dependency_planning_and_choices();
+    test_declared_service_manifest();
+    test_declared_service_planning_and_runtime();
     test_toml_and_int_overflow_safety();
     test_conflicts_toposort_and_cycles();
     test_integrated_tow_conflict_and_fallback();

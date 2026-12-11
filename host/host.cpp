@@ -383,6 +383,9 @@ GetWindowThreadProcessIdFn g_user32_get_window_pid = nullptr;
 bool g_user32_probed = false;
 
 ServiceRegistry g_services{};
+uint64_t g_service_init_context = 0u;
+// Other threads read the immutable prefix while the init thread stages new entries.
+size_t g_committed_service_count = 0u;
 PostInitRegistry g_post_init{};
 ChainloadList g_chainloads{};
 HMODULE g_chainload_handles[kMaxChainloads]{};
@@ -2072,13 +2075,18 @@ uint32_t api_register_mod_settings_section(const char* title, DtModSettingsSecti
 }
 
 uint32_t api_register_service(const char* name, uint32_t version, const void* service_ptr) {
-    if (!g_tx.active)
+    const uint64_t context = __atomic_load_n(&g_service_init_context, __ATOMIC_ACQUIRE);
+    const uint32_t owner = service_registration_owner(context, current_win64_tid());
+    if (!owner || !g_tx.active)
         return DT_MOD_ERR_INVALID_ARG;
-    return g_services.register_service(name, version, service_ptr);
+    return g_services.register_service(name, version, service_ptr, owner);
 }
 
 const void* api_query_service(const char* name, uint32_t min_version, uint32_t* out_version) {
-    return g_services.query_service(name, min_version, out_version);
+    const uint64_t context = __atomic_load_n(&g_service_init_context, __ATOMIC_ACQUIRE);
+    const size_t visible = service_registration_owner(context, current_win64_tid())
+        ? g_services.count : __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE);
+    return g_services.query_service(name, min_version, out_version, visible);
 }
 
 uint32_t api_register_post_init(DtPostInitFn callback, void* user_data) {
@@ -2401,7 +2409,7 @@ bool export_diagnostics_file(char* detail_out, size_t detail_cap) {
     snap.patch_count = g_patch_count;
     snap.graphics_row_count = g_graphics_row_count;
     snap.mod_settings_count = g_mod_settings_count;
-    snap.service_count = g_services.count;
+    snap.service_count = __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE);
     snap.post_init_count = g_post_init.count;
     snap.mods = g_plugins;
     snap.mod_count = g_plugin_count;
@@ -3317,6 +3325,19 @@ void dt_host_bootstrap_phase2() {
             host_log(DT_LOG_ERROR, "host", msg);
             continue;
         }
+        if (!runtime_services_satisfied(
+                p, g_plugins, g_plugin_count, runtime_active_flags, g_services,
+                __atomic_load_n(&g_committed_service_count, __ATOMIC_ACQUIRE),
+                p.skip_detail, sizeof(p.skip_detail))) {
+            p.skip_reason = SkipReason::MissingRequirement;
+            char msg[352];
+            cstr_copy(msg, sizeof(msg), "Skipping plugin '");
+            cstr_append(msg, sizeof(msg), p.id);
+            cstr_append(msg, sizeof(msg), "': unmet registered service ");
+            cstr_append(msg, sizeof(msg), p.skip_detail);
+            host_log(DT_LOG_ERROR, "host", msg);
+            continue;
+        }
 
         char* mod_dir = g_plugin_mod_dirs[idx];
         if (!format_plugin_mod_dir(g_game_dir, p, mod_dir, kMaxPath)) {
@@ -3418,9 +3439,13 @@ void dt_host_bootstrap_phase2() {
                    g_graphics_row_count, g_trampoline_used, g_graphics_tail_hooked,
                    dt_host_stock_graphics_tail, g_mod_settings_count, g_mod_settings_hooked,
                    g_services.count, g_post_init.count);
+        __atomic_store_n(&g_service_init_context, service_registration_context(current_win64_tid(), idx),
+                         __ATOMIC_RELEASE);
         const uint32_t rc = init_fn(&api);
+        __atomic_store_n(&g_service_init_context, 0u, __ATOMIC_RELEASE);
         if (rc == DT_MOD_OK) {
             g_tx.commit();
+            __atomic_store_n(&g_committed_service_count, g_services.count, __ATOMIC_RELEASE);
             p.runtime_active = true;
             runtime_active_flags[idx] = 1u;
             ++loaded_ok;
