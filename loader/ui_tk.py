@@ -44,6 +44,7 @@ from core import (
     build_mp_filter_choices,
     cached_sha256_file,
     collect_untrusted_dll_entries,
+    compatible_mod_subset,
     create_save_backup,
     default_enabled_for_mod,
     delete_profile,
@@ -57,11 +58,13 @@ from core import (
     format_build_label,
     format_chainload_mods_dir_csv,
     format_game_status,
+    format_mod_build_compatibility,
     format_mod_summary,
     format_untrusted_dll_lines,
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    inspect_mod_build_compatibility,
     inspect_save_overview,
     inspect_uninstall_plan,
     is_our_runtime_host_dll,
@@ -2231,6 +2234,12 @@ class TkLoaderApp:
             cursor="hand2", command=self._toggle_advanced_section,
         )
         self.advanced_toggle_btn.pack(side="right")
+        self.compatibility_btn = tk.Button(
+            install_hdr, text="Compatibility", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=6, pady=1, cursor="hand2", command=self.on_check_compatibility,
+        )
+        self.compatibility_btn.pack(side="right", padx=(0, 6))
 
         # Contextual Health & Migration Banner (packed before _form_frame when issues exist)
         self.health_frame = tk.Frame(
@@ -3671,6 +3680,7 @@ class TkLoaderApp:
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self.apply_btn.configure(state="normal" if has_game else "disabled")
         self.diag_btn.configure(state="normal" if has_game else "disabled")
+        self.compatibility_btn.configure(state="normal" if has_game else "disabled")
         if not has_game:
             self._inspect_in_flight = False
             self._initial_refresh_pending = False
@@ -4387,16 +4397,39 @@ class TkLoaderApp:
             return
         self.open_pack_import(code)
 
+    def on_check_compatibility(self) -> None:
+        try:
+            game = Path(self.game_var.get().strip())
+            label, report = inspect_mod_build_compatibility(game, self.enabled_mods(), self.loader_dir)
+            self.append_log(format_mod_build_compatibility(label, report))
+            self._set_status_msg("Build compatibility is in the deployment log.", "info")
+        except (OSError, ValueError) as err:
+            self._set_status_msg(str(err), "error")
+
     def on_apply(self) -> None:
         try:
             game = Path(self.game_var.get().strip())
             selected = self.enabled_mods()
             raw_chain = self.chainload_var.get().strip()
+            chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
+            omitted: set[str] = set()
+            label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
+            if any(result.excluded for result in report):
+                self.append_log(format_mod_build_compatibility(label, report))
+                selected, omitted = compatible_mod_subset(selected, report, has_chainloads=bool(chainloads))
+                question = (f"Apply with {len(selected)} eligible mod(s)?" if selected
+                            else "Apply only the selected chainload DLLs?")
+                if not messagebox.askyesno(
+                    "Apply Compatible Mods",
+                    f"{question} See the deployment log for omissions. "
+                    "Your checked mods stay selected.",
+                    default=messagebox.NO, parent=self.root,
+                ):
+                    return
             self.prefs["chainload"] = raw_chain
             raw_iso = self.chainload_iso_var.get().strip()
             self.prefs["chainload_mods_dirs"] = raw_iso
             self._save_prefs()
-            chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
             iso_dirs = parse_chainload_mods_dir_csv(raw_iso) if raw_iso else {}
             entries = collect_untrusted_dll_entries(
                 game_dir=game,
@@ -4406,6 +4439,7 @@ class TkLoaderApp:
                 kit_dir=self.kit_dir,
                 data_dir=self.data_dir,
                 loader_dir=self.loader_dir,
+                omitted_mod_ids=omitted,
             )
             if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
                 return
@@ -4421,6 +4455,7 @@ class TkLoaderApp:
                 chainload_mods_dirs=iso_dirs or None,
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
+                omitted_mod_ids=omitted,
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             if state.get("host_dll"):
@@ -4428,7 +4463,7 @@ class TkLoaderApp:
             else:
                 self.append_log(f"Applied [{names}] in survival mode to {game} (without version.dll host).")
             if state.get("skipped_mods"):
-                self.append_log(f"Skipped pinned native mod(s) on this build: {', '.join(state['skipped_mods'])}")
+                self.append_log(f"Skipped mod(s) on this build: {', '.join(state['skipped_mods'])}")
             chain_list = state.get("chainload_dlls") or []
             chain_str = ", ".join(chain_list)
             if chain_str != self.chainload_var.get().strip():
@@ -4460,7 +4495,7 @@ class TkLoaderApp:
             if state.get("chainload_dlls"):
                 extra_parts.append(f"{len(state['chainload_dlls'])} chainload DLL(s)")
             if state.get("skipped_mods"):
-                extra_parts.append(f"{len(state['skipped_mods'])} pinned skipped")
+                extra_parts.append(f"{len(state['skipped_mods'])} skipped")
             extra = f" · {' · '.join(extra_parts)}" if extra_parts else ""
             sev = "warning" if state.get("skipped_mods") else "ok"
             self._set_status_msg(f"Applied ({len(state['enabled_mods'])} mod(s) active{extra}). Launch via Steam.", sev)

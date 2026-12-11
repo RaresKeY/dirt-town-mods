@@ -158,11 +158,11 @@ structs and mid-function register allocations (`Settings`, `Renderer +0x48`,
 `BedDepositApply` `R13 → R12`, and `LookupSteamIdBySlot` control flow). Planned
 next steps:
 
-- [ ] **Offer verified Staging compatibility for legacy mods.** Add a read-only
-  compatibility preview, then let players opt in to a verified adapter for an
-  eligible legacy package. Use the first-party build profiles to pilot address
-  translation for one third-party mod that hooks through the host. Show which
-  packages can use an adapter and which need an author port. [Loader TODO and compatibility criteria](specs/mod-loader.md#planned-legacy-mod-compatibility-on-staging)
+- [ ] **Offer verified Staging adapters for legacy mods.** The loader now previews
+  build compatibility and can Apply the compatible subset. Use the first-party
+  build profiles to pilot opt-in address translation for a third-party mod that
+  hooks through the host. Show which packages can use a verified adapter and
+  which need an author port. [Loader compatibility criteria](specs/mod-loader.md#planned-legacy-mod-compatibility-on-staging)
 - **Forward-looking update policy & Staging (`27267753+`) dual-generation compatibility (TODO).**
   > **Note for all future `staging` and public update ports:** When a new Dirt Town
   > update rewrites an engine subsystem (such as Steam `staging` build `27267753` /

@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Collection, Iterator, Sequence
 import zipfile
 
 try:
@@ -430,6 +430,20 @@ class GameHealthIssue:
     title: str
     detail: str
     action: str = ""
+
+
+@dataclass(frozen=True)
+class ModBuildCompatibility:
+    mod_id: str
+    name: str
+    status: str
+    detail: str
+
+    @property
+    def excluded(self) -> bool:
+        return self.status in (
+            "Author port required", "Unsupported executable", "Incompatible format", "Blocked by dependency",
+        )
 
 
 @dataclass(frozen=True)
@@ -2746,7 +2760,7 @@ def expected_official_format_for_build(
     """Return expected Official 0.2.0 mod format for a Dirt Town build: 0=unsupported (0.1.0), 1, 2, or None."""
     bid = (build_id or "").strip()
     branch = (steam_branch or "").strip().lower()
-    if bid in (BUILD_ID, PREV_BUILD_27140130) and branch != "staging":
+    if bid in (BUILD_ID, PREV_BUILD_27140130):
         return 0
     if bid.isdigit():
         num = int(bid)
@@ -4692,6 +4706,92 @@ def check_mod_requirements(enabled_mods: list[ModPackage]) -> None:
             )
 
 
+def _blocked_mod_requirements(mods: Sequence[ModPackage], excluded_ids: set[str]) -> dict[str, tuple[str, ...]]:
+    available = {mod.id for mod in mods} - excluded_ids
+    while True:
+        blocked = {mod.id for mod in mods if mod.id in available and not available.issuperset(mod.requires)}
+        if not blocked:
+            break
+        available.difference_update(blocked)
+    return {
+        mod.id: tuple(dep for dep in mod.requires if dep not in available)
+        for mod in mods if mod.id not in available and mod.id not in excluded_ids
+    }
+
+
+def mod_build_compatibility(
+    mods: Sequence[ModPackage], exe_sha: str, detected_build: str | None, steam_branch: str | None,
+) -> list[ModBuildCompatibility]:
+    expected_format = expected_official_format_for_build(detected_build, steam_branch)
+    results: dict[str, ModBuildCompatibility] = {}
+    for mod in mods:
+        if mod.is_native:
+            if not mod.supports_exe(exe_sha):
+                status = "Author port required" if detected_build else "Unsupported executable"
+                detail = "The manifest excludes this executable SHA-256."
+            elif exe_sha == mod.stock_exe_sha256 or exe_sha in mod.supported_exe_sha256:
+                if detected_build:
+                    status, detail = "Supported", "The manifest includes this executable SHA-256."
+                else:
+                    status, detail = "Unverified", "The manifest matches, but the loader has no stock profile for this executable."
+            else:
+                status, detail = "Unverified", "The mod permits unknown builds. Runtime compatibility still needs verification."
+        elif mod.kind == "official" and expected_format is not None:
+            package_format = official_mod_format(mod)
+            if expected_format == 0:
+                status, detail = "Incompatible format", "This build does not load official machine packages."
+            elif package_format != expected_format:
+                status = "Incompatible format"
+                detail = f"This build requires official format {expected_format}. This package uses format {package_format}."
+            else:
+                status, detail = "Supported", f"The package matches official format {expected_format}."
+        else:
+            status, detail = "Unverified", "The package has no executable compatibility check."
+        results[mod.id] = ModBuildCompatibility(mod.id, mod.name, status, detail)
+
+    excluded = {result.mod_id for result in results.values() if result.excluded}
+    for mod_id, missing in _blocked_mod_requirements(mods, excluded).items():
+        result = results[mod_id]
+        results[mod_id] = ModBuildCompatibility(
+            mod_id, result.name, "Blocked by dependency", f"Unavailable requirements include {', '.join(missing)}.",
+        )
+    return list(results.values())
+
+
+def inspect_mod_build_compatibility(
+    game_dir: Path, mods: Sequence[ModPackage], loader_dir: Path,
+) -> tuple[str, list[ModBuildCompatibility]]:
+    game_dir = game_dir.expanduser().resolve()
+    exe = game_dir / "dirttown.exe"
+    if not exe.is_file() or exe.is_symlink():
+        raise ValueError(f"dirttown.exe not found in {game_dir}")
+    exe_sha = cached_sha256_file(exe)
+    detected_build, _ = detect_stock_build(exe_sha, loader_dir)
+    steam_branch, _ = steam.detect_steam_branch(game_dir)
+    label = format_build_label(detected_build, steam_branch) if detected_build else "Unrecognized executable"
+    return label, mod_build_compatibility(mods, exe_sha, detected_build, steam_branch)
+
+
+def format_mod_build_compatibility(label: str, results: Sequence[ModBuildCompatibility]) -> str:
+    lines = [f"Build compatibility · {label}"]
+    lines.extend(f"[{result.status}] {result.name} ({result.mod_id}) — {result.detail}" for result in results)
+    if not results:
+        lines.append("No mods selected.")
+    lines.append("Apply also validates files, conflicts, and required providers.")
+    return "\n".join(lines)
+
+
+def compatible_mod_subset(
+    mods: Sequence[ModPackage], results: Sequence[ModBuildCompatibility],
+    *, has_chainloads: bool = False,
+) -> tuple[list[ModPackage], set[str]]:
+    excluded = {result.mod_id for result in results if result.excluded}
+    selected = [mod for mod in mods if mod.id not in excluded]
+    if excluded and not selected and not has_chainloads:
+        raise ValueError("No selected mods can be used on this build.")
+    return selected, excluded
+
+
 def _proxy_version_target_name(mod_id: str) -> str:
     cand = f"dt_chainload_{mod_id}.dll"
     if cand.lower() == PRESERVED_FOREIGN_HOST_NAME.lower():
@@ -4762,6 +4862,7 @@ def deploy_to_steam(
     full_verify: bool = False,
     backup_saves: bool = True,
     chainload_mods_dirs: dict[str, str] | Sequence[str] | None = None,
+    omitted_mod_ids: Collection[str] = (),
 ) -> dict:
     """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
     game_dir = game_dir.expanduser().resolve()
@@ -4775,7 +4876,6 @@ def deploy_to_steam(
     if data_dir.is_relative_to(game_dir) or game_dir.is_relative_to(data_dir):
         raise ValueError("Choose loader storage outside the Steam game directory")
 
-    check_mod_conflicts(enabled_mods)
     check_mod_requirements(enabled_mods)
 
     with operation_lock(data_dir):
@@ -4857,10 +4957,7 @@ def deploy_to_steam(
         survival_mode = False
 
         # Determine whether update-safe survival mode applies on an unrecognized build.
-        candidate_surviving = [
-            m for m in enabled_mods
-            if (not m.is_native) or m.allow_unknown_build or m.supports_exe(exe_hash)
-        ]
+        candidate_surviving = [mod for mod in enabled_mods if mod.supports_exe(exe_hash)]
         can_survive_unknown = (
             detected_build is None
             and allow_unknown_build_survival
@@ -4873,16 +4970,22 @@ def deploy_to_steam(
             warnings.append(
                 f"Unrecognized Dirt Town build ({active_build}) detected — running in update-safe survival mode."
             )
-            effective_enabled: list[ModPackage] = []
+            excluded_ids = {mod.id for mod in enabled_mods if not mod.supports_exe(exe_hash)}
+            blocked = _blocked_mod_requirements(enabled_mods, excluded_ids)
+            effective_enabled = [mod for mod in candidate_surviving if mod.id not in blocked]
+            if not effective_enabled and not chainload_dlls:
+                raise ValueError(f"No selected mods can run in survival mode on build {active_build}.")
             for mod in enabled_mods:
-                if mod.is_native and not mod.supports_exe(exe_hash):
+                if mod.id in excluded_ids:
                     skipped_mods.append(mod.id)
                     warnings.append(
-                        f"Skipped pinned native mod '{mod.id}' ({mod.name}) on build {active_build}; "
-                        "forward-compatible and non-native mods remain active."
+                        f"Skipped pinned native mod '{mod.id}' ({mod.name}) on build {active_build}."
                     )
-                else:
-                    effective_enabled.append(mod)
+                elif mod.id in blocked:
+                    skipped_mods.append(mod.id)
+                    warnings.append(
+                        f"Skipped '{mod.id}' because it requires {', '.join(blocked[mod.id])}."
+                    )
         else:
             if verify_depot:
                 manifest_to_use = manifest_name or STOCK_MANIFEST
@@ -4922,6 +5025,8 @@ def deploy_to_steam(
                         f"and does not support the installed build ({active_build})."
                     )
             effective_enabled = list(enabled_mods)
+
+        check_mod_conflicts(effective_enabled)
 
         # Partition enabled mods by deployment domain.
         native_enabled = [m for m in effective_enabled if m.is_native]
@@ -5018,8 +5123,9 @@ def deploy_to_steam(
         preselected_patches: dict[tuple[str, str], dict[str, Path]] = {}
         installed_native = list(native_enabled)
         if INGAME_CONTROL_ID in enabled_native_ids:
+            omitted = set(omitted_mod_ids).union(skipped_mods)
             for mod in discover_mods(kit_dir, data_dir):
-                if mod.id in enabled_native_ids or not mod.is_native or not mod.is_plugin:
+                if mod.id in enabled_native_ids or mod.id in omitted or not mod.is_native or not mod.is_plugin:
                     continue
                 if not mod.supports_exe(exe_hash):
                     continue
@@ -6826,6 +6932,7 @@ def collect_untrusted_dll_entries(
     preserve_foreign_host: bool = False,
     kit_dir: Path | None = None,
     loader_dir: Path | None = None,
+    omitted_mod_ids: Collection[str] = (),
 ) -> list[UntrustedDllEntry]:
     """Summarize unknown/third-party native DLLs across archives, game folder imports, or pending deployments."""
     collected: list[UntrustedDllEntry] = []
@@ -6870,7 +6977,7 @@ def collect_untrusted_dll_entries(
     managed_proxy_winmm_shas: set[str] = set()
     candidates = list(enabled_mods or ())
     if kit_dir is not None and data_dir is not None and any(mod.id == INGAME_CONTROL_ID for mod in candidates):
-        selected = {mod.id for mod in candidates}
+        selected = {mod.id for mod in candidates}.union(omitted_mod_ids)
         candidates.extend(mod for mod in discover_mods(kit_dir, data_dir)
                           if mod.id not in selected and mod.is_native and mod.is_plugin)
     for mod in candidates:

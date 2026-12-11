@@ -54,7 +54,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
     * **Shaders, atlases, assets & DLLs** (`deployed_fingerprints`): skips unchanged `.dxil` reconstructions (keyed on patch path/stat, stock shader stat, and output stat), GPU atlases (`materials.dtmat`), declared `assets`, plugin/proxy/host DLLs, overlays, and synced directories; any missing/modified file, symlink, or changed patch/stock input invalidates only the affected target atomically.
     * **Stock depot verification cache** (`stock_fingerprints` + in-memory `_HASH_CACHE`): reuses `(size, mtime_ns, ino, sha256)` ONLY when a stock file's `st_mtime_ns` is strictly older than `now - 2 s` (classic `git`/`make` racily-clean guard), guaranteeing zero false positives when files are modified within filesystem timestamp granularity.
   - Passing `full_verify=True` (and `--full-verify` on `status`/`health`) bypasses all stat caches to unconditionally re-hash every stock depot file, re-verify providers, re-reconstruct all `.dxil` shaders, and atomically rewrite managed outputs.
-- **Update-safe survival mode (`allow_unknown_build_survival=True`)**: On unrecognized/newer Steam builds, when at least one survival-eligible mod (`allow_unknown_build` native plugin, `overlay`, `official`, `map`, `community`, `proxy_version`, `proxy_winmm`, or explicit `chainload_dlls`) is selected, pinned native plugins (`not allow_unknown_build`) are skipped cleanly with warnings while `version.dll` (when needed) and all compatible mods deploy normally. When no survival-eligible mods are selected, deployment still fails closed without mutating `<game_dir>`.
+- **Update-safe survival mode (`allow_unknown_build_survival=True`)**: On an unrecognized executable, the loader skips pinned native mods whose manifests exclude its SHA-256 and skips their dependents transitively. Forward-compatible and non-native selections can deploy with their requirements intact. When the remaining selection and explicit chainload list are empty, Apply stops before writing to the game folder.
 - **Namespace isolation & opt-in multi-loader IAT `mods/` virtualization**: Whenever any `proxy_version` mod, preserved foreign `version.dll`, explicit `[chainload]` DLL, or external `mods/`-scanning launcher (`modloader_dt.exe`, `DirtTownLauncher.exe`) is active, native `mod.json` plugins deploy into `<game_dir>/dt_mods/<id>/` (cleaning any legacy loader-managed `<game_dir>/mods/<id>/` copies cleanly) so third-party `mods/` scanners never double-load or warn on native plugins. Unselected `dt_chainload_*.dll` files in `<game_dir>` receive explicit `"<dll>" = false` entries in `dt_mods.toml` `[chainload]` so desktop choices override Runtime Only auto-discovery. When 2+ third-party `mods/`-scanning chainload loaders coexist, `inspect_game()` surfaces an informational `multi_loader_mods_collision` health note and players can optionally assign per-DLL isolated relative folders (`dt_loader_mods/<slug>`, validated fail-closed against traversal, symlinks, device names, and reserved `mods`/`dt_mods`/`dt_overlays` roots) via `[chainload_mods_dir]` in `dt_mods.toml`, `--chainload-mods-dir DLL[=REL_DIR]` on CLI `apply`/`profile save`, or the Advanced `Isolated mods/` field in both GUIs. Targeting a detected `modloader-api` (`DllMain`-sync) loader emits a clear `iat_isolation_dllmain_sync` warning recommending keeping `DllMain`-sync loaders on default `mods/` and isolating EP-hooking loaders (such as `componentopierce-sideloader`) instead. Without opt-in `[chainload_mods_dir]` entries, chainloaded DLLs remain untouched black boxes. Without chainloading or external `mods/` scanners, native plugins deploy to `<game_dir>/mods/<id>/`. Profile cleanup preserves third-party `%APPDATA%/Dirt Town/<id>/mods/<folder>` directories carrying a `.modloader` ownership marker, and uninstall removes managed isolated `dt_loader_mods/...` directories only when empty so user-placed third-party mods are never deleted.
 - **Never modifies `dirttown.exe` on disk** (no EXE patching and no EXE backup mutation required).
 - `deploy_to_steam()` enforces symmetric `conflicts` (including implicit mutual exclusion between any two `proxy_winmm` mods) and `requires` dependency checks (with `reconcile_mod_selection()` maintaining transitive closure), validates all Win64 PE32+ DLLs and required provider SHA-256 digests before touching `<game_dir>`, and atomically (`*.dt-tmp` + `os.replace()`) deploys:
@@ -186,11 +186,26 @@ lets loaders coexist. Each foreign loader still needs its own build support.
 | **Clean with author opt-in — use a shared host contract** | Let plugins use versioned `DtHostApi` services with `DT_HOST_HAS_FIELD` guards or declare the exact build profiles they support. Extract shared mappings where multiple ports use the same verified contract. Existing unique-match scanners can help a participating plugin locate a verified entry point. A match alone establishes neither its calling contract nor game behavior. [Host SDK](../sdk/dt_mod_api.h) |
 | **Likely dirty — port and test per mod** | A DLL that computes `exe_base + offset` itself or patches memory directly gives the host no address to translate. Self-imposed executable hash checks, embedded struct layouts, mid-function trampolines, and opaque proxies also need individual review. Declarative `[[byte_patch]]` records expose their addresses, but each replacement still needs review of what the new instructions do. The Staging tow/winch solver rewrite needed its own backend. Changed shader interfaces and official format 1 to 2 item-schema changes need content work. |
 
-- [ ] Add a shared, read-only compatibility plan to Health and the Apply
-  preview in both desktop UIs and the CLI. Report each selected mod as supported,
-  eligible for a specific adapter, requiring an author port, or unverified,
-  with the reason and any blocked dependents. Let players proceed with the
-  compatible subset without losing their saved selection for the older build.
+Use **Compatibility** in the Steam Installation header in either desktop UI,
+`health --game GAME --mod ID`, or `apply --game GAME --preview --mod ID` to
+review the selected mods. The report checks native manifest executable hashes
+and the declared official format on recognized builds. It identifies excluded
+mods, unverified packages, and dependencies blocked by exclusions or missing
+selections. Apply separately validates files, providers, and conflicts.
+
+When the desktop Apply would omit mods, confirm the reduced selection or
+cancel. CLI Apply uses this behavior when passed `--compatible-only`. Apply
+stops if no mod qualifies and no explicit chainload is selected. Omitted
+packages stay out of the in-game menu. Checked mods and saved profiles keep
+their original selection for use on another build.
+
+Read-only previews of the released Core Optimizations and DLSS packages
+matched both Staging executables. Offscreen Qt and Tk tests cover preview,
+cancel, and subset confirmation. The CLI regression checks cover a legacy
+native manifest, two levels of blocked dependents, and an incompatible
+official format. Survival checks cover retaining independent mods and
+refusing a loadout with no surviving mod or chainload.
+
 - [ ] Pilot a per-mod address adapter with one legacy third-party plugin whose
   patching goes through `DtHostApi::hook_call` during initialization. Use the
   first-party profiles and verifier to find the equivalent call site and target
@@ -249,6 +264,11 @@ lets loaders coexist. Each foreign loader still needs its own build support.
   the loader offers the matching backup. Verify that restoring with the game
   closed and a compatible loadout preserves any current save before restoring
   progress.
+  The published v0.6.5 Windows CLI passed Apply, Uninstall, and backup
+  recovery on isolated copies in Wine. Recovery replayed a refusal log
+  against an actual Flower Hill backup and preserved distinct current
+  progress. Native Windows game load, a real refusal, live Steam Cloud,
+  and the next extracted bundle remain open.
 - [ ] Look into using the existing save checks and snapshots to switch both the
   mod loadout and its saves together. Keep the active save when it is compatible
   with both modes. For mods that change sites or require their own save data,

@@ -1537,6 +1537,82 @@ class TestLoader(unittest.TestCase):
                 self.assertFalse(gone.exists(), f"Stale managed artifact remained after uninstall: {gone}")
             self.assertEqual((profile_dir / "saves/slot1.sav").read_bytes(), b"PLAYER_SAVE")
 
+    def test_staging_build_compatibility_preview_and_subset_apply(self) -> None:
+        import main as cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, data, game, profile = (root / name for name in ("kit", "data", "game", "profile"))
+            (kit / "runtime").mkdir(parents=True)
+            (kit / "runtime/version.dll").write_bytes(make_synthetic_win64_dll(b"HOST"))
+            game.mkdir()
+            profile.mkdir()
+            exe = game / "dirttown.exe"
+            exe.write_bytes(b"STAGING_EXE")
+            digest = sha256_file(exe)
+            for mod_id, stock_sha, requires in (
+                ("old-base", "1" * 64, []),
+                ("child", digest, ["old-base"]),
+                ("grandchild", digest, ["child"]),
+                ("current", digest, []),
+                ("ingame-control", digest, []),
+                ("alternate", digest, []),
+            ):
+                source = root / f"{mod_id}.zip"
+                make_synthetic_plugin_zip(source, mod_id, mod_id, f"{mod_id}.dll", stock_sha, requires=requires)
+                core.import_mod_zip(source, data)
+            source = root / "old-official.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("mod.toml", 'format = 1\nid = "official-old"\nname = "Old official machine"\n')
+            official = core.import_mod_zip(source, data)
+            mods = ["--mod", "old-base", "--mod", "child", "--mod", "grandchild", "--mod", "current",
+                    "--mod", "ingame-control", "--mod", official.id]
+            opts = ["--game", str(game), "--profile-dir", str(profile), *mods]
+            common = ["--kit", str(kit), "--data", str(data)]
+            core.save_profile(data, "original", mods[1::2])
+            saved = core.load_profiles(data)
+
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}):
+                for command in (["health"], ["apply", "--preview"]):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(cli.main([*common, *command, *opts]), 0)
+                    self.assertIn("[Author port required] old-base", output.getvalue())
+                    self.assertIn("[Blocked by dependency] grandchild (grandchild) — Unavailable requirements include child.", output.getvalue())
+                    self.assertIn("[Incompatible format] Old official machine", output.getvalue())
+                    self.assertIn("[Supported] current", output.getvalue())
+                    self.assertEqual(sorted(file.name for file in game.iterdir()), ["dirttown.exe"])
+
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main([*common, "apply", *opts, "--skip-depot-verify"]), 1)
+                self.assertFalse((game / core.STATE_FILENAME).exists())
+                warnings = io.StringIO()
+                with redirect_stdout(warnings), redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main([*common, "apply", *opts, "--skip-depot-verify", "--compatible-only"]), 0)
+                state = json.loads((game / core.STATE_FILENAME).read_text())
+                self.assertEqual(state["enabled_mods"], ["current", "ingame-control"])
+                self.assertTrue((game / "mods/alternate/alternate.dll").is_file())
+                self.assertFalse((game / "mods/child").exists())
+                self.assertFalse((game / "mods/grandchild").exists())
+                self.assertNotIn("child.dll", warnings.getvalue())
+                self.assertIn("alternate.dll", warnings.getvalue())
+
+                (game / "example.dll").write_bytes(make_synthetic_win64_dll(b"CHAINLOAD"))
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main([
+                        *common, "apply", "--game", str(game), "--mod", "old-base",
+                        "--skip-depot-verify", "--compatible-only", "--chainload", "example.dll",
+                    ]), 0)
+                state = json.loads((game / core.STATE_FILENAME).read_text())
+                self.assertEqual(state["enabled_mods"], [])
+                self.assertEqual(state["chainload_dlls"], ["example.dll"])
+
+            # A pending Steam branch switch cannot change the format of an already identified executable.
+            pending = core.mod_build_compatibility([official], core.STOCK_EXE_SHA256, core.BUILD_ID, "staging")
+            self.assertEqual(pending[0].status, "Incompatible format")
+            self.assertEqual(core.load_profiles(data), saved)
+            self.assertEqual(exe.read_bytes(), b"STAGING_EXE")
+
     def test_unknown_build_survival_mode_health_report_and_foreign_dll_one_click_import(self) -> None:
         host_bytes = make_synthetic_win64_dll(b"HOST_SURVIVAL")
         foreign_api_bytes = make_synthetic_win64_dll(b"ModLoaderApi\x00DT-MOD-LOADER-VERSION=2.3.0\x00")
@@ -1638,17 +1714,28 @@ class TestLoader(unittest.TestCase):
             p_map = core.import_mod_zip(write_zip(root / "map2.zip", {
                 "sites/north_pit/north_pit.toml": b'[site]\nname = "North Pit"\n',
             }), data_dir)
+            child = replace(p_ov, id="child", requires=(p_pinned.id,))
+            grandchild = replace(p_ov, id="grandchild", requires=(child.id,))
+            p_pinned = replace(p_pinned, conflicts=(p_ao.id,))
+            with self.assertRaisesRegex(ValueError, "No selected mods can run in survival mode"):
+                core.deploy_to_steam(
+                    game_dir, [p_pinned, grandchild, child], kit_dir, data_dir, loader_dir,
+                    profile_dir=profile_dir,
+                )
+            self.assertFalse((game_dir / core.STATE_FILENAME).exists())
 
             state = core.deploy_to_steam(
                 game_dir,
-                [p_pinned, p_ao, p_ov, p_hybrid, p_off, p_map, imp_ver, imp_winmm],
+                [p_pinned, p_ao, p_ov, p_hybrid, p_off, p_map, imp_ver, imp_winmm, grandchild, child],
                 kit_dir, data_dir, loader_dir,
                 profile_dir=profile_dir,
                 allow_unknown_build_survival=True,
             )
             self.assertTrue(state["survival_mode"])
-            self.assertEqual(state["skipped_mods"], ["pinned-mod"])
+            self.assertEqual(state["skipped_mods"], ["pinned-mod", "grandchild", "child"])
             self.assertNotIn("pinned-mod", state["enabled_mods"])
+            self.assertNotIn("grandchild", state["enabled_mods"])
+            self.assertNotIn("child", state["enabled_mods"])
             self.assertIn("asset-overlay", state["enabled_mods"])
             self.assertTrue((game_dir / "version.dll").is_file())
             self.assertTrue((game_dir / "dt_mods/asset-overlay/asset_overlay.dll").is_file())

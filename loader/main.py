@@ -24,6 +24,7 @@ from core import (  # noqa: E402
     MOD_KIND_LABELS,
     UntrustedDllEntry,
     collect_untrusted_dll_entries,
+    compatible_mod_subset,
     create_save_backup,
     default_data_dir,
     default_enabled_for_mod,
@@ -32,15 +33,18 @@ from core import (  # noqa: E402
     detect_overlay_conflicts,
     discover_mods,
     format_build_label,
+    format_mod_build_compatibility,
     format_untrusted_dll_lines,
     import_mod_zip,
     inspect_game,
+    inspect_mod_build_compatibility,
     inspect_save_overview,
     inspect_uninstall_plan,
     load_overlay_order,
     load_profiles,
     load_stock_manifest,
     migrate_tow_profile_selection,
+    mod_build_compatibility,
     reconcile_mod_selection,
     restore_game_backup,
     restore_loader_backup,
@@ -640,6 +644,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_health.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_health.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
     p_health.add_argument("--full-verify", action="store_true", help="Verify all stock depot files for the installed build")
+    p_health.add_argument("--mod", action="append", default=[], help="Preview a selected mod's build compatibility (repeatable)")
 
     p_inst = sub.add_parser("apply", aliases=["install"], help="Deploy runtime host and selected mods to Steam")
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
@@ -660,6 +665,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-survival", action="store_true", help="Fail instead of using update-safe survival mode on unrecognized builds")
     p_inst.add_argument("--skip-depot-verify", action="store_true", help="Check only dirttown.exe hash")
     p_inst.add_argument("--no-save-backup", action="store_true", help="Skip automatic save backup before deploying")
+    apply_mode = p_inst.add_mutually_exclusive_group()
+    apply_mode.add_argument("--preview", action="store_true", help="Report build compatibility without deploying")
+    apply_mode.add_argument("--compatible-only", action="store_true", help="Omit incompatible mods and their dependents from this Apply")
 
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove runtime host and all managed mods (vanilla)")
     p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
@@ -898,12 +906,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  {issue.detail}")
                     if issue.action:
                         print(f"  Suggested action: {issue.action}")
+            if args.mod:
+                chosen = select_mods(discover_mods(kit_dir, data_dir), args.mod)
+                detected_build = st.build_id if st.exe_is_stock else None
+                report = mod_build_compatibility(chosen, st.exe_sha256, detected_build, st.steam_branch)
+                print(format_mod_build_compatibility(exe_lbl if st.exe_is_stock else "Unrecognized executable", report))
         elif args.command in ("apply", "install"):
             mods = discover_mods(kit_dir, data_dir)
             if args.mod:
                 chosen = select_mods(mods, args.mod)
             else:
                 chosen = _default_enabled_mods(mods, kit_dir)
+            omitted: set[str] = set()
+            if args.preview or args.compatible_only:
+                label, report = inspect_mod_build_compatibility(args.game, chosen, LOADER_DIR)
+                print(format_mod_build_compatibility(label, report))
+                if args.preview:
+                    return 0
+                chosen, omitted = compatible_mod_subset(chosen, report, has_chainloads=bool(args.chainload))
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx
@@ -919,6 +939,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     kit_dir=kit_dir,
                     data_dir=data_dir,
                     loader_dir=LOADER_DIR,
+                    omitted_mod_ids=omitted,
                 ),
                 "Apply",
             )
@@ -932,6 +953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile_dir=args.profile_dir,
                 allow_unknown_build_survival=not args.no_survival,
                 backup_saves=not args.no_save_backup,
+                omitted_mod_ids=omitted,
             )
             host_label = "version.dll host + " if state.get("host_dll") else ""
             print(f"Deployed {host_label}{len(state['enabled_mods'])} mod(s) into {args.game.expanduser().resolve()}")

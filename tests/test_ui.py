@@ -157,6 +157,37 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
+    def test_qt_compatibility_preview_and_subset_confirmation(self):
+        import ui
+
+        stock = b"QT_STAGING_COMPAT"
+        digest = sha256_bytes(stock)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, _ = _make_steam_fixture(root, stock, branch="staging", build_id="27267753")
+            data = root / "data"
+            old = core.import_mod_zip(_make_native_zip(root / "old.zip", "old", "Old mod", "1" * 64), data)
+            current = core.import_mod_zip(_make_native_zip(root / "new.zip", "current", "Current mod", digest), data)
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}):
+                win = self._new_window(kit, data, game)
+                try:
+                    with patch.object(win, "enabled_mods", return_value=[old, current]), \
+                         patch.object(win, "confirm_untrusted_dlls", return_value=True), \
+                         patch.object(ui.QMessageBox, "question", side_effect=[
+                             ui.QMessageBox.StandardButton.Cancel, ui.QMessageBox.StandardButton.Yes,
+                         ]), \
+                         patch.object(ui, "deploy_to_steam", return_value={"enabled_mods": ["current"]}) as deploy:
+                        self.assertTrue(win.compatibility_btn.isEnabled())
+                        win.on_check_compatibility()
+                        self.assertIn("[Author port required] Old mod", win.log.toPlainText())
+                        win.on_apply()
+                        deploy.assert_not_called()
+                        win.on_apply()
+                        self.assertEqual(deploy.call_args.args[1], [current])
+                        self.assertEqual(deploy.call_args.kwargs["omitted_mod_ids"], {"old"})
+                finally:
+                    win.close()
+
     def test_qt_library_removes_and_restores_an_unchecked_copy(self) -> None:
         from PySide6.QtWidgets import QDialog, QMessageBox
         import ui
@@ -1334,6 +1365,40 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_compatibility_preview_and_subset_confirmation(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            window = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        stock = b"TK_STAGING_COMPAT"
+        digest = sha256_bytes(stock)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, _ = _make_steam_fixture(root, stock, branch="staging", build_id="27267753")
+            data = root / "data"
+            old = core.import_mod_zip(_make_native_zip(root / "old.zip", "old", "Old mod", "1" * 64), data)
+            current = core.import_mod_zip(_make_native_zip(root / "new.zip", "current", "Current mod", digest), data)
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}), \
+                 patch("steam.discover", return_value=[game]):
+                app = ui_tk.TkLoaderApp(window, kit, data, LOADER_DIR)
+                with patch.object(app, "enabled_mods", return_value=[old, current]), \
+                     patch.object(app, "confirm_untrusted_dlls", return_value=True), \
+                     patch.object(ui_tk.messagebox, "askyesno", side_effect=[False, True]), \
+                     patch.object(ui_tk, "deploy_to_steam", return_value={"enabled_mods": ["current"]}) as deploy:
+                    self.assertEqual(str(app.compatibility_btn["state"]), "normal")
+                    app.on_check_compatibility()
+                    self.assertIn("[Author port required] Old mod", app.log.get("1.0", "end"))
+                    app.on_apply()
+                    deploy.assert_not_called()
+                    app.on_apply()
+                    self.assertEqual(deploy.call_args.args[1], [current])
+                    self.assertEqual(deploy.call_args.kwargs["omitted_mod_ids"], {"old"})
+
     def test_tk_archive_and_restore_library_versions(self):
         import tkinter as tk
         import ui_tk

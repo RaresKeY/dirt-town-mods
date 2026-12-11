@@ -86,6 +86,7 @@ from core import (
     build_mp_filter_choices,
     cached_sha256_file,
     collect_untrusted_dll_entries,
+    compatible_mod_subset,
     create_save_backup,
     default_enabled_for_mod,
     delete_profile,
@@ -99,11 +100,13 @@ from core import (
     format_build_label,
     format_chainload_mods_dir_csv,
     format_game_status,
+    format_mod_build_compatibility,
     format_mod_summary,
     format_untrusted_dll_lines,
     import_foreign_dll_from_game,
     import_mod_zip,
     inspect_game,
+    inspect_mod_build_compatibility,
     inspect_save_overview,
     inspect_uninstall_plan,
     is_our_runtime_host_dll,
@@ -2619,6 +2622,10 @@ class Window(QMainWindow):
         install_hdr.setContentsMargins(0, 0, 0, 0)
         install_hdr.addWidget(QLabel("STEAM INSTALLATION", objectName="section"))
         install_hdr.addStretch(1)
+        self.compatibility_btn = QPushButton("Compatibility", objectName="compactBtn")
+        self.compatibility_btn.setToolTip("Check which selected mods support this build.")
+        self.compatibility_btn.clicked.connect(self.on_check_compatibility)
+        install_hdr.addWidget(self.compatibility_btn)
         self.advanced_toggle_btn = QPushButton("▸ Advanced", objectName="disclosureBtn")
         self.advanced_toggle_btn.setToolTip("Show or hide optional Chainload DLL and Linux Proton launch options")
         self.advanced_toggle_btn.clicked.connect(self._toggle_advanced_section)
@@ -4043,6 +4050,7 @@ class Window(QMainWindow):
         self.open_game_btn.setEnabled(has_game)
         self.diag_btn.setEnabled(has_game)
         self.apply_btn.setEnabled(has_game)
+        self.compatibility_btn.setEnabled(has_game)
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if not has_game:
             self._inspect_in_flight = False
@@ -4687,13 +4695,38 @@ class Window(QMainWindow):
         self.append_log(message)
         self._set_status_msg(message, "info")
 
+    def on_check_compatibility(self) -> None:
+        try:
+            game = Path(self.game_edit.text().strip())
+            label, report = inspect_mod_build_compatibility(game, self.enabled_mods(), self.loader_dir)
+            self.append_log(format_mod_build_compatibility(label, report))
+            self._set_status_msg("Build compatibility is in the deployment log.", "info")
+        except (OSError, ValueError) as err:
+            self._set_status_msg(str(err), "error")
+
     def on_apply(self) -> None:
         try:
             game = Path(self.game_edit.text().strip())
             selected = self.enabled_mods()
             raw_chain = self.chainload_edit.text().strip()
-            self.prefs.setValue("chainload", raw_chain)
             chainloads = parse_chainload_csv(raw_chain) if raw_chain else []
+            omitted: set[str] = set()
+            label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
+            if any(result.excluded for result in report):
+                self.append_log(format_mod_build_compatibility(label, report))
+                selected, omitted = compatible_mod_subset(selected, report, has_chainloads=bool(chainloads))
+                question = (f"Apply with {len(selected)} eligible mod(s)?" if selected
+                            else "Apply only the selected chainload DLLs?")
+                answer = QMessageBox.question(
+                    self, "Apply Compatible Mods",
+                    f"{question} See the deployment log for omissions. "
+                    "Your checked mods stay selected.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            self.prefs.setValue("chainload", raw_chain)
             raw_iso = self.chainload_iso_edit.text().strip()
             self.prefs.setValue("chainload_mods_dirs", raw_iso)
             iso_dirs = parse_chainload_mods_dir_csv(raw_iso) if raw_iso else {}
@@ -4705,6 +4738,7 @@ class Window(QMainWindow):
                 kit_dir=self.kit_dir,
                 data_dir=self.data_dir,
                 loader_dir=self.loader_dir,
+                omitted_mod_ids=omitted,
             )
             if not self.confirm_untrusted_dlls(entries, "Apply to Steam"):
                 return
@@ -4720,6 +4754,7 @@ class Window(QMainWindow):
                 chainload_mods_dirs=iso_dirs or None,
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
+                omitted_mod_ids=omitted,
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             if state.get("host_dll"):
@@ -4727,7 +4762,7 @@ class Window(QMainWindow):
             else:
                 self.append_log(f"Applied [{names}] in survival mode to {game} (without version.dll host).")
             if state.get("skipped_mods"):
-                self.append_log(f"Skipped pinned native mod(s) on this build: {', '.join(state['skipped_mods'])}")
+                self.append_log(f"Skipped mod(s) on this build: {', '.join(state['skipped_mods'])}")
             chain_list = state.get("chainload_dlls") or []
             chain_str = ", ".join(chain_list)
             if chain_str != self.chainload_edit.text().strip():
@@ -4757,7 +4792,7 @@ class Window(QMainWindow):
             if state.get("chainload_dlls"):
                 extra_parts.append(f"{len(state['chainload_dlls'])} chainload DLL(s)")
             if state.get("skipped_mods"):
-                extra_parts.append(f"{len(state['skipped_mods'])} pinned skipped")
+                extra_parts.append(f"{len(state['skipped_mods'])} skipped")
             extra = f" · {' · '.join(extra_parts)}" if extra_parts else ""
             sev = "warning" if state.get("skipped_mods") else "ok"
             self._set_status_msg(f"Applied ({len(state['enabled_mods'])} mod(s) active{extra}). Launch via Steam.", sev)
