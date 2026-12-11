@@ -170,6 +170,46 @@ class ProfileSidecarBackupTests(unittest.TestCase):
         self.assertEqual(save.read_bytes(), b"current valley")
         self.assertEqual(saves.list_loader_backups(self.profile), [backup])
 
+    def test_backup_rotation_counts_only_published_directories(self) -> None:
+        root = self.profile / saves.SAVE_BACKUP_DIR_NAME
+
+        def write_metadata(name, created_at, **metadata):
+            folder = root / name
+            data = {"kind": "auto-pre-apply", "created_at": created_at, **metadata}
+            _write(folder, saves.BACKUP_META_NAME, json.dumps(data).encode("utf-8"))
+            return folder
+
+        legacy = write_metadata("legacy", "2026-12-10T00:00:00Z")
+        newest = write_metadata("newest", "2026-12-10T00:00:01Z", backup_id="newest")
+        stage = write_metadata(".later.abandoned.dt-tmp", "2026-12-10T00:00:02Z", backup_id="later")
+        mismatched = write_metadata("mismatched", "2026-12-10T00:00:03Z", backup_id="other")
+        self.assertEqual([entry.backup_id for entry in saves.list_loader_backups(self.profile)], ["newest", "legacy"])
+        self.assertEqual(saves.prune_auto_backups(self.profile, max_auto=2), [])
+
+        later = write_metadata("later", "2026-12-10T00:00:02Z", backup_id="later")
+        self.assertEqual(saves.prune_auto_backups(self.profile, max_auto=2), ["legacy"])
+        self.assertFalse(legacy.exists())
+        self.assertEqual(set(root.iterdir()), {newest, later, stage, mismatched})
+
+    def test_backup_scan_and_rotation_skip_reparse_point_directories(self) -> None:
+        root = self.profile / saves.SAVE_BACKUP_DIR_NAME
+        junction = root / "redirected"
+        _write(junction, saves.BACKUP_META_NAME, b'{"backup_id": "redirected", "kind": "auto-pre-apply"}')
+        marker = _write(junction, "saves/keep.save", b"outside contents")
+        stale_record, = saves.list_loader_backups(self.profile)
+        lstat = Path.lstat
+
+        def lstat_with_reparse(path: Path):
+            if path == junction:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return lstat(path)
+
+        with patch.object(Path, "lstat", autospec=True, side_effect=lstat_with_reparse):
+            self.assertEqual(saves.list_loader_backups(self.profile), [])
+            with patch.object(saves, "list_loader_backups", return_value=[stale_record]):
+                self.assertEqual(saves.prune_auto_backups(self.profile, max_auto=0), [])
+        self.assertEqual(marker.read_bytes(), b"outside contents")
+
     def test_existing_linked_sidecar_and_profile_are_ignored(self) -> None:
         outside = _write(self.settings / "202", "dt_qh400_aabb1122.qhsave", b"other account")
         alias = self.settings / "303"

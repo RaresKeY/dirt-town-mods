@@ -829,22 +829,30 @@ def _collect_profile_snapshot_files(
     return items, norm_stamps, fp_hasher.hexdigest(), vehicle_sidecars, sidecar_coverage_complete
 
 
+def _is_backup_id(name: str) -> bool:
+    return _SAFE_BACKUP_ID_RE.fullmatch(name) is not None and ".." not in name
+
+
 def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
-    """List loader-created save snapshots under `<profile_dir>/dt_save_backups/` newest-first."""
-    root = _backup_root(profile_dir)
-    if not root.is_dir() or root.is_symlink():
-        return []
+    """List published save snapshots under `<profile_dir>/dt_save_backups/` newest-first."""
     out: list[LoaderBackupRecord] = []
     try:
+        root = _backup_root(profile_dir.expanduser().resolve())
+        if not _is_plain_directory(root):
+            return []
         for entry in root.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            meta_file = entry / BACKUP_META_NAME
-            if not meta_file.is_file() or meta_file.is_symlink():
-                continue
             try:
+                if not _is_backup_id(entry.name) or not _is_plain_directory(entry):
+                    continue
+                meta_file = entry / BACKUP_META_NAME
+                info = meta_file.lstat()
+                if not stat.S_ISREG(info.st_mode) or _is_link(info):
+                    continue
                 raw = json.loads(meta_file.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
+                    continue
+                backup_id = raw.get("backup_id", entry.name)
+                if not isinstance(backup_id, str) or os.path.normcase(backup_id) != os.path.normcase(entry.name):
                     continue
                 stamps_raw = raw.get("stamps") or {}
                 stamps_clean: dict[str, tuple[str, ...]] = {}
@@ -854,8 +862,8 @@ def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
                             stamps_clean[sk] = tuple(str(x) for x in sv if isinstance(x, str))
                 out.append(
                     LoaderBackupRecord(
-                        backup_id=str(raw.get("backup_id") or entry.name),
-                        path=entry.resolve(),
+                        backup_id=backup_id,
+                        path=entry,
                         reason=str(raw.get("reason") or "backup"),
                         kind=str(raw.get("kind") or "manual"),
                         created_at=str(raw.get("created_at") or ""),
@@ -872,7 +880,7 @@ def list_loader_backups(profile_dir: Path) -> list[LoaderBackupRecord]:
                 )
             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                 continue
-    except OSError:
+    except (OSError, RuntimeError):
         return []
     out.sort(key=lambda r: (r.created_at, r.backup_id), reverse=True)
     return out
@@ -885,6 +893,10 @@ def _sanitize_reason_slug(reason: str) -> str:
 
 def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS, *, keep: tuple[str, ...] = ()) -> list[str]:
     """Prune oldest unpinned automatic snapshots beyond `max_auto`; never deletes pinned baselines or manual backups."""
+    profile_dir = profile_dir.expanduser().resolve()
+    root = _backup_root(profile_dir)
+    if not _is_plain_directory(root):
+        return []
     records = list_loader_backups(profile_dir)
     manifest = _load_backup_manifest(profile_dir)
     baseline_id = None
@@ -907,7 +919,7 @@ def prune_auto_backups(profile_dir: Path, max_auto: int = MAX_AUTO_BACKUPS, *, k
         if stale.backup_id in keep:
             continue
         remaining -= 1
-        if stale.path.is_dir() and not stale.path.is_symlink():
+        if stale.path.parent == root and _is_plain_directory(root) and _is_plain_directory(stale.path):
             shutil.rmtree(stale.path, ignore_errors=True)
             removed.append(stale.backup_id)
     return removed
@@ -1275,7 +1287,7 @@ def restore_loader_backup(
     import backup_restore
 
     profile_dir = _restore_profile(profile_dir, check_running=check_running)
-    if not _SAFE_BACKUP_ID_RE.fullmatch(backup_id) or ".." in backup_id:
+    if not _is_backup_id(backup_id):
         raise ValueError(f"Invalid backup ID: {backup_id!r}")
     if restore_vehicle_sidecars and restore_vf_sidecars:
         raise ValueError("Choose all captured vehicle sidecars or Vehicle Framework primaries.")

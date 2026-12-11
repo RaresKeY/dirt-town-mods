@@ -195,6 +195,8 @@ releases.
 - **Automatic snapshots (`<profile>/dt_save_backups/`)**:
   - Before a profile's first modded `deploy_to_steam()`, captures a permanent pinned `auto-vanilla-baseline` snapshot of `saves/*.save`, `player/*.toml` (`owned.toml`, `paint.toml`, `logbook.toml`, `briefed.toml`, `bindings.toml`), and `dt_vf_*.vfsave` sidecars alongside each save's read-only parsed `DIGSAVEG` `(site_path, site_stamp)` baseline.
   - Before deploying site/catalog-altering mods (`overlay` with `[[site_edit]]`/`sites/`, `official`, `community`, `proxy_version`, `proxy_winmm`, or `[chainload]`) and before `uninstall_from_steam()`, captures a content-deduplicated rolling automatic snapshot (`MAX_AUTO_BACKUPS = 12`; never prunes pinned `auto-vanilla-baseline`, `manual`, or `modded-before-vanilla-swap` snapshots).
+  - Status, deduplication, and rotation use published backup directories.
+    Interrupted staging directories stay on disk for manual inspection.
   - Apply and Uninstall bind cleanup to the profile recorded by the previous deployment. Reapply keeps player-modified and added map files in place while updating untouched package files. A failed preservation copy aborts removal and leaves the receipt available for retry.
   - Restore protects the chosen snapshot during creation and pruning of the pre-restore backup. It checks available file counts for the selected categories before copying into the live profile.
   - Before removing a managed custom map from `<profile>/sites/<map>/`,

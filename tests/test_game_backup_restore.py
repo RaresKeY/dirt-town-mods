@@ -183,6 +183,49 @@ class GameBackupRestoreTests(unittest.TestCase):
         self.assertEqual(self.active.read_bytes(), _save(b"active progress"))
         self.assertEqual((offline / "saves" / self.active.name).read_bytes(), _save(b"offline backup progress"))
 
+    def test_interrupted_backup_promotion_does_not_replace_a_usable_cli_snapshot(self) -> None:
+        class InterruptedPromotion(BaseException):
+            pass
+
+        game = self.root / "game"
+        game.mkdir()
+        (game / "dirttown.exe").write_bytes(b"synthetic executable")
+        root = self.profile.resolve() / saves.SAVE_BACKUP_DIR_NAME
+        replace = os.replace
+        aborted = []
+
+        def stop_before_promoting(source, destination):
+            if Path(destination).parent == root and Path(source).name.endswith(".dt-tmp"):
+                aborted.append((Path(source), Path(destination)))
+                raise InterruptedPromotion
+            return replace(source, destination)
+
+        with patch.object(saves.os, "replace", side_effect=stop_before_promoting):
+            with self.assertRaises(InterruptedPromotion):
+                saves.create_save_backup(self.profile, reason="before-apply", kind="auto-pre-apply")
+        (stage, unpublished), = aborted
+        self.assertTrue((stage / saves.BACKUP_META_NAME).is_file())
+        self.assertFalse(unpublished.exists())
+        prefix = ["--kit", str(self.root / "kit"), "--data", str(self.root / "data"), "saves"]
+        selection = ["--game", str(game), "--profile-dir", str(self.profile)]
+
+        with redirect_stdout(io.StringIO()) as status:
+            self.assertEqual(cli.main([*prefix, "status", *selection]), 0)
+        self.assertNotIn(unpublished.name, status.getvalue())
+        self.assertEqual(saves.list_loader_backups(self.profile), [])
+
+        retry = saves.create_save_backup(self.profile, reason="before-apply", kind="auto-pre-apply")
+        self.assertEqual(retry.path, root / retry.backup_id)
+        self.assertTrue((retry.path / "saves" / self.active.name).is_file())
+        self.assertTrue(stage.is_dir())
+        self.active.write_bytes(_save(b"later progress"))
+        with patch.object(saves, "is_dirt_town_running", return_value=False), redirect_stdout(io.StringIO()) as restore:
+            self.assertEqual(cli.main([*prefix, "restore", *selection, "--backup", retry.backup_id]), 0)
+        self.assertIn("Restored 1 save(s)", restore.getvalue())
+        self.assertEqual(self.active.read_bytes(), _save(b"active progress"))
+        self.assertEqual(self.marker.read_bytes(), b"Steam Cloud marker")
+        self.assertTrue(stage.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
