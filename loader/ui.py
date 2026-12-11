@@ -1900,9 +1900,9 @@ class SavesBackupsDialog(QDialog):
 
         opt_row = QHBoxLayout()
         opt_row.setSpacing(8)
-        self.include_vf_chk = QCheckBox("Also restore Vehicle Framework .vfsave sidecars (for modded snapshots)")
-        self.include_vf_chk.setChecked(False)
-        opt_row.addWidget(self.include_vf_chk, 1)
+        self.include_vehicle_sidecars_chk = QCheckBox("Also restore vehicle sidecars and recovery copies")
+        self.include_vehicle_sidecars_chk.setChecked(False)
+        opt_row.addWidget(self.include_vehicle_sidecars_chk, 1)
         root.addLayout(opt_row)
 
         self.status_lbl = QLabel(
@@ -1979,20 +1979,21 @@ class SavesBackupsDialog(QDialog):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-        self.include_vf_chk.setVisible(self._mode == "loader")
+        self.include_vehicle_sidecars_chk.setVisible(self._mode == "loader")
 
         self.list_widget.clear()
         if self._mode == "loader":
             for rec in self._loader_records:
                 kind_lbl = self._KIND_LABELS.get(rec.kind, rec.kind)
                 pin = " ★" if rec.pinned else ""
-                side = f" + {rec.vf_sidecar_count} VF" if rec.vf_sidecar_count else ""
+                sidecars = rec.vehicle_sidecar_count
+                side = f" + {sidecars} sidecar{'s' if sidecars != 1 else ''}" if sidecars else ""
                 item = QListWidgetItem(
                     f"[{kind_lbl}{pin}]  {rec.backup_id}  —  {rec.save_count} save(s){side} ({format_bytes(rec.total_bytes)})"
                 )
                 item.setToolTip(
                     f"Backup ID: {rec.backup_id}\nCreated: {rec.created_at}\n"
-                    f"Saves: {rec.save_count} · Player files: {rec.player_file_count} · VF sidecars: {rec.vf_sidecar_count}"
+                    f"Saves: {rec.save_count} · Player files: {rec.player_file_count} · Vehicle sidecars: {sidecars}"
                 )
                 self.list_widget.addItem(item)
             if not self._loader_records:
@@ -2049,12 +2050,22 @@ class SavesBackupsDialog(QDialog):
                     self.profile_dir,
                     rec.backup_id,
                     restore_player_files=True,
-                    restore_vf_sidecars=self.include_vf_chk.isChecked(),
+                    restore_vehicle_sidecars=self.include_vehicle_sidecars_chk.isChecked(),
                 )
-                msg = (
-                    f"Restored {len(res['restored_saves'])} save(s) from {rec.backup_id} "
-                    "(timestamps updated for Steam Cloud)."
+                save_count = len(res["restored_saves"])
+                restored_files = (
+                    (save_count, "save"),
+                    (len(res["restored_player_files"]), "player file"),
+                    (len(res["restored_vehicle_sidecars"]), "vehicle sidecar"),
                 )
+                summary = ", ".join(
+                    f"{count} {label}{'s' if count != 1 else ''}"
+                    for count, label in restored_files if count
+                )
+                msg = (f"Restored {summary} from {rec.backup_id}." if summary
+                       else f"No files restored from {rec.backup_id}.")
+                if save_count:
+                    msg += " Save timestamps updated for Steam Cloud."
                 self.actions_taken.append(msg)
                 self.refresh()
                 self._set_dialog_status(msg, "ok")

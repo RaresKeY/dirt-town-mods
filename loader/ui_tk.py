@@ -1412,15 +1412,15 @@ class TkSavesBackupsDialog:
         self.listbox.configure(yscrollcommand=sb.set)
         self.listbox.bind("<<ListboxSelect>>", lambda _e: self._sync_restore_enabled())
 
-        self.include_vf_var = tk.BooleanVar(value=False)
-        self.include_vf_chk = tk.Checkbutton(
+        self.include_vehicle_sidecars_var = tk.BooleanVar(value=False)
+        self.include_vehicle_sidecars_chk = tk.Checkbutton(
             body,
-            text="Also restore Vehicle Framework .vfsave sidecars (for modded snapshots)",
-            variable=self.include_vf_var,
+            text="Also restore vehicle sidecars and recovery copies",
+            variable=self.include_vehicle_sidecars_var,
             bg=BG, fg=MUTED, selectcolor=CHECK_BG, activebackground=BG, activeforeground=FG,
             font=(UI_FONT, 8), highlightthickness=0, bd=0, anchor="w",
         )
-        self.include_vf_chk.pack(fill="x", pady=(6, 2))
+        self.include_vehicle_sidecars_chk.pack(fill="x", pady=(6, 2))
 
         self.status_var = tk.StringVar(
             value="Restoring backs up your active saves first and updates timestamps for Steam Cloud. Close Dirt Town before restoring."
@@ -1490,16 +1490,17 @@ class TkSavesBackupsDialog:
             bg="#2d343b" if self._mode == "game" else BTN,
         )
         if self._mode == "loader":
-            self.include_vf_chk.pack(fill="x", pady=(6, 2), before=self.status_lbl)
+            self.include_vehicle_sidecars_chk.pack(fill="x", pady=(6, 2), before=self.status_lbl)
         else:
-            self.include_vf_chk.pack_forget()
+            self.include_vehicle_sidecars_chk.pack_forget()
 
         self.listbox.delete(0, "end")
         if self._mode == "loader":
             for rec in self._loader_records:
                 kind_lbl = self._KIND_LABELS.get(rec.kind, rec.kind)
                 pin = " ★" if rec.pinned else ""
-                side = f" + {rec.vf_sidecar_count} VF" if rec.vf_sidecar_count else ""
+                sidecars = rec.vehicle_sidecar_count
+                side = f" + {sidecars} sidecar{'s' if sidecars != 1 else ''}" if sidecars else ""
                 self.listbox.insert(
                     "end",
                     f"[{kind_lbl}{pin}]  {rec.backup_id}  —  {rec.save_count} save(s){side} ({format_bytes(rec.total_bytes)})",
@@ -1566,12 +1567,22 @@ class TkSavesBackupsDialog:
                     self.profile_dir,
                     rec.backup_id,
                     restore_player_files=True,
-                    restore_vf_sidecars=bool(self.include_vf_var.get()),
+                    restore_vehicle_sidecars=bool(self.include_vehicle_sidecars_var.get()),
                 )
-                msg = (
-                    f"Restored {len(res['restored_saves'])} save(s) from {rec.backup_id} "
-                    "(timestamps updated for Steam Cloud)."
+                save_count = len(res["restored_saves"])
+                restored_files = (
+                    (save_count, "save"),
+                    (len(res["restored_player_files"]), "player file"),
+                    (len(res["restored_vehicle_sidecars"]), "vehicle sidecar"),
                 )
+                summary = ", ".join(
+                    f"{count} {label}{'s' if count != 1 else ''}"
+                    for count, label in restored_files if count
+                )
+                msg = (f"Restored {summary} from {rec.backup_id}." if summary
+                       else f"No files restored from {rec.backup_id}.")
+                if save_count:
+                    msg += " Save timestamps updated for Steam Cloud."
             else:
                 if not (0 <= idx < len(self._game_records)):
                     return
