@@ -3075,11 +3075,15 @@ class Window(QMainWindow):
         cand = Path(raw).expanduser()
         return cand if (cand / "dirttown.exe").is_file() else None
 
-    def _explicit_profile_dir(self) -> Path | None:
+    def _typed_profile_dir(self) -> Path | None:
         raw = self.profile_edit.text().strip()
-        if not raw:
+        return Path(raw) if raw else None
+
+    def _explicit_profile_dir(self) -> Path | None:
+        typed = self._typed_profile_dir()
+        if typed is None:
             return None
-        cand = Path(raw).expanduser()
+        cand = typed.expanduser()
         return cand if cand.is_dir() and not cand.is_symlink() else None
 
     def _active_profile_dir(self) -> Path | None:
@@ -4167,12 +4171,6 @@ class Window(QMainWindow):
             badge_state = "neutral"
         self._set_badge(_format_ui_status_line(st), badge_state)
 
-        if st.profile_dir is not None and not self.profile_edit.text().strip():
-            self.profile_edit.blockSignals(True)
-            self.profile_edit.setText(str(st.profile_dir))
-            self.profile_edit.setToolTip(str(st.profile_dir))
-            self.profile_edit.setCursorPosition(0)
-            self.profile_edit.blockSignals(False)
         # Only show Profile folder row when official/map mods need it or user expanded Advanced.
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
@@ -5029,10 +5027,9 @@ class Window(QMainWindow):
 
             def inspect() -> tuple[core.LoadoutRecoveryPreview, list[ModPackage]]:
                 mods = discover_mods(self.kit_dir, self.data_dir)
-                profile_text = self.profile_edit.text().strip()
                 preview = core.inspect_loadout_recovery(
                     game, mods, self.loader_dir, data_dir=self.data_dir,
-                    profile_dir=Path(profile_text) if profile_text else None,
+                    profile_dir=self._typed_profile_dir(),
                 )
                 return preview, mods
 
@@ -5057,7 +5054,9 @@ class Window(QMainWindow):
             self.chainload_iso_edit.setText(iso_text)
             self.prefs.setValue("chainload", chain_text)
             self.prefs.setValue("chainload_mods_dirs", iso_text)
-            if current.profile_dir is not None:
+            offline_profile = game / "out" / "home" / "local"
+            if (self._typed_profile_dir() is None and current.profile_dir is not None
+                    and current.profile_dir != offline_profile):
                 profile_text = str(current.profile_dir)
                 self.profile_edit.blockSignals(True)
                 self.profile_edit.setText(profile_text)
@@ -5163,7 +5162,7 @@ class Window(QMainWindow):
                 chainload_dlls=chainloads,
                 chainload_mods_dirs=iso_dirs or None,
                 overlay_order=eff_order,
-                profile_dir=self._active_profile_dir(),
+                profile_dir=self._typed_profile_dir(),
                 omitted_mod_ids=omitted,
                 expected_profile_exe_sha256=self._profile_exe_sha256,
                 **({"switch_saves": True} if switch_saves else {}),
@@ -5281,7 +5280,7 @@ class Window(QMainWindow):
     def on_uninstall(self, *, interactive: bool = True, switch_saves: bool = False) -> None:
         try:
             game = Path(self.game_edit.text().strip())
-            prof = self._active_profile_dir()
+            prof = self._typed_profile_dir()
             restore_vanilla = False
             if switch_saves:
                 if QMessageBox.question(
