@@ -30,11 +30,12 @@ shipping DLL still needs an in-game settings and relaunch check.
 ### Background bank loading
 
 Voice requests queue bank loads. The scene callback starts or wakes the
-worker after collecting the frame's requests. A failed event or thread
-creation leaves the queue pending. Later scene callbacks retry at most
-once every 500 ms, including when the same voices remain active. The worker
-alone reads and decodes the WAV files. Stock replacement waits for bank
-and output readiness as usual.
+worker after collecting the frame's requests. If a scene callback was
+skipped, the camera callback services the same queue after its fallback
+audio pump. A failed event or thread creation leaves the queue pending.
+The next eligible callback retries at most once every 500 ms, including
+when the same voices remain active. The worker alone reads and decodes
+the WAV files. Stock replacement waits for bank and output readiness.
 
 The host regression injects event and thread creation failures followed
 by recovery. It checks retry timing, handle cleanup, and that each queued

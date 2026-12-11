@@ -1274,6 +1274,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
                 g_fallback_cam_pos[0], g_fallback_cam_pos[1], g_fallback_cam_pos[2],
                 g_fallback_cam_yaw, g_pending_audio_dt, g_has_fallback_cam
             );
+            service_pending_bank_requests();
         }
     }
 
