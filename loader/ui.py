@@ -184,6 +184,12 @@ def _fixed_font(base: QFont, point_size: float = 8.8) -> QFont:
     return font
 
 
+def _direct_archive_globs() -> str:
+    if not core.can_import_direct_archives():
+        return ""
+    return " ".join(f"*{suffix}" for suffix in sorted(core.DIRECT_ARCHIVE_SUFFIXES))
+
+
 def _validate_config_syntax(path: Path, text: str) -> str | None:
     """Return a concise syntax error message for TOML/JSON config files, or None if valid."""
     ext = path.suffix.lower()
@@ -2449,7 +2455,7 @@ class Window(QMainWindow):
         self.import_btn = QPushButton("Import Mod / Pack…")
         self.import_btn.setMinimumHeight(30)
         self.import_btn.setToolTip(
-            "Import a mod ZIP, loose DLL, modpack (.dtpack.zip), or preset (.dtpreset.json). "
+            "Import a mod archive, loose DLL, modpack (.dtpack.zip), or preset (.dtpreset.json). "
             "You can also drop files or extracted mod folders onto this window."
         )
         self.import_btn.clicked.connect(self.on_import)
@@ -3017,11 +3023,12 @@ class Window(QMainWindow):
         mime = event.mimeData()
         if mime is None or not mime.hasUrls():
             return []
+        supported_suffixes = core.DIRECT_ARCHIVE_SUFFIXES | {".zip", ".json", ".dll"}
         paths: list[Path] = []
         for url in mime.urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
-                if p.suffix.lower() in (".zip", ".json", ".dll") or p.is_dir():
+                if p.suffix.lower() in supported_suffixes or p.is_dir():
                     paths.append(p)
         return paths
 
@@ -4240,10 +4247,11 @@ class Window(QMainWindow):
         imported: list[ModPackage] = []
         auto_enable: list[ModPackage] = []
         staged_ids: set[str] = set()
+        staged_suffixes = core.DIRECT_ARCHIVE_SUFFIXES | {".dll"}
         cancelled_count = 0
         for source in mod_paths:
             try:
-                stage_only = source.suffix.lower() == ".dll" or source.is_dir()
+                stage_only = source.suffix.lower() in staged_suffixes or source.is_dir()
                 import_package = core.import_mod_source if stage_only else import_mod_zip
                 pkg = import_package(
                     source, self.data_dir,
@@ -4685,12 +4693,16 @@ class Window(QMainWindow):
                 self.open_pack_import(code)
 
     def on_import(self) -> None:
+        mod_globs = "*.zip *.dll *.json"
+        filters = ["Mod / Pack ZIP (*.zip)", "DLLs (*.dll)", "Modlist Presets (*.dtpreset.json *.json)"]
+        if direct_globs := _direct_archive_globs():
+            mod_globs = f"{mod_globs} {direct_globs}"
+            filters.insert(1, f"7z and RAR archives ({direct_globs})")
         chosen, _ = QFileDialog.getOpenFileNames(
             self,
             "Import Dirt Town Mods & Packs",
             "",
-            "Dirt Town Mods & Packs (*.zip *.dll *.json);;Mod / Pack ZIP (*.zip);;"
-            "DLLs (*.dll);;Modlist Presets (*.dtpreset.json *.json)",
+            ";;".join([f"Dirt Town Mods & Packs ({mod_globs})", *filters]),
         )
         if not chosen:
             return
@@ -4779,6 +4791,7 @@ class Window(QMainWindow):
         downloads = default_downloads_dir()
         initial_dir = str(downloads if downloads.is_dir() else Path.home())
         game_dir = self._active_game_dir()
+        direct_globs = _direct_archive_globs()
         dialog = QDialog(self)
         dialog.setWindowTitle("Update Preview")
         dialog.resize(700, 460)
@@ -4791,7 +4804,8 @@ class Window(QMainWindow):
         report_box.setObjectName("updatePreviewReport")
         report_box.setReadOnly(True)
         report_box.setFont(_fixed_font(self.font(), 9))
-        report_box.setPlaceholderText("Choose a ZIP or folder, or scan Downloads.")
+        source_label = "an archive" if direct_globs else "a ZIP"
+        report_box.setPlaceholderText(f"Choose {source_label} or folder, or scan Downloads.")
         layout.addWidget(report_box, 1)
 
         replies: queue.SimpleQueue[str] = queue.SimpleQueue()
@@ -4826,8 +4840,12 @@ class Window(QMainWindow):
             self._update_preview_worker.start()
             poll.start(30)
 
-        def choose_zip() -> None:
-            path, _ = QFileDialog.getOpenFileName(dialog, "Choose an Update ZIP", initial_dir, "ZIP archives (*.zip)")
+        def choose_archive() -> None:
+            title = "Choose an Update Archive" if direct_globs else "Choose an Update ZIP"
+            filters = "ZIP archives (*.zip)"
+            if direct_globs:
+                filters = f"Update archives (*.zip {direct_globs});;{filters}"
+            path, _ = QFileDialog.getOpenFileName(dialog, title, initial_dir, filters)
             if path:
                 start_preview(Path(path))
 
@@ -4837,7 +4855,7 @@ class Window(QMainWindow):
                 start_preview(Path(path))
 
         for label, action in (
-            ("Choose ZIP…", choose_zip),
+            ("Choose Archive…" if direct_globs else "Choose ZIP…", choose_archive),
             ("Choose Folder…", choose_folder),
             ("Scan Downloads", lambda: start_preview(downloads)),
         ):

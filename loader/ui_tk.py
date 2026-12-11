@@ -171,6 +171,12 @@ def _open_folder_native(folder: Path) -> None:
         subprocess.Popen(["xdg-open", resolved], start_new_session=True)
 
 
+def _direct_archive_globs() -> str:
+    if not core.can_import_direct_archives():
+        return ""
+    return " ".join(f"*{suffix}" for suffix in sorted(core.DIRECT_ARCHIVE_SUFFIXES))
+
+
 def _validate_config_syntax(path: Path, text: str) -> str | None:
     ext = path.suffix.lower()
     cleaned = text.lstrip("\ufeff")
@@ -3844,6 +3850,7 @@ class TkLoaderApp:
         imported: list[ModPackage] = []
         auto_enable: list[ModPackage] = []
         staged_ids: set[str] = set()
+        staged_suffixes = core.DIRECT_ARCHIVE_SUFFIXES | {".dll"}
         errors: list[tuple[str, str]] = []
         cancelled_count = 0
         pack_imported = False
@@ -3871,7 +3878,7 @@ class TkLoaderApp:
                     )
                     self.refresh_profiles(select_name=pack_res.profile_name)
                 else:
-                    stage_only = source.suffix.lower() == ".dll" or source.is_dir()
+                    stage_only = source.suffix.lower() in staged_suffixes or source.is_dir()
                     import_package = core.import_mod_source if stage_only else import_mod_zip
                     pkg = import_package(
                         source, self.data_dir,
@@ -4002,11 +4009,12 @@ class TkLoaderApp:
 
     def _handle_incoming_files(self, paths: list[Path], *, show_error_dialog: bool = False) -> None:
         candidates = [Path(p) for p in paths]
-        candidates = [p for p in candidates if p.suffix.lower() in (".zip", ".json", ".dll") or p.is_dir()]
+        supported_suffixes = core.DIRECT_ARCHIVE_SUFFIXES | {".zip", ".json", ".dll"}
+        candidates = [p for p in candidates if p.suffix.lower() in supported_suffixes or p.is_dir()]
         if not candidates:
             if paths:
                 self._set_status_msg(
-                    "Choose a mod ZIP, extracted folder, loose DLL, modpack, or preset.",
+                    "Choose a supported mod archive, extracted folder, loose DLL, modpack, or preset.",
                     "warning",
                 )
             return
@@ -4041,15 +4049,15 @@ class TkLoaderApp:
         self._handle_incoming_files(paths, show_error_dialog=False)
 
     def on_import(self) -> None:
+        mod_globs = "*.zip *.dll *.json"
+        filters = [("ZIP Archives", "*.zip"), ("DLLs", "*.dll"), ("Modlist Presets", "*.dtpreset.json *.json")]
+        if direct_globs := _direct_archive_globs():
+            mod_globs = f"{mod_globs} {direct_globs}"
+            filters.insert(1, ("7z and RAR archives", direct_globs))
         chosen = filedialog.askopenfilenames(
             parent=self.root,
             title="Import Dirt Town Mods & Packs",
-            filetypes=[
-                ("Mods & Packs", "*.zip *.dll *.json"),
-                ("ZIP Archives", "*.zip"),
-                ("DLLs", "*.dll"),
-                ("Modlist Presets", "*.dtpreset.json *.json"),
-            ],
+            filetypes=[("Mods & Packs", mod_globs), *filters],
         )
         if not chosen:
             return
@@ -4501,6 +4509,7 @@ class TkLoaderApp:
         downloads = default_downloads_dir()
         initial_dir = str(downloads if downloads.is_dir() else Path.home())
         game_dir = self._active_game_dir()
+        direct_globs = _direct_archive_globs()
         dialog = tk.Toplevel(self.root)
         dialog.title("Update Preview")
         dialog.transient(self.root)
@@ -4532,7 +4541,8 @@ class TkLoaderApp:
             report_box.configure(state="disabled")
             report_box.see("1.0")
 
-        show_report("Choose a ZIP or folder, or scan Downloads.")
+        source_label = "an archive" if direct_globs else "a ZIP"
+        show_report(f"Choose {source_label} or folder, or scan Downloads.")
         replies: queue.SimpleQueue[str] = queue.SimpleQueue()
         choices: list[ttk.Button] = []
         poll_id: str | None = None
@@ -4566,9 +4576,13 @@ class TkLoaderApp:
             self._update_preview_worker.start()
             poll_id = self.root.after(30, finish_preview)
 
-        def choose_zip() -> None:
+        def choose_archive() -> None:
+            title = "Choose an Update Archive" if direct_globs else "Choose an Update ZIP"
+            filetypes = [("ZIP archives", "*.zip")]
+            if direct_globs:
+                filetypes.insert(0, ("Update archives", f"*.zip {direct_globs}"))
             path = filedialog.askopenfilename(
-                parent=dialog, title="Choose an Update ZIP", initialdir=initial_dir, filetypes=[("ZIP archives", "*.zip")],
+                parent=dialog, title=title, initialdir=initial_dir, filetypes=filetypes,
             )
             if path:
                 start_preview(Path(path))
@@ -4579,7 +4593,7 @@ class TkLoaderApp:
                 start_preview(Path(path))
 
         for label, action in (
-            ("Choose ZIP…", choose_zip),
+            ("Choose Archive…" if direct_globs else "Choose ZIP…", choose_archive),
             ("Choose Folder…", choose_folder),
             ("Scan Downloads", lambda: start_preview(downloads)),
         ):

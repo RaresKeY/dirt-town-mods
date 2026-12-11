@@ -193,7 +193,7 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
-    def test_qt_imports_folder_and_loose_dll_unchecked(self):
+    def test_qt_stages_local_mod_sources_unchecked(self):
         from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
         from PySide6.QtGui import QDropEvent
         import ui
@@ -216,10 +216,13 @@ class TestQtUI(unittest.TestCase):
                 self.assertEqual([pkg.id for pkg in win.mods], ["preview"])
                 self.assertEqual(win.enabled_mods(), [])
 
-                with patch.object(ui.QFileDialog, "getOpenFileNames", return_value=([str(loose)], "")) as files, \
+                with patch.object(core, "can_import_direct_archives", return_value=False), \
+                     patch.object(ui.QFileDialog, "getOpenFileNames", return_value=([str(loose)], "")) as files, \
                      patch.object(ui.TrustWarningDialog, "exec", lambda dialog: dialog.confirm_cancel()):
                     win.import_btn.click()
                 self.assertIn("*.dll", files.call_args.args[-1])
+                self.assertNotIn("*.7z", files.call_args.args[-1])
+                self.assertNotIn("*.rar", files.call_args.args[-1])
                 self.assertEqual([pkg.id for pkg in win.mods], ["preview"])
 
                 mime = QMimeData()
@@ -240,6 +243,37 @@ class TestQtUI(unittest.TestCase):
                 win.reload_mods(restore_ingame=True)
                 self.assertEqual({pkg.kind for pkg in win.mods}, {"plugin", "proxy_version"})
                 self.assertEqual(win.enabled_mods(), [])
+
+                direct = root / "Direct.7Z"
+                direct.touch()
+                payload = _make_native_zip(root / "direct.zip", "compressed", "Compressed", sha256_bytes(b"LOCAL_IMPORT_QT"))
+
+                def import_decoded(source, data_dir, **kwargs):
+                    self.assertEqual(source, direct)
+                    return core.import_mod_zip(payload, data_dir, **kwargs)
+
+                with patch.object(core, "can_import_direct_archives", return_value=True), \
+                     patch.object(core, "import_mod_source", side_effect=import_decoded) as decoded_import, \
+                     patch.object(ui.QFileDialog, "getOpenFileNames", return_value=([str(direct)], "")) as files, \
+                     patch.object(win, "confirm_untrusted_dlls", return_value=True) as confirm:
+                    win.import_btn.click()
+                decoded_import.assert_called_once()
+                self.assertIn("*.7z *.rar", files.call_args.args[-1])
+                self.assertEqual(confirm.call_args.args[1], f"Import {direct.name}")
+                win.reload_mods(restore_ingame=True)
+                self.assertIn("compressed", [pkg.id for pkg in win.mods])
+                self.assertEqual(win.enabled_mods(), [])
+
+                mime.setUrls([QUrl.fromLocalFile(str(direct))])
+                event = QDropEvent(
+                    QPointF(20, 20), Qt.DropAction.CopyAction, mime,
+                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                )
+                with patch.object(core, "can_import_direct_archives", return_value=False), \
+                     patch.object(core, "import_mod_source", side_effect=ValueError("Extract this archive first.")):
+                    win.dropEvent(event)
+                self.assertTrue(event.isAccepted())
+                self.assertIn("Extract this archive first", win.status.text())
                 self.assertFalse((game / core.CONFIG_FILENAME).exists())
             finally:
                 win.close()
@@ -304,7 +338,7 @@ class TestQtUI(unittest.TestCase):
             root = Path(td)
             kit, game, _ = _make_steam_fixture(root, b"UPDATE_EXE")
             data = root / "data"
-            archive, folder, downloads = (root / name for name in ("update.zip", "folder", "Downloads"))
+            archive, folder, downloads = (root / name for name in ("update.rar", "folder", "Downloads"))
             long_report = "\n".join(f"Update row {n}" for n in range(310))
             backend = SimpleNamespace(
                 default_downloads_dir=lambda: downloads,
@@ -318,7 +352,7 @@ class TestQtUI(unittest.TestCase):
                 backend.preview_updates.assert_not_called()
                 open_url.assert_not_called()
                 for label, expected in (
-                    ("Choose ZIP…", long_report),
+                    ("Choose Archive…", long_report),
                     ("Choose Folder…", "Update preview failed.\n\nNo update files found"),
                     ("Scan Downloads", "Downloads checked"),
                 ):
@@ -333,11 +367,13 @@ class TestQtUI(unittest.TestCase):
 
             try:
                 with patch.dict(sys.modules, {"updates": backend}), \
-                     patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(archive), "")), \
+                     patch.object(core, "can_import_direct_archives", return_value=True), \
+                     patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(archive), "")) as files, \
                      patch.object(ui.QFileDialog, "getExistingDirectory", return_value=str(folder)), \
                      patch.object(ui, "_open_external_url", return_value=True) as open_url, \
                      patch.object(ui.QDialog, "exec", new=drive_dialog):
                     win.update_btn.click()
+                self.assertIn("*.zip *.7z *.rar", files.call_args.args[-1])
                 self.assertEqual(backend.preview_updates.call_args_list, [
                     call(source, kit, data, LOADER_DIR, game) for source in (archive, folder, downloads)
                 ])
@@ -1631,7 +1667,7 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
-    def test_tk_imports_folder_and_loose_dll_unchecked(self):
+    def test_tk_stages_local_mod_sources_unchecked(self):
         import tkinter as tk
         import ui_tk
 
@@ -1660,10 +1696,13 @@ class TestTkUI(unittest.TestCase):
             self.assertEqual([pkg.id for pkg in app.mods], ["preview"])
             self.assertEqual(app.enabled_mods(), [])
 
-            with patch.object(ui_tk.filedialog, "askopenfilenames", return_value=(str(loose),)) as files, \
+            with patch.object(core, "can_import_direct_archives", return_value=False), \
+                 patch.object(ui_tk.filedialog, "askopenfilenames", return_value=(str(loose),)) as files, \
                  patch.object(app, "confirm_untrusted_dlls", return_value=False) as confirm:
                 app._import_btn.invoke()
                 self.assertIn(("DLLs", "*.dll"), files.call_args.kwargs["filetypes"])
+                self.assertNotIn("*.7z", str(files.call_args.kwargs["filetypes"]))
+                self.assertNotIn("*.rar", str(files.call_args.kwargs["filetypes"]))
                 self.assertTrue(confirm.call_args.kwargs["chainload_override"])
             self.assertEqual([pkg.id for pkg in app.mods], ["preview"])
 
@@ -1673,6 +1712,31 @@ class TestTkUI(unittest.TestCase):
             app.reload_mods(restore_ingame=True)
             self.assertEqual({pkg.kind for pkg in app.mods}, {"plugin", "proxy_version"})
             self.assertEqual(app.enabled_mods(), [])
+
+            direct = root / "Direct.RAR"
+            direct.touch()
+            payload = _make_native_zip(root / "direct.zip", "compressed", "Compressed", sha256_bytes(b"LOCAL_IMPORT_TK"))
+
+            def import_decoded(source, data_dir, **kwargs):
+                self.assertEqual(source, direct)
+                return core.import_mod_zip(payload, data_dir, **kwargs)
+
+            with patch.object(core, "can_import_direct_archives", return_value=True), \
+                 patch.object(core, "import_mod_source", side_effect=import_decoded) as decoded_import, \
+                 patch.object(ui_tk.filedialog, "askopenfilenames", return_value=(str(direct),)) as files, \
+                 patch.object(app, "confirm_untrusted_dlls", return_value=True) as confirm:
+                app._import_btn.invoke()
+            decoded_import.assert_called_once()
+            self.assertIn("*.7z *.rar", str(files.call_args.kwargs["filetypes"]))
+            self.assertEqual(confirm.call_args.args[1], f"Import {direct.name}")
+            app.reload_mods(restore_ingame=True)
+            self.assertIn("compressed", [pkg.id for pkg in app.mods])
+            self.assertEqual(app.enabled_mods(), [])
+
+            with patch.object(core, "can_import_direct_archives", return_value=False), \
+                 patch.object(core, "import_mod_source", side_effect=ValueError("Extract this archive first.")):
+                app.on_dropped_files([direct])
+            self.assertIn("Extract this archive first", app.status_var.get())
             self.assertFalse((game / core.CONFIG_FILENAME).exists())
 
     def test_tk_save_set_switch_requires_separate_confirmation(self):
@@ -1746,7 +1810,7 @@ class TestTkUI(unittest.TestCase):
             root = Path(td)
             kit, game, _ = _make_steam_fixture(root, b"UPDATE_EXE")
             data = root / "data"
-            archive, folder, downloads = (root / name for name in ("update.zip", "folder", "Downloads"))
+            archive, folder, downloads = (root / name for name in ("update.7z", "folder", "Downloads"))
             long_report = "\n".join(f"Update row {n}" for n in range(310))
             backend = SimpleNamespace(
                 default_downloads_dir=lambda: downloads,
@@ -1762,7 +1826,7 @@ class TestTkUI(unittest.TestCase):
                 backend.preview_updates.assert_not_called()
                 open_url.assert_not_called()
                 for label, expected in (
-                    ("Choose ZIP…", long_report),
+                    ("Choose Archive…", long_report),
                     ("Choose Folder…", "Update preview failed.\n\nNo update files found"),
                     ("Scan Downloads", "Downloads checked"),
                 ):
@@ -1777,11 +1841,13 @@ class TestTkUI(unittest.TestCase):
                 buttons["Close"].invoke()
 
             with patch.dict(sys.modules, {"updates": backend}), \
-                 patch.object(ui_tk.filedialog, "askopenfilename", return_value=str(archive)), \
+                 patch.object(core, "can_import_direct_archives", return_value=True), \
+                 patch.object(ui_tk.filedialog, "askopenfilename", return_value=str(archive)) as files, \
                  patch.object(ui_tk.filedialog, "askdirectory", return_value=str(folder)), \
                  patch.object(ui_tk, "_open_external_url", return_value=True) as open_url, \
                  patch.object(window, "wait_window", side_effect=drive_dialog):
                 app._update_btn.invoke()
+            self.assertIn(("Update archives", "*.zip *.7z *.rar"), files.call_args.kwargs["filetypes"])
             self.assertEqual(backend.preview_updates.call_args_list, [
                 call(source, kit, data, LOADER_DIR, game) for source in (archive, folder, downloads)
             ])
