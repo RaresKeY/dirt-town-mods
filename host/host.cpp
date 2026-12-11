@@ -2625,7 +2625,7 @@ void discover_plugins_in_root(PluginRoot root) {
             continue;
         }
 
-        if (!parse_plugin_manifest(json_buf, dir_id, parsed, root))
+        if (cstr_len(json_buf) != jlen || !parse_plugin_manifest(json_buf, dir_id, parsed, root))
             continue;
 
         if (should_skip_superseded_plugin(parsed.id, g_ui_config.mods_menu)) {
@@ -3277,9 +3277,8 @@ void dt_host_bootstrap_phase2() {
         case SkipReason::MissingRequirement:
             cstr_copy(msg, sizeof(msg), "Skipping plugin '");
             cstr_append(msg, sizeof(msg), p.id);
-            cstr_append(msg, sizeof(msg), "': required mod '");
+            cstr_append(msg, sizeof(msg), "': unmet requirement ");
             cstr_append(msg, sizeof(msg), p.skip_detail);
-            cstr_append(msg, sizeof(msg), "' is not active");
             host_log(DT_LOG_ERROR, "host", msg);
             break;
         case SkipReason::Cycle:

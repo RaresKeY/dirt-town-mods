@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 using namespace dt_host;
 
@@ -62,6 +63,135 @@ static void test_json_scoped_manifest_parsing() {
     assert(extract_json_bool_in(R"({"allow_unknown_build": true})", "allow_unknown_build", b) && b == true);
 
     std::printf("[PASS] test_json_scoped_manifest_parsing\n");
+}
+
+static bool parse_version_test_mod(const char* id, const std::string& fields, DiscoveredPlugin& out) {
+    const std::string manifest = R"({"schema":2,"plugin":{"dll":"plugin.dll"},)" + fields + "}";
+    return parse_plugin_manifest(manifest.c_str(), id, out);
+}
+
+static void test_versioned_requires_manifest() {
+    DiscoveredPlugin mod{};
+    assert(parse_version_test_mod("vehicle", R"(
+        "summary":"requires_versions",
+        "ignored":{"requires_versions":{"unknown":"not a floor"}},
+        "vers\u0069on":"0.\u0031.0",
+        "requires":["co\u0072e","overlay"],
+        "requires\u005fversions":{"co\u0072e":"65535.65535.\u0030"}
+    )", mod));
+    assert(mod.package_version == parse_mod_package_version("0.1.0"));
+    assert(cstr_eq(mod.requires_csv, "core,overlay"));
+    assert(mod.requires_version_count == 1);
+    assert(required_package_version(mod, "core") == parse_mod_package_version("65535.65535.0"));
+    assert(required_package_version(mod, "overlay") == 0);
+    assert(parse_version_test_mod("vehicle", R"("requires":[],"requires_versions":{})", mod));
+    assert(mod.requires_version_count == 0);
+
+    assert(parse_mod_package_version("0.0.0") == 1);
+    assert(parse_mod_package_version("0.10.0") > parse_mod_package_version("0.9.65535"));
+    assert(parse_mod_package_version("65535.65535.65535") != 0);
+    for (const char* version : {"", "00.0.0", "1.01.0", "1.0.01", "1.0", "1.0.0.0", "1.0.0-rc1", " 1.0.0",
+                                "65536.1.1", "1.65536.1", "1.1.65536", "1.1.9999999999999999999999"}) {
+        assert(parse_mod_package_version(version) == 0);
+    }
+
+    const char* invalid_fields[] = {
+        R"("requires":["core"],"requires_versions":null)",
+        R"("requires":["core"],"requires_versions":["1.2.3"])",
+        R"("requires":["core"],"requires_versions":{"core":1})",
+        R"("requires":["core"],"requires_versions":{"core":"1.02.3"})",
+        R"("requires":["core"],"requires_versions":{"core":"1.65536.3"})",
+        R"("requires":["core"],"requires_versions":{"core":"\u00001.2.3"})",
+        R"("requires":["core"],"requires_versions":{"Core":"1.2.3"})",
+        R"("requires":["core"],"requires_versions":{"core":"1.2.3","co\u0072e":"1.2.3"})",
+        R"("requires":["core"],"requires_versions":{"core":"1.2.3",})",
+        R"("requires":[] "requires_versions":{})",
+        R"("requires":[],"requires_versions":{},)",
+        R"("requires":["core"],"requires_versions":{},"requires\u005fversions":{"core":"1.2.3"})",
+        R"("requires":["core"],"require\u0073":["core"],"requires_versions":{"core":"1.2.3"})",
+        R"("requires":["core"],"require\u0073":["core"],"requires_versions":{})",
+        R"("requires":[["core"]],"requires_versions":{"core":"1.2.3"})",
+        R"("requires":["vehicle"],"requires_versions":{"vehicle":"1.2.3"})",
+        R"("requires":["overlay"],"requires_versions":{"core":"1.2.3"})",
+        R"("version":"0.0.0","vers\u0069on":"9.9.9")",
+    };
+    for (const char* fields : invalid_fields)
+        assert(!parse_version_test_mod("vehicle", fields, mod));
+
+    std::string required_ids;
+    std::string floors;
+    for (size_t i = 0; i <= kMaxVersionedRequires; ++i) {
+        if (i) {
+            required_ids += ",";
+            floors += ",";
+        }
+        std::string escaped_id;
+        for (unsigned j = 0; j < 46; ++j)
+            escaped_id += "\\u0061";
+        escaped_id += i < 10 ? "0" : "";
+        escaped_id += std::to_string(i);
+        required_ids += "\"" + escaped_id + "\"";
+        floors += "\"" + escaped_id + "\":\"1.2.3\"";
+        if (i + 1 >= kMaxVersionedRequires) {
+            const bool parsed = parse_version_test_mod(
+                "vehicle", "\"requires\":[" + required_ids + "],\"requires_versions\":{" + floors + "}", mod
+            );
+            assert(parsed == (i + 1 == kMaxVersionedRequires));
+        }
+    }
+    std::printf("[PASS] test_versioned_requires_manifest\n");
+}
+
+static void test_versioned_dependency_planning_and_choices() {
+    DiscoveredPlugin mods[3]{};
+    assert(parse_version_test_mod("a", R"("requires":["b"])", mods[0]));
+    assert(parse_version_test_mod("b", R"("requires":["c"],"requires_versions":{"c":"0.10.0"})", mods[1]));
+    assert(parse_version_test_mod("c", R"("version":"0.9.0")", mods[2]));
+    for (auto& mod : mods)
+        mod.enabled = true;
+    size_t order[3]{};
+    assert(plan_plugin_load_order(mods, 3, "known", order, 3) == 1);
+    assert(cstr_eq(mods[order[0]].id, "c"));
+    assert(mods[0].skip_reason == SkipReason::MissingRequirement && cstr_eq(mods[0].skip_detail, "b"));
+    assert(mods[1].skip_reason == SkipReason::MissingRequirement);
+    assert(cstr_eq(mods[1].skip_detail, "c >= 0.10.0 (installed: 0.9.0)"));
+
+    char detail[192]{};
+    uint8_t enabled[3]{1, 1, 1};
+    assert(validate_mod_choices(mods, 3, enabled, detail, sizeof(detail)) == DT_MOD_ERR_MISSING_REQUIREMENT);
+    assert(cstr_eq(detail, "c"));
+    assert(validate_mod_choices_ex(mods, 3, enabled, detail, sizeof(detail)) == DT_MOD_ERR_MISSING_REQUIREMENT);
+    assert(cstr_contains_ci(detail, "c >= 0.10.0 (installed: 0.9.0)"));
+    assert(analyze_mod_draft_issue(mods, 3, enabled, 1, detail, sizeof(detail)) == 2u);
+    assert(cstr_contains_ci(detail, "c >= 0.10.0 (installed: 0.9.0)"));
+
+    uint8_t draft[3]{0, 1, 0};
+    assert(!has_missing_installed_dependency(mods, 3, draft));
+    assert(resolve_missing_dependencies(mods, 3, draft, detail, sizeof(detail)).status == FixDepsStatus::MissingUninstalled);
+    assert(draft[0] == 0 && draft[1] == 1 && draft[2] == 0);
+    assert(cstr_contains_ci(detail, "c >= 0.10.0 (installed: 0.9.0)"));
+
+    assert(parse_version_test_mod("c", R"("version":null)", mods[2]));
+    assert(mods[2].package_version == 0);
+    assert(!requires_satisfied_against(mods[1], mods, 3, enabled, detail, sizeof(detail)));
+    assert(requires_satisfied_against(mods[0], mods, 3, enabled, detail, sizeof(detail)));
+    assert(analyze_mod_draft_issue(mods, 3, enabled, 1, detail, sizeof(detail)) == 2u);
+    assert(cstr_contains_ci(detail, "unknown version"));
+
+    assert(parse_version_test_mod("c", R"("version":"0.10.0")", mods[2]));
+    mods[2].enabled = true;
+    assert(has_missing_installed_dependency(mods, 3, draft));
+    assert(resolve_missing_dependencies(mods, 3, draft, detail, sizeof(detail)).status == FixDepsStatus::Resolved);
+    assert(draft[2] == 1);
+    assert(plan_plugin_load_order(mods, 3, "known", order, 3) == 3);
+    assert(cstr_eq(mods[order[0]].id, "c") && cstr_eq(mods[order[1]].id, "b") && cstr_eq(mods[order[2]].id, "a"));
+
+    const uint8_t initialized[3]{0, 0, 0};
+    assert(!requires_satisfied_against(mods[1], mods, 3, initialized, detail, sizeof(detail)));
+    assert(cstr_eq(detail, "c"));
+    mods[2].package_version = parse_mod_package_version("0.10.1");
+    assert(requires_satisfied_against(mods[1], mods, 3, enabled, detail, sizeof(detail)));
+    std::printf("[PASS] test_versioned_dependency_planning_and_choices\n");
 }
 
 static void test_toml_and_int_overflow_safety() {
@@ -2148,6 +2278,8 @@ static void test_iat_mods_virtualization_and_pe64_patching() {
 
 int main() {
     test_json_scoped_manifest_parsing();
+    test_versioned_requires_manifest();
+    test_versioned_dependency_planning_and_choices();
     test_toml_and_int_overflow_safety();
     test_conflicts_toposort_and_cycles();
     test_integrated_tow_conflict_and_fallback();

@@ -166,6 +166,14 @@ static_assert(static_cast<uint32_t>(SkipReason::Cycle) == DT_MOD_SKIP_CYCLE);
 static_assert(static_cast<uint32_t>(SkipReason::InitFailed) == DT_MOD_SKIP_INIT_FAILED);
 static_assert(static_cast<uint32_t>(SkipReason::MissingProvider) == DT_MOD_SKIP_MISSING_PROVIDER);
 
+constexpr size_t kMaxVersionedRequires = 16;
+constexpr size_t kVersionedModIdCapacity = 49;
+
+struct RequiredModVersion {
+    char id[kVersionedModIdCapacity];
+    uint64_t minimum;
+};
+
 struct DiscoveredPlugin {
     char id[64];
     char name[96];
@@ -188,6 +196,9 @@ struct DiscoveredPlugin {
     char skip_detail[96];     // Conflicting/missing mod id, missing provider DLL, or init error detail
     MultiplayerScope mp_scope;
     char mp_note[128];
+    uint64_t package_version;
+    size_t requires_version_count;
+    RequiredModVersion requires_versions[kMaxVersionedRequires];
 };
 
 inline size_t cstr_len(const char* s) {
@@ -352,18 +363,66 @@ inline bool is_json_delim(char c) {
     return c == '\0' || is_json_ws(c) || c == ',' || c == '}' || c == ']';
 }
 
+inline bool read_json_ascii_string(const char*& cursor, char* out, size_t capacity) {
+    if (*cursor != '"' || capacity == 0)
+        return false;
+    ++cursor;
+    size_t length = 0;
+    while (*cursor && *cursor != '"') {
+        unsigned value = static_cast<unsigned char>(*cursor++);
+        if (value == '\\') {
+            const char escape = *cursor;
+            if (!escape)
+                return false;
+            ++cursor;
+            if (escape == 'u') {
+                value = 0;
+                for (size_t digit = 0; digit < 4; ++digit) {
+                    const char hex = to_lower(*cursor);
+                    if (hex >= '0' && hex <= '9')
+                        value = value * 16u + static_cast<unsigned>(hex - '0');
+                    else if (hex >= 'a' && hex <= 'f')
+                        value = value * 16u + static_cast<unsigned>(hex - 'a' + 10);
+                    else
+                        return false;
+                    ++cursor;
+                }
+            } else if (escape == '"' || escape == '\\' || escape == '/') {
+                value = static_cast<unsigned char>(escape);
+            } else {
+                return false;
+            }
+        }
+        if (value < 32u || value > 126u || length + 1u >= capacity)
+            return false;
+        out[length++] = static_cast<char>(value);
+    }
+    if (*cursor != '"')
+        return false;
+    ++cursor;
+    out[length] = '\0';
+    return true;
+}
+
 /* Depth- and string-aware JSON object member lookup.
  * Searches ONLY direct keys of the JSON object beginning at `obj_start` (which may have
- * leading whitespace before '{'). Skips nested objects, arrays, and string values cleanly. */
-inline const char* find_json_member(const char* obj_start, const char* key) {
-    if (!obj_start || !key || !key[0])
+ * leading whitespace before '{'). In unique mode, also recognizes decoded ASCII keys. */
+inline const char* find_json_member(const char* obj_start, const char* key, bool* unique = nullptr) {
+    if (unique)
+        *unique = true;
+    const auto invalid = [&]() -> const char* {
+        if (unique)
+            *unique = false;
         return nullptr;
+    };
+    if (!obj_start || !key || !key[0])
+        return invalid();
     const size_t klen = cstr_len(key);
     const char* p = obj_start;
     while (is_json_ws(*p))
         ++p;
     if (*p != '{')
-        return nullptr;
+        return invalid();
     ++p;
 
     auto skip_ws = [&]() {
@@ -415,34 +474,59 @@ inline const char* find_json_member(const char* obj_start, const char* key) {
             }
             return false;
         }
+        const char* start = p;
         while (*p && !is_json_delim(*p))
             ++p;
-        return true;
+        return !unique || p != start;
     };
 
+    const char* found = nullptr;
     for (;;) {
         skip_ws();
-        if (*p == '}' || *p == '\0')
-            return nullptr;
+        if (*p == '}')
+            return found;
+        if (*p == '\0')
+            return invalid();
         if (*p == ',') {
             ++p;
             continue;
         }
         if (*p != '"')
-            return nullptr;
+            return invalid();
         const char* kstart = p + 1;
         if (!skip_string())
-            return nullptr;
+            return invalid();
         const size_t actual_klen = static_cast<size_t>((p - 1) - kstart);
         skip_ws();
         if (*p != ':')
-            return nullptr;
+            return invalid();
         ++p;
         skip_ws();
-        if (actual_klen == klen && bytes_equal(kstart, key, klen))
-            return p;
+        bool matches = actual_klen == klen && bytes_equal(kstart, key, klen);
+        if (unique && !matches) {
+            char decoded[32];
+            const char* start = kstart - 1;
+            matches = read_json_ascii_string(start, decoded, sizeof(decoded)) && cstr_eq(decoded, key);
+        }
+        if (matches) {
+            if (!unique)
+                return p;
+            if (found)
+                return invalid();
+            found = p;
+        }
         if (!skip_value())
-            return nullptr;
+            return invalid();
+        if (unique) {
+            skip_ws();
+            if (*p == '}')
+                return found;
+            if (*p++ != ',')
+                return invalid();
+            skip_ws();
+            if (*p != '"')
+                return invalid();
+        }
     }
 }
 
@@ -883,6 +967,126 @@ inline void populate_mod_status(const DiscoveredPlugin& plugin, DtModStatus& out
     out.conflicts_csv = plugin.conflicts_csv;
 }
 
+// Encode three 16-bit numeric components in order. Zero is reserved for unknown.
+inline uint64_t parse_mod_package_version(const char* value) {
+    uint64_t packed = 0;
+    for (unsigned component = 0; component < 3; ++component) {
+        if (*value < '0' || *value > '9' || (*value == '0' && value[1] >= '0' && value[1] <= '9'))
+            return 0;
+        uint32_t number = 0;
+        do {
+            number = number * 10u + static_cast<uint32_t>(*value++ - '0');
+            if (number > 65535u)
+                return 0;
+        } while (*value >= '0' && *value <= '9');
+        packed = (packed << 16u) | number;
+        if (component == 2)
+            return *value == '\0' ? packed + 1u : 0u;
+        if (*value++ != '.')
+            return 0;
+    }
+    return 0;
+}
+
+inline bool valid_versioned_mod_id(const char* id) {
+    if (!id[0] || id[0] == '-' || id[0] == '_')
+        return false;
+    for (size_t n = 0; id[n]; ++n) {
+        const char c = id[n];
+        if (n + 1 >= kVersionedModIdCapacity
+                || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+inline void skip_json_space(const char*& value) {
+    while (is_json_ws(*value))
+        ++value;
+}
+
+inline bool normalize_versioned_requires(const char* requires_value, DiscoveredPlugin& out) {
+    if (!requires_value || *requires_value != '[')
+        return false;
+    ++requires_value;
+    out.requires_list[0] = '\0';
+    skip_json_space(requires_value);
+    if (*requires_value == ']')
+        return true;
+    do {
+        skip_json_space(requires_value);
+        char id[kVersionedModIdCapacity];
+        if (!read_json_ascii_string(requires_value, id, sizeof(id)) || !valid_versioned_mod_id(id))
+            return false;
+        if (!cstr_eq(id, out.id) && !json_array_contains_string(out.requires_list, id)) {
+            if ((out.requires_list[0] && !cstr_append(out.requires_list, sizeof(out.requires_list), ","))
+                    || !cstr_append(out.requires_list, sizeof(out.requires_list), "\"")
+                    || !cstr_append(out.requires_list, sizeof(out.requires_list), id)
+                    || !cstr_append(out.requires_list, sizeof(out.requires_list), "\""))
+                return false;
+        }
+        skip_json_space(requires_value);
+        if (*requires_value == ']')
+            return true;
+    } while (*requires_value++ == ',');
+    return false;
+}
+
+inline bool parse_package_requirements(const char* json_text, DiscoveredPlugin& out) {
+    bool unique = true;
+    const char* version = find_json_member(json_text, "version", &unique);
+    if (!unique)
+        return false;
+    char text[18];
+    if (version && read_json_ascii_string(version, text, sizeof(text)))
+        out.package_version = parse_mod_package_version(text);
+
+    const char* floors = find_json_member(json_text, "requires_versions", &unique);
+    if (!unique)
+        return false;
+    if (!floors)
+        return true;
+    const char* schema = find_json_member(json_text, "schema", &unique);
+    if (!unique || !schema || schema[0] != '2' || !is_json_delim(schema[1]))
+        return false;
+    if (*floors++ != '{')
+        return false;
+    skip_json_space(floors);
+    const char* requires_value = find_json_member(json_text, "requires", &unique);
+    if (!unique || (requires_value && !normalize_versioned_requires(requires_value, out)))
+        return false;
+    if (*floors == '}')
+        return true;
+    do {
+        if (out.requires_version_count == kMaxVersionedRequires)
+            return false;
+        skip_json_space(floors);
+        auto& requirement = out.requires_versions[out.requires_version_count];
+        if (!read_json_ascii_string(floors, requirement.id, sizeof(requirement.id))
+                || !valid_versioned_mod_id(requirement.id)
+                || !json_array_contains_string(out.requires_list, requirement.id))
+            return false;
+        for (size_t i = 0; i < out.requires_version_count; ++i) {
+            if (cstr_eq(out.requires_versions[i].id, requirement.id))
+                return false;
+        }
+        skip_json_space(floors);
+        if (*floors++ != ':')
+            return false;
+        skip_json_space(floors);
+        if (!read_json_ascii_string(floors, text, sizeof(text)))
+            return false;
+        requirement.minimum = parse_mod_package_version(text);
+        if (!requirement.minimum)
+            return false;
+        ++out.requires_version_count;
+        skip_json_space(floors);
+        if (*floors == '}')
+            return true;
+    } while (*floors++ == ',');
+    return false;
+}
+
 /* Parse a discovered plugin's mod.json into `out`. Returns false if not a native plugin
  * (e.g. shader pack with no plugin.dll) or if manifest fields are invalid/truncated. */
 inline bool parse_plugin_manifest(
@@ -915,6 +1119,8 @@ inline bool parse_plugin_manifest(
         out.allow_unknown_build = allow_unk;
     extract_json_array_raw_in(json_text, "conflicts", out.conflicts, sizeof(out.conflicts));
     extract_json_array_raw_in(json_text, "requires", out.requires_list, sizeof(out.requires_list));
+    if (!parse_package_requirements(json_text, out))
+        return false;
     extract_json_array_raw_in(json_text, "recommended", out.recommended_list, sizeof(out.recommended_list));
     char after_list[256]{};
     if (extract_json_array_raw_in(json_text, "after", after_list, sizeof(after_list)) && after_list[0]) {
@@ -1073,7 +1279,47 @@ inline bool plugins_conflict(const DiscoveredPlugin& a, const DiscoveredPlugin& 
     return conflicts_with(a, b.id) || conflicts_with(b, a.id);
 }
 
-/* Check whether all IDs in `plugin.requires_list` are present in `flags[k] != 0`.
+inline uint64_t required_package_version(const DiscoveredPlugin& plugin, const char* id) {
+    for (size_t i = 0; i < plugin.requires_version_count; ++i) {
+        if (cstr_eq(plugin.requires_versions[i].id, id))
+            return plugin.requires_versions[i].minimum;
+    }
+    return 0;
+}
+
+inline bool meets_package_version(const DiscoveredPlugin& plugin, const DiscoveredPlugin& provider) {
+    return provider.package_version >= required_package_version(plugin, provider.id);
+}
+
+inline void append_package_version(char* out, size_t cap, uint64_t version) {
+    if (!version) {
+        cstr_append(out, cap, "unknown version");
+        return;
+    }
+    --version;
+    cstr_append_u32(out, cap, static_cast<uint32_t>(version >> 32u));
+    cstr_append(out, cap, ".");
+    cstr_append_u32(out, cap, static_cast<uint32_t>((version >> 16u) & 0xffffu));
+    cstr_append(out, cap, ".");
+    cstr_append_u32(out, cap, static_cast<uint32_t>(version & 0xffffu));
+}
+
+inline void append_requirement_version(
+    char* out, size_t cap, const DiscoveredPlugin& plugin, const char* id, const DiscoveredPlugin* provider
+) {
+    const uint64_t minimum = required_package_version(plugin, id);
+    if (!cap || !minimum)
+        return;
+    cstr_append(out, cap, " >= ");
+    append_package_version(out, cap, minimum);
+    if (provider && provider->package_version < minimum) {
+        cstr_append(out, cap, " (installed: ");
+        append_package_version(out, cap, provider->package_version);
+        cstr_append(out, cap, ")");
+    }
+}
+
+/* Require enabled providers for all IDs in `plugin.requires_list`, with declared version floors.
  * Rejects malformed or oversized (>63 byte) dependency tokens fail-closed. */
 inline bool requires_satisfied_against(
     const DiscoveredPlugin& plugin,
@@ -1108,7 +1354,7 @@ inline bool requires_satisfied_against(
         bool found = false;
         for (size_t k = 0; k < count; ++k) {
             const bool is_on = flags ? (flags[k] != 0) : mods[k].enabled;
-            if (is_on && cstr_eq(mods[k].id, dep)) {
+            if (is_on && cstr_eq(mods[k].id, dep) && meets_package_version(plugin, mods[k])) {
                 found = true;
                 break;
             }
@@ -1167,16 +1413,17 @@ inline uint32_t validate_mod_choices_ex(
             if (detail_out && detail_cap) {
                 append_plugin_label(detail_out, detail_cap, mods[i]);
                 cstr_append(detail_out, detail_cap, " requires ");
-                bool named = false;
+                const DiscoveredPlugin* installed = nullptr;
                 for (size_t k = 0; k < count; ++k) {
                     if (cstr_eq(mods[k].id, missing)) {
                         append_plugin_label(detail_out, detail_cap, mods[k]);
-                        named = true;
+                        installed = &mods[k];
                         break;
                     }
                 }
-                if (!named)
+                if (!installed)
                     cstr_append(detail_out, detail_cap, missing[0] ? missing : "<unknown>");
+                append_requirement_version(detail_out, detail_cap, mods[i], missing, installed);
                 cstr_append(detail_out, detail_cap, ".");
             }
             return DT_MOD_ERR_MISSING_REQUIREMENT;
@@ -2013,6 +2260,16 @@ inline size_t plan_plugin_load_order(
                 eligible[i] = 0u;
                 mods[i].skip_reason = SkipReason::MissingRequirement;
                 cstr_copy(mods[i].skip_detail, sizeof(mods[i].skip_detail), missing);
+                const DiscoveredPlugin* installed = nullptr;
+                for (size_t k = 0; k < count; ++k) {
+                    if (cstr_eq(mods[k].id, missing)) {
+                        installed = &mods[k];
+                        break;
+                    }
+                }
+                append_requirement_version(
+                    mods[i].skip_detail, sizeof(mods[i].skip_detail), mods[i], missing, installed
+                );
                 changed = true;
             }
         }
@@ -2736,12 +2993,12 @@ inline uint8_t analyze_mod_draft_issue(
         for (size_t b = 0; b < len; ++b)
             dep[b] = start[b];
         dep[len] = '\0';
-        bool installed = false;
+        const DiscoveredPlugin* installed = nullptr;
         bool satisfied = false;
         for (size_t k = 0; k < count; ++k) {
             if (cstr_eq(mods[k].id, dep)) {
-                installed = true;
-                satisfied = (draft[k] != 0u);
+                installed = &mods[k];
+                satisfied = draft[k] != 0u && meets_package_version(mods[idx], mods[k]);
                 break;
             }
         }
@@ -2755,6 +3012,7 @@ inline uint8_t analyze_mod_draft_issue(
             }
             if (out && out_cap) {
                 cstr_append(out, out_cap, dep);
+                append_requirement_version(out, out_cap, mods[idx], dep, installed);
                 if (!installed)
                     cstr_append(out, out_cap, " (not installed)");
             }
@@ -2791,7 +3049,7 @@ inline bool has_missing_installed_dependency(
                 dep[b] = start[b];
             dep[len] = '\0';
             for (size_t k = 0; k < count; ++k) {
-                if (cstr_eq(mods[k].id, dep) && !draft[k])
+                if (cstr_eq(mods[k].id, dep) && !draft[k] && meets_package_version(mods[i], mods[k]))
                     return true;
             }
         }
@@ -2882,7 +3140,20 @@ inline FixDepsResult resolve_missing_dependencies(
                         append_plugin_label(detail_out, detail_cap, mods[i]);
                         cstr_append(detail_out, detail_cap, " requires '");
                         cstr_append(detail_out, detail_cap, dep);
-                        cstr_append(detail_out, detail_cap, "' (not installed).");
+                        cstr_append(detail_out, detail_cap, "'");
+                        append_requirement_version(detail_out, detail_cap, mods[i], dep, nullptr);
+                        cstr_append(detail_out, detail_cap, " (not installed).");
+                    }
+                    return {FixDepsStatus::MissingUninstalled, 0u};
+                }
+                if (!meets_package_version(mods[i], mods[found_idx])) {
+                    if (detail_out && detail_cap) {
+                        cstr_copy(detail_out, detail_cap, "Cannot auto-fix: ");
+                        append_plugin_label(detail_out, detail_cap, mods[i]);
+                        cstr_append(detail_out, detail_cap, " requires ");
+                        append_plugin_label(detail_out, detail_cap, mods[found_idx]);
+                        append_requirement_version(detail_out, detail_cap, mods[i], dep, &mods[found_idx]);
+                        cstr_append(detail_out, detail_cap, ".");
                     }
                     return {FixDepsStatus::MissingUninstalled, 0u};
                 }
