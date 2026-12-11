@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import queue
 import sys
 import threading
 
@@ -142,6 +143,7 @@ import steam
 from verify import verify_win64_dll
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS, STYLE
 from ui_pack_qt import (
+    ALL_IN_ONE_BUNDLE_URL,
     PACK_ZIP_SUFFIX,
     PRESET_FILE_SUFFIX,
     SHARE_CODE_PREFIX,
@@ -151,6 +153,7 @@ from ui_pack_qt import (
     PackImportResult,
     PackInspection,
     ShareCodeInputDialog,
+    _open_external_url,
     apply_pack_import,
     canonical_mp_scope,
     default_pack_filename,
@@ -2220,6 +2223,7 @@ class Window(QMainWindow):
         self.loader_dir = loader_dir
         self._initializing = True
         self._closing = False
+        self._update_preview_worker: threading.Thread | None = None
         self._refresh_generation = 0
         self._inspect_in_flight = False
         self._initial_refresh_pending = bool(defer_initial_refresh)
@@ -2448,7 +2452,13 @@ class Window(QMainWindow):
         self.remove_library_action.setEnabled(False)
         library_menu.addAction("Archived Mods…", self.on_archived_mods)
         self.library_btn.setMenu(library_menu)
-        sl.addWidget(self.library_btn)
+        self.update_btn = QPushButton("Update…", objectName="compactBtn")
+        self.update_btn.setToolTip("Preview updates from a ZIP or folder.")
+        self.update_btn.clicked.connect(self.on_update_preview)
+        library_row = QHBoxLayout()
+        library_row.addWidget(self.library_btn, 1)
+        library_row.addWidget(self.update_btn, 1)
+        sl.addLayout(library_row)
         splitter.addWidget(self.sidebar)
 
         # Right Pane: Clean 2-Zone Vertical Split (Top = Mod Inspector, Bottom = Always-Visible Steam Setup & Log)
@@ -4694,6 +4704,99 @@ class Window(QMainWindow):
         message = f"Restored {restored.name} v{restored.version}. It is unchecked."
         self.append_log(message)
         self._set_status_msg(message, "info")
+
+    def on_update_preview(self) -> None:
+        if self._update_preview_worker is not None and self._update_preview_worker.is_alive():
+            self._set_status_msg("The previous update scan is still finishing.", "info")
+            return
+        from updates import default_downloads_dir, preview_updates
+
+        downloads = default_downloads_dir()
+        initial_dir = str(downloads if downloads.is_dir() else Path.home())
+        game_dir = self._active_game_dir()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Update Preview")
+        dialog.resize(700, 460)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Read-only comparison of available updates."))
+        source_row = QHBoxLayout()
+        layout.addLayout(source_row)
+
+        report_box = QPlainTextEdit()
+        report_box.setObjectName("updatePreviewReport")
+        report_box.setReadOnly(True)
+        report_box.setFont(_fixed_font(self.font(), 9))
+        report_box.setPlaceholderText("Choose a ZIP or folder, or scan Downloads.")
+        layout.addWidget(report_box, 1)
+
+        replies: queue.SimpleQueue[str] = queue.SimpleQueue()
+        poll = QTimer(dialog)
+        choices: list[QPushButton] = []
+
+        def finish_preview() -> None:
+            try:
+                report = replies.get_nowait()
+            except queue.Empty:
+                return
+            poll.stop()
+            report_box.setPlainText(report)
+            for button in choices:
+                button.setEnabled(True)
+
+        poll.timeout.connect(finish_preview)
+
+        def start_preview(source: Path) -> None:
+            for button in choices:
+                button.setEnabled(False)
+            report_box.setPlainText("Checking update source…")
+
+            def worker() -> None:
+                try:
+                    report = preview_updates(source, self.kit_dir, self.data_dir, self.loader_dir, game_dir)
+                except Exception as err:
+                    report = f"Update preview failed.\n\n{err}"
+                replies.put(report)
+
+            self._update_preview_worker = threading.Thread(target=worker, name="dt-update-preview-qt", daemon=True)
+            self._update_preview_worker.start()
+            poll.start(30)
+
+        def choose_zip() -> None:
+            path, _ = QFileDialog.getOpenFileName(dialog, "Choose an Update ZIP", initial_dir, "ZIP archives (*.zip)")
+            if path:
+                start_preview(Path(path))
+
+        def choose_folder() -> None:
+            path = QFileDialog.getExistingDirectory(dialog, "Choose an Update Folder", initial_dir)
+            if path:
+                start_preview(Path(path))
+
+        for label, action in (
+            ("Choose ZIP…", choose_zip),
+            ("Choose Folder…", choose_folder),
+            ("Scan Downloads", lambda: start_preview(downloads)),
+        ):
+            button = QPushButton(label)
+            button.setAutoDefault(False)
+            button.clicked.connect(action)
+            source_row.addWidget(button)
+            choices.append(button)
+        source_row.addStretch(1)
+
+        footer = QHBoxLayout()
+        download = QPushButton("Official All-in-One Bundle…")
+        download.setAutoDefault(False)
+        download.clicked.connect(lambda: _open_external_url(ALL_IN_ONE_BUNDLE_URL))
+        footer.addWidget(download)
+        footer.addStretch(1)
+        close = QPushButton("Close")
+        close.setAutoDefault(False)
+        close.clicked.connect(dialog.reject)
+        footer.addWidget(close)
+        layout.addLayout(footer)
+        dialog.exec()
+        poll.stop()
+        dialog.deleteLater()
 
     def on_check_compatibility(self) -> None:
         try:

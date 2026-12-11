@@ -8,8 +8,10 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import zipfile
 import zlib
 
@@ -156,6 +158,54 @@ class TestQtUI(unittest.TestCase):
         with patch("steam.discover", return_value=[game_dir] if game_dir else []):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
+
+    def test_qt_update_preview_sources_and_explicit_link(self):
+        import ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, _ = _make_steam_fixture(root, b"UPDATE_EXE")
+            data = root / "data"
+            archive, folder, downloads = (root / name for name in ("update.zip", "folder", "Downloads"))
+            long_report = "\n".join(f"Update row {n}" for n in range(310))
+            backend = SimpleNamespace(
+                default_downloads_dir=lambda: downloads,
+                preview_updates=Mock(side_effect=[long_report, ValueError("No update files found"), "Downloads checked"]),
+            )
+            win = self._new_window(kit, data, game)
+
+            def drive_dialog(dialog):
+                report = dialog.findChild(ui.QPlainTextEdit, "updatePreviewReport")
+                buttons = {button.text(): button for button in dialog.findChildren(ui.QPushButton)}
+                backend.preview_updates.assert_not_called()
+                open_url.assert_not_called()
+                for label, expected in (
+                    ("Choose ZIP…", long_report),
+                    ("Choose Folder…", "Update preview failed.\n\nNo update files found"),
+                    ("Scan Downloads", "Downloads checked"),
+                ):
+                    buttons[label].click()
+                    deadline = time.monotonic() + 2
+                    while not buttons[label].isEnabled() and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.005)
+                    self.assertEqual(report.toPlainText(), expected)
+                    open_url.assert_not_called()
+                buttons["Official All-in-One Bundle…"].click()
+
+            try:
+                with patch.dict(sys.modules, {"updates": backend}), \
+                     patch.object(ui.QFileDialog, "getOpenFileName", return_value=(str(archive), "")), \
+                     patch.object(ui.QFileDialog, "getExistingDirectory", return_value=str(folder)), \
+                     patch.object(ui, "_open_external_url", return_value=True) as open_url, \
+                     patch.object(ui.QDialog, "exec", new=drive_dialog):
+                    win.update_btn.click()
+                self.assertEqual(backend.preview_updates.call_args_list, [
+                    call(source, kit, data, LOADER_DIR, game) for source in (archive, folder, downloads)
+                ])
+                open_url.assert_called_once_with(ui.ALL_IN_ONE_BUNDLE_URL)
+            finally:
+                win.close()
 
     def test_qt_compatibility_preview_and_subset_confirmation(self):
         import ui
@@ -1365,6 +1415,61 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_update_preview_sources_and_explicit_link(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            window = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, _ = _make_steam_fixture(root, b"UPDATE_EXE")
+            data = root / "data"
+            archive, folder, downloads = (root / name for name in ("update.zip", "folder", "Downloads"))
+            long_report = "\n".join(f"Update row {n}" for n in range(310))
+            backend = SimpleNamespace(
+                default_downloads_dir=lambda: downloads,
+                preview_updates=Mock(side_effect=[long_report, ValueError("No update files found"), "Downloads checked"]),
+            )
+            with patch("steam.discover", return_value=[game]):
+                app = ui_tk.TkLoaderApp(window, kit, data, LOADER_DIR)
+
+            def drive_dialog(dialog):
+                controls = [item for row in dialog.winfo_children() for item in row.winfo_children()]
+                report = next(item for item in controls if item.winfo_name() == "update_preview_report")
+                buttons = {item["text"]: item for item in controls if isinstance(item, ui_tk.ttk.Button)}
+                backend.preview_updates.assert_not_called()
+                open_url.assert_not_called()
+                for label, expected in (
+                    ("Choose ZIP…", long_report),
+                    ("Choose Folder…", "Update preview failed.\n\nNo update files found"),
+                    ("Scan Downloads", "Downloads checked"),
+                ):
+                    buttons[label].invoke()
+                    deadline = time.monotonic() + 2
+                    while str(buttons[label]["state"]) == "disabled" and time.monotonic() < deadline:
+                        window.update()
+                        time.sleep(0.005)
+                    self.assertEqual(report.get("1.0", "end-1c"), expected)
+                    open_url.assert_not_called()
+                buttons["Official All-in-One Bundle…"].invoke()
+                buttons["Close"].invoke()
+
+            with patch.dict(sys.modules, {"updates": backend}), \
+                 patch.object(ui_tk.filedialog, "askopenfilename", return_value=str(archive)), \
+                 patch.object(ui_tk.filedialog, "askdirectory", return_value=str(folder)), \
+                 patch.object(ui_tk, "_open_external_url", return_value=True) as open_url, \
+                 patch.object(window, "wait_window", side_effect=drive_dialog):
+                app._update_btn.invoke()
+            self.assertEqual(backend.preview_updates.call_args_list, [
+                call(source, kit, data, LOADER_DIR, game) for source in (archive, folder, downloads)
+            ])
+            open_url.assert_called_once_with(ui_tk.ALL_IN_ONE_BUNDLE_URL)
+
     def test_tk_compatibility_preview_and_subset_confirmation(self):
         import tkinter as tk
         import ui_tk

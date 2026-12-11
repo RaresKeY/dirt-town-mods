@@ -108,9 +108,11 @@ import steam
 from verify import verify_win64_dll
 from theme import KIND_BADGE_COLORS, MP_BADGE_COLORS, MP_SUMMARY_COLORS
 from ui_pack_tk import (
+    ALL_IN_ONE_BUNDLE_URL,
     TkPackExportDialog,
     TkPackImportPreviewDialog,
     TkShareCodeDialog,
+    _open_external_url,
 )
 try:
     import win_dnd
@@ -1826,6 +1828,7 @@ class TkLoaderApp:
         self._initializing = True
         self._updating_profile_var = False
         self._closing = False
+        self._update_preview_worker: threading.Thread | None = None
         self._refresh_generation = 0
         self._inspect_in_flight = False
         self._initial_refresh_pending = bool(defer_initial_refresh)
@@ -2064,8 +2067,10 @@ class TkLoaderApp:
         )
         self._import_btn.pack(fill="x")
 
+        library_row = tk.Frame(left, bg=BG)
+        library_row.pack(fill="x", pady=(4, 0))
         self._library_btn = tk.Menubutton(
-            left, text="Library…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            library_row, text="Library…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
             padx=10, pady=4, cursor="hand2", direction="below",
         )
@@ -2078,7 +2083,13 @@ class TkLoaderApp:
         )
         self._library_menu.add_command(label="Archived Mods…", command=self.on_archived_mods)
         self._library_btn.configure(menu=self._library_menu)
-        self._library_btn.pack(fill="x", pady=(4, 0))
+        self._library_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._update_btn = tk.Button(
+            library_row, text="Update…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=4, cursor="hand2", command=self.on_update_preview,
+        )
+        self._update_btn.pack(side="right", fill="x", expand=True)
 
         tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
 
@@ -4396,6 +4407,115 @@ class TkLoaderApp:
         if not code:
             return
         self.open_pack_import(code)
+
+    def on_update_preview(self) -> None:
+        if self._update_preview_worker is not None and self._update_preview_worker.is_alive():
+            self._set_status_msg("The previous update scan is still finishing.", "info")
+            return
+        from updates import default_downloads_dir, preview_updates
+
+        downloads = default_downloads_dir()
+        initial_dir = str(downloads if downloads.is_dir() else Path.home())
+        game_dir = self._active_game_dir()
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Update Preview")
+        dialog.transient(self.root)
+        dialog.configure(bg=BG, padx=14, pady=12)
+        dialog.geometry("700x460")
+        dialog.minsize(420, 300)
+        tk.Label(
+            dialog, text="Read-only comparison of available updates.",
+            bg=BG, fg=FG, font=(UI_FONT, 9), anchor="w",
+        ).pack(fill="x")
+        source_row = tk.Frame(dialog, bg=BG)
+        source_row.pack(fill="x", pady=(8, 8))
+
+        report_frame = tk.Frame(dialog, bg=BG)
+        report_frame.pack(fill="both", expand=True)
+        report_box = tk.Text(
+            report_frame, name="update_preview_report", wrap="word", padx=8, pady=6,
+            font=(MONO_FONT, 9), bg=FIELD, fg=FG, relief="flat", highlightthickness=1, highlightbackground=BORDER,
+        )
+        scroll = ttk.Scrollbar(report_frame, orient="vertical", command=report_box.yview)
+        report_box.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        report_box.pack(side="left", fill="both", expand=True)
+
+        def show_report(text: str) -> None:
+            report_box.configure(state="normal")
+            report_box.delete("1.0", "end")
+            report_box.insert("1.0", text)
+            report_box.configure(state="disabled")
+            report_box.see("1.0")
+
+        show_report("Choose a ZIP or folder, or scan Downloads.")
+        replies: queue.SimpleQueue[str] = queue.SimpleQueue()
+        choices: list[ttk.Button] = []
+        poll_id: str | None = None
+
+        def finish_preview() -> None:
+            nonlocal poll_id
+            poll_id = None
+            try:
+                report = replies.get_nowait()
+            except queue.Empty:
+                poll_id = self.root.after(30, finish_preview)
+                return
+            show_report(report)
+            for button in choices:
+                button.configure(state="normal")
+
+        def start_preview(source: Path) -> None:
+            nonlocal poll_id
+            for button in choices:
+                button.configure(state="disabled")
+            show_report("Checking update source…")
+
+            def worker() -> None:
+                try:
+                    report = preview_updates(source, self.kit_dir, self.data_dir, self.loader_dir, game_dir)
+                except Exception as err:
+                    report = f"Update preview failed.\n\n{err}"
+                replies.put(report)
+
+            self._update_preview_worker = threading.Thread(target=worker, name="dt-update-preview-tk", daemon=True)
+            self._update_preview_worker.start()
+            poll_id = self.root.after(30, finish_preview)
+
+        def choose_zip() -> None:
+            path = filedialog.askopenfilename(
+                parent=dialog, title="Choose an Update ZIP", initialdir=initial_dir, filetypes=[("ZIP archives", "*.zip")],
+            )
+            if path:
+                start_preview(Path(path))
+
+        def choose_folder() -> None:
+            path = filedialog.askdirectory(parent=dialog, title="Choose an Update Folder", initialdir=initial_dir)
+            if path:
+                start_preview(Path(path))
+
+        for label, action in (
+            ("Choose ZIP…", choose_zip),
+            ("Choose Folder…", choose_folder),
+            ("Scan Downloads", lambda: start_preview(downloads)),
+        ):
+            button = ttk.Button(source_row, text=label, command=action)
+            button.pack(side="left", padx=(0, 6))
+            choices.append(button)
+
+        footer = tk.Frame(dialog, bg=BG)
+        footer.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            footer, text="Official All-in-One Bundle…", command=lambda: _open_external_url(ALL_IN_ONE_BUNDLE_URL),
+        ).pack(side="left")
+        ttk.Button(footer, text="Close", command=dialog.destroy).pack(side="right")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        try:
+            self.root.wait_window(dialog)
+        finally:
+            if poll_id is not None and not self._closing:
+                self.root.after_cancel(poll_id)
 
     def on_check_compatibility(self) -> None:
         try:
