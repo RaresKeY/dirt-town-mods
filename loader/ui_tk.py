@@ -96,6 +96,7 @@ from core import (
 )
 import library
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
+from provider_paths import load_provider_choices, save_provider_choices
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 try:
     import packs
@@ -1871,6 +1872,9 @@ class TkLoaderApp:
         self._profile_revision_error: str | None = None
         self.mod_check_vars: dict[str, tk.BooleanVar] = {}
         self.provider_vars: dict[str, tk.StringVar] = {}
+        self._provider_values: dict[str, str] = {}
+        self._provider_drafts: dict[str, str] = {}
+        self._provider_warnings: dict[str, tk.Label] = {}
         self.overlay_order: list[str] = load_overlay_order(self.data_dir)
         self._selected_mod_id: str | None = None
         self._last_status: GameStatus | None = None
@@ -3635,45 +3639,97 @@ class TkLoaderApp:
         return profile_ids
 
     def rebuild_providers(self) -> None:
+        for provider_id, var in self.provider_vars.items():
+            value = var.get().strip()
+            if value != self._provider_values.get(provider_id):
+                self._provider_drafts[provider_id] = value
+            else:
+                self._provider_drafts.pop(provider_id, None)
+        self.provider_vars.clear()
+        self._provider_values.clear()
+        self._provider_warnings.clear()
         for child in self.provider_frame.winfo_children():
             child.destroy()
-        self.provider_vars.clear()
 
         seen: dict[str, ProviderSpec] = {}
         for mod in self.enabled_mods():
             for spec in mod.providers:
                 seen[spec.id] = spec
-        for spec in seen.values():
-            var = tk.StringVar(value=self.prefs.get(f"provider:{spec.id}", ""))
-            row = tk.Frame(self.provider_frame, bg=INSTALL_BG)
-            row.pack(fill="x", pady=2)
+        choices = load_provider_choices(self.data_dir, seen) if seen else {}
+        for provider_id, spec in seen.items():
+            choice = choices[provider_id]
+            value = self._provider_drafts.get(provider_id, choice.value)
+            var = tk.StringVar(master=self.root, value=value)
+            self.provider_vars[provider_id] = var
+            self._provider_values[provider_id] = choice.value
+
+            group = tk.Frame(self.provider_frame, bg=INSTALL_BG)
+            group.pack(fill="x", pady=2)
+            row = tk.Frame(group, bg=INSTALL_BG)
+            row.pack(fill="x")
             tk.Label(
                 row, text=spec.filename, bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9),
                 width=14, anchor="w",
             ).pack(side="left")
-            tk.Entry(
+            entry = tk.Entry(
                 row, textvariable=var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
                 highlightbackground=BORDER, highlightthickness=1, relief="flat",
-            ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=4)
-
-            def make_pick(target_var: tk.StringVar, pid: str, fname: str):
-                def _pick():
-                    sel = filedialog.askopenfilename(title=f"Select {fname}", filetypes=[("DLL files", "*.dll")])
-                    if sel:
-                        target_var.set(sel)
-                        self.prefs[f"provider:{pid}"] = sel
-                        self._save_prefs()
-                return _pick
-
+            )
+            entry.pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=4)
+            entry.bind("<FocusOut>", lambda _event, pid=provider_id, field=var: self._commit_provider_field(pid, field))
+            entry.bind("<Return>", lambda _event, pid=provider_id, field=var: self._commit_provider_field(pid, field))
             tk.Button(
                 row, text="Browse", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
                 font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
                 padx=10, pady=3, cursor="hand2",
-                command=make_pick(var, spec.id, spec.filename),
+                command=lambda provider=spec: self._browse_provider(provider),
             ).pack(side="left")
-            self.provider_vars[spec.id] = var
+            self._provider_warnings[provider_id] = tk.Label(
+                group, bg=INSTALL_BG, fg=WARN, font=(UI_FONT, 8), anchor="w", justify="left", wraplength=380,
+            )
+            self._show_provider_warning(provider_id, choice.warning)
         if not self._initializing:
             self.refresh_state()
+
+    def _show_provider_warning(self, provider_id: str, warning: str) -> None:
+        label = self._provider_warnings[provider_id]
+        label.configure(text=warning)
+        if warning:
+            label.pack(fill="x", pady=(2, 0))
+        else:
+            label.pack_forget()
+
+    def _browse_provider(self, spec: ProviderSpec) -> None:
+        selected = filedialog.askopenfilename(
+            parent=self.root, title=f"Select {spec.filename}", filetypes=[("DLL files", "*.dll")],
+        )
+        if selected and (var := self.provider_vars.get(spec.id)) is not None:
+            var.set(selected)
+            # Browsing is explicit even when the chosen file matches stale text in this window.
+            self._provider_values.pop(spec.id, None)
+            self._commit_provider_field(spec.id, var)
+
+    def _commit_provider_field(self, provider_id: str, var: tk.StringVar) -> None:
+        if self._closing or self.provider_vars.get(provider_id) is not var:
+            return
+        value = var.get().strip()
+        if value != self._provider_values.get(provider_id) and self._persist_provider_choices({provider_id: value}):
+            self._show_provider_warning(provider_id, "")
+
+    def _persist_provider_choices(self, changes: dict[str, str], *, legacy: dict[str, str] | None = None) -> bool:
+        if not (changes or legacy):
+            return True
+        try:
+            save_provider_choices(self.data_dir, changes, legacy=legacy or {})
+        except (OSError, ValueError) as error:
+            message = f"Could not save provider selections. {error}"
+            self.append_log(message)
+            self._set_status_msg(message, "warning")
+            return False
+        self._provider_values.update(changes)
+        for provider_id in changes:
+            self._provider_drafts.pop(provider_id, None)
+        return True
 
     def create_config_dialog(self) -> TkConfigEditorDialog | None:
         mod = self._selected_mod()
@@ -3925,12 +3981,33 @@ class TkLoaderApp:
             self._apply_game_status(None, err)
 
     def _provider_map(self) -> dict[str, Path | None]:
+        if not self.provider_vars:
+            return {}
+        changes = {
+            provider_id: var.get().strip() for provider_id, var in self.provider_vars.items()
+            if var.get().strip() != self._provider_values.get(provider_id)
+        }
+        choices = load_provider_choices(self.data_dir, self.provider_vars)
+        legacy = {
+            provider_id: choice.value for provider_id, choice in choices.items()
+            if provider_id not in changes and choice.legacy and choice.value
+        }
+        if changes or legacy:
+            self._persist_provider_choices(changes, legacy=legacy)
+            # Another frontend may have saved a canonical value while this window showed a legacy choice.
+            choices = load_provider_choices(self.data_dir, self.provider_vars)
+
         out: dict[str, Path | None] = {}
-        for pid, var in self.provider_vars.items():
-            val = var.get().strip()
-            self.prefs[f"provider:{pid}"] = val
-            out[pid] = Path(val) if val else None
-        self._save_prefs()
+        for provider_id, choice in choices.items():
+            if provider_id in changes:
+                value = changes[provider_id]
+            else:
+                value = choice.value
+                self.provider_vars[provider_id].set(value)
+                self._provider_values[provider_id] = value
+                self._provider_drafts.pop(provider_id, None)
+            self._show_provider_warning(provider_id, choice.warning)
+            out[provider_id] = Path(value) if value else None
         return out
 
     def _auto_enable_imported(self, imported: list[ModPackage]) -> None:
