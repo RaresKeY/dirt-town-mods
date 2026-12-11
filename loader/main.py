@@ -1184,6 +1184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Removed our runtime host and managed mods from {args.game.expanduser().resolve()} and restored previous third-party version.dll.")
             else:
                 print(f"Removed runtime host and managed mods from {args.game.expanduser().resolve()} (dirttown.exe untouched).")
+            for warning in res.get("warnings", ()):
+                print(warning)
             if res.get("restored_vanilla_saves"):
                 print(
                     f"Restored pre-mod vanilla saves ({res.get('restored_vanilla_backup_id')}); "

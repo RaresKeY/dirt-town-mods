@@ -5181,6 +5181,8 @@ class Window(QMainWindow):
                     notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
+            for warning in res.get("warnings", ()):
+                self.append_log(warning)
             if preserved := res.get("preserved_winmm_companions"):
                 notes.append(f"kept {len(preserved)} WinMM companion file(s)")
                 for name in preserved:

@@ -362,6 +362,22 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(primary.read_bytes(), payload)
         self.assertFalse(backup.exists())
 
+    def test_changed_foreign_version_backup_stays_inactive_and_is_kept(self) -> None:
+        _write(self.game, core.HOST_DLL_NAME, make_synthetic_win64_dll(b"original third-party version proxy"))
+        self._apply()
+        name = core.PRESERVED_FOREIGN_HOST_NAME
+        modified = make_synthetic_win64_dll(b"different third-party version proxy")
+        backup = _write(self.game, name, modified)
+
+        state = self._apply(chainload_dlls=[name])
+        self.assertNotIn(name, state["chainload_dlls"])
+        self.assertIn(f'"{name}" = false', (self.game / core.CONFIG_FILENAME).read_text(encoding="utf-8"))
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertFalse(result["restored_foreign_host"])
+        self.assertTrue(any(name in warning for warning in result["warnings"]))
+        self.assertEqual(backup.read_bytes(), modified)
+        self.assertFalse((self.game / core.HOST_DLL_NAME).exists())
+
     def test_winmm_reuses_identical_unmanaged_companion_without_claiming_it(self) -> None:
         payload = make_synthetic_win64_dll(b"preexisting WinMM proxy")
         primary = _write(self.game, "winmm.dll", payload)
@@ -379,6 +395,75 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(primary.read_bytes(), payload)
         self.assertEqual(companion.read_bytes(), b"preexisting settings")
         self.assertEqual(companion.stat().st_ino, original.st_ino)
+
+    def test_changed_winmm_primary_and_original_backup_survive_apply_and_uninstall(self) -> None:
+        package = self._winmm({})
+        name = core.WINMM_DLL_NAME
+        original = make_synthetic_win64_dll(b"installed before the loader")
+        modified = make_synthetic_win64_dll(b"installed after the loader")
+        primary = _write(self.game, name, original)
+        state = self._apply(package)
+        self.assertEqual(state["winmm_sha256"], sha256_file(primary))
+        backup = self.game / core.PRESERVED_FOREIGN_WINMM_NAME
+        self.assertEqual(state["preserved_foreign_winmm_sha256"], sha256_file(backup))
+        primary.write_bytes(modified)
+
+        self._expect_no_writes("An unmanaged or changed WinMM proxy", package)
+        deselected = self._apply()
+        self.assertTrue(any(name in warning for warning in deselected["warnings"]))
+        self.assertEqual(primary.read_bytes(), modified)
+        self.assertEqual(backup.read_bytes(), original)
+
+        # Uninstall also preserves both when the old deployment still claims the primary.
+        (self.game / core.STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertFalse(result["restored_foreign_winmm"])
+        self.assertTrue(any(name in warning for warning in result["warnings"]))
+        self.assertTrue(any(backup.name in warning for warning in result["warnings"]))
+        self.assertEqual(primary.read_bytes(), modified)
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_legacy_winmm_fingerprint_removes_primary_but_keeps_unverified_backup(self) -> None:
+        primary = _write(self.game, core.WINMM_DLL_NAME, make_synthetic_win64_dll(b"preexisting WinMM proxy"))
+        state = self._apply(self._winmm({}))
+        backup = self.game / core.PRESERVED_FOREIGN_WINMM_NAME
+        backup_bytes = backup.read_bytes()
+        del state["winmm_sha256"]
+        del state["preserved_foreign_winmm_sha256"]
+        (self.game / core.STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertFalse(primary.exists())
+        self.assertEqual(backup.read_bytes(), backup_bytes)
+        self.assertFalse(result["restored_foreign_winmm"])
+        self.assertTrue(any(backup.name in warning for warning in result["warnings"]))
+
+    def test_winmm_deselection_restores_verified_backup_and_can_retry_after_rollback(self) -> None:
+        original = make_synthetic_win64_dll(b"preexisting WinMM proxy")
+        primary = _write(self.game, core.WINMM_DLL_NAME, original)
+        self._apply(self._winmm({}))
+        deployed = primary.read_bytes()
+        backup = self.game / core.PRESERVED_FOREIGN_WINMM_NAME
+        receipt = self.game / core.STATE_FILENAME
+        previous_receipt = receipt.read_bytes()
+        write = core.atomic_write
+
+        def fail_after_restore(path, data):
+            write(path, data)
+            if path == self.game / core.STATE_FILENAME:
+                raise OSError("simulated WinMM restore receipt failure")
+
+        with patch.object(core, "atomic_write", side_effect=fail_after_restore):
+            with self.assertRaisesRegex(OSError, "simulated WinMM restore receipt failure"):
+                self._apply()
+        self.assertEqual(primary.read_bytes(), deployed)
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(receipt.read_bytes(), previous_receipt)
+
+        retry = self._apply()
+        self.assertNotIn("preserved_foreign_winmm", retry)
+        self.assertFalse(backup.exists())
+        self.assertEqual(primary.read_bytes(), original)
 
     def test_winmm_updates_or_removes_owned_files_and_preserves_user_edits(self) -> None:
         import main as cli
