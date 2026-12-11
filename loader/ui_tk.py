@@ -1855,6 +1855,9 @@ class TkLoaderApp:
         self.prefs_path = data_dir / "loader-prefs.json"
         self.prefs = self._load_prefs()
         self.mods: list[ModPackage] = []
+        self._staged_profile: tuple[str | None, dict] | None = None
+        self._profile_exe_sha256: str | None = None
+        self._profile_revision_error: str | None = None
         self.mod_check_vars: dict[str, tk.BooleanVar] = {}
         self.provider_vars: dict[str, tk.StringVar] = {}
         self.overlay_order: list[str] = load_overlay_order(self.data_dir)
@@ -2594,6 +2597,13 @@ class TkLoaderApp:
     def _on_game_dir_changed(self) -> None:
         if self._initializing:
             return
+        if self._staged_profile is not None:
+            had_error = self._profile_revision_error is not None
+            self.reload_mods(if_changed=True)
+            if self._profile_revision_error is not None:
+                self._set_status_msg(self._profile_revision_error, "error")
+            elif had_error:
+                self._set_status_msg("Profile revisions resolved.", "info")
         self.refresh_state()
 
     def _on_profile_dir_changed(self) -> None:
@@ -3281,6 +3291,28 @@ class TkLoaderApp:
         self.delete_profile_btn.configure(state="normal" if is_saved else "disabled")
         if is_saved:
             self.apply_profile_by_name(name)
+        else:
+            self._set_staged_profile(None)
+
+    def _set_staged_profile(self, name: str | None, record: dict | None = None) -> None:
+        previous = self._staged_profile
+        had_error = self._profile_revision_error is not None
+        self._staged_profile = (name, record) if record and record.get("revision_pins") else None
+        if previous is not None or self._staged_profile is not None:
+            requested = set(record["enabled_ids"]) if self._staged_profile is not None else None
+            self.reload_mods(if_changed=True, profile_ids=requested)
+        if had_error and self._staged_profile is None:
+            self._set_status_msg("Using current library versions.", "info")
+
+    def _require_profile_revisions(self) -> None:
+        if self._staged_profile is not None:
+            resolved_ids = self.reload_mods(if_changed=True) or set()
+            if self._profile_revision_error is not None:
+                raise ValueError(self._profile_revision_error)
+            checked_ids = {mod.id for mod in self.enabled_mods()}
+            pinned_ids = self._staged_profile[1]["revision_pins"].keys()
+            if (checked_ids & pinned_ids) - resolved_ids:
+                raise ValueError("The selection added a pinned dependency. Review the checked mods and try again.")
 
     def apply_profile_by_name(self, name: str) -> bool:
         profiles = load_profiles(self.data_dir)
@@ -3289,6 +3321,9 @@ class TkLoaderApp:
             self._set_status_msg(f"Profile '{name}' not found.", "warning")
             return False
 
+        if self.profile_var.get() != name:
+            self.refresh_profiles(select_name=name)
+        self._set_staged_profile(name, rec)
         saved_order = list(rec.get("overlay_order", ()))
         if saved_order:
             self.overlay_order = saved_order
@@ -3318,6 +3353,9 @@ class TkLoaderApp:
             self.append_log(note)
         if missing:
             self.append_log(f"Profile '{name}' skipped missing mod(s): {', '.join(missing)}")
+            if self._staged_profile is not None:
+                for mod_id in missing:
+                    self.prefs[f"enabled:{mod_id}"] = True
 
         for mod in self.mods:
             en = mod.id in valid_enabled
@@ -3332,7 +3370,10 @@ class TkLoaderApp:
         self.rebuild_providers()
         status = f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled)."
         self.append_log(status)
-        if missing:
+        if self._profile_revision_error is not None:
+            self.append_log(self._profile_revision_error)
+            self._set_status_msg(self._profile_revision_error, "error")
+        elif missing:
             self._set_status_msg(f"Profile '{name}' is missing {len(missing)} mod(s).", "warning")
         elif migration:
             self._set_status_msg(migration, "info")
@@ -3357,24 +3398,33 @@ class TkLoaderApp:
         except ValueError as err:
             self._set_status_msg(f"Invalid isolated mods/ mapping: {err}", "error")
             return False
-        enabled_ids = [m.id for m in self.enabled_mods()]
-        order = self._effective_overlay_order()
         try:
-            save_profile(
+            self._require_profile_revisions()
+            order = self._effective_overlay_order()
+            enabled_ids = [m.id for m in self.enabled_mods()]
+            revision_pins = None
+            if self._staged_profile is not None and self._staged_profile[0] != clean:
+                revision_pins = self._staged_profile[1]["revision_pins"]
+            record = save_profile(
                 self.data_dir,
                 clean,
                 enabled_ids,
                 overlay_order=order,
                 chainload_dlls=chainloads,
                 chainload_mods_dirs=iso_dirs or None,
+                revision_pins=revision_pins,
             )
         except Exception as err:
             self.append_log(f"Failed to save profile '{clean}': {err}")
             self._set_status_msg(f"Failed to save profile: {err}", "error")
             return False
         self.refresh_profiles(select_name=clean)
+        self._set_staged_profile(clean, record)
+        if self._profile_revision_error is not None:
+            self._set_status_msg(self._profile_revision_error, "error")
+        else:
+            self._set_status_msg(f"Saved profile '{clean}' ({len(enabled_ids)} mod(s)).", "ok")
         self.append_log(f"Saved profile '{clean}' ({len(enabled_ids)} mod(s)).")
-        self._set_status_msg(f"Saved profile '{clean}' ({len(enabled_ids)} mod(s)).", "ok")
         return True
 
     def on_save_profile(self) -> None:
@@ -3395,6 +3445,7 @@ class TkLoaderApp:
             return False
         removed = delete_profile(self.data_dir, name)
         self.refresh_profiles(select_name=DEFAULT_PROFILE_LABEL)
+        self._set_staged_profile(None)
         if removed:
             self.append_log(f"Deleted profile '{name}'.")
             self._set_status_msg(f"Deleted profile '{name}'.", "info")
@@ -3403,7 +3454,12 @@ class TkLoaderApp:
     def on_delete_profile(self) -> None:
         self.delete_active_profile()
 
-    def reload_mods(self, select_id: str | None = None, restore_ingame: bool = False) -> None:
+    def reload_mods(
+        self, select_id: str | None = None, restore_ingame: bool = False, *,
+        if_changed: bool = False, profile_ids: set[str] | None = None,
+    ) -> set[str] | None:
+        if self._staged_profile is not None:
+            restore_ingame = False
         game = self.game_var.get().strip()
         game_dir = Path(game).expanduser() if restore_ingame and game else None
         saved = saved_ingame_choices(game_dir) if game_dir else {}
@@ -3414,7 +3470,31 @@ class TkLoaderApp:
                     mod_id: enabled for mod_id, enabled in saved.items()
                     if self.prefs.get(f"library_restore_stamp:{mod_id}") != stamp
                 }
-        self.mods = discover_mods(self.kit_dir, self.data_dir)
+        mods = discover_mods(self.kit_dir, self.data_dir)
+        self._profile_exe_sha256 = None
+        self._profile_revision_error = None
+        if self._staged_profile is not None:
+            name, record = self._staged_profile
+            if profile_ids is None:
+                profile_ids = {mod.id for mod in self.enabled_mods()}
+                visible_ids = {mod.id for mod in self.mods}
+                for mod_id in record["revision_pins"].keys() - visible_ids:
+                    if self.prefs.get(f"enabled:{mod_id}", False):
+                        profile_ids.add(mod_id)
+            try:
+                mods, self._profile_exe_sha256 = core.resolve_profile_revisions(
+                    mods, {**record, "enabled_ids": profile_ids}, self.data_dir,
+                    self._active_game_dir(), self.loader_dir,
+                )
+            except ValueError as err:
+                label = f"Profile '{name}'" if name else "Last applied loadout"
+                self._profile_revision_error = f"{label} revisions: {err}"
+        if if_changed:
+            if mods == self.mods:
+                return profile_ids
+            current = self._selected_mod()
+            select_id = current.id if current is not None else None
+        self.mods = mods
         self.overlay_order = self._effective_overlay_order()
         for child in self.mods_box.winfo_children():
             child.destroy()
@@ -3441,7 +3521,10 @@ class TkLoaderApp:
             raw_enabled: set[str] = set()
             for mod in self.mods:
                 default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far, available_mods=self.mods)
-                checked = saved.get(mod.id, bool(self.prefs.get(f"enabled:{mod.id}", default_en)))
+                if profile_ids is None:
+                    checked = saved.get(mod.id, bool(self.prefs.get(f"enabled:{mod.id}", default_en)))
+                else:
+                    checked = mod.id in profile_ids
                 if checked:
                     raw_enabled.add(mod.id)
                     enabled_so_far.append(mod)
@@ -3452,7 +3535,7 @@ class TkLoaderApp:
 
             for mod in self.mods:
                 checked = mod.id in valid_enabled
-                if mod.id in saved or checked != (mod.id in raw_enabled):
+                if profile_ids is not None or mod.id in saved or checked != (mod.id in raw_enabled):
                     self.prefs[f"enabled:{mod.id}"] = checked
                 var = tk.BooleanVar(value=checked)
                 self.mod_check_vars[mod.id] = var
@@ -3520,6 +3603,7 @@ class TkLoaderApp:
         if not self.mods:
             self._refresh_selected_mod_ui()
         self.rebuild_providers()
+        return profile_ids
 
     def rebuild_providers(self) -> None:
         for child in self.provider_frame.winfo_children():
@@ -3596,7 +3680,8 @@ class TkLoaderApp:
         chosen = filedialog.askdirectory(title="Select Steam Dirt Town Folder")
         if chosen:
             self.game_var.set(chosen)
-            self.reload_mods(restore_ingame=True)
+            if self._staged_profile is None:
+                self.reload_mods(restore_ingame=True)
 
     def browse_profile(self) -> None:
         chosen = filedialog.askdirectory(title="Select Dirt Town User Profile Folder")
@@ -3994,11 +4079,18 @@ class TkLoaderApp:
         return low.endswith(".dtpack.zip") or low.endswith(".dtpreset.json")
 
     def _current_game_build(self) -> str:
+        if self._profile_exe_sha256 is not None:
+            build, _ = core.detect_stock_build(self._profile_exe_sha256, self.loader_dir)
+            return build or ""
         if self._last_status is not None:
             return str(self._last_status.steam_manifest_build or self._last_status.build_id or steam.BUILD)
         return str(steam.BUILD)
 
     def _current_steam_branch(self) -> str:
+        if self._profile_exe_sha256 is not None:
+            game = self._active_game_dir()
+            branch, _ = steam.detect_steam_branch(game) if game is not None else (None, None)
+            return branch or ""
         if self._last_status is not None and self._last_status.steam_branch:
             return str(self._last_status.steam_branch)
         return ""
@@ -4188,6 +4280,7 @@ class TkLoaderApp:
         description: str = "",
         author: str = "",
     ):
+        self._require_profile_revisions()
         packs_mod = self._require_packs()
         dest = Path(out_path)
         enabled_ids = [m.id for m in self.enabled_mods()]
@@ -4234,6 +4327,7 @@ class TkLoaderApp:
         description: str = "",
         author: str = "",
     ):
+        self._require_profile_revisions()
         packs_mod = self._require_packs()
         active_prof = self.profile_var.get().strip()
         pack_name = (name or "").strip() or (
@@ -4378,6 +4472,11 @@ class TkLoaderApp:
         return res.share_code
 
     def on_export_pack(self) -> None:
+        try:
+            self._require_profile_revisions()
+        except ValueError as err:
+            self._set_status_msg(str(err), "error")
+            return
         if not self.enabled_mods():
             msg = "Enable at least one mod before exporting a modpack or preset."
             self._set_status_msg(msg, "warning")
@@ -4704,10 +4803,19 @@ class TkLoaderApp:
             if (chain_text or iso_text) and not self._advanced_expanded:
                 self._toggle_advanced_section()
             self._save_prefs()
+            revision_pins = {
+                mod_id: {"default": digest} for mod_id, digest in getattr(current, "revision_pins", ())
+            }
+            self._staged_profile = None
+            if revision_pins:
+                self._staged_profile = (None, {"enabled_ids": current.safe_ids, "revision_pins": revision_pins})
             self.profile_var.set(DEFAULT_PROFILE_LABEL)
             self.delete_profile_btn.configure(state="disabled")
-            self.reload_mods(select_id=self._selected_mod_id)
-            self._set_status_msg(f"Staged {len(kept)} mod(s). Use Apply to Steam when ready.", "ok")
+            self.reload_mods(select_id=self._selected_mod_id, profile_ids=kept if revision_pins else None)
+            if self._profile_revision_error is not None:
+                self._set_status_msg(self._profile_revision_error, "error")
+            else:
+                self._set_status_msg(f"Staged {len(kept)} mod(s). Use Apply to Steam when ready.", "ok")
         except (OSError, ValueError) as err:
             self._set_status_msg(f"Loadout review failed: {err}", "error")
 
@@ -4715,6 +4823,7 @@ class TkLoaderApp:
         import native_hooks
 
         try:
+            self._require_profile_revisions()
             game = Path(self.game_var.get().strip())
             selected = self.enabled_mods()
             label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
@@ -4730,6 +4839,7 @@ class TkLoaderApp:
 
     def on_apply(self, *, switch_saves: bool = False) -> None:
         try:
+            self._require_profile_revisions()
             game = Path(self.game_var.get().strip())
             selected = self.enabled_mods()
             raw_chain = self.chainload_var.get().strip()
@@ -4785,6 +4895,7 @@ class TkLoaderApp:
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
                 omitted_mod_ids=omitted,
+                expected_profile_exe_sha256=self._profile_exe_sha256,
                 **({"switch_saves": True} if switch_saves else {}),
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"

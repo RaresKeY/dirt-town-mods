@@ -2246,6 +2246,9 @@ class Window(QMainWindow):
         load_persistent_hash_cache(self.data_dir)
         self.prefs = QSettings(str(data_dir / "loader.ini"), QSettings.Format.IniFormat)
         self.mods: list[ModPackage] = []
+        self._staged_profile: tuple[str | None, dict] | None = None
+        self._profile_exe_sha256: str | None = None
+        self._profile_revision_error: str | None = None
         self.provider_inputs: dict[str, QLineEdit] = {}
         self.overlay_order: list[str] = load_overlay_order(self.data_dir)
         self._last_status: GameStatus | None = None
@@ -2914,7 +2917,7 @@ class Window(QMainWindow):
 
         self.mod_list.currentRowChanged.connect(self.on_select_mod)
         self.mod_list.itemChanged.connect(self.on_checks_changed)
-        self.game_edit.textChanged.connect(self.refresh_state)
+        self.game_edit.textChanged.connect(self._on_game_dir_changed)
         self.profile_edit.textChanged.connect(self._on_profile_dir_edited)
 
         self.refresh_profiles()
@@ -3629,6 +3632,28 @@ class Window(QMainWindow):
         self.delete_profile_btn.setEnabled(is_saved)
         if is_saved:
             self.apply_profile_by_name(name)
+        else:
+            self._set_staged_profile(None)
+
+    def _set_staged_profile(self, name: str | None, record: dict | None = None) -> None:
+        previous = self._staged_profile
+        had_error = self._profile_revision_error is not None
+        self._staged_profile = (name, record) if record and record.get("revision_pins") else None
+        if previous is not None or self._staged_profile is not None:
+            requested = set(record["enabled_ids"]) if self._staged_profile is not None else None
+            self.reload_mods(if_changed=True, profile_ids=requested)
+        if had_error and self._staged_profile is None:
+            self._set_status_msg("Using current library versions.", "info")
+
+    def _require_profile_revisions(self) -> None:
+        if self._staged_profile is not None:
+            resolved_ids = self.reload_mods(if_changed=True) or set()
+            if self._profile_revision_error is not None:
+                raise ValueError(self._profile_revision_error)
+            checked_ids = {mod.id for mod in self.enabled_mods()}
+            pinned_ids = self._staged_profile[1]["revision_pins"].keys()
+            if (checked_ids & pinned_ids) - resolved_ids:
+                raise ValueError("The selection added a pinned dependency. Review the checked mods and try again.")
 
     def apply_profile_by_name(self, name: str) -> bool:
         profiles = load_profiles(self.data_dir)
@@ -3637,6 +3662,9 @@ class Window(QMainWindow):
             self._set_status_msg(f"Profile '{name}' not found.", "warning")
             return False
 
+        if self.profile_combo.currentText() != name:
+            self.refresh_profiles(select_name=name)
+        self._set_staged_profile(name, rec)
         saved_order = list(rec.get("overlay_order", ()))
         if saved_order:
             self.overlay_order = saved_order
@@ -3667,6 +3695,9 @@ class Window(QMainWindow):
             self.append_log(note)
         if missing:
             self.append_log(f"Profile '{name}' skipped missing mod(s): {', '.join(missing)}")
+            if self._staged_profile is not None:
+                for mod_id in missing:
+                    self.prefs.setValue(f"enabled/{mod_id}", True)
 
         self.mod_list.blockSignals(True)
         for i, mod in enumerate(self.mods):
@@ -3681,7 +3712,10 @@ class Window(QMainWindow):
         self.on_select_mod(self.mod_list.currentRow())
         self.rebuild_providers()
         self.append_log(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).")
-        if missing:
+        if self._profile_revision_error is not None:
+            self.append_log(self._profile_revision_error)
+            self._set_status_msg(self._profile_revision_error, "error")
+        elif missing:
             self._set_status_msg(f"Loaded profile '{name}' with missing mods: {', '.join(missing)}.", "warning")
         elif migration:
             self._set_status_msg(migration, "info")
@@ -3706,24 +3740,33 @@ class Window(QMainWindow):
         except ValueError as err:
             self._set_status_msg(f"Invalid isolated mods/ mapping: {err}", "error")
             return False
-        enabled_ids = [m.id for m in self.enabled_mods()]
-        order = self._effective_overlay_order()
         try:
-            save_profile(
+            self._require_profile_revisions()
+            order = self._effective_overlay_order()
+            enabled_ids = [m.id for m in self.enabled_mods()]
+            revision_pins = None
+            if self._staged_profile is not None and self._staged_profile[0] != clean:
+                revision_pins = self._staged_profile[1]["revision_pins"]
+            record = save_profile(
                 self.data_dir,
                 clean,
                 enabled_ids,
                 overlay_order=order,
                 chainload_dlls=chainloads,
                 chainload_mods_dirs=iso_dirs or None,
+                revision_pins=revision_pins,
             )
         except Exception as err:
             self.append_log(f"Failed to save profile '{clean}': {err}")
             self._set_status_msg(f"Failed to save profile: {err}", "error")
             return False
         self.refresh_profiles(select_name=clean)
+        self._set_staged_profile(clean, record)
+        if self._profile_revision_error is not None:
+            self._set_status_msg(self._profile_revision_error, "error")
+        else:
+            self._set_status_msg(f"Saved profile '{clean}' ({len(enabled_ids)} mod(s)).", "ok")
         self.append_log(f"Saved profile '{clean}' ({len(enabled_ids)} mod(s)).")
-        self._set_status_msg(f"Saved profile '{clean}' ({len(enabled_ids)} mod(s)).", "ok")
         return True
 
     def on_save_profile(self) -> None:
@@ -3744,6 +3787,7 @@ class Window(QMainWindow):
             return False
         removed = delete_profile(self.data_dir, name)
         self.refresh_profiles(select_name=DEFAULT_PROFILE_LABEL)
+        self._set_staged_profile(None)
         if removed:
             self.append_log(f"Deleted profile '{name}'.")
             self._set_status_msg(f"Deleted profile '{name}'.", "info")
@@ -3752,12 +3796,41 @@ class Window(QMainWindow):
     def on_delete_profile(self) -> None:
         self.delete_active_profile()
 
-    def reload_mods(self, select_id: str | None = None, restore_ingame: bool = False) -> None:
+    def reload_mods(
+        self, select_id: str | None = None, restore_ingame: bool = False, *,
+        if_changed: bool = False, profile_ids: set[str] | None = None,
+    ) -> set[str] | None:
+        if self._staged_profile is not None:
+            restore_ingame = False
         game_text = self.game_edit.text().strip()
         game = Path(game_text).expanduser() if game_text else None
         saved = saved_ingame_choices(game) if restore_ingame and game else {}
         stamp = library.deployment_selection_stamp(game) if saved else ""
-        self.mods = discover_mods(self.kit_dir, self.data_dir)
+        mods = discover_mods(self.kit_dir, self.data_dir)
+        self._profile_exe_sha256 = None
+        self._profile_revision_error = None
+        if self._staged_profile is not None:
+            name, record = self._staged_profile
+            if profile_ids is None:
+                profile_ids = {mod.id for mod in self.enabled_mods()}
+                visible_ids = {mod.id for mod in self.mods}
+                for mod_id in record["revision_pins"].keys() - visible_ids:
+                    if self.prefs.value(f"enabled/{mod_id}", False, type=bool):
+                        profile_ids.add(mod_id)
+            try:
+                mods, self._profile_exe_sha256 = core.resolve_profile_revisions(
+                    mods, {**record, "enabled_ids": profile_ids}, self.data_dir,
+                    self._active_game_dir(), self.loader_dir,
+                )
+            except ValueError as err:
+                label = f"Profile '{name}'" if name else "Last applied loadout"
+                self._profile_revision_error = f"{label} revisions: {err}"
+        if if_changed:
+            if mods == self.mods:
+                return profile_ids
+            current = self._selected_mod()
+            select_id = current.id if current is not None else None
+        self.mods = mods
         self.overlay_order = self._effective_overlay_order()
 
         enabled_so_far: list[ModPackage] = []
@@ -3766,8 +3839,11 @@ class Window(QMainWindow):
             default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far, available_mods=self.mods)
             if stamp and self.prefs.value(f"library_restore_stamp/{mod.id}") == stamp:
                 saved.pop(mod.id, None)
-            saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", default_en))
-            checked = saved_en in (True, "true", "True", 1, "1")
+            if profile_ids is None:
+                saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", default_en))
+                checked = saved_en in (True, "true", "True", 1, "1")
+            else:
+                checked = mod.id in profile_ids
             if checked:
                 raw_enabled.add(mod.id)
                 enabled_so_far.append(mod)
@@ -3790,7 +3866,7 @@ class Window(QMainWindow):
             )
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             checked = mod.id in valid_enabled
-            if mod.id in saved or checked != (mod.id in raw_enabled):
+            if profile_ids is not None or mod.id in saved or checked != (mod.id in raw_enabled):
                 self.prefs.setValue(f"enabled/{mod.id}", checked)
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.mod_list.addItem(item)
@@ -3811,6 +3887,7 @@ class Window(QMainWindow):
         self._refresh_overlay_panel()
         self._refresh_config_button()
         self.rebuild_providers()
+        return profile_ids
 
     def _on_banner_clicked(self) -> None:
         if self._active_banner_path is None:
@@ -3979,11 +4056,22 @@ class Window(QMainWindow):
             field.setText(chosen)
             self.prefs.setValue(f"provider/{provider_id}", chosen)
 
+    def _on_game_dir_changed(self) -> None:
+        if self._staged_profile is not None:
+            had_error = self._profile_revision_error is not None
+            self.reload_mods(if_changed=True)
+            if self._profile_revision_error is not None:
+                self._set_status_msg(self._profile_revision_error, "error")
+            elif had_error:
+                self._set_status_msg("Profile revisions resolved.", "info")
+        self.refresh_state()
+
     def browse_game(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Steam Dirt Town Folder", self.game_edit.text())
         if chosen:
             self.game_edit.setText(chosen)
-            self.reload_mods(restore_ingame=True)
+            if self._staged_profile is None:
+                self.reload_mods(restore_ingame=True)
 
     def browse_profile(self) -> None:
         start = self.profile_edit.text().strip() or (str(self._last_status.profile_dir) if self._last_status and self._last_status.profile_dir else "")
@@ -4207,6 +4295,11 @@ class Window(QMainWindow):
             self.import_zip_paths(paths, interactive=True)
 
     def _current_game_build_and_branch(self) -> tuple[str, str]:
+        if self._profile_exe_sha256 is not None:
+            build, _ = core.detect_stock_build(self._profile_exe_sha256, self.loader_dir)
+            game = self._active_game_dir()
+            branch, _ = steam.detect_steam_branch(game) if game is not None else (None, None)
+            return build or "", branch or ""
         st = self._last_status
         if st is None:
             return "", ""
@@ -4328,6 +4421,7 @@ class Window(QMainWindow):
         return imported, errors
 
     def create_pack_export_dialog(self, *, initial_mode: str = "zip") -> PackExportDialog:
+        self._require_profile_revisions()
         active_profile = self.profile_combo.currentText()
         default_name = active_profile if active_profile and active_profile != DEFAULT_PROFILE_LABEL else "Dirt Town Co-op"
         game_build, steam_branch = self._current_game_build_and_branch()
@@ -4363,6 +4457,7 @@ class Window(QMainWindow):
         description: str = "",
         author: str = "",
     ) -> PackExportResult:
+        self._require_profile_revisions()
         enabled_ids = [m.id for m in self.enabled_mods()]
         overlay_order = self._effective_overlay_order() or None
         chainloads = self._current_chainload_dlls() or None
@@ -4455,6 +4550,11 @@ class Window(QMainWindow):
         description: str = "",
         author: str = "",
     ) -> PackExportResult | None:
+        try:
+            self._require_profile_revisions()
+        except ValueError as err:
+            self._set_status_msg(str(err), "error")
+            return None
         enabled = self.enabled_mods()
         if not enabled:
             self._set_status_msg("Enable at least one mod before copying a share code.", "warning")
@@ -4620,7 +4720,11 @@ class Window(QMainWindow):
             return None
 
     def on_export_pack(self) -> None:
-        dlg = self.create_pack_export_dialog(initial_mode="zip")
+        try:
+            dlg = self.create_pack_export_dialog(initial_mode="zip")
+        except ValueError as err:
+            self._set_status_msg(str(err), "error")
+            return
         accepted = dlg.exec() == QDialog.DialogCode.Accepted
         if dlg.last_export_result is not None:
             res = dlg.last_export_result
@@ -4955,13 +5059,22 @@ class Window(QMainWindow):
                 self._advanced_expanded = True
                 self._apply_advanced_visibility()
             self.prefs.sync()
+            revision_pins = {
+                mod_id: {"default": digest} for mod_id, digest in getattr(current, "revision_pins", ())
+            }
+            self._staged_profile = None
+            if revision_pins:
+                self._staged_profile = (None, {"enabled_ids": current.safe_ids, "revision_pins": revision_pins})
             self.profile_combo.blockSignals(True)
             self.profile_combo.setCurrentIndex(0)
             self.profile_combo.blockSignals(False)
             self.delete_profile_btn.setEnabled(False)
             selected = self._selected_mod()
-            self.reload_mods(select_id=selected.id if selected else None)
-            self._set_status_msg(f"Staged {len(kept)} mod(s). Use Apply to Steam when ready.", "ok")
+            self.reload_mods(select_id=selected.id if selected else None, profile_ids=kept if revision_pins else None)
+            if self._profile_revision_error is not None:
+                self._set_status_msg(self._profile_revision_error, "error")
+            else:
+                self._set_status_msg(f"Staged {len(kept)} mod(s). Use Apply to Steam when ready.", "ok")
         except (OSError, ValueError) as err:
             self._set_status_msg(f"Loadout review failed: {err}", "error")
 
@@ -4969,6 +5082,7 @@ class Window(QMainWindow):
         import native_hooks
 
         try:
+            self._require_profile_revisions()
             game = Path(self.game_edit.text().strip())
             selected = self.enabled_mods()
             label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
@@ -4984,6 +5098,7 @@ class Window(QMainWindow):
 
     def on_apply(self, *, switch_saves: bool = False) -> None:
         try:
+            self._require_profile_revisions()
             game = Path(self.game_edit.text().strip())
             selected = self.enabled_mods()
             raw_chain = self.chainload_edit.text().strip()
@@ -5041,6 +5156,7 @@ class Window(QMainWindow):
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
                 omitted_mod_ids=omitted,
+                expected_profile_exe_sha256=self._profile_exe_sha256,
                 **({"switch_saves": True} if switch_saves else {}),
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
