@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from core import (  # noqa: E402
     KNOWN_STOCK_BUILDS, OPTIONAL_BUILD_MISSING_SHADERS, PATCH_STEM_PATTERN, load_mod_manifest,
-    parse_native_manifest_json, parse_requirement_versions, read_checksums,
+    parse_native_manifest_json, parse_requirement_versions, parse_service_declarations, read_checksums,
 )
 from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
@@ -227,16 +227,22 @@ def read_entry(path: Path) -> tuple[bytes, int]:
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
 
 
+def _validate_release_dependencies(manifest: dict, context: Path) -> None:
+    versioned = "requires_versions" in manifest
+    services = "provides_services" in manifest or "requires_services" in manifest
+    if not (versioned or services):
+        return
+    hard_requires = [mod_id for mod_id in manifest.get("requires", []) if mod_id != manifest.get("id")]
+    if versioned:
+        parse_requirement_versions(manifest["requires_versions"], hard_requires, str(context))
+    if services:
+        parse_service_declarations(manifest, hard_requires, str(context))
+
+
 def read_release_manifest(path: Path) -> tuple[dict, tuple[bytes, int]]:
     entry = read_entry(path)
     manifest = parse_native_manifest_json(entry[0].decode("utf-8"), path)
-    if "requires_versions" in manifest:
-        requires = manifest.get("requires", [])
-        if not isinstance(requires, list):
-            raise ValueError(f"Expected a list of hard dependencies in requires in {path}")
-        parse_requirement_versions(
-            manifest["requires_versions"], [mod_id for mod_id in requires if mod_id != manifest.get("id")], str(path),
-        )
+    _validate_release_dependencies(manifest, path)
     return manifest, entry
 
 
@@ -823,11 +829,12 @@ def copy_verified_prebuilt_shader_pack(
         pkg_manifest = parse_native_manifest_json(zf.read("mod.json").decode("utf-8"), src_zip)
         manifest_defaults = {
             "id": None, "version": None, "shader_pack": None, "supported_steam_builds": None, "steam_build_id": None,
-            "requires": [], "requires_versions": {},
+            "requires": [], "requires_versions": {}, "provides_services": {}, "requires_services": {},
         }
         for key, default in manifest_defaults.items():
             if pkg_manifest.get(key, default) != manifest.get(key, default):
                 raise ValueError(f"Prebuilt shader-pack ZIP manifest mismatch for {key} in {src_zip}")
+        _validate_release_dependencies(pkg_manifest, src_zip)
         verify_shader_pack_multi_build_coverage(
             manifest,
             {n: zf.read(n) for n in zf.namelist() if n.endswith(".dxilpatch")},

@@ -780,22 +780,33 @@ int main() {
             manifest_path.parent.mkdir(parents=True)
             manifest = {
                 "schema": 2, "id": "materials", "version": "1.0.0", "shader_pack": {"patches_dir": "patches"},
+                "plugin": {"dll": "materials.dll", "abi_version": 1}, "stock_exe_sha256": "a" * 64,
                 "requires": ["asset-overlay"], "requires_versions": {"asset-overlay": "1.2.3"},
+                "provides_services": {"telemetry": 1}, "requires_services": {"asset-overlay": {"positions": 2}},
             }
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            pack = br.ShaderPackReleaseSpec("materials", "dirt-town-materials", "materials", has_atlas=False)
+            source_bytes = (json.dumps(manifest, indent=3) + "\n").encode("utf-8")
+            manifest_path.write_bytes(source_bytes)
+            pack = br.ShaderPackReleaseSpec("materials", "dirt-town-materials", "materials", has_atlas=False, has_plugin=True)
             prebuilt_dir, out_dir = root / "prebuilt", root / "out"
             out_dir.mkdir()
             archive = prebuilt_dir / f"{pack.zip_stem}-{manifest['version']}-b{br.BUILD_ID}.zip"
 
             def write_prebuilt(content):
-                br.write_zip(archive, {"mod.json": (json.dumps(content).encode("utf-8"), 0o644)})
+                br.write_zip(archive, {
+                    "mod.json": (json.dumps(content).encode("utf-8"), 0o644),
+                    "materials.dll": (_make_win64_dll(b"PACKAGING"), 0o644),
+                    "patches/test.dxilpatch": (dxilpatch.build_dxil_patch(b"stock", b"modified"), 0o644),
+                })
 
             with patch.object(br, "ROOT", root):
+                self.assertEqual(br.read_release_manifest(manifest_path)[1][0], source_bytes)
                 for key, changed in (
                     ("requires", []),
                     ("requires_versions", {}),
                     ("requires_versions", {"asset-overlay": "1.2.4"}),
+                    ("provides_services", {"telemetry": 2}),
+                    ("requires_services", {}),
+                    ("requires_services", {"asset-overlay": {"positions": 3}}),
                 ):
                     with self.subTest(key=key, changed=changed):
                         write_prebuilt({**manifest, key: changed})
@@ -806,6 +817,20 @@ int main() {
                 write_prebuilt(manifest)
                 copied = br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
                 self.assertEqual(copied.read_bytes(), archive.read_bytes())
+                bundled, _, _ = br.stage_mod_zips_for_bundle([copied], root / "staged-valid")
+                self.assertEqual(json.loads(bundled["mods/materials/mod.json"][0]), manifest)
+
+                malformed_services = {**manifest, "provides_services": {"telemetry": True}}
+                write_prebuilt(malformed_services)
+                with self.assertRaisesRegex(ValueError, "positive 32-bit service version"):
+                    br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+                with self.assertRaisesRegex(ValueError, "positive 32-bit service version"):
+                    br.stage_mod_zips_for_bundle([archive], root / "staged-invalid")
+
+                manifest_path.write_text(json.dumps(malformed_services), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "positive 32-bit service version"):
+                    br.read_release_manifest(manifest_path)
+                manifest_path.write_bytes(source_bytes)
 
                 duplicate = json.dumps(manifest).replace('"asset-overlay": "1.2.3"',
                                                          '"asset-overlay": "1.0.0", "asset-overlay": "1.2.3"')
@@ -813,7 +838,8 @@ int main() {
                 with self.assertRaisesRegex(ValueError, "Duplicate fields"):
                     br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
 
-                legacy = {key: value for key, value in manifest.items() if key != "requires_versions"}
+                service_fields = {"requires_versions", "provides_services", "requires_services"}
+                legacy = {key: value for key, value in manifest.items() if key not in service_fields}
                 manifest_path.write_text(json.dumps(legacy), encoding="utf-8")
                 write_prebuilt(legacy)
                 copied = br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
