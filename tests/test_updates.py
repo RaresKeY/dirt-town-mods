@@ -81,7 +81,7 @@ class TestUpdatePreview(unittest.TestCase):
             write_zip(root / "example.zip", plugin_entries("0.2.0", "a" * 64))
             destination = root / "data"
             output = StringIO()
-            with patch.object(main, "default_downloads_dir", return_value=root), redirect_stdout(output):
+            with patch("updates.default_downloads_dir", return_value=root), redirect_stdout(output):
                 self.assertEqual(main.main(["--data", str(destination), "updates"]), 0)
             report = output.getvalue()
             self.assertIn("Example Mod", report)

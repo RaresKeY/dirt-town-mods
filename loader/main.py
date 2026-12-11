@@ -73,7 +73,6 @@ except ModuleNotFoundError as _packs_import_err:
         raise
     _PACKS_AVAILABLE = False
 from saves import format_bytes  # noqa: E402
-from updates import default_downloads_dir, preview_updates  # noqa: E402
 import steam  # noqa: E402
 
 
@@ -917,6 +916,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report = mod_build_compatibility(chosen, st.exe_sha256, detected_build, st.steam_branch)
                 print(format_mod_build_compatibility(exe_lbl if st.exe_is_stock else "Unrecognized executable", report))
         elif args.command == "updates":
+            from updates import default_downloads_dir, preview_updates
+
             print(preview_updates(args.source or default_downloads_dir(), kit_dir, data_dir, LOADER_DIR, args.game))
         elif args.command in ("apply", "install"):
             mods = discover_mods(kit_dir, data_dir)

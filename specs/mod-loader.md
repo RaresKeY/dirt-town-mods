@@ -297,6 +297,11 @@ install step for the bundle needs explicit replacement confirmation and a
 transaction that preserves installed third-party packages and preferences
 across both mod updates and loader replacement.
 
+The v0.6.5 Windows ZIP and its extracted bundle each passed all 2,124 listed
+checksums and previewed the bundled mods against the two pinned Staging builds.
+Offscreen tests cover both desktop dialogs. Package checks cover the
+cross-platform loader, All-in-One, and Windows portable layouts.
+
 ## Verification
 
 Run every Mod Loader GUI launch for local verification offscreen, including
