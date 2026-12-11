@@ -6770,6 +6770,100 @@ def uninstall_from_steam(
     }
 
 
+@dataclass(frozen=True)
+class _OverlayFile:
+    mod: ModPackage
+    source: str
+    target: str
+    merges_toml: bool
+
+
+def _overlay_pack_key(path: str) -> str:
+    # The runtime ignores a leading data/ prefix and preserves the rest of the case.
+    return path[5:] if path[:5].lower() == "data/" else path
+
+
+_BARE_OVERLAY_TOML_KEY = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+
+
+def _overlay_patch_keys(text: str) -> dict[tuple[str, str], str]:
+    # The conflict preview covers the bare, single-line assignments recognized by the
+    # line parser. Quoted dotted keys and arrays of tables have different merge semantics.
+    cleaned = text.lstrip("\ufeff")
+    for raw_line in cleaned.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if _BARE_OVERLAY_TOML_KEY.fullmatch(line[1:-1].strip()):
+                continue
+        else:
+            key, separator, value = line.partition("=")
+            value = value.strip()
+            if separator and _BARE_OVERLAY_TOML_KEY.fullmatch(key.strip()) and value:
+                closing = {"[": "]", "{": "}", '"': '"', "'": "'"}.get(value[0])
+                if not value.startswith(('"""', "'''")) and (closing is None or value.endswith(closing, 1)):
+                    continue
+        raise ValueError("Unsupported TOML syntax in overlay conflict preview")
+    return _extract_toml_keys(cleaned)
+
+
+def _overlay_file_conflict(files: list[_OverlayFile], mod_ids: list[str]) -> dict[str, Any]:
+    path = min(file.target for file in files)
+    result: dict[str, Any] = {
+        "path": path, "mods": mod_ids, "winner": None, "colliding_keys": [], "key_conflicts": [],
+    }
+    if not any(file.merges_toml for file in files):
+        winner = mod_ids[-1]
+        return {
+            **result, "winner": winner, "resolution": "file-override", "severity": "warn",
+            "summary": f"{path} · {winner} supplies the file over {', '.join(mod_ids[:-1])}.",
+        }
+    if not all(file.merges_toml for file in files):
+        return {
+            **result, "resolution": "TOML replacement and merge", "severity": "warn",
+            "summary": f"{path} · Whole-file replacement and TOML patches from {', '.join(mod_ids)}.",
+        }
+
+    key_owners: dict[tuple[str, str], list[str]] = {}
+    for file in files:
+        try:
+            src = _overlay_source_path(file.mod, file.source)
+            keys = _overlay_patch_keys(src.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {
+                **result, "resolution": "Unverified TOML overlap", "severity": "warn",
+                "summary": f"{path} · Could not verify TOML key precedence for all patches.",
+            }
+        for section_key in keys:
+            owners = key_owners.setdefault(section_key, [])
+            if not owners or owners[-1] != file.mod.id:
+                owners.append(file.mod.id)
+
+    key_conflicts = [
+        {"key": f"[{section}].{key}" if section else key, "mods": owners, "winner": owners[-1]}
+        for (section, key), owners in key_owners.items() if len(owners) >= 2
+    ]
+    key_conflicts.sort(key=lambda item: item["key"])
+    if not key_conflicts:
+        return {
+            **result, "resolution": "key-merged", "severity": "info",
+            "summary": f"{path} · No shared setting keys detected across {', '.join(mod_ids)}.",
+        }
+    winners = {item["winner"] for item in key_conflicts}
+    shown = "; ".join(f"{item['winner']} takes precedence for {item['key']}" for item in key_conflicts[:4])
+    extra = f" (+{len(key_conflicts) - 4} more keys)" if len(key_conflicts) > 4 else ""
+    return {
+        **result,
+        "winner": next(iter(winners)) if len(winners) == 1 else None,
+        "resolution": "same-key override",
+        "severity": "warn",
+        "colliding_keys": [item["key"] for item in key_conflicts],
+        "key_conflicts": key_conflicts,
+        "summary": f"{path} · TOML merge · {shown}{extra}.",
+    }
+
+
 def detect_overlay_conflicts(
     mods: list[ModPackage],
     enabled_ids: set[str] | list[str] | tuple[str, ...],
@@ -6784,90 +6878,48 @@ def detect_overlay_conflicts(
     if len(active_overlays) < 2:
         return []
 
-    by_path: dict[str, list[ModPackage]] = {}
+    by_path: dict[str, list[_OverlayFile]] = {}
     for mod in active_overlays:
         for rel_str in mod.deploy_meta.get("overlay_files", []):
-            norm = PurePosixPath(str(rel_str)).as_posix()
-            by_path.setdefault(norm, []).append(mod)
+            source = PurePosixPath(str(rel_str)).as_posix()
+            lower = source.lower()
+            patch = lower.endswith(".toml.patch") and len(source) > len(".toml.patch")
+            target = source[:-len(".patch")] if patch else source
+            merges_toml = patch or (
+                lower.endswith(".toml") and len(source) > len(".toml") and bool(mod.deploy_meta.get("merge_toml", True))
+            )
+            by_path.setdefault(_overlay_pack_key(target), []).append(_OverlayFile(mod, source, target, merges_toml))
 
     conflicts: list[dict[str, Any]] = []
-    for rel_path, touching in sorted(by_path.items()):
-        if len(touching) < 2:
-            continue
-        mod_ids = [m.id for m in touching]
-        winner = touching[-1].id
-        if rel_path.lower().endswith(".toml"):
-            key_owners: dict[tuple[str, str], list[str]] = {}
-            for mod in touching:
-                try:
-                    src = _overlay_source_path(mod, rel_path)
-                    text = src.read_text(encoding="utf-8", errors="replace")
-                    for skey in _extract_toml_keys(text):
-                        key_owners.setdefault(skey, []).append(mod.id)
-                except (OSError, ValueError):
-                    continue
-            colliding_keys = sorted(
-                f"[{sec}].{k}" if sec else k
-                for (sec, k), owners in key_owners.items()
-                if len(owners) >= 2
-            )
-            if colliding_keys:
-                conflicts.append({
-                    "path": rel_path,
-                    "mods": mod_ids,
-                    "winner": winner,
-                    "resolution": "same-key override",
-                    "severity": "warn",
-                    "colliding_keys": colliding_keys,
-                    "summary": (
-                        f"{rel_path}: same-key override ({', '.join(colliding_keys[:4])}"
-                        + (f" +{len(colliding_keys) - 4}" if len(colliding_keys) > 4 else "")
-                        + f") — {winner} wins"
-                    ),
-                })
-            else:
-                conflicts.append({
-                    "path": rel_path,
-                    "mods": mod_ids,
-                    "winner": winner,
-                    "resolution": "key-merged",
-                    "severity": "info",
-                    "colliding_keys": [],
-                    "summary": f"{rel_path}: key-merged cleanly across {', '.join(mod_ids)}",
-                })
-        else:
-            conflicts.append({
-                "path": rel_path,
-                "mods": mod_ids,
-                "winner": winner,
-                "resolution": "file-override",
-                "severity": "warn",
-                "colliding_keys": [],
-                "summary": f"{rel_path}: full file override — {winner} wins over {', '.join(mod_ids[:-1])}",
-            })
+    for _, files in sorted(by_path.items()):
+        mod_ids = list(dict.fromkeys(file.mod.id for file in files))
+        if len(mod_ids) >= 2:
+            conflicts.append(_overlay_file_conflict(files, mod_ids))
 
-    # Also detect [[site_edit]] overlaps targeting the same file across 2+ overlays.
-    edits_by_file: dict[str, list[tuple[str, dict[str, str]]]] = {}
+    edits_by_file: dict[str, list[tuple[str, str, dict[str, str]]]] = {}
     for mod in active_overlays:
         for edit in mod.deploy_meta.get("site_edits", []):
             if isinstance(edit, dict) and edit.get("file"):
-                edits_by_file.setdefault(PurePosixPath(str(edit["file"])).as_posix(), []).append((mod.id, edit))
-    for target_file, items in sorted(edits_by_file.items()):
-        unique_mods = list(dict.fromkeys(mid for mid, _ in items))
+                target = PurePosixPath(str(edit["file"])).as_posix()
+                edits_by_file.setdefault(_overlay_pack_key(target), []).append((mod.id, target, edit))
+    for _, items in sorted(edits_by_file.items()):
+        unique_mods = list(dict.fromkeys(mid for mid, _, _ in items))
         if len(unique_mods) < 2:
             continue
-        finds = [str(e.get("find", "")) for _, e in items if e.get("find")]
+        target_file = min(target for _, target, _ in items)
+        finds = [str(edit["find"]) for _, _, edit in items if edit.get("find")]
         has_dup_find = len(finds) != len(set(finds))
         conflicts.append({
             "path": target_file,
             "mods": unique_mods,
-            "winner": unique_mods[-1],
-            "resolution": "same-key override" if has_dup_find else "key-merged",
+            "winner": None,
+            "resolution": "Site edit overlap",
             "severity": "warn" if has_dup_find else "info",
             "colliding_keys": [],
+            "key_conflicts": [],
             "summary": (
-                f"{target_file}: site_edit overlap ({'colliding find text' if has_dup_find else 'chained edits'}) "
-                f"across {', '.join(unique_mods)}"
+                f"{target_file} · {'Repeated find text' if has_dup_find else 'Sequential site edits'} "
+                f"from {', '.join(unique_mods)}. Results depend on the site text and earlier edits."
             ),
         })
 
