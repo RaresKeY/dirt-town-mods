@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -101,7 +102,10 @@ def deployment_selection_stamp(game_dir: Path | None) -> str:
 
 
 def _archive_root(library_root: Path) -> Path:
-    return library_root.with_name("archived-mods")
+    archive = library_root.parent.resolve() / "archived-mods"
+    if archive.is_symlink() or (archive.exists() and archive.resolve() != archive):
+        raise ValueError(f"Archive directory must be a local folder: {archive}")
+    return archive
 
 
 def _locations(kit_dir: Path, data_dir: Path) -> dict[Path, str]:
@@ -112,8 +116,6 @@ def _locations(kit_dir: Path, data_dir: Path) -> dict[Path, str]:
             raise ValueError("Open the loader and its library from a folder separate from the Dirt Town installation.")
         if any(archive.is_relative_to(other) for other in locations):
             raise ValueError("The archive must be outside every mod library directory.")
-        if archive.is_symlink() or (archive.exists() and archive.resolve() != archive):
-            raise ValueError(f"Archive directory must be a local folder: {archive}")
     return locations
 
 
@@ -136,12 +138,11 @@ def _matching_copies(locations: dict[Path, str], mod_id: str) -> list[core.ModPa
     ]
 
 
-def _archive_moves(copies: Sequence[core.ModPackage]) -> list[tuple[Path, Path]]:
+def _archive_moves(sources: Sequence[Path]) -> list[tuple[Path, Path]]:
     groups: dict[Path, Path] = {}
     moves = []
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    for mod in copies:
-        source = mod.root_dir
+    for source in sources:
         root = source.parent
         if root not in groups:
             archive = _archive_root(root)
@@ -151,7 +152,8 @@ def _archive_moves(copies: Sequence[core.ModPackage]) -> list[tuple[Path, Path]]
     return moves
 
 
-def _move_all(moves: Sequence[tuple[Path, Path]]) -> None:
+@contextmanager
+def _move_all(moves: Sequence[tuple[Path, Path]]) -> Iterator[None]:
     completed = []
     try:
         for source, target in moves:
@@ -159,7 +161,8 @@ def _move_all(moves: Sequence[tuple[Path, Path]]) -> None:
                 raise ValueError(f"Another item already occupies {target}. Move it first.")
             source.rename(target)
             completed.append((source, target))
-    except (OSError, ValueError) as error:
+        yield
+    except BaseException as error:
         failed = []
         for source, target in reversed(completed):
             try:
@@ -173,13 +176,28 @@ def _move_all(moves: Sequence[tuple[Path, Path]]) -> None:
         raise
 
 
+def install_imported_package(staged: core.ModPackage, destination: Path) -> core.ModPackage:
+    """Install a staged import and archive its previous directory under the caller's operation lock."""
+    if destination.is_symlink():
+        raise ValueError(f"Mod destination must not be a symlink: {destination}")
+    moves = []
+    if destination.exists():
+        if not destination.is_dir():
+            raise ValueError(f"Mod destination must be a directory: {destination}")
+        moves = _archive_moves([destination])
+    with _move_all([*moves, (staged.root_dir, destination)]):
+        load = core.load_mod_manifest if staged.is_native else core.load_pkg_metadata
+        return load(destination)
+
+
 def archive_mod(kit_dir: Path, data_dir: Path, mod_id: str) -> None:
     with core.operation_lock(data_dir):
         locations = _locations(kit_dir, data_dir)
         copies = _matching_copies(locations, mod_id)
         if not copies:
             raise ValueError(f"Mod {mod_id!r} is no longer in the library.")
-        _move_all(_archive_moves(copies))
+        with _move_all(_archive_moves([mod.root_dir for mod in copies])):
+            pass
 
 
 def restore_archived(
@@ -207,7 +225,7 @@ def restore_archived(
         target = root / source.name
         if (target.exists() or target.is_symlink()) and not any(mod.root_dir == target for mod in copies):
             raise ValueError(f"Another item already occupies {target}. Move it first.")
-        moves = _archive_moves(copies)
-        _move_all([*moves, (source, target)])
-        load = core.load_mod_manifest if (target / "mod.json").is_file() else core.load_pkg_metadata
-        return load(target)
+        moves = _archive_moves([mod.root_dir for mod in copies])
+        with _move_all([*moves, (source, target)]):
+            load = core.load_mod_manifest if archived.mod.is_native else core.load_pkg_metadata
+            return load(target)

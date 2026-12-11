@@ -12,6 +12,7 @@ from test_loader import LOADER_DIR, make_synthetic_plugin_zip, make_synthetic_wi
 
 import core
 import library
+import packs
 
 
 class TestModLibrary(unittest.TestCase):
@@ -124,6 +125,128 @@ class TestModLibrary(unittest.TestCase):
         self.assertEqual(displaced.mod.version, reimported.version)
         self.assertEqual((displaced.mod.root_dir / "plugin.dll").read_bytes(), reimport_bytes)
         self.assertEqual(core.discover_mods(self.kit, self.data), [restored])
+
+    def test_import_preserves_same_version_with_user_edits(self):
+        original = self._package(self.data, "sample", "0.2.0")
+        settings = original / "settings.toml"
+        original_settings = b"volume = 0.25\r\n"
+        settings.write_bytes(original_settings)
+        source = self.root / "sample.zip"
+        imported_bytes = make_synthetic_plugin_zip(source, "sample", "Sample", "plugin.dll", self.stock_sha)
+
+        imported = core.import_mod_zip(source, self.data)
+
+        self.assertEqual(imported.root_dir, original)
+        self.assertEqual((original / "plugin.dll").read_bytes(), imported_bytes)
+        self.assertFalse(settings.exists())
+        archived, = self._archived()
+        self.assertEqual(archived.mod.version, imported.version)
+        self.assertEqual((archived.mod.root_dir / settings.name).read_bytes(), original_settings)
+        self.assertEqual(core.discover_mods(self.kit, self.data), [imported])
+
+        restored = self._restore(archived, replace=True)
+        self.assertEqual(restored.root_dir, original)
+        self.assertEqual(settings.read_bytes(), original_settings)
+        self.assertNotEqual((original / "plugin.dll").read_bytes(), imported_bytes)
+
+    def test_pack_replacement_archives_old_import(self):
+        original = self._package(self.data, "sample")
+        (original / "settings.toml").write_bytes(b"volume = 0.25\n")
+        sender = self.root / "sender"
+        updated = self._package(sender, "sample", "2.0.0")
+        source = self.root / "sample.dtpack.zip"
+        packs.export_pack_zip(source, "Sample", [core.load_mod_manifest(updated)], ["sample"])
+
+        result = packs.apply_pack_import(source, self.kit, self.data, overwrite_existing=True)
+
+        imported, = result.imported_mods
+        self.assertEqual((imported.root_dir, imported.version), (original, "2.0.0"))
+        archived, = self._archived()
+        self.assertEqual(archived.mod.version, "1.0.0")
+        self.assertEqual((archived.mod.root_dir / "settings.toml").read_bytes(), b"volume = 0.25\n")
+
+    def test_foreign_dll_replacement_archives_old_import(self):
+        self.game.mkdir()
+        source = self.game / "winmm.dll"
+        old_dll = make_synthetic_win64_dll(b"FOREIGN-OLD")
+        source.write_bytes(old_dll)
+        original = core.import_foreign_dll_from_game(self.game, self.data, source.name)
+        (original.root_dir / "settings.ini").write_bytes(b"[User]\nenabled=1\n")
+        new_dll = make_synthetic_win64_dll(b"FOREIGN-NEW")
+        source.write_bytes(new_dll)
+
+        imported = core.import_foreign_dll_from_game(self.game, self.data, source.name)
+
+        self.assertEqual(imported.root_dir, original.root_dir)
+        self.assertEqual((imported.root_dir / source.name).read_bytes(), new_dll)
+        archived, = self._archived()
+        self.assertEqual((archived.mod.root_dir / source.name).read_bytes(), old_dll)
+        self.assertEqual((archived.mod.root_dir / "settings.ini").read_bytes(), b"[User]\nenabled=1\n")
+
+    def test_import_rolls_back_when_move_or_final_validation_fails(self):
+        rename = Path.rename
+        load = core.load_mod_manifest
+        for mod_id, fail_move in (("failed-move", True), ("failed-validation", False)):
+            with self.subTest(mod_id=mod_id):
+                original = self._package(self.data, mod_id)
+                old_dll = (original / "plugin.dll").read_bytes()
+                source = self.root / f"{mod_id}.zip"
+                make_synthetic_plugin_zip(source, mod_id, "Sample", "plugin.dll", self.stock_sha)
+
+                def attempt_rename(path, target):
+                    if fail_move and target == original and path.name == "pkg":
+                        raise OSError("cannot move staged package")
+                    return rename(path, target)
+
+                def attempt_load(path):
+                    if not fail_move and path == original:
+                        raise ValueError("cannot load installed package")
+                    return load(path)
+
+                with patch.object(Path, "rename", attempt_rename), patch.object(core, "load_mod_manifest", attempt_load):
+                    with self.assertRaisesRegex((OSError, ValueError), r"cannot (move|load)"):
+                        core.import_mod_zip(source, self.data)
+
+                self.assertEqual((original / "plugin.dll").read_bytes(), old_dll)
+                self.assertEqual((original / "notes.txt").read_bytes(), b"1.0.0")
+                self.assertFalse(self._archived())
+
+    def test_failed_import_reports_archive_when_rollback_fails(self):
+        original = self._package(self.data, "sample")
+        source = self.root / "sample.zip"
+        make_synthetic_plugin_zip(source, "sample", "Sample", "plugin.dll", self.stock_sha)
+        rename = Path.rename
+
+        def fail_move(path, target):
+            if target == original:
+                raise PermissionError("cannot move to active path")
+            return rename(path, target)
+
+        with patch.object(Path, "rename", fail_move):
+            with self.assertRaisesRegex(ValueError, "Some copies still need recovery from:") as failed:
+                core.import_mod_zip(source, self.data)
+
+        archived, = self._archived()
+        self.assertFalse(original.exists())
+        self.assertIn(str(archived.mod.root_dir), str(failed.exception))
+        self.assertEqual(self._restore(archived).root_dir, original)
+
+    def test_import_does_not_archive_through_a_link(self):
+        original = self._package(self.data, "sample")
+        outside = self.root / "outside"
+        outside.mkdir()
+        try:
+            (self.data / "archived-mods").symlink_to(outside, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("directory symlinks are unavailable")
+        source = self.root / "sample.zip"
+        make_synthetic_plugin_zip(source, "sample", "Sample", "plugin.dll", self.stock_sha)
+
+        with self.assertRaisesRegex(ValueError, "Archive directory must be a local folder"):
+            core.import_mod_zip(source, self.data)
+
+        self.assertEqual((original / "notes.txt").read_bytes(), b"1.0.0")
+        self.assertFalse(list(outside.iterdir()))
 
     def test_removal_reports_required_dependencies_and_preserves_profiles(self):
         self._package(self.kit, "base")

@@ -3518,6 +3518,8 @@ def import_mod_zip(
     The confirmation receives the DLLs to approve and whether normal classification failed.
     Modpacks can opt into the fallback through an explicit chainload package declaration.
     """
+    from library import install_imported_package
+
     zip_path = zip_path.expanduser().resolve()
     if not zip_path.is_file():
         raise ValueError(f"Mod archive not found: {zip_path}")
@@ -3677,13 +3679,7 @@ def import_mod_zip(
 
             with operation_lock(data_dir):
                 dest_dir = mods_root / pkg.id
-                if dest_dir.is_symlink():
-                    raise ValueError(f"Mod destination must not be a symlink: {dest_dir}")
-                previous = Path(td) / "previous"
-                replacing = dest_dir.exists()
-                if replacing:
-                    if not dest_dir.is_dir():
-                        raise ValueError(f"Mod destination must be a directory: {dest_dir}")
+                if dest_dir.is_dir() and not dest_dir.is_symlink():
                     if chainload_entry is not None:
                         if (dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file():
                             raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
@@ -3695,14 +3691,7 @@ def import_mod_zip(
                                     CHAINLOAD_ADAPTER_SOURCE_FORMAT, "proxy_version_dll",
                                 }):
                             raise ValueError(f"A different mod already uses '{pkg.id}'. Choose another adapter ID.")
-                    dest_dir.rename(previous)
-                try:
-                    staged.rename(dest_dir)
-                except OSError:
-                    if replacing:
-                        previous.rename(dest_dir)
-                    raise
-                return load_mod_manifest(dest_dir) if is_native else load_pkg_metadata(dest_dir)
+                return install_imported_package(pkg, dest_dir)
 
 
 def _local_source_info(path: Path) -> os.stat_result:
@@ -4033,6 +4022,8 @@ def import_mod_source(
 
 def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str = HOST_DLL_NAME) -> ModPackage:
     """Import an existing unmanaged foreign version.dll or winmm.dll from game_dir into a managed mod."""
+    from library import install_imported_package
+
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     norm_name = dll_name.strip()
@@ -4138,13 +4129,7 @@ def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str =
                 })
 
             pkg = load_pkg_metadata(staged)
-            dest_dir = mods_root / pkg.id
-            if dest_dir.is_symlink():
-                raise ValueError(f"Mod destination must not be a symlink: {dest_dir}")
-            if dest_dir.exists():
-                shutil.rmtree(dest_dir)
-            staged.rename(dest_dir)
-            return load_pkg_metadata(dest_dir)
+            return install_imported_package(pkg, mods_root / pkg.id)
 
 
 def _check_stock_files(

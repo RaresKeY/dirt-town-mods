@@ -48,8 +48,6 @@ from core import (
     import_mod_zip,
     is_first_party_dll_digest,
     collect_untrusted_dll_entries,
-    load_mod_manifest,
-    load_pkg_metadata,
     load_profiles,
     normalize_chainload_name,
     operation_lock,
@@ -59,6 +57,7 @@ from core import (
     write_config_text,
 )
 from diagnostics import PrivacyScrubber
+from library import install_imported_package
 from verify import sha256_bytes, sha256_file
 
 
@@ -2271,21 +2270,7 @@ def _import_single_bundled_mod(
                 raise ValueError(f"Pack integrity error: imported mod '{entry.id}' hash mismatch")
 
         with operation_lock(data_dir):
-            dest_dir = mods_root / staged_pkg.id
-            if dest_dir.is_symlink():
-                raise ValueError(f"Mod destination must not be a symlink: {dest_dir}")
-            backup_dir = td_path / "old_backup"
-            moved_old = False
-            try:
-                if dest_dir.exists():
-                    dest_dir.rename(backup_dir)
-                    moved_old = True
-                staged_pkg.root_dir.rename(dest_dir)
-            except Exception:
-                if moved_old and not dest_dir.exists() and backup_dir.exists():
-                    backup_dir.rename(dest_dir)
-                raise
-            return load_mod_manifest(dest_dir) if (dest_dir / "mod.json").is_file() else load_pkg_metadata(dest_dir)
+            return install_imported_package(staged_pkg, mods_root / staged_pkg.id)
 
 
 def _write_pack_config_safely(

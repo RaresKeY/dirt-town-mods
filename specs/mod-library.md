@@ -18,10 +18,18 @@ Both desktop loader UIs offer **Library… → Remove from Library** and
   available copies before restoring, or cancel to keep the current version.
   The desktop selection for a restored mod takes precedence over choices saved
   in-game for the earlier deployment until the next Apply to Steam.
-- Library moves share the loader's operation lock with Apply and ZIP import.
+- Importing a package over an existing imported copy moves the previous
+  directory to `archived-mods/`, preserving local files and edits even when both
+  copies have the same version label. Recover the previous package in
+  **Archived Mods**. This applies to direct imports, replacements approved
+  during bundled pack import, and DLLs imported from the game folder. Profiles
+  continue selecting the active copy by mod ID. Per-profile and per-build
+  version selection remains open.
+- Library moves and imports share the loader's operation lock with Apply.
   When a move fails, the loader attempts to return all moved packages to their
   original folders and reports any archive location that still needs recovery.
 
 The focused tests cover bundled and imported copies, duplicate IDs, dependent
-mods and saved profiles, re-imports, managed deployment cleanup, and failed
-moves during removal and restoration.
+mods and saved profiles, preservation of local edits during replacement,
+managed deployment cleanup, and rollback after failed moves or import
+validation.
