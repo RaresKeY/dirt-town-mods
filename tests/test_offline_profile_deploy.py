@@ -3,7 +3,7 @@
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import struct
 import subprocess
@@ -21,7 +21,7 @@ from deployment_journal import pending_deployment
 from verify import sha256_file
 
 
-_OFFLINE_PROFILE = Path("out/home/local")
+_OFFLINE_PROFILE = Path("out", "home", "local")
 _BUILD = "27290801"
 _MANIFEST = f"stock-files-{_BUILD}.sha256"
 _SAVE = "saves/flower_hill.save"
@@ -128,7 +128,7 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
 
     def _assert_rejected_before_switch(self, game: Path, profile: Path, mod: core.ModPackage) -> None:
         before = _files(game)
-        with self.assertRaisesRegex(ValueError, r"(?i)profile|nested|disjoint|link|reparse"):
+        with self.assertRaisesRegex(ValueError, r"(?i)profile|nested|disjoint|link|reparse|traversal"):
             self._apply(mod, profile=profile, game=game, switch_saves=True)
         self.assertFalse((profile / core.saves.SAVE_BACKUP_DIR_NAME / save_sets.SAVE_SET_DIR_NAME / "state.json").exists())
         self.assertFalse(pending_deployment(self.data, game))
@@ -174,7 +174,7 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
 
     def test_unsupported_nested_profiles_fail_before_saving_pending_state(self) -> None:
         package = self._official()
-        for relative in ("out/home/other", "out/home/local/child", "out/alternate"):
+        for relative in (_OFFLINE_PROFILE.parent / "other", _OFFLINE_PROFILE / "child", Path("out", "alternate")):
             with self.subTest(relative=relative):
                 selected = self.game / relative
                 _write(selected, _SAVE, _save_bytes(7, b"profile fixture"))
@@ -182,6 +182,44 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
         _write(self.profile, _SAVE, _save_bytes(7, b"offline fixture"))
         alias = self.profile.parent / "other" / ".." / self.profile.name
         self._assert_rejected_before_switch(self.game, alias, package)
+
+    def test_explicit_offline_map_switch_restores_player_edits(self) -> None:
+        directory = "sites/quarry"
+        descriptor = f"{directory}/quarry.toml"
+        generated = f"{directory}/generator.txt"
+        notes = f"{directory}/notes/player.txt"
+        stock_map = b'[site]\nname = "Quarry"\n'
+        edited_map = b'[site]\nname = "Player quarry"\n'
+        package = self._import("quarry", {descriptor: stock_map, generated: b"generated content"})
+        self.assertEqual(package.kind, "map")
+        vanilla = _save_bytes(11, b"vanilla progress before the custom map")
+        _write(self.profile, _SAVE, vanilla)
+
+        installed = self._apply(package, profile=self.profile, switch_saves=True)
+        self.assertEqual(installed["save_switch"]["save_set_status"], "kept")
+        self.assertEqual((self.profile / _SAVE).read_bytes(), vanilla)
+        self.assertEqual((self.profile / descriptor).read_bytes(), stock_map)
+        self.assertTrue((self.profile / generated).is_file())
+        _write(self.profile, descriptor, edited_map)
+        _write(self.profile, notes, b"player map edits")
+        (self.profile / generated).unlink()
+        map_progress = _save_bytes(12, b"progress on the custom map")
+        _write(self.profile, _SAVE, map_progress)
+
+        uninstalled = core.uninstall_from_steam(
+            self.game, self.data, profile_dir=self.profile, backup_saves=False, switch_saves=True,
+        )
+        self.assertTrue(uninstalled["save_switch"]["switched"])
+        self.assertFalse((self.profile / directory).exists())
+        self.assertEqual((self.profile / _SAVE).read_bytes(), vanilla)
+
+        resumed = self._apply(package, profile=self.profile, switch_saves=True)
+        self.assertEqual(resumed["save_switch"]["save_set_status"], "resumed")
+        self.assertEqual((self.profile / _SAVE).read_bytes(), map_progress)
+        self.assertEqual((self.profile / descriptor).read_bytes(), edited_map)
+        self.assertEqual((self.profile / notes).read_bytes(), b"player map edits")
+        self.assertFalse((self.profile / generated).exists())
+        self.assertFalse(save_sets.has_pending_save_switch(self.profile))
 
     def test_offline_profile_rejects_each_symlinked_component(self) -> None:
         package = self._official()
@@ -234,7 +272,7 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
         authorized = self.root / "external-profile"
         authorized.mkdir()
         self._apply(self._official(), profile=authorized)
-        forged = self.game / "out/home/other"
+        forged = self.profile.parent / "other"
         _write(forged, _PAYLOAD, b"unowned profile data")
         receipt_path = self.game / core.STATE_FILENAME
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -250,6 +288,15 @@ class OfflineProfileDeploymentTests(unittest.TestCase):
             core.uninstall_from_steam(self.game, self.data, profile_dir=authorized, backup_saves=False)
         self.assertEqual(_files(self.game), before)
         self.assertEqual(_files(authorized), before_external)
+
+    def test_runtime_parsers_reject_targets_in_the_offline_profile_root(self) -> None:
+        for parser in (core._winmm_companion_path, core.normalize_chainload_mods_dir):
+            for root in ("out", "OUT"):
+                protected = PurePosixPath(root, "home", "local", "payload").as_posix()
+                with self.subTest(parser=parser.__name__, root=root), self.assertRaises(ValueError):
+                    parser(protected)
+        self.assertEqual(core._winmm_companion_path("mod_tools/payload.ini"), PurePosixPath("mod_tools/payload.ini"))
+        self.assertEqual(core.normalize_chainload_mods_dir("dt_loader_mods/adapter"), "dt_loader_mods/adapter")
 
     def test_cli_recovery_requires_both_offline_and_external_profiles(self) -> None:
         from main import main
