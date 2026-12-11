@@ -292,6 +292,8 @@ def build_portable_zip(
         "install_inventory.py",
         "library.py",
         "main.py",
+        "native-hook-catalog.json",
+        "native_hooks.py",
         "package_check.py",
         "packs.py",
         "save_sets.py",

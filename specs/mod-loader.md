@@ -255,14 +255,36 @@ refusing a loadout with no surviving mod or chainload.
   ask for a compatible library or service version.
 - [ ] Look into keeping multiple versions of a mod installed and choosing the
   right one per profile and game build.
-- [ ] Extend conflict reporting to verified native hook overlaps. The overlay
-  preview already reports file replacements and per-key winners for simple
-  TOML patches. Dynamic patches and site edits retain conditional status.
+- [x] Extend conflict reporting to verified native hook overlaps. [Native hook overlap report](#native-hook-overlap-report)
 - [x] Roll back a failed Apply with game and profile before-images.
 - [x] Preview the last applied loadout after a game update and stage it with
   recently added mods disabled. [Review after a game update](#review-after-a-game-update)
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
+
+### Native hook overlap report
+
+**Compatibility** in Qt and Tk reports native hook evidence for checked mods
+in the deployment log. Use `native-hooks --game <folder>` from the CLI. It
+uses the normal default selection, or accepts `--profile <name>` or repeated
+`--mod <id>` to compare a particular set. `--json` includes coverage per
+component and each intersecting half-open RVA range.
+
+The catalog is part of the loader and matches the exact SHA-256 of the
+selected executable and each audited DLL, including the bundled host used
+for Apply. The initial catalog covers the four supported executable hashes
+and the audited DLLs shipped with v0.6.8. Changed, missing, and unaudited
+DLLs have unverified coverage. The report never reads a catalog from a mod
+package or loads its DLL.
+
+An exact call or SDL thunk with the same original target or slot can chain.
+An exact patch with matching verified expected and replacement bytes can
+share the site. Partial intersections, jump intersections, incompatible
+operation types, and mismatched signatures report conflicting ranges. An
+exact otherwise comparable overlap without the evidence to establish a shared
+effect remains unverified. The report covers static audited sites. Runtime
+conditions, dynamic hooks, and foreign chainloads can change what loads.
+The runtime host still validates actual writes and controls initialization.
 
 ### Installed mod inventory
 

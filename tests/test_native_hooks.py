@@ -1,0 +1,114 @@
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tests.test_loader import LOADER_DIR, make_synthetic_plugin_zip, make_synthetic_win64_dll
+
+import core
+import native_hooks
+
+
+class TestNativeHooks(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.game = self.root / "game"
+        self.kit = self.root / "kit"
+        self.data = self.root / "data"
+        self.catalog_dir = self.root / "loader"
+        self.game.mkdir()
+        self.catalog_dir.mkdir()
+        (self.kit / "runtime").mkdir(parents=True)
+        self.host = self.kit / "runtime/version.dll"
+        self.host.write_bytes(make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE))
+        self.exe = self.game / "dirttown.exe"
+        self.exe.write_bytes(b"exact game fixture")
+        self.digest = core.sha256_file(self.exe)
+        self.records = {}
+
+    def add_package(self, name, sites):
+        archive = self.root / f"{name}.zip"
+        make_synthetic_plugin_zip(archive, name, name, f"{name}.dll", self.digest)
+        package = core.import_mod_zip(archive, self.data)
+        self.add_record(name, package.plugin_dll, sites)
+        return package
+
+    def add_record(self, mod_id, dll, sites):
+        self.records[mod_id] = {"dll_sha256": core.sha256_file(dll), "sites": sites}
+
+    def write_catalog(self):
+        catalog = {"schema": 1, "release": "v0.6.8", "builds": {
+            self.digest: {"build_id": "27184849", "mods": self.records},
+        }}
+        (self.catalog_dir / native_hooks.CATALOG_FILENAME).write_text(json.dumps(catalog), encoding="utf-8")
+
+    def inspect(self, *packages, explicit_chainloads=False):
+        return native_hooks.inspect_native_hooks(
+            self.game, packages, self.kit, self.catalog_dir, explicit_chainloads=explicit_chainloads,
+        )
+
+    def test_exact_sites_distinguish_shared_exclusive_and_unknown_ranges(self):
+        first_signature, different_signature = "a" * 64, "b" * 64
+        self.add_record("<host>", self.host, [[100, 5, "hook_call", first_signature]])
+        alpha = self.add_package("alpha", [
+            [100, 5, "hook_call", first_signature], [108, 7, "hook_sdl_thunk", first_signature],
+            [115, 2, "patch_bytes", first_signature], [120, 6, "hook_jump", None],
+            [128, 2, "patch_bytes", None], [130, 7, "hook_sdl_thunk", first_signature],
+        ])
+        beta = self.add_package("beta", [
+            [100, 5, "hook_call", first_signature], [108, 7, "hook_sdl_thunk", first_signature],
+            [115, 2, "patch_bytes", first_signature], [117, 2, "patch_bytes", different_signature],
+            [125, 2, "patch_bytes", different_signature], [128, 2, "patch_bytes", None],
+            [130, 7, "hook_sdl_thunk", different_signature],
+        ])
+        self.write_catalog()
+        report = self.inspect(alpha, beta, explicit_chainloads=True)
+        package_overlaps = [item for item in report.overlaps if item.left.mod_id != "<host>"]
+        self.assertEqual([(item.left.rva, item.right.rva, item.status) for item in package_overlaps], [
+            (100, 100, "chainable"), (108, 108, "chainable"), (115, 115, "identical-patch"),
+            (120, 125, "collision"), (128, 128, "unverified"), (130, 130, "collision"),
+        ])
+        self.assertEqual(sum(item.left.mod_id == "<host>" for item in report.overlaps), 2)
+        self.assertEqual([item.status for item in report.coverage], ["audited"] * 3)
+        self.assertIn("Explicit chainloads have no native hook evidence", native_hooks.format_native_hooks(report))
+
+        import main as cli
+
+        args = ["--data", str(self.data), "--kit", str(self.kit), "native-hooks", "--game", str(self.game),
+                "--mod", alpha.id, "--mod", beta.id, "--json"]
+        with patch.object(cli, "LOADER_DIR", self.catalog_dir), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(args), 0)
+        self.assertEqual(len(json.loads(output.getvalue())["overlaps"]), len(report.overlaps))
+
+    def test_changed_binary_and_unrecognized_build_have_no_verified_overlap(self):
+        alpha = self.add_package("alpha", [[100, 5, "hook_call", "a" * 64]])
+        beta = self.add_package("beta", [[100, 5, "hook_call", "a" * 64]])
+        self.write_catalog()
+        beta.plugin_dll.write_bytes(make_synthetic_win64_dll(b"different payload"))
+
+        report = self.inspect(alpha, beta)
+        self.assertEqual(report.build_id, "27184849")
+        self.assertEqual(report.overlaps, ())
+        self.assertEqual(report.coverage[1].status, "audited")
+        self.assertIn("SHA-256 differs", report.coverage[2].detail)
+
+        self.exe.write_bytes(b"other executable")
+        report = self.inspect(alpha, beta)
+        self.assertIsNone(report.build_id)
+        self.assertEqual(report.overlaps, ())
+        self.assertTrue(all(entry.status == "unverified" for entry in report.coverage))
+
+    def test_invalid_site_cannot_count_as_audited_coverage(self):
+        alpha = self.add_package("alpha", [[100, 6, "hook_call", "a" * 64]])
+        self.write_catalog()
+
+        report = self.inspect(alpha)
+
+        self.assertEqual(report.coverage[1].status, "unverified")
+        self.assertIn("invalid hook", report.coverage[1].detail)
+        self.assertEqual(report.overlaps, ())

@@ -485,6 +485,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
         required_loader_files = {
             "loader/deployment_journal.py",
             "loader/install_inventory.py", "loader/library.py", "loader/package_check.py",
+            "loader/native-hook-catalog.json", "loader/native_hooks.py",
             "loader/save_sets.py", "loader/updates.py", "loader/win_dnd.py",
             *(f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()),
         }
@@ -500,6 +501,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertLessEqual(required_loader_files, names)
                 self.assertIn("loader/library.py", zf.read("SHA256SUMS").decode("utf-8"))
+                self.assertIn("loader/native-hook-catalog.json", zf.read("SHA256SUMS").decode("utf-8"))
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
 
             # 2) All-in-one bundle ZIP includes loader/win_dnd.py.
@@ -510,6 +512,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertLessEqual(required_loader_files, names)
                 self.assertIn("loader/library.py", zf.read("SHA256SUMS").decode("utf-8"))
+                self.assertIn("loader/native-hook-catalog.json", zf.read("SHA256SUMS").decode("utf-8"))
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
 
             # 3) Windows portable ZIP includes loader/win_dnd.py and updated Start Loader.cmd.
@@ -535,6 +538,7 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertLessEqual(required_loader_files, names)
                 self.assertIn("loader/library.py", zf.read("SHA256SUMS").decode("utf-8"))
+                self.assertIn("loader/native-hook-catalog.json", zf.read("SHA256SUMS").decode("utf-8"))
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
                 cmd_text = zf.read("Start Loader.cmd").decode("utf-8")
                 self.assertIn("--open %*", cmd_text)
