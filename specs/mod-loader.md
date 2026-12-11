@@ -351,16 +351,24 @@ tab shows the host's DLL load result after launch.
   again with the manual entries intact. Older saved text stays available for
   editing. Apply checks receipt-owned aliases and explains how to resolve
   one that belongs to a proxy the player has deselected.
-- [ ] **Expose disable, remove, and restore for each chainload source.**
-  Show which DLL came from the library, was entered manually, or was
-  auto-preserved from the root. Show which proxy will own `version.dll` and
-  distinguish imported, selected, applied, and runtime load states. Clearing
-  Advanced currently leaves the auto-preserved alias configured. Give that
-  alias an explicit disable action that keeps the restore copy. The same
-  fixture enabled two aliases for identical bytes when a managed import
-  retained the old auto-preserved alias in Advanced. Migrate to one
-  active copy. Test migration, disable, and uninstall with the original
-  bytes and unrelated player files preserved.
+- [x] **Expose the source and loading controls for chainloads.**
+  Installation details identify the root `version.dll` owner and the
+  configured library, manual, and preserved DLLs. Use **Manual chainload**
+  for manually entered files and **Remove from Library** for an imported
+  proxy. Clear **Load preserved version.dll** in Advanced and Apply to
+  disable the preserved DLL. Apply records the choice for that game folder.
+  Uninstall restores the verified original DLL. A matching library DLL
+  takes precedence over the retained copy, including a duplicate alias
+  that an older loader saved in Advanced.
+
+  The preserved copy stays available when disabled. Apply writes its
+  explicit veto before other inactive aliases, and the new deployment
+  supersedes earlier in-game choices. Linux, Windows Python under Proton,
+  and both offscreen desktop loaders exercised disabling, reapplying,
+  duplicate handling, and restoring the original bytes. The failure
+  fixture verified rollback of the previously applied configuration,
+  receipt, and in-game override. Live startup with third-party loaders
+  remains a separate check.
 
 ### DTML and community mod compatibility
 
