@@ -151,6 +151,11 @@ permission requirement for mouse and keyboard input. [Desktop loader
 verification](mod-loader.md#verification)
 
 - `tests/test_host_and_verify.py` compiles and runs [host/tests/test_host_core.cpp](../host/tests/test_host_core.cpp) under ASan+UBSan and builds `version.dll` from source via `host/build.py` (`-Wframe-larger-than=3072`), asserting `kernel32.dll`-only static imports and all 21 exports (`17` Windows `version.dll` exports `@1..@17` plus `ModLoaderApi @18`, `ModLoaderNoticeBottom @19`, `ModLoaderVersion @20`, `ModLoaderMachineDisplay @21`).
+- Two isolated Wine `--version` runs on stock Public `27184849` checked the
+  version floor through real host startup. A synthetic add-on requiring
+  `1.2.0` was skipped while the provider at `1.1.0` initialized. Updating only
+  the provider's manifest version to `1.2.0` let both initialize in dependency
+  order. The provider and add-on DLLs were identical across the two runs.
 - On Staging `27290801` in headless Proton at 1920×1080 and 125% UI scale,
   **Universal Mods** opened from the title screen. The Mods pager stayed put
   when hovering different entries. The Vehicle Framework SFX control changed
