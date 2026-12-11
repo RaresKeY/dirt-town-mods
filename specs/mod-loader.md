@@ -464,6 +464,11 @@ profiles. Live gameplay and provider checks happen separately.
   waits until the file is read or its absence is confirmed. A confirmed Reset
   All Controls is queued through failed reads and writes and preserves other
   plugin settings. Host regression tests cover those retry and reset paths.
+  On a copied Public install in Wine, the Windows v0.6.9 CLI applied the
+  bundle and the updated loader reapplied and uninstalled it. All three
+  settings files kept their exact bytes. A second Apply with a custom map,
+  followed by a simulated stock remap and **Swap to Vanilla Saves**, restored
+  the original save and preserved all three settings files.
   First launch with existing stock and mod remaps still needs an in-game
   Windows check.
 
