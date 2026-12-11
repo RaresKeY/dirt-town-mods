@@ -19,6 +19,17 @@
 
 ## Planned
 
+- [ ] **Simplify where mods, saves, and mod data live.**
+  Give players one documented drop-in folder for manual mod installs and
+  one place in the loader to find the active mods and saves. Inventory the
+  current game-folder and profile paths, then consolidate loader-owned
+  settings, mod data, and backups. Have the loader resolve any paths Dirt
+  Town or Steam Cloud requires. Detect older layouts and migrate safely
+  without overwriting saves or sidecars, and verify that repeated upgrades
+  leave no duplicate copies. Cover fresh installs and upgrades on Windows
+  and Steam Deck/Proton.
+  [Loader paths and save handling](specs/mod-loader.md)
+
 - [x] **Keep the third-party DLL confirmation buttons visible in the Windows
   portable loader.** The footer keeps Cancel and the confirmation button in
   view, and long warning content scrolls. Both prompts passed with a long ZIP
