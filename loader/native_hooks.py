@@ -15,6 +15,7 @@ import core
 CATALOG_FILENAME = "native-hook-catalog.json"
 _CATALOG_LIMIT = 4 << 20
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?", re.ASCII)
 _FIXED_LENGTHS = {"hook_call": 5, "hook_sdl_thunk": 7}
 _VARIABLE_LENGTHS = {"patch_bytes": 1, "hook_jump": 5}
 
@@ -85,7 +86,7 @@ def _read_catalog(path: Path) -> dict:
     except (ValueError, RecursionError) as error:
         raise ValueError("The native hook catalog is unreadable.") from error
     if (not isinstance(catalog, dict) or type(catalog.get("schema")) is not int or catalog["schema"] != 1
-            or not isinstance(catalog.get("release"), str) or not re.fullmatch(r"v[0-9.]{1,24}", catalog["release"])
+            or not isinstance(catalog.get("release"), str) or _RELEASE_TAG.fullmatch(catalog["release"]) is None
             or not isinstance(catalog.get("builds"), dict)):
         raise ValueError("The native hook catalog has an unsupported format.")
     return catalog
