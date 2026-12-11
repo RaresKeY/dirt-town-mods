@@ -2268,6 +2268,7 @@ class TkLoaderApp:
             padx=6, pady=1, cursor="hand2", command=self.on_check_compatibility,
         )
         self.compatibility_btn.pack(side="right", padx=(0, 6))
+        _TkTooltip(self.compatibility_btn, "Check build support and native hook overlap evidence for selected mods.")
         self.loadout_btn = tk.Button(
             install_hdr, text="Loadout…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
@@ -4697,11 +4698,19 @@ class TkLoaderApp:
             self._set_status_msg(f"Loadout review failed: {err}", "error")
 
     def on_check_compatibility(self) -> None:
+        import native_hooks
+
         try:
             game = Path(self.game_var.get().strip())
-            label, report = inspect_mod_build_compatibility(game, self.enabled_mods(), self.loader_dir)
+            selected = self.enabled_mods()
+            label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
             self.append_log(format_mod_build_compatibility(label, report))
-            self._set_status_msg("Build compatibility is in the deployment log.", "info")
+            hooks = native_hooks.inspect_native_hooks(
+                game, selected, self.kit_dir, self.loader_dir,
+                explicit_chainloads=bool(self.chainload_var.get().strip()),
+            )
+            self.append_log(native_hooks.format_native_hooks(hooks))
+            self._set_status_msg("Build compatibility and native hook evidence are in the deployment log.", "info")
         except (OSError, ValueError) as err:
             self._set_status_msg(str(err), "error")
 

@@ -358,16 +358,28 @@ class TestQtUI(unittest.TestCase):
             current = core.import_mod_zip(_make_native_zip(root / "new.zip", "current", "Current mod", digest), data)
             with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}):
                 win = self._new_window(kit, data, game)
+                hook_report = object()
+                native_hooks = SimpleNamespace(
+                    inspect_native_hooks=Mock(return_value=hook_report),
+                    format_native_hooks=Mock(return_value="Native hook evidence: no verified coverage."),
+                )
                 try:
-                    with patch.object(win, "enabled_mods", return_value=[old, current]), \
+                    with patch.dict(sys.modules, {"native_hooks": native_hooks}), \
+                         patch.object(win, "enabled_mods", return_value=[old, current]), \
                          patch.object(win, "confirm_untrusted_dlls", return_value=True), \
                          patch.object(ui.QMessageBox, "question", side_effect=[
                              ui.QMessageBox.StandardButton.Cancel, ui.QMessageBox.StandardButton.Yes,
                          ]), \
                          patch.object(ui, "deploy_to_steam", return_value={"enabled_mods": ["current"]}) as deploy:
                         self.assertTrue(win.compatibility_btn.isEnabled())
-                        win.on_check_compatibility()
+                        win.compatibility_btn.click()
                         self.assertIn("[Author port required] Old mod", win.log.toPlainText())
+                        self.assertIn("Native hook evidence: no verified coverage.", win.log.toPlainText())
+                        native_hooks.inspect_native_hooks.assert_called_once_with(
+                            game, [old, current], kit, LOADER_DIR, explicit_chainloads=False,
+                        )
+                        native_hooks.format_native_hooks.assert_called_once_with(hook_report)
+                        deploy.assert_not_called()
                         win.on_apply()
                         deploy.assert_not_called()
                         win.on_apply()
@@ -1796,13 +1808,27 @@ class TestTkUI(unittest.TestCase):
             with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}), \
                  patch("steam.discover", return_value=[game]):
                 app = ui_tk.TkLoaderApp(window, kit, data, LOADER_DIR)
-                with patch.object(app, "enabled_mods", return_value=[old, current]), \
+                hook_report = object()
+                native_hooks = SimpleNamespace(
+                    inspect_native_hooks=Mock(return_value=hook_report),
+                    format_native_hooks=Mock(return_value="Native hook evidence: verified overlap."),
+                )
+                with patch.dict(sys.modules, {"native_hooks": native_hooks}), \
+                     patch.object(app, "enabled_mods", return_value=[old, current]), \
                      patch.object(app, "confirm_untrusted_dlls", return_value=True), \
                      patch.object(ui_tk.messagebox, "askyesno", side_effect=[False, True]), \
                      patch.object(ui_tk, "deploy_to_steam", return_value={"enabled_mods": ["current"]}) as deploy:
                     self.assertEqual(str(app.compatibility_btn["state"]), "normal")
-                    app.on_check_compatibility()
+                    app.chainload_var.set(" example.dll ")
+                    app.compatibility_btn.invoke()
                     self.assertIn("[Author port required] Old mod", app.log.get("1.0", "end"))
+                    self.assertIn("Native hook evidence: verified overlap.", app.log.get("1.0", "end"))
+                    native_hooks.inspect_native_hooks.assert_called_once_with(
+                        game, [old, current], kit, LOADER_DIR, explicit_chainloads=True,
+                    )
+                    native_hooks.format_native_hooks.assert_called_once_with(hook_report)
+                    deploy.assert_not_called()
+                    app.chainload_var.set("")
                     app.on_apply()
                     deploy.assert_not_called()
                     app.on_apply()

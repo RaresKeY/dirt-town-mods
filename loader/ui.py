@@ -2653,7 +2653,7 @@ class Window(QMainWindow):
         self.loadout_btn.clicked.connect(self.on_review_loadout)
         install_hdr.addWidget(self.loadout_btn)
         self.compatibility_btn = QPushButton("Compatibility", objectName="compactBtn")
-        self.compatibility_btn.setToolTip("Check which selected mods support this build.")
+        self.compatibility_btn.setToolTip("Check build support and native hook overlap evidence for selected mods.")
         self.compatibility_btn.clicked.connect(self.on_check_compatibility)
         install_hdr.addWidget(self.compatibility_btn)
         self.advanced_toggle_btn = QPushButton("▸ Advanced", objectName="disclosureBtn")
@@ -4948,11 +4948,19 @@ class Window(QMainWindow):
             self._set_status_msg(f"Loadout review failed: {err}", "error")
 
     def on_check_compatibility(self) -> None:
+        import native_hooks
+
         try:
             game = Path(self.game_edit.text().strip())
-            label, report = inspect_mod_build_compatibility(game, self.enabled_mods(), self.loader_dir)
+            selected = self.enabled_mods()
+            label, report = inspect_mod_build_compatibility(game, selected, self.loader_dir)
             self.append_log(format_mod_build_compatibility(label, report))
-            self._set_status_msg("Build compatibility is in the deployment log.", "info")
+            hooks = native_hooks.inspect_native_hooks(
+                game, selected, self.kit_dir, self.loader_dir,
+                explicit_chainloads=bool(self.chainload_edit.text().strip()),
+            )
+            self.append_log(native_hooks.format_native_hooks(hooks))
+            self._set_status_msg("Build compatibility and native hook evidence are in the deployment log.", "info")
         except (OSError, ValueError) as err:
             self._set_status_msg(str(err), "error")
 
