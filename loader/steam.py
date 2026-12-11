@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+from typing import BinaryIO
 
 
 APP_ID = "5275590"
 BUILD = "27184849"
+
+
+@dataclass(frozen=True)
+class WorkshopInstall:
+    item_id: str
+    content_dir: Path
+    recorded: bool
 
 
 def vdf(text: str) -> dict:
@@ -49,12 +59,16 @@ def vdf(text: str) -> dict:
     return group(0, 0)[0]
 
 
-def read_vdf(path: Path) -> dict:
-    with path.open("rb") as stream:
-        data = stream.read((2 << 20) + 1)
+def _read_vdf_stream(stream: BinaryIO) -> dict:
+    data = stream.read((2 << 20) + 1)
     if len(data) > 2 << 20:
         raise ValueError("Steam manifest is too large")
     return vdf(data.decode("utf-8-sig"))
+
+
+def read_vdf(path: Path) -> dict:
+    with path.open("rb") as stream:
+        return _read_vdf_stream(stream)
 
 
 def steam_roots() -> list[Path]:
@@ -129,6 +143,79 @@ def _ci_get(mapping: dict, key: str, default=None):
         if isinstance(k, str) and k.lower() == target:
             return v
     return default
+
+
+def _is_reparse_or_symlink(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _plain_directory(path: Path, *, allow_missing: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return allow_missing
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not _is_reparse_or_symlink(info)
+
+
+def _valid_workshop_item_id(item_id: str) -> bool:
+    return bool(re.fullmatch(r"[1-9][0-9]{0,19}", item_id) and int(item_id) <= (1 << 64) - 1)
+
+
+def _recorded_workshop_ids(receipt: Path) -> set[str]:
+    try:
+        expected = receipt.lstat()
+        if not stat.S_ISREG(expected.st_mode) or _is_reparse_or_symlink(expected):
+            return set()
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(receipt, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, expected):
+                return set()
+            app = _ci_get(_read_vdf_stream(stream), "AppWorkshop")
+    except (OSError, ValueError):
+        return set()
+    if _ci_get(app, "appid") != APP_ID:
+        return set()
+    installed = _ci_get(app, "WorkshopItemsInstalled")
+    if not isinstance(installed, dict):
+        return set()
+    return {item_id for item_id, entry in installed.items()
+            if isinstance(entry, dict) and _valid_workshop_item_id(item_id)}
+
+
+def discover_workshop_installations(game_dir: Path) -> list[WorkshopInstall]:
+    """Report Workshop records and cache directories in the selected game's Steam library.
+
+    A recorded item may have a missing content directory.
+    """
+    game = game_dir.expanduser().absolute()
+    common = game.parent
+    steamapps = common.parent
+    if (os.path.normcase(common.name) != "common" or os.path.normcase(steamapps.name) != "steamapps"
+            or ".." in game.parts):
+        return []
+    workshop = steamapps / "workshop"
+    if not all(_plain_directory(path) for path in (*reversed(game.parents), game, workshop)):
+        return []
+
+    content = workshop / "content"
+    app_content = content / APP_ID
+    if not _plain_directory(content, allow_missing=True) or not _plain_directory(app_content, allow_missing=True):
+        return []
+    recorded = _recorded_workshop_ids(workshop / f"appworkshop_{APP_ID}.acf")
+    item_ids = {item_id for item_id in recorded if _plain_directory(app_content / item_id, allow_missing=True)}
+    try:
+        item_ids.update(
+            path.name for path in app_content.iterdir()
+            if _valid_workshop_item_id(path.name) and _plain_directory(path)
+        )
+    except OSError:
+        pass
+    return [WorkshopInstall(item_id, app_content / item_id, item_id in recorded) for item_id in sorted(item_ids, key=int)]
 
 
 def detect_steam_branch(game_dir: Path) -> tuple[str | None, str | None]:
