@@ -214,6 +214,9 @@ releases.
   **Saves & Backups…** uses the explicitly selected profile or the sole profile
   discovered for the selected game. The loader asks for a profile selection if
   the specified directory is unavailable or discovery finds multiple profiles.
+  CLI `saves backup` and `saves restore` also require an explicit `--profile-dir`
+  or one discovered profile. `saves status` can still inspect the first
+  discovered profile without changing it.
 - **Diagnostics privacy invariant**: `game_and_mods.json` records strictly numeric/boolean `save_summary` counts only — save files, backup trees, profile paths, and Steam IDs are never bundled.
 
 ### 10. Third-Party DLL Trust Confirmation & Shared Preferences
