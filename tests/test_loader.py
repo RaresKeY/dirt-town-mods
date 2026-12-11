@@ -1086,6 +1086,100 @@ class TestLoader(unittest.TestCase):
             with patch.object(steam.sys, "platform", "linux"):
                 self.assertEqual(steam.discover_profile_dirs(root / "nonexistent/common/Dirt Town"), [])
 
+    def test_local_folder_import_checks_payload_before_replacing_the_installed_mod(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            archive = root / "sample.zip"
+            source = root / "Extracted Mod.zip"
+            data = root / "data"
+            dll = make_synthetic_plugin_zip(archive, "sample", "Sample", "sample.dll", "a" * 64)
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(source / "mods/sample")
+            approve = unittest.mock.Mock(return_value=False)
+            with self.assertRaises(core.ModImportCancelled):
+                core.import_mod_source(source, data, confirm_dlls=approve)
+            approve.assert_called_once_with(
+                [core.UntrustedDllEntry("mods/sample/sample.dll", "Native mod DLL", source.name, sha256_bytes(dll))],
+                False,
+            )
+            self.assertFalse((data / "mods/sample").exists())
+            pkg = core.import_mod_source(source, data, confirm_dlls=lambda *_: True)
+            self.assertEqual(pkg.id, "sample")
+            self.assertEqual((pkg.root_dir / "sample.dll").read_bytes(), dll)
+            (source / "mods/sample/sample.dll").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                core.import_mod_source(source, data, confirm_dlls=approve)
+            self.assertEqual((pkg.root_dir / "sample.dll").read_bytes(), dll)
+            self.assertEqual(approve.call_count, 1)
+
+    def test_local_import_rejects_links_collisions_and_oversize(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "data"
+            source = root / "Extracted"
+            source.mkdir()
+            payload = source / "asset.bin"
+            payload.write_bytes(b"0123456789")
+            with patch.object(core, "MAX_IMPORT_BYTES", 9), self.assertRaisesRegex(ValueError, "size limit"):
+                core.import_mod_source(source, data)
+
+            collision = source / "ASSET.BIN"
+            if not collision.exists():
+                collision.mkdir()
+                with self.assertRaisesRegex(ValueError, "case-insensitive import paths"):
+                    core.import_mod_source(source, data)
+                collision.rmdir()
+
+            link = source / "other.bin"
+            try:
+                link.symlink_to(payload)
+            except OSError as error:
+                self.skipTest(f"Cannot create a symlink: {error}")
+            with self.assertRaisesRegex(ValueError, "Links and junctions"):
+                core.import_mod_source(source, data)
+            alias = root / "alias"
+            alias.symlink_to(source, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "Links and junctions"):
+                core.import_mod_source(alias, data)
+            self.assertFalse(data.exists())
+
+    def test_loose_dll_requires_explicit_consent_from_core_and_cli(self):
+        import main as cli
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "data"
+            source = root / "Custom HUD.DLL"
+            payload = make_synthetic_win64_dll(b"CUSTOM_HUD")
+            source.write_bytes(payload)
+            with self.assertRaisesRegex(ValueError, "explicit approval"):
+                core.import_mod_source(source, data)
+            decline = unittest.mock.Mock(return_value=False)
+            with self.assertRaises(core.ModImportCancelled):
+                core.import_mod_source(source, data, confirm_dlls=decline)
+            decline.assert_called_once_with(
+                [core.UntrustedDllEntry(source.name, "Chainload DLL", source.name, sha256_bytes(payload))],
+                True,
+            )
+            args = ["--data", str(data), "import", str(source)]
+            with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(cli.main(args), 1)
+                self.assertIn(sha256_bytes(payload)[:12], output.getvalue())
+                self.assertIn("--load-dll-anyway", error.getvalue())
+            self.assertEqual(list((data / "mods").iterdir()), [])
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main([*args, "--load-dll-anyway"]), 0)
+            pkg = core.load_pkg_metadata(data / "mods/dll-custom-hud")
+            self.assertEqual(pkg.kind, "proxy_version")
+            self.assertEqual(pkg.source_format, "chainload_dll_override")
+            self.assertEqual((pkg.root_dir / source.name).read_bytes(), payload)
+
+            own_host = root / "version.dll"
+            own_host.write_bytes(make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE))
+            with self.assertRaisesRegex(ValueError, "own runtime host"):
+                core.import_mod_source(own_host, data, allow_chainload_override=True)
+            self.assertFalse((data / "mods/dll-version").exists())
+
     def test_standalone_dll_override_requires_consent_and_deploys_only_the_dll(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

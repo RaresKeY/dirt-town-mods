@@ -4,6 +4,8 @@ cd /d "%~dp0"
 if "%~1"=="" goto run_normal
 if /i "%~x1"==".zip" goto run_open
 if /i "%~x1"==".json" goto run_open
+if /i "%~x1"==".dll" goto run_open
+if exist "%~1\NUL" goto run_open
 goto run_normal
 :run_open
 where py >nul 2>nul

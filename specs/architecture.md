@@ -30,7 +30,7 @@ The `main` branch contains source and documentation, including reviewed README i
 4. `dirt-town-native-mod-loader-runtime-<version>-b27184849.zip` — DLL-only **Runtime Only** archive containing strictly 3 files (`runtime/version.dll`, `README.md`, `SHA256SUMS`), zero `.exe`/`.cmd`/`.bat`/`.sh`/`.ps1`/`.py` scripts or executables, and the built-in **MODS** + **MOD SETTINGS** UI. The Nexus Mods loader page publishes the standalone Windows x64 portable ZIP as its Main desktop download and provides Runtime Only for manual installs. GitHub Releases also carries the lightweight loader and the All-in-One Bundles.
 5. `dirt-town-<mod>-<version>-b27184849.zip` — one independent archive per standalone plugin or unified plugin+shader mod under `mods/<slug>/`, each containing `mod.json`, `<plugin>.dll` (and/or `.dxilpatch` deltas + optional `materials.dtmat`), any declared runtime `assets/`, `build.py`/`install.py`, `sdk/*.h`, `src/`, docs, and `SHA256SUMS`.
 
-On Nexus, individual mods install under `mods/<manifest-id>/`. Their packages contain the manifest, plugin DLL, and declared runtime assets, including shader deltas, presets, and atlases where used. The desktop loader imports the same hierarchy through **Import Mod ZIP…**.
+On Nexus, individual mods install under `mods/<manifest-id>/`. Their packages contain the manifest, plugin DLL, and declared runtime assets, including shader deltas, presets, and atlases where used. The desktop loader imports the same hierarchy through **Import Mod / Pack…**.
 
 ### Release Rule — All-in-One Bundle Always at Top of Downloads (Releases & Pre-Releases)
 

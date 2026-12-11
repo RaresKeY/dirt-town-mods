@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "loader"))
 from verify import BUILD_ID, KNOWN_STOCK_BUILDS, verify_win64_dll  # noqa: E402
 
 LOCK_PATH = ROOT / "vendored/windows-runtime.lock.json"
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 
 NESTED_ARCHIVE_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b")
 FORBIDDEN_BUNDLE_BASENAMES = frozenset({
@@ -126,6 +126,8 @@ def portable_cmd_launcher() -> bytes:
         'if "%~1"=="" goto gui',
         'if /i "%~x1"==".zip" goto open_gui',
         'if /i "%~x1"==".json" goto open_gui',
+        'if /i "%~x1"==".dll" goto open_gui',
+        'if exist "%~1\\NUL" goto open_gui',
         "goto cli",
         ":gui",
         'if not exist "%~dp0python\\pythonw.exe" goto cli',
@@ -204,7 +206,7 @@ def portable_readme(version: str = VERSION, bundled_mods: list[tuple[str, str]] 
         "1. Extract this ENTIRE ZIP to a folder outside your Steam library",
         "   (for example: C:\\Tools\\DirtTownModLoader).",
         "2. Double-click Start Loader.cmd.",
-        "3. Click 'Import Mod ZIP...' and select one or more compatible plugin archives",
+        "3. Click 'Import Mod / Pack...' and select one or more compatible plugin archives",
         "   (DLSS, FSR, Outlines, Resolution Picker, Tow-Chain Optimization, etc.).",
         "4. Check every mod you want active simultaneously, confirm your Steam Dirt Town",
         "   folder (Build 27184849 or 27140130), provide any required local vendor DLL",

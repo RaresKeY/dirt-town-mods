@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.6.6).
+"""Dirt Town Native Mod Loader — CLI and Desktop GUI entry point (v0.6.7).
 
 Manages the version.dll runtime plugin host and multiple independent native mods
 under <game_dir>/mods/<id>/ without modifying dirttown.exe on disk.
@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import sys
 from typing import Any, Sequence
+from zipfile import BadZipFile
 
 LOADER_DIR = Path(__file__).resolve().parent
 if str(LOADER_DIR) not in sys.path:
@@ -35,7 +36,7 @@ from core import (  # noqa: E402
     format_build_label,
     format_mod_build_compatibility,
     format_untrusted_dll_lines,
-    import_mod_zip,
+    import_mod_source,
     inspect_game,
     inspect_mod_build_compatibility,
     inspect_save_overview,
@@ -630,15 +631,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=[],
         metavar="PATH",
-        help="Launch GUI and queue mod/pack file(s) for import (repeatable)",
+        help="Launch the GUI and queue mods, folders or packs for import (repeatable)",
     )
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("discover", help="Find Dirt Town Steam installations")
     sub.add_parser("list", help="List available / imported mods across all supported kinds")
 
-    p_imp = sub.add_parser("import", help="Import any supported Dirt Town mod ZIP archive or mod pack/preset")
-    p_imp.add_argument("zip_path", type=Path, help="Path to a Dirt Town mod ZIP, .dtpack.zip, or .dtpreset.json")
+    p_imp = sub.add_parser("import", help="Import a mod ZIP, extracted folder, DLL, mod pack or preset")
+    p_imp.add_argument("path", type=Path, help="Path to the mod, pack or preset")
+    p_imp.add_argument("--load-dll-anyway", action="store_true",
+                       help="Approve chainloading a loose DLL or unrecognized standalone DLL package")
     p_imp.add_argument("--profile-name", help="Profile name to save when importing a mod pack/preset")
     p_imp.add_argument("--overwrite-profile", action="store_true", help="Overwrite an existing saved profile when importing a pack")
     p_imp.add_argument("--coop-only", action="store_true", help="Exclude client-only mods when importing a pack")
@@ -830,12 +833,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     artifact = mod.source_format
                 print(f"{mod.id}\t[{kind_lbl}]\t[{mp_lbl}]\t{mod.name}\tv{mod.version}\t{artifact}\tbuild {mod.steam_build_id}")
         elif args.command == "import":
-            src_path = args.zip_path.expanduser()
-            _print_cli_trust_warnings(
-                collect_untrusted_dll_entries(archive_paths=[src_path]),
-                f"Import ({src_path.name})",
-            )
-            if _PACKS_AVAILABLE and is_pack_file(src_path):
+            src_path = args.path.expanduser()
+            label = f"Import ({src_path.name})"
+            if _PACKS_AVAILABLE and src_path.is_file() and is_pack_file(src_path):
+                _print_cli_trust_warnings(collect_untrusted_dll_entries(archive_paths=[src_path]), label)
                 current_build, _ = _detect_game_build_and_branch(
                     args.game,
                     kit_dir,
@@ -858,7 +859,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 _print_pack_import_result(res)
             else:
-                pkg = import_mod_zip(args.zip_path, data_dir)
+                def confirm_import(entries: list[UntrustedDllEntry], override: bool) -> bool:
+                    _print_cli_trust_warnings(entries, label)
+                    if override and not args.load_dll_anyway:
+                        raise ValueError("Use --load-dll-anyway to approve importing this DLL for chainloading.")
+                    return True
+
+                pkg = import_mod_source(src_path, data_dir, confirm_dlls=confirm_import)
                 kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
                 print(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}] [{pkg.multiplayer.short_label}] into {pkg.root_dir}")
                 print(f"  Co-op   : {pkg.multiplayer.label} — {pkg.multiplayer.effective_note}")
@@ -1246,7 +1253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, BadZipFile) as error:
         print(f"Dirt Town Native Mod Loader • {error}", file=sys.stderr)
         return 1
     return 0

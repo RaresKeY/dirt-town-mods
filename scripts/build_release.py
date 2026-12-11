@@ -29,7 +29,7 @@ from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
 
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 REPO_URL = "https://github.com/RaresKeY/dirt-town-mods"
 
 KNOWN_ZIP_STEMS: dict[str, str] = {
@@ -384,7 +384,7 @@ def build_runtime_only_zip(
         "it hooks the game in memory, checks the stock game build, leaves `dirttown.exe` unchanged on disk, "
         "and works 100% offline with zero scripts or executables.\n\n"
         "## Import a standalone DLL ZIP\n\n"
-        f"In the [desktop loader]({REPO_URL}/releases/tag/v{version}), use **Import Mod ZIP**. "
+        f"In the [desktop loader]({REPO_URL}/releases/tag/v{version}), use **Import Mod / Pack**. "
         "For an unrecognized package with a single standalone Win64 DLL, review the filename and choose "
         "**Load this DLL anyway**, then **Apply to Steam**. The runtime tries the DLL on the next launch.\n\n"
         "## Built-in In-Game UI\n\n"

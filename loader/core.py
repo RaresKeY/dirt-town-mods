@@ -1,4 +1,4 @@
-"""Core operations for the Dirt Town Native Mod Loader (v0.6.6 runtime plugin host).
+"""Core operations for the Dirt Town Native Mod Loader (v0.6.7 desktop and CLI loader).
 
 Manages the version.dll runtime plugin host and multiple simultaneous standalone
 plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on disk.
@@ -7,11 +7,12 @@ plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on d
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
+import ntpath
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
 import shutil
@@ -64,7 +65,7 @@ from verify import (
 )
 
 
-LOADER_VERSION = "0.6.6"
+LOADER_VERSION = "0.6.7"
 STOCK_MANIFEST = "stock-files.sha256"
 STATE_FILENAME = ".dt-mod-state.json"
 PKG_META_FILENAME = ".dt-pkg.json"
@@ -3198,12 +3199,14 @@ def _classify_and_normalize_staged(
 
 def _normalize_chainload_override(
     staged: Path, rel_files: list[PurePosixPath], zip_name: str, wrapper_hint: str,
+    *, loose_dll: bool = False,
 ) -> UntrustedDllEntry | None:
     dll_files = [rel for rel in rel_files if rel.suffix.lower() == ".dll"]
     if len(dll_files) != 1:
         return None
     dll_rel = dll_files[0]
-    if dll_rel.name.lower() in _PROTECTED_GAME_FILES:
+    dll_name = dll_rel.name.lower()
+    if dll_name in _PROTECTED_GAME_FILES and not (loose_dll and dll_name == HOST_DLL_NAME):
         return None
     for rel in rel_files:
         if rel == dll_rel or rel == PurePosixPath("SHA256SUMS"):
@@ -3247,6 +3250,7 @@ def import_mod_zip(
     *,
     confirm_dlls: Callable[[list[UntrustedDllEntry], bool], bool] | None = None,
     allow_chainload_override: bool = False,
+    _loose_dll: bool = False,
 ) -> ModPackage:
     """Import a Dirt Town ZIP, optionally asking for trust approval before installing staged files.
 
@@ -3337,22 +3341,20 @@ def import_mod_zip(
                 out_rel = PurePosixPath(*rel.parts[strip_parts:]) if strip_parts else rel
                 if not out_rel.parts:
                     continue
-                with archive.open(info, "r") as stream:
-                    chunks: list[bytes] = []
-                    while True:
-                        chunk = stream.read(1 << 20)
-                        if not chunk:
-                            break
-                        total_written += len(chunk)
-                        if total_written > MAX_IMPORT_BYTES:
-                            raise ValueError("Archive exceeds maximum uncompressed size limit")
-                        chunks.append(chunk)
-                    data = b"".join(chunks)
-                if data[:4] in (b"PK\x03\x04", b"PK\x05\x06") or data[:6] == b"7z\xbc\xaf\x27\x1c":
-                    raise ValueError(f"Nested archive rejected: {out_rel.as_posix()}")
                 dest = staged / out_rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(data)
+                with archive.open(info, "r") as stream:
+                    header = stream.read(8)
+                    if header.startswith((b"PK\x03\x04", b"PK\x05\x06", b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07")):
+                        raise ValueError(f"Nested archive rejected: {out_rel.as_posix()}")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("wb") as output:
+                        output.write(header)
+                        total_written += len(header)
+                        for chunk in iter(lambda: stream.read(1 << 20), b""):
+                            total_written += len(chunk)
+                            if total_written > MAX_IMPORT_BYTES:
+                                raise ValueError("Archive exceeds maximum uncompressed size limit")
+                            output.write(chunk)
                 staged_rels.append(out_rel)
 
             if (staged / "SHA256SUMS").is_file():
@@ -3364,7 +3366,14 @@ def import_mod_zip(
 
             is_native = (staged / "mod.json").is_file()
             chainload_entry = None
-            if is_native:
+            if _loose_dll:
+                chainload_entry = _normalize_chainload_override(
+                    staged, staged_rels, zip_path.name, wrapper_hint, loose_dll=True,
+                )
+                if chainload_entry is None:
+                    raise ValueError("This loose DLL cannot be used as a standalone chainload mod.")
+                pkg = load_pkg_metadata(staged)
+            elif is_native:
                 pkg = load_mod_manifest(staged)
             else:
                 try:
@@ -3398,9 +3407,9 @@ def import_mod_zip(
                         raise ValueError(f"Mod destination must be a directory: {dest_dir}")
                     if chainload_entry is not None:
                         if (dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file():
-                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the ZIP and try again.")
+                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
                         if load_pkg_metadata(dest_dir).source_format != pkg.source_format:
-                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the ZIP and try again.")
+                            raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
                     dest_dir.rename(previous)
                 try:
                     staged.rename(dest_dir)
@@ -3409,6 +3418,110 @@ def import_mod_zip(
                         previous.rename(dest_dir)
                     raise
                 return load_mod_manifest(dest_dir) if is_native else load_pkg_metadata(dest_dir)
+
+
+def _local_source_info(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"Links and junctions cannot be imported: {path.name}")
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise ValueError(f"Only regular files and folders can be imported: {path.name}")
+    return info
+
+
+_is_reserved_import_name = getattr(ntpath, "isreserved", lambda name: PureWindowsPath(name).is_reserved())
+
+
+def _local_source_name(name: str) -> str:
+    if (not name or name.endswith((".", " ")) or _is_reserved_import_name(name)
+            or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name)):
+        raise ValueError(f"Unsafe import name: {name!r}")
+    return name
+
+
+def _walk_local_source(source: Path, loose_dll: bool) -> Iterator[tuple[Path, str, os.stat_result]]:
+    if loose_dll:
+        yield source, _local_source_name(source.name), _local_source_info(source)
+        return
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    count = 0
+    for folder, dirs, files in os.walk(source, onerror=raise_walk_error):
+        parent = Path(folder)
+        _local_source_info(parent)
+        names: set[str] = set()
+        dirs.sort()
+        for name in (*dirs, *sorted(files)):
+            path = parent / _local_source_name(name)
+            key = name.casefold()
+            if key in names:
+                raise ValueError(f"Conflicting case-insensitive import paths in {parent.name}: {name}")
+            names.add(key)
+            count += 1
+            if count > MAX_IMPORT_FILES:
+                raise ValueError("Folder file count is too large")
+            info = _local_source_info(path)
+            if stat.S_ISREG(info.st_mode):
+                yield path, path.relative_to(source).as_posix(), info
+
+
+def import_mod_source(
+    source: Path,
+    data_dir: Path,
+    *,
+    confirm_dlls: Callable[[list[UntrustedDllEntry], bool], bool] | None = None,
+    allow_chainload_override: bool = False,
+) -> ModPackage:
+    """Import a ZIP or snapshot local files through the same classification and trust checks."""
+    source = source.expanduser()
+    is_folder = source.is_dir()
+    suffix = source.suffix.lower()
+    if not is_folder and suffix in (".7z", ".rar"):
+        raise ValueError("Extract this archive first and import its mod folder.")
+    if not is_folder and suffix != ".dll":
+        return import_mod_zip(source, data_dir, confirm_dlls=confirm_dlls,
+                              allow_chainload_override=allow_chainload_override)
+
+    _local_source_info(source)
+    source = source.absolute()
+    loose_dll = not is_folder
+    if loose_dll and confirm_dlls is None and not allow_chainload_override:
+        raise ValueError("A loose DLL needs explicit approval before it can be imported for chainloading.")
+
+    name = _local_source_name(source.stem if loose_dll else source.name)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with tempfile.TemporaryDirectory(prefix="dirttown-import-") as temp:
+        snapshot = Path(temp) / f"{name}.zip"
+        total = 0
+        with zipfile.ZipFile(snapshot, "w") as archive:
+            for path, rel, info in _walk_local_source(source, loose_dll):
+                total += info.st_size
+                if total > MAX_IMPORT_BYTES:
+                    raise ValueError("Local mod exceeds maximum import size limit")
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                        raise ValueError(f"Import source changed while reading: {rel}")
+                    with archive.open(rel, "w") as member:
+                        remaining = info.st_size
+                        while remaining:
+                            chunk = stream.read(min(remaining, 1 << 20))
+                            if not chunk:
+                                break
+                            member.write(chunk)
+                            remaining -= len(chunk)
+                    if remaining or stream.read(1) or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
+                        raise ValueError(f"Import source changed while reading: {rel}")
+
+        def confirm_source(entries: list[UntrustedDllEntry], override: bool) -> bool:
+            return confirm_dlls is not None and confirm_dlls(
+                [replace(entry, source=source.name) for entry in entries], override,
+            )
+
+        return import_mod_zip(snapshot, data_dir, confirm_dlls=confirm_source if confirm_dlls else None,
+                              allow_chainload_override=allow_chainload_override, _loose_dll=loose_dll)
 
 
 def import_foreign_dll_from_game(game_dir: Path, data_dir: Path, dll_name: str = HOST_DLL_NAME) -> ModPackage:
