@@ -60,7 +60,7 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
 - Hooked `SDL_DrawGPUPrimitives`, `SDL_DrawGPUIndexedPrimitives`, and `SDL_DrawGPUPrimitivesIndirect` check `g_grass_hidden_live` (relaxed atomic fast path) and `passes.is_grass_bound(pass)`, skipping tracked grass draw calls at `0.00 ms` GPU cost. The embedded GTAO composite calls `g_orig_draw_primitives` directly.
 - Switching `Stock <-> Disabled (Hidden / +FPS)` requires zero shader reload (`needs_shader_reload == false`).
 
-## 6. Compact Synchronized UI & Dual-Build Hooks
+## 6. Compact Synchronized UI & Build Profiles
 
 - **Settings → Graphics**: 5 compact rows (`Visual Overhaul` Preset, `Master Enable`, `Vehicles`, `Grass`, `GTAO & Contact`).
 - **MOD SETTINGS → VISUAL OVERHAUL**: 2 header rows (`Preset`, `Section`: `Overview` / `Vehicles & Materials` / `World & Grass` / `Lighting & Post`) + 5–6 section rows + 1 compact read-only dynamic resource status line (`Atlas: ... | GTAO: ... | Grass: ...`).
@@ -72,6 +72,37 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
 | `ScenePost` (pre-post GTAO + renderer capture) | `hook_call` (chained) | `0xC2B051 -> 0xC11570` | `0xBE46F7 -> 0xBCBC90` |
 | `ImGui::Render` (×4, frame-boundary reload) | `hook_call` (chained) | `0x7BF612`, `0x7CB05A`, `0x82FF5E`, `0x842363 -> 0x18152F0` | `0x78E8F2`, `0x798BDA`, `0x7F7508`, `0x8083B3 -> 0x17A1FB0` |
 | SDL3 GPU thunks (12 chained hooks incl. 3 DrawGPU) | `hook_sdl_thunk` | `td=0x73200, sd=0x780E0` | `td=0x0, sd=0x0` |
+
+### Staging runtime bindings
+
+| Hook or renderer offset | Staging `27267753` | Staging `27290801` |
+|---|---|---|
+| Mesh upload calls → target | `0xB7CC2E`, `0xB7CC54` → `0x1295990` | `0xBB6BAE`, `0xBB6BD4` → `0x12D4F10` |
+| Shader read calls → target | `0x12975E7`, `0x129771D` → `0x1296C90` | `0x12D6B67`, `0x12D6C9D` → `0x12D6210` |
+| Scene post call → target | `0xBB3EC4` → `0xB997B0` | `0xBEDE84` → `0xBD3730` |
+| Shader reload | `0xBA1CC0` | `0xBDBC40` |
+| GPU context, scene color, normal-depth | `+0xB88`, `+0xB98`, `+0xBA0` | `+0xB88`, `+0xB98`, `+0xBA0` |
+
+### Offline port verification
+
+Reconstruction against stock shader bytes passed for all 33 Heavy, 16 Clean
+and 7 Procedural variants on Public `27184849` and both Staging builds.
+Legacy `27140130` reconstructed 31 Heavy, 14 Clean and all 7 Procedural
+shaders. The two optional glass-paint fragment shaders are absent from
+that stock depot. A standalone install on each copied build reconstructed
+the same counts and validated the two-array, 22-layer BC7 atlas with
+1024 × 1024 textures and 11 mip levels. DXC v1.10.2611 compiled the four
+embedded SM 6.2 shaders. Its validator accepted those four shaders and all
+96 distinct reconstructed shaders across the builds. The Win64 plugin
+compiled and linked with Clang and LLD.
+
+The runtime offset verifier passed on all four hash-matched executables.
+Stock post-processing reads the scene color and normal-depth offsets shown
+above. Stock shader reload uses the GPU context at the listed offset.
+
+A prior offscreen Proton run on Staging `27290801` initialized the plugin
+with Full Heavy. Atlas GPU upload, GTAO execution and rendered parity on a
+loaded site still require in-game verification.
 
 ## 7. Open work
 
@@ -85,10 +116,9 @@ When `master_enable == 0`, all built-in categories resolve to `lane_stock`. When
   repeat switches to and from Full Heavy. Profile shader reloads, atlas
   uploads, and geometry preparation. Verify that faster switches still apply
   the selected look and update GPU resource usage correctly.
-- [ ] **Complete and visually verify the Visual Overhaul port on Steam
-  Staging.** Check all three shader lanes against the target build's stock
-  shaders. Finish any missing shader deltas or runtime bindings and verify
-  the material atlas and post-processing passes load. Compare matched in-game
-  views against the Public branch with Full Heavy, 1K Clean, and Procedural.
-  Check vehicles, terrain, soil particles, foliage and grass, and lighting for
-  missing materials, shader artifacts, or unexpected stock fallbacks.
+- [ ] **Verify Visual Overhaul during gameplay on Steam Staging.** Load the
+  same copied site on Staging and Public. Confirm atlas upload and the Full
+  Heavy GTAO composite, then compare matched views with Full Heavy, Clean 1K,
+  and Procedural. Check vehicles, terrain, soil particles, foliage, grass,
+  and lighting for missing materials, shader artifacts, or unexpected stock
+  fallbacks.
