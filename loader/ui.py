@@ -2488,6 +2488,7 @@ class Window(QMainWindow):
         self.remove_library_action.setEnabled(False)
         library_menu.addAction("Archived Mods…", self.on_archived_mods)
         library_menu.addAction("Mod Inbox…", self.on_mod_inbox)
+        library_menu.addAction("Copy Archives from Kit…", self.on_copy_kit_archives)
         self.library_btn.setMenu(library_menu)
         self.update_btn = QPushButton("Update…", objectName="compactBtn")
         self.update_btn.setToolTip("Preview updates from a ZIP or folder.")
@@ -4904,6 +4905,33 @@ class Window(QMainWindow):
         message = f"Restored {restored.name} v{restored.version}. It is unchecked."
         self.append_log(message)
         self._set_status_msg(message, "info")
+
+    def on_copy_kit_archives(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Choose the kit folder containing archived-mods", str(self.kit_dir),
+        )
+        if not chosen:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = library.copy_archives_from_kit(Path(chosen), self.data_dir)
+        except (OSError, ValueError) as error:
+            message = f"Could not copy kit archives. {error}"
+            self.append_log(message)
+            self._set_status_msg(message, "error")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if result.copied or result.already_present:
+            message = (
+                f"Copied {result.copied} archived mod{'s' if result.copied != 1 else ''}. "
+                f"{result.already_present} already present. See Library → Archived Mods."
+            )
+        else:
+            message = "No archived mods were found in the chosen kit."
+        self.append_log(message)
+        self._set_status_msg(message, "ok")
 
     def create_mod_inbox_dialog(self) -> tuple[QDialog, QListWidget]:
         picker = QDialog(self)

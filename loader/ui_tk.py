@@ -2120,6 +2120,9 @@ class TkLoaderApp:
         )
         self._library_menu.add_command(label="Archived Mods…", command=self.on_archived_mods)
         self._library_menu.add_command(label="Mod Inbox…", command=self.on_mod_inbox)
+        self._library_menu.add_command(
+            label="Copy Archives from Kit…", command=self.on_copy_kit_archives,
+        )
         self._library_btn.configure(menu=self._library_menu)
         self._library_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self._update_btn = tk.Button(
@@ -4254,6 +4257,34 @@ class TkLoaderApp:
         entries.focus_set()
         win.grab_set()
         self.root.wait_window(win)
+
+    def on_copy_kit_archives(self) -> None:
+        chosen = filedialog.askdirectory(
+            parent=self.root, title="Choose the kit folder containing archived-mods", initialdir=str(self.kit_dir),
+        )
+        if not chosen:
+            return
+        previous_cursor = self.root.cget("cursor")
+        self.root.configure(cursor="watch")
+        try:
+            result = library.copy_archives_from_kit(Path(chosen), self.data_dir)
+        except (OSError, ValueError) as error:
+            message = f"Could not copy kit archives. {error}"
+            self.append_log(message)
+            self._set_status_msg(message, "error")
+            return
+        finally:
+            self.root.configure(cursor=previous_cursor)
+
+        if result.copied or result.already_present:
+            message = (
+                f"Copied {result.copied} archived mod{'s' if result.copied != 1 else ''}. "
+                f"{result.already_present} already present. See Library → Archived Mods."
+            )
+        else:
+            message = "No archived mods were found in the chosen kit."
+        self.append_log(message)
+        self._set_status_msg(message, "ok")
 
     def create_mod_inbox_dialog(self) -> tuple[tk.Toplevel, tk.StringVar]:
         picker = tk.Toplevel(self.root)
