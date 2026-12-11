@@ -6409,7 +6409,11 @@ void draw_trailer_vehicles_section(float width, float unit) {
                 cstr_append(g_ui_btn, sizeof(g_ui_btn), "Despawn###vf_tv_dsp_");
                 append_u32(g_ui_btn, sizeof(g_ui_btn), i);
                 if (g_ui_paper_button(g_ui_btn, 0u, 0u, 0.85f, nullptr)) {
-                    if (g_vf.despawn_vehicle(uid, pslot, true) && pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+                    if (g_vf.stow_vehicle(uid, pslot)) {
+                        if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
+                    } else {
+                        set_toast("Clear all seats before stowing the vehicle");
+                    }
                 }
             }
             g_ui_set_cursor({row_origin.x, row_origin.y + row_h});
@@ -6468,10 +6472,10 @@ void draw_trailer_vehicles_section(float width, float unit) {
                 }
             } else {
                 const uint32_t uid = g_vf.vehicles[active_slot].instance_uid;
-                if (g_vf.despawn_vehicle(uid, pslot, true)) {
+                if (g_vf.stow_vehicle(uid, pslot)) {
                     if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
                 } else {
-                    set_toast("Exit vehicle before stowing it");
+                    set_toast("Clear all seats before stowing the vehicle");
                 }
             }
         }
@@ -6944,11 +6948,11 @@ void on_mod_settings_ui(float row_height, void*) {
         }
         g_ui_same_line(0.0f, unit * 0.35f);
         if (g_ui_paper_button("Despawn###vf_despawn", 0u, 0u, 0.85f, nullptr) && g_active_world) {
-            if (g_vf.despawn_vehicle(uid, pslot, true)) {
+            if (g_vf.stow_vehicle(uid, pslot)) {
                 if (pslot == 0) save_sidecar_to_disk(g_active_site_hash);
                 set_toast("Vehicle despawned");
             } else {
-                set_toast("Cannot despawn vehicle");
+                set_toast("Clear all seats before stowing the vehicle");
             }
         }
     }

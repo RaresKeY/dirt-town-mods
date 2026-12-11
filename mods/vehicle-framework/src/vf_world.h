@@ -1411,9 +1411,7 @@ struct VehicleFrameworkWorld {
         if (slot < 0) return false;
         auto& v = vehicles[slot];
         if (requester_slot != 0 && requester_slot != v.auth.owner_slot) return false;
-        for (uint32_t s = 0; s < kMaxSeatsPerVehicle; ++s) {
-            if (v.auth.seat_occupants[s] >= 0) return false; // Never yank an occupied vehicle!
-        }
+        if (v.auth.has_occupants()) return false;
         const auto& bp = blueprints[v.blueprint_idx];
 
         SpawnClearanceCircle obs[kMaxActiveVehicles]{};
@@ -1453,6 +1451,12 @@ struct VehicleFrameworkWorld {
             v.mp_pending_sfx_mask = 0u;
         }
         return true;
+    }
+
+    bool stow_vehicle(uint32_t uid, int32_t requester_slot) {
+        const int32_t slot = find_vehicle_slot_by_uid(uid);
+        if (slot < 0 || vehicles[slot].auth.has_occupants()) return false;
+        return despawn_vehicle(uid, requester_slot);
     }
 
     bool despawn_vehicle(uint32_t uid, int32_t requester_slot, bool broadcast_net = true) {

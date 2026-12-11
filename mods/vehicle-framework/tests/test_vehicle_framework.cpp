@@ -247,6 +247,79 @@ static void test_cut_matching_terrain_layers() {
     std::printf("[PASS] Terrain cuts stop at the next positive layer of a different material\n");
 }
 
+static void test_occupied_vehicle_stow() {
+    static dt_vf::VehicleFrameworkWorld world{};
+    world.init_defaults();
+    assert(world.activate_vehicle_pack("dt_trencher_tx240"));
+    const int32_t bp = world.find_blueprint_index("dt_trencher_tx240");
+    assert(bp >= 0);
+    auto& arrangement = world.blueprints[bp].arrangement;
+    arrangement.seats[1] = arrangement.seats[0];
+    arrangement.seat_count = 2u;
+
+    const uint32_t uid = world.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false);
+    const int32_t slot = world.find_vehicle_slot_by_uid(uid);
+    assert(uid != 0u && slot >= 0);
+    auto& vehicle = world.vehicles[slot];
+    struct StowEffects {
+        uint32_t destroys = 0u;
+        uint32_t packets = 0u;
+        dt_vf::VfSpawnPacket last_packet{};
+    } effects;
+    vehicle.jolt_solid_body_id = 17u;
+    vehicle.jolt_walk_body_id = 19u;
+    vehicle.jolt_world_ptr = &effects;
+    world.jolt_destroy_ctx = &effects;
+    world.jolt_destroy_fn = +[](uint32_t solid, uint32_t walk, void* physics, void* context) {
+        assert(solid == 17u && walk == 19u && physics == context);
+        ++static_cast<StowEffects*>(context)->destroys;
+    };
+    world.net_send_ctx = &effects;
+    world.net_send_fn = +[](int32_t target, int32_t exclude, bool reliable, const uint8_t* data, size_t length, void* context) {
+        auto& effects = *static_cast<StowEffects*>(context);
+        assert(target == -1 && exclude == 0 && reliable && length == sizeof(effects.last_packet));
+        std::memcpy(&effects.last_packet, data, length);
+        ++effects.packets;
+    };
+
+    const auto check_refused = [&](int32_t requester) {
+        const auto previous = vehicle.auth;
+        assert(!world.stow_vehicle(uid, requester));
+        assert(world.find_vehicle_slot_by_uid(uid) == slot && vehicle.instance_uid == uid);
+        assert(vehicle.auth.owner_slot == previous.owner_slot && vehicle.auth.driver_slot == previous.driver_slot);
+        assert(vehicle.auth.epoch == previous.epoch);
+        for (uint32_t i = 0u; i < dt_vf::kMaxSeatsPerVehicle; ++i) {
+            assert(vehicle.auth.seat_occupants[i] == previous.seat_occupants[i]);
+        }
+        assert(vehicle.jolt_solid_body_id == 17u && vehicle.jolt_walk_body_id == 19u);
+        assert(vehicle.jolt_world_ptr == &effects && effects.destroys == 0u && effects.packets == 0u);
+    };
+
+    assert(world.enter_seat_ex(uid, 0, 0, false) == 0);
+    assert(world.enter_seat_ex(uid, 3, 1, false) == 1);
+    check_refused(0);
+    assert(world.exit_seat(uid, 0, false));
+    assert(vehicle.auth.driver_slot == -1 && vehicle.auth.find_player_seat(3) == 1);
+    check_refused(0);
+    assert(world.exit_seat(uid, 3, false));
+    check_refused(3); // Vacant stow still requires owner or host authority.
+
+    assert(world.stow_vehicle(uid, 0));
+    assert(world.find_vehicle_slot_by_uid(uid) == -1);
+    assert(vehicle.jolt_solid_body_id == 0xFFFFFFFFu && vehicle.jolt_walk_body_id == 0xFFFFFFFFu);
+    assert(effects.destroys == 1u && effects.packets == 1u);
+    assert(effects.last_packet.hdr.opcode == dt_vf::kVfOpSpawnDespawn);
+    assert(effects.last_packet.instance_uid == uid && effects.last_packet.is_spawn == 0u);
+
+    const uint32_t remote_uid = world.spawn_vehicle(0, "dt_trencher_tx240", {0.0, 0.0, 0.0}, 0.0f, false, false);
+    assert(remote_uid != 0u && world.enter_seat_ex(remote_uid, 0, 0, false) == 0);
+    auto authoritative_removal = effects.last_packet;
+    authoritative_removal.instance_uid = remote_uid;
+    assert(world.handle_net_packet(0, reinterpret_cast<const uint8_t*>(&authoritative_removal), sizeof(authoritative_removal)));
+    assert(world.find_vehicle_slot_by_uid(remote_uid) == -1 && effects.packets == 1u);
+    std::printf("[PASS] Player Stow preserves every occupied seat and its bodies until vacant\n");
+}
+
 struct MockTerrain {
     float base_y = 10.0f;
     float slope_x = 0.0f;
@@ -419,6 +492,7 @@ static void attach_mock_qh400(dt_vf::VehicleFrameworkWorld& w, ExtHeliMock& mock
 int main() {
     test_active_terrain_material_rows();
     test_cut_matching_terrain_layers();
+    test_occupied_vehicle_stow();
     {
         const float surface = 12.0f;
         const DtTerrainQuery public_query{reinterpret_cast<void*>(mock_stock_terrain_height), 0};

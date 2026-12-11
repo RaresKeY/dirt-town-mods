@@ -68,6 +68,12 @@ on solid terrain and loose soil, in both S70 undercarriage configurations.
 
 ## Vehicle dismount verification
 
+Forward Station Stow and Recall require every seat to be empty. This also
+applies to the paper-row fallback and the vehicle controls in Mod Settings.
+An occupied vehicle retains its UID, seats, and physics bodies until the
+occupants exit. Player stow uses its own guard so the service and network
+despawn paths can still process authoritative removals.
+
 The shared `BoardExit` path searches for a terrain-supported landing with
 capsule clearance against the vehicle. It synchronizes the Walker to the exit
 position twice to clear seat-to-foot finite-difference velocity, then

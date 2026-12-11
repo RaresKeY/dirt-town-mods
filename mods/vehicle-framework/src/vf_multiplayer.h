@@ -230,6 +230,13 @@ struct VehicleAuthority {
         return -1;
     }
 
+    bool has_occupants() const {
+        for (int32_t player : seat_occupants) {
+            if (player >= 0) return true;
+        }
+        return false;
+    }
+
     /* Single active physics authority: driver (seat 0) if seated, else owner (never dual host+owner!). */
     int32_t active_controller() const {
         return (driver_slot >= 0) ? driver_slot : owner_slot;
