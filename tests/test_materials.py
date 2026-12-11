@@ -766,6 +766,62 @@ int main() {
             else:
                 sys.modules[spec.name] = prev_mod
 
+    def test_prebuilt_shader_pack_dependency_manifest_matches_source(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dt_build_release_dep_test", ROOT / "scripts/build_release.py")
+        assert spec and spec.loader
+        br = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: br}):
+            spec.loader.exec_module(br)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest_path = root / "mods" / "materials" / "mod.json"
+            manifest_path.parent.mkdir(parents=True)
+            manifest = {
+                "schema": 2, "id": "materials", "version": "1.0.0", "shader_pack": {"patches_dir": "patches"},
+                "requires": ["asset-overlay"], "requires_versions": {"asset-overlay": "1.2.3"},
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            pack = br.ShaderPackReleaseSpec("materials", "dirt-town-materials", "materials", has_atlas=False)
+            prebuilt_dir, out_dir = root / "prebuilt", root / "out"
+            out_dir.mkdir()
+            archive = prebuilt_dir / f"{pack.zip_stem}-{manifest['version']}-b{br.BUILD_ID}.zip"
+
+            def write_prebuilt(content):
+                br.write_zip(archive, {"mod.json": (json.dumps(content).encode("utf-8"), 0o644)})
+
+            with patch.object(br, "ROOT", root):
+                for key, changed in (
+                    ("requires", []),
+                    ("requires_versions", {}),
+                    ("requires_versions", {"asset-overlay": "1.2.4"}),
+                ):
+                    with self.subTest(key=key, changed=changed):
+                        write_prebuilt({**manifest, key: changed})
+                        with self.assertRaisesRegex(ValueError, f"manifest mismatch for {key}"):
+                            br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+                        self.assertEqual(list(out_dir.iterdir()), [])
+
+                write_prebuilt(manifest)
+                copied = br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+                self.assertEqual(copied.read_bytes(), archive.read_bytes())
+
+                legacy = {key: value for key, value in manifest.items() if key != "requires_versions"}
+                manifest_path.write_text(json.dumps(legacy), encoding="utf-8")
+                write_prebuilt(legacy)
+                copied = br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+                self.assertEqual(copied.read_bytes(), archive.read_bytes())
+                write_prebuilt({**legacy, "requires_versions": None})
+                with self.assertRaisesRegex(ValueError, "manifest mismatch for requires_versions"):
+                    br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+
+                malformed = {**manifest, "requires_versions": {"asset-overlay": "1.02.3"}}
+                manifest_path.write_text(json.dumps(malformed), encoding="utf-8")
+                write_prebuilt(malformed)
+                with self.assertRaisesRegex(ValueError, "Invalid minimum version"):
+                    br.copy_verified_prebuilt_shader_pack(pack, prebuilt_dir, out_dir, allow_single_build_dev=True)
+
 
 if __name__ == "__main__":
     unittest.main()

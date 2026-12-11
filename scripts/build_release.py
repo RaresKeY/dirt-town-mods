@@ -24,7 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from core import KNOWN_STOCK_BUILDS, OPTIONAL_BUILD_MISSING_SHADERS, PATCH_STEM_PATTERN, load_mod_manifest, read_checksums  # noqa: E402
+from core import (  # noqa: E402
+    KNOWN_STOCK_BUILDS, OPTIONAL_BUILD_MISSING_SHADERS, PATCH_STEM_PATTERN, load_mod_manifest,
+    parse_requirement_versions, read_checksums,
+)
 from dxilpatch import inspect_dxil_patch
 from verify import BUILD_ID, verify_win64_dll  # noqa: E402
 
@@ -222,6 +225,21 @@ def write_zip(dest: Path, entries: dict[str, tuple[bytes, int]]) -> str:
 
 def read_entry(path: Path) -> tuple[bytes, int]:
     return path.read_bytes(), stat.S_IMODE(path.stat().st_mode)
+
+
+def read_release_manifest(path: Path) -> tuple[dict, tuple[bytes, int]]:
+    entry = read_entry(path)
+    manifest = json.loads(entry[0].decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected a manifest object in {path}")
+    if "requires_versions" in manifest:
+        requires = manifest.get("requires", [])
+        if not isinstance(requires, list):
+            raise ValueError(f"Expected a list of hard dependencies in requires in {path}")
+        parse_requirement_versions(
+            manifest["requires_versions"], [mod_id for mod_id in requires if mod_id != manifest.get("id")], str(path),
+        )
+    return manifest, entry
 
 
 def collect_sdk_headers(root: Path = ROOT) -> dict[str, tuple[bytes, int]]:
@@ -461,7 +479,7 @@ def build_plugin_zip(
     dxc_path: Path | None = None,
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
-    manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+    manifest, manifest_entry = read_release_manifest(mod_dir / "mod.json")
     dll_name = manifest["plugin"]["dll"]
     builder = _load_module(f"dt_build_{spec.slug.replace('-', '_')}", mod_dir / "build.py")
 
@@ -517,7 +535,7 @@ def build_plugin_zip(
     verify_win64_dll(built_dll)
 
     entries: dict[str, tuple[bytes, int]] = {
-        "mod.json": read_entry(mod_dir / "mod.json"),
+        "mod.json": manifest_entry,
         dll_name: (built_dll.read_bytes(), 0o644),
         "build.py": read_entry(mod_dir / "build.py"),
         "README.md": read_entry(mod_dir / "README.md"),
@@ -627,7 +645,7 @@ def build_shader_pack_zip(
     dxc_path: Path | None = None,
 ) -> Path:
     mod_dir = ROOT / "mods" / spec.slug
-    manifest = json.loads((mod_dir / "mod.json").read_text(encoding="utf-8"))
+    manifest, manifest_entry = read_release_manifest(mod_dir / "mod.json")
     builder = _load_module(f"dt_build_{spec.slug.replace('-', '_')}", mod_dir / "build.py")
     stage = work_dir / spec.slug
     stage.mkdir(parents=True, exist_ok=True)
@@ -640,7 +658,7 @@ def build_shader_pack_zip(
         atlas_path = None
 
     entries: dict[str, tuple[bytes, int]] = {
-        "mod.json": read_entry(mod_dir / "mod.json"),
+        "mod.json": manifest_entry,
         "dxilpatch.py": read_entry(ROOT / "loader/dxilpatch.py"),
         "build.py": read_entry(mod_dir / "build.py"),
         "README.md": read_entry(mod_dir / "README.md"),
@@ -796,7 +814,7 @@ def copy_verified_prebuilt_shader_pack(
     allow_single_build_dev: bool = False,
 ) -> Path:
     """Verify SHA256SUMS, manifest, and multi-build .dxilpatch coverage of a prebuilt shader-pack ZIP and copy it."""
-    manifest = json.loads((ROOT / "mods" / spec.slug / "mod.json").read_text(encoding="utf-8"))
+    manifest, _ = read_release_manifest(ROOT / "mods" / spec.slug / "mod.json")
     expected_name = f"{spec.zip_stem}-{manifest['version']}-b{BUILD_ID}.zip"
     src_zip = prebuilt_dir / expected_name
     if not src_zip.is_file():
@@ -805,9 +823,15 @@ def copy_verified_prebuilt_shader_pack(
         if "SHA256SUMS" not in zf.namelist() or "mod.json" not in zf.namelist():
             raise ValueError(f"Prebuilt shader-pack ZIP missing SHA256SUMS or mod.json: {src_zip}")
         pkg_manifest = json.loads(zf.read("mod.json").decode("utf-8"))
-        coverage_keys = ("id", "version", "shader_pack", "supported_steam_builds", "steam_build_id")
-        if any(pkg_manifest.get(key) != manifest.get(key) for key in coverage_keys):
-            raise ValueError(f"Prebuilt shader-pack ZIP manifest mismatch in {src_zip}")
+        if not isinstance(pkg_manifest, dict):
+            raise ValueError(f"Expected a manifest object in {src_zip}")
+        manifest_defaults = {
+            "id": None, "version": None, "shader_pack": None, "supported_steam_builds": None, "steam_build_id": None,
+            "requires": [], "requires_versions": {},
+        }
+        for key, default in manifest_defaults.items():
+            if pkg_manifest.get(key, default) != manifest.get(key, default):
+                raise ValueError(f"Prebuilt shader-pack ZIP manifest mismatch for {key} in {src_zip}")
         verify_shader_pack_multi_build_coverage(
             manifest,
             {n: zf.read(n) for n in zf.namelist() if n.endswith(".dxilpatch")},
