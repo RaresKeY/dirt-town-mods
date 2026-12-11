@@ -213,6 +213,14 @@ def _format_ui_status_line(st: GameStatus) -> str:
     return f"{head} · {tail}" if tail else head
 
 
+def _save_switch_detail(result: dict[str, object]) -> str:
+    if not result["switched"]:
+        return "kept the active save set"
+    if snapshot := result.get("restored_snapshot"):
+        return f"restored save set '{snapshot}'"
+    return "restored the matching save set"
+
+
 def _format_header_meta(st: GameStatus | None) -> str:
     if st is None:
         return f"Runtime Host ABI v1 · {format_build_label(steam.BUILD)}"
@@ -2345,10 +2353,31 @@ class TkLoaderApp:
         self.reset_trust_btn.pack(side="left")
         self._refresh_trust_status()
 
+        self._save_set_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
+        tk.Label(
+            self._save_set_row, text="Save sets", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w",
+        ).pack(side="left")
+        save_set_button_style = {
+            "bg": BTN, "fg": FG, "activebackground": BTN_ACTIVE, "activeforeground": FG,
+            "font": (UI_FONT, 9), "relief": "flat", "highlightbackground": BORDER, "highlightthickness": 1,
+            "padx": 8, "pady": 2, "cursor": "hand2",
+        }
+        self.apply_switch_saves_btn = tk.Button(
+            self._save_set_row, text="Apply and Switch…", command=lambda: self.on_apply(switch_saves=True),
+            **save_set_button_style,
+        )
+        self.uninstall_switch_saves_btn = tk.Button(
+            self._save_set_row, text="Uninstall and Switch…", command=lambda: self.on_uninstall(switch_saves=True),
+            **save_set_button_style,
+        )
+        self.apply_switch_saves_btn.pack(side="left", padx=(0, 6))
+        self.uninstall_switch_saves_btn.pack(side="left")
+
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
             self._chain_iso_row.pack(fill="x", pady=(0, 5))
             self._trust_row.pack(fill="x", pady=(0, 5))
+            self._save_set_row.pack(fill="x", pady=(0, 5))
 
         tk.Frame(install_wrap, bg=BORDER, height=1).pack(fill="x", pady=(4, 5))
         tk.Label(install_wrap, text="DEPLOYMENT LOG", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 8, "bold"), anchor="w").pack(fill="x", pady=(0, 4))
@@ -2718,10 +2747,12 @@ class TkLoaderApp:
         self._chain_row.pack_forget()
         self._chain_iso_row.pack_forget()
         self._trust_row.pack_forget()
+        self._save_set_row.pack_forget()
         if self._advanced_expanded:
             self._chain_row.pack(fill="x", pady=(0, 5))
             self._chain_iso_row.pack(fill="x", pady=(0, 5))
             self._trust_row.pack(fill="x", pady=(0, 5))
+            self._save_set_row.pack(fill="x", pady=(0, 5))
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
@@ -3594,6 +3625,11 @@ class TkLoaderApp:
         if visible:
             self.profile_row.pack(fill="x", pady=(0, 5), before=self._status_row)
 
+    def _set_uninstall_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        self.uninstall_btn.configure(state=state)
+        self.uninstall_switch_saves_btn.configure(state=state)
+
     def _apply_game_status(self, st: GameStatus | None, err: Exception | None = None) -> None:
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if err is not None or st is None:
@@ -3602,7 +3638,7 @@ class TkLoaderApp:
             self.badge_var.set(str(err) if err is not None else "Select folder containing dirttown.exe")
             self.badge_lbl.configure(fg=ERR if err is not None else WARN)
             self._rebuild_health_banner(None)
-            self.uninstall_btn.configure(state="disabled")
+            self._set_uninstall_enabled(False)
             self._refresh_config_button()
             return
 
@@ -3641,9 +3677,7 @@ class TkLoaderApp:
             if not self._advanced_expanded:
                 self._toggle_advanced_section()
         self._rebuild_health_banner(st)
-        self.uninstall_btn.configure(
-            state="normal" if (st.host_installed or st.active_mods or st.active_non_native) else "disabled"
-        )
+        self._set_uninstall_enabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
         self._refresh_config_button()
 
     def _poll_async_inspect(self) -> None:
@@ -3690,6 +3724,7 @@ class TkLoaderApp:
         has_game = bool(raw and (Path(raw).expanduser() / "dirttown.exe").is_file())
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         self.apply_btn.configure(state="normal" if has_game else "disabled")
+        self.apply_switch_saves_btn.configure(state="normal" if has_game else "disabled")
         self.diag_btn.configure(state="normal" if has_game else "disabled")
         self.compatibility_btn.configure(state="normal" if has_game else "disabled")
         if not has_game:
@@ -3701,7 +3736,7 @@ class TkLoaderApp:
             self.badge_lbl.configure(fg=WARN)
             self._rebuild_health_banner(None)
             self._set_profile_row_visible(needs_profile or bool(self.profile_dir_var.get().strip()))
-            self.uninstall_btn.configure(state="disabled")
+            self._set_uninstall_enabled(False)
             self._refresh_config_button()
             return
 
@@ -3709,7 +3744,7 @@ class TkLoaderApp:
             self._inspect_in_flight = True
             self.badge_var.set("Checking Dirt Town install…")
             self.badge_lbl.configure(fg=MUTED)
-            self.uninstall_btn.configure(state="disabled")
+            self._set_uninstall_enabled(False)
             self._set_profile_row_visible(needs_profile or self._advanced_expanded)
             game_path = Path(raw)
             kit_dir = self.kit_dir
@@ -4526,7 +4561,7 @@ class TkLoaderApp:
         except (OSError, ValueError) as err:
             self._set_status_msg(str(err), "error")
 
-    def on_apply(self) -> None:
+    def on_apply(self, *, switch_saves: bool = False) -> None:
         try:
             game = Path(self.game_var.get().strip())
             selected = self.enabled_mods()
@@ -4546,6 +4581,13 @@ class TkLoaderApp:
                     default=messagebox.NO, parent=self.root,
                 ):
                     return
+            if switch_saves and not messagebox.askyesno(
+                "Apply and Switch Saves",
+                "Apply these mods and resume their matching saves? The loader will back up the active saves "
+                "before restoring a matching set.",
+                default=messagebox.NO, parent=self.root,
+            ):
+                return
             self.prefs["chainload"] = raw_chain
             raw_iso = self.chainload_iso_var.get().strip()
             self.prefs["chainload_mods_dirs"] = raw_iso
@@ -4576,6 +4618,7 @@ class TkLoaderApp:
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
                 omitted_mod_ids=omitted,
+                **({"switch_saves": True} if switch_saves else {}),
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             if state.get("host_dll"):
@@ -4599,7 +4642,10 @@ class TkLoaderApp:
                 self._save_prefs()
                 self.append_log(f"Opt-in IAT mods/ isolation active via [chainload_mods_dir]: {iso_str}")
             if state.get("save_backup_id"):
-                self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']} (saves untouched).")
+                suffix = "" if state.get("save_switch") else " (saves untouched)"
+                self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']}{suffix}.")
+            if save_switch := state.get("save_switch"):
+                self.append_log(f"Apply {_save_switch_detail(save_switch)}.")
             if state.get("stashed_modded_backup_id"):
                 self.append_log(
                     f"Previous modded save snapshot '{state['stashed_modded_backup_id']}' is available in Saves & Backups."
@@ -4659,12 +4705,20 @@ class TkLoaderApp:
         self.root.wait_window(dlg.win)
         self.refresh_state()
 
-    def on_uninstall(self, *, interactive: bool = True) -> None:
+    def on_uninstall(self, *, interactive: bool = True, switch_saves: bool = False) -> None:
         try:
             game = Path(self.game_var.get().strip())
             prof = self._active_profile_dir()
             restore_vanilla = False
-            if interactive:
+            if switch_saves:
+                if not messagebox.askyesno(
+                    "Uninstall and Switch Saves",
+                    "Uninstall these mods and resume your vanilla saves? The loader will back up the active "
+                    "saves before restoring the vanilla set.",
+                    default=messagebox.NO, parent=self.root,
+                ):
+                    return
+            elif interactive:
                 plan = inspect_uninstall_plan(game, profile_dir=prof)
                 if plan.mismatched_saves and plan.vanilla_baseline_id:
                     choice = messagebox.askyesnocancel(
@@ -4682,6 +4736,8 @@ class TkLoaderApp:
             uninstall_kwargs: dict[str, object] = {"profile_dir": prof}
             if restore_vanilla:
                 uninstall_kwargs["restore_vanilla_saves"] = True
+            if switch_saves:
+                uninstall_kwargs["switch_saves"] = True
             res = uninstall_from_steam(
                 game,
                 self.data_dir,
@@ -4704,7 +4760,11 @@ class TkLoaderApp:
                     notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
-            if res.get("restored_vanilla_saves"):
+            if save_switch := res.get("save_switch"):
+                notes.append(_save_switch_detail(save_switch))
+                if res.get("save_backup_id"):
+                    notes.append(f"saves backed up ({res['save_backup_id']})")
+            elif res.get("restored_vanilla_saves"):
                 notes.append(f"swapped to vanilla saves (modded stashed as {res.get('save_backup_id')})")
             elif res.get("save_backup_id"):
                 notes.append(f"saves backed up ({res['save_backup_id']}) & untouched")

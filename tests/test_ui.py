@@ -159,6 +159,59 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
+    def test_qt_save_set_switch_requires_separate_confirmation(self):
+        import ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, profile = _make_steam_fixture(root, b"SAVE_SWITCH_QT")
+            (game / "version.dll").write_bytes((kit / "runtime" / "version.dll").read_bytes())
+            win = self._new_window(kit, root / "data", game)
+            try:
+                win.profile_edit.setText(str(profile))
+                win.refresh_state()
+                if not win._advanced_expanded:
+                    win._toggle_advanced_section()
+                self.assertFalse(win.advanced_box.isHidden())
+                yes, cancel = ui.QMessageBox.StandardButton.Yes, ui.QMessageBox.StandardButton.Cancel
+                with patch.object(win, "confirm_untrusted_dlls", return_value=True), \
+                     patch.object(ui, "inspect_uninstall_plan", return_value=SimpleNamespace(mismatched_saves=False)) as plan, \
+                     patch.object(ui, "deploy_to_steam", return_value={"enabled_mods": []}) as apply, \
+                     patch.object(ui, "uninstall_from_steam", return_value={}) as uninstall, \
+                     patch.object(ui.QMessageBox, "question", return_value=cancel) as confirm:
+                    win.apply_switch_saves_btn.click()
+                    win.uninstall_switch_saves_btn.click()
+                    apply.assert_not_called()
+                    uninstall.assert_not_called()
+                    plan.assert_not_called()
+                    self.assertEqual([req.args[1] for req in confirm.call_args_list], [
+                        "Apply and Switch Saves", "Uninstall and Switch Saves",
+                    ])
+                    self.assertTrue(all(req.args[-1] == cancel for req in confirm.call_args_list))
+                    confirm.return_value = yes
+                    apply.return_value = {"enabled_mods": [], "save_switch": {
+                        "switched": False, "restored_snapshot": None,
+                    }}
+                    uninstall.return_value = {"save_switch": {"switched": True, "restored_snapshot": "Vanilla-A"}}
+                    win.apply_switch_saves_btn.click()
+                    win.uninstall_switch_saves_btn.click()
+                    self.assertTrue(apply.call_args.kwargs["switch_saves"])
+                    self.assertTrue(uninstall.call_args.kwargs["switch_saves"])
+                    self.assertEqual(apply.call_args.kwargs["profile_dir"], profile)
+                    self.assertEqual(uninstall.call_args.kwargs["profile_dir"], profile)
+                    self.assertNotIn("restore_vanilla_saves", uninstall.call_args.kwargs)
+                    self.assertIn("kept the active save set", win.log.toPlainText())
+                    self.assertIn("restored save set 'Vanilla-A'", win.log.toPlainText())
+                    apply.return_value, uninstall.return_value = {"enabled_mods": []}, {}
+                    win.apply_btn.click()
+                    win.uninstall_btn.click()
+                    self.assertNotIn("switch_saves", apply.call_args.kwargs)
+                    self.assertNotIn("switch_saves", uninstall.call_args.kwargs)
+                    self.assertEqual(confirm.call_count, 4)
+                    plan.assert_called_once()
+            finally:
+                win.close()
+
     def test_qt_update_preview_sources_and_explicit_link(self):
         import ui
 
@@ -1415,6 +1468,63 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_save_set_switch_requires_separate_confirmation(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            window = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, profile = _make_steam_fixture(root, b"SAVE_SWITCH_TK")
+            (game / "version.dll").write_bytes((kit / "runtime" / "version.dll").read_bytes())
+            with patch("steam.discover", return_value=[game]):
+                app = ui_tk.TkLoaderApp(window, kit, root / "data", LOADER_DIR)
+            app.profile_dir_var.set(str(profile))
+            app.refresh_state()
+            if not app._advanced_expanded:
+                app._toggle_advanced_section()
+            self.assertEqual(app._save_set_row.winfo_manager(), "pack")
+            with patch.object(app, "confirm_untrusted_dlls", return_value=True), \
+                 patch.object(ui_tk, "inspect_uninstall_plan", return_value=SimpleNamespace(mismatched_saves=False)) as plan, \
+                 patch.object(ui_tk, "deploy_to_steam", return_value={"enabled_mods": []}) as apply, \
+                 patch.object(ui_tk, "uninstall_from_steam", return_value={}) as uninstall, \
+                 patch.object(ui_tk.messagebox, "askyesno", return_value=False) as confirm:
+                app.apply_switch_saves_btn.invoke()
+                app.uninstall_switch_saves_btn.invoke()
+                apply.assert_not_called()
+                uninstall.assert_not_called()
+                plan.assert_not_called()
+                self.assertEqual([req.args[0] for req in confirm.call_args_list], [
+                    "Apply and Switch Saves", "Uninstall and Switch Saves",
+                ])
+                self.assertTrue(all(req.kwargs["default"] == ui_tk.messagebox.NO for req in confirm.call_args_list))
+                confirm.return_value = True
+                apply.return_value = {"enabled_mods": [], "save_switch": {
+                    "switched": True, "restored_snapshot": "Modded-A",
+                }}
+                uninstall.return_value = {"save_switch": {"switched": False, "restored_snapshot": None}}
+                app.apply_switch_saves_btn.invoke()
+                app.uninstall_switch_saves_btn.invoke()
+                self.assertTrue(apply.call_args.kwargs["switch_saves"])
+                self.assertTrue(uninstall.call_args.kwargs["switch_saves"])
+                self.assertEqual(apply.call_args.kwargs["profile_dir"], profile)
+                self.assertEqual(uninstall.call_args.kwargs["profile_dir"], profile)
+                self.assertNotIn("restore_vanilla_saves", uninstall.call_args.kwargs)
+                self.assertIn("restored save set 'Modded-A'", app.log.get("1.0", "end"))
+                self.assertIn("kept the active save set", app.log.get("1.0", "end"))
+                apply.return_value, uninstall.return_value = {"enabled_mods": []}, {}
+                app.apply_btn.invoke()
+                app.uninstall_btn.invoke()
+                self.assertNotIn("switch_saves", apply.call_args.kwargs)
+                self.assertNotIn("switch_saves", uninstall.call_args.kwargs)
+                self.assertEqual(confirm.call_count, 4)
+                plan.assert_called_once()
+
     def test_tk_update_preview_sources_and_explicit_link(self):
         import tkinter as tk
         import ui_tk

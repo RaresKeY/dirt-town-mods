@@ -235,6 +235,14 @@ def _format_ui_status_line(st: GameStatus) -> str:
     return f"{head} · {tail}" if tail else head
 
 
+def _save_switch_detail(result: dict[str, object]) -> str:
+    if not result["switched"]:
+        return "kept the active save set"
+    if snapshot := result.get("restored_snapshot"):
+        return f"restored save set '{snapshot}'"
+    return "restored the matching save set"
+
+
 def _format_header_meta(st: GameStatus | None) -> str:
     if st is None:
         return f"Runtime Host ABI v1 · {format_build_label(steam.BUILD)}"
@@ -2784,6 +2792,21 @@ class Window(QMainWindow):
         adv_form.addRow(self._make_form_label("Trust warnings"), trust_row)
         self._refresh_trust_status()
 
+        save_set_actions = QWidget(objectName="transparent")
+        save_set_buttons = QHBoxLayout(save_set_actions)
+        save_set_buttons.setContentsMargins(0, 0, 0, 0)
+        save_set_buttons.setSpacing(6)
+        self.apply_switch_saves_btn = QPushButton("Apply and Switch…", objectName="compactBtn")
+        self.apply_switch_saves_btn.setToolTip("Apply the selected mods and switch to their matching save set")
+        self.apply_switch_saves_btn.clicked.connect(lambda: self.on_apply(switch_saves=True))
+        self.uninstall_switch_saves_btn = QPushButton("Uninstall and Switch…", objectName="compactBtn")
+        self.uninstall_switch_saves_btn.setToolTip("Uninstall the mods and switch to the vanilla save set")
+        self.uninstall_switch_saves_btn.clicked.connect(lambda: self.on_uninstall(switch_saves=True))
+        save_set_buttons.addWidget(self.apply_switch_saves_btn)
+        save_set_buttons.addWidget(self.uninstall_switch_saves_btn)
+        save_set_buttons.addStretch(1)
+        adv_form.addRow(self._make_form_label("Save sets"), save_set_actions)
+
         fields.addWidget(self.advanced_box)
         self._advanced_expanded = bool(saved_chainload.strip() or saved_iso_mods.strip())
         self._apply_advanced_visibility()
@@ -3994,6 +4017,10 @@ class Window(QMainWindow):
             return
         self.add_chainload_dll(Path(chosen))
 
+    def _set_uninstall_enabled(self, enabled: bool) -> None:
+        self.uninstall_btn.setEnabled(enabled)
+        self.uninstall_switch_saves_btn.setEnabled(enabled)
+
     def _apply_game_status(self, st: GameStatus | None, err: Exception | None = None) -> None:
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if err is not None or st is None:
@@ -4001,7 +4028,7 @@ class Window(QMainWindow):
             self.header_meta_lbl.setText(_format_header_meta(None))
             self._set_badge(str(err) if err is not None else "Select folder containing dirttown.exe", "error" if err is not None else "warn")
             self._rebuild_health_banner(None)
-            self.uninstall_btn.setEnabled(False)
+            self._set_uninstall_enabled(False)
             self.open_log_btn.setEnabled(False)
             self._refresh_config_button()
             return
@@ -4038,7 +4065,7 @@ class Window(QMainWindow):
             self._advanced_expanded = True
             self._apply_advanced_visibility()
         self._rebuild_health_banner(st)
-        self.uninstall_btn.setEnabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
+        self._set_uninstall_enabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
         self.open_log_btn.setEnabled(st.has_log)
         self._refresh_config_button()
 
@@ -4060,6 +4087,7 @@ class Window(QMainWindow):
         self.open_game_btn.setEnabled(has_game)
         self.diag_btn.setEnabled(has_game)
         self.apply_btn.setEnabled(has_game)
+        self.apply_switch_saves_btn.setEnabled(has_game)
         self.compatibility_btn.setEnabled(has_game)
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if not has_game:
@@ -4070,7 +4098,7 @@ class Window(QMainWindow):
             self._set_badge("Select folder containing dirttown.exe", "warn")
             self._rebuild_health_banner(None)
             self._set_profile_row_visible(needs_profile or bool(self.profile_edit.text().strip()))
-            self.uninstall_btn.setEnabled(False)
+            self._set_uninstall_enabled(False)
             self.open_log_btn.setEnabled(False)
             self._refresh_config_button()
             return
@@ -4078,7 +4106,7 @@ class Window(QMainWindow):
         if async_inspect:
             self._inspect_in_flight = True
             self._set_badge("Checking Dirt Town install…", "neutral")
-            self.uninstall_btn.setEnabled(False)
+            self._set_uninstall_enabled(False)
             self.open_log_btn.setEnabled(False)
             self._set_profile_row_visible(needs_profile or self._advanced_expanded)
             game_path = Path(raw)
@@ -4807,7 +4835,7 @@ class Window(QMainWindow):
         except (OSError, ValueError) as err:
             self._set_status_msg(str(err), "error")
 
-    def on_apply(self) -> None:
+    def on_apply(self, *, switch_saves: bool = False) -> None:
         try:
             game = Path(self.game_edit.text().strip())
             selected = self.enabled_mods()
@@ -4829,6 +4857,14 @@ class Window(QMainWindow):
                 )
                 if answer != QMessageBox.StandardButton.Yes:
                     return
+            if switch_saves and QMessageBox.question(
+                self, "Apply and Switch Saves",
+                "Apply these mods and resume their matching saves? The loader will back up the active saves "
+                "before restoring a matching set.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            ) != QMessageBox.StandardButton.Yes:
+                return
             self.prefs.setValue("chainload", raw_chain)
             raw_iso = self.chainload_iso_edit.text().strip()
             self.prefs.setValue("chainload_mods_dirs", raw_iso)
@@ -4858,6 +4894,7 @@ class Window(QMainWindow):
                 overlay_order=eff_order,
                 profile_dir=self._active_profile_dir(),
                 omitted_mod_ids=omitted,
+                **({"switch_saves": True} if switch_saves else {}),
             )
             names = ", ".join(state["enabled_mods"]) or "none (host only)"
             if state.get("host_dll"):
@@ -4879,7 +4916,10 @@ class Window(QMainWindow):
                 self.prefs.setValue("chainload_mods_dirs", iso_str)
                 self.append_log(f"Opt-in IAT mods/ isolation active via [chainload_mods_dir]: {iso_str}")
             if state.get("save_backup_id"):
-                self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']} (saves untouched).")
+                suffix = "" if state.get("save_switch") else " (saves untouched)"
+                self.append_log(f"Automatic save safety backup ready: {state['save_backup_id']}{suffix}.")
+            if save_switch := state.get("save_switch"):
+                self.append_log(f"Apply {_save_switch_detail(save_switch)}.")
             if state.get("stashed_modded_backup_id"):
                 self.append_log(
                     f"Previous modded save snapshot '{state['stashed_modded_backup_id']}' is available in Saves & Backups."
@@ -4935,12 +4975,21 @@ class Window(QMainWindow):
             self._set_status_msg(dlg.actions_taken[-1], "ok")
         self.refresh_state()
 
-    def on_uninstall(self, *, interactive: bool = True) -> None:
+    def on_uninstall(self, *, interactive: bool = True, switch_saves: bool = False) -> None:
         try:
             game = Path(self.game_edit.text().strip())
             prof = self._active_profile_dir()
             restore_vanilla = False
-            if interactive:
+            if switch_saves:
+                if QMessageBox.question(
+                    self, "Uninstall and Switch Saves",
+                    "Uninstall these mods and resume your vanilla saves? The loader will back up the active "
+                    "saves before restoring the vanilla set.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+            elif interactive:
                 plan = inspect_uninstall_plan(game, profile_dir=prof)
                 if plan.mismatched_saves and plan.vanilla_baseline_id:
                     box = QMessageBox(self)
@@ -4966,6 +5015,8 @@ class Window(QMainWindow):
             uninstall_kwargs: dict[str, object] = {"profile_dir": prof}
             if restore_vanilla:
                 uninstall_kwargs["restore_vanilla_saves"] = True
+            if switch_saves:
+                uninstall_kwargs["switch_saves"] = True
             res = uninstall_from_steam(game, self.data_dir, **uninstall_kwargs)
             notes: list[str] = []
             if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
@@ -4983,7 +5034,11 @@ class Window(QMainWindow):
                     notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
-            if res.get("restored_vanilla_saves"):
+            if save_switch := res.get("save_switch"):
+                notes.append(_save_switch_detail(save_switch))
+                if res.get("save_backup_id"):
+                    notes.append(f"saves backed up ({res['save_backup_id']})")
+            elif res.get("restored_vanilla_saves"):
                 notes.append(f"swapped to vanilla saves (modded stashed as {res.get('save_backup_id')})")
             elif res.get("save_backup_id"):
                 notes.append(f"saves backed up ({res['save_backup_id']}) & untouched")
