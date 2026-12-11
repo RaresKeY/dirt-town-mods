@@ -3297,7 +3297,7 @@ class TestLoader(unittest.TestCase):
             )
             pkg_v2 = core.import_mod_zip(
                 write_zip(root / "off-v2.zip", {
-                    "mod.toml": b'format = 2\nid = "off-v2"\nname = "Official V2"\nversion = "2.0.0"\n',
+                    "mod.toml": b'format = 2\nid = "off-v2"\nname = "Official V2"\nversion = 4\n',
                     "init.luau": b"-- v2\n",
                 }),
                 data_dir,
@@ -3312,11 +3312,13 @@ class TestLoader(unittest.TestCase):
             )
 
             self.assertEqual(pkg_v1.kind, "official")
+            self.assertEqual(pkg_v1.version, "1.0.0")
             self.assertEqual(pkg_v1.source_format, "official_v1")
             self.assertEqual(pkg_v1.deploy_meta["format"], 1)
             self.assertIn("format = 1", core.format_mod_summary(pkg_v1))
 
             self.assertEqual(pkg_v2.kind, "official")
+            self.assertEqual(core.load_pkg_metadata(pkg_v2.root_dir).version, "4")
             self.assertEqual(pkg_v2.source_format, "official_v2")
             self.assertEqual(pkg_v2.deploy_meta["format"], 2)
             self.assertIn("format = 2", core.format_mod_summary(pkg_v2))

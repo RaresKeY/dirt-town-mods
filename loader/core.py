@@ -2639,6 +2639,8 @@ def _extract_toml_meta(mt: dict[str, Any]) -> tuple[str, str, str, str, str]:
                 val = container.get(k)
                 if isinstance(val, str) and val.strip():
                     return val.strip()
+                if k == "version" and type(val) is int and 0 <= val <= 2_147_483_647:
+                    return str(val)
                 if isinstance(val, list) and val and all(isinstance(x, str) for x in val):
                     return ", ".join(x.strip() for x in val if x.strip())
         return ""
