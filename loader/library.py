@@ -86,6 +86,20 @@ def replacement_message(current: core.ModPackage, archived: ArchivedMod) -> str:
     )
 
 
+def deployment_selection_stamp(game_dir: Path | None) -> str:
+    """Identify the deployment whose stale in-game choices predate a restore."""
+    if game_dir is None:
+        return ""
+    config = game_dir / core.CONFIG_FILENAME
+    if config.is_symlink() or not config.is_file():
+        return ""
+    try:
+        stat = config.stat()
+    except OSError:
+        return ""
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_ctime_ns}"
+
+
 def _archive_root(library_root: Path) -> Path:
     return library_root.with_name("archived-mods")
 

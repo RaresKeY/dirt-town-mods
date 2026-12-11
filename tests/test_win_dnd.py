@@ -482,7 +482,10 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
         self.assertIn('"win_dnd.py"', bwp_src)
         self.assertGreaterEqual(br_src.count('"win_dnd.py"'), 2)
 
-        stock_manifests = {f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()}
+        required_loader_files = {
+            "loader/library.py", "loader/win_dnd.py",
+            *(f"loader/{manifest}" for _, manifest in KNOWN_STOCK_BUILDS.values()),
+        }
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -493,8 +496,8 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             loader_zip = br.build_loader_zip(tmp / "out-loader", host_dll)
             with zipfile.ZipFile(loader_zip, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("loader/win_dnd.py", names)
-                self.assertLessEqual(stock_manifests, names)
+                self.assertLessEqual(required_loader_files, names)
+                self.assertIn("loader/library.py", zf.read("SHA256SUMS").decode("utf-8"))
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
 
             # 2) All-in-one bundle ZIP includes loader/win_dnd.py.
@@ -503,8 +506,8 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             )
             with zipfile.ZipFile(bundle_zip, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("loader/win_dnd.py", names)
-                self.assertLessEqual(stock_manifests, names)
+                self.assertLessEqual(required_loader_files, names)
+                self.assertIn("loader/library.py", zf.read("SHA256SUMS").decode("utf-8"))
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
 
             # 3) Windows portable ZIP includes loader/win_dnd.py and updated Start Loader.cmd.
@@ -528,8 +531,8 @@ class TestPortableLauncherAndPackaging(unittest.TestCase):
             portable_zip = bwp.build_portable_zip(tarball, host_dll, fake_lock, tmp / "out-portable")
             with zipfile.ZipFile(portable_zip, "r") as zf:
                 names = set(zf.namelist())
-                self.assertIn("loader/win_dnd.py", names)
-                self.assertLessEqual(stock_manifests, names)
+                self.assertLessEqual(required_loader_files, names)
+                self.assertIn("loader/library.py", zf.read("SHA256SUMS").decode("utf-8"))
                 self.assertIn("loader/win_dnd.py", zf.read("SHA256SUMS").decode("utf-8"))
                 cmd_text = zf.read("Start Loader.cmd").decode("utf-8")
                 self.assertIn("--open %*", cmd_text)

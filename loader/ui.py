@@ -3683,8 +3683,10 @@ class Window(QMainWindow):
         self.delete_active_profile()
 
     def reload_mods(self, select_id: str | None = None, restore_ingame: bool = False) -> None:
-        game = self.game_edit.text().strip()
-        saved = saved_ingame_choices(Path(game).expanduser()) if restore_ingame and game else {}
+        game_text = self.game_edit.text().strip()
+        game = Path(game_text).expanduser() if game_text else None
+        saved = saved_ingame_choices(game) if restore_ingame and game else {}
+        stamp = library.deployment_selection_stamp(game) if saved else ""
         self.mods = discover_mods(self.kit_dir, self.data_dir)
         self.overlay_order = self._effective_overlay_order()
 
@@ -3692,6 +3694,8 @@ class Window(QMainWindow):
         raw_enabled: set[str] = set()
         for mod in self.mods:
             default_en = default_enabled_for_mod(mod, self.kit_dir, enabled_so_far, available_mods=self.mods)
+            if stamp and self.prefs.value(f"library_restore_stamp/{mod.id}") == stamp:
+                saved.pop(mod.id, None)
             saved_en = saved.get(mod.id, self.prefs.value(f"enabled/{mod.id}", default_en))
             checked = saved_en in (True, "true", "True", 1, "1")
             if checked:
@@ -4644,12 +4648,15 @@ class Window(QMainWindow):
                 QMessageBox.information(self, "Archived Mods", "There are no archived mods.")
                 return
             by_label = {entry.label: entry for entry in entries}
-            choice, ok = QInputDialog.getItem(
-                self, "Archived Mods", "Choose a copy to restore unchecked.", list(by_label), 0, False,
-            )
-            if not ok:
+            picker = QInputDialog(self)
+            picker.setWindowTitle("Archived Mods")
+            picker.setLabelText("Choose a copy to restore unchecked.")
+            picker.setComboBoxItems(list(by_label))
+            picker.setOption(QInputDialog.InputDialogOption.UseListViewForComboBoxItems)
+            picker.setOkButtonText("Restore")
+            if picker.exec() != QDialog.DialogCode.Accepted:
                 return
-            entry = by_label[choice]
+            entry = by_label[picker.textValue()]
             current = next(
                 (mod for mod in discover_mods(self.kit_dir, self.data_dir) if mod.id == entry.mod.id),
                 None,
@@ -4667,6 +4674,9 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "Archived Mods", str(error))
             return
         self.prefs.setValue(f"enabled/{restored.id}", False)
+        game_text = self.game_edit.text().strip()
+        game = Path(game_text).expanduser() if game_text else None
+        self.prefs.setValue(f"library_restore_stamp/{restored.id}", library.deployment_selection_stamp(game))
         self.reload_mods(select_id=restored.id)
         message = f"Restored {restored.name} v{restored.version}. It is unchecked."
         self.append_log(message)

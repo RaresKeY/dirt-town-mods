@@ -157,7 +157,7 @@ class TestQtUI(unittest.TestCase):
         return win
 
     def test_qt_library_removes_and_restores_an_unchecked_copy(self) -> None:
-        from PySide6.QtWidgets import QMessageBox
+        from PySide6.QtWidgets import QDialog, QMessageBox
         import ui
 
         with tempfile.TemporaryDirectory() as td:
@@ -168,6 +168,12 @@ class TestQtUI(unittest.TestCase):
             zip_path = _make_native_zip(root / "archivable.zip", mod_id, "Archivable", "1" * 64)
             core.import_mod_zip(zip_path, data_dir)
             core.save_profile(data_dir, "Old profile", [mod_id])
+            base = b'[enabled]\n"archivable" = true\n'
+            (game_dir / core.CONFIG_FILENAME).write_bytes(base)
+            (game_dir / core.INGAME_CONFIG_FILENAME).write_text(
+                f'{core.INGAME_HEADER}{sha256_bytes(base)}\n[enabled]\n"{mod_id}" = true\n',
+                encoding="utf-8",
+            )
             win = self._new_window(kit_dir, data_dir, game_dir)
             try:
                 win.mod_list.setCurrentRow(0)
@@ -181,15 +187,17 @@ class TestQtUI(unittest.TestCase):
                 self.assertIn("missing mods", win.status.text())
                 self.assertEqual(core.load_profiles(data_dir)["Old profile"]["enabled_ids"], [mod_id])
 
-                def choose_archive(*args):
-                    return (args[3][0], True)
-
-                with patch.object(ui.QInputDialog, "getItem", side_effect=choose_archive):
+                with patch.object(ui.QInputDialog, "exec", return_value=QDialog.DialogCode.Accepted):
                     win.library_btn.menu().actions()[1].trigger()
                 self.assertEqual(win.mod_list.count(), 1)
                 self.assertEqual(win.mods[0].id, mod_id)
                 self.assertEqual(win.enabled_mods(), [])
                 self.assertFalse(win.prefs.value(f"enabled/{mod_id}", type=bool))
+                win.reload_mods(restore_ingame=True)
+                self.assertEqual(win.enabled_mods(), [])
+                core.atomic_write(game_dir / core.CONFIG_FILENAME, base)
+                win.reload_mods(restore_ingame=True)
+                self.assertEqual([mod.id for mod in win.enabled_mods()], [mod_id])
             finally:
                 win.close()
 

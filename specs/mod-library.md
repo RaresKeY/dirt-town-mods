@@ -16,6 +16,8 @@ Both desktop loader UIs offer **Library… → Remove from Library** and
   returns the chosen copy to its original library unchecked. If that mod ID is
   already in the library, compare versions and confirm to archive the currently
   available copies before restoring, or cancel to keep the current version.
+  The desktop selection for a restored mod takes precedence over choices saved
+  in-game for the earlier deployment until the next Apply to Steam.
 - Library moves share the loader's operation lock with Apply and ZIP import.
   When a move fails, the loader attempts to return all moved packages to their
   original folders and reports any archive location that still needs recovery.
