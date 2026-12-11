@@ -706,6 +706,17 @@ def build_parser() -> argparse.ArgumentParser:
     apply_mode.add_argument("--preview", action="store_true", help="Report build compatibility without deploying")
     apply_mode.add_argument("--compatible-only", action="store_true", help="Omit incompatible mods and their dependents from this Apply")
 
+    p_recover = sub.add_parser(
+        "recover-apply",
+        help="Finish rolling back a failed Apply",
+        description="Recover the selected game using its Apply journal in the loader data directory (--data).",
+    )
+    p_recover.add_argument("--game", type=Path, required=True, metavar="PATH", help="Dirt Town game folder to recover")
+    p_recover.add_argument(
+        "--profile-dir", type=Path, action="append", default=[], metavar="PATH",
+        help="Dirt Town profile required for journaled writes outside the game folder (repeatable)",
+    )
+
     p_un = sub.add_parser("uninstall", aliases=["restore"], help="Remove runtime host and all managed mods (vanilla)")
     p_un.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_un.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
@@ -931,6 +942,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.game, kit_dir, LOADER_DIR,
                 check_all_files=args.full_verify,
                 profile_dir=args.profile_dir,
+                data_dir=data_dir,
             )
             print(f"Game folder : {st.game_dir}")
             exe_lbl = format_build_label(st.build_id, st.steam_branch)
@@ -969,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.game, kit_dir, LOADER_DIR,
                 check_all_files=args.full_verify,
                 profile_dir=args.profile_dir,
+                data_dir=data_dir,
             )
             print(f"Game folder : {st.game_dir}")
             print(
@@ -1070,6 +1083,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print("Configured Proton DLL override (version=native,builtin) automatically — no Steam Launch Options needed.")
                 else:
                     print('Proton prefix not found yet; launch Dirt Town once and re-apply, or set Steam Launch Option: WINEDLLOVERRIDES="version=n,b" %command%')
+        elif args.command == "recover-apply":
+            from core import recover_failed_apply
+
+            recovered = recover_failed_apply(args.game, data_dir, profile_dirs=args.profile_dir)
+            noun = "path" if recovered == 1 else "paths"
+            print(f"Recovered {recovered} {noun} from the failed Apply journal.")
         elif args.command in ("uninstall", "restore"):
             res = uninstall_from_steam(
                 args.game,
