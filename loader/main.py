@@ -1390,7 +1390,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  {rec.path}\t{site}{map_backup_status[rec.status]}\t{rec.file_count} file(s)")
                 print(f"Game backups    : {len(ov.game_backups)} (in profile backup/)")
                 for gb in ov.game_backups[:10]:
-                    print(f"  {gb.filename}\t-> {gb.target_save_name}\t{gb.timestamp_display}\t{format_bytes(gb.size_bytes)}")
+                    header_status = "" if gb.header.is_valid_digsaveg else "\tUnreadable save header"
+                    print(f"  {gb.filename}\t-> {gb.target_save_name}\t{gb.timestamp_display}\t"
+                          f"{format_bytes(gb.size_bytes)}{header_status}")
                 if ov.refused_saves:
                     print(f"Refused saves   : {len(ov.refused_saves)} detected in latest Dirt Town run log!")
                     for rf in ov.refused_saves:

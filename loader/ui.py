@@ -2096,8 +2096,10 @@ class SavesBackupsDialog(QDialog):
                 refused_tag = "[SET ASIDE] " if gb.filename in self._refused_names else ""
                 site_txt = gb.header.site_id or "?"
                 stamp_txt = f" · stamp {gb.header.site_stamp_hex[:8]}" if gb.header.site_stamp_hex else ""
+                header_txt = "" if gb.header.is_valid_digsaveg else " · Unreadable save header"
                 item = QListWidgetItem(
-                    f"{refused_tag}{gb.target_save_name}  ←  {gb.filename}  ({gb.timestamp_display} · {site_txt}{stamp_txt} · {format_bytes(gb.size_bytes)})"
+                    f"{refused_tag}{gb.target_save_name}  ←  {gb.filename}  "
+                    f"({gb.timestamp_display} · {site_txt}{stamp_txt} · {format_bytes(gb.size_bytes)}{header_txt})"
                 )
                 self.list_widget.addItem(item)
             if not self._game_records:
@@ -2112,7 +2114,10 @@ class SavesBackupsDialog(QDialog):
     def _sync_restore_enabled(self) -> None:
         row = self.list_widget.currentRow()
         items = self._loader_records if self._mode == "loader" else self._game_records
-        self.restore_btn.setEnabled(0 <= row < len(items))
+        can_restore = 0 <= row < len(items) and (
+            self._mode == "loader" or self._game_records[row].header.is_valid_digsaveg
+        )
+        self.restore_btn.setEnabled(can_restore)
 
     def on_backup_now(self) -> None:
         try:

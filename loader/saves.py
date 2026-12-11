@@ -225,7 +225,9 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def _atomic_copy_file(src: Path, dst: Path, *, set_mtime_now: bool = False) -> int:
+def _atomic_copy_file(
+    src: Path, dst: Path, *, set_mtime_now: bool = False, validate: Callable[[Path], None] | None = None,
+) -> int:
     if src.is_symlink() or not src.is_file():
         raise ValueError(f"Expected regular source file: {src}")
     if dst.is_symlink():
@@ -244,6 +246,8 @@ def _atomic_copy_file(src: Path, dst: Path, *, set_mtime_now: bool = False) -> i
                 total += len(chunk)
             writer.flush()
             os.fsync(writer.fileno())
+        if validate is not None:
+            validate(tmp_path)
         os.replace(tmp_path, dst)
         if set_mtime_now:
             now = time.time()
@@ -349,7 +353,7 @@ def parse_save_header(path: Path) -> SaveFileInfo:
         )
 
     fmt_ver, site_stamp, path_len = struct.unpack_from("<IQI", hdr, 8)
-    if not (1 <= fmt_ver <= 1000):
+    if not (1 <= fmt_ver <= 1000) or path_len > st.st_size - 24:
         return SaveFileInfo(
             path=p.resolve(),
             filename=p.name,
@@ -1219,10 +1223,18 @@ def restore_game_backup(
         raise ValueError(f"Unsafe target save filename: {target_save_name!r}")
 
     with _restore_lock(profile_dir):
+        if check_running and is_dirt_town_running():
+            raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
         require_no_pending_loader_restore(profile_dir)
         src = profile_dir / "backup" / clean_name
         if not _restore_directory(src.parent, allow_missing=True) or not src.is_file() or _is_link(src.lstat()):
             raise ValueError(f"Game backup file not found: {clean_name}")
+
+        def validate_header(candidate: Path) -> None:
+            if not parse_save_header(candidate).is_valid_digsaveg:
+                raise ValueError(f"Game backup {clean_name!r} has an unreadable Dirt Town save header.")
+
+        validate_header(src)
         dst = profile_dir / "saves" / target_save_name
         _check_restore_target(dst)
         pre_backup = create_save_backup(
@@ -1232,7 +1244,7 @@ def restore_game_backup(
             pinned=False,
             dedupe=True,
         )
-        size = _atomic_copy_file(src, dst, set_mtime_now=True)
+        size = _atomic_copy_file(src, dst, set_mtime_now=True, validate=validate_header)
     return {
         "source_backup": clean_name,
         "restored_save": target_save_name,

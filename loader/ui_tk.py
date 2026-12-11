@@ -1625,9 +1625,11 @@ class TkSavesBackupsDialog:
                 refused_tag = "[SET ASIDE] " if gb.filename in self._refused_names else ""
                 site_txt = gb.header.site_id or "?"
                 stamp_txt = f" · stamp {gb.header.site_stamp_hex[:8]}" if gb.header.site_stamp_hex else ""
+                header_txt = "" if gb.header.is_valid_digsaveg else " · Unreadable save header"
                 self.listbox.insert(
                     "end",
-                    f"{refused_tag}{gb.target_save_name}  ←  {gb.filename}  ({gb.timestamp_display} · {site_txt}{stamp_txt} · {format_bytes(gb.size_bytes)})",
+                    f"{refused_tag}{gb.target_save_name}  ←  {gb.filename}  "
+                    f"({gb.timestamp_display} · {site_txt}{stamp_txt} · {format_bytes(gb.size_bytes)}{header_txt})",
                 )
             if not self._game_records:
                 self.listbox.insert("end", "No saves found in Dirt Town's profile backup/ folder.")
@@ -1646,7 +1648,10 @@ class TkSavesBackupsDialog:
     def _sync_restore_enabled(self) -> None:
         idx = self._selected_index()
         items = self._loader_records if self._mode == "loader" else self._game_records
-        self.restore_btn.configure(state="normal" if (idx is not None and 0 <= idx < len(items)) else "disabled")
+        can_restore = idx is not None and 0 <= idx < len(items) and (
+            self._mode == "loader" or self._game_records[idx].header.is_valid_digsaveg
+        )
+        self.restore_btn.configure(state="normal" if can_restore else "disabled")
 
     def on_backup_now(self) -> None:
         try:
