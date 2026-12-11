@@ -56,9 +56,10 @@
   [TX240 playtest](specs/tx240-trencher.md#cab-door-and-dismount-verification)
 - [ ] **Measure desktop loader startup.** A player reported waiting a few
   minutes for the window to open. The loader now defers game inspection until
-  after opening and retains checksum results between runs. Time cold and
-  repeat launches from the extracted Windows portable loader and All-in-One
-  Bundle and check Steam Deck. [Linux baseline and measurement method](specs/mod-loader.md#desktop-startup)
+  after opening and retains checksum results between runs. Linux and both
+  Windows v0.6.7 archives under Wine have first-layout and deferred-inspection
+  timings. Check native Windows and Steam Deck.
+  [Startup measurements](specs/mod-loader.md#desktop-startup)
 - [x] **Add desktop mod search.** The Qt and Tk sidebars can filter the mod
   list by name alongside the existing multiplayer filters. Hidden mods keep
   their checkbox selections.

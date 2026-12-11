@@ -288,6 +288,7 @@ def build_portable_zip(
         "core.py",
         "diagnostics.py",
         "dxilpatch.py",
+        "install_inventory.py",
         "library.py",
         "main.py",
         "package_check.py",

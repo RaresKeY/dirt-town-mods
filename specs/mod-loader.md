@@ -241,8 +241,8 @@ refusing a loadout with no surviving mod or chainload.
 
 - [ ] Evaluate direct `.7z` and `.rar` import with the same validation and
   preview as ZIPs. Players can import their extracted folders today.
-- [ ] Look into recognizing installed Workshop items and mods installed manually
-  or by other managers, with a clear record of who owns each file.
+- [x] Report installed Workshop, loader-recorded and unrecorded mod files.
+  [Installed mod inventory](#installed-mod-inventory)
 - [ ] Look into adapters that deploy a third-party loader with its companion
   DLLs, configs, and assets together and can remove them as a unit.
 - [ ] Look into versioned dependencies and shared capabilities so mods can
@@ -255,6 +255,26 @@ refusing a loadout with no surviving mod or chainload.
   a game update, including a way to start with recently added mods disabled.
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
+
+### Installed mod inventory
+
+Run `installed-mods --game <folder>` to inspect game mod folders, non-stock
+root executables and DLLs, mod configuration files, profile mods and sites,
+and the selected Steam library's Dirt Town Workshop cache. Use
+`--profile-dir <folder>` to select a profile, or `--json` to consume the
+same inventory programmatically.
+
+The report compares each file's size, modification time and file ID with its
+exact-path loader receipt. It distinguishes matching and differing metadata,
+missing files, and older records without a fingerprint. A copy can preserve
+file contents while changing the file ID. Package-level records appear alongside
+extra unrecorded files in those folders. An unrecorded file may come from a
+manual install, another manager or a player edit.
+
+Workshop item provenance requires a local record in Steam's
+`WorkshopItemsInstalled` section and a regular payload in that item's local
+cache. The report treats individual cache files as having unverified origins.
+It skips discovered linked directories. The command is read-only.
 
 ### Package check
 
@@ -383,5 +403,18 @@ loader data directory and retained the OS file cache.
 | Qt | 0.57 / 2.02 s | 0.55 / 0.57 s |
 
 Each fresh process hashed 321.23 MiB, including 290.04 MiB for `data.pack`.
-Repeat processes reused stored hashes and hashed zero bytes. Native Windows
-portable and Steam Deck startup measurements remain open.
+Repeat processes reused stored hashes and hashed zero bytes.
+
+The published v0.6.7 Windows packages ran under isolated Wine on Linux
+with Public build `27184849`. Each median covers three fresh and repeat
+pairs, with the OS page cache warm. Timing starts after imports and ends
+at the Tk mapped layout callback or after deferred inspection and media work.
+It excludes extraction, Wine initialization and compositor presentation.
+
+| Windows package under Wine | Fresh layout / settled | Repeat layout / settled |
+| --- | ---: | ---: |
+| Standalone loader, 0 bundled mods | 0.513 / 2.099 s | 0.522 / 0.531 s |
+| All-in-One Bundle, 18 mods | 1.248 / 2.855 s | 1.227 / 1.237 s |
+
+Fresh processes hashed 336,562,656 bytes of stock files. Repeat processes
+hashed zero bytes. Native Windows and Steam Deck measurements remain open.

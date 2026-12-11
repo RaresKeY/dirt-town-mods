@@ -54,6 +54,7 @@ from core import (  # noqa: E402
     uninstall_from_steam,
 )
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle  # noqa: E402
+from install_inventory import inspect_install_inventory  # noqa: E402
 from package_check import check_package, known_build_ids  # noqa: E402
 try:
     from packs import (  # noqa: E402
@@ -664,6 +665,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
     p_stat.add_argument("--full-verify", action="store_true", help="Verify all stock depot files for the installed build")
 
+    p_inventory = sub.add_parser("installed-mods", help="List installed mod files and the records for their owners")
+    p_inventory.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    p_inventory.add_argument("--profile-dir", type=Path, help="Dirt Town profile to inspect")
+    p_inventory.add_argument("--json", action="store_true", help="Print the inventory as JSON")
+
     p_health = sub.add_parser("health", help="Show install health, Steam branch/build, and migration report")
     p_health.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_health.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
@@ -901,6 +907,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"Error • {error}", file=sys.stderr)
                 print("Package check passed." if report.valid else "Package check failed.")
             return 0 if report.valid else 1
+        elif args.command == "installed-mods":
+            inventory = inspect_install_inventory(args.game, args.profile_dir, LOADER_DIR)
+            if args.json:
+                print(json.dumps(asdict(inventory), indent=2))
+            else:
+                for warning in inventory.warnings:
+                    print(warning, file=sys.stderr)
+                for folder in inventory.recorded_folders:
+                    print(f"{ascii(f'{folder.location}/{folder.path}')}\tDeployment folder record")
+                for item in inventory.workshop_items:
+                    print(f"Workshop {item.item_id}\t{item.status.replace('_', ' ')}")
+                for installed in inventory.files:
+                    owner = installed.owner.replace("_", " ")
+                    status = installed.status.replace("_", " ")
+                    print(f"{ascii(f'{installed.location}/{installed.path}')}\t{owner} · {status}")
+                if not (inventory.recorded_folders or inventory.workshop_items or inventory.files):
+                    print("No local mod files or deployment records found.")
         elif args.command == "status":
             st = inspect_game(
                 args.game, kit_dir, LOADER_DIR,

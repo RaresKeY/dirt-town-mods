@@ -1,0 +1,186 @@
+"""Read-only integration tests for installed mod ownership."""
+
+from pathlib import Path
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+LOADER_DIR = Path(__file__).resolve().parents[1] / "loader"
+sys.path.insert(0, str(LOADER_DIR))
+
+import core
+from install_inventory import inspect_install_inventory
+from tests.test_loader import make_synthetic_plugin_zip, make_synthetic_win64_dll
+from verify import sha256_file
+
+
+def _write(root: Path, name: str, content: bytes = b"fixture") -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def _fingerprint(path: Path, head: list) -> list:
+    info = path.stat()
+    return [*head, info.st_size, info.st_mtime_ns, info.st_ino, "source"]
+
+
+class TestInstallInventory(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.game = self.root / "steamapps/common/Dirt Town"
+        self.profile = self.root / "account-123456"
+        self.profile.mkdir()
+        _write(self.game, "dirttown.exe")
+
+    def _receipt(self, **fields) -> Path:
+        state = {"schema": 3, "installer": "dirt-town-native-mod-loader", **fields}
+        return _write(self.game, core.STATE_FILENAME, json.dumps(state).encode("utf-8"))
+
+    def _scan(self, profile=None):
+        return inspect_install_inventory(self.game, self.profile if profile is None else profile, LOADER_DIR)
+
+    def test_apply_receipt_round_trip_reports_native_payload_and_external_file(self):
+        data = self.root / "loader-data"
+        kit = self.root / "kit"
+        _write(kit, "runtime/version.dll", make_synthetic_win64_dll(core.OWN_HOST_SIGNATURE))
+        _write(self.game, "mods/manual/manual.toml")
+        archive = self.root / "mod.zip"
+        stock = sha256_file(self.game / "dirttown.exe")
+        make_synthetic_plugin_zip(archive, "test-mod", "Test", "test.dll", stock)
+        package = core.import_mod_zip(archive, data)
+        with patch.object(core, "KNOWN_STOCK_BUILDS", {stock: ("27140130", "stock-files-27140130.sha256")}):
+            core.deploy_to_steam(
+                self.game, [package], kit, data, LOADER_DIR, verify_depot=False,
+                profile_dir=self.profile, backup_saves=False,
+            )
+        rows = {file.path: (file.owner, file.status) for file in self._scan().files}
+        self.assertEqual(rows["mods/test-mod/test.dll"], ("loader_receipt", "stat_matches"))
+        self.assertEqual(rows["mods/test-mod/mod.json"], ("loader_receipt", "stat_matches"))
+        self.assertEqual(rows["mods/manual/manual.toml"], ("unrecorded", "present"))
+
+    def test_v3_attributes_only_recorded_leaves_in_the_recorded_root(self):
+        dll = _write(self.game, "dt_mods/same/mod.dll")
+        shader = _write(self.game, "dt_mods/same/shaders/a.dxil")
+        gone = _write(self.game, "dt_mods/same/old.json")
+        provider = _write(self.game, "graphics_provider.dll")
+        _write(self.game, "mods/same/mod.dll")
+        _write(self.game, "dt_mods/same/extra.txt")
+        _write(self.game, "mods/manual/mod.json", b"{}")
+        _write(self.game, "steam_api64.dll")
+        _write(self.game, "winmm.dll")
+        _write(self.game, "other-manager.exe")
+        receipt = self._receipt(
+            native_mods_dir="dt_mods",
+            managed_native_mods=["same"],
+            managed_providers=["graphics_provider.dll"],
+            provider_fingerprints={"graphics_provider.dll": _fingerprint(provider, [0] * 5)[:-1]},
+            deployed_fingerprints={
+                "dt_mods/same/mod.dll": _fingerprint(dll, [0] * 3),
+                "dt_mods/same/shaders/a.dxil": _fingerprint(shader, [0] * 8)[:-1],
+                "dt_mods/same/old.json": _fingerprint(gone, [0] * 3),
+                "mods/same/mod.dll": _fingerprint(dll, [0] * 3),
+                "../outside.dll": _fingerprint(dll, [0] * 3),
+            },
+        )
+        saved_receipt = receipt.read_bytes()
+        dll.write_bytes(b"edited after Apply")
+        gone.unlink()
+        report = self._scan()
+        rows = {file.path: (file.owner, file.status) for file in report.files if file.location == "game"}
+        self.assertEqual(rows["dt_mods/same/mod.dll"], ("loader_receipt", "stat_changed"))
+        self.assertEqual(rows["dt_mods/same/shaders/a.dxil"], ("loader_receipt", "stat_matches"))
+        self.assertEqual(rows["dt_mods/same/old.json"], ("loader_receipt", "missing"))
+        self.assertEqual(rows["graphics_provider.dll"], ("loader_receipt", "stat_matches"))
+        for path in ("mods/same/mod.dll", "mods/manual/mod.json", "dt_mods/same/extra.txt", "winmm.dll", "other-manager.exe"):
+            self.assertEqual(rows[path], ("unrecorded", "present"))
+        self.assertNotIn("steam_api64.dll", rows)
+        self.assertNotIn("../outside.dll", rows)
+        self.assertEqual(receipt.read_bytes(), saved_receipt)
+        self.assertEqual(dll.read_bytes(), b"edited after Apply")
+
+    def test_legacy_and_malformed_receipts_do_not_assign_files_by_folder(self):
+        _write(self.game, "mods/example/plugin.dll")
+        _write(self.game, "version.dll")
+        self._receipt(schema=2, managed_mods=["example", "..", "mods/elsewhere"], host_dll="version.dll")
+        report = self._scan()
+        self.assertEqual([(folder.location, folder.path) for folder in report.recorded_folders],
+                         [("game", "mods/example")])
+        rows = {file.path: file.owner for file in report.files}
+        self.assertEqual(rows["mods/example/plugin.dll"], "unrecorded")
+        self.assertEqual(rows["version.dll"], "loader_receipt")
+
+        (self.game / core.STATE_FILENAME).write_bytes(b"broken")
+        report = self._scan()
+        self.assertTrue(report.warnings)
+        self.assertEqual(report.recorded_folders, [])
+        self.assertTrue(all(file.owner == "unrecorded" for file in report.files))
+
+    def test_workshop_and_profile_paths_keep_their_own_evidence(self):
+        workshop = self.root / "steamapps/workshop"
+        _write(workshop, "appworkshop_5275590.acf", b'''
+            "AppWorkshop" { "appid" "5275590" "WorkshopItemsInstalled" {
+                "101" { "manifest" "1" } "102" { "manifest" "2" } "103" { "manifest" "3" }
+            } }
+        ''')
+        _write(workshop, "content/5275590/101/site.toml")
+        (workshop / "content/5275590/103").mkdir()
+        _write(workshop, "content/5275590/104/old.toml")
+        active = _write(self.profile, "mods/official/mod.toml")
+        _write(self.profile, "sites/copied/site.toml")
+        _write(self.profile, "saves/never-enumerate.save")
+        other = self.root / "alternate"
+        _write(other, "mods/official/mod.toml")
+        self._receipt(
+            profile_dir=str(self.profile),
+            managed_official_mods=["official"],
+            deployed_fingerprints={f"profile:{self.profile}/mods/official/mod.toml": _fingerprint(active, [0] * 3)},
+        )
+        report = self._scan()
+        self.assertEqual({item.item_id: item.status for item in report.workshop_items}, {
+            "101": "installed", "102": "missing_cache", "103": "no_regular_payload", "104": "unconfirmed",
+        })
+        files = {(file.location, file.path): file for file in report.files}
+        confirmed = files["workshop", "101/site.toml"]
+        self.assertEqual((confirmed.owner, confirmed.status), ("unknown", "steam_recorded_cache"))
+        orphan = files["workshop", "104/old.toml"]
+        self.assertEqual((orphan.owner, orphan.status), ("unknown", "present"))
+        owners = {key: file.owner for key, file in files.items()}
+        self.assertEqual(owners["profile", "mods/official/mod.toml"], "loader_receipt")
+        self.assertEqual(owners["profile", "sites/copied/site.toml"], "unrecorded")
+        self.assertNotIn(("profile", "saves/never-enumerate.save"), owners)
+        self.assertEqual(next(file.owner for file in self._scan(other).files if file.location == "profile"),
+                         "unrecorded")
+
+        data = self.root / "loader-data"
+        result = subprocess.run(
+            [sys.executable, str(LOADER_DIR / "main.py"), "--data", str(data), "installed-mods",
+             "--game", str(self.game), "--profile-dir", str(self.profile), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(len(json.loads(result.stdout)["workshop_items"]), 4)
+        self.assertNotIn("account-123456", result.stdout)
+        self.assertFalse(data.exists())
+
+    def test_inventory_never_follows_discovered_links(self):
+        outside = _write(self.root, "outside/private.txt")
+        (self.game / "mods").mkdir()
+        link = self.game / "mods/alias"
+        try:
+            link.symlink_to(outside.parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("Directory links require permission")
+        self._receipt(
+            managed_native_mods=["alias"],
+            deployed_fingerprints={"mods/alias/private.txt": _fingerprint(outside, [0] * 3)},
+        )
+        rows = {file.path: (file.owner, file.status) for file in self._scan().files}
+        self.assertEqual(rows["mods/alias"], ("unknown", "linked"))
+        self.assertEqual(rows["mods/alias/private.txt"], ("unknown", "linked"))
