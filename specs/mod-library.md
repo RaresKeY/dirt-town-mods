@@ -47,6 +47,8 @@ by its SHA-256. Profiles use the default pin when the verified game build has
 no override and follow the active library copy when the mod has neither pin.
 `profile unpin` clears the matching default or build-specific selection.
 Saving ordinary profile selections preserves its pins.
+Supply `--game` when inspecting hooks or exporting a profile with build
+overrides so those commands use the same revision as Apply.
 
 Apply verifies the selected snapshot, checks its compatibility, and records
 its digest in the deployment receipt. A changed, missing, or incompatible
@@ -54,3 +56,5 @@ pinned revision is reported without substituting the active library copy.
 Recovery after a game update uses the recorded revision if it is still
 available and compatible. Edit configurations in the deployed game or
 profile, or edit a library copy and retain it as another revision.
+When a replacement native package drops a file, Apply removes it if the
+previous receipt identifies it and its file fingerprint still matches.

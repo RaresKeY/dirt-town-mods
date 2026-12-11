@@ -89,6 +89,7 @@ class TestProfileRevisions(unittest.TestCase):
         self.exe.write_bytes(b"staging game")
         self._cli("profile", "load", "Fleet", "--game", str(self.game), "--skip-depot-verify")
         self.assertEqual((directory / "staging-vehicle.dll").read_bytes(), newer_bytes)
+        self.assertFalse((directory / "public-vehicle.dll").exists())
         self.assertEqual(json.loads(receipt.read_text())["mod_revisions"], {"vehicle": new_pin})
         self._cli("profile", "unpin", "Fleet", "vehicle", "--build", "27290801")
         self.assertIn("does not support", self._cli("profile", "load", "Fleet", "--game", str(self.game),
