@@ -441,7 +441,9 @@ class TestQtUI(unittest.TestCase):
                     win.refresh_state()
                     win.refresh_profiles(select_name="Saved Choices")
                     self.assertEqual({mod.id for mod in win.enabled_mods()}, {"recent", "unapplied"})
-                    self.assertIn("dt_chainload_recent.dll", win.chainload_edit.text())
+                    self.assertEqual(win.chainload_edit.text(), "")
+                    self.assertEqual(win.chainload_iso_edit.text(), "")
+                    self.assertIn("dt_chainload_recent.dll", win.game_badge.text())
 
                     def close_preview(dialog):
                         text = dialog.findChild(QPlainTextEdit)
@@ -1926,7 +1928,9 @@ class TestTkUI(unittest.TestCase):
                 app.refresh_state()
                 app.refresh_profiles(select_name="Saved Choices")
                 self.assertEqual({mod.id for mod in app.enabled_mods()}, {"recent", "unapplied"})
-                self.assertIn("dt_chainload_recent.dll", app.chainload_var.get())
+                self.assertEqual(app.chainload_var.get(), "")
+                self.assertEqual(app.chainload_iso_var.get(), "")
+                self.assertIn("dt_chainload_recent.dll", app.badge_var.get())
 
                 def select(dialog, choice):
                     descendants = [item for frame in dialog.winfo_children() for item in frame.winfo_children()]

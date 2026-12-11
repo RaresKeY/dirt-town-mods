@@ -74,7 +74,6 @@ from core import (
     LOG_FILENAME,
     MOD_KIND_LABELS,
     MULTIPLAYER_SHORT_LABELS,
-    PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
     ComparisonPair,
     GalleryImage,
@@ -88,6 +87,7 @@ from core import (
     active_conflicts_for,
     build_mp_filter_choices,
     cached_sha256_file,
+    check_manual_chainload_aliases,
     collect_untrusted_dll_entries,
     compatible_mod_subset,
     create_save_backup,
@@ -2876,10 +2876,10 @@ class Window(QMainWindow):
 
         saved_chainload = str(self.prefs.value("chainload", ""))
         self.chainload_edit = QLineEdit(saved_chainload)
-        self.chainload_edit.setPlaceholderText("Optional sibling DLLs beside dirttown.exe (e.g. dt_chainload_version.dll)")
+        self.chainload_edit.setPlaceholderText("Optional sibling DLLs beside dirttown.exe (e.g. extra_loader.dll)")
         self.chainload_edit.setToolTip(
-            "Optional comma-separated Win64 DLL filenames in the game folder to load via [chainload]. "
-            "An existing third-party version.dll is automatically preserved as dt_chainload_version.dll."
+            "Optional comma-separated Win64 DLL filenames beside dirttown.exe. "
+            "Managed and automatically preserved chainloads appear in the deployment status."
         )
         chain_row = QWidget(objectName="transparent")
         chain_row.setFixedHeight(26)
@@ -2891,7 +2891,7 @@ class Window(QMainWindow):
         add_chain.setFixedHeight(26)
         add_chain.clicked.connect(self.browse_chainload)
         cl.addWidget(add_chain)
-        adv_form.addRow(self._make_form_label("Chainload"), chain_row)
+        adv_form.addRow(self._make_form_label("Manual chainload"), chain_row)
 
         saved_iso_mods = str(self.prefs.value("chainload_mods_dirs", ""))
         self.chainload_iso_edit = QLineEdit(saved_iso_mods)
@@ -4342,14 +4342,6 @@ class Window(QMainWindow):
         # Only show Profile folder row when official/map mods need it or user expanded Advanced.
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
-        if st.chainload_dlls and not self.chainload_edit.text().strip() and not self.prefs.contains("chainload"):
-            self.chainload_edit.setText(", ".join(st.chainload_dlls))
-            self._advanced_expanded = True
-            self._apply_advanced_visibility()
-        if st.chainload_mods_dirs and not self.chainload_iso_edit.text().strip() and not self.prefs.contains("chainload_mods_dirs"):
-            self.chainload_iso_edit.setText(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
-            self._advanced_expanded = True
-            self._apply_advanced_visibility()
         self._rebuild_health_banner(st)
         self._set_uninstall_enabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
         self.open_log_btn.setEnabled(st.has_log)
@@ -5456,6 +5448,7 @@ class Window(QMainWindow):
                 QMessageBox.StandardButton.Cancel,
             ) != QMessageBox.StandardButton.Yes:
                 return
+            check_manual_chainload_aliases(game, selected, chainloads)
             self.prefs.setValue("chainload", raw_chain)
             raw_iso = self.chainload_iso_edit.text().strip()
             self.prefs.setValue("chainload_mods_dirs", raw_iso)
@@ -5496,17 +5489,10 @@ class Window(QMainWindow):
                 self.append_log(f"Applied [{names}] in survival mode to {game} (without version.dll host).")
             if state.get("skipped_mods"):
                 self.append_log(f"Skipped mod(s) on this build: {', '.join(state['skipped_mods'])}")
-            chain_list = state.get("chainload_dlls") or []
-            chain_str = ", ".join(chain_list)
-            if chain_str != self.chainload_edit.text().strip():
-                self.chainload_edit.setText(chain_str)
-            self.prefs.setValue("chainload", chain_str)
-            if chain_list:
-                self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
-            iso_applied = state.get("chainload_mods_dirs") or {}
-            if iso_applied:
+            if chain_list := state.get("chainload_dlls"):
+                self.append_log(f"Chainload enabled via dt_mods.toml: {', '.join(chain_list)}")
+            if iso_applied := state.get("chainload_mods_dirs"):
                 iso_str = format_chainload_mods_dir_csv(iso_applied)
-                self.prefs.setValue("chainload_mods_dirs", iso_str)
                 self.append_log(f"Opt-in IAT mods/ isolation active via [chainload_mods_dir]: {iso_str}")
             if state.get("save_backup_id"):
                 suffix = "" if state.get("save_switch") else " (saves untouched)"
@@ -5646,19 +5632,10 @@ class Window(QMainWindow):
                 uninstall_kwargs["switch_saves"] = True
             res = uninstall_from_steam(game, self.data_dir, **uninstall_kwargs)
             notes: list[str] = []
-            if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
-                try:
-                    rem = [x for x in parse_chainload_csv(self.chainload_edit.text())
-                           if x.lower() != PRESERVED_FOREIGN_HOST_NAME.lower()]
-                except ValueError:
-                    rem = []
-                text = ", ".join(rem)
-                self.chainload_edit.setText(text)
-                self.prefs.setValue("chainload", text)
-                if res.get("restored_foreign_host"):
-                    notes.append("restored previous third-party version.dll")
-                if res.get("removed_self_chainload_host"):
-                    notes.append("removed duplicate self-host chainload backup")
+            if res.get("restored_foreign_host"):
+                notes.append("restored previous third-party version.dll")
+            if res.get("removed_self_chainload_host"):
+                notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
             for warning in res.get("warnings", ()):

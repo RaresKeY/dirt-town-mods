@@ -6034,6 +6034,60 @@ def _remove_proxy_version_aliases(
     return preserved
 
 
+def check_manual_chainload_aliases(
+    game: Path, selected: Sequence[ModPackage], requested: Sequence[str],
+) -> None:
+    """Reject explicit use of a recorded proxy alias that this Apply retires."""
+    if not requested:
+        return
+
+    game = game.expanduser().resolve()
+    receipt = game / STATE_FILENAME
+    try:
+        if not stat.S_ISREG(_local_source_info(receipt).st_mode):
+            return
+        state = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return
+    if not isinstance(state, dict) or state.get("installer") != "dirt-town-native-mod-loader":
+        return
+    recorded = state.get("managed_proxy_version_dlls")
+    if not isinstance(recorded, list):
+        return
+
+    previous = {name.casefold(): name for name in recorded if isinstance(name, str)}
+    selected_aliases = {_proxy_version_target_name(mod.id).casefold() for mod in selected if mod.kind == "proxy_version"}
+    digests = _recorded_file_digests(state, "proxy_version_alias_sha256")
+    fingerprints = state.get("deployed_fingerprints")
+    if not isinstance(fingerprints, dict):
+        fingerprints = {}
+    preserved = state.get("preserved_foreign_host")
+    for entry in requested:
+        lookup = entry.casefold()
+        name = previous.get(lookup)
+        if name is None or lookup in selected_aliases or name == preserved:
+            continue
+
+        try:
+            info = _proxy_version_alias_stat(game, name)
+            digest = digests.get(name)
+            fingerprint = fingerprints.get(name)
+            if info is None:
+                recorded_copy = digest is not None or (
+                    isinstance(fingerprint, list) and len(fingerprint) == 7
+                    and isinstance(fingerprint[6], str) and fingerprint[6].startswith("proxy_version|")
+                )
+            else:
+                recorded_copy = _matches_deployed_file(game / name, info, fingerprint, digest, tag="proxy_version")
+        except (OSError, ValueError):
+            continue
+        if recorded_copy:
+            raise ValueError(
+                f"{name} was deployed by a version proxy that is no longer selected. "
+                "Remove it from Advanced → Manual chainload or select its mod again."
+            )
+
+
 @dataclass(frozen=True)
 class _ChainloadCompanion:
     owner: str

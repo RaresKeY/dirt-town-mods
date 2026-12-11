@@ -30,7 +30,6 @@ from core import (
     INGAME_CONTROL_ID,
     MOD_KIND_LABELS,
     MULTIPLAYER_SHORT_LABELS,
-    PRESERVED_FOREIGN_HOST_NAME,
     WINMM_DLL_NAME,
     ComparisonPair,
     GalleryImage,
@@ -44,6 +43,7 @@ from core import (
     active_conflicts_for,
     build_mp_filter_choices,
     cached_sha256_file,
+    check_manual_chainload_aliases,
     collect_untrusted_dll_entries,
     compatible_mod_subset,
     create_save_backup,
@@ -2473,7 +2473,7 @@ class TkLoaderApp:
         # Collapsible Chainload Row (auto-expands if populated)
         self.chainload_var = tk.StringVar(value=str(self.prefs.get("chainload", "")))
         self._chain_row = tk.Frame(self._form_frame, bg=INSTALL_BG)
-        tk.Label(self._chain_row, text="Chainload", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
+        tk.Label(self._chain_row, text="Manual chainload", bg=INSTALL_BG, fg=MUTED, font=(UI_FONT, 9), width=14, anchor="w").pack(side="left")
         tk.Entry(
             self._chain_row, textvariable=self.chainload_var, bg=FIELD, fg=FG, insertbackground=FG, font=(UI_FONT, 9),
             highlightbackground=BORDER, highlightthickness=1, relief="flat",
@@ -3970,14 +3970,6 @@ class TkLoaderApp:
 
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
-        if st.chainload_dlls and not self.chainload_var.get().strip() and "chainload" not in self.prefs:
-            self.chainload_var.set(", ".join(st.chainload_dlls))
-            if not self._advanced_expanded:
-                self._toggle_advanced_section()
-        if st.chainload_mods_dirs and not self.chainload_iso_var.get().strip() and "chainload_mods_dirs" not in self.prefs:
-            self.chainload_iso_var.set(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
-            if not self._advanced_expanded:
-                self._toggle_advanced_section()
         self._rebuild_health_banner(st)
         self._set_uninstall_enabled(st.host_installed or bool(st.active_mods) or bool(st.active_non_native))
         self._refresh_config_button()
@@ -5211,6 +5203,7 @@ class TkLoaderApp:
                 default=messagebox.NO, parent=self.root,
             ):
                 return
+            check_manual_chainload_aliases(game, selected, chainloads)
             self.prefs["chainload"] = raw_chain
             raw_iso = self.chainload_iso_var.get().strip()
             self.prefs["chainload_mods_dirs"] = raw_iso
@@ -5251,19 +5244,10 @@ class TkLoaderApp:
                 self.append_log(f"Applied [{names}] in survival mode to {game} (without version.dll host).")
             if state.get("skipped_mods"):
                 self.append_log(f"Skipped mod(s) on this build: {', '.join(state['skipped_mods'])}")
-            chain_list = state.get("chainload_dlls") or []
-            chain_str = ", ".join(chain_list)
-            if chain_str != self.chainload_var.get().strip():
-                self.chainload_var.set(chain_str)
-            self.prefs["chainload"] = chain_str
-            self._save_prefs()
-            if chain_list:
-                self.append_log(f"Chainload enabled via dt_mods.toml: {chain_str}")
-            iso_applied = state.get("chainload_mods_dirs") or {}
-            if iso_applied:
+            if chain_list := state.get("chainload_dlls"):
+                self.append_log(f"Chainload enabled via dt_mods.toml: {', '.join(chain_list)}")
+            if iso_applied := state.get("chainload_mods_dirs"):
                 iso_str = format_chainload_mods_dir_csv(iso_applied)
-                self.prefs["chainload_mods_dirs"] = iso_str
-                self._save_prefs()
                 self.append_log(f"Opt-in IAT mods/ isolation active via [chainload_mods_dir]: {iso_str}")
             if state.get("save_backup_id"):
                 suffix = "" if state.get("save_switch") else " (saves untouched)"
@@ -5409,20 +5393,10 @@ class TkLoaderApp:
                 **uninstall_kwargs,
             )
             notes: list[str] = []
-            if res.get("restored_foreign_host") or res.get("removed_self_chainload_host"):
-                try:
-                    rem = [x for x in parse_chainload_csv(self.chainload_var.get())
-                           if x.lower() != PRESERVED_FOREIGN_HOST_NAME.lower()]
-                except ValueError:
-                    rem = []
-                text = ", ".join(rem)
-                self.chainload_var.set(text)
-                self.prefs["chainload"] = text
-                self._save_prefs()
-                if res.get("restored_foreign_host"):
-                    notes.append("restored previous third-party version.dll")
-                if res.get("removed_self_chainload_host"):
-                    notes.append("removed duplicate self-host chainload backup")
+            if res.get("restored_foreign_host"):
+                notes.append("restored previous third-party version.dll")
+            if res.get("removed_self_chainload_host"):
+                notes.append("removed duplicate self-host chainload backup")
             if res.get("restored_foreign_winmm"):
                 notes.append("restored previous third-party winmm.dll")
             for warning in res.get("warnings", ()):
