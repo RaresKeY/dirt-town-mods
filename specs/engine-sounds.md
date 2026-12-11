@@ -123,6 +123,13 @@ and released its five staged PCM allocations. Missing banks preserved stock
 audio, and custom banks still required WAV files. This check exercised the
 worker and readiness gate without game hooks or a live audio device.
 
+On Linux, the production playback functions fed the SDL 3.4.22 dummy
+backend. The WAV and packed tractor donor produced identical first-pump
+stereo PCM (20,480 bytes). Replacement became ready after the queue drained.
+Pausing the stream triggered stall fallback. The stream reopened after 180
+retry ticks and replacement resumed after a fresh drain. Off kept stock
+attenuation disabled. The test used no physical audio device or game hooks.
+
 Keep WAV packaging until native Windows bank readiness and live stock
 fallback are verified. The Windows check includes a first load with shared
 undercarriage assets and a delayed worker start.
