@@ -357,10 +357,11 @@ sync still need verification.
 ### Review after a game update
 
 When the current executable differs from the last completed Apply, open
-**Review Loadout…** in Install Health. The preview shows the recorded package
-IDs and their compatibility with the current build using the packages now in
-the library. `preview-loadout --game <folder>` gives the same report and
-`--json` exposes the selection and omissions.
+**Review Loadout…** in Install Health. **Loadout…** in the Steam Installation
+section also opens the report. It shows the recorded package IDs and their
+compatibility with the current build using the packages now in the library.
+`preview-loadout --game <folder>` gives the same report and `--json` exposes
+the selection and omissions.
 
 **Stage Without Recent Mods** prepares a working selection. Use **Apply to
 Steam** to deploy it, then launch through Steam. `apply --game <folder>
@@ -370,9 +371,9 @@ checks. Add `--preview` to inspect it before applying.
 The reduced selection drops package IDs added in the last successful Apply
 that changed the selection for that profile. Reapplying the same IDs keeps
 that group. It also omits missing or incompatible packages and dependents
-that require an omitted package. It retains the recorded order of remaining
-overlays and available explicit chainloads with their isolation settings.
-Managed DLL aliases follow their package selections. Review works with older
+that require an omitted package. It retains the order of remaining overlays,
+available explicit chainloads, and isolation settings for DLLs in the reduced
+loadout. Managed DLL aliases follow their package selections. Review works with older
 receipts. Staging a reduced loadout requires recorded additions, the correct
 profile, and a resolved Apply journal. If no mods or explicit chainloads can
 run on an unrecognized build, use **Uninstall (Vanilla)** for that installation.

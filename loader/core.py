@@ -5092,7 +5092,7 @@ def _recovery_profile(state: dict[str, Any], selected: Path | None) -> tuple[Pat
 
 
 def _recovery_chainloads(
-    game: Path, state: dict[str, Any],
+    game: Path, state: dict[str, Any], kept: Sequence[ModPackage],
 ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], list[str]]:
     # The deployment receipt includes aliases that Apply generates from selected packages.
     managed = state.get("managed_proxy_version_dlls")
@@ -5120,10 +5120,14 @@ def _recovery_chainloads(
     raw_isolated = state.get("chainload_mods_dirs")
     isolated = {}
     if isinstance(raw_isolated, dict):
+        aliases = [_proxy_version_target_name(mod.id) for mod in kept if mod.kind == "proxy_version"]
+        if isinstance(preserved, str) and preserved.casefold() == PRESERVED_FOREIGN_HOST_NAME.casefold():
+            aliases.append(preserved)
+        mapped = {**names, **{name.casefold(): name for name in aliases}}
         try:
             isolated = parse_chainload_mods_dir_specs({
-                names[name.casefold()]: location for name, location in raw_isolated.items()
-                if name.casefold() in names
+                mapped[name.casefold()]: location for name, location in raw_isolated.items()
+                if name.casefold() in mapped
             })
         except ValueError:
             notes.append("Invalid isolated chainload folder mappings were skipped.")
@@ -5160,7 +5164,6 @@ def inspect_loadout_recovery(
     recent = tuple(mod_id for mod_id in recorded_recent if mod_id in applied) if recorded_recent is not None else None
     recent_lookup = set(recent or ())
     target_profile, profile_error = _recovery_profile(state, profile_dir)
-    chainloads, isolation, notes = _recovery_chainloads(game, state)
 
     packages = {mod.id: mod for mod in mods}
     applied_packages = [packages[mod_id] for mod_id in applied if mod_id in packages]
@@ -5171,9 +5174,10 @@ def inspect_loadout_recovery(
 
     available = {entry.mod_id for entry in report if not entry.excluded and entry.mod_id in packages}
     reduced, selection_notes = reconcile_mod_selection(list(mods), available - recent_lookup)
-    notes.extend(selection_notes)
     safe_ids = tuple(mod_id for mod_id in applied if mod_id in reduced)
     omitted_ids = tuple(mod_id for mod_id in applied if mod_id not in reduced)
+    chainloads, isolation, notes = _recovery_chainloads(game, state, [packages[mod_id] for mod_id in safe_ids])
+    notes.extend(selection_notes)
     order = _receipt_mod_ids(state.get("overlay_order")) or ()
     blockers = []
     if not build_changed:

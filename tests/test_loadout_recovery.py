@@ -62,19 +62,25 @@ class LoadoutRecoveryTests(unittest.TestCase):
         pinned = self._install("pinned", both_builds=False)
         unavailable = self._install("unavailable")
         recent = self._install("recent")
+        old_proxy_file = self.root / "old-hud.dll"
+        old_proxy_file.write_bytes(make_synthetic_win64_dll(b"old hud"))
+        kept_proxy = core.import_mod_source(old_proxy_file, self.data, allow_chainload_override=True)
+        kept_alias = f"dt_chainload_{kept_proxy.id}.dll"
         proxy_file = self.root / "recent-hud.dll"
         proxy_file.write_bytes(make_synthetic_win64_dll(b"recent hud"))
         recent_proxy = core.import_mod_source(proxy_file, self.data, allow_chainload_override=True)
         manual = self.game / "external.dll"
         manual.write_bytes(make_synthetic_win64_dll(b"external"))
-        chain_config = {"chainload_dlls": [manual.name], "chainload_mods_dirs": {manual.name: "dt_loader_mods/external"}}
-        first = self._apply([kept, dependent, pinned, unavailable], **chain_config)
+        chain_config = {"chainload_dlls": [manual.name], "chainload_mods_dirs": {
+            manual.name: "dt_loader_mods/external", kept_alias: "dt_loader_mods/old-hud",
+        }}
+        first = self._apply([kept, kept_proxy, dependent, pinned, unavailable], **chain_config)
         self.assertNotIn("recently_added_mods", first)
 
         dependent = replace(dependent, requires=(recent.id,))
-        installed = [kept, dependent, pinned, unavailable, recent, recent_proxy]
+        installed = [kept, kept_proxy, dependent, pinned, unavailable, recent, recent_proxy]
         state = self._apply(installed, **chain_config)
-        managed_alias, = state["managed_proxy_version_dlls"]
+        managed_alias, = set(state["managed_proxy_version_dlls"]) - {kept_alias}
         self.assertIn(managed_alias, state["chainload_dlls"])
         self.assertEqual(state["recently_added_mods"], [recent.id, recent_proxy.id])
         self.assertEqual(self._apply(list(reversed(installed)), **chain_config)["recently_added_mods"],
@@ -94,7 +100,7 @@ class LoadoutRecoveryTests(unittest.TestCase):
         self.assertEqual(preview.current_exe_sha256, self.new_sha)
         self.assertEqual(set(preview.applied_ids), {mod.id for mod in installed})
         self.assertEqual(preview.recent_ids, (recent.id, recent_proxy.id))
-        self.assertEqual(preview.safe_ids, (kept.id,))
+        self.assertEqual(preview.safe_ids, (kept.id, kept_proxy.id))
         self.assertEqual(set(preview.omitted_ids), {recent.id, recent_proxy.id, dependent.id, unavailable.id, pinned.id})
         self.assertEqual(preview.chainload_dlls, (manual.name,))
         self.assertEqual(dict(preview.chainload_mods_dirs), chain_config["chainload_mods_dirs"])
@@ -109,14 +115,15 @@ class LoadoutRecoveryTests(unittest.TestCase):
         with patch.object(cli, "discover_mods", return_value=library):
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main([*cli_options, "preview-loadout", "--game", str(self.game), "--json"]), 0)
-            self.assertEqual(json.loads(output.getvalue())["safe_ids"], [kept.id])
+            self.assertEqual(json.loads(output.getvalue())["safe_ids"], [kept.id, kept_proxy.id])
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
                 result = cli.main([*cli_options, "apply", "--game", str(self.game), "--without-recent",
                                    "--skip-depot-verify", "--no-save-backup"])
             self.assertEqual(result, 0, errors.getvalue())
         reduced = json.loads(state_path.read_text(encoding="utf-8"))
         self.assertEqual(reduced["exe_sha256"], self.new_sha)
-        self.assertEqual(reduced["enabled_mods"], [kept.id])
+        self.assertEqual(reduced["enabled_mods"], [kept.id, kept_proxy.id])
+        self.assertEqual(reduced["chainload_mods_dirs"], chain_config["chainload_mods_dirs"])
         self.assertTrue(manual.exists())
         self.assertTrue((self.game / "dt_mods/kept/kept.dll").is_file())
         self.assertFalse((self.game / "dt_mods/recent").exists())
