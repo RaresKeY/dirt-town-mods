@@ -11,6 +11,11 @@ import stat
 from typing import Iterator
 
 import core
+from deployment_journal import JOURNAL_DIR_NAME
+from library import ARCHIVED_MODS_DIR_NAME
+from revisions import REVISION_STORE_NAME
+from save_sets import SAVE_SET_DIR_NAME
+from saves import SAVE_BACKUP_DIR_NAME
 import steam
 
 
@@ -19,6 +24,8 @@ _GAME_FOLDERS = ("mods", core.NATIVE_ISOLATED_MODS_DIR, core.OVERLAYS_DIR_NAME, 
 _PROFILE_FOLDERS = ("mods", "sites")
 _MAX_RECEIPT_BYTES = 16 << 20
 _STAMP = tuple[int, int, int]
+_SETTINGS_FILE = re.compile(r"settings(?:\.[^/]+)?\.toml|settings\.fullscreen\.dat", re.IGNORECASE)
+_SIDECAR = re.compile(r"(?:dt_vf_[0-9a-f]{8}\.vfsave|dt_qh400_[0-9a-f]{8}\.qhsave)(\.bak)?", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -41,12 +48,21 @@ class WorkshopItem:
     status: str
 
 
+@dataclass(frozen=True)
+class StoragePath:
+    location: str
+    role: str
+    path: str
+    status: str
+
+
 @dataclass
 class InstallInventory:
     files: list[InstalledFile] = field(default_factory=list)
     recorded_folders: list[RecordedFolder] = field(default_factory=list)
     workshop_items: list[WorkshopItem] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    storage: list[StoragePath] = field(default_factory=list)
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -288,7 +304,93 @@ def _game_file_names(game: Path, loader_dir: Path) -> Iterator[str]:
             yield path.name
 
 
-def inspect_install_inventory(game_dir: Path, profile_dir: Path | None, loader_dir: Path) -> InstallInventory:
+def _storage_path(location: str, role: str, root: Path, relative: str | PurePosixPath = "") -> StoragePath:
+    try:
+        info = _lstat(root)
+        status = "missing"
+        if info is not None:
+            if _is_link(info):
+                status = "linked"
+            elif relative and stat.S_ISDIR(info.st_mode):
+                status, info = _path_details(root, PurePosixPath(relative))
+            elif not relative:
+                status = "file" if stat.S_ISREG(info.st_mode) else "other"
+        if status == "other" and info is not None and stat.S_ISDIR(info.st_mode):
+            status = "directory"
+    except OSError:
+        status = "unreadable"
+    return StoragePath(location, role, str(root / relative), status)
+
+
+def _saved_plugin_files(location: str, root: Path, *, include_settings: bool) -> Iterator[StoragePath]:
+    for child in sorted(root.iterdir()):
+        if include_settings and _SETTINGS_FILE.fullmatch(child.name):
+            yield _storage_path(location, "runtime_settings", root, child.name)
+        elif match := _SIDECAR.fullmatch(child.name):
+            role = "vehicle_sidecar_backup" if match[1] else "vehicle_sidecar"
+            yield _storage_path(location, role, root, child.name)
+
+
+def _collect_storage(report: InstallInventory, game: Path, profile: Path | None, kit: Path, data: Path) -> None:
+    groups = (
+        ("game", game, (
+            ("game_directory", ""), ("native_and_community_mods", "mods"),
+            ("isolated_native_mods", core.NATIVE_ISOLATED_MODS_DIR),
+            ("chainload_mods", "dt_loader_mods"), ("overlays", core.OVERLAYS_DIR_NAME),
+            ("mod_config_folder", "mod_configs"), ("runtime_loadout", core.CONFIG_FILENAME),
+            ("in_game_mod_choices", core.INGAME_CONFIG_FILENAME), ("deployment_receipt", core.STATE_FILENAME),
+        )),
+        ("kit", kit, (("bundled_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME))),
+        ("loader", data, (
+            ("loader_data", ""), ("imported_mods", "mods"), ("archived_mods", ARCHIVED_MODS_DIR_NAME),
+            ("retained_revisions", REVISION_STORE_NAME), ("loadout_profiles", core.PROFILES_FILENAME),
+            ("overlay_order", core.OVERLAY_ORDER_FILENAME), ("trust_preferences", core.TRUST_PREFS_FILENAME),
+            ("deployment_journals", JOURNAL_DIR_NAME),
+        )),
+    )
+    for location, root, paths in groups:
+        report.storage.extend(_storage_path(location, role, root, relative) for role, relative in paths)
+
+    local_home = _storage_path("game", "local_game_data", game, PurePosixPath("out", "home", "local"))
+    if local_home.status != "missing":
+        report.storage.append(local_home)
+    try:
+        report.storage.extend(_saved_plugin_files("game", game, include_settings=True))
+    except OSError:
+        report.warnings.append("Could not inspect settings and sidecars in the game directory.")
+
+    if profile is not None:
+        profile_paths = (
+            ("selected_profile", ""), ("official_mods", "mods"), ("sites", "sites"),
+            ("active_saves", "saves"), ("steam_cloud_marker", "saves/steam_autocloud.vdf"),
+            ("player_progress_and_controls", "player"), ("game_save_backups", "backup"),
+            ("loader_save_backups", SAVE_BACKUP_DIR_NAME),
+            ("saved_modes", f"{SAVE_BACKUP_DIR_NAME}/{SAVE_SET_DIR_NAME}"),
+        )
+        report.storage.extend(_storage_path("profile", role, profile, relative) for role, relative in profile_paths)
+        if _storage_path("profile", "selected_profile", profile).status == "directory":
+            try:
+                report.storage.extend(_saved_plugin_files("profile", profile, include_settings=False))
+            except OSError:
+                report.warnings.append("Could not inspect sidecars in the selected profile.")
+
+    settings_roots = steam.discover_settings_dirs(game, profile)
+    if not settings_roots:
+        report.warnings.append("Could not identify the runtime settings folder for this installation.")
+    for root in settings_roots:
+        entry = _storage_path("settings", "settings_directory", root)
+        report.storage.append(entry)
+        if entry.status == "directory":
+            try:
+                report.storage.extend(_saved_plugin_files("settings", root, include_settings=True))
+            except OSError:
+                report.warnings.append("Could not inspect the runtime settings folder.")
+
+
+def inspect_install_inventory(
+    game_dir: Path, profile_dir: Path | None, loader_dir: Path,
+    *, storage_roots: tuple[Path, Path] | None = None,
+) -> InstallInventory:
     """Inspect the selected installation without adopting or modifying any files."""
     game = game_dir.expanduser().resolve()
     if _path_details(game, PurePosixPath("dirttown.exe"))[0] != "file":
@@ -307,6 +409,10 @@ def inspect_install_inventory(game_dir: Path, profile_dir: Path | None, loader_d
                       for name in _scan_folder(profile, PurePosixPath(folder), report.warnings)}
         recorded = _recorded_files(receipt, "profile", report.recorded_folders) if same_profile else {}
         _collect_files(profile, "profile", candidates, recorded, report)
+    if storage_roots is not None:
+        kit, data = storage_roots
+        storage_profile = profile_dir.expanduser().absolute() if profile_dir is not None else profile
+        _collect_storage(report, game, storage_profile, kit, data)
 
     for item in steam.discover_workshop_installations(game):
         directory = item.content_dir

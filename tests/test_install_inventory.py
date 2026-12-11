@@ -165,8 +165,84 @@ class TestInstallInventory(unittest.TestCase):
              "--game", str(self.game), "--profile-dir", str(self.profile), "--json"],
             capture_output=True, text=True, check=True,
         )
-        self.assertEqual(len(json.loads(result.stdout)["workshop_items"]), 4)
+        payload = json.loads(result.stdout)
+        self.assertEqual(len(payload["workshop_items"]), 4)
+        self.assertNotIn("storage", payload)
         self.assertNotIn("account-123456", result.stdout)
+        self.assertFalse(data.exists())
+
+    def test_storage_lists_distinct_runtime_state_and_keeps_it_untouched(self):
+        data = self.root / "loader-data"
+        kit = self.root / "kit"
+        settings = self.root / "Roaming Dir/Dirt Town"
+        profile = settings / "76561190000000001"
+        _write(kit, "mods/bundled/mod.json")
+        _write(data, "mods/imported/mod.json")
+        _write(data, "mod-revisions/a/readme.txt")
+        _write(data, "archived-mods/older/mod.json")
+        _write(data, "profiles.json")
+        files = {
+            "mod_settings_in_game": _write(self.game, "settings.qh400.toml", b"legacy settings"),
+            "mod_settings_in_roaming": _write(settings, "settings.qh400.toml", b"runtime settings"),
+            "active_save": _write(profile, "saves/private-save-name.save"),
+            "cloud_marker": _write(profile, "saves/steam_autocloud.vdf"),
+            "bindings": _write(profile, "player/bindings.toml"),
+            "game_backup": _write(profile, "backup/old.save"),
+            "save_set": _write(profile, "dt_save_backups/save-sets/state.json"),
+            "vf_primary": _write(settings, "dt_vf_00123456.vfsave"),
+            "vf_recovery": _write(settings, "dt_vf_00123456.vfsave.bak"),
+            "qh_primary": _write(settings, "dt_qh400_00123456.qhsave"),
+            "qh_recovery": _write(settings, "dt_qh400_00123456.qhsave.bak"),
+            "profile_sidecar": _write(profile, "dt_vf_00000050.vfsave"),
+        }
+        _write(profile, "saves/private-save-name.save.bak")
+        local_game_data = self.game / "out" / "home" / "local"
+        local_game_data.mkdir(parents=True)
+        other = _write(self.root / "Other Prefix/Dirt Town", "settings.vehicle_framework.toml")
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in files.values()}
+
+        result = subprocess.run(
+            [sys.executable, str(LOADER_DIR / "main.py"), "--kit", str(kit), "--data", str(data),
+             "installed-mods", "--game", str(self.game), "--profile-dir", str(profile), "--storage", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        rows = {Path(row["path"]): (row["location"], row["role"], row["status"])
+                for row in json.loads(result.stdout)["storage"]}
+        self.assertEqual(rows[files["mod_settings_in_game"]], ("game", "runtime_settings", "file"))
+        self.assertEqual(rows[local_game_data], ("game", "local_game_data", "directory"))
+        self.assertEqual(rows[files["mod_settings_in_roaming"]], ("settings", "runtime_settings", "file"))
+        self.assertEqual(rows[profile / "saves"], ("profile", "active_saves", "directory"))
+        self.assertEqual(rows[files["cloud_marker"]], ("profile", "steam_cloud_marker", "file"))
+        self.assertEqual(rows[profile / "backup"], ("profile", "game_save_backups", "directory"))
+        self.assertEqual(rows[files["save_set"].parent], ("profile", "saved_modes", "directory"))
+        for name in ("vf_primary", "qh_primary"):
+            self.assertEqual(rows[files[name]], ("settings", "vehicle_sidecar", "file"))
+        for name in ("vf_recovery", "qh_recovery"):
+            self.assertEqual(rows[files[name]], ("settings", "vehicle_sidecar_backup", "file"))
+        self.assertEqual(rows[files["profile_sidecar"]], ("profile", "vehicle_sidecar", "file"))
+        self.assertEqual(rows[data / "mod-revisions"], ("loader", "retained_revisions", "directory"))
+        self.assertEqual(rows[data / "deployment-journals"], ("loader", "deployment_journals", "missing"))
+        self.assertEqual(rows[data / "archived-mods"], ("loader", "archived_mods", "directory"))
+        self.assertEqual(rows[kit / "mods"], ("kit", "bundled_mods", "directory"))
+        self.assertNotIn(other, rows)
+        self.assertNotIn("private-save-name", result.stdout)
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in files.values()}, before)
+
+    def test_storage_reports_links_and_keeps_absent_loader_data_absent(self):
+        outside = _write(self.root, "elsewhere/save-sets/secret.save")
+        try:
+            (self.profile / "dt_save_backups").symlink_to(outside.parent.parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("Directory links require permission")
+        data = self.root / "missing-data"
+        report = inspect_install_inventory(
+            self.game, self.profile, LOADER_DIR, storage_roots=(self.root / "kit", data),
+        )
+        paths = {Path(row.path): row.status for row in report.storage}
+        self.assertEqual(paths[self.profile / "dt_save_backups"], "linked")
+        self.assertEqual(paths[self.profile / "dt_save_backups/save-sets"], "linked")
+        self.assertEqual(paths[data / "mod-revisions"], "missing")
+        self.assertNotIn(outside, paths)
         self.assertFalse(data.exists())
 
     def test_inventory_never_follows_discovered_links(self):

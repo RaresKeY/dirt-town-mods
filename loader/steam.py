@@ -259,10 +259,10 @@ def detect_steam_branch(game_dir: Path) -> tuple[str | None, str | None]:
 def _collect_profile_account_dirs(appdata_dt_root: Path, found: set[Path]) -> None:
     """Add numeric Steam account subdirectories under a 'Dirt Town' AppData root."""
     try:
-        if not appdata_dt_root.is_dir() or appdata_dt_root.is_symlink():
+        if not _plain_directory(appdata_dt_root):
             return
         for child in sorted(appdata_dt_root.iterdir(), key=lambda p: p.name):
-            if child.is_dir() and not child.is_symlink() and _ACCOUNT_DIRECTORY_NAME.fullmatch(child.name):
+            if _ACCOUNT_DIRECTORY_NAME.fullmatch(child.name) and _plain_directory(child):
                 found.add(child.resolve())
     except OSError:
         return

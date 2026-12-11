@@ -131,4 +131,23 @@ class TestStorageSettingsRoot(unittest.TestCase):
             with patch.object(Path, "lstat", return_value=directory_reparse) as lstat:
                 with patch.object(Path, "resolve", side_effect=AssertionError("reparse path must never be resolved")):
                     self.assertEqual(steam.discover_settings_dirs(self.root / "game"), [])
-            lstat.assert_called_once_with()
+                    self.assertEqual(steam.discover_profile_dirs(self.root / "game"), [])
+            self.assertEqual(lstat.call_count, 2)
+
+    def test_automatic_profile_discovery_skips_account_reparse_points(self):
+        settings = self.root / "Dirt Town"
+        profile = settings / "101"
+        linked = settings / "102"
+        profile.mkdir(parents=True)
+        linked.mkdir()
+        original_lstat = Path.lstat
+
+        def lstat(path):
+            if path == linked:
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return original_lstat(path)
+
+        with (patch.object(steam.sys, "platform", "win32"),
+              patch.dict(os.environ, {"APPDATA": str(self.root)}),
+              patch.object(Path, "lstat", lstat)):
+            self.assertEqual(steam.discover_profile_dirs(self.root / "game"), [profile])

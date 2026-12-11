@@ -687,6 +687,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inventory = sub.add_parser("installed-mods", help="List installed mod files and the records for their owners")
     p_inventory.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_inventory.add_argument("--profile-dir", type=Path, help="Dirt Town profile to inspect")
+    p_inventory.add_argument("--storage", action="store_true", help="Include local paths for mods, settings and saves")
     p_inventory.add_argument("--json", action="store_true", help="Print the inventory as JSON")
 
     p_health = sub.add_parser("health", help="Show install health, Steam branch/build, and migration report")
@@ -986,9 +987,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("Package check passed." if report.valid else "Package check failed.")
             return 0 if report.valid else 1
         elif args.command == "installed-mods":
-            inventory = inspect_install_inventory(args.game, args.profile_dir, LOADER_DIR)
+            storage_roots = (kit_dir, data_dir) if args.storage else None
+            inventory = inspect_install_inventory(args.game, args.profile_dir, LOADER_DIR, storage_roots=storage_roots)
             if args.json:
-                print(json.dumps(asdict(inventory), indent=2))
+                payload = asdict(inventory)
+                if not args.storage:
+                    del payload["storage"]
+                print(json.dumps(payload, indent=2))
             else:
                 for warning in inventory.warnings:
                     print(warning, file=sys.stderr)
@@ -1002,6 +1007,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"{ascii(f'{installed.location}/{installed.path}')}\t{owner} · {status}")
                 if not (inventory.recorded_folders or inventory.workshop_items or inventory.files):
                     print("No local mod files or deployment records found.")
+                if args.storage:
+                    print("\nLocal storage paths")
+                    for entry in inventory.storage:
+                        role = entry.role.replace("_", " ")
+                        print(f"{entry.location} · {role}\t{ascii(entry.path)}\t{entry.status}")
         elif args.command == "status":
             st = inspect_game(
                 args.game, kit_dir, LOADER_DIR,

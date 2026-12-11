@@ -15,7 +15,7 @@ import core
 from deployment_journal import _sync_directory
 
 
-_STORE = "mod-revisions"
+REVISION_STORE_NAME = "mod-revisions"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _FORMAT = b"dt-mod-revision-v1\0"
@@ -29,7 +29,7 @@ def _check_mod_id(mod_id: str) -> None:
 
 
 def _revision_parent(data_dir: Path, mod_id: str, *, create: bool = False) -> Path | None:
-    store = data_dir / _STORE
+    store = data_dir / REVISION_STORE_NAME
     parent = store / mod_id
     for directory in (store, parent):
         try:
@@ -163,7 +163,7 @@ def retain_revision(data_dir: Path, mod: core.ModPackage) -> str:
     data_dir = data_dir.expanduser().resolve()
     source = mod.root_dir.expanduser().absolute()
     core._local_source_info(source)
-    if source.resolve() != source or (data_dir / _STORE).is_relative_to(source):
+    if source.resolve() != source or (data_dir / REVISION_STORE_NAME).is_relative_to(source):
         raise ValueError(f"Invalid revision source folder: {source}")
     with core.operation_lock(data_dir):
         digest = _tree_digest(source)

@@ -18,7 +18,7 @@ from typing import Any, BinaryIO
 from uuid import uuid4
 
 
-_STORAGE = "deployment-journals"
+JOURNAL_DIR_NAME = "deployment-journals"
 _PROTECTED_GAME_ROOTS = frozenset({
     "dirttown.exe", "data.pack", "steam_api64.dll", "third-party-licenses.md", "shaders",
     "backup", "saves", "player", "dt_save_backups", "out", "userdata", "steamapps", "compatdata",
@@ -273,7 +273,7 @@ def _layout(data_dir: Path, game_dir: Path) -> tuple[Path, Path, Path]:
     canonical_data = data.resolve()
     if canonical_data.is_relative_to(canonical_game) or canonical_game.is_relative_to(canonical_data):
         raise ValueError("Deployment recovery requires loader storage outside the game installation.")
-    store = data / _STORAGE
+    store = data / JOURNAL_DIR_NAME
     key = hashlib.sha256(os.fsencode(_identity(game))).hexdigest()
     return game, store / key, store / f"{key}.lock"
 

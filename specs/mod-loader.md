@@ -403,6 +403,24 @@ Workshop item provenance requires a local record in Steam's
 cache. The report treats individual cache files as having unverified origins.
 It skips discovered linked directories. The command is read-only.
 
+Run `installed-mods --storage --game <folder>` to locate where the current
+installation keeps mods and saved data. It shows the kit and loader library
+(`--kit` and `--data`), deployment and recovery paths, and the selected
+profile's saves, player settings, backup folders, and save sets. For the runtime
+settings folder it lists settings and Vehicle Framework and standalone
+QH-400 sidecars, including their `.bak` recovery copies. Paths in the
+account profile and in the shared runtime settings folder are reported
+separately. Use `--profile-dir` if several profiles are available.
+
+The storage view reports missing and linked paths without creating
+directories or opening save contents. Its absolute paths can contain a
+local username or Steam account identifier. The regular inventory keeps
+its relative paths and omits the storage view unless requested. The
+view passed filesystem fixtures on Linux and Windows Python under Proton,
+including duplicate settings names, both sidecar recovery formats,
+and linked backup paths. A retained Staging install also reported its
+profile saves, Steam Cloud marker, and profile sidecar on a read-only mount.
+
 ### Package check
 
 Run `check-package <path>` from the loader CLI before publishing a single mod
@@ -478,9 +496,16 @@ Start from a verified vanilla install and keep using the switch actions for that
 profile. Close the game before switching. The loader archives the departing
 mode before installing or removing mods. After verifying the deployment, it
 resumes the latest matching vanilla or modded progress, including exact save
-slots, Vehicle Framework sidecars, player progression, and files in managed map
-directories. Unrelated sites, player controls, and the Steam Cloud marker stay
-in place.
+slots, primary Vehicle Framework sidecars stored in the selected account
+profile, player progression, and files in managed map directories.
+Unrelated sites, player controls, and the Steam Cloud marker stay in place.
+
+Vehicle Framework and standalone QH-400 can write primary and recovery
+sidecars under the shared runtime settings folder. Save sets and the
+loader's account-profile backups currently leave that shared folder alone.
+Consolidating or switching those files needs a verified association between
+the selected profile, save mode, and shared sidecars. The storage view
+exposes their paths for that work.
 
 Presentation-only mods can share the active vanilla saves. A new map-only
 loadout can start with a copy of vanilla progress. A new site-changing

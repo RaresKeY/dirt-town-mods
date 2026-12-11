@@ -19,7 +19,7 @@ import saves
 
 
 _SCHEMA = 1
-_STORAGE = "save-sets"
+SAVE_SET_DIR_NAME = "save-sets"
 _STATE = "state.json"
 _ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -127,8 +127,8 @@ def _identity(profile: Path, game: Path) -> tuple[Path, Path]:
 def _storage(profile: Path, *, create: bool = False) -> Path:
     backups = profile / saves.SAVE_BACKUP_DIR_NAME
     if _directory(backups, create=create):
-        _directory(backups / _STORAGE, create=create)
-    return backups / _STORAGE
+        _directory(backups / SAVE_SET_DIR_NAME, create=create)
+    return backups / SAVE_SET_DIR_NAME
 
 
 def _read(path: Path) -> dict:

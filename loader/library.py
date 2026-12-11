@@ -13,6 +13,9 @@ import tempfile
 import core
 
 
+ARCHIVED_MODS_DIR_NAME = "archived-mods"
+
+
 @dataclass(frozen=True)
 class RemovalImpact:
     enabled_dependents: tuple[core.ModPackage, ...]
@@ -102,7 +105,7 @@ def deployment_selection_stamp(game_dir: Path | None) -> str:
 
 
 def _archive_root(library_root: Path) -> Path:
-    archive = library_root.parent.resolve() / "archived-mods"
+    archive = library_root.parent.resolve() / ARCHIVED_MODS_DIR_NAME
     if archive.is_symlink() or (archive.exists() and archive.resolve() != archive):
         raise ValueError(f"Archive directory must be a local folder: {archive}")
     return archive
