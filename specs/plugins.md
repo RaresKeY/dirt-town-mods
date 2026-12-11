@@ -108,7 +108,10 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
 - The Wine graphics default passed a headless Public Flower Hill check before
   the Tow consolidation. [Public playtest](runtime-host.md#verification)
 - Two headless Public launches with the combined DLL stopped at a Proton
-  PlugPlay service failure before the host opened its log. The stock-byte
-  and host planner checks cover preflight and the legacy conflict.
-  Live solver activation, controlled timing, native Windows D3D12 gameplay,
-  and 9–16 player Steam co-op remain open.
+  PlugPlay service failure before the host opened its log. A later
+  isolated Wine `--version` run on an exact Public `27184849` copy initialized
+  the published v0.6.8 host, Core Optimizations, and Multiplayer Optimizations.
+  The integrated Gen-1 AVX2+FMA hooks activated and the retained standalone Tow
+  plugin was skipped because it conflicts with Core. Loaded tow and winch
+  scenes, controlled timing, save/reload, native Windows D3D12 gameplay, and
+  9–16 player Steam co-op remain open.
