@@ -452,13 +452,19 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     loop_var_arrays[(lm.start(), end_idx)] = (var, u32_arrays[arr_expr])
 
             for m in re.finditer(
-                r"(?:api->|tow\.)(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row"
-                r"|register_mod_settings_section|register_service|register_post_init)\s*\(",
+                r"(?:(?:api->|tow\.)(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row"
+                r"|register_mod_settings_section|register_service|register_post_init)"
+                r"|(\bpatch_staging_slot_bytes))\s*\(",
                 clean,
             ):
-                kind = m.group(1)
+                staging_slot_patch = m.group(2) is not None
+                kind = m.group(1) or "patch_bytes"
                 argstr, _ = _extract_balanced(clean, m.end() - 1, "(", ")")
                 args = _split_top_level(argstr)
+                if staging_slot_patch:
+                    if build_id not in ("27267753", "27290801") or args[0].strip() != "api":
+                        continue
+                    args = args[1:]
                 try:
                     if kind == "patch_bytes":
                         rva_expr, exp_expr, rep_expr, len_expr = args
@@ -467,6 +473,8 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         try:
                             rep_b = resolve_bytes(rep_expr)
                         except Exception:
+                            if staging_slot_patch:
+                                raise
                             rep_b = None
                         try:
                             n = resolve_scalar(len_expr)
@@ -475,7 +483,11 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                         exp_b = exp_b[:n]
                         if rep_b is not None:
                             rep_b = rep_b[:n]
+                        if staging_slot_patch and (not exp_b or rep_b is None or len(rep_b) != len(exp_b)):
+                            raise ValueError("Staging slot patch requires matching expected and replacement byte lengths")
                         for rva in resolve_rvas(rva_expr, m.start()):
+                            if staging_slot_patch and not rva:
+                                raise ValueError("Staging slot patch is missing its profile address")
                             ops.append(
                                 HookOp(
                                     mod,

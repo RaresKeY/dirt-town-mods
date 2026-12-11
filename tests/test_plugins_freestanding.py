@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "loader"))
@@ -527,6 +528,98 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"verify_plugin_offsets --self-test failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("self-test build 27184849", proc.stdout)
         self.assertIn("self-test build 27140130", proc.stdout)
+
+    def test_staging_recipient_slot_patch_byte_contract(self):
+        script = ROOT / "scripts" / "verify_plugin_offsets.py"
+        spec = importlib.util.spec_from_file_location("dt_test_verify_plugin_offsets", script)
+        assert spec and spec.loader
+        verifier = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: verifier}):
+            spec.loader.exec_module(verifier)
+
+        cap_sites = {
+            0xB2EE8B: (5, 2, 14, b"\x0f\x87"),  # Welcome compares slot - 1.
+            0xB52619: (2, 7, 15, b"\x0f\x87"),
+            0xB5BA49: (3, 7, 15, b"\x0f\x87"),
+            0xB51A53: (3, 7, 15, b"\x0f\x87"),
+            0xB51A61: (2, 7, 15, b"\x0f\x87"),
+            0xB51A6E: (2, 7, 15, b"\x0f\x87"),
+            0xB51DE0: (2, 7, 15, b"\x0f\x87"),
+            0xB51DF0: (2, 7, 15, b"\x0f\x87"),
+            0xB51DFD: (2, 7, 15, b"\x0f\x87"),
+            0xB51E0D: (6, 7, 15, b"\x0f\x87"),
+            0xB528D4: (2, 7, 15, b"\x77"),
+        }
+        slots = (-1, 0, 1, 3, 4, 7, 8, 15, 16, 0xFFFFFFFF)
+        patch_names = ("kExpWelcome", "kExpPeerIdentity", "kExpOwnership", "kExpRoster", "kExpEmptyReplay")
+        for build, delta in (("27290801", 0), ("27267753", -0x39FC0), ("27184849", None), ("27140130", None)):
+            with self.subTest(build=build):
+                all_ops, _, errors = verifier.collect_plugin_ops(build)
+                self.assertEqual(errors, [])
+                patches = [
+                    op for op in all_ops
+                    if op.mod == "multiplayer-optimizations" and op.file == "mp_cap_16p.cpp"
+                    and op.detail.startswith(patch_names) and op.detail != "kExpRosterCmp"
+                ]
+                if delta is None:
+                    self.assertEqual(patches, [])
+                    continue
+
+                self.assertEqual(len(patches), 14)
+                by_rva = {op.rva - delta: op for op in patches}
+                self.assertEqual(by_rva.keys(), cap_sites.keys() | {0xB2F218, 0xB51A87, 0xB591DF})
+                for site in (0xB51BBA, 0xB527C1, 0xB2BC37):  # Stock replay, bed and roster-tree guards.
+                    self.assertFalse(any(op.rva <= site + delta < op.rva + op.length for op in all_ops))
+
+                for rva, op in by_rva.items():
+                    with self.subTest(rva=f"0x{op.rva:X}"):
+                        before = op.expected_bytes or b""
+                        after = op.replacement_bytes or b""
+                        self.assertEqual(op.kind, "patch_bytes")
+                        self.assertEqual(len(before), op.length)
+                        self.assertEqual(len(after), op.length)
+                        changes = [(i, old, new) for i, (old, new) in enumerate(zip(before, after)) if old != new]
+
+                        if rva == 0xB2F218:
+                            self.assertEqual(changes, [(2, 4, 16)])
+                            self.assertEqual(before[:2], b"\x41\xb8")
+                            continue
+                        if rva == 0xB51A87:
+                            self.assertEqual(changes, [(3, 3, 15), (8, 4, 16)])
+                            self.assertEqual(before[4:8], b"\x76\x15\x41\xb8")
+                            self.assertEqual(int.from_bytes(after[8:], "little"), after[3] + 1)
+                            for slot in slots:
+                                self.assertEqual((slot & 0xFFFFFFFF) <= after[3], 0 <= slot <= 15, slot)
+                            continue
+                        if rva == 0xB591DF:
+                            self.assertEqual(before, bytes.fromhex("83 f8 07 0f 86 b5 fe ff ff"))
+                            self.assertEqual(after, bytes.fromhex("83 f8 0f 0f 86 ac fe ff ff"))
+                            fallthrough = op.rva + op.length
+                            self.assertEqual(fallthrough, 0xB591E8 + delta)
+                            stock_destination = fallthrough + int.from_bytes(before[-4:], "little", signed=True)
+                            hooked_destination = fallthrough + int.from_bytes(after[-4:], "little", signed=True)
+                            self.assertEqual(stock_destination, 0xB5909D + delta)
+                            self.assertEqual(hooked_destination, 0xB59094 + delta)
+                            self.assertTrue(any(
+                                hook.mod == op.mod and hook.kind == "hook_jump" and hook.rva == hooked_destination
+                                for hook in all_ops
+                            ))
+                            for slot in slots:
+                                self.assertEqual((slot & 0xFFFFFFFF) <= after[2], 0 <= slot <= 15, slot)
+                            continue
+
+                        offset, old_max, new_max, branch = cap_sites[rva]
+                        self.assertEqual(changes, [(offset, old_max, new_max)])
+                        self.assertEqual(before[offset + 1:offset + 1 + len(branch)], branch)
+                        is_welcome = rva == 0xB2EE8B
+                        if is_welcome:
+                            self.assertEqual(before[:3], b"\x8d\x46\xff")
+                        min_slot = 1 if is_welcome else 0
+                        stock_max = 3 if is_welcome else 7
+                        for slot in slots:
+                            operand = (slot - min_slot) & 0xFFFFFFFF
+                            self.assertEqual(operand <= before[offset], min_slot <= slot <= stock_max, slot)
+                            self.assertEqual(operand <= after[offset], min_slot <= slot <= 15, slot)
 
 
 if __name__ == "__main__":

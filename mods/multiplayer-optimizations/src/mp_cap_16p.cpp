@@ -112,6 +112,13 @@ struct MpCapProfile {
     uint8_t exp_hp5_step[13];
     uint8_t exp_hp6_dump[16];
     uint8_t exp_accept_p2p[11];
+    uint32_t welcome_slot_guard;
+    uint32_t welcome_capacity_log;
+    uint32_t peer_identity_slot_guard;
+    uint32_t player_ownership_slot_guard;
+    uint32_t roster_slot_filters[8];
+    uint32_t roster_capacity_warning;
+    uint32_t replay_ch0_empty_guard;
 };
 
 constexpr MpCapProfile kMpCap27290801 = {
@@ -171,6 +178,10 @@ constexpr MpCapProfile kMpCap27290801 = {
     {0x48u, 0x8Bu, 0x94u, 0x24u, 0x50u, 0x01u, 0x00u, 0x00u,
      0x48u, 0x8Bu, 0x8Cu, 0x24u, 0xE8u, 0x03u, 0x00u, 0x00u},
     {0x48u, 0x83u, 0xECu, 0x28u, 0x4Cu, 0x8Bu, 0x51u, 0x08u, 0x4Cu, 0x8Bu, 0x01u},
+    0xB2EE8Bu, 0xB2F218u, 0xB52619u, 0xB5BA49u,
+    {0xB51A53u, 0xB51A61u, 0xB51A6Eu, 0xB51DE0u, 0xB51DF0u, 0xB51DFDu, 0xB51E0Du, 0xB528D4u},
+    0xB51A87u,
+    0xB591DFu,
 };
 
 constexpr MpCapProfile kMpCap27267753 = {
@@ -230,6 +241,10 @@ constexpr MpCapProfile kMpCap27267753 = {
     {0x48u, 0x8Bu, 0x94u, 0x24u, 0x50u, 0x01u, 0x00u, 0x00u,
      0x48u, 0x8Bu, 0x8Cu, 0x24u, 0xE8u, 0x03u, 0x00u, 0x00u},
     {0x48u, 0x83u, 0xECu, 0x28u, 0x4Cu, 0x8Bu, 0x51u, 0x08u, 0x4Cu, 0x8Bu, 0x01u},
+    0xAF4ECBu, 0xAF5258u, 0xB18659u, 0xB21A89u,
+    {0xB17A93u, 0xB17AA1u, 0xB17AAEu, 0xB17E20u, 0xB17E30u, 0xB17E3Du, 0xB17E4Du, 0xB18914u},
+    0xB17AC7u,
+    0xB1F21Fu,
 };
 
 constexpr MpCapProfile kMpCap27184849 = {
@@ -289,6 +304,9 @@ constexpr MpCapProfile kMpCap27184849 = {
     {0x48u, 0x8Bu, 0x94u, 0x24u, 0xC0u, 0x00u, 0x00u, 0x00u,
      0x48u, 0x8Bu, 0x8Cu, 0x24u, 0xE0u, 0x03u, 0x00u, 0x00u},
     {0x48u, 0x83u, 0xECu, 0x28u, 0x4Cu, 0x8Bu, 0x49u, 0x08u, 0x4Cu, 0x8Bu, 0x01u},
+    0u, 0u, 0u, 0u,
+    {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+    0u, 0u,
 };
 
 constexpr MpCapProfile kMpCap27140130 = {
@@ -348,6 +366,9 @@ constexpr MpCapProfile kMpCap27140130 = {
     {0x48u, 0x8Bu, 0x94u, 0x24u, 0xC0u, 0x00u, 0x00u, 0x00u,
      0x48u, 0x8Bu, 0x8Cu, 0x24u, 0xE0u, 0x03u, 0x00u, 0x00u},
     {0x48u, 0x83u, 0xECu, 0x28u, 0x4Cu, 0x8Bu, 0x49u, 0x08u, 0x4Cu, 0x8Bu, 0x01u},
+    0u, 0u, 0u, 0u,
+    {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
+    0u, 0u,
 };
 
 size_t g_off_world_local_slot = kMpCap27184849.off_world_local_slot;
@@ -2620,6 +2641,90 @@ void emit_ext_bed_seq_f2(uint8_t* net, const uint8_t* exclude_peer) {
         }                                                                             \
     } while (0)
 
+static uint32_t patch_staging_slot_bytes(
+    const DtHostApi* host, uint32_t rva, const uint8_t* expected, const uint8_t* replacement, size_t len
+) {
+    return host->patch_bytes(rva, expected, replacement, len);
+}
+
+static uint32_t install_staging_recipient_limits(const DtHostApi* api, const MpCapProfile& p) {
+    static_assert(kMaxPlayers == 16u);
+    // The welcome compares slot - 1. The other ingress guards compare the wire slot itself.
+    constexpr uint8_t kExpWelcomeSlot[] = {0x8Du, 0x46u, 0xFFu, 0x83u, 0xF8u, 0x02u, 0x0Fu, 0x87u, 0x81u, 0x03u, 0x00u, 0x00u};
+    constexpr uint8_t kNewWelcomeSlot[] = {0x8Du, 0x46u, 0xFFu, 0x83u, 0xF8u, 0x0Eu, 0x0Fu, 0x87u, 0x81u, 0x03u, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.welcome_slot_guard, kExpWelcomeSlot, kNewWelcomeSlot,
+                                             sizeof(kExpWelcomeSlot)), "welcome_slot");
+
+    constexpr uint8_t kExpWelcomeLog[] = {0x41u, 0xB8u, 0x04u, 0x00u, 0x00u, 0x00u};
+    constexpr uint8_t kNewWelcomeLog[] = {0x41u, 0xB8u, 0x10u, 0x00u, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.welcome_capacity_log, kExpWelcomeLog, kNewWelcomeLog,
+                                             sizeof(kExpWelcomeLog)), "welcome_capacity_log");
+
+    constexpr uint8_t kExpPeerIdentity[] = {0x83u, 0xFAu, 0x07u, 0x0Fu, 0x87u, 0x9Du, 0x29u, 0x00u, 0x00u};
+    constexpr uint8_t kNewPeerIdentity[] = {0x83u, 0xFAu, 0x0Fu, 0x0Fu, 0x87u, 0x9Du, 0x29u, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.peer_identity_slot_guard, kExpPeerIdentity, kNewPeerIdentity,
+                                             sizeof(kExpPeerIdentity)), "peer_identity_slot");
+
+    constexpr uint8_t kExpOwnership[] = {0x41u, 0x83u, 0xF8u, 0x07u, 0x0Fu, 0x87u, 0x67u, 0xF4u, 0xFFu, 0xFFu};
+    constexpr uint8_t kNewOwnership[] = {0x41u, 0x83u, 0xF8u, 0x0Fu, 0x0Fu, 0x87u, 0x67u, 0xF4u, 0xFFu, 0xFFu};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.player_ownership_slot_guard, kExpOwnership, kNewOwnership,
+                                             sizeof(kExpOwnership)), "player_ownership_slot");
+
+    constexpr uint8_t kExpRosterFirst[] = {0x83u, 0x7Du, 0x00u, 0x07u, 0x0Fu, 0x87u, 0xCFu, 0x0Du, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterFirst[] = {0x83u, 0x7Du, 0x00u, 0x0Fu, 0x0Fu, 0x87u, 0xCFu, 0x0Du, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[0], kExpRosterFirst, kNewRosterFirst,
+                                             sizeof(kExpRosterFirst)), "roster_first_slot");
+
+    constexpr uint8_t kExpRosterSecond[] = {0x83u, 0x3Bu, 0x07u, 0x0Fu, 0x87u, 0xC2u, 0x0Du, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterSecond[] = {0x83u, 0x3Bu, 0x0Fu, 0x0Fu, 0x87u, 0xC2u, 0x0Du, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[1], kExpRosterSecond, kNewRosterSecond,
+                                             sizeof(kExpRosterSecond)), "roster_second_slot");
+
+    constexpr uint8_t kExpRosterThird[] = {0x83u, 0x3Bu, 0x07u, 0x0Fu, 0x87u, 0xB5u, 0x0Du, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterThird[] = {0x83u, 0x3Bu, 0x0Fu, 0x0Fu, 0x87u, 0xB5u, 0x0Du, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[2], kExpRosterThird, kNewRosterThird,
+                                             sizeof(kExpRosterThird)), "roster_third_slot");
+
+    constexpr uint8_t kExpRosterLoop1[] = {0x83u, 0x3Bu, 0x07u, 0x0Fu, 0x87u, 0x43u, 0x0Au, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterLoop1[] = {0x83u, 0x3Bu, 0x0Fu, 0x0Fu, 0x87u, 0x43u, 0x0Au, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[3], kExpRosterLoop1, kNewRosterLoop1,
+                                             sizeof(kExpRosterLoop1)), "roster_loop_slot_1");
+
+    constexpr uint8_t kExpRosterLoop2[] = {0x83u, 0x38u, 0x07u, 0x0Fu, 0x87u, 0x33u, 0x0Au, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterLoop2[] = {0x83u, 0x38u, 0x0Fu, 0x0Fu, 0x87u, 0x33u, 0x0Au, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[4], kExpRosterLoop2, kNewRosterLoop2,
+                                             sizeof(kExpRosterLoop2)), "roster_loop_slot_2");
+
+    constexpr uint8_t kExpRosterLoop3[] = {0x83u, 0x3Bu, 0x07u, 0x0Fu, 0x87u, 0x26u, 0x0Au, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterLoop3[] = {0x83u, 0x3Bu, 0x0Fu, 0x0Fu, 0x87u, 0x26u, 0x0Au, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[5], kExpRosterLoop3, kNewRosterLoop3,
+                                             sizeof(kExpRosterLoop3)), "roster_loop_slot_3");
+
+    constexpr uint8_t kExpRosterLoop4[] = {0x83u, 0xB8u, 0xF0u, 0x00u, 0x00u, 0x00u, 0x07u, 0x0Fu, 0x87u, 0x12u, 0x0Au, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterLoop4[] = {0x83u, 0xB8u, 0xF0u, 0x00u, 0x00u, 0x00u, 0x0Fu, 0x0Fu, 0x87u, 0x12u, 0x0Au, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[6], kExpRosterLoop4, kNewRosterLoop4,
+                                             sizeof(kExpRosterLoop4)), "roster_loop_slot_4");
+
+    constexpr uint8_t kExpRosterCompact[] = {0x83u, 0x3Eu, 0x07u, 0x77u, 0xEEu};
+    constexpr uint8_t kNewRosterCompact[] = {0x83u, 0x3Eu, 0x0Fu, 0x77u, 0xEEu};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_slot_filters[7], kExpRosterCompact, kNewRosterCompact,
+                                             sizeof(kExpRosterCompact)), "roster_compaction_slot");
+
+    constexpr uint8_t kExpRosterWarning[] = {0x41u, 0x83u, 0xFCu, 0x03u, 0x76u, 0x15u, 0x41u, 0xB8u, 0x04u, 0x00u, 0x00u, 0x00u};
+    constexpr uint8_t kNewRosterWarning[] = {0x41u, 0x83u, 0xFCu, 0x0Fu, 0x76u, 0x15u, 0x41u, 0xB8u, 0x10u, 0x00u, 0x00u, 0x00u};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.roster_capacity_warning, kExpRosterWarning, kNewRosterWarning,
+                                             sizeof(kExpRosterWarning)), "roster_capacity_warning");
+
+    // Empty channel-0 packets enter just after the bank-selection hook in stock.
+    // Route valid slots back through that hook before either replay bank is addressed.
+    constexpr uint8_t kExpEmptyReplay[] = {0x83u, 0xF8u, 0x07u, 0x0Fu, 0x86u, 0xB5u, 0xFEu, 0xFFu, 0xFFu};
+    constexpr uint8_t kNewEmptyReplay[] = {0x83u, 0xF8u, 0x0Fu, 0x0Fu, 0x86u, 0xACu, 0xFEu, 0xFFu, 0xFFu};
+    DT_CAP_CHECK_OK(patch_staging_slot_bytes(api, p.replay_ch0_empty_guard, kExpEmptyReplay, kNewEmptyReplay,
+                                             sizeof(kExpEmptyReplay)), "replay_ch0_empty");
+    return DT_MOD_OK;
+}
+
+
 uint32_t init_mp_cap_16p(const DtHostApi* api) {
     if (!api)
         return DT_MOD_ERR_INVALID_ARG;
@@ -2668,6 +2773,13 @@ uint32_t init_mp_cap_16p(const DtHostApi* api) {
     dt_cap_bed_deposit_reject = api->resolve_rva(p.bed_deposit_apply_reject);
     dt_cap_bed_reconcile_stock_lo = api->resolve_rva(p.bed_reconcile_stock_lo);
     dt_cap_bed_reconcile_cont_hi = api->resolve_rva(p.bed_reconcile_cont_hi);
+
+    // Expand only the Staging ingress filters over dynamic data. Native eight-slot writes keep their stock guards.
+    if (is_staging) {
+        const uint32_t result = install_staging_recipient_limits(api, p);
+        if (result != DT_MOD_OK)
+            return result;
+    }
 
     // 1. Host admission cap (4 -> 16) and full-session log/refusal strings.
     static constexpr uint8_t kExpAdmCmp[4] = {0x41u, 0x83u, 0xF8u, 0x03u};
