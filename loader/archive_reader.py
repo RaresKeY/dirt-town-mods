@@ -154,7 +154,10 @@ def _copy_member(library: ctypes.CDLL, archive: int, destination, declared: int)
                 raise ValueError("Archive entry size does not match its header.")
             return
         _require_ok(library, archive, status, "read archive data")
-        if offset.value != written or not buffer.value or not 0 < size.value <= declared - written:
+        # RAR5 can advance its decompressor without yielding a byte range.
+        if not size.value:
+            continue
+        if offset.value != written or not buffer.value or size.value > declared - written:
             raise ValueError("Archive entry has noncontiguous or invalid data.")
         # A decompressor can return a block larger than its input read buffer.
         for position in range(0, size.value, _COPY_BLOCK_BYTES):

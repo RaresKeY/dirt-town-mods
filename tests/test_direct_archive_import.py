@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -77,6 +79,35 @@ def _write_stored_rar5(path: Path, members: dict[str, bytes]) -> None:
 
 
 class TestArchiveCompatibility(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux archive reader")
+    def test_reader_accepts_empty_progress_blocks_and_checks_nonempty_offsets(self):
+        import ctypes
+        from archive_reader import _copy_member
+
+        content = ctypes.create_string_buffer(b"abcd")
+        address = ctypes.addressof(content)
+
+        def read_blocks(first_offset):
+            events = iter([
+                (0, None, 0, 0),
+                (0, address, 2, first_offset),
+                (0, None, 0, 2),
+                (0, address + 2, 2, 2),
+                (1, None, 0, 4),
+            ])
+
+            def block_reader(handle, block, length, offset):
+                status, block._obj.value, length._obj.value, offset._obj.value = next(events)
+                return status
+
+            return Mock(archive_read_data_block=block_reader)
+
+        output = BytesIO()
+        _copy_member(read_blocks(0), 1, output, 4)
+        self.assertEqual(output.getvalue(), b"abcd")
+        with self.assertRaisesRegex(ValueError, "noncontiguous"):
+            _copy_member(read_blocks(1), 1, BytesIO(), 4)
+
     def test_existing_zip_uses_original_file_with_reader_unavailable(self):
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "existing.zip"
