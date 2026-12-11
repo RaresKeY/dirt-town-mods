@@ -2645,6 +2645,71 @@ int main() {
         };
         assert(gw.step_all_soil_cutting_grains(flat_y, &cctx, spawn_cb, &cctx, nullptr, 0u, topsoil_q, nullptr) > 10u);
 
+        {
+            struct MaterialCut {
+                uint32_t queried_mat;
+                uint32_t carved_mat;
+                float grain_count;
+                uint32_t dig_calls = 0u;
+                uint32_t spawned_mat = UINT32_MAX;
+            } cut{};
+            const auto dig_one_sample = +[](double, double, float, float, uint32_t* material, void* ctx) -> float {
+                auto& c = *static_cast<MaterialCut*>(ctx);
+                if (c.dig_calls++ != 0u) return 0.0f;
+                *material = c.carved_mat;
+                return c.grain_count * dt_vf::kGrainVolumeM3 / dt_vf::kSoilSwellFactor;
+            };
+            const auto query_material = +[](double, double, uint32_t* material, float* pressure, void* ctx) -> bool {
+                *material = static_cast<MaterialCut*>(ctx)->queried_mat;
+                *pressure = 300000.0f;
+                return true;
+            };
+            const auto record_spawn = +[](void* ctx, const float[3], const float[3], uint32_t material) -> bool {
+                static_cast<MaterialCut*>(ctx)->spawned_mat = material;
+                return true;
+            };
+            const auto saved_dig = gw.terrain_dig_fn;
+            void* const saved_edit_ctx = gw.terrain_edit_ctx;
+            gw.terrain_dig_fn = dig_one_sample;
+            gw.terrain_edit_ctx = &cut;
+            const auto step_world = [&] {
+                return gw.step_all_soil_cutting_grains(flat_y, nullptr, record_spawn, &cut,
+                                                       nullptr, 0u, query_material, &cut);
+            };
+            const auto step_vehicle = [&] {
+                return dt_vf::step_vehicle_soil_cutting_grains(*sv, sbp, flat_y, nullptr,
+                    dig_one_sample, &cut, record_spawn, &cut, nullptr, 0u, query_material, &cut);
+            };
+
+            constexpr uint32_t material_pairs[][2] = {{0u, 16u}, {15u, 31u}};
+            for (const auto& [low, high] : material_pairs) {
+                sv->clear_bucket_payload_state();
+                cut = {low, low, 0.60f};
+                assert(step_world() == 0u && cut.dig_calls != 0u);
+                cut = {high, high, 0.60f};
+                assert(step_vehicle() == 0u && cut.dig_calls != 0u);
+                cut = {high, high, 0.45f};
+                assert(step_world() == 1u && cut.spawned_mat == high);
+                cut = {low, low, 0.45f};
+                assert(step_vehicle() == 1u && cut.spawned_mat == low);
+                assert(std::fabs(sv->cut_rem_m3[low] - 0.05f * dt_vf::kGrainVolumeM3) < 1e-7f);
+                assert(std::fabs(sv->cut_rem_m3[high] - 0.05f * dt_vf::kGrainVolumeM3) < 1e-7f);
+            }
+
+            sv->clear_bucket_payload_state();
+            sv->bucket_mat_id = 10u;
+            for (const uint32_t invalid : {32u, UINT32_MAX}) {
+                cut = {invalid, 0u, 1.25f};
+                assert(step_world() == 0u && cut.dig_calls == 0u);
+                cut = {0u, invalid, 1.25f};
+                assert(step_world() == 0u && cut.dig_calls != 0u);
+                assert(cut.spawned_mat == UINT32_MAX && sv->bucket_mat_id == 10u);
+                for (float remainder : sv->cut_rem_m3) assert(remainder == 0.0f);
+            }
+            gw.terrain_dig_fn = saved_dig;
+            gw.terrain_edit_ctx = saved_edit_ctx;
+        }
+
         // 31d. Full-lift bucket dump reaches >= +35 deg world pitch; low-lift dump clears front tyres
         float cmin = 0.0f, cmax = 0.0f;
         dt_vf::VehicleFrameworkWorld::compute_coupled_bucket_tilt_limits(sbp, 1.01f, cmin, cmax);

@@ -25,6 +25,7 @@ namespace dt_vf {
 
 constexpr float kGrainRadiusM = 0.05f;
 constexpr float kGrainVolumeM3 = 0.00125f;         /* 800 grains / m^3 */
+constexpr uint32_t kGroundMaterialSlots = 32u;     /* Five-bit terrain cell material ID */
 constexpr uint32_t kMaxGrainTools = 1024u;
 constexpr float kMinGrainWallHalfM = 0.042f;       /* Prevents r=0.05 m grains tunneling thin steel panels */
 constexpr float kGrainBucketSeamPadM = 0.015f;     /* +0.030 m total span overlap across meeting bucket seams */
@@ -80,7 +81,7 @@ struct VehicleGrainState {
     uint32_t bucket_grain_end;
     float bucket_load_kg;
     Vec3 grain_drag_force_world;
-    float cut_rem_m3[16];
+    float cut_rem_m3[kGroundMaterialSlots];
     uint32_t spawn_rng;
 
     void reset() {
@@ -90,14 +91,14 @@ struct VehicleGrainState {
         bucket_grain_end = 0u;
         bucket_load_kg = 0.0f;
         grain_drag_force_world = {};
-        for (uint32_t i = 0u; i < 16u; ++i) cut_rem_m3[i] = 0.0f;
+        for (float& remainder : cut_rem_m3) remainder = 0.0f;
         spawn_rng = 0x9E3779B9u;
     }
 
     void clear_bucket_payload() {
         bucket_load_kg = 0.0f;
         grain_drag_force_world = {};
-        for (uint32_t i = 0u; i < 16u; ++i) cut_rem_m3[i] = 0.0f;
+        for (float& remainder : cut_rem_m3) remainder = 0.0f;
     }
 };
 
@@ -700,6 +701,7 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
         float queried_pa = -1.0f;
         float rate_scale = 1.0f;
         if (mat_query_fn && mat_query_fn(wx, wz, &queried_mat, &queried_pa, mat_query_ctx)) {
+            if (queried_mat >= kGroundMaterialSlots) continue;
             rate_scale = soil_cut_rate_scale(queried_mat, mat_cut_pa_override, override_count, queried_pa);
             if (rate_scale <= 0.0f) continue; // Refuse rock/concrete BEFORE carving terrain!
         }
@@ -712,14 +714,14 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
 
         uint32_t carved_mat = queried_mat;
         const float carved_dv = dig_fn(wx, wz, target_y, sample_rad, &carved_mat, dig_ctx);
-        if (!isfinite_f(carved_dv) || carved_dv <= 1e-6f) continue;
+        if (carved_mat >= kGroundMaterialSlots || !isfinite_f(carved_dv) || carved_dv <= 1e-6f) continue;
 
         const float post_rate = soil_cut_rate_scale(carved_mat, mat_cut_pa_override, override_count, queried_pa);
         if (post_rate <= 0.0f) continue;
 
         io_bucket_mat_id = carved_mat;
-        const uint32_t mslot = carved_mat & 15u;
-        io_grain.cut_rem_m3[mslot] += carved_dv * kSoilSwellFactor;
+        float& cut_remainder = io_grain.cut_rem_m3[carved_mat];
+        cut_remainder += carved_dv * kSoilSwellFactor;
 
         // Throttle bucket over-stuffing: once >= 92% rated capacity (or back-dragging), spawn ahead as a windrow!
         const bool windrow_ahead = backdrag || (io_bucket_load_m3 >= 0.92f * cap_m3);
@@ -735,7 +737,7 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
         };
 
         uint32_t sample_spawns = 0u;
-        while (io_grain.cut_rem_m3[mslot] >= kGrainVolumeM3
+        while (cut_remainder >= kGrainVolumeM3
                && sample_spawns < kMaxSpawnsPerSampleTick
                && spawned_total < kMaxSpawnsPerVehicleTick) {
             const float u0 = next_unit_f();
@@ -768,7 +770,7 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
             if (!spawn_fn(spawn_ctx, sp_arr, sv_arr, carved_mat)) {
                 break; // Pending grain spawn queue full — preserve cut_rem_m3 cleanly for next tick
             }
-            io_grain.cut_rem_m3[mslot] -= kGrainVolumeM3;
+            cut_remainder -= kGrainVolumeM3;
             ++sample_spawns;
             ++spawned_total;
         }

@@ -127,7 +127,7 @@ struct VehicleInstance {
     uint32_t bucket_grain_start;                /* First bucket-shell DtGrainTool index */
     uint32_t bucket_grain_end;                  /* One-past-last bucket-shell DtGrainTool index */
     Vec3 grain_drag_force_world;                /* Smoothed bounded GPU grain dig resistance (N) */
-    float cut_rem_m3[16];                       /* Fractional carved soil volume per material for 3D grain spawn */
+    float cut_rem_m3[kGroundMaterialSlots];     /* Fractional carved soil volume per material for 3D grain spawn */
     uint32_t grain_spawn_rng;                   /* Deterministic LCG seed for subtle cavity grain spread */
     Vec3 staged_chain_force_world;              /* Accumulated external chain impulse (N*s) across substeps */
     Vec3 staged_chain_torque_world;             /* Accumulated external chain angular impulse (N*m*s) */
@@ -268,7 +268,7 @@ struct VehicleInstance {
         bucket_load_m3 = 0.0f;
         bucket_load_kg = 0.0f;
         grain_drag_force_world = {};
-        for (uint32_t m = 0u; m < 16u; ++m) cut_rem_m3[m] = 0.0f;
+        for (float& remainder : cut_rem_m3) remainder = 0.0f;
     }
 
     void reset_empty() {
@@ -4281,7 +4281,7 @@ struct VehicleFrameworkWorld {
             VehicleGrainState gs{};
             gs.bucket_load_kg = v.bucket_load_kg;
             gs.grain_drag_force_world = v.grain_drag_force_world;
-            for (uint32_t m = 0u; m < 16u; ++m) gs.cut_rem_m3[m] = v.cut_rem_m3[m];
+            for (uint32_t m = 0u; m < kGroundMaterialSlots; ++m) gs.cut_rem_m3[m] = v.cut_rem_m3[m];
             gs.spawn_rng = (v.grain_spawn_rng != 0u) ? v.grain_spawn_rng : 0x9E3779B9u;
 
             total_spawned += step_vehicle_soil_cutting_grains_core(
@@ -4293,7 +4293,7 @@ struct VehicleFrameworkWorld {
                 mat_cut_pa_override, override_count, eff_mat_q, eff_mat_ctx
             );
 
-            for (uint32_t m = 0u; m < 16u; ++m) v.cut_rem_m3[m] = gs.cut_rem_m3[m];
+            for (uint32_t m = 0u; m < kGroundMaterialSlots; ++m) v.cut_rem_m3[m] = gs.cut_rem_m3[m];
             v.grain_spawn_rng = gs.spawn_rng;
         }
         return total_spawned;
@@ -4610,7 +4610,7 @@ inline uint32_t step_vehicle_soil_cutting_grains(
     VehicleGrainState gs{};
     gs.bucket_load_kg = v.bucket_load_kg;
     gs.grain_drag_force_world = v.grain_drag_force_world;
-    for (uint32_t m = 0u; m < 16u; ++m) gs.cut_rem_m3[m] = v.cut_rem_m3[m];
+    for (uint32_t m = 0u; m < kGroundMaterialSlots; ++m) gs.cut_rem_m3[m] = v.cut_rem_m3[m];
     gs.spawn_rng = (v.grain_spawn_rng != 0u) ? v.grain_spawn_rng : 0x9E3779B9u;
     const uint32_t n = step_vehicle_soil_cutting_grains_core(
         bp, v.pose, v.pos, v.rot, v.vel, v.ang_vel, eff_com,
@@ -4620,7 +4620,7 @@ inline uint32_t step_vehicle_soil_cutting_grains(
         spawn_fn, spawn_ctx, gs, v.bucket_load_m3, v.bucket_mat_id,
         mat_cut_pa_override, override_count, mat_query_fn, mat_query_ctx
     );
-    for (uint32_t m = 0u; m < 16u; ++m) v.cut_rem_m3[m] = gs.cut_rem_m3[m];
+    for (uint32_t m = 0u; m < kGroundMaterialSlots; ++m) v.cut_rem_m3[m] = gs.cut_rem_m3[m];
     v.grain_spawn_rng = gs.spawn_rng;
     return n;
 }
