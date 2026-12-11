@@ -343,10 +343,13 @@ def _imported_mod_lines(
 
 def _folder_lines(
     source: Path, marker: str, installed: dict[str, core.ModPackage], loader_dir: Path, game_dir: Path | None,
+    *, official_only: bool = False,
 ) -> list[str]:
     _directory_member(source, marker)
     with tempfile.TemporaryDirectory(prefix="dt-update-preview-") as tmp:
         mod = core.import_mod_source(source, Path(tmp))
+        if official_only and mod.kind != "official":
+            raise ValueError("The selected mods folder does not contain a standalone official mod")
         return _imported_mod_lines(mod, installed, loader_dir, game_dir)
 
 
@@ -366,13 +369,18 @@ def preview_updates(
     elif source.is_dir() and (source.name.lower() == "mods" or (source / "mods").is_dir()):
         root = source if source.name.lower() == "mods" else source / "mods"
         mods, _ = _candidate_mods(root)
-        if not mods:
-            raise ValueError("No mod packages found in the selected mods folder")
-        for mod in mods:
-            checked = len(_validate_directory_receipt(mod.root_dir))
-            lines.append(f"{mod.id} · Checksums match for {checked} files" if checked
-                         else f"{mod.id} · No mod checksums supplied")
-        lines.extend(_mod_lines(mods, installed, game_dir, loader_dir))
+        if mods:
+            for mod in mods:
+                checked = len(_validate_directory_receipt(mod.root_dir))
+                lines.append(f"{mod.id} · Checksums match for {checked} files" if checked
+                             else f"{mod.id} · No mod checksums supplied")
+            lines.extend(_mod_lines(mods, installed, game_dir, loader_dir))
+        else:
+            marker = _wrapped_folder_marker(root)
+            if marker is None or PurePosixPath(marker).name != "mod.toml":
+                raise ValueError("No mod packages found in the selected mods folder")
+            child = root / PurePosixPath(marker).parent
+            lines.extend(_folder_lines(child, "mod.toml", installed, loader_dir, game_dir, official_only=True))
     elif source.is_dir():
         suffixes = {".zip"}
         if core.can_import_direct_archives():

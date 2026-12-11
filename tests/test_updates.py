@@ -146,6 +146,57 @@ class TestUpdatePreview(unittest.TestCase):
             self.assertNotIn("Tracked S70 (s70_tracked)", archive_scan)
             self.assertFalse(data.exists())
 
+    def test_single_game_format_package_previews_from_mods_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            extraction, data = root / "extracted", root / "data"
+            collection = extraction / "mods"
+            child = collection / "baja_straight_line"
+            child.mkdir(parents=True)
+            manifest = b'format = 2\nid = "baja_straight_line"\nname = "Baja Straight-Line Fixture"\nversion = 1\n'
+            (child / "mod.toml").write_bytes(manifest)
+            (child / "SHA256SUMS").write_text(f"{sha256_bytes(manifest)}  mod.toml\n", encoding="utf-8")
+
+            standalone = preview_updates(child, root, data, LOADER_DIR)
+            for selection in (collection, extraction):
+                with self.subTest(selection=selection):
+                    report = preview_updates(selection, root, data, LOADER_DIR)
+                    self.assertEqual(report.splitlines()[1:], standalone.splitlines()[1:])
+                    self.assertIn("Baja Straight-Line Fixture (baja_straight_line) · Not in library → 1", report)
+                    self.assertIn("Provided mod checksums checked", report)
+            self.assertEqual((child / "mod.toml").read_bytes(), manifest)
+            self.assertFalse(data.exists())
+
+            (child / "mod.toml").write_bytes(manifest.replace(b"version = 1", b"version = 2"))
+            with self.assertRaisesRegex(ValueError, "Archive checksum mismatch for mod.toml"):
+                preview_updates(collection, root, data, LOADER_DIR)
+
+    def test_mods_collection_fallback_leaves_mixed_and_ambiguous_sources_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            collection, data = root / "mods", root / "data"
+            first, second = collection / "baja", collection / "other"
+            for child in (first, second):
+                child.mkdir(parents=True)
+                (child / "mod.toml").write_text(f'format = 2\nname = "{child.name}"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "No mod packages found in the selected mods folder"):
+                preview_updates(collection, root, data, LOADER_DIR)
+
+            for name, (content, _) in plugin_entries("1.0.0", "a" * 64).items():
+                (second / name).write_bytes(content)
+            report = preview_updates(collection, root, data, LOADER_DIR)
+            self.assertIn("Example Mod (example)", report)
+            self.assertNotIn("baja (baja)", report)
+
+            (first / "mod.toml").unlink()
+            first.rmdir()
+            (second / "mod.json").unlink()
+            (second / "example.dll").unlink()
+            (second / "version.dll").write_bytes(make_synthetic_win64_dll(b"unmanaged Win64 fixture"))
+            with self.assertRaisesRegex(ValueError, "does not contain a standalone official mod"):
+                preview_updates(collection, root, data, LOADER_DIR)
+            self.assertFalse(data.exists())
+
     def test_extracted_folder_reports_malformed_root_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
