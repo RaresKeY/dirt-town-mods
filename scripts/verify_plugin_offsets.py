@@ -95,7 +95,6 @@ AUDITED_MODS: tuple[str, ...] = (
     "outlines",
     "resolution-picker",
     "s70-skidsteer",
-    "tow-optimization",
     "tx240-trencher",
     "engine-sounds",
     "vehicle-framework",
@@ -446,7 +445,7 @@ def collect_plugin_ops(build_id: str) -> tuple[list[HookOp], dict[str, dict[str,
                     loop_var_arrays[(lm.start(), end_idx)] = (var, u32_arrays[arr_expr])
 
             for m in re.finditer(
-                r"api->(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row"
+                r"(?:api->|tow\.)(patch_bytes|hook_jump|hook_call|hook_sdl_thunk|register_graphics_row"
                 r"|register_mod_settings_section|register_service|register_post_init)\s*\(",
                 clean,
             ):
@@ -1382,8 +1381,8 @@ def verify_disassembly_struct_contracts(
                 ],
             )
 
-    # 29. TowRecord / ChainSolver stride agreement & Gen-2 tow-optimization contracts
-    tow_prof = profiles.get(f"tow-optimization:kBuild{build_id}")
+    # 29. TowRecord / ChainSolver stride agreement and Gen-2 tow-chain contracts
+    tow_prof = profiles.get(f"core-optimizations:kBuild{build_id}")
     if vf_prof and qh_prof:
         mp_stride = int(chain["chain_entry_stride"])  # type: ignore[arg-type]
         vf_stride = int(vf_prof["world_chain_stride"])  # type: ignore[arg-type]
@@ -1637,7 +1636,7 @@ def run_self_test() -> int:
             f"ingame-control:kBuild{build_id}",
             f"outlines:kBuild{build_id}",
             f"resolution-picker:kBuild{build_id}",
-            f"tow-optimization:kBuild{build_id}",
+            f"core-optimizations:kBuild{build_id}",
             f"engine-sounds:kBuild{build_id}",
             f"vehicle-framework:kBuild{build_id}",
             f"qh400-helicopter:kBuild{build_id}",

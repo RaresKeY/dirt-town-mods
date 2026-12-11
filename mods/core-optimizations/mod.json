@@ -2,11 +2,11 @@
   "schema": 2,
   "id": "core-optimizations",
   "name": "Dirt Town Core Optimizations",
-  "version": "0.4.0",
-  "summary": "Core GPU, shader PSO cache, and CPU simulation optimizations. Includes exact graphics and compute pipeline caching, D3D12 background compute compilation and pre-warm, and background graphics compilation on native Windows. Also coalesces GPU timestamps, trims unused grain slots, and optimizes ground simulation, soil stencil caching, model lookup, and save serialization. Pair with Tow-Chain Optimization for tow physics.",
+  "version": "0.5.0",
+  "summary": "GPU, pipeline cache, CPU simulation, and tow-chain optimizations. Includes exact graphics and compute pipeline caching, D3D12 background compute compilation and pre-warm, and background graphics compilation on native Windows. The integrated solver accelerates tow-chain physics on AVX2 and FMA CPUs.",
   "multiplayer": {
-    "scope": "client_only",
-    "note": "Local GPU, PSO cache, and bit-exact CPU optimizations only; safe to run client-side in vanilla or modded lobbies."
+    "scope": "all_players",
+    "note": "Use the same tow solver on all peers that share chains. Set DT_TOW_OPT=off to keep the local GPU, pipeline cache, and bit-exact CPU optimizations in a lobby using stock tow physics."
   },
   "steam_app_id": "5275590",
   "steam_build_id": "27184849",
@@ -30,7 +30,7 @@
   },
   "requires": [],
   "recommended": [],
-  "conflicts": [],
+  "conflicts": ["tow-optimization"],
   "providers": [],
   "media": {
     "banner": "media/banner.png",
@@ -46,7 +46,7 @@
       },
       {
         "path": "media/shot-03.png",
-        "caption": "Complete 3-Mod Optimization Stack Overview"
+        "caption": "Core, Multiplayer, and Tow Optimization Overview"
       }
     ]
   }

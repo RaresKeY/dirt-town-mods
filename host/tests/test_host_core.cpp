@@ -157,6 +157,26 @@ static void test_conflicts_toposort_and_cycles() {
     std::printf("[PASS] test_conflicts_toposort_and_cycles\n");
 }
 
+static void test_integrated_tow_conflict_and_fallback() {
+    DiscoveredPlugin mods[3] = {
+        make_plugin("tow-optimization", 30),
+        make_plugin("multiplayer-optimizations", 55, "\"core-optimizations\""),
+        make_plugin("core-optimizations", 65, "", "\"tow-optimization\""),
+    };
+    size_t order[3]{};
+    assert(plan_plugin_load_order(mods, 3, "sha1", order, 3) == 2u);
+    assert(cstr_eq(mods[order[0]].id, "core-optimizations"));
+    assert(cstr_eq(mods[order[1]].id, "multiplayer-optimizations"));
+    assert(mods[2].skip_reason == SkipReason::Conflict);
+    assert(cstr_eq(mods[2].skip_detail, "core-optimizations"));
+
+    cstr_copy(mods[0].req_sha, sizeof(mods[0].req_sha), "other");
+    assert(plan_plugin_load_order(mods, 3, "sha1", order, 3) == 1u);
+    assert(cstr_eq(mods[order[0]].id, "tow-optimization"));
+    assert(mods[1].skip_reason == SkipReason::MissingRequirement);
+    std::printf("[PASS] test_integrated_tow_conflict_and_fallback\n");
+}
+
 static void test_distinct_choice_validation_codes() {
     DiscoveredPlugin mods[3] = {
         make_plugin("core", 60, "", ""),
@@ -2130,6 +2150,7 @@ int main() {
     test_json_scoped_manifest_parsing();
     test_toml_and_int_overflow_safety();
     test_conflicts_toposort_and_cycles();
+    test_integrated_tow_conflict_and_fallback();
     test_distinct_choice_validation_codes();
     test_hook_overlap_and_transaction_rollback();
     test_service_registry_and_rollback();

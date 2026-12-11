@@ -941,9 +941,9 @@ class TestMissingModsAndPendingShareResume(unittest.TestCase):
             json.loads(p.read_text(encoding="utf-8"))["id"]
             for p in sorted((ROOT / "mods").glob("*/mod.json"))
         }
-        self.assertEqual(len(repo_mod_ids), 21)
+        self.assertEqual(len(repo_mod_ids), 20)
         self.assertEqual(packs.FIRST_PARTY_MOD_IDS, frozenset(repo_mod_ids))
-        self.assertEqual(packs.FIRST_PARTY_MOD_IDS, frozenset(core.KNOWN_MOD_MULTIPLAYER.keys()))
+        self.assertEqual(packs.FIRST_PARTY_MOD_IDS, core.KNOWN_MOD_MULTIPLAYER.keys() - {core.LEGACY_TOW_ID})
         self.assertEqual(
             packs.ALL_IN_ONE_BUNDLE_URL,
             "https://github.com/RaresKeY/dirt-town-mods/releases/latest",
@@ -961,6 +961,10 @@ class TestMissingModsAndPendingShareResume(unittest.TestCase):
         fp_src = packs.resolve_mod_download_source("vehicle-framework", "https://evil.invalid/phish")
         self.assertEqual(fp_src.label, packs.FIRST_PARTY_SOURCE_LABEL)
         self.assertEqual(fp_src.url, packs.ALL_IN_ONE_BUNDLE_URL)
+        retired_src = packs.resolve_mod_download_source("Tow-Optimization", "https://evil.invalid/phish")
+        self.assertFalse(packs.is_first_party_mod("tow-optimization"))
+        self.assertIn("older GitHub releases", retired_src.label)
+        self.assertEqual(retired_src.url, packs.GITHUB_RELEASES_URL.removesuffix("/latest"))
 
         # Third-party mod with safe HTTPS source hint extracts URL; unsafe schemes are stripped from URL.
         tp_https = packs.resolve_mod_download_source("custom-map", "Download at https://example.invalid/mods/map.")

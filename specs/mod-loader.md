@@ -73,6 +73,15 @@ The loader makes zero network requests, performs no auto-updates, and never down
 - `discover_mod_config_files(mod, game_dir, profile_dir)` locates editable `.toml`/`.ini`/`.cfg` files for any mod kind; `read_config_text()` and `write_config_text()` perform bounded (`<= 1 MiB`), UTF-8, atomic text I/O while rejecting symlinks, traversal (`..`), binary NUL bytes, and disallowed extensions.
 - `load_profiles()`, `save_profile()`, and `delete_profile()` persist named mod sets (`enabled_ids`, `overlay_order`, `chainload_dlls`, optional `chainload_mods_dirs`) atomically in `<data_dir>/profiles.json`.
 
+When Core Optimizations includes the tow solver, the loader treats an older
+profile that selects both packages as a Core selection and reports the change.
+A profile that selects only the older package can still use an installed copy.
+If it is missing, the loader reports the skipped entry and keeps the saved
+profile intact. The All-in-One Bundle enables Core Optimizations by default
+when the only conflict is standalone Tow-Chain Optimization. Share codes still
+verify the exact packages and direct a missing standalone Tow entry to older
+releases.
+
 ### 7. Offline Mod Media (`media` Schema, Banner, Gallery & Comparison Slider)
 - Native `mod.json` (schema v2, backwards-compatible) and `.dt-pkg.json` packages support an optional `"media"` object describing 100% offline local imagery stored under `mods/<id>/media/` (plus `loader/media/media.json` for the Native Mod Loader's own empty-state showcase):
   - `"banner"`: `1300:372` aspect banner image (`media/banner.png`).
@@ -89,7 +98,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
 ### 8. Multiplayer Compatibility Categories, Filtering & Co-op Loadout Summary
 - Native `mod.json` (schema v2, backwards-compatible) and `.dt-pkg.json` packages support an optional `"multiplayer"` object `{"scope": "<scope>", "note": "..."}` (or scope string shorthand) validated by `core._parse_multiplayer_compat()` across three canonical multiplayer tags:
   1. `client_only` (`Client Only`, green `#8fc29d`) — Works locally on your PC alone without requiring other players to install it (graphics/upscalers, shaders, engine audio, LOD optimization, core bit-exact CPU/GPU optimizations, in-game mod menu, `asset-overlay` by itself).
-  2. `all_players` (`All Players`, blue `#8eb9e8`) — Host and every joining player should install the mod (`vehicle-framework`, custom vehicle packs, `qh400-helicopter` with Vehicle Framework, `ridge10-glider` 16p synced hang glider, `multiplayer-optimizations` for 5–16p co-op, `tow-optimization` for matched tow-chain physics, Official `0.2.0+` content-hashed mods, custom site maps, gameplay/TOML overlays, and undeclared third-party packs/DLLs).
+  2. `all_players` (`All Players`, blue `#8eb9e8`) — Host and every joining player should install the mod (`vehicle-framework`, custom vehicle packs, `qh400-helicopter` with Vehicle Framework, `ridge10-glider` 16p synced hang glider, `multiplayer-optimizations` for 5–16p co-op, Core Optimizations with its tow solver enabled, Official `0.2.0+` content-hashed mods, custom site maps, gameplay/TOML overlays, and undeclared third-party packs/DLLs).
   3. `solo_only` (`Solo Only`, muted gray `#9ba4ae`) — Runs locally without remote multiplayer replication; works solo, but does not sync across players in co-op even if everyone installs it.
 - **Backwards-compatible legacy scope normalization**: Previously imported manifests carrying legacy v0.6.x scopes (`host_only`, `host_or_all`, `may_desync`, `unsynced`, `depends`, `unknown`) normalize transparently into `client_only`, `all_players`, or `solo_only` (`unsynced` -> `solo_only`) while keeping their declared detail notes intact.
 - **Conservative fallback inference (`core.infer_multiplayer_compat` & `KNOWN_MOD_MULTIPLAYER`)**: Packages omitting `"multiplayer"` first match known first-party native plugin IDs (so older cached `data_dir/mods/*/mod.json` imports show accurate tags immediately), then infer `client_only` for pure `shader_pack` and presentation-only asset overlays (UI/textures/audio/shaders with no `.toml`/`site_edits`), and `all_players` conservatively for `official`, `map`, TOML/`[[site_edit]]` overlays, `community` mods, undeclared third-party native plugins, and proxy DLLs.

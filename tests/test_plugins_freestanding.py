@@ -71,9 +71,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             "asset-overlay", "baja-buggy", "core-optimizations", "dlss", "engine-sounds", "flowing-water", "fsr",
             "heavy-shaders", "ingame-control", "materials", "multiplayer-optimizations",
             "outlines", "qh400-helicopter", "resolution-picker", "ridge10-glider", "s70-skidsteer",
-            "tow-optimization", "tx240-trencher", "vehicle-framework", "vehicle-optimization", "visual-overhaul",
+            "tx240-trencher", "vehicle-framework", "vehicle-optimization", "visual-overhaul",
         }
         self.assertTrue(expected_core <= set(found), f"Missing core mods: {expected_core - set(found)}")
+        self.assertNotIn("tow-optimization", found)
         for slug in found:
             meta = json.loads((mods_root / slug / "mod.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["schema"], 2)
@@ -92,7 +93,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 self.assertIn("plugin", meta)
             if slug == "multiplayer-optimizations":
                 self.assertIn("core-optimizations", meta.get("requires", []))
-                self.assertIn("tow-optimization", meta.get("recommended", []))
+                self.assertNotIn("tow-optimization", meta.get("recommended", []))
+            if slug == "core-optimizations":
+                self.assertIn("tow-optimization", meta.get("conflicts", []))
+                self.assertEqual(meta["multiplayer"]["scope"], "all_players")
 
     def test_all_plugins_compile_and_link_win64_freestanding(self):
         tools = ("clang", "clang++", "lld-link", "llvm-dlltool", "llvm-objdump")
@@ -163,7 +167,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             checks = (
                 ("asset-overlay", "asset_overlay.dll", "none", 96 * 1024),
                 ("baja-buggy", "baja_buggy.dll", "none", 64 * 1024),
-                ("core-optimizations", "core_optimizations.dll", "none", 128 * 1024),
+                ("core-optimizations", "core_optimizations.dll", "none", 384 * 1024),
                 ("dlss", "dlss.dll", "motion", 256 * 1024),
                 ("engine-sounds", "engine_sounds.dll", "none", 256 * 1024),
                 ("flowing-water", "flowing_water.dll", "none", 96 * 1024),
@@ -177,7 +181,6 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 ("resolution-picker", "resolution_picker.dll", "none", 64 * 1024),
                 ("ridge10-glider", "ridge10_glider.dll", "ridge10", 256 * 1024),
                 ("s70-skidsteer", "s70_skidsteer.dll", "none", 64 * 1024),
-                ("tow-optimization", "tow_optimization.dll", "none", 256 * 1024),
                 ("tx240-trencher", "tx240_trencher.dll", "none", 64 * 1024),
                 ("vehicle-framework", "vehicle_framework.dll", "vf", 768 * 1024),
                 ("vehicle-optimization", "vehicle_optimization.dll", "none", 128 * 1024),
@@ -294,9 +297,21 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             ),
             (
                 "tow_pipeline",
-                ROOT / "mods/tow-optimization/src",
-                ROOT / "mods/tow-optimization/tests/test_tow_pipeline.cpp",
+                ROOT / "mods/core-optimizations/src",
+                ROOT / "mods/core-optimizations/tests/test_tow_pipeline.cpp",
                 ["-mavx2", "-mfma"],
+            ),
+            (
+                "tow_gen2",
+                ROOT / "mods/core-optimizations/src",
+                ROOT / "mods/core-optimizations/tests/test_gen2_solver.cpp",
+                ["-mavx2", "-mfma"],
+            ),
+            (
+                "core_tow_partial_skip",
+                ROOT / "mods/core-optimizations/src",
+                ROOT / "mods/core-optimizations/tests/test_core_tow_partial_skip.cpp",
+                [f"-I{ROOT / 'sdk'}"],
             ),
             (
                 "outline_opt",
@@ -415,8 +430,7 @@ class TestAllPluginsFreestanding(unittest.TestCase):
             self.skipTest("Clang/LLD/llvm-readobj cross-toolchain required for CPU kernel PE invariant checks")
 
         opt_specs = (
-            ("tow-optimization", "tow_optimization.dll", 48, False),
-            ("core-optimizations", "core_optimizations.dll", 80, True),
+            ("core-optimizations", "core_optimizations.dll", 128, True),
             ("multiplayer-optimizations", "multiplayer_optimizations.dll", 74, True),
             ("vehicle-optimization", "vehicle_optimization.dll", 90, True),
         )

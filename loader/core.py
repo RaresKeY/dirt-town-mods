@@ -85,6 +85,8 @@ INGAME_CONFIG_FILENAME = "dt_mods.ingame.toml"
 INGAME_CONFIG_MAX_BYTES = 16384
 INGAME_CONTROL_ID = "ingame-control"
 ASSET_OVERLAY_ID = "asset-overlay"
+CORE_OPTIMIZATIONS_ID = "core-optimizations"
+LEGACY_TOW_ID = "tow-optimization"
 INGAME_HEADER = "# Base SHA-256: "
 HOST_DLL_NAME = "version.dll"
 WINMM_DLL_NAME = "winmm.dll"
@@ -2589,9 +2591,9 @@ def default_enabled_for_mod(
 
     Bundled all-in-one kit mods that conflict with another mod actually present
     in `available_mods` (e.g. DLSS vs FSR) or require a user-supplied vendor DLL
-    start unchecked so players explicitly pick one and Apply works out of the
-    box without missing vendor DLLs. When `available_mods` is omitted, falls back
-    to `bool(mod.conflicts)` for backwards compatibility.
+    start unchecked so players can choose an installable set. When
+    `available_mods` is omitted, declared conflicts provide the fallback.
+    The merged solver takes precedence over leftover standalone Tow for defaults.
     """
     if mod.id == INGAME_CONTROL_ID:
         return False
@@ -2601,13 +2603,37 @@ def default_enabled_for_mod(
         bundled_in_kit = mod.root_dir.resolve().is_relative_to((kit_dir / "mods").resolve())
     except OSError:
         bundled_in_kit = False
+    integrated_tow = _includes_tow_optimizer(mod)
     if available_mods is not None:
-        has_present_conflict = any(other.id != mod.id and _mods_conflict(mod, other) for other in available_mods)
+        if mod.id == LEGACY_TOW_ID and any(_includes_tow_optimizer(other) for other in available_mods):
+            return False
+        has_present_conflict = any(
+            _mods_conflict(mod, other) and not (integrated_tow and other.id == LEGACY_TOW_ID)
+            for other in available_mods
+        )
     else:
-        has_present_conflict = bool(mod.conflicts)
+        has_present_conflict = any(not (integrated_tow and mid == LEGACY_TOW_ID) for mid in mod.conflicts)
     if bundled_in_kit and (has_present_conflict or mod.providers):
         return False
     return True
+
+
+def _includes_tow_optimizer(mod: ModPackage) -> bool:
+    return mod.id == CORE_OPTIMIZATIONS_ID and LEGACY_TOW_ID in mod.conflicts
+
+
+def migrate_tow_profile_selection(
+    mods: Sequence[ModPackage], requested_ids: list[str],
+) -> tuple[list[str], str | None]:
+    """Apply the Tow consolidation to a loaded profile while preserving its saved IDs."""
+    if LEGACY_TOW_ID not in requested_ids or not any(_includes_tow_optimizer(mod) for mod in mods):
+        return requested_ids, None
+    remaining = [mid for mid in requested_ids if mid != LEGACY_TOW_ID]
+    if CORE_OPTIMIZATIONS_ID in requested_ids:
+        return remaining, "The profile now uses the tow-chain solver in Core Optimizations."
+    if not any(mod.id == LEGACY_TOW_ID for mod in mods):
+        return remaining, "The profile skipped standalone Tow-Chain Optimization. Select Core Optimizations to enable tow-chain optimization."
+    return requested_ids, None
 
 
 def _is_archive_junk(rel: PurePosixPath) -> bool:

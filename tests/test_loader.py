@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+import io
+
 import json
 import os
 from pathlib import Path
@@ -691,7 +695,8 @@ class TestLoader(unittest.TestCase):
         plugins, shader_packs = br.discover_release_specs(ROOT)
         plugin_slugs = {p.slug for p in plugins}
         shader_slugs = {s.slug for s in shader_packs}
-        self.assertTrue({"core-optimizations", "multiplayer-optimizations", "tow-optimization", "dlss", "fsr"} <= plugin_slugs)
+        self.assertTrue({"core-optimizations", "multiplayer-optimizations", "dlss", "fsr"} <= plugin_slugs)
+        self.assertNotIn("tow-optimization", plugin_slugs)
         self.assertTrue({"materials"} <= shader_slugs)
 
         host_bytes = make_synthetic_win64_dll(b"HOST_BUNDLE")
@@ -2166,20 +2171,20 @@ class TestLoader(unittest.TestCase):
             with zipfile.ZipFile(fsr_zip, "r") as zf:
                 self.assertTrue(expected_sdk <= set(zf.namelist()))
 
-            # 3) tow-optimization rewrites tow-chain-benchmarks-v3.png in packaged README.
-            class FakeTowBuilder:
+            # 3) Core Optimizations links to the tow solver benchmark in its packaged README.
+            class FakeCoreBuilder:
                 @staticmethod
                 def build_plugin_dll(out_dll: Path) -> Path:
                     out_dll.parent.mkdir(parents=True, exist_ok=True)
-                    out_dll.write_bytes(make_synthetic_win64_dll(b"FAKE_TOW"))
+                    out_dll.write_bytes(make_synthetic_win64_dll(b"FAKE_CORE"))
                     return out_dll
 
-            with patch.object(br, "_load_module", return_value=FakeTowBuilder):
-                tow_zip = br.build_plugin_zip(by_plugin["tow-optimization"], out_dir, work_dir, None, None)
-            with zipfile.ZipFile(tow_zip, "r") as zf:
+            with patch.object(br, "_load_module", return_value=FakeCoreBuilder):
+                core_zip = br.build_plugin_zip(by_plugin["core-optimizations"], out_dir, work_dir, None, None)
+            with zipfile.ZipFile(core_zip, "r") as zf:
                 readme = zf.read("README.md").decode("utf-8")
                 self.assertIn(
-                    "https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/mods/tow-optimization/tow-chain-benchmarks-v3.png",
+                    "https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/mods/core-optimizations/tow-chain-benchmarks-v3.png",
                     readme,
                 )
                 self.assertTrue(expected_sdk <= set(zf.namelist()))
@@ -2715,7 +2720,7 @@ class TestLoader(unittest.TestCase):
         expected_scopes = {
             "asset-overlay": "client_only",
             "baja-buggy": "all_players",
-            "core-optimizations": "client_only",
+            "core-optimizations": "all_players",
             "dlss": "client_only",
             "engine-sounds": "client_only",
             "flowing-water": "client_only",
@@ -2729,7 +2734,6 @@ class TestLoader(unittest.TestCase):
             "resolution-picker": "client_only",
             "ridge10-glider": "all_players",
             "s70-skidsteer": "all_players",
-            "tow-optimization": "all_players",
             "tx240-trencher": "all_players",
             "vehicle-framework": "all_players",
             "vehicle-optimization": "client_only",
@@ -3130,6 +3134,62 @@ class TestLoader(unittest.TestCase):
             self.assertIn("VISUAL OVERHAUL", readme_text)
             self.assertIn("materials", readme_text)
             self.assertIn("heavy-shaders", readme_text)
+
+    def test_tow_consolidation_preserves_saved_selection_and_bundle_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit = root / "kit"
+            for slug in ("core-optimizations", "multiplayer-optimizations"):
+                target = kit / "mods" / slug
+                target.mkdir(parents=True)
+                manifest = json.loads((ROOT / "mods" / slug / "mod.json").read_text(encoding="utf-8"))
+                manifest.pop("media", None)
+                (target / "mod.json").write_text(json.dumps(manifest), encoding="utf-8")
+                dll = manifest["plugin"]["dll"]
+                (target / dll).write_bytes(make_synthetic_win64_dll(slug.encode()))
+            core_mod, mp_mod = core.discover_mods(kit, root / "data")
+            legacy = replace(
+                core_mod, id="tow-optimization", default_priority=30, conflicts=(),
+                name="Tow-Chain Optimization", root_dir=root / "data/mods/tow-optimization",
+            )
+            mods = [core_mod, mp_mod, legacy]
+            import main as cli
+
+            for library in ([core_mod, mp_mod], mods):
+                self.assertEqual([m.id for m in cli._default_enabled_mods(library, kit)], [core_mod.id, mp_mod.id])
+            self.assertTrue(core.default_enabled_for_mod(core_mod, kit))
+
+            original = [core_mod.id, legacy.id, mp_mod.id]
+            core.save_profile(root / "data", "Existing", original)
+            saved = core.load_profiles(root / "data")["Existing"]["enabled_ids"]
+            for library in ([core_mod, mp_mod], mods):
+                enabled, note = core.migrate_tow_profile_selection(library, saved)
+                self.assertEqual(enabled, [core_mod.id, mp_mod.id])
+                self.assertIn("uses the tow-chain solver", note or "")
+            stderr = io.StringIO()
+            with (
+                redirect_stderr(stderr), redirect_stdout(io.StringIO()),
+                patch.object(cli, "collect_untrusted_dll_entries", return_value=[]),
+                patch.object(cli, "deploy_to_steam", return_value={"enabled_mods": [core_mod.id, mp_mod.id]}) as deploy,
+            ):
+                self.assertEqual(cli.main([
+                    "--kit", str(kit), "--data", str(root / "data"), "profile", "load", "Existing",
+                    "--game", str(root / "game"),
+                ]), 0)
+            self.assertEqual([m.id for m in deploy.call_args.args[1]], [core_mod.id, mp_mod.id])
+            self.assertIn("uses the tow-chain solver", stderr.getvalue())
+            self.assertEqual(core.load_profiles(root / "data")["Existing"]["enabled_ids"], original)
+
+            enabled, note = core.migrate_tow_profile_selection(mods, [legacy.id])
+            self.assertEqual(enabled, [legacy.id])
+            self.assertIsNone(note)
+            enabled, note = core.migrate_tow_profile_selection([core_mod], [legacy.id])
+            self.assertEqual(enabled, [])
+            self.assertIn("skipped standalone", note or "")
+
+            older_core = replace(core_mod, conflicts=())
+            self.assertEqual(core.migrate_tow_profile_selection([older_core, legacy], original), (original, None))
+            self.assertTrue(core.default_enabled_for_mod(legacy, kit, available_mods=[older_core, legacy]))
 
     def test_multi_loader_chainload_classification_isolation_and_runtime_only_readme(self) -> None:
         import importlib.util

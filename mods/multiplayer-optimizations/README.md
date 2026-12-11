@@ -3,7 +3,7 @@
 Standalone networking rework and 16-player co-op expansion plugin for Dirt Town (Steam builds `27184849` & `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
 
 - **Requires**: `core-optimizations` (enforced by both the loader and `version.dll`)
-- **Recommended**: `tow-optimization` (second optimization for co-op tow chains)
+- Core Optimizations includes the optional tow-chain solver. Use the same tow solver on peers that share chains.
 
 ## Benchmarks
 

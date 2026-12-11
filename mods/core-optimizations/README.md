@@ -1,12 +1,14 @@
 # Dirt Town Core Optimizations (`core_optimizations.dll`)
 
-Standalone runtime optimization plugin for Dirt Town (Steam builds `27184849` & `27140130`), loaded by the Dirt Town Native Mod Loader (`version.dll`).
+Runtime optimization plugin for Dirt Town builds `27290801`, `27267753`, `27184849`, and `27140130`. It loads through the Dirt Town Native Mod Loader (`version.dll`).
 
-Targets non-chain GPU and CPU simulation pipeline bottlenecks while leaving tow-chain physics hooks completely separate (pair with **Tow-Chain Optimization** `tow-optimization` as the second optimization).
+Core Optimizations includes the GPU, CPU, pipeline cache, and tow-chain optimizations. It replaces standalone Tow-Chain Optimization. Use the same tow solver on peers that share chains. Set `DT_TOW_OPT=off` in lobbies that use stock tow physics.
 
 ## Benchmarks
 
 ![Stock vs Core Optimizations GPU and CPU pipeline timings, kernel gains, and proof gates](core-optimizations-benchmarks.png)
+
+![Tow solver benchmark from the standalone plugin](tow-chain-benchmarks-v3.png)
 
 ## What It Optimizes
 
@@ -27,8 +29,13 @@ Targets non-chain GPU and CPU simulation pipeline bottlenecks while leaving tow-
 10. **Layer B — Speculative Multi-Threaded Cold Compute PSO Pre-Warm**: Pre-compiles the top 15 slowest stock compute shaders (`shaders/*.dxil`, validated via DXIL `PSV0` binding metadata) into Layer A's cache while audio/menu initialize.
 11. **Layer C — Async Graphics & Compute PSO Compiler**. Compiles eligible D3D12 DXIL pipelines in parallel across up to six workers by default. On Wine and Steam Proton, graphics cache misses compile synchronously by default and compute pipelines still compile in the background. Native Windows defaults to background compilation for both kinds of pipeline.
 
+### Tow-Chain Solver (`src/tow_chain_opt.cpp`)
+
+Public and Legacy use the Gen-1 solver for active-set factorization, line wrapping, contacts, and stable sorting. Both Staging builds use the Gen-2 factorization, solve, and contact sort for the unified tow and winch solver. The plugin checks every required hook site before installing the solver. A disabled solver, an unsupported CPU, or a preflight mismatch leaves the GPU, CPU, and cache optimizations active.
+
 ## Escape Hatches (Diagnostics / Native Windows Troubleshooting)
-- `DT_CORE_OPT=off` — disables all Core Optimizations hooks cleanly.
+- `DT_CORE_OPT=off` disables all Core Optimizations hooks, including tow.
+- `DT_TOW_OPT=off` keeps stock tow-chain physics with the other Core Optimizations active.
 - `DT_SHADER_CACHE_OPT=off` — disables Shader/PSO Layers A–C while keeping GPU/CPU simulation hooks active.
 - `DT_SHADER_PREWARM=off` — disables Layer B compute pre-warming only.
 - `DT_SHADER_ASYNC_PSO=off` disables on-demand background graphics and compute compilation. Synchronous pipeline caching and speculative compute pre-warm retain their own settings.

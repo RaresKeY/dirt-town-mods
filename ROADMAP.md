@@ -76,7 +76,7 @@
 - **Two-lane strategy toward official supported modding ([design/official-modding-strategy.md](design/official-modding-strategy.md)).**
   As Dirt Town's official `format = 1` modding support (vehicles, attachments, custom maps, and upcoming Steam Workshop integration) evolves on `staging` and promotes to public builds, we keep two complementary lanes inside the Universal Mod Loader:
   - **Official Supported Lane (`<profile>/mods/` & `<profile>/sites/`):** custom maps, trailers/attachments, stock-style machines, and future Official Editions of our vehicles once required official primitives (such as custom track rendering, continuous-rotation joints, custom HUDs, and stabilized MP replication) ship.
-  - **Native Mod Loader Lane (`version.dll`):** graphics/upscaling (`dlss`, `fsr`, `resolution-picker`, `outlines`), textures/shaders (`materials`, `heavy-shaders`, `visual-overhaul`, `flowing-water`), stock audio overhauls (`engine-sounds`), engine/co-op optimizations (`core-optimizations`, `tow-optimization`, `multiplayer-optimizations`), `asset-overlay`, `ingame-control`, on-foot abilities (`ridge10-glider`), and full-featured PBR/HUD/physics native editions of complex vehicles.
+  - **Native Mod Loader Lane (`version.dll`):** graphics/upscaling (`dlss`, `fsr`, `resolution-picker`, `outlines`), textures/shaders (`materials`, `heavy-shaders`, `visual-overhaul`, `flowing-water`), stock audio overhauls (`engine-sounds`), engine/co-op optimizations (`core-optimizations`, `multiplayer-optimizations`), `asset-overlay`, `ingame-control`, on-foot abilities (`ridge10-glider`), and full-featured PBR/HUD/physics native editions of complex vehicles.
 - **More Windows playtesting.** Test live gameplay on native Windows with DLSS
   and several mods enabled together. The portable loader already passes a
   Windows launch check.
@@ -89,16 +89,16 @@
   Added dual-build (`27184849` + `27140130`) soft-take lease hysteresis (`0.5 s → 3.0 s`
   for tow/winch-attached machines, preserving immediate host-seat priority) and bounded
   15-tick `0x31` `line_pull` handoff carryover in `mods/multiplayer-optimizations/src/mp_chain_net_opt.{h,cpp}`
-  (strictly separate from the local tow-chain solver in `tow-optimization`).
+  Core Optimizations supplies the local tow-chain solver.
 - **16-player co-op live multi-peer testing.** Verify live 9–16 player Steam
   co-op joins, full-session rejection, reconnect slot reuse, `0xF1` 16-bit P2P
   mesh sync, `0xF2` slot 8–15 bed deposits, and crew-wide digging with
-  `core-optimizations`, `multiplayer-optimizations`, and `tow-optimization`.
-- **Unified core + tow optimizations mod evaluation (TODO).** Later evaluate
-  combining `core-optimizations` and `tow-optimization` into one combined
-  optimizations mod once both optimization tracks stabilize.
+  `core-optimizations` and `multiplayer-optimizations`.
+- [ ] **Playtest Core Optimizations with its integrated tow-chain solver.**
+  Compare a loaded multi-chain scene on the supported builds with the solver
+  enabled and with `DT_TOW_OPT=off`. Include a save/reload and matched co-op peers.
 - **Cross-mod & vehicle-pack consolidation pass (TODO).**
-  Continue consolidating active mod tracks (`vehicle-framework`, `s70-skidsteer`, `tx240-trencher`, `ridge10-glider`, `qh400-helicopter`, `visual-overhaul`, `flowing-water`, `core-optimizations`, `engine-sounds`) now that all 35 `tx240-trencher` assets and 8 media PNGs are shipped and `v0.6.0` docs/manifests are reconciled across all 21 mods: unify vehicle spec / `.qh4m` export pipelines into a single source of truth, evaluate retiring/merging legacy standalone shader packs (`materials`, `heavy-shaders`) and optimization plugins (`core-optimizations` + `tow-optimization`), and re-verify dual-build (`27184849` + `27140130`) live playtesting.
+  Continue consolidating active mod tracks (`vehicle-framework`, `s70-skidsteer`, `tx240-trencher`, `ridge10-glider`, `qh400-helicopter`, `visual-overhaul`, `flowing-water`, `core-optimizations`, `engine-sounds`) now that all 35 `tx240-trencher` assets and 8 media PNGs are shipped and `v0.6.0` docs/manifests are reconciled across all 21 mods: unify vehicle spec / `.qh4m` export pipelines into a single source of truth, evaluate retiring/merging legacy standalone shader packs (`materials`, `heavy-shaders`) and re-verify dual-build (`27184849` + `27140130`) live playtesting.
 - **`vehicle-framework` 2.0 Jolt Dynamic physics, `.qh4m` runtime renderer, native GPU `GrainSystem` dirt, `TyreU_0` shader, S70 & TX240 (S70 & TX240 solo live-verified; 16p co-op & Baja playtest pending).**
   Shipped Vehicle Framework 2.0 Jolt Dynamic rigid bodies (`vehicle-framework` v0.2.0), `SplineLoopDef` closed track/chain/conveyor loops, clean exit-crash fix, repaired S70 Compact Skid-Steer (`s70-skidsteer` v0.2.0 with QH4M v2 PBR/bucket/cab repair & 22-link continuous tracks), and the 47-part STRATA TX240 Tracked Rock Trencher (`tx240-trencher` with real 7-sample rock-chain excavation and ballistic spoil arc) alongside the D3D12/SDL3 `.qh4m` renderer (`TyreU_0` tyre deflation + 8-zone `PaintState`), native GPU `GrainSystem` 3D dirt bucket/soil-cutting bridge, lockstep fixed-tick `World::step` + `render_interp_alpha` motion/camera smoothing, and 48 kHz spatial SFX mixer. Remaining follow-up is 16p co-op plus extended Baja Buggy / TX240 live playtesting.
 - [ ] **Playtest Blueprint and Laser Grade Follow on S70 and TX240.**
@@ -174,7 +174,7 @@ next steps:
   > on `27267753+`) until older public builds retire. Prefer whole-function entry
   > hooks and unique AOB signatures over fragile mid-function register/offset sites
   > so rapid `staging` hotfixes survive with minimal churn.
-  - **`tow-optimization` (Gen-1 + Gen-2 dual backend):** Keep the existing Gen-1
+  - **Core Optimizations tow solver (Gen-1 and Gen-2):** Keep the existing Gen-1
     backend intact for `27140130` & `27184849`. For `staging` (`27267753+`) and
     newer builds, first profile stock's remade unified tow/winch solver live on
     heavy multi-chain and winch-around-tree fixtures, then build a **Gen-2

@@ -518,16 +518,6 @@ def build_plugin_zip(
         "vendored/THIRD_PARTY_NOTICES.md": read_entry(ROOT / "vendored/THIRD_PARTY_NOTICES.md"),
     }
     entries.update(collect_sdk_headers(ROOT))
-    if spec.slug == "tow-optimization":
-        # The release README points to the full-resolution benchmark images kept in the repository.
-        readme, mode = entries["README.md"]
-        for png_name in (b"tow-chain-benchmarks-v3.png", b"tow-chain-benchmarks-v2.png", b"tow-chain-benchmarks.png"):
-            readme = readme.replace(
-                b"](" + png_name + b")",
-                b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
-                b"mods/tow-optimization/" + png_name + b")",
-            )
-        entries["README.md"] = (readme, mode)
     if spec.slug == "qh400-helicopter":
         readme, mode = entries["README.md"]
         readme = readme.replace(
@@ -538,11 +528,15 @@ def build_plugin_zip(
         entries["README.md"] = (readme, mode)
     if spec.slug == "core-optimizations":
         readme, mode = entries["README.md"]
-        readme = readme.replace(
-            b"](core-optimizations-benchmarks.png)",
-            b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
-            b"mods/core-optimizations/core-optimizations-benchmarks.png)",
-        )
+        for image in (
+            b"core-optimizations-benchmarks.png", b"tow-chain-benchmarks-v3.png",
+            b"tow-chain-benchmarks-v2.png", b"tow-chain-benchmarks.png",
+        ):
+            readme = readme.replace(
+                b"](" + image + b")",
+                b"](https://raw.githubusercontent.com/RaresKeY/dirt-town-mods/main/"
+                b"mods/core-optimizations/" + image + b")",
+            )
         entries["README.md"] = (readme, mode)
     if spec.slug == "multiplayer-optimizations":
         readme, mode = entries["README.md"]

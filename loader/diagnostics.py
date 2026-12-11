@@ -750,6 +750,9 @@ def _collect_game_and_mods(
                     rec["id"] = meta.get("id", mdir.name)
                     rec["version"] = meta.get("version", "")
                     rec["schema"] = meta.get("schema")
+                    if rec["id"] == "core-optimizations":
+                        conflicts = meta.get("conflicts")
+                        rec["integrated_tow_solver"] = isinstance(conflicts, list) and "tow-optimization" in conflicts
                     if isinstance(meta.get("plugin"), dict):
                         dll_name = meta["plugin"].get("dll", "")
                         rec["dll"] = dll_name
@@ -1030,6 +1033,10 @@ def _build_quick_findings(env_info: dict, cpu_info: dict, proton_info: dict | No
     isa = set(cpu_info.get("isa_flags") or ())
     if "tow-optimization" in active and isa and "avx2" not in isa:
         findings.append("[WARN] tow-optimization is enabled, but AVX2 CPU flag was not detected.")
+    if "core-optimizations" in active and isa and "avx2" not in isa and any(
+        mod.get("integrated_tow_solver") for mod in game_info.get("installed_mods") or ()
+    ):
+        findings.append("[INFO] AVX2 was not detected. Core Optimizations can run with its tow-chain solver disabled.")
 
     shadowed = game_info.get("shadowed_cache_mods") or []
     if shadowed:

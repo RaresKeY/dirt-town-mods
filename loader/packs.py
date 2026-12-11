@@ -32,6 +32,7 @@ import zlib
 from core import (
     HOST_DLL_NAME,
     ID_PATTERN,
+    LEGACY_TOW_ID,
     LOADER_VERSION,
     MOD_KIND_LABELS,
     OWN_HOST_SIGNATURE,
@@ -74,7 +75,7 @@ GITHUB_RELEASES_URL = "https://github.com/RaresKeY/dirt-town-mods/releases/lates
 FIRST_PARTY_SOURCE_LABEL = "Dirt Town Mods (All-in-One Bundle / GitHub Releases)"
 UNKNOWN_SOURCE_LABEL = "Unknown source — ask the pack creator or use a bundled .dtpack.zip"
 
-# Canonical catalog of all 21 official first-party Dirt Town mods (`mods/*/mod.json`).
+# Catalog of current first-party packages under mods/.
 FIRST_PARTY_MOD_IDS: frozenset[str] = frozenset({
     "asset-overlay",
     "baja-buggy",
@@ -92,7 +93,6 @@ FIRST_PARTY_MOD_IDS: frozenset[str] = frozenset({
     "resolution-picker",
     "ridge10-glider",
     "s70-skidsteer",
-    "tow-optimization",
     "tx240-trencher",
     "vehicle-framework",
     "vehicle-optimization",
@@ -317,6 +317,9 @@ def resolve_mod_download_source(mod_id: str, explicit_source: str | None = None)
     """
     if is_first_party_mod(mod_id):
         return ModDownloadSource(FIRST_PARTY_SOURCE_LABEL, ALL_IN_ONE_BUNDLE_URL)
+    if str(mod_id or "").strip().lower() == LEGACY_TOW_ID:
+        return ModDownloadSource("Standalone Tow-Chain Optimization (older GitHub releases)",
+                                 GITHUB_RELEASES_URL.removesuffix("/latest"))
     hint = " ".join(str(explicit_source or "").split())[:_MAX_HINT_CHARS]
     if hint:
         return ModDownloadSource(hint, _extract_safe_http_url(hint))

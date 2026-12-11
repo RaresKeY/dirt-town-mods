@@ -40,6 +40,7 @@ from core import (  # noqa: E402
     load_overlay_order,
     load_profiles,
     load_stock_manifest,
+    migrate_tow_profile_selection,
     reconcile_mod_selection,
     restore_game_backup,
     restore_loader_backup,
@@ -1064,7 +1065,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rec = profiles[args.name]
                 if args.game:
                     mods = discover_mods(kit_dir, data_dir)
-                    chosen = select_mods(mods, rec["enabled_ids"])
+                    enabled_ids, migration = migrate_tow_profile_selection(mods, rec["enabled_ids"])
+                    if migration:
+                        print(migration, file=sys.stderr)
+                    chosen = select_mods(mods, enabled_ids)
                     providers = parse_provider_args(args.provider)
                     if args.ngx:
                         providers["ngx"] = args.ngx

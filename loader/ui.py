@@ -111,6 +111,7 @@ from core import (
     load_overlay_order,
     load_persistent_hash_cache,
     load_profiles,
+    migrate_tow_profile_selection,
     load_trust_prefs,
     mod_matches_mp_filter,
     mod_matches_search_query,
@@ -3592,7 +3593,9 @@ class Window(QMainWindow):
             self._apply_advanced_visibility()
 
         known_ids = {m.id for m in self.mods}
-        requested = list(rec.get("enabled_ids", ()))
+        requested, migration = migrate_tow_profile_selection(self.mods, rec["enabled_ids"])
+        if migration:
+            self.append_log(migration)
         missing = [mid for mid in requested if mid not in known_ids]
         valid_enabled, notes = reconcile_mod_selection(self.mods, set(requested))
         for note in notes:
@@ -3615,6 +3618,8 @@ class Window(QMainWindow):
         self.append_log(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).")
         if missing:
             self._set_status_msg(f"Loaded profile '{name}' with missing mods: {', '.join(missing)}.", "warning")
+        elif migration:
+            self._set_status_msg(migration, "info")
         else:
             self._set_status_msg(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).", "ok")
         return True

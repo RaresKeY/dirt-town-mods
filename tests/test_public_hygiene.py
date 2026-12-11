@@ -24,9 +24,9 @@ DOCUMENTATION_PNGS = {
     "mods/multiplayer-optimizations/multiplayer-optimizations-benchmarks.png",
     "mods/outlines/outlines-benchmarks.png",
     "mods/qh400-helicopter/qh400-showcase.png",
-    "mods/tow-optimization/tow-chain-benchmarks.png",
-    "mods/tow-optimization/tow-chain-benchmarks-v2.png",
-    "mods/tow-optimization/tow-chain-benchmarks-v3.png",
+    "mods/core-optimizations/tow-chain-benchmarks.png",
+    "mods/core-optimizations/tow-chain-benchmarks-v2.png",
+    "mods/core-optimizations/tow-chain-benchmarks-v3.png",
 }
 LOADER_MEDIA_PNG_RE = re.compile(
     r"^(?:loader/media|mods/[a-z0-9][a-z0-9_-]{0,47}/media)/[a-z0-9][a-z0-9._-]{0,63}\.png$"

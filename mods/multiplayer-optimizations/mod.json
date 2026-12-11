@@ -3,7 +3,7 @@
   "id": "multiplayer-optimizations",
   "name": "Dirt Town Multiplayer Optimizations & 16-Player Co-op",
   "version": "0.2.0",
-  "summary": "Reworked multiplayer networking pipeline and 16-player co-op expansion: expands all 7 fixed 8-slot tables (including all hold_pairs readers and Ban/status/reload SteamID paths) plus stock-safe 16-bit P2P link sync (0xF1) and 16-slot bed deposit sequence sync (0xF2), raises terrain dirty-block cap (32->256) with smooth non-cliff backpressure, pools the 312 KiB deflate compressor, eliminates per-packet reallocs across terrain/ghost/machine-state serializers (including dual-build 27184849/27140130 Pkt 0x0C layout), adds adaptive peer-count ghost throttling & priority shedding, scales Steam send limits (4-16 MB/s + >=4 MiB global SendBufferSize floor without shrinking stock 128 MiB buffers), caches GetConnectionInfo at 1 Hz, and adds co-op tow-chain soft-take lease hysteresis & bounded 0x31 line_pull handoff carryover. Requires Core Optimizations; pair with Tow-Chain Optimization as the second optimization.",
+  "summary": "Reworked multiplayer networking pipeline and 16-player co-op expansion. Includes stock-safe 16-bit P2P link sync (0xF1), 16-slot bed deposit sequence sync (0xF2), terrain backpressure, pooled compression, adaptive ghost updates, higher send limits, cached connection info, and tow-chain ownership handoff. Requires Core Optimizations, which includes the optional tow-chain solver.",
   "multiplayer": {
     "scope": "all_players",
     "note": "All players must install this mod for 5–16 player co-op; in standard 2–4 player lobbies it also works host-only or client-side with a stock-safe wire format (live 9–16p Steam sessions still pending full playtest)."
@@ -31,9 +31,7 @@
   "requires": [
     "core-optimizations"
   ],
-  "recommended": [
-    "tow-optimization"
-  ],
+  "recommended": [],
   "conflicts": [],
   "providers": [],
   "media": {
