@@ -1,5 +1,6 @@
 // Host-side C++20 ASan+UBSan unit & stress test suite for Dirt Town Engine Sounds Mod.
 
+#include "../src/bank_worker.h"
 #include "../src/engine_settings.h"
 #include "../src/engine_voice_pool.h"
 #include "../src/stock_fallback.h"
@@ -179,7 +180,75 @@ static void test_settings_first_run_defers_write_until_absence_is_confirmed() {
     assert(file.ready() && !file.needs_service() && writes == 1);
 }
 
+static void test_bank_worker_retries_without_consuming_queued_banks() {
+    using namespace dt_eng_mod;
+    static EngineVoicePool pool{};
+    pool.init_builtin_profiles();
+    BankWorker worker;
+    int event_token = 0;
+    int thread_token = 0;
+    unsigned events = 0;
+    unsigned threads = 0;
+    unsigned closes = 0;
+    unsigned signals = 0;
+
+    auto create_event = [&]() -> void* {
+        return ++events == 1u ? nullptr : &event_token;
+    };
+    auto create_thread = [&]() -> void* {
+        assert(worker.event == &event_token);
+        return ++threads == 1u ? nullptr : &thread_token;
+    };
+    auto close_handle = [&](void* handle) {
+        assert(handle == &event_token);
+        ++closes;
+    };
+    auto signal_event = [&](void* handle) {
+        assert(handle == &event_token);
+        ++signals;
+    };
+    auto poll = [&](uint64_t now_ms) {
+        return worker.poll(now_ms, pool.has_pending_bank_requests(), create_event, create_thread, close_handle, signal_event);
+    };
+
+    assert(poll(0u) == BankWorkerPoll::Idle && events == 0u);
+    const int32_t truck = pool.find_profile_index("truck_v8");
+    const int32_t dozer = pool.find_profile_index("dozer_diesel");
+    assert(truck >= 0 && dozer >= 0 && truck != dozer);
+    const auto truck_idx = static_cast<uint32_t>(truck);
+    const auto dozer_idx = static_cast<uint32_t>(dozer);
+    assert(pool.request_profile_bank_load(truck_idx));
+
+    assert(poll(100u) == BankWorkerPoll::StartFailed);
+    assert(events == 1u && threads == 0u && closes == 0u && !worker.event && !worker.thread);
+    assert(pool.profile_bank_state(truck_idx) == kBankLoading);
+    assert(!pool.profile_bank_is_ready(truck_idx));
+    assert(!pool.request_profile_bank_load(truck_idx));
+    assert(pool.request_profile_bank_load(dozer_idx));
+
+    assert(poll(599u) == BankWorkerPoll::Idle && events == 1u);
+    assert(poll(600u) == BankWorkerPoll::StartFailed);
+    assert(events == 2u && threads == 1u && closes == 1u && !worker.event && !worker.thread);
+    assert(pool.profile_bank_state(truck_idx) == kBankLoading);
+    assert(pool.profile_bank_state(dozer_idx) == kBankLoading);
+    assert(poll(1099u) == BankWorkerPoll::Idle && events == 2u);
+    assert(poll(1100u) == BankWorkerPoll::Started && events == 3u && threads == 2u);
+    assert(worker.thread == &thread_token && pool.has_pending_bank_requests());
+    assert(poll(1101u) == BankWorkerPoll::Signaled && signals == 1u);
+
+    const int32_t first = pool.pop_next_bank_request();
+    const int32_t second = pool.pop_next_bank_request();
+    assert(first == std::min(truck, dozer) && second == std::max(truck, dozer));
+    pool.publish_bank_load_result(truck_idx, true);
+    pool.publish_bank_load_result(dozer_idx, true);
+    assert(pool.profile_bank_is_ready(truck_idx) && pool.profile_bank_is_ready(dozer_idx));
+    assert(pool.pop_next_bank_request() == -1);
+    assert(poll(1102u) == BankWorkerPoll::Idle && signals == 1u);
+    std::printf("[PASS] Bank worker event/thread failures retain queued demand and retry after 500 ms\n");
+}
+
 int main() {
+    test_bank_worker_retries_without_consuming_queued_banks();
     test_settings_keep_early_api_changes_and_retry_failed_replacement();
     test_settings_track_and_layer_overrides_are_independent();
     test_settings_first_run_defers_write_until_absence_is_confirmed();

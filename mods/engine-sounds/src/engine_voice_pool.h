@@ -697,6 +697,10 @@ struct EngineVoicePool {
         return true;
     }
 
+    bool has_pending_bank_requests() const {
+        return __atomic_load_n(&bank_request_mask, __ATOMIC_ACQUIRE) != 0u;
+    }
+
     /* Background worker: pop the lowest queued owner profile index, or -1 if none pending. */
     int32_t pop_next_bank_request() {
         for (;;) {

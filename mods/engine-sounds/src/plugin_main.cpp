@@ -16,6 +16,7 @@
  *      builds 27290801, 27267753, 27184849, & 27140130, controlled live in MOD SETTINGS and saved to settings.engine_sounds.toml.
  */
 
+#include "bank_worker.h"
 #include "dt_engine_sounds_api.h"
 #include "dt_mod_api.h"
 #include "dt_paper_button.h"
@@ -338,13 +339,12 @@ dt_eng_fallback::SdlOutputHealth g_output_health{};
 dt_eng_fallback::BoundedLogGate g_output_log_gate{};
 dt_eng_fallback::BoundedLogGate g_bank_log_gate{};
 uint32_t g_worker_log_seq = 0u;
-bool g_logged_loader_fallback = false;
+bool g_logged_loader_delay = false;
 dt_eng_mod::SettingsFile g_config_file;
 void* g_last_world = nullptr;
 
 // Persistent background WAV bank loader worker (spawned lazily on first bank demand; joined on DestroyGPUDevice)
-void* g_loader_thread = nullptr;
-void* g_loader_event = nullptr;
+dt_eng_mod::BankWorker g_bank_worker;
 
 // Large state kept in .bss (Win64 stack frames must stay < 3584 B)
 dt_eng_mod::EngineVoicePool g_pool{};
@@ -694,8 +694,8 @@ uint32_t __stdcall bank_loader_worker_proc(void*) {
             continue;
         }
         if (g_pool.is_loader_shutting_down()) break;
-        if (g_loader_event) {
-            WaitForSingleObject(g_loader_event, 0xFFFFFFFFu);
+        if (g_bank_worker.event) {
+            WaitForSingleObject(g_bank_worker.event, 0xFFFFFFFFu);
         } else {
             break;
         }
@@ -703,54 +703,36 @@ uint32_t __stdcall bank_loader_worker_proc(void*) {
     return 0u;
 }
 
-bool ensure_bank_loader_thread() {
-    if (g_loader_thread) return true;
-    if (g_pool.is_loader_shutting_down()) return false;
-    if (!g_loader_event) {
-        g_loader_event = CreateEventW(nullptr, 0, 0, nullptr);
-        if (!g_loader_event) return false;
+void service_pending_bank_requests() {
+    if (g_pool.is_loader_shutting_down() || !g_pool.has_pending_bank_requests()) return;
+    const auto result = g_bank_worker.poll(
+        dt_control_settings::clock_ms(), true,
+        [] { return CreateEventW(nullptr, 0, 0, nullptr); },
+        [] { return CreateThread(nullptr, 0, &bank_loader_worker_proc, nullptr, 0u, nullptr); },
+        CloseHandle, SetEvent);
+    if (result == dt_eng_mod::BankWorkerPoll::StartFailed && !g_logged_loader_delay && g_api && g_api->log) {
+        g_logged_loader_delay = true;
+        g_api->log(DT_LOG_WARN, kLogTag, "WAV loader worker unavailable; keeping bank requests queued for retry");
     }
-    g_loader_thread = CreateThread(nullptr, 0, &bank_loader_worker_proc, nullptr, 0u, nullptr);
-    if (!g_loader_thread) {
-        CloseHandle(g_loader_event);
-        g_loader_event = nullptr;
-        return false;
-    }
-    return true;
 }
 
 void shutdown_bank_loader_thread() {
     g_pool.request_loader_shutdown();
-    if (g_loader_event) SetEvent(g_loader_event);
-    if (g_loader_thread) {
-        WaitForSingleObject(g_loader_thread, 0xFFFFFFFFu);
-        CloseHandle(g_loader_thread);
-        g_loader_thread = nullptr;
+    if (g_bank_worker.event) SetEvent(g_bank_worker.event);
+    if (g_bank_worker.thread) {
+        WaitForSingleObject(g_bank_worker.thread, 0xFFFFFFFFu);
+        CloseHandle(g_bank_worker.thread);
+        g_bank_worker.thread = nullptr;
     }
-    if (g_loader_event) {
-        CloseHandle(g_loader_event);
-        g_loader_event = nullptr;
+    if (g_bank_worker.event) {
+        CloseHandle(g_bank_worker.event);
+        g_bank_worker.event = nullptr;
     }
 }
 
 void request_bank_async_idx(uint32_t pidx) {
     if (g_pool.is_loader_shutting_down()) return;
-    uint32_t owner_idx = 0u;
-    if (!g_pool.request_profile_bank_load(pidx, &owner_idx)) return;
-    if (ensure_bank_loader_thread()) {
-        SetEvent(g_loader_event);
-    } else {
-        // Fallback if OS thread creation fails: drain synchronously on caller thread.
-        if (!g_logged_loader_fallback && g_api && g_api->log) {
-            g_logged_loader_fallback = true;
-            g_api->log(DT_LOG_WARN, kLogTag, "WAV loader worker thread unavailable; falling back to synchronous bank load");
-        }
-        int32_t req = g_pool.pop_next_bank_request();
-        while (req >= 0) {
-            process_single_bank_request(static_cast<uint32_t>(req));
-            req = g_pool.pop_next_bank_request();
-        }
-    }
+    g_pool.request_profile_bank_load(pidx);
 }
 
 void request_bank_async_by_id(const char* profile_id) {
@@ -1364,6 +1346,7 @@ void WIN_ABI hook_scene_post(void* renderer, void* cmd, void* view) {
             flush_pending_audio_with_pose(lx, ly, lz, lyaw, g_pending_audio_dt, have_pose);
         }
     }
+    service_pending_bank_requests();
     auto orig = reinterpret_cast<ScenePostFn>(g_orig_scene_post);
     if (orig) orig(renderer, cmd, view);
 }
@@ -1639,7 +1622,7 @@ int32_t __stdcall DllMain(void* self, uint32_t reason, void*) {
     } else if (reason == 0u) {
         g_pool.stop_all_voices();
         // Never wait on worker threads inside DllMain loader lock; free WAV buffers only if worker already joined.
-        if (!g_loader_thread) {
+        if (!g_bank_worker.thread) {
             release_owned_allocs();
         }
     }

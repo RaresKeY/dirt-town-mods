@@ -27,6 +27,19 @@ untouched gains and mute state, repeated setters, independent layer and
 track gains, first-run defaults, and retry after failed replacement. The
 shipping DLL still needs an in-game settings and relaunch check.
 
+### Background bank loading
+
+Voice requests queue bank loads. The scene callback starts or wakes the
+worker after collecting the frame's requests. A failed event or thread
+creation leaves the queue pending. Later scene callbacks retry at most
+once every 500 ms, including when the same voices remain active. The worker
+alone reads and decodes the WAV files. Stock replacement waits for bank
+and output readiness as usual.
+
+The host regression injects event and thread creation failures followed
+by recovery. It checks retry timing, handle cleanup, and that each queued
+bank becomes ready only after the worker consumes its request.
+
 ## 3. Hook Footprint & Verification
 - Staging `27290801` has a separate executable profile. The audio mutex and voice vector remain at `+0x1AF0` and `+0x1B78`. The new voice stride is `0x1B20`, the left/right gain targets are `+0x6C` and `+0x78`, and engine load and cab resonance use the new per-voice offsets. The three SampleEngine hooks still run within MixBlock under the audio mutex.
 - Chainable `hook_call` on `update_camera`, `scene_post` (`0xC2B051 -> 0xC11570` / `0xBE46F7 -> 0xBCBC90`, deferring unmuted listener updates & audio mixing until after `vehicle-framework`, `ridge10-glider`, and `qh400-helicopter` finalize camera overrides in `View_0`), `SDL_SetAudioStreamGetCallback`, `AudioManager::MixBlock`, and all 3 `SampleEngine` call sites inside `MixBlock` (on BOTH `27184849` and `27140130`, using compile-time constant stride division `0x1AE0` in the audio callback and branchless-fast loop indexing in `sample_loop_cubic`), plus chainable `hook_sdl_thunk` on `SDL_DestroyGPUDevice` and `SDL_PollEvent` (window minimize mute). Zero non-chainable `hook_jump` sites; Win64 stack frames enforced `< 3584` B (`-Wframe-larger-than=3584` + `-Werror`).
@@ -90,6 +103,5 @@ reproduced all PCM bytes and rejected all 442 malformed inputs under ASan
 and UBSan. Inflation accounts for 75.2% of the optimized decode time.
 
 Keep WAV packaging until native Windows bank readiness and live stock
-fallback are verified. Measure a first load
-with shared undercarriage assets and check worker-creation failure so decoding
-cannot delay the calling thread.
+fallback are verified. The Windows check includes a first load with shared
+undercarriage assets and a delayed worker start.
