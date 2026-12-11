@@ -1015,6 +1015,7 @@ def restore_loader_backup(
     backup_id: str,
     *,
     restore_player_files: bool = True,
+    restore_bindings: bool = True,
     restore_vf_sidecars: bool = False,
     pre_restore_reason: str = "before-restore",
     pre_restore_kind: str = "auto-pre-restore",
@@ -1025,6 +1026,7 @@ def restore_loader_backup(
 
     Safely backs up current saves first, restores `.save` files atomically with `mtime=now`
     (for Steam Cloud), and never touches `steam_autocloud.vdf`.
+    With `restore_bindings=False`, preserves current controls and still snapshots them.
     """
     profile_dir = profile_dir.expanduser().resolve()
     if not profile_dir.is_dir() or profile_dir.is_symlink():
@@ -1060,6 +1062,8 @@ def restore_loader_backup(
             )
         if count_key in meta and len(members) != meta[count_key]:
             raise ValueError(f"Incomplete backup {backup_id}: expected {meta[count_key]} files in {directory}, found {len(members)}")
+        if directory == "player" and not restore_bindings:
+            members = [p for p in members if p.name != "bindings.toml"]
         files[directory] = members
 
     pre_backup = create_save_backup(

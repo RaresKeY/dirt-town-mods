@@ -238,14 +238,19 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             profile = make_fake_profile(Path(td))
             live = profile / "player/owned.toml"
+            bindings = profile / "player/bindings.toml"
+            original_bindings = b'move = "B"\n'
+            bindings.write_bytes(original_bindings)
             for i in range(saves.MAX_AUTO_BACKUPS):
                 live.write_text(str(i))
                 saves.create_save_backup(profile, reason=f"save-{i:02}", kind="auto-pre-apply", dedupe=False)
             oldest = saves.list_loader_backups(profile)[-1]
             expected = (oldest.path / "player/owned.toml").read_bytes()
             live.write_text("latest")
+            bindings.write_bytes(b'move = "M"\n')
             saves.restore_loader_backup(profile, oldest.backup_id, check_running=False)
             self.assertEqual(live.read_bytes(), expected)
+            self.assertEqual(bindings.read_bytes(), original_bindings)
             self.assertTrue(oldest.path.is_dir())
             live.write_text("keep")
             (oldest.path / "player/owned.toml").unlink()
@@ -347,6 +352,13 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             data_dir = root / "data"
             data_dir.mkdir()
             prof = make_fake_profile(root)
+            active_save = prof / "saves/flower_hill.save"
+            owned = prof / "player/owned.toml"
+            bindings = prof / "player/bindings.toml"
+            vanilla_save = active_save.read_bytes()
+            vanilla_owned = owned.read_bytes()
+            baseline_bindings = b'move = "B"\n'
+            bindings.write_bytes(baseline_bindings)
 
             # Build a site-editing overlay mod + custom map mod.
             ov_dir = root / "mods_src" / "site-ov"
@@ -389,10 +401,17 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             self.assertTrue(state["site_altering_mods_active"])
             self.assertIsNotNone(state["vanilla_baseline_backup_id"])
             self.assertTrue((prof / "sites" / "my_quarry" / "my_quarry.toml").is_file())
+            baseline_dir = prof / saves.SAVE_BACKUP_DIR_NAME / state["vanilla_baseline_backup_id"]
+            self.assertEqual((baseline_dir / "player/bindings.toml").read_bytes(), baseline_bindings)
+            self.assertEqual(bindings.read_bytes(), baseline_bindings)
 
             # Simulate player playing with site overlay (changing flower_hill.save stamp!) AND editing my_quarry in editor.
             modded_save = make_digsaveg("sites/flower_hill/flower_hill.toml", 0xDEADBEEF12345678, payload=b"MODDED_WORLD")
-            (prof / "saves" / "flower_hill.save").write_bytes(modded_save)
+            modded_owned = b"machines = ['dozer', 'excavator']\n"
+            current_bindings = b'move = "M"\n'
+            active_save.write_bytes(modded_save)
+            owned.write_bytes(modded_owned)
+            bindings.write_bytes(current_bindings)
             (prof / "sites" / "my_quarry" / "my_quarry.toml").write_text("[site]\nname='Quarry Edited By Player'\n", encoding="utf-8")
             (prof / "sites" / "my_quarry" / "player_notes.toml").write_text("edited = true\n", encoding="utf-8")
 
@@ -415,14 +434,16 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             self.assertTrue(un_res["restored_vanilla_saves"])
             self.assertEqual(un_res["restored_vanilla_backup_id"], state["vanilla_baseline_backup_id"])
             self.assertIsNotNone(un_res["save_backup_id"])
-            # Active save is now back to original vanilla payload!
-            restored_hdr = saves.parse_save_header(prof / "saves" / "flower_hill.save")
-            self.assertEqual(restored_hdr.site_stamp_hex, "f0e0f392d45f2d94")
+            self.assertEqual(active_save.read_bytes(), vanilla_save)
+            self.assertEqual(owned.read_bytes(), vanilla_owned)
+            self.assertEqual(bindings.read_bytes(), current_bindings)
             # VF sidecar untouched!
             self.assertTrue((prof / "dt_vf_1dd16324.vfsave").is_file())
             # Stashed modded snapshot exists and holds the modded save!
             stashed_dir = prof / saves.SAVE_BACKUP_DIR_NAME / un_res["save_backup_id"]
             self.assertEqual((stashed_dir / "saves" / "flower_hill.save").read_bytes(), modded_save)
+            self.assertEqual((stashed_dir / "player/owned.toml").read_bytes(), modded_owned)
+            self.assertEqual((stashed_dir / "player/bindings.toml").read_bytes(), current_bindings)
             # Player-modified map files were backed up before removing sites/my_quarry!
             self.assertIn("my_quarry/my_quarry.toml", un_res["preserved_site_edits"])
             self.assertIn("my_quarry/player_notes.toml", un_res["preserved_site_edits"])

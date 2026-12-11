@@ -7912,6 +7912,7 @@ def uninstall_from_steam(
                 target_profile,
                 save_plan.vanilla_baseline_id,
                 restore_player_files=True,
+                restore_bindings=False,
                 restore_vf_sidecars=False,
                 pre_restore_reason="before-uninstall-modded",
                 pre_restore_kind="modded-before-vanilla-swap",

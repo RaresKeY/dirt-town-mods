@@ -166,6 +166,7 @@ releases.
 - **Smart `Uninstall (Vanilla)` transfer (`inspect_uninstall_plan`)**: Parses active `DIGSAVEG` save headers read-only before uninstall:
   - When all active saves match vanilla stamps (the normal case for native/visual/audio/optimization/Vehicle Framework mods), `Uninstall (Vanilla)` runs in one click with zero modal nag while creating a pre-uninstall backup and preserving saves & `.vfsave` sidecars as-is.
   - When site-altering mods changed an active save's `DIGSAVEG` stamp relative to the recorded `auto-vanilla-baseline`, the GUI offers a 1-click choice to **Swap to Vanilla Saves** (stashing current modded saves into a pinned `modded-before-vanilla-swap` snapshot so they remain available if the player re-applies mods, then restoring the vanilla baseline) or **Keep Current Saves** (backed up first); CLI supports `--restore-vanilla-saves` and `--no-save-backup`.
+  - **Swap to Vanilla Saves** restores the baseline's saves and player progression while preserving the current `player/bindings.toml`. The pinned snapshot includes the current bindings. A full loader snapshot restore from **Saves & Backups…** or `saves restore` also restores the selected snapshot's bindings when present.
 - **Refused-save detection & Steam-Cloud-safe restore**: Scans the newest `<profile>/log/run.*.log` for `save: refused` lines matched against `<profile>/backup/<stem>-YYYYMMDD-HHMMSS.save`, surfaces a `refused_saves` Health Banner row with a **Restore Save…** button, and provides a **Saves & Backups…** dialog (`SavesBackupsDialog` / `TkSavesBackupsDialog`) plus CLI `saves status|backup|restore`. All restores refuse fail-closed while `dirttown.exe` is running (`is_dirt_town_running()`), snapshot active saves first, write atomically without touching `steam_autocloud.vdf`, and bump restored `mtime` to `now` so Steam Cloud accepts the restored file as newest.
 - **Diagnostics privacy invariant**: `game_and_mods.json` records strictly numeric/boolean `save_summary` counts only — save files, backup trees, profile paths, and Steam IDs are never bundled.
 
@@ -456,6 +457,9 @@ profiles. Live gameplay and provider checks happen separately.
   All Controls action working. If recovery needs a player decision, offer the
   matching backup in the existing Saves & Backups dialog and preserve current
   progress and bindings before restoring.
+  The synthetic save-swap regression verifies that **Swap to Vanilla Saves**
+  restores baseline saves and progression byte-for-byte, keeps a stock remap
+  made after first Apply, and captures that remap in the pinned snapshot.
 
 Use **Advanced → Save sets** in either desktop loader or pass
 `--switch-saves` to `apply`, `profile load --game GAME`, or `uninstall`.
