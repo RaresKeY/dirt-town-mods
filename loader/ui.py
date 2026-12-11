@@ -2648,6 +2648,10 @@ class Window(QMainWindow):
         install_hdr.setContentsMargins(0, 0, 0, 0)
         install_hdr.addWidget(QLabel("STEAM INSTALLATION", objectName="section"))
         install_hdr.addStretch(1)
+        self.loadout_btn = QPushButton("Loadout…", objectName="compactBtn")
+        self.loadout_btn.setToolTip("Review the last applied loadout.")
+        self.loadout_btn.clicked.connect(self.on_review_loadout)
+        install_hdr.addWidget(self.loadout_btn)
         self.compatibility_btn = QPushButton("Compatibility", objectName="compactBtn")
         self.compatibility_btn.setToolTip("Check which selected mods support this build.")
         self.compatibility_btn.clicked.connect(self.on_check_compatibility)
@@ -3221,7 +3225,7 @@ class Window(QMainWindow):
             self.health_banner.setProperty("bannerSeverity", top_sev)
             self._repolish(self.health_banner)
 
-        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm", "refused_saves"}
+        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm", "refused_saves", "game_build_changed"}
         primary_issues = [i for i in st.health_issues if i.code in primary_codes or i.severity in ("error", "warn")]
         minor_info = [i for i in st.health_issues if i not in primary_issues]
 
@@ -3280,6 +3284,12 @@ class Window(QMainWindow):
                 btn.setFixedHeight(26)
                 btn.setToolTip("Open Saves & Backups to inspect and restore saves Dirt Town moved to backup/")
                 btn.clicked.connect(lambda: self.on_manage_saves(focus_game_backups=True))
+                rl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
+                self.health_action_buttons[issue.code] = btn
+            elif issue.code == "game_build_changed":
+                btn = QPushButton("Review Loadout…", objectName="bannerAction")
+                btn.setFixedHeight(26)
+                btn.clicked.connect(self.on_review_loadout)
                 rl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
                 self.health_action_buttons[issue.code] = btn
 
@@ -4062,11 +4072,11 @@ class Window(QMainWindow):
         # Only show Profile folder row when official/map mods need it or user expanded Advanced.
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
-        if st.chainload_dlls and not self.chainload_edit.text().strip():
+        if st.chainload_dlls and not self.chainload_edit.text().strip() and not self.prefs.contains("chainload"):
             self.chainload_edit.setText(", ".join(st.chainload_dlls))
             self._advanced_expanded = True
             self._apply_advanced_visibility()
-        if st.chainload_mods_dirs and not self.chainload_iso_edit.text().strip():
+        if st.chainload_mods_dirs and not self.chainload_iso_edit.text().strip() and not self.prefs.contains("chainload_mods_dirs"):
             self.chainload_iso_edit.setText(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
             self._advanced_expanded = True
             self._apply_advanced_visibility()
@@ -4095,6 +4105,7 @@ class Window(QMainWindow):
         self.apply_btn.setEnabled(has_game)
         self.apply_switch_saves_btn.setEnabled(has_game)
         self.compatibility_btn.setEnabled(has_game)
+        self.loadout_btn.setEnabled(has_game)
         needs_profile = any(m.kind in ("official", "map") for m in self.mods)
         if not has_game:
             self._inspect_in_flight = False
@@ -4851,6 +4862,90 @@ class Window(QMainWindow):
         dialog.exec()
         poll.stop()
         dialog.deleteLater()
+
+    def _confirm_loadout_recovery(self, report: str, can_stage: bool) -> bool:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Review Last Applied Loadout")
+        dialog.resize(660, 440)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit(report)
+        details.setAccessibleName("Last applied loadout")
+        details.setReadOnly(True)
+        layout.addWidget(details, 1)
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        close = QPushButton("Close")
+        close.setDefault(True)
+        close.clicked.connect(dialog.reject)
+        footer.addWidget(close)
+        stage = QPushButton("Stage Without Recent Mods")
+        stage.setAutoDefault(False)
+        stage.setEnabled(can_stage)
+        stage.setToolTip("Update the working selection for your next Apply to Steam.")
+        stage.clicked.connect(dialog.accept)
+        footer.addWidget(stage)
+        layout.addLayout(footer)
+        result = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        return result
+
+    def on_review_loadout(self) -> None:
+        game = self._active_game_dir()
+        if game is None:
+            return
+        try:
+            game = game.resolve()
+
+            def inspect() -> tuple[core.LoadoutRecoveryPreview, list[ModPackage]]:
+                mods = discover_mods(self.kit_dir, self.data_dir)
+                profile_text = self.profile_edit.text().strip()
+                preview = core.inspect_loadout_recovery(
+                    game, mods, self.loader_dir, data_dir=self.data_dir,
+                    profile_dir=Path(profile_text) if profile_text else None,
+                )
+                return preview, mods
+
+            preview, _ = inspect()
+            if not self._confirm_loadout_recovery(core.format_loadout_recovery(preview), preview.can_stage):
+                return
+            active_game = self._active_game_dir()
+            current, mods = inspect()
+            if active_game is None or active_game.resolve() != game or not current.can_stage or current != preview:
+                self._set_status_msg("The loadout changed. Reopen Loadout to review the updated plan.", "warning")
+                return
+
+            self.overlay_order = save_overlay_order(self.data_dir, current.overlay_order)
+            kept = set(current.safe_ids)
+            stamp = library.deployment_selection_stamp(game)
+            for mod in mods:
+                self.prefs.setValue(f"enabled/{mod.id}", mod.id in kept)
+                self.prefs.setValue(f"library_restore_stamp/{mod.id}", stamp)
+            chain_text = ", ".join(current.chainload_dlls)
+            iso_text = format_chainload_mods_dir_csv(current.chainload_mods_dirs)
+            self.chainload_edit.setText(chain_text)
+            self.chainload_iso_edit.setText(iso_text)
+            self.prefs.setValue("chainload", chain_text)
+            self.prefs.setValue("chainload_mods_dirs", iso_text)
+            if current.profile_dir is not None:
+                profile_text = str(current.profile_dir)
+                self.profile_edit.blockSignals(True)
+                self.profile_edit.setText(profile_text)
+                self.profile_edit.setCursorPosition(0)
+                self.profile_edit.blockSignals(False)
+                self.prefs.setValue("profile_dir", profile_text)
+            if chain_text or iso_text:
+                self._advanced_expanded = True
+                self._apply_advanced_visibility()
+            self.prefs.sync()
+            self.profile_combo.blockSignals(True)
+            self.profile_combo.setCurrentIndex(0)
+            self.profile_combo.blockSignals(False)
+            self.delete_profile_btn.setEnabled(False)
+            selected = self._selected_mod()
+            self.reload_mods(select_id=selected.id if selected else None)
+            self._set_status_msg(f"Staged {len(kept)} mod(s). Use Apply to Steam when ready.", "ok")
+        except (OSError, ValueError) as err:
+            self._set_status_msg(f"Loadout review failed: {err}", "error")
 
     def on_check_compatibility(self) -> None:
         try:

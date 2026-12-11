@@ -142,6 +142,40 @@ def _make_steam_fixture(
     return kit_dir, game_dir, profile_dir
 
 
+def _make_loadout_recovery_fixture(root: Path) -> tuple[Path, Path, Path, Path, str]:
+    stock = b"LOADOUT_RECOVERY_STAGING"
+    digest = sha256_bytes(stock)
+    kit, game, profile = _make_steam_fixture(root, stock, branch="staging", build_id="27267753")
+    data = root / "data"
+    for mod_id in ("older", "recent", "unapplied"):
+        core.import_mod_zip(_make_native_zip(root / f"{mod_id}.zip", mod_id, mod_id, digest), data)
+    core.save_profile(data, "Saved Choices", ["recent", "unapplied"])
+    core.save_overlay_order(data, ["unapplied"])
+
+    base = b'[enabled]\n"older" = true\n"recent" = true\n'
+    (game / core.CONFIG_FILENAME).write_bytes(base)
+    (game / core.INGAME_CONFIG_FILENAME).write_text(
+        f'{core.INGAME_HEADER}{sha256_bytes(base)}\n[enabled]\n"older" = false\n"recent" = true\n',
+        encoding="utf-8",
+    )
+    alias = "dt_chainload_recent.dll"
+    (game / alias).write_bytes(_make_win64_dll(b"OLD_CHAINLOAD"))
+    (game / core.STATE_FILENAME).write_text(json.dumps({
+        "schema": 3,
+        "installer": "dirt-town-native-mod-loader",
+        "build_id": "27184849",
+        "exe_sha256": sha256_bytes(b"LOADOUT_RECOVERY_PUBLIC"),
+        "enabled_mods": ["older", "recent"],
+        "managed_mods": ["older", "recent"],
+        "recently_added_mods": ["recent"],
+        "chainload_dlls": [alias],
+        "managed_proxy_version_dlls": [alias],
+        "chainload_mods_dirs": {alias: "dt_loader_mods/recent"},
+        "profile_dir": str(profile),
+    }), encoding="utf-8")
+    return kit, game, profile, data, digest
+
+
 class TestQtUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -339,6 +373,72 @@ class TestQtUI(unittest.TestCase):
                         win.on_apply()
                         self.assertEqual(deploy.call_args.args[1], [current])
                         self.assertEqual(deploy.call_args.kwargs["omitted_mod_ids"], {"old"})
+                finally:
+                    win.close()
+
+    def test_qt_reviews_and_stages_last_applied_loadout(self):
+        from PySide6.QtWidgets import QPushButton, QPlainTextEdit
+        import ui
+
+        with tempfile.TemporaryDirectory() as td:
+            kit, game, profile, data, digest = _make_loadout_recovery_fixture(Path(td))
+            receipt = game / core.STATE_FILENAME
+            saved_profiles = core.load_profiles(data)
+            game_before = {path.name: path.read_bytes() for path in game.iterdir() if path.is_file()}
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}), \
+                 patch("steam.discover_profile_dirs", return_value=[profile]), \
+                 patch.object(ui, "deploy_to_steam") as apply:
+                win = self._new_window(kit, data, game)
+                try:
+                    win.refresh_state()
+                    win.refresh_profiles(select_name="Saved Choices")
+                    self.assertEqual({mod.id for mod in win.enabled_mods()}, {"recent", "unapplied"})
+                    self.assertIn("dt_chainload_recent.dll", win.chainload_edit.text())
+
+                    def close_preview(dialog):
+                        text = dialog.findChild(QPlainTextEdit)
+                        self.assertTrue(text.isReadOnly())
+                        self.assertIn("27184849 → current build 27267753", text.toPlainText())
+                        self.assertIn("recent addition", text.toPlainText())
+                        self.assertIn("Reduced selection · older", text.toPlainText())
+                        return dialog.DialogCode.Rejected
+
+                    with patch.object(ui.QDialog, "exec", close_preview):
+                        win.loadout_btn.click()
+                    self.assertEqual({mod.id for mod in win.enabled_mods()}, {"recent", "unapplied"})
+                    self.assertEqual(core.load_overlay_order(data), ["unapplied"])
+
+                    def stage_preview(dialog):
+                        stage = next(btn for btn in dialog.findChildren(QPushButton) if btn.text() == "Stage Without Recent Mods")
+                        self.assertTrue(stage.isEnabled())
+                        stage.click()
+                        return dialog.result()
+
+                    def change_before_stage(dialog):
+                        changed = json.loads(game_before[receipt.name])
+                        changed["recently_added_mods"] = ["older", "recent"]
+                        receipt.write_text(json.dumps(changed), encoding="utf-8")
+                        return stage_preview(dialog)
+
+                    with patch.object(ui.QDialog, "exec", change_before_stage):
+                        win.health_action_buttons["game_build_changed"].click()
+                    self.assertIn("The loadout changed", win.status.text())
+                    self.assertEqual({mod.id for mod in win.enabled_mods()}, {"recent", "unapplied"})
+                    receipt.write_bytes(game_before[receipt.name])
+
+                    with patch.object(ui.QDialog, "exec", stage_preview):
+                        win.health_action_buttons["game_build_changed"].click()
+                    win.refresh_state()
+                    win.reload_mods(restore_ingame=True)
+                    self.assertEqual([mod.id for mod in win.enabled_mods()], ["older"])
+                    self.assertEqual(win.profile_combo.currentText(), ui.DEFAULT_PROFILE_LABEL)
+                    self.assertEqual(win.profile_edit.text(), str(profile))
+                    self.assertEqual(win.chainload_edit.text(), "")
+                    self.assertEqual(win.chainload_iso_edit.text(), "")
+                    self.assertEqual(core.load_overlay_order(data), [])
+                    self.assertEqual(core.load_profiles(data), saved_profiles)
+                    self.assertEqual({path.name: path.read_bytes() for path in game.iterdir() if path.is_file()}, game_before)
+                    apply.assert_not_called()
                 finally:
                     win.close()
 
@@ -1708,6 +1808,59 @@ class TestTkUI(unittest.TestCase):
                     app.on_apply()
                     self.assertEqual(deploy.call_args.args[1], [current])
                     self.assertEqual(deploy.call_args.kwargs["omitted_mod_ids"], {"old"})
+
+    def test_tk_reviews_and_stages_empty_last_applied_loadout(self):
+        import tkinter as tk
+        from tkinter import ttk
+        import ui_tk
+
+        try:
+            window = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        with tempfile.TemporaryDirectory() as td:
+            kit, game, profile, data, digest = _make_loadout_recovery_fixture(Path(td))
+            receipt = game / core.STATE_FILENAME
+            last_apply = json.loads(receipt.read_bytes())
+            last_apply["recently_added_mods"] = ["older", "recent"]
+            receipt.write_text(json.dumps(last_apply), encoding="utf-8")
+            game_before = {path.name: path.read_bytes() for path in game.iterdir() if path.is_file()}
+            with patch.dict(core.KNOWN_STOCK_BUILDS, {digest: ("27267753", core.STOCK_MANIFEST)}), \
+                 patch("steam.discover_profile_dirs", return_value=[profile]), \
+                 patch("steam.discover", return_value=[game]), patch.object(ui_tk, "deploy_to_steam") as apply:
+                app = ui_tk.TkLoaderApp(window, kit, data, LOADER_DIR)
+                app.refresh_state()
+                app.refresh_profiles(select_name="Saved Choices")
+                self.assertEqual({mod.id for mod in app.enabled_mods()}, {"recent", "unapplied"})
+                self.assertIn("dt_chainload_recent.dll", app.chainload_var.get())
+
+                def select(dialog, choice):
+                    descendants = [item for frame in dialog.winfo_children() for item in frame.winfo_children()]
+                    text = next(item for item in descendants if isinstance(item, tk.Text))
+                    self.assertEqual(str(text["state"]), "disabled")
+                    self.assertIn("Reduced selection · none", text.get("1.0", "end"))
+                    button = next(item for item in descendants if isinstance(item, ttk.Button) and item["text"] == choice)
+                    button.invoke()
+
+                with patch.object(window, "wait_window", side_effect=lambda dialog: select(dialog, "Close")):
+                    app.loadout_btn.invoke()
+                self.assertEqual({mod.id for mod in app.enabled_mods()}, {"recent", "unapplied"})
+                self.assertEqual(core.load_overlay_order(data), ["unapplied"])
+
+                with patch.object(window, "wait_window", side_effect=lambda dialog: select(dialog, "Stage Without Recent Mods")):
+                    app.health_action_buttons["game_build_changed"].invoke()
+                app.refresh_state()
+                app.reload_mods(restore_ingame=True)
+                self.assertEqual(app.enabled_mods(), [])
+                self.assertEqual(app.profile_var.get(), ui_tk.DEFAULT_PROFILE_LABEL)
+                self.assertEqual(app.profile_dir_var.get(), str(profile))
+                self.assertEqual(app.chainload_var.get(), "")
+                self.assertEqual(app.chainload_iso_var.get(), "")
+                self.assertEqual(core.load_overlay_order(data), [])
+                self.assertEqual({path.name: path.read_bytes() for path in game.iterdir() if path.is_file()}, game_before)
+                apply.assert_not_called()
 
     def test_tk_archive_and_restore_library_versions(self):
         import tkinter as tk

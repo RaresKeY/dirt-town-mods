@@ -2268,6 +2268,12 @@ class TkLoaderApp:
             padx=6, pady=1, cursor="hand2", command=self.on_check_compatibility,
         )
         self.compatibility_btn.pack(side="right", padx=(0, 6))
+        self.loadout_btn = tk.Button(
+            install_hdr, text="Loadout…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=6, pady=1, cursor="hand2", command=self.on_review_loadout,
+        )
+        self.loadout_btn.pack(side="right", padx=(0, 6))
 
         # Contextual Health & Migration Banner (packed before _form_frame when issues exist)
         self.health_frame = tk.Frame(
@@ -3081,7 +3087,7 @@ class TkLoaderApp:
             banner_bg, banner_bd = "#1c2227", "#303d47"
         self.health_frame.configure(bg=banner_bg, highlightbackground=banner_bd)
 
-        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm", "refused_saves"}
+        primary_codes = {"modified_exe", "unknown_build", "foreign_version_dll", "coexisting_winmm", "refused_saves", "game_build_changed"}
         primary_issues = [i for i in st.health_issues if i.code in primary_codes or i.severity in ("error", "warn")]
         minor_info = [i for i in st.health_issues if i not in primary_issues]
 
@@ -3132,6 +3138,14 @@ class TkLoaderApp:
                     font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#525252", highlightthickness=1,
                     padx=8, pady=2, cursor="hand2",
                     command=lambda: self.on_manage_saves(focus_game_backups=True),
+                )
+                btn.pack(side="right", anchor="center", padx=(8, 0))
+                self.health_action_buttons[issue.code] = btn
+            elif issue.code == "game_build_changed":
+                btn = tk.Button(
+                    row, text="Review Loadout…", bg="#2c2c2c", fg=FG, activebackground="#383838", activeforeground=FG,
+                    font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground="#525252", highlightthickness=1,
+                    padx=8, pady=2, cursor="hand2", command=self.on_review_loadout,
                 )
                 btn.pack(side="right", anchor="center", padx=(8, 0))
                 self.health_action_buttons[issue.code] = btn
@@ -3677,11 +3691,11 @@ class TkLoaderApp:
                 self._updating_profile_var = False
         self._set_profile_row_visible(needs_profile or self._advanced_expanded)
 
-        if st.chainload_dlls and not self.chainload_var.get().strip():
+        if st.chainload_dlls and not self.chainload_var.get().strip() and "chainload" not in self.prefs:
             self.chainload_var.set(", ".join(st.chainload_dlls))
             if not self._advanced_expanded:
                 self._toggle_advanced_section()
-        if st.chainload_mods_dirs and not self.chainload_iso_var.get().strip():
+        if st.chainload_mods_dirs and not self.chainload_iso_var.get().strip() and "chainload_mods_dirs" not in self.prefs:
             self.chainload_iso_var.set(format_chainload_mods_dir_csv(st.chainload_mods_dirs))
             if not self._advanced_expanded:
                 self._toggle_advanced_section()
@@ -3736,6 +3750,7 @@ class TkLoaderApp:
         self.apply_switch_saves_btn.configure(state="normal" if has_game else "disabled")
         self.diag_btn.configure(state="normal" if has_game else "disabled")
         self.compatibility_btn.configure(state="normal" if has_game else "disabled")
+        self.loadout_btn.configure(state="normal" if has_game else "disabled")
         if not has_game:
             self._inspect_in_flight = False
             self._initial_refresh_pending = False
@@ -4584,6 +4599,102 @@ class TkLoaderApp:
         finally:
             if poll_id is not None and not self._closing:
                 self.root.after_cancel(poll_id)
+
+    def _confirm_loadout_recovery(self, report: str, can_stage: bool) -> bool:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Review Last Applied Loadout")
+        dialog.geometry("660x440")
+        dialog.minsize(420, 260)
+        dialog.transient(self.root)
+        dialog.configure(bg=BG, padx=14, pady=12)
+        content = tk.Frame(dialog, bg=BG)
+        content.pack(fill="both", expand=True)
+        details = tk.Text(
+            content, name="loadout_report", wrap="word", bg=FIELD, fg=FG, font=(UI_FONT, 9),
+            highlightthickness=1, highlightbackground=BORDER, relief="flat", padx=8, pady=6,
+        )
+        scroll = ttk.Scrollbar(content, orient="vertical", command=details.yview)
+        details.configure(yscrollcommand=scroll.set)
+        details.insert("1.0", report)
+        details.configure(state="disabled")
+        scroll.pack(side="right", fill="y")
+        details.pack(side="left", fill="both", expand=True)
+
+        confirmed = False
+
+        def confirm() -> None:
+            nonlocal confirmed
+            confirmed = True
+            dialog.destroy()
+
+        footer = tk.Frame(dialog, bg=BG)
+        footer.pack(fill="x", pady=(8, 0))
+        stage = ttk.Button(footer, text="Stage Without Recent Mods", command=confirm)
+        if not can_stage:
+            stage.configure(state="disabled")
+        stage.pack(side="right")
+        close = ttk.Button(footer, text="Close", command=dialog.destroy)
+        close.pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        close.focus_set()
+        self.root.wait_window(dialog)
+        return confirmed
+
+    def on_review_loadout(self) -> None:
+        game = self._active_game_dir()
+        if game is None:
+            return
+        try:
+            game = game.resolve()
+
+            def inspect() -> tuple[core.LoadoutRecoveryPreview, list[ModPackage]]:
+                mods = discover_mods(self.kit_dir, self.data_dir)
+                profile_text = self.profile_dir_var.get().strip()
+                preview = core.inspect_loadout_recovery(
+                    game, mods, self.loader_dir, data_dir=self.data_dir,
+                    profile_dir=Path(profile_text) if profile_text else None,
+                )
+                return preview, mods
+
+            preview, _ = inspect()
+            if not self._confirm_loadout_recovery(core.format_loadout_recovery(preview), preview.can_stage):
+                return
+            active_game = self._active_game_dir()
+            current, mods = inspect()
+            if active_game is None or active_game.resolve() != game or not current.can_stage or current != preview:
+                self._set_status_msg("The loadout changed. Reopen Loadout to review the updated plan.", "warning")
+                return
+
+            self.overlay_order = save_overlay_order(self.data_dir, current.overlay_order)
+            kept = set(current.safe_ids)
+            stamp = library.deployment_selection_stamp(game)
+            for mod in mods:
+                self.prefs[f"enabled:{mod.id}"] = mod.id in kept
+                self.prefs[f"library_restore_stamp:{mod.id}"] = stamp
+            chain_text = ", ".join(current.chainload_dlls)
+            iso_text = format_chainload_mods_dir_csv(current.chainload_mods_dirs)
+            self.chainload_var.set(chain_text)
+            self.chainload_iso_var.set(iso_text)
+            self.prefs["chainload"] = chain_text
+            self.prefs["chainload_mods_dirs"] = iso_text
+            if current.profile_dir is not None:
+                profile_text = str(current.profile_dir)
+                self._updating_profile_var = True
+                try:
+                    self.profile_dir_var.set(profile_text)
+                finally:
+                    self._updating_profile_var = False
+                self.prefs["profile_dir"] = profile_text
+            if (chain_text or iso_text) and not self._advanced_expanded:
+                self._toggle_advanced_section()
+            self._save_prefs()
+            self.profile_var.set(DEFAULT_PROFILE_LABEL)
+            self.delete_profile_btn.configure(state="disabled")
+            self.reload_mods(select_id=self._selected_mod_id)
+            self._set_status_msg(f"Staged {len(kept)} mod(s). Use Apply to Steam when ready.", "ok")
+        except (OSError, ValueError) as err:
+            self._set_status_msg(f"Loadout review failed: {err}", "error")
 
     def on_check_compatibility(self) -> None:
         try:
