@@ -67,7 +67,7 @@ VEHICLE_SIDECAR_RE = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 _SAFE_BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$")
+_SAFE_SAVE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}\.save$", re.ASCII | re.IGNORECASE)
 _MAP_EDIT_BACKUP_RE = re.compile(r"[0-9]{8}-[0-9]{6}-site-edits-[a-z0-9_-]+")
 _MAP_EDIT_META_NAME = "map-edits.json"
 _REFUSED_LOG_RE = re.compile(

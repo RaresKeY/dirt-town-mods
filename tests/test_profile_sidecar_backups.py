@@ -124,6 +124,52 @@ class ProfileSidecarBackupTests(unittest.TestCase):
         self.assertEqual(primary.read_bytes(), b"current VF primary")
         self.assertEqual(recovery.read_bytes(), b"newer VF recovery")
 
+    def test_snapshot_round_trip_keeps_mixed_case_save_filenames(self) -> None:
+        save = _write(self.profile, "saves/Valley.SAVE", b"old valley")
+        mixed = _write(self.profile, "saves/Quarry.SaVe", b"old quarry")
+        marker = _write(self.profile, "saves/steam_autocloud.vdf", b"cloud marker")
+        sidecar = _write(self.profile, "dt_vf_aabb1122.vfsave", b"old vehicles")
+        backup = saves.create_save_backup(self.profile)
+        assert backup is not None
+        expected_names = {save.name, mixed.name}
+        self.assertEqual(backup.save_count, len(expected_names))
+        self.assertEqual({file.name for file in (backup.path / "saves").iterdir()}, expected_names)
+
+        for all_sidecars in (False, True):
+            with self.subTest(all_sidecars=all_sidecars):
+                save.write_bytes(b"new valley")
+                mixed.write_bytes(b"new quarry")
+                sidecar.write_bytes(b"new vehicles")
+                result = saves.restore_loader_backup(
+                    self.profile, backup.backup_id, restore_vehicle_sidecars=all_sidecars, check_running=False,
+                )
+                self.assertEqual(set(result["restored_saves"]), expected_names)
+                self.assertEqual({file.name for file in save.parent.iterdir()}, expected_names | {marker.name})
+                self.assertEqual(save.read_bytes(), b"old valley")
+                self.assertEqual(mixed.read_bytes(), b"old quarry")
+                self.assertEqual(marker.read_bytes(), b"cloud marker")
+                self.assertEqual(sidecar.read_bytes(), b"old vehicles" if all_sidecars else b"new vehicles")
+                safety = self.profile / saves.SAVE_BACKUP_DIR_NAME / result["pre_restore_backup_id"] / "saves"
+                self.assertEqual((safety / save.name).read_bytes(), b"new valley")
+                self.assertEqual((safety / mixed.name).read_bytes(), b"new quarry")
+
+    def test_restore_rejects_archive_save_names_that_only_differ_in_case(self) -> None:
+        save = _write(self.profile, "saves/valley.save", b"archived valley")
+        backup = saves.create_save_backup(self.profile)
+        assert backup is not None
+        archive_saves = backup.path / "saves"
+        _write(archive_saves, "Valley.SAVE", b"conflicting archive member")
+        if len(list(archive_saves.iterdir())) < 2:
+            self.skipTest("This filesystem cannot store two names that only differ in case")
+        save.write_bytes(b"current valley")
+
+        with self.assertRaisesRegex(ValueError, "Backup filenames collide by case"):
+            saves.restore_loader_backup(
+                self.profile, backup.backup_id, restore_vehicle_sidecars=True, check_running=False,
+            )
+        self.assertEqual(save.read_bytes(), b"current valley")
+        self.assertEqual(saves.list_loader_backups(self.profile), [backup])
+
     def test_existing_linked_sidecar_and_profile_are_ignored(self) -> None:
         outside = _write(self.settings / "202", "dt_qh400_aabb1122.qhsave", b"other account")
         alias = self.settings / "303"

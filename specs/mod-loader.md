@@ -726,7 +726,9 @@ sidecar files in place. A later snapshot records them in the active mode.
 
 Ordinary loader backups also capture these account-local sidecars and
 verify each copy by SHA-256. A profile with only sidecars can have a
-manual or rolling backup. In **Saves & Backups…**, opt in to restoring
+manual or rolling backup. Loader snapshots preserve the spelling of each save
+filename, including uppercase letters in the `.save` extension.
+In **Saves & Backups…**, opt in to restoring
 vehicle sidecars and recovery copies, or use
 `saves restore --backup <id> --with-vehicle-sidecars`. The loader checks
 the archived bytes and pins a backup of the current profile first. For
