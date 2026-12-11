@@ -343,14 +343,14 @@ tab shows the host's DLL load result after launch.
 · [Removal and troubleshooting](../README.md#verifying--troubleshooting-chainloading)
 [Nexus discussion](https://www.nexusmods.com/dirttown/mods/156?tab=posts)
 
-- [ ] **Keep manual selections separate from deployed chainload aliases.**
-  Qt and Tk copy the effective Apply result into the editable Advanced list.
-  With the synthetic deployment fixture, applying a managed proxy, then
-  unchecking it and applying with that stale explicit list deletes the DLL
-  while leaving its alias enabled in `dt_mods.toml`. A further Apply fails
-  with `Plugin DLL not found`. Cover uncheck and library removal, followed
-  by Apply, restart, and reapply in both UIs. Keep explicit user entries,
-  profiles, presets, and deployment rollback working.
+- [x] **Keep manual selections separate from deployed chainload aliases.**
+  Qt and Tk save **Manual chainload** with the user's Advanced entries.
+  Deployed aliases and the effective isolation settings appear in the
+  deployment log. Both offscreen fixtures applied a managed proxy, then
+  removed it by unchecking or archiving, restarted the loader, and applied
+  again with the manual entries intact. Older saved text stays available for
+  editing. Apply checks receipt-owned aliases and explains how to resolve
+  one that belongs to a proxy the player has deselected.
 - [ ] **Expose disable, remove, and restore for each chainload source.**
   Show which DLL came from the library, was entered manually, or was
   auto-preserved from the root. Show which proxy will own `version.dll` and
