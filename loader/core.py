@@ -6810,6 +6810,26 @@ def _resolve_deployment_profile(game: Path, supplied: Path, *, explicit: bool) -
     return validate_offline_profile(game, candidate)
 
 
+def resolve_save_operation_profile(game_dir: Path | None, profile_dir: Path | None) -> Path:
+    """Resolve an explicit profile or a single discovered profile for the selected game."""
+    game = game_dir.expanduser().resolve() if game_dir is not None else None
+    explicit = profile_dir is not None
+    if profile_dir is None:
+        if game is None:
+            raise ValueError("Select the Dirt Town game folder or choose a profile under Advanced.")
+        profiles = steam.discover_profile_dirs(game)
+        if not profiles:
+            raise ValueError("No Dirt Town profile was found. Launch the game once or choose a profile under Advanced.")
+        if len(profiles) > 1:
+            raise ValueError("Multiple Dirt Town profiles were found. Choose a profile under Advanced.")
+        profile_dir = profiles[0]
+
+    profile = profile_dir.expanduser()
+    if not saves._is_plain_directory(profile):
+        raise ValueError("Choose an existing, regular Dirt Town profile folder under Advanced.")
+    return _resolve_deployment_profile(game, profile, explicit=explicit) if game is not None else profile.resolve()
+
+
 def require_steam_launch_ready(
     game_dir: Path | None, data_dir: Path, profile_dir: Path | None,
 ) -> None:
@@ -6822,18 +6842,8 @@ def require_steam_launch_ready(
     if not data.is_relative_to(game) and not game.is_relative_to(data):
         _check_no_pending_apply(data, game)
 
-    explicit = profile_dir is not None
-    if profile_dir is None:
-        profiles = steam.discover_profile_dirs(game)
-        if len(profiles) != 1:
-            return
-        profile_dir = profiles[0]
-
-    profile = profile_dir.expanduser()
-    if not saves._is_plain_directory(profile):
-        return
     try:
-        profile = _resolve_deployment_profile(game, profile, explicit=explicit)
+        profile = resolve_save_operation_profile(game, profile_dir)
     except ValueError:
         return
     saves.require_no_pending_loader_restore(profile)

@@ -211,6 +211,9 @@ releases.
   with restoration disabled. Restore checks the header under the save-operation
   lock before taking a snapshot, then checks the staged copy before replacing
   the active save. Header checks leave gameplay and loadout compatibility open.
+  **Saves & Backups…** uses the explicitly selected profile or the sole profile
+  discovered for the selected game. The loader asks for a profile selection if
+  the specified directory is unavailable or discovery finds multiple profiles.
 - **Diagnostics privacy invariant**: `game_and_mods.json` records strictly numeric/boolean `save_summary` counts only — save files, backup trees, profile paths, and Steam IDs are never bundled.
 
 ### 10. Third-Party DLL Trust Confirmation & Shared Preferences

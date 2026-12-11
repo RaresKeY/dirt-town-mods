@@ -88,6 +88,7 @@ from core import (
     record_acknowledged_dlls,
     require_steam_launch_ready,
     reset_trust_prefs,
+    resolve_save_operation_profile,
     restore_game_backup,
     restore_loader_backup,
     save_overlay_order,
@@ -5377,14 +5378,9 @@ class TkLoaderApp:
         dialog.grab_set()
         self.root.wait_window(dialog)
 
-    def create_saves_dialog(self, *, focus_game_backups: bool = False) -> TkSavesBackupsDialog | None:
-        prof = self._active_profile_dir()
-        if prof is None:
-            discovered = steam.discover_profile_dirs(self._active_game_dir())
-            if discovered:
-                prof = discovered[0]
-        if prof is None:
-            return None
+    def create_saves_dialog(self, *, focus_game_backups: bool = False) -> TkSavesBackupsDialog:
+        game = self._active_game_dir()
+        profile = resolve_save_operation_profile(game, self._typed_profile_dir())
 
         def _after_action(msg: str) -> None:
             self.append_log(msg)
@@ -5393,19 +5389,17 @@ class TkLoaderApp:
 
         return TkSavesBackupsDialog(
             self.root,
-            self._active_game_dir(),
-            prof,
+            game,
+            profile,
             focus_game_backups=focus_game_backups,
             on_action=_after_action,
         )
 
     def on_manage_saves(self, *, focus_game_backups: bool = False) -> None:
-        dlg = self.create_saves_dialog(focus_game_backups=focus_game_backups)
-        if dlg is None:
-            self._set_status_msg(
-                "No Dirt Town profile folder detected yet — launch Dirt Town once or set Profile folder under Advanced.",
-                "warning",
-            )
+        try:
+            dlg = self.create_saves_dialog(focus_game_backups=focus_game_backups)
+        except (OSError, ValueError) as error:
+            self._set_status_msg(str(error), "warning")
             return
         dlg.win.grab_set()
         self.root.wait_window(dlg.win)
