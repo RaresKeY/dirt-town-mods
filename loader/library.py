@@ -401,7 +401,14 @@ def copy_archives_from_kit(source_kit: Path, data_dir: Path) -> ArchiveCopyResul
                 except (KeyError, TypeError, AttributeError, RecursionError) as error:
                     raise ValueError(f"Invalid archived package: {source}: {error}") from error
                 _sync_directory(group)
-                moves.append((group, archive / f"{_KIT_ARCHIVE_COPY_PREFIX}{digest}"))
+                name = f"{_KIT_ARCHIVE_COPY_PREFIX}{digest}"
+                target = archive / name
+                suffix = 2
+                # Restoring a package can leave its original archive group behind.
+                while os.path.lexists(target):
+                    target = archive / f"{name}-{suffix}"
+                    suffix += 1
+                moves.append((group, target))
             with _move_all(moves):
                 _sync_directory(archive)
         return ArchiveCopyResult(len(additions), len(sources) - len(additions))

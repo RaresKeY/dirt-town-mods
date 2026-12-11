@@ -90,6 +90,41 @@ class KitArchiveCopyTests(unittest.TestCase):
         copied = next(item for item in archived if item.source == "Previous Kit")
         self.assertEqual(package_tree_sha256(copied.mod.root_dir), package_tree_sha256(changed))
 
+    def test_can_carry_after_restoring_the_previous_copy(self) -> None:
+        first = self._archived("first")
+        first_digest = package_tree_sha256(first)
+        self.assertEqual(self._copy(), library.ArchiveCopyResult(1, 0))
+        archived, = library.list_archived(self.kit, self.data)
+        restored = library.restore_archived(self.kit, self.data, archived)
+        self.assertEqual(library.list_archived(self.kit, self.data), [])
+
+        second = self._archived("second", b"value = 2\n")
+        second_digest = package_tree_sha256(second)
+        self.assertEqual(self._copy(), library.ArchiveCopyResult(2, 0))
+        self.assertEqual(self._copy(), library.ArchiveCopyResult(0, 2))
+        copies = library.list_archived(self.kit, self.data)
+        self.assertCountEqual(
+            [(entry.source, package_tree_sha256(entry.mod.root_dir)) for entry in copies],
+            [("Previous Kit", first_digest), ("Previous Kit", second_digest)],
+        )
+        self.assertEqual(package_tree_sha256(restored.root_dir), first_digest)
+        self.assertEqual(package_tree_sha256(first), first_digest)
+        self.assertEqual(package_tree_sha256(second), second_digest)
+
+    def test_preserves_other_files_in_an_occupied_copy_group(self) -> None:
+        self._archived("first")
+        self.assertEqual(self._copy(), library.ArchiveCopyResult(1, 0))
+        archived, = library.list_archived(self.kit, self.data)
+        note = archived.mod.root_dir.parent / "player.txt"
+        note.write_bytes(b"keep these notes")
+        library.restore_archived(self.kit, self.data, archived)
+
+        self.assertEqual(self._copy(), library.ArchiveCopyResult(1, 0))
+        self.assertEqual(self._copy(), library.ArchiveCopyResult(0, 1))
+        copied, = library.list_archived(self.kit, self.data)
+        self.assertNotEqual(copied.mod.root_dir.parent, note.parent)
+        self.assertEqual(note.read_bytes(), b"keep these notes")
+
     def test_failed_second_promotion_rolls_back_the_batch(self) -> None:
         self._archived("first")
         self._archived("second", b"value = 2\n")

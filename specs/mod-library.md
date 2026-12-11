@@ -45,6 +45,8 @@ mod ID and version remain distinct when their files differ. The copy leaves
 the old kit and source files intact. The new copies appear in **Archived
 Mods** under **Previous Kit** and restore into the imported library. The
 active kit, selected mods, and saved profiles are preserved during the copy.
+Copying again after a restore can add a fresh archived copy while keeping
+the restored mod in the imported library.
 
 Linux and Windows Python under Proton passed the same-data upgrade, repeat
 copy, preserved pin, restore, and failed-promotion rollback fixtures. Both
