@@ -671,6 +671,7 @@ class QtSavesUiTests(unittest.TestCase):
             (prof / "backup" / "flower_hill-20261209-120000.save").write_bytes(
                 make_digsaveg("sites/flower_hill/flower_hill.toml", 0x550CFE12E06BF614, payload=b"GAME_BKP")
             )
+            (prof / "backup" / "flower_hill-20261209-110000.save").write_bytes(b"truncated")
             (prof / "log" / "run.20261209-120000.1.log").write_text(
                 "save: refused, set saves/flower_hill.save aside as backup/flower_hill-20261209-120000.save\n",
                 encoding="utf-8",
@@ -688,6 +689,11 @@ class QtSavesUiTests(unittest.TestCase):
                 assert dlg is not None
                 self.assertFalse(dlg.refused_lbl.isHidden())
                 self.assertEqual(dlg._mode, "game")
+                self.assertIn("Unreadable save header", dlg.list_widget.item(1).text())
+                dlg.list_widget.setCurrentRow(1)
+                self.assertFalse(dlg.restore_btn.isEnabled())
+                dlg.list_widget.setCurrentRow(0)
+                self.assertTrue(dlg.restore_btn.isEnabled())
 
                 dlg.on_backup_now()
                 self.assertEqual(dlg._mode, "loader")
@@ -735,6 +741,7 @@ class TkSavesUiTests(unittest.TestCase):
             (prof / "backup" / "flower_hill-20261209-120000.save").write_bytes(
                 make_digsaveg("sites/flower_hill/flower_hill.toml", 0x550CFE12E06BF614, payload=b"GAME_BKP")
             )
+            (prof / "backup" / "flower_hill-20261209-110000.save").write_bytes(b"truncated")
             (prof / "log" / "run.20261209-120000.1.log").write_text(
                 "save: refused, set saves/flower_hill.save aside as backup/flower_hill-20261209-120000.save\n",
                 encoding="utf-8",
@@ -754,6 +761,15 @@ class TkSavesUiTests(unittest.TestCase):
                     self.assertIsNotNone(dlg)
                     assert dlg is not None
                     self.assertEqual(dlg._mode, "game")
+                    self.assertIn("Unreadable save header", dlg.listbox.get(1))
+                    dlg.listbox.selection_clear(0, "end")
+                    dlg.listbox.selection_set(1)
+                    dlg._sync_restore_enabled()
+                    self.assertEqual(str(dlg.restore_btn.cget("state")), "disabled")
+                    dlg.listbox.selection_clear(0, "end")
+                    dlg.listbox.selection_set(0)
+                    dlg._sync_restore_enabled()
+                    self.assertEqual(str(dlg.restore_btn.cget("state")), "normal")
 
                     dlg.on_backup_now()
                     self.assertEqual(dlg._mode, "loader")
