@@ -245,6 +245,14 @@ def _serialize_json_item(value: Any) -> Any:
     return value
 
 
+def _print_console_report(report: str) -> None:
+    # A redirected Windows console can use a legacy code page even in the portable loader.
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding:
+        report = report.replace("→", "->").encode(encoding, errors="replace").decode(encoding)
+    print(report)
+
+
 def _pack_inspection_to_dict(insp: Any) -> dict[str, Any]:
     mods_payload = []
     for mi in insp.mods:
@@ -681,6 +689,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_updates.add_argument("source", type=Path, nargs="?", help="Bundle ZIP, mod ZIP, or folder (defaults to Downloads)")
     p_updates.add_argument("--game", type=Path, help="Optional Dirt Town folder for build compatibility")
 
+    p_loadout = sub.add_parser("preview-loadout", help="Review the last applied loadout after a game update")
+    p_loadout.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
+    p_loadout.add_argument("--profile-dir", type=Path, help="Dirt Town profile to inspect")
+    p_loadout.add_argument("--json", action="store_true", help="Print the loadout preview as JSON")
+
     p_inst = sub.add_parser("apply", aliases=["install"], help="Deploy runtime host and selected mods to Steam")
     p_inst.add_argument("--game", type=Path, required=True, help="Steam Dirt Town folder")
     p_inst.add_argument("--profile-dir", type=Path, help="Override Dirt Town user profile directory (<AppData>/Dirt Town/<account_id>)")
@@ -705,6 +718,10 @@ def build_parser() -> argparse.ArgumentParser:
     apply_mode = p_inst.add_mutually_exclusive_group()
     apply_mode.add_argument("--preview", action="store_true", help="Report build compatibility without deploying")
     apply_mode.add_argument("--compatible-only", action="store_true", help="Omit incompatible mods and their dependents from this Apply")
+    p_inst.add_argument(
+        "--without-recent", action="store_true",
+        help="After a game update, use the recorded loadout without its recently added or incompatible mods",
+    )
 
     p_recover = sub.add_parser(
         "recover-apply",
@@ -1009,37 +1026,62 @@ def main(argv: Sequence[str] | None = None) -> int:
             from updates import default_downloads_dir, preview_updates
 
             report = preview_updates(args.source or default_downloads_dir(), kit_dir, data_dir, LOADER_DIR, args.game)
-            # A redirected Windows console can use a legacy code page even in the portable loader.
-            encoding = getattr(sys.stdout, "encoding", None)
-            if encoding:
-                report = report.replace("→", "->").encode(encoding, errors="replace").decode(encoding)
-            print(report)
+            _print_console_report(report)
+        elif args.command == "preview-loadout":
+            from core import format_loadout_recovery, inspect_loadout_recovery
+
+            mods = discover_mods(kit_dir, data_dir)
+            plan = inspect_loadout_recovery(args.game, mods, LOADER_DIR, data_dir=data_dir, profile_dir=args.profile_dir)
+            if args.json:
+                print(json.dumps({**_serialize_json_item(plan), "can_stage": plan.can_stage}, indent=2))
+            else:
+                _print_console_report(format_loadout_recovery(plan))
         elif args.command in ("apply", "install"):
             if args.preview and args.switch_saves:
                 raise ValueError("Use --preview or --switch-saves.")
+            if args.without_recent and (args.mod or args.order or args.chainload or args.chainload_mods_dir):
+                raise ValueError("--without-recent uses the recorded selections. Omit --mod, --order, --chainload, and --chainload-mods-dir.")
             mods = discover_mods(kit_dir, data_dir)
-            if args.mod:
-                chosen = select_mods(mods, args.mod)
-            else:
-                chosen = _default_enabled_mods(mods, kit_dir)
+            profile_dir = args.profile_dir
+            chainload_dlls = args.chainload
+            chainload_mods_dirs = args.chainload_mods_dir or None
             omitted: set[str] = set()
-            if args.preview or args.compatible_only:
-                label, report = inspect_mod_build_compatibility(args.game, chosen, LOADER_DIR)
-                print(format_mod_build_compatibility(label, report))
+            if args.without_recent:
+                from core import format_loadout_recovery, inspect_loadout_recovery
+
+                plan = inspect_loadout_recovery(args.game, mods, LOADER_DIR, data_dir=data_dir, profile_dir=profile_dir)
                 if args.preview:
+                    _print_console_report(format_loadout_recovery(plan))
                     return 0
-                chosen, omitted = compatible_mod_subset(chosen, report, has_chainloads=bool(args.chainload))
+                if not plan.can_stage:
+                    detail = " ".join(plan.blockers) or "No suitable recovery loadout was recorded for this game update."
+                    raise ValueError(f"Cannot apply without recent mods. {detail}")
+                _print_console_report(format_loadout_recovery(plan))
+                chosen = select_mods(mods, list(plan.safe_ids))
+                omitted = set(plan.omitted_ids)
+                eff_order = list(plan.overlay_order)
+                chainload_dlls = plan.chainload_dlls
+                chainload_mods_dirs = dict(plan.chainload_mods_dirs)
+                profile_dir = plan.profile_dir
+            else:
+                chosen = select_mods(mods, args.mod) if args.mod else _default_enabled_mods(mods, kit_dir)
+                if args.preview or args.compatible_only:
+                    label, report = inspect_mod_build_compatibility(args.game, chosen, LOADER_DIR)
+                    print(format_mod_build_compatibility(label, report))
+                    if args.preview:
+                        return 0
+                    chosen, omitted = compatible_mod_subset(chosen, report, has_chainloads=bool(chainload_dlls))
+                eff_order = args.order if args.order else (load_overlay_order(data_dir) or None)
             providers = parse_provider_args(args.provider)
             if args.ngx:
                 providers["ngx"] = args.ngx
             if args.fsr:
                 providers["fsr"] = args.fsr
-            eff_order = args.order if args.order else (load_overlay_order(data_dir) or None)
             _print_cli_trust_warnings(
                 collect_untrusted_dll_entries(
                     game_dir=args.game,
                     enabled_mods=chosen,
-                    chainload_dlls=args.chainload,
+                    chainload_dlls=chainload_dlls,
                     preserve_foreign_host=not args.no_preserve_foreign_host,
                     kit_dir=kit_dir,
                     data_dir=data_dir,
@@ -1051,11 +1093,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             state = deploy_to_steam(
                 args.game, chosen, kit_dir, data_dir, LOADER_DIR,
                 provider_paths=providers, verify_depot=not args.skip_depot_verify,
-                chainload_dlls=args.chainload,
-                chainload_mods_dirs=args.chainload_mods_dir or None,
+                chainload_dlls=chainload_dlls,
+                chainload_mods_dirs=chainload_mods_dirs,
                 preserve_foreign_host=not args.no_preserve_foreign_host,
                 overlay_order=eff_order,
-                profile_dir=args.profile_dir,
+                profile_dir=profile_dir,
                 allow_unknown_build_survival=not args.no_survival,
                 backup_saves=not args.no_save_backup,
                 omitted_mod_ids=omitted,
