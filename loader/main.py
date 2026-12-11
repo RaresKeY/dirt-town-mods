@@ -1194,6 +1194,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_save_switch(res)
             if res.get("preserved_site_edits"):
                 print(f"Backed up {len(res['preserved_site_edits'])} player-modified map file(s) before map removal.")
+            for name in res.get("preserved_winmm_companions", ()):
+                print(f"Preserved WinMM companion {name} because its ownership could not be verified.")
             if res.get("vf_sidecar_count"):
                 print(f"Preserved {res['vf_sidecar_count']} Vehicle Framework .vfsave sidecar(s) for future mod reinstalls.")
         elif args.command == "saves":

@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Collection, Iterator, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Sequence
 import zipfile
 
 try:
@@ -5574,6 +5574,89 @@ def _preflight_install_directories(
                 raise ValueError(f"An unmanaged {description} directory already exists at {target}.")
 
 
+def _winmm_companion_path(value: str) -> PurePosixPath:
+    relative = _safe_relpath(value)
+    if relative.as_posix() != value:
+        raise ValueError(f"Noncanonical WinMM companion path: {value!r}")
+    for part in relative.parts:
+        _local_source_name(part)
+    name = relative.name.casefold()
+    if name in _PROTECTED_GAME_FILES or (len(relative.parts) == 1 and name.removesuffix(".tmp") in {
+        WINMM_DLL_NAME, PRESERVED_FOREIGN_HOST_NAME, PRESERVED_FOREIGN_WINMM_NAME,
+        STATE_FILENAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
+        HEAVY_SHADERS_CONFIG_FILENAME, VISUAL_OVERHAUL_CONFIG_FILENAME, FLOWING_WATER_CONFIG_FILENAME,
+        VEHICLE_OPT_CONFIG_FILENAME, LOG_FILENAME, EXE_HASH_CACHE_FILENAME,
+    }):
+        raise ValueError(f"Refusing to deploy companion overwriting protected file: {value}")
+    return relative
+
+
+def _winmm_companion_stat(root: Path, relative: PurePosixPath) -> os.stat_result | None:
+    if not _install_directory_exists(root, relative.parent):
+        return None
+    path = root / relative
+    try:
+        info = _local_source_info(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Expected a regular WinMM companion file at {path}")
+    return info
+
+
+def _recorded_winmm_companion_digests(state: dict[str, Any]) -> dict[str, str]:
+    digests = state.get("winmm_companion_sha256")
+    if not isinstance(digests, dict):
+        return {}
+    return {name: digest for name, digest in digests.items()
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)}
+
+
+def _matches_winmm_companion(
+    path: Path, info: os.stat_result, fingerprint: object, digest: str | None,
+) -> bool:
+    if digest is not None:
+        return sha256_file(path) == digest
+    return (isinstance(fingerprint, list) and len(fingerprint) == 7
+            and isinstance(fingerprint[6], str) and fingerprint[6].startswith("winmm_companion|")
+            and fingerprint[3:6] == [info.st_size, info.st_mtime_ns, info.st_ino])
+
+
+def _should_copy_winmm_companion(
+    game: Path, relative: PurePosixPath, source: Path, fingerprint: object, digest: str | None,
+    *, source_digest: str | None = None,
+) -> bool:
+    installed = _winmm_companion_stat(game, relative)
+    destination = game / relative
+    if installed is None or _matches_winmm_companion(destination, installed, fingerprint, digest):
+        return True
+    if source.stat().st_size == installed.st_size and (source_digest or sha256_file(source)) == sha256_file(destination):
+        return False
+    raise ValueError(f"An unmanaged or changed WinMM companion already exists at {destination}.")
+
+
+def _remove_winmm_companions(
+    game: Path, paths: Iterable[str], fingerprints: dict[str, Any], digests: dict[str, str],
+) -> list[str]:
+    preserved: list[str] = []
+    for name in paths:
+        try:
+            relative = _winmm_companion_path(name)
+            info = _winmm_companion_stat(game, relative)
+            if info is None:
+                continue
+            path = game / relative
+            owned = _matches_winmm_companion(path, info, fingerprints.get(name), digests.get(name))
+        except (OSError, ValueError):
+            preserved.append(name)
+            continue
+        if owned:
+            _deployment_unlink(path)
+        else:
+            preserved.append(name)
+    return preserved
+
+
 def _select_hybrid_official_payloads(
     mod: ModPackage, expected_format: int | None,
 ) -> list[tuple[str, Path, int]]:
@@ -5812,6 +5895,7 @@ def deploy_to_steam(
         prev_proxy_version_dlls: set[str] = set()
         prev_managed_iso_dirs: set[str] = set()
         prev_winmm_files: list[str] = []
+        prev_winmm_digests: dict[str, str] = {}
         prev_overlays: set[str] = set()
         prev_community_mods: set[str] = set()
         prev_official_mods: set[str] = set()
@@ -5839,6 +5923,7 @@ def deploy_to_steam(
                 prev_proxy_version_dlls = {d for d in old.get("managed_proxy_version_dlls", []) if isinstance(d, str)}
                 prev_managed_iso_dirs = {d for d in old.get("managed_isolated_mods_dirs", []) if isinstance(d, str)}
                 prev_winmm_files = [f for f in old.get("managed_winmm_files", []) if isinstance(f, str)]
+                prev_winmm_digests = _recorded_winmm_companion_digests(old)
                 prev_overlays = {o for o in old.get("managed_overlays", []) if isinstance(o, str)}
                 prev_community_mods = {c for c in old.get("managed_community_mods", []) if isinstance(c, str)}
                 prev_official_mods = {o for o in old.get("managed_official_mods", []) if isinstance(o, str)}
@@ -6006,24 +6091,34 @@ def deploy_to_steam(
                     raise ValueError(f"An unmanaged file already occupies {target_name}. Rename the mod ZIP and import it again.")
             proxy_version_payloads.append((target_name, src_dll, p_sha))
 
-        proxy_winmm_payload: tuple[Path, str, list[tuple[PurePosixPath, Path]]] | None = None
+        proxy_winmm_payload: tuple[Path, str, list[tuple[PurePosixPath, Path, object, str | None]]] | None = None
+        desired_winmm_files: set[str] = set()
         if proxy_winmm_mods:
             wmod = proxy_winmm_mods[0]
             w_rel = _safe_relpath(str(wmod.deploy_meta.get("dll_rel", WINMM_DLL_NAME)))
             w_src = wmod.root_dir / w_rel
             verify_win64_dll(w_src)
             w_sha = sha256_file(w_src) if full_verify else cached_sha256_file(w_src, now_ns=now_ns)
-            w_companions: list[tuple[PurePosixPath, Path]] = []
+            w_companions: list[tuple[PurePosixPath, Path, object, str | None]] = []
+            previous_paths = {os.path.normcase(name): name for name in prev_winmm_files}
+            desired_winmm_files.add(WINMM_DLL_NAME)
             for comp_str in wmod.deploy_meta.get("companion_files", []):
-                c_rel = _safe_relpath(str(comp_str))
-                if c_rel.name.lower() in _PROTECTED_GAME_FILES:
-                    raise ValueError(f"Refusing to deploy companion overwriting protected file: {comp_str}")
+                c_rel = _winmm_companion_path(str(comp_str))
+                target_key = os.path.normcase(c_rel.as_posix())
+                if target_key in desired_winmm_files:
+                    raise ValueError(f"Multiple WinMM companion files target {c_rel}")
+                desired_winmm_files.add(target_key)
                 c_src = wmod.root_dir / c_rel
-                if not c_src.is_file() or c_src.is_symlink() or not c_src.resolve().is_relative_to(wmod.root_dir.resolve()):
+                source = _winmm_companion_stat(wmod.root_dir, c_rel)
+                if source is None:
                     raise ValueError(f"Missing or unsafe winmm companion file in {wmod.id}: {comp_str}")
                 if c_rel.suffix.lower() == ".dll":
                     verify_win64_dll(c_src)
-                w_companions.append((c_rel, c_src))
+                previous = previous_paths.get(target_key)
+                fingerprint = prev_deployed_fps.get(previous) if previous is not None else None
+                digest = prev_winmm_digests.get(previous) if previous is not None else None
+                _should_copy_winmm_companion(game_dir, c_rel, c_src, fingerprint, digest)
+                w_companions.append((c_rel, c_src, fingerprint, digest))
             proxy_winmm_payload = (w_src, w_sha, w_companions)
 
         for cmod in community_mods:
@@ -6555,6 +6650,7 @@ def deploy_to_steam(
 
         # 3. Deploy proxy_winmm DLL + tracked companion files and clean stale ones.
         new_winmm_files: list[str] = []
+        new_winmm_digests: dict[str, str] = {}
         if proxy_winmm_payload is not None:
             w_src, w_sha, w_companions = proxy_winmm_payload
             existing_winmm = game_dir / WINMM_DLL_NAME
@@ -6582,29 +6678,36 @@ def deploy_to_steam(
                 tag="proxy_winmm",
             )
             new_winmm_files.append(WINMM_DLL_NAME)
-            for c_rel, c_src in w_companions:
+            for c_rel, c_src, fingerprint, previous_digest in w_companions:
+                payload_digest = sha256_file(c_src)
+                if not _should_copy_winmm_companion(
+                    game_dir, c_rel, c_src, fingerprint, previous_digest, source_digest=payload_digest,
+                ):
+                    continue
                 c_dst = game_dir / c_rel
-                _copy_file_incremental(
+                name = c_rel.as_posix()
+                copied = _copy_file_incremental(
                     c_src,
                     c_dst,
-                    c_rel.as_posix(),
+                    name,
                     prev_deployed_fps,
                     new_deployed_fps,
-                    full_verify=full_verify,
+                    full_verify=full_verify or previous_digest not in (None, payload_digest),
                     tag="winmm_companion",
                 )
-                new_winmm_files.append(c_rel.as_posix())
+                new_winmm_files.append(name)
+                if copied or previous_digest == payload_digest or sha256_file(c_dst) == payload_digest:
+                    new_winmm_digests[name] = payload_digest
 
-        new_winmm_set = set(new_winmm_files)
-        for stale_rel in prev_winmm_files:
-            if stale_rel not in new_winmm_set:
-                try:
-                    sp = game_dir / _safe_relpath(stale_rel)
-                except ValueError:
-                    continue
-                if sp.is_file() and not sp.is_symlink():
-                    _deployment_unlink(sp)
-                    _remove_empty_parents(sp.parent, game_dir)
+        stale_winmm_files = [name for name in prev_winmm_files if os.path.normcase(name) not in desired_winmm_files]
+        stale_winmm = game_dir / WINMM_DLL_NAME
+        if WINMM_DLL_NAME in stale_winmm_files and stale_winmm.is_file() and not stale_winmm.is_symlink():
+            _deployment_unlink(stale_winmm)
+        preserved_companions = _remove_winmm_companions(
+            game_dir, (name for name in stale_winmm_files if name != WINMM_DLL_NAME), prev_deployed_fps, prev_winmm_digests,
+        )
+        warnings.extend(f"Preserved WinMM companion {name} because its ownership could not be verified."
+                        for name in preserved_companions)
         if proxy_winmm_payload is None and preserved_foreign_winmm is not None:
             bkp_w = game_dir / preserved_foreign_winmm
             if bkp_w.is_file() and not bkp_w.is_symlink():
@@ -7078,6 +7181,8 @@ def deploy_to_steam(
         }
         if effective_profile_dir is not None:
             state["profile_dir"] = str(effective_profile_dir)
+        if new_winmm_digests:
+            state["winmm_companion_sha256"] = new_winmm_digests
         recent_additions = _latest_added_mods(old if isinstance(old, dict) else {}, all_enabled_ordered, effective_profile_dir)
         if recent_additions is not None:
             state["recently_added_mods"] = recent_additions
@@ -7157,6 +7262,7 @@ def uninstall_from_steam(
         state_path = game_dir / STATE_FILENAME
         saved_meta: dict[str, Any] = {}
         saved_deployed_fps: dict[str, Any] = {}
+        saved_winmm_digests: dict[str, str] = {}
         managed_mods: list[str] = []
         managed_native_mods: list[str] = []
         managed_providers: list[str] = []
@@ -7177,6 +7283,7 @@ def uninstall_from_steam(
                     saved_meta = meta
                 if isinstance(meta.get("deployed_fingerprints"), dict):
                     saved_deployed_fps = meta["deployed_fingerprints"]
+                saved_winmm_digests = _recorded_winmm_companion_digests(meta)
                 managed_mods = [m for m in meta.get("managed_mods", []) if isinstance(m, str)]
                 managed_native_mods = [m for m in meta.get("managed_native_mods", managed_mods) if isinstance(m, str)]
                 managed_providers = [p for p in meta.get("managed_providers", []) if isinstance(p, str)]
@@ -7361,15 +7468,12 @@ def uninstall_from_steam(
                 target.unlink()
 
         # Remove managed winmm.dll + companion files and restore preserved foreign winmm.dll if any.
-        for rel_str in managed_winmm_files:
-            try:
-                rel = _safe_relpath(rel_str)
-            except ValueError:
-                continue
-            target = game_dir / rel
-            if target.is_file() and not target.is_symlink():
-                target.unlink()
-                _remove_empty_parents(target.parent, game_dir)
+        winmm = game_dir / WINMM_DLL_NAME
+        if WINMM_DLL_NAME in managed_winmm_files and winmm.is_file() and not winmm.is_symlink():
+            winmm.unlink()
+        preserved_winmm_companions = _remove_winmm_companions(
+            game_dir, (name for name in managed_winmm_files if name != WINMM_DLL_NAME), saved_deployed_fps, saved_winmm_digests,
+        )
         if preserved_foreign_winmm is not None:
             backup_w = game_dir / preserved_foreign_winmm
             if backup_w.is_file() and not backup_w.is_symlink():
@@ -7467,6 +7571,7 @@ def uninstall_from_steam(
     return {
         "restored_foreign_host": restored_foreign_host,
         "restored_foreign_winmm": restored_foreign_winmm,
+        "preserved_winmm_companions": preserved_winmm_companions,
         "removed_self_chainload_host": removed_self_chainload_host,
         "save_backup_id": save_backup_id,
         "restored_vanilla_saves": restored_vanilla_saves,

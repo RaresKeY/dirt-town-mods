@@ -1,6 +1,9 @@
 """Check that destination conflicts stop Apply before changing an installation."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,7 +57,7 @@ class TestDeployPreflight(unittest.TestCase):
         make_synthetic_plugin_zip(archive, mod_id, mod_id, f"{mod_id}.dll", self.stock_sha)
         return core.import_mod_zip(archive, self.data)
 
-    def _package(self, name: str, entries: dict[str, str]) -> core.ModPackage:
+    def _package(self, name: str, entries: dict[str, str | bytes]) -> core.ModPackage:
         archive = self.root / f"{name}.zip"
         with ZipFile(archive, "w") as zipped:
             for path, text in entries.items():
@@ -75,6 +78,12 @@ class TestDeployPreflight(unittest.TestCase):
         return self._package(name, {
             "mod.toml": f'format = 2\nid = "{name}"\nname = "{name}"\n',
             "asset.txt": name,
+        })
+
+    def _winmm(self, entries: dict[str, str]) -> core.ModPackage:
+        return self._package("winmm-plugin", {
+            "winmm.dll": make_synthetic_win64_dll(b"test WinMM proxy"),
+            **entries,
         })
 
     def _apply(self, *mods: core.ModPackage, **options):
@@ -160,6 +169,114 @@ class TestDeployPreflight(unittest.TestCase):
         external_before = _image(other.parent)
         self._expect_no_writes("Expected a regular installation directory", package)
         self.assertEqual(_image(other.parent), external_before)
+
+    def test_unmanaged_winmm_companion_conflict_stops_apply_before_writes(self) -> None:
+        package = self._winmm({"mod_tools/settings.ini": "package settings"})
+        existing = _write(self.game, "mod_tools/settings.ini", b"user settings")
+        self._expect_no_writes("An unmanaged or changed WinMM companion already exists", package)
+        self.assertEqual(existing.read_bytes(), b"user settings")
+        self.assertFalse(pending_deployment(self.data, self.game))
+
+    def test_winmm_reuses_identical_unmanaged_companion_without_claiming_it(self) -> None:
+        primary = _write(self.game, "winmm.dll", make_synthetic_win64_dll(b"preexisting WinMM proxy"))
+        companion = _write(self.game, "mod_tools/settings.ini", b"preexisting settings")
+        package = core.import_foreign_dll_from_game(self.game, self.data, primary.name)
+        original = companion.stat()
+
+        state = self._apply(package, full_verify=True)
+        self.assertEqual(state["managed_winmm_files"], [primary.name])
+        self.assertEqual(companion.stat().st_mtime_ns, original.st_mtime_ns)
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(result["preserved_winmm_companions"], [])
+        self.assertEqual(companion.read_bytes(), b"preexisting settings")
+        self.assertEqual(companion.stat().st_ino, original.st_ino)
+
+    def test_winmm_updates_or_removes_owned_files_and_preserves_user_edits(self) -> None:
+        import main as cli
+
+        name = "mod_tools/settings.ini"
+        original = self._winmm({name: "version 1", "mod_tools/obsolete.ini": "obsolete"})
+        self._apply(original)
+        updated = self._winmm({name: "version 2"})
+        state = self._apply(updated)
+        self.assertIn(name, state["managed_winmm_files"])
+        self.assertEqual((self.game / name).read_text(), "version 2")
+        self.assertFalse((self.game / "mod_tools/obsolete.ini").exists())
+
+        edited = _write(self.game, name, b"player changed these settings")
+        self._expect_no_writes("An unmanaged or changed WinMM companion already exists", updated)
+        output = StringIO()
+        with redirect_stdout(output):
+            exit_code = cli.main(["--data", str(self.data), "uninstall", "--game", str(self.game),
+                                  "--profile-dir", str(self.profile), "--no-save-backup"])
+        self.assertEqual(exit_code, 0)
+        self.assertIn(f"Preserved WinMM companion {name} because its ownership could not be verified.", output.getvalue())
+        self.assertEqual(edited.read_bytes(), b"player changed these settings")
+
+    def test_winmm_update_retries_after_apply_rolls_back(self) -> None:
+        name = "mod_tools/settings.ini"
+        self._apply(self._winmm({name: "original"}))
+        updated = self._winmm({name: "replacement"})
+        write = core.atomic_write
+
+        def fail_after_receipt(path, data):
+            write(path, data)
+            if path == self.game / core.STATE_FILENAME:
+                raise OSError("simulated WinMM receipt failure")
+
+        with patch.object(core, "atomic_write", side_effect=fail_after_receipt):
+            with self.assertRaisesRegex(OSError, "simulated WinMM receipt failure"):
+                self._apply(updated)
+        self.assertEqual((self.game / name).read_text(), "original")
+        self._apply(updated)
+        self.assertEqual((self.game / name).read_text(), "replacement")
+
+    def test_winmm_preserves_an_edit_with_the_same_fingerprint(self) -> None:
+        name = "mod_tools/settings.ini"
+        package = self._winmm({name: "original"})
+        self._apply(package)
+        installed = self.game / name
+        old = installed.stat()
+        installed.write_bytes(b"my edits")
+        os.utime(installed, ns=(old.st_atime_ns, old.st_mtime_ns))
+        current = installed.stat()
+        self.assertEqual((current.st_size, current.st_mtime_ns, current.st_ino),
+                         (old.st_size, old.st_mtime_ns, old.st_ino))
+
+        self._expect_no_writes("An unmanaged or changed WinMM companion already exists", package)
+        self._apply()
+        self.assertEqual(installed.read_bytes(), b"my edits")
+
+    def test_winmm_rechecks_companion_ownership_before_copying(self) -> None:
+        name = "mod_tools/settings.ini"
+        package = self._winmm({name: "package config"})
+        copy = core._copy_file_incremental
+
+        def make_concurrent_file(source, destination, relative, *args, **kwargs):
+            if relative == "winmm.dll":
+                _write(self.game, name, b"settings copied manually during Apply")
+            return copy(source, destination, relative, *args, **kwargs)
+
+        with patch.object(core, "_copy_file_incremental", side_effect=make_concurrent_file):
+            with self.assertRaisesRegex(ValueError, "An unmanaged or changed WinMM companion already exists"):
+                self._apply(package)
+        self.assertEqual((self.game / name).read_bytes(), b"settings copied manually during Apply")
+        self.assertFalse((self.game / "winmm.dll").exists())
+        self.assertFalse((self.game / core.STATE_FILENAME).exists())
+
+    def test_winmm_stale_cleanup_preserves_companions_without_fingerprints(self) -> None:
+        name = "mod_tools/legacy.ini"
+        package = self._winmm({name: "older installation"})
+        state = self._apply(package)
+        state["schema"] = 2
+        state.pop("deployed_fingerprints")
+        state.pop("winmm_companion_sha256")
+        (self.game / core.STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+
+        result = self._apply()
+        self.assertEqual(result["managed_winmm_files"], [])
+        self.assertIn(f"Preserved WinMM companion {name} because its ownership could not be verified.", result["warnings"])
+        self.assertEqual((self.game / name).read_text(), "older installation")
 
     def test_late_apply_failure_restores_game_profile_and_receipt(self) -> None:
         previous = self._native("previous")
