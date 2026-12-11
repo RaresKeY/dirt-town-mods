@@ -199,7 +199,7 @@ def inspect_native_hooks(
 
 
 def format_native_hooks(report: NativeHookReport) -> str:
-    build = report.build_id or "unrecognized executable"
+    build = report.build_id or "no audited build match"
     lines = [f"Native hook overlaps · {build}"]
     if report.note:
         lines.append(report.note)
