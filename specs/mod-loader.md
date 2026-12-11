@@ -2,7 +2,7 @@
 
 ## Status & Scope
 
-- **Version**: `0.6.8` (Universal Multi-Kind Loader Core)
+- **Version**: `0.6.9`
 - **Target game**: Dirt Town Steam App `5275590`, Build `27184849` (`dirttown.exe` SHA-256 `7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140`), with full Staging `0.2.0` Build `27267753` (`dirttown.exe` SHA-256 `bde071012dc9fd1dff41ebf5cc85c10862aa9f9600db3478d3d045487915f16f`, official `format = 2` mods & maps), backwards compatibility for Legacy Build `27140130` (`dirttown.exe` SHA-256 `2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee`), and update-safe survival support for newer unrecognized Steam builds (`verify.format_build_label()` renders clean labels such as `Public 27184849`, `Legacy 27140130`, and `Staging 27267753`).
 - **Staging depot recognition**. The loader verifies Build `27290801` against the Windows depot (`dirttown.exe` SHA-256 `669f09a3627b38e7ca06119b6f39a6220142ea0dd7d417cf2765d531291c73e1`). Native package compatibility is checked separately against the executable digest. [Stock checksums](../loader/stock-files-27290801.sha256)
 - **Owning sources**: [loader/core.py](../loader/core.py), [loader/saves.py](../loader/saves.py), [loader/packs.py](../loader/packs.py), [loader/win_dnd.py](../loader/win_dnd.py), [loader/verify.py](../loader/verify.py), [loader/steam.py](../loader/steam.py), [loader/main.py](../loader/main.py), [loader/diagnostics.py](../loader/diagnostics.py), [loader/ui.py](../loader/ui.py), [loader/ui_pack_qt.py](../loader/ui_pack_qt.py), [loader/ui_tk.py](../loader/ui_tk.py), [loader/ui_pack_tk.py](../loader/ui_pack_tk.py), [loader/theme.py](../loader/theme.py), [loader/media/media.json](../loader/media/media.json), [loader/stock-files.sha256](../loader/stock-files.sha256), [loader/stock-files-27140130.sha256](../loader/stock-files-27140130.sha256), [loader/stock-files-27267753.sha256](../loader/stock-files-27267753.sha256), plus bundled `runtime/version.dll` ([specs/runtime-host.md](runtime-host.md)).
@@ -483,6 +483,8 @@ checks or a private headless display for Qt and Tk. Confirm the test process
 targets the private display before launching the loader. If the offscreen
 setup fails, stop the GUI check. Sending mouse or keyboard input requires
 explicit permission, including on a private display.
+Use a verified private display for any test module that mixes GUI and CLI
+checks, including tests that create a withdrawn Tk window.
 
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.
 - Windows CI builds the portable Windows x64 ZIP with `runtime/version.dll`, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
