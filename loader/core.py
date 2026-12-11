@@ -36,7 +36,7 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 import steam
 import dxilpatch
 import saves
-from deployment_journal import DeploymentJournal, pending_deployment, recover_deployment
+from deployment_journal import DeploymentJournal, _PROTECTED_GAME_ROOTS, pending_deployment, recover_deployment
 from saves import (
     GameBackupInfo,
     LoaderBackupRecord,
@@ -3689,6 +3689,12 @@ def import_mod_zip(
                             raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
                         if load_pkg_metadata(dest_dir).source_format != pkg.source_format:
                             raise ValueError(f"A different mod already uses '{pkg.id}'. Rename the source and try again.")
+                    if pkg.source_format == CHAINLOAD_ADAPTER_SOURCE_FORMAT:
+                        if ((dest_dir / "mod.json").exists() or not (dest_dir / PKG_META_FILENAME).is_file()
+                                or load_pkg_metadata(dest_dir).source_format not in {
+                                    CHAINLOAD_ADAPTER_SOURCE_FORMAT, "proxy_version_dll",
+                                }):
+                            raise ValueError(f"A different mod already uses '{pkg.id}'. Choose another adapter ID.")
                     dest_dir.rename(previous)
                 try:
                     staged.rename(dest_dir)
@@ -3792,7 +3798,9 @@ def read_chainload_companions(root: Path) -> tuple[str, dict[PurePosixPath, Pure
         raise ValueError(f"Expected a bounded companion file map in {CHAINLOAD_MANIFEST_FILENAME}")
 
     metadata_files = {CHAINLOAD_MANIFEST_FILENAME, PKG_META_FILENAME, "sha256sums", "mod.json"}
-    reserved_names = _PROTECTED_GAME_FILES | metadata_files | {WINMM_DLL_NAME, PRESERVED_FOREIGN_WINMM_NAME}
+    reserved_names = _PROTECTED_GAME_FILES | metadata_files | {
+        WINMM_DLL_NAME, PRESERVED_FOREIGN_WINMM_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME,
+    }
     loader_files = {
         STATE_FILENAME, CONFIG_FILENAME, INGAME_CONFIG_FILENAME, MATERIALS_CONFIG_FILENAME,
         HEAVY_SHADERS_CONFIG_FILENAME, VISUAL_OVERHAUL_CONFIG_FILENAME, FLOWING_WATER_CONFIG_FILENAME,
@@ -5845,6 +5853,169 @@ def _remove_proxy_version_aliases(
     return preserved
 
 
+@dataclass(frozen=True)
+class _ChainloadCompanion:
+    owner: str
+    root: Path
+    source: PurePosixPath
+    destination: PurePosixPath
+    sha256: str
+
+
+def _chainload_companion_destination(name: str) -> PurePosixPath:
+    relative = _winmm_companion_path(name)
+    if len(relative.parts) > 1:
+        _winmm_companion_path(relative.parts[0])
+    first = relative.parts[0].casefold()
+    if (first in _PROTECTED_GAME_ROOTS or first in {NATIVE_ISOLATED_MODS_DIR, OVERLAYS_DIR_NAME, RESTORE_ONLY_FOREIGN_HOST_NAME}
+            or (first.startswith("dt_chainload_") and first.endswith(".dll"))
+            or any(part.casefold() == "steam_autocloud.vdf" for part in relative.parts)):
+        raise ValueError(f"Protected chainload companion destination {name!r}.")
+    return relative
+
+
+def _recorded_chainload_companions(state: object) -> dict[PurePosixPath, tuple[str, str]]:
+    records = state.get("managed_chainload_companions") if isinstance(state, dict) else None
+    if not isinstance(records, dict):
+        return {}
+    enabled = state.get("enabled_mods")
+    aliases = state.get("managed_proxy_version_dlls")
+    if not isinstance(enabled, list) or not isinstance(aliases, list):
+        return {}
+    owners = {owner for owner in enabled if isinstance(owner, str)}
+    alias_names = {alias.casefold() for alias in aliases if isinstance(alias, str)}
+    claims = {}
+    for name, record in records.items():
+        if not isinstance(name, str) or not isinstance(record, dict):
+            continue
+        owner, digest = record.get("owner"), record.get("sha256")
+        if not (isinstance(owner, str) and owner in owners and ID_PATTERN.fullmatch(owner)
+                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+            continue
+        try:
+            if _proxy_version_target_name(owner).casefold() in alias_names:
+                claims[_chainload_companion_destination(name)] = owner, digest
+        except ValueError:
+            continue
+    return claims
+
+
+def _chainload_game_receipt_paths(state: object) -> Iterator[str]:
+    if not isinstance(state, dict):
+        return
+    for key in ("managed_providers", "managed_proxy_version_dlls", "managed_winmm_files",
+                "managed_isolated_mods_dirs", "chainload_dlls"):
+        paths = state.get(key)
+        if isinstance(paths, list):
+            yield from (name for name in paths if isinstance(name, str))
+    for key, prefix in (("managed_native_mods", "mods"), ("managed_community_mods", "mods"),
+                        ("managed_overlays", OVERLAYS_DIR_NAME)):
+        owners = state.get(key, state.get("managed_mods") if key == "managed_native_mods" else None)
+        if isinstance(owners, list):
+            yield from (f"{prefix}/{owner}" for owner in owners if isinstance(owner, str) and ID_PATTERN.fullmatch(owner))
+
+
+def _chainload_protected_paths(loader_dir: Path, paths: Iterable[str]) -> set[PurePosixPath]:
+    protected = {PurePosixPath(path) for path in paths}
+    for manifest in {STOCK_MANIFEST, *(name for _, name in KNOWN_STOCK_BUILDS.values())}:
+        for catalog in {loader_dir, Path(__file__).resolve().parent}:
+            if (catalog / manifest).is_file():
+                protected.update(PurePosixPath(name) for name in load_stock_manifest(catalog, manifest))
+    return protected
+
+
+def _chainload_has_collision(path: PurePosixPath, protected: set[PurePosixPath], parents: set[PurePosixPath]) -> bool:
+    folded = PurePosixPath(path.as_posix().casefold())
+    return folded in parents or any(parent in protected for parent in (folded, *folded.parents))
+
+
+def _chainload_destination_info(game: Path, path: PurePosixPath) -> os.stat_result | None:
+    info = _winmm_companion_stat(game, path)
+    directory = game
+    for part in path.parts:
+        for child in directory.iterdir():
+            if child.name != part and child.name.casefold() == part.casefold():
+                raise ValueError(f"Case-colliding chainload companion destination {path}.")
+        directory /= part
+        if not directory.exists():
+            break
+    return info
+
+
+def _should_copy_chainload_companion(
+    game: Path, companion: _ChainloadCompanion, previous: tuple[str, str] | None,
+) -> bool:
+    path = companion.destination
+    if _chainload_destination_info(game, path) is None:
+        return True
+    digest = sha256_file(game / path)
+    if previous == (companion.owner, digest):
+        return True
+    if previous is not None and previous[0] != companion.owner and previous[1] == digest:
+        raise ValueError(f"Another chainload adapter owns {path}. Apply without it before selecting the new owner.")
+    if companion.sha256 == digest:
+        return False
+    raise ValueError(f"An unmanaged or changed chainload companion already exists at {path}.")
+
+
+def _plan_chainload_companions(
+    game: Path, adapters: list[ModPackage], previous: dict[PurePosixPath, tuple[str, str]],
+    protected: set[PurePosixPath],
+) -> list[_ChainloadCompanion]:
+    claims = {PurePosixPath(path.as_posix().casefold()) for path in protected}
+    parents = {parent for path in claims for parent in path.parents}
+    spellings = {}
+    for path in protected:
+        for parent in path.parents:
+            spellings.setdefault(parent.as_posix().casefold(), set()).add(parent)
+    plan = []
+    for mod in adapters:
+        declaration = read_chainload_companions(mod.root_dir)
+        if declaration is None or declaration[0] != mod.id:
+            raise ValueError(f"Chainload adapter declaration no longer matches {mod.id}. Import the package again.")
+        for source, destination in declaration[1].items():
+            target = _chainload_companion_destination(destination.as_posix())
+            if _chainload_has_collision(target, claims, parents):
+                raise ValueError(f"Chainload companion destination {target} conflicts with another installation path.")
+            for parent in target.parents:
+                if spellings.setdefault(parent.as_posix().casefold(), {parent}) != {parent}:
+                    raise ValueError(f"Case-colliding chainload companion destination {target}.")
+            folded = PurePosixPath(target.as_posix().casefold())
+            claims.add(folded)
+            parents.update(folded.parents)
+            source_path = mod.root_dir / source
+            if source.suffix.lower() == ".dll":
+                verify_win64_dll(source_path)
+            companion = _ChainloadCompanion(mod.id, mod.root_dir, source, target, sha256_file(source_path))
+            _should_copy_chainload_companion(game, companion, previous.get(target))
+            plan.append(companion)
+    return plan
+
+
+def _remove_chainload_companions(
+    game: Path, previous: dict[PurePosixPath, tuple[str, str]], retained: set[PurePosixPath],
+    protected: set[PurePosixPath],
+) -> list[str]:
+    protected = {PurePosixPath(path.as_posix().casefold()) for path in protected}
+    parents = {parent for path in protected for parent in path.parents}
+    preserved = []
+    for path, (_, digest) in previous.items():
+        if path in retained:
+            continue
+        try:
+            info = _chainload_destination_info(game, path)
+            if info is None:
+                continue
+            owned = not _chainload_has_collision(path, protected, parents) and sha256_file(game / path) == digest
+        except (OSError, ValueError):
+            owned = False
+        if owned:
+            _deployment_unlink(game / path)
+        else:
+            preserved.append(path.as_posix())
+    return preserved
+
+
 def _select_hybrid_official_payloads(
     mod: ModPackage, expected_format: int | None,
 ) -> list[tuple[str, Path, int]]:
@@ -5918,7 +6089,8 @@ def _deployed_save_set_digest(
     """Bind save sets to the observed managed inputs. Editable map trees belong to the save set."""
     if any(state.get(key) for key in (
         "survival_mode", "data_pack_modified", "chainload_dlls", "managed_community_mods",
-        "managed_proxy_version_dlls", "managed_winmm_files", "preserved_foreign_host", "preserved_foreign_winmm",
+        "managed_proxy_version_dlls", "managed_chainload_companions", "managed_winmm_files",
+        "preserved_foreign_host", "preserved_foreign_winmm",
     )):
         raise ValueError("Separate save sets require a stock game and loader-managed mods without chainloads.")
     for name in (INGAME_CONFIG_FILENAME, INGAME_CONFIG_FILENAME + ".tmp", "modloader_dt.exe", "DirtTownLauncher.exe"):
@@ -6653,6 +6825,21 @@ def deploy_to_steam(
                 if target.exists() or target.is_symlink():
                     raise ValueError(f"An unmanaged overlay control file already exists at {target}.")
 
+        adapters = [mod for mod in proxy_version_mods if mod.source_format == "chainload_adapter_v1"]
+        previous_companions = _recorded_chainload_companions(old)
+        protected_companions: set[PurePosixPath] = set()
+        chainload_companion_plan: list[_ChainloadCompanion] = []
+        if adapters or previous_companions:
+            winmm_paths = (path.as_posix() for path, _, _, _ in proxy_winmm_payload[2]) if proxy_winmm_payload else ()
+            protected_companions = _chainload_protected_paths(loader_dir, (
+                *_chainload_game_receipt_paths(old), *providers, *effective_chainloads, *effective_iso_dirs.values(),
+                *winmm_paths, *(f"{folder}/{name}" for folder, names, _ in game_targets for name in names),
+                *(f"mods/{mod.id}" for mod in installed_native),
+            ))
+            chainload_companion_plan = _plan_chainload_companions(
+                game_dir, adapters, previous_companions, protected_companions,
+            )
+
         cleanup_profile = prev_profile_dir
         same_profile = cleanup_profile == effective_profile_dir
         expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
@@ -6917,6 +7104,27 @@ def deploy_to_steam(
             if bkp_w.is_file() and not bkp_w.is_symlink():
                 _deployment_replace(bkp_w, game_dir / WINMM_DLL_NAME)
                 preserved_foreign_winmm = None
+
+        new_chainload_companions: dict[str, dict[str, str]] = {}
+        for companion in chainload_companion_plan:
+            relative = companion.destination
+            source = companion.root / companion.source
+            if (_winmm_companion_stat(companion.root, companion.source) is None
+                    or sha256_file(source) != companion.sha256):
+                raise ValueError(f"Chainload companion source {companion.source} changed during Apply. Retry Apply.")
+            previous = previous_companions.get(relative)
+            if _should_copy_chainload_companion(game_dir, companion, previous):
+                name = relative.as_posix()
+                _copy_file_incremental(
+                    source, game_dir / relative, name, prev_deployed_fps, new_deployed_fps,
+                    full_verify=full_verify or (previous is not None and previous[1] != companion.sha256),
+                    tag="chainload_companion",
+                )
+                new_chainload_companions[name] = {"owner": companion.owner, "sha256": companion.sha256}
+        retained_companions = {companion.destination for companion in chainload_companion_plan}
+        preserved_adapters = _remove_chainload_companions(game_dir, previous_companions, retained_companions, protected_companions)
+        warnings.extend(f"Preserved chainload companion {name} because its ownership could not be verified."
+                        for name in preserved_adapters)
 
         # 4. Deploy native plugins & shader packs (isolated in dt_mods/ when chainloading, else mods/).
         if prev_native_dir_name != native_dir_name:
@@ -7389,6 +7597,8 @@ def deploy_to_steam(
             state["proxy_version_alias_sha256"] = new_proxy_version_digests
         if new_winmm_digests:
             state["winmm_companion_sha256"] = new_winmm_digests
+        if new_chainload_companions:
+            state["managed_chainload_companions"] = new_chainload_companions
         recent_additions = _latest_added_mods(old if isinstance(old, dict) else {}, all_enabled_ordered, effective_profile_dir)
         if recent_additions is not None:
             state["recently_added_mods"] = recent_additions
@@ -7514,6 +7724,11 @@ def uninstall_from_steam(
                     preserved_foreign_winmm = pw
             except (OSError, json.JSONDecodeError):
                 pass
+
+        chainload_companions = _recorded_chainload_companions(saved_meta)
+        protected_companions = _chainload_protected_paths(
+            Path(__file__).resolve().parent, _chainload_game_receipt_paths(saved_meta),
+        ) if chainload_companions else set()
 
         # Resolve user profile dir up front so save backups / vanilla swap fail closed BEFORE touching game_dir.
         target_profile: Path | None = None
@@ -7714,6 +7929,10 @@ def uninstall_from_steam(
             fallback_self_backup.unlink()
             removed_self_chainload_host = True
 
+        preserved_chainload_companions = _remove_chainload_companions(
+            game_dir, chainload_companions, set(), protected_companions,
+        )
+
         # Clean managed native & community mod folders across both dt_mods/ and mods/.
         all_native_ids = set(managed_mods) | set(managed_native_mods)
         for root_name, id_set in (
@@ -7786,6 +8005,7 @@ def uninstall_from_steam(
         "restored_foreign_winmm": restored_foreign_winmm,
         "preserved_winmm_companions": preserved_winmm_companions,
         "preserved_proxy_version_aliases": preserved_proxy_aliases,
+        "preserved_chainload_companions": preserved_chainload_companions,
         "removed_self_chainload_host": removed_self_chainload_host,
         "save_backup_id": save_backup_id,
         "restored_vanilla_saves": restored_vanilla_saves,

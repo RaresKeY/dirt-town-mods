@@ -125,3 +125,10 @@ Every mod under `mods/<slug>/` is an independent Win64 freestanding PE DLL (`ker
   Core, and Multiplayer. The game then reported that Steam must be running and
   signed in to an account that owns Dirt Town. This run stopped before D3D12
   initialization or world loading.
+- Matched passive Staging `27290801` starts through isolated offline Steam
+  reached D3D12 swapchain creation with stock files and with the published
+  `v0.6.9` runtime, Core, and Multiplayer. The modded start activated
+  Gen-2 AVX2+FMA Tow, initialized both plugins with status `0`, and skipped
+  the Public-only standalone Tow through the build guard. Both runs used a
+  private display and zero input. They verified renderer boot and plugin
+  startup. Loaded tow and winch behavior, saves, and co-op remain open.

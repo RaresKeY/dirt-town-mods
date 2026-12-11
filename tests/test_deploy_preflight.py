@@ -1,10 +1,11 @@
 """Check that destination conflicts stop Apply before changing an installation."""
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,17 @@ class TestDeployPreflight(unittest.TestCase):
         self.stock = patch.object(core, "KNOWN_STOCK_BUILDS", stock_builds)
         self.stock.start()
         self.addCleanup(self.stock.stop)
+        self.descriptors: dict[Path, tuple[str, dict[PurePosixPath, PurePosixPath]]] = {}
+        read_manifest = core.read_chainload_companions
+
+        def read_companions(root: Path):
+            if root in self.descriptors:
+                return self.descriptors[root]
+            return read_manifest(root)
+
+        reader = patch.object(core, "read_chainload_companions", side_effect=read_companions)
+        reader.start()
+        self.addCleanup(reader.stop)
 
     def _native(self, mod_id: str) -> core.ModPackage:
         archive = self.root / f"{mod_id}.zip"
@@ -88,6 +100,17 @@ class TestDeployPreflight(unittest.TestCase):
 
     def _version_proxy(self, name: str = "example-proxy", marker: bytes = b"version proxy") -> core.ModPackage:
         return self._package(name, {"version.dll": make_synthetic_win64_dll(marker)})
+
+    def _adapter(self, name: str, destinations: dict[str, bytes]) -> core.ModPackage:
+        entries = {"version.dll": make_synthetic_win64_dll(b"test chainload adapter")}
+        mapping = {}
+        for index, (destination, data) in enumerate(destinations.items()):
+            source = f"payload/{index}{PurePosixPath(destination).suffix}"
+            entries[source] = data
+            mapping[PurePosixPath(source)] = PurePosixPath(destination)
+        package = self._package(name, entries)
+        self.descriptors[package.root_dir] = package.id, mapping
+        return replace(package, source_format=core.CHAINLOAD_ADAPTER_SOURCE_FORMAT)
 
     def _apply(self, *mods: core.ModPackage, **options):
         return core.deploy_to_steam(
@@ -443,6 +466,127 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertEqual(result["managed_winmm_files"], [])
         self.assertIn(f"Preserved WinMM companion {name} because its ownership could not be verified.", result["warnings"])
         self.assertEqual((self.game / name).read_text(), "older installation")
+
+    def test_declared_chainload_companions_import_apply_and_uninstall_together(self) -> None:
+        options = "mod_tools/adapter.ini"
+        library = "adapter_helper.dll"
+        helper = make_synthetic_win64_dll(b"Companion DLL fixture")
+        entries = {
+            "version.dll": make_synthetic_win64_dll(b"Foreign loader fixture"),
+            "payload/options.ini": b"enabled=true",
+            "payload/helper.dll": helper,
+            core.CHAINLOAD_MANIFEST_FILENAME: json.dumps({
+                "schema": 1, "id": "verified-adapter",
+                "companions": {"payload/options.ini": options, "payload/helper.dll": library},
+            }),
+        }
+        package = self._package("download-name", entries)
+        self.assertEqual(package.id, "verified-adapter")
+        self.assertEqual(package.source_format, core.CHAINLOAD_ADAPTER_SOURCE_FORMAT)
+        self.assertIn(library, {entry.filename for entry in core.collect_untrusted_dll_entries(enabled_mods=[package])})
+
+        state = self._apply(package)
+        self.assertEqual((self.game / library).read_bytes(), helper)
+        self.assertEqual(state["managed_chainload_companions"][library]["owner"], package.id)
+        edited = _write(self.game, options, b"player preference")
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(result["preserved_chainload_companions"], [options])
+        self.assertEqual(edited.read_bytes(), b"player preference")
+        self.assertFalse((self.game / library).exists())
+        self.assertFalse((self.game / "dt_chainload_verified-adapter.dll").exists())
+
+    def test_declared_chainload_adapter_keeps_an_unrelated_library_package(self) -> None:
+        existing = self._native("matching-id")
+        old = _image(existing.root_dir)
+        with self.assertRaisesRegex(ValueError, "A different mod already uses 'matching-id'"):
+            self._package("different-package", {
+                "version.dll": make_synthetic_win64_dll(b"Foreign loader fixture"),
+                core.CHAINLOAD_MANIFEST_FILENAME: '{"schema":1,"id":"matching-id","companions":{}}',
+            })
+        self.assertEqual(_image(existing.root_dir), old)
+
+    def test_chainload_companion_receipt_owns_exact_files_and_reuses_identical_files(self) -> None:
+        settings = "tools/settings.ini"
+        installed = "tools/content.bin"
+        existing = _write(self.game, settings, b"outside the loader")
+        adapter = self._adapter("adapter", {settings: b"outside the loader", installed: b"old asset"})
+        initial = self._apply(adapter)
+        self.assertEqual(initial["managed_chainload_companions"], {
+            installed: {"owner": adapter.id, "sha256": sha256_file(self.game / installed)},
+        })
+        self.assertEqual(existing.read_bytes(), b"outside the loader")
+        second = self._adapter("adapter", {settings: b"outside the loader", installed: b"new asset"})
+        self._apply(second)
+        self.assertEqual((self.game / installed).read_bytes(), b"new asset")
+        from install_inventory import inspect_install_inventory
+
+        inventory = inspect_install_inventory(self.game, self.profile, LOADER_DIR)
+        self.assertIn(installed, {file.path for file in inventory.files})
+        self.assertNotIn("managed_chainload_companions", self._apply())
+        self.assertFalse((self.game / installed).exists())
+        self.assertEqual(existing.read_bytes(), b"outside the loader")
+
+    def test_chainload_companion_cleanup_preserves_user_changes(self) -> None:
+        name = "tools/settings.ini"
+        adapter = self._adapter("adapter", {name: b"default", "tools/data.bin": b"asset"})
+        self._apply(adapter)
+        user_file = _write(self.game, name, b"my own settings")
+        self._expect_no_writes("An unmanaged or changed chainload companion already exists", adapter)
+        result = core.uninstall_from_steam(self.game, self.data, self.profile, backup_saves=False)
+        self.assertEqual(result["preserved_chainload_companions"], [name])
+        self.assertFalse((self.game / "tools/data.bin").exists())
+        self.assertEqual(user_file.read_bytes(), b"my own settings")
+
+    def test_chainload_companion_planning_rejects_overlapping_paths_before_apply(self) -> None:
+        first = self._adapter("left", {"tools/options.ini": b"content"})
+        targets = (
+            ("tools/options.ini", "conflicts with another installation path"),
+            ("TOOLS/other.ini", "Case-colliding chainload companion destination"),
+            ("TOOLS", "conflicts with another installation path"),
+        )
+        for target, diagnostic in targets:
+            with self.subTest(target=target):
+                other = self._adapter("right", {target: b"other content"})
+                self._expect_no_writes(diagnostic, first, other)
+        mixed = self._winmm({"tools/options.ini": "shared path"})
+        self._expect_no_writes("conflicts with another installation path", first, mixed)
+        native = self._native("native")
+        self._apply(native)
+        tree = self._adapter("right", {"mods/native/new.bin": b"outgoing exact tree"})
+        self._expect_no_writes("conflicts with another installation path", tree)
+        stock = self._adapter("right", {"game-definitions.bin": b"test file"})
+        with patch.object(core, "load_stock_manifest", return_value={"game-definitions.bin": "0" * 64}):
+            self._expect_no_writes("conflicts with another installation path", stock)
+        alias = make_synthetic_win64_dll(b"foreign alias")
+        _write(self.game, "external.dll", alias)
+        external = self._adapter("right", {"external.dll": alias})
+        self._expect_no_writes("conflicts with another installation path", external, chainload_dlls=["external.dll"])
+        provider = self._adapter("right", {"shared-provider.dll": alias})
+        with patch.object(core, "_verified_providers", return_value={"shared-provider.dll": object()}):
+            self._expect_no_writes("conflicts with another installation path", provider, native)
+
+    def test_chainload_companion_requires_current_descriptor_and_retries_rollback(self) -> None:
+        name = "tools/file.bin"
+        original = self._adapter("adapter", {name: b"original"})
+        self._apply(original)
+        next_version = self._adapter("adapter", {name: b"updated bytes"})
+        descriptor = self.descriptors.pop(next_version.root_dir)
+        self._expect_no_writes("declaration no longer matches", next_version)
+        self.descriptors[next_version.root_dir] = descriptor
+        write = core.atomic_write
+
+        def fail_after_receipt(path, data):
+            write(path, data)
+            if path == self.game / core.STATE_FILENAME:
+                raise OSError("simulated chainload receipt failure")
+
+        with patch.object(core, "atomic_write", side_effect=fail_after_receipt):
+            with self.assertRaisesRegex(OSError, "simulated chainload receipt failure"):
+                self._apply(next_version)
+        self.assertEqual((self.game / name).read_bytes(), b"original")
+        self.assertFalse(pending_deployment(self.data, self.game))
+        self._apply(next_version)
+        self.assertEqual((self.game / name).read_bytes(), b"updated bytes")
 
     def test_late_apply_failure_restores_game_profile_and_receipt(self) -> None:
         previous = self._native("previous")

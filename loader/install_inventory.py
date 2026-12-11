@@ -180,6 +180,7 @@ def _recorded_files(
     if location == "game":
         for field_name in ("managed_proxy_version_dlls", "managed_winmm_files", "managed_providers"):
             exact.update((path, None) for path in _strings(state, field_name) if _safe_path(path))
+        exact.update((path.as_posix(), None) for path in core._recorded_chainload_companions(state))
         if state.get("host_dll") == core.HOST_DLL_NAME:
             exact[core.HOST_DLL_NAME] = None
             exact[core.CONFIG_FILENAME] = None

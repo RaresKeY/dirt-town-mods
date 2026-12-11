@@ -1198,6 +1198,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Preserved WinMM companion {name} because its ownership could not be verified.")
             for name in res.get("preserved_proxy_version_aliases", ()):
                 print(f"Preserved version proxy alias {name!r} because its ownership could not be verified.")
+            for name in res.get("preserved_chainload_companions", ()):
+                print(f"Preserved chainload companion {name!r} because its ownership could not be verified.")
             if res.get("vf_sidecar_count"):
                 print(f"Preserved {res['vf_sidecar_count']} Vehicle Framework .vfsave sidecar(s) for future mod reinstalls.")
         elif args.command == "saves":

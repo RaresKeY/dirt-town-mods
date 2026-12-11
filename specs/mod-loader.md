@@ -54,6 +54,31 @@ The desktop stages direct archive imports unchecked.
 - A loose DLL uses the same explicit chainload confirmation on every import. The CLI requires `--load-dll-anyway`. The loader checks the Win64 DLL header, refuses its own runtime host, and only stages the DLL. Apply is a separate action.
 - **Clean rejection guards**: Rejects encrypted `.dtenc` archives, legacy Dirt Town Demo installers (`install_fps_mod.py`, `Install.command`, Demo patchers), and standalone external `.exe`/`.pyw`/`.py` tools with clear player-facing messages.
 
+#### Authored chainload companions
+
+Place one third-party `version.dll` and `dt-chainload.json` in the package root.
+The descriptor gives the adapter a stable mod ID and maps each package-relative
+file to its exact game-relative destination.
+
+```json
+{
+  "schema": 1,
+  "id": "example-loader",
+  "companions": {
+    "payload/helper.dll": "helper.dll",
+    "payload/settings.ini": "mod_tools/example-loader.ini",
+    "payload/icon.png": "mod_tools/example-loader/icon.png"
+  }
+}
+```
+
+Use regular files and canonical paths with forward slashes. The loader validates
+Win64 DLLs and lists their hashes in its trust check. It retains the authored
+descriptor in bundled modpacks and reads it again on Apply. A destination
+overlapping stock files, loader control paths, or another managed deployment
+is rejected before writes. Apply can reuse an identical unmanaged file while
+leaving its ownership with the player.
+
 ### 4. Install Health & Migration Report (`inspect_game()`)
 `inspect_game()` extends `GameStatus` with `steam_branch`, `steam_manifest_build`, `profile_dir`, `foreign_host_kind` (`"modloader-api"`, `"componentopierce-sideloader"`, `"jewaldt-mod-menu"`, or `"foreign-version-dll"`), `active_non_native`, standalone `dt_chainload_*.dll` auto-discovery awareness, and structured `GameHealthIssue(severity, code, title, detail, action)` records covering:
 - Disk-modified `dirttown.exe` (manifest reports a known stock build whose SHA-256 no longer matches — recommends Steam file verification).
@@ -81,7 +106,8 @@ The desktop stages direct archive imports unchecked.
   2. Native plugins & shader packs into `<game_dir>/dt_mods/<id>/` (with chainload) or `<game_dir>/mods/<id>/` (without chainload), streaming declared `assets` atomically via `atomic_copy_file()` for both plugins and shader packs and pruning removed files inside retained `assets/` directories on re-deploy, plus validated provider DLLs beside `dirttown.exe`.
   3. `proxy_version` mods as `<game_dir>/dt_chainload_<id>.dll` registered in `[chainload]`. Apply rejects occupied aliases unless the previous receipt owns the exact path and its digest matches. Older receipts can identify an alias by its saved file fingerprint. Reapply and Uninstall preserve and report aliases with modified contents or uncertain ownership.
      If a selected proxy matches an existing foreign `version.dll`, Apply saves the original as `dt_backup_version.dll` for restoration outside automatic chainload discovery. A different foreign `version.dll` is backed up as `dt_chainload_version.dll` for coexistence. An occupied backup path stops automatic preservation before Apply writes.
-  4. `proxy_winmm` mod as `<game_dir>/winmm.dll` plus tracked companion files (preserving any different pre-existing unmanaged `winmm.dll` as `dt_backup_winmm.dll`). Apply reuses identical unmanaged companions in place. A conflicting companion stops Apply before deployment writes. Reapply and Uninstall remove stale companions only when the previous receipt has the exact path and the recorded content digest matches. Older receipts can identify the file by its saved metadata. The digest also identifies files restored during Apply recovery. Cleanup preserves modified files, files from receipts without usable ownership records, and the parent directories.
+     Explicit chainload adapters also declare exact companion destinations. Apply rejects overlapping game paths and reuses identical unmanaged files in place. It records the installing adapter ID and source SHA-256 for each managed companion. Reapply and Uninstall use those records to remove unchanged companions and preserve player edits.
+  4. `proxy_winmm` mod as `<game_dir>/winmm.dll` plus tracked companion files. Apply preserves a pre-existing unmanaged `winmm.dll` as `dt_backup_winmm.dll` and stops if the backup path is occupied. It reuses identical unmanaged companions in place. A conflicting companion stops Apply before deployment writes. Reapply and Uninstall remove stale companions only when the previous receipt has the exact path and the recorded content digest matches. Older receipts can identify the file by its saved metadata. The digest also identifies files restored during Apply recovery. Cleanup preserves modified files, files from receipts without usable ownership records, and the parent directories.
   5. `overlay` mods into `<game_dir>/dt_overlays/<id>/`, generating `<game_dir>/dt_overlays/order.toml` (ascending priorities `10, 20, 30, ...` per `overlay_order`) and `<game_dir>/dt_overlays/site_edits.toml` (when `[[site_edit]]` entries exist).
   6. `community` mods into `<game_dir>/mods/<id>/` (and syncing any hybrid `official/<subid>/` into `<profile_dir>/mods/<subid>/` on `0.2.0` builds when `profile_dir` is available, preferring/filtering matching `official_subdir_formats` when multiple formats are bundled and emitting non-blocking warnings on format mismatches).
   7. `official` mods into `<profile_dir>/mods/<official_id>/` (with non-blocking build/format guidance warnings when mismatched against Public `0.1.0` or Staging `format = 1` vs `format = 2`) and `map` mods into `<profile_dir>/sites/<site_name>/`.
@@ -267,8 +293,10 @@ refusing a loadout with no surviving mod or chainload.
   for Windows Portable. Windows players can import extracted folders.
 - [x] Report installed Workshop, loader-recorded and unrecorded mod files.
   [Installed mod inventory](#installed-mod-inventory)
-- [ ] Look into adapters that deploy a third-party loader with its companion
-  DLLs, configs, and assets together and can remove them as a unit.
+- [x] Deploy declared companion DLLs, configs, and assets alongside a third-party
+  loader and remove its owned files on Uninstall.
+  [Authored chainload companions](#authored-chainload-companions)
+  Live startup with a real third-party loader and its declared files remains open.
 - [x] Let native packages require a minimum version of an existing hard
   dependency. [Versioned dependencies](#versioned-dependencies)
 - [x] Add a declarative way to require a registered service version.

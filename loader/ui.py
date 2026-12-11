@@ -5189,6 +5189,10 @@ class Window(QMainWindow):
                 notes.append(f"kept {len(preserved)} version proxy alias(es)")
                 for name in preserved:
                     self.append_log(f"Preserved version proxy alias {name!r} because its ownership could not be verified.")
+            if preserved := res.get("preserved_chainload_companions"):
+                notes.append(f"kept {len(preserved)} chainload companion file(s)")
+                for name in preserved:
+                    self.append_log(f"Preserved chainload companion {name!r} because its ownership could not be verified.")
             if save_switch := res.get("save_switch"):
                 notes.append(_save_switch_detail(save_switch))
                 if res.get("save_backup_id"):
