@@ -66,6 +66,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import core
 from core import (
     HOST_DLL_NAME,
     INGAME_CONTROL_ID,
@@ -2112,7 +2113,7 @@ class TrustWarningDialog(QDialog):
         badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         hdr.addWidget(badge)
         title_lbl = QLabel(
-            "Unrecognized mod archive" if chainload_override else "Only add or run third-party DLLs from trusted sources",
+            "Confirm third-party DLL import" if chainload_override else "Only add or run third-party DLLs from trusted sources",
             objectName="modTitle",
         )
         title_lbl.setWordWrap(True)
@@ -2126,7 +2127,7 @@ class TrustWarningDialog(QDialog):
 
         body_lbl = QLabel(
             (
-                "After you apply your mods, the loader will try this DLL at game startup. "
+                "The loader will try this DLL at game startup if you enable it and apply your mods. "
                 "Compatibility is unverified. DLLs run with your user permissions, so only continue if you trust it."
                 if chainload_override else
                 "Native Windows DLLs execute with full access to your computer and files. "
@@ -2448,11 +2449,18 @@ class Window(QMainWindow):
         self.import_btn = QPushButton("Import Mod / Pack…")
         self.import_btn.setMinimumHeight(30)
         self.import_btn.setToolTip(
-            "Import Dirt Town mod ZIPs, modpacks (.dtpack.zip), or modlist presets (.dtpreset.json) — "
-            "or drag & drop .zip / .json files onto this window"
+            "Import a mod ZIP, loose DLL, modpack (.dtpack.zip), or preset (.dtpreset.json). "
+            "You can also drop files or extracted mod folders onto this window."
         )
         self.import_btn.clicked.connect(self.on_import)
-        sl.addWidget(self.import_btn)
+        self.import_folder_btn = QPushButton("Import Folder…")
+        self.import_folder_btn.setMinimumHeight(30)
+        self.import_folder_btn.setToolTip("Select an extracted mod folder to import.")
+        self.import_folder_btn.clicked.connect(self.on_import_folder)
+        import_row = QHBoxLayout()
+        import_row.addWidget(self.import_btn, 1)
+        import_row.addWidget(self.import_folder_btn, 1)
+        sl.addLayout(import_row)
 
         self.library_btn = QPushButton("Library…", objectName="compactBtn")
         library_menu = QMenu(self.library_btn)
@@ -3009,7 +3017,7 @@ class Window(QMainWindow):
         for url in mime.urls():
             if url.isLocalFile():
                 p = Path(url.toLocalFile())
-                if p.suffix.lower() in (".zip", ".json"):
+                if p.suffix.lower() in (".zip", ".json", ".dll") or p.is_dir():
                     paths.append(p)
         return paths
 
@@ -3848,9 +3856,7 @@ class Window(QMainWindow):
             self.mod_conflict_lbl.setText(conflict)
             self.mod_conflict_lbl.setVisible(bool(conflict))
         else:
-            self.summary.setText(
-                "No mods imported yet. Click 'Import Mod ZIP…' or drag & drop Dirt Town mod ZIPs onto this window."
-            )
+            self.summary.setText("Drop a mod ZIP, extracted mod folder, or DLL here to import it.")
             self.mod_meta_lbl.setVisible(False)
             self.mod_conflict_lbl.setVisible(False)
         self._update_mod_counts_and_header()
@@ -4213,7 +4219,7 @@ class Window(QMainWindow):
                 is_pack = False
             if is_pack:
                 pack_paths.append(p)
-            elif p.suffix.lower() == ".json":
+            elif p.suffix.lower() == ".json" and not p.is_dir():
                 msg = "Not a recognized Dirt Town modlist preset (.dtpreset.json)."
                 errors.append((p.name, msg))
                 self.append_log(f"Import failed ({p.name}): {msg}")
@@ -4221,26 +4227,40 @@ class Window(QMainWindow):
                 mod_paths.append(p)
 
         imported: list[ModPackage] = []
+        auto_enable: list[ModPackage] = []
+        staged_ids: set[str] = set()
         cancelled_count = 0
-        for zip_path in mod_paths:
+        for source in mod_paths:
             try:
-                pkg = import_mod_zip(
-                    zip_path, self.data_dir,
+                stage_only = source.suffix.lower() == ".dll" or source.is_dir()
+                import_package = core.import_mod_source if stage_only else import_mod_zip
+                pkg = import_package(
+                    source, self.data_dir,
                     confirm_dlls=lambda entries, override: self.confirm_untrusted_dlls(
-                        entries, f"Import {zip_path.name}", chainload_override=override,
+                        entries, f"Import {source.name}", chainload_override=override,
                     ),
                 )
                 imported.append(pkg)
+                if stage_only:
+                    staged_ids.add(pkg.id)
+                else:
+                    auto_enable.append(pkg)
                 kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
                 self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}].")
             except ModImportCancelled:
                 cancelled_count += 1
             except Exception as err:
-                errors.append((zip_path.name, str(err)))
-                self.append_log(f"Import failed ({zip_path.name}): {err}")
+                errors.append((source.name, str(err)))
+                self.append_log(f"Import failed ({source.name}): {err}")
 
         if imported:
-            self._auto_enable_imported(imported)
+            if auto_enable:
+                self._auto_enable_imported(auto_enable)
+            if staged_ids:
+                stamp = library.deployment_selection_stamp(self._active_game_dir())
+                for mod_id in staged_ids:
+                    self.prefs.setValue(f"enabled/{mod_id}", False)
+                    self.prefs.setValue(f"library_restore_stamp/{mod_id}", stamp)
             self.reload_mods(select_id=imported[-1].id)
 
         if imported and not errors:
@@ -4266,11 +4286,11 @@ class Window(QMainWindow):
                 self._set_status_msg(f"Import failed: {errors[0][1]}", "error")
             else:
                 self._set_status_msg(
-                    f"Import failed for {len(errors)} archive(s): {errors[0][0]} — {errors[0][1]}",
+                    f"Import failed for {len(errors)} item(s): {errors[0][0]} — {errors[0][1]}",
                     "error",
                 )
         elif cancelled_count and not pack_paths:
-            self._set_status_msg(f"Cancelled import for {cancelled_count} archive(s).", "warning")
+            self._set_status_msg(f"Cancelled import for {cancelled_count} item(s).", "warning")
 
         for pack_path in pack_paths:
             if interactive:
@@ -4658,11 +4678,17 @@ class Window(QMainWindow):
             self,
             "Import Dirt Town Mods & Packs",
             "",
-            "Dirt Town Mods & Packs (*.zip *.json);;Mod / Pack ZIP (*.zip);;Modlist Presets (*.dtpreset.json *.json)",
+            "Dirt Town Mods & Packs (*.zip *.dll *.json);;Mod / Pack ZIP (*.zip);;"
+            "DLLs (*.dll);;Modlist Presets (*.dtpreset.json *.json)",
         )
         if not chosen:
             return
         self.import_zip_paths([Path(p) for p in chosen], interactive=True)
+
+    def on_import_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Import Extracted Dirt Town Mod Folder")
+        if chosen:
+            self.import_zip_paths([Path(chosen)], interactive=True)
 
     def on_remove_from_library(self) -> None:
         mod = self._selected_mod()

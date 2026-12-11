@@ -159,6 +159,57 @@ class TestQtUI(unittest.TestCase):
             win = ui.Window(kit_dir, data_dir, LOADER_DIR)
         return win
 
+    def test_qt_imports_folder_and_loose_dll_unchecked(self):
+        from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+        from PySide6.QtGui import QDropEvent
+        import ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, _ = _make_steam_fixture(root, b"LOCAL_IMPORT_QT")
+            data = root / "data"
+            archive = _make_native_zip(root / "preview.zip", "preview", "Preview", sha256_bytes(b"LOCAL_IMPORT_QT"))
+            folder = root / "Extracted mod.json"
+            with zipfile.ZipFile(archive) as mod_zip:
+                mod_zip.extractall(folder)
+            loose = root / "LooseHud.DLL"
+            loose.write_bytes(_make_win64_dll(b"LOOSE_HUD_QT"))
+            core.save_trust_prefs(data, {"suppress_unknown_dll_warning": True})
+            win = self._new_window(kit, data, game)
+            try:
+                with patch.object(ui.QFileDialog, "getExistingDirectory", return_value=str(folder)):
+                    win.import_folder_btn.click()
+                self.assertEqual([pkg.id for pkg in win.mods], ["preview"])
+                self.assertEqual(win.enabled_mods(), [])
+
+                with patch.object(ui.QFileDialog, "getOpenFileNames", return_value=([str(loose)], "")) as files, \
+                     patch.object(ui.TrustWarningDialog, "exec", lambda dialog: dialog.confirm_cancel()):
+                    win.import_btn.click()
+                self.assertIn("*.dll", files.call_args.args[-1])
+                self.assertEqual([pkg.id for pkg in win.mods], ["preview"])
+
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(path)) for path in (folder, loose)])
+                event = QDropEvent(
+                    QPointF(20, 20), Qt.DropAction.CopyAction, mime,
+                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                )
+
+                def approve(dialog):
+                    self.assertTrue(dialog.dont_show_checkbox.isHidden())
+                    self.assertIn(loose.name, dialog.summary_text)
+                    dialog.allow_btn.click()
+
+                with patch.object(ui.TrustWarningDialog, "exec", approve):
+                    win.dropEvent(event)
+                self.assertTrue(event.isAccepted())
+                win.reload_mods(restore_ingame=True)
+                self.assertEqual({pkg.kind for pkg in win.mods}, {"plugin", "proxy_version"})
+                self.assertEqual(win.enabled_mods(), [])
+                self.assertFalse((game / core.CONFIG_FILENAME).exists())
+            finally:
+                win.close()
+
     def test_qt_save_set_switch_requires_separate_confirmation(self):
         import ui
 
@@ -1468,6 +1519,50 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_imports_folder_and_loose_dll_unchecked(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            window = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(window.destroy)
+        window.withdraw()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit, game, _ = _make_steam_fixture(root, b"LOCAL_IMPORT_TK")
+            data = root / "data"
+            archive = _make_native_zip(root / "preview.zip", "preview", "Preview", sha256_bytes(b"LOCAL_IMPORT_TK"))
+            folder = root / "Extracted mod.json"
+            with zipfile.ZipFile(archive) as mod_zip:
+                mod_zip.extractall(folder)
+            loose = root / "LooseHud.DLL"
+            loose.write_bytes(_make_win64_dll(b"LOOSE_HUD_TK"))
+            core.save_trust_prefs(data, {"suppress_unknown_dll_warning": True})
+            with patch("steam.discover", return_value=[game]):
+                app = ui_tk.TkLoaderApp(window, kit, data, LOADER_DIR)
+
+            with patch.object(ui_tk.filedialog, "askdirectory", return_value=str(folder)):
+                app._import_folder_btn.invoke()
+            self.assertEqual([pkg.id for pkg in app.mods], ["preview"])
+            self.assertEqual(app.enabled_mods(), [])
+
+            with patch.object(ui_tk.filedialog, "askopenfilenames", return_value=(str(loose),)) as files, \
+                 patch.object(app, "confirm_untrusted_dlls", return_value=False) as confirm:
+                app._import_btn.invoke()
+                self.assertIn(("DLLs", "*.dll"), files.call_args.kwargs["filetypes"])
+                self.assertTrue(confirm.call_args.kwargs["chainload_override"])
+            self.assertEqual([pkg.id for pkg in app.mods], ["preview"])
+
+            with patch.object(app, "confirm_untrusted_dlls", return_value=True) as confirm:
+                app.on_dropped_files([folder, loose])
+                self.assertTrue(confirm.call_args.kwargs["chainload_override"])
+            app.reload_mods(restore_ingame=True)
+            self.assertEqual({pkg.kind for pkg in app.mods}, {"plugin", "proxy_version"})
+            self.assertEqual(app.enabled_mods(), [])
+            self.assertFalse((game / core.CONFIG_FILENAME).exists())
+
     def test_tk_save_set_switch_requires_separate_confirmation(self):
         import tkinter as tk
         import ui_tk

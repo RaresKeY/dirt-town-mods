@@ -24,6 +24,7 @@ try:
 except ImportError:  # pragma: no cover - Windows Portable stdlib fallback
     _PILImage = None  # type: ignore[assignment]
 
+import core
 from core import (
     HOST_DLL_NAME,
     INGAME_CONTROL_ID,
@@ -1656,7 +1657,7 @@ class TkTrustWarningDialog:
         badge.pack(side="left", padx=(0, 8))
         title = tk.Label(
             hdr,
-            text="Unrecognized mod archive" if chainload_override else "Only add or run third-party DLLs from trusted sources",
+            text="Confirm third-party DLL import" if chainload_override else "Only add or run third-party DLLs from trusted sources",
             bg=BG, fg="#f2f2f2", font=(UI_FONT, 10, "bold"), anchor="w", justify="left",
         )
         title.pack(side="left", fill="x", expand=True)
@@ -1670,7 +1671,7 @@ class TkTrustWarningDialog:
         message = tk.Label(
             content,
             text=(
-                "After you apply your mods, the loader will try this DLL at game startup. "
+                "The loader will try this DLL at game startup if you enable it and apply your mods. "
                 "Compatibility is unverified. DLLs run with your user permissions, so only continue if you trust it."
                 if chainload_override else
                 "Native Windows DLLs execute with full access to your computer and files. "
@@ -2068,12 +2069,20 @@ class TkLoaderApp:
         self._mp_summary_tip = _TkTooltip(self.mp_summary_frame)
         self._mp_summary_lbl_tip = _TkTooltip(self.mp_summary_lbl)
 
+        self._import_row = tk.Frame(left, bg=BG)
+        self._import_row.pack(fill="x")
         self._import_btn = tk.Button(
-            left, text="Import Mod ZIP…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            self._import_row, text="Import Mod / Pack…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
             font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
             padx=10, pady=5, cursor="hand2", command=self.on_import,
         )
-        self._import_btn.pack(fill="x")
+        self._import_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._import_folder_btn = tk.Button(
+            self._import_row, text="Import Folder…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=5, cursor="hand2", command=self.on_import_folder,
+        )
+        self._import_folder_btn.pack(side="left", fill="x", expand=True)
 
         library_row = tk.Frame(left, bg=BG)
         library_row.pack(fill="x", pady=(4, 0))
@@ -2737,7 +2746,7 @@ class TkLoaderApp:
             self._mp_summary_tooltip_text = mp_sum["tooltip"]
             self._mp_summary_tip.set_text(mp_sum["tooltip"])
             self._mp_summary_lbl_tip.set_text(mp_sum["tooltip"])
-            self.mp_summary_frame.pack(fill="x", pady=(0, 6), before=self._import_btn)
+            self.mp_summary_frame.pack(fill="x", pady=(0, 6), before=self._import_row)
         else:
             self._mp_summary_tooltip_text = ""
 
@@ -3014,7 +3023,7 @@ class TkLoaderApp:
         self.mp_strip.pack_forget()
         if mod is None:
             self.mod_title_var.set("No mods imported")
-            self.summary_var.set("No mods imported yet. Click 'Import Mod ZIP…' to add Dirt Town mods.")
+            self.summary_var.set("Use Import Mod / Pack… or Import Folder… to add mods.")
         else:
             enabled_ids = {m.id for m in self.enabled_mods()}
             checked = mod.id in enabled_ids
@@ -3398,7 +3407,7 @@ class TkLoaderApp:
                 self._mods_canvas.pack(side="left", fill="both", expand=True)
                 self._mods_scroll.pack(side="right", fill="y")
             empty_lbl = tk.Label(
-                self.mods_box, text="No mods imported yet.\nClick 'Import Mod ZIP…'.",
+                self.mods_box, text="No mods imported yet.",
                 bg=BG, fg=MUTED, font=(UI_FONT, 9), justify="left", anchor="w",
             )
             empty_lbl.pack(fill="x", pady=4)
@@ -3817,18 +3826,20 @@ class TkLoaderApp:
 
     def import_zip_paths(self, paths: list[Path]) -> tuple[list[ModPackage], list[tuple[str, str]]]:
         imported: list[ModPackage] = []
+        auto_enable: list[ModPackage] = []
+        staged_ids: set[str] = set()
         errors: list[tuple[str, str]] = []
         cancelled_count = 0
         pack_imported = False
-        for zip_path in paths:
+        for source in paths:
             try:
-                if _PACKS_AVAILABLE and is_pack_file(zip_path):
-                    entries = collect_untrusted_dll_entries(archive_paths=[zip_path])
-                    if entries and not self.confirm_untrusted_dlls(entries, f"Import {zip_path.name}"):
+                if _PACKS_AVAILABLE and is_pack_file(source):
+                    entries = collect_untrusted_dll_entries(archive_paths=[source])
+                    if entries and not self.confirm_untrusted_dlls(entries, f"Import {source.name}"):
                         cancelled_count += 1
                         continue
                     pack_res = apply_pack_import(
-                        zip_path,
+                        source,
                         self.kit_dir,
                         self.data_dir,
                         overwrite_profile=True,
@@ -3837,29 +3848,43 @@ class TkLoaderApp:
                     )
                     pack_imported = True
                     imported.extend(pack_res.imported_mods)
+                    auto_enable.extend(pack_res.imported_mods)
                     self.append_log(
                         f"Imported mod pack '{pack_res.profile_name}' "
                         f"({len(pack_res.imported_mods)} bundled mod(s) added)."
                     )
                     self.refresh_profiles(select_name=pack_res.profile_name)
                 else:
-                    pkg = import_mod_zip(
-                        zip_path, self.data_dir,
+                    stage_only = source.suffix.lower() == ".dll" or source.is_dir()
+                    import_package = core.import_mod_source if stage_only else import_mod_zip
+                    pkg = import_package(
+                        source, self.data_dir,
                         confirm_dlls=lambda entries, override: self.confirm_untrusted_dlls(
-                            entries, f"Import {zip_path.name}", chainload_override=override,
+                            entries, f"Import {source.name}", chainload_override=override,
                         ),
                     )
                     imported.append(pkg)
+                    if stage_only:
+                        staged_ids.add(pkg.id)
+                    else:
+                        auto_enable.append(pkg)
                     kind_lbl = MOD_KIND_LABELS.get(pkg.kind, pkg.kind)
                     self.append_log(f"Imported {pkg.name} v{pkg.version} ({pkg.id}) [{kind_lbl}].")
             except ModImportCancelled:
                 cancelled_count += 1
             except Exception as err:
-                errors.append((zip_path.name, str(err)))
-                self.append_log(f"Import failed ({zip_path.name}): {err}")
+                errors.append((source.name, str(err)))
+                self.append_log(f"Import failed ({source.name}): {err}")
 
         if imported:
-            self._auto_enable_imported(imported)
+            if auto_enable:
+                self._auto_enable_imported(auto_enable)
+            if staged_ids:
+                stamp = library.deployment_selection_stamp(self._active_game_dir())
+                for mod_id in staged_ids:
+                    self.prefs[f"enabled:{mod_id}"] = False
+                    self.prefs[f"library_restore_stamp:{mod_id}"] = stamp
+                self._save_prefs()
             self.reload_mods(select_id=imported[-1].id)
         elif pack_imported:
             self.reload_mods()
@@ -3887,11 +3912,11 @@ class TkLoaderApp:
                 self._set_status_msg(f"Import failed: {errors[0][1]}", "error")
             else:
                 self._set_status_msg(
-                    f"Import failed for {len(errors)} archive(s): {errors[0][0]} — {errors[0][1]}",
+                    f"Import failed for {len(errors)} item(s): {errors[0][0]} — {errors[0][1]}",
                     "error",
                 )
         elif cancelled_count and not pack_imported:
-            self._set_status_msg(f"Cancelled import for {cancelled_count} archive(s).", "warning")
+            self._set_status_msg(f"Cancelled import for {cancelled_count} item(s).", "warning")
         return imported, errors
 
     def _on_root_destroy(self, event) -> None:
@@ -3960,35 +3985,36 @@ class TkLoaderApp:
         return parse_chainload_csv(raw_chain) if raw_chain else []
 
     def _handle_incoming_files(self, paths: list[Path], *, show_error_dialog: bool = False) -> None:
-        candidates = [Path(p) for p in paths if Path(p).suffix.lower() in (".zip", ".json")]
+        candidates = [Path(p) for p in paths]
+        candidates = [p for p in candidates if p.suffix.lower() in (".zip", ".json", ".dll") or p.is_dir()]
         if not candidates:
             if paths:
                 self._set_status_msg(
-                    "Drop or select a .zip mod, .dtpack.zip modpack, or .dtpreset.json preset.",
+                    "Choose a mod ZIP, extracted folder, loose DLL, modpack, or preset.",
                     "warning",
                 )
             return
 
         pack_paths: list[Path] = []
-        mod_zips: list[Path] = []
+        mod_paths: list[Path] = []
         other_jsons: list[Path] = []
         for path in candidates:
             if self._is_pack_file_path(path):
                 pack_paths.append(path)
-            elif path.suffix.lower() == ".zip":
-                mod_zips.append(path)
-            else:
+            elif path.suffix.lower() == ".json" and not path.is_dir():
                 other_jsons.append(path)
+            else:
+                mod_paths.append(path)
 
-        if mod_zips:
-            imported, errors = self.import_zip_paths(mod_zips)
+        if mod_paths:
+            imported, errors = self.import_zip_paths(mod_paths)
             if show_error_dialog and errors and not imported:
                 messagebox.showerror("Import Failed", "\n".join(f"{name}: {msg}" for name, msg in errors[:5]))
 
         for pack_path in pack_paths:
             self.open_pack_import(pack_path)
 
-        if other_jsons and not pack_paths and not mod_zips:
+        if other_jsons and not pack_paths and not mod_paths:
             msg = f"Not a Dirt Town modpack or preset: {other_jsons[0].name}"
             self.append_log(msg)
             self._set_status_msg(msg, "warning")
@@ -4000,16 +4026,23 @@ class TkLoaderApp:
 
     def on_import(self) -> None:
         chosen = filedialog.askopenfilenames(
+            parent=self.root,
             title="Import Dirt Town Mods & Packs",
             filetypes=[
-                ("Mods & Packs", "*.zip *.json"),
+                ("Mods & Packs", "*.zip *.dll *.json"),
                 ("ZIP Archives", "*.zip"),
+                ("DLLs", "*.dll"),
                 ("Modlist Presets", "*.dtpreset.json *.json"),
             ],
         )
         if not chosen:
             return
         self._handle_incoming_files([Path(p) for p in chosen], show_error_dialog=True)
+
+    def on_import_folder(self) -> None:
+        chosen = filedialog.askdirectory(parent=self.root, title="Import Extracted Dirt Town Mod Folder")
+        if chosen:
+            self._handle_incoming_files([Path(chosen)], show_error_dialog=True)
 
     def on_remove_from_library(self) -> None:
         mod = self._selected_mod()
