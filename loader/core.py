@@ -7412,8 +7412,9 @@ def deploy_to_steam(
         cleanup_profile = prev_profile_dir
         same_profile = cleanup_profile == effective_profile_dir
         expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
+        verified_hybrid_format = expected_off_fmt if detected_build is not None else None
         hybrid_official = {
-            mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt, warnings) for mod in community_mods
+            mod.id: _select_hybrid_official_payloads(mod, verified_hybrid_format, warnings) for mod in community_mods
         } if effective_profile_dir is not None else {}
         requested_maps = [str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())]
         requested_official = [str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods]

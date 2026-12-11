@@ -228,11 +228,15 @@ class TestDeployPreflight(unittest.TestCase):
         })
         player = _write(self.profile, "mods/player-content/player.txt", b"player mod")
         cloud = _write(self.profile, "saves/steam_autocloud.vdf", b"Cloud marker")
-        with patch.object(core, "expected_official_format_for_build", return_value=None):
+        exe = self.game / "dirttown.exe"
+        known_exe = exe.read_bytes()
+        exe.write_bytes(b"an unrecognized game executable")
+        with patch.object(core.steam, "detect_steam_branch", return_value=("staging", "27290801")):
             previous = self._apply(package)
         self.assertEqual(previous["managed_official_mods"], ["older"])
         self.assertTrue((self.profile / "mods/older/mod.toml").is_file())
 
+        exe.write_bytes(known_exe)
         current = self._apply(package)
         self.assertEqual(current["managed_official_mods"], [])
         self.assertFalse((self.profile / "mods/older").exists())
