@@ -267,8 +267,9 @@ refusing a loadout with no surviving mod or chainload.
 **Compatibility** in Qt and Tk reports native hook evidence for checked mods
 in the deployment log. Use `native-hooks --game <folder>` from the CLI. It
 uses the normal default selection, or accepts `--profile <name>` or repeated
-`--mod <id>` to compare a particular set. `--json` includes coverage per
-component and each intersecting half-open RVA range.
+`--mod <id>` to compare a particular set. Text output lists conflicting or
+unverified ranges first and groups shared sites by component pair. `--json`
+includes coverage per component and each intersecting half-open RVA range.
 
 The catalog is part of the loader and matches the exact SHA-256 of the
 selected executable and each audited DLL, including the bundled host used

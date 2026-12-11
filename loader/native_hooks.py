@@ -211,12 +211,19 @@ def format_native_hooks(report: NativeHookReport) -> str:
         "collision": "conflicting ranges", "chainable": "chainable site",
         "identical-patch": "identical patch", "unverified": "overlap with unknown effect",
     }
+    shared: dict[tuple[str, str, str], int] = {}
     for overlap in report.overlaps:
         left, right = overlap.left, overlap.right
+        if overlap.status in ("chainable", "identical-patch"):
+            pair = overlap.status, left.mod_id, right.mod_id
+            shared[pair] = shared.get(pair, 0) + 1
+            continue
         lines.append(
             f"[{labels[overlap.status]}] {left.mod_id} {left.kind} [0x{left.rva:X}, 0x{left.end:X}) "
             f"and {right.mod_id} {right.kind} [0x{right.rva:X}, 0x{right.end:X})"
         )
+    for (status, left_id, right_id), count in sorted(shared.items()):
+        lines.append(f"[{labels[status]}] {left_id} and {right_id} · {count} site(s)")
     if not report.overlaps and any(entry.status == "audited" and entry.sites for entry in report.coverage):
         lines.append("No ranges overlap across the audited sites in this selection.")
     lines.append("The report covers static audited sites. Runtime conditions and external hooks can change what loads.")

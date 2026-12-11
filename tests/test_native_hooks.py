@@ -75,7 +75,10 @@ class TestNativeHooks(unittest.TestCase):
         ])
         self.assertEqual(sum(item.left.mod_id == "<host>" for item in report.overlaps), 2)
         self.assertEqual([item.status for item in report.coverage], ["audited"] * 3)
-        self.assertIn("Explicit chainloads have no native hook evidence", native_hooks.format_native_hooks(report))
+        summary = native_hooks.format_native_hooks(report)
+        self.assertIn("Explicit chainloads have no native hook evidence", summary)
+        self.assertIn("[chainable site] alpha and beta · 2 site(s)", summary)
+        self.assertLess(summary.index("[conflicting ranges]"), summary.index("[chainable site]"))
 
         import main as cli
 
