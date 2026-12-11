@@ -526,9 +526,21 @@ checkpoints. Files beside the selected profile and the Steam Cloud marker
 kept their bytes.
 
 Dirt Town can use `out` → `home` → `local` inside the game installation
-as an offline profile. Deployments that write custom maps or official mods
-inside that profile still need separate recovery support for the nested
-game and profile directories.
+as an offline profile. Select that existing folder under
+**Steam Installation → Advanced → Profile folder** or pass it explicitly
+with `--profile-dir` for Apply and Uninstall. Apply supports custom maps
+and official mods in that profile on a recognized game build. It validates
+the nested path before preparing a save switch. The deployment journal
+records writes under the selected profile's `mods` and `sites` separately
+from game-folder writes. Recover an interrupted Apply with the same
+explicit profile and any other affected profiles.
+
+On a copied Public installation, the Windows loader completed three
+offline map switches under Proton. It restored the edited map, saves,
+and vehicle sidecars byte-for-byte. The updated loader also resumed
+a switch left pending by v0.6.9 when that version rejected the nested
+profile. Both replays kept unrelated sidecars and the Steam Cloud marker
+intact.
 
 Presentation-only mods can share the active vanilla saves. A new map-only
 loadout can start with a copy of vanilla progress. A new site-changing
