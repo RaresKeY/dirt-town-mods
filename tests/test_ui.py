@@ -51,6 +51,7 @@ def _make_native_zip(
     name: str,
     stock_sha: str,
     *,
+    version: str = "1.0.0",
     priority: int = 50,
     conflicts: list[str] | None = None,
     requires: list[str] | None = None,
@@ -67,7 +68,7 @@ def _make_native_zip(
         "schema": 2,
         "id": mod_id,
         "name": name,
-        "version": "1.0.0",
+        "version": version,
         "summary": summary if summary is not None else f"Synthetic native mod {name}",
         "steam_app_id": "5275590",
         "steam_build_id": "27184849",
@@ -1333,6 +1334,91 @@ class TestQtUI(unittest.TestCase):
 
 
 class TestTkUI(unittest.TestCase):
+    def test_tk_archive_and_restore_library_versions(self):
+        import tkinter as tk
+        import ui_tk
+
+        try:
+            root_tk = tk.Tk()
+        except tk.TclError as err:
+            self.skipTest(f"Tk display unavailable: {err}")
+        self.addCleanup(root_tk.destroy)
+        root_tk.withdraw()
+
+        stock = b"SYNTH_STOCK_TK_LIBRARY"
+        stock_sha = sha256_bytes(stock)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kit_dir, game_dir, _profile_dir = _make_steam_fixture(root, stock)
+            data_dir = root / "data"
+            bundled = _make_native_zip(root / "bundled.zip", "base-mod", "Base Mod", stock_sha)
+            imported = _make_native_zip(root / "imported.zip", "base-mod", "Base Mod", stock_sha, version="2.0.0")
+            dependent = _make_native_zip(
+                root / "dependent.zip", "dependent-mod", "Dependent Mod", stock_sha, requires=["base-mod"],
+            )
+            core.import_mod_zip(bundled, kit_dir)
+            core.import_mod_zip(imported, data_dir)
+            core.import_mod_zip(dependent, data_dir)
+            core.save_profile(data_dir, "Our Loadout", ["base-mod", "dependent-mod"])
+            deployed = game_dir / "mods" / "base-mod"
+            deployed.mkdir(parents=True)
+            (deployed / "base_mod.dll").write_bytes(b"deployed copy")
+            (game_dir / core.STATE_FILENAME).write_text(
+                json.dumps({"enabled_mods": ["base-mod"]}), encoding="utf-8",
+            )
+
+            with patch("steam.discover", return_value=[game_dir]):
+                app = ui_tk.TkLoaderApp(root_tk, kit_dir, data_dir, LOADER_DIR)
+            app.select_mod("base-mod")
+            self.assertEqual({mod.id for mod in app.enabled_mods()}, {"base-mod", "dependent-mod"})
+            with patch.object(ui_tk.messagebox, "askokcancel", return_value=False):
+                app._library_menu.invoke("Remove from Library")
+            self.assertEqual(len(app.mods), 2)
+            with patch.object(ui_tk.messagebox, "askokcancel", return_value=True) as confirm:
+                app._library_menu.invoke("Remove from Library")
+            notice = confirm.call_args.args[1]
+            for text in ("Dependent Mod", "Our Loadout", "Apply to Steam"):
+                self.assertIn(text, notice)
+            self.assertEqual([mod.id for mod in app.mods], ["dependent-mod"])
+            self.assertEqual(app.enabled_mods(), [])
+            self.assertEqual((deployed / "base_mod.dll").read_bytes(), b"deployed copy")
+            self.assertEqual(core.load_profiles(data_dir)["Our Loadout"]["enabled_ids"], ["base-mod", "dependent-mod"])
+            self.assertTrue(app.apply_profile_by_name("Our Loadout"))
+            self.assertIn("missing 1 mod", app.status_var.get())
+
+            newest = _make_native_zip(root / "newest.zip", "base-mod", "Base Mod", stock_sha, version="3.0.0")
+            core.import_mod_zip(newest, data_dir)
+            app.reload_mods()
+            entries = ui_tk.library.list_archived(kit_dir, data_dir)
+            self.assertEqual({entry.mod.version for entry in entries}, {"1.0.0", "2.0.0"})
+            selected = next(entry for entry in entries if entry.mod.version == "2.0.0")
+            with patch.object(ui_tk.messagebox, "askokcancel", return_value=False) as confirm:
+                self.assertFalse(app._restore_archived_mod(selected, root_tk))
+            self.assertIn("v2.0.0", confirm.call_args.args[1])
+            self.assertIn("v3.0.0", confirm.call_args.args[1])
+
+            def choose_archived_version(dialog):
+                body, = dialog.winfo_children()
+                controls = [widget for row in body.winfo_children() for widget in row.winfo_children()]
+                listbox = next(widget for widget in controls if isinstance(widget, tk.Listbox))
+                listbox.selection_clear(0, "end")
+                listbox.selection_set(entries.index(selected))
+                restore = next(
+                    widget for widget in controls if isinstance(widget, tk.Button) and widget["text"] == "Restore"
+                )
+                restore.invoke()
+
+            with (
+                patch.object(root_tk, "wait_window", side_effect=choose_archived_version),
+                patch.object(ui_tk.messagebox, "askokcancel", return_value=True),
+            ):
+                app.on_archived_mods()
+            self.assertEqual(app._selected_mod().version, "2.0.0")
+            self.assertFalse(app.mod_check_vars["base-mod"].get())
+            self.assertEqual(
+                {entry.mod.version for entry in ui_tk.library.list_archived(kit_dir, data_dir)}, {"1.0.0", "3.0.0"},
+            )
+
     def test_tk_dll_confirmation_actions_stay_visible_at_high_dpi(self):
         import tkinter as tk
         import ui_tk

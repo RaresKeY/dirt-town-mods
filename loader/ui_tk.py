@@ -89,6 +89,7 @@ from core import (
     uninstall_from_steam,
     write_config_text,
 )
+import library
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 try:
@@ -2059,6 +2060,22 @@ class TkLoaderApp:
         )
         self._import_btn.pack(fill="x")
 
+        self._library_btn = tk.Menubutton(
+            left, text="Library…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=4, cursor="hand2", direction="below",
+        )
+        self._library_menu = tk.Menu(
+            self._library_btn, tearoff=0, bg=BTN, fg=FG,
+            activebackground=BTN_ACTIVE, activeforeground=FG, font=(UI_FONT, 9),
+        )
+        self._library_menu.add_command(
+            label="Remove from Library", state="disabled", command=self.on_remove_from_library,
+        )
+        self._library_menu.add_command(label="Archived Mods…", command=self.on_archived_mods)
+        self._library_btn.configure(menu=self._library_menu)
+        self._library_btn.pack(fill="x", pady=(4, 0))
+
         tk.Frame(body, bg=BORDER, width=1).pack(side="left", fill="y")
 
         # Right Pane: Clean 2-Zone Vertical Split (Top = Mod Inspector, Bottom = Always-Visible Steam Setup & Log)
@@ -2938,6 +2955,7 @@ class TkLoaderApp:
 
     def _refresh_selected_mod_ui(self) -> None:
         mod = self._selected_mod()
+        self._library_menu.entryconfigure("Remove from Library", state="normal" if mod is not None else "disabled")
         self.mod_state_pill.pack_forget()
         self._meta_dot.pack_forget()
         self.mod_kind_pill.pack_forget()
@@ -3228,8 +3246,12 @@ class TkLoaderApp:
         self._refresh_row_styles()
         self._refresh_selected_mod_ui()
         self.rebuild_providers()
-        self.append_log(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).")
-        self._set_status_msg(f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled).", "ok")
+        status = f"Loaded profile '{name}' ({len(valid_enabled)} mod(s) enabled)."
+        self.append_log(status)
+        if missing:
+            self._set_status_msg(f"Profile '{name}' is missing {len(missing)} mod(s).", "warning")
+        else:
+            self._set_status_msg(status, "ok")
         return True
 
     def save_current_profile(self, name: str) -> bool:
@@ -3919,6 +3941,113 @@ class TkLoaderApp:
         if not chosen:
             return
         self._handle_incoming_files([Path(p) for p in chosen], show_error_dialog=True)
+
+    def on_remove_from_library(self) -> None:
+        mod = self._selected_mod()
+        if mod is None:
+            return
+        try:
+            impact = library.inspect_removal(
+                self.kit_dir, self.data_dir, mod.id, {m.id for m in self.enabled_mods()}, self._active_game_dir(),
+            )
+            if not messagebox.askokcancel(
+                "Remove from Library", library.removal_message(mod.name, impact), default="cancel", parent=self.root,
+            ):
+                return
+            library.archive_mod(self.kit_dir, self.data_dir, mod.id)
+        except (OSError, ValueError) as err:
+            messagebox.showerror("Could Not Remove Mod", str(err), parent=self.root)
+            return
+        status = f"Moved {mod.name} to Archived Mods."
+        if impact.is_deployed:
+            status += " Close Dirt Town and use Apply to Steam."
+        self._finish_library_change(mod.id, status)
+
+    def on_archived_mods(self) -> None:
+        try:
+            archived = library.list_archived(self.kit_dir, self.data_dir)
+        except (OSError, ValueError) as err:
+            messagebox.showerror("Could Not Open Archived Mods", str(err), parent=self.root)
+            return
+        if not archived:
+            messagebox.showinfo("Archived Mods", "There are no archived mods.", parent=self.root)
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Archived Mods")
+        win.geometry("590x320")
+        win.minsize(390, 220)
+        win.transient(self.root)
+        win.configure(bg=BG)
+
+        body = tk.Frame(win, bg=BG, padx=14, pady=12)
+        body.pack(fill="both", expand=True)
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        list_frame = tk.Frame(body, bg=BG)
+        list_frame.pack(fill="both", expand=True)
+        list_frame.grid_rowconfigure(0, weight=1)
+        list_frame.grid_columnconfigure(0, weight=1)
+        entries = tk.Listbox(
+            list_frame, bg=FIELD, fg=FG, selectbackground="#323b45", selectforeground="#ffffff",
+            font=(UI_FONT, 9), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            activestyle="none", exportselection=False,
+        )
+        entries.grid(row=0, column=0, sticky="nsew")
+        scrollbar = tk.Scrollbar(list_frame, orient="vertical", command=entries.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal = tk.Scrollbar(list_frame, orient="horizontal", command=entries.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        entries.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        entries.insert("end", *(entry.label for entry in archived))
+        entries.selection_set(0)
+
+        def restore() -> None:
+            selection = entries.curselection()
+            if selection and self._restore_archived_mod(archived[selection[0]], win):
+                win.destroy()
+
+        tk.Button(
+            footer, text="Restore", bg=ACCENT, fg=ACCENT_FG, activebackground=ACCENT_ACTIVE,
+            font=(UI_FONT, 9, "bold"), relief="flat", padx=12, pady=4, command=restore,
+        ).pack(side="right")
+        tk.Button(
+            footer, text="Close", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 9), relief="flat", padx=12, pady=4, command=win.destroy,
+        ).pack(side="right", padx=(0, 6))
+        win.bind("<Escape>", lambda _e: win.destroy())
+        entries.focus_set()
+        win.grab_set()
+        self.root.wait_window(win)
+
+    def _restore_archived_mod(self, entry: library.ArchivedMod, parent: tk.Misc) -> bool:
+        try:
+            current = next(
+                (mod for mod in discover_mods(self.kit_dir, self.data_dir) if mod.id == entry.mod.id), None,
+            )
+            if current is not None and not messagebox.askokcancel(
+                "Replace Library Copy", library.replacement_message(current, entry),
+                default="cancel", parent=parent,
+            ):
+                return False
+            mod = library.restore_archived(self.kit_dir, self.data_dir, entry, replace=current is not None)
+        except (OSError, ValueError) as err:
+            messagebox.showerror("Could Not Restore Mod", str(err), parent=parent)
+            return False
+        self._finish_library_change(mod.id, f"Restored {mod.name} v{mod.version} unchecked.", select_id=mod.id)
+        return True
+
+    def _finish_library_change(self, mod_id: str, status: str, *, select_id: str | None = None) -> None:
+        self.prefs[f"enabled:{mod_id}"] = False
+        self.reload_mods(select_id=select_id)
+        self.append_log(status)
+        try:
+            self._save_prefs()
+        except OSError as err:
+            self.append_log(f"Could not save the current selection ({err}).")
+            self._set_status_msg("Library updated. Could not save the current selection.", "warning")
+        else:
+            self._set_status_msg(status, "ok")
 
     def export_pack_to_file(
         self,
