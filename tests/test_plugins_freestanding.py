@@ -227,7 +227,10 @@ class TestAllPluginsFreestanding(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="dt-qh400-sim-test-") as td:
             exe = Path(td) / ("test_heli_sim.exe" if is_win else "test_heli_sim")
             src = ROOT / "mods/qh400-helicopter/tests/test_heli_sim.cpp"
-            subprocess.run([cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", *win_flags, str(src), "-o", str(exe)], check=True)
+            subprocess.run(
+                [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", *win_flags, f"-I{ROOT / 'sdk'}", str(src), "-o", str(exe)],
+                check=True,
+            )
             res = subprocess.run([str(exe)], cwd=str(ROOT / "mods/qh400-helicopter"), check=True, capture_output=True, text=True)
             self.assertIn("ALL QH-400 SIM, CONTROLS & AUDIO UNIT TESTS PASSED!", res.stdout)
 

@@ -52,7 +52,7 @@ Customize every Keyboard, Mouse button, Gamepad button, Trigger, or Stick direct
 
 ```bash
 # Run host-side physics, control-layout, and 48 kHz audio mixer tests
-c++ -std=c++20 -O2 -Wall -Wextra mods/qh400-helicopter/tests/test_heli_sim.cpp -o /tmp/test_heli_sim && /tmp/test_heli_sim && rm -f /tmp/test_heli_sim
+c++ -std=c++20 -O2 -Wall -Wextra -Isdk mods/qh400-helicopter/tests/test_heli_sim.cpp -o /tmp/test_heli_sim && /tmp/test_heli_sim && rm -f /tmp/test_heli_sim
 
 # Compile freestanding Win64 qh400_heli.dll (requires Clang + LLD + llvm-dlltool + DXC v1.10.2611)
 python3 mods/qh400-helicopter/build.py --dxc /path/to/dxc --out dist/qh400_heli.dll
