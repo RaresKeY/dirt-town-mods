@@ -7,6 +7,7 @@ plugin DLLs under <game_dir>/mods/<id>/ without ever modifying dirttown.exe on d
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -33,6 +34,7 @@ except ImportError:  # pragma: no cover - Python 3.10 fallback
 import steam
 import dxilpatch
 import saves
+from deployment_journal import DeploymentJournal, pending_deployment, recover_deployment
 from saves import (
     GameBackupInfo,
     LoaderBackupRecord,
@@ -1240,7 +1242,7 @@ def _remove_empty_parents(start_dir: Path, stop_at: Path) -> None:
             if cur.resolve() == stop_resolved or not cur.resolve().is_relative_to(stop_resolved):
                 break
             if cur.is_dir() and not cur.is_symlink():
-                cur.rmdir()
+                _deployment_rmdir(cur)
                 cur = cur.parent
             else:
                 break
@@ -1263,7 +1265,7 @@ def _sync_directory_atomic(
     if dst_dir.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink directory: {dst_dir}")
     src_resolved = src_dir.resolve()
-    dst_dir.mkdir(parents=True, exist_ok=True)
+    _deployment_mkdir(dst_dir, parents=True, exist_ok=True)
     desired: set[PurePosixPath] = set()
     for path in sorted(src_dir.rglob("*")):
         if path.is_symlink():
@@ -1300,10 +1302,10 @@ def _sync_directory_atomic(
             continue
         rel = PurePosixPath(existing.relative_to(dst_dir).as_posix())
         if existing.is_file() and rel not in desired and rel.as_posix() not in preserve_paths:
-            existing.unlink()
+            _deployment_unlink(existing)
         elif existing.is_dir():
             try:
-                existing.rmdir()
+                _deployment_rmdir(existing)
             except OSError:
                 pass
 
@@ -1394,10 +1396,61 @@ def operation_lock(data_dir: Path):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def atomic_write(path: Path, data: bytes | bytearray) -> None:
+_active_deployment: ContextVar[DeploymentJournal | None] = ContextVar("active_deployment", default=None)
+
+
+def _remember_deployment_path(path: Path, *, recursive: bool = False) -> None:
+    journal = _active_deployment.get()
+    if journal is not None:
+        journal.remember(path, recursive=recursive)
+
+
+def _deployment_mkdir(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
+    if not path.is_dir():
+        _remember_deployment_path(path)
+    path.mkdir(parents=parents, exist_ok=exist_ok)
+
+
+def _deployment_unlink(path: Path) -> None:
+    _remember_deployment_path(path)
+    path.unlink()
+
+
+def _deployment_rmdir(path: Path) -> None:
+    _remember_deployment_path(path)
+    path.rmdir()
+
+
+def _deployment_rmtree(path: Path) -> None:
+    _remember_deployment_path(path, recursive=True)
+    shutil.rmtree(path)
+
+
+def _deployment_replace(source: Path, destination: Path) -> None:
+    _remember_deployment_path(source)
+    _remember_deployment_path(destination)
+    os.replace(source, destination)
+
+
+def _atomic_stage(path: Path) -> tuple[Path, str]:
+    journal = _active_deployment.get()
+    if journal is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path.with_name(path.name + ".dt-tmp"), "wb"
+    journal.remember(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".dt-tmp")
-    tmp.write_bytes(data)
+    temporary = path.with_name(f".dt-apply-{secrets.token_hex(12)}.tmp")
+    journal.remember(temporary)
+    return temporary, "xb"
+
+
+def atomic_write(path: Path, data: bytes | bytearray) -> None:
+    tmp, mode = _atomic_stage(path)
+    with tmp.open(mode) as stream:
+        stream.write(data)
+        if mode == "xb":
+            stream.flush()
+            os.fsync(stream.fileno())
     os.replace(tmp, path)
 
 
@@ -1521,10 +1574,12 @@ def atomic_copy_file(src: Path, dst: Path, *, force_rewrite: bool = False) -> No
     src_size = src.stat().st_size
     if not force_rewrite and dst.is_file() and dst.stat().st_size == src_size and sha256_file(dst) == sha256_file(src):
         return
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".dt-tmp")
-    with src.open("rb") as fin, tmp.open("wb") as fout:
+    tmp, mode = _atomic_stage(dst)
+    with src.open("rb") as fin, tmp.open(mode) as fout:
         shutil.copyfileobj(fin, fout, length=4 * 1024 * 1024)
+        if mode == "xb":
+            fout.flush()
+            os.fsync(fout.fileno())
     os.replace(tmp, dst)
 
 
@@ -3959,6 +4014,25 @@ def inspect_game(
 
     # Build contextual install health & migration report.
     health_issues: list[GameHealthIssue] = []
+    try:
+        needs_recovery = pending_deployment(data_dir if data_dir is not None else default_data_dir(), game_dir)
+    except (OSError, ValueError) as error:
+        health_issues.append(GameHealthIssue(
+            severity="error",
+            code="invalid_apply_recovery_storage",
+            title="Apply recovery storage is unavailable",
+            detail=str(error),
+            action="Check the selected loader data folder before changing this installation.",
+        ))
+        needs_recovery = False
+    if needs_recovery:
+        health_issues.append(GameHealthIssue(
+            severity="error",
+            code="pending_apply_recovery",
+            title="Apply recovery data is present",
+            detail="If Apply was interrupted, recover its recorded changes before applying or uninstalling mods.",
+            action="Use recover-apply with this game and the affected profile paths.",
+        ))
     known_build_ids = {b for b, _ in KNOWN_STOCK_BUILDS.values()}
     if not is_stock:
         if steam_manifest_build in known_build_ids:
@@ -4605,11 +4679,11 @@ def _prepare_shader_writes(
 
 def _commit_shader_writes(plan: _ShaderWrites, out_fps: dict[str, list[Any]]) -> None:
     shaders_dst = plan.directory
-    shaders_dst.mkdir(parents=True, exist_ok=True)
+    _deployment_mkdir(shaders_dst, parents=True, exist_ok=True)
     with os.scandir(shaders_dst) as it:
         for entry in it:
             if entry.name.endswith(".dxil") and entry.name not in plan.names and not entry.is_symlink():
-                os.unlink(entry.path)
+                _deployment_unlink(Path(entry.path))
     out_fps.update(plan.unchanged)
     for fname, (dxil_bytes, rel_key, patch_id, patch_st, stock_st) in plan.files.items():
         target = shaders_dst / fname
@@ -4645,7 +4719,7 @@ def _deploy_shader_pack(
         presets_dst = dst / "presets"
         if presets_dst.is_symlink():
             raise ValueError(f"Refusing to overwrite symlink directory: {presets_dst}")
-        presets_dst.mkdir(parents=True, exist_ok=True)
+        _deployment_mkdir(presets_dst, parents=True, exist_ok=True)
         for preset_rel in sp.preset_files:
             src_preset = mod.root_dir / PurePosixPath(preset_rel)
             target_preset = presets_dst / PurePosixPath(preset_rel).name
@@ -4695,7 +4769,7 @@ def _deploy_shader_pack(
             tag="atlas",
         )
     elif atlas_dst.is_file() and not atlas_dst.is_symlink():
-        atlas_dst.unlink()
+        _deployment_unlink(atlas_dst)
 
 
 @dataclass(frozen=True)
@@ -5139,6 +5213,25 @@ def _verify_save_set_stock(game: Path, stock: Any) -> dict[str, str]:
     return stock
 
 
+def _check_no_pending_apply(data_dir: Path, game_dir: Path) -> None:
+    if pending_deployment(data_dir, game_dir):
+        raise ValueError("An unfinished Apply has recovery data. Run recover-apply before changing this installation.")
+
+
+def recover_failed_apply(
+    game_dir: Path, data_dir: Path, profile_dirs: Sequence[Path] = (),
+) -> int:
+    """Restore deployment files recorded by an interrupted Apply."""
+    game = game_dir.expanduser().resolve()
+    data = data_dir.expanduser().resolve()
+    if data.is_relative_to(game) or game.is_relative_to(data):
+        raise ValueError("Choose loader storage outside the Steam game directory")
+    with operation_lock(data):
+        if saves.is_dirt_town_running():
+            raise ValueError("Close Dirt Town before recovering an interrupted Apply.")
+        return recover_deployment(data, game, tuple(path.expanduser().resolve() for path in profile_dirs))
+
+
 def deploy_to_steam(
     game_dir: Path,
     enabled_mods: list[ModPackage],
@@ -5159,7 +5252,7 @@ def deploy_to_steam(
     omitted_mod_ids: Collection[str] = (),
     switch_saves: bool = False,
 ) -> dict:
-    """Atomically deploy host, native plugins, overlays, proxies, community/official mods & maps."""
+    """Deploy the selected loadout and undo recorded installation writes if Apply fails."""
     game_dir = game_dir.expanduser().resolve()
     data_dir = data_dir.expanduser().resolve()
     provider_paths = provider_paths or {}
@@ -5180,6 +5273,7 @@ def deploy_to_steam(
     check_mod_requirements(enabled_mods)
 
     with operation_lock(data_dir), ExitStack() as locks:
+        _check_no_pending_apply(data_dir, game_dir)
         now_ns = time.time_ns()
 
         # Read previous deployment state up front so stock/provider/file fingerprints and stale cleanup carry forward.
@@ -5823,6 +5917,7 @@ def deploy_to_steam(
             if has_pending_save_switch(effective_profile_dir):
                 raise ValueError("Retry the pending save-set switch before applying another loadout.")
 
+        stale_official = prev_official_mods.difference(requested_official) if same_profile else prev_official_mods
         stale_maps = prev_maps.difference(requested_maps) if same_profile else prev_maps
         if cleanup_profile is not None:
             for name in sorted(stale_maps):
@@ -5861,6 +5956,16 @@ def deploy_to_steam(
             except (OSError, ValueError) as exc:
                 warnings.append(f"Automatic save backup skipped: {exc}")
 
+        deployment_profiles = tuple(dict.fromkeys(
+            profile for profile in (
+                effective_profile_dir if requested_official or requested_maps else None,
+                cleanup_profile if stale_official or stale_maps else None,
+            ) if profile is not None
+        ))
+        transaction = locks.enter_context(ExitStack())
+        journal = transaction.enter_context(DeploymentJournal(data_dir, game_dir, deployment_profiles))
+        transaction.callback(_active_deployment.reset, _active_deployment.set(journal))
+
         if foreign_backup_bytes is not None:
             atomic_write(game_dir / PRESERVED_FOREIGN_HOST_NAME, foreign_backup_bytes)
 
@@ -5885,11 +5990,11 @@ def deploy_to_steam(
         elif prev_host_sha is not None:
             cur_host = game_dir / HOST_DLL_NAME
             if cur_host.is_file() and not cur_host.is_symlink() and cached_sha256_file(cur_host, now_ns=now_ns) == prev_host_sha:
-                cur_host.unlink()
+                _deployment_unlink(cur_host)
                 if preserved_foreign_host is not None:
                     bkp = game_dir / preserved_foreign_host
                     if bkp.is_file() and not bkp.is_symlink():
-                        os.replace(bkp, game_dir / HOST_DLL_NAME)
+                        _deployment_replace(bkp, game_dir / HOST_DLL_NAME)
                         preserved_foreign_host = None
                         preserved_foreign_sha = None
 
@@ -5897,7 +6002,7 @@ def deploy_to_steam(
         for stale_self in stale_self_hosts_to_remove:
             sp = game_dir / stale_self
             if sp.is_file() and not sp.is_symlink():
-                sp.unlink()
+                _deployment_unlink(sp)
 
         # 2. Deploy proxy_version DLLs (`dt_chainload_<id>.dll`) and remove stale ones.
         new_proxy_version_dlls = {name for name, _, _ in proxy_version_payloads}
@@ -5906,7 +6011,7 @@ def deploy_to_steam(
                 continue
             sp = game_dir / stale_dll
             if sp.is_file() and not sp.is_symlink():
-                sp.unlink()
+                _deployment_unlink(sp)
         for target_dll_name, src_dll, _ in proxy_version_payloads:
             dst_dll = game_dir / target_dll_name
             _copy_file_incremental(
@@ -5969,12 +6074,12 @@ def deploy_to_steam(
                 except ValueError:
                     continue
                 if sp.is_file() and not sp.is_symlink():
-                    sp.unlink()
+                    _deployment_unlink(sp)
                     _remove_empty_parents(sp.parent, game_dir)
         if proxy_winmm_payload is None and preserved_foreign_winmm is not None:
             bkp_w = game_dir / preserved_foreign_winmm
             if bkp_w.is_file() and not bkp_w.is_symlink():
-                os.replace(bkp_w, game_dir / WINMM_DLL_NAME)
+                _deployment_replace(bkp_w, game_dir / WINMM_DLL_NAME)
                 preserved_foreign_winmm = None
 
         # 4. Deploy native plugins & shader packs (isolated in dt_mods/ when chainloading, else mods/).
@@ -5984,23 +6089,26 @@ def deploy_to_steam(
                 if ID_PATTERN.fullmatch(old_id):
                     old_dir = old_native_root / old_id
                     if old_dir.is_dir() and not old_dir.is_symlink():
-                        shutil.rmtree(old_dir)
+                        _deployment_rmtree(old_dir)
             if old_native_root.is_dir() and not old_native_root.is_symlink():
                 try:
-                    old_native_root.rmdir()
+                    _deployment_rmdir(old_native_root)
                 except OSError:
                     pass
 
         native_dst_root = game_dir / native_dir_name
         if installed_native:
-            native_dst_root.mkdir(exist_ok=True)
-        for stale_id in prev_native_mods - installed_native_ids:
-            stale_dir = native_dst_root / stale_id
-            if stale_dir.is_dir() and not stale_dir.is_symlink():
-                shutil.rmtree(stale_dir)
-        if not installed_native and native_dst_root.is_dir() and not native_dst_root.is_symlink():
+            _deployment_mkdir(native_dst_root, exist_ok=True)
+        if prev_native_dir_name == native_dir_name:
+            for stale_id in prev_native_mods - installed_native_ids:
+                if ID_PATTERN.fullmatch(stale_id):
+                    stale_dir = native_dst_root / stale_id
+                    if stale_dir.is_dir() and not stale_dir.is_symlink():
+                        _deployment_rmtree(stale_dir)
+        if (not installed_native and prev_native_mods and prev_native_dir_name == native_dir_name
+                and native_dst_root.is_dir() and not native_dst_root.is_symlink()):
             try:
-                native_dst_root.rmdir()
+                _deployment_rmdir(native_dst_root)
             except OSError:
                 pass
 
@@ -6008,7 +6116,7 @@ def deploy_to_steam(
             dst = native_dst_root / mod.id
             if dst.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink: {dst}")
-            dst.mkdir(parents=True, exist_ok=True)
+            _deployment_mkdir(dst, parents=True, exist_ok=True)
             mod_rel_prefix = f"{native_dir_name}/{mod.id}"
             mod_root_str = str(mod.root_dir)
             if mod.is_shader_pack:
@@ -6074,17 +6182,17 @@ def deploy_to_steam(
                         if os.path.islink(fpath):
                             continue
                         if f"{rel_dir}/{fname}" not in desired_asset_strs:
-                            os.unlink(fpath)
+                            _deployment_unlink(Path(fpath))
                     for dname in dirs:
                         dpath = os.path.join(cur_root, dname)
                         if not os.path.islink(dpath):
                             try:
-                                os.rmdir(dpath)
+                                _deployment_rmdir(Path(dpath))
                             except OSError:
                                 pass
                 if not has_assets_sub:
                     try:
-                        assets_dir.rmdir()
+                        _deployment_rmdir(assets_dir)
                     except OSError:
                         pass
 
@@ -6092,7 +6200,7 @@ def deploy_to_steam(
         for stale_prov in prev_providers - set(providers):
             p = game_dir / stale_prov
             if p.is_file() and not p.is_symlink():
-                p.unlink()
+                _deployment_unlink(p)
         new_provider_fps: dict[str, list[Any]] = {}
         for fname, plan in providers.items():
             dst_prov = game_dir / fname
@@ -6117,15 +6225,15 @@ def deploy_to_steam(
             if ID_PATTERN.fullmatch(stale_ov):
                 sdir = overlays_root / stale_ov
                 if sdir.is_dir() and not sdir.is_symlink():
-                    shutil.rmtree(sdir)
+                    _deployment_rmtree(sdir)
 
         if overlay_mods:
-            overlays_root.mkdir(exist_ok=True)
+            _deployment_mkdir(overlays_root, exist_ok=True)
             for omod in overlay_mods:
                 odst = overlays_root / omod.id
                 if odst.is_symlink():
                     raise ValueError(f"Refusing to overwrite symlink: {odst}")
-                odst.mkdir(parents=True, exist_ok=True)
+                _deployment_mkdir(odst, parents=True, exist_ok=True)
                 desired_ov: set[PurePosixPath] = set()
                 for rel_str in omod.deploy_meta.get("overlay_files", []):
                     rel_p = _safe_relpath(str(rel_str))
@@ -6147,10 +6255,10 @@ def deploy_to_steam(
                         continue
                     rel_e = PurePosixPath(existing.relative_to(odst).as_posix())
                     if existing.is_file() and rel_e not in desired_ov:
-                        existing.unlink()
+                        _deployment_unlink(existing)
                     elif existing.is_dir():
                         try:
-                            existing.rmdir()
+                            _deployment_rmdir(existing)
                         except OSError:
                             pass
             atomic_write(overlays_root / "order.toml", _format_overlay_order_toml(overlay_mods).encode("utf-8"))
@@ -6159,15 +6267,15 @@ def deploy_to_steam(
             if site_edits_text:
                 atomic_write(se_path, site_edits_text.encode("utf-8"))
             elif se_path.is_file() and not se_path.is_symlink():
-                se_path.unlink()
+                _deployment_unlink(se_path)
         elif prev_overlays:
             for meta_f in ("order.toml", "site_edits.toml"):
                 mf = overlays_root / meta_f
                 if mf.is_file() and not mf.is_symlink():
-                    mf.unlink()
+                    _deployment_unlink(mf)
             if overlays_root.is_dir() and not overlays_root.is_symlink():
                 try:
-                    overlays_root.rmdir()
+                    _deployment_rmdir(overlays_root)
                 except OSError:
                     pass
 
@@ -6178,7 +6286,7 @@ def deploy_to_steam(
             if ID_PATTERN.fullmatch(stale_cm) and stale_cm not in installed_native_ids:
                 sdir = community_root / stale_cm
                 if sdir.is_dir() and not sdir.is_symlink():
-                    shutil.rmtree(sdir)
+                    _deployment_rmtree(sdir)
 
         hybrid_official_syncs: list[tuple[str, Path]] = []
         for cmod in community_mods:
@@ -6291,14 +6399,14 @@ def deploy_to_steam(
 
         if cleanup_profile is not None:
             old_prof_mods = cleanup_profile / "mods"
-            for stale_off in prev_official_mods - (new_official_ids if same_profile else set()):
+            for stale_off in stale_official:
                 if SAFE_DIRNAME_RE.fullmatch(stale_off) and ".." not in stale_off:
                     sdir = old_prof_mods / stale_off
                     if sdir.is_dir() and not sdir.is_symlink() and not (sdir / ".modloader").exists():
-                        shutil.rmtree(sdir)
-            if old_prof_mods.is_dir() and not old_prof_mods.is_symlink():
+                        _deployment_rmtree(sdir)
+            if stale_official and old_prof_mods.is_dir() and not old_prof_mods.is_symlink():
                 try:
-                    old_prof_mods.rmdir()
+                    _deployment_rmdir(old_prof_mods)
                 except OSError:
                     pass
 
@@ -6307,10 +6415,10 @@ def deploy_to_steam(
                 if SAFE_DIRNAME_RE.fullmatch(stale_map) and ".." not in stale_map:
                     sdir = old_prof_sites / stale_map
                     if sdir.is_dir() and not sdir.is_symlink():
-                        shutil.rmtree(sdir)
-            if old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
+                        _deployment_rmtree(sdir)
+            if stale_maps and old_prof_sites.is_dir() and not old_prof_sites.is_symlink():
                 try:
-                    old_prof_sites.rmdir()
+                    _deployment_rmdir(old_prof_sites)
                 except OSError:
                     pass
 
@@ -6355,9 +6463,9 @@ def deploy_to_steam(
             atomic_write(cfg_path, config.encode("utf-8"))
             for rel_dir in sorted(set(effective_iso_dirs.values())):
                 iso_path = game_dir / Path(*rel_dir.split("/"))
-                iso_path.mkdir(parents=True, exist_ok=True)
+                _deployment_mkdir(iso_path, parents=True, exist_ok=True)
         elif cfg_path.is_file() and not cfg_path.is_symlink():
-            cfg_path.unlink()
+            _deployment_unlink(cfg_path)
 
         # Remove stale managed isolated directories ONLY if empty (never delete user-placed mods).
         active_iso_dir_set = set(effective_iso_dirs.values()) if need_host else set()
@@ -6369,7 +6477,7 @@ def deploy_to_steam(
             s_path = game_dir / Path(*norm_stale.split("/"))
             if s_path.is_dir() and not s_path.is_symlink():
                 try:
-                    s_path.rmdir()
+                    _deployment_rmdir(s_path)
                     _remove_empty_parents(s_path.parent, game_dir)
                 except OSError:
                     pass
@@ -6378,7 +6486,7 @@ def deploy_to_steam(
         for stale_ingame in (INGAME_CONFIG_FILENAME, INGAME_CONFIG_FILENAME + ".tmp"):
             ig_path = game_dir / stale_ingame
             if ig_path.is_file() and not ig_path.is_symlink():
-                ig_path.unlink()
+                _deployment_unlink(ig_path)
 
         mat_cfg = game_dir / MATERIALS_CONFIG_FILENAME
         existing_toggles = ""
@@ -6400,7 +6508,7 @@ def deploy_to_steam(
             )
         elif mat_cfg.is_file() and not mat_cfg.is_symlink():
             if not (has_hybrid_materials and existing_toggles):
-                mat_cfg.unlink()
+                _deployment_unlink(mat_cfg)
 
         enabled_non_native_ids = [
             m.id for m in (proxy_version_mods + proxy_winmm_mods + overlay_mods + community_mods + official_mods + map_mods)
@@ -6459,6 +6567,8 @@ def deploy_to_steam(
             state["save_set_context"] = {"key": save_set_key, "stock": stock_manifest, "deployed": deployed}
             save_deployment = vanilla_key if save_set_key == vanilla_key else deployed
         atomic_write(state_path, (json.dumps(state, indent=2) + "\n").encode("utf-8"))
+        journal.commit()
+        transaction.close()
 
         # 10. On Linux/Proton, configure Dirt Town's prefix DllOverrides so Steam loads local version.dll automatically.
         proton_reg: Path | None = None
@@ -6510,6 +6620,7 @@ def uninstall_from_steam(
     mismatched_saves: list[str] = []
     save_switch_result: dict[str, Any] | None = None
     with operation_lock(data_dir), ExitStack() as locks:
+        _check_no_pending_apply(data_dir, game_dir)
         state_path = game_dir / STATE_FILENAME
         saved_meta: dict[str, Any] = {}
         saved_deployed_fps: dict[str, Any] = {}

@@ -286,6 +286,7 @@ def build_portable_zip(
         "ui.py",
         "ui_pack_qt.py",
         "core.py",
+        "deployment_journal.py",
         "diagnostics.py",
         "dxilpatch.py",
         "install_inventory.py",

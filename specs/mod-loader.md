@@ -69,6 +69,8 @@ The loader makes zero network requests, performs no auto-updates, and never down
   6. `community` mods into `<game_dir>/mods/<id>/` (and syncing any hybrid `official/<subid>/` into `<profile_dir>/mods/<subid>/` on `0.2.0` builds when `profile_dir` is available, preferring/filtering matching `official_subdir_formats` when multiple formats are bundled and emitting non-blocking warnings on format mismatches).
   7. `official` mods into `<profile_dir>/mods/<official_id>/` (with non-blocking build/format guidance warnings when mismatched against Public `0.1.0` or Staging `format = 1` vs `format = 2`) and `map` mods into `<profile_dir>/sites/<site_name>/`.
   8. Complete managed inventory and incremental fingerprints in `<game_dir>/.dt-mod-state.json` (schema v3).
+- **Failed Apply recovery.** Apply writes before-images and absence records for the game and profile paths it is about to mutate. The journal is stored in the selected loader data directory. A failed Apply restores those paths, including removed mod files and the previous receipt. An interrupted process leaves the journal available to `recover-apply --game <folder>`. Use the same loader data directory and repeat `--profile-dir <folder>` for every profile whose mod or site paths were affected. Apply and Uninstall require recovery first when a journal is present.
+- Apply commits the deployment receipt before attempting the optional Proton override and finishing a save-set switch. An interrupted save switch retains its existing retry procedure for the committed loadout. Automatic save backups and edited-site backups remain available. A restored copy can have a new file ID, so the existing stat caches recheck affected files and map cleanup may conservatively preserve an affected file as a player edit.
 - `uninstall_from_steam()` removes all tracked loader-managed files across both `<game_dir>` (`version.dll`, `dt_mods.toml`, `dt_mods.ingame.toml`, `dt_materials.toml`, `dt_heavy_shaders.toml`, `dt_visual_overhaul.toml`, `dt_flowing_water.toml`, `dt_vehicle_opt.toml` and their `.tmp` files, `.dt_exe_hash.cache` / `.dt_exe_hash.cache.tmp`, logs, state, providers, `dt_mods/`, managed `mods/`, `dt_overlays/`, `dt_chainload_*.dll`, managed `winmm.dll` & companions) and `<profile_dir>` (managed `mods/` & `sites/`), restoring preserved foreign `version.dll` / `winmm.dll` backups and leaving stock files, saves, and unmanaged third-party mods untouched.
 
 ### 6. Overlay Conflict Checks, Config Editor & Named Profiles
@@ -256,10 +258,9 @@ refusing a loadout with no surviving mod or chainload.
 - [ ] Extend conflict reporting to verified native hook overlaps. The overlay
   preview already reports file replacements and per-key winners for simple
   TOML patches. Dynamic patches and site edits retain conditional status.
-- [ ] Look into restoring the last working loadout after a failed Apply or
-  a game update, including a way to start with recently added mods disabled.
-  An I/O failure after installation writes begin can leave a mixed loadout
-  with the old deployment receipt. Whole-loadout rollback remains open.
+- [x] Roll back a failed Apply with game and profile before-images.
+- [ ] Preview the last applied loadout after a game update and provide a way
+  to start with recently added mods disabled.
 - [x] Add an author package checker for missing files, dependencies, and build
   compatibility gaps. [Package check](#package-check)
 
