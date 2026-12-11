@@ -35,6 +35,22 @@ void check_impl(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check_impl((expr), #expr, __LINE__)
 
+static void test_shader_async_mode() {
+    for (const char* value : {static_cast<const char*>(nullptr), "", "auto", "onwards"}) {
+        CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::GraphicsAndCompute);
+        CHECK(choose_shader_async_mode(true, value) == ShaderAsyncMode::ComputeOnly);
+    }
+    for (const char* value : {"off", "0", "FALSE", "No"}) {
+        CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::Disabled);
+        CHECK(choose_shader_async_mode(true, value) == ShaderAsyncMode::Disabled);
+    }
+    for (const char* value : {"on", "1", "TRUE", "Yes"}) {
+        CHECK(choose_shader_async_mode(false, value) == ShaderAsyncMode::GraphicsAndCompute);
+        CHECK(choose_shader_async_mode(true, value) == ShaderAsyncMode::GraphicsAndCompute);
+    }
+    std::printf("[PASS] test_shader_async_mode\n");
+}
+
 static void write_le32(std::vector<uint8_t>& buf, uint32_t v) {
     buf.push_back(static_cast<uint8_t>(v & 0xFFu));
     buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
@@ -1067,6 +1083,7 @@ static void test_inflight_group_dedup() {
 } // namespace
 
 int main() {
+    test_shader_async_mode();
     test_deep_graphics_and_compute_hashing();
     test_psv0_and_isg1_validators();
     test_shader_handle_table_and_deferred_release();

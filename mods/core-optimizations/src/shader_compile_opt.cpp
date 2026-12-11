@@ -18,8 +18,8 @@
  *     pre-compiles the top 15 slowest stock compute shaders (84%+ of cold compute
  *     time) during audio/menu startup directly into Layer A's Parked cache.
  *
- *   Layer C — Race-Free Parallel Async Graphics & Compute PSO Compilation:
- *     Disassembly-verified on Dirt Town's statically linked SDL3 D3D12 backend:
+ *   Layer C — Parallel Async Graphics & Compute PSO Compilation:
+ *     Dirt Town's statically linked SDL3 D3D12 backend:
  *       - D3D12_CreateGraphicsPipeline (0x151E7F0 on 27184849) and
  *         D3D12_CreateComputePipeline (0x15197C0) read ONLY immutable
  *         D3D12Renderer fields (+0x70 ID3D12Device*, +0x78 D3D12SerializeRootSignature,
@@ -27,7 +27,9 @@
  *         call thread-safe ID3D12Device::CreateRootSignature and
  *         Create{Graphics,Compute}PipelineState with ZERO mutable writes to
  *         D3D12Renderer or global state.
- *     All eligible D3D12 DXIL graphics & compute pipelines compile in parallel on
+ *     By default on Wine and Proton, graphics misses compile on the caller
+ *     after concurrent graphics PSO creation was observed in a crash stack.
+ *     Eligible D3D12 DXIL graphics & compute pipelines compile in parallel on
  *     the unified worker pool using LPT scheduling (largest shader bytecode first),
  *     returning opaque future tokens immediately from Create*Pipeline. Bind*Pipeline
  *     uses a lock-free 2-instruction fast path (range check + atomic acquire load),
@@ -106,6 +108,8 @@ K32_IMPORT BOOL __stdcall SleepConditionVariableSRW(Win32CondVar*, Win32SrwLock*
 K32_IMPORT void __stdcall WakeAllConditionVariable(Win32CondVar*);
 K32_IMPORT void __stdcall WakeConditionVariable(Win32CondVar*);
 K32_IMPORT DWORD __stdcall GetEnvironmentVariableA(const char*, char*, DWORD);
+K32_IMPORT void* __stdcall GetModuleHandleW(const char16_t*);
+K32_IMPORT void* __stdcall GetProcAddress(void*, const char*);
 
 struct SrwGuard {
     Win32SrwLock& lock;
@@ -250,7 +254,7 @@ struct CancelledGfxPins {
 CancelledGfxPins g_cancelled_gfx_pins[kGraphicsCacheCap]{};
 
 bool g_prewarm_enabled = true;
-bool g_async_enabled = true;
+ShaderAsyncMode g_async_mode = ShaderAsyncMode::Disabled;
 uint32_t g_worker_override = 0u;
 char g_game_dir[kMaxPathLen]{};
 
@@ -276,20 +280,6 @@ void* volatile g_pool_active_device = nullptr;
 // ============================================================================
 // Minimal Freestanding String / UTF-8 / Env Helpers
 // ============================================================================
-
-bool cstr_eq_ci(const char* a, const char* b) {
-    if (!a || !b)
-        return false;
-    while (*a && *b) {
-        char ca = *a++;
-        char cb = *b++;
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
-        if (ca != cb)
-            return false;
-    }
-    return *a == *b;
-}
 
 void cstr_copy(char* dst, size_t cap, const char* src) {
     if (!cap)
@@ -384,8 +374,15 @@ bool env_flag_disabled(const char* name) {
     const DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
     if (n == 0u || n >= sizeof(buf))
         return false;
-    return cstr_eq_ci(buf, "off") || cstr_eq_ci(buf, "0")
-        || cstr_eq_ci(buf, "false") || cstr_eq_ci(buf, "no");
+    return shader_option_disabled(buf);
+}
+
+ShaderAsyncMode read_shader_async_mode() {
+    void* ntdll = GetModuleHandleW(u"ntdll.dll");
+    const bool is_wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
+    char buf[32]{};
+    const DWORD n = GetEnvironmentVariableA("DT_SHADER_ASYNC_PSO", buf, static_cast<DWORD>(sizeof(buf)));
+    return choose_shader_async_mode(is_wine, n < sizeof(buf) ? buf : nullptr);
 }
 
 uint32_t env_parse_u32(const char* name, uint32_t max_val) {
@@ -662,7 +659,8 @@ DWORD __stdcall compile_worker_proc(void* param) {
 }
 
 void start_compile_workers(void* device) {
-    if ((!g_prewarm_enabled && !g_async_enabled) || !device)
+    const bool async_enabled = g_async_mode != ShaderAsyncMode::Disabled;
+    if ((!g_prewarm_enabled && !async_enabled) || !device)
         return;
 
     // Gate Layer B & C strictly on verified Direct3D 12 + DXIL backend.
@@ -721,9 +719,10 @@ void start_compile_workers(void* device) {
         cstr_copy(msg, sizeof(msg), "Shader cache: launched ");
         cstr_append_u32(msg, sizeof(msg), started);
         cstr_append(msg, sizeof(msg), " D3D12 parallel PSO worker(s) (");
-        if (g_async_enabled)
-            cstr_append(msg, sizeof(msg), "async gfx+cmp");
-        if (g_async_enabled && g_prewarm_enabled)
+        if (async_enabled)
+            cstr_append(msg, sizeof(msg),
+                        g_async_mode == ShaderAsyncMode::ComputeOnly ? "async cmp" : "async gfx+cmp");
+        if (async_enabled && g_prewarm_enabled)
             cstr_append(msg, sizeof(msg), " + ");
         if (g_prewarm_enabled) {
             cstr_append(msg, sizeof(msg), "top ");
@@ -890,7 +889,7 @@ void* DT_WIN_ABI hook_create_gfx_pipe(void* device, const SdlGpuGraphicsPipeline
     if (!device || !info || !info->vertex_shader || !info->fragment_shader)
         return g_orig_create_gfx_pipe(device, info);
 
-    const bool pool_ready = g_async_enabled
+    const bool pool_ready = g_async_mode == ShaderAsyncMode::GraphicsAndCompute
         && (__atomic_load_n(&g_pool_active_device, __ATOMIC_ACQUIRE) == device);
 
     ShaderKey vs_key{};
@@ -1052,7 +1051,7 @@ void* DT_WIN_ABI hook_create_cmp_pipe(void* device, const SdlGpuComputePipelineC
         return g_cmp_cache.token_for_slot(slot);
 
     // 2. Layer C parallel async dispatch for eligible D3D12 DXIL compute PSOs.
-    const bool pool_ready = g_async_enabled
+    const bool pool_ready = g_async_mode != ShaderAsyncMode::Disabled
         && (__atomic_load_n(&g_pool_active_device, __ATOMIC_ACQUIRE) == device);
     const bool async_ok = pool_ready
         && info->props == 0u
@@ -1265,7 +1264,7 @@ uint32_t init_shader_compile_opt(const DtHostApi* api) {
     g_prewarm_next_idx = 0u;
     g_pool_stop = 0u;
     g_prewarm_enabled = !env_flag_disabled("DT_SHADER_PREWARM");
-    g_async_enabled = !env_flag_disabled("DT_SHADER_ASYNC_PSO");
+    g_async_mode = read_shader_async_mode();
     g_worker_override = env_parse_u32("DT_SHADER_WORKERS", kMaxCompileWorkers);
 
     if (api->game_dir && api->game_dir[0])

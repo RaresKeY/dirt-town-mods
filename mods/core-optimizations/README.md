@@ -25,13 +25,14 @@ Targets non-chain GPU and CPU simulation pipeline bottlenecks while leaving tow-
 ### Shader & PSO Compilation Acceleration (`src/shader_compile_opt.{h,cpp}`)
 9. **Layer A — In-Process Graphics & Compute PSO Deduplication Cache**: Deep-hashes every field of `SDL_GPUGraphicsPipelineCreateInfo` and `SDL_GPUComputePipelineCreateInfo` (128-bit WyMix, excluding struct padding and canonicalizing `-0.0f`, fail-closed on unknown shaders or non-zero `props`), parking released pipelines in bounded per-device LRU caches (`256` graphics + `128` compute) with distinct opaque tokens so Main Menu → Site transitions reuse compiled PSOs in `< 5 µs`.
 10. **Layer B — Speculative Multi-Threaded Cold Compute PSO Pre-Warm**: Pre-compiles the top 15 slowest stock compute shaders (`shaders/*.dxil`, validated via DXIL `PSV0` binding metadata) into Layer A's cache while audio/menu initialize.
-11. **Layer C — Race-Free Parallel Async Graphics & Compute PSO Compiler**: Compiles eligible D3D12 DXIL graphics and compute pipelines in parallel across `min(cores - 1, 6)` Win32 worker threads using LPT scheduling (largest DXIL first) with in-flight fragment-shader (`group_hash`) deduplication, `ShaderHandleTable<1024>` deferred-release shader pinning, DXIL `ISG1`/`ISGN` vertex-input validation, and a lock-free atomic fast path on `SDL_BindGPU*Pipeline` (`>3×` faster cold shader compilation).
+11. **Layer C — Async Graphics & Compute PSO Compiler**. Compiles eligible D3D12 DXIL pipelines in parallel across up to six workers by default. On Wine and Steam Proton, graphics cache misses compile synchronously by default and compute pipelines still compile in the background. Native Windows defaults to background compilation for both kinds of pipeline.
 
 ## Escape Hatches (Diagnostics / Native Windows Troubleshooting)
 - `DT_CORE_OPT=off` — disables all Core Optimizations hooks cleanly.
 - `DT_SHADER_CACHE_OPT=off` — disables Shader/PSO Layers A–C while keeping GPU/CPU simulation hooks active.
 - `DT_SHADER_PREWARM=off` — disables Layer B compute pre-warming only.
-- `DT_SHADER_ASYNC_PSO=off` — disables Layer C background async PSO dispatch (falls back to synchronous compilation with Layer A caching, useful when diagnosing third-party D3D12 overlays or driver quirks on Windows).
+- `DT_SHADER_ASYNC_PSO=off` disables on-demand background graphics and compute compilation. Synchronous pipeline caching and speculative compute pre-warm retain their own settings.
+- `DT_SHADER_ASYNC_PSO=on` explicitly enables background graphics and compute compilation, including on Wine and Proton for testing.
 - `DT_SHADER_WORKERS=1..8` — overrides the parallel PSO compiler worker count.
 
 ## Build & Verify

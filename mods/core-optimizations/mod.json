@@ -3,7 +3,7 @@
   "id": "core-optimizations",
   "name": "Dirt Town Core Optimizations",
   "version": "0.4.0",
-  "summary": "Core GPU, shader PSO cache, and CPU simulation pipeline optimizations: exact deep-hash in-process graphics/compute PSO deduplication cache, race-free multi-threaded D3D12 parallel async graphics & compute PSO compilation (LPT scheduling + demand work-stealing + top-15 compute pre-warming), per-command-buffer GPU timestamp coalescing, dynamic grain high-water tail-shrink with lowest-slot-first free-stack maintenance, scratch-pooled hull-plane deduplication, branchless AVX2 ground flag packing, Ground fastdiv + O(1) shadow edit index, epoch-keyed soil-stencil caching, cached model part-name lookup, and pre-reserved save serialization. Pair with Tow-Chain Optimization as the second optimization.",
+  "summary": "Core GPU, shader PSO cache, and CPU simulation optimizations. Includes exact graphics and compute pipeline caching, D3D12 background compute compilation and pre-warm, and background graphics compilation on native Windows. Also coalesces GPU timestamps, trims unused grain slots, and optimizes ground simulation, soil stencil caching, model lookup, and save serialization. Pair with Tow-Chain Optimization for tow physics.",
   "multiplayer": {
     "scope": "client_only",
     "note": "Local GPU, PSO cache, and bit-exact CPU optimizations only; safe to run client-side in vanilla or modded lobbies."

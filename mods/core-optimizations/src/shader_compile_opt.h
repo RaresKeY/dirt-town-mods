@@ -26,7 +26,7 @@
  *     - Exact DXIL PSV0 resource-binding validator ensures pre-warm skips any
  *       shader modified on disk with incompatible resource counts.
  *
- *   Layer C — Race-Free Parallel Async Graphics & Compute PSO Compilation:
+ *   Layer C — Parallel Async Graphics & Compute PSO Compilation:
  *     - Deep-copies SDL_GPUGraphicsPipelineCreateInfo (in-place fixed arrays,
  *       zero heap allocs) and pins (vs, fs) in ShaderHandleTable so immediate
  *       SDL_ReleaseGPUShader never frees shaders before compilation finishes.
@@ -41,9 +41,8 @@
  *       CV wait (Compiling) only if a pipeline is bound before completion.
  *     - SDL_ReleaseGPU*Pipeline is non-blocking even while Queued/Compiling,
  *       keeping background compilation running straight into Layer A's cache.
- *     - Workers ONLY invoke disassembly-verified thread-safe D3D12 pipeline
- *       creation; every shader/pipeline release runs exclusively on the caller
- *       / main thread.
+ *     - Graphics misses compile on the caller by default on Wine and Proton.
+ *       Every shader/pipeline release runs on the caller thread.
  */
 #pragma once
 
@@ -51,6 +50,39 @@
 #include <stdint.h>
 
 namespace dt_core_opt {
+
+enum class ShaderAsyncMode : uint8_t {
+    Disabled,
+    ComputeOnly,
+    GraphicsAndCompute,
+};
+
+inline bool cstr_eq_ci(const char* a, const char* b) {
+    if (!a || !b)
+        return false;
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
+        if (ca != cb)
+            return false;
+    }
+    return *a == *b;
+}
+
+inline bool shader_option_disabled(const char* value) {
+    return cstr_eq_ci(value, "off") || cstr_eq_ci(value, "0")
+        || cstr_eq_ci(value, "false") || cstr_eq_ci(value, "no");
+}
+
+inline ShaderAsyncMode choose_shader_async_mode(bool is_wine, const char* value) {
+    if (shader_option_disabled(value))
+        return ShaderAsyncMode::Disabled;
+    const bool requested = cstr_eq_ci(value, "on") || cstr_eq_ci(value, "1")
+        || cstr_eq_ci(value, "true") || cstr_eq_ci(value, "yes");
+    return is_wine && !requested ? ShaderAsyncMode::ComputeOnly : ShaderAsyncMode::GraphicsAndCompute;
+}
 
 // ============================================================================
 // Verified SDL3 GPU Struct Layouts (Win64 ABI, verified against D3D12 backend)
