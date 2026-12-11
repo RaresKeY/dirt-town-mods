@@ -110,6 +110,19 @@ passed. It rejected 442 malformed inputs and 418 mismatched output lengths
 with the caller buffer unchanged, and decoded the original clips again
 after the malformed cases. This exercised serial, standalone decoding.
 
+A private prototype ran the packed reader through the actual Win64 bank
+worker under Proton. Twelve built-in banks and the five shared undercarriage
+clips published all 209 clips with byte-for-byte PCM matches. A paused first
+decode kept the tractor and its donor bank Loading. Once ready, both used the
+same PCM allocation. Simulated SDL drain, stall, and recovery exercised the
+existing stock replacement gate.
+
+The prototype preferred each existing WAV. Its packed reader ran only when
+a built-in or shared WAV was missing. A corrupt sixth clip failed the bank
+and released its five staged PCM allocations. Missing banks preserved stock
+audio, and custom banks still required WAV files. This check exercised the
+worker and readiness gate without game hooks or a live audio device.
+
 Keep WAV packaging until native Windows bank readiness and live stock
 fallback are verified. The Windows check includes a first load with shared
 undercarriage assets and a delayed worker start.
