@@ -460,6 +460,12 @@ profiles. Live gameplay and provider checks happen separately.
   The synthetic save-swap regression verifies that **Swap to Vanilla Saves**
   restores baseline saves and progression byte-for-byte, keeps a stock remap
   made after first Apply, and captures that remap in the pinned snapshot.
+  QH-400 and Vehicle Framework retry an unavailable settings file. Editing
+  waits until the file is read or its absence is confirmed. A confirmed Reset
+  All Controls is queued through failed reads and writes and preserves other
+  plugin settings. Host regression tests cover those retry and reset paths.
+  First launch with existing stock and mod remaps still needs an in-game
+  Windows check.
 
 Use **Advanced → Save sets** in either desktop loader or pass
 `--switch-saves` to `apply`, `profile load --game GAME`, or `uninstall`.
