@@ -80,7 +80,7 @@ The desktop stages direct archive imports unchecked.
   1. `<game_dir>/version.dll` (when needed), `<game_dir>/dt_mods.toml` (`[enabled]`, `[priority]`, `[chainload]`, optional `[chainload_mods_dir]`), and `<game_dir>/dt_materials.toml` (when standalone shader packs are active or when suppressing staged disabled hybrid shader packs such as `heavy-shaders` from being auto-discovered by `materials.dll`), while removing any stale `<game_dir>/dt_mods.ingame.toml` superseded by the new desktop deployment.
   2. Native plugins & shader packs into `<game_dir>/dt_mods/<id>/` (with chainload) or `<game_dir>/mods/<id>/` (without chainload), streaming declared `assets` atomically via `atomic_copy_file()` for both plugins and shader packs and pruning removed files inside retained `assets/` directories on re-deploy, plus validated provider DLLs beside `dirttown.exe`.
   3. `proxy_version` mods as `<game_dir>/dt_chainload_<id>.dll` registered in `[chainload]` (avoiding duplicate preservation when matching an existing `<game_dir>/version.dll` hash).
-  4. `proxy_winmm` mod as `<game_dir>/winmm.dll` plus tracked companion files (preserving any different pre-existing unmanaged `winmm.dll` as `dt_backup_winmm.dll`). Apply reuses identical unmanaged companions in place. A conflicting companion stops Apply before deployment writes. Reapply and Uninstall remove stale companions only when the previous receipt identifies the path and its recorded digest or file fingerprint verifies its contents. The digest also identifies files restored during Apply recovery. Cleanup preserves modified files, files from receipts without usable ownership records, and the parent directories.
+  4. `proxy_winmm` mod as `<game_dir>/winmm.dll` plus tracked companion files (preserving any different pre-existing unmanaged `winmm.dll` as `dt_backup_winmm.dll`). Apply reuses identical unmanaged companions in place. A conflicting companion stops Apply before deployment writes. Reapply and Uninstall remove stale companions only when the previous receipt has the exact path and the recorded content digest matches. Older receipts can identify the file by its saved metadata. The digest also identifies files restored during Apply recovery. Cleanup preserves modified files, files from receipts without usable ownership records, and the parent directories.
   5. `overlay` mods into `<game_dir>/dt_overlays/<id>/`, generating `<game_dir>/dt_overlays/order.toml` (ascending priorities `10, 20, 30, ...` per `overlay_order`) and `<game_dir>/dt_overlays/site_edits.toml` (when `[[site_edit]]` entries exist).
   6. `community` mods into `<game_dir>/mods/<id>/` (and syncing any hybrid `official/<subid>/` into `<profile_dir>/mods/<subid>/` on `0.2.0` builds when `profile_dir` is available, preferring/filtering matching `official_subdir_formats` when multiple formats are bundled and emitting non-blocking warnings on format mismatches).
   7. `official` mods into `<profile_dir>/mods/<official_id>/` (with non-blocking build/format guidance warnings when mismatched against Public `0.1.0` or Staging `format = 1` vs `format = 2`) and `map` mods into `<profile_dir>/sites/<site_name>/`.
@@ -260,8 +260,8 @@ refusing a loadout with no surviving mod or chainload.
 - [x] Add direct Linux import and preview for `.7z` and `.rar` single-mod
   archives. Compressed 7-Zip and synthetic stored RAR4 and RAR5 fixtures
   exercised the reader and ZIP importer, including a UTF-8 RAR5 pathname.
-  Compressed RAR4 and RAR5 regression fixtures matched independently verified
-  member hashes through the isolated reader.
+  Packaged compressed RAR4 and RAR5 regression fixtures matched independently
+  verified payload hashes through Import and read-only Update Preview.
 - [ ] Add a provenance-pinned reader with typed entries and bounded decoding
   for Windows Portable. Windows players can import extracted folders.
 - [x] Report installed Workshop, loader-recorded and unrecorded mod files.
