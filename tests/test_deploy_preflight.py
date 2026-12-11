@@ -204,6 +204,46 @@ class TestDeployPreflight(unittest.TestCase):
         self.assertNotEqual(left.id, right.id)
         self._expect_no_writes("Multiple selected mods target the same profile directory", left, right)
 
+    def test_hybrid_only_copies_matching_official_format_and_warns_about_skips(self) -> None:
+        package = self._package("hybrid", {
+            "mod.toml": 'name = "Hybrid"\n[[catalog]]\n',
+            "official/older/mod.toml": 'format = 1\nname = "Older"\n',
+            "official/current/mod.toml": 'format = 2\nname = "Current"\n',
+            "official/current/data.txt": "matching payload",
+        })
+        # A skipped destination should not participate in deployment conflicts.
+        manual = _write(self.profile, "mods/older/user.txt", b"manual install")
+        result = self._apply(package)
+        self.assertEqual(result["managed_official_mods"], ["current"])
+        self.assertEqual((self.profile / "mods/current/data.txt").read_text(), "matching payload")
+        self.assertEqual(manual.read_bytes(), b"manual install")
+        self.assertFalse((self.profile / "mods/older/mod.toml").exists())
+        self.assertIn("Skipped hybrid official pack 'older'", "\n".join(result["warnings"]))
+        self.assertTrue((self.game / "mods" / package.id / "official/older/mod.toml").exists())
+
+    def test_hybrid_without_matching_format_retires_owned_copy_and_keeps_community_mod(self) -> None:
+        package = self._package("older-community", {
+            "mod.toml": 'name = "Older Community"\n[[catalog]]\n',
+            "official/older/mod.toml": 'format = 1\nname = "Older"\n',
+        })
+        player = _write(self.profile, "mods/player-content/player.txt", b"player mod")
+        cloud = _write(self.profile, "saves/steam_autocloud.vdf", b"Cloud marker")
+        with patch.object(core, "expected_official_format_for_build", return_value=None):
+            previous = self._apply(package)
+        self.assertEqual(previous["managed_official_mods"], ["older"])
+        self.assertTrue((self.profile / "mods/older/mod.toml").is_file())
+
+        current = self._apply(package)
+        self.assertEqual(current["managed_official_mods"], [])
+        self.assertFalse((self.profile / "mods/older").exists())
+        self.assertEqual(current["managed_community_mods"], [package.id])
+        self.assertTrue((self.game / "mods" / package.id / "mod.toml").is_file())
+        self.assertIn("It uses format = 1, and this game build reads format = 2.", "\n".join(current["warnings"]))
+        self.assertEqual(player.read_bytes(), b"player mod")
+        self.assertEqual(cloud.read_bytes(), b"Cloud marker")
+        self._apply(package)
+        self.assertFalse((self.profile / "mods/older").exists())
+
     def test_linked_destination_root_remains_untouched(self) -> None:
         package = self._native("incoming")
         other = _write(self.root, "outside/marker.txt", b"keep")

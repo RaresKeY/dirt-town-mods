@@ -6494,12 +6494,12 @@ def _remove_chainload_companions(
 
 
 def _select_hybrid_official_payloads(
-    mod: ModPackage, expected_format: int | None,
-) -> list[tuple[str, Path, int]]:
+    mod: ModPackage, expected_format: int | None, warnings: list[str],
+) -> list[tuple[str, Path]]:
     if not mod.deploy_meta.get("has_official_subdir") or expected_format == 0:
         return []
     formats = mod.deploy_meta.get("official_subdir_formats", {})
-    valid: list[tuple[str, Path, int]] = []
+    selected: list[tuple[str, Path]] = []
     for raw_id in mod.deploy_meta.get("official_subdirs", ()):
         sub_id = str(raw_id)
         if not SAFE_DIRNAME_RE.fullmatch(sub_id):
@@ -6508,12 +6508,15 @@ def _select_hybrid_official_payloads(
         if not source.is_dir() or source.is_symlink():
             continue
         value = formats.get(sub_id) if isinstance(formats, dict) else None
-        valid.append((sub_id, source, value if type(value) is int else 1))
-    if expected_format in OFFICIAL_MOD_FORMATS and len(valid) > 1:
-        matching = [entry for entry in valid if entry[2] == expected_format]
-        if matching:
-            return matching
-    return valid
+        declared_format = value if type(value) is int else 1
+        if expected_format in OFFICIAL_MOD_FORMATS and declared_format != expected_format:
+            warnings.append(
+                f"Skipped hybrid official pack '{sub_id}' from '{mod.id}'. "
+                f"It uses format = {declared_format}, and this game build reads format = {expected_format}."
+            )
+            continue
+        selected.append((sub_id, source))
+    return selected
 
 
 def inspect_uninstall_plan(
@@ -7410,11 +7413,11 @@ def deploy_to_steam(
         same_profile = cleanup_profile == effective_profile_dir
         expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
         hybrid_official = {
-            mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt) for mod in community_mods
+            mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt, warnings) for mod in community_mods
         } if effective_profile_dir is not None else {}
         requested_maps = [str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())]
         requested_official = [str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods]
-        requested_official.extend(sub_id for payloads in hybrid_official.values() for sub_id, _, _ in payloads)
+        requested_official.extend(sub_id for payloads in hybrid_official.values() for sub_id, _ in payloads)
         if effective_profile_dir is not None:
             profile_targets = [
                 (folder, names, owned if same_profile else ()) for folder, names, owned in (
@@ -7908,18 +7911,7 @@ def deploy_to_steam(
                 full_verify=full_verify,
             )
             chosen_subs = hybrid_official.get(cmod.id, ())
-            for subid, sub_src, sfmt in chosen_subs:
-                hybrid_official_syncs.append((subid, sub_src))
-                if expected_off_fmt == 2 and sfmt == 1:
-                    warnings.append(
-                        f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 1, "
-                        f"but Staging 0.2.0 ({active_build}) reads format = 2 and rejects format = 1."
-                    )
-                elif expected_off_fmt == 1 and sfmt == 2:
-                    warnings.append(
-                        f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 2, "
-                        f"which requires Staging 0.2.0 build {STAGING_BUILD_27267753}+."
-                    )
+            hybrid_official_syncs.extend(chosen_subs)
             if not effective_chainloads and not chosen_subs:
                 warnings.append(
                     f"Community mod '{cmod.id}' was deployed to mods/{cmod.id}/; "
