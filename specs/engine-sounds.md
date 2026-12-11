@@ -66,7 +66,14 @@ changes.
 In the Linux proof, median warm bank read and decode time rose from 0.62 ms
 with WAV to 19.27 ms packed. The first pass with advisory cache eviction
 measured 7.26 ms and 25.13 ms respectively. These timings measure the
-standalone decoder and file reads. Keep WAV packaging until native Windows
-bank readiness and live stock fallback are verified. Measure a first load
+standalone decoder and file reads. An A/B test on the same packed bytes
+lowered median warm bank read and decode from 19.07 ms to 15.79 ms across
+96 matched observations. SSE2 reconstruction and slicing-by-eight IEEE
+CRC-32 reduced that part of the work from 5.87 ms to 2.71 ms. Both variants
+reproduced all PCM bytes and rejected all 442 malformed inputs under ASan
+and UBSan. Inflation accounts for 75.2% of the optimized decode time.
+
+Keep WAV packaging until native Windows bank readiness and live stock
+fallback are verified. Measure a first load
 with shared undercarriage assets and check worker-creation failure so decoding
 cannot delay the calling thread.
