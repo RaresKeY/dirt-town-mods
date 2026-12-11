@@ -14,6 +14,7 @@ from typing import BinaryIO
 
 APP_ID = "5275590"
 BUILD = "27184849"
+_ACCOUNT_DIRECTORY_NAME = re.compile(r"[0-9]{1,20}")
 
 
 @dataclass(frozen=True)
@@ -261,10 +262,43 @@ def _collect_profile_account_dirs(appdata_dt_root: Path, found: set[Path]) -> No
         if not appdata_dt_root.is_dir() or appdata_dt_root.is_symlink():
             return
         for child in sorted(appdata_dt_root.iterdir(), key=lambda p: p.name):
-            if child.is_dir() and not child.is_symlink() and re.fullmatch(r"[0-9]{1,20}", child.name):
+            if child.is_dir() and not child.is_symlink() and _ACCOUNT_DIRECTORY_NAME.fullmatch(child.name):
                 found.add(child.resolve())
     except OSError:
         return
+
+
+def _settings_dir_candidates(game_dir: Path | None) -> list[Path]:
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        roaming = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        return [roaming / "Dirt Town"]
+
+    pfx_roaming = Path("pfx/drive_c/users/steamuser/AppData/Roaming/Dirt Town")
+    proton_sub = Path("compatdata") / APP_ID / pfx_roaming
+    if game_dir is not None:
+        resolved = game_dir.expanduser().resolve()
+        if resolved.parent.name != "common" or resolved.parent.parent.name != "steamapps":
+            return [resolved.parent / "compat" / pfx_roaming]
+        sibling_root = resolved.parent.parent / proton_sub
+        roots = [sibling_root]
+        # Only a discovered Steam install can use the primary prefix as a fallback.
+        if not sibling_root.is_dir() and resolved in discover():
+            roots.extend(sroot / "steamapps" / proton_sub for sroot in steam_roots())
+        return roots
+
+    libraries: set[Path] = set()
+    for root in steam_roots():
+        libraries.add(Path(root))
+        try:
+            table = read_vdf(Path(root) / "steamapps/libraryfolders.vdf").get("libraryfolders", {})
+            for value in table.values():
+                path = value.get("path") if isinstance(value, dict) else value
+                if isinstance(path, str) and Path(path).is_absolute():
+                    libraries.add(Path(path))
+        except (OSError, ValueError, AttributeError):
+            pass
+    return [library / "steamapps" / proton_sub for library in sorted(libraries)]
 
 
 def discover_profile_dirs(game_dir: Path | None = None) -> list[Path]:
@@ -276,56 +310,39 @@ def discover_profile_dirs(game_dir: Path | None = None) -> list[Path]:
     """
     found: set[Path] = set()
     try:
-        if sys.platform == "win32":
-            appdata = os.environ.get("APPDATA")
-            candidates: list[Path] = []
-            if appdata:
-                candidates.append(Path(appdata) / "Dirt Town")
-            else:
-                candidates.append(Path.home() / "AppData" / "Roaming" / "Dirt Town")
-            for cand in candidates:
-                _collect_profile_account_dirs(cand, found)
-            return sorted(found)
-
-        proton_sub = Path("compatdata") / APP_ID / "pfx" / "drive_c" / "users" / "steamuser" / "AppData" / "Roaming" / "Dirt Town"
-        dt_roots: list[Path] = []
-        if game_dir is not None:
-            resolved = game_dir.expanduser().resolve()
-            if resolved.parent.name == "common" and resolved.parent.parent.name == "steamapps":
-                sibling_root = resolved.parent.parent / proton_sub
-                dt_roots.append(sibling_root)
-                # Only fall back to system Steam roots if this game_dir is a real discovered Steam install
-                # and the sibling compatdata directory was not populated (e.g. secondary library + primary prefix).
-                if not sibling_root.is_dir() and resolved in discover():
-                    for sroot in steam_roots():
-                        dt_roots.append(sroot / "steamapps" / proton_sub)
-            else:
-                # Isolated local playtest bench layout (<bench>/game -> <bench>/compat/pfx/...).
-                bench_root = (
-                    resolved.parent / "compat" / "pfx" / "drive_c" / "users" / "steamuser"
-                    / "AppData" / "Roaming" / "Dirt Town"
-                )
-                dt_roots.append(bench_root)
-        else:
-            libraries: set[Path] = set()
-            for root in steam_roots():
-                libraries.add(Path(root))
-                try:
-                    table = read_vdf(Path(root) / "steamapps/libraryfolders.vdf").get("libraryfolders", {})
-                    for value in table.values():
-                        path = value.get("path") if isinstance(value, dict) else value
-                        if isinstance(path, str) and Path(path).is_absolute():
-                            libraries.add(Path(path))
-                except (OSError, ValueError, AttributeError):
-                    pass
-            for lib in sorted(libraries):
-                dt_roots.append(lib / "steamapps" / proton_sub)
-
-        for dt_root in dt_roots:
-            _collect_profile_account_dirs(dt_root, found)
+        for root in _settings_dir_candidates(game_dir):
+            _collect_profile_account_dirs(root, found)
     except (OSError, ValueError):
         return sorted(found)
     return sorted(found)
+
+
+def discover_settings_dirs(game_dir: Path, profile_dir: Path | None = None) -> list[Path]:
+    """Return plain directories that may hold the selected game's stock SettingsDir.
+
+    An explicit profile limits lookup to its own standard account parent.
+    """
+    try:
+        if profile_dir is not None:
+            profile = profile_dir.expanduser().absolute()
+            parent = profile.parent
+            if not (_ACCOUNT_DIRECTORY_NAME.fullmatch(profile.name)
+                    and parent.name.casefold() == "dirt town"
+                    and _plain_directory(parent) and _plain_directory(profile)):
+                return []
+            return [parent.resolve(strict=True)]
+        candidates = _settings_dir_candidates(game_dir)
+    except (OSError, RuntimeError, ValueError):
+        return []
+
+    found: dict[Path, None] = {}
+    for candidate in candidates:
+        try:
+            if _plain_directory(candidate):
+                found[candidate.resolve(strict=True)] = None
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return list(found)
 
 
 def launch_via_steam() -> None:
