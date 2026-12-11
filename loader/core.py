@@ -4936,6 +4936,64 @@ def _overlay_source_path(mod: ModPackage, rel_posix: str) -> Path:
     return src
 
 
+def _install_directory_exists(root: Path, relative: PurePosixPath) -> bool:
+    path = root
+    for part in relative.parts:
+        path /= part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"Expected a regular installation directory at {path}.")
+    return True
+
+
+def _preflight_install_directories(
+    root: Path,
+    groups: Sequence[tuple[str, Collection[str], Collection[str]]],
+    description: str,
+) -> None:
+    selected: set[Path] = set()
+    for folder, names, owned in groups:
+        _install_directory_exists(root, PurePosixPath(folder))
+        for name in sorted(names):
+            if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
+                raise ValueError(f"Invalid {description} directory name: {name!r}")
+            _local_source_name(name)
+            relative = PurePosixPath(folder, name)
+            target = root / relative
+            if target in selected:
+                raise ValueError(f"Multiple selected mods target the same {description} directory at {target}.")
+            selected.add(target)
+            if _install_directory_exists(root, relative) and name not in owned:
+                raise ValueError(f"An unmanaged {description} directory already exists at {target}.")
+
+
+def _select_hybrid_official_payloads(
+    mod: ModPackage, expected_format: int | None,
+) -> list[tuple[str, Path, int]]:
+    if not mod.deploy_meta.get("has_official_subdir") or expected_format == 0:
+        return []
+    formats = mod.deploy_meta.get("official_subdir_formats", {})
+    valid: list[tuple[str, Path, int]] = []
+    for raw_id in mod.deploy_meta.get("official_subdirs", ()):
+        sub_id = str(raw_id)
+        if not SAFE_DIRNAME_RE.fullmatch(sub_id):
+            continue
+        source = mod.root_dir / "official" / sub_id
+        if not source.is_dir() or source.is_symlink():
+            continue
+        value = formats.get(sub_id) if isinstance(formats, dict) else None
+        valid.append((sub_id, source, value if type(value) is int else 1))
+    if expected_format in OFFICIAL_MOD_FORMATS and len(valid) > 1:
+        matching = [entry for entry in valid if entry[2] == expected_format]
+        if matching:
+            return matching
+    return valid
+
+
 def inspect_uninstall_plan(
     game_dir: Path,
     profile_dir: Path | None = None,
@@ -5653,6 +5711,47 @@ def deploy_to_steam(
                     "keep DllMain-sync loaders on default mods/ and isolate EP-hooking loaders instead."
                 )
 
+        owned_game_mods = prev_community_mods | (prev_native_mods if prev_native_dir_name == "mods" else set())
+        owned_native = owned_game_mods if native_dir_name == "mods" else (
+            prev_native_mods if prev_native_dir_name == native_dir_name else set()
+        )
+        game_targets: list[tuple[str, Collection[str], Collection[str]]] = []
+        if installed_native:
+            game_targets.append((native_dir_name, [mod.id for mod in installed_native], owned_native))
+        if prev_native_mods:
+            game_targets.append((prev_native_dir_name, (), ()))
+        if community_mods or prev_community_mods:
+            game_targets.append(("mods", [mod.id for mod in community_mods], owned_game_mods))
+        if overlay_mods or prev_overlays:
+            game_targets.append((OVERLAYS_DIR_NAME, [mod.id for mod in overlay_mods], prev_overlays))
+        _preflight_install_directories(game_dir, game_targets, "mod")
+        if overlay_mods and not prev_overlays:
+            for name in ("order.toml", "site_edits.toml"):
+                target = game_dir / OVERLAYS_DIR_NAME / name
+                if target.exists() or target.is_symlink():
+                    raise ValueError(f"An unmanaged overlay control file already exists at {target}.")
+
+        cleanup_profile = prev_profile_dir
+        same_profile = cleanup_profile == effective_profile_dir
+        expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
+        hybrid_official = {
+            mod.id: _select_hybrid_official_payloads(mod, expected_off_fmt) for mod in community_mods
+        } if effective_profile_dir is not None else {}
+        requested_maps = [str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())]
+        requested_official = [str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods]
+        requested_official.extend(sub_id for payloads in hybrid_official.values() for sub_id, _, _ in payloads)
+        if effective_profile_dir is not None:
+            profile_targets = [
+                (folder, names, owned if same_profile else ()) for folder, names, owned in (
+                    ("sites", requested_maps, prev_maps), ("mods", requested_official, prev_official_mods),
+                ) if names
+            ]
+            _preflight_install_directories(effective_profile_dir, profile_targets, "profile")
+        if cleanup_profile is not None:
+            for folder, owned in (("mods", prev_official_mods), ("sites", prev_maps)):
+                if owned:
+                    _install_directory_exists(cleanup_profile, PurePosixPath(folder))
+
         # Decode every selected lane before the first installation write. Reuse the
         # prepared bytes at commit so a later pack cannot invalidate an earlier one.
         shader_plans: dict[str, list[_ShaderWrites]] = {}
@@ -5663,19 +5762,6 @@ def deploy_to_steam(
             mod = next(m for m in installed_native if m.id == mod_id)
             plan = _prepare_shader_writes(mod, selected, game_dir, dst, prev_deployed_fps, stock_bytes_cache, full_verify)
             shader_plans.setdefault(mod_id, []).append(plan)
-
-        cleanup_profile = prev_profile_dir
-        same_profile = cleanup_profile == effective_profile_dir
-        requested_maps = {str(name) for mod in map_mods for name in mod.deploy_meta.get("site_names", ())}
-        requested_official = {str(mod.deploy_meta.get("official_id", mod.id)) for mod in official_mods}
-        if effective_profile_dir is not None:
-            for folder, names, owned in (("sites", requested_maps, prev_maps), ("mods", requested_official, prev_official_mods)):
-                for name in names:
-                    if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
-                        raise ValueError(f"Invalid profile directory name: {name!r}")
-                    target = effective_profile_dir / folder / name
-                    if target.is_symlink() or (target.exists() and (not same_profile or name not in owned)):
-                        raise ValueError(f"An unmanaged profile directory already exists at {target}")
 
         site_altering_active = saves.mods_have_site_or_runtime_save_impact(effective_enabled, effective_chainloads)
         save_switch = None
@@ -5737,7 +5823,7 @@ def deploy_to_steam(
             if has_pending_save_switch(effective_profile_dir):
                 raise ValueError("Retry the pending save-set switch before applying another loadout.")
 
-        stale_maps = prev_maps - (requested_maps if same_profile else set())
+        stale_maps = prev_maps.difference(requested_maps) if same_profile else prev_maps
         if cleanup_profile is not None:
             for name in sorted(stale_maps):
                 if not SAFE_DIRNAME_RE.fullmatch(name) or ".." in name:
@@ -6074,7 +6160,7 @@ def deploy_to_steam(
                 atomic_write(se_path, site_edits_text.encode("utf-8"))
             elif se_path.is_file() and not se_path.is_symlink():
                 se_path.unlink()
-        else:
+        elif prev_overlays:
             for meta_f in ("order.toml", "site_edits.toml"):
                 mf = overlays_root / meta_f
                 if mf.is_file() and not mf.is_symlink():
@@ -6094,7 +6180,6 @@ def deploy_to_steam(
                 if sdir.is_dir() and not sdir.is_symlink():
                     shutil.rmtree(sdir)
 
-        expected_off_fmt = expected_official_format_for_build(active_build, steam_branch)
         hybrid_official_syncs: list[tuple[str, Path]] = []
         for cmod in community_mods:
             cdst = community_root / cmod.id
@@ -6107,39 +6192,20 @@ def deploy_to_steam(
                 key_prefix=f"mods/{cmod.id}/",
                 full_verify=full_verify,
             )
-            synced_official = False
-            if cmod.deploy_meta.get("has_official_subdir") and expected_off_fmt != 0 and effective_profile_dir is not None:
-                raw_subids = [str(s) for s in cmod.deploy_meta.get("official_subdirs", [])]
-                sub_fmts_raw = cmod.deploy_meta.get("official_subdir_formats", {})
-                sub_fmts: dict[str, int] = (
-                    {str(k): int(v) for k, v in sub_fmts_raw.items() if isinstance(v, int) and not isinstance(v, bool)}
-                    if isinstance(sub_fmts_raw, dict)
-                    else {}
-                )
-                valid_subs: list[tuple[str, Path, int]] = []
-                for subid in raw_subids:
-                    sub_src = cmod.root_dir / "official" / subid
-                    if sub_src.is_dir() and not sub_src.is_symlink() and SAFE_DIRNAME_RE.fullmatch(subid):
-                        valid_subs.append((subid, sub_src, sub_fmts.get(subid, 1)))
-                chosen_subs = valid_subs
-                if expected_off_fmt in OFFICIAL_MOD_FORMATS and len(valid_subs) > 1:
-                    matching = [item for item in valid_subs if item[2] == expected_off_fmt]
-                    if matching:
-                        chosen_subs = matching
-                for subid, sub_src, sfmt in chosen_subs:
-                    hybrid_official_syncs.append((subid, sub_src))
-                    synced_official = True
-                    if expected_off_fmt == 2 and sfmt == 1:
-                        warnings.append(
-                            f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 1, "
-                            f"but Staging 0.2.0 ({active_build}) reads format = 2 and rejects format = 1."
-                        )
-                    elif expected_off_fmt == 1 and sfmt == 2:
-                        warnings.append(
-                            f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 2, "
-                            f"which requires Staging 0.2.0 build {STAGING_BUILD_27267753}+."
-                        )
-            if not effective_chainloads and not synced_official:
+            chosen_subs = hybrid_official.get(cmod.id, ())
+            for subid, sub_src, sfmt in chosen_subs:
+                hybrid_official_syncs.append((subid, sub_src))
+                if expected_off_fmt == 2 and sfmt == 1:
+                    warnings.append(
+                        f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 1, "
+                        f"but Staging 0.2.0 ({active_build}) reads format = 2 and rejects format = 1."
+                    )
+                elif expected_off_fmt == 1 and sfmt == 2:
+                    warnings.append(
+                        f"Hybrid official pack '{subid}' from '{cmod.id}' uses format = 2, "
+                        f"which requires Staging 0.2.0 build {STAGING_BUILD_27267753}+."
+                    )
+            if not effective_chainloads and not chosen_subs:
                 warnings.append(
                     f"Community mod '{cmod.id}' was deployed to mods/{cmod.id}/; "
                     "import or chainload a compatible community version.dll runtime if required."
@@ -6183,8 +6249,6 @@ def deploy_to_steam(
                         f"{STAGING_BUILD_27267753}+ (detected {format_build_label(active_build, steam_branch)} reads format = 1)."
                     )
             for subid, sub_src in hybrid_official_syncs:
-                if (prof_mods_root / subid).exists() and (not same_profile or subid not in prev_official_mods):
-                    raise ValueError(f"An unmanaged official mod already exists at {prof_mods_root / subid}")
                 _sync_directory_atomic(
                     sub_src,
                     prof_mods_root / subid,
