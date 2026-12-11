@@ -6810,6 +6810,40 @@ def _resolve_deployment_profile(game: Path, supplied: Path, *, explicit: bool) -
     return validate_offline_profile(game, candidate)
 
 
+def require_steam_launch_ready(
+    game_dir: Path | None, data_dir: Path, profile_dir: Path | None,
+) -> None:
+    """Check only the selected installation and a known profile for pending recovery."""
+    if game_dir is None:
+        return
+    game = game_dir.expanduser().resolve()
+    data = data_dir.expanduser().resolve()
+    # An overlapping game and data directory cannot have an Apply journal.
+    if not data.is_relative_to(game) and not game.is_relative_to(data):
+        _check_no_pending_apply(data, game)
+
+    explicit = profile_dir is not None
+    if profile_dir is None:
+        profiles = steam.discover_profile_dirs(game)
+        if len(profiles) != 1:
+            return
+        profile_dir = profiles[0]
+
+    profile = profile_dir.expanduser()
+    if not saves._is_plain_directory(profile):
+        return
+    try:
+        profile = _resolve_deployment_profile(game, profile, explicit=explicit)
+    except ValueError:
+        return
+    saves.require_no_pending_loader_restore(profile)
+
+    from save_sets import has_pending_save_switch
+
+    if has_pending_save_switch(profile):
+        raise ValueError("Retry the pending save-set switch through the interrupted Apply or Uninstall before launching.")
+
+
 def _receipt_deployment_profile(game: Path, value: Any, selected: Path | None) -> Path | None:
     if not isinstance(value, str) or not value:
         return None

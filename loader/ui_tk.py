@@ -86,6 +86,7 @@ from core import (
     read_config_text,
     reconcile_mod_selection,
     record_acknowledged_dlls,
+    require_steam_launch_ready,
     reset_trust_prefs,
     restore_game_backup,
     restore_loader_backup,
@@ -5539,15 +5540,14 @@ class TkLoaderApp:
 
     def on_launch(self) -> None:
         try:
-            raw = self.game_var.get().strip()
-            if sys.platform.startswith("linux") and raw:
-                game = Path(raw).expanduser()
-                if (game / HOST_DLL_NAME).is_file():
-                    try:
-                        if ensure_proton_dll_override(game):
-                            self.append_log("Verified Proton DLL override (version=native,builtin) for Steam launch.")
-                    except (OSError, ValueError):
-                        pass
+            game = self._active_game_dir()
+            require_steam_launch_ready(game, self.data_dir, self._typed_profile_dir())
+            if sys.platform.startswith("linux") and game is not None and (game / HOST_DLL_NAME).is_file():
+                try:
+                    if ensure_proton_dll_override(game):
+                        self.append_log("Verified Proton DLL override (version=native,builtin) for Steam launch.")
+                except (OSError, ValueError):
+                    pass
             steam.launch_via_steam()
             self.append_log(f"Requested Steam launch (steam://rungameid/{steam.APP_ID}).")
             self._set_status_msg("Launched Dirt Town via Steam.", "ok")

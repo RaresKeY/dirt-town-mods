@@ -20,6 +20,7 @@ The loader makes zero network requests, performs no auto-updates, and never down
   - Windows: `%APPDATA%\Dirt Town\<account_id>`
   - Linux/Proton: `<steamapps>/compatdata/5275590/pfx/drive_c/users/steamuser/AppData/Roaming/Dirt Town/<account_id>`
 - **Launch**: Uses the standard `steam://rungameid/5275590` URI (`os.startfile` on Windows, `xdg-open` on Linux). Never modifies Steam account configuration files.
+- **Launch preflight.** Before updating the Proton DLL override or handing off to Steam, both desktop loaders check for an unfinished Apply in the selected game's loader data directory. They also check for an unfinished loader backup restore or save-set switch in the explicitly selected profile, or in the sole profile discovered for that game when the profile field is blank. Complete the indicated recovery before launching.
 - **Linux/Proton automatic DLL override**: On Linux, `deploy_to_steam()` (when `version.dll` is deployed) and GUI **Launch via Steam** automatically write `"version"="native,builtin"` under `[Software\\Wine\\DllOverrides]` inside Dirt Town's own Proton prefix (`steamapps/compatdata/5275590/pfx/user.reg`) atomically so Proton loads `version.dll` without requiring manual Steam Launch Options; `uninstall_from_steam()` removes that entry cleanly. The loader still shows `WINEDLLOVERRIDES="version=n,b" %command%` as a manual fallback if the prefix has not been created yet.
 
 ### 3. Universal Mod Archive Classification & Import
