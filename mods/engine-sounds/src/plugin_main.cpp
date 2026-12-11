@@ -19,6 +19,7 @@
 #include "dt_engine_sounds_api.h"
 #include "dt_mod_api.h"
 #include "dt_paper_button.h"
+#include "engine_settings.h"
 #include "engine_voice_pool.h"
 #include "stock_fallback.h"
 
@@ -89,6 +90,10 @@ __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
 
 namespace {
 
+using dt_eng_mod::append_u32;
+using dt_eng_mod::cstr_append;
+using dt_eng_mod::SettingsField;
+
 #ifdef _WIN32
 #define WIN_ABI
 #else
@@ -100,6 +105,7 @@ constexpr char kBuild27267753Sha[] = "bde071012dc9fd1dff41ebf5cc85c10862aa9f9600
 constexpr char kBuild27184849Sha[] = "7de2c8575898322ab337147cba25dfff372b83295862123b93fe945a0c8ca140";
 constexpr char kBuild27140130Sha[] = "2c00bcf74f0c00ba3afa26fb5290cf8ffe9e77e64d12885ad0e3b2d5cff731ee";
 constexpr char kLogTag[] = "engine-sounds";
+constexpr char kConfigFile[] = "/settings.engine_sounds.toml";
 
 constexpr uint32_t kGenericRead = 0x80000000u;
 constexpr uint32_t kFileShareRead = 0x00000001u;
@@ -333,7 +339,7 @@ dt_eng_fallback::BoundedLogGate g_output_log_gate{};
 dt_eng_fallback::BoundedLogGate g_bank_log_gate{};
 uint32_t g_worker_log_seq = 0u;
 bool g_logged_loader_fallback = false;
-bool g_config_loaded = false;
+dt_eng_mod::SettingsFile g_config_file;
 void* g_last_world = nullptr;
 
 // Persistent background WAV bank loader worker (spawned lazily on first bank demand; joined on DestroyGPUDevice)
@@ -344,9 +350,9 @@ void* g_loader_event = nullptr;
 dt_eng_mod::EngineVoicePool g_pool{};
 int16_t g_pump_pcm[2048]{}; // 1024 stereo frames (4096 bytes)
 char g_path_tmp0[512]{};
-char g_path_tmp1[512]{};
+char g_config_path[512]{};
 char16_t g_wpath_tmp[512]{};
-char g_toml_tmp[2048]{};
+char g_toml_tmp[dt_eng_mod::kSettingsTomlCapacity]{};
 char g_ui_label_buf[192]{};
 char g_main_log[256]{};
 // Worker-private path/log scratch buffers (never touched by main thread while worker is active)
@@ -379,37 +385,6 @@ uint32_t g_stock_mirror_handles[kMaxStockMirrors]{};
 uint32_t g_stock_mirror_seen_frame[kMaxStockMirrors]{};
 uint8_t g_stock_mirror_prev_running[kMaxStockMirrors]{};
 uint32_t g_frame_seq = 0u;
-
-bool cstr_append(char* dst, size_t cap, const char* src) {
-    size_t pos = 0;
-    while (pos < cap && dst[pos]) ++pos;
-    for (size_t i = 0; src && src[i]; ++i) {
-        if (pos + 1 >= cap) {
-            if (cap) dst[cap - 1] = '\0';
-            return false;
-        }
-        dst[pos++] = src[i];
-    }
-    if (cap) dst[pos] = '\0';
-    return true;
-}
-
-void append_u32(char* dst, size_t cap, uint32_t v) {
-    char tmp[16];
-    size_t n = 0;
-    if (v == 0u) {
-        tmp[n++] = '0';
-    } else {
-        while (v && n < sizeof(tmp)) {
-            tmp[n++] = static_cast<char>('0' + (v % 10u));
-            v /= 10u;
-        }
-    }
-    char rev[16];
-    for (size_t i = 0; i < n; ++i) rev[i] = tmp[n - 1u - i];
-    rev[n] = '\0';
-    cstr_append(dst, cap, rev);
-}
 
 void rollback_owned_allocs(uint32_t target_count) {
     if (target_count > g_owned_alloc_count) return;
@@ -783,139 +758,63 @@ void request_bank_async_by_id(const char* profile_id) {
     if (pidx >= 0) request_bank_async_idx(static_cast<uint32_t>(pidx));
 }
 
-void load_config_once() {
-    if (g_config_loaded) return;
-    g_config_loaded = true;
-    if (!g_settings_dir || !g_sdl_load_file_slot || !*g_sdl_load_file_slot || !g_sdl_free_slot || !*g_sdl_free_slot)
-        return;
-    const StockPath* sp = g_settings_dir();
-    if (!sp || !sp->data || sp->length == 0) return;
-
-    g_path_tmp0[0] = '\0';
-    size_t n = sp->length < sizeof(g_path_tmp0) - 32 ? sp->length : sizeof(g_path_tmp0) - 32;
-    for (size_t i = 0; i < n; ++i) g_path_tmp0[i] = sp->data[i];
-    g_path_tmp0[n] = '\0';
-    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.engine_sounds.toml");
-
-    size_t len = 0u;
-    auto* raw = static_cast<char*>((*g_sdl_load_file_slot)(g_path_tmp0, &len));
-    if (!raw) return;
-
-    // Minimal line parser: master_gain_pct=<int>, stock_mode=<0..2>, muted=<0..1>
-    size_t pos = 0u;
-    while (pos < len) {
-        size_t line_start = pos;
-        while (pos < len && raw[pos] != '\n' && raw[pos] != '\r') ++pos;
-        size_t line_len = pos - line_start;
-        while (pos < len && (raw[pos] == '\n' || raw[pos] == '\r')) ++pos;
-        if (line_len == 0u || raw[line_start] == '#') continue;
-
-        auto parse_key_u32 = [&](const char* key, uint32_t& out_val) -> bool {
-            size_t klen = 0u;
-            while (key[klen]) ++klen;
-            if (line_len <= klen + 1u) return false;
-            for (size_t i = 0; i < klen; ++i) {
-                if (raw[line_start + i] != key[i]) return false;
-            }
-            size_t p = line_start + klen;
-            while (p < line_start + line_len && (raw[p] == ' ' || raw[p] == '=' || raw[p] == '\t')) ++p;
-            uint32_t v = 0u;
-            bool any = false;
-            while (p < line_start + line_len && raw[p] >= '0' && raw[p] <= '9') {
-                v = v * 10u + static_cast<uint32_t>(raw[p] - '0');
-                any = true;
-                ++p;
-            }
-            if (!any) return false;
-            out_val = v;
-            return true;
-        };
-
-        uint32_t val = 0u;
-        if (parse_key_u32("master_gain_pct", val)) {
-            if (val > 150u) val = 150u;
-            g_pool.settings.master_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("stock_mode", val)) {
-            if (val <= DT_ENG_STOCK_REPLACE) {
-                const uint32_t eff = (g_build->audio_mix_block_site == 0u) ? DT_ENG_STOCK_CUSTOM_ONLY : val;
-                g_pool.settings.stock_mode = eff;
-                __atomic_store_n(&g_stock_mode_atomic, eff, __ATOMIC_RELEASE);
-            }
-        } else if (parse_key_u32("muted", val)) {
-            g_pool.settings.muted = (val != 0u);
-        } else if (parse_key_u32("combustion_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.combustion_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("overrun_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.overrun_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("turbo_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.turbo_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("cvt_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.cvt_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("gravel_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.gravel_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("track_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.track_gain = static_cast<float>(val) * 0.01f;
-        } else if (parse_key_u32("shots_pct", val)) {
-            if (val > 200u) val = 200u;
-            g_pool.settings.layer_mix.shots_gain = static_cast<float>(val) * 0.01f;
-        }
-    }
-    (*g_sdl_free_slot)(raw);
+void publish_stock_mode() {
+    const uint32_t mode = g_pool.settings.stock_mode;
+    __atomic_store_n(&g_stock_mode_atomic, mode, __ATOMIC_RELEASE);
+    if (mode == DT_ENG_STOCK_CUSTOM_ONLY) g_stock_readiness.clear_all();
 }
 
-void save_config() {
-    if (!g_settings_dir || !g_sdl_save_file_slot || !*g_sdl_save_file_slot || !g_sdl_rename_path_slot || !*g_sdl_rename_path_slot)
-        return;
-    const StockPath* sp = g_settings_dir();
-    if (!sp || !sp->data || sp->length == 0) return;
+void clear_audio_stream_buffer();
 
-    g_path_tmp0[0] = '\0';
-    size_t n = sp->length < sizeof(g_path_tmp0) - 40 ? sp->length : sizeof(g_path_tmp0) - 40;
-    for (size_t i = 0; i < n; ++i) g_path_tmp0[i] = sp->data[i];
-    g_path_tmp0[n] = '\0';
-    g_path_tmp1[0] = '\0';
-    cstr_append(g_path_tmp1, sizeof(g_path_tmp1), g_path_tmp0);
-    cstr_append(g_path_tmp0, sizeof(g_path_tmp0), "/settings.engine_sounds.toml");
-    cstr_append(g_path_tmp1, sizeof(g_path_tmp1), "/settings.engine_sounds.toml.tmp");
+bool read_config(uint8_t early_changes) {
+    if (!g_settings_dir || !g_sdl_load_file_slot || !*g_sdl_load_file_slot || !g_sdl_free_slot || !*g_sdl_free_slot)
+        return false;
+    const StockPath* dir = g_settings_dir();
+    if (!dir || !dir->data || dir->length == 0u || dir->length > sizeof(g_config_path) - sizeof(kConfigFile))
+        return false;
 
-    auto to_pct = [](float v, float hi) -> uint32_t {
-        return static_cast<uint32_t>(dt_eng::clampf(v, 0.0f, hi) * 100.0f + 0.5f);
-    };
-    const auto& lm = g_pool.settings.layer_mix;
-    g_toml_tmp[0] = '\0';
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "# Dirt Town Engine Sounds Mod settings\nmaster_gain_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(g_pool.settings.master_gain, 1.5f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nstock_mode = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), g_pool.settings.stock_mode);
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nmuted = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), g_pool.settings.muted ? 1u : 0u);
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ncombustion_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.combustion_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\noverrun_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.overrun_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nturbo_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.turbo_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ncvt_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.cvt_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ngravel_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.gravel_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\ntrack_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.track_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\nshots_pct = ");
-    append_u32(g_toml_tmp, sizeof(g_toml_tmp), to_pct(lm.shots_gain, 2.0f));
-    cstr_append(g_toml_tmp, sizeof(g_toml_tmp), "\n");
+    for (size_t i = 0; i < dir->length; ++i) g_config_path[i] = dir->data[i];
+    g_config_path[dir->length] = '\0';
+    if (!cstr_append(g_config_path, sizeof(g_config_path), kConfigFile)) return false;
 
     size_t len = 0u;
-    while (g_toml_tmp[len]) ++len;
-    if ((*g_sdl_save_file_slot)(g_path_tmp1, g_toml_tmp, len)) {
-        (*g_sdl_rename_path_slot)(g_path_tmp1, g_path_tmp0);
+    auto* raw = static_cast<char*>((*g_sdl_load_file_slot)(g_config_path, &len));
+    if (!raw) return dt_control_settings::file_missing(g_config_path);
+
+    dt_eng_mod::read_settings_toml(g_pool.settings, raw, len, g_build->audio_mix_block_site != 0u, early_changes);
+    (*g_sdl_free_slot)(raw);
+    for (auto& voice : g_pool.voices) {
+        if (voice.in_use) g_pool.apply_layer_mix_to_voice(voice);
     }
+    if (g_pool.settings.muted) {
+        g_stock_readiness.clear_all();
+        clear_audio_stream_buffer();
+    }
+    publish_stock_mode();
+    return true;
+}
+
+bool write_config() {
+    if (!g_sdl_save_file_slot || !*g_sdl_save_file_slot || !g_sdl_rename_path_slot || !*g_sdl_rename_path_slot)
+        return false;
+    char temp_path[sizeof(g_config_path) + 4u]{};
+    if (!cstr_append(temp_path, sizeof(temp_path), g_config_path) ||
+        !cstr_append(temp_path, sizeof(temp_path), ".tmp")) return false;
+
+    const size_t len = dt_eng_mod::write_settings_toml(g_pool.settings, g_toml_tmp);
+    return (*g_sdl_save_file_slot)(temp_path, g_toml_tmp, len)
+        && (*g_sdl_rename_path_slot)(temp_path, g_config_path);
+}
+
+void service_config() {
+    if (g_config_file.needs_service()) {
+        g_config_file.service(dt_control_settings::clock_ms(), read_config, write_config);
+    }
+}
+
+void save_config(SettingsField field = SettingsField::None) {
+    g_config_file.changed(field);
+    service_config();
 }
 
 float read_game_master_volume() {
@@ -1399,7 +1298,7 @@ void WIN_ABI hook_update_camera(void* world, void* input_state, DtCamera* camera
     auto orig = reinterpret_cast<UpdateCameraFn>(g_orig_update_camera);
     if (orig) orig(world, input_state, camera, cam_rig, dt, override_machine, paused);
 
-    load_config_once();
+    service_config();
 
     if (world != g_last_world) {
         g_last_world = world;
@@ -1484,12 +1383,18 @@ void WIN_ABI hook_destroy_gpu_device(void* dev) {
 // Native MOD SETTINGS Panel ("ENGINE SOUNDS")
 // ============================================================================
 void on_mod_settings_ui(float row_height, void*) {
-    load_config_once();
+    service_config();
     if (!g_ui_draw_label || !g_ui_paper_button || !g_ui_same_line || !g_ui_cursor || !g_ui_font_size)
         return;
 
     const float unit = g_ui_font_size();
     const float line_h = (row_height > unit * 1.4f) ? row_height : unit * 1.8f;
+    if (!g_config_file.ready()) {
+        const UiVec2 pos = g_ui_cursor();
+        g_ui_draw_label(0, {pos.x, pos.y + unit * 0.25f}, "Engine Sounds settings unavailable. Retrying...", 0.0f, 0);
+        if (g_ui_set_cursor) g_ui_set_cursor({pos.x, pos.y + line_h});
+        return;
+    }
     bool dirty = false;
 
     if (g_build->audio_mix_block_site == 0u) {
@@ -1502,10 +1407,7 @@ void on_mod_settings_ui(float row_height, void*) {
             : (g_pool.settings.stock_mode == DT_ENG_STOCK_BLEND ? "Stock Mode: Blend###eng_mode" : "Stock Mode: Off (API Only)###eng_mode");
         if (g_ui_paper_button(mode_txt, 0u, 0u, 0.85f, nullptr)) {
             g_pool.settings.stock_mode = (g_pool.settings.stock_mode + 1u) % 3u;
-            __atomic_store_n(&g_stock_mode_atomic, g_pool.settings.stock_mode, __ATOMIC_RELEASE);
-            if (g_pool.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY) {
-                g_stock_readiness.clear_all();
-            }
+            publish_stock_mode();
             dirty = true;
         }
     }
@@ -1675,25 +1577,22 @@ const char* svc_get_profile_id(uint32_t index) {
 }
 void svc_set_master_gain(float gain) {
     g_pool.settings.master_gain = dt_eng::clampf(gain, 0.0f, 1.5f);
-    save_config();
+    save_config(SettingsField::MasterGain);
 }
 float svc_get_master_gain() { return g_pool.settings.master_gain; }
 void svc_set_stock_mode(uint32_t mode) {
     if (mode > DT_ENG_STOCK_REPLACE) return;
     const uint32_t eff = (g_build->audio_mix_block_site == 0u) ? DT_ENG_STOCK_CUSTOM_ONLY : mode;
     g_pool.settings.stock_mode = eff;
-    __atomic_store_n(&g_stock_mode_atomic, eff, __ATOMIC_RELEASE);
-    if (eff == DT_ENG_STOCK_CUSTOM_ONLY) {
-        g_stock_readiness.clear_all();
-    }
-    save_config();
+    publish_stock_mode();
+    save_config(SettingsField::StockMode);
 }
 uint32_t svc_get_stock_mode() { return g_pool.settings.stock_mode; }
 uint32_t svc_get_active_voice_count() { return g_pool.count_in_use_voices(); }
 void svc_set_layer_mix(const DtEngineLayerMix* mix) {
     if (!mix) return;
     g_pool.set_layer_mix(*mix);
-    save_config();
+    save_config(SettingsField::LayerMix);
 }
 void svc_get_layer_mix(DtEngineLayerMix* out_mix) {
     if (!out_mix) return;
@@ -1701,7 +1600,7 @@ void svc_get_layer_mix(DtEngineLayerMix* out_mix) {
 }
 void svc_set_track_gain(float gain) {
     g_pool.set_track_gain(gain);
-    save_config();
+    save_config(SettingsField::TrackGain);
 }
 float svc_get_track_gain() {
     return g_pool.get_track_gain();

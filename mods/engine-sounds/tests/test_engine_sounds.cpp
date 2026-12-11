@@ -1,5 +1,6 @@
 // Host-side C++20 ASan+UBSan unit & stress test suite for Dirt Town Engine Sounds Mod.
 
+#include "../src/engine_settings.h"
 #include "../src/engine_voice_pool.h"
 #include "../src/stock_fallback.h"
 
@@ -54,7 +55,135 @@ static void load_real_bank(const std::string& dir, dt_eng_mod::EngineWavBank& ba
     bank.loaded = true;
 }
 
+static void test_settings_keep_early_api_changes_and_retry_failed_replacement() {
+    using namespace dt_eng_mod;
+    const std::string saved = "master_gain_pct = 71\r\nstock_mode = 2\nmuted = 1\n"
+                              "combustion_pct = 221\noverrun_pct = 55\nturbo_pct = 89\n"
+                              "cvt_pct = 48\ngravel_pct = 94\ntrack_pct = 166\nshots_pct = 35\n";
+    std::string disk = saved;
+    SettingsFile file;
+    EngineSoundSettings settings;
+    int reads = 0;
+    int writes = 0;
+    bool readable = false;
+    bool can_replace = false;
+    auto read = [&](uint8_t early_changes) {
+        ++reads;
+        if (!readable) return false;
+        read_settings_toml(settings, disk.data(), disk.size(), true, early_changes);
+        return true;
+    };
+    auto write = [&] {
+        ++writes;
+        assert(file.ready());
+        char text[kSettingsTomlCapacity];
+        const size_t len = write_settings_toml(settings, text);
+        if (!can_replace) return false;
+        disk.assign(text, len);
+        return true;
+    };
+
+    settings.master_gain = 1.27f;
+    file.changed(SettingsField::MasterGain);
+    file.service(0u, read, write);
+    assert(!file.ready() && reads == 1 && writes == 0 && disk == saved);
+    assert(settings.master_gain == 1.27f);
+
+    settings.stock_mode = DT_ENG_STOCK_BLEND;
+    file.changed(SettingsField::StockMode);
+    settings.master_gain = 0.42f;
+    file.changed(SettingsField::MasterGain);
+    file.service(500u, read, write);
+    assert(settings.stock_mode == DT_ENG_STOCK_BLEND && settings.master_gain == 0.42f);
+    assert(!file.ready() && reads == 1 && writes == 0 && disk == saved);
+
+    readable = true;
+    file.service(1000u, read, write);
+    assert(file.ready() && file.needs_service() && reads == 2 && writes == 1 && disk == saved);
+    assert(settings.muted && settings.stock_mode == DT_ENG_STOCK_BLEND && settings.master_gain == 0.42f);
+    assert(std::abs(settings.layer_mix.track_gain - 1.66f) < 1e-6f);
+    assert(settings.layer_mix.combustion_gain == 2.0f);
+    assert(std::abs(settings.layer_mix.overrun_gain - 0.55f) < 1e-6f);
+
+    can_replace = true;
+    file.service(1999u, read, write);
+    assert(writes == 1 && disk == saved);
+    file.service(2000u, read, write);
+    assert(!file.needs_service() && reads == 2 && writes == 2);
+    assert(disk.find("master_gain_pct = 42\nstock_mode = 1\nmuted = 1\n") != std::string::npos);
+    assert(disk.find("combustion_pct = 200\noverrun_pct = 55\nturbo_pct = 89\n") != std::string::npos);
+    assert(disk.find("cvt_pct = 48\ngravel_pct = 94\ntrack_pct = 166\nshots_pct = 35\n") != std::string::npos);
+}
+
+static void test_settings_track_and_layer_overrides_are_independent() {
+    using namespace dt_eng_mod;
+    constexpr char saved[] = "master_gain_pct = 50\nstock_mode = 2\nmuted = 1\n"
+                             "combustion_pct = 50\noverrun_pct = 60\nturbo_pct = 70\n"
+                             "cvt_pct = 80\ngravel_pct = 90\ntrack_pct = 160\nshots_pct = 40\n";
+    const DtEngineLayerMix layer_mix{1.30f, 1.40f, 1.50f, 1.60f, 1.70f, 1.80f};
+
+    for (const auto field : {SettingsField::TrackGain, SettingsField::LayerMix}) {
+        SettingsFile file;
+        EngineVoicePool pool;
+        if (field == SettingsField::TrackGain) {
+            pool.set_track_gain(0.25f);
+            assert(pool.get_track_gain() == 0.25f);
+        } else {
+            pool.set_layer_mix(layer_mix);
+            assert(pool.get_layer_mix().shots_gain == 1.80f);
+        }
+        file.changed(field);
+        int writes = 0;
+        file.service(0u, [&](uint8_t early_changes) {
+            read_settings_toml(pool.settings, saved, sizeof(saved) - 1u, false, early_changes);
+            return true;
+        }, [&] {
+            ++writes;
+            return true;
+        });
+        assert(file.ready() && !file.needs_service() && writes == 1);
+        assert(pool.settings.master_gain == 0.50f && pool.settings.muted);
+        assert(pool.settings.stock_mode == DT_ENG_STOCK_CUSTOM_ONLY);
+        const auto layers = pool.get_layer_mix();
+        if (field == SettingsField::TrackGain) {
+            assert(pool.get_track_gain() == 0.25f);
+            assert(layers.combustion_gain == 0.50f && std::abs(layers.shots_gain - 0.40f) < 1e-6f);
+        } else {
+            assert(std::abs(pool.get_track_gain() - 1.60f) < 1e-6f);
+            assert(layers.combustion_gain == 1.30f && layers.gravel_gain == 1.70f && layers.shots_gain == 1.80f);
+        }
+    }
+}
+
+static void test_settings_first_run_defers_write_until_absence_is_confirmed() {
+    using namespace dt_eng_mod;
+    SettingsFile file;
+    EngineSoundSettings settings;
+    bool confirmed_missing = false;
+    int writes = 0;
+    auto read = [&](uint8_t) { return confirmed_missing; };
+    auto write = [&] {
+        ++writes;
+        assert(file.ready());
+        assert(settings.master_gain == 1.25f && !settings.muted);
+        return true;
+    };
+
+    settings.master_gain = 1.25f;
+    file.changed(SettingsField::MasterGain);
+    file.service(0u, read, write);
+    assert(!file.ready() && writes == 0);
+
+    confirmed_missing = true;
+    file.service(1000u, read, write);
+    assert(file.ready() && !file.needs_service() && writes == 1);
+}
+
 int main() {
+    test_settings_keep_early_api_changes_and_retry_failed_replacement();
+    test_settings_track_and_layer_overrides_are_independent();
+    test_settings_first_run_defers_write_until_absence_is_confirmed();
+
     static dt_eng_mod::EngineVoicePool pool{};
     pool.init_builtin_profiles();
     assert(pool.profile_count == 13u);
