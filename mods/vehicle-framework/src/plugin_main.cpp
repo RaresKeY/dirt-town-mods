@@ -31,11 +31,20 @@
 #include "vf_seat_pose.h"
 #include "vf_sfx_bank.h"
 #include "vf_sfx_mixer.h"
+#include "vf_terrain_materials.h"
 #include "vf_trees.h"
 #include "vf_world.h"
 
 #include <stddef.h>
 #include <stdint.h>
+
+struct DtVfMemoryRegion {
+    uintptr_t base, allocation_base;
+    uint32_t allocation_protect, partition_and_padding;
+    size_t region_size;
+    uint32_t state, protect, type, padding;
+};
+static_assert(sizeof(DtVfMemoryRegion) == 48u);
 
 extern "C" {
 
@@ -96,6 +105,7 @@ __declspec(dllimport) uint32_t __stdcall WaitForSingleObject(void*, uint32_t);
 __declspec(dllimport) int32_t __stdcall CloseHandle(void*);
 __declspec(dllimport) void* __stdcall VirtualAlloc(void*, size_t, uint32_t, uint32_t);
 __declspec(dllimport) int32_t __stdcall VirtualFree(void*, size_t, uint32_t);
+__declspec(dllimport) size_t __stdcall VirtualQuery(const void*, DtVfMemoryRegion*, size_t);
 __declspec(dllimport) void* __stdcall GetModuleHandleA(const char*);
 
 } // extern "C"
@@ -300,6 +310,7 @@ struct VehicleFrameworkBuildTable {
     uint32_t cab_shadow_draw_site;
     /* Seated Walker/Machine virtual method slot offsets */
     uint32_t off_vtable_get_seat_pose;
+    uint32_t off_world_material_rows;
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27290801 = {
@@ -343,7 +354,7 @@ constexpr VehicleFrameworkBuildTable kBuild27290801 = {
     0x11E6FCDu, 0x1268A40u, 0x11FD316u, 0x1299850u, 0x11F10A0u, 0x1EC40u,
     0xC68790u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119F4u,
     0xBC3A20u, 0xBEFF2Cu, 0xBF05CDu,
-    0x120u,
+    0x120u, 0x31D8u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27267753 = {
@@ -387,7 +398,7 @@ constexpr VehicleFrameworkBuildTable kBuild27267753 = {
     0x11AAD0Du, 0x1226680u, 0x11C1156u, 0x125CD40u, 0x11B4CD0u, 0x1EE80u,
     0xC2E650u, 0x1610u, 0x1710u, 0x1A10u, 0x1A3Cu, 0x119D4u,
     0xB89AA0u, 0xBB5F6Cu, 0xBB660Du,
-    0x118u,
+    0x118u, 0x31B8u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27184849 = {
@@ -431,7 +442,7 @@ constexpr VehicleFrameworkBuildTable kBuild27184849 = {
     0x124C556u, 0x12DE6D0u, 0x1260416u, 0x131EEB0u, 0x1251740u, 0x19550u,
     0xCAABD0u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11750u,
     0xC02D70u, 0xC2A0EBu, 0xC2F30Fu,
-    0x118u,
+    0x118u, 0x3090u,
 };
 
 constexpr VehicleFrameworkBuildTable kBuild27140130 = {
@@ -475,7 +486,7 @@ constexpr VehicleFrameworkBuildTable kBuild27140130 = {
     0x11E1E7Au, 0x126C210u, 0x11F3C13u, 0x12AC810u, 0x11E7028u, 0x19520u,
     0xC62430u, 0x1640u, 0x1740u, 0x1980u, 0x19ACu, 0x11574u,
     0xBBD230u, 0xBE376Au, 0xBE7819u,
-    0x118u,
+    0x118u, 0x3090u,
 };
 
 struct DtCamera {
@@ -1533,91 +1544,174 @@ void live_jolt_add_angular_impulse(uint32_t body_id, const dt_vf::Vec3& ang_imp,
     g_jph_bi_add_ang_impulse(bi, &body_id, imp_f);
 }
 
-float live_terrain_dig_cb(double x, double z, float target_y, float radius_m,
-                          uint32_t* out_mat_id, void*) {
-    if (!g_active_world || !g_ground_read_cell || !g_ground_write_cell || !g_world_on_ground_modified)
-        return 0.0f;
-    auto* w = static_cast<uint8_t*>(g_active_world);
-    if (w[g_build->off_world_terrain_lock] != 0u) return 0.0f;
-    auto* ground = w + g_build->off_world_ground;
+bool terrain_memory_readable(uintptr_t address, size_t size) {
+    if (!dt_vf::is_aligned_user_ptr(address, 1u) || size > UINTPTR_MAX - address) return false;
+    const uintptr_t end = address + size;
+    while (address < end) {
+        DtVfMemoryRegion region{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region))
+            || region.state != 0x1000u || !(region.protect & 0xEEu) || (region.protect & 0x100u)
+            || region.base > address || region.region_size > UINTPTR_MAX - region.base)
+            return false;
+        const uintptr_t region_end = region.base + region.region_size;
+        if (region_end <= address) return false;
+        address = region_end;
+    }
+    return true;
+}
+
+struct LiveTerrainCutScope {
+    void* world;
+    void* previous_edit;
+    void* previous_query;
+    dt_vf::TerrainMaterialCutTable cuts{};
+    bool material_rows_read = false;
+
+    explicit LiveTerrainCutScope(void* live_world)
+        : world(live_world), previous_edit(g_vf.terrain_edit_ctx), previous_query(g_vf.terrain_mat_query_ctx) {
+        g_vf.terrain_edit_ctx = this;
+        g_vf.terrain_mat_query_ctx = this;
+    }
+    ~LiveTerrainCutScope() {
+        g_vf.terrain_edit_ctx = previous_edit;
+        g_vf.terrain_mat_query_ctx = previous_query;
+    }
+
+    const dt_vf::TerrainMaterialCutTable& materials() {
+        if (!material_rows_read) {
+            material_rows_read = true;
+            const uintptr_t field = reinterpret_cast<uintptr_t>(world) + g_build->off_world_material_rows;
+            uintptr_t rows[3]{};
+            if (terrain_memory_readable(field, sizeof(rows))) {
+                memcpy(rows, reinterpret_cast<const void*>(field), sizeof(rows));
+                cuts = dt_vf::read_terrain_material_cuts(rows, &terrain_memory_readable);
+            }
+        }
+        return cuts;
+    }
+};
+
+struct LiveTerrainGrid {
+    uint8_t* ground;
+    uint32_t width, height;
+    float cell_size;
+    int32_t origin_x, origin_z;
+
+    uint32_t surface_material(double x, double z) const {
+        const double cx = static_cast<float>(x) / cell_size - static_cast<double>(origin_x);
+        const double cz = static_cast<float>(z) / cell_size - static_cast<double>(origin_z);
+        if (!(cx >= 0.0 && cx < width && cz >= 0.0 && cz < height)) return dt_vf::kGroundMaterialSlots;
+        const GroundCell* cell = g_ground_read_cell(ground, static_cast<uint32_t>(cz) * width
+                                                          + static_cast<uint32_t>(cx));
+        if (!cell) return dt_vf::kGroundMaterialSlots;
+        for (int layer = 3; layer >= 0; --layer) {
+            if (cell->layer_h[layer] > 0.0f) {
+                return (cell->flags >> (static_cast<uint32_t>(layer) * 8u)) & 0x1Fu;
+            }
+        }
+        return dt_vf::kGroundMaterialSlots;
+    }
+};
+
+LiveTerrainGrid live_cut_grid(const LiveTerrainCutScope* scope) {
+    if (!scope || !scope->world || scope->world != g_active_world || !g_ground_read_cell) return {};
+    auto* world = static_cast<uint8_t*>(scope->world);
+    if (world[g_build->off_world_terrain_lock] != 0u) return {};
+    auto* ground = world + g_build->off_world_ground;
     const uint32_t gw = *reinterpret_cast<const uint32_t*>(ground + 0x9Cu);
     const uint32_t gh = *reinterpret_cast<const uint32_t*>(ground + 0xA0u);
-    const uint32_t chunk_cols = *reinterpret_cast<const uint32_t*>(ground + 0xA4u);
     const float cell_sz = *reinterpret_cast<const float*>(ground + 0xACu);
+    if (!gw || !gh || gw > INT32_MAX || gh > INT32_MAX || gh > UINT32_MAX / gw
+        || !(cell_sz >= 0.05f && cell_sz <= 8.0f)) return {};
     const int32_t org_x = *reinterpret_cast<const int32_t*>(ground + 0xBCu);
     const int32_t org_z = *reinterpret_cast<const int32_t*>(ground + 0xC0u);
-    const auto* chunk_meta = *reinterpret_cast<const uint8_t* const*>(w + g_build->off_world_chunk_meta);
-    if (gw == 0u || gh == 0u || cell_sz < 0.05f || cell_sz > 8.0f || !chunk_meta) return 0.0f;
+    return {ground, gw, gh, cell_sz, org_x, org_z};
+}
+
+float live_cut_terrain(double x, double z, float target_y, float radius_m,
+                       uint32_t* out_mat_id, void* context, float refusal_pa) {
+    auto* scope = static_cast<LiveTerrainCutScope*>(context);
+    const auto grid = live_cut_grid(scope);
+    const auto& [ground, gw, gh, cell_sz, org_x, org_z] = grid;
+    if (!ground || !g_ground_write_cell || !g_world_on_ground_modified || !dt_vf::isfinite_f(target_y))
+        return 0.0f;
+    const uint32_t material = grid.surface_material(x, z);
+    if (scope->materials().pressure(material) >= refusal_pa) return 0.0f;
+
+    const auto* world = static_cast<const uint8_t*>(scope->world);
+    const auto* chunk_meta = *reinterpret_cast<const uint8_t* const*>(world + g_build->off_world_chunk_meta);
+    const uint32_t chunk_cols = *reinterpret_cast<const uint32_t*>(ground + 0xA4u);
+    if (!chunk_meta || !chunk_cols) return 0.0f;
 
     const float fx = static_cast<float>(x);
     const float fz = static_cast<float>(z);
     const float rad = dt_vf::clampf(radius_m, 0.16f, 1.40f);
     const float rad_sq = rad * rad;
-    const int32_t x0 = static_cast<int32_t>((fx - rad) / cell_sz) - org_x - 1;
-    const int32_t x1 = static_cast<int32_t>((fx + rad) / cell_sz) - org_x + 1;
-    const int32_t z0 = static_cast<int32_t>((fz - rad) / cell_sz) - org_z - 1;
-    const int32_t z1 = static_cast<int32_t>((fz + rad) / cell_sz) - org_z + 1;
+    const auto bounds = [&](float pos, int32_t origin, uint32_t size, double delta) {
+        const double cell = (static_cast<double>(pos) + delta) / cell_sz - origin;
+        return static_cast<uint32_t>(cell <= 0.0 ? 0.0 : (cell >= size ? size - 1u : cell));
+    };
+    const uint32_t x0 = bounds(fx, org_x, gw, -rad);
+    const uint32_t x1 = bounds(fx, org_x, gw, rad);
+    const uint32_t z0 = bounds(fz, org_z, gh, -rad);
+    const uint32_t z1 = bounds(fz, org_z, gh, rad);
 
     float carved_vol = 0.0f;
-    uint32_t top_mat = out_mat_id ? *out_mat_id : 0u;
     const float cell_area = cell_sz * cell_sz;
-    for (int32_t cz = z0; cz <= z1; ++cz) {
-        if (cz < 0 || static_cast<uint32_t>(cz) >= gh) continue;
-        for (int32_t cx = x0; cx <= x1; ++cx) {
-            if (cx < 0 || static_cast<uint32_t>(cx) >= gw) continue;
-            const float wx = (static_cast<float>(cx + org_x) + 0.5f) * cell_sz;
-            const float wz = (static_cast<float>(cz + org_z) + 0.5f) * cell_sz;
+    const float max_cut = dt_vf::clampf(g_vf.active_dig_max_cut_m, 0.005f, 0.080f);
+    for (uint32_t cz = z0; cz <= z1; ++cz) {
+        for (uint32_t cx = x0; cx <= x1; ++cx) {
+            const float wx = static_cast<float>((static_cast<double>(cx) + org_x + 0.5) * cell_sz);
+            const float wz = static_cast<float>((static_cast<double>(cz) + org_z + 0.5) * cell_sz);
             const float d2 = (wx - fx) * (wx - fx) + (wz - fz) * (wz - fz);
             if (d2 > rad_sq) continue;
-            const uint32_t cell_idx = static_cast<uint32_t>(cz) * gw + static_cast<uint32_t>(cx);
-            const uint32_t chunk_idx = (static_cast<uint32_t>(cz) >> 5u) * chunk_cols + (static_cast<uint32_t>(cx) >> 5u);
-            if (chunk_meta[static_cast<size_t>(chunk_idx) * 0x40u + 0x2Cu] != 0u) continue; // Protected zone!
+            const uint32_t cell_idx = cz * gw + cx;
+            const size_t chunk_idx = static_cast<size_t>(cz >> 5u) * chunk_cols + (cx >> 5u);
+            if (chunk_meta[chunk_idx * 0x40u + 0x2Cu] != 0u) continue; // Protected zone!
 
             const GroundCell* src = g_ground_read_cell(ground, cell_idx);
             if (!src) continue;
             GroundCell cell = *src;
             const float layers_sum = cell.layer_h[0] + cell.layer_h[1] + cell.layer_h[2] + cell.layer_h[3];
-            if (layers_sum <= 0.005f) continue;
+            if (!dt_vf::isfinite_f(layers_sum) || layers_sum <= 0.005f || !dt_vf::isfinite_f(cell.base_height)) continue;
             const float surf_y = cell.base_height + layers_sum;
             // Smooth flat-bottomed falloff across each cutting-edge sample (vanilla-style clean trench!)
             const float r_norm = d2 / rad_sq;
             const float falloff = 1.0f - r_norm * r_norm * 0.55f;
-            const float max_cut = dt_vf::clampf(g_vf.active_dig_max_cut_m, 0.005f, 0.080f);
             const float cut_want = dt_vf::minf((surf_y - target_y) * falloff, max_cut);
             if (cut_want <= 0.002f) continue;
 
-            float rem = dt_vf::minf(cut_want, layers_sum - 0.002f);
-            float removed = 0.0f;
-            for (int l = 3; l >= 0 && rem > 1e-5f; --l) {
-                if (cell.layer_h[l] > 0.0f) {
-                    const float take = dt_vf::minf(cell.layer_h[l], rem);
-                    cell.layer_h[l] -= take;
-                    rem -= take;
-                    removed += take;
-                    // GroundCell::flags packs 5-bit Dirt Town material IDs per layer at byte l (bits 0..4).
-                    top_mat = (cell.flags >> (static_cast<uint32_t>(l) * 8u)) & 0x1Fu;
-                }
-            }
-            if (removed <= 1e-4f) continue;
+            const float removed = dt_vf::cut_matching_terrain_layers(
+                cell.layer_h, cell.flags, material, dt_vf::minf(cut_want, layers_sum - 0.002f));
+            if (removed <= 0.0f) continue;
             cell.flags &= 0xFFFFFF1Fu;
             if (g_ground_cell_set_compact) {
                 const float new_sum = cell.layer_h[0] + cell.layer_h[1] + cell.layer_h[2] + cell.layer_h[3];
                 g_ground_cell_set_compact(&cell, new_sum);
             }
             g_ground_write_cell(ground, cell_idx, &cell);
-            g_world_on_ground_modified(g_active_world, cell_idx);
+            g_world_on_ground_modified(scope->world, cell_idx);
             carved_vol += removed * cell_area;
         }
     }
-    if (out_mat_id) *out_mat_id = top_mat;
+    if (carved_vol > 0.0f && out_mat_id) *out_mat_id = material;
     return carved_vol;
 }
 
-void live_terrain_deposit_cb(double x, double z, float radius_m, uint32_t mat_id, float volume_m3, void*) {
-    if (!g_active_world || !g_world_deposit_circle || volume_m3 <= 1e-4f) return;
-    if (mat_id >= 32u) mat_id = 0u;
+float live_terrain_dig_cb(double x, double z, float target_y, float radius_m, uint32_t* material, void* ctx) {
+    return live_cut_terrain(x, z, target_y, radius_m, material, ctx, dt_vf::kMaxDiggableSoilCutPa);
+}
+
+float live_terrain_trench_cb(double x, double z, float target_y, float radius_m, uint32_t* material, void* ctx) {
+    return live_cut_terrain(x, z, target_y, radius_m, material, ctx, dt_vf::kProtectedTerrainCutPa);
+}
+
+void live_terrain_deposit_cb(double x, double z, float radius_m, uint32_t mat_id, float volume_m3, void* ctx) {
+    auto* scope = static_cast<LiveTerrainCutScope*>(ctx);
+    if (!scope || !scope->world || scope->world != g_active_world || !g_world_deposit_circle || volume_m3 <= 1e-4f
+        || mat_id >= scope->materials().count) return;
     // Minimum 0.62 m radius (~19 cells on 0.25 m grid) prevents unnatural single-cell heightfield cones.
-    g_world_deposit_circle(g_active_world, static_cast<float>(x), static_cast<float>(z),
+    g_world_deposit_circle(scope->world, static_cast<float>(x), static_cast<float>(z),
                            dt_vf::clampf(radius_m, 0.62f, 1.40f), mat_id, dt_vf::clampf(volume_m3, 0.001f, 0.16f));
 }
 
@@ -2688,57 +2782,39 @@ void WIN_ABI hook_avatar_pose_prep(void* world) {
     }
 }
 
-bool live_terrain_mat_query_cb(double x, double z, uint32_t* out_mat_id, float* out_cut_pa, void*) {
-    if (out_cut_pa) *out_cut_pa = -1.0f;
-    if (!g_active_world || !g_ground_read_cell) return false;
-    auto* w = static_cast<uint8_t*>(g_active_world);
-    if (w[g_build->off_world_terrain_lock] != 0u) return false;
-    auto* ground = w + g_build->off_world_ground;
-    const uint32_t gw = *reinterpret_cast<const uint32_t*>(ground + 0x9Cu);
-    const uint32_t gh = *reinterpret_cast<const uint32_t*>(ground + 0xA0u);
-    const float cell_sz = *reinterpret_cast<const float*>(ground + 0xACu);
-    const int32_t org_x = *reinterpret_cast<const int32_t*>(ground + 0xBCu);
-    const int32_t org_z = *reinterpret_cast<const int32_t*>(ground + 0xC0u);
-    if (gw == 0u || gh == 0u || cell_sz < 0.05f || cell_sz > 8.0f) return false;
-    const float fx_cell = static_cast<float>(x) / cell_sz;
-    const float fz_cell = static_cast<float>(z) / cell_sz;
-    const int32_t ix = static_cast<int32_t>(fx_cell) - ((fx_cell < static_cast<float>(static_cast<int32_t>(fx_cell))) ? 1 : 0);
-    const int32_t iz = static_cast<int32_t>(fz_cell) - ((fz_cell < static_cast<float>(static_cast<int32_t>(fz_cell))) ? 1 : 0);
-    const int32_t cx = ix - org_x;
-    const int32_t cz = iz - org_z;
-    if (cx < 0 || cz < 0 || static_cast<uint32_t>(cx) >= gw || static_cast<uint32_t>(cz) >= gh) return false;
-    const GroundCell* src = g_ground_read_cell(ground, static_cast<uint32_t>(cz) * gw + static_cast<uint32_t>(cx));
-    if (!src) return false;
-    for (int l = 3; l >= 0; --l) {
-        if (src->layer_h[l] > 0.002f) {
-            if (out_mat_id) *out_mat_id = (src->flags >> (static_cast<uint32_t>(l) * 8u)) & 0x1Fu;
-            return true;
-        }
-    }
-    return false;
+bool live_terrain_mat_query_cb(double x, double z, uint32_t* out_mat_id, float* out_cut_pa, void* ctx) {
+    auto* scope = static_cast<LiveTerrainCutScope*>(ctx);
+    const auto grid = live_cut_grid(scope);
+    if (!grid.ground) return false;
+    const uint32_t material = grid.surface_material(x, z);
+    if (material >= dt_vf::kGroundMaterialSlots) return false;
+    if (out_mat_id) *out_mat_id = material;
+    if (out_cut_pa) *out_cut_pa = scope->materials().pressure(material);
+    return true;
 }
 
 bool live_grain_spawn_cb(void* ctx, const float pos[3], const float vel[3], uint32_t mat_id) {
-    if (!ctx) return false;
-    const uint32_t clamped_mat = (mat_id < 18u) ? mat_id : 0u;
+    if (!ctx || mat_id >= dt_vf::kStockTerrainMaterialCount) return false;
     if (g_grain_spawn_dedup) {
-        if (g_grain_spawn_dedup(ctx, pos, vel, clamped_mat) != 0u) return true;
+        if (g_grain_spawn_dedup(ctx, pos, vel, mat_id) != 0u) return true;
         // On tight dedup spacing inside a filling bucket, stack cleanly upward by 1..2 grain diameters (0.105 m)
         float stacked[3] = {pos[0], pos[1], pos[2]};
         for (int lift = 1; lift <= 2; ++lift) {
             stacked[1] = pos[1] + static_cast<float>(lift) * 0.105f;
-            if (g_grain_spawn_dedup(ctx, stacked, vel, clamped_mat) != 0u) return true;
+            if (g_grain_spawn_dedup(ctx, stacked, vel, mat_id) != 0u) return true;
         }
         return false;
     }
-    return g_grain_spawn_raw ? (g_grain_spawn_raw(ctx, pos, vel, clamped_mat) != 0u) : false;
+    return g_grain_spawn_raw ? (g_grain_spawn_raw(ctx, pos, vel, mat_id) != 0u) : false;
 }
 
 void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_vec, DtRawVec<uint8_t>* flags_vec) {
     auto orig = reinterpret_cast<GrainSetToolsFn>(g_orig_grain_set_tools);
     if (!orig) return;
+    void* const world = g_active_world;
     if (!dt_vf::is_aligned_user_ptr(gs) || !tools_vec || !flags_vec
-        || !g_active_world || g_last_paused) {
+        || !dt_vf::is_aligned_user_ptr(world) || !g_build || !g_build->off_world_grains || g_last_paused
+        || reinterpret_cast<uintptr_t>(gs) != reinterpret_cast<uintptr_t>(world) + g_build->off_world_grains) {
         orig(gs, tools_vec, flags_vec);
         return;
     }
@@ -2760,9 +2836,9 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
     }
 
     // 1. Read previous tick's GPU grain reaction forces from World::tool_forces_out
-    if (g_build && g_build->off_world_tool_forces != 0u) {
+    if (g_build->off_world_tool_forces != 0u) {
         const auto* forces_vec = reinterpret_cast<const DtRawVec<dt_vf::DtGrainToolForce>*>(
-            static_cast<const uint8_t*>(g_active_world) + g_build->off_world_tool_forces);
+            static_cast<const uint8_t*>(world) + g_build->off_world_tool_forces);
         if (forces_vec && forces_vec->begin && forces_vec->end >= forces_vec->begin) {
             const size_t fcount = static_cast<size_t>(forces_vec->end - forces_vec->begin);
             if (fcount <= dt_vf::kMaxGrainTools) {
@@ -2773,11 +2849,8 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
 
     // 2. Run 7-point soil cutting & real 3D physical grain spawning into the hollow bucket cavity
     if (g_grain_spawn_dedup) {
-        g_vf.step_all_soil_cutting_grains(
-            live_terrain_cb, g_active_world,
-            live_grain_spawn_cb, gs,
-            nullptr, 0u,
-            live_terrain_mat_query_cb, g_active_world);
+        LiveTerrainCutScope cuts{world};
+        g_vf.step_all_soil_cutting_grains(live_terrain_cb, world, live_grain_spawn_cb, gs);
     }
 
     // 3. Reserve tail slots inside Dirt Town's hard 1024-tool GPU buffer for active VF vehicles.
@@ -2797,10 +2870,10 @@ void WIN_ABI hook_grain_set_tools(void* gs, DtRawVec<dt_vf::DtGrainTool>* tools_
         if (stock_n > 0u) {
             memcpy(g_grain_tools_scratch, tools_vec->begin, static_cast<size_t>(stock_n) * sizeof(dt_vf::DtGrainTool));
         }
-        if (raw_n > max_stock && g_build && g_build->off_world_tool_owners != 0u) {
+        if (raw_n > max_stock && g_build->off_world_tool_owners != 0u) {
             struct DtToolOwnerPod { uint8_t bytes[0x18]; };
             auto* owners_vec = reinterpret_cast<DtRawVec<DtToolOwnerPod>*>(
-                static_cast<uint8_t*>(g_active_world) + g_build->off_world_tool_owners);
+                static_cast<uint8_t*>(world) + g_build->off_world_tool_owners);
             if (owners_vec && owners_vec->begin && owners_vec->end > owners_vec->begin) {
                 const size_t own_n = static_cast<size_t>(owners_vec->end - owners_vec->begin);
                 if (own_n > max_stock) {
@@ -3012,7 +3085,10 @@ void WIN_ABI hook_avatar_world_step(void* world) {
         poll_local_vehicle_controls(world, fixed_dt);
         apply_live_chain_solver_forces(world);
         step_live_vehicle_tree_interactions(world, fixed_dt);
-        g_vf.step_fixed_tick(fixed_dt, live_terrain_cb, live_water_cb, world);
+        {
+            LiveTerrainCutScope cuts{world};
+            g_vf.step_fixed_tick(fixed_dt, live_terrain_cb, live_water_cb, world);
+        }
         finish_jolt_bodies_pre_step(world);
         if (g_local_driving_vf_builtin) {
             sync_seated_avatar_frame(world, fixed_dt);
@@ -7623,6 +7699,7 @@ __declspec(dllexport) uint32_t dt_mod_init(const DtHostApi* api) {
     g_vf.jolt_impulse_sink.add_angular_impulse = &live_jolt_add_angular_impulse;
     g_vf.jolt_impulse_sink.ctx = nullptr;
     g_vf.terrain_dig_fn = &live_terrain_dig_cb;
+    g_vf.terrain_trench_dig_fn = &live_terrain_trench_cb;
     g_vf.terrain_deposit_fn = &live_terrain_deposit_cb;
     g_vf.terrain_edit_ctx = nullptr;
     g_vf.terrain_mat_query_fn = &live_terrain_mat_query_cb;

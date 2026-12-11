@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,8 @@
 
 namespace {
 
+using dt_vf::kGroundMaterialSlots;
+
 float flat_terrain(double, double, float, void*) { return 0.0f; }
 float uphill_terrain(double, double z, float, void*) { return static_cast<float>(z) * 0.28f; } // ~15.6 deg uphill climb
 float deep_water(double, double, float, void*) { return -50.0f; }
@@ -34,6 +37,10 @@ float deep_water(double, double, float, void*) { return -50.0f; }
 struct MockTrenchWorld {
     uint32_t material_id = 12u;   // Default real Dirt Town dirt (mat_id 12)
     float cut_pa = 100000.0f;
+    uint32_t second_material_id = kGroundMaterialSlots;
+    uint32_t carved_material_override = kGroundMaterialSlots;
+    float second_cut_pa = 60000.0f;
+    bool material_available = true;
     bool terrain_locked = false;
     bool grains_saturated = false;
     uint32_t dig_calls = 0u;
@@ -47,32 +54,46 @@ struct MockTrenchWorld {
     uint32_t deposit_calls = 0u;
     float total_deposited_m3 = 0.0f;
     double last_deposit_x = 0.0;
+    float carved_by_mat_m3[kGroundMaterialSlots]{};
+    float deposited_by_mat_m3[kGroundMaterialSlots]{};
+    uint32_t grains_by_mat[kGroundMaterialSlots]{};
+
+    uint32_t material_at(double z) const {
+        return second_material_id < kGroundMaterialSlots && z < -4.5 ? second_material_id : material_id;
+    }
 };
 
-float mock_dig_cb(double, double, float target_y, float radius_m, uint32_t* out_mat, void* ud) {
+float mock_dig_cb(double, double z, float target_y, float radius_m, uint32_t* out_mat, void* ud) {
     auto* mw = static_cast<MockTrenchWorld*>(ud);
-    if (out_mat) *out_mat = mw->material_id;
+    const uint32_t mat = mw->carved_material_override < kGroundMaterialSlots
+        ? mw->carved_material_override : mw->material_at(z);
+    if (out_mat) *out_mat = mat;
     if (mw->terrain_locked) return 0.0f;
     if (target_y >= 0.0f) return 0.0f;
     const float depth = -target_y;
     const float vol = depth * (3.14159f * radius_m * radius_m) * 0.65f;
     ++mw->dig_calls;
     mw->total_carved_m3 += vol;
+    assert(mat < kGroundMaterialSlots);
+    mw->carved_by_mat_m3[mat] += vol;
     return vol;
 }
 
-bool mock_mat_query_cb(double, double, uint32_t* out_mat, float* out_pa, void* ud) {
+bool mock_mat_query_cb(double, double z, uint32_t* out_mat, float* out_pa, void* ud) {
     auto* mw = static_cast<MockTrenchWorld*>(ud);
-    if (out_mat) *out_mat = mw->material_id;
-    if (out_pa) *out_pa = mw->cut_pa;
-    return true;
+    const uint32_t mat = mw->material_at(z);
+    if (out_mat) *out_mat = mat;
+    if (out_pa) *out_pa = mat == mw->material_id ? mw->cut_pa : mw->second_cut_pa;
+    return mw->material_available;
 }
 
-bool mock_grain_spawn_cb(void* ud, const float pos[3], const float vel[3], uint32_t) {
+bool mock_grain_spawn_cb(void* ud, const float pos[3], const float vel[3], uint32_t mat) {
     auto* mw = static_cast<MockTrenchWorld*>(ud);
     if (mw->grains_saturated) return false;
     assert(std::isfinite(pos[0]) && std::isfinite(pos[1]) && std::isfinite(pos[2]));
     assert(std::isfinite(vel[0]) && std::isfinite(vel[1]) && std::isfinite(vel[2]));
+    assert(mat < kGroundMaterialSlots);
+    ++mw->grains_by_mat[mat];
     ++mw->spawned_grains;
     mw->sum_spawn_x += pos[0];
     mw->sum_spawn_y += pos[1];
@@ -82,9 +103,12 @@ bool mock_grain_spawn_cb(void* ud, const float pos[3], const float vel[3], uint3
     return true;
 }
 
-void mock_deposit_cb(double x, double, float, uint32_t, float vol_m3, void* ud) {
+void mock_deposit_cb(double x, double, float, uint32_t mat, float vol_m3, void* ud) {
     auto* mw = static_cast<MockTrenchWorld*>(ud);
     ++mw->deposit_calls;
+    assert(mat < kGroundMaterialSlots);
+    assert(vol_m3 >= 0.003f);
+    mw->deposited_by_mat_m3[mat] += vol_m3;
     mw->total_deposited_m3 += vol_m3;
     mw->last_deposit_x = x;
 }
@@ -578,6 +602,123 @@ int main() {
             assert(rs.plunge_rate_scale == 0.0f && tr_stop.plunge_rate_scale == 0.0f);
             assert(rs.carved_m3 == 0.0f && mw_stop.dig_calls == 0u);
             assert(rs.excavation.vertical_reaction_n > 0.0f);
+        }
+
+        auto start_active_trencher = [] {
+            TrencherState state{};
+            state.reset_defaults();
+            state.chain_mode = static_cast<uint8_t>(TrencherChainMode::Cut);
+            state.chain_speed_mps = tx240_cfg::kChainCutSpeedMps;
+            state.conveyor_speed_mps = tx240_cfg::kConveyorSpeedMps;
+            return state;
+        };
+        auto step_active = [&](MockTrenchWorld& fixture, TrencherState& state) {
+            return step_tx240_trenching(
+                bp, pose, {0.0, 0.0, 0.0}, quat_identity(), {0.0f, 0.0f, 0.25f}, false, 1.0f / 60.0f,
+                &flat_terrain, nullptr, &mock_dig_cb, &fixture, &mock_grain_spawn_cb, &fixture,
+                &mock_deposit_cb, &fixture, &mock_mat_query_cb, &fixture, state, nullptr, true
+            );
+        };
+
+        // Valley dense IDs differ from the default catalog. The live query marks pavement at 8 MPa.
+        {
+            struct ActiveCase { uint32_t id; float cut_pa; bool refused; bool rock; };
+            const ActiveCase cases[] = {
+                {2u, 8000000.0f, true, false},  // Asphalt
+                {7u, 8000000.0f, true, false},  // Concrete
+                {4u,   37500.0f, false, false}, // Snow
+                {5u, 5000000.0f, false, true},  // Rock
+                {8u,   60000.0f, false, false}, // Duff
+                {3u,       0.0f, false, false}, // A zero cut pressure is valid and catalog ID 3 is irrelevant.
+                {0u, 1000000.0f, false, true},  // Inclusive rock threshold
+                {0u,      -1.0f, true, false},
+                {0u, std::numeric_limits<float>::quiet_NaN(), true, false},
+                {0u, std::numeric_limits<float>::infinity(), true, false},
+                {kGroundMaterialSlots, 60000.0f, true, false},
+            };
+            for (const auto& entry : cases) {
+                MockTrenchWorld fixture{};
+                fixture.material_id = entry.id;
+                fixture.cut_pa = entry.cut_pa;
+                auto state = start_active_trencher();
+                const auto result = step_active(fixture, state);
+                assert(result.boom_refused == entry.refused);
+                assert((state.sawing_rock != 0) == entry.rock);
+                assert((result.carved_m3 > 0.0f) == !entry.refused);
+                assert((fixture.dig_calls > 0u) == !entry.refused);
+            }
+
+            MockTrenchWorld fixture{};
+            fixture.material_available = false;
+            auto state = start_active_trencher();
+            const auto unavailable = step_active(fixture, state);
+            assert(unavailable.boom_refused && fixture.dig_calls == 0u);
+
+            fixture.material_available = true;
+            fixture.material_id = 4u;
+            fixture.cut_pa = 37500.0f;
+            fixture.carved_material_override = 8u;
+            const auto mismatched = step_active(fixture, state);
+            assert(mismatched.boom_refused && fixture.dig_calls > 0u);
+            assert(mismatched.carved_m3 == 0.0f && state.spoil_transit_m3 == 0.0f);
+            assert(mismatched.grains_spawned == 0u && mismatched.fallback_deposited_m3 == 0.0f);
+        }
+
+        // Preserve the source of each sample through transit, grain spawn and saturated fallback.
+        {
+            MockTrenchWorld fixture{};
+            fixture.material_id = 4u;
+            fixture.cut_pa = 37500.0f;
+            fixture.second_material_id = 8u;
+            auto state = start_active_trencher();
+            fixture.grains_saturated = true;
+            for (int step = 0; step < 12; ++step) {
+                const auto result = step_active(fixture, state);
+                assert(result.fallback_deposited_m3 <= 0.04501f && result.grains_spawned == 0u);
+            }
+            fixture.grains_saturated = false;
+            fixture.second_material_id = kGroundMaterialSlots;
+            fixture.material_id = 31u;
+            const auto mixed = step_active(fixture, state);
+            assert(mixed.grains_spawned > 0u && mixed.grains_spawned <= 96u);
+            fixture.terrain_locked = true;
+            for (int step = 0; step < 80; ++step) {
+                const auto result = step_active(fixture, state);
+                assert(result.grains_spawned <= 96u);
+            }
+
+            for (uint32_t mat : {4u, 8u}) {
+                assert(fixture.carved_by_mat_m3[mat] > 0.0f);
+                assert(fixture.deposited_by_mat_m3[mat] > 0.0f);
+                assert(fixture.grains_by_mat[mat] > 0u);
+            }
+            assert(fixture.grains_by_mat[31u] > 0u);
+            float transit = 0.0f;
+            float discharge = 0.0f;
+            for (uint32_t mat = 0; mat < kGroundMaterialSlots; ++mat) {
+                transit += state.spoil_transit_by_mat_m3[mat];
+                discharge += state.spoil_discharge_by_mat_m3[mat];
+                const float accounted = state.spoil_transit_by_mat_m3[mat] + state.spoil_discharge_by_mat_m3[mat]
+                    + fixture.deposited_by_mat_m3[mat] + static_cast<float>(fixture.grains_by_mat[mat]) * kGrainVolumeM3;
+                assert(std::fabs(accounted - fixture.carved_by_mat_m3[mat] * kSoilSwellFactor) < 1e-5f);
+            }
+            assert(std::fabs(transit - state.spoil_transit_m3) < 1e-5f);
+            assert(std::fabs(discharge - state.spoil_discharge_rem_m3) < 1e-5f);
+        }
+
+        {
+            MockTrenchWorld fixture{};
+            fixture.terrain_locked = true;
+            fixture.grains_saturated = true;
+            auto state = start_active_trencher();
+            state.spoil_discharge_by_mat_m3[4u] = 0.002f;
+            state.spoil_discharge_by_mat_m3[8u] = 0.002f;
+            state.spoil_discharge_rem_m3 = 0.004f;
+            const auto result = step_active(fixture, state);
+            assert(result.fallback_deposited_m3 == 0.0f && fixture.deposit_calls == 0u);
+            assert(state.spoil_discharge_by_mat_m3[4u] == 0.002f);
+            assert(state.spoil_discharge_by_mat_m3[8u] == 0.002f);
+            assert(state.spoil_discharge_rem_m3 == 0.004f);
         }
     }
 

@@ -350,6 +350,7 @@ struct VehicleFrameworkWorld {
     void* surface_probe_ctx = nullptr;
     JoltDynamicImpulseSink jolt_impulse_sink{};
     TerrainDigFn terrain_dig_fn = nullptr;
+    TerrainDigFn terrain_trench_dig_fn = nullptr;
     TerrainDepositFn terrain_deposit_fn = nullptr;
     void* terrain_edit_ctx = nullptr;
     GrainMatQueryFn terrain_mat_query_fn = nullptr;
@@ -3606,12 +3607,14 @@ struct VehicleFrameworkWorld {
                 }
             } else if (!grain_system_live && is_trencher && local_auth) {
                 const float prev_max_cut = active_dig_max_cut_m;
+                const bool active_material_rows = terrain_trench_dig_fn != nullptr;
                 active_dig_max_cut_m = 0.036f;
                 const TrencherStepResult tres = step_tx240_trenching(
                     bp, v.pose, v.pos, v.rot, v.vel, v.op.hydraulics_interlocked != 0u, dt,
-                    terrain_fn, world_ctx, terrain_dig_fn, terrain_edit_ctx,
+                    terrain_fn, world_ctx, active_material_rows ? terrain_trench_dig_fn : terrain_dig_fn, terrain_edit_ctx,
                     nullptr, nullptr, terrain_deposit_fn, terrain_edit_ctx,
-                    nullptr, nullptr, v.trencher, &active_dig_max_cut_m
+                    active_material_rows ? terrain_mat_query_fn : nullptr, terrain_mat_query_ctx,
+                    v.trencher, &active_dig_max_cut_m, active_material_rows
                 );
                 active_dig_max_cut_m = prev_max_cut;
                 v.last_tool_dig_load = maxf(v.last_tool_dig_load, v.trencher.cut_load_norm);
@@ -4258,12 +4261,13 @@ struct VehicleFrameworkWorld {
 
             if (cstr_eq(bp.id, "dt_trencher_tx240")) {
                 const float prev_max_cut = active_dig_max_cut_m;
+                const bool active_material_rows = terrain_trench_dig_fn != nullptr;
                 active_dig_max_cut_m = 0.036f;
                 const TrencherStepResult tres = step_tx240_trenching(
                     bp, v.pose, v.pos, v.rot, v.vel, v.op.hydraulics_interlocked != 0u, 1.0f / 60.0f,
-                    terrain_fn, terrain_ctx, terrain_dig_fn, terrain_edit_ctx,
+                    terrain_fn, terrain_ctx, active_material_rows ? terrain_trench_dig_fn : terrain_dig_fn, terrain_edit_ctx,
                     spawn_fn, spawn_ctx, terrain_deposit_fn, terrain_edit_ctx,
-                    eff_mat_q, eff_mat_ctx, v.trencher, &active_dig_max_cut_m
+                    eff_mat_q, eff_mat_ctx, v.trencher, &active_dig_max_cut_m, active_material_rows
                 );
                 active_dig_max_cut_m = prev_max_cut;
                 v.last_tool_dig_load = maxf(v.last_tool_dig_load, v.trencher.cut_load_norm);

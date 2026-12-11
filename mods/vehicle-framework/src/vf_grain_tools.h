@@ -18,6 +18,7 @@
 #include "vf_blueprints.h"
 #include "vf_collision.h"
 #include "vf_math.h"
+#include "vf_terrain_materials.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,13 +26,11 @@ namespace dt_vf {
 
 constexpr float kGrainRadiusM = 0.05f;
 constexpr float kGrainVolumeM3 = 0.00125f;         /* 800 grains / m^3 */
-constexpr uint32_t kGroundMaterialSlots = 32u;     /* Five-bit terrain cell material ID */
 constexpr uint32_t kMaxGrainTools = 1024u;
 constexpr float kMinGrainWallHalfM = 0.042f;       /* Prevents r=0.05 m grains tunneling thin steel panels */
 constexpr float kGrainBucketSeamPadM = 0.015f;     /* +0.030 m total span overlap across meeting bucket seams */
 constexpr float kSoilSwellFactor = 1.20f;          /* Bank-to-loose excavated soil expansion factor */
 constexpr float kMaxCutDepthPerTickM = 0.08f;      /* Max terrain carve depth per 60 Hz cutting tick */
-constexpr float kMaxDiggableSoilCutPa = 1000000.0f; /* Materials >= 1.0 MPa (hard=true: ice 2M, asphalt 3M, rock/concrete/quartz 5M) refused */
 constexpr uint32_t kGrainCutSampleCount = 7u;      /* 7 cutting-edge samples (spacing <= 0.25 m on 1.62 m lip) */
 
 struct alignas(16) DtGrainTool {
@@ -102,8 +101,8 @@ struct VehicleGrainState {
     }
 };
 
-/* Stock Dirt Town materials.toml shear cutting resistance (Pa) indexed by 5-bit GroundCell mat_id (0..17).
- * Diggable soils/gravels/ores are <= 396 kPa; hard rock/pavement surfaces (hard=true) are 2.0..5.0 MPa. */
+/* Offline fallback in materials.toml catalog order. A live site's compacted
+ * terrain material IDs use the cutting resistance from its active rows. */
 inline float default_soil_cut_pa(uint32_t mat_id) {
     static constexpr float kDefaultSoilCutPa[18] = {
           50000.0f, /*  0: sand */
@@ -700,7 +699,8 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
         uint32_t queried_mat = io_bucket_mat_id;
         float queried_pa = -1.0f;
         float rate_scale = 1.0f;
-        if (mat_query_fn && mat_query_fn(wx, wz, &queried_mat, &queried_pa, mat_query_ctx)) {
+        const bool have_mat = mat_query_fn && mat_query_fn(wx, wz, &queried_mat, &queried_pa, mat_query_ctx);
+        if (have_mat) {
             if (queried_mat >= kGroundMaterialSlots) continue;
             rate_scale = soil_cut_rate_scale(queried_mat, mat_cut_pa_override, override_count, queried_pa);
             if (rate_scale <= 0.0f) continue; // Refuse rock/concrete BEFORE carving terrain!
@@ -716,7 +716,8 @@ inline uint32_t step_vehicle_soil_cutting_grains_core(
         const float carved_dv = dig_fn(wx, wz, target_y, sample_rad, &carved_mat, dig_ctx);
         if (carved_mat >= kGroundMaterialSlots || !isfinite_f(carved_dv) || carved_dv <= 1e-6f) continue;
 
-        const float post_rate = soil_cut_rate_scale(carved_mat, mat_cut_pa_override, override_count, queried_pa);
+        const float carved_pa = have_mat && carved_mat == queried_mat ? queried_pa : -1.0f;
+        const float post_rate = soil_cut_rate_scale(carved_mat, mat_cut_pa_override, override_count, carved_pa);
         if (post_rate <= 0.0f) continue;
 
         io_bucket_mat_id = carved_mat;

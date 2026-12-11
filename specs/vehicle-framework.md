@@ -47,10 +47,19 @@ Grade Follow, and Auto-Level separately.
 
 The shared cutting-edge terrain sample checks lip and heel contact and the
 bucket angle relative to the slope. Soil cutting also checks rigid-body
-travel. Fractional cut volume carries between ticks by exact five-bit terrain
-material ID, and an invalid ID cannot contribute to the carry. This state
-lasts for the current bucket and is outside the save and multiplayer formats.
-Stock loose-grain simulation is still limited to 16 active materials.
+travel. Live excavation reads cutting properties from the current world's
+active terrain material rows. Each radius cut removes only exposed layers
+matching the center sample's material. The bucket leaves hard surfaces and
+the rock chain can saw stone. Both leave protected pavement intact. The
+grain hook forwards stock calls from other worlds unchanged.
+
+Fractional bucket cut volume and TX240 conveyor spoil stay separate by exact
+five-bit material ID. These transient amounts are outside the save and
+multiplayer formats. Stock loose-grain simulation supports up to 16 active
+materials. On Valley, check that an S70 digs snow and leaves asphalt, rock
+and concrete. Check that a TX240 digs snow and duff, saws rock and quartz,
+and leaves pavement, including beside and below softer terrain.
+
 Verify in-game that a forward digging pass cuts and that moving the
 boom alone leaves the soil intact. The S70 underbody and track-frame clearance
 and the TX240 track hull and approach probes have changed. Use the

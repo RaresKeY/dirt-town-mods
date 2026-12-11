@@ -13,7 +13,7 @@
  *        - Elevated reversible spoil cross-conveyor (34 rubber cleats in conveyor-local XY plane)
  *   3. Analytic twin coaxial boom lift-cylinder solver (`solve_tx240_hydraulics`) — zero pull-out across -62..+16 deg
  *   4. Articulated linkage, crumber auto-deploy, elevating cab, & cab control poser (`apply_tx240_articulation_pose`)
- *   5. Fixed 60 Hz 7-sample rock-chain terrain excavation (real Dirt Town materials.toml IDs 0..17)
+ *   5. Fixed 60 Hz 7-sample rock-chain terrain excavation using active terrain material rows
  *      + 0.18 s cross-conveyor transit buffer + ballistic rooster-tail 3D GrainSystem spoil arc
  *      + bounded tactile dig drag & gentle trench-wall yaw guidance (`step_tx240_trenching`)
  */
@@ -25,6 +25,7 @@
 #include "vf_grain_tools.h"
 #include "vf_math.h"
 #include "vf_skidsteer_controls.h"
+#include "vf_terrain_materials.h"
 #include <stdint.h>
 
 namespace dt_vf {
@@ -215,7 +216,7 @@ struct TrencherState {
     uint8_t sawing_rock;
     uint8_t cab_elev_target;      /* 0 = lowered, 1 = elevated +0.72 m (toggled by T) */
     uint8_t crumber_stowed;       /* 0 = auto-deploy below -18 deg, 1 = folded up (toggled by B) */
-    uint8_t pad_ts;
+    uint8_t next_spoil_mat;
 
     float chain_speed_mps;
     float chain_dist_m;
@@ -228,6 +229,8 @@ struct TrencherState {
     float cut_load_norm;
     float spoil_transit_m3;
     float spoil_discharge_rem_m3;
+    float spoil_transit_by_mat_m3[kGroundMaterialSlots];
+    float spoil_discharge_by_mat_m3[kGroundMaterialSlots];
     uint32_t spoil_mat_id;
     float spoil_rate_m3_s;
     float dig_drag_n;
@@ -265,7 +268,7 @@ struct TrencherState {
         sawing_rock = 0u;
         cab_elev_target = 0u;
         crumber_stowed = 0u;
-        pad_ts = 0u;
+        next_spoil_mat = 0u;
         chain_speed_mps = 0.0f;
         chain_dist_m = 0.0f;
         prev_chain_dist_m = 0.0f;
@@ -277,6 +280,10 @@ struct TrencherState {
         cut_load_norm = 0.0f;
         spoil_transit_m3 = 0.0f;
         spoil_discharge_rem_m3 = 0.0f;
+        for (uint32_t mat = 0; mat < kGroundMaterialSlots; ++mat) {
+            spoil_transit_by_mat_m3[mat] = 0.0f;
+            spoil_discharge_by_mat_m3[mat] = 0.0f;
+        }
         spoil_mat_id = 0u;
         spoil_rate_m3_s = 0.0f;
         dig_drag_n = 0.0f;
@@ -944,26 +951,33 @@ inline void apply_tx240_articulation_pose(
     pose.evaluate(def);
 }
 
-/* Rock-chain material cut authority synced to Dirt Town's real 5-bit GroundCell materials.toml IDs (0..17):
+inline float tx240_cut_pressure_pa(uint32_t mat_id, float explicit_cut_pa, bool active_material_rows) {
+    if (active_material_rows || (explicit_cut_pa > 0.0f && isfinite_f(explicit_cut_pa))) return explicit_cut_pa;
+    return (mat_id < 18u) ? default_soil_cut_pa(mat_id) : 120000.0f;
+}
+
+/* The offline catalog convention is:
  *   - Refused (0.0f): asphalt (3), concrete (8), or explicit non-rock hard slab override >= 8.0 MPa
  *   - Carbide Rock-Saw (0.35f, *out_is_rock = true): ice (4), rock (6), quartz (13)
  *   - Full Soil/Earth Trenching (0.80..1.35f): sand (0), gravel (1), clay (2), snow (5), roadmix (7),
  *     duff/grass (9), topsoil (10), moraine (11), dirt (12), quartz_gravel (14), rusty_ore (15),
- *     blue_ore_2 (16), rusty_ore_2 (17), plus custom 5-bit IDs up to 31u. */
-inline float tx240_rock_chain_cut_rate(uint32_t mat_id, float explicit_cut_pa = -1.0f, bool* out_is_rock = nullptr) {
+ *     blue_ore_2 (16), rusty_ore_2 (17), plus custom 5-bit IDs up to 31u.
+ * Live IDs are site-local. The terrain bridge supplies a normalized cut pressure instead. */
+inline float tx240_rock_chain_cut_rate(uint32_t mat_id, float explicit_cut_pa = -1.0f,
+                                      bool* out_is_rock = nullptr, bool active_material_rows = false) {
     if (out_is_rock) *out_is_rock = false;
-    if (mat_id >= 32u) return 0.0f;
-    // Refuse protected asphalt (3) and concrete (8) slabs unconditionally!
-    if (mat_id == 3u || mat_id == 8u) return 0.0f;
-    if (explicit_cut_pa >= 8000000.0f && isfinite_f(explicit_cut_pa)) return 0.0f;
-    // Carbide rock-saw cutting on ice (4), rock (6), and quartz (13)
-    if (mat_id == 4u || mat_id == 6u || mat_id == 13u) {
-        if (out_is_rock) *out_is_rock = true;
-        return 0.35f;
+    if (mat_id >= kGroundMaterialSlots) return 0.0f;
+    if (explicit_cut_pa >= kProtectedTerrainCutPa && isfinite_f(explicit_cut_pa)) return 0.0f;
+    if (active_material_rows) {
+        if (!isfinite_f(explicit_cut_pa) || explicit_cut_pa < 0.0f) return 0.0f;
+    } else {
+        if (mat_id == 3u || mat_id == 8u) return 0.0f;
+        if (mat_id == 4u || mat_id == 6u || mat_id == 13u) {
+            if (out_is_rock) *out_is_rock = true;
+            return 0.35f;
+        }
     }
-    const float cut_pa = (explicit_cut_pa > 0.0f && isfinite_f(explicit_cut_pa))
-        ? explicit_cut_pa
-        : ((mat_id < 18u) ? default_soil_cut_pa(mat_id) : 120000.0f);
+    const float cut_pa = tx240_cut_pressure_pa(mat_id, explicit_cut_pa, active_material_rows);
     if (cut_pa >= kMaxDiggableSoilCutPa) {
         if (out_is_rock) *out_is_rock = true;
         return 0.35f;
@@ -975,23 +989,21 @@ inline float tx240_rock_chain_cut_rate(uint32_t mat_id, float explicit_cut_pa = 
 /* Strictly monotonic dimensionless soil/rock cutting hardness [0.28..0.95] from material cut Pa & rock flag.
  * Guarantees harder ground (sand < topsoil < clay < gravel < roadmix < rock) produces strictly higher load,
  * higher drag, slower plunge rate, and stronger chain bogging. */
-inline float tx240_material_hardness(uint32_t mat_id, float explicit_cut_pa, bool is_rock) {
+inline float tx240_material_hardness(uint32_t mat_id, float explicit_cut_pa, bool is_rock,
+                                     bool active_material_rows) {
     if (is_rock) return 0.95f;
-    const float eff_pa = (explicit_cut_pa > 0.0f && isfinite_f(explicit_cut_pa))
-        ? explicit_cut_pa
-        : ((mat_id < 18u) ? default_soil_cut_pa(mat_id) : 120000.0f);
+    const float eff_pa = tx240_cut_pressure_pa(mat_id, explicit_cut_pa, active_material_rows);
     const float h_soil = clampf((eff_pa - 35000.0f) / 365000.0f, 0.0f, 1.0f);
     return clampf(0.28f + 0.57f * sqrtf_fast(h_soil), 0.28f, 0.85f);
 }
 
 /* Calibrated plunge rate multiplier relative to 0.036 m/tick base:
  * sand ~1.15x, topsoil ~1.00x, clay ~0.70x, hard gravel ~0.425x, carbide rock-saw 0.35x, refusal 0.0x. */
-inline float tx240_material_plunge_scale(uint32_t mat_id, float explicit_cut_pa, float cut_rate, bool is_rock) {
+inline float tx240_material_plunge_scale(uint32_t mat_id, float explicit_cut_pa, float cut_rate, bool is_rock,
+                                        bool active_material_rows) {
     if (cut_rate <= 0.0f) return 0.0f;
     if (is_rock) return 0.35f;
-    const float eff_pa = (explicit_cut_pa > 0.0f && isfinite_f(explicit_cut_pa))
-        ? explicit_cut_pa
-        : ((mat_id < 18u) ? default_soil_cut_pa(mat_id) : 120000.0f);
+    const float eff_pa = tx240_cut_pressure_pa(mat_id, explicit_cut_pa, active_material_rows);
     return clampf(0.26f + 0.89f * (50000.0f / maxf(eff_pa, 45000.0f)), 0.42f, 1.18f);
 }
 
@@ -1033,7 +1045,8 @@ inline TrencherStepResult step_tx240_trenching(
     TrencherDepositFn deposit_fn, void* deposit_ctx,
     GrainMatQueryFn mat_query_fn, void* mat_query_ctx,
     TrencherState& io_tr,
-    float* io_active_max_cut_m = nullptr
+    float* io_active_max_cut_m = nullptr,
+    bool active_material_rows = false
 ) {
     TrencherStepResult res{};
     if (!isfinite_f(dt) || dt <= 0.0f || bp.arrangement.part_count < tx240_cfg::kPartCount) return res;
@@ -1045,6 +1058,8 @@ inline TrencherStepResult step_tx240_trenching(
     constexpr float kTMax = 1.00f;
     constexpr float kCutSampleRad = 0.30f; // Crisp 3-cell wide flat-bottomed trench (~0.64 m on 0.25 m grid)
     constexpr float kBasePlungeCutM = 0.036f;
+    constexpr float kMaxTransitM3 = 0.85f;
+    constexpr float kMaxDischargeM3 = 0.65f;
 
     // Outward downward normal perpendicular to the tilted boom centerline in boom-local YZ plane
     const Vec3 boom_dir = normalize_or(tx240_cfg::kBoomTipIdlerLocal, {0.0f, 0.0f, -1.0f});
@@ -1052,7 +1067,7 @@ inline TrencherStepResult step_tx240_trenching(
 
     // 1. Sample 7 points along active underside of boom_assembly (even when chain is off, to track live trench depth)
     float max_pen = 0.0f;
-    bool any_rock = false;
+    uint32_t rock_samples = 0u;
     bool any_refused = false;
     float total_carved = 0.0f;
     uint32_t engaged_samples = 0u;
@@ -1112,33 +1127,31 @@ inline TrencherStepResult step_tx240_trenching(
 
             uint32_t q_mat = io_tr.spoil_mat_id;
             float q_pa = -1.0f;
-            float cut_rate = 1.0f;
             bool is_rock = false;
             const bool have_mat = (mat_query_fn != nullptr) && mat_query_fn(wx, wz, &q_mat, &q_pa, mat_query_ctx);
-            if (have_mat) {
-                cut_rate = tx240_rock_chain_cut_rate(q_mat, q_pa, &is_rock);
-            }
+            const float cut_rate = have_mat ? tx240_rock_chain_cut_rate(q_mat, q_pa, &is_rock, active_material_rows)
+                : (active_material_rows ? 0.0f : 1.0f);
 
             if (!can_cut) {
                 // Stopped chain still tracks soil hardness for lateral wall resistance if buried
                 if (cut_rate > 0.0f) {
-                    sum_hardness += tx240_material_hardness(q_mat, q_pa, is_rock);
+                    sum_hardness += tx240_material_hardness(q_mat, q_pa, is_rock, active_material_rows);
                     ++cuttable_samples;
                 }
                 continue;
             }
 
             if (cut_rate <= 0.0f) {
-                // Protected concrete/asphalt (>= 8 MPa) refused BEFORE carving!
+                // Refuse protected or unverified live material before carving.
                 any_refused = true;
                 refusal_lever_acc += pt_w;
                 ++refusal_samples;
                 continue;
             }
 
-            if (is_rock) any_rock = true;
-            const float sample_hard = tx240_material_hardness(q_mat, q_pa, is_rock);
-            const float sample_plunge = tx240_material_plunge_scale(q_mat, q_pa, cut_rate, is_rock);
+            if (is_rock) ++rock_samples;
+            const float sample_hard = tx240_material_hardness(q_mat, q_pa, is_rock, active_material_rows);
+            const float sample_plunge = tx240_material_plunge_scale(q_mat, q_pa, cut_rate, is_rock, active_material_rows);
             sum_hardness += sample_hard;
             sum_plunge_scale += sample_plunge;
             ++cuttable_samples;
@@ -1157,17 +1170,27 @@ inline TrencherStepResult step_tx240_trenching(
             if (!isfinite_f(dv) || dv <= 1e-6f) continue;
 
             bool post_rock = false;
-            const float post_rate = tx240_rock_chain_cut_rate(carved_mat, q_pa, &post_rock);
+            const float post_cut_pa = (carved_mat == q_mat) ? q_pa : -1.0f;
+            const float post_rate = tx240_rock_chain_cut_rate(carved_mat, post_cut_pa, &post_rock, active_material_rows);
             if (post_rate <= 0.0f) {
+                if (active_material_rows) {
+                    --cuttable_samples;
+                    sum_hardness -= sample_hard;
+                    sum_plunge_scale -= sample_plunge;
+                    if (is_rock) --rock_samples;
+                }
                 any_refused = true;
                 refusal_lever_acc += pt_w;
                 ++refusal_samples;
                 continue;
             }
-            if (post_rock) any_rock = true;
+            if (post_rock && !is_rock) ++rock_samples;
 
-            io_tr.spoil_mat_id = carved_mat & 31u;
+            io_tr.spoil_mat_id = carved_mat;
             total_carved += dv;
+            const float accepted = minf(dv * kSoilSwellFactor, maxf(0.0f, kMaxTransitM3 - io_tr.spoil_transit_m3));
+            io_tr.spoil_transit_by_mat_m3[carved_mat] += accepted;
+            io_tr.spoil_transit_m3 += accepted;
         }
     }
 
@@ -1177,23 +1200,30 @@ inline TrencherStepResult step_tx240_trenching(
         res.boom_ground_thud = true;
     }
     io_tr.prev_boom_in_ground = now_in_ground;
+    const bool any_rock = rock_samples != 0u;
     io_tr.sawing_rock = any_rock ? 1u : 0u;
     res.carved_m3 = total_carved;
     res.active_digging = (total_carved > 1e-6f);
     res.live_trench_depth_m = io_tr.live_trench_depth_m;
 
-    if (total_carved > 1e-6f) {
-        io_tr.spoil_transit_m3 = minf(io_tr.spoil_transit_m3 + total_carved * kSoilSwellFactor, 0.85f);
-    }
-
     // 2. Reversible Cross-Conveyor Transit Buffer (0.18 s lag) -> Upward-Outward Rooster-Tail 3D Spoil Arc
     const bool conv_running = !hydraulics_interlocked && (absf(io_tr.conveyor_speed_mps) > 0.20f);
     const float transit_rate = conv_running ? (1.0f / 0.18f) : (total_carved > 1e-6f ? 1.5f : 0.0f);
     if (io_tr.spoil_transit_m3 > 1e-6f && transit_rate > 0.0f) {
-        const float moved = minf(io_tr.spoil_transit_m3,
-                                 io_tr.spoil_transit_m3 * minf(1.0f, transit_rate * dt) + 0.004f * dt);
-        io_tr.spoil_transit_m3 = maxf(0.0f, io_tr.spoil_transit_m3 - moved);
-        io_tr.spoil_discharge_rem_m3 = minf(io_tr.spoil_discharge_rem_m3 + moved, 0.65f);
+        const float requested = io_tr.spoil_transit_m3 * minf(1.0f, transit_rate * dt) + 0.004f * dt;
+        const float room = maxf(0.0f, kMaxDischargeM3 - io_tr.spoil_discharge_rem_m3);
+        const float fraction = minf(1.0f, minf(requested, room) / io_tr.spoil_transit_m3);
+        io_tr.spoil_transit_m3 = 0.0f;
+        io_tr.spoil_discharge_rem_m3 = 0.0f;
+        for (uint32_t mat = 0; mat < kGroundMaterialSlots; ++mat) {
+            float& transit = io_tr.spoil_transit_by_mat_m3[mat];
+            float& ready = io_tr.spoil_discharge_by_mat_m3[mat];
+            const float volume = transit * fraction;
+            transit -= volume;
+            ready += volume;
+            io_tr.spoil_transit_m3 += transit;
+            io_tr.spoil_discharge_rem_m3 += ready;
+        }
     }
 
     if (io_tr.spoil_discharge_rem_m3 >= kGrainVolumeM3) {
@@ -1229,13 +1259,15 @@ inline TrencherStepResult step_tx240_trenching(
             return static_cast<float>((io_tr.spawn_rng >> 8u) & 0xFFFFu) * (1.0f / 65535.0f);
         };
 
+        const uint32_t first_mat = io_tr.next_spoil_mat;
+        io_tr.next_spoil_mat = static_cast<uint8_t>((first_mat + 1u) % kGroundMaterialSlots);
         bool grain_saturated = false;
         if (spawn_fn) {
             constexpr uint32_t kMaxSpawnsPerTick = 96u;
             const float chute_gy = terrain_fn
                 ? terrain_fn(static_cast<double>(chute_w.x), static_cast<double>(chute_w.z), chute_w.y + 1.0f, terrain_ctx)
                 : (chute_w.y - 1.0f);
-            while (io_tr.spoil_discharge_rem_m3 >= kGrainVolumeM3 && res.grains_spawned < kMaxSpawnsPerTick) {
+            auto spawn_grain = [&](uint32_t mat) {
                 const float jx = (next_unit() * 2.0f - 1.0f) * 0.07f;
                 const float jy = (next_unit() * 2.0f - 1.0f) * 0.05f;
                 const float jz = (next_unit() * 2.0f - 1.0f) * 0.08f;
@@ -1250,23 +1282,43 @@ inline TrencherStepResult step_tx240_trenching(
                 const Vec3 sv = veh_vel + eject_dir_w * spd_jit + spread;
                 const float sp_a[3] = {sp.x, sp.y, sp.z};
                 const float sv_a[3] = {sv.x, sv.y, sv.z};
-                if (!spawn_fn(spawn_ctx, sp_a, sv_a, io_tr.spoil_mat_id & 31u)) {
-                    grain_saturated = true;
-                    break;
+                return spawn_fn(spawn_ctx, sp_a, sv_a, mat);
+            };
+            for (uint32_t scan = 0; scan < kGroundMaterialSlots && !grain_saturated
+                 && res.grains_spawned < kMaxSpawnsPerTick; ++scan) {
+                const uint32_t mat = (first_mat + scan) % kGroundMaterialSlots;
+                float& ready = io_tr.spoil_discharge_by_mat_m3[mat];
+                while (ready >= kGrainVolumeM3 && res.grains_spawned < kMaxSpawnsPerTick) {
+                    if (!spawn_grain(mat)) {
+                        grain_saturated = true;
+                        break;
+                    }
+                    ready -= kGrainVolumeM3;
+                    ++res.grains_spawned;
                 }
-                io_tr.spoil_discharge_rem_m3 -= kGrainVolumeM3;
-                ++res.grains_spawned;
             }
+            io_tr.spoil_discharge_rem_m3 = 0.0f;
+            for (float ready : io_tr.spoil_discharge_by_mat_m3) io_tr.spoil_discharge_rem_m3 += ready;
         }
         // Seamless heightfield windrow fallback when GrainSystem is absent or grain budget saturated
-        if ((!spawn_fn || grain_saturated) && deposit_fn && io_tr.spoil_discharge_rem_m3 >= 0.003f) {
+        constexpr float kMinDepositM3 = 0.003f;
+        if ((!spawn_fn || grain_saturated) && deposit_fn && io_tr.spoil_discharge_rem_m3 >= kMinDepositM3) {
             const float drop_dist = conv_running ? 1.55f : 0.40f;
             const double bx = static_cast<double>(chute_w.x + eject_dir_w.x * drop_dist);
             const double bz = static_cast<double>(chute_w.z + eject_dir_w.z * drop_dist);
-            const float dep = minf(io_tr.spoil_discharge_rem_m3, 0.045f);
-            deposit_fn(bx, bz, 0.65f, io_tr.spoil_mat_id & 31u, dep, deposit_ctx);
-            io_tr.spoil_discharge_rem_m3 = maxf(0.0f, io_tr.spoil_discharge_rem_m3 - dep);
-            res.fallback_deposited_m3 += dep;
+            float budget = 0.045f;
+            for (uint32_t scan = 0; scan < kGroundMaterialSlots && budget >= kMinDepositM3; ++scan) {
+                const uint32_t mat = (first_mat + scan) % kGroundMaterialSlots;
+                float& ready = io_tr.spoil_discharge_by_mat_m3[mat];
+                const float dep = minf(ready, budget);
+                if (dep < kMinDepositM3) continue;
+                deposit_fn(bx, bz, 0.65f, mat, dep, deposit_ctx);
+                ready -= dep;
+                budget -= dep;
+                res.fallback_deposited_m3 += dep;
+            }
+            io_tr.spoil_discharge_rem_m3 = 0.0f;
+            for (float ready : io_tr.spoil_discharge_by_mat_m3) io_tr.spoil_discharge_rem_m3 += ready;
         }
     }
 

@@ -25,6 +25,7 @@
 #include "../src/vf_render.h"
 #include "../src/vf_seat_pose.h"
 #include "../src/vf_sfx_mixer.h"
+#include "../src/vf_terrain_materials.h"
 #include "../src/vf_world.h"
 
 #include <atomic>
@@ -57,6 +58,193 @@ static std::string resolve_vf_test_path(const std::string& p) {
         if (f.is_open()) return from_mods;
     }
     return p;
+}
+
+struct alignas(uintptr_t) MaterialRowFixture {
+    uint8_t bytes[0x170]{};
+
+    template<typename T> void set(size_t offset, T value) {
+        std::memcpy(bytes + offset, &value, sizeof(value));
+    }
+
+    void set_inline_text(size_t offset, const char* text) {
+        const size_t len = std::strlen(text);
+        assert(len < 16u);
+        set(offset, reinterpret_cast<uintptr_t>(bytes + offset + 0x10u));
+        set(offset + 0x08u, static_cast<uintptr_t>(len));
+        std::memcpy(bytes + offset + 0x10u, text, len + 1u);
+    }
+
+    void set_material(const char* key, const char* label, float cut_pa, uint8_t hard) {
+        set_inline_text(0x00u, key);
+        set_inline_text(0x20u, label);
+        set(0x40u, hard);
+        set(0xDCu, cut_pa);
+    }
+};
+
+static_assert(sizeof(MaterialRowFixture) == 0x170u);
+
+struct MaterialReadRange {
+    uintptr_t begin = 0u;
+    size_t bytes = 0u;
+
+    bool contains(uintptr_t address, size_t requested) const {
+        if (!begin || address < begin || address - begin > bytes) return false;
+        return requested <= bytes - (address - begin);
+    }
+};
+
+static MaterialReadRange g_material_rows;
+static MaterialReadRange g_material_heap;
+static size_t g_material_heap_request;
+
+static bool material_fixture_readable(uintptr_t address, size_t bytes) {
+    if (g_material_rows.contains(address, bytes)) return true;
+    if (address == g_material_heap.begin) g_material_heap_request = bytes;
+    return g_material_heap.contains(address, bytes);
+}
+
+static void test_active_terrain_material_rows() {
+    using namespace dt_vf;
+    MaterialRowFixture rows[16]{};
+    rows[2].set_material("asphalt", "snow", 3000000.0f, 1u);
+    rows[4].set_material("snow", "concrete", 37500.0f, 0u);
+    rows[5].set_material("rock", "concrete", 5000000.0f, 1u);
+    rows[7].set_material("concrete", "rock", 5000000.0f, 1u);
+    rows[11].set_material("quartz", "asphalt", 5000000.0f, 1u);
+    rows[12].set_material("quartz_gravel", "quartz", 270000.0f, 0u);
+    rows[15].set_material("rusty_ore_2", "ore", 300000.0f, 0u);
+    const auto begin = reinterpret_cast<uintptr_t>(rows);
+    const auto end = begin + sizeof(rows);
+    const uintptr_t vector[] = {begin, end, end};
+    g_material_rows = {begin, sizeof(rows)};
+    const auto read = [&] { return read_terrain_material_cuts(vector, material_fixture_readable); };
+    {
+        const auto table = read();
+        assert(table.count == 16u);
+        assert(table.pressure(2u) == kProtectedTerrainCutPa);
+        assert(table.pressure(4u) == 37500.0f);
+        assert(table.pressure(5u) == 5000000.0f);
+        assert(table.pressure(7u) == kProtectedTerrainCutPa);
+        assert(table.pressure(11u) == 5000000.0f);
+        assert(table.pressure(12u) == 270000.0f);
+        assert(table.pressure(15u) == 300000.0f);
+        assert(table.pressure(16u) == kProtectedTerrainCutPa);
+        assert(table.pressure(31u) == kProtectedTerrainCutPa);
+    }
+    rows[7].set_material("concrete", "snow", 37500.0f, 0u);
+    assert(read().pressure(7u) == kProtectedTerrainCutPa);
+
+    const uintptr_t malformed_vectors[][3] = {
+        {0u, end, end},
+        {begin + 1u, end, end},
+        {end, begin, end},
+        {begin, begin, end},
+        {begin, end - 1u, end},
+        {begin, end, end - sizeof(rows[0])},
+        {begin, end, end + 1u},
+        {begin, end + sizeof(rows[0]), end + sizeof(rows[0])},
+    };
+    for (const auto& malformed : malformed_vectors) {
+        const auto table = read_terrain_material_cuts(malformed, material_fixture_readable);
+        assert(table.count == 0u && table.pressure(0u) == kProtectedTerrainCutPa);
+    }
+    assert(read_terrain_material_cuts(vector, nullptr).count == 0u);
+    g_material_rows.bytes = sizeof(rows) - 1u;
+    assert(read().count == 0u);
+    g_material_rows.bytes = sizeof(rows);
+
+    auto& row = rows[4];
+    const auto check_protected = [&] {
+        const auto table = read();
+        assert(table.count == 16u && table.pressure(4u) == kProtectedTerrainCutPa);
+    };
+    row.set(0xDCu, 0.0f);
+    assert(read().pressure(4u) == 0.0f);
+    for (float invalid : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -1.0f}) {
+        row.set(0xDCu, invalid);
+        check_protected();
+    }
+    row.set(0xDCu, 37500.0f);
+    row.set(0x40u, uint8_t{2u});
+    check_protected();
+    row.set(0x40u, uint8_t{0u});
+    row.set(0x08u, uintptr_t{16u});
+    check_protected();
+    row.set(0x08u, uintptr_t{4u});
+    row.set(0x14u, uint8_t{'x'});
+    check_protected();
+    row.set_inline_text(0u, "snow");
+    row.set(0x00u, uintptr_t{0u});
+    check_protected();
+    row.set(0x00u, UINTPTR_MAX - 2u);
+    check_protected();
+
+    row.set_inline_text(0x20u, "snow");
+    row.set(0x00u, reinterpret_cast<uintptr_t>(row.bytes + 0x30u));
+    row.set(0x10u, uintptr_t{4u});
+    check_protected();
+
+    const char external_name[] = "custom_hard_soil_material";
+    const auto external = reinterpret_cast<uintptr_t>(external_name);
+    const uintptr_t external_length = sizeof(external_name) - 1u;
+    row.set(0x00u, external);
+    row.set(0x08u, external_length);
+    row.set(0x10u, external_length);
+    g_material_heap = {external, external_length};
+    g_material_heap_request = 0u;
+    check_protected();
+    assert(g_material_heap_request == sizeof(external_name));
+    g_material_heap.bytes = sizeof(external_name);
+    assert(read().pressure(4u) == 37500.0f);
+    row.set(0x10u, external_length - 1u);
+    check_protected();
+    row.set(0x10u, UINTPTR_MAX);
+    check_protected();
+    row.set(0x10u, external_length);
+    row.set(0x40u, uint8_t{1u});
+    assert(read().pressure(4u) == 1000000.0f);
+    row.set(0x08u, uintptr_t{64u});
+    check_protected();
+    const char long_name[] = "asphalt_coloured_custom_loose_fill_for_the_long_southern_driveway_shoulder";
+    static_assert(sizeof(long_name) > 64u);
+    const auto long_key = reinterpret_cast<uintptr_t>(long_name);
+    row.set(0x00u, long_key);
+    row.set(0x08u, uintptr_t{sizeof(long_name) - 1u});
+    row.set(0x10u, uintptr_t{sizeof(long_name) - 1u});
+    row.set(0x40u, uint8_t{0u});
+    g_material_heap = {long_key, sizeof(long_name)};
+    assert(read().pressure(4u) == 37500.0f);
+    g_material_rows = {};
+    g_material_heap = {};
+    std::printf("[PASS] Live terrain material row identity, pressure and bounded strings\n");
+}
+
+static void test_cut_matching_terrain_layers() {
+    using dt_vf::cut_matching_terrain_layers;
+    constexpr uint32_t mixed = (0x85u << 24u) | (0x45u << 16u) | (0xA7u << 8u) | 0xE5u;
+    float layers[4] = {1.0f, 0.75f, 0.125f, 0.25f};
+    assert(cut_matching_terrain_layers(layers, mixed, 7u, 1.0f) == 0.0f);
+    assert(layers[0] == 1.0f && layers[1] == 0.75f && layers[2] == 0.125f && layers[3] == 0.25f);
+    assert(cut_matching_terrain_layers(layers, mixed, 5u, 0.5f) == 0.375f);
+    assert(layers[0] == 1.0f && layers[1] == 0.75f && layers[2] == 0.0f && layers[3] == 0.0f);
+
+    float gaps[4] = {1.0f, 0.0f, 0.5f, 0.0f};
+    constexpr uint32_t empty_other = (7u << 24u) | (5u << 16u) | (7u << 8u) | 5u;
+    assert(cut_matching_terrain_layers(gaps, empty_other, 5u, 0.125f) == 0.125f);
+    assert(gaps[0] == 1.0f && gaps[2] == 0.375f);
+    assert(cut_matching_terrain_layers(gaps, empty_other, 5u, 0.5f) == 0.5f);
+    assert(gaps[0] == 0.875f && gaps[1] == 0.0f && gaps[2] == 0.0f && gaps[3] == 0.0f);
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    float invalid[4] = {1.0f, nan, 0.0f, 0.25f};
+    assert(cut_matching_terrain_layers(invalid, mixed, 5u, 0.5f) == 0.0f);
+    assert(invalid[0] == 1.0f && std::isnan(invalid[1]) && invalid[2] == 0.0f && invalid[3] == 0.25f);
+    assert(cut_matching_terrain_layers(layers, mixed, 7u, nan) == 0.0f);
+    assert(cut_matching_terrain_layers(layers, mixed, 32u, 0.5f) == 0.0f);
+    assert(layers[0] == 1.0f && layers[1] == 0.75f && layers[2] == 0.0f && layers[3] == 0.0f);
+    std::printf("[PASS] Terrain cuts stop at the next positive layer of a different material\n");
 }
 
 struct MockTerrain {
@@ -229,6 +417,8 @@ static void attach_mock_qh400(dt_vf::VehicleFrameworkWorld& w, ExtHeliMock& mock
 }
 
 int main() {
+    test_active_terrain_material_rows();
+    test_cut_matching_terrain_layers();
     {
         const float surface = 12.0f;
         const DtTerrainQuery public_query{reinterpret_cast<void*>(mock_stock_terrain_height), 0};

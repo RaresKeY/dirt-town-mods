@@ -15,4 +15,5 @@ EXPORTS
     SetEvent
     VirtualAlloc
     VirtualFree
+    VirtualQuery
     WaitForSingleObject
