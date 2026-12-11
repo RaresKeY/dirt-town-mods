@@ -316,8 +316,8 @@ includes coverage per component and each intersecting half-open RVA range.
 
 The catalog is part of the loader and matches the exact SHA-256 of the
 selected executable and each audited DLL, including the bundled host used
-for Apply. The initial catalog covers the four supported executable hashes
-and the audited DLLs shipped with v0.6.8. Changed, missing, and unaudited
+for Apply. The v0.6.9 catalog covers the four supported executable hashes
+and 21 DLLs from the release, including the host. Changed, missing, and unaudited
 DLLs have unverified coverage. The report never reads a catalog from a mod
 package or loads its DLL.
 
