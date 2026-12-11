@@ -271,11 +271,12 @@ lets loaders coexist. Each foreign loader still needs its own build support.
 
 ## Verification
 
-Run automated desktop loader checks offscreen. Use Qt's offscreen platform or
-a private virtual display for Qt and a private virtual display for Tk. Capture
-screenshots from the test display so test windows stay off the user's desktop.
-Sending mouse or keyboard input requires explicit permission, including on a
-private display.
+Run every Mod Loader GUI launch for local verification offscreen, including
+smoke tests and screenshot capture. Use Qt's offscreen platform for Qt-only
+checks or a private headless display for Qt and Tk. Confirm the test process
+targets the private display before launching the loader. If the offscreen
+setup fails, stop the GUI check. Sending mouse or keyboard input requires
+explicit permission, including on a private display.
 
 - Linux CI covers unit tests, freestanding `version.dll` + `dlss.dll` Win64 PE compilation/link verification, and hygiene audit.
 - Windows CI builds the portable Windows x64 ZIP with `runtime/version.dll`, audits it for zero nested archives/leaks, extracts it into a path containing spaces with host Python stripped from `PATH`, and passes `Start Loader.cmd --smoke-test` (live `tkinter` window creation) + CLI commands.
