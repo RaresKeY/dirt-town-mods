@@ -97,6 +97,7 @@ from core import (
 import library
 from diagnostics import default_diagnostics_filename, export_diagnostics_bundle
 from provider_paths import load_provider_choices, save_provider_choices
+import saves
 from saves import SAVE_BACKUP_DIR_NAME, format_bytes
 try:
     import packs
@@ -1327,6 +1328,107 @@ class TkConfigEditorDialog:
             _open_folder_native(path.parent)
 
 
+class TkMapEditBackupsDialog:
+    """Read-only chooser for edited-map backups in the selected profile."""
+
+    def __init__(self, parent: tk.Misc, profile_dir: Path) -> None:
+        self.profile_dir = profile_dir
+        self._records: list[saves.MapEditBackupRecord] = []
+        self._poll_id: str | None = None
+        replies: queue.SimpleQueue[tuple[list[saves.MapEditBackupRecord], str]] = queue.SimpleQueue()
+        self._replies = replies
+
+        self.win = tk.Toplevel(parent)
+        self.win.title("Map Edit Backups")
+        self.win.transient(parent)
+        self.win.configure(bg=BG, padx=14, pady=12)
+        self.win.geometry("650x390")
+        self.win.minsize(410, 246)
+
+        listing = tk.Frame(self.win, bg=BG)
+        listing.pack(fill="both", expand=True)
+        listing.grid_rowconfigure(0, weight=1)
+        listing.grid_columnconfigure(0, weight=1)
+        self.entries = tk.Listbox(
+            listing, bg=FIELD, fg=FG, selectbackground="#323b45", selectforeground="#ffffff",
+            font=(UI_FONT, 9), relief="flat", exportselection=False,
+        )
+        self.entries.grid(row=0, column=0, sticky="nsew")
+        scroll_y = ttk.Scrollbar(listing, orient="vertical", command=self.entries.yview)
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x = ttk.Scrollbar(listing, orient="horizontal", command=self.entries.xview)
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        self.entries.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        self.status = tk.StringVar(master=self.win, value="Checking map edit backups…")
+        tk.Label(
+            self.win, textvariable=self.status, bg=BG, fg=MUTED, anchor="w", justify="left", wraplength=380,
+        ).pack(fill="x", pady=(6, 0))
+
+        footer = tk.Frame(self.win, bg=BG)
+        footer.pack(fill="x", pady=(8, 0))
+        ttk.Button(footer, text="Close", command=self.win.destroy).pack(side="right")
+        self.open_btn = ttk.Button(footer, text="Open Folder", state="disabled", command=self.open_selected_folder)
+        self.open_btn.pack(side="right", padx=(0, 8))
+        self.entries.bind(
+            "<<ListboxSelect>>",
+            lambda _event: self.open_btn.configure(state="normal" if self.entries.curselection() else "disabled"),
+        )
+        self.win.bind("<Escape>", lambda _event: self.win.destroy())
+        self.win.bind("<Destroy>", self._cancel_poll)
+
+        def scan() -> None:
+            try:
+                replies.put((saves.list_map_edit_backups(profile_dir), ""))
+            except Exception as error:
+                replies.put(([], f"Could not list map edit backups. {error}"))
+
+        threading.Thread(target=scan, name="dt-map-edit-backups-tk", daemon=True).start()
+        self._poll_id = self.win.after(25, self._poll_records)
+
+    def _poll_records(self) -> None:
+        self._poll_id = None
+        try:
+            self._records, error = self._replies.get_nowait()
+        except queue.Empty:
+            self._poll_id = self.win.after(25, self._poll_records)
+            return
+        for record in self._records:
+            name = f"{record.site_name} · " if record.site_name else ""
+            files = f"{record.file_count} file{'s' if record.file_count != 1 else ''}"
+            self.entries.insert("end", f"{name}{record.backup_id} · {record.status.title()} · {files}")
+        self.status.set(error or ("" if self._records else "No map edit backups in this profile."))
+
+    def _cancel_poll(self, event: tk.Event) -> None:
+        if event.widget is self.win and self._poll_id is not None:
+            self.win.after_cancel(self._poll_id)
+            self._poll_id = None
+
+    def open_selected_folder(self) -> None:
+        selection = self.entries.curselection()
+        if not selection:
+            return
+        record = self._records[selection[0]]
+        try:
+            folder = saves.map_edit_backup_folder(self.profile_dir, record.backup_id)
+            _open_folder_native(folder)
+        except (OSError, ValueError) as error:
+            self.status.set(f"Could not open this map edit backup. {error}")
+        else:
+            self.status.set("")
+
+    def show_modal(self) -> None:
+        previous_grab = self.win.grab_current()
+        self.win.grab_set()
+        try:
+            self.win.wait_window()
+        finally:
+            try:
+                if previous_grab is not None and previous_grab.winfo_exists():
+                    previous_grab.grab_set()
+            except tk.TclError:
+                pass
+
+
 class TkSavesBackupsDialog:
     """Dark-themed Dirt Town saves, automatic backups, and refused-save recovery dialog (tkinter)."""
 
@@ -1395,6 +1497,12 @@ class TkSavesBackupsDialog:
             padx=10, pady=3, cursor="hand2", command=lambda: self.set_mode("game"),
         )
         self.game_tab_btn.pack(side="left")
+        self.map_edit_backups_btn = tk.Button(
+            tab_row, text="Map Edit Backups…", bg=BTN, fg=FG, activebackground=BTN_ACTIVE, activeforeground=FG,
+            font=(UI_FONT, 8, "bold"), relief="flat", highlightbackground=BORDER, highlightthickness=1,
+            padx=10, pady=3, cursor="hand2", command=self.on_map_edit_backups,
+        )
+        self.map_edit_backups_btn.pack(side="left", padx=(6, 0))
         self.backup_now_btn = tk.Button(
             tab_row, text="Back Up Now", bg=ACCENT, fg=ACCENT_FG, activebackground=ACCENT_ACTIVE, activeforeground=ACCENT_FG,
             font=(UI_FONT, 8, "bold"), relief="flat", padx=10, pady=3, cursor="hand2", command=self.on_backup_now,
@@ -1602,6 +1710,9 @@ class TkSavesBackupsDialog:
         except Exception as err:
             self.status_var.set(f"Restore failed: {err}")
             self.status_lbl.configure(fg=ERR)
+
+    def on_map_edit_backups(self) -> None:
+        TkMapEditBackupsDialog(self.win, self.profile_dir).show_modal()
 
     def open_saves_folder(self) -> None:
         target = self.profile_dir / "saves"
