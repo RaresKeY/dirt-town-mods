@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
 from pathlib import Path
 import tempfile
@@ -89,6 +89,20 @@ class TestUpdatePreview(unittest.TestCase):
             self.assertIn("Unavailable", report)
             self.assertNotIn("unfinished.zip.part", report)
             self.assertFalse(destination.exists())
+
+    def test_cli_preview_can_write_to_a_cp1252_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installed, update = root / "installed.zip", root / "update.zip"
+            write_zip(installed, plugin_entries("1.0.0", "a" * 64))
+            write_zip(update, plugin_entries("1.0.1", "a" * 64))
+            core.import_mod_zip(installed, root / "data")
+            output = BytesIO()
+            with TextIOWrapper(output, encoding="cp1252", write_through=True) as terminal:
+                with redirect_stdout(terminal):
+                    result = main.main(["--kit", str(root), "--data", str(root / "data"), "updates", str(update)])
+                self.assertEqual(result, 0)
+                self.assertIn("1.0.0 -> 1.0.1", output.getvalue().decode("cp1252"))
 
     def test_rejects_tampered_bundle_and_unsafe_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

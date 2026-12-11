@@ -935,7 +935,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "updates":
             from updates import default_downloads_dir, preview_updates
 
-            print(preview_updates(args.source or default_downloads_dir(), kit_dir, data_dir, LOADER_DIR, args.game))
+            report = preview_updates(args.source or default_downloads_dir(), kit_dir, data_dir, LOADER_DIR, args.game)
+            # A redirected Windows console can use a legacy code page even in the portable loader.
+            encoding = getattr(sys.stdout, "encoding", None)
+            if encoding:
+                report = report.replace("→", "->").encode(encoding, errors="replace").decode(encoding)
+            print(report)
         elif args.command in ("apply", "install"):
             if args.preview and args.switch_saves:
                 raise ValueError("Use --preview or --switch-saves.")
