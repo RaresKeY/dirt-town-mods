@@ -1285,10 +1285,14 @@ def restore_loader_backup(
         "restore_bindings": restore_bindings,
         "restore_vehicle_sidecars": restore_vehicle_sidecars,
     }
+    if restore_vf_sidecars:
+        request["restore_vf_sidecars"] = True
+    # Uninstall's vanilla swap belongs to its separate deployment flow.
+    recoverable = restore_vehicle_sidecars or pre_restore_kind != "modded-before-vanilla-swap"
     with _restore_lock(profile_dir) as root:
         if check_running and is_dirt_town_running():
             raise ValueError("Close Dirt Town before restoring saves so the game and Steam Cloud do not overwrite them.")
-        if restore_vehicle_sidecars:
+        if recoverable:
             resumed = backup_restore.resume(profile_dir, request)
             if resumed is not None:
                 return resumed
@@ -1347,7 +1351,7 @@ def restore_loader_backup(
             "removed_vehicle_sidecars": [name for name, (source, _) in vehicle_changes.items() if source is None],
             "pre_restore_backup_id": pre_backup.backup_id if pre_backup else None,
         }
-        if restore_vehicle_sidecars and changes:
+        if recoverable:
             return backup_restore.restore(profile_dir, request, changes, result)
         for relative, (source, _) in changes.items():
             assert source is not None

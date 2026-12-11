@@ -423,7 +423,10 @@ class SaveBackupRestoreAndUninstallTests(unittest.TestCase):
             self.assertEqual(plan.vf_sidecar_count, 1)
 
             # Uninstall with restore_vanilla_saves=True stashes modded saves, restores vanilla saves, and backs up map edits!
-            with patch.object(saves, "is_dirt_town_running", return_value=False):
+            with (
+                patch.object(saves, "is_dirt_town_running", return_value=False),
+                patch("backup_restore.restore", side_effect=AssertionError("Uninstall started a manual restore")),
+            ):
                 un_res = core.uninstall_from_steam(
                     game,
                     data_dir,

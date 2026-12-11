@@ -16,6 +16,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "loader"))
 
 from main import main  # noqa: E402
+import backup_restore  # noqa: E402
+import core  # noqa: E402
 import saves  # noqa: E402
 
 
@@ -143,6 +145,55 @@ class VehicleSidecarRestoreTests(unittest.TestCase):
                 self.assertEqual(code, 0, error.getvalue())
                 self._assert_bytes(current | {name: expected[name] for name in (_SAVE, _PROGRESS, *restored)})
 
+    def test_cli_default_and_vf_only_restore_roll_back_and_resume_the_matching_options(self) -> None:
+        expected = _payload(b"snapshot")
+        snapshot = self._backup(expected)
+        live = _payload(b"current") | {_CLOUD: b"Steam Cloud marker"}
+        game, data = self.root / "game", self.root / "loader-data"
+        _write(game, "dirttown.exe", b"synthetic game path")
+        command = [
+            "--data", str(data), "--kit", str(self.root / "test-kit"),
+            "saves", "restore", "--game", str(game), "--profile-dir", str(self.profile),
+            "--backup", snapshot.backup_id,
+        ]
+        target = self.profile / _PROGRESS
+        replace = os.replace
+        vf = ("--with-vf-sidecars",)
+
+        for options, wrong_options, restored in (((), vf, ()), (vf, (), (_VF,))):
+            with self.subTest(options=options):
+                self._seed(live)
+                before = self._live_image(live)
+                interrupted = False
+
+                def replace_then_fail(source, destination):
+                    nonlocal interrupted
+                    replace(source, destination)
+                    if Path(destination) == target and not interrupted:
+                        interrupted = True
+                        raise OSError("injected progression replacement failure")
+
+                with patch.object(saves, "is_dirt_town_running", return_value=False), redirect_stdout(StringIO()):
+                    with patch.object(saves.os, "replace", side_effect=replace_then_fail), redirect_stderr(StringIO()) as error:
+                        self.assertEqual(main([*command, *options]), 1)
+                    self.assertTrue(interrupted)
+                    self.assertIn("rolled back", error.getvalue())
+                    self.assertEqual(self._live_image(live), before)
+                    with self.assertRaisesRegex(ValueError, "Retry the pending restore with the same loader backup"):
+                        core.require_steam_launch_ready(game, data, self.profile)
+
+                    with redirect_stderr(StringIO()) as wrong:
+                        self.assertEqual(main([*command, *wrong_options]), 1)
+                    self.assertIn("different manual restore", wrong.getvalue())
+                    self.assertEqual(self._live_image(live), before)
+
+                    with patch.object(saves, "_backup_members", side_effect=AssertionError("read the snapshot again")):
+                        self.assertEqual(main([*command, *options]), 0)
+                self._assert_bytes(live | {name: expected[name] for name in (_SAVE, _PROGRESS, *restored)})
+                self.assertEqual(self._live_image((_CLOUD,))[_CLOUD], before[_CLOUD])
+                self.assertFalse(backup_restore.has_pending(self.profile))
+                core.require_steam_launch_ready(game, data, self.profile)
+
     def test_legacy_snapshot_full_restore_keeps_uncaptured_counterparts(self) -> None:
         old = self.profile / saves.SAVE_BACKUP_DIR_NAME / "original"
         _write(old, "sidecars/" + _VF, b"legacy VF primary")
@@ -243,6 +294,13 @@ class VehicleSidecarRestoreTests(unittest.TestCase):
                 )
         self.assertTrue(interrupted)
         self.assertEqual(self._live_image(current), before)
+        plan = self.profile / saves.SAVE_BACKUP_DIR_NAME / backup_restore._PENDING / "plan.json"
+        self.assertEqual(json.loads(plan.read_text(encoding="utf-8"))["request"], {
+            "backup_id": record.backup_id,
+            "restore_player_files": True,
+            "restore_bindings": True,
+            "restore_vehicle_sidecars": True,
+        })
         recovery = [
             item for item in saves.list_loader_backups(self.profile)
             if item.kind == "auto-pre-restore"

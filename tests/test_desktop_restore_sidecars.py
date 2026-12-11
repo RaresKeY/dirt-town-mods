@@ -20,6 +20,9 @@ class TestDesktopRestoreSidecars(unittest.TestCase):
             save.parent.mkdir()
             original = make_digsaveg("sites/flower_hill/flower_hill.toml", 1)
             save.write_bytes(original)
+            owned = profile / "player" / "owned.toml"
+            owned.parent.mkdir()
+            owned.write_bytes(b'machines = ["archived"]\n')
             legacy = saves.create_save_backup(profile, reason="legacy")
             self.assertIsNotNone(legacy)
             meta_path = legacy.path / saves.BACKUP_META_NAME
@@ -29,6 +32,7 @@ class TestDesktopRestoreSidecars(unittest.TestCase):
             meta.pop("vehicle_sidecar_coverage_complete", None)
             meta_path.write_text(json.dumps(meta), encoding="utf-8")
             save.unlink()
+            owned.unlink()
 
             sidecars = {
                 "dt_vf_01234567.vfsave": b"framework primary",
@@ -115,10 +119,31 @@ class TestDesktopRestoreSidecars(unittest.TestCase):
                     self.assertNotIn("Steam Cloud", status())
                     self.assertEqual({name: (profile / name).read_bytes() for name in sidecars}, sidecars)
 
+                    set_checked(False)
+                    save.write_bytes(set_aside)
+                    owned.write_bytes(b'machines = ["live"]\n')
+                    replace = os.replace
+                    interrupted = False
+                    save_target = save.resolve()
+
+                    def replace_then_fail(source, destination):
+                        nonlocal interrupted
+                        replace(source, destination)
+                        if Path(destination) == save_target and not interrupted:
+                            interrupted = True
+                            raise OSError("injected desktop replacement failure")
+
                     select_backup(legacy.backup_id)
+                    with patch.object(saves.os, "replace", side_effect=replace_then_fail):
+                        dialog.on_restore_selected()
+                    self.assertTrue(interrupted)
+                    self.assertIn("rolled back", status())
+                    self.assertEqual(save.read_bytes(), set_aside)
+                    self.assertEqual(owned.read_bytes(), b'machines = ["live"]\n')
                     dialog.on_restore_selected()
                     self.assertIn("Restored 1 save", status())
                     self.assertEqual(save.read_bytes(), original)
+                    self.assertEqual(owned.read_bytes(), b'machines = ["archived"]\n')
 
                     dialog.set_mode("game")
                     self.assertTrue(hidden())

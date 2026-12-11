@@ -745,10 +745,12 @@ Older archives can restore the files they recorded and preserve unknown
 counterparts. The CLI's `--with-vf-sidecars` option still restores only
 Vehicle Framework primaries.
 
-If a full vehicle-sidecar restore is interrupted, retry the same backup
-with the same options while the game is closed. The loader verifies the
-staged files and preserves live files that changed outside the restore
-before allowing further save changes.
+Manual loader snapshot restores use a recovery journal for the selected
+saves, player files, and any requested vehicle sidecars. If interrupted,
+retry the same backup with the same options while the game is closed.
+The loader verifies the staged files and preserves live files that
+changed outside the restore. **Launch via Steam** waits until the
+pending restore has finished.
 
 On an isolated Windows loader run under Proton, a forced process exit
 interrupted a restore after a recovery sidecar was replaced. The loader
