@@ -529,6 +529,13 @@ with the same options while the game is closed. The loader verifies the
 staged files and preserves live files that changed outside the restore
 before allowing further save changes.
 
+On an isolated Windows loader run under Proton, a forced process exit
+interrupted a restore after a recovery sidecar was replaced. The loader
+required the original restore options and completed the retry from the
+staged files. It restored a copied save and its sidecars, kept a pinned
+copy of the newer progress, and preserved the Steam Cloud marker and
+files outside the affected vehicle pairs.
+
 The Windows v0.6.9 CLI created legacy snapshots on copied Public
 installations. Under Proton, the updated loader resumed those snapshots,
 then switched back to newly captured modded and vanilla versions.
