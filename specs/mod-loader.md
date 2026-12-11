@@ -240,7 +240,11 @@ refusing a loadout with no surviving mod or chainload.
 ## More universal loader support
 
 - [ ] Evaluate direct `.7z` and `.rar` import with the same validation and
-  preview as ZIPs. Players can import their extracted folders today.
+  preview as ZIPs. A local libarchive probe preserved exact `.7z` names and
+  entry types. The 7-Zip text listing rendered two distinct names identically.
+  Windows Portable still needs a reader that exposes typed entries and bounded
+  streams, and RAR decoding still needs a verified fixture. Players can import
+  extracted folders today.
 - [x] Report installed Workshop, loader-recorded and unrecorded mod files.
   [Installed mod inventory](#installed-mod-inventory)
 - [ ] Look into adapters that deploy a third-party loader with its companion
