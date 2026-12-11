@@ -55,6 +55,13 @@ Replacing different files for the same mod ID requires approval
 (`--replace` in the CLI) and archives the previous imported copy.
 Retained revisions and saved profile pins remain available.
 
+Fresh-directory checks covered Linux and Windows Python under Proton.
+The Windows replay reused loader data created by the v0.6.9 All-in-One
+Bundle. Importing the same map twice preserved the original files and
+saved profile byte for byte and created no archived copy. Offscreen Qt
+and Tk checks covered selection, replacement consent, and checked-state
+preservation when a package changes during review.
+
 ## Exact package revisions in profiles
 
 Use `profile revisions <mod-id>` to list retained revisions and archived
