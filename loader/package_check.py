@@ -30,6 +30,7 @@ class PackageCheck:
     version: str = ""
     kind: str = ""
     requires: tuple[str, ...] = ()
+    requires_versions: tuple[tuple[str, str], ...] = ()
     providers: list[str] = field(default_factory=list)
     untrusted_dlls: list[core.UntrustedDllEntry] = field(default_factory=list)
     builds: list[BuildCheck] = field(default_factory=list)
@@ -53,9 +54,11 @@ def _required_packages(
         mod = pending.pop()
         for requirement in mod.requires:
             required = packages.get(requirement)
-            if required is None:
-                errors.append(f"{mod.id} requires {requirement}. Supply its package with --dependency.")
-            elif requirement not in selected:
+            label = core.mod_requirement_label(mod, requirement, required)
+            if label is not None:
+                action = "its package" if required is None else "a compatible package"
+                errors.append(f"{mod.id} requires {label}. Supply {action} with --dependency.")
+            if required is not None and requirement not in selected:
                 selected[requirement] = required
                 pending.append(required)
     try:
@@ -148,6 +151,7 @@ def check_package(
         report.mod_id, report.name = primary.id, primary.name
         report.version, report.kind = primary.version, primary.kind
         report.requires = primary.requires
+        report.requires_versions = primary.requires_versions
         selected = _required_packages(primary, packages, report.errors)
         report.providers = [
             f"{mod.id}: {provider.filename} ({'required' if provider.required else 'optional'}, SHA-256 {provider.sha256})"

@@ -936,6 +936,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 if report.mod_id:
                     print(f"{report.name} v{report.version} ({report.mod_id})")
+                if report.requires:
+                    floors = dict(report.requires_versions)
+                    requirements = [f"{dep} >= {floors[dep]}" if dep in floors else dep for dep in report.requires]
+                    print(f"Requires {', '.join(requirements)}.")
                 _print_cli_trust_warnings(report.untrusted_dlls, "Package check")
                 for provider in report.providers:
                     print(f"External provider • {provider}")
