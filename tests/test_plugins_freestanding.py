@@ -335,6 +335,12 @@ class TestAllPluginsFreestanding(unittest.TestCase):
                 [f"-I{ROOT / 'sdk'}"],
             ),
             (
+                "control_settings_file",
+                ROOT / "sdk",
+                ROOT / "tests/test_control_settings_file.cpp",
+                [],
+            ),
+            (
                 "vehicle_optimization",
                 ROOT / "mods/vehicle-optimization/src",
                 ROOT / "mods/vehicle-optimization/tests/test_vehicle_opt.cpp",
